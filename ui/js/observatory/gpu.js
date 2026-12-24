@@ -1,6 +1,6 @@
 import * as shader from './shaders.js';
 import { at, buses } from './geometry.js';
-import { bf16, clamp } from './trace.js';
+import { bf16, cellBytes, clamp, expertCount, topCells } from './trace.js';
 
 function compile(gl, vertex, fragment) {
   const p = gl.createProgram();
@@ -40,22 +40,119 @@ function target(gl, w, h) {
   return {tex, fb, w, h};
 }
 
-function lights(f, layer, array) {
+function gridDims(n) {
+  const cols = n % 16 === 0 && n <= 256 ? 16 : Math.ceil(Math.sqrt(Math.max(1, n)));
+  return [cols, Math.ceil(Math.max(1, n) / cols)];
+}
+
+function activeLayerCells(f, layer, bytes) {
   const ids = f.routes?.[layer];
-  const row = ids ?? f.bf16_peaks?.[layer] ?? [];
-  for (let i = 0; i < row.length; i++) {
-    if (ids) {
-      array[i*3] = ((row[i] & 15) - 7.5) / 8;
-      array[i*3+1] = (7.5 - (row[i] >> 4)) / 8;
-      array[i*3+2] = .94;
-    } else {
-      const y = bf16(row[i]);
-      array[i*3] = -.45 + i%2*.36;
-      array[i*3+1] = 1. - (2*i+1)/row.length;
-      array[i*3+2] = y == null ? 0 : Math.min(1, .24 + Math.log2(1+y)/5);
+  if (ids) {
+    const [cols, rows] = gridDims(expertCount(f));
+    const len = Math.min(ids.length, 16);
+    const out = [];
+    for (let i = 0; i < len; i++) {
+      out.push({ col: ids[i] % cols, row: Math.floor(ids[i] / cols), cols, rows, intensity: .96, warn: false });
+    }
+    return out;
+  }
+  if (bytes && f.cells) {
+    const count = f.cells.count;
+    const [cols, rows] = gridDims(count);
+    const top = topCells(bytes, layer * count, count, 8);
+    const peak = top[0]?.v || 1;
+    return top.map(({ id, v }) => ({
+      col: id % cols,
+      row: Math.floor(id / cols),
+      cols,
+      rows,
+      intensity: v >= 255 ? 1 : Math.min(1, .42 + .58 * (v / peak)),
+      warn: v >= 255,
+    }));
+  }
+  return null;
+}
+
+function fillLayerSquares(scene, f, out) {
+  if (!f || f.sample !== 'ok' || scene.chip) return 0;
+  const bytes = cellBytes(f);
+  if (!f.routes && !(bytes && f.cells)) return 0;
+  const maxSlots = out.length / 16;
+  let count = 0;
+  for (const p of scene.faces) {
+    const list = activeLayerCells(f, p.id, bytes);
+    if (!list) continue;
+    const padU = .84, padV = .86;
+    const scale = p.selected ? .94 : .86;
+    const uLen = Math.hypot(p.u[0], p.u[1], p.u[2]);
+    const vLen = Math.max(1e-4, Math.hypot(p.v[0], p.v[1], p.v[2]));
+    for (const item of list) {
+      if (count >= maxSlots) return count;
+      const cx = (((item.col + .5) / item.cols) * 2 - 1) * padU;
+      const cy = (1 - ((item.row + .5) / item.rows) * 2) * padV;
+      const hu = (padU / item.cols) * scale;
+      const hv = Math.min((padV / item.rows) * scale, hu * (uLen / vLen) * 1.28);
+      const center = at(p, cx, cy);
+      const i = count++ * 16;
+      out[i] = center[0]; out[i + 1] = center[1]; out[i + 2] = center[2];
+      out[i + 3] = p.u[0] * hu; out[i + 4] = p.u[1] * hu; out[i + 5] = p.u[2] * hu;
+      out[i + 6] = p.v[0] * hv; out[i + 7] = p.v[1] * hv; out[i + 8] = p.v[2] * hv;
+      if (item.warn) {
+        out[i + 9] = 1; out[i + 10] = .46; out[i + 11] = .14;
+      } else if (p.selected) {
+        out[i + 9] = .06; out[i + 10] = 1; out[i + 11] = .9;
+      } else {
+        out[i + 9] = p.color[0] * .45 + .08;
+        out[i + 10] = p.color[1] * .45 + .52;
+        out[i + 11] = p.color[2] * .45 + .54;
+      }
+      out[i + 12] = 6;
+      out[i + 13] = p.selected ? 1 : 0;
+      out[i + 14] = item.intensity;
+      out[i + 15] = p.t ?? 0;
     }
   }
-  return row.length;
+  return count;
+}
+
+function lights(f, layer, array) {
+  const ids = f.routes?.[layer];
+  if (ids) {
+    const n = expertCount(f);
+    const cols = n % 16 === 0 && n <= 256 ? 16 : Math.ceil(Math.sqrt(n));
+    const rows = Math.ceil(n / cols);
+    const len = Math.min(ids.length, 16);
+    for (let i = 0; i < len; i++) {
+      array[i*3] = ((ids[i] % cols) - (cols - 1) / 2) / (cols / 2);
+      array[i*3+1] = ((rows - 1) / 2 - Math.floor(ids[i] / cols)) / (rows / 2);
+      array[i*3+2] = .94;
+    }
+    return len;
+  }
+  const bytes = cellBytes(f);
+  if (bytes && f.cells) {
+    const count = f.cells.count;
+    const cols = count % 16 === 0 && count <= 256 ? 16 : Math.ceil(Math.sqrt(count));
+    const rows = Math.ceil(count / cols);
+    const top = topCells(bytes, layer * count, count, 8);
+    const peak = top[0]?.v || 1;
+    for (let i = 0; i < top.length; i++) {
+      const { id, v } = top[i];
+      array[i*3] = ((id % cols) - (cols - 1) / 2) / (cols / 2);
+      array[i*3+1] = ((rows - 1) / 2 - Math.floor(id / cols)) / (rows / 2);
+      array[i*3+2] = v >= 255 ? 0 : Math.min(1, .35 + .62 * (v / peak));
+    }
+    return top.length;
+  }
+  const row = f.bf16_peaks?.[layer] ?? [];
+  const len = Math.min(row.length, 16);
+  for (let i = 0; i < len; i++) {
+    const y = bf16(row[i]);
+    array[i*3] = -.45 + i%2*.36;
+    array[i*3+1] = 1. - (2*i+1)/len;
+    array[i*3+2] = y == null ? 0 : Math.min(1, .24 + Math.log2(1+y)/5);
+  }
+  return len;
 }
 
 // The scene is one instanced draw, plus cached beams and two downsampled
@@ -74,6 +171,7 @@ export function gpu(canvas) {
   const glass = compile(gl, shader.window, shader.glass);
   const beam = compile(gl, shader.beam, shader.thread);
   const sparks = compile(gl, shader.spark, shader.mote);
+  const cellPanel = compile(gl, shader.window, shader.cellGlow);
   const chipPanel = compile(gl, shader.window, shader.chipGlow);
   const chipLink = compile(gl, shader.chipBus, shader.thread);
   const blur = compile(gl, shader.screen, shader.blur);
@@ -93,9 +191,13 @@ export function gpu(canvas) {
   }
   const [vao, buf] = makeVao();
   const [chipVao, chipBuf] = makeVao();
+  const [cellVao, cellBuf] = makeVao();
   const instances = new Float32Array(256*16);
   const chipInstances = new Float32Array(64*16);
+  const cellInstances = new Float32Array(1024*16);
   const marks = new Float32Array(16*3);
+  let cellCount = 0;
+  let cellKey = '';
   const unitState = new Float32Array(5*4);
   const coreLevel = new Float32Array(24);
   const busA = new Float32Array(buses.length*4);
@@ -279,6 +381,23 @@ export function gpu(canvas) {
       gl.uniform1i(s.kind, 5);
       gl.drawArraysInstanced(gl.POINTS, 0, software ? 6 : 10, buses.length);
     } else {
+      const nextCellKey = `${f?.run}:${f?.step}:${f?.sample}:${scene.index}:${scene.faces.length}:${f?.cells?.data?.length ?? 0}:${f?.routes?.length ?? 0}`;
+      if (dirty || nextCellKey !== cellKey) {
+        cellKey = nextCellKey;
+        cellCount = fillLayerSquares(scene, f, cellInstances);
+        if (cellCount > 0) {
+          gl.bindBuffer(gl.ARRAY_BUFFER, cellBuf);
+          gl.bufferData(gl.ARRAY_BUFFER, cellInstances, gl.DYNAMIC_DRAW, 0, cellCount * 16);
+        }
+      }
+      if (cellCount > 0) {
+        const cp = cellPanel();
+        camera(cp, cam);
+        gl.uniform1f(cp.time, time);
+        gl.bindVertexArray(cellVao);
+        gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, cellCount);
+        gl.bindVertexArray(null);
+      }
       const s = sparks(), p = scene.selected;
       camera(s,cam);
       path(s,scene,time);
@@ -288,13 +407,15 @@ export function gpu(canvas) {
       gl.drawArrays(gl.POINTS,0,scene.lanes);
       gl.uniform1i(s.kind,2);
       gl.drawArrays(gl.POINTS,0,2);
-      const length = lights(f,p.id,marks);
-      gl.uniform1i(s.kind,3);
-      gl.uniform3fv(s.marks,marks);
-      gl.uniform3fv(s.focusPoint,p.c);
-      gl.uniform3fv(s.basisU,p.u);
-      gl.uniform3fv(s.basisV,p.v);
-      gl.drawArrays(gl.POINTS,0,length);
+      if (cellCount === 0) {
+        const length = lights(f,p.id,marks);
+        gl.uniform1i(s.kind,3);
+        gl.uniform3fv(s.marks,marks);
+        gl.uniform3fv(s.focusPoint,p.c);
+        gl.uniform3fv(s.basisU,p.u);
+        gl.uniform3fv(s.basisV,p.v);
+        gl.drawArrays(gl.POINTS,0,length);
+      }
     }
     gl.disable(gl.BLEND);
   }

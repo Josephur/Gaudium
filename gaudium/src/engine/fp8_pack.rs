@@ -1014,7 +1014,8 @@ impl<'a> ExtPacker<'a> {
     // TODO(rusty-bends-overhaul): a matrix whose sampled rows differ is never handed out.
     fn made_here(&self, plan: &MatPlan<'_>, rule: RowScale, codes: &[u8], scale: &[f32]) -> bool {
         let (mut row, mut want) = (vec![0.0f32; plan.k], vec![0u8; plan.k]);
-        [plan.n / 3, plan.n * 2 / 3].into_iter().all(|n| {
+        // (files of an earlier version may hold a scale of 0 for a dead channel)
+        scale.iter().all(|s| s.is_normal() && *s > 0.0) && [plan.n / 3, plan.n * 2 / 3].into_iter().all(|n| {
             let read = plan.row_f32(n, &self.lut, &mut row);
             let s = rule.of(amax(&row));
             encode(&row, 1.0 / s, &mut want);
@@ -1606,11 +1607,15 @@ pub(crate) fn resolve_precision(
     let fp8 = cfg
         .precision
         .dense_fp8(spec.fp8_quantized && !cfg.fp8_calibrate)
-        .ok_or_else(|| {
-            format!(
+        .ok_or_else(|| match cfg.precision {
+            crate::engine::fp8_graph::WeightPrecision::Lbf16 => format!(
+                "--precision lbf16 is currently only wired for Direct Muse Glimmer (not {:?}); use auto, bf16, or fp8",
+                spec.family
+            ),
+            _ => format!(
                 "--precision hybrid-moe-fp8 is currently only wired for Qwen4-MoE (not {:?}); use auto, bf16, or fp8",
                 spec.family
-            )
+            ),
         })?;
     if fp8 && cfg.fp8_calibrate {
         return Err(

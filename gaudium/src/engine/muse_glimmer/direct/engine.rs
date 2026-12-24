@@ -9,7 +9,7 @@ use super::super::vision::{
     card::{tower, CardVision},
     Front, GlimmerVision,
 };
-use super::layout::Drafter;
+use super::layout::{Drafter, WeightMode};
 use crate::engine::direct_close::{end_owner, keep_closed, owner_ended, Teardown};
 use crate::engine::direct_feed::Launch;
 use super::runtime::EmbedRows;
@@ -72,6 +72,21 @@ const PARK_PART: &str = "kv-park";
 const PLAN_BASE: u64 = 0x1001_6000_8000_0000;
 use crate::engine::direct_owner::{load_failed, STOCK_RESERVE as SESSION_BYTES};
 
+/// The drafter of `layout`, if it has one.
+pub(super) fn add_drafter(mem_report: &mut crate::engine::mem_report::MemReport, layout: &super::layout::ModelLayout) {
+    if layout.draft_bytes > 0 {
+        mem_report.add(
+            crate::verified::HbmCat::CatWeights,
+            "draft-weights",
+            match layout.draft.fp8 {
+                true => "DFlash2 drafter weights (fp8 o_proj / mlp / lm_head), KV and scratch",
+                false => "DFlash2 drafter weights (bf16), KV and scratch",
+            },
+            layout.draft_bytes,
+        );
+    }
+}
+
 // `tap_bytes`: what the shared readers allocate beside the layout. `vit`: the weights and the
 // scratch of the on-card vision encoder.
 fn layout_report(
@@ -87,6 +102,8 @@ fn layout_report(
         "target-weights",
         if layout.fp8.is_some() {
             "fp8 dense projections, bf16 embeddings / lm_head / norms"
+        } else if layout.lbf16.is_some() {
+            "lbf16 lossless compressed dense projections, bf16 embeddings / lm_head / norms"
         } else {
             "bf16 weights"
         },
@@ -104,17 +121,7 @@ fn layout_report(
         "activations",
         layout.scratch_bytes + layout.block_bytes + layout.prefill_bytes,
     );
-    if layout.draft_bytes > 0 {
-        mem_report.add(
-            crate::verified::HbmCat::CatWeights,
-            "draft-weights",
-            match layout.draft.fp8 {
-                true => "DFlash2 drafter weights (fp8 o_proj / mlp / lm_head), KV and scratch",
-                false => "DFlash2 drafter weights (bf16), KV and scratch",
-            },
-            layout.draft_bytes,
-        );
-    }
+    add_drafter(&mut mem_report, layout);
     if layout.steer_weight_bytes > 0 {
         mem_report.add(
             crate::verified::HbmCat::CatWeights,
@@ -198,20 +205,20 @@ pub(super) fn add_vision(report: &mut crate::engine::mem_report::MemReport, [wei
 #[cfg(test)]
 pub(crate) fn plan_report_for(
     draft: Drafter,
-    fp8: bool,
+    mode: WeightMode,
     taps: Option<&DirectPlan>,
     vit: Option<&Tower>,
     prefix_slots: u64,
     park: Option<&ParkPlan>,
     max_ctx: u32,
 ) -> Reply<(crate::engine::mem_report::MemReport, u64)> {
-    plan_report_for_steer(draft, fp8, taps, vit, prefix_slots, park, max_ctx, None)
+    plan_report_for_steer(draft, mode, taps, vit, prefix_slots, park, max_ctx, None)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_report_for_steer(
     draft: Drafter,
-    fp8: bool,
+    mode: WeightMode,
     taps: Option<&DirectPlan>,
     vit: Option<&Tower>,
     prefix_slots: u64,
@@ -221,8 +228,8 @@ pub(crate) fn plan_report_for_steer(
 ) -> Reply<(crate::engine::mem_report::MemReport, u64)> {
     let retain = taps.map(super::taps::retain);
     let tap_bytes = super::taps::workspace_bytes(taps)?;
-    let req = super::layout::ModelLayout::required_hbm_bytes_for_ctx_steer(draft, fp8, retain, max_ctx, steer_layer);
-    let layout = super::layout::ModelLayout::build_for_ctx_steer(PLAN_BASE, req, draft, fp8, retain, max_ctx, steer_layer)
+    let req = super::layout::ModelLayout::required_hbm_bytes_for_ctx_steer(draft, mode, retain, max_ctx, steer_layer);
+    let layout = super::layout::ModelLayout::build_for_ctx_steer(PLAN_BASE, req, draft, mode, retain, max_ctx, steer_layer)
         .map_err(|e| e.to_string())?;
     let split = vit.map(DirectVit::hbm_split).transpose().map_err(|e| e.to_string())?;
     let vit_bytes = split.map_or(0, |s| s.iter().sum());
@@ -235,7 +242,8 @@ pub(crate) fn plan_report_for_steer(
 /// Validate and resolve `--steer` for a Muse Glimmer Direct load (one lane or batched lanes).
 pub(crate) fn steer_plan_of(cfg: &EngineConfig) -> Reply<Option<SteerPlan>> {
     let lanes = cfg.lanes.max(1) as u32;
-    let max_rows = if lanes == 1 { super::PREFILL_ROWS } else { lanes };
+    let each = if cfg.spec.is_some() { super::ROWS } else { 1 };
+    let max_rows = if lanes == 1 { super::PREFILL_ROWS } else { lanes * each };
     SteerPlan::validate(
         cfg.steer_file.as_ref(),
         u64::from(HIDDEN),
@@ -261,6 +269,9 @@ fn kept_beside(cfg: &EngineConfig, profile: bool, usable: impl FnOnce() -> Optio
         return Ok(cfg.clone());
     }
     if cfg.lanes > 1 {
+        if cfg.precision == WeightPrecision::Lbf16 {
+            return Err("Direct Muse Glimmer --precision lbf16 supports 1 lane only".into());
+        }
         return lanes_beside(cfg, profile, usable().unwrap_or(u64::MAX));
     }
     // a prompt on disk is a kept position, so the load keeps one where it has room for it
@@ -269,13 +280,13 @@ fn kept_beside(cfg: &EngineConfig, profile: bool, usable: impl FnOnce() -> Optio
         return Ok(cfg.clone());
     }
     let (mode, _) = mode_of(cfg)?;
-    let fp8 = matches!(cfg.precision, WeightPrecision::Fp8);
-    let drafter = drafter_of(cfg, mode, fp8);
+    let wmode = WeightMode::from_precision(cfg.precision).unwrap_or(WeightMode::Bf16);
+    let drafter = drafter_of(cfg, mode, wmode.is_fp8());
     let (taps, vit) = (tap_plan(cfg, profile)?, vision_tower(cfg)?);
     let steer_layer = steer_plan_of(cfg)?.map(|s| s.layer);
     let max_ctx = cfg.max_ctx.min(u64::from(MAX_CTX)) as u32;
     let prefix_slots = crate::engine::direct_prefix::fit_kept("Muse Glimmer Direct", prompt::slots(cfg), usable, |n| {
-        Ok(plan_report_for_steer(drafter, fp8, taps.as_ref(), vit.as_ref(), n, None, max_ctx, steer_layer)?.1)
+        Ok(plan_report_for_steer(drafter, wmode, taps.as_ref(), vit.as_ref(), n, None, max_ctx, steer_layer)?.1)
     })?;
     Ok(EngineConfig { prefix_slots, ..cfg.clone() })
 }
@@ -309,16 +320,16 @@ pub(crate) fn park_for(cfg: &EngineConfig, profile: bool) -> Reply<Option<ParkPl
         return Ok(None);
     }
     let (mode, _) = mode_of(cfg)?;
-    let fp8 = matches!(cfg.precision, WeightPrecision::Fp8);
-    let drafter = drafter_of(cfg, mode, fp8);
+    let wmode = WeightMode::from_precision(cfg.precision).unwrap_or(WeightMode::Bf16);
+    let drafter = drafter_of(cfg, mode, wmode.is_fp8());
     let taps = tap_plan(cfg, profile)?;
     let vit = vision_tower(cfg)?;
     let steer_layer = steer_plan_of(cfg)?.map(|s| s.layer);
     let max_ctx = cfg.max_ctx.min(u64::from(MAX_CTX)) as u32;
-    let (_, base) = plan_report_for_steer(drafter, fp8, taps.as_ref(), vit.as_ref(), slots, None, max_ctx, steer_layer)?;
+    let (_, base) = plan_report_for_steer(drafter, wmode, taps.as_ref(), vit.as_ref(), slots, None, max_ctx, steer_layer)?;
     let retain = taps.as_ref().map(super::taps::retain);
-    let req = super::layout::ModelLayout::required_hbm_bytes_for_ctx_steer(drafter, fp8, retain, max_ctx, steer_layer);
-    let layout = super::layout::ModelLayout::build_for_ctx_steer(PLAN_BASE, req, drafter, fp8, retain, max_ctx, steer_layer)
+    let req = super::layout::ModelLayout::required_hbm_bytes_for_ctx_steer(drafter, wmode, retain, max_ctx, steer_layer);
+    let layout = super::layout::ModelLayout::build_for_ctx_steer(PLAN_BASE, req, drafter, wmode, retain, max_ctx, steer_layer)
         .map_err(|e| e.to_string())?;
     let usable = match cfg.park_told {
         Some(_) => None,
@@ -375,6 +386,9 @@ struct Load {
     nic: Option<PathBuf>,
     /// FP8 dense weights: the activation-scale table they are cast with and their cache.
     fp8: Option<crate::engine::fp8_onescale::Fp8Files>,
+    /// Lossless compressed BF16 dense weights (`--precision lbf16`), with optional disk cache skip.
+    lbf16: bool,
+    no_cache: bool,
     /// FP8 calibration load: the running activation statistics.
     calib: Option<Calibration>,
     /// Optional activation steering plan (`--steer`).
@@ -691,18 +705,12 @@ pub(super) struct Engine {
 
 /// The block verifier `cfg.spec` asks for, and the assistant checkpoint
 /// directory when the device drafter is part of it.
-// TODO(rusty-bends-overhaul): a drafter or seed is admitted only on one lane with the
-// single verified width, so no batched lane ever reaches the block path.
+// TODO(rusty-bends-overhaul): a drafter or seed is admitted only with the single verified width, and
+// a seed only on one lane.
 pub(super) fn mode_of(cfg: &EngineConfig) -> Reply<(Mode, Option<PathBuf>)> {
     let Some(sc) = cfg.spec.as_ref() else {
         return Ok((Mode::Plain, None));
     };
-    if cfg.lanes != 1 {
-        return Err(
-            "Direct Muse Glimmer runs its drafter and DFusion on one lane; batched lanes have no block verifier"
-                .into(),
-        );
-    }
     // An empty width list selects the one width this verifier has.
     if !sc.draft_k.is_empty() && sc.draft_k != [fusion::WIDTH] {
         return Err(format!(
@@ -712,6 +720,9 @@ pub(super) fn mode_of(cfg: &EngineConfig) -> Reply<(Mode, Option<PathBuf>)> {
         ));
     }
     match &sc.method {
+        SpecMethod::DFusion if cfg.lanes != 1 => {
+            Err("Direct Muse Glimmer runs DFusion on one lane; several lanes draft with the DFlash2 assistant".into())
+        }
         SpecMethod::DFusion => Ok((Mode::Seed, None)),
         SpecMethod::DFlash2 { draft_model } => Ok((Mode::Assistant, Some(draft_model.clone()))),
         _ => Err(format!(
@@ -722,6 +733,7 @@ pub(super) fn mode_of(cfg: &EngineConfig) -> Reply<(Mode, Option<PathBuf>)> {
 }
 
 pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
+    crate::core::kv_cache::check_values(cfg.kv_fp8_values, "Direct Muse Glimmer")?;
     if (2..=64).contains(&cfg.lanes) {
         super::batch::lane_context(cfg.lanes as u32, cfg.max_ctx)?;
     }
@@ -740,11 +752,24 @@ pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
         );
     }
     steer_plan_of(cfg)?;
-    // TODO(rusty-bends-overhaul): FP8 dense weights run on 1 lane or batched lanes, never with calibration.
+    // TODO(rusty-bends-overhaul): FP8 dense weights run on 1 lane or batched lanes; LBF16 runs on
+    // 1 lane only, never with FP8 calibration or FP8 activation scales.
     // (the family check below refuses an FP8 checkpoint, so `auto` is BF16)
-    let fp8 = cfg.precision.dense_fp8(false).ok_or(
-        "--precision hybrid-moe-fp8 is for mixture-of-experts models; Direct Muse Glimmer takes bf16 or fp8",
+    let wmode = WeightMode::from_precision(cfg.precision).ok_or(
+        "--precision hybrid-moe-fp8 is for mixture-of-experts models; Direct Muse Glimmer takes bf16, fp8 or lbf16",
     )?;
+    if wmode.is_lbf16() {
+        if cfg.lanes != 1 {
+            return Err("Direct Muse Glimmer --precision lbf16 supports 1 lane only".into());
+        }
+        if cfg.fp8_calibrate {
+            return Err("Direct Muse Glimmer --fp8-calibrate measures BF16 weights, not --precision lbf16".into());
+        }
+        if cfg.fp8_act.is_some() || (cfg.fp8_cache.is_some() && cfg.step.draft_fp8 != Some(true)) {
+            return Err("Direct Muse Glimmer --precision lbf16 does not use --fp8-act (or --fp8-cache without --draft-fp8)".into());
+        }
+    }
+    let fp8 = wmode.is_fp8();
     Calibration::of(cfg, fp8)?;
     let (_, draft_dir) = mode_of(cfg)?;
     let model = crate::engine::model_spec(&cfg.model_dir)?;
@@ -769,6 +794,7 @@ pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
     }
     let mut model = model;
     model.fp8_weights = fp8;
+    model.lbf16_weights = wmode.is_lbf16();
     if let Some(dir) = &draft_dir {
         super::spec::check_draft_checkpoint(dir)?;
     }
@@ -1217,9 +1243,16 @@ fn owner_loop(
     let tap_bytes = super::taps::workspace_bytes(plan.as_ref())?;
     let max_ctx_u32 = load.max_ctx.min(u64::from(MAX_CTX)) as u32;
     let steer_layer = load.steer.as_ref().map(|s| s.layer);
+    let wmode = if load.fp8.is_some() {
+        WeightMode::Fp8
+    } else if load.lbf16 {
+        WeightMode::Lbf16
+    } else {
+        WeightMode::Bf16
+    };
     let (planned, planned_total) = plan_report_for_steer(
         load.drafter,
-        load.fp8.is_some(),
+        wmode,
         plan.as_ref(),
         load.vit.as_ref(),
         load.prefix,
@@ -1254,6 +1287,8 @@ fn owner_loop(
         draft_scale,
         load.fp8.as_ref(),
         load.steer.as_ref(),
+        load.lbf16,
+        load.no_cache,
         Tapping {
             plan,
             profile: load.nic.as_deref(),
@@ -1271,7 +1306,7 @@ fn owner_loop(
     let draft_host = match (&load.draft_dir, load.mode.has_drafter()) {
         (Some(dir), true) => {
             live.set_phase("loading", "uploading DFlash2 drafter weights");
-            match super::spec::upload_draft_weights(&mut resident, dir) {
+            match super::spec::upload_draft_weights(&mut resident.session, resident.hbm, &resident.layout, dir) {
                 Ok(host) => Some(host),
                 Err(e) => return Err(load_failed(format!("Muse Glimmer DFlash2 load: {e}"), resident.close())),
             }
@@ -1306,6 +1341,9 @@ fn owner_loop(
             return Err(load_failed(format!("Muse Glimmer saved prompts: {e}"), resident.close()));
         }
     };
+    if let Err(e) = resident.bind_taps(&load.model_dir, Some(&lease)) {
+        return Err(load_failed(format!("Muse Glimmer Direct taps: {e}"), resident.close()));
+    }
 
     // Publish the same totals that the proxy admitted before opening.
     let mem_report = layout_report(&resident.layout, load.prefix, load.park.as_ref(), tap_bytes, vit_split);
@@ -1470,6 +1508,8 @@ fn owner_loop(
             Ok(mut report) => {
                 if load.fp8.is_some() {
                     report.method = report.method.replace("BF16", "FP8-dense");
+                } else if load.lbf16 {
+                    report.method = report.method.replace("BF16", "LBF16");
                 }
                 live.end_request_with(if report.stopped_by_cancel {
                     "cancelled"
@@ -1522,33 +1562,45 @@ pub(crate) fn drafter_of(cfg: &EngineConfig, mode: Mode, fp8: bool) -> Drafter {
     Drafter::resolve(mode.has_drafter(), fp8, cfg.step.draft_fp8)
 }
 
-fn serving_bytes_mode(draft: Drafter, fp8: bool, max_ctx: u32) -> u64 {
-    super::layout::ModelLayout::required_hbm_bytes_for_ctx(draft, fp8, None, max_ctx) + SESSION_BYTES
+fn serving_bytes_mode(draft: Drafter, mode: WeightMode, max_ctx: u32) -> u64 {
+    super::layout::ModelLayout::required_hbm_bytes_for_ctx(draft, mode, None, max_ctx) + SESSION_BYTES
 }
 
 /// HBM bytes a served Muse Glimmer Direct owner reserves (layout + session headroom)
 /// without a drafter or taps, with BF16 weights at full 1M context.
 pub fn serving_bytes() -> u64 {
-    serving_bytes_mode(Drafter::Absent, false, MAX_CTX)
+    serving_bytes_mode(Drafter::Absent, WeightMode::Bf16, MAX_CTX)
+}
+
+/// [`serving_bytes_for`] of several lanes, and what they have beside their context.
+pub(crate) fn serving_lanes(cfg: &EngineConfig, profile: bool) -> Reply<(u64, crate::engine::direct_beside::Beside)> {
+    let got = kept_config(cfg, profile)?;
+    let (report, bytes) = super::batch::LaneLoad::of(&got, profile)?.report()?;
+    Ok((bytes, crate::engine::direct_beside::Beside::of(cfg, &got, false, &[], &report)))
 }
 
 /// HBM bytes the owner `cfg` describes reserves: the DFlash2 assistant drafter
 /// adds its weights, context K/V and scratch; a DFusion seed adds nothing; FP8 dense
-/// weights halve the projections and add their FP8 activation buffers; the
-/// taps add their kept planes and the readers' workspace. `profile`:
-/// whether the owner is given a staged NIC profile.
+/// weights halve the projections and add their FP8 activation buffers; LBF16 dense
+/// weights save ~25% of dense weight HBM losslessly; the taps add their kept planes
+/// and the readers' workspace. `profile`: whether the owner is given a staged NIC profile.
 pub fn serving_bytes_for(cfg: &EngineConfig, profile: bool) -> Reply<u64> {
     let cfg = &kept_config(cfg, profile)?;
     let (mode, _) = mode_of(cfg)?;
-    let fp8 = matches!(cfg.precision, WeightPrecision::Fp8);
+    let wmode = WeightMode::from_precision(cfg.precision).ok_or(
+        "--precision hybrid-moe-fp8 is for mixture-of-experts models; Direct Muse Glimmer takes bf16, fp8 or lbf16",
+    )?;
     if cfg.lanes > 1 {
+        if wmode.is_lbf16() {
+            return Err("Direct Muse Glimmer --precision lbf16 supports 1 lane only".into());
+        }
         return super::batch::LaneLoad::of(cfg, profile)?.bytes();
     }
     let taps = tap_plan(cfg, profile)?;
     let steer_layer = steer_plan_of(cfg)?.map(|s| s.layer);
     Ok(plan_report_for_steer(
-        drafter_of(cfg, mode, fp8),
-        fp8,
+        drafter_of(cfg, mode, wmode.is_fp8()),
+        wmode,
         taps.as_ref(),
         vision_tower(cfg)?.as_ref(),
         prompt::slots(cfg),
@@ -1655,6 +1707,8 @@ pub(super) fn load_owner(
         probes: cfg.probes_file.clone(),
         nic: nic.map(Path::to_path_buf),
         fp8,
+        lbf16: spec.lbf16_weights,
+        no_cache: cfg.no_cache,
         calib: calib.clone(),
         steer,
     };
@@ -2067,8 +2121,8 @@ mod tests {
     fn a_request_is_admitted_against_the_configured_context_not_the_allocation() {
         use super::super::layout::ModelLayout;
         // 8,192 configured positions allocate one 16,384-key chunk.
-        let bytes = ModelLayout::required_hbm_bytes_for_ctx(Drafter::Absent, false, None, 8192);
-        let l = ModelLayout::build_for_ctx(0x1001_6000_8000_0000, bytes, Drafter::Absent, false, None, 8192).unwrap();
+        let bytes = ModelLayout::required_hbm_bytes_for_ctx(Drafter::Absent, WeightMode::Bf16, None, 8192);
+        let l = ModelLayout::build_for_ctx(0x1001_6000_8000_0000, bytes, Drafter::Absent, WeightMode::Bf16, None, 8192).unwrap();
         assert_eq!((l.max_kv_tokens(), l.context_tokens()), (16_384, 8192));
         let ctx = l.context_tokens();
         assert!(super::fits_context(8000, 192, ctx));
@@ -2082,8 +2136,8 @@ mod tests {
     fn parked_prompts_are_whole_chunks_of_every_full_attention_cache_and_are_planned() {
         use super::super::layout::ModelLayout;
         let ctx = 131_072;
-        let bytes = ModelLayout::required_hbm_bytes_for_ctx(Drafter::Absent, false, None, ctx);
-        let l = ModelLayout::build_for_ctx(PLAN_BASE, bytes, Drafter::Absent, false, None, ctx).unwrap();
+        let bytes = ModelLayout::required_hbm_bytes_for_ctx(Drafter::Absent, WeightMode::Bf16, None, ctx);
+        let l = ModelLayout::build_for_ctx(PLAN_BASE, bytes, Drafter::Absent, WeightMode::Bf16, None, ctx).unwrap();
         let rows = prompt::rows(&l);
         // 13 full-attention layers, K and V each: 2 heads of 128 BF16 values a row.
         assert_eq!(rows.caches.len(), 26);
@@ -2101,8 +2155,8 @@ mod tests {
         assert!(prompt::park(&l, 4, Some((2, 100_000)), None, 0, None).is_err());
         assert!(prompt::park(&l, 4, Some((0, 0)), None, 0, None).unwrap().is_none());
         // A saved prompt has the same rows and state whatever the context.
-        let short = ModelLayout::required_hbm_bytes_for_ctx(Drafter::Absent, false, None, 32_768);
-        let short = ModelLayout::build_for_ctx(PLAN_BASE, short, Drafter::Absent, false, None, 32_768).unwrap();
+        let short = ModelLayout::required_hbm_bytes_for_ctx(Drafter::Absent, WeightMode::Bf16, None, 32_768);
+        let short = ModelLayout::build_for_ctx(PLAN_BASE, short, Drafter::Absent, WeightMode::Bf16, None, 32_768).unwrap();
         let layout = |l: &ModelLayout| prompt::contents(prompt::host_rows(l).into(), &l.rings).layout();
         assert_eq!(layout(&l), layout(&short));
         // A card too small for the asked arena beside the rest of the plan gets fewer slots.
@@ -2114,8 +2168,8 @@ mod tests {
         assert!(prompt::park(&l, 4, None, Some(&small), 0, None).unwrap().is_none());
         assert!(prompt::park(&l, 4, None, Some(&ask), 1 << 30, Some((1 << 30) + slot / 2)).unwrap().is_none());
         // The HBM plan names the arena and counts it in the total.
-        let (off, total_off) = plan_report_for(Drafter::Absent, false, None, None, 4, None, ctx).unwrap();
-        let (on, total_on) = plan_report_for(Drafter::Absent, false, None, None, 4, Some(&plan), ctx).unwrap();
+        let (off, total_off) = plan_report_for(Drafter::Absent, WeightMode::Bf16, None, None, 4, None, ctx).unwrap();
+        let (on, total_on) = plan_report_for(Drafter::Absent, WeightMode::Bf16, None, None, 4, Some(&plan), ctx).unwrap();
         assert_eq!((off.part_bytes(PARK_PART), on.part_bytes(PARK_PART)), (0, 2 * slot));
         assert_eq!(total_on - total_off, 2 * slot);
         assert_eq!(on.total_bytes() - off.total_bytes(), 2 * slot);
@@ -2209,10 +2263,12 @@ mod tests {
             mode_of(&cfg(1, spec(dflash2(), &[15]))),
             Ok((Mode::Assistant, Some(dir.clone())))
         );
-        // One lane, one width, and only the two wired proposal sources.
+        assert_eq!(mode_of(&cfg(8, spec(dflash2(), &[15]))), Ok((Mode::Assistant, Some(dir.clone()))));
+        // One width, a seed on one lane, and only the two wired proposal sources.
         for bad in [
             cfg(2, spec(SpecMethod::DFusion, &[15])),
-            cfg(8, spec(dflash2(), &[15])),
+            cfg(8, spec(dflash2(), &[7])),
+            cfg(1, spec(SpecMethod::Assistant { draft_model: dir.clone() }, &[15])),
             cfg(1, spec(SpecMethod::DFusion, &[7])),
             cfg(1, spec(SpecMethod::DFusion, &[15, 7])),
             cfg(1, spec(dflash2(), &[16])),
@@ -2270,24 +2326,27 @@ mod tests {
         assert!(with_draft > plain + (4 << 30), "{with_draft} vs {plain}");
         assert!(with_draft < 96 << 30);
         for draft in [false, true] {
-            for fp8 in [false, true] {
-                let drafter = Drafter::resolve(draft, fp8, None);
-                let (report, total) = plan_report_for(drafter, fp8, None, None, 0, None, MAX_CTX).unwrap();
+            for wmode in [WeightMode::Bf16, WeightMode::Fp8, WeightMode::Lbf16] {
+                let drafter = Drafter::resolve(draft, wmode.is_fp8(), None);
+                let (report, total) = plan_report_for(drafter, wmode, None, None, 0, None, MAX_CTX).unwrap();
                 assert_eq!(report.total_bytes(), total);
-                assert_eq!(total, serving_bytes_mode(drafter, fp8, MAX_CTX));
+                assert_eq!(total, serving_bytes_mode(drafter, wmode, MAX_CTX));
                 let [_, _, _, scratch, reserve] = report.totals();
                 assert!(scratch > 0 && reserve >= SESSION_BYTES);
             }
         }
-        let (plain_plan, _) = plan_report_for(Drafter::Absent, false, None, None, 0, None, MAX_CTX).unwrap();
-        let (draft_plan, _) = plan_report_for(Drafter::Bf16, false, None, None, 0, None, MAX_CTX).unwrap();
+        let (plain_plan, _) = plan_report_for(Drafter::Absent, WeightMode::Bf16, None, None, 0, None, MAX_CTX).unwrap();
+        let (draft_plan, _) = plan_report_for(Drafter::Bf16, WeightMode::Bf16, None, None, 0, None, MAX_CTX).unwrap();
         assert!(draft_plan.total_bytes() > plain_plan.total_bytes() + (4 << 30));
-        // FP8 dense projections free about 23 GiB (25 GB) of HBM.
+        // FP8 dense projections free about 23 GiB (25 GB) of HBM; LBF16 frees ~10.9 GiB losslessly.
         let mut c = cfg(1, None);
         c.max_ctx = u64::from(MAX_CTX);
         c.precision = WeightPrecision::Fp8;
         let fp8 = serving_bytes_for(&c, false).unwrap();
         assert!(fp8 + (23 << 30) < plain, "{fp8} vs {plain}");
+        c.precision = WeightPrecision::Lbf16;
+        let lbf16 = serving_bytes_for(&c, false).unwrap();
+        assert!(lbf16 + (10 << 30) + (800 << 20) < plain && lbf16 > fp8, "{lbf16} vs {plain} / {fp8}");
     }
 
     // A context the card can hold loads whatever prompt reuse was asked for beside it.
@@ -2296,7 +2355,7 @@ mod tests {
         let mut c = cfg(1, spec(SpecMethod::DFlash2 { draft_model: PathBuf::from("assistant") }, &[15]));
         c.max_ctx = u64::from(MAX_CTX);
         c.prefix_slots = 8;
-        let plan = |n| plan_report_for(Drafter::Bf16, false, None, None, n, None, MAX_CTX).unwrap().1;
+        let plan = |n| plan_report_for(Drafter::Bf16, WeightMode::Bf16, None, None, n, None, MAX_CTX).unwrap().1;
         let kept = |c: &EngineConfig, card| kept_beside(c, false, || card).unwrap().prefix_slots;
         for (card, n) in [(plan(8), 8), (plan(8) - 1, 7), (plan(3), 3), (plan(1) - 1, 0), (plan(0), 0)] {
             assert_eq!(kept(&c, Some(card)), n, "{card}");
@@ -2392,6 +2451,20 @@ mod tests {
         c.precision = WeightPrecision::Fp8;
         c.fp8_calibrate = true;
         assert!(descriptor(&c).unwrap_err().contains("calibration"));
+        // LBF16 refuses batched lanes, FP8 calibration, and FP8 activation scales before opening a card.
+        let mut c = cfg(2, None);
+        c.max_ctx = 4096;
+        c.precision = WeightPrecision::Lbf16;
+        assert!(descriptor(&c).unwrap_err().contains("1 lane"));
+        assert!(serving_bytes_for(&c, false).unwrap_err().contains("1 lane"));
+        let mut c = cfg(1, None);
+        c.precision = WeightPrecision::Lbf16;
+        c.fp8_calibrate = true;
+        assert!(descriptor(&c).unwrap_err().contains("lbf16"));
+        let mut c = cfg(1, None);
+        c.precision = WeightPrecision::Lbf16;
+        c.fp8_act = Some(PathBuf::from("scales.txt"));
+        assert!(descriptor(&c).unwrap_err().contains("--fp8-act"));
     }
 
     // The taps add their kept planes and the readers' workspace, itemised,
@@ -2399,15 +2472,23 @@ mod tests {
     #[test]
     fn tapped_plans_itemise_the_kept_planes_and_the_reader_workspace() {
         let model = super::super::taps::model;
-        for (draft, fp8) in [(false, false), (true, false), (false, true), (true, true)] {
-            let draft = Drafter::resolve(draft, fp8, None);
-            let (plain, plain_total) = plan_report_for(draft, fp8, None, None, 0, None, 262_144).unwrap();
+        for (draft, wmode) in [
+            (false, WeightMode::Bf16),
+            (true, WeightMode::Bf16),
+            (false, WeightMode::Fp8),
+            (true, WeightMode::Fp8),
+            (false, WeightMode::Lbf16),
+            (true, WeightMode::Lbf16),
+        ] {
+            let draft = Drafter::resolve(draft, wmode.is_fp8(), None);
+            let (plain, plain_total) = plan_report_for(draft, wmode, None, None, 0, None, 262_144).unwrap();
             for (radar, hidden) in [(true, true), (true, false), (false, true), (false, false)] {
                 let plan = DirectPlan::planned(model(), 262_144, radar, hidden, true).unwrap();
-                let (report, total) = plan_report_for(draft, fp8, Some(&plan), None, 0, None, 262_144).unwrap();
+                let (report, total) = plan_report_for(draft, wmode, Some(&plan), None, 0, None, 262_144).unwrap();
                 assert!(report.matches_plan(total));
                 let work = super::super::taps::workspace_bytes(Some(&plan)).unwrap();
-                assert_eq!(work == 0, !radar && !hidden);
+                assert_eq!(plan.workspace_hbm_bytes() == 0, !radar && !hidden);
+                assert!(plan.cells_hbm_bytes() > 0 && work == plan.hbm_bytes().next_multiple_of(4096));
                 let kept = total - plain_total - work;
                 // 52 block planes of 16 rows, and the two query blocks.
                 let planes = 52 * 16 * 2 * u64::from(HIDDEN);
@@ -2730,10 +2811,17 @@ mod tests {
 
     #[test]
     fn steered_plan_itemises_buffers_for_one_and_several_lanes() {
-        for (draft, fp8) in [(false, false), (true, false), (false, true), (true, true)] {
-            let drafter = Drafter::resolve(draft, fp8, None);
-            let (plain, plain_total) = plan_report_for_steer(drafter, fp8, None, None, 0, None, 262_144, None).unwrap();
-            let (steered, steered_total) = plan_report_for_steer(drafter, fp8, None, None, 0, None, 262_144, Some(26)).unwrap();
+        for (draft, mode) in [
+            (false, WeightMode::Bf16),
+            (true, WeightMode::Bf16),
+            (false, WeightMode::Fp8),
+            (true, WeightMode::Fp8),
+            (false, WeightMode::Lbf16),
+            (true, WeightMode::Lbf16),
+        ] {
+            let drafter = Drafter::resolve(draft, mode.is_fp8(), None);
+            let (plain, plain_total) = plan_report_for_steer(drafter, mode, None, None, 0, None, 262_144, None).unwrap();
+            let (steered, steered_total) = plan_report_for_steer(drafter, mode, None, None, 0, None, 262_144, Some(26)).unwrap();
             assert!(steered.matches_plan(steered_total));
             assert!(steered.part_bytes("steer-direction") > 0);
             assert!(steered.part_bytes("steer-workspace") > 0);

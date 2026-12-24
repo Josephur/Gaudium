@@ -112,12 +112,27 @@ impl<'a> Places<'a> {
         let name = (self.names.query_name)(unit);
         (0..self.caches.len()).map(|lane| Self::row_of(&self.shared, each, &format!("s{lane}_{name}"))).collect()
     }
+
+    /// Routed expert IDs (`[top_k, rows]` i32) of layer `unit` in a step one lane takes alone.
+    fn routes_own(&self, unit: u64, rows: u32) -> Answered<Span> {
+        Self::row_of(&self.own, rows, &format!("L{unit}_rid"))
+    }
+
+    /// Routed expert IDs (`[top_k, lanes * each]` i32) of layer `unit` in a shared step,
+    /// trimmed to the active lanes in lane order.
+    // TODO(rusty-bends-overhaul): the route rows of the active lanes alone, in their order.
+    fn routes_of_all(&self, unit: u64, each: u32, top_k: usize) -> Answered<Span> {
+        let all = Self::row_of(&self.shared, each, &format!("L{unit}_rid"))?;
+        let bytes = self.caches.len() as u64 * u64::from(each) * top_k as u64 * 4;
+        all.subspan(0, bytes).map_err(|e| e.to_string())
+    }
 }
 
 /// [`Places`] in the buffers of a load.
 struct Rows<'a> {
     at: Places<'a>,
     buf: Buffers,
+    top_k: usize,
 }
 
 impl Rows<'_> {
@@ -163,6 +178,14 @@ impl TapSource for Rows<'_> {
     fn query_of_all(&self, unit: u64, each: u32) -> Answered<Vec<View>> {
         self.at.query_of_all(unit, each)?.into_iter().map(|q| self.view(Ok(q))).collect()
     }
+
+    fn routes(&self, unit: u64, _: usize, rows: u32, _: bool) -> Answered<Option<View>> {
+        self.view(self.at.routes_own(unit, rows)).map(Some)
+    }
+
+    fn routes_of_all(&self, unit: u64, each: u32) -> Answered<Option<View>> {
+        self.view(self.at.routes_of_all(unit, each, self.top_k)).map(Some)
+    }
 }
 
 /// Starts the readers of `plan`, after the cores of the open session were `verified` and before the first
@@ -171,9 +194,10 @@ pub(super) fn bind(plan: DirectPlan, s: &mut Session<'_, '_>, setup: &Setup, che
     let (lanes, _) = setup.lanes.as_ref().ok_or("a load of one lane")?;
     let names = plan.model().clone();
     let at = Places::of(lanes, &setup.plans, &names, s.buf.model.span(), s.buf.scratch.span(), s.buf.sram.map(|b| b.span()))?;
-    // (a step of several lanes shows the observatory the rows of its layers, not their experts)
-    let watched = Watched::dense(checkpoint, setup.plans[0].weight_format(), LAYERS, names.hidden_stride);
-    LaneTaps::bind(plan, &Rows { at, buf: s.buf }, watched, s.s, verified)
+    let experts = setup.plans[0].experts.experts as usize;
+    let top_k = setup.plans[0].experts.routes as usize;
+    let watched = Watched::routed_with_peaks(checkpoint, setup.plans[0].weight_format(), LAYERS, experts, top_k, names.hidden_stride);
+    LaneTaps::bind(plan, &Rows { at, buf: s.buf, top_k }, watched, s.s, verified)
 }
 
 #[cfg(test)]
@@ -190,8 +214,8 @@ mod tests {
             let spec = spec(fp8);
             let rows = widest(lanes, drafter.is_some()).unwrap();
             let taps = DirectPlan::planned_lanes(tap_model(&spec), ctx, Watching { count: lanes, rows }, true, true, true).unwrap();
-            let (widths, plan, memory) = plans(&spec, lanes, ctx, false, 1, drafter, Some(&taps)).unwrap();
-            let (_, _, without) = plans(&spec, lanes, ctx, false, 1, drafter, None).unwrap();
+            let (widths, plan, memory) = plans(&spec, lanes, ctx, false, 1, drafter, Some(&taps), None).unwrap();
+            let (_, _, without) = plans(&spec, lanes, ctx, false, 1, drafter, None, None).unwrap();
             let nic = |m: &Memory| m.report.part_bytes("NIC");
             assert_eq!((nic(&memory), nic(&without)), (taps.hbm_bytes(), 0), "the plan counts the readers, and none where there are none");
             let one = &widths[0].layout;
@@ -227,6 +251,8 @@ mod tests {
                     assert_eq!(stable(&step, &format!("s{lane}_{}", (names.kcache_name)(unit))).unwrap(), keys[lane]);
                 }
                 assert!(one_buffer(&layers(&|l| at.hidden_of_all(l, each).unwrap())), "the observatory copies a step's rows out of one buffer");
+                let rids = layers(&|l| at.routes_of_all(l, each, 8).unwrap());
+                assert!(rids.iter().all(|r| r.bytes() == lanes * u64::from(each) * 32 && scratch.contains(*r)));
             }
             assert_eq!(at.own.iter().map(|s| u64::from(s.0)).collect::<Vec<_>>(), if drafter.is_some() { VERIFY.to_vec() } else { vec![] });
             for &(rows, _) in &at.own {
@@ -234,6 +260,11 @@ mod tests {
                 assert_eq!(of(&names.query_name, unit).bytes(), u64::from(rows) * query_row);
                 assert_eq!(of(&names.hidden_name, probe).bytes(), u64::from(rows) * hidden_row);
                 assert!(one_buffer(&layers(&|l| of(&names.hidden_name, l))), "{rows} rows alone");
+                for l in 0..LAYERS as u64 {
+                    let rid = at.routes_own(l, rows).unwrap();
+                    assert_eq!(rid.bytes(), u64::from(rows) * 32);
+                    assert!(scratch.contains(rid) || sram.is_some_and(|c| c.contains(rid)));
+                }
             }
         }
     }

@@ -4,16 +4,16 @@
 //! and leaves a plain one as it is when its word is zero (`direct_experts::routes`). So the place of a
 //! pass's words follows from the descriptors before it in its program, known once the program is whole.
 use super::{Call, Element, Library, Lower, NodeIoView, Result, Section};
-use crate::engine::direct_experts::{self, rows::Rows, Buffers, Layer, Pass, SlotShape, Step};
-use g2cf_exec::packets::dag::CompactTrain;
+use crate::engine::{direct_abi::Pinned, direct_experts::{self, rows::Rows, Buffers, Layer, Pass, SlotShape, Step}};
+use g2cf_exec::{arena::Span, packets::dag::CompactTrain, tpc::{IndexSpace, U32Slice}};
 use std::{collections::BTreeMap, path::Path};
 
 #[cfg(test)]
 pub(in super::super) use crate::engine::direct_experts::routes::ROUTE_ARENA;
-pub(super) use crate::engine::direct_experts::routes::Routes;
+pub(in super::super) use crate::engine::direct_experts::routes::Routes;
 
 /// A pass whose calls hold their places in a section.
-pub(super) struct Waiting {
+pub(in super::super) struct Waiting {
     section: usize,
     start: usize,
     pass: Pass,
@@ -21,13 +21,99 @@ pub(super) struct Waiting {
 }
 
 impl Waiting {
-    /// Follows its section into another one: `map` has the new section of each old one, and the
-    /// calls before it there.
-    pub(super) fn moved(&mut self, map: &[(usize, usize)]) -> Result<()> {
-        let &(to, at) = map.get(self.section).ok_or("experts without their section")?;
-        self.section = to;
-        self.start += at;
-        Ok(())
+    /// Keeps the places of the pass behind `calls`, those of section `section` so far.
+    pub(in super::super) fn behind(calls: &mut Vec<Call>, section: usize, pass: Pass, layer: Layer) -> Self {
+        let start = calls.len();
+        // (each place counts the descriptors its call will have)
+        calls.extend(pass.labels(layer.scales.is_some()).iter().map(|l| Call::Waiting(descriptors(pass, l))));
+        Self { section, start, pass, layer }
+    }
+
+    /// The same pass where its section's calls went behind `by` others of section `section`.
+    pub(in super::super) fn moved(self, section: usize, by: usize) -> Self {
+        Self { section, start: self.start + by, ..self }
+    }
+}
+
+/// Where the passes of a load find the route words of their program and their kernels.
+pub(in super::super) trait Words {
+    /// The first word of a program with these descriptors, plain and routed in turn.
+    fn table(&mut self, shape: Vec<u32>) -> Result<u64>;
+    fn storage(&self) -> Result<Span>;
+    fn kernel(&mut self, p: Pinned, words: Option<U32Slice>) -> Result<usize>;
+}
+
+/// Those of a library that is not staged yet, with the directory of its kernels.
+impl Words for (&mut Library, &Path) {
+    fn table(&mut self, shape: Vec<u32>) -> Result<u64> {
+        self.0.routes.table(shape)
+    }
+    fn storage(&self) -> Result<Span> {
+        self.0.routes.storage()
+    }
+    fn kernel(&mut self, p: Pinned, words: Option<U32Slice>) -> Result<usize> {
+        self.0.texts.load_pinned(p, words, self.1)
+    }
+}
+
+type Key = (&'static str, IndexSpace, Option<U32Slice>);
+
+/// What a library gave the passes of some programs before it was staged, for the same programs later.
+#[derive(Default)]
+pub(in super::super) struct Taken {
+    storage: Option<Span>,
+    tables: BTreeMap<Vec<u32>, u64>,
+    kernels: Vec<(Key, usize)>,
+}
+
+impl Taken {
+    /// The kernels the passes run.
+    pub(in super::super) fn files(&self) -> usize {
+        self.kernels.iter().map(|k| k.0.0).collect::<std::collections::BTreeSet<_>>().len()
+    }
+}
+
+/// A library whose answers are written down.
+pub(in super::super) struct Taking<'a>(pub &'a mut Library, pub &'a Path, pub &'a mut Taken);
+
+impl Words for Taking<'_> {
+    fn table(&mut self, shape: Vec<u32>) -> Result<u64> {
+        if let Some(&at) = self.2.tables.get(&shape) {
+            return Ok(at);
+        }
+        let at = self.0.routes.table(shape.clone())?;
+        self.2.tables.insert(shape, at);
+        Ok(at)
+    }
+    /// These programs have the addresses of a plan, where a session may have its words: only their kernels
+    /// and tables count.
+    // TODO(rusty-bends-overhaul): no program lowered through this one runs.
+    fn storage(&self) -> Result<Span> {
+        self.0.routes.stand_in()
+    }
+    fn kernel(&mut self, p: Pinned, words: Option<U32Slice>) -> Result<usize> {
+        self.2.storage = Some(self.0.routes.storage()?);
+        let slot = self.0.texts.load_pinned(p, words, self.1)?;
+        let key = (p.file, p.space, words);
+        if self.2.kernels.iter().all(|k| k.0 != key) {
+            self.2.kernels.push((key, slot));
+        }
+        Ok(slot)
+    }
+}
+
+// TODO(rusty-bends-overhaul): a program prepared from a staged library has the words and kernels it was
+// given before, or is refused.
+impl Words for &Taken {
+    fn table(&mut self, shape: Vec<u32>) -> Result<u64> {
+        self.tables.get(&shape).copied().ok_or_else(|| format!("a program of {shape:?} descriptors has no route words").into())
+    }
+    fn storage(&self) -> Result<Span> {
+        self.storage.ok_or_else(|| "no route words".into())
+    }
+    fn kernel(&mut self, p: Pinned, words: Option<U32Slice>) -> Result<usize> {
+        let key = (p.file, p.space, words);
+        self.kernels.iter().find(|k| k.0 == key).map(|k| k.1).ok_or_else(|| format!("{} was not loaded", p.file).into())
     }
 }
 
@@ -76,10 +162,7 @@ impl Lower<'_> {
             own: Buffers::cut(pass, fp8, scratch.subspan(0, own)?)?,
             lines: if lines > 0 { Some(scratch.subspan(own, lines)?) } else { None },
         };
-        let start = self.calls.len();
-        self.experts.push(Waiting { section, start, pass, layer });
-        // (each place counts the descriptors its call will have)
-        self.calls.extend(pass.labels(fp8).iter().map(|l| Call::Waiting(descriptors(pass, l))));
+        self.experts.push(Waiting::behind(&mut self.calls, section, pass, layer));
         Ok(())
     }
 }
@@ -87,7 +170,7 @@ impl Lower<'_> {
 /// Lowers the passes into their places, each section's behind the route words of its descriptors.
 // TODO(rusty-bends-overhaul): the word of descriptor `n` of a program is word `n` of its table, and
 // a pass publishes exactly the words of its own descriptors.
-pub(super) fn place(waiting: Vec<Waiting>, parts: &mut [Section], lib: &mut Library, dir: &Path) -> Result<()> {
+pub(in super::super) fn place(waiting: Vec<Waiting>, parts: &mut [Section], to: &mut dyn Words) -> Result<()> {
     let mut tables = BTreeMap::new();
     for Waiting { section, start, pass, layer } in waiting {
         let part = &mut parts[section];
@@ -103,13 +186,13 @@ pub(super) fn place(waiting: Vec<Waiting>, parts: &mut [Section], lib: &mut Libr
                     }
                     *shape.last_mut().ok_or("no descriptors")? += c.tiles() + c.routed();
                 }
-                let t = lib.routes.table(shape)?;
+                let t = to.table(shape)?;
                 tables.insert(section, t);
                 t
             }
         };
         let before: u32 = part.calls[..start].iter().map(|c| c.tiles() + c.routed()).sum();
-        let storage = lib.routes.storage()?;
+        let storage = to.storage()?;
         if part.pass.replace(pass).is_some_and(|other| other != pass) {
             return Err("expert passes of two shapes in one program".into());
         }
@@ -126,7 +209,7 @@ pub(super) fn place(waiting: Vec<Waiting>, parts: &mut [Section], lib: &mut Libr
                 Step::Routed(train, n) => Call::Routed(train, n),
                 Step::Kernel(p, args, scalars) => {
                     let words = direct_experts::published(p.file, width)?;
-                    Call::Expert(lib.texts.load_pinned(p, words, dir)?, args, scalars)
+                    Call::Expert(to.kernel(p, words)?, args, scalars)
                 }
             };
             if call.routed() != want {

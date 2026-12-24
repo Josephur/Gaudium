@@ -4,6 +4,8 @@ mod confidence;
 mod image;
 mod kept;
 mod old_rows;
+mod placed;
+pub(super) use placed::cursor;
 pub(in crate::engine::qwen4::direct) mod lanes;
 mod order;
 pub(in crate::engine::qwen4::direct) use kept::Parked;
@@ -38,12 +40,47 @@ const VOCAB: usize = 248320;
 
 pub(super) struct Part {
     pub(super) program: PreparedDag,
-    pub(super) stock: u32,
-    pub(super) batches: u32,
-    /// The layers whose experts take only the prompt's rows of a padded tile ([`Section::trimmed`]).
-    pub(super) trimmed: u32,
+    pub(super) planned: Planned,
     /// The names of its operations, when steps are to be timed (`GAUDIUM_DIRECT_STEP_PROF`).
     pub(super) names: Vec<String>,
+}
+
+/// What the report of a part has to say.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Planned {
+    /// The expert pass of a layer, and how many of them the part holds.
+    pass: Pass,
+    passes: u32,
+    /// Those whose experts take only the prompt's rows of a padded tile ([`Section::trimmed`]).
+    trimmed: u32,
+    /// The descriptors of its own.
+    stock: u32,
+}
+
+impl Planned {
+    /// `section` of a step of `rows` rows.
+    // TODO(rusty-bends-overhaul): a part holds whole passes, one for each of its layers.
+    pub(super) fn of(rows: u64, section: &Section<'_>) -> Self {
+        let stock = section.ops.iter().map(Work::stock).sum();
+        Self { pass: step_experts(rows, SlotShape::of_rows(rows)), passes: section.layers, trimmed: section.trimmed(), stock }
+    }
+
+    /// Copies, which run no matrix engine.
+    pub(super) fn copies() -> Self {
+        Self { pass: step_experts(1, SlotShape::SMALL), passes: 0, trimmed: 0, stock: 0 }
+    }
+
+    /// Refuses the report of a part that ran other descriptors than its plan has. `used`: the rows of the
+    /// step that are not padding.
+    // TODO(rusty-bends-overhaul): a report passes only with exactly the part's own descriptors and as many
+    // routed ones as its expert passes can take ([`Pass::ran_padded`]), whether the part was timed or not.
+    pub(super) fn check(&self, used: usize, r: &Ran) -> Result<()> {
+        if r.mme_passthrough != self.stock || !self.pass.ran_padded(self.passes.into(), (self.trimmed.into(), used), r.mme_patched.into(), r.mme_skipped.into()) {
+            let Self { pass, stock, .. } = self;
+            return Err(Failed::step_refused(format!("T{} step routing {}/{}/{} expected stock={stock}", pass.rows, r.mme_patched, r.mme_skipped, r.mme_passthrough)).into());
+        }
+        Ok(())
+    }
 }
 
 /// One more form of a width's attention cores.
@@ -88,9 +125,6 @@ pub(super) struct Pair<'a> {
     fronts: Vec<Front>,
     /// The first position [`Self::programs`] serve; the steps before it need a front ([`behind`]).
     from: u64,
-    // When vision is enabled, projected rows replace just the token
-    // gathers. Both paths share one target program per state parity.
-    lookup: [Option<PreparedDag>; 2],
     pub(super) storage: ResidentBuffer,
     pub(super) published: Vec<u32>,
     /// Shows the observatory the experts [`Self::programs`] published ([`taps::Observation`]; `None`: it is
@@ -181,25 +215,26 @@ impl<'a> Pair<'a> {
         auth: &Auth<'_>,
         prefill_commit: bool,
     ) -> Result<Self> {
-        Self::with_vision(s, &mut Code::default(), lease, buf, p, auth, false, prefill_commit, &[false, true], Cores::Inside)
+        Self::prepare(s, &mut Code::default(), lease, buf, p, auth, prefill_commit, &[false, true], Cores::Inside, None)
     }
 
-    fn with_vision(
+    #[allow(clippy::too_many_arguments)]
+    fn prepare(
         s: &mut DagSession,
         code: &mut Code,
         lease: &Lease,
         buf: Buffers,
         p: &'a RowsPlan,
         auth: &Auth<'_>,
-        vision: bool,
         prefill_commit: bool,
         // The state parities to prepare programs for ([`settle`]: a prompt width that commits
         // its state needs only the even one).
         parities: &[bool],
         cores: Cores,
+        steer: Option<SteerBind>,
     ) -> Result<Self> {
         let own = own_span(buf, p)?;
-        Self::of_lanes(s, code, lease, buf, p, auth, vision, prefill_commit, parities, cores, &[own])?.pop().ok_or_else(|| "no programs".into())
+        Self::of_lanes(s, code, lease, buf, p, auth, prefill_commit, parities, cores, &[own], steer)?.pop().ok_or_else(|| "no programs".into())
     }
 
     /// One pair for each of `owns`, the places of a lane's caches, states and step I/O. The lanes'
@@ -214,15 +249,15 @@ impl<'a> Pair<'a> {
         buf: Buffers,
         p: &'a RowsPlan,
         auth: &Auth<'_>,
-        vision: bool,
         prefill_commit: bool,
         parities: &[bool],
         cores: Cores,
         owns: &[Span],
+        steer: Option<SteerBind>,
     ) -> Result<Vec<Self>> {
         let bind = |&own: &Span| p.bind_lane(buf.model.span(), own, buf.scratch.span(), buf.sram.map(|b| b.span()));
         let binds = owns.iter().map(bind).collect::<std::result::Result<Vec<_>, _>>()?;
-        Self::of_bindings(s, code, lease, buf, p, auth, vision, prefill_commit, parities, cores, &binds)
+        Self::of_bindings(s, code, lease, buf, p, auth, prefill_commit, parities, cores, &binds, steer)
     }
 
     /// One pair for each of `binds`, which are bindings of `p`.
@@ -234,11 +269,11 @@ impl<'a> Pair<'a> {
         buf: Buffers,
         p: &'a RowsPlan,
         auth: &Auth<'_>,
-        vision: bool,
         prefill_commit: bool,
         parities: &[bool],
         cores: Cores,
         binds: &[RowsBindings<'a>],
+        steer: Option<SteerBind>,
     ) -> Result<Vec<Self>> {
         let t = p.rows;
         let storage = s.alloc_compact_routes(route_bytes(p)?)?;
@@ -249,7 +284,7 @@ impl<'a> Pair<'a> {
             id_lines: buf.ids.span().subspan(0, line_bytes(t))?,
             prefill_commit,
         }
-        .lower_paired(storage.span(), cores.reach(p))?;
+        .lower_paired_steered(storage.span(), cores.reach(p), steer)?;
         let layout = window::pack(&seq.ops, auth)?;
         let entries = window::entries(&layout, auth)?;
         let mut set = Active::new();
@@ -258,7 +293,7 @@ impl<'a> Pair<'a> {
         stage_into(&mut set, s, code, lease, auth.iter().filter(|(name, _)| used(name)), &entries)?;
         let mut lanes: Vec<Self> = Vec::new();
         for &b in binds {
-            match Self::of_lane(s, lease, buf, p, &set, vision, prefill_commit, parities, cores, storage, b) {
+            match Self::of_lane(s, lease, buf, p, &set, prefill_commit, parities, cores, storage, b, steer) {
                 Ok(pair) => lanes.push(pair),
                 Err(e) => {
                     let cleanup = super::cleanup::release_all(lanes, |pair| pair.release(s));
@@ -277,16 +312,15 @@ impl<'a> Pair<'a> {
         buf: Buffers,
         p: &'a RowsPlan,
         set: &Active<'_>,
-        vision: bool,
         prefill_commit: bool,
         parities: &[bool],
         built: Cores,
         storage: ResidentBuffer,
         bindings: RowsBindings<'a>,
+        steer: Option<SteerBind>,
     ) -> Result<Self> {
         let t = p.rows;
         let width = rows::Rows::new(t.min(8).try_into()?)?;
-        let mut lookup = [None, None];
         // TODO(rusty-bends-overhaul): own each section before readback, so
         // failing either parity also unwinds the partially built parity.
         let mut pairs = [Vec::new(), Vec::new()];
@@ -303,7 +337,7 @@ impl<'a> Pair<'a> {
                     id_lines: buf.ids.span().subspan(0, line_bytes(t))?,
                     prefill_commit,
                 };
-                let seq = b.lower_paired(storage.span(), built.reach(p))?;
+                let seq = b.lower_paired_steered(storage.span(), built.reach(p), steer)?;
                 let curr = (seq.stock, seq.published.clone(), seq.commits);
                 if counts.as_ref().is_some_and(|c| c != &curr) {
                     return Err("route offset drift".into());
@@ -318,24 +352,8 @@ impl<'a> Pair<'a> {
                 }
                 let parts = &mut pairs[usize::from(odd)];
                 cores.clear();
-                for mut section in seq.split(p, built.apart())? {
+                for section in seq.split(p, built.apart())? {
                     lease.before_program()?;
-                if vision && t == image::ROWS as u64 && parts.is_empty() {
-                    let prefix = image::split_lookup(&mut section, t)?;
-                    let dag = s.prepare_tiled_mixed_pipeline(|binder| {
-                        let nodes = prefix.iter().map(|op| {
-                            Ok(Node { op: op.bind(binder, set)?, after: vec![] })
-                        }).collect::<Result<Vec<_>>>()?;
-                        binder.with_tiled_dependencies(nodes)
-                    }).map_err(|e| format!("prepare token gathers T{t} odd={odd}: {e}"))?;
-                    lookup[usize::from(odd)] = Some(dag);
-                    let dag = lookup[usize::from(odd)].as_ref().ok_or("missing token gather prefix")?;
-                    if dag.uses_compact_mme() || dag.increments() == 0 {
-                        return Err("invalid token gather prefix".into());
-                    }
-                    s.verify_program(dag)?;
-                }
-
                     let name = format!("T{t} odd={odd} part {}", parts.len());
                     let first = parts.len();
                     parts.extend(prepare_part(s, set, &section, &mut tiles, &name, t)?);
@@ -353,7 +371,7 @@ impl<'a> Pair<'a> {
             Ok(value) => value,
             Err(e) => {
                 let cleanup = super::cleanup::release_all(
-                    pairs.into_iter().flatten().map(|part| part.program).chain(lookup.into_iter().flatten()),
+                    pairs.into_iter().flatten().map(|part| part.program),
                     |p| s.release(p),
                 );
                 return super::cleanup::finish(Err(e), "release incomplete pair", cleanup);
@@ -367,7 +385,6 @@ impl<'a> Pair<'a> {
             forms: Vec::new(),
             fronts: Vec::new(),
             from: behind(p).map_or(0, |_| p.groups_until()),
-            lookup,
             storage,
             published,
             observer: None,
@@ -381,7 +398,7 @@ impl<'a> Pair<'a> {
         let forms = self.forms.into_iter().flat_map(|form| form.cores).flatten();
         let fronts = self.fronts.into_iter().flat_map(Front::into_programs);
         super::cleanup::release_all(
-            even.into_iter().chain(odd).chain(forms).map(|part| part.program).chain(fronts).chain(self.lookup.into_iter().flatten()).chain(self.observer),
+            even.into_iter().chain(odd).chain(forms).map(|part| part.program).chain(fronts).chain(self.observer),
             |p| s.release(p),
         )
     }
@@ -438,10 +455,9 @@ impl<'a> Pair<'a> {
             match added {
                 Ok(()) => self.forms.push(Form { reach, cores }),
                 Err(e) => {
-                    let short = short_of_pages(&e.to_string());
                     let cleanup = super::cleanup::release_all(cores.into_iter().flatten().map(|part| part.program), |p| s.release(p));
                     return match super::cleanup::finish(Err(e), "release incomplete attention form", cleanup) {
-                        Err(_) if short => Ok(n),
+                        Err(e) if short_of_pages(&e.to_string()) => Ok(n),
                         other => other,
                     };
                 }
@@ -455,18 +471,18 @@ impl<'a> Pair<'a> {
     // TODO(rusty-bends-overhaul): a front is added whole or not at all, computes what the step of
     // the whole context does for every tile that ends inside it, and publishes its routes into
     // words of its own, which its own observer reads where the load has a `watch`.
-    fn add_front(&mut self, s: &mut DagSession, code: &mut Code, lease: &Lease, buf: Buffers, lib: &Library, reach: Reach, watch: Option<&taps::Observation>) -> Result<bool> {
-        let Some(Made { programs, words, published }) = self.step_to(s, code, lease, buf, lib, reach)? else { return Ok(false) };
+    #[allow(clippy::too_many_arguments)]
+    fn add_front(&mut self, s: &mut DagSession, code: &mut Code, lease: &Lease, buf: Buffers, lib: &Library, reach: Reach, watch: Option<&taps::Observation>, steer: Option<SteerBind>) -> Result<bool> {
+        let Some(Made { programs, words, published }) = self.step_to(s, code, lease, buf, lib, reach, steer)? else { return Ok(false) };
         match watch.map(|w| w.program(s, self.plan.rows, 1 + self.fronts.len(), words, &published)).transpose() {
             Ok(observer) => {
                 self.fronts.push(Front { reach, programs, observer });
                 Ok(true)
             }
             Err(e) => {
-                let short = short_of_pages(&e.to_string());
                 let cleanup = super::cleanup::release_all(programs.into_iter().flatten().map(|part| part.program), |p| s.release(p));
                 match super::cleanup::finish(Err(e), "release a front without its observer", cleanup) {
-                    Err(_) if short => Ok(false),
+                    Err(e) if short_of_pages(&e.to_string()) => Ok(false),
                     other => other,
                 }
             }
@@ -477,7 +493,8 @@ impl<'a> Pair<'a> {
     /// they serve every position.
     // TODO(rusty-bends-overhaul): afterwards the pair serves every step inside the context, and its
     // observer reads the words these programs write, or the load fails.
-    fn serve_all(&mut self, s: &mut DagSession, code: &mut Code, lease: &Lease, buf: Buffers, lib: &Library, watch: Option<&taps::Observation>) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn serve_all(&mut self, s: &mut DagSession, code: &mut Code, lease: &Lease, buf: Buffers, lib: &Library, watch: Option<&taps::Observation>, steer: Option<SteerBind>) -> Result<()> {
         if self.from == 0 {
             return Ok(());
         }
@@ -485,7 +502,7 @@ impl<'a> Pair<'a> {
         let old = std::mem::take(&mut self.programs);
         let lens = old.each_ref().map(Vec::len);
         super::cleanup::release_all(old.into_iter().flatten().map(|part| part.program).chain(self.observer.take()), |p| s.release(p))?;
-        let made = self.step_to(s, code, lease, buf, lib, reach)?.ok_or("no command pages for the reply steps of the whole context")?;
+        let made = self.step_to(s, code, lease, buf, lib, reach, steer)?.ok_or("no command pages for the reply steps of the whole context")?;
         (self.programs, self.storage, self.published) = (made.programs, made.words, made.published);
         self.observer = watch.map(|w| w.program(s, self.plan.rows, 0, self.storage, &self.published)).transpose()?;
         if self.programs.each_ref().map(Vec::len) != lens {
@@ -496,7 +513,8 @@ impl<'a> Pair<'a> {
     }
 
     /// The programs of [`Self::add_front`] (`None`: no command pages for them).
-    fn step_to(&self, s: &mut DagSession, code: &mut Code, lease: &Lease, buf: Buffers, lib: &Library, reach: Reach) -> Result<Option<Made>> {
+    #[allow(clippy::too_many_arguments)]
+    fn step_to(&self, s: &mut DagSession, code: &mut Code, lease: &Lease, buf: Buffers, lib: &Library, reach: Reach, steer: Option<SteerBind>) -> Result<Option<Made>> {
         let p = self.plan;
         if self.cores.contains(&true) || !self.forms.is_empty() || p.prompt_only {
             return Err("a front belongs to a step in whole programs of both parities".into());
@@ -516,7 +534,7 @@ impl<'a> Pair<'a> {
                 id_lines: buf.ids.span().subspan(0, line_bytes(p.rows))?,
                 prefill_commit: self.commits,
             }
-            .lower_paired(storage.span(), reach)
+            .lower_paired_steered(storage.span(), reach, steer)
         };
         let steps = [step(false)?, step(true)?];
         if steps[0].published != steps[1].published || steps.iter().any(|seq| seq.commits != self.commits) {
@@ -529,12 +547,8 @@ impl<'a> Pair<'a> {
         let added = (|| -> Result<()> {
             let set = stage(s, code, lease, &auth, &entries)?;
             for (parity, seq) in steps.iter().enumerate() {
-                for mut section in seq.sections(p)? {
+                for section in seq.sections(p)? {
                     lease.before_program()?;
-                    if self.lookup[parity].is_some() && programs[parity].is_empty() {
-                        // (the token gathers are the width's own program)
-                        image::split_lookup(&mut section, p.rows)?;
-                    }
                     let name = format!("T{} odd={parity} front {}", p.rows, reach.until);
                     let mut tiles = PIECE_TILES;
                     for part in prepare_part(s, &set, &section, &mut tiles, &name, p.rows)? {
@@ -553,10 +567,9 @@ impl<'a> Pair<'a> {
             let [even, _] = steps;
             return Ok(Some(Made { programs, words: storage, published: even.published }));
         };
-        let short = short_of_pages(&e.to_string());
         let cleanup = super::cleanup::release_all(programs.into_iter().flatten().map(|part| part.program), |p| s.release(p));
         match super::cleanup::finish(Err(e), "release incomplete front", cleanup) {
-            Err(_) if short => Ok(None),
+            Err(e) if short_of_pages(&e.to_string()) => Ok(None),
             other => other.map(|()| None),
         }
     }
@@ -602,9 +615,6 @@ impl<'a> Pair<'a> {
         Ok(core.ok_or("a step without this attention core")?)
     }
     fn verify(&self, s: &mut DagSession) -> Result<()> {
-        for dag in self.lookup.iter().flatten() {
-            s.verify_program(dag)?;
-        }
         let forms = self.forms.iter().flat_map(|form| form.cores.iter().flatten());
         let fronts = self.fronts.iter().flat_map(|front| front.programs.iter().flatten());
         for part in self.programs.iter().flatten().chain(forms).chain(fronts) {
@@ -716,7 +726,7 @@ fn prepare_part(s: &mut DagSession, set: &Active<'_>, section: &Section<'_>, til
         |s, part| {
             let free = s.free_command_pages();
             let program = prepare(s, set, part).map_err(|e| format!("prepare {name} ({} nodes, {free} pages available): {e}", part.ops.len()))?;
-            Ok(Part { program, stock: part.ops.iter().map(Work::stock).sum(), batches: part.layers * route_batches(t) as u32, trimmed: part.trimmed(), names: if direct_trace::step_prof() { part.labels.to_vec() } else { vec![] } })
+            Ok(Part { program, planned: Planned::of(t, part), names: if direct_trace::step_prof() { part.labels.to_vec() } else { vec![] } })
         },
         |s, parts| super::cleanup::release_all(parts.into_iter().map(|part| part.program), |p| s.release(p)),
     )
@@ -757,6 +767,124 @@ fn check_plan(dag: &PreparedDag, experts: bool) -> Result<()> {
     Ok(())
 }
 
+/// Device state for single-lane activation steering on Qwen4 Direct.
+pub(super) struct SteerDevice {
+    pub(super) plan: crate::engine::direct_steer::SteerPlan,
+    pub(super) buf: ResidentBuffer,
+    pub(super) arena: SteerArena,
+    pub(super) cached_dose: f32,
+    pub(super) verify: bool,
+    pub(super) verify_steps: u64,
+    pub(super) verify_rows: u64,
+    pub(super) verify_mismatches: u64,
+}
+
+impl SteerDevice {
+    fn open(s: &mut DagSession, lease: &Lease, plan: &crate::engine::direct_steer::SteerPlan, max_rows: u64) -> Result<Self> {
+        lease.verify()?;
+        let total = SteerArena::total_bytes(max_rows)?;
+        let buf = s.alloc_hbm(total)?;
+        let arena = SteerArena::cut(plan.layer, buf.span(), max_rows)?;
+        let trigger = &plan.steering.patch.layers[plan.steering.patch.trigger];
+        let dir_bytes = crate::engine::direct_steer::direction_bytes(&trigger.dir.direction, STEER_HIDDEN)?;
+        s.upload_range(buf, arena.dir.address() - buf.address(), &dir_bytes)?;
+        let zero = crate::engine::direct_steer::dose_cell_bytes(0.0);
+        s.upload_range(buf, arena.dose.address() - buf.address(), &zero)?;
+        if s.download_range(buf, arena.dir.address() - buf.address(), STEER_DIR_BYTES)? != dir_bytes
+            || s.download_range(buf, arena.dose.address() - buf.address(), crate::engine::direct_steer::DOSE_CELL_BYTES)? != zero
+        {
+            return Err("Qwen4 Direct steering upload readback mismatch".into());
+        }
+        Ok(Self {
+            plan: plan.clone(),
+            buf,
+            arena,
+            cached_dose: 0.0,
+            verify: crate::engine::direct_steer::verify_enabled(),
+            verify_steps: 0,
+            verify_rows: 0,
+            verify_mismatches: 0,
+        })
+    }
+
+    pub(super) fn set_dose(&mut self, s: &mut DagSession, lease: &Lease, dose: f32) -> Result<()> {
+        if self.cached_dose.to_bits() == dose.to_bits() {
+            return Ok(());
+        }
+        // Invalidate before upload so a failed H2D never leaves a stale cached value.
+        self.cached_dose = f32::NAN;
+        lease.verify()?;
+        let bytes = crate::engine::direct_steer::dose_cell_bytes(dose);
+        let off = self.arena.dose.address() - self.buf.address();
+        s.upload_range(self.buf, off, &bytes)?;
+        self.cached_dose = dose;
+        Ok(())
+    }
+
+    pub(super) fn eval_auto(
+        &self,
+        s: &mut DagSession,
+        lease: &Lease,
+        reading: Option<usize>,
+        rel_row: usize,
+    ) -> Result<crate::engine::direct_steer::AutoVerdict> {
+        lease.verify()?;
+        let span = self.arena.row_span(rel_row as u64)?;
+        let off = span.address() - self.buf.address();
+        let row = s.download_range(self.buf, off, span.bytes())?;
+        Ok(crate::engine::direct_steer::eval_prompt_verdict(
+            &self.plan.steering.patch,
+            reading,
+            &row,
+        )?)
+    }
+
+    fn verify_step(&mut self, s: &mut DagSession, lease: &Lease, buf: Buffers, r_out: Span, rows: usize) -> Result<()> {
+        if !self.verify || rows == 0 {
+            return Ok(());
+        }
+        lease.verify()?;
+        let len = (rows as u64) * STEER_ROW_BYTES;
+        let x_off = self.arena.input.address() - self.buf.address();
+        let x = s.download_range(self.buf, x_off, len)?;
+        let y = buf.read(s, r_out.subspan(0, len)?)?;
+        let trigger = &self.plan.steering.patch.layers[self.plan.steering.patch.trigger];
+        let doses = vec![self.cached_dose; rows];
+        let label = format!("Qwen4 Direct layer {}", self.arena.layer);
+        match crate::engine::direct_steer::verify_rows_exact(
+            &label,
+            &x,
+            &y,
+            STEER_HIDDEN as usize,
+            &trigger.dir.direction,
+            &doses,
+        ) {
+            Ok(()) => {
+                self.verify_steps += 1;
+                self.verify_rows += rows as u64;
+                Ok(())
+            }
+            Err(e) => {
+                self.verify_steps += 1;
+                self.verify_rows += rows as u64;
+                self.verify_mismatches += 1;
+                Err(e.into())
+            }
+        }
+    }
+}
+
+impl Drop for SteerDevice {
+    fn drop(&mut self) {
+        if self.verify && self.verify_steps > 0 {
+            eprintln!(
+                "[gaudium] GAUDIUM_STEER_VERIFY: {} steps, {} rows, {} mismatches",
+                self.verify_steps, self.verify_rows, self.verify_mismatches
+            );
+        }
+    }
+}
+
 struct Session<'s, 'p> {
     live: &'s crate::live_report::LiveReporter,
     s: &'s mut DagSession,
@@ -766,6 +894,8 @@ struct Session<'s, 'p> {
     pairs: Vec<Pair<'p>>,
     code: Code,
     shortlist: Option<super::super::shortlist::DeviceShortlist>,
+    /// Optional single-lane activation steering state (`None` when `--steer` is off).
+    steer: Option<SteerDevice>,
     /// What the target's and the drafter's programs report, for the observatory of one lane. (`None`: they are
     /// counted for whoever asks, [`direct_trace::tally`].)
     counters: Option<[Reports; 2]>,
@@ -810,41 +940,20 @@ fn shared_lines(tokens: &[i32], live: &[bool]) -> Vec<u8> {
     }
     lines
 }
-/// Whether the routed descriptors a part of a step of `rows` rows ran are as many as the expert passes of its
-/// `lists` lists can take. A pass above 64 rows may leave whole lists empty: slots of 64 rows hold what
-/// 128 rows with the same few experts need in one list. `trimmed`: how many of the passes leave the padding
-/// of the tile out, and the rows they do take.
-// TODO(rusty-bends-overhaul): a part holds whole passes, and the bounds are those of [`Pass::ran_padded`].
-pub(super) fn experts_ran(rows: u64, lists: u32, trimmed: (u32, usize), r: &Ran) -> bool {
-    let (pass, of) = (step_experts(rows, SlotShape::of_rows(rows)), route_batches(rows));
-    u64::from(lists).is_multiple_of(of) && pass.ran_padded(u64::from(lists) / of, (trimmed.0.into(), trimmed.1), r.mme_patched.into(), r.mme_skipped.into())
-}
-
-/// Refuses the report of a step's part that ran other descriptors than its plan has.
-// TODO(rusty-bends-overhaul): a report passes only with exactly `stock` descriptors of the part's own
-// and the routed ones `routed` takes, whether the part was timed or not.
-fn routed_as_planned(r: &Ran, stock: u32, rows: usize, routed: impl Fn(&Ran) -> bool) -> Result<()> {
-    if r.mme_passthrough != stock || !routed(r) {
-        return Err(Failed::step_refused(format!("T{rows} step routing {}/{}/{} expected stock={stock}", r.mme_patched, r.mme_skipped, r.mme_passthrough)).into());
-    }
-    Ok(())
-}
-/// Runs a part of a prompt or verify step, timed or not, and checks its report: every descriptor of its own, and
-/// the routed ones as `routed` has them.
+/// Runs a part of a prompt or verify step, timed or not, and checks its report ([`Planned::check`]).
 fn launch(
     s: &mut DagSession,
     lease: &Lease,
     counters: &mut Option<[Reports; 2]>,
     part: &Part,
-    rows: usize,
-    routed: impl Fn(&Ran) -> bool,
+    used: usize,
     marked: &mut Option<direct_trace::Marked>,
 ) -> Result<()> {
     let r = match marked {
         Some(marked) => marked.run_ops(s, "verify step", &part.names, &part.program)?,
         None => s.run(&part.program)?,
     };
-    routed_as_planned(&r, part.stock, rows, routed)?;
+    part.planned.check(used, &r)?;
     direct_trace::tally(counters, &r, false);
     Ok(lease.verify()?)
 }
@@ -879,6 +988,8 @@ struct Lane {
     device_rp_first: Option<i32>,
     /// Prompt tiles that end at or before this position read the cache in place.
     edge: usize,
+    /// The pictures of the lane's request.
+    pictures: Option<std::sync::Arc<placed::Pictures>>,
     ctx: PleContext,
 }
 impl Lane {
@@ -889,7 +1000,7 @@ impl Lane {
         Self {
             limit,
             pos: 0, odd: false, prev: 1, slot: 0,
-            device_rp_first: Some(0), edge: 0,
+            device_rp_first: Some(0), edge: 0, pictures: None,
             ctx: PleContext::new(cfg),
         }
     }
@@ -990,11 +1101,11 @@ impl Session<'_, '_> {
         Ok(rows)
     }
     fn step(&mut self, l: &mut Lane, input: &[i32]) -> Result<Reply> {
-        self.step_with(l, input, None, None, None)
+        self.step_with(l, input, None, None)
     }
     /// One step of `input`. The first `valid` rows of a prompt tile are the prompt's, and `next` is the
     /// tile expected after it: its embedding rows are read while the card works.
-    fn step_with(&mut self, l: &mut Lane, input: &[i32], residual: Option<&[u8]>, valid: Option<usize>, next: Option<Vec<i32>>) -> Result<Reply> {
+    fn step_with(&mut self, l: &mut Lane, input: &[i32], valid: Option<usize>, next: Option<Vec<i32>>) -> Result<Reply> {
         self.lease.verify()?;
         if crate::signals::term_requested() {
             return Err(STOPPED_BETWEEN_PROGRAMS.into());
@@ -1024,7 +1135,7 @@ impl Session<'_, '_> {
         let wide = pair.plan.prompt_only;
         // TODO(rusty-bends-overhaul): a prompt-only tile starts at slot 0, and all of its rows are
         // prompt rows.
-        if wide && (!l.settled() || valid != Some(t) || residual.is_some()) {
+        if wide && (!l.settled() || valid != Some(t)) {
             return Err("a wide prompt tile starts from a settled even state".into());
         }
         if valid == Some(0) {
@@ -1055,13 +1166,17 @@ impl Session<'_, '_> {
         // before it writes it, and a step of another width writes over them (`super::audit`): no
         // step of another width runs between this upload and the step.
         self.buf.put(self.s, span("L1_ple_emb")?, &ple)?;
-        if !wide {
-            self.buf.put(self.s, span("ids")?, &ids(input))?;
-        }
+        let mut placed = placed::Placed::default();
+        let (rows, way) = placed.tile(l.pictures.as_deref(), pair.plan.max_ctx, l.pos, input)?;
+        placed.write(self.s, self.buf, &pair.bindings, pair.plan.max_ctx)?;
         if t > 1 {
-            self.s.upload_range(self.buf.ids, 0, &token_lines(input))?;
+            self.s.upload_range(self.buf.ids, 0, &token_lines(&rows))?;
         }
-        self.buf.put(self.s, span("cursor")?, &control(l.pos)?)?;
+        if !wide {
+            // (a step of one row looks its token up here; a wider one compares its tokens with these)
+            self.buf.put(self.s, span("ids")?, &ids(if t == 1 { &rows } else { input }))?;
+        }
+        self.buf.put(self.s, pair.bindings.cursor("cursor", l.odd)?, &placed::cursor(l.pos, way)?)?;
         self.buf.put(self.s, span(if wide { "zero_slot" } else { "a_in" })?, &control(l.slot)?)?;
         if !wide && l.device_rp_first != Some(rp_word) {
             self.buf
@@ -1071,23 +1186,6 @@ impl Session<'_, '_> {
         self.lease.verify()?;
         let uploaded = prepared.map(|_| Instant::now());
         let parity = usize::from(l.odd);
-        // TODO(rusty-bends-overhaul): exactly one producer of the initial
-        // residual completes before the first layer can read it.
-        match (&pair.lookup[parity], residual) {
-            (None, Some(_)) => return Err("no image-input program".into()),
-            (None, None) => {}
-            (Some(_), Some(rows)) => self.buf.put(self.s, span("R0")?, rows)?,
-            (Some(prefix), None) => {
-                let r = self.s.run(prefix)?;
-                if r.compute_increments != prefix.increments()
-                    || (r.mme_passthrough, r.mme_patched, r.mme_skipped) != (0, 0, 0)
-                {
-                    return Err("invalid token gather completion".into());
-                }
-                direct_trace::tally(&mut self.counters, &r, false);
-                self.lease.verify()?;
-            }
-        }
         self.old_rows.step();
         if let Some(values) = &mut self.values {
             values.before(self.s, pair.plan, self.room.loans())?;
@@ -1103,8 +1201,7 @@ impl Session<'_, '_> {
             let done = (|| -> Result<()> {
                 let mut marked = (t <= 8).then(direct_trace::mark_step).flatten();
                 for part in pair.parts(parity, l.pos, l.edge)? {
-                    let routed = |r: &Ran| experts_ran(t as u64, part.batches, (part.trimmed, active_rows), r);
-                    launch(self.s, self.lease, &mut self.counters, part, t, routed, &mut marked)?;
+                    launch(self.s, self.lease, &mut self.counters, part, active_rows, &mut marked)?;
                 }
                 marked.into_iter().for_each(|m| m.finish(&format!("a lane's own step of {t} rows")));
                 Ok(())
@@ -1113,6 +1210,15 @@ impl Session<'_, '_> {
         });
         done?;
         self.ahead = ahead;
+        if let Some(st) = self.steer.as_mut().filter(|st| st.verify) {
+            let layer_name = format!("L{}_R_out", st.arena.layer);
+            let preserved = (!pair.plan.prompt_only && !pair.plan.striped_indexer)
+                || crate::engine::qwen4::graphs::Q4_DRAFT_TAPS.contains(&layer_name.as_str());
+            if preserved {
+                let r_out = pair.bindings.tensor(&layer_name, l.odd)?;
+                st.verify_step(self.s, self.lease, self.buf, r_out, active_rows)?;
+            }
+        }
         let readback = uploaded.map(|_| Instant::now());
         // TODO(rusty-bends-overhaul): a tile without a vocabulary product never holds the prompt's
         // last row, so no caller uses its tokens.
@@ -1190,10 +1296,14 @@ impl Session<'_, '_> {
         }));
         let mut ple = vec![0; 4096 * seats.len() * t];
         let mut tokens = Vec::with_capacity(seats.len() * t);
+        let mut placed = placed::Placed::default();
+        let (mut looked_up, mut ways) = (Vec::with_capacity(seats.len() * t), Vec::with_capacity(seats.len()));
         let mut live = Vec::with_capacity(seats.len() * t);
         for (seat, rows) in seats.iter().zip(ple.chunks_exact_mut(4096 * t)) {
             let Seat::Lane(l, input, used) = seat else {
                 tokens.resize(tokens.len() + t, 0);
+                looked_up.resize(tokens.len(), 0);
+                ways.push(0);
                 live.resize(tokens.len(), false);
                 continue;
             };
@@ -1210,12 +1320,16 @@ impl Session<'_, '_> {
             replay::chunk_step(l.pos, t, 0)?;
             table.lookup_bf16_bytes(&l.ctx, &input[..*used], &mut rows[..4096 * used])?;
             tokens.extend_from_slice(input);
+            let (rows, way) = placed.tile(l.pictures.as_deref(), pair.plan.max_ctx, l.pos, input)?;
+            looked_up.extend_from_slice(&rows);
+            ways.push(way);
             live.extend((0..t).map(|row| row < *used));
         }
         super::super::finite(&[&ple])?;
         let span = |name: &str| pair.bindings.tensor(name, odd);
         self.buf.put(self.s, span("L1_ple_emb")?, &ple)?;
-        self.s.upload_range(self.buf.ids, 0, &shared_lines(&tokens, &live))?;
+        placed.write(self.s, self.buf, &pair.bindings, pair.plan.max_ctx)?;
+        self.s.upload_range(self.buf.ids, 0, &shared_lines(&looked_up, &live))?;
         for (j, seat) in seats.iter_mut().enumerate() {
             let own = |name: &str| span(&format!("s{j}_{name}"));
             // TODO(rusty-bends-overhaul): a parked slot's rows end inside the context, before the last
@@ -1225,7 +1339,7 @@ impl Session<'_, '_> {
                 Seat::Parked(row) => ((*row).min(pair.plan.max_ctx as usize - t), 0),
             };
             self.buf.put(self.s, own("ids")?, &ids(&tokens[j * t..(j + 1) * t]))?;
-            self.buf.put(self.s, own("cursor")?, &control(pos)?)?;
+            self.buf.put(self.s, pair.bindings.cursor(&format!("s{j}_cursor"), odd)?, &placed::cursor(pos, ways[j])?)?;
             self.buf.put(self.s, own("a_in")?, &control(slot)?)?;
             let word = replay::encode_rp_control(0, t)?;
             match seat {
@@ -1241,8 +1355,7 @@ impl Session<'_, '_> {
         }
         let mut marked = direct_trace::mark_step();
         for part in &pair.programs[usize::from(odd)] {
-            let routed = |r: &Ran| experts_ran(pair.plan.rows, part.batches, (part.trimmed, t), r);
-            launch(self.s, self.lease, &mut self.counters, part, seats.len() * t, routed, &mut marked)?;
+            launch(self.s, self.lease, &mut self.counters, part, seats.len() * t, &mut marked)?;
         }
         marked.into_iter().for_each(|m| m.finish(&format!("a step of {} lanes of {t} rows", seats.len())));
         let lines = words(&self.buf.read(self.s, pair.bindings.lane_tokens()?)?)?;
@@ -1354,10 +1467,13 @@ pub(in crate::engine::qwen4::direct) struct Setup {
     parked: kept::Parked,
     /// Several lanes, with the kernels of each of their steps ([`lanes::LanePlan::steps`]; `None`: one lane).
     lanes: Option<(lanes::LanePlan, Vec<Library>)>,
+    /// Max rows allocated for single-lane steering (`0` when `--steer` is off).
+    steer_rows: u64,
     pub(in crate::engine::qwen4::direct) config: DagConfig,
     pub(in crate::engine::qwen4::direct) report: MemReport,
 }
 impl Setup {
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::engine::qwen4::direct) fn build(
         spec: &ModelSpec,
         pins: &Path,
@@ -1367,21 +1483,40 @@ impl Setup {
         site: Option<&Site>,
         slots: u64,
         parked: kept::Parked,
+        steer: Option<&crate::engine::direct_steer::SteerPlan>,
     ) -> Result<Self> {
         let limit = hbm_limit()?;
+        let steer_layer = steer.map(|s| s.layer);
+        let steer_max = |plans: &[RowsPlan], blk: Option<&block::Objects>| -> u64 {
+            if steer.is_none() {
+                0
+            } else {
+                blk.map_or_else(
+                    || plans.iter().map(|p| p.rows).max().unwrap_or(RING),
+                    block::Objects::rows,
+                )
+            }
+        };
         // One kept prompt position counts here: further ones never cost a prompt width, the
         // default count shrinks to what is left (`direct_prefix::fit_kept`).
-        let memory = |plans: &[RowsPlan], slots, arena, room| Memory::of(spec, pins, dir, plans, taps, site, slots, Default::default(), arena, None, room);
+        let memory = |plans: &[RowsPlan], slots, arena, room, srows| Memory::of(spec, pins, dir, plans, taps, site, slots, Default::default(), arena, None, room, srows);
         let Chosen { mut plans, prefill_commit, arena, room: ordered } =
-            Chosen::of(spec, max_ctx, replay::prefill_commit_env()?, limit, |plans, arena, room| Ok(memory(plans, slots.min(1), arena, room)?.planned()))?;
-        let mut block = if prefill_commit { block::Objects::plan(&plans, pins)? } else { None };
+            Chosen::of(spec, max_ctx, replay::prefill_commit_env()?, limit, |plans, arena, room| {
+                let srows = steer_max(plans, None);
+                Ok(memory(plans, slots.min(1), arena, room, srows)?.planned())
+            })?;
+        let mut block = if prefill_commit { block::Objects::plan(&plans, pins, steer_layer)? } else { None };
         // TODO(rusty-bends-overhaul): a load that fits without a prompt block fits: the block is
         // left out when its workspace does not.
-        let taken = |b: &block::Objects| Ok::<_, Box<dyn std::error::Error>>(memory(&plans, slots.min(1), arena, b.scratch.max(ordered))?.planned());
+        let taken = |b: &block::Objects| {
+            let srows = steer_max(&plans, Some(b));
+            Ok::<_, Box<dyn std::error::Error>>(memory(&plans, slots.min(1), arena, b.scratch.max(ordered), srows)?.planned())
+        };
         if block.as_ref().map(taken).transpose()?.is_some_and(|bytes| bytes > limit) {
             eprintln!("[gaudium] Qwen4 Direct prompt block: no room for its workspace, left out");
             block = None;
         }
+        let steer_rows = steer_max(&plans, block.as_ref());
         let room = block.as_ref().map_or(0, |b| b.scratch).max(ordered);
         // TODO(rusty-bends-overhaul): a load that fits without the copies fits: they are left out
         // when they do not.
@@ -1390,7 +1525,7 @@ impl Setup {
             let mut with = plans[0].layout.clone();
             let more = with.add_rows(names.iter().map(String::as_str))?;
             let gib = more as f64 / f64::from(1 << 30);
-            let taken = memory(&plans, slots.min(1), arena, room)?.planned();
+            let taken = memory(&plans, slots.min(1), arena, room, steer_rows)?.planned();
             if taken + more.next_multiple_of(4096) <= limit {
                 plans.iter_mut().for_each(|p| p.layout = with.clone());
                 eprintln!("[gaudium] Qwen4 Direct wide prompt tiles read {} BF16 weights by rows, {gib:.2} GiB more", names.len());
@@ -1398,8 +1533,8 @@ impl Setup {
                 eprintln!("[gaudium] Qwen4 Direct wide prompt tiles: no room for BF16 weights by rows ({gib:.2} GiB), they read them by columns");
             }
         }
-        let Memory { draft, scratch, slot, config, report } = Memory::of(spec, pins, dir, &plans, taps, site, slots, parked, arena, None, room)?;
-        let (in_place, libraries) = kernels(&mut plans, None, pins, prefill_commit, scratch)?;
+        let Memory { draft, scratch, slot, config, report, .. } = Memory::of(spec, pins, dir, &plans, taps, site, slots, parked, arena, None, room, steer_rows)?;
+        let (in_place, libraries) = kernels(&mut plans, None, pins, prefill_commit, scratch, steer_layer)?;
         let shortlist = super::super::shortlist::Objects::load_if_present(pins)?;
         Ok(Self {
             plans,
@@ -1414,6 +1549,7 @@ impl Setup {
             kept: [slots, slot],
             parked,
             lanes: None,
+            steer_rows,
             config,
             report,
         })
@@ -1423,6 +1559,7 @@ impl Setup {
     /// graphs, widths, kernels and arena [`Self::build`] chose depend only on whether any position is
     /// kept, so just the memory is planned again.
     // TODO(rusty-bends-overhaul): the result equals a plan built with these counts.
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::engine::qwen4::direct) fn recount(
         &mut self,
         spec: &ModelSpec,
@@ -1436,8 +1573,8 @@ impl Setup {
         if self.lanes.is_some() || (slots == 0) != (self.kept[0] == 0) {
             return Err("a plan of another shape".into());
         }
-        let Memory { draft, scratch, slot, config, report } =
-            Memory::of(spec, pins, dir, &self.plans, taps, site, slots, parked, self.config.shared_bytes, None, self.room)?;
+        let Memory { draft, scratch, slot, config, report, .. } =
+            Memory::of(spec, pins, dir, &self.plans, taps, site, slots, parked, self.config.shared_bytes, None, self.room, self.steer_rows)?;
         (self.draft, self.scratch, self.config, self.report) = (draft, scratch, config, report);
         (self.kept, self.parked) = ([slots, slot], parked);
         Ok(())
@@ -1452,6 +1589,7 @@ impl Setup {
         kept::Parked::grant(ask, &p.layout, p.max_ctx, self.kept, self.report.total_bytes(), usable)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::engine::qwen4::direct) fn load<'a, 'b>(
         &'b self,
         s: &'a mut DagSession,
@@ -1463,6 +1601,7 @@ impl Setup {
         fp8: &packed::Fp8Source,
         vision: Option<(crate::vision::VisionSpec, Site)>,
         kernels: &Path,
+        steer_plan: Option<&crate::engine::direct_steer::SteerPlan>,
     ) -> Result<Resident<'a, 'b>> {
         lease.verify()?;
         let cap = self.lanes.as_ref().map_or(self.plans[0].layout.bytes(), |(plan, _)| plan.model_bytes(&self.plans[0].layout));
@@ -1483,14 +1622,24 @@ impl Setup {
                 }
             },
         };
+        let steer = match steer_plan {
+            Some(plan) => {
+                if self.steer_rows == 0 {
+                    return Err("Qwen4 Direct steering was not planned".into());
+                }
+                Some(SteerDevice::open(s, lease, plan, self.steer_rows)?)
+            }
+            None => None,
+        };
         // The verify widths first: the prompt widths join after every program the load needs
         // ([`Resident::add_prompt_widths`]).
         let (mut pairs, mut code) = (vec![], Code::default());
         // (lanes that decode apart have verify widths of their own)
         for (p, lib) in self.plans.iter().zip(&self.libraries).filter(|(p, _)| self.lanes.is_none() && !prompt_only(p.rows)) {
             let auth = lib.authenticate(rows::Rows::new(p.rows.min(8).try_into()?)?)?;
+            let sb = steer.as_ref().map(|st| st.arena.bind_slice(0, p.rows)).transpose()?;
             pairs.push(
-                Pair::with_vision(s, &mut code, lease, buf, p, &auth, vision.is_some(), self.prefill_commit, &[false, true], Cores::Inside)
+                Pair::prepare(s, &mut code, lease, buf, p, &auth, self.prefill_commit, &[false, true], Cores::Inside, sb)
                     .map_err(|e| format!("Direct target T{} setup: {e}", p.rows))?,
             );
         }
@@ -1529,6 +1678,7 @@ impl Setup {
             pairs,
             code,
             shortlist,
+            steer,
             counters: None,
             watch: None,
             // Set once the prompt widths are in.
@@ -1610,7 +1760,7 @@ fn ordered_scratch(plans: &mut [RowsPlan], lanes: Option<&mut lanes::LanePlan>) 
 /// without the scratch for that (`scratch` bytes) adds all rows in the order of the gather, and says so.
 // TODO(rusty-bends-overhaul): every step of a load adds a row in the same order, and two loads whose
 // position returned is not 0 do too.
-fn kernels(plans: &mut [RowsPlan], lanes: Option<&mut lanes::LanePlan>, pins: &Path, prefill_commit: bool, scratch: u64) -> Result<(u64, Vec<Library>)> {
+fn kernels(plans: &mut [RowsPlan], lanes: Option<&mut lanes::LanePlan>, pins: &Path, prefill_commit: bool, scratch: u64, steer_layer: Option<usize>) -> Result<(u64, Vec<Library>)> {
     let max_ctx = plans.first().ok_or("missing target widths")?.max_ctx;
     let mut in_place = in_place::positions(max_ctx);
     if in_place > 0 {
@@ -1639,7 +1789,7 @@ fn kernels(plans: &mut [RowsPlan], lanes: Option<&mut lanes::LanePlan>, pins: &P
         }
     }
     let library = |p: &RowsPlan| {
-        let mut lib = proof(p, pins, prefill_commit && !p.prompt_only)?;
+        let mut lib = proof_steered(p, pins, prefill_commit && !p.prompt_only, steer_layer)?;
         if in_place > 0 && (prefill_commit || !prompt_only(p.rows)) || p.prompt_only {
             in_place::add_kernels(&mut lib, p, in_place, pins)?;
         }
@@ -1703,9 +1853,12 @@ struct Memory {
     slot: u64,
     config: DagConfig,
     report: MemReport,
+    /// Several lanes have the room to add in the order of the prompt tiles.
+    ordered: bool,
 }
 
 impl Memory {
+    #[allow(clippy::too_many_arguments)]
     fn of(
         spec: &ModelSpec,
         pins: &Path,
@@ -1720,6 +1873,8 @@ impl Memory {
         lanes: Option<&lanes::LanePlan>,
         // The least workspace, for a prompt block or the groups of the narrow steps (0: none).
         room: u64,
+        // Max rows for single-lane activation steering (0: steering off).
+        steer_rows: u64,
     ) -> Result<Self> {
         use super::super::decode::{COMPACT, SETUP};
         use crate::verified::HbmCat::*;
@@ -1762,6 +1917,11 @@ impl Memory {
         } else {
             0
         };
+        let (steer_dir, steer_work) = if steer_rows > 0 {
+            SteerArena::part_bytes(steer_rows)?
+        } else {
+            (0, 0)
+        };
         let used = [
             tower,
             encoding,
@@ -1770,6 +1930,8 @@ impl Memory {
             model,
             scratch,
             shortlist_bytes,
+            steer_dir,
+            steer_work,
             weights,
             state,
             temp,
@@ -1830,13 +1992,17 @@ impl Memory {
         for (cat, part, label, bytes) in lanes.map(|l| l.lines(layout)).into_iter().flatten() {
             report.add(cat, part, label, bytes)
         }
+        if steer_dir > 0 {
+            report.add(CatWeights, "steer direction", "unit steering vector (f32)", steer_dir);
+            report.add(CatScratch, "steer workspace", "dose cell and steering residual buffers", steer_work);
+        }
         report.set_source("SCAL", if lanes.is_some() { "Direct-SCAL lanes" } else if draft.is_some() { "Direct-SCAL DFlash2" } else { "Direct-SCAL block verifier" });
         if !report.matches_plan(config.hbm_bytes + config.shared_bytes + SETUP + H6_BYTES + COMPACT)
             || !report.unclassified().is_empty()
         {
             return Err("incomplete Direct verifier memory plan".into());
         }
-        Ok(Self { draft, scratch, slot, config, report })
+        Ok(Self { draft, scratch, slot, config, report, ordered: false })
     }
 
     /// Every byte the plan takes on the card, SDK reservations included.
@@ -1963,9 +2129,11 @@ impl<'a, 'b> Resident<'a, 'b> {
                 order::Part::Front(until) => {
                     if !self.add_front(setup, to(until))? && self.session.pairs.iter().any(|p| p.from > 0 && p.fronts.is_empty()) {
                         let s = &mut self.session;
+                        let steer_arena = s.steer.as_ref().map(|st| st.arena);
                         for pair in &mut s.pairs {
                             let at = setup.plans.iter().position(|p| p.rows == pair.plan.rows).ok_or("a width without a plan")?;
-                            pair.serve_all(s.s, &mut s.code, s.lease, s.buf, &setup.libraries[at], s.watch.as_ref())?;
+                            let sb = steer_arena.map(|a| a.bind_slice(0, pair.plan.rows)).transpose()?;
+                            pair.serve_all(s.s, &mut s.code, s.lease, s.buf, &setup.libraries[at], s.watch.as_ref(), sb)?;
                         }
                     }
                 }
@@ -1989,13 +2157,14 @@ impl<'a, 'b> Resident<'a, 'b> {
     fn add_width(&mut self, setup: &'b Setup, t: u64) -> Result<bool> {
         let (p, lib) = setup.plans.iter().zip(&setup.libraries).find(|(p, _)| p.rows == t).ok_or("a prompt width without a plan")?;
         let commit = setup.prefill_commit;
-        let (vision, prefill) = (self.vision.is_some() && !p.prompt_only, commit && !p.prompt_only);
+        let prefill = commit && !p.prompt_only;
         let parities: &[bool] = if commit { &[false] } else { &[false, true] };
         let cores = Cores::of(p, commit, setup.in_place);
         let s = &mut self.session;
         let before = s.s.free_command_pages();
         let auth = lib.authenticate(rows::Rows::new(p.rows.min(8).try_into()?)?)?;
-        let made = Pair::with_vision(s.s, &mut s.code, s.lease, s.buf, p, &auth, vision, prefill, parities, cores);
+        let sb = s.steer.as_ref().map(|st| st.arena.bind_slice(0, p.rows)).transpose()?;
+        let made = Pair::prepare(s.s, &mut s.code, s.lease, s.buf, p, &auth, prefill, parities, cores, sb);
         let added = made.and_then(|pair| {
             s.pairs.push(pair);
             let draft = &mut self.draft;
@@ -2047,7 +2216,7 @@ impl<'a, 'b> Resident<'a, 'b> {
     fn note_widths(&self, setup: &Setup, loaded: &[u64]) {
         let (s, positions) = (&self.session, setup.in_place);
         eprintln!("[gaudium] Qwen4 Direct prompt widths {loaded:?} loaded, {} command pages free", s.s.free_command_pages());
-        if s.pairs.iter().any(|p| p.programs.iter().flatten().any(|part| part.trimmed > 0)) {
+        if s.pairs.iter().any(|p| p.programs.iter().flatten().any(|part| part.planned.trimmed > 0)) {
             eprintln!("[gaudium] Qwen4 Direct T64 padded-row route trim enabled ({}, {})", group::GROUP_TRIM, group::COMB_PAD);
         }
         let how = match (positions, s.near) {
@@ -2073,11 +2242,13 @@ impl<'a, 'b> Resident<'a, 'b> {
         if narrow.peek().is_none() {
             return Ok(false);
         }
+        let steer_arena = s.steer.as_ref().map(|st| st.arena);
         for pair in narrow {
             let at = setup.plans.iter().position(|p| p.rows == pair.plan.rows).ok_or("a narrow width without a plan")?;
             let reach = reach(pair.plan)?;
+            let sb = steer_arena.map(|a| a.bind_slice(0, pair.plan.rows)).transpose()?;
             made.push((pair.plan.rows, reach));
-            all = pair.add_front(s.s, &mut s.code, s.lease, s.buf, &setup.libraries[at], reach, s.watch.as_ref())?;
+            all = pair.add_front(s.s, &mut s.code, s.lease, s.buf, &setup.libraries[at], reach, s.watch.as_ref(), sb)?;
             if !all {
                 break;
             }
@@ -2231,7 +2402,7 @@ impl Resident<'_, '_> {
 
     pub(in crate::engine::qwen4::direct) fn finish_vision(&mut self) -> Result<Option<crate::vision::VisionReport>> {
         match self.vision.as_mut() {
-            Some(tower) => tower.finish(&mut self.session, self.spec),
+            Some(tower) => Ok(tower.finish()),
             None => Ok(None),
         }
     }
@@ -2266,13 +2437,19 @@ mod setup_tests {
         Ok(())
     }
 
+    /// The plan of `passes` layers of a step of `rows` rows.
+    fn plan_of(rows: u64, passes: u32, stock: u32) -> Planned {
+        Planned { pass: step_experts(rows, SlotShape::of_rows(rows)), passes, trimmed: 0, stock }
+    }
+
     /// A long prompt of one word gives every row the same experts.
     #[test]
     fn a_wide_tile_of_one_word_leaves_lists_empty() {
         let zero = std::time::Duration::ZERO;
         let ran = |rows, passes: u32, slots: u32| {
             let words = passes * 128 * route_batches(rows) as u32;
-            experts_ran(rows, passes * route_batches(rows) as u32, (0, 0), &Ran { sobs: [0; 8], compute_increments: 0, doorbell: zero, submit_to_drain: zero, mme_patched: 2 * slots, mme_skipped: words - 2 * slots, mme_passthrough: 0 })
+            let r = Ran { sobs: [0; 8], compute_increments: 0, doorbell: zero, submit_to_drain: zero, mme_patched: 2 * slots, mme_skipped: words - 2 * slots, mme_passthrough: 0 };
+            plan_of(rows, passes, 0).check(rows as usize, &r).is_ok()
         };
         // (17 slots of a layer is what a card reported for 128 rows of two words in turns)
         assert!(ran(128, 1, 17));
@@ -2284,8 +2461,6 @@ mod setup_tests {
                 assert!(!ran(rows, passes, passes * least - 1) && !ran(rows, passes, passes * most + 1), "{rows}");
             }
         }
-        // (a part never holds a piece of a pass)
-        assert!(!experts_ran(128, 4, (0, 0), &Ran { sobs: [0; 8], compute_increments: 0, doorbell: zero, submit_to_drain: zero, mme_patched: 34, mme_skipped: 478, mme_passthrough: 0 }));
     }
 
     #[test]
@@ -2294,7 +2469,7 @@ mod setup_tests {
         let ran = |mme_patched, mme_skipped, mme_passthrough| Ran {
             sobs: [0; 8], compute_increments: 0, doorbell: zero, submit_to_drain: zero, mme_patched, mme_skipped, mme_passthrough,
         };
-        let check = |r: Ran| routed_as_planned(&r, 5, 8, |r| r.mme_patched + r.mme_skipped == 128);
+        let check = |r: Ran| plan_of(8, 1, 5).check(8, &r);
         assert!(check(ran(100, 28, 5)).is_ok());
         for wrong in [ran(100, 28, 4), ran(100, 28, 6), ran(100, 27, 5), ran(0, 0, 5)] {
             assert!(check(wrong).unwrap_err().to_string().contains("expected stock=5"));
@@ -2391,7 +2566,7 @@ mod setup_tests {
                     let nets: Vec<_> = draft::WIDTHS.iter().map(|&rows| draft::DraftPlan::build(spec, &cfg, draft::Geometry { rows, lmax: ctx }).unwrap()).collect();
                     let drafter = nets[0].storage.bytes() + nets.iter().map(|p| p.scratch_bytes(draft::Layout::Whole)).max().unwrap() + 5 * 4096 * 64;
                     let planned = |plans: &[RowsPlan], arena, room| {
-                        Ok(Memory::of(spec, Path::new("."), None, plans, None, Some(site), 0, Default::default(), arena, None, room)?.planned() + nic + drafter)
+                        Ok(Memory::of(spec, Path::new("."), None, plans, None, Some(site), 0, Default::default(), arena, None, room, 0)?.planned() + nic + drafter)
                     };
                     let c = Chosen::of(spec, ctx, true, limit, planned).unwrap();
                     let widths: Vec<u64> = c.plans.iter().map(|p| p.rows).collect();
@@ -2470,7 +2645,7 @@ mod setup_tests {
         spec.moe_routed = true;
         for ctx in [4096u64, 131_072, 262_144, 524_288, 1_048_576] {
             let t = Instant::now();
-            match Setup::build(&spec, &pins, Some(&drafter), ctx, None, None, 1, Default::default()) {
+            match Setup::build(&spec, &pins, Some(&drafter), ctx, None, None, 1, Default::default(), None) {
                 Ok(s) => {
                     let widths: Vec<u64> = s.plans.iter().map(|p| p.rows).collect();
                     assert_eq!(&widths[..4], &[1, 2, 4, 8]);
@@ -2496,11 +2671,11 @@ mod setup_tests {
         for (ctx, slots) in [(262_144, 8), (1_048_576, 0)] {
             let taps =
                 DirectPlan::planned(crate::engine::qwen4::insight::tap_model(&spec), ctx, true, true, true).unwrap();
-            let s = Setup::build(&spec, &pins, Some(&drafter), ctx, Some(&taps), Some(&site), slots, Default::default()).unwrap();
+            let s = Setup::build(&spec, &pins, Some(&drafter), ctx, Some(&taps), Some(&site), slots, Default::default(), None).unwrap();
             let widths: Vec<u64> = s.plans.iter().map(|p| p.rows).collect();
             let planned = s.report.total_bytes();
             let narrow = Memory::of(
-                &spec, &pins, Some(&drafter), &s.plans[..WIDTHS.len()], Some(&taps), Some(&site), slots, Default::default(), ARENAS[1], None, 0,
+                &spec, &pins, Some(&drafter), &s.plans[..WIDTHS.len()], Some(&taps), Some(&site), slots, Default::default(), ARENAS[1], None, 0, 0,
             )
             .unwrap();
             eprintln!(
@@ -2516,7 +2691,7 @@ mod setup_tests {
             // More positions than the card holds take neither a width nor the arena: their count
             // gives way (`direct_prefix::fit_kept`).
             if slots > 0 {
-                let many = Setup::build(&spec, &pins, Some(&drafter), ctx, Some(&taps), Some(&site), 64, Default::default()).unwrap();
+                let many = Setup::build(&spec, &pins, Some(&drafter), ctx, Some(&taps), Some(&site), 64, Default::default(), None).unwrap();
                 assert!(many.report.total_bytes() > hbm_limit().unwrap());
                 assert_eq!(many.plans.iter().map(|p| p.rows).collect::<Vec<_>>(), widths);
                 assert_eq!(many.config.shared_bytes, s.config.shared_bytes);
@@ -2524,7 +2699,7 @@ mod setup_tests {
                 let parked = kept::Parked { slots: 2, rows: 4096 };
                 let mut again = many;
                 again.recount(&spec, &pins, Some(&drafter), Some(&taps), Some(&site), slots, parked).unwrap();
-                let built = Setup::build(&spec, &pins, Some(&drafter), ctx, Some(&taps), Some(&site), slots, parked).unwrap();
+                let built = Setup::build(&spec, &pins, Some(&drafter), ctx, Some(&taps), Some(&site), slots, parked, None).unwrap();
                 let read = |s: &Setup| (s.report.totals(), s.report.total_bytes(), s.scratch, s.kept, format!("{:?}", s.config), s.block.as_ref().map(|b| b.scratch));
                 assert_eq!(read(&again), read(&built));
                 assert!(again.recount(&spec, &pins, Some(&drafter), Some(&taps), Some(&site), 0, Default::default()).is_err());

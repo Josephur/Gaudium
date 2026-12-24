@@ -530,20 +530,7 @@ impl Q4B2SpecRunner {
             for part in &panel.programs[usize::from(odd)] {
                 self.lease.before_program()?;
                 let r = self.session.run(&part.program)?;
-                if r.mme_passthrough != part.stock
-                    || !rows::counters(
-                        panel.widths,
-                        part.batches,
-                        r.mme_patched.into(),
-                        r.mme_skipped.into(),
-                    )
-                {
-                    return Err(format!(
-                        "Q4 B2 spec {:?} routing mismatch {}/{}/{} expected stock={}",
-                        step, r.mme_patched, r.mme_skipped, r.mme_passthrough, part.stock
-                    )
-                    .into());
-                }
+                part.planned.check(panel.plan.rows as usize, &r).map_err(|e| format!("Q4 B2 spec {step:?}: {e}"))?;
             }
             let step_target_ms = t_target.elapsed().as_secs_f64() * 1000.0;
             stats.total_cycles += 1;

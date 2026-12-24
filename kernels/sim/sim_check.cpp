@@ -41,6 +41,7 @@ struct Buf {
     std::vector<uint64_t> sizes;      // fastest dimension first
     std::vector<uint8_t> bytes;
     uint8_t* sparse = nullptr;
+    std::vector<uint32_t> strides;    // of a view with gaps, in elements; empty: dense
     size_t esize() const { return dt == DATA_F8_143 || dt == DATA_U8 || dt == DATA_I8 ? 1 : dt == DATA_BF16 || dt == DATA_F16 ? 2 : 4; }
     size_t count() const { size_t n = 1; for (uint64_t s : sizes) n *= s; return n; }
     Buf(TensorDataType t, std::vector<uint64_t> s) : dt(t), sizes(std::move(s)) { bytes.assign(count() * esize(), 0); }
@@ -59,7 +60,7 @@ static tpc_tests::TensorDesc2 descriptor(Buf& b) {
     uint32_t mask = 0, stride = 1;
     for (size_t i = 0; i < b.sizes.size(); ++i) {
         d.dimDescriptors[i].size = static_cast<uint32_t>(b.sizes[i]);
-        d.dimDescriptors[i].stride = stride;
+        d.dimDescriptors[i].stride = b.strides.empty() ? stride : b.strides[i];
         stride *= static_cast<uint32_t>(b.sizes[i]);
         mask |= 1u << i;
     }
@@ -559,6 +560,7 @@ static std::string case_direct_gdn_chunks(Glue& g, unsigned rep) {
     for (unsigned i = 0; i < HK * n; ++i) memcpy(k.f32() + i * half, of_key.f32() + 2 * i * half, 4 * half);
     for (unsigned j = 0; j < n; ++j) for (unsigned h = 0; h < HV; ++h)
         memcpy(kq.f32() + 2 * (j * HV + h) * half, of_key.f32() + 2 * (j * HK + h / rep) * half, 8 * half);
+    Buf start = state;
     std::vector<grid::Head> heads(HV);
     for (unsigned h = 0; h < HV; ++h) {
         std::copy_n(state.f32() + h * N * N, N * N, heads[h].S.begin());
@@ -598,7 +600,19 @@ static std::string case_direct_gdn_chunks(Glue& g, unsigned rep) {
         e = run("rows", {&w, &sums, &vj, &bj}, {&dj}, {}, HV / 2);
         memcpy(d.f32() + j * dj.count(), dj.f32(), dj.bytes.size());
         product(ek, true, dj.f32(), false, Z.f32(), HV, N, CHUNK, N, j * HV);
-        if (e.empty()) e = run("next", {&state, &w, &Z}, {&next}, {}, 4 * HV);
+        if (e.empty() && j + 1 < n) e = run("next", {&state, &w, &Z}, {&next}, {}, 4 * HV);
+        if (e.empty() && j + 1 == n) {
+            // the kernel for a tile that may be padded, of a full one: the same state, and no pending rows
+            Buf slot(DATA_I32, {2}), KP(DATA_F32, {CHUNK, 256, HK, 2}), P(DATA_F32, {CHUNK, 192, HV, 2}), between(DATA_F32, {N, N, HV, n - 1}), other = next;
+            memcpy(between.f32() + (n - 2) * state.count(), state.f32(), state.bytes.size());
+            const uint32_t all = rep == 2 ? 0 : T;
+            memcpy(slot.bytes.data() + 4, &all, 4);
+            const Buf keep[] = {KP, P};
+            e = run("last", {&start, &between, &w, &Z, &k, &d, &eg, &slot}, {&next, &KP, &P}, {n, rep}, 4 * HV);
+            if (e.empty()) e = run("next", {&state, &w, &Z}, {&other}, {}, 4 * HV);
+            if (e.empty() && other.bytes != next.bytes) return "gdn_last leaves another state than gdn_next";
+            if (e.empty() && (KP.bytes != keep[0].bytes || P.bytes != keep[1].bytes)) return "pending rows of a full tile";
+        }
         state.bytes = next.bytes;
     }
     if (!e.empty()) return e;
@@ -612,11 +626,71 @@ static std::string case_direct_gdn_chunks(Glue& g, unsigned rep) {
     return "";
 }
 
+// A prompt tile of whole chunks whose prompt ends after `valid` of its rows: what gdn_last leaves of the rows and states the tile made
+// lets the next step, of up to 16 rows, continue with the definition's bits.
+static std::string case_direct_gdn_last(Glue& g, unsigned rep) {
+    using grid::N;
+    using grid::CHUNK;
+    constexpr unsigned HK = 2, n = 4, T = n * CHUNK, MORE = 5;
+    const unsigned HV = HK * rep;
+    std::mt19937 rng(659 + rep);
+    auto draw = [&](float mid, float span) { return mid + span * float(int(rng() % 2000001) - 1000000) * 1e-6f; };
+    std::string note;
+    for (const unsigned valid : {64u, 65u, 100u, 127u, 128u, 130u, 192u, 255u}) {
+        const auto where = " behind " + std::to_string(valid) + " rows";
+        const unsigned chunk = valid / CHUNK;
+        Buf start(DATA_F32, {N, N, HV}), between(DATA_F32, {N, N, HV, n - 1}), wc(DATA_F32, {CHUNK, CHUNK, HV}), Z = start, to = start;
+        Buf k(DATA_F32, {N, CHUNK, HK, n}), d(DATA_F32, {N, CHUNK, HV, n}), eg(DATA_F32, {64, T}), slot(DATA_I32, {2});
+        Buf S(DATA_F32, {N, N, HV, 2}), KP(DATA_F32, {CHUNK, 256, HK, 2}), P(DATA_F32, {CHUNK, 192, HV, 2});
+        for (size_t i = 0; i < start.count(); ++i) start.f32()[i] = draw(0.f, 0.2f);
+        for (Buf* b : {&between, &wc, &Z, &to, &S, &KP, &P}) for (size_t i = 0; i < b->count(); ++i) b->f32()[i] = 1e3f;   // leftovers
+        for (size_t i = 0; i < eg.count(); ++i) eg.f32()[i] = i % 64 == 1 ? draw(0.1f, 0.08f) : draw(0.9f, 0.1f);
+        memcpy(slot.bytes.data() + 4, &valid, 4);
+        std::vector<grid::Head> heads(HV);
+        for (unsigned h = 0; h < HV; ++h) std::copy_n(start.f32() + h * N * N, N * N, heads[h].S.begin());
+        std::vector<float> q(HK * N), kt = q, v(HV * N), out(N);
+        auto fill = [&](std::vector<float>& x, float span) { for (auto& y : x) y = draw(0.f, span); };
+        for (unsigned t = 0; t < valid; ++t) {
+            fill(q, 0.15f); fill(kt, 0.15f); fill(v, 1.5f);
+            for (unsigned h = 0; h < HV; ++h) {
+                heads[h].row(&q[h / rep * N], &kt[h / rep * N], &v[h * N], eg.f32()[t * 64 + h], draw(0.45f, 0.45f), out.data());
+                const size_t head = t / CHUNK * HV + h, in = t % CHUNK;
+                if (t / CHUNK == chunk) std::copy_n(&heads[h].d[in * N], N, d.f32() + (head * CHUNK + in) * N);
+                if (in == CHUNK - 1) std::copy_n(heads[h].S.begin(), N * N, between.f32() + head * N * N);
+            }
+            for (unsigned h = 0; h < HK; ++h) std::copy_n(&kt[h * N], N, k.f32() + ((t / CHUNK * HK + h) * CHUNK + t % CHUNK) * N);
+        }
+        std::string e = simulate(g, "gdn_last", {&start, &between, &wc, &Z, &k, &d, &eg, &slot}, {&to, &KP, &P}, {n, rep}, nullptr, false, 4 * HV);
+        if (!e.empty()) return e + where;
+        note += std::to_string(valid) + " rows: " + std::to_string(g_cycles) + " cycles; ";
+        for (unsigned h = 0; h < HV; ++h) if (memcmp(to.f32() + h * N * N, heads[h].S.data(), 4 * N * N)) return "another state in head " + std::to_string(h) + where;
+        memcpy(S.f32() + (chunk & 1) * to.count(), to.f32(), to.bytes.size());
+        // the reply goes on
+        Buf qn(DATA_F32, {N, HV, MORE}), kn = qn, vn = qn, o = qn, want = qn, egn(DATA_F32, {64, MORE}), be = egn, cur(DATA_I32, {1}), word = cur;
+        memcpy(cur.bytes.data(), &valid, 4);
+        for (unsigned t = 0; t < MORE; ++t) {
+            fill(q, 0.15f); fill(kt, 0.15f); fill(v, 1.5f);
+            for (unsigned h = 0; h < HV; ++h) {
+                const size_t at = t * HV + h;
+                egn.f32()[t * 64 + h] = draw(0.9f, 0.1f); be.f32()[t * 64 + h] = draw(0.45f, 0.45f);
+                std::copy_n(&q[h / rep * N], N, qn.f32() + at * N); std::copy_n(&kt[h / rep * N], N, kn.f32() + at * N); std::copy_n(&v[h * N], N, vn.f32() + at * N);
+                heads[h].row(&q[h / rep * N], &kt[h / rep * N], &v[h * N], egn.f32()[t * 64 + h], be.f32()[t * 64 + h], want.f32() + at * N);
+            }
+        }
+        e = simulate(g, rep == 2 ? "gdn_grid_k16r2" : "gdn_grid", {&qn, &kn, &vn, &egn, &be, &cur, &word}, {&S, &KP, &P, &o}, {MORE}, nullptr, false, HK);
+        if (!e.empty()) return e + where;
+        if (o.bytes != want.bytes) return "another reply" + where;
+    }
+    g_note = note;
+    return "";
+}
+
 // The conv prep that writes those operands (-DGDN_JOINT) against the one of the row-major steps: the same values in other places.
-static std::string case_direct_gdn_operands(Glue& g, unsigned rep) {
+static std::string case_direct_gdn_operands(Glue& g) {
+    constexpr unsigned rep = 2;
     constexpr uint64_t N = 128, C = 64, HK = 16, n = 2, T = n * C;
     const uint64_t HV = HK * rep, blocks = 2 * HK + HV, W = N * blocks;
-    const std::string shape = rep == 2 ? "_k16r2" : "";
+    const std::string shape = "_k16r2";
     std::mt19937 rng(77 + rep);
     Buf qkvz(DATA_BF16, {W + N * HV, T}), conv_w(DATA_F32, {W, 4}), cs_in(DATA_F32, {W, 3, 2}), conv_b(DATA_F32, {W}), slot(DATA_I32, {1});
     for (size_t i = 0; i < qkvz.count(); ++i) qkvz.bf16()[i] = f32_to_bf16(float(int(rng() % 20001) - 10000) * 0.0003f);
@@ -638,6 +712,50 @@ static std::string case_direct_gdn_operands(Glue& g, unsigned rep) {
     if (!same(kq, HV, 2 * C, 0, k, 1) || !same(kq, HV, 2 * C, C, q, 1)) return "kq of the value heads differs";
     if (!same(of_key, HK, 2 * C, 0, k, rep) || !same(of_key, HK, 2 * C, C, q, rep)) return "kq of the key heads differs";
     return same(of_k, HK, C, 0, k, rep) && same(v_joint, HV, C, 0, v, 1) ? "" : "k or v differs";
+}
+
+// The operands of a wide tile in two steps, the convolution and then the norm of q and k, against the rows of gdn_prepg: the
+// same bits for a full tile and for one that ends in padding.
+static std::string case_direct_gdn_two(Glue& g, unsigned rep) {
+    constexpr uint64_t N = 128, C = 64, HK = 16, n = 4, T = n * C;
+    const uint64_t HV = HK * rep, blocks = 2 * HK + HV, W = N * blocks;
+    const std::string shape = rep == 2 ? "_k16r2" : "";
+    std::mt19937 rng(91 + rep);
+    Buf qkvz(DATA_BF16, {W + N * HV, T}), conv_w(DATA_F32, {W, 4}), cs_in(DATA_F32, {W, 3, 1}), conv_b(DATA_F32, {W}), slot(DATA_I32, {2});
+    for (size_t i = 0; i < qkvz.count(); ++i) qkvz.bf16()[i] = f32_to_bf16(float(int(rng() % 20001) - 10000) * 0.0003f);
+    for (Buf* b : {&conv_w, &cs_in}) for (size_t i = 0; i < b->count(); ++i) b->f32()[i] = float(int(rng() % 20001) - 10000) * 0.0001f;
+    for (uint32_t rows : {uint32_t(T), 129u, 64u, 1u}) {
+        const std::string at = " (" + std::to_string(rows) + " of " + std::to_string(T) + " rows)";
+        memcpy(slot.bytes.data() + 4, &rows, 4);
+        Buf q(DATA_F32, {N, HV, T}), k = q, v = q, cs(DATA_F32, {W, 3}), last = cs, unused(DATA_F32, {W, 3, 1});
+        Buf y(DATA_F32, {N, T, 2 * HK}), kq(DATA_F32, {N, 2 * C, HV, n}), of_key(DATA_F32, {N, 2 * C, HK, n}), of_k(DATA_F32, {N, C, HK, n}), v_wide(DATA_F32, {N, C, HV, n});
+        for (Buf* b : {&y, &kq, &of_key, &of_k, &v_wide, &last}) memset(b->bytes.data(), 0x5a, b->bytes.size());
+        std::string e = simulate(g, ("gdn_prepg" + shape).c_str(), {&qkvz, &conv_w, &cs_in, &conv_b, &slot}, {&q, &k, &v, &cs, &unused}, {T, 0}, nullptr, false, unsigned(blocks));
+        if (!e.empty()) return "row-major: " + e + at;
+        e = simulate(g, "direct_prompt_prepa", {&qkvz, &conv_w, &cs_in, &conv_b, &slot}, {&y, &v_wide, &last, &unused}, {T, C << 16, C}, nullptr, false, unsigned(blocks), n);
+        if (!e.empty()) return "convolution: " + e + at;
+        const auto conv = g_cycles;
+        e = simulate(g, ("gdn_unitj" + shape).c_str(), {&y}, {&kq, &of_key, &of_k}, {T, C, 16}, nullptr, false, unsigned(2 * T));
+        if (!e.empty()) return "norm: " + e + at;
+        if (rows == T) g_note = std::to_string(conv) + " + " + std::to_string(g_cycles) + " cycles for " + std::to_string(T) + " rows";
+        if (memcmp(cs.bytes.data(), last.bytes.data(), cs.bytes.size())) return "another convolution state" + at;
+        const uint64_t end = rows;
+        for (uint64_t t = 0; t < T; ++t) for (uint64_t h = 0; h < HV; ++h) {
+            auto differs = [&](Buf& wide, uint64_t heads, uint64_t head, uint64_t deep, uint64_t from, Buf& plain) {
+                const float* a = wide.f32() + ((t / C * heads + head) * deep + from + t % C) * N;
+                if (t < end) return memcmp(a, plain.f32() + (t * HV + h) * N, 4 * N) != 0;
+                for (uint64_t l = 0; l < N; ++l) if (a[l] != 0.f) return true;   // (the rows of the padding are zeros)
+                return false;
+            };
+            const std::string where = " in row " + std::to_string(t) + " of head " + std::to_string(h) + at;
+            if (differs(kq, HV, h, 2 * C, 0, k) || differs(kq, HV, h, 2 * C, C, q)) return "kq of the value heads differs" + where;
+            if (differs(v_wide, HV, h, C, 0, v)) return "v differs" + where;
+            if (h % rep) continue;
+            if (differs(of_key, HK, h / rep, 2 * C, 0, k) || differs(of_key, HK, h / rep, 2 * C, C, q)) return "kq of the key heads differs" + where;
+            if (differs(of_k, HK, h / rep, C, 0, k)) return "k differs" + where;
+        }
+    }
+    return "";
 }
 
 // A prompt's last prefill tile runs padded up the width ladder: W rows of which the first Te are the prompt's. The chunked DeltaNet
@@ -1018,34 +1136,174 @@ static float e4m3_to_f32(uint8_t c) {
     return (c & 0x80) ? -v : v;
 }
 
-// The chunk softmax on 256-lane vectors (attn_softmax8): every weight is the code its header describes, the statistics are the
-// reference and the sum of those weights, and each row is a softmax of its scores within the FP8 error.
+// The weight attn_softmax8 stores at key position k for a score of `sum` eighths of an octave over the row's reference, as its header
+// describes it. From code 0 on the nearest whole number to the exact sum decides, for every key alike. Below, where the position takes
+// part in the rounding, the kernel's sum, 240 above this one, has eight bits first. The entries of the two tables are in 1/256 of the
+// format's steps of 2^-9.
+static uint8_t softmax8_code(double sum, size_t k) {
+    static constexpr int fine[32] = {0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 480,
+                                     512, 576, 640, 704, 768, 832, 896, 960, 1024, 1152, 1280, 1408, 1536, 1856, 2048, 2112};
+    static constexpr int deep[32] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 256, 256, 384, 512, 768, 1024, 1536};
+    double y = std::nearbyint(sum + 112);
+    if (y < 0) {
+        int e = 0;
+        std::frexp(sum + 240, &e);
+        y = std::max(0.0, std::nearbyint(std::ldexp(std::nearbyint(std::ldexp(sum + 240, 8 - e)), e - 8))) - 128;
+    }
+    const int group = int(k / 32 % 4), block = int(k / 512 % 8), z = int(y) - 8;
+    const bool first = k % 512 < 256;
+    const int entry = first ? std::max(z, -32) : std::max(z + group, -128) >> 2;
+    if (entry >= 0) return uint8_t(z + 8);
+    return uint8_t(((first ? fine : deep)[entry + 32] + (first ? 90 + 184 * group + 32 * block : 227 + 56 * group + 160 * block) % 256) / 256);
+}
+
+// Rows with one key on top and all others equal, 6 to 29 octaves below it: how far the others' share of the row is from what their
+// exact weights give (`worst`, of all depths). A page has its own reference, so in a row of many pages the one with the key on top
+// alone has weights below the format's normal numbers. At whole octaves the exact weights are those of exp; between them they are
+// the format's own interpolation of the mantissa.
+static std::string softmax8_plateaus(Glue& g, double& worst) {
+    struct Shape { size_t keys, pages, rows; int at, window; };
+    for (const Shape& c : {Shape{512, 1, 192, 1 << 20, 0}, {4096, 1, 192, 1 << 20, 0}, {4096, 8, 24, 1 << 20, 0}, {4096, 32, 24, 1 << 20, 0},
+                           {4096, 1, 192, 2900, 0}, {2560, 1, 192, 9000, 2048}}) {
+        Buf scores(DATA_BF16, {c.keys, c.rows, c.pages}), cursor(DATA_I32, {1}), p(DATA_F8_143, scores.sizes), st(DATA_F32, {64, 2, c.rows, c.pages});
+        const size_t seen = c.window ? size_t(c.window) : std::min(c.keys * c.pages, size_t(c.at) + 1);
+        auto depth = [&](size_t r) { return int(48 + r * (192 / c.rows)); };   // in eighths of an octave
+        for (size_t i = 0; i < scores.count(); ++i) scores.bf16()[i] = f32_to_bf16(-64.f * float(depth(i / c.keys % c.rows)));
+        for (size_t r = 0; r < c.rows; ++r) {   // (a ring's row r ends its window at c.at + r, the others see the same keys)
+            const size_t back = 37 * r % std::min(seen, c.keys), key = c.window ? (size_t(c.at) + r - back) % c.keys : back;
+            scores.bf16()[(r % c.pages * c.rows + r) * c.keys + key] = 0;
+        }
+        reinterpret_cast<int32_t*>(cursor.bytes.data())[0] = c.at;
+        const std::vector<uint32_t> args = c.window ? std::vector<uint32_t>{uint32_t(c.rows), 0, uint32_t(c.window), uint32_t(c.keys)} : std::vector<uint32_t>{1, uint32_t(c.pages), 0, 0};
+        const std::string e = simulate(g, c.window ? "attn_softmax8_ring" : "attn_softmax8", {&scores, &cursor}, {&p, &st}, args, nullptr, false, unsigned(c.rows), unsigned(c.pages));
+        if (!e.empty()) return e;
+        for (size_t r = 0; r < c.rows; ++r) {
+            const int y = 112 - depth(r);
+            const double steps = std::ldexp(8.0 + (y & 7), (y >> 3) - 1), top = 65536.0;   // of 2^-9; the key on top has code 112
+            double sum = 0;
+            for (size_t b = 0; b < c.pages; ++b) {
+                const float* stat = st.f32() + (b * c.rows + r) * 128;
+                sum += 1024.0 * stat[64] * std::exp2(double(stat[0]));
+            }
+            const double off = std::fabs(top / sum - top / (top + double(seen - 1) * steps));
+            if (off > 0.004) return "the share of " + std::to_string(seen - 1) + " equal keys " + std::to_string(depth(r) / 8.0) + " octaves down is off by " + std::to_string(off);
+            worst = std::max(worst, off);
+        }
+    }
+    return "";
+}
+
+// The same rows with scores that are no multiples of 64, against exp: the two weights of such a row are both off by what one FP8 weight
+// is off, so a row's share may be, but not the mean of them all. `worst` and `mean` are of the row.
+static std::string softmax8_depths(Glue& g, double& worst, double& mean) {
+    constexpr size_t C = 4096, R = 384;
+    Buf scores(DATA_BF16, {C, R}), cursor(DATA_I32, {1}), p(DATA_F8_143, scores.sizes), st(DATA_F32, {64, 2, R});
+    std::mt19937 rng(40);
+    std::uniform_real_distribution<float> low(-256.f, 256.f), depth(6.f * 512, 20.f * 512);
+    for (size_t r = 0; r < R; ++r) {
+        const float x = low(rng);
+        for (size_t k = 0; k < C; ++k) scores.bf16()[r * C + k] = f32_to_bf16(x);
+        scores.bf16()[r * C + 37 * r % C] = f32_to_bf16(x + depth(rng));
+    }
+    reinterpret_cast<int32_t*>(cursor.bytes.data())[0] = C;
+    const std::string e = simulate(g, "attn_softmax8", {&scores, &cursor}, {&p, &st}, {1, 1, 0, 0}, nullptr, false, unsigned(R), 1);
+    if (!e.empty()) return e;
+    for (size_t r = 0; r < R; ++r) {
+        const size_t key = 37 * r % C;
+        const double x = bf16_to_f32(scores.bf16()[r * C + (key + 1) % C]), top = bf16_to_f32(scores.bf16()[r * C + key]);
+        const double got = e4m3_to_f32(p.bytes[r * C + (key & ~size_t(255)) + 2 * (key & 127) + ((key >> 7) & 1)]) / (2.0 * st.f32()[r * 128 + 64]);
+        const double off = got - 1 / (1 + (C - 1) * std::exp2((x - top) / 512));
+        worst = std::max(worst, std::fabs(off));
+        mean += off / R;
+    }
+    if (worst > 0.043 || std::fabs(mean) > 0.002) return "one weight over equal ones is off by " + std::to_string(worst) + " of the row, by " + std::to_string(mean) + " on average";
+    return "";
+}
+
+// Rows of equal scores up to 192 octaves from 0, most of them no multiples of 64: a row that sees n keys gives every one 1 / n, the
+// nearest FP8 weight to the exact one, wherever the key stands. So values of +1 and -1 add up to exactly what their numbers of keys say: over the halves of a
+// 512-key block (the kernel's two tables), the four groups of 32, single keys, and the two halves of the row.
+static std::string softmax8_uniform(Glue& g, size_t& rows) {
+    struct Shape { size_t keys, pages; int at, window; };
+    constexpr size_t R = 192;
+    for (const Shape& c : {Shape{4096, 1, 1, 0}, {4096, 1, 190, 0}, {4096, 1, 420, 0}, {4096, 1, 900, 0}, {4096, 1, 2000, 0}, {4096, 1, 3904, 0}, {4096, 2, 9000, 0}, {4096, 2, 5000, 0},
+                           {512, 1, 300, 0}, {2560, 1, 0, 2048}, {2560, 1, 1950, 2048}, {2560, 1, 9000, 2048}}) {
+        Buf scores(DATA_BF16, {c.keys, R, c.pages}), cursor(DATA_I32, {1}), p(DATA_F8_143, scores.sizes), st(DATA_F32, {64, 2, R, c.pages});
+        auto score = [](size_t r) { return f32_to_bf16((r & 1 ? -1.f : 1.f) * (r < 128 ? 40.f + 8.25f * float(r) : 2.7f * float(r * r))); };
+        for (size_t i = 0; i < scores.count(); ++i) scores.bf16()[i] = score(i / c.keys % R);
+        reinterpret_cast<int32_t*>(cursor.bytes.data())[0] = c.at;
+        const std::vector<uint32_t> args = c.window ? std::vector<uint32_t>{uint32_t(R), 0, uint32_t(c.window), uint32_t(c.keys)} : std::vector<uint32_t>{uint32_t(R), uint32_t(c.pages), 0, 0};
+        const std::string e = simulate(g, c.window ? "attn_softmax8_ring" : "attn_softmax8", {&scores, &cursor}, {&p, &st}, args, nullptr, false, unsigned(R), unsigned(c.pages));
+        if (!e.empty()) return e;
+        for (size_t r = 0; r < R; ++r) {
+            const long at = c.at + long(r), n = std::min(at + 1, long(c.window ? size_t(c.window) : c.keys * c.pages));
+            const double x = bf16_to_f32(score(r));
+            const std::string where = " in a row of " + std::to_string(n) + " equal scores of " + std::to_string(x);
+            const size_t runs[5] = {256, 32, 1, 512, size_t(n + 1) / 2};
+            double sum = 0, half = 0, signs[5] = {}, parts[5] = {};
+            for (size_t b = 0; b < c.pages; ++b) {
+                const float* stat = st.f32() + (b * R + r) * 128;
+                if (long(b * c.keys) > at) continue;
+                const double page = std::exp2(double(stat[0]));
+                half += page * stat[64];
+                for (size_t k = 0; k < c.keys; ++k) {
+                    const long back = c.window ? ((at - long(k)) % long(c.keys) + long(c.keys)) % long(c.keys) : at - long(b * c.keys + k);
+                    if (back < 0 || back > at || (c.window && back >= c.window)) continue;
+                    const uint8_t code = p.bytes[(b * R + r) * c.keys + (k & ~size_t(255)) + 2 * (k & 127) + ((k >> 7) & 1)];
+                    if (code != std::nearbyint(x / 64 - 8.0 * stat[0] + 112)) return "weight " + std::to_string(code) + " at key " + std::to_string(k) + where;
+                    sum += page * e4m3_to_f32(code);
+                    for (int i = 0; i < 5; ++i) {
+                        const double v = (i == 4 ? size_t(back) : b * c.keys + k) / runs[i] % 2 ? -1 : 1;
+                        signs[i] += v;
+                        parts[i] += page * e4m3_to_f32(code) * v;
+                    }
+                }
+            }
+            for (int i = 0; i < 5; ++i) if (std::fabs(parts[i] / sum - signs[i] / double(n)) > 1e-12)
+                return "values of +1 and -1 in turns of " + std::to_string(runs[i]) + " give " + std::to_string(parts[i] / sum) + " and not " + std::to_string(signs[i] / double(n)) + where;
+            if (std::fabs(2 * half / sum - 1) > 1e-6) return "the sum is off" + where;
+            ++rows;
+        }
+    }
+    return "";
+}
+
+// The chunk softmax on 256-lane vectors (attn_softmax8): every weight is the byte its header describes, a normal one the nearest to the
+// exact sum; the statistics are the reference and the sum of those weights, and each row is a softmax of its scores within the FP8
+// error, whose small weights add up to what they should: also where one score stands over a wide field of small ones (a shape with a
+// gap), where the others are all equal, 6 to 29 octaves below it (softmax8_plateaus, softmax8_depths), and where all are equal
+// (softmax8_uniform).
 static std::string case_attn_softmax8(Glue& g) {
     std::mt19937 rng(256);
     constexpr size_t T = 16;
     auto place = [](size_t k) { return (k & ~size_t(255)) + 2 * (k & 127) + ((k >> 7) & 1); };
     unsigned cycles = 0;
-    double worst = 0, sum2 = 0, count = 0;
+    double worst = 0, sum2 = 0, count = 0, tail = 0;
     std::string rings;
-    struct Shape { size_t keys, rows, groups, chunks; int at; float centre, spread; int window = 0; };
+    struct Shape { size_t keys, rows, groups, chunks; int at; float centre, spread; int window = 0; float gap = 0; size_t base = 0; };
     for (const Shape& c : {Shape{4096, 32, 1, 1, 5000, 0.f, 4000.f}, {4096, 32, 1, 1, 700, -9000.f, 3000.f}, {512, 33, 2, 2, 800, 15000.f, 2500.f},
                            {2560, 31, 1, 1, 9000, 40.f, 300.f}, {1024, 1, 1, 1, 9000, -300.f, 900.f}, {1024, 34, 1, 2, 1020, 0.f, 6000.f},
-                           {2560, 32, 1, 1, 9000, 0.f, 4000.f, 2048}, {2560, 35, 2, 1, 2300, 500.f, 900.f, 2048}, {2560, 32, 1, 1, 0, 0.f, 4000.f, 2048}, {2560, 32, 1, 1, 2550, 0.f, 4000.f, 2048}}) {
+                           {2560, 32, 1, 1, 9000, 0.f, 4000.f, 2048}, {2560, 35, 2, 1, 2300, 500.f, 900.f, 2048}, {2560, 32, 1, 1, 0, 0.f, 4000.f, 2048}, {2560, 32, 1, 1, 2550, 0.f, 4000.f, 2048}, {2560, 32, 1, 1, 2040, 0.f, 4000.f, 2048},
+                           {4096, 48, 1, 1, 9000, 700.f, 750.f, 0, 6500.f}, {2560, 48, 1, 1, 9000, -300.f, 750.f, 2048, 6500.f},
+                           {4096, 32, 1, 1, 200000, 700.f, 3000.f, 0, 0.f, 126976}, {1024, 34, 1, 3, 100000, 0.f, 6000.f, 0, 0.f, 98304}}) {
         const size_t B = c.groups * c.chunks;
         Buf scores(DATA_BF16, {c.keys, c.rows, B}), cursor(DATA_I32, {1}), p(DATA_F8_143, scores.sizes), st(DATA_F32, {64, 2, c.rows, B});
         std::normal_distribution<float> score(c.centre, c.spread);
         for (size_t i = 0; i < scores.count(); ++i) scores.bf16()[i] = f32_to_bf16(score(rng));
+        // (one key of each row on top, 9 to 14 octaves over the mean of the others)
+        if (c.gap) for (size_t r = 0; r < c.rows * B; ++r) scores.bf16()[r * c.keys + (size_t(c.at) - r % 16) % c.keys] = f32_to_bf16(c.centre + c.gap * (0.72f + 0.008f * float(r)));
         reinterpret_cast<int32_t*>(cursor.bytes.data())[0] = c.at;
         std::fill(p.bytes.begin(), p.bytes.end(), 0x7d);
         const bool ring = c.window;
-        const std::vector<uint32_t> args = ring ? std::vector<uint32_t>{uint32_t(T), 0, uint32_t(c.window), uint32_t(c.keys)} : std::vector<uint32_t>{uint32_t(T), uint32_t(c.chunks), 0, 0};
+        const std::vector<uint32_t> args = ring ? std::vector<uint32_t>{uint32_t(T), 0, uint32_t(c.window), uint32_t(c.keys)} : std::vector<uint32_t>{uint32_t(T), uint32_t(c.chunks), 0, uint32_t(c.base)};
         std::string e = simulate(g, ring ? "attn_softmax8_ring" : "attn_softmax8", {&scores, &cursor}, {&p, &st}, args, nullptr, false, unsigned(c.rows), unsigned(B));
         if (!e.empty()) return e;
         if (!cycles) cycles = g_cycles;
         if (ring && c.at == 9000) rings = ", ring of 2560 " + std::to_string(g_cycles);
         for (size_t b = 0; b < B; ++b) for (size_t r = 0; r < c.rows; ++r) {
             const std::string where = " at row " + std::to_string(r) + " batch " + std::to_string(b) + " of " + std::to_string(c.keys) + " keys";
-            const long at = c.at + long(r % T), seen = std::min(long(c.keys), at + 1 - long(b / c.groups * c.keys));
+            const size_t base = c.base + b / c.groups * c.keys;
+            const long at = c.at + long(r % T), seen = std::min(long(c.keys), at + 1 - long(base));
             auto sees = [&](size_t k) {   // slot k of a ring holds the last position up to `at` that is k modulo the ring
                 if (!ring) return long(k) < seen;
                 const long back = ((at - long(k)) % long(c.keys) + long(c.keys)) % long(c.keys);
@@ -1056,30 +1314,41 @@ static std::string case_attn_softmax8(Glue& g) {
             const float* stat = st.f32() + (b * c.rows + r) * 128;
             for (size_t l = 1; l < 128; ++l) if (std::fabs(stat[l] - stat[l & 64]) > 2e-7f * std::fabs(stat[l])) return "statistics lanes differ" + where;
             if (seen <= 0) {
-                if (stat[0] != -1e30f || stat[64] != 0.f || std::any_of(got, got + c.keys, [](uint8_t v) { return v; })) return "a row without keys has weights" + where;
+                if (stat[0] != -1e30f || stat[64] != 0.f || std::any_of(got, got + c.keys, [](uint8_t v) { return v != 0; })) return "a row without keys has weights" + where;
                 continue;
             }
-            const double reference = stat[0] * 512.0, shift = 248.0 - reference / 64.0;
-            double top = -1e30, total = 0, exact = 0;
+            const double reference = stat[0] * 512.0, shift = -8.0 * stat[0];
+            double top = -1e30, total = 0, exact = 0, small = 0, small_exact = 0;
             for (size_t k = 0; k < c.keys; ++k) if (sees(k)) top = std::max(top, double(bf16_to_f32(x[k])));
-            if (top / 64.0 + shift > 255.001 || top / 64.0 + shift < 247.0 || stat[0] != std::rint(stat[0])) return "maximum at " + std::to_string(top / 64.0 + shift) + where;
+            if (top / 64.0 + shift > 7.0 || top / 64.0 + shift <= -1.0 || stat[0] != std::rint(stat[0])) return "maximum at " + std::to_string(top / 64.0 + shift) + where;
             for (size_t k = 0; k < c.keys; ++k) {
                 const uint8_t code = got[place(k)];
-                if (!sees(k)) { if (code) return "a hidden key has a weight" + where; continue; }
-                const double z = std::max(0.0, bf16_to_f32(x[k]) / 64.0 + shift);
-                bool fits = false;
-                for (long y : {long(std::floor(z)), long(std::ceil(z))})   // either neighbour of a tie; below 128 BF16 rounds first
-                    fits |= std::fabs(double(y) - z) <= (z < 128 ? 0.76 : 0.501) && code == std::max(std::max(std::max(y - 106, 0l), y >> 2) - 30, 0l);
-                if (!fits) return "weight " + std::to_string(code) + " for position " + std::to_string(z) + where;
+                if (!sees(k)) { if (code != 0) return "a hidden key has a weight" + where; continue; }
+                const double sum = bf16_to_f32(x[k]) / 64.0 + shift;
+                const uint8_t rule = softmax8_code(sum, (ring ? 0 : base) + k);
+                if (code != rule) return "weight " + std::to_string(code) + " and not " + std::to_string(rule) + " at key " + std::to_string(k) + " for position " + std::to_string(sum) + where;
                 const double w = e4m3_to_f32(code), want = 1.0406 * 128.0 * std::exp2((bf16_to_f32(x[k]) - reference) / 512.0);
                 total += 0.5 * w; exact += 0.5 * want;
-                if (z >= 144) { worst = std::max(worst, std::fabs(w / want - 1)); sum2 += (w / want - 1) * (w / want - 1); ++count; }
+                if (std::nearbyint(sum) < -104) { small += 0.5 * w; small_exact += 0.5 * want; }   // below the smallest normal number
+                else { worst = std::max(worst, std::fabs(w / want - 1)); sum2 += (w / want - 1) * (w / want - 1); ++count; }
             }
+            if (c.gap) tail = std::max(tail, std::fabs(small - small_exact) / exact);
             if (std::fabs(total - stat[64]) > 1e-3 * total) return "sum " + std::to_string(stat[64]) + " is not " + std::to_string(total) + where;
             if (std::fabs(total / exact - 1) > 0.085) return "sum is off by " + std::to_string(total / exact - 1) + where;
         }
     }
-    g_note = std::to_string(cycles) + " cycles for 32 rows of 4096" + rings + ", weight error rms " + std::to_string(std::sqrt(sum2 / count)) + " max " + std::to_string(worst);
+    if (tail > 0.006) return "the small weights of a row are off by " + std::to_string(tail) + " of the row";
+    double flat = 0;
+    const std::string e = softmax8_plateaus(g, flat);
+    if (!e.empty()) return e;
+    double deep = 0, mean = 0;
+    const std::string d = softmax8_depths(g, deep, mean);
+    if (!d.empty()) return d;
+    size_t uniform = 0;
+    const std::string u = softmax8_uniform(g, uniform);
+    if (!u.empty()) return u;
+    g_note = std::to_string(cycles) + " cycles for 32 rows of 4096" + rings + ", weight error rms " + std::to_string(std::sqrt(sum2 / count)) + " max " + std::to_string(worst) + ", the small ones of a row " + std::to_string(tail) + ", equal ones " + std::to_string(flat)
+        + ", at any depth " + std::to_string(deep) + " mean " + std::to_string(mean) + ", " + std::to_string(uniform) + " uniform rows";
     return "";
 }
 
@@ -1149,21 +1418,185 @@ static std::string case_attn_prep_kv8(Glue& g) {
         if (worst > 1) return "q is " + std::to_string(worst) + " bf16 units off";
         g_note = "q within " + std::to_string(worst) + " bf16 unit";
     }
-    // staging a page of FP8 keys: the visible rows of every head, widened
+    // staging a page: its visible rows, each with all heads of a position, and nothing past them
     constexpr uint64_t rows = 4096, tile = 512;
     const int32_t at = 4096 + 1024;
-    Buf cur(DATA_I32, {1}), keys(DATA_F8_143, {256, rows, 8}), values(DATA_F8_143, keys.sizes);
-    Buf sk(DATA_BF16, {256, rows, 4}), sv(DATA_F8_143, {256, rows, 4}), line(DATA_I32, {32});
+    Buf cur(DATA_I32, {1});
     std::memcpy(cur.bytes.data(), &at, 4);
     std::mt19937 rng(77);
-    for (size_t i = 0; i < keys.count(); ++i) { keys.bytes[i] = uint8_t(rng() % 0x78); values.bytes[i] = uint8_t(rng() % 0x78); }
-    std::string e = simulate(g, "attn_stagek8", {&cur, &keys, &values}, {&sk, &sv, &line}, {uint32_t(tile), 24, 2048}, nullptr, false, 24);
-    if (!e.empty()) return "stage: " + e;
-    for (size_t h = 0; h < 4; ++h)
-        for (size_t i = 0; i < 256 * (1024 + tile); ++i) {
-            const size_t from = (4 + h) * rows * 256 + i, to = h * rows * 256 + i;
-            if (bf16_to_f32(sk.bf16()[to]) != e4m3_to_f32(keys.bytes[from]) || sv.bytes[to] != values.bytes[from])
-                return "staged row " + std::to_string(i / 256) + " of head " + std::to_string(h);
+    for (bool k8 : {false, true}) {
+        Buf keys(k8 ? DATA_F8_143 : DATA_BF16, {256 * 4, 2 * rows}), values(DATA_F8_143, keys.sizes);
+        Buf sk(keys.dt, {256 * 4, rows}), sv(DATA_F8_143, sk.sizes), line(DATA_I32, {32});
+        for (size_t i = 0; i < keys.count(); ++i) {
+            if (k8) keys.bytes[i] = uint8_t(rng() % 0x78);
+            else keys.bf16()[i] = uint16_t(rng() % 0x7f80);
+            values.bytes[i] = uint8_t(rng() % 0x78);
+        }
+        std::string e = simulate(g, k8 ? "attn_stagek8" : "attn_stage", {&cur, &keys, &values}, {&sk, &sv, &line}, {uint32_t(tile), 24, 2048}, nullptr, false, 24);
+        if (!e.empty()) return "stage: " + e;
+        const size_t row = 256 * 4, seen = 1024 + tile;
+        for (const auto& [from, to, el] : {std::tuple(&keys, &sk, keys.esize()), std::tuple(&values, &sv, size_t(1))}) {
+            if (std::memcmp(from->bytes.data() + rows * row * el, to->bytes.data(), seen * row * el)) return k8 ? "a staged row of FP8 keys" : "a staged row";
+            if (std::any_of(to->bytes.begin() + seen * row * el, to->bytes.end(), [](uint8_t v) { return v; })) return "a row past the tile was staged";
+        }
+        int32_t staged = -1;
+        std::memcpy(&staged, line.bytes.data(), 4);
+        if (staged != at % int32_t(rows)) return "the staged cursor is wrong";
+    }
+    return "";
+}
+
+// The Direct front end over K/V rows that hold every head (attn_rows): bit for bit the queries, keys and values of the preps with one
+// tile per head and page, at their places; zeros at the channels of the other heads that share a product; nothing else written.
+static std::string case_attn_rows(Glue& g) {
+    struct Heads { uint64_t width, kv, gq; const char* old; bool rows; };
+    constexpr uint64_t C = 512, chunks = 2;
+    constexpr float UNIT = 738.6598609351492f, kmul = 8.0f, qmul = 32.0f;
+    for (const Heads& a : {Heads{256, 4, 6, "attn_prepr", true}, Heads{256, 2, 8, "attn_prep_g2q8", false}, Heads{128, 8, 4, "attn128_prep_g8q4", false}}) {
+        const uint64_t W = a.width * a.kv, heads = a.kv * a.gq, own = W / 256, points = own * (a.gq + 1);
+        const std::string prefix = a.width == 128 ? "attn128_rows" : "attn_rows";
+        for (uint64_t T : {1u, 5u, 16u}) {
+            const int32_t pos = T == 5 ? 509 : 250;   // crosses a chunk, or a 256-row block of the FP8 values' order
+            Buf qg(DATA_BF16, {2 * heads * a.width, T}), k(DATA_BF16, {W, T}), v(DATA_BF16, {W, T}), qw(DATA_F32, {a.width}), kw(DATA_F32, {a.width});
+            Buf rc(DATA_F32, {128, chunks * C}), rs(DATA_F32, rc.sizes), cur(DATA_I32, {1}), table(DATA_F32, {32});
+            std::mt19937 rng(static_cast<unsigned>(1224 + T));
+            std::normal_distribution<float> dist(0.0f, 3.0f);
+            for (Buf* z : {&qg, &k, &v})
+                for (size_t i = 0; i < z->count(); ++i) z->bf16()[i] = f32_to_bf16(dist(rng));
+            for (size_t i = 0; i < a.width; ++i) { qw.f32()[i] = 0.3f + 0.002f * i; kw.f32()[i] = 0.9f - 0.002f * i; }
+            for (size_t r = 0; r < chunks * C; ++r)
+                for (size_t l = 0; l < 128; ++l) {   // per 64 lanes {cos, cos, 1, 1} and {-sin, sin, 0, 0}, or {cos, cos} and {-sin, sin}
+                    const size_t rot = a.width == 128 ? 32 : 16, part = (l & 63) / rot;
+                    const float angle = float(r) / float(1 + (l & (rot - 1)) + (l >> 6));
+                    rc.f32()[128 * r + l] = part < 2 ? std::cos(angle) : 1.0f;
+                    rs.f32()[128 * r + l] = part == 0 ? -std::sin(angle) : part == 1 ? std::sin(angle) : 0.0f;
+                }
+            std::memcpy(cur.bytes.data(), &pos, 4);
+            for (unsigned h = 0; h < 4; ++h) { table.f32()[h] = qmul / 16.0f; table.f32()[4 + h] = kmul; }
+            table.f32()[16] = 1.0f / (qmul * kmul);
+            // what one tile per head and chunk holds
+            Buf q0(DATA_BF16, {a.width, a.gq * T, a.kv * chunks}), k0(DATA_BF16, {a.width, C, a.kv * chunks}), v0(DATA_BF16, k0.sizes), v80(DATA_F8_143, k0.sizes);
+            Buf q80(DATA_F8_143, q0.sizes), k80(DATA_F8_143, k0.sizes), vk80(DATA_F8_143, k0.sizes);
+            const std::vector<uint32_t> scalars{uint32_t(T), 0, uint32_t(chunks), uint32_t(C)};
+            std::vector<Buf*> ins{&qg, &k, &v, &qw, &kw, &rc, &rs, &cur};
+            std::string e = simulate(g, a.old, ins, {&q0, &k0, &v0}, scalars, nullptr, false, unsigned(heads + a.kv), a.rows ? unsigned(T) : 0);
+            if (!e.empty()) return "old prep: " + e;
+            e = simulate(g, "gaudium_attn_vnat8", {&v0}, {&v80}, {}, "GAUDIUM_AVNAT8_ELF");
+            if (!e.empty()) return "vnat8: " + e;
+            const bool k8 = a.width == 256 && a.kv == 4;   // the only heads an older prep with FP8 K/V exists for
+            if (k8) {
+                std::vector<Buf*> with = ins; with.push_back(&table);
+                e = simulate(g, "attn_preprk8q", with, {&q80, &k80, &vk80}, scalars, nullptr, false, unsigned(heads + a.kv), unsigned(T));
+                if (!e.empty()) return "old FP8 prep: " + e;
+            }
+            for (const char* format : {"", "v8", "kv8"}) {
+                const bool v8 = *format, kv8 = *format == 'k';
+                for (uint64_t J : {uint64_t{1}, a.kv / 2, a.kv}) {
+                    if (J == 1 && a.kv == 2 && T == 1) continue;
+                    const std::string where = " of " + prefix + format + " with " + std::to_string(T) + " tokens and " + std::to_string(J) + " heads a product";
+                    Buf q(kv8 ? DATA_F8_143 : DATA_BF16, {a.width * J, heads * T}), keys(kv8 ? DATA_F8_143 : DATA_BF16, {W, chunks * C}), values(v8 ? DATA_F8_143 : DATA_BF16, keys.sizes);
+                    for (Buf* z : {&q, &keys, &values}) std::fill(z->bytes.begin(), z->bytes.end(), 0x55);
+                    std::vector<Buf*> with = ins;
+                    if (kv8) with.push_back(&table);
+                    e = simulate(g, (prefix + format).c_str(), with, {&q, &keys, &values}, {uint32_t(T), uint32_t(a.gq), uint32_t(J)}, nullptr, false, unsigned(points), unsigned(T));
+                    if (!e.empty()) return e + where;
+                    if (T != 5 && J == a.kv) g_note += (g_note.empty() ? "" : ", ") + prefix + format + " x" + std::to_string(T) + " " + std::to_string(g_cycles);
+                    for (size_t row = 0; row < heads * T; ++row)
+                        for (size_t c = 0; c < a.width * J; ++c) {
+                            const size_t h = row / T, head = h / a.gq, i = row * a.width * J + c;
+                            const std::string at = " at query row " + std::to_string(row) + " channel " + std::to_string(c) + where;
+                            if (c / a.width != head % J) {
+                                if (kv8 ? q.bytes[i] != 0 : q.bf16()[i] != 0) return "another head's channel is not zero" + at;
+                                continue;
+                            }
+                            const size_t from = (head * a.gq * T + h % a.gq * T + row % T) * a.width + c % a.width;
+                            if (!kv8) {
+                                const uint16_t plain = q0.bf16()[from], want = v8 ? f32_to_bf16(bf16_to_f32(plain) * UNIT) : plain;
+                                if (q.bf16()[i] != want) return "query differs" + at;
+                            } else if (k8 ? q.bytes[i] != q80.bytes[from] : std::fabs(e4m3_to_f32(q.bytes[i]) - std::max(-240.f, std::min(240.f, bf16_to_f32(q0.bf16()[from]) * std::sqrt(float(a.width)) * UNIT / 16.f / kmul)))
+                                       > 0.07f * std::fabs(e4m3_to_f32(q.bytes[i])) + 0.002f) return "FP8 query differs" + at;
+                        }
+                    for (size_t row = 0; row < chunks * C; ++row) {
+                        const size_t in = row & 255, slot8 = (row & ~size_t{255}) + (in >> 1) + 128 * (in & 1), half = row & 127, slot = (row & ~size_t{127}) + (half >> 1) + 64 * (half & 1);
+                        auto fresh = [&](size_t p) { return p >= size_t(pos) && p < size_t(pos) + T; };
+                        for (size_t c = 0; c < W; ++c) {
+                            const size_t i = row * W + c, from = ((row / C * a.kv + c / a.width) * C + row % C) * a.width + c % a.width;
+                            const std::string at = " at row " + std::to_string(row) + " channel " + std::to_string(c) + where;
+                            if (!fresh(row)) { if (kv8 ? keys.bytes[i] != 0x55 : keys.bf16()[i] != 0x5555) return "a key outside the tokens was written" + at; }
+                            else if (kv8 ? (k8 ? keys.bytes[i] != k80.bytes[from] : std::fabs(e4m3_to_f32(keys.bytes[i]) - bf16_to_f32(k0.bf16()[from]) * kmul) > 0.0626f * std::fabs(bf16_to_f32(k0.bf16()[from]) * kmul) + 0.001f)
+                                         : keys.bf16()[i] != k0.bf16()[from]) return "key differs" + at;
+                            if (!fresh(v8 ? slot8 : slot)) { if (v8 ? values.bytes[i] != 0x55 : values.bf16()[i] != 0x5555) return "a value outside the tokens was written" + at; }
+                            else if (v8 ? values.bytes[i] != v80.bytes[from] : values.bf16()[i] != v0.bf16()[from]) return "value differs" + at;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return "";
+}
+
+// The fold over products that J heads shared (attn_combinej): the plain fold of each head's own channels.
+static std::string case_attn_combinej(Glue& g) {
+    std::mt19937 rng(1225);
+    for (uint64_t head : {128u, 256u}) {
+        const uint64_t groups = head == 128 ? 8 : 4;
+        for (uint64_t rows : {4u, 9u}) for (uint32_t chunks : {1u, 6u}) for (uint64_t J : {uint64_t{1}, groups / 2, groups}) {
+            Buf part(DATA_F32, {head, rows, groups * chunks}), wide(DATA_F32, {head * J, rows, groups * chunks}), stats(DATA_F32, {64, 2, rows, groups * chunks});
+            Buf plain(DATA_F32, {head, rows, groups}), joint(DATA_F32, plain.sizes);
+            for (size_t i = 0; i < wide.count(); ++i) wide.f32()[i] = 1e9f;   // what a product leaves at the channels of other heads
+            for (size_t b = 0; b < groups * chunks; ++b)
+                for (size_t r = 0; r < rows; ++r) {
+                    const size_t at = b * rows + r;
+                    for (size_t l = 0; l < 128; ++l) stats.f32()[128 * at + l] = 0.f;
+                    const float m = float(int(rng() % 701) - 350) / 70.f, s = float(1 + rng() % 300) / 11.f;
+                    for (size_t l = 0; l < 64; ++l) { stats.f32()[128 * at + l] = m; stats.f32()[128 * at + 64 + l] = s; }
+                    for (size_t c = 0; c < head; ++c)
+                        wide.f32()[head * J * at + b % groups % J * head + c] = part.f32()[head * at + c] = float(int(rng() % 4001) - 2000) / 31.f;
+                }
+            const std::string name = head == 128 ? "attn128_combine" : "attn_combine";
+            std::string e = simulate(g, (name + "_pair").c_str(), {&part, &stats}, {&plain}, {chunks}, nullptr, false, unsigned(rows), unsigned(groups));
+            if (!e.empty()) return "plain: " + e;
+            // the kernel sees the blocks that the products stored, and nothing else of their outputs
+            const uint32_t W = uint32_t(head * J), R = uint32_t(rows), H = uint32_t(J / 2), P = uint32_t(groups * chunks / J);
+            Buf blocks(DATA_F32, J == 1 ? std::vector<uint64_t>{W, R, 1, 1, P} : std::vector<uint64_t>{W / 2, R, H, 2, P});
+            if (J > 1) blocks.strides = {1, W, R * W, H * R * W + W / 2, 2 * H * R * W};
+            blocks.sparse = wide.bytes.data();
+            e = simulate(g, (name + "j").c_str(), {&blocks, &stats}, {&joint}, {chunks}, nullptr, false, unsigned(rows), unsigned(groups));
+            if (!e.empty()) return "joint: " + e;
+            if (plain.bytes != joint.bytes) return "the folds differ for heads of " + std::to_string(head) + ", " + std::to_string(rows) + " rows, " + std::to_string(chunks) + " pages, " + std::to_string(J) + " heads a product";
+        }
+    }
+    return "";
+}
+
+// One query row a token for the radar (attn_watch): the scaled sum of the query heads of each K/V head at its own channels.
+static std::string case_attn_watch(Glue& g) {
+    std::mt19937 rng(1226);
+    struct Heads { uint64_t width, kv, gq; };
+    for (const Heads& a : {Heads{256, 4, 6}, Heads{256, 2, 8}, Heads{128, 8, 4}})
+        for (bool fp8 : {false, true}) for (uint64_t T : {1u, 8u, 16u}) for (uint64_t J : {uint64_t(1), a.kv / 2, a.kv}) {
+            const uint64_t W = a.width * a.kv, V = fp8 ? 256 : 128;
+            const float scale = 1.f / float(a.gq);
+            const auto kind = fp8 ? DATA_F8_143 : DATA_BF16;
+            Buf q(kind, {a.width * J, a.kv * a.gq * T}), out(kind, {W, T});
+            std::fill(q.bytes.begin(), q.bytes.end(), 0);
+            std::vector<float> sum(W * T, 0.f);
+            for (size_t h = 0; h < a.kv * a.gq; ++h) for (size_t t = 0; t < T; ++t) for (size_t c = 0; c < a.width; ++c) {
+                const size_t kv = h / a.gq, i = (h * T + t) * a.width * J + kv % J * a.width + c;
+                float x;
+                if (fp8) { q.bytes[i] = uint8_t((rng() & 0x80) | (0x30 + rng() % 0x30)); x = e4m3_to_f32(q.bytes[i]); }
+                else { q.bf16()[i] = f32_to_bf16(float(int(rng() % 2001) - 1000) / 64.f); x = bf16_to_f32(q.bf16()[i]); }
+                sum[t * W + kv * a.width + c] += x;
+            }
+            const std::string name = fp8 ? "attn_watch8" : "attn_watch", where = " of " + name + " with " + std::to_string(T) + " tokens and " + std::to_string(J) + " heads a product";
+            uint32_t bits; std::memcpy(&bits, &scale, 4);
+            std::string e = simulate(g, name.c_str(), {&q}, {&out}, {uint32_t(T), uint32_t(J * a.gq), bits}, nullptr, false, unsigned(W / V), unsigned(T));
+            if (!e.empty()) return e + where;
+            for (size_t i = 0; i < W * T; ++i) {
+                const float got = fp8 ? e4m3_to_f32(out.bytes[i]) : bf16_to_f32(out.bf16()[i]), want = sum[i] * scale;
+                if (std::fabs(got - want) > (fp8 ? 0.08f : 0.0041f) * std::fabs(want) + (fp8 ? 0.3f : 1e-3f)) return "value " + std::to_string(i) + ": " + std::to_string(got) + " for " + std::to_string(want) + where;
+            }
         }
     return "";
 }
@@ -1235,16 +1668,24 @@ static std::string case_ga_kv8(Glue& g) {
     const float octaves = 2.0f / (qmul * kmul);
     table.f32()[16] = octaves; table.f32()[17] = 2 * vmul;
     Buf x(DATA_BF16, {C, R, B}), x8(DATA_BF16, x.sizes), p(DATA_F8_143, x.sizes), st(DATA_F32, {64, 2, R, B}), p8(DATA_F8_143, x.sizes), s8(DATA_F32, st.sizes);
-    for (size_t i = 0; i < x.count(); ++i) { const float o = bf16_to_f32(f32_to_bf16(2.0f * dist(rng))); x.bf16()[i] = f32_to_bf16(512 * o); x8.bf16()[i] = f32_to_bf16(o / octaves); }
-    for (uint32_t base : {0u, uint32_t(C), uint32_t(2 * C)}) {
-        const std::vector<uint32_t> s{8, 1, 0, base};
-        std::string e = simulate(g, "attn_softmax8", {&x, &cur}, {&p, &st}, s, nullptr, false, R, B);
-        if (e.empty()) e = simulate(g, "attn_softmax8t", {&x8, &cur, &table}, {&p8, &s8}, s, nullptr, false, R, B);
-        if (!e.empty()) return "softmax: " + e;
-        if (p8.bytes != p.bytes) return "the weights by table differ at " + std::to_string(base);
-        for (size_t row = 0; row < R * B; ++row) {
-            const float *a = st.f32() + 128 * row, *b = s8.f32() + 128 * row;
-            if (a[0] != b[0] || a[64] * 2 * vmul != b[64]) return "statistics of row " + std::to_string(row) + " at " + std::to_string(base);
+    // near scores for the ordinary weights, wide ones for the small weights with their thresholds (codes 1 to 7)
+    for (const float spread : {2.0f, 4.0f, 8.0f}) {
+        for (size_t i = 0; i < x.count(); ++i) { const float o = bf16_to_f32(f32_to_bf16(spread * dist(rng))); x.bf16()[i] = f32_to_bf16(512 * o); x8.bf16()[i] = f32_to_bf16(o / octaves); }
+        for (uint32_t base : {0u, uint32_t(C), uint32_t(2 * C)}) {
+            const std::string at = " at " + std::to_string(base) + ", spread " + std::to_string(int(spread));
+            const std::vector<uint32_t> s{8, 1, 0, base};
+            std::string e = simulate(g, "attn_softmax8", {&x, &cur}, {&p, &st}, s, nullptr, false, R, B);
+            if (e.empty()) e = simulate(g, "attn_softmax8t", {&x8, &cur, &table}, {&p8, &s8}, s, nullptr, false, R, B);
+            if (!e.empty()) return "softmax: " + e;
+            if (p8.bytes != p.bytes) return "the weights by table differ" + at;
+            size_t codes[8] = {};
+            for (uint8_t c : p8.bytes) if (c < 8) ++codes[c];
+            for (int c = 1; c < 8; ++c)
+                if (base != 2 * C && codes[c] < 5) return "only " + std::to_string(codes[c]) + " weights of code " + std::to_string(c) + at;
+            for (size_t row = 0; row < R * B; ++row) {
+                const float *a = st.f32() + 128 * row, *b = s8.f32() + 128 * row;
+                if (a[0] != b[0] || a[64] * 2 * vmul != b[64]) return "statistics of row " + std::to_string(row) + at;
+            }
         }
     }
     // the merge: whole octaves between chunks, one of them empty
@@ -2004,6 +2445,125 @@ static std::string qsa_select_once(Glue& g, bool bitmap, uint32_t mode, int64_t 
         }
     }
     return "";
+}
+
+// gaudium_qsa_flat_softmax -DPACKED with the plan of gaudium_qsa_pack against the build without a plan, bit for bit: probabilities and
+// statistics of `heads` query heads by T rows from `cursor` on. `run` is how many neighbours a pick brings along (0: at random).
+// `flat` >= 0: one position of a row scores 0 and all others -flat. Then the sum has to be near the exact one too: at most 2,051 terms count,
+// each rounded to a multiple of 2^-20, so it is off by less than a thousandth, a quarter of a bf16 step, however many small terms there are.
+// `bad`: one attended position of every row has this score, which is infinite.
+static std::string qsa_packed_once(Glue& g, uint64_t cursor, uint64_t T, uint64_t heads, uint64_t chunks, unsigned run, bool collide, std::string& note,
+                                   float flat = -1.f, double* worst = nullptr, float bad = 0.f) {
+    const uint64_t C = 4096, L = chunks * C, NW = (L + 2047) / 2048 + 1, NS = (L + 8191) / 8192, R = heads * T;
+    Buf scores(DATA_F32, {C, R, chunks}), cur(DATA_I32, {1}), qsel(DATA_I32, {64, NW, T}), qbm(DATA_I32, {64, NS + 1, T}), plan(DATA_I32, {64, 1 + NS, T});
+    Buf p0(DATA_BF16, {L, R}), p1(DATA_BF16, {L, R}), s0(DATA_F32, {64, 2, R}), s1(DATA_F32, {64, 2, R});
+    *reinterpret_cast<int32_t*>(cur.bytes.data()) = static_cast<int32_t>(cursor);
+    uint32_t st = 0x2545f491u + static_cast<uint32_t>(cursor) * 31u + run;
+    auto rnd = [&]() { st ^= st << 13; st ^= st >> 17; st ^= st << 5; return st; };
+    for (size_t i = 0; i < scores.count(); ++i) scores.f32()[i] = static_cast<float>(static_cast<int32_t>(rnd() % 40000u) - 20000) * 0.001f;
+    // what an earlier layer left there: every word that the select does not write
+    for (Buf* b : {&qsel, &qbm}) for (size_t i = 0; i < b->count(); ++i) reinterpret_cast<uint32_t*>(b->bytes.data())[i] = rnd();
+    for (Buf* b : {&plan, &p0, &p1, &s0, &s1}) std::fill(b->bytes.begin(), b->bytes.end(), 0x5a);
+    std::vector<uint64_t> counts(T);
+    auto high = [&](uint64_t t, const std::vector<uint8_t>* sel) {   // one attended position of every head's row t stands out
+        const uint64_t see = cursor + t + 1;
+        std::vector<uint64_t> at;
+        for (uint64_t i = 0; i < see; ++i) if (!sel || i / 4 >= see / 4 || (*sel)[i / 4]) at.push_back(i);
+        counts[t] = at.size();
+        if (bad != 0.f) for (uint64_t h = 0; h < heads; ++h) {   // (another lane and another vector of the row's bins each time)
+            const uint64_t i = at[(t * 7919 + h * 61) % at.size()];
+            scores.f32()[(i / C * R + h * T + t) * C + i % C] = bad;
+        }
+        if (flat < 0.f) return;
+        for (uint64_t h = 0; h < heads; ++h) {
+            const uint64_t row = h * T + t, i = at[(t * 7919 + h) % at.size()];
+            for (uint64_t c = 0; c < chunks; ++c) std::fill_n(scores.f32() + (c * R + row) * C, C, 0.f - flat);   // (no -0: a maximum over both zeros may have either sign)
+            scores.f32()[(i / C * R + row) * C + i % C] = 0.f;
+        }
+    };
+    for (uint64_t t = 0; t < T; ++t) {
+        const uint64_t see = cursor + t + 1, nb = see / 4;
+        if (nb <= 512) { high(t, nullptr); continue; }
+        std::vector<uint8_t> sel(L / 4, 0);
+        for (unsigned left = 512; left > 0;) {
+            uint64_t b = collide ? (511 - (left - 1)) * 16 % nb : rnd() % nb;
+            if (collide) { while (sel[b]) b = (b + 1) % nb; sel[b] = 1; --left; continue; }
+            for (unsigned i = 0; i <= run && b < nb && left > 0; ++i, ++b) if (!sel[b]) { sel[b] = 1; --left; }
+        }
+        high(t, &sel);
+        auto* q = reinterpret_cast<uint32_t*>(qsel.bytes.data()) + t * NW * 64;
+        auto* m = reinterpret_cast<uint32_t*>(qbm.bytes.data()) + t * (NS + 1) * 64;
+        for (uint64_t w = 0; w < (see + 2047) / 2048; ++w) for (uint64_t l = 0; l < 64; ++l) {
+            uint32_t x = 0;
+            for (uint64_t k = 0; k < 32; ++k) { const uint64_t b = (2048 * w + 64 * k + l) / 4; if (b >= nb || sel[b]) x |= 1u << k; }
+            q[w * 64 + l] = x;
+        }
+        for (uint64_t w = 0; w < (see + 8191) / 8192; ++w) for (uint64_t l = 0; l < 64; ++l) {
+            uint32_t x = 0;
+            for (uint64_t k = 0; k < 32; ++k) { const uint64_t b = 2048 * w + 64 * (l & 31) + (l >= 32 ? 32 : 0) + k; if (b < nb && sel[b]) x |= 1u << k; }
+            m[w * 64 + l] = x;
+        }
+    }
+    const unsigned rows = static_cast<unsigned>(R);
+    std::string e = simulate(g, "qsa_flat_softmax", {&scores, &cur, &qsel}, {&p0, &s0}, {static_cast<uint32_t>(T), 2051u}, nullptr, false, rows);
+    if (!e.empty()) return e;
+    const size_t whole = g_cycles;
+    e = simulate(g, "qsa_pack", {&qbm, &cur}, {&plan}, {2051u}, nullptr, false, static_cast<unsigned>((T + 63) / 64));
+    if (!e.empty()) return e;
+    const size_t planned = g_cycles;
+    e = simulate(g, "qsa_flat_softmaxp", {&scores, &cur, &qsel, &plan}, {&p1, &s1}, {static_cast<uint32_t>(T), 2051u}, nullptr, false, rows);
+    if (!e.empty()) return e;
+    const size_t packed = g_cycles;
+    const auto* words = reinterpret_cast<const uint32_t*>(plan.bytes.data());
+    unsigned most = 0, least = ~0u;
+    for (uint64_t t = 0; t < T; ++t) { const uint32_t n = words[t * (1 + NS) * 64]; most = std::max(most, n); least = std::min(least, n); }
+    const std::string where = " (cursor " + std::to_string(cursor) + ", T " + std::to_string(T) + ", runs of " + std::to_string(run + 1) + ")";
+    if (least > 128 && least != ~0u) return "a plan of " + std::to_string(least) + " bins" + where;
+    if (collide && most != 0) return "a row that does not fit is packed" + where;
+    for (size_t i = 0; i < p0.count(); ++i) if (p0.bf16()[i] != p1.bf16()[i])
+        return "row " + std::to_string(i / L) + " position " + std::to_string(i % L) + " has another probability" + where;
+    if (s0.bytes != s1.bytes) return "the statistics differ" + (flat >= 0.f ? " over a background of " + std::to_string(-flat) : std::string()) + where;
+    if (flat >= 0.f) for (uint64_t r = 0; r < R; ++r) {
+        const double want = 1.0 + static_cast<double>(counts[r % T] - 1) * std::exp(-static_cast<double>(flat));
+        const double off = std::fabs(static_cast<double>(s1.f32()[(2 * r + 1) * 64]) / want - 1.0);
+        if (worst) *worst = std::max(*worst, off);
+        if (!(off < 1e-3)) return "row " + std::to_string(r) + ": the sum over a background of " + std::to_string(-flat) + " is off by " + std::to_string(off) + where;
+    }
+    if (worst) return "";
+    char line[200];
+    snprintf(line, sizeof(line), "at %llu runs of %u: %zu a row before, %zu now, plan %zu a step row, %u to %u bins; ", static_cast<unsigned long long>(cursor), run + 1,
+             whole / R, packed / R, planned / T, least, most);
+    note += line;
+    return "";
+}
+
+static std::string case_qsa_flat_softmax(Glue& g) {
+    std::string note, e;
+    for (unsigned run : {0u, 7u}) for (uint64_t cursor : {6144ull, 12288ull, 26624ull}) {
+        e = qsa_packed_once(g, cursor, 64, 1, cursor > 12288 ? 8 : cursor > 6144 ? 4 : 2, run, false, note);
+        if (!e.empty()) return e;
+    }
+    // rows that see all, the first that pick, tails of every length, two heads, a last box that is not full, the end of the last chunk
+    if (e.empty()) e = qsa_packed_once(g, 2040, 32, 2, 1, 0, false, note);
+    if (e.empty()) e = qsa_packed_once(g, 4090, 70, 2, 2, 2, false, note);
+    if (e.empty()) e = qsa_packed_once(g, 32768 - 32, 32, 1, 8, 1, false, note);
+    if (e.empty()) e = qsa_packed_once(g, 32600, 5, 1, 8, 0, true, note);   // every pick at one place of its vector: too many bins
+    if (e.empty()) e = qsa_packed_once(g, 12200, 130, 1, 4, 1, false, note);   // three boxes of the plan, the last of two rows
+    // Infinite scores too. Not a NaN, whose place in a maximum depends on the order (in the simulator): the narrow steps count it as no
+    // position (HAS in qsa_sp_softmax), the tiles never did, so a row with a damaged key differs between those two already.
+    std::string quiet;
+    for (float bad : {INFINITY, -INFINITY}) for (uint64_t cursor : {2000ull, 12288ull})
+        if (e.empty() && !(e = qsa_packed_once(g, cursor, 64, 1, 4, 0, false, quiet, -1.f, nullptr, bad)).empty()) e = "a score of " + std::to_string(bad) + ": " + e;
+    // one high score over thousands of equal low ones, around the smallest term the sum still counts (2^-21 = exp(-14.556))
+    double worst = 0.0;
+    std::string skip;
+    for (float flat : {0.f, 3.f, 7.6f, 10.f, 12.f, 13.4f, 13.9f, 14.5f, 14.6f, 16.f, 40.f}) for (uint64_t cursor : {2000ull, 12288ull})
+        if (e.empty()) e = qsa_packed_once(g, cursor, 64, 1, 4, 0, false, skip, flat, &worst);
+    char line[80];
+    snprintf(line, sizeof(line), "sums over a flat background off by %.1e at most; ", worst);
+    note += line;
+    g_note = "cycles " + note;
+    return e;
 }
 
 // The prompt build of gaudium_hc_comb_norm (hc_comb_normp, -DWIDE_ROWS), as Direct launches it on boxes of rows, against the build of
@@ -3232,6 +3792,58 @@ static std::string case_direct_z(Glue& g) {
     return "";
 }
 
+// The gate and the output norm of a wide tile, whose rows the cores share, against the builds of the small steps: the same bits, rows
+// of zeros and rows of a padded tile included.
+static std::string case_direct_gdn_wide(Glue& g) {
+    std::mt19937 rng(825);
+    std::uniform_real_distribution<float> value(-17.5f, 17.5f);
+    Buf norm(DATA_F32, {128}), cs(DATA_F32, {1}), a_log(DATA_F32, {64}), dt_bias(DATA_F32, {64});
+    for (size_t j = 0; j < 128; ++j) norm.f32()[j] = value(rng) * 0.1f;
+    for (size_t j = 0; j < 64; ++j) { a_log.f32()[j] = value(rng) * 0.25f; dt_bias.f32()[j] = value(rng) * 0.3f; }
+    cs.f32()[0] = 0.37f;
+    for (const unsigned rows : {64u, 128u, 256u, 512u}) {
+        const std::string at = " at " + std::to_string(rows) + " rows";
+        Buf o(DATA_F32, {128, 48, rows}), qkvz(DATA_BF16, {16384, rows}), z(DATA_BF16, {6144, rows});
+        for (size_t j = 0; j < o.count(); ++j) o.f32()[j] = j / 6144 + 3 >= rows ? 0.0f : value(rng) * std::exp2(float(int(j / 128 % 48) - 24));
+        for (size_t j = 0; j < qkvz.count(); ++j) qkvz.bf16()[j] = f32_to_bf16(value(rng));
+        for (unsigned t = 0; t < rows; ++t) memcpy(z.bf16() + t * 6144, qkvz.bf16() + t * 16384 + 10240, 6144 * 2);
+        Buf half(DATA_BF16, {6144, rows}), half_ref = half, eight(DATA_F8_143, {6144, rows}), eight_ref = eight;
+        std::string e = simulate(g, "gdn_postdpz", {&o, &z, &norm}, {&half_ref}, {rows, 0}, nullptr, false, 4);
+        if (e.empty()) e = simulate(g, "gdn_post_widez", {&o, &z, &norm}, {&half}, {rows, 0}, nullptr, false, 2);
+        if (e.empty()) e = simulate(g, "gdn_postd_fp8", {&o, &qkvz, &norm, &cs}, {&eight_ref}, {rows, 0}, nullptr, false, 2);
+        const uint64_t before = g_cycles;
+        if (e.empty()) e = simulate(g, "gdn_post_wide_fp8", {&o, &qkvz, &norm, &cs}, {&eight}, {rows, 0}, nullptr, false, 2);
+        if (!e.empty()) return e;
+        g_note = std::to_string(before) + " cycles before, " + std::to_string(g_cycles) + " now for 4 heads of " + std::to_string(rows) + " rows";
+        if (half.bytes != half_ref.bytes) return "another BF16 output" + at;
+        if (eight.bytes != eight_ref.bytes) return "another FP8 output" + at;
+        std::fill(half.bytes.begin(), half.bytes.end(), 0);
+        e = simulate(g, "gdn_post_wide", {&o, &qkvz, &norm}, {&half}, {rows, 0}, nullptr, false, 2);
+        if (!e.empty()) return e;
+        if (half.bytes != half_ref.bytes) return "another BF16 output of the whole projection" + at;
+        // 32 value heads: the small build takes 32 rows at most
+        Buf o2(DATA_F32, {128, 32, rows}), z2(DATA_BF16, {12288, rows}), out2(DATA_BF16, {4096, rows}), ref2 = out2;
+        memcpy(o2.f32(), o.f32(), o2.bytes.size()); memcpy(z2.bf16(), qkvz.bf16(), z2.bytes.size());
+        for (unsigned t = 0; t < rows; t += 32) {
+            Buf op(DATA_F32, {128, 32, 32}), zp(DATA_BF16, {12288, 32}), part(DATA_BF16, {4096, 32});
+            memcpy(op.f32(), o2.f32() + t * 4096, op.bytes.size()); memcpy(zp.bf16(), z2.bf16() + t * 12288, zp.bytes.size());
+            e = simulate(g, "gdn_postd_k16r2", {&op, &zp, &norm}, {&part}, {32, 0}, nullptr, false, 4);
+            if (!e.empty()) return e;
+            memcpy(ref2.bf16() + t * 4096, part.bf16(), part.bytes.size());
+        }
+        e = simulate(g, "gdn_post_wide_k16r2", {&o2, &z2, &norm}, {&out2}, {rows, 0}, nullptr, false, 2);
+        if (!e.empty()) return e;
+        if (out2.bytes != ref2.bytes) return "another output of 32 heads" + at;
+        Buf ba(DATA_BF16, {128, rows}), eg(DATA_F32, {64, rows}), beta = eg, eg_ref = eg, beta_ref = eg;
+        for (size_t j = 0; j < ba.count(); ++j) ba.bf16()[j] = f32_to_bf16(value(rng));
+        e = simulate(g, "gdn_gate", {&ba, &a_log, &dt_bias}, {&eg_ref, &beta_ref}, {rows}, nullptr, false, 1);
+        if (e.empty()) e = simulate(g, "gdn_gate_rows", {&ba, &a_log, &dt_bias}, {&eg, &beta}, {rows, 8}, nullptr, false, rows / 8);
+        if (!e.empty()) return e;
+        if (eg.bytes != eg_ref.bytes || beta.bytes != beta_ref.bytes) return "another gate" + at;
+    }
+    return "";
+}
+
 static std::string case_draft_fp8(Glue& g) {
     auto quant_e4m3 = [](float want) -> uint8_t {
         unsigned lo = 0, hi = 0x77;
@@ -3434,17 +4046,71 @@ static std::string case_ga_ple(Glue& g) {
     return "";
 }
 static std::string case_direct_embed(Glue& g) {
-    Buf table(DATA_BF16, {2048, 2}), id(DATA_I32, {1}), r(DATA_BF16, {8192, 1});
-    for (unsigned i = 0; i < table.count(); ++i) table.bf16()[i] = i + 1;
-    for (int32_t token : {1, 0, -1, 248320}) {
-        memcpy(id.bytes.data(), &token, sizeof(token));
-        std::fill(r.bytes.begin(), r.bytes.end(), 0xa5);
-        std::string e = simulate(g, "direct_embed", {&table, &id}, {&r}, {}, nullptr, false, 16);
-        if (!e.empty()) return e;
-        for (unsigned j = 0; j < r.count(); ++j) {
-            const uint16_t expected = token == 0 || token == 1 ? table.bf16()[2048 * token + j % 2048] : 0;
-            if (r.bf16()[j] != expected) return "wrong embedding or stream offset";
+    // (the build with rows of pictures behind the vocabulary takes their IDs too)
+    for (auto [name, rows] : {std::pair<const char*, int32_t>{"direct_embed", 248320}, {"direct_embedp", 248320 + 2048}}) {
+        Buf table(DATA_BF16, {2048, uint64_t(rows)}), id(DATA_I32, {1}), r(DATA_BF16, {8192, 1});
+        for (int32_t row : {0, 1, rows - 1})
+            for (unsigned i = 0; i < 2048; ++i) table.bf16()[2048ull * row + i] = row % 1000 + i + 1;
+        for (int32_t token : {1, 0, -1, rows - 1, rows}) {
+            memcpy(id.bytes.data(), &token, sizeof(token));
+            std::fill(r.bytes.begin(), r.bytes.end(), 0xa5);
+            std::string e = simulate(g, name, {&table, &id}, {&r}, {}, nullptr, false, 16);
+            if (!e.empty()) return e;
+            for (unsigned j = 0; j < r.count(); ++j) {
+                const uint16_t expected = token >= 0 && token < rows ? token % 1000 + j % 2048 + 1 : 0;
+                if (r.bf16()[j] != expected) return "wrong embedding or stream offset for row " + std::to_string(token);
+            }
         }
+    }
+    return "";
+}
+
+// The builds that shift the table row of a position (Qwen4 on the Direct engine): on any table, a shift by d gives the bits
+// of the plain build on that table moved by d rows. The caches stay at the slots of the cursor.
+static std::string case_rope_at(Glue& g) {
+    constexpr int R = 160, C = 64;
+    std::mt19937 rng(561);
+    std::normal_distribution<float> dist(0.0f, 2.0f);
+    Buf c(DATA_F32, {128, R}), s(DATA_F32, {128, R});
+    for (Buf* z : {&c, &s})
+        for (size_t i = 0; i < z->count(); ++i) z->f32()[i] = std::cos(dist(rng));
+    struct Case { int pos, at; unsigned rows; };
+    // one row at each place of a block of four, text behind a picture, rows behind the table
+    for (Case k : {Case{8, 0, 8}, {9, 96, 1}, {10, 96, 1}, {11, 96, 1}, {12, 96, 1}, {11, -8, 1}, {21, -7, 5}, {16, 99, 32}, {3, 61, 2}}) {
+        const uint64_t T = k.rows;
+        Buf mc(DATA_F32, {128, R}), ms(DATA_F32, {128, R}), cur(DATA_I32, {1}), both(DATA_I32, {2});
+        for (int r = 0; r < R; ++r) {
+            const int from = r + k.at;
+            if (from < 0 || from >= R) continue;
+            memcpy(mc.f32() + 128 * r, c.f32() + 128 * from, 512);
+            memcpy(ms.f32() + 128 * r, s.f32() + 128 * from, 512);
+        }
+        const int32_t words[2] = {k.pos, k.at};
+        memcpy(cur.bytes.data(), words, 4);
+        memcpy(both.bytes.data(), words, 8);
+        auto fill = [&](Buf& z) { for (size_t i = 0; i < z.count(); ++i) z.bf16()[i] = f32_to_bf16(dist(rng)); };
+        Buf iqk(DATA_BF16, {640, T}), w(DATA_F32, {128}), old(DATA_BF16, {128, C}), blocks(DATA_BF16, {128, C / 4});
+        for (Buf* z : {&iqk, &old, &blocks}) fill(*z);
+        for (size_t i = 0; i < 128; ++i) w.f32()[i] = 0.5f + 0.01f * i;
+        Buf qi1(DATA_BF16, {128, 4 * T}), qi2 = qi1, keys1 = old, keys2 = old, b1 = blocks, b2 = blocks;
+        const unsigned points = unsigned(T);
+        std::string e = simulate(g, "qsa_prep", {&iqk, &w, &w, &mc, &ms, &cur}, {&qi1, &keys1, &b1}, {0}, nullptr, false, points);
+        if (!e.empty()) return "qsa_prep: " + e;
+        e = simulate(g, "qsa_prepo", {&iqk, &w, &w, &c, &s, &both}, {&qi2, &keys2, &b2}, {0}, nullptr, false, points);
+        if (!e.empty()) return "qsa_prepo: " + e;
+        const std::string where = " at slot " + std::to_string(k.pos) + ", " + std::to_string(T) + " rows, shift " + std::to_string(k.at);
+        if (qi1.bytes != qi2.bytes || keys1.bytes != keys2.bytes || b1.bytes != b2.bytes) return "qsa_prepo differs" + where;
+        if ((k.pos & 3) + T > 3 && b1.bytes == blocks.bytes) return "no block key was written" + where;
+        Buf qg(DATA_BF16, {8192, T}), kk(DATA_BF16, {512, T}), v(DATA_BF16, {512, T}), w2(DATA_F32, {256});
+        for (Buf* z : {&qg, &kk, &v}) fill(*z);
+        for (size_t i = 0; i < 256; ++i) w2.f32()[i] = 0.5f + 0.004f * i;
+        Buf q1(DATA_BF16, {256, 8 * T, 2}), q2 = q1, k1(DATA_BF16, {256, 128, 2}), k2 = k1, v1 = k1, v2 = k1;
+        const std::vector<uint32_t> scalars{uint32_t(T), 0, 1, 128};
+        e = simulate(g, "attn_prep_g2q8", {&qg, &kk, &v, &w2, &w2, &mc, &ms, &cur}, {&q1, &k1, &v1}, scalars, nullptr, false, 18);
+        if (!e.empty()) return "attn_prep: " + e;
+        e = simulate(g, "attn_prepo_g2q8", {&qg, &kk, &v, &w2, &w2, &c, &s, &both}, {&q2, &k2, &v2}, scalars, nullptr, false, 18);
+        if (!e.empty()) return "attn_prepo: " + e;
+        if (q1.bytes != q2.bytes || k1.bytes != k2.bytes || v1.bytes != v2.bytes) return "attn_prepo differs" + where;
     }
     return "";
 }
@@ -4490,10 +5156,14 @@ static const Case CASES[] = {
     {"direct_gdn_grid_r2_cross", [](Glue& g) { return case_direct_gdn_grid(g, 2, {13, 64, 7, 128, 16, 32}); }},
     {"direct_gdn_grid_r2_wide", [](Glue& g) { return case_direct_gdn_grid(g, 2, {128, 8, 64}); }},
     {"direct_gdn_grid_r3_wide", [](Glue& g) { return case_direct_gdn_grid(g, 3, {128, 8, 64}); }},
+    {"direct_gdn_wide", case_direct_gdn_wide},
     {"direct_gdn_chunks_r2", [](Glue& g) { return case_direct_gdn_chunks(g, 2); }},
     {"direct_gdn_chunks_r3", [](Glue& g) { return case_direct_gdn_chunks(g, 3); }},
-    {"direct_gdn_operands_r2", [](Glue& g) { return case_direct_gdn_operands(g, 2); }},
-    {"direct_gdn_operands_r3", [](Glue& g) { return case_direct_gdn_operands(g, 3); }},
+    {"direct_gdn_last_r2", [](Glue& g) { return case_direct_gdn_last(g, 2); }},
+    {"direct_gdn_last_r3", [](Glue& g) { return case_direct_gdn_last(g, 3); }},
+    {"direct_gdn_operands_r2", [](Glue& g) { return case_direct_gdn_operands(g); }},
+    {"direct_gdn_two_r2", [](Glue& g) { return case_direct_gdn_two(g, 2); }},
+    {"direct_gdn_two_r3", [](Glue& g) { return case_direct_gdn_two(g, 3); }},
     {"direct_gdn_grid_r3_1", [](Glue& g) { return case_direct_gdn_grid(g, 3, {1}); }},
     {"direct_gdn_grid_r3_2", [](Glue& g) { return case_direct_gdn_grid(g, 3, {2}); }},
     {"direct_gdn_grid_r3_4", [](Glue& g) { return case_direct_gdn_grid(g, 3, {4}); }},
@@ -4518,6 +5188,7 @@ static const Case CASES[] = {
     {"direct_z", case_direct_z},
     {"direct_swiglu", case_direct_swiglu},
     {"direct_embed", case_direct_embed},
+    {"rope_at", case_rope_at},
     {"ga_softcap_ban", case_ga_softcap_ban},
     {"ga_ple", case_ga_ple},
     {"direct_wave", case_direct_wave_plan},
@@ -4548,6 +5219,9 @@ static const Case CASES[] = {
     {"zero", case_zero},
     {"attn_prepq", case_attn_prepq},
     {"attn_prep_kv8", case_attn_prep_kv8},
+    {"attn_rows", case_attn_rows},
+    {"attn_combinej", case_attn_combinej},
+    {"attn_watch", case_attn_watch},
     {"ga_kv8", case_ga_kv8},
     {"attn_combine_pair", case_attn_combine_pair},
     {"add_norm", [](Glue& g) { return case_add_norm(g, false, Ref::Centred); }},
@@ -5044,6 +5718,7 @@ static const Case CASES[] = {
           }
           return std::string();
       }},
+    {"qsa_flat_softmax", case_qsa_flat_softmax},
     {"hc_comb_normp", [](Glue& g) { return case_hc_comb_normp(g, false); }},
     {"hc_comb_normp_fp8", [](Glue& g) { return case_hc_comb_normp(g, true); }},
     {"hc_mix", case_hc_mix},

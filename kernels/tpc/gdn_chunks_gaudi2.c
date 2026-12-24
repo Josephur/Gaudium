@@ -9,6 +9,7 @@
 //     gdn_rows  X and d, one row after the other
 //     product   Z = ekT d
 //     gdn_next  the state behind the chunk, ~(G[63] S + Z)
+//               or gdn_last for the tile's last chunk, whose rows may end anywhere in the tile
 //   product     Y = wr d                                            all chunks
 //   gdn_out     o = G B + Y                                         all chunks
 //
@@ -133,6 +134,72 @@ void main(tensor S, tensor wc, tensor Z, tensor to) {
             int5 at = {0, c, h, 0, 0};
             v_f32_st_tnsr(at, to, on_grid(v_f32_mac_b(G, v_f32_ld_tnsr_b(at, S), v_f32_ld_tnsr_b(at, Z)))); at[0] = 64;
             v_f32_st_tnsr(at, to, on_grid(v_f32_mac_b(G, v_f32_ld_tnsr_b(at, S), v_f32_ld_tnsr_b(at, Z))));
+        }
+    }
+}
+#elif defined(LAST_CHUNK)
+//  0 S in front of the tile {128, 128, HV}   1 S behind its chunks but the last {128, 128, HV, n - 1}
+//  2 wc {64, 64, HV}   3 Z {128, 128, HV}, both of the last chunk
+//  4 k {128, 64, HK, n}   5 d {128, 64, HV, n}   6 eg {64, T}   7 {2}: [1]: how many rows are the prompt's, or 0: all
+//  8 S behind the tile {128, 128, HV}   9 KP {64, 256, HK, 2}   10 P {64, 192, HV, 2}: the pending rows of gdn_grid
+// Index space {4 HV}: 32 rows of a head's state, and a quarter of its pending rows. Scalars: n, value heads per key head.
+// Of a full tile this is gdn_next of its last chunk. Where the prompt ends in chunk c, 8 gets the state in front of c, as c's own rows
+// need it, and those rows go where gdn_grid looks for them. What lies behind the end there are the zeros of the prep and what follows
+// from them: gdn_grid reads no row before it has written it.
+__local__ float64 KPV[64];
+void main(tensor S, tensor between, tensor wc, tensor Z, tensor k, tensor d, tensor eg, tensor slot, tensor to, tensor KP, tensor P, int n, int rep) {
+    const int5 idx = get_index_space_offset(), isz = get_index_space_size(), one = {1, 0, 0, 0, 0};
+    const int valid = s_i32_ld_g(gen_addr(one, slot));
+    const int full = valid <= 0 || valid >= CHUNK * n, chunk = full ? n - 1 : valid >> 6;
+    const int pending = !full && (valid & (CHUNK - 1)) != 0, par = chunk & 1;
+    for (int e = 0; e < 16; ++e) PATS[e] = (float64)pat_of(e);
+    for (int i = idx[0]; i < idx[0] + isz[0]; ++i) {
+        const int h = i >> 2, part = i & 3, kh = h / rep;
+        const int5 last = {0, CHUNK - 1, h, 0, 0};
+        const float64 G = lane_of(v_f32_ld_tnsr_b(last, wc), CHUNK - 1);
+        // (a branch each: a choice inside the loop would keep its accesses one by one)
+#define STATE(from_, set, value) _Pragma("unroll 4") for (int c = 32 * part; c < 32 * part + 32; ++c) { int5 at = {0, c, h, 0, 0}, of = {0, c, h, set, 0}; \
+            { const float64 x = v_f32_ld_tnsr_b(of, from_); v_f32_st_tnsr(at, to, value); } at[0] = 64; of[0] = 64; \
+            { const float64 x = v_f32_ld_tnsr_b(of, from_); v_f32_st_tnsr(at, to, value); } }
+        if (full) { STATE(between, chunk - 1, on_grid(v_f32_mac_b(G, x, v_f32_ld_tnsr_b(at, Z)))) }
+        else if (chunk > 0) { STATE(between, chunk - 1, x) }
+        else { STATE(S, 0, x) }
+        if (!pending) continue;
+        if (part < 2) {
+            // half the channels of k, by columns and by rows
+            if (h != kh * rep) continue;
+            // rows t, 16 + t, 32 + t and 48 + t trade their dual groups, then each group turns its 16 x 16 numbers
+#pragma nounroll
+            for (int t = 0; t < 16; ++t) {
+#define ROW(m) int5 of##m = {64 * part, 16 * m + t, kh, chunk, 0}, row##m = {0, 2 * CHUNK + 2 * (16 * m + t) + part, kh, par, 0}; \
+                const float64 x##m = v_f32_ld_tnsr_b(of##m, k); v_f32_st_tnsr(row##m, KP, x##m);
+#define PLACE(x, g, a, b, c, d, y) v_f32_mov_dual_group_all_b(x, 0xFFFFFFFF, g, g, g, g, MkWrA(a, b, c, d), y)
+#define TRADE(g) { float64 y = PLACE(x0, g, 3, 0, 0, 0, x0); y = PLACE(x1, g, 0, 3, 0, 0, y); y = PLACE(x2, g, 0, 0, 3, 0, y); KPV[16 * g + t] = PLACE(x3, g, 0, 0, 0, 3, y); }
+                FOUR(ROW) FOUR(TRADE)
+            }
+            const int64 in_group = v_i32_and_b((int64)V_LANE_ID_32, 15);
+#pragma nounroll
+            for (int c = 0; c < 64; c += 4) {
+#define COLUMN(m) float64 a##m = 0.f; const uchar256 p##m = PAT((c & 15) + m); const int5 col##m = {0, 64 * part + c + m, kh, par, 0};
+#define TURNED(m) a##m = v_f32_sel_eq_i32_b(in_group, t, ELEM(y, p##m), a##m);
+#define PUT(m) v_f32_st_tnsr(col##m, KP, a##m);
+                FOUR(COLUMN)
+                for (int t = 0; t < 16; ++t) { const float64 y = KPV[(c & 48) + t]; FOUR(TURNED) }
+                FOUR(PUT)
+            }
+        } else if (part == 2) {
+            for (int t = 0; t < 2 * CHUNK; ++t) {
+                const int5 from = {64 * (t & 1), t >> 1, h, chunk, 0}, row = {0, t, h, par, 0};
+                v_f32_st_tnsr(row, P, v_f32_ld_tnsr_b(from, d));
+            }
+        } else {
+            float64 keep = e_first();
+            for (int t = 0; t < CHUNK; ++t) {
+                const int5 of_g = {0, CHUNK * chunk + t, 0, 0, 0}, row = {0, 2 * CHUNK + t, h, par, 0};
+                const float64 x = keep * lane_of(v_f32_ld_tnsr_b(of_g, eg), h);
+                keep = e_keep(x, e_coef(x, t), t);
+                v_f32_st_tnsr(row, P, keep);
+            }
         }
     }
 }

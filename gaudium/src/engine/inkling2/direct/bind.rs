@@ -121,9 +121,9 @@ pub(crate) fn edges(l: &Lowered, spans: &[Span]) -> Result<Vec<Vec<usize>>, Stri
     predecessors(&accesses(l, spans)?, &l.control)
 }
 
-/// The TPC tensors of a TPC operation, inputs first.
+/// The TPC tensors of a TPC or steering operation, inputs first.
 pub(crate) fn tensors(op: &Op, spans: &[Span]) -> Result<Vec<Tensor>, String> {
-    debug_assert!(matches!(op.work, Work::Tpc(_)));
+    debug_assert!(matches!(op.work, Work::Tpc(_) | Work::Steer { .. }));
     op.inputs
         .iter()
         .chain(&op.outputs)

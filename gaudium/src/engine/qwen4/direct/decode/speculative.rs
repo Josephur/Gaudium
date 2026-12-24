@@ -109,7 +109,7 @@ impl<'a> Planner<'a> {
             None => verifier_setup(self.options, cfg, self.spec, self.taps)?,
             Some((root, mut setup)) => {
                 let plan = verifier_config(self.options, cfg)?;
-                let site = vision_site(cfg)?;
+                let site = vision_site(cfg, self.spec)?;
                 setup
                     .recount(self.spec, &cfg.kernels_dir, plan.root(), self.taps, site.as_ref().map(|(_, site)| site), plan.slots, plan.parked)
                     .map_err(|e| e.to_string())?;
@@ -144,9 +144,10 @@ fn verifier_config(options: super::super::Options, cfg: &EngineConfig) -> Reply<
 
 fn verifier_setup(options: super::super::Options, cfg: &EngineConfig, spec: &ModelSpec, taps: Option<&DirectPlan>) -> Reply<(Option<PathBuf>, Setup)> {
     let plan = verifier_config(options, cfg)?;
+    let steer = validate_steer(cfg, spec, false)?;
     // The parent validates the very same graphs and reservations as the child.
     let setup =
-        Setup::build(spec, &cfg.kernels_dir, plan.root(), plan.max_ctx, taps, vision_site(cfg)?.as_ref().map(|(_, site)| site), plan.slots, plan.parked).map_err(|e| e.to_string())?;
+        Setup::build(spec, &cfg.kernels_dir, plan.root(), plan.max_ctx, taps, vision_site(cfg, spec)?.as_ref().map(|(_, site)| site), plan.slots, plan.parked, steer.as_ref()).map_err(|e| e.to_string())?;
     Ok((plan.root().map(Path::to_owned), setup))
 }
 
@@ -168,13 +169,16 @@ pub(super) fn admit_for(
     if (remote && (p.temperature != 0.0 || p.host_picked() || reads))
         || (!remote && p.insight.is_some())
         || p.ghost.is_some()
-        || p.steer.is_some()
     {
-        return Err("Direct block verification needs a request without steering or ghost drafts, and NIC readouts on a served alias".into());
+        return Err("Direct block verification needs a request without ghost drafts, and NIC readouts on a served alias".into());
     }
     let mut base = p.clone();
     base.force_draft_k = None;
     base.spec_k = None;
+    // TODO(rusty-bends-overhaul): the block verifier supports steering when loaded with --steer
+    // (unsteered engines refuse params.steer in request::run_with); step::admit_at stays closed
+    // for the 1-row diagnostic engine.
+    base.steer = None;
     let budget = step::admit_at(prompt, &base, max_ctx)?;
     if remote {
         // TODO(rusty-bends-overhaul): the parent owns the sampling parameters.
@@ -214,7 +218,7 @@ pub(super) fn run(
     requests: Receiver<Request>,
 ) -> Result<()> {
     let root = &load.model;
-    let setup = Setup::build(&spec, &load.kernels, cfg.root(), cfg.max_ctx, load.taps.as_ref(), load.vision.as_ref().map(|(_, site)| site), cfg.slots, cfg.parked)?;
+    let setup = Setup::build(&spec, &load.kernels, cfg.root(), cfg.max_ctx, load.taps.as_ref(), load.vision.as_ref().map(|(_, site)| site), cfg.slots, cfg.parked, load.steer.as_ref())?;
     let store = SafetensorsStore::open(root)?;
     let json = crate::json::parse_json(&std::fs::read_to_string(root.join("config.json"))?)?;
     let ple = HostPle::open(
@@ -263,7 +267,7 @@ pub(super) fn run(
         }
         setup.report.publish_live(&live);
         session.install_h6(&coefficients).map_err(|e| format!("Direct H6 install: {e}"))?;
-        let mut owner = setup.load(&mut session, &lease, &live, &ple, &store, &spec, &load.fp8, load.vision, &load.kernels)?;
+        let mut owner = setup.load(&mut session, &lease, &live, &ple, &store, &spec, &load.fp8, load.vision, &load.kernels, load.steer.as_ref())?;
         owner.verify()?;
         taps = load
             .taps
@@ -446,6 +450,19 @@ mod tests {
         assert!(admit_for(&[2], &p, 3, true, 4096).is_err());
         assert!(admit(&[], &params, 3).is_err());
         assert!(admit(&[248320], &params, 3).is_err());
+
+        // Block verifier admission accepts per-request steering (for both K=0 and DFlash2,
+        // local and remote), while the 1-row diagnostic step::admit still refuses it.
+        p = params.clone();
+        p.steer = Some(crate::steer::Request::new(Some(crate::steer::Ask {
+            enabled: Some(true),
+            mode: Some(crate::steer::Mode::Manual),
+            alpha: Some(2.0),
+        })));
+        assert_eq!(admit(&[2], &p, 3).unwrap().0, 3);
+        assert_eq!(admit(&[2], &p, 0).unwrap().0, 0);
+        assert_eq!(admit_for(&[2], &p, 3, true, 4096).unwrap().0, 3);
+        assert!(step::admit(&[2], &p).is_err());
     }
 }
 
@@ -471,7 +488,7 @@ fn verifier_plans_every_target_format_on_the_release_objects() -> Result<()> {
         spec.fp8_moe_experts = experts;
         for (ctx, draft) in [4096, 8192, 262_144, 1_048_576].into_iter().flat_map(|c| [(c, Some(&*drafter)), (c, None)]) {
             let name = if draft.is_some() { "DFlash2" } else { "no drafter" };
-            let setup = Setup::build(&spec, &kernels, draft, ctx, None, None, 0, Parked::default())
+            let setup = Setup::build(&spec, &kernels, draft, ctx, None, None, 0, Parked::default(), None)
                 .map_err(|e| format!("{label} {name} {ctx}: {e}"))?;
             let gib = setup.report.totals().map(|b| format!("{:.2}", b as f64 / (1u64 << 30) as f64));
             eprintln!("PLAN {label} {name} ctx={ctx} [weights, kv, state, scratch, other] GiB = {gib:?}");

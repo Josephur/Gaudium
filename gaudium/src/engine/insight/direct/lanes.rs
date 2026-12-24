@@ -70,6 +70,10 @@ pub(crate) enum LaneEvent<'a> {
     Ends { lane: usize },
 }
 
+/// How many lanes a step has rows of, and how many of each. The rows of a lane lie together, those of the
+/// first one first.
+pub(crate) type Shape = (u32, u32);
+
 /// Which planes hold the rows of a program.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum StepPlanes {
@@ -77,6 +81,34 @@ pub(crate) enum StepPlanes {
     Own { width: u32, odd: bool },
     /// Those of a step the lanes take together, with so many rows each.
     Shared(u32),
+    /// Those of a step that some of them take together, a bit for each, with so many rows each.
+    Set { each: u32, lanes: u64 },
+}
+
+impl StepPlanes {
+    /// The shape of the step in a load of `count` lanes, and the place that lane `lane` has among its
+    /// lanes (`None`: it has no rows there).
+    // TODO(rusty-bends-overhaul): the lanes of a step have the places from 0 on, in their order, each one.
+    pub(super) fn part(self, count: usize, lane: usize) -> Option<(Shape, u64)> {
+        let known = lane < count;
+        match self {
+            Self::Own { width, .. } => known.then_some(((1, width), 0)),
+            Self::Shared(each) => known.then_some(((count as u32, each), lane as u64)),
+            Self::Set { each, lanes } => {
+                let bit = 1u64.checked_shl(u32::try_from(lane).ok()?).filter(|b| known && lanes & b != 0)?;
+                Some(((lanes.count_ones(), each), (lanes & (bit - 1)).count_ones().into()))
+            }
+        }
+    }
+
+    /// The lane at place `place` of a step several lanes take together.
+    fn lane_at(self, place: usize) -> Option<usize> {
+        match self {
+            Self::Own { .. } => None,
+            Self::Shared(_) => Some(place),
+            Self::Set { lanes, .. } => (0..64).filter(|l| lanes >> l & 1 == 1).nth(place),
+        }
+    }
 }
 
 /// Where the copies of the last steps lie: `slots` places of `slot` bytes, written in turn.
@@ -89,13 +121,16 @@ pub(super) struct Ring {
 impl Ring {
     /// Lanes that step apart take a slot each, so a reader may be four steps of every lane behind.
     const MOST: u64 = 34;
+    /// With fewer places than this a reader would find its step written over before it had read it.
+    const FEWEST: u64 = 6;
 
     // TODO(rusty-bends-overhaul): a slot holds the query blocks and the output rows of the largest
-    // step, each from a cache line on, and no byte of a slot is another one's.
-    pub(super) fn new(lanes: Lanes, query_row: u64, hidden_row: u64) -> Option<Self> {
+    // step, each from a cache line on, no byte of a slot is another one's, and all lie in `room` bytes.
+    pub(super) fn new(lanes: Lanes, query_row: u64, hidden_row: u64, room: u64) -> Option<Self> {
         let part = |row: u64| row.checked_mul(lanes.rows)?.checked_next_multiple_of(CACHE_LINE);
         let slot = part(query_row)?.checked_add(part(hidden_row)?).filter(|&n| n > 0)?;
-        Some(Self { slot, slots: (4 * lanes.count + 2).min(Self::MOST) })
+        let slots = (4 * lanes.count + 2).min(Self::MOST).min(room / slot);
+        (slots >= Self::FEWEST).then_some(Self { slot, slots })
     }
 
     pub(super) fn bytes(self) -> Option<u64> {
@@ -108,9 +143,9 @@ impl Ring {
     }
 }
 
-/// The planes of a step all lanes take.
+/// The planes of a step several lanes take.
 struct Together {
-    /// One query block with the rows of all lanes, or a block for each lane.
+    /// One query block with the rows of all its lanes, or a block for each of them.
     queries: Vec<View>,
     /// The rows of the first lane, then those of the next one.
     hidden: Option<View>,
@@ -160,13 +195,14 @@ struct Block {
     first: u64,
 }
 
-/// The query block that lane `lane` of `lanes` has in a copy at `base`, `row` bytes a row.
+/// The query block that the lane at place `place` of a step of shape `(n, each)` has in a copy at `base`,
+/// `row` bytes a row. `joined`: the lanes share one.
 // TODO(rusty-bends-overhaul): the rows named are the lane's own, inside the copied block.
-fn query_block(of: StepPlanes, joined: bool, [lane, lanes, row]: [u64; 3], base: u64) -> Block {
-    match of {
-        StepPlanes::Own { width, .. } => Block { address: base, rows: u64::from(width), first: 0 },
-        StepPlanes::Shared(each) if joined => Block { address: base, rows: lanes * u64::from(each), first: lane * u64::from(each) },
-        StepPlanes::Shared(each) => Block { address: base + lane * u64::from(each) * row, rows: u64::from(each), first: 0 },
+fn query_block(((n, each), place): (Shape, u64), joined: bool, row: u64, base: u64) -> Block {
+    let first = place * u64::from(each);
+    match joined {
+        true => Block { address: base, rows: u64::from(n) * u64::from(each), first },
+        false => Block { address: base + first * row, rows: u64::from(each), first: 0 },
     }
 }
 
@@ -177,7 +213,7 @@ pub(crate) struct LaneTaps {
     reader: Option<(MindReader, SharedLink)>,
     lanes: Vec<Lane>,
     own: BTreeMap<(usize, u32, bool), Planes>,
-    shared: BTreeMap<u32, Together>,
+    shared: BTreeMap<Shape, Together>,
     /// (`None`: neither of the two reads anything)
     ring: Option<Ring>,
     /// The observatory's reader.
@@ -199,7 +235,7 @@ pub(crate) struct LaneTaps {
 impl LaneTaps {
     /// Resolves every plane the plan reads and starts its readers. Call after discovery and before the
     /// first program. `watched`: the model as the observatory's records name it.
-    pub(crate) fn bind(plan: DirectPlan, source: &dyn TapSource, watched: observer::Model, session: &mut DagSession, verified: &VerifiedArcs) -> Result<Self, String> {
+    pub(crate) fn bind(plan: DirectPlan, source: &dyn TapSource, mut watched: observer::Model, session: &mut DagSession, verified: &VerifiedArcs) -> Result<Self, String> {
         let (count, (query_row, hidden_row)) = (plan.lanes, plan.row_bytes());
         if count < 2 {
             return Err("the readers of several lanes were given one".into());
@@ -212,25 +248,29 @@ impl LaneTaps {
             keys.extend(source.staged_keys(unit)?);
         }
         let mut shared = BTreeMap::new();
-        for each in source.shared() {
-            let queries = plan.radar_unit().map_or(Ok(vec![]), |unit| source.query_of_all(unit, each))?;
-            let hidden = plan.probe_unit().map(|unit| source.hidden_of_all(unit, each)).transpose()?;
-            let rows = count * u64::from(each);
+        for shape @ (n, each) in source.sets(count as u32) {
+            let queries = plan.radar_unit().map_or(Ok(vec![]), |unit| source.query_of_set(unit, shape))?;
+            let hidden = plan.probe_unit().map(|unit| source.hidden_of_set(unit, shape)).transpose()?;
+            let rows = u64::from(n) * u64::from(each);
             let whole = |(b, s): &View, bytes: u64| s.bytes() == bytes && b.span().contains(*s);
             let blocks = match queries.len() as u64 {
                 0 => plan.radar_unit().is_none(),
                 1 => whole(&queries[0], rows * query_row),
-                n => n == count && queries.iter().all(|q| whole(q, u64::from(each) * query_row)),
+                q => q == u64::from(n) && queries.iter().all(|q| whole(q, u64::from(each) * query_row)),
             };
-            if each == 0 || !blocks || !hidden.is_none_or(|h| whole(&h, rows * hidden_row)) {
-                return Err(format!("the tapped rows of a step of {count} lanes, {each} rows each, are not {rows} rows"));
+            if !(2..=count).contains(&n.into()) || each == 0 || !blocks || !hidden.is_none_or(|h| whole(&h, rows * hidden_row)) {
+                return Err(format!("the tapped rows of a step of {n} lanes, {each} rows each, are not {rows} rows of a load of {count}"));
             }
-            shared.insert(each, Together { queries, hidden });
+            shared.insert(shape, Together { queries, hidden });
         }
         let fd = plan.admit(session, verified, &keys, plan.observe)?;
         let placed = plan.place(session, &keys)?;
         plan.report(&placed.workspace);
-        let observer = placed.lines.map(|place| LaneObserver::start(watched, source, count as usize, place, session, fd)).transpose()?;
+        if watched.kind == observer::Kind::Dense {
+            watched.hidden = plan.model().hidden as usize;
+        }
+        let cells_bytes = plan.cells_hbm_bytes();
+        let observer = placed.lines.map(|place| LaneObserver::start(watched, source, count as usize, place, cells_bytes, session, fd)).transpose()?;
         let copies = Arc::new(AtomicU64::new(0));
         let radar = placed.radar.map(|geo| {
             let link = SharedLink::open(fd, fw::ARC_RADAR, fw::ROLE_RADAR)?;
@@ -382,15 +422,16 @@ impl LaneTaps {
         }
         let scores = self.scores();
         for r in asked {
+            let part = of.part(self.lanes.len(), r.lane).ok_or_else(|| format!("lane {} has no rows in {of:?}", r.lane))?;
             let copy = self.copied(session, ring, of, r.lane, scores)?;
-            let joined = matches!(of, StepPlanes::Shared(each) if self.shared.get(&each).is_some_and(|s| s.queries.len() == 1));
-            let (lanes, lane) = (self.lanes.len() as u64, &mut self.lanes[r.lane]);
+            let joined = self.shared.get(&part.0).is_some_and(|s| s.queries.len() == 1);
+            let lane = &mut self.lanes[r.lane];
             let tap = lane.tap.as_ref().ok_or("a readout nobody asked for")?;
             let (step, base, gen_from) = (lane.step, tap.base(), tap.base() + lane.emitted);
             let ring = ring.slots;
             if let Some((radar, _)) = &self.radar {
                 if let Some(at) = copy.query {
-                    let block = query_block(of, joined, [r.lane as u64, lanes, self.query_row], at);
+                    let block = query_block(part, joined, self.query_row, at);
                     let first = block.first as u32;
                     radar.step(radar::StepJob {
                         lane: r.lane,
@@ -409,7 +450,8 @@ impl LaneTaps {
                 }
             }
             if let (Some((reader, _)), Some(at)) = (&self.reader, copy.hidden) {
-                let first = if let StepPlanes::Shared(each) = of { r.lane as u64 * u64::from(each) } else { 0 };
+                let ((_, each), place) = part;
+                let first = place * u64::from(each);
                 reader.step(probes::StepJob {
                     tap: tap.clone(),
                     launch: copy.launch,
@@ -431,12 +473,12 @@ impl LaneTaps {
     /// The copy of the planes that lane `lane`'s rows of the last program are in, with its queries if
     /// they are to be scored. The lanes of one program share it.
     fn copied(&mut self, session: &mut DagSession, ring: Ring, of: StepPlanes, lane: usize, scores: bool) -> Result<Copied, String> {
-        let shared = matches!(of, StepPlanes::Shared(_));
+        let shared = !matches!(of, StepPlanes::Own { .. });
         if let Some(held) = self.held.filter(|h| shared && h.of == of && (h.query.is_some() || !scores)) {
             return Ok(held);
         }
         let planes = match of {
-            StepPlanes::Shared(each) => self.shared.get(&each).map(|s| (&s.queries[..], s.hidden)),
+            StepPlanes::Shared(_) | StepPlanes::Set { .. } => of.part(self.lanes.len(), lane).and_then(|p| self.shared.get(&p.0)).map(|s| (&s.queries[..], s.hidden)),
             // (a source whose planes do not depend on the parity binds them once, under `false`)
             StepPlanes::Own { width, odd } => {
                 let own = self.own.get(&(lane, width, odd)).or_else(|| self.own.get(&(lane, width, false)));
@@ -449,7 +491,7 @@ impl LaneTaps {
         if let Some(first) = queries.first().filter(|_| scores) {
             let share = first.1.bytes();
             // (of a lane that asks for nothing its block stays where it is)
-            let asked = |lane: usize| queries.len() == 1 || self.lanes[lane].tap.is_some();
+            let asked = |place: usize| queries.len() == 1 || of.lane_at(place).and_then(|l| self.lanes.get(l)).is_some_and(|l| l.tap.is_some());
             blocks.extend(queries.iter().enumerate().filter(|q| asked(q.0)).map(|(i, &q)| (i as u64 * share, q)));
             (query, size) = (Some(0), queries.len() as u64 * share);
         }
@@ -502,7 +544,7 @@ mod tests {
     #[test]
     fn the_copies_of_a_step_stay_inside_its_slot_until_the_ring_comes_round() {
         for (lanes, rows, query, hidden) in [(2, 2, 4096, 5120), (4, 20, 8192, 5120), (4, 4, 0, 7680), (16, 80, 2048, 0), (3, 7, 100, 130)] {
-            let ring = Ring::new(Lanes { count: lanes, rows }, query, hidden).unwrap();
+            let ring = Ring::new(Lanes { count: lanes, rows }, query, hidden, 1 << 27).unwrap();
             let line = |n: u64| n.next_multiple_of(CACHE_LINE);
             assert_eq!(ring.slot, line(rows * query) + line(rows * hidden));
             assert!(ring.slots >= 2 * lanes && ring.slots <= Ring::MOST);
@@ -515,8 +557,13 @@ mod tests {
                 assert!(v::nc_fresh(n, next, ring.slots) && !v::nc_fresh(n, next + 1, ring.slots));
             }
         }
-        assert!(Ring::new(Lanes { count: 2, rows: 2 }, 0, 0).is_none(), "nothing to copy");
-        assert!(Ring::new(Lanes { count: 2, rows: u64::MAX }, 4096, 0).is_none());
+        assert!(Ring::new(Lanes { count: 2, rows: 2 }, 0, 0, 1 << 27).is_none(), "nothing to copy");
+        assert!(Ring::new(Lanes { count: 2, rows: u64::MAX }, 4096, 0, 1 << 27).is_none());
+        // fewer places where the rows of a step are many, but never too few
+        let of = |room| Ring::new(Lanes { count: 16, rows: 256 }, 8192, 13_312, room);
+        let slot = of(u64::MAX).unwrap().slot;
+        assert_eq!((of(u64::MAX).unwrap().slots, of(20 * slot + 1).unwrap().slots), (Ring::MOST, 20));
+        assert!(of(6 * slot).is_some() && of(6 * slot - 1).is_none());
     }
 
     #[test]
@@ -538,21 +585,47 @@ mod tests {
     fn a_lane_reads_the_queries_of_its_own_rows() {
         let base = 0x1000;
         // a block of its own, a block for each lane, one block of all lanes' rows
-        let own = StepPlanes::Own { width: 5, odd: false };
-        assert_eq!(query_block(own, false, [2, 4, 256], base), Block { address: base, rows: 5, first: 0 });
-        for each in [1, 5] {
-            let of = StepPlanes::Shared(each);
-            let each = u64::from(each);
+        let own = StepPlanes::Own { width: 5, odd: false }.part(4, 2).unwrap();
+        for joined in [false, true] {
+            assert_eq!(query_block(own, joined, 256, base), Block { address: base, rows: 5, first: 0 });
+        }
+        for of in [StepPlanes::Shared(1), StepPlanes::Shared(5), StepPlanes::Set { each: 2, lanes: 0b1011 }] {
             let mut seen = Vec::new();
-            for lane in 0..4 {
-                let a = query_block(of, false, [lane, 4, 256], base);
-                assert_eq!(a, Block { address: base + lane * each * 256, rows: each, first: 0 });
-                let b = query_block(of, true, [lane, 4, 256], base);
-                assert_eq!((b.address, b.rows), (base, 4 * each));
+            let parts: Vec<_> = (0..4).filter_map(|lane| of.part(4, lane)).collect();
+            let ((n, each), _) = parts[0];
+            let (n, each) = (u64::from(n), u64::from(each));
+            for (place, part) in (0..).zip(parts) {
+                let a = query_block(part, false, 256, base);
+                assert_eq!(a, Block { address: base + place * each * 256, rows: each, first: 0 });
+                let b = query_block(part, true, 256, base);
+                assert_eq!((b.address, b.rows), (base, n * each));
                 assert!(b.first + each <= b.rows);
                 seen.extend(b.first..b.first + each);
             }
-            assert_eq!(seen, (0..4 * each).collect::<Vec<_>>());
+            assert_eq!(seen, (0..n * each).collect::<Vec<_>>());
         }
+    }
+
+    /// The lanes of a step have its places in their order, each its own, and no other lane has one.
+    #[test]
+    fn the_lanes_of_a_step_have_its_places_in_their_order() {
+        assert_eq!(StepPlanes::Shared(3).part(4, 2), Some(((4, 3), 2)));
+        assert_eq!(StepPlanes::Shared(3).part(4, 4), None);
+        assert_eq!(StepPlanes::Own { width: 8, odd: true }.part(4, 3), Some(((1, 8), 0)));
+        for lanes in [0b11u64, 0b1010, 0b1111_0000, 1 << 63 | 1, u64::MAX] {
+            let of = StepPlanes::Set { each: 2, lanes };
+            let mut place = 0;
+            for lane in 0..64 {
+                let has = lanes >> lane & 1 == 1;
+                assert_eq!(of.part(64, lane), has.then_some(((lanes.count_ones(), 2), place)), "{lanes:b} {lane}");
+                if has {
+                    assert_eq!(of.lane_at(place as usize), Some(lane));
+                    place += 1;
+                }
+            }
+            assert_eq!(of.lane_at(place as usize), None);
+            assert_eq!(of.part(64, 64), None);
+        }
+        assert_eq!(StepPlanes::Set { each: 1, lanes: 0b1000 }.part(3, 3), None, "a lane the load does not have");
     }
 }

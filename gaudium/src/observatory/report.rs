@@ -103,45 +103,46 @@ fn percentile(mut v: Vec<u64>, pct: usize) -> String {
 }
 
 struct ExpertLayer {
-    counts: [u16; 256],
-    previous: Option<(u64, [u8; 8])>,
+    counts: Vec<u16>,
+    previous: Option<(u64, Vec<u16>)>,
     reused: u64,
     comparisons: u64,
 }
 
 impl ExpertLayer {
-    fn new() -> Self {
+    fn new(experts: usize) -> Self {
         Self {
-            counts: [0; 256],
+            counts: vec![0; experts],
             previous: None,
             reused: 0,
             comparisons: 0,
         }
     }
-    fn add(&mut self, step: u64, row: &[Value]) -> Result<()> {
-        let mut ids = [0; 8];
-        if row.len() != ids.len() {
-            return Err("Expected eight experts");
+    fn add(&mut self, step: u64, experts: usize, expected_k: Option<usize>, row: &[Value]) -> Result<usize> {
+        if row.is_empty() || row.len() > experts || expected_k.is_some_and(|k| row.len() != k) {
+            return Err("Invalid expert count");
         }
-        for (i, n) in row.iter().enumerate() {
+        let mut ids = Vec::with_capacity(row.len());
+        for n in row {
             let id = match n {
-                Value::Int(id) => u8::try_from(*id).map_err(|_| "Invalid expert ID")?,
+                Value::Int(id) if *id >= 0 && (*id as usize) < experts => *id as u16,
                 _ => return Err("Invalid expert ID"),
             };
-            if ids[..i].contains(&id) {
+            if ids.contains(&id) {
                 return Err("Duplicate expert ID");
             }
-            ids[i] = id;
+            ids.push(id);
             self.counts[usize::from(id)] += 1;
         }
-        if let Some((prev, before)) = self.previous {
+        if let Some((prev, before)) = &self.previous {
             if prev + 1 == step {
                 self.reused += ids.iter().filter(|id| before.contains(id)).count() as u64;
-                self.comparisons += 8;
+                self.comparisons += ids.len() as u64;
             }
         }
+        let k = ids.len();
         self.previous = Some((step, ids));
-        Ok(())
+        Ok(k)
     }
 }
 
@@ -203,6 +204,9 @@ struct Run {
     /// Which lane of how many it ran on, of a load with several.
     lane: Option<[u64; 2]>,
     routed: Option<bool>,
+    experts: Option<usize>,
+    top_k: Option<usize>,
+    cells_steps: u64,
     prompt: u64,
     reused: u64,
     ttft: u64,
@@ -248,7 +252,7 @@ impl Run {
             || dropped < self.dropped
             || !matches!(
                 sample,
-                "prefill" | "ok" | "late" | "busy" | "fault" | "invalid"
+                "prefill" | "ok" | "idle" | "late" | "busy" | "fault" | "invalid"
             )
             || text(v, "phase")? != if id == 0 { "prefill" } else { "decode" }
             || (id == 0) != (sample == "prefill")
@@ -319,24 +323,39 @@ impl Run {
         self.routed = kind.or(self.routed);
         let has_routes = v.get("routes").is_some();
         let has_peaks = v.get("bf16_peaks").is_some();
+        let has_cells = v.get("cells").is_some();
         let routed = if sample == "ok" {
-            if has_routes == has_peaks {
+            let inferred = if has_routes {
+                true
+            } else if has_peaks {
+                false
+            } else {
                 return Err("Inconsistent sample payload");
-            }
+            };
             if let Some(prev) = self.routed {
-                if prev != has_routes {
+                if prev != inferred {
                     return Err("Inconsistent sample payload");
                 }
             } else {
-                self.routed = Some(has_routes);
+                self.routed = Some(inferred);
             }
-            has_routes
+            if inferred && has_cells {
+                return Err("Inconsistent sample payload");
+            }
+            inferred
         } else {
-            if has_routes || has_peaks {
+            if has_routes || has_peaks || has_cells {
                 return Err("Inconsistent sample payload");
             }
             self.routed.unwrap_or(false)
         };
+        if let Some(_) = v.get("experts") {
+            let n = number(v, "experts")? as usize;
+            if !(1..=4096).contains(&n) || !routed || self.experts.is_some_and(|e| e != n) {
+                return Err("Invalid expert count");
+            }
+            self.experts = Some(n);
+        }
         if step.committed == 0
             || step.wall > elapsed
             || (id == 0 && step.committed != 1)
@@ -351,13 +370,28 @@ impl Run {
         }
         *self.status.entry(sample.into()).or_default() += 1;
         if sample == "ok" {
-            let sampled_rows = if routed {
-                1
-            } else {
+            if routed {
+                let experts = self.experts.unwrap_or(256);
+                let m = v
+                    .get("routes")
+                    .and_then(Value::as_array)
+                    .filter(|m| m.len() == layers as usize)
+                    .ok_or("Missing layer data")?;
+                for (i, r) in m.iter().enumerate() {
+                    let row = r.as_array().ok_or("Invalid observation row")?;
+                    let k = self
+                        .routes
+                        .entry(i)
+                        .or_insert_with(|| ExpertLayer::new(experts))
+                        .add(id, experts, self.top_k, row)?;
+                    self.top_k = Some(k);
+                }
+            }
+            if has_peaks {
                 if number(v, "channels")? != 16 {
                     return Err("Invalid sample width");
                 }
-                match v.get("sampled_rows") {
+                let sampled_rows = match v.get("sampled_rows") {
                     Some(_) => {
                         let sr = number(v, "sampled_rows")?;
                         if sr == 0 || sr > step.rows {
@@ -366,25 +400,39 @@ impl Run {
                         sr
                     }
                     None => step.rows,
+                };
+                let m = v
+                    .get("bf16_peaks")
+                    .and_then(Value::as_array)
+                    .filter(|m| m.len() == layers as usize)
+                    .ok_or("Missing layer data")?;
+                for (i, r) in m.iter().enumerate() {
+                    let row = r.as_array().ok_or("Invalid observation row")?;
+                    if layer.is_none_or(|n| i == n) {
+                        self.peaks.add(&step, sampled_rows, i, row)?;
+                    } else {
+                        Peaks::default().add(&step, sampled_rows, i, row)?;
+                    }
                 }
-            };
-            let m = v
-                .get(if routed { "routes" } else { "bf16_peaks" })
-                .and_then(Value::as_array)
-                .filter(|m| m.len() == layers as usize)
-                .ok_or("Missing layer data")?;
-            for (i, r) in m.iter().enumerate() {
-                let row = r.as_array().ok_or("Invalid observation row")?;
-                if routed {
-                    self.routes
-                        .entry(i)
-                        .or_insert_with(ExpertLayer::new)
-                        .add(id, row)?;
-                } else if layer.is_none_or(|n| i == n) {
-                    self.peaks.add(&step, sampled_rows, i, row)?;
-                } else {
-                    Peaks::default().add(&step, sampled_rows, i, row)?;
+            }
+            if let Some(cells) = v.get("cells") {
+                let count = number(cells, "count")? as usize;
+                let hidden = number(cells, "hidden")? as usize;
+                let row = number(cells, "row")?;
+                if !(1..=256).contains(&count)
+                    || hidden < count
+                    || hidden > 65536
+                    || row >= step.committed
+                    || text(cells, "encoding")? != "bf16-u8-v1"
+                {
+                    return Err("Invalid dense cells payload");
                 }
+                let raw = crate::base64::decode(text(cells, "data")?)
+                    .ok_or("Invalid dense cells base64")?;
+                if raw.len() != layers as usize * count {
+                    return Err("Invalid dense cells length");
+                }
+                self.cells_steps += 1;
             }
         }
         self.steps.push(step);
@@ -500,7 +548,11 @@ impl Run {
             .routed
             .unwrap_or_else(|| self.model == "Qwen4-35B-A3B");
         let sample = if routed {
-            self.expert_json(layer)
+            if self.peaks.committed + self.peaks.proposed > 0 {
+                format!("{},{}", self.expert_json(layer), self.peaks.json())
+            } else {
+                self.expert_json(layer)
+            }
         } else {
             self.peaks.json()
         };
@@ -864,5 +916,73 @@ mod tests {
         assert_eq!(number(a, "uncommitted_samples"), Ok(0));
         assert!(run(&frame, Some("51")).is_ok());
         assert!(run(&frame, Some("52")).is_err());
+    }
+
+    #[test]
+    fn report_accepts_dense_cells_and_routed_with_peaks_and_custom_experts() {
+        let dense_line = REPLAY
+            .lines()
+            .find(|l| l.contains("\"dense-replay\"") && l.contains("\"sample\":\"ok\""))
+            .unwrap()
+            .trim_end_matches(',');
+        let raw_cells = vec![120u8; 64 * 256];
+        let b64 = crate::base64::encode(&raw_cells);
+        let with_cells = format!(
+            r#"{},"cells":{{"count":256,"hidden":5120,"row":0,"encoding":"bf16-u8-v1","data":"{b64}"}}}}"#,
+            dense_line.trim_end_matches('}')
+        );
+        assert!(run(&with_cells, None).is_ok());
+        let bad_cells = format!(
+            r#"{},"cells":{{"count":256,"hidden":5120,"row":0,"encoding":"bf16-u8-v1","data":"AAAA"}}}}"#,
+            dense_line.trim_end_matches('}')
+        );
+        assert!(run(&bad_cells, None).is_err());
+
+        let routed_line = REPLAY
+            .lines()
+            .find(|l| l.contains("\"moe-replay\"") && l.contains("\"sample\":\"ok\""))
+            .unwrap()
+            .trim_end_matches(',');
+        let mut r = parse_json(routed_line).unwrap();
+        let Value::Object(fields) = &mut r else { unreachable!() };
+        fields.retain(|(k, _)| k != "routes" && k != "layers");
+        fields.push(("layers".into(), Value::Int(2)));
+        fields.push(("kind".into(), Value::Str("routed".into())));
+        fields.push(("experts".into(), Value::Int(128)));
+        fields.push((
+            "routes".into(),
+            Value::Array(vec![
+                Value::Array([0, 10, 64, 127].map(Value::Int).to_vec()),
+                Value::Array([1, 2, 3, 4].map(Value::Int).to_vec()),
+            ]),
+        ));
+        fields.push(("channels".into(), Value::Int(16)));
+        fields.push((
+            "bf16_peaks".into(),
+            Value::Array(vec![
+                Value::Array(vec![Value::Int(0x3f80)]),
+                Value::Array(vec![Value::Int(0x4000)]),
+            ]),
+        ));
+        let out = run(&r.dump(), Some("0")).unwrap();
+        let rr = &out.get("runs").unwrap().as_array().unwrap()[0];
+        let hist = rr
+            .get("routing")
+            .unwrap()
+            .get("counts_by_expert")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(hist.len(), 128);
+        assert_eq!(hist[127].as_u64(), Some(1));
+        assert!(rr.get("activation").is_some());
+
+        // Unwatched steps emit sample="idle" without routes/peaks and still pass report parsing.
+        let mut idle = parse_json(routed_line).unwrap();
+        let Value::Object(fields) = &mut idle else { unreachable!() };
+        fields.retain(|(k, _)| k != "routes" && k != "bf16_peaks" && k != "cells" && k != "sample");
+        fields.push(("sample".into(), Value::Str("idle".into())));
+        let out = run(&idle.dump(), Some("0")).unwrap();
+        assert_eq!(out.get("runs").unwrap().as_array().unwrap().len(), 1);
     }
 }

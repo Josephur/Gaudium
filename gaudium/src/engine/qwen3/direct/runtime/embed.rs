@@ -73,13 +73,13 @@ fn pack_width(rows: usize) -> u32 {
     [64, 128, 256].into_iter().find(|&w| rows <= w as usize).unwrap_or(PACK_ROWS)
 }
 
-/// The ordinary tiles of a text from row `pos`, as `(first row, rows, width, paired)`. `tall`: the
+/// The ordinary tiles of a text read alone, as `(first row, rows, width, paired)`. `tall`: the
 /// load has 512-row tiles; else two tiles of 256 rows run together where they fit one page. `images`:
 /// the text holds image rows, which the programs of a pair cannot place.
 // TODO(rusty-bends-overhaul): the tiles cover the text once in order, and no tile passes the
 // next multiple of its width.
-fn tiles(mut pos: usize, len: usize, tall: bool, images: bool) -> Vec<(usize, usize, usize, bool)> {
-    let mut out = vec![];
+fn tiles(len: usize, tall: bool, images: bool) -> Vec<(usize, usize, usize, bool)> {
+    let (mut pos, mut out) = (0, vec![]);
     while pos < len {
         let (n, w, pair) = if tall && tall_tile(512, pos, len, early_tiles()) {
             (512, 512, false)
@@ -188,7 +188,7 @@ impl Runner<'_> {
                 };
                 self.lease.before_program()?;
                 let limits = [self.layout.geom.vocab, limit];
-                let encoded = Images::encode(encoder, kept, self.s, vs, &ids, own, limits, &|| stopped(&job.stop));
+                let encoded = Images::encode(encoder, kept, self.s, None, vs, &ids, own, limits, &|| stopped(&job.stop));
                 clock = host_part("images", clock);
                 match encoded {
                     Ok(own) => self.positions_of(load, ids.len() as u64, Some((own, vs.mrope_section)))?,
@@ -205,21 +205,7 @@ impl Runner<'_> {
             host_part("reset", clock);
             let mut pool = Pool::new(kind, ids.len(), hidden);
             let mut odd = false;
-            // The first rows attend to themselves alone, as those of a packed tile do, and leave their
-            // keys and values where the next tiles look for them.
-            let head = ids.len().min(PACK_ROWS as usize);
-            if self.stopping(job, done)? {
-                return Ok(Err(pack::CANCELLED.into()));
-            }
-            self.deep_rows(0, pack_width(head) as usize)?;
-            self.packed_tile(&[&text[..head]])?;
-            let want = pool.within(0..head);
-            if !want.is_empty() {
-                pool.add(&self.rows("h_final", want)?);
-            }
-            batches += 1;
-            done += head;
-            for (pos, n, w, pair) in tiles(head, ids.len(), self.layout.tall(), shown) {
+            for (pos, n, w, pair) in tiles(ids.len(), self.layout.tall(), shown) {
                 if self.stopping(job, done)? {
                     return Ok(Err(pack::CANCELLED.into()));
                 }
@@ -308,8 +294,7 @@ impl Runner<'_> {
         self.s.download_range(self.slab, at, rows.len() as u64 * one)
     }
 
-    /// Runs one tile of whole texts, or of the first rows of one, and returns the rows of each. The
-    /// images are those of a text alone in its tile.
+    /// Runs one tile of whole texts and returns the rows of each. A text with images never comes here.
     // TODO(rusty-bends-overhaul): the texts lie one behind the other within the tile, and a row
     // reads the rows of its own text up to itself; a padding row reads the first row alone.
     fn packed_tile(&mut self, texts: &[&[i32]]) -> Result<Vec<(usize, usize)>> {
@@ -329,7 +314,7 @@ impl Runner<'_> {
         }
         let mut marked = crate::engine::direct_trace::mark_step();
         host_part("inputs", clock);
-        for (index, part) in self.packed.get(&w).ok_or("unprepared packed tile")?.iter().enumerate() {
+        for part in self.packed.get(&w).ok_or("unprepared packed tile")? {
             let Part::Run(cmd) = part else { return Err("a packed tile attends within itself only".into()) };
             self.lease.before_program()?;
             if let Some(m) = &mut marked {
@@ -337,10 +322,6 @@ impl Runner<'_> {
             } else {
                 let r = self.s.run(&cmd.program)?;
                 cmd.check(&r)?;
-            }
-            // (with images the token embedding is a program of its own)
-            if let Some(images) = self.images.as_ref().filter(|_| index == 0) {
-                place_images(self.s, self.slab, self.layout, images, "x0", 0, w)?;
             }
         }
         if let Some(m) = marked {
@@ -358,8 +339,8 @@ mod tests {
     fn the_tiles_of_a_text_cover_it_once() {
         for tall in [false, true] {
             for len in (1..=9000).step_by(37).chain([512, 513, 4095, 4096, 4097, 8192]) {
-                let mut at = len.min(PACK_ROWS as usize);
-                for (pos, n, w, pair) in tiles(at, len, tall, false) {
+                let mut at = 0;
+                for (pos, n, w, pair) in tiles(len, tall, false) {
                     assert_eq!(pos, at);
                     assert!(n > 0 && n <= w * if pair { 2 } else { 1 } && pos % w == 0, "{len}: {pos} {n} {w}");
                     assert!(!pair || (w == ROWS && n > ROWS && pos + 2 * ROWS <= MAX as usize));

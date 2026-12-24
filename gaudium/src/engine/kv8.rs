@@ -185,6 +185,9 @@ pub enum Kv8Tables {
     Analytical,
     /// Calibration-free Q/K-only tables for `k8v4` (V uses dynamic per-64-group BF16 scales).
     QkOnly,
+    /// The FP8 keys and queries of the Direct engines, whose products read them at exponent bias 3
+    /// ([`Kv8Layer::new_rows`]). Their values take no scale.
+    Rows,
 }
 
 impl Kv8Tables {
@@ -194,6 +197,7 @@ impl Kv8Tables {
             Self::Calibrated { cal, .. } => cal.id(),
             Self::Analytical => "analytical-cs".to_string(),
             Self::QkOnly => "k8v4-wh256-g64".to_string(),
+            Self::Rows => "rows".to_string(),
         }
     }
 }
@@ -369,6 +373,14 @@ pub fn table_bytes_qk_only(
         spec.head_dim,
     )
     .map_err(|e| format!("K/V k8v4 Q/K scale table, layer {l}: {e}"))?;
+    Ok(layer.table_bytes())
+}
+
+/// Device bytes of layer `l`'s table for keys and queries read at exponent bias 3
+/// ([`Kv8Tables::Rows`]).
+pub fn table_bytes_rows(spec: &ModelSpec, l: usize, qn_w: &[u8], kn_w: &[u8], gain: f32) -> Result<Vec<u8>, String> {
+    let layer = Kv8Layer::new_rows(max_abs_f32_bytes(qn_w) * gain, max_abs_f32_bytes(kn_w) * gain, spec.head_dim)
+        .map_err(|e| format!("FP8 K/V scale table, layer {l}: {e}"))?;
     Ok(layer.table_bytes())
 }
 

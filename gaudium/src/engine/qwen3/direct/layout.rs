@@ -1,6 +1,6 @@
 //! Shared weights, recurrent state in step parity, per-width dense views
 //! and private post-product scale tables. All programs are synchronous.
-use crate::engine::{direct_fp8, insight::direct::Blocks};
+use crate::engine::{direct_fp8, direct_pages::joint::{Attend, Numbers}, insight::direct::Blocks};
 use super::geometry::Geometry;
 use super::{Error, Result};
 use crate::synapse::graph::{GraphBuilder, TensorView};
@@ -37,6 +37,32 @@ pub(super) struct ExpertBank {
     pub code: usize,
 }
 
+/// The numbers a load asks its K/V caches to hold.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Caches {
+    /// Those that go with the weights: BF16 keys, and FP8 values with FP8 weights.
+    #[default]
+    Usual,
+    /// BF16 keys and values with any weights (`--kv-cache bf16`).
+    Bf16,
+    /// FP8 keys and values (`--kv-cache fp8`).
+    Fp8,
+}
+impl From<bool> for Caches {
+    fn from(fp8: bool) -> Self {
+        if fp8 { Self::Fp8 } else { Self::Usual }
+    }
+}
+impl From<&crate::model_spec::ModelSpec> for Caches {
+    fn from(m: &crate::model_spec::ModelSpec) -> Self {
+        match (m.kv_dtype, m.bf16_values) {
+            (crate::verified::KvDtype::KvFp8, _) => Self::Fp8,
+            (_, true) => Self::Bf16,
+            _ => Self::Usual,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Layout {
     pub(super) split_k0: bool,
@@ -62,6 +88,8 @@ pub(super) struct Layout {
     program: u64,
     /// The target's K/V caches hold FP8 (long layouts only), see [`Self::kv8`].
     kv8: bool,
+    /// The V caches hold BF16 with any weights ([`Caches::Bf16`]).
+    bf16_values: bool,
     /// The dense weights are FP8.
     pub(super) fp8: bool,
     /// The BF16 weights their products read transposed, as `(k, n)` (`product::keeps_rows`).
@@ -70,6 +98,8 @@ pub(super) struct Layout {
     pub(super) banks: BTreeMap<String, ExpertBank>,
     /// The model's own sizes.
     pub(super) geom: Geometry,
+    /// The attention layer whose queries the context radar reads, if it runs.
+    pub(super) watch: Option<usize>,
     /// The command pages of its programs, where none were measured (`commands::measured`).
     pub(super) bill: Option<super::step::Bill>,
     /// Optional activation steering target layer (`None` when `--steer` is off: zero extra HBM).
@@ -89,17 +119,9 @@ fn parity(name: &str, t: u32) -> Option<(&str, bool)> {
     }
     let (layer, key) = name.split_once('_')?;
     let enc = match key {
-        "S_in" => ("s", false),
-        "S_base" | "S_out" => ("s", true),
         "cs_in" => ("cs", false),
         "cs_out" if matches!(t, 1 | 64 | 128 | 256 | 512) => ("cs", true),
         "cs_ckpt" if matches!(t, 8 | 16) => ("cs", true),
-        "rpk_in" => ("rpk", false),
-        "rpd_in" => ("rpd", false),
-        "rpg_in" => ("rpg", false),
-        "rpk_out" => ("rpk", true),
-        "rpd_out" => ("rpd", true),
-        "rpg_out" => ("rpg", true),
         _ => return None,
     };
     if layer[1..].parse::<usize>().ok()? >= LAYERS {
@@ -116,6 +138,20 @@ fn slot(name: &str, t: u32, odd: bool) -> Option<String> {
         u8::from(flip ^ odd)
     ))
 }
+/// The field that holds a recurrent layer's state per chunk (`direct_gdn`), if `name` is one, and
+/// for a wide tile's view of the states the half of `gs` it is in a step from bank `odd`. The other
+/// steps take whole fields: each chunk's slot follows from its position.
+// TODO(rusty-bends-overhaul): a wide tile reads the state one half holds and writes the other, and
+// the next one, of the other parity, reads what it wrote.
+fn chunk_state(name: &str, odd: bool) -> Option<(String, Option<u64>)> {
+    layer(name)?;
+    let (at, key) = name.split_once('_')?;
+    match key {
+        "gs" | "gk" | "gd" => Some((name.to_owned(), None)),
+        "gs_in" | "gs_out" => Some((format!("{at}_gs"), Some(u64::from(odd ^ (key == "gs_out"))))),
+        _ => None,
+    }
+}
 /// Bytes of a layer's FP8 K/V scale table (32 F32).
 pub(super) const KV8_TABLE: u64 = crate::core::kv_cache::KV8_TABLE_LEN * 4;
 
@@ -125,7 +161,7 @@ fn launch_input(name: &str) -> bool {
         "ids"
             | "cursor"
             | "a_in"
-            | "sp_rp_first"
+            | crate::engine::direct_gdn::graph::VALID_ROWS
             | "sp_depth"
             | "sp_parent"
             | "zero_slot"
@@ -177,6 +213,15 @@ pub(super) fn section(name: &str) -> Option<usize> {
 /// has them.
 pub(super) const PACK_POS: &str = "#pack.pos";
 pub(super) const PACK_BOUNDS: &str = "#pack.bounds";
+/// The field with the keys or values of a layer in such a tile, a page of BF16 numbers per head, if
+/// `name` is its cache. A tile of several texts keeps nothing, and the caches of the layers hold
+/// their rows in another arrangement, and maybe in other numbers.
+// TODO(rusty-bends-overhaul): no two layers of one drained section share a page: a program never
+// writes a page twice.
+fn pack_page(name: &str) -> Option<String> {
+    let end = ["kcache", "vcache"].into_iter().find(|end| name.split_once('_').is_some_and(|n| n.1 == *end))?;
+    Some(format!("#pack.{}.{end}", layer(name)? % SECTION_LAYERS))
+}
 /// Rows of the widest such tile, all the keys its attention view holds.
 pub(super) const PACK_ROWS: u32 = super::commands::Attention::Early.width();
 
@@ -313,10 +358,14 @@ impl Declare {
                 }
                 let state = slot(v.name, t, false);
                 let external = !written.contains(&v.id) && !launch_input(v.name);
-                if t >= 64 && (state.is_some() || external || kv(v.name)) {
+                let chunks = chunk_state(v.name, false);
+                if t >= 64 && (state.is_some() || chunks.is_some() || external || kv(v.name)) {
                     self.place(v.name, None)?;
                 }
-                if let Some(k) = state {
+                if let Some((field, half)) = chunks {
+                    // (both slots, whichever width needs them)
+                    self.field(&field, Life::State, if half.is_some() { 2 * v.bytes } else { v.bytes })?;
+                } else if let Some(k) = state {
                     self.field(&k, Life::State, v.bytes)?;
                     self.field(&slot(v.name, t, true).unwrap(), Life::State, v.bytes)?;
                 } else if external {
@@ -419,6 +468,26 @@ impl Layout {
         }
         Ok(slab.subspan(f.offset, f.bytes)?.subspan(0, bytes)?)
     }
+    /// Per-layer decode `L{layer}_rid` spans (`4 * top_k` bytes of row 0) for routed models.
+    // TODO(rusty-bends-overhaul): every route span lies inside decode scratch, disjoint from
+    // weights and recurrent/KV state, and holds at least `top_k` i32 IDs for row 0.
+    pub(super) fn route_planes(&self, slab: Span) -> Result<Vec<Span>> {
+        if self.geom.experts == 0 || self.geom.top_k == 0 {
+            return Err("dense model has no route planes".into());
+        }
+        let row = 4 * self.geom.top_k as u64;
+        let min_bytes = row * u64::from(self.observed_rows());
+        (0..self.geom.layers)
+            .map(|layer| {
+                let name = format!("L{layer}_rid");
+                let f = self.fields.get(&name).ok_or_else(|| format!("missing route field {name}"))?;
+                if f.offset < self.state_end || f.bytes < min_bytes {
+                    return Err(format!("invalid route field {name}").into());
+                }
+                Ok(slab.subspan(f.offset, row)?)
+            })
+            .collect()
+    }
     #[cfg(test)]
     pub(super) fn build(graphs: &[(u32, GraphBuilder)]) -> Result<Self> {
         Self::plan(graphs, false)
@@ -478,15 +547,6 @@ impl Layout {
         }
     }
 
-    /// Bytes of the workspace of the prompts' native recurrence (none in a model without it).
-    pub(super) fn recurrence_bytes(&self) -> u64 {
-        if self.geom.chunked_recurrence() {
-            super::step::chunk::storage(self.prompt_rows)
-        } else {
-            0
-        }
-    }
-
     /// The depths and the parents of a verify block's rows: a chain, the first row its root. None
     /// where every step is one row.
     // TODO(rusty-bends-overhaul): every layout with a step of more than one row has them, whichever
@@ -520,60 +580,65 @@ impl Layout {
         }
     }
 
-    /// Whether the target's K/V caches hold FP8: K times the layer's multiplier in the order of
-    /// the BF16 cache, and V as the retained FP8 copy of a BF16 cache holds it (`step::pages`).
-    /// Every position then runs the paged attention.
+    /// Whether the target's K cache holds FP8, K times the layer's multiplier. The V cache then
+    /// does too.
     pub(super) fn kv8(&self) -> bool {
         self.kv8
     }
 
-    /// Whether the long attention of a prompt tile takes its keys, scores and probabilities in 16
-    /// bits and its values in FP8 (`step::pages`' halved pipeline): with FP8 weights or FP8 K/V.
-    /// BF16 weights over BF16 K/V keep BF16 values and FP32 scores at every width, and so do heads
-    /// of sizes that pipeline has no kernels for.
+    /// Whether the target's attention takes its scores and probabilities in 16 and 8 bits and its
+    /// values in FP8: with FP8 K/V, or with FP8 weights unless BF16 values are asked for. BF16
+    /// weights over BF16 K/V keep BF16 values and FP32 scores, and so do heads of sizes the kernels
+    /// of the other have not been written for.
     pub(super) fn half_attention(&self) -> bool {
-        (self.fp8 || self.kv8) && super::step::pages::halved(self.geom.heads())
+        (self.fp8 && !self.bf16_values || self.kv8) && super::step::pages::halved(self.geom.heads())
     }
 
-    /// Whether the load keeps an FP8 copy of BF16 values for that pipeline.
-    pub(super) fn copies_values(&self) -> bool {
-        self.half_attention() && !self.kv8
+    /// The numbers of the target's K/V caches and of the attention over them, the same in every
+    /// program of the load.
+    // TODO(rusty-bends-overhaul): every program of a load that writes or reads its K/V caches
+    // takes them for the same numbers.
+    pub(super) fn numbers(&self) -> Numbers {
+        match (self.kv8, self.half_attention()) {
+            (true, _) => Numbers::Fp8,
+            (false, true) => Numbers::Values8,
+            (false, false) => Numbers::Bf16,
+        }
     }
 
-    /// Bytes of one row (every head's channels) of a target K or V cache.
-    pub(super) fn kv_row(&self) -> u64 {
-        self.geom.kv_width() * if self.kv8 { 1 } else { 2 }
+    /// The target's attention over its caches. A row of either holds every head of a position.
+    pub(super) fn attend(&self) -> Attend {
+        Attend { heads: self.geom.heads(), numbers: self.numbers(), single: self.geom.experts > 0 }
     }
 
-    /// How the target's keys lie in a page of its cache, and the queries of a reply step: each head has
-    /// a block of its own.
+    /// Bytes of one row of a target K cache and of a V cache.
+    pub(super) fn kv_row(&self) -> [u64; 2] {
+        [self.attend().key_row(), self.attend().value_row()]
+    }
+
+    /// How the target's keys lie in its cache, and the queries a reply step leaves for the readers
+    /// ([`Attend::watch`]): every head side by side in a row.
     pub(super) fn attention_blocks(&self) -> [Blocks; 2] {
-        let (heads, row) = (self.geom.kv_heads, self.kv_row() / self.geom.kv_heads);
-        [heads, heads * self.geom.queries].map(|count| Blocks { count, row })
+        [Blocks { count: 1, row: self.attend().key_row() }; 2]
     }
 
     /// The layout of `graphs` at all the positions their programs reach.
     #[cfg(test)]
     pub(super) fn plan(graphs: &[(u32, GraphBuilder)], cache: bool) -> Result<Self> {
-        Self::plan_for(graphs, cache, false, None, false, None)
+        Self::plan_for(graphs, cache, false, None, Caches::Usual, None)
     }
 
     /// The layout of `graphs` serving a context of `ctx` positions: no position at or past it is
     /// admitted, written or read, and the K/V caches and the paged attention's workspace hold
-    /// only the groups that cover it. `kv8`: the target's caches hold FP8.
+    /// only the groups that cover it. `kv`: the numbers they hold.
     #[cfg(test)]
-    pub(super) fn plan_ctx(graphs: &[(u32, GraphBuilder)], cache: bool, ctx: u64, kv8: bool) -> Result<Self> {
-        Self::plan_for(graphs, cache, false, Some(ctx), kv8, None)
+    pub(super) fn plan_ctx(graphs: &[(u32, GraphBuilder)], cache: bool, ctx: u64, kv: impl Into<Caches>) -> Result<Self> {
+        Self::plan_for(graphs, cache, false, Some(ctx), kv.into(), None)
     }
 
-    pub(super) fn plan_ctx_steered(
-        graphs: &[(u32, GraphBuilder)],
-        cache: bool,
-        ctx: u64,
-        kv8: bool,
-        steer_layer: Option<usize>,
-    ) -> Result<Self> {
-        Self::plan_for(graphs, cache, false, Some(ctx), kv8, steer_layer)
+    /// [`Self::plan_ctx`] with the buffers that steer layer `steer_layer`.
+    pub(super) fn plan_ctx_steered(graphs: &[(u32, GraphBuilder)], cache: bool, ctx: u64, kv: impl Into<Caches>, steer_layer: Option<usize>) -> Result<Self> {
+        Self::plan_for(graphs, cache, false, Some(ctx), kv.into(), steer_layer)
     }
 
     // TODO(rusty-bends-overhaul): a seed layout holds no drafter weight,
@@ -581,22 +646,16 @@ impl Layout {
     /// The layout of a DFusion seed verifier's target-only graphs.
     #[cfg(test)]
     pub(super) fn plan_seed(graphs: &[(u32, GraphBuilder)], cache: bool) -> Result<Self> {
-        Self::plan_for(graphs, cache, true, None, false, None)
+        Self::plan_for(graphs, cache, true, None, Caches::Usual, None)
     }
 
     /// [`Self::plan_seed`] serving a context of `ctx` positions (see [`Self::plan_ctx`]).
-    pub(super) fn plan_seed_ctx(graphs: &[(u32, GraphBuilder)], cache: bool, ctx: u64, kv8: bool) -> Result<Self> {
-        Self::plan_for(graphs, cache, true, Some(ctx), kv8, None)
+    pub(super) fn plan_seed_ctx(graphs: &[(u32, GraphBuilder)], cache: bool, ctx: u64, kv: impl Into<Caches>) -> Result<Self> {
+        Self::plan_for(graphs, cache, true, Some(ctx), kv.into(), None)
     }
 
-    pub(super) fn plan_seed_ctx_steered(
-        graphs: &[(u32, GraphBuilder)],
-        cache: bool,
-        ctx: u64,
-        kv8: bool,
-        steer_layer: Option<usize>,
-    ) -> Result<Self> {
-        Self::plan_for(graphs, cache, true, Some(ctx), kv8, steer_layer)
+    pub(super) fn plan_seed_ctx_steered(graphs: &[(u32, GraphBuilder)], cache: bool, ctx: u64, kv: impl Into<Caches>, steer_layer: Option<usize>) -> Result<Self> {
+        Self::plan_for(graphs, cache, true, Some(ctx), kv.into(), steer_layer)
     }
 
     // TODO(rusty-bends-overhaul): a served context is a supported one within the programs'
@@ -606,9 +665,10 @@ impl Layout {
         cache: bool,
         seed: bool,
         ctx: Option<u64>,
-        kv8: bool,
+        caches: Caches,
         steer_layer: Option<usize>,
     ) -> Result<Self> {
+        let kv8 = caches == Caches::Fp8;
         let mut geom = Geometry::of(&graphs.first().ok_or("no Direct programs")?.1)?;
         let mut d = Declare::default();
         for (t, g) in graphs {
@@ -636,7 +696,7 @@ impl Layout {
         // own cross-layer activations and the scratch of attention layers,
         // where both tiles meet in one program. Other layer pools differ.
         let fp8 = d.layout.fp8;
-        if pair512() && fp8 && super::step::pages::pairs(geom.heads()) {
+        if pair512() && fp8 && caches != Caches::Bf16 && super::step::pages::pairs(geom.heads()) {
             if let Some((_, g)) = graphs.iter().find(|(t, _)| *t == 512) {
                 let mut extra = Declare::default();
                 extra.inspect(512, g)?;
@@ -684,6 +744,10 @@ impl Layout {
         if graphs.iter().all(|(t, _)| *t >= 64) {
             d.field(PACK_POS, Life::Work, u64::from(PACK_ROWS) * 4)?;
             d.field(PACK_BOUNDS, Life::Work, u64::from(PACK_ROWS) * 8)?;
+            let caches = (0..geom.layers).flat_map(|i| ["kcache", "vcache"].map(|end| format!("L{i}_{end}")));
+            for page in caches.filter_map(|name| pack_page(&name)) {
+                d.field(&page, Life::Work, super::KV_CHUNK * geom.kv_heads * geom.head * 2)?;
+            }
         }
         if kv8 {
             for i in &geom.attention {
@@ -730,6 +794,7 @@ impl Layout {
         a.steer_layer = steer_layer;
         a.geom = geom.clone();
         a.kv8 = kv8;
+        a.bf16_values = caches == Caches::Bf16;
         a.seed = seed;
         a.served = served;
         a.program = program;
@@ -750,9 +815,9 @@ impl Layout {
             // number of pages. Keep these disjoint, contiguous, after weights
             // and before the mutable portion saved by the prefix owner.
             if group == Life::State && long {
-                let extent = kv_rows * a.kv_row();
+                let extents = a.kv_row().map(|row| kv_rows * row);
                 for i in &geom.attention {
-                    for suffix in ["kcache", "vcache"] {
+                    for (suffix, extent) in ["kcache", "vcache"].into_iter().zip(extents) {
                         let name = format!("L{i}_{suffix}");
                         if d.sizes.remove(&name) != Some((Life::State, super::KV_CHUNK * geom.kv_width() * 2)) {
                             return Err(format!("missing Direct KV page for {name}").into());
@@ -762,6 +827,19 @@ impl Layout {
                 }
                 a.pinned_kv = a.bytes - a.weight_bytes;
                 a.kv_bytes = a.pinned_kv;
+            }
+            // What the recurrences keep of a chunk, one kind after another, so that a copy of every
+            // layer's is one pitched transfer.
+            if group == Life::State {
+                for name in ["gs", "gk", "gd"] {
+                    for i in geom.recurrent() {
+                        let name = format!("L{i}_{name}");
+                        let Some((Life::State, bytes)) = d.sizes.remove(&name) else {
+                            return Err(format!("missing chunk state {name}").into());
+                        };
+                        reserve(&mut a.fields, &mut a.bytes, &name, bytes)?;
+                    }
+                }
             }
             for (name, &(kind, bytes)) in &d.sizes {
                 if kind != group {
@@ -805,12 +883,8 @@ impl Layout {
             }
         }
         if long {
-            reserve(
-                &mut a.fields,
-                &mut a.bytes,
-                "#attention",
-                super::step::pages::workspace(a.prompt_rows, kv_rows, &geom, kv8),
-            )?;
+            let bytes = super::step::pages::workspace(a.prompt_rows, a.step_rows, kv_rows, &geom, a.attend());
+            reserve(&mut a.fields, &mut a.bytes, "#attention", bytes)?;
         }
         if cache {
             let bytes = super::reuse::size(&a)?;
@@ -859,12 +933,16 @@ impl Layout {
             pair: false,
             packed: false,
             shortlist: false,
-            native: None,
             local: None,
             whole: None,
+            slots: None,
+            own: None,
         })
     }
 }
+/// The buffers a drafter has for each of several lanes, by the names its programs know them under
+/// ([`Views::own`]).
+pub(super) type Own = BTreeMap<String, Span>;
 #[derive(Clone, Copy)]
 pub(super) struct Views<'a> {
     pub layout: &'a Layout,
@@ -879,12 +957,14 @@ pub(super) struct Views<'a> {
     pub packed: bool,
     /// Only the draft projection and its top-k consumer may use this prefix.
     pub shortlist: bool,
-    /// Optional shared workspace for the 64-row FP32 recurrence.
-    pub native: Option<Span>,
     pub local: Option<Local>,
-    /// The whole one-row step in two programs, with its attention over the first so many groups of
-    /// a long K/V cache (`step::whole`).
-    pub whole: Option<u32>,
+    /// The target's part of the step in as few programs as hold it, with its attention over the
+    /// first pages of a long K/V cache (`step::whole`).
+    pub whole: Option<super::step::pages::Reach>,
+    /// The SRAM for the scores and probabilities of a whole step.
+    pub slots: Option<Span>,
+    /// The drafter's part of the step alone, for one of several lanes: what the lane has of its own.
+    pub own: Option<&'a Own>,
 }
 /// Only the sequential full-width T256 run uses these activations.
 /// No other layer can start until the previous layer has drained.
@@ -940,6 +1020,10 @@ impl Local {
     pub(super) fn whole(self) -> bool {
         self.all
     }
+    /// The SRAM of the bank, which holds nothing between two programs.
+    pub(super) fn area(self) -> Span {
+        self.area
+    }
     pub(super) fn area_contains(self, x: Span) -> bool {
         self.area.contains(x)
     }
@@ -989,8 +1073,18 @@ pub(super) fn pair512() -> bool {
     })
 }
 impl Views<'_> {
+    // TODO(rusty-bends-overhaul): a lane's drafter reads and writes the tokens, positions, kept rows
+    // and target rows of that lane alone.
     pub(super) fn resolve(self, name: &str) -> Result<Span> {
+        if let Some(own) = self.own.and_then(|own| own.get(name)) {
+            return Ok(*own);
+        }
         let pooled = self.layout.pool.get(name).filter(|_| self.t >= 64);
+        if let Some((field, half)) = chunk_state(name, self.odd) {
+            let f = self.layout.fields.get(&field).ok_or_else(|| Error::from(format!("absent field {field}")))?;
+            let (at, bytes) = half.map_or((0, f.bytes), |h| (h * (f.bytes / 2), f.bytes / 2));
+            return Ok(self.slab.subspan(f.offset + at, bytes)?);
+        }
         let n = slot(name, self.t, self.odd);
         let (name, map) = match pooled {
             Some(k) => (k.as_str(), &self.layout.prompt),
@@ -1046,7 +1140,9 @@ impl Views<'_> {
                 return Ok(local);
             }
         }
-        self.part(v.name, v.bytes)
+        // TODO(rusty-bends-overhaul): no program of packed texts writes a cache of a layer.
+        let page = pack_page(v.name).filter(|_| self.packed);
+        self.part(page.as_deref().unwrap_or(v.name), v.bytes)
     }
 }
 
@@ -1057,26 +1153,46 @@ mod tests {
     fn recurrent_rows_use_step_parity() {
         for a in [false, true] {
             for t in [8, 16] {
-                for (write, read) in [("L0_S_out", "L0_S_in"), ("L0_cs_out", "L0_cs_in")] {
-                    let state = slot(write, 1, a).unwrap();
-                    assert_eq!(Some(state.clone()), slot(read, t, !a));
-                    assert_ne!(Some(state), slot(read, t, a));
-                }
+                let (write, read) = ("L0_cs_out", "L0_cs_in");
+                let state = slot(write, 1, a).unwrap();
+                assert_eq!(Some(state.clone()), slot(read, t, !a));
+                assert_ne!(Some(state), slot(read, t, a));
                 let next = 24 - t;
-                for (w, r) in [
-                    ("S_base", "S_in"),
-                    ("cs_ckpt", "cs_in"),
-                    ("rpk_out", "rpk_in"),
-                    ("rpd_out", "rpd_in"),
-                    ("rpg_out", "rpg_in"),
-                ] {
-                    let y = slot(&format!("L42_{w}"), t, a).unwrap();
-                    assert_eq!(Some(y.clone()), slot(&format!("L42_{r}"), next, !a));
-                    assert_ne!(Some(y), slot(&format!("L42_{r}"), next, a));
-                }
+                let y = slot("L42_cs_ckpt", t, a).unwrap();
+                assert_eq!(Some(y.clone()), slot("L42_cs_in", next, !a));
+                assert_ne!(Some(y), slot("L42_cs_in", next, a));
                 assert!(slot("L0_cs_out", t, a).is_none());
             }
+            // a wide tile writes the half the next one, of the other parity, reads
+            assert_eq!(chunk_state("L7_gs_out", a), chunk_state("L7_gs_in", !a));
+            assert_ne!(chunk_state("L7_gs_out", a), chunk_state("L7_gs_in", a));
+            for whole in ["L7_gs", "L7_gk", "L7_gd"] {
+                assert_eq!(chunk_state(whole, a), Some((whole.to_string(), None)));
+            }
+            assert!(["gs", "L7_gsx", "L7_o", "D0_gs"].iter().all(|n| chunk_state(n, a).is_none()));
         }
+    }
+}
+
+/// What a layout calls the rows the context radar reads of layer `layer`'s queries.
+pub(super) fn watch_name(layer: u64) -> String {
+    format!("L{layer}_watch")
+}
+impl Layout {
+    /// Has the steps of a reply write a row a token for the radar in layer `layer`, behind the rest.
+    // TODO(rusty-bends-overhaul): no other field has a byte of it.
+    pub(super) fn watch(&mut self, layer: usize) -> Result<()> {
+        // (the plan's fields follow each other without a gap, its end is rounded to a page, and
+        // the kept prompt is the last of them: the reset ends in front of it)
+        let kept = self.fields.remove(super::reuse::BACKUP);
+        let last = self.fields.values().map(|f| f.offset + f.bytes).max().ok_or("a layout without fields")?;
+        let (bytes, mut end) = (16 * self.kv_row()[0], last.next_multiple_of(CACHE_LINE));
+        reserve(&mut self.fields, &mut end, &watch_name(layer as u64), bytes)?;
+        if let Some(f) = kept {
+            reserve(&mut self.fields, &mut end, super::reuse::BACKUP, f.bytes)?;
+        }
+        (self.bytes, self.watch) = (end.next_multiple_of(4096), Some(layer));
+        Ok(())
     }
 }
 
@@ -1100,8 +1216,8 @@ mod scratch_tests {
         assert!(d.place("L0_act", Some("#relay.0.act")).is_err());
         d.work(256, "L0_carry", 4096, true)?;
         assert!(d.work(128, "L0_carry", 2048, false).is_err());
-        d.place("L3_S_out", None)?;
-        assert!(d.place("L3_S_out", Some("#pf.3.S_out")).is_err());
+        d.place("L3_gs_out", None)?;
+        assert!(d.place("L3_gs_out", Some("#pf.3.gs_out")).is_err());
         Ok(())
     }
     #[test]

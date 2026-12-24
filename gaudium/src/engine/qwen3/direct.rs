@@ -17,7 +17,7 @@ type Result<T> = std::result::Result<T, Error>;
 mod catalog;
 mod confidence;
 mod drafter;
-mod image;
+pub(in crate::engine) mod image;
 mod nic;
 pub(crate) mod sampler;
 mod step;
@@ -37,6 +37,18 @@ const RING: u64 = 10_496;
 /// The positions behind a proposal the drafter reads, and its ring holds. A drafter trained
 /// without a window looks back this far too; the target itself always reads its whole context.
 const LOOK_BACK: u64 = 8192;
+
+/// Whether a load of `m` keeps BF16 keys and FP8 values: with FP8 weights, unless BF16 values are
+/// asked for, where the attention has kernels for its heads.
+// TODO(rusty-bends-overhaul): true exactly when the layout of the load has `Numbers::Values8`.
+pub(crate) fn fp8_values(m: &ModelSpec) -> bool {
+    use crate::{model_spec::ModelFamily, verified::KvDtype};
+    matches!(m.family, ModelFamily::Qwen3 | ModelFamily::Qwen35Dense)
+        && m.fp8_weights
+        && !m.bf16_values
+        && m.kv_dtype == KvDtype::KvBf16
+        && step::pages::takes_kv8(m)
+}
 
 /// The positions the programs of a served context `n` are built for: one K/V page at 4,096,
 /// the long programs above it, at least the native positions and above them the context itself.
@@ -117,7 +129,7 @@ fn build_graphs(s: &ModelSpec, ctx: u64, dc: Option<&Drafter>) -> Vec<(u32, Grap
     let hs = [(spec::replay::GDNR_ELF.to_string(), String::new())];
     let mut graphs = vec![(1, super::build_decode_step_graph(s, ctx, 1, &hs))];
     for w in [8, 16] {
-        // (every verify width runs in the 16-row slots of the recurrent state)
+        // (every verify width runs in the 16 slots of the convolution's rows)
         let g = match dc {
             Some(d) if w > d.rows() => continue,
             Some(d) => d.step(s, ctx, w.into(), 16, &hs),
@@ -136,10 +148,13 @@ fn build_graphs(s: &ModelSpec, ctx: u64, dc: Option<&Drafter>) -> Vec<(u32, Grap
 }
 
 /// The model as its graphs are emitted and its weights are packed: with BF16 K/V, whatever the
-/// load keeps (`Layout::kv8`), and with routed experts as one node.
+/// load keeps (`Layout::kv8`), with routed experts as one node, and with the recurrent state per chunk.
 fn emitted(s: &ModelSpec) -> ModelSpec {
     let moe = s.is_moe();
-    ModelSpec { kv_dtype: crate::verified::KvDtype::KvBf16, moe_routed: moe, direct_experts: moe, ..s.clone() }
+    let recurs = s.n_full_attention_layers() < s.n_layers as usize;
+    // (two slots: a step with drafts may be taken back into the chunk before the one it ends in)
+    let chunk_slots = if recurs { 2 } else { 0 };
+    ModelSpec { kv_dtype: crate::verified::KvDtype::KvBf16, moe_routed: moe, direct_experts: moe, chunk_slots, ..s.clone() }
 }
 
 fn prompt_tile(s: &ModelSpec, ctx: u64, dc: Option<&Drafter>, rows: u64) -> GraphBuilder {
@@ -190,10 +205,11 @@ use crate::engine::direct_fp8::CastShape;
 
 mod engine;
 mod geometry;
+mod halves;
 mod runtime;
+pub(crate) use engine::serving_lanes;
 pub use engine::{load, seed_width, serving_bytes};
 pub(crate) use engine::qualify as qualify_target;
-pub(crate) use catalog::made::BLOCK_GDN_ENV;
 use engine::{Ask, Event, Load, Prepared, Request};
 mod readout;
 pub(crate) use engine::{

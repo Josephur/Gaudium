@@ -58,6 +58,17 @@ pub(crate) const STEER_KERNEL: TableKernel = TableKernel {
     validate: validate_steer,
 };
 
+/// Returns the [`g2cf_exec::tpc::KernelSpec`] for `steer_gaudi2.o` so Direct families using
+/// [`g2cf_exec::tpc::KernelSpec`] directly share the exact same pin, operands and validator.
+pub(crate) fn steer_kernel_spec() -> g2cf_exec::tpc::KernelSpec<'static> {
+    g2cf_exec::tpc::KernelSpec {
+        text_sha384: STEER_KERNEL.pin,
+        operands: STEER_KERNEL.operands,
+        scalar_words: STEER_KERNEL.scalars,
+        validate: STEER_KERNEL.validate,
+    }
+}
+
 const STEER_KERNELS: [TableKernel; 1] = [STEER_KERNEL];
 
 /// Index space `{R, S}` cut into at most `CORES` (24) boxes, covering every `(row, slot)` once.
@@ -500,8 +511,22 @@ pub(crate) fn effective_manual_dose_for(
 pub(crate) const NO_READOUT_REASON: &str =
     "steering readouts are not collected on Direct engines without NIC taps (steering is still applied)";
 
-/// Validates `source` against `model.hidden` and `model.n_layers` without requiring `kernels_dir`
-/// on disk, returning a `SteerPlan` for planning/sizing (`lanes = 1`, `max_rows = 1`).
+/// Number of residual units a steering patch may target on `model`:
+/// Inkling 2 targets applications of its looped trunk (`0..n_apps`), while all other families
+/// target decoder layers (`0..n_layers`).
+// TODO(rusty-bends-overhaul): returns `core::inkling2::schedule(model, ik).len()` for Inkling 2
+// and `model.n_layers as usize` for all other families.
+pub(crate) fn model_steer_units(model: &crate::model_spec::ModelSpec) -> usize {
+    if model.family == crate::model_spec::ModelFamily::Inkling2 {
+        if let Some(ik) = model.inkling2.as_ref() {
+            return crate::core::inkling2::schedule(model, ik).len();
+        }
+    }
+    model.n_layers as usize
+}
+
+/// Validates `source` against `model.hidden` and [`model_steer_units`] without requiring
+/// `kernels_dir` on disk, returning a `SteerPlan` for planning/sizing (`lanes = 1`, `max_rows = 1`).
 pub(crate) fn resolve_patch(
     source: Option<&SteerSource>,
     model: &crate::model_spec::ModelSpec,
@@ -510,9 +535,9 @@ pub(crate) fn resolve_patch(
         return Ok(None);
     };
     let flag = crate::nic::options::STEER_FLAG;
-    let hidden = model.hidden;
+    let hidden = crate::engine::insight::hidden_width(model);
     let padded_hidden = hidden.next_multiple_of(128);
-    let n_layers = model.n_layers as usize;
+    let n_layers = model_steer_units(model);
     let steering = steer::load(src)?;
     let p = &steering.patch;
     let layer = p.layers[p.trigger].layer as usize;
@@ -1304,13 +1329,13 @@ pub(crate) fn reference_bf16_row(x: &[u16], r: &[f32], dose: f32) -> Vec<u16> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::engine::qwen3::prefix_cache::PrefixCache;
     use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
     use crate::steer::{Direction, Layer, RuleSpec, SteerPatch};
 
-    fn dummy_plan(hidden: u64, padded: u64, layer: usize, lanes: u32, max_rows: u32) -> SteerPlan {
+    pub(crate) fn dummy_plan(hidden: u64, padded: u64, layer: usize, lanes: u32, max_rows: u32) -> SteerPlan {
         let mut dir = vec![0.0f32; hidden as usize];
         dir[0] = 1.0;
         let (weights, w_unit, quant_cos) = steer::quantise(&dir);

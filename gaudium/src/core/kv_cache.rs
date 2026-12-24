@@ -89,6 +89,57 @@ pub fn parse_kv_dtype(s: &str) -> Option<KvDtype> {
     }
 }
 
+/// Whether Direct Qwen3 keeps FP8 values beside BF16 keys with FP8 weights where `--kv-cache` is not
+/// given.
+const FP8_VALUES_UNASKED: bool = true;
+
+/// [`FP8_VALUES_UNASKED`] of a load, `embeds`: one that serves embeddings. Such a load keeps BF16
+/// values: its vectors stay closer to those of BF16 weights, and most texts are short.
+pub const fn fp8_values_unasked(embeds: bool) -> bool {
+    FP8_VALUES_UNASKED && !embeds
+}
+
+/// Parses a `--kv-cache` value of a load that may keep its values in another format than its keys: the
+/// format, and whether BF16 keys go with FP8 values (`bf16-fp8`) or with BF16 ones (`bf16`).
+pub fn parse_kv_cache(s: &str) -> Option<(KvDtype, Option<bool>)> {
+    if s.trim().eq_ignore_ascii_case("bf16-fp8") {
+        return Some((KvDtype::KvBf16, Some(true)));
+    }
+    let d = parse_kv_dtype(s)?;
+    Some((d, (d == KvDtype::KvBf16).then_some(false)))
+}
+
+/// Refuses `--kv-cache bf16-fp8` on an engine without that pair of formats.
+pub fn check_values(fp8_values: Option<bool>, engine: &str) -> Result<(), String> {
+    match fp8_values {
+        Some(true) => Err(format!("--kv-cache bf16-fp8 is for dense Qwen3 and Qwen3.8 models on the Direct engine, not for {engine}")),
+        _ => Ok(()),
+    }
+}
+
+/// The K/V format of a load as its worker is told it. `fp8_values`: what was asked of the values of a
+/// BF16 cache ([`parse_kv_cache`]).
+// TODO(rusty-bends-overhaul): `of_word(word(d, asked)) == (d, asked)` for every load a worker takes.
+pub(crate) fn word(d: KvDtype, fp8_values: Option<bool>) -> u8 {
+    match (d, fp8_values) {
+        (KvDtype::KvFp8, _) => 1,
+        (_, Some(false)) => 2,
+        (_, Some(true)) => 3,
+        _ => 0,
+    }
+}
+
+/// Reads [`word`].
+pub(crate) fn of_word(w: u64) -> Option<(KvDtype, Option<bool>)> {
+    match w {
+        0 => Some((KvDtype::KvBf16, None)),
+        1 => Some((KvDtype::KvFp8, None)),
+        2 => Some((KvDtype::KvBf16, Some(false))),
+        3 => Some((KvDtype::KvBf16, Some(true))),
+        _ => None,
+    }
+}
+
 /// The `--kv-cache` spelling of a dtype.
 pub fn kv_dtype_name(d: KvDtype) -> &'static str {
     if kv_is_fp8(d) {
@@ -465,6 +516,11 @@ impl KvCalibration {
 // One layer's table
 // ============================================================================
 
+/// Steps of a score in the softmax of the Direct engines: 512 to an octave.
+pub const SCORE_UNIT: f32 = 512.0 * std::f32::consts::LOG2_E;
+/// What reading two FP8 operands at exponent bias 3 multiplies the product of their codes with.
+pub const ROWS_GAIN: f32 = 256.0;
+
 /// The f32 exponent field of a positive finite maximum (0 for zero, which the cap then bounds).
 fn field_of(x: f32) -> Result<u64, String> {
     if !x.is_finite() || x < 0.0 {
@@ -570,10 +626,14 @@ impl Kv8Layer {
         Ok(l)
     }
 
-    /// Calibration-free Q/K scale table for `k8v4`: only q, K, and score scale are used (V uses
-    /// dynamic per-64-group BF16 scales and P stays BF16).
+    /// Calibration-free Q/K scale table: only q, K, and score scale are used (the V of `k8v4` has
+    /// dynamic per-64-group BF16 scales and its P stays BF16, and the Direct engine stores V / 2).
+    // TODO(rusty-bends-overhaul): one multiplier serves every head of a layer, so any number of
+    // heads of a width with a kernel takes the table.
     pub fn new_qk_only(max_qn: f32, max_kn: f32, n_kv_heads: u64, head_dim: u64) -> Result<Self, String> {
-        check_fp8_shape(head_dim, n_kv_heads)?;
+        if n_kv_heads == 0 || !matches!(head_dim, 128 | 256) {
+            return Err(format!("FP8 keys have kernels for heads of 128 or 256 channels, not {n_kv_heads} of {head_dim}"));
+        }
         let root = (head_dim as f32).sqrt();
         let eq = kv8_fit(field_of(max_qn)?, FP8_TOP, MARGIN_BOUND, CAP_FIELD);
         let ek = kv8_fit(field_of(max_kn * root)?, FP8_TOP, MARGIN_BOUND, CAP_FIELD);
@@ -590,6 +650,25 @@ impl Kv8Layer {
             if !x.is_normal() {
                 return Err(format!("an FP8 Q/K scale of {x} is not a normal f32"));
             }
+        }
+        Ok(l)
+    }
+
+    /// The multipliers of the Direct engine's FP8 keys and queries, by the largest norm weights of a
+    /// layer. The matrix engines read both at exponent bias 3, not the 7 they are written with, so
+    /// the product of two codes counts [`ROWS_GAIN`] times itself. The scores come in the unit of
+    /// the softmax ([`SCORE_UNIT`]), which fixes the product of the two multipliers. That of the
+    /// keys is the power of two that leaves both about the same room below the largest code.
+    // TODO(rusty-bends-overhaul): no key and no query of the layer saturates.
+    pub fn new_rows(max_qn: f32, max_kn: f32, head_dim: u64) -> Result<Self, String> {
+        // |q| <= root max_qn and |K| <= root max_kn, and a score is q K / root
+        let root = (head_dim as f32).sqrt();
+        let (q, k) = (max_qn * SCORE_UNIT / ROWS_GAIN, max_kn * root);
+        let mk = 2f32.powi((q / k).sqrt().log2().round() as i32);
+        let l = Self { q: 1.0 / root, k: mk, v: 1.0, p: 1.0, score: 1.0 / (mk * ROWS_GAIN), stats: 1.0 };
+        let largest = crate::fp8::FP8_MAX;
+        if !(l.k.is_normal() && l.score.is_normal() && q / mk <= largest && k * mk <= largest) {
+            return Err(format!("FP8 has no scales for queries up to {max_qn} and keys up to {max_kn} times {root}"));
         }
         Ok(l)
     }
@@ -613,6 +692,30 @@ impl Kv8Layer {
 mod tests {
     use super::*;
 
+    /// Neither operand of a score saturates at the largest norm weights of two checkpoints, or of
+    /// one, and both keep the rest of the format's range; the scores come in the softmax's unit.
+    #[test]
+    fn the_scales_of_rows_leave_every_query_and_key_room() {
+        let largest = crate::fp8::FP8_MAX;
+        for (dh, qn, kn) in [(128, 3.44, 34.0), (128, 2.34, 2.77), (128, 4.53, 15.88), (256, 1.48, 1.75), (256, 2.4, 3.22), (128, 1.0, 1.0), (256, 40.0, 0.5)] {
+            let l = Kv8Layer::new_rows(qn, kn, dh).unwrap();
+            let root = (dh as f32).sqrt();
+            let query = l.q * l.score * SCORE_UNIT;
+            let [q, k] = [qn * root * query, kn * root * l.k];
+            assert!(q <= largest && k <= largest && (0.4..2.5).contains(&(q / k)), "{dh} {qn} {kn}: {q} and {k}");
+            assert!(q.min(k) > 4.0, "{q} and {k} lie far below the largest code");
+            assert!((query * l.k * ROWS_GAIN * root / SCORE_UNIT - 1.0).abs() < 1e-5);
+            assert_eq!(l.k.log2().fract(), 0.0);
+            let t: Vec<f32> = l.table_bytes().chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+            assert_eq!([t[0], t[4], t[16]], [l.q, l.k, l.score]);
+        }
+        for (qn, kn) in [(0.0, 1.0), (1.0, 0.0), (f32::NAN, 1.0), (1.0, f32::INFINITY), (300.0, 300.0)] {
+            assert!(Kv8Layer::new_rows(qn, kn, 128).is_err(), "{qn} {kn}");
+        }
+        // positions that lengthen queries and keys take part in both
+        assert!(Kv8Layer::new_rows(1.2 * 3.44, 1.2 * 34.0, 128).is_ok());
+    }
+
     #[test]
     fn dtype_spellings_round_trip() {
         for d in [KvDtype::KvBf16, KvDtype::KvFp8, KvDtype::KvK8v4] {
@@ -621,6 +724,18 @@ mod tests {
         assert_eq!(parse_kv_dtype("FP8"), Some(KvDtype::KvFp8));
         assert_eq!(parse_kv_dtype("K8V4"), Some(KvDtype::KvK8v4));
         assert_eq!(parse_kv_dtype("fp8e5"), None);
+        assert_eq!(parse_kv_dtype("bf16-fp8"), None);
+        for (s, want) in [
+            ("bf16", (KvDtype::KvBf16, Some(false))),
+            ("BF16-FP8", (KvDtype::KvBf16, Some(true))),
+            ("fp8", (KvDtype::KvFp8, None)),
+        ] {
+            assert_eq!(parse_kv_cache(s), Some(want));
+            assert_eq!(of_word(word(want.0, want.1).into()), Some(want));
+        }
+        assert_eq!(of_word(word(KvDtype::KvBf16, None).into()), Some((KvDtype::KvBf16, None)));
+        assert_eq!((parse_kv_cache("k8v4"), parse_kv_cache("fp8e5")), (Some((KvDtype::KvK8v4, None)), None));
+        assert!(check_values(Some(true), "x").is_err() && check_values(Some(false), "x").is_ok() && check_values(None, "x").is_ok());
         assert_eq!(elem_bytes(KvDtype::KvBf16), 2);
         assert_eq!(elem_bytes(KvDtype::KvFp8), 1);
         assert_eq!(elem_bytes(KvDtype::KvK8v4), 1);

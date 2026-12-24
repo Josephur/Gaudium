@@ -56,7 +56,7 @@ impl Resident<'_, '_> {
             let mut pass = || -> Result<()> {
                 while lane.pos < end {
                     let (input, n) = tile(&widths, &prompt[lane.pos..end])?;
-                    let reply = s.step_with(&mut lane, &input, None, Some(n), None)?;
+                    let reply = s.step_with(&mut lane, &input, Some(n), None)?;
                     measure(cal, s, sites.get(&input.len()).ok_or("a calibration tile without sites")?, n, &reply.running)?;
                     s.soil();
                     lane.advance(&input, n)?;

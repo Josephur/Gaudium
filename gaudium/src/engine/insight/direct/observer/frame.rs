@@ -1,7 +1,11 @@
 //! One clock domain for host intervals. Doorbell is a subset of submit to
 //! drain. The per-ARC descriptor counts are independent of elapsed time.
-use super::{fw, Kind, Model};
-use crate::observatory::SCHEMA;
+use super::{
+    fw,
+    gather::{decode_routes_strided, CellGrid, CELL_ENCODING},
+    Kind, Model,
+};
+use crate::{base64, observatory::SCHEMA};
 use g2cf_exec::runtime::dag::RunReport;
 use std::{fmt::Write, time::Duration};
 
@@ -76,9 +80,13 @@ pub(super) struct Sample {
     pub status: &'static str,
     pub ticks: u32,
     pub elapsed: Duration,
-    pub words: Vec<u32>,
-    /// Rows of the step the reader sampled (its leading rows).
-    pub rows: u32,
+    /// Decoded routed expert IDs (`layers * top_k`), present for `ok` routed steps.
+    pub routes: Option<Vec<u16>>,
+    /// Decoded BF16 activation peaks (`(sampled_rows, layers * sampled_rows)`), present for `ok`
+    /// dense steps and optionally on routed steps that also sample layer outputs.
+    pub peaks: Option<(u32, Vec<u16>)>,
+    /// Optional 256-cell channel-group peak grid for one committed dense row.
+    pub cells: Option<CellGrid>,
 }
 
 impl Sample {
@@ -87,33 +95,92 @@ impl Sample {
             status,
             ticks: 0,
             elapsed: Duration::ZERO,
-            words: vec![],
-            rows: 0,
+            routes: None,
+            peaks: None,
+            cells: None,
         }
     }
 
-    /// A route is a single row with distinct experts. No result is usable
-    /// if the two projections disagreed or if the device published nulls.
+    /// Checks a NIC-core readback. A routed NIC readback carries 8 distinct expert IDs per layer;
+    /// a dense readback (including routed models whose NIC core reads `bf16_peaks`) carries
+    /// `layers * rows` unsigned BF16 magnitudes.
     pub fn checked(model: &Model, rows: u32, words: Vec<u32>, invalid: u32) -> Self {
         let count = model.words(rows);
         if invalid != 0 || words.len() != count || rows == 0 {
             return Self::empty("invalid");
         }
-        if model.kind == Kind::Routed
-            && words.chunks_exact(2).any(|layer| {
-                let ids = layer
-                    .iter()
-                    .flat_map(|v| v.to_le_bytes())
-                    .collect::<Vec<_>>();
-                ids.iter().enumerate().any(|(i, id)| ids[..i].contains(id))
-            })
-        {
+        if model.reads_nic_routes() {
+            let mut routes = Vec::with_capacity(model.layers * model.top_k);
+            for layer in words.chunks_exact(2) {
+                let ids: [u8; 8] = [
+                    layer[0] as u8,
+                    (layer[0] >> 8) as u8,
+                    (layer[0] >> 16) as u8,
+                    (layer[0] >> 24) as u8,
+                    layer[1] as u8,
+                    (layer[1] >> 8) as u8,
+                    (layer[1] >> 16) as u8,
+                    (layer[1] >> 24) as u8,
+                ];
+                if ids.iter().enumerate().any(|(i, id)| usize::from(*id) >= model.experts || ids[..i].contains(id)) {
+                    return Self::empty("invalid");
+                }
+                routes.extend(ids.into_iter().map(u16::from));
+            }
+            return Self {
+                routes: Some(routes),
+                ..Self::empty("ok")
+            };
+        }
+        let peaks: Vec<u16> = words
+            .iter()
+            .flat_map(|x| [*x as u16, (*x >> 16) as u16])
+            .take(model.layers * rows as usize)
+            .collect();
+        if peaks.iter().any(|&v| v >= 0x8000) {
             return Self::empty("invalid");
         }
         Self {
-            words,
-            rows,
+            peaks: Some((rows, peaks)),
             ..Self::empty("ok")
+        }
+    }
+
+    /// Combines gathered `L{l}_rid` bytes with an optional NIC `bf16_peaks` sample on a routed
+    /// model whose NIC core reads peaks (`model.has_peaks`).
+    pub fn from_gathered_routes(
+        model: &Model,
+        peaks_sample: Sample,
+        raw_routes: Option<&[u8]>,
+        layer_stride: usize,
+        missing_status: &'static str,
+    ) -> Self {
+        let Some(raw) = raw_routes else {
+            return Self {
+                ticks: peaks_sample.ticks,
+                elapsed: peaks_sample.elapsed,
+                ..Self::empty(missing_status)
+            };
+        };
+        let Some(routes) = decode_routes_strided(raw, model.layers, model.top_k, model.experts, layer_stride) else {
+            return Self {
+                ticks: peaks_sample.ticks,
+                elapsed: peaks_sample.elapsed,
+                ..Self::empty("invalid")
+            };
+        };
+        let peaks = if peaks_sample.status == "ok" {
+            peaks_sample.peaks
+        } else {
+            None
+        };
+        Self {
+            status: "ok",
+            ticks: peaks_sample.ticks,
+            elapsed: peaks_sample.elapsed,
+            routes: Some(routes),
+            peaks,
+            cells: None,
         }
     }
 }
@@ -158,6 +225,9 @@ impl Step {
         if let Some([lane, lanes]) = self.lane {
             write!(out, ",\"lane\":{lane},\"lanes\":{lanes}").unwrap();
         }
+        if model.kind == Kind::Routed {
+            write!(out, ",\"experts\":{}", model.experts).unwrap();
+        }
         // DSpine's next draft belongs to the step that consumes it.
         // Sum before rounding so short host operations retain their weight.
         if self.step != 0 {
@@ -170,32 +240,27 @@ impl Step {
             )
             .unwrap();
         }
-        if !sample.words.is_empty() {
-            match model.kind {
-                Kind::Routed => matrix(
-                    &mut out,
-                    "routes",
-                    sample.words.iter().flat_map(|x| x.to_le_bytes()),
-                    8,
-                ),
-                Kind::Dense => {
-                    write!(out, ",\"channels\":{}", fw::OBS_CHANNELS).unwrap();
-                    // A reader bound to fewer rows than the program ran
-                    // samples the step's leading rows only, and says so.
-                    if sample.rows != self.rows {
-                        write!(out, ",\"sampled_rows\":{}", sample.rows).unwrap();
-                    }
-                    matrix(
-                        &mut out,
-                        "bf16_peaks",
-                        sample
-                            .words
-                            .iter()
-                            .flat_map(|x| [*x as u16, (*x >> 16) as u16])
-                            .take(model.layers * sample.rows as usize),
-                        sample.rows as usize,
-                    );
+        if sample.status == "ok" {
+            if let Some(routes) = &sample.routes {
+                matrix(&mut out, "routes", routes.iter(), model.top_k);
+            }
+            if let Some((sampled_rows, peaks)) = &sample.peaks {
+                write!(out, ",\"channels\":{}", fw::OBS_CHANNELS).unwrap();
+                // A reader bound to fewer rows than the program ran
+                // samples the step's leading rows only, and says so.
+                if *sampled_rows != self.rows {
+                    write!(out, ",\"sampled_rows\":{sampled_rows}").unwrap();
                 }
+                matrix(&mut out, "bf16_peaks", peaks.iter(), *sampled_rows as usize);
+            }
+            if let Some(cells) = &sample.cells {
+                let b64 = base64::encode(&cells.data);
+                write!(
+                    out,
+                    r#","cells":{{"count":{},"hidden":{},"row":{},"encoding":"{CELL_ENCODING}","data":"{b64}"}}"#,
+                    cells.count, cells.hidden, cells.row
+                )
+                .unwrap();
             }
         }
         out.push('}');
@@ -241,10 +306,55 @@ mod tests {
         let f = parse_json(&test_step(1).json(model, s)).unwrap();
         assert_eq!(f.get("model").unwrap().as_str(), Some("Qwen4-35B-A3B"));
         assert_eq!(f.get("kind").unwrap().as_str(), Some("routed"));
+        assert_eq!(f.get("experts").unwrap().as_u64(), Some(256));
         assert_eq!(f.get("layers").unwrap().as_u64(), Some(40));
         let layers = f.get("routes").unwrap().as_array().unwrap();
         assert_eq!(layers.len(), 40);
         assert_eq!(layers[39].dump(), "[0,1,255,3,4,5,6,7]");
+    }
+
+    #[test]
+    fn routed_frame_can_carry_both_gathered_routes_and_bf16_peaks() {
+        let model = &Model::routed_with_peaks("Qwen3.6-35B-A3B", "FP8", 40, 256, 8, 4096);
+        let peaks = Sample::checked(model, 1, vec![0x3f80_4000; model.words(1)], 0);
+        assert_eq!(peaks.status, "ok");
+        let raw_routes: Vec<u8> = (0..40u32)
+            .flat_map(|l| (0..8u32).map(move |k| ((l + k) % 256).to_le_bytes()))
+            .flatten()
+            .collect();
+        let combined = Sample::from_gathered_routes(model, peaks, Some(&raw_routes), 32, "busy");
+        assert_eq!(combined.status, "ok");
+        let frame = test_step(8).json(model, combined);
+        assert!(frame.len() < 48 * 1024);
+        let f = parse_json(&frame).unwrap();
+        assert_eq!(f.get("kind").unwrap().as_str(), Some("routed"));
+        assert_eq!(f.get("experts").unwrap().as_u64(), Some(256));
+        assert_eq!(f.get("routes").unwrap().as_array().unwrap().len(), 40);
+        assert_eq!(f.get("bf16_peaks").unwrap().as_array().unwrap().len(), 40);
+        assert_eq!(f.get("sampled_rows").unwrap().as_u64(), Some(1));
+        assert_eq!(f.get("channels").unwrap().as_u64(), Some(16));
+    }
+
+    #[test]
+    fn dense_frame_with_256_cells_across_64_layers_fits_worker_limit() {
+        let model = &Model::dense("Qwen3.8-27B", "FP8", 64, u64::from(fw::OBS_STRIDE));
+        let mut s = Sample::checked(model, 16, vec![0x3f80_4000; model.words(16)], 0);
+        s.cells = Some(CellGrid {
+            count: 256,
+            hidden: 5120,
+            row: 0,
+            data: vec![120u8; 64 * 256],
+        });
+        let frame = test_step(16).json(model, s);
+        assert!(frame.len() < 48 * 1024, "frame size {} exceeds 48 KiB", frame.len());
+        let f = parse_json(&frame).unwrap();
+        let cells = f.get("cells").unwrap();
+        assert_eq!(cells.get("count").unwrap().as_u64(), Some(256));
+        assert_eq!(cells.get("hidden").unwrap().as_u64(), Some(5120));
+        assert_eq!(cells.get("row").unwrap().as_u64(), Some(0));
+        assert_eq!(cells.get("encoding").unwrap().as_str(), Some(CELL_ENCODING));
+        let decoded = base64::decode(cells.get("data").unwrap().as_str().unwrap()).unwrap();
+        assert_eq!(decoded.len(), 64 * 256);
     }
 
     #[test]

@@ -162,6 +162,7 @@ def run_code(text, name, check):
 
 
 def read_json(text):
+    text = re.sub(r"(?:<\|[^|<>]*\|>\s*)+$", "", text)   # the end-of-turn token of the reply
     m = re.search(r"```(?:json)?\s*\n(.*?)```", text, re.S)
     try:
         return json.loads(m.group(1) if m else text)

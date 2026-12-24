@@ -30,6 +30,8 @@
 //    kv head is one index point, so no other TPC touches its rows. Loads of fix sources precede every store of this instance to the
 //    same rows (no load-after-store, hardware-learnings section 5). Single writer of the cache inside the recipe.
 //  (integration: one build for both tree users: DFlash2 passes F = 1 (fix {2}), the MTP tree up to 4 path moves (fix {8}).)
+//  -DROPE_AT build (Qwen4 on the Direct engine): in7 cursor int32 {2}. Row t sits at KV slot cursor[0] + coff + t and takes table
+//    row slot + cursor[1]: 0 for text, the shift of the text behind a picture, or the way to rows of a picture behind the table.
 //  -DATT_DH=128 builds (plain Qwen3, GUID gaudium_attn128_prep / gaudium_attn128_prep_pack): a head is ONE 128-channel row (one bfloat128 load = {v1 even, v2 odd}
 //  channels), q_proj carries q only (no output gate), RoPE covers all 128 channels (NeoX pairs (i, i+64): lanes (j, j+32) of the same vector,
 //  dual groups 0<->2 and 1<->3, as gaudium_df_ctx's ROPE128), q is scaled by 1/sqrt(128) in f32 before the bf16 store. Tables: rope_c / rope_s
@@ -133,6 +135,12 @@ void main(tensor qg, tensor k, tensor v, tensor qn_w, tensor kn_w, tensor rope_c
     const int cur = s_i32_ld_g(gen_addr(zc, cursor)) + coff;
 #else
     (void)zc;
+#endif
+#ifdef ROPE_AT
+#if defined(PACKED) || defined(TREE) || defined(ROWSPACE) || ATT_DH == 128
+#error "the shift of the table rows is wired into the plain 256-channel rows"
+#endif
+    zc[0] = 1; const int rope_at = s_i32_ld_g(gen_addr(zc, cursor)); zc[0] = 0;
 #endif
 #ifdef FRESH
     // window copy: every row of the previous pass's window that this pass does not rewrite, spread over the 28 index points.
@@ -430,6 +438,8 @@ void main(tensor qg, tensor k, tensor v, tensor qn_w, tensor kn_w, tensor rope_c
             int5 dpc = {t, 0, 0, 0, 0};
             const int pos = cur + s_i32_ld_g(gen_addr(dpc, depth));   // RoPE position; the KV slot stays cur + t
             const int kslot = cur + t;
+#elif defined(ROPE_AT)
+            const int kslot = cur + t, pos = kslot + rope_at;
 #else
             const int pos = cur + t, kslot = pos;
 #endif

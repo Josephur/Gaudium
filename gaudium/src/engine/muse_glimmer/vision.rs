@@ -696,6 +696,8 @@ pub(super) mod card {
             mlp: V_INTER as u32,
             whole: (0..V_LAYERS).map(whole_frame).collect(),
             eps: EPS,
+            last_norm: true,
+            lead: 0,
             gelu_tanh: false,
             clips: false,
             slots: Tower::slots_for(max_patches, (MERGE * MERGE) as u32),

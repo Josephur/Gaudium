@@ -53,6 +53,16 @@ impl ImageLimits {
         }
         Ok(())
     }
+
+    /// Puts the images of the next requests, each with its own, into `pending`, in place of what waited.
+    // TODO(rusty-bends-overhaul): only images inside the load's limits ever wait, and a refused
+    // request leaves none.
+    pub(super) fn bring(&self, vs: Option<&VisionSpec>, requests: Vec<Vec<PreparedImage>>, pending: &mut Vec<Vec<PreparedImage>>) -> Result<(), String> {
+        pending.clear();
+        requests.iter().try_for_each(|own| self.validate(vs, own))?;
+        *pending = requests;
+        Ok(())
+    }
 }
 
 impl Link {
@@ -209,6 +219,16 @@ pub(super) mod tests {
         let _ = sender.join();
         assert!(limits.validate(Some(&vs), &[image(&vs, (2, 3), 1), image(&vs, (1, 3), 1)]).is_err(), "9 tokens of 8");
         assert!(limits.validate(None, &sent).is_err());
+        // The texts of one batch: each has the whole limit, and one too many leaves none waiting.
+        let mut waiting = vec![];
+        limits.bring(Some(&vs), vec![sent.clone(), vec![], sent.clone()], &mut waiting).unwrap();
+        assert_eq!(waiting.iter().map(Vec::len).collect::<Vec<_>>(), [2, 0, 2]);
+        limits.bring(None, vec![vec![], vec![]], &mut waiting).unwrap();
+        assert!(limits.bring(None, vec![vec![], sent.clone()], &mut waiting).is_err());
+        assert!(waiting.is_empty());
+        limits.bring(Some(&vs), vec![sent.clone()], &mut waiting).unwrap();
+        assert!(limits.bring(Some(&vs), vec![sent, vec![image(&vs, (1, 7), 1)]], &mut waiting).is_err());
+        assert!(waiting.is_empty());
     }
 
     #[test]

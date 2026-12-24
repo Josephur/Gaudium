@@ -268,14 +268,17 @@ What the scores are on this architecture, and what the radar reads:
 - **A layer's query block is kept only for a load that asks.** Glimmer's layers share one query scratch.
   A load with the radar on gives the radar's layer a block of its own (and its own attention programs
   over it); every other layer and every load without the flag is unchanged.
+- **Qwen3, Qwen3.6 and Qwen3.8 keep every head of a position in one key row.** Each query head there fills
+  only the channels of its own key head, so the radar's sum over the heads is one row. The steps of a load with
+  the radar on write that row for its layer with one short launch; the attention is unchanged. FP8 rows are the
+  mean over the query heads, so that they stay in range; the heat compares chunks and does not depend on it.
 - **A prompt's keys are summarised beside its prefill** where the engine reports finished tiles (Glimmer:
   after each 512-row tile, and every model below with several lanes), otherwise at the first decode step.
-- **Lanes.** Gemma 4, Muse Glimmer 1.5, Qwen3.8, Qwen3-8B and Qwen4 run the radar for every lane of `--parallel` too.
+- **Lanes.** Gemma 4, Inkling 2, Muse Glimmer 1.5, Qwen3.8, Qwen3-8B and Qwen4 run the radar for every lane of `--parallel` too.
   The lanes share the core: each keeps summaries of its own keys and has its share of the core's chunk table. A step copies the
   rows the core reads and goes on, so no lane waits for the core. A readout that comes so late that its copy was
   written over is dropped, and the next one takes its place. The core compares a step before it sums up the
-  chunk that step has filled, so with several lanes such a chunk shows one step later than with one. Inkling 2
-  takes no readouts yet: it loads with the radar off and `/props` says why.
+  chunk that step has filled, so with several lanes such a chunk shows one step later than with one.
 
 **Measured on the card** (greedy, one lane, 4,096-token context, 160 new tokens of one prompt of 635 to
 743 tokens, medians of repeated requests; decode tok/s, with the time of one target step in brackets):

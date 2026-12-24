@@ -1,10 +1,9 @@
 //! Lower the actual target/verify graph. A step swaps recurrent banks
 //! only after its last synchronous drain.
 mod bill;
-pub(super) mod chunk;
-mod experts;
+pub(super) mod experts;
 #[cfg(test)]
-mod host;
+pub(super) mod host;
 #[cfg(test)]
 pub(super) use experts::ROUTE_ARENA;
 #[cfg(test)]
@@ -26,7 +25,7 @@ use super::{
     Result,
 };
 use super::{geometry::Geometry, CastShape, DRAFT_PREFIX};
-use crate::engine::direct_fp8;
+use crate::engine::{direct_fp8, direct_gdn, direct_pages::joint};
 use crate::synapse::{
     ffi::SynDataType as Ty,
     graph::{GraphBuilder, NodeId, NodeIoView, TensorId, TensorView},
@@ -125,7 +124,7 @@ impl Library {
         Ok(Ready { texts, casts })
     }
 }
-enum Call {
+pub(super) enum Call {
     Project(Operation),
     Cast(u32, IndexSpace, [Tensor; 3]),
     Kernel(Slot, Vec<Tensor>),
@@ -138,10 +137,10 @@ enum Call {
     Waiting(u32),
 }
 /// Binds the calls of a program: on a session with its staged kernels, or in a host check.
-trait Bind: Infer {
+pub(super) trait Bind: Infer {
     fn work(&self, call: &Call) -> Result<Operation>;
 }
-struct Card<'a, 'b>(&'a DagBinder<'b>, &'a Ready<'b>);
+pub(super) struct Card<'a, 'b>(pub(super) &'a DagBinder<'b>, pub(super) &'a Ready<'b>);
 impl Ready<'_> {
     /// The cast of `lanes`-wide vectors, one of those the library had when it was staged.
     pub(super) fn cast(&self, b: &DagBinder<'_>, lanes: u32, space: IndexSpace, io: &[Tensor; 3]) -> Result<Operation> {
@@ -178,7 +177,7 @@ impl Call {
     /// Descriptors with their own addresses.
     fn tiles(&self) -> u32 {
         match self {
-            Self::Project(Operation::DenseF32(_)) => 1,
+            Self::Project(Operation::DenseF32(m)) => m.tile_count(),
             Self::Project(Operation::Gemm(g)) => g.tile_count(),
             Self::Project(Operation::Fp32(g)) => g.tile_count(),
             _ => 0,
@@ -295,19 +294,19 @@ fn halves(v: &Views<'_>) -> bool {
     v.t == 512 && (v.packed || row_split() && paged)
 }
 
-/// The `h`-th 256-row half of every `[width, t]` operand. Other operands
+/// The `h`-th 256-row half of every operand whose last dimension is the tile's rows. Other operands
 /// (per-column tables and scalars) are shared by both halves.
 fn half_args<'b>(args: &[Arg<'b>], t: u32, h: u64) -> Result<Vec<Arg<'b>>> {
     args.iter()
         .map(|a| {
-            if a.dims.len() == 2 && a.dims[1] == t {
+            if a.dims.len() >= 2 && a.dims.last() == Some(&t) {
                 let bytes = a.span.bytes() / 2;
                 if a.span.bytes() % 2 != 0 || bytes % 128 != 0 {
                     return Err(format!("unaligned row half of {}", a.name).into());
                 }
                 Ok(Arg {
                     elem: a.elem,
-                    dims: vec![a.dims[0], t / 2],
+                    dims: [&a.dims[..a.dims.len() - 1], &[t / 2]].concat(),
                     span: a.span.subspan(h * bytes, bytes)?,
                     name: a.name,
                 })
@@ -330,6 +329,10 @@ struct Lower<'a> {
     v: Views<'a>,
     split: z_split::Bindings,
     calls: Vec<Call>,
+    /// Dependencies of the calls that neither the graph nor the SDK states, and the places in SRAM
+    /// for the scores and probabilities of a whole step's attention, which wait for them.
+    edges: Vec<(usize, usize)>,
+    slots: Option<joint::Slots>,
     /// The expert passes of the program, whose calls wait for their section's route words.
     experts: Vec<experts::Waiting>,
 }
@@ -341,12 +344,47 @@ impl Lower<'_> {
     fn halves(&self) -> bool {
         halves(&self.v)
     }
-    /// A halved tile whose recurrence lowers natively in eight chunks. Its
-    /// QKVZ projection, scale and convolution prep also run as two 256-row
-    /// halves, so the TPC prepares rows 0..256 under the MME product of
-    /// rows 256..512.
+    /// A halved tile whose recurrent layers project their queries, keys, values and gate as two
+    /// 256-row halves, so the vector cores scale rows 0..256 under the product of rows 256..512.
     fn front_halves(&self) -> bool {
-        self.halves() && self.v.native.is_some() && self.split.ids.is_empty()
+        self.halves() && self.v.layout.geom.halved_front()
+    }
+    /// Whether `n` starts the next program of a wide tile that routes experts. The matrix engines
+    /// take the recurrence of such a tile as batched products, which the SDK keeps out of a program
+    /// with experts. A recurrent layer stays whole from its projection on (`order::schedule_gates`).
+    // TODO(rusty-bends-overhaul): no program holds both batched products and routed experts.
+    fn other_pipeline(&self, n: &NodeIoView<'_>) -> bool {
+        if u64::from(self.v.t) < direct_gdn::WIDE || self.v.layout.geom.experts == 0 {
+            return false;
+        }
+        match n.guid {
+            crate::engine::direct_experts::NODE => self.calls.iter().any(|c| matches!(c, Call::Project(Operation::DenseF32(_)))),
+            _ => n.name.ends_with("_qkvz_gemm") && self.calls.iter().any(|c| matches!(c, Call::Waiting(_))),
+        }
+    }
+    /// The recurrence of a tile of whole chunks: a node of the graph, many calls of a program.
+    fn chunks(&mut self, n: &NodeIoView<'_>) -> Result<()> {
+        let (inputs, outputs) = (&n.inputs, &n.outputs);
+        // (a tile that may be padded: the count of its rows, and where those of the last chunk go)
+        let padded = u64::from(self.v.t) < direct_gdn::FULL;
+        let (extra, more) = if padded { (1, 2) } else { (0, 0) };
+        let floats = inputs.iter().take(7).chain(outputs).all(|v| element(self.g, v).ok() == Some(Element::F32));
+        if (inputs.len(), outputs.len()) != (7 + extra, 3 + more) || !floats {
+            return Err(format!("unexpected operands of {}", n.name).into());
+        }
+        let [keys, values] = self.v.layout.geom.recurrence.map(|n| n as u32);
+        let tile = direct_gdn::Tile::new(keys, values / keys.max(1), self.v.t)?.apart();
+        let [kq, of_key, k, v, eg, beta, from] = <[Span; 7]>::try_from(inputs[..7].iter().map(|x| self.v.tensor(x)).collect::<Result<Vec<_>>>()?).map_err(|_| "recurrence arity")?;
+        let [to, o, work] = <[Span; 3]>::try_from(outputs[..3].iter().map(|x| self.v.tensor(x)).collect::<Result<Vec<_>>>()?).map_err(|_| "recurrence arity")?;
+        let end = if padded { Some(direct_gdn::End { slot: self.v.tensor(&inputs[7])?, keys: self.v.tensor(&outputs[3])?, rows: self.v.tensor(&outputs[4])? }) } else { None };
+        let layer = direct_gdn::Layer { kq, of_key, k, v, eg, beta, from, to, o, end };
+        for step in tile.lower(&layer, work)? {
+            self.calls.push(match step {
+                direct_gdn::Step::Product(op) => Call::Project(op),
+                direct_gdn::Step::Kernel(p, args, scalars) => Call::Expert(self.lib.texts.load_pinned(p, None, self.dir)?, args, scalars),
+            });
+        }
+        Ok(())
     }
     /// Emit the products of one 256-row half of a 512-row FP8 projection.
     fn half_gemm(&mut self, d: Dense, a: Span, b: Span, raw: Span, h: u64) -> Result<()> {
@@ -588,67 +626,9 @@ impl Lower<'_> {
                 name: v.name,
             });
         }
-        // TODO(rusty-bends-overhaul): the query stays a single page. Only
-        // the two target stores address the complete absolute KV extent.
-        let mut id = n.guid;
         let packed = self.v.packed;
-        if packed && matches!(n.guid, "gaudium_attn_prep" | "gaudium_attn128_prep") {
-            return self.packed_prep(n.guid, args);
-        }
-        if self.v.layout.long() && matches!(n.guid, "gaudium_attn_prep" | "gaudium_attn128_prep") {
-            let heads = self.v.layout.geom.heads();
-            let kv8 = self.v.layout.kv8();
-            let row = self.v.layout.kv_row();
-            let [.., q, k, v] = args.as_mut_slice() else {
-                return Err("missing target KV".into());
-            };
-            for a in [k, v] {
-                if !a.dims.iter().copied().map(u64::from).eq([heads.width, 4096, heads.kv])
-                    || !a.name.starts_with('L')
-                    || !super::layout::kv(a.name)
-                {
-                    return Err("invalid paged attention output".into());
-                }
-                // (pages x K/V heads of the served context's whole groups)
-                let rows = self.v.layout.kv_rows();
-                a.dims[2] = u32::try_from(rows / 4096 * heads.kv)?;
-                a.span = self.v.part(a.name, rows * row)?;
-                if kv8 {
-                    a.elem = Operand::Output(Element::Fp8_143);
-                }
-            }
-            // Paired 512-row tiles with attention glue: the prep stores the
-            // scaled queries straight into the attention workspace.
-            let half = self.v.layout.half_attention();
-            if self.v.pair && self.v.t == 512 && half && pages::tall_glue() && (kv8 || pages::fused_query()) {
-                let query = pages::query(self.v.layout, self.v.slab)?;
-                if q.dims != [256, 6 * 512, 4] || q.span.bytes() != query.bytes() || !q.name.ends_with("_qb") {
-                    return Err("invalid paired attention query".into());
-                }
-                q.span = query;
-                id = "gaudium_attn_prepq";
-            }
-            // TODO(rusty-bends-overhaul): with FP8 K/V every prep of a layer reads that layer's
-            // own scale table, so all its keys and queries share one pair of multipliers.
-            // FP8 K/V: the scaled queries are FP8 for the decode widths, whose products read the
-            // cache itself, and BF16 for the prompt widths, whose products read widened keys.
-            if kv8 {
-                if self.v.t < 64 {
-                    q.elem = Operand::Output(Element::Fp8_143);
-                    q.span = q.span.subspan(0, q.span.bytes() / 2)?;
-                    id = "gaudium_attn_prepk8q";
-                } else {
-                    id = "gaudium_attn_prepk8";
-                }
-                let layer = super::layout::layer(n.name).ok_or("target attention prep without a layer")?;
-                let table = self.v.part(&format!("L{layer}_{}", crate::engine::qwen3::kv8::KV8_SUFFIX), super::layout::KV8_TABLE)?;
-                args.insert(8, Arg {
-                    elem: Operand::Input(Element::F32),
-                    dims: vec![32],
-                    span: table,
-                    name: "K/V scales",
-                });
-            }
+        if matches!(n.guid, "gaudium_attn_prep" | "gaudium_attn128_prep") && super::layout::layer(n.name).is_some() {
+            return if packed { self.packed_prep(n.guid, args) } else { self.front(n.name, args) };
         }
         self.split.view(n, &mut args, self.v.t)?;
         // The target input norm consumes the pre-rounded coefficient (an offset weight) or the
@@ -695,18 +675,6 @@ impl Lower<'_> {
                 return self.kernel("gaudium_attn_softmax_pack", params, &args);
             }
         }
-        if let Some(slab) = self.v.native {
-            if matches!(
-                n.guid,
-                "gaudium_gdn_prep"
-                    | "gaudium_gdn_gate"
-                    | "gaudium_gdn_f32"
-                    | "gaudium_gdn_post"
-                    | "gaudium_gdn_post_fp8"
-            ) {
-                return self.expand_chunk(slab, n.name, n.guid, params, &args);
-            }
-        }
         // Activation steering hook (strict SSA: zero extra ops when steer_layer is None):
         // At the steered layer's residual+norm node (or plain add), compute the unsteered residual
         // into `L{sl}_out` (preserving it intact for NIC taps and GAUDIUM_STEER_VERIFY=1), apply
@@ -723,7 +691,7 @@ impl Lower<'_> {
                     let t = self.v.t;
                     let bytes = u64::from(h) * u64::from(t) * 2;
                     let pre = args.last().ok_or("missing add output")?.span;
-                    self.kernel(id, params, &args)?;
+                    self.kernel(n.guid, params, &args)?;
                     let steer_r = self.v.part(super::layout::STEER_R, u64::from(h) * 4)?;
                     let steer_dose = self.v.part(super::layout::STEER_DOSE, crate::engine::direct_steer::DOSE_CELL_BYTES)?;
                     let steer_out = self.v.part(super::layout::STEER_OUT, bytes)?;
@@ -740,14 +708,150 @@ impl Lower<'_> {
                 }
             }
         }
-        if self.halves() && n.guid == "gaudium_fused_add_norm_fp8" && params == [512] {
+        let half: Option<&[u32]> = match n.guid {
+            "gaudium_fused_add_norm_fp8" if params == [512] => Some(&[256]),
+            "gaudium_gdn_post" | "gaudium_gdn_post_fp8" if self.v.t == 512 => Some(params),
+            _ => None,
+        };
+        if let Some(params) = half.filter(|_| if n.guid.starts_with("gaudium_gdn") { self.front_halves() } else { self.halves() }) {
             for h in 0..2 {
-                let half = half_args(&args, 512, h)?;
-                self.kernel(n.guid, &[256], &half)?;
+                self.kernel(n.guid, params, &half_args(&args, 512, h)?)?;
             }
             return Ok(());
         }
-        self.kernel(id, params, &args)
+        self.kernel(n.guid, params, &args)
+    }
+    /// The front end of a target layer's attention over K/V rows that hold every head: the queries of
+    /// the tile's products, in the numbers and the unit of the load's attention, and the keys and
+    /// values of its tokens at their positions in the layer's caches.
+    // TODO(rusty-bends-overhaul): the two stores address the whole extent of the layer's own caches
+    // and nothing else, and every program of a load writes them in the same numbers.
+    fn front(&mut self, name: &str, mut args: Vec<Arg<'_>>) -> Result<()> {
+        let (l, t) = (self.v.layout, self.v.t);
+        let layer = super::layout::layer(name).ok_or("target attention prep without a layer")?;
+        let a = l.attend();
+        let joint::Heads { kv, queries, width } = a.heads;
+        let [.., cursor, q, k, v] = args.as_mut_slice() else {
+            return Err("missing target KV".into());
+        };
+        let is = |x: &Arg<'_>, dims: [u64; 3], end: &str| x.dims.iter().copied().map(u64::from).eq(dims) && x.name == format!("L{layer}_{end}");
+        if cursor.name != "cursor" || !is(q, [width, queries * u64::from(t), kv], "qb") {
+            return Err(format!("invalid attention query of {name}").into());
+        }
+        let caches = [(k, "kcache", a.key_row(), a.numbers.key()), (v, "vcache", a.value_row(), a.numbers.value())];
+        for (x, end, row, kind) in caches {
+            if !is(x, [width, super::KV_CHUNK, kv], end) {
+                return Err(format!("invalid attention output {}", x.name).into());
+            }
+            let rows = l.kv_rows();
+            x.dims = vec![a.heads.row().try_into()?, rows.try_into()?];
+            x.span = self.v.part(x.name, rows * row)?;
+            x.elem = Operand::Output(kind);
+        }
+        // The step of a whole program shares its products and keeps its queries beside its other
+        // areas; a paired 512-row tile's queries go straight to the attention workspace.
+        let mut joint = 1;
+        q.span = if let Some(pages) = self.v.whole {
+            joint = a.joint(t);
+            pages::reply(&self.v, layer, pages)?.query
+        } else if self.v.pair && t == 512 && l.half_attention() && pages::tall_glue() {
+            pages::query(l, self.v.slab)?
+        } else {
+            q.span.subspan(0, a.rows(t) * width * a.numbers.query().bytes())?
+        };
+        q.elem = Operand::Output(a.numbers.query());
+        q.dims = vec![(joint * width).try_into()?, a.rows(t).try_into()?];
+        // TODO(rusty-bends-overhaul): with FP8 K/V every program reads the layer's own scale table, so
+        // all its keys and queries share one pair of multipliers.
+        if l.kv8() {
+            let table = self.v.part(&format!("L{layer}_{}", crate::engine::qwen3::kv8::KV8_SUFFIX), super::layout::KV8_TABLE)?;
+            args.insert(8, Arg { elem: Operand::Input(Element::F32), dims: vec![32], span: table, name: "K/V scales" });
+        }
+        let rows = args[args.len() - 3].span;
+        self.kernel("gaudium_attn_rows", &[queries.try_into()?, joint.try_into()?, a.numbers.form()], &args)?;
+        if l.watch != Some(layer) || t > 16 {
+            return Ok(());
+        }
+        let span = self.v.part(&super::layout::watch_name(layer as u64), u64::from(t) * a.key_row())?;
+        self.launch(a.watch(t, joint, rows, span)?)
+    }
+    /// The attention of a target layer between its front and back ends: the scores of every head,
+    /// their probabilities, the values and the fold, and which calls each of the graph's four nodes
+    /// `group` became. `fold` are the parameters of the last of them.
+    // TODO(rusty-bends-overhaul): no other node reads what the four hand to each other.
+    fn attention(&mut self, layer: usize, group: &[NodeIoView<'_>], fold: &[u32]) -> Result<[std::ops::Range<usize>; 4]> {
+        let (l, t) = (self.v.layout, self.v.t);
+        let a = l.attend();
+        let joint::Heads { kv, queries, width } = a.heads;
+        let m = queries * u64::from(t);
+        let cells = [super::KV_CHUNK, m, kv];
+        let kinds = ["batch_gemm", "gaudium_attn_softmax_chunk", "batch_gemm", if width == 128 { "gaudium_attn128_combine" } else { "gaudium_attn_combine" }];
+        for (n, (end, guid)) in group.iter().zip(["qk", "softmax", "pv", "combine"].into_iter().zip(kinds)) {
+            if n.name != format!("L{layer}_{end}") || n.guid != guid {
+                return Err(format!("unexpected attention node {} {}", n.name, n.guid).into());
+            }
+        }
+        let [qk, softmax, pv, combine] = group else {
+            return Err("short attention".into());
+        };
+        let ([q, _], [score], [x, cursor, ..], [prob, stats], [p, _], [part], [y, z, ..], [answer]) = (
+            &qk.inputs[..], &qk.outputs[..], &softmax.inputs[..], &softmax.outputs[..], &pv.inputs[..], &pv.outputs[..], &combine.inputs[..], &combine.outputs[..],
+        ) else {
+            return Err(format!("unexpected attention operands in layer {layer}").into());
+        };
+        if [x.id, p.id, y.id, z.id] != [score.id, prob.id, part.id, stats.id]
+            || q.dims != [width, m, kv]
+            || score.dims != cells
+            || prob.dims != cells
+            || part.dims != [width, m, kv]
+            || answer.dims != [width, m, kv]
+            || cursor.name != "cursor"
+        {
+            return Err(format!("unexpected attention shapes in layer {layer}").into());
+        }
+        let first = self.calls.len();
+        if let Some(pages) = self.v.whole {
+            self.reply(layer, pages)?;
+            let all = first..self.calls.len();
+            return Ok([all.clone(), all.clone(), all.clone(), all]);
+        }
+        let keys = self.v.attention.width();
+        let [m, heads] = [m, kv].map(|n| n as u32);
+        let all = kv * u64::from(m);
+        let q = self.v.tensor(q)?.subspan(0, all * width * a.numbers.query().bytes())?;
+        let cells = all * u64::from(keys);
+        let score = self.v.tensor(score)?.subspan(0, cells * a.numbers.score().bytes())?;
+        let prob = self.v.tensor(prob)?.subspan(0, cells * a.numbers.prob().bytes())?;
+        let (part, stats) = (self.v.tensor(part)?, self.v.tensor(stats)?);
+        let [k, v] = [("kcache", a.key_row()), ("vcache", a.value_row())].map(|(end, row)| self.v.part(&format!("L{layer}_{end}"), super::KV_CHUNK * row));
+        let (k, v) = (k?, v?);
+        self.calls.extend(a.scores(t, q, k, keys, score)?.into_iter().map(Call::Project));
+        let probs = self.calls.len();
+        let launch = a.softmax(t, 1, 0, [keys, m, heads], self.v.tensor(cursor)?, [score, prob, stats])?;
+        self.launch(launch)?;
+        self.calls.extend(a.values(t, prob, v, keys, part)?.into_iter().map(Call::Project));
+        let last = self.calls.len();
+        self.ordinary(combine, fold)?;
+        Ok([first..probs, probs..probs + 1, probs + 1..last, last..self.calls.len()])
+    }
+    /// The attention of a layer in the program of a whole step, over the first `pages` pages.
+    fn reply(&mut self, layer: usize, pages: pages::Reach) -> Result<()> {
+        let a = self.v.layout.attend();
+        let x = pages::reply(&self.v, layer, pages)?;
+        let mut own = pages::own_slots(&self.v, layer, pages)?;
+        let slots = own.as_mut().or(self.slots.as_mut()).ok_or("no place for the scores of a whole step")?;
+        let steps = a.reply(self.v.t, pages.keys(), &x, slots, self.calls.len(), &mut self.edges)?;
+        for s in steps {
+            match s {
+                joint::Step::Product(op) => self.calls.push(Call::Project(op)),
+                joint::Step::Launch(x) => self.launch(x)?,
+            }
+        }
+        Ok(())
+    }
+    fn launch(&mut self, x: joint::Launch) -> Result<()> {
+        let args: Vec<_> = x.args.iter().map(|(elem, dims, span)| Arg { elem: *elem, dims: dims.clone(), span: *span, name: x.guid }).collect();
+        self.kernel(x.guid, &x.params, &args)
     }
 
     // TODO(rusty-bends-overhaul): strict SSA steering at L{sl}_out — every output span is written
@@ -1125,7 +1229,32 @@ impl Compiled {
         Ok(())
     }
 }
+/// A product's sizes and walk, without its addresses.
+#[cfg(test)]
+pub(super) fn told(op: &Operation) -> String {
+    let text = match op {
+        Operation::Gemm(g) => format!("{g:?}"),
+        Operation::Fp32(g) => return format!("fp32 {:?}", g.dimensions()),
+        _ => return "another product".into(),
+    };
+    // (the three addresses follow the bias, and the walk follows them)
+    let (head, rest) = text.split_once(", a: ").expect("a product's text");
+    format!("{head} {}", rest.split_once("layout: ").expect("a product's text").1)
+}
 impl Section {
+    /// A program of `calls` in their order: each waits for those whose results it reads and for its
+    /// `edges`, and `reuse` is the scratch the program rewrites.
+    pub(super) fn new(name: String, calls: Vec<Call>, edges: Vec<(usize, usize)>, reuse: Vec<Span>) -> Self {
+        Self { order: GateOrder::default(), name, calls, edges, reuse, cost: vec![], list: false, pass: None }
+    }
+    /// This program with the calls of `next` behind its own. Neither rewrites scratch.
+    // TODO(rusty-bends-overhaul): every call and edge of the two is in the result once.
+    pub(super) fn append(&mut self, next: Self) {
+        debug_assert!([&*self, &next].iter().all(|p| p.reuse.is_empty() && p.cost.is_empty() && p.pass.is_none()));
+        let by = self.calls.len();
+        self.calls.extend(next.calls);
+        self.edges.extend(next.edges.into_iter().map(|(a, b)| (a + by, b + by)));
+    }
     // TODO(rusty-bends-overhaul): compare every input to ordered() before
     // sharing a prepared section. Callers use a single immutable library
     // and session. A slot then identifies code, grid and scalar values.
@@ -1161,12 +1290,53 @@ impl Section {
                 })
     }
 
+    /// The same program with each of its kernels in the slot `to` gives it.
+    // TODO(rusty-bends-overhaul): a kernel in its new slot is the one the call was made with.
+    pub(super) fn moved(&self, to: impl Fn(Slot) -> Result<Slot>) -> Result<Self> {
+        let call = |c: &Call| Ok::<_, Box<dyn std::error::Error>>(match c {
+            Call::Project(op) => Call::Project(op.clone()),
+            Call::Cast(n, space, io) => Call::Cast(*n, *space, io.clone()),
+            Call::Kernel(slot, io) => Call::Kernel(to(*slot)?, io.clone()),
+            _ => return Err(format!("{} has calls of routed experts", self.name).into()),
+        });
+        let calls = self.calls.iter().map(call).collect::<Result<_>>()?;
+        Ok(Self { order: self.order.clone(), name: self.name.clone(), calls, edges: self.edges.clone(), reuse: self.reuse.clone(), cost: self.cost.clone(), list: self.list, pass: self.pass })
+    }
+
     pub(super) fn is_readout(&self) -> bool {
         matches!(self.name.as_str(), "blk_logits_gemm8" | "blk_logits_gemm") && self.tiles() > 0
     }
     #[cfg(test)]
     pub(super) fn name(&self) -> &str {
         &self.name
+    }
+    /// Its calls in order: of a kernel its file, scalars, steps and the sizes it reads and writes, of a
+    /// product its sizes and walk.
+    #[cfg(test)]
+    pub(super) fn told(&self, lib: &Library) -> Vec<String> {
+        let sizes = |io: &[Tensor]| io.iter().map(|t| t.size).collect::<Vec<_>>();
+        let of = |c: &Call| match c {
+            Call::Project(op) => told(op),
+            Call::Cast(n, space, io) => format!("cast {n} {space:?} {:?}", sizes(io)),
+            Call::Kernel(i, io) => lib.texts.programs[*i].told(io),
+            Call::Expert(i, io, _) => format!("{} {:?}", lib.texts.pinned_file(*i), sizes(io)),
+            Call::Routed(_, n) => format!("{n} routed"),
+            Call::Waiting(n) => format!("{n} waiting"),
+        };
+        self.calls.iter().map(of).collect()
+    }
+
+    /// The calls of its recurrences, and how many of them are products.
+    #[cfg(test)]
+    pub(super) fn recurrences(&self) -> [usize; 2] {
+        let products = self.calls.iter().filter(|c| matches!(c, Call::Project(Operation::DenseF32(_)))).count();
+        [products + self.calls.iter().filter(|c| matches!(c, Call::Expert(..))).count(), products]
+    }
+
+    /// Its calls, the edges beside the inferred ones, and the scratch it rewrites.
+    #[cfg(test)]
+    pub(super) fn parts(&self) -> (&[Call], &[(usize, usize)], &[Span]) {
+        (&self.calls, &self.edges, &self.reuse)
     }
     /// The layer whose attention this section is, if a paged load replaces it.
     pub(super) fn page(&self) -> Option<usize> {
@@ -1181,6 +1351,10 @@ impl Section {
     /// Its routed descriptors.
     pub(super) fn routed(&self) -> u32 {
         self.calls.iter().map(Call::routed).sum()
+    }
+    /// Its products that route.
+    pub(super) fn routed_products(&self) -> usize {
+        self.calls.iter().filter(|c| c.routed() > 0).count()
     }
     // The calls in gate order with their inferred edges.
     fn gated(&self, b: &impl Bind) -> Result<Vec<Node>> {
@@ -1200,7 +1374,7 @@ impl Section {
         let inferred = b
             .infer(nodes, &self.reuse)
             .map_err(|e| format!("edges: {e}"))?;
-        self.order.apply(b, inferred)
+        self.order.apply(b, inferred, &self.reuse)
     }
     // List estimates following the calls through the gate order.
     fn gated_times(&self) -> Result<Vec<u32>> {
@@ -1217,9 +1391,9 @@ impl Section {
         Ok(crate::engine::direct_trace::thin(nodes, crate::engine::direct_trace::skip()?))
     }
     fn prepare(&self, s: &mut DagSession, lib: &Ready<'_>) -> Result<PreparedDag> {
-        // TODO(rusty-bends-overhaul): an owner that routes experts rewrites no scratch within a
-        // program, and none of its completion windows overflows.
-        let routes = s.has_compact_mme();
+        // TODO(rusty-bends-overhaul): a program that routes experts rewrites no scratch, and none of
+        // its completion windows overflows. (Any other is split into windows, on either owner.)
+        let routes = self.routed() > 0;
         if routes && !self.reuse.is_empty() {
             return Err(format!("{} rewrites its scratch beside routed experts", self.name).into());
         }
@@ -1271,7 +1445,7 @@ pub(super) fn lower(
     visual: bool,
 ) -> Result<Vec<Section>> {
     let nodes = g.node_io_views();
-    if v.packed && (v.t < 64 || v.pair || v.local.is_some() || v.native.is_some() || v.attention != super::commands::Attention::Early || !v.layout.packs()) {
+    if v.packed && (v.t < 64 || v.pair || v.local.is_some() || v.attention != super::commands::Attention::Early || !v.layout.packs()) {
         return Err("invalid program of packed texts".into());
     }
     if let Some(bank) = v.local {
@@ -1350,17 +1524,33 @@ pub(super) fn lower(
         v,
         split: z_split::Bindings::default(),
         calls: vec![],
+        edges: vec![],
+        slots: v.whole.and(v.slots).map(|area| pages::slots(&v, area)).transpose()?,
         experts: vec![],
     };
+    // The calls of a program so far, with what only a whole step's have.
+    let cut_off = |l: &mut Lower<'_>, name: String| {
+        let edges = std::mem::take(&mut l.edges);
+        let reuse = if edges.is_empty() { vec![] } else { l.slots.iter().flat_map(|s| s.places()).collect() };
+        if let Some(s) = &mut l.slots {
+            s.restart();
+        }
+        Section::new(name, std::mem::take(&mut l.calls), edges, reuse)
+    };
     let mut parts = vec![];
-    let mut bounds = vec![];
-    let mut first = 0;
+    // (the drafter of a lane alone starts behind the target's part)
+    let skipped = match v.own {
+        Some(_) => nodes.iter().position(|n| n.name == "ctx_concat").ok_or("a step without a drafter")?,
+        None => 0,
+    };
+    let mut bounds = vec![(0, 0..0); skipped];
+    let mut first = skipped;
     let mut counts = BTreeMap::new();
     for x in nodes.iter().flat_map(|n| &n.inputs) {
         *counts.entry(x.id).or_insert(0usize) += 1;
     }
 
-    let target = nodes.first().is_some_and(|n| n.guid != "gaudium_samp_bmax");
+    let target = v.own.is_none() && nodes.first().is_some_and(|n| n.guid != "gaudium_samp_bmax");
     if target {
         l.split = z_split::Bindings::checked(&nodes, v.t, &counts, &v.layout.geom)?;
     }
@@ -1425,9 +1615,13 @@ pub(super) fn lower(
         // A long target can replace just QK through combine with a
         // sequence over the populated cache pages. Drain before either
         // boundary so no consumer sees a partially accumulated result.
-        let paged = v.layout.long()
+        let paged = v.whole.is_none()
+            && v.layout.long()
             && (!v.pair || v.t == 512)
             && v.attention == super::commands::Attention::Full;
+        // A whole step that would not fit in one program goes on in the next from a layer's border.
+        let new_layer = j > 0 && super::layout::layer(n.name).is_some_and(|a| super::layout::layer(nodes[j - 1].name) != Some(a));
+        let full = v.whole.is_some_and(|w| new_layer && whole::full(&v, w, l.calls.len()));
         let attention = paged
             && (pages::layer(n.name).is_some()
                 || n.name.starts_with('L') && n.name.ends_with("_attn_post"));
@@ -1437,23 +1631,16 @@ pub(super) fn lower(
         let ring_pv = v.layout.geom.split_ring() && n.name.starts_with('D') && n.name.ends_with("_pv_ctx");
         let cut = ring_pv
             || attention
+            || l.other_pipeline(n)
             || is_readout
             || boundary
+            || full
             || (visual && j == 1)
             || n.name == "ctx_concat"
             || (v.t == 1 && n.name == "logits_gemm")
-            || (v.t == v.layout.geom.draft_rows && n.name == "df_ids");
+            || ((v.t == v.layout.geom.draft_rows || v.own.is_some()) && n.name == "df_ids");
         if cut && !l.calls.is_empty() {
-            parts.push(Section {
-                order: GateOrder::default(),
-                name: nodes[first].name.into(),
-                calls: std::mem::take(&mut l.calls),
-                edges: vec![],
-                reuse: vec![],
-                cost: vec![],
-                list: false,
-                pass: None,
-            });
+            parts.push(cut_off(&mut l, nodes[first].name.into()));
             first = j;
         }
         let start = l.calls.len();
@@ -1602,26 +1789,25 @@ pub(super) fn lower(
             }
             continue;
         }
+        if let Some(layer) = pages::layer(n.name).filter(|_| target && !v.packed) {
+            let group = nodes.get(j..j + 4).ok_or("short attention")?;
+            let fold: Vec<_> = g.node_attributes(NodeId(j + 3)).chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+            let ranges = l.attention(layer, group, &fold).map_err(|e| format!("step {} attention of layer {layer}: {e}", v.t))?;
+            bounds.extend(ranges.map(|r| (parts.len(), r)));
+            continue;
+        }
         let r = match n.guid {
             "gemm" | "batch_gemm" | "fp8_gemm_bf16" => l.matrix(n, &params),
             "convert_to_fp8_bf16" => l.convert(n, &params),
             crate::engine::direct_experts::NODE => l.experts(n, parts.len()),
+            "gaudium_gdn_chunks" => l.chunks(n),
             _ => l.ordinary(n, &params),
         };
         r.map_err(|e| format!("step {} node {j} {}: {e}", v.t, n.name))?;
         bounds.push((parts.len(), start..l.calls.len()));
     }
     if !l.calls.is_empty() {
-        parts.push(Section {
-            order: GateOrder::default(),
-            name: nodes[first].name.into(),
-            calls: l.calls,
-            edges: vec![],
-            reuse: vec![],
-            cost: vec![],
-            list: false,
-            pass: None,
-        });
+        parts.push(cut_off(&mut l, nodes[first].name.into()));
     }
     let waiting = std::mem::take(&mut l.experts);
     for &(NodeId(a), NodeId(b)) in deps {
@@ -1637,7 +1823,8 @@ pub(super) fn lower(
             }
         }
     }
-    if v.layout.long()
+    if v.whole.is_none()
+        && v.layout.long()
         && (!v.pair || v.t == 512)
         && v.attention == super::commands::Attention::Full
         && target
@@ -1666,6 +1853,12 @@ pub(super) fn lower(
         if !head.is_readout() || !before[first..].iter().map(|p| &p.name).eq(&own) {
             return Err("unexpected order of the drafter's sections".into());
         }
+    } else if v.own.is_some() {
+        // TODO(rusty-bends-overhaul): the context pass is the first part, the block all behind it.
+        let shape = parts.split_last().is_some_and(|(head, before)| head.is_readout() && before.iter().map(|p| &*p.name).take(2).eq(["ctx_concat", "df_ids"]));
+        if !shape {
+            return Err("unexpected order of a lane's drafter".into());
+        }
     }
     if target {
         order::schedule_gates(
@@ -1674,7 +1867,6 @@ pub(super) fn lower(
             &mut parts,
             v.t,
             !l.split.ids.is_empty(),
-            v.native.is_some(),
             halves(&v),
             &v.layout.geom,
         )?;
@@ -1691,16 +1883,15 @@ pub(super) fn lower(
             let mut audited = 0;
             for section in &parts {
                 audited +=
-                    z_split::audit(section, l.lib, v.t, v.native.is_some(), v.local.is_some_and(|b| b.whole()))?;
+                    z_split::audit(section, l.lib, v.t, v.local.is_some_and(|b| b.whole()))?;
             }
             assert_eq!(audited, l.split.ids.len());
         }
     }
-    let mut waiting = waiting;
-    if v.whole.is_some() {
-        parts = whole::join(parts, &mut waiting, &v, l.lib, dir)?;
+    if let Some(w) = v.whole {
+        whole::name(&mut parts, &v, w)?;
     }
-    experts::place(waiting, &mut parts, l.lib, dir)?;
+    experts::place(waiting, &mut parts, &mut (&mut *l.lib, dir))?;
     if v.pair && v.t == 512 {
         // The later tile repeats the 512-row kernels with list estimates.
         if !parts.iter().all(|p| p.list && p.cost.len() == p.len()) {

@@ -6,7 +6,7 @@ const REVIEWED: &[(&str,[u8;48])]=&[
     ("accept_t_gaudi2.o",abi::pin("4687379d1cd6af4690daef8586c17d6ff0b80c1361271578cd08f372f8a611dd455ca9ef7d205924a193a68c2db89d45")),
 ("attn_post_f32_fp8_g2q8_gaudi2.o",abi::pin("7c22b739c0d5bbe52d206467f2f8931bd85ccc4834862a6b083433cbe1c2ceb6a0486f0c1cf1b093d1cf1bdcc3829dbd")),
 ("attn_post_f32_g2q8_gaudi2.o",abi::pin("cbcf6544252939a7aea78611f32393bce553ade229470fe43cd5d2fe8684c20b1c545def48342c0c05b5b3c8bc9271a1")),
-("attn_prep_g2q8_gaudi2.o",abi::pin("b0aee66178ded6d4ce0f48772a9747e5ecc51ee9afb01a4c52a562fa771d1259d706b27eceef6c7fa65e94a7723ee6ee")),
+("attn_prepo_g2q8_gaudi2.o",abi::pin("af2d5568da5b30f60cde1d4876fc3f2767b898974e542a36a6a0048f2e35aec72fd774b2cee55ff897f7bd6a42e5439f")),
 ("df_attn_prep_g2q8_gaudi2.o",abi::pin("beb4f4342fcd2b48fdbfdd3297d73fbaed5dc06c1df66bee1ad28a24f874032ae7afa9fdfe02dd29e7ccb359659fb2b1")),
 ("df_conv_gaudi2.o",abi::pin("ba586edf02547e9146d3e0b22e87361be18a1dda88ee61a8d8d974f9da98039ff6208e42ac7e7e96b1a5e383cf06930b")),
 ("df_ctx_gaudi2.o",abi::pin("2c544ef32307d00f474bfa1955571d6f0949beb60ca81d2e1b5e978746bd50a3b6b1b67a0d54d7e8f581cf4c8253faf2")),
@@ -24,7 +24,7 @@ const REVIEWED: &[(&str,[u8;48])]=&[
 ("direct_df_embed_gaudi2.o",abi::pin("f5e4497ecdbf9f854aba49249b7def6875f543492c9fe7e78d2572926c99baae5e7eb730140df400e3a7dccfb1ff794f")),
 ("direct_df_fold_sum_gaudi2.o",abi::pin("d1799d9f281433d26f4f3ca1d7ffd7da0f91032c911f2b9246e6165d467d77e7d62e4b8d827ed98b1fab5d6eda828520")),
 ("direct_df_mul_gaudi2.o",abi::pin("b6aabfe3c9ecaf8ebfa32402c4961d420252ca4c74b1f4ec4b34f5447bd631eb98f8421e606a32b1717f4992d1663cb9")),
-("direct_embed_gaudi2.o",abi::pin("bc27a1393a2b2d7051d00215e46c78b3c0e893919f002de0854bae302aed4a7ebbb9e7f97248201e361675fe9e9a317d")),
+("direct_embedp_gaudi2.o",abi::pin("4e5c1d4124fa58ee843b61901c73aaafbd49f085b0f7c9643ac13810b9c6bb8ff95590c89ff057a7652ccd37d0741fe5")),
 ("direct_q4_taps_gaudi2.o",abi::pin("46a3f3aa579ad711ef8a55717883251050e3a2e4f869bddc1d299d0e1cde9726f32b1972ee7e1feb0d89e7c3b06685ae")),
 ("direct_rows_plan8_gaudi2.o",abi::pin("f9b28c31f41a5d339889c05352f9e6e6c4039baee34aeeefb330a4c77647d67f5d4698f16700f1f4d8e2027c0a3b3eae")),
 ("direct_rows_plan_gaudi2.o",abi::pin("a0aca04e085280b1fbba07d82d218c608961645225ae08a70ed8216615e9ccda80856493b0b70ddcb0fdf766a945069c")),
@@ -55,7 +55,7 @@ const REVIEWED: &[(&str,[u8;48])]=&[
 ("ple_conv_gaudi2.o",abi::pin("420a65b3b8616e2a0bccba0620cbe3acb52dbcdb8587186986cd098a96945a19767acd0cef22cbc6295c521f73e323fd")),
 ("ple_gate_gaudi2.o",abi::pin("eff13bcb965110e7ebd0db86b5760dff9e6f047466e8baac1a5a26f2f952043011c1bf4cef5854624a1d68520b0130f6")),
 ("qsa_gather_gaudi2.o",abi::pin("a623d324db52d974fd99809fca86ea24a5b3a727005d6c84a5692d52a00b72ff40cd585b851d7b6047a359dde3e991b4")),
-("qsa_prep_gaudi2.o",abi::pin("75bcff449f9a8487c5eb6823abefc3ba359e476ec76d7bbb3bcdcd2575148eca3619fb46f2515dfff7a143ff6b0e9e7a")),
+("qsa_prepo_gaudi2.o",abi::pin("6ba074f4bcf70cbfa3301709b6ff607fb6da184e99320933560d88d1496adde7f4eb67f12fe02574d98c237b7c157a70")),
 ("qsa_score_gaudi2.o",abi::pin("1696a72d95a419567cabd8a74a42dacde2a4e58bb70769f753f32ee83c077f51ebc223a3221c52974df4ce6abc81b165")),
 ("qsa_selectb_gaudi2.o",abi::pin("fd137745826482b5039e29cfc39c5d3b6a928762524f6ed01f86ca6dda639f28aae50c8759fcc0a60df59e44388653f7")),
 ("qsa_sp_out_gaudi2.o",abi::pin("961747b6eb6d55ff62f9098bb49c8e50a119f0ba31251bed086c6005da892ae1244724d7a41694f49ad6b397404cfb5d")),
@@ -64,7 +64,7 @@ const REVIEWED: &[(&str,[u8;48])]=&[
 
 // Prompt-only and standalone recurrence kernels are authenticated and staged
 // as standalone texts without modifying the REVIEWED decode windows.
-fn standalone(name: &str) -> bool {
+pub(super) fn standalone(name: &str) -> bool {
     matches!(
         name,
         group::GROUP
@@ -85,6 +85,7 @@ fn standalone(name: &str) -> bool {
         || groups::is_kernel(name)
         || sum::is_kernel(name)
         || name == replay::SCORE_PLANES
+        || name == crate::engine::direct_steer::STEER_KERNEL.file
 }
 
 /// Whether `p` launches a text that shares windows with others as it was reviewed.

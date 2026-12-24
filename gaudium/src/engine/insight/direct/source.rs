@@ -6,7 +6,7 @@
 //! request and [`Taps::stage`] per drained step, and closes before its
 //! session. Which unit is read, the NIC workspace, staging, scoring and frame
 //! delivery are decided here from the description and the process options.
-use super::{observer, Delivery, DirectPlan, DirectStep, DirectTaps, VerifiedArcs, View};
+use super::{lanes::Shape, observer, Delivery, DirectPlan, DirectStep, DirectTaps, VerifiedArcs, View};
 use crate::core::kv_cache;
 use crate::engine::direct_trace::take_reports;
 use crate::engine::insight::TapModel;
@@ -66,6 +66,32 @@ pub(crate) trait TapSource {
         Vec::new()
     }
 
+    /// Every kind of step that several of `lanes` lanes take together. An
+    /// engine whose steps have some of the lanes names them here, and their
+    /// planes with the three functions below; one whose steps have all lanes
+    /// gives [`Self::shared`] and the functions `*_of_all`.
+    fn sets(&self, lanes: u32) -> Vec<Shape> {
+        self.shared().into_iter().map(|each| (lanes, each)).collect()
+    }
+
+    /// Output rows of `unit` in such a step: those of its first lane, then
+    /// those of the next one.
+    fn hidden_of_set(&self, unit: u64, (_, each): Shape) -> Result<View, String> {
+        self.hidden_of_all(unit, each)
+    }
+
+    /// The queries of attention `unit` in such a step: one block with the
+    /// rows of all its lanes in that order, or a block for each of them.
+    fn query_of_set(&self, unit: u64, (_, each): Shape) -> Result<Vec<View>, String> {
+        self.query_of_all(unit, each)
+    }
+
+    /// The routed experts of `unit` in such a step (`[top_k, rows]` i32), as
+    /// [`Self::routes_of_all`].
+    fn routes_of_set(&self, unit: u64, (_, each): Shape) -> Result<Option<View>, String> {
+        self.routes_of_all(unit, each)
+    }
+
     /// Output rows of `unit` in such a step of `each` rows a lane: those of
     /// the first lane, then those of the next one.
     fn hidden_of_all(&self, _unit: u64, _each: u32) -> Result<View, String> {
@@ -76,6 +102,18 @@ pub(crate) trait TapSource {
     /// rows of all lanes in that order, or a block for each lane.
     fn query_of_all(&self, _unit: u64, _each: u32) -> Result<Vec<View>, String> {
         Err("this engine has no step of several lanes".into())
+    }
+
+    /// Routed expert IDs (`[top_k, width]` i32) of `unit` in a step one lane takes alone
+    /// (`None`: dense model or model without per-row `L{l}_rid`).
+    fn routes(&self, _unit: u64, _lane: usize, _width: u32, _odd: bool) -> Result<Option<View>, String> {
+        Ok(None)
+    }
+
+    /// Routed expert IDs (`[top_k, lanes * each]` i32) of `unit` in a step all lanes share
+    /// (`None`: dense model or model without per-row `L{l}_rid`).
+    fn routes_of_all(&self, _unit: u64, _each: u32) -> Result<Option<View>, String> {
+        Ok(None)
     }
 }
 
@@ -103,7 +141,7 @@ pub(super) fn own_planes(plan: &DirectPlan, source: &dyn TapSource) -> Result<La
     let (radar, probes) = (plan.radar_unit(), plan.probe_unit());
     let (query_row, hidden_row) = plan.row_bytes();
     let widths = source.widths();
-    if widths.contains(&0) || (widths.is_empty() && source.shared().is_empty()) {
+    if widths.contains(&0) || (widths.is_empty() && source.sets(plan.lanes() as u32).is_empty()) {
         return Err("Direct tap source names no step width".into());
     }
     if let Some(unit) = radar {
@@ -170,10 +208,15 @@ impl Taps {
         source: &dyn TapSource,
         session: &mut DagSession,
         verified: &VerifiedArcs,
-        observe: Option<observer::Source>,
+        mut observe: Option<observer::Source>,
     ) -> Result<Self, String> {
         let (keys, planes) = own_planes(&plan, source)?;
         let max_ctx = plan.max_ctx();
+        if let Some(obs) = observe.as_mut() {
+            if obs.model.kind == observer::Kind::Dense {
+                obs.model.hidden = plan.model().hidden as usize;
+            }
+        }
         let active = plan.bind(session, verified, &keys, observe)?;
         Ok(Self {
             active,
@@ -217,11 +260,11 @@ impl Taps {
         }
     }
 
-    fn observe(&mut self, step: Step) {
+    fn observe(&mut self, session: &mut DagSession, step: Step) {
         let elapsed = self.clock.elapsed();
         if let Some(reader) = self.active.observer.as_mut() {
             let [target, draft] = take_reports();
-            reader.sample(step.width, step.odd);
+            reader.sample(Some(session), step.width, step.odd);
             reader.commit(elapsed, step.pos, step.width, step.committed, 0, target, draft);
         }
     }
@@ -231,7 +274,7 @@ impl Taps {
     /// while the owner's next program runs ([`Taps::beside`]), or else
     /// before the next step is staged or the request ends.
     pub(crate) fn step(&mut self, session: &mut DagSession, step: Step) -> Result<(), String> {
-        self.observe(step);
+        self.observe(session, step);
         let (valid, rows) = committed(self.max_ctx, step)?;
         let &(query, hidden) = self
             .planes
@@ -356,6 +399,68 @@ impl Taps {
         }
         self.active.close()
     }
+}
+
+/// The readers of an owner of one lane (none: nothing reads its steps), with the calls of its whole step
+/// protocol: [`OneLane::begin`] when a request starts, [`OneLane::run`] around every program that writes a
+/// tapped plane, [`OneLane::prefilled`] with the first reply token, [`OneLane::step`] behind a step whose
+/// tokens are part of the reply, and [`OneLane::end`].
+#[derive(Default)]
+pub(crate) struct OneLane(Option<Taps>);
+
+impl OneLane {
+    pub(crate) fn new(taps: Taps) -> Self {
+        Self(Some(taps))
+    }
+
+    /// A request starts on a prompt of `prompt` rows. `tap` receives its readouts, if it asked.
+    // TODO(rusty-bends-overhaul): the key summaries are made anew for every request: kept rows may have
+    // come back from another place.
+    pub(crate) fn begin(&mut self, tap: Option<InsightTap>, prompt: usize) -> Result<(), String> {
+        let Some(taps) = &mut self.0 else { return Ok(()) };
+        taps.begin(0, tap, 0)?;
+        taps.run(prompt);
+        Ok(())
+    }
+
+    /// The prompt is in the caches, `reused` rows of it from an earlier one, and its first reply token is
+    /// chosen.
+    pub(crate) fn prefilled(&mut self, prompt: usize, reused: u64) {
+        if let Some(taps) = &mut self.0 {
+            taps.prefilled(prompt, reused);
+        }
+    }
+
+    /// Runs `program`, which writes tapped planes again. The readouts of the step before are published
+    /// meanwhile, from copies of its rows.
+    pub(crate) fn run<R>(&mut self, program: impl FnOnce() -> R) -> Result<R, String> {
+        let Some(taps) = &mut self.0 else { return Ok(program()) };
+        taps.rewrite();
+        taps.beside(program)
+    }
+
+    /// The step of `width` rows from position `pos` on is over, and its first `committed` rows stay: the
+    /// readers take them before the next program writes over them.
+    pub(crate) fn step(&mut self, session: &mut DagSession, pos: usize, width: u32, committed: usize) -> Result<(), String> {
+        let Some(taps) = &mut self.0 else { return Ok(()) };
+        taps.step(session, Step { lane: 0, pos, width, committed, odd: false })
+    }
+
+    /// The request ended, however it ended: its last readouts are published.
+    pub(crate) fn end(&mut self) -> Result<(), String> {
+        self.0.as_mut().map_or(Ok(()), Taps::end)
+    }
+
+    /// Before a program or the session is released.
+    pub(crate) fn close(&mut self) -> Result<(), String> {
+        self.0.take().map_or(Ok(()), |taps| taps.close(None))
+    }
+}
+
+/// HBM the readers of `plan` allocate beside the layout, in whole pages.
+pub(crate) fn workspace_bytes(plan: Option<&DirectPlan>) -> Result<u64, String> {
+    let bytes = plan.map_or(0, DirectPlan::hbm_bytes).checked_next_multiple_of(4096);
+    bytes.ok_or_else(|| "Direct tap workspace overflow".into())
 }
 
 impl DirectPlan {

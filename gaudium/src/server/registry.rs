@@ -294,6 +294,7 @@ fn context_entry(line: &str) -> Option<(String, u64)> {
 fn apply(cfg: &mut ServerConfig, base: &Path, line: &str) -> Result<(), String> {
     if let Some((id, ctx)) = context_entry(line) {
         let (next, _) = context::with(cfg, &id, ctx)?;
+        // (the start itself says what it leaves out)
         context::check(&next, &id)?;
         *cfg = next;
         return Ok(());
@@ -453,7 +454,7 @@ pub(super) fn handle(
             Err(msg) => write_error(stream, 400, "invalid_request_error", &msg),
         };
     }
-    let mut refused = 400;
+    let (mut refused, mut notice) = (400, None);
     let _edit = EDIT.lock().unwrap_or_else(|e| e.into_inner());
     let result = (|| -> Result<Option<String>, String> {
         let id = label(field(v, "id"))?;
@@ -525,7 +526,7 @@ pub(super) fn handle(
                 apply(&mut next, &base, &record)?;
             }
             let (next, ctx) = context::with(&next, id, asked)?;
-            context::check(&next, id)?;
+            notice = context::check(&next, id)?;
             lines = lines
                 .lines()
                 .filter(|l| context_entry(l).is_none_or(|(own, _)| &own != id))
@@ -542,7 +543,7 @@ pub(super) fn handle(
         Err(msg) => write_error(stream, refused, "invalid_request_error", &msg),
         Ok(Some(data)) => write_json(stream, 200, &data),
         Ok(None) => {
-            write_json(stream, 200, r#"{"restarting":true}"#);
+            write_json(stream, 200, &format!(r#"{{"restarting":true,"notice":{}}}"#, notice.as_deref().map_or("null".into(), jq)));
             crate::signals::term_flag().store(true, Ordering::Release);
         }
     }

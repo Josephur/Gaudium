@@ -36,6 +36,7 @@ pub(crate) mod worker;
 pub use calibrate::calibrate;
 pub use check::check;
 pub use engine::serving_bytes;
+pub(crate) use engine::serving_lanes;
 pub use worker::{load, serve_worker};
 
 #[cfg(test)]

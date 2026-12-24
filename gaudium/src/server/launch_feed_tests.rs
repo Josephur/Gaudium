@@ -65,6 +65,8 @@ struct Lane {
     reused: u64,
     ttft_ms: f64,
     steps: LaneSteps,
+    /// The request asked to see the drafts of its steps.
+    shows: bool,
 }
 
 impl GenEngine for StepEngine {
@@ -106,6 +108,7 @@ impl GenEngine for StepEngine {
         if reused > 0 {
             self.live.set_cached(reused);
         }
+        self.live.prefill_progress(prompt_ids.len() as u64);
         let mut rep = GenReport {
             prompt_tokens: prompt_ids.len(),
             reused_tokens: reused,
@@ -180,6 +183,7 @@ impl GenEngine for StepEngine {
                 if reused > 0 {
                     (job.out)(LaneOut::PromptCached(reused));
                 }
+                (job.out)(LaneOut::PromptRead { rows: job.prompt.len() as u64, cached: reused });
                 let ttft_ms = if self.cached_sim.is_some() {
                     t_pf.elapsed().as_secs_f64() * 1e3
                 } else {
@@ -199,6 +203,7 @@ impl GenEngine for StepEngine {
                             reused,
                             ttft_ms,
                             steps: LaneSteps::default(),
+                            shows: job.params.ghost.is_some(),
                         });
                     }
                     Err(e) => (job.out)(LaneOut::Done(Box::new(LaneDone {
@@ -212,6 +217,11 @@ impl GenEngine for StepEngine {
             // one batched step: each lane's share of it, then each lane's launch report
             for l in lanes.iter_mut().filter(|l| l.sent < l.toks.len()) {
                 let n = (self.k as usize).min(l.toks.len() - l.sent);
+                if l.shows {
+                    // (all right but the last, where the step corrects it)
+                    let drafts = [&l.toks[l.sent..l.sent + n - 1], &[l.toks[0]]].concat();
+                    crate::ghost::GhostDraft::of(&drafts, u64::MAX).into_iter().for_each(|d| (l.out)(LaneOut::Drafts(d)));
+                }
                 for &t in &l.toks[l.sent..l.sent + n] {
                     (l.out)(LaneOut::Token(t));
                 }
@@ -404,6 +414,91 @@ fn every_family_mode_and_method_streams_whole_launches_and_reports_its_steps() {
                 check_reply(&label, &body, k);
             }
         }
+    }
+}
+
+/// A stream that asks for prompt progress is told that its prompt is read before its first text,
+/// however the request is served.
+#[test]
+fn a_stream_is_told_that_its_prompt_is_read_in_every_mode() {
+    let asks = CHAT.replacen('{', r#"{"return_progress":true,"#, 1);
+    for mode in [Mode::Single, Mode::LanesSerial, Mode::LanesBatched] {
+        for (ask, told) in [(&asks[..], true), (CHAT, false)] {
+            let h = step_harness(ModelFamily::Qwen4Moe, mode, 4);
+            h.script(REPLY);
+            let (status, body) = h.post("/v1/chat/completions", ask);
+            assert_eq!(status, 200, "{mode:?}: {body}");
+            let evs = events(&body);
+            let progress = |e: &JsonValue| {
+                let p = e.get("prompt_progress")?;
+                Some(["processed", "total"].map(|k| p.get(k).and_then(JsonValue::as_u64).unwrap()))
+            };
+            // (only a chunk with text has times)
+            let text = evs.iter().position(|e| e.get("timings").is_some()).unwrap();
+            let read: Vec<_> = evs[..text].iter().filter_map(progress).collect();
+            assert_eq!(evs.iter().filter_map(progress).count(), read.len(), "{mode:?}: {body}");
+            assert_eq!(read.last().is_some_and(|&[done, total]| total > 0 && done == total), told, "{mode:?}: {body}");
+        }
+    }
+}
+
+/// A Direct model with several lanes shows a streamed reply the drafts of each step ahead of the tokens
+/// they became, if the request asks. The reply is the same, and nobody else's stream says anything.
+#[test]
+fn a_lane_s_stream_shows_the_drafts_of_its_steps_when_it_asks() {
+    let served = |direct: bool, extra: &str| {
+        let mut h = step_harness(ModelFamily::Gemma4, Mode::LanesBatched, 4);
+        let state = Arc::get_mut(&mut h.state).unwrap();
+        let id = state.models[0].id.clone();
+        state.cfg.ghost_drafts = true;
+        state.cfg.per_model = vec![(id.clone(), ModelRunOptions { draft_model: Some("test-dflash2".into()), ..Default::default() })];
+        if direct {
+            let route = direct::Route::Gemma4 { h6: "unused".into(), profile: None, bytes: 1, beside: None };
+            state.comparison = Some(direct::Comparison::Aliases([(id, route)].into()));
+        }
+        assert_eq!(state.offers_ghosts(0), direct);
+        h.script(REPLY);
+        h.script(REPLY);
+        let (status, body) = h.post("/v1/chat/completions", &CHAT.replacen('{', &format!("{{{extra}"), 1));
+        assert_eq!(status, 200, "{body}");
+        body
+    };
+    let text = |evs: &[JsonValue]| -> String {
+        // (the family's template opens the reply as thoughts)
+        let delta = |e: &JsonValue| {
+            let d = e.get("choices")?.as_array()?.first()?.get("delta")?;
+            Some(["reasoning_content", "content"].into_iter().filter_map(|k| d.get(k)?.as_str()).collect::<String>())
+        };
+        evs.iter().filter_map(delta).collect()
+    };
+    let asks = r#""gaudium_ghost":true,"#;
+    let (shown, plain) = (served(true, asks), served(true, ""));
+    let evs = events(&shown);
+    assert_eq!([text(&evs), text(&events(&plain))].each_ref().map(|t| t.trim()), [REPLY; 2]);
+    assert!(!plain.contains("gaudium_ghost"), "{plain}");
+    // each step: its drafts in a chunk of their own, then what became of them beside its text
+    let (mut said, mut open, mut steps, mut kept) = (String::new(), None::<(String, usize)>, 0, 0);
+    for e in &evs {
+        said += &text(std::slice::from_ref(e));
+        let Some(ghost) = e.get("gaudium_ghost") else { continue };
+        if let Some(settle) = ghost.get("settle") {
+            let (drafts, n) = open.take().expect("the end of drafts nobody saw");
+            let [solid, faded] = ["solid", "faded"].map(|k| settle.get(k).unwrap().as_u64().unwrap() as usize);
+            assert_eq!((solid + faded, faded), (n, 1), "{shown}");
+            // (the last one was wrong)
+            assert!(said.contains(&drafts), "{drafts:?} is not in {said:?}");
+            (steps, kept) = (steps + 1, kept + solid);
+        }
+        if let Some(tokens) = ghost.get("draft").and_then(|d| d.get("tokens")).and_then(|t| t.as_array()) {
+            let words: Vec<&str> = tokens.iter().map(|t| t.as_str().unwrap()).collect();
+            assert!(open.replace((words[..words.len() - 1].concat(), words.len())).is_none(), "{shown}");
+        }
+    }
+    assert!(open.is_none() && steps > 3 && kept >= 3 * (steps - 1), "{steps} steps, {kept} kept: {shown}");
+    // a request that cannot have them is told so
+    for (direct, extra) in [(false, asks.to_string()), (true, format!(r#"{asks}"n":2,"temperature":0.7,"#))] {
+        let body = served(direct, &extra);
+        assert!(body.contains("gaudium_ghost (not applied") && !body.contains(r#""gaudium_ghost":"#), "{body}");
     }
 }
 

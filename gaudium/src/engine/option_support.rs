@@ -242,6 +242,7 @@ fn decide(family: ModelFamily, asked: &[LoadOption], several: bool) -> Result<Ve
 /// process that serves it alone, and otherwise records it off for this model (the load notes
 /// `/props` shows).
 pub fn check_load(cfg: &EngineConfig, family: ModelFamily) -> Result<(), String> {
+    crate::core::kv_cache::check_values(cfg.kv_fp8_values, "the SynapseAI engine")?;
     let asked = asked(cfg)?;
     for (o, why) in decide(family, &asked, crate::nic::options::several_models())? {
         crate::nic::options::note_off(o.flag(), why.to_string());

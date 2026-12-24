@@ -20,8 +20,7 @@ const PROFILE: WorkerProfile = WorkerProfile {
     environment: Environment::Inherited,
 };
 
-/// The memory plan of the lanes of `cfg` and its total.
-pub(crate) use lanes::plan_report;
+pub(crate) use lanes::serving_lanes;
 
 pub fn start(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn GenEngine>> {
     start_with_grant(cfg, h6, None, None)
@@ -45,7 +44,7 @@ pub(crate) fn start_with_grant(
     });
     let taps = lanes::readers(&cfg, &crate::engine::model_spec(&cfg.model_dir)?, profile.is_some())?;
     let taps = taps.as_ref().map(|plan| Ask::selected(Some(plan), cfg.probes_file.as_deref())).transpose().map_err(|e| e.to_string())?;
-    let features = Features { staged: profile, taps, lanes_taps: true, drafter, lanes_draft: true, ..Default::default() };
+    let features = Features { staged: profile, taps, lanes_taps: true, drafter, lanes_draft: true, vision: lanes::image_input(&cfg)?, lanes_media: true, ..Default::default() };
     direct_batch_worker::start_featured(PROFILE, &cfg, h6, features, grant, |cfg, lanes| {
         let report = lanes::report(&EngineConfig { lanes, ..cfg.clone() }, profile.is_some())?;
         if let Some(note) = super::decode::quality_note(&report.0) {

@@ -1,7 +1,7 @@
 //! Clear the private state and workspace with stock compute eDMA. A read-only
 //! zero tile lives in SRAM, separate from every model and observation view.
 use super::{layout::Layout, reuse, Result};
-use crate::engine::{direct_load::zero_from, qwen4::direct::device::Lease};
+use crate::engine::{direct_load::{zero_copies, zero_from}, qwen4::direct::device::Lease};
 use g2cf_exec::{
     arena::Span,
     packets::dag::{EdmaTransfer, Node, Operation},
@@ -146,6 +146,20 @@ impl Reset {
     /// cursor too, whose values still meet a zero weight (`0 * NaN`).
     pub(super) fn zero(&self, s: &mut DagSession, spans: impl IntoIterator<Item = Span>) -> Result<()> {
         Ok(zero_from(s, self.zeros.span(), spans).map_err(|e| format!("zero the lanes' memory: {e}"))?)
+    }
+
+    /// Programs that zero `spans`, to run at any time.
+    pub(super) fn of(&self, s: &mut DagSession, spans: impl IntoIterator<Item = Span>) -> Result<Vec<PreparedDag>> {
+        zero_copies(self.zeros.span(), spans)?.into_iter().map(|nodes| {
+            let program = s.prepare(|_| Ok(nodes))?;
+            s.verify_program(&program)?;
+            Ok(program)
+        }).collect()
+    }
+
+    /// Command pages of [`Self::of`], more than it takes.
+    pub(super) fn pages(spans: impl IntoIterator<Item = Span>) -> usize {
+        4 + spans.into_iter().map(|s| s.bytes().div_ceil(LONG_TILE) as usize).sum::<usize>().div_ceil(2)
     }
 
     pub(super) fn run(&self, s: &mut DagSession, lease: &Lease) -> Result<()> {

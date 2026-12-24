@@ -65,9 +65,9 @@ fn control_json(c: &Control) -> String {
     format!("{{\"enabled\":{},\"mode\":\"{}\",\"alpha\":{}}}", c.enabled, c.mode.word(), num(c.alpha))
 }
 
-/// A patch with its live control, as `/props` and the admin route show it. `family`: whether the
-/// model's decode step applies the dose (`steer::apply_status`).
-pub fn steering_json(st: &Steering, family: ModelFamily) -> String {
+/// A patch with its live control, as `/props` and the admin route show it. `family` and
+/// `direct` decide whether this engine's decode step applies the dose (`steer::apply_status_for`).
+pub fn steering_json(st: &Steering, family: ModelFamily, direct: bool) -> String {
     let p = &st.patch;
     let q = crate::json::quote_json;
     let numbers = |d: &crate::steer::Direction| {
@@ -82,7 +82,7 @@ pub fn steering_json(st: &Steering, family: ModelFamily) -> String {
     };
     let layers: Vec<String> = p.layers.iter().map(|l| format!("{{\"layer\":{},{}}}", l.layer, numbers(&l.dir))).collect();
     let prompt: Vec<String> = p.prompt.iter().map(|r| format!("{{\"name\":{},\"back\":{},\"cos\":{},{}}}", q(&r.name), r.back, num(p.cos_to_trigger(&r.dir)), numbers(&r.dir))).collect();
-    let apply = crate::steer::apply_status(family);
+    let apply = crate::steer::apply_status_for(family, direct);
     format!(
         "{{\"enabled\":true,\"request_field\":\"{STEER_FIELD}\",\"name\":{},\"title\":{},\"what\":{},\"base_label\":{},\"target_label\":{},\
          \"hidden\":{},\"layers\":[{}],\"trigger_layer\":{},\"prompt\":[{}],\
@@ -112,7 +112,7 @@ pub fn steering_json(st: &Steering, family: ModelFamily) -> String {
 
 /// What `/props` says of steering for model `id`, whose load left `off`: the patch with its
 /// layers, calibration, rule and live control; or why the model is served without it.
-fn steer_json(off: Option<&[Unavailable]>, id: &str, family: ModelFamily) -> String {
+fn steer_json(off: Option<&[Unavailable]>, id: &str, family: ModelFamily, direct: bool) -> String {
     let o = options::get();
     if !o.asks_steer() {
         return "{\"enabled\":false}".to_string();
@@ -121,27 +121,38 @@ fn steer_json(off: Option<&[Unavailable]>, id: &str, family: ModelFamily) -> Str
         return feature_json(true, off, options::STEER_FLAG);
     }
     match steering_of(off, id) {
-        Some(st) => steering_json(&st, family),
+        Some(st) => steering_json(&st, family, direct),
         None => format!("{{\"enabled\":false,\"unavailable\":{}}}", crate::json::quote_json(NO_PATCH)),
     }
 }
 
-/// The request's own steering control: `Ok(None)` when it names none, the fields it names, or
-/// why they are refused (a server or a model without steering, a field or a dose the patch does
-/// not take). Nothing is accepted and dropped.
-pub fn steer_ask(val: &JsonValue, off: Option<&[Unavailable]>, id: &str) -> Result<Option<Ask>, String> {
+/// Pure core of [`steer_ask`]: refuses per-request `gaudium_steer` when steering is absent or
+/// when `(family, direct)` only reads and reports without applying the projection and the
+/// resolved control enables steering (`ctl.enabled == true`). Explicitly turning steering off
+/// (`{"enabled": false}`) stays accepted on every engine with `--steer`.
+// TODO(rusty-bends-overhaul): any per-request gaudium_steer enabling steering on an engine where
+// `apply_status_for` is `wired: false` is rejected with a clear error, while disabling steering
+// (`ctl.enabled == false`) is accepted on every steered engine.
+fn steer_ask_with(
+    val: &JsonValue,
+    st: Option<&Steering>,
+    off: Option<&[Unavailable]>,
+    family: ModelFamily,
+    direct: bool,
+) -> Result<Option<Ask>, String> {
     let Some(field) = val.get(STEER_FIELD) else {
         return Ok(None);
     };
-    if !options::get().asks_steer() {
-        return Err(format!("{STEER_FIELD}: this server was started without {}", options::STEER_FLAG));
-    }
-    let Some(st) = steering_of(off, id) else {
+    let Some(st) = st else {
         let why = off_reason(off, options::STEER_FLAG).unwrap_or(NO_PATCH);
         return Err(format!("{STEER_FIELD}: this model is served without steering ({why})"));
     };
     let ask = Ask::parse(field).map_err(|e| format!("{STEER_FIELD}: {e}"))?;
     let ctl = st.control().with(&ask, &st.patch).map_err(|e| format!("{STEER_FIELD}: {e}"))?;
+    let apply = crate::steer::apply_status_for(family, direct);
+    if !apply.wired && ctl.enabled {
+        return Err(format!("{STEER_FIELD}: steering is not applied on this engine ({})", apply.why));
+    }
     // TODO(rusty-bends-overhaul): any per-request gaudium_steer pins all three resolved fields
     // (enabled, mode, alpha) once so resumed runs (e.g. thinking-budget cut) keep the same values.
     Ok(Some(Ask {
@@ -151,9 +162,35 @@ pub fn steer_ask(val: &JsonValue, off: Option<&[Unavailable]>, id: &str) -> Resu
     }))
 }
 
+/// The request's own steering control: `Ok(None)` when it names none, the fields it names, or
+/// why they are refused (a server or a model without steering, an engine that does not apply the
+/// projection, or a field or a dose the patch does not take). Nothing is accepted and dropped.
+pub fn steer_ask(
+    val: &JsonValue,
+    off: Option<&[Unavailable]>,
+    id: &str,
+    family: ModelFamily,
+    direct: bool,
+) -> Result<Option<Ask>, String> {
+    if val.get(STEER_FIELD).is_none() {
+        return Ok(None);
+    }
+    if !options::get().asks_steer() {
+        return Err(format!("{STEER_FIELD}: this server was started without {}", options::STEER_FLAG));
+    }
+    let st = steering_of(off, id);
+    steer_ask_with(val, st.as_deref(), off, family, direct)
+}
+
 /// The admin route's change of the live control of model `id`: the patch as `/props` shows it
 /// after the change, or why it is refused.
-pub fn steer_set(val: &JsonValue, off: Option<&[Unavailable]>, id: &str, family: ModelFamily) -> Result<String, String> {
+pub fn steer_set(
+    val: &JsonValue,
+    off: Option<&[Unavailable]>,
+    id: &str,
+    family: ModelFamily,
+    direct: bool,
+) -> Result<String, String> {
     if !options::get().asks_steer() {
         return Err(format!("this server was started without {}", options::STEER_FLAG));
     }
@@ -162,7 +199,7 @@ pub fn steer_set(val: &JsonValue, off: Option<&[Unavailable]>, id: &str, family:
     };
     let ask = Ask::parse_route(val)?;
     st.set(&ask)?;
-    Ok(steering_json(&st, family))
+    Ok(steering_json(&st, family, direct))
 }
 
 /// Why model `id` has no probes on a server that asked for the mind reader (no file is named for
@@ -224,7 +261,7 @@ fn feature_json(asked: bool, off: Option<&[Unavailable]>, flag: &str) -> String 
 /// The `insight` member of `/props` for a model whose load left `off` (led by a comma), or
 /// nothing on a server without a feature. `decided`: false until the model has been loaded in
 /// this process (its load decides whether a feature asked for runs on it).
-pub fn props_member(off: Option<&[Unavailable]>, id: &str, family: ModelFamily) -> String {
+pub fn props_member(off: Option<&[Unavailable]>, id: &str, family: ModelFamily, direct: bool) -> String {
     if !offered() {
         return String::new();
     }
@@ -233,7 +270,7 @@ pub fn props_member(off: Option<&[Unavailable]>, id: &str, family: ModelFamily) 
         off.is_some(),
         feature_json(options::get().radar, off, options::RADAR_FLAG),
         mind_reader_json(off, id),
-        steer_json(off, id, family)
+        steer_json(off, id, family, direct)
     )
 }
 
@@ -492,7 +529,7 @@ mod tests {
     #[test]
     fn props_show_a_patch_with_its_calibration_rule_and_live_control() {
         let st = steering();
-        let v = crate::json::parse_json(&steering_json(&st, ModelFamily::Gemma4)).unwrap();
+        let v = crate::json::parse_json(&steering_json(&st, ModelFamily::Gemma4, true)).unwrap();
         let f = |k: &str| v.get(k).and_then(JsonValue::as_f64);
         assert_eq!(v.get("enabled").and_then(JsonValue::as_bool), Some(true));
         assert_eq!(v.get("request_field").and_then(JsonValue::as_str), Some(STEER_FIELD));
@@ -514,23 +551,45 @@ mod tests {
         let c = v.get("control").unwrap();
         assert_eq!((c.get("enabled").and_then(JsonValue::as_bool), c.get("mode").and_then(JsonValue::as_str)), (Some(false), Some("auto")));
         st.set(&Ask { enabled: Some(true), mode: Some(crate::steer::Mode::Manual), alpha: Some(0.25) }).unwrap();
-        let v = crate::json::parse_json(&steering_json(&st, ModelFamily::Gemma4)).unwrap();
+        let v = crate::json::parse_json(&steering_json(&st, ModelFamily::Gemma4, true)).unwrap();
         let c = v.get("control").unwrap();
         assert_eq!(
             (c.get("enabled").and_then(JsonValue::as_bool), c.get("mode").and_then(JsonValue::as_str), c.get("alpha").and_then(JsonValue::as_f64)),
             (Some(true), Some("manual"), Some(0.25))
         );
-        // every family says whether its step applies the dose, and why not
-        for fam in [ModelFamily::Gemma4, ModelFamily::Qwen3, ModelFamily::Qwen4Moe, ModelFamily::Inkling2] {
-            let v = crate::json::parse_json(&steering_json(&st, fam)).unwrap();
-            let a = v.get("apply").unwrap();
-            let wired = a.get("wired").and_then(JsonValue::as_bool).unwrap();
-            assert_eq!(wired, crate::steer::apply_status(fam).wired);
-            assert!(wired || !a.get("why").and_then(JsonValue::as_str).unwrap().is_empty());
+        // every family and backend says truthfully whether its step applies the dose, and why not
+        for fam in [
+            ModelFamily::Gemma4,
+            ModelFamily::Gemma4Assistant,
+            ModelFamily::Qwen3,
+            ModelFamily::Qwen35Dense,
+            ModelFamily::Qwen35Moe,
+            ModelFamily::Qwen3Moe,
+            ModelFamily::Qwen4Moe,
+            ModelFamily::Inkling2,
+            ModelFamily::MuseGlimmer,
+        ] {
+            for direct in [false, true] {
+                let v = crate::json::parse_json(&steering_json(&st, fam, direct)).unwrap();
+                let a = v.get("apply").unwrap();
+                let wired = a.get("wired").and_then(JsonValue::as_bool).unwrap();
+                assert_eq!(wired, crate::steer::apply_status_for(fam, direct).wired, "{fam:?} direct={direct}");
+                assert!(wired || !a.get("why").and_then(JsonValue::as_str).unwrap().is_empty(), "{fam:?} direct={direct}");
+                let ask_req = crate::json::parse_json("{\"gaudium_steer\":{\"enabled\":true,\"mode\":\"manual\",\"alpha\":0.5}}").unwrap();
+                let ask_res = steer_ask_with(&ask_req, Some(&st), None, fam, direct);
+                assert_eq!(ask_res.is_ok(), wired, "gaudium_steer on {fam:?} direct={direct}: {ask_res:?}");
+                // Turning steering off for one request is accepted on every engine (including read-only ones).
+                let off_req = crate::json::parse_json("{\"gaudium_steer\":{\"enabled\":false}}").unwrap();
+                let off_res = steer_ask_with(&off_req, Some(&st), None, fam, direct).unwrap().unwrap();
+                assert_eq!(off_res.enabled, Some(false), "enabled=false on {fam:?} direct={direct}");
+                // Plain requests without gaudium_steer are always allowed even on read-only backends.
+                let plain_req = crate::json::parse_json("{\"messages\":[]}").unwrap();
+                assert_eq!(steer_ask_with(&plain_req, Some(&st), None, fam, direct), Ok(None));
+            }
         }
         // a rule held for the rest of the request has no count
         let st = Steering::new(crate::steer::SteerPatch::parse(&crate::steer::tests::file(24, &[3], "")).unwrap());
-        let v = crate::json::parse_json(&steering_json(&st, ModelFamily::Gemma4)).unwrap();
+        let v = crate::json::parse_json(&steering_json(&st, ModelFamily::Gemma4, true)).unwrap();
         assert!(matches!(v.get("rule").unwrap().get("hold"), Some(JsonValue::Null)));
     }
 
@@ -538,13 +597,13 @@ mod tests {
     fn a_server_without_steering_refuses_the_request_field_and_the_route() {
         // (the options are the process's: none here)
         let j = |s: &str| crate::json::parse_json(s).unwrap();
-        assert_eq!(steer_ask(&j("{\"messages\":[]}"), None, "m"), Ok(None));
-        let e = steer_ask(&j("{\"gaudium_steer\":{\"enabled\":true}}"), None, "m").unwrap_err();
+        assert_eq!(steer_ask(&j("{\"messages\":[]}"), None, "m", ModelFamily::Gemma4, true), Ok(None));
+        let e = steer_ask(&j("{\"gaudium_steer\":{\"enabled\":true}}"), None, "m", ModelFamily::Gemma4, true).unwrap_err();
         assert!(e.contains(STEER_FIELD) && e.contains(options::STEER_FLAG), "{e}");
-        let e = steer_set(&j("{\"enabled\":true}"), None, "m", ModelFamily::Gemma4).unwrap_err();
+        let e = steer_set(&j("{\"enabled\":true}"), None, "m", ModelFamily::Gemma4, true).unwrap_err();
         assert!(e.contains(options::STEER_FLAG), "{e}");
         assert!(steering_of(None, "m").is_none());
-        assert_eq!(steer_json(None, "m", ModelFamily::Gemma4), "{\"enabled\":false}");
+        assert_eq!(steer_json(None, "m", ModelFamily::Gemma4, true), "{\"enabled\":false}");
     }
 
     #[test]

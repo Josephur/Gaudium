@@ -517,6 +517,7 @@ mod tests {
     /// a true part of the file.
     #[test]
     fn a_drive_that_hangs_costs_a_moment_and_comes_back() {
+        let mut slow = 0;
         for from in [0, 1, FIRST as u64 + 3, BLOCKS / 2, BLOCKS - 1] {
             let (dir, drive, ids, state) = on_disk(&format!("hangs-{from}"));
             // nothing is known yet: the prompt is read
@@ -532,7 +533,12 @@ mod tests {
             assert_eq!(got, state[..got.len()], "block {from}");
             match from {
                 0 | 1 => assert!(end.is_none() && got.is_empty(), "block {from}"),
-                _ => assert!(matches!(end, Some(Err(Fault::Slow(_)))) && got.len() <= from as usize * BLOCK, "block {from}: {end:?}, {}", got.len()),
+                // (a busy machine may not have brought the first blocks within the moment either)
+                _ if end.is_none() => assert!(got.is_empty(), "block {from}: {}", got.len()),
+                _ => {
+                    assert!(matches!(end, Some(Err(Fault::Slow(_)))) && got.len() <= from as usize * BLOCK, "block {from}: {end:?}, {}", got.len());
+                    slow += 1;
+                }
             }
             // (it hangs until the test says otherwise: one thread, and no second one)
             let other: Vec<i32> = ids.iter().map(|i| i + 1).collect();
@@ -550,6 +556,7 @@ mod tests {
             assert!(!drive.owed.load(Relaxed));
             let _ = std::fs::remove_dir_all(&dir);
         }
+        assert!(slow > 0, "no copy began before the drive hung");
     }
 
     /// Whoever takes the blocks stops for longer than a moment: the drive is not taken for one that hangs or

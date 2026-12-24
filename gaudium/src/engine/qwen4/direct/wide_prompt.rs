@@ -544,14 +544,14 @@ mod tests {
     #[test]
     fn wide_prompt_embed_enforces_exact_disjoint_rows() {
         let arena = Arena::hbm(HBM, 2 << 30).unwrap().backing();
-        let table = arena.subspan(0, 2 * 2048 * 248_320).unwrap();
+        let table = arena.subspan(0, 2 * 2048 * u64::from(point::TABLE_ROWS)).unwrap();
         for &rows in WIDE_ROWS {
             let ids = arena.subspan(1 << 30, rows * CACHE_LINE).unwrap();
             let residual = arena
                 .subspan((1 << 30) + (1 << 20), rows * RESIDUAL_ROW)
                 .unwrap();
             let (prog, launches) = embed(rows, table, ids, residual).unwrap();
-            assert_eq!(prog.file, "direct_embed_gaudi2.o");
+            assert_eq!(prog.file, "direct_embedp_gaudi2.o");
             assert_eq!(launches.len(), rows as usize);
             for i in 0..rows as usize {
                 assert_eq!(

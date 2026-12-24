@@ -916,9 +916,9 @@ mod tests {
         let w8 = rows::Rows::new(8).unwrap();
         let min_patched = 2 * (8 * 16u64).div_ceil(8);
         let max_patched = programs_of(16).lists() * u64::from(w8.words());
-        assert!(rows::counters(w8, 2, min_patched, max_patched - min_patched));
-        assert!(!rows::counters(w8, 2, min_patched - 2, max_patched - min_patched + 2));
-        assert!(rows::counters(w8, 2, max_patched, 0));
+        assert!(step_experts(8, SlotShape::SMALL).ran(2, min_patched, max_patched - min_patched));
+        assert!(!step_experts(8, SlotShape::SMALL).ran(2, min_patched - 2, max_patched - min_patched + 2));
+        assert!(step_experts(8, SlotShape::SMALL).ran(2, max_patched, 0));
 
         let a = Arena::hbm(0x1001_6000_0000_0000, 16 << 20).unwrap().backing();
         let view =

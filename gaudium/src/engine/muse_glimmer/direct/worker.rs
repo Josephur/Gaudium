@@ -446,7 +446,9 @@ pub(crate) fn start_with_grant(
         let read = super::batch::LaneLoad::of(cfg, nic.is_some())?.taps(cfg, nic.is_some())?;
         let ask = read.as_ref().map(|plan| taps::Ask::selected(Some(plan), cfg.probes_file.as_deref())).transpose().map_err(|e| e.to_string())?;
         let vision = super::engine::image_spec(cfg, &spec);
-        let features = Features { staged: nic, taps: ask, vision, lanes_media: true, lanes_taps: true, ..Default::default() };
+        let (mode, _) = super::engine::mode_of(cfg)?;
+        let drafter = mode.info(super::engine::drafter_of(cfg, mode, spec.fp8_weights));
+        let features = Features { staged: nic, taps: ask, vision, drafter, lanes_media: true, lanes_taps: true, lanes_draft: true, ..Default::default() };
         return direct_batch_worker::start_featured(BATCH, cfg, h6, features, grant, |cfg, _| {
             let (report, total) = super::batch::LaneLoad::of(cfg, nic.is_some())?.report()?;
             Ok((spec, report, total))
@@ -461,10 +463,17 @@ pub(crate) fn start_with_grant(
     let park = super::engine::park_for(cfg, nic.is_some())?;
     let steer_plan = super::engine::steer_plan_of(cfg)?;
     let steer = steer_plan.as_ref().map(|s| Arc::clone(&s.steering));
+    let wmode = if spec.fp8_weights {
+        super::layout::WeightMode::Fp8
+    } else if spec.lbf16_weights {
+        super::layout::WeightMode::Lbf16
+    } else {
+        super::layout::WeightMode::Bf16
+    };
     let (mem_report, planned_total): (crate::engine::mem_report::MemReport, u64) =
         super::engine::plan_report_for_steer(
             drafter,
-            spec.fp8_weights,
+            wmode,
             plan.as_ref(),
             super::engine::vision_tower(cfg)?.as_ref(),
             super::prompt::slots(cfg),
@@ -1626,6 +1635,7 @@ mod tests {
         direct_owner::send_weight_files(&mut w, &cfg, WeightPrecision::Fp8).unwrap();
         let plain = EngineConfig::new(PathBuf::from("model"), PathBuf::from("kernels"));
         direct_owner::send_weight_files(&mut w, &plain, WeightPrecision::Bf16).unwrap();
+        direct_owner::send_weight_files(&mut w, &plain, WeightPrecision::Lbf16).unwrap();
         w.flush().unwrap();
         let child = || EngineConfig::new(PathBuf::from("model"), PathBuf::from("kernels"));
         let mut got = child();
@@ -1636,6 +1646,9 @@ mod tests {
         let mut got = child();
         direct_owner::recv_weight_files(&mut r, &mut got).unwrap();
         assert!(matches!(got.precision, WeightPrecision::Bf16) && got.fp8_act.is_none() && got.kv_dtype == KvDtype::KvBf16);
+        let mut got = child();
+        direct_owner::recv_weight_files(&mut r, &mut got).unwrap();
+        assert!(matches!(got.precision, WeightPrecision::Lbf16) && got.fp8_act.is_none() && got.kv_dtype == KvDtype::KvBf16);
     }
 
     fn child_host(link: &mut Link) -> LinkHost<'_> {

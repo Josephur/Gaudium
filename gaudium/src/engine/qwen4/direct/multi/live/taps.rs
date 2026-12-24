@@ -126,7 +126,7 @@ impl Observation {
         let planes = (0..LAYERS)
             .map(|l| self.allocation.span().subspan(l as u64 * CACHE_LINE, 64))
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(Source { model: Observed::routed(checkpoint, format, LAYERS), allocation: self.allocation, planes, max_rows: 1 })
+        Ok(Source { model: Observed::routed(checkpoint, format, LAYERS), allocation: self.allocation, planes, max_rows: 1, route_planes: None })
     }
 }
 
@@ -154,6 +154,7 @@ struct Rows<'a, 'p> {
     pairs: &'a [Pair<'p>],
     buf: Buffers,
     model: &'a TapModel,
+    steer: Option<(usize, ResidentBuffer, Span)>,
 }
 
 impl Rows<'_, '_> {
@@ -174,6 +175,13 @@ impl TapSource for Rows<'_, '_> {
         WIDTHS.iter().map(|&t| t as u32).collect()
     }
     fn hidden(&self, unit: u64, _: usize, width: u32, _: bool) -> std::result::Result<View, String> {
+        if let Some((layer, buf, input)) = self.steer {
+            if unit as usize == layer {
+                let bytes = u64::from(width) * STEER_ROW_BYTES;
+                let span = input.subspan(0, bytes).map_err(|e| e.to_string())?;
+                return Ok((buf, span));
+            }
+        }
         self.plane(&(self.model.hidden_name)(unit), width)
     }
     fn query(&self, unit: u64, _: usize, width: u32, _: bool) -> std::result::Result<View, String> {
@@ -228,6 +236,7 @@ impl Resident<'_, '_> {
             pairs: &s.pairs,
             buf: s.buf,
             model: &model,
+            steer: s.steer.as_ref().map(|st| (st.arena.layer, st.buf, st.arena.input)),
         };
         let active = Shared::bind(plan, &rows, s.s, verified, source)?;
         Ok(Taps { active })
@@ -292,7 +301,7 @@ impl Taps {
             {
                 return Err("invalid observation completion".into());
             }
-            observer.sample(1, false);
+            observer.sample(None, 1, false);
         }
         // Capture exactly this step's counters before any lookahead. An
         // overlapped readout can still be in flight at the next submission.

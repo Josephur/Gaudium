@@ -186,8 +186,8 @@ tried again in that process. An engine that gives no token probabilities is cali
 **Limits.** One layer, chosen by rule, not searched. The prompt set is fixed and small (about a third of
 the hand-made set's tokens), so the held-out numbers have wider error bars. What the probes say on text
 unlike the prompt set is not measured, as for any probes file. With several lanes (`--parallel`) Gemma 4,
-Muse Glimmer 1.5, Qwen3.8, Qwen3-8B and Qwen4 read the tokens of every lane, with the same probes: they
-are calibrated on one lane. Inkling 2 takes no readouts yet, so it loads without the mind reader.
+Inkling 2, Muse Glimmer 1.5, Qwen3.8, Qwen3-8B and Qwen4 read the tokens of every lane, with the same
+probes: they are calibrated on one lane.
 
 Measured on the card: held-out AUC of the fixed-point arithmetic the core runs. Each automatic row is
 one calibration at a server load (160 prompts, about 15,100 rows, a fifth held out by prompt). "On the
@@ -205,6 +205,7 @@ same rows" scores an older file on the held-out rows of the calibration above it
 | Muse Glimmer 1.5 30B BF16, 48, automatic | 287 s + 8.1 s | not made | dropped (0.971) | 0.999 | 0.986 | 0.999 | 0.999 | 0.991 | 1.000 |
 | Muse Glimmer 1.5 30B FP8 dense weights, 48, automatic | 204 s + 8.8 s | not made | dropped (0.947) | 1.000 | 0.977 | 0.999 | 0.998 | 0.981 | 1.000 |
 | the automatic BF16 file on the same rows | | | | 1.000 | 0.981 | 0.999 | 0.998 | 0.979 | 1.000 |
+| Inkling 2 Mini FP8 experts, application 44, automatic | 162 s + 4.1 s | 0.919 | 0.995 | 0.991 | 0.967 | 0.998 | 1.000 | 1.000 | 1.000 |
 
 - **Automatic against hand-made (27B, BF16).** The automatic probes match the hand-made ones on every
   label within 0.008 AUC except "uncertain", where they are better on these rows (0.922 against 0.913).
@@ -257,7 +258,7 @@ same rows" scores an older file on the held-out rows of the calibration above it
   the radar: on a server of several models it loads with the mind reader off and `/props` says why
   (`"mind_reader": {"enabled": false, "unavailable": "<why>"}`), while a process that serves that model alone
   refuses the load with the message. A probes file that cannot be read fails the start. The readouts cover
-  the generated tokens, not the prompt. There are no trained probes for Inkling 2 yet:
+  the generated tokens, not the prompt. Inkling 2 has the automatic probes alone:
   `tools/nic_insight/train_probes.py` reads captures of layer outputs (`L<l>_out`) only.
 
 ## On the wire

@@ -367,6 +367,9 @@ impl<'a> WeightPacker<'a> {
                             )
                             .map(Cow::Owned);
                         }
+                        crate::engine::qwen3::kv8::Kv8Tables::Rows => {
+                            return crate::engine::qwen3::kv8::table_bytes_rows(m, layer_idx, &qn, &kn, self.rope_gain).map(Cow::Owned);
+                        }
                     }
                 }
                 "W_qg" => {

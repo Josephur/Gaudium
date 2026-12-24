@@ -250,7 +250,7 @@ fn validate_attention<const R: u32>(
     }
     let ctx = chunks * CHUNK;
     let blocks = chunks * BLOCKS;
-    let rope = &[128, ctx][..];
+    let rope = &[128, ctx + super::replay::PLACED][..];
     let cache = &[256, CHUNK, 2 * chunks][..];
     let query = &[256, 8 * R, 2][..];
     let expanded = &[256, 8, 2 * R][..];
@@ -266,7 +266,7 @@ fn validate_attention<const R: u32>(
             &[256],
             rope,
             rope,
-            &[1],
+            &[2],
             query,
             cache,
             cache,
@@ -277,7 +277,7 @@ fn validate_attention<const R: u32>(
             &[128],
             rope,
             rope,
-            &[1],
+            &[2],
             &[128, 4 * R],
             &[128, ctx],
             &[128, blocks],
@@ -313,7 +313,12 @@ fn validate_attention<const R: u32>(
 
 /// Bind the pinned single-row kernels to all 4K KV chunks in a lane.
 pub(super) fn contract_ctx(guid: &str, lmax: u64) -> Option<Program> {
-    let p = if guid == "gaudium_gdn_grid" { super::replay::lane_grid() } else { contract(guid)? };
+    let p = match guid {
+        "gaudium_gdn_grid" => super::replay::lane_grid(),
+        // (with the way to its rotary rows, as every step on the layout of a load)
+        "gaudium_attn_prep" | "gaudium_qsa_prep" => super::replay::contract(guid, 1)?,
+        _ => contract(guid)?,
+    };
     extend::<1>(guid, lmax, p)
 }
 

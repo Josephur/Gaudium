@@ -4,6 +4,7 @@
 use super::*;
 use crate::dfusion::stream::{CANDIDATES, SCALES, SCORES};
 use crate::{
+    core::kv_cache,
     engine::{
         direct_owner,
         mem_report::MemReport,
@@ -14,7 +15,6 @@ use crate::{
         },
     },
     synapse::ffi::SynDataType,
-    verified::KvDtype,
     vision::{PreparedImage, VisionReport, VisionSpec},
 };
 use std::{collections::VecDeque, path::PathBuf};
@@ -87,8 +87,8 @@ pub(super) struct Client {
     family: crate::model_spec::ModelFamily,
     pub(super) max_ctx: u64,
     fp8: bool,
-    /// FP8 K/V caches (`--kv-cache fp8`).
-    kv8: bool,
+    /// The K/V format (`kv_cache::word`).
+    kv: u8,
     /// The verify widths of the load (none without a drafter: every reply is K=0).
     widths: Vec<u64>,
     draft: PathBuf,
@@ -158,9 +158,7 @@ pub(crate) fn start_dspine(
     let vision = images
         .then(|| VisionSpec::from_model_dir(&cfg.model_dir))
         .transpose()?;
-    let plan = ds::plan_taps(&model, cfg.max_ctx, 1, cfg.probes_file.as_deref())?;
-    // The plans below refuse taps without a profile, and an idle profile
-    // while a tap option is set.
+    let plan = ds::plan_taps(&model, cfg.max_ctx, [1, 1], cfg.probes_file.as_deref(), profile.is_some())?;
     let taps = super::Ask::selected(plan.as_ref(), cfg.probes_file.as_deref())
         .map_err(|e| e.to_string())?;
     // (the prompt tiles and kept positions are decided here, once: the worker plans them as told)
@@ -174,7 +172,7 @@ pub(crate) fn start_dspine(
         family: model.family,
         max_ctx: cfg.max_ctx,
         fp8: model.fp8_weights,
-        kv8: matches!(model.kv_dtype, KvDtype::KvFp8),
+        kv: kv_cache::word(model.kv_dtype, Some(crate::engine::qwen3::direct::fp8_values(&model))),
         widths,
         draft,
         source,
@@ -202,7 +200,7 @@ pub(crate) fn start_dspine(
 }
 
 impl Client {
-    pub(super) fn qwen4(cfg: &EngineConfig, draft: Option<PathBuf>) -> Result<Self, String> {
+    pub(super) fn qwen4(cfg: &EngineConfig, model: &ModelSpec, draft: Option<PathBuf>, tapped: bool) -> Result<Self, String> {
         let seed = draft.is_none() && cfg.spec.is_some();
         let widths = match cfg.spec.as_ref().map(|spec| spec.draft_k.as_slice()) {
             // no drafter and no seed: every request runs at K=0
@@ -212,12 +210,14 @@ impl Client {
             Some([k @ (1 | 3 | 7)]) => vec![*k],
             Some(_) => return Err("invalid Qwen4 seed width".into()),
         };
+        let steer = crate::engine::direct_steer::resolve_patch(cfg.steer_file.as_ref(), model)?
+            .map(|p| p.steering);
         Ok(Self {
             kind: Kind::DFlash2,
             family: crate::model_spec::ModelFamily::Qwen4Moe,
             max_ctx: cfg.max_ctx,
             fp8: false,
-            kv8: false,
+            kv: 0,
             widths,
             draft: draft.unwrap_or_default(),
             source: if seed { Source::Seed } else { Source::Block { method: "dflash2", fp8: false } },
@@ -232,8 +232,8 @@ impl Client {
             prefix: None,
             park: (0, 0),
             embeds: false,
-            steer: None,
-            tapped: false,
+            steer,
+            tapped,
         })
     }
     pub(super) fn open(&self, w: &mut Link, cfg: &EngineConfig) -> io::Result<()> {
@@ -244,7 +244,7 @@ impl Client {
         w.send(self.max_ctx)?;
         let format = if self.fp8 { crate::engine::fp8_graph::WeightPrecision::Fp8 } else { crate::engine::fp8_graph::WeightPrecision::Bf16 };
         direct_owner::send_weight_files(w, cfg, format)?;
-        w.tag(self.kv8 as u8)?;
+        w.tag(self.kv)?;
         for word in cfg.rope_scaling.words() {
             w.send(word)?;
         }
@@ -337,7 +337,7 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<bool
     }
     direct_owner::recv_weight_files(w, cfg)?;
     // TODO(rusty-bends-overhaul): the worker loads the K/V format the parent planned.
-    cfg.kv_dtype = if w.flag()? { KvDtype::KvFp8 } else { KvDtype::KvBf16 };
+    (cfg.kv_dtype, cfg.kv_fp8_values) = kv_cache::of_word(w.code()?.into()).ok_or_else(|| bad("invalid worker K/V format"))?;
     // ... and the positions it planned
     cfg.rope_scaling = RopeScaling::of_words([w.recv()?, w.recv()?]).ok_or_else(|| bad("invalid worker positions"))?;
     cfg.prefix_slots = u64::from(w.flag()?);
@@ -1439,6 +1439,9 @@ fn dflash_widths_at(
     base.ghost = None;
     base.spec_k = None;
     base.force_draft_k = None;
+    // TODO(rusty-bends-overhaul): parent-side DFlash2 width selection accepts steering after
+    // Client::generate validates that this load was started with --steer.
+    base.steer = None;
     let budget = decode::step::admit_at(prompt, &base, max_ctx)?;
     let widths = if plain {
         vec![]
@@ -1658,7 +1661,7 @@ mod tests {
             kind: Kind::DSpine,
             max_ctx: 4096,
             fp8: true,
-            kv8: false,
+            kv: 0,
             widths: vec![15, 7],
             draft: PathBuf::new(),
             source: Source::Block { method: "dspine", fp8: true },
@@ -1777,7 +1780,7 @@ mod tests {
             kind: Kind::DSpine,
             max_ctx: 4096,
             fp8: false,
-            kv8: false,
+            kv: 0,
             widths: vec![7],
             draft: PathBuf::new(),
             source: Source::Seed,
@@ -1816,7 +1819,7 @@ mod tests {
     #[test]
     fn a_qwen4_owner_without_a_drafter_refuses_a_width() {
         let cfg = EngineConfig::new("model".into(), "kernels".into());
-        let mut client = Client::qwen4(&cfg, None).unwrap();
+        let mut client = Client::qwen4(&cfg, &crate::engine::qwen4::tests::spec_35b(), None, false).unwrap();
         assert!(client.widths.is_empty() && !client.seed && client.spec_info().is_none());
         let live = LiveReporter::in_memory("test", "0", "q4-direct");
         let (a, _b) = UnixStream::pair().unwrap();
@@ -1897,10 +1900,14 @@ mod tests {
         wrong.draft = "draft".into();
         assert!(round(&wrong).is_err());
         // the K/V format of the parent's plan reaches the worker
-        for (kv8, name) in [(true, "fp8"), (false, "bf16")] {
-            dspine.kv8 = kv8;
-            assert_eq!(crate::core::kv_cache::kv_dtype_name(round(&dspine).unwrap().kv_dtype), name);
+        for (word, name, asked) in [(1, "fp8", None), (0, "bf16", None), (2, "bf16", Some(false)), (3, "bf16", Some(true))] {
+            dspine.kv = word;
+            let cfg = round(&dspine).unwrap();
+            assert_eq!((kv_cache::kv_dtype_name(cfg.kv_dtype), cfg.kv_fp8_values), (name, asked));
         }
+        dspine.kv = 4;
+        assert!(round(&dspine).is_err());
+        dspine.kv = 0;
         // so do the prompt tiles it settled on, as a settled choice
         for asked in [None, Some(false), Some(true)] {
             let (a, b) = UnixStream::pair().unwrap();
@@ -2670,5 +2677,18 @@ mod tests {
             .unwrap_err();
         peer.join().unwrap();
         assert!(err.contains("unexpected Direct block worker response"), "{err}");
+    }
+
+    #[test]
+    fn dflash_widths_accepts_per_request_steer_and_preserves_draft_widths() {
+        let mut p = GenParams::default();
+        p.steer = Some(crate::steer::Request::new(Some(crate::steer::Ask {
+            enabled: Some(true),
+            mode: Some(crate::steer::Mode::Manual),
+            alpha: Some(3.5),
+        })));
+        assert_eq!(dflash_widths(&[7, 9], &p).unwrap().0, vec![1, 3, 7]);
+        p.non_speculative = true;
+        assert!(dflash_widths(&[7, 9], &p).unwrap().0.is_empty());
     }
 }

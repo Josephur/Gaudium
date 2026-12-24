@@ -787,7 +787,7 @@ Serve options:
                         picked on the host from the logits, over every generated
                         token, reasoning included. It keeps the drafter with
                         DSpine and DFlash2 chain drafters on Qwen3 / Qwen3.5 /
-                        Qwen3.8 and with Muse Glimmer Direct on one lane, and
+                        Qwen3.8 and with Muse Glimmer Direct on its lanes, and
                         decodes at K=0 elsewhere; the tokens are the same
                         (docs/server.md). Structured output is chat
                         response_format json_object / json_schema, function tools
@@ -843,9 +843,13 @@ Serve options:
                         them; a request's reasoning_effort goes to the nearest one
   --precision <id=p>    Weight precision of model <id>: auto (default), bf16, fp8 (a
                         BF16 checkpoint is quantised at load per output channel; give
-                        its activation-scale table with --fp8-act) or hybrid-moe-fp8
+                        its activation-scale table with --fp8-act), hybrid-moe-fp8
                         (alias moe-fp8; Qwen4-MoE only: BF16 dense projections and
                         shared MLP with FP8 routed experts; refused on other families)
+                        or lbf16 (opt-in lossless BF16 compression, 1-lane Direct
+                        Muse Glimmer only: ~10.9 GiB less card memory, bit-exact
+                        tokens, 0.73-0.77x decode and 0.71-0.83x prefill speed of
+                        raw BF16; refused on other routes)
   --lm-head <id=p>      Readout-matrix (lm_head) precision of model <id>: bf16 (default),
                         fp8 or fp8-amax (opt-in FP8 codes for an untied Qwen3-family or
                         Qwen4-MoE model with FP8 weights or hybrid-moe-fp8: half the
@@ -890,7 +894,9 @@ Serve options:
                         pixels is scaled down to fit them; Gemma 4: an image is resized
                         to whole 48x48-pixel soft tokens of 9 patches, at most N/9 and
                         at most the checkpoint's own budget). The tower's device memory
-                        grows with N^2 (about 160 bytes x N^2: 2.5 GiB at 4096)
+                        grows with N^2 (about 160 bytes x N^2: 2.5 GiB at 4096).
+                        It bounds the images of every model and asks for none: only
+                        --model-vision keeps them where they do not fit
   --vision-max-tokens <N>  Image tokens one request may hold, all images and video
                         frames together (default: 16384; 10 KiB of device memory each).
                         The oldest images beyond it are left out with a note in the
@@ -912,10 +918,16 @@ Serve options:
                         text only, or host (optional :N patch cap) to run the image path
                         on the host CPU from system RAM with zero HBM planned for vision
                         (Qwen4-MoE, Qwen3.5 / 3.8 and Muse Glimmer; dynamic host working memory per
-                        image, bounded by --vision-host-mb and available host RAM)
+                        image, bounded by --vision-host-mb and available host RAM).
+                        A Direct model whose images are only the default is served
+                        without them (and without audio) where they do not fit, or where
+                        several lanes would give up their last kept prompt position or a
+                        wide prompt tile for them; a line at the start says so. With
+                        <N> or host here they stay, or the start is refused
   --vision-host         Run supported vision towers (Qwen4-MoE, Qwen3.5 / 3.8, Muse Glimmer) on the
                         host CPU by default with zero HBM reserved (overridden per model
-                        by --model-vision)
+                        by --model-vision, which also asks for images: this says only
+                        where they run)
   --vision-host-mb <N>  Host RAM budget in MiB for one host-vision image encode (default:
                         0 = automatic against available host/cgroup memory minus reserve;
                         images exceeding the budget are refused with HTTP 400)
@@ -943,7 +955,12 @@ Serve options:
                         hybrids, K=0, DSpine or DFlash2; its K=0 stream is the reference of its
                         drafter. fp8 uses <model_dir>-gaudium-pc/kv_scales.txt when present
                         or falls back to analytical Cauchy-Schwarz bounds. A Direct
-                        Qwen3.8 owner takes fp8 from 8192 positions, and no table.
+                        Qwen3 or Qwen3.8 owner takes fp8 from 8192 positions a lane,
+                        on one lane or several, and no table. With FP8 weights its
+                        default is bf16-fp8: BF16 keys and FP8 values, which take a
+                        quarter less memory and read long prompts faster than
+                        bf16, which is closer to the BF16 model. With
+                        --embeddings the default stays bf16
                         Gemma 4 Direct takes fp8 for its global layers, and no table
   --kv-scales <id=file> K/V calibration of model <id>: path or 'auto' for calibration-free
                         analytical bounds (default: <model_dir>-gaudium-pc/kv_scales.txt
@@ -973,8 +990,9 @@ Serve options:
                         became text and how many faded). Read-only: the tokens are the
                         same with it on or off. /props says ghost_drafts when it is on;
                         the Web UI then offers it in its settings. Requests that do not
-                        ask are unchanged. Chain DSpine / MTP steps of the Qwen engine
-                        without --parallel; other engines send no drafts
+                        ask are unchanged. On Direct every model that drafts shows them,
+                        also with --parallel. Of the graph engines only the Qwen one
+                        does, for chain DSpine / MTP steps without --parallel
   --xray                Offer the Web UI's X-ray mode (default: off): the page then shows
                         a toggle that asks for logprobs with each reply and shades every
                         token by the model's confidence, with the alternatives on hover
@@ -1206,8 +1224,9 @@ Engine environment variables:
                         workers of Direct models that route experts. Unset:
                         they inherit SCAL_CFG_OVERRIDE_PATH and
                         HABANA_SCAL_BIN_PATH. Needed beside --mme-buckets-v2.
-                        An --ik2-direct model with several lanes has 224 MiB for
-                        commands instead of 128: the server makes it a private
+                        An --ik2-direct model or Qwen3.6-35B-A3B on several
+                        lanes has 224 MiB for commands instead of 128: the
+                        server makes it a private
                         copy of a profile with the NIC image. One without that
                         image needs a config-wide.json.
   GAUDIUM_LANE_STORES   0 = several lanes of Direct Qwen3.8, Qwen4, Muse Glimmer
@@ -1348,24 +1367,6 @@ Qwen prefill environment variables:
                         finish without dispatch barriers. Default on: more merges are
                         scored with the barrier after every 64 matrix descriptors (only
                         the issue order changes; token-identical).
-  GAUDIUM_DIRECT_SEED_ROUNDS  0 = add the identity in each series round after the GDN
-                        solve on the TPC. Default on: each round's product is added to an
-                        identity block in memory (token-identical).
-  GAUDIUM_DIRECT_SEED_HALF  0 = reduce each DeltaNet delta product over all 128 rows.
-                        Default on: it skips the 64 rows the coeff kernel stores as
-                        zero (token-identical).
-  GAUDIUM_DIRECT_KH_GRAMS  0 = compute the DeltaNet K·Kᵀ and Q·Kᵀ products once per value
-                        head. Default on: once per key head, which every value head of
-                        that key head reads (token-identical).
-  GAUDIUM_DIRECT_SRAM_PROB  0 = store the long-context attention probabilities of
-                        512-row prompt tiles in HBM. Default on: two alternating SRAM
-                        slots hold them between softmax and the value product
-                        (token-identical).
-  GAUDIUM_DIRECT_SRAM_SCORES  0 = keep the BF16 attention scores of 512-row prompt
-                        tiles in HBM. Default on (with SRAM_PROB and FP8_VALUES): the
-                        two SRAM slots hold the scores instead, each head's attention
-                        runs as two halves of its query heads, and the probabilities
-                        go to HBM; 512 more command pages (token-identical).
   GAUDIUM_DIRECT_DRAFT_SKIP  0 = compute the drafter context of every paired
                         512-row prompt tile. Default on: a tile whose drafter ring rows
                         a later tile of the same prompt overwrites skips that pass
@@ -1377,26 +1378,13 @@ Qwen prefill environment variables:
   GAUDIUM_DIRECT_PROMPT_LOOKUP  0 = disable lossless host suffix prompt lookup
                         in Direct speculative decoding. Default 5 (minimum suffix
                         match length; 4..=32 = custom minimum; token-identical).
-  GAUDIUM_DIRECT_FP8_VALUES  0 = convert the V pages of every long-context attention
-                        program of a 512-row prompt tile to FP8 again. Default on:
-                        an FP8 copy of the attention V caches is kept, half their size
-                        in HBM, and each tile converts only the pages it changed
-                        (token-identical).
-                        Muse Glimmer with FP8 weights: 0 = BF16 attention
+  GAUDIUM_DIRECT_FP8_VALUES  0 = Muse Glimmer with FP8 weights keeps BF16 attention
                         probabilities and V caches. Default on: both are FP8 for prompt
                         tiles, single tokens, drafted blocks and long-context lanes.
-  GAUDIUM_DIRECT_VALUE_ROWS  0 = convert the whole page of each 512-row prompt tile
-                        in the FP8 copy of the attention V caches. Default on (with
-                        FP8_VALUES): each tile converts only its own rows, and a page's
-                        other rows once, when a tile first reaches it (token-identical).
-  GAUDIUM_DIRECT_QUERY_FUSE  0 = scale the queries of paired 512-row prompt tiles
-                        in a pass of their own after each attention prep. Default on
-                        (with TALL_GLUE): the prep scales them and stores them in the
-                        attention workspace itself (token-identical).
   GAUDIUM_DIRECT_CSTAT  0 = store one maximum and one sum vector per row in the
-                        softmax statistics of 512-row prompt attention. Default on
-                        (with SRAM_SCORES): three vectors per 64-row block, which the
-                        folds read instead (bit-identical unless a score is NaN).
+                        softmax statistics of 512-row prompt attention. Default on:
+                        three vectors per 64-row block, which the folds read instead
+                        (bit-identical unless a score is NaN).
   GAUDIUM_DIRECT_DEVICE_CURSORS  0 = upload the page cursors of paired 512-row
                         prompt tiles from the host before each tile's attention
                         pages. Default on (with TALL_GLUE): each tile's query work
@@ -1406,7 +1394,7 @@ Qwen prefill environment variables:
                         that starts fewer than 2048 keys into its last page copies
                         that page's visible keys and values aside and attends to
                         those only (token-identical).
-  GAUDIUM_DIRECT_TALL_GLUE  0 = run the query scaling, fold and output copy of each
+  GAUDIUM_DIRECT_TALL_GLUE  0 = run the query copy, fold and output copy of each
                         attention layer of paired 512-row prompt tiles as programs
                         of their own. Default on: the sections around the layer's
                         pages carry them (token-identical).
@@ -1424,10 +1412,6 @@ Qwen prefill environment variables:
                         On a routed server it applies to every Qwen4 Direct alias
                         and no other, with or without a drafter, at any context.
                         The lanes of --parallel always read prompts this way.
-  GAUDIUM_DIRECT_BLOCK_GDN  0 = run the DeltaNet recurrence of Direct Qwen3.6 prompt
-                        tiles one row at a time, as replies do. 1 (default) =
-                        four rows at a time, which is faster and rounds
-                        differently.
   GAUDIUM_Q4_DIRECT_PROMPT_BLOCK  Rows of a prompt that one-lane Qwen4 Direct reads
                         in one pass: several 512-row tiles whose routed experts
                         see the rows of all of them at once. 1024 or 2048
@@ -1476,9 +1460,11 @@ Generate options:
   --q3-direct <H6>      Direct-SCAL for Qwen3.8-27B, Qwen3.6-35B-A3B and Qwen3-8B on
                         Linux x86-64.
                         Qwen3-8B runs in BF16 or, with --precision fp8 and a
-                        table from --fp8-calibrate, with FP8 weights over BF16 KV.
-                        --parallel lanes run either format at K=0 and take
-                        the context one lane takes. With lanes, either
+                        table from --fp8-calibrate, with FP8 weights. Those
+                        of Qwen3-8B and Qwen3.8-27B go with BF16 keys and FP8 values;
+                        --kv-cache bf16 or fp8 asks for another K/V.
+                        --parallel lanes run either format, up to 8 of them
+                        with a drafter, and take the context one lane takes. With lanes, either
                         model reads a prompt in the tiles of one lane, with a decode
                         step of the other lanes after each, on caches of their own
                         beside the lanes'. A lane keeps the rows of its last prompt
@@ -1496,11 +1482,13 @@ Generate options:
                         a vision tower (--no-vision: text only).
                         Qwen3.6-35B-A3B answers text and images on one lane, without a
                         drafter or with its DFlash2 drafter in BF16 (--spec dflash2
-                        --draft-model DIR, seven drafts a step). It runs in BF16 or,
+                        --draft-model DIR, seven drafts a step), or on 2, 3, 4 or 8
+                        lanes (--parallel) without one, where a lone user waits
+                        2 to 7 % longer for a token. It runs in BF16 or,
                         with --precision fp8 and such a table, with FP8 weights over
                         BF16 KV: any context that is a multiple of 4096 up to 262144.
                         For Qwen3.8-27B:
-                        Use BF16 or FP8 with BF16 KV and head. A single lane
+                        Use BF16 or FP8 weights with a BF16 head. A single lane
                         supports any context that is a multiple of 4096 up to
                         262144; above 4096 it runs the 262144-position programs,
                         with K/V caches sized to the context in 16384-row groups.
@@ -1516,7 +1504,8 @@ Generate options:
   --q3-direct-model <id> With --serve, select a Direct Qwen3, 3.6 or 3.8 alias by
                         ID. Repeat for BF16 and FP8. Use --draft-model id=path
                         for DSpine or DFlash2, known by its config.json
-                        (none: K=0), and --model-vision id=<N>, host or off. A staged
+                        (none: K=0; up to 8 lanes draft together, 7 tokens each
+                        a step), and --model-vision id=<N>, host or off. A staged
                         --direct-nic profile is needed for NIC taps only.
   --direct-nic-profile stage <nic> <dir>  Stage a guarded NIC with stock compute.
   --direct-nic-profile preflight <dir>    Verify a staged profile offline.
@@ -1527,7 +1516,8 @@ Generate options:
                         compute firmware (--q3-direct, --mg-direct, --g4-direct).
                         Several lanes have all three with --q3-direct-model,
                         --mg-direct-model and --g4-direct-model.
-                        Qwen3.6-35B-A3B takes them from
+                        Qwen3.6-35B-A3B and Inkling 2 (--ik2-direct), one lane
+                        each, take the image from
                         GAUDIUM_DIRECT_ROUTED_PROFILE instead.
                         With no taps,
                         just verify the profile. Without a profile, use stock NICs.
@@ -1535,10 +1525,11 @@ Generate options:
                         carries another MME image.
   --q3-direct-nic <dir> The older spelling of --direct-nic, for --q3-direct only.
   --q4-direct <H6>      Direct-SCAL for Qwen4-35B-A3B on Linux x86-64.
-                        One lane takes text and images (encoded on the card, or on
-                        the host with --model-vision id=host) at any multiple of
-                        4096 through 1048576, subject to HBM, with DFlash2, a
-                        DFusion seed or no drafter (K=0).
+                        One lane takes any multiple of 4096 tokens through
+                        1048576, subject to HBM, with DFlash2, a DFusion seed or
+                        no drafter (K=0). One lane and several take text, images
+                        and videos (encoded on the card, or on the host with
+                        --model-vision id=host).
                         With --dfusion-file, omit --draft-model to learn a seed.
                         It runs with --q4-direct-g2r1 reports and
                         --q4-direct-plan token, which are the defaults.
@@ -1606,7 +1597,11 @@ Generate options:
                         With reports, windowed and tpc-trains stream within credits.
                         Rows selected by --profile-steps use the traced submission.
   --mg-direct <H6>      Direct-SCAL for Muse-Glimmer-1.5-30B on Linux x86-64.
-                        BF16 or FP8 dense weights (--precision fp8) on 1 to 64 lanes.
+                        BF16 or FP8 dense weights (--precision fp8) on 1 to 64 lanes,
+                        or lossless compressed BF16 (--precision lbf16, 1 lane only:
+                        ~10.9 GiB less card memory, bit-exact BF16 tokens, 0.73-0.77x
+                        decode and 0.71-0.83x prefill speed of raw BF16, cached under
+                        <model>-gaudium-pc/lbf16).
                         One lane holds up to 1048576 tokens of text or images, two or
                         more lanes a multiple of 512 tokens each. Up to
                         16 lanes, and any lane above 8192 tokens, read keys in 16384-key
@@ -1674,7 +1669,7 @@ Generate options:
                         accepted. Omit both to learn a seed with DFusion.
   --mg-direct-model <id> With --serve, select a Direct Muse Glimmer alias.
                         Repeat for more IDs. Use --draft-model id=dir for its
-                        assistant. Only one lane supports drafting.
+                        assistant, on one lane or up to 16.
   --mg-direct-verify <model> <ref> <kernels> <H6>  Verify Muse Glimmer Direct-SCAL
                         kernels, layers and full-model logits against CPU references
                         (opens the leased card; no server).
@@ -1719,14 +1714,18 @@ Generate options:
                         hold is refused with its bytes. A follow-up turn resumes at
                         the last kept multiple of the prompt tile, 1024 tokens where
                         it fits (--prefix-cache positions, as many as fit behind the
-                        context). Images, FP8 dense weights and the NIC taps are
-                        refused so far. The MME image is the one that routes
+                        context). FP8 dense weights are refused so far.
+                        With --direct-nic it has the NIC taps, on one lane and on
+                        several. The MME image is the one that routes
                         experts (docs/g2cfirm.md, GAUDIUM_DIRECT_ROUTED_PROFILE).
                         With --serve, --ik2-direct-model <id> selects an Inkling 2
                         alias it serves (repeatable); with --draft-model
                         <id>=mtp it drafts with the checkpoint's own drafter, and
                         with --parallel its lanes share steps where that makes
-                        more tokens a second than steps of their own.
+                        more tokens a second than steps of their own. The server
+                        takes images on every lane, with and without the drafter,
+                        encoded on the card (--vision-max-patches up to 8188, or
+                        --model-vision <id>=card:<patches>), and no video.
   --ik2-direct-batch    Run standalone Inkling 2 Direct-SCAL generation, one lane,
                         greedy, with --model <dir>, --kernels <dir>, --h6 <file> and
                         --prompts <file> (JSONL, prompt_ids or prompt). --out <file>
@@ -2114,9 +2113,13 @@ Generate options:
                         at load per output channel, and so is a GGUF model of any tensor
                         type, decoded first; needs the model's table from --fp8-calibrate.
                         FP8 is a precision of its own: its K=0 stream is not the BF16 one),
-                        or hybrid-moe-fp8 (alias moe-fp8; Qwen4-MoE only: BF16 dense
+                        hybrid-moe-fp8 (alias moe-fp8; Qwen4-MoE only: BF16 dense
                         projections, hyper-connections, PLE and shared MLP with FP8 routed
-                        experts; refused on other families and with --fp8-calibrate).
+                        experts; refused on other families and with --fp8-calibrate), or
+                        lbf16 (opt-in lossless BF16 weight compression, 1-lane Direct
+                        Muse Glimmer only: ~10.9 GiB less card memory, bit-exact BF16
+                        tokens, 0.73-0.77x decode and 0.71-0.83x prefill speed of raw
+                        BF16, cached under <model>-gaudium-pc/lbf16; refused elsewhere).
                         A Gemma 4 model given --fp8-act runs FP8 under auto
   --ple-tier <SPEC>       Qwen4 PLE storage: auto, hbm, ram, nvme or a comma-separated
                         split such as hbm:20%,ram:50%,nvme or ram:16g,nvme. On Direct
@@ -2141,8 +2144,9 @@ Generate options:
                         packed INT4-V with per-64-group BF16 scales, 392 B/pos/head). Dense
                         Qwen3.5 / 3.8 hybrids, K=0, DSpine or DFlash2; its K=0 stream is the
                         reference of its speculation; prefill runs 256-row tiles.
-                        A Direct Qwen3.8 owner takes fp8 from 8192 positions, without
-                        a table, and keeps its 512-row prompt tiles
+                        A Direct Qwen3 or Qwen3.8 owner takes fp8 from 8192 positions,
+                        without a table, and keeps its 512-row prompt tiles. With
+                        FP8 weights its default is bf16-fp8: BF16 keys and FP8 values
                         Gemma 4 Direct takes fp8 for its global layers, without a table;
                         its sliding rings stay BF16
   --kv-scales <file>    K/V calibration table path for --kv-cache fp8, or 'auto' to force
@@ -2401,12 +2405,12 @@ or reads it to rewrite a file.
 | `GAUDIUM_MG_STAGE_PREFIX` | `engine::muse_glimmer::vision::tests::encoder_stages_match_hf` (`--ignored`) | Path prefix of stage-by-stage `.npy` reference dumps for the Muse Glimmer vision tower check. |
 | `GAUDIUM_MG_TEST_IMAGE` | `engine::muse_glimmer::vision::tests::{encoder_matches_hf_reference,encoder_stages_match_hf}` (`--ignored`) | Input test image path fed to the Muse Glimmer vision encoder reference tests. |
 | `GAUDIUM_MG_VISION_REF` | `engine::muse_glimmer::vision::tests::encoder_matches_hf_reference` (`--ignored`) | Path to the `.f32` reference output tensor from Hugging Face for the Muse Glimmer vision encoder. |
-| `GAUDIUM_VIT_MODEL` | the `card_encoder_matches_the_host` tests of `engine::direct_vit::qwen_vl` and `engine::muse_glimmer::vision`, `engine::gemma4::direct::image::tests::card_tower_matches_a_reference`, `engine::direct_vit::card_tests::card_times_of_the_parts_of_a_layer` (`--ignored`) | A checkpoint directory with a Qwen-VL or the Muse Glimmer vision tower, whose encoder on the card must match the one on the host, or of the Gemma 4 31B, whose soft tokens must match the reference rows of `GAUDIUM_VIT_REFS`. Needs the card, the kernels directory and `GAUDIUM_H6`. |
+| `GAUDIUM_VIT_MODEL` | the `card_encoder_matches_the_host` tests of `engine::direct_vit::qwen_vl` and `engine::muse_glimmer::vision`, `card_tower_matches_a_reference` of `engine::gemma4::direct::image::tests` and `engine::inkling2::direct::image::tests`, `engine::direct_vit::card_tests::card_times_of_the_parts_of_a_layer` (`--ignored`) | A checkpoint directory with a Qwen-VL or the Muse Glimmer vision tower, whose encoder on the card must match the one on the host, or of the Gemma 4 31B or Inkling 2, whose soft tokens must match the reference rows of `GAUDIUM_VIT_REFS`. Needs the card, the kernels directory and `GAUDIUM_H6`. |
 | `GAUDIUM_VIT_OUT` | `engine::direct_vit::qwen_vl::tests::card_encoder_matches_the_reference` (`--ignored`) | A directory that gets the card's rows of every picture, as `f32`; optional |
 | `GAUDIUM_VIT_PATCHES` | `engine::direct_vit::qwen_vl::tests::card_times_of_a_picture` (`--ignored`) | The largest picture, in patches, the timed encoder has programs for; 8,192 without it |
-| `GAUDIUM_VIT_REFS` | `engine::gemma4::direct::image::tests::card_tower_matches_a_reference` (`--ignored`) | The output directory of `tests/data/vision/gemma4/make_gemma4_refs.py` for that checkpoint. The test leaves its own soft tokens beside them (`<stem>.got.bf16`, for `cmp_soft.py`). |
+| `GAUDIUM_VIT_REFS` | `card_tower_matches_a_reference` of `engine::gemma4::direct::image::tests` and `engine::inkling2::direct::image::tests` (`--ignored`) | Gemma 4: the output directory of `tests/data/vision/gemma4/make_gemma4_refs.py` for that checkpoint. The test leaves its own soft tokens beside them (`<stem>.got.bf16`, for `cmp_soft.py`). Inkling 2: a directory of pictures `<stem>.png`, each with `<stem>.tower.f32`, the rows a 32-bit run of the original vision tower makes of it. |
 | `GAUDIUM_VIT_IMAGE` | the `card_encoder_matches_the_host` tests of `engine::direct_vit::qwen_vl` and `engine::muse_glimmer::vision` (`--ignored`) | The PPM image those checks shrink to two sizes and encode. |
-| `GAUDIUM_H6` | the `card_encoder_matches_the_host` tests of `engine::direct_vit::qwen_vl` and `engine::muse_glimmer::vision`, `engine::gemma4::direct::image::tests::card_tower_matches_a_reference`, `engine::direct_vit::card_tests::card_times_of_the_parts_of_a_layer` (`--ignored`) | The H6 coefficient file those checks install in their session. |
+| `GAUDIUM_H6` | the `card_encoder_matches_the_host` tests of `engine::direct_vit::qwen_vl` and `engine::muse_glimmer::vision`, `card_tower_matches_a_reference` of `engine::gemma4::direct::image::tests` and `engine::inkling2::direct::image::tests`, `engine::direct_vit::card_tests::card_times_of_the_parts_of_a_layer` (`--ignored`) | The H6 coefficient file those checks install in their session. |
 | `GAUDIUM_UPDATE_KERNEL_SOURCES` | `tests/direct_kernel_sources.rs` | `1` = record the current sources of the pinned Direct kernels in `kernels/tpc/direct_sources.txt`. It takes the rebuilt kernel directory and refuses objects without a pin. |
 | `GAUDIUM_UPDATE_REFERENCE` | `tests/reference_docs.rs` | `1` = rewrite the copy of the help text on this page from the binary instead of failing when it differs. |
 

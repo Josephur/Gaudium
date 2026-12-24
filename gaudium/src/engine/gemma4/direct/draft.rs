@@ -9,6 +9,7 @@
 use super::plan::{Draft, Layout, STEP_ROWS};
 use super::program::{chunks_of, groups, Emit};
 use super::runtime::{kv8_table, put, put_mat, spread, set, submit, Prepare, Resident, Result};
+use crate::engine::direct_lane_drafts::word_at;
 use crate::engine::direct_load::Pool;
 use crate::engine::direct_spare::{ByWidth, LeftOut};
 use crate::engine::gemma4::spec::{pack_assist_weight, G4Assist, G4Drafter, G4SpecCfg};
@@ -188,11 +189,6 @@ pub(super) struct Drafted {
     pub(super) drafts: Vec<u32>,
     /// The target's greedy choice behind the token and behind each draft.
     pub(super) picks: Vec<u32>,
-}
-
-/// The word at byte `at` of what the host read back.
-pub(super) fn word_at(raw: &[u8], at: usize) -> std::result::Result<u32, &'static str> {
-    raw.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes).ok_or("a short draft readback")
 }
 
 impl Resident {

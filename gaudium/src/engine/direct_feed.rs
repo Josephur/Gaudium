@@ -4,6 +4,7 @@
 //! engine in its own process.
 use super::direct_wire::{bad, Link};
 use super::GenParams;
+use crate::ghost::GhostDraft;
 use crate::live_report::{LaunchEvent, LaunchKind, LiveReporter, ProfileHandle};
 use std::io;
 
@@ -72,6 +73,22 @@ impl Link {
     }
 }
 
+/// What a request that has `generated` tokens is shown of the `drafts` a worker sent.
+// TODO(rusty-bends-overhaul): only a request that asked is shown drafts, behind its first token, and
+// only words of the vocabulary, no more than the tokens it still takes.
+pub(super) fn shown(p: &GenParams, vocab: usize, generated: u64, drafts: &[i32]) -> io::Result<Option<GhostDraft>> {
+    if p.ghost.is_none() {
+        return Err(bad("unsolicited worker drafts"));
+    }
+    if generated == 0 {
+        return Err(bad("worker drafts before the first token"));
+    }
+    // (a drafter that proposes an id that is no word ends the preview there, not the request)
+    let words = drafts.iter().take_while(|&&id| id >= 0 && (id as usize) < vocab).count();
+    let shown = GhostDraft::of(&drafts[..words], p.max_new.saturating_sub(generated));
+    Ok(shown.map(|d| GhostDraft { width: drafts.len() as u64, ..d }))
+}
+
 /// The parent's side: the reporter the server reads.
 pub(super) struct Feed {
     live: LiveReporter,
@@ -127,13 +144,9 @@ impl Feed {
 
     /// Shows the request the drafts of the step whose tokens come next.
     pub(super) fn drafts(p: &GenParams, vocab: usize, generated: &[i32], drafts: &[i32]) -> io::Result<()> {
-        let tap = p.ghost.as_ref().ok_or_else(|| bad("unsolicited worker drafts"))?;
-        let last = *generated.last().ok_or_else(|| bad("worker drafts before the first token"))?;
-        if drafts.iter().any(|&id| id < 0 || id as usize >= vocab) {
-            return Err(bad("worker drafts outside the vocabulary"));
+        if let Some(d) = shown(p, vocab, generated.len() as u64, drafts)? {
+            p.ghost.iter().for_each(|tap| tap.emit(&d));
         }
-        let block: Vec<i32> = std::iter::once(last).chain(drafts.iter().copied()).collect();
-        tap.preview_inputs(&block, p.max_new.saturating_sub(generated.len() as u64));
         Ok(())
     }
 
@@ -212,7 +225,11 @@ mod tests {
         Feed::drafts(&p, 100, &[1, 2], &[7, 8, 9]).unwrap();
         assert_eq!(*seen.lock().unwrap(), [vec![7, 8, 9]]);
         assert!(Feed::drafts(&p, 100, &[], &[7]).is_err());
-        assert!(Feed::drafts(&p, 100, &[1], &[100]).is_err());
+        Feed::drafts(&p, 100, &[1], &[100, 7]).unwrap();
+        Feed::drafts(&p, 100, &[1], &[-1]).unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        let cut = shown(&p, 100, 1, &[7, 8, 100, 9]).unwrap().unwrap();
+        assert_eq!((cut.ids, cut.width), (vec![7, 8], 4));
         assert!(Feed::drafts(&GenParams::default(), 100, &[1], &[7]).is_err());
     }
 }

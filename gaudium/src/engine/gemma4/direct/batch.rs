@@ -22,7 +22,7 @@ use super::image::Placed;
 use super::kernels::{Bind, Kernels, Sight};
 use super::media::Media;
 use super::plan::{Acts, LaneLayout, Layout, Round, Seat, CHUNK, LINE, STEP_ROWS, TILE};
-use super::draft::{word_at, Steps};
+use super::draft::Steps;
 use super::program::{chunks_of, coarse, Emit, Prog};
 use super::reuse::{self, rows, INTERVAL};
 use super::runtime::{set, Prepare, Resident, Result};
@@ -31,10 +31,10 @@ use crate::engine::direct_batch_pick::{HostRows, Lane};
 use crate::engine::direct_batch_worker::{request_widths, BatchLaneAdmit, BatchLaneServer, LaneServer, Reply, Stepped};
 use crate::engine::direct_files::Files;
 use crate::engine::direct_host::{self, Copies, HostSide};
+use crate::engine::direct_lane_drafts::{line, round_reply, round_words, Drafting};
 use crate::engine::direct_lanes::{Ask, LaneEngine, LaneLoop, LanePace, LaneStage, Refused, StagePairs, Stride, Verified, Way};
 use crate::engine::direct_owner::{self, Owner};
 use crate::engine::direct_spare::{ByWidth, LeftOut};
-use crate::engine::gemma4::spec::G4Widths;
 use crate::engine::insight::direct::lanes::{LaneEvent, StepPlanes};
 use crate::engine::lane_reuse::{Kept, Shelves};
 use crate::engine::lane_media::Fault;
@@ -362,17 +362,6 @@ struct Engine {
     steer: Option<crate::engine::direct_steer::LaneSteerState>,
 }
 
-/// How a lane drafts.
-#[derive(Default)]
-struct Drafting {
-    /// How many tokens its next step drafts (`None`: its request drafts none).
-    policy: Option<G4Widths>,
-    /// The row the drafter goes on from, among the lanes' states.
-    state: u32,
-    /// The drafts of its last step and the milliseconds that took.
-    last: (u32, f64),
-}
-
 impl Engine {
     fn check_steer_fault(&self) -> Result<()> {
         if let Some(st) = &self.steer {
@@ -413,9 +402,7 @@ impl Engine {
             let (pos, own) = (u32::try_from(ask.pos)?, &self.drafting[ask.lane]);
             (at[ask.lane], ends[ask.lane]) = (pos, Some(pos + rows as u32 - 1));
             (states[ask.lane], tokens[ask.lane]) = (own.state, u32::try_from(ask.last)?);
-            // (a row costs a step of all lanes the same whether a draft is in it or not)
-            let k = own.policy.as_ref().filter(|_| ask.left > 1).map(|p| p.widest() as u32);
-            ks[ask.lane] = k.and_then(|k| self.resident.draft_room(Some(ask.lane), pos, k)).unwrap_or(0);
+            ks[ask.lane] = own.shared(ask.left).and_then(|k| self.resident.draft_room(Some(ask.lane), pos, k)).unwrap_or(0);
         }
         self.resident.put_bytes(to, &round_words(&at, &states, &tokens, rows))?;
         self.owner.lease.before_program()?;
@@ -446,7 +433,7 @@ impl Engine {
         (self.round, self.alone, self.planes) = (true, None, StepPlanes::Shared(rows as u32));
         asks.iter().map(|ask| {
             let k = ks[ask.lane];
-            self.drafting[ask.lane].last = (k, ms);
+            self.drafting[ask.lane].stepped(k, ms);
             Ok(round_reply(&raw, self.lanes(), ask.lane, rows, ask.last, k as usize)?)
         }).collect()
     }
@@ -476,7 +463,7 @@ impl Engine {
             st.bump_verified();
         }
         self.drafting[lane].state = self.state(lane)?;
-        self.drafting[lane].last = (0, from.elapsed().as_secs_f64() * 1e3);
+        self.drafting[lane].stepped(0, from.elapsed().as_secs_f64() * 1e3);
         self.planes = StepPlanes::Own { width: STEP_ROWS, odd: false };
         Ok(Some(lane))
     }
@@ -563,7 +550,7 @@ impl LaneEngine for Engine {
                 return Err(Refused(e).into());
             }
         };
-        self.drafting[lane] = Drafting { policy: (!widths.is_empty()).then(|| G4Widths::new(&widths)), ..Drafting::default() };
+        self.drafting[lane] = Drafting::of(&widths);
         self.pace.begins(lane);
         request.params.max_new = request.params.max_new.min((ctx - prompt.len()) as u64);
         if let Some(st) = &mut self.steer {
@@ -653,7 +640,7 @@ impl LaneEngine for Engine {
         let own = at.iter().all(own);
         // (own steps must be possible too: a lane that waits near the end of its context leaves the
         // others no room for a drafted step, and `verify` then takes those)
-        let round = own && at.iter().any(|x| self.drafting[x.0].policy.is_some()) && self.fits_round(at.iter().map(|x| x.1 as u32));
+        let round = own && at.iter().any(|x| self.drafting[x.0].drafts()) && self.fits_round(at.iter().map(|x| x.1 as u32));
         self.way = self.pace.way(at.iter().map(|x| x.0), own, round);
         self.way != Way::Step
     }
@@ -667,8 +654,7 @@ impl LaneEngine for Engine {
         let &Ask { lane, last, pos, left, .. } = asks.first().ok_or("a verify step without a lane")?;
         let (at, token) = (u32::try_from(pos)?, u32::try_from(last)?);
         let own = &self.drafting[lane];
-        // (the last token of a reply is no draft's to guess)
-        let k = own.policy.as_ref().filter(|_| left > 1).and_then(|p| self.resident.draft_room(Some(lane), at, p.choose() as u32));
+        let k = own.own(left).and_then(|k| self.resident.draft_room(Some(lane), at, k));
         let Some(k) = k else {
             let (mut writes, mut ids) = (vec![None; self.lanes()], vec![0; self.lanes()]);
             (writes[lane], ids[lane]) = (Some(at), token);
@@ -681,7 +667,7 @@ impl LaneEngine for Engine {
             self.resident.verify_steer_alone(k + 1, st.active_dose(lane))?;
             st.bump_verified();
         }
-        self.drafting[lane].last = (k, from.elapsed().as_secs_f64() * 1e3);
+        self.drafting[lane].stepped(k, from.elapsed().as_secs_f64() * 1e3);
         self.planes = StepPlanes::Own { width: k + STEP_ROWS, odd: false };
         let words = |v: Vec<u32>| v.into_iter().map(|x| x as i32);
         Ok(vec![Verified { input: std::iter::once(last).chain(words(out.drafts)).collect(), greedy: words(out.picks).collect() }])
@@ -700,16 +686,9 @@ impl LaneEngine for Engine {
     // TODO(rusty-bends-overhaul): the state a lane's next drafts start from is the row that chose its
     // last token.
     fn verify_done(&mut self, lane: usize, picked: &[i32], _left: usize, _params: &GenParams) -> Result<()> {
-        let accepted = picked.len().checked_sub(1).ok_or("a step without a token")?;
         // (a step of all lanes leaves its states where the lane's own steps leave theirs)
-        let (first, round) = (self.state(lane)?, self.round);
-        let own = &mut self.drafting[lane];
-        let (k, ms) = own.last;
-        own.state = first + accepted as u32;
-        if let Some(policy) = &mut own.policy {
-            policy.observe(u64::from(k), accepted, (!round).then_some(ms));
-        }
-        self.pace.took(lane, (!round).then_some(ms), picked.len());
+        let (first, own) = (self.state(lane)?, &mut self.drafting[lane]);
+        own.state = first + own.done(lane, picked.len(), self.round, &mut self.pace)? as u32;
         Ok(())
     }
 
@@ -888,36 +867,6 @@ fn step_words(at: &[u32], ids: &[u32], bytes: usize) -> Vec<u8> {
     out.resize(bytes - at.len() * LINE as usize, 0);
     at.iter().for_each(|&pos| line(&mut out, pos));
     out
-}
-
-/// A line that begins with `word`.
-fn line(out: &mut Vec<u8>, word: u32) {
-    let at = out.len();
-    out.resize(at + LINE as usize, 0);
-    out[at..at + 4].copy_from_slice(&word.to_le_bytes());
-}
-
-/// The host's words of a drafted step of all lanes, a line each: every lane's position, the state its
-/// drafts start from, and its last token in each of its `rows` (the drafts go over all but the first).
-fn round_words(at: &[u32], states: &[u32], tokens: &[u32], rows: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(at.len() * (2 + rows) * LINE as usize);
-    at.iter().chain(states).for_each(|&w| line(&mut out, w));
-    tokens.iter().for_each(|&t| (0..rows).for_each(|_| line(&mut out, t)));
-    out
-}
-
-/// What lane `lane` of `lanes` read and chose in a drafted step of `rows` rows each, `k` of them drafts:
-/// `raw` begins with the lines of the tokens and ends with the lines of the choices.
-// TODO(rusty-bends-overhaul): a lane's reply holds its own rows alone, its last token and `k` drafts.
-fn round_reply(raw: &[u8], lanes: usize, lane: usize, rows: usize, last: i32, k: usize) -> std::result::Result<Verified, &'static str> {
-    let choices = raw.len().checked_sub((lanes * rows * 4).next_multiple_of(LINE as usize)).ok_or("a short readback")?;
-    let token = |row: usize| word_at(raw, (lane * rows + row) * LINE as usize).map(|x| x as i32);
-    let choice = |row: usize| word_at(raw, choices + (lane * rows + row) * 4).map(|x| x as i32);
-    if lane >= lanes || k >= rows {
-        return Err("rows of another lane");
-    }
-    let input = std::iter::once(Ok(last)).chain((1..=k).map(token)).collect::<std::result::Result<_, _>>()?;
-    Ok(Verified { input, greedy: (0..=k).map(choice).collect::<std::result::Result<_, _>>()? })
 }
 
 /// A Gemma 4 load that serves several lanes.
@@ -1390,23 +1339,6 @@ mod tests {
         assert!(programs.drafts(&[4]).is_empty());
         programs.add_alone(&k, &l, [1], None, &mut Names { room: true }, &mut LeftOut::default()).unwrap();
         assert_eq!(programs.drafts(&[4]), [4]);
-    }
-
-    #[test]
-    fn a_drafted_steps_words_reach_and_leave_the_lanes_that_asked() {
-        let out = round_words(&[5, 6], &[7, 8], &[1, 2], 3);
-        let words: Vec<u32> = out.chunks(LINE as usize).map(|l| word_at(l, 0).unwrap()).collect();
-        assert_eq!(words, [5, 6, 7, 8, 1, 1, 1, 2, 2, 2]);
-        // the tokens come back with drafts over them, then a line of other words, then the choices
-        let mut raw = Vec::new();
-        [1, 11, 12, 2, 21, 22, 99].into_iter().for_each(|w| line(&mut raw, w));
-        let at = raw.len();
-        (100..106u32).for_each(|w| raw.extend(w.to_le_bytes()));
-        raw.resize(at + LINE as usize, 0);
-        let of = |lane, k| round_reply(&raw, 2, lane, 3, 2, k).map(|v| (v.input, v.greedy));
-        assert_eq!(of(1, 2), Ok((vec![2, 21, 22], vec![103, 104, 105])));
-        assert_eq!(of(1, 0), Ok((vec![2], vec![103])));
-        assert!(of(2, 0).is_err() && of(0, 3).is_err());
     }
 
     #[test]

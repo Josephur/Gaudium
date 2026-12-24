@@ -21,7 +21,7 @@
 use super::{
     abi::{Bound, Texts},
     catalog::Slots,
-    layout::{ModelLayout, DRAFT_SELECT_GEOM},
+    layout::{DraftLayout, ModelLayout, PrefillScratch, DRAFT_SELECT_GEOM},
     product::Dense,
     runtime::{append_head_nodes, append_part, DraftDags, ResidentModel},
     Result, DG_FC_IN, DG_KP, DG_KV_DIM, DG_LAYERS, DG_MASK_TOKEN, DG_Q_DIM, HEAD_DIM,
@@ -38,7 +38,7 @@ use crate::sampler::DevSampleParams;
 use g2cf_exec::{
     arena::{Arena, Span},
     packets::dag::{Node, Operation},
-    runtime::dag::{DagBinder, DagSession},
+    runtime::dag::{DagBinder, DagSession, PreparedDag, ResidentBuffer},
 };
 use std::path::Path;
 
@@ -105,39 +105,65 @@ pub(super) fn read_draft_logit_scale(draft_dir: &Path) -> Result<DraftLogitScale
     parse_draft_logit_scale_json(&text)
 }
 
-type Nodes = Vec<Node>;
-
-fn push(nodes: &mut Nodes, op: Operation, after: Vec<usize>) -> usize {
-    let id = nodes.len();
-    nodes.push(Node { op, after });
-    id
+/// The rows of the drafter's programs, as [`super::runtime::StepViews`] has them: what takes each row by
+/// itself runs once over the rows of every lane; the convolutions, which read the row before, and the
+/// attention run for each lane.
+pub(super) struct DraftViews<'a> {
+    /// The kernels over the rows of one lane, and of all.
+    one: Slots,
+    wide: Slots,
+    all: &'a ModelLayout,
+    lanes: &'a [ModelLayout],
 }
 
-fn gemms(
-    nodes: &mut Nodes,
-    d: Dense,
-    bufs: [g2cf_exec::arena::Span; 3],
-    after: Vec<usize>,
-) -> Result<Vec<usize>> {
-    let ops = d.products(bufs)?;
-    let mut ids = Vec::with_capacity(ops.len());
-    for op in ops {
-        ids.push(push(nodes, op, after.clone()));
+impl<'a> DraftViews<'a> {
+    pub(super) fn one(slots: Slots, layout: &'a ModelLayout) -> Self {
+        Self { one: slots, wide: slots, all: layout, lanes: std::slice::from_ref(layout) }
     }
-    Ok(ids)
+
+    pub(super) fn joint([one, wide]: [Slots; 2], all: &'a ModelLayout, lanes: &'a [ModelLayout]) -> Self {
+        Self { one, wide, all, lanes }
+    }
+
+    fn rows(&self) -> u32 {
+        ROWS * self.lanes.len() as u32
+    }
 }
 
-fn gemm1(
-    nodes: &mut Nodes,
-    d: Dense,
-    bufs: [g2cf_exec::arena::Span; 3],
-    after: Vec<usize>,
-) -> Result<usize> {
-    let ids = gemms(nodes, d, bufs, after)?;
-    if ids.len() != 1 {
-        return Err(format!("expected 1 GEMM op for {d:?}, got {}", ids.len()).into());
+/// The operations of a drafter's program. Their edges follow from what they read and write.
+struct Emit<'a, 'b, 'k> {
+    nodes: Vec<Node>,
+    b: &'a DagBinder<'b>,
+    bound: &'a Bound<'k>,
+    texts: &'a Texts,
+}
+
+impl<'a, 'b, 'k> Emit<'a, 'b, 'k> {
+    fn new(b: &'a DagBinder<'b>, bound: &'a Bound<'k>, texts: &'a Texts) -> Self {
+        Self { nodes: Vec::new(), b, bound, texts }
     }
-    Ok(ids[0])
+
+    fn products(&mut self, ops: Vec<Operation>) {
+        self.nodes.extend(ops.into_iter().map(|op| Node { op, after: vec![] }));
+    }
+
+    fn product(&mut self, d: Dense, views: [Span; 3]) -> Result<()> {
+        self.products(d.products(views)?);
+        Ok(())
+    }
+
+    fn tpc(&mut self, slot: usize, views: &[Span]) -> Result<()> {
+        let args = self.texts.programs[slot].args(views)?;
+        self.products(vec![Operation::Tpc(self.bound.launch(self.b, slot, &args)?)]);
+        Ok(())
+    }
+
+    /// A launch with scalars of its own.
+    fn scaled(&mut self, slot: usize, views: &[Span], scalars: &[u32]) -> Result<()> {
+        let args = self.texts.programs[slot].args_with_scalars(views, scalars)?;
+        self.products(vec![Operation::Tpc(self.bound.launch_with_scalars(self.b, slot, &args, scalars)?)]);
+        Ok(())
+    }
 }
 
 /// Conservative power-of-two FP8 activation exponents for the 5-layer drafter and its
@@ -151,594 +177,248 @@ const DRAFT_KA_MLP: i32 = 1;
 const DRAFT_KA_ACT: i32 = 0;
 const DRAFT_KA_LM: i32 = 1;
 
-fn tpc_scalars(
-    nodes: &mut Nodes,
-    b: &DagBinder<'_>,
-    bound: &Bound<'_>,
-    slot: usize,
-    texts: &Texts,
-    views: &[g2cf_exec::arena::Span],
-    scalars: &[u32],
-    after: Vec<usize>,
-) -> Result<usize> {
-    let args = texts.programs[slot].args_with_scalars(views, scalars)?;
-    Ok(push(
-        nodes,
-        Operation::Tpc(bound.launch_with_scalars(b, slot, &args, scalars)?),
-        after,
-    ))
-}
-
-fn tpc(
-    nodes: &mut Nodes,
-    b: &DagBinder<'_>,
-    bound: &Bound<'_>,
-    slot: usize,
-    texts: &Texts,
-    views: &[g2cf_exec::arena::Span],
-    after: Vec<usize>,
-) -> Result<usize> {
-    let args = texts.programs[slot].args(views)?;
-    Ok(push(nodes, Operation::Tpc(bound.launch(b, slot, &args)?), after))
-}
-
-// ---------------------------------------------------------------------------
-// DAG builders (single-assignment, packed via prepare_tiled_mixed_pipeline)
-// ---------------------------------------------------------------------------
-
-fn build_fc_nodes(
-    b: &DagBinder<'_>,
-    bound: &Bound<'_>,
-    slots: Slots,
-    texts: &Texts,
-    layout: &ModelLayout,
-) -> Result<Nodes> {
-    let d = &layout.draft;
-    let mut n = Vec::with_capacity(10);
-    // Five contiguous per-tap packed NK GEMMs + binary add tree + hidden_norm.
-    let ops = super::product::fc_products(
-        layout.block.taps_cat,
-        d.fc,
-        [d.ctx_p1, d.ctx_p2, d.ctx_p3, d.ctx_p4, d.ctx_p5],
-    )?;
-    let mut g = Vec::with_capacity(ops.len());
-    for op in ops {
-        g.push(push(&mut n, op, vec![]));
+/// What the taps `taps` give the drafter: five products over them, their sum, and its norm. `p`: the products,
+/// the sums and the norm.
+fn fc_nodes(e: &mut Emit<'_, '_, '_>, d: &DraftLayout, rows: u32, taps: Span, p: [Span; 10], [add, norm]: [usize; 2]) -> Result<()> {
+    let [p1, p2, p3, p4, p5, s1, s2, s3, sum, out] = p;
+    e.products(super::product::fc_products_rows(rows, taps, d.fc, [p1, p2, p3, p4, p5])?);
+    for [a, b, to] in [[p1, p2, s1], [p3, p4, s2], [s1, s2, s3], [s3, p5, sum]] {
+        e.tpc(add, &[a, b, to])?;
     }
-    let s1 = tpc(
-        &mut n,
-        b,
-        bound,
-        slots.dg_add,
-        texts,
-        &[d.ctx_p1, d.ctx_p2, d.ctx_s1],
-        vec![g[0], g[1]],
-    )?;
-    let s2 = tpc(
-        &mut n,
-        b,
-        bound,
-        slots.dg_add,
-        texts,
-        &[d.ctx_p3, d.ctx_p4, d.ctx_s2],
-        vec![g[2], g[3]],
-    )?;
-    let s3 = tpc(
-        &mut n,
-        b,
-        bound,
-        slots.dg_add,
-        texts,
-        &[d.ctx_s1, d.ctx_s2, d.ctx_s3],
-        vec![s1, s2],
-    )?;
-    let s4 = tpc(
-        &mut n,
-        b,
-        bound,
-        slots.dg_add,
-        texts,
-        &[d.ctx_s3, d.ctx_p5, d.ctx_fc],
-        vec![s3, g[4]],
-    )?;
-    tpc(
-        &mut n,
-        b,
-        bound,
-        slots.rmsnorm_plain_rows,
-        texts,
-        &[d.ctx_fc, d.hidden_norm, d.ctx_nrm],
-        vec![s4],
-    )?;
-    Ok(n)
+    e.tpc(norm, &[sum, d.hidden_norm, out])
 }
 
-fn build_ctx_nodes(
-    b: &DagBinder<'_>,
-    bound: &Bound<'_>,
-    slots: Slots,
-    texts: &Texts,
-    layout: &ModelLayout,
-    layer: usize,
-) -> Result<Nodes> {
-    let d = &layout.draft;
+/// The keys and values of the rows `normed` in drafter layer `layer`, and by lane their way into its ring at
+/// its position.
+fn ctx_nodes(e: &mut Emit<'_, '_, '_>, l: &ModelLayout, rows: u32, [normed, k, v]: [Span; 3], lanes: &[([Span; 3], &ModelLayout)], layer: usize, prep: usize) -> Result<()> {
+    let dl = &l.draft.layers[layer];
+    e.product(Dense::draft_nk(rows, HIDDEN, DG_KV_DIM), [normed, dl.k_proj, k])?;
+    e.product(Dense::draft_nk(rows, HIDDEN, DG_KV_DIM), [normed, dl.v_proj, v])?;
+    for &([k, v, cursor], own) in lanes {
+        let ring = &own.draft.layers[layer];
+        e.tpc(prep, &[k, v, cursor, l.rope_cos, l.rope_sin, dl.k_norm, ring.k_cache, ring.v_cache])?;
+    }
+    Ok(())
+}
+
+/// Complete drafter layer (attention + dynamic convs + SwiGLU MLP) over the 2560-slot SWA ring. Ping-pongs
+/// the residual stream `str_a <-> str_b` by layer parity so every span inside the DAG is single-assignment.
+fn layer_nodes(e: &mut Emit<'_, '_, '_>, v: &DraftViews<'_>, layer: usize) -> Result<()> {
+    let (d, l, rows, wide, one) = (&v.all.draft, v.all, v.rows(), v.wide, v.one);
     let dl = &d.layers[layer];
-    let mut n = Vec::with_capacity(3);
-    let nk = gemm1(
-        &mut n,
-        Dense::draft_nk(ROWS, HIDDEN, DG_KV_DIM),
-        [d.ctx_nrm, dl.k_proj, d.ctx_k],
-        vec![],
-    )?;
-    let nv = gemm1(
-        &mut n,
-        Dense::draft_nk(ROWS, HIDDEN, DG_KV_DIM),
-        [d.ctx_nrm, dl.v_proj, d.ctx_v],
-        vec![],
-    )?;
-    tpc(
-        &mut n,
-        b,
-        bound,
-        slots.dg_ctx_prep,
-        texts,
-        &[
-            d.ctx_k,
-            d.ctx_v,
-            layout.block.cursor,
-            layout.rope_cos,
-            layout.rope_sin,
-            dl.k_norm,
-            dl.k_cache,
-            dl.v_cache,
-        ],
-        vec![nk, nv],
-    )?;
-    Ok(n)
-}
-
-fn build_dg_embed_nodes(
-    b: &DagBinder<'_>,
-    bound: &Bound<'_>,
-    slots: Slots,
-    texts: &Texts,
-    layout: &ModelLayout,
-) -> Result<Nodes> {
-    let d = &layout.draft;
-    let mut n = Vec::with_capacity(1);
-    tpc(
-        &mut n,
-        b,
-        bound,
-        slots.dg_embed,
-        texts,
-        &[layout.embed_tokens, d.ids, d.str_a],
-        vec![],
-    )?;
-    Ok(n)
-}
-
-/// Complete single-DAG drafter layer (attention + dynamic convs + SwiGLU MLP)
-/// over the 2560-slot SWA ring. Ping-pongs residual stream `str_a <-> str_b`
-/// by layer parity so every span inside the DAG is single-assignment.
-fn build_dg_layer_nodes(
-    b: &DagBinder<'_>,
-    bound: &Bound<'_>,
-    slots: Slots,
-    texts: &Texts,
-    layout: &ModelLayout,
-    layer: usize,
-) -> Result<Nodes> {
-    let d = &layout.draft;
-    let dl = &d.layers[layer];
-    let (inp, out) = if layer % 2 == 0 {
-        (d.str_a, d.str_b)
-    } else {
-        (d.str_b, d.str_a)
-    };
-    let mut n = Vec::with_capacity(42);
+    let (inp, out) = if layer.is_multiple_of(2) { (d.str_a, d.str_b) } else { (d.str_b, d.str_a) };
+    let f8 = if d.fp8 { Some((one.fp8.ok_or("missing FP8 drafter kernel slots")?, wide.fp8.ok_or("missing FP8 drafter kernel slots")?)) } else { None };
+    let dense = |k, n| if d.fp8 { Dense::draft_fp8_nk(rows, k, n) } else { Dense::draft_nk(rows, k, n) };
 
     // Attention branch: norm -> conv coefficients -> conv_in -> QKV -> SWA ring attn -> o_proj -> conv_out -> residual add.
-    let n_norm = tpc(
-        &mut n,
-        b,
-        bound,
-        slots.rmsnorm_plain_rows,
-        texts,
-        &[inp, dl.in_norm, d.nrm],
-        vec![],
-    )?;
-    let n_coef = gemm1(
-        &mut n,
-        Dense::draft_nk(ROWS, HIDDEN, DG_KP),
-        [d.nrm, dl.attn_conv_proj, d.coef_bf],
-        vec![n_norm],
-    )?;
-    let n_cast = tpc(
-        &mut n,
-        b,
-        bound,
-        slots.dg_cast,
-        texts,
-        &[d.coef_bf, d.coef_f32],
-        vec![n_coef],
-    )?;
-    let n_convin = tpc(
-        &mut n,
-        b,
-        bound,
-        slots.dg_conv_in,
-        texts,
-        &[d.nrm, d.coef_f32, dl.attn_conv_base_in, d.aux_a],
-        vec![n_norm, n_cast],
-    )?;
-    let n_q = gemm1(
-        &mut n,
-        Dense::draft_nk(ROWS, HIDDEN, DG_Q_DIM),
-        [d.aux_a, dl.q_proj, d.q_buf],
-        vec![n_convin],
-    )?;
-    let n_k = gemm1(
-        &mut n,
-        Dense::draft_nk(ROWS, HIDDEN, DG_KV_DIM),
-        [d.aux_a, dl.k_proj, d.kv_k],
-        vec![n_convin],
-    )?;
-    let n_v = gemm1(
-        &mut n,
-        Dense::draft_nk(ROWS, HIDDEN, DG_KV_DIM),
-        [d.aux_a, dl.v_proj, d.kv_v],
-        vec![n_convin],
-    )?;
-    let n_prep = tpc(
-        &mut n,
-        b,
-        bound,
-        slots.dg_attn_prep,
-        texts,
-        &[
-            d.q_buf,
-            d.kv_k,
-            d.kv_v,
-            d.cursor,
-            layout.rope_cos,
-            layout.rope_sin,
-            dl.q_norm,
-            dl.k_norm,
-            d.q_grouped,
-            dl.k_cache,
-            dl.v_cache,
-        ],
-        vec![n_q, n_k, n_v],
-    )?;
-    let n_qk = gemms(
-        &mut n,
-        Dense::dg_attn_scores(64, SWA_RING),
-        [d.q_grouped, dl.k_cache, d.scores_all[layer]],
-        vec![n_prep],
-    )?;
-    let n_sm = tpc(
-        &mut n,
-        b,
-        bound,
-        slots.dg_softmax,
-        texts,
-        &[d.scores_all[layer], d.cursor, d.probs],
-        n_qk,
-    )?;
-    let n_pv = gemms(
-        &mut n,
-        Dense::dg_attn_values(64, SWA_RING),
-        [d.probs, dl.v_cache, d.ao_grouped_all[layer]],
-        vec![n_sm],
-    )?;
-    let f8 = if d.fp8 {
-        Some(slots.fp8.ok_or("missing FP8 drafter kernel slots")?)
-    } else {
-        None
-    };
-    let n_o = if let Some(f8) = f8 {
-        let cs = 2f32.powi(DRAFT_KA_AO).to_bits();
-        let n_ung = tpc_scalars(
-            &mut n,
-            b,
-            bound,
-            f8.dg_ungroup,
-            texts,
-            &[d.ao_grouped_all[layer], d.ao_flat_fp8],
-            &[ROWS, cs],
-            n_pv,
-        )?;
-        gemm1(
-            &mut n,
-            Dense::draft_fp8_nk(ROWS, DG_Q_DIM, HIDDEN),
-            [d.ao_flat_fp8, dl.o_proj, d.o_buf],
-            vec![n_ung],
-        )?
-    } else {
-        let n_ung = tpc(
-            &mut n,
-            b,
-            bound,
-            slots.dg_ungroup,
-            texts,
-            &[d.ao_grouped_all[layer], d.ao_flat],
-            n_pv,
-        )?;
-        gemm1(
-            &mut n,
-            Dense::draft_nk(ROWS, DG_Q_DIM, HIDDEN),
-            [d.ao_flat, dl.o_proj, d.o_buf],
-            vec![n_ung],
-        )?
-    };
-    let n_convout = tpc(
-        &mut n,
-        b,
-        bound,
-        slots.dg_conv_out,
-        texts,
-        &[d.o_buf, d.coef_f32, dl.attn_conv_base_out, d.aux_b],
-        vec![n_o, n_cast],
-    )?;
-    let n_sum = tpc(
-        &mut n,
-        b,
-        bound,
-        slots.dg_add,
-        texts,
-        &[d.aux_b, inp, d.aux_c],
-        vec![n_convout],
-    )?;
+    e.tpc(wide.rmsnorm_plain_rows, &[inp, dl.in_norm, d.nrm])?;
+    e.product(Dense::draft_nk(rows, HIDDEN, DG_KP), [d.nrm, dl.attn_conv_proj, d.coef_bf])?;
+    e.tpc(wide.dg_cast, &[d.coef_bf, d.coef_f32])?;
+    for own in v.lanes {
+        let d = &own.draft;
+        e.tpc(one.dg_conv_in, &[d.nrm, d.coef_f32, dl.attn_conv_base_in, d.aux_a])?;
+    }
+    e.product(Dense::draft_nk(rows, HIDDEN, DG_Q_DIM), [d.aux_a, dl.q_proj, d.q_buf])?;
+    e.product(Dense::draft_nk(rows, HIDDEN, DG_KV_DIM), [d.aux_a, dl.k_proj, d.kv_k])?;
+    e.product(Dense::draft_nk(rows, HIDDEN, DG_KV_DIM), [d.aux_a, dl.v_proj, d.kv_v])?;
+    for own in v.lanes {
+        let (d, ring) = (&own.draft, &own.draft.layers[layer]);
+        let (scores, ao) = (d.scores_all[layer], d.ao_grouped_all[layer]);
+        e.tpc(one.dg_attn_prep, &[
+            d.q_buf, d.kv_k, d.kv_v, d.cursor, l.rope_cos, l.rope_sin, dl.q_norm, dl.k_norm, d.q_grouped, ring.k_cache, ring.v_cache,
+        ])?;
+        e.product(Dense::dg_attn_scores(64, SWA_RING), [d.q_grouped, ring.k_cache, scores])?;
+        e.tpc(one.dg_softmax, &[scores, d.cursor, d.probs])?;
+        e.product(Dense::dg_attn_values(64, SWA_RING), [d.probs, ring.v_cache, ao])?;
+        match f8 {
+            Some((f8, _)) => e.scaled(f8.dg_ungroup, &[ao, d.ao_flat_fp8], &[ROWS, 2f32.powi(DRAFT_KA_AO).to_bits()])?,
+            None => e.tpc(one.dg_ungroup, &[ao, d.ao_flat])?,
+        }
+    }
+    e.product(dense(DG_Q_DIM, HIDDEN), [if d.fp8 { d.ao_flat_fp8 } else { d.ao_flat }, dl.o_proj, d.o_buf])?;
+    for own in v.lanes {
+        let d = &own.draft;
+        e.tpc(one.dg_conv_out, &[d.o_buf, d.coef_f32, dl.attn_conv_base_out, d.aux_b])?;
+    }
+    e.tpc(wide.dg_add, &[d.aux_b, inp, d.aux_c])?;
 
     // MLP branch: post-attention norm -> conv coefficients -> conv_in -> SwiGLU -> conv_out -> residual add.
-    let n_norm2 = tpc(
-        &mut n,
-        b,
-        bound,
-        slots.rmsnorm_plain_rows,
-        texts,
-        &[d.aux_c, dl.post_attn_norm, d.nrm2],
-        vec![n_sum],
-    )?;
-    let n_coefm = gemm1(
-        &mut n,
-        Dense::draft_nk(ROWS, HIDDEN, DG_KP),
-        [d.nrm2, dl.mlp_conv_proj, d.coef_m_bf],
-        vec![n_norm2],
-    )?;
-    let n_castm = tpc(
-        &mut n,
-        b,
-        bound,
-        slots.dg_cast,
-        texts,
-        &[d.coef_m_bf, d.coef_m_f32],
-        vec![n_coefm],
-    )?;
-    let n_down = if let Some(f8) = f8 {
-        let cs = 2f32.powi(DRAFT_KA_MLP).to_bits();
-        let n_convinm = tpc_scalars(
-            &mut n,
-            b,
-            bound,
-            f8.dg_conv_in,
-            texts,
-            &[d.nrm2, d.coef_m_f32, dl.mlp_conv_base_in, d.aux_d_fp8],
-            &[ROWS, 0, DG_KP / 4, cs],
-            vec![n_norm2, n_castm],
-        )?;
-        let n_gate = gemm1(
-            &mut n,
-            Dense::draft_fp8_nk(ROWS, HIDDEN, INTER),
-            [d.aux_d_fp8, dl.mlp_gate, d.mlp_gate],
-            vec![n_convinm],
-        )?;
-        let n_up = gemm1(
-            &mut n,
-            Dense::draft_fp8_nk(ROWS, HIDDEN, INTER),
-            [d.aux_d_fp8, dl.mlp_up, d.mlp_up],
-            vec![n_convinm],
-        )?;
-        let n_swi = tpc(
-            &mut n,
-            b,
-            bound,
-            f8.swiglu_rows,
-            texts,
-            &[d.mlp_gate, d.mlp_up, dl.scale, d.mlp_act_fp8],
-            vec![n_gate, n_up],
-        )?;
-        gemm1(
-            &mut n,
-            Dense::draft_fp8_nk(ROWS, INTER, HIDDEN),
-            [d.mlp_act_fp8, dl.mlp_down, d.mlp_down],
-            vec![n_swi],
-        )?
-    } else {
-        let n_convinm = tpc(
-            &mut n,
-            b,
-            bound,
-            slots.dg_conv_in,
-            texts,
-            &[d.nrm2, d.coef_m_f32, dl.mlp_conv_base_in, d.aux_d],
-            vec![n_norm2, n_castm],
-        )?;
-        let n_gate = gemm1(
-            &mut n,
-            Dense::draft_nk(ROWS, HIDDEN, INTER),
-            [d.aux_d, dl.mlp_gate, d.mlp_gate],
-            vec![n_convinm],
-        )?;
-        let n_up = gemm1(
-            &mut n,
-            Dense::draft_nk(ROWS, HIDDEN, INTER),
-            [d.aux_d, dl.mlp_up, d.mlp_up],
-            vec![n_convinm],
-        )?;
-        let n_swi = tpc(
-            &mut n,
-            b,
-            bound,
-            slots.swiglu_rows,
-            texts,
-            &[d.mlp_gate, d.mlp_up, d.mlp_act],
-            vec![n_gate, n_up],
-        )?;
-        gemm1(
-            &mut n,
-            Dense::draft_nk(ROWS, INTER, HIDDEN),
-            [d.mlp_act, dl.mlp_down, d.mlp_down],
-            vec![n_swi],
-        )?
+    e.tpc(wide.rmsnorm_plain_rows, &[d.aux_c, dl.post_attn_norm, d.nrm2])?;
+    e.product(Dense::draft_nk(rows, HIDDEN, DG_KP), [d.nrm2, dl.mlp_conv_proj, d.coef_m_bf])?;
+    e.tpc(wide.dg_cast, &[d.coef_m_bf, d.coef_m_f32])?;
+    for own in v.lanes {
+        let d = &own.draft;
+        match f8 {
+            Some((f8, _)) => {
+                let scalars = [ROWS, 0, DG_KP / 4, 2f32.powi(DRAFT_KA_MLP).to_bits()];
+                e.scaled(f8.dg_conv_in, &[d.nrm2, d.coef_m_f32, dl.mlp_conv_base_in, d.aux_d_fp8], &scalars)?;
+            }
+            None => e.tpc(one.dg_conv_in, &[d.nrm2, d.coef_m_f32, dl.mlp_conv_base_in, d.aux_d])?,
+        }
+    }
+    let input = if d.fp8 { d.aux_d_fp8 } else { d.aux_d };
+    e.product(dense(HIDDEN, INTER), [input, dl.mlp_gate, d.mlp_gate])?;
+    e.product(dense(HIDDEN, INTER), [input, dl.mlp_up, d.mlp_up])?;
+    let act = match f8 {
+        Some((_, f8)) => {
+            e.tpc(f8.swiglu_rows, &[d.mlp_gate, d.mlp_up, dl.scale, d.mlp_act_fp8])?;
+            d.mlp_act_fp8
+        }
+        None => {
+            e.tpc(wide.swiglu_rows, &[d.mlp_gate, d.mlp_up, d.mlp_act])?;
+            d.mlp_act
+        }
     };
-    let n_convoutm = tpc(
-        &mut n,
-        b,
-        bound,
-        slots.dg_conv_out,
-        texts,
-        &[d.mlp_down, d.coef_m_f32, dl.mlp_conv_base_out, d.final_hidden],
-        vec![n_down, n_castm],
-    )?;
-    tpc(
-        &mut n,
-        b,
-        bound,
-        slots.dg_add,
-        texts,
-        &[d.final_hidden, d.aux_c, out],
-        vec![n_convoutm],
-    )?;
-    Ok(n)
+    e.product(dense(INTER, HIDDEN), [act, dl.mlp_down, d.mlp_down])?;
+    for own in v.lanes {
+        let d = &own.draft;
+        e.tpc(one.dg_conv_out, &[d.mlp_down, d.coef_m_f32, dl.mlp_conv_base_out, d.final_hidden])?;
+    }
+    e.tpc(wide.dg_add, &[d.final_hidden, d.aux_c, out])
 }
 
-fn build_dg_readout_nodes(
-    b: &DagBinder<'_>,
-    bound: &Bound<'_>,
-    slots: Slots,
-    texts: &Texts,
-    layout: &ModelLayout,
-    draft_scale: DraftLogitScale,
-    draft_lm_kb: Option<i32>,
-) -> Result<Nodes> {
-    let d = &layout.draft;
-    let sc = &layout.block;
-    let final_stream = if DG_LAYERS % 2 == 1 {
-        d.str_b
-    } else {
-        d.str_a
-    };
-    let mut n = Vec::with_capacity(2 + 2 * HEAD_BLOCKS);
-    let (dense, input, weights, factor): (fn(u32) -> Dense, _, _, _) = if d.fp8 {
-        let f8 = slots.fp8.ok_or("missing FP8 drafter kernel slots")?;
-        let kb_lm = draft_lm_kb.ok_or("missing FP8 draft lm_head scale exponent")?;
+/// How the drafter's readout scales its logits: as its checkpoint says, and the exponent of its FP8 head.
+#[derive(Clone, Copy)]
+pub(super) struct DraftHead {
+    pub(super) scale: DraftLogitScale,
+    pub(super) lm_kb: Option<i32>,
+}
+
+/// The drafter's readout, and by lane the selection of the drafted tokens from its logits.
+fn end_nodes(e: &mut Emit<'_, '_, '_>, select: &SelectKernels<'_>, v: &DraftViews<'_>, head: DraftHead) -> Result<()> {
+    let (d, sc, rows, wide) = (&v.all.draft, &v.all.block, v.rows(), v.wide);
+    let final_stream = if DG_LAYERS % 2 == 1 { d.str_b } else { d.str_a };
+    let first = e.nodes.len();
+    let (fp8, input, weights, factor) = if d.fp8 {
+        let f8 = wide.fp8.ok_or("missing FP8 drafter kernel slots")?;
+        let kb_lm = head.lm_kb.ok_or("missing FP8 draft lm_head scale exponent")?;
         let cs = 2f32.powi(DRAFT_KA_LM).to_bits();
         let views = [final_stream, d.final_norm, d.final_hidden, d.final_hidden_fp8];
-        tpc_scalars(&mut n, b, bound, f8.dg_rmsnorm_both, texts, &views, &[super::RMS_EPS.to_bits(), 0, cs], vec![])?;
-        let factor = draft_scale.mult * 2f32.powi(-(DRAFT_KA_LM + kb_lm));
-        (|n| Dense::draft_fp8_nk(ROWS, HIDDEN, n), d.final_hidden_fp8, d.lm_head_fp8, factor)
+        e.scaled(f8.dg_rmsnorm_both, &views, &[super::RMS_EPS.to_bits(), 0, cs])?;
+        (true, d.final_hidden_fp8, d.lm_head_fp8, head.scale.mult * 2f32.powi(-(DRAFT_KA_LM + kb_lm)))
     } else {
-        tpc(&mut n, b, bound, slots.rmsnorm_plain_rows, texts, &[final_stream, d.final_norm, d.final_hidden], vec![])?;
-        (|n| Dense::draft_nk(ROWS, HIDDEN, n), d.final_hidden, layout.lm_head, draft_scale.mult)
+        e.tpc(wide.rmsnorm_plain_rows, &[final_stream, d.final_norm, d.final_hidden])?;
+        (false, d.final_hidden, v.all.lm_head, head.scale.mult)
     };
+    let dense = |n| if fp8 { Dense::draft_fp8_nk(rows, HIDDEN, n) } else { Dense::draft_nk(rows, HIDDEN, n) };
+    // (the order of the readout's caps is stated from its own first operation on)
+    let mut end = e.nodes.split_off(first);
     let spans = [input, weights, sc.logits_raw, sc.logits_out];
-    append_head_nodes(&mut n, bound.binder(b), &slots.head_cap[1], dense, spans, [factor, draft_scale.cap])?;
-    Ok(n)
-}
-
-/// The drafter's readout and the selection of the drafted tokens from its logits.
-#[allow(clippy::too_many_arguments)]
-fn build_draft_end(
-    b: &DagBinder<'_>,
-    bound: &Bound<'_>,
-    select: &SelectKernels<'_>,
-    slots: Slots,
-    texts: &Texts,
-    layout: &ModelLayout,
-    draft_scale: DraftLogitScale,
-    draft_lm_kb: Option<i32>,
-) -> Result<Nodes> {
-    let d = &layout.draft;
-    let mut nodes = build_dg_readout_nodes(b, bound, slots, texts, layout, draft_scale, draft_lm_kb)?;
-    direct_select::append_select_nodes(
-        &mut nodes,
-        b,
-        select,
-        DRAFT_SELECT_GEOM,
-        d.select_w,
-        d.select_sc,
-        layout.block.logits_out,
-        d.final_hidden,
-        d.ids,
-        vec![],
-        vec![],
-    )?;
-    Ok(nodes)
-}
-
-fn build_pf_fc_nodes_for(
-    b: &DagBinder<'_>,
-    bound: &Bound<'_>,
-    slots: Slots,
-    texts: &Texts,
-    layout: &ModelLayout,
-    taps_cat: g2cf_exec::arena::Span,
-) -> Result<Nodes> {
-    let d = &layout.draft;
-    let mut n = Vec::with_capacity(10);
-    let ops = super::product::fc_products_rows(
-        PREFILL_ROWS,
-        taps_cat,
-        d.fc,
-        [d.pf_ctx_p1, d.pf_ctx_p2, d.pf_ctx_p3, d.pf_ctx_p4, d.pf_ctx_p5],
-    )?;
-    let mut g = Vec::with_capacity(ops.len());
-    for op in ops {
-        g.push(push(&mut n, op, vec![]));
+    append_head_nodes(&mut end, e.bound.binder(e.b), &wide.head_cap[1], dense, spans, [factor, head.scale.cap])?;
+    for own in v.lanes {
+        let d = &own.draft;
+        direct_select::append_select_nodes(
+            &mut end, e.b, select, DRAFT_SELECT_GEOM, d.select_w, d.select_sc, own.block.logits_out, d.final_hidden, d.ids, vec![], vec![],
+        )?;
     }
-    let s1 = tpc(&mut n, b, bound, slots.pf_dg_add, texts, &[d.pf_ctx_p1, d.pf_ctx_p2, d.pf_ctx_s1], vec![g[0], g[1]])?;
-    let s2 = tpc(&mut n, b, bound, slots.pf_dg_add, texts, &[d.pf_ctx_p3, d.pf_ctx_p4, d.pf_ctx_s2], vec![g[2], g[3]])?;
-    let s3 = tpc(&mut n, b, bound, slots.pf_dg_add, texts, &[d.pf_ctx_s1, d.pf_ctx_s2, d.pf_ctx_s3], vec![s1, s2])?;
-    let s4 = tpc(&mut n, b, bound, slots.pf_dg_add, texts, &[d.pf_ctx_s3, d.pf_ctx_p5, d.pf_ctx_fc], vec![s3, g[4]])?;
-    tpc(&mut n, b, bound, slots.pf_rmsnorm_plain, texts, &[d.pf_ctx_fc, d.hidden_norm, d.pf_ctx_nrm], vec![s4])?;
-    Ok(n)
+    append_part(&mut e.nodes, end);
+    Ok(())
 }
 
-fn build_pf_ctx_nodes_for(
-    b: &DagBinder<'_>,
-    bound: &Bound<'_>,
-    slots: Slots,
-    texts: &Texts,
-    layout: &ModelLayout,
-    cursor: g2cf_exec::arena::Span,
-    layer: usize,
-) -> Result<Nodes> {
-    let d = &layout.draft;
-    let dl = &d.layers[layer];
-    let mut n = Vec::with_capacity(3);
-    let nk = gemm1(&mut n, Dense::draft_nk(PREFILL_ROWS, HIDDEN, DG_KV_DIM), [d.pf_ctx_nrm, dl.k_proj, d.pf_ctx_k], vec![])?;
-    let nv = gemm1(&mut n, Dense::draft_nk(PREFILL_ROWS, HIDDEN, DG_KV_DIM), [d.pf_ctx_nrm, dl.v_proj, d.pf_ctx_v], vec![])?;
-    tpc(
-        &mut n,
-        b,
-        bound,
-        slots.pf_dg_ctx_prep,
-        texts,
-        &[
-            d.pf_ctx_k,
-            d.pf_ctx_v,
-            cursor,
-            layout.rope_cos,
-            layout.rope_sin,
-            dl.k_norm,
-            dl.k_cache,
-            dl.v_cache,
-        ],
-        vec![nk, nv],
-    )?;
-    Ok(n)
+/// How the rows of a step get into the drafter's rings: the step's `each` rows of every lane, by lane
+/// its position and its layout; the taps of all rows; and the kernels: the sum and the norm over all rows,
+/// and the way into a ring.
+pub(super) struct Context<'a> {
+    pub(super) what: &'a str,
+    pub(super) each: u32,
+    pub(super) taps: Span,
+    pub(super) lanes: Vec<(Span, &'a ModelLayout)>,
+    pub(super) kernels: [usize; 3],
+}
+
+/// The program of `c`, in the scratch of `all`.
+// TODO(rusty-bends-overhaul): each row's keys and values go to its lane's ring at its own position.
+pub(super) fn prepare_context<'a>(session: &mut DagSession, bound: &Bound<'_>, texts: &Texts, all: &ModelLayout, c: &Context<'a>) -> Result<PreparedDag> {
+    let (d, rows, [add, norm, prep]) = (&all.draft, c.each * c.lanes.len() as u32, c.kernels);
+    let first = |s: Span, columns: u32| s.subspan(0, u64::from(rows) * u64::from(columns) * 2);
+    let mut taps = [d.ctx_p1, d.ctx_p2, d.ctx_p3, d.ctx_p4, d.ctx_p5, d.ctx_s1, d.ctx_s2, d.ctx_s3, d.ctx_fc, d.ctx_nrm];
+    for s in &mut taps {
+        *s = first(*s, HIDDEN)?;
+    }
+    let reuse = [first(d.ctx_k, DG_KV_DIM)?, first(d.ctx_v, DG_KV_DIM)?];
+    let [k, v] = reuse;
+    let bytes = k.bytes() / c.lanes.len() as u64;
+    let own = |(i, &(cursor, l)): (usize, &(Span, &'a ModelLayout))| -> Result<([Span; 3], &'a ModelLayout)> {
+        Ok(([k.subspan(i as u64 * bytes, bytes)?, v.subspan(i as u64 * bytes, bytes)?, cursor], l))
+    };
+    let lanes = c.lanes.iter().enumerate().map(own).collect::<Result<Vec<_>>>()?;
+    context_program(session, &reuse, c.what, |b| {
+        let mut e = Emit::new(b, bound, texts);
+        fc_nodes(&mut e, d, rows, c.taps, taps, [add, norm])?;
+        let mut firsts = Vec::new();
+        for layer in 0..DG_LAYERS {
+            firsts.push(e.nodes.len());
+            ctx_nodes(&mut e, all, rows, [taps[9], k, v], &lanes, layer, prep)?;
+        }
+        Ok((e.nodes, firsts))
+    })
+}
+
+/// The program that puts the rows of a prompt tile, whose taps are `taps` and whose first position is in
+/// `cursor`, into the drafter's rings.
+pub(super) fn prepare_prompt_context(session: &mut DagSession, bound: &Bound<'_>, slots: Slots, texts: &Texts, l: &ModelLayout, [taps, cursor]: [Span; 2], what: &str) -> Result<PreparedDag> {
+    let d = &l.draft;
+    let reuse = [d.pf_ctx_k, d.pf_ctx_v];
+    let to = [d.pf_ctx_p1, d.pf_ctx_p2, d.pf_ctx_p3, d.pf_ctx_p4, d.pf_ctx_p5, d.pf_ctx_s1, d.pf_ctx_s2, d.pf_ctx_s3, d.pf_ctx_fc, d.pf_ctx_nrm];
+    context_program(session, &reuse, what, |b| {
+        let mut e = Emit::new(b, bound, texts);
+        fc_nodes(&mut e, d, PREFILL_ROWS, taps, to, [slots.pf_dg_add, slots.pf_rmsnorm_plain])?;
+        let mut firsts = Vec::new();
+        for layer in 0..DG_LAYERS {
+            firsts.push(e.nodes.len());
+            ctx_nodes(&mut e, l, PREFILL_ROWS, [d.pf_ctx_nrm, d.pf_ctx_k, d.pf_ctx_v], &[([d.pf_ctx_k, d.pf_ctx_v, cursor], l)], layer, slots.pf_dg_ctx_prep)?;
+        }
+        Ok((e.nodes, firsts))
+    })
+}
+
+/// A program whose layers begin at the operations `nodes` names: the two products of a layer write what
+/// the kernels of the layer before read.
+fn context_program(session: &mut DagSession, reuse: &[Span], what: &str, nodes: impl Fn(&DagBinder<'_>) -> Result<(Vec<Node>, Vec<usize>)>) -> Result<PreparedDag> {
+    Ok(session.prepare_tiled_windows_reusing(reuse, |b| {
+        let (mut all, firsts) = nodes(b)?;
+        for pair in firsts.windows(2) {
+            let before: Vec<usize> = (pair[0] + 2..pair[1]).collect();
+            all[pair[1]].after.clone_from(&before);
+            all[pair[1] + 1].after = before;
+        }
+        Ok(direct_trace::edges(b, all, reuse, &[], what)?)
+    }).map_err(|e| format!("{what} prep: {e}"))?)
+}
+
+/// The programs that draft a block behind each lane's anchor: one for a lane, and for several one a layer,
+/// since a program may write a buffer again only as a whole, and the lanes write their own parts of some.
+pub(super) fn prepare_block(session: &mut DagSession, bound: &Bound<'_>, select: &SelectKernels<'_>, texts: &Texts, v: &DraftViews<'_>, head: DraftHead) -> Result<Vec<PreparedDag>> {
+    let d = &v.all.draft;
+    let mut reuse = vec![
+        d.str_a, d.str_b, d.aux_a, d.aux_b, d.aux_c, d.aux_d, d.nrm, d.nrm2,
+        d.coef_bf, d.coef_f32, d.coef_m_bf, d.coef_m_f32, d.q_buf, d.kv_k, d.kv_v,
+        d.q_grouped, d.probs, d.ao_flat, d.o_buf,
+        d.mlp_gate, d.mlp_up, d.mlp_act, d.mlp_down, d.final_hidden, v.all.block.logits_out,
+    ];
+    if d.fp8 {
+        reuse.extend([d.aux_d_fp8, d.ao_flat_fp8, d.mlp_act_fp8, d.final_hidden_fp8]);
+    }
+    let each = if v.lanes.len() == 1 { DG_LAYERS + 1 } else { 1 };
+    (0..=DG_LAYERS).step_by(each).map(|from| {
+        let what = format!("draft block of {} lanes from layer {from}", v.lanes.len());
+        Ok(session.prepare_tiled_windows_reusing(&reuse, |b| {
+            let mut e = Emit::new(b, bound, texts);
+            if from == 0 {
+                e.tpc(v.wide.dg_embed, &[v.all.embed_tokens, d.ids, d.str_a])?;
+            }
+            for layer in from..from + each {
+                let first = e.nodes.len();
+                if layer < DG_LAYERS {
+                    layer_nodes(&mut e, v, layer)?;
+                } else {
+                    end_nodes(&mut e, select, v, head)?;
+                }
+                e.nodes[first].after.extend(first.checked_sub(1));
+            }
+            Ok(direct_trace::edges(b, e.nodes, &reuse, &[], &what)?)
+        }).map_err(|e| format!("{what} prep: {e}"))?)
+    }).collect()
 }
 
 pub(super) fn prepare_draft_dags(
@@ -748,81 +428,21 @@ pub(super) fn prepare_draft_dags(
     slots: Slots,
     texts: &Texts,
     layout: &ModelLayout,
-    draft_scale: DraftLogitScale,
-    draft_lm_kb: Option<i32>,
+    head: DraftHead,
 ) -> Result<DraftDags> {
-    let d = &layout.draft;
-    let ctx_reuse = [d.ctx_k, d.ctx_v];
-    let ctx_whole = session.prepare_tiled_windows_reusing(&ctx_reuse, |b| {
-        let mut all = build_fc_nodes(b, bound, slots, texts, layout)?;
-        for n in &mut all { n.after.clear(); }
-        let mut prev_prep: Option<usize> = None;
-        for l in 0..DG_LAYERS {
-            let start = all.len();
-            all.extend(build_ctx_nodes(b, bound, slots, texts, layout, l)?);
-            for n in &mut all[start..] { n.after.clear(); }
-            if let Some(p) = prev_prep {
-                all[start].after.push(p);
-                if start + 1 < all.len() { all[start + 1].after.push(p); }
-            }
-            prev_prep = Some(all.len() - 1);
-        }
-        Ok(b.with_tiled_reuse(all, &ctx_reuse).map_err(|e| format!("ctx_whole edges: {e}"))?)
-    }).map_err(|e| format!("ctx_whole prep: {e}"))?;
-
-    let pf_ctx_reuse = [d.pf_ctx_k, d.pf_ctx_v];
-    let mut build_pf_ctx_dag = |taps_cat: g2cf_exec::arena::Span, cursor: g2cf_exec::arena::Span, label: &str| -> Result<_> {
-        Ok(session.prepare_tiled_windows_reusing(&pf_ctx_reuse, |b| {
-            let mut all = build_pf_fc_nodes_for(b, bound, slots, texts, layout, taps_cat)?;
-            for n in &mut all { n.after.clear(); }
-            let mut prev_prep: Option<usize> = None;
-            for l in 0..DG_LAYERS {
-                let start = all.len();
-                all.extend(build_pf_ctx_nodes_for(b, bound, slots, texts, layout, cursor, l)?);
-                for n in &mut all[start..] { n.after.clear(); }
-                if let Some(p) = prev_prep {
-                    all[start].after.push(p);
-                    if start + 1 < all.len() { all[start + 1].after.push(p); }
-                }
-                prev_prep = Some(all.len() - 1);
-            }
-            Ok(b.with_tiled_reuse(all, &pf_ctx_reuse).map_err(|e| format!("{label} edges: {e}"))?)
-        }).map_err(|e| format!("{label} prep: {e}"))?)
-    };
-    let pf_ctx_whole = build_pf_ctx_dag(layout.prefill.taps_cat, layout.prefill.cursors[0], "pf_ctx_whole")?;
-    let pf_ctx_whole_b = build_pf_ctx_dag(layout.prefill_b.taps_cat, layout.prefill_b.cursors[0], "pf_ctx_whole_b")?;
-
-    let mut draft_reuse = vec![
-        d.str_a, d.str_b, d.aux_a, d.aux_b, d.aux_c, d.aux_d, d.nrm, d.nrm2,
-        d.coef_bf, d.coef_f32, d.coef_m_bf, d.coef_m_f32, d.q_buf, d.kv_k, d.kv_v,
-        d.q_grouped, d.probs, d.ao_flat, d.o_buf,
-        d.mlp_gate, d.mlp_up, d.mlp_act, d.mlp_down, d.final_hidden, layout.block.logits_out,
-    ];
-    if d.fp8 {
-        draft_reuse.extend([d.aux_d_fp8, d.ao_flat_fp8, d.mlp_act_fp8, d.final_hidden_fp8]);
-    }
-    let draft_whole = session.prepare_tiled_windows_reusing(&draft_reuse, |b| {
-        let mut all = build_dg_embed_nodes(b, bound, slots, texts, layout)?;
-        for n in &mut all { n.after.clear(); }
-        let mut prev_tail = all.len() - 1;
-        for l in 0..DG_LAYERS {
-            let start = all.len();
-            all.extend(build_dg_layer_nodes(b, bound, slots, texts, layout, l)?);
-            for n in &mut all[start..] { n.after.clear(); }
-            all[start].after.push(prev_tail);
-            prev_tail = all.len() - 1;
-        }
-        let r_start = all.len();
-        append_part(&mut all, build_draft_end(b, bound, select, slots, texts, layout, draft_scale, draft_lm_kb)?);
-        all[r_start].after.push(prev_tail);
-        Ok(b.with_tiled_reuse(all, &draft_reuse).map_err(|e| format!("draft_whole edges: {e}"))?)
-    }).map_err(|e| format!("draft_whole prep: {e}"))?;
-
+    let mut prompt = |pf: &PrefillScratch, what| prepare_prompt_context(session, bound, slots, texts, layout, [pf.taps_cat, pf.cursors[0]], what);
+    let (pf_ctx_whole, pf_ctx_whole_b) = (prompt(&layout.prefill, "pf_ctx_whole")?, prompt(&layout.prefill_b, "pf_ctx_whole_b")?);
     Ok(DraftDags {
-        ctx_whole,
+        ctx_whole: prepare_context(session, bound, texts, layout, &Context {
+            what: "ctx_whole",
+            each: ROWS,
+            taps: layout.block.taps_cat,
+            lanes: vec![(layout.block.cursor, layout)],
+            kernels: [slots.dg_add, slots.rmsnorm_plain_rows, slots.dg_ctx_prep],
+        })?,
         pf_ctx_whole,
         pf_ctx_whole_b,
-        draft_whole,
+        draft_whole: prepare_block(session, bound, select, texts, &DraftViews::one(slots, layout), head)?.pop().ok_or("no program that drafts")?,
     })
 }
 
@@ -836,19 +456,21 @@ pub(super) fn time_draft_ops(
     slots: Slots,
     texts: &Texts,
     layout: &ModelLayout,
-    draft_scale: DraftLogitScale,
-    draft_lm_kb: Option<i32>,
+    head: DraftHead,
     sram: Span,
 ) -> Result<()> {
     let buffers = [Arena::hbm(layout.base, layout.total_bytes)?.backing(), sram];
+    let v = DraftViews::one(slots, layout);
     for layer in [true, false] {
         let mut seen = Vec::new();
         let dag = session.prepare_tiled_windows_reusing(&buffers, |b| {
-            seen = if layer {
-                build_dg_layer_nodes(b, bound, slots, texts, layout, 0)?
+            let mut e = Emit::new(b, bound, texts);
+            if layer {
+                layer_nodes(&mut e, &v, 0)?;
             } else {
-                build_draft_end(b, bound, select, slots, texts, layout, draft_scale, draft_lm_kb)?
-            };
+                end_nodes(&mut e, select, &v, head)?;
+            }
+            seen = e.nodes;
             Ok(vec![Node { op: seen[0].op.clone(), after: vec![] }])
         })?;
         session.release(dag)?;
@@ -983,17 +605,18 @@ fn transpose_conv_proj_scaled(raw: &[u8], n: usize, k: usize, out_scale: f32) ->
 }
 
 pub(super) fn upload_draft_weights(
-    resident: &mut ResidentModel,
+    session: &mut DagSession,
+    hbm: ResidentBuffer,
+    layout: &ModelLayout,
     draft_dir: &Path,
 ) -> Result<DraftHost> {
-    if !resident.layout.draft.present {
+    if !layout.draft.present {
         return Err("drafter layout not allocated (spec mode off)".into());
     }
     let store = SafetensorsStore::open(draft_dir)?;
-    let layout = resident.layout.clone();
     let base = layout.base;
     let up =
-        |resident: &mut ResidentModel, span: g2cf_exec::arena::Span, bytes: &[u8]| -> Result<()> {
+        |session: &mut DagSession, span: g2cf_exec::arena::Span, bytes: &[u8]| -> Result<()> {
             if bytes.len() as u64 != span.bytes() {
                 return Err(format!(
                     "drafter upload size mismatch: {} bytes for span {}",
@@ -1002,22 +625,22 @@ pub(super) fn upload_draft_weights(
                 )
                 .into());
             }
-            direct_load::upload(&mut resident.session, resident.hbm, span.address() - base, bytes)
+            direct_load::upload(session, hbm, span.address() - base, bytes)
         };
 
     let d = &layout.draft;
     let fc_raw = require(&store, "fc.weight", &[u64::from(HIDDEN), u64::from(DG_FC_IN)])?;
     let fc_repacked = repack_fc_slabs(fc_raw, HIDDEN as usize, 5)?;
-    up(resident, d.fc, &fc_repacked)?;
+    up(session, d.fc, &fc_repacked)?;
     drop(fc_repacked);
 
     up(
-        resident,
+        session,
         d.hidden_norm,
         require(&store, "hidden_norm.weight", &[u64::from(HIDDEN)])?,
     )?;
     up(
-        resident,
+        session,
         d.final_norm,
         require(&store, "norm.weight", &[u64::from(HIDDEN)])?,
     )?;
@@ -1036,13 +659,13 @@ pub(super) fn upload_draft_weights(
             ("self_attn.k_norm.weight", dl.k_norm, &[u64::from(HEAD_DIM)][..]),
         ] {
             let bytes = require(&store, &format!("{p}{suffix}"), shape)?;
-            up(resident, span, bytes)?;
+            up(session, span, bytes)?;
         }
         let (attn_out_scale, mlp_out_scale) = if d.fp8 {
             let mut up_fp8 = |suffix: &str, span: g2cf_exec::arena::Span, shape: &[u64]| -> Result<i32> {
                 let raw = require(&store, &format!("{p}{suffix}"), shape)?;
                 let (w8, kb) = fp8_onescale::quantize_pow2(raw)?;
-                up(resident, span, &w8)?;
+                up(session, span, &w8)?;
                 Ok(kb)
             };
             let kb_o = up_fp8("self_attn.o_proj.weight", dl.o_proj, &[h, u64::from(DG_Q_DIM)])?;
@@ -1053,7 +676,7 @@ pub(super) fn upload_draft_weights(
             table[sidx::MLP_GATE as usize] = 2f32.powi(-(DRAFT_KA_MLP + kb_mg));
             table[sidx::ACT as usize] = 2f32.powi(DRAFT_KA_ACT - DRAFT_KA_MLP - kb_mu);
             let tbytes: Vec<u8> = table.iter().flat_map(|v| v.to_le_bytes()).collect();
-            up(resident, dl.scale, &tbytes)?;
+            up(session, dl.scale, &tbytes)?;
             (2f32.powi(-(DRAFT_KA_AO + kb_o)), 2f32.powi(-(DRAFT_KA_ACT + kb_md)))
         } else {
             for (suffix, span, shape) in [
@@ -1063,7 +686,7 @@ pub(super) fn upload_draft_weights(
                 ("mlp.down_proj.weight", dl.mlp_down, &[h, u64::from(INTER)][..]),
             ] {
                 let bytes = require(&store, &format!("{p}{suffix}"), shape)?;
-                up(resident, span, bytes)?;
+                up(session, span, bytes)?;
             }
             (1.0f32, 1.0f32)
         };
@@ -1076,7 +699,7 @@ pub(super) fn upload_draft_weights(
         ] {
             let raw = require(&store, &format!("{p}{suffix}"), &[u64::from(DG_KP), h])?;
             let trans = transpose_conv_proj_scaled(raw, DG_KP as usize, HIDDEN as usize, out_scale)?;
-            up(resident, span, &trans)?;
+            up(session, span, &trans)?;
         }
         for (suffix, in_span, out_span, out_scale) in [
             (
@@ -1093,8 +716,8 @@ pub(super) fn upload_draft_weights(
             ),
         ] {
             let bytes = require(&store, &format!("{p}{suffix}"), &[2, 2, h])?;
-            up(resident, in_span, &conv_base_side_scaled(bytes, 0, 1.0))?;
-            up(resident, out_span, &conv_base_side_scaled(bytes, 1, out_scale))?;
+            up(session, in_span, &conv_base_side_scaled(bytes, 0, 1.0))?;
+            up(session, out_span, &conv_base_side_scaled(bytes, 1, out_scale))?;
         }
     }
 
@@ -1104,7 +727,7 @@ pub(super) fn upload_draft_weights(
         &[u64::from(SELECTOR_RANK), u64::from(HIDDEN)],
     )?;
     let hp_t = transpose_bf16(hp, SELECTOR_RANK as usize, HIDDEN as usize)?;
-    up(resident, d.select_w.hidden_proj_t, &hp_t)?;
+    up(session, d.select_w.hidden_proj_t, &hp_t)?;
     drop(hp_t);
 
     let pred = require(
@@ -1112,14 +735,14 @@ pub(super) fn upload_draft_weights(
         "candidate_selector.predecessor_codebook",
         &[VOCAB as u64, u64::from(SELECTOR_RANK)],
     )?;
-    up(resident, d.select_w.pred, pred)?;
+    up(session, d.select_w.pred, pred)?;
 
     let succ = require(
         &store,
         "candidate_selector.successor_codebook",
         &[VOCAB as u64, u64::from(SELECTOR_RANK)],
     )?;
-    up(resident, d.select_w.succ, succ)?;
+    up(session, d.select_w.succ, succ)?;
 
     Ok(DraftHost)
 }
@@ -1225,6 +848,29 @@ pub(super) fn pf_context_update_b(resident: &mut ResidentModel) -> Result<()> {
     Ok(())
 }
 
+/// What the drafter reads for a block behind `anchor`: the token, then a mask for each draft.
+pub(super) fn asked(anchor: u32) -> [u8; ROWS as usize * 4] {
+    let mut ids = [0u8; ROWS as usize * 4];
+    for (row, id) in ids.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        *id = (if row == 0 { anchor } else { DG_MASK_TOKEN } as i32).to_le_bytes();
+    }
+    ids
+}
+
+/// The candidates and the pair scores of a drafted block as one span: the scores lie behind the candidates.
+pub(super) fn tables(sc: &direct_select::SelectScratch) -> Result<(u64, u64)> {
+    let behind = sc.scores.address().checked_sub(sc.cand.address()).filter(|&n| n >= sc.cand.bytes()).ok_or("the drafter's scores lie before its candidates")?;
+    Ok((behind, behind + sc.scores.bytes()))
+}
+
+/// The rows that verify a block drafted behind `anchor` at `base`, from its tables ([`tables`]).
+pub(super) fn chosen(raw: &[u8], sc: &direct_select::SelectScratch, (anchor, base): (u32, u32), sure: &[u32], side: bool, sampled: Option<&DevSampleParams>) -> Result<Rows> {
+    let (behind, end) = tables(sc)?;
+    let raw = raw.get(..end as usize).ok_or("short drafter tables")?;
+    let lattice = Lattice::new(&raw[..sc.cand.bytes() as usize], &raw[behind as usize..], VOCAB, sampled.map(|s| (s, base)))?;
+    Ok(Rows::grow(anchor, sure, &lattice, side))
+}
+
 /// Draft the block behind `anchor` (position `base`): one pass of the drafter over `[anchor, MASK x 15]`, whose candidates and pair
 /// scores [`Rows::grow`] turns into rows. `sure`: tokens known to follow the anchor. `side`: rows beside the chain are of use.
 /// `sampled`: the sampler whose noise the target draws with at the request's temperature.
@@ -1241,13 +887,8 @@ pub(super) fn draft_block(
     }
     let layout = resident.layout.clone();
     let d = &layout.draft;
-    let mut ids = [0u8; ROWS as usize * 4];
-    ids[0..4].copy_from_slice(&(anchor as i32).to_le_bytes());
     let t = std::time::Instant::now();
-    let mask_le = (DG_MASK_TOKEN as i32).to_le_bytes();
-    for r in 1..ROWS as usize {
-        ids[r * 4..(r + 1) * 4].copy_from_slice(&mask_le);
-    }
+    let ids = asked(anchor);
     resident
         .session
         .upload_range(resident.hbm, layout.offset(d.ids), &ids)?;
@@ -1267,13 +908,10 @@ pub(super) fn draft_block(
     }
     let t = std::time::Instant::now();
     resident.session.audit_sobs()?;
-    // the pair scores lie behind the candidates: one read takes both
-    let (cand, scores) = (d.select_sc.cand, d.select_sc.scores);
-    let from = layout.offset(cand);
-    let behind = layout.offset(scores).checked_sub(from).filter(|&n| n >= cand.bytes()).ok_or("the drafter's scores lie before its candidates")?;
-    let raw = resident.session.download_range(resident.hbm, from, behind + scores.bytes())?;
-    let lattice = Lattice::new(&raw[..cand.bytes() as usize], &raw[behind as usize..], VOCAB, sampled.map(|s| (s, base)))?;
-    let rows = Rows::grow(anchor, sure, &lattice, side);
+    // (one read takes both tables)
+    let (sc, (_, bytes)) = (&d.select_sc, tables(&d.select_sc)?);
+    let raw = resident.session.download_range(resident.hbm, layout.offset(sc.cand), bytes)?;
+    let rows = chosen(&raw, sc, (anchor, base), sure, side, sampled)?;
     crate::engine::direct_trace::host_part("draft tables read and rows chosen", t);
     Ok(rows)
 }
@@ -1320,7 +958,7 @@ impl super::fusion::Target for BlockTarget<'_> {
         // rejected inputs and must never be sampled or learned from.
         let (resident, pick) = (&mut *self.resident, self.pick);
         let lists = resident.block_lists(pick)?;
-        let said = block.read(pick.stateless(), |row, place| resident.block_token(pick, lists.as_deref(), row, pos + place as u32));
+        let said = block.read(pick.stateless(), |_| pick.passed_over(), |row, place| resident.block_token(pick, lists.as_deref(), row, pos + place as u32));
         crate::engine::direct_trace::host_part("block picks read", t);
         said
     }

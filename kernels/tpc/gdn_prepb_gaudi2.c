@@ -4,10 +4,18 @@
 // Same arithmetic as gdn_prep2_gaudi2.c phase B: bit-identical.
 //  in0 y f32 {128, T, 32}  out0 q f32 {128, C, 48, NCH}  out1 k f32 {128, C, 48, NCH}   scalars: T, C, RG.  Index space {32 blocks, ceil(T/RG)};
 //  with -DPREPB_FLAT {32 * ceil(T/RG)}: point u = block u / ceil(T/RG), row group u % ceil(T/RG) (one dimension, so any box balances).
+//  with -DPREPB_JOINT: the operands of gdn_chunks_gaudi2.c, k and q on the grid of gdn_grid.h. out0 kq f32 {128, 2 C, 48, NCH}, the k rows of
+//  a chunk, then its q rows; out1 kqh {128, 2 C, 16, NCH}, the same per key head; out2 kh {128, C, 16, NCH}, its k rows alone.
 //  with -DPREPB_KH: out0 q f32 {128, C, 16, NCH} (once per key head), out1 k16 f32 {128, C, 16, NCH}, out2 k f32 {128, C, 48, NCH}.
 // Schedule: the rows of one block in a box form one segment, worked PB_G rows at a time with all loads first and all stores last, so
 // the PB_G reduction / rsqrt chains overlap. A segment that does not end on a group boundary ends with one group that overlaps the
 // previous one (it recomputes and rewrites the same bytes for its first rows), so only segments shorter than PB_G run row by row.
+#ifdef PREPB_JOINT
+#include "gdn_grid.h"
+#define UNIT(y, r) grid_product(y, r)
+#else
+#define UNIT(y, r) ((y) * (r))
+#endif
 #ifndef PB_G
 #define PB_G 6
 #endif
@@ -30,7 +38,16 @@ static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsi
 // One normalized row (halves VA, VB) of key head `head` at chunk row tr of chunk tc. The plain build stores it into every
 // value head of the key head (GDN_REP copies). The per-key-head build (-DPREPB_KH) stores q once into q {128, C, GDN_HK, NCH},
 // k once into k16 {128, C, GDN_HK, NCH} and GDN_REP times into k {128, C, GDN_HV, NCH}: the same values (bit-identical).
-#ifdef PREPB_KH
+#ifdef PREPB_JOINT
+#define STORE_ROW(TENS, QS, VA, VB)                                                                                                 \
+            int5 oc = {0, tr + ((QS) ? CH : 0), head, tc, 0};                                                                       \
+            v_f32_st_tnsr(oc, kqh, VA); oc[0] = 64; v_f32_st_tnsr(oc, kqh, VB);                                                     \
+            _Pragma("unroll") for (int rep = 0; rep < GDN_REP; ++rep) {                                                             \
+                oc[2] = GDN_REP * head + rep;                                                                                       \
+                oc[0] = 0; v_f32_st_tnsr(oc, kq, VA); oc[0] = 64; v_f32_st_tnsr(oc, kq, VB);                                        \
+            }                                                                                                                       \
+            if (!(QS)) { oc[2] = head; oc[0] = 0; v_f32_st_tnsr(oc, kh, VA); oc[0] = 64; v_f32_st_tnsr(oc, kh, VB); }
+#elif defined(PREPB_KH)
 #define STORE_ROW(TENS, QS, VA, VB)                                                                                                 \
             int5 oc = {0, tr, head, tc, 0};                                                                                         \
             if (QS) { v_f32_st_tnsr(oc, TENS, VA); oc[0] = 64; v_f32_st_tnsr(oc, TENS, VB); }                                       \
@@ -62,7 +79,7 @@ static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsi
             REDUCE_ROW(ya[r], yb[r], ss)                                                                                            \
             float64 rs = v_rsqrt_f32(ss + eps);                                                                                     \
             if (QS) rs = rs * qscale;                                                                                               \
-            ya[r] = ya[r] * rs; yb[r] = yb[r] * rs;                                                                                 \
+            ya[r] = UNIT(ya[r], rs); yb[r] = UNIT(yb[r], rs);                                                                   \
         }                                                                                                                           \
         _Pragma("unroll") for (int r = 0; r < PB_G; ++r) {                                                                          \
             STORE_ROW(TENS, QS, ya[r], yb[r])                                                                                       \
@@ -88,13 +105,15 @@ static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsi
             float64 ss = REDUCE64(ya * ya + yb * yb, P8, P4, P2, P1);                                                               \
             float64 rs = v_rsqrt_f32(ss + eps);                                                                                     \
             if (QS) rs = rs * qscale;                                                                                               \
-            ya = ya * rs; yb = yb * rs;                                                                                             \
+            ya = UNIT(ya, rs); yb = UNIT(yb, rs);                                                                               \
             STORE_ROW(TENS, QS, ya, yb)                                                                                             \
             ++tr; if (tr == CH) { tr = 0; ++tc; }                                                                                   \
         }                                                                                                                           \
     }
 
-#ifdef PREPB_KH
+#ifdef PREPB_JOINT
+void main(tensor y, tensor kq, tensor kqh, tensor kh, int T, int CH, int RG)
+#elif defined(PREPB_KH)
 void main(tensor y, tensor q, tensor k16, tensor k, int T, int CH, int RG)
 #else
 void main(tensor y, tensor q, tensor k, int T, int CH, int RG)
@@ -106,6 +125,9 @@ void main(tensor y, tensor q, tensor k, int T, int CH, int RG)
     const uchar256 l16 = (lid8 >> 2) & 15;
     const uchar256 P8 = xor_pat(l16, 8), P4 = xor_pat(l16, 4), P2 = xor_pat(l16, 2), P1 = xor_pat(l16, 1);
     const float eps = 1e-6f, qscale = 0.08838834764831845f;   // 1/sqrt(128)
+#ifdef PREPB_JOINT
+    const tensor q = kh, k = kh;           // (STORE_ROW names its own tensors)
+#endif
     const int Tp = get_dim_size(q, 1) * get_dim_size(q, 3);
     const int NRG = (T + RG - 1) / RG;
 #ifdef PREPB_FLAT
@@ -122,7 +144,9 @@ void main(tensor y, tensor q, tensor k, int T, int CH, int RG)
       const int t0 = g0 * RG, t1 = (g1 * RG < T) ? g1 * RG : T;
       if (kind == 0) SEGMENT(q, 1) else SEGMENT(k, 0)
       if (!(g0 <= NRG - 1 && NRG - 1 < g1)) continue;
-#ifdef PREPB_KH
+#ifdef PREPB_JOINT
+      (void)Tp;                             // (whole chunks: the rows behind the prompt's come as zeros in y)
+#elif defined(PREPB_KH)
       for (int t = T; t < Tp; ++t) {        // zero the pad rows of the last chunk
           const float64 z = 0.f; const int tr = t % CH, tc = t / CH;
           int5 oc = {0, tr, head, tc, 0};

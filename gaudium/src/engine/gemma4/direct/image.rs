@@ -67,6 +67,8 @@ pub(super) fn tower(geo: &G4vGeo) -> std::result::Result<Option<Tower>, String> 
         mlp: word(d.inter)?,
         whole: vec![true; d.layers as usize],
         eps: d.eps,
+        last_norm: true,
+        lead: 0,
         gelu_tanh: true,
         clips: d.clipped,
         slots: Tower::slots_for(patches, 1),

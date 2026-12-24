@@ -47,7 +47,6 @@ pub(super) enum Group {
     Decode2K,
     Decode3K,
     Paired2K,
-    Tail2K,
 }
 
 impl Group {
@@ -146,7 +145,7 @@ fn paged_bill(p: Profile, compact: bool, groups: u64, forms: Forms) -> Result<us
     let tails = usize::try_from(forms.tails)?.min(g);
     // the query and answer copies of every layer, all that a width on another's programs has
     let ends = 2 * LAYERS;
-    let own = 3 * LAYERS * g + g + ends;
+    let own = paged_own(groups);
     let mut n = PAGED_SPARE + 2 * own;
     n += if forms.one { own } else { ends };
     n += if forms.eight { own } else { ends };
@@ -169,6 +168,10 @@ fn paged_bill(p: Profile, compact: bool, groups: u64, forms: Forms) -> Result<us
     }
     Ok(n)
 }
+/// Pages of the paged attention of a width with programs of its own.
+fn paged_own(groups: u64) -> usize {
+    (3 * LAYERS + 1) * groups as usize + 2 * LAYERS
+}
 /// Pages of the programs that serve every loaded group, in 64 and 128 rows.
 const SHARED_GROUPS: usize = 13;
 /// Pages of the 512-row programs of one, two and three pages of one group, and of their folds.
@@ -189,7 +192,7 @@ const KV8_WINDOWS: [usize; 3] = [36, 44, 48];
 pub(super) const DFLASH2_WINDOWS: usize = 4;
 /// Whether a layout of `groups` groups folds with the compact statistics.
 fn compacts(p: Profile, groups: u64) -> bool {
-    p.tall && (p.fp8 || p.kv8) && super::step::pages::cstat(p.kv8)
+    p.tall && (p.fp8 || p.kv8) && super::step::pages::cstat()
         && groups * (super::step::pages::GROUP_ROWS / KV_CHUNK) <= crate::engine::qwen3::DIRECT_COMPACT_PAGES
 }
 
@@ -199,6 +202,23 @@ pub(super) struct Choice {
     /// The forms of paged attention (every one of a layout of one page, which has none).
     pub forms: Forms,
     pub plan: StockCommandPlan,
+    /// The command pages of its programs. A plan may hold more (`filled`).
+    pub billed: usize,
+}
+
+/// `sets`, and the last of them in all the command memory an owner has, for a load whose whole steps
+/// (`step::whole`) take what its other programs leave.
+// TODO(rusty-bends-overhaul): the last set is never larger than its owner's command memory, and has
+// the programs of the largest one before it.
+pub(super) fn filled(mut sets: Vec<Choice>, routed: bool) -> Result<Vec<Choice>> {
+    let most = if routed { MAX_COMPACT_SHARED_BYTES } else { MAX_STOCK_SHARED_BYTES };
+    let last = *sets.last().ok_or("no command set to fill")?;
+    let left = usize::try_from(most.saturating_sub(last.plan.shared_bytes()) / 4096)?;
+    let mut plan = last.plan;
+    if left > 0 && plan.try_include(CommandFootprint { command_pages: left, kernel_windows: 0 })? {
+        sets.push(Choice { plan, ..last });
+    }
+    Ok(sets)
 }
 
 impl Choice {
@@ -212,10 +232,32 @@ impl Choice {
         Ok(())
     }
 
+    /// This set for a load of `p` whose steps past the first page of keys are whole ones
+    /// (`step::whole`), which would take `wanted` command pages. A step over that page is as fast as
+    /// one over the first 1,024 to 3,072 positions of it alone (measured on the 8B and the 27B), so
+    /// those views stay out, and so do as many of the other short views as leave the steps their room.
+    // TODO(rusty-bends-overhaul): takes optional programs out only, and its plan stays the same.
+    pub(super) fn beside_steps(mut self, p: Profile, groups: u64, wanted: usize) -> Self {
+        use Group::*;
+        // (the whole steps take the place of the programs `alone`, which the set holds room for)
+        let own = 3 * p.counted.map_or(paged_own(groups), |(bill, _)| bill.paged[1]);
+        let arena = self.plan.shared_bytes() as usize / 4096;
+        let mut free = (arena + own).saturating_sub(self.billed);
+        let pages = p.optional();
+        let needless = [Decode1K, Decode2K, Decode3K];
+        for g in needless.into_iter().chain([Paired2K, Pairs, Prompt, Decode]) {
+            if self.coverage.has(g) && (needless.contains(&g) || free < wanted) {
+                self.coverage.0 &= !g.bit();
+                free += pages[g as usize];
+            }
+        }
+        self
+    }
+
     /// The optional prompt programs that `full` holds and this plan does not, for a load's log.
     pub(super) fn left_out(self, full: Self) -> Vec<String> {
         use Group::*;
-        let mut out: Vec<String> = [Prompt, Pairs, Paired2K, Tail2K]
+        let mut out: Vec<String> = [Prompt, Pairs, Paired2K]
             .into_iter()
             .filter(|g| full.coverage.has(*g) && !self.coverage.has(*g))
             .map(|g| format!("{g:?}"))
@@ -270,6 +312,8 @@ pub(super) struct Profile {
     /// What the programs of several lanes take beside this load's prompt tiles (`batch::Plan`): its
     /// own decode steps are then left out.
     pub lanes: Option<CommandFootprint>,
+    /// Bytes for commands beyond the common ones (`direct_owner::wide_commands`).
+    pub wide: u64,
     /// Code windows a drafter other than the measured DSpine takes beside the measured ones.
     pub drafter: usize,
     /// The pages counted for a model the sets were not measured with, and those of its prefix
@@ -278,6 +322,9 @@ pub(super) struct Profile {
     /// Activation steering adds one kernel window (`gaudium_steer`) and a small page allowance
     /// on measured (uncounted) models. Zero when off.
     pub steer: bool,
+    /// Command pages billed for optional Direct observatory copy/gather programs (`DirectPlan::command_pages`).
+    /// Zero when `--observatory` is off.
+    pub observatory: usize,
 }
 
 /// Command pages / kernel windows added to measured (uncounted) models when `--steer` is on.
@@ -290,16 +337,20 @@ pub(super) fn measured(m: &crate::model_spec::ModelSpec) -> bool {
     (m.hidden, m.intermediate, m.vocab, m.head_dim, m.n_kv_heads) == (5120, 17_408, 248_320, 256, 4)
         && (m.n_layers, m.n_full_attention_layers()) == (64, LAYERS)
 }
+/// Whether they were measured with a load of `m`: those with FP8 weights had FP8 values.
+pub(super) fn measured_load(m: &crate::model_spec::ModelSpec) -> bool {
+    measured(m) && !(m.fp8_weights && m.bf16_values)
+}
 /// Pages kept beside a count for the reset and the probes, which take about 950 in a measured load.
 const COUNTED_SPARE: usize = 1024;
 
 /// Command pages billed for the prompt reuse copies at 4,096 and at 262,144 positions.
-/// At 262,144: three kept positions and the exact end of both banks, what the copies take
-/// (`reuse::pages`, 64 with a drafter, 24 for a seed). At 4,096 the measured pages of the
-/// earlier copies; one kept position and the end take fewer (52, 28 for a seed), and the larger
+/// At 262,144: three kept positions and the exact end of either bank and chunk slot, what the
+/// copies take (`reuse::pages`, 108 with a drafter). At 4,096 the measured pages of the
+/// earlier copies; one kept position and the end take fewer (104, 64 for a seed), and the larger
 /// bill keeps the command sets that load was measured with.
 // TODO(rusty-bends-overhaul): the bill is never below the pages the prefix copies take.
-pub(super) const PREFIX_PAGES: [usize; 2] = [126, 64];
+pub(super) const PREFIX_PAGES: [usize; 2] = [126, 108];
 
 /// Command pages of the encoder's programs for images of up to 4,096 and up to 8,192 patches, every
 /// smaller size and the weight copies of its layers included, as measured with [`ENCODER_LAYERS`].
@@ -346,22 +397,21 @@ impl Profile {
                 command_pages: bill.required
                     + COUNTED_SPARE
                     + if self.prefix { prefix + self.park } else { 0 }
-                    + encoder.command_pages,
+                    + encoder.command_pages
+                    + self.observatory,
                 kernel_windows: bill.windows + encoder.kernel_windows,
             };
         }
-        let commands = match (self.fp8, self.images) {
-            (true, true) => 12988,
-            (true, false) => 13000,
-            (false, true) => 12206,
-            (false, false) => 12202,
-        };
+        // Measured with a drafter: 8,809 pages with FP8 weights and 8,102 with BF16. Images move the
+        // embedding gather to a program of its own, and another address can take a page more.
+        let commands = if self.fp8 { 8860 } else { 8150 };
         CommandFootprint {
             command_pages: commands
                 + if self.prefix { PREFIX_PAGES[0] + self.park } else { 0 }
                 + if self.steer { STEER_PAGES } else { 0 }
-                + self.encoder_pages().command_pages,
-            kernel_windows: if self.fp8 { 32 } else { 30 }
+                + self.encoder_pages().command_pages
+                + self.observatory,
+            kernel_windows: if self.fp8 { 33 } else { 30 }
                 + self.drafter
                 + if self.steer { STEER_WINDOWS } else { 0 }
                 + self.encoder_pages().kernel_windows,
@@ -371,24 +421,24 @@ impl Profile {
     // Priority is independent of bit position. Keep the original short
     // paths first. Rows in each column are whole resident alternatives.
     // The paired programs do not depend on any single-view shortcut.
-    fn groups(self) -> [(Group, usize); 8] {
+    fn groups(self) -> [(Group, usize); 7] {
         use Group::*;
-        let pages = match (self.fp8, self.images) {
-            (true, true) => [1412, 4384, 4392, 2484, 1430, 1440, 1440, 2133],
-            (true, false) => [1428, 4388, 4392, 2484, 1446, 1454, 1454, 2133],
-            (false, true) => [1256, 4288, 3952, 2498, 1280, 1286, 1286, 1662],
-            (false, false) => [1258, 4288, 3952, 2498, 1282, 1288, 1288, 1662],
+        // (measured; the first program of a width also holds what all of its views share)
+        let pages = if self.fp8 {
+            [1434, 4832, 2199, 2199, 1434, 1434, 1434]
+        } else {
+            [1258, 4644, 1873, 1873, 1258, 1260, 1260]
         };
         let order = [
-            Decode, Prompt, Pairs, Paired2K, Decode1K, Decode2K, Decode3K, Tail2K,
+            Decode, Prompt, Pairs, Paired2K, Decode1K, Decode2K, Decode3K,
         ];
         std::array::from_fn(|i| (order[i], self.counted.map_or(pages[i], |(bill, _)| bill.groups[order[i] as usize])))
     }
 
     /// The measured pages of the required set and of each group, by `Group as usize`.
     #[cfg(test)]
-    pub(super) fn required_pages(self) -> [usize; 9] {
-        let mut out = [self.required().command_pages; 9];
+    pub(super) fn required_pages(self) -> [usize; 8] {
+        let mut out = [self.required().command_pages; 8];
         for (g, n) in self.groups() {
             out[1 + g as usize] = n;
         }
@@ -403,18 +453,16 @@ impl Profile {
         let mut sets = self.every_set(groups)?;
         if self.counted.is_some_and(|(bill, _)| bill.routed) {
             let least = sets.first().map_or(0, |c| c.plan.shared_bytes());
-            sets.retain(|c| c.plan.shared_bytes() <= MAX_COMPACT_SHARED_BYTES);
+            let room = MAX_COMPACT_SHARED_BYTES + self.wide;
+            sets.retain(|c| c.plan.shared_bytes() <= room);
             if sets.is_empty() {
-                return Err(format!("the programs take {least} bytes of command memory, and an owner that routes experts has {MAX_COMPACT_SHARED_BYTES}").into());
+                return Err(format!("the programs take {least} bytes of command memory, and an owner that routes experts has {room}").into());
             }
         }
         Ok(sets)
     }
 
     fn every_set(self, groups: u64) -> Result<Vec<Choice>> {
-        if self.counted.is_some() && self.kv8 {
-            return Err("only BF16 K/V is counted".into());
-        }
         if self.kv8 && groups == 0 {
             return Err("FP8 K/V has no programs for a single page".into());
         }
@@ -443,11 +491,24 @@ impl Profile {
         let items: Vec<_> = tails(first)
             .chain([
                 (Extra::One, one), (Extra::Eight, eight), (Extra::Short, short),
-                set(Prompt), set(Decode), set(Decode1K), set(Decode2K), set(Pairs), set(Paired2K), set(Decode3K), set(Tail2K),
+                set(Prompt), set(Decode), set(Decode1K), set(Decode2K), set(Pairs), set(Paired2K), set(Decode3K),
             ])
             .chain(tails(groups - first))
             .collect();
         self.select(required, Forms::NONE, &items, u64::MAX).map_err(|e| no_room(&e, groups, required, paged))
+    }
+
+    /// The pages of every group in a long context, by `Group as usize`, as measured at 16 groups.
+    fn optional(self) -> [usize; 7] {
+        if let Some((bill, _)) = self.counted {
+            return bill.groups;
+        }
+        match (self.fp8, self.images) {
+            (true, false) => [1426, 3906, 2480, 1444, 1452, 1452, 1548],
+            (true, true) => [1412, 3904, 2480, 1430, 1440, 1440, 1548],
+            (false, false) => [1258, 4288, 3952, 1286, 1288, 0, 2498],
+            (false, true) => [1256, 4288, 3952, 1284, 1286, 0, 2498],
+        }
     }
 
     // TODO(rusty-bends-overhaul): bill paged attention across all 16
@@ -460,42 +521,32 @@ impl Profile {
         if self.fp8 && !self.tall {
             return Err("a long context of FP8 weights has 512-row prompt tiles".into());
         }
-        let (mut commands, mut windows, pages) = match (self.fp8, self.images) {
+        // These totals are of the recurrence before the one of 64-row chunks, and they hold room for
+        // the one-row and verify steps in programs of their own, which a load prepares only where
+        // the whole steps do not fit. An FP8 load of 64 groups with whole steps takes 8,253 pages
+        // beside its paged attention, its short views and its prefix copies.
+        let (mut commands, mut windows) = match (self.fp8, self.images) {
             // The FP8 512-row prompt sets include 240 pages each for the
             // two head groups of every seeded recurrence chain, and 50 each
             // for the halved QKVZ projection and prep. Without any optional set, kept position
             // or paged attention the card used 13,960 pages at 32 groups, up to 46 more where
             // the paired stages land elsewhere, and this and the parts below bill 14,011.
-            (true, false) => (15310, 34, [1426, 3906, 2480, 1548, 1444, 1452, 1452, 1299]),
-            (true, true) => (15314, 34, [1412, 3904, 2480, 1548, 1430, 1440, 1440, 1299]),
-            // BF16 windows include the row-parallel prompt prep and the
-            // paired page fold, which FP8 counts in its 10 below.
-            (false, false) => (16409, 33, [1258, 4288, 3952, 2498, 1286, 1288, 0, 0]),
-            (false, true) => (16415, 33, [1256, 4288, 3952, 2498, 1284, 1286, 0, 0]),
+            (true, false) => (15310, 34),
+            (true, true) => (15314, 34),
+            // BF16 windows include the row-parallel prompt prep, the paired page fold and the
+            // sum of the reply's heads, which FP8 counts in its 10 below.
+            (false, false) => (16409, 34),
+            (false, true) => (16415, 34),
         };
         if self.tall && !self.fp8 {
             commands += BF16_TILE.0;
             windows += BF16_TILE.1;
         }
-        let [decode, prompt, pairs, paired, one, two, three, tail] = pages;
+        let [decode, prompt, pairs, one, two, three, paired] = self.optional();
         // Paired 512-row tiles, which FP8 weights have, add their own joint programs.
         let tall = if self.fp8 && super::layout::pair512() { TALL_PAGES } else { 0 };
-        // Per-key-head products add their prep and coeff kernels.
-        let kh = if self.fp8 && super::step::chunk::kh_grams() { 2 } else { 0 };
-        // Retained FP8 attention values add their page conversion kernel.
-        let extra = usize::from(self.fp8 && super::step::pages::fp8_values());
         // Paired tiles with attention glue fold inside their sections.
-        let extra = extra
-            + usize::from(self.fp8 && super::layout::pair512() && super::step::pages::tall_glue());
-        // Their prep with the query scale is one more kernel; the narrower
-        // tiles keep the plain prep and the separate scale.
-        let extra = extra
-            + usize::from(
-                self.fp8
-                    && super::layout::pair512()
-                    && super::step::pages::tall_glue()
-                    && super::step::pages::fused_query(),
-            );
+        let extra = usize::from(self.fp8 && super::layout::pair512() && super::step::pages::tall_glue());
         // Their query work writes the page cursors with one more kernel.
         let extra = extra
             + usize::from(
@@ -503,10 +554,10 @@ impl Profile {
             );
         // Compact statistics add the split softmax and the 512-row fold;
         // the paired fold replaces its plain build.
-        let extra = extra + 2 * usize::from(self.fp8 && super::step::pages::cstat(self.kv8));
+        let extra = extra + 2 * usize::from(self.fp8 && super::step::pages::cstat());
         // Staged diagonal pages add the copy kernel; their fold replaces the
         // paired one and their softmax is the split one.
-        let diagonal = self.fp8 && super::layout::pair512() && super::step::pages::diagonal_pages(self.kv8);
+        let diagonal = self.fp8 && super::layout::pair512() && super::step::pages::diagonal_pages();
         let extra = extra + usize::from(diagonal);
         // An FP8 load takes these with every form of its 512-row attention jobs.
         let split = if self.fp8 { super::step::pages::SPLIT_PAGES } else { 0 };
@@ -527,10 +578,10 @@ impl Profile {
                 + if diagonal { DIAGONAL_PAGES } else { 0 }
                 + if self.prefix { PREFIX_PAGES[1] + self.park } else { 0 }
                 + if self.steer { STEER_PAGES } else { 0 }
-                + self.encoder_pages().command_pages,
+                + self.encoder_pages().command_pages
+                + self.observatory,
             kernel_windows: windows
                 + if self.fp8 {10}else{0}
-                + kh
                 + extra
                 + self.drafter
                 + if self.steer { STEER_WINDOWS } else { 0 }
@@ -543,7 +594,8 @@ impl Profile {
                     + paged
                     + tall
                     + if self.prefix { PREFIX_PAGES[1] + self.park } else { 0 }
-                    + self.encoder_pages().command_pages,
+                    + self.encoder_pages().command_pages
+                    + self.observatory,
                 kernel_windows: KV8_WINDOWS[load] + self.drafter + self.encoder_pages().kernel_windows,
             };
         }
@@ -585,7 +637,6 @@ impl Profile {
             if last { (Pairs, pairs) } else { (Decode1K, one) },
             if last { (Paired2K, paired) } else { (Decode2K, two) },
             (Decode3K, three),
-            (Tail2K, tail),
         ] }.into_iter().map(|(g, n)| (Extra::Set(g), n)));
         self.select(required, first, &items, budget).map_err(|e| no_room(&e, groups, required, paged))
     }
@@ -616,7 +667,7 @@ impl Profile {
             required.command_pages += lanes.command_pages;
             required.kernel_windows += lanes.kernel_windows;
         }
-        let base = StockCommandPlan::new(required, budget)?;
+        let base = if self.wide > 0 { StockCommandPlan::new_wide(required, budget) } else { StockCommandPlan::new(required, budget) }?;
         let mut selections = Vec::new();
         let mut available = base.allocation_bytes();
         loop {
@@ -624,6 +675,7 @@ impl Profile {
                 coverage: Coverage::default(),
                 forms,
                 plan: base,
+                billed: required.command_pages,
             };
             let mut next = None;
             for &(item, pages) in items {
@@ -640,6 +692,7 @@ impl Profile {
                 let bytes = plan.allocation_bytes();
                 if bytes <= available {
                     choice.plan = plan;
+                    choice.billed += pages;
                     match item {
                         Extra::Set(group) => choice.coverage.0 |= group.bit(),
                         Extra::One => choice.forms.one = true,
@@ -675,9 +728,11 @@ mod tests {
             encoder: None,
             park: 0,
             lanes: None,
+            wide: 0,
             drafter: 0,
             counted: None,
             steer: false,
+            observatory: 0,
         })
     }
 
@@ -689,17 +744,55 @@ mod tests {
         Profile { fp8, kv8, tall, ..profiles().next().unwrap() }
     }
 
-    /// The sets a one-page context prepares in the whole 128 MiB arena.
-    /// Only a text-only FP8 load with a resident prefix is too large for
-    /// all of them: it leaves out the last one, so a partial second tile
-    /// of a prompt up to 2,048 rows uses the full view.
+    /// A one-page context prepares every set in the 128 MiB arena.
     fn fitting(p: Profile) -> u16 {
-        let full = (1 << p.groups().len()) - 1;
-        if p.fp8 && p.prefix && !p.images {
-            full & !Group::Tail2K.bit()
-        } else {
-            full
+        (1 << p.groups().len()) - 1
+    }
+
+    // The whole steps of a long load take what the largest set leaves of the command memory.
+    #[test]
+    fn a_long_load_is_offered_all_the_command_memory() -> Result<()> {
+        for p in long_profiles() {
+            let sets = p.for_context(16)?;
+            for routed in [false, true] {
+                let most = if routed { MAX_COMPACT_SHARED_BYTES } else { MAX_STOCK_SHARED_BYTES };
+                let all = filled(sets.clone(), routed)?;
+                let [a, b] = [sets.last().unwrap(), all.last().unwrap()];
+                assert_eq!((a.coverage.mask(), a.forms), (b.coverage.mask(), b.forms));
+                if a.plan.shared_bytes() < most {
+                    assert!(b.plan.shared_bytes() <= most && b.plan.shared_bytes() + 4096 > most, "{b:?}");
+                    assert_eq!(all.len(), sets.len() + 1);
+                }
+                assert!(all.windows(2).all(|w| w[0].plan.shared_bytes() < w[1].plan.shared_bytes()));
+            }
         }
+        assert!(filled(vec![], false).is_err());
+        Ok(())
+    }
+
+    // Beside whole steps a load has no views of 1,024 to 3,072 positions, and gives up the others
+    // from the largest prompt views on while the steps lack room.
+    #[test]
+    fn short_views_make_room_for_whole_steps() -> Result<()> {
+        use Group::*;
+        for p in long_profiles() {
+            for groups in [4, 8, 16] {
+                let full = *filled(p.for_context(groups)?, false)?.last().unwrap();
+                assert!(full.billed <= full.plan.footprint().command_pages);
+                let mut before = full.beside_steps(p, groups, 0);
+                assert!([Decode1K, Decode2K, Decode3K].iter().all(|g| !before.coverage.has(*g)));
+                assert_eq!(before.coverage.mask() | full.coverage.mask() & 0x38, full.coverage.mask());
+                for wanted in (0..40_000).step_by(500) {
+                    let now = full.beside_steps(p, groups, wanted);
+                    assert_eq!((now.forms, now.plan.shared_bytes(), now.billed), (full.forms, full.plan.shared_bytes(), full.billed));
+                    assert_eq!(now.coverage.mask() | before.coverage.mask(), before.coverage.mask());
+                    assert!(now.coverage.has(Decode) || !now.coverage.has(Prompt) , "{now:?}");
+                    before = now;
+                }
+                assert_eq!(before.coverage.mask(), 0);
+            }
+        }
+        Ok(())
     }
 
     // A load of several lanes holds their programs in place of the decode steps of one lane, and
@@ -834,12 +927,12 @@ mod tests {
             // The FP8 prompt programs of paired 512-row tiles leave room in
             // the 128 MiB arena for some of the short-context views only.
             let (pages, mask) = match (p.fp8, p.prefix, p.images) {
-                (false, prefix, _) if p.tall => (30485 - if prefix { 0 } else { 64 }, 0x1f),
+                (false, prefix, _) if p.tall => (30529 - if prefix { 0 } else { PREFIX_PAGES[1] }, 0x1f),
                 (true, false, false) => (31884, 0x43),
-                (true, true, false) => (31844, 0x0b),
+                (true, true, false) => (31888, 0x0b),
                 (true, false, true) => (31872, 0x43),
-                (true, true, true) => (31818, 0x0b),
-                (false, prefix, _) => (31043 - if prefix { 0 } else { 64 }, 0x5f),
+                (true, true, true) => (31862, 0x0b),
+                (false, prefix, _) => (31087 - if prefix { 0 } else { PREFIX_PAGES[1] }, 0x5f),
             };
             let last = all.last().unwrap();
             assert_eq!((last.plan.footprint().command_pages, last.coverage.mask()), (pages, mask), "{p:?}");
@@ -873,7 +966,7 @@ mod tests {
                 assert_eq!(with.required().command_pages, p.required().command_pages + pages);
                 assert_eq!(with.required().kernel_windows, p.required().kernel_windows + ENCODER_WINDOWS);
                 // and beside a count of the load's own programs
-                let bill = super::super::step::Bill { required: 9000, groups: [100; 8], windows: 13, paged: [100; 5], routed: false };
+                let bill = super::super::step::Bill { required: 9000, groups: [100; 7], windows: 13, paged: [100; 5], routed: false };
                 let counted = |p: Profile| Profile { counted: Some((bill, 0)), ..p }.required();
                 assert_eq!(counted(with).command_pages, counted(p).command_pages + pages);
                 assert_eq!(counted(with).kernel_windows, counted(p).kernel_windows + ENCODER_WINDOWS);
@@ -885,18 +978,40 @@ mod tests {
     #[test]
     fn full_inventory_matches_the_measured_command_pages() -> Result<()> {
         for p in profiles() {
-            let with_prefix = match (p.fp8, p.images) {
-                (true, true) => 32229,
-                (true, false) if p.prefix => 30172,
-                (true, false) => 30172 + 2133,
-                (false, true) => 29840,
-                (false, false) => 29844,
-            };
-            let pages = with_prefix - if p.prefix { 0 } else { 126 };
+            // What the card took with a drafter and every set, without the 104 of the prefix copies.
+            let taken = if p.fp8 { 23879 - 104 } else { 21632 - 104 };
             let max = p.choices()?.pop().unwrap().plan.footprint();
-            assert_eq!(max.command_pages, pages);
-            assert_eq!(max.kernel_windows, if p.fp8 { 32 } else { 30 });
+            let billed = max.command_pages - if p.prefix { PREFIX_PAGES[0] } else { 0 };
+            assert!((taken..taken + 64).contains(&billed), "{p:?}: {billed} for {taken}");
+            assert_eq!(max.kernel_windows, if p.fp8 { 33 } else { 30 });
         }
+        Ok(())
+    }
+
+    #[test]
+    fn observatory_gather_pages_are_billed_in_every_plan() -> Result<()> {
+        let obs = 128;
+        for p in profiles() {
+            let with = Profile { observatory: obs, ..p };
+            assert_eq!(with.required().command_pages, p.required().command_pages + obs);
+            assert_eq!(with.required().kernel_windows, p.required().kernel_windows);
+            // Counted (routed/non-measured) models bill observatory pages too.
+            let bill = super::super::step::Bill { required: 9000, groups: [100; 7], windows: 13, paged: [100; 5], routed: true };
+            let counted = |q: Profile| Profile { counted: Some((bill, 0)), ..q }.required();
+            assert_eq!(counted(with).command_pages, counted(p).command_pages + obs);
+            // Long context (BF16, FP8, and FP8 K/V) stays valid and drops optional views rather than overflowing.
+            for kv8 in [false, true] {
+                let base = Profile { kv8, ..p };
+                let billed = Profile { observatory: obs, ..base };
+                let a = *base.for_context(16)?.last().unwrap();
+                let b = *billed.for_context(16)?.last().unwrap();
+                assert!(b.plan.allocation_bytes() <= 128 << 20);
+                assert!(b.coverage.mask().count_ones() <= a.coverage.mask().count_ones());
+            }
+        }
+        // Oversized observatory demand is refused upfront with command-page numbers.
+        let err = Profile { observatory: 32_768, ..load(true, false, true) }.for_context(16).unwrap_err().to_string();
+        assert!(err.contains("command pages"), "{err}");
         Ok(())
     }
 
@@ -906,9 +1021,7 @@ mod tests {
             let uncached = Profile { prefix: false, ..p };
             let a = p.choices()?;
             let b = uncached.choices()?;
-            // The prefix takes the room of the last set in one profile.
-            let cut = usize::from(fitting(p) != fitting(uncached));
-            assert_eq!(a.len() + cut, b.len());
+            assert_eq!(a.len(), b.len());
             assert!(p.required().command_pages > uncached.required().command_pages);
             let prefix =
                 (p.required().command_pages - uncached.required().command_pages) as u64 * 4096;
@@ -1049,7 +1162,7 @@ mod tests {
 
     #[test]
     fn sparse_sets_never_select_an_absent_view() -> Result<()> {
-        for raw in 0..1u16 << 8 {
+        for raw in 0..1u16 << 7 {
             let set = Coverage(raw);
             for size in [1, 8, 16, 64, 128, 256] {
                 for end in [512, 513, 1024, 1025, 2048, 2049, 3072, 3073, 4096] {

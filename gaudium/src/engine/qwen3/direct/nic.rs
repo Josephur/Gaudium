@@ -17,17 +17,44 @@ use g2cf_exec::{
     runtime::dag::{DagSession, ResidentBuffer},
 };
 use std::path::Path;
-pub(super) use crate::engine::insight::direct::stock::open;
+use crate::engine::insight::direct::stock;
+pub(super) use stock::open;
 
 /// The taps of a load, for a model of any sizes: the shared plan checks what its checkpoint
 /// describes (layers, channels, attention layers, heads) against the firmware. A model that embeds
-/// has no decode step to observe, so it has none. Several `lanes` take every step together.
-pub(crate) fn plan(model: &ModelSpec, max_ctx: u64, lanes: u64, probes: Option<&Path>) -> std::result::Result<Option<DirectPlan>, String> {
+/// has no decode step to observe, so it has none. Several lanes (`[lanes, rows]`) take
+/// every step together, of up to `rows` rows each. `profile`:
+/// whether the load's worker opens on images with the readers' own; a model that routes experts is served
+/// without readers where they lack it.
+pub(crate) fn plan(model: &ModelSpec, max_ctx: u64, [lanes, each]: [u64; 2], probes: Option<&Path>, profile: bool) -> std::result::Result<Option<DirectPlan>, String> {
     if model.is_embedding {
         return Ok(None);
     }
-    let lanes = if lanes > 1 { Lanes { count: lanes, rows: lanes } } else { Lanes::ONE };
-    DirectPlan::for_lanes(tap_model(model, model.kv_dtype), max_ctx, lanes, probes)
+    let lanes = if lanes > 1 { Lanes { count: lanes, rows: lanes * each } } else { Lanes::ONE };
+    let plan = DirectPlan::for_lanes(described(model), max_ctx, lanes, probes)?;
+    if model.is_moe() {
+        return stock::on_routed_images(plan, profile);
+    }
+    stock::require_profile(plan.as_ref(), profile, "--direct-nic")?;
+    Ok(plan)
+}
+
+/// The step tensors of a load, as the taps read them: a row of the key cache holds every head, and a
+/// step writes the radar a row a token of the same channels (`gaudium_attn_watch`).
+pub(super) fn described(model: &ModelSpec) -> TapModel {
+    let m = tap_model(model, model.kv_dtype);
+    TapModel { dh: m.nkv * m.dh, nkv: 1, gq: 1, query_name: super::layout::watch_name, ..m }
+}
+
+/// The layer whose queries the context radar reads, if a load of `model` runs it.
+pub(super) fn watched(model: &ModelSpec) -> Option<u64> {
+    let o = crate::nic::options::get();
+    if !o.radar || model.is_embedding {
+        return None;
+    }
+    let m = described(model);
+    // (a layer without attention is refused where the taps are planned)
+    o.radar_layer.or(m.default_radar_unit).filter(|l| m.attention_units.contains(l))
 }
 
 // TODO(rusty-bends-overhaul): The maximum-width target outputs all
@@ -83,7 +110,6 @@ impl Rows<'_> {
 
     fn query(&self, unit: u64, width: u32) -> Place {
         let m = self.model;
-        // the decode widths' queries have the type of the keys (`step::Lower::ordinary`)
         let row = m.nkv * m.gq * m.dh * kv_cache::elem_bytes(m.kv_dtype);
         self.field(&(m.query_name)(unit), row * u64::from(width))
     }
@@ -147,16 +173,31 @@ impl Hooks {
     ) -> Result<Self> {
         let model = plan.model().clone();
         let source = if plan.observes() {
+            let precision = if fp8 { "FP8" } else { "BF16" };
+            let (observed, route_planes) = if l.geom.experts > 0 {
+                (
+                    Model::routed_with_peaks(
+                        checkpoint,
+                        precision,
+                        l.geom.layers,
+                        l.geom.experts as usize,
+                        l.geom.top_k,
+                        model.hidden_stride,
+                    ),
+                    Some(l.route_planes(slab.span())?),
+                )
+            } else {
+                (
+                    Model::dense(checkpoint, precision, l.geom.layers, model.hidden_stride),
+                    None,
+                )
+            };
             Some(Source {
-                model: Model::dense(
-                    checkpoint,
-                    if fp8 { "FP8" } else { "BF16" },
-                    l.geom.layers,
-                    model.hidden_stride,
-                ),
+                model: observed,
                 allocation: slab,
                 planes: observer_planes(l, slab.span())?,
                 max_rows: l.observed_rows(),
+                route_planes,
             })
         } else {
             None
@@ -192,16 +233,21 @@ mod taps_tests {
     use super::super::{engine::Proposals, plan_context, tests};
     use super::*;
     use crate::engine::insight::{calibration_unit, default_radar_unit};
-    use g2cf_exec::arena::Arena;
+    use g2cf_exec::{arena::Arena, runtime::dag::{CommandFootprint, StockCommandPlan}};
 
     /// Every tap of a layout, for its largest step and both parities: inside the scratch of the
     /// programs that write it, apart from every other, and of the sizes the shared plan names.
     fn check(s: &ModelSpec, l: &Layout, ctx: u64, observe: bool) -> Result<()> {
-        let m = tap_model(s, s.kv_dtype);
+        let m = described(s);
         let plan = DirectPlan::planned(m.clone(), ctx, true, true, observe)?;
         assert_eq!((plan.observes(), plan.max_ctx()), (observe, ctx));
         let (radar, probe) = (plan.radar_unit().ok_or("no radar")?, plan.probe_unit().ok_or("no probes")?);
         assert_eq!((radar, probe), (default_radar_unit(m.units, &m.attention_units).ok_or("no attention")?, calibration_unit(m.units)));
+        // the load's own report takes the layout: no gap before the rows the radar reads
+        let commands = StockCommandPlan::new(CommandFootprint { command_pages: 1024, kernel_windows: 16 }, u64::MAX)?;
+        let (_, ledger) = super::super::runtime::memory(l, 0, commands)?;
+        super::super::engine::report(l, 0, ledger, commands)?;
+        super::super::clear::reset_end(l, l.bytes)?;
         let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
         let rows = Rows { layout: l, slab, model: &m };
         let (query_row, hidden_row) = plan.row_bytes();
@@ -213,6 +259,16 @@ mod taps_tests {
         for (i, a) in planes.iter().enumerate() {
             assert_eq!(a.bytes(), u64::from(l.observed_rows()) * m.hidden_stride);
             assert!(planes[..i].iter().all(|b| !a.overlaps(*b)) && !a.overlaps(keys));
+        }
+        if l.geom.experts > 0 {
+            let rplanes = l.route_planes(slab)?;
+            assert_eq!((rplanes.len() as u64, l.geom.top_k), (m.units, 8));
+            for (i, a) in rplanes.iter().enumerate() {
+                assert_eq!(a.bytes(), 4 * l.geom.top_k as u64);
+                assert!(rplanes[..i].iter().all(|b| !a.overlaps(*b)) && !a.overlaps(keys));
+            }
+        } else {
+            assert!(l.route_planes(slab).is_err());
         }
         for width in step_widths(l) {
             let query = rows.query(radar, width)?;
@@ -249,7 +305,7 @@ mod taps_tests {
             plan_context(&mut dc, ctx)?;
             for source in [Proposals::Plain, Proposals::Drafter { draft: "draft".into(), block: crate::engine::qwen3::direct::Drafter::DSpine(dc) }] {
                 for observe in [false, true] {
-                    let (_, l) = source.layout_observed(&s, ctx, true, false, observe)?;
+                    let (_, l) = source.layout_observed(&s, ctx, true, false, observe, described(&s).default_radar_unit)?;
                     // the reader takes row 0 of rows this far apart, so every step writes it
                     assert_eq!((l.split_k0, l.geom.layers), (false, 36));
                     check(&s, &l, ctx, observe)?;
@@ -259,7 +315,7 @@ mod taps_tests {
         for fp8 in [false, true] {
             let (s, dc) = tests::model(fp8);
             let source = Proposals::Drafter { draft: "draft".into(), block: crate::engine::qwen3::direct::Drafter::DSpine(dc) };
-            let (_, l) = source.layout_observed(&s, 4096, true, false, true)?;
+            let (_, l) = source.layout_observed(&s, 4096, true, false, true, described(&s).default_radar_unit)?;
             assert!(l.split_k0);
             check(&s, &l, 4096, true)?;
         }
@@ -275,13 +331,13 @@ mod taps_tests {
         for ctx in [4096, 262_144] {
             for fp8 in [false, true] {
                 let experts = tests::model_35b(fp8);
-                assert!(plan(&experts, ctx, 1, None)?.is_none(), "a load that asks for no taps has none");
+                assert!(plan(&experts, ctx, [1, 1], None, false)?.is_none(), "a load that asks for no taps has none");
                 for (s, source, widths) in [
                     (tests::model(fp8).0, drafts(tests::dflash2_27b(ctx)), vec![1, 8]),
                     (experts.clone(), drafts(tests::dflash2_35b(ctx)), vec![1, 8]),
                     (experts, Proposals::Plain, vec![1, 8, 16]),
                 ] {
-                    let (_, l) = source.layout_observed(&s, ctx, true, fp8 && ctx > 4096, true)?;
+                    let (_, l) = source.layout_observed(&s, ctx, true, fp8 && ctx > 4096, true, described(&s).default_radar_unit)?;
                     let name = format!("{} layers fp8={fp8} ctx={ctx}", s.n_layers);
                     assert_eq!(step_widths(&l), widths, "{name}");
                     check(&s, &l, ctx, true).map_err(|e| format!("{name}: {e}"))?;

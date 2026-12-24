@@ -1,39 +1,38 @@
 //! The run tables of the programs that route experts. The firmware reads the runs of plain and
-//! routed descriptors of such a program from a table in HBM, and the SDK keeps a small pool of
-//! pages for all of them, where each table takes whole pages. It does not tell how many are free,
-//! so a load counts them itself before it prepares programs it can do without.
+//! routed descriptors of such a program from a table in HBM, and the SDK keeps a small pool for all of
+//! them. A load counts the runs before it lowers the programs it can do without.
 use super::*;
 
-/// The SDK's pool (its `COMPACT_TABLE_PAGES`).
-const PAGES: usize = 128;
-const PAGE: usize = 4096;
-/// Bytes of one run.
-const RUN: usize = 64;
+/// The runs the SDK's pool holds (its `COMPACT_TABLE_PAGES`, 64 bytes a run).
+pub(super) const POOL: usize = 128 * 4096 / 64;
+/// The runs of a cache line, which no two tables share.
+const LINE: usize = 2;
 
 /// The tables so far. Programs with the same runs share one.
 #[derive(Clone, Default)]
 pub(in super::super) struct Tables {
     seen: BTreeSet<Vec<String>>,
-    pages: usize,
+    taken: usize,
 }
 
 impl Tables {
+    /// The runs its tables take.
     #[cfg(test)]
-    pub(super) const fn pages(&self) -> usize {
-        self.pages
+    pub(super) const fn taken(&self) -> usize {
+        self.taken
     }
-    /// Counts `pages` pages of other tables.
+    /// Counts `runs` runs of other tables.
     #[cfg(test)]
-    pub(super) fn fill(&mut self, pages: usize) {
-        self.pages += pages;
+    pub(super) fn fill(&mut self, runs: usize) {
+        self.taken += runs;
     }
 
     /// Counts the table of a section's program.
     pub(in super::super) fn add(&mut self, part: &Section) -> Result<()> {
         let table = runs(part)?;
-        let pages = (table.len() * RUN).div_ceil(PAGE);
+        let taken = table.len().next_multiple_of(LINE);
         if !table.is_empty() && self.seen.insert(table) {
-            self.pages += pages;
+            self.taken += taken;
         }
         Ok(())
     }
@@ -44,7 +43,7 @@ impl Tables {
     pub(super) fn fit<'a>(&mut self, parts: impl IntoIterator<Item = &'a Section>) -> Result<bool> {
         let mut all = self.clone();
         parts.into_iter().try_for_each(|p| all.add(p))?;
-        let fit = all.pages <= PAGES;
+        let fit = all.taken <= POOL;
         if fit {
             *self = all;
         }

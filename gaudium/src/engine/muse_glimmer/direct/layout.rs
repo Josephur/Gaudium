@@ -6,11 +6,62 @@ use super::{
     PF_SUBS, PREFILL_ROWS, Q_DIM, ROWS,
     SWA_RING, VOCAB, VOCAB_PAD,
 };
-use crate::engine::direct_pages::row_pipe::BLOCK_TABLE;
+use crate::engine::direct_pages::row_pipe::{BLOCK_TABLE, SOFTMAX_F8_PERIOD};
 use crate::engine::direct_row_list::LIST_BYTES;
 use crate::engine::direct_select::{SelectGeometry, SelectScratch, SelectWeights, DEFAULT_CHUNKS};
 use crate::engine::insight::direct::Blocks;
+use crate::engine::lbf16::stream::Lbf16MatrixSpans;
 use g2cf_exec::arena::{Arena, Span, CACHE_LINE};
+
+/// Target dense-weight format of a Muse Glimmer Direct load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WeightMode {
+    Bf16,
+    Fp8,
+    Lbf16,
+}
+
+impl WeightMode {
+    pub(crate) fn is_fp8(self) -> bool {
+        self == Self::Fp8
+    }
+
+    pub(crate) fn is_lbf16(self) -> bool {
+        self == Self::Lbf16
+    }
+
+    pub(crate) fn from_precision(p: crate::engine::fp8_graph::WeightPrecision) -> Option<Self> {
+        use crate::engine::fp8_graph::WeightPrecision;
+        match p {
+            WeightPrecision::Auto | WeightPrecision::Bf16 => Some(Self::Bf16),
+            WeightPrecision::Fp8 => Some(Self::Fp8),
+            WeightPrecision::Lbf16 => Some(Self::Lbf16),
+            WeightPrecision::HybridMoeFp8 => None,
+        }
+    }
+}
+
+/// Canonical `LBF16-4E` v7 tile widths and ping-pong bank size for Muse Glimmer (`19.5 MiB` max bank).
+pub(super) const LBF16_BANK_BYTES: u64 = 1536 * HIDDEN as u64 * 2;
+pub(super) const LBF16_TILE_Q: u32 = 1536;
+pub(super) const LBF16_TILE_KV: u32 = 512;
+pub(super) const LBF16_TILE_GATE: u32 = 1536;
+pub(super) const LBF16_TILE_O: u32 = 2048;
+pub(super) const LBF16_TILE_MLP_GU: u32 = 1536;
+pub(super) const LBF16_TILE_MLP_DOWN: u32 = 512;
+
+/// Ping-pong decompression banks and disjoint PerTile staging buffers (`--precision lbf16`).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Lbf16Layout {
+    /// Two 19.5 MiB SRAM ping-pong banks for decode (T=1 and T=16), repointed by `place_sram`.
+    pub(super) sram_banks: [Span; 2],
+    /// Two 19.5 MiB HBM ping-pong banks for M=512 `bf16_panel_nk` prefill.
+    pub(super) pf_hbm_banks: [Span; 2],
+    /// Disjoint PerTile BF16 staging buffers for T=16 block verify (`[6656, 19968, 19968, 6656] x 16`).
+    pub(super) block_tile_out: [Span; 4],
+    /// Disjoint PerTile BF16 staging buffers for M=512 prefill (`[6656, 19968, 19968, 6656] x 512`).
+    pub(super) pf_tile_out: [Span; 4],
+}
 
 /// Active query rows per KV head for queries-as-rows paged decode (zero dead padding):
 /// 16 for `T = 1` (16 GQA query heads per KV head), 256 for `T = 16` (`16 * 16` query rows).
@@ -196,6 +247,16 @@ impl Kept {
         }
     }
 
+    /// The part `lane` of `lanes` equal ones of every plane.
+    pub(super) fn part(&self, lane: u64, lanes: u64) -> Result<Self> {
+        let mut part = *self;
+        for plane in part.outputs.iter_mut().chain(part.query.iter_mut().map(|q| &mut q.1)) {
+            let each = plane.bytes() / lanes;
+            *plane = plane.subspan(lane * each, each)?;
+        }
+        Ok(part)
+    }
+
     /// Output rows of `layer`.
     pub(super) fn output(&self, layer: usize) -> Option<Span> {
         self.outputs.get(layer).copied()
@@ -293,6 +354,8 @@ impl PrefillScratch {
 pub(super) const PF_PAGE: u32 = 4096;
 /// Pages of one staged cache chunk.
 pub(super) const PF_PAGES: usize = (KV_CHUNK / PF_PAGE) as usize;
+// One lane's programs count a page's positions from its chunk, those of several lanes from the context: the same to the FP8 softmax.
+const _: () = assert!(KV_CHUNK % SOFTMAX_F8_PERIOD == 0 && PF_PAGE % SOFTMAX_F8_PERIOD == 0);
 /// Attention units of one tile against one block of keys: a sub-block of rows for each KV head.
 pub(super) const PF_UNITS: u32 = PF_SUBS as u32 * N_KV_HEADS;
 /// Score slots a program's units take in turn.
@@ -749,6 +812,8 @@ pub(super) struct ModelLayout {
     pub(super) draft: DraftLayout,
     /// FP8 activation buffers; `Some` exactly when the dense weights are FP8.
     pub(super) fp8: Option<Fp8Layout>,
+    /// LBF16 decompression banks and PerTile staging buffers; `Some` exactly under `--precision lbf16`.
+    pub(super) lbf16: Option<Lbf16Layout>,
     pub(super) block_bytes: u64,
     pub(super) prefill_bytes: u64,
     pub(super) draft_bytes: u64,
@@ -809,7 +874,44 @@ impl ModelLayout {
 
     #[cfg(test)]
     pub(super) fn required_hbm_bytes_mode(draft: bool, fp8: bool) -> u64 {
-        Self::required_hbm_bytes_for_ctx(Drafter::resolve(draft, fp8, None), fp8, None, MAX_CTX)
+        let mode = if fp8 { WeightMode::Fp8 } else { WeightMode::Bf16 };
+        Self::required_hbm_bytes_for_ctx(Drafter::resolve(draft, fp8, None), mode, None, MAX_CTX)
+    }
+
+    /// What a drafted step writes for its [`ROWS`] rows, a span each: the target's buffers and the
+    /// drafter's. Several lanes that step together have their rows in them one lane behind the other
+    /// ([`super::joint`]).
+    // TODO(rusty-bends-overhaul): every span but the last ones is a whole number of cache lines for each
+    // lane, and the list has the same spans in the same order for equal formats.
+    pub(super) fn block_rows(&mut self) -> Vec<&mut Span> {
+        let b = &mut self.block;
+        let mut out = vec![
+            &mut b.res_a, &mut b.res_b, &mut b.res_c, &mut b.nrm_a, &mut b.nrm_b, &mut b.q_buf, &mut b.kv_buf, &mut b.gate_buf,
+            &mut b.q_grouped, &mut b.ao_flat, &mut b.o_buf, &mut b.mlp_gate, &mut b.mlp_up, &mut b.mlp_act, &mut b.mlp_down,
+            &mut b.logits_raw, &mut b.logits_out, &mut b.taps_cat, &mut b.lists,
+        ];
+        if let Some((_, raw, steered)) = &mut b.steer {
+            out.extend([raw, steered]);
+        }
+        if let Some(f) = &mut self.fp8 {
+            out.extend([&mut f.block.nrm_a, &mut f.block.nrm_b, &mut f.block.ao, &mut f.block.act]);
+        }
+        let p = &mut self.pages;
+        out.extend([&mut p.group_cursors, &mut p.decode_ao_acc, &mut p.decode_stats_acc]);
+        let d = &mut self.draft;
+        out.extend([
+            &mut d.str_a, &mut d.str_b, &mut d.aux_a, &mut d.aux_b, &mut d.aux_c, &mut d.aux_d, &mut d.nrm, &mut d.nrm2,
+            &mut d.coef_bf, &mut d.coef_f32, &mut d.coef_m_bf, &mut d.coef_m_f32, &mut d.q_buf, &mut d.kv_k, &mut d.kv_v,
+            &mut d.q_grouped, &mut d.probs, &mut d.ao_flat, &mut d.o_buf, &mut d.mlp_gate, &mut d.mlp_up, &mut d.mlp_act,
+            &mut d.mlp_down, &mut d.final_hidden, &mut d.ctx_fc, &mut d.ctx_p1, &mut d.ctx_p2, &mut d.ctx_p3, &mut d.ctx_p4,
+            &mut d.ctx_p5, &mut d.ctx_s1, &mut d.ctx_s2, &mut d.ctx_s3, &mut d.ctx_nrm, &mut d.ctx_k, &mut d.ctx_v,
+            &mut d.select_sc.pv, &mut d.select_sc.pi, &mut d.select_sc.unary, &mut d.select_sc.hproj,
+        ]);
+        out.extend(d.scores_all.iter_mut().chain(&mut d.ao_grouped_all));
+        if d.fp8 {
+            out.extend([&mut d.aux_d_fp8, &mut d.ao_flat_fp8, &mut d.mlp_act_fp8, &mut d.final_hidden_fp8]);
+        }
+        out
     }
 
     pub(super) fn max_kv_tokens(&self) -> u32 {
@@ -824,28 +926,23 @@ impl ModelLayout {
 
     pub(super) fn required_hbm_bytes_for_ctx(
         draft: Drafter,
-        fp8: bool,
+        mode: WeightMode,
         retain: Option<Retain>,
         max_ctx: u32,
     ) -> u64 {
-        Self::required_hbm_bytes_for_ctx_steer(draft, fp8, retain, max_ctx, None)
+        Self::required_hbm_bytes_for_ctx_steer(draft, mode, retain, max_ctx, None)
     }
 
     pub(super) fn required_hbm_bytes_for_ctx_steer(
         draft: Drafter,
-        fp8: bool,
+        mode: WeightMode,
         retain: Option<Retain>,
         max_ctx: u32,
         steer_layer: Option<usize>,
     ) -> u64 {
-        let dummy = Self::build_for_ctx_steer(0x1001_6000_8000_0000, 256 << 30, draft, fp8, retain, max_ctx, steer_layer)
+        let dummy = Self::build_for_ctx_steer(0x1001_6000_8000_0000, 256 << 30, draft, mode, retain, max_ctx, steer_layer)
             .expect("dummy layout");
         dummy.total_bytes.next_multiple_of(4096)
-    }
-
-    #[cfg(test)]
-    pub(super) fn required_hbm_bytes_with(draft: bool, fp8: bool, retain: Option<Retain>) -> u64 {
-        Self::required_hbm_bytes_for_ctx(Drafter::resolve(draft, fp8, None), fp8, retain, MAX_CTX)
     }
 
     #[cfg(test)]
@@ -871,11 +968,12 @@ impl ModelLayout {
         fp8: bool,
         retain: Option<Retain>,
     ) -> Result<Self> {
-        Self::build_for_ctx(base, capacity, Drafter::resolve(draft, fp8, None), fp8, retain, MAX_CTX)
+        let mode = if fp8 { WeightMode::Fp8 } else { WeightMode::Bf16 };
+        Self::build_for_ctx(base, capacity, Drafter::resolve(draft, fp8, None), mode, retain, MAX_CTX)
     }
 
-    /// `fp8`: the seven dense projections of every layer are FP8-143 (1 byte per weight) with a
-    /// per-layer scale table, and the FP8 activation buffers are allocated.
+    /// `mode`: `Bf16`, `Fp8` (1 byte/weight + per-layer scale table + FP8 activation buffers),
+    /// or `Lbf16` (deterministic compressed LBF16-4E v7 weight slabs + ping-pong / tile-join scratch).
     /// `retain`: also lay out the planes the taps read, after everything
     /// else, so every other span is where an untapped layout has it.
     /// `max_ctx`: sizes full-attention KV caches to `ceil(max_ctx / KV_CHUNK)` chunks (1..=64).
@@ -886,22 +984,24 @@ impl ModelLayout {
         base: u64,
         capacity: u64,
         draft: Drafter,
-        fp8: bool,
+        mode: WeightMode,
         retain: Option<Retain>,
         max_ctx: u32,
     ) -> Result<Self> {
-        Self::build_for_ctx_steer(base, capacity, draft, fp8, retain, max_ctx, None)
+        Self::build_for_ctx_steer(base, capacity, draft, mode, retain, max_ctx, None)
     }
 
     pub(super) fn build_for_ctx_steer(
         base: u64,
         capacity: u64,
         draft: Drafter,
-        fp8: bool,
+        mode: WeightMode,
         retain: Option<Retain>,
         max_ctx: u32,
         steer_layer: Option<usize>,
     ) -> Result<Self> {
+        let fp8 = mode.is_fp8();
+        let lbf16 = mode.is_lbf16();
         let mut a = Allocator {
             ar: Arena::hbm(base, capacity)?,
             base,
@@ -930,9 +1030,21 @@ impl ModelLayout {
         let rope_cos = a.alloc(bf16_bytes(ctx * dh))?;
         let rope_sin = a.alloc(bf16_bytes(ctx * dh))?;
 
-        // TODO(rusty-bends-overhaul): dense weight span bytes = elems * (1 if fp8 else 2), and every
-        // FP8 span is what Fp8Matrix(pitch = K bytes) reads for an [N, K] projection.
-        let dense = |elems: u64| if fp8 { elems } else { bf16_bytes(elems) };
+        // TODO(rusty-bends-overhaul): dense weight span bytes equal exact BF16 (2B), FP8 (1B), or
+        // LBF16 deterministic slab upper bound per matrix geometry.
+        let dense = |n: u32, k: u32, tile_n: u32| -> Result<u64> {
+            match mode {
+                WeightMode::Bf16 => Ok(bf16_bytes(u64::from(n) * u64::from(k))),
+                WeightMode::Fp8 => Ok(u64::from(n) * u64::from(k)),
+                WeightMode::Lbf16 => Ok(Lbf16MatrixSpans::slab_bytes_for_nk(n, k, tile_n)?),
+            }
+        };
+        let q_bytes = dense(Q_DIM, HIDDEN, LBF16_TILE_Q)?;
+        let kv_bytes_w = dense(2 * KV_DIM, HIDDEN, LBF16_TILE_KV)?;
+        let gate_bytes = dense(Q_DIM, HIDDEN, LBF16_TILE_GATE)?;
+        let o_bytes = dense(HIDDEN, Q_DIM, LBF16_TILE_O)?;
+        let mlp_gu_bytes = dense(INTER, HIDDEN, LBF16_TILE_MLP_GU)?;
+        let mlp_down_bytes = dense(HIDDEN, INTER, LBF16_TILE_MLP_DOWN)?;
         let mut layer_w = Vec::with_capacity(N_LAYERS);
         for _ in 0..N_LAYERS {
             layer_w.push((
@@ -940,13 +1052,13 @@ impl ModelLayout {
                 a.alloc(bf16_bytes(h))?,
                 a.alloc(bf16_bytes(h))?,
                 a.alloc(bf16_bytes(h))?,
-                a.alloc(dense(q * h))?,
-                a.alloc(dense(2 * kv * h))?,
-                a.alloc(dense(q * h))?,
-                a.alloc(dense(h * q))?,
-                a.alloc(dense(inter * h))?,
-                a.alloc(dense(inter * h))?,
-                a.alloc(dense(h * inter))?,
+                a.alloc(q_bytes)?,
+                a.alloc(kv_bytes_w)?,
+                a.alloc(gate_bytes)?,
+                a.alloc(o_bytes)?,
+                a.alloc(mlp_gu_bytes)?,
+                a.alloc(mlp_gu_bytes)?,
+                a.alloc(mlp_down_bytes)?,
                 if fp8 { Some(a.alloc(256)?) } else { None },
             ));
         }
@@ -1200,6 +1312,29 @@ impl ModelLayout {
             let prefill_b = acts(pr)?;
             let pf_ao_swa = [prefill.ao, a.alloc(q * pr)?, a.alloc(q * pr)?];
             Some(Fp8Layout { t1, block, prefill, prefill_b, pf_ao_swa })
+        } else {
+            None
+        };
+        let lbf16_layout = if lbf16 {
+            let pf_hbm_banks = [a.alloc(LBF16_BANK_BYTES)?, a.alloc(LBF16_BANK_BYTES)?];
+            let block_tile_out = [
+                a.alloc(bf16_bytes(h * r))?,
+                a.alloc(bf16_bytes(inter * r))?,
+                a.alloc(bf16_bytes(inter * r))?,
+                a.alloc(bf16_bytes(h * r))?,
+            ];
+            let pf_tile_out = [
+                a.alloc(bf16_bytes(h * pr))?,
+                a.alloc(bf16_bytes(inter * pr))?,
+                a.alloc(bf16_bytes(inter * pr))?,
+                a.alloc(bf16_bytes(h * pr))?,
+            ];
+            Some(Lbf16Layout {
+                sram_banks: pf_hbm_banks,
+                pf_hbm_banks,
+                block_tile_out,
+                pf_tile_out,
+            })
         } else {
             None
         };
@@ -1556,6 +1691,7 @@ impl ModelLayout {
             pages,
             draft: draft_layout,
             fp8: fp8_layout,
+            lbf16: lbf16_layout,
             block_bytes,
             prefill_bytes,
             draft_bytes,
@@ -1632,8 +1768,8 @@ mod tests {
     #[test]
     fn context_sized_kv_with_fp8_values_takes_2_51_gib_at_262k() {
         let base = 0x1001_6000_8000_0000;
-        let bytes = ModelLayout::required_hbm_bytes_for_ctx(Drafter::Absent, true, None, 262_144);
-        let l = ModelLayout::build_for_ctx(base, bytes, Drafter::Absent, true, None, 262_144).unwrap();
+        let bytes = ModelLayout::required_hbm_bytes_for_ctx(Drafter::Absent, WeightMode::Fp8, None, 262_144);
+        let l = ModelLayout::build_for_ctx(base, bytes, Drafter::Absent, WeightMode::Fp8, None, 262_144).unwrap();
         assert_eq!(l.kv_chunks, 16);
         assert_eq!(l.max_kv_tokens(), 262_144);
         assert_eq!(l.context_tokens(), 262_144);
@@ -1649,6 +1785,34 @@ mod tests {
         assert_eq!(l.pages.stage_v_page(3).unwrap().bytes(), 1 << 20);
         assert!(l3.k_page(16, 0, 0).is_err());
         assert!(l3.v_page(16, 0).is_err());
+    }
+
+    #[test]
+    fn required_hbm_bytes_lbf16_saves_over_11_gib_of_weights_and_keeps_bf16_kv() {
+        let base = 0x1001_6000_8000_0000;
+        let bf = ModelLayout::build(base, ModelLayout::required_hbm_bytes()).unwrap();
+        let req = ModelLayout::required_hbm_bytes_for_ctx(
+            Drafter::Absent,
+            WeightMode::Lbf16,
+            None,
+            MAX_CTX,
+        );
+        let l = ModelLayout::build_for_ctx(base, req, Drafter::Absent, WeightMode::Lbf16, None, MAX_CTX).unwrap();
+        assert!(l.fp8.is_none());
+        assert!(!l.values8);
+        assert_eq!(l.kv_bytes, bf.kv_bytes);
+        let lb = l.lbf16.expect("lbf16 buffers");
+        assert!(!lb.pf_hbm_banks[0].overlaps(lb.pf_hbm_banks[1]));
+        assert_eq!(lb.pf_hbm_banks[0].bytes(), LBF16_BANK_BYTES);
+        for i in 0..4 {
+            for j in (i + 1)..4 {
+                assert!(!lb.block_tile_out[i].overlaps(lb.block_tile_out[j]));
+                assert!(!lb.pf_tile_out[i].overlaps(lb.pf_tile_out[j]));
+            }
+        }
+        // Dense slabs save >10.9 GiB raw weights, net >10.8 GiB total HBM after 92.6 MiB staging.
+        assert!(bf.weight_bytes - l.weight_bytes > (10 << 30) + (900 << 20));
+        assert!(bf.total_bytes - l.total_bytes > (10 << 30) + (800 << 20));
     }
 
     #[test]

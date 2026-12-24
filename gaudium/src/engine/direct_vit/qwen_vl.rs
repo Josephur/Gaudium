@@ -26,6 +26,8 @@ pub(crate) fn tower(vs: &VisionSpec, max_patches: u64) -> Result<Tower, String> 
         mlp: n(vs.intermediate)?,
         whole: vec![true; vs.depth as usize],
         eps: LAYER_NORM_EPS,
+        last_norm: true,
+        lead: 0,
         gelu_tanh: vs.gelu_tanh,
         clips: false,
         slots: Tower::slots_for(max_patches, n(vs.merge * vs.merge)?),
@@ -92,7 +94,7 @@ impl QwenVision {
             let bias = fc2.bias.clone();
             Ok(([fc1, fc2].map(|projection| AdapterWeights { projection }), bias))
         };
-        let vit = DirectVit::open_in(session, kernels_dir, tower, work)?;
+        let vit = DirectVit::open_in(session, kernels_dir, tower, work.map(|b| (b, b.span())))?;
         let (adapter, bias) = merger("V_m")?;
         vit.load(session, layer, Some(&norm("V_m_n")?), &adapter)?;
         let (mut biases, mut norms) = (vec![bias], vec![]);
@@ -162,10 +164,10 @@ impl QwenVision {
         Ok(Some((0..images.len()).map(image).collect()))
     }
 
-    /// BF16 rows of the first of `images`, as many as share its run, for a request.
-    pub(crate) fn first(&self, session: &mut DagSession, images: &[Arc<PreparedImage>]) -> Result<Vec<Vec<u16>>, Fault> {
+    /// BF16 rows of the first of `images`, as many as share its run, for a request. `loan`: [`Self::encode`].
+    pub(crate) fn first(&self, session: &mut DagSession, loan: Option<&Loan<'_>>, images: &[Arc<PreparedImage>]) -> Result<Vec<Vec<u16>>, Fault> {
         let run = self.vit.first_run(images).map_err(|e| Fault::Request(e.to_string()))?;
-        self.rows(session, None, &run, &|| false)
+        self.rows(session, loan, &run, &|| false)
     }
 
     /// BF16 rows of every image, for a request.

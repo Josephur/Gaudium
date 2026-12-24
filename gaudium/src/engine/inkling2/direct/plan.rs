@@ -8,10 +8,12 @@
 //! and the tile.
 
 use super::bind::{self, up};
+pub(crate) use super::lower::{STEER_DIR, STEER_DOSE, STEER_IN};
 use super::{draft, lower};
+use crate::engine::direct_steer::DOSE_CELL_BYTES;
 use crate::engine::inkling2::{
     build_embed_graph, build_final_graph, build_head_graph, is_hist_name, is_kv_name,
-    is_prefill_special, is_weight_name, source_buffers_keep, try_build_app_graph, try_build_lanes_step_graph, try_build_step_graph, IkDims,
+    is_prefill_special, is_weight_name, source_buffers_keep, split_name, try_build_app_graph, try_build_lanes_step_graph, try_build_step_graph, IkDims,
     CURSOR_BYTES, IK_CHUNK, PF_DUMMIES,
 };
 use crate::engine::direct_experts::{pieces, routes};
@@ -28,6 +30,41 @@ use std::collections::BTreeMap;
 /// does not fit. A tile reads most of an expert bank whatever its width, so wide ones cost least a row.
 pub(crate) const MAX_TILE: u64 = 1024;
 pub(crate) const MIN_TILE: u64 = 8;
+
+/// What the readers of the step taps take, and what they read of a step ([`super::taps`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TapRows {
+    /// HBM they take beside the arena.
+    pub bytes: u64,
+    /// The application whose queries the context radar reads.
+    pub radar: Option<usize>,
+    /// The application whose rows the mind reader reads.
+    pub probed: Option<usize>,
+    /// Whether the observatory reads the rows and the experts of all of them.
+    pub all: bool,
+}
+
+impl TapRows {
+    /// Whether they read tensor `name` of a step several lanes share. (A step of one lane keeps all of
+    /// these anyway.)
+    // TODO(rusty-bends-overhaul): every plane the readers of a shared step are given is one this names.
+    fn reads(&self, name: &str) -> bool {
+        let (place, own) = of(name);
+        let Some(('A', Some(app), what)) = split_name(own) else { return false };
+        match (place, what) {
+            (None, "out") => self.all || self.probed == Some(app),
+            (None, "rids") => self.all,
+            (Some(Place::Lane(_)), "qb") => self.radar == Some(app),
+            _ => false,
+        }
+    }
+}
+
+/// The buffer that keeps tensor `name` of the lane at place `place` of a shared step for the readers.
+/// (A name of [`Place::Lane`] is a buffer of one lane, whatever its place in a step.)
+pub(crate) fn tap_name(place: usize, name: &str) -> String {
+    format!("tap{place}_{name}")
+}
 
 /// Device bytes of one configuration, by category.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -52,6 +89,13 @@ pub(crate) struct Plan {
     /// Bytes of the positions lanes keep and of the places of parked prompts.
     pub kept: u64,
     pub park: u64,
+    /// The readers of the step taps.
+    pub taps: TapRows,
+    /// Steered application index when `--steer` is configured (`None` when steering is off).
+    pub steer_app: Option<usize>,
+    /// The weights of the vision tower and what the host writes for it, beside this arena. It works in
+    /// the prompt scratch.
+    pub vision: [u64; 2],
     /// Every persistent buffer by name with its bytes (the arena allocates exactly these).
     pub buffers: BTreeMap<String, u64>,
 }
@@ -159,7 +203,7 @@ pub(crate) fn class(d: &IkDims, name: &str) -> Class {
         let window = d.drafter.as_ref().and_then(|c| c.local.get(layer).copied());
         return if window == Some(false) { Class::Cache } else { Class::Ring };
     }
-    if is_weight_name(name) || name.starts_with("mtw_") {
+    if is_weight_name(name) || name.starts_with("mtw_") || name == STEER_DIR {
         Class::Weight
     } else if is_kv_name(name) && !name.ends_with("ring") {
         Class::Cache
@@ -175,18 +219,41 @@ fn add(a: u64, b: u64) -> Result<u64, String> {
 }
 
 impl Plan {
+    /// Where the unsteered residual of application `app` lives after a decode or shared step:
+    /// `steer_in` at the steered application, `A{app}_out` everywhere else.
+    pub(crate) fn step_residual_name(&self, app: usize) -> String {
+        if self.steer_app == Some(app) {
+            STEER_IN.to_string()
+        } else {
+            format!("A{app}_out")
+        }
+    }
+
+    /// Where the unsteered residual of application `app` lives after a prompt tile:
+    /// `Slot::Named("steer_in")` at the steered application, `Slot::Src(app + 1)` everywhere else.
+    #[allow(dead_code)]
+    pub(crate) fn prompt_residual_slot(&self, app: usize) -> super::prompt::Slot {
+        if self.steer_app == Some(app) {
+            super::prompt::Slot::Named(STEER_IN.to_string())
+        } else {
+            super::prompt::Slot::Src(app + 1)
+        }
+    }
+
     /// All bytes the load allocates in its arena.
     pub(crate) fn total(&self) -> Result<u64, String> {
         [self.weights, self.kv, self.rings, self.acts, self.scratch, self.code, self.kept, self.park]
             .into_iter()
+            .chain(self.vision)
             .try_fold(0, add)?
             .checked_next_multiple_of(4096)
             .ok_or_else(|| "Inkling 2 Direct plan overflows u64".to_string())
     }
 
-    /// The memory plan as a session reserves it (the arena plus the SDK's pools and headroom).
+    /// The memory plan as a session reserves it (the arena, the readers of the step taps, and the SDK's
+    /// pools and headroom).
     pub(crate) fn serving_bytes(&self) -> Result<u64, String> {
-        crate::engine::direct_owner::stock_total(self.total()?)
+        crate::engine::direct_owner::stock_total(add(self.total()?, self.taps.bytes)?)
     }
 
     /// The plan itemised by category, with the session's reserve and page padding, and the
@@ -200,11 +267,16 @@ impl Plan {
             let b = up(bytes)?;
             let drafter = of(name).1.starts_with("mt");
             let (cat, part) = match class(d, name) {
+                Class::Weight if name == STEER_DIR => (HbmCat::CatWeights, "steer direction"),
                 Class::Weight if drafter => (HbmCat::CatWeights, "drafter weights"),
                 Class::Weight => (HbmCat::CatWeights, "weights"),
                 Class::Cache if drafter => (HbmCat::CatKv, "drafter K/V"),
                 Class::Cache => (HbmCat::CatKv, "global K/V"),
                 Class::Ring => (HbmCat::CatCheckpoints, "rings and histories"),
+                Class::Act if name == STEER_DOSE || name == STEER_IN => {
+                    named = add(named, b)?;
+                    (HbmCat::CatScratch, "steer workspace")
+                }
                 Class::Act => {
                     named = add(named, b)?;
                     (HbmCat::CatOther, "step activations")
@@ -218,13 +290,20 @@ impl Plan {
         r.add(HbmCat::CatScratch, "prompt scratch", "lifetime-packed intermediates", self.scratch);
         r.add(HbmCat::CatOther, "kernel code", "instruction windows, run tables, route words and a wide command area", self.code);
         r.set_source("weights", "checkpoint");
+        if self.vision != [0; 2] {
+            r.add(HbmCat::CatWeights, "vision-weights", "bf16 vision tower and adapter", self.vision[0]);
+            r.add(HbmCat::CatScratch, "vision-scratch", "vision encoder inputs", self.vision[1]);
+        }
         if kept.slots > 0 {
             r.add(HbmCat::CatKv, "kv-prefix", "rings and histories at kept prompt positions", kept.slots_bytes);
         }
         if kept.park.is_some() {
             r.add(HbmCat::CatKv, "kv-park", "prompts parked beside the held one (--prefix-park-gb)", kept.park_bytes());
         }
-        let (r, total) = crate::engine::direct_owner::stock_report(r, add(self.total()?, kept.bytes())?)?;
+        if self.taps.bytes > 0 {
+            r.add(HbmCat::CatScratch, "nic-taps", "radar and probe readers", self.taps.bytes);
+        }
+        let (r, total) = crate::engine::direct_owner::stock_report(r, add(add(self.total()?, kept.bytes())?, self.taps.bytes)?)?;
         Ok((r, total))
     }
 }
@@ -296,8 +375,17 @@ pub(crate) fn prompt_lower(g: &GraphBuilder) -> Result<lower::Lowered, String> {
 /// The step graph as Direct runs it: its small kernel launches merged ([`super::fuse`]). No other
 /// graph reads what a merge drops: the prompt graphs name those tensors as their scratch.
 pub(crate) fn step_lower(g: &GraphBuilder) -> Result<lower::Lowered, String> {
+    step_lower_steered(g, None, 0)
+}
+
+/// As [`step_lower`], optionally injecting one `gaudium_steer` projection after application
+/// `steer_app` (no change when `steer_app` is `None`).
+pub(crate) fn step_lower_steered(g: &GraphBuilder, steer_app: Option<usize>, hid: u64) -> Result<lower::Lowered, String> {
     let mut l = lower::lower(g)?;
     super::fuse::fuse(&mut l, &prompt_scratch)?;
+    if let Some(app) = steer_app {
+        lower::inject_steer(&mut l, app, hid, 1)?;
+    }
     Ok(l)
 }
 
@@ -367,17 +455,38 @@ pub(crate) fn wanted_steps(lanes: usize, most: u64, chunks: u64) -> Vec<(u64, us
     out
 }
 
-/// The step of `t` rows of each of `n` lanes. What another graph or the host reads of it has buffers:
-/// the lanes' own, the picks, the logits and the rows the drafter's contexts read. The rest is scratch.
+/// The step of `t` rows of each of `n` lanes of load `p` over `nch` chunks of their contexts. What another
+/// graph, the host or a reader of the step taps reads of it has buffers: the lanes' own, the picks, the
+/// logits, the rows the drafter's contexts read and [`TapRows::reads`]. The rest is scratch. A load that
+/// steers has one `gaudium_steer` projection across the `n` slots behind its application, whose rows on
+/// both sides have buffers too.
 // TODO(rusty-bends-overhaul): a tensor in scratch is written by the step before it is read.
-pub(crate) fn lanes_lower(d: &IkDims, max_ctx: u64, nch: u64, t: u64, n: usize) -> Result<lower::Lowered, String> {
+pub(crate) fn lanes_lower(d: &IkDims, p: &Plan, nch: u64, t: u64, n: usize) -> Result<lower::Lowered, String> {
     let taps = draft::step_taps(d);
+    let steer_out = p.steer_app.map(|a| format!("A{a}_out"));
     let private = |name: &str| match of(name) {
+        _ if p.taps.reads(name) => false,
         (Some(_), own) => !of_lane(d, own),
-        (None, own) => class(d, own) != Class::Weight && own != READOUT && own != "logits" && !taps.iter().any(|t| t == own),
+        (None, own) => {
+            class(d, own) != Class::Weight
+                && own != READOUT
+                && own != "logits"
+                && !taps.iter().any(|t| t == own)
+                && steer_out.as_deref() != Some(own)
+        }
     };
-    let mut l = lower::lower_with(&try_build_lanes_step_graph(d, max_ctx, nch, t, n)?, &private)?;
+    let mut l = lower::lower_with(&try_build_lanes_step_graph(d, p.max_ctx, nch, t, n)?, &private)?;
     super::fuse::fuse(&mut l, &private)?;
+    if let Some(app) = p.steer_app {
+        let slots = u32::try_from(n).map_err(|_| format!("steer lane count {n} exceeds u32"))?;
+        lower::inject_steer(&mut l, app, d.hid, slots)?;
+    }
+    for b in l.buffers.iter_mut().filter(|b| b.persistent) {
+        match of(&b.name) {
+            (Some(Place::Lane(i)), own) if !of_lane(d, own) => b.name = tap_name(i, own),
+            _ => {}
+        }
+    }
     Ok(l)
 }
 
@@ -408,6 +517,7 @@ pub(crate) fn placed<'a>(d: &IkDims, buffers: &'a BTreeMap<String, u64>) -> Vec<
 /// [`IK_CHUNK`]) with prompt tiles of `tile` rows.
 // TODO(rusty-bends-overhaul): every persistent buffer a graph of the load names is in `buffers`
 // with at least the bytes any graph's view of it has, and total() is the sum of the categories.
+#[cfg(test)]
 pub(crate) fn build(d: &IkDims, max_ctx: u64, tile: u64) -> Result<Plan, String> {
     build_lanes(d, max_ctx, tile, 1, LaneKeep::default())
 }
@@ -415,17 +525,42 @@ pub(crate) fn build(d: &IkDims, max_ctx: u64, tile: u64) -> Result<Plan, String>
 /// The same for `lanes` lanes that keep `keep` of their prompts. Beside the buffers of one lane, on
 /// which every prompt is read, each has its own of what a step leaves for the next.
 // TODO(rusty-bends-overhaul): a buffer of a lane has the bytes of the one it stands for.
+#[cfg(test)]
 pub(crate) fn build_lanes(d: &IkDims, max_ctx: u64, tile: u64, lanes: usize, keep: LaneKeep) -> Result<Plan, String> {
+    build_lanes_steered(d, max_ctx, tile, lanes, keep, None)
+}
+
+/// As [`build_lanes`], optionally accounting for `--steer` at application `steer_app` (zero extra
+/// buffers or code windows when `steer_app` is `None`).
+pub(crate) fn build_lanes_steered(
+    d: &IkDims,
+    max_ctx: u64,
+    tile: u64,
+    lanes: usize,
+    keep: LaneKeep,
+    steer_app: Option<usize>,
+) -> Result<Plan, String> {
+    build_load(d, Plan { max_ctx, tile, lanes, keep, steer_app, ..Default::default() })
+}
+
+/// The plan of the load `p` describes: its context, prompt tile and lanes, what they keep, the application
+/// it steers and what its step taps read. The rest of `p` is empty.
+fn build_load(d: &IkDims, mut p: Plan) -> Result<Plan, String> {
+    let Plan { max_ctx, tile, lanes, keep, steer_app, .. } = p;
     if max_ctx == 0 || max_ctx % IK_CHUNK != 0 || tile == 0 {
         return Err(format!("context {max_ctx} must be a positive multiple of {IK_CHUNK}, tile {tile} positive"));
     }
+    if let Some(app) = steer_app {
+        if app >= d.n_apps {
+            return Err(format!("Inkling 2 Direct: steering application {app} is out of range (model has {} applications)", d.n_apps));
+        }
+    }
     let nch = chunks(d, max_ctx);
-    let mut p = Plan { max_ctx, tile, lanes, keep, ..Default::default() };
     let geom = draft::geom(d, max_ctx, tile)?;
-    let ls = step_lower(&try_build_step_graph(d, max_ctx, nch, 1, &[])?)?;
+    let ls = step_lower_steered(&try_build_step_graph(d, max_ctx, nch, 1, &[])?, steer_app, d.hid)?;
     let mut graphs = vec![(ls, false)];
     if let Some(g) = &geom {
-        let check = step_lower(&try_build_step_graph(d, max_ctx, nch, g.c.block, &[])?)?;
+        let check = step_lower_steered(&try_build_step_graph(d, max_ctx, nch, g.c.block, &[])?, steer_app, d.hid)?;
         graphs.extend([(check, false), (draft::block(g, nch, g.c.block, 1)?, true), (draft::context(g, g.ctx_rows)?, true), (draft::fold(g, draft::FOLD_ROWS)?, true)]);
     }
     for (l, drafter) in &graphs {
@@ -453,12 +588,20 @@ pub(crate) fn build_lanes(d: &IkDims, max_ctx: u64, tile: u64, lanes: usize, kee
     }
     let most = shapes.iter().map(|&(n, t)| n as u64 * t).max();
     for (n, t) in shapes.into_iter().filter(|&(n, t)| Some(n as u64 * t) == most) {
-        let l = lanes_lower(d, max_ctx, nch, t, n)?;
+        let l = lanes_lower(d, &p, nch, t, n)?;
         p.scratch = p.scratch.max(bind::scratch(&l)?.1);
         for b in l.buffers.iter().filter(|b| b.persistent && of(&b.name).0.is_none()) {
             let e = p.buffers.entry(b.name.clone()).or_insert(0);
             *e = (*e).max(b.bytes);
         }
+    }
+    if steer_app.is_some() {
+        let dose_bytes = DOSE_CELL_BYTES * (lanes.max(1) as u64);
+        let in_bytes = 2 * d.hid * tile.max(SHARED_ROWS);
+        let dir_bytes = 4 * d.hid;
+        p.buffers.entry(STEER_DIR.into()).and_modify(|e| *e = (*e).max(dir_bytes)).or_insert(dir_bytes);
+        p.buffers.entry(STEER_DOSE.into()).and_modify(|e| *e = (*e).max(dose_bytes)).or_insert(dose_bytes);
+        p.buffers.entry(STEER_IN.into()).and_modify(|e| *e = (*e).max(in_bytes)).or_insert(in_bytes);
     }
     if lanes > 1 {
         let one = std::mem::take(&mut p.buffers);
@@ -505,7 +648,9 @@ pub(crate) fn build_lanes(d: &IkDims, max_ctx: u64, tile: u64, lanes: usize, kee
     p.acts = add(p.acts, up(CURSOR_BYTES)?)?;
     p.scratch = p.scratch.max(super::banks::area(d)?);
     // Every text of the table is staged, and the pass's; then what routing adds to the session.
-    let windows = super::kernels::DEFS.len() as u64 + pieces::windows().map_err(|e| e.to_string())?;
+    let windows = super::kernels::DEFS.len() as u64
+        + pieces::windows().map_err(|e| e.to_string())?
+        + u64::from(steer_app.is_some());
     p.code = KERNEL_BYTES * windows + routes::SETUP + direct_owner::wide_commands(lanes);
     Ok(p)
 }
@@ -514,24 +659,48 @@ pub(crate) fn build_lanes(d: &IkDims, max_ctx: u64, tile: u64, lanes: usize, kee
 /// bytes as a session reserves it; otherwise the refusal names the bytes the smallest tile needs.
 // TODO(rusty-bends-overhaul): Ok(p) => p.serving_bytes() <= budget and no wider tile fits; Err
 // iff even MIN_TILE does not fit.
+#[cfg(test)]
 pub(crate) fn fit(d: &IkDims, max_ctx: u64, budget: u64) -> Result<Plan, String> {
-    fit_lanes(d, max_ctx, budget, 1, LaneKeep::default(), MIN_TILE)
+    fit_lanes(d, max_ctx, budget, 1, LaneKeep::default(), TapRows::default(), [0; 3], MIN_TILE)
 }
 
-/// The same for `lanes` lanes that keep `keep` of their prompts, with tiles down to `least` rows.
-pub(crate) fn fit_lanes(d: &IkDims, max_ctx: u64, budget: u64, lanes: usize, keep: LaneKeep, least: u64) -> Result<Plan, String> {
-    let mut tile = MAX_TILE;
+/// The same for `lanes` lanes that keep `keep` of their prompts and the readers `taps`, beside the `held`
+/// weights and the `inputs` of a vision tower that works in `work` bytes of the scratch, with tiles down to
+/// `least` rows.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fit_lanes(d: &IkDims, max_ctx: u64, budget: u64, lanes: usize, keep: LaneKeep, taps: TapRows, vision: [u64; 3], least: u64) -> Result<Plan, String> {
+    fit_lanes_steered(d, max_ctx, budget, lanes, keep, taps, vision, least, None)
+}
+
+/// As [`fit_lanes`], optionally accounting for `--steer` at application `steer_app`.
+// TODO(rusty-bends-overhaul): the scratch holds the widest prompt program and the encoder's workspace.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fit_lanes_steered(
+    d: &IkDims,
+    max_ctx: u64,
+    budget: u64,
+    lanes: usize,
+    keep: LaneKeep,
+    taps: TapRows,
+    [held, inputs, work]: [u64; 3],
+    least: u64,
+    steer_app: Option<usize>,
+) -> Result<Plan, String> {
+    let (mut tile, work) = (MAX_TILE, up(work)?);
     loop {
-        let p = build_lanes(d, max_ctx, tile, lanes, keep)?;
+        let mut p = build_load(d, Plan { max_ctx, tile, lanes, keep, taps, vision: [held, inputs], steer_app, ..Default::default() })?;
+        p.scratch = p.scratch.max(work);
         let need = p.serving_bytes()?;
         if need <= budget {
             return Ok(p);
         }
         if tile <= least {
             return Err(crate::engine::direct_hbm::no_room(format!(
-                "Inkling 2 Direct: a context of {max_ctx}{} needs {need} bytes of HBM ({} weights, {} K/V, {} rings, {} activations, {} scratch at {tile}-row prompt tiles), {budget} are free",
+                "Inkling 2 Direct: a context of {max_ctx}{} needs {need} bytes of HBM ({} weights, {} K/V, {} rings, {} activations, {} scratch at {tile}-row prompt tiles{}), {budget} are free",
                 if lanes > 1 { format!(" on each of {lanes} lanes") } else { String::new() },
-                p.weights, p.kv, p.rings, p.acts, p.scratch
+                p.weights, p.kv, p.rings, p.acts, p.scratch,
+                if held == 0 { String::new() } else { format!(", {} for images (--vision-max-patches)", held + inputs) }
             )));
         }
         tile /= 2;
@@ -642,6 +811,29 @@ mod tests {
         let p = fit(&d, 256 * IK_CHUNK, 94 << 30).unwrap();
         eprintln!("1M fit: tile {} serving {}", p.tile, p.serving_bytes().unwrap());
         assert!(p.tile >= MIN_TILE);
+    }
+
+    /// The image encoder's bytes are part of what a load reserves and reports, and a load too large with
+    /// them alone gets narrower tiles or says so.
+    // TODO(rusty-bends-overhaul): a plan with images and its serving bytes fit the budget together.
+    #[test]
+    fn a_plan_counts_the_image_encoder() {
+        let d = mini_routed(MAX_TILE);
+        let vision = [700 << 20, 100 << 20, 500 << 20];
+        let of = |budget, vision, least| fit_lanes(&d, 4 * IK_CHUNK, budget, 1, LaneKeep::default(), TapRows::default(), vision, least);
+        let plain = of(94 << 30, [0; 3], MIN_TILE).unwrap();
+        let shown = of(94 << 30, vision, MIN_TILE).unwrap();
+        assert_eq!((shown.tile, &shown.buffers), (plain.tile, &plain.buffers));
+        assert_eq!(shown.total().unwrap() - plain.total().unwrap(), vision[0] + vision[1]);
+        let need = plain.serving_bytes().unwrap();
+        assert!(of(need, [0; 3], MAX_TILE).is_ok());
+        let why = of(need, vision, MAX_TILE).unwrap_err();
+        assert!(why.contains(&format!("{} for images (--vision-max-patches)", vision[0] + vision[1])), "{why}");
+        assert!(of(need, vision, MIN_TILE).is_ok_and(|p| p.tile < MAX_TILE && p.serving_bytes().unwrap() <= need));
+        // the encoder works in the prompt scratch, which grows only where that is smaller
+        assert_eq!(shown.scratch, plain.scratch);
+        let work = plain.scratch + 1;
+        assert_eq!(of(94 << 30, [1, 1, work], MIN_TILE).unwrap().scratch, up(work).unwrap());
     }
 
     /// The head's arg-max lands in the buffer the host reads, not in the graph's scratch.

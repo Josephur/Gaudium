@@ -62,6 +62,8 @@ pub(super) struct RunFacts {
     pub fp8_weights: bool,
     /// Routed MoE experts run as FP8 (set for both `--precision fp8` and `--precision hybrid-moe-fp8`).
     pub fp8_moe_experts: bool,
+    /// Dense projection / MLP matrices run in lossless compressed BF16 (`--precision lbf16`).
+    pub lbf16_weights: bool,
     /// The readout matrix's precision (`--lm-head`; BF16 unless asked for).
     pub lm_head: crate::engine::lm_head::LmHeadPrecision,
     pub moe_routed: bool,
@@ -70,11 +72,20 @@ pub(super) struct RunFacts {
     pub moe_slots: MoeSlots,
     /// [kv8] The K/V cache setting of the load (`--kv-cache`): the trunk's caches follow it.
     pub kv_dtype: crate::verified::KvDtype,
+    /// The keys are BF16 and the values FP8 (Direct Qwen3 with FP8 weights).
+    pub fp8_values: bool,
     pub drafter: Option<DrafterFacts>,
     /// The engine was loaded with image input.
     pub vision: bool,
     /// Exact device-memory ledger `[weights, kv, state, scratch, workspace]` of the loaded engine.
     pub hbm_bytes: Option<[u64; 5]>,
+}
+
+impl RunFacts {
+    /// The K/V format in the words of `--kv-cache`, and `bf16-fp8` for BF16 keys and FP8 values.
+    pub(super) fn kv_name(&self) -> &'static str {
+        if self.fp8_values { "bf16-fp8" } else { crate::core::kv_cache::kv_dtype_name(self.kv_dtype) }
+    }
 }
 
 /// The spec a model's step graph is described from: the checkpoint's, with what its load sets
@@ -83,6 +94,7 @@ pub(super) fn run_spec(spec: &ModelSpec, facts: &RunFacts) -> ModelSpec {
     let mut s = spec.clone();
     s.fp8_weights = facts.fp8_weights;
     s.fp8_moe_experts = facts.fp8_moe_experts;
+    s.lbf16_weights = facts.lbf16_weights;
     s.lm_head = facts.lm_head;
     s.moe_routed = facts.moe_routed;
     s.moe_slots = facts.moe_slots;
@@ -248,12 +260,14 @@ pub(super) fn dtype_label(d: SynDataType) -> &'static str {
     }
 }
 
-/// The engine's run precision as one lower-case token (`fp8`, `hybrid-moe-fp8`, `bf16`).
+/// The engine's run precision as one lower-case token (`fp8`, `hybrid-moe-fp8`, `lbf16`, `bf16`).
 pub(super) fn precision_word(facts: &RunFacts) -> &'static str {
     if facts.fp8_weights {
         "fp8"
     } else if facts.fp8_moe_experts {
         "hybrid-moe-fp8"
+    } else if facts.lbf16_weights {
+        "lbf16"
     } else {
         "bf16"
     }
@@ -286,7 +300,13 @@ fn jopt(v: Option<f64>, prec: usize) -> String {
 
 /// The `precision` object of a model description.
 fn precision_json(spec: &ModelSpec, facts: &RunFacts, dt: Option<&StepDtypes>) -> String {
-    let matrix = dt.and_then(|d| d.matrix).map(dtype_label);
+    let matrix = dt.and_then(|d| d.matrix).map(|d| {
+        if facts.lbf16_weights && d == SynDataType::Bf16 {
+            "LBF16"
+        } else {
+            dtype_label(d)
+        }
+    });
     let head = dt.and_then(|d| d.head).map(dtype_label);
     let mut weights = match (matrix, head) {
         // the opt-in FP8 readout matrix: the embedding table stays BF16
@@ -302,6 +322,8 @@ fn precision_json(spec: &ModelSpec, facts: &RunFacts, dt: Option<&StepDtypes>) -
                 "FP8".to_string()
             } else if facts.fp8_moe_experts {
                 "BF16 dense + FP8 routed MoE".to_string()
+            } else if facts.lbf16_weights {
+                "LBF16".to_string()
             } else {
                 "BF16".to_string()
             };
@@ -312,7 +334,7 @@ fn precision_json(spec: &ModelSpec, facts: &RunFacts, dt: Option<&StepDtypes>) -
             }
         }
     };
-    if spec.fp8_quantized && !facts.fp8_weights && !facts.fp8_moe_experts {
+    if spec.fp8_quantized && !facts.fp8_weights && !facts.fp8_moe_experts && !facts.lbf16_weights {
         weights.push_str(" (FP8 checkpoint dequantised at load)");
     }
     let mut out = format!("{{\"weights\":{}", jq(&weights));
@@ -320,6 +342,8 @@ fn precision_json(spec: &ModelSpec, facts: &RunFacts, dt: Option<&StepDtypes>) -
         // StepDtypes samples the key tensor. With k8v4 the values are packed separately.
         let label = if crate::verified::kv_is_k8v4(facts.kv_dtype) {
             "FP8 K / INT4 V"
+        } else if facts.fp8_values {
+            "BF16 keys, FP8 values"
         } else {
             dtype_label(kv)
         };
@@ -894,10 +918,12 @@ mod tests {
             from_engine: true,
             fp8_weights: true,
             fp8_moe_experts: false,
+            lbf16_weights: false,
             lm_head: Default::default(),
             moe_routed: false,
             moe_slots: MoeSlots::default(),
             kv_dtype: crate::verified::KvDtype::KvBf16,
+            fp8_values: false,
             drafter: Some(dspine(&[15, 7])),
             vision: false,
             hbm_bytes: Some([
@@ -949,10 +975,12 @@ mod tests {
             from_engine: false,
             fp8_weights: false,
             fp8_moe_experts: false,
+            lbf16_weights: false,
             lm_head: Default::default(),
             moe_routed: false,
             moe_slots: MoeSlots::default(),
             kv_dtype: crate::verified::KvDtype::KvBf16,
+            fp8_values: false,
             drafter: None,
             vision: false,
             hbm_bytes: None,
@@ -1019,10 +1047,12 @@ mod tests {
             from_engine: true,
             fp8_weights: false,
             fp8_moe_experts: true,
+            lbf16_weights: false,
             lm_head: crate::engine::lm_head::LmHeadPrecision::Fp8,
             moe_routed: true,
             moe_slots: MoeSlots::default(),
             kv_dtype: crate::verified::KvDtype::KvBf16,
+            fp8_values: false,
             drafter: None,
             vision: false,
             hbm_bytes: None,
@@ -1032,6 +1062,28 @@ mod tests {
         assert_eq!(
             vh.get("precision").and_then(|p| p.get("weights")).and_then(|x| x.as_str()),
             Some("BF16 dense + FP8 routed MoE, FP8 readout (--lm-head fp8)")
+        );
+
+        // Lossless compressed BF16 (--precision lbf16) reports distinct word and readout.
+        let lbf16 = RunFacts {
+            from_engine: true,
+            fp8_weights: false,
+            fp8_moe_experts: false,
+            lbf16_weights: true,
+            lm_head: Default::default(),
+            moe_routed: false,
+            moe_slots: MoeSlots::default(),
+            kv_dtype: crate::verified::KvDtype::KvBf16,
+            fp8_values: false,
+            drafter: None,
+            vision: false,
+            hbm_bytes: None,
+        };
+        assert_eq!(precision_word(&lbf16), "lbf16");
+        let vlbf = json::parse_json(&model_desc_json("mg", "mg", &spec, 4096, &lbf16, None)).unwrap();
+        assert_eq!(
+            vlbf.get("precision").and_then(|p| p.get("weights")).and_then(|x| x.as_str()),
+            Some("LBF16")
         );
     }
 

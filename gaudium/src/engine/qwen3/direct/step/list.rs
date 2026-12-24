@@ -11,15 +11,12 @@ fn kernel(file: &str, bytes: u64) -> u64 {
     let per_mb = match file.trim_end_matches(".o").trim_end_matches("_gaudi2") {
         "direct_chscale" => 0.55,
         "direct_prompt_prepa" => 1.55,
-        "gdn_prepb" => 0.86,
-        "gdn_batch_gate" => 31.5,
-        "gdn_relayout" => 0.33,
-        "gdn_batch_coeff" => 0.46,
-        "gdn_solve" => 0.62,
-        "direct_f32_add" => 0.41,
-        "direct_f32_state" => 0.40,
-        "gdn_posta" => 0.95,
-        "direct_prompt_postb" => 0.63,
+        "gdn_unitj" => 0.86,
+        "gdn_gate_rows" => 15.0,
+        "gdn_coef" => 0.9,
+        "gdn_rows" => 0.9,
+        "gdn_next" => 0.40,
+        "gdn_post_wide" | "gdn_post_wide_fp8" | "gdn_post_widez" => 0.95,
         "add_norm_fp8" => 1.11,
         "direct_swiglu" => 0.99,
         "add_norm_fp8y" => 0.98,
@@ -90,7 +87,7 @@ pub(super) fn estimate(
                     kernel(file, io.iter().map(|t| t.buffer.bytes()).sum())
                 }
                 Call::Routed(..) | Call::Waiting(_) => 20,
-                Call::Expert(_, io, _) => kernel("experts", io.iter().map(|t| t.buffer.bytes()).sum()),
+                Call::Expert(slot, io, _) => kernel(texts.pinned.get(*slot).ok_or("unknown kernel")?.0.file, io.iter().map(|t| t.buffer.bytes()).sum()),
                 Call::Cast(_, _, io) => kernel("cast", io.iter().map(|t| t.buffer.bytes()).sum()),
             };
             let us = u32::try_from(us).map_err(|_| "estimate overflow")?;

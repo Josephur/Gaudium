@@ -8,6 +8,7 @@ pub mod batch;
 mod catalog;
 mod engine;
 mod fusion;
+mod joint;
 mod layout;
 mod product;
 mod prompt;
@@ -19,6 +20,7 @@ mod verify;
 pub mod worker;
 
 #[allow(unused_imports)]
+pub(crate) use engine::serving_lanes;
 pub use engine::{descriptor, load, load_spec, serving_bytes, serving_bytes_for};
 pub use verify::verify_stage3_and_4;
 

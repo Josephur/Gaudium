@@ -795,7 +795,7 @@ mod tests {
             if self.poison_at == Some(self.verifies.len() as u64) {
                 out = [1_000_000_000; BLOCK];
             }
-            block.read(true, |r, place| {
+            block.read(true, |_| false, |r, place| {
                 assert_eq!(place, usize::from(block.depth[r]));
                 Ok(out[r])
             })

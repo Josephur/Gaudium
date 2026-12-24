@@ -7,9 +7,9 @@ use std::path::PathBuf;
 mod aliases;
 #[cfg(test)]
 pub(super) use aliases::Route;
-pub(super) use aliases::{admit, family_of};
+pub(super) use aliases::{admit, family_of, lanes_widths};
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-pub(super) use aliases::routes_of;
+pub(super) use aliases::{leave_out_images, planned_routes, prepare, routes_of};
 pub use aliases::{run_alias_server, run_routed_server, DirectAliases};
 
 /// Whether a load of model `id`, one of a Direct engine if `direct`, may make the probes it reads
@@ -59,27 +59,22 @@ impl Comparison {
         }
     }
 
-    pub(super) fn dspine_worker(&self, id: &str) -> bool {
-        matches!(self, Self::Aliases(routes) if matches!(routes.get(id), Some(aliases::Route::DSpine { .. })))
-    }
-
-    pub(super) fn q4_worker(&self, id: &str) -> bool {
-        matches!(self, Self::Aliases(routes) if matches!(routes.get(id), Some(aliases::Route::Qwen4 { .. })))
-    }
-
-    // A one-lane worker hands over the drafts of each step: ahead of the pass that verifies them, or
-    // on Gemma 4 and Inkling 2, whose drafts and pass are one submission, ahead of its tokens. Several lanes have
-    // no link for them (`direct_batch_worker::lane_refusal`), whether they draft or not.
+    // A worker that drafts hands over the drafts of each step, on one lane and on several
+    // (`LaneOut::Drafts`): ahead of the pass that verifies them, or on Gemma 4 and Inkling 2, whose
+    // drafts and pass are one submission, ahead of its tokens.
     pub(super) fn preview_worker(&self, id: &str) -> bool {
-        self.dspine_worker(id)
-            || self.q4_worker(id)
-            || matches!(self, Self::Aliases(r) if matches!(r.get(id), Some(aliases::Route::Glimmer { .. } | aliases::Route::Gemma4 { .. } | aliases::Route::Inkling2 { .. })))
+        use aliases::Route;
+        matches!(self, Self::Aliases(routes) if routes.get(id).is_some_and(|route| match route {
+            Route::DSpine { .. } | Route::Qwen4 { .. } | Route::Q3Batch { .. } | Route::Q4Batch { .. } | Route::Glimmer { .. } | Route::Gemma4 { .. } | Route::Inkling2 { .. } => true,
+            // (no request reaches it)
+            Route::Refused(_) => false,
+        }))
     }
 
     // A Direct lane verifies a drafted block against the actual target picks, row by row and
     // in order: the request's own picker applies its penalties, bias and grammar to each row
     // and records the row's log probabilities. So such a request keeps the drafter.
-    // (of the batched lanes only Qwen4's take one)
+    // (a route whose lanes have no drafter is not asked)
     // TODO(rusty-bends-overhaul): a route is listed only when a block stops at the first pick
     // that differs from its draft, so a host-picked stream equals its K=0 stream.
     pub(super) fn verifies_host_picks(&self, id: &str) -> bool {
@@ -87,8 +82,8 @@ impl Comparison {
         match self {
             Self::DSpine { .. } | Self::Direct(_) => true,
             Self::Aliases(routes) => routes.get(id).is_some_and(|route| match route {
-                Route::Qwen4 { .. } | Route::Q4Batch { .. } | Route::DSpine { .. } | Route::Glimmer { .. } | Route::Gemma4 { .. } | Route::Inkling2 { .. } => true,
-                Route::Q3Batch { .. } | Route::Refused(_) => false,
+                Route::Qwen4 { .. } | Route::Q4Batch { .. } | Route::DSpine { .. } | Route::Q3Batch { .. } | Route::Glimmer { .. } | Route::Gemma4 { .. } | Route::Inkling2 { .. } => true,
+                Route::Refused(_) => false,
             }),
             Self::WaveSteps => false,
         }
@@ -364,7 +359,7 @@ mod tests {
             resident_bytes: 1,
         };
         assert!(single.verifies_host_picks("standalone"));
-        assert!(!single.dspine_worker("standalone"));
+        assert!(!single.preview_worker("standalone"));
         let routed = Comparison::Aliases(
             [
                 (
@@ -384,28 +379,25 @@ mod tests {
                         bytes: 1,
                     },
                 ),
-                ("glimmer".into(), Route::Glimmer { h6: "coefficients".into(), profile: None, bytes: 1 }),
-                ("gemma".into(), Route::Gemma4 { h6: "coefficients".into(), profile: None, bytes: 1 }),
-                ("batch".into(), Route::Q3Batch { h6: "coefficients".into(), profile: None, bytes: 1 }),
-                ("lanes".into(), Route::Q4Batch { h6: "coefficients".into(), profile: None, bytes: 1 }),
+                ("glimmer".into(), Route::Glimmer { h6: "coefficients".into(), profile: None, bytes: 1, beside: None }),
+                ("gemma".into(), Route::Gemma4 { h6: "coefficients".into(), profile: None, bytes: 1, beside: None }),
+                ("batch".into(), Route::Q3Batch { h6: "coefficients".into(), profile: None, bytes: 1, beside: None }),
+                ("lanes".into(), Route::Q4Batch { h6: "coefficients".into(), profile: None, bytes: 1, beside: None }),
             ]
             .into(),
         );
-        assert!(routed.preview_worker("glimmer") && routed.preview_worker("gemma") && !routed.preview_worker("batch"));
-        assert!(routed.verifies_host_picks("glimmer") && routed.verifies_host_picks("gemma"));
-        assert!(!routed.verifies_host_picks("batch"));
-        // The lanes of Qwen4 draft: a request the host picks keeps the drafter, without previews.
-        assert!(routed.verifies_host_picks("lanes") && !routed.preview_worker("lanes"));
-        assert!(routed.verifies_host_picks("draft"));
-        assert!(routed.dspine_worker("draft"));
-        assert!(routed.preview_worker("draft"));
-        assert!(routed.q4_worker("dflash"));
-        for id in ["draft", "wave", "DFLASH"] {
-            assert!(!routed.q4_worker(id));
+        // (a load without a drafter offers no previews, whatever its route: `offers_ghosts`)
+        for id in ["draft", "dflash", "glimmer", "gemma", "batch", "lanes"] {
+            assert!(routed.preview_worker(id), "{id}");
         }
-        assert!(routed.preview_worker("dflash"));
+        for id in ["wave", "DFLASH"] {
+            assert!(!routed.preview_worker(id), "{id}");
+        }
+        assert!(routed.verifies_host_picks("glimmer") && routed.verifies_host_picks("gemma"));
+        // Lanes that draft: a request the host picks keeps the drafter.
+        assert!(routed.verifies_host_picks("batch") && routed.verifies_host_picks("lanes"));
+        assert!(routed.verifies_host_picks("draft"));
         assert!(routed.verifies_host_picks("dflash"));
-        assert!(!routed.preview_worker("wave"));
         assert!(!routed.verifies_host_picks("wave"));
         assert!(!Comparison::WaveSteps.verifies_host_picks("draft"));
     }

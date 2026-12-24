@@ -26,6 +26,8 @@ pub(super) struct LaneLaunches {
     discontinuous: bool,
     /// Prompt tokens the generation's first run took over from a held prefix (`PromptCached`).
     prompt_cached: u64,
+    /// Prompt tokens in the context of the generation's first run (`PromptRead`).
+    prompt_rows: u64,
     /// Tokens covered so far: each run's prefill token and every launch's tokens.
     gen_tokens: u64,
     launches: u64,
@@ -67,6 +69,17 @@ impl LaneLaunches {
         }
         self.prompt_cached = self.prompt_cached.max(cached);
         Some(self.event(LaunchKind::Prefill, Instant::now(), (0, 0, 0)))
+    }
+
+    /// The lane read on: `rows` tokens of the prompt are in its context, `cached` of them from a
+    /// held prefix. Gives a stream that asked for prefill progress its next chunk.
+    // TODO(rusty-bends-overhaul): the position never goes back, also where a prompt is read again
+    // from its start, and none comes behind the first token.
+    pub fn prompt_read(&mut self, rows: u64, cached: u64) -> Option<LaunchEvent> {
+        if self.first.is_none() {
+            self.prompt_rows = self.prompt_rows.max(rows);
+        }
+        self.prompt_cached(cached)
     }
 
     /// A token of the generation came: the first of a run is its prefill's, covered at once.
@@ -188,7 +201,7 @@ impl LaneLaunches {
             decode_ms: self.decode_ms(now),
             ttft_ms: self.ttft_ms,
             prefill_pos: if kind == LaunchKind::Prefill {
-                self.prompt_cached
+                self.prompt_cached.max(self.prompt_rows)
             } else {
                 0
             },
@@ -330,6 +343,23 @@ mod tests {
         assert!(l.step(2, 0, 0).is_none());
         assert!(l.rates(32).is_none());
         assert!(l.summary(&crate::engine::GenReport::default()).is_none());
+    }
+
+    /// The position a reader is told rises to the end of the prompt. It waits where a prompt is read
+    /// again from its start, and nothing comes behind the first token.
+    #[test]
+    fn a_reader_is_told_how_far_the_prompt_is_read() {
+        let mut l = LaneLaunches::default();
+        assert_eq!(l.started(true).unwrap().prefill_pos, 0);
+        let mut at = |rows, cached| l.prompt_read(rows, cached).map(|e| (e.kind, e.prefill_pos, e.prompt_cached));
+        for (rows, told) in [(768, 768), (1024, 1024), (512, 1024), (1500, 1500)] {
+            assert_eq!(at(rows, 256), Some((LaunchKind::Prefill, told, 256)));
+        }
+        assert_eq!(l.token().unwrap().prompt_cached, 256);
+        assert!(l.prompt_read(1600, 256).is_none());
+        // (a run resumed behind a thinking budget reads its prompt again)
+        assert!(l.started(true).is_none() && l.prompt_read(700, 600).is_none());
+        assert_eq!(l.step(1, 0, 0).unwrap().prompt_cached, 256);
     }
 
     #[test]

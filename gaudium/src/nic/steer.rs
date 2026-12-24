@@ -17,7 +17,7 @@
 //! as for the probes. A step that fails it gives no frame; its rows have then been through the
 //! rule all the same, which is why no decode step takes its dose from the per-token rule.
 //!
-//! The dose a model's steps apply (`steer::apply_status`) is decided where it is a fixed function
+//! The dose a model's steps apply (`steer::apply_status_for`) is decided where it is a fixed function
 //! of the request: mode manual's is the control's, and mode auto's is the rule's verdict on one
 //! row, the prompt's last token at the trigger layer before the projection, or the token and
 //! direction the patch names for this prompt's ending ([`Steerer::prompt`], the one call here an

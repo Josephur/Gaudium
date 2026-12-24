@@ -3,7 +3,7 @@
 //! physical row is a different sequence with its own cursor.
 use super::super::{
     super::decode::{COMPACT, SETUP},
-    live::{reset, settle, Part},
+    live::{reset, settle, Part, Planned},
     proof, route_batches, route_bytes, widen, Widths, ROUTE_ARENA,
 };
 use super::*;
@@ -252,7 +252,7 @@ impl Panel {
             let copies = settle::transfers(buf.model.span(), &plan.layout.chunk_commits()?)?;
             for own in &mut programs {
                 let programs = crate::engine::direct_prefix::copy_programs(s, &copies)?;
-                own.extend(programs.into_iter().map(|program| Part { program, stock: 0, batches: 0, trimmed: 0, names: vec![] }));
+                own.extend(programs.into_iter().map(|program| Part { program, planned: Planned::copies(), names: vec![] }));
             }
         }
         Ok(Self {

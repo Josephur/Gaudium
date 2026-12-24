@@ -295,6 +295,10 @@ pub struct ModelSpec {
     /// [fp8] Run precision chosen at load (not a checkpoint property): the projection and MLP
     /// matrices are per-output-channel `fp8_143` on the device (`engine/fp8_graph.rs`).
     pub fp8_weights: bool,
+    /// [lbf16] Run precision chosen at load (not a checkpoint property): dense projection and
+    /// MLP matrices are stored losslessly compressed (`LBF16-4E` v7) in HBM and decompressed
+    /// bit-exact on the TPCs (`engine/lbf16/`).
+    pub lbf16_weights: bool,
     /// [fp8] The sites (`L3_h2`) of an FP8 load whose matrices stay in BF16, as the activation
     /// table says. `h2` stands for the whole feed-forward block, `me` for the routed experts.
     pub bf16_sites: std::collections::BTreeSet<String>,
@@ -311,6 +315,9 @@ pub struct ModelSpec {
     /// [moe] The graph is one a Direct engine lowers: its routed experts are one node of
     /// `engine/direct_experts.rs`, not the vendor's.
     pub direct_experts: bool,
+    /// The graph is one a Direct engine lowers, and its recurrent layers keep their state per chunk of
+    /// 64 positions in this many slots (`engine/direct_gdn.rs`), 0: per step, as the vendor's do.
+    pub chunk_slots: u64,
     /// [moe] Routed-expert slot cache chosen at load (`--moe-cache-mb`, `engine/moe_slots.rs`):
     /// the default (`MoeSlots::default()`) keeps every expert on the card.
     pub moe_slots: MoeSlots,
@@ -324,6 +331,9 @@ pub struct ModelSpec {
     /// checkpoint property): FP8 caches go with the `-DKV8` attention kernels and a scale table
     /// (`core/kv_cache.rs`, `engine/kv8.rs`).
     pub kv_dtype: crate::verified::KvDtype,
+    /// The load keeps BF16 values (`--kv-cache bf16`) where Direct Qwen3 may keep FP8 ones with
+    /// FP8 weights.
+    pub bf16_values: bool,
     pub gemma4: Option<Gemma4Spec>,
     pub inkling2: Option<Inkling2Spec>,
     pub qwen4: Option<Qwen4Spec>,
@@ -1025,15 +1035,18 @@ impl ModelSpec {
             has_vision,
             fp8_quantized,
             fp8_weights: false,
+            lbf16_weights: false,
             bf16_sites: Default::default(),
             fp8_moe_experts: false,
             lm_head: crate::engine::lm_head::LmHeadPrecision::Bf16,
             moe_routed: false,
             direct_experts: false,
+            chunk_slots: 0,
             moe_slots: MoeSlots::default(),
             autoround,
             autoround_plan: None,
             kv_dtype: crate::verified::KvDtype::KvBf16,
+            bf16_values: false,
             gemma4,
             inkling2,
             qwen4,
@@ -1313,7 +1326,12 @@ impl ModelSpec {
     pub fn at_experts_of(&self, prefix: &str) -> std::borrow::Cow<'_, Self> {
         match crate::engine::fp8_graph::split_layer_name(prefix) {
             Some((Some(l), _)) if self.has_fp8_moe() && !self.fp8_experts_at(l) => {
-                std::borrow::Cow::Owned(Self { fp8_weights: false, fp8_moe_experts: false, ..self.clone() })
+                std::borrow::Cow::Owned(Self {
+                    fp8_weights: false,
+                    lbf16_weights: false,
+                    fp8_moe_experts: false,
+                    ..self.clone()
+                })
             }
             _ => std::borrow::Cow::Borrowed(self),
         }

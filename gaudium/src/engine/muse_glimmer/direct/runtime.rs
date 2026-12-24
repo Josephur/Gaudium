@@ -5,8 +5,10 @@ use super::{
     catalog::{Ends, Fp8Slots, Rows, Slots},
     layout::{
         Drafter,
-        Fp8Acts, Fp8Layout, Kept, ModelLayout, PagesScratch, PfSlots, PrefillScratch, BLOCK_Q_ROWS,
-        PF_PAGE, PF_PAGES, PF_SLOTS, PF_SLOTS8, PF_SWA_FUSED, PF_UNITS, T1_Q_ROWS,
+        Fp8Acts, Fp8Layout, Kept, ModelLayout, PagesScratch, PfSlots, PrefillScratch, WeightMode,
+        BLOCK_Q_ROWS, LBF16_BANK_BYTES, LBF16_TILE_GATE, LBF16_TILE_KV, LBF16_TILE_MLP_DOWN,
+        LBF16_TILE_MLP_GU, LBF16_TILE_O, LBF16_TILE_Q, PF_PAGE, PF_PAGES, PF_SLOTS, PF_SLOTS8,
+        PF_SWA_FUSED, PF_UNITS, T1_Q_ROWS,
     },
     product::Dense,
     head_columns, is_full_layer, Result, HEAD_BLOCK, HEAD_BLOCKS, HEAD_DIM, HIDDEN, INTER, KV_CHUNK, KV_DIM, MAX_CTX,
@@ -32,19 +34,40 @@ use crate::engine::{
     direct_calibrate::{Calibration, Site},
     fp8_graph::site_widths,
     fp8_onescale::{self, Fp8Files}, fp8_pack,
+    lbf16::{
+        cache::{
+            cache_file_path, checkpoint_fingerprint, default_cache_dir, load_mapped_tiled,
+            peek_tiled_escape_counts, store_tiled, BudgetPermit, CacheKey, Lbf16HostBudget,
+        },
+        codec::{
+            check_nk_escape_budget_le_bytes, check_tile_escape_budget_slices,
+            encode_tiled_4e_bf16_bounded, encode_tiled_4e_bf16_le_bytes_with, Lbf16Tiled,
+            TileLayout,
+        },
+        kernel::{
+            authenticate_lbf16_4e, authenticate_lbf16_tile_join, lbf16_tile_join_index_space,
+            load_lbf16_4e_elf, load_lbf16_tile_join_elf,
+        },
+        stream::{
+            append_streamed_group, tile_max_esc_pairs, Lbf16BankTracker, Lbf16Binder,
+            Lbf16MatrixSpans, Lbf16Output, Lbf16Projection, Lbf16SramPlan, Lbf16UploadedMatrix,
+            ValidatedLbf16Matrix, LBF16_ESC_PAIR_BYTES,
+        },
+        LBF16_CACHE_LINE, LBF16_LUT_BYTES,
+    },
 };
 use g2cf_exec::{
     arena::{Span, CACHE_LINE},
     packets::dag::{Node, Operation},
-    runtime::dag::{DagBinder, DagSession, PreparedDag, ResidentBuffer},
-    tpc::{Coefficients, H6_VERSION},
+    runtime::dag::{DagBinder, DagSession, PreparedDag, ResidentBuffer, StagedKernel},
+    tpc::{Authenticated, Cache, Coefficients, Tensor, H6_VERSION},
 };
 pub(super) use crate::engine::direct_load::{load_h6, zero_spans, ZERO_TILE};
 use crate::engine::direct_load::{check_stop, Card, Pool, Source};
 use std::path::Path;
 
 /// Shared paging grid for Muse Glimmer full-attention layers (4,096 keys/page, 4 pages/chunk, 1M max).
-const MG_GRID: PageGrid = PageGrid {
+pub(super) const MG_GRID: PageGrid = PageGrid {
     page_keys: PF_PAGE as u64,
     pages_per_group: PF_PAGES as u64,
     max_context: MAX_CTX as u64,
@@ -52,7 +75,7 @@ const MG_GRID: PageGrid = PageGrid {
 
 /// Maximum chunks (up to 327,680 tokens) compiled as direct in-place per-layer DAGs (zero eDMA staging).
 /// Contexts beyond this (up to 1,048,576) stream chunks >= INPLACE_CHUNKS via 3-node eDMA stage + shared DAGs.
-const INPLACE_CHUNKS: usize = 20;
+pub(super) const INPLACE_CHUNKS: usize = 20;
 
 pub(super) fn f32_to_bf16_bits(v: f32) -> u16 {
     if v.is_nan() {
@@ -311,6 +334,859 @@ pub(super) fn upload_all_weights(
     })
 }
 
+/// Uploaded LBF16-4E v7 dense projection handles for one Muse Glimmer layer.
+struct Lbf16LayerWeights {
+    q_proj: Lbf16UploadedMatrix,
+    kv_proj: Lbf16UploadedMatrix,
+    gate_proj: Lbf16UploadedMatrix,
+    o_proj: Lbf16UploadedMatrix,
+    mlp_gate: Lbf16UploadedMatrix,
+    mlp_up: Lbf16UploadedMatrix,
+    mlp_down: Lbf16UploadedMatrix,
+}
+
+/// Staged LBF16-4E decompression and PerTile-join kernels plus uploaded layer handles,
+/// alive only while preparing Direct-SCAL DAGs.
+pub(super) struct Lbf16Ctx<'a> {
+    auth_dec: Authenticated<'a>,
+    staged_dec: StagedKernel,
+    auth_join: Authenticated<'a>,
+    staged_join: StagedKernel,
+    layers: Vec<Lbf16LayerWeights>,
+}
+
+/// One projection inside a concurrent LBF16 streamed group (`[q, kv, gate]`, `[o]`,
+/// `[mlp_gate, mlp_up]`, or `[mlp_down]`).
+struct Lbf16Spec<'a> {
+    m: u32,
+    a: Span,
+    matrix: &'a Lbf16UploadedMatrix,
+    /// Final row-major `[N, M]` BF16 destination buffer.
+    dst: Span,
+    /// Disjoint PerTile BF16 staging buffer (`>= M * N * 2` bytes) used when `m > 1` and
+    /// `matrix.tiles().len() > 1`; ignored for `m == 1` or single-tile matrices.
+    tile_out: Option<Span>,
+    after_a: &'a [usize],
+}
+
+/// Emit one concurrent group of LBF16-4E streamed NK projections into `nodes`, preserving
+/// contiguous `Cache::Resident` TPC execution and reassembling multi-tile `M > 1` outputs
+/// via `lbf16_tile_join_gaudi2.o`.
+///
+/// Returns barrier node IDs (all emitted `tile_join` nodes if any, else the last <=2
+/// `lbf16_4e` TPC nodes dominating both ping-pong bank chains) so the next non-`lbf16_4e`
+/// TPC node cannot interleave with `Cache::Resident` launches.
+// TODO(rusty-bends-overhaul): every prior TPC in prev_tpc precedes tpc_0 (Prefetch), tpc_0
+// precedes every subsequent lbf16_4e TPC (Resident), and the returned barrier dominates all
+// lbf16_4e TPC nodes of this group.
+#[allow(clippy::too_many_arguments)]
+fn emit_lbf16_group<const K: usize>(
+    nodes: &mut Vec<Node>,
+    b: &DagBinder<'_>,
+    ctx: &Lbf16Ctx<'_>,
+    banks: &Lbf16SramPlan,
+    tracker: &mut Lbf16BankTracker,
+    prev_tpc: &[usize],
+    specs: &[Lbf16Spec<'_>; K],
+) -> Result<Vec<usize>> {
+    let mut per_tile_storage: [Vec<Span>; K] = std::array::from_fn(|_| Vec::new());
+    let mut joins: Vec<(Span, Span, u32, u32, u32)> = Vec::new();
+    for (idx, spec) in specs.iter().enumerate() {
+        let tiles = spec.matrix.tiles();
+        let n_total = spec.matrix.rows();
+        if spec.matrix.layout() != TileLayout::Nk {
+            return Err("Muse Glimmer LBF16 projections require TileLayout::Nk".into());
+        }
+        if spec.m > 1 && tiles.len() > 1 {
+            let main_w = tiles[0].tile_rows();
+            if main_w == 0 || !main_w.is_multiple_of(128) || !n_total.is_multiple_of(128) {
+                return Err(format!("LBF16 tile_join invalid tile geometry: n={n_total}, main_w={main_w}").into());
+            }
+            for (k, t) in tiles.iter().enumerate() {
+                let want_off = (k as u32) * main_w;
+                let want_w = if k + 1 < tiles.len() { main_w } else { n_total - want_off };
+                if t.tile_offset() != want_off || t.tile_rows() != want_w || !t.tile_rows().is_multiple_of(128) {
+                    return Err(format!(
+                        "LBF16 tile {k} layout [off={}, w={}] mismatches tile_join [off={want_off}, w={want_w}]",
+                        t.tile_offset(), t.tile_rows()
+                    )
+                    .into());
+                }
+            }
+            let total_bytes = u64::from(spec.m) * u64::from(n_total) * 2;
+            let scratch = spec
+                .tile_out
+                .ok_or("LBF16 multi-tile M > 1 projection missing PerTile staging buffer")?;
+            let src_all = scratch.subspan(0, total_bytes)?;
+            let mut spans = Vec::with_capacity(tiles.len());
+            for t in tiles {
+                let off = u64::from(t.tile_offset()) * u64::from(spec.m) * 2;
+                let len = u64::from(t.tile_rows()) * u64::from(spec.m) * 2;
+                spans.push(src_all.subspan(off, len)?);
+            }
+            per_tile_storage[idx] = spans;
+            joins.push((src_all, spec.dst, spec.m, n_total, main_w));
+        }
+    }
+
+    let projs: [Lbf16Projection<'_>; K] = std::array::from_fn(|i| {
+        let spec = &specs[i];
+        let output = if per_tile_storage[i].is_empty() {
+            Lbf16Output::Contiguous(spec.dst)
+        } else {
+            Lbf16Output::PerTile(&per_tile_storage[i])
+        };
+        Lbf16Projection {
+            m: spec.m,
+            a: spec.a,
+            matrix: spec.matrix,
+            output,
+            after_a: spec.after_a,
+        }
+    });
+
+    let binder = Lbf16Binder::card(b, ctx.staged_dec, &ctx.auth_dec);
+    let results = append_streamed_group(nodes, &binder, banks, tracker, &projs)?;
+
+    let mut all_tpcs: Vec<usize> = results
+        .iter()
+        .flat_map(|r| r.tpc_nodes.iter().copied())
+        .collect();
+    all_tpcs.sort_unstable();
+    if let Some(&t0) = all_tpcs.first() {
+        for &pt in prev_tpc {
+            if !nodes[t0].after.contains(&pt) {
+                nodes[t0].after.push(pt);
+            }
+        }
+    }
+    if all_tpcs.len() >= 2 {
+        let (t0, t1) = (all_tpcs[0], all_tpcs[1]);
+        if !nodes[t1].after.contains(&t0) {
+            nodes[t1].after.push(t0);
+        }
+    }
+    let tpc_tails = &all_tpcs[all_tpcs.len().saturating_sub(2)..];
+
+    if joins.is_empty() {
+        return Ok(tpc_tails.to_vec());
+    }
+
+    let mut join_ids = Vec::with_capacity(joins.len());
+    for (src_all, dst, m, n_total, main_w) in joins {
+        let total_vecs = (m * n_total) / 128;
+        let tensors = [
+            Tensor::dense(src_all, &[128, total_vecs])?,
+            Tensor::dense(dst, &[n_total, m])?,
+        ];
+        let sp = lbf16_tile_join_index_space(m, n_total)?;
+        let op = Operation::Tpc(b.tpc_launch(
+            ctx.staged_join,
+            &ctx.auth_join,
+            &tensors,
+            &[main_w],
+            sp,
+            Cache::Prefetch,
+        )?);
+        let id = nodes.len();
+        nodes.push(Node {
+            op,
+            after: tpc_tails.to_vec(),
+        });
+        join_ids.push(id);
+    }
+    Ok(join_ids)
+}
+
+#[derive(Clone, Copy)]
+enum Lbf16MatSpec {
+    Plain(&'static str, &'static str, u32, u32, u32),
+    KvVlanes,
+}
+
+// Schedule the 3 large MLP projections first inside each parallel batch
+// so smaller attention projections fill the tail with zero straggler bubble.
+const LBF16_LAYER_MATS: [Lbf16MatSpec; 7] = [
+    Lbf16MatSpec::Plain("mlp.gate_proj.weight", "mlp.gate_proj", INTER, HIDDEN, LBF16_TILE_MLP_GU),
+    Lbf16MatSpec::Plain("mlp.up_proj.weight", "mlp.up_proj", INTER, HIDDEN, LBF16_TILE_MLP_GU),
+    Lbf16MatSpec::Plain("mlp.down_proj.weight", "mlp.down_proj", HIDDEN, INTER, LBF16_TILE_MLP_DOWN),
+    Lbf16MatSpec::Plain("self_attn.q_proj.weight", "self_attn.q_proj", Q_DIM, HIDDEN, LBF16_TILE_Q),
+    Lbf16MatSpec::Plain("self_attn.gate_proj.weight", "self_attn.gate_proj", Q_DIM, HIDDEN, LBF16_TILE_GATE),
+    Lbf16MatSpec::Plain("self_attn.o_proj.weight", "self_attn.o_proj", HIDDEN, Q_DIM, LBF16_TILE_O),
+    Lbf16MatSpec::KvVlanes,
+];
+
+fn lbf16_mat_meta(l: usize, spec: Lbf16MatSpec) -> (String, u32, u32, u32) {
+    match spec {
+        Lbf16MatSpec::Plain(_, cname, n, k, tn) => (format!("L{l}_{cname}"), n, k, tn),
+        Lbf16MatSpec::KvVlanes => (
+            format!("L{l}_self_attn.kv_proj_vlanes"),
+            2 * KV_DIM,
+            HIDDEN,
+            LBF16_TILE_KV,
+        ),
+    }
+}
+
+fn lbf16_mat_cache_key(
+    store: &SafetensorsStore,
+    lp: &str,
+    l: usize,
+    mat: Lbf16MatSpec,
+    checkpoint_fp: &[u8; 32],
+) -> std::result::Result<CacheKey, String> {
+    let h = u64::from(HIDDEN);
+    let kv = u64::from(KV_DIM);
+    let (name, n, k, tile_n) = lbf16_mat_meta(l, mat);
+    match mat {
+        Lbf16MatSpec::Plain(suffix, _, n, k, tile_n) => {
+            let full_key = format!("{lp}{suffix}");
+            let bytes = require_bf16(store, &full_key, &[u64::from(n), u64::from(k)])
+                .map_err(|e| e.to_string())?;
+            Ok(CacheKey::for_sources(
+                checkpoint_fp,
+                name,
+                n,
+                k,
+                tile_n,
+                TileLayout::Nk,
+                &[(&full_key, bytes)],
+            ))
+        }
+        Lbf16MatSpec::KvVlanes => {
+            let k_key = format!("{lp}self_attn.k_proj.weight");
+            let v_key = format!("{lp}self_attn.v_proj.weight");
+            let k_bytes = require_bf16(store, &k_key, &[kv, h]).map_err(|e| e.to_string())?;
+            let v_bytes = require_bf16(store, &v_key, &[kv, h]).map_err(|e| e.to_string())?;
+            Ok(CacheKey::for_sources(
+                checkpoint_fp,
+                name,
+                n,
+                k,
+                tile_n,
+                TileLayout::Nk,
+                &[(&k_key, k_bytes), (&v_key, v_bytes)],
+            ))
+        }
+    }
+}
+
+fn lbf16_advise_source_dontneed(store: &SafetensorsStore, lp: &str, mat: Lbf16MatSpec) {
+    let h = u64::from(HIDDEN);
+    let kv = u64::from(KV_DIM);
+    match mat {
+        Lbf16MatSpec::Plain(suffix, _, n, k, _) => {
+            if let Ok(bytes) = require_bf16(store, &format!("{lp}{suffix}"), &[u64::from(n), u64::from(k)]) {
+                advise_dontneed(bytes);
+            }
+        }
+        Lbf16MatSpec::KvVlanes => {
+            if let Ok(b) = require_bf16(store, &format!("{lp}self_attn.k_proj.weight"), &[kv, h]) {
+                advise_dontneed(b);
+            }
+            if let Ok(b) = require_bf16(store, &format!("{lp}self_attn.v_proj.weight"), &[kv, h]) {
+                advise_dontneed(b);
+            }
+        }
+    }
+}
+
+/// Conservative host byte estimate for preparing one LBF16 matrix: compressed planes
+/// (`~1.53 B/elem`) plus, when encoding from raw BF16, one reusable tile scratch buffer
+/// (`tile_n * k * 2` B instead of a full-matrix `Vec<u16>`).
+fn lbf16_job_peak_bytes(mat: Lbf16MatSpec, cold_encode: bool) -> u64 {
+    let (_, n, k, tile_n) = lbf16_mat_meta(0, mat);
+    let elems = u64::from(n) * u64::from(k);
+    let compressed_est = (elems * 3) / 2 + (elems / 32) + (64 << 10);
+    if cold_encode {
+        let tile_scratch = u64::from(tile_n.min(n)) * u64::from(k) * 2;
+        compressed_est.saturating_add(tile_scratch)
+    } else {
+        compressed_est
+    }
+}
+
+fn process_vm_hwm_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb * 1024);
+        }
+    }
+    None
+}
+
+/// Host memory headroom kept free beside a single cold LBF16 encoding job so a tight cgroup
+/// is refused cleanly before card open instead of being killed near its limit.
+const LBF16_COLD_HOST_RESERVE: u64 = 64 << 20;
+
+fn encode_lbf16_mat(
+    store: &SafetensorsStore,
+    lp: &str,
+    spec: Lbf16MatSpec,
+) -> std::result::Result<Lbf16Tiled, String> {
+    let h = u64::from(HIDDEN);
+    let kv = u64::from(KV_DIM);
+    let (cname, _, _, _) = lbf16_mat_meta(0, spec);
+    match spec {
+        Lbf16MatSpec::Plain(suffix, _, n, k, tile_n) => {
+            let full_key = format!("{lp}{suffix}");
+            let bytes = require_bf16(store, &full_key, &[u64::from(n), u64::from(k)])
+                .map_err(|e| e.to_string())?;
+            // Zero-allocation escape-budget check before allocating any tile buffers or planes.
+            if let Err(e) = check_nk_escape_budget_le_bytes(
+                &cname,
+                bytes,
+                n as usize,
+                k as usize,
+                tile_n as usize,
+                tile_max_esc_pairs,
+            ) {
+                advise_dontneed(bytes);
+                return Err(e);
+            }
+            encode_tiled_4e_bf16_le_bytes_with(
+                bytes,
+                n as usize,
+                k as usize,
+                tile_n as usize,
+                Some(&tile_max_esc_pairs),
+                advise_dontneed,
+            )
+        }
+        Lbf16MatSpec::KvVlanes => {
+            let k_bytes = require_bf16(store, &format!("{lp}self_attn.k_proj.weight"), &[kv, h])
+                .map_err(|e| e.to_string())?;
+            let v_bytes = require_bf16(store, &format!("{lp}self_attn.v_proj.weight"), &[kv, h])
+                .map_err(|e| e.to_string())?;
+            let max_pairs = tile_max_esc_pairs(u64::from(2 * KV_DIM) * u64::from(HIDDEN));
+            if let Err(e) = check_tile_escape_budget_slices(&cname, 0, &[k_bytes, v_bytes], max_pairs) {
+                advise_dontneed(k_bytes);
+                advise_dontneed(v_bytes);
+                return Err(e);
+            }
+            let h_usize = HIDDEN as usize;
+            let kv_usize = KV_DIM as usize;
+            let mut w = Vec::with_capacity(2 * kv_usize * h_usize);
+            w.extend(
+                k_bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| u16::from_le_bytes(c)),
+            );
+            let v_words = v_bytes.as_chunks::<2>().0;
+            for r in 0..kv_usize {
+                let src_row = v_lane_row(r);
+                let row = &v_words[src_row * h_usize..(src_row + 1) * h_usize];
+                w.extend(row.iter().map(|&c| u16::from_le_bytes(c)));
+            }
+            advise_dontneed(k_bytes);
+            advise_dontneed(v_bytes);
+            encode_tiled_4e_bf16_bounded(
+                &w,
+                (2 * KV_DIM) as usize,
+                HIDDEN as usize,
+                LBF16_TILE_KV as usize,
+                Some(&tile_max_esc_pairs),
+            )
+        }
+    }
+}
+
+/// Verify BEFORE opening the card that every tile of all 52 Muse Glimmer layers fits within
+/// its LBF16 slab escape reserve (and populate valid cache entries on miss when caching is on).
+///
+/// Concurrent encoding jobs are bounded by real cgroup-available host memory via
+/// [`Lbf16HostBudget`], refusing cleanly before opening the card if cold encoding is required
+/// and even a single matrix cannot fit in the cgroup. Any over-budget tile is refused before
+/// allocating output planes, before writing any cache file, and before acquiring the device.
+fn preflight_lbf16_weights(
+    store: &SafetensorsStore,
+    model_dir: &Path,
+    spec: &ModelSpec,
+    no_cache: bool,
+) -> Result<()> {
+    // KvVlanes puts all 2 * KV_DIM rows into a single tile and HIDDEN is even, so checking
+    // [k_bytes, v_bytes] preserves every aligned BF16 pair exactly under row permutation.
+    const _: () = assert!(LBF16_TILE_KV == 2 * KV_DIM && HIDDEN % 2 == 0);
+    let p = &spec.text_prefix;
+    let fingerprint = checkpoint_fingerprint(model_dir)?;
+    let cache_dir = (!no_cache).then(|| default_cache_dir(model_dir));
+    let max_cold_job = lbf16_job_peak_bytes(LBF16_LAYER_MATS[0], true)
+        .saturating_add(LBF16_COLD_HOST_RESERVE);
+    let min_upload_job = if no_cache {
+        max_cold_job
+    } else {
+        lbf16_job_peak_bytes(LBF16_LAYER_MATS[0], false)
+    };
+    // Admit the minimum single-matrix host footprint BEFORE opening the card even when the
+    // disk cache is fully warm (the later upload check re-verifies after card open).
+    crate::hostmem::HostMemory::read()
+        .admit("Muse Glimmer LBF16 weight upload", min_upload_job)?;
+    let budget = Lbf16HostBudget::from_host();
+    let cold_admitted = std::sync::OnceLock::<std::result::Result<(), String>>::new();
+    let h = u64::from(HIDDEN);
+    let kv = u64::from(KV_DIM);
+
+    let check_one = |l: usize, mat: Lbf16MatSpec| -> std::result::Result<(), String> {
+        check_stop().map_err(|e| e.to_string())?;
+        let lp = format!("{p}layers.{l}.");
+        let (name, n, k, tile_n) = lbf16_mat_meta(l, mat);
+        let slab = Lbf16MatrixSpans::slab_bytes_for_nk(n, k, tile_n)?;
+        if let Some(dir) = cache_dir.as_deref() {
+            let key = lbf16_mat_cache_key(store, &lp, l, mat, &fingerprint)?;
+            let path = cache_file_path(dir, &key);
+            if let Some(tiles) = peek_tiled_escape_counts(&path, &key).map_err(|e| e.to_string())? {
+                lbf16_advise_source_dontneed(store, &lp, mat);
+                let mut aligned_total = 0u64;
+                for (t_idx, (elems, n_esc)) in tiles.into_iter().enumerate() {
+                    let max_pairs = tile_max_esc_pairs(elems);
+                    if u64::from(n_esc) > max_pairs {
+                        return Err(format!(
+                            "{name} cached tile {t_idx} requires {n_esc} escape pairs ({} B), exceeding LBF16 reserve of {max_pairs} pairs ({} B)",
+                            u64::from(n_esc).saturating_mul(LBF16_ESC_PAIR_BYTES),
+                            max_pairs.saturating_mul(LBF16_ESC_PAIR_BYTES)
+                        ));
+                    }
+                    let align = |v: u64| v.next_multiple_of(LBF16_CACHE_LINE);
+                    let tile_bytes = align(elems / 2)
+                        + align(elems)
+                        + align(LBF16_LUT_BYTES as u64)
+                        + align(u64::from(n_esc).max(1) * LBF16_ESC_PAIR_BYTES);
+                    aligned_total = aligned_total.saturating_add(tile_bytes);
+                }
+                if aligned_total > slab {
+                    return Err(format!(
+                        "{name} cached aligned footprint ({aligned_total} B) exceeds reserved slab ({slab} B)"
+                    ));
+                }
+                return Ok(());
+            }
+            cold_admitted
+                .get_or_init(|| {
+                    crate::hostmem::HostMemory::read()
+                        .admit("Muse Glimmer LBF16 cold weight encoding", max_cold_job)
+                        .map(|_| ())
+                })
+                .clone()?;
+            let Some(_permit) = budget.acquire(lbf16_job_peak_bytes(mat, true)) else {
+                return Ok(());
+            };
+            let tiled = encode_lbf16_mat(store, &lp, mat)?;
+            Lbf16MatrixSpans::check_tiled_fits_slab(&tiled, n, k, tile_n)
+                .map_err(|e| format!("{name}: {e}"))?;
+            store_tiled(&path, &key, &tiled).map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        match mat {
+            Lbf16MatSpec::Plain(suffix, _, n, k, tile_n) => {
+                let full_key = format!("{lp}{suffix}");
+                let bytes = require_bf16(store, &full_key, &[u64::from(n), u64::from(k)])
+                    .map_err(|e| e.to_string())?;
+                let res = check_nk_escape_budget_le_bytes(
+                    &name,
+                    bytes,
+                    n as usize,
+                    k as usize,
+                    tile_n as usize,
+                    tile_max_esc_pairs,
+                );
+                advise_dontneed(bytes);
+                res
+            }
+            Lbf16MatSpec::KvVlanes => {
+                let k_bytes = require_bf16(store, &format!("{lp}self_attn.k_proj.weight"), &[kv, h])
+                    .map_err(|e| e.to_string())?;
+                let v_bytes = require_bf16(store, &format!("{lp}self_attn.v_proj.weight"), &[kv, h])
+                    .map_err(|e| e.to_string())?;
+                let max_pairs = tile_max_esc_pairs(u64::from(2 * KV_DIM) * u64::from(HIDDEN));
+                let res = check_tile_escape_budget_slices(&name, 0, &[k_bytes, v_bytes], max_pairs);
+                advise_dontneed(k_bytes);
+                advise_dontneed(v_bytes);
+                res
+            }
+        }
+    };
+
+    let threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(1, 14);
+    let mut jobs = Vec::with_capacity(N_LAYERS * LBF16_LAYER_MATS.len());
+    for l in 0..N_LAYERS {
+        for &mat in &LBF16_LAYER_MATS {
+            jobs.push((l, mat));
+        }
+    }
+    let next_job = std::sync::atomic::AtomicUsize::new(0);
+    let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let stop_flag = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|sc| {
+        for _ in 0..threads.min(jobs.len()) {
+            sc.spawn(|| loop {
+                if stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let idx = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if idx >= jobs.len() {
+                    break;
+                }
+                let (l, mat) = jobs[idx];
+                if let Err(e) = check_one(l, mat) {
+                    stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    budget.cancel();
+                    let mut slot = first_err.lock().unwrap();
+                    if slot.is_none() {
+                        *slot = Some(e);
+                    }
+                    break;
+                }
+            });
+        }
+    });
+    if let Some(e) = first_err.into_inner().unwrap() {
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+/// Compress (or reload from atomic `*.lbf16` disk cache) and upload all 52 Muse Glimmer layers
+/// in `LBF16-4E` v7 format, returning uploaded device handles plus optional FP8 drafter `lm_head` kb.
+fn upload_lbf16_weights(
+    card: Card<'_>,
+    layout: &ModelLayout,
+    store: &SafetensorsStore,
+    model_dir: &Path,
+    spec: &ModelSpec,
+    no_cache: bool,
+) -> Result<(Vec<Lbf16LayerWeights>, Option<i32>)> {
+    if layout.lbf16.is_none() {
+        return Err("LBF16 weight upload needs the LBF16 layout".into());
+    }
+    let p = &spec.text_prefix;
+    let fingerprint = checkpoint_fingerprint(model_dir)?;
+    let cache_dir = (!no_cache).then(|| default_cache_dir(model_dir));
+    let min_upload_job = if no_cache {
+        lbf16_job_peak_bytes(LBF16_LAYER_MATS[0], true).saturating_add(LBF16_COLD_HOST_RESERVE)
+    } else {
+        lbf16_job_peak_bytes(LBF16_LAYER_MATS[0], false)
+    };
+    let budget = Lbf16HostBudget::try_from_host(
+        "Muse Glimmer LBF16 weight upload",
+        min_upload_job,
+    )?;
+    let threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(1, 14);
+    let t_start = std::time::Instant::now();
+    let mut cache_hits = 0usize;
+    let mut cache_misses = 0usize;
+    let mut actual_hbm = 0u64;
+    let mut raw_bf16 = 0u64;
+    let mut total_esc_pairs = 0u64;
+
+    let (layers, draft_lm_kb) = card.load(|link| {
+        link.pool(|pool| {
+            upload_shared(
+                pool,
+                store,
+                p,
+                [
+                    layout.embed_tokens,
+                    layout.lm_head,
+                    layout.final_norm,
+                    layout.rope_cos,
+                    layout.rope_sin,
+                ],
+            )?;
+            let mut draft_lm_kb = None;
+            if layout.draft.present && layout.draft.fp8 {
+                check_stop()?;
+                let lm = require_bf16(store, "lm_head.weight", &[VOCAB as u64, u64::from(HIDDEN)])?;
+                let (w8, kb) = fp8_onescale::load_matrix(
+                    None,
+                    "draft_lm_head",
+                    VOCAB,
+                    HIDDEN as usize,
+                    || Ok(lm.into()),
+                )?;
+                let (name, dst, raw) = (
+                    "draft_lm_head",
+                    layout.draft.lm_head_fp8,
+                    w8.as_bytes().len() as u64,
+                );
+                pool.copy(name, dst.subspan(0, raw)?, w8)?;
+                if dst.bytes() > raw {
+                    pool.zeros(name, dst.subspan(raw, dst.bytes() - raw)?)?;
+                }
+                draft_lm_kb = Some(kb);
+            }
+
+            let h = u64::from(HIDDEN);
+            let mut layer_handles = Vec::with_capacity(N_LAYERS);
+
+            let prepare_mat = |l: usize, spec: Lbf16MatSpec| -> std::result::Result<(String, ValidatedLbf16Matrix, bool, u64), String> {
+                check_stop()?;
+                let lp = format!("{p}layers.{l}.");
+                let ls = &layout.layers[l];
+                let (name, n, k, tile_n) = lbf16_mat_meta(l, spec);
+                let dst = match spec {
+                    Lbf16MatSpec::Plain(_, cname, _, _, _) => match cname {
+                        "mlp.gate_proj" => ls.mlp_gate,
+                        "mlp.up_proj" => ls.mlp_up,
+                        "mlp.down_proj" => ls.mlp_down,
+                        "self_attn.q_proj" => ls.q_proj,
+                        "self_attn.gate_proj" => ls.gate_proj,
+                        _ => ls.o_proj,
+                    },
+                    Lbf16MatSpec::KvVlanes => ls.kv_proj,
+                };
+                let raw = u64::from(n) * u64::from(k) * 2;
+                if let Some(dir) = cache_dir.as_deref() {
+                    let key = lbf16_mat_cache_key(store, &lp, l, spec, &fingerprint)?;
+                    let path = cache_file_path(dir, &key);
+                    if let Some(mapped) = load_mapped_tiled(&path, &key).map_err(|e| e.to_string())? {
+                        lbf16_advise_source_dontneed(store, &lp, spec);
+                        Lbf16MatrixSpans::check_mapped_fits_slab(&mapped, n, k, tile_n)
+                            .map_err(|e| format!("{name}: {e}"))?;
+                        let (validated, _end) =
+                            Lbf16MatrixSpans::subspan_validated_mapped(dst, 0, mapped)
+                                .map_err(|e| format!("{name}: {e}"))?;
+                        return Ok((name, validated, true, raw));
+                    }
+                    let tiled = encode_lbf16_mat(store, &lp, spec)?;
+                    Lbf16MatrixSpans::check_tiled_fits_slab(&tiled, n, k, tile_n)
+                        .map_err(|e| format!("{name}: {e}"))?;
+                    store_tiled(&path, &key, &tiled).map_err(|e| e.to_string())?;
+                    let (validated, _end) = Lbf16MatrixSpans::subspan_validated(dst, 0, tiled)
+                        .map_err(|e| format!("{name}: {e}"))?;
+                    return Ok((name, validated, false, raw));
+                }
+                let tiled = encode_lbf16_mat(store, &lp, spec)?;
+                Lbf16MatrixSpans::check_tiled_fits_slab(&tiled, n, k, tile_n)
+                    .map_err(|e| format!("{name}: {e}"))?;
+                let (validated, _end) = Lbf16MatrixSpans::subspan_validated(dst, 0, tiled)
+                    .map_err(|e| format!("{name}: {e}"))?;
+                Ok((name, validated, false, raw))
+            };
+
+            // Ordered-dispatch pipeline bounded by real cgroup-available host memory:
+            // permits are acquired in exact consumer order (0..total_jobs) so progress is
+            // guaranteed for every budget >= 0 (at least one job always runs) while both
+            // running jobs and waiting results stay charged until consumed into `pool`.
+            let total_jobs = N_LAYERS * LBF16_LAYER_MATS.len();
+            type PreparedItem<'b> = (
+                std::result::Result<(String, ValidatedLbf16Matrix, bool, u64), String>,
+                BudgetPermit<'b>,
+            );
+            type QueuedJob<'b> = (usize, usize, Lbf16MatSpec, BudgetPermit<'b>);
+
+            let work_state: std::sync::Mutex<(std::collections::VecDeque<QueuedJob<'_>>, bool)> =
+                std::sync::Mutex::new((std::collections::VecDeque::new(), false));
+            let work_cv = std::sync::Condvar::new();
+            let done_slots: std::sync::Mutex<Vec<Option<PreparedItem<'_>>>> =
+                std::sync::Mutex::new((0..total_jobs).map(|_| None).collect());
+            let done_cv = std::sync::Condvar::new();
+            let cancelled = std::sync::atomic::AtomicBool::new(false);
+
+            let cancel_all = || {
+                cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+                budget.cancel();
+                {
+                    let mut w = work_state.lock().unwrap();
+                    w.1 = true;
+                    w.0.clear();
+                }
+                work_cv.notify_all();
+                done_cv.notify_all();
+            };
+
+            let upload_res: Result<()> = std::thread::scope(|sc| {
+                // Dispatcher acquires permits strictly in consumer order 0..total_jobs.
+                sc.spawn(|| {
+                    for idx in 0..total_jobs {
+                        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                            break;
+                        }
+                        let l = idx / LBF16_LAYER_MATS.len();
+                        let spec = LBF16_LAYER_MATS[idx % LBF16_LAYER_MATS.len()];
+                        let peak = lbf16_job_peak_bytes(spec, no_cache);
+                        let Some(permit) = budget.acquire(peak) else {
+                            break;
+                        };
+                        let mut w = work_state.lock().unwrap();
+                        if w.1 || cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                            break;
+                        }
+                        w.0.push_back((idx, l, spec, permit));
+                        work_cv.notify_one();
+                    }
+                    let mut w = work_state.lock().unwrap();
+                    w.1 = true;
+                    work_cv.notify_all();
+                });
+
+                // Workers validate/mmap or encode matrices and retain permits until consumed.
+                for _ in 0..threads.min(total_jobs) {
+                    sc.spawn(|| loop {
+                        let item = {
+                            let mut w = work_state.lock().unwrap();
+                            loop {
+                                if let Some(job) = w.0.pop_front() {
+                                    break Some(job);
+                                }
+                                if w.1 {
+                                    break None;
+                                }
+                                w = work_cv.wait(w).unwrap();
+                            }
+                        };
+                        let Some((idx, l, spec, mut permit)) = item else {
+                            break;
+                        };
+                        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                            drop(permit);
+                            break;
+                        }
+                        let res = prepare_mat(l, spec);
+                        let retained = match &res {
+                            Ok((_, validated, _, _)) => validated.retained_host_bytes(),
+                            Err(_) => 0,
+                        };
+                        permit.shrink_to(retained);
+                        {
+                            let mut slots = done_slots.lock().unwrap();
+                            slots[idx] = Some((res, permit));
+                        }
+                        done_cv.notify_one();
+                    });
+                }
+
+                // Consumer drains layers 0..N_LAYERS in deterministic order and releases each
+                // permit immediately after feeding its matrix into `pool`.
+                let mut err: Option<Box<dyn std::error::Error>> = None;
+                'layers: for l in 0..N_LAYERS {
+                    if let Err(e) = check_stop() {
+                        err = Some(e.into());
+                        cancel_all();
+                        break;
+                    }
+                    let ls = &layout.layers[l];
+                    let lp = format!("{p}layers.{l}.");
+                    for (suffix, dst) in [
+                        ("input_layernorm.weight", ls.in_norm),
+                        ("post_attention_layernorm.weight", ls.post_attn_norm),
+                        ("pre_feedforward_layernorm.weight", ls.pre_ff_norm),
+                        ("post_feedforward_layernorm.weight", ls.post_ff_norm),
+                    ] {
+                        let name = format!("{lp}{suffix}");
+                        let bytes = match require_bf16(store, &name, &[h]) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                err = Some(e);
+                                cancel_all();
+                                break 'layers;
+                            }
+                        };
+                        if let Err(e) = pool.copy(&name, dst, bytes) {
+                            err = Some(e);
+                            cancel_all();
+                            break 'layers;
+                        }
+                    }
+
+                    let mut uploaded: [Option<Lbf16UploadedMatrix>; 7] =
+                        std::array::from_fn(|_| None);
+                    for slot in 0..LBF16_LAYER_MATS.len() {
+                        let idx = l * LBF16_LAYER_MATS.len() + slot;
+                        let ready = {
+                            let mut slots = done_slots.lock().unwrap();
+                            loop {
+                                if let Some(item) = slots[idx].take() {
+                                    break Some(item);
+                                }
+                                if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                                    break None;
+                                }
+                                slots = done_cv.wait(slots).unwrap();
+                            }
+                        };
+                        let Some((res, permit)) = ready else {
+                            err = Some("LBF16 worker pipeline cancelled".into());
+                            cancel_all();
+                            break 'layers;
+                        };
+                        let (name, validated, hit, raw) = match res {
+                            Ok(v) => v,
+                            Err(e) => {
+                                drop(permit);
+                                err = Some(e.into());
+                                cancel_all();
+                                break 'layers;
+                            }
+                        };
+                        if hit {
+                            cache_hits += 1;
+                        } else {
+                            cache_misses += 1;
+                        }
+                        raw_bf16 += raw;
+                        total_esc_pairs += validated.esc_pairs();
+                        actual_hbm += validated.hbm_bytes();
+                        let packed = validated.pack_into_pool(&name, pool);
+                        drop(permit);
+                        match packed {
+                            Ok(handle) => uploaded[slot] = Some(handle),
+                            Err(e) => {
+                                err = Some(e);
+                                cancel_all();
+                                break 'layers;
+                            }
+                        }
+                    }
+                    layer_handles.push(Lbf16LayerWeights {
+                        mlp_gate: uploaded[0].take().unwrap(),
+                        mlp_up: uploaded[1].take().unwrap(),
+                        mlp_down: uploaded[2].take().unwrap(),
+                        q_proj: uploaded[3].take().unwrap(),
+                        gate_proj: uploaded[4].take().unwrap(),
+                        o_proj: uploaded[5].take().unwrap(),
+                        kv_proj: uploaded[6].take().unwrap(),
+                    });
+                }
+                if let Some(e) = err {
+                    return Err(e);
+                }
+                Ok(())
+            });
+            upload_res?;
+            Ok((layer_handles, draft_lm_kb))
+        })
+    })?;
+
+    let saved_pct = if raw_bf16 > 0 {
+        (1.0 - (actual_hbm as f64 / raw_bf16 as f64)) * 100.0
+    } else {
+        0.0
+    };
+    let vm_hwm = process_vm_hwm_bytes()
+        .map(|b| format!(", VmHWM={:.2} GiB", b as f64 / (1u64 << 30) as f64))
+        .unwrap_or_default();
+    eprintln!(
+        "[mg-direct] LBF16-4E dense weights uploaded in {:.1} s (hits={cache_hits}, misses={cache_misses}, \
+         {:.2} GiB compressed vs {:.2} GiB raw BF16, -{:.2}%, esc_pairs={total_esc_pairs}, \
+         host_budget={:.2} GiB, host_peak={:.2} GiB{vm_hwm})",
+        t_start.elapsed().as_secs_f64(),
+        actual_hbm as f64 / (1u64 << 30) as f64,
+        raw_bf16 as f64 / (1u64 << 30) as f64,
+        saved_pct,
+        budget.budget_bytes() as f64 / (1u64 << 30) as f64,
+        budget.peak_used_bytes() as f64 / (1u64 << 30) as f64,
+    );
+    Ok((layers, draft_lm_kb))
+}
+
 /// Number of consecutive full 16K KV chunks fused into one pipelined decode DAG (`quad_chunks`).
 const DECODE_QUAD_CHUNKS: usize = 4;
 
@@ -319,9 +1195,9 @@ const DECODE_QUAD_CHUNKS: usize = 4;
 /// zero dead query padding, zero K/V re-staging up to `INPLACE_CHUNKS` = 327K tokens).
 pub(super) struct DecodePlan {
     pub(super) embed: PreparedDag,
-    /// 13 fused groups (group 0 starts at L0; groups 1..13 start with
-    /// `full_post(4g - 1)`), followed by 3 SWA layers (`4g..4g+3`) and `full_pre(4g + 3)`.
-    pub(super) groups: Vec<PreparedDag>,
+    /// 13 groups (each 1 fused DAG for BF16/FP8, or per-half monotonic DAGs for LBF16;
+    /// group 0 starts at L0; groups 1..13 start with `full_post(4g - 1)`).
+    pub(super) groups: Vec<Vec<PreparedDag>>,
     /// The final full layer's post (`L51_post`), without or with final readout.
     pub(super) tail_no_readout: PreparedDag,
     pub(super) tail_readout: PreparedDag,
@@ -390,7 +1266,9 @@ impl DecodePlan {
             seq.push(&self.embed);
         }
         for g in 0..self.groups.len() {
-            seq.push(&self.groups[g]);
+            for d in &self.groups[g] {
+                seq.push(d);
+            }
             self.append_full_layer(g, end, edma_stage, seq);
         }
         seq.push(if readout {
@@ -404,8 +1282,10 @@ impl DecodePlan {
         let _ = session.release(self.embed);
         let _ = session.release(self.tail_no_readout);
         let _ = session.release(self.tail_readout);
-        for d in self.groups {
-            let _ = session.release(d);
+        for grp in self.groups {
+            for d in grp {
+                let _ = session.release(d);
+            }
         }
         for arr in self.chunk0 {
             for d in arr {
@@ -524,7 +1404,7 @@ fn profile_programs(session: &mut DagSession, at: &str, programs: &[(&str, &Prep
 }
 
 /// Common view of T=1 or T=16 scratch and kernel slots for shared decode DAG builders.
-struct DecodeView {
+pub(super) struct DecodeView {
     block: bool,
     t: u32,
     q_rows: u32,
@@ -558,6 +1438,51 @@ struct DecodeView {
     s_copy_q: Slot,
     f8_norm_in: Option<Slot>,
     f8_swiglu: Option<Slot>,
+}
+
+/// The rows of a step's programs. The matrix products and the kernels that take each row by itself run
+/// once over the rows of every lane; the attention over a lane's own caches runs for each lane.
+pub(super) struct StepViews<'a> {
+    all: (DecodeView, &'a ModelLayout),
+    /// By lane, its rows of `all`. A step of one lane has the same view there.
+    lanes: Vec<(DecodeView, &'a ModelLayout)>,
+    /// What the attention of the window layers of a program gives, of all rows, where several lanes write
+    /// it: a program may write a buffer again only as a whole.
+    outs: Option<[Span; PF_SWA_FUSED]>,
+}
+
+impl<'a> StepViews<'a> {
+    /// A step of one lane: of a drafted block's rows (`block`), or of one row.
+    fn one(block: bool, slots: Slots, layout: &'a ModelLayout) -> Self {
+        let view = || (DecodeView::new(block, slots, layout), layout);
+        Self { all: view(), lanes: vec![view()], outs: None }
+    }
+
+    /// Of a drafted block of each of `lanes`, whose rows lie one lane behind the other in the buffers of
+    /// `all`; `wide`: the kernels over so many rows.
+    // TODO(rusty-bends-overhaul): the rows of `all` are those of `lanes`, each once and in their order.
+    pub(super) fn joint([one, wide]: [Slots; 2], all: &'a ModelLayout, lanes: &'a [ModelLayout], outs: [Span; PF_SWA_FUSED]) -> Self {
+        let mut whole = DecodeView::new(true, wide, all);
+        whole.t = ROWS * lanes.len() as u32;
+        Self { all: (whole, all), lanes: lanes.iter().map(|l| (DecodeView::new(true, one, l), l)).collect(), outs: Some(outs) }
+    }
+
+    /// Where the attention's output goes at `window`'s place in a program: of all rows, and of each lane.
+    // TODO(rusty-bends-overhaul): the lanes' parts are disjoint and fill the whole.
+    fn attention_out(&self, window: Option<usize>) -> Result<(Span, Vec<Span>)> {
+        let of = |v: &DecodeView| f8_in(v.f8, |a| a.ao, v.ao_flat);
+        let Some(whole) = window.and_then(|idx| self.outs.map(|outs| outs[idx])) else {
+            return Ok((of(&self.all.0), self.lanes.iter().map(|(v, _)| of(v)).collect()));
+        };
+        let each = whole.bytes() / self.lanes.len() as u64;
+        let lanes = (0..self.lanes.len() as u64).map(|i| Ok(whole.subspan(i * each, each)?)).collect::<Result<_>>()?;
+        Ok((whole, lanes))
+    }
+
+    /// What the programs write more than once.
+    pub(super) fn reuse(&self) -> Vec<Span> {
+        self.all.0.reuse(self.all.1)
+    }
 }
 
 impl DecodeView {
@@ -659,6 +1584,9 @@ impl DecodeView {
         ];
         if let Some((_, a)) = self.f8 {
             r.extend([a.nrm_a, a.nrm_b, a.ao, a.act]);
+        }
+        if let Some(lb) = &layout.lbf16 {
+            r.extend(lb.sram_banks);
         }
         r.extend(pg.decode_scores);
         r.extend(pg.decode_probs);
@@ -766,35 +1694,34 @@ pub(super) fn append_part(nodes: &mut Vec<Node>, part: Vec<Node>) {
     }));
 }
 
+/// The embeddings of the rows of `all`, and each lane's position in every chunk of its caches.
 pub(super) fn build_block_embed_nodes(
     b: &DagBinder<'_>,
     bound: &Bound<'_>,
     rk: &RowPageKernels<'_>,
     slots: Slots,
     texts: &Texts,
-    layout: &ModelLayout,
+    all: &ModelLayout,
+    lanes: &[ModelLayout],
 ) -> Result<Vec<Node>> {
-    let sc = &layout.block;
-    let args = texts.programs[slots.embed_rows].args(&[layout.embed_tokens, sc.tok_ids, sc.res_a])?;
-    let cur_lines = layout.pages.group_cursors_view(layout.kv_chunks)?;
-    Ok(vec![
-        Node {
-            op: Operation::Tpc(bound.launch(b, slots.embed_rows, &args)?),
-            after: vec![],
-        },
-        Node {
-            op: row_pipe::cursors(b, rk, sc.cursor, cur_lines, layout.kv_chunks, KV_CHUNK)?,
-            after: vec![],
-        },
-    ])
+    let sc = &all.block;
+    let args = texts.programs[slots.embed_rows].args(&[all.embed_tokens, sc.tok_ids, sc.res_a])?;
+    let mut nodes = vec![Node { op: Operation::Tpc(bound.launch(b, slots.embed_rows, &args)?), after: vec![] }];
+    for l in lanes {
+        let lines = l.pages.group_cursors_view(l.kv_chunks)?;
+        nodes.push(Node { op: row_pipe::cursors(b, rk, l.block.cursor, lines, l.kv_chunks, KV_CHUNK)?, after: vec![] });
+    }
+    Ok(nodes)
 }
 
+/// The readout of the `rows` rows of a drafted step, with kernels over so many.
 pub(super) fn build_block_readout_nodes(
     b: &DagBinder<'_>,
     bound: &Bound<'_>,
     slots: Slots,
     texts: &Texts,
     layout: &ModelLayout,
+    rows: u32,
 ) -> Result<Vec<Node>> {
     let sc = &layout.block;
     let n_fn = Node {
@@ -807,7 +1734,7 @@ pub(super) fn build_block_readout_nodes(
     };
     let mut nodes = vec![n_fn];
     let spans = [sc.nrm_a, layout.lm_head, sc.logits_raw, sc.logits_out];
-    append_head_nodes(&mut nodes, bound.binder(b), &slots.head_cap[1], |n| Dense::bf16_nk(ROWS, HIDDEN, n), spans, [OUT_MULT, SOFTCAP])?;
+    append_head_nodes(&mut nodes, bound.binder(b), &slots.head_cap[1], |n| Dense::bf16_nk(rows, HIDDEN, n), spans, [OUT_MULT, SOFTCAP])?;
     let lists = texts.programs[slots.row_list[1]].args(&[sc.logits_out, sc.lists])?;
     nodes.push(Node { op: Operation::Tpc(bound.launch(b, slots.row_list[1], &lists)?), after: vec![] });
     Ok(nodes)
@@ -865,59 +1792,113 @@ fn append_decode_pre_nodes(
     nodes: &mut Vec<Node>,
     b: &DagBinder<'_>,
     bound: &Bound<'_>,
-    v: &DecodeView,
+    views: &StepViews<'_>,
     texts: &Texts,
-    layout: &ModelLayout,
     layer: usize,
     normed: bool,
+    lbf16: Option<(&Lbf16Ctx<'_>, &Lbf16SramPlan, [Span; 4])>,
 ) -> Result<()> {
+    let (v, layout) = (&views.all.0, views.all.1);
     let ls = &layout.layers[layer];
     let fp8 = v.f8.is_some();
     let (inp, _, _) = v.layer_io(layout, layer);
     let nrm_in = f8_in(v.f8, |a| a.nrm_a, v.nrm_a);
-    if !normed {
+    let norm_id = if !normed {
         let op_norm = scaled_op(b, bound, texts, v.s_rmsnorm, v.f8_norm_in, &[inp, ls.in_norm], ls.scale, &[nrm_in])?;
+        let id = nodes.len();
         nodes.push(Node { op: op_norm, after: vec![] });
-    }
-    for op in Dense::proj(fp8, v.t, HIDDEN, Q_DIM).products([nrm_in, ls.q_proj, v.q_buf])? {
-        nodes.push(Node { op, after: vec![] });
-    }
-    for op in Dense::proj(fp8, v.t, HIDDEN, 512).products([nrm_in, ls.kv_proj, v.kv_buf])? {
-        nodes.push(Node { op, after: vec![] });
-    }
-    for op in Dense::proj(fp8, v.t, HIDDEN, Q_DIM).products([nrm_in, ls.gate_proj, v.gate_buf])? {
-        nodes.push(Node { op, after: vec![] });
-    }
-    let full = is_full_layer(layer);
-    let prep_slot = if full { v.s_attn_prep_nope } else { v.s_attn_prep_rope };
-    let args = if full {
-        attn_prep_vp_nope_args(
-            texts.programs[prep_slot],
-            v.t,
-            &[HEAD_DIM, v.q_rows, N_KV_HEADS],
-            layout,
-            v.q_buf,
-            v.kv_buf,
-            v.cursor,
-            ls.scale,
-            v.q_grouped,
-            ls.k_cache,
-            ls.v_cache,
+        Some(id)
+    } else {
+        None
+    };
+    let prep_after = if let Some((ctx, banks, tile_outs)) = lbf16 {
+        let lw = &ctx.layers[layer];
+        let mut tracker = Lbf16BankTracker::new();
+        let after_nrm_buf;
+        let after_nrm: &[usize] = match norm_id {
+            Some(id) => {
+                after_nrm_buf = [id];
+                &after_nrm_buf
+            }
+            None => &[],
+        };
+        emit_lbf16_group(
+            nodes,
+            b,
+            ctx,
+            banks,
+            &mut tracker,
+            after_nrm,
+            &[
+                Lbf16Spec {
+                    m: v.t,
+                    a: v.nrm_a,
+                    matrix: &lw.q_proj,
+                    dst: v.q_buf,
+                    tile_out: Some(tile_outs[0]),
+                    after_a: after_nrm,
+                },
+                Lbf16Spec {
+                    m: v.t,
+                    a: v.nrm_a,
+                    matrix: &lw.kv_proj,
+                    dst: v.kv_buf,
+                    tile_out: None,
+                    after_a: after_nrm,
+                },
+                Lbf16Spec {
+                    m: v.t,
+                    a: v.nrm_a,
+                    matrix: &lw.gate_proj,
+                    dst: v.gate_buf,
+                    tile_out: Some(tile_outs[1]),
+                    after_a: after_nrm,
+                },
+            ],
         )?
     } else {
-        texts.programs[prep_slot].args(&attn_prep_vp_rope_views(
-            layout.values8,
-            [v.q_buf, v.kv_buf, v.cursor, layout.rope_cos, layout.rope_sin],
-            ls.scale,
-            v.table,
-            [v.q_grouped, ls.k_cache, ls.v_cache],
-        ))?
+        for op in Dense::proj(fp8, v.t, HIDDEN, Q_DIM).products([nrm_in, ls.q_proj, v.q_buf])? {
+            nodes.push(Node { op, after: vec![] });
+        }
+        for op in Dense::proj(fp8, v.t, HIDDEN, 512).products([nrm_in, ls.kv_proj, v.kv_buf])? {
+            nodes.push(Node { op, after: vec![] });
+        }
+        for op in Dense::proj(fp8, v.t, HIDDEN, Q_DIM).products([nrm_in, ls.gate_proj, v.gate_buf])? {
+            nodes.push(Node { op, after: vec![] });
+        }
+        Vec::new()
     };
-    nodes.push(Node { op: Operation::Tpc(bound.launch(b, prep_slot, &args)?), after: vec![] });
+    let full = is_full_layer(layer);
+    for (v, layout) in &views.lanes {
+        let ls = &layout.layers[layer];
+        let prep_slot = if full { v.s_attn_prep_nope } else { v.s_attn_prep_rope };
+        let args = if full {
+            attn_prep_vp_nope_args(
+                texts.programs[prep_slot],
+                v.t,
+                &[HEAD_DIM, v.q_rows, N_KV_HEADS],
+                layout,
+                v.q_buf,
+                v.kv_buf,
+                v.cursor,
+                ls.scale,
+                v.q_grouped,
+                ls.k_cache,
+                ls.v_cache,
+            )?
+        } else {
+            texts.programs[prep_slot].args(&attn_prep_vp_rope_views(
+                layout.values8,
+                [v.q_buf, v.kv_buf, v.cursor, layout.rope_cos, layout.rope_sin],
+                ls.scale,
+                v.table,
+                [v.q_grouped, ls.k_cache, ls.v_cache],
+            ))?
+        };
+        nodes.push(Node { op: Operation::Tpc(bound.launch(b, prep_slot, &args)?), after: prep_after.clone() });
 
-    // For Context Radar, copy the kept layer's dense [128, 16*T, 2] query planes before the next layer overwrites q_grouped.
-    if full {
-        if let Some(kq) = v.kept.and_then(|k| k.query(layer)) {
+        // For Context Radar, copy the kept layer's dense [128, 16*T, 2] query planes before the next layer overwrites q_grouped.
+        if let Some(kq) = v.kept.and_then(|k| k.query(layer)).filter(|_| full) {
             let active = u64::from(HEAD_DIM) * u64::from(v.q_rows) * 2;
             for head in 0..u64::from(N_KV_HEADS) {
                 let src = v.q_grouped.subspan(head * active, active)?;
@@ -937,38 +1918,40 @@ fn append_decode_swa_nodes(
     nodes: &mut Vec<Node>,
     b: &DagBinder<'_>,
     rk: &RowPageKernels<'_>,
-    v: &DecodeView,
-    layout: &ModelLayout,
+    views: &StepViews<'_>,
     layer: usize,
     idx_in_group: usize,
 ) -> Result<()> {
-    let ls = &layout.layers[layer];
-    let pg = &layout.pages;
+    let (v, pg) = (&views.all.0, &views.all.1.pages);
     let q_head_bytes = u64::from(v.q_rows) * u64::from(HEAD_DIM) * 2;
     let mut pipe = RowPipeline::new(rk, v.q_rows, HEAD_DIM, pg.decode_scores, pg.decode_probs)?;
-    for head in 0..N_KV_HEADS as usize {
-        pipe.unit(b, nodes, &RowUnit {
-            queries: v.q_grouped.subspan(head as u64 * q_head_bytes, q_head_bytes)?,
-            keys: ls.k_swa_head(head)?,
-            key_rows: SWA_RING,
-            values_pair: ls.v_cache,
-            partial: pg.decode_swa_part_unit(idx_in_group, v.q_rows, head)?,
-            stats: pg.decode_swa_stats_unit(idx_in_group, v.q_rows, head)?,
-            mask: RowMask::Ring {
-                cursor: v.cursor,
-                block_t: v.t,
-                t0: 0,
-                window: SLIDING_WINDOW,
-                ring: SWA_RING,
-            },
-            block: v.table,
-        }, None, None)?;
+    for (v, layout) in &views.lanes {
+        let (ls, pg) = (&layout.layers[layer], &layout.pages);
+        for head in 0..N_KV_HEADS as usize {
+            pipe.unit(b, nodes, &RowUnit {
+                queries: v.q_grouped.subspan(head as u64 * q_head_bytes, q_head_bytes)?,
+                keys: ls.k_swa_head(head)?,
+                key_rows: SWA_RING,
+                values_pair: ls.v_cache,
+                partial: pg.decode_swa_part_unit(idx_in_group, v.q_rows, head)?,
+                stats: pg.decode_swa_stats_unit(idx_in_group, v.q_rows, head)?,
+                mask: RowMask::Ring {
+                    cursor: v.cursor,
+                    block_t: v.t,
+                    t0: 0,
+                    window: SLIDING_WINDOW,
+                    ring: SWA_RING,
+                },
+                block: v.table,
+            }, None, None)?;
+        }
     }
     pipe.finish(nodes);
     Ok(())
 }
 
-/// Append the end of the attention over `sums` (of values and of weights, as `row_pipe` leaves them), o_proj, post-attn norm,
+/// Append the end of the attention over its sums (of values and of weights, as `row_pipe` leaves them; `window`: the place of a
+/// window layer's among those of its program), o_proj, post-attn norm,
 /// MLP, post-ff norm, optional activation steering, and optional DFlash2 residual tap copy. `next`: the layer whose projections
 /// follow in the same program; its input norm comes with this layer's last one, unless steering changes the rows between.
 #[allow(clippy::too_many_arguments)]
@@ -976,47 +1959,134 @@ fn append_decode_post_nodes(
     nodes: &mut Vec<Node>,
     b: &DagBinder<'_>,
     bound: &Bound<'_>,
-    v: &DecodeView,
+    views: &StepViews<'_>,
     texts: &Texts,
-    layout: &ModelLayout,
     steer: Option<(&SteerKernel, usize, &SteerSpans)>,
     layer: usize,
-    sums: [Span; 2],
+    window: Option<usize>,
     next: Option<usize>,
+    lbf16: Option<(&Lbf16Ctx<'_>, &Lbf16SramPlan, [Span; 4])>,
 ) -> Result<()> {
+    let (v, layout) = (&views.all.0, views.all.1);
     let ls = &layout.layers[layer];
     let fp8 = v.f8.is_some();
     let (inp, mid, out) = v.layer_io(layout, layer);
-    let ao_dst = f8_in(v.f8, |a| a.ao, v.ao_flat);
-    let ends = EndKernels { b, bound, texts, bf16: v.ends, fp8: v.f8.map(|f| f.0.ends), rows: v.rows };
-    nodes.push(Node { op: ends.attn_out(layer, sums, v.gate_buf, ls.scale, ao_dst)?, after: vec![] });
-    for op in Dense::proj(fp8, v.t, Q_DIM, HIDDEN).products([ao_dst, ls.o_proj, v.o_buf])? {
-        nodes.push(Node { op, after: vec![] });
+    let (ao_dst, ao_lanes) = views.attention_out(window)?;
+    let ends_of = |v: &DecodeView| EndKernels { b, bound, texts, bf16: v.ends, fp8: v.f8.map(|f| f.0.ends), rows: v.rows };
+    let gate_start = nodes.len();
+    for ((v, layout), out) in views.lanes.iter().zip(ao_lanes) {
+        let pg = &layout.pages;
+        let sums = window.map_or_else(|| pg.decode_sums(v.q_rows), |idx| pg.decode_swa_sums(idx, v.q_rows))?;
+        nodes.push(Node { op: ends_of(v).attn_out(layer, sums, v.gate_buf, ls.scale, out)?, after: vec![] });
     }
-    let nrm_mlp = f8_in(v.f8, |a| a.nrm_b, v.nrm_b);
-    let op = ends.resnorm(false, [v.o_buf, ls.post_attn_norm, inp, ls.pre_ff_norm], ls.scale, [mid, nrm_mlp])?;
-    nodes.push(Node { op, after: vec![] });
-    for op in Dense::proj(fp8, v.t, HIDDEN, INTER).products([nrm_mlp, ls.mlp_gate, v.mlp_gate])? {
-        nodes.push(Node { op, after: vec![] });
-    }
-    for op in Dense::proj(fp8, v.t, HIDDEN, INTER).products([nrm_mlp, ls.mlp_up, v.mlp_up])? {
-        nodes.push(Node { op, after: vec![] });
-    }
-    let act_dst = f8_in(v.f8, |a| a.act, v.mlp_act);
-    let op_swi = scaled_op(b, bound, texts, v.s_swiglu, v.f8_swiglu, &[v.mlp_gate, v.mlp_up], ls.scale, &[act_dst])?;
-    nodes.push(Node { op: op_swi, after: vec![] });
-    for op in Dense::proj(fp8, v.t, INTER, HIDDEN).products([act_dst, ls.mlp_down, v.mlp_down])? {
-        nodes.push(Node { op, after: vec![] });
-    }
-    let op = if let Some(n) = next.filter(|_| ends_with_next_norm(steer, layer)) {
-        let above = &layout.layers[n];
-        let input = f8_in(v.f8, |a| a.nrm_a, v.nrm_a);
-        ends.resnorm(true, [v.mlp_down, ls.post_ff_norm, mid, above.in_norm], above.scale, [out, input])?
+    let ends = ends_of(v);
+    if let Some((ctx, banks, tile_outs)) = lbf16 {
+        let lw = &ctx.layers[layer];
+        let mut tracker = Lbf16BankTracker::new();
+        let after_gate: Vec<usize> = (gate_start..nodes.len()).collect();
+        let o_barrier = emit_lbf16_group(
+            nodes,
+            b,
+            ctx,
+            banks,
+            &mut tracker,
+            &after_gate,
+            &[Lbf16Spec {
+                m: v.t,
+                a: ao_dst,
+                matrix: &lw.o_proj,
+                dst: v.o_buf,
+                tile_out: Some(tile_outs[0]),
+                after_a: &after_gate,
+            }],
+        )?;
+        let nrm2_id = nodes.len();
+        let op_res1 = ends.resnorm(false, [v.o_buf, ls.post_attn_norm, inp, ls.pre_ff_norm], ls.scale, [mid, v.nrm_b])?;
+        nodes.push(Node { op: op_res1, after: o_barrier });
+        let after_nrm2 = [nrm2_id];
+        let gu_barrier = emit_lbf16_group(
+            nodes,
+            b,
+            ctx,
+            banks,
+            &mut tracker,
+            &after_nrm2,
+            &[
+                Lbf16Spec {
+                    m: v.t,
+                    a: v.nrm_b,
+                    matrix: &lw.mlp_gate,
+                    dst: v.mlp_gate,
+                    tile_out: Some(tile_outs[1]),
+                    after_a: &after_nrm2,
+                },
+                Lbf16Spec {
+                    m: v.t,
+                    a: v.nrm_b,
+                    matrix: &lw.mlp_up,
+                    dst: v.mlp_up,
+                    tile_out: Some(tile_outs[2]),
+                    after_a: &after_nrm2,
+                },
+            ],
+        )?;
+        let op_swi = scaled_op(b, bound, texts, v.s_swiglu, None, &[v.mlp_gate, v.mlp_up], ls.scale, &[v.mlp_act])?;
+        let swi_id = nodes.len();
+        nodes.push(Node { op: op_swi, after: gu_barrier });
+        let after_swi = [swi_id];
+        let down_barrier = emit_lbf16_group(
+            nodes,
+            b,
+            ctx,
+            banks,
+            &mut tracker,
+            &after_swi,
+            &[Lbf16Spec {
+                m: v.t,
+                a: v.mlp_act,
+                matrix: &lw.mlp_down,
+                dst: v.mlp_down,
+                tile_out: Some(tile_outs[3]),
+                after_a: &after_swi,
+            }],
+        )?;
+        let op_end = if let Some(n) = next.filter(|_| ends_with_next_norm(steer, layer)) {
+            let above = &layout.layers[n];
+            ends.resnorm(true, [v.mlp_down, ls.post_ff_norm, mid, above.in_norm], above.scale, [out, v.nrm_a])?
+        } else {
+            let args = texts.programs[v.s_post_norm_add].args(&[v.mlp_down, ls.post_ff_norm, mid, out])?;
+            Operation::Tpc(bound.launch(b, v.s_post_norm_add, &args)?)
+        };
+        nodes.push(Node { op: op_end, after: down_barrier });
     } else {
-        let args = texts.programs[v.s_post_norm_add].args(&[v.mlp_down, ls.post_ff_norm, mid, out])?;
-        Operation::Tpc(bound.launch(b, v.s_post_norm_add, &args)?)
-    };
-    nodes.push(Node { op, after: vec![] });
+        for op in Dense::proj(fp8, v.t, Q_DIM, HIDDEN).products([ao_dst, ls.o_proj, v.o_buf])? {
+            nodes.push(Node { op, after: vec![] });
+        }
+        let nrm_mlp = f8_in(v.f8, |a| a.nrm_b, v.nrm_b);
+        let op = ends.resnorm(false, [v.o_buf, ls.post_attn_norm, inp, ls.pre_ff_norm], ls.scale, [mid, nrm_mlp])?;
+        nodes.push(Node { op, after: vec![] });
+        for op in Dense::proj(fp8, v.t, HIDDEN, INTER).products([nrm_mlp, ls.mlp_gate, v.mlp_gate])? {
+            nodes.push(Node { op, after: vec![] });
+        }
+        for op in Dense::proj(fp8, v.t, HIDDEN, INTER).products([nrm_mlp, ls.mlp_up, v.mlp_up])? {
+            nodes.push(Node { op, after: vec![] });
+        }
+        let act_dst = f8_in(v.f8, |a| a.act, v.mlp_act);
+        let op_swi = scaled_op(b, bound, texts, v.s_swiglu, v.f8_swiglu, &[v.mlp_gate, v.mlp_up], ls.scale, &[act_dst])?;
+        nodes.push(Node { op: op_swi, after: vec![] });
+        for op in Dense::proj(fp8, v.t, INTER, HIDDEN).products([act_dst, ls.mlp_down, v.mlp_down])? {
+            nodes.push(Node { op, after: vec![] });
+        }
+        let op = if let Some(n) = next.filter(|_| ends_with_next_norm(steer, layer)) {
+            let above = &layout.layers[n];
+            let input = f8_in(v.f8, |a| a.nrm_a, v.nrm_a);
+            ends.resnorm(true, [v.mlp_down, ls.post_ff_norm, mid, above.in_norm], above.scale, [out, input])?
+        } else {
+            let args = texts.programs[v.s_post_norm_add].args(&[v.mlp_down, ls.post_ff_norm, mid, out])?;
+            Operation::Tpc(bound.launch(b, v.s_post_norm_add, &args)?)
+        };
+        nodes.push(Node { op, after: vec![] });
+    }
     let final_out = match steer {
         Some((sk, sl, st)) if sl == layer => {
             let steer_out = if v.block {
@@ -1025,7 +2095,7 @@ fn append_decode_post_nodes(
                 layout.scratch.steer.ok_or("missing t1 steer span")?.2
             };
             nodes.push(Node {
-                op: sk.launch(b, [out, st.r, st.doses, steer_out], HIDDEN, v.t, 1)?,
+                op: sk.launch(b, [out, st.r, st.doses, steer_out], HIDDEN, v.t / views.lanes.len() as u32, views.lanes.len() as u32)?,
                 after: vec![],
             });
             steer_out
@@ -1049,78 +2119,76 @@ fn append_decode_post_nodes(
 fn decode_chunk_nodes(
     b: &DagBinder<'_>,
     rk: &RowPageKernels<'_>,
-    v: &DecodeView,
-    layout: &ModelLayout,
+    views: &StepViews<'_>,
     src: Option<(usize, usize)>,
     pages: usize,
     first: bool,
 ) -> Result<Vec<Node>> {
-    let pg = &layout.pages;
+    let (v, pg) = (&views.all.0, &views.all.1.pages);
     let q_head_bytes = u64::from(v.q_rows) * u64::from(HEAD_DIM) * 2;
     let mut pipe = RowPipeline::new(rk, v.q_rows, HEAD_DIM, pg.decode_scores, pg.decode_probs)?;
-    let mut nodes = Vec::with_capacity(pages * N_KV_HEADS as usize * 3 + 1);
-    let cur_span = match src {
-        Some((_, c)) => pg.group_cursor(c)?,
-        None => pg.stage_cursor_scalar()?,
-    };
+    let mut nodes = Vec::with_capacity(views.lanes.len() * (pages * N_KV_HEADS as usize * 3 + 1));
     for page in 0..pages {
-        let v_page = match src {
-            Some((l, c)) => layout.layers[l].v_page(c, page)?,
-            None => pg.stage_v_page(page)?,
-        };
-        for head in 0..N_KV_HEADS as usize {
-            let k_page = match src {
-                Some((l, c)) => layout.layers[l].k_page(c, head, page)?,
-                None => pg.stage_k_page(head, page)?,
+        for (v, layout) in &views.lanes {
+            let pg = &layout.pages;
+            let (cursor, values_pair) = match src {
+                Some((l, c)) => (pg.group_cursor(c)?, layout.layers[l].v_page(c, page)?),
+                None => (pg.stage_cursor_scalar()?, pg.stage_v_page(page)?),
             };
-            pipe.unit(b, &mut nodes, &RowUnit {
-                queries: v.q_grouped.subspan(head as u64 * q_head_bytes, q_head_bytes)?,
-                keys: k_page,
-                key_rows: PF_PAGE,
-                values_pair: v_page,
-                partial: pg.decode_part_unit(0, v.q_rows, page, head)?,
-                stats: pg.decode_stats_unit(0, v.q_rows, page, head)?,
-                mask: RowMask::Causal {
-                    cursor: cur_span,
-                    block_t: v.t,
-                    coff: 0,
-                    pbase: page as u32 * PF_PAGE,
-                },
-                block: v.table,
-            }, None, None)?;
+            for head in 0..N_KV_HEADS as usize {
+                pipe.unit(b, &mut nodes, &RowUnit {
+                    queries: v.q_grouped.subspan(head as u64 * q_head_bytes, q_head_bytes)?,
+                    keys: match src {
+                        Some((l, c)) => layout.layers[l].k_page(c, head, page)?,
+                        None => pg.stage_k_page(head, page)?,
+                    },
+                    key_rows: PF_PAGE,
+                    values_pair,
+                    partial: pg.decode_part_unit(0, v.q_rows, page, head)?,
+                    stats: pg.decode_stats_unit(0, v.q_rows, page, head)?,
+                    mask: RowMask::Causal {
+                        cursor,
+                        block_t: v.t,
+                        coff: 0,
+                        pbase: page as u32 * PF_PAGE,
+                    },
+                    block: v.table,
+                }, None, None)?;
+            }
         }
     }
     pipe.finish(&mut nodes);
-    nodes.push(Node {
-        op: row_pipe::combine_vp_acc(
-            b,
-            rk,
-            v.q_rows,
-            N_KV_HEADS,
-            pages as u32,
-            first,
-            pg.decode_part_view(0, v.q_rows, pages)?,
-            pg.decode_stats_view(0, v.q_rows, pages)?,
-            pg.decode_ao_acc_view(v.q_rows)?,
-            pg.decode_stats_acc_view(v.q_rows)?,
-        )?,
-        after: vec![],
-    });
+    for (v, layout) in &views.lanes {
+        let pg = &layout.pages;
+        nodes.push(Node {
+            op: row_pipe::combine_vp_acc(
+                b,
+                rk,
+                v.q_rows,
+                N_KV_HEADS,
+                pages as u32,
+                first,
+                pg.decode_part_view(0, v.q_rows, pages)?,
+                pg.decode_stats_view(0, v.q_rows, pages)?,
+                pg.decode_ao_acc_view(v.q_rows)?,
+                pg.decode_stats_acc_view(v.q_rows)?,
+            )?,
+            after: vec![],
+        });
+    }
     Ok(nodes)
 }
 
 /// One decode chunk program of [`decode_chunk_nodes`].
-#[allow(clippy::too_many_arguments)]
-fn prepare_decode_chunk_dag(
+pub(super) fn prepare_decode_chunk_dag(
     session: &mut DagSession,
     rk: &RowPageKernels<'_>,
-    v: &DecodeView,
-    layout: &ModelLayout,
+    views: &StepViews<'_>,
     src: Option<(usize, usize)>,
     pages: usize,
     first: bool,
 ) -> Result<PreparedDag> {
-    let pg = &layout.pages;
+    let (v, pg) = (&views.all.0, &views.all.1.pages);
     let reuse = vec![
         pg.decode_scores[0],
         pg.decode_scores[1],
@@ -1132,7 +2200,7 @@ fn prepare_decode_chunk_dag(
         None => format!("decode_staged(t={},pages={},first={})", v.t, pages, first),
     };
     Ok(session.prepare_tiled_windows_reusing(&reuse, |b| {
-        let nodes = decode_chunk_nodes(b, rk, v, layout, src, pages, first)?;
+        let nodes = decode_chunk_nodes(b, rk, views, src, pages, first)?;
         Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what)?, direct_trace::skip()?))
     }).map_err(|e| format!("{what} prep: {e}"))?)
 }
@@ -1150,8 +2218,8 @@ fn time_decode_ops(
     block: bool,
     sram: Span,
 ) -> Result<()> {
-    let v = DecodeView::new(block, slots, layout);
-    let pg = &layout.pages;
+    let views = StepViews::one(block, slots, layout);
+    let v = &views.all.0;
     let buffers = [g2cf_exec::arena::Arena::hbm(layout.base, layout.total_bytes)?.backing(), sram];
     for (what, layer) in [("window layer", Some(0)), ("full layer", Some(PF_SWA_FUSED)), ("readout", None)] {
         let mut seen = Vec::new();
@@ -1159,18 +2227,17 @@ fn time_decode_ops(
             seen = match layer {
                 Some(l) => {
                     let mut nodes = Vec::with_capacity(48);
-                    append_decode_pre_nodes(&mut nodes, b, bound, &v, texts, layout, l, false)?;
-                    let sums = if is_full_layer(l) {
-                        nodes.extend(decode_chunk_nodes(b, rk, &v, layout, Some((l, 0)), 1, true)?);
-                        pg.decode_sums(v.q_rows)?
+                    append_decode_pre_nodes(&mut nodes, b, bound, &views, texts, l, false, None)?;
+                    let window = (!is_full_layer(l)).then_some(0);
+                    if window.is_some() {
+                        append_decode_swa_nodes(&mut nodes, b, rk, &views, l, 0)?;
                     } else {
-                        append_decode_swa_nodes(&mut nodes, b, rk, &v, layout, l, 0)?;
-                        pg.decode_swa_sums(0, v.q_rows)?
-                    };
-                    append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, None, l, sums, Some(l + 1))?;
+                        nodes.extend(decode_chunk_nodes(b, rk, &views, Some((l, 0)), 1, true)?);
+                    }
+                    append_decode_post_nodes(&mut nodes, b, bound, &views, texts, None, l, window, Some(l + 1), None)?;
                     nodes
                 }
-                None if block => build_block_readout_nodes(b, bound, slots, texts, layout)?,
+                None if block => build_block_readout_nodes(b, bound, slots, texts, layout, ROWS)?,
                 None => build_readout_nodes(b, bound, slots, texts, layout)?,
             };
             Ok(seen[..1].to_vec())
@@ -1306,8 +2373,80 @@ fn prepare_decode_quad_dag(
     }).map_err(|e| format!("{what} prep: {e}"))?)
 }
 
+/// Group `g` of four layers: the end of the full-attention layer below it, its window layers, and its full-attention layer up to the
+/// queries.
 #[allow(clippy::too_many_arguments)]
-fn prepare_decode_plan(
+pub(super) fn prepare_decode_group(
+    session: &mut DagSession,
+    bound: &Bound<'_>,
+    rk: &RowPageKernels<'_>,
+    views: &StepViews<'_>,
+    texts: &Texts,
+    steer: Option<(&SteerKernel, usize, &SteerSpans)>,
+    reuse: &[Span],
+    g: usize,
+) -> Result<PreparedDag> {
+    let base_l = 4 * g;
+    let full_l = base_l + PF_SWA_FUSED;
+    let skip = direct_trace::skip()?;
+    let what = format!("decode_group(t={},g={})", views.all.0.t, g);
+    Ok(session.prepare_tiled_windows_reusing(reuse, |b| {
+        let mut nodes = Vec::with_capacity(192);
+        let mut marks = Vec::new();
+        let mut prev_tail: Option<usize> = None;
+        if g > 0 {
+            let prev_full = base_l - 1;
+            marks.push((0, format!("layer {prev_full} full post")));
+            append_decode_post_nodes(&mut nodes, b, bound, views, texts, steer, prev_full, None, Some(base_l), None)?;
+            prev_tail = Some(nodes.len() - 1);
+        }
+        for (idx, l) in (base_l..full_l).enumerate() {
+            let start = nodes.len();
+            marks.push((start, format!("layer {l} swa pre")));
+            append_decode_pre_nodes(&mut nodes, b, bound, views, texts, l, l > 0 && ends_with_next_norm(steer, l - 1), None)?;
+            if let Some(t) = prev_tail {
+                nodes[start].after.push(t);
+            }
+            marks.push((nodes.len(), format!("layer {l} swa attn")));
+            append_decode_swa_nodes(&mut nodes, b, rk, views, l, idx)?;
+            marks.push((nodes.len(), format!("layer {l} swa post")));
+            append_decode_post_nodes(&mut nodes, b, bound, views, texts, steer, l, Some(idx), Some(l + 1), None)?;
+            prev_tail = Some(nodes.len() - 1);
+        }
+        let start = nodes.len();
+        marks.push((start, format!("layer {full_l} full pre")));
+        append_decode_pre_nodes(&mut nodes, b, bound, views, texts, full_l, ends_with_next_norm(steer, full_l - 1), None)?;
+        if let Some(t) = prev_tail {
+            nodes[start].after.push(t);
+        }
+        Ok(direct_trace::thin(direct_trace::edges(b, nodes, reuse, &marks, &what)?, skip))
+    }).map_err(|e| format!("{what} prep: {e}"))?)
+}
+
+/// The end of the last layer of a drafted step, and the readout of its rows with the kernels `wide`.
+pub(super) fn prepare_decode_end(
+    session: &mut DagSession,
+    bound: &Bound<'_>,
+    wide: Slots,
+    views: &StepViews<'_>,
+    texts: &Texts,
+    steer: Option<(&SteerKernel, usize, &SteerSpans)>,
+    reuse: &[Span],
+) -> Result<PreparedDag> {
+    let (v, layout) = (&views.all.0, views.all.1);
+    let what = format!("decode_tail_readout(t={})", v.t);
+    Ok(session.prepare_tiled_windows_reusing(reuse, |b| {
+        let mut nodes = Vec::with_capacity(32);
+        append_decode_post_nodes(&mut nodes, b, bound, views, texts, steer, N_LAYERS - 1, None, None, None)?;
+        let first = nodes.len();
+        append_part(&mut nodes, build_block_readout_nodes(b, bound, wide, texts, layout, v.t)?);
+        nodes[first].after.push(first - 1);
+        Ok(direct_trace::thin(direct_trace::edges(b, nodes, reuse, &[], &what)?, direct_trace::skip()?))
+    }).map_err(|e| format!("{what} prep: {e}"))?)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_decode_plan(
     session: &mut DagSession,
     bound: &Bound<'_>,
     rk: &RowPageKernels<'_>,
@@ -1317,16 +2456,37 @@ fn prepare_decode_plan(
     steer: Option<(&SteerKernel, usize, &SteerSpans)>,
     block: bool,
 ) -> Result<DecodePlan> {
-    let v = DecodeView::new(block, slots, layout);
+    prepare_decode_plan_with(session, bound, rk, slots, texts, layout, steer, block, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_decode_plan_with(
+    session: &mut DagSession,
+    bound: &Bound<'_>,
+    rk: &RowPageKernels<'_>,
+    slots: Slots,
+    texts: &Texts,
+    layout: &ModelLayout,
+    steer: Option<(&SteerKernel, usize, &SteerSpans)>,
+    block: bool,
+    lbf16: Option<&Lbf16Ctx<'_>>,
+) -> Result<DecodePlan> {
+    let views = StepViews::one(block, slots, layout);
+    let v = &views.all.0;
     let skip = direct_trace::skip()?;
-    let reuse = v.reuse(layout);
-    let pg = &layout.pages;
+    let reuse = views.reuse();
     let n_groups = N_LAYERS / 4;
     let inplace = (layout.kv_chunks as usize).min(INPLACE_CHUNKS);
+    let lbf16_plan = match (lbf16, layout.lbf16) {
+        (Some(ctx), Some(lb)) => Some((ctx, Lbf16SramPlan::from_banks(lb.sram_banks)?, lb.block_tile_out)),
+        (None, None) => None,
+        _ => return Err("LBF16 decode plan requires matching LBF16 layout and weights".into()),
+    };
+    let lbf16_arg = lbf16_plan.as_ref().map(|(ctx, banks, outs)| (*ctx, banks, *outs));
 
     let embed = session.prepare(|b| {
         if block {
-            build_block_embed_nodes(b, bound, rk, slots, texts, layout)
+            build_block_embed_nodes(b, bound, rk, slots, texts, layout, std::slice::from_ref(layout))
         } else {
             build_embed_nodes(b, bound, rk, slots, texts, layout)
         }
@@ -1335,64 +2495,71 @@ fn prepare_decode_plan(
     let mut groups = Vec::with_capacity(n_groups);
     for g in 0..n_groups {
         check_stop()?;
-        let base_l = 4 * g;
-        let full_l = base_l + PF_SWA_FUSED;
-        let what = format!("decode_group(t={},g={})", v.t, g);
-        groups.push(session.prepare_tiled_windows_reusing(&reuse, |b| {
-            let mut nodes = Vec::with_capacity(192);
-            let mut marks = Vec::new();
-            let mut prev_tail: Option<usize> = None;
+        if let Some(lb) = lbf16_arg {
+            let base_l = 4 * g;
+            let full_l = base_l + PF_SWA_FUSED;
+            let mut grp_dags = Vec::with_capacity(8);
             if g > 0 {
                 let prev_full = base_l - 1;
-                marks.push((0, format!("layer {prev_full} full post")));
-                append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, steer, prev_full, pg.decode_sums(v.q_rows)?, Some(base_l))?;
-                prev_tail = Some(nodes.len() - 1);
+                let what = format!("decode_lbf16_full_post(t={},l={})", v.t, prev_full);
+                grp_dags.push(session.prepare_tiled_windows_reusing(&reuse, |b| {
+                    let mut nodes = Vec::with_capacity(112);
+                    append_decode_post_nodes(&mut nodes, b, bound, &views, texts, steer, prev_full, None, Some(base_l), Some(lb))?;
+                    Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what)?, skip))
+                }).map_err(|e| format!("{what} prep: {e}"))?);
             }
-            for (idx, l) in (base_l..full_l).enumerate() {
-                let start = nodes.len();
-                marks.push((start, format!("layer {l} swa pre")));
-                append_decode_pre_nodes(&mut nodes, b, bound, &v, texts, layout, l, l > 0 && ends_with_next_norm(steer, l - 1))?;
-                if let Some(t) = prev_tail {
-                    nodes[start].after.push(t);
-                }
-                marks.push((nodes.len(), format!("layer {l} swa attn")));
-                append_decode_swa_nodes(&mut nodes, b, rk, &v, layout, l, idx)?;
-                marks.push((nodes.len(), format!("layer {l} swa post")));
-                append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, steer, l, pg.decode_swa_sums(idx, v.q_rows)?, Some(l + 1))?;
-                prev_tail = Some(nodes.len() - 1);
+            for l in base_l..full_l {
+                let what_pre = format!("decode_lbf16_swa_pre(t={},l={})", v.t, l);
+                grp_dags.push(session.prepare_tiled_windows_reusing(&reuse, |b| {
+                    let mut nodes = Vec::with_capacity(48);
+                    append_decode_pre_nodes(&mut nodes, b, bound, &views, texts, l, l > 0 && ends_with_next_norm(steer, l - 1), Some(lb))?;
+                    append_decode_swa_nodes(&mut nodes, b, rk, &views, l, 0)?;
+                    Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what_pre)?, skip))
+                }).map_err(|e| format!("{what_pre} prep: {e}"))?);
+                let what_post = format!("decode_lbf16_swa_post(t={},l={})", v.t, l);
+                grp_dags.push(session.prepare_tiled_windows_reusing(&reuse, |b| {
+                    let mut nodes = Vec::with_capacity(112);
+                    append_decode_post_nodes(&mut nodes, b, bound, &views, texts, steer, l, Some(0), Some(l + 1), Some(lb))?;
+                    Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what_post)?, skip))
+                }).map_err(|e| format!("{what_post} prep: {e}"))?);
             }
-            let start = nodes.len();
-            marks.push((start, format!("layer {full_l} full pre")));
-            append_decode_pre_nodes(&mut nodes, b, bound, &v, texts, layout, full_l, ends_with_next_norm(steer, full_l - 1))?;
-            if let Some(t) = prev_tail {
-                nodes[start].after.push(t);
-            }
-            Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &marks, &what)?, skip))
-        }).map_err(|e| format!("{what} prep: {e}"))?);
+            let what_fp = format!("decode_lbf16_full_pre(t={},l={})", v.t, full_l);
+            grp_dags.push(session.prepare_tiled_windows_reusing(&reuse, |b| {
+                let mut nodes = Vec::with_capacity(32);
+                append_decode_pre_nodes(&mut nodes, b, bound, &views, texts, full_l, ends_with_next_norm(steer, full_l - 1), Some(lb))?;
+                Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what_fp)?, skip))
+            }).map_err(|e| format!("{what_fp} prep: {e}"))?);
+            groups.push(grp_dags);
+        } else {
+            groups.push(vec![prepare_decode_group(session, bound, rk, &views, texts, steer, &reuse, g)?]);
+        }
     }
 
     let last_l = N_LAYERS - 1;
     let tail_no_readout = session.prepare_tiled_windows_reusing(&reuse, |b| {
-        let mut nodes = Vec::with_capacity(24);
-        append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, steer, last_l, pg.decode_sums(v.q_rows)?, None)?;
+        let mut nodes = Vec::with_capacity(if lbf16_arg.is_some() { 112 } else { 24 });
+        append_decode_post_nodes(&mut nodes, b, bound, &views, texts, steer, last_l, None, None, lbf16_arg)?;
         let what = format!("decode_tail(t={})", v.t);
         Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what)?, skip))
     })?;
 
-    let tail_readout = session.prepare_tiled_windows_reusing(&reuse, |b| {
-        let mut nodes = Vec::with_capacity(32);
-        append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, steer, last_l, pg.decode_sums(v.q_rows)?, None)?;
-        let r_start = nodes.len();
-        let prev_tail = r_start - 1;
-        append_part(&mut nodes, if block {
-            build_block_readout_nodes(b, bound, slots, texts, layout)?
-        } else {
-            build_readout_nodes(b, bound, slots, texts, layout)?
-        });
-        nodes[r_start].after.push(prev_tail);
-        let what = format!("decode_tail_readout(t={})", v.t);
-        Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what)?, skip))
-    })?;
+    let tail_readout = if block && lbf16_arg.is_none() {
+        prepare_decode_end(session, bound, slots, &views, texts, steer, &reuse)?
+    } else {
+        session.prepare_tiled_windows_reusing(&reuse, |b| {
+            let mut nodes = Vec::with_capacity(if lbf16_arg.is_some() { 120 } else { 32 });
+            append_decode_post_nodes(&mut nodes, b, bound, &views, texts, steer, last_l, None, None, lbf16_arg)?;
+            let r_start = nodes.len();
+            append_part(&mut nodes, if block {
+                build_block_readout_nodes(b, bound, slots, texts, layout, v.t)?
+            } else {
+                build_readout_nodes(b, bound, slots, texts, layout)?
+            });
+            nodes[r_start].after.push(r_start - 1);
+            let what = format!("decode_tail_readout(t={})", v.t);
+            Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what)?, skip))
+        })?
+    };
 
     let mut chunk0 = Vec::with_capacity(n_groups);
     let n_quads = inplace / DECODE_QUAD_CHUNKS;
@@ -1403,20 +2570,20 @@ fn prepare_decode_plan(
         let full_l = 4 * g + PF_SWA_FUSED;
         let mut c0_vec = Vec::with_capacity(PF_PAGES);
         for pages in 1..=PF_PAGES {
-            c0_vec.push(prepare_decode_chunk_dag(session, rk, &v, layout, Some((full_l, 0)), pages, true)?);
+            c0_vec.push(prepare_decode_chunk_dag(session, rk, &views, Some((full_l, 0)), pages, true)?);
         }
         chunk0.push(c0_vec.try_into().map_err(|_| "chunk0 count mismatch")?);
 
         let mut layer_quads = Vec::with_capacity(n_quads);
         for q in 0..n_quads {
             let c0 = q * DECODE_QUAD_CHUNKS;
-            layer_quads.push(prepare_decode_quad_dag(session, rk, &v, layout, full_l, c0)?);
+            layer_quads.push(prepare_decode_quad_dag(session, rk, v, layout, full_l, c0)?);
         }
         quad_chunks.push(layer_quads);
 
         let mut layer_singles = Vec::with_capacity(inplace.saturating_sub(1));
         for c in 1..inplace {
-            layer_singles.push(prepare_decode_chunk_dag(session, rk, &v, layout, Some((full_l, c)), PF_PAGES, false)?);
+            layer_singles.push(prepare_decode_chunk_dag(session, rk, &views, Some((full_l, c)), PF_PAGES, false)?);
         }
         single_chunks.push(layer_singles);
     }
@@ -1424,7 +2591,7 @@ fn prepare_decode_plan(
     let staged_pages = if layout.kv_chunks as usize > INPLACE_CHUNKS {
         let mut sp = Vec::with_capacity(PF_PAGES);
         for pages in 1..=PF_PAGES {
-            sp.push(prepare_decode_chunk_dag(session, rk, &v, layout, None, pages, false)?);
+            sp.push(prepare_decode_chunk_dag(session, rk, &views, None, pages, false)?);
         }
         Some(sp.try_into().map_err(|_| "staged_pages count mismatch")?)
     } else {
@@ -1451,30 +2618,29 @@ fn prepare_calib_dags(
     texts: &Texts,
     layout: &ModelLayout,
 ) -> Result<CalibDags> {
-    let v = DecodeView::new(true, slots, layout);
-    let reuse = v.reuse(layout);
-    let pg = &layout.pages;
+    let views = StepViews::one(true, slots, layout);
+    let reuse = views.reuse();
     let mut layers = Vec::with_capacity(N_LAYERS);
     for l in 0..N_LAYERS {
         check_stop()?;
         if is_full_layer(l) {
             let pre = session.prepare_tiled_windows_reusing(&reuse, |b| {
                 let mut nodes = Vec::with_capacity(24);
-                append_decode_pre_nodes(&mut nodes, b, bound, &v, texts, layout, l, false)?;
+                append_decode_pre_nodes(&mut nodes, b, bound, &views, texts, l, false, None)?;
                 Ok(direct_trace::edges(b, nodes, &reuse, &[], &format!("calib_pre[{l}]"))?)
             })?;
             let post = session.prepare_tiled_windows_reusing(&reuse, |b| {
                 let mut nodes = Vec::with_capacity(24);
-                append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, None, l, pg.decode_sums(v.q_rows)?, None)?;
+                append_decode_post_nodes(&mut nodes, b, bound, &views, texts, None, l, None, None, None)?;
                 Ok(direct_trace::edges(b, nodes, &reuse, &[], &format!("calib_post[{l}]"))?)
             })?;
             layers.push(CalibLayer::Full { group: l / 4, pre, post });
         } else {
             let dag = session.prepare_tiled_windows_reusing(&reuse, |b| {
                 let mut nodes = Vec::with_capacity(48);
-                append_decode_pre_nodes(&mut nodes, b, bound, &v, texts, layout, l, false)?;
-                append_decode_swa_nodes(&mut nodes, b, rk, &v, layout, l, 0)?;
-                append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, None, l, pg.decode_swa_sums(0, v.q_rows)?, None)?;
+                append_decode_pre_nodes(&mut nodes, b, bound, &views, texts, l, false, None)?;
+                append_decode_swa_nodes(&mut nodes, b, rk, &views, l, 0)?;
+                append_decode_post_nodes(&mut nodes, b, bound, &views, texts, None, l, Some(0), None, None)?;
                 Ok(direct_trace::edges(b, nodes, &reuse, &[], &format!("calib_swa[{l}]"))?)
             })?;
             layers.push(CalibLayer::Swa(dag));
@@ -1599,8 +2765,8 @@ fn push_prods_est(
 /// Fused windowed-streaming DAGs for 512-row prefill on `direct_pages::row_pipe`.
 pub(super) struct PrefillDags {
     pub(super) embed_dag: PreparedDag,
-    /// 13 groups: each fuses 3 SWA layers (4g..4g+3) and the pre half of full layer 4g+3.
-    pub(super) pf_group_pre: Vec<PreparedDag>,
+    /// 13 groups (1 fused DAG per group for BF16/FP8, or per-half monotonic DAGs for LBF16).
+    pub(super) pf_group_pre: Vec<Vec<PreparedDag>>,
     /// Direct in-place chunk-0 page DAGs per full layer (`pf_chunk0[g][pages - 1]`, `first = true`).
     pub(super) pf_chunk0: Vec<[PreparedDag; PF_PAGES]>,
     /// Direct in-place full-chunk (4-page) DAGs per full layer (`pf_full_chunk[g][c - 1]`, `c in 1..inplace`).
@@ -1617,7 +2783,12 @@ pub(super) struct PrefillDags {
 impl PrefillDags {
     pub(super) fn release(self, session: &mut DagSession) {
         let _ = session.release(self.embed_dag);
-        for d in self.pf_group_pre.into_iter().chain(self.pf_post) {
+        for grp in self.pf_group_pre {
+            for d in grp {
+                let _ = session.release(d);
+            }
+        }
+        for d in self.pf_post {
             let _ = session.release(d);
         }
         for arr in self.pf_chunk0 {
@@ -1646,6 +2817,9 @@ fn pf_scratch_reuse(layout: &ModelLayout) -> Vec<Span> {
     ];
     if let Some(f) = &layout.fp8 {
         reuse.extend([f.prefill.nrm_a, f.prefill.nrm_b, f.prefill.act]);
+    }
+    if let Some(lb) = &layout.lbf16 {
+        reuse.extend(lb.pf_hbm_banks);
     }
     reuse.extend(pg.pf_swa_slots.all());
     reuse
@@ -2133,6 +3307,221 @@ fn prepare_pf_edma_stage_dags(session: &mut DagSession, layout: &ModelLayout) ->
 }
 
 #[allow(clippy::too_many_arguments)]
+fn append_pf_pre_nodes_lbf16(
+    nodes: &mut Vec<Node>,
+    b: &DagBinder<'_>,
+    bound: &Bound<'_>,
+    slots: Slots,
+    texts: &Texts,
+    layout: &ModelLayout,
+    layer: usize,
+    normed: bool,
+    ctx: &Lbf16Ctx<'_>,
+    banks: &Lbf16SramPlan,
+    tile_outs: [Span; 4],
+) -> Result<()> {
+    let ls = &layout.layers[layer];
+    let pf = &layout.prefill;
+    let lw = &ctx.layers[layer];
+    let (inp, _, _) = pf.layer_io(layer);
+    let after_nrm_buf;
+    let after_nrm: &[usize] = if !normed {
+        let op_nrm = scaled_op(b, bound, texts, slots.pf_rmsnorm, None, &[inp, ls.in_norm], ls.scale, &[pf.nrm_a])?;
+        let nrm_id = nodes.len();
+        nodes.push(Node { op: op_nrm, after: vec![] });
+        after_nrm_buf = [nrm_id];
+        &after_nrm_buf
+    } else {
+        &[]
+    };
+    let mut tracker = Lbf16BankTracker::new();
+    let barrier = emit_lbf16_group(
+        nodes,
+        b,
+        ctx,
+        banks,
+        &mut tracker,
+        after_nrm,
+        &[
+            Lbf16Spec {
+                m: PREFILL_ROWS,
+                a: pf.nrm_a,
+                matrix: &lw.q_proj,
+                dst: pf.q_buf,
+                tile_out: Some(tile_outs[0]),
+                after_a: after_nrm,
+            },
+            Lbf16Spec {
+                m: PREFILL_ROWS,
+                a: pf.nrm_a,
+                matrix: &lw.kv_proj,
+                dst: pf.kv_buf,
+                tile_out: None,
+                after_a: after_nrm,
+            },
+            Lbf16Spec {
+                m: PREFILL_ROWS,
+                a: pf.nrm_a,
+                matrix: &lw.gate_proj,
+                dst: pf.gate_buf,
+                tile_out: Some(tile_outs[1]),
+                after_a: after_nrm,
+            },
+        ],
+    )?;
+    let full = is_full_layer(layer);
+    let prep_slot = if full { slots.pf_attn_prep_vp_nope } else { slots.pf_attn_prep_vp_rope };
+    let args = if full {
+        attn_prep_vp_nope_args(
+            texts.programs[prep_slot],
+            PREFILL_ROWS,
+            &[HEAD_DIM, PF_M_ATTN, N_KV_HEADS, PF_SUBS as u32],
+            layout,
+            pf.q_buf,
+            pf.kv_buf,
+            pf.cursors[0],
+            ls.scale,
+            pf.q_grouped,
+            ls.k_cache,
+            ls.v_cache,
+        )?
+    } else {
+        texts.programs[prep_slot].args(&attn_prep_vp_rope_views(
+            layout.values8,
+            [pf.q_buf, pf.kv_buf, pf.cursors[0], layout.rope_cos, layout.rope_sin],
+            ls.scale,
+            None,
+            [pf.q_grouped, ls.k_cache, ls.v_cache],
+        ))?
+    };
+    nodes.push(Node {
+        op: Operation::Tpc(bound.launch(b, prep_slot, &args)?),
+        after: barrier,
+    });
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_pf_post_nodes_lbf16(
+    nodes: &mut Vec<Node>,
+    b: &DagBinder<'_>,
+    bound: &Bound<'_>,
+    slots: Slots,
+    texts: &Texts,
+    layout: &ModelLayout,
+    steer: Option<(&SteerKernel, usize, &SteerSpans)>,
+    layer: usize,
+    ao_in: Span,
+    after_ao: &[usize],
+    next: Option<usize>,
+    ctx: &Lbf16Ctx<'_>,
+    banks: &Lbf16SramPlan,
+    tile_outs: [Span; 4],
+) -> Result<()> {
+    let ls = &layout.layers[layer];
+    let pf = &layout.prefill;
+    let lw = &ctx.layers[layer];
+    let (inp, mid, out) = pf.layer_io(layer);
+    let ends = EndKernels { b, bound, texts, bf16: slots.ends, fp8: None, rows: Rows::Tile };
+    let mut tracker = Lbf16BankTracker::new();
+    let o_barrier = emit_lbf16_group(
+        nodes,
+        b,
+        ctx,
+        banks,
+        &mut tracker,
+        after_ao,
+        &[Lbf16Spec {
+            m: PREFILL_ROWS,
+            a: ao_in,
+            matrix: &lw.o_proj,
+            dst: pf.o_buf,
+            tile_out: Some(tile_outs[0]),
+            after_a: after_ao,
+        }],
+    )?;
+    let nrm2_id = nodes.len();
+    let op_res1 = ends.resnorm(false, [pf.o_buf, ls.post_attn_norm, inp, ls.pre_ff_norm], ls.scale, [mid, pf.nrm_b])?;
+    nodes.push(Node { op: op_res1, after: o_barrier });
+    let after_nrm2 = [nrm2_id];
+    let gu_barrier = emit_lbf16_group(
+        nodes,
+        b,
+        ctx,
+        banks,
+        &mut tracker,
+        &after_nrm2,
+        &[
+            Lbf16Spec {
+                m: PREFILL_ROWS,
+                a: pf.nrm_b,
+                matrix: &lw.mlp_gate,
+                dst: pf.mlp_gate,
+                tile_out: Some(tile_outs[1]),
+                after_a: &after_nrm2,
+            },
+            Lbf16Spec {
+                m: PREFILL_ROWS,
+                a: pf.nrm_b,
+                matrix: &lw.mlp_up,
+                dst: pf.mlp_up,
+                tile_out: Some(tile_outs[2]),
+                after_a: &after_nrm2,
+            },
+        ],
+    )?;
+    let op_swi = scaled_op(b, bound, texts, slots.pf_swiglu_whole, None, &[pf.mlp_gate, pf.mlp_up], ls.scale, &[pf.mlp_act])?;
+    let swi_id = nodes.len();
+    nodes.push(Node { op: op_swi, after: gu_barrier });
+    let after_swi = [swi_id];
+    let down_barrier = emit_lbf16_group(
+        nodes,
+        b,
+        ctx,
+        banks,
+        &mut tracker,
+        &after_swi,
+        &[Lbf16Spec {
+            m: PREFILL_ROWS,
+            a: pf.mlp_act,
+            matrix: &lw.mlp_down,
+            dst: pf.mlp_down,
+            tile_out: Some(tile_outs[3]),
+            after_a: &after_swi,
+        }],
+    )?;
+    let op_end = if let Some(n) = next.filter(|_| ends_with_next_norm(steer, layer)) {
+        let above = &layout.layers[n];
+        ends.resnorm(true, [pf.mlp_down, ls.post_ff_norm, mid, above.in_norm], above.scale, [out, pf.nrm_a])?
+    } else {
+        let a4 = texts.programs[slots.pf_post_norm_add].args(&[pf.mlp_down, ls.post_ff_norm, mid, out])?;
+        Operation::Tpc(bound.launch(b, slots.pf_post_norm_add, &a4)?)
+    };
+    nodes.push(Node { op: op_end, after: down_barrier });
+    let final_out = match steer {
+        Some((sk, sl, st)) if sl == layer => {
+            let steer_out = pf.steer.ok_or("missing prefill steer span")?.1;
+            nodes.push(Node {
+                op: sk.launch(b, [out, st.r, st.doses, steer_out], HIDDEN, PREFILL_ROWS, 1)?,
+                after: vec![],
+            });
+            steer_out
+        }
+        _ => out,
+    };
+    if let Some(tap_idx) = TAP_LAYERS.iter().position(|&l| l == layer) {
+        let slice_bytes = u64::from(HIDDEN) * u64::from(PREFILL_ROWS) * 2;
+        let dst = pf.taps_cat.subspan(tap_idx as u64 * slice_bytes, slice_bytes)?;
+        let a5 = texts.programs[slots.pf_copy].args(&[final_out, dst])?;
+        nodes.push(Node {
+            op: Operation::Tpc(bound.launch(b, slots.pf_copy, &a5)?),
+            after: vec![],
+        });
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_prefill_dags_with(
     session: &mut DagSession,
     bound: &Bound<'_>,
@@ -2141,12 +3530,18 @@ pub(super) fn prepare_prefill_dags_with(
     texts: &Texts,
     layout: &ModelLayout,
     steer: Option<(&SteerKernel, usize, &SteerSpans)>,
+    lbf16: Option<&Lbf16Ctx<'_>>,
 ) -> Result<PrefillDags> {
     let embed_dag = session.prepare(|b| build_pf_embed_nodes(b, bound, rk, slots, texts, layout))?;
     let skip = direct_trace::skip()?;
     let pf_reuse = pf_scratch_reuse(layout);
     let n_groups = N_LAYERS / 4;
     let inplace = (layout.kv_chunks as usize).min(INPLACE_CHUNKS);
+    let lbf16_plan = match (lbf16, layout.lbf16) {
+        (Some(ctx), Some(lb)) => Some((ctx, Lbf16SramPlan::from_banks(lb.pf_hbm_banks)?, lb.pf_tile_out)),
+        (None, None) => None,
+        _ => return Err("LBF16 prefill DAGs require matching LBF16 layout and weights".into()),
+    };
 
     let mut pf_group_pre = Vec::with_capacity(n_groups);
     let mut pf_post = Vec::with_capacity(n_groups);
@@ -2156,37 +3551,86 @@ pub(super) fn prepare_prefill_dags_with(
         check_stop()?;
         let base_l = 4 * g;
         let full_l = base_l + PF_SWA_FUSED;
-        pf_group_pre.push(session.prepare_tiled_windows_reusing(&pf_reuse, |b| {
-            let (mut nodes, mut est) = (Vec::with_capacity(256), Vec::with_capacity(256));
-            let mut marks = Vec::new();
-            let mut copied: Option<usize> = None;
-            for l in base_l..=full_l {
-                let start = nodes.len();
-                let tv = PfTileView::single(slots, layout, if l < full_l { l - base_l } else { 0 });
-                marks.push((start, format!("layer {l} projections")));
-                append_pf_pre_gemms_tv(&mut nodes, &mut est, b, bound, slots, texts, layout, &tv, l, l > base_l && ends_with_next_norm(steer, l - 1))?;
-                // the layers above write the buffer the drafter's copy reads again
-                nodes[start].after.extend(copied.take());
-                append_pf_attn_prep_tv(&mut nodes, &mut est, b, bound, slots, texts, layout, &tv, l)?;
-                if l == full_l {
-                    break;
-                }
-                marks.push((nodes.len(), format!("layer {l} window attention")));
-                append_pf_swa_nodes_tv(&mut nodes, &mut est, b, bound, rk, slots, texts, layout, &tv, l)?;
-                marks.push((nodes.len(), format!("layer {l} output and MLP")));
-                copied = append_pf_post_nodes_tv(&mut nodes, &mut est, b, bound, slots, texts, layout, steer, &tv, l, Some(l + 1))?;
-            }
-            Ok(direct_trace::thin(direct_trace::edges(b, nodes, &pf_reuse, &marks, &format!("pf_group_pre[{g}]"))?, skip))
-        }).map_err(|e| format!("pf_group_pre[{g}] prep: {e}"))?);
-
-        pf_post.push(session.prepare_tiled_windows_reusing(&pf_reuse, |b| {
-            let (mut nodes, mut est) = (Vec::with_capacity(32), Vec::with_capacity(32));
+        if let Some((ctx, banks, tile_outs)) = lbf16_plan.as_ref() {
+            let mut grp_dags = Vec::with_capacity(7);
             let tv = PfTileView::single(slots, layout, 0);
-            append_pf_attn_out_tv(&mut nodes, &mut est, b, bound, slots, texts, layout, &tv, full_l)?;
-            append_pf_post_nodes_tv(&mut nodes, &mut est, b, bound, slots, texts, layout, steer, &tv, full_l, None)?;
-            let marks = vec![(0, "the end of the attention".to_string()), (1, "the output and MLP".to_string())];
-            Ok(direct_trace::thin(direct_trace::edges(b, nodes, &pf_reuse, &marks, &format!("pf_post[{g}]"))?, skip))
-        }).map_err(|e| format!("pf_post[{g}] prep: {e}"))?);
+            for l in base_l..full_l {
+                let what_pre = format!("pf_lbf16_swa_pre[{l}]");
+                grp_dags.push(session.prepare_tiled_windows_reusing(&pf_reuse, |b| {
+                    let (mut nodes, mut est) = (Vec::with_capacity(96), Vec::with_capacity(96));
+                    append_pf_pre_nodes_lbf16(
+                        &mut nodes, b, bound, slots, texts, layout, l,
+                        l > base_l && ends_with_next_norm(steer, l - 1),
+                        ctx, banks, *tile_outs,
+                    )?;
+                    append_pf_swa_nodes_tv(&mut nodes, &mut est, b, bound, rk, slots, texts, layout, &tv, l)?;
+                    Ok(direct_trace::thin(direct_trace::edges(b, nodes, &pf_reuse, &[], &what_pre)?, skip))
+                }).map_err(|e| format!("{what_pre} prep: {e}"))?);
+                let what_post = format!("pf_lbf16_swa_post[{l}]");
+                grp_dags.push(session.prepare_tiled_windows_reusing(&pf_reuse, |b| {
+                    let mut nodes = Vec::with_capacity(112);
+                    append_pf_post_nodes_lbf16(
+                        &mut nodes, b, bound, slots, texts, layout, steer, l, tv.ao_in(), &[], Some(l + 1), ctx, banks, *tile_outs,
+                    )?;
+                    Ok(direct_trace::thin(direct_trace::edges(b, nodes, &pf_reuse, &[], &what_post)?, skip))
+                }).map_err(|e| format!("{what_post} prep: {e}"))?);
+            }
+            let what_fp = format!("pf_lbf16_full_pre[{full_l}]");
+            grp_dags.push(session.prepare_tiled_windows_reusing(&pf_reuse, |b| {
+                let mut nodes = Vec::with_capacity(32);
+                append_pf_pre_nodes_lbf16(
+                    &mut nodes, b, bound, slots, texts, layout, full_l,
+                    ends_with_next_norm(steer, full_l - 1),
+                    ctx, banks, *tile_outs,
+                )?;
+                Ok(direct_trace::thin(direct_trace::edges(b, nodes, &pf_reuse, &[], &what_fp)?, skip))
+            }).map_err(|e| format!("{what_fp} prep: {e}"))?);
+            pf_group_pre.push(grp_dags);
+
+            let what_post = format!("pf_lbf16_post[{g}]");
+            pf_post.push(session.prepare_tiled_windows_reusing(&pf_reuse, |b| {
+                let (mut nodes, mut est) = (Vec::with_capacity(120), Vec::with_capacity(16));
+                append_pf_attn_out_tv(&mut nodes, &mut est, b, bound, slots, texts, layout, &tv, full_l)?;
+                let ao_id = nodes.len() - 1;
+                append_pf_post_nodes_lbf16(
+                    &mut nodes, b, bound, slots, texts, layout, steer, full_l, tv.ao_in(), &[ao_id], None, ctx, banks, *tile_outs,
+                )?;
+                Ok(direct_trace::thin(direct_trace::edges(b, nodes, &pf_reuse, &[], &what_post)?, skip))
+            }).map_err(|e| format!("{what_post} prep: {e}"))?);
+        } else {
+            let dag = session.prepare_tiled_windows_reusing(&pf_reuse, |b| {
+                let (mut nodes, mut est) = (Vec::with_capacity(256), Vec::with_capacity(256));
+                let mut marks = Vec::new();
+                let mut copied: Option<usize> = None;
+                for l in base_l..=full_l {
+                    let start = nodes.len();
+                    let tv = PfTileView::single(slots, layout, if l < full_l { l - base_l } else { 0 });
+                    marks.push((start, format!("layer {l} projections")));
+                    append_pf_pre_gemms_tv(&mut nodes, &mut est, b, bound, slots, texts, layout, &tv, l, l > base_l && ends_with_next_norm(steer, l - 1))?;
+                    // the layers above write the buffer the drafter's copy reads again
+                    nodes[start].after.extend(copied.take());
+                    append_pf_attn_prep_tv(&mut nodes, &mut est, b, bound, slots, texts, layout, &tv, l)?;
+                    if l == full_l {
+                        break;
+                    }
+                    marks.push((nodes.len(), format!("layer {l} window attention")));
+                    append_pf_swa_nodes_tv(&mut nodes, &mut est, b, bound, rk, slots, texts, layout, &tv, l)?;
+                    marks.push((nodes.len(), format!("layer {l} output and MLP")));
+                    copied = append_pf_post_nodes_tv(&mut nodes, &mut est, b, bound, slots, texts, layout, steer, &tv, l, Some(l + 1))?;
+                }
+                Ok(direct_trace::thin(direct_trace::edges(b, nodes, &pf_reuse, &marks, &format!("pf_group_pre[{g}]"))?, skip))
+            }).map_err(|e| format!("pf_group_pre[{g}] prep: {e}"))?;
+            pf_group_pre.push(vec![dag]);
+
+            pf_post.push(session.prepare_tiled_windows_reusing(&pf_reuse, |b| {
+                let (mut nodes, mut est) = (Vec::with_capacity(32), Vec::with_capacity(32));
+                let tv = PfTileView::single(slots, layout, 0);
+                append_pf_attn_out_tv(&mut nodes, &mut est, b, bound, slots, texts, layout, &tv, full_l)?;
+                append_pf_post_nodes_tv(&mut nodes, &mut est, b, bound, slots, texts, layout, steer, &tv, full_l, None)?;
+                let marks = vec![(0, "the end of the attention".to_string()), (1, "the output and MLP".to_string())];
+                Ok(direct_trace::thin(direct_trace::edges(b, nodes, &pf_reuse, &marks, &format!("pf_post[{g}]"))?, skip))
+            }).map_err(|e| format!("pf_post[{g}] prep: {e}"))?);
+        }
 
         let mut c0_vec = Vec::with_capacity(PF_PAGES);
         for pages in 1..=PF_PAGES {
@@ -2538,7 +3982,19 @@ pub(super) fn place_sram(session: &mut DagSession, layout: &mut ModelLayout) -> 
     };
     let window = if layout.fp8.is_some() { PfSlots::total(SWA_RING, layout.values8) } else { 0 };
     let dense_sram = sz_nrm * 2 + sz_act + sz_ao * 3 + window;
-    let total_sram = (44 * (1u64 << 20) + 512 * (1u64 << 10)).max(dense_sram);
+    let ds = PagesScratch::DECODE_SLOT_BYTES;
+    let dp = layout.pages.decode_ao_part[0].bytes();
+    let dst = layout.pages.decode_stats[0].bytes();
+    let swp = layout.pages.decode_swa_part[0].bytes();
+    let sws = layout.pages.decode_swa_stats[0].bytes();
+    // LBF16 decode needs 2 x 19.5 MiB ping-pong banks [0..39M) disjoint from decode SWA
+    // scores/probs/part[0]/stats[0] [39..47.75M) = 50,069,504 B <= 50,329,600 B stock SRAM.
+    let lbf16_sram = if layout.lbf16.is_some() {
+        2 * LBF16_BANK_BYTES + 4 * ds + swp + sws
+    } else {
+        0
+    };
+    let total_sram = (44 * (1u64 << 20) + 512 * (1u64 << 10)).max(dense_sram).max(lbf16_sram);
     let sram = session.alloc_sram_aligned(total_sram, 128)?;
     let mut off = 0u64;
     let mut take = |len: u64| -> Result<Span> {
@@ -2562,31 +4018,55 @@ pub(super) fn place_sram(session: &mut DagSession, layout: &mut ModelLayout) -> 
         layout.prefill.ao_flat_swa[2] = take(sz_ao)?;
         layout.prefill.ao_flat = layout.prefill.ao_flat_swa[0];
     }
-    // Alias the start of the pool for the disjoint prefill full-attention page DAGs.
+    // Alias [0..32 MiB) for disjoint prefill full-attention page DAGs (BF16, FP8 & LBF16).
     let mut pf_off = 0u64;
     layout.pages.pf_slots = PfSlots::new(PF_PAGE, layout.values8, |len| {
         pf_off += len;
         Ok(sram.span().subspan(pf_off - len, len)?)
     })?;
 
-    // Alias [0..22.25 MiB) for decode attention (scores, probs, 4-chunk partials/stats, 3-layer SWA partials/stats).
-    let mut dec_off = 0u64;
-    let mut take_dec = |len: u64| -> Result<Span> {
-        let sp = sram.span().subspan(dec_off, len)?;
-        dec_off += len;
-        Ok(sp)
-    };
-    let ds = PagesScratch::DECODE_SLOT_BYTES;
-    let dp = layout.pages.decode_ao_part[0].bytes();
-    let dst = layout.pages.decode_stats[0].bytes();
-    let swp = layout.pages.decode_swa_part[0].bytes();
-    let sws = layout.pages.decode_swa_stats[0].bytes();
-    layout.pages.decode_scores = [take_dec(ds)?, take_dec(ds)?];
-    layout.pages.decode_probs = [take_dec(ds)?, take_dec(ds)?];
-    layout.pages.decode_ao_part = [take_dec(dp)?, take_dec(dp)?, take_dec(dp)?, take_dec(dp)?];
-    layout.pages.decode_stats = [take_dec(dst)?, take_dec(dst)?, take_dec(dst)?, take_dec(dst)?];
-    layout.pages.decode_swa_part = [take_dec(swp)?, take_dec(swp)?, take_dec(swp)?];
-    layout.pages.decode_swa_stats = [take_dec(sws)?, take_dec(sws)?, take_dec(sws)?];
+    if let Some(lb) = layout.lbf16.as_mut() {
+        // LBF16 decode SRAM map (47.75 MiB):
+        // - [0..39.0 MiB): 2 x 19.5 MiB LBF16 ping-pong banks (decode pre+swa & post DAGs)
+        // - [39.0..47.75 MiB): decode_scores/probs + decode_swa_part[0]/stats[0] (100% disjoint)
+        // - [0..12.0 MiB) aliased by full-attention chunk/quad DAGs (which never touch LBF16 banks)
+        // TODO(rusty-bends-overhaul): LBF16 decode banks [0..39 MiB) are strictly disjoint from
+        // decode_scores/probs/swa_part[0]/swa_stats[0] [39..47.75 MiB), and full-attention
+        // decode_ao_part/stats [0..12 MiB) are disjoint from decode_scores/probs [39..47 MiB).
+        let mut lb_off = 0u64;
+        let mut take_lb = |len: u64| -> Result<Span> {
+            let sp = sram.span().subspan(lb_off, len)?;
+            lb_off += len;
+            Ok(sp)
+        };
+        lb.sram_banks = [take_lb(LBF16_BANK_BYTES)?, take_lb(LBF16_BANK_BYTES)?];
+        layout.pages.decode_scores = [take_lb(ds)?, take_lb(ds)?];
+        layout.pages.decode_probs = [take_lb(ds)?, take_lb(ds)?];
+        layout.pages.decode_swa_part[0] = take_lb(swp)?;
+        layout.pages.decode_swa_stats[0] = take_lb(sws)?;
+        let mut full_off = 0u64;
+        let mut take_full = |len: u64| -> Result<Span> {
+            let sp = sram.span().subspan(full_off, len)?;
+            full_off += len;
+            Ok(sp)
+        };
+        layout.pages.decode_ao_part = [take_full(dp)?, take_full(dp)?, take_full(dp)?, take_full(dp)?];
+        layout.pages.decode_stats = [take_full(dst)?, take_full(dst)?, take_full(dst)?, take_full(dst)?];
+    } else {
+        // Alias [0..22.25 MiB) for decode attention (scores, probs, 4-chunk partials/stats, 3-layer SWA partials/stats).
+        let mut dec_off = 0u64;
+        let mut take_dec = |len: u64| -> Result<Span> {
+            let sp = sram.span().subspan(dec_off, len)?;
+            dec_off += len;
+            Ok(sp)
+        };
+        layout.pages.decode_scores = [take_dec(ds)?, take_dec(ds)?];
+        layout.pages.decode_probs = [take_dec(ds)?, take_dec(ds)?];
+        layout.pages.decode_ao_part = [take_dec(dp)?, take_dec(dp)?, take_dec(dp)?, take_dec(dp)?];
+        layout.pages.decode_stats = [take_dec(dst)?, take_dec(dst)?, take_dec(dst)?, take_dec(dst)?];
+        layout.pages.decode_swa_part = [take_dec(swp)?, take_dec(swp)?, take_dec(swp)?];
+        layout.pages.decode_swa_stats = [take_dec(sws)?, take_dec(sws)?, take_dec(sws)?];
+    }
     Ok(sram)
 }
 
@@ -2625,7 +4105,9 @@ fn pf_programs<'a>(pfd: &'a PrefillDags, base: u32) -> Vec<(&'static str, &'a Pr
     let mut v = vec![("embed", &pfd.embed_dag)];
     let end = base + PREFILL_ROWS;
     for g in 0..pfd.pf_group_pre.len() {
-        v.push(("pre", &pfd.pf_group_pre[g]));
+        for d in &pfd.pf_group_pre[g] {
+            v.push(("pre", d));
+        }
         append_pf_page_programs(pfd, g, end, &mut v);
         v.push(("post", &pfd.pf_post[g]));
     }
@@ -2701,7 +4183,7 @@ pub(super) fn run_prefill_tile(
     // Every prompt kernel takes the tile's first position and its own offset in the tile.
     session.upload_range(hbm, layout.offset(pf.cursors[0]), &(base as i32).to_le_bytes())?;
     if !embeds.is_empty() {
-        session.run_sequence(&[&dags.embed_dag])?;
+        direct_trace::run_drained(session, &[&dags.embed_dag])?;
         upload_rows(session, hbm, layout.offset(pf.res_a), PREFILL_ROWS, embeds)?;
     }
     let skip = usize::from(!embeds.is_empty());
@@ -2736,6 +4218,9 @@ pub(super) struct ResidentModel {
     pub(super) draft_dags: Option<DraftDags>,
     /// The shared readers of this owner's steps, when the load asked for any.
     taps: Option<Taps>,
+    /// Deferred tap binding executed after vision tower, drafter and prefix programs so optional
+    /// observatory gather DAGs never take command pages away from required load stages.
+    pending_taps: Option<(DirectPlan, VerifiedArcs, bool)>,
     /// Optional activation steering runtime (`--steer`).
     steer: Option<SteerRuntime>,
     /// Tokens of this request taken from the list of their row's best scores, and from the whole row.
@@ -2802,6 +4287,8 @@ impl ResidentModel {
             super::spec::DraftLogitScale::default(),
             None,
             None,
+            false,
+            false,
             Tapping::none(),
             0,
             live,
@@ -2827,6 +4314,8 @@ impl ResidentModel {
         draft_scale: super::spec::DraftLogitScale,
         fp8_files: Option<&Fp8Files>,
         steer: Option<&SteerPlan>,
+        lbf16: bool,
+        no_cache: bool,
         tapping: Tapping<'_>,
         beside: u64,
         live: &crate::live_report::LiveReporter,
@@ -2844,6 +4333,8 @@ impl ResidentModel {
             draft_scale,
             fp8_files,
             steer,
+            lbf16,
+            no_cache,
             tapping,
             beside,
             live,
@@ -2864,6 +4355,8 @@ impl ResidentModel {
         draft_scale: super::spec::DraftLogitScale,
         fp8_files: Option<&Fp8Files>,
         steer: Option<&SteerPlan>,
+        lbf16: bool,
+        no_cache: bool,
         tapping: Tapping<'_>,
         beside: u64,
         live: &crate::live_report::LiveReporter,
@@ -2876,6 +4369,19 @@ impl ResidentModel {
             return Err("Direct taps need a staged NIC profile".into());
         }
         let fp8 = fp8_files.is_some();
+        if fp8 && lbf16 {
+            return Err("Muse Glimmer Direct cannot combine FP8 and LBF16 dense weights".into());
+        }
+        if lbf16 && for_calibrate {
+            return Err("FP8 calibration requires BF16 dense weights, not LBF16".into());
+        }
+        let wmode = if fp8 {
+            WeightMode::Fp8
+        } else if lbf16 {
+            WeightMode::Lbf16
+        } else {
+            WeightMode::Bf16
+        };
         let h6_bytes = load_h6(h6_path)?;
         let coeffs = Coefficients::verify(H6_VERSION, &h6_bytes)?;
 
@@ -2894,6 +4400,26 @@ impl ResidentModel {
             Some(_) => Some(SteerText::load(kernels_dir)?),
             None => None,
         };
+        // Authenticate LBF16 kernel ELFs and verify every tile fits within its HBM slab escape
+        // reserve BEFORE opening the card so missing kernels or over-budget checkpoints fail
+        // closed without acquiring the device or writing stale cache files.
+        let timing_only = direct_trace::skip()?.is_some();
+        if lbf16 && timing_only {
+            return Err("GAUDIUM_DIRECT_SKIP timing run is not supported with --precision lbf16".into());
+        }
+        let lbf16_elfs = if lbf16 {
+            Some((load_lbf16_4e_elf(kernels_dir)?, load_lbf16_tile_join_elf(kernels_dir)?))
+        } else {
+            None
+        };
+        let lbf16_store = if lbf16 {
+            let store = SafetensorsStore::open(model_dir)?;
+            live.set_phase("loading", "checking Muse Glimmer LBF16 weights");
+            preflight_lbf16_weights(&store, model_dir, spec, no_cache)?;
+            Some(store)
+        } else {
+            None
+        };
 
         // TODO(rusty-bends-overhaul): the arena is the tapped layout plus the
         // readers' workspace, and the layout is allocated first, in one piece.
@@ -2903,7 +4429,7 @@ impl ResidentModel {
             .map(super::taps::retain)
             .or_else(|| retain_for_verify.then_some(super::layout::Retain { query: None }));
         let steer_layer = steer.map(|s| s.layer);
-        let req_hbm = ModelLayout::required_hbm_bytes_for_ctx_steer(drafter, fp8, retain, max_ctx, steer_layer);
+        let req_hbm = ModelLayout::required_hbm_bytes_for_ctx_steer(drafter, wmode, retain, max_ctx, steer_layer);
         let tap_bytes = super::taps::workspace_bytes(tapping.plan.as_ref())?;
         let config = crate::engine::direct_owner::stock_config(req_hbm + tap_bytes + beside)?;
         let arcs = VerifiedArcs::default();
@@ -2929,7 +4455,7 @@ impl ResidentModel {
 
         let hbm = session.alloc_hbm_aligned(req_hbm, 4096)?;
         let mut layout =
-            ModelLayout::build_for_ctx_steer(hbm.address(), hbm.bytes(), drafter, fp8, retain, max_ctx, steer_layer)?;
+            ModelLayout::build_for_ctx_steer(hbm.address(), hbm.bytes(), drafter, wmode, retain, max_ctx, steer_layer)?;
         // Save Tile A's HBM dense A-operands before repointing single-tile prefill into SRAM, so
         // two-tile paired prefill can give both tiles 20 MiB + 20 MiB = 40 MiB of SWA SRAM.
         let pf_a_hbm = layout.prefill;
@@ -2961,108 +4487,178 @@ impl ResidentModel {
             .zip(layout.steer.as_ref())
             .map(|(k, st)| (k, st.layer, &st.spans));
 
-        live.set_phase("loading", "preparing Direct-SCAL programs");
-        let logits = [layout.scratch.logits_out];
-        let readout_dag = session.prepare_tiled_windows_reusing(&logits, |b| {
-            Ok(direct_trace::edges(b, build_readout_nodes(b, &bound, slots, &texts, &layout)?, &logits, &[], "readout")?)
-        })?;
-        for block in [false, true].into_iter().filter(|_| direct_trace::op_prof()) {
-            time_decode_ops(&mut session, &bound, &row_kernels, slots, &texts, &layout, block, sram.span())?;
-        }
-        let t1_plan = prepare_decode_plan(&mut session, &bound, &row_kernels, slots, &texts, &layout, steer_bind, false)?;
-        let fp_t1 = session.command_footprint();
-        eprintln!(
-            "[mg-direct] T=1 fused DAGs ready (kv_chunks={}, cmd_pages={}, free_pages={}, kernels={}, packed_windows={})",
-            layout.kv_chunks,
-            fp_t1.command_pages,
-            session.free_command_pages(),
-            fp_t1.kernel_windows,
-            texts.packed_window_count()
-        );
-        let block_plan = if with_block {
-            Some(prepare_decode_plan(&mut session, &bound, &row_kernels, slots, &texts, &layout, steer_bind, true)?)
-        } else {
-            None
-        };
-        let calib_dags = if for_calibrate {
-            Some(prepare_calib_dags(&mut session, &bound, &row_kernels, slots, &texts, &layout)?)
-        } else {
-            None
-        };
-        let fp_blk = session.command_footprint();
-        eprintln!(
-            "[mg-direct] block fused DAGs ready (present={}, cmd_pages={}, free_pages={})",
-            block_plan.is_some(),
-            fp_blk.command_pages,
-            session.free_command_pages()
-        );
-        let prefill_dags = prepare_prefill_dags_with(&mut session, &bound, &row_kernels, slots, &texts, &layout, steer_bind)?;
-        let fp_pf = session.command_footprint();
-        eprintln!(
-            "[mg-direct] prefill-512 DAGs ready (cmd_pages={}, free_pages={})",
-            fp_pf.command_pages,
-            session.free_command_pages()
-        );
-        let prefill_pair_dags = if pf_pair_enabled() {
-            let pp = prepare_prefill_pair_dags(
-                &mut session,
-                &bound,
-                &row_kernels,
-                slots,
-                &texts,
-                &layout,
-                steer_bind,
-                sram.span(),
-                pf_a_hbm,
-                fp8_a_hbm,
-            )?;
-            let fp_pp = session.command_footprint();
-            eprintln!(
-                "[mg-direct] prefill-512 paired DAGs ready (cmd_pages={}, free_pages={})",
-                fp_pp.command_pages,
-                session.free_command_pages()
-            );
-            Some(pp)
-        } else {
-            None
-        };
-        // The readers are authenticated and configured before a weight is
-        // uploaded, so a refused tap costs no load.
-        let taps = match tapping.plan {
-            Some(plan) => {
-                if let Some(lease) = tapping.lease {
-                    lease.before_program()?;
-                }
-                Some(super::taps::bind(plan, &layout, hbm, &mut session, &arcs, with_block, model_dir)?)
-            }
-            None => None,
-        };
-        eprintln!("[mg-direct] uploading weights...");
-        live.set_phase("loading", "uploading Muse Glimmer weights");
+        // Defer tap binding until after drafter, vision tower and prefix programs are prepared so
+        // optional observatory gather DAGs never take command pages from required load stages.
+        // NIC core authentication already completed above during `stock::open`.
+        let pending_taps = tapping.plan.map(|plan| (plan, arcs, with_block));
 
-        // A timing run with an engine class left out computes nothing: it needs no weights.
-        let timing_only = direct_trace::skip()?.is_some();
-        let store = SafetensorsStore::open(model_dir)?;
-        let t_up = std::time::Instant::now();
-        let draft_lm_kb = if !timing_only {
-            upload_all_weights(Card { session: &mut session, buffers: &[hbm], lease: tapping.lease, live }, &layout, &store, spec, fp8_files)?
-        } else if drafter.fp8() {
-            Some(6)
-        } else {
-            None
-        };
-        if fp8 {
-            eprintln!(
-                "[mg-direct] FP8 dense weights quantised and uploaded in {:.1} s",
-                t_up.elapsed().as_secs_f64()
-            );
-        }
-        eprintln!("[mg-direct] weights uploaded");
+        let (t1_plan, readout_dag, block_plan, calib_dags, prefill_dags, prefill_pair_dags, draft_lm_kb) =
+            if let Some((dec_elf, join_elf)) = lbf16_elfs.as_ref() {
+                let auth_dec = authenticate_lbf16_4e(dec_elf)?;
+                let staged_dec = session.stage_kernel(&auth_dec)?;
+                let auth_join = authenticate_lbf16_tile_join(join_elf)?;
+                let staged_join = session.stage_kernel(&auth_join)?;
+
+                eprintln!("[mg-direct] encoding and uploading LBF16-4E weights...");
+                live.set_phase("loading", "uploading Muse Glimmer LBF16 weights");
+                let store = lbf16_store
+                    .as_ref()
+                    .ok_or("LBF16 safetensors store not opened before card acquire")?;
+                let (lbf16_layers, draft_lm_kb) = upload_lbf16_weights(
+                    Card { session: &mut session, buffers: &[hbm], lease: tapping.lease, live },
+                    &layout,
+                    &store,
+                    model_dir,
+                    spec,
+                    no_cache,
+                )?;
+                let lbf16_ctx = Lbf16Ctx {
+                    auth_dec,
+                    staged_dec,
+                    auth_join,
+                    staged_join,
+                    layers: lbf16_layers,
+                };
+
+                live.set_phase("loading", "preparing Direct-SCAL LBF16 programs");
+                let logits = [layout.scratch.logits_out];
+                let readout_dag = session.prepare_tiled_windows_reusing(&logits, |b| {
+                    Ok(direct_trace::edges(b, build_readout_nodes(b, &bound, slots, &texts, &layout)?, &logits, &[], "readout")?)
+                })?;
+                let t1_plan = prepare_decode_plan_with(
+                    &mut session, &bound, &row_kernels, slots, &texts, &layout, steer_bind, false, Some(&lbf16_ctx),
+                )?;
+                let fp_t1 = session.command_footprint();
+                eprintln!(
+                    "[mg-direct] T=1 LBF16 DAGs ready (kv_chunks={}, cmd_pages={}, free_pages={}, kernels={})",
+                    layout.kv_chunks,
+                    fp_t1.command_pages,
+                    session.free_command_pages(),
+                    fp_t1.kernel_windows,
+                );
+                let block_plan = if with_block {
+                    Some(prepare_decode_plan_with(
+                        &mut session, &bound, &row_kernels, slots, &texts, &layout, steer_bind, true, Some(&lbf16_ctx),
+                    )?)
+                } else {
+                    None
+                };
+                let fp_blk = session.command_footprint();
+                eprintln!(
+                    "[mg-direct] block LBF16 DAGs ready (present={}, cmd_pages={}, free_pages={})",
+                    block_plan.is_some(),
+                    fp_blk.command_pages,
+                    session.free_command_pages()
+                );
+                let prefill_dags = prepare_prefill_dags_with(
+                    &mut session, &bound, &row_kernels, slots, &texts, &layout, steer_bind, Some(&lbf16_ctx),
+                )?;
+                let fp_pf = session.command_footprint();
+                eprintln!(
+                    "[mg-direct] prefill-512 LBF16 DAGs ready (cmd_pages={}, free_pages={})",
+                    fp_pf.command_pages,
+                    session.free_command_pages()
+                );
+                (t1_plan, readout_dag, block_plan, None, prefill_dags, None, draft_lm_kb)
+            } else {
+                live.set_phase("loading", "preparing Direct-SCAL programs");
+                let logits = [layout.scratch.logits_out];
+                let readout_dag = session.prepare_tiled_windows_reusing(&logits, |b| {
+                    Ok(direct_trace::edges(b, build_readout_nodes(b, &bound, slots, &texts, &layout)?, &logits, &[], "readout")?)
+                })?;
+                for block in [false, true].into_iter().filter(|_| direct_trace::op_prof()) {
+                    time_decode_ops(&mut session, &bound, &row_kernels, slots, &texts, &layout, block, sram.span())?;
+                }
+                let t1_plan = prepare_decode_plan(
+                    &mut session, &bound, &row_kernels, slots, &texts, &layout, steer_bind, false,
+                )?;
+                let fp_t1 = session.command_footprint();
+                eprintln!(
+                    "[mg-direct] T=1 fused DAGs ready (kv_chunks={}, cmd_pages={}, free_pages={}, kernels={}, packed_windows={})",
+                    layout.kv_chunks,
+                    fp_t1.command_pages,
+                    session.free_command_pages(),
+                    fp_t1.kernel_windows,
+                    texts.packed_window_count()
+                );
+                let block_plan = if with_block {
+                    Some(prepare_decode_plan(
+                        &mut session, &bound, &row_kernels, slots, &texts, &layout, steer_bind, true,
+                    )?)
+                } else {
+                    None
+                };
+                let calib_dags = if for_calibrate {
+                    Some(prepare_calib_dags(&mut session, &bound, &row_kernels, slots, &texts, &layout)?)
+                } else {
+                    None
+                };
+                let fp_blk = session.command_footprint();
+                eprintln!(
+                    "[mg-direct] block fused DAGs ready (present={}, cmd_pages={}, free_pages={})",
+                    block_plan.is_some(),
+                    fp_blk.command_pages,
+                    session.free_command_pages()
+                );
+                let prefill_dags = prepare_prefill_dags_with(
+                    &mut session, &bound, &row_kernels, slots, &texts, &layout, steer_bind, None,
+                )?;
+                let fp_pf = session.command_footprint();
+                eprintln!(
+                    "[mg-direct] prefill-512 DAGs ready (cmd_pages={}, free_pages={})",
+                    fp_pf.command_pages,
+                    session.free_command_pages()
+                );
+                let prefill_pair_dags = if pf_pair_enabled() {
+                    let pp = prepare_prefill_pair_dags(
+                        &mut session,
+                        &bound,
+                        &row_kernels,
+                        slots,
+                        &texts,
+                        &layout,
+                        steer_bind,
+                        sram.span(),
+                        pf_a_hbm,
+                        fp8_a_hbm,
+                    )?;
+                    let fp_pp = session.command_footprint();
+                    eprintln!(
+                        "[mg-direct] prefill-512 paired DAGs ready (cmd_pages={}, free_pages={})",
+                        fp_pp.command_pages,
+                        session.free_command_pages()
+                    );
+                    Some(pp)
+                } else {
+                    None
+                };
+                eprintln!("[mg-direct] uploading weights...");
+                live.set_phase("loading", "uploading Muse Glimmer weights");
+
+                let store = SafetensorsStore::open(model_dir)?;
+                let t_up = std::time::Instant::now();
+                let draft_lm_kb = if !timing_only {
+                    upload_all_weights(Card { session: &mut session, buffers: &[hbm], lease: tapping.lease, live }, &layout, &store, spec, fp8_files)?
+                } else if drafter.fp8() {
+                    Some(6)
+                } else {
+                    None
+                };
+                if fp8 {
+                    eprintln!(
+                        "[mg-direct] FP8 dense weights quantised and uploaded in {:.1} s",
+                        t_up.elapsed().as_secs_f64()
+                    );
+                }
+                eprintln!("[mg-direct] weights uploaded");
+                (t1_plan, readout_dag, block_plan, calib_dags, prefill_dags, prefill_pair_dags, draft_lm_kb)
+            };
 
         let draft_dags = if with_draft {
             let sk = select_kernels.as_ref().ok_or("missing on-card selector kernels")?;
+            let head = super::spec::DraftHead { scale: draft_scale, lm_kb: draft_lm_kb };
             if direct_trace::op_prof() {
-                super::spec::time_draft_ops(&mut session, &bound, sk, slots, &texts, &layout, draft_scale, draft_lm_kb, sram.span())?;
+                super::spec::time_draft_ops(&mut session, &bound, sk, slots, &texts, &layout, head, sram.span())?;
             }
             Some(super::spec::prepare_draft_dags(
                 &mut session,
@@ -3071,8 +4667,7 @@ impl ResidentModel {
                 slots,
                 &texts,
                 &layout,
-                draft_scale,
-                draft_lm_kb,
+                head,
             )?)
         } else {
             None
@@ -3096,7 +4691,8 @@ impl ResidentModel {
             prefill_dags,
             prefill_pair_dags,
             draft_dags,
-            taps,
+            taps: None,
+            pending_taps,
             steer: steer_rt,
             picked: [0; 2],
         };
@@ -3109,6 +4705,25 @@ impl ResidentModel {
             return Err("GAUDIUM_DIRECT_SKIP timing run finished: no weights were loaded".into());
         }
         Ok(model)
+    }
+
+    /// Binds deferred Direct taps after vision tower, drafter and prefix programs are ready.
+    pub(super) fn bind_taps(&mut self, model_dir: &Path, lease: Option<&Lease>) -> Result<()> {
+        if let Some((plan, arcs, with_block)) = self.pending_taps.take() {
+            if let Some(lease) = lease {
+                lease.before_program()?;
+            }
+            self.taps = Some(super::taps::bind(
+                plan,
+                &self.layout,
+                self.hbm,
+                &mut self.session,
+                &arcs,
+                with_block,
+                model_dir,
+            )?);
+        }
+        Ok(())
     }
 
     /// A request starts: `tap` receives its readouts, if it asked for any.
@@ -3281,10 +4896,10 @@ impl ResidentModel {
             .as_ref()
             .ok_or("block DAGs not prepared (spec mode off)")?;
         if !embeds.is_empty() {
-            self.session.run_sequence(&[&plan.embed])?;
+            direct_trace::run_drained(&mut self.session, &[&plan.embed])?;
             upload_rows(&mut self.session, self.hbm, self.layout.offset(sc.res_a), ROWS, embeds)?;
         }
-        let mut seq = Vec::with_capacity(64);
+        let mut seq = Vec::with_capacity(160);
         plan.append(end, embeds.is_empty(), readout, &self.prefill_dags.pf_edma_stage, &mut seq);
         Self::run_beside(self.taps.as_mut(), &mut self.session, &seq, "block pass")
     }
@@ -3535,8 +5150,8 @@ impl ResidentModel {
             let kind = |dag: &PreparedDag| match () {
                 () if std::ptr::eq(dag, &plan.embed) => "embed",
                 () if std::ptr::eq(dag, &plan.tail_readout) => "tail",
-                () if std::ptr::eq(dag, &plan.groups[0]) => "first layers",
-                () if plan.groups.iter().any(|g| std::ptr::eq(dag, g)) => "layers",
+                () if plan.groups[0].iter().any(|d| std::ptr::eq(dag, d)) => "first layers",
+                () if plan.groups.iter().flat_map(|g| g.iter()).any(|d| std::ptr::eq(dag, d)) => "layers",
                 () => "pages",
             };
             let programs: Vec<(&str, &PreparedDag)> = seq.into_iter().map(|dag| (kind(dag), dag)).collect();
@@ -3579,7 +5194,7 @@ impl ResidentModel {
         let dst_off = self.layout.offset(self.layout.scratch.final_residual());
         self.tap_rewrite();
         self.session.upload_range(self.hbm, dst_off, &hidden)?;
-        self.session.run_sequence(&[&self.readout_dag])?;
+        direct_trace::run_drained(&mut self.session, &[&self.readout_dag])?;
         self.pick_logits(pick, pos)
     }
 
@@ -3656,12 +5271,12 @@ impl ResidentModel {
             if row.len() != HIDDEN as usize {
                 return Err("vision embedding row does not match the hidden size".into());
             }
-            self.session.run_sequence(&[&self.t1_plan.embed])?;
+            direct_trace::run_drained(&mut self.session, &[&self.t1_plan.embed])?;
             let bytes: Vec<u8> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
             self.session
                 .upload_range(self.hbm, self.layout.offset(sc.res_a), &bytes)?;
         }
-        let mut seq: Vec<&PreparedDag> = Vec::with_capacity(64);
+        let mut seq: Vec<&PreparedDag> = Vec::with_capacity(160);
         self.t1_plan.append(end, embed.is_none(), need_logits, &self.prefill_dags.pf_edma_stage, &mut seq);
         Self::run_beside(self.taps.as_mut(), &mut self.session, &seq, "one-row step")
     }

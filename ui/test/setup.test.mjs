@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { choose, contextLine, contextStops, features, nearestStop, parseContext, profiles, slotContext, contextFacts, loadInfo } from '../js/lib/setup.js';
+import { choose, contextLine, contextStops, features, losesImages, nearestStop, parseContext, profiles, slotContext, contextFacts, loadInfo } from '../js/lib/setup.js';
 import { setupJobs } from '../js/lib/setupjob.js';
 import { HttpError, UNREACHABLE, isUnreachable, persist, requestJson } from '../js/lib/net.js';
 import { ENGINE_READS, readEngine } from '../js/lib/api.js';
@@ -65,6 +65,9 @@ test('a typed context is read, rounded as the server rounds it, and held to what
   assert.equal(read('1M').value, 1048576);
   assert.deepEqual(read('100000'), { value:102400, rounded:true, over:false });
   assert.equal(read('262145').over, true, 'a size past what fits can still be asked for');
+  assert.deepEqual([[null, 262144], [131072, 131072], [131072, 135168], [0, 4096]].map(([images, n]) => losesImages({ ...limits, images }, n)),
+    [false, false, true, true], 'a size that leaves out the images says so before it is chosen');
+  assert.equal(losesImages(limits, 262144) || losesImages(null, 4096), false, 'an older server names no such size');
   assert.match(read('1048577').error, /up to 1,048,576/);
   for (const bad of ['', '0', '-5', '1.5k', 'lots', '1e6']) assert.ok(read(bad).error, bad);
   assert.equal(read('9000', { ...limits, model:9192 }).value, 9192, 'rounding never passes the model limit');

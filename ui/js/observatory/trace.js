@@ -28,6 +28,60 @@ export const clamp = (n, min, max) => Math.min(max, Math.max(min, n));
 export const ms = us => (us / 1000).toFixed(us < 100000 ? 2 : 1);
 export const bf16 = bits => bits >= 0x7f80 ? null :
   (bits & 127 | (bits < 128 ? 0 : 128)) * 2 ** (Math.max(1, bits >> 7) - 134);
+export const CELL_ENCODING = 'bf16-u8-v1';
+export const cellValue = byte => byte === 0 ? 0 : byte >= 255 ? null : bf16(0x3800 + (byte << 4));
+
+const B64 = new Int8Array(128).fill(-1);
+for (let i = 0; i < 64; i++) B64['ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'.charCodeAt(i)] = i;
+
+export function decodeBase64(text) {
+  if (typeof text !== 'string' || !text.length || text.length % 4) throw new Error('Invalid base64');
+  const pad = text.endsWith('==') ? 2 : text.endsWith('=') ? 1 : 0;
+  const out = new Uint8Array((text.length >> 2) * 3 - pad);
+  let j = 0;
+  for (let i = 0; i < text.length; i += 4) {
+    const a = text.charCodeAt(i), b = text.charCodeAt(i + 1), c = text.charCodeAt(i + 2), d = text.charCodeAt(i + 3);
+    const last = i + 4 === text.length;
+    const va = a < 128 ? B64[a] : -1, vb = b < 128 ? B64[b] : -1;
+    const vc = last && pad >= 2 && c === 61 ? 0 : (c < 128 ? B64[c] : -1);
+    const vd = last && pad >= 1 && d === 61 ? 0 : (d < 128 ? B64[d] : -1);
+    if (va < 0 || vb < 0 || vc < 0 || vd < 0) throw new Error('Invalid base64');
+    const n = (va << 18) | (vb << 12) | (vc << 6) | vd;
+    out[j++] = (n >> 16) & 255;
+    if (j < out.length) out[j++] = (n >> 8) & 255;
+    if (j < out.length) out[j++] = n & 255;
+  }
+  return out;
+}
+
+const cellCache = new WeakMap();
+export function cellBytes(f) {
+  if (!f?.cells) return null;
+  let bytes = cellCache.get(f.cells);
+  if (!bytes) {
+    bytes = decodeBase64(f.cells.data);
+    cellCache.set(f.cells, bytes);
+  }
+  return bytes;
+}
+
+export function topCells(bytes, offset, count, k = 8) {
+  const best = [];
+  for (let i = 0; i < count; i++) {
+    const v = bytes[offset + i];
+    if (!v) continue;
+    let pos = best.length;
+    while (pos > 0 && v > best[pos - 1].v) pos--;
+    if (pos < k) {
+      best.splice(pos, 0, { id: i, v });
+      if (best.length > k) best.pop();
+    }
+  }
+  return best;
+}
+
+export const expertCount = f => f?.experts ?? 256;
+export const routeSlots = f => f?.routes?.[0]?.length ?? 8;
 
 function numbers(input, names) {
   const result = {};
@@ -51,12 +105,16 @@ export function frame(input) {
       backend !== 'direct' || !['BF16', 'FP8', 'HYBRID-MOE-FP8'].includes(precision) ||
       typeof model !== 'string' || !/^[^\p{Cc}]{1,120}$/u.test(model) ||
       ('kind' in input && !['routed', 'dense'].includes(input.kind)) ||
-      !['prefill', 'ok', 'invalid', 'late', 'busy', 'fault'].includes(sample)) {
+      !['prefill', 'ok', 'idle', 'invalid', 'late', 'busy', 'fault'].includes(sample)) {
     throw new Error('Expected a Gaudium Direct v1 capture');
   }
   const f = { schema, run, phase, backend, model, precision, sample,
     ...numbers(input, 'step layers position rows committed prompt reused wall_us elapsed_us ttft_us arc sample_us arc_ticks dropped') };
   if ('kind' in input) f.kind = input.kind;
+  if ('experts' in input) {
+    Object.assign(f, numbers(input, 'experts'));
+    if (!moe || f.experts < 1 || f.experts > 4096) throw new Error('Invalid expert count');
+  }
   if ('lane' in input || 'lanes' in input) {
     Object.assign(f, numbers(input, 'lane lanes'));
     if (f.lane >= f.lanes || f.lanes > MAX_LANES) throw new Error('Invalid lane');
@@ -72,28 +130,56 @@ export function frame(input) {
     f[part] = numbers(input[part], 'runs submit_us doorbell_ns increments patched skipped passthrough');
   }
   if ('host' in input) f.host = numbers(input.host, 'prepare_us upload_us readout_us');
-  if (('routes' in input) !== (moe && sample === 'ok') ||
-      ('bf16_peaks' in input) !== (!moe && sample === 'ok')) {
+  const hasRoutes = 'routes' in input, hasPeaks = 'bf16_peaks' in input, hasCells = 'cells' in input;
+  if (sample !== 'ok') {
+    if (hasRoutes || hasPeaks || hasCells) throw new Error('Inconsistent sample payload');
+  } else if (moe) {
+    if (!hasRoutes || hasCells) throw new Error('Inconsistent sample payload');
+  } else if (hasRoutes || !hasPeaks) {
     throw new Error('Inconsistent sample payload');
   }
   if (sample === 'ok') {
-    const key = moe ? 'routes' : 'bf16_peaks';
-    const data = input[key];
-    if ('sampled_rows' in input) {
-      Object.assign(f, numbers(input, 'sampled_rows'));
-      if (moe || f.sampled_rows < 1 || f.sampled_rows > f.rows) throw new Error('Invalid sampled rows');
+    if (hasRoutes) {
+      const experts = f.experts ?? 256;
+      const data = input.routes;
+      const k = Array.isArray(data?.[0]) ? data[0].length : 0;
+      if (!Array.isArray(data) || data.length !== f.layers || k < 1 || k > experts ||
+          !data.every(row => Array.isArray(row) && row.length === k && new Set(row).size === k &&
+            row.every(v => Number.isInteger(v) && v >= 0 && v < experts))) {
+        throw new Error('Invalid layer data');
+      }
+      f.routes = data;
     }
-    if (!Array.isArray(data) || data.length !== f.layers ||
-        !data.every(row => Array.isArray(row) && row.length === (moe ? 8 : sampledRows(f)) &&
-          (!moe || new Set(row).size === 8) &&
-          row.every(v => Number.isInteger(v) && v >= 0 && v < (moe ? 256 : 32768)))) {
-      throw new Error('Invalid layer data');
-    }
-    if (!moe) {
+    if (hasPeaks) {
+      if ('sampled_rows' in input) {
+        Object.assign(f, numbers(input, 'sampled_rows'));
+        if (f.sampled_rows < 1 || f.sampled_rows > f.rows) throw new Error('Invalid sampled rows');
+      }
+      const data = input.bf16_peaks;
+      const cols = sampledRows(f);
+      if (!Array.isArray(data) || data.length !== f.layers ||
+          !data.every(row => Array.isArray(row) && row.length === cols &&
+            row.every(v => Number.isInteger(v) && v >= 0 && v < 32768))) {
+        throw new Error('Invalid layer data');
+      }
       if (input.channels !== 16) throw new Error('Unexpected sample width');
       f.channels = 16;
+      f.bf16_peaks = data;
+    } else if ('sampled_rows' in input) {
+      throw new Error('Invalid sampled rows');
     }
-    f[key] = data;
+    if (hasCells) {
+      const c = input.cells;
+      const nums = numbers(c, 'count hidden row');
+      if (nums.count < 1 || nums.count > 256 || nums.hidden < nums.count || nums.hidden > 65536 ||
+          nums.row >= f.committed || c?.encoding !== CELL_ENCODING || typeof c?.data !== 'string') {
+        throw new Error('Invalid cell data');
+      }
+      const bytes = decodeBase64(c.data);
+      if (bytes.length !== f.layers * nums.count) throw new Error('Invalid cell data');
+      f.cells = { ...nums, encoding: CELL_ENCODING, data: c.data };
+      cellCache.set(f.cells, bytes);
+    }
   }
   return f;
 }
@@ -168,15 +254,26 @@ export function windowFor(records, selectedRun) {
 }
 
 export function layerCounts(frames, layer) {
-  const counts = new Uint16Array(256);
+  const experts = frames.find(f => f.experts)?.experts ?? 256;
+  const counts = new Uint16Array(experts);
   let sampled = 0;
   for (const f of frames) {
     const row = f.routes?.[layer];
     if (!row) continue;
     sampled++;
-    for (const id of row) counts[id]++;
+    for (const id of row) if (id < experts) counts[id]++;
   }
-  return { counts, sampled, distinct: counts.filter(Boolean).length };
+  return { counts, sampled, distinct: counts.filter(Boolean).length, experts };
+}
+
+export function cellCoverage(frames) {
+  let decode = 0, withCells = 0;
+  for (const f of frames) {
+    if (f.phase !== 'decode') continue;
+    decode++;
+    if (f.cells) withCells++;
+  }
+  return { withCells, decode };
 }
 
 export function split(f) {

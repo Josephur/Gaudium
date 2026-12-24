@@ -22,6 +22,16 @@ pub struct GhostDraft {
     pub before_report: bool,
 }
 
+impl GhostDraft {
+    /// What is shown of a step that verifies `drafts` and is launched now, for a request that takes
+    /// at most `room` more tokens (`None`: nothing).
+    pub(crate) fn of(drafts: &[i32], room: u64) -> Option<Self> {
+        let width = drafts.len() as u64;
+        let count = rows(width, width, room, width + 1) as usize;
+        (count > 0).then(|| Self { ids: drafts[..count].to_vec(), width, before_report: false })
+    }
+}
+
 /// A request's ghost-draft readout: the engine calls it once per speculative step whose drafts
 /// it read, on its own thread, either around launch or between the preceding step's tokens
 /// and its report.
@@ -50,14 +60,8 @@ impl GhostTap {
     /// Preview a linear verify step with no report pending. `inputs` is the exact host
     /// slice for this launch, including the anchor and excluding unused block capacity.
     pub(crate) fn preview_inputs(&self, inputs: &[i32], room: u64) {
-        let width = inputs.len().saturating_sub(1) as u64;
-        let count = rows(width, width, room, inputs.len() as u64) as usize;
-        if count > 0 {
-            self.emit(&GhostDraft {
-                ids: inputs[1..=count].to_vec(),
-                width,
-                before_report: false,
-            });
+        if let Some(d) = GhostDraft::of(inputs.get(1..).unwrap_or_default(), room) {
+            self.emit(&d);
         }
     }
 }

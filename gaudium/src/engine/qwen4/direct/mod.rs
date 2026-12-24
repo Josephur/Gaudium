@@ -34,7 +34,7 @@ pub(crate) use replay::PREFILL_COMMIT_ENV;
 pub use decode::{load, load_with_options, load_with_profile, load_with_readout, validate_sampler};
 pub(crate) use decode::resolve_formats;
 #[cfg(test)]
-pub(crate) use decode::fp8_request;
+pub(crate) use decode::{add_tower, fp8_request};
 pub use nic_profile::nic_profile;
 pub use experts::{replay_dag, replay_experts};
 pub use hot::{replay_hc, replay_hot};

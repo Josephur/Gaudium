@@ -25,6 +25,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::core::budget::SequenceBudget;
+use crate::engine::direct_gdn;
 use crate::engine::packer::WeightPacker;
 use crate::engine::qwen3_traffic;
 use crate::engine::rope;
@@ -322,6 +323,9 @@ pub struct Qwen3Config {
     pub cache_ram_asked: bool,
     /// [kv8] Element type of the trunk's K/V caches (`--kv-cache`).
     pub kv_dtype: crate::verified::KvDtype,
+    /// What was asked of the values beside BF16 keys: FP8 (`--kv-cache bf16-fp8`), BF16
+    /// (`--kv-cache bf16`) or nothing (`core::kv_cache::fp8_values_unasked`).
+    pub kv_fp8_values: Option<bool>,
     /// Positions past the model's own context (`--rope-scaling`).
     pub rope_scaling: rope::RopeScaling,
     /// [kv8] The K/V calibration an FP8 load builds its scale tables from (`--kv-scales`);
@@ -400,6 +404,7 @@ impl Qwen3Config {
             host_cache: None,
             cache_ram_asked: false,
             kv_dtype: crate::verified::KvDtype::KvBf16,
+            kv_fp8_values: None,
             rope_scaling: rope::RopeScaling::Auto,
             kv_scales: None,
             kv_calibrate: false,
@@ -2129,6 +2134,9 @@ pub(crate) fn append_gdn_recurrence(
     spfx: &str,
     t: u64,
 ) -> TensorId {
+    if spec.chunk_slots > 0 {
+        return direct_gdn::graph::layer(gb, spec, [qkvz, ba, slot], None, wpfx, spfx, t);
+    }
     let hv = spec.gdn_v_heads;
     let dl = spec.gdn_v_dim;
     let qkv = spec.gdn_qkv_dim();

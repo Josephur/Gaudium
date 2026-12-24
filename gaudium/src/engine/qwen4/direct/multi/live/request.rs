@@ -103,13 +103,12 @@ fn eos(p: &GenParams, spec: &ModelSpec, id: i32) -> bool {
 ///
 /// `keep` is the next position whose state is to be kept. A tile before it is full, ends there
 /// at the latest and starts on a multiple of its own rows (128 for the wider ones: they begin with an
-/// even chunk of the recurrence, [`replay::chunk_step`]). Behind an
-/// image, where the cursor is only 8-aligned, the next multiple of 64 counts as such a position
-/// too: narrow tiles lead back to it, whatever is kept.
+/// even chunk of the recurrence, [`replay::chunk_step`]). Where the cursor is only 8-aligned, the
+/// next multiple of 64 counts as such a position too: narrow tiles lead back to it, whatever is
+/// kept. Rows of a picture are rows like any other ([`placed`]).
 ///
 /// `edge` is the position up to which the tiles above 8 rows read the cache in place (0: none do). It
-/// is a stop like `keep`: such a tile lies on one side of it. The steps of up to 8 rows take each row
-/// for itself (`multi::groups`), so an image may cross it.
+/// is a stop like `keep`: such a tile lies on one side of it.
 // TODO(rusty-bends-overhaul): the tile width is 1, 2, 4, 8 or a member of `wide`, and never
 // runs past `limit`. No tile of prompt rows crosses `edge`. A tile above 64 rows holds prompt rows only and never the prompt's last.
 // No tile ends past `keep`, and a tile before `keep` holds prompt rows only. Whatever `keep` is
@@ -135,8 +134,7 @@ pub(super) fn prompt_block(prompt: &[i32], pos: usize, limit: usize, wide: &[usi
     // (four steps of 8 rows take longer than one of 64: a load without the 32-row width pads that one)
     let want = if want == 32 && left > 24 && !wide.contains(&32) { 64 } else { want };
     let rows = if want <= 8 { want } else { wide.iter().copied().filter(|&w| w <= want).max().unwrap_or(8) };
-    // After an image tile the cursor can be only 8-aligned, even on
-    // engines supporting 64-row prefill. Never pad past the last chunk.
+    // Never pad past the last chunk.
     let rows = if rows > limit - pos && rows > 8 { 8 } else { rows };
     // (nor over the edge: a padded tile across it would read its rows as those behind it)
     let rows = if pos < edge && pos + rows > edge { 8 } else { rows };
@@ -147,30 +145,6 @@ pub(super) fn prompt_block(prompt: &[i32], pos: usize, limit: usize, wide: &[usi
     let mut block = prompt[pos..pos + n].to_vec();
     block.resize(rows, block[n - 1]);
     Ok((block, n))
-}
-
-/// [`prompt_block`] for a prompt with images: `image(pos, n)` says whether one of `n` rows from
-/// `pos` is an image's. Such rows are read in tiles of [`image::ROWS`] only.
-// TODO(rusty-bends-overhaul): a tile above 8 rows holds no image row.
-fn next_block(
-    prompt: &[i32],
-    pos: usize,
-    limit: usize,
-    wide: &[usize],
-    settled: bool,
-    keep: Option<usize>,
-    edge: usize,
-    image: impl Fn(usize, usize) -> bool,
-) -> Result<(Vec<i32>, usize)> {
-    let clear: Vec<usize> = wide.iter().copied().filter(|&t| !image(pos, t)).collect();
-    let (input, n) = prompt_block(prompt, pos, limit, &clear, settled, keep, edge)?;
-    if !image(pos, n) {
-        return Ok((input, n));
-    }
-    let n = image::ROWS.min(prompt.len() - pos);
-    let mut input = prompt[pos..pos + n].to_vec();
-    input.resize(image::ROWS, input[n - 1]);
-    Ok((input, n))
 }
 
 /// Whether the state behind a prompt block that ends at row `end` may be kept: a block that ends
@@ -473,10 +447,76 @@ impl Resident<'_, '_> {
             report.stopped_by_cancel = true;
             return Ok(report);
         }
-        let ids = match &self.vision {
+        let image_ids = match &self.vision {
             Some(tower) => tower.image_ids(prompt, images)?,
             None if images.is_empty() => Vec::new(),
             None => return Err(PickRejected("Direct vision is disabled".into()).into()),
+        };
+        if s.steer.is_none() && params.steer.is_some() {
+            return Err(PickRejected(format!(
+                "{}: this engine was loaded without a steering patch",
+                crate::nic::options::STEER_FLAG
+            ))
+            .into());
+        }
+        let steer_plan = s.steer.as_ref().map(|st| st.plan.clone());
+        let mut active_dose = 0.0f32;
+        let mut auto_probe: Option<(Option<usize>, usize)> = None;
+        let mut steer_tainted = false;
+        let mut steer_local_verdict: Option<bool> = None;
+        if let Some(st) = s.steer.as_ref() {
+            if let Some(r) = remote {
+                if let Some((reading, vrow)) = r.take_steer_auto() {
+                    if vrow >= prompt.len() {
+                        return Err("auto steering verdict row out of range".into());
+                    }
+                    auto_probe = Some((reading, vrow));
+                    active_dose = 0.0;
+                } else {
+                    active_dose = f32::from_bits(r.steer_dose_cell().load(std::sync::atomic::Ordering::Acquire));
+                }
+            } else {
+                let resolved = crate::engine::direct_steer::resolve_start(
+                    &st.plan.steering,
+                    params.steer.as_ref(),
+                    prompt,
+                )
+                .map_err(PickRejected)?;
+                steer_local_verdict = resolved.prior_verdict;
+                match resolved.start {
+                    crate::engine::direct_steer::SteerStart::Fixed(d) => active_dose = d,
+                    crate::engine::direct_steer::SteerStart::Auto { reading, verdict_row } => {
+                        if verdict_row >= prompt.len() {
+                            return Err("auto steering verdict row out of range".into());
+                        }
+                        auto_probe = Some((reading, verdict_row));
+                        active_dose = 0.0;
+                    }
+                }
+            }
+        }
+        let build_marks = |dose: f32| -> Vec<crate::engine::qwen3::prefix_cache::ImageId> {
+            let Some(plan) = steer_plan.as_ref() else {
+                return image_ids.clone();
+            };
+            let mut out = Vec::with_capacity(image_ids.len() + 1);
+            if let Some(mark) = crate::engine::direct_steer::fixed_dose_mark(plan, dose) {
+                out.push(mark);
+            }
+            out.extend_from_slice(&image_ids);
+            out
+        };
+        let read_live_steer = |st: &SteerDevice, cur_dose: f32, local_verdict: Option<bool>| -> (bool, f32) {
+            if let Some(r) = remote {
+                let ov = r.steer_live_overridden();
+                let d = f32::from_bits(r.steer_dose_cell().load(std::sync::atomic::Ordering::Acquire));
+                return (ov, if ov { d } else { cur_dose });
+            }
+            if params.steer.as_ref().is_some_and(|req| req.ask.is_some()) {
+                return (false, cur_dose);
+            }
+            let d = crate::engine::direct_steer::resolve_live_dose(&st.plan.steering, local_verdict);
+            (d.to_bits() != cur_dose.to_bits(), d)
         };
         // From here on the request ends the kept positions' table: finished, stopped or failed.
         let kept = &mut self.kept;
@@ -486,65 +526,9 @@ impl Resident<'_, '_> {
         s.soil();
         // a loaded drafter reads the prompt too, so a later request can take the state behind it
         let primed = flash.is_none() || k > 0;
-        // TODO(rusty-bends-overhaul): no prompt starts from its first row while the rows are `unsure`, and
-        // none is cleared that is still to go to host memory.
-        s.old_rows.begin();
-        if s.old_rows.bad() {
-            self.draft.clear_rows(s)?;
-        }
-        let (plan, restored) = kept.begin(s, prompt, &ids, params.cache_prompt)?;
-        let mut lane = match restored {
-            Some(lane) => lane,
-            None => {
-                if s.old_rows.unsure() {
-                    kept.before_step(s, usize::MAX)?;
-                    self.draft.clear_rows(s)?;
-                }
-                self.draft.fresh(s)?
-            }
-        };
-        let edge = s.in_place;
-        lane.edge = edge;
-        let resume = lane.pos;
-        if plan.resume != resume as u64 {
-            return Err("a Direct prefix resume left the lane elsewhere".into());
-        }
-        report.reused_tokens = plan.resume;
-        report.prefix_common = plan.lcp.max(plan.resume);
-        if resume > 0 {
-            s.live.set_cached(plan.resume);
-        }
-        if let Some(tap) = taps.as_deref_mut() {
-            tap.begin(s, prompt.len(), params, resume)?;
-        }
-        let progress = |n: usize| -> Result<bool> {
-            Ok(if let Some(r) = remote {
-                r.prompt_progress(n as u64, resume as u64)?
-            } else {
-                false
-            })
-        };
-        if cancelled() || progress(resume)? {
-            kept.stopped(s, prompt, &ids, &lane, true)?;
-            report.stopped_by_cancel = true;
-            return Ok(report);
-        }
-        if let Some(vision) = &mut self.vision {
-            if !vision.begin(s, self.spec, prompt, budget.max_new(), images, &cancelled)? {
-                kept.stopped(s, prompt, &ids, &lane, true)?;
-                report.stopped_by_cancel = true;
-                return Ok(report);
-            }
-        }
-        let mut lookup =
-            use_lookup.then(|| SuffixLookup::new(host));
-        if let Some(index) = &mut lookup {
-            index.push_committed(&prompt[..resume])?;
-        }
-        // the device state is one a later request can go on from
-        let mut consistent = true;
         let single = cfg!(feature = "q4-direct-single") && adaptive && !host && use_lookup;
-        let mut pending_proposal = Proposal::Empty;
+        // (a prompt read again under another dose keeps them)
+        let mut pictures = None;
         let mut hits = vec![0u64; k];
         let mut attempts = vec![0u64; k];
         let propose_next = |s: &mut Session<'_, '_>,
@@ -584,122 +568,295 @@ impl Resident<'_, '_> {
             ))
         };
         let near = s.near;
-        while lane.pos < prompt.len() {
-            if cancelled() {
-                kept.stopped(s, prompt, &ids, &lane, consistent)?;
-                report.stopped_by_cancel = true;
-                return Ok(report);
+        let mut lane;
+        let mut lookup;
+        let mut pending_proposal;
+        'prompt_pass: loop {
+            if let Some(st) = s.steer.as_mut() {
+                st.set_dose(s.s, s.lease, active_dose)?;
             }
-            let from = lane.pos;
-            let on_image = |pos: usize, n: usize| self.vision.as_ref().is_some_and(|v| v.overlaps(pos, n));
-            let block = |from: usize, settled: bool| {
-                let keep = if primed { kept.next(&plan, from) } else { None };
-                // (a load without the programs that read in place gives those rows to the narrow steps,
-                // which add the same numbers in the same order)
-                let wide = if from < edge && !near { &[][..] } else { &wide };
-                next_block(prompt, from, lane.limit, wide, settled, keep, edge, on_image)
+            let ids = build_marks(active_dose);
+            let probe_prefix_only = auto_probe.is_some_and(|(_, vrow)| vrow + 1 < prompt.len());
+            let begin_prompt = match auto_probe {
+                Some((_, vrow)) if probe_prefix_only => &prompt[..=vrow],
+                _ => prompt,
             };
-            let (input, n) = block(from, lane.settled())?;
-            let residual = match self.vision.as_ref().filter(|v| v.overlaps(from, n)) {
-                Some(tower) => Some(tower.residual(s, from, &input)?),
-                None => None,
-            };
-            let last = lane.pos + n == prompt.len();
-            // The tile this one leads to when it settles the lane. Another one reads its own rows.
-            let next = if last { None } else { block(from + n, true).ok().map(|(tile, _)| tile) };
-            let mut r = if s.block.as_ref().is_some_and(|b| b.rows == input.len()) {
-                match s.read_block(&lane, &input, next, &cancelled)? {
-                    Some(r) => r,
-                    None => {
-                        kept.stopped(s, prompt, &ids, &lane, consistent)?;
-                        report.stopped_by_cancel = true;
-                        return Ok(report);
+            // Allow prefix reuse up to `vrow` even when `back > 0` (`probe_prefix_only`): passing
+            // `&prompt[..=vrow]` guarantees `plan.resume <= vrow`, so reuse never skips `vrow`.
+            let begin_wanted = params.cache_prompt && !steer_tainted;
+            // TODO(rusty-bends-overhaul): no prompt starts from its first row while the rows are `unsure`, and
+            // none is cleared that is still to go to host memory.
+            s.old_rows.begin();
+            if s.old_rows.bad() {
+                self.draft.clear_rows(s)?;
+            }
+            let (plan, restored) = kept.begin(s, begin_prompt, &ids, begin_wanted)?;
+            lane = match restored {
+                Some(lane) => lane,
+                None => {
+                    if s.old_rows.unsure() {
+                        kept.before_step(s, usize::MAX)?;
+                        self.draft.clear_rows(s)?;
                     }
+                    self.draft.fresh(s)?
                 }
-            } else {
-                s.step_with(&mut lane, &input, residual.as_deref(), Some(n), next)?
             };
-            if let Some(index) = &mut lookup { index.push_committed(&input[..n])?; }
-            let committed = lane.pos + n;
-            s.live.prefill_progress(committed as u64);
-            // TODO(rusty-bends-overhaul): a position is kept only behind a full block that is not
-            // the prompt's last and that the loaded drafter reads too.
-            let eligible = keeps_position(committed, kept.tile(), last, primed);
-            if cancelled() || progress(committed)? {
-                // The target has run this block. The drafter reads it too before the stop, so the
-                // request that asks again goes on behind it. (A stopping server launches no more.)
-                let whole = eligible && !crate::signals::term_requested();
-                if whole {
-                    if let Some(draft) = flash {
-                        draft.propose(s, &lane, &r, n, true, true)?;
-                    }
-                    lane.advance(&input, n)?;
-                    s.settle(&mut lane, input.len())?;
-                    kept.drained(s, &plan, from, &lane, true)?;
-                }
-                kept.stopped(s, prompt, &ids, &lane, whole)?;
-                report.stopped_by_cancel = true;
-                return Ok(report);
+            let edge = s.in_place;
+            lane.edge = edge;
+            let resume = lane.pos;
+            if plan.resume != resume as u64 {
+                return Err("a Direct prefix resume left the lane elsewhere".into());
             }
-            let anchor = if last && !budget.is_exhausted() {
-                let block_shortlists = s.extract_shortlists(reader.remote, input.len())?;
-                let sl = block_shortlists.as_deref().map(|v| &v[n - 1]);
-                s.pick(&mut reader, r.tokens[n - 1], input.len(), lane.odd, n - 1, sl)?
-            } else {
-                r.tokens[n - 1]
-            };
-            r.replace(n - 1, anchor);
-            if last && !budget.is_exhausted() {
-                if let Some(index) = &mut lookup { index.push_committed(&[anchor])?; }
+            report.reused_tokens = plan.resume;
+            report.prefix_common = plan.lcp.max(plan.resume);
+            if resume > 0 {
+                s.live.set_cached(plan.resume);
             }
-            if let Some(draft) = flash.filter(|_| k > 0
-                && (!last
-                    || (budget.remaining() > 1
-                        && !eos(params, self.spec, anchor)
-                        && width_for_ctx(k, committed, lane.limit) > 1
-                        && !cancelled())))
-            {
-                if !last {
-                    draft.propose(s, &lane, &r, n, true, true)?;
+            if let Some(tap) = taps.as_deref_mut() {
+                tap.begin(s, prompt.len(), params, resume)?;
+            }
+            let progress = |n: usize| -> Result<bool> {
+                Ok(if let Some(r) = remote {
+                    r.prompt_progress(n as u64, resume as u64)?
                 } else {
-                    pending_proposal = propose_next(s, &lane, &r, n, true, anchor, committed, budget.remaining() - 1, &mut lookup)?;
+                    false
+                })
+            };
+            if cancelled() || progress(resume)? {
+                if steer_tainted {
+                    kept.spoiled();
+                } else {
+                    kept.stopped(s, prompt, &ids, &lane, !probe_prefix_only)?;
                 }
+                report.stopped_by_cancel = true;
+                return Ok(report);
             }
-            lane.advance(&input, n)?;
-            if !last {
-                s.settle(&mut lane, input.len())?;
-            }
-            kept.drained(s, &plan, from, &lane, eligible)?;
-            consistent = eligible;
-            if last {
-                // generation writes behind the prompt only, and never a slot
-                kept.finished(prompt, &ids);
-            }
-            if last && !budget.is_exhausted() {
-                // TODO(rusty-bends-overhaul): a successful host ROW needs one
-                // matching BLOCK before DONE, even if shutdown intervenes.
-                // A local draw or a greedy worker has no pending host pick.
-                let stopping = cancelled();
-                if stopping && reader.remote.is_none() {
+            if let Some(vision) = self.vision.as_mut().filter(|_| !images.is_empty() && pictures.is_none()) {
+                pictures = vision.begin(s, self.spec, prompt, images, &cancelled)?;
+                if pictures.is_none() {
+                    if steer_tainted {
+                        kept.spoiled();
+                    } else {
+                        kept.stopped(s, prompt, &ids, &lane, !probe_prefix_only)?;
+                    }
                     report.stopped_by_cancel = true;
                     return Ok(report);
                 }
-                report.generated_tokens.push(anchor);
-                report.stopped_by_eos = eos(params, self.spec, anchor);
-                budget.record_emitted(1);
-                if let Some(tap) = taps.as_deref_mut() {
-                    tap.commit(s, start, 0, prompt.len(), 1)?;
-                }
-                if let Some(r) = remote {
-                    let stop = r.block(&[anchor], 0, params.insight.as_ref())?;
-                    report.stopped_by_cancel = stopping || stop;
-                } else {
-                    if let Some(tap) = fusion.filter(|_| flash.is_some()) {
-                        tap.committed(&[anchor], 0);
+            }
+            lane.pictures.clone_from(&pictures);
+            lookup = use_lookup.then(|| SuffixLookup::new(host));
+            if let Some(index) = &mut lookup {
+                index.push_committed(&prompt[..resume])?;
+            }
+            // the device state is one a later request can go on from
+            let mut consistent = !steer_tainted && !probe_prefix_only;
+            pending_proposal = Proposal::Empty;
+            while lane.pos < prompt.len() {
+                if cancelled() {
+                    if steer_tainted {
+                        kept.spoiled();
+                    } else {
+                        kept.stopped(s, prompt, &ids, &lane, consistent)?;
                     }
-                    token(anchor)?;
+                    report.stopped_by_cancel = true;
+                    return Ok(report);
+                }
+                // Check live steering update before launching the next prompt tile.
+                if let Some(st) = s.steer.as_mut() {
+                    let (ov, next_dose) = read_live_steer(st, active_dose, steer_local_verdict);
+                    if ov {
+                        auto_probe = None;
+                        if next_dose.to_bits() != active_dose.to_bits() {
+                            st.set_dose(s.s, s.lease, next_dose)?;
+                            active_dose = next_dose;
+                            steer_tainted = true;
+                            consistent = false;
+                        }
+                    }
+                }
+                let from = lane.pos;
+                let block = |from: usize, settled: bool| {
+                    let keep = if primed && !steer_tainted { kept.next(&plan, from) } else { None };
+                    // (a load without the programs that read in place gives those rows to the narrow steps,
+                    // which add the same numbers in the same order)
+                    let wide = if from < edge && !near { &[][..] } else { &wide };
+                    prompt_block(prompt, from, lane.limit, wide, settled, keep, edge)
+                };
+                let (input, n) = block(from, lane.settled())?;
+                let last = lane.pos + n == prompt.len();
+                // The tile this one leads to when it settles the lane. Another one reads its own rows.
+                let next = if last { None } else { block(from + n, true).ok().map(|(tile, _)| tile) };
+                let mut r = if s.block.as_ref().is_some_and(|b| b.rows == input.len()) {
+                    match s.read_block(&lane, &input, next, &cancelled)? {
+                        Some(r) => r,
+                        None => {
+                            if steer_tainted {
+                                kept.spoiled();
+                            } else {
+                                kept.stopped(s, prompt, &ids, &lane, consistent)?;
+                            }
+                            report.stopped_by_cancel = true;
+                            return Ok(report);
+                        }
+                    }
+                } else {
+                    s.step_with(&mut lane, &input, Some(n), next)?
+                };
+                let committed = lane.pos + n;
+                s.live.prefill_progress(committed as u64);
+                // Evaluate Mode::Auto prompt verdict BEFORE PREFILL_PROGRESS ACK and BEFORE any
+                // token pick so: (a) an armed verdict resets parent progress cleanly via
+                // STEER_VERDICT before Pass 1 restarts from row 0, and (b) no live dose update
+                // can interleave between the drained probe tile and the verdict decision.
+                if let Some((reading, vrow)) = auto_probe {
+                    if vrow >= from && vrow < committed {
+                        if cancelled() {
+                            if steer_tainted {
+                                kept.spoiled();
+                            } else {
+                                kept.stopped(s, prompt, &ids, &lane, consistent)?;
+                            }
+                            report.stopped_by_cancel = true;
+                            return Ok(report);
+                        }
+                        let st = s.steer.as_ref().ok_or("auto steering without device state")?;
+                        let verdict = st.eval_auto(s.s, s.lease, reading, vrow - from)?;
+                        steer_local_verdict = Some(verdict.armed);
+                        auto_probe = None;
+                        if let Some(r) = remote {
+                            r.steer_verdict(verdict.armed)?;
+                        } else if let Some(req) = params.steer.as_ref() {
+                            req.set_verdict(verdict.armed);
+                        }
+                        // Only a served worker can receive an asynchronous live POST /gaudium/patch
+                        // override; a local CLI run has no live override and must not taint its own
+                        // armed replay.
+                        let live_override = remote.and_then(|r| {
+                            r.steer_live_overridden().then(|| {
+                                f32::from_bits(r.steer_dose_cell().load(std::sync::atomic::Ordering::Acquire))
+                            })
+                        });
+                        if let Some(live_dose) = live_override {
+                            if live_dose.to_bits() != active_dose.to_bits() {
+                                kept.spoiled();
+                                steer_tainted = true;
+                                active_dose = live_dose;
+                                continue 'prompt_pass;
+                            }
+                        } else if verdict.armed && verdict.dose != 0.0 {
+                            kept.stopped(s, prompt, &ids, &lane, false)?;
+                            active_dose = verdict.dose;
+                            continue 'prompt_pass;
+                        }
+                    }
+                }
+                // Check cancellation / PREFILL ACK right after the tile drains (and after any
+                // auto verdict on this tile). Any live dose update piggybacked on the ACK arrives
+                // here, BEFORE the next tile or decode step.
+                let ack_cancel = cancelled() || progress(committed)?;
+                if let Some(st) = s.steer.as_mut() {
+                    let (ov, next_dose) = read_live_steer(st, active_dose, steer_local_verdict);
+                    if ov {
+                        auto_probe = None;
+                        if next_dose.to_bits() != active_dose.to_bits() {
+                            st.set_dose(s.s, s.lease, next_dose)?;
+                            active_dose = next_dose;
+                            steer_tainted = true;
+                        }
+                    }
+                }
+                // TODO(rusty-bends-overhaul): a position is kept only behind a full block that is not
+                // the prompt's last, lies within `begin_prompt`, and that the loaded drafter reads
+                // too, and never behind mixed doses.
+                let eligible = !steer_tainted
+                    && committed <= begin_prompt.len()
+                    && keeps_position(committed, kept.tile(), last, primed);
+                if ack_cancel {
+                    if steer_tainted {
+                        kept.spoiled();
+                    } else {
+                        // The target has run this block. The drafter reads it too before the stop, so the
+                        // request that asks again goes on behind it. (A stopping server launches no more.)
+                        let whole = eligible && !crate::signals::term_requested();
+                        if whole {
+                            if let Some(draft) = flash {
+                                draft.propose(s, &lane, &r, n, true, true)?;
+                            }
+                            lane.advance(&input, n)?;
+                            s.settle(&mut lane, input.len())?;
+                            kept.drained(s, &plan, from, &lane, true)?;
+                        }
+                        kept.stopped(s, prompt, &ids, &lane, whole)?;
+                    }
+                    report.stopped_by_cancel = true;
+                    return Ok(report);
+                }
+                if let Some(index) = &mut lookup { index.push_committed(&input[..n])?; }
+                let anchor = if last && !budget.is_exhausted() {
+                    let block_shortlists = s.extract_shortlists(reader.remote, input.len())?;
+                    let sl = block_shortlists.as_deref().map(|v| &v[n - 1]);
+                    s.pick(&mut reader, r.tokens[n - 1], input.len(), lane.odd, n - 1, sl)?
+                } else {
+                    r.tokens[n - 1]
+                };
+                r.replace(n - 1, anchor);
+                if last && !budget.is_exhausted() {
+                    if let Some(index) = &mut lookup { index.push_committed(&[anchor])?; }
+                }
+                if let Some(draft) = flash.filter(|_| k > 0
+                    && (!last
+                        || (budget.remaining() > 1
+                            && !eos(params, self.spec, anchor)
+                            && width_for_ctx(k, committed, lane.limit) > 1
+                            && !cancelled())))
+                {
+                    if !last {
+                        draft.propose(s, &lane, &r, n, true, true)?;
+                    } else {
+                        pending_proposal = propose_next(s, &lane, &r, n, true, anchor, committed, budget.remaining() - 1, &mut lookup)?;
+                    }
+                }
+                lane.advance(&input, n)?;
+                if !last {
+                    s.settle(&mut lane, input.len())?;
+                }
+                kept.drained(s, &plan, from, &lane, eligible)?;
+                consistent = eligible;
+                if last {
+                    if steer_tainted {
+                        kept.spoiled();
+                    } else {
+                        // generation writes behind the prompt only, and never a slot
+                        kept.finished(prompt, &ids);
+                    }
+                }
+                if last && !budget.is_exhausted() {
+                    // TODO(rusty-bends-overhaul): a successful host ROW needs one
+                    // matching BLOCK before DONE, even if shutdown intervenes.
+                    // A local draw or a greedy worker has no pending host pick.
+                    let stopping = cancelled();
+                    if stopping && reader.remote.is_none() {
+                        report.stopped_by_cancel = true;
+                        return Ok(report);
+                    }
+                    report.generated_tokens.push(anchor);
+                    report.stopped_by_eos = eos(params, self.spec, anchor);
+                    budget.record_emitted(1);
+                    if let Some(tap) = taps.as_deref_mut() {
+                        tap.commit(s, start, 0, prompt.len(), 1)?;
+                    }
+                    if let Some(r) = remote {
+                        let stop = r.block(&[anchor], 0, params.insight.as_ref())?;
+                        report.stopped_by_cancel = stopping || stop;
+                    } else {
+                        if let Some(tap) = fusion.filter(|_| flash.is_some()) {
+                            tap.committed(&[anchor], 0);
+                        }
+                        token(anchor)?;
+                    }
                 }
             }
+            break 'prompt_pass;
         }
         let first = Instant::now();
         report.ttft_ms = first.duration_since(start).as_secs_f64() * 1000.;
@@ -780,6 +937,16 @@ impl Resident<'_, '_> {
             if cancelled() {
                 report.stopped_by_cancel = true;
                 break;
+            }
+            // Check live steering updates at the top of EVERY decode iteration (including when
+            // `ready` is `Some` under NIC readouts / `host.while_delivering`). Any step in `ready`
+            // has already drained, so updating the device dose cell here applies to the next launch.
+            if let Some(st) = s.steer.as_mut() {
+                let (ov, next_dose) = read_live_steer(st, active_dose, steer_local_verdict);
+                if ov && next_dose.to_bits() != active_dose.to_bits() {
+                    st.set_dose(s.s, s.lease, next_dose)?;
+                    active_dose = next_dose;
+                }
             }
             let mut r = match ready.take() {
                 Some(verified) => verified,
@@ -1011,16 +1178,14 @@ mod tests {
     fn read_saving(table: &mut PrefixCache, prompt: &[i32], images: &[ImageId], wide: &[usize], limit: usize, due: Option<u64>) -> (usize, Vec<(usize, usize, usize)>) {
         let tile = table.tile() as usize;
         let plan = table.plan(prompt, images, true, false);
-        let on_image = |pos: usize, n: usize| images.iter().any(|im| pos < (im.start + im.len) as usize && (im.start as usize) < pos + n);
         let (mut pos, mut settled, mut blocks) = (plan.resume as usize, false, Vec::new());
         let mut kept = 0;
         // (a request that resumes at the row saves the state it starts from)
         let mut saved = due.is_none_or(|row| row <= plan.resume);
         while pos < prompt.len() {
             let keep = next_capture(&plan, tile as u64, pos as u64).map(|at| at as usize);
-            let (input, n) = next_block(prompt, pos, limit, wide, settled || pos == 0, keep, EDGE, on_image).unwrap();
+            let (input, n) = prompt_block(prompt, pos, limit, wide, settled || pos == 0, keep, EDGE).unwrap();
             assert_eq!(input[..n], prompt[pos..pos + n]);
-            assert!(input.len() <= 8 || !on_image(pos, input.len()), "an image row in a {}-row tile", input.len());
             assert!(pos + input.len() <= limit);
             let (from, end) = (pos, pos + n);
             let eligible = keeps_position(end, tile, end == prompt.len(), true);
@@ -1101,8 +1266,8 @@ mod tests {
         }
     }
 
-    // An image leaves the cursor anywhere on a multiple of 8. The next turn still goes on near
-    // the end of the held prompt, so behind the image as soon as a block of text follows it.
+    // A picture goes in the tiles of a text of that length. The next turn goes on near the end of the
+    // held prompt, so behind the picture as soon as a block of text follows it.
     #[test]
     fn a_follow_up_resumes_behind_an_image_wherever_it_ends() {
         let wide = [32, 64, 256];
@@ -1125,9 +1290,8 @@ mod tests {
                 assert_eq!(resume, last, "image {start}..{end} of {len} rows");
                 // a full block of text behind the image: the image is not read again
                 assert!(len < end.next_multiple_of(grid) + grid || resume >= end);
-                // behind the image at most one pass over the grid runs in 8- and 32-row tiles
-                let narrow = blocks.iter().filter(|b| b.0 >= end && b.0 < last && b.1 < 64).count();
-                assert!(narrow <= 8, "{narrow} narrow tiles behind the image {start}..{end}");
+                // as in a text, narrow tiles read only the end of the prompt
+                assert!(blocks.iter().all(|b| b.1 >= 64 || b.0 >= last), "narrow tiles about the picture {start}..{end}");
 
                 // another question on the same image, new from the first token behind it (the one
                 // that closes the image): on from less than a block before the image's end
@@ -1154,12 +1318,8 @@ mod tests {
         let limit = 8_192;
         for wide in [&[32, 64][..], &[64], &[32], &[32, 64, 256], &[32, 64, 512], &[32, 64, 512, 2048], &[32, 64, 128, 256, 512]] {
             let grid = kept::grid(wide.iter().map(|&w| w as u64), wide.len() == 2) as usize;
-            for (len, image) in (1..700).step_by(7).map(|n| (n, 0..0)).chain([(limit - 5, 0..0), (limit, 0..0)])
-                .chain((0..72).flat_map(|off| [(1_500 + off, 20 + off..420 + off), (1_203, 300 + off..1_100), (900, 100..801 + off), (6_500 + off, 1_100 + off..1_300 + off)]))
-            {
+            for len in (1..700).step_by(7).chain([limit - 5, limit]).chain((0..72).flat_map(|off| [1_500 + off, 6_500 + off])) {
                 let prompt = vec![1; len];
-                let on_image = |pos: usize, n: usize| pos < image.end && image.start < pos + n;
-                // (from the start of a chunk to one that the image crosses)
                 let positions = [0, 512, 1_024, 4_096][len % 4];
                 let edge = positions;
                 // `(block form, group of four, read in place)` of every row from `resume`, a tile ending on every
@@ -1169,12 +1329,12 @@ mod tests {
                     while pos < len {
                         let step = grid * every;
                         let keep = (every > 0).then(|| (pos + 1).next_multiple_of(step.max(1))).filter(|&at| at < len);
-                        let (input, n) = next_block(&prompt, pos, limit, wide, settled, keep, edge, on_image).unwrap();
+                        let (input, n) = prompt_block(&prompt, pos, limit, wide, settled, keep, edge).unwrap();
                         let block = input.len() > 8;
                         assert!(!block || pos.is_multiple_of(4));
                         // a tile reads the cache in place when it ends before the edge
                         let in_place = block && serves(edge as u64, pos, input.len());
-                        assert!(!block || in_place || pos >= edge, "{len} rows, image {image:?}: a tile from {pos} over {edge}");
+                        assert!(!block || in_place || pos >= edge, "{len} rows: a tile from {pos} over {edge}");
                         rows.extend((pos..pos + n).map(|row| Some((block, if block { row / 4 } else { 0 }, in_place))));
                         (pos, settled) = (pos + n, block);
                     }
@@ -1182,10 +1342,10 @@ mod tests {
                 };
                 let cold = pass(0, 0);
                 for every in [1, 2, 3, 7] {
-                    assert_eq!(pass(0, every), cold, "{len} rows, image {image:?}, {wide:?}, every {every}");
+                    assert_eq!(pass(0, every), cold, "{len} rows, {wide:?}, every {every}");
                 }
                 for resume in (grid..len).step_by(grid) {
-                    assert_eq!(pass(resume, 0)[resume..], cold[resume..], "{len} rows, image {image:?}, {wide:?}, from {resume}");
+                    assert_eq!(pass(resume, 0)[resume..], cold[resume..], "{len} rows, {wide:?}, from {resume}");
                 }
             }
         }
@@ -1207,7 +1367,7 @@ mod tests {
     }
 
     #[test]
-    fn image_tiles_can_leave_an_eight_aligned_tail_in_wide_prefill() {
+    fn a_prompt_goes_on_from_any_multiple_of_eight_in_wide_prefill() {
         for pos in (4096-64..4096).step_by(8) {
             for end in pos+1..=4096 {
                 let mut cursor = pos;

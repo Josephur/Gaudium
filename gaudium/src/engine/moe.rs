@@ -1678,8 +1678,7 @@ pub(crate) mod tests {
     };
     use crate::synapse::graph::GraphBuilder;
 
-    pub(crate) fn qwen36_moe_spec() -> ModelSpec {
-        let cfg = r#"{
+    pub(crate) const QWEN36_MOE_CONFIG: &str = r#"{
           "architectures": ["Qwen3_5MoeForConditionalGeneration"],
           "model_type": "qwen3_5_moe",
           "quantization_config": {"quant_method": "fp8", "fmt": "e4m3", "weight_block_size": [128, 128]},
@@ -1706,7 +1705,9 @@ pub(crate) mod tests {
             "rope_parameters": {"rope_theta": 10000000, "partial_rotary_factor": 0.25}
           }
         }"#;
-        ModelSpec::from_config_json(cfg).unwrap()
+
+    pub(crate) fn qwen36_moe_spec() -> ModelSpec {
+        ModelSpec::from_config_json(QWEN36_MOE_CONFIG).unwrap()
     }
 
     #[test]

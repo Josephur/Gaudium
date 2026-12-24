@@ -251,6 +251,11 @@ impl MemReport {
         self.cats.total_bytes()
     }
 
+    /// Bytes of the parts whose name begins with one of `names`.
+    pub fn bytes_of(&self, names: &[&str]) -> u64 {
+        self.parts.iter().flatten().filter(|(part, _)| names.iter().any(|n| part.starts_with(n))).map(|(_, p)| p.sum.total_bytes()).sum()
+    }
+
     /// Bytes of one named part across the categories it appears in.
     pub fn part_bytes(&self, part: &str) -> u64 {
         self.parts

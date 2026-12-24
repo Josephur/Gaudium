@@ -205,6 +205,7 @@ pub(super) fn build_embed_harness(
             format: OutputFormat::default(),
             suppressed: Vec::new(),
             begin_id: None,
+            images_left_out: None,
             gen_defaults: SamplerDefaults::FALLBACK,
             vision: None,
             n_ctx_train,

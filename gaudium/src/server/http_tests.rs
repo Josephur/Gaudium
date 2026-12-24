@@ -426,6 +426,7 @@ fn harness_with(
             gemma_closes_thought: false,
             suppressed: Vec::new(),
             begin_id: None,
+            images_left_out: None,
             gen_defaults: SamplerDefaults::FALLBACK,
             vision: None,
             n_ctx_train: None,
@@ -1373,6 +1374,7 @@ fn model_harness_edit(
         gemma_closes_thought: false,
         suppressed: Vec::new(),
         begin_id: None,
+        images_left_out: None,
         gen_defaults: m.gen_defaults,
         vision: None,
         n_ctx_train: None,
@@ -1533,6 +1535,7 @@ fn media_harness(max_patches: u64, max_tokens: u64, audio: Option<audio_in::Audi
         gemma_closes_thought: false,
         suppressed: Vec::new(),
         begin_id: None,
+        images_left_out: None,
         gen_defaults: m.gen_defaults,
         vision: Some(
             VisionServe::new(vs, max_patches, max_tokens, MediaLimits::default()).unwrap(),
@@ -3206,7 +3209,7 @@ fn a_direct_request_bans_the_tokens_its_model_suppresses() {
     };
     assert_eq!(banned(&mut h, ""), "0.", "the graph engines do not suppress tokens");
     let state = Arc::get_mut(&mut h.state).unwrap();
-    let worker = direct::Route::Glimmer { h6: "unused".into(), profile: None, bytes: 1 };
+    let worker = direct::Route::Glimmer { h6: "unused".into(), profile: None, bytes: 1, beside: None };
     state.comparison = Some(direct::Comparison::Aliases([(id, worker)].into()));
     assert_eq!(banned(&mut h, ""), "2.");
     // a request's own bias cannot bring one back, and keeps its other entries
@@ -3326,7 +3329,7 @@ fn direct_gemma4_lanes_take_a_request_without_drafts() {
     let ask = r#","temperature":0,"gaudium_method":"0""#;
     let (status, v) = h.chat(ask);
     assert_eq!(status, 400, "{}", v.dump());
-    let worker = direct::Route::Glimmer { h6: "unused".into(), profile: None, bytes: 1 };
+    let worker = direct::Route::Glimmer { h6: "unused".into(), profile: None, bytes: 1, beside: None };
     let state = Arc::get_mut(&mut h.state).unwrap();
     state.comparison = Some(direct::Comparison::Aliases([(id, worker)].into()));
     h.script("t\n</think>\n\nplain={plain}");
@@ -3708,6 +3711,82 @@ fn listed_input_modalities(h: &Harness) -> Vec<String> {
         JsonValue::Array(a) => a.iter().map(|m| m.as_str().unwrap().to_string()).collect(),
         other => panic!("input_modalities is not a list: {}", other.dump()),
     }
+}
+
+/// Several Direct lanes of a dense Qwen3 draft in one step of one width: they take it from the widths
+/// the server plans for one lane, also with a drafter of longer blocks. Without it in the user's own
+/// list the load refuses, and lookup rows are refused by name.
+#[test]
+fn several_direct_qwen3_lanes_draft_without_a_width_from_the_user() {
+    let dir = std::env::temp_dir().join(format!("gaudium-lanes-width-{}", std::process::id()));
+    let drafter = dir.join("T-DSpine-b16");
+    std::fs::create_dir_all(&drafter).unwrap();
+    std::fs::write(dir.join("config.json"), crate::vision::test_util::QWEN38_27B_CONFIG).unwrap();
+    std::fs::write(drafter.join("config.json"), crate::engine::qwen3::spec::readout::tests::DSPINE_27B).unwrap();
+    let plan = |lanes: u32, asked: &[u64]| {
+        let mut cfg = harness().state.cfg.clone();
+        let own = ModelRunOptions {
+            draft_model: Some(drafter.clone()),
+            direct_family: Some(ModelFamily::Qwen35Dense),
+            parallel: Some(lanes.into()),
+            ..ModelRunOptions::default()
+        };
+        (cfg.per_model, cfg.draft_k) = (vec![("a".into(), own)], asked.to_vec());
+        let (mut q, _) = engine_config_of(&cfg, "a", &dir, 8192);
+        assert_eq!(q.lanes, u64::from(lanes));
+        let (h6, profile, bytes) = (PathBuf::new(), None, 0);
+        if lanes > 1 { direct::Route::Q3Batch { h6, profile, bytes, beside: None } } else { direct::Route::DSpine { h6, profile, bytes, images: false } }.configure(&mut q);
+        q
+    };
+    let widths = |q: &crate::engine::EngineConfig| q.spec.as_ref().unwrap().draft_k.clone();
+    assert_eq!(widths(&plan(1, &[])), [7, 15]);
+    for asked in [&[][..], &[7], &[7, 15]] {
+        assert_eq!(widths(&plan(4, asked)), [7], "{asked:?}");
+    }
+    let other = plan(4, &[15]);
+    assert_eq!(widths(&other), [15]);
+    let why = crate::engine::qwen3::direct::serving_bytes(&other, false).unwrap_err();
+    assert!(why.contains("proposes 7 tokens a step, not [15]"), "{why}");
+    // the checks of a server start, one after another
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use direct::DirectAliases;
+        let h6 = dir.join("h6");
+        std::fs::write(&h6, b"h6").unwrap();
+        let ids = ["a".to_string()];
+        let start = |lanes: u64, drafter: &Path, vision: bool| {
+            let mut cfg = harness().state.cfg.clone();
+            cfg.vision = vision;
+            cfg.models = vec![ModelSpecEntry { id: "a".into(), dir: dir.clone() }];
+            cfg.per_model = vec![("a".into(), ModelRunOptions { draft_model: Some(drafter.into()), parallel: Some(lanes), max_ctx: Some(lanes * 8192), ..Default::default() })];
+            let one = || Some(DirectAliases { ids: &ids, h6: h6.clone(), profile: None });
+            let owners = [one(), None, None, None, None];
+            direct::prepare(&mut cfg, owners.each_ref().map(Option::as_ref))?;
+            super::check_draft_k_target(&cfg)?;
+            direct::routes_of(&cfg, owners, None, None, false)?["a"].check_memory("a", Some(96 << 30))
+        };
+        let flash = dir.join("T-DFlash2");
+        std::fs::create_dir_all(&flash).unwrap();
+        std::fs::write(flash.join("config.json"), r#"{
+          "architectures": ["DFlash2DraftModel"], "is_causal": true,
+          "hidden_size": 5120, "vocab_size": 248320, "num_hidden_layers": 5, "intermediate_size": 17408,
+          "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128, "rms_norm_eps": 1e-06,
+          "rope_theta": 10000000, "sliding_window": 2048,
+          "dflash_config": {"block_size": 8, "conv_group_size": 16, "conv_kernel_size": 2, "mask_token_id": 248070,
+            "selector_rank": 256, "selector_top_k": 16, "target_layer_ids": [5, 19, 33, 47, 61]}
+        }"#).unwrap();
+        for lanes in [1, 2, 4, 8] {
+            for (name, own) in [("DSpine", &drafter), ("DFlash2", &flash)] {
+                assert_eq!(start(lanes, own, false), Ok(()), "{lanes} lanes with {name}");
+            }
+        }
+        // images and a drafter together
+        std::fs::write(dir.join("preprocessor_config.json"), crate::vision::test_util::QWEN38_27B_PREPROCESSOR).unwrap();
+        assert_eq!(start(4, &drafter, true), Ok(()));
+        let e = start(9, &drafter, false).unwrap_err();
+        assert!(e.contains("up to 8 with a drafter"), "{e}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Which served models get a vision tower, and what a load of them is configured with.
@@ -4679,6 +4758,7 @@ fn lane_harness_family(n: usize, family: ModelFamily) -> Harness {
         gemma_closes_thought: false,
         suppressed: Vec::new(),
         begin_id: None,
+        images_left_out: None,
         gen_defaults: m.gen_defaults,
         vision: None,
         n_ctx_train: None,
@@ -4768,12 +4848,13 @@ fn slots_and_description_distinguish_kv_cache_with_identical_weights() {
     assert_eq!(s(&planned, &["0", "kv_cache"]), "bf16");
     facts.from_engine = true;
     facts.fp8_weights = true;
-    for (dtype, flag, label) in [
-        (KvK8v4, "k8v4", "FP8 K / INT4 V"),
-        (KvFp8, "fp8", "FP8"),
-        (KvBf16, "bf16", "BF16"),
+    for (dtype, values, flag, label) in [
+        (KvK8v4, false, "k8v4", "FP8 K / INT4 V"),
+        (KvFp8, false, "fp8", "FP8"),
+        (KvBf16, true, "bf16-fp8", "BF16 keys, FP8 values"),
+        (KvBf16, false, "bf16", "BF16"),
     ] {
-        facts.kv_dtype = dtype;
+        (facts.kv_dtype, facts.fp8_values) = (dtype, values);
         h.state.slot.lock().unwrap().facts = Some(facts.clone());
         let (status, props) = h.get("/props");
         assert_eq!(status, 200);
@@ -5216,6 +5297,7 @@ fn failed_eager_prepare_teardown_blocks_subsequent_opens() {
         gemma_closes_thought: false,
         suppressed: Vec::new(),
         begin_id: None,
+        images_left_out: None,
         gen_defaults: m.gen_defaults,
         vision: None,
         n_ctx_train: None,
@@ -5350,6 +5432,7 @@ fn failed_engine_drop_with_card_queue_keeps_lock_stuck_without_unlocking() {
         gemma_closes_thought: false,
         suppressed: Vec::new(),
         begin_id: None,
+        images_left_out: None,
         gen_defaults: m.gen_defaults,
         vision: None,
         n_ctx_train: None,
@@ -6034,6 +6117,7 @@ fn two_model_harness() -> Harness {
         gemma_closes_thought: false,
         suppressed: Vec::new(),
         begin_id: None,
+        images_left_out: None,
         gen_defaults: m.gen_defaults,
         vision: None,
         n_ctx_train: None,
@@ -6070,7 +6154,7 @@ fn a_model_that_does_not_fit_is_refused_by_itself() {
     cfg.models = [&first, "other"].map(|id| ModelSpecEntry { id: id.to_string(), dir: dir.clone() }).to_vec();
     let card = 100 << 30;
     let of = |sizes: [u64; 2]| {
-        let route = |bytes| Route::Glimmer { h6: "unused".into(), profile: None, bytes };
+        let route = |bytes| Route::Glimmer { h6: "unused".into(), profile: None, bytes, beside: None };
         Comparison::Aliases([(first.clone(), route(sizes[0])), ("other".into(), route(sizes[1]))].into())
     };
     assert!(launch_checks(&cfg, Some(card), Some(&of([1, 1]))).unwrap().is_empty());
@@ -6126,6 +6210,212 @@ fn a_wrong_option_ends_the_start_and_a_large_plan_does_not() {
     let e = start(own(16, 16 * 262_144)).unwrap().unwrap_err();
     assert!(e.starts_with("Direct alias gemma: ") && e.contains("16 lanes of 262144 positions do not fit"), "{e}");
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// Images that are only the server's default give way to the context, the lanes and the drafter: a command
+/// line that loaded before its model read images still loads, and tells the firmware check of its lanes.
+/// Those the model asks for itself do not.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn images_by_default_give_way_and_images_asked_for_are_refused_with_the_numbers() {
+    use crate::engine::direct_hbm::SCAL_POOLS;
+    use crate::verified::VisDevice::VisCard;
+    use direct::{DirectAliases, Route};
+    let dir = std::env::temp_dir().join(format!("gaudium-left-out-{}", std::process::id()));
+    let request = crate::engine::qwen4::direct::fp8_request(&dir);
+    crate::engine::qwen4::direct::add_tower(&dir);
+    let h6 = dir.join("h6");
+    fs::write(&h6, b"h6").unwrap();
+    let ids = ["q4".to_string()];
+    let checks = std::cell::Cell::new(0);
+    // as the server starts, and as it plans the same settings again
+    let start = |mut cfg: ServerConfig, card: Option<u64>| {
+        let q4 = Some(DirectAliases { ids: &ids, h6: h6.clone(), profile: None });
+        let owners = [None, q4, None, None, None];
+        direct::prepare(&mut cfg, owners.each_ref().map(Option::as_ref)).unwrap();
+        let ready = || { checks.set(checks.get() + 1); Ok(()) };
+        let routes = direct::planned_routes(&mut cfg, owners, [None, None], Some(&ready), card).unwrap();
+        let bytes = if let Route::Q4Batch { bytes, .. } = &routes["q4"] { *bytes } else { 0 };
+        (cfg, bytes, routes["q4"].check_memory("q4", card))
+    };
+    let base = harness().state.cfg.clone();
+    let small = |patches| {
+        let mut cfg = base.clone();
+        (cfg.vision, cfg.vision_max_patches, cfg.prefix_slots) = (true, DEFAULT_VISION_MAX_PATCHES, 0);
+        cfg.models = vec![ModelSpecEntry { id: "q4".into(), dir: dir.clone() }];
+        let own = ModelRunOptions { parallel: Some(4), max_ctx: Some(4 * 4096), precision: Some(request.precision), fp8_act: request.fp8_act.clone(), vision_patches: patches, ..Default::default() };
+        cfg.per_model = vec![("q4".into(), own)];
+        cfg
+    };
+    let own = |cfg: &ServerConfig| {
+        let o = &cfg.per_model[0].1;
+        (o.vision_patches, o.vision_device, o.parallel, o.max_ctx, o.images_left_out.clone())
+    };
+    let seen = |cfg: &ServerConfig| vision_plan_of(cfg, "q4", &dir, served_max_ctx(cfg, "q4", &dir)).is_some();
+
+    // cards with room for all of it, for the text alone and for neither
+    let (all, most, told) = start(small(None), None);
+    assert_eq!((told, own(&all), seen(&all)), (Ok(()), (None, Some(VisCard), Some(4), Some(4 * 4096), None), true));
+    let (off, least, told) = start(small(Some(0)), None);
+    assert!(told.is_ok() && own(&off).4.is_none() && least < most);
+    let [room, text, neither] = [most, least, least - 1].map(|bytes| Some(bytes + SCAL_POOLS));
+    assert!(own(&start(small(None), room).0).4.is_none());
+    checks.set(0);
+    let (left, bytes, told) = start(small(None), text);
+    assert!(told.is_ok() && bytes == least && !seen(&left) && own(&left).4.is_some());
+    assert_eq!(checks.get(), 1, "the lanes that go without images run on the same firmware");
+    // planned again: the same on this card, and with its images where there is room
+    assert_eq!(own(&start(left.clone(), text).0), own(&left));
+    let (again, bytes, told) = start(left, room);
+    assert!(told.is_ok() && bytes == most && seen(&again) && own(&again).4.is_none());
+    // what has no room without them either keeps its settings and its refusal
+    let (none, _, told) = start(small(None), neither);
+    assert!(told.is_err() && seen(&none) && own(&none).4.is_none());
+    let (none, _, told) = start(small(Some(4096)), text);
+    assert!(told.is_err() && seen(&none) && own(&none).4.is_none());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Default images also give way to what makes several lanes fast. One lane, and a model that asks for its
+/// images, keep them; what they cost is told either way.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn images_by_default_cost_lanes_no_kept_prompt_and_no_wide_tile() {
+    use crate::engine::{direct_beside::Beside, direct_hbm::{no_room, TEST_CARD_BYTES}};
+    use direct::{DirectAliases, Route};
+    let dir = std::env::temp_dir().join(format!("gaudium-images-cost-{}", std::process::id()));
+    crate::engine::qwen4::direct::fp8_request(&dir);
+    crate::engine::qwen4::direct::add_tower(&dir);
+    let ids = ["q4".to_string()];
+    let card = Some(TEST_CARD_BYTES);
+    let base = harness().state.cfg.clone();
+    // a model with images as planned first and the same without them: is it asked, what is left out, and why
+    let settle = |patches, with: Result<Option<Beside>, &str>, without: Option<Beside>| {
+        let mut cfg = base.clone();
+        (cfg.vision, cfg.vision_max_patches) = (true, DEFAULT_VISION_MAX_PATCHES);
+        cfg.models = vec![ModelSpecEntry { id: "q4".into(), dir: dir.clone() }];
+        cfg.per_model = vec![("q4".into(), ModelRunOptions { parallel: Some(8), max_ctx: Some(8 * 262_144), vision_patches: patches, ..Default::default() })];
+        let q4 = DirectAliases { ids: &ids, h6: dir.join("h6"), profile: None };
+        direct::prepare(&mut cfg, [None, Some(&q4), None, None, None]).unwrap();
+        let before = cfg.per_model[0].1.clone();
+        let route = |plan: Result<Option<Beside>, String>| {
+            Route::planned("q4", plan, |beside| Route::Q4Batch { h6: "h6".into(), profile: None, bytes: 90 << 30, beside }).unwrap()
+        };
+        let mut routes = [("q4".to_string(), route(with.map_err(no_room)))].into();
+        let plans = std::cell::Cell::new(0);
+        direct::leave_out_images(&mut cfg, &mut routes, card, &|_, _| {
+            plans.set(plans.get() + 1);
+            Some(route(Ok(without.clone())))
+        });
+        let (now, fits) = (&cfg.per_model[0].1, routes["q4"].check_memory("q4", card));
+        assert_eq!((now.parallel, now.max_ctx, &now.draft_model), (before.parallel, before.max_ctx, &before.draft_model));
+        let seen = vision_plan_of(&cfg, "q4", &dir, 262_144).is_some();
+        assert_eq!(seen, now.images_left_out.is_none(), "images go only with a reason");
+        (now.images_left_out.clone(), fits, plans.get())
+    };
+    let full = Beside { kept: 2, asked: 2, tiles: vec![512], ordered: true, short: false, encoders: 0 };
+    let images = |b: Beside| Ok(Some(Beside { encoders: 1131 << 20, short: true, ..b }));
+    let refusal = "8 lanes of 262144 positions do not fit: they need 95.93 GiB of HBM and a load may take 95.10";
+    let bare = || Some(full.clone());
+
+    // everything fits: nothing is planned twice
+    assert_eq!(settle(None, Ok(bare()), bare()), (None, Ok(()), 0));
+    // fewer kept positions are no loss of the last one, and what the text has no room for either is no cost
+    assert_eq!(settle(None, images(Beside { kept: 1, ..full.clone() }), bare()), (None, Ok(()), 1));
+    let narrow = Beside { kept: 0, tiles: vec![256], ordered: false, ..full.clone() };
+    assert_eq!(settle(None, images(narrow.clone()), Some(narrow.clone())), (None, Ok(()), 1));
+    let cost = Beside { kept: 1, encoders: 1131 << 20, ..full.clone() }.fewer_kept().unwrap();
+    assert!(cost.contains("1.10 GiB") && cost.contains("1 of 2"), "{cost}");
+    assert!([Beside { encoders: 1, ..full.clone() }, Beside { kept: 1, ..full.clone() }].iter().all(|b| b.fewer_kept().is_none()));
+    // each of the three it would give up, and no room at all
+    for (with, lost) in [
+        (Beside { kept: 0, ..full.clone() }, "all 2 prompt positions each lane keeps"),
+        (Beside { tiles: vec![256], ..full.clone() }, "its 512-row prompt tiles"),
+        (Beside { ordered: false, ..full.clone() }, "in the order of the prompt tiles"),
+    ] {
+        let (why, fits, _) = settle(None, images(with.clone()), bare());
+        let why = why.unwrap();
+        assert!(fits.is_ok() && why.contains(lost) && why.contains("1.10 GiB"), "{why}");
+        // asked for: they stay
+        assert_eq!(settle(Some(4096), images(with), bare()), (None, Ok(()), 1));
+    }
+    let (why, fits, _) = settle(None, Err(refusal), bare());
+    let why = why.unwrap();
+    assert!(fits.is_ok() && why.contains(refusal) && why.starts_with("this model is served without images: "), "{why}");
+    let (left, fits, plans) = settle(Some(4096), Err(refusal), bare());
+    assert!(left.is_none() && plans == 0 && fits.unwrap_err().contains(refusal));
+    // one lane gives up nothing for speed
+    assert_eq!(settle(None, Ok(None), None), (None, Ok(()), 0));
+    let _ = fs::remove_dir_all(&dir);
+
+    // a request with an image is told the reason, and one with audio where the model hears
+    let mut h = harness();
+    let m = &mut Arc::get_mut(&mut h.state).unwrap().models[0];
+    (m.vision, m.images_left_out) = (None, Some(why.clone()));
+    let told = untaken(m);
+    assert_eq!((told.visual, told.audio), (Some(why), Some("audio input is not supported by this model".into())));
+}
+
+/// The starts of the test below, in a process of its own whose displays are on.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn start_with_displays_peer() {
+    use crate::nic::options::{self, OBSERVATORY_FLAG, RADAR_FLAG};
+    use direct::DirectAliases;
+    let Some(dir) = std::env::var_os("DISPLAYS_TEST").map(PathBuf::from) else { return };
+    options::configure(options::Options { radar: true, observatory: true, ..Default::default() });
+    let (h6, nic) = (dir.join("h6"), Some(dir.join("nic")));
+    let [routes, works] = ["routes", "works"].map(|id| [id.to_string()]);
+    let start = |ids: &[&str]| {
+        let mut cfg = harness().state.cfg.clone();
+        cfg.max_ctx = 8192;
+        cfg.models = ids.iter().map(|id| ModelSpecEntry { id: id.to_string(), dir: dir.join(id) }).collect();
+        options::begin_load();
+        let of = |ids| Some(DirectAliases { ids, h6: h6.clone(), profile: nic.clone() });
+        let g4 = of(&works).filter(|_| ids.len() > 1);
+        direct::routes_of(&cfg, [of(&routes), None, None, g4, None], None, None, false)
+            .map(|routes| routes.keys().cloned().collect::<Vec<_>>())
+    };
+    // beside another model it is served without them, and says why
+    assert_eq!(start(&["routes", "works"]), Ok(vec!["routes".to_string(), "works".into()]));
+    let off = options::load_notes();
+    assert_eq!(off.iter().map(|u| u.flag).collect::<Vec<_>>(), [RADAR_FLAG, OBSERVATORY_FLAG]);
+    let why = "--context-radar and --observatory need a staged NIC profile: add --direct-nic <dir> and name a folder with this engine's MME image and the NIC image";
+    assert!(off.iter().all(|u| u.why.starts_with(why)), "{off:?}");
+    let family = crate::model_spec::ModelFamily::Qwen35Moe;
+    let props = super::insight::props_member(Some(&off), "routes", family, true) + &crate::engine::option_support::props_member(Some(&off));
+    assert!(props.contains(r#""radar":{"enabled":false,"unavailable":"--context-radar and"#), "{props}");
+    assert!(props.contains(r#""options_off":[{"flag":"--observatory""#), "{props}");
+    // alone it does not start without what was asked for
+    let refused = start(&["routes"]).unwrap_err();
+    assert!(refused.contains(why), "{refused}");
+}
+
+/// A model that routes experts, on images without the readers' own, never keeps the other models of its
+/// server from starting.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn a_model_whose_images_lack_the_readers_is_served_without_displays() {
+    let dir = std::env::temp_dir().join(format!("gaudium-no-readers-{}", std::process::id()));
+    let gemma = crate::engine::gemma4::tests::b31_config().replacen(r#""vocab_size""#, r#""max_position_embeddings": 262144, "vocab_size""#, 1);
+    let quantized = r#""quantization_config": {"quant_method": "fp8", "fmt": "e4m3", "weight_block_size": [128, 128]},"#;
+    let experts = crate::engine::moe::tests::QWEN36_MOE_CONFIG;
+    assert_eq!(experts.matches(quantized).count(), 1);
+    for (id, config) in [("routes", experts.replace(quantized, "")), ("works", gemma)] {
+        fs::create_dir_all(dir.join(id)).unwrap();
+        fs::write(dir.join(id).join("config.json"), config).unwrap();
+    }
+    fs::write(dir.join("h6"), b"h6").unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "--nocapture", concat!(module_path!(), "::start_with_displays_peer").strip_prefix("gaudium::").unwrap()])
+        .env("DISPLAYS_TEST", &dir)
+        .env_remove("GAUDIUM_DIRECT_ROUTED_PROFILE")
+        .output()
+        .unwrap();
+    assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"), "{out:?}");
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(log.matches("[nic] Qwen3 is served without what was asked for: ").count(), 1, "{log}");
+    fs::remove_dir_all(&dir).unwrap();
 }
 
 /// The JSON of each `data:` event in `raw` (the bytes of an event stream so far, chunk framing
@@ -7066,6 +7356,7 @@ fn three_model_harness() -> Harness {
         gemma_closes_thought: false,
         suppressed: Vec::new(),
         begin_id: None,
+        images_left_out: None,
         gen_defaults: m.gen_defaults,
         vision: None,
         n_ctx_train: None,
@@ -7148,6 +7439,59 @@ fn models_list_carries_both_api_shapes() {
         assert_eq!(status, 200, "{body}");
         assert_eq!(json::parse_json(&body).unwrap(), *at(&listed, &["data", "1"]));
     }
+}
+
+#[test]
+fn lbf16_precision_is_reported_for_cold_and_loaded_aliases() {
+    let h = two_model_harness();
+    let Harness { state, replies, prompts, images, tier } = h;
+    let mut st = Arc::try_unwrap(state).ok().expect("unique state");
+    st.models[1].spec.family = crate::model_spec::ModelFamily::MuseGlimmer;
+    st.cfg.per_model.push((
+        "other".into(),
+        ModelRunOptions {
+            precision: Some(crate::engine::fp8_graph::WeightPrecision::Lbf16),
+            ..Default::default()
+        },
+    ));
+    let h = Harness { state: Arc::new(st), replies, prompts, images, tier };
+
+    // Cold alias: planned RunFacts, /v1/models, and /v1/models/other all report lbf16.
+    let cold = h.state.run_facts(1);
+    assert!(!cold.from_engine && cold.lbf16_weights && !cold.fp8_weights && !cold.fp8_moe_experts);
+    let (status, body) = h.get("/v1/models/other");
+    assert_eq!(status, 200, "{body}");
+    let v = json::parse_json(&body).unwrap();
+    assert_eq!(s(&v, &["meta", "precision"]), "lbf16");
+    let (_, list) = h.get("/v1/models");
+    let listed = json::parse_json(&list).unwrap();
+    assert_eq!(s(&listed, &["data", "1", "meta", "precision"]), "lbf16");
+    let desc = json::parse_json(&h.state.model_desc_with(1, &cold)).unwrap();
+    assert_eq!(s(&desc, &["precision", "weights"]), "LBF16");
+
+    // Loaded alias: engine RunFacts, /v1/models/other, /props, and readout report lbf16.
+    let loaded = RunFacts { from_engine: true, ..cold };
+    {
+        let mut slot = h.state.slot.lock().unwrap();
+        slot.lifecycle = Lifecycle::Ready(1);
+        slot.resident_idx = Some(1);
+        slot.facts = Some(loaded);
+    }
+    let (status, body) = h.get("/v1/models/other");
+    assert_eq!(status, 200, "{body}");
+    let v = json::parse_json(&body).unwrap();
+    assert_eq!(s(&v, &["status", "value"]), "loaded");
+    assert_eq!(s(&v, &["meta", "precision"]), "lbf16");
+    let (status, props) = h.get("/props");
+    assert_eq!(status, 200, "{props}");
+    let pv = json::parse_json(&props).unwrap();
+    assert_eq!(s(&pv, &["model_desc", "precision", "weights"]), "LBF16");
+    let (status, slots) = h.get("/slots");
+    assert_eq!(status, 200, "{slots}");
+    let sv = json::parse_json(&slots).unwrap();
+    assert_eq!(s(&sv, &["0", "precision"]), "lbf16");
+    let hello = json::parse_json(&h.state.hello_json()).unwrap();
+    assert_eq!(s(&hello, &["precision"]), "lbf16");
 }
 
 /// `/gaudium/ui` names only the Web UI this server serves: there is no second, legacy Web UI.
@@ -9262,6 +9606,7 @@ fn qwen4_model() -> RegisteredModel {
         gemma_closes_thought: false,
         suppressed: Vec::new(),
         begin_id: None,
+        images_left_out: None,
         gen_defaults: m.gen_defaults,
         vision: None,
         n_ctx_train: None,

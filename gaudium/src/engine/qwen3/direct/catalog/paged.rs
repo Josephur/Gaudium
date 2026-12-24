@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 const PAGES: u32 = (crate::engine::qwen3::DIRECT_REACH / crate::engine::qwen3::KV_CHUNK) as u32;
 /// The third dimension of a layer's whole K/V cache, pages × 4 heads, follows the served context.
 const KV: u32 = crate::engine::direct_abi::extent(PAGES * 4);
+/// The rows of a layer's whole K or V cache, each of which holds every head of a position.
+const CACHE: u32 = crate::engine::direct_abi::extent(PAGES * crate::engine::qwen3::KV_CHUNK as u32);
 /// The group cursor lines, one per 16,384-row group of the served context.
 const GROUP_LINES: u32 = crate::engine::direct_abi::extent(PAGES / 4);
 /// The fold slots of a paired tile's workspace, pages × 4 heads of the served context.
@@ -23,61 +25,8 @@ const COMPACT_SLOTS: u32 =
 /// Any count a kernel's 32-bit row index reaches; the layout holds exactly the rows it plans.
 const ROPE: u32 = crate::engine::direct_abi::extent(i32::MAX as u32);
 
-const ATTN_PREPRQ_PIN: [u8; 48] = pin("b8a79fc2e2852f1d62a4d2768fb23afdd88250a02c5b426cc83758f826ce9ba4551d8e0f0b533df246d48fc549c0ebf2");
 const DS_CTXR_PIN: [u8; 48] = direct_dflash2::CTX_RING.1;
 const DS_SOFTR_PIN: [u8; 48] = direct_dflash2::SOFTMAX_RING.1;
-
-macro_rules! page {
-    ($t:literal) => {
-    Entry {
-        guid: "gaudium_attn_prep",
-        params: &[0],
-        program: signature!("attn_prep_gaudi2.o",ATTN_PREP_PIN,space([28,1,1,1,1],[2,1,1,1,1]),[$t,0,1,4096],
-            Input(Bf16)=>[12288,$t],Input(Bf16)=>[1024,$t],Input(Bf16)=>[1024,$t],Input(F32)=>[256],Input(F32)=>[256],Input(F32)=>[128,ROPE],Input(F32)=>[128,ROPE],Input(I32)=>[1],Output(Bf16)=>[256,6 * $t,4],Output(Bf16)=>[256,4096,KV],Output(Bf16)=>[256,4096,KV]),
-    }
-    };
-    // Paired 512-row prompt tiles: the same, with the queries then scaled
-    // as gaudium_attn_qs16 scales them, for the attention workspace.
-    (query $t:literal) => {
-    Entry {
-        guid: "gaudium_attn_prepq",
-        params: &[0],
-        program: signature!("attn_preprq_gaudi2.o",ATTN_PREPRQ_PIN,space([28,$t,1,1,1],[28,u32::div_ceil($t, 24),1,1,1]),[$t,0,1,4096],
-            Input(Bf16)=>[12288,$t],Input(Bf16)=>[1024,$t],Input(Bf16)=>[1024,$t],Input(F32)=>[256],Input(F32)=>[256],Input(F32)=>[128,ROPE],Input(F32)=>[128,ROPE],Input(I32)=>[1],Output(Bf16)=>[256,6 * $t,4],Output(Bf16)=>[256,4096,KV],Output(Bf16)=>[256,4096,KV]),
-    }
-    };
-    // Prompt tiles: every TPC takes a block of rows of all 28 head points.
-    (rows $t:literal) => {
-    Entry {
-        guid: "gaudium_attn_prep",
-        params: &[0],
-        program: signature!("attn_prepr_gaudi2.o",ATTN_PREPR_PIN,space([28,$t,1,1,1],[28,u32::div_ceil($t, 24),1,1,1]),[$t,0,1,4096],
-            Input(Bf16)=>[12288,$t],Input(Bf16)=>[1024,$t],Input(Bf16)=>[1024,$t],Input(F32)=>[256],Input(F32)=>[256],Input(F32)=>[128,ROPE],Input(F32)=>[128,ROPE],Input(I32)=>[1],Output(Bf16)=>[256,6 * $t,4],Output(Bf16)=>[256,4096,KV],Output(Bf16)=>[256,4096,KV]),
-    }
-    };
-}
-
-// The same preps with FP8 K/V: the layer's scale table after the cursor, K and V stored in FP8
-// (V as the retained copy holds it), and the queries scaled for the FP8 keys. BF16 queries for the
-// prompt tiles, FP8 ones for the decode widths.
-const ATTN_PREPRK8_PIN: [u8; 48] = pin("d21e14c0eb8a23db35fbe317b5a331ed2c52de6e46d67f8a5d36642be6c6ca5481c419eb80672c174e9ae794d4a061f8");
-const ATTN_PREPRK8Q_PIN: [u8; 48] = pin("e3e2a6dd748af4d19343b3c55548d284e1ba7f2afafae64f7e92ea21a3981de0b1049d7e0b94994ec8f5c0dbc5c7c8f5");
-macro_rules! prep8 {
-    ($guid:literal, $file:literal, $pin:ident, $q:ident, $t:literal, $box:expr) => {
-    Entry {
-        guid: $guid,
-        params: &[0],
-        program: signature!($file,$pin,space([28,$t,1,1,1],$box),[$t,0,1,4096],
-            Input(Bf16)=>[12288,$t],Input(Bf16)=>[1024,$t],Input(Bf16)=>[1024,$t],Input(F32)=>[256],Input(F32)=>[256],Input(F32)=>[128,ROPE],Input(F32)=>[128,ROPE],Input(I32)=>[1],Input(F32)=>[32],Output($q)=>[256,6 * $t,4],Output(Fp8_143)=>[256,4096,KV],Output(Fp8_143)=>[256,4096,KV]),
-    }
-    };
-    (rows $t:literal) => {
-        prep8!("gaudium_attn_prepk8", "attn_preprk8_gaudi2.o", ATTN_PREPRK8_PIN, Bf16, $t, [28,u32::div_ceil($t, 24),1,1,1])
-    };
-    (decode $t:literal, $heads:literal) => {
-        prep8!("gaudium_attn_prepk8q", "attn_preprk8q_gaudi2.o", ATTN_PREPRK8Q_PIN, Fp8_143, $t, [$heads,1,1,1,1])
-    };
-}
 
 macro_rules! ring {
     ($t:literal) => {
@@ -90,7 +39,6 @@ macro_rules! ring {
     };
 }
 
-pub(super) const QS_PIN: [u8; 48]=pin("fb45eecc15db16bbefacfbddbe2f15d40af629bffe81d56c43894e0dfe4a2153cb22e9cdd7ab167df368399d9f82fc60");
 pub(super) const SOFT16_PIN: [u8; 48]=pin("ebe09028ecf5e99d72e710814caeb4c055f521b1eb88b2592850b05e83ddefd86942302d3ff872c4c07e17dd6f4925b0");
 
 macro_rules! half {
@@ -119,7 +67,7 @@ macro_rules! head_half {
         }
     }
 }
-// All four pages of a group for a decode width with FP8 K/V.
+// All four pages of a group for a decode width over FP8 values.
 macro_rules! group_half {
     ($t:literal, $tile:literal) => {
         Entry {
@@ -131,19 +79,6 @@ macro_rules! group_half {
                 Output(Fp8_143)=>[4096,6 * $t,16],Output(F32)=>[64,2,6 * $t,16]),
         }
     }
-}
-const KEXP8_PIN: [u8; 48]=pin("80e3675d9538bce682b1f1975d62af725c3cc376d6a2c9f1223aa425aba0f30c6ccbfe2bfc707a67fad77f3395870874");
-// One page of an FP8 key cache widened to BF16 for a prompt tile's score products.
-macro_rules! kexp8 {
-    () => {
-        Entry {
-            guid: "gaudium_attn_kexp8",
-            params: &[],
-            program: signature!("attn_kexp8_gaudi2.o",KEXP8_PIN,
-                space([256,4,1,1,1],[11,4,1,1,1]),[],
-                Input(Fp8_143)=>[256,4096,4],Output(Bf16)=>[256,4096,4]),
-        }
-    };
 }
 const SOFT16C_PIN: [u8; 48]=pin("45f0844ec29f8d1299f3e76254049920fd42fbefa4f9f825d359fba808870bcde55c2084239dfe8ba621073a0bd9a54f");
 // The same half head with compact statistics (-DCSTAT build): one vector
@@ -174,61 +109,6 @@ macro_rules! head {
         }
     }
 }
-macro_rules! qs {
-    ($t:literal) => {
-        Entry {
-            guid: "gaudium_attn_qs16",
-            params: &[],
-            program: signature!("attn_qs16_gaudi2.o",QS_PIN,
-                space([6 * $t,4,1,1,1],[$t/4,4,1,1,1]),[],
-                Input(Bf16)=>[256,6 * $t,4],Output(Bf16)=>[256,6 * $t,4]),
-        }
-    }
-}
-pub(super) const VN8_PIN: [u8; 48]=pin("ef4e0b7d59db09c308d4c732ad8bf4ae0b1eebd036769605c25f635a9d4eb7cd3d5f3d44b69fb0a1017a127e28fe424e");
-// The V pages of a whole group, or of the first one to three pages of a
-// prompt tile's last group.
-macro_rules! vnat8 {
-    ($b:literal) => {
-        Entry {
-            guid: "gaudium_attn_vnat8",
-            params: &[],
-            program: signature!("attn_vnat8_gaudi2.o",VN8_PIN,
-                space([256,$b,1,1,1],[11,$b,1,1,1]),[0x3f800000],
-                Input(Bf16)=>[256,4096,$b],Output(Fp8_143)=>[256,4096,$b]),
-        }
-    };
-}
-pub(super) const VN8P_PIN: [u8; 48]=pin("7de476fe70a5c4caa06fe9aef6afd3d34eeae11d325c448642339297fdeb57bc0c5405dde3fe82933cfb3635cbca2f71");
-// Pages range[0] through range[1] of a layer's whole V cache into its
-// retained FP8 copy, in the order of the per-program conversion.
-macro_rules! vnat8_pages {
-    () => {
-        Entry {
-            guid: "gaudium_attn_vnat8p",
-            params: &[],
-            program: signature!("attn_vnat8p_gaudi2.o",VN8P_PIN,
-                space([256,4,1,1,1],[11,4,1,1,1]),[0x3f800000,4],
-                Input(Bf16)=>[256,4096,KV],Input(I32)=>[2],Output(Fp8_143)=>[256,4096,KV]),
-        }
-    };
-}
-pub(super) const VN8R_PIN: [u8; 48]=pin("19afaaa8199d6535d1ee4f6b3b4d2613a44ba5369d441bda9014d00056f2ce25f98738bb70b6f5ef4978b943bb800998");
-// The whole 512-row steps holding rows range[2 slot] up to range[2 slot + 1]
-// of a layer's V cache into its retained FP8 copy, in the order of the
-// per-program conversion. The index space covers one step's 32 blocks and
-// the heads.
-macro_rules! vnat8_rows {
-    ($slot:literal) => {
-        Entry {
-            guid: "gaudium_attn_vnat8r",
-            params: &[$slot],
-            program: signature!("attn_vnat8r_gaudi2.o",VN8R_PIN,
-                space([32,4,1,1,1],[3,2,1,1,1]),[0x3f800000,4,$slot],
-                Input(Bf16)=>[256,4096,KV],Input(I32)=>[4],Output(Fp8_143)=>[256,4096,KV]),
-        }
-    };
-}
 const CURSORS_PIN: [u8; 48]=pin("2457deeb283cea0536f5af41683e3d4827424503335caad7fa46cb9caec81689bef1b0dbcc07f6eccfab118037dba64c");
 // A paired 512-row tile's group cursors from its first row position: word 0
 // of line g is the position less g groups of 16384 key rows.
@@ -243,10 +123,10 @@ macro_rules! cursors {
         }
     };
 }
-const STAGE_PIN: [u8; 48]=pin("d1095931bdfd5733c0e170f72dd870b4c6c09288997c428c0e7a27d685f4aef467323a2016fcc41cc06ab6afda9854af");
+const STAGE_PIN: [u8; 48]=pin("254d488801e9ff6a015a1fd222580654411e92b97e6de0244532e735129dd644320f22457cede4c4ea3447f548897b6a");
 // A paired 512-row tile's diagonal page, staged for the layer-independent
 // diagonal programs when the tile starts fewer than `limit` keys into it:
-// the keys and retained FP8 values some row sees, and the page cursor.
+// the keys and FP8 values some row sees, and the page cursor.
 macro_rules! stage {
     ($limit:literal) => {
         Entry {
@@ -254,13 +134,13 @@ macro_rules! stage {
             params: &[$limit],
             program: signature!("attn_stage_gaudi2.o",STAGE_PIN,
                 space([24,1,1,1,1],[1,1,1,1,1]),[512,24,$limit],
-                Input(I32)=>[1],Input(Bf16)=>[256,4096,KV],Input(Fp8_143)=>[256,4096,KV],
-                Output(Bf16)=>[256,4096,4],Output(Fp8_143)=>[256,4096,4],Output(I32)=>[32]),
+                Input(I32)=>[1],Input(Bf16)=>[1024,CACHE],Input(Fp8_143)=>[1024,CACHE],
+                Output(Bf16)=>[1024,4096],Output(Fp8_143)=>[1024,4096],Output(I32)=>[32]),
         }
     };
 }
-const STAGEK8_PIN: [u8; 48]=pin("7419beba5a1326a5095152095cc663dc81c30d19a49c0a2922108bfbc2cab3ed3234a29b80b336c7fd23735e33bb6109");
-// The same from an FP8 key cache: the staged keys are widened to BF16.
+const STAGEK8_PIN: [u8; 48]=pin("d93809afabb3bda8a195f768cfc8ea7076db66b87107bb33353b3de736e33543fe30f373ec0ff1f6648e4192a6276b52");
+// The same from an FP8 key cache.
 macro_rules! stage8 {
     ($limit:literal) => {
         Entry {
@@ -268,8 +148,8 @@ macro_rules! stage8 {
             params: &[$limit],
             program: signature!("attn_stagek8_gaudi2.o",STAGEK8_PIN,
                 space([24,1,1,1,1],[1,1,1,1,1]),[512,24,$limit],
-                Input(I32)=>[1],Input(Fp8_143)=>[256,4096,KV],Input(Fp8_143)=>[256,4096,KV],
-                Output(Bf16)=>[256,4096,4],Output(Fp8_143)=>[256,4096,4],Output(I32)=>[32]),
+                Input(I32)=>[1],Input(Fp8_143)=>[1024,CACHE],Input(Fp8_143)=>[1024,CACHE],
+                Output(Fp8_143)=>[1024,4096],Output(Fp8_143)=>[1024,4096],Output(I32)=>[32]),
         }
     };
 }
@@ -307,7 +187,6 @@ static HALF: &[Entry] = &[
     cursors!(),
     stage!(2048),
     stage8!(2048),
-    kexp8!(),
     group_half!(1, 1),
     group_half!(8, 2),
     group_half!(16, 4),
@@ -315,17 +194,6 @@ static HALF: &[Entry] = &[
     head_half_cd!(2048),
     head_cd!(512),
     head_cd!(1024),
-    vnat8!(16),
-    vnat8_pages!(),
-    vnat8_rows!(0),
-    vnat8_rows!(1),
-    vnat8!(4),
-    vnat8!(8),
-    vnat8!(12),
-    qs!(64),
-    qs!(128),
-    qs!(256),
-    qs!(512),
     half!(64, 0),
     half!(64, 4096),
     half!(64, 8192),
@@ -361,21 +229,6 @@ static HALF: &[Entry] = &[
 ];
 
 static ROWS: &[Entry] = &[
-    page!(1),
-    page!(8),
-    page!(16),
-    page!(rows 64),
-    page!(rows 128),
-    page!(rows 256),
-    page!(rows 512),
-    page!(query 512),
-    prep8!(decode 1, 2),
-    prep8!(decode 8, 10),
-    prep8!(decode 16, 28),
-    prep8!(rows 64),
-    prep8!(rows 128),
-    prep8!(rows 256),
-    prep8!(rows 512),
     ring!(8),
     ring!(16),
     ring!(64),

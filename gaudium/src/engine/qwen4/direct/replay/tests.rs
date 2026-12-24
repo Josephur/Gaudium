@@ -123,6 +123,9 @@ fn cases(plan: &RowsPlan) -> BTreeMap<String, (Program, Vec<Tensor>)> {
             let args = fields
                 .clone()
                 .map(|t| {
+                    if let Some(t) = placed(node.guid, t.name, &bindings, parity).unwrap() {
+                        return t;
+                    }
                     let span = bindings.tensor(t.name, parity).unwrap();
                     assert_eq!(span.bytes(), t.bytes, "{}", t.name);
                     let dims: Vec<_> = t.dims.iter().map(|&d| u32::try_from(d).unwrap()).collect();
@@ -299,7 +302,7 @@ fn long_contexts_keep_the_pinned_objects_and_bind_every_chunk() {
             assert_eq!(found["gaudium_attn_prep"].0.scalars, [r, 0, 1, 4096]);
             assert_eq!(size("gaudium_attn_prep", 8), [256, 8 * r, 2, 1, 1]);
             assert_eq!(size("gaudium_attn_prep", 9), [256, 4096, 2 * c, 1, 1]);
-            assert_eq!(size("gaudium_attn_prep", 5), [128, 4096 * c, 1, 1, 1]);
+            assert_eq!(size("gaudium_attn_prep", 5), [128, 4096 * c + PLACED, 1, 1, 1]);
             assert_eq!(size("gaudium_qsa_prep", 8), [128, 1024 * c, 1, 1, 1]);
             assert_eq!(size("gaudium_qsa_score", 0), [1024 * c, 4 * r, 1, 1, 1]);
             // The two-output selection object ranks every block of the context.
@@ -1046,6 +1049,9 @@ fn ring_four_replay_contracts_guard_two_slot_widths_and_ring_extents() {
                 let args: Vec<_> = fields
                     .clone()
                     .map(|t| {
+                        if let Some(t) = placed(node.guid, t.name, &bindings, parity).unwrap() {
+                            return t;
+                        }
                         let span = bindings.tensor(t.name, parity).unwrap();
                         let dims: Vec<_> = t.dims.iter().map(|&d| u32::try_from(d).unwrap()).collect();
                         Tensor::dense(span, &dims).unwrap()

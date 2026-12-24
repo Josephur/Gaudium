@@ -212,8 +212,8 @@ impl Weights<'_> {
         let mut packer = WeightPacker::new(&store, spec);
         packer.ext = Some(&ext);
         // FP8 K/V: the keys and queries take their scales from the layer's norm weights. The
-        // values take none (V / 2, as the retained FP8 copy of a BF16 cache).
-        packer.kv8 = l.kv8().then_some(&crate::engine::qwen3::kv8::Kv8Tables::QkOnly);
+        // values take none (V / 2).
+        packer.kv8 = l.kv8().then_some(&crate::engine::qwen3::kv8::Kv8Tables::Rows);
         // TODO(rusty-bends-overhaul): the FP8 key and query scales leave room for the gain of
         // every form of positions a request of this load can take.
         let (rope, ctx) = self.rope;
@@ -383,7 +383,7 @@ fn the_35b_packs_the_weights_of_its_layout() -> Result<()> {
                     eprintln!("fp8={fp8} {name}: {} MiB in {took:.2?}, {:.2?} with its transposition", data.len() >> 20, start.elapsed());
                 }
                 if sources.contains(name) {
-                    copies.insert(name.clone(), direct_fp8::scales(&data)?);
+                    copies.insert(name.clone(), direct_fp8::scales(&data).map_err(|e| format!("{name}: {e}"))?);
                 }
                 count += 1;
             }

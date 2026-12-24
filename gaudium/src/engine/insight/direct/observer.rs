@@ -2,20 +2,25 @@
 //! never waits for a sample in the token loop. It invalidates the generation
 //! before any producer can write again and joins the worker before teardown.
 mod frame;
+pub(crate) mod gather;
 pub(crate) mod lanes;
 pub(crate) use frame::Reports;
 use frame::{Sample, Step};
+use gather::{prepare_gather, reduce_cells, FlightGuard};
 
 use super::{fw, options, wire, DagSession, DirectLink, ResidentBuffer, Span};
 use crate::observatory;
-use g2cf_exec::runtime::Memory;
+use g2cf_exec::{
+    arena::CACHE_LINE,
+    runtime::{dag::PreparedDag, Memory},
+};
 use std::{
     fs::{File, OpenOptions},
     io::Write,
     os::unix::fs::OpenOptionsExt,
     path::Path,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{sync_channel, Receiver, SyncSender, TrySendError},
         Arc,
     },
@@ -52,8 +57,16 @@ pub(crate) struct Model {
     pub precision: &'static str,
     /// Decoder layers, one retained plane each.
     pub layers: usize,
-    /// Dense only: bytes from one row of a plane to the next.
+    /// Dense / peaks: bytes from one row of a plane to the next.
     pub stride: u64,
+    /// Dense hidden width (channels per layer output row) reduced into `cells`.
+    pub hidden: usize,
+    /// Routed only: total experts per layer and active experts selected per token.
+    pub experts: usize,
+    pub top_k: usize,
+    /// Whether the NIC observer core reads `bf16_peaks` (`OBS_DENSE`) for this model.
+    /// True for all dense models and for routed models whose expert IDs come from `L{l}_rid`.
+    pub has_peaks: bool,
 }
 /// Whether the firmware can form the address of any row but the first of a dense plane whose
 /// rows are `stride` bytes apart. An engine that lets one-row steps write two rows in turn, so
@@ -76,6 +89,32 @@ impl Model {
             precision,
             layers,
             stride: 64,
+            hidden: 0,
+            experts: 256,
+            top_k: 8,
+            has_peaks: false,
+        }
+    }
+    /// A routed MoE model whose NIC core reads `bf16_peaks` from `L{l}_out` while a shared
+    /// eDMA gather reads exact per-row expert IDs from `L{l}_rid`.
+    pub(crate) fn routed_with_peaks(
+        checkpoint: impl AsRef<Path>,
+        precision: &'static str,
+        layers: usize,
+        experts: usize,
+        top_k: usize,
+        stride: u64,
+    ) -> Self {
+        Self {
+            kind: Kind::Routed,
+            name: name_of(checkpoint.as_ref()),
+            precision,
+            layers,
+            stride,
+            hidden: (stride / 2) as usize,
+            experts,
+            top_k,
+            has_peaks: true,
         }
     }
     pub(crate) fn dense(checkpoint: impl AsRef<Path>, precision: &'static str, layers: usize, stride: u64) -> Self {
@@ -85,7 +124,23 @@ impl Model {
             precision,
             layers,
             stride,
+            hidden: (stride / 2) as usize,
+            experts: 0,
+            top_k: 0,
+            has_peaks: true,
         }
+    }
+    /// Whether NIC ARC 49 is configured in `OBS_ROUTES` mode (rather than `OBS_DENSE`).
+    pub(super) fn reads_nic_routes(&self) -> bool {
+        self.kind == Kind::Routed && !self.has_peaks
+    }
+    /// Falls back from routed-with-peaks to activation peaks alone when route gather DAGs
+    /// cannot be prepared (for example scarce command pages).
+    pub(super) fn fallback_to_peaks(&mut self) {
+        self.kind = Kind::Dense;
+        self.experts = 0;
+        self.top_k = 0;
+        self.has_peaks = true;
     }
     // The firmware steps the rows of a dense plane by the constant
     // `NICFW_OBS_STRIDE` (`obs_config`, `obs_step` in firmware/nic-core/fw/main.c).
@@ -93,16 +148,19 @@ impl Model {
     // TODO(rusty-bends-overhaul): a reader never asks for a row whose address
     // the firmware would compute with a stride other than the plane's own.
     fn bound_rows(&self, max_rows: u32) -> u32 {
-        match self.kind {
-            Kind::Routed => 1,
-            Kind::Dense if steps_rows(self.stride) => max_rows,
-            Kind::Dense => 1,
+        if self.reads_nic_routes() {
+            1
+        } else if steps_rows(self.stride) {
+            max_rows
+        } else {
+            1
         }
     }
     fn words(&self, rows: u32) -> usize {
-        match self.kind {
-            Kind::Routed => 2 * self.layers,
-            Kind::Dense => (self.layers * rows as usize).div_ceil(2),
+        if self.reads_nic_routes() {
+            2 * self.layers
+        } else {
+            (self.layers * rows as usize).div_ceil(2)
         }
     }
 }
@@ -113,6 +171,9 @@ pub(crate) struct Source {
     pub allocation: ResidentBuffer,
     pub planes: Vec<Span>,
     pub max_rows: u32,
+    /// Optional per-layer `L{l}_rid` spans (`4 * top_k` bytes of row 0) for routed models whose
+    /// NIC core reads `bf16_peaks` (`model.has_peaks`).
+    pub route_planes: Option<Vec<Span>>,
 }
 
 // TODO(rusty-bends-overhaul): Every sample is aligned, disjoint, has one
@@ -124,16 +185,18 @@ fn addresses(
     max_rows: u32,
 ) -> Result<Vec<u32>, String> {
     let rows = model.bound_rows(max_rows);
-    let (stride, bytes, align) = match model.kind {
-        Kind::Routed if max_rows == 1 && model.stride == 64 => (64, 64, 4),
-        Kind::Dense
-            if (1..=fw::OBS_ROWS).contains(&max_rows)
-                && model.stride >= 2 * u64::from(fw::OBS_CHANNELS)
-                && model.stride.is_multiple_of(32) =>
-        {
-            (model.stride, 2 * u64::from(fw::OBS_CHANNELS), 32)
+    let (stride, bytes, align) = if model.reads_nic_routes() {
+        if max_rows != 1 || model.stride != 64 {
+            return Err("invalid Direct observer width or row stride".into());
         }
-        _ => return Err("invalid Direct observer width or row stride".into()),
+        (64, 64, 4)
+    } else if (1..=fw::OBS_ROWS).contains(&max_rows)
+        && model.stride >= 2 * u64::from(fw::OBS_CHANNELS)
+        && model.stride.is_multiple_of(32)
+    {
+        (model.stride, 2 * u64::from(fw::OBS_CHANNELS), 32)
+    } else {
+        return Err("invalid Direct observer width or row stride".into());
     };
     if planes.len() != model.layers
         || planes.is_empty()
@@ -166,9 +229,165 @@ fn addresses(
     Ok(params)
 }
 
+/// Planned, synchronous eDMA gather for one-lane dense `cells` or routed `L{l}_rid` rows.
+/// Runs on the decode thread's own `DagSession` right after target drain (zero queue races),
+/// bounded by `FlightGuard` so a busy background reducer never blocks decode.
+struct SingleGather {
+    staging: ResidentBuffer,
+    row_bytes: u64,
+    total_bytes: u64,
+    /// Gather programs per parity bank (bank 0 always; bank 1 for alternating K=0 dense rows).
+    banks: Vec<Vec<PreparedDag>>,
+    in_flight: Arc<AtomicUsize>,
+    stopped: AtomicBool,
+}
+
+impl SingleGather {
+    fn prepare(
+        session: &mut DagSession,
+        model: &Model,
+        allocation: ResidentBuffer,
+        planes: &[Span],
+        route_planes: Option<&[Span]>,
+        bound_rows: u32,
+        staging_limit: u64,
+    ) -> Result<Option<Self>, String> {
+        let (row_bytes, bank_sources): (u64, Vec<Vec<(ResidentBuffer, Span)>>) =
+            if let Some(rplanes) = route_planes {
+                if rplanes.len() != model.layers || model.top_k == 0 {
+                    return Err("invalid Direct observer route planes".into());
+                }
+                let width = ((model.top_k as u64) * 4).next_multiple_of(CACHE_LINE);
+                let sources = rplanes
+                    .iter()
+                    .map(|&s| gather::align_copy_span(allocation, s, width).map(|aligned| (allocation, aligned)))
+                    .collect::<Result<Vec<_>, String>>()?;
+                (width, vec![sources])
+            } else if model.kind == Kind::Dense && model.hidden > 0 {
+                let width = ((model.hidden as u64) * 2).next_multiple_of(CACHE_LINE);
+                if width > model.stride {
+                    return Err("Direct observer hidden width exceeds row stride".into());
+                }
+                let bank_count = if bound_rows >= 2 { 2usize } else { 1 };
+                let mut banks = Vec::with_capacity(bank_count);
+                for bank in 0..bank_count {
+                    let off = bank as u64 * model.stride;
+                    let sources = planes
+                        .iter()
+                        .map(|&s| Ok((allocation, s.subspan(off, width).map_err(|e| e.to_string())?)))
+                        .collect::<Result<Vec<_>, String>>()?;
+                    banks.push(sources);
+                }
+                (width, banks)
+            } else {
+                return Ok(None);
+            };
+        let total_bytes = (model.layers as u64)
+            .checked_mul(row_bytes)
+            .ok_or("Direct observer staging overflow")?;
+        let alloc_bytes = total_bytes
+            .checked_next_multiple_of(4096)
+            .ok_or("Direct observer staging page overflow")?;
+        if alloc_bytes > staging_limit {
+            return Err(format!(
+                "Direct observer staging ({alloc_bytes} B) exceeds planned HBM ({staging_limit} B)"
+            ));
+        }
+        // Leave headroom in the command-page pool so optional gather programs never block loading.
+        // If command space still runs out mid-prepare, release every built program and fall back.
+        let need_pages = (bank_sources.len() * model.layers).min(128) + 32;
+        if session.free_command_pages() < need_pages {
+            eprintln!(
+                "[gaudium] Direct observatory gather skipped: {} command pages free (need ~{need_pages})",
+                session.free_command_pages()
+            );
+            return Ok(None);
+        }
+        let staging = session.alloc_hbm(alloc_bytes).map_err(|e| e.to_string())?;
+        let mut banks = Vec::with_capacity(bank_sources.len());
+        for sources in &bank_sources {
+            match prepare_gather(session, sources, staging, 0, row_bytes) {
+                Ok(progs) => banks.push(progs),
+                Err(why) => {
+                    gather::release_dags(session, banks.into_iter().flatten());
+                    eprintln!("[gaudium] Direct observatory gather skipped: {why}");
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(Self {
+            staging,
+            row_bytes,
+            total_bytes,
+            banks,
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            stopped: AtomicBool::new(false),
+        }))
+    }
+
+    // TODO(rusty-bends-overhaul): the generation ticket is checked before and after the
+    // gather + download; if the row was overwritten, the copy is dropped and never mixed.
+    fn capture(
+        &self,
+        session: &mut DagSession,
+        generation: &Generation,
+        ticket: Ticket,
+        odd: bool,
+    ) -> Gathered {
+        if self.stopped.load(Ordering::Acquire) {
+            return Gathered::Missing("fault");
+        }
+        if !generation.current(ticket) {
+            return Gathered::Missing("late");
+        }
+        let Some(guard) = FlightGuard::try_acquire(&self.in_flight, 1) else {
+            return Gathered::Missing("busy");
+        };
+        let bank = usize::from(odd && self.banks.len() > 1);
+        for program in &self.banks[bank] {
+            if let Err(why) = session.run_streamed(program) {
+                self.stopped.store(true, Ordering::Release);
+                eprintln!("[gaudium] Direct observatory gather stopped: {why}");
+                return Gathered::Missing("fault");
+            }
+        }
+        let bytes = match session.download_range(self.staging, 0, self.total_bytes) {
+            Ok(bytes) => bytes,
+            Err(why) => {
+                self.stopped.store(true, Ordering::Release);
+                eprintln!("[gaudium] Direct observatory download stopped: {why}");
+                return Gathered::Missing("fault");
+            }
+        };
+        if !generation.current(ticket) {
+            return Gathered::Missing("late");
+        }
+        Gathered::Bytes {
+            bytes,
+            row_bytes: self.row_bytes as usize,
+            _guard: Arc::new(guard),
+        }
+    }
+}
+
+enum Gathered {
+    None,
+    Missing(&'static str),
+    Bytes {
+        bytes: Vec<u8>,
+        row_bytes: usize,
+        _guard: Arc<FlightGuard>,
+    },
+}
+
 impl Source {
-    pub(super) fn open(self, session: &mut DagSession, fd: i32) -> Result<Observer, String> {
-        let model = self.model;
+    pub(super) fn open(
+        self,
+        session: &mut DagSession,
+        fd: i32,
+        staging_limit: u64,
+    ) -> Result<Observer, String> {
+        let mut model = self.model;
         let params = addresses(&model, self.allocation.span(), &self.planes, self.max_rows)?;
         let rows = model.bound_rows(self.max_rows);
         if self.allocation.memory() != Memory::Hbm {
@@ -183,9 +402,28 @@ impl Source {
                 4,
             )
             .map_err(|e| e.to_string())?;
-        let mode = match model.kind {
-            Kind::Routed => fw::OBS_ROUTES,
-            Kind::Dense => fw::OBS_DENSE,
+        let gather = SingleGather::prepare(
+            session,
+            &model,
+            self.allocation,
+            &self.planes,
+            self.route_planes.as_deref(),
+            rows,
+            staging_limit,
+        )?;
+        // If a routed model whose NIC reads peaks could not arm its route gather (for example
+        // scarce command pages), fall back to activation peaks so steps stay "ok" instead of "busy".
+        if model.kind == Kind::Routed && model.has_peaks && gather.is_none() {
+            model.fallback_to_peaks();
+            eprintln!(
+                "[gaudium] Direct observatory falling back to activation peaks only for {}",
+                model.name
+            );
+        }
+        let mode = if model.reads_nic_routes() {
+            fw::OBS_ROUTES
+        } else {
+            fw::OBS_DENSE
         };
         let mut link = DirectLink::open(fd, fw::ARC_OBSERVER, fw::ROLE_OBSERVER)?;
         link.0.request(
@@ -196,16 +434,22 @@ impl Source {
         )?;
         let output = Output::open()?;
         eprintln!(
-            "[gaudium] Direct observatory on NIC ARC {} ({} {}, {:?}, {} layers, {rows} of {} rows)",
+            "[gaudium] Direct observatory on NIC ARC {} ({} {}, {:?}, {} layers, {rows} of {} rows{})",
             fw::ARC_OBSERVER,
             model.name,
             model.precision,
             model.kind,
             model.layers,
-            self.max_rows
+            self.max_rows,
+            if gather.is_some() {
+                if model.kind == Kind::Routed { ", routes+peaks" } else { ", cells" }
+            } else {
+                ""
+            }
         );
-        let observer =
+        let mut observer =
             Observer::start(move |rx, generation| run(rx, generation, model, rows, link, output))?;
+        observer.gather = gather;
         Ok(observer)
     }
 }
@@ -314,7 +558,7 @@ impl Output {
 }
 
 enum Message {
-    Read(u64, Ticket, u32),
+    Read(u64, Ticket, u32, Gathered),
     Commit(Step),
     Flush(SyncSender<Result<(), String>>),
     Close,
@@ -331,14 +575,28 @@ fn run(
     let mut pending = None;
     for command in rx {
         match command {
-            Message::Read(id, ticket, rows) => {
+            Message::Read(id, ticket, rows, gathered) => {
                 // A step wider than the bound reader samples its leading rows.
                 let rows = rows.min(bound);
-                pending = Some((id, if ticket.bound_to(bound) {
+                let mut sample = if ticket.bound_to(bound) {
                     read(&mut link, &model, rows, &generation, ticket)
                 } else {
                     Sample::empty("invalid")
-                }));
+                };
+                if model.kind == Kind::Routed && model.has_peaks {
+                    sample = match gathered {
+                        Gathered::Bytes { bytes, row_bytes, .. } => {
+                            Sample::from_gathered_routes(&model, sample, Some(&bytes), row_bytes, "busy")
+                        }
+                        Gathered::Missing(st) => Sample::from_gathered_routes(&model, sample, None, 0, st),
+                        Gathered::None => Sample::from_gathered_routes(&model, sample, None, 0, "busy"),
+                    };
+                } else if model.kind == Kind::Dense && sample.status == "ok" {
+                    if let Gathered::Bytes { bytes, row_bytes, .. } = gathered {
+                        sample.cells = reduce_cells(&bytes, model.layers, model.hidden, row_bytes, 0);
+                    }
+                }
+                pending = Some((id, sample));
             }
             Message::Commit(step) => {
                 let sample = if step.step == 0 {
@@ -428,6 +686,7 @@ pub(crate) struct Observer {
     tx: SyncSender<Message>,
     worker: Option<JoinHandle<Result<(), String>>>,
     generation: Arc<Generation>,
+    gather: Option<SingleGather>,
     run: Run,
 }
 
@@ -446,6 +705,7 @@ impl Observer {
             tx,
             worker: Some(handle),
             generation,
+            gather: None,
             run: Run::default(),
         })
     }
@@ -461,9 +721,18 @@ impl Observer {
         self.generation.overwrite(bank);
     }
 
-    pub(crate) fn sample(&self, rows: u32, odd: bool) {
+    pub(crate) fn sample(&self, session: Option<&mut DagSession>, rows: u32, odd: bool) {
         let ticket = self.generation.ticket(odd);
-        let _ = self.tx.try_send(Message::Read(self.run.step, ticket, rows));
+        // Copy and download only while `/gaudium/observatory` is actively watched (or recording
+        // to `--observatory-trace`); unwatched steps run zero extra eDMA/D2H work.
+        let gathered = match (session, &self.gather) {
+            (Some(s), Some(g)) if observatory::is_watched() => {
+                g.capture(s, &self.generation, ticket, odd)
+            }
+            (Some(_), Some(_)) => Gathered::Missing("idle"),
+            _ => Gathered::None,
+        };
+        let _ = self.tx.try_send(Message::Read(self.run.step, ticket, rows, gathered));
     }
 
     pub(crate) fn commit(
@@ -663,5 +932,15 @@ mod tests {
         o.finish().unwrap();
         assert_eq!(rx.recv().unwrap(), (0, 0, 99, 99));
         o.close().unwrap();
+    }
+
+    #[test]
+    fn routed_with_peaks_falls_back_cleanly_to_dense_peaks() {
+        let mut model = Model::routed_with_peaks("/models/Qwen3.6-35B-A3B-FP8", "FP8", 40, 256, 8, 5120);
+        assert_eq!((model.kind, model.experts, model.top_k, model.has_peaks), (Kind::Routed, 256, 8, true));
+        assert!(!model.reads_nic_routes());
+        model.fallback_to_peaks();
+        assert_eq!((model.kind, model.experts, model.top_k, model.has_peaks), (Kind::Dense, 0, 0, true));
+        assert!(!model.reads_nic_routes());
     }
 }

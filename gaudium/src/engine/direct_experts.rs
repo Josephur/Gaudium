@@ -87,14 +87,21 @@ pub(crate) struct Pass {
 }
 
 impl Pass {
-    /// Most slots the pass can open: the first slot of each expert in use costs one route, each
-    /// further one a full slot of them.
-    // TODO(rusty-bends-overhaul): D + floor((N - D)/c) never falls as D grows, so over all route
-    // tables its maximum is at D = min(experts, N).
-    pub(crate) const fn slots(self) -> u64 {
-        let n = self.routes * self.rows;
+    /// The fewest and the most slots the first `rows` rows of the pass open. The first slot of each expert
+    /// in use costs one route, each further one a full slot of them.
+    // TODO(rusty-bends-overhaul): N routes to at least `routes` experts, in slots of c rows, fill between
+    // max(routes, ceil(N / c)) and D + floor((N - D) / c) slots. That never falls as D grows, so over all
+    // route tables its maximum is at D = min(experts, N).
+    const fn bounds(self, rows: u64) -> [u64; 2] {
+        let n = self.routes * rows;
         let d = if n < self.experts { n } else { self.experts };
-        d + (n - d) / self.slots.rows
+        let full = n.div_ceil(self.slots.rows);
+        [if self.routes > full { self.routes } else { full }, d + (n - d) / self.slots.rows]
+    }
+
+    /// Most slots the pass can open.
+    pub(crate) const fn slots(self) -> u64 {
+        self.bounds(self.rows)[1]
     }
 
     /// Whole lists that hold them.
@@ -116,8 +123,6 @@ impl Pass {
     /// `passes` passes like this one: every descriptor is one or the other, both products use the
     /// same slots, and no route table fills fewer slots than its routes need or more than
     /// [`Self::slots`].
-    // TODO(rusty-bends-overhaul): N routes to at least `routes` experts, in slots of c rows, fill
-    // between max(routes, ceil(N / c)) and D + floor((N - D) / c) slots.
     pub(crate) fn ran(self, passes: u64, patched: u64, skipped: u64) -> bool {
         self.ran_padded(passes, (0, 0), patched, skipped)
     }
@@ -127,18 +132,17 @@ impl Pass {
     // TODO(rusty-bends-overhaul): the bounds of a step are the sums of those of its passes, and a pass
     // counts as trimmed exactly when its grouping program leaves the padding out.
     pub(crate) fn ran_padded(self, passes: u64, trimmed: (u64, usize), patched: u64, skipped: u64) -> bool {
-        let least = self.routes.max((self.routes * self.rows).div_ceil(self.slots.rows));
         let (trimmed, [few, many]) = match trimmed {
             (0, _) => (0, [0, 0]),
-            (n, rows) => match rows::trimmed_t64_slots(rows).filter(|_| self.rows == 64) {
-                Some(slots) => (n, slots),
-                None => return false,
-            },
+            // (only a tile of 64 rows leaves padding out)
+            (n, rows) if self.rows == 64 && (1..=64).contains(&rows) => (n, self.bounds(rows as u64)),
+            _ => return false,
         };
+        let [least, most] = self.bounds(self.rows);
         let Some(whole) = passes.checked_sub(trimmed) else { return false };
         patched + skipped == passes * self.route_words()
             && patched.is_multiple_of(2)
-            && (2 * (whole * least + trimmed * few)..=2 * (whole * self.slots() + trimmed * many)).contains(&patched)
+            && (2 * (whole * least + trimmed * few)..=2 * (whole * most + trimmed * many)).contains(&patched)
     }
 
     /// Bytes of the lines a pass publishes its slot words to before they reach the route table

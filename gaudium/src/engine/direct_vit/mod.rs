@@ -32,7 +32,7 @@ use crate::engine::direct_dense;
 use crate::engine::direct_graph::{copies, prepare, rows_of, rows_space, space, Bind, Graph, CORES};
 pub(crate) use crate::engine::direct_graph::{Error, Result};
 use crate::engine::direct_load::{self, check_stop};
-use crate::engine::direct_trace::run_marked;
+use crate::engine::direct_trace::{run_drained, run_marked};
 use g2cf_exec::{
     arena::Span,
     packets::dag::Operation,
@@ -120,7 +120,7 @@ impl Ranges {
 
 /// The patches of one image (or one frame group) in the order the layers see them.
 pub(crate) struct Patches {
-    /// `[n, width]` rows entering the first layer.
+    /// `[n, width]` rows entering the first layer, the ones of [`Tower::lead`] first.
     pub(crate) rows: Vec<f32>,
     /// `[n, head_dim / 2]`: angle cosines and sines of every rotation pair.
     pub(crate) cos: Vec<f32>,
@@ -145,8 +145,9 @@ pub(crate) struct DirectVit {
     /// For every one of [`Tower::sizes`].
     sizes: Vec<Size>,
     buffer: ResidentBuffer,
-    /// The workspace of the model's steps, where the layers work in it ([`room`]).
-    borrowed: Option<ResidentBuffer>,
+    /// The workspace of the model's steps, where the layers work in it ([`room`]), and the buffer it is
+    /// a part of.
+    borrowed: Option<(ResidentBuffer, Span)>,
     /// Brings layer `i`'s weights and key ranges to the layer programs of every size.
     fetch: Vec<PreparedDag>,
     /// Brings set `i` of the adapter's weights to its programs, where a tower has several.
@@ -178,14 +179,18 @@ impl DirectVit {
         Self::open_in(session, kernels_dir, tower, None)
     }
 
-    /// [`Self::open`] of an encoder whose layers work in `borrowed`, the workspace of the model's steps.
+    /// [`Self::open`] of an encoder whose layers work in `borrowed`, the workspace of the model's steps in
+    /// a buffer of its own or a part of one.
     // TODO(rusty-bends-overhaul): no weight and nothing the host writes before a run lies in `borrowed`.
-    pub(crate) fn open_in(session: &mut DagSession, kernels_dir: &Path, tower: Tower, borrowed: Option<ResidentBuffer>) -> Result<Self> {
+    pub(crate) fn open_in(session: &mut DagSession, kernels_dir: &Path, tower: Tower, borrowed: Option<(ResidentBuffer, Span)>) -> Result<Self> {
+        if borrowed.is_some_and(|(buffer, work)| !buffer.span().contains(work)) {
+            return Err("the workspace lent to a vision encoder lies outside its buffer".into());
+        }
         let texts = TableTexts::load(kernels::table(&tower), kernels_dir)?;
         let [weights, inputs, _] = Self::hbm_parts(&tower)?;
         let bytes = if borrowed.is_some() { weights + inputs } else { Self::hbm_bytes(&tower)? };
         let buffer = session.alloc_hbm_aligned(bytes, 4096)?;
-        let layouts = Layout::build(buffer.span(), borrowed.map(|b| b.span()), &tower)?;
+        let layouts = Layout::build(buffer.span(), borrowed.map(|b| b.1), &tower)?;
         let kernels = texts.stage(session)?;
         let whole = layouts.last().ok_or("a vision tower without a size")?;
         let mut fetch = Vec::with_capacity(tower.layers());
@@ -238,7 +243,7 @@ impl DirectVit {
     }
 
     fn get(&self, session: &mut DagSession, from: Span) -> Result<Vec<u16>> {
-        let buffer = self.borrowed.filter(|b| b.span().contains(from)).unwrap_or(self.buffer);
+        let buffer = self.borrowed.filter(|b| b.1.contains(from)).map_or(self.buffer, |b| b.0);
         let raw = session.download_range(buffer, from.address() - buffer.address(), from.bytes())?;
         Ok(raw.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect())
     }
@@ -251,7 +256,7 @@ impl DirectVit {
     }
 
     /// Upload every weight. `layer` returns the checkpoint's layer `i`; `last_norm` is the norm
-    /// behind the last layer of a [`Form::PreNorm`] tower.
+    /// behind the last layer of a tower that has one ([`Tower::last_norm`]).
     pub(crate) fn load(
         &self,
         session: &mut DagSession,
@@ -305,9 +310,10 @@ impl DirectVit {
             self.put(session, table, &load::bounds_table(held.as_ref(), None)?)?;
         }
         match last_norm {
-            Some(norm) => self.put_norm(session, before, norm)?,
+            Some(norm) if t.closes() => self.put_norm(session, before, norm)?,
             // the last layer's rows leave from the residual stream
-            None if t.form == Form::Sandwich => before.iter().try_for_each(|&to| self.put(session, to, &vec![0u8; to.bytes() as usize]))?,
+            None if !t.closes() => before.iter().try_for_each(|&to| self.put(session, to, &vec![0u8; to.bytes() as usize]))?,
+            Some(_) => return Err("this vision tower ends without a norm".into()),
             None => return Err("this vision tower ends with a norm".into()),
         }
         self.put_adapter(session, layout.adapter_sets.first().unwrap_or(&layout.adapter_live), adapter)?;
@@ -342,14 +348,15 @@ impl DirectVit {
 
     /// Whether one run holds an image of `patches`.
     pub(crate) fn fits(&self, patches: usize) -> bool {
-        (1..=self.tower.slots as usize).contains(&patches)
+        self.tower.rows_of(&[patches]).is_ok_and(|rows| rows[0] <= self.tower.slots as usize)
     }
 
     /// The runs that take images of `sizes` patches: consecutive ones share one where that takes fewer
     /// slots.
     pub(crate) fn runs(&self, sizes: &[usize]) -> Result<Vec<std::ops::Range<usize>>> {
+        let sizes = self.tower.rows_of(sizes)?;
         let slots: Vec<usize> = self.sizes.iter().map(|s| s.tower.slots as usize).collect();
-        runs(sizes, &slots, plan::LOOP_KEYS as usize)
+        runs(&sizes, &slots, plan::LOOP_KEYS as usize)
     }
 
     /// The first of `images`, as many as share its run ([`Self::runs`]).
@@ -360,8 +367,8 @@ impl DirectVit {
     }
 
     /// Encode images of `sizes` patches, several to a run ([`Self::runs`]). `patches` gives an image's
-    /// rows, `merge` turns the last layer's into the adapter's input. Returns every image's adapter
-    /// rows, or `None` when `stop` asked to end before a run.
+    /// rows, `merge` turns the last layer's, [`Tower::lead`] among them, into the adapter's input. Returns
+    /// every image's adapter rows, or `None` when `stop` asked to end before a run.
     pub(crate) fn run(
         &self,
         session: &mut DagSession,
@@ -533,7 +540,7 @@ impl DirectVit {
         let (t, layout, used) = (&size.tower, &size.layout, u32::try_from(used(places))?);
         let width = t.width as usize;
         let out = match t.form {
-            Form::PreNorm if !raw => self.get(session, rows_of(layout.h, t.width, 2, 0, used)?)?,
+            Form::PreNorm if !raw && t.last_norm => self.get(session, rows_of(layout.h, t.width, 2, 0, used)?)?,
             _ => {
                 let raw = self.get(session, rows_of(layout.stream, t.width, 4, 0, used)?)?;
                 rows::from_lanes(&raw, width)
@@ -550,6 +557,7 @@ impl DirectVit {
         };
         let inputs = inputs as usize;
         let n = merged.len() / inputs;
+        // (rows for tokens: what leads an image takes part in no token)
         let size = self.size(n * self.tower.merge as usize)?;
         let (t, layout) = (&size.tower, &size.layout);
         let to = layout.merged.ok_or("this vision tower has no adapter")?;
@@ -558,7 +566,7 @@ impl DirectVit {
         }
         let bytes: Vec<u8> = merged.iter().flat_map(|v| v.to_le_bytes()).collect();
         self.put(session, to, &bytes)?;
-        session.run_sequence(&self.fetch_set.get(set).into_iter().chain(&size.adapter).collect::<Vec<_>>())?;
+        run_drained(session, &self.fetch_set.get(set).into_iter().chain(&size.adapter).collect::<Vec<_>>())?;
         let last = t.adapter.len() - 2;
         let raw = self.get(session, rows_of(layout.adapter[last].out, t.adapter[last + 1], 4, 0, n as u32)?)?;
         Ok(raw.as_chunks::<2>().0.iter().map(|&[lo, hi]| f32::from_bits(u32::from(hi) << 16 | u32::from(lo))).collect())

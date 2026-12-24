@@ -455,7 +455,7 @@ fn pass(
 
 #[cfg(test)]
 mod tests {
-    use super::super::layout::Drafter;
+    use super::super::layout::{Drafter, WeightMode};
     use super::*;
 
     #[test]
@@ -515,8 +515,9 @@ mod tests {
         // (the row token k of a 256-row block is stored in, as the prep kernel's -DV8 build writes it)
         let row = |k: u64| (k & !255) | ((k & 127) << 1) | ((k >> 7) & 1);
         for fp8 in [false, true] {
-            let bytes = ModelLayout::required_hbm_bytes_for_ctx(Drafter::Absent, fp8, None, 65_536);
-            let l = ModelLayout::build_for_ctx(0x1001_6000_8000_0000, bytes, Drafter::Absent, fp8, None, 65_536).unwrap();
+            let mode = if fp8 { WeightMode::Fp8 } else { WeightMode::Bf16 };
+            let bytes = ModelLayout::required_hbm_bytes_for_ctx(Drafter::Absent, mode, None, 65_536);
+            let l = ModelLayout::build_for_ctx(0x1001_6000_8000_0000, bytes, Drafter::Absent, mode, None, 65_536).unwrap();
             assert_eq!(l.values8, fp8);
             let [k, v] = host_rows(&l);
             for s in [&k, &v] {

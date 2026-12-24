@@ -201,7 +201,8 @@ mod tests {
                 assert_eq!((own.slots.len(), own.first.len()), (2, 0));
                 assert!(own.slots.iter().flatten().all(|s| s.bytes() == one.rings.bytes()));
                 assert!(own.slots.iter().flatten().chain(&own.rows[0].caches).all(|s| seen.insert(s.address())), "lane {lane}");
-                let of = contents(own.rows.into_iter().next().unwrap(), own.slots[0][0]);
+                let of = contents(own.rows[0].clone(), own.slots[0][0]);
+                of.check_lane(&own, INTERVAL, INTERVAL).unwrap();
                 assert_eq!(of.layout(), alone.layout());
             }
             assert!(lane_rows(&lanes, 3, 2).is_err());

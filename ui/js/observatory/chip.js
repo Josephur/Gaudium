@@ -27,20 +27,21 @@ export function chipActivity(f, prev) {
   const coreLevels = new Float32Array(24);
   if (f.routes) {
     const bins = new Float32Array(24);
-    let reused = 0;
+    let reused = 0, slotsTotal = 0;
     const okPrev = prev?.step === f.step - 1 && prev.routes;
     for (let l = 0; l < f.routes.length; l++) {
       const row = f.routes[l];
       const prior = okPrev ? prev.routes[l] : null;
+      slotsTotal += row.length;
       for (let j = 0; j < row.length; j++) {
         const id = row[j];
-        bins[(l * 8 + id) % 24] += 1;
+        bins[(l * row.length + id) % 24] += 1;
         if (prior?.includes(id)) reused++;
       }
     }
     if (okPrev) {
       reuseCount = reused;
-      reuseTotal = f.routes.length * 8;
+      reuseTotal = slotsTotal;
     }
     const peak = Math.max(1, ...bins);
     for (let i = 0; i < 24; i++) coreLevels[i] = 0.42 + 0.58 * (bins[i] / peak);

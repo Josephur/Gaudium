@@ -20,8 +20,8 @@
 
 use super::{
     abi, edges, line_bytes,
-    live::{Buffers, Part},
-    packed, proof_with_taps, route_batches, rows, window, Active, Bound, Lease, Library, Result,
+    live::{Buffers, Part, Planned},
+    packed, proof_with_taps, rows, window, Active, Bound, Lease, Library, Result,
     RowsBindings, RowsPlan, Section, Work, LAYERS, ROUTES,
 };
 use crate::engine::qwen4::{
@@ -391,7 +391,7 @@ pub struct SlotInputs {
     pub ids: Span,
     /// `slot_rows` cache-line-aligned 128-byte lines in `id_lines` (read by `direct_embed`).
     pub id_lines: Vec<Span>,
-    /// `s{j}_cursor`: `[1]` I32.
+    /// `s{j}_cursor`: `[2]` I32, the slot of the first row and the way to its rotary row.
     pub cursor: Span,
     /// `s{j}_a_in`: `[1]` I32 (previous accepted slot index `0..slot_rows_prev`).
     pub a_in: Span,
@@ -522,7 +522,7 @@ impl<'a> TwoSlotBindings<'a> {
         Ok(SlotInputs {
             ids: self.bindings.tensor(&format!("{pfx}ids"), parity)?,
             id_lines: lines,
-            cursor: self.bindings.tensor(&format!("{pfx}cursor"), parity)?,
+            cursor: self.bindings.cursor(&format!("{pfx}cursor"), parity)?,
             a_in: self.bindings.tensor(&format!("{pfx}a_in"), parity)?,
             rp_first: self.bindings.tensor(&format!("{pfx}rp_first"), parity)?,
             ple_emb: ple_slice,
@@ -689,15 +689,13 @@ pub struct TwoSlotPanel {
     pub plan: RowsPlan,
     pub(super) programs: [Vec<Part>; 2],
     _routes: ResidentBuffer,
-    pub(super) widths: rows::Rows,
     #[cfg(test)]
     pub taps: Option<Span>,
 }
 
 struct BuiltPart<P> {
     program: P,
-    stock: u32,
-    batches: u32,
+    planned: Planned,
 }
 
 trait TwoSlotBuildOps {
@@ -837,8 +835,7 @@ fn prepare_sections_into<O: TwoSlotBuildOps>(
         let dag = pending.take().unwrap();
         parts.push(BuiltPart {
             program: dag,
-            stock: section.ops.iter().map(Work::stock).sum(),
-            batches: section.layers * route_batches(t) as u32,
+            planned: Planned::of(t, section),
         });
     }
     Ok(())
@@ -999,9 +996,7 @@ impl TwoSlotPanel {
                 .into_iter()
                 .map(|p| Part {
                     program: p.program,
-                    stock: p.stock,
-                    batches: p.batches,
-                    trimmed: 0,
+                    planned: p.planned,
                     names: vec![],
                 })
                 .collect()
@@ -1011,7 +1006,6 @@ impl TwoSlotPanel {
             plan,
             programs: [to_parts(even), to_parts(odd)],
             _routes: storage,
-            widths: width,
             #[cfg(test)]
             taps,
         })
@@ -1195,7 +1189,7 @@ impl SlotReplayState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlotStagedInputs {
     pub ids: Vec<u8>,
-    pub cursor: [u8; 4],
+    pub cursor: [u8; 8],
     pub a_in: [u8; 4],
     pub rp_first: [u8; 4],
 }
@@ -1303,7 +1297,7 @@ impl TwoSlotState {
             }
             staged.push(SlotStagedInputs {
                 ids: toks.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                cursor: i32::try_from(slot.cursor)?.to_le_bytes(),
+                cursor: super::live::cursor(slot.cursor, 0)?,
                 a_in: i32::try_from(slot.a_in)?.to_le_bytes(),
                 rp_first: i32::try_from(slot.rp_first)?.to_le_bytes(),
             });

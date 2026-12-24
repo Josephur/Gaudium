@@ -23,7 +23,10 @@ pub(super) fn choose(bytes: &[u8], left: usize) -> Result<usize> {
     expect(bytes, left).map(|(width, _)| width)
 }
 
-/// [`choose`], and the tokens a step of any rows is expected to give.
+/// [`choose`], and the tokens a step of any rows is expected to give. A score that is not finite ends the
+/// walk: nothing is expected of the drafts from there on, and the reply goes on.
+// TODO(rusty-bends-overhaul): no score of a drafter ends a request, and a table without a finite first
+// edge asks for the smallest step.
 pub(super) fn expect(bytes: &[u8], left: usize) -> Result<(usize, Expected)> {
     if bytes.len() != TABLE * 4 || left == 0 {
         return Err("invalid DFlash2 score table or remaining budget".into());
@@ -35,7 +38,7 @@ pub(super) fn expect(bytes: &[u8], left: usize) -> Result<(usize, Expected)> {
     let mut tokens = 1.;
     let (mut width, mut best_rate) = (2, 0.);
     let mut expected = [1.; STEPS + 1];
-    for (i, group) in bytes.chunks_exact(EDGES * 4).enumerate() {
+    'walk: for (i, group) in bytes.chunks_exact(EDGES * 4).enumerate() {
         let start = prev * TOP * 4;
         let row = &group[start..start + TOP * 4];
         let mut scores = [0f32; TOP];
@@ -43,7 +46,8 @@ pub(super) fn expect(bytes: &[u8], left: usize) -> Result<(usize, Expected)> {
         for (j, word) in row.chunks_exact(4).enumerate() {
             let score = f32::from_le_bytes(word.try_into()?);
             if !score.is_finite() {
-                return Err("non-finite DFlash2 candidate score".into());
+                expected[i + 1..].fill(tokens);
+                break 'walk;
             }
             if score > top {
                 top = score;
@@ -101,9 +105,27 @@ mod tests {
         assert!(choose(&data[4..], 99).is_err());
         scores[0] = 30.; // Tie goes left into a flat row, not into the strong branch.
         assert_eq!(choose(&bytes(&scores), 99).unwrap(), 2);
+    }
+
+    #[test]
+    fn a_score_that_is_not_finite_drops_the_drafts_from_there_on() {
+        let mut sure = vec![0.; TABLE];
+        for i in 0..STEPS {
+            sure[i * EDGES + if i == 0 { 1 } else { TOP + 1 }] = 30.;
+        }
+        assert_eq!(choose(&bytes(&sure), 99).unwrap(), 8);
         for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            scores[EDGES] = v;
-            assert!(choose(&bytes(&scores), 99).is_err());
+            // (the edge it is at, the rows still worth verifying)
+            for (edge, rows) in [(0, 2), (1, 2), (3, 4), (6, 4)] {
+                let mut scores = sure.clone();
+                scores[edge * EDGES + if edge == 0 { 0 } else { TOP }] = v;
+                let (width, expected) = expect(&bytes(&scores), 99).unwrap();
+                assert_eq!(width, rows, "{v} at edge {edge}");
+                assert!((0..=STEPS).all(|i| (expected[i] - (i.min(edge) + 1) as f64).abs() < 1e-3), "{expected:?}");
+            }
+            let mut elsewhere = sure.clone();
+            elsewhere[EDGES] = v;
+            assert_eq!(choose(&bytes(&elsewhere), 99).unwrap(), 8, "a row the walk does not read");
         }
     }
 }

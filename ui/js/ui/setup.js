@@ -2,7 +2,7 @@ import { html } from './h.js';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { UNREACHABLE, getDFusion, readEngine } from '../lib/api.js';
 import { persist } from '../lib/net.js';
-import { choose, contextFacts, contextStops, features, nearestStop, parseContext, profiles, slotContext, tokens } from '../lib/setup.js';
+import { choose, contextFacts, contextStops, features, losesImages, nearestStop, parseContext, profiles, slotContext, tokens } from '../lib/setup.js';
 import { DFusionPanel } from './dfusion.js';
 
 const unique = values => [...new Set(values)];
@@ -73,6 +73,8 @@ function ContextSize({ row, limits, error, managed, access, text, disabled, onCh
         ${current !== typed.value && ` Now ${tokens(current)}.`}${typed.rounded && ` Rounds up to ${tokens(typed.value)}.`}`}</small>
     ${limits?.reason && html`<details class="engine-details"><summary>Why not more?</summary><small>${limits.reason}</small></details>`}
     ${text != null && typed.over && html`<small role="alert">${tokens(typed.value)} is more than fits now. If it does not load, the model keeps ${tokens(current)}.</small>`}
+    ${losesImages(limits, typed.value) && html`<small role="alert">${limits.images ? `With more than ${tokens(limits.images)} tokens` : 'With these settings'} the model takes no images: they do not fit beside the rest.</small>
+      ${limits.images_reason && html`<details class="engine-details"><summary>Why no images?</summary><small>${limits.images_reason}</small></details>`}`}
     ${text != null && typed.error && html`<small role="alert">${typed.error}</small>`}
   </div>`;
 }

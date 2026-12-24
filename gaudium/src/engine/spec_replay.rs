@@ -131,50 +131,55 @@ pub(super) fn append_linear_layer_replay(
         &format!("{lpfx}ba"),
     );
 
-    // conv state: the per-row checkpoint ring, as in the checkpoint form
-    let conv_w = gb.get_or_add_persistent_tensor(format!("{lpfx}conv_w"), f32t, &[qkv, 4]);
-    let conv_b = gb.get_or_add_persistent_tensor(format!("{lpfx}conv_b"), f32t, &[qkv]);
-    let cs_in = gb.add_persistent_tensor(format!("{lpfx}cs_in"), f32t, &[qkv, 3, ns]);
-    let cs_out = gb.add_persistent_tensor(format!("{lpfx}cs_out"), f32t, &[qkv, 3]);
-    let cs_ckpt = gb.add_persistent_tensor(format!("{lpfx}cs_ckpt"), f32t, &[qkv, 3, t]);
-    let q = gb.add_persistent_tensor(format!("{lpfx}q"), f32t, &[dl, hv, t]);
-    let k = gb.add_persistent_tensor(format!("{lpfx}rpk_out"), f32t, &[dl, hv, t]);
-    let v = gb.add_persistent_tensor(format!("{lpfx}v"), f32t, &[dl, hv, t]);
-    gb.add_node(
-        "gaudium_gdn_prep",
-        format!("{lpfx}gdn_prep"),
-        &[qkvz, conv_w, cs_in, conv_b, slot],
-        &[q, k, v, cs_out, cs_ckpt],
-        &u32_params(&[2 | 16]),
-    );
+    let o = if spec.chunk_slots > 0 {
+        direct_gdn::graph::layer(gb, spec, [qkvz, ba, slot], Some(ns), lpfx, lpfx, t)
+    } else {
+        // conv state: the per-row checkpoint ring, as in the checkpoint form
+        let conv_w = gb.get_or_add_persistent_tensor(format!("{lpfx}conv_w"), f32t, &[qkv, 4]);
+        let conv_b = gb.get_or_add_persistent_tensor(format!("{lpfx}conv_b"), f32t, &[qkv]);
+        let cs_in = gb.add_persistent_tensor(format!("{lpfx}cs_in"), f32t, &[qkv, 3, ns]);
+        let cs_out = gb.add_persistent_tensor(format!("{lpfx}cs_out"), f32t, &[qkv, 3]);
+        let cs_ckpt = gb.add_persistent_tensor(format!("{lpfx}cs_ckpt"), f32t, &[qkv, 3, t]);
+        let q = gb.add_persistent_tensor(format!("{lpfx}q"), f32t, &[dl, hv, t]);
+        let k = gb.add_persistent_tensor(format!("{lpfx}rpk_out"), f32t, &[dl, hv, t]);
+        let v = gb.add_persistent_tensor(format!("{lpfx}v"), f32t, &[dl, hv, t]);
+        gb.add_node(
+            "gaudium_gdn_prep",
+            format!("{lpfx}gdn_prep"),
+            &[qkvz, conv_w, cs_in, conv_b, slot],
+            &[q, k, v, cs_out, cs_ckpt],
+            &u32_params(&[2 | 16]),
+        );
 
-    let a_log = gb.get_or_add_persistent_tensor(format!("{lpfx}A_log"), f32t, &[hvp]);
-    let dt_bias = gb.get_or_add_persistent_tensor(format!("{lpfx}dt_bias"), f32t, &[hvp]);
-    let eg = gb.add_persistent_tensor(format!("{lpfx}rpg_out"), f32t, &[hvp, t]);
-    let beta = gb.add_persistent_tensor(format!("{lpfx}beta"), f32t, &[hvp, t]);
-    gb.add_node(
-        "gaudium_gdn_gate",
-        format!("{lpfx}gdn_gate"),
-        &[ba, a_log, dt_bias],
-        &[eg, beta],
-        &[],
-    );
+        let a_log = gb.get_or_add_persistent_tensor(format!("{lpfx}A_log"), f32t, &[hvp]);
+        let dt_bias = gb.get_or_add_persistent_tensor(format!("{lpfx}dt_bias"), f32t, &[hvp]);
+        let eg = gb.add_persistent_tensor(format!("{lpfx}rpg_out"), f32t, &[hvp, t]);
+        let beta = gb.add_persistent_tensor(format!("{lpfx}beta"), f32t, &[hvp, t]);
+        gb.add_node(
+            "gaudium_gdn_gate",
+            format!("{lpfx}gdn_gate"),
+            &[ba, a_log, dt_bias],
+            &[eg, beta],
+            &[],
+        );
 
-    let s_in = gb.add_persistent_tensor(format!("{lpfx}S_in"), f32t, &[64, 256, hv]);
-    let s_base = gb.add_persistent_tensor(format!("{lpfx}S_base"), f32t, &[64, 256, hv]);
-    let pk = gb.add_persistent_tensor(format!("{lpfx}rpk_in"), f32t, &[dl, hv, ns]);
-    let pd = gb.add_persistent_tensor(format!("{lpfx}rpd_in"), f32t, &[64, 8, hv, ns]);
-    let pg = gb.add_persistent_tensor(format!("{lpfx}rpg_in"), f32t, &[hvp, ns]);
-    let dr = gb.add_persistent_tensor(format!("{lpfx}rpd_out"), f32t, &[64, 8, hv, t]);
-    let cur0 = gb.get_or_add_persistent_tensor("sp_rp_first", SynDataType::Int32, &[1]);
-    let o = gb.add_persistent_tensor(format!("{lpfx}o"), f32t, &[dl, hv, t]);
-    gb.add_node(
-        "gaudium_gdn_f32r",
-        format!("{lpfx}gdn"),
-        &[s_in, q, k, v, eg, beta, pk, pd, pg, slot, cursor, cur0],
-        &[o, s_base, dr],
-        &u32_params(&[0u32]),
-    );
+        let s_in = gb.add_persistent_tensor(format!("{lpfx}S_in"), f32t, &[64, 256, hv]);
+        let s_base = gb.add_persistent_tensor(format!("{lpfx}S_base"), f32t, &[64, 256, hv]);
+        let pk = gb.add_persistent_tensor(format!("{lpfx}rpk_in"), f32t, &[dl, hv, ns]);
+        let pd = gb.add_persistent_tensor(format!("{lpfx}rpd_in"), f32t, &[64, 8, hv, ns]);
+        let pg = gb.add_persistent_tensor(format!("{lpfx}rpg_in"), f32t, &[hvp, ns]);
+        let dr = gb.add_persistent_tensor(format!("{lpfx}rpd_out"), f32t, &[64, 8, hv, t]);
+        let cur0 = gb.get_or_add_persistent_tensor("sp_rp_first", SynDataType::Int32, &[1]);
+        let o = gb.add_persistent_tensor(format!("{lpfx}o"), f32t, &[dl, hv, t]);
+        gb.add_node(
+            "gaudium_gdn_f32r",
+            format!("{lpfx}gdn"),
+            &[s_in, q, k, v, eg, beta, pk, pd, pg, slot, cursor, cur0],
+            &[o, s_base, dr],
+            &u32_params(&[0u32]),
+        );
+        o
+    };
 
     let norm_w = gb.get_or_add_persistent_tensor(format!("{lpfx}norm_w"), f32t, &[dl]);
     let core = gb.add_persistent_tensor(format!("{lpfx}core"), SynDataType::Bf16, &[hv * dl, t]);

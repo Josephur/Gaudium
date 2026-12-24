@@ -60,7 +60,7 @@ impl Bindings {
                 || output.bytes != 2 * u64::from(TOTAL) * u64::from(t)
                 || uses.get(&output.id) != Some(&2)
                 || !take(2, "gdn_prep", "gaudium_gdn_prep", 0)
-                || !take(5, "gdn_post", "gaudium_gdn_post", 1)
+                || !take(if u64::from(t) >= direct_gdn::WIDE { 6 } else { 5 }, "gdn_post", "gaudium_gdn_post", 1)
                 || !plan.ids.insert(output.id)
             {
                 return Err(format!("unexpected QKVZ partition at {}", projection.name).into());
@@ -169,37 +169,41 @@ pub(super) fn project_at(d: Dense, [a, b, c]: [Span; 3], local: bool) -> Result<
     Ok(parts)
 }
 
-// After permutation the local nodes are BA, QKV, Z, gate, prep, GDN, post.
-// All parents are earlier indices. Restricting this walk to the seven nodes
-// is exact for local reachability, even when dependencies cross layers.
-pub(super) fn validate_edges(nodes: &[Node], start: usize) -> Result<()> {
-    let seq = nodes.get(start..start + 7).ok_or("short GDN sequence")?;
-    check_local(start, |i| seq[i].after.as_slice())
+// After permutation the local nodes are BA, QKV, Z, gate, prep, the calls of the recurrence, post.
+// All parents are earlier indices. Restricting this walk to those nodes is exact for local
+// reachability, even when dependencies cross layers.
+pub(super) fn validate_edges(nodes: &[Node], start: usize, calls: usize) -> Result<()> {
+    let seq = nodes.get(start..start + 6 + calls).ok_or("short GDN sequence")?;
+    check_local(start, calls, |i| seq[i].after.as_slice())
 }
 
-fn check_local<'a>(start: usize, get: impl Fn(usize) -> &'a [usize]) -> Result<()> {
-    let mut ancestors = [0u8; 7];
-    for i in 0..7 {
+fn check_local<'a>(start: usize, calls: usize, get: impl Fn(usize) -> &'a [usize]) -> Result<()> {
+    let post = 5 + calls;
+    if calls == 0 || post >= 64 {
+        return Err(format!("a recurrence of {calls} calls").into());
+    }
+    let mut ancestors = vec![0u64; post + 1];
+    for i in 0..=post {
         for &parent in get(i) {
             if parent >= start + i {
                 return Err("non-topological split edge".into());
             }
             if parent >= start {
                 let k = parent - start;
-                ancestors[i] |= ancestors[k] | (1u8 << k);
+                ancestors[i] |= ancestors[k] | (1 << k);
             }
         }
     }
-    let has = |a: usize, b: usize| ancestors[b] & (1u8 << a) != 0;
+    let has = |a: usize, b: usize| ancestors[b] & (1 << a) != 0;
+    // (the last call of the recurrence writes its rows)
+    let last = post - 1;
     if !has(0, 3)
         || !has(1, 4)
-        || !has(3, 5)
-        || !has(4, 5)
-        || !has(5, 6)
-        || !has(2, 6)
-        || has(2, 3)
-        || has(2, 4)
-        || has(2, 5)
+        || !has(3, last)
+        || !has(4, last)
+        || !has(last, post)
+        || !has(2, post)
+        || (3..post).any(|i| has(2, i))
     {
         return Err(format!("unexpected split reachability {ancestors:?}").into());
     }
@@ -211,7 +215,6 @@ pub(super) fn audit(
     section: &Section,
     lib: &Library,
     t: u32,
-    native: bool,
     local: bool,
 ) -> Result<usize> {
     use Operand::{Input, Output};
@@ -219,58 +222,18 @@ pub(super) fn audit(
     let mut count = 0;
     for (start, pat) in &section.order.runs {
         let start = *start;
-        if !section.order.split {
+        let Some(calls) = section.order.split else {
             continue;
-        }
+        };
         let base = start + pat.len() - 5;
-        if native {
-            // Audit the actual input ranges even though the serial seven-node
-            // path has been replaced. chunk::validate also checks transitive
-            // dependencies after lowering to hardware operations.
-            let call =
-                |new: usize| &section.calls[order.iter().position(|&i| i == base + new).unwrap()];
-            let mut outputs = Vec::new();
-            for (i, n, kernel, file, input) in [
-                (1, QKV, 4, "gdn_batch_prep_gaudi2.o", 0),
-                (
-                    2,
-                    Z,
-                    5 + 20 + 4 * (t / 64) as usize,
-                    "gdn_batch_post_gaudi2.o",
-                    1,
-                ),
-            ] {
-                let Call::Project(Operation::Gemm(g)) = call(i) else {
-                    panic!("missing split projection")
-                };
-                assert_eq!(g.dimensions(), [t, HIDDEN, n]);
-                assert_eq!(g.tile_count(), issued(t, n, local));
-                let [a, b, c] = g.matrix_spans();
-                let Call::Kernel(slot, args) = call(kernel) else {
-                    panic!("missing split consumer")
-                };
-                assert_eq!(lib.texts.programs[*slot].file, file);
-                let view = &args[input];
-                assert_eq!(view.size, [n, t, 1, 1, 1]);
-                assert_eq!((view.stride[0], view.stride[1]), (1, n));
-                assert_eq!((view.buffer.address(), view.buffer.bytes()), c);
-                outputs.push((a, b, c));
-            }
-            let [(a, b, c), (x, y, z)] = outputs.as_slice() else {
-                unreachable!()
-            };
-            assert_eq!(a, x);
-            assert_eq!(b.0 + b.1, y.0);
-            assert_eq!(c.0 + c.1, z.0);
-            count += 1;
-            continue;
-        }
-        let mut reads = [const { Vec::new() }; 7];
-        let mut writes = [const { Vec::new() }; 7];
-        let mut after = [const { Vec::new() }; 7];
+        let post = 5 + calls;
+        let recurrence = 5..post;
+        let mut reads = vec![Vec::new(); post + 1];
+        let mut writes = vec![Vec::new(); post + 1];
+        let mut after = vec![Vec::new(); post + 1];
         // Recover real address ranges from the emitted arguments. Do not
         // depend on the host graph's original combined tensor IDs.
-        for old in start..base + 7 {
+        for old in start..=base + post {
             if order[old] < base {
                 continue;
             }
@@ -288,16 +251,30 @@ pub(super) fn audit(
                     reads[i].extend([a, b]);
                     writes[i].push(c);
                 }
+                Call::Project(Operation::DenseF32(g)) if recurrence.contains(&i) => {
+                    let [a, b, c] = g.matrix_spans();
+                    reads[i].extend([a, b]);
+                    writes[i].push(c);
+                }
+                Call::Expert(slot, args, _) if recurrence.contains(&i) => {
+                    for (t, op) in args.iter().zip(lib.texts.pinned[*slot].0.spec.operands) {
+                        let range = (t.buffer.address(), t.buffer.bytes());
+                        match op {
+                            Input(_) => reads[i].push(range),
+                            Output(_) => writes[i].push(range),
+                        }
+                    }
+                }
                 Call::Kernel(slot, args) => {
                     let prog = lib.texts.programs[*slot];
                     assert_eq!(args.len(), prog.sig.ops.len());
-                    if i == 4 || i == 6 {
+                    if i == 4 || i == post {
                         let (file, which, dim) = if i == 4 {
-                            ("gdn_prepsd_gaudi2.o", 0, QKV)
+                            (if u64::from(t) >= direct_gdn::WIDE { "direct_prompt_prepa_gaudi2.o" } else { "gdn_prepg_gaudi2.o" }, 0, QKV)
                         } else {
                             (
                                 if t >= 64 {
-                                    "gdn_postdpz_gaudi2.o"
+                                    "gdn_post_widez_gaudi2.o"
                                 } else {
                                     "gdn_postdz_gaudi2.o"
                                 },
@@ -351,13 +328,13 @@ pub(super) fn audit(
         consecutive(reads[1][1], reads[2][1]);
         consecutive(writes[1][0], writes[2][0]);
         assert_eq!(reads[4][0], writes[1][0]);
-        assert_eq!(reads[6][1], writes[2][0]);
+        assert_eq!(reads[post][1], writes[2][0]);
         for &(p, j) in &section.edges {
-            if (start..base + 7).contains(&j) && order[j] >= base {
+            if (start..=base + post).contains(&j) && order[j] >= base {
                 after[order[j] - base].push(order[p]);
             }
         }
-        for i in 0..7 {
+        for i in 0..=post {
             for j in 0..i {
                 for &(x, n) in &writes[j] {
                     for &(y, b) in &writes[i] {
@@ -365,7 +342,8 @@ pub(super) fn audit(
                     }
                     for &(y, b) in &reads[i] {
                         if x + n > y && y + b > x {
-                            assert_eq!((x, n), (y, b));
+                            // (the calls of a recurrence take chunks of a stack)
+                            assert!((x, n) == (y, b) || recurrence.contains(&i) || recurrence.contains(&j));
                             after[i].push(base + j);
                         }
                     }
@@ -377,7 +355,7 @@ pub(super) fn audit(
                 }
             }
         }
-        check_local(base, |i| &after[i])?;
+        check_local(base, calls, |i| &after[i])?;
         count += 1;
     }
     Ok(count)
@@ -399,16 +377,16 @@ mod tests {
             vec![3, 4],
             vec![5, 2],
         ];
-        assert!(check_local(0, |i| &adj[i]).is_ok());
+        assert!(check_local(0, 1, |i| &adj[i]).is_ok());
         for &(to, from) in &[(3, 0), (4, 1), (5, 3), (5, 4), (6, 5), (6, 2)] {
             let mut bad = adj.clone();
             bad[to].retain(|x| *x != from);
-            assert!(check_local(0, |i| &bad[i]).is_err());
+            assert!(check_local(0, 1, |i| &bad[i]).is_err());
         }
         for to in [1, 3, 4, 5] {
             let mut stalled = adj.clone();
             stalled[to].push(2);
-            assert!(check_local(0, |i| &stalled[i]).is_err());
+            assert!(check_local(0, 1, |i| &stalled[i]).is_err());
         }
     }
 

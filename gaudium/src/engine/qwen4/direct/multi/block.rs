@@ -17,7 +17,7 @@
 //! The recurrent state goes from part to part through scratch, and only the last part writes side 1
 //! of the state pairs. So a block that stops half way has left side 0 as it was: the lane still
 //! stands in front of the block.
-use super::super::planner::Placed;
+use super::super::planner::{Placed, CURSOR_WORDS};
 use super::*;
 use crate::engine::qwen4::{classify, graphs::Q4_DRAFT_TAPS, BufKind};
 
@@ -81,6 +81,8 @@ const JOINED: [&str; 5] = ["h2", "rid", "rw", "mo", "mlp_sr"];
 /// The embedding rows the host uploads, those of all parts one after another.
 pub(super) const EMBEDDING: &str = "L1_ple_emb";
 pub(super) const CURSOR: &str = "cursor";
+/// Both words of the cursor, as the programs with rotary rows read it ([`RowsBindings::cursor`]).
+pub(super) const CURSOR_LINE: &str = "cursor~";
 
 fn joined(name: &str) -> bool {
     name == EMBEDDING || split_layer(name).is_some_and(|(_, field)| JOINED.contains(&field))
@@ -418,7 +420,7 @@ impl<'p> Plan<'p> {
             }
         }
         items.push((CACHE_LINE * parts as u64, (0, end)));
-        is.push(Is::Names(usize::MAX, vec![(CURSOR, 4)]));
+        is.push(Is::Names(usize::MAX, vec![(CURSOR, 4), (CURSOR_LINE, 4 * CURSOR_WORDS)]));
         for (&layer, &at) in &pools {
             for (i, bytes) in [experts.scratch(tile.layout.fp8_experts(layer)), experts.line_bytes()].into_iter().enumerate() {
                 items.push((bytes, (at, at)));
@@ -437,8 +439,8 @@ impl<'p> Plan<'p> {
                 Is::Own(b, part) => b.members.iter().try_for_each(|(name, off, bytes)| put(*part, name, at + off, *bytes))?,
                 Is::Joined(name, bytes) => (0..parts).try_for_each(|part| put(part, name, at + part as u64 * bytes, *bytes))?,
                 Is::Names(usize::MAX, names) => {
-                    for part in 0..parts {
-                        put(part, names[0].0, at + part as u64 * CACHE_LINE, names[0].1)?;
+                    for (part, &(name, bytes)) in (0..parts).flat_map(|part| names.iter().map(move |n| (part, n))) {
+                        put(part, name, at + part as u64 * CACHE_LINE, bytes)?;
                     }
                 }
                 Is::Names(part, names) => names.iter().try_for_each(|&(name, bytes)| put(*part, name, at, bytes))?,
@@ -471,7 +473,19 @@ impl<'p> Plan<'p> {
     // TODO(rusty-bends-overhaul): a program's words lie at one distance from the descriptors they
     // steer, and programs share words only where their routed and other descriptors fall on the
     // same places.
+    #[allow(dead_code)]
     pub(super) fn lower(&self, model: Span, scratch: Span, words: Span, routes: Span) -> Result<(Vec<Step>, u64)> {
+        self.lower_steered(model, scratch, words, routes, None)
+    }
+
+    pub(super) fn lower_steered(
+        &self,
+        model: Span,
+        scratch: Span,
+        words: Span,
+        routes: Span,
+        steer: Option<SteerArena>,
+    ) -> Result<(Vec<Step>, u64)> {
         let mut parts: BTreeMap<(usize, usize, At), Vec<(String, Work)>> = BTreeMap::new();
         // by layer and part, what a recurrence writes again
         let mut again = BTreeMap::new();
@@ -479,7 +493,10 @@ impl<'p> Plan<'p> {
             let moved = moved.iter().map(|(name, &(at, bytes))| Ok((name.clone(), scratch.subspan(at, bytes)?))).collect::<Result<BTreeMap<_, _>>>()?;
             let b = self.tile.bind(model, scratch.subspan(0, self.tile.scratch_bytes)?)?.moved(&moved);
             let bound = Bound { p: self.tile, b, odd: false, id_lines: self.token_lines(scratch, part)?, prefill_commit: false };
-            let seq = bound.lower_reach(words, Reach::whole(self.tile))?;
+            let part_steer = steer
+                .map(|arena| arena.bind_slice(part as u64 * self.tile.rows, self.tile.rows))
+                .transpose()?;
+            let seq = bound.lower_reach_steered(words, Reach::whole(self.tile), part_steer)?;
             for (at, bytes) in &seq.recurrences {
                 let (layer, _) = split_layer(&seq.labels[at.start]).ok_or("a recurrence of no layer")?;
                 again.insert((layer as usize, part), *bytes);

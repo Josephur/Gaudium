@@ -254,7 +254,7 @@ fn row_contracts_accept_only_the_batched_graph_shapes_and_grids() {
 
 #[test]
 fn every_embedding_row_is_one_checked_single_token_launch() {
-    let table = Arena::hbm(HBM, 2 * 2048 * 248320).unwrap().backing();
+    let table = Arena::hbm(HBM, 2 * 2048 * u64::from(point::TABLE_ROWS)).unwrap().backing();
     for rows in Rows::ALL {
         let r = u64::from(rows.get());
         let mut hbm = Arena::hbm(HBM + (1 << 32), 1 << 20).unwrap();
@@ -262,7 +262,7 @@ fn every_embedding_row_is_one_checked_single_token_launch() {
         let mut sram = Arena::sram(SRAM_BYTES).unwrap();
         let residual = sram.scratch(r * RESIDUAL_ROW, CACHE_LINE).unwrap();
         let (program, launches) = embed(rows, table, ids, residual).unwrap();
-        let one = point::contract("gather_fwd_bf16").unwrap();
+        let one = point::lookup();
         assert_eq!(program.file, one.file);
         assert_eq!(program.space, one.space);
         assert_eq!(launches.len() as u64, r);
@@ -324,7 +324,7 @@ fn release_objects_authenticate_and_table_free_rows_encode_launches() {
             // Lookup kernels are encoded only by the session that owns H6.
             assert_eq!(launch.is_ok(), !h6, "{guid}");
         }
-        let table = Arena::hbm(HBM, 2 * 2048 * 248320).unwrap().backing();
+        let table = Arena::hbm(HBM, 2 * 2048 * u64::from(point::TABLE_ROWS)).unwrap().backing();
         let mut hbm = Arena::hbm(HBM + (1 << 32), 1 << 20).unwrap();
         let ids = hbm
             .persistent(u64::from(rows.get()) * CACHE_LINE, CACHE_LINE)

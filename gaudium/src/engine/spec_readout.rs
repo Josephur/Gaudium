@@ -166,11 +166,11 @@ pub(crate) fn arm(eng: &Qwen3Engine, sampled: bool) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::live_profile::{Kind, Phase};
 
-    const DSPINE_27B: &str = r#"{
+    pub(crate) const DSPINE_27B: &str = r#"{
       "architectures": ["DFlashDraftModel"], "block_size": 16,
       "code_bridge_second_pass": {"first_exact": 4, "head_topk": 16, "mode": "serial_table"},
       "dflash_config": {

@@ -57,7 +57,7 @@ fn cost(name: &str, guid: &str, wd: u32) -> u32 {
         return 5;
     }
     match guid {
-        "gaudium_gdn_f32" => 490,
+        "gaudium_gdn_grid" => 490,
         "gaudium_gdn_gate" => 57,
         "gaudium_gdn_prep" => 95,
         "gaudium_gdn_post" | "gaudium_gdn_post_fp8" => 82,
@@ -85,17 +85,11 @@ pub(super) fn estimate(
         // A fused call has several source nodes. Charge it only once.
         let part = &mut parts[*i];
         for j in range.clone() {
-            // The native graph splits one 312 us group across 36
-            // operations. These weights affect queue ordering only.
-            let us = if n.guid == "gaudium_gdn_f32" && range.len() > 1 {
+            // A recurrence of whole chunks is many short calls. These
+            // weights affect queue ordering only.
+            let us = if n.guid == "gaudium_gdn_chunks" {
                 match &part.calls[j] {
-                    Call::Project(Operation::DenseF32(p)) => {
-                        if p.count() > 48 {
-                            12
-                        } else {
-                            5
-                        }
-                    }
+                    Call::Project(Operation::DenseF32(p)) if p.count() > 48 => 12,
                     _ => 8,
                 }
             } else {
@@ -111,25 +105,13 @@ pub(in super::super) struct Stage(Section, Option<Section>);
 
 // TODO(rusty-bends-overhaul): both input streams retain their section order,
 // with exactly one full drain between writers of the same layer's state.
-#[cfg(test)]
-pub(in super::super) fn sections(
-    g: &GraphBuilder,
-    v: Views<'_>,
-    lib: &mut Library,
-    dir: &Path,
-) -> Result<Vec<Stage>> {
-    let right = v.native;
-    paired(g, v, right, lib, dir)
-}
-
 pub(in super::super) fn paired(
     g: &GraphBuilder,
     mut v: Views<'_>,
-    right: Option<Span>,
     lib: &mut Library,
     dir: &Path,
 ) -> Result<Vec<Stage>> {
-    if v.t != ROWS as u32 || v.odd || v.shortlist || (right.is_some() && v.native != right) {
+    if v.t != ROWS as u32 || v.odd || v.shortlist {
         return Err("bad paired prompt views".into());
     }
     v.pair = true;
@@ -140,7 +122,6 @@ pub(in super::super) fn paired(
     let contexts = usize::from(!v.layout.seed);
     let lhs = lower(g, v, lib, dir, true)?;
     v.odd = true;
-    v.native = right;
     let rhs = lower(g, v, lib, dir, true)?;
     for p in [&lhs, &rhs] {
         if p.len() != groups + 1 + contexts
