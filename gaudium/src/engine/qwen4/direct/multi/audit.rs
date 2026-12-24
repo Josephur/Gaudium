@@ -49,9 +49,9 @@ fn holes(at: Bytes, mut by: Vec<Bytes>) -> Vec<Bytes> {
     out
 }
 
-struct Audit {
+pub(super) struct Audit {
     /// Reads of bytes no earlier call of the step wrote.
-    before: Vec<(String, Bytes)>,
+    pub(super) before: Vec<(String, Bytes)>,
     /// Two calls that touch the same bytes, one of them writing, or that write into the same cache
     /// line, with no wait between them.
     races: Vec<(String, String)>,
@@ -65,7 +65,7 @@ struct Audit {
 
 /// `controls` are the explicit waits. The SDK adds a wait of each read for the earlier writes it
 /// overlaps, and none for a write, so this does the same.
-fn audit(ops: &[Work], pairs: &[ParallelGemm], labels: &[String], controls: &[Vec<usize>]) -> Audit {
+pub(super) fn audit(ops: &[Work], pairs: &[ParallelGemm], labels: &[String], controls: &[Vec<usize>]) -> Audit {
     let n = ops.len();
     let mut all: Vec<Use> = vec![];
     for (call, w) in ops.iter().enumerate() {
@@ -147,7 +147,7 @@ fn bank(p: &RowsPlan) -> Result<Bank> {
     Ok(Bank { model, slab, ids, routes, chip: Arena::sram(SRAM_BYTES)?.backing() })
 }
 
-fn inside(s: Span, b: Bytes) -> bool {
+pub(super) fn inside(s: Span, b: Bytes) -> bool {
     s.address() <= b.0 && b.0 + b.1 <= s.address() + s.bytes()
 }
 
@@ -187,7 +187,7 @@ fn check(spec: &ModelSpec, ctx: u64, t: u64) -> Result<()> {
     Ok(())
 }
 
-fn overlap(a: Bytes, s: Span) -> bool {
+pub(super) fn overlap(a: Bytes, s: Span) -> bool {
     a.0 < s.address() + s.bytes() && s.address() < a.0 + a.1
 }
 
@@ -330,7 +330,7 @@ fn a_block_reads_nothing_left(dense: Option<bool>) -> Result<()> {
     }
     let mut given = vec![];
     for part in 0..4 {
-        given.extend([block.tensor(scratch, part, "cursor")?, block.tensor(scratch, part, "L1_ple_emb")?, block.token_lines(scratch, part)?.subspan(0, p.rows * CACHE_LINE)?]);
+        given.extend([block.tensor(scratch, part, block::CURSOR_LINE)?, block.tensor(scratch, part, "L1_ple_emb")?, block.token_lines(scratch, part)?.subspan(0, p.rows * CACHE_LINE)?]);
     }
     let (steps, _) = block.lower(model, scratch, words, routes)?;
     for reach in [Reach::whole(&p), Reach { until: 32_768, in_place: true, behind: false }] {

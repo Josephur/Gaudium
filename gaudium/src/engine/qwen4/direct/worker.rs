@@ -82,28 +82,14 @@ fn command(profile: Option<&Path>) -> Command {
         "GAUDIUM_DIRECT_PAIR512_ORDER",
         // Merges of the two tiles' queues scored with dispatch barriers (default on; 0 keeps the plain merge).
         "GAUDIUM_DIRECT_PAIR512_SCORE",
-        // Identity seeds of the Qwen3 Direct series rounds (default on; 0 restores the TPC additions).
-        "GAUDIUM_DIRECT_SEED_ROUNDS",
-        // Half-row delta products of the seeded recurrence (default on; 0 reduces all rows).
-        "GAUDIUM_DIRECT_SEED_HALF",
-        // Per-key-head K·Kᵀ and Q·Kᵀ of the seeded recurrence (default on; 0 restores value-head products).
-        "GAUDIUM_DIRECT_KH_GRAMS",
-        // Attention probabilities of the 512-row pipeline in SRAM (default on; 0 keeps them in HBM).
-        "GAUDIUM_DIRECT_SRAM_PROB",
-        // Attention scores in those SRAM slots, in halves of three query heads (default on; 0 opts out).
-        "GAUDIUM_DIRECT_SRAM_SCORES",
-        // Retained FP8 copy of the attention V cache for 512-row tiles (default on; 0 converts per program).
+        // FP8 attention values and probabilities of Muse Glimmer's FP8 loads (default on; 0 keeps BF16).
         "GAUDIUM_DIRECT_FP8_VALUES",
-        // Each 512-row tile converts only its own rows of that copy (default on; 0 converts its whole page).
-        "GAUDIUM_DIRECT_VALUE_ROWS",
         // Sync counters read after each program: only the signaled ones, all eight every N (default 64; 0 = all).
         "GAUDIUM_DIRECT_SOB_AUDIT",
         // Drafter contexts of prompt tiles whose ring rows the prompt overwrites are skipped (default on; 0 runs all).
         "GAUDIUM_DIRECT_DRAFT_SKIP",
         // Paired 512-row tiles carry each attention layer's query and fold in their own sections (default on).
         "GAUDIUM_DIRECT_TALL_GLUE",
-        // Their attention prep scales the queries into the attention workspace itself (default on; 0 runs a separate pass).
-        "GAUDIUM_DIRECT_QUERY_FUSE",
         // The split 512-row attention pipeline stores compact softmax statistics (default on; 0 keeps one vector per row).
         "GAUDIUM_DIRECT_CSTAT",
         // Paired 512-row tiles write their page cursors on the card (default on; 0 uploads them).
@@ -114,8 +100,6 @@ fn command(profile: Option<&Path>) -> Command {
         "GAUDIUM_DIRECT_QK_AHEAD",
         // Pass the same opt-in to the Direct verifier that built the parent plan.
         super::replay::PREFILL_COMMIT_ENV,
-        // The recurrence form of the models without the native recurrence on Direct Qwen3.
-        crate::engine::qwen3::direct::BLOCK_GDN_ENV,
         // Unused host prompt-cache budget passed to Direct workers.
         crate::engine::qwen4::ple_storage::DIRECT_CACHE_RAM_ENV,
         crate::engine::direct_steer::VERIFY_ENV,
@@ -239,7 +223,7 @@ pub(crate) fn start(
     // (the kept positions are decided here, once, and the worker plans them as told)
     let (cfg, (draft, mem_report)): (_, (_, MemReport)) = Options::TOKEN.kept_plan(&spec, cfg, profile.is_some())?;
     let cfg = &cfg;
-    let client = dspine::Client::qwen4(cfg, draft)?;
+    let client = dspine::Client::qwen4(cfg, &spec, draft, plan.is_some())?;
     let ask = Ask::selected(plan.as_ref(), cfg.probes_file.as_deref()).map_err(|e| e.to_string())?;
     let worker = spawn(cfg, spec, h6, profile, lease, ask, client)?;
     let total = worker.total()?;

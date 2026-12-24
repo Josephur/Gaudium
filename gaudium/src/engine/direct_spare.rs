@@ -77,11 +77,6 @@ impl std::fmt::Display for LeftOut {
 // TODO(rusty-bends-overhaul): the order starts with `most` and has every width up to it once.
 pub(crate) fn saving_order(most: u32) -> Vec<u32> {
     let mut out: Vec<u32> = (most > 0).then_some(most).into_iter().collect();
-    let saves = |have: &[u32], w: u32| -> f64 {
-        let next = have.iter().filter(|&&x| x > w).min().copied().unwrap_or(w);
-        let below = have.iter().filter(|&&x| x < w).max().copied().unwrap_or(0);
-        f64::from(next - w) * (below + 1..=w).map(|n| 1.0 / f64::from(n)).sum::<f64>()
-    };
     for doubling in [true, false] {
         let mut rest: Vec<u32> = (1..most).filter(|w| w.is_power_of_two() || !doubling).filter(|w| !out.contains(w)).collect();
         while let Some(i) = (0..rest.len()).max_by(|&a, &b| saves(&out, rest[a]).total_cmp(&saves(&out, rest[b]))) {
@@ -89,6 +84,36 @@ pub(crate) fn saving_order(most: u32) -> Vec<u32> {
         }
     }
     out
+}
+
+/// What a program of width `w` saves beside those of the widths `have` (see [`saving_order`]).
+fn saves(have: &[u32], w: u32) -> f64 {
+    let next = have.iter().filter(|&&x| x > w).min().copied().unwrap_or(w);
+    let below = have.iter().filter(|&&x| x < w).max().copied().unwrap_or(0);
+    f64::from(next - w) * (below + 1..=w).map(|n| 1.0 / f64::from(n)).sum::<f64>()
+}
+
+/// Merges the `orders` of several kinds of programs, each with the share of the work its kind does:
+/// the next one is always the first of a kind's rest that saves the most for all the work. Gives
+/// the kind's place in `orders` and the width.
+// TODO(rusty-bends-overhaul): every width of every kind is there once, those of a kind in its order.
+pub(crate) fn merged(orders: &[(f64, Vec<u32>)]) -> Vec<(usize, u32)> {
+    let mut at = vec![0; orders.len()];
+    let mut out = vec![];
+    loop {
+        let mut best: Option<(f64, usize)> = None;
+        for (kind, (share, order)) in orders.iter().enumerate() {
+            if let Some(&w) = order.get(at[kind]) {
+                let worth = if at[kind] == 0 { f64::INFINITY } else { share * saves(&order[..at[kind]], w) };
+                if best.is_none_or(|b| worth > b.0) {
+                    best = Some((worth, kind));
+                }
+            }
+        }
+        let Some((_, kind)) = best else { return out };
+        out.push((kind, orders[kind].1[at[kind]]));
+        at[kind] += 1;
+    }
 }
 
 /// Prepares programs of the widths `order` (see [`saving_order`]), each by `make` while there is
@@ -167,6 +192,19 @@ mod tests {
             }
         }
         assert_eq!(saving_order(16)[..8], [16, 4, 8, 2, 1, 12, 6, 10]);
+    }
+
+    // Kinds that do as much work take turns, and one that does little comes in where it saves most.
+    #[test]
+    fn kinds_of_programs_are_merged_by_what_they_save() {
+        let powers = vec![64, 16, 4, 32, 8, 2, 1];
+        let got = merged(&[(1.0, powers.clone()), (1.0, powers.clone()), (0.125, powers.clone())]);
+        assert_eq!(got[..12], [(0, 64), (1, 64), (2, 64), (0, 16), (1, 16), (0, 4), (1, 4), (0, 32), (1, 32), (2, 16), (0, 8), (1, 8)]);
+        for kind in 0..3 {
+            assert_eq!(got.iter().filter(|x| x.0 == kind).map(|x| x.1).collect::<Vec<_>>(), powers);
+        }
+        assert_eq!(merged(&[(1.0, saving_order(16))]).into_iter().map(|x| x.1).collect::<Vec<_>>(), saving_order(16));
+        assert!(merged(&[]).is_empty() && merged(&[(1.0, vec![])]).is_empty());
     }
 
     // A pool of `room` pages, where a program of width w takes 100 + 5 w: whatever it holds, every

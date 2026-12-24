@@ -9,7 +9,7 @@ use panels::{Panel, Plans, WidePrompt};
 use super::live::{reset::Reset, Buffers, Pair};
 use super::{line_bytes, packed, rows, Lease, Library, Result, RowsPlan};
 use crate::engine::{
-    direct_batch_pick::{HostRows, Lane, Picks, Stopped},
+    direct_batch_pick::{HostRows, Lane, Picks, Stopped, NOT_FINITE, NO_PICK},
     direct_owner::Owner,
     fp8_graph::WeightPrecision,
     host_pick::Picker,
@@ -474,8 +474,8 @@ impl Q4BatchLaneServer {
         {
             self.buf.put(
                 &mut self.session,
-                bindings.tensor("cursor", odd)?,
-                &i32::try_from(gate.cursor)?.to_le_bytes(),
+                bindings.cursor("cursor", odd)?,
+                &super::live::cursor(gate.cursor.try_into()?, 0)?,
             )?;
             if panel.plan.prompt_only {
                 self.buf.put(
@@ -500,15 +500,7 @@ impl Q4BatchLaneServer {
         for part in &panel.programs[usize::from(odd)] {
             self.owner.lease.before_program()?;
             let r = self.session.run(&part.program)?;
-            if r.mme_passthrough != part.stock
-                || !super::live::experts_ran(panel.plan.rows, part.batches, (part.trimmed, panel.plan.rows as usize), &r)
-            {
-                return Err(format!(
-                    "Q4 batch routing mismatch {}/{}/{} expected stock={}",
-                    r.mme_patched, r.mme_skipped, r.mme_passthrough, part.stock
-                )
-                .into());
-            }
+            part.planned.check(panel.plan.rows as usize, &r)?;
         }
         self.odd = !self.odd;
 
@@ -521,14 +513,18 @@ impl Q4BatchLaneServer {
             let c = raw.get(row * 4..row * 4 + 4).ok_or("short token transfer")?;
             picked[0] = i32::from_le_bytes([c[0], c[1], c[2], c[3]]);
         }
-        if local || picks.needs_rows() {
+        // TODO(rusty-bends-overhaul): the token the card names where no score is finite is never handed out.
+        let doubted = !picks.greedy.is_empty() && picked[0] == NO_PICK;
+        if local || picks.needs_rows() || doubted {
             let stride = VOCAB * 2;
             let output = bindings.tensor("logits", odd)?.subspan((row * stride) as u64, stride as u64)?;
             let raw = self.buf.read(&mut self.session, output)?;
-            if local {
+            let refused = doubted && !crate::logit_row::finite_bytes(&raw);
+            if local && !refused {
                 picked[0] = pick_here(st, &raw, picked[0], t)?;
             }
-            if let Some((_, why)) = picks.resolve(&raw, VOCAB, VOCAB, &mut host, &mut picked)?.pop() {
+            let why = if refused { Some(Stopped::Refused(NOT_FINITE)) } else { picks.resolve(&raw, VOCAB, VOCAB, &mut host, &mut picked)?.pop().map(|p| p.1) };
+            if let Some(why) = why {
                 // (the next request clears the lane, so no row of this one is left)
                 let st = self.slot.take().ok_or("rejected vacant lane")?;
                 self.owner.retire(0);

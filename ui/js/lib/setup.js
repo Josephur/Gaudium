@@ -57,6 +57,10 @@ export function parseContext(text, limits, current) {
   return { value, rounded:value !== asked, over:value > limits.fits };
 }
 
+// Whether a context of `value` tokens leaves out the images the model has by default (`limits.images`: the largest size that
+// keeps them, null when every size that fits does).
+export const losesImages = (limits, value) => limits?.images != null && value > limits.images;
+
 // The two numbers of the context line, for one model of the catalog: what it is set to, and what the model can do at most.
 // `contextMax` is the largest total that can be asked for, `modelMax` the checkpoint's own limit for one conversation.
 export function contextFacts(row) {

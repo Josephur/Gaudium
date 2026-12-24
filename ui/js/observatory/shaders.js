@@ -404,6 +404,34 @@ void main() {
   power = (.08 + .84 * flow * pulse) * sin(t * 3.14159);
 }
 `;
+export const cellGlow = prologue + `
+in vec2 uv;
+flat in vec3 tone;
+flat in vec4 surface; // material=6, selected, intensity, layer t
+out vec4 o;
+uniform float time;
+void main() {
+  float picked = surface.y;
+  float power = surface.z;
+  float t = surface.w;
+  vec2 q = abs(uv);
+  vec2 b = vec2(.82);
+  vec2 d2 = max(q - b, 0.);
+  float sd = length(d2) + min(max(q.x - b.x, q.y - b.y), 0.) - .14;
+  float fill = 1. - smoothstep(-.06, .08, sd);
+  float rim = exp2(-max(0., sd + .04) * 9.5);
+  float phaseA = fract(time * .36);
+  float phaseB = fract(phaseA + .5);
+  float dA = min(abs(t - phaseA), 1. - abs(t - phaseA));
+  float dB = min(abs(t - phaseB), 1. - abs(t - phaseB));
+  float wave = .46 + .54 * max(exp2(-dA * dA * 36.), .72 * exp2(-dB * dB * 36.));
+  float amp = power * (picked > .5 ? max(.92, wave) : wave * .88);
+  vec3 core = mix(tone, vec3(.86, 1., .98), picked > .5 ? .58 : .32);
+  vec3 col = core * fill * (picked > .5 ? 1.35 : 1.02) + tone * rim * (picked > .5 ? .72 : .42);
+  o = vec4(col * amp, 0.);
+}
+`;
+
 export const mote = prologue + `
 in vec3 tint;
 in float shape;

@@ -1,10 +1,11 @@
 import { at, banks, buses } from './geometry.js';
+import { cellBytes, expertCount, topCells } from './trace.js';
 
 // Browsers with WebGL disabled still get the same projected layers,
 // selection and camera. Repaint only on data, interaction or resize.
 export function fallback(canvas) {
   const ctx = canvas.getContext('2d');
-  function render(scene,cam,_f,_time,ratio) {
+  function render(scene,cam,f,_time,ratio) {
     const w = Math.round(cam.w*ratio), h = Math.round(cam.h*ratio);
     if (canvas.width !== w || canvas.height !== h) {
       canvas.width = w;
@@ -58,6 +59,42 @@ export function fallback(canvas) {
         for (let x = -7.5; x < 8; x++) for (let y = -13.5; y < 14; y++) {
           const [px,py] = cam.project(at(p,x/8,y/14));
           ctx.fillRect(px,py,.95,.95);
+        }
+        if (f && f.sample === 'ok') {
+          const ids = f.routes?.[p.id];
+          const bytes = !ids ? cellBytes(f) : null;
+          let items = null;
+          if (ids) {
+            const n = expertCount(f);
+            const cols = n % 16 === 0 && n <= 256 ? 16 : Math.ceil(Math.sqrt(Math.max(1, n)));
+            const rows = Math.ceil(Math.max(1, n) / cols);
+            items = ids.slice(0, 16).map(id => ({ col: id % cols, row: Math.floor(id / cols), cols, rows, alpha: p.selected ? .95 : .7 }));
+          } else if (bytes && f.cells) {
+            const count = f.cells.count;
+            const cols = count % 16 === 0 && count <= 256 ? 16 : Math.ceil(Math.sqrt(Math.max(1, count)));
+            const rows = Math.ceil(Math.max(1, count) / cols);
+            const top = topCells(bytes, p.id * count, count, 8);
+            const peak = top[0]?.v || 1;
+            items = top.map(({ id, v }) => ({ col: id % cols, row: Math.floor(id / cols), cols, rows, alpha: (p.selected ? .95 : .7) * Math.min(1, .4 + .6 * (v / peak)) }));
+          }
+          if (items) {
+            const padU = .84, padV = .86, sc = p.selected ? .94 : .86;
+            const uLen = Math.hypot(p.u[0], p.u[1], p.u[2]);
+            const vLen = Math.max(1e-4, Math.hypot(p.v[0], p.v[1], p.v[2]));
+            for (const it of items) {
+              const cx = (((it.col + .5) / it.cols) * 2 - 1) * padU;
+              const cy = (1 - ((it.row + .5) / it.rows) * 2) * padV;
+              const hu = (padU / it.cols) * sc;
+              const hv = Math.min((padV / it.rows) * sc, hu * (uLen / vLen) * 1.28);
+              ctx.beginPath();
+              for (const [dx, dy] of [[-hu, -hv], [hu, -hv], [hu, hv], [-hu, hv]]) {
+                ctx.lineTo(...cam.project(at(p, cx + dx, cy + dy)));
+              }
+              ctx.closePath();
+              ctx.fillStyle = p.selected ? `rgba(18, 255, 232, ${it.alpha.toFixed(2)})` : `rgba(${rgb.split(' ').join(',')}, ${it.alpha.toFixed(2)})`;
+              ctx.fill();
+            }
+          }
         }
       }
     };

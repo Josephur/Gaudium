@@ -238,8 +238,9 @@ export function stage(pick, notify) {
   function show(f,chip,index,prev = null) {
     const changed = scene?.chip !== chip;
     frame = f;
-    const lanes = f.sample === 'ok' ? (f.routes ? 8 : sampledRows(f)) : 0;
-    const committed = f.routes ? lanes : f.committed;
+    const rows = sampledRows(f);
+    const lanes = f.sample === 'ok' ? (f.routes ? f.routes[0].length : (f.cells && rows < 2 ? 8 : rows)) : 0;
+    const committed = f.routes ? lanes : (f.cells && rows < 2 ? lanes : f.committed);
     const chipState = chip ? chipActivity(f, prev) : null;
     const chipKey = chip && backend.name === 'Canvas 2D' ? `${f.run}:${f.step}:${f.sample}` : 0;
     const next = [chip,index,f.layers,lanes,backend.name === 'Canvas 2D' ? committed : 0,chipKey].join('/');

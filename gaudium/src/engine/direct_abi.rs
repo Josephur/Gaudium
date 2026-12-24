@@ -83,6 +83,34 @@ pub(crate) fn resolve(dims: &[u32], el: Element, bytes: u64) -> Option<Vec<u32>>
     }
 }
 
+/// The signature dimension of the two blocks that a matrix product with diagonal halves stores. An
+/// operand that reads the outputs of such products, one after the other, has the dimensions
+/// `[columns of a block, rows of a head, heads of a block, HALVES, products]` and the view's bytes
+/// are all of those outputs, but its elements are those of the blocks alone.
+pub(crate) const HALVES: u32 = 1 << 30 | 2;
+
+/// The tensor of an operand of signature dimensions `dims` in `span`: dense, or the blocks of
+/// products with diagonal halves (see [`HALVES`]).
+// TODO(rusty-bends-overhaul): a tensor addresses no element outside its span, and the blocks of
+// halves are exactly the elements that `Fp32Gemm::with_diagonal_halves` stores.
+fn tensor(dims: &[u32], el: Element, span: Span) -> Option<Tensor> {
+    let &[half, rows, heads, HALVES, products] = dims else {
+        let dims = resolve(dims, el, span.bytes())?;
+        let bytes = dims.iter().try_fold(el.bytes(), |p, &s| p.checked_mul(u64::from(s)))?;
+        return (bytes == span.bytes()).then(|| Tensor::dense(span, &dims).ok())?;
+    };
+    let row = half.checked_mul(2)?;
+    let head = rows.checked_mul(row)?;
+    let block = heads.checked_mul(head)?;
+    let size = [half, rows, heads, 2, products];
+    let mut stride = [1, row, head, block.checked_add(half)?, block.checked_mul(2)?];
+    for (step, _) in stride.iter_mut().zip(size).skip(1).filter(|(_, n)| *n == 1) {
+        *step = 0;
+    }
+    let bytes = (2 * u64::from(block)).checked_mul(u64::from(products))?.checked_mul(el.bytes())?;
+    (bytes == span.bytes() && !size.contains(&0)).then_some(Tensor { buffer: span, size, stride })
+}
+
 /// Whether concrete `dims` are those of signature dimensions `sig` (an extent dimension takes
 /// any value from 1 up to its bound).
 pub(crate) fn dims_match(sig: &[u32], dims: &[u32]) -> bool {
@@ -98,7 +126,7 @@ pub(crate) fn dims_match(sig: &[u32], dims: &[u32]) -> bool {
 
 impl Sig {
     // TODO(rusty-bends-overhaul): every touched byte belongs to an exact
-    // dense operand and no write aliases another live input or output.
+    // operand and no write aliases another live input or output.
     pub(crate) fn validate(
         &self,
         args: &[Tensor],
@@ -116,15 +144,7 @@ impl Sig {
         }
         for (i, v) in args.iter().enumerate() {
             let span = v.buffer;
-            let el = etype(self.ops[i]);
-            let dims = resolve(self.dims[i], el, span.bytes()).ok_or(PacketError::Job)?;
-            let check = dims
-                .iter()
-                .try_fold(el.bytes(), |p, &s| p.checked_mul(u64::from(s)));
-            if !span.address().is_multiple_of(CACHE_LINE)
-                || check != Some(span.bytes())
-                || *v != Tensor::dense(span, &dims)?
-            {
+            if !span.address().is_multiple_of(CACHE_LINE) || tensor(self.dims[i], etype(self.ops[i]), span) != Some(*v) {
                 return Err(PacketError::Job);
             }
             if args[..i].iter().enumerate().any(|(j, t)| {
@@ -150,13 +170,18 @@ impl Program {
         self.args_with_scalars(views, self.sig.scalars)
     }
 
+    /// What a launch on `io` runs, but for the addresses.
+    #[cfg(test)]
+    pub(crate) fn told(self, io: &[Tensor]) -> String {
+        format!("{} {:?} {:?} {:?}", self.file, self.sig.scalars, self.sig.space, io.iter().map(|t| t.size).collect::<Vec<_>>())
+    }
+
     pub(crate) fn args_with_scalars(self, views: &[Span], scalars: &[u32]) -> Result<Vec<Tensor>> {
         let args = views
             .iter()
             .zip(self.sig.dims.iter().zip(self.sig.ops))
             .map(|(&part, (dims, &op))| {
-                let dims = resolve(dims, etype(op), part.bytes()).ok_or("a view outside its extent")?;
-                Ok(Tensor::dense(part, &dims)?)
+                Ok(tensor(dims, etype(op), part).ok_or("a view outside its extent")?)
             })
             .collect::<Result<Vec<_>>>()?;
         if args.len() != views.len()
@@ -456,6 +481,11 @@ impl Texts {
                 e.insert(b)
             }
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pinned_file(&self, i: Slot) -> &'static str {
+        self.pinned[i].0.file
     }
 
     /// The slot [`Texts::load_pinned`] gave this launch.

@@ -2,6 +2,7 @@
 //! description built: the layout, the prompt schedule, prompt reuse and the kernels' contracts
 //! all take them from here, so that no model's own numbers are written into them.
 use super::{layout, Result};
+pub(super) use crate::engine::direct_pages::joint::Heads;
 use crate::synapse::graph::GraphBuilder;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -23,6 +24,8 @@ pub(super) struct Geometry {
     pub recurrence: [u64; 2],
     /// Routed experts of each layer (none in a dense model).
     pub experts: u64,
+    /// Experts selected per token in each routed layer (zero in a dense model).
+    pub top_k: usize,
     /// The drafter's layers in the graphs (none without a drafter).
     pub draft_layers: usize,
     /// Rows of the drafter's block, the anchor and its proposals (0 without a drafter).
@@ -33,17 +36,6 @@ pub(super) struct Geometry {
 
 /// Channels of one head of a recurrence.
 const RECURRENT_HEAD: u64 = 128;
-
-/// The heads of a model's attention.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Heads {
-    /// K/V heads.
-    pub kv: u64,
-    /// Query heads of each.
-    pub queries: u64,
-    /// Channels of one head.
-    pub width: u64,
-}
 
 impl Geometry {
     pub(super) fn heads(&self) -> Heads {
@@ -69,12 +61,16 @@ impl Geometry {
                     Some(&[_, _, experts]) if experts > 0 && [0, experts].contains(&out.experts) => out.experts = experts,
                     bank => return Err(format!("experts of an unexpected bank {bank:?} at {}", n.name).into()),
                 }
+                match n.inputs.get(1).map(|rid| &*rid.dims) {
+                    Some(&[routes, _]) if routes > 0 && [0, routes as usize].contains(&out.top_k) => out.top_k = routes as usize,
+                    rid => return Err(format!("experts of an unexpected route shape {rid:?} at {}", n.name).into()),
+                }
             }
             for v in n.inputs.iter().chain(&n.outputs) {
                 match (v.name, &*v.dims) {
                     ("embed_table", &[hidden, vocab]) => (out.hidden, out.vocab) = (hidden, vocab),
                     ("L0_m" | "L0_ms", &[inter, t]) => (out.inter, rows) = (inter, t),
-                    ("L0_S_in", &[_, _, values, ..]) => out.recurrence[1] = values,
+                    ("L0_gs" | "L0_gs_in", &[_, _, values, ..]) => out.recurrence[1] = values,
                     ("next_ids", &[n]) => out.draft_rows = u32::try_from(n)?,
                     ("L0_conv_w", &[channels, _]) => convolved = channels,
                     (name, &[_, n, _]) if name.starts_with('L') && name.ends_with("_qb") => {
@@ -147,10 +143,15 @@ impl Geometry {
         [RECURRENT_HEAD * (2 * keys + values), RECURRENT_HEAD * values]
     }
 
-    /// Whether the prompts' recurrence runs as the native chunked products, which are written for
-    /// 16 key and 48 value heads; any other runs row by row or in blocks of four rows.
-    pub(super) fn chunked_recurrence(&self) -> bool {
-        self.recurrence == [16, 48]
+    /// The model has recurrent layers, whose prompt tiles are whole chunks or up to 64 rows.
+    pub(super) fn recurs(&self) -> bool {
+        self.recurrence[1] > 0
+    }
+
+    /// Whether the front projection of a recurrent layer has a product of 256 rows (`product`), so
+    /// that a 512-row tile may run it in halves.
+    pub(super) fn halved_front(&self) -> bool {
+        self.hidden == 5120 && self.recurrence == [16, 48]
     }
 
     /// Channels of a row of a K or V cache.

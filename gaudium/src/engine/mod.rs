@@ -23,6 +23,8 @@ mod direct_audio;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_batch_pick;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod direct_lane_drafts;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod direct_lanes;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod lane_media;
@@ -55,7 +57,7 @@ pub(crate) mod direct_host;
 mod direct_files;
 mod restore_or_read;
 mod direct_prefix;
-pub(crate) use direct_prefix::quietly;
+pub(crate) use direct_prefix::{note, quietly};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_vit;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -70,6 +72,7 @@ mod draft_rows;
 pub(crate) mod direct_steer;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_spare;
+pub(crate) mod direct_beside;
 pub(crate) mod direct_hbm;
 pub(crate) mod direct_plans;
 mod direct_trace;
@@ -86,6 +89,7 @@ pub mod gemma4_fp8;
 pub mod gemma4_packer;
 pub mod inkling2;
 pub mod insight;
+pub mod lbf16;
 pub mod lm_head;
 pub(crate) mod lane_slices;
 pub(crate) mod prefill_shapes;
@@ -197,6 +201,12 @@ pub enum LaneOut {
     /// Prompt tokens the lane took over from a held prefix (not prefilled), reported once the
     /// prefix plan is known and before the first token.
     PromptCached(u64),
+    /// The lane read on: `rows` tokens of the prompt are in its context, `cached` of them from a
+    /// held prefix.
+    PromptRead { rows: u64, cached: u64 },
+    /// The step the lane takes now verifies these drafts. Only a request that asked to see them
+    /// (`GenParams::ghost`) is told, behind the tokens and the `Step` of the launch before.
+    Drafts(crate::ghost::GhostDraft),
     /// A generated token, in order.
     Token(i32),
     /// One decode launch of the request (the lane's own share of a batched step): the decode
@@ -288,6 +298,9 @@ pub fn generate_in_lane<E: GenEngine + ?Sized>(
             if ev.prompt_cached > cached_sent {
                 cached_sent = ev.prompt_cached;
                 out(LaneOut::PromptCached(cached_sent));
+            }
+            if ev.kind == crate::live_report::LaunchKind::Prefill && ev.prefill_pos > 0 {
+                out(LaneOut::PromptRead { rows: ev.prefill_pos, cached: ev.prompt_cached });
             }
             if ev.kind == crate::live_report::LaunchKind::Step {
                 out(LaneOut::Step {
@@ -952,7 +965,7 @@ pub struct MoeLanes {
 /// Qwen3.8 engine's mixture-of-experts loads by the verified `ln_moe_lanes_ok` (K=0, MTP, and
 /// DFlash2 batch across dense or routed forms, including uncached or on-card `Packed`/`Hot`
 /// caches without host slots), Qwen4-MoE by `lanes_policy_ok`, Gemma 4 by `g4l_lanes_allowed`,
-/// Inkling 2 by `ikl_lanes_admit`, and Muse Glimmer without a drafter.
+/// Inkling 2 by `ikl_lanes_admit`, and Muse Glimmer with its DFlash2 drafter or none.
 pub fn lanes_supported(spec: &ModelSpec, moe: MoeLanes, d: crate::verified::LaneDrafter) -> bool {
     match spec.family {
         ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe => {
@@ -992,7 +1005,7 @@ pub fn lanes_supported(spec: &ModelSpec, moe: MoeLanes, d: crate::verified::Lane
             moe.draft_kind.unwrap_or(crate::verified::DraftKind::DkOther),
             d,
         ),
-        ModelFamily::MuseGlimmer => d == crate::verified::LaneDrafter::LdNone,
+        ModelFamily::MuseGlimmer => matches!(d, crate::verified::LaneDrafter::LdNone | crate::verified::LaneDrafter::LdBatched),
         // a drafter checkpoint is never served on its own; Qwen3 MoE (plain Qwen3 attention with
         // routed experts) loads the Qwen engine, whose batched steps were not built or measured
         // for it

@@ -25,15 +25,23 @@ use crate::engine::direct_dense::f32_tiles;
 use g2cf_mme_desc::{BLayout, MAX_DENSE_KN_K};
 
 pub(super) const SOFTMAX: &str = "qsa_flat_softmax_gaudi2.o";
+const PACKED: &str = "qsa_flat_softmaxp_gaudi2.o";
+const PACK: &str = "qsa_pack_gaudi2.o";
 const VALUES: &str = "qsa_flat_values_gaudi2.o";
 const FOLD: &str = "attn_combine_dyn_gaudi2.o";
 const SOFTMAX_TEXT: [u8; 48] = abi::pin("51962ce88e3461362e7daa22bf6ee6b39a62672c531b69d69e071de34eeea6cfb5a47835d510101ce33402536d244c46");
+const PACKED_TEXT: [u8; 48] = abi::pin("ab21b7dfcfdcefee3776b22c163fa0540745e6bfa2e8f2cee1c45a8e5920e8bbec93cf4c270d2d7f09c251eb9fea139a");
+const PACK_TEXT: [u8; 48] = abi::pin("52fe69233f253981fd8b9c97f8eae98476f0991b7fcc48fb7458477f9695b2d6c0b324d1c9ddbd0e93588408d6b26516");
 const VALUES_TEXT: [u8; 48] = abi::pin("790c28f249b1a5123aa22ee880e78bb46e4e7a12829b7284bdd65d5064f431d23ac662e82d5b00074c613c01fdb303ef");
 const FOLD_TEXT: [u8; 48] = abi::pin("151df96cb71c60a7a37be1149c706cf3f3e1c3085c0e7d147c3fd9fc9983e5dc1d224dd77d8f15a3eb3abd247467a1e7");
 /// Rows of one score or value product, one tile of the matrix engine ([`f32_tiles`]).
 const PRODUCT_ROWS: u64 = 512;
 /// Results one launch may wait for: the fold reads the sums of every value product.
 const FAN_IN: u64 = 64;
+/// Rows that `qsa_pack` plans at once, a row to a lane.
+const PLAN_ROWS: u64 = 64;
+/// Positions that one vector of its plan covers, 64 pages of 128.
+const PLAN_REACH: u64 = 8192;
 /// Row tiles whose scores are computed before the softmax of the first of them.
 const AHEAD: u64 = 2;
 /// K/V rows the gather copies for a query row: the budget and the row's own open blocks.
@@ -49,12 +57,14 @@ const SCORE_COST: u64 = 18_900;
 
 /// Whether `file` is a kernel only this path launches.
 pub(super) fn is_kernel(file: &str) -> bool {
-    matches!(file, SOFTMAX | VALUES | FOLD)
+    matches!(file, SOFTMAX | PACKED | PACK | VALUES | FOLD)
 }
 
 /// The query rows, K/V heads and head width of a step's attention.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Heads {
+    /// Rows of the step.
+    t: u64,
     /// Query rows of one K/V head: every query head it serves, `t` rows each.
     rows: u64,
     kv: u64,
@@ -68,10 +78,16 @@ impl Heads {
         let rows = self.rows * self.kv;
         [rows * KV_CHUNK * 4, rows * KV_CHUNK * 2, KV_CHUNK * self.kv * self.width * 2]
     }
-    /// Bytes of the sums and the statistics, whatever the chunks.
-    const fn row_parts(self) -> [u64; 2] {
+    /// Bytes of the sums, the statistics and the plan of the packed softmax, whatever the chunks.
+    const fn row_parts(self) -> [u64; 3] {
         let rows = self.rows * self.kv;
-        [rows * self.width * 4, rows * 2 * 64 * 4]
+        let plan = if self.t < PLAN_ROWS / 2 { 0 } else { self.t * (1 + MAX_DENSE_KN_K as u64 / PLAN_REACH) * 256 };
+        [rows * self.width * 4, rows * 2 * 64 * 4, plan]
+    }
+    /// Whether the softmax of a program of `chunks` runs over the picked positions alone: a row of up
+    /// to 8,192 positions has few more vectors than its picks fill, and a reply step no time to plan.
+    const fn packs(self, chunks: u64) -> bool {
+        self.t >= PLAN_ROWS / 2 && chunks * KV_CHUNK > PLAN_REACH
     }
     /// Rows of one matrix product.
     const fn tile(self) -> u64 {
@@ -94,11 +110,11 @@ impl Heads {
     // fold waits for at most FAN_IN results, its cursor being the host's, and the positions are one
     // product.
     const fn chunks(self, space: u64) -> u64 {
-        let ([scores, probs, values], [sums, stats]) = (self.chunk_parts(), self.row_parts());
+        let ([scores, probs, values], [sums, stats, plan]) = (self.chunk_parts(), self.row_parts());
         if self.products() >= FAN_IN || !self.rows.is_multiple_of(self.tile()) {
             return 0;
         }
-        let fit = space.saturating_sub(sums + stats) / (scores + probs + values);
+        let fit = space.saturating_sub(sums + stats + plan) / (scores + probs + values);
         let one = MAX_DENSE_KN_K as u64 / KV_CHUNK;
         if fit < one { fit } else { one }
     }
@@ -135,6 +151,38 @@ fn softmax_fits(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<
     abi::check_views(a, SOFTMAX_OPS, &[&[keys, rows, chunks], &[1], &[64, groups, t], &[all, rows], &[64, 2, rows]])
 }
 const SOFTMAX_OPS: &[Operand] = &[Input(F32), Input(I32), Input(I32), Output(Bf16), Output(F32)];
+
+/// [`softmax_fits`] with the plan of [`plan_fits`] behind the mask: the scores a row picked move into
+/// few vectors, the exponential and the sum run over those.
+// TODO(rusty-bends-overhaul): the plan covers every page of 128 positions of the program.
+fn packed_fits(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
+    let (&[scores, cursor, mask, plan, probs, stats], &[t, _]) = (a, s) else { return Err(PacketError::Job) };
+    softmax_fits(&[scores, cursor, mask, probs, stats], s, g)?;
+    let ([all, rows], [_, groups, _], [_, vectors, _]) = (dims::<2>(&probs), dims::<3>(&mask), dims::<3>(&plan));
+    let [keys, _, chunks] = dims::<3>(&scores);
+    if u64::from(vectors) != 1 + u64::from(all).div_ceil(PLAN_REACH) {
+        return Err(PacketError::Job);
+    }
+    abi::check_views(a, PACKED_OPS, &[&[keys, rows, chunks], &[1], &[64, groups, t], &[64, vectors, t], &[all, rows], &[64, 2, rows]])
+}
+const PACKED_OPS: &[Operand] = &[Input(F32), Input(I32), Input(I32), Input(I32), Output(Bf16), Output(F32)];
+
+/// Where [`PACKED`] puts the scores a row picked: picked blocks, cursor, plan. Word: the most
+/// positions a row may see and have no picks written.
+// TODO(rusty-bends-overhaul): every row of the step has its plan written, by one core.
+fn plan_fits(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
+    let ([picks, _, plan], &[dense]) = (a, s) else { return Err(PacketError::Job) };
+    let ([_, groups, t], [_, vectors, rows]) = (dims::<3>(picks), dims::<3>(plan));
+    if t != rows || dense == 0 || vectors < 2 || vectors - 1 > groups || *g != plan_space(t) {
+        return Err(PacketError::Job);
+    }
+    abi::check_views(a, PLAN_OPS, &[&[64, groups, t], &[1], &[64, vectors, t]])
+}
+const PLAN_OPS: &[Operand] = &[Input(I32), Input(I32), Output(I32)];
+
+fn plan_space(t: u32) -> IndexSpace {
+    replay::split([t.div_ceil(PLAN_ROWS as u32), 1], [1, 1])
+}
 
 /// The first values of the cache with each head in one piece. Word: the shift of a position to its
 /// chunk.
@@ -181,6 +229,8 @@ pub(super) struct Attention {
     keys: Span,
     values: Span,
     mask: Tensor,
+    /// The picked blocks behind the mask, where the softmax is packed.
+    picks: Option<Tensor>,
     cursor: Tensor,
     out: Tensor,
     /// The workspace of the gathered path, which this one leaves unused: the scores of every row
@@ -267,9 +317,9 @@ const fn front_chunks(rows: u64) -> u64 {
 /// The workspace those chunks take: two K/V heads with eight query heads each.
 // TODO(rusty-bends-overhaul): Heads::chunks of these bytes is at least front_chunks(rows).
 pub(super) const fn front_bytes(rows: u64) -> u64 {
-    let heads = Heads { rows: 8 * rows, kv: 2, width: 256 };
-    let ([scores, probs, values], [sums, stats]) = (heads.chunk_parts(), heads.row_parts());
-    front_chunks(rows) * (scores + probs + values) + sums + stats
+    let heads = Heads { t: rows, rows: 8 * rows, kv: 2, width: 256 };
+    let ([scores, probs, values], [sums, stats, plan]) = (heads.chunk_parts(), heads.row_parts());
+    front_chunks(rows) * (scores + probs + values) + sums + stats + plan
 }
 
 /// The front of a narrow step that takes groups below `positions` ([`super::groups`]) and reads its
@@ -300,7 +350,7 @@ impl Bound<'_> {
         let view = self.p.graph.node_io_view(&node).ok_or("no attention output")?;
         let out = self.tensor(&view.outputs[0], false)?;
         let [width, rows, kv] = dims::<3>(&out).map(u64::from);
-        Ok((Heads { rows, kv, width }, out))
+        Ok((Heads { t: self.p.rows, rows, kv, width }, out))
     }
 
     /// The workspace that reading in place leaves unused: the groups of a layer, or its gathered keys
@@ -317,6 +367,7 @@ impl Bound<'_> {
         let space = self.gather_space(layer)?;
         let at = |name: &str| self.t(&format!("{layer}_{name}"));
         let [queries, keys, values, mask] = [at("qb")?, at("kcache")?, at("vcache")?, at("qsel")?];
+        let picks = if heads.packs(chunks) { Some(at("qbm")?) } else { None };
         let t = u32::try_from(self.p.rows)?;
         let bank = KV_CHUNK * heads.kv * heads.width * 2;
         let groups = self.p.max_ctx.div_ceil(2048);
@@ -325,7 +376,7 @@ impl Bound<'_> {
             || chunks * KV_CHUNK > self.p.max_ctx
             || queries.bytes() != heads.rows * heads.kv * heads.width * 2
             || [keys.bytes(), values.bytes()].iter().any(|&b| b != self.p.max_ctx / KV_CHUNK * bank)
-            || [queries, keys, values, mask, out.buffer].iter().any(|s| s.overlaps(space))
+            || [queries, keys, values, mask, out.buffer].iter().chain(&picks).any(|s| s.overlaps(space))
         {
             return Err(format!("{chunks} chunks of {layer} do not fit the step").into());
         }
@@ -338,6 +389,10 @@ impl Bound<'_> {
             keys,
             values,
             mask: Tensor::dense(mask, &[64, u32::try_from(groups)?, t])?,
+            picks: match picks {
+                Some(picks) => Some(Tensor::dense(picks, &[64, u32::try_from(self.p.max_ctx.div_ceil(PLAN_REACH))?, t])?),
+                None => None,
+            },
             cursor: Tensor::dense(self.t("cursor")?, &[1])?,
             out,
             space,
@@ -346,10 +401,11 @@ impl Bound<'_> {
 }
 
 impl Attention {
-    /// Scores, probabilities, values, sums and statistics of all rows.
+    /// Scores, probabilities, values, sums and statistics of all rows. The plan of a packed softmax follows
+    /// them ([`Self::plan`]).
     // TODO(rusty-bends-overhaul): the parts are disjoint and end inside the workspace.
     fn parts(&self) -> Result<[Span; 5]> {
-        let ([scores, probs, values], [sums, stats]) = (self.heads.chunk_parts(), self.heads.row_parts());
+        let ([scores, probs, values], [sums, stats, _]) = (self.heads.chunk_parts(), self.heads.row_parts());
         let mut at = 0;
         let mut next = |bytes: u64| {
             let s = self.space.subspan(at, bytes);
@@ -396,7 +452,7 @@ impl Attention {
 
     /// The unnormalised weights of the positions times their values.
     fn sums(&self, u: u64) -> Result<Vec<Work>> {
-        let [_, probs, values, out, _] = self.parts()?;
+        let [_, probs, values, out, ..] = self.parts()?;
         let head = values.bytes() / self.heads.kv;
         // (the first chunk of the cache has each head in one piece)
         let values = if self.chunks == 1 { self.values } else { values }.subspan(self.head(u) * head, head)?;
@@ -406,15 +462,34 @@ impl Attention {
     fn softmax(&self, u: u64) -> Result<Work> {
         let [scores, probs, _, _, stats] = self.parts()?;
         let [rows, keys, chunks] = [self.heads.tile(), KV_CHUNK, self.chunks].map(|n| n as u32);
-        let args = vec![
+        let mut args = vec![
             Tensor::dense(self.of_tile(scores, u)?, &[keys, rows, chunks])?,
             self.cursor,
             self.mask,
             Tensor::dense(self.of_tile(probs, u)?, &[keys * chunks, rows])?,
             Tensor::dense(self.of_tile(stats, u)?, &[64, 2, rows])?,
         ];
+        if self.heads.packs(self.chunks) {
+            args.insert(3, self.plan()?);
+            let p = program(PACKED, PACKED_TEXT, PACKED_OPS, 2, packed_fits, space(rows, 1, 1));
+            return launch(p, args, vec![self.t, self.dense]);
+        }
         let p = program(SOFTMAX, SOFTMAX_TEXT, SOFTMAX_OPS, 2, softmax_fits, space(rows, 1, 1));
         launch(p, args, vec![self.t, self.dense])
+    }
+
+    /// The plan of all rows: a vector with their bins, then one for each [`PLAN_REACH`] positions.
+    // TODO(rusty-bends-overhaul): the plan starts behind the other parts and ends inside the workspace.
+    fn plan(&self) -> Result<Tensor> {
+        let vectors = 1 + (self.chunks * KV_CHUNK).div_ceil(PLAN_REACH);
+        let at = self.parts()?.iter().map(|s| s.bytes()).sum();
+        Ok(Tensor::dense(self.space.subspan(at, vectors * self.heads.t * 256)?, &[64, u32::try_from(vectors)?, self.t])?)
+    }
+
+    fn pack(&self) -> Result<Work> {
+        let p = program(PACK, PACK_TEXT, PLAN_OPS, 1, plan_fits, plan_space(self.t));
+        let picks = self.picks.ok_or("a plan without picks")?;
+        launch(p, vec![picks, self.cursor, self.plan()?], vec![self.dense])
     }
 
     fn values(&self) -> Result<Work> {
@@ -455,6 +530,9 @@ impl Attention {
     /// neither kind of engine waits for the other longer than for one tile.
     pub(super) fn rest(&self, layer: &str) -> Result<Vec<Labelled>> {
         let mut out = vec![];
+        if self.heads.packs(self.chunks) {
+            label(&mut out, layer, "pack", vec![self.pack()?]);
+        }
         if self.chunks > 1 {
             label(&mut out, layer, "values", vec![self.values()?]);
         }
@@ -516,10 +594,10 @@ mod tests {
     fn a_load_switches_where_the_gather_gets_cheaper() {
         let plans = [plan(32, CTX), plan(64, CTX), plan(512, CTX)];
         for p in &plans {
-            assert_eq!(Heads { rows: 8 * p.rows, kv: 2, width: 256 }.worth(p.rows), ORDERED);
+            assert_eq!(Heads { t: p.rows, rows: 8 * p.rows, kv: 2, width: 256 }.worth(p.rows), ORDERED);
         }
         // both costs grow with the rows, so every width of a model has the same break-even
-        let worth = |t, kv, width| Heads { rows: 8 * t, kv, width }.worth(t);
+        let worth = |t, kv, width| Heads { t, rows: 8 * t, kv, width }.worth(t);
         assert!([32, 64, 128, 512].iter().all(|&t| worth(t, 2, 256) == worth(512, 2, 256)));
         // wider K/V rows make the gather dearer, more query heads the scores
         assert!(worth(512, 2, 512) >= 2 * worth(512, 2, 256));
@@ -555,12 +633,17 @@ mod tests {
                 for core in cores {
                     let (l, _) = split_layer(&core.labels[0]).unwrap();
                     let own = bound.in_place(&format!("L{l}"), n).unwrap();
-                    let writes = own.parts().unwrap();
+                    let mut writes = own.parts().unwrap().to_vec();
+                    writes.extend(own.heads.packs(n).then(|| own.plan().unwrap().buffer));
                     assert!(writes.iter().all(|w| own.space.contains(*w)));
                     assert!(writes.iter().enumerate().all(|(i, a)| writes[..i].iter().all(|b| !a.overlaps(*b))));
                     assert!(writes.iter().all(|w| w.address().is_multiple_of(CACHE_LINE)));
-                    let soft = core.ops.iter().filter(|op| matches!(op, Work::Kernel(k, ..) if k.file == SOFTMAX)).count();
+                    let soft = core.ops.iter().filter(|op| matches!(op, Work::Kernel(k, ..) if k.file == if n > 2 { PACKED } else { SOFTMAX })).count();
                     assert_eq!(soft as u64, own.heads.products());
+                    // one plan for all row tiles, before the first of them reads it
+                    let place = |file: &str| core.ops.iter().position(|op| matches!(op, Work::Kernel(k, ..) if k.file == file));
+                    assert_eq!(place(PACK).is_some(), n > 2);
+                    assert!(place(PACK) <= place(PACKED));
                     assert!(!core.labels.iter().any(|l| l.contains("_qsa_gather") || l.contains("_qsa_soft")));
                 }
             }
@@ -611,7 +694,7 @@ mod tests {
             let p = plan(t, CTX);
             let ([model, scratch, id_lines, _], _) = step_spans(&p, ROUTE_ARENA, false).unwrap();
             let own = Bound { p: &p, b: p.bind(model, scratch).unwrap(), odd: false, id_lines, prefill_commit: t <= 64 }.in_place("L3", n).unwrap();
-            let [scores, probs, values, sums, _] = own.parts().unwrap();
+            let [scores, probs, values, sums, ..] = own.parts().unwrap();
             let gemms = |works: Vec<Work>| -> Vec<_> {
                 works.into_iter().map(|w| if let Work::Matrix(Operation::Fp32(g)) = w { g.matrix_spans() } else { panic!() }).collect()
             };

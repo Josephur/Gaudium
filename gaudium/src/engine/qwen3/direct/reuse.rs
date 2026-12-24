@@ -2,8 +2,8 @@
 //! the table of kept positions and prefix parking are the other Direct engines'; this file
 //! describes this family's state and keeps the one entry the table has no place for.
 //!
-//! - **Parity banks.** The recurrent state of every Gated DeltaNet layer lives in two banks, and
-//!   a prompt tile reads one and writes the other. A kept position is a 512-row boundary that a
+//! - **Parity banks.** The convolution rows of every Gated DeltaNet layer live in two banks, and
+//!   a prompt tile reads one and writes the other. So do the states of a tile of whole chunks. A kept position is a 512-row boundary that a
 //!   full pair of 256-row tiles (or any tile of a long context) reached in the odd bank: the
 //!   arithmetic of every row before it is the arithmetic of a cold read, whatever comes after.
 //!   At 262,144 positions with FP8 weights a prompt part is two 512-row tiles, and kept
@@ -17,9 +17,9 @@
 //!   rest (both banks' frames are not needed: only the odd one, the drafter rings and their
 //!   blocks). At 4,096 positions every request clears all K/V, so a kept position copies it all.
 //! - **The exact end.** The last prompt's state at its last row, in the bank its last tile
-//!   wrote, with the hidden row the head reads (`h_final`): the same prompt again runs only the
-//!   head, and a prompt that goes on from there resumes at its end when the tiles of a cold read
-//!   would end there too (a full pair, or the same batched prefix at 4,096 positions).
+//!   wrote, with the hidden row the head reads (`h_final`) and what the recurrences keep of the
+//!   chunk of 64 positions it is in: the same prompt again runs only the head, and a prompt that
+//!   goes on from there resumes at its end at a full pair, or anywhere at 4,096 positions.
 //! - **Parking.** At 262,144 positions a prompt another conversation pushes off the card goes to
 //!   a parking slot (`--prefix-park-gb`), by whole 16,384-row chunks of the 32 pinned caches.
 //!
@@ -76,16 +76,74 @@ pub(super) const fn slots(long: bool) -> u64 {
 }
 /// Bytes of a row of a drafter's cache.
 const DRAFT_ROW: u64 = 2048;
-/// Bytes of a recurrent layer's state and of its convolution rows, in FP32.
+/// Bytes of a recurrent layer's state in front of a chunk and of its convolution rows, in FP32.
 fn recurrent_fields(l: &Layout) -> [(&'static str, u64); 2] {
     let [_, values] = l.geom.recurrence;
     let [qkv, _] = l.geom.recurrent_widths();
-    [("S_out", values * 128 * 128 * 4), ("cs_out", qkv * 3 * 4)]
+    [("gs_out", values * 128 * 128 * 4), ("cs_out", qkv * 3 * 4)]
 }
 /// Bytes of one bank of the recurrent state (none for a model of attention layers alone).
 fn frame_bytes(l: &Layout) -> u64 {
     l.geom.recurrent().count() as u64 * recurrent_fields(l).iter().map(|f| f.1).sum::<u64>()
 }
+/// What the recurrences keep of a chunk of positions, a half of each field per slot: the state in
+/// front of it, and the keys and the pending rows of its positions so far.
+const CHUNK_FIELDS: [&str; 3] = ["gs", "gk", "gd"];
+
+/// Which half of those holds the chunk position `at` is in.
+fn chunk_slot(at: usize) -> usize {
+    at / crate::engine::direct_gdn::CHUNK as usize % 2
+}
+
+/// The halves of slot `slot` of every recurrent layer, one field after another.
+fn chunk_state(l: &Layout, slab: Span, slot: usize) -> Result<Vec<Span>> {
+    let mut spans = Vec::new();
+    for name in CHUNK_FIELDS {
+        let mut part = Vec::new();
+        for layer in l.geom.recurrent() {
+            let f = l.fields.get(&format!("L{layer}_{name}")).ok_or("missing chunk state")?;
+            if slot > 1 || f.offset < l.weight_bytes || f.offset + f.bytes > l.state_end || !f.bytes.is_multiple_of(256) {
+                return Err("chunk state outside state".into());
+            }
+            part.push(slab.subspan(f.offset + slot as u64 * (f.bytes / 2), f.bytes / 2)?);
+        }
+        part.sort_by_key(|a| a.address());
+        spans.extend(part);
+    }
+    Ok(spans)
+}
+
+/// The state the exact end keeps, when the last tile wrote bank `odd` and the next position is in a
+/// chunk of `slot`, in copy order.
+// TODO(rusty-bends-overhaul): the end holds every byte the next step reads: the convolution rows of
+// its bank, the chunk's own slot, the copied K/V and the hidden row, each once.
+fn end_state(l: &Layout, slab: Span, odd: bool, slot: usize) -> Result<Vec<Span>> {
+    let layers = l.geom.recurrent().count();
+    // (the first spans of a kept position are the states in front of an even chunk)
+    let kept = live(l, slab, odd)?;
+    let mut spans = chunk_state(l, slab, slot)?;
+    spans.extend(&kept[layers..]);
+    if spans.iter().enumerate().any(|(i, a)| spans[..i].iter().any(|b| a.overlaps(*b))) {
+        return Err("overlapping Direct end state".into());
+    }
+    spans.push(h_final(l, slab)?);
+    if spans.iter().map(|s| s.bytes()).sum::<u64>() != end_bytes(l)? {
+        return Err("unexpected Direct end state".into());
+    }
+    Ok(spans)
+}
+
+/// Bytes of the exact end: a kept position, the rest of a chunk's state and the hidden row.
+fn end_bytes(l: &Layout) -> Result<u64> {
+    let mut rest = 0;
+    for layer in l.geom.recurrent() {
+        for name in &CHUNK_FIELDS[1..] {
+            rest += l.fields.get(&format!("L{layer}_{name}")).ok_or("missing chunk state")?.bytes / 2;
+        }
+    }
+    Ok(state_bytes(l)? + rest + l.hidden_row())
+}
+
 /// Rows of one parked chunk of a pinned cache: four 4,096-key pages, 32 MiB.
 const PARK_CHUNK: u64 = 16_384;
 /// The order kept K/V fields are copied in: one kind after another, each by address, so that
@@ -116,13 +174,16 @@ fn copied_kv(l: &Layout) -> Result<Vec<(usize, u64, u64)>> {
         if name.ends_with("cache") {
             caches += 1;
             if l.long() && name.starts_with('L') {
-                if f.bytes != l.kv_rows() * l.kv_row() || f.offset + f.bytes > l.weight_bytes + l.pinned_kv {
+                let [key, value] = l.kv_row();
+                let row = if name.ends_with("_kcache") { key } else { value };
+                if f.bytes != l.kv_rows() * row || f.offset + f.bytes > l.weight_bytes + l.pinned_kv {
                     return Err("invalid in-place prefix bank".into());
                 }
                 continue;
             }
-            // (at 4,096 positions the target's caches are copied whole too)
-            let (rows, row) = if name.starts_with('L') { (KV_CHUNK, l.kv_row()) } else { (l.geom.draft_context, DRAFT_ROW) };
+            // (at 4,096 positions the target's caches are copied whole too, FP8 values with the rest
+            // of their field)
+            let (rows, row) = if name.starts_with('L') { (KV_CHUNK, l.geom.kv_width() * 2) } else { (l.geom.draft_context, DRAFT_ROW) };
             if f.bytes != rows * row {
                 return Err("unexpected prefix KV height".into());
             }
@@ -151,13 +212,12 @@ pub(super) fn state_bytes(l: &Layout) -> Result<u64> {
         .ok_or_else(|| "bad Direct prefix extent".into())
 }
 
-/// Bytes of the prefix reservation: [`slots`] kept positions, then the exact end (a state and
-/// the hidden row).
+/// Bytes of the prefix reservation: [`slots`] kept positions, then the exact end.
 // TODO(rusty-bends-overhaul): the reservation holds every slot and the end, whole lines.
 pub(super) fn size(l: &Layout) -> Result<u64> {
     state_bytes(l)?
-        .checked_mul(slots(l.long()) + 1)
-        .and_then(|n| n.checked_add(l.hidden_row()))
+        .checked_mul(slots(l.long()))
+        .and_then(|n| n.checked_add(end_bytes(l).ok()?))
         .filter(|n| n.is_multiple_of(128))
         .ok_or_else(|| "bad Direct prefix extent".into())
 }
@@ -223,41 +283,43 @@ pub(super) fn rows(l: &Layout, slab: Span) -> Result<Option<Rows>> {
     if !l.long() {
         return Ok(None);
     }
-    let mut caches = l
-        .fields
-        .iter()
-        .filter(|(name, _)| name.starts_with('L') && name.ends_with("cache") && kv(name))
-        .map(|(_, f)| Ok(slab.subspan(f.offset, f.bytes)?))
-        .collect::<Result<Vec<Span>>>()?;
-    caches.sort_by_key(|a| a.address());
-    if caches.len() != 2 * l.geom.attention.len() {
-        return Err("incomplete pinned K/V".into());
-    }
+    let mut caches = [pinned(l, slab, "_kcache")?, pinned(l, slab, "_vcache")?].concat();
+    // (caches of one size next to each other move in few commands)
+    caches.sort_by_key(|a| (std::cmp::Reverse(a.bytes()), a.address()));
     if !l.kv_rows().is_multiple_of(PARK_CHUNK) {
         return Err("pinned K/V of no whole parking chunks".into());
     }
     let rows = Rows { caches, chunks: l.kv_rows() / PARK_CHUNK, chunk_rows: PARK_CHUNK, compact: Some(slab) };
-    rows.chunk_bytes()?;
+    rows.chunk_each()?;
     Ok(Some(rows))
 }
 
-/// The same rows by head: every layer's keys by layer number, then every layer's values, in pages of
-/// 4,096 rows.
-// TODO(rusty-bends-overhaul): the lanes of a load name the same rows in the same order.
-fn saved_rows(l: &Layout, slab: Span) -> Result<Option<SavedRows>> {
+/// The pinned key or value caches of a long layout, in the order of its layers.
+fn pinned(l: &Layout, slab: Span, kind: &str) -> Result<Vec<Span>> {
+    l.geom
+        .attention
+        .iter()
+        .map(|i| {
+            let f = l.fields.get(&format!("L{i}{kind}")).ok_or("incomplete pinned K/V")?;
+            Ok(slab.subspan(f.offset, f.bytes)?)
+        })
+        .collect()
+}
+
+/// The same rows for host memory: a row of either cache holds every head of a position, and the
+/// values of FP8 lie permuted within 256 rows, those of BF16 within 128.
+// TODO(rusty-bends-overhaul): the lanes of a load name the same rows in the same order; `block` is a multiple of the rows the prep kernel permutes.
+fn saved_rows(l: &Layout, slab: Span) -> Result<Option<Vec<SavedRows>>> {
     if !l.long() {
         return Ok(None);
     }
-    let of = |name: &str| -> Result<Vec<Span>> {
-        l.geom.attention.iter().map(|layer| {
-            let f = l.fields.get(&format!("L{layer}_{name}")).ok_or("incomplete pinned K/V")?;
-            Ok(slab.subspan(f.offset, f.bytes)?)
-        }).collect()
+    use crate::{engine::direct_pages::joint::Numbers, verified::{kv_vperm_rows, KvDtype}};
+    let [key, value] = l.kv_row();
+    let values = if l.numbers() == Numbers::Bf16 { KvDtype::KvBf16 } else { KvDtype::KvFp8 };
+    let saved = |kind: &str, row_bytes: u64, format: KvDtype| -> Result<SavedRows> {
+        Ok(SavedRows { caches: pinned(l, slab, kind)?, chunk_rows: KV_CHUNK, heads: 1, row_bytes, block: kv_vperm_rows(format) })
     };
-    let heads = l.geom.kv_heads;
-    let format = if l.kv8() { crate::verified::KvDtype::KvFp8 } else { crate::verified::KvDtype::KvBf16 };
-    let caches = [of("kcache")?, of("vcache")?].concat();
-    Ok(Some(SavedRows { caches, chunk_rows: KV_CHUNK, heads, row_bytes: l.kv_row() / heads, block: crate::verified::kv_vperm_rows(format) }))
+    Ok(Some(vec![saved("_kcache", key, KvDtype::KvBf16)?, saved("_vcache", value, values)?]))
 }
 
 /// `l` placed where its copies are planned without a card.
@@ -294,26 +356,33 @@ pub(super) fn park_for(cfg: &crate::engine::EngineConfig, l: &Layout, base: u64)
         .map_err(|e| format!("Qwen3.8 Direct prefix park: {e}").into())
 }
 
+/// The banks and the chunk slots an exact end may be in, a program out and one back for each. A
+/// model without a recurrence has no chunk.
+fn end_programs(l: &Layout) -> impl Iterator<Item = (bool, usize)> {
+    let slots = if l.geom.recurs() { 2 } else { 1 };
+    [false, true].into_iter().flat_map(move |odd| (0..slots).map(move |slot| (odd, slot)))
+}
+
 /// Command pages of the prefix copies of `l` (kept positions and the exact end of both
 /// parities) and of the parking copies of `park`, both ways.
 pub(super) fn pages(l: &Layout, park: Option<&ParkPlan>) -> Result<[usize; 2]> {
     let slab = plan_slab(l)?;
     let sb = state_bytes(l)?;
-    let place = Arena::hbm(PLAN_BASE + l.bytes.next_multiple_of(1 << 30), sb + l.hidden_row())?.backing();
+    let place = Arena::hbm(PLAN_BASE + l.bytes.next_multiple_of(1 << 30), end_bytes(l)?.next_multiple_of(4096))?.backing();
     let odd = live(l, slab, true)?;
     let kept = direct_prefix::pages(&direct_prefix::transfers(
         &direct_prefix::moves(&odd, place.subspan(0, sb)?)?,
         [slab, place],
     )?) * slots(l.long()) as usize;
     let mut end = 0;
-    for parity in [false, true] {
-        let mut spans = live(l, slab, parity)?;
-        spans.push(h_final(l, slab)?);
-        end += direct_prefix::pages(&direct_prefix::transfers(&direct_prefix::moves(&spans, place)?, [slab, place])?);
+    for (parity, slot) in end_programs(l) {
+        let spans = end_state(l, slab, parity, slot)?;
+        let to = place.subspan(0, end_bytes(l)?)?;
+        end += direct_prefix::pages(&direct_prefix::transfers(&direct_prefix::moves(&spans, to)?, [slab, place])?);
     }
     let parked = match (park, rows(l, slab)?) {
         (Some(p), Some(rows)) => {
-            let arena = Arena::hbm(place.address() + (sb + l.hidden_row()).next_multiple_of(1 << 30), p.bytes())?.backing();
+            let arena = Arena::hbm(place.address() + place.bytes().next_multiple_of(1 << 30), p.bytes())?.backing();
             direct_prefix::park_pages(&rows, &odd, *p, arena)?
         }
         _ => 0,
@@ -395,7 +464,8 @@ pub(super) struct Book {
     long: bool,
     /// The context served: no prompt reaches past it.
     limit: usize,
-    fp8: bool,
+    /// The model has recurrent layers (`runtime::one_tile`).
+    recurs: bool,
     /// Rows between two kept positions ([`kept_rows`]).
     tile: usize,
     end: Option<End>,
@@ -407,9 +477,9 @@ pub(super) struct Book {
 }
 
 impl Book {
-    pub(super) fn new(long: bool, tall: bool, fp8: bool) -> Self {
+    pub(super) fn new(long: bool, tall: bool, recurs: bool) -> Self {
         let limit = if long { LONG } else { KV_CHUNK } as usize;
-        Self { long, limit, fp8, tile: kept_rows(tall), end: None, held_full: true, restored: None, run: None }
+        Self { long, limit, recurs, tile: kept_rows(tall), end: None, held_full: true, restored: None, run: None }
     }
 
     /// The same, serving a context of `limit` positions.
@@ -436,9 +506,9 @@ impl Book {
 
     // TODO(rusty-bends-overhaul): the end covers only a verified common prefix with the
     // required context; at 262,144 positions the rows it does not copy are still the ones its
-    // run wrote (no request has written a row below its end since). A restored prefix must have
-    // used the same recurrence as a cold request: the whole prompt, a full pair, or (at 4,096
-    // positions) the same batched prefix; a new tail could change a partial tile's recurrence.
+    // run wrote (no request has written a row below its end since). A longer prompt goes on from
+    // the end where a cold read reaches the same K/V: from a full pair, or at 4,096 positions from
+    // any row. The recurrence itself is the same however its rows are cut into tiles.
     // TODO(rusty-bends-overhaul): rows written with one form of positions never resume a request
     // of the other.
     fn end_rows(&self, table: &PrefixCache, prompt: &[u32], need_full: bool, marks: &Marks) -> Option<(usize, usize, bool)> {
@@ -456,13 +526,15 @@ impl Book {
         }
         let compatible = common == prompt.len()
             || (common.is_multiple_of(self.tile) && end.odd)
-            || (!(self.long || end.marks.pictures() || marks.pictures())
-                && super::runtime::batched_prefix(common, self.fp8) == super::runtime::batched_prefix(prompt.len(), self.fp8));
-        let mut pos = common;
+            || !(self.long || end.marks.pictures() || marks.pictures());
+        // TODO(rusty-bends-overhaul): no tile of the rest, with its padding, passes the context.
+        let (mut pos, mut last) = (common, common);
         while pos < prompt.len() {
-            pos += super::runtime::prompt_width(prompt.len() - pos);
+            let (w, rows) = super::runtime::one_tile(self.recurs, pos, prompt.len() - pos);
+            last = pos + w;
+            pos += rows;
         }
-        Some((if compatible && pos <= self.limit() { common } else { 0 }, common, end.odd))
+        Some((if compatible && last <= self.limit() { common } else { 0 }, common, end.odd))
     }
 
     /// Plan a request (after any parking, before its state is restored). `wanted`: it may reuse
@@ -626,8 +698,10 @@ fn held_rows(run: &Run, rows: u64, tile: u64) -> u64 {
 /// copies of the exact end.
 pub(super) struct Reuse {
     kept: Snapshots,
-    /// Per bank: the end's copies out and back.
-    end: [[Vec<PreparedDag>; 2]; 2],
+    /// Per bank and chunk slot: the end's copies out and back.
+    end: [[[Vec<PreparedDag>; 2]; 2]; 2],
+    /// The model has recurrent layers, whose chunk an end is in.
+    recurs: bool,
     book: Book,
     counts: Counts,
 }
@@ -654,7 +728,7 @@ pub(super) fn disk(load: &super::engine::Load, l: &Layout, slab: ResidentBuffer)
         _ => None,
     };
     let drafter = copied_kv(l)?.into_iter().map(|(_, at, n)| Ok(slab.span().subspan(at, n)?)).collect::<Result<_>>()?;
-    let of = Contents { rows: vec![rows], group: GROUP, state: frame(l, slab.span(), true, false)?, drafter };
+    let of = Contents { rows, group: GROUP, state: frame(l, slab.span(), true, false)?, drafter };
     let drafter = of.drafter(draft.map(|d| d.0), draft.map_or("", |d| d.1))?;
     let stores = stores(load, l, cfg, &of)?.into_iter().map(|s| s.with_drafter(drafter.clone())).collect();
     Ok(Some(Disk::new(cfg, stores, vec![slab], of)?))
@@ -667,16 +741,19 @@ pub(super) const EVERY: u64 = 2 * INTERVAL as u64;
 
 /// The stores of a load's prompts, of one lane or of several, one for each form of positions.
 pub(super) fn stores(load: &super::engine::Load, l: &Layout, cfg: &crate::prompt_store::Config, of: &Contents) -> Result<Vec<crate::prompt_store::Store>> {
-    use crate::{prompt_store::{Key, Store}, synapse::recipe_cache::Sha256};
+    use crate::{engine::direct_pages::joint::Numbers, prompt_store::{Key, Store}, synapse::recipe_cache::Sha256};
     let weights = direct_files::weights(&load.cfg, load.model.fp8_weights);
-    let kv = if l.kv8() { format!("FP8, position gain {}", load.rope.gain(load.cfg.max_ctx)) } else { "BF16".into() };
+    let kv = match l.numbers() {
+        Numbers::Fp8 => format!("FP8, position gain {}", load.rope.gain(load.cfg.max_ctx)),
+        n => n.name().into(),
+    };
     let tiles = match (l.tall(), super::runtime::early_tiles()) {
         (false, _) => "256 rows",
         (true, true) => "512 rows",
         (true, false) => "512 rows, 256 below row 4096",
     }
     .to_string();
-    let identity = direct_files::identity("Qwen3.8 Direct 2", &load.cfg.kernels_dir, &["GAUDIUM_DIRECT_"], &load.cfg.model_dir)?;
+    let identity = direct_files::identity("Qwen3.8 Direct 3", &load.cfg.kernels_dir, &["GAUDIUM_DIRECT_"], &load.cfg.model_dir)?;
     let stores = [Positions::Native, Positions::Long].map(|p| {
         let rope = load.rope.rope(p);
         let mut h = Sha256::new();
@@ -722,7 +799,7 @@ fn guard(lease: &Lease) -> impl Fn() -> std::result::Result<(), String> + '_ {
 impl Reuse {
     /// Prepares every copy of the reservation of `l` in `slab`, and of `park` (`None`: the
     /// layout reserves nothing for prompt reuse).
-    pub(super) fn build(s: &mut DagSession, l: &Layout, slab: Span, fp8: bool, park: Option<ParkPlan>, lease: &Lease) -> Result<Option<Self>> {
+    pub(super) fn build(s: &mut DagSession, l: &Layout, slab: Span, park: Option<ParkPlan>, lease: &Lease) -> Result<Option<Self>> {
         let Some(b) = l.fields.get(BACKUP) else {
             return Ok(None);
         };
@@ -737,27 +814,26 @@ impl Reuse {
         let n = slots(l.long());
         let table = PrefixCache::new(kept_rows(l.tall()) as u64, n, sb, true, 0);
         let mut kept = Snapshots::prepare_in(s, table, &compact, area.subspan(0, n * sb)?, &g)?;
-        let place = area.subspan(n * sb, sb + l.hidden_row())?;
-        let mut end: [[Vec<PreparedDag>; 2]; 2] = Default::default();
-        for (bank, copies) in end.iter_mut().enumerate() {
-            let mut spans = live(l, slab, bank == 1)?;
-            spans.push(h_final(l, slab)?);
-            *copies = Compact { live: &spans, within: slab }.copies(s, place)?;
+        let place = area.subspan(n * sb, end_bytes(l)?)?;
+        let mut end: [[[Vec<PreparedDag>; 2]; 2]; 2] = Default::default();
+        for (bank, slot) in end_programs(l) {
+            let spans = end_state(l, slab, bank, slot)?;
+            end[usize::from(bank)][slot] = Compact { live: &spans, within: slab }.copies(s, place)?;
         }
         if let Some(plan) = park {
             let rows = rows(l, slab)?.ok_or("prefix parking needs the pinned K/V of the full context")?;
             kept = kept.with_parking(s, rows, &compact, plan, &g)?;
         }
-        Ok(Some(Self { kept, end, book: Book::new(l.long(), l.tall(), fp8).serving(l.context()), counts: Counts::default() }))
+        Ok(Some(Self { kept, end, recurs: l.geom.recurs(), book: Book::new(l.long(), l.tall(), l.geom.recurs()).serving(l.context()), counts: Counts::default() }))
     }
 
     /// Host memory behind the kept positions (`--cache-ram`), for a load whose rows are in the
-    /// pinned caches: pages of 4,096 rows, each head's one after the other.
+    /// pinned caches.
     pub(super) fn with_host(mut self, s: &mut DagSession, l: &Layout, slab: ResidentBuffer, lease: &Lease) -> Result<Self> {
         let Some(host) = saved_rows(l, slab.span())? else {
             return Ok(self);
         };
-        self.kept = self.kept.with_host(s, &[host], &[slab], &guard(lease))?.saving_behind(EVERY);
+        self.kept = self.kept.with_host(s, &host, &[slab], &guard(lease))?.saving_behind(EVERY);
         Ok(self)
     }
 
@@ -782,14 +858,16 @@ impl Reuse {
 
     pub(super) fn verify(&self, s: &mut DagSession) -> Result<()> {
         self.kept.verify(s)?;
-        for program in self.end.iter().flatten().flatten() {
+        for program in self.end.iter().flatten().flatten().flatten() {
             s.verify_program(program)?;
         }
         Ok(())
     }
 
-    fn run_end(&self, s: &mut DagSession, lease: &Lease, bank: bool, save: bool) -> Result<()> {
-        for program in &self.end[usize::from(bank)][usize::from(!save)] {
+    /// The copies of the end of a prompt of `rows` rows whose last tile wrote `bank`.
+    fn run_end(&self, s: &mut DagSession, lease: &Lease, (bank, rows): (bool, usize), save: bool) -> Result<()> {
+        let slot = if self.recurs { chunk_slot(rows) } else { 0 };
+        for program in &self.end[usize::from(bank)][slot][usize::from(!save)] {
             lease.before_program()?;
             let r = s.run(program)?;
             if r.mme_patched != 0 || r.mme_skipped != 0 || r.mme_passthrough != 0 {
@@ -856,7 +934,7 @@ impl Reuse {
         let copied = match start.from {
             From::Cold => Ok(()),
             From::Slot(i) => self.kept.run(s, i, false, &guard(lease)),
-            From::End(bank) => self.run_end(s, lease, bank, false),
+            From::End(bank) => self.run_end(s, lease, (bank, start.rows), false),
         };
         if let Err(e) = copied {
             self.book.close(self.kept.table_mut(), false);
@@ -896,7 +974,7 @@ impl Reuse {
             return Ok(());
         }
         self.book.end_lost();
-        if let Err(e) = self.run_end(s, lease, odd, true) {
+        if let Err(e) = self.run_end(s, lease, (odd, prompt.len()), true) {
             self.book.close(self.kept.table_mut(), false);
             return Err(e);
         }
@@ -1005,15 +1083,17 @@ mod tests {
             let sb = state_bytes(&l)?;
             let b = &l.fields[BACKUP];
             assert_eq!(b.bytes, size(&l)?, "{at}");
-            assert_eq!(b.bytes, (slots(l.long()) + 1) * sb + l.hidden_row(), "{at}");
+            // (the end is a state more, with the keys and the pending rows of its chunk)
+            let chunk = l.geom.recurrent().count() as u64 * 4 * 64 * (256 * 16 + 192 * l.geom.recurrence[1]);
+            assert_eq!(b.bytes, (slots(l.long()) + 1) * sb + chunk + l.hidden_row(), "{at}");
             let kv: u64 = l.fields.iter().filter(|(n, _)| kv(n)).map(|(_, f)| f.bytes).sum();
-            let pinned = if l.long() { 2 * l.geom.attention.len() as u64 * LONG * 2048 } else { 0 };
+            let pinned = if l.long() { l.geom.attention.len() as u64 * LONG * if fp8 { 2048 + 1024 } else { 2 * 2048 } } else { 0 };
             assert_eq!(sb, frame_bytes(&l) + kv - pinned, "{at}");
             // the BF16 and FP8 layouts with a drafter: three kept positions and the end at
-            // 262,144 positions, 1,428.5 MiB (the earlier copies took 856); one and the end at
-            // 4,096, 976 MiB (were 987)
+            // 262,144 positions, 1,584.5 MiB (the earlier copies took 856); one and the end at
+            // 4,096, 1,132 MiB (were 987)
             if !seed {
-                assert_eq!(b.bytes, if l.long() { 4 * 374_472_704 + l.hidden_row() } else { 1_023_682_560 }, "{at}");
+                assert_eq!(b.bytes, if l.long() { 4 * 374_472_704 + chunk + l.hidden_row() } else { 1_187_260_416 }, "{at}");
             }
             let [odd, even] = [live(&l, slab, true)?, live(&l, slab, false)?];
             let all = odd.iter().chain(&even[..2 * l.geom.recurrent().count()]).copied().chain([h_final(&l, slab)?]).collect::<Vec<_>>();
@@ -1049,9 +1129,9 @@ mod tests {
             assert_eq!(parked, 0);
             assert!(kept <= super::super::commands::PREFIX_PAGES[usize::from(l.long())], "{at}");
             // per kept position two pages a transfer; at 262,144 positions three of them and
-            // the end of both banks are the bill itself
+            // the end, of either bank in either slot of a chunk, are the bill itself
             if !seed {
-                assert_eq!(kept, if l.long() { 3 * 12 + 28 } else { 52 }, "{at}");
+                assert_eq!(kept, if l.long() { 3 * 12 + 4 * 18 } else { 104 }, "{at}");
             }
             if l.long() && !seed {
                 assert_eq!(kept, super::super::commands::PREFIX_PAGES[1], "{at}: the bill is what the copies take");
@@ -1124,7 +1204,7 @@ mod tests {
         // an FP8 one has 75 (text) and 101 (images): it trades a short decode view for them,
         // and says so at load
         for images in [false, true] {
-            let bare = super::super::commands::Profile { fp8: false, kv8: false, tall: false, prefix: true, images, encoder: None, park: 0, lanes: None, drafter: 0, counted: None, steer: false };
+            let bare = super::super::commands::Profile { fp8: false, kv8: false, tall: false, prefix: true, images, encoder: None, park: 0, lanes: None, wide: 0, drafter: 0, counted: None, steer: false, observatory: 0 };
             let with = super::super::commands::Profile { park: pages, ..bare };
             let [a, b] = [bare, with].map(|x| x.for_context(16).unwrap().last().unwrap().coverage);
             assert_eq!(a, b, "images {images}");
@@ -1159,37 +1239,36 @@ mod tests {
         assert_eq!(rows_of(&x, &t, &[17; 385], false), 385);
         assert_eq!(rows_of(&x, &t, &[17; 384], false), 0);
         x.end.as_mut().unwrap().full = true;
-        assert_eq!(rows_of(&x, &t, &[17; 416], true), 385);
-        assert_eq!(rows_of(&x, &t, &[17; 640], true), 0);
-        assert_eq!(rows_of(&x, &t, &[17; 4095], false), 0);
+        for total in [386, 416, 640, 4095, 4096] {
+            assert_eq!(rows_of(&x, &t, &vec![17; total], true), 385, "{total}");
+        }
+        assert_eq!(rows_of(&x, &t, &[17; 4097], true), 0, "past the context");
         x.end.as_mut().unwrap().ids[300] = 18;
         let m = x.end_rows(&t, &[17; 500], false, &native()).unwrap();
         assert_eq!((m.1, m.0), (300, 0));
     }
 
+    // At 4,096 positions the end holds its K/V rows and the state of its last chunk, and the
+    // recurrence is the same however the rest is cut: a longer prompt goes on from any row. The one
+    // limit is a padded tile behind the end that would pass the context.
     #[test]
-    fn bf16_partial_pairs_never_restore_the_wrong_arithmetic() {
-        for (n, total, want) in [(256, 385, 0), (385, 479, 385), (479, 480, 0), (480, 511, 0), (897, 991, 897)] {
-            let (mut x, t) = book_with(false, vec![7; n], n != 256, true);
-            x.fp8 = false;
-            for spine in [false, true] {
-                assert_eq!(rows_of(&x, &t, &vec![7; total], spine), want, "BF16 extension {n} to {total}");
-                assert_eq!(rows_of(&x, &t, &vec![7; n], spine), n);
-            }
-        }
-    }
-
-    #[test]
-    fn extensions_cannot_cross_a_change_of_recurrence() {
-        for (length, total, want) in
-            [(68, 95, 68), (95, 96, 0), (128, 161, 0), (161, 191, 161), (192, 256, 0), (256, 385, 256), (416, 448, 0), (448, 512, 0), (1024, 1025, 1024)]
-        {
-            let odd = length % INTERVAL == 0 || length % INTERVAL > stagger::ROWS;
-            let (x, t) = book_with(false, vec![7; length], odd, true);
-            for spine in [false, true] {
-                assert_eq!(rows_of(&x, &t, &vec![7; total], spine), want, "extension {length} to {total}");
-                assert_eq!(x.end_rows(&t, &vec![7; total], spine, &native()).unwrap().1, length);
-                assert_eq!(rows_of(&x, &t, &vec![7; length], spine), length);
+    fn a_longer_prompt_goes_on_from_the_end_at_any_row() {
+        for n in [1, 63, 64, 68, 128, 161, 256, 385, 512, 897, 1024, 4090] {
+            for odd in [false, true] {
+                let (x, t) = book_with(false, vec![7; n], odd, true);
+                for total in [n + 1, n + 31, n + 255, n + 600].into_iter().filter(|&t| t <= KV_CHUNK as usize) {
+                    // (no more than one narrow tile passes 4,096: the last, behind an unaligned end)
+                    let (mut pos, mut fits) = (n, true);
+                    while pos < total {
+                        let (w, rows) = super::super::runtime::one_tile(true, pos, total - pos);
+                        fits &= pos + w <= KV_CHUNK as usize;
+                        pos += rows;
+                    }
+                    for spine in [false, true] {
+                        assert_eq!(rows_of(&x, &t, &vec![7; total], spine), if fits { n } else { 0 }, "{n} to {total}");
+                        assert_eq!(rows_of(&x, &t, &vec![7; n], spine), n);
+                    }
+                }
             }
         }
     }
@@ -1219,56 +1298,34 @@ mod tests {
         (a ^ b).wrapping_mul(0x100_0000_01b3).rotate_left(23) ^ 0x9e37_79b9_7f4a_7c15
     }
 
-    /// The arithmetic of row `p` of an `n`-row prompt: rows of full pairs, of the batched
-    /// partial pair (which depends on where it ends), and serial rows.
-    fn tag(p: usize, n: usize, fp8: bool) -> u64 {
-        let full = n / INTERVAL * INTERVAL;
-        let bp = super::super::runtime::batched_prefix(n, fp8);
-        if p < full {
-            0
-        } else if p < bp {
-            mix(full as u64, bp as u64)
-        } else {
-            1
-        }
-    }
-
-    /// The prompt parts of an `n`-row prompt from `pos`: `(from, to, pair)`. A long FP8 load
-    /// runs two 512-row tiles as one part (`tall_pairs`): its parts end on every other
+    /// The prompt parts of an `n`-row prompt from `pos`, whose state is in bank `odd`: `(from, to, pair)`.
+    /// A long FP8 load runs two 512-row tiles as one part (`tall_pairs`): its parts end on every other
     /// boundary, and a lone 512-row tile left over writes the even bank. A long BF16 load runs
-    /// every 512-row tile alone, into each bank in turn.
-    fn tiles(n: usize, mut pos: usize, fp8: bool, long: bool) -> Vec<(usize, usize, bool)> {
-        let (full, bp) = (n / INTERVAL * INTERVAL, super::super::runtime::batched_prefix(n, fp8));
+    /// every 512-row tile alone, into each bank in turn. The rest is read as [`Runner::next_tile`] cuts it.
+    fn tiles(n: usize, mut pos: usize, mut odd: bool, fp8: bool, long: bool) -> Vec<(usize, usize, bool)> {
         let mut out = Vec::new();
         while pos < n {
-            if long && pos < full {
-                assert!(pos.is_multiple_of(INTERVAL), "a resume inside a full pair at {pos} of {n}");
-                let pair = fp8 && full - pos >= 2 * INTERVAL;
-                let to = pos + if pair { 2 * INTERVAL } else { INTERVAL };
-                out.push((pos, to, pair));
-                pos = to;
-                continue;
-            }
-            let to = if pos < full {
-                assert!(pos.is_multiple_of(INTERVAL), "a resume inside a full pair at {pos} of {n}");
-                pos + INTERVAL
-            } else if pos < bp {
-                bp
+            let left = n - pos;
+            let (rows, pair) = if long && left >= INTERVAL && pos.is_multiple_of(INTERVAL) {
+                if fp8 && !odd && left >= 2 * INTERVAL { (2 * INTERVAL, true) } else { (INTERVAL, false) }
+            } else if left >= INTERVAL && !odd && pos.is_multiple_of(128) {
+                (INTERVAL, true)
             } else {
-                pos + super::super::runtime::prompt_width(n - pos).min(n - pos)
+                (super::super::runtime::one_tile(true, pos, left).1, false)
             };
-            out.push((pos, to, pos < full));
-            pos = to;
+            out.push((pos, pos + rows, pair));
+            pos += rows;
+            odd = !(pair || odd);
         }
         out
     }
 
     /// A cold read of `prompt`: the state after every row, and the drafter context after it.
-    fn cold(prompt: &[u32], fp8: bool) -> (Vec<u64>, Vec<u64>) {
+    fn cold(prompt: &[u32]) -> (Vec<u64>, Vec<u64>) {
         let n = prompt.len();
         let (mut s, mut ring) = (vec![0u64], vec![0u64]);
         for p in 0..n {
-            s.push(mix(mix(s[p], u64::from(prompt[p])), tag(p, n, fp8)));
+            s.push(mix(s[p], u64::from(prompt[p])));
             ring.push(mix(ring[p], s[p + 1]));
         }
         (s, ring)
@@ -1444,7 +1501,7 @@ mod tests {
                     noise: 0x2545_f491_4f6c_dd1d,
                     unparks: 0,
                 },
-                book: Book::new(long, long, fp8),
+                book: Book::new(long, long, true),
                 table: PrefixCache::new(kept_rows(long) as u64, slots(long), 1, true, 0),
                 tier,
                 from: [0; 3],
@@ -1462,7 +1519,7 @@ mod tests {
         fn request(&mut self, a: &Ask) -> Option<usize> {
             let n = a.prompt.len();
             let ids: Vec<i32> = a.prompt.iter().map(|&t| t as i32).collect();
-            let (s, ring) = cold(&a.prompt, self.fp8);
+            let (s, ring) = cold(&a.prompt);
             // before the reset
             if let Some(tier) = self.tier.as_mut() {
                 let may_park = self.book.may_park();
@@ -1520,7 +1577,7 @@ mod tests {
                 assert_eq!(self.card.h, s[n], "the head reads the prompt's hidden row");
                 assert_eq!(self.card.bank[usize::from(odd)], s[n]);
             } else {
-                for (k, (from, to, pair)) in tiles(n, r, self.fp8, self.card.long).into_iter().enumerate() {
+                for (k, (from, to, pair)) in tiles(n, r, odd, self.fp8, self.card.long).into_iter().enumerate() {
                     if a.cancel == Some(k) {
                         break;
                     }
@@ -1528,7 +1585,7 @@ mod tests {
                     assert!(!pair || !odd, "a pair at {from} from the odd parity");
                     let mut x = self.card.bank[usize::from(!odd)];
                     for p in from..to {
-                        x = mix(mix(x, u64::from(a.prompt[p])), tag(p, n, self.fp8));
+                        x = mix(x, u64::from(a.prompt[p]));
                         self.card.rows[p] = x;
                         if a.spine {
                             self.card.ring = mix(self.card.ring, x);
@@ -1665,7 +1722,8 @@ mod tests {
             let mut e = Engine::new(false, fp8, 0, 0);
             workload(&mut e, 0x51 + u64::from(fp8), 400, 700);
             let [cold, slot, end] = e.from;
-            assert!(slot > 20 && end > 20 && cold > 20, "{:?}", e.from);
+            // (an end serves most of what a kept position would: it resumes a longer prompt at any row)
+            assert!(slot > 10 && end > 20 && cold > 20, "{:?}", e.from);
         }
     }
 

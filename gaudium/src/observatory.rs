@@ -5,14 +5,155 @@ use crate::nic::options;
 pub use report::report_file;
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex, OnceLock},
+    fs::OpenOptions,
+    io::{Read, Seek, SeekFrom, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
 pub(crate) const SCHEMA: &str = "gaudium.observatory.v1";
 /// Records kept: some seconds of the steps of several lanes, each of which writes its own.
 const CAPACITY: usize = 1024;
-const MAX_RECORD: usize = 16 * 1024;
+const MAX_RECORD: usize = 48 * 1024;
+/// How long a `/gaudium/observatory` poll keeps card-side observatory copies active (10 seconds).
+const WATCH_WINDOW_MS: u64 = 10_000;
+/// Minimum interval between worker reads of the shared watch-timestamp file.
+const WATCH_READ_INTERVAL_MS: u64 = 50;
+/// Minimum interval between parent writes to the shared watch-timestamp file.
+const WATCH_WRITE_INTERVAL_MS: u64 = 500;
+
+static LOCAL_WATCH_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_WATCH_WRITE_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_WATCH_READ_MS: AtomicU64 = AtomicU64::new(0);
+
+fn watch_slot() -> &'static Mutex<Option<PathBuf>> {
+    static SLOT: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn write_watch_file(path: &PathBuf, ts: u64, create_new: bool) -> bool {
+    let mut opts = OpenOptions::new();
+    opts.write(true).mode(0o600);
+    if create_new {
+        opts.create_new(true);
+    }
+    match opts.open(path) {
+        Ok(mut file) => {
+            let _ = file.seek(SeekFrom::Start(0));
+            file.write_all(&ts.to_le_bytes()).is_ok()
+        }
+        Err(e) => {
+            eprintln!("[gaudium] observatory watch file {} write failed: {e}", path.display());
+            false
+        }
+    }
+}
+
+fn read_watch_file(path: &PathBuf) -> Option<u64> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = [0u8; 8];
+    file.read_exact(&mut buf).ok()?;
+    Some(u64::from_le_bytes(buf))
+}
+
+/// Returns (creating lazily) the private 8-byte watch-timestamp file shared between
+/// the HTTP parent and isolated Direct workers so workers skip card-side copies unless
+/// `/gaudium/observatory` was polled recently (or `--observatory-trace` is recording).
+pub(crate) fn watch_path() -> Option<PathBuf> {
+    let mut guard = watch_slot().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(path) = guard.as_ref() {
+        return Some(path.clone());
+    }
+    let dir = if std::path::Path::new("/dev/shm").is_dir() {
+        PathBuf::from("/dev/shm")
+    } else {
+        std::env::temp_dir()
+    };
+    let path = dir.join(format!("gaudium-obs-watch-{}-{}.bin", std::process::id(), new_id()));
+    let initial = if options::get().trace.is_some() {
+        LOCAL_WATCH_MS.store(u64::MAX, Ordering::Release);
+        u64::MAX
+    } else {
+        LOCAL_WATCH_MS.load(Ordering::Acquire)
+    };
+    if !write_watch_file(&path, initial, true) {
+        return None;
+    }
+    *guard = Some(path.clone());
+    Some(path)
+}
+
+/// Configures the watch-timestamp file path inside an isolated Direct worker.
+pub(crate) fn set_watch_path(path: Option<PathBuf>) {
+    *watch_slot().lock().unwrap_or_else(|e| e.into_inner()) = path;
+    LAST_WATCH_READ_MS.store(0, Ordering::Release);
+}
+
+/// Records that an observer polled or exported `/gaudium/observatory` right now.
+pub(crate) fn mark_watched() {
+    if options::get().trace.is_some() {
+        return;
+    }
+    let now = now_ms().max(1);
+    let prev = LOCAL_WATCH_MS.load(Ordering::Acquire);
+    if prev == u64::MAX {
+        return;
+    }
+    LOCAL_WATCH_MS.store(now, Ordering::Release);
+    let last_w = LAST_WATCH_WRITE_MS.load(Ordering::Relaxed);
+    if last_w == 0 || now.saturating_sub(last_w) >= WATCH_WRITE_INTERVAL_MS {
+        let path = watch_slot().lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(path) = path {
+            if write_watch_file(&path, now, false) {
+                LAST_WATCH_WRITE_MS.store(now, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+fn watched_at(now: u64, ts: u64) -> bool {
+    ts == u64::MAX || (ts != 0 && now.saturating_sub(ts) < WATCH_WINDOW_MS)
+}
+
+/// Whether card-side observatory copies should run for the current decode step.
+/// Always true when `--observatory-trace` is recording to a file; otherwise true
+/// only when `/gaudium/observatory` was polled within the last ~10 seconds.
+pub(crate) fn is_watched() -> bool {
+    if options::get().trace.is_some() {
+        return true;
+    }
+    let now = now_ms();
+    let local = LOCAL_WATCH_MS.load(Ordering::Acquire);
+    if watched_at(now, local) {
+        return true;
+    }
+    let last_r = LAST_WATCH_READ_MS.load(Ordering::Relaxed);
+    if last_r == 0 || now.saturating_sub(last_r) >= WATCH_READ_INTERVAL_MS {
+        LAST_WATCH_READ_MS.store(now, Ordering::Relaxed);
+        let path = watch_slot().lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(path) = path {
+            if let Some(ts) = read_watch_file(&path) {
+                if ts > local {
+                    LOCAL_WATCH_MS.store(ts, Ordering::Release);
+                }
+                return watched_at(now, ts);
+            }
+        }
+    }
+    false
+}
 
 /// `targets`: for each Direct backend, whether it is selected and whether it
 /// was given a staged NIC profile.
@@ -27,22 +168,22 @@ pub fn validate_targets(targets: &[(bool, bool)]) -> Result<(), String> {
 
 /// Which stock-firmware Direct backends get the staged profile: `--direct-nic`
 /// serves every one that is selected, `--q3-direct-nic` is its older
-/// spelling for Qwen 3.8 alone. `rest`: whether each of the other such backends
+/// spelling for Qwen 3.8 alone. `rest`: whether each of the other backends it is for
 /// is selected. Returns the Qwen 3.8 profile and those of the rest, in order.
 pub fn stock_profiles(
     shared: Option<std::path::PathBuf>,
     q3_only: Option<std::path::PathBuf>,
     q3: bool,
-    rest: [bool; 2],
-) -> Result<(Option<std::path::PathBuf>, [Option<std::path::PathBuf>; 2]), String> {
+    rest: [bool; 3],
+) -> Result<(Option<std::path::PathBuf>, [Option<std::path::PathBuf>; 3]), String> {
     if shared.is_some() && q3_only.is_some() {
         return Err("give the Direct NIC profile once: --direct-nic or --q3-direct-nic".into());
     }
     if q3_only.is_some() && !q3 {
         return Err("--q3-direct-nic requires --q3-direct".into());
     }
-    if shared.is_some() && !q3 && rest == [false; 2] {
-        return Err("--direct-nic requires --q3-direct, --mg-direct or --g4-direct".into());
+    if shared.is_some() && !q3 && rest == [false; 3] {
+        return Err("--direct-nic requires --q3-direct, --mg-direct, --g4-direct or --ik2-direct".into());
     }
     Ok((
         q3_only.or_else(|| shared.clone().filter(|_| q3)),
@@ -194,6 +335,9 @@ pub(crate) fn snapshot(
     layer: Option<&str>,
     run: Option<&str>,
 ) -> Result<String, &'static str> {
+    if options::get().observatory {
+        mark_watched();
+    }
     static STREAM: OnceLock<String> = OnceLock::new();
     let id = STREAM.get_or_init(new_id);
     let since = since
@@ -277,5 +421,29 @@ mod tests {
         assert!(snapshot(None, Some("1024"), None, None, None, None).is_ok());
         assert!(snapshot(None, Some("1025"), None, None, None, None).is_err());
         assert!(snapshot(None, Some("0"), None, None, None, None).is_err());
+    }
+
+    #[test]
+    fn watch_window_enables_on_poll_and_expires_after_ten_seconds() {
+        assert!(!watched_at(100_000, 0));
+        assert!(watched_at(100_000, 95_000));
+        assert!(watched_at(100_000, 90_001));
+        assert!(!watched_at(100_000, 90_000));
+        assert!(!watched_at(200_000, 100_000));
+        assert!(watched_at(999_999_999, u64::MAX));
+        // Round-trip the cross-process 8-byte watch file and verify u64::MAX is never clobbered.
+        let path = std::env::temp_dir().join(format!("gaudium-obs-watch-test-{}.bin", new_id()));
+        assert!(write_watch_file(&path, 123_456_789, true));
+        assert_eq!(read_watch_file(&path), Some(123_456_789));
+        assert!(write_watch_file(&path, u64::MAX, false));
+        assert_eq!(read_watch_file(&path), Some(u64::MAX));
+        let prev_local = LOCAL_WATCH_MS.swap(u64::MAX, Ordering::AcqRel);
+        let prev_path = watch_slot().lock().unwrap().replace(path.clone());
+        mark_watched();
+        assert_eq!(read_watch_file(&path), Some(u64::MAX));
+        assert_eq!(LOCAL_WATCH_MS.load(Ordering::Acquire), u64::MAX);
+        *watch_slot().lock().unwrap() = prev_path;
+        LOCAL_WATCH_MS.store(prev_local, Ordering::Release);
+        let _ = std::fs::remove_file(&path);
     }
 }

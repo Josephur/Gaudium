@@ -256,6 +256,37 @@ fn files_api_in_the_openai_shape() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// A download under way when the server stops is sent whole; an event stream does not hold the process.
+#[test]
+fn a_stop_waits_for_a_download_and_for_no_event_stream() {
+    let dir = tmp_dir("stop");
+    let h = with_files(harness(), &dir, 1 << 30, 1 << 30, None);
+    // (more than the buffers of a connection take)
+    let bytes: Vec<u8> = (0..32u32 << 20).map(|i| b'a' + (i % 26) as u8).collect();
+    let (status, file) = upload(&h.state, "", &[("purpose", None, None, b"user_data"), ("file", Some("a.txt"), Some("text/plain"), &bytes)]);
+    assert_eq!(status, 200, "{}", file.dump());
+    let ask = |path: &str| {
+        let mut c = TcpStream::connect(serve(&h.state, 1)).unwrap();
+        write!(c, "GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        let mut first = [0; 16];
+        c.read_exact(&mut first).unwrap();
+        assert!(first.starts_with(b"HTTP/1.1 200"), "{path}");
+        (c, first.to_vec())
+    };
+    let _events = ask("/gaudium/events");
+    assert_eq!(h.state.fault_exit.answered(Instant::now()), 0);
+    let (mut c, mut got) = ask(&format!("/v1/files/{}/content", s(&file, &["id"])));
+    thread::scope(|scope| {
+        let stop = scope.spawn(|| h.state.fault_exit.answered(Instant::now()));
+        thread::sleep(Duration::from_millis(100));
+        assert!(!stop.is_finished(), "the process would end with half a file sent");
+        c.read_to_end(&mut got).unwrap();
+        assert_eq!(stop.join().unwrap(), 0);
+    });
+    assert!(got.ends_with(&bytes));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn files_api_in_the_messages_shape() {
     let dir = tmp_dir("messages");

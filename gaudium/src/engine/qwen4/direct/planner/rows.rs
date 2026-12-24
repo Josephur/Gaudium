@@ -39,6 +39,17 @@ pub(in super::super) const LIST_TILES: u32 = 64;
 /// Most one-tile index products of a layer, for a tile that drains behind each attention layer and for
 /// one that drains once or never: with its other products a section stays below 4,096 operations.
 const INDEX_PRODUCTS: [u64; 2] = [1024, 64];
+/// Embedding rows behind the token table and rotary rows behind the tables of the positions, which
+/// the host writes in front of a step that reads rows of a picture: as many as the largest prompt
+/// block has, and for the rotary ones up to three slots more in front of each of its tiles.
+pub const PLACED_ROWS: u64 = 2048;
+pub const PLACED_SLOTS: u64 = PLACED_ROWS + 64;
+/// Bytes of a row of the token table and of a rotary table.
+pub(in super::super) const TOKEN_ROW: u64 = 4096;
+pub(in super::super) const ROPE_ROW: u64 = 512;
+/// What the rows behind a table have behind its name: they follow it in a sorted layout.
+const PLACED: &str = "~";
+
 /// Independent lanes in the two-slot speculative replay layout.
 pub const TWO_SLOT_LANES: u64 = 2;
 /// Ring rows per slot in the two-slot speculative replay layout (`K = 3` -> 4 verify rows).
@@ -142,6 +153,13 @@ pub struct Layout {
     bytes: u64,
     /// Bytes of the weights that lie there a second time ([`Self::add_rows`]).
     rows: u64,
+}
+
+/// Words of a cursor line.
+pub(in super::super) const CURSOR_WORDS: u64 = 2;
+/// Whether `name` is the cursor of a step or of one of its slots.
+pub(in super::super) fn is_cursor(name: &str) -> bool {
+    crate::core::lanes::slot_bound(name).map_or(name, |(_, rest)| rest) == "cursor"
 }
 
 /// What the copy of a weight by rows ([`Layout::add_rows`]) has behind the weight's name.
@@ -438,6 +456,23 @@ impl Layout {
         Ok(Region { offset, bytes })
     }
 
+    /// The weights, with room for the rows of pictures behind the three tables that have them.
+    fn weights(&mut self, mut tensors: BTreeMap<String, u64>) -> Result<u64> {
+        for (name, bytes) in [("embed_table", PLACED_ROWS * TOKEN_ROW), ("rope_c", PLACED_SLOTS * ROPE_ROW), ("rope_s", PLACED_SLOTS * ROPE_ROW)] {
+            tensors.insert(format!("{name}{PLACED}"), bytes);
+        }
+        self.fixed(tensors)
+    }
+
+    /// The step I/O. A cursor has two words: the slot of the first row, and how far the rotary row of
+    /// a slot lies from it.
+    fn step_lines(&mut self, mut tensors: BTreeMap<String, u64>) -> Result<u64> {
+        for (_, bytes) in tensors.iter_mut().filter(|(name, _)| is_cursor(name)) {
+            *bytes = CURSOR_WORDS * 4;
+        }
+        self.fixed(tensors)
+    }
+
     fn fixed(&mut self, tensors: BTreeMap<String, u64>) -> Result<u64> {
         let start = self.bytes;
         for (name, bytes) in tensors {
@@ -637,7 +672,7 @@ impl Steps {
     fn layout(&self, moved: BTreeMap<String, u64>) -> Result<Layout> {
         let src = self.src.clone();
         let mut layout = Layout::default();
-        layout.weights = layout.fixed(src.weights)?;
+        layout.weights = layout.weights(src.weights)?;
         layout.kv = layout.fixed(src.kv)?;
         let start = layout.bytes;
         layout.fixed(src.states)?;
@@ -652,7 +687,7 @@ impl Steps {
         }
         layout.fixed(src.ckpts)?;
         layout.recurrent = layout.bytes - start;
-        layout.step_io = layout.fixed(src.scratch)?;
+        layout.step_io = layout.step_lines(src.scratch)?;
         // TODO(rusty-bends-overhaul): exactly the K/V gather planes follow
         // this boundary. The pinned gather writes even the unused slots.
         layout.gather_offset = layout.bytes;
@@ -1704,7 +1739,7 @@ impl RowsPlan {
         }
         // Keep L1_ple_emb in model layout (fixed) so host uploads per-lane PLE embeddings each step.
         let mut layout = Layout::default();
-        layout.weights = layout.fixed(src.weights)?;
+        layout.weights = layout.weights(src.weights)?;
         layout.kv = layout.fixed(src.kv)?;
         let start = layout.bytes;
         layout.fixed(src.states)?;
@@ -1714,7 +1749,7 @@ impl RowsPlan {
         }
         layout.fixed(src.ckpts)?;
         layout.recurrent = layout.bytes - start;
-        layout.step_io = layout.fixed(src.scratch)?;
+        layout.step_io = layout.step_lines(src.scratch)?;
         layout.gather_offset = layout.bytes;
         layout.step_io += layout.fixed(moved)?;
 
@@ -2007,7 +2042,7 @@ impl RowsPlan {
             layout = one.clone();
             layout.bytes += (lanes - 1) * one.own_bytes();
         } else {
-            layout.weights = layout.fixed(src.weights)?;
+            layout.weights = layout.weights(src.weights)?;
             layout.kv = layout.fixed(src.kv)?;
             let start = layout.bytes;
             layout.fixed(src.states)?;
@@ -2017,7 +2052,7 @@ impl RowsPlan {
             }
             layout.fixed(src.ckpts)?;
             layout.recurrent = layout.bytes - start;
-            layout.step_io = layout.fixed(src.scratch)?;
+            layout.step_io = layout.step_lines(src.scratch)?;
             // TODO(rusty-bends-overhaul): every per-slot QSA gather plane lies past `gather_offset`.
             layout.gather_offset = layout.bytes;
             layout.step_io += layout.fixed(moved)?;
@@ -2775,6 +2810,12 @@ impl RowsBindings<'_> {
             .sizes
             .get(name)
             .ok_or_else(|| format!("unknown direct tensor {name}"))?;
+        self.sized(name, parity, bytes)
+    }
+
+    /// The first `bytes` bytes of a tensor of the model layout.
+    fn sized(&self, name: &str, parity: bool, bytes: u64) -> Result<Span> {
+        let p = self.plan;
         if p.prompt_only {
             return match classify(name) {
                 BufKind::Pair { pair, side } => self.pair(&pair, side, parity, bytes),
@@ -3013,10 +3054,13 @@ impl Layout {
     pub(in super::super) fn fp8_experts(&self, l: usize) -> bool {
         self.fixed.contains_key(&format!("L{l}_EW12_scale"))
     }
+    /// The weights that come from the checkpoint: not the rows behind the tables ([`Self::weights`]), which
+    /// a step's pictures bring.
+    // TODO(rusty-bends-overhaul): every name listed here is one the packer makes.
     pub(in super::super) fn weights_iter(&self) -> impl Iterator<Item = (&str, u64)> + '_ {
         self.fixed
             .iter()
-            .filter(|(_, r)| r.offset < self.weights)
+            .filter(|(n, r)| r.offset < self.weights && !n.ends_with(PLACED))
             .map(|(n, r)| (n.as_str(), r.bytes))
     }
 }
@@ -3025,6 +3069,31 @@ impl RowsBindings<'_> {
     pub(in super::super) fn by_rows(&self, name: &str) -> Result<Option<Span>> {
         let copy = format!("{name}{ROWS}");
         if self.plan.layout.fixed.contains_key(&copy) { self.bank(&copy).map(Some) } else { Ok(None) }
+    }
+
+    /// The table `name` and the rows behind it that the host writes for a picture.
+    // TODO(rusty-bends-overhaul): the rows follow the table without a gap, and both are weights.
+    pub(in super::super) fn table(&self, name: &str) -> Result<Span> {
+        let at = |name: &str| self.plan.layout.fixed.get(name).ok_or_else(|| format!("unbound table {name}"));
+        let (own, more) = (at(name)?, at(&format!("{name}{PLACED}"))?);
+        if own.offset + own.bytes != more.offset || more.offset + more.bytes > self.plan.layout.weights {
+            return Err(format!("no rows behind the table {name}"));
+        }
+        self.model.subspan(own.offset, own.bytes + more.bytes).map_err(|e| e.to_string())
+    }
+
+    /// Both words of the cursor `name`: the slot of the first row, and the way from a slot to its row
+    /// of the rotary tables.
+    // TODO(rusty-bends-overhaul): every writer of a cursor writes both words, or a step takes the
+    // positions of the one before it.
+    pub(in super::super) fn cursor(&self, name: &str, parity: bool) -> Result<Span> {
+        if !is_cursor(name) {
+            return Err(format!("{name} is no cursor"));
+        }
+        if let Some(moved) = self.moved {
+            return moved.get(&format!("{name}{PLACED}")).copied().ok_or_else(|| format!("{name} has one word"));
+        }
+        self.sized(name, parity, CURSOR_WORDS * 4)
     }
 
     // TODO(rusty-bends-overhaul): only a whole, aligned bank in the weight prefix is visible to the packing code.

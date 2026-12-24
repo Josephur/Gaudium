@@ -20,7 +20,7 @@ pub use rows::{
     TWO_SLOT_RING,
     TWO_SLOT_WIDTHS, WIDTHS,
 };
-pub(super) use rows::{in_parallel, Widths};
+pub(super) use rows::{in_parallel, is_cursor, Widths, CURSOR_WORDS, PLACED_ROWS, PLACED_SLOTS, ROPE_ROW, TOKEN_ROW};
 use g2cf_exec::arena::{Arena, Span, CACHE_LINE, SRAM_BYTES};
 use g2cf_mme_desc::{Bf16Matrix, Gemm, K, N};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};

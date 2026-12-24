@@ -87,6 +87,7 @@ pub(super) fn bind(
         allocation: *allocation,
         planes: planes.clone(),
         max_rows: 1,
+        route_planes: None,
     });
     let rows = Rows {
         owner: model,

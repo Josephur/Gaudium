@@ -52,7 +52,9 @@ fn unrequested_and_unsupported_taps_consume_nothing() {
     assert!(DirectPlan::from_selection(m.clone(), 4096, Lanes::ONE, None, None, None, false).is_err());
     let only = DirectPlan::from_selection(m.clone(), 4096, Lanes::ONE, None, None, None, true).unwrap();
     assert!(only.observe);
-    assert_eq!(only.hbm_bytes(), 0);
+    assert_eq!(only.workspace_hbm_bytes(), 0);
+    assert_eq!(only.hbm_bytes(), only.cells_hbm_bytes());
+    assert!(only.cells_hbm_bytes() > 0);
     assert!(only.check_keys(&[]).is_ok());
     assert!(only.names().hidden.is_none() && only.names().query.is_none());
     let set = super::super::probes_shape(&m, Arc::new(probes())).unwrap();

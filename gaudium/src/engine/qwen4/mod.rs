@@ -2571,6 +2571,12 @@ pub(in crate::engine::qwen4) fn resolve_q4_formats(
         WeightPrecision::Bf16 => Q4PrecReq::Q4PrecBf16,
         WeightPrecision::Fp8 => Q4PrecReq::Q4PrecFp8,
         WeightPrecision::HybridMoeFp8 => unreachable!("handled above"),
+        WeightPrecision::Lbf16 => {
+            return Err(
+                "--precision lbf16 is currently only wired for Direct Muse Glimmer (not Qwen4-MoE); use auto, bf16, fp8, or hybrid-moe-fp8"
+                    .into(),
+            );
+        }
     };
     let path = act_path_of(cfg);
     let need_probe = matches!(req, Q4PrecReq::Q4PrecFp8)

@@ -35,7 +35,7 @@ fn print(f: impl FnOnce(&mut Print) -> Result<()>) -> Result<String> {
 impl Section {
     /// Everything of a section that reaches the card, with its programs by their contracts.
     pub(super) fn print(&self, lib: &Library, out: &mut impl Write) -> std::fmt::Result {
-        write!(out, "[{} {:?} {} {:?} {:?} {:?} {}", self.name, self.order.runs, self.order.halves, self.edges, self.reuse, self.cost, self.list)?;
+        write!(out, "[{} {:?} {:?} {:?} {:?} {:?} {}", self.name, self.order.runs, self.order.split, self.edges, self.reuse, self.cost, self.list)?;
         for c in &self.calls {
             match c {
                 Call::Project(Operation::Gemm(g)) => write!(out, " {g:?}")?,
@@ -84,7 +84,6 @@ fn load(out: &mut Vec<String>, fp8: bool, kv8: bool, seed: bool, ctx: u64) -> Re
     line("layout".into(), print(|p| Ok(write!(p, "{l:?}")?))?);
 
     let slab = Arena::hbm(SLAB, l.bytes)?.backing();
-    let native = Arena::hbm(slab.address() + l.bytes, chunk::storage(l.prompt_rows))?.backing();
     let mut lib = Library::new();
     lib.texts.unread = true;
     let dir = Path::new("");
@@ -95,16 +94,11 @@ fn load(out: &mut Vec<String>, fp8: bool, kv8: bool, seed: bool, ctx: u64) -> Re
         Ok(())
     };
     if l.long() {
-        let sram = Arena::sram(SRAM_BYTES)?.backing().subspan(14 << 20, pages::prob_sram(l.geom.heads()))?;
-        let n = pages::values8_bytes(&l);
-        let values8 = (n > 0 && fp8)
-            .then(|| Arena::hbm(slab.address() + l.bytes.next_multiple_of(1 << 21), n))
-            .transpose()?
-            .map(|a| a.backing());
-        let (prob, values8) = if l.half_attention() { (Some(sram), values8) } else { (None, None) };
+        let sram = Arena::sram(SRAM_BYTES)?.backing().subspan(14 << 20, pages::score_sram(l.geom.heads()))?;
+        let sram = l.half_attention().then_some(sram);
         let all = Forms::all(l.paged_groups());
         for (what, forms) in [("all", all), ("few", Forms { tails: all.tails, ..Forms::NONE })] {
-            let plan = pages::Plan::new(&l, slab, &mut lib, dir, prob, values8, forms)?;
+            let plan = pages::Plan::new(&l, slab, &mut lib, dir, sram, forms)?;
             line(format!("pages {what}"), print(|p| plan.print(&lib, p))?);
         }
         if ctx != LONG {
@@ -115,7 +109,7 @@ fn load(out: &mut Vec<String>, fp8: bool, kv8: bool, seed: bool, ctx: u64) -> Re
             let mut v = l.bind(slab, 512, false)?;
             v.pair = true;
             for v in [v, Views { odd: true, ..v }] {
-                let glue = pages::glue(&l, v, &mut lib, dir, prob, values8)?;
+                let glue = pages::glue(&l, v, &mut lib, dir, sram)?;
                 let value = print(|p| {
                     for (layer, g) in glue {
                         write!(p, "{layer}")?;
@@ -148,20 +142,19 @@ fn load(out: &mut Vec<String>, fp8: bool, kv8: bool, seed: bool, ctx: u64) -> Re
                 }
                 continue;
             }
-            views.push(Views { native: Some(native), ..v });
             if t == 256 || (t < 256 && !l.long()) {
-                views.push(Views { native: Some(native), attention: Attention::Early, ..v });
+                views.push(Views { attention: Attention::Early, ..v });
             }
             if t == 256 {
-                views.push(Views { native: Some(native), pair: true, attention: Attention::K2, ..v });
+                views.push(Views { pair: true, attention: Attention::K2, ..v });
             }
             if t >= 256 && l.long() {
                 let mut memory = Arena::sram(SRAM_BYTES)?;
                 let bank = memory.persistent(Local::bytes(fp8, l.half_attention()), 128)?;
                 let local = Some(Local::new(bank, fp8, l.half_attention(), &l.geom)?.rows(t)?);
-                views.push(Views { native: Some(native), local, ..v });
+                views.push(Views { local, ..v });
                 if t == 512 && l.paired() {
-                    views.push(Views { native: Some(native), local: local.filter(|_| !odd), pair: true, ..v });
+                    views.push(Views { local: local.filter(|_| !odd), pair: true, ..v });
                 }
             }
         }
@@ -169,12 +162,8 @@ fn load(out: &mut Vec<String>, fp8: bool, kv8: bool, seed: bool, ctx: u64) -> Re
             for v in views {
                 // (images only cut the embedding off, the same in every view)
                 let parts = lower(g, v, &mut lib, dir, v.odd);
-                // only a recurrence of 512 rows without its workspace has no program
-                assert_eq!(parts.is_ok(), t < 512 || v.native.is_some(), "{name} T{t} {:?}: {:?}", v.attention, parts.as_ref().err());
-                match parts {
-                    Ok(parts) => sections(p, &lib, &parts)?,
-                    Err(e) => write!(p, "{e}")?,
-                }
+                let parts = parts.map_err(|e| format!("{name} T{t} {:?}: {e}", v.attention))?;
+                sections(p, &lib, &parts)?;
             }
             Ok(())
         })?;
@@ -241,9 +230,15 @@ fn command_sets_are_unchanged() -> Result<()> {
                     .into_iter()
                     .flat_map(move |(images, e)| [0, 3, 8, 16, 61].map(|groups| (prefix, images, e, groups)))
             }) {
-                let profile = Profile { fp8, kv8, tall, prefix, images, encoder, park: 17, lanes: None, drafter: 0, counted: None, steer: false };
+                let profile = Profile { fp8, kv8, tall, prefix, images, encoder, park: 17, lanes: None, wide: 0, drafter: 0, counted: None, steer: false, observatory: 0 };
                 match profile.for_context(groups) {
-                    Ok(sets) => write!(p, "{sets:?}")?,
+                    Ok(sets) => {
+                        let sets: Vec<_> = sets
+                            .iter()
+                            .map(|c| format!("Choice {{ coverage: {:?}, forms: {:?}, plan: {:?} }}", c.coverage, c.forms, c.plan))
+                            .collect();
+                        write!(p, "[{}]", sets.join(", "))?
+                    }
                     Err(e) => write!(p, "{e}")?,
                 }
             }

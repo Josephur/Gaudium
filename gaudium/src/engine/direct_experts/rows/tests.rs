@@ -552,15 +552,16 @@ fn completion_counters_admit_null_slots_and_keep_a_floor() -> Result<()> {
             skipped += u64::from(traffic.null);
         }
         let routed = 640 * u64::from(t);
+        let pass = Pass { rows: t.into(), routes: 8, experts: 256, slots: crate::engine::direct_experts::SlotShape::SMALL };
         assert_eq!(patched + skipped, routed);
-        assert!(counters(rows, 40, patched, skipped));
+        assert!(pass.ran(40, patched, skipped));
         // The one-row rule of today is the case without a null slot.
         assert_eq!(t == 1, (patched, skipped) == (640, 0));
-        assert!(!counters(rows, 40, patched - 2, skipped));
-        assert!(!counters(rows, 40, patched + 1, skipped - u64::from(t > 1)));
-        assert!(!counters(rows, 40, 638, routed - 638));
-        assert!(counters(rows, 40, 640, routed - 640));
-        assert!(!counters(rows, 39, patched, skipped));
+        assert!(!pass.ran(40, patched - 2, skipped));
+        assert!(!pass.ran(40, patched + 1, skipped - u64::from(t > 1)));
+        assert!(!pass.ran(40, 638, routed - 638));
+        assert!(pass.ran(40, 640, routed - 640));
+        assert!(!pass.ran(39, patched, skipped));
     }
     Ok(())
 }

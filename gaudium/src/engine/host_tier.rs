@@ -64,9 +64,11 @@ mod save_behind;
 /// Tiles whose rows one copy call takes (a waiting request is noticed between ring buffers
 /// inside a call; rows are committed tile by tile either way).
 const ROUND_TILES: u64 = 64;
-/// A prompt read once is saved on the next request's time when that takes at most the
+/// A prompt read once is saved on the next request's time when what that waits for takes at most the
 /// `1 / QUICK_SAVE`th part of reading it again.
 const QUICK_SAVE: u128 = 6;
+/// Prompts that left the card unsaved and are remembered, for the case that they come back.
+const LOST: usize = 32;
 /// A copy below this does not update a measured rate (its fixed costs would dominate).
 const RATE_MIN_BYTES: u64 = 32 * 1024 * 1024;
 /// Bytes a copy must move to count as much as all the copies before it.
@@ -177,6 +179,27 @@ fn over(done: u64, piece: u64, most: u64) -> bool {
 fn quick_save(bytes: u64, rows: u64, rates: &Rates) -> bool {
     let (save, read) = (u128::from(bytes) * u128::from(rates.prefill_rows), u128::from(rows) * u128::from(rates.to_host));
     rates.to_host > 0 && rates.prefill_rows > 0 && save.saturating_mul(QUICK_SAVE) <= read
+}
+
+/// The first half of a prompt that left the card without being saved: its ids and their digest. (Not all
+/// of it: the end of a prompt is often written differently in its next turn.)
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Lost {
+    ids: usize,
+    digest: u64,
+}
+
+/// The digest of the first `n` ids, for each `n` of `at` that `ids` reach.
+fn digests(ids: &[i32], at: &[usize]) -> Vec<(usize, u64)> {
+    let most = at.iter().copied().filter(|&n| n <= ids.len()).max().unwrap_or(0);
+    let (mut digest, mut out) = (0u64, Vec::new());
+    for (i, id) in ids[..most].iter().enumerate() {
+        digest = mix64(digest ^ u64::from(*id as u32)).wrapping_add(i as u64);
+        if at.contains(&(i + 1)) {
+            out.push((i + 1, digest));
+        }
+    }
+    out
 }
 
 /// What a loaded engine's tier measured and what its entries cost, with its last request.
@@ -707,6 +730,8 @@ pub struct HostTier {
     /// Write counts of the entries, shared by every lane's share of the tier (`--parallel`):
     /// each save into an entry raises its count.
     writes: Arc<std::sync::Mutex<Map<u64, u64>>>,
+    /// The last prompts that left the card unsaved, of every lane.
+    lost: Arc<std::sync::Mutex<std::collections::VecDeque<Lost>>>,
     /// The write count of each entry this share's `clean` range or `ring_owner` was recorded at.
     seen: Map<u64, u64>,
     verbose: bool,
@@ -749,6 +774,7 @@ impl HostTier {
             ahead: SaveReport::default(),
             back: Default::default(),
             writes: Arc::new(std::sync::Mutex::new(Map::new())),
+            lost: Default::default(),
             seen: Map::new(),
             verbose,
         }
@@ -776,9 +802,10 @@ impl HostTier {
     }
 
     /// [lanes] This share with the entries' write counts of `other`'s (every lane's share of one
-    /// engine counts the same writes).
+    /// engine counts the same writes), and with the prompts any lane lost.
     pub fn sharing_writes_of(mut self, other: &HostTier) -> Self {
         self.writes = Arc::clone(&other.writes);
+        self.lost = Arc::clone(&other.lost);
         self
     }
 
@@ -952,21 +979,85 @@ impl HostTier {
         store.find(self.id, self.rows.tile(), prompt, images, wanted, table.enabled()).map_or(0, |f| f.pos)
     }
 
-    /// What [`Self::begin_request`] saves of a prompt that a request drops which shares `cap` rows with
-    /// it: nothing (`None`), or all, in at most so many seconds more after `spent_ms` of slices.
-    fn due(&self, cap: u64, kept_rows: u64, spent_ms: f64) -> Option<Option<f64>> {
+    /// What [`Self::begin_request`] saves of the held prompt for a request with `prompt`, which shares `cap`
+    /// rows with it: nothing (`None`), or all, in at most so many seconds more after `spent_ms` of slices.
+    // TODO(rusty-bends-overhaul): a prompt that is lost once is saved whole when it is held again and dropped,
+    // if copying it is faster than reading it; one whose copy is slower is never waited for.
+    fn due(&self, table: &PrefixCache, prompt: &[i32], cap: u64, spent_ms: f64) -> Option<Option<f64>> {
+        let kept_rows = table.kept_rows();
         if hc_must_flush(self.unsaved, self.last_reused, cap, kept_rows) {
             return Some(None);
         }
         if !hc_loses_unsaved(self.unsaved, cap, kept_rows) {
             return None;
         }
-        // The request drops kept positions of a prompt that was only ever prefilled once: it pays for
-        // their save only when that is quick (its rows and its last position), and for twice that time
-        // at most.
-        let least = (kept_rows / self.rows.tile()).saturating_mul(self.rows.tile_bytes());
-        let least = least.saturating_add(self.state_bytes).saturating_add(self.ring_bytes);
-        quick_save(least, kept_rows, &self.rates).then(|| Some(2.0 * kept_rows as f64 / self.rates.prefill_rows as f64 / QUICK_SAVE as f64 - spent_ms / 1e3))
+        // The request drops kept positions of a prompt that was only ever read whole. One that was lost before
+        // is saved whole; for another the request pays only when that is quick, and when it pays for all of it
+        // (the rows and the last position), for twice that time at most.
+        if !self.save_pays(kept_rows) {
+            return None;
+        }
+        if self.was_lost(table) {
+            return Some(None);
+        }
+        if self.may_wait {
+            return quick_save(self.waits_for(table, prompt.len() as u64), kept_rows, &self.rates).then_some(None);
+        }
+        quick_save(self.copy_bytes(kept_rows), kept_rows, &self.rates)
+            .then(|| Some(2.0 * kept_rows as f64 / self.rates.prefill_rows as f64 / QUICK_SAVE as f64 - spent_ms / 1e3))
+    }
+
+    /// Whether copying a prompt of `rows` rows out whole is faster than reading it again.
+    fn save_pays(&self, rows: u64) -> bool {
+        hc_copy_wins(self.copy_bytes(rows), self.rates.to_host, rows, self.rates.prefill_rows)
+    }
+
+    /// Bytes of `rows` rows, one position and the drafter's rings.
+    fn copy_bytes(&self, rows: u64) -> u64 {
+        let rows = (rows / self.rows.tile()).saturating_mul(self.rows.tile_bytes());
+        rows.saturating_add(self.state_bytes).saturating_add(self.ring_bytes)
+    }
+
+    /// With [`Self::saving_behind`]: about the bytes a request with a prompt of `rows` rows waits for when the
+    /// held one is saved behind it. That is what is left of the prompt behind an earlier request, and the held
+    /// rows it writes over before its first token; also a position when it has no slot to spare for it.
+    // TODO(rusty-bends-overhaul): never less for a longer prompt.
+    fn waits_for(&self, table: &PrefixCache, rows: u64) -> u64 {
+        let tile = self.rows.tile();
+        let there = self.partial.and_then(|id| self.clean.get(&id)).filter(|iv| iv.0 == 0).map_or(0, |iv| iv.1);
+        let tiles = (table.kept_rows() / tile).min(rows.div_ceil(tile)).saturating_sub(there);
+        // (its conversation needs two positions at most, [`Behind`])
+        let state = if table.slot_count() > 2 { 0 } else { self.state_bytes };
+        tiles.saturating_mul(self.rows.tile_bytes()).saturating_add(state).saturating_add(self.behind_rest())
+    }
+
+    /// Whether the held prompt starts as one that left the card unsaved: it came back and was read again.
+    fn was_lost(&self, table: &PrefixCache) -> bool {
+        let lost = self.lost.lock().unwrap_or_else(|e| e.into_inner());
+        let at: Vec<usize> = lost.iter().map(|l| l.ids).collect();
+        !at.is_empty() && digests(table.open().0, &at).into_iter().any(|(ids, digest)| lost.contains(&Lost { ids, digest }))
+    }
+
+    /// The held prompt leaves the card, and host memory does not have it whole.
+    // TODO(rusty-bends-overhaul): no id that only requests with `cache_prompt: false` read goes into a digest.
+    fn note_lost(&self, table: &PrefixCache) {
+        let (held, _, kept) = table.open();
+        let Some(&(tiles, _)) = kept.last() else { return };
+        let rows = pc_boundary(tiles, self.rows.tile());
+        let Some((ids, digest)) = digests(held, &[rows as usize / 2]).pop() else { return };
+        let mut lost = self.lost.lock().unwrap_or_else(|e| e.into_inner());
+        lost.retain(|l| *l != Lost { ids, digest });
+        lost.truncate(LOST - 1);
+        lost.push_front(Lost { ids, digest });
+        if self.verbose {
+            eprintln!(
+                "[cache-ram] a prompt of {rows} rows left the card unsaved: saving it is {:.1} MiB at {:.2} GiB/s, reading it again takes about {:.1} s; {}",
+                self.copy_bytes(rows) as f64 / (1u64 << 20) as f64,
+                self.rates.to_host as f64 / (1u64 << 30) as f64,
+                rows as f64 / self.rates.prefill_rows.max(1) as f64,
+                if self.save_pays(rows) { "when it comes back it is read again, and then saved" } else { "a save is not worth it" },
+            );
+        }
     }
 
     /// Whether [`Self::begin_request`] would first save something of what the card holds, whole: with
@@ -976,13 +1067,16 @@ impl HostTier {
     pub(crate) fn saves_first(&self, table: &PrefixCache, prompt: &[i32], images: &[ImageId], wanted: bool) -> bool {
         (!self.may_wait || self.behind_must()) && self.unsaved
             && self
-                .due(table.peek(prompt, images, wanted, false).cap, table.kept_rows(), self.ahead.ms)
+                .due(table, prompt, table.peek(prompt, images, wanted, false).cap, self.ahead.ms)
                 .is_some_and(|most| most.is_none_or(|most| most > 0.0))
     }
 
     /// What host memory lacks of the held prompt is given up. A save that was cut short before its
     /// first position has left rows nothing can resume from; they go.
-    fn lose_unsaved(&mut self) {
+    fn lose_unsaved(&mut self, table: &PrefixCache) {
+        if self.unsaved {
+            self.note_lost(table);
+        }
         if let Some(id) = self.partial.take() {
             let mut store = self.cache.inner.lock().unwrap_or_else(|e| e.into_inner());
             store.drop_unresumable(id);
@@ -1038,7 +1132,7 @@ impl HostTier {
         }
         let Some(Back { found, was, tiles }) = self.next_back(table, prompt, images, wanted, offer, most) else { return Ok(()) };
         let (from, to) = (tiles.start, tiles.end);
-        self.lose_unsaved();
+        self.lose_unsaved(table);
         self.save_behind(copier, Goal::Tiles(to), &mut || false)?;
         let cache = Arc::clone(&self.cache);
         let mut store = cache.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1161,14 +1255,14 @@ impl HostTier {
         let loses = !flush && hc_loses_unsaved(self.unsaved, peek.cap, kept_rows);
         if self.may_wait {
             self.make_way(table, copier, prompt, images, wanted, park_offer)?;
-        } else if let Some(most) = self.due(peek.cap, kept_rows, ahead.ms) {
+        } else if let Some(most) = self.due(table, prompt, peek.cap, ahead.ms) {
             let t0 = Instant::now();
             let rep = self.save(table, copier, &mut || most.is_some_and(|most| t0.elapsed().as_secs_f64() > most))?;
             self.last.save_ms += rep.ms;
             self.last.save_bytes += rep.bytes;
         }
         if loses {
-            self.lose_unsaved();
+            self.lose_unsaved(table);
         }
 
         // a request that may take nothing over from the device (a cold one, or one after the
@@ -1332,8 +1426,7 @@ impl HostTier {
     /// this request goes on from ([`Self::save_for`]). `offer`: rows it has from elsewhere.
     fn make_way(&mut self, table: &PrefixCache, copier: &mut dyn Copier, prompt: &[i32], images: &[ImageId], wanted: bool, offer: u64) -> Result<(), String> {
         let peek = table.peek(prompt, images, wanted, false);
-        let cap = peek.cap;
-        let next = self.unsaved && self.due(cap, table.kept_rows(), 0.0).is_some();
+        let next = self.unsaved && self.due(table, prompt, peek.cap, 0.0).is_some();
         let (t0, before) = (Instant::now(), self.cache_bytes());
         if next {
             self.end_with_must(copier)?;
@@ -3220,6 +3313,179 @@ mod tests {
         assert!(quick_save(1000, 60, &rates(100, 1)) && !quick_save(1001, 60, &rates(100, 1)));
         assert!(!quick_save(0, 80, &rates(0, 1)) && !quick_save(0, 80, &rates(100, 0)));
         assert!(!quick_save(u64::MAX, 1, &rates(1, u64::MAX)));
+    }
+
+    /// A prompt read once whose whole copy takes a third of its reading time, on a card that saves behind the
+    /// next request.
+    fn once_read(a: &[i32], tiles: u64) -> Rig {
+        let mut r = rig(64 << 20, 4);
+        r.tier = r.tier.saving_behind();
+        // (one row read in a second: the copy of `tiles` tiles and a position takes `tiles * T / 3` seconds)
+        let all = r.tier.copy_bytes(tiles * T);
+        r.tier.fix_rates(Rates { to_host: 3 * all / (tiles * T) + 1, to_device: 100 << 30, prefill_rows: 1 });
+        r.request(a, true);
+        r
+    }
+
+    /// What decides is how long the next request waits, and not how long the whole copy takes.
+    #[test]
+    fn a_prompt_read_once_is_saved_when_the_next_request_hardly_waits() {
+        let a = prompt(8 * 512 + 100, 1);
+        let next = [&a[..], &prompt(300, 5)].concat();
+        for (rows, saved) in [(300, true), (3 * 512, true), (8 * 512, false), (12 * 512, false)] {
+            let mut r = once_read(&a, 8);
+            let p = prompt(rows, 2);
+            let wait = r.tier.waits_for(&r.table, rows as u64);
+            r.tier.begin_request(&mut r.table, &mut r.dev, &p, &[], true, false).unwrap();
+            assert_eq!((r.tier.has_behind(), r.dev.down), (saved, 0), "{rows}");
+            assert_eq!(r.tier.lost.lock().unwrap().len(), usize::from(!saved));
+            if saved {
+                // it waits for what it writes over, and for nothing else
+                r.tier.save_behind(&mut r.dev, Goal::Tiles(rows.div_ceil(512) as u64), &mut || false).unwrap();
+                assert_eq!(r.dev.down, wait, "{rows}");
+                r.tier.save_behind(&mut r.dev, Goal::Rest(u64::MAX), &mut || false).unwrap();
+                assert!(!r.tier.has_behind());
+                let mut lane = rig_on(Arc::clone(&r.cache), 4, false, [7, 7]);
+                assert_eq!(lane.request(&next, true).0, 8 * 512);
+                assert!(lane.dev.rows_of(0, 8 * 512) == Rig::cold(&next, 8 * 512, 4).0, "{rows}");
+            }
+        }
+        // a copy slower than reading is worth nothing, however short the wait
+        let mut r = once_read(&a, 8);
+        let rates = r.tier.rates();
+        r.tier.fix_rates(Rates { to_host: rates.to_host / 4, ..rates });
+        r.request(&prompt(100, 2), true);
+        assert!(!r.tier.has_behind() && r.cache.stats().held_rows == 0);
+    }
+
+    /// What an earlier request left to copy counts for the one that has to wait for it: a short prompt between
+    /// two others is given up sooner than the long one before it.
+    #[test]
+    fn a_short_prompt_does_not_take_the_place_of_a_long_one_still_behind() {
+        let (a, short) = (prompt(8 * 512 + 100, 1), prompt(512 + 90, 2));
+        let mut r = once_read(&a, 8);
+        r.tier.begin_request(&mut r.table, &mut r.dev, &short, &[], true, false).unwrap();
+        r.table.plan_from(&short, &[], true, false, None);
+        r.tier.save_behind(&mut r.dev, Goal::Tiles(2), &mut || false).unwrap();
+        r.table.tiles_done(&short, &[], 1);
+        r.table.prefill_end(&short, &[], short.len() as u64);
+        r.table.request_end(true, short.len() as u64);
+        r.tier.end_request(true, 0, short.len() as u64, 0, 0.0);
+        let (down, rest) = (r.dev.down, r.tier.behind_rest());
+        assert!(r.table.kept_rows() == 512 && rest > 0);
+        r.tier.begin_request(&mut r.table, &mut r.dev, &prompt(400, 3), &[], true, false).unwrap();
+        assert!(r.tier.has_behind() && r.dev.down == down && r.tier.behind_rest() == rest, "nothing is waited for");
+        r.tier.save_behind(&mut r.dev, Goal::Rest(u64::MAX), &mut || false).unwrap();
+        assert_eq!((r.cache.stats().entries, r.cache.stats().held_rows), (1, 8 * 512));
+    }
+
+    /// A prompt that was lost once and comes back is a conversation: the next request does not lose it again,
+    /// whatever it waits, in this lane or another. One that only looks like it at its start is not.
+    #[test]
+    fn a_prompt_is_lost_once_at_most() {
+        let a = prompt(8 * 512 + 100, 1);
+        let long = |salt| prompt(12 * 512, salt);
+        // (its second turn is written differently from the end of the first on)
+        let second = [&a[..7 * 512 + 9], &prompt(900, 5)].concat();
+        for lane in [false, true] {
+            let mut r = once_read(&a, 8);
+            r.request(&long(2), true);
+            assert_eq!(r.cache.stats().held_rows, 0);
+            if lane {
+                let mut other = once_read(&second, 8);
+                other.tier = other.tier.sharing_writes_of(&r.tier);
+                r = other;
+            } else {
+                assert_eq!(r.request(&second, true).0, 0, "it is read again");
+            }
+            r.tier.begin_request(&mut r.table, &mut r.dev, &long(3), &[], true, false).unwrap();
+            assert!(r.tier.has_behind());
+            r.tier.save_behind(&mut r.dev, Goal::Rest(u64::MAX), &mut || false).unwrap();
+            let mut back = rig_on(Arc::clone(&r.cache), 4, false, [7, 7]);
+            let third = [&second[..], &prompt(300, 6)].concat();
+            let resume = back.request(&third, true).0;
+            assert_eq!(resume, second.len() as u64 / 512 * 512);
+            assert!(back.dev.rows_of(0, resume) == Rig::cold(&third, resume, 4).0);
+        }
+        let mut r = once_read(&a, 8);
+        r.request(&long(2), true);
+        r.request(&[&a[..3 * 512], &prompt(5 * 512, 7)].concat(), true);
+        r.request(&long(3), true);
+        assert_eq!(r.cache.stats().held_rows, 0, "it shares less than half");
+        // a prompt that allows no reuse is not remembered, nor is one without a kept position
+        for (p, wanted) in [(&a[..], false), (&a[..100], true)] {
+            let mut r = once_read(p, 8);
+            r.tier.lost.lock().unwrap().clear();
+            if !wanted {
+                r = once_read(&long(4), 8);
+                r.request(p, false);
+                r.tier.lost.lock().unwrap().clear();
+            }
+            r.request(&long(2), true);
+            assert!(r.tier.lost.lock().unwrap().is_empty(), "{wanted}");
+        }
+        // the list stays short, the newest first
+        let mut r = once_read(&a, 8);
+        for salt in 0..LOST as i32 + 9 {
+            r.request(&long(100 + salt), true);
+            r.request(&long(1000 + salt), true);
+        }
+        assert_eq!(r.tier.lost.lock().unwrap().len(), LOST);
+    }
+
+    /// A prompt whose copy is slower than reading it is given up however often it comes back, so no request
+    /// waits for it. One whose copy is faster is saved whole the second time, without a time limit.
+    #[test]
+    fn a_prompt_lost_before_is_saved_only_when_its_copy_is_faster_than_reading() {
+        let (a, b) = (prompt(2 * 512 + 100, 1), prompt(2 * 512 + 50, 2));
+        for behind in [true, false] {
+            for pays in [true, false] {
+                let mut r = rig(64 << 20, 4);
+                if behind {
+                    r.tier = r.tier.saving_behind();
+                }
+                // (reading takes 1.5 times as long as the copy, or two thirds of it)
+                let all = r.tier.copy_bytes(2 * T);
+                let to_host = if pays { all * 3 / (2 * 2 * T) + 1 } else { all * 2 / (3 * 2 * T) };
+                r.tier.fix_rates(Rates { to_host, to_device: 100 << 30, prefill_rows: 1 });
+                for turn in 0..4 {
+                    for p in [&a, &b] {
+                        r.request(p, true);
+                        assert!(r.tier.unsaved);
+                        let due = r.tier.due(&r.table, &prompt(700, 9), 0, 0.0);
+                        assert_eq!(due, (pays && turn > 0).then_some(None), "{behind} {pays} {turn}");
+                    }
+                    if pays && turn == 1 {
+                        break;
+                    }
+                    assert!(!r.tier.has_behind() && r.dev.down == 0 && r.cache.stats().held_rows == 0);
+                }
+            }
+        }
+        // a quick save has a time limit the first time; one that was cut there has none the next time
+        let mut r = rig(64 << 20, 4);
+        r.tier.fix_rates(Rates { to_host: 100 << 30, to_device: 100 << 30, prefill_rows: 1 });
+        r.request(&a, true);
+        assert!(r.tier.due(&r.table, &b, 0, 0.0).is_some_and(|most| most.is_some()));
+        r.tier.note_lost(&r.table);
+        assert_eq!(r.tier.due(&r.table, &b, 0, 0.0), Some(None));
+    }
+
+    #[test]
+    fn the_digest_of_a_prompts_start_depends_on_every_id_of_it() {
+        let a = prompt(1000, 1);
+        let d = |p: &[i32], n| digests(p, &[n]);
+        assert_eq!(d(&a, 600), d(&a[..600], 600));
+        assert!(d(&a[..599], 600).is_empty() && digests(&a, &[]).is_empty());
+        assert_eq!(digests(&a, &[600, 10]), [d(&a, 10), d(&a, 600)].concat());
+        for i in [0, 1, 300, 599] {
+            let mut b = a.clone();
+            b[i] ^= 1;
+            assert_ne!(d(&b, 600), d(&a, 600), "{i}");
+        }
+        let mut b = a.clone();
+        b.swap(5, 6);
+        assert_ne!(d(&b, 600), d(&a, 600));
     }
 
     #[test]

@@ -378,7 +378,7 @@ the shortlist proves the whole row's pick and read in full otherwise (`shortlist
 The proof holds for greedy requests, and for sampled ones whose `top_k` is 64 at most, when the best
 admitted entries beat every token outside the shortlist after that token's largest possible penalty
 or bias. When the grammar admits no token outside the shortlist, nothing outside it is compared.
-Direct Gemma 4 and Direct Muse Glimmer on one lane keep their drafters too: they read the verify
+Direct Gemma 4 and Direct Muse Glimmer keep their drafters too, on one lane or several: they read the verify
 rows in order, hand each to the request's own picker (the server's, across a worker process's
 socket) and stop the block at the first draft that differs. A request on one Direct lane that asks
 for log probabilities is read the same way and keeps the drafter; each emitted row is scored once.
@@ -541,9 +541,10 @@ separate, opt-in engine feature: it ends a request with an error, and can nudge 
 ## 8. Models and the engine
 
 - `GET /slots` reports weight precision in `precision`. Generation models with full attention
-  also report the trunk cache format in `kv_cache` (`bf16`, `fp8` or `k8v4`). Check `loaded`
+  also report the trunk cache format in `kv_cache` (`bf16`, `fp8`, `k8v4`, or `bf16-fp8` for BF16
+  keys and FP8 values). Check `loaded`
   to distinguish the resident engine from a planned configuration. For `k8v4` the model
-  description shows `FP8 K / INT4 V` in `precision.kv`.
+  description shows `FP8 K / INT4 V` in `precision.kv`, and `BF16 keys, FP8 values` for `bf16-fp8`.
 - `GET /v1/models` lists every served model in both list shapes at once (`object: "list"` with
   `data[]`, and `has_more` / `first_id` / `last_id` of the Messages shape; `limit`, `after_id`,
   `before_id` page it). Each entry carries `id`, `object`, `type`, `created`, `created_at`,
@@ -583,6 +584,9 @@ separate, opt-in engine feature: it ends a request with an error, and can nudge 
   other reads (`management`, `heads`, `context_limits`), never loads, stops or changes a model. Each
   profile has `context` (what the entry is set to), `contextMax` (the largest total that can be asked for)
   and `modelMax` (the checkpoint's own limit for one conversation, null when it states none).
+  `context_limits` also has `images`: the largest context up to which the model keeps its images, null
+  where the largest one keeps them, and `images_reason`. The answer to `set_context` has a `notice` when
+  the new size serves the model without the images it has now.
 
 ### 8.1 Sharing the card with other jobs (`--card-queue`)
 

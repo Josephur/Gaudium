@@ -498,6 +498,9 @@ def progress(c):
     seen = [e["prompt_progress"] for e in r.events if "prompt_progress" in e]
     if not seen:
         raise Missing("no chunk reports how much of the prompt is read")
+    # (the first chunk may come before anything is read)
+    if all(p["processed"] <= p["cache"] for p in seen):
+        raise Missing(f"no chunk tells how much of the prompt is read: {seen[-3:]}")
     done = [p["processed"] for p in seen]
     need(done == sorted(done) and done[-1] <= seen[-1]["total"] == r.usage["prompt_tokens"], f"wrong counts: {seen[-3:]}")
 
@@ -817,7 +820,11 @@ def steering(c):
     zero = c.chat(STORY, max_tokens=48, gaudium_steer={"enabled": True, "mode": "manual", "alpha": 0.0})
     zero.same(base, "steering at dose 0 must equal unsteered")
     steered = c.chat(STORY, max_tokens=48, gaudium_steer={"enabled": True, "mode": "manual", "alpha": dose})
-    need(steered.ids != base.ids, f"non-zero steering dose {dose} did not change tokens")
+    if steered.ids == base.ids:         # a small dose may leave the greedy tokens, never their scores
+        def scores(steer):
+            return [t["logprob"] for t in c.chat(STORY, max_tokens=48, logprobs=True, gaudium_steer=steer).logprobs]
+        need(scores({"enabled": True, "mode": "manual", "alpha": dose}) != scores({"enabled": False}),
+             f"steering dose {dose} changes neither tokens nor scores")
     if c.drafter:
         k0 = c.k0(STORY, max_tokens=48, gaudium_steer={"enabled": True, "mode": "manual", "alpha": dose})
         if k0 is not None:
@@ -841,8 +848,12 @@ def steering(c):
 @check("ghost drafts")
 def ghosts(c):
     r = c.chat(STORY, stream=True, gaudium_ghost=True)
-    if not any("gaudium_ghost" in e for e in r.events):
+    seen = [e["gaudium_ghost"] for e in r.events if "gaudium_ghost" in e]
+    if not any("draft" in g for g in seen):
         raise Missing("no chunk carries drafts" + ("" if c.drafter else " (no drafter loaded)"))
+    kept, right = sum(g["settle"]["solid"] for g in seen if "settle" in g), r.timings["draft_n_accepted"]
+    need(0 < kept <= right, f"{kept} of the drafts shown became text, the model took {right}")
+    need(r.ids == c.chat(STORY, stream=True).ids, "another reply than without the drafts shown")
 
 
 @check("token counters")

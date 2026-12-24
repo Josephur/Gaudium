@@ -111,14 +111,14 @@ const DEFS: [TableKernel; 13] = [
     },
     TableKernel {
         file: "attn_softmax8_gaudi2.o",
-        pin: pin("eda2c35f6ddb3817b872cb2e0ba5e15cf12c95bb927e7db6184ad1c5d6db8250ff516fc27b80f17a234d0d304725e5ad"),
+        pin: pin("55256ef81cbad683fdf4b8f19a79185aaa68a84d26c929d335ac7d8ffe4ac8fb18d408583791ec54f8a0a76879285d9d"),
         operands: &[Input(Bf16), Input(I32), Output(Fp8_143), Output(F32)],
         scalars: 4,
         validate: softmax_f8_contract,
     },
     TableKernel {
         file: "attn_softmax8_ring_gaudi2.o",
-        pin: pin("4020989d79ace4a20f4c4b68acf1e6d8540817340743b185c7fe77e5a8868f51d639bde054594080f5a72d680c148b11"),
+        pin: pin("a8e7e6c8fb7a93f77a544acc2d3b3e3b54f657f1374ac90d6e31ba26f01f0536331efcdd8b3ec498a8bd41c914c93a0b"),
         operands: &[Input(Bf16), Input(I32), Output(Fp8_143), Output(F32)],
         scalars: 4,
         validate: softmax_ring_f8_contract,
@@ -146,14 +146,14 @@ const DEFS: [TableKernel; 13] = [
     },
     TableKernel {
         file: "attn_softmax8_tree_gaudi2.o",
-        pin: pin("b5ff8b7e32d62c664c1a088cfa8cffcba2b19a165772737295e059f9939c14b2fadcb80241f832c6cc69898b44f075be"),
+        pin: pin("4898ded72204936c19baa7d04daf0ea9675fb4c42d6083eab8dd55ca5f7615e288a43d7ea9fb474d6e41f8ad92e99ce9"),
         operands: &[Input(Bf16), Input(I32), Input(I32), Output(Fp8_143), Output(F32)],
         scalars: 4,
         validate: |t, scalars, sp| block_contract(softmax_contract, Fp8_143, t, scalars, sp),
     },
     TableKernel {
         file: "attn_softmax8_ring_tree_gaudi2.o",
-        pin: pin("e358054fb6c878c2840a1024e0a1ce4d4cf9ff9e54b449b215ad4d7b074f9d6beb0e8888fcab3371d7a1423ccf733417"),
+        pin: pin("28c4c42138193eb5c5adba40a4d974a3268d89a94f1f60a8cf35acbe266e4da6c707de2b6da9ca22ab48ddb773bff982"),
         operands: &[Input(Bf16), Input(I32), Input(I32), Output(Fp8_143), Output(F32)],
         scalars: 4,
         validate: |t, scalars, sp| block_contract(ring_contract, Fp8_143, t, scalars, sp),
@@ -206,8 +206,15 @@ pub(crate) fn softmax_f8_contract(t: &[Tensor], scalars: &[u32], sp: &IndexSpace
     softmax_contract(Fp8_143, t, scalars, sp)
 }
 
+/// Key positions after which attn_softmax8's rounding of small weights repeats. Programs of one lane count a page's positions from
+/// the start of its chunk, those of several lanes from the start of the context: chunks are whole multiples of this, so a key has
+/// the same weight in both.
+pub(crate) const SOFTMAX_F8_PERIOD: u32 = 4096;
+
 // TODO(rusty-bends-overhaul): attn_softmax16 and attn_softmax8 read [C, R, B] scores and cursor[0] and
 // write [C, R, B] weights of its build's element and [64, 2, R, B] F32 stats within their dense views.
+// TODO(rusty-bends-overhaul): a node's first key position is a multiple of 512, a block of attn_softmax8's rounding, so a key's
+// weight depends on its position and not on the tile, block or lane that computes it.
 fn softmax_contract(weights: Element, t: &[Tensor], scalars: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
     let [scores, cursor, probs, stats] = t else { return Err(PacketError::Job) };
     let (Some(sd), Some(cd), Some(pd), Some(td)) = (
@@ -218,7 +225,7 @@ fn softmax_contract(weights: Element, t: &[Tensor], scalars: &[u32], sp: &IndexS
     ) else {
         return Err(PacketError::Job);
     };
-    let &[block_t, nch, _coff, _pbase] = scalars else { return Err(PacketError::Job) };
+    let &[block_t, nch, _coff, pbase] = scalars else { return Err(PacketError::Job) };
     ok(sd == pd
         && sd[0] > 0
         && sd[0] <= 4096
@@ -227,6 +234,7 @@ fn softmax_contract(weights: Element, t: &[Tensor], scalars: &[u32], sp: &IndexS
         && sd[2] > 0
         && nch > 0
         && sd[2].is_multiple_of(nch)
+        && pbase.is_multiple_of(512)
         && block_t > 0
         && cd[0] >= 1
         && td[0] == 64
@@ -864,6 +872,22 @@ mod tests {
             assert!(rows.div_ceil(r) * groups.div_ceil(g) <= CORES, "({rows},{groups}) -> [{r},{g}]");
             assert!(r <= rows && g <= groups && (r % 2 == 0 || r == rows), "({rows},{groups}) -> [{r},{g}]");
             assert_eq!(r * g, fullest, "({rows},{groups}) -> [{r},{g}]");
+        }
+    }
+
+    /// The FP8 softmax rounds by key position in blocks of 512 keys: its pages start on one.
+    #[test]
+    fn pages_start_on_a_block_of_the_rounding() {
+        let slab = Arena::hbm(0x1001_6000_0000_0000, 1 << 28).unwrap().backing();
+        let view = |i: u64, el: Element, dims: &[u32]| {
+            let bytes = dims.iter().fold(el.bytes(), |p, &d| p * u64::from(d));
+            Tensor::dense(slab.subspan(i << 26, bytes).unwrap(), dims).unwrap()
+        };
+        for weights in [Bf16, Fp8_143] {
+            let t = [view(0, Bf16, &[4096, 32, 1]), view(1, I32, &[1]), view(2, weights, &[4096, 32, 1]), view(3, F32, &[64, 2, 32, 1])];
+            let takes = |pbase: u32| softmax_contract(weights, &t, &[16, 1, 0, pbase], &space([32, 1], [2, 1])).is_ok();
+            assert!([0, 512, 4096, 1 << 20].into_iter().all(takes));
+            assert!(![1, 256, 4096 + 128].into_iter().any(takes));
         }
     }
 

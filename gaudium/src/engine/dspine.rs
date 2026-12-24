@@ -644,7 +644,7 @@ pub const LM_HEADS_STEP: usize = 1 << 14;
 pub const LM_HEADS_WIDTH: usize = 64;
 // Each pair is (stride in bytes, bytes hashed at the start of each chunk).
 const TABLES_KEY_GRID: (usize, usize) = (1 << 16, 64);
-const FP8_KEY_GRID: (usize, usize) = (1 << 14, 32);
+pub(crate) const FP8_KEY_GRID: (usize, usize) = (1 << 14, 32);
 const _: () = assert!(
     TABLES_KEY_GRID.0.is_multiple_of(LM_HEADS_STEP)
         && FP8_KEY_GRID.0.is_multiple_of(LM_HEADS_STEP)
@@ -675,7 +675,7 @@ fn checked_readout_heads<'a>(
 /// Updates `h` with the first `width` bytes of every `step`-byte chunk of `bytes`: from `heads`
 /// when they are samples of `bytes` itself (`ChunkHeads::heads_of`), else read from `bytes`. The
 /// hash input is the same either way.
-fn hash_chunk_heads(
+pub(crate) fn hash_chunk_heads(
     h: &mut Sha256,
     bytes: &[u8],
     step: usize,

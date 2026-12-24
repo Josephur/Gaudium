@@ -177,9 +177,13 @@ Not parked:
 With `--cache-ram` a Direct engine also keeps prompts in host memory (`engine/direct_host.rs`): while
 no request waits, the rows and the kept positions of the held prompt are copied out, and a later
 request that starts like a saved prompt gets them back when that is faster than reading, by the rates
-the engine measured. A request that arrives before the copy is done, of another conversation, waits
-for it when the conversation on the card has had a follow-up already, or when copying takes at most a
-sixth of the time reading that prompt again would.
+the engine measured. When a request of another conversation arrives before the copy is done, the copy
+goes on behind it: the request waits only for the rows it writes over, before each of its steps. That is
+done when the conversation on the card has had a follow-up already, or when what the request waits for
+takes at most a sixth of the time reading that prompt again would. Otherwise the prompt is not saved, and
+the log says so (`left the card unsaved`). When such a prompt comes back, it is read again and from then
+on saved like any other conversation, so it is lost once at most. A prompt that is read faster than it is
+copied (a short one of a model with a large recurrent state) is not saved however often it comes back.
 
 Every saved block has a checksum (a 64-bit sum of each MiB of its pieces), taken from the bytes as they
 come from the card and checked on the bytes that go back to it, so a bit that changed in host memory in

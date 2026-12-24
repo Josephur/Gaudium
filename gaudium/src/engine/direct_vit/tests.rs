@@ -98,6 +98,8 @@ fn qualified_towers_keep_their_programs() {
     let [a, b] = towers();
     let digest = |t| sha256_hex(programs(&t).as_bytes())[..16].to_string();
     assert_eq!([a, b, clipped].map(digest), ["c637e35e80635a7a", "b3b855f5fa628168", "8eaecbc186d7a862"]);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    assert_eq!([4096, 8188].map(|n| digest(crate::engine::inkling2::direct::image::tests::inkling(n))), ["a770dc06093d6024", "5c661e2a294619e4"]);
 }
 
 /// Two towers of different shape: windows and exact GELU, and neither.
@@ -111,6 +113,8 @@ fn towers() -> [Tower; 2] {
         mlp: 8960,
         whole: (0..5).map(|i| i == 3).collect(),
         eps: 1e-5,
+        last_norm: true,
+        lead: 0,
         gelu_tanh: false,
         clips: false,
         slots: 4096,
@@ -182,6 +186,9 @@ fn a_program_rewrites_declared_buffers_and_whole_views_alone() {
     let between = [2100, 4097, 4608, 5000, 6656, 7700]
         .into_iter()
         .flat_map(|patches| towers().into_iter().map(move |t| Tower { slots: Tower::slots_for(patches, t.merge), ..t }));
+    // (one without a norm behind its layers, and with a row in front of each image's patches)
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let between = between.chain([1000, 4092, 4096, 8188].map(crate::engine::inkling2::direct::image::tests::inkling));
     for t in towers().into_iter().chain([with_slots(2560), with_slots(5120), with_slots(8192), clipped]).chain(between) {
         for (t, l) in sizes(&t) {
             let all = Launches { table: kernels::table(&t), all: RefCell::default() };
@@ -400,4 +407,17 @@ fn images_share_a_run_without_sharing_keys() {
     let mut long = Ranges::new(4);
     long.push(5);
     assert!(long.bytes(4).is_err());
+}
+
+/// The rows in front of an image's patches take slots as its patches do, and an image without patches
+/// has none.
+// TODO(rusty-bends-overhaul): the rows of a run, those in front of the patches included, fit its slots.
+#[test]
+fn rows_in_front_of_the_patches_take_slots() {
+    let plain = towers()[0].clone();
+    let led = Tower { lead: 1, ..plain.clone() };
+    assert_eq!((plain.rows_of(&[8, 1024]).unwrap(), led.rows_of(&[8, 1024]).unwrap()), (vec![8, 1024], vec![9, 1025]));
+    assert!([&plain, &led].iter().all(|t| t.rows_of(&[8, 0]).is_err()));
+    // a class row in front of 1024 patches needs the next larger programs
+    assert!(runs(&led.rows_of(&[1024]).unwrap(), &[1024], 4096).is_err());
 }

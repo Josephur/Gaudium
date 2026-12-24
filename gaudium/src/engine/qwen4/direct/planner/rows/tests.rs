@@ -494,7 +494,7 @@ fn a_narrow_owner_reserves_narrow_gather_planes() {
     assert_eq!(wide.layout.gather_offset, eight.layout.gather_offset);
     assert_eq!(
         (wide.layout.bytes(), eight.layout.bytes(), eight.scratch_bytes),
-        (99_549_612_928, 97_054_002_048, 756_606_208)
+        (99_560_164_224, 97_064_553_344, 756_606_208)
     );
     // The eight-row slab and the model fit the card with 3.7 GiB to spare.
     assert!(eight.layout.bytes() + eight.scratch_bytes < (95 << 30) - (3 << 30));
@@ -507,6 +507,31 @@ fn a_narrow_owner_reserves_narrow_gather_planes() {
         let plane = b.tensor(name, false).unwrap();
         assert!(model.contains(plane));
         assert!(plane.address() >= model.address() + eight.layout.gather_offset);
+    }
+}
+
+// The host writes the rows of pictures behind the three tables, and a cursor has two words.
+#[test]
+fn rows_of_pictures_follow_their_tables_and_every_cursor_has_two_words() {
+    let spec = spec_35b();
+    let one = RowsPlan::build_ctx(&spec, 8, 8192).unwrap();
+    let wide = RowsPlan::build_wide_prompt_ctx(&spec, 512, 8192).unwrap();
+    let lanes = RowsPlan::build_batched_ctx(&spec, 4, 8192).unwrap().beside(&one.layout).unwrap();
+    for (p, cursors) in [(&one, &["cursor"][..]), (&wide, &["cursor"]), (&lanes, &["s0_cursor", "s3_cursor"])] {
+        let b = bind(p);
+        for (name, own, more) in [("embed_table", 248_320 * TOKEN_ROW, PLACED_ROWS * TOKEN_ROW), ("rope_c", 8192 * ROPE_ROW, PLACED_SLOTS * ROPE_ROW), ("rope_s", 8192 * ROPE_ROW, PLACED_SLOTS * ROPE_ROW)] {
+            let (bank, table) = (b.bank(name).unwrap(), b.table(name).unwrap());
+            assert_eq!((bank.address(), bank.bytes(), table.bytes()), (table.address(), own, own + more), "{name}");
+            // no other weight lies there
+            for (other, _) in p.layout.weights_iter().filter(|(n, _)| *n != name) {
+                assert!(!b.bank(other).unwrap().overlaps(table), "{name} {other}");
+            }
+        }
+        for name in cursors {
+            let (word, line) = (b.tensor(name, true).unwrap(), b.cursor(name, true).unwrap());
+            assert_eq!((word.address(), word.bytes(), line.bytes()), (line.address(), 4, 8), "{name}");
+        }
+        assert!(b.table("W_lm").is_err() && b.cursor("tokens", false).is_err());
     }
 }
 

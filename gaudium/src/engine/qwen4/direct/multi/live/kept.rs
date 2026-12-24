@@ -17,8 +17,7 @@
 //! - **The state at a position does not depend on the blocks that led there.** The recurrence groups
 //!   its sums by the position in the prompt alone, so blocks of any size leave the same bits, and a
 //!   request may go on from a position that its cold read would cross inside a wide block. The prompt
-//!   pass picks its blocks to end on the positions the plan keeps: behind an image, where the cursor
-//!   is only 8-aligned, it goes back to the grid first (`request::prompt_block`). A position is kept
+//!   pass picks its blocks to end on the positions the plan keeps (`request::prompt_block`). A position is kept
 //!   behind any full block, text or image, that is not the prompt's last and that the drafter has read
 //!   as context.
 //!

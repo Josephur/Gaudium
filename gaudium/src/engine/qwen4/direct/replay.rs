@@ -289,19 +289,20 @@ macro_rules! width {
                     Output(F32) => [8192, 9, $rows],
                     Output(F32) => [8192, 9],
                 ),
-                // Row t updates position cursor + t of each cache.
+                // Row t updates position cursor + t of each cache. Its rotary row lies the second
+                // word of the cursor further on in the tables.
                 "gaudium_attn_prep" => program!(
-                    "attn_prep_g2q8_gaudi2.o",
-                    "b0aee66178ded6d4ce0f48772a9747e5ecc51ee9afb01a4c52a562fa771d1259d706b27eceef6c7fa65e94a7723ee6ee",
+                    "attn_prepo_g2q8_gaudi2.o",
+                    "af2d5568da5b30f60cde1d4876fc3f2767b898974e542a36a6a0048f2e35aec72fd774b2cee55ff897f7bd6a42e5439f",
                     boxes([18, 1], [1, 1]), [$rows, 0, 1, 4096],
                     Input(Bf16) => [8192, $rows],
                     Input(Bf16) => [512, $rows],
                     Input(Bf16) => [512, $rows],
                     Input(F32) => [256],
                     Input(F32) => [256],
-                    Input(F32) => [128, 4096],
-                    Input(F32) => [128, 4096],
-                    Input(I32) => [1],
+                    Input(F32) => [128, 4096 + PLACED],
+                    Input(F32) => [128, 4096 + PLACED],
+                    Input(I32) => [2],
                     Output(Bf16) => [256, 8 * $rows, 2],
                     Output(Bf16) => [256, 4096, 2],
                     Output(Bf16) => [256, 4096, 2],
@@ -309,15 +310,15 @@ macro_rules! width {
                 // One row per point. A block key reads the rows of this pass
                 // from its input and older ones from the cache of earlier steps.
                 "gaudium_qsa_prep" => program!(
-                    "qsa_prep_gaudi2.o",
-                    "75bcff449f9a8487c5eb6823abefc3ba359e476ec76d7bbb3bcdcd2575148eca3619fb46f2515dfff7a143ff6b0e9e7a",
+                    "qsa_prepo_gaudi2.o",
+                    "6ba074f4bcf70cbfa3301709b6ff607fb6da184e99320933560d88d1496adde7f4eb67f12fe02574d98c237b7c157a70",
                     boxes([$rows, 1], [($rows as u32).div_ceil(16), 1]), [0],
                     Input(Bf16) => [640, $rows],
                     Input(F32) => [128],
                     Input(F32) => [128],
-                    Input(F32) => [128, 4096],
-                    Input(F32) => [128, 4096],
-                    Input(I32) => [1],
+                    Input(F32) => [128, 4096 + PLACED],
+                    Input(F32) => [128, 4096 + PLACED],
+                    Input(I32) => [2],
                     Output(Bf16) => [128, 4 * $rows],
                     Output(Bf16) => [128, 4096],
                     Output(Bf16) => [128, 1024],
@@ -480,6 +481,8 @@ pub(super) fn contract_ring(guid: &str, rows: u64, ring: u64) -> Option<Program>
 }
 
 const CHUNK: u32 = 4096;
+/// Rows of the rotary tables behind the context's own.
+pub(super) const PLACED: u32 = super::planner::PLACED_SLOTS as u32;
 // Four tokens per indexer block.
 const BLOCKS: u32 = CHUNK / 4;
 const MAX_CHUNKS: u32 = 256;
@@ -569,6 +572,24 @@ impl Chunked {
     }
 }
 
+/// The operand `name` of a kernel that takes its rotary rows from where the cursor says: a table with
+/// the rows of pictures behind it, or both words of a cursor. `None`: as the graph has it.
+// TODO(rusty-bends-overhaul): no other kernel sees the second word or the rows behind a table.
+pub(super) fn placed(guid: &str, name: &str, b: &super::planner::RowsBindings<'_>, parity: bool) -> super::resident::Result<Option<Tensor>> {
+    use super::planner::{is_cursor, CURSOR_WORDS, ROPE_ROW};
+    if !matches!(guid, "gaudium_attn_prep" | "gaudium_qsa_prep") {
+        return Ok(None);
+    }
+    Ok(match name {
+        "rope_c" | "rope_s" => {
+            let table = b.table(name)?;
+            Some(Tensor::dense(table, &[128, u32::try_from(table.bytes() / ROPE_ROW)?])?)
+        }
+        _ if is_cursor(name) => Some(Tensor::dense(b.cursor(name, parity)?, &[CURSOR_WORDS as u32])?),
+        _ => None,
+    })
+}
+
 /// Whether the arguments of a replay kernel span exactly `max_ctx` positions.
 /// A kernel without cache-shaped views spans any context.
 // TODO(rusty-bends-overhaul): a validator can only see its arguments. The
@@ -632,7 +653,7 @@ fn chunked<const R: u32>(
     }
     let ctx = chunks * CHUNK;
     let blocks = chunks * BLOCKS;
-    let rope = &[128, ctx][..];
+    let rope = &[128, ctx + PLACED][..];
     let cache = &[256, CHUNK, 2 * chunks][..];
     let query = &[256, 8 * R, 2][..];
     let bitmap = &[64, blocks.div_ceil(2048), R][..];
@@ -647,7 +668,7 @@ fn chunked<const R: u32>(
             &[256],
             rope,
             rope,
-            &[1],
+            &[2],
             query,
             cache,
             cache,
@@ -658,7 +679,7 @@ fn chunked<const R: u32>(
             &[128],
             rope,
             rope,
-            &[1],
+            &[2],
             &[128, 4 * R],
             &[128, ctx],
             &[128, blocks],

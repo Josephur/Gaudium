@@ -99,6 +99,36 @@ impl Contents {
         [self.groups(rows) * group + bytes(&self.state), bytes(&self.drafter)]
     }
 
+    /// Whether lanes with the host rows `rows` fill files of these: a tile of theirs holds whole groups, and
+    /// the same runs of rows. `every`: the rows between positions that every load goes on from.
+    fn check_rows(&self, rows: &RowSet, every: u64) -> std::result::Result<(), String> {
+        let of_file: Vec<usize> = self.rows.iter().flat_map(|p| std::iter::repeat_n(p.row_bytes as usize, p.caches.len() * p.heads as usize)).collect();
+        if !rows.tile().is_multiple_of(self.group) || !every.is_multiple_of(self.group) || rows.runs() != of_file {
+            return Err(format!("{FLAG_DIR}: the lanes' rows, {} a tile, do not fill files of {} rows a group", rows.tile(), self.group));
+        }
+        Ok(())
+    }
+
+    /// Whether `state`, the parts of a lane's state in host memory, is that of a file, the target's part and
+    /// the drafter's behind it. (A file without either says nothing of what a lane keeps in their place.)
+    // TODO(rusty-bends-overhaul): the two are then the same bytes in the same order, so a drafter's part is
+    // never taken for the target's.
+    fn check_state(&self, state: &[(u64, u64)]) -> std::result::Result<(), String> {
+        let of_file: Vec<(u64, u64)> = self.state.iter().chain(&self.drafter).map(|s| (s.address(), s.bytes())).collect();
+        if !of_file.is_empty() && !in_pieces(&of_file).iter().map(|s| s.1).eq(state.iter().map(|s| s.1)) {
+            return Err(format!("{FLAG_DIR}: a lane's state is not the one of a file"));
+        }
+        Ok(())
+    }
+
+    /// [`Files::open`]'s checks of a lane with the kept prompts `lane`, in host tiles of `tile` rows.
+    #[cfg(test)]
+    pub(super) fn check_lane(&self, lane: &super::direct_host::LaneRows, tile: u64, every: u64) -> std::result::Result<(), String> {
+        let l = lane.layout(tile)?;
+        self.check_rows(&l.rows, every)?;
+        l.slots.iter().try_for_each(|s| self.check_state(&in_pieces(s)))
+    }
+
     /// The layout of the files, for the key of a store.
     pub(super) fn layout(&self) -> String {
         let part = |p: &SavedRows| format!("{} caches of {} heads of {} bytes in blocks of {} rows", p.caches.len(), p.heads, p.row_bytes, p.block);
@@ -936,7 +966,8 @@ impl Shelf {
         let reading = file.read;
         let read = file.copy(&mut card, &gone).and_then(|path| {
             // (a file without a state: zeros stand for the one these lanes keep)
-            let zeros = vec![0; if self.contents.state.is_empty() { need[1] as usize } else { 0 }];
+            let stateless = self.contents.state.is_empty() && self.contents.drafter.is_empty();
+            let zeros = vec![0; if stateless { need[1] as usize } else { 0 }];
             card.write(&zeros).map_err(Fault::Card)?;
             Ok(path)
         });
@@ -1116,14 +1147,15 @@ impl Shelf {
         places: Option<Vec<(u64, u64)>>, (tally, done): (Arc<Tally>, Settled),
     ) -> Result<Self> {
         let tile = rows.tile();
-        let of_file: Vec<usize> = contents.rows.iter().flat_map(|p| std::iter::repeat_n(p.row_bytes as usize, p.caches.len() * p.heads as usize)).collect();
-        if !tile.is_multiple_of(contents.group) || !every.is_multiple_of(contents.group) || rows.runs() != of_file || places.is_none() && !contents.drafter.is_empty() {
-            return Err(format!("{FLAG_DIR}: the lanes' rows, {tile} a tile, do not fill files of {} rows a group", contents.group).into());
+        contents.check_rows(rows, every)?;
+        if places.is_none() {
+            contents.check_state(state)?;
+            // TODO(rusty-bends-overhaul): no lane's file holds a drafter's bytes without that drafter's name.
+            if !contents.drafter.is_empty() && drive.stores.iter().any(|s| !s.has_drafter()) {
+                return Err(format!("{FLAG_DIR}: a drafter's state without the drafter's name").into());
+            }
         }
         let state: Vec<usize> = state.iter().map(|r| r.1 as usize).collect();
-        if places.is_none() && !contents.state.is_empty() && !in_pieces(&contents.state.iter().map(|s| (s.address(), s.bytes())).collect::<Vec<_>>()).iter().map(|s| s.1 as usize).eq(state.iter().copied()) {
-            return Err(format!("{FLAG_DIR}: a lane's state is not the one of a file").into());
-        }
         let whole: usize = state.iter().sum();
         let places: Vec<(usize, usize)> = places.map_or_else(|| vec![(0, whole)], |p| p.into_iter().map(|(at, n)| (at as usize, n as usize)).collect());
         if places.iter().any(|&(at, n)| at + n > whole) {
@@ -1315,6 +1347,30 @@ mod tests {
         assert_eq!(sum_block(&segment, &lane.rows.piece_bytes()), block_sum(&sums, 0, sums.len()));
         segment[77] ^= 1;
         assert_ne!(sum_block(&segment, &lane.rows.piece_bytes()), block_sum(&sums, 0, sums.len()));
+    }
+
+    /// The state of a lane that drafts is a file's two parts, the target's and the drafter's, one behind the
+    /// other: any other state, and a drafter without a name, is refused.
+    #[test]
+    fn a_lane_fills_a_file_with_the_targets_state_and_then_the_drafters() {
+        let (mut of, first) = contents(4);
+        let [target, drafter] = of.state[..] else { panic!("two parts") };
+        of.state = vec![target];
+        let keeps = |slot: Vec<Span>| LaneRows { rows: of.rows.clone(), first: first.clone(), slots: vec![slot] };
+        let both = keeps(vec![target, drafter]);
+        assert!(of.check_lane(&both, 1024, 1024).unwrap_err().contains("not the one of a file"));
+        of.drafter = vec![drafter];
+        for tile in [512, 1024] {
+            of.check_lane(&both, tile, 1024).unwrap();
+        }
+        let short = drafter.subspan(0, drafter.bytes() - 128).unwrap();
+        for other in [vec![target], vec![drafter], vec![drafter, target], vec![target, short]] {
+            assert!(of.check_lane(&keeps(other), 1024, 1024).is_err());
+        }
+        assert!(of.check_lane(&both, 256, 1024).is_err() && of.check_lane(&both, 1024, 700).is_err());
+        // (rows are all there is: whatever a lane keeps in the place of a state is not looked at)
+        (of.state, of.drafter) = (vec![], vec![]);
+        of.check_lane(&both, 1024, 1024).unwrap();
     }
 
     /// A table of three positions that has read `prompt`.

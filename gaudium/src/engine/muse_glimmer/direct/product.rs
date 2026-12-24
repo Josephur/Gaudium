@@ -1,8 +1,8 @@
 //! Strict MME GEMM planner for Muse Glimmer 1.5 30B (BF16 weights in [N, K] checkpoint layout).
 //! Only accepts Muse Glimmer's verified dense and attention matrix shapes.
 use super::{
-    head_columns, Error, Result, HEAD_BLOCK, HEAD_BLOCKS, HEAD_DIM, HIDDEN, INTER, KV_CHUNK, N_KV_HEADS, PF_MLP_BLOCK, PF_SWA_M_ATTN, PREFILL_ROWS,
-    PV_CHUNK, Q_DIM, SWA_RING, VOCAB_PAD,
+    head_columns, joint::MAX_JOINT_ROWS, Error, Result, HEAD_BLOCK, HEAD_BLOCKS, HEAD_DIM, HIDDEN, INTER, KV_CHUNK, N_KV_HEADS, PF_MLP_BLOCK, PF_SWA_M_ATTN, PREFILL_ROWS,
+    PV_CHUNK, Q_DIM, ROWS, SWA_RING, VOCAB_PAD,
 };
 use g2cf_exec::{
     arena::{Span, CACHE_LINE},
@@ -146,11 +146,19 @@ impl Dense {
         }
     }
 
+    /// Whether a product may have these rows: up to `few`, those of the drafted steps of up to sixteen
+    /// lanes, or those of a prompt tile.
+    // TODO(rusty-bends-overhaul): a row of a dense product does not depend on how many rows share it, for
+    // every height accepted here (`direct_dense`: 1..=256 rows, and whole panels).
+    fn takes_rows(self, few: u32) -> bool {
+        (1..=few).contains(&self.m) || self.m <= MAX_JOINT_ROWS && self.m.is_multiple_of(ROWS) && self.m > 0 || self.m == PREFILL_ROWS
+    }
+
     fn validate_shape(self) -> Result<()> {
         match self.kind {
             Format::Bf16Nk => {
                 // TODO(rusty-bends-overhaul): BF16 dense projections cover 1..=64 lanes or PREFILL_ROWS.
-                if self.batches != 1 || (!(1..=64).contains(&self.m) && self.m != PREFILL_ROWS) {
+                if self.batches != 1 || !self.takes_rows(64) {
                     return Err(format!("unsupported Muse Glimmer Bf16Nk shape {self:?}").into());
                 }
                 let ok = matches!(
@@ -172,7 +180,7 @@ impl Dense {
                 // TODO(rusty-bends-overhaul): FP8 projections cover exactly the target's
                 // dense matrices (never the BF16 readout) at 1..=64 or PREFILL_ROWS rows, and blocks of
                 // PF_MLP_BLOCK columns of the MLP's.
-                if self.batches != 1 || (!(1..=64).contains(&self.m) && self.m != PREFILL_ROWS) {
+                if self.batches != 1 || !self.takes_rows(64) {
                     return Err(format!("unsupported Muse Glimmer Fp8Nk shape {self:?}").into());
                 }
                 let ok = matches!(
@@ -184,7 +192,7 @@ impl Dense {
                 }
             }
             Format::DraftNk => {
-                if self.batches != 1 || (!(1..=16).contains(&self.m) && self.m != PREFILL_ROWS) {
+                if self.batches != 1 || !self.takes_rows(16) {
                     return Err(format!("unsupported DFlash2 draft shape {self:?}").into());
                 }
                 let ok = matches!(
@@ -205,7 +213,7 @@ impl Dense {
             Format::DraftFp8Nk => {
                 // TODO(rusty-bends-overhaul): drafter FP8 projections cover only the 16-row draft
                 // pass (`o_proj`, MLP, and the drafter-only FP8 `lm_head`), never the target readout.
-                if self.batches != 1 || !(1..=16).contains(&self.m) {
+                if self.batches != 1 || !self.takes_rows(16) || self.m == PREFILL_ROWS {
                     return Err(format!("unsupported DFlash2 FP8 draft shape {self:?}").into());
                 }
                 let ok = matches!(
@@ -270,6 +278,8 @@ impl Dense {
                 .into());
             }
         }
+        // (rows of many lanes are more tiles than one lane's or a prompt tile's panel)
+        let max_tiles = if self.n == VOCAB_PAD && self.m > 16 && self.m != PREFILL_ROWS || self.m > 64 && self.m <= MAX_JOINT_ROWS { 256 } else { 64 };
         let mut out = Vec::with_capacity(self.batches as usize);
         for i in 0..self.batches {
             let part = |j: usize| buffers[j].subspan(u64::from(i) * bytes[j], bytes[j]);
@@ -293,11 +303,6 @@ impl Dense {
                             bf(c, self.n),
                         )?
                     };
-                    let max_tiles = if self.n == VOCAB_PAD && self.m > 16 && self.m != PREFILL_ROWS {
-                        256
-                    } else {
-                        64
-                    };
                     if g.tile_count() > max_tiles {
                         return Err(format!(
                             "Muse Glimmer GEMM {self:?} exceeded {max_tiles} tiles ({})",
@@ -311,9 +316,9 @@ impl Dense {
                     // The shared walk of the BF16 products, over FP8 operands. A row's result does
                     // not depend on M.
                     let g = crate::engine::direct_dense::fp8_nk(self.m, self.k, self.n, [a, b, c])?;
-                    if g.tile_count() > 64 {
+                    if g.tile_count() > max_tiles {
                         return Err(format!(
-                            "Muse Glimmer FP8 GEMM {self:?} exceeded 64 tiles ({})",
+                            "Muse Glimmer FP8 GEMM {self:?} exceeded {max_tiles} tiles ({})",
                             g.tile_count()
                         )
                         .into());
@@ -464,7 +469,36 @@ mod tests {
         assert!(Dense::fp8_nk(1, HIDDEN, VOCAB_PAD).bytes().is_err());
         assert!(Dense::fp8_nk(1, 5120, 17408).bytes().is_err());
         assert!(Dense::fp8_nk(0, HIDDEN, Q_DIM).bytes().is_err());
-        assert!(Dense::fp8_nk(65, HIDDEN, Q_DIM).bytes().is_err());
+        assert!([65, 272].iter().all(|&m| Dense::fp8_nk(m, HIDDEN, Q_DIM).bytes().is_err()));
+    }
+
+    /// The products of a drafted step of 2 to 16 lanes, and of the drafter's rows of a step of one row each.
+    #[test]
+    fn the_rows_of_several_lanes_build_valid_products() {
+        use super::super::{DG_KP, DG_KV_DIM, DG_Q_DIM};
+        let same = [(HIDDEN, INTER), (INTER, HIDDEN)];
+        let target = [(HIDDEN, Q_DIM), (HIDDEN, 512), (Q_DIM, HIDDEN)];
+        let drafter = [(HIDDEN, DG_Q_DIM), (HIDDEN, DG_KV_DIM), (DG_Q_DIM, HIDDEN), (HIDDEN, DG_KP), (HIDDEN, HEAD_BLOCK), (HIDDEN, HEAD_LAST)];
+        for m in (2..=16).map(|lanes| 16 * lanes) {
+            let mut all: Vec<Dense> = Vec::new();
+            for (k, n) in target.into_iter().chain(same) {
+                all.extend([Dense::bf16_nk(m, k, n), Dense::fp8_nk(m, k, n)]);
+            }
+            all.extend((0..HEAD_BLOCKS).map(|j| Dense::bf16_nk(m, HIDDEN, head_columns(j))));
+            all.extend(drafter.into_iter().chain(same).map(|(k, n)| Dense::draft_nk(m, k, n)));
+            all.extend([(DG_Q_DIM, HIDDEN), (HIDDEN, HEAD_BLOCK), (HIDDEN, HEAD_LAST)].into_iter().chain(same).map(|(k, n)| Dense::draft_fp8_nk(m, k, n)));
+            for d in all {
+                let ops = d.products(reserve(d)).unwrap_or_else(|e| panic!("{d:?}: {e}"));
+                assert!(ops.iter().all(|o| matches!(o, Operation::Gemm(g) if g.dimensions()[0] == m)), "{d:?}");
+            }
+        }
+        for m in (1..=16).chain((2..=16).map(|lanes| 16 * lanes)) {
+            let mut ar = Arena::hbm(0x1001_6000_8000_0000, 8 << 30).unwrap();
+            let mut take = |bytes: u32| ar.persistent(u64::from(bytes) * 2, CACHE_LINE).unwrap();
+            let (a, b) = (take(5 * m * HIDDEN), take(5 * HIDDEN * HIDDEN));
+            let partials = [(); 5].map(|()| take(m * HIDDEN));
+            assert_eq!(fc_products_rows(m, a, b, partials).unwrap_or_else(|e| panic!("{m} rows: {e}")).len(), 5);
+        }
     }
 
     /// The blocks of a readout are the tiles that one product of the whole vocabulary has at 16 rows or fewer.

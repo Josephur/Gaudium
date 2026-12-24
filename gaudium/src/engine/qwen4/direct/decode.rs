@@ -130,14 +130,15 @@ impl Request {
 
 /// The vision tower and where this load places its encoder. Decided the same way where the HBM is
 /// planned and where the card is opened. `None`: images are not taken.
-pub(super) fn vision_site(cfg: &EngineConfig) -> Reply<Option<(VisionSpec, Site)>> {
+pub(super) fn vision_site(cfg: &EngineConfig, spec: &ModelSpec) -> Reply<Option<(VisionSpec, Site)>> {
     if cfg.vision_max_patches == 0 {
         return Ok(None);
     }
     let mut vs = VisionSpec::from_model_dir(&cfg.model_dir)?;
     vs.gelu_bf16 = cfg.vision_gelu_bf16;
     vs.without_deepstack("Direct Qwen4")?;
-    if vs.out_hidden != HIDDEN as u64 || vs.merge != 2 || vs.patch == 0 {
+    let turned = vs.mrope_section.iter().sum::<u64>();
+    if vs.out_hidden != HIDDEN as u64 || vs.merge != 2 || vs.patch == 0 || spec.rotary_dim != 64 || turned != spec.rotary_dim / 2 {
         return Err("incompatible Qwen4 Direct vision geometry".into());
     }
     let site = match cfg.vision_device {
@@ -146,6 +147,25 @@ pub(super) fn vision_site(cfg: &EngineConfig) -> Reply<Option<(VisionSpec, Site)
         VisDevice::VisHost => Site::Host(cfg.vision_host_budget_bytes),
     };
     Ok(Some((vs, site)))
+}
+
+/// Validates `--steer` for single-lane Qwen4 Direct before opening the card.
+pub(super) fn validate_steer(
+    cfg: &EngineConfig,
+    spec: &ModelSpec,
+    calibrating: bool,
+) -> Reply<Option<crate::engine::direct_steer::SteerPlan>> {
+    let rw = super::super::graphs::hc_stream_width(spec);
+    crate::engine::direct_steer::SteerPlan::validate(
+        cfg.steer_file.as_ref(),
+        rw,
+        rw,
+        spec.n_layers as usize,
+        1,
+        1,
+        &cfg.kernels_dir,
+        calibrating,
+    )
 }
 
 struct Load {
@@ -173,6 +193,8 @@ struct Load {
     fp8: super::weights::packed::Fp8Source,
     ple_tier: crate::engine::qwen4_ple_tier::PleTier,
     ple_prefix_reserve: Option<u64>,
+    /// Optional single-lane activation steering plan (`None` when `--steer` is off).
+    steer: Option<crate::engine::direct_steer::SteerPlan>,
     /// An FP8 calibration load reads its prompts and generates nothing.
     calib: Option<Calibration>,
 }
@@ -256,6 +278,7 @@ struct Engine {
     max_ctx: u64,
     stats: cache::Stats,
     spec: ModelSpec,
+    steer: Option<Arc<crate::steer::Steering>>,
     ledger: Ledger,
     profile: ProfileHandle,
     requests: Option<SyncSender<Request>>,
@@ -372,16 +395,21 @@ pub(super) fn load_with_transport(
     let tapped = taps.is_some();
     let draft = speculative::validate(cfg, diagnostic)?;
     if draft.is_none() {
+        if cfg.steer_file.is_some() {
+            return Err(format!(
+                "{}: Direct Qwen4 at one row a step does not support steering; use the block verifier",
+                crate::nic::options::STEER_FLAG
+            ));
+        }
         crate::engine::option_support::check_direct(cfg, "Direct Qwen4 at one row a step")?;
     }
+    let steer = validate_steer(cfg, &spec, calib.is_some())?;
+    let steer_arc = steer.as_ref().map(|p| p.steering.clone());
     let info = draft.as_ref().and_then(speculative::Config::info);
     let verify = draft.as_ref().map(speculative::Config::max_k);
-    let site = vision_site(cfg)?;
-    if site.is_some() {
-        let mrope = site.as_ref().map_or(0, |(vs, _)| vs.mrope_section.iter().sum::<u64>());
-        if draft.is_none() || spec.rotary_dim != 64 || mrope != spec.rotary_dim / 2 {
-            return Err("Qwen4 Direct vision needs the block verifier and its rotary geometry".into());
-        }
+    let site = vision_site(cfg, &spec)?;
+    if site.is_some() && draft.is_none() {
+        return Err("Qwen4 Direct vision needs the block verifier".into());
     }
     let vision = site.as_ref().map(|(vs, _)| vs.clone());
     let ple_prefix_reserve = super::super::ple_storage::direct_prefix_reserve(cfg);
@@ -413,6 +441,7 @@ pub(super) fn load_with_transport(
         fp8,
         ple_tier: cfg.ple_tier.unwrap_or_default(),
         ple_prefix_reserve,
+        steer,
         calib: calib.clone(),
     };
     let config = spec.clone();
@@ -445,6 +474,7 @@ pub(super) fn load_with_transport(
         max_ctx: cfg.max_ctx,
         stats,
         spec,
+        steer: steer_arc,
         ledger,
         profile,
         requests: Some(commands),
@@ -457,6 +487,9 @@ pub(super) fn load_with_transport(
 impl GenEngine for Engine {
     fn spec(&self) -> &ModelSpec {
         &self.spec
+    }
+    fn steer_patch(&self) -> Option<Arc<crate::steer::Steering>> {
+        self.steer.clone()
     }
     fn spec_info(&self) -> Option<crate::engine::qwen3::spec::readout::SpecInfo> {
         self.draft.clone()
@@ -1230,6 +1263,7 @@ fn direct_launches_wait_for_token_delivery_and_observe_cancellation() {
         max_ctx: KV_CHUNK,
         stats: cache::Stats::default(),
         spec: crate::engine::qwen4::tests::spec_35b(),
+        steer: None,
         ledger: [0; 5],
         profile,
         requests: Some(commands),
@@ -1289,6 +1323,7 @@ fn a_host_rejection_keeps_the_owner_but_a_device_failure_retires_it() {
         max_ctx: KV_CHUNK,
         stats: cache::Stats::default(),
         spec: crate::engine::qwen4::tests::spec_35b(),
+        steer: None,
         ledger: [0; 5],
         profile: crate::live_report::LiveReporter::disabled().profile_handle(),
         requests: Some(commands),
@@ -1341,6 +1376,7 @@ fn only_a_refused_step_on_a_whole_session_lets_the_model_load_again() {
             max_ctx: KV_CHUNK,
             stats: cache::Stats::default(),
             spec: crate::engine::qwen4::tests::spec_35b(),
+            steer: None,
             ledger: [0; 5],
             profile: crate::live_report::LiveReporter::disabled().profile_handle(),
             requests: Some(commands),
@@ -1455,6 +1491,18 @@ fn token_layout_moves_fourteen_gathers_into_the_reported_step_buffers() {
     .is_err());
     assert_eq!(new[..3], old[..3]);
     assert_eq!(new[3], old[3] + 14 * 2_228_224);
+}
+
+/// Gives the model described in `dir` the vision tower of its family.
+#[cfg(test)]
+pub(crate) fn add_tower(dir: &Path) {
+    let tower = r#"{ "vision_config": {
+        "deepstack_visual_indexes": [], "depth": 27, "hidden_act": "gelu_pytorch_tanh", "hidden_size": 1152, "in_channels": 3,
+        "intermediate_size": 4304, "num_heads": 16, "num_position_embeddings": 2304, "out_hidden_size": 2048, "patch_size": 16,
+        "spatial_merge_size": 2, "temporal_patch_size": 2
+    },"#;
+    let config = std::fs::read_to_string(dir.join("config.json")).unwrap();
+    std::fs::write(dir.join("config.json"), config.replacen('{', tower, 1)).unwrap();
 }
 
 /// A load of FP8 weights over a folder that holds the model's description and its activation

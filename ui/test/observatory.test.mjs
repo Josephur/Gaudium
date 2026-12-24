@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
-  bf16, followed, frame, kept, layerCounts, livePlayback, LIVE_PAGE_MS, MAX_FRAMES, ordered, parseTrace, SCHEMA, split,
-  routed, sampledRows, timing, windowFor,
+  bf16, cellBytes, cellCoverage, CELL_ENCODING, cellValue, expertCount, followed, frame, kept,
+  layerCounts, livePlayback, LIVE_PAGE_MS, MAX_FRAMES, ordered, parseTrace, routeSlots, SCHEMA,
+  split, routed, sampledRows, timing, topCells, windowFor,
 } from '../js/observatory/trace.js';
 import { banks, board, buses, camera, hit, stack } from '../js/observatory/geometry.js';
 import { chipActivity } from '../js/observatory/chip.js';
@@ -264,4 +265,89 @@ test('live playback follows recorded readouts, skips gaps and catches up within 
   assert.equal(switched(0), 0);
   assert.equal(switched(Infinity), 3);
   assert.equal(livePlayback(steps.slice(-1),steps[4])(0), 0);
+});
+
+test('dense frames carry additive 256-cell activation grids and decode monotonically', () => {
+  const f = dense.frames[0];
+  const raw = new Uint8Array(f.layers * 256);
+  raw[0] = 0;
+  raw[1] = 120; // 1.0
+  raw[2] = 128; // 2.0
+  raw[3] = 255; // nonfinite
+  raw[5 * 256 + 42] = 160;
+  const b64 = Buffer.from(raw).toString('base64');
+  const withCells = frame({
+    ...f,
+    kind: 'dense',
+    cells: { count: 256, hidden: 5120, row: 0, encoding: CELL_ENCODING, data: b64 },
+  });
+  assert.equal(withCells.cells.count, 256);
+  assert.equal(withCells.cells.hidden, 5120);
+  const decoded = cellBytes(withCells);
+  assert.deepEqual(decoded, raw);
+  assert.equal(cellValue(0), 0);
+  assert.equal(cellValue(120), 1);
+  assert.equal(cellValue(128), 2);
+  assert.equal(cellValue(255), null);
+  const top0 = topCells(decoded, 0, 256, 4);
+  assert.deepEqual(top0.map(x => x.id), [3, 2, 1]);
+  assert.deepEqual(cellCoverage([withCells, f]), { withCells: 1, decode: 2 });
+  // Reject malformed cells payloads
+  for (const edit of [
+    { encoding: 'unknown' },
+    { count: 0 },
+    { count: 257 },
+    { hidden: 100 },
+    { row: f.committed },
+    { data: 'AAAA' },
+    { data: '!!!bad!!!' },
+  ]) {
+    assert.throws(() => frame({ ...withCells, cells: { ...withCells.cells, ...edit } }), JSON.stringify(edit));
+  }
+  // Routed frames must never carry dense cells
+  assert.throws(() => frame({ ...moe.frames[0], kind: 'routed', cells: withCells.cells }));
+});
+
+test('routed frames support dynamic expert counts, dynamic top-k and optional bf16_peaks', () => {
+  const base = moe.frames[0];
+  const custom = frame({
+    ...base,
+    kind: 'routed',
+    layers: 4,
+    experts: 128,
+    rows: 8,
+    committed: 3,
+    sampled_rows: 1,
+    channels: 16,
+    routes: [
+      [0, 12, 64, 127],
+      [1, 2, 3, 4],
+      [10, 20, 30, 40],
+      [5, 15, 25, 120],
+    ],
+    bf16_peaks: [[0x3f80], [0x4000], [0x4080], [0x7fc0]],
+  });
+  assert.equal(expertCount(custom), 128);
+  assert.equal(routeSlots(custom), 4);
+  assert.equal(sampledRows(custom), 1);
+  const lc = layerCounts([custom], 0);
+  assert.equal(lc.counts.length, 128);
+  assert.equal(lc.distinct, 4);
+  assert.equal(lc.counts[127], 1);
+  // Expert ID out of declared expert range is rejected
+  const oob = structuredClone(custom);
+  oob.routes[0][3] = 128;
+  assert.throws(() => frame(oob));
+  // Mismatched top-k across layers is rejected
+  const uneven = structuredClone(custom);
+  uneven.routes[1].push(5);
+  assert.throws(() => frame(uneven));
+  // Unwatched ("idle") decode frames parse cleanly without routes/peaks/cells
+  const idle = structuredClone(custom);
+  delete idle.routes;
+  delete idle.bf16_peaks;
+  delete idle.channels;
+  delete idle.sampled_rows;
+  idle.sample = 'idle';
+  assert.equal(frame(idle).sample, 'idle');
 });

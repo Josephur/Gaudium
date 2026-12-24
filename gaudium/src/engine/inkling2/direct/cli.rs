@@ -76,8 +76,12 @@ fn run(args: &[String]) -> Result<(), String> {
         draft: drafting,
         lanes: 1,
         keep: Default::default(),
+        probes: None,
+        nic: false,
+        images: None,
         verbose,
         parent: None,
+        steer: None,
     };
     let tokenizer = crate::tokenizer::Tokenizer::from_model_dir(&o.model_dir).ok();
     // Everything is checked before the card: the requests, the model, the plan.

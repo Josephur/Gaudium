@@ -123,31 +123,29 @@ pub(crate) fn zero_spans(
 /// Zero `spans` like [`zero_spans`], from the zeros `zero_tile` already holds.
 // TODO(rusty-bends-overhaul): the copies of a span cover it once, without gaps, and no other byte.
 pub(crate) fn zero_from(session: &mut DagSession, zero_tile: Span, spans: impl IntoIterator<Item = Span>) -> Result<()> {
-    let mut pending: Vec<Node> = Vec::with_capacity(64);
-    let flush = |session: &mut DagSession, nodes: &mut Vec<Node>| -> Result<()> {
-        if nodes.is_empty() {
-            return Ok(());
-        }
+    for nodes in zero_copies(zero_tile, spans)? {
         check_stop()?;
-        let batch = std::mem::take(nodes);
-        let dag = session.prepare(|_| Ok(batch))?;
+        let dag = session.prepare(|_| Ok(nodes))?;
         session.run_sequence(&[&dag])?;
         session.release(dag)?;
-        Ok(())
-    };
+    }
+    Ok(())
+}
+
+/// The copies of `zero_tile` over `spans`, those of a program together.
+pub(crate) fn zero_copies(zero_tile: Span, spans: impl IntoIterator<Item = Span>) -> Result<Vec<Vec<Node>>> {
+    let mut out: Vec<Vec<Node>> = vec![];
     for span in spans {
         for dst in pieces(span, zero_tile.bytes())? {
             let len = dst.bytes();
-            let src = zero_tile.subspan(0, len)?;
-            let tx = EdmaTransfer::linear(src, dst, u32::try_from(len)?, Element::Bf16)?;
-            pending.push(Node { op: Operation::Edma(tx), after: vec![] });
-            if pending.len() >= 64 {
-                flush(session, &mut pending)?;
+            let tx = EdmaTransfer::linear(zero_tile.subspan(0, len)?, dst, u32::try_from(len)?, Element::Bf16)?;
+            if out.last().is_none_or(|p| p.len() >= 64) {
+                out.push(Vec::with_capacity(64));
             }
+            out.last_mut().ok_or("no program")?.push(Node { op: Operation::Edma(tx), after: vec![] });
         }
     }
-    flush(session, &mut pending)?;
-    Ok(())
+    Ok(out)
 }
 
 /// `span` in pieces of at most `tile` bytes, in order.

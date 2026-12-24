@@ -232,7 +232,7 @@ fn act_table(cfg: &EngineConfig, h: &mut Sha256) -> Result<(), String> {
     use crate::engine::fp8_graph::WeightPrecision;
     let table = crate::engine::fp8_pack::act_path_of(cfg);
     match (cfg.precision, std::fs::read(&table)) {
-        (WeightPrecision::Bf16, _) => {}
+        (WeightPrecision::Bf16 | WeightPrecision::Lbf16, _) => {}
         (_, Ok(bytes)) => h.update(&bytes),
         (WeightPrecision::Auto | WeightPrecision::HybridMoeFp8, Err(_)) => {}
         (_, Err(e)) => return Err(format!("read {}: {e}", table.display())),

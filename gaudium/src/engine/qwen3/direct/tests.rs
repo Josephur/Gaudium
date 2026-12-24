@@ -97,9 +97,11 @@ fn resident_prefix_is_an_optional_terminal_allocation() -> Result<()> {
             encoder: None,
             park: 0,
             lanes: None,
+            wide: 0,
             drafter: 0,
             counted: None,
             steer: false,
+            observatory: 0,
         }
         .choices()
         .unwrap()
@@ -130,8 +132,8 @@ fn resident_prefix_is_an_optional_terminal_allocation() -> Result<()> {
     Ok(())
 }
 
-// FP8 K/V halves the target's caches, keeps no second copy of the values and one scale table per
-// attention layer, and is a format of the long layouts.
+// FP8 weights keep the values in FP8, and FP8 K/V the keys too, with one scale table per attention
+// layer. FP8 K/V is a format of the long layouts.
 #[test]
 fn fp8_kv_halves_the_caches_of_a_long_layout() -> Result<()> {
     for fp8 in [false, true] {
@@ -140,11 +142,11 @@ fn fp8_kv_halves_the_caches_of_a_long_layout() -> Result<()> {
         let gs = graphs_at(&s, &d, program_context(131_072));
         let of = |kv8| layout::Layout::plan_ctx(&gs, true, 131_072, kv8);
         let (bf, k8) = (of(false)?, of(true)?);
-        assert_eq!((bf.pinned_kv, k8.pinned_kv), (131_072 * 2048 * 32, 131_072 * 1024 * 32));
-        assert_eq!(step::pages::values8_bytes(&k8), 0);
+        let key_and_value = if fp8 { 2048 + 1024 } else { 2048 + 2048 };
+        assert_eq!((bf.pinned_kv, k8.pinned_kv), (131_072 * key_and_value * 16, 131_072 * 2048 * 16));
         let tables = |l: &layout::Layout| l.constants.keys().filter(|n| n.ends_with("_kv8")).count();
         assert_eq!((tables(&bf), tables(&k8)), (0, 16));
-        assert!(k8.bytes < bf.bytes - bf.pinned_kv / 2 + (1 << 20));
+        assert!(k8.bytes < bf.bytes - (bf.pinned_kv - k8.pinned_kv) + (1 << 20));
     }
     let (s, d) = model(true);
     let e = layout::Layout::plan_ctx(&graphs(&s, &d), true, KV_CHUNK, true).err().unwrap().to_string();
@@ -166,9 +168,11 @@ fn slab_owns_all_views_in_both_precisions() {
             encoder: None,
             park: 0,
             lanes: None,
+            wide: 0,
             drafter: 0,
             counted: None,
             steer: false,
+            observatory: 0,
         }
         .choices()
         .unwrap()
@@ -196,19 +200,15 @@ fn slab_owns_all_views_in_both_precisions() {
         let (base, ledger) = runtime::memory(&l, 0, command_plan).unwrap();
         let (nic, more) = runtime::memory(&l, 1_918_976, command_plan).unwrap();
         assert_eq!(&ledger[..4], &more[..4]);
-        assert_eq!(base.hbm_bytes, l.bytes + step::chunk::storage(l.prompt_rows));
+        assert_eq!(base.hbm_bytes, l.bytes);
         assert_eq!(
             nic.hbm_bytes,
-            (l.bytes + step::chunk::storage(l.prompt_rows) + 1_918_976).next_multiple_of(4096)
+            (l.bytes + 1_918_976).next_multiple_of(4096)
         );
         assert_eq!(more[4] - ledger[4], nic.hbm_bytes - base.hbm_bytes);
         for (extra, expected) in [(0, ledger), (1_918_976, more)] {
             let parts = engine::report(&l, extra, expected, command_plan).unwrap();
             assert!(parts.unclassified().is_empty());
-            assert_eq!(
-                parts.part_bytes("FP32 prompt recurrence"),
-                step::chunk::storage(l.prompt_rows)
-            );
             assert_eq!(parts.totals(), expected);
             assert_eq!(parts.part_bytes("NIC readouts"), extra);
             assert!(parts.part_bytes("drafter weights") > 0);
@@ -344,22 +344,8 @@ fn authenticated_lowering_for_both_precisions_and_image_handoffs() -> Result<()>
                 for attention in [Full, Early, K2] {
                     let mut v = l.bind(slab, 256, false)?;
                     v.attention = attention;
-                    let stages = step::stagger::sections(&g, v, &mut lib, dir.as_ref())?;
+                    let stages = step::stagger::paired(&g, v, &mut lib, dir.as_ref())?;
                     assert_eq!(stages.len(), step::stagger::stages(&l));
-                    let work =
-                        Arena::hbm(slab.address() + l.bytes, step::chunk::storage(l.prompt_rows))?.backing();
-                    assert!(
-                        step::stagger::paired(&g, v, Some(work), &mut lib, dir.as_ref()).is_err()
-                    );
-                    v.native = Some(work);
-                    for rhs in [None, Some(work)] {
-                        let native = step::stagger::paired(&g, v, rhs, &mut lib, dir.as_ref())?;
-                        assert_eq!(native.len(), stages.len());
-                        assert!(native
-                            .iter()
-                            .zip(&stages)
-                            .all(|(a, b)| a.has_attention() == b.has_attention()));
-                    }
                     assert_eq!(
                         stages.iter().filter(|s| s.has_attention()).count(),
                         2 * l.geom.attention.len()
@@ -368,33 +354,13 @@ fn authenticated_lowering_for_both_precisions_and_image_handoffs() -> Result<()>
             }
             for odd in [false, true] {
                 let views = l.bind(slab, t, odd)?;
-                if t >= 64 {
-                    let mut fast = views;
-                    fast.native =
-                        Some(Arena::hbm(slab.address() + l.bytes, step::chunk::storage(l.prompt_rows))?.backing());
+                // (a narrower step is one launch of a layer: `step::order` counts it)
+                if t >= 128 {
+                    // the calls of one recurrence, and its products
+                    let calls = [4 * t as usize / 64 + 4, 2 * t as usize / 64 + 2];
                     for attention in [Full, Early] {
-                        fast.attention = attention;
-                        for vis in [false, true] {
-                            let parts = step::lower(&g, fast, &mut lib, dir.as_ref(), vis)?;
-                            let slow = step::lower(
-                                &g,
-                                super::layout::Views { attention, ..views },
-                                &mut lib,
-                                dir.as_ref(),
-                                vis,
-                            )?;
-                            let size = |l: &[step::Section]| {
-                                (
-                                    l.iter().map(|p| p.len()).sum::<usize>(),
-                                    l.iter().map(|p| p.tiles()).sum::<u32>(),
-                                )
-                            };
-                            assert_eq!(
-                                size(&parts).0,
-                                size(&slow).0 + 48 * (19 + 4 * t as usize / 64)
-                            );
-                            assert_eq!(size(&parts).1, size(&slow).1 + 48 * (12 + 2 * t / 64));
-                        }
+                        let parts = step::lower(&g, super::layout::Views { attention, ..views }, &mut lib, dir.as_ref(), false)?;
+                        assert_eq!(parts.iter().map(|p| p.recurrences()).fold([0; 2], |a, b| [a[0] + b[0], a[1] + b[1]]), calls.map(|n| 48 * n), "T{t}");
                     }
                 }
                 let text = step::lower(&g, views, &mut lib, dir.as_ref(), false)?;
@@ -589,7 +555,9 @@ fn overlapping_tiles_are_disjoint_and_use_successive_state() -> Result<()> {
                 let y = late.tensor(v)?;
                 if x == y && write {
                     assert!(
-                        l.pooled(v.name).is_some() || layout::kv(v.name),
+                        // (only a tile that ends in padding leaves the rows of its last chunk, and
+                        // the first of two never does)
+                        l.pooled(v.name).is_some() || layout::kv(v.name) || v.name.ends_with("_gk") || v.name.ends_with("_gd"),
                         "reused {}",
                         v.name
                     );
@@ -599,9 +567,9 @@ fn overlapping_tiles_are_disjoint_and_use_successive_state() -> Result<()> {
                     assert_eq!(x, y);
                     assert!(!write);
                 }
-                if write && v.name.ends_with("_S_out") {
-                    assert_eq!(x, late.part(&v.name.replace("_S_out", "_S_in"), v.bytes)?);
-                    assert_eq!(y, early.part(&v.name.replace("_S_out", "_S_in"), v.bytes)?);
+                if write && v.name.ends_with("_gs_out") {
+                    assert_eq!(x, late.part(&v.name.replace("_gs_out", "_gs_in"), v.bytes)?);
+                    assert_eq!(y, early.part(&v.name.replace("_gs_out", "_gs_in"), v.bytes)?);
                     external.insert(layer);
                 }
                 if write && v.name.ends_with("_cs_out") {
@@ -701,7 +669,7 @@ fn only_overlapping_full_width_text_prompts_pair() {
 }
 
 // Every multiple of 4,096 positions up to 262,144 is served: above one page on the long programs,
-// with K/V caches, workspace and FP8 values of the whole 16,384-row groups that cover the context,
+// with K/V caches and workspace of the whole 16,384-row groups that cover the context,
 // and no position at or past the context asked.
 #[test]
 fn any_page_multiple_runs_the_programs_of_its_size_limited_to_itself() -> Result<()> {
@@ -768,7 +736,7 @@ fn a_context_past_the_native_positions_is_planned_for_itself() -> Result<()> {
             let l = layout::Layout::plan_ctx(&gs, true, ctx, false)?;
             assert_eq!((l.context(), l.program(), l.long()), (ctx, ctx, true));
             let rows = ctx.next_multiple_of(4 * KV_CHUNK);
-            assert_eq!((l.kv_rows(), l.pinned_kv), (rows, 32 * rows * 2048), "{ctx}");
+            assert_eq!((l.kv_rows(), l.pinned_kv), (rows, 16 * rows * if fp8 { 3072 } else { 4096 }), "{ctx}");
             // both RoPE tables hold a row for every position the programs reach
             for t in ["rope_c", "rope_s"] {
                 assert_eq!(l.fields[t].bytes, ctx * 128 * 4, "{ctx} {t}");
@@ -796,17 +764,17 @@ fn full_context_preserves_draft_window_and_prefix() -> Result<()> {
         assert_eq!(d.ring, RING);
         let gs = graphs(&s, &d);
         let l = layout::Layout::plan(&gs, true)?;
-        assert_eq!(l.pinned_kv, 16 << 30);
+        assert_eq!(l.pinned_kv, if fp8 { 12 << 30 } else { 16 << 30 });
         assert!(l.fields[reuse::BACKUP].bytes < 2 << 30);
-        // three kept positions and the exact end at 1,428.5 MiB: the layout of a 262,144-position
-        // load, 77.08 GiB (BF16, 1.6 of them for its 512-row tile) and 55.10 GiB (FP8)
-        assert_eq!(l.fields[reuse::BACKUP].bytes, 1_497_901_056);
-        assert_eq!(l.bytes, if fp8 { 59_158_978_560 } else { 82_761_854_976 });
+        // three kept positions and the exact end at 1,584.5 MiB: the layout of a 262,144-position
+        // load, 77.77 GiB (BF16, 1.6 of them for its 512-row tile) and 51.21 GiB (FP8)
+        assert_eq!(l.fields[reuse::BACKUP].bytes, 1_661_478_912);
+        assert_eq!(l.bytes, if fp8 { 54_989_062_144 } else { 83_507_662_848 });
         if !fp8 {
             let narrow: Vec<_> = graphs(&s, &d).into_iter().filter(|(t, _)| *t != 512).collect();
-            assert_eq!(layout::Layout::plan(&narrow, true)?.bytes, 81_044_156_416);
+            assert_eq!(layout::Layout::plan(&narrow, true)?.bytes, 81_461_149_696);
         }
-        assert_eq!(l.fields["L63_vcache"].bytes, 512 << 20);
+        assert_eq!((l.fields["L63_kcache"].bytes, l.fields["L63_vcache"].bytes), (512 << 20, if fp8 { 256 << 20 } else { 512 << 20 }));
         assert_eq!(l.fields["rope_c"].bytes, LONG * 128 * 4);
         assert_eq!(l.fields["D4_kcache"].bytes, RING * 2048);
         assert!(l.bytes < 91 << 30);
@@ -847,51 +815,40 @@ fn every_staged_kernel_has_a_billed_window() -> Result<()> {
         gs.retain(|(t, _)| wide || *t != 512);
         let l = layout::Layout::plan_ctx(&gs, true, ctx, kv8)?;
         assert_eq!(l.long(), long);
-        let choice = *commands::Profile { fp8, kv8, tall: l.tall(), prefix: true, images, encoder: None, park: 0, lanes: None, drafter, counted: None, steer: false }.for_context(l.paged_groups())?.last().unwrap();
+        let choice = *commands::Profile { fp8, kv8, tall: l.tall(), prefix: true, images, encoder: None, park: 0, lanes: None, wide: 0, drafter, counted: None, steer: false, observatory: 0 }.for_context(l.paged_groups())?.last().unwrap();
         let coverage = choice.coverage;
         let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
-        let scratch = Arena::hbm(slab.address() + l.bytes, step::chunk::storage(l.prompt_rows))?.backing();
         let mut sram = Arena::sram(g2cf_exec::arena::SRAM_BYTES)?;
         let local = long
             .then(|| layout::Local::new(sram.persistent(layout::Local::bytes(fp8, l.half_attention()), 128)?, fp8, l.half_attention(), &l.geom))
             .transpose()?;
         let tall = l.tall();
-        let prob = (tall && l.half_attention() && step::pages::sram_prob())
-            .then(|| sram.persistent(step::pages::prob_sram(l.geom.heads()), 128))
+        let scores = (tall && l.half_attention())
+            .then(|| sram.persistent(step::pages::score_sram(l.geom.heads()), 128))
             .transpose()?;
-        let n = step::pages::values8_bytes(&l);
-        let values8 = (n > 0)
-            .then(|| Arena::hbm((scratch.address() + scratch.bytes()).next_multiple_of(1 << 21), n))
-            .transpose()?
-            .map(|a| a.backing());
         let mut lib = step::Library::new();
         for (w, g) in &gs {
             let w = *w;
             if w == 256 && !kv8 {
-                for (first, second) in [(fp8, false), (true, true)] {
-                    let mut v = l.bind(slab, w, false)?;
-                    v.native = first.then_some(scratch);
-                    let second = second.then_some(scratch);
-                    step::stagger::paired(g, v, second, &mut lib, dir)?;
-                    v.attention = Attention::Early;
-                    step::stagger::paired(g, v, second, &mut lib, dir)?;
-                    if coverage.has(if second.is_some() { Group::Paired2K } else { Group::Tail2K }) {
-                        v.attention = Attention::K2;
-                        lib.alternative(|lib| step::stagger::paired(g, v, second, lib, dir))?;
-                    }
+                let mut v = l.bind(slab, w, false)?;
+                step::stagger::paired(g, v, &mut lib, dir)?;
+                v.attention = Attention::Early;
+                step::stagger::paired(g, v, &mut lib, dir)?;
+                if coverage.has(Group::Paired2K) {
+                    v.attention = Attention::K2;
+                    lib.alternative(|lib| step::stagger::paired(g, v, lib, dir))?;
                 }
             }
             if w == 512 && l.paired() {
                 let mut a = l.bind(slab, w, false)?;
                 a.pair = true;
                 a.local = local.map(|l| l.rows(w)).transpose()?;
-                a.native = Some(scratch);
                 let b = layout::Views { odd: true, local: None, ..a };
                 for v in [a, b] {
                     lib.alternative(|lib| step::lower(g, v, lib, dir, images))?;
                 }
                 for v in [a, b].into_iter().filter(|_| l.half_attention()) {
-                    step::pages::glue(&l, v, &mut lib, dir, prob, values8)?;
+                    step::pages::glue(&l, v, &mut lib, dir, scores)?;
                 }
             }
             if matches!(w, 1 | 8 | 16) {
@@ -907,7 +864,6 @@ fn every_staged_kernel_has_a_billed_window() -> Result<()> {
                     v.attention = view;
                     if matches!(w, 256 | 512) && view == Attention::Full {
                         v.local = local.map(|l| l.rows(w)).transpose()?;
-                        v.native = long.then_some(scratch);
                     }
                     if original {
                         step::lower(g, v, &mut lib, dir, images)?;
@@ -918,15 +874,16 @@ fn every_staged_kernel_has_a_billed_window() -> Result<()> {
                         v.shortlist = true;
                         step::lower(g, v, &mut lib, dir, images)?;
                     }
-                    if matches!(w, 128 | 256) && view == Attention::Early && !odd {
-                        v.native = Some(scratch);
-                        step::lower(g, v, &mut lib, dir, images)?;
-                    }
                 }
             }
         }
         if long {
-            step::pages::Plan::new(&l, slab, &mut lib, dir, prob, values8, choice.forms)?;
+            step::pages::Plan::new(&l, slab, &mut lib, dir, scores, choice.forms)?;
+        }
+        if step::whole::applies(&l) {
+            let steps: Vec<_> = gs.iter().filter(|(t, _)| *t <= 16).map(|(t, g)| (*t, g)).collect();
+            let area = Arena::sram(g2cf_exec::arena::SRAM_BYTES)?.backing().subspan(14 << 20, step::pages::score_sram(l.geom.heads()))?;
+            step::whole::Steps::plan(&steps, &l, slab, Some(area), &mut lib, dir, Default::default(), [])?;
         }
         let windows = lib.window_kernels()?;
         let billed = choice.plan.footprint().kernel_windows;
@@ -958,26 +915,21 @@ fn paged_attention_of_any_context_lowers() -> Result<()> {
             let l = layout::Layout::plan_ctx(&graphs_at(&s, &d, program_context(ctx)), true, ctx, kv8)?;
             let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
             let mut lib = step::Library::new();
-            let sram = Arena::sram(48 << 20)?.backing().subspan(14 << 20, step::pages::prob_sram(l.geom.heads()))?;
-            let n = step::pages::values8_bytes(&l);
-            let values8 = (n > 0 && fp8)
-                .then(|| Arena::hbm(slab.address() + l.bytes.next_multiple_of(1 << 21), n))
-                .transpose()?
-                .map(|a| a.backing());
-            let (prob, values8) = if l.half_attention() { (Some(sram), values8) } else { (None, None) };
+            let sram = Arena::sram(48 << 20)?.backing().subspan(14 << 20, step::pages::score_sram(l.geom.heads()))?;
+            let sram = l.half_attention().then_some(sram);
             // every form, and the fewest this layout may have
             let all = commands::Forms::all(l.paged_groups());
-            let few = commands::Profile { fp8, kv8, tall: l.tall(), prefix: false, images: false, encoder: None, park: 0, lanes: None, drafter: 0, counted: None, steer: false }
+            let few = commands::Profile { fp8, kv8, tall: l.tall(), prefix: false, images: false, encoder: None, park: 0, lanes: None, wide: 0, drafter: 0, counted: None, steer: false, observatory: 0 }
                 .for_context(l.paged_groups())?[0]
                 .forms;
             for forms in [all, few] {
-                step::pages::Plan::new(&l, slab, &mut lib, dir, prob, values8, forms)?;
+                step::pages::Plan::new(&l, slab, &mut lib, dir, sram, forms)?;
             }
             if l.half_attention() && l.paired() {
                 let mut a = l.bind(slab, 512, false)?;
                 a.pair = true;
                 for v in [a, layout::Views { odd: true, local: None, ..a }] {
-                    step::pages::glue(&l, v, &mut lib, dir, prob, values8)?;
+                    step::pages::glue(&l, v, &mut lib, dir, sram)?;
                 }
             }
         }
@@ -1015,53 +967,24 @@ fn full_context_lowering(seed: bool) -> Result<()> {
         l.split_k0 = true;
         let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
         let mut lib = step::Library::new();
-        let _plan = step::pages::Plan::new(&l, slab, &mut lib, dir.as_ref(), None, None, commands::Forms::all(l.paged_groups()))?;
-        // Probability slots in SRAM after the prompt activations.
+        // Score slots in SRAM after the prompt activations.
         let sram = Arena::sram(48 << 20)?
             .backing()
-            .subspan(14 << 20, step::pages::prob_sram(l.geom.heads()))?;
-        // And the retained FP8 values after the slab.
-        let v8 = step::pages::values8_bytes(&l);
-        let values8 = (v8 > 0 && fp8)
-            .then(|| Arena::hbm(slab.address() + l.bytes.next_multiple_of(1 << 21), v8))
-            .transpose()?
-            .map(|a| a.backing());
-        if fp8 {
-            let plan = step::pages::Plan::new(&l, slab, &mut lib, dir.as_ref(), Some(sram), values8, commands::Forms::all(l.paged_groups()))?;
-            // Every value product of a 512-row resident program reads the
-            // retained FP8 values, never the per-program conversion area.
-            if let Some(v) = values8 {
-                let reads = plan.value_reads(512);
-                assert!(!reads.is_empty());
-                for (a, n) in reads {
-                    assert!(a >= v.address() && a + n <= v.address() + v.bytes(), "{a:#x}+{n}");
-                }
-            }
-        }
+            .subspan(14 << 20, step::pages::score_sram(l.geom.heads()))?;
+        let plan = step::pages::Plan::new(&l, slab, &mut lib, dir.as_ref(), l.half_attention().then_some(sram), commands::Forms::all(l.paged_groups()))?;
+        // Every value product of a 512-row resident program reads a V cache in place.
+        reads_every_page_of_every_head(&l, slab, &plan)?;
         for (t, g) in gs {
             if t == 256 {
-                let native = Arena::hbm(slab.address() + l.bytes, step::chunk::storage(l.prompt_rows))?.backing();
                 for attention in [
                     commands::Attention::Full,
                     commands::Attention::Early,
                     commands::Attention::K2,
                 ] {
-                    for both in [false, true] {
-                        let mut v = l.bind(slab, t, false)?;
-                        v.attention = attention;
-                        v.native = (fp8 || both).then_some(native);
-                        let paired = step::stagger::paired(
-                            &g,
-                            v,
-                            both.then_some(native),
-                            &mut lib,
-                            dir.as_ref(),
-                        )?;
-                        assert_eq!(
-                            paired.len(),
-                            step::stagger::stages(&l)
-                        );
-                    }
+                    let mut v = l.bind(slab, t, false)?;
+                    v.attention = attention;
+                    let paired = step::stagger::paired(&g, v, &mut lib, dir.as_ref())?;
+                    assert_eq!(paired.len(), step::stagger::stages(&l));
                 }
             }
             for odd in [false, true] {
@@ -1074,8 +997,6 @@ fn full_context_lowering(seed: bool) -> Result<()> {
                         l.half_attention(),
                         &l.geom,
                     )?.rows(t)?);
-                    v.native =
-                        Some(Arena::hbm(slab.address() + l.bytes, step::chunk::storage(l.prompt_rows))?.backing());
                 }
                 let parts = step::lower(&g, v, &mut lib, dir.as_ref(), true)?;
                 assert!(!parts.is_empty());
@@ -1095,8 +1016,6 @@ fn full_context_lowering(seed: bool) -> Result<()> {
                     layout::Local::new(memory.persistent(layout::Local::bytes(fp8, l.half_attention()), 128)?, fp8, l.half_attention(), &l.geom)?
                         .rows(t)?,
                 );
-                a.native =
-                    Some(Arena::hbm(slab.address() + l.bytes, step::chunk::storage(l.prompt_rows))?.backing());
                 let b = layout::Views {
                     odd: true,
                     local: None,
@@ -1111,16 +1030,13 @@ fn full_context_lowering(seed: bool) -> Result<()> {
                         tiles.push(parts);
                         continue;
                     }
-                    let glue = step::pages::glue(&l, v, &mut lib, dir.as_ref(), Some(sram), values8)?;
+                    let glue = step::pages::glue(&l, v, &mut lib, dir.as_ref(), Some(sram))?;
                     assert_eq!(glue.len(), 16);
                     step::tall::attach(&mut parts, glue)?;
-                    // Query scaling (unless the prep does it), page
-                    // conversion, page cursors, the staged diagonal page
-                    // and fold per layer.
-                    let scaling = usize::from(!step::pages::fused_query());
+                    // Page cursors, the staged diagonal page and fold per layer.
                     let cursors = usize::from(step::pages::device_cursors());
-                    let diagonal = usize::from(step::pages::diagonal_pages(false) && values8.is_some());
-                    let added = 16 * (1 + scaling + cursors + usize::from(values8.is_some()) + diagonal);
+                    let diagonal = usize::from(step::pages::diagonal_pages());
+                    let added = 16 * (1 + cursors + diagonal);
                     assert_eq!(parts.iter().map(|p| p.len()).sum::<usize>(), calls + added);
                     tiles.push(parts);
                 }
@@ -1133,7 +1049,7 @@ fn full_context_lowering(seed: bool) -> Result<()> {
                 }
                 assert!(step::tall::plan_for(first, second, seed)?.len() > 32);
                 // Glue for an unpaired tile is refused.
-                assert!(step::pages::glue(&l, l.bind(slab, t, false)?, &mut lib, dir.as_ref(), Some(sram), values8)
+                assert!(step::pages::glue(&l, l.bind(slab, t, false)?, &mut lib, dir.as_ref(), Some(sram))
                     .is_err());
             }
         }
@@ -1216,8 +1132,17 @@ fn seed_admission_takes_one_fixed_width_and_no_drafter_option() {
     assert!(e.contains("embeddings do not support several lanes"), "{e}");
     assert_eq!(asked(&|c| c.max_ctx = 32 * KV_CHUNK), Ok(false));
     assert_eq!(asked(&|c| (c.max_ctx, c.precision) = (32 * KV_CHUNK, WeightPrecision::Fp8)), Ok(true));
+    // (its heads have the prompt kernels of FP8 values, which FP8 K/V takes in both weight formats)
+    let kv8 = crate::verified::KvDtype::KvFp8;
+    for (precision, fp8) in [(WeightPrecision::Bf16, false), (WeightPrecision::Fp8, true)] {
+        assert_eq!(asked(&|c| (c.max_ctx, c.precision, c.kv_dtype) = (32 * KV_CHUNK, precision, kv8)), Ok(fp8));
+    }
+    // (FP8 values beside BF16 keys go with FP8 weights alone)
+    let values = |precision| asked(&move |c| (c.max_ctx, c.precision, c.kv_fp8_values) = (32 * KV_CHUNK, precision, Some(true)));
+    assert_eq!(values(WeightPrecision::Fp8), Ok(true));
+    assert!(values(WeightPrecision::Bf16).unwrap_err().contains("needs FP8 weights"));
     let refused: [(&dyn Fn(&mut EngineConfig), &str); 2] = [
-        (&|c| c.kv_dtype = crate::verified::KvDtype::KvFp8, "FP8 K/V"),
+        (&|c| (c.kv_dtype, c.embed_mode) = (kv8, true), "embeddings do not support FP8 K/V"),
         (&|c| c.vision_max_patches = 4096, "images"),
     ];
     for (change, why) in refused {
@@ -1239,7 +1164,112 @@ fn seed_admission_takes_one_fixed_width_and_no_drafter_option() {
     assert!(engine::qualify(moe, &seed_config(KV_CHUNK, &[7]), "seed").is_err());
 }
 
-/// The mixture runs alone, on one lane, in BF16 and FP8, and says what it cannot do yet.
+/// The K/V each word of `--kv-cache` gives, from the options of a load to its layout: both dense
+/// models, both weight formats, one page, 32K and the longest context, without and with a drafter.
+/// The 27B with FP8 weights over BF16 values has its programs counted, with one tile at a time; over
+/// the others its tiles run in pairs, which have measured pages.
+#[test]
+fn every_kv_option_plans_every_context() -> Result<()> {
+    use super::{commands::measured, engine::Proposals, Drafter};
+    use crate::{core::kv_cache, engine::direct_pages::joint::Numbers, engine::fp8_graph::WeightPrecision};
+    let plans = |target: fn() -> ModelSpec, drafts: fn(bool) -> (ModelSpec, DSpineCfg), longest: u64, fp8: bool| -> std::result::Result<usize, String> {
+        let mut planned = 0;
+        let unasked = if fp8 && kv_cache::fp8_values_unasked(false) { Numbers::Values8 } else { Numbers::Bf16 };
+        for (word, want) in [(None, unasked), (Some("bf16"), Numbers::Bf16), (Some("bf16-fp8"), Numbers::Values8), (Some("fp8"), Numbers::Fp8)] {
+            for ctx in [KV_CHUNK, 32_768, longest] {
+                let mut cfg = seed_config(ctx, &[7]);
+                cfg.precision = if fp8 { WeightPrecision::Fp8 } else { WeightPrecision::Bf16 };
+                if let Some(word) = word {
+                    (cfg.kv_dtype, cfg.kv_fp8_values) = kv_cache::parse_kv_cache(word).ok_or("no such option")?;
+                }
+                let what = format!("{} channels, FP8 weights {fp8}, {word:?}, {ctx}", target().hidden);
+                let m = engine::qualify(target(), &cfg, "test");
+                if !fp8 && want == Numbers::Values8 {
+                    assert!(m.unwrap_err().contains("needs FP8 weights"), "{what}");
+                    continue;
+                }
+                let m = m?;
+                // (one page holds no FP8 K/V: such a load is refused, never planned as another one)
+                let paged = ctx > KV_CHUNK;
+                assert_eq!(m.bf16_values, fp8 && want == Numbers::Bf16, "{what}");
+                let mut d = drafts(fp8).1;
+                plan_context(&mut d, ctx).map_err(|e| e.to_string())?;
+                for source in [Proposals::Plain, Proposals::Drafter { draft: "draft".into(), block: Drafter::DSpine(d) }] {
+                    let l = source.layout_observed(&m, ctx, true, true, false, None).map(|(_, l)| l);
+                    if want == Numbers::Fp8 && !paged {
+                        assert!(l.is_err(), "{what}");
+                        continue;
+                    }
+                    let l = l.map_err(|e| format!("{what}: {e}"))?;
+                    assert_eq!(l.numbers(), want, "{what}");
+                    assert_eq!(l.paired(), paged && fp8 && measured(&m) && want != Numbers::Bf16, "{what}");
+                    assert_eq!(l.bill.is_some(), !measured(&m) || fp8 && want == Numbers::Bf16, "{what}");
+                    planned += 1;
+                }
+            }
+        }
+        Ok(planned)
+    };
+    let small = (spec::dspine::tests::target_8b as fn() -> ModelSpec, model_8b_in as fn(bool) -> (ModelSpec, DSpineCfg), 131_072);
+    let large = (spec::dspine::tests::target_27b as fn() -> ModelSpec, model as fn(bool) -> (ModelSpec, DSpineCfg), 262_144);
+    let planned = std::thread::scope(|s| {
+        let all: Vec<_> = [small, large].into_iter().flat_map(|m| [(m, false), (m, true)]).map(|((t, d, n), fp8)| s.spawn(move || plans(t, d, n, fp8))).collect();
+        all.into_iter().map(|t| t.join().expect("a plan panicked")).sum::<std::result::Result<usize, String>>()
+    })?;
+    // (two models by two sources: 8 contexts over BF16 weights and 11 over FP8 ones)
+    assert_eq!(planned, 4 * (8 + 11));
+    Ok(())
+}
+
+/// A tile of several texts writes its keys and values to pages of its own. The caches of the layers
+/// hold their rows in another arrangement, and with FP8 values in other numbers: what such a tile left
+/// there made wrong vectors of every text past it.
+#[test]
+fn packed_texts_leave_the_caches_alone() -> Result<()> {
+    use super::{commands::Attention, engine::Proposals, step::Call};
+    use crate::{core::kv_cache, engine::direct_pages::joint::Numbers, engine::fp8_graph::WeightPrecision};
+    use g2cf_exec::packets::dag::Operation;
+    // (a load that embeds keeps BF16 values unless it is asked for others)
+    for (fp8, word, want) in [(false, None, Numbers::Bf16), (true, None, Numbers::Bf16), (true, Some("bf16"), Numbers::Bf16), (true, Some("bf16-fp8"), Numbers::Values8)] {
+        for ctx in [KV_CHUNK, 32_768] {
+            let mut cfg = seed_config(ctx, &[]);
+            (cfg.spec, cfg.embed_mode) = (None, true);
+            cfg.precision = if fp8 { WeightPrecision::Fp8 } else { WeightPrecision::Bf16 };
+            if let Some(word) = word {
+                (cfg.kv_dtype, cfg.kv_fp8_values) = kv_cache::parse_kv_cache(word).ok_or("no such option")?;
+            }
+            let m = engine::qualify(spec::dspine::tests::target_8b(), &cfg, "test")?;
+            let (gs, l) = Proposals::Embed { deep: 0 }.layout_observed(&m, ctx, false, true, false, None)?;
+            assert_eq!((l.numbers(), l.packs()), (want, true));
+            let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
+            let mut lib = step::Library::unread();
+            let ends = |s: &g2cf_exec::arena::Span| (s.address(), s.bytes());
+            let mut meets = |g, v: layout::Views<'_>| -> Result<bool> {
+                let caches = (0..l.geom.layers).flat_map(|i| ["kcache", "vcache"].map(|end| format!("L{i}_{end}")));
+                let caches = caches.map(|name| v.part(&name, 1).and_then(|_| Ok(slab.subspan(l.fields[&name].offset, l.fields[&name].bytes)?))).collect::<Result<Vec<_>>>()?;
+                let parts = step::lower(g, v, &mut lib, std::path::Path::new(""), false)?;
+                Ok(parts.iter().flat_map(|p| p.parts().0).any(|call| {
+                    let of: Vec<(u64, u64)> = match call {
+                        Call::Project(Operation::Gemm(g)) => g.matrix_spans().to_vec(),
+                        Call::Project(Operation::Fp32(g)) => g.matrix_spans().to_vec(),
+                        Call::Kernel(_, io) => io.iter().map(|x| ends(&x.buffer)).collect(),
+                        Call::Cast(_, _, io) => io.iter().map(|x| ends(&x.buffer)).collect(),
+                        _ => panic!("no call of a dense layer"),
+                    };
+                    of.iter().any(|a| caches.iter().map(&ends).any(|b| a.0 < b.0 + b.1 && b.0 < a.0 + a.1))
+                }))
+            };
+            for (t, g) in &gs {
+                let v = l.bind(slab, *t, false)?;
+                assert!(!meets(g, layout::Views { attention: Attention::Early, packed: true, ..v })?, "{t} rows of {ctx}, {want:?}");
+                assert!((*t == 512 && !l.tall()) || meets(g, v)?, "{t} rows of {ctx}, {want:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The mixture runs in BF16 and FP8, on as many lanes as a pass of its experts takes, and says what it cannot do yet.
 #[test]
 fn the_35b_is_admitted_for_text_without_a_drafter() {
     use crate::engine::{fp8_graph::WeightPrecision, EngineConfig};
@@ -1252,10 +1282,14 @@ fn the_35b_is_admitted_for_text_without_a_drafter() {
     };
     assert_eq!(asked(&|_| ()), Ok(false));
     assert_eq!(asked(&|c| (c.precision, c.moe_form) = (WeightPrecision::Fp8, IkMoeRouted)), Ok(true));
-    let refused: [(&dyn Fn(&mut EngineConfig), &str); 9] = [
+    for lanes in [2, 3, 4, 8] {
+        assert_eq!(asked(&|c| c.lanes = lanes), Ok(false));
+    }
+    let refused: [(&dyn Fn(&mut EngineConfig), &str); 10] = [
+        (&|c| (c.lanes, c.spec) = (2, seed_config(KV_CHUNK, &[7]).spec), "a drafter on several lanes"),
         (&|c| c.precision = WeightPrecision::HybridMoeFp8, "BF16 and FP8 weights"),
         (&|c| c.kv_dtype = crate::verified::KvDtype::KvFp8, "FP8 K/V"),
-        (&|c| c.lanes = 2, "several lanes"),
+        (&|c| c.lanes = 5, "runs 1 to 4 lanes or 8, not 5"),
         (&|c| c.vision_max_patches = 4096, "--no-vision"),
         (&|c| c.embed_mode = true, "embeddings"),
         (&|c| c.spec = seed_config(KV_CHUNK, &[7]).spec, "a drafter but DFlash2"),
@@ -1449,9 +1483,11 @@ fn seed_layouts_hold_the_target_alone_in_every_supported_shape() -> Result<()> {
                         encoder: None,
                         park: 0,
                         lanes: None,
+                        wide: 0,
                         drafter: 0,
                         counted: None,
                         steer: false,
+                        observatory: 0,
                     };
                     for choice in profile.for_context(if ctx == LONG { 16 } else { 0 })? {
                         for extra in [0, 1_918_976] {
@@ -1510,9 +1546,11 @@ fn profile_plan(fp8: bool, prefix: bool) -> g2cf_exec::runtime::dag::StockComman
         encoder: None,
         park: 0,
         lanes: None,
+        wide: 0,
         drafter: 0,
         counted: None,
         steer: false,
+        observatory: 0,
     }
     .choices()
     .unwrap()
@@ -1618,7 +1656,7 @@ fn seed_lowering_has_target_sections_only() -> Result<()> {
                 if t == 256 {
                     let mut v = l.bind(slab, 256, false)?;
                     v.attention = attention;
-                    let stages = step::stagger::sections(g, v, &mut lib, dir.as_ref())?;
+                    let stages = step::stagger::paired(g, v, &mut lib, dir.as_ref())?;
                     assert_eq!(stages.len(), step::stagger::stages(&l));
                 }
             }
@@ -1644,8 +1682,30 @@ fn a_context_comes_before_its_512_row_tiles_and_those_before_default_kept_positi
     })?;
     Ok(())
 }
+/// The value products of the 512-row tiles of `plan` read the columns of every head in every page of
+/// every layer's V cache, and nothing else.
+// TODO(rusty-bends-overhaul): a head's products read its own columns of the caches alone.
+fn reads_every_page_of_every_head(l: &layout::Layout, slab: g2cf_exec::arena::Span, plan: &step::pages::Plan) -> Result<()> {
+    let ([_, row], heads) = (l.kv_row(), l.geom.heads());
+    let (page, head) = (KV_CHUNK * row, row / heads.kv);
+    let mut want = std::collections::BTreeSet::new();
+    for i in &l.geom.attention {
+        let f = &l.fields[&format!("L{i}_vcache")];
+        assert_eq!(f.bytes, l.kv_rows() * row);
+        for p in 0..l.kv_rows() / KV_CHUNK {
+            // (up to the head's last channel in the page's last row)
+            want.extend((0..heads.kv).map(|h| (slab.address() + f.offset + p * page + h * head, page - row + head)));
+        }
+    }
+    let reads: std::collections::BTreeSet<_> = plan.value_reads(512).into_iter().collect();
+    // (and the staged diagonal pages of paired tiles, or the first page of a tile below 512 rows)
+    let staged = if l.paired() && step::pages::diagonal_pages() { heads.kv as usize } else { 0 };
+    assert!(reads.is_superset(&want) && reads.len() <= want.len() + staged, "{} of {} heads of pages", reads.len(), want.len());
+    Ok(())
+}
+
 /// FP8 weights give the 8B's long prompts the halved attention, one tile at a time: its scores and
-/// values are those of heads of 128 channels, and each layer has retained values of its own.
+/// values are those of heads of 128 channels, over the values the caches hold.
 #[test]
 fn the_8b_reads_long_prompts_with_the_halved_attention() -> Result<()> {
     for (_, s, mut d) in forms_8b() {
@@ -1653,23 +1713,14 @@ fn the_8b_reads_long_prompts_with_the_halved_attention() -> Result<()> {
         plan_context(&mut d, ctx)?;
         let gs = graphs_at(&s, &d, program_context(ctx));
         let l = layout::Layout::plan_ctx(&gs, true, ctx, false)?;
-        assert_eq!((l.half_attention(), l.copies_values(), l.paired()), (s.fp8_weights, s.fp8_weights, false));
-        let bytes = step::pages::values8_bytes(&l);
-        assert_eq!(bytes, if s.fp8_weights { 36 * ctx * 8 * 128 } else { 0 });
-        if bytes == 0 {
-            continue;
-        }
+        assert_eq!((l.half_attention(), l.paired()), (s.fp8_weights, false));
+        assert_eq!(l.kv_row(), if s.fp8_weights { [2048, 1024] } else { [2048, 2048] });
+        assert_eq!(l.pinned_kv, 36 * ctx * l.kv_row().iter().sum::<u64>());
         let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
-        let values = Arena::hbm(slab.address() + l.bytes.next_multiple_of(1 << 21), bytes)?.backing();
-        let sram = Arena::sram(48 << 20)?.backing().subspan(14 << 20, step::pages::prob_sram(l.geom.heads()))?;
+        let sram = Arena::sram(48 << 20)?.backing().subspan(14 << 20, step::pages::score_sram(l.geom.heads()))?;
         let forms = commands::Forms::all(l.paged_groups());
-        let plan = step::pages::Plan::new(&l, slab, &mut step::Library::unread(), "".as_ref(), Some(sram), Some(values), forms)?;
-        // TODO(rusty-bends-overhaul): the value products of a 512-row tile read every retained page
-        // of every layer, and nothing else.
-        let head = step::pages::GROUP_ROWS / 4 * 128;
-        let reads: std::collections::BTreeSet<_> = plan.value_reads(512).into_iter().collect();
-        let want: std::collections::BTreeSet<_> = (0..bytes / head).map(|i| (values.address() + i * head, head)).collect();
-        assert!(reads == want, "{} of {} heads of pages", reads.len(), want.len());
+        let plan = step::pages::Plan::new(&l, slab, &mut step::Library::unread(), "".as_ref(), l.half_attention().then_some(sram), forms)?;
+        reads_every_page_of_every_head(&l, slab, &plan)?;
     }
     Ok(())
 }
@@ -1817,7 +1868,7 @@ fn settles(fp8: bool, kv8: bool, ctx: u64) -> Result<()> {
     }
     let card = crate::engine::direct_hbm::limit()?;
     let mut seen = [false; 2];
-    for (gib, chunks) in [(2, 1), (40, 6), (40, 7)] {
+    for (gib, chunks) in [(2, 1), (40, 5), (40, 7)] {
         let park = crate::prefix_park::Config { bytes: gib << 30, rows: chunks * 16_384, copy: Default::default() };
         let cfg = EngineConfig { park: Some(park), ..cfg.clone() };
         let made = std::cell::RefCell::new(std::collections::BTreeMap::new());

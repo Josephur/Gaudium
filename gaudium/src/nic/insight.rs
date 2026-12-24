@@ -73,7 +73,7 @@ pub struct SteerFrame {
     /// Time the core spent on the step's rows.
     pub core_us: f32,
     /// The dose the projection ran with for these rows (`None`: this model's steps do not apply
-    /// one, `steer::apply_status`).
+    /// one, `steer::apply_status_for`).
     pub applied: Option<f32>,
     /// The frame is the prompt boundary's: one row, the prompt's last token (or the token the
     /// patch's prompt reading names), read before the first reply token (`gen_from` is 0 and

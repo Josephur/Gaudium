@@ -4,7 +4,7 @@
 //! A block is an addition to a load, never a condition of it: it takes the command pages, the
 //! route words and the workspace that everything else leaves, and without them prompts go on in
 //! single tiles. Both ways give the same bits.
-use super::super::block::{is_rows, Plan, Step, CURSOR, EMBEDDING};
+use super::super::block::{is_rows, Plan, Step, CURSOR_LINE, EMBEDDING};
 use super::*;
 use crate::engine::{direct_prefix::copy_programs, qwen4::graphs::Q4_DRAFT_TAPS};
 use g2cf_exec::{packets::dag::EdmaTransfer, tpc::Element};
@@ -42,7 +42,7 @@ pub(super) struct Objects {
 impl Objects {
     /// The block of a load with target `plans`: `None` when it asks for none, or reads its prompts
     /// in no wide tile that a block has several of.
-    pub(super) fn plan(plans: &[RowsPlan], pins: &Path) -> Result<Option<Self>> {
+    pub(super) fn plan(plans: &[RowsPlan], pins: &Path, steer_layer: Option<usize>) -> Result<Option<Self>> {
         let rows = asked()?;
         let Some(tile) = plans.iter().find(|p| p.prompt_only).filter(|p| rows >= 2 * p.rows && rows.is_multiple_of(p.rows)) else {
             return Ok(None);
@@ -52,7 +52,11 @@ impl Objects {
         let mut a = Arena::hbm(0x1001_6000_0000_0000, 160 << 30)?;
         let mut span = |bytes| a.persistent(bytes, CACHE_LINE);
         let [model, scratch, words, room] = [span(tile.layout.bytes())?, span(plan.bytes)?, span(route_bytes(tile)?)?, span(ROUTE_ARENA)?];
-        let (steps, routes) = plan.lower(model, scratch, words, room)?;
+        let steer = match steer_layer {
+            Some(layer) => Some(SteerArena::cut(layer, span(SteerArena::total_bytes(rows)?)?, rows)?),
+            None => None,
+        };
+        let (steps, routes) = plan.lower_steered(model, scratch, words, room, steer)?;
         let mut library = Library(BTreeMap::new());
         for step in &steps {
             if let Step::Program { ops, .. } = step {
@@ -129,7 +133,7 @@ impl Block {
         if s.s.download(routes)? != clear {
             return Err("route words of a prompt block differ".into());
         }
-        let (steps, _) = block.lower(model, scratch, words, routes.span())?;
+        let (steps, _) = block.lower_steered(model, scratch, words, routes.span(), s.steer.as_ref().map(|st| st.arena))?;
         let auth = own.library.authenticate(rows::Rows::new(8)?)?;
         let ops = steps.iter().filter_map(|step| match step {
             Step::Program { ops, .. } => Some(ops),
@@ -176,7 +180,7 @@ impl Block {
         let inputs = (0..own.parts)
             .map(|part| {
                 let lines = block.token_lines(scratch, part)?.subspan(0, plan.rows * CACHE_LINE)?;
-                Ok([block.tensor(scratch, part, CURSOR)?, block.tensor(scratch, part, EMBEDDING)?, lines])
+                Ok([block.tensor(scratch, part, CURSOR_LINE)?, block.tensor(scratch, part, EMBEDDING)?, lines])
             })
             .collect::<Result<Vec<_>>>();
         let this = |inputs| Self { part: plan.rows as usize, rows: rows as usize, runs, inputs, taps };
@@ -251,17 +255,19 @@ impl Session<'_, '_> {
         super::super::super::finite(&[&rows])?;
         let prepared = start.map(|_| Instant::now());
         let at = |part: usize| l.pos + part * block.part;
+        let mut placed = placed::Placed::default();
         for (part, &[cursor, embedding, lines]) in block.inputs.iter().enumerate() {
             let own = part * block.part..(part + 1) * block.part;
-            self.buf.put(self.s, cursor, &control(at(part))?)?;
+            let (ids, way) = placed.tile(l.pictures.as_deref(), pair.plan.max_ctx, at(part), &input[own.clone()])?;
+            self.buf.put(self.s, cursor, &placed::cursor(at(part), way)?)?;
             self.buf.put(self.s, embedding, &rows[4096 * own.start..4096 * own.end])?;
-            self.buf.put(self.s, lines, &token_lines(&input[own]))?;
+            self.buf.put(self.s, lines, &token_lines(&ids))?;
         }
+        placed.write(self.s, self.buf, &pair.bindings, pair.plan.max_ctx)?;
         let place = |name| pair.bindings.tensor(name, false);
         self.buf.put(self.s, place("zero_slot")?, &control(0)?)?;
         let uploaded = prepared.map(|_| Instant::now());
         // (one expert pass over the rows of all parts)
-        let whole = |r: &Ran, part: &Part| experts_ran(block.rows as u64, part.batches, (part.trimmed, block.rows), r);
         self.old_rows.step();
         let (done, ahead) = std::thread::scope(|scope| {
             let reader = next.map(|tokens| {
@@ -275,11 +281,11 @@ impl Session<'_, '_> {
                         return Ok(false);
                     }
                     match run {
-                        Run::Program(part) => launch(self.s, self.lease, &mut self.counters, part, block.rows, |r| whole(r, part), &mut None)?,
+                        Run::Program(part) => launch(self.s, self.lease, &mut self.counters, part, block.rows, &mut None)?,
                         &Run::Core { core, part } => {
                             self.buf.put(self.s, place("cursor")?, &control(at(part))?)?;
                             for piece in pair.core(core, at(part), l.edge)? {
-                                launch(self.s, self.lease, &mut self.counters, piece, block.rows, |r| whole(r, piece), &mut None)?;
+                                launch(self.s, self.lease, &mut self.counters, piece, block.rows, &mut None)?;
                             }
                         }
                     }

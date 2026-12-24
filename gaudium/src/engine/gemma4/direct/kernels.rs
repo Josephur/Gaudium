@@ -346,7 +346,7 @@ pub(crate) static KERNELS: [TableKernel; 33] = [
     },
     TableKernel {
         file: "attn_softmax8t_gaudi2.o",
-        pin: pin("a0b6b6cd0593e0bedac110ded1629035954d3d0a8a6f49bf42d8442b097fbd4f680b201c3b2fa69b6a1912d007a9e1f1"),
+        pin: pin("9d7111a043c62194c6c1c25aa430f7fe9ac6506d271904433bb4e13e1979eb3bd7812cc1cfc407119d265621aefa9738"),
         operands: &[Input(Bf16), Input(I32), Input(F32), Output(Fp8_143), Output(F32)],
         scalars: 4,
         validate: soft_chunk_kv8,

@@ -17,8 +17,8 @@ gaudium --serve ... --ghost-drafts
 ```
 
 `GET /props` then carries `"ghost_drafts": {"enabled": true}` for each model whose engine reports
-its drafts (the Qwen3 / Qwen3.5 / Qwen3.8 and Qwen4 engines, and on Direct also Muse Glimmer and
-Gemma 4; not the graph engines of Gemma 4 or Inkling 2), and the Web UI shows a
+its drafts (the Qwen3 / Qwen3.5 / Qwen3.8 and Qwen4 engines, and on Direct also Muse Glimmer,
+Gemma 4 and Inkling 2; not the graph engines of Gemma 4 or Inkling 2), and the Web UI shows a
 **Ghost drafts** checkbox in its settings (on by default once offered). A server without the
 flag adds nothing to `/props`, and the checkbox is not shown.
 
@@ -47,9 +47,9 @@ data: {"id":..,"choices":[{"index":0,"delta":{"content":" the cat"},"finish_reas
 
 Nothing else in the stream changes, and a request that does not ask, or any request to a server
 without the flag, gets a byte-identical stream. Other APIs (completions, Messages, Responses),
-`n > 1`, `--parallel` lanes, MTP tree steps and engines that offer no drafts in `/props`
-send none. Direct Gemma 4 drafts and verifies in one submission, so its drafts arrive together with
-the tokens they became; the other engines send them while the step runs.
+`n > 1`, `--parallel` lanes of the graph engines, MTP tree steps and engines that offer no drafts in
+`/props` send none. Direct Gemma 4 and Inkling 2 draft and verify in one submission, so their drafts
+arrive together with the tokens they became; the other engines send them while the step runs.
 
 ## What is shown
 
@@ -71,6 +71,10 @@ For single-request Qwen4 DFlash2 and MTP, the engine already holds the next veri
 the host. It previews the selected width just before submitting that step. The previous step
 has finished and reported, so each preview gets its own chunk. This adds no device transfers.
 The MTP agreement gate selects the width before the preview.
+
+Several Direct lanes (`--parallel`) that draft say what each lane's step verifies just before the
+step starts (Qwen4), or ahead of its tokens where the card drafts and verifies in one go. Only a lane
+whose request asked says anything, so the other lanes' steps are as before.
 
 For Qwen3 and Qwen3.8 the previous step wrote the block of ids on the card. The engine reads
 rows `0..=n` of that block back on the copy stream after the writing step has completed:

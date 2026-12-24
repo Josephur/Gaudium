@@ -11,6 +11,7 @@ pub(crate) mod bind;
 pub mod cli;
 pub(crate) mod draft;
 pub(crate) mod fuse;
+pub(crate) mod image;
 pub(crate) mod kernels;
 mod lanes;
 mod pace;
@@ -20,6 +21,7 @@ pub(crate) mod program;
 pub(crate) mod prompt;
 pub(crate) mod reuse;
 pub(crate) mod runtime;
+mod taps;
 pub mod worker;
 
 #[cfg(test)]
@@ -103,6 +105,14 @@ mod tests {
                     c.tpc += steps.iter().filter(|(s, _)| matches!(s, Step::Kernel(..))).count();
                     c.mme += steps.iter().filter(|(s, _)| matches!(s, Step::Routed(..))).count();
                     c.tiles += u64::from(e.pass.descriptors());
+                }
+                lower::Work::Steer { rows, slots } => {
+                    c.tpc += 1;
+                    let def = &crate::engine::direct_steer::STEER_KERNEL;
+                    let t = bind::tensors(op, &spans).unwrap();
+                    assert_eq!(t.len(), def.operands.len(), "{}", op.node);
+                    let space = crate::engine::direct_steer::steer_space(rows / slots, *slots).unwrap();
+                    (def.validate)(&t, &[], &space).unwrap_or_else(|e| panic!("{}: {e:?}", op.node));
                 }
             }
         }
@@ -290,6 +300,9 @@ mod tests {
                     let slot = passes.slot(p, pieces::published(p.file)).ok_or("a program of the pass is not listed")?;
                     (table.len() + slot, t, scalars, p.space)
                 }
+                program::Launch::Steer { .. } => {
+                    return Err("steer launch requires steer kernel staged".into());
+                }
             };
             texts[i].launch(buffers, window(code, i), &t, &scalars, space, Cache::Prefetch).map(Operation::Tpc).map_err(|e| format!("{}: {e:?}", op.node))
         };
@@ -361,7 +374,7 @@ mod tests {
             }
             let key = PromptKey::Context(p.tile);
             let (l, _) = runtime::prompt_graph(&d, Some(&g), max_ctx, key).unwrap();
-            let names = runtime::prompt_names(&rows, &bufs, &d, Some(&g), key, &l).unwrap();
+            let names = runtime::prompt_names(&rows, &bufs, &d, Some(&g), None, key, &l).unwrap();
             runs.push((l, names));
             for window in draft::windows(g.vocab_pad) {
                 runs.push((draft::fold(&g, window.end - window.start).unwrap(), bufs.clone()));
@@ -395,7 +408,7 @@ mod tests {
                 let taps = draft::context(&g, t).unwrap();
                 let names = draft::step_names(&g, &d, &taps, &bufs, (n as u64 - 1) * t).unwrap();
                 let block = (t > 1).then(|| (draft::block(&g, 1, t, n).unwrap(), bufs.clone()));
-                for (l, names) in [(plan::lanes_lower(&d, max_ctx, 1, t, n).unwrap(), bufs.clone()), (taps, names)].into_iter().chain(block) {
+                for (l, names) in [(plan::lanes_lower(&d, &p, 1, t, n).unwrap(), bufs.clone()), (taps, names)].into_iter().chain(block) {
                     let spans = bind::spans(&l, &names, scratch).unwrap();
                     let edges = bind::edges(&l, &spans).unwrap();
                     let ps = program::programs(&l, &spans).unwrap();
@@ -438,7 +451,7 @@ mod tests {
             let mut most = 0;
             for key in keys {
                 let (l, what) = runtime::prompt_graph(&d, None, max_ctx, key).unwrap();
-                let names = runtime::prompt_names(&rows, &bufs, &d, None, key, &l).unwrap();
+                let names = runtime::prompt_names(&rows, &bufs, &d, None, None, key, &l).unwrap();
                 let spans = bind::spans(&l, &names, scratch).unwrap();
                 let edges = bind::edges(&l, &spans).unwrap();
                 for prog in program::programs(&l, &spans).unwrap() {
@@ -455,6 +468,125 @@ mod tests {
                 routes.taken()
             );
         }
+    }
+
+    /// Steering OFF produces identical plans and lowered graphs; steering ON injects one valid
+    /// `gaudium_steer` node at the target application (including looped applications >= n_layers
+    /// and drafter taps), leaves `steer_in` persistent and unoverwritten, and accounts for every
+    /// byte in `Plan::mem_report`.
+    #[test]
+    fn steered_step_lanes_and_prompt_graphs_pass_checks_and_off_is_identical() {
+        use super::draft;
+        use super::prompt::Slot;
+        let max_ctx = 4 * IK_CHUNK;
+        let d = draft::tests::drafting(max_ctx, true);
+        let g_draft = draft::geom(&d, max_ctx, plan::MAX_TILE).unwrap().unwrap();
+        let keep = crate::engine::direct_lanes::LaneKeep { slots: 2, shelves: 1, rows: 2 * IK_CHUNK };
+
+        // 1) Steering OFF is bit-for-bit identical in plan, buffers, memory report, and lowered ops.
+        let p_off = plan::build_lanes(&d, max_ctx, plan::MAX_TILE, 4, keep).unwrap();
+        let p_none = plan::build_lanes_steered(&d, max_ctx, plan::MAX_TILE, 4, keep, None).unwrap();
+        assert_eq!(p_off, p_none);
+        assert_eq!(p_off.steer_app, None);
+        assert_eq!(p_off.step_residual_name(30), "A30_out");
+        assert_eq!(p_off.prompt_residual_slot(30), Slot::Src(31));
+
+        let step_g = try_build_step_graph(&d, max_ctx, 4, 1, &[]).unwrap();
+        let l_off = plan::step_lower(&step_g).unwrap();
+        let l_none = plan::step_lower_steered(&step_g, None, d.hid).unwrap();
+        assert_eq!(l_off.buffers, l_none.buffers);
+        assert_eq!(l_off.ops, l_none.ops);
+        assert_eq!(l_off.control, l_none.control);
+
+        // 2) Steering ON across trunk positions: first (0), drafter tap (5), looped > n_layers (30), last (47).
+        for sl in [0usize, 5, 30, d.n_apps - 1] {
+            let p = plan::build_lanes_steered(&d, max_ctx, plan::MAX_TILE, 4, keep, Some(sl)).unwrap();
+            assert_eq!(p.steer_app, Some(sl));
+            assert_eq!(p.step_residual_name(sl), plan::STEER_IN);
+            assert_eq!(p.step_residual_name((sl + 1) % d.n_apps), format!("A{}_out", (sl + 1) % d.n_apps));
+            assert_eq!(p.prompt_residual_slot(sl), Slot::Named(plan::STEER_IN.to_string()));
+            assert_eq!(p.prompt_residual_slot((sl + 1) % d.n_apps), Slot::Src((sl + 1) % d.n_apps + 1));
+            assert!(p.buffers.contains_key(plan::STEER_DIR));
+            assert!(p.buffers.contains_key(plan::STEER_DOSE));
+            assert!(p.buffers.contains_key(plan::STEER_IN));
+            assert!(p.buffers.contains_key(&format!("A{sl}_out")));
+            let (report, total) = p.mem_report(&d, &Default::default()).unwrap();
+            assert!(report.matches_plan(total) && total == p.serving_bytes().unwrap());
+            assert!(p.code > p_off.code);
+
+            // 1L K=0 and 1L drafted check (8 rows)
+            for rows in [1u64, 8] {
+                let g = try_build_step_graph(&d, max_ctx, 4, rows, &[]).unwrap();
+                let l = plan::step_lower_steered(&g, Some(sl), d.hid).unwrap();
+                let c = check_lowered(&l);
+                assert!(c.ops > l_off.ops.len() || rows > 1);
+                let steer_pos = l.ops.iter().position(|o| o.node == format!("A{sl}_steer")).unwrap();
+                assert_eq!(l.ops[steer_pos].work, lower::Work::Steer { rows: rows as u32, slots: 1 });
+                // steer_in is written once (by steer_pos - 1) and never overwritten later.
+                let in_idx = l.buffers.iter().position(|b| b.name == plan::STEER_IN).unwrap();
+                let writers: Vec<usize> = l.ops.iter().enumerate()
+                    .filter(|(_, o)| o.outputs.iter().any(|v| v.buffer == in_idx))
+                    .map(|(i, _)| i)
+                    .collect();
+                assert_eq!(writers, vec![steer_pos - 1]);
+            }
+
+            // 4L shared step (4 lanes x 2 rows)
+            let ll = plan::lanes_lower(&d, &p, 4, 2, 4).unwrap();
+            check_lowered(&ll);
+            let steer_op = ll.ops.iter().find(|o| o.node == format!("A{sl}_steer")).unwrap();
+            assert_eq!(steer_op.work, lower::Work::Steer { rows: 8, slots: 4 });
+
+            // Prompt tile App(sl) -> steer_in, then Steer(t) -> Slot::Src(sl + 1)
+            let mut arena = Arena::hbm(0x1001_6000_0000_0000, 120 << 30).unwrap();
+            let bufs: BTreeMap<String, _> = p.buffers.iter().map(|(n, &b)| (n.clone(), arena.persistent(bind::up(b).unwrap(), bind::ALIGN).unwrap())).collect();
+            let row_bufs = runtime::Rows::carve(&d, p.tile, &mut |b| arena.persistent(bind::up(b).unwrap(), bind::ALIGN).map_err(|e| e.to_string())).unwrap();
+            let nkey = if d.apps[sl].sliding { 0 } else { 4 };
+            let app_key = PromptKey::App(sl, p.tile, nkey);
+            let (al, _) = runtime::prompt_graph(&d, Some(&g_draft), max_ctx, app_key).unwrap();
+            let anames = runtime::prompt_names(&row_bufs, &bufs, &d, Some(&g_draft), Some(sl), app_key, &al).unwrap();
+            assert_eq!(anames["A_out"], bufs[plan::STEER_IN]);
+
+            let steer_key = PromptKey::Steer(p.tile);
+            let (sl_graph, _) = runtime::prompt_graph(&d, Some(&g_draft), max_ctx, steer_key).unwrap();
+            check_lowered(&sl_graph);
+            let snames = runtime::prompt_names(&row_bufs, &bufs, &d, Some(&g_draft), Some(sl), steer_key, &sl_graph).unwrap();
+            assert_eq!(snames[plan::STEER_IN], bufs[plan::STEER_IN]);
+            assert_eq!(snames[plan::STEER_DIR], bufs[plan::STEER_DIR]);
+            assert_eq!(snames[plan::STEER_DOSE], bufs[plan::STEER_DOSE]);
+            assert_ne!(snames[lower::STEER_OUT], bufs[plan::STEER_IN]);
+        }
+
+        // Out-of-range application index is refused before opening the card.
+        assert!(plan::build_lanes_steered(&d, max_ctx, plan::MAX_TILE, 1, Default::default(), Some(d.n_apps)).is_err());
+    }
+
+    #[test]
+    fn inkling2_steer_units_cover_all_looped_applications() {
+        use crate::engine::direct_steer::{model_steer_units, resolve_patch};
+        use crate::steer::Source as SteerSource;
+        let spec = mini();
+        assert_eq!(spec.n_layers, 24);
+        assert_eq!(model_steer_units(&spec), 48);
+
+        let write_patch = |tag: &str, layer: u64| {
+            let path = std::env::temp_dir().join(format!("gaudium_ik2_steer_{tag}_{}.json", std::process::id()));
+            let json = crate::steer::tests::file(spec.hidden as usize, &[layer], "");
+            std::fs::write(&path, json).unwrap();
+            SteerSource::new(&path, None)
+        };
+
+        // Looped application 30 (>= n_layers=24, < n_apps=48) is accepted.
+        let ok_src = write_patch("app30", 30);
+        let plan = resolve_patch(Some(&ok_src), &spec).unwrap().unwrap();
+        assert_eq!(plan.layer, 30);
+        assert_eq!(plan.hidden, spec.hidden);
+        let _ = std::fs::remove_file(&ok_src.path);
+
+        // Application 48 (== n_apps) is refused.
+        let bad_src = write_patch("app48", 48);
+        assert!(resolve_patch(Some(&bad_src), &spec).is_err());
+        let _ = std::fs::remove_file(&bad_src.path);
     }
 }
 

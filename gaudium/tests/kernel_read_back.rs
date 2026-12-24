@@ -23,7 +23,7 @@ const LOOKED_AT: &[(&str, &str)] = &[
     ("ds_bridge", "one build stores, another loads"),
     ("ds_tail", "one build stores, another loads"),
     ("gdn_chunks", "one build stores, another loads"),
-    ("gdn_grid", "loads the pending rows and the state, then stores them; rows behind a chunk's end take the new state from registers"),
+    ("gdn_grid", "keeps what it stores in local memory; only the wide build, a comparator of the card test, loads its state back"),
     ("ik_conv", "takes the rows of its pass from their source, older ones from the ring"),
     ("moe_wave", "one build stores, another loads"),
     ("qsa_prep", "takes the keys of its pass from their source, older ones from the cache"),

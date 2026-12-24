@@ -13,7 +13,7 @@ pub(crate) mod observer;
 pub(crate) mod profile;
 pub(crate) mod source;
 pub(crate) use profile::VerifiedArcs;
-pub(crate) use source::{Blocks, Step, TapSource, Taps};
+pub(crate) use source::{workspace_bytes, Blocks, OneLane, Step, TapSource, Taps};
 
 use super::{
     fw, kv_cache, options, probes as probe_files, selftest, v, Cores, ProbeAsk, ProbeSet,
@@ -76,6 +76,9 @@ pub(crate) struct DirectPlan {
     probes: Option<Arc<ProbeSet>>,
     calibration: Option<Calibration>,
     layout: Layout,
+    /// Planned HBM staging bytes for observatory gather (dense cells or routed `L{l}_rid`).
+    /// Zero when `--observatory` is off; allocated once at bind time, never during decode.
+    cells_bytes: u64,
 }
 
 /// A load whose probes are still to make. It keeps the calibration unit's
@@ -129,8 +132,11 @@ impl Layout {
         let weights = summary.next_multiple_of(CACHE_LINE);
         let staging = weights + weight_bytes.next_multiple_of(CACHE_LINE);
         let several = lanes.count > 1;
+        let most = fw::WIN_SPAN / 2;
+        let watched = if several && observe { observer::lanes::place_bytes(lanes) } else { 0 };
         let ring = if several && (query_row, hidden_row) != (0, 0) {
-            Some(lanes::Ring::new(lanes, query_row, hidden_row).ok_or("invalid Direct NIC workspace")?)
+            let room = most.saturating_sub(staging + watched + CACHE_LINE);
+            Some(lanes::Ring::new(lanes, query_row, hidden_row, room).ok_or("invalid Direct NIC workspace")?)
         } else {
             None
         };
@@ -141,10 +147,10 @@ impl Layout {
         };
         let end = copies.and_then(|n| staging.checked_add(n)).and_then(|n| n.checked_next_multiple_of(CACHE_LINE));
         // TODO(rusty-bends-overhaul): the observatory's lines are behind every other byte of the workspace.
-        let lines = end.filter(|_| several && observe).map(|at| [at, observer::lanes::place_bytes(lanes)]);
+        let lines = end.filter(|_| several && observe).map(|at| [at, watched]);
         let bytes = end
             .and_then(|n| n.checked_add(lines.map_or(0, |l| l[1])))
-            .filter(|&n| n > staging && n <= fw::WIN_SPAN / 2)
+            .filter(|&n| n > staging && n <= most)
             .ok_or("invalid Direct NIC workspace")?;
         Ok(Self {
             query_row,
@@ -267,6 +273,14 @@ impl DirectPlan {
         } else {
             Layout::new(&model, radar, shape, lanes, observe)?
         };
+        // TODO(rusty-bends-overhaul): every byte allocated by the observer staging buffer is
+        // counted in `DirectPlan::hbm_bytes()` before launch and never allocated during decode.
+        let cells_bytes = if observe && model.hidden_bf16 {
+            observer::gather::staging_bytes(model.units, model.hidden)
+                .ok_or("Direct observatory staging overflow")?
+        } else {
+            0
+        };
         Ok(Self {
             model,
             max_ctx,
@@ -277,6 +291,7 @@ impl DirectPlan {
             probes,
             calibration,
             layout,
+            cells_bytes,
         })
     }
 
@@ -368,11 +383,53 @@ impl DirectPlan {
         &self.names
     }
 
-    pub(crate) fn hbm_bytes(&self) -> u64 {
+    /// ARC-windowed HBM workspace for radar, probes and multi-lane observer cache lines.
+    pub(crate) fn workspace_hbm_bytes(&self) -> u64 {
         if self.layout.bytes == 0 {
             0
         } else {
             v::nc_window_room(self.layout.bytes)
+        }
+    }
+
+    /// Planned HBM staging bytes for observatory cell/route gathers (zero when off).
+    pub(crate) fn cells_hbm_bytes(&self) -> u64 {
+        self.cells_bytes
+    }
+
+    pub(crate) fn hbm_bytes(&self) -> u64 {
+        self.workspace_hbm_bytes() + self.cells_bytes
+    }
+
+    /// Worst-case command pages taken by this plan's observatory copy and gather programs
+    /// (zero when `--observatory` is off), for a family that bills its pages and whose shared steps
+    /// take every lane. (Inkling 2 bills none: it prepares its steps in what is free. Its lanes share
+    /// more kinds of steps, whose copies take more than this: 714 pages with four lanes.)
+    // TODO(rusty-bends-overhaul): `command_pages` is zero when `!self.observe` and, for steps that
+    // every lane takes, never below the command pages prepared by `SingleGather` or `LaneObserver`.
+    pub(crate) fn command_pages(&self) -> usize {
+        if !self.observe {
+            return 0;
+        }
+        let layers = self.model.units as usize;
+        if self.lanes <= 1 {
+            if self.model.hidden_bf16 {
+                // SingleGather prepares up to 2 banks (odd/even), at most 1 page per layer.
+                2 * layers
+            } else {
+                // Routed 1-lane reads directly via NIC OBS_ROUTES without gather DAGs.
+                0
+            }
+        } else {
+            // Multi-lane Copies (first cache line of every layer across active step kinds) plus
+            // LaneGather (shared routes or up to 8-lane dense cells); 1 page per layer per kind.
+            let copies = 4 * layers;
+            let gather = if self.model.hidden_bf16 {
+                (self.lanes as usize).min(8) * layers
+            } else {
+                0
+            };
+            copies + gather
         }
     }
 
@@ -427,7 +484,7 @@ impl DirectPlan {
     /// Allocates the workspace and uploads the probes' weights.
     fn place(&self, session: &mut DagSession, keys: &[View]) -> Result<Placed, String> {
         let buffer = session
-            .alloc_hbm(self.hbm_bytes())
+            .alloc_hbm(self.workspace_hbm_bytes())
             .map_err(|e| e.to_string())?;
         let window = self.layout.window(buffer.span())?;
         if keys.iter().any(|k| k.1.overlaps(buffer.span())) {
@@ -507,7 +564,8 @@ impl DirectPlan {
             return Err("the readers of one lane were given several".into());
         }
         let fd = self.admit(session, verified, keys, source.is_some())?;
-        let observer = source.map(|src| src.open(session, fd)).transpose()?;
+        let cells_bytes = self.cells_bytes;
+        let observer = source.map(|src| src.open(session, fd, cells_bytes)).transpose()?;
         let capture = match &self.calibration {
             Some(Calibration { unit, file: Some(file) }) => {
                 Some(capture::Writer::open(file, *unit, self.model.hidden)?)

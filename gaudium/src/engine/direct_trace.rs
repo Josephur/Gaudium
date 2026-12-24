@@ -10,7 +10,7 @@ use g2cf_exec::{
     runtime::dag::{DagBinder, DagSession, PreparedDag, RunReport, SequenceProfile},
     trace::{Engine, Interval},
 };
-use crate::engine::insight::direct::observer::Reports;
+use crate::engine::{direct_close::Failed, insight::direct::observer::Reports};
 use crate::live_profile::{self, Phase};
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -180,11 +180,20 @@ fn step_windows(value: &str) -> Vec<(u64, u64)> {
 
 static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+fn windows() -> &'static [(u64, u64)] {
+    static WINDOWS: OnceLock<Vec<(u64, u64)>> = OnceLock::new();
+    WINDOWS.get_or_init(|| step_windows(&std::env::var("GAUDIUM_DIRECT_STEP_PROF").unwrap_or_default()))
+}
+
 /// Submission `call` of the process is inside a window of `GAUDIUM_DIRECT_STEP_PROF`.
 fn reports(call: u64) -> bool {
-    static WINDOWS: OnceLock<Vec<(u64, u64)>> = OnceLock::new();
-    let windows = WINDOWS.get_or_init(|| step_windows(&std::env::var("GAUDIUM_DIRECT_STEP_PROF").unwrap_or_default()));
-    windows.iter().any(|&(first, count)| call >= first && call - first < count)
+    windows().iter().any(|&(first, count)| call >= first && call - first < count)
+}
+
+/// Command pages a load leaves free for the marks of its steps: none unless
+/// `GAUDIUM_DIRECT_STEP_PROF` asks for some.
+pub(crate) fn mark_pages() -> usize {
+    if windows().is_empty() { 0 } else { 1024 }
 }
 
 /// The engine-class breakdown of one step that runs as many programs, for an engine that submits
@@ -329,17 +338,70 @@ pub(crate) fn take_reports() -> [Reports; 2] {
     TOOK.take()
 }
 
+/// What the report of a finished run of a program has to say.
+#[derive(Clone, Copy, Debug)]
+struct Whole {
+    /// The signals of its matrix, vector and copy work.
+    signals: [u32; 4],
+    credits: u32,
+    /// Some of its matrix products take their inputs by a word that an earlier one wrote.
+    routed: bool,
+}
+
+impl Whole {
+    fn of(p: &PreparedDag) -> Self {
+        let ([mme, tpc], [copies, more]) = (p.counters(), p.edma_counters());
+        Self { signals: [mme, tpc, copies, more], credits: p.increments(), routed: p.uses_compact_mme() }
+    }
+
+    /// A step that ran other descriptors than it has ends its requests, and the model loads again. Missing
+    /// signals do not say that the card is at rest, so behind them it stays closed. (A cursor reset adds a
+    /// credit. An engine with experts compares their words itself.)
+    // TODO(rusty-bends-overhaul): no result of a step is used unless every part of each of its programs
+    // signalled, and none ran a routed product it does not have.
+    fn check(&self, i: usize, r: &RunReport) -> Result<(), Failed> {
+        let (signals, others) = r.sobs.split_at(4);
+        if signals != self.signals || others != [0; 4] || r.compute_increments < self.credits {
+            return Err(format!("program {i} of a step signalled {:?} with {} credits, not {:?} with {}", r.sobs, r.compute_increments, self.signals, self.credits).into());
+        }
+        if !self.routed && (r.mme_patched, r.mme_skipped) != (0, 0) {
+            return Err(Failed::step_refused(format!("program {i} of a step has no routed products and ran {}, {} of them skipped", r.mme_patched + r.mme_skipped, r.mme_skipped)));
+        }
+        Ok(())
+    }
+}
+
+/// Checks the report of every program of a step.
+fn finished(step: impl ExactSizeIterator<Item = Whole>, reports: &[RunReport]) -> Result<(), Failed> {
+    if step.len() != reports.len() {
+        return Err(format!("{} reports of {} programs", reports.len(), step.len()).into());
+    }
+    step.zip(reports).enumerate().try_for_each(|(i, (p, r))| p.check(i, r))
+}
+
+/// Checks the reports of `step`, and counts them.
+fn settle(step: &[&PreparedDag], reports: &[RunReport], drafts: usize) -> Result<(), Error> {
+    finished(step.iter().map(|p| Whole::of(p)), reports)?;
+    count(reports, drafts);
+    Ok(())
+}
+
+/// Runs the programs of a transfer or a readout, each drained before the next. Nothing counts their time.
+pub(crate) fn run_drained(s: &mut DagSession, programs: &[&PreparedDag]) -> Result<(), Error> {
+    let reports = s.run_sequence(programs)?;
+    Ok(finished(programs.iter().map(|p| Whole::of(p)), &reports)?)
+}
+
 /// Runs one program of a step, for an engine that runs them one by one ([`take_reports`]).
 pub(crate) fn run_one(s: &mut DagSession, program: &PreparedDag) -> Result<(), Error> {
-    count(&[s.run_streamed(program)?.report], 0);
-    Ok(())
+    let report = s.run_streamed(program)?.report;
+    settle(&[program], &[report], 0)
 }
 
 /// Runs the programs of a prompt tile, one streamed behind the other ([`take_reports`]).
 pub(crate) fn run_tile(s: &mut DagSession, programs: &[&PreparedDag]) -> Result<(), Error> {
     let reports: Vec<_> = s.run_sequence_streamed(programs)?.runs.into_iter().map(|r| r.report).collect();
-    count(&reports, 0);
-    Ok(())
+    settle(programs, &reports, 0)
 }
 
 /// Run `seq` as the engine otherwise would (`streamed`: one streamed program, else a drained
@@ -374,7 +436,7 @@ pub(crate) fn run_reported(s: &mut DagSession, seq: &[&PreparedDag], streamed: b
 
 fn run_counted(s: &mut DagSession, seq: &[&PreparedDag], drafts: usize, streamed: bool, what: &str) -> Result<Vec<RunReport>, Error> {
     let reports = run_timed(s, seq, streamed, what)?;
-    count(&reports, drafts);
+    settle(seq, &reports, drafts)?;
     Ok(reports)
 }
 
@@ -677,6 +739,30 @@ mod tests {
                 let (own, there) = (own.map(shown), shown(counted));
                 assert_eq!((own, lanes), if one { (Some(there), nothing.clone()) } else { (None, there) });
             }
+        }
+    }
+
+    #[test]
+    fn a_step_counts_only_when_every_part_of_it_finished() {
+        let none = Duration::ZERO;
+        let of = |sobs: [u32; 4], credits| {
+            let mut all = [0; 8];
+            all[..4].copy_from_slice(&sobs);
+            RunReport { sobs: all, compute_increments: credits, doorbell: none, submit_to_drain: none, mme_patched: 0, mme_skipped: 0, mme_passthrough: 9 }
+        };
+        let step = [Whole { signals: [4, 24, 0, 0], credits: 3, routed: false }, Whole { signals: [4, 0, 8, 0], credits: 1, routed: true }];
+        let whole = [of([4, 24, 0, 0], 4), RunReport { mme_patched: 3, mme_skipped: 1, ..of([4, 0, 8, 0], 1) }];
+        let ran = |reports: &[RunReport]| finished(step.into_iter(), reports);
+        assert!(ran(&whole).is_ok());
+        assert!(ran(&whole[..1]).is_err(), "a program without its report");
+        let stray = RunReport { sobs: [4, 24, 0, 0, 0, 1, 0, 0], ..whole[0] };
+        for first in [of([3, 24, 0, 0], 3), of([4, 23, 0, 0], 3), of([4, 24, 0, 0], 2), stray] {
+            // (the card may still be at work: it stays closed)
+            assert!(ran(&[first, whole[1]]).unwrap_err().closed_as_usual().is_err(), "{first:?}");
+        }
+        for (mme_patched, mme_skipped) in [(1, 0), (0, 1)] {
+            let refused = ran(&[RunReport { mme_patched, mme_skipped, ..whole[0] }, whole[1]]).unwrap_err();
+            assert!(refused.closed_as_usual().is_ok(), "the step is over: the model loads again");
         }
     }
 

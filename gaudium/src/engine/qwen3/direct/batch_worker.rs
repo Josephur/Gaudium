@@ -1,4 +1,4 @@
-//! Worker subprocess for routed multi-lane dense Qwen3 Direct-SCAL serving (`--parallel 2..=64`).
+//! Worker subprocess of several lanes of the Qwen3 family on Direct-SCAL (`--parallel 2..=64`).
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use super::engine;
@@ -20,6 +20,12 @@ const PROFILE: WorkerProfile = WorkerProfile {
     environment: Environment::Stock,
 };
 
+/// The worker of a model: one with routed experts opens on the images that route them.
+// TODO(rusty-bends-overhaul): a worker that routes experts never opens the stock MME image.
+fn profile(moe: bool) -> WorkerProfile {
+    WorkerProfile { environment: if moe { Environment::Routed } else { Environment::Stock }, ..PROFILE }
+}
+
 /// Starts the worker of several lanes, on the staged NIC profile `nic` if one is given.
 pub(crate) fn start_with_grant(
     cfg: &EngineConfig,
@@ -31,10 +37,19 @@ pub(crate) fn start_with_grant(
     let images = vision.is_some();
     // (the worker keeps the positions and has the shelves it is told)
     let cfg = &engine::kept_config(cfg, nic.is_some())?;
-    let taps = engine::taps_of(cfg)?;
+    let taps = engine::taps_of(cfg, nic.is_some())?;
     let taps = taps.as_ref().map(|plan| Ask::selected(Some(plan), cfg.probes_file.as_deref())).transpose().map_err(|e| e.to_string())?;
-    let features = Features { staged: nic, taps, vision, lanes_media: true, lanes_taps: true, ..Default::default() };
-    direct_batch_worker::start_featured(PROFILE, cfg, h6, features, grant, |cfg, _| {
+    let moe = crate::engine::model_spec(&cfg.model_dir)?.is_moe();
+    // (the worker plans what is settled here: the one width that several lanes verify together)
+    let drafter = engine::drafting(cfg)?;
+    let mut cfg = cfg.clone();
+    if let (Some(setup), Some(d)) = (&mut cfg.spec, &drafter) {
+        setup.draft_k = d.draft_k.clone();
+    }
+    let cfg = &cfg;
+    // (the images that route experts are the ones with taps too, in a copy with more room for commands)
+    let features = Features { drafter, lanes_draft: true, staged: nic.filter(|_| !moe), taps, vision, lanes_media: true, lanes_taps: true, ..Default::default() };
+    direct_batch_worker::start_featured(profile(moe), cfg, h6, features, grant, |cfg, _| {
         let report = engine::serving_plans(cfg, nic.is_some(), Some(images))?.pop().ok_or("missing Direct plan")?;
         let total = report.total_bytes();
         // (the weights' format goes to the worker with it)
@@ -52,5 +67,6 @@ fn batch_wire_qwen3_profile_preserved() {
     assert_eq!(PROFILE.worker_arg, "--q3-direct-batch-worker");
     assert_eq!(PROFILE.long_name, "Qwen3.8 Direct batch");
     assert_eq!(PROFILE.short_name, "Q3");
-    assert!(PROFILE.environment == Environment::Stock && PROFILE.dense_conversion);
+    assert!(profile(false).environment == Environment::Stock && PROFILE.dense_conversion);
+    assert!(profile(true).environment == Environment::Routed && profile(true).version == PROFILE.version);
 }

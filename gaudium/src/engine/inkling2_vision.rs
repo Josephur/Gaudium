@@ -2233,7 +2233,7 @@ fn ikv_dump(
 
 #[cfg(test)]
 #[path = "inkling2_vision_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 // The tower of a GGUF model: its projector file.
 #[path = "inkling2_vision_gguf.rs"]

@@ -17,6 +17,7 @@
 use super::kernels::{self, Call, View};
 use crate::engine::direct_experts::{pieces::{self, Pieced}, Step};
 use crate::engine::direct_dense;
+use crate::engine::direct_steer::{DOSE_CELL_BYTES, DOSE_ELEMS};
 use crate::synapse::ffi::SynDataType as Ty;
 use crate::synapse::graph::{GraphBuilder, NodeId, NodeIoView};
 use g2cf_exec::{arena::Span, packets::dag::Operation};
@@ -83,11 +84,19 @@ pub(crate) struct Matrix {
     pub slices: u32,
 }
 
+/// Persistent buffer names used when `--steer` is configured on Inkling 2 Direct.
+pub(crate) const STEER_IN: &str = "steer_in";
+pub(crate) const STEER_DIR: &str = "steer_dir";
+pub(crate) const STEER_DOSE: &str = "steer_dose";
+pub(crate) const STEER_OUT: &str = "steer_out";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Work {
     Tpc(Call),
     Matrix(Matrix),
     Experts(Experts),
+    /// Shared `gaudium_steer` residual projection (`rows = rows_per_slot * slots`).
+    Steer { rows: u32, slots: u32 },
 }
 
 /// The routed experts of one application: rows, ids and weights of their routes and the two
@@ -451,6 +460,144 @@ pub(crate) fn lower_with(g: &GraphBuilder, transient: &dyn Fn(&str) -> bool) -> 
         return Err(format!("weight {n} is read both as [N, K] and as [K, N]"));
     }
     Ok(out)
+}
+
+/// Inserts one `gaudium_steer` projection right after the unique writer of `A{app}_out` in a
+/// decode or multi-lane step graph: the writer is redirected to persistent [`STEER_IN`] (preserving
+/// the unsteered residual for `GAUDIUM_STEER_VERIFY=1` and future step taps), and `A{app}_steer`
+/// immediately projects [`STEER_IN`] into `A{app}_out` before every downstream reader.
+// TODO(rusty-bends-overhaul): `A{app}_out` has a single whole-buffer writer with no earlier reader;
+// redirecting that writer to `steer_in` and inserting `A{app}_steer` at `w + 1` leaves every
+// downstream consumer reading the projected residual and `steer_in` holding the exact unsteered rows.
+pub(crate) fn inject_steer(l: &mut Lowered, app: usize, hid: u64, slots: u32) -> Result<(), String> {
+    if hid == 0 || !hid.is_multiple_of(128) || slots == 0 {
+        return Err(format!("invalid steering geometry: hid={hid}, slots={slots}"));
+    }
+    let out_name = format!("A{app}_out");
+    let out_idx = l
+        .buffers
+        .iter()
+        .position(|b| b.name == out_name)
+        .ok_or_else(|| format!("steer: step graph has no buffer {out_name}"))?;
+    let out_buf = &l.buffers[out_idx];
+    if !out_buf.persistent {
+        return Err(format!("steer: {out_name} must be persistent"));
+    }
+    let row_bytes = 2 * hid;
+    if out_buf.bytes == 0 || !out_buf.bytes.is_multiple_of(row_bytes) {
+        return Err(format!("steer: {out_name} size {} is not a multiple of row bytes {row_bytes}", out_buf.bytes));
+    }
+    let rows_u64 = out_buf.bytes / row_bytes;
+    if !rows_u64.is_multiple_of(u64::from(slots)) {
+        return Err(format!("steer: {out_name} has {rows_u64} rows, not divisible by {slots} slots"));
+    }
+    let rows = u32of(rows_u64, "steer rows")?;
+    let out_bytes = out_buf.bytes;
+
+    let writers: Vec<usize> = l
+        .ops
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| op.outputs.iter().any(|v| v.buffer == out_idx))
+        .map(|(i, _)| i)
+        .collect();
+    if writers.is_empty() {
+        return Err(format!("steer: no writer of {out_name}"));
+    }
+    // Every writer writes a disjoint slice of `out_name`, together covering `[0..out_bytes)` once
+    // (1 whole-buffer writer on 1 lane, `slots` contiguous per-lane slice writers on `slots` lanes).
+    let mut covered: Vec<(u64, u64)> = writers
+        .iter()
+        .flat_map(|&w| l.ops[w].outputs.iter().filter(|v| v.buffer == out_idx).map(|v| (v.offset, v.offset + v.bytes)))
+        .collect();
+    covered.sort_unstable();
+    let mut pos = 0u64;
+    for &(lo, hi) in &covered {
+        if lo != pos || hi <= lo {
+            return Err(format!("steer: writers of {out_name} do not partition 0..{out_bytes} cleanly ({covered:?})"));
+        }
+        pos = hi;
+    }
+    if pos != out_bytes {
+        return Err(format!("steer: writers of {out_name} cover {pos} of {out_bytes} bytes"));
+    }
+    let last_w = *writers.last().expect("writers non-empty");
+    if l.ops[..=last_w].iter().any(|op| op.inputs.iter().any(|v| v.buffer == out_idx)) {
+        return Err(format!("steer: {out_name} is read before or during its writer {}", l.ops[last_w].node));
+    }
+
+    let in_idx = l.buffers.len();
+    l.buffers.push(Buffer { name: STEER_IN.into(), bytes: out_bytes, persistent: true });
+    let dir_idx = l.buffers.len();
+    l.buffers.push(Buffer { name: STEER_DIR.into(), bytes: 4 * hid, persistent: true });
+    let dose_bytes = DOSE_CELL_BYTES * u64::from(slots);
+    let dose_idx = l.buffers.len();
+    l.buffers.push(Buffer { name: STEER_DOSE.into(), bytes: dose_bytes, persistent: true });
+
+    for &w in &writers {
+        for v in &mut l.ops[w].outputs {
+            if v.buffer == out_idx {
+                v.buffer = in_idx;
+            }
+        }
+    }
+    let steer_op = Op {
+        node: format!("A{app}_steer"),
+        work: Work::Steer { rows, slots },
+        inputs: vec![
+            Operand { buffer: in_idx, offset: 0, dims: vec![hid, rows_u64], bytes: out_bytes, dtype: Ty::Bf16 },
+            Operand { buffer: dir_idx, offset: 0, dims: vec![hid], bytes: 4 * hid, dtype: Ty::Float },
+            Operand { buffer: dose_idx, offset: 0, dims: vec![DOSE_ELEMS, u64::from(slots)], bytes: dose_bytes, dtype: Ty::Float },
+        ],
+        outputs: vec![
+            Operand { buffer: out_idx, offset: 0, dims: vec![hid, rows_u64], bytes: out_bytes, dtype: Ty::Bf16 },
+        ],
+    };
+    l.ops.insert(last_w + 1, steer_op);
+    for (a, b) in &mut l.control {
+        if *a > last_w {
+            *a += 1;
+        }
+        if *b > last_w {
+            *b += 1;
+        }
+    }
+    Ok(())
+}
+
+/// One-op lowered prompt steering pass: reads persistent [`STEER_IN`], [`STEER_DIR`], and
+/// [`STEER_DOSE`] (1 slot) and writes [`STEER_OUT`] (bound to `Slot::Src(steer_app + 1)`).
+// TODO(rusty-bends-overhaul): single-op graph with disjoint persistent buffers matching STEER_KERNEL.
+pub(crate) fn prompt_steer(hid: u64, rows: u64) -> Result<Lowered, String> {
+    if hid == 0 || !hid.is_multiple_of(128) || rows == 0 {
+        return Err(format!("invalid prompt steering geometry: hid={hid}, rows={rows}"));
+    }
+    let rows_u32 = u32of(rows, "prompt steer rows")?;
+    let act_bytes = 2 * hid * rows;
+    let dir_bytes = 4 * hid;
+    let dose_bytes = DOSE_CELL_BYTES;
+    Ok(Lowered {
+        buffers: vec![
+            Buffer { name: STEER_IN.into(), bytes: act_bytes, persistent: true },
+            Buffer { name: STEER_DIR.into(), bytes: dir_bytes, persistent: true },
+            Buffer { name: STEER_DOSE.into(), bytes: dose_bytes, persistent: true },
+            Buffer { name: STEER_OUT.into(), bytes: act_bytes, persistent: true },
+        ],
+        ops: vec![Op {
+            node: "prompt_steer".into(),
+            work: Work::Steer { rows: rows_u32, slots: 1 },
+            inputs: vec![
+                Operand { buffer: 0, offset: 0, dims: vec![hid, rows], bytes: act_bytes, dtype: Ty::Bf16 },
+                Operand { buffer: 1, offset: 0, dims: vec![hid], bytes: dir_bytes, dtype: Ty::Float },
+                Operand { buffer: 2, offset: 0, dims: vec![DOSE_ELEMS, 1], bytes: dose_bytes, dtype: Ty::Float },
+            ],
+            outputs: vec![
+                Operand { buffer: 3, offset: 0, dims: vec![hid, rows], bytes: act_bytes, dtype: Ty::Bf16 },
+            ],
+        }],
+        control: Vec::new(),
+        transposed: BTreeMap::new(),
+    })
 }
 
 fn bf(s: Span, pitch: u32) -> Bf16Matrix {

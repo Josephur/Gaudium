@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     engine::qwen4::direct::device::Lease,
-    nic::{layout as fw, start::check_image},
+    nic::{layout as fw, options, start::check_image},
     synapse::scal_fw::STOCK_DIR,
 };
 use g2cf_exec::{
@@ -104,20 +104,35 @@ pub(crate) fn open(
 /// its calibration gave none), each with its recorded reason. One profile serves
 /// every model of a server, so such a model must not stop the others from starting.
 pub(crate) fn require_profile(plan: Option<&DirectPlan>, profile: bool, flag: &str) -> std::result::Result<(), String> {
-    needs_profile(&plan.map_or_else(Vec::new, DirectPlan::asked), profile, flag)
+    needs_profile(&plan.map_or_else(Vec::new, DirectPlan::asked), profile, &format!("add {flag} <dir>"))
 }
 
-/// `asked`: the options that asked for the readers.
+/// The readers of a load that routes experts. Its worker opens on the images of one folder, and the
+/// readers' own must be in it beside the one that routes (`nic`). Without it the model is served
+/// without readers beside other models, which the log and `/props` say, and refused alone
+/// ([`options::leave_off`]).
+// TODO(rusty-bends-overhaul): no load plans a reader whose image its worker does not have.
+pub(crate) fn on_routed_images(plan: Option<DirectPlan>, nic: bool) -> std::result::Result<Option<DirectPlan>, String> {
+    const ADD: &str = "add --direct-nic <dir> and name a folder with this engine's MME image and the NIC image (a --q4-direct-nic profile) in GAUDIUM_DIRECT_ROUTED_PROFILE";
+    let Some(plan) = plan else { return Ok(None) };
+    let asked = plan.asked();
+    match needs_profile(&asked, nic, ADD) {
+        Ok(()) => Ok(Some(plan)),
+        Err(why) => options::leave_off(plan.model().family, &asked, &why).map(|()| None),
+    }
+}
+
+/// `asked`: the options that asked for the readers; `add`: what gives them their profile.
 // TODO(rusty-bends-overhaul): no load that plans a reader starts without a
 // profile, and the refusal names every option it is for and the one to add.
-fn needs_profile(asked: &[&str], profile: bool, flag: &str) -> std::result::Result<(), String> {
+fn needs_profile(asked: &[&str], profile: bool, add: &str) -> std::result::Result<(), String> {
     let (options, need, them) = match asked {
         _ if profile => return Ok(()),
         [] => return Ok(()),
         [one] => (one.to_string(), "needs", "it"),
         [rest @ .., last] => (format!("{} and {last}", rest.join(", ")), "need", "them"),
     };
-    Err(format!("{options} {need} a staged NIC profile: add {flag} <dir>, or leave {them} out"))
+    Err(format!("{options} {need} a staged NIC profile: {add}, or leave {them} out"))
 }
 
 pub(crate) fn preflight(root: &Path) -> std::result::Result<(), String> {
@@ -149,7 +164,7 @@ mod tests {
 
     #[test]
     fn a_profile_may_stay_idle_but_planned_taps_never_run_without_one() {
-        let of = |asked: &[&str], profile| needs_profile(asked, profile, "--direct-nic");
+        let of = |asked: &[&str], profile| needs_profile(asked, profile, "add --direct-nic <dir>");
         let all = ["--context-radar", "--mind-reader", "--observatory"];
         for (asked, names, them) in [
             (&all[..1], "--context-radar needs", "it"),

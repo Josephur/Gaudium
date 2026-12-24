@@ -8,9 +8,9 @@ Keep the installed images in place.
 | Entry point | Execution and firmware | Coverage |
 | --- | --- | --- |
 | Ordinary `--serve` and `--generate` | Wave MME or MME passthrough, with the existing scheduler and optional Gaudium NIC firmware | Normal model loading, drafting, concurrent requests and server features |
-| `--generate --q3-direct` and `--serve --q3-direct` | Direct-SCAL with the stock compute profile and optional Gaudium NIC firmware | Qwen3.8-27B, BF16 or FP8 (and Qwen3-8B, BF16 or FP8 with BF16 K/V, and Qwen3.6-35B-A3B, BF16 or FP8 with BF16 K/V, text and images on one lane at K=0 or with DFlash2), K=0, DSpine, DFlash2 or a DFusion seed, a context that is a multiple of 4096 up to 262144 and on-card or host vision on one lane. `--serve` also runs several lanes (`--parallel`) at K=0, on Qwen3.8-27B with images and videos |
-| `--generate --q4-direct` and `--serve --q4-direct` | Direct-SCAL with Compact MME or G2R1. Block verification uses Reports and the token plan. | Qwen4-35B-A3B in BF16, or converted with `--precision fp8` or `hybrid-moe-fp8`, or its FP8 release, with DFlash2, a DFusion seed or no drafter (K=0), up to 1048576 positions and on-card or host vision on one lane. `--serve` also runs 2 to 64 text lanes in the same formats (`--parallel`), with DFlash2 or without a drafter. Captures and other plans read one row a step in BF16 at 4096 text positions. |
-| `--generate --mg-direct` and `--serve --mg-direct` | Direct-SCAL with the stock compute profile | BF16 (or `--precision fp8` dense-weight) Muse-Glimmer-1.5-30B, K=0, matching assistant or DFusion seed, up to 1048576 positions and on-card or host vision on one lane. `--serve` also runs 2 to 64 lanes (`--parallel`) of text, images and videos at K=0 |
+| `--generate --q3-direct` and `--serve --q3-direct` | Direct-SCAL with the stock compute profile and optional Gaudium NIC firmware | Qwen3.8-27B, BF16 or FP8 (and Qwen3-8B, BF16 or FP8, and Qwen3.6-35B-A3B, BF16 or FP8 with BF16 K/V, text and images on one lane at K=0 or with DFlash2, or on 2, 3, 4 or 8 lanes at K=0), K=0, DSpine, DFlash2 or a DFusion seed, a context that is a multiple of 4096 up to 262144 and on-card or host vision on one lane. `--serve` also runs several lanes (`--parallel`), up to 64 at K=0 and up to 8 with DSpine or DFlash2, on Qwen3.8-27B and Qwen3.6-35B-A3B with images and videos (the latter without a drafter) |
+| `--generate --q4-direct` and `--serve --q4-direct` | Direct-SCAL with Compact MME or G2R1. Block verification uses Reports and the token plan. | Qwen4-35B-A3B in BF16, or converted with `--precision fp8` or `hybrid-moe-fp8`, or its FP8 release, with DFlash2, a DFusion seed or no drafter (K=0), up to 1048576 positions on one lane. `--serve` also runs 2 to 64 lanes in the same formats (`--parallel`), with DFlash2 or without a drafter. One lane and several take text, images and videos (on-card or host vision). Captures and other plans read one row a step in BF16 at 4096 text positions. |
+| `--generate --mg-direct` and `--serve --mg-direct` | Direct-SCAL with the stock compute profile | BF16 (or `--precision fp8` dense-weight) Muse-Glimmer-1.5-30B, K=0, matching assistant or DFusion seed, up to 1048576 positions and on-card or host vision on one lane. `--serve` also runs 2 to 64 lanes (`--parallel`) of text, images and videos at K=0, and up to 16 with the assistant |
 | `--q4-v5-experts` and `--q4-v5-readout` | V5 owner with a separate scheduler, MME, TPC and eDMA image set | Numerical qualification of the eight-expert group and full output head from private captures |
 
 [DFusion](dfusion.md) can adapt the matching drafter or learn a seed on
@@ -148,10 +148,25 @@ stock ones. A server that runs both names the Reports profile in
 `config.json` and the images in `images/`. Context radar, mind reader and
 observatory need the Gaudium NIC image in that directory as well (a
 `--q4-direct-nic` profile has both), beside `--direct-nic` for the server.
-Without the NIC image this model runs without them.
+Beside other models this model runs without them where that image is missing:
+one line of the log and `/props` name what to add. A server of this model
+alone does not start with a display it cannot show.
+
+On several lanes this model runs a step of all lanes as one program, and has a
+step of its own for each lane that is the only one with a reply to write, over
+views of 4 pages (16,384 positions) and more. These programs need the 224 MiB
+of commands described below for Inkling 2, and take 96 MiB more HBM. Without
+the larger area, or where the pages end, a load leaves out the lanes' own steps
+first, then shorter views, and last it runs a step in many programs, which is
+correct but about twice as slow. This helps only where the commands have no
+room: a load that takes more HBM than is free is refused, with the numbers. The
+log line `[q3-batch]` names what it has. A load with a steering direction has no
+steps of a lane alone.
 
 Inkling 2 Mini (`--ik2-direct`) needs the same profile, and runs with or
-without the NIC image in it. With several lanes it prepares steps for each lane
+without the NIC image in it, by the same rule. With that image and
+`--direct-nic` it has the context radar, the mind reader and the observatory,
+on one lane and on several. With several lanes it prepares steps for each lane
 and for all of them, which takes more than the 128 MiB of commands of that
 configuration. The server then gives its worker 224 MiB, at the cost of 96 MiB
 of HBM. For a profile with the NIC image it makes a private copy in the
@@ -610,6 +625,10 @@ table, else in BF16. The load log says so. The layers its own table marks
 `bf16` keep their feed-forward block in BF16. With `--parallel` Qwen3-8B runs
 its lanes in BF16 without a drafter, each up to 131,072 positions as one
 lane does.
+With FP8 weights either Qwen3 model keeps its keys in BF16 and its values in
+FP8, on one lane and on several. `--kv-cache <id>=bf16` keeps the values in BF16
+too, and `--kv-cache <id>=fp8` both in FP8. The load log, `GET /slots` and the
+model description name the format. A prompt saved in one is not read in another.
 The lanes of either Qwen3 model read a prompt in the tiles one lane reads it
 in, up to 512 tokens each, with a decode step of the other lanes after every
 tile. The tiles run on caches of their own, one lane's K/V beside those of

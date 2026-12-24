@@ -36,7 +36,7 @@ pub(super) fn props_member(on: bool) -> String {
 /// What `gaudium.ignored` says of a request that asked for drafts and gets none.
 pub(super) fn not_shown(offered: bool) -> &'static str {
     if offered {
-        "gaudium_ghost (not applied: drafts are shown on a streamed chat reply of one choice that runs alone)"
+        "gaudium_ghost (not applied: drafts are shown on a streamed chat reply of one choice)"
     } else {
         "gaudium_ghost (not applied: /props offers no ghost_drafts for this model)"
     }

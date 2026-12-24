@@ -145,6 +145,8 @@ impl HostTier {
                 sum_ms: 0.0,
             });
             self.end_behind(&mut store, false);
+        } else if self.verbose {
+            eprintln!("[cache-ram] a prompt of {} rows is not saved: host memory has no room for it", pc_boundary(upto, tile));
         }
         store.settle();
         cache.publish(&store);
@@ -312,6 +314,14 @@ impl HostTier {
     /// Whether something of a prompt behind is left that its conversation cannot do without.
     pub(super) fn behind_must(&self) -> bool {
         self.behind.as_ref().is_some_and(|b| b.next(Goal::Must(0)).is_some())
+    }
+
+    /// The bytes of that.
+    pub(super) fn behind_rest(&self) -> u64 {
+        self.behind.as_ref().map_or(0, |b| {
+            let states = b.left.iter().filter(|s| b.must.contains(&s.0)).count() as u64;
+            hc_new_tiles(b.upto, b.tiles).saturating_mul(self.rows.tile_bytes()).saturating_add(states * self.state_bytes)
+        })
     }
 
     /// Another prompt is to take the place of the one behind: what its conversation cannot do without goes to

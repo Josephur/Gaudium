@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const MAX_TEXT: usize = 16 * 1024;
+const MAX_TEXT: usize = 48 * 1024;
 /// Rows of one readout group: the widest committed block of a step.
 pub(crate) const MAX_GROUP: usize = 16;
 
@@ -74,6 +74,8 @@ fn real(input: &mut impl Read) -> io::Result<f64> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Ask {
     pub observatory: bool,
+    /// Shared watch-timestamp file created by the parent when `observatory` is on.
+    pub observatory_watch: Option<PathBuf>,
     pub radar: bool,
     pub radar_layer: Option<u64>,
     pub probes: Option<PathBuf>,
@@ -83,6 +85,7 @@ impl Ask {
     /// What `plan` runs for a model whose probes are in `probes`.
     pub(crate) fn selected(plan: Option<&DirectPlan>, probes: Option<&Path>) -> io::Result<Self> {
         let o = options::get();
+        let observatory = plan.is_some_and(|p| p.observe);
         let radar = plan.is_some_and(|p| p.radar_unit().is_some());
         let probes = if plan.is_some_and(|p| p.probe_unit().is_some()) {
             Some(probes.ok_or_else(|| bad("missing probe file"))?.to_path_buf())
@@ -90,7 +93,8 @@ impl Ask {
             None
         };
         Ok(Self {
-            observatory: plan.is_some_and(|p| p.observe),
+            observatory,
+            observatory_watch: observatory.then(crate::observatory::watch_path).flatten(),
             radar,
             radar_layer: o.radar_layer.filter(|_| radar),
             probes,
@@ -104,6 +108,10 @@ impl Ask {
         if let Some(path) = &self.probes {
             text(out, path.as_os_str().as_bytes())?;
         }
+        out.write_all(&[self.observatory_watch.is_some() as u8])?;
+        if let Some(path) = &self.observatory_watch {
+            text(out, path.as_os_str().as_bytes())?;
+        }
         Ok(())
     }
 
@@ -113,8 +121,12 @@ impl Ask {
         let probes = flag(input)?
             .then(|| bytes(input).map(|b| OsString::from_vec(b).into()))
             .transpose()?;
+        let observatory_watch = flag(input)?
+            .then(|| bytes(input).map(|b| OsString::from_vec(b).into()))
+            .transpose()?;
         Ok(Self {
             observatory,
+            observatory_watch,
             radar,
             radar_layer: (radar && layer != u64::MAX).then_some(layer),
             probes,
@@ -123,6 +135,7 @@ impl Ask {
 
     /// The worker's process options: these features and no other.
     pub(crate) fn configure(self) {
+        crate::observatory::set_watch_path(self.observatory_watch);
         options::configure(options::Options {
             observatory: self.observatory,
             radar: self.radar,
@@ -440,6 +453,7 @@ mod tests {
             Ask::default(),
             Ask {
                 observatory: true,
+                observatory_watch: Some("/dev/shm/gaudium-obs-watch-42.bin".into()),
                 radar: true,
                 radar_layer: Some(39),
                 probes: Some("/probes/a b.json".into()),

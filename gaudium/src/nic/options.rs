@@ -340,6 +340,29 @@ pub fn note_off(flag: &'static str, why: String) {
     let _ = note(Ok(Some(Unavailable { flag, why })));
 }
 
+/// Leaves `flags`, which were asked for, off for the `model` of the load running now, all for the
+/// same reason: beside other models one line of the log and `/props` name it, and a process that
+/// serves this model alone ends the load with it.
+pub(crate) fn leave_off(model: &str, flags: &[&'static str], why: &str) -> Result<(), String> {
+    let off = left_off(several_models(), flags, why)?;
+    let mut notes = LOAD_NOTES.lock().unwrap();
+    let before = notes.len();
+    for u in off {
+        if !notes.iter().any(|n| n.flag == u.flag) {
+            notes.push(u);
+        }
+    }
+    if notes.len() > before {
+        eprintln!("[nic] {model} is served without what was asked for: {why}");
+    }
+    Ok(())
+}
+
+// TODO(rusty-bends-overhaul): a feature that was asked for runs, is noted as off, or ends the load.
+fn left_off(several: bool, flags: &[&'static str], why: &str) -> Result<Vec<Unavailable>, String> {
+    flags.iter().filter_map(|&flag| decide_with(several, flag, v::NcFeature::NfEngine, true, why.into()).transpose()).collect()
+}
+
 /// A feature asked for that a model is served without, and why: the server shows it in `/props`
 /// and the Web UI, so that a feature is never silently absent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -709,6 +732,15 @@ mod tests {
         let u = observatory_off(&o, "batch", "no taps").unwrap();
         assert_eq!((u.flag, u.why.as_str()), (OBSERVATORY_FLAG, "--observatory is not supported by the batch engine: no taps"));
         assert_eq!(observatory_off(&Options::default(), "batch", "no taps"), None);
+    }
+
+    #[test]
+    fn what_one_reason_leaves_off_is_noted_for_every_flag_or_ends_the_load() {
+        let flags = [RADAR_FLAG, PROBES_FLAG, OBSERVATORY_FLAG];
+        let noted = left_off(true, &flags, "no image").unwrap();
+        assert_eq!(noted, flags.map(|flag| Unavailable { flag, why: "no image".into() }));
+        assert_eq!(left_off(false, &flags[2..], "no image"), Err("no image".into()));
+        assert_eq!((left_off(true, &[], "no image"), left_off(false, &[], "no image")), (Ok(vec![]), Ok(vec![])));
     }
 
     #[test]

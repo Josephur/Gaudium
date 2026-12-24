@@ -1,14 +1,18 @@
-//! Long attention with bounded command storage. The original one-page
-//! section serves the first 4K positions. Beyond that point each layer
-//! shares a four-page QK/softmax/PV program. Only active groups run.
-//! A prompt tile's last group computes only the pages its rows reach.
-//! Per-page sums, maxima and unnormalised values are folded once in
-//! chronological order using the original attention reduction.
+//! Attention over a long context with bounded command storage. The one-page sections serve the first
+//! 4,096 positions. Past them the layers of a prompt tile share a program of scores, softmax and
+//! values over four pages, and only the groups its rows reach run. A tile's last group computes only
+//! the pages its rows reach. Per-page sums, maxima and unnormalised values are folded once, in
+//! chronological order. A reply step past the first page is one program or a few with every layer's
+//! attention in them (`step::whole`), whose areas are cut here.
 use super::*;
-use crate::engine::direct_pages::grid::{opt_out, part, PageGrid, RetainedTracker};
+pub(super) use crate::engine::direct_pages::grid::part;
+use crate::engine::direct_pages::{
+    grid::{opt_out, PageGrid},
+    joint::{Attend, Heads, Numbers, Slots, PAGE},
+};
 use crate::engine::qwen3::direct::{
     commands::Forms,
-    geometry::{Geometry, Heads},
+    geometry::Geometry,
     layout::{Layout, Views},
     KV_CHUNK,
 };
@@ -19,17 +23,21 @@ use std::sync::OnceLock;
 
 mod half;
 const N: u64 = 4;
-/// The fewest rows of a score product read in blocks of rows (`Fp32Gemm::with_row_block`).
-const ROW_BLOCK: u32 = 96;
+const _: () = assert!(PAGE == KV_CHUNK);
 /// K/V heads of the paired 512-row tiles, of 256 channels with six query heads each. The plain
 /// pipeline takes any [`Heads`].
 const HEADS: u64 = 4;
 const WIDE: Heads = Heads { kv: HEADS, queries: 6, width: 256 };
-/// The other heads of the halved pipeline (`half`): eight of 128 channels with four query heads each.
+/// The other heads of the attention over FP8 values: eight of 128 channels with four query heads each.
 const NARROW: Heads = Heads { kv: 8, queries: 4, width: 128 };
-/// Whether the halved pipeline has kernels for heads of these sizes.
+/// Whether the attention over FP8 values has kernels for heads of these sizes.
 pub(in super::super) fn halved(heads: Heads) -> bool {
     [WIDE, NARROW].contains(&heads)
+}
+/// Whether the attention of `m` takes FP8 K/V: its prompt tiles do as over FP8 values.
+// TODO(rusty-bends-overhaul): no model is admitted with K/V its prompt tiles have no kernels for.
+pub(in super::super) fn takes_kv8(m: &crate::model_spec::ModelSpec) -> bool {
+    m.n_kv_heads > 0 && halved(Heads { kv: m.n_kv_heads.into(), queries: (m.n_heads / m.n_kv_heads).into(), width: m.head_dim.into() })
 }
 /// Whether two 512-row tiles over heads of these sizes run one layer apart, with the compact
 /// statistics and the staged diagonal page, whose kernels are built for them.
@@ -39,14 +47,6 @@ pub(in super::super) fn pairs(heads: Heads) -> bool {
 /// Rows of one group of paged attention: `N` pages of 4,096 keys.
 pub(in super::super) const GROUP_ROWS: u64 = KV_CHUNK * N;
 const ROWS: u64 = GROUP_ROWS;
-/// Bytes of one group of a BF16 K or V cache.
-const fn bank16(h: Heads) -> u64 {
-    ROWS * h.kv * h.width * 2
-}
-/// Bytes of one group of a layer's K or V cache.
-fn bank(l: &Layout) -> u64 {
-    ROWS * l.kv_row()
-}
 const LINE: u64 = 128;
 const WIDTHS: [u32; 7] = [1, 8, 16, 64, 128, 256, 512];
 /// The page grid of K/V caches of `kv_rows` rows, whole groups of the served context.
@@ -65,74 +65,34 @@ fn groups_of(l: &Layout) -> u64 {
 // Per active group retain only partial values and statistics.
 // TODO(rusty-bends-overhaul): the workspace of `groups` groups holds every group's cursor line and
 // fold slot once, and the 262,144-position layout keeps its 16-group extent.
-const fn required(t: u64, groups: u64, h: Heads) -> u64 {
-    let [query, out, score, stats] = extents(t, h);
-    (groups + 1) * LINE
-        + bank16(h) * 2
-        + query
-        + out
-        + score
-        + score / 2
-        + (groups + 1) * N * (out + stats)
+const fn required(t: u64, groups: u64, a: Attend) -> u64 {
+    let [query, out, score, prob, stats] = extents(t, a);
+    (groups + 1) * LINE + ROWS * (a.key_row() + a.value_row()) + query + out + score + prob + (groups + 1) * N * (out + stats)
 }
-/// Bytes of the queries (BF16), the answer, one group's FP32 scores and one page's statistics (a
-/// maximum and a sum of 64 lanes each) of a tile of `t` rows.
-const fn extents(t: u64, h: Heads) -> [u64; 4] {
+/// Bytes of the queries, the answer, one group's scores and its probabilities, and one page's
+/// statistics (a maximum and a sum of 64 lanes each) of a tile of `t` rows.
+const fn extents(t: u64, a: Attend) -> [u64; 5] {
+    let (h, n) = (a.heads, a.numbers);
     let rows = h.kv * h.queries * t;
-    [rows * h.width * 2, rows * h.width * 4, rows * KV_CHUNK * N * 4, rows * 2 * 64 * 4]
+    let cells = rows * KV_CHUNK * N;
+    [rows * h.width * n.query().bytes(), rows * h.width * 4, cells * n.score().bytes(), cells * n.prob().bytes(), rows * 2 * 64 * 4]
 }
 const _: () = {
     // (as the sizes of the 256-channel heads were first written)
-    let [query, out, score, stats] = extents(512, WIDE);
-    assert!(query == out / 2 && stats == out / 2 && out == 256 * 6 * 512 * 4 * 4 && score == 4096 * 6 * 512 * 4 * 4 * 4);
+    let [query, out, score, prob, stats] = extents(512, Attend { heads: WIDE, numbers: Numbers::Bf16, single: false });
+    assert!(query == out / 2 && stats == out / 2 && out == 256 * 6 * 512 * 4 * 4 && score == 4096 * 6 * 512 * 4 * 4 * 4 && prob == score / 2);
 };
-/// One FP8 probability unit of the 512-row prompt tile: the query heads of one K/V head, 512 rows
-/// each, by one 4096-key page. BF16 scores of half those heads take the same bytes.
-const fn prob_slot(h: Heads) -> u64 {
+/// One score slot of the 512-row prompt tile over FP8 values: BF16 scores of half the query heads of
+/// one K/V head, 512 rows each, by one 4,096-key page.
+const fn score_slot(h: Heads) -> u64 {
     h.queries * 512 * KV_CHUNK
 }
-/// Two probability (or score) slots in SRAM for the 512-row pipeline.
-pub(in super::super) const fn prob_sram(h: Heads) -> u64 {
-    2 * prob_slot(h)
-}
-/// Keep the 512-row tile's probabilities in two alternating SRAM slots
-/// instead of HBM (GAUDIUM_DIRECT_SRAM_PROB=0 opts out). The stored values
-/// are unchanged; only their location and the slot reuse order differ.
-pub(in super::super) fn sram_prob() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    opt_out(&ON, "GAUDIUM_DIRECT_SRAM_PROB")
-}
-/// Use the two SRAM slots of the 512-row pipeline for scores instead of
-/// probabilities (GAUDIUM_DIRECT_SRAM_SCORES=0 opts out). Each head's two
-/// score products of half its query heads run back to back into the two
-/// slots, each half's softmax writes its probabilities to HBM, and one
-/// value product per head follows. Scores no longer make a round trip
-/// through HBM. Rows are independent in every product and kernel, so each
-/// stored value is the one the whole-head pipeline stores.
-pub(in super::super) fn sram_scores() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    opt_out(&ON, "GAUDIUM_DIRECT_SRAM_SCORES")
+/// The two alternating score slots in SRAM of that tile.
+pub(in super::super) const fn score_sram(h: Heads) -> u64 {
+    2 * score_slot(h)
 }
 /// Command pages of an FP8 load beyond the measured total it had before the score halves.
 pub(in super::super) const SPLIT_PAGES: usize = 512;
-/// Retained FP8 copy of one attention layer's V cache of `kv_rows` rows (V / 2, in the PV row
-/// order) for the 512-row pipeline.
-const fn values8_layer(kv_rows: u64, h: Heads) -> u64 {
-    kv_rows * h.kv * h.width
-}
-/// The retained FP8 values of attention layer `layer` in those of all of them.
-// TODO(rusty-bends-overhaul): every attention layer of a model has a part of its own.
-fn values8_of(l: &Layout, all: Span, layer: usize) -> Result<Span> {
-    let at = l.geom.attention.iter().position(|&i| i == layer).ok_or("retained values of a layer without attention")?;
-    part(all, l.geom.attention.len() as u64, at as u64)
-}
-/// Keep an FP8 copy of every attention layer's V cache for 512-row prompt
-/// tiles (GAUDIUM_DIRECT_FP8_VALUES=0 opts out). Each tile converts only
-/// the pages it changed, instead of every program converting its pages.
-pub(in super::super) fn fp8_values() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    opt_out(&ON, "GAUDIUM_DIRECT_FP8_VALUES")
-}
 /// Each 512-row resident job after the first of a tile starts with its
 /// first scores already stored: the job before it computes them at its end,
 /// while the TPCs run that job's last softmax and the MME would otherwise
@@ -144,73 +104,12 @@ pub(in super::super) fn qk_ahead() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     opt_out(&ON, "GAUDIUM_DIRECT_QK_AHEAD")
 }
-/// HBM for the retained FP8 values of a layout (zero without 512-row tiles, and with FP8 K/V,
-/// whose V cache holds those values itself).
-pub(in super::super) fn values8_bytes(l: &Layout) -> u64 {
-    if l.long() && l.tall() && fp8_values() && l.copies_values() {
-        l.geom.attention.len() as u64 * values8_layer(l.kv_rows(), l.geom.heads())
-    } else {
-        0
-    }
-}
-/// The page that holds a 512-row tile starting at `pos`.
-#[allow(dead_code)]
-pub(in super::super) fn page_of(pos: u32) -> u32 {
-    pos / KV_CHUNK as u32
-}
-/// Each 512-row tile converts only its own rows of the retained FP8 values,
-/// and a page's other rows once, when the first tile reaches the page,
-/// instead of its whole page every time (GAUDIUM_DIRECT_VALUE_ROWS=0 opts
-/// out). Every row a tile reads holds the same converted value either way.
-/// A page's rows past the tiles hold the conversion of the cache rows that
-/// the request has not written yet, which do not change until a tile writes
-/// and converts them, and every reader masks them.
-pub(in super::super) fn value_rows() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    opt_out(&ON, "GAUDIUM_DIRECT_VALUE_ROWS")
-}
-/// The conversions of one request's retained FP8 values.
-#[derive(Clone, Copy, Debug, Default)]
-pub(in super::super) struct Values8(RetainedTracker);
-impl Values8 {
-    /// The ranges two paired 512-row tiles at `pos` convert after their own
-    /// key and value writes, in the units of the conversion kernel. Pages
-    /// of the first tile's range are also in the second's.
-    pub(in super::super) fn pair(&mut self, pos: u32) -> [(u32, u32); 2] {
-        self.0.pair(pos, 512, KV_CHUNK as u32, value_rows())
-    }
-    /// The range one unpaired 512-row tile at `pos` converts.
-    pub(in super::super) fn single(&mut self, pos: u32) -> (u32, u32) {
-        self.0.single(pos, 512, KV_CHUNK as u32, value_rows())
-    }
-}
-/// The conversion of a layer's retained FP8 values from a range in the
-/// line after the group cursors: slot `slot` of the row ranges, or the one
-/// page range that both paired tiles read.
-fn convert(lib: &mut Library, dir: &Path, h: Heads, value: Span, line: Span, slot: u32, v8: Span) -> Result<Call> {
-    if h != WIDE {
-        // (the kernels are the same; the listed contracts hold four heads)
-        let [width, kv] = [h.width, h.kv].map(|n| n as u32);
-        let cache = [width, KV_CHUNK as u32, u32::try_from(v8.bytes() / (h.width * KV_CHUNK))?];
-        let (id, params, words) = if value_rows() { ("gaudium_attn_vnat8r", vec![kv, slot], 4) } else { ("gaudium_attn_vnat8p", vec![kv], 2) };
-        return Scratch::shaped(lib, dir, id, &params, &[
-            (Operand::Input(Element::Bf16), &cache, value),
-            (Operand::Input(Element::I32), &[words], line.subspan(0, 4 * u64::from(words))?),
-            (Operand::Output(Element::Fp8_143), &cache, v8),
-        ]);
-    }
-    if value_rows() {
-        Scratch::kernel(lib, dir, "gaudium_attn_vnat8r", &[slot], &[value, line.subspan(0, 16)?, v8])
-    } else {
-        Scratch::kernel(lib, dir, "gaudium_attn_vnat8p", &[], &[value, line.subspan(0, 8)?, v8])
-    }
-}
-/// Issue each paired 512-row tile's query scaling and page conversion at
-/// the end of the section that writes its keys and values, and its fold
-/// at the start of the section that reads the layer's output, instead of
-/// in programs of their own (GAUDIUM_DIRECT_TALL_GLUE=0 opts out). The
-/// same kernels compute the same values from the same inputs; the fold
-/// writes the layer's output directly instead of through a copy.
+/// Issue the fold of each paired 512-row tile at the start of the section
+/// that reads the layer's output, and what its pages wait for at the end of
+/// the one that writes its keys and values, instead of in programs of their
+/// own (GAUDIUM_DIRECT_TALL_GLUE=0 opts out). The attention prep stores the
+/// tile's queries in the attention workspace, and the fold writes the
+/// layer's output directly instead of through a copy.
 pub(in super::super) fn tall_glue() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     opt_out(&ON, "GAUDIUM_DIRECT_TALL_GLUE")
@@ -223,58 +122,51 @@ pub(in super::super) fn device_cursors() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     tall_glue() && opt_out(&ON, "GAUDIUM_DIRECT_DEVICE_CURSORS")
 }
-/// Each paired 512-row tile's query work copies the keys and retained FP8
-/// values of its diagonal page that any of its rows sees to one fixed
-/// place, and one of eight layer-independent programs computes that page
-/// over those keys only, instead of the whole page in place
-/// (GAUDIUM_DIRECT_DIAGONAL=0 opts out). The keys it skips are the masked
-/// ones: their scores never reach a probability, their products add only
-/// zeros, and the fold reads the page's slot in the same order.
-pub(in super::super) fn diagonal_pages(kv8: bool) -> bool {
+/// Each paired 512-row tile's query work copies the keys and FP8 values of
+/// its diagonal page that any of its rows sees to one fixed place, and one
+/// of eight layer-independent programs computes that page over those keys
+/// only, instead of the whole page in place (GAUDIUM_DIRECT_DIAGONAL=0 opts
+/// out). The keys it skips are the masked ones: their scores never reach a
+/// probability, their products add only zeros, and the fold reads the
+/// page's slot in the same order.
+pub(in super::super) fn diagonal_pages() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    tall_glue() && cstat(kv8) && opt_out(&ON, "GAUDIUM_DIRECT_DIAGONAL")
+    tall_glue() && cstat() && opt_out(&ON, "GAUDIUM_DIRECT_DIAGONAL")
 }
 /// Only a tile that starts fewer than this many keys into its diagonal
 /// page stages it. Past this, a tile that also reads earlier pages finishes
 /// its whole diagonal page in place sooner than the staged program does.
 const DIAGONAL_LIMIT: u32 = 2048;
-/// The attention prep of each paired 512-row tile also scales its queries
-/// and stores them in the attention workspace, instead of a separate pass
-/// reading its own query copy after it (GAUDIUM_DIRECT_QUERY_FUSE=0 opts
-/// out). The prep rounds each query to BF16 and then applies the separate
-/// pass's F32 multiply and rounding, so the stored queries are identical.
-pub(in super::super) fn fused_query() -> bool {
+/// The 512-row pipeline over FP8 values stores compact softmax statistics:
+/// the maximum of each 64-row block in one vector and its sums in two,
+/// instead of one vector of each per row (GAUDIUM_DIRECT_CSTAT=0 opts out).
+/// Both of its folds read only those, in the plain fold's order of
+/// operations for every lane, so the output is bit-identical for every
+/// score that is not NaN.
+pub(in super::super) fn cstat() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    opt_out(&ON, "GAUDIUM_DIRECT_QUERY_FUSE")
+    opt_out(&ON, "GAUDIUM_DIRECT_CSTAT")
 }
-/// The split 512-row pipeline stores compact softmax statistics: the
-/// maximum of each 64-row block in one vector and its sums in two, instead
-/// of one vector of each per row (GAUDIUM_DIRECT_CSTAT=0 opts out). Both
-/// of its folds read only those, in the plain fold's order of operations
-/// for every lane, so the output is bit-identical for every score that is
-/// not NaN. It needs FP8 values that outlast a program: the retained ones, or those of FP8 K/V.
-pub(in super::super) fn cstat(kv8: bool) -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    opt_out(&ON, "GAUDIUM_DIRECT_CSTAT") && sram_scores() && sram_prob() && (kv8 || fp8_values())
-}
-/// Whether the 512-row jobs of `groups` groups with these SRAM slots and retained values use the
-/// split pipeline with compact statistics: only while its fold holds a weight for every page.
+/// Whether the 512-row jobs of `groups` groups use the compact statistics: only while their fold
+/// holds a weight for every page.
 // TODO(rusty-bends-overhaul): no compact fold is built for more pages than its VLM weights hold.
-fn compact(h: Heads, sram: Option<Span>, values8: bool, kv8: bool, groups: u64) -> bool {
-    cstat(kv8)
-        && pairs(h)
-        && sram.is_some()
-        && (values8 || kv8)
-        && groups * N <= crate::engine::qwen3::DIRECT_COMPACT_PAGES
+fn compact(a: Attend, groups: u64) -> bool {
+    cstat() && pairs(a.heads) && a.numbers != Numbers::Bf16 && groups * N <= crate::engine::qwen3::DIRECT_COMPACT_PAGES
 }
 /// The queries of the attention workspace of a long layout with 512-row
 /// prompt tiles. Both paired tiles' sections use them in turn.
 pub(in super::super) fn query(l: &Layout, slab: Span) -> Result<Span> {
-    let field = l
-        .fields
-        .get("#attention")
-        .ok_or("no long attention scratch")?;
-    Ok(Scratch::new(slab.subspan(field.offset, field.bytes)?, 512, None, groups_of(l), l.geom.heads())?.query)
+    Ok(Scratch::new(area(l, slab)?, 512, None, groups_of(l), l.attend())?.query)
+}
+/// The attention workspace of a long layout.
+fn area(l: &Layout, slab: Span) -> Result<Span> {
+    let field = l.fields.get("#attention").ok_or("no long attention scratch")?;
+    Ok(slab.subspan(field.offset, field.bytes)?)
+}
+/// The K and the V cache of attention layer `layer`.
+fn caches(v: &Views<'_>, layer: usize) -> Result<[Span; 2]> {
+    let (rows, [key, value]) = (v.layout.kv_rows(), v.layout.kv_row());
+    Ok([v.part(&format!("L{layer}_kcache"), rows * key)?, v.part(&format!("L{layer}_vcache"), rows * value)?])
 }
 /// The calls one paired 512-row tile adds around an attention layer's
 /// pages, each with its list estimate in tenths of a microsecond.
@@ -284,38 +176,23 @@ pub(in super::super) struct Glue {
     /// Before the first reader of the layer's output.
     pub(super) fold: Vec<(Call, u32)>,
 }
-// Measured: about 9 us to scale one tile's queries, 10 us per converted
-// page, and 35 us plus 11 us per page for the fold. One estimate serves
+// Measured: 35 us plus 11 us per page for the fold. One estimate serves
 // every position: 220 us (about 17 pages) ran best at 8K, 32K and 128K.
 // The cursors are one scalar pass of a few hundred cycles.
-const QUERY_COST: u32 = 90;
 const CURSOR_COST: u32 = 10;
 // The staged diagonal page: up to 24 MB of copies, 7 us on average.
 const STAGE_COST: u32 = 70;
-const CONVERT_COST: u32 = 150;
 pub(super) const FOLD_COST: u32 = 2200;
 /// The glue of every attention layer for a paired 512-row tile whose
 /// sections bind `v`.
-pub(in super::super) fn glue(
-    l: &Layout,
-    v: Views<'_>,
-    lib: &mut Library,
-    dir: &Path,
-    sram: Option<Span>,
-    values8: Option<Span>,
-) -> Result<BTreeMap<usize, Glue>> {
-    if v.t != 512 || !v.pair || l.geom.heads() != WIDE || values8.is_some_and(|x| x.bytes() != values8_bytes(l)) {
-        return Err("attention glue needs a paired 512-row tile".into());
+pub(in super::super) fn glue(l: &Layout, v: Views<'_>, lib: &mut Library, dir: &Path, sram: Option<Span>) -> Result<BTreeMap<usize, Glue>> {
+    let a = l.attend();
+    if v.t != 512 || !v.pair || a.heads != WIDE || a.numbers == Numbers::Bf16 {
+        return Err("attention glue needs a paired 512-row tile over FP8 values".into());
     }
-    let field = l
-        .fields
-        .get("#attention")
-        .ok_or("no long attention scratch")?;
     let groups = groups_of(l);
-    let kv8 = l.kv8();
-    let compact = compact(WIDE, sram, values8.is_some(), kv8, groups);
-    let bank = bank(l);
-    let x = Scratch::new(v.slab.subspan(field.offset, field.bytes)?, 512, sram, groups, WIDE)?;
+    let compact = compact(a, groups);
+    let x = Scratch::new(area(l, v.slab)?, 512, sram, groups, a)?;
     // The later tile folds from its own cursor into its own output, and
     // both tiles share every key and value page.
     let first = Views { odd: false, local: None, ..v };
@@ -330,31 +207,14 @@ pub(in super::super) fn glue(
     let mut out = BTreeMap::new();
     let tail_params = [512, 12, DIAGONAL_LIMIT];
     for &layer in &l.geom.attention {
-        let name = |key: &str| format!("L{layer}_{key}");
-        let qb = private(&name("qb"), x.query.bytes())?;
-        let ao = private(&name("ao"), x.answer.bytes())?;
-        // With a fused prep, the tile's prep already stored the queries.
+        // (the tile's prep already stored the queries)
+        private(&format!("L{layer}_qb"), x.query.bytes())?;
+        let ao = private(&format!("L{layer}_ao"), x.answer.bytes())?;
+        let [key, value] = caches(&v, layer)?;
+        if [key, value] != caches(&first, layer)? {
+            return Err("paired tiles need one key and one value cache".into());
+        }
         let mut query = vec![];
-        if !fused_query() && !kv8 {
-            query.push((
-                Scratch::kernel(lib, dir, "gaudium_attn_qs16", &[], &[qb, x.query])?,
-                QUERY_COST,
-            ));
-        }
-        let mut staged = None;
-        let value = v.part(&name("vcache"), bank * groups)?;
-        if value != first.part(&name("vcache"), bank * groups)? {
-            return Err("paired tiles need one value cache".into());
-        }
-        if kv8 {
-            // the prep stored them
-            staged = Some(value);
-        } else if let Some(all) = values8 {
-            let v8 = values8_of(l, all, layer)?;
-            // Each tile converts the range in its own slot.
-            query.push((convert(lib, dir, WIDE, value, x.cursor, u32::from(v.odd), v8)?, CONVERT_COST));
-            staged = Some(v8);
-        }
         // The other tile's page programs, which read the same lines, ran
         // in earlier programs; this tile's run in the next one.
         if device_cursors() {
@@ -365,24 +225,11 @@ pub(in super::super) fn glue(
         }
         // Likewise the other tile's diagonal program read the staged page
         // before this tile's query work copies its own.
-        let diagonal = diagonal_pages(kv8) && compact;
+        let diagonal = diagonal_pages() && compact;
         if diagonal {
-            let v8 = staged.ok_or("diagonal pages need the retained FP8 values")?;
-            let key = v.part(&name("kcache"), bank * groups)?;
-            if key != first.part(&name("kcache"), bank * groups)? {
-                return Err("paired tiles need one key cache".into());
-            }
+            let id = if l.kv8() { "gaudium_attn_stagek8" } else { "gaudium_attn_stage" };
             let (keys, values, line) = x.staged()?;
-            query.push((
-                Scratch::kernel(
-                    lib,
-                    dir,
-                    if kv8 { "gaudium_attn_stagek8" } else { "gaudium_attn_stage" },
-                    &[DIAGONAL_LIMIT],
-                    &[cursor, key, v8, keys, values, line],
-                )?,
-                STAGE_COST,
-            ));
+            query.push((Scratch::kernel(lib, dir, id, &[DIAGONAL_LIMIT], &[cursor, key, value, keys, values, line])?, STAGE_COST));
         }
         let fold = vec![(
             Scratch::kernel(
@@ -404,27 +251,105 @@ pub(in super::super) fn glue(
     }
     Ok(out)
 }
-/// Bytes of the workspace of a long layout: of its prompt tiles, or of a whole step of the drafter's
-/// block over the whole context if that takes more (`step::whole`).
-// TODO(rusty-bends-overhaul): every whole step a load prepares has room over all groups.
-pub(in super::super) fn workspace(rows: u32, kv_rows: u64, geom: &Geometry, kv8: bool) -> u64 {
-    let (tiles, groups) = (bytes(rows, kv_rows, geom.heads()), kv_rows / ROWS);
-    let block = match geom.draft_rows {
-        t if t > 0 && geom.experts > 0 && !kv8 => (groups + 1) * LINE + geom.attention.len() as u64 * layer_bytes(t.into(), groups, geom.heads()),
-        _ => 0,
-    };
-    tiles.max(block.next_multiple_of(4096))
+/// Bytes of the workspace of a long layout: of its prompt tiles, or of a whole step of its widest
+/// decode width over the whole context if that takes more (`step::whole`).
+// TODO(rusty-bends-overhaul): every whole step a load prepares has room over all pages.
+pub(in super::super) fn workspace(rows: u32, steps: u32, kv_rows: u64, geom: &Geometry, a: Attend) -> u64 {
+    let tiles = bytes(rows, kv_rows, a);
+    let step = (kv_rows / ROWS + 1) * LINE + geom.attention.len() as u64 * reply_bytes(a, steps, kv_rows / PAGE);
+    if steps == 0 { tiles } else { tiles.max(step.next_multiple_of(4096)) }
 }
 
 /// Workspace of a long layout whose widest prompt tile has `rows` rows, with K/V caches of
 /// `kv_rows` rows.
 // TODO(rusty-bends-overhaul): only a layout with a 512-row prompt tile
 // reserves its workspace. Every narrower layout keeps the 256-row extent.
-const fn bytes(rows: u32, kv_rows: u64, h: Heads) -> u64 {
-    required(if rows > 256 { 512 } else { 256 }, kv_rows / ROWS, h)
+const fn bytes(rows: u32, kv_rows: u64, a: Attend) -> u64 {
+    required(if rows > 256 { 512 } else { 256 }, kv_rows / ROWS, a)
 }
 
-// FP8 prompt widths whose last group runs only the pages it reaches. A page
+/// The keys a whole step attends to: those of the first so many pages of the caches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(in super::super) struct Reach(u32);
+impl Reach {
+    // TODO(rusty-bends-overhaul): a reach is some whole pages, and never past u32 keys.
+    pub(in super::super) fn pages(n: u32) -> Result<Self> {
+        match n.checked_mul(PAGE as u32) {
+            Some(keys) if n > 0 => Ok(Self(keys)),
+            _ => Err(format!("a step over {n} pages of keys").into()),
+        }
+    }
+    pub(super) fn keys(self) -> u32 {
+        self.0
+    }
+    pub(super) fn count(self) -> u32 {
+        self.0.div_ceil(PAGE as u32)
+    }
+}
+/// The most pairs of SRAM slots the scores and probabilities of a whole step take in turn.
+const SLOTS: u64 = 2;
+/// Those of the whole step that binds `v`, in the prompts' SRAM `area`, which holds nothing between
+/// two programs.
+pub(super) fn slots(v: &Views<'_>, area: Span) -> Result<Slots> {
+    let bytes = v.layout.attend().unit_bytes(v.t, PAGE as u32).map(|n| n.next_multiple_of(LINE));
+    let n = (area.bytes() / (bytes[0] + bytes[1])).min(SLOTS);
+    Slots::cut(area, bytes, n)
+}
+/// Bytes of the areas of one layer in a whole step of `t` rows over `pages` pages: its queries, each
+/// page's part of the answer and its statistics, and for an owner whose programs rewrite nothing
+/// the scores and probabilities of every product.
+fn reply_bytes(a: Attend, t: u32, pages: u64) -> u64 {
+    let [query, partial, stats] = a.page_bytes(t);
+    query + pages * (partial + stats + own_bytes(a, t))
+}
+/// Bytes of the scores and probabilities of a page in an owner whose programs rewrite nothing.
+fn own_bytes(a: Attend, t: u32) -> u64 {
+    if a.single { a.products(t) * a.unit_bytes(t, PAGE as u32).iter().sum::<u64>() } else { 0 }
+}
+/// The areas of layer `layer` in a whole step over `reach`, behind the cursor lines.
+// TODO(rusty-bends-overhaul): the areas of a step's layers are disjoint, inside the workspace and
+// past its cursors.
+fn reply_area(v: &Views<'_>, layer: usize, reach: Reach) -> Result<Span> {
+    let l = v.layout;
+    let all = area(l, v.slab)?;
+    let own = reply_bytes(l.attend(), v.t, reach.count().into());
+    let i = l.geom.attention.iter().position(|&x| x == layer).ok_or("a layer without attention")? as u64;
+    let first = (groups_of(l) + 1) * LINE;
+    if v.t >= 64 || u64::from(reach.keys()) > l.kv_rows() || first + l.geom.attention.len() as u64 * own > all.bytes() {
+        return Err(format!("no room for the attention of {} rows over {} keys in whole steps", v.t, reach.keys()).into());
+    }
+    Ok(all.subspan(first + i * own, own)?)
+}
+/// Where the attention of layer `layer` works in a whole step over `reach`.
+pub(super) fn reply(v: &Views<'_>, layer: usize, reach: Reach) -> Result<joint::Layer> {
+    let (a, area) = (v.layout.attend(), reply_area(v, layer, reach)?);
+    let [query, partial, stats] = a.page_bytes(v.t);
+    let n = u64::from(reach.count());
+    let [keys, values] = caches(v, layer)?;
+    Ok(joint::Layer {
+        cursor: v.part("cursor", 4)?,
+        keys,
+        values,
+        query: area.subspan(0, query)?,
+        partial: area.subspan(query, n * partial)?,
+        stats: area.subspan(query + n * partial, n * stats)?,
+        answer: v.part(&format!("L{layer}_ao"), a.rows(v.t) * a.heads.width * 4)?,
+    })
+}
+/// The places of the scores and probabilities of that attention in card memory, one for each
+/// product, for an owner whose programs rewrite nothing.
+pub(super) fn own_slots(v: &Views<'_>, layer: usize, reach: Reach) -> Result<Option<Slots>> {
+    let a = v.layout.attend();
+    if !a.single {
+        return Ok(None);
+    }
+    let area = reply_area(v, layer, reach)?;
+    let n = u64::from(reach.count());
+    let own = n * own_bytes(a, v.t);
+    Slots::cut(area.subspan(area.bytes() - own, own)?, a.unit_bytes(v.t, PAGE as u32), n * a.products(v.t)).map(Some)
+}
+
+// Prompt widths over FP8 values whose last group runs only the pages it reaches. A page
 // past every row of the tile stores m = -1e30, s = 0 and P = 0 in all of its
 // rows, so its folded weight is an exact zero: skipping it leaves the
 // maximum, every sum and every value of the reduction bit-identical.
@@ -440,21 +365,19 @@ pub(super) fn layer(name: &str) -> Option<usize> {
 // TODO(rusty-bends-overhaul): substitute only the four attention nodes.
 // The preceding group owns KV writes and the following one consumes AO.
 pub(super) fn check_boundaries(parts: &[Section], geom: &Geometry) -> Result<()> {
-    // a score and a value product of every K/V head, and the softmax and fold after each kind
+    // the score and then the value products of every K/V head, in as many runs of rows for each
+    // head, and the softmax and fold after each kind
     let heads = geom.kv_heads as usize;
     let mut expected = geom.attention.iter().copied();
     for part in parts {
         if let Some(l) = layer(&part.name) {
+            let half = part.calls.len() / 2;
+            let kernel = |i: usize| i + 1 == half || i + 1 == 2 * half;
             if Some(l) != expected.next()
-                || part.calls.len() != 2 * heads + 2
-                || !matches!(part.calls[heads], Call::Kernel(..))
-                || !matches!(part.calls[2 * heads + 1], Call::Kernel(..))
-                || part
-                    .calls
-                    .iter()
-                    .filter(|c| matches!(c, Call::Project(Operation::Fp32(_))))
-                    .count()
-                    != 2 * heads
+                || part.calls.len() != 2 * half
+                || half < 1 + heads
+                || !(half - 1).is_multiple_of(heads)
+                || !part.calls.iter().enumerate().all(|(i, c)| if kernel(i) { matches!(c, Call::Kernel(..)) } else { matches!(c, Call::Project(_)) })
                 || !part.edges.is_empty()
             {
                 return Err(format!("invalid target attention section {}", part.name).into());
@@ -468,11 +391,12 @@ pub(super) fn check_boundaries(parts: &[Section], geom: &Geometry) -> Result<()>
 }
 
 struct Scratch {
-    heads: Heads,
+    attend: Attend,
     // Groups of the K/V caches this workspace serves.
     groups: u64,
     cursors: Span,
     cursor: Span,
+    // The keys and the values of one group, each a row of every head for a position.
     k: Span,
     v: Span,
     query: Span,
@@ -483,33 +407,24 @@ struct Scratch {
     stats: Span,
     values: Span,
     sums: Span,
-    // Two probability slots in SRAM for the 512-row pipeline.
+    // Two score slots in SRAM for the 512-row pipeline over FP8 values.
     sram: Option<Span>,
-    // The group's pages of the retained FP8 values (512-row resident jobs).
-    values8: Option<Span>,
-    // The group's pages of an FP8 key cache. The prompt widths widen each into `k`, the decode
-    // widths read them in place.
-    keys8: Option<Span>,
     // The next group's keys: a 512-row resident job ends with the first
     // score product of the following group (see `qk_ahead`).
     next_k: Option<Span>,
     // The previous resident job of the tile computed the first scores.
     ahead: bool,
-    // Scores in the SRAM slots, in halves (see `sram_scores`).
-    split: bool,
-    // The split pipeline's softmax and folds use compact statistics.
+    // That pipeline's softmax and folds use compact statistics.
     compact: bool,
-    // The owner also routes experts, and takes no looped product.
-    routed: bool,
 }
 impl Scratch {
     // TODO(rusty-bends-overhaul): all concurrently used spans are disjoint.
     // Different widths share one slab only across synchronous drains.
-    fn new(area: Span, t: u32, sram: Option<Span>, groups: u64, h: Heads) -> Result<Self> {
+    fn new(area: Span, t: u32, sram: Option<Span>, groups: u64, attend: Attend) -> Result<Self> {
         if !WIDTHS.contains(&t)
             || groups == 0
-            || sram.is_some_and(|x| x.bytes() != prob_sram(h) || !x.address().is_multiple_of(LINE))
-            || required(t.into(), groups, h) > area.bytes()
+            || sram.is_some_and(|x| x.bytes() != score_sram(attend.heads) || !x.address().is_multiple_of(LINE))
+            || required(t.into(), groups, attend) > area.bytes()
             || !area.address().is_multiple_of(LINE)
         {
             return Err("bad Direct paged workspace".into());
@@ -520,53 +435,40 @@ impl Scratch {
             end += n;
             Ok(x)
         };
-        let [query, out, score, stats] = extents(t.into(), h);
+        let [query, out, score, prob, stats] = extents(t.into(), attend);
         let view = Self {
-            heads: h,
+            attend,
             groups,
             cursors: take(groups * LINE)?,
             cursor: take(LINE)?,
-            k: take(bank16(h))?,
-            v: take(bank16(h))?,
+            k: take(ROWS * attend.key_row())?,
+            v: take(ROWS * attend.value_row())?,
             query: take(query)?,
             answer: take(out)?,
             scores: take(score)?,
-            prob: take(score / 2)?,
+            prob: take(prob)?,
             partial: take(N * out)?,
             stats: take(N * stats)?,
             values: take(groups * N * out)?,
             sums: take(groups * N * stats)?,
             sram: sram.filter(|_| shrinks(t)),
-            values8: None,
-            keys8: None,
             next_k: None,
             ahead: false,
-            split: false,
             compact: false,
-            routed: false,
         };
-        if end != required(t.into(), groups, h) {
+        if end != required(t.into(), groups, attend) {
             return Err("bad attention high water".into());
         }
         Ok(view)
     }
 
-    /// The staged diagonal page of a paired 512-row tile: every head's keys,
-    /// its retained FP8 values and the line whose word 0 is the page cursor.
+    /// The staged diagonal page of a paired 512-row tile: its keys, its FP8 values and the line
+    /// whose word 0 is the page cursor.
     /// No other 512-row program uses the value bank of the workspace; the narrower widths load
     /// it only in their own programs.
     fn staged(&self) -> Result<(Span, Span, Span)> {
-        let values = HEADS * KV_CHUNK * 256;
-        Ok((
-            self.v.subspan(2 * values, 2 * values)?,
-            self.v.subspan(0, values)?,
-            self.v.subspan(values, LINE)?,
-        ))
-    }
-
-    /// The two halves of the value bank that hold a loaded group of FP8 keys and values.
-    fn loaded8(&self) -> Result<[Span; 2]> {
-        Ok([part(self.v, 2, 0)?, part(self.v, 2, 1)?])
+        let [key, value] = [self.attend.key_row(), self.attend.value_row()].map(|row| KV_CHUNK * row);
+        Ok((self.v.subspan(0, key)?, self.v.subspan(key, value)?, self.v.subspan(key + value, LINE)?))
     }
 
     fn kernel(
@@ -599,140 +501,52 @@ impl Scratch {
         Ok(Call::Kernel(slot, p.args(&args.iter().map(|a| a.2).collect::<Vec<_>>())?))
     }
 
-    /// The softmax of `n` pages from row `origin` after the group's cursor, for a tile of `t` rows.
-    fn softmax(&self, t: u32, n: u64, origin: u64, views: [Span; 3], lib: &mut Library, dir: &Path) -> Result<Call> {
-        let rows = self.heads.queries as u32 * t;
-        let slots = u32::try_from(self.heads.kv * n)?;
-        let scores = [KV_CHUNK as u32, rows, slots];
-        let [score, prob, stats] = views;
-        Self::shaped(lib, dir, "gaudium_attn_softmax_chunk", &[t, n as u32, 0, 0, 1, origin.try_into()?], &[
-            (Operand::Input(Element::F32), &scores, score),
-            (Operand::Input(Element::I32), &[1], self.cursor.subspan(0, 4)?),
-            (Operand::Output(Element::Bf16), &scores, prob),
-            (Operand::Output(Element::F32), &[64, 2, rows, slots], stats),
-        ])
-    }
-
-    /// The softmax of BF16 scores into FP8 probabilities over the `n` pages from row `origin` after
-    /// the group's cursor, for `slots` runs of `heads` query heads of a tile of `t` rows.
+    /// The softmax of the `n` pages from row `origin` after the group's cursor, for `slots` runs of
+    /// `rows` rows of a tile of `t`.
     #[allow(clippy::too_many_arguments)]
-    fn softmax16(&self, t: u32, n: u32, origin: u64, [heads, slots]: [u64; 2], views: [Span; 3], lib: &mut Library, dir: &Path) -> Result<Call> {
-        let (rows, slots) = (heads as u32 * t, slots as u32);
-        let scores = [KV_CHUNK as u32, rows, slots];
-        let [score, prob, stats] = views;
-        let id = if self.compact { "gaudium_attn_softmax16c" } else { "gaudium_attn_softmax16" };
-        Self::shaped(lib, dir, id, &[t, n, 0, origin.try_into()?, 1], &[
-            (Operand::Input(Element::Bf16), &scores, score),
-            (Operand::Input(Element::I32), &[1], self.cursor.subspan(0, 4)?),
-            (Operand::Output(Element::Fp8_143), &scores, prob),
-            (Operand::Output(Element::F32), &[64, 2, rows, slots], stats),
-        ])
+    fn softmax(&self, t: u32, n: u64, origin: u64, [rows, slots]: [u32; 2], views: [Span; 3], lib: &mut Library, dir: &Path) -> Result<Call> {
+        let x = self.attend.softmax(t, n.try_into()?, origin, [KV_CHUNK as u32, rows, slots], self.cursor, views)?;
+        let id = if self.compact { "gaudium_attn_softmax16c" } else { x.guid };
+        let args: Vec<(Operand, &[u32], Span)> = x.args.iter().map(|(kind, dims, view)| (*kind, &dims[..], *view)).collect();
+        Self::shaped(lib, dir, id, &x.params, &args)
     }
 
-    /// The queries `from` of a tile of `t` rows in the unit of the BF16 scores.
-    fn scaled(&self, t: u32, from: Span, to: Span, lib: &mut Library, dir: &Path) -> Result<Call> {
-        let Heads { kv, queries, width } = self.heads;
-        let dims = [width as u32, queries as u32 * t, kv as u32];
-        Self::shaped(lib, dir, "gaudium_attn_qs16", &[], &[(Operand::Input(Element::Bf16), &dims, from), (Operand::Output(Element::Bf16), &dims, to)])
-    }
-
-    /// The BF16 values `from` of `pages` pages as the FP8 value products read them.
-    fn values(&self, pages: u64, from: Span, to: Span, lib: &mut Library, dir: &Path) -> Result<Call> {
-        let dims = [self.heads.width as u32, KV_CHUNK as u32, (pages * self.heads.kv) as u32];
-        Self::shaped(lib, dir, "gaudium_attn_vnat8", &[], &[(Operand::Input(Element::Bf16), &dims, from), (Operand::Output(Element::Fp8_143), &dims, to)])
-    }
-
-    fn group(&self, t: u32, lib: &mut Library, dir: &Path) -> Result<Job> {
-        if self.keys8.is_some() {
-            return self.tight(t, lib, dir);
+    /// The first `pages` pages of a group. A shorter program scores and applies only those pages and
+    /// writes only their partial slots.
+    fn group(&self, t: u32, pages: u64, lib: &mut Library, dir: &Path) -> Result<Job> {
+        if !(1..=N).contains(&pages) {
+            return Err("invalid attention page count".into());
         }
-        let Heads { kv: heads, queries, width } = self.heads;
+        let a = self.attend;
+        if a.numbers != Numbers::Bf16 && shrinks(t) {
+            return self.split(t, pages, lib, dir);
+        }
+        let Heads { kv, queries, .. } = a.heads;
         let rows = queries as u32 * t;
-        let score = Dense {
-            kind: Format::Scores,
-            m: rows,
-            k: width as u32,
-            n: 4096,
-            batches: 1,
-        };
-        let apply = Dense {
-            kind: Format::Values,
-            m: rows,
-            k: 4096,
-            n: width as u32,
-            batches: 1,
-        };
+        // An owner that routes experts packs a product into a list only as a single row tile, and a
+        // list spends one completion of the 127 of a program.
+        let keys = KV_CHUNK as u32;
         let mut calls = vec![];
-        // TODO(rusty-bends-overhaul): the blocks of a product share its keys or values and cover
-        // each of its rows once. An owner that routes experts packs a product into a list only as
-        // a single row tile, and a list spends one completion of the 127 of a program.
-        let blocks = if self.routed { rows.div_ceil(512) } else { 1 };
-        let looped = t >= 256 && !self.routed;
-        let whole = |dense: Dense, spans: [Span; 3]| -> Result<Call> {
-            let mut ops = dense.products(spans)?;
-            let Some(Operation::Fp32(x)) = ops.pop() else {
-                return Err("paged projection".into());
-            };
-            if !ops.is_empty() {
-                return Err("paged projection split".into());
-            }
-            let y = if looped {
-                if dense.kind == Format::Scores {
-                    x.with_row_loop().ok_or("score rows")?
-                } else {
-                    x.with_split_loop(false).ok_or("value rows")?
-                }
-            } else if (dense.kind == Format::Scores && rows < ROW_BLOCK) || (dense.kind != Format::Scores && t < 64) {
-                x
-            } else if dense.kind == Format::Scores {
-                x.with_row_block(512).ok_or("score rows")?
-            } else {
-                x.with_split_rows().ok_or("value rows")?
-            };
-            if self.routed && y.tile_count() != 1 {
-                return Err(format!("{dense:?} takes {} row tiles", y.tile_count()).into());
-            }
-            Ok(Call::Project(Operation::Fp32(y)))
-        };
-        let project = |dense: Dense, [a, b, c]: [Span; 3]| -> Result<Vec<Call>> {
-            let n = u64::from(blocks);
-            let dense = Dense { m: dense.m / blocks, ..dense };
-            (0..n).map(|i| whole(dense, [part(a, n, i)?, b, part(c, n, i)?])).collect()
-        };
         // The same query head attends to each chronological KV page.
-        for i in 0..N * heads {
-            let q = part(self.query, heads, i % heads)?;
-            calls.extend(project(
-                score,
-                [
-                    q,
-                    part(self.k, N * heads, i)?,
-                    part(self.scores, N * heads, i)?,
-                ],
-            )?);
+        for page in 0..pages {
+            calls.extend(a.scores(t, self.query, part(self.k, N, page)?, keys, part(self.scores, N, page)?)?.into_iter().map(Call::Project));
             // TODO(rusty-bends-overhaul): each page reads its completed
             // heads and writes only their disjoint probabilities and stats.
             // The next QK can issue on the MME while the TPCs process these.
-            if t >= 64 && (i + 1).is_multiple_of(heads) {
-                let page = i / heads;
+            if t >= 64 {
                 let views = [part(self.scores, N, page)?, part(self.prob, N, page)?, part(self.stats, N, page)?];
-                calls.push(self.softmax(t, 1, page * KV_CHUNK, views, lib, dir)?);
+                calls.push(self.softmax(t, 1, page * KV_CHUNK, [rows, kv as u32], views, lib, dir)?);
             }
         }
         if t < 64 {
-            calls.push(self.softmax(t, N, 0, [self.scores, self.prob, self.stats], lib, dir)?);
+            let first = |x: Span| x.subspan(0, x.bytes() / N * pages);
+            let views = [first(self.scores)?, first(self.prob)?, first(self.stats)?];
+            calls.push(self.softmax(t, pages, 0, [rows, (pages * kv) as u32], views, lib, dir)?);
         }
-        for i in 0..N * heads {
-            calls.extend(project(
-                apply,
-                [
-                    part(self.prob, N * heads, i)?,
-                    part(self.v, N * heads, i)?,
-                    part(self.partial, N * heads, i)?,
-                ],
-            )?);
+        for page in 0..pages {
+            calls.extend(a.values(t, part(self.prob, N, page)?, part(self.v, N, page)?, keys, part(self.partial, N, page)?)?.into_iter().map(Call::Project));
         }
-        Job::compute(format!("paged T{t}"), calls, lib)
+        Job::compute(format!("paged T{t} P{pages}"), calls, lib)
     }
 
     // Fold the first `chunks` pages, in chronological order.
@@ -754,8 +568,9 @@ impl Scratch {
             self.answer,
         ];
         let n = u32::try_from(chunks)?;
-        let Heads { kv, queries, width } = self.heads;
-        let fold = if self.heads != WIDE {
+        let heads = self.attend.heads;
+        let Heads { kv, queries, width } = heads;
+        let fold = if heads != WIDE {
             let (rows, kv, width) = (queries as u32 * t, kv as u32, width as u32);
             let slots = kv * n;
             let id = if width == 128 { "gaudium_attn128_combine" } else { "gaudium_attn_combine" };
@@ -775,98 +590,6 @@ impl Scratch {
     }
 }
 
-/// The products a fold may wait for one by one: the SDK takes no launch that waits for many more.
-const FOLD_WAITS: u64 = 48;
-
-/// Scratch of one layer's attention over `groups` groups in a program that holds every layer's,
-/// where no byte is written twice: each group's scores and probabilities, and the fold's slots.
-const fn layer_bytes(t: u64, groups: u64, h: Heads) -> u64 {
-    let [_, out, score, stats] = extents(t, h);
-    groups * (score + score / 2 + N * (out + stats))
-}
-
-/// The workspace of a long layout behind its cursor lines, cut into one part for each layer of a
-/// program that attends over `groups` groups.
-// TODO(rusty-bends-overhaul): the parts are disjoint, inside the workspace and past the cursors.
-fn layer_areas(l: &Layout, slab: Span, t: u64, groups: u64) -> Result<Vec<Span>> {
-    let field = l.fields.get("#attention").ok_or("no long attention scratch")?;
-    let lines = (groups_of(l) + 1) * LINE;
-    let own = layer_bytes(t, groups, l.geom.heads());
-    let layers = l.geom.attention.len() as u64;
-    if groups == 0 || groups > groups_of(l) || lines + layers * own > field.bytes {
-        return Err(format!("no room for the attention of {layers} layers over {groups} groups in one program").into());
-    }
-    (0..layers).map(|i| Ok(slab.subspan(field.offset + lines + i * own, own)?)).collect()
-}
-
-/// The attention of every layer over the first `groups` groups, each as the calls of one program
-/// with the dependencies the SDK does not infer. It reads a layer's queries and writes its answer
-/// in place. A group past the cursor has a negative cursor of its own, and folds as exact zeros.
-// TODO(rusty-bends-overhaul): the sums are those of the paged programs over the same groups, and
-// no two calls of all layers write the same byte.
-pub(super) fn whole(v: &Views<'_>, groups: u64, lib: &mut Library, dir: &Path) -> Result<Vec<(Vec<Call>, Vec<(usize, usize)>)>> {
-    let (l, t) = (v.layout, v.t);
-    let (h, all) = (l.geom.heads(), groups_of(l));
-    if l.kv8() || t >= 64 {
-        return Err("only decode steps over BF16 K/V run their attention in one program".into());
-    }
-    let field = l.fields.get("#attention").ok_or("no long attention scratch")?;
-    let mut x = Scratch::new(v.slab.subspan(field.offset, field.bytes)?, t, None, all, h)?;
-    x.routed = l.geom.experts > 0;
-    let [_, out, score, stats] = extents(t.into(), h);
-    let mut each = vec![];
-    for (area, &layer) in layer_areas(l, v.slab, t.into(), groups)?.into_iter().zip(&l.geom.attention) {
-        let span = |key: &str, n: u64| v.part(&format!("L{layer}_{key}"), n);
-        let (key, value) = (span("kcache", bank(l) * all)?, span("vcache", bank(l) * all)?);
-        let mut end = 0;
-        let mut take = |n: u64| -> Result<Span> {
-            end += n;
-            Ok(area.subspan(end - n, n)?)
-        };
-        let x = Scratch {
-            query: span("qb", x.query.bytes())?,
-            answer: span("ao", x.answer.bytes())?,
-            values: take(groups * N * out)?,
-            sums: take(groups * N * stats)?,
-            ..x
-        };
-        let (mut calls, mut edges, mut lasts) = (vec![], vec![], vec![]);
-        let mut add = |job: Job| -> Result<usize> {
-            let Job::Compute(s) = job else { return Err("attention by a copy".into()) };
-            if !s.edges.is_empty() || !s.reuse.is_empty() {
-                return Err("attention that rewrites its scratch".into());
-            }
-            calls.extend(s.calls);
-            Ok(calls.len() - 1)
-        };
-        for g in 0..groups {
-            let group = Scratch {
-                cursor: part(x.cursors, all, g)?,
-                k: part(key, all, g)?,
-                v: part(value, all, g)?,
-                scores: take(score)?,
-                prob: take(score / 2)?,
-                partial: part(x.values, groups, g)?,
-                stats: part(x.sums, groups, g)?,
-                ..x
-            };
-            let last = add(group.group(t, lib, dir)?)?;
-            // Past its limit, the fold waits for one product of each group, which follows the
-            // group's others.
-            if groups * N * h.kv > FOLD_WAITS {
-                edges.extend((1..(N * h.kv) as usize).map(|i| (last - i, last)));
-                lasts.push(last);
-            }
-        }
-        // (the fold cuts its slots by those of one group)
-        let slots = Scratch { partial: part(x.values, groups, 0)?, stats: part(x.sums, groups, 0)?, ..x };
-        let fold = add(slots.reduce(t, groups * N, lib, dir)?)?;
-        edges.extend(lasts.into_iter().map(|i| (i, fold)));
-        each.push((calls, edges));
-    }
-    Ok(each)
-}
-
 #[derive(PartialEq, Eq, PartialOrd, Ord, Debug, Clone, Copy)]
 enum Key {
     Load(usize, u64),
@@ -881,8 +604,6 @@ enum Key {
     Append(u32, u64),
     // Width and the number of chronological pages folded.
     Reduce(u32, u64),
-    // The query scale of the tiles that run the programs of a wider one.
-    Scale(u32),
     // A paired 512-row tile's staged diagonal page with 512 (n + 1) keys
     // that some row sees, for every layer and page.
     Diagonal(u64),
@@ -893,7 +614,7 @@ impl Key {
     fn width(&self) -> Option<u32> {
         match *self {
             Key::Load(..) => None,
-            Key::Resident(_, t, _, _) | Key::Query(_, t) | Key::Answer(_, t) | Key::Group(t) | Key::Append(t, _) | Key::Reduce(t, _) | Key::Scale(t) => Some(t),
+            Key::Resident(_, t, _, _) | Key::Query(_, t) | Key::Answer(_, t) | Key::Group(t) | Key::Append(t, _) | Key::Reduce(t, _) => Some(t),
             Key::LateQuery(_) | Key::LateAnswer(_) | Key::Diagonal(_) => Some(512),
         }
     }
@@ -909,7 +630,6 @@ impl Key {
             Key::Group(t) => format!("group T{t}"),
             Key::Append(t, _) => format!("append T{t}"),
             Key::Reduce(t, _) => format!("reduce T{t}"),
-            Key::Scale(t) => format!("scale T{t}"),
             Key::Diagonal(_) => "diagonal".into(),
         }
     }
@@ -1067,8 +787,8 @@ impl Plan {
             Job::Copy(_) => None,
         })
     }
-    /// The B operands of every FP32-output product in the resident
-    /// programs of `t`-row tiles: the value pages those programs read.
+    /// The B operands of every value product in the resident programs of `t`-row tiles: the columns
+    /// of the value pages those programs read.
     #[cfg(test)]
     pub(in super::super) fn value_reads(&self, t: u32) -> Vec<(u64, u64)> {
         self.0
@@ -1080,39 +800,28 @@ impl Plan {
                 Job::Copy(_) => &[],
             })
             .filter_map(|c| match c {
-                Call::Project(Operation::Fp32(g)) => Some(g.matrix_spans()[1]),
+                // (a value product sums over the keys)
+                Call::Project(Operation::Fp32(g)) if u64::from(g.dimensions()[1]) == KV_CHUNK => Some(g.matrix_spans()[1]),
                 _ => None,
             })
             .collect()
     }
-    pub(in super::super) fn new(
-        l: &Layout,
-        slab: Span,
-        lib: &mut Library,
-        dir: &Path,
-        sram: Option<Span>,
-        values8: Option<Span>,
-        forms: Forms,
-    ) -> Result<Self> {
-        if values8.is_some_and(|v| v.bytes() != values8_bytes(l) || !v.address().is_multiple_of(LINE)) {
-            return Err("bad retained FP8 values".into());
-        }
+    pub(in super::super) fn new(l: &Layout, slab: Span, lib: &mut Library, dir: &Path, sram: Option<Span>, forms: Forms) -> Result<Self> {
         let field = l
             .fields
             .get("#attention")
             .ok_or("no long attention scratch")?;
-        let area = slab.subspan(field.offset, field.bytes)?;
+        let area = area(l, slab)?;
+        let a = l.attend();
         if !l.long()
             || field.offset < l.state_end
-            || field.bytes != workspace(l.prompt_rows, l.kv_rows(), &l.geom, l.kv8())
-            || l.half_attention() && !halved(l.geom.heads())
-            || l.paired() && !pairs(l.geom.heads())
+            || field.bytes != workspace(l.prompt_rows, l.step_rows, l.kv_rows(), &l.geom, a)
+            || l.half_attention() && !halved(a.heads)
+            || l.paired() && !pairs(a.heads)
         {
             return Err("invalid long context slab".into());
         }
         let groups = groups_of(l);
-        let heads = l.geom.heads();
-        let (kv8, bank) = (l.kv8(), bank(l));
         let mut jobs = BTreeMap::new();
         for t in WIDTHS {
             // (a load that embeds texts decodes nothing)
@@ -1121,27 +830,18 @@ impl Plan {
             }
             let host = forms.host(t);
             if host != t {
-                let x = Scratch { routed: l.geom.experts > 0, ..Scratch::new(area, host, sram, groups, heads)? };
-                Self::hosted(l, slab, &x, t, host, lib, dir, &mut jobs)?;
+                let x = Scratch::new(area, host, sram, groups, a)?;
+                Self::hosted(l, slab, &x, t, host, &mut jobs)?;
                 continue;
             }
-            let mut x = Scratch::new(area, t, sram, groups, heads)?;
-            x.routed = l.geom.experts > 0;
-            // The queries of FP8 K/V come from their prep already scaled.
-            let half = l.half_attention() && t >= 64;
+            let mut x = Scratch::new(area, t, sram, groups, a)?;
             let resident = matches!(t, 1 | 8 | 16 | 256 | 512);
             // Every job of a 512-row tile, its folds included, agrees on
             // the layout of the statistics.
-            x.compact = half && resident && shrinks(t) && compact(heads, x.sram, values8.is_some(), kv8, groups);
+            let partial = shrinks(t) && a.numbers != Numbers::Bf16;
+            x.compact = partial && compact(a, groups);
             if !resident {
-                // FP8 K/V is loaded into the two halves of the value bank.
-                let y = if kv8 {
-                    let [keys, values] = x.loaded8()?;
-                    Scratch { keys8: Some(keys), values8: Some(values), ..x }
-                } else {
-                    Scratch { ..x }
-                };
-                jobs.insert(Key::Group(t), if half { y.half(t, N, lib, dir)? } else { y.group(t, lib, dir)? });
+                jobs.insert(Key::Group(t), x.group(t, N, lib, dir)?);
             }
             for g in 0..groups {
                 if !resident {
@@ -1154,7 +854,6 @@ impl Plan {
                     );
                 }
             }
-            let partial = half && resident && shrinks(t);
             // the groups that have programs of fewer than their four pages
             let tails = if partial { forms.tails.min(groups) } else { 0 };
             if x.compact && tails < groups {
@@ -1168,60 +867,31 @@ impl Plan {
             // A paired tile's diagonal page goes to the fold's last slot,
             // which no page in place of any tile reaches: page N - 1 of the
             // last group is only ever a diagonal page.
-            if x.compact && diagonal_pages(kv8) && l.paired() {
-                let area = x.sram.ok_or("diagonal pages need the SRAM slots")?;
+            if x.compact && diagonal_pages() && l.paired() {
                 let last = |all: Span| part(part(all, groups, groups - 1)?, N, N - 1);
                 let (partial, stats) = (last(x.values)?, last(x.sums)?);
-                let prob = x.prob.subspan(0, x.prob.bytes() / 2)?;
                 for n in 0..u64::from(DIAGONAL_LIMIT) / 512 {
                     let u = u32::try_from(512 * (n + 1))?;
-                    jobs.insert(Key::Diagonal(n), x.diagonal(u, area, prob, partial, stats, lib, dir)?);
+                    jobs.insert(Key::Diagonal(n), x.diagonal(u, partial, stats, lib, dir)?);
                 }
             }
             let view = l.bind(slab, t, false)?;
             let other = l.bind(slab, t, true)?;
             for &layer in &l.geom.attention {
+                let same = |x: Span, y: Span| -> Result<Span> { if x == y { Ok(x) } else { Err("attention parity mismatch".into()) } };
                 let span = |key: &str, n: u64| -> Result<Span> {
                     let name = format!("L{layer}_{key}");
-                    let a = view.part(&name, n)?;
-                    if other.part(&name, n)? != a {
-                        return Err("attention parity mismatch".into());
-                    }
-                    Ok(a)
-                };
-                let scale = half && !kv8;
-                // The tile's pages of this layer's retained FP8 values. The
-                // host writes the page range next to the group cursors.
-                let v8 = match values8.filter(|_| shrinks(t)) {
-                    Some(all) => Some(values8_of(l, all, layer)?),
-                    None => None,
-                };
-                let convert = |lib: &mut Library| -> Result<Option<Call>> {
-                    v8.map(|v8| convert(lib, dir, heads, span("vcache", bank * groups)?, x.cursor, 0, v8))
-                        .transpose()
+                    same(view.part(&name, n)?, other.part(&name, n)?)
                 };
                 // (a load without steps of this width may still run a narrower one on its programs,
                 // which has copies of its own)
                 if t >= 64 || t <= l.step_rows {
-                    let qb = span("qb", x.query.bytes())?;
-                    let ao = span("ao", x.answer.bytes())?;
-                    let q = if scale {
-                        let scale = x.scaled(t, qb, x.query, lib, dir)?;
-                        let calls = std::iter::once(scale).chain(convert(lib)?).collect();
-                        Job::compute(format!("scale T{t} L{layer}"), calls, lib)?
-                    } else if kv8 && t < 64 {
-                        // FP8 queries fill the first half of the BF16 ones' place
-                        let n = x.query.bytes() / 2;
-                        Job::copy(&[(qb.subspan(0, n)?, x.query.subspan(0, n)?)])?
-                    } else {
-                        Job::copy(&[(qb, x.query)])?
-                    };
-                    jobs.insert(Key::Query(layer, t), q);
-                    jobs.insert(Key::Answer(layer, t), Job::copy(&[(x.answer, ao)])?);
+                    jobs.insert(Key::Query(layer, t), Job::copy(&[(span("qb", x.query.bytes())?, x.query)])?);
+                    jobs.insert(Key::Answer(layer, t), Job::copy(&[(x.answer, span("ao", x.answer.bytes())?)])?);
                 }
                 // Paired tiles with glue carry their query and fold inside
                 // their own sections.
-                if t == 512 && l.paired() && !(half && tall_glue()) {
+                if t == 512 && l.paired() && !tall_glue() {
                     let mut late = l.bind(slab, t, true)?;
                     late.pair = true;
                     let name = |key: &str| format!("L{layer}_{key}");
@@ -1232,66 +902,42 @@ impl Plan {
                     {
                         return Err("late attention shares the first tile's views".into());
                     }
-                    let q = if scale {
-                        let k = x.scaled(t, qb, x.query, lib, dir)?;
-                        let calls = std::iter::once(k).chain(convert(lib)?).collect();
-                        Job::compute(format!("late scale T{t} L{layer}"), calls, lib)?
-                    } else {
-                        Job::copy(&[(qb, x.query)])?
-                    };
-                    jobs.insert(Key::LateQuery(layer), q);
+                    jobs.insert(Key::LateQuery(layer), Job::copy(&[(qb, x.query)])?);
                     jobs.insert(Key::LateAnswer(layer), Job::copy(&[(x.answer, ao)])?);
                 }
-                let key = span("kcache", bank * groups)?;
-                let value = span("vcache", bank * groups)?;
+                let [key, value] = caches(&view, layer)?;
+                let [k, v] = caches(&other, layer)?;
+                let (key, value) = (same(key, k)?, same(value, v)?);
                 if resident {
-                    // (the keys of the next group are not widened yet)
-                    let ahead = half && shrinks(t) && qk_ahead() && !kv8;
+                    let ahead = partial && qk_ahead();
                     for g in 0..groups {
                         // TODO(rusty-bends-overhaul): each in-place job reads
                         // the current layer, group and relative cursor only.
                         // Its writes occupy one disjoint slot of the fold.
                         let group = Scratch {
                             cursor: part(x.cursors, groups, g)?,
-                            k: if kv8 { x.k } else { part(key, groups, g)? },
-                            v: if kv8 { x.v } else { part(value, groups, g)? },
+                            k: part(key, groups, g)?,
+                            v: part(value, groups, g)?,
                             partial: part(x.values, groups, g)?,
                             stats: part(x.sums, groups, g)?,
-                            values8: v8.or(kv8.then_some(value)).map(|v| part(v, groups, g)).transpose()?,
-                            keys8: kv8.then(|| part(key, groups, g)).transpose()?,
                             next_k: (ahead && g + 1 < groups)
                                 .then(|| part(key, groups, g + 1))
                                 .transpose()?,
                             ahead: ahead && g > 0,
-                            split: sram_scores(),
                             ..x
                         };
-                        jobs.insert(
-                            Key::Resident(layer, t, g, N),
-                            if half {
-                                group.half(t, N, lib, dir)?
-                            } else {
-                                group.group(t, lib, dir)?
-                            },
-                        );
-                        if g < tails {
-                            for pages in 1..N {
-                                jobs.insert(
-                                    Key::Resident(layer, t, g, pages),
-                                    group.half(t, pages, lib, dir)?,
-                                );
-                            }
+                        for pages in if g < tails { 1..=N } else { N..=N } {
+                            jobs.insert(Key::Resident(layer, t, g, pages), group.group(t, pages, lib, dir)?);
                         }
                     }
                 } else if t == 64 {
                     // Cursors and KV slots have a width-independent base.
-                    let [keys, values] = if kv8 { x.loaded8()? } else { [x.k, x.v] };
                     for g in 0..groups {
                         jobs.insert(
                             Key::Load(layer, g),
                             Job::copy(&[
-                                (part(key, groups, g)?, keys),
-                                (part(value, groups, g)?, values),
+                                (part(key, groups, g)?, x.k),
+                                (part(value, groups, g)?, x.v),
                                 (part(x.cursors, groups, g)?, x.cursor),
                             ])?,
                         );
@@ -1313,28 +959,12 @@ impl Plan {
     /// tile reads another, so the host's rows past the tile keep what they held and are not read.
     // TODO(rusty-bends-overhaul): a hosted tile fills its own query rows and reads its own answer
     // rows, the first of its host's in every query head.
-    #[allow(clippy::too_many_arguments)]
-    fn hosted(
-        l: &Layout,
-        slab: Span,
-        x: &Scratch,
-        t: u32,
-        host: u32,
-        lib: &mut Library,
-        dir: &Path,
-        jobs: &mut BTreeMap<Key, Job>,
-    ) -> Result<()> {
-        // The FP8 prompt widths read scaled queries: the copy fills the answer's place, free
-        // until the fold, and one program scales it into theirs.
-        let kv8 = l.kv8();
-        let scaled = l.half_attention() && host >= 64 && !kv8;
-        let filled = if scaled { x.answer.subspan(0, x.query.bytes())? } else { x.query };
-        if scaled && !jobs.contains_key(&Key::Scale(host)) {
-            let scale = x.scaled(host, filled, x.query, lib, dir)?;
-            jobs.insert(Key::Scale(host), Job::compute(format!("scale T{host}"), vec![scale], lib)?);
-        }
+    fn hosted(l: &Layout, slab: Span, x: &Scratch, t: u32, host: u32, jobs: &mut BTreeMap<Key, Job>) -> Result<()> {
         let own = u64::from(host / t);
         let (view, other) = (l.bind(slab, t, false)?, l.bind(slab, t, true)?);
+        let Heads { kv, queries, width } = x.attend.heads;
+        let (all, wide, kind) = ((kv * queries) as u32, width as u32, x.attend.numbers.query());
+        let row = wide * kind.bytes() as u32;
         for &layer in &l.geom.attention {
             let span = |key: &str, n: u64| -> Result<Span> {
                 let name = format!("L{layer}_{key}");
@@ -1344,12 +974,7 @@ impl Plan {
                 }
                 Ok(a)
             };
-            // The decode widths' queries are FP8 with FP8 K/V, in the first half of their place.
-            let Heads { kv, queries, width } = x.heads;
-            let (all, wide) = ((kv * queries) as u32, width as u32);
-            let (row, kind) = if kv8 && t < 64 { (wide, Element::Fp8_143) } else { (2 * wide, Element::Bf16) };
-            let n = x.query.bytes() / (2 * width) * u64::from(row);
-            jobs.insert(Key::Query(layer, t), Job::heads(span("qb", n / own)?, filled.subspan(0, n)?, all, t * row, [t * row, host * row], kind)?);
+            jobs.insert(Key::Query(layer, t), Job::heads(span("qb", x.query.bytes() / own)?, x.query, all, t * row, [t * row, host * row], kind)?);
             jobs.insert(Key::Answer(layer, t), Job::heads(x.answer, span("ao", x.answer.bytes() / own)?, all, t * 4 * wide, [host * 4 * wide, t * 4 * wide], Element::F32)?);
         }
         Ok(())
@@ -1415,60 +1040,16 @@ impl Bank<Compiled> {
         self.jobs.extend(other.jobs);
         self.census.extend(other.census);
     }
-    /// The groups whose keys `t` rows from `pos` on see.
+    /// The pages whose keys `t` rows from `pos` on see.
     pub(in super::super) fn reached(&self, pos: u32, t: u32) -> Result<u32> {
-        Ok(count(self.grid, pos, t)?.try_into()?)
+        Ok(reach(self.grid, pos, t)?.try_into()?)
     }
-    /// The cursors of the first `groups` groups for `t` rows from `pos` on, those past them negative.
-    // TODO(rusty-bends-overhaul): every group a program over `groups` groups reads has the cursor
-    // of these rows.
-    pub(in super::super) fn step_cursors(&self, s: &mut DagSession, slab: ResidentBuffer, pos: u32, t: u32, groups: u32) -> Result<()> {
-        if groups < self.reached(pos, t)? || u64::from(groups) > self.grid.groups() {
-            return Err(format!("a row at {pos} over {groups} groups").into());
-        }
-        let mut data = vec![0u8; groups as usize * LINE as usize];
-        self.grid.write_group_cursors(pos, groups.into(), LINE as usize, &mut data);
+    /// The group cursors of a tile.
+    pub(in super::super) fn cursors(&self, s: &mut DagSession, slab: ResidentBuffer, pos: u32, t: u32) -> Result<()> {
+        let groups = count(self.grid, pos, t)?;
+        let mut data = vec![0u8; (groups * LINE) as usize];
+        self.grid.write_group_cursors(pos, groups, LINE as usize, &mut data);
         s.upload_range(slab, self.offset, &data)
-    }
-    /// The group cursors of a tile and, for a 512-row tile with retained
-    /// FP8 values, the ranges its query programs convert (see `Values8`),
-    /// one per slot. The ranges sit in the line after the group cursors,
-    /// which no 512-row resident program reads, so all go up in one transfer.
-    pub(in super::super) fn cursors(
-        &self,
-        s: &mut DagSession,
-        slab: ResidentBuffer,
-        pos: u32,
-        t: u32,
-        values8: &[(u32, u32)],
-    ) -> Result<()> {
-        let grid = self.grid;
-        let all = grid.groups();
-        let groups = count(grid, pos, t)?;
-        let mut data = vec![0u8; (all * LINE + 16) as usize];
-        grid.write_group_cursors(pos, groups, LINE as usize, &mut data);
-        if values8.len() > 2 {
-            return Err("too many FP8 value ranges".into());
-        }
-        for (i, &(first, last)) in values8.iter().enumerate() {
-            let valid = if value_rows() {
-                first < last && u64::from(last) <= grid.max_context
-            } else {
-                first <= last && u64::from(last) < grid.max_context / KV_CHUNK
-            };
-            if !valid {
-                return Err("invalid FP8 value range".into());
-            }
-            let j = (all * LINE) as usize + 8 * i;
-            data[j..j + 4].copy_from_slice(&first.to_le_bytes());
-            data[j + 4..j + 8].copy_from_slice(&last.to_le_bytes());
-        }
-        let n = match values8.len() {
-            0 => (groups * LINE) as usize,
-            k => (all * LINE) as usize + 8 * k,
-        };
-        s.upload_range(slab, self.offset, &data[..n])?;
-        Ok(())
     }
     /// The attention programs of one layer. With `glue`, a paired 512-row
     /// tile's own sections carry its query and fold, so only the resident
@@ -1517,9 +1098,6 @@ impl Bank<Compiled> {
             } else {
                 Key::Query(layer, own)
             })?;
-            if own != t && self.jobs.contains_key(&Key::Scale(t)) {
-                issue(Key::Scale(t))?;
-            }
         }
         for g in 0..groups {
             if matches!(t, 1 | 8 | 16 | 256 | 512) {
@@ -1563,6 +1141,10 @@ impl Bank<Compiled> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const fn attend(heads: Heads, numbers: Numbers) -> Attend {
+        Attend { heads, numbers, single: false }
+    }
+    const BF16: Attend = attend(WIDE, Numbers::Bf16);
     // The 262,144-position grid: 16 groups.
     const LONG: u64 = crate::engine::qwen3::direct::LONG;
     const GROUPS: u64 = LONG / ROWS;
@@ -1574,17 +1156,17 @@ mod tests {
         super::reach(GRID, pos, t)
     }
     // The compact statistics hold a fold weight per page in VLM: no layout of more pages than
-    // they hold uses them, whatever the slots and values.
+    // they hold uses them, whatever its numbers.
     #[test]
-    fn no_compact_fold_past_its_pages() -> Result<()> {
-        let s = g2cf_exec::arena::Arena::sram(g2cf_exec::arena::SRAM_BYTES)?.backing();
+    fn no_compact_fold_past_its_pages() {
         let limit = crate::engine::qwen3::DIRECT_COMPACT_PAGES / N;
         for groups in [1, limit, limit + 1, 61, 256] {
-            assert_eq!(compact(WIDE, Some(s), true, false, groups), cstat(false) && groups <= limit, "{groups}");
-            assert!(!compact(WIDE, None, true, false, groups) && !compact(WIDE, Some(s), false, false, groups));
-            assert!(!compact(NARROW, Some(s), true, false, groups));
+            for numbers in [Numbers::Values8, Numbers::Fp8] {
+                assert_eq!(compact(attend(WIDE, numbers), groups), cstat() && groups <= limit, "{groups}");
+                assert!(!compact(attend(NARROW, numbers), groups));
+            }
+            assert!(!compact(BF16, groups));
         }
-        Ok(())
     }
     #[test]
     fn covers_every_page_boundary_without_overlap() -> Result<()> {
@@ -1598,8 +1180,8 @@ mod tests {
                     assert_eq!(count(end - t + 1, t)?, group + 1);
                 }
             }
-            assert!(required(t.into(), GROUPS, WIDE) <= bytes(512, LONG, WIDE));
-            assert_eq!(required(t.into(), GROUPS, WIDE) <= bytes(256, LONG, WIDE), t <= 256);
+            assert!(required(t.into(), GROUPS, BF16) <= bytes(512, LONG, BF16));
+            assert_eq!(required(t.into(), GROUPS, BF16) <= bytes(256, LONG, BF16), t <= 256);
         }
         assert!(count(0, 2).is_err());
         assert!(count(u32::MAX, 1).is_err());
@@ -1607,8 +1189,8 @@ mod tests {
         let small = grid(2 * ROWS);
         assert_eq!(super::count(small, (2 * ROWS - 1) as u32, 1)?, 2);
         assert!(super::count(small, (2 * ROWS) as u32, 1).is_err());
-        assert!(bytes(512, 2 * ROWS, WIDE) < bytes(512, LONG, WIDE));
-        assert_eq!(bytes(512, LONG, WIDE) - bytes(512, 2 * ROWS, WIDE), required(512, 16, WIDE) - required(512, 2, WIDE));
+        assert!(bytes(512, 2 * ROWS, BF16) < bytes(512, LONG, BF16));
+        assert_eq!(bytes(512, LONG, BF16) - bytes(512, 2 * ROWS, BF16), required(512, 16, BF16) - required(512, 2, BF16));
         Ok(())
     }
 
@@ -1619,17 +1201,17 @@ mod tests {
         use g2cf_exec::arena::Arena;
         for groups in [1, 2, 8, 16] {
             let rows = groups * ROWS;
-            let area = Arena::hbm(0x1001_6000_8000_0000, bytes(512, rows, WIDE))?.backing();
+            let area = Arena::hbm(0x1001_6000_8000_0000, bytes(512, rows, BF16))?.backing();
             for t in WIDTHS {
-                let x = Scratch::new(area, t, None, groups, WIDE)?;
+                let x = Scratch::new(area, t, None, groups, BF16)?;
                 assert_eq!(x.cursors.bytes(), groups * LINE);
                 assert_eq!(x.cursor.address(), x.cursors.address() + groups * LINE, "the line after the cursors");
                 assert_eq!(x.values.bytes(), groups * x.partial.bytes(), "one fold slot per group");
                 assert_eq!(x.sums.bytes(), groups * x.stats.bytes());
             }
-            assert!(Scratch::new(area, 1, None, 0, WIDE).is_err());
+            assert!(Scratch::new(area, 1, None, 0, BF16).is_err());
             // The widest step fills the area, so one more group has no room.
-            assert!(Scratch::new(area, 512, None, groups + 1, WIDE).is_err());
+            assert!(Scratch::new(area, 512, None, groups + 1, BF16).is_err());
         }
         Ok(())
     }

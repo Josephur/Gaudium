@@ -9,6 +9,7 @@ use crate::engine::insight::direct::observer::{Model, Source};
 use crate::engine::insight::direct::link::MAX_GROUP;
 use crate::engine::insight::direct::lanes::LaneTaps;
 use crate::engine::insight::direct::{stock, Blocks, DirectPlan, Lanes, TapSource, Taps, VerifiedArcs, View};
+pub(super) use crate::engine::insight::direct::workspace_bytes;
 use crate::engine::insight::TapModel;
 use g2cf_exec::{
     arena::Span,
@@ -31,12 +32,6 @@ pub(super) fn plan(d: &G4Dims, ctx: u32, lanes: u64, rows: u32, probes: Option<&
         return Err(format!("Gemma 4 Direct reads its step taps for up to {} drafts a step, not {}", MAX_GROUP - 1, rows - 1));
     }
     Ok(plan)
-}
-
-/// HBM the readers of `plan` allocate beside the layout, in whole pages.
-pub(super) fn workspace_bytes(plan: Option<&DirectPlan>) -> Result<u64, String> {
-    let bytes = plan.map_or(0, DirectPlan::hbm_bytes).checked_next_multiple_of(4096);
-    bytes.ok_or_else(|| "Direct tap workspace overflow".into())
 }
 
 struct Rows<'a> {
@@ -172,6 +167,7 @@ pub(super) fn bind(plan: DirectPlan, l: &Layout, widths: &[u32], hbm: ResidentBu
         allocation: hbm,
         planes: l.step.iter().map(|a| a.x[1]).collect(),
         max_rows: l.rows,
+        route_planes: None,
     });
     Taps::bind(plan, &Rows { l, hbm, widths }, session, arcs, observe)
 }

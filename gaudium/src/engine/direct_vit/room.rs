@@ -54,6 +54,12 @@ impl Room {
         Running(self.running.clone())
     }
 
+    /// Lends it between two steps of several lanes: what the last one left has been read.
+    pub(crate) fn between(&mut self) -> Result<Loan<'_>> {
+        self.request()?;
+        self.lend()
+    }
+
     // TODO(rusty-bends-overhaul): a loan exists only between the beginning of a request and its first step.
     pub(crate) fn lend(&mut self) -> Result<Loan<'_>> {
         self.quiet()?;

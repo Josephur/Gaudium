@@ -7,7 +7,7 @@ use crate::model_spec::ModelSpec;
 
 /// `config.json` of the checkpoint reduced to what the vision code reads (and the text model's
 /// geometry for the plan).
-const CONFIG: &str = r#"{"architectures":["Inkling2LoopForConditionalGeneration"],"model_type":"inkling2_loop","eos_token_id":200006,
+pub(crate) const CONFIG: &str = r#"{"architectures":["Inkling2LoopForConditionalGeneration"],"model_type":"inkling2_loop","eos_token_id":200006,
 "text_config":{"model_type":"inkling2_loop_text","hidden_size":2304,"num_hidden_layers":24,"vocab_size":201024,
 "num_attention_heads":24,"num_key_value_heads":8,"head_dim":128,"d_rel":16,"rel_extent":1024,"log_scaling_n_floor":8192,
 "log_scaling_alpha":0.1,"rms_norm_eps":1e-06,"qk_l2_clip_threshold":22.627416997969522,"rel_l2_clip_threshold":8.0,
@@ -43,7 +43,7 @@ fn fnv(bytes: &[u8]) -> u64 {
 }
 
 /// The generated thin images of the fixture (the same formula as `make_fixture.py`).
-fn synthetic(w: usize, h: usize) -> RgbImage {
+pub(crate) fn synthetic(w: usize, h: usize) -> RgbImage {
     let mut data = Vec::with_capacity(w * h * 3);
     for y in 0..h {
         for x in 0..w {
@@ -73,7 +73,7 @@ fn fixture_images() -> Vec<(String, RgbImage)> {
     ]
 }
 
-fn spec() -> VisionSpec {
+pub(crate) fn spec() -> VisionSpec {
     vision_spec(CONFIG, Some(PROCESSOR)).unwrap()
 }
 

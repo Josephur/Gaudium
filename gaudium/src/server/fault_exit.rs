@@ -10,7 +10,7 @@ use super::*;
 pub const EXIT_CODE: i32 = 75;
 const EXITS: usize = 2;
 const WINDOW_S: u64 = 30 * 60;
-/// How long the requests that got the reason may take to send it.
+/// How long the replies under way may take behind a stop, or behind the reason to leave.
 const REPLIES: Duration = Duration::from_secs(10);
 /// After this the process ends, however far the ordinary shutdown came.
 const LIMIT: Duration = Duration::from_secs(60);
@@ -65,6 +65,21 @@ impl FaultExit {
     /// the time for it.
     pub(super) fn due(&self) -> bool {
         self.since.get().is_some_and(|t| t.elapsed() >= REPLIES || self.answering.load(Ordering::Acquire) == 0)
+    }
+
+    /// Waits until every reply under way is sent, or had the time for it behind `stopped`. One that is cut
+    /// off then is shorter than its `Content-Length` says. How many are.
+    // TODO(rusty-bends-overhaul): the process ends behind no reply that is still being sent, except one that
+    // had REPLIES for it.
+    pub(super) fn answered(&self, stopped: Instant) -> u64 {
+        let since = self.since.get().copied().unwrap_or(stopped);
+        loop {
+            let left = self.answering.load(Ordering::Acquire);
+            if left == 0 || since.elapsed() >= REPLIES {
+                return left;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// The accept loop has ended. A server that leaves asks its threads to stop as a signal would,
@@ -205,5 +220,25 @@ mod tests {
         assert!(!exit.due());
         drop(one);
         assert!(exit.due());
+    }
+
+    #[test]
+    fn a_reply_under_way_holds_the_process_for_a_limited_time() {
+        let exit = FaultExit::default();
+        assert_eq!(exit.answered(Instant::now()), 0);
+        let one = exit.answering();
+        assert_eq!(exit.answered(Instant::now().checked_sub(REPLIES).unwrap()), 1);
+        thread::scope(|s| {
+            s.spawn(|| {
+                thread::sleep(Duration::from_millis(50));
+                drop(one);
+            });
+            assert_eq!(exit.answered(Instant::now()), 0);
+        });
+        // (one that leaves behind a fault counts from there)
+        let exit = FaultExit::default();
+        let _one = exit.answering();
+        exit.since.set(Instant::now().checked_sub(REPLIES).unwrap()).unwrap();
+        assert_eq!(exit.answered(Instant::now()), 1);
     }
 }

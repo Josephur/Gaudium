@@ -65,11 +65,17 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
     }
     // As on the graph path, a scale table asks for FP8 where the precision is left open.
     let fp8 = cfg.precision.dense_fp8(cfg.fp8_act.is_some());
-    spec.fp8_weights = fp8.ok_or("--precision hybrid-moe-fp8 is for mixture-of-experts models; Gemma 4 Direct takes bf16 or fp8")?;
+    spec.fp8_weights = fp8.ok_or_else(|| match cfg.precision {
+        crate::engine::fp8_graph::WeightPrecision::Lbf16 => {
+            "--precision lbf16 is currently only wired for Direct Muse Glimmer; Gemma 4 Direct takes bf16 or fp8"
+        }
+        _ => "--precision hybrid-moe-fp8 is for mixture-of-experts models; Gemma 4 Direct takes bf16 or fp8",
+    })?;
     if !spec.fp8_weights && (cfg.fp8_act.is_some() || cfg.fp8_cache.is_some()) {
         return Err("Gemma 4 Direct reads FP8 activation scales and cached FP8 matrices with --precision fp8".into());
     }
     crate::core::kv_cache::check_engine_setting_taken(true, false, cfg.kv_dtype, "Gemma 4 Direct")?;
+    crate::core::kv_cache::check_values(cfg.kv_fp8_values, "Gemma 4 Direct")?;
     spec.kv_dtype = cfg.kv_dtype;
     let fp8 = match Fp8Files::of_kept(cfg, &spec, CALIBRATE)? {
         Some((files, kept)) => {
@@ -209,6 +215,13 @@ fn plan_fits(base: u64, taps: u64, encoders: EncoderBytes, card: u64) -> Reply<(
 /// The card-memory size of this host's card, when it reports one.
 pub(super) fn card_bytes() -> Option<u64> {
     crate::engine::direct_hbm::limit().ok()
+}
+
+/// [`serving_bytes`] of several lanes, and what they have beside their context.
+pub(crate) fn serving_lanes(cfg: &EngineConfig, profile: bool) -> Reply<(u64, crate::engine::direct_beside::Beside)> {
+    let load = admit(cfg, card_bytes(), profile)?;
+    let got = EngineConfig { prefix_slots: load.kept.slots, ..cfg.clone() };
+    Ok((load.total, crate::engine::direct_beside::Beside::of(cfg, &got, false, &[], &load.report)))
 }
 
 /// The HBM a load of `cfg` reserves: the plan the owner allocates.

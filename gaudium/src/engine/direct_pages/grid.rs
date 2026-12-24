@@ -37,11 +37,6 @@ impl PageGrid {
         self.page_keys * self.pages_per_group
     }
 
-    /// Total groups spanning `max_context`.
-    pub(crate) const fn groups(self) -> u64 {
-        self.max_context / self.group_keys()
-    }
-
     /// Page index holding position `pos`.
     #[allow(dead_code)]
     pub(crate) const fn page_of(self, pos: u32) -> u32 {
@@ -90,65 +85,6 @@ impl PageGrid {
     }
 }
 
-/// Tracks which rows/pages of a retained per-layer value representation (e.g. retained FP8 V
-/// or retained transposed `V^T`) are up to date for the current request, so each prompt tile
-/// converts only the newly written rows or pages instead of re-converting finished history.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct RetainedTracker {
-    /// Every row before this one holds its final converted value (row mode), or the tile whose
-    /// page is the first one not yet complete (page mode).
-    done: u32,
-    /// Every page before this row has been converted whole (row mode).
-    reached: u32,
-}
-
-impl RetainedTracker {
-    /// Ranges two paired `tile`-row prompt tiles at `pos` convert after their KV writes.
-    pub(crate) fn pair(
-        &mut self,
-        pos: u32,
-        tile: u32,
-        page_keys: u32,
-        by_rows: bool,
-    ) -> [(u32, u32); 2] {
-        if by_rows {
-            [self.rows(pos, tile, page_keys), self.rows(pos + tile, tile, page_keys)]
-        } else {
-            let first = self.done.min(pos) / page_keys;
-            self.done = pos + tile;
-            [(first, pos / page_keys), (first, (pos + tile) / page_keys)]
-        }
-    }
-
-    /// Range one unpaired `tile`-row prompt tile at `pos` converts.
-    pub(crate) fn single(
-        &mut self,
-        pos: u32,
-        tile: u32,
-        page_keys: u32,
-        by_rows: bool,
-    ) -> (u32, u32) {
-        if by_rows {
-            self.rows(pos, tile, page_keys)
-        } else {
-            let first = self.done.min(pos) / page_keys;
-            self.done = pos;
-            (first, pos / page_keys)
-        }
-    }
-
-    fn rows(&mut self, pos: u32, tile: u32, page_keys: u32) -> (u32, u32) {
-        let first = self.done.min(pos);
-        let mut end = pos + tile;
-        if end > self.reached {
-            end = end.next_multiple_of(page_keys);
-            self.reached = end;
-        }
-        self.done = pos + tile;
-        (first, end)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,8 +93,6 @@ mod tests {
     fn grid_covers_qwen3_and_glimmer_context_ranges() {
         let q3 = PageGrid { page_keys: 4096, pages_per_group: 4, max_context: 262_144 };
         let mg = PageGrid { page_keys: 4096, pages_per_group: 4, max_context: 1_048_576 };
-        assert_eq!(q3.groups(), 16);
-        assert_eq!(mg.groups(), 64);
         assert_eq!(q3.reach(0, 512).unwrap(), 1);
         assert_eq!(q3.reach(4096 - 512, 512).unwrap(), 1);
         assert_eq!(q3.reach(4096, 512).unwrap(), 2);
@@ -169,20 +103,6 @@ mod tests {
         assert!(mg.reach(1_048_576 - 15, 16).is_err());
         assert_eq!(mg.group_pages(108_472 + 16, 6), 3);
         assert_eq!(mg.group_pages(108_472 + 16, 7), 0);
-    }
-
-    #[test]
-    fn retained_tracker_advances_monotonically_without_reconverting_history() {
-        let mut tr = RetainedTracker::default();
-        assert_eq!(tr.single(0, 512, 4096, true), (0, 4096));
-        assert_eq!(tr.single(512, 512, 4096, true), (512, 1024));
-        assert_eq!(tr.pair(1024, 512, 4096, true), [(1024, 1536), (1536, 2048)]);
-        assert_eq!(tr.pair(3584, 512, 4096, true), [(2048, 4096), (4096, 8192)]);
-        // Page mode
-        let mut tp = RetainedTracker::default();
-        assert_eq!(tp.single(0, 512, 4096, false), (0, 0));
-        assert_eq!(tp.pair(3584, 512, 4096, false), [(0, 0), (0, 1)]);
-        assert_eq!(tp.single(4608, 512, 4096, false), (1, 1));
     }
 
     #[test]

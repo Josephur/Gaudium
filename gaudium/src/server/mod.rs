@@ -355,10 +355,17 @@ pub struct ModelRunOptions {
     /// Where this model's vision tower runs (`--model-vision <id>=host[:N]` sets `VisHost`,
     /// `--model-vision <id>=<N>` sets `VisCard`; `None` follows `ServerConfig::vision_host`).
     pub vision_device: Option<crate::verified::VisDevice>,
+    /// The model's own options ask for no images, so what it has of them is the server's default. Set for
+    /// a Direct alias, whose options are filled in at the start.
+    pub images_by_default: bool,
+    /// Why this model is served without the images the server's default would give it.
+    pub images_left_out: Option<String>,
     /// The reasoning-effort levels instead of the ones read from the model's chat template.
     pub effort_levels: Option<EffortLevels>,
     /// [kv8] The K/V cache dtype of this model (`None`: BF16).
     pub kv_dtype: Option<crate::verified::KvDtype>,
+    /// What `--kv-cache` asks of the values beside BF16 keys (`core::kv_cache::parse_kv_cache`).
+    pub kv_fp8_values: Option<bool>,
     /// [kv8] The K/V calibration of an FP8 K/V load (`None`: the model's default table).
     pub kv_scales: Option<PathBuf>,
     /// Positions past the model's own context (`--rope-scaling <id=s>`).
@@ -394,8 +401,11 @@ impl Default for ModelRunOptions {
             fp8_cache: None,
             vision_patches: None,
             vision_device: None,
+            images_by_default: false,
+            images_left_out: None,
             effort_levels: None,
             kv_dtype: None,
+            kv_fp8_values: None,
             kv_scales: None,
             rope_scaling: Default::default(),
             embed_batch: None,
@@ -435,6 +445,9 @@ struct RegisteredModel {
     begin_id: Option<i32>,
     /// Image and video input: what the model's vision tower is loaded for. `None`: text only.
     vision: Option<VisionServe>,
+    /// Why it has none, where the server's default would give it some
+    /// ([`ModelRunOptions::images_left_out`]).
+    images_left_out: Option<String>,
     /// The model's own context limit (`ModelText::max_positions`), read once at registration.
     n_ctx_train: Option<u64>,
     /// The longest context the model offers with its `--rope-scaling` (`engine::offered_ctx`):
@@ -864,7 +877,7 @@ impl AppState {
         let m = &self.models[idx];
         // the configured precision, else the engine's automatic one: FP8 graphs for a
         // block-FP8 checkpoint, and the checkpoint's own formats on a Direct engine
-        let (fp8_weights, fp8_moe_experts) = {
+        let resolved_precision = {
             use crate::engine::fp8_graph::WeightPrecision as P;
             let configured = self
                 .cfg
@@ -878,8 +891,9 @@ impl AppState {
                 P::Auto if m.spec.fp8_quantized => P::Fp8,
                 format => format,
             }
-            .runs(m.spec.family)
         };
+        let (fp8_weights, fp8_moe_experts) = resolved_precision.runs(m.spec.family);
+        let lbf16_weights = resolved_precision == crate::engine::fp8_graph::WeightPrecision::Lbf16;
         // the readout matrix the load will settle on (a request it refuses never loads)
         let lm_head = {
             let req = self
@@ -892,15 +906,23 @@ impl AppState {
             let mut s = m.spec.clone();
             s.fp8_weights = fp8_weights;
             s.fp8_moe_experts = fp8_moe_experts;
+            s.lbf16_weights = lbf16_weights;
             match crate::engine::lm_head::resolve(req, &mut s, false) {
                 Ok(()) => s.lm_head,
                 Err(_) => Default::default(),
             }
         };
+        let (kv_asked, values) = self.cfg.per_model.iter().find(|(id, _)| *id == m.id).map_or((None, None), |(_, o)| (o.kv_dtype, o.kv_fp8_values));
+        let fp8_values = values.unwrap_or(crate::core::kv_cache::fp8_values_unasked(m.spec.is_embedding || self.cfg.embeddings)) && self.is_direct(idx) && {
+            let kv_dtype = kv_asked.unwrap_or(crate::verified::KvDtype::KvBf16);
+            let spec = ModelSpec { fp8_weights, kv_dtype, bf16_values: false, ..m.spec.clone() };
+            crate::engine::qwen3::direct::fp8_values(&spec)
+        };
         RunFacts {
             from_engine: false,
             fp8_weights,
             fp8_moe_experts,
+            lbf16_weights,
             lm_head,
             moe_routed: planned_moe_routed(
                 &m.spec,
@@ -912,13 +934,8 @@ impl AppState {
                     .unwrap_or(crate::verified::IkMoeForm::IkMoeAuto),
             ),
             moe_slots: Default::default(),
-            kv_dtype: self
-                .cfg
-                .per_model
-                .iter()
-                .find(|(id, _)| *id == m.id)
-                .and_then(|(_, o)| o.kv_dtype)
-                .unwrap_or(crate::verified::KvDtype::KvBf16),
+            kv_dtype: kv_asked.unwrap_or(crate::verified::KvDtype::KvBf16),
+            fp8_values,
             drafter: self.planned_drafter(idx).map(|(dir, kind, mut ks)| {
                 let is_q4_dflash = m.spec.family == ModelFamily::Qwen4Moe && kind == "dflash2";
                 let is_q4_mtp = m.spec.family == ModelFamily::Qwen4Moe && kind == "mtp";
@@ -935,6 +952,8 @@ impl AppState {
                     );
                 } else if is_q4_mtp {
                     ks = crate::engine::qwen4::Q4_MTP_DEFAULT_WIDTHS.to_vec();
+                } else if direct && m.lanes > 1 && m.spec.family == ModelFamily::Qwen35Dense {
+                    direct::lanes_widths(&mut ks);
                 }
                 ks.sort_unstable_by(|a, b| b.cmp(a));
                 DrafterFacts {
@@ -965,8 +984,11 @@ impl AppState {
             idx,
             facts.fp8_weights,
             facts.moe_routed,
-            crate::core::kv_cache::kv_dtype_name(facts.kv_dtype),
-            format!("{:?} {:?} {}", facts.moe_slots, facts.lm_head, facts.fp8_moe_experts),
+            facts.kv_name(),
+            format!(
+                "{:?} {:?} {} {}",
+                facts.moe_slots, facts.lm_head, facts.fp8_moe_experts, facts.lbf16_weights
+            ),
         );
         if let Some(v) = self.dtypes.lock().unwrap().get(&key) {
             return v.clone();
@@ -1274,7 +1296,7 @@ impl AppState {
         let facts = self.run_facts(idx);
         let (greedy, sampled, _, _) = readout::method_set(facts.drafter.as_ref());
         let kv_cache = (!m.is_embedding && m.spec.n_full_attention_layers() > 0)
-            .then(|| crate::core::kv_cache::kv_dtype_name(facts.kv_dtype));
+            .then(|| facts.kv_name());
         let view = if m.lanes > 1 {
             self.lanes.view(idx)
         } else {
@@ -1554,7 +1576,12 @@ impl AppState {
         }
         // (only a server with a feature on the NIC cores says so: nothing is added without one)
         weight_control::props(self, idx, &mut out);
-        out.push_str(&insight::props_member(self.insight_off(idx).as_deref(), &self.models[idx].id, self.models[idx].spec.family));
+        out.push_str(&insight::props_member(
+            self.insight_off(idx).as_deref(),
+            &self.models[idx].id,
+            self.models[idx].spec.family,
+            self.is_direct(idx),
+        ));
         out.push_str(&crate::engine::option_support::props_member(self.insight_off(idx).as_deref()));
         // (only a server started with --ghost-drafts says so: nothing is added without it)
         out.push_str(&ghost::props_member(self.offers_ghosts(idx)));
@@ -1952,10 +1979,12 @@ impl AppState {
             from_engine: true,
             fp8_weights: eng.spec().fp8_weights,
             fp8_moe_experts: eng.spec().fp8_moe_experts,
+            lbf16_weights: eng.spec().lbf16_weights,
             lm_head: eng.spec().lm_head,
             moe_routed: eng.spec().moe_routed,
             moe_slots: eng.spec().moe_slots,
             kv_dtype: eng.spec().kv_dtype,
+            fp8_values: self.is_direct(target_idx) && crate::engine::qwen3::direct::fp8_values(eng.spec()),
             drafter: eng.spec_info().map(|i| {
                 DrafterFacts::from_engine(&i, drafter_dir.as_deref().and_then(dir_name))
             }),
@@ -2415,7 +2444,7 @@ fn check_draft_format(cfg: &ServerConfig) -> Result<(), String> {
         };
         if !ok {
             return Err(format!(
-                "--draft-fp8 {id}: only a DSpine drafter, the Inkling 2 MTP head and the drafter of a one-lane Muse Glimmer Direct model have a choice of format"
+                "--draft-fp8 {id}: only a DSpine drafter, the Inkling 2 MTP head and the drafter of a Muse Glimmer Direct model have a choice of format"
             ));
         }
     }
@@ -3073,6 +3102,7 @@ fn engine_config_of(
         qcfg.moe_lanes = opts.moe_lanes;
         if let Some(d) = opts.kv_dtype {
             qcfg.kv_dtype = d;
+            qcfg.kv_fp8_values = opts.kv_fp8_values;
         }
         qcfg.kv_scales = opts.kv_scales.clone();
         qcfg.rope_scaling = opts.rope_scaling;
@@ -3556,6 +3586,15 @@ fn run_server_with(cfg: ServerConfig, comparison: Option<direct::Comparison>) ->
             .map_err(|e| format!("vision input of '{}': {e}", entry.id))?;
         // the graph engine of Gemma 4 reads images only
         let direct = comparison.as_ref().is_some_and(|c| c.direct_alias(&entry.id));
+        if crate::nic::options::get().steer_for(Some(&entry.id)).is_some() {
+            let apply = crate::steer::apply_status_for(spec.family, direct);
+            if !apply.wired {
+                eprintln!(
+                    "[server] model '{}': --steer reads and reports only on this engine ({})",
+                    entry.id, apply.why
+                );
+            }
+        }
         if let Some(v) = vision.as_mut().filter(|_| !direct && spec.family == ModelFamily::Gemma4) {
             v.spec.video = None;
         }
@@ -3626,6 +3665,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
             max_ctx,
             ctx_budget: budget,
             vision,
+            images_left_out: cfg.per_model.iter().find(|(id, _)| *id == entry.id).and_then(|(_, own)| own.images_left_out.clone()),
             gen_defaults: text
                 .generation_config()
                 .map(|t| SamplerDefaults::from_generation_config(&t))
@@ -3941,6 +3981,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
 
     accept_requests(&state, &listener);
 
+    let stopped = Instant::now();
     state.fault_exit.begin();
     // Graceful shutdown on SIGINT / SIGTERM: close SSE streams and release card + cardlock!
     // A recipe worker may be running turn prefill. Signal its cancellation before joining
@@ -3967,6 +4008,10 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     }
     if let Some(cq) = &state.card {
         cq.shutdown();
+    }
+    match state.fault_exit.answered(stopped) {
+        0 => {}
+        n => eprintln!("[server] {n} replies were still being sent and end here, cut off"),
     }
     if state.comparison.is_some() {
         released?;
@@ -4416,8 +4461,9 @@ fn handle_request(state: Arc<AppState>, mut stream: Conn, loopback: bool) {
         }
     };
     let _ = stream.set_read_timeout(None);
-    // (a GET may be an event stream, which has no end of its own)
-    let _answering = (req.method != "GET").then(|| state.fault_exit.answering());
+    // (an event stream has no end of its own)
+    let endless = req.method == "GET" && matches!(req.path.as_str(), "/gaudium/events" | "/models/sse" | "/cors-proxy");
+    let _answering = (!endless).then(|| state.fault_exit.answering());
 
     if !crate::core::listener::request_served(
         stream.protocol(),
@@ -4903,7 +4949,13 @@ fn handle_patch_control(state: &Arc<AppState>, req: &HttpRequest, stream: &mut C
     if val.get("weights").is_some() {
         return weight_control::handle(state, idx, &val, stream);
     }
-    match insight::steer_set(&val, state.insight_off(idx).as_deref(), &m.id, m.spec.family) {
+    match insight::steer_set(
+        &val,
+        state.insight_off(idx).as_deref(),
+        &m.id,
+        m.spec.family,
+        state.is_direct(idx),
+    ) {
         Ok(steer) => write_json(stream, 200, &format!("{{\"model\":{},\"steer\":{steer}}}", json::quote_json(&m.id))),
         Err(e) => write_error(stream, 400, "invalid_request_error", &e),
     }
@@ -6054,7 +6106,9 @@ fn untaken(m: &RegisteredModel) -> chat::Untaken {
 }
 
 fn no_vision(m: &RegisteredModel) -> String {
-    if m.spec.has_vision {
+    if let Some(why) = &m.images_left_out {
+        why.clone()
+    } else if m.spec.has_vision {
         "this model is served without its vision tower (text only)".into()
     } else {
         "this model takes no images or videos (text only)".into()
@@ -6062,7 +6116,11 @@ fn no_vision(m: &RegisteredModel) -> String {
 }
 
 fn no_audio(m: &RegisteredModel) -> String {
-    if m.spec.gemma4.as_ref().is_some_and(|g| g.has_audio) {
+    let heard = m.spec.gemma4.as_ref().is_some_and(|g| g.has_audio);
+    if let Some(why) = m.images_left_out.as_ref().filter(|_| heard) {
+        // (audio goes with the image path)
+        why.clone()
+    } else if heard {
         "this model is served without audio input (--audio-max-tokens 0, or without its image path)".into()
     } else {
         "audio input is not supported by this model".into()
@@ -7125,7 +7183,13 @@ fn run_prompt(
     };
     // The request's own steering control (`gaudium_steer`, `server/insight.rs`): refused on a
     // server or a model without steering, and with a field or a dose the patch does not take.
-    let steer_ask = match insight::steer_ask(val, state.insight_off(idx).as_deref(), &state.models[idx].id) {
+    let steer_ask = match insight::steer_ask(
+        val,
+        state.insight_off(idx).as_deref(),
+        &state.models[idx].id,
+        state.models[idx].spec.family,
+        state.is_direct(idx),
+    ) {
         Ok(a) => a,
         Err(e) => {
             refuse(api, stream, begun.as_ref(), 400, "invalid_request_error", &e);
@@ -7752,7 +7816,19 @@ fn run_prompt(
     if insight_tap.is_some() {
         state.insight_ctx.lock().unwrap().begin(insight::Context { job: req_num, model: idx, ids: prompt_ids.clone() });
     }
+    // Ghost drafts (`ghost.rs`): on a server that offers them, for a request that asks, when the
+    // reply is one streamed chat choice the engine reports its launches for.
+    let shows_ghosts = |reported: bool| {
+        crate::verified::ghost_on(
+            state.offers_ghosts(idx),
+            ghost::asked(val),
+            stream_mode && matches!(api, Api::Chat) && n_choices == 1 && reported,
+        )
+    };
+    // (the lanes of a Direct model hand their steps' drafts over as events, `LaneOut::Drafts`)
+    let lane_ghosts = lane_mode && shows_ghosts(state.is_direct(idx));
     let run_params = |r: usize| Qwen3GenParams {
+        ghost: lane_ghosts.then(|| crate::ghost::GhostTap::new(|_| ())),
         seed: choices::choice_seed(seed, r as u64),
         logprobs: taps[r].clone(),
         insight: insight_tap.clone().filter(|_| r == 0),
@@ -7958,13 +8034,7 @@ fn run_prompt(
     // records carry the rates of its own lane events (`lane_launches`).
     let lane_mode = engine.is_none();
     let lane_profile: RefCell<Option<crate::live_report::ProfileHandle>> = RefCell::new(None);
-    // Ghost drafts (`ghost.rs`): on a server that offers them, for a request that asks, when the
-    // reply is one streamed chat choice the engine reports its launches for.
-    let ghost_on = crate::verified::ghost_on(
-        state.offers_ghosts(idx),
-        ghost::asked(val),
-        stream_mode && matches!(api, Api::Chat) && n_out == 1 && live.is_some(),
-    );
+    let ghost_on = if lane_mode { lane_ghosts } else { shows_ghosts(live.is_some()) };
     if ghost::asked(val) && !ghost_on {
         ignored.push(ghost::not_shown(state.offers_ghosts(idx)).into());
     }
@@ -8069,6 +8139,10 @@ fn run_prompt(
         let launch = {
             let mut l = lane_launches.borrow_mut();
             match *ev {
+                LaneOut::Drafts(ref d) => {
+                    ghost_taps[r].iter().for_each(|tap| tap.emit(d));
+                    None
+                }
                 LaneOut::Started { steps, .. } => {
                     let pf = l[r].started(steps);
                     for &c in &gen_choices[r] {
@@ -8077,6 +8151,7 @@ fn run_prompt(
                     pf
                 }
                 LaneOut::PromptCached(cached) => l[r].prompt_cached(cached),
+                LaneOut::PromptRead { rows, cached } => l[r].prompt_read(rows, cached),
                 LaneOut::Token(_) => l[r].token(),
                 LaneOut::Step {
                     emitted,
@@ -8366,7 +8441,7 @@ fn run_prompt(
                                 on_launch(r, &ev);
                             }
                             Some(
-                                (_, ev @ (LaneOut::Started { .. } | LaneOut::PromptCached(_) | LaneOut::Step { .. })),
+                                (_, ev @ (LaneOut::Started { .. } | LaneOut::PromptCached(_) | LaneOut::PromptRead { .. } | LaneOut::Drafts(_) | LaneOut::Step { .. })),
                             ) => {
                                 on_launch(r, &ev)
                             }
@@ -8393,7 +8468,7 @@ fn run_prompt(
                             on_launch(r, &ev);
                         }
                         Some(
-                            (r, ev @ (LaneOut::Started { .. } | LaneOut::PromptCached(_) | LaneOut::Step { .. })),
+                            (r, ev @ (LaneOut::Started { .. } | LaneOut::PromptCached(_) | LaneOut::PromptRead { .. } | LaneOut::Drafts(_) | LaneOut::Step { .. })),
                         ) => {
                             on_launch(r, &ev)
                         }

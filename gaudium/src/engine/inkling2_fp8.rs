@@ -39,6 +39,10 @@ pub fn trunk_prec_req(p: WeightPrecision) -> Result<IkPrecReq, String> {
             "--precision hybrid-moe-fp8 is currently only wired for Qwen4-MoE (not Inkling2); use auto, bf16, or fp8"
                 .into(),
         ),
+        WeightPrecision::Lbf16 => Err(
+            "--precision lbf16 is currently only wired for Direct Muse Glimmer (not Inkling2); use auto, bf16, or fp8"
+                .into(),
+        ),
     }
 }
 

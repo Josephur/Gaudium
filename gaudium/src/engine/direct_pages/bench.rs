@@ -14,6 +14,9 @@ use g2cf_exec::{
 };
 use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Fp8Matrix, Gemm};
 
+mod flat;
+mod heads;
+
 const SHORT: usize = 8;
 const LONG: usize = 40;
 /// HBM scratch of the benchmark.
@@ -133,6 +136,9 @@ pub(crate) fn run(session: &mut DagSession, kernels_dir: &std::path::Path) -> Re
             "longctx" => longctx(session, &s)?,
             "lc2" => lc2(session, &kernels, kernels_dir, &s)?,
             "rows" => rows(session, &s)?,
+            "heads" => heads::run(session)?,
+            "flat" => flat::run(session, &s)?,
+            "flat-tiles" => flat::tiles(session, &s)?,
             "dense" => dense(session)?,
             "numbers" => numbers(session, kernels_dir)?,
             "trace" => trace(session, &kernels, &s),
@@ -160,8 +166,35 @@ struct Scratch {
     origin: Span,
 }
 
+/// The FP8 weight that attn_softmax8 stores at key position `key` for a score of `x` / 512 octaves, in a row whose reference is
+/// `n` octaves: the rule in the kernel's header, with its two tables in 1/256 of the format's steps.
+fn softmax_code(x: f32, n: f32, key: usize) -> u8 {
+    const FINE: [usize; 32] = [
+        0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 480, 512, 576, 640, 704, 768, 832, 896, 960, 1024, 1152, 1280,
+        1408, 1536, 1856, 2048, 2112,
+    ];
+    const DEEP: [usize; 32] =
+        [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 256, 256, 384, 512, 768, 1024, 1536];
+    let sum = f64::from(x) / 64.0 - 8.0 * f64::from(n);
+    // the nearest whole number to the exact sum, for every key alike; below 0 the kernel's sum, 240 above this one, has eight bits first
+    let mut y = (sum + 112.0).round_ties_even();
+    if y < 0.0 {
+        let unit = 2f64.powi((((sum + 240.0).to_bits() >> 52) & 2047) as i32 - 1023 - 7);
+        y = (((sum + 240.0) / unit).round_ties_even() * unit).round_ties_even().max(0.0) - 128.0;
+    }
+    let (group, block, fine) = (key / 32 % 4, key / 512 % 8, key % 512 < 256);
+    let z = y as i32 - 8;
+    let entry = if fine { z.max(-32) } else { (z + group as i32).max(-128) >> 2 };
+    if entry >= 0 {
+        return y as u8;
+    }
+    let (table, first) = if fine { (&FINE, 90 + 184 * group + 32 * block) } else { (&DEEP, 227 + 56 * group + 160 * block) };
+    ((table[(entry + 32) as usize] + first % 256) / 256) as u8
+}
+
 /// Compares the queries-as-rows attention of [`super::row_pipe`] with the CPU, stage by stage: two K/V heads over a page and
-/// over a window's ring, with BF16 and with FP8 weights and values. Prints the rms error of each stage relative to its rms.
+/// over a window's ring, with BF16 and with FP8 weights and values. Prints the rms error of each stage relative to its rms, and how
+/// many FP8 weights are not the byte of [`softmax_code`].
 fn numbers(session: &mut DagSession, dir: &std::path::Path) -> Result<(), Error> {
     use super::row_pipe::{self, RowMask, RowPageTexts, RowPipeline, RowUnit};
     const D: usize = DIM as usize;
@@ -278,6 +311,8 @@ fn numbers(session: &mut DagSession, dir: &std::path::Path) -> Result<(), Error>
                     let p = if eight { raw.iter().map(|&c| e4m3(c)).collect() } else { bf16(&raw) };
                     let [mut ws, mut wp, mut wsum, mut wpart, mut wout] = [(); 5].map(|()| Vec::new());
                     let [mut gs, mut gp, mut gsum, mut gpart, mut gout] = [(); 5].map(|()| Vec::new());
+                    let mut bytes = (0usize, 0usize, 0usize);
+                    let mut first = String::new();
                     for r in (0..rows).step_by(rows.div_ceil(48)) {
                         let pos = (cur + r % block) as i64;
                         let sees = |key: usize| if ring { let back = (pos - key as i64).rem_euclid(keys as i64); back < 2048 && back <= pos } else { key as i64 <= pos };
@@ -292,6 +327,16 @@ fn numbers(session: &mut DagSession, dir: &std::path::Path) -> Result<(), Error>
                             gs.push(sc[r * keys + key]);
                             wp.push(w[key] / total);
                             gp.push(row[if eight { place(key) } else { key }] / mine);
+                            if eight {
+                                let want = if sees(key) { softmax_code(sc[r * keys + key], st[r * 128], key) } else { 0 };
+                                let got = raw[r * keys + place(key)];
+                                if got != want && bytes.0 < 6 {
+                                    first += &format!(" score {} against {} octaves at key {key}: {got}, not {want};", sc[r * keys + key], st[r * 128]);
+                                }
+                                bytes.0 += usize::from(got != want);
+                                bytes.1 += usize::from((1..8).contains(&want));
+                                bytes.2 += 1;
+                            }
                         }
                         wsum.push(if eight { 0.5 * mine } else { mine });
                         gsum.push(st[r * 128 + 64]);
@@ -307,6 +352,9 @@ fn numbers(session: &mut DagSession, dir: &std::path::Path) -> Result<(), Error>
                         }
                     }
                     line += &format!(" head {g}: scores {:.4} weights {:.4} sums {:.4} products {:.4} output {:.4};", err(&gs, &ws), err(&gp, &wp), err(&gsum, &wsum), err(&gpart, &wpart), err(&gout, &wout));
+                    if eight {
+                        line += &format!(" {} of {} weights not as computed, {} below the normal numbers;{first}", bytes.0, bytes.2, bytes.1);
+                    }
                 }
                 eprintln!("{line}");
             }
@@ -1611,4 +1659,51 @@ fn lc2(
         cmp("PV16 Kn vs PV256_256split[0..16,0..128]", &f_kn16, &f_w256_h0);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::softmax_code;
+    use crate::engine::direct_pages::row_pipe::SOFTMAX_F8_PERIOD;
+
+    /// One large weight over equal small ones, at every depth: the small ones get their exact share of the row, within 0.1 % over a
+    /// page, 0.4 % over the first keys of one, and 0.2 % in a window of 2,048 of a ring's 2,560 slots.
+    #[test]
+    fn small_softmax_weights_add_up() {
+        let at = |y: i32, key: usize| softmax_code(64.0 * (y - 112) as f32, 0.0, key);
+        assert_eq!([at(8, 0), at(9, 40), at(119, 7), at(-130, 3), at(-130, 511)], [8, 9, 119, 0, 0]);
+        for y in -120..8i32 {
+            let exact = f64::from(8 + y.rem_euclid(8)) * 2f64.powi(y.div_euclid(8) - 1);
+            let runs: Vec<f64> = (0..128).map(|run| (0..32).map(|key| f64::from(at(y, 32 * run + key))).sum()).collect();
+            let share = |sum: f64| 65536.0 / (65536.0 + sum);
+            let off = |sum: f64, runs: usize| (share(sum) - share(32.0 * runs as f64 * exact)).abs();
+            let first = (1..=128).map(|n| off(runs[..n].iter().sum(), n)).fold(0f64, f64::max);
+            let window = (0..80).map(|lo| off((0..64).map(|run| runs[(lo + run) % 80]).sum(), 64)).fold(0f64, f64::max);
+            let page = off(runs.iter().sum(), 128);
+            assert!(page <= 0.001 && first <= 0.004 && window <= 0.002, "code {y}: {page} {first} {window}");
+        }
+    }
+
+    /// A normal weight is the nearest one to the exact sum, and the same for every key: 512 equal scores of 40 among them.
+    #[test]
+    fn equal_scores_have_equal_weights() {
+        for (x, n) in (0..2000).flat_map(|i| [(40.0 + 8.25 * i as f32, 0.0), (0.625 * i as f32, 1.0), (-7.0 * i as f32, 0.0)]) {
+            let x = f32::from_bits(x.to_bits() & 0xffff_0000);
+            let exact = f64::from(x) / 64.0 - 8.0 * f64::from(n) + 112.0;
+            if (7.5..119.5).contains(&exact) {
+                let code = exact.round_ties_even() as u8;
+                assert!((0..4096).step_by(31).chain([0, 255, 256, 511]).all(|key| softmax_code(x, n, key) == code), "score {x} against {n} octaves");
+            }
+        }
+    }
+
+    /// A page's positions may be counted from the start of its chunk or of the context.
+    #[test]
+    fn softmax_weights_repeat_with_the_page() {
+        let period = SOFTMAX_F8_PERIOD as usize;
+        for key in (0..period).step_by(7) {
+            let x = -(key as f32) * 3.0;
+            assert_eq!(softmax_code(x, 0.0, key), softmax_code(x, 0.0, key + 5 * period), "{key}");
+        }
+    }
 }

@@ -25,9 +25,9 @@ const PLAN_BASE: u64 = 0x1001_6000_8000_0000;
 /// What the layers of a tower are made of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Form {
-    /// A LayerNorm in front of the attention and of the MLP, and one behind the last layer. Every
-    /// projection has a bias, scores are scaled by `1 / sqrt(head_dim)`, the MLP is
-    /// `down(gelu(up(x)))`.
+    /// A LayerNorm in front of the attention and of the MLP, and one behind the last layer
+    /// ([`Tower::last_norm`]). Every projection has a bias, scores are scaled by `1 / sqrt(head_dim)`,
+    /// the MLP is `down(gelu(up(x)))`.
     PreNorm,
     /// An RMS norm in front of and behind both. Queries, keys and values are normed per head, the
     /// first two with a weight, and scores are not scaled. The MLP is `down(gelu(gate(x)) up(x))`.
@@ -50,6 +50,11 @@ pub(crate) struct Tower {
     /// For every layer: whether a patch attends to its whole image, or to its window only.
     pub(crate) whole: Vec<bool>,
     pub(crate) eps: f32,
+    /// Whether a norm follows the last layer of a [`Form::PreNorm`] tower.
+    pub(crate) last_norm: bool,
+    /// Rows in front of an image's patches that take part in the attention and are none of its patches
+    /// (a class row).
+    pub(crate) lead: u32,
     /// The tanh form of GELU (otherwise the exact one).
     pub(crate) gelu_tanh: bool,
     /// Every projection of a [`Form::Sandwich`] layer holds its input and its output inside bounds the
@@ -72,8 +77,14 @@ pub(crate) struct Tower {
 }
 
 impl Tower {
-    /// The slots a run needs for images of up to `patches`. `merge` is the patches of a row of the
-    /// adapter, 1 without one.
+    /// The rows that images of `sizes` patches have in a run.
+    pub(super) fn rows_of(&self, sizes: &[usize]) -> Result<Vec<usize>> {
+        let rows = |&n: &usize| if n == 0 { Err("an image without patches".into()) } else { Ok(n + self.lead as usize) };
+        sizes.iter().map(rows).collect()
+    }
+
+    /// The slots a run needs for images of up to `patches` rows ([`Self::lead`] among them). `merge` is
+    /// the patches of a row of the adapter, 1 without one.
     // TODO(rusty-bends-overhaul): for patches <= MAX_SLOTS the result holds them and is a multiple of
     // the encoder's step; loops have at least two steps, their merged rows fill panels, and more keys
     // than a loop takes come in whole score blocks.
@@ -104,6 +115,11 @@ impl Tower {
     /// Its layers and its patch slots: what the command budget of a load depends on.
     pub(crate) fn extent(&self) -> (usize, usize) {
         (self.layers() + self.adapter_sets(), self.slots as usize)
+    }
+
+    /// Whether the rows behind the last layer leave through a norm.
+    pub(super) fn closes(&self) -> bool {
+        self.form == Form::PreNorm && self.last_norm
     }
 
     /// Query rows of one score block.
@@ -157,6 +173,8 @@ impl Tower {
             && self.slots.is_multiple_of(if self.whole_heads() { LOOP_STEP } else { SCORE_ROWS })
             && (2 * LOOP_STEP..=MAX_SLOTS).contains(&self.slots)
             && self.merge > 0
+            // (the merged rows of an image are its rows' over `merge`, rounded down)
+            && self.lead < self.merge.max(2)
             // the gated activation has the tanh form alone
             && (self.form == Form::PreNorm || self.gelu_tanh)
             && (self.form == Form::Sandwich || !self.clips)

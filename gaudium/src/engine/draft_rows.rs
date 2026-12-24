@@ -111,11 +111,12 @@ impl Rows {
 
     /// Read what the target says of the block: its tokens along the chain up to the first that is not the next draft, then, with
     /// `hints`, those of the rows beside the chain that held that one. `pick` reads the token after a row; it is given the row and
-    /// its place behind the anchor.
+    /// its place behind the anchor. `lost`: whether its error says no more than that this row has no token. Beside the chain that
+    /// costs the hints from there on, and not the reply.
     // TODO(rusty-bends-overhaul): `accepted` counts rows of the chain alone, each the target's own token after the row before it, and
     // `own` is its token after the last of them, so the emitted tokens are those of the plain steps. The rows of the chain are read
-    // in turn, none behind the first wrong draft.
-    pub(crate) fn read<E>(&self, hints: bool, mut pick: impl FnMut(usize, usize) -> Result<u32, E>) -> Result<Verdict, E> {
+    // in turn, none behind the first wrong draft. Every error of a row of the chain, and every other one of the card, is passed on.
+    pub(crate) fn read<E>(&self, hints: bool, lost: impl Fn(&E) -> bool, mut pick: impl FnMut(usize, usize) -> Result<u32, E>) -> Result<Verdict, E> {
         let (mut accepted, mut own) = (0, pick(0, 0)?);
         while accepted < self.chain && own == self.tokens[accepted + 1] {
             accepted += 1;
@@ -124,7 +125,10 @@ impl Rows {
         let mut sure = Vec::new();
         let (mut row, mut token) = (accepted, own);
         while let Some(r) = self.beside(row, token).filter(|_| hints) {
-            token = pick(r, usize::from(self.depth[r]))?;
+            token = match pick(r, usize::from(self.depth[r])) {
+                Err(e) if lost(&e) => break,
+                said => said?,
+            };
             sure.push(token);
             row = r;
         }
@@ -426,7 +430,7 @@ mod tests {
         let mut picks = [900u32; BLOCK];
         (picks[0], picks[1], picks[side], picks[far]) = (10, 21, 30, 47);
         let mut asked = Vec::new();
-        let said = rows.read::<()>(true, |r, place| {
+        let said = rows.read::<()>(true, |_| false, |r, place| {
             asked.push((r, place));
             Ok(picks[r])
         });
@@ -434,17 +438,25 @@ mod tests {
         // rows in turn, none behind the first wrong draft but those beside it, each with its own place
         assert_eq!(asked, [(0, 0), (1, 1), (side, 2), (far, 3)]);
         // a request whose rows have to be read in turn asks for no hints
-        assert_eq!(rows.read::<()>(false, |r, _| Ok(picks[r])), Ok(Verdict { accepted: 1, own: 21, sure: vec![] }));
+        assert_eq!(rows.read::<()>(false, |_| false, |r, _| Ok(picks[r])), Ok(Verdict { accepted: 1, own: 21, sure: vec![] }));
         // a token no row holds tells nothing, and a row elsewhere with the same token does not count
         picks[1] = 555;
-        assert_eq!(rows.read::<()>(true, |r, _| Ok(picks[r])), Ok(Verdict { accepted: 1, own: 555, sure: vec![] }));
+        assert_eq!(rows.read::<()>(true, |_| false, |r, _| Ok(picks[r])), Ok(Verdict { accepted: 1, own: 555, sure: vec![] }));
         picks[0] = 21;
-        assert_eq!(rows.read::<()>(true, |r, _| Ok(picks[r])), Ok(Verdict { accepted: 0, own: 21, sure: vec![] }));
+        assert_eq!(rows.read::<()>(true, |_| false, |r, _| Ok(picks[r])), Ok(Verdict { accepted: 0, own: 21, sure: vec![] }));
         // the whole chain is right
         let plain = Rows::chain(std::array::from_fn(|r| r as u32));
-        assert_eq!(plain.read::<()>(true, |r, _| Ok(r as u32 + 1)), Ok(Verdict { accepted: 15, own: 16, sure: vec![] }));
-        // an error on the way to a pick is passed on
-        assert_eq!(rows.read(true, |r, _| if r == side { Err("card") } else { Ok([10, 21][r]) }), Err("card"));
+        assert_eq!(plain.read::<()>(true, |_| false, |r, _| Ok(r as u32 + 1)), Ok(Verdict { accepted: 15, own: 16, sure: vec![] }));
+        // an error on the way to a pick is passed on, but a row beside the chain without a token only gives no hint
+        let read = |bad: usize, why| rows.read(true, |e| *e == "no token", |r, _| if r == bad { Err(why) } else { Ok(if r == side { 30 } else { [10, 21, 47][r.min(2)] }) });
+        for bad in [0, 1, side, far] {
+            assert_eq!(read(bad, "card"), Err("card"));
+        }
+        for bad in [0, 1] {
+            assert_eq!(read(bad, "no token"), Err("no token"), "a reply needs every row of the chain");
+        }
+        assert_eq!(read(side, "no token"), Ok(Verdict { accepted: 1, own: 21, sure: vec![] }));
+        assert_eq!(read(far, "no token"), Ok(Verdict { accepted: 1, own: 21, sure: vec![30] }));
     }
 
     #[test]

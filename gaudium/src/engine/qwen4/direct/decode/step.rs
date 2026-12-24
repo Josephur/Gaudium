@@ -206,7 +206,7 @@ impl Model<'_> {
         if let Some(obs) = observer { obs.invalidate(None); }
         let (reports, elapsed) = timing.trace.submit(session, &jobs, self.streamed)?;
         timing.add(&reports, elapsed, predict)?;
-        if let Some(obs) = observer { obs.sample(1, false); }
+        if let Some(obs) = observer { obs.sample(None, 1, false); }
         ctx.advance(&[id]);
         Ok(())
     }

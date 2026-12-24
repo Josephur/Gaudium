@@ -11,17 +11,21 @@ use super::{
     banks, bind, draft, kernels,
     lower::{self, Lowered},
     plan::{self, Place, Plan},
-    program,
+    program, taps,
 };
 use crate::engine::fp8_graph::WeightPrecision;
 use crate::engine::direct_abi::{TableKernels, TableTexts, Texts};
 use crate::engine::direct_experts::{pieces::{self, Staged}, routes::{self, Routes, NO_WORDS}};
 use crate::engine::direct_load::{Bank, check_stop, load_h6, zero_spans, Card, ZERO_TILE};
+use crate::engine::direct_steer::{self, AutoVerdict, SteerKernel, SteerPlan, SteerText, DOSE_CELL_BYTES};
 use crate::engine::direct_trace;
+use crate::engine::direct_vit::{room::Room, DirectVit};
+use crate::engine::lane_media::Fault;
 use super::pace::Pace;
+use super::image::{CardVision, Images};
 use super::prompt::{self, Slot};
 use super::reuse::{Prompts, State};
-use crate::engine::insight::direct::VerifiedArcs;
+use crate::engine::insight::direct::{lanes::{LaneEvent, LaneTaps, StepPlanes}, DirectPlan, OneLane, VerifiedArcs};
 use crate::engine::inkling2::{
     build_embed_graph, build_final_graph, build_head_graph, ik_tile_last_row, inkling2_routed_ok,
     mtp::MtpGeom, packer::{self, IkSource}, read_model_limits, source_buffers_keep, step_bucket, try_build_app_graph,
@@ -34,6 +38,7 @@ use crate::engine::qwen4::direct::device::Lease;
 use crate::engine::qwen3::spec::WidthPolicy;
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::verified::mtp_ctx_seen;
+use crate::vision::PreparedImage;
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE},
     packets::dag::Operation,
@@ -44,6 +49,7 @@ use crate::safetensors::SafetensorsStore;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, String>;
@@ -69,9 +75,16 @@ pub(crate) struct Options {
     /// The lanes of the load, and what they keep of their prompts.
     pub lanes: usize,
     pub keep: LaneKeep,
+    /// The probes the mind reader reads, and whether the worker's images hold the readers' own.
+    pub probes: Option<PathBuf>,
+    pub nic: bool,
+    /// The images the load takes (`None`: text alone).
+    pub images: Option<Images>,
     pub verbose: bool,
     /// The queue ticket of the parent a served worker opens for (none: the process's own lease).
     pub parent: Option<u32>,
+    /// Validated activation steering plan (`None` when `--steer` is not configured).
+    pub steer: Option<SteerPlan>,
 }
 
 /// Whether the experts run on FP8 codes at `precision`. Every other matrix is BF16.
@@ -81,6 +94,7 @@ pub(super) fn fp8_experts(precision: WeightPrecision) -> Result<bool> {
         WeightPrecision::Auto | WeightPrecision::Bf16 => Ok(false),
         WeightPrecision::HybridMoeFp8 => Ok(true),
         WeightPrecision::Fp8 => Err("Inkling 2 Direct has no FP8 dense weights yet (#425): --precision hybrid-moe-fp8 runs the experts, which are most of the model, in FP8".into()),
+        WeightPrecision::Lbf16 => Err("Inkling 2 Direct does not support --precision lbf16".into()),
     }
 }
 
@@ -92,6 +106,8 @@ pub(crate) struct Model {
     /// The drafter's geometry in this load.
     pub drafter: Option<MtpGeom>,
     pub eos: Vec<i32>,
+    /// What the step taps read, where a display was asked for ([`super::taps`]).
+    pub taps: Option<DirectPlan>,
 }
 
 /// Reads the checkpoint's description and plans the load; every refusal happens here, before the
@@ -145,9 +161,17 @@ pub(super) fn describe_tiled(o: &Options, widest: bool) -> Result<Model> {
         let c = draft::of_checkpoint(&o.model_dir, &d)?;
         d = draft::with(d, c)?;
     }
-    let plan = plan::fit_lanes(&d, o.max_ctx, o.hbm_budget, o.lanes, o.keep, if widest { plan::MAX_TILE } else { plan::MIN_TILE })?;
+    let (taps, readers) = taps::plan(&d, o.max_ctx, o.lanes, o.probes.as_deref(), o.nic)?;
+    let vision = match &o.images {
+        Some(i) if i.dims.out != d.hid => return Err(format!("Inkling 2 Direct: the vision tower makes rows of {} values, the model reads {}", i.dims.out, d.hid)),
+        Some(i) => DirectVit::hbm_parts(&i.tower).map_err(|e| format!("Inkling 2 vision tower: {e}"))?,
+        None => [0; 3],
+    };
+    let least = if widest { plan::MAX_TILE } else { plan::MIN_TILE };
+    let steer_app = o.steer.as_ref().map(|s| s.layer);
+    let plan = plan::fit_lanes_steered(&d, o.max_ctx, o.hbm_budget, o.lanes, o.keep, readers, vision, least, steer_app)?;
     let drafter = draft::geom(&d, o.max_ctx, plan.tile)?;
-    Ok(Model { spec, d, plan, drafter, eos })
+    Ok(Model { spec, d, plan, drafter, eos, taps })
 }
 
 /// What [`weights`] went through.
@@ -201,7 +225,7 @@ pub(crate) fn weights<'a>(
     };
     let named = p.buffers.iter().filter(|(n, _)| plan::class(&m.d, n) == plan::Class::Weight);
     let (own, drafter): (Vec<_>, Vec<_>) = named.partition(|(n, _)| !n.starts_with("mtw_"));
-    for (name, &want) in own.into_iter().filter(|(n, _)| !banks::is_bank(n)) {
+    for (name, &want) in own.into_iter().filter(|(n, _)| !banks::is_bank(n) && *n != plan::STEER_DIR) {
         put(name, packer.pack(name)?, want)?;
     }
     if let Some(g) = &m.drafter {
@@ -342,6 +366,8 @@ pub(super) enum PromptKey {
     Embed(u64),
     /// Application, tile rows, context chunks (0: a sliding application reads none).
     App(usize, u64, u64),
+    /// Activation steering projection after the steered application, over `t` rows.
+    Steer(u64),
     Final(u64),
     /// The head over one row of the final rows.
     Head(u64),
@@ -421,6 +447,7 @@ pub(super) fn prompt_graph(d: &IkDims, drafter: Option<&MtpGeom>, max_ctx: u64, 
             }
             (try_build_app_graph(d, prompt::kind(d, a), t, max_ctx, nch.max(1), &[])?, format!("application {a} T={t} C={nch}"))
         }
+        PromptKey::Steer(t) => return Ok((lower::prompt_steer(d.hid, t)?, format!("steer T={t}"))),
         PromptKey::Final(t) => (build_final_graph(d, t, &[]), format!("final mix T={t}")),
         PromptKey::Head(_) => (build_head_graph(d, &[]), "head".to_string()),
         PromptKey::Context(t) => return Ok((draft::context(drafter.ok_or("a load without a drafter")?, t)?, format!("drafter context T={t}"))),
@@ -434,6 +461,7 @@ pub(super) fn prompt_names(
     bufs: &BTreeMap<String, Span>,
     d: &IkDims,
     drafter: Option<&MtpGeom>,
+    steer_app: Option<usize>,
     key: PromptKey,
     l: &Lowered,
 ) -> Result<BTreeMap<String, Span>> {
@@ -443,7 +471,19 @@ pub(super) fn prompt_names(
             rows.names(l, bufs, &|n| Ok(draft::tile_slot(g, d, n)))
         }
         PromptKey::Embed(_) => rows.names(l, bufs, &|n| Ok(prompt::embed_slot(n))),
-        PromptKey::App(a, ..) => rows.names(l, bufs, &|n| prompt::slot(d, a, n)),
+        PromptKey::App(a, ..) => rows.names(l, bufs, &|n| {
+            if steer_app == Some(a) && n == "A_out" {
+                Ok(Slot::Named(plan::STEER_IN.to_string()))
+            } else {
+                prompt::slot(d, a, n)
+            }
+        }),
+        PromptKey::Steer(_) => {
+            let app = steer_app.ok_or("prompt steer without a steered application")?;
+            rows.names(l, bufs, &|n| {
+                Ok(if n == lower::STEER_OUT { Slot::Src(app + 1) } else { Slot::Named(n.to_string()) })
+            })
+        }
         PromptKey::Final(_) => rows.names(l, bufs, &|n| Ok(prompt::final_slot(d, n))),
         PromptKey::Head(row) => rows.names(l, bufs, &|n| Ok(prompt::head_slot(n, row))),
     }
@@ -473,15 +513,30 @@ fn launcher<'a>(
                 kernels.table.launch_tensors(b, call.kernel as usize, &t, &call.scalars, call.space).map(Operation::Tpc)
             }
             program::Launch::Expert(step) => kernels.experts.operation(b, step),
+            program::Launch::Steer { spans, hid, rows_per_slot, slots } => {
+                let k = kernels.steer.as_ref().ok_or_else(|| format!("{}: steering kernel is not staged", op.node))?;
+                return k.launch(b, spans, hid, rows_per_slot, slots).map_err(|e| format!("{}: {e}", op.node));
+            }
         }
         .map_err(|e| format!("{}: {e}", op.node))
     }
 }
 
-/// The staged programs of the graphs' table and of the expert passes.
+/// The staged programs of the graphs' table, the expert passes, and (when `--steer` is configured)
+/// the shared activation steering kernel.
 struct Kernels {
     table: TableKernels<'static>,
     experts: Staged<'static>,
+    steer: Option<SteerKernel<'static>>,
+}
+
+/// Device-side steering state held only when `--steer` is configured at load.
+struct SteerState {
+    plan: SteerPlan,
+    /// Last doses written to `steer_dose` (`f32::NAN` after a failed upload).
+    written: Vec<f32>,
+    verify: bool,
+    verified_steps: u64,
 }
 
 /// Prepares and verifies the programs of `l`, its persistent tensors bound by name in `names` and
@@ -598,9 +653,18 @@ pub(crate) struct Engine {
     pub step_ms: f64,
     /// The same of every step by its shape, for the choice of the next ones.
     pub(super) pace: Pace,
+    /// Rows of the last step, of each lane that had a part in it.
+    pub(super) width: u32,
+    /// The readers of the steps, for the displays that were asked for: of the one lane, or of several.
+    pub(super) readers: OneLane,
+    lane_taps: Option<LaneTaps>,
+    /// Activation steering state (`None` when `--steer` is not configured).
+    steer: Option<SteerState>,
     /// The card lease, the live record and the lanes' progress; declared after the session so
     /// the grant outlives the last drain.
     pub(in crate::engine) owner: Owner,
+    /// The vision tower of a load that takes images.
+    vision: Option<CardVision>,
     pub(super) verbose: bool,
 }
 
@@ -621,6 +685,23 @@ fn summary(raw: &[u8]) -> String {
     format!("{} values, {nan} NaN, {inf} inf, {zero} zero, max |x| {max}", raw.len() / 2)
 }
 
+/// The first `rows` rows of a tile that images fill, as few pieces as they lie in: the first row of each
+/// piece and its values.
+// TODO(rusty-bends-overhaul): every row of `pictures` below `rows` is in one piece, at its place.
+fn picture_runs(pictures: &[(u32, &[u16])], rows: u64) -> Vec<(u32, Vec<u16>)> {
+    let mut out: Vec<(u32, u32, Vec<u16>)> = vec![];
+    for &(row, values) in pictures.iter().filter(|p| u64::from(p.0) < rows) {
+        match out.last_mut() {
+            Some((_, end, all)) if *end == row => {
+                *end += 1;
+                all.extend_from_slice(values);
+            }
+            _ => out.push((row, row + 1, values.to_vec())),
+        }
+    }
+    out.into_iter().map(|(first, _, all)| (first, all)).collect()
+}
+
 /// A logit no pick can choose: the most negative finite BF16.
 const MASKED: u16 = 0xff7f;
 
@@ -632,13 +713,17 @@ const ZERO_BYTES: u64 = ZERO_TILE;
 
 impl Engine {
     /// Opens the card and loads `model`, with room for the `kept` prompts of its server. The session is drained and closed on every failure.
-    pub(crate) fn open(o: &Options, model: Model, kept: &Kept) -> Result<Self> {
+    pub(crate) fn open(o: &Options, mut model: Model, kept: &Kept) -> Result<Self> {
         let t0 = Instant::now();
         let h6 = load_h6(&o.h6).map_err(s)?;
         let coefficients = Coefficients::verify(H6_VERSION, &h6).map_err(s)?;
         // The kernel texts live as long as the process: the staged handles borrow them.
         let texts: &'static TableTexts = Box::leak(Box::new(TableTexts::load(&kernels::DEFS, &o.kernels_dir).map_err(s)?));
         let passes: &'static Texts = Box::leak(Box::new(pieces::texts(&o.kernels_dir).map_err(s)?));
+        let steer_text: Option<&'static SteerText> = match &o.steer {
+            Some(_) => Some(Box::leak(Box::new(SteerText::load(&o.kernels_dir).map_err(s)?))),
+            None => None,
+        };
         let images = routes::Images::checked(None).map_err(s)?;
         let total = model.plan.total()?;
         let (report, _) = model.plan.mem_report(&model.d, kept)?;
@@ -647,8 +732,9 @@ impl Engine {
         let lease = &owner.lease;
         // (reads the card's free memory, so only once this process owns the card)
         let wide = crate::engine::direct_owner::wide_commands(o.lanes);
-        let config = crate::engine::direct_owner::routed_config(total + kept.bytes() - wide, wide)?;
-        let mut session = images.open(&[config.into()], lease, &VerifiedArcs::default()).map_err(|e| format!("open Direct SCAL: {e}"))?;
+        let config = crate::engine::direct_owner::routed_config(total + kept.bytes() + model.plan.taps.bytes - wide, wide)?;
+        let (arcs, taps) = (VerifiedArcs::default(), model.taps.take());
+        let mut session = images.open(&[config.into()], lease, &arcs).map_err(|e| format!("open Direct SCAL: {e}"))?;
         let loaded = (|| -> Result<(Kernels, Routes, ResidentBuffer)> {
             lease.verify().map_err(s)?;
             if std::fs::read_to_string("/proc/self/maps").map_err(s)?.contains("libSynapse.so") {
@@ -661,9 +747,10 @@ impl Engine {
             let kernels = Kernels {
                 table: texts.stage(&mut session).map_err(s)?,
                 experts: Staged::stage(passes, &mut session).map_err(s)?,
+                steer: steer_text.map(|t| t.stage(&mut session)).transpose().map_err(s)?,
             };
             let routes = Routes::open(&mut session).map_err(s)?;
-            let hbm = session.alloc_hbm_aligned(total - model.plan.code, 4096).map_err(s)?;
+            let hbm = session.alloc_hbm_aligned(total - model.plan.code - model.plan.vision.iter().sum::<u64>(), 4096).map_err(s)?;
             Ok((kernels, routes, hbm))
         })();
         let (kernels, routes, hbm) = match loaded {
@@ -706,10 +793,15 @@ impl Engine {
             follow: false,
             step_ms: 0.0,
             pace: Pace::default(),
+            width: 0,
+            readers: OneLane::default(),
+            lane_taps: None,
+            steer: None,
             owner,
+            vision: None,
             verbose: o.verbose,
         };
-        match e.load(o, t0) {
+        match e.load(o, t0, taps.map(|plan| (plan, &arcs))) {
             Ok(()) => Ok(e),
             Err(err) => {
                 Err(crate::engine::direct_owner::load_failed(err, e.close()))
@@ -781,7 +873,7 @@ impl Engine {
         for key in self.last_keys.clone() {
             let (d, g) = (&self.model.d, self.model.drafter.as_ref());
             let (l, what) = prompt_graph(d, g, max_ctx, key)?;
-            let names = prompt_names(&self.rows, &self.bufs, d, g, key, &l)?;
+            let names = prompt_names(&self.rows, &self.bufs, d, g, self.model.plan.steer_app, key, &l)?;
             let timed = match key {
                 PromptKey::App(a, ..) => typical.contains(&Some(a)),
                 _ => true,
@@ -929,7 +1021,7 @@ impl Engine {
         self.session.as_mut().expect("an open engine has a session")
     }
 
-    fn load(&mut self, o: &Options, t0: Instant) -> Result<()> {
+    fn load(&mut self, o: &Options, t0: Instant, taps: Option<(DirectPlan, &VerifiedArcs)>) -> Result<()> {
         let p = &self.model.plan;
         // The arena: every persistent buffer by name, then the prompt scratch.
         // Whole cache lines each, as the plan counts them, so a buffer is cleared by whole lines.
@@ -946,6 +1038,15 @@ impl Engine {
                 "[ik2-direct] plan at {} positions, {}-row prompt tiles: weights {} K/V {} rings {} activations {} scratch {} code {} (arena {} bytes)",
                 p.max_ctx, p.tile, p.weights, p.kv, p.rings, p.acts, p.scratch, p.code, self.hbm.bytes()
             );
+        }
+        if let Some((plan, arcs)) = taps {
+            self.owner.lease.before_program().map_err(s)?;
+            let session = self.session.as_mut().expect("an open engine has a session");
+            if o.lanes > 1 {
+                self.lane_taps = Some(taps::bind_lanes(plan, &self.model, &self.bufs, self.hbm, &o.model_dir, session, arcs)?);
+            } else {
+                self.readers = OneLane::new(taps::bind(plan, &self.model, &self.bufs, self.hbm, &o.model_dir, session, arcs)?);
+            }
         }
         self.owner.live.set_phase("loading", "uploading Inkling 2 weights");
         let t_up = Instant::now();
@@ -1000,6 +1101,16 @@ impl Engine {
             draft::windows(g.vocab_pad).try_for_each(|rows| run_rows(session, &mut self.routes, rows))?;
         }
         self.dtypes = w.dtypes;
+        if let Some(Images { dims, tower, .. }) = o.images.clone() {
+            let (kernels, hbm, scratch) = (o.kernels_dir.clone(), self.hbm, self.scratch);
+            self.owner.live.set_phase("loading", "loading the Inkling 2 vision tower");
+            self.owner.lease.before_program().map_err(s)?;
+            let before = self.session().free_command_pages();
+            let loaded = CardVision::load(self.session(), &kernels, &store, dims, tower, Some((hbm, scratch)));
+            self.vision = Some(loaded.map_err(|e| format!("load the vision tower: {e}"))?);
+            let free = self.session().free_command_pages();
+            eprintln!("[ik2-direct] vision tower: {} command pages, {free} free", before - free);
+        }
         if self.verbose {
             eprintln!(
                 "[ik2-direct] uploaded {} weights, {:.2} GiB, in {:.2} s ({} stored as [K, N])",
@@ -1013,7 +1124,7 @@ impl Engine {
         self.owner.live.set_phase("loading", "zeroing Inkling 2 state");
         let t_zero = Instant::now();
         let r = &self.rows;
-        let zero: Vec<Span> = p
+        let zero: Vec<Span> = self.model.plan
             .buffers
             .keys()
             .filter(|n| plan::class(&self.model.d, n) != plan::Class::Weight)
@@ -1032,6 +1143,19 @@ impl Engine {
                 t_zero.elapsed().as_secs_f64(),
                 t0.elapsed().as_secs_f64()
             );
+        }
+        if let Some(plan) = &o.steer {
+            let dir_span = self.span(plan::STEER_DIR)?;
+            let dir_bytes = plan.direction_bytes()?;
+            let off = dir_span.address().checked_sub(self.hbm.address()).ok_or("steer_dir outside arena")?;
+            let hbm = self.hbm;
+            self.session().upload_range(hbm, off, &dir_bytes).map_err(|e| format!("upload steering direction: {e}"))?;
+            self.steer = Some(SteerState {
+                plan: plan.clone(),
+                written: vec![0.0; self.model.plan.lanes.max(1)],
+                verify: direct_steer::verify_enabled(),
+                verified_steps: 0,
+            });
         }
         self.owner.live.set_phase("loading", "preparing Inkling 2 Direct programs");
         let lanes = self.model.plan.lanes;
@@ -1067,13 +1191,17 @@ impl Engine {
 
     /// The graph of one use, lowered.
     fn step_graph(&self, key: StepKey) -> Result<(Lowered, String)> {
-        let (d, max_ctx) = (&self.model.d, self.model.plan.max_ctx);
+        let (d, max_ctx, steer_app) = (&self.model.d, self.model.plan.max_ctx, self.model.plan.steer_app);
         let g = || self.model.drafter.as_ref().ok_or("a load without a drafter");
         Ok(match key {
-            StepKey::One(nch) => (plan::step_lower(&try_build_step_graph(d, max_ctx, nch, 1, &[])?)?, format!("step ({nch} chunks)")),
-            StepKey::Check(nch, rows) => {
-                (plan::step_lower(&try_build_step_graph(d, max_ctx, nch, rows, &[])?)?, format!("step of {rows} rows ({nch} chunks)"))
-            }
+            StepKey::One(nch) => (
+                plan::step_lower_steered(&try_build_step_graph(d, max_ctx, nch, 1, &[])?, steer_app, d.hid)?,
+                format!("step ({nch} chunks)"),
+            ),
+            StepKey::Check(nch, rows) => (
+                plan::step_lower_steered(&try_build_step_graph(d, max_ctx, nch, rows, &[])?, steer_app, d.hid)?,
+                format!("step of {rows} rows ({nch} chunks)"),
+            ),
             StepKey::Block(nch, rows) => (draft::block(g()?, nch, rows, 1)?, format!("drafter block for {rows} rows ({nch} chunks)")),
             StepKey::Blocks(nch, rows, set) => {
                 let n = set.count_ones() as usize;
@@ -1082,7 +1210,10 @@ impl Engine {
             StepKey::Context(rows) | StepKey::Taps(rows, _) => (draft::context(g()?, rows)?, format!("drafter context T={rows}")),
             StepKey::Lanes(nch, rows, set) => {
                 let n = set.count_ones() as usize;
-                (plan::lanes_lower(d, max_ctx, nch, rows, n)?, format!("step of {rows} rows of each of {n} lanes ({nch} chunks)"))
+                (
+                    plan::lanes_lower(d, &self.model.plan, nch, rows, n)?,
+                    format!("step of {rows} rows of each of {n} lanes ({nch} chunks)"),
+                )
             }
         })
     }
@@ -1224,7 +1355,7 @@ impl Engine {
         let t = Instant::now();
         let (d, g) = (&self.model.d, self.model.drafter.as_ref());
         let (l, what) = prompt_graph(d, g, self.model.plan.max_ctx, key)?;
-        let names = prompt_names(&self.rows, &self.bufs, d, g, key, &l)?;
+        let names = prompt_names(&self.rows, &self.bufs, d, g, self.model.plan.steer_app, key, &l)?;
         let what = format!("Inkling 2 prompt {what}");
         let made = prepare(session, &self.kernels, &mut self.routes, &l, &names, self.scratch, &what);
         self.prepare_time += t.elapsed();
@@ -1318,12 +1449,15 @@ impl Engine {
     // iff next == ids.len().
     pub(crate) fn prefill_tile(&mut self, ids: &[i32], pos: u64) -> std::result::Result<(u64, Option<i32>), Failed> {
         let len = ids.len() as u64;
-        self.tile(pos, len, len, false, &|row| ids[row as usize])
+        self.tile(pos, len, len, false, &|row| ids[row as usize], &[])
     }
 
     /// Reads the prompt tile at `pos` of a prompt of `whole` tokens, no row at or past `len`; `half`: at
-    /// most half as wide as the widest. `id`: the token of a row.
-    pub(super) fn tile(&mut self, pos: u64, len: u64, whole: u64, half: bool, id: &dyn Fn(u64) -> i32) -> std::result::Result<(u64, Option<i32>), Failed> {
+    /// most half as wide as the widest. `id`: the token of a row. `pictures`: rows from `pos` on, counted
+    /// from there, that hold these values in place of a token's embedding.
+    // TODO(rusty-bends-overhaul): behind the embedding and in front of the first application, every row of
+    // the tile that `pictures` names holds its values, and every other one the embedding of its token.
+    pub(super) fn tile(&mut self, pos: u64, len: u64, whole: u64, half: bool, id: &dyn Fn(u64) -> i32, pictures: &[(u32, &[u16])]) -> std::result::Result<(u64, Option<i32>), Failed> {
         if len == 0 || len > whole || len > self.model.plan.max_ctx || pos >= len {
             return Err(format!(
                 "a prompt of {len} tokens from position {pos} does not fit the context of {}",
@@ -1341,6 +1475,9 @@ impl Engine {
         for a in 0..n_apps {
             let nkey = if self.model.d.apps[a].sliding { 0 } else { nch };
             keys.push(PromptKey::App(a, t, nkey));
+            if self.model.plan.steer_app == Some(a) {
+                keys.push(PromptKey::Steer(t));
+            }
         }
         let drafter = self.model.drafter.is_some();
         if last || drafter {
@@ -1364,7 +1501,21 @@ impl Engine {
             .upload_range(hbm, cursor_at, &i32::try_from(pos).map_err(s)?.to_le_bytes())
             .map_err(|e| format!("write tile cursor: {e}"))?;
         self.last_logits = None;
-        self.run_prompt(&keys, &format!("prompt tile at {pos}"))?;
+        let what = format!("prompt tile at {pos}");
+        let shown = picture_runs(pictures, tv);
+        if shown.is_empty() {
+            self.run_prompt(&keys, &what)?;
+        } else {
+            // (one submission runs whole: the rows come in between two)
+            self.run_prompt(&keys[..1], &what)?;
+            let x0 = self.rows.src[self.rows.buf_of_src[0]];
+            for (row, values) in shown {
+                let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let to = x0.subspan(u64::from(row) * 2 * self.rows.hid, raw.len() as u64).map_err(s)?;
+                self.session().upload_range(hbm, to.address() - base, &raw).map_err(|e| format!("write the rows of an image: {e}"))?;
+            }
+            self.run_prompt(&keys[1..], &what)?;
+        }
         self.last_keys.clone_from(&keys);
         self.markov = tv - 1;
         if !last {
@@ -1374,6 +1525,21 @@ impl Engine {
         self.last_row = ik_tile_last_row(tv);
         let out = self.download(plan::READOUT, 4)?;
         Ok((len, Some(i32::from_le_bytes(out[..4].try_into().map_err(s)?))))
+    }
+
+    /// The rows of the first of `images`, as many as the encoder takes at once. Called where a prompt tile
+    /// could run, which writes over the same scratch. Nothing here notices a caller elsewhere: with several
+    /// lanes there is always a step before it, so the room is a new one and never refuses. Whoever keeps
+    /// something in the scratch from one turn to the next has to see to it that no lane encodes in between.
+    // TODO(rusty-bends-overhaul): no program and no pick reads scratch bytes from before a prompt tile or an
+    // encoder run.
+    pub(super) fn encode(&mut self, images: &[Arc<PreparedImage>]) -> std::result::Result<Vec<Vec<u16>>, Fault> {
+        self.owner.lease.before_program().map_err(|e| Fault::Device(s(e)))?;
+        let vision = self.vision.as_ref().ok_or_else(|| Fault::Request("this load takes no images".into()))?;
+        self.last_logits = None;
+        let mut room = Room::default();
+        let loan = room.lend().map_err(|e| Fault::Device(s(e)))?;
+        vision.first(self.session.as_mut().expect("an open engine has a session"), &loan, images)
     }
 
     /// The logits row the last step or last prompt tile left, soft-capped as the sampled readout
@@ -1464,7 +1630,8 @@ impl Engine {
         }
         let session = self.session.as_mut().expect("an open engine has a session");
         let seq: Vec<&Ready> = uses.iter().flat_map(|k| &self.steps[k].programs).collect();
-        run(session, &seq, what).map_err(|e| e.at(what))
+        let ran = self.readers.run(|| run(session, &seq, what)).map_err(|e| format!("step taps: {e}"))?;
+        ran.map_err(|e| e.at(what))
     }
 
     /// The first `n` picks of the last step, and the first `ids` tokens it read.
@@ -1539,6 +1706,7 @@ impl Engine {
 
     /// A step of `rows` rows of each of `n` lanes over `nch` context chunks ran since `t`.
     fn took(&mut self, n: usize, nch: u64, rows: u64, t: Instant) {
+        self.width = rows as u32;
         self.step_ms = t.elapsed().as_secs_f64() * 1e3;
         self.pace.took(n, nch, rows, self.step_ms);
     }
@@ -1547,6 +1715,20 @@ impl Engine {
     /// most ([`Pace::drafts`]).
     pub(super) fn choose(&self, at: Option<Place>, seen: Option<&WidthPolicy>, pos: u64, room: usize, left: usize) -> u64 {
         self.pace.drafts(seen, room as u64, left, &|n| self.own_ready(at, pos, n))
+    }
+
+    /// Of the step at position `pos` that ran last `rows` rows are part of the reply: the readers take
+    /// them before the next step writes over them.
+    pub(super) fn read_step(&mut self, pos: usize, rows: usize) -> Result<()> {
+        let session = self.session.as_mut().expect("an open engine has a session");
+        self.readers.step(session, pos, self.width, rows).map_err(|e| format!("step taps: {e}"))
+    }
+
+    /// What the lane loop says of the lanes, for their readers. `of`: where the last step left its rows.
+    pub(super) fn tell(&mut self, event: LaneEvent<'_>, of: StepPlanes) {
+        if let (Some(taps), Some(session)) = (&mut self.lane_taps, &mut self.session) {
+            taps.told(session, event, of);
+        }
     }
 
     /// The words the host writes for a drafting step at position `pos` behind `tok`, by name.
@@ -1731,14 +1913,125 @@ impl Engine {
         std::fs::write(dir.join("dtypes.tsv"), manifest).map_err(|e| format!("write dump manifest: {e}"))
     }
 
+    /// Patch content digest when `--steer` is loaded, `None` otherwise.
+    pub(super) fn steer_digest(&self) -> Option<[u64; 2]> {
+        self.steer.as_ref().map(|st| st.plan.digest)
+    }
+
+    /// Validated steering plan when `--steer` is loaded, `None` otherwise.
+    pub(super) fn steer_plan(&self) -> Option<&SteerPlan> {
+        self.steer.as_ref().map(|st| &st.plan)
+    }
+
+    /// Uploads `doses` (one scalar per active slot in the upcoming launch) to `steer_dose` when
+    /// any slot differs from the last written value. Invalidates cached slots (`NaN`) before the
+    /// upload so a failed H2D transfer never leaves a stale cached dose.
+    // TODO(rusty-bends-overhaul): every slot `[0..doses.len())` in `steer_dose` holds the exact
+    // requested dose before launch, and any H2D error invalidates the cached slots.
+    pub(super) fn steer_set_doses(&mut self, doses: &[f32]) -> Result<()> {
+        let Some(st) = &mut self.steer else {
+            return Ok(());
+        };
+        if doses.is_empty() || doses.len() > st.written.len() {
+            return Err(format!("steering doses length {} out of range (1..={})", doses.len(), st.written.len()));
+        }
+        if st.written[..doses.len()].iter().zip(doses).all(|(a, b)| a.to_bits() == b.to_bits()) {
+            return Ok(());
+        }
+        let dose_span = *self.bufs.get(plan::STEER_DOSE).ok_or("no step buffer steer_dose")?;
+        let need = DOSE_CELL_BYTES * doses.len() as u64;
+        if dose_span.bytes() < need {
+            return Err(format!("steer_dose too small: {} < {need}", dose_span.bytes()));
+        }
+        let off = dose_span.address().checked_sub(self.hbm.address()).ok_or("steer_dose outside arena")?;
+        let mut raw = Vec::with_capacity(need as usize);
+        for &d in doses {
+            raw.extend_from_slice(&direct_steer::dose_cell_bytes(d));
+        }
+        for slot in &mut st.written[..doses.len()] {
+            *slot = f32::NAN;
+        }
+        let hbm = self.hbm;
+        self.session
+            .as_mut()
+            .expect("an open engine has a session")
+            .upload_range(hbm, off, &raw)
+            .map_err(|e| format!("write steering doses: {e}"))?;
+        if let Some(st) = &mut self.steer {
+            st.written[..doses.len()].copy_from_slice(doses);
+        }
+        Ok(())
+    }
+
+    /// Evaluates the `Mode::Auto` prompt-boundary verdict on relative row `rel_row` of the last
+    /// drained prompt tile (`steer_in` holds the exact unsteered BF16 residual of `steer_app`).
+    // TODO(rusty-bends-overhaul): `rel_row` lies within `steer_in` (`(rel_row + 1) * 2 * hid <= steer_in.bytes()`).
+    pub(super) fn steer_eval_auto(&mut self, reading: Option<usize>, rel_row: usize) -> Result<AutoVerdict> {
+        let Some(st) = &self.steer else {
+            return Err("auto steering verdict requested without --steer".into());
+        };
+        let hid = self.model.d.hid;
+        let row_bytes = 2 * hid;
+        let in_span = self.span(plan::STEER_IN)?;
+        let byte_off = (rel_row as u64).checked_mul(row_bytes).ok_or("steer_in row offset overflow")?;
+        if byte_off + row_bytes > in_span.bytes() {
+            return Err(format!("auto steering relative row {rel_row} out of range for steer_in ({} bytes)", in_span.bytes()));
+        }
+        let patch = st.plan.steering.patch.clone();
+        let hbm = self.hbm;
+        let off = (in_span.address() - hbm.address()) + byte_off;
+        let raw = self.session().download_range(hbm, off, row_bytes).map_err(|e| format!("read steer_in row {rel_row}: {e}"))?;
+        direct_steer::eval_prompt_verdict(&patch, reading, &raw)
+    }
+
+    /// When `GAUDIUM_STEER_VERIFY=1`, reads back `rows` rows of `steer_in` and `A{sl}_out` after a
+    /// drained decode/draft/shared step and verifies `y = bf16(x - dose * (x . r) * r)` bit-for-bit.
+    pub(super) fn verify_steer_step(&mut self, rows: u32, doses_per_slot: &[f32]) -> Result<()> {
+        let (sl, dir, verify) = match &self.steer {
+            Some(st) if st.verify => (st.plan.layer, st.plan.steering.patch.layers[st.plan.steering.patch.trigger].dir.direction.clone(), true),
+            _ => return Ok(()),
+        };
+        if !verify {
+            return Ok(());
+        }
+        let slots = doses_per_slot.len();
+        if slots == 0 || !usize::try_from(rows).is_ok_and(|r| r > 0 && r.is_multiple_of(slots)) {
+            return Err(format!("GAUDIUM_STEER_VERIFY invalid shape: rows={rows}, slots={slots}"));
+        }
+        let rows_per_slot = rows as usize / slots;
+        let hid = self.model.d.hid as usize;
+        let bytes = rows as u64 * 2 * self.model.d.hid;
+        let raw = self.download(plan::STEER_IN, bytes)?;
+        let out = self.download(&format!("A{sl}_out"), bytes)?;
+        let mut row_doses = Vec::with_capacity(rows as usize);
+        for &d in doses_per_slot {
+            row_doses.extend(std::iter::repeat_n(d, rows_per_slot));
+        }
+        direct_steer::verify_rows_exact("ik2-direct", &raw, &out, hid, &dir, &row_doses)?;
+        if let Some(st) = &mut self.steer {
+            st.verified_steps += 1;
+        }
+        Ok(())
+    }
+
     /// Releases every program, drains and closes the session.
     pub(crate) fn close(&mut self) -> Result<()> {
         let Some(mut session) = self.session.take() else { return Ok(()) };
+        if let Some(st) = self.steer.as_ref().filter(|st| st.verified_steps > 0) {
+            eprintln!(
+                "[ik2-direct] GAUDIUM_STEER_VERIFY: {} steps verified with 0 mismatches",
+                st.verified_steps
+            );
+        }
         if self.verbose {
             self.pace.steps().for_each(|line| eprintln!("[ik2-direct] {line}"));
             eprintln!("[ik2-direct] {:.1} s of preparation", self.prepare_time.as_secs_f64());
         }
-        let mut first = None;
+        // The readers settle before a program or the session is released.
+        let mut first = self.readers.close().and(self.lane_taps.take().map_or(Ok(()), LaneTaps::close)).err();
+        if let Some(vision) = self.vision.take() {
+            vision.release(&mut session);
+        }
         for step in std::mem::take(&mut self.steps).into_values().chain(std::mem::take(&mut self.prompt).into_values()) {
             if let Err(e) = step.release(&mut session, &mut self.routes) {
                 first.get_or_insert(e);
@@ -1757,5 +2050,21 @@ impl Drop for Engine {
         if let Err(e) = self.close() {
             eprintln!("[ik2-direct] close: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Rows of pictures that follow each other go up as one, and those behind the tile not at all.
+    #[test]
+    fn neighbouring_rows_of_pictures_are_one_upload() {
+        let row = |v: u16| vec![v; 2];
+        let rows: Vec<_> = [3, 4, 7, 8, 9, 256].map(|at| (at, row(at as u16))).into();
+        let shown: Vec<_> = rows.iter().map(|(at, r)| (*at, r.as_slice())).collect();
+        assert_eq!(picture_runs(&shown, 256), [(3, vec![3, 3, 4, 4]), (7, vec![7, 7, 8, 8, 9, 9])]);
+        assert_eq!(picture_runs(&shown, 8), [(3, vec![3, 3, 4, 4]), (7, vec![7, 7])]);
+        assert!(picture_runs(&[], 256).is_empty());
     }
 }

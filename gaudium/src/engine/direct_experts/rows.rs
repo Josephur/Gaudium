@@ -262,26 +262,6 @@ pub(super) fn dispatch(run: &G2cfMmeCompactRun, word: u32) -> Dispatch {
     }
 }
 
-// TODO(rusty-bends-overhaul): Patched and skipped words cover every routed
-// WD once. A row has eight distinct experts, so each projection of a layer
-// patches at least eight slots, and both projections patch the same count.
-pub(crate) fn counters(rows: Rows, layers: u32, patched: u64, skipped: u64) -> bool {
-    let routed = u64::from(layers) * u64::from(rows.words());
-    patched + skipped == routed
-        && patched >= u64::from(layers) * u64::from(2 * TOP)
-        && patched.is_multiple_of(2)
-}
-
-/// The least and the most slots of a pass of 64 rows that routes only the first `active` of them.
-// TODO(rusty-bends-overhaul): the slots lie in `[max(8, active), d + (8*active - d)/8]` with
-// `d = min(256, 8*active)`.
-pub(crate) fn trimmed_t64_slots(active: usize) -> Option<[u64; 2]> {
-    let active = u64::try_from(active).ok().filter(|n| (1..=64).contains(n))?;
-    let assigns = u64::from(TOP) * active;
-    let distinct = assigns.min(u64::from(BANK));
-    Some([active.max(u64::from(TOP)), distinct + (assigns - distinct) / 8])
-}
-
 fn row_space(space: &IndexSpace) -> Result<Rows, PacketError> {
     let rows = Rows::new(space.grid[0]).map_err(|_| PacketError::Job)?;
     if *space != rows.row_space() {

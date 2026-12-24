@@ -129,13 +129,23 @@ void main(tensor ba, tensor A_log, tensor dt_bias, tensor gb, int T, int C)
     }
 }
 #else
+// -DGATE_ROWS (tiles of 64 rows and more): index space {ceil(T / RG)}, a point is RG rows, so the cores share the tile.
+#ifdef GATE_ROWS
+void main(tensor ba, tensor A_log, tensor dt_bias, tensor eg, tensor beta, int T, int RG)
+{
+    const int first = get_index_space_offset()[0] * RG, behind = first + get_index_space_size()[0] * RG;
+    const int end = behind < T ? behind : T;
+#else
 void main(tensor ba, tensor A_log, tensor dt_bias, tensor eg, tensor beta, int T)
 {
+    const int first = 0, end = T;
+#endif
     int5 c = {0, 0, 0, 0, 0};
     float64 A = v_f32_ld_tnsr_b(c, A_log);
     float64 dtb = v_f32_ld_tnsr_b(c, dt_bias);
     float64 negA = -EXPA(A);
 #ifdef PROBE
+    (void)first; (void)end;
     for (int t = 0; t < T; ++t) {
         int5 bc = {0, t, 0, 0, 0};
         float128 f = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(bc, ba));
@@ -152,7 +162,7 @@ void main(tensor ba, tensor A_log, tensor dt_bias, tensor eg, tensor beta, int T
 #ifdef WIDE_ROWS   // four rows interleaved (gdn_shape.h)
     #pragma unroll 4
 #endif
-    for (int t = 0; t < T; ++t) {
+    for (int t = first; t < end; ++t) {
         int5 bc = {0, t, 0, 0, 0};
         float128 f = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(bc, ba));
         v_f32_st_tnsr(bc, beta, v_sigmoid_f32(f.v1));
@@ -160,7 +170,7 @@ void main(tensor ba, tensor A_log, tensor dt_bias, tensor eg, tensor beta, int T
 #ifdef WIDE_ROWS   // four rows interleaved (gdn_shape.h)
     #pragma unroll 4
 #endif
-    for (int t = 0; t < T; ++t) {
+    for (int t = first; t < end; ++t) {
         int5 bc = {0, t, 0, 0, 0};
         float128 f = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(bc, ba));
         float64 g = negA * softplus(f.v2 + dtb);

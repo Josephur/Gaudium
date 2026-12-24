@@ -191,10 +191,15 @@ impl Routes {
 
     /// The memory of the words, or a stand-in for a lowering to count or compare, never to run.
     pub(crate) fn storage(&self) -> Result<Span> {
-        Ok(match self.storage {
-            Some(s) => s,
-            None => Arena::hbm(0x1001_60f0_0000_0000, ROUTE_ARENA)?.backing(),
-        })
+        match self.storage {
+            Some(s) => Ok(s),
+            None => self.stand_in(),
+        }
+    }
+
+    /// As many bytes where no plan and no session has any.
+    pub(crate) fn stand_in(&self) -> Result<Span> {
+        Ok(Arena::hbm(0x1001_60f0_0000_0000, self.storage.map_or(ROUTE_ARENA, |s| s.bytes()))?.backing())
     }
 
     /// The bytes the programs so far take.

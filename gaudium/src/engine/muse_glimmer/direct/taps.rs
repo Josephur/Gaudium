@@ -28,6 +28,8 @@ use g2cf_exec::{
 };
 use std::path::Path;
 
+pub(super) use crate::engine::insight::direct::workspace_bytes;
+
 /// The step tensors of this engine. Sliding-window layers keep a ring of
 /// keys, not the context, so only the full-attention layers (every fourth)
 /// are attention units; they apply no rotary embedding, and their grouped
@@ -72,26 +74,20 @@ pub(super) fn plan(
     Ok(plan)
 }
 
-/// The taps `lanes` lanes of `max_ctx` positions run, whose step has a row of each. `key_rows`: the rows
-/// of a run of keys in a lane's caches.
+/// The taps `lanes` lanes of `max_ctx` positions run, whose largest step has `each` rows of each. `key_rows`:
+/// the rows of a run of keys in a lane's caches.
 pub(super) fn plan_lanes(
     max_ctx: u64,
     lanes: u64,
+    each: u64,
     key_rows: u64,
     probes: Option<&Path>,
     profile: bool,
 ) -> Result<Option<DirectPlan>, String> {
     let model = TapModel { kv_chunk: key_rows, ..model() };
-    let plan = DirectPlan::for_lanes(model, max_ctx, Lanes { count: lanes, rows: lanes }, probes)?;
+    let plan = DirectPlan::for_lanes(model, max_ctx, Lanes { count: lanes, rows: lanes * each }, probes)?;
     shared::direct::stock::require_profile(plan.as_ref(), profile, "--direct-nic")?;
     Ok(plan)
-}
-
-/// HBM the readers of `plan` allocate beside the layout, in whole pages.
-pub(super) fn workspace_bytes(plan: Option<&DirectPlan>) -> Result<u64, String> {
-    plan.map_or(0, DirectPlan::hbm_bytes)
-        .checked_next_multiple_of(4096)
-        .ok_or_else(|| "Direct tap workspace overflow".into())
 }
 
 /// The planes the layout keeps for `plan`.
@@ -104,7 +100,7 @@ pub(super) fn retain(plan: &DirectPlan) -> Retain {
 // TODO(rusty-bends-overhaul): every view is a kept plane of the step
 // program of that width, or the leading chunks of one full-attention
 // layer's key cache up to the served context rounded to a chunk.
-fn hidden_span(layout: &ModelLayout, unit: u64, width: u32) -> Result<Span, String> {
+pub(super) fn hidden_span(layout: &ModelLayout, unit: u64, width: u32) -> Result<Span, String> {
     let kept = match width {
         1 => layout.scratch.kept,
         ROWS => layout.block.kept,
@@ -114,7 +110,7 @@ fn hidden_span(layout: &ModelLayout, unit: u64, width: u32) -> Result<Span, Stri
         .ok_or_else(|| format!("no kept output rows of layer {unit} for a {width}-row step"))
 }
 
-fn query_span(layout: &ModelLayout, unit: u64, width: u32) -> Result<Span, String> {
+pub(super) fn query_span(layout: &ModelLayout, unit: u64, width: u32) -> Result<Span, String> {
     let kept = match width {
         1 => layout.scratch.kept,
         ROWS => layout.block.kept,
@@ -170,7 +166,8 @@ impl TapSource for Rows<'_> {
     }
 }
 
-/// The rows of several lanes, which step together, one row each.
+/// The rows of several lanes, which step together: one row each, or the rows of a drafted step. A lane
+/// takes that one alone too, and leaves its rows where its part of the others' lies.
 struct LaneRows<'a> {
     layout: &'a BatchLayout,
     hbm: ResidentBuffer,
@@ -179,15 +176,17 @@ struct LaneRows<'a> {
 
 impl TapSource for LaneRows<'_> {
     fn widths(&self) -> Vec<u32> {
-        Vec::new()
+        if self.layout.own(0).is_some() { vec![ROWS] } else { Vec::new() }
     }
 
-    fn hidden(&self, unit: u64, lane: usize, _: u32, _: bool) -> Result<View, String> {
-        Err(format!("lane {lane} runs layer {unit} with the others alone"))
+    fn hidden(&self, unit: u64, lane: usize, width: u32, _: bool) -> Result<View, String> {
+        let own = self.layout.own(lane).ok_or_else(|| format!("lane {lane} runs layer {unit} with the others alone"))?;
+        Ok((self.hbm, hidden_span(own, unit, width)?))
     }
 
-    fn query(&self, unit: u64, lane: usize, width: u32, odd: bool) -> Result<View, String> {
-        self.hidden(unit, lane, width, odd)
+    fn query(&self, unit: u64, lane: usize, width: u32, _: bool) -> Result<View, String> {
+        let own = self.layout.own(lane).ok_or_else(|| format!("lane {lane} runs layer {unit} with the others alone"))?;
+        Ok((self.hbm, query_span(own, unit, width)?))
     }
 
     fn keys(&self, unit: u64, lane: usize) -> Result<View, String> {
@@ -204,16 +203,16 @@ impl TapSource for LaneRows<'_> {
     }
 
     fn shared(&self) -> Vec<u32> {
-        vec![1]
+        if self.layout.drafts() { vec![1, ROWS] } else { vec![1] }
     }
 
-    fn hidden_of_all(&self, unit: u64, _: u32) -> Result<View, String> {
-        let rows = self.layout.kept_rows(unit as usize);
+    fn hidden_of_all(&self, unit: u64, each: u32) -> Result<View, String> {
+        let rows = self.layout.kept_rows(unit as usize, each);
         Ok((self.hbm, rows.ok_or_else(|| format!("no kept output rows of layer {unit}"))?))
     }
 
-    fn query_of_all(&self, unit: u64, _: u32) -> Result<Vec<View>, String> {
-        let blocks = self.layout.kept_queries(unit as usize).map_err(|e| e.to_string())?;
+    fn query_of_all(&self, unit: u64, each: u32) -> Result<Vec<View>, String> {
+        let blocks = self.layout.kept_queries(unit as usize, each).map_err(|e| e.to_string())?;
         let blocks = blocks.ok_or_else(|| format!("no kept query blocks of layer {unit}"))?;
         Ok(blocks.into_iter().map(|q| (self.hbm, q)).collect())
     }
@@ -266,6 +265,7 @@ pub(super) fn bind(
             allocation: hbm,
             planes,
             max_rows: ROWS,
+            route_planes: None,
         })
     } else {
         None
@@ -385,8 +385,9 @@ mod tests {
             assert!(workspace_bytes(Some(&plan)).unwrap().is_multiple_of(4096));
         }
         assert_eq!(workspace_bytes(None), Ok(0));
-        // The observatory alone reads the kept rows in place.
+        // The observatory alone plans only its cell-gather staging buffer.
         let only = DirectPlan::planned(model(), 4096, false, false, true).unwrap();
-        assert_eq!((retain(&only), only.hbm_bytes()), (Retain { query: None }, 0));
+        assert_eq!((retain(&only), only.hbm_bytes()), (Retain { query: None }, only.cells_hbm_bytes()));
+        assert!(only.cells_hbm_bytes() > 0 && only.workspace_hbm_bytes() == 0);
     }
 }

@@ -35,6 +35,27 @@ pub(super) fn reads_rows(p: &GenParams) -> bool {
     p.host_picked() || p.logprobs.is_some()
 }
 
+/// The sampler of a request that draws.
+pub(super) fn device(p: &GenParams) -> Option<DevSampleParams> {
+    (p.temperature > 0.).then(|| {
+        SampleParams {
+            temperature: p.temperature,
+            top_k: p.top_k,
+            top_p: p.top_p,
+            min_p: p.min_p,
+            seed: p.seed,
+            coupled: p.coupled,
+            draft_trunc: p.draft_trunc,
+        }
+        .to_dev(VOCAB as u64)
+    })
+}
+
+/// Whether the drafter guesses with the draws of this sampler.
+pub(super) fn guesses(p: &DevSampleParams) -> bool {
+    p.i[3] & crate::sampler::F_COUPLED != 0
+}
+
 impl Choice {
     /// The request's draws, with `host` its picker, which [`reads_rows`] requires.
     pub(super) fn new(p: &GenParams, host: Option<RowPick>) -> std::result::Result<Self, String> {
@@ -44,18 +65,7 @@ impl Choice {
             return Err("internal: a Muse Glimmer request's row picker does not match its fields".into());
         }
         Ok(Self {
-            device: (p.temperature > 0.).then(|| {
-                SampleParams {
-                    temperature: p.temperature,
-                    top_k: p.top_k,
-                    top_p: p.top_p,
-                    min_p: p.min_p,
-                    seed: p.seed,
-                    coupled: p.coupled,
-                    draft_trunc: p.draft_trunc,
-                }
-                .to_dev(VOCAB as u64)
-            }),
+            device: device(p),
             host,
             unreadable: Cell::new(false),
         })
@@ -73,7 +83,7 @@ impl Choice {
     /// How the drafter guesses for this request: with the draws of its sampler, or None for the
     /// likeliest tokens.
     pub(super) fn guesses(&self) -> Option<&DevSampleParams> {
-        self.device.as_ref().filter(|p| p.i[3] & crate::sampler::F_COUPLED != 0)
+        self.device.as_ref().filter(|p| guesses(p))
     }
 
     /// The tokens of this request can come from the lists of their rows' best scores.
@@ -96,6 +106,11 @@ impl Choice {
     // TODO(rusty-bends-overhaul): nothing runs for the request behind such a row.
     pub(super) fn unreadable(&self) -> bool {
         self.unreadable.get()
+    }
+
+    /// Whether the last pick failed for scores that are not finite, of a row the reply does not need: it goes on.
+    pub(super) fn passed_over(&self) -> bool {
+        self.unreadable.replace(false)
     }
 
     /// The token `force` puts at output index `step` where the engine itself takes it, and scores it: a
@@ -172,7 +187,9 @@ mod tests {
         assert_eq!(sampler.draw(&row, 11).unwrap(), t);
         assert!(sampler.draw(&row[..row.len() - 2], 11).is_err());
         row[0..2].copy_from_slice(&0x7fc0u16.to_le_bytes());
-        assert!(!sampler.unreadable() && sampler.draw(&row, 11).is_err() && sampler.unreadable());
+        assert!(!sampler.unreadable() && !sampler.passed_over() && sampler.draw(&row, 11).is_err() && sampler.unreadable());
+        // a row the reply does not need does not end the request
+        assert!(sampler.passed_over() && !sampler.unreadable());
         p.temperature = 0.;
         let greedy = Choice::new(&p, None).unwrap();
         assert!(!greedy.sampled() && greedy.lists());

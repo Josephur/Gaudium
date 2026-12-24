@@ -16,16 +16,17 @@ use super::{
     },
     engine::{add_taps, add_vision, image_spec, vision_tower, Vision},
     is_full_layer, kernels_dir,
-    layout::{Drafter, Kept as Planes, ModelLayout, Retain, PF_PAGE, PF_PAGES},
+    joint::{self, tap_views, Drafts, JointLayout, JointPlan, Making, Wide, MAX_JOINT_LANES},
+    layout::{Drafter, Kept as Planes, ModelLayout, Retain, WeightMode, PF_PAGE, PF_PAGES},
     product::Dense,
     runtime::{
         attn_prep_vp_nope_args, attn_prep_vp_rope_views, load_fp8_files, load_h6, place_sram,
         prepare_prefill_dags_with, run_prefill_tile, upload_all_weights, upload_layer,
         upload_shared, zero_spans, PrefillDags, Tapping, ZERO_TILE,
     },
-    prompt, taps, Result, ATTN_SCALE, HEAD_DIM, HIDDEN, INTER, KV_CHUNK, KV_DIM, MAX_CHUNKS, MAX_CTX, N_KV_HEADS,
-    N_LAYERS, OUT_MULT, POST_NORM_EPS, PREFILL_ROWS, QK_SCALE, Q_DIM, RMS_EPS, SLIDING_WINDOW,
-    SOFTCAP, SWA_RING, VOCAB, VOCAB_PAD,
+    prompt, spec, taps, Result, ATTN_SCALE, HEAD_DIM, HIDDEN, INTER, KV_CHUNK, KV_DIM, MAX_CHUNKS, MAX_CTX, N_KV_HEADS,
+    N_LAYERS, OUT_MULT, POST_NORM_EPS, PREFILL_ROWS, QK_SCALE, Q_DIM, RMS_EPS, ROWS, SLIDING_WINDOW,
+    SOFTCAP, SWA_RING, TAP_LAYERS, VOCAB, VOCAB_PAD,
 };
 use crate::engine::fp8_onescale::Fp8Files;
 use crate::{
@@ -33,13 +34,14 @@ use crate::{
     engine::{
         direct_batch_pick::Lane,
         direct_image::{image_ids, image_runs, ImageLimits},
-        direct_lanes::{pool_note, run_with_params, LaneEngine, LaneKeep, LaneLoop, LaneStage, Refused, StagePairs, Stride},
+        direct_lanes::{pool_note, run_with_params, Ask, LaneEngine, LaneKeep, LaneLoop, LaneStage, Refused, StagePairs, Stride, Verified},
         direct_files::{self, Contents, Files},
         direct_host::{self, Copies, HostSide, LaneRows},
         direct_pages::row_pipe::{self, RowMask, RowPageKernels, RowPageTexts, RowPipeline, RowUnit},
         direct_load::{check_stop, Card},
         direct_prefix::slot_bytes,
         direct_row_list,
+        direct_select::SelectTexts,
         direct_steer::{self, SteerKernel, SteerPlan, SteerRuntime, SteerSpans, SteerText, DOSE_CELL_BYTES},
         direct_trace::{self, run_one},
         direct_vit::{DirectVit, Tower},
@@ -160,29 +162,46 @@ pub(crate) struct LaneLoad {
     images: Option<Option<Tower>>,
     /// Optional activation steering target layer (`None` when `--steer` is off).
     steer_layer: Option<usize>,
+    /// The drafter of the lanes.
+    drafter: Drafter,
     /// The planes the layout keeps for the readers of a step, and the HBM those allocate behind it
     /// (`None`: nothing reads a step).
     read: Option<(Retain, u64)>,
 }
 
+const LBF16_BATCH_REFUSAL: &str = "Direct Muse Glimmer --precision lbf16 supports 1 lane only";
+
+// TODO(rusty-bends-overhaul): batched Muse Glimmer entry points reject `--precision lbf16`
+// before acquiring a card, even when `--lanes 1` is passed.
+fn reject_lbf16_batch(precision: WeightPrecision) -> std::result::Result<(), String> {
+    if precision == WeightPrecision::Lbf16 {
+        return Err(LBF16_BATCH_REFUSAL.into());
+    }
+    Ok(())
+}
+
 impl LaneLoad {
     /// `profile`: whether the load is given a staged NIC profile.
     pub(crate) fn of(cfg: &EngineConfig, profile: bool) -> std::result::Result<Self, String> {
+        reject_lbf16_batch(cfg.precision)?;
         let images = if cfg.vision_max_patches > 0 { Some(vision_tower(cfg)?) } else { None };
         let fp8 = matches!(cfg.precision, WeightPrecision::Fp8);
         let steer_layer = super::engine::steer_plan_of(cfg)?.map(|s| s.layer);
-        let load = Self { images, steer_layer, ..Self::text(cfg.lanes as u32, cfg.max_ctx as u32, fp8, LaneKeep::of(cfg, KV_CHUNK.into())) };
+        let (mode, _) = super::engine::mode_of(cfg)?;
+        let drafter = super::engine::drafter_of(cfg, mode, fp8);
+        let load = Self { images, steer_layer, drafter, ..Self::text(cfg.lanes as u32, cfg.max_ctx as u32, fp8, LaneKeep::of(cfg, KV_CHUNK.into())) };
         let taps = load.taps(cfg, profile)?;
         load.read_by(taps.as_ref())
     }
 
     fn text(lanes: u32, max_ctx: u32, fp8: bool, kept: LaneKeep) -> Self {
-        Self { lanes, max_ctx, fp8, kept, images: None, steer_layer: None, read: None }
+        Self { lanes, max_ctx, fp8, kept, images: None, steer_layer: None, drafter: Drafter::Absent, read: None }
     }
 
     /// What reads the lanes' steps, with the probes `cfg` names.
     pub(super) fn taps(&self, cfg: &EngineConfig, profile: bool) -> std::result::Result<Option<DirectPlan>, String> {
-        taps::plan_lanes(self.max_ctx.into(), self.lanes.into(), self.key_rows()?, cfg.probes_file.as_deref(), profile)
+        let each = if self.drafter.present() { ROWS } else { 1 };
+        taps::plan_lanes(self.max_ctx.into(), self.lanes.into(), each.into(), self.key_rows()?, cfg.probes_file.as_deref(), profile)
     }
 
     fn read_by(self, taps: Option<&DirectPlan>) -> std::result::Result<Self, String> {
@@ -204,18 +223,23 @@ impl LaneLoad {
         self.read.map_or(0, |(_, bytes)| bytes)
     }
 
-    /// How the lanes attend. Images come in with the prompt tiles, which paged lanes alone have.
-    // TODO(rusty-bends-overhaul): lanes that take images read their prompts in tiles.
+    /// How the lanes attend. Images come in with the prompt tiles, which paged lanes alone have, and so do
+    /// the prompt's rows for a drafter.
+    // TODO(rusty-bends-overhaul): lanes that take images or draft read their prompts in tiles.
     pub(crate) fn attn(&self) -> std::result::Result<LaneAttn, String> {
-        lane_context_with(self.lanes, self.max_ctx.into(), self.images.is_some() || short_lanes_paged(self.lanes))
+        if self.drafter.present() && self.lanes > MAX_JOINT_LANES {
+            return Err(format!("at most {MAX_JOINT_LANES} Muse Glimmer lanes draft together, got {}: serve fewer lanes, or no drafter", self.lanes));
+        }
+        lane_context_with(self.lanes, self.max_ctx.into(), self.images.is_some() || self.drafter.present() || short_lanes_paged(self.lanes))
     }
 
     fn layout(&self, base: u64, capacity: u64) -> Result<BatchLayout> {
-        let layout = BatchLayout::build_attn(base, capacity, self.lanes, self.max_ctx, self.fp8, self.attn()?, self.steer_layer)?;
+        let layout = BatchLayout::build_attn(base, capacity, self.lanes, self.max_ctx, self.fp8, self.attn()?, self.steer_layer, self.drafter)?;
         match self.read {
             Some((retain, _)) => layout.tapped(retain)?,
             None => layout,
         }
+        .drafting(self.read.map(|r| r.0))?
         .keeping(self.kept)
     }
 
@@ -321,7 +345,7 @@ fn checked_args(prog: Program, views: &[Span]) -> Result<Vec<g2cf_exec::tpc::Ten
     Ok(args)
 }
 
-fn dyn_prog(
+pub(super) fn dyn_prog(
     file: &'static str,
     hash: [u8; 48],
     sp: g2cf_exec::tpc::IndexSpace,
@@ -334,6 +358,7 @@ fn dyn_prog(
         .all(|(op, _)| matches!(op, Output(_))));
     let validate = match n_out {
         1 => validate_batch_tpc_outputs::<1>,
+        2 => validate_batch_tpc_outputs::<2>,
         3 => validate_batch_tpc_outputs::<3>,
         _ => panic!("unsupported batch TPC output count {n_out}"),
     };
@@ -737,6 +762,10 @@ pub(super) struct BatchLayout {
     /// The planes a step leaves whole for its readers: the rows of all lanes, one behind the other.
     planes: Option<Planes>,
     pub(super) plane_bytes: u64,
+    /// Of lanes that draft: each lane's drafter rings, one lane behind the other as in `lane_rings`, and
+    /// where the rows of their drafted steps lie.
+    draft: Option<(Span, JointLayout)>,
+    pub(super) draft_scratch_bytes: u64,
 }
 
 impl BatchLayout {
@@ -758,7 +787,7 @@ impl BatchLayout {
     // each holds a lane's ring block or whole chunks of its paged caches.
     fn keeping(mut self, keep: LaneKeep) -> Result<Self> {
         let Some(m) = self.model.as_ref().filter(|_| keep.slots > 0) else { return Ok(self) };
-        let (n, each) = (keep.places(self.lanes.into()), m.rings[0].bytes());
+        let (n, each) = (keep.places(self.lanes.into()), slot_bytes(&m.rings));
         let mut sizes = Vec::new();
         for l in (0..N_LAYERS).filter(|&l| is_full_layer(l)) {
             let chunks = keep.rows.div_ceil(KV_CHUNK.into());
@@ -799,20 +828,76 @@ impl BatchLayout {
         Ok(self)
     }
 
+    /// The layout with the drafter's rings and the drafted steps of every lane behind it, where its one-lane
+    /// layout has a drafter. `retain`: the planes such a step leaves whole too. (Called behind
+    /// [`Self::tapped`] and before [`Self::keeping`].)
+    // TODO(rusty-bends-overhaul): every other span of the layout stays where it is without them.
+    fn drafting(mut self, retain: Option<Retain>) -> Result<Self> {
+        let Some(m) = self.model.as_ref().filter(|m| m.draft.present) else { return Ok(self) };
+        let (first, each) = (self.base + self.total_bytes, m.rings[1].bytes());
+        let (mut arena, mut end) = (Arena::hbm(first, 64 << 30)?, first);
+        let mut take = |bytes: u64| -> Result<Span> {
+            let span = arena.persistent(bytes, CACHE_LINE)?;
+            end = end.max(span.address() + span.bytes());
+            Ok(span)
+        };
+        let all = take(u64::from(self.lanes) * each)?;
+        let rings = (0..u64::from(self.lanes)).map(|lane| Ok(all.subspan(lane * each, each)?)).collect::<Result<Vec<_>>>()?;
+        let joint = JointLayout::build(m, self.lanes, take, |l, lane| self.lane_cache(l, lane), &rings, retain)?;
+        self.draft_scratch_bytes = (end - first).next_multiple_of(4096) - all.bytes();
+        self.total_bytes += self.draft_scratch_bytes + all.bytes();
+        self.draft = Some((all, joint));
+        Ok(self)
+    }
+
+    /// Bytes of the drafter's rings of all lanes.
+    fn draft_ring_bytes(&self) -> u64 {
+        self.draft.as_ref().map_or(0, |(rings, _)| rings.bytes())
+    }
+
+    /// A place of a kept position as the rings it holds: the target's, and the drafter's behind them.
+    fn rings_in(&self, place: Span) -> Result<Vec<Span>> {
+        let mut at = 0;
+        let rings = self.model.iter().flat_map(|m| &m.rings).map(|r| {
+            at += r.bytes();
+            Ok(place.subspan(at - r.bytes(), r.bytes())?)
+        });
+        rings.collect()
+    }
+
     /// The name of the weights' format.
     pub(super) fn precision(&self) -> &'static str {
         if self.fp8.is_some() { "FP8" } else { "BF16" }
     }
 
-    /// The output rows of layer `unit`, of each lane one, if a step leaves them.
-    pub(super) fn kept_rows(&self, unit: usize) -> Option<Span> {
-        self.planes.and_then(|p| p.output(unit))
+    /// The planes that a step of `each` rows a lane leaves.
+    fn planes_of(&self, each: u32) -> Option<Planes> {
+        match (&self.draft, each) {
+            (_, 1) => self.planes,
+            (Some((_, joint)), ROWS) => joint.all.block.kept,
+            _ => None,
+        }
     }
 
-    /// Each lane's query block of layer `unit`, if a step leaves them.
+    /// The layout of the drafted steps lane `lane` takes alone (none where it takes those of all lanes).
+    pub(super) fn own(&self, lane: usize) -> Option<&ModelLayout> {
+        self.draft.as_ref().filter(|_| self.steer.is_none()).and_then(|(_, joint)| joint.own.get(lane))
+    }
+
+    /// Whether the lanes draft.
+    pub(super) fn drafts(&self) -> bool {
+        self.draft.is_some()
+    }
+
+    /// The output rows of layer `unit`, `each` of every lane, if such a step leaves them.
+    pub(super) fn kept_rows(&self, unit: usize, each: u32) -> Option<Span> {
+        self.planes_of(each).and_then(|p| p.output(unit))
+    }
+
+    /// Each lane's query block of layer `unit`, if a step of `each` rows a lane leaves them.
     // TODO(rusty-bends-overhaul): block `b` is the one lane `b`'s attention reads.
-    pub(super) fn kept_queries(&self, unit: usize) -> Result<Option<Vec<Span>>> {
-        let Some(all) = self.planes.and_then(|p| p.query(unit)) else { return Ok(None) };
+    pub(super) fn kept_queries(&self, unit: usize, each: u32) -> Result<Option<Vec<Span>>> {
+        let Some(all) = self.planes_of(each).and_then(|p| p.query(unit)) else { return Ok(None) };
         let each = all.bytes() / u64::from(self.lanes);
         let of = (0..u64::from(self.lanes)).map(|lane| Ok(all.subspan(lane * each, each)?));
         of.collect::<Result<_>>().map(Some)
@@ -847,16 +932,22 @@ impl BatchLayout {
         (0..self.lanes)
             .map(|lane| {
                 let caches = (0..N_LAYERS).filter(|&l| is_full_layer(l)).map(|l| self.lane_cache(l, lane)).collect::<Result<Vec<_>>>()?;
-                let slots = self.kept.iter().skip(lane as usize * slots).take(slots).map(|&s| vec![s]).collect();
+                let slots = self.kept.iter().skip(lane as usize * slots).take(slots).map(|&s| self.rings_in(s)).collect::<Result<_>>()?;
                 Ok(LaneRows { rows: super::prompt::saved_rows(caches.into_iter(), values8).into(), first: Vec::new(), slots })
             })
             .collect()
     }
 
+    /// What a file holds of a lane's prompt.
+    fn contents(&self) -> Result<Contents> {
+        let LaneRows { rows, slots, .. } = self.lane_rows()?.swap_remove(0);
+        Ok(prompt::contents(rows, slots.first().ok_or("a lane keeps no position")?))
+    }
+
     /// The staging's rings and their place, of each kept position.
-    fn kept_pairs(&self) -> Vec<Vec<(Span, Span)>> {
-        let rings = self.model.iter().map(|m| m.rings[0]);
-        rings.flat_map(|r| self.kept.iter().map(move |&place| vec![(r, place)])).collect()
+    fn kept_pairs(&self) -> Result<Vec<Vec<(Span, Span)>>> {
+        let Some(m) = &self.model else { return Ok(Vec::new()) };
+        self.kept.iter().map(|&place| Ok(m.rings.iter().copied().zip(self.rings_in(place)?).collect())).collect()
     }
 
     #[allow(dead_code)]
@@ -882,10 +973,11 @@ impl BatchLayout {
         fp8: bool,
         steer_layer: Option<usize>,
     ) -> Result<Self> {
-        Self::build_attn(base, capacity, lanes, max_ctx, fp8, lane_context(lanes, u64::from(max_ctx))?, steer_layer)
+        Self::build_attn(base, capacity, lanes, max_ctx, fp8, lane_context(lanes, u64::from(max_ctx))?, steer_layer, Drafter::Absent)
     }
 
     /// [`Self::build_mode`] with the attention `lane_context` chose given.
+    #[allow(clippy::too_many_arguments)]
     fn build_attn(
         base: u64,
         capacity: u64,
@@ -894,6 +986,7 @@ impl BatchLayout {
         fp8: bool,
         attn: LaneAttn,
         steer_layer: Option<usize>,
+        drafter: Drafter,
     ) -> Result<Self> {
         struct Alloc { ar: Arena, base: u64, used: u64 }
         impl Alloc {
@@ -908,7 +1001,8 @@ impl BatchLayout {
         // batched spans follow it, so the two never overlap.
         let model = match attn {
             LaneAttn::Paged { .. } => {
-                let m = ModelLayout::build_for_ctx_steer(base, capacity, Drafter::Absent, fp8, None, max_ctx, steer_layer)?;
+                let wmode = if fp8 { WeightMode::Fp8 } else { WeightMode::Bf16 };
+                let m = ModelLayout::build_for_ctx_steer(base, capacity, drafter, wmode, None, max_ctx, steer_layer)?;
                 al.take(m.total_bytes)?;
                 Some(m)
             }
@@ -1105,7 +1199,7 @@ impl BatchLayout {
         let (staging_bytes, prefill_bytes) = model.as_ref().map_or((0, 0), |m| {
             (
                 m.kv_bytes,
-                m.total_bytes - m.weight_bytes - m.kv_bytes - m.steer_weight_bytes - m.steer_scratch_bytes,
+                m.total_bytes - m.weight_bytes - m.kv_bytes - m.draft_bytes - m.steer_weight_bytes - m.steer_scratch_bytes,
             )
         });
 
@@ -1158,6 +1252,8 @@ impl BatchLayout {
             steer_scratch_bytes,
             planes: None,
             plane_bytes: 0,
+            draft: None,
+            draft_scratch_bytes: 0,
         })
     }
 
@@ -1292,6 +1388,10 @@ impl BatchLayout {
             let rb = m.rings[0].bytes();
             let block = self.lane_rings.ok_or("a paged layout without its ring blocks")?;
             pairs.push((m.rings[0], block.subspan(u64::from(lane) * rb, rb)?));
+            if let Some((all, _)) = &self.draft {
+                let rb = m.rings[1].bytes();
+                pairs.push((m.rings[1], all.subspan(u64::from(lane) * rb, rb)?));
+            }
         }
         if pairs.iter().any(|(a, b)| a.bytes() != b.bytes()) {
             return Err("a staging copy changes size".into());
@@ -1299,11 +1399,12 @@ impl BatchLayout {
         Ok(pairs)
     }
 
-    /// Every lane cache of the layout, once each.
+    /// Every lane cache of the layout, once each, and the drafter's rings of the lanes and of the staging.
     fn kv_spans(&self) -> Vec<Span> {
         let paged = self.lane_rings.is_some();
         let caches = self.layers.iter().enumerate().filter(|&(l, _)| !paged || is_full_layer(l));
-        caches.flat_map(|(_, ls)| [ls.k_cache, ls.v_cache]).chain(self.lane_rings).collect()
+        let drafter = self.draft.iter().flat_map(|(all, _)| [*all, self.model.as_ref().map_or(*all, |m| m.rings[1])]);
+        caches.flat_map(|(_, ls)| [ls.k_cache, ls.v_cache]).chain(self.lane_rings).chain(drafter).collect()
     }
 
     /// Lane `lane`'s column of a `[width, B]` buffer of `elem` bytes.
@@ -1335,6 +1436,9 @@ pub struct BatchEngine {
     /// The readers of the lanes' steps, when the load asked for any. (First: they let go of the card's
     /// memory before the session does.)
     taps: Option<LaneTaps>,
+    /// Deferred tap binding executed after `open_images` so optional observatory copy/gather
+    /// programs never take command pages away from the vision tower.
+    pending_taps: Option<(DirectPlan, VerifiedArcs)>,
     session: DagSession,
     owner: crate::engine::direct_owner::Owner,
     hbm: ResidentBuffer,
@@ -1349,6 +1453,8 @@ pub struct BatchEngine {
     steer: Option<(SteerRuntime, direct_steer::LaneSteerState)>,
     /// The image input (`None`: the lanes read text alone).
     pictures: Option<Pictures>,
+    /// The drafted steps (`None`: the lanes do not draft).
+    drafts: Option<Drafts>,
 }
 
 fn push(nodes: &mut Vec<Node>, op: Operation, after: Vec<usize>) -> usize {
@@ -1367,6 +1473,8 @@ struct Build<'a, 'k> {
     single: Option<Slots>,
     layout: &'a BatchLayout,
     steer: Option<&'a SteerKernel<'k>>,
+    /// The copy of a row of each lane, of lanes that draft.
+    copy: Option<usize>,
 }
 
 impl Build<'_, '_> {
@@ -1423,15 +1531,21 @@ impl Build<'_, '_> {
             push(nodes, self.tpc(b, self.slots[9], &[layout.mlp_gate, layout.mlp_up, layout.mlp_act])?, vec![n_mg, n_mu])
         };
         let n_md = push(nodes, dense_nk_op(fp8, lanes, INTER, HIDDEN, act_in, ls.mlp_down, layout.mlp_down)?, vec![n_swi]);
-        let n_pff = push(nodes, self.tpc(b, self.slots[3], &[layout.mlp_down, ls.post_ff_norm, mid, out])?, vec![n_md]);
+        let mut done = push(nodes, self.tpc(b, self.slots[3], &[layout.mlp_down, ls.post_ff_norm, mid, out])?, vec![n_md]);
+        let mut rows = out;
         if let (Some(sk), Some((sl, spans, steer_out))) = (self.steer, layout.steer) {
             if sl == l {
-                push(
+                done = push(
                     nodes,
                     sk.launch(b, [out, spans.r, spans.doses, steer_out], HIDDEN, 1, lanes)?,
-                    vec![n_pff],
+                    vec![done],
                 );
+                rows = steer_out;
             }
+        }
+        // (what the drafter reads of the lanes' rows)
+        if let (Some(copy), Some((_, joint)), Some(tap)) = (self.copy, &layout.draft, TAP_LAYERS.iter().position(|&t| t == l)) {
+            push(nodes, self.tpc(b, copy, &tap_views(joint.step_taps, tap, rows)?)?, vec![done]);
         }
         Ok(())
     }
@@ -1715,12 +1829,12 @@ impl BatchEngine {
         fp8: Option<&Fp8Files>,
     ) -> Result<Self> {
         let load = LaneLoad::text(lanes, max_ctx, fp8.is_some(), LaneKeep::default());
-        Self::open_with_parent(model_dir, kernels_dir, h6_path, &load, fp8, None, None, Tapping::none())
+        Self::open_with_parent(model_dir, kernels_dir, h6_path, &load, fp8, None, None, Tapping::none(), None)
     }
 
     /// The card with the lanes of `load`, which has room for its encoder ([`Self::open_images`]).
     /// `tapping`: the readers of its steps and the staged profile it opens through (the lease is this
-    /// load's own).
+    /// load's own). `draft_dir`: the checkpoint of the lanes' drafter.
     #[allow(clippy::too_many_arguments)]
     fn open_with_parent(
         model_dir: &Path,
@@ -1731,6 +1845,7 @@ impl BatchEngine {
         parent: Option<u32>,
         steer: Option<SteerPlan>,
         tapping: Tapping<'_>,
+        draft_dir: Option<&Path>,
     ) -> Result<Self> {
         let (&LaneLoad { lanes, max_ctx, kept, .. }, attn) = (load, load.attn()?);
         let spec: ModelSpec = crate::engine::model_spec(model_dir)?;
@@ -1759,12 +1874,18 @@ impl BatchEngine {
         let (single, row_texts) = match attn {
             LaneAttn::Paged { .. } => {
                 let mut single = Slots::load_all(&mut texts, kernels_dir, super::layout::values8(fp8_mode))?;
-                if fp8_mode {
+                if fp8_mode || load.drafter.fp8() {
                     single.fp8 = Some(Fp8Slots::load_all(&mut texts, kernels_dir)?);
                 }
                 (Some(single), Some(RowPageTexts::load(kernels_dir)?))
             }
             LaneAttn::Single => (None, None),
+        };
+
+        let drafter = match (draft_dir, load.drafter.present(), single) {
+            (Some(dir), true, Some(one)) => Some((dir, Wide::load(&mut texts, kernels_dir, one, lanes)?, SelectTexts::load(kernels_dir)?, spec::read_draft_logit_scale(dir)?)),
+            (None, false, _) => None,
+            _ => return Err("the lanes were planned for another drafter".into()),
         };
 
         if load.fp8 != fp8_mode {
@@ -1836,6 +1957,9 @@ impl BatchEngine {
                 }
                 let staging = model.layers.iter().flat_map(|ls| [ls.k_cache, ls.v_cache]);
                 zero_spans(&mut session, sram, staging.chain(lanes_kv.iter().copied()).collect::<Vec<_>>())?;
+                if let Some((_, joint)) = &mut layout.draft {
+                    joint.place(model, sram.span())?;
+                }
                 Some(RowSlots::carve(sram.span())?)
             }
             // (a step of these lanes takes its products over their whole context)
@@ -1856,13 +1980,14 @@ impl BatchEngine {
             Some(t) => Some(t.stage(&mut session)?),
             None => None,
         };
+        let select_kernels = drafter.as_ref().map(|d| d.2.stage(&mut session)).transpose()?;
 
         let embed_dag = session.prepare(|b| {
             let args = checked_args(texts.programs[slots[0]], &[layout.embed_tokens, layout.tok_ids, layout.res[0]])?;
             Ok(vec![Node { op: Operation::Tpc(bound.launch(b, slots[0], &args)?), after: vec![] }])
         })?;
 
-        let build = Build { texts: &texts, bound: &bound, slots, fp8_slots, single, layout: &layout, steer: steer_kernel.as_ref() };
+        let build = Build { texts: &texts, bound: &bound, slots, fp8_slots, single, layout: &layout, steer: steer_kernel.as_ref(), copy: drafter.as_ref().map(|d| d.1.copy) };
         let mut layer_dags = Vec::with_capacity(N_LAYERS);
         for l in 0..N_LAYERS {
             check_stop()?;
@@ -1956,7 +2081,7 @@ impl BatchEngine {
                     .as_ref()
                     .zip(model.steer.as_ref())
                     .map(|(sk, ms)| (sk, ms.layer, &ms.spans));
-                let dags = prepare_prefill_dags_with(&mut session, &bound, rk, single, &texts, model, pf_steer)
+                let dags = prepare_prefill_dags_with(&mut session, &bound, rk, single, &texts, model, pf_steer, None)
                     .map_err(|e| format!("batch prompt programs prep: {e}{}", pool_note(&session)))?;
                 let LaneAttn::Paged { chunks } = layout.attn else {
                     return Err("prompt programs on a single-shot layout".into());
@@ -1969,9 +2094,9 @@ impl BatchEngine {
                     let rings = layout.stage_pairs(lane as u32, None)?;
                     let chunks = (0..chunks).map(|c| layout.stage_pairs(lane as u32, Some(c))).collect::<Result<_>>()?;
                     Ok(StagePairs { save: vec![rings.clone()], load: vec![rings], chunks, ..StagePairs::default() })
-                }, &layout.kept_pairs())?;
+                }, &layout.kept_pairs()?)?;
                 // (a prompt is read in the same 512-row tiles from any of their ends)
-                let kept = Kept::of(u64::from(PREFILL_ROWS), layout.slots() as u64, model.rings[0].bytes(), stage.chunk_rows());
+                let kept = Kept::of(u64::from(PREFILL_ROWS), layout.slots() as u64, slot_bytes(&model.rings), stage.chunk_rows());
                 Some(LanePrompts { dags, stage, kept })
             }
             _ => None,
@@ -1985,21 +2110,17 @@ impl BatchEngine {
             fp.kernel_windows
         );
 
-        // (before a weight is uploaded, so a refused reader costs no load)
-        let taps = match reads {
-            Some(plan) => {
-                owner.lease.before_program()?;
-                Some(taps::bind_lanes(plan, &layout, hbm, &mut session, &arcs, model_dir)?)
-            }
-            None => None,
-        };
+        // Defer tap binding until after `open_images` so optional observatory copy/gather DAGs
+        // never take command pages away from the vision tower. NIC auth completed in `stock::open`.
+        let pending_taps = reads.map(|plan| (plan, arcs));
 
         // Upload weights: a paged layout's are its one-lane layout's, as one lane uploads them.
         let t_up = Instant::now();
         let store = SafetensorsStore::open(model_dir)?;
         let card = Card { session: &mut session, buffers: &[hbm], lease: Some(&owner.lease), live: &owner.live };
+        let mut lm_kb = None;
         if let Some(model) = &layout.model {
-            upload_all_weights(card, model, &store, &spec, fp8)?;
+            lm_kb = upload_all_weights(card, model, &store, &spec, fp8)?;
         } else {
             let p = &spec.text_prefix;
             card.load(|link| {
@@ -2017,6 +2138,25 @@ impl BatchEngine {
                 })
             })?;
         }
+        // (the drafter's programs hold the scale of its readout, which its weights decide)
+        let drafts = match (&drafter, &layout, single, &row_kernels, &select_kernels) {
+            (Some((dir, wide, _, scale)), BatchLayout { draft: Some((_, joint)), model: Some(model), .. }, Some(one), Some(rk), Some(select)) => {
+                owner.live.set_phase("loading", "uploading DFlash2 drafter weights");
+                spec::upload_draft_weights(&mut session, hbm, model, dir)?;
+                let pages = layout.paged().ok_or("a paged layout without its lines")?;
+                let lines = (0..lanes).map(|lane| pages.line(lane)).collect::<Result<Vec<_>>>()?;
+                let steer = steer_kernel.as_ref().zip(layout.steer.as_ref()).map(|(k, (layer, spans, _))| (k, *layer, spans));
+                let making = Making { bound: &bound, rows: rk, select, texts: &texts, one, wide: *wide, steer };
+                let plan = JointPlan::prepare(&mut session, &making, joint, &lines, spec::DraftHead { scale: *scale, lm_kb })
+                    .map_err(|e| format!("drafted lanes prep: {e}{}", pool_note(&session)))?;
+                let prompt = spec::prepare_prompt_context(&mut session, &bound, one, &texts, model, [model.prefill.taps_cat, model.prefill.cursors[0]], "lanes prompt context")?;
+                let fp = session.command_footprint();
+                eprintln!("[mg-batch] drafted steps ready (cmd_pages={}, free_pages={}, kernels={})", fp.command_pages, session.free_command_pages(), fp.kernel_windows);
+                Some(Drafts::new(plan, prompt, lanes as usize))
+            }
+            (None, ..) => None,
+            _ => return Err("lanes that draft without their programs".into()),
+        };
         let steer_rt = match (steer, layout.steer) {
             (Some(plan), Some((_, spans, _))) => {
                 let rt = SteerRuntime::new(&mut session, hbm, plan, spans)?;
@@ -2035,7 +2175,8 @@ impl BatchEngine {
 
         owner.live.set_phase("idle", "ready");
         Ok(Self {
-            taps,
+            taps: None,
+            pending_taps,
             session,
             owner,
             hbm,
@@ -2047,7 +2188,17 @@ impl BatchEngine {
             prompts,
             steer: steer_rt,
             pictures: None,
+            drafts,
         })
+    }
+
+    /// Binds deferred multi-lane Direct taps after optional vision encoder loading.
+    fn bind_taps(&mut self, model_dir: &Path) -> Result<()> {
+        if let Some((plan, arcs)) = self.pending_taps.take() {
+            self.owner.lease.before_program()?;
+            self.taps = Some(taps::bind_lanes(plan, &self.layout, self.hbm, &mut self.session, &arcs, model_dir)?);
+        }
+        Ok(())
     }
 
     /// Loads the encoder of a load that takes images, as `vision` describes them.
@@ -2079,6 +2230,7 @@ impl BatchEngine {
     fn step_parked(&mut self, tok_ids: &[u32], cursors: &[i32], parked: &[u32], need_logits: bool) -> Result<()> {
         self.check_steer_fault()?;
         self.owner.lease.before_program()?;
+        let from = Instant::now();
         let b = self.layout.lanes as usize;
         if tok_ids.len() != b || cursors.len() != b {
             return Err("batch tok_ids/cursors length mismatch".into());
@@ -2143,6 +2295,31 @@ impl BatchEngine {
         if need_logits {
             run_one(&mut self.session, &self.readout_dag)?;
         }
+        if let Some(d) = &mut self.drafts {
+            d.stepped(&mut self.session, from.elapsed().as_secs_f64() * 1e3)?;
+        }
+        Ok(())
+    }
+
+    /// The card's memory, and what the drafted steps of the lanes are made of.
+    fn drafting(&mut self) -> Result<(joint::Card<'_>, &mut Drafts, &JointLayout)> {
+        let (Some(d), Some((_, l))) = (&mut self.drafts, &self.layout.draft) else { return Err("lanes without a drafter".into()) };
+        Ok((joint::Card { session: &mut self.session, hbm: self.hbm, base: self.layout.base }, d, l))
+    }
+
+    /// `GAUDIUM_STEER_VERIFY`: every row of the last drafted step was steered by its lane's dose.
+    fn verify_steer_round(&mut self) -> Result<()> {
+        if !self.steer.as_ref().is_some_and(|(_, st)| st.should_verify()) {
+            return Ok(());
+        }
+        let (mut card, _, l) = self.drafting()?;
+        let (_, raw, steered) = l.all.block.steer.ok_or("a steered load without the rows of its drafted steps")?;
+        let (raw, got) = (card.get(raw)?, card.get(steered)?);
+        let (rt, st) = self.steer.as_mut().ok_or("no steering")?;
+        let doses: Vec<f32> = (0..self.layout.lanes as usize).flat_map(|lane| [rt.current_dose(lane); ROWS as usize]).collect();
+        let patch = &rt.plan.steering.patch;
+        direct_steer::verify_rows_exact("mg-batch drafted", &raw, &got, HIDDEN as usize, &patch.layers[patch.trigger].dir.direction, &doses)?;
+        st.bump_verified();
         Ok(())
     }
 
@@ -2190,6 +2367,9 @@ impl BatchEngine {
             p.dags.release(&mut self.session);
             p.stage.release(&mut self.session);
         }
+        if let Some(d) = self.drafts.take() {
+            d.release(&mut self.session);
+        }
         if let Some(card) = self.pictures.take().and_then(|p| p.card) {
             card.release(&mut self.session);
         }
@@ -2216,6 +2396,9 @@ impl BatchEngine {
             None => Vec::new(),
         };
         run_prefill_tile(&mut self.session, self.hbm, model, &p.dags, &tokens, base as u32, &embeds)?;
+        if let Some(d) = &self.drafts {
+            d.tile(&mut self.session)?;
+        }
         p.stage.read(lane, base + n, 0)?;
         Ok(base + n)
     }
@@ -2300,8 +2483,7 @@ impl BatchEngine {
 
     /// What a file holds of a lane's prompt.
     fn contents(&self) -> Result<Contents> {
-        let LaneRows { rows, slots, .. } = self.layout.lane_rows()?.swap_remove(0);
-        Ok(prompt::contents(rows, slots.first().ok_or("a lane keeps no position")?))
+        self.layout.contents()
     }
 
     /// Host memory behind the lanes' kept prompts (`--cache-ram`; `None`: they keep none, or the
@@ -2398,6 +2580,11 @@ fn report_of(layout: &BatchLayout, fp8: bool, encoder: Option<[u64; 2]>, readers
             layout.prefill_bytes,
         );
     }
+    if let Some(m) = layout.model.as_ref().filter(|m| m.draft_bytes > 0) {
+        super::engine::add_drafter(&mut mem_report, m);
+        mem_report.add(crate::verified::HbmCat::CatKv, "kv-drafter", "the drafter's rings of each lane", layout.draft_ring_bytes());
+        mem_report.add(crate::verified::HbmCat::CatScratch, "drafted-steps", "the rows of a drafted step of all lanes", layout.draft_scratch_bytes);
+    }
     if !layout.kept.is_empty() {
         mem_report.add(
             crate::verified::HbmCat::CatKv,
@@ -2492,6 +2679,56 @@ impl LaneEngine for BatchEngine {
     fn method(&self) -> &'static str {
         if self.layout.fp8.is_some() { "direct-batch-fp8" } else { "direct-batch" }
     }
+    fn method_of(&self, params: &crate::engine::GenParams) -> &'static str {
+        match self.drafts.is_some() && joint::widths(params).is_ok_and(|w| !w.is_empty()) {
+            true if self.layout.fp8.is_some() => "direct-batch-fp8-dflash2",
+            true => "direct-batch-dflash2",
+            false => self.method(),
+        }
+    }
+    fn drafts(&self) -> bool {
+        self.drafts.is_some()
+    }
+    fn apart(&mut self, at: &[(usize, usize)]) -> bool {
+        self.drafting().is_ok_and(|(_, d, l)| d.round(l, at))
+    }
+    fn verify(&mut self, asks: &[Ask<'_>], parked: &[u32]) -> Result<Vec<Verified>> {
+        self.check_steer_fault()?;
+        let mut at = parked.to_vec();
+        for ask in asks {
+            *at.get_mut(ask.lane).ok_or("a lane outside the load")? = u32::try_from(ask.pos)?;
+        }
+        if self.drafting().is_ok_and(|(_, d, l)| d.fits(l, asks, &at)) {
+            self.owner.lease.before_program()?;
+            let (mut card, d, l) = self.drafting()?;
+            let out = d.verify(&mut card, l, asks, &at)?;
+            self.verify_steer_round()?;
+            return Ok(out);
+        }
+        // (a lane that waits at the end of its context leaves a drafted step no room)
+        let (mut ids, mut cursors) = (vec![0; at.len()], vec![-1; at.len()]);
+        for ask in asks {
+            (ids[ask.lane], cursors[ask.lane]) = (u32::try_from(ask.last)?, i32::try_from(ask.pos)?);
+        }
+        BatchEngine::step_parked(self, &ids, &cursors, parked, true)?;
+        let (lists, logits) = (self.row_lists()?.ok_or("a step without its lists")?, self.layout.logits_out);
+        let (mut card, d, _) = self.drafting()?;
+        d.alone(&mut card, asks, lists, logits)
+    }
+    fn verified_row(&mut self, lane: usize, row: usize) -> Result<Vec<u8>> {
+        let (mut card, d, _) = self.drafting()?;
+        let row = d.row(lane, row)?;
+        card.get(row)
+    }
+    fn verified_list(&mut self, lane: usize, row: usize) -> Result<Option<Vec<u8>>> {
+        self.drafting()?.1.list(lane, row).map(Some)
+    }
+    fn verify_done(&mut self, lane: usize, picked: &[i32], _left: usize, _params: &crate::engine::GenParams) -> Result<()> {
+        self.drafting()?.1.done(lane, picked.len())
+    }
+    fn unread(&self, lane: usize, row: usize) -> bool {
+        self.drafts.as_ref().is_some_and(|d| d.unread(lane, row))
+    }
     fn vocab(&self) -> [usize; 2] {
         [VOCAB_PAD as usize, VOCAB]
     }
@@ -2505,11 +2742,19 @@ impl LaneEngine for BatchEngine {
     // refused request leaves neither dose, mark nor queued next dose behind.
     fn lane_starts(&mut self, lane: usize, request: &mut Lane<u32>) -> Result<()> {
         self.check_steer_fault()?;
-        if let Err(e) = self.pictures.as_mut().map_or(Ok(()), |p| p.begin(lane, &request.prompt)) {
-            if let Some((_, st)) = &mut self.steer {
-                st.clear_pending(lane);
+        let widths = if self.drafts.is_some() { joint::widths(&request.params) } else { Ok(Vec::new()) };
+        let begun = widths.and_then(|w| self.pictures.as_mut().map_or(Ok(()), |p| p.begin(lane, &request.prompt)).map(|()| w));
+        let widths = match begun {
+            Ok(widths) => widths,
+            Err(e) => {
+                if let Some((_, st)) = &mut self.steer {
+                    st.clear_pending(lane);
+                }
+                return Err(Refused(e).into());
             }
-            return Err(Refused(e).into());
+        };
+        if let Some(d) = &mut self.drafts {
+            d.begins(lane, &widths);
         }
         if let Some((rt, st)) = &mut self.steer {
             match st.take_next_start(lane) {
@@ -2590,7 +2835,8 @@ impl LaneEngine for BatchEngine {
     }
     fn tell(&mut self, event: LaneEvent<'_>) {
         if let Some(taps) = &mut self.taps {
-            taps.told(&mut self.session, event, StepPlanes::Shared(1));
+            let of = self.drafts.as_ref().map_or(StepPlanes::Shared(1), Drafts::planes);
+            taps.told(&mut self.session, event, of);
         }
     }
     fn lane_admitted(&mut self, lane: usize, prompt_len: usize) {
@@ -2604,6 +2850,9 @@ impl LaneEngine for BatchEngine {
     }
     fn lane_retired(&mut self, lane: usize) {
         self.owner.retire(lane);
+        if let Some(d) = &mut self.drafts {
+            d.retired(lane);
+        }
         if let Some((rt, st)) = &mut self.steer {
             let session = &mut self.session;
             st.retire_lane(lane, || rt.retire_lane(session, lane));
@@ -2740,26 +2989,33 @@ impl BatchLaneServer {
         lanes: u32,
         parent: Option<u32>,
     ) -> std::result::Result<Self, String> {
+        reject_lbf16_batch(cfg.precision)?;
         let mut check_cfg = cfg.clone();
         check_cfg.lanes = u64::from(lanes);
         let spec = super::descriptor(&check_cfg)?;
+        if spec.lbf16_weights {
+            return Err(LBF16_BATCH_REFUSAL.into());
+        }
         let fp8 = load_fp8_files(&check_cfg, &spec)?;
         let steer = super::engine::steer_plan_of(&check_cfg)?;
         let kernels_dir = kernels_dir(&cfg.kernels_dir);
         let profile = crate::engine::direct_owner::staged_profile();
         let load = LaneLoad::of(&check_cfg, profile.is_some())?;
+        let (_, draft_dir) = super::engine::mode_of(&check_cfg)?;
         let tapping = Tapping { plan: load.taps(&check_cfg, profile.is_some())?, profile: profile.as_deref(), lease: None };
-        let mut engine = BatchEngine::open_with_parent(&cfg.model_dir, &kernels_dir, h6, &load, fp8.as_ref(), parent, steer, tapping).map_err(|e| e.to_string())?;
+        let mut engine = BatchEngine::open_with_parent(&cfg.model_dir, &kernels_dir, h6, &load, fp8.as_ref(), parent, steer, tapping, draft_dir.as_deref()).map_err(|e| e.to_string())?;
         if let Some(vision) = image_spec(&check_cfg, &spec) {
             engine.open_images(&check_cfg, &load, vision, &kernels_dir).map_err(|e| e.to_string())?;
         }
+        engine.bind_taps(&cfg.model_dir).map_err(|e| e.to_string())?;
         let ledger = engine.hbm_ledger();
         let hosts = engine.host_sides().map_err(|e| e.to_string())?;
         let contents = || engine.contents();
         let files = Files::open(cfg.prompt_store.as_ref(), hosts.as_deref(), contents, prompt::EVERY, |store, of| {
             let values8 = engine.layout.model.as_ref().is_some_and(|m| m.values8);
             let weights = direct_files::weights(&check_cfg, spec.fp8_weights);
-            Ok(vec![prompt::store(store, of, &kernels_dir, &cfg.model_dir, &weights, values8)?])
+            let store = prompt::store(store, of, &kernels_dir, &cfg.model_dir, &weights, values8)?;
+            Ok(vec![store.with_drafter(of.drafter(draft_dir.as_deref(), &format!("{:?}", load.drafter))?)])
         })
         .map_err(|e| e.to_string())?;
         let lanes = LaneLoop::new(&engine).with_host(hosts).with_files(files);
@@ -2966,6 +3222,7 @@ pub fn run_cli(args: &[String]) -> Result<()> {
 
     let model_dir = model_dir.ok_or("--mg-direct-batch requires --model <dir>")?;
     let h6_path = h6_path.ok_or("--mg-direct-batch requires --h6 <path> (or trailing H6 path)")?;
+    reject_lbf16_batch(precision)?;
     let tok = std::sync::Arc::new(Tokenizer::from_model_dir(&model_dir)?);
 
     let mut prompts: Vec<BatchPrompt> = Vec::new();
@@ -3011,6 +3268,9 @@ pub fn run_cli(args: &[String]) -> Result<()> {
     cfg.fp8_act = fp8_act;
     cfg.fp8_cache = fp8_cache;
     let spec = super::descriptor(&cfg)?;
+    if spec.lbf16_weights {
+        return Err(LBF16_BATCH_REFUSAL.into());
+    }
     let fp8 = load_fp8_files(&cfg, &spec)?;
     let teacher = BatchTeacher::open(df_args, &cfg, Some(tok.clone()))?;
     let mut engine = BatchEngine::open_mode(&model_dir, &kernels_dir, &h6_path, lanes, max_ctx, fp8.as_ref())?;
@@ -3098,6 +3358,7 @@ pub fn run_cli(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::draft_rows::{Rows, BLOCK};
     use crate::engine::direct_lanes::{stage_pieces, tiles_left, STAGE_COPIES_PER_PROGRAM, STAGE_COPY};
 
     /// Where the readers of a step look: the output row and the query block of each lane lie one behind
@@ -3121,26 +3382,26 @@ mod tests {
             // the planes come behind every other span but the kept prompts', and each layer has its own
             assert_eq!((bare.res, bare.q_grouped, bare.lists, bare.layers[51].k_cache), (l.res, l.q_grouped, l.lists, l.layers[51].k_cache));
             assert_eq!((l.total_bytes - bare.total_bytes, bare.plane_bytes), (l.plane_bytes, 0));
-            let mut planes: Vec<Span> = (0..N_LAYERS).map(|i| l.kept_rows(i).unwrap()).chain([l.queries(radar)]).collect();
+            let mut planes: Vec<Span> = (0..N_LAYERS).map(|i| l.kept_rows(i, 1).unwrap()).chain([l.queries(radar)]).collect();
             assert!(planes[..N_LAYERS].iter().all(|p| p.bytes() == n * hidden_row));
             planes.extend(&l.kept);
             planes.sort_by_key(|p| p.address());
             assert!(planes.windows(2).all(|w| w[0].address() + w[0].bytes() <= w[1].address()));
             assert!(planes[0].address() >= l.lists.address() + l.lists.bytes());
-            assert!(bare.kept_rows(probe).is_none() && bare.kept_queries(radar).unwrap().is_none());
+            assert!(bare.kept_rows(probe, 1).is_none() && bare.kept_queries(radar, 1).unwrap().is_none());
 
             // a layer reads the rows the one before it left, or what steering made of them
             for i in 0..N_LAYERS {
                 let (inp, mid, out) = l.layer_io(i);
-                assert_eq!((out, mid), (l.kept_rows(i).unwrap(), bare.layer_io(i).1));
+                assert_eq!((out, mid), (l.kept_rows(i, 1).unwrap(), bare.layer_io(i).1));
                 let steered = steer_layer.is_some_and(|s| s + 1 == i);
-                assert!(i == 0 || steered || inp == l.kept_rows(i - 1).unwrap());
+                assert!(i == 0 || steered || inp == l.kept_rows(i - 1, 1).unwrap());
                 assert!(!steered || inp == l.steer.unwrap().2);
             }
-            assert_eq!(l.final_residual(), l.kept_rows(N_LAYERS - 1).unwrap());
+            assert_eq!(l.final_residual(), l.kept_rows(N_LAYERS - 1, 1).unwrap());
 
             // lane `b`'s queries are the ones its attention reads, and its keys the ones it wrote
-            let blocks = l.kept_queries(radar).unwrap().unwrap();
+            let blocks = l.kept_queries(radar, 1).unwrap().unwrap();
             assert!(blocks.len() == lanes as usize && blocks.iter().all(|q| q.bytes() == query_row));
             assert_eq!((l.queries(radar - 1), l.queries(radar + 4)), (l.q_grouped, l.q_grouped));
             for lane in 0..if paged { lanes } else { 0 } {
@@ -3159,6 +3420,36 @@ mod tests {
             assert_eq!(total, plain.bytes().unwrap() + l.plane_bytes + readers);
             assert_eq!((report.part_bytes("tap-planes"), report.part_bytes("nic-taps")), (l.plane_bytes, readers));
         }
+    }
+
+    /// Every number of lanes that drafts has room for all displays, and a step a lane takes alone leaves
+    /// its rows in that lane's part of the planes of a step of all.
+    #[test]
+    fn lanes_that_draft_are_read_in_shared_steps_and_in_their_own() {
+        use crate::engine::insight::{direct::Lanes, TapModel};
+        for (lanes, ctx) in [(2u32, 65_536u32), (8, 65_536), (12, 32_768), (MAX_JOINT_LANES, 16_384)] {
+            let plain = LaneLoad { drafter: Drafter::Fp8, ..LaneLoad::text(lanes, ctx, true, LaneKeep::default()) };
+            let (n, each) = (u64::from(lanes), u64::from(ROWS));
+            let model = TapModel { kv_chunk: plain.key_rows().unwrap(), ..taps::model() };
+            let plan = DirectPlan::planned_lanes(model, ctx.into(), Lanes { count: n, rows: n * each }, true, true, true).unwrap();
+            let load = plain.clone().read_by(Some(&plan)).unwrap();
+            let l = load.planned().unwrap();
+            assert!(load.report().unwrap().0.matches_plan(load.bytes().unwrap()));
+            let (radar, probe) = (plan.radar_unit().unwrap(), plan.probe_unit().unwrap());
+            let (all, queries) = (l.kept_rows(probe as usize, ROWS).unwrap(), l.kept_queries(radar as usize, ROWS).unwrap().unwrap());
+            for lane in 0..lanes as usize {
+                let one = l.own(lane).unwrap();
+                let own = taps::hidden_span(one, probe, ROWS).unwrap();
+                assert_eq!((own.address(), own.bytes() * n), (all.address() + lane as u64 * own.bytes(), all.bytes()));
+                assert_eq!(taps::query_span(one, radar, ROWS).unwrap(), queries[lane]);
+            }
+            assert!(l.own(lanes as usize).is_none());
+            // (a steered step has a dose for each lane: it is one of all)
+            assert!(LaneLoad { steer_layer: Some(26), ..plain }.planned().unwrap().own(0).is_none());
+        }
+        // (nor are there any where a lane's chunks are staged)
+        let long = LaneLoad { drafter: Drafter::Fp8, ..LaneLoad::text(2, 344_064, true, LaneKeep::default()) }.planned().unwrap();
+        assert!(long.drafts() && long.own(0).is_none());
     }
 
     #[test]
@@ -3260,7 +3551,7 @@ mod tests {
         for lanes in [1u32, 2, 4, 8, 12, 16, 24, 32, 64] {
             for max_ctx in [512u32, 4096, 8192] {
                 let req = BatchLayout::required_hbm_bytes_mode(lanes, max_ctx, true).unwrap();
-                let layout = BatchLayout::build_attn(0x1001_6000_8000_0000, req, lanes, max_ctx, true, LaneAttn::Single, None).unwrap();
+                let layout = BatchLayout::build_attn(0x1001_6000_8000_0000, req, lanes, max_ctx, true, LaneAttn::Single, None, Drafter::Absent).unwrap();
                 let f8 = layout.fp8.expect("FP8 scratch must be allocated");
                 let progs = batch_programs(lanes, max_ctx);
                 let fp8_progs = batch_fp8_programs(lanes);
@@ -3394,7 +3685,7 @@ mod tests {
             }
         }
         // The single-shot layouts keep their scratch (and size) of earlier releases.
-        let l = BatchLayout::build_attn(0x1001_6000_8000_0000, 64 << 30, 4, 8192, false, LaneAttn::Single, None).unwrap();
+        let l = BatchLayout::build_attn(0x1001_6000_8000_0000, 64 << 30, 4, 8192, false, LaneAttn::Single, None, Drafter::Absent).unwrap();
         assert!(matches!(l.full, FullScratch::Single { .. }));
     }
 
@@ -3684,7 +3975,7 @@ mod tests {
             assert!(it.next().is_none());
             assert!(pieces.len().div_ceil(STAGE_COPIES_PER_PROGRAM) <= 1, "a chunk copies in one program");
         }
-        let single = BatchLayout::build_attn(0x1001_6000_8000_0000, 64 << 30, 4, 8192, false, LaneAttn::Single, None).unwrap();
+        let single = BatchLayout::build_attn(0x1001_6000_8000_0000, 64 << 30, 4, 8192, false, LaneAttn::Single, None, Drafter::Absent).unwrap();
         assert!(single.stage_pairs(0, None).is_err());
     }
 
@@ -3696,8 +3987,8 @@ mod tests {
             let planned = |kept| LaneLoad::text(lanes, ctx, fp8, kept).planned().unwrap();
             let (bare, kept) = (planned(LaneKeep::default()), planned(four));
             let rings = kept.model.as_ref().unwrap().rings[0];
-            let pairs = kept.kept_pairs();
-            assert_eq!((pairs.len(), bare.kept_pairs().len()), (12, 0));
+            let pairs = kept.kept_pairs().unwrap();
+            assert_eq!((pairs.len(), bare.kept_pairs().unwrap().len()), (12, 0));
             for (i, p) in pairs.iter().enumerate() {
                 assert!(p.len() == 1 && p[0].0 == rings && p[0].1.bytes() == rings.bytes());
                 assert_eq!(p[0].1.address(), bare.base + bare.total_bytes + i as u64 * rings.bytes());
@@ -3713,6 +4004,7 @@ mod tests {
                 let caches = (0..N_LAYERS).filter(|&l| is_full_layer(l)).map(|l| kept.lane_cache(l, lane as u32).unwrap()).flat_map(|(k, v)| [k, v]);
                 let all: u64 = (0..rows.rows.tiles()).flat_map(|t| rows.rows.tile_ranges(t).unwrap()).map(|r| r.1).sum();
                 assert_eq!(all, caches.map(|c| c.bytes()).sum::<u64>());
+                kept.contents().unwrap().check_lane(own, 512, prompt::EVERY).unwrap();
             }
             // The lanes' own spans are where they are without them, and the report names the rest.
             assert_eq!(bare.kv_spans(), kept.kv_spans());
@@ -3744,10 +4036,104 @@ mod tests {
             assert_eq!((report.total_bytes(), report.part_bytes("kv-park")), (total, shelved.shelf_bytes()));
             assert_eq!(shelved.total_bytes, (kept.total_bytes + shelved.shelf_bytes()).next_multiple_of(4096));
         }
-        let single = BatchLayout::build_attn(0x1001_6000_8000_0000, 64 << 30, 4, 8192, false, LaneAttn::Single, None).unwrap();
+        let single = BatchLayout::build_attn(0x1001_6000_8000_0000, 64 << 30, 4, 8192, false, LaneAttn::Single, None, Drafter::Absent).unwrap();
         let bytes = single.total_bytes;
         let single = single.keeping(LaneKeep { slots: 4, ..LaneKeep::default() }).unwrap();
         assert_eq!((single.total_bytes, single.kept.len()), (bytes, 0));
+    }
+
+    /// The rows of a drafted step of several lanes: behind every other span, each lane's a part of its own
+    /// of the buffers of all, with its own caches and rings; and kept positions hold both rings.
+    #[test]
+    fn drafting_lanes_have_rows_and_rings_of_their_own() {
+        let one = LaneKeep { slots: 2, ..LaneKeep::default() };
+        for (lanes, ctx, fp8, drafter) in
+            [(2u32, 32_768u32, true, Drafter::Fp8), (4, 65_536, false, Drafter::Bf16), (8, 16_384, true, Drafter::Bf16), (16, 8192, true, Drafter::Fp8)]
+        {
+            let plain = LaneLoad::text(lanes, ctx, fp8, LaneKeep::default());
+            let load = LaneLoad { drafter, ..plain.clone() };
+            let (mut l, kept) = (load.planned().unwrap(), LaneLoad { kept: one, ..load.clone() }.planned().unwrap());
+            assert!(l.drafts() && !plain.planned().unwrap().drafts());
+            let ((report, total), n) = (load.report().unwrap(), u64::from(lanes));
+            assert!(report.matches_plan(total) && total == load.bytes().unwrap());
+            let (own_rings, scratch) = (l.draft_ring_bytes(), l.draft_scratch_bytes);
+            assert_eq!([report.part_bytes("kv-drafter"), report.part_bytes("drafted-steps")], [own_rings, scratch]);
+
+            let m = l.model.clone().unwrap();
+            assert_eq!((m.rings.len(), own_rings), (2, n * m.rings[1].bytes()));
+            let first = l.base + l.total_bytes - own_rings - scratch;
+            let (rings, joint) = l.draft.as_mut().unwrap();
+            assert_eq!(rings.address(), first.next_multiple_of(CACHE_LINE));
+            // the buffers of all lanes are disjoint, and a lane's rows are part `i` of each
+            let mut whole: Vec<Span> = joint.all.block_rows().iter().map(|s| **s).collect();
+            for (i, lane) in joint.lanes.iter_mut().enumerate() {
+                for (part, all) in lane.block_rows().into_iter().zip(&whole) {
+                    assert_eq!((part.address(), part.bytes() * n), (all.address() + i as u64 * part.bytes(), all.bytes()));
+                }
+            }
+            whole.extend([*rings, joint.step_taps, joint.tables]);
+            whole.extend(joint.outs());
+            let blocks = vec![Rows::chain([7; BLOCK]); lanes as usize];
+            let at: Vec<u32> = (0..lanes).map(|i| 100 * i + 3).collect();
+            let ((words, step), (asks, draft)) = (joint.step_words(&at, &blocks), joint.draft_words(&at, &vec![9; lanes as usize]));
+            assert_eq!((words.bytes(), asks.bytes()), (step.len() as u64, draft.len() as u64));
+            whole.extend([words, asks]);
+            assert!(whole.iter().enumerate().all(|(i, a)| a.address() >= first && whole[..i].iter().all(|b| !a.overlaps(*b))));
+            // each word is where the lane's programs read it
+            let word = |from: Span, bytes: &[u8], s: Span| {
+                let at = (s.address() - from.address()) as usize;
+                u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+            };
+            for (i, lane) in joint.lanes.iter().enumerate() {
+                assert_eq!((word(words, &step, lane.block.cursor), word(asks, &draft, lane.draft.cursor)), (at[i], at[i]));
+                let (from, table) = ((lane.block.rows.address() - words.address()) as usize, blocks[i].table());
+                assert_eq!(step[from..from + table.len()], table[..]);
+                let from = (lane.draft.ids.address() - asks.address()) as usize;
+                assert_eq!(draft[from..from + 64], super::super::spec::asked(9)[..]);
+                let from = i * 64;
+                assert_eq!((step[from..from + 4].to_vec(), draft[from..from + 64].to_vec()), (7u32.to_le_bytes().to_vec(), super::super::spec::asked(9).to_vec()));
+            }
+            assert_eq!((joint.all.block.tok_ids.address(), joint.all.draft.ids.address()), (words.address(), asks.address()));
+            // rows of a step stay inside the caches
+            let end = joint.all.max_kv_tokens();
+            assert!(joint.fits([0, end - ROWS].into_iter()) && !joint.fits([0, end - ROWS + 1].into_iter()));
+
+            // the caches are the lanes' own, and the drafter's rings part `i` of theirs
+            let (rings, joint) = l.draft.as_ref().unwrap();
+            for (i, lane) in joint.lanes.iter().enumerate().chain(joint.own.iter().enumerate()) {
+                for (at, s) in lane.layers.iter().enumerate() {
+                    assert_eq!((s.k_cache, s.v_cache), l.lane_cache(at, i as u32).unwrap());
+                }
+                let own = rings.subspan(i as u64 * m.rings[1].bytes(), m.rings[1].bytes()).unwrap();
+                let caches: Vec<Span> = lane.draft.layers.iter().flat_map(|l| [l.k_cache, l.v_cache]).collect();
+                assert!(caches.iter().all(|c| c.address() >= own.address() && c.address() + c.bytes() <= own.address() + own.bytes()));
+                let staged = l.stage_pairs(i as u32, None).unwrap();
+                assert_eq!((staged.len(), staged[1]), (2, (m.rings[1], own)));
+            }
+
+            // a lane's own step differs from the one-lane layout's in the caches alone
+            for x in &joint.own {
+                let (mut x, mut one) = (x.clone(), m.clone());
+                assert!(x.block_rows().iter().map(|s| **s).eq(one.block_rows().iter().map(|s| **s)));
+                assert_eq!((x.block.tok_ids, x.draft.ids, x.block.logits_out), (one.block.tok_ids, one.draft.ids, one.block.logits_out));
+            }
+
+            // a kept position holds both rings
+            let each = m.rings[0].bytes() + m.rings[1].bytes();
+            let pairs = kept.kept_pairs().unwrap();
+            assert_eq!(pairs.len() as u64, 2 * n);
+            assert!(pairs.iter().all(|p| p.len() == 2 && p.iter().map(|x| x.1.bytes()).sum::<u64>() == each));
+            assert!(kept.lane_rows().unwrap().iter().all(|r| r.layout(512).unwrap().slots.iter().all(|s| s.len() == 2)));
+            // and fills the file of one lane with this drafter: the target's ring, then the drafter's
+            let of = kept.contents().unwrap();
+            assert_eq!([&of.state, &of.drafter].map(|p| p.iter().map(|s| s.bytes()).sum::<u64>()), [m.rings[0].bytes(), m.rings[1].bytes()]);
+            for lane in kept.lane_rows().unwrap() {
+                of.check_lane(&lane, 512, prompt::EVERY).unwrap();
+            }
+        }
+        // more lanes than one product takes the rows of
+        let many = LaneLoad { drafter: Drafter::Fp8, ..LaneLoad::text(MAX_JOINT_LANES + 1, 4096, true, LaneKeep::default()) };
+        assert!(many.attn().unwrap_err().contains("draft together") && many.planned().is_err() && many.bytes().is_err());
     }
 
     /// Images add the encoder to the plan and nothing else, and are read by lanes with prompt tiles.
@@ -3874,5 +4260,34 @@ mod tests {
             }
             assert_eq!(tiles_left(rows, rows, 512), 0);
         }
+    }
+
+    #[test]
+    fn lbf16_refused_on_batch_routes_even_with_one_lane() {
+        let mut cfg = EngineConfig::new(PathBuf::from("/nonexistent/model"), PathBuf::from("/nonexistent/kernels"));
+        cfg.lanes = 1;
+        cfg.max_ctx = 8192;
+        cfg.precision = WeightPrecision::Lbf16;
+
+        let err = LaneLoad::of(&cfg, false).err().expect("LaneLoad::of must refuse lbf16");
+        assert_eq!(err, LBF16_BATCH_REFUSAL);
+
+        let err = BatchLaneServer::load_with_parent(&cfg, Path::new("/nonexistent/h6"), 1, None)
+            .err()
+            .expect("BatchLaneServer::load_with_parent must refuse lbf16 at lanes=1");
+        assert_eq!(err, LBF16_BATCH_REFUSAL);
+
+        let args: Vec<String> = [
+            "--model", "/nonexistent/model",
+            "--h6", "/nonexistent/h6",
+            "--lanes", "1",
+            "--max-ctx", "8192",
+            "--precision", "lbf16",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let err = run_cli(&args).err().expect("--mg-direct-batch must refuse lbf16 at lanes=1");
+        assert_eq!(err.to_string(), LBF16_BATCH_REFUSAL);
     }
 }

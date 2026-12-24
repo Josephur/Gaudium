@@ -28,6 +28,9 @@ class Graders(unittest.TestCase):
     def test_json_must_be_equal(self):
         self.assertTrue(tasks.passed("json", {"red": 1}, '```json\n{"red": 1}\n```'))
         self.assertFalse(tasks.passed("json", {"red": 1}, '{"red": 1, "blue": 0}'))
+        # the token that ends a turn is no part of the answer, other text is
+        self.assertTrue(tasks.passed("json", {"red": 1}, '{"red": 1}<|im_end|>\n'))
+        self.assertFalse(tasks.passed("json", {"red": 1}, '{"red": 1} as asked<|im_end|>\n'))
 
     def test_a_tool_call_in_either_form(self):
         want = ("tool", ("convert", {"amount": 20, "source": "EUR"}))

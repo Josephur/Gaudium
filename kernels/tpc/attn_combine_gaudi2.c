@@ -9,6 +9,7 @@
 //  index space 2-D: dim0 = R, dim1 = G.   scalars: nch
 //  -DUNROLL (node param 1 = 1) overlaps independent chunks, preserving their accumulation order.
 //  -DROW_PAIR with -DUNROLL (prefill, param 1 = 2) also overlaps adjacent rows; an odd final row uses the one-row loop.
+//  -DJOINT build: in0 is {256 J, R, B}, the partial outputs of products that J heads shared; a row's own channels start at 256 (g % J).
 //  -DCSTAT build (the stats of gaudium_attn_softmax16pc, same tensor shape): one vector holds a statistic of the 64 rows of a block
 //      R0 .. R0 + 63 (R0 a multiple of 64), lane j = row R0 + j:
 //        stats[j][0][R0][b] = m,  stats[j][1][R0][b] = s (lane 0 of the replicated format),
@@ -282,12 +283,28 @@ void main(tensor ao_part, tensor stats, tensor ao, int nch)
         }
     }
 #else
-#ifdef VPAIR
+#ifdef JOINT
+    // -DJOINT: J heads shared a product (a power of two), which stored two blocks: the channels of the first half of its heads in
+    // their rows and those of the second half in theirs. ao_part views the blocks alone: channels of a block, rows, heads of a
+    // block, the two blocks, products. Products of one head are one block of its channels each.
+    const int HB = get_dim_size(ao_part, 2), J = HB * get_dim_size(ao_part, 3);
+    int js = 0;
+    while ((1 << js) < J) ++js;
+    const int GP = G >> js;   // products of a chunk
+#define AC_OFF ((hj & (HB - 1)) * ATT_DH)
+#define AC_REST hj & (HB - 1), hj >= HB, ch * GP + (g >> js)
+#elif defined(VPAIR)
 #define AC_OFF ((g & 1) * 128)
 #else
 #define AC_OFF 0
 #endif
+#ifndef AC_REST
+#define AC_REST b, 0, 0
+#endif
     for (int g = idx[1]; g < idx[1] + isz[1]; ++g) {
+#ifdef JOINT
+        const int hj = g & (J - 1);   // its place among the heads of a product
+#endif
 #ifdef ROW_PAIR
         int row = idx[0];
         const int end = row + isz[0];
@@ -318,7 +335,7 @@ void main(tensor ao_part, tensor stats, tensor ao, int nch)
                     sums[r] = sums[r] + w * v_f32_ld_tnsr_b(sc, stats);
 #pragma unroll
                     for (int v = 0; v < ATT_DH / 64; ++v) {
-                        int5 ac = {AC_OFF + v * 64, row + r, b, 0, 0};
+                        int5 ac = {AC_OFF + v * 64, row + r, AC_REST};
                         partial[r][v] = partial[r][v] + w * v_f32_ld_tnsr_b(ac, ao_part);
                     }
                 }
@@ -359,7 +376,7 @@ void main(tensor ao_part, tensor stats, tensor ao, int nch)
                 float64 m = v_f32_ld_tnsr_b(sc, stats); sc[1] = 1; float64 s = v_f32_ld_tnsr_b(sc, stats);
                 float64 w = DEXP(m - M);
                 S = S + w * s;
-                int5 ac = {AC_OFF, row, b, 0, 0};
+                int5 ac = {AC_OFF, row, AC_REST};
                 o0 = o0 + w * v_f32_ld_tnsr_b(ac, ao_part); ac[0] = AC_OFF + 64;
                 o1 = o1 + w * v_f32_ld_tnsr_b(ac, ao_part);
 #if ATT_DH == 256

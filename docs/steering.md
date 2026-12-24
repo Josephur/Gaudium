@@ -39,27 +39,29 @@ shape.
 
 ## What works today, and what does not
 
-**Applied on Gemma 4** (`insight.steer.apply.wired: true` in `/props`): the projection runs on the output rows
-of the patch's trigger layer, in the prefill and in every decode step, with a fixed dose (mode `manual`) or the
-dose the rule sets from the prompt's end (mode `auto`: its last token, or the one a prompt reading names). Every lane (`--parallel N`) has a dose of its
+**Applied on Gemma 4 (Direct and stock), Muse Glimmer (Direct), Qwen 3 / 3.5 / 3.6 (Direct), Qwen 4 MoE (Direct, one lane), and Inkling 2 (Direct)** (`insight.steer.apply.wired: true` in `/props`): the projection runs on the output rows
+of the patch's trigger layer (on Inkling 2, the trigger application `0..n_apps` of the looped trunk; on Qwen 4 MoE, the 4-stream `8,192`-wide hyper-connection residual `L<l>_R_out`), in the prefill and in every decode step, with a fixed dose (mode `manual`) or the
+dose the rule sets from the prompt's end (mode `auto`: its last token, or the one a prompt reading names). Every lane (`--parallel N`, where supported) has a dose of its
 own, so concurrent requests with different controls each get the tokens they get alone, and a drafter
-(`--draft-model`: the assistant or DFlash) leaves the tokens those of the same dose without it. A Gemma 4 load
+(`--draft-model`: the assistant, DFlash2, DSpine, or Inkling 2's own `mtp` drafter) leaves the tokens those of the same dose without it. A load
 with `--steer` is refused, with the reason, where the projection is not wired: a calibration load, a hidden
-width that is not a multiple of 128, or a kernel directory without the steering library. A request with images
+width that is not a multiple of 128, or a kernel directory without the steering library. On stock Gemma 4, a request with images
 or audio is refused while steering is on for it (turn it off for that request:
 `"gaudium_steer": {"enabled": false}`).
 
 A request that names its own `gaudium_steer` keeps that setting until it ends; live `POST /gaudium/patch`
 updates affect only requests that did not name one. Any prompt whose dose changes while it is being read is
-not stored in the prefix cache (card, host RAM, or disk).
+not stored in the prefix cache (card, host RAM, or disk). On Qwen 4 MoE Direct under mode `auto` with a
+prompt reading before the last token (`back > 0`), prefix reuse and keeping cover all grid positions up to
+the reading row (`<= verdict_row`).
 
-**Read and reported only, on the other families that have the step taps** (the dense Qwen 3 family, Qwen4-MoE,
-Inkling 2: the same loads and graphs as `--mind-reader`): the readings of generated tokens, the rule, the
+**Read and reported only, on the stock graph engines that have step taps without a projection** (stock Qwen 3 family, stock Qwen 4 MoE, and stock Inkling 2: the same loads and graphs as `--mind-reader`): the readings of generated tokens, the rule, the
 control table, the live control and the Web UI's cards. Their decode graphs have no projection, so **their
 tokens are exactly what they are without the flag**. `/props` says so per model (`wired: false` and the
-reason), the Web UI repeats it in the Dimmer's card, and the numbers the UI labels "after" are then what the
-dose would leave, computed from the readings. An engine family answers for itself in one place
-(`steer::apply_status`, an exhaustive match), so wiring a family changes its answer there and nowhere else.
+reason), startup logs that the engine reads and reports only, per-request `gaudium_steer` returns HTTP 400
+with that reason unless it turns steering off (`"enabled": false`), the Web UI repeats it in the Dimmer's card, and the numbers the UI labels "after" are then what the
+dose would leave, computed from the readings. Each `(ModelFamily, direct)` engine answers for itself in one place
+(`steer::apply_status_for`, an exhaustive match), so wiring an engine changes its answer there and nowhere else.
 
 For model-wide edits, see [Weight patches at load](#weight-patches-at-load).
 
@@ -916,7 +918,7 @@ refusal and judge rates, which still count every reply that has text.
 
 ## What remains
 
-1. The other engine families (`steer::apply_status`).
+1. The other engine families (`steer::apply_status_for`) and multi-lane Qwen 4 Direct.
 2. Prompts with images or audio.
 3. A dose that follows the reply token by token (the rule's ramp, hold and release), as a fixed function of
    the request.

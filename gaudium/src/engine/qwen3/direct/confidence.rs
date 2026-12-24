@@ -29,7 +29,8 @@ pub(super) fn choose(
 }
 
 // TODO(rusty-bends-overhaul): follow the first eight greedy edges (lowest
-// index wins ties). Their likelihood never overrides a target decision.
+// index wins ties). Their likelihood never overrides a target decision, and
+// a score or scale that is not finite ends the walk, never the request.
 fn wide(scores: &[u32], scales: &[u32]) -> Result<bool> {
     if scores.len() != SCORE_WORDS || scales.len() != RMS_WORDS {
         return Err("bad DSpine confidence shape".into());
@@ -41,7 +42,7 @@ fn wide(scores: &[u32], scales: &[u32]) -> Result<bool> {
     for (s, step) in scores.chunks_exact(CANDIDATES * CANDIDATES).enumerate() {
         let scale = f32::from_bits(scales[(s + 1) * ROW]);
         if !(scale > 0. && scale.is_finite()) {
-            return Err("bad DSpine score scale".into());
+            return Ok(false);
         }
         let row = &step[best * CANDIDATES..(best + 1) * CANDIDATES];
         best = 0;
@@ -49,7 +50,7 @@ fn wide(scores: &[u32], scales: &[u32]) -> Result<bool> {
         for (i, &bits) in row.iter().enumerate() {
             let v = f32::from_bits(bits);
             if !v.is_finite() {
-                return Err("invalid DSpine score".into());
+                return Ok(false);
             }
             if v > high {
                 high = v;
@@ -87,13 +88,21 @@ mod tests {
         assert!(!wide(&a, &r)?);
         assert!(wide(&a[1..], &r).is_err());
         assert!(wide(&a, &r[..r.len() - 1]).is_err());
-        a[0] = f32::NAN.to_bits();
-        assert!(wide(&a, &r).is_err());
-        a[0] = 0;
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut sure = a.clone();
+            sure[7 * 256 + 7 * 16 + 8] = 20f32.to_bits();
+            assert!(wide(&sure, &r)?);
+            sure[0] = bad.to_bits();
+            assert!(!wide(&sure, &r)?, "the reply goes on with the shorter step");
+        }
         r[0] = f32::NAN.to_bits();
         assert!(!wide(&a, &r)?);
-        r[64] = 0;
-        assert!(wide(&a, &r).is_err());
+        a[7 * 256 + 7 * 16 + 8] = 20f32.to_bits();
+        assert!(wide(&a, &r)?);
+        for bad in [0., f32::NAN, f32::INFINITY] {
+            r[64] = bad.to_bits();
+            assert!(!wide(&a, &r)?);
+        }
         Ok(())
     }
 

@@ -16,7 +16,7 @@ use crate::engine::direct_host::{LaneRows, SavedRows};
 use crate::engine::direct_prefix::{self, Compact, Kept, Rows, Snapshots};
 use crate::engine::inkling2::IkDims;
 use crate::engine::qwen3::park_tier::ParkReport;
-use crate::engine::qwen3::prefix_cache::{Plan as Reused, PrefixCache, PrefixStats};
+use crate::engine::qwen3::prefix_cache::{ImageId, Plan as Reused, PrefixCache, PrefixStats};
 use crate::engine::EngineConfig;
 use crate::prompt_store::{Config, Key, Store, FLAG_DIR};
 use g2cf_exec::arena::{Arena, Span};
@@ -152,6 +152,11 @@ impl State {
         Ok(Contents { rows: vec![self.saved()?], group: self.group, state: self.named.clone(), drafter: Vec::new() })
     }
 
+    /// [`Self::contents`] of a lane that host memory saves as `lane`.
+    pub(super) fn contents_of(&self, lane: LaneRows) -> Result<Contents> {
+        Ok(Contents { state: lane.slots.into_iter().next().ok_or("a lane keeps no position")?, ..self.contents()? })
+    }
+
     /// Prompts of this load on disk, keyed by all that decides the bytes behind a prompt tile but
     /// the tokens. `None`: `cfg` asks for none, or the load keeps no position to save.
     // TODO(rusty-bends-overhaul): two loads of one build with equal keys write the same bytes for
@@ -189,8 +194,8 @@ impl State {
 pub(super) struct Prompts {
     kept: Snapshots,
     interval: u64,
-    /// The request whose prompt is being read.
-    reading: Option<(Vec<i32>, Reused)>,
+    /// The request whose prompt is being read: its tokens, its marks (that of the dose first), what it reuses.
+    reading: Option<(Vec<i32>, Vec<ImageId>, Reused)>,
 }
 
 impl Prompts {
@@ -202,22 +207,23 @@ impl Prompts {
     }
 
     /// A request with this prompt starts: its state is on the card up to row `resume` of the
-    /// result, where its first tile starts. `wanted`: it may start from an earlier prompt.
-    pub(super) fn admit(&mut self, session: &mut DagSession, prompt: &[i32], wanted: bool, guard: Guard) -> Result<Reused> {
+    /// result, where its first tile starts. `marks`: what its rows hold beside the tokens, the mark of the
+    /// dose first, then the pictures'. `wanted`: it may start from an earlier prompt.
+    pub(super) fn admit(&mut self, session: &mut DagSession, prompt: &[i32], marks: Vec<ImageId>, wanted: bool, guard: Guard) -> Result<Reused> {
         // (a request that ended without a word may have left half a state)
         self.dropped();
-        let plan = self.kept.begin(session, prompt, &[], wanted, guard).map_err(|e| {
+        let plan = self.kept.begin(session, prompt, &marks, wanted, guard).map_err(|e| {
             self.kept.failed();
             format!("{WHAT}: start from a kept prompt: {e}")
         })?;
-        self.reading = Some((prompt.to_vec(), plan.clone()));
+        self.reading = Some((prompt.to_vec(), marks, plan.clone()));
         Ok(plan)
     }
 
     /// The tile of the rows `from .. to` is drained: keeps the state behind it where that is due.
     /// Behind the prompt's last row the request is done here: generation only writes further on.
     pub(super) fn read(&mut self, session: &mut DagSession, from: u64, to: u64, guard: Guard) -> Result<()> {
-        let Some((prompt, plan)) = &self.reading else { return Err(format!("{WHAT}: a prompt tile without a request")) };
+        let Some((prompt, _, plan)) = &self.reading else { return Err(format!("{WHAT}: a prompt tile without a request")) };
         let done = to == prompt.len() as u64;
         if let Err(e) = self.kept.drained(session, plan, from, to, true, guard) {
             self.failed();
@@ -231,8 +237,8 @@ impl Prompts {
 
     /// The prompt is read to its last row, `rows`.
     fn whole(&mut self, rows: u64) {
-        if let Some((prompt, _)) = self.reading.take() {
-            self.kept.finished(&prompt, &[], rows);
+        if let Some((prompt, marks, _)) = self.reading.take() {
+            self.kept.finished(&prompt, &marks, rows);
         }
     }
 
@@ -240,9 +246,9 @@ impl Prompts {
     /// that asks again. After its prompt's last row there is nothing left to do.
     // TODO(rusty-bends-overhaul): the state is kept only at a position a cold read is resumed at.
     pub(super) fn stopped(&mut self, session: &mut DagSession, rows: u64, guard: Guard) -> Result<()> {
-        let Some((prompt, _)) = self.reading.take() else { return Ok(()) };
+        let Some((prompt, marks, _)) = self.reading.take() else { return Ok(()) };
         let whole = rows.is_multiple_of(self.interval);
-        self.kept.stopped(session, &prompt, &[], rows, whole, guard).map(|_| ()).map_err(|e| {
+        self.kept.stopped(session, &prompt, &marks, rows, whole, guard).map(|_| ()).map_err(|e| {
             self.kept.failed();
             format!("{WHAT}: keep a cancelled prompt: {e}")
         })
@@ -269,8 +275,14 @@ impl Prompts {
     }
 
     /// While no request waits: see [`Snapshots::idle`].
+    #[allow(dead_code)]
     pub(super) fn idle(&mut self, session: &mut DagSession, stop: &mut dyn FnMut() -> bool, guard: Guard) -> Result<()> {
-        self.kept.idle(session, true, stop, guard).map_err(|e| format!("{WHAT}: copy a prompt to host memory or disk: {e}"))
+        self.idle_saving(session, true, stop, guard)
+    }
+
+    /// While no request waits: copies kept prompts to host memory or disk only when `may_save` is true.
+    pub(super) fn idle_saving(&mut self, session: &mut DagSession, may_save: bool, stop: &mut dyn FnMut() -> bool, guard: Guard) -> Result<()> {
+        self.kept.idle(session, may_save, stop, guard).map_err(|e| format!("{WHAT}: copy a prompt to host memory or disk: {e}"))
     }
 
     pub(super) fn stats(&self) -> Option<PrefixStats> {
@@ -377,7 +389,7 @@ mod tests {
         let half = || {
             let mut kept = Snapshots::of_table(PrefixCache::new(256, 2, 64, true, 0));
             assert_eq!(kept.table().plan(&prompt, &[], true, false).resume, 0);
-            Prompts { kept, interval: 256, reading: Some((prompt.clone(), Reused::default())) }
+            Prompts { kept, interval: 256, reading: Some((prompt.clone(), vec![], Reused::default())) }
         };
         // the row a later request with this prompt starts at, behind what `ends` the first one
         let starts = |whole: bool, ends: fn(&mut Prompts)| {
@@ -392,6 +404,16 @@ mod tests {
         assert_eq!(starts(true, Prompts::dropped), 768);
         assert_eq!(starts(true, Prompts::failed), 0);
         assert_eq!([starts(false, Prompts::dropped), starts(false, Prompts::failed)], [0; 2]);
+        // Distinct steering dose marks isolate kept prompts from unsteered ones and each other.
+        let mut kept = Snapshots::of_table(PrefixCache::new(256, 2, 64, true, 0));
+        let mark_a = ImageId { start: 0, len: 0, rows: 0, cols: 0, pixels: [1, 2] };
+        let mark_b = ImageId { start: 0, len: 0, rows: 0, cols: 0, pixels: [3, 4] };
+        assert_eq!(kept.table().plan(&prompt, &[mark_a], true, false).resume, 0);
+        let mut p = Prompts { kept, interval: 256, reading: Some((prompt.clone(), vec![mark_a], Reused::default())) };
+        p.whole(1000);
+        assert_eq!(p.kept.table().peek(&prompt, &[mark_a], true, false).resume, 768);
+        assert_eq!(p.kept.table().peek(&prompt, &[], true, false).resume, 0);
+        assert_eq!(p.kept.table().peek(&prompt, &[mark_b], true, false).resume, 0);
     }
 
     /// The copies of a kept position take few enough commands to prepare for several positions.

@@ -366,6 +366,11 @@ impl Store {
         Self { drafter: drafter.replace('\n', " "), ..self }
     }
 
+    /// Whether [`Self::with_drafter`] named one.
+    pub fn has_drafter(&self) -> bool {
+        !self.drafter.is_empty()
+    }
+
     pub fn save_at(&self) -> Option<SaveAt> {
         self.save
     }

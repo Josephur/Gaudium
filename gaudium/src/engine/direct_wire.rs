@@ -13,6 +13,9 @@ pub(super) fn bad(why: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, why.into())
 }
 
+/// The drafter of a load with its draft widths, and the format asked for its matrices.
+type Drafter = (super::qwen3::spec::SpecConfig, Option<bool>, Option<PathBuf>);
+
 pub(super) struct Link {
     pub(super) read: BufReader<UnixStream>,
     pub(super) write: BufWriter<UnixStream>,
@@ -258,20 +261,42 @@ impl Link {
     }
 
     /// The drafter checkpoint of a load and its draft widths (`None`: it does not draft).
-    pub(super) fn send_drafter(&mut self, drafter: Option<(&Path, &[u64])>) -> io::Result<()> {
-        let Some((dir, widths)) = drafter else { return self.send_u64(0) };
+    /// `fp8`: the format the load asks for its matrices (`None`: the family's own choice).
+    pub(super) fn send_drafter(&mut self, drafter: Option<(&str, &Path, &[u64])>, fp8: Option<bool>, scales: Option<&Path>) -> io::Result<()> {
+        let Some((method, dir, widths)) = drafter else { return self.send_u64(0) };
         self.send_u64(widths.len() as u64)?;
         widths.iter().try_for_each(|&k| self.send_u64(k))?;
-        self.send_path(dir)
+        self.send_text(method)?;
+        self.send_path(dir)?;
+        self.send_u64(fp8.map_or(0, |fp8| 1 + u64::from(fp8)))?;
+        self.send_path(scales.unwrap_or(Path::new("")))
     }
 
-    pub(super) fn recv_drafter(&mut self) -> io::Result<Option<(PathBuf, Vec<u64>)>> {
+    /// (a drafter of the model's own kind, whichever the family has, comes as an assistant)
+    // TODO(rusty-bends-overhaul): a block drafter arrives as the kind that was sent, with its format and its table.
+    pub(super) fn recv_drafter(&mut self) -> io::Result<Option<Drafter>> {
+        use super::qwen3::spec::{SpecConfig, SpecMethod};
         let n = self.recv_u64()? as usize;
         if n > MAX_ACCEPT_ROWS {
             return Err(bad("too many draft widths"));
         }
-        let widths = (0..n).map(|_| self.recv_u64()).collect::<io::Result<Vec<_>>>()?;
-        Ok(if n == 0 { None } else { Some((PathBuf::from(self.recv_text()?), widths)) })
+        let draft_k = (0..n).map(|_| self.recv_u64()).collect::<io::Result<Vec<_>>>()?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let (method, draft_model) = (self.recv_text()?, PathBuf::from(self.recv_text()?));
+        let method = match method.as_str() {
+            "dspine" => SpecMethod::DSpine { draft_model },
+            "dflash2" => SpecMethod::DFlash2 { draft_model },
+            _ => SpecMethod::Assistant { draft_model },
+        };
+        let fp8 = match self.recv_u64()? {
+            0 => None,
+            asked @ 1..=2 => Some(asked == 2),
+            _ => return Err(bad("an unknown drafter format")),
+        };
+        let scales = Some(self.recv_text()?).filter(|file| !file.is_empty()).map(PathBuf::from);
+        Ok(Some((SpecConfig { method, draft_k }, fp8, scales)))
     }
 
     /// The draft widths a worker loaded (`None`: those it was asked for).
@@ -381,6 +406,26 @@ impl direct_owner::OwnerLink for Link {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_drafter_arrives_as_the_kind_and_in_the_format_that_was_sent() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let (mut a, mut b) = (Link::new(a).unwrap(), Link::new(b).unwrap());
+        let mut told = |sent: Option<(&str, &Path, &[u64])>, fp8, scales: Option<&str>| {
+            a.send_drafter(sent, fp8, scales.map(Path::new)).unwrap();
+            a.flush().unwrap();
+            b.recv_drafter().unwrap().map(|(s, fp8, scales)| (s.method_name(), s.draft_model().unwrap().to_path_buf(), s.draft_k, fp8, scales))
+        };
+        for (sent, comes) in [("dspine", "dspine"), ("dflash2", "dflash2"), ("assistant", "assistant"), ("mtp", "assistant")] {
+            for fp8 in [None, Some(false), Some(true)] {
+                for scales in [None, Some("elsewhere/scales.txt")] {
+                    let got = told(Some((sent, Path::new("d"), &[7, 15])), fp8, scales);
+                    assert_eq!(got, Some((comes, "d".into(), vec![7, 15], fp8, scales.map(PathBuf::from))));
+                }
+            }
+        }
+        assert_eq!(told(None, Some(true), Some("t")), None);
+    }
 
     #[test]
     fn a_waiting_message_is_noticed_and_still_read_whole() {

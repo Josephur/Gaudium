@@ -15,7 +15,7 @@ use g2cf_exec::{
     arena::Span,
     packets::{dag::Operation, PacketError},
     tpc::{
-        Element::F32,
+        Element::{F32, I32},
         IndexSpace, KernelSpec, Operand,
         Operand::{Input, Output},
         Tensor,
@@ -23,6 +23,13 @@ use g2cf_exec::{
 };
 use g2cf_mme_desc::{BLayout, DenseF32Batch, Fp32Matrix};
 
+pub(crate) mod graph;
+
+/// Rows of the narrowest tile whose products the matrix engines take. Such tiles hold whole pairs of
+/// chunks, so each starts in the slot of an even one.
+pub(crate) const WIDE: u64 = 128;
+/// Rows from which on a tile is never padded.
+pub(crate) const FULL: u64 = 512;
 /// Positions of a chunk.
 pub(crate) const CHUNK: u32 = 64;
 /// Channels of a head.
@@ -43,6 +50,8 @@ pub(crate) struct Tile {
     /// Value heads of each: the state is one of these.
     repeat: u32,
     chunks: u32,
+    /// Every chunk has scratch of its own ([`Self::apart`]).
+    apart: bool,
 }
 
 /// What a tile reads and writes. `HV` = value heads, `n` = chunks, all FP32, the widths of a row first.
@@ -64,6 +73,19 @@ pub(crate) struct Layer {
     pub to: Span,
     /// `{128, HV, 64 n}`.
     pub o: Span,
+    /// Where a tile whose last rows are padding leaves its unfinished chunk (`None`: it is full).
+    pub end: Option<End>,
+}
+
+/// The end of a prompt inside a tile. The rows of the unfinished chunk go where the steps of up to 64
+/// rows look for them, and `Layer::to` gets the state in front of that chunk.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct End {
+    /// Two words. The second: how many rows are the prompt's, 0: all.
+    pub slot: Span,
+    /// The pending rows of an even and an odd chunk: `{64, 256, HK, 2}` and `{64, 192, HV, 2}`.
+    pub keys: Span,
+    pub rows: Span,
 }
 
 /// What a tile keeps for itself.
@@ -81,9 +103,10 @@ struct Work {
     ab: Span,
     d: Span,
     y: Span,
-    /// Z of one chunk, and the states between two chunks: `{128, 128, HV}`.
+    /// Z of one chunk, and the states between two chunks: `{128, 128, HV}`, one or [`Tile::sets`] of
+    /// them behind each other.
     z: Span,
-    states: [Span; 2],
+    states: Span,
 }
 
 impl Tile {
@@ -96,7 +119,18 @@ impl Tile {
         if !rows.is_multiple_of(CHUNK) || !matches!(repeat, 2 | 3) || !heads.is_multiple_of(8) || !(1..=1024).contains(&stack) {
             return Err(format!("no recurrence of {rows} rows with {heads} x {repeat} heads").into());
         }
-        Ok(Self { heads, repeat, chunks })
+        Ok(Self { heads, repeat, chunks, apart: false })
+    }
+
+    /// The same tile with scratch of its own for every chunk, for a program that writes no byte twice.
+    pub(crate) fn apart(self) -> Self {
+        Self { apart: true, ..self }
+    }
+
+    /// How many Z, and how many states between two chunks, a tile keeps.
+    const fn sets(self) -> [u32; 2] {
+        // (a tile of one chunk has no state in between, and a part is never empty)
+        if self.apart { [self.chunks, if self.chunks > 2 { self.chunks - 1 } else { 1 }] } else { [1, 2] }
     }
 
     const fn values(self) -> u32 {
@@ -108,7 +142,8 @@ impl Tile {
         let (heads, values, n) = (u64::from(self.heads), u64::from(self.values()), u64::from(self.chunks));
         let half = 4 * 128 * 64;
         // (cr, wc and wr are half as wide)
-        n * (heads * half + values * (half / 2 * 2 + half + 4 * 64 + 2 * half + 2 * half)) + 3 * values * 2 * half
+        let sets = self.sets();
+        n * (heads * half + values * (half / 2 * 2 + half + 4 * 64 + 2 * half + 2 * half)) + (sets[0] + sets[1]) as u64 * values * 2 * half
     }
 
     fn work(self, all: Span) -> Result<Work> {
@@ -124,8 +159,8 @@ impl Tile {
             ab: take(N, 2 * CHUNK * values * n)?,
             d: take(N, CHUNK * values * n)?,
             y: take(N, CHUNK * values * n)?,
-            z: take(N, N * values)?,
-            states: [take(N, N * values)?, take(N, N * values)?],
+            z: take(N, N * values * self.sets()[0])?,
+            states: take(N, N * values * self.sets()[1])?,
         })
     }
 
@@ -139,6 +174,11 @@ impl Tile {
         let w = self.work(work)?;
         // chunk j of a stack
         let at = |s: Span, j: u32| s.subspan(s.bytes() / u64::from(n) * u64::from(j), s.bytes() / u64::from(n));
+        let one = 4 * u64::from(N * N * values);
+        let [zs, between] = self.sets();
+        let z = |j: u32| w.z.subspan(one * u64::from(j % zs), one);
+        // the state behind chunk j
+        let behind = |j: u32| w.states.subspan(one * u64::from(j % between), one);
         let mut out = vec![product(heads * n, [N, N, CHUNK], false, BLayout::Nk, [t.of_key, t.k, w.cr])?];
         let views: &[(Span, &[u32])] = &[
             (t.eg, &[64, CHUNK * n]),
@@ -152,8 +192,9 @@ impl Tile {
         ];
         out.push(launch(if self.repeat == 2 { &COEF_PAIRS } else { &COEF }, views, vec![heads], heads * n)?);
         for j in 0..n {
-            let from = if j == 0 { t.from } else { w.states[(j % 2) as usize] };
-            let to = if j + 1 == n { t.to } else { w.states[((j + 1) % 2) as usize] };
+            let from = if j == 0 { t.from } else { behind(j - 1)? };
+            let to = if j + 1 == n { t.to } else { behind(j)? };
+            let z = z(j)?;
             let (kq, wc, ek, beta, v) = (at(t.kq, j)?, at(w.wc, j)?, at(w.ek, j)?, at(w.beta, j)?, at(t.v, j)?);
             let (ab, d) = (at(w.ab, j)?, at(w.d, j)?);
             out.push(product(values, [N; 3], false, BLayout::Kn, [kq, from, ab])?);
@@ -165,9 +206,30 @@ impl Tile {
                 (d, &[N, CHUNK, values]),
             ];
             out.push(launch(&ROWS, views, vec![], values / 2)?);
-            out.push(product(values, [N, CHUNK, N], true, BLayout::Kn, [ek, d, w.z])?);
-            let views: &[(Span, &[u32])] = &[(from, &[N, N, values]), (wc, &[CHUNK, CHUNK, values]), (w.z, &[N, N, values]), (to, &[N, N, values])];
-            out.push(launch(&NEXT, views, vec![], 4 * values)?);
+            out.push(product(values, [N, CHUNK, N], true, BLayout::Kn, [ek, d, z])?);
+            let state: &[u32] = &[N, N, values];
+            out.push(match t.end.filter(|_| j + 1 == n) {
+                None => launch(&NEXT, &[(from, state), (wc, &[CHUNK, CHUNK, values]), (z, state), (to, state)], vec![], 4 * values)?,
+                Some(end) => {
+                    if !self.apart || n < 2 {
+                        return Err("a padded tile keeps the state behind every chunk".into());
+                    }
+                    let views: &[(Span, &[u32])] = &[
+                        (t.from, state),
+                        (w.states, &[N, N, values, n - 1]),
+                        (wc, &[CHUNK, CHUNK, values]),
+                        (z, state),
+                        (t.k, &[N, CHUNK, heads, n]),
+                        (w.d, &[N, CHUNK, values, n]),
+                        (t.eg, &[64, CHUNK * n]),
+                        (end.slot, &[2]),
+                        (to, state),
+                        (end.keys, &[CHUNK, 256, heads, 2]),
+                        (end.rows, &[CHUNK, 192, values, 2]),
+                    ];
+                    launch(&LAST, views, vec![n, self.repeat], 4 * values)?
+                }
+            });
         }
         out.push(product(values * n, [CHUNK, CHUNK, N], false, BLayout::Kn, [w.wr, w.d, w.y])?);
         let views: &[(Span, &[u32])] = &[
@@ -180,7 +242,7 @@ impl Tile {
         Ok(out)
     }
 
-    /// The bytes of `work` that a tile writes more than once.
+    /// The bytes of `work` that a tile may write more than once, unless its chunks are [`Self::apart`].
     pub(crate) fn rewritten(self, work: Span) -> Result<Span> {
         let w = self.work(work)?;
         Ok(work.subspan(w.z.address() - work.address(), work.address() + work.bytes() - w.z.address())?)
@@ -239,6 +301,15 @@ const NEXT: Kernel = Kernel {
     operands: &[Input(F32), Input(F32), Input(F32), Output(F32)],
     validate: next,
 };
+/// [`NEXT`] of a tile's last chunk where the prompt may end in any of them.
+const LAST: Kernel = Kernel {
+    file: "gdn_last_gaudi2.o",
+    pin: pin("ebefaa8b6a2dcaf1e7035079d3173484751ccb4c6e69b70f4c4f7a0bf369c73af12cde22c549f356134386b390ad05f7"),
+    operands: &[
+        Input(F32), Input(F32), Input(F32), Input(F32), Input(F32), Input(F32), Input(F32), Input(I32), Output(F32), Output(F32), Output(F32),
+    ],
+    validate: last,
+};
 const OUT: Kernel = Kernel {
     file: "gdn_out_gaudi2.o",
     pin: pin("bae98107fef84ac3e6f521a7a6cf0fb2954c8307e03f24116facbd0fc2c3019bfaf82053df5f415a2efa0ffb78f8e84f"),
@@ -248,7 +319,7 @@ const OUT: Kernel = Kernel {
 
 /// Whether `file` is a kernel of a tile's recurrence.
 pub(crate) fn is_kernel(file: &str) -> bool {
-    [COEF, COEF_PAIRS, ROWS, NEXT, OUT].iter().any(|k| k.file == file)
+    [COEF, COEF_PAIRS, ROWS, NEXT, LAST, OUT].iter().any(|k| k.file == file)
 }
 
 type Checked = std::result::Result<(), PacketError>;
@@ -303,6 +374,30 @@ fn next(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Checked {
     exact(t, &[(F32, &state), (F32, &[CHUNK, CHUNK, values]), (F32, &state), (F32, &state)], 1, [4 * values, 1], sp)
 }
 
+// TODO(rusty-bends-overhaul): point i writes 32 rows of one value head's state once, and of the slot of
+// the chunk the prompt ends in a quarter of that head's pending rows, or nothing when it ends with it.
+fn last(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Checked {
+    let [[_, _, values, ..], [_, _, heads, n, _]] = [size(t, 0)?, size(t, 4)?];
+    if n < 2 || !matches!(s, [chunks, repeat] if *chunks == n && heads.checked_mul(*repeat) == Some(values)) || values > 64 {
+        return Err(PacketError::Job);
+    }
+    let state = [N, N, values];
+    let dims: &[(_, &[u32])] = &[
+        (F32, &state),
+        (F32, &[N, N, values, n - 1]),
+        (F32, &[CHUNK, CHUNK, values]),
+        (F32, &state),
+        (F32, &[N, CHUNK, heads, n]),
+        (F32, &[N, CHUNK, values, n]),
+        (F32, &[64, CHUNK * n]),
+        (I32, &[2]),
+        (F32, &state),
+        (F32, &[CHUNK, 256, heads, 2]),
+        (F32, &[CHUNK, 192, values, 2]),
+    ];
+    exact(t, dims, 8, [4 * values, 1], sp)
+}
+
 // TODO(rusty-bends-overhaul): point i is value head i mod HV of chunk i / HV and writes its 64 rows of
 // o once.
 fn out(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Checked {
@@ -327,7 +422,7 @@ mod tests {
         kernel::Kernel as Object,
         packets::dag::Node,
         runtime::dag::{DagSession, PreparedDag},
-        tpc::{Authenticated, Cache, Element::I32},
+        tpc::{Authenticated, Cache},
     };
     use std::{collections::BTreeMap, path::Path};
 
@@ -347,7 +442,14 @@ mod tests {
             from,
             to: take(N, N * values)?,
             o: take(N, values * CHUNK * n)?,
+            end: None,
         })
+    }
+
+    /// The places for the rows of a chunk that a prompt ends in.
+    fn end(t: Tile, all: &mut Take) -> End {
+        let mut take = |width: u32, rows: u32| all.take(width, rows, 4).unwrap();
+        End { slot: take(2, 1), keys: take(CHUNK, 512 * t.heads), rows: take(CHUNK, 384 * t.values()) }
     }
 
     fn room(bytes: u64) -> Take {
@@ -378,19 +480,26 @@ mod tests {
     /// and only scratch that says so is written again, whole.
     #[test]
     fn the_operations_of_a_tile_fit_their_kernels_and_read_what_was_written() {
-        for (heads, repeat, rows) in TILES {
-            let t = Tile::new(heads, repeat, rows).unwrap();
+        let forms = [(false, false), (true, false), (true, true)];
+        for (t, (apart, padded)) in TILES.iter().flat_map(|&(h, r, rows)| forms.map(|a| (Tile::new(h, r, rows).unwrap(), a))) {
+            let t = if apart { t.apart() } else { t };
             let mut all = room(1 << 30);
             let from = all.take(N, N * t.values(), 4).unwrap();
-            let l = layer(t, &mut all, from).unwrap();
+            let mut l = layer(t, &mut all, from).unwrap();
+            l.end = padded.then(|| end(t, &mut all));
             let work = all.from.subspan(all.used, t.work_bytes()).unwrap();
+            if padded && t.chunks < 2 {
+                assert!(t.lower(&l, work).is_err(), "a padded tile of one chunk");
+                continue;
+            }
+            assert!(!padded || Tile { apart: false, ..t }.lower(&l, work).is_err(), "a padded tile without its states");
             let w = t.work(work).unwrap();
-            assert_eq!(w.states[1].address() + w.states[1].bytes(), work.address() + work.bytes(), "{t:?}");
+            assert_eq!(w.states.address() + w.states.bytes(), work.address() + work.bytes(), "{t:?}");
             assert!(t.work(work.subspan(0, work.bytes() - 128).unwrap()).is_err());
             let steps = t.lower(&l, work).unwrap();
             assert_eq!(steps.len() as u32, 4 * t.chunks + 4);
             let again = t.rewritten(work).unwrap();
-            let given = [l.kq, l.of_key, l.k, l.v, l.eg, l.beta, l.from];
+            let given: Vec<Span> = [l.kq, l.of_key, l.k, l.v, l.eg, l.beta, l.from].into_iter().chain(l.end.map(|e| e.slot)).collect();
             let mut met: Vec<(Span, bool)> = Vec::new();
             for (i, step) in steps.iter().enumerate() {
                 let [reads, writes] = uses(step);
@@ -408,12 +517,13 @@ mod tests {
                 }
                 for out in writes {
                     let old: Vec<_> = met.iter().filter(|(s, _)| s.overlaps(out)).collect();
-                    assert!(old.is_empty() || again.contains(out) && old.iter().all(|(s, _)| *s == out), "{t:?}: {i} writes over what is in use");
+                    assert!(old.is_empty() || !apart && again.contains(out) && old.iter().all(|(s, _)| *s == out), "{t:?}: {i} writes over what is in use");
                     met.push((out, true));
                 }
             }
             // what the tile leaves is written
-            assert!([l.to, l.o].iter().all(|out| met.contains(&(*out, true))));
+            let left = l.end.map(|e| [e.keys, e.rows]);
+            assert!([l.to, l.o].iter().chain(left.iter().flatten()).all(|out| met.contains(&(*out, true))));
         }
         for (heads, repeat, rows) in [(16, 2, 0), (16, 2, 96), (16, 4, 64), (4, 2, 64), (16, 2, 64 * 33)] {
             assert!(Tile::new(heads, repeat, rows).is_err(), "{heads} {repeat} {rows}");

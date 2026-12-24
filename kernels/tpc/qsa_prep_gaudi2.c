@@ -10,6 +10,8 @@
 //       slots of the block inside this pass come from in0 (rows t-3..t-1), older ones from ikcache (written by earlier launches:
 //       this launch never reads a column it writes, hardware-learnings section 5).
 //  scalars: coff.   Index space {T}.
+//  -DROPE_AT (Qwen4 on the Direct engine): in5 cursor int32 {2}; slot s takes table row s + cursor[1], the block key that of its
+//       first slot (see attn_prep_gaudi2.c). The slots of the caches stay those of cursor[0].
 //  -DFRESH (MTP passes, mode 1): + in6 ikf_in bf16 {128, NF}; outputs qi, ikf_out {128, NF}: the window copy of ikf_in except slots
 //       [sbase, sbase + T), which get this pass's raw keys (like attn_prep -DFRESH's kf). No block keys. scalars: coff, sbase.
 //       Index space {8}: point i copies window rows i, i+8, ... and does rows t = i, i+8, ...
@@ -38,6 +40,9 @@ static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsi
     _m.v1 = ((_f0.v1 + _f1.v1) + (_f2.v1 + _f3.v1)) * 0.25f; _m.v2 = ((_f0.v2 + _f1.v2) + (_f2.v2 + _f3.v2)) * 0.25f; \
     float128 _mb = F32(v_convert_f32_to_bf16_all_b(_m)); NORM_ROPE(_mb, kw1, kw2, (s0_)); })
 
+#if defined(ROPE_AT) && (defined(COMMIT) || defined(FRESH))
+#error "the shift of the table rows is wired into the plain build"
+#endif
 #if defined(COMMIT)
 void main(tensor ikf, tensor ncommit, tensor cursor, tensor ikn_w, tensor rope_c, tensor rope_s, tensor ikcache, tensor ibcache)
 #elif defined(FRESH)
@@ -76,6 +81,12 @@ void main(tensor iqk, tensor iqn_w, tensor ikn_w, tensor rope_c, tensor rope_s, 
 #else
     zc[0] = 0; float64 qw1 = v_f32_ld_tnsr_b(zc, iqn_w); zc[0] = 64; float64 qw2 = v_f32_ld_tnsr_b(zc, iqn_w); zc[0] = 0;
     const int cur = s_i32_ld_g(gen_addr(zc, cursor)) + coff;
+#ifdef ROPE_AT
+    zc[0] = 1; const int rope_at = s_i32_ld_g(gen_addr(zc, cursor)); zc[0] = 0;
+#define ROPE_ROW(s_) ((s_) + rope_at)
+#else
+#define ROPE_ROW(s_) (s_)
+#endif
     const int T = get_dim_size(qi, 1) >> 2;
 #ifdef FRESH
     const int NF = get_dim_size(ikf_out, 1), NP = 8;
@@ -93,7 +104,7 @@ void main(tensor iqk, tensor iqn_w, tensor ikn_w, tensor rope_c, tensor rope_s, 
             const int slot = cur + t;
             for (int h = 0; h < 4; ++h) {
                 int5 xc = {128 * h, t, 0, 0, 0};
-                bfloat128 q = NORM_ROPE(F32(v_bf16_ld_tnsr_b(xc, iqk)), qw1, qw2, slot);
+                bfloat128 q = NORM_ROPE(F32(v_bf16_ld_tnsr_b(xc, iqk)), qw1, qw2, ROPE_ROW(slot));
                 int5 oc = {0, 4 * t + h, 0, 0, 0}; v_bf16_st_tnsr(oc, qi, q);
             }
             int5 kc = {512, t, 0, 0, 0}; bfloat128 kr = v_bf16_ld_tnsr_b(kc, iqk);
@@ -108,7 +119,7 @@ void main(tensor iqk, tensor iqn_w, tensor ikn_w, tensor rope_c, tensor rope_s, 
                    _su >= cur ? v_bf16_ld_tnsr_b(_ca, iqk) : v_bf16_ld_tnsr_b(_cb, ikcache); })
                 bfloat128 k0 = LDK(0), k1 = LDK(1), k2 = LDK(2);
 #undef LDK
-                bfloat128 bk = BLOCK_KEY(k0, k1, k2, kr, s0);
+                bfloat128 bk = BLOCK_KEY(k0, k1, k2, kr, ROPE_ROW(s0));
                 int5 bc = {0, slot >> 2, 0, 0, 0}; v_bf16_st_tnsr(bc, ibcache, bk);
             }
 #endif

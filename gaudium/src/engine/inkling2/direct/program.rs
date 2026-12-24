@@ -34,11 +34,12 @@ pub(crate) struct Program {
     pub nodes: usize,
 }
 
-/// What a caller binds to its staged kernels: a launch of the graph's table with its tensors, or a
-/// step of an expert pass.
+/// What a caller binds to its staged kernels: a launch of the graph's table with its tensors,
+/// a step of an expert pass, or a shared activation steering projection.
 pub(crate) enum Launch<'a> {
     Table(&'a Call, Vec<Tensor>),
     Expert(Step),
+    Steer { spans: [Span; 4], hid: u32, rows_per_slot: u32, slots: u32 },
 }
 
 /// Binds one launch of an operation.
@@ -67,7 +68,7 @@ pub(crate) struct Size {
 impl Size {
     pub(crate) fn of(op: &Op, spans: &[Span]) -> Result<Self, String> {
         Ok(match &op.work {
-            Work::Tpc(_) => Self { nodes: 1, ..Self::default() },
+            Work::Tpc(_) | Work::Steer { .. } => Self { nodes: 1, ..Self::default() },
             Work::Matrix(m) => {
                 let ops = products(op, *m, spans)?;
                 Self { nodes: ops.len(), plain: ops.iter().map(lower::tiles).sum(), routed: 0 }
@@ -280,6 +281,17 @@ pub(crate) fn nodes(l: &Lowered, spans: &[Span], edges: &[Vec<usize>], p: &Progr
         match &op.work {
             Work::Tpc(call) => {
                 let launch = Launch::Table(call, bind::tensors(op, spans)?);
+                nodes.push(Node { op: bind(op, launch)?, after: waits });
+            }
+            Work::Steer { rows, slots } => {
+                let v = |o: &lower::Operand| bind::view(spans, o);
+                let hid = u32::try_from(op.inputs[0].dims[0]).map_err(|_| format!("{}: hidden exceeds 32 bits", op.node))?;
+                let launch = Launch::Steer {
+                    spans: [v(&op.inputs[0])?, v(&op.inputs[1])?, v(&op.inputs[2])?, v(&op.outputs[0])?],
+                    hid,
+                    rows_per_slot: rows / slots,
+                    slots: *slots,
+                };
                 nodes.push(Node { op: bind(op, launch)?, after: waits });
             }
             Work::Matrix(m) => {

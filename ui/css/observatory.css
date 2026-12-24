@@ -128,7 +128,16 @@ nav { gap:clamp(7px,1vw,18px) }
 .specs strong { color:var(--ink); margin-left:.26em; font-size:.96em }
 .split { min-height:2.5em }
 .split button { font-size:.85em; color:var(--cyan) }
-#matrix-label { font:.85em var(--mono); color:var(--cyan) }
+#matrix-label,#cell-label,.all-layers-label,.peaks-label { font:.85em var(--mono); color:var(--cyan) }
+.all-layers-wrap { padding-bottom:.42em; border-bottom:1px solid var(--line) }
+.all-layers { display:block; width:100%; height:clamp(74px,11vh,126px); background:#040c20; border:1px solid var(--line); border-radius:6px; cursor:pointer }
+.cells-section { border-bottom:1px solid var(--line) }
+.cells-section .slots { border-bottom:0 }
+.cell-caption { padding:.2em 0 .35em; font-size:.82em; color:var(--sub) }
+.cell-missing { border-bottom:1px solid var(--line); color:var(--muted); font-size:.86em }
+.peaks-wrap { padding-top:.15em }
+.matrix .cell.on { border:1px solid #d8fffd }
+.matrix .cell.nonfinite { background:#ff8238!important; border:1px solid #fff0d8; box-shadow:0 0 8px #ff823899 }
 .matrix {
   display:grid; grid-template-columns:repeat(17,minmax(0,1fr)); grid-template-rows:repeat(17,minmax(0,1fr));
   width:min(100%,max(188px,calc(100cqh - 19.2em))); margin:auto; aspect-ratio:1.12; gap:clamp(2px,.87cqw,4px);
@@ -304,12 +313,6 @@ dialog .heading h2 { font-size:1.3em }
   .pin { font-size:.93em }
 }
 @media (min-width:660px) and (max-width:970px) {
-  #inspect-body:has(.matrix) { display:grid; grid-template-columns:minmax(0,1fr) minmax(285px,.92fr); column-gap:2em; grid-template-rows:auto auto auto 1fr auto }
-  .specs { grid-column:1 / -1 }
-  .matrix { grid-area:3 / 1 / 5 / 2 }
-  .cells-key { grid-area:5 / 1; border:0 }
-  .slots { grid-area:3 / 2 }
-  .stats { grid-area:4 / 2 }
   .legend>span:first-child { display:none }
   .bank-list { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:0 .6em }
 }

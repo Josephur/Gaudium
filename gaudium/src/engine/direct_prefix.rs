@@ -375,7 +375,7 @@ impl Rows {
     /// Bytes of one chunk of each cache.
     // TODO(rusty-bends-overhaul): every cache is `chunks` cache-line aligned chunks of one size
     // that holds a whole number of bytes per row, and no two caches overlap.
-    fn chunk_each(&self) -> Result<Vec<u64>> {
+    pub(super) fn chunk_each(&self) -> Result<Vec<u64>> {
         let each = chunk_sizes(self)?;
         if each.iter().any(|n| !n.is_multiple_of(self.chunk_rows))
             || self.caches.iter().enumerate().any(|(i, a)| self.caches[..i].iter().any(|b| a.overlaps(*b)))
@@ -922,7 +922,7 @@ pub(crate) fn quietly<T>(f: impl FnOnce() -> T) -> T {
 
 /// Logs why a load goes without a part of the prompt reuse it was asked for. One load is planned
 /// several times on its way, so a line repeated within a minute is logged once.
-pub(super) fn note(line: String) {
+pub(crate) fn note(line: String) {
     if QUIET.get() {
         return;
     }

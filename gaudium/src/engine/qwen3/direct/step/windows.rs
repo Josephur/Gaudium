@@ -198,7 +198,7 @@ mod tests {
             .map(|e| e.program.spec.text_sha384)
             .filter(|&pin| checked(pin))
             .collect();
-        assert_eq!(pins.len(), 38);
+        assert_eq!(pins.len(), 35);
         assert!(!checked([0; 48]));
         assert!(sampler::entries().all(|e| !checked(e.program.spec.text_sha384)));
     }

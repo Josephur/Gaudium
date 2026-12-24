@@ -22,6 +22,7 @@ use crate::core::qwen4::{
     qsa_gather_span, qsa_gather_subtile, qsa_qb_rows, qsa_qb_view, qsa_span_cols, qsa_sub_coff,
     validate_q4_hc, validate_q4_ple_layer_id,
 };
+use crate::engine::direct_gdn;
 use crate::engine::mme_moe::DirectGrouped;
 use crate::engine::moe::{append_moe_sublayer_with, MOE_GROUP_ROWS};
 use crate::engine::qwen3::spec::dflash2::{self, DFlash2Cfg};
@@ -1208,15 +1209,7 @@ fn append_q4_gdn_slots_cal_mode(
                 gb.add_persistent_tensor(format!("{ssp}cs_out"), SynDataType::Float, &[qkv, 3]);
             let ba_in = [bas[j], a_log, dt_bias];
             if chunk_state && direct_prompt {
-                // (the rows of a chunk and head side by side, as the matrix engines take them)
-                let f32t = SynDataType::Float;
-                let mut rows = |name: &str, rows: u64, heads: u64| gb.add_intermediate(format!("{ssp}{name}"), f32t, &[dl, rows, heads, st / 64]);
-                let rows = [rows("kq", 128, hv), rows("kq_key", 128, hk), rows("k_key", 64, hk), rows("v", 64, hv)];
-                let prep = [&rows[..], &[cs_out]].concat();
-                gb.add_node("gaudium_gdn_prep", format!("{ssp}gdn_prep"), &[qkvzs[j], conv_w, cs_in, conv_b, sl.slot], &prep, &u32_params(&[0u32]));
-                let [eg, beta] = ["eg", "beta"].map(|name| gb.add_intermediate(format!("{ssp}{name}"), f32t, &[hvp, st]));
-                gb.add_node("gaudium_gdn_gate", format!("{ssp}gdn_gate"), &ba_in, &[eg, beta], &[]);
-                preps.push([&rows[..], &[eg, beta]].concat());
+                preps.push(direct_gdn::graph::wide_prep(gb, spec, &ssp, st, [qkvzs[j], conv_w, cs_in, conv_b, sl.slot], cs_out, ba_in));
                 continue;
             }
             let ck_slots = if write_ckpt || replay { st } else { 1 };
@@ -1276,12 +1269,7 @@ fn append_q4_gdn_slots_cal_mode(
             let ns = sl.ns;
             let o = gb.add_intermediate(format!("{ssp}o"), SynDataType::Float, &[dl, hv, st]);
             if chunk_state && direct_prompt {
-                // (whole chunks from an even one: they leave no rows, and hand the state on)
-                let f32t = SynDataType::Float;
-                let state = ["gs_in", "gs_out"].map(|side| gb.add_persistent_tensor(format!("{ssp}{side}"), f32t, &[dl, spec.gdn_k_dim, hv]));
-                let tile = crate::engine::direct_gdn::Tile::new(hk as u32, (hv / hk) as u32, st as u32).expect("a wide tile holds whole chunks");
-                let work = gb.add_intermediate(format!("{ssp}gw"), f32t, &[dl, tile.work_bytes() / (4 * dl)]);
-                gb.add_node("gaudium_gdn_chunks", format!("{ssp}gdn"), &[&preps[j][..], &[state[0]]].concat(), &[state[1], o, work], &[]);
+                direct_gdn::graph::wide(gb, spec, &ssp, st, &preps[j], o, false, None);
                 os.push(o);
                 continue;
             }
@@ -1294,17 +1282,7 @@ fn append_q4_gdn_slots_cal_mode(
                         gb.get_or_add_persistent_tensor(name, SynDataType::Int32, &[1])
                     }
                 };
-                let f32t = SynDataType::Float;
-                let state = gb.add_persistent_tensor(format!("{ssp}gs"), f32t, &[dl, spec.gdn_k_dim, hv, chunk_slots]);
-                let keys = gb.add_persistent_tensor(format!("{ssp}gk"), f32t, &[64, 256, hk, chunk_slots]);
-                let rows = gb.add_persistent_tensor(format!("{ssp}gd"), f32t, &[64, 192, hv, chunk_slots]);
-                gb.add_node(
-                    "gaudium_gdn_grid",
-                    format!("{ssp}gdn"),
-                    &[q, k, v, eg, beta, sl.cursor, word],
-                    &[state, keys, rows, o],
-                    &[],
-                );
+                direct_gdn::graph::step(gb, spec, &ssp, chunk_slots, [q, k, v, eg, beta], [sl.cursor, word], o);
             } else if replay {
                 let rp_first = sl.rp_first.expect("replay slot requires rp_first");
                 let s_in =

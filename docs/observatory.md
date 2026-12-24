@@ -22,8 +22,23 @@ Live collection is built into `gaudium` and **off by default**. Pass
 `--observatory` before `--serve` to enable it with a supported Direct
 profile. With collection off, the viewer can still open traces and
 replays. The agent endpoint returns `enabled: false` and no records.
-A model whose engine has no observatory (Inkling 2, embeddings) runs
-without it: after its first load `options_off` in `/props` names the reason.
+A load without an observatory (embeddings) runs without it: after its
+first load `options_off` in `/props` names the reason.
+
+When `--observatory` is on, card-side row/route copy programs and staging
+downloads run **only while `/gaudium/observatory` is actively watched**
+(polled or exported within the last ~10 seconds, or always when
+`--observatory-trace` writes to a file). When nobody is polling, decode
+steps skip those copy programs so ordinary requests pay no copy or D2H
+cost; the first poll enables collection for the very next step. On
+multi-lane servers unwatched steps skip both row copies and NIC line reads
+(`sample: "idle"`); on single-lane dense models the NIC core still reads
+activation peaks asynchronously (`sample: "ok"`, without `cells`) while
+skipping cell gathers. Command pages for the copy programs are counted
+upfront in the Direct command plan (which may trade optional short views on
+tight Qwen3 loads), and tap binding runs after the vision tower and prefix
+cache so tight loads plan smaller or fall back to activation peaks rather
+than failing mid-load.
 
 The viewer opens the bundled card captures and checks for a live stream
 on that server. The source menu lets you switch back to the replays.
@@ -33,11 +48,21 @@ the run it shows until that run ends, while the others go on beside it.
 rows and `moe-spikes` shows three long steps. All three ran on one Gaudi 2.
 
 * **Token flow** shows a sheet per decoder layer. Select one with the mouse
-  or the up and down arrows. On a routed step the matrix maps expert ID
-  `16 × row + column` to the corresponding cell. Hover for the count in the
-  selected layer across this window. The eight buttons preserve slot order.
-  On a dense step, select a row and layer in the heat map. Dim columns show
-  the uncommitted suffix. Color encodes the logarithm of the sampled peak.
+  or the up and down arrows, or click any layer in the **All layers** strip.
+  On a routed step the **Expert matrix** sizes its grid and active slots from
+  the frame (`experts`, `routes[layer].length`), hovering shows the count in the
+  selected layer across this window, and **All layers** renders all layers'
+  selected experts across the full model. Routed models that also sample layer
+  outputs show **Activation peaks** beneath the expert slots.
+  On a dense step, **Channel activations** shows a 16 × 16 grid of contiguous
+  channel groups for the selected layer (each cell is the strongest `|BF16|`
+  value in its channel range, with the top 8 strongest groups highlighted and
+  listed below) alongside **All layers** and the **Activation peaks** heat map.
+  When a capture has no cell data (older server or replay), the viewer shows
+  **Activation peaks** and a per-layer peak overview and states that cell data
+  is unavailable. When some steps skipped cell capture, the panel reports the
+  exact coverage (`cells: N of M steps`). Dim columns in Activation peaks show
+  the uncommitted suffix, and color encodes the logarithm of the sampled peak.
 * **Gaudi 2** groups the device resources logically and lights each unit and
   connecting bus from the current step's recorded evidence: submission share,
   descriptor counts, compute increments, host/outside intervals, active row
@@ -210,8 +235,10 @@ The decode axis starts at one. A window may start partway through a run.
 | `host` | Optional disjoint decode measurements outside submissions. `prepare_us` covers lease checks and Qwen4 position-dependent embedding work. `upload_us` covers input staging calls. `readout_us` covers token or candidate reads and selection, including logits and host selection when applicable. |
 | `arc`, `sample_us`, `arc_ticks` | Collector ID, asynchronous worker request through readback, and raw uncalibrated ARC ticks. No extra wall time should be added for this overlap. |
 | `sample`, `dropped` | Sample status and cumulative producer record loss in this run |
-| `routes` | Routed only, `[layers][8]` unsigned expert IDs in retained projection order. Present for `ok` decode steps only. For DFlash2 these describe the first input row of the step. |
-| `channels`, `bf16_peaks`, `sampled_rows` | Dense only, 16 channels and `[layers][rows]` unsigned BF16 magnitude bits. With `sampled_rows` the reader took only that many leading rows of the step. Present for `ok` decode steps only. |
+| `experts` | Routed only, optional total expert count per layer (defaults to 256 on older captures). |
+| `routes` | Routed only, `[layers][k]` unsigned expert IDs in `0..experts` (distinct per layer). Present for `ok` decode steps only. Single-lane Qwen4 reads row 0 via NIC ARC 49; Qwen3.6 and multi-lane Qwen4 gather each lane's own row directly from `L{l}_rid`. |
+| `channels`, `bf16_peaks`, `sampled_rows` | 16 channels and `[layers][rows]` unsigned BF16 magnitude bits. Always present on `ok` dense decode steps, and also emitted alongside `routes` on routed engines whose NIC core samples layer outputs (Qwen3.6, multi-lane Qwen4). With `sampled_rows` the reader took only that many leading rows of the step. |
+| `cells` | Dense only, optional additive object `{"count", "hidden", "row", "encoding": "bf16-u8-v1", "data"}`. Gathers one committed output row (`row < committed`, all `hidden` BF16 channels) per layer via a planned eDMA staging buffer and reduces it on the observer thread into `count` (up to 256) contiguous channel-group peak magnitudes, base64-encoded as `layers × count` bytes (`0` = zero, `1..254` = 8 steps/octave from `2^-15`, `255` = nonfinite). Omitted when unavailable or skipped under backpressure. |
 
 One completed drain precedes each sample. `prefill` has no layer sample.
 `late` means a buffer could have been reused, `busy` means the read could
@@ -326,8 +353,8 @@ workspace and its place in the memory plan, staging, scoring, frame
 delivery and the worker link's frames.
 
 A new Direct engine gets all three features by writing those two
-descriptions and six calls. Qwen3.8, Qwen3-8B, Qwen4, Muse Glimmer 1.5
-and Gemma 4 Direct are on it. No size is fixed: Qwen3.8 and Qwen3-8B are
+descriptions and six calls. Qwen3.8, Qwen3-8B, Qwen4, Muse Glimmer 1.5,
+Gemma 4 and Inkling 2 Direct are on it. No size is fixed: Qwen3.8 and Qwen3-8B are
 one engine, and its description comes from the checkpoint (layers,
 channels, attention layers, heads).
 
@@ -363,18 +390,22 @@ with the number that does not fit, never by name and never silently.
   every model has all its rows read, up to 16 of a lane and 64 of a step
   (one of each of 64 lanes): there the card copies the first cache line of
   each row to a place whose rows lie as far apart as the core expects.
-* *Lanes*: with `--parallel` above 1 Gemma 4, Muse Glimmer 1.5, Qwen3.8,
-  Qwen3-8B and Qwen4 run all three for every lane (`LaneTaps`).
+* *Lanes*: with `--parallel` above 1 Gemma 4, Inkling 2, Muse Glimmer 1.5,
+  Qwen3.8, Qwen3-8B and Qwen4 run all three for every lane (`LaneTaps`).
   There the engine also names the rows of a step the lanes take together
   (`shared`, `hidden_of_all`, `query_of_all`), and passes on what the
-  lane loop says of its lanes (`LaneEngine::tell`). The lanes never wait
+  lane loop says of its lanes (`LaneEngine::tell`). An engine whose steps
+  may have some of the lanes, as Inkling 2's do, names those steps too
+  (`sets`, `hidden_of_set`, `query_of_set`). The lanes never wait
   for the observatory: while its core reads the lines of one step, those
   of the next are not copied, and the records of that step say `busy`.
-  Of several Qwen4 lanes the records have the rows of every layer, not the
-  experts: the kernel that shows those knows the first row of a step alone.
-  Inkling 2 does not implement the interface yet: it is served with those
-  taps off and `/props` says why. This is unfinished work, not a hardware
-  limit.
+  Of several Qwen4 lanes the records carry both each lane's own routed
+  expert IDs (gathered from `L{l}_rid` in one shared eDMA transfer per
+  layer) and the layer output activation peaks (`bf16_peaks`).
+  Inkling 2 runs its 24 blocks twice, and its records have a layer for each
+  of the 48 applications, with its rows and its experts. Its drafter runs
+  inside the step's own program, so its records have no programs of a
+  drafter, and the time of the drafts is in the model's.
 
 ### What each tap costs
 

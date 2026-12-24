@@ -6,7 +6,8 @@
 //! graphs: the patch file (`gaudium-patch-1`), the form of a direction a NIC core reads (signed
 //! bytes), the numbers that turn a core's readings back into real ones, the live control state a
 //! server changes without a reload, the host's reference of the projection, and the one place
-//! that says for which families the projection is wired into the decode step ([`apply_status`]).
+//! that says for which families and backends the projection is wired into the decode step
+//! ([`apply_status_for`]).
 //! The readings and the dose rule run on a NIC core (`nic::steer`, the patcher of
 //! `firmware/nic-core`); an engine family only names its layers' output rows
 //! (`engine::insight::TapModel`).
@@ -709,21 +710,30 @@ pub struct ApplyStatus {
     pub why: &'static str,
 }
 
-/// The answer of every engine family (an exhaustive match: a new family cannot compile without
-/// one). Where the projection is not wired, a load with `--steer` reads and reports, the control
-/// table holds the dose, and no token changes; `/props` and the Web UI say so.
-pub fn apply_status(family: ModelFamily) -> ApplyStatus {
+/// The answer of every engine family and backend (`direct`: true for Direct-SCAL workers, false
+/// for stock graph engines). An exhaustive match over [`ModelFamily`] so a new family cannot
+/// compile without declaring both backends. Where the projection is not wired, a load with
+/// `--steer` reads and reports only and no token changes; `/props`, the Web UI and per-request
+/// `gaudium_steer` say so truthfully.
+// TODO(rusty-bends-overhaul): `wired` is true iff the selected `(family, direct)` backend
+// actually applies the projection kernel to residuals in its decode and prefill steps.
+pub fn apply_status_for(family: ModelFamily, direct: bool) -> ApplyStatus {
     const KERNEL: &str = "the projection kernel is not in this engine's decode step yet: steering reads and reports, the tokens are not changed (#369)";
-    match family {
-        // (a load of the family applies the projection, in every lane and under a drafter, or
-        // refuses the patch: `engine/gemma4_steer.rs`)
-        ModelFamily::Gemma4 => ApplyStatus { wired: true, why: "" },
-        ModelFamily::Gemma4Assistant => ApplyStatus { wired: false, why: KERNEL },
-        ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe => ApplyStatus { wired: true, why: "" },
-        ModelFamily::Qwen3Moe => ApplyStatus { wired: false, why: KERNEL },
-        ModelFamily::Qwen4Moe => ApplyStatus { wired: false, why: KERNEL },
-        ModelFamily::Inkling2 => ApplyStatus { wired: false, why: KERNEL },
-        ModelFamily::MuseGlimmer => ApplyStatus { wired: true, why: "" },
+    const DIRECT_ONLY: &str = "the projection kernel is wired on the Direct engine only; this stock engine only reads and reports, so tokens are not changed (#369)";
+    match (family, direct) {
+        // Gemma 4 applies the projection on both Direct and stock (`engine/gemma4_steer.rs`).
+        (ModelFamily::Gemma4, _) => ApplyStatus { wired: true, why: "" },
+        // Qwen3 / Qwen3.5 / Qwen3.6, Qwen4-MoE, Muse Glimmer, and Inkling 2 apply the projection on Direct only.
+        (ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe, true) => ApplyStatus { wired: true, why: "" },
+        (ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe, false) => ApplyStatus { wired: false, why: DIRECT_ONLY },
+        (ModelFamily::Qwen4Moe, true) => ApplyStatus { wired: true, why: "" },
+        (ModelFamily::Qwen4Moe, false) => ApplyStatus { wired: false, why: DIRECT_ONLY },
+        (ModelFamily::MuseGlimmer, true) => ApplyStatus { wired: true, why: "" },
+        (ModelFamily::MuseGlimmer, false) => ApplyStatus { wired: false, why: DIRECT_ONLY },
+        (ModelFamily::Inkling2, true) => ApplyStatus { wired: true, why: "" },
+        (ModelFamily::Inkling2, false) => ApplyStatus { wired: false, why: DIRECT_ONLY },
+        // Not wired on either backend yet.
+        (ModelFamily::Gemma4Assistant | ModelFamily::Qwen3Moe, _) => ApplyStatus { wired: false, why: KERNEL },
     }
 }
 
@@ -1019,10 +1029,33 @@ pub(crate) mod tests {
     #[test]
     fn every_family_says_whether_its_step_applies_the_projection() {
         use ModelFamily::*;
-        for f in [Qwen3, Qwen3Moe, Qwen35Dense, Qwen35Moe, Qwen4Moe, Gemma4, Gemma4Assistant, Inkling2] {
-            let s = apply_status(f);
-            // a family that does not apply it says why (shown in /props and the Web UI)
-            assert!(s.wired || !s.why.is_empty(), "{f:?}");
+        let cases = [
+            (Gemma4, true, true),
+            (Gemma4, false, true),
+            (Gemma4Assistant, true, false),
+            (Gemma4Assistant, false, false),
+            (Qwen3, true, true),
+            (Qwen3, false, false),
+            (Qwen35Dense, true, true),
+            (Qwen35Dense, false, false),
+            (Qwen35Moe, true, true),
+            (Qwen35Moe, false, false),
+            (Qwen3Moe, true, false),
+            (Qwen3Moe, false, false),
+            (Qwen4Moe, true, true),
+            (Qwen4Moe, false, false),
+            (Inkling2, true, true),
+            (Inkling2, false, false),
+            (MuseGlimmer, true, true),
+            (MuseGlimmer, false, false),
+        ];
+        for (f, direct, want_wired) in cases {
+            let s = apply_status_for(f, direct);
+            assert_eq!(s.wired, want_wired, "{f:?} direct={direct}");
+            assert!(s.wired || !s.why.is_empty(), "{f:?} direct={direct}");
+            if s.wired {
+                assert!(s.why.is_empty(), "{f:?} direct={direct}");
+            }
         }
     }
 }

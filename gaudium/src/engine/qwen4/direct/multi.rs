@@ -485,7 +485,10 @@ impl Bound<'_> {
             .inputs
             .iter()
             .chain(&n.outputs)
-            .map(|t| self.tensor(t, n.guid == "silu_fwd_bf16"))
+            .map(|t| match replay::placed(n.guid, t.name, &self.b, self.odd)? {
+                Some(t) => Ok(t),
+                None => self.tensor(t, n.guid == "silu_fwd_bf16"),
+            })
             .collect::<Result<Vec<_>>>()?;
         if self.p.prompt_only {
             // The tensors that wide tiles hold in the form their products write and read.
@@ -542,11 +545,11 @@ impl Bound<'_> {
         let tile = direct_gdn::Tile::new(heads.try_into()?, (values / heads).try_into()?, (chunks * u64::from(direct_gdn::CHUNK)).try_into()?)?;
         let spans = n.inputs.iter().chain(&n.outputs).map(|t| self.t(t.name)).collect::<Result<Vec<_>>>()?;
         let [kq, of_key, k, v, eg, beta, from, to, o, work] = spans[..] else { return Err("operands of a recurrence".into()) };
-        out.extend(tile.lower(&direct_gdn::Layer { kq, of_key, k, v, eg, beta, from, to, o }, work)?.into_iter().map(Work::from));
+        out.extend(tile.lower(&direct_gdn::Layer { kq, of_key, k, v, eg, beta, from, to, o, end: None }, work)?.into_iter().map(Work::from));
         tile.rewritten(work)
     }
     fn embedding(&self, n: &NodeIoView<'_>, out: &mut Vec<Work>) -> Result<()> {
-        let table = self.b.bank("embed_table")?;
+        let table = self.b.table("embed_table")?;
         let residual = self.t("R0")?;
         let expected_ids = if self.p.slot_spec.is_some() {
             "sp_all_ids"
@@ -561,9 +564,9 @@ impl Bound<'_> {
         }
         if self.p.rows == 1 {
             out.push(Work::kernel(
-                point::contract(n.guid).ok_or("embedding")?,
+                point::lookup(),
                 vec![
-                    Tensor::dense(table, &[2048, 248320])?,
+                    Tensor::dense(table, &[2048, point::TABLE_ROWS])?,
                     Tensor::dense(self.t("ids")?, &[1])?,
                     Tensor::dense(residual, &[8192, 1])?,
                 ],
@@ -886,13 +889,24 @@ impl Bound<'_> {
 
     /// The step for a tile that ends inside `reach`.
     fn lower_reach(&self, storage: Span, reach: Reach) -> Result<Sequence> {
-        self.lower_scan(storage, None, reach, false)
+        self.lower_scan_steered(storage, None, reach, false, None)
+    }
+
+    /// [`Self::lower_reach`] with optional activation steering at one layer.
+    fn lower_reach_steered(&self, storage: Span, reach: Reach, steer: Option<SteerBind>) -> Result<Sequence> {
+        self.lower_scan_steered(storage, None, reach, false, steer)
     }
 
     /// [`Self::lower`] with narrow products in pairs where that pays, and kernels beside the
     /// products they do not read ([`pairs`]).
+    #[allow(dead_code)]
     fn lower_paired(&self, storage: Span, reach: Reach) -> Result<Sequence> {
-        let mut s = self.lower_scan(storage, None, reach, pairs::pays(self.p))?;
+        self.lower_paired_steered(storage, reach, None)
+    }
+
+    /// [`Self::lower_paired`] with optional activation steering at one layer.
+    fn lower_paired_steered(&self, storage: Span, reach: Reach, steer: Option<SteerBind>) -> Result<Sequence> {
+        let mut s = self.lower_scan_steered(storage, None, reach, pairs::pays(self.p), steer)?;
         s.beside = pairs::overlaps(self.p);
         if s.beside {
             pairs::needed_first(&mut s.ops, &mut s.labels, &mut s.pairs);
@@ -903,10 +917,17 @@ impl Bound<'_> {
     // TODO(rusty-bends-overhaul): optional five-tap capture reads only parity-invariant
     // `L{19,23,27,31,35}_R_out` spans and writes a disjoint, cache-aligned output slab.
     fn lower_with_taps(&self, storage: Span, taps: Option<Span>) -> Result<Sequence> {
-        self.lower_scan(storage, taps, Reach::whole(self.p), false)
+        self.lower_scan_steered(storage, taps, Reach::whole(self.p), false, None)
     }
 
-    fn lower_scan(&self, storage: Span, taps: Option<Span>, reach: Reach, join: bool) -> Result<Sequence> {
+    fn lower_scan_steered(
+        &self,
+        storage: Span,
+        taps: Option<Span>,
+        reach: Reach,
+        join: bool,
+        steer: Option<SteerBind>,
+    ) -> Result<Sequence> {
         let positions = reach.index(self.p);
         let t = self.p.rows;
         let width = rows::Rows::new(t.min(8).try_into()?)?;
@@ -934,6 +955,10 @@ impl Bound<'_> {
         let mut w3 = 0;
         let mut expected_split = None;
         let mut seen_ids_cat = false;
+        let mut steered_count = 0usize;
+        if let Some(st) = steer {
+            st.check(t, &self.b, storage, self.id_lines)?;
+        }
         let mut ready = BTreeSet::new();
         let mut hoisted = BTreeSet::new();
         let nodes = self.p.graph.node_io_views();
@@ -1146,8 +1171,13 @@ impl Bound<'_> {
                 recurrences.push((start..ops.len(), again));
             } else {
                 let front = n.guid == "gaudium_qsa_score" && (positions < self.p.max_ctx || self.p.score_planes(positions).is_some());
-                let work = if front { self.front_scores(n, positions) } else { self.kernel(n) };
-                ops.push(work.map_err(|e| format!("{}: {e}", n.name))?);
+                if let Some(st) = steer.filter(|st| is_steer_combine(n, st.layer)) {
+                    self.lower_steered_combine(n, st, &mut ops).map_err(|e| format!("{}: {e}", n.name))?;
+                    steered_count += 1;
+                } else {
+                    let work = if front { self.front_scores(n, positions) } else { self.kernel(n) };
+                    ops.push(work.map_err(|e| format!("{}: {e}", n.name))?);
+                }
             }
             if !ready.insert(n.name) {
                 return Err("duplicate operation".into());
@@ -1198,6 +1228,9 @@ impl Bound<'_> {
         {
             return Err(format!("incomplete row lowering: {} rows, {reach:?}, attention left {attn:?}, dense {}, published {}, words {cursor} of {}", self.p.rows, dense.len(), published.len(), storage.bytes() / 4).into());
         }
+        if steer.is_some() && steered_count != 1 {
+            return Err(format!("expected 1 steered combine node, lowered {steered_count}").into());
+        }
         if labels.len() != ops.len() {
             return Err("node labels".into());
         }
@@ -1213,6 +1246,170 @@ impl Bound<'_> {
             recurrences,
         })
     }
+
+    fn lower_steered_combine(&self, n: &NodeIoView<'_>, st: SteerBind, ops: &mut Vec<Work>) -> Result<()> {
+        let rows = u32::try_from(self.p.rows)?;
+        let expected_out = format!("L{}_R_out", st.layer);
+        if n.outputs.len() != 2 || n.inputs.len() < 4 || n.outputs[0].name != expected_out {
+            return Err(format!("unexpected steered combine node {}", n.name).into());
+        }
+        let Work::Kernel(comb_prog, mut comb_args, _) = self.kernel(n)? else {
+            return Err(format!("steered combine {} is not a TPC kernel", n.name).into());
+        };
+        let out0 = n.inputs.len();
+        let out1 = out0 + 1;
+        let w_norm = comb_args[3];
+        let r_out = comb_args[out0];
+        let next_xn = comb_args[out1];
+        let steer_in = Tensor::dense(st.input, &[STEER_HIDDEN as u32, rows])?;
+        let steer_discard = Tensor::dense(st.discard, &[STEER_HIDDEN as u32, rows])?;
+        let steer_dir = Tensor::dense(st.dir, &[STEER_HIDDEN as u32])?;
+        let steer_dose = Tensor::dense(st.dose, &[crate::engine::direct_steer::DOSE_ELEMS as u32, 1])?;
+        // 1) Run the layer's combine into persistent unsteered `steer_in` and throwaway `steer_discard`.
+        comb_args[out0] = steer_in;
+        comb_args[out1] = steer_discard;
+        ops.push(Work::kernel(comb_prog, comb_args)?);
+        // 2) Apply `y = bf16(x - dose * (x . r) * r)` into `L{sl}_R_out` (single writer!).
+        let steer_prog = steer_program(rows, 1)?;
+        ops.push(Work::kernel(steer_prog, vec![steer_in, steer_dir, steer_dose, r_out])?);
+        // 3) Re-normalize the steered residual into `next_xn` with the exact same `hc_norm` kernel.
+        let norm_prog = if self.p.prompt_only {
+            super::wide_prompt::contract("gaudium_hc_norm", self.p.rows, self.p.max_ctx)
+        } else {
+            self.shared("gaudium_hc_norm")
+        }
+        .ok_or("no binding for gaudium_hc_norm")?;
+        ops.push(Work::kernel(norm_prog, vec![r_out, w_norm, next_xn])?);
+        Ok(())
+    }
+}
+
+/// Residual width of Qwen4's 4-stream hyper-connection state (`4 * 2048`).
+pub(super) const STEER_HIDDEN: u64 = 8192;
+/// Bytes of one BF16 residual row (`8192 * 2 = 16 KiB`).
+pub(super) const STEER_ROW_BYTES: u64 = STEER_HIDDEN * 2;
+/// Bytes of the lane-ordered F32 direction vector (`8192 * 4 = 32 KiB`).
+pub(super) const STEER_DIR_BYTES: u64 = STEER_HIDDEN * 4;
+
+/// Per-step steering buffer binding passed to [`Bound::lower_scan_steered`].
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SteerBind {
+    pub(super) layer: usize,
+    pub(super) input: Span,
+    pub(super) discard: Span,
+    pub(super) dir: Span,
+    pub(super) dose: Span,
+}
+
+impl SteerBind {
+    // TODO(rusty-bends-overhaul): steering spans are exact-sized, cache-line aligned, pairwise
+    // disjoint, and disjoint from the step's model, scratch, IDs and route storage.
+    fn check(self, rows: u64, b: &RowsBindings<'_>, storage: Span, id_lines: Span) -> Result<()> {
+        let row_bytes = STEER_ROW_BYTES.checked_mul(rows).ok_or("steering rows overflow")?;
+        if self.input.bytes() != row_bytes
+            || self.discard.bytes() != row_bytes
+            || self.dir.bytes() != STEER_DIR_BYTES
+            || self.dose.bytes() != crate::engine::direct_steer::DOSE_CELL_BYTES
+        {
+            return Err("invalid Qwen4 Direct steering buffer sizes".into());
+        }
+        let spans = [self.input, self.discard, self.dir, self.dose];
+        for (i, &s) in spans.iter().enumerate() {
+            if !s.address().is_multiple_of(CACHE_LINE)
+                || !b.disjoint(s)
+                || s.overlaps(storage)
+                || s.overlaps(id_lines)
+            {
+                return Err("unaligned or overlapping Qwen4 Direct steering buffer".into());
+            }
+            for &other in &spans[i + 1..] {
+                if s.overlaps(other) {
+                    return Err("overlapping Qwen4 Direct steering buffers".into());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Contiguous HBM layout for Qwen4 Direct single-lane activation steering.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SteerArena {
+    pub(super) layer: usize,
+    pub(super) max_rows: u64,
+    pub(super) dir: Span,
+    pub(super) dose: Span,
+    pub(super) input: Span,
+    pub(super) discard: Span,
+}
+
+impl SteerArena {
+    /// `(direction_bytes, workspace_bytes)` for a steering buffer covering up to `max_rows` rows.
+    pub(super) fn part_bytes(max_rows: u64) -> Result<(u64, u64)> {
+        let rows_bytes = STEER_ROW_BYTES.checked_mul(max_rows).ok_or("steering rows overflow")?;
+        let work = crate::engine::direct_steer::DOSE_CELL_BYTES
+            .checked_add(rows_bytes)
+            .and_then(|n| n.checked_add(rows_bytes))
+            .ok_or("steering workspace overflow")?;
+        Ok((STEER_DIR_BYTES, work))
+    }
+
+    pub(super) fn total_bytes(max_rows: u64) -> Result<u64> {
+        let (dir, work) = Self::part_bytes(max_rows)?;
+        dir.checked_add(work).ok_or_else(|| "steering total overflow".into())
+    }
+
+    // TODO(rusty-bends-overhaul): `dir`, `dose`, `input`, and `discard` partition `span` without
+    // overlap, all cache-line aligned, and exact-sized for `max_rows`.
+    pub(super) fn cut(layer: usize, span: Span, max_rows: u64) -> Result<Self> {
+        let total = Self::total_bytes(max_rows)?;
+        if max_rows == 0 || span.bytes() != total || !span.address().is_multiple_of(CACHE_LINE) {
+            return Err("invalid Qwen4 Direct steering arena".into());
+        }
+        let rows_bytes = STEER_ROW_BYTES * max_rows;
+        let dose_bytes = crate::engine::direct_steer::DOSE_CELL_BYTES;
+        let dir = span.subspan(0, STEER_DIR_BYTES)?;
+        let dose = span.subspan(STEER_DIR_BYTES, dose_bytes)?;
+        let input = span.subspan(STEER_DIR_BYTES + dose_bytes, rows_bytes)?;
+        let discard = span.subspan(STEER_DIR_BYTES + dose_bytes + rows_bytes, rows_bytes)?;
+        Ok(Self { layer, max_rows, dir, dose, input, discard })
+    }
+
+    pub(super) fn bind_slice(self, start_row: u64, rows: u64) -> Result<SteerBind> {
+        if rows == 0 || start_row.checked_add(rows).is_none_or(|end| end > self.max_rows) {
+            return Err(format!("steering slice {start_row}..+{rows} exceeds {}", self.max_rows).into());
+        }
+        let off = start_row * STEER_ROW_BYTES;
+        let len = rows * STEER_ROW_BYTES;
+        Ok(SteerBind {
+            layer: self.layer,
+            input: self.input.subspan(off, len)?,
+            discard: self.discard.subspan(off, len)?,
+            dir: self.dir,
+            dose: self.dose,
+        })
+    }
+
+    pub(super) fn row_span(self, row: u64) -> Result<Span> {
+        if row >= self.max_rows {
+            return Err(format!("steering row {row} exceeds {}", self.max_rows).into());
+        }
+        Ok(self.input.subspan(row * STEER_ROW_BYTES, STEER_ROW_BYTES)?)
+    }
+}
+
+fn is_steer_combine(n: &NodeIoView<'_>, layer: usize) -> bool {
+    matches!(n.guid, "gaudium_hc_comb_norm" | "gaudium_hc_comb_norm_fp8")
+        && split_layer(n.name) == Some((layer, "mhc_hc_comb_norm"))
+}
+
+fn steer_program(rows_per_slot: u32, slots: u32) -> Result<Program> {
+    Ok(Program {
+        file: crate::engine::direct_steer::STEER_KERNEL.file,
+        spec: crate::engine::direct_steer::steer_kernel_spec(),
+        scalars: &[],
+        space: crate::engine::direct_steer::steer_space(rows_per_slot, slots)?,
+    })
 }
 
 // TODO(rusty-bends-overhaul): matrix groups are independent within a level.
@@ -1558,7 +1755,7 @@ impl Section<'_> {
         for g in self.ops.chunk_by(|a, b| match (a, b) {
             (Work::Matrix(Operation::Fp32(_)), Work::Matrix(Operation::Fp32(_))) => true,
             (Work::Kernel(a, ..), Work::Kernel(b, ..)) => {
-                a.file == "direct_embed_gaudi2.o" && a.file == b.file
+                a.file == "direct_embedp_gaudi2.o" && a.file == b.file
             }
             _ => false,
         }) {
@@ -1598,6 +1795,7 @@ fn panel(label: &str) -> Option<&str> {
 // TODO(rusty-bends-overhaul): the model, the slab, the ID lines, the
 // route words and the optional drafter tap rows are disjoint, aligned spans
 // of one checked HBM range.
+#[cfg(test)]
 fn storage_with_taps(p: &RowsPlan, with_taps: bool) -> Result<([Span; 4], Option<Span>)> {
     step_spans(p, route_bytes(p)?, with_taps)
 }
@@ -1624,7 +1822,11 @@ fn storage(p: &RowsPlan) -> Result<[Span; 4]> {
 }
 
 fn proof(p: &RowsPlan, dir: &Path, prefill_commit: bool) -> Result<Library> {
-    proof_with_taps(p, dir, prefill_commit, false)
+    proof_with_taps_and_steer(p, dir, prefill_commit, false, None)
+}
+
+fn proof_steered(p: &RowsPlan, dir: &Path, prefill_commit: bool, steer_layer: Option<usize>) -> Result<Library> {
+    proof_with_taps_and_steer(p, dir, prefill_commit, false, steer_layer)
 }
 
 fn proof_with_taps(
@@ -1633,7 +1835,33 @@ fn proof_with_taps(
     prefill_commit: bool,
     with_taps: bool,
 ) -> Result<Library> {
-    let ([model, scratch, id_lines, storage], taps) = storage_with_taps(p, with_taps)?;
+    proof_with_taps_and_steer(p, dir, prefill_commit, with_taps, None)
+}
+
+fn proof_with_taps_and_steer(
+    p: &RowsPlan,
+    dir: &Path,
+    prefill_commit: bool,
+    with_taps: bool,
+    steer_layer: Option<usize>,
+) -> Result<Library> {
+    let mut a = Arena::hbm(0x1001_6000_0000_0000, 160 << 30)?;
+    let model = a.persistent(p.layout.bytes(), CACHE_LINE)?;
+    let scratch = a.persistent(p.scratch_bytes, CACHE_LINE)?;
+    let id_lines = a.persistent(line_bytes(p.rows), CACHE_LINE)?;
+    let storage = a.persistent(route_bytes(p)?, CACHE_LINE)?;
+    let taps = if with_taps {
+        Some(a.persistent(two_slot::tap_bytes(p.rows), CACHE_LINE)?)
+    } else {
+        None
+    };
+    let steer = match steer_layer {
+        Some(layer) => {
+            let span = a.persistent(SteerArena::total_bytes(p.rows)?, CACHE_LINE)?;
+            Some(SteerArena::cut(layer, span, p.rows)?.bind_slice(0, p.rows)?)
+        }
+        None => None,
+    };
     let build = |odd| {
         Bound {
             p,
@@ -1642,7 +1870,7 @@ fn proof_with_taps(
             id_lines,
             prefill_commit,
         }
-        .lower_with_taps(storage, taps)
+        .lower_scan_steered(storage, taps, Reach::whole(p), false, steer)
     };
     let first = build(false)?;
     let second = build(true)?;
@@ -2337,8 +2565,8 @@ mod tests {
                     }
                     if matches!(
                         k.file,
-                        "attn_prep_g2q8_gaudi2.o"
-                            | "qsa_prep_gaudi2.o"
+                        "attn_prepo_g2q8_gaudi2.o"
+                            | "qsa_prepo_gaudi2.o"
                             | "qsa_score_gaudi2.o"
                             | replay::SCORE_PLANES
                             | "qsa_selectb_gaudi2.o"
@@ -2514,7 +2742,7 @@ mod tests {
                                 let size = |i: usize| args[i].size[..3].to_vec();
                                 let r = t as u32;
                                 match k.file {
-                                    "attn_prep_g2q8_gaudi2.o" => {
+                                    "attn_prepo_g2q8_gaudi2.o" => {
                                         // One compact query block against every cache chunk.
                                         assert_eq!(scalars, &[r, 0, 1, 4096]);
                                         assert_eq!(size(8), [256, 8 * r, 2]);
@@ -2553,8 +2781,8 @@ mod tests {
                         }
                     }
                     for file in [
-                        "attn_prep_g2q8_gaudi2.o",
-                        "qsa_prep_gaudi2.o",
+                        "attn_prepo_g2q8_gaudi2.o",
+                        "qsa_prepo_gaudi2.o",
                         "qsa_score_gaudi2.o",
                         "qsa_selectb_gaudi2.o",
                         "qsa_gather_gaudi2.o",
@@ -2839,7 +3067,7 @@ mod tests {
         let mut nodes = vec![];
         for (work, after) in section.ops[..t as usize].iter().zip(section.controls()) {
             let Work::Kernel(p, args, scalars) = work else { panic!("expected embedding") };
-            assert_eq!(p.file, "direct_embed_gaudi2.o");
+            assert_eq!(p.file, "direct_embedp_gaudi2.o");
             let op = Operation::Tpc(kernels[p.file].launch(
                 &buffers, code, args, scalars, p.space, Cache::Prefetch,
             )?);
@@ -3299,7 +3527,7 @@ mod tests {
                             assert!((k.spec.validate)(args, scalars, &bad_grid).is_err());
                         }
                         match k.file {
-                            "direct_embed_gaudi2.o" => embeds += 1,
+                            "direct_embedp_gaudi2.o" => embeds += 1,
                             "gdn_out_gaudi2.o" => recurrences += 1,
                             "gdn_postdp_k16r2s_gaudi2.o" => {
                                 assert_eq!(scalars.as_slice(), &[256, 1 << 10]);
@@ -3538,7 +3766,7 @@ mod tests {
                 let Work::Kernel(p, args, scalars) = work else {
                     panic!("expected embedding");
                 };
-                assert_eq!(p.file, "direct_embed_gaudi2.o");
+                assert_eq!(p.file, "direct_embedp_gaudi2.o");
                 let op = Operation::Tpc(
                     kernels[p.file]
                         .launch(&buffers, code, args, scalars, p.space, Cache::Prefetch)
@@ -3744,7 +3972,7 @@ mod tests {
                                 k.file
                             );
                             match k.file {
-                                "direct_embed_gaudi2.o" => embeds += 1,
+                                "direct_embedp_gaudi2.o" => embeds += 1,
                                 "ple_gate_gaudi2.o" => {
                                     ple_gates += 1;
                                     assert_eq!(k.space.grid, [4, 16, 1, 1, 1]);
@@ -4087,6 +4315,136 @@ mod tests {
         assert_eq!(count_file(&b_seq, group::COMB_PAD), 0);
         assert_eq!(count_file(&b_seq, group::GROUP_FROM), LAYERS);
         assert_eq!(count_file(&b_seq, combine::NAME), LAYERS);
+    }
+
+    #[test]
+    fn steer_arena_bounds_and_disjoint_slices() {
+        let total = SteerArena::total_bytes(64).unwrap();
+        let (dir_b, work_b) = SteerArena::part_bytes(64).unwrap();
+        assert_eq!(dir_b, 8192 * 4);
+        assert_eq!(work_b, crate::engine::direct_steer::DOSE_CELL_BYTES + 2 * 64 * 8192 * 2);
+        assert_eq!(dir_b + work_b, total);
+
+        let span = Arena::hbm(0x1001_6000_0000_0000, total).unwrap().backing();
+        let arena = SteerArena::cut(19, span, 64).unwrap();
+        assert!(!arena.dir.overlaps(arena.dose));
+        assert!(!arena.dir.overlaps(arena.input));
+        assert!(!arena.dose.overlaps(arena.input));
+        assert!(!arena.input.overlaps(arena.discard));
+
+        let s0 = arena.bind_slice(0, 32).unwrap();
+        let s1 = arena.bind_slice(32, 32).unwrap();
+        assert!(!s0.input.overlaps(s1.input));
+        assert!(!s0.discard.overlaps(s1.discard));
+        assert!(arena.bind_slice(32, 33).is_err());
+        assert!(arena.bind_slice(0, 0).is_err());
+        assert!(arena.row_span(63).is_ok());
+        assert!(arena.row_span(64).is_err());
+        assert!(SteerArena::cut(19, span, 63).is_err());
+    }
+
+    #[test]
+    fn qwen4_steering_lowers_cleanly_across_widths_and_blocks_and_off_is_identical() {
+        let spec = crate::engine::qwen4::tests::spec_35b();
+        let arena = Arena::hbm(0x1001_6000_0000_0000, 128 << 30).unwrap().backing();
+        let steer_file = crate::engine::direct_steer::STEER_KERNEL.file;
+
+        for t in [1u64, 4, 8, 64] {
+            let p = RowsPlan::build(&spec, t).unwrap();
+            let model = arena.subspan(0, p.layout.bytes()).unwrap();
+            let scratch = arena.subspan(80 << 30, p.scratch_bytes).unwrap();
+            let ids = arena.subspan(98 << 30, line_bytes(t)).unwrap();
+            let store = arena.subspan(99 << 30, route_bytes(&p).unwrap()).unwrap();
+            let steer_span = arena.subspan(100 << 30, SteerArena::total_bytes(t).unwrap()).unwrap();
+
+            let bound = |odd| Bound { p: &p, b: p.bind(model, scratch).unwrap(), odd, id_lines: ids, prefill_commit: t == 64 };
+            let off_a = bound(false).lower_paired(store, Reach::whole(&p)).unwrap();
+            let off_b = bound(false).lower_paired_steered(store, Reach::whole(&p), None).unwrap();
+            assert_eq!(off_a.labels, off_b.labels);
+            assert_eq!(off_a.published, off_b.published);
+            assert_eq!(off_a.stock, off_b.stock);
+            assert_eq!(off_a.ops.iter().filter(|w| matches!(w, Work::Kernel(k, ..) if k.file == steer_file)).count(), 0);
+
+            for layer in [0usize, 19, 39] {
+                let sb = SteerArena::cut(layer, steer_span, t).unwrap().bind_slice(0, t).unwrap();
+                let even = bound(false).lower_paired_steered(store, Reach::whole(&p), Some(sb)).unwrap();
+                let odd = bound(true).lower_paired_steered(store, Reach::whole(&p), Some(sb)).unwrap();
+                assert_eq!(even.ops.len(), off_a.ops.len() + 2, "t={t} layer={layer}");
+                assert_eq!(even.published, off_a.published);
+                assert_eq!(even.stock, off_a.stock);
+                assert_eq!(even.published, odd.published);
+                assert_eq!(even.stock, odd.stock);
+                assert_eq!(edges(&even.ops), edges(&odd.ops));
+                assert_eq!(
+                    even.ops.iter().filter(|w| matches!(w, Work::Kernel(k, ..) if k.file == steer_file)).count(),
+                    1,
+                    "t={t} layer={layer}"
+                );
+                let l0 = format!("L{layer}_mhc_hc_comb_norm_0");
+                let l1 = format!("L{layer}_mhc_hc_comb_norm_1");
+                let l2 = format!("L{layer}_mhc_hc_comb_norm_2");
+                let pos = even.labels.iter().position(|l| l == &l0).expect("steered combine_0");
+                assert_eq!(even.labels[pos + 1], l1);
+                assert_eq!(even.labels[pos + 2], l2);
+                let Work::Kernel(k1, args1, _) = &even.ops[pos + 1] else { panic!("expected steer kernel") };
+                assert_eq!(k1.file, steer_file);
+                assert_eq!(args1[0].buffer, sb.input);
+                assert_eq!(args1[1].buffer, sb.dir);
+                assert_eq!(args1[2].buffer, sb.dose);
+                assert_eq!(args1[3].buffer, p.bind(model, scratch).unwrap().tensor(&format!("L{layer}_R_out"), false).unwrap());
+                let Work::Kernel(k2, _, _) = &even.ops[pos + 2] else { panic!("expected hc_norm kernel") };
+                assert_eq!(k2.file, "hc_norm_gaudi2.o");
+                assert!(window::standalone(steer_file));
+            }
+        }
+
+        // Wide prompt tile (T=128) + multi-part prompt block (2 x 128 = 256) with steering.
+        let wide = RowsPlan::build_wide_prompt_ctx(&spec, 128, 4096).unwrap();
+        let blk = block::Plan::new(&wide, 2).unwrap();
+        let w_model = arena.subspan(0, wide.layout.bytes()).unwrap();
+        let w_scratch = arena.subspan(80 << 30, blk.bytes).unwrap();
+        let w_words = arena.subspan(98 << 30, route_bytes(&wide).unwrap()).unwrap();
+        let w_routes = arena.subspan(99 << 30, ROUTE_ARENA).unwrap();
+        let w_steer_span = arena.subspan(100 << 30, SteerArena::total_bytes(256).unwrap()).unwrap();
+        let w_steer = SteerArena::cut(19, w_steer_span, 256).unwrap();
+        let (steps, _) = blk.lower_steered(w_model, w_scratch, w_words, w_routes, Some(w_steer)).unwrap();
+        let steer_ops: Vec<_> = steps
+            .iter()
+            .filter_map(|s| match s {
+                block::Step::Program { ops, .. } => Some(ops.iter()),
+                block::Step::Core { .. } => None,
+            })
+            .flatten()
+            .filter_map(|w| match w {
+                Work::Kernel(k, args, _) if k.file == steer_file => Some(args[0].buffer),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(steer_ops.len(), 2, "2-part block must emit 2 steer ops");
+        assert!(!steer_ops[0].overlaps(steer_ops[1]), "block parts must use disjoint steer_in slices");
+    }
+
+    #[test]
+    fn resolve_patch_uses_8192_hidden_for_qwen4_moe() {
+        let spec = crate::engine::qwen4::tests::spec_35b();
+        let dir = std::env::temp_dir().join(format!("gaudium-q4-steer-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, hid: usize, layer: u64| {
+            let p = dir.join(name);
+            std::fs::write(&p, crate::steer::tests::file(hid, &[layer], "")).unwrap();
+            crate::steer::Source { path: p, model: None }
+        };
+        let ok = write("ok.json", 8192, 19);
+        let plan = crate::engine::direct_steer::resolve_patch(Some(&ok), &spec).unwrap().unwrap();
+        assert_eq!((plan.hidden, plan.padded_hidden, plan.layer), (8192, 8192, 19));
+
+        let wrong_hid = write("bad_hid.json", 2048, 19);
+        assert!(crate::engine::direct_steer::resolve_patch(Some(&wrong_hid), &spec).is_err());
+
+        let wrong_layer = write("bad_layer.json", 8192, 40);
+        assert!(crate::engine::direct_steer::resolve_patch(Some(&wrong_layer), &spec).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

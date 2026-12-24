@@ -1,25 +1,31 @@
 //! Per-request image rows, shared by plain decode and speculative prefill.
 //! No token IDs or rows of the permanent embedding table are rewritten.
 use super::Result;
+use crate::engine::qwen4::direct::device::Lease;
 use crate::{
     logit_row::as_bytes,
     model_spec::ModelSpec,
     engine::{
-        direct_vit::qwen_vl::{Encoder, Fault},
+        direct_image::ImageLimits,
+        direct_lanes::Refused,
+        direct_vit::{qwen_vl::{Encoder, QwenVision}, room::{Loan, Room}},
+        lane_media::{Fault, LaneImages, LaneInputs},
         qwen3::prefix_cache::{image_ids, ImageId},
+        EngineConfig,
     },
     vision::{
         kept::KeptImages,
         mrope::{layout_prompt, mrope_section_of, PromptLayout},
         preprocess::PreparedImage,
-        VisionSpec,
+        VisionReport, VisionSpec,
     },
 };
 use g2cf_exec::runtime::dag::DagSession;
 use std::{borrow::Cow, ops::Range, sync::Arc};
 
-pub(super) struct Images {
-    pub layout: PromptLayout,
+#[derive(Clone)]
+pub(in crate::engine) struct Images {
+    pub layout: Arc<PromptLayout>,
     /// The encoder's rows of each image, once it has run. A row is its token's embedding, then what is
     /// added behind each of the first layers (`VisionSpec::deepstack`).
     rows: Vec<Option<Arc<Vec<u16>>>>,
@@ -32,7 +38,7 @@ pub(super) struct Images {
     pub reused: usize,
 }
 /// Rows of a tile that rows of an image take the place of.
-pub(super) struct Replacement {
+pub(in crate::engine) struct Replacement {
     /// The first of them in the tile.
     pub at: usize,
     image: usize,
@@ -40,10 +46,11 @@ pub(super) struct Replacement {
 }
 
 impl Images {
-    pub(super) fn encode(
+    pub(in crate::engine) fn encode(
         encoder: &mut Encoder,
         kept: &mut KeptImages,
         session: &mut DagSession,
+        loan: Option<&Loan<'_>>,
         model: &VisionSpec,
         ids: &[u32],
         images: Vec<PreparedImage>,
@@ -51,7 +58,7 @@ impl Images {
         stopped: &(dyn Fn() -> bool + Sync),
     ) -> std::result::Result<Self, Fault> {
         let mut all = Self::waiting(model, ids, &images, limits).map_err(|e| e.to_string())?;
-        let (encoded, reused) = kept.rows(images, |missing| encoder.encode(session, None, missing, stopped))?;
+        let (encoded, reused) = kept.rows(images, |missing| encoder.encode(session, loan, missing, stopped))?;
         all.reused = reused;
         for (i, (_, rows)) in encoded.iter().enumerate() {
             all.fill(i, rows).map_err(|e| Fault::Request(e.to_string()))?;
@@ -60,7 +67,7 @@ impl Images {
     }
 
     /// The images of a prompt in their places, none encoded yet ([`Images::plan`]).
-    pub(super) fn waiting<'a>(model: &VisionSpec, ids: &[u32], images: impl IntoIterator<Item = &'a PreparedImage>, limits: [u64; 2]) -> Result<Self> {
+    pub(in crate::engine) fn waiting<'a>(model: &VisionSpec, ids: &[u32], images: impl IntoIterator<Item = &'a PreparedImage>, limits: [u64; 2]) -> Result<Self> {
         let images: Vec<_> = images.into_iter().collect();
         let grids = images.iter().map(|img| (img.grid_h, img.grid_w)).collect::<Vec<_>>();
         let layout = Self::plan(model, ids, &grids, limits)?;
@@ -71,13 +78,13 @@ impl Images {
     }
 
     /// Images at `layout` whose rows have `parts` parts of `width` values.
-    fn placed(layout: PromptLayout, [parts, width]: [usize; 2]) -> Self {
-        Self { rows: vec![None; layout.spans.len()], layout, parts, width, ids: Vec::new(), reused: 0 }
+    pub(in crate::engine) fn placed(layout: PromptLayout, [parts, width]: [usize; 2]) -> Self {
+        Self { rows: vec![None; layout.spans.len()], layout: Arc::new(layout), parts, width, ids: Vec::new(), reused: 0 }
     }
 
     /// Takes the encoder's rows of image `i`, if it has none yet.
     // TODO(rusty-bends-overhaul): an image that has rows has all of its span's, and each is finite.
-    pub(super) fn fill(&mut self, i: usize, rows: &Arc<Vec<u16>>) -> Result<()> {
+    pub(in crate::engine) fn fill(&mut self, i: usize, rows: &Arc<Vec<u16>>) -> Result<()> {
         let to = self.rows.get_mut(i).ok_or("rows of an image the prompt does not have")?;
         if to.is_none() {
             let whole = self.layout.spans[i].len * self.parts * self.width;
@@ -90,18 +97,18 @@ impl Images {
     }
 
     /// Bytes of one part of a row.
-    pub(super) fn row_bytes(&self) -> usize {
+    pub(in crate::engine) fn row_bytes(&self) -> usize {
         2 * self.width
     }
 
     /// The layers behind which something is added ([`Self::part`] 1 and up).
-    pub(super) fn deep(&self) -> usize {
+    pub(in crate::engine) fn deep(&self) -> usize {
         self.parts - 1
     }
 
     /// Part `part` of the rows that `r` puts in a tile.
     // TODO(rusty-bends-overhaul): part `p` of token `t` is values `p * width..` of the encoder's row `t`.
-    pub(super) fn part(&self, r: &Replacement, part: usize) -> Result<Cow<'_, [u8]>> {
+    pub(in crate::engine) fn part(&self, r: &Replacement, part: usize) -> Result<Cow<'_, [u8]>> {
         if part >= self.parts {
             return Err("missing DeepStack rows".into());
         }
@@ -117,8 +124,9 @@ impl Images {
     // TODO(rusty-bends-overhaul): the prompt's complete ordered pad runs
     // and patch grids account for the exact rows of the projected images, inside the context of
     // `limit` positions. The tower projects to the language model's rows of `row` bytes, and every
-    // id is inside its `vocab`.
-    pub(super) fn plan(
+    // id is inside its `vocab`. How large an image may be is the load's to say: its link and its
+    // encoder have held each against the patches it is planned for (`ImageLimits`).
+    pub(in crate::engine) fn plan(
         model: &VisionSpec,
         ids: &[u32],
         grids: &[(usize, usize)],
@@ -131,7 +139,7 @@ impl Images {
             || grids.len() > ids.len()
             || grids
                 .iter()
-                .any(|&(a, b)| !matches!(a.checked_mul(b), Some(1..=16384)))
+                .any(|&(a, b)| !matches!(a.checked_mul(b), Some(1..)))
             || ids.iter().any(|&v| u64::from(v) >= vocab)
         {
             return Err("unsupported image geometry".into());
@@ -144,13 +152,13 @@ impl Images {
         Ok(layout)
     }
     /// Whether `rows` of the prompt hold a row of an image.
-    pub(super) fn within(&self, rows: Range<usize>) -> bool {
+    pub(in crate::engine) fn within(&self, rows: Range<usize>) -> bool {
         self.layout.spans.iter().any(|s| s.start < rows.end && rows.start < s.end())
     }
     // TODO(rusty-bends-overhaul): only the intersection with this launch is
     // replaced, and no source or destination range can reach an adjacent row.
-    pub(super) fn overlap(&self, pos: u32, t: u32, limit: u64) -> Result<Vec<Replacement>> {
-        if !matches!(t, 1 | 8 | 16 | 64 | 128 | 256 | 512)
+    pub(in crate::engine) fn overlap(&self, pos: u32, t: u32, limit: u64) -> Result<Vec<Replacement>> {
+        if t == 0
             || u64::from(pos) + u64::from(t) > limit
             || !super::whole_pages(limit)
         {
@@ -168,6 +176,72 @@ impl Images {
         Ok(result)
     }
 }
+/// The images of the lanes of a load. Its encoder on the card is its engine's.
+pub(in crate::engine) struct Pictures {
+    pub(in crate::engine) images: LaneImages,
+    /// The places of each lane's images in its prompt, with the rows encoded so far (`None`: its request
+    /// has no images).
+    pub(in crate::engine) placed: Vec<Option<Images>>,
+}
+
+impl Pictures {
+    /// `name`: the engine's, for what a request is told.
+    pub(in crate::engine) fn new(name: &'static str, cfg: &EngineConfig, spec: &VisionSpec, inputs: LaneInputs<PreparedImage>) -> Self {
+        let images = LaneImages { spec: spec.clone(), limits: ImageLimits::new(name, cfg, Some(spec)), inputs };
+        Self { images, placed: (0..cfg.lanes).map(|_| None).collect() }
+    }
+
+    /// The request of lane `lane` with this `prompt` begins, inside `limits` ([`Images::plan`]), with
+    /// the images the lane was brought.
+    // TODO(rusty-bends-overhaul): a request without images leaves none of an earlier one in place.
+    pub(in crate::engine) fn begin(&mut self, lane: usize, prompt: &[u32], limits: [u64; 2]) -> Result<()> {
+        self.placed[lane] = None;
+        let (spec, mut placed) = (&self.images.spec, None);
+        self.images.inputs.begin(lane, |images| -> Result<_> {
+            if images.is_empty() {
+                return Ok(vec![]);
+            }
+            let all = Images::waiting(spec, prompt, images.iter().map(|im| &**im), limits)?;
+            let runs = all.layout.spans.iter().map(|s| (s.start, s.len)).collect();
+            placed = Some(all);
+            Ok(runs)
+        })?;
+        self.placed[lane] = placed;
+        self.fill(lane)
+    }
+
+    /// See [`LaneInputs::prepare`].
+    pub(in crate::engine) fn prepare(&mut self, lane: usize, at: Range<usize>, card: impl FnMut(&[Arc<PreparedImage>]) -> std::result::Result<Vec<Vec<u16>>, Fault>) -> Result<bool> {
+        let ends = self.images.inputs.prepare(lane, at, card).map_err(Fault::of_lane)?;
+        self.fill(lane)?;
+        Ok(ends)
+    }
+
+    /// [`Self::prepare`] with the encoder on the card, if the load has it there. `room`: the workspace of
+    /// the lanes' steps, where it works in that one. It is asked for only when there is an image to encode.
+    pub(in crate::engine) fn encode(&mut self, lane: usize, at: Range<usize>, session: &mut DagSession, lease: &Lease, card: Option<&QwenVision>, mut room: Option<&mut Room>) -> Result<bool> {
+        self.prepare(lane, at, |images| {
+            lease.before_program().map_err(|e| Fault::Device(e.to_string()))?;
+            let loan = room.as_deref_mut().map(Room::between).transpose().map_err(|e| Fault::Device(e.to_string()))?;
+            card.ok_or_else(|| Fault::Device("no encoder on the card".into()))?.first(session, loan.as_ref(), images)
+        })
+    }
+
+    /// Puts what is encoded of lane `lane`'s images in its places.
+    fn fill(&mut self, lane: usize) -> Result<()> {
+        let Some(all) = &mut self.placed[lane] else { return Ok(()) };
+        for (i, (_, _, rows)) in self.images.inputs.lane(lane).placed().enumerate() {
+            rows.map_or(Ok(()), |rows| all.fill(i, rows)).map_err(|e| Refused(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::engine) fn report(&self, lane: usize) -> Option<VisionReport> {
+        let rope_delta = self.placed.get(lane)?.as_ref().map_or(0, |v| v.layout.delta);
+        self.images.inputs.lane(lane).report().map(|r| VisionReport { rope_delta, ..r })
+    }
+}
+
 // Rebuild the full pair when entering or leaving an image request, or when a
 // request takes the other form of positions than the tables hold. This also
 // restores the text suffix after a shorter request or cancellation.
@@ -176,7 +250,7 @@ impl Images {
 /// card past the trained context, with the attention factor applied to cos and sin); `images`
 /// places their M-RoPE positions with the tower's `sections`. A text request's rows are every
 /// slot at its own number, as the load's are.
-pub(super) fn positions(
+pub(in crate::engine) fn positions(
     s: &ModelSpec,
     rope: &crate::engine::rope::Rope,
     sections: Option<[u64; 3]>,
@@ -338,7 +412,7 @@ mod tests {
     #[test]
     fn image_rows_are_replaced_at_every_step_boundary() {
         let v = encoded(small());
-        for t in [1, 8, 16] {
+        for t in [1, 4, 8, 13, 16] {
             for pos in 0..32 {
                 let mut tags = [None; 16];
                 for r in v.overlap(pos, t, 4096).unwrap() {
@@ -360,7 +434,7 @@ mod tests {
             }
         }
         assert!(v.overlap(4090, 8, 4096).is_err());
-        assert!(v.overlap(0, 4, 4096).is_err());
+        assert!(v.overlap(0, 0, 4096).is_err());
     }
     #[test]
     fn every_prompt_tile_width_places_each_image_row_once() {
@@ -426,6 +500,29 @@ mod tests {
             assert_eq!(put.len(), 1);
             assert_eq!((put[0].at, put[0].rows.clone(), im.part(&put[0], 0).unwrap().len()), (0, 2..6, 4 * 2 * width));
         }
+    }
+    /// An encoder on the processor takes images past the towers of a card (2,304 x 2,304 pixels have
+    /// 20,736 patches): the bounds are the load's own patches and its context.
+    #[test]
+    fn an_image_is_as_large_as_its_load_allows() {
+        use crate::engine::direct_image::tests as pictures;
+        let v = crate::vision::test_util::qwen38_vision_spec();
+        let of = |tokens: u64, ctx: u64| {
+            let mut cfg = pictures::cfg(&v, tokens, 16_384);
+            cfg.max_ctx = ctx;
+            ImageLimits::new("Test", &cfg, Some(&v))
+        };
+        let image = pictures::image(&v, (72, 72), 0);
+        assert_eq!((image.width, image.height, image.n_patches()), (2_304, 2_304, 20_736));
+        let images = [image];
+        of(16_384, 32_768).validate(Some(&v), &images).unwrap();
+        assert!(of(4_096, 32_768).validate(Some(&v), &images).unwrap_err().contains("20736 patches exceeds the 16384"));
+        assert!(of(16_384, 4_096).validate(Some(&v), &images).is_err());
+        let ids: Vec<u32> = [vec![1], vec![v.image_token_id as u32; 72 * 72], vec![2]].concat();
+        let vocab = v.image_token_id as u64 + 1;
+        let placed = Images::waiting(&v, &ids, &images, [vocab, 32_768]).unwrap();
+        assert_eq!(placed.layout.spans.iter().map(|s| (s.start, s.len)).collect::<Vec<_>>(), [(1, 5_184)]);
+        assert!(Images::waiting(&v, &ids, &images, [vocab, 4_096]).is_err());
     }
     #[test]
     fn reject_short_and_nonfinite_inputs() {

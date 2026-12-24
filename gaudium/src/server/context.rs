@@ -60,18 +60,25 @@ fn model_cap(positions: u64) -> u64 {
     (positions / KV_CHUNK).max(1) * KV_CHUNK
 }
 
-fn card_hbm() -> Option<u64> {
+pub(super) fn card_hbm() -> Option<u64> {
     crate::media::probe::probe_hw_media().map(|p| p.dram_size_bytes).filter(|&n| n > 0)
 }
 
-/// Runs the checks of a server start for model `id` as `cfg` has it.
-pub(super) fn check(cfg: &ServerConfig, id: &str) -> Result<(), String> {
-    check_on(cfg, id, card_hbm()).map(|_| ())
+/// Runs the checks of a server start for model `id` as `cfg` has it. Gives why the model would be served
+/// without the images it has by default, if so.
+pub(super) fn check(cfg: &ServerConfig, id: &str) -> Result<Option<String>, String> {
+    check_on(cfg, id, card_hbm()).map(|c| c.images_left_out)
 }
 
-/// `true` when the device memory of the load was planned in full. A graph engine plans it only
-/// while it loads, so there a passed check does not promise that the size fits.
-fn check_on(cfg: &ServerConfig, id: &str, hbm: Option<u64>) -> Result<bool, String> {
+/// What a passed check knows of the load.
+struct Checked {
+    /// The device memory of the load was planned in full. A graph engine plans it only while it loads,
+    /// so there a passed check does not promise that the size fits.
+    planned: bool,
+    images_left_out: Option<String>,
+}
+
+fn check_on(cfg: &ServerConfig, id: &str, hbm: Option<u64>) -> Result<Checked, String> {
     let mut cfg = cfg.clone();
     let dir = cfg.models.iter().find(|m| m.id == id).ok_or("Unknown model")?.dir.clone();
     crate::nic::options::set_several_models(serves_several_models(&cfg));
@@ -79,13 +86,14 @@ fn check_on(cfg: &ServerConfig, id: &str, hbm: Option<u64>) -> Result<bool, Stri
     let ctx = served_max_ctx(&cfg, id, &dir);
     vision_serve_of(&cfg, id, &dir, ctx)?;
     if direct || cfg.mock_engine.is_some() {
-        return Ok(direct);
+        let images_left_out = cfg.per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.images_left_out.clone());
+        return Ok(Checked { planned: direct, images_left_out });
     }
     let (engine, _) = engine_config_of(&cfg, id, &dir, ctx);
     match crate::engine::launch_check(&engine, hbm) {
         Ok(Some(crate::engine::LaunchCheck::Refused(why))) => Err(why),
         // a plan that cannot be made here is reported by the load, as at a start
-        _ => Ok(false),
+        _ => Ok(Checked { planned: false, images_left_out: None }),
     }
 }
 
@@ -152,19 +160,23 @@ pub(super) fn describe(state: &AppState, base: &ServerConfig, id: &str) -> Resul
     let cap = cap_of(base, &m.id, offered(base, &m.id, &m.dir));
     let planned = AtomicBool::new(true);
     // (what each size it tries would leave out is no news: no load has that size)
-    let l = limits(cap, |n| crate::engine::quietly(|| {
+    let tried = |n| crate::engine::quietly(|| {
         let (cfg, _) = with(base, &m.id, n)?;
-        let full = check_on(&cfg, &m.id, hbm)?;
-        planned.fetch_and(full, Ordering::Relaxed);
-        Ok(())
-    }));
+        check_on(&cfg, &m.id, hbm)
+    });
+    let l = limits(cap, |n| tried(n).map(|c| drop(planned.fetch_and(c.planned, Ordering::Relaxed))));
+    // where the largest size leaves no room for images, the largest one that does
+    let text = |n| tried(n).and_then(|c| c.images_left_out.map_or(Ok(()), Err));
+    let images = (l.fits > 0 && text(l.fits).is_err()).then(|| limits(l.fits, text));
     Ok(format!(
-        r#"{{"id":{},"step":{KV_CHUNK},"model":{cap},"stops":[{}],"fits":{},"planned":{},"reason":{}}}"#,
+        r#"{{"id":{},"step":{KV_CHUNK},"model":{cap},"stops":[{}],"fits":{},"planned":{},"reason":{},"images":{},"images_reason":{}}}"#,
         jq(&m.id),
         l.stops.iter().map(u64::to_string).collect::<Vec<_>>().join(","),
         l.fits,
         planned.load(Ordering::Relaxed) && hbm.is_some(),
-        l.reason.as_deref().map_or("null".into(), jq)
+        l.reason.as_deref().map_or("null".into(), jq),
+        images.as_ref().map_or("null".into(), |i| i.fits.to_string()),
+        images.as_ref().and_then(|i| i.reason.as_deref()).map_or("null".into(), jq),
     ))
 }
 

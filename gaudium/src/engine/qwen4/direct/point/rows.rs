@@ -361,7 +361,7 @@ fn embed_lines(
     ids: Span,
     residual: Span,
 ) -> Result<(Program, Vec<[Tensor; 3]>), PacketError> {
-    let one = super::contract("gather_fwd_bf16").ok_or(PacketError::Job)?;
+    let one = super::lookup();
     if ids.bytes() != count * CACHE_LINE || residual.bytes() != count * RESIDUAL_ROW {
         return Err(PacketError::Job);
     }
@@ -370,7 +370,7 @@ fn embed_lines(
         let id = ids.subspan(row * CACHE_LINE, 4);
         let out = residual.subspan(row * RESIDUAL_ROW, RESIDUAL_ROW);
         let args = [
-            Tensor::dense(table, &[2048, 248320])?,
+            Tensor::dense(table, &[2048, super::TABLE_ROWS])?,
             Tensor::dense(id.map_err(|_| PacketError::Address)?, &[1])?,
             Tensor::dense(out.map_err(|_| PacketError::Address)?, &[8192, 1])?,
         ];

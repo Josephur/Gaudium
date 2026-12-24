@@ -47,6 +47,22 @@ fn validate_plan(
     Ok(())
 }
 
+/// Rows of the token table with those of pictures behind it ([`super::planner::PLACED_ROWS`]).
+pub(super) const TABLE_ROWS: u32 = 248_320 + super::planner::PLACED_ROWS as u32;
+
+/// The token lookup of a step on the layout of a load: an ID from the vocabulary on is a row that
+/// the host wrote behind the table.
+pub(super) fn lookup() -> Program {
+    program!(
+        "direct_embedp_gaudi2.o",
+        "4e5c1d4124fa58ee843b61901c73aaafbd49f085b0f7c9643ac13810b9c6bb8ff95590c89ff057a7652ccd37d0741fe5",
+        grid([16, 1], 1), [],
+        Input(Bf16) => [2048, TABLE_ROWS],
+        Input(I32) => [1],
+        Output(Bf16) => [8192, 1],
+    )
+}
+
 pub(super) fn contract(guid: &str) -> Option<Program> {
     Some(match guid {
         // The only output is hc_expand's R0. No x0 or separate concat.
