@@ -80,7 +80,7 @@ impl Choice {
             .copied()
             .map(u16::from_le_bytes)
             .collect::<Vec<_>>();
-        if logits.iter().any(|x| x & 0x7f80 == 0x7f80) {
+        if !crate::logit_row::finite(&logits) {
             return Err("non-finite Muse Glimmer target logits".into());
         }
         if let Some(host) = &self.host {

@@ -667,12 +667,21 @@ def too_long(c):
 
 @check("two at once")
 def two(c):
-    asks = [(STORY, dict(max_tokens=96)), (COUNT, dict(max_tokens=80, temperature=0.6, seed=3))]
+    card, host = (STORY, dict(max_tokens=96)), (STORY, dict(max_tokens=96, presence_penalty=0.3, logprobs=True, top_logprobs=2))
+    for other in (COUNT, dict(max_tokens=80, temperature=0.6, seed=3)), host:
+        together(c, [card, other])
+    together(c, [(COUNT, dict(max_tokens=80, frequency_penalty=0.4)), host])
+
+
+def together(c, asks):
+    """Requests at the same time reply as each does alone, and as it does without speculation."""
     solo = [c.chat(m, **f) for m, f in asks]
-    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+    with concurrent.futures.ThreadPoolExecutor(len(asks)) as pool:
         got = list(pool.map(lambda a: c.chat(a[0], **a[1]), asks))
-    for g, s in zip(got, solo):
-        g.same(s, "the reply alone")
+    for (m, f), g, s in zip(asks, got, solo):
+        g.same(s, f"the reply alone ({', '.join(f)})")
+        g.same(c.k0(m, **f), f"the run without speculation ({', '.join(f)})")
+        need(len(g.logprobs) == len(s.logprobs), "log probabilities missing beside other requests")
 
 
 @check("mixed requests at once")
@@ -681,12 +690,7 @@ def mixed(c):
             (REPEAT, dict(frequency_penalty=2.0)), (ANIMAL, dict(max_tokens=200, response_format=FORMAT)),
             (STORY, dict(logprobs=True, top_logprobs=3)), (ASK_WEATHER, dict(max_tokens=400, tools=[STRICT])),
             (COUNT, dict(max_tokens=80, stop=["13"])), (long_text(120, "M") + "Which platform has record M77?", dict(max_tokens=40, stream=True))]
-    solo = [c.chat(m, **f) for m, f in asks]
-    with concurrent.futures.ThreadPoolExecutor(len(asks)) as pool:
-        got = list(pool.map(lambda a: c.chat(a[0], **a[1]), asks))
-    for (m, f), g, s in zip(asks, got, solo):
-        g.same(s, f"the reply alone ({', '.join(f)})")
-        need(len(g.logprobs) == len(s.logprobs), "log probabilities missing beside other requests")
+    together(c, asks)
 
 
 def crates(text):

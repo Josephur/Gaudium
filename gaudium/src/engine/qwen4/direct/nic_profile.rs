@@ -270,8 +270,9 @@ pub fn nic_profile(args: &[String]) -> std::result::Result<(), String> {
                     p.mme, p.nic
                 );
             }
+            [op] if op == "preflight-lanes" => drop(super::multi::batch::firmware()?),
             [op, dest, h6] if op == "probe" => probe(Path::new(dest), Path::new(h6))?,
-            _ => return Err("see --help for --q4-nic-profile stage, preflight or probe".into()),
+            _ => return Err("see --help for --q4-nic-profile stage, preflight, preflight-lanes or probe".into()),
         }
         Ok(())
     }

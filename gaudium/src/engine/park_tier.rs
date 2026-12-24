@@ -427,7 +427,7 @@ fn merge(mut pieces: Vec<(u64, u64, u64)>) -> Vec<(u64, u64, u64)> {
     merged
 }
 
-fn images_upto(images: &[ImageId], rows: u64) -> Vec<ImageId> {
+pub(crate) fn images_upto(images: &[ImageId], rows: u64) -> Vec<ImageId> {
     images.iter().copied().filter(|im| im.start < rows).collect()
 }
 

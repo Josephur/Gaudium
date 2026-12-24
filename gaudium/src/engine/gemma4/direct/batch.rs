@@ -18,15 +18,17 @@ use super::kernels::{Bind, Kernels, Sight};
 use super::plan::{LaneLayout, Layout, Seat, CHUNK, STEP_ROWS, TILE};
 use super::draft::step_programs;
 use super::program::{chunks_of, coarse, Emit, Prog};
-use super::reuse::{rows, INTERVAL};
+use super::reuse::{self, rows, INTERVAL};
 use super::runtime::{set, Prepare, Resident, Result};
 use super::worker::{check_prompt, open_resident, METHODS};
 use crate::engine::direct_batch_pick::{HostRows, Lane};
 use crate::engine::direct_batch_worker::{BatchLaneAdmit, BatchLaneServer, BatchLaneStepResult, LaneServer, Reply};
+use crate::engine::direct_files::Files;
+use crate::engine::direct_host::{self, Copies, HostSide};
 use crate::engine::direct_lanes::{LaneEngine, LaneLoop, LaneStage, StagePairs, Stride};
 use crate::engine::direct_owner::{self, Owner};
 use crate::engine::direct_spare::{ByWidth, LeftOut};
-use crate::engine::lane_reuse::Kept;
+use crate::engine::lane_reuse::{Kept, Shelves};
 use crate::engine::qwen3::prefix_cache::PrefixStats;
 use crate::engine::EngineConfig;
 use g2cf_exec::arena::Span;
@@ -180,6 +182,15 @@ fn stage_pairs(one: &Layout, seat: &Seat, within: [Span; 2]) -> Result<StagePair
     Ok(StagePairs { save: state.clone(), load: state, chunks: (0..of.chunks).map(chunk).collect::<Result<_>>()?, spared: vec![], within: Some(within) })
 }
 
+/// The same for a shelf, whose rings are a kept position's: chunks of the caches alone.
+fn shelf_pairs(one: &Layout, shelf: &[Span], within: [Span; 2]) -> Result<StagePairs> {
+    let of = rows(one);
+    let each = |c: &Span| c.bytes() / of.chunks;
+    let chunks = shelf.first().zip(of.caches.first()).map_or(0, |(s, c)| s.bytes() / each(c));
+    let chunk = |c: u64| -> Result<Vec<(Span, Span)>> { of.caches.iter().zip(shelf).map(|(a, b)| Ok((a.subspan(c * each(a), each(a))?, b.subspan(c * each(a), each(a))?))).collect() };
+    Ok(StagePairs { chunks: (0..chunks).map(chunk).collect::<Result<_>>()?, within: Some(within), ..StagePairs::default() })
+}
+
 /// The lanes of an open load.
 struct Engine {
     resident: Resident,
@@ -227,6 +238,25 @@ impl Engine {
         Ok(Some(lane))
     }
 
+    /// Host memory behind the lanes' kept prompts (`--cache-ram`), and their files (`--prompt-store`).
+    fn saved(&mut self, cfg: &EngineConfig, fp8: bool) -> Result<(Option<Vec<HostSide>>, Option<Files>)> {
+        let slots = self.kept.slots as usize;
+        let hosts = if slots == 0 { None } else {
+            let own = self.own()?;
+            let lanes = (0..own.seats.len()).map(|lane| reuse::lane_rows(own, lane, slots)).collect::<Result<Vec<_>>>()?;
+            let (lease, r) = (&self.owner.lease, &mut self.resident);
+            let hbm = r.lanes.as_ref().ok_or("a load without lanes")?.0;
+            HostSide::open_lanes(&mut r.session, &lanes, INTERVAL, vec![hbm], &|| lease.before_program().map_err(|e| e.to_string()))?
+        };
+        let contents = || {
+            let own = reuse::lane_rows(self.own()?, 0, slots)?;
+            let (Some(rows), Some(rings)) = (own.rows.into_iter().next(), own.slots.first().and_then(|s| s.first())) else { return Err("a lane keeps no position".into()) };
+            Ok(reuse::contents(rows, *rings))
+        };
+        let files = Files::open(cfg.prompt_store.as_ref(), hosts.as_deref(), contents, INTERVAL, |store, of| Ok(vec![reuse::store_of(store, of, cfg, fp8)?]))?;
+        Ok((hosts, files))
+    }
+
     /// The copies between the staging and the lanes.
     fn prepare_stage(resident: &mut Resident) -> Result<LaneStage> {
         let Resident { session, hbm, layout, lanes, .. } = resident;
@@ -234,7 +264,10 @@ impl Engine {
         let within = [hbm.span(), own.span()];
         let kept: Vec<Vec<(Span, Span)>> = l.kept.iter().map(|&k| vec![(layout.rings, k)]).collect();
         let before = session.free_command_pages();
-        let stage = LaneStage::prepare(session, l.seats.len(), CHUNK as usize, |lane| stage_pairs(layout, &l.seats[lane], within), &kept)?;
+        let stage = LaneStage::prepare(session, l.seats.len(), l.shelves.len(), CHUNK as usize, |place| match l.seats.get(place) {
+            Some(seat) => stage_pairs(layout, seat, within),
+            None => shelf_pairs(layout, &l.shelves[place - l.seats.len()], within),
+        }, &kept)?;
         eprintln!("[g4-direct] {} lanes of {} positions: {} command pages of copies, {} free", l.seats.len(), layout.ctx, before - session.free_command_pages(), session.free_command_pages());
         Ok(stage)
     }
@@ -316,6 +349,25 @@ impl LaneEngine for Engine {
 
     fn keep(&mut self, slot: usize) -> Result<()> {
         self.staged(|s, r| s.keep(&mut r.session, slot))
+    }
+
+    fn shelves(&self) -> Shelves {
+        let (Ok(l), Some(stage)) = (self.own(), &self.stage) else { return Shelves::default() };
+        let Some(first) = l.shelves.first() else { return Shelves::default() };
+        let (of, bytes) = (rows(&self.resident.layout), first.iter().map(|s| s.bytes()).sum::<u64>());
+        let chunk: u64 = of.caches.iter().map(|c| c.bytes() / of.chunks).sum();
+        let held = bytes / chunk * of.chunk_rows;
+        Shelves { count: stage.places() - l.seats.len(), rows: held, row_bytes: bytes / held }
+    }
+
+    fn park(&mut self, lane: usize, shelf: usize, rows: usize, state: Option<[usize; 2]>) -> Result<()> {
+        self.staged(|s, r| s.park(&mut r.session, lane, shelf, rows, state))
+    }
+
+    fn copies(&mut self, work: Copies) -> Result<()> {
+        let hbm = self.resident.lanes.as_ref().ok_or("a load without lanes")?.0;
+        let lease = &self.owner.lease;
+        direct_host::with_copies(&mut self.resident.session, &[hbm], &|| lease.before_program().map_err(|e| e.to_string()), work)
     }
 
     fn prompt_stopped(&mut self, lane: usize) -> Result<bool> {
@@ -417,6 +469,14 @@ impl LaneServer for Server {
         self.lanes.prefix_stats()
     }
 
+    fn prefix_stats_of(&self, lane: usize) -> Option<PrefixStats> {
+        self.lanes.prefix_stats_of(lane)
+    }
+
+    fn idle(&mut self, stop: &mut dyn FnMut() -> bool) -> Reply<()> {
+        self.lanes.idle(&mut self.engine, stop).map_err(|e| e.to_string())
+    }
+
     fn clear_all(&mut self) {
         self.lanes.clear(&mut self.engine);
     }
@@ -429,7 +489,7 @@ impl LaneServer for Server {
 impl BatchLaneServer for Server {
     fn open_with_parent(cfg: &EngineConfig, h6: &Path, _lanes: u32, parent: Option<u32>) -> Reply<Self> {
         let (adm, owner, mut resident) = open_resident(cfg, h6, parent)?;
-        let Admitted { eos, kept, .. } = adm;
+        let Admitted { spec, eos, kept, .. } = adm;
         let stage = match Engine::prepare_stage(&mut resident) {
             Ok(s) => s,
             Err(e) => {
@@ -440,9 +500,19 @@ impl BatchLaneServer for Server {
         };
         let kept = Kept::of(INTERVAL, kept.slots, resident.layout.rings.bytes());
         let eos = eos.iter().filter_map(|&x| u32::try_from(x).ok()).collect();
-        owner.live.set_phase("idle", "ready");
-        let engine = Engine { resident, owner, stage: Some(stage), kept, eos, alone: None };
-        let lanes = LaneLoop::new(&engine);
+        let mut engine = Engine { resident, owner, stage: Some(stage), kept, eos, alone: None };
+        let (hosts, files) = match engine.saved(cfg, spec.fp8_weights) {
+            Ok(both) => both,
+            Err(e) => {
+                let Engine { mut resident, owner, stage, .. } = engine;
+                stage.into_iter().for_each(|s| s.release(&mut resident.session));
+                let why = direct_owner::load_failed(format!("Gemma 4 Direct lanes: {e}"), resident.close());
+                owner.live.set_phase("idle", "Gemma 4 Direct load failed");
+                return Err(why);
+            }
+        };
+        engine.owner.live.set_phase("idle", "ready");
+        let lanes = LaneLoop::new(&engine).with_host(hosts).with_files(files);
         Ok(Self { engine, lanes })
     }
 
@@ -464,12 +534,13 @@ mod tests {
     use super::super::runtime::{host_check, Emitter};
     use super::*;
     use crate::engine::gemma4::tests::{b12, b31, e2b, e4b};
+    use crate::engine::direct_lanes::LaneKeep;
     use crate::engine::gemma4::G4Dims;
     use crate::model_spec::ModelSpec;
 
-    fn laid(spec: ModelSpec, ctx: u32, lanes: u32, kept: u64, kv8: bool) -> (Layout, LaneLayout) {
+    fn laid(spec: ModelSpec, ctx: u32, lanes: u32, slots: u64, kv8: bool) -> (Layout, LaneLayout) {
         let one = Layout::plan(&G4Dims { kv8, ..dims(&spec).unwrap() }, ctx, &Extra::default()).unwrap();
-        let l = LaneLayout::build(&one, lanes, kept, one.end.next_multiple_of(4096), u64::MAX).unwrap();
+        let l = LaneLayout::build(&one, lanes, LaneKeep { slots, ..LaneKeep::default() }, one.end.next_multiple_of(4096), u64::MAX).unwrap();
         (one, l)
     }
 
@@ -518,14 +589,15 @@ mod tests {
     fn lanes_without_room_or_beside_other_inputs_are_refused() {
         let d = dims(&b12()).unwrap();
         let one = Layout::plan(&d, 4096, &Extra::default()).unwrap();
-        let bytes = LaneLayout::plan(&one, 2, 1).unwrap().bytes.total();
+        let kept = LaneKeep { slots: 1, ..LaneKeep::default() };
+        let bytes = LaneLayout::plan(&one, 2, kept).unwrap().bytes.total();
         let at = one.end.next_multiple_of(4096);
-        assert!(LaneLayout::build(&one, 2, 1, at, bytes).is_ok());
-        assert!(LaneLayout::build(&one, 2, 1, at, bytes - 4096).is_err());
-        assert!(LaneLayout::plan(&one, 0, 1).is_err() && LaneLayout::plan(&one, 33, 1).is_err());
+        assert!(LaneLayout::build(&one, 2, kept, at, bytes).is_ok());
+        assert!(LaneLayout::build(&one, 2, kept, at, bytes - 4096).is_err());
+        assert!(LaneLayout::plan(&one, 0, kept).is_err() && LaneLayout::plan(&one, 33, kept).is_err());
         let soft = Some(super::super::plan::Soft { budget: 280, values: None, hid: 1152, samples: None });
         let images = Layout::plan(&d, 4096, &Extra { soft, ..Extra::default() }).unwrap();
-        assert!(LaneLayout::plan(&images, 2, 1).unwrap_err().contains("images"));
+        assert!(LaneLayout::plan(&images, 2, kept).unwrap_err().contains("images"));
     }
 
     #[test]
@@ -544,6 +616,39 @@ mod tests {
                     assert!(apart(spans));
                 }
                 assert!(p.pages().unwrap() > 0);
+            }
+        }
+    }
+
+    /// Shelves lie beside everything a lane or a step has, take whole chunks of every global cache and
+    /// the rings of one position, and are in the plan byte for byte.
+    #[test]
+    fn a_shelf_holds_the_first_chunks_of_every_global_cache() {
+        for (spec, kv8) in [(e4b(), false), (b31(), true)] {
+            let (one, bare) = laid(spec, 12_288, 2, 3, kv8);
+            let keep = LaneKeep { slots: 3, shelves: 2, rows: 8192 };
+            let l = LaneLayout::build(&one, 2, keep, bare.base, u64::MAX).unwrap();
+            assert_eq!((l.shelves.len(), l.kept.len(), l.bytes.kept), (2, 8, bare.bytes.kept));
+            assert_eq!(l.bytes.total(), LaneLayout::plan(&one, 2, keep).unwrap().bytes.total());
+            let of = rows(&one);
+            let two: u64 = of.caches.iter().map(|c| c.bytes() / of.chunks * 2).sum();
+            assert_eq!((of.chunks, l.bytes.park), (3, 2 * (two + one.rings.bytes())));
+            let mut spans: Vec<Span> = l.kept.iter().chain(l.shelves.iter().flatten()).copied().collect();
+            spans.extend([l.inputs, l.picks, l.step.fin, l.step.logits, l.step.capped]);
+            for s in &l.seats {
+                spans.push(s.rings);
+                spans.extend(rows(&s.dec).caches);
+            }
+            assert!(apart(spans));
+            let whole = |base: u64, bytes: u64| g2cf_exec::arena::Arena::hbm(base, bytes).unwrap().backing();
+            let within = [whole(one.base, one.end - one.base), whole(l.base, l.bytes.total())];
+            for shelf in &l.shelves {
+                let (there, lane) = (shelf_pairs(&one, shelf, within).unwrap(), stage_pairs(&one, &l.seats[0], within).unwrap());
+                assert_eq!((there.chunks.len(), there.save.len(), there.load.len()), (2, 0, 0));
+                for (a, b) in there.chunks.iter().zip(&lane.chunks) {
+                    assert!(a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.0 == b.0 && a.1.bytes() == b.1.bytes()));
+                }
+                assert_eq!(there.chunks.iter().flatten().map(|p| p.1.bytes()).sum::<u64>(), two);
             }
         }
     }
@@ -632,7 +737,7 @@ mod tests {
         for (spec, lanes, fp8, kv8) in [(e2b(), 2, false, true), (e4b(), 4, true, true), (e4b(), 3, false, false), (b12(), 4, true, true), (b12(), 16, false, false), (b31(), 2, true, true)] {
             let d = G4Dims { fp8, kv8, ..dims(&spec).unwrap() };
             let ops = |lanes| host_check(&d, 8192, &Extra::default(), lanes, &files, vec![], 0).unwrap_or_else(|e| panic!("{} layers, {lanes:?} (fp8 {fp8}, FP8 K/V {kv8}): {e}", d.n_layers));
-            let (one, many) = (ops(None), ops(Some((lanes, 1))));
+            let (one, many) = (ops(None), ops(Some((lanes, LaneKeep { slots: 1, ..LaneKeep::default() }))));
             eprintln!("{} layers: {one} operations, {many} with {lanes} lanes", d.n_layers);
             assert!(many > one);
         }

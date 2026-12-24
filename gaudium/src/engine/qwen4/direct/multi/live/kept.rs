@@ -32,7 +32,8 @@
 use super::*;
 use crate::engine::{
     direct_host::{self, SavedRows},
-    direct_prefix::{self, Disk, Linear, Rows, Snapshots},
+    direct_files::Disk,
+    direct_prefix::{self, Linear, Rows, Snapshots},
     qwen4::{direct::planner::{Layout, RING}, KV_CHUNK},
     qwen3::{park_tier::{ParkPlan, ParkReport}, prefix_cache::{ImageId, Plan, PrefixCache, PrefixStats}},
 };
@@ -202,7 +203,7 @@ pub(super) fn saved_rows(model: Span, layout: &Layout, heads: u64, max_ctx: u64)
 
 /// Rows between the kept positions of a load with host memory behind them: rows are saved in
 /// whole blocks of the V permutation.
-const SAVED_GRID: u64 = 128;
+pub(super) const SAVED_GRID: u64 = 128;
 
 /// Rows between the positions a load with these prompt widths keeps: its widest prompt block, but
 /// no more than 64 rows, or 128 rows when they are `saved` in host memory. A wider tile covers
@@ -413,6 +414,7 @@ impl Kept {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::direct_files::Contents;
     use crate::engine::qwen4::{
         direct::planner::RowsPlan,
         tests::spec_35b,
@@ -568,9 +570,9 @@ mod tests {
             let ask = crate::prefix_park::Config { bytes: 1 << 30, rows: 1, copy: Default::default() };
             assert_eq!(Parked::grant(&ask, &l, ctx, [3, 1 << 28], 0, None).unwrap(), Parked { slots: 2, rows: KV_CHUNK });
             assert_eq!(Parked::grant(&ask, &l, ctx, [3, 1 << 28], 100, Some(200)).unwrap(), Parked::default());
-            layouts.push(Disk::layout(&[], &r).unwrap());
-            // host memory takes the same caches, by rows
+            // host memory and files take the same caches, by rows
             let saved = saved_rows(model, &l, spec.n_kv_heads, ctx).unwrap();
+            layouts.push(Contents { rows: saved.clone(), group: SAVED_GRID, state: vec![], drafter: vec![] }.layout());
             assert_eq!(saved.iter().map(|s| (s.caches.len(), s.heads, s.row_bytes)).collect::<Vec<_>>(), [(10, 2, 512), (10, 2, 512), (10, 1, 256), (10, 1, 64)]);
             let mut all: Vec<Span> = saved.iter().flat_map(|s| s.caches.clone()).collect();
             all.sort_by_key(|c| c.address());

@@ -8,18 +8,7 @@
  ],
  "agreement_prompt": "Explain, in about two hundred words, why a bridge that charged its toll in salt rather than coin might have mattered to the villages around it.",
  "texts": ["prose.txt", "code.rs"],
- "framed": {
-  "about": "The first tokens of files that no variant had been scored on when they were chosen, each as the reply to its request, thinking off. How they were chosen: docs/quality.md.",
-  "texts": [
-   {"name": "prose-api", "file": "framed/prose-api-checks.md", "ask": "Write the beginning of the file api-checks.md.", "tokens": 800, "sha256": "0e7b0421095f6209804601f042def00faef44f3863a464756743eef104d3bc4a"},
-   {"name": "prose-policy", "file": "{models}/Muse-Glimmer-1.5-30B/USAGE_POLICY.md", "ask": "Write the beginning of the file USAGE_POLICY.md.", "tokens": 800, "sha256": "d04f6dc1bba1bdef906c089b0e1b773dbdcc2189165f8ee776ba8f54081056af"},
-   {"name": "code-python", "file": "framed/code-anthropic_sdk_check.py", "ask": "Write the beginning of the file anthropic_sdk_check.py.", "tokens": 700, "sha256": "ee3373c741a44e890543184197e6ea1d8220e1398379ab335bf332aadc8fe166"},
-   {"name": "code-rust", "file": "framed/code-cache_ram.rs", "ask": "Write the beginning of the file cache_ram.rs.", "tokens": 700, "sha256": "938de52c0351c1b269504f5abffe2e9c3f476bedf541a1e79c0f098cc137f1bb"},
-   {"name": "maths-notes", "file": "framed/maths-qwen4-wave-mme.md", "ask": "Write the beginning of the file README.md.", "tokens": 700, "sha256": "50f952a3c2cf3863676028897a50404e8e684393e64cfd11902174bbfcf6b83c"},
-   {"name": "maths-proofs", "file": "framed/maths-a2ui.bend", "ask": "Write the beginning of the file a2ui.bend.", "tokens": 700, "sha256": "3d4699c9b9e96822fd29d5dcb62d965471f7f6c5d02a654ccc70ac95d7ceede1"}
-  ],
-  "bars": {"ppl_ratio_max": 1.03, "agreement_min": 0.90}
- },
+ "framed": "framed.json",
  "needle_tokens": [8000, 28000],
  "needle_tokens_full": [8000, 28000, 60000],
  "bars": {"ppl_ratio_max": 1.03, "agreement_min": 0.90, "needles_all": true}

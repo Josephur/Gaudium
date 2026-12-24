@@ -38,7 +38,7 @@ use crate::core::hbm::HbmLedgerGuard;
 use crate::engine::fp8_graph::{ActCalibrator, WeightPrecision};
 use crate::engine::qwen3::spec::dflash2::{self, DFlash2};
 use crate::engine::fp8_pack::{
-    act_path_of, cache_dir_of, load_act_table, load_hybrid_moe_act_table, ExtPacker,
+    act_path_of, cache_dir_of, load_act_table_kept, load_hybrid_moe_act_table, require_expert_sites, ExtPacker,
 };
 use crate::engine::packer::WeightPacker;
 use crate::engine::qwen3::KV_CHUNK;
@@ -328,9 +328,7 @@ fn record_pick(
     }
     if let (Some(tap), Some(r)) = (params.logprobs.as_ref(), row) {
         let dev_sp = sample_settings(vocab, params);
-        tap.push(crate::logprobs::row_logprobs_u16(
-            r, &dev_sp, token, tap.top,
-        ));
+        tap.push(tap.read_row(r, &dev_sp, token));
     }
     token
 }
@@ -2491,6 +2489,16 @@ pub(in crate::engine::qwen4) fn resolve_q4_precision(
     cfg: &EngineConfig,
     spec: &mut ModelSpec,
 ) -> Result<BTreeMap<String, crate::fp8::ActScale>, String> {
+    resolve_q4_formats(cfg, spec, false)
+}
+
+/// [`resolve_q4_precision`], also for an engine whose routed experts scale their rows as they run
+/// (`dynamic`): it needs none of their sites in the table.
+pub(in crate::engine::qwen4) fn resolve_q4_formats(
+    cfg: &EngineConfig,
+    spec: &mut ModelSpec,
+    dynamic: bool,
+) -> Result<BTreeMap<String, crate::fp8::ActScale>, String> {
     use crate::verified::{
         q4_decide_fp8, q4_is_fp8_refuse, q4_is_fp8_run, Q4Fp8Decision, Q4PrecReq,
     };
@@ -2513,14 +2521,19 @@ pub(in crate::engine::qwen4) fn resolve_q4_precision(
         crate::engine::lm_head::resolve(cfg.lm_head, spec, cfg.verbose)?;
         let path = act_path_of(cfg);
         let env_set = std::env::var_os("GAUDIUM_FP8_ACT").is_some_and(|v| !v.is_empty());
-        let act = if cfg.fp8_act.is_some() || env_set || path.is_file() {
-            load_hybrid_moe_act_table(&path, spec)?
+        let (act, kept) = if cfg.fp8_act.is_some() || env_set || path.is_file() {
+            let table = load_hybrid_moe_act_table(&path, spec)?;
+            if !dynamic {
+                require_expert_sites(&table.0, spec, &path)?;
+            }
+            table
         } else {
             // Decode Wave MME / TPC-indexed FP8 and `--prefill tile<=2048` with Wave MME need no
             // activation-scale table; wider `moe_hf8` prefill tiles (or runs without `--mme-firmware`)
             // fail closed right after graph planning when `act` is empty.
-            BTreeMap::new()
+            Default::default()
         };
+        spec.bf16_sites = kept;
         if cfg.verbose {
             if act.is_empty() {
                 eprintln!(
@@ -2546,7 +2559,12 @@ pub(in crate::engine::qwen4) fn resolve_q4_precision(
     let need_probe = matches!(req, Q4PrecReq::Q4PrecFp8)
         || (matches!(req, Q4PrecReq::Q4PrecAuto) && spec.fp8_quantized);
     let table_res = if need_probe && !cfg.fp8_calibrate {
-        Some(load_act_table(&path, spec))
+        Some(load_act_table_kept(&path, spec).and_then(|table| {
+            if !dynamic && spec.moe_routed {
+                require_expert_sites(&table.0, spec, &path)?;
+            }
+            Ok(table)
+        }))
     } else {
         None
     };
@@ -2586,9 +2604,10 @@ pub(in crate::engine::qwen4) fn resolve_q4_precision(
         }
         return Ok(BTreeMap::new());
     }
-    let act = table_res
+    let (act, kept) = table_res
         .expect("q4_fp8_never_without_table guarantees table_res is Some(Ok)")
         .expect("q4_fp8_never_without_table guarantees table_res is Ok");
+    spec.bf16_sites = kept;
     if cfg.verbose {
         eprintln!(
             "[gaudium] qwen4 precision: FP8 weights per output channel (native moe_hf8 routed experts + static per-expert scales), {} calibration entries from {}",
@@ -2849,6 +2868,10 @@ impl Qwen4Engine {
         }
         let (mut spec, cfg_text) = load_spec(cfg)?;
         let fp8_act_table = resolve_q4_precision(cfg, &mut spec)?;
+        // TODO(rusty-bends-overhaul): only an engine whose graphs keep the same sites in BF16 loads such a table.
+        if let Some(site) = spec.bf16_sites.first() {
+            return Err(format!("the activation table keeps {} sites in BF16 ({site} first), which this engine cannot do", spec.bf16_sites.len()));
+        }
         let keep_cal = cfg.fp8_calibrate;
         let ple_layers = validated_ple_layers(&spec)?;
         let max_ctx = crate::verified::align_up(cfg.max_ctx.max(KV_CHUNK), KV_CHUNK);
@@ -6446,7 +6469,7 @@ mod tests {
     }
 
     /// `config.json` of the released 35B-A3B text geometry.
-    const SPEC_35B_JSON: &str = r#"{
+    pub(super) const SPEC_35B_JSON: &str = r#"{
           "architectures": ["Qwen4MoeForConditionalGeneration"],
           "model_type": "qwen4_moe",
           "tie_word_embeddings": false,

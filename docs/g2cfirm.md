@@ -504,17 +504,22 @@ model its own ID and repeat the per-ID options and `--q4-direct-model`.
 Only the ID with the draft checkpoint uses DFlash2.
 
 This ID also takes `--precision q4-direct=fp8` or
-`hybrid-moe-fp8` with `--fp8-act q4-direct=<table>` and
-`--fp8-cache q4-direct=<dir>`, the same table and code cache Wave reads.
-Full FP8 converts the dense projections and the routed experts, the hybrid
-form the experts only. K/V, recurrent state, the prediction head and the
-drafter stay BF16. Several lanes and FP8 checkpoints are
-refused before the card opens.
+`hybrid-moe-fp8` with `--fp8-cache q4-direct=<dir>` for the converted
+codes. Full FP8 also needs `--fp8-act q4-direct=<table>`, the activation
+scales that `gaudium --fp8-calibrate ... --q4-direct <H6>` measures. A table
+of the graph engine serves too. Full FP8 converts the dense projections and
+the routed experts, the hybrid form the experts only. K/V, recurrent state,
+the prediction head and the drafter stay BF16. Both forms run on one lane or
+several, and the table can [keep single matrices in BF16](quality.md). FP8
+checkpoints are refused before the card opens.
 
-BF16 is the default. Perplexity is 2.9 % above BF16's with full FP8 and 0.7 %
-above it with the experts only. Both forms read long prompts in the same
-wide tiles as BF16. See the
-[measurements](measurements/qwen4-direct-token/precision.md#fp8-on-the-block-verifier).
+BF16 is the default. Neither FP8 form lost anything measurable on 120 tasks
+with one right answer or in finding passkeys, but replies differ from
+BF16's. The hybrid form stays closer to them: it picks another next token at
+5.9 % of the positions, full FP8 at 7.6 %. Full FP8 is the faster one: it
+reads prompts 10 to 17 % faster than BF16, the hybrid form 2 to 8 %, and it
+needs 1.24 GiB less than the hybrid form. See the
+[measurements](measurements/qwen4-direct-token/precision.md#fp8-on-a-larger-sample).
 
 It also takes images and larger
 contexts in multiples of 4096. `--model-vision q4-direct=4096` encodes

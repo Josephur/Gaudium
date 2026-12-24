@@ -147,6 +147,16 @@ def contains(seq, sub):
     return any(seq[i:i + len(sub)] == sub for i in range(len(seq) - len(sub) + 1)) if sub else False
 
 
+def read_config(path):
+    """A variants file. Its framed texts may be a file beside it, which several models share."""
+    with open(path, encoding="utf-8") as f:
+        cfg = json.load(f)
+    if isinstance(cfg.get("framed"), str):
+        with open(os.path.join(os.path.dirname(os.path.abspath(path)), cfg["framed"]), encoding="utf-8") as f:
+            cfg["framed"] = json.load(f)
+    return cfg
+
+
 def text_config(model_dir):
     with open(os.path.join(model_dir, "config.json"), encoding="utf-8") as f:
         c = json.load(f)
@@ -735,8 +745,7 @@ def main(argv=None):
     a.models = os.path.abspath(a.models)
     a.out = os.path.abspath(a.out or os.path.join("quality-out", datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")))
     os.makedirs(a.out, exist_ok=True)
-    with open(a.config, encoding="utf-8") as f:
-        cfg = json.load(f)
+    cfg = read_config(a.config)
     variants = [v for v in cfg["variants"] if a.full or not v.get("full")]
     if a.variants:
         want = a.variants.split(",")

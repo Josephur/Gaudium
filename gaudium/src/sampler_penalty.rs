@@ -387,13 +387,9 @@ pub(crate) fn pick_masked_at(
                 "the response format admits no token at sequence index {seq_pos}: the reply can not continue in its format"
             ));
         }
-        for (id, slot) in logits.iter_mut().enumerate() {
-            if !m.has(id as u32) {
-                *slot = BF16_NEG_INF;
-            }
-        }
+        m.refuse(logits, BF16_NEG_INF);
     }
-    if let Some(i) = logits.iter().position(|&b| unorderable(b)) {
+    if let Some(i) = crate::logit_row::first_unorderable(logits) {
         return Err(format!(
             "the penalised logits row holds a non-finite value at token {i} (sequence index {seq_pos}): the penalties overflowed or the row was not finite"
         ));

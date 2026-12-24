@@ -21,7 +21,7 @@ use super::{
         prepare_prefill_dags, run_prefill_tile, upload_all_weights, upload_layer,
         upload_shared, zero_spans, PrefillDags, ZERO_TILE,
     },
-    Result, ATTN_SCALE, HEAD_DIM, HIDDEN, INTER, KV_CHUNK, KV_DIM, MAX_CHUNKS, MAX_CTX, N_KV_HEADS,
+    prompt, Result, ATTN_SCALE, HEAD_DIM, HIDDEN, INTER, KV_CHUNK, KV_DIM, MAX_CHUNKS, MAX_CTX, N_KV_HEADS,
     N_LAYERS, OUT_MULT, POST_NORM_EPS, PREFILL_ROWS, QK_SCALE, Q_DIM, RMS_EPS, SLIDING_WINDOW,
     SOFTCAP, SWA_RING, VOCAB, VOCAB_PAD,
 };
@@ -29,13 +29,14 @@ use crate::engine::fp8_onescale::Fp8Files;
 use crate::{
     dfusion::BatchTeacher,
     engine::{
-        direct_lanes::{pool_note, run_with_params, LaneEngine, LaneLoop, LaneStage, StagePairs, Stride},
+        direct_lanes::{pool_note, run_with_params, LaneEngine, LaneKeep, LaneLoop, LaneStage, StagePairs, Stride},
+        direct_files::{self, Contents, Files},
         direct_host::{self, Copies, HostSide, LaneRows},
         direct_pages::row_pipe::{self, RowMask, RowPageKernels, RowPageTexts, RowPipeline, RowUnit},
         direct_load::{check_stop, Card},
         direct_prefix::slot_bytes,
         direct_trace,
-        lane_reuse::Kept,
+        lane_reuse::{Kept, Shelves},
         qwen3::prefix_cache::PrefixStats,
         fp8_graph::WeightPrecision,
         fp8_onescale::sidx,
@@ -587,9 +588,11 @@ pub(super) struct BatchLayout {
     lane_rings: Option<Span>,
     pub(super) staging_bytes: u64,
     pub(super) prefill_bytes: u64,
-    /// The rings behind each kept prompt position of the lanes, a lane's one after another
-    /// ([`Self::keeping`]).
+    /// The rings behind each kept prompt position of the lanes, a lane's one after another, and then
+    /// one of each shelf ([`Self::keeping`]).
     kept: Vec<Span>,
+    /// The K and V chunks of the full-attention layers of each shelf ([`LaneKeep`]).
+    shelves: Vec<Vec<(Span, Span)>>,
     embed_tokens: Span,
     lm_head: Span,
     final_norm: Span,
@@ -632,24 +635,51 @@ impl BatchLayout {
         Ok(dummy.total_bytes.next_multiple_of(4096))
     }
 
-    /// The layout with `slots` kept prompt positions a lane behind everything else: what a prompt
-    /// goes on from is the rows of a lane's paged caches, which later rows never write over, and a
-    /// copy of its rings, which they do. A single-shot layout reads no tiles and keeps none.
+    /// The layout with the kept prompt positions and the shelves of `keep` behind everything else:
+    /// what a prompt goes on from is the rows of a lane's paged caches, which later rows never write
+    /// over, and a copy of its rings, which they do. A shelf has both for one prompt. A single-shot
+    /// layout reads no tiles and keeps none.
     // TODO(rusty-bends-overhaul): the places are disjoint, past every other span of the layout, and
-    // each holds a lane's ring block.
-    fn keeping(mut self, slots: u64) -> Result<Self> {
-        let Some(m) = self.model.as_ref().filter(|_| slots > 0) else { return Ok(self) };
-        let (n, each) = (u64::from(self.lanes) * slots, m.rings[0].bytes());
-        let all = Arena::hbm(self.base + self.total_bytes, n * each)?.backing();
-        self.kept = (0..n).map(|i| Ok(all.subspan(i * each, each)?)).collect::<Result<_>>()?;
-        self.total_bytes = (self.total_bytes + n * each).next_multiple_of(4096);
+    // each holds a lane's ring block or whole chunks of its paged caches.
+    fn keeping(mut self, keep: LaneKeep) -> Result<Self> {
+        let Some(m) = self.model.as_ref().filter(|_| keep.slots > 0) else { return Ok(self) };
+        let (n, each) = (keep.places(self.lanes.into()), m.rings[0].bytes());
+        let mut sizes = Vec::new();
+        for l in (0..N_LAYERS).filter(|&l| is_full_layer(l)) {
+            let chunks = keep.rows.div_ceil(KV_CHUNK.into());
+            sizes.push((chunks * m.layers[l].k_chunk(0)?.bytes(), chunks * m.layers[l].v_chunk(0)?.bytes()));
+        }
+        let shelf: u64 = sizes.iter().map(|(k, v)| k + v).sum();
+        let bytes = n * each + keep.shelves * shelf;
+        let all = Arena::hbm(self.base + self.total_bytes, bytes)?.backing();
+        let mut at = 0;
+        let mut take = |bytes: u64| -> Result<Span> {
+            at += bytes;
+            Ok(all.subspan(at - bytes, bytes)?)
+        };
+        self.kept = (0..n).map(|_| take(each)).collect::<Result<_>>()?;
+        self.shelves = (0..keep.shelves)
+            .map(|_| sizes.iter().map(|&(k, v)| Ok((take(k)?, take(v)?))).collect())
+            .collect::<Result<_>>()?;
+        self.total_bytes = (self.total_bytes + bytes).next_multiple_of(4096);
         Ok(self)
+    }
+
+    /// Kept positions of a lane.
+    fn slots(&self) -> usize {
+        (self.kept.len() - self.shelves.len()) / self.lanes as usize
+    }
+
+    /// Bytes of the shelves: their chunks and their rings.
+    fn shelf_bytes(&self) -> u64 {
+        let rings = slot_bytes(&self.kept[self.kept.len() - self.shelves.len()..]);
+        rings + self.shelves.iter().flatten().map(|(k, v)| k.bytes() + v.bytes()).sum::<u64>()
     }
 
     /// Where each lane's kept prompts lie: its own full-attention caches, and the places of its
     /// positions.
     fn lane_rows(&self) -> Result<Vec<LaneRows>> {
-        let slots = self.kept.len() / self.lanes as usize;
+        let slots = self.slots();
         let values8 = self.model.as_ref().is_some_and(|m| m.values8);
         (0..self.lanes)
             .map(|lane| {
@@ -879,6 +909,7 @@ impl BatchLayout {
             staging_bytes,
             prefill_bytes,
             kept: Vec::new(),
+            shelves: Vec::new(),
             embed_tokens,
             lm_head,
             final_norm,
@@ -1006,8 +1037,15 @@ impl BatchLayout {
         Ok(self.lane_cache(layer, lane)?.0.subspan(u64::from(head) * head_bytes, head_bytes)?)
     }
 
+    /// The K and V cache of full-attention layer `l` in `place`: a lane, or a shelf behind them.
+    fn place_cache(&self, l: usize, place: u32) -> Result<(Span, Span)> {
+        let Some(shelf) = place.checked_sub(self.lanes) else { return self.lane_cache(l, place) };
+        let nth = (0..l).filter(|&l| is_full_layer(l)).count();
+        Ok(*self.shelves.get(shelf as usize).and_then(|s| s.get(nth)).ok_or("a place outside the layout")?)
+    }
+
     /// Pairs `(staging, lane)` of caches a staging copy moves between the one-lane staging caches
-    /// and lane `lane`: the block of every sliding-window ring, whole (`chunk = None`), or the
+    /// and lane `lane` (a shelf behind the lanes has the chunks only): the block of every sliding-window ring, whole (`chunk = None`), or the
     /// 16,384-key chunk `chunk` of every full-attention layer. A copy of `rows` prompt rows takes the rings and the
     /// chunks `0..ceil(rows / 16384)`.
     // TODO(rusty-bends-overhaul): each pair has equal sizes, its staging side lies in the one-lane
@@ -1016,16 +1054,12 @@ impl BatchLayout {
     fn stage_pairs(&self, lane: u32, chunk: Option<u32>) -> Result<Vec<(Span, Span)>> {
         let m = self.model.as_ref().ok_or("a single-shot layout stages no lane")?;
         let mut pairs = Vec::new();
-        for l in 0..N_LAYERS {
-            let (k, v) = self.lane_cache(l, lane)?;
-            let st = &m.layers[l];
-            match (is_full_layer(l), chunk) {
-                (true, Some(c)) => {
-                    for (chunk, own) in [(st.k_chunk(c as usize)?, k), (st.v_chunk(c as usize)?, v)] {
-                        pairs.push((chunk, own.subspan(u64::from(c) * chunk.bytes(), chunk.bytes())?));
-                    }
+        if let Some(c) = chunk {
+            for l in (0..N_LAYERS).filter(|&l| is_full_layer(l)) {
+                let ((k, v), st) = (self.place_cache(l, lane)?, &m.layers[l]);
+                for (chunk, own) in [(st.k_chunk(c as usize)?, k), (st.v_chunk(c as usize)?, v)] {
+                    pairs.push((chunk, own.subspan(u64::from(c) * chunk.bytes(), chunk.bytes())?));
                 }
-                _ => {}
             }
         }
         if chunk.is_none() {
@@ -1423,7 +1457,7 @@ impl BatchEngine {
         lanes: u32,
         max_ctx: u32,
     ) -> Result<Self> {
-        Self::open_with_parent(model_dir, kernels_dir, h6_path, lanes, max_ctx, None, 0, None)
+        Self::open_with_parent(model_dir, kernels_dir, h6_path, lanes, max_ctx, None, LaneKeep::default(), None)
     }
 
     pub(super) fn open_mode(
@@ -1434,10 +1468,10 @@ impl BatchEngine {
         max_ctx: u32,
         fp8: Option<&Fp8Files>,
     ) -> Result<Self> {
-        Self::open_with_parent(model_dir, kernels_dir, h6_path, lanes, max_ctx, fp8, 0, None)
+        Self::open_with_parent(model_dir, kernels_dir, h6_path, lanes, max_ctx, fp8, LaneKeep::default(), None)
     }
 
-    /// `kept`: prompt positions each lane keeps.
+    /// `kept`: what the lanes keep of their prompts.
     #[allow(clippy::too_many_arguments)]
     fn open_with_parent(
         model_dir: &Path,
@@ -1446,7 +1480,7 @@ impl BatchEngine {
         lanes: u32,
         max_ctx: u32,
         fp8: Option<&Fp8Files>,
-        kept: u64,
+        kept: LaneKeep,
         parent: Option<u32>,
     ) -> Result<Self> {
         let attn = lane_context(lanes, u64::from(max_ctx))?;
@@ -1501,7 +1535,7 @@ impl BatchEngine {
             return Err("the lanes' layout is larger than its plan".into());
         }
         eprintln!(
-            "[mg-batch] layout ready: precision={} lanes={} max_ctx={} attention={} HBM={:.2} GiB (weights={:.2} GiB, kv={:.2} GiB, staging={:.2} GiB, {} kept positions={:.2} GiB, scratch={:.1} MiB, prompt scratch={:.1} MiB)",
+            "[mg-batch] layout ready: precision={} lanes={} max_ctx={} attention={} HBM={:.2} GiB (weights={:.2} GiB, kv={:.2} GiB, staging={:.2} GiB, {} kept positions={:.2} GiB, {} shelves of {} rows={:.2} GiB, scratch={:.1} MiB, prompt scratch={:.1} MiB)",
             if fp8_mode { "fp8" } else { "bf16" },
             lanes,
             max_ctx,
@@ -1513,8 +1547,11 @@ impl BatchEngine {
             layout.weight_bytes as f64 / (1u64 << 30) as f64,
             layout.kv_bytes as f64 / (1u64 << 30) as f64,
             layout.staging_bytes as f64 / (1u64 << 30) as f64,
-            layout.kept.len(),
-            slot_bytes(&layout.kept) as f64 / (1u64 << 30) as f64,
+            layout.slots() * lanes as usize,
+            (slot_bytes(&layout.kept[..layout.slots() * lanes as usize])) as f64 / (1u64 << 30) as f64,
+            layout.shelves.len(),
+            kept.rows,
+            layout.shelf_bytes() as f64 / (1u64 << 30) as f64,
             layout.scratch_bytes as f64 / (1u64 << 20) as f64,
             layout.prefill_bytes as f64 / (1u64 << 20) as f64,
         );
@@ -1643,14 +1680,17 @@ impl BatchEngine {
                 let LaneAttn::Paged { chunks } = layout.attn else {
                     return Err("prompt programs on a single-shot layout".into());
                 };
-                let stage = LaneStage::prepare(&mut session, lanes as usize, KV_CHUNK as usize, |lane| {
+                let stage = LaneStage::prepare(&mut session, lanes as usize, layout.shelves.len(), KV_CHUNK as usize, |lane| {
+                    if lane >= lanes as usize {
+                        let chunks = (0..(kept.rows as u32).div_ceil(KV_CHUNK)).map(|c| layout.stage_pairs(lane as u32, Some(c))).collect::<Result<_>>()?;
+                        return Ok(StagePairs { chunks, ..StagePairs::default() });
+                    }
                     let rings = layout.stage_pairs(lane as u32, None)?;
                     let chunks = (0..chunks).map(|c| layout.stage_pairs(lane as u32, Some(c))).collect::<Result<_>>()?;
                     Ok(StagePairs { save: vec![rings.clone()], load: vec![rings], chunks, ..StagePairs::default() })
                 }, &layout.kept_pairs())?;
                 // (a prompt is read in the same 512-row tiles from any of their ends)
-                let slots = layout.kept.len() as u64 / u64::from(lanes);
-                let kept = Kept::of(u64::from(PREFILL_ROWS), slots, model.rings[0].bytes());
+                let kept = Kept::of(u64::from(PREFILL_ROWS), layout.slots() as u64, model.rings[0].bytes());
                 Some(LanePrompts { dags, stage, kept })
             }
             _ => None,
@@ -1868,6 +1908,28 @@ impl BatchEngine {
         p.stage.keep(&mut self.session, slot)
     }
 
+    /// Copies the first `rows` rows of lane `lane` to the place `shelf`, and the rings between the
+    /// slots `state`.
+    fn park(&mut self, lane: usize, shelf: usize, rows: usize, state: Option<[usize; 2]>) -> Result<()> {
+        self.owner.lease.before_program()?;
+        let p = self.prompts.as_mut().ok_or("a single-shot engine keeps no rows")?;
+        p.stage.park(&mut self.session, lane, shelf, rows, state)
+    }
+
+    fn shelves(&self) -> Shelves {
+        let (Some(p), Some(first)) = (&self.prompts, self.layout.shelves.first()) else { return Shelves::default() };
+        let bytes: u64 = first.iter().map(|(k, v)| k.bytes() + v.bytes()).sum();
+        let chunk: u64 = self.layout.stage_pairs(self.layout.lanes, Some(0)).map_or(1, |p| p.iter().map(|(a, _)| a.bytes()).sum());
+        let rows = bytes / chunk * u64::from(KV_CHUNK);
+        Shelves { count: p.stage.places() - self.layout.lanes as usize, rows, row_bytes: bytes / rows }
+    }
+
+    /// What a file holds of a lane's prompt.
+    fn contents(&self) -> Result<Contents> {
+        let LaneRows { rows, slots, .. } = self.layout.lane_rows()?.swap_remove(0);
+        Ok(prompt::contents(rows, slots.first().ok_or("a lane keeps no position")?))
+    }
+
     /// Host memory behind the lanes' kept prompts (`--cache-ram`; `None`: they keep none, or the
     /// server gave none).
     fn host_sides(&mut self) -> Result<Option<Vec<HostSide>>> {
@@ -1888,22 +1950,22 @@ impl BatchEngine {
 pub use crate::engine::direct_sampling::SampleSpec as LaneSampleSpec;
 
 pub fn serving_bytes_batch(lanes: u32, max_ctx: u32) -> std::result::Result<u64, String> {
-    serving_bytes_batch_mode(lanes, max_ctx, false, 0)
+    serving_bytes_batch_mode(lanes, max_ctx, false, LaneKeep::default())
 }
 
-/// `kept`: prompt positions each lane keeps.
-pub fn serving_bytes_batch_mode(
+/// `kept`: what the lanes keep of their prompts.
+pub(crate) fn serving_bytes_batch_mode(
     lanes: u32,
     max_ctx: u32,
     fp8: bool,
-    kept: u64,
+    kept: LaneKeep,
 ) -> std::result::Result<u64, String> {
     let layout = planned_layout(lanes, max_ctx, fp8, kept).map_err(|e| e.to_string())?;
     crate::engine::direct_owner::stock_total(layout.total_bytes)
 }
 
 /// The layout a load of these settings makes, at an address no card has given it yet.
-fn planned_layout(lanes: u32, max_ctx: u32, fp8: bool, kept: u64) -> Result<BatchLayout> {
+fn planned_layout(lanes: u32, max_ctx: u32, fp8: bool, kept: LaneKeep) -> Result<BatchLayout> {
     BatchLayout::build_mode(0x1001_6000_8000_0000, 256 << 30, lanes, max_ctx, fp8)?.keeping(kept)
 }
 
@@ -1912,14 +1974,14 @@ pub(crate) fn plan_report_batch(
     lanes: u32,
     max_ctx: u32,
 ) -> std::result::Result<(crate::engine::mem_report::MemReport, u64), String> {
-    plan_report_batch_mode(lanes, max_ctx, false, 0)
+    plan_report_batch_mode(lanes, max_ctx, false, LaneKeep::default())
 }
 
 pub(crate) fn plan_report_batch_mode(
     lanes: u32,
     max_ctx: u32,
     fp8: bool,
-    kept: u64,
+    kept: LaneKeep,
 ) -> std::result::Result<(crate::engine::mem_report::MemReport, u64), String> {
     report_of(&planned_layout(lanes, max_ctx, fp8, kept).map_err(|e| e.to_string())?, fp8)
 }
@@ -1965,7 +2027,15 @@ fn report_of(layout: &BatchLayout, fp8: bool) -> std::result::Result<(crate::eng
             crate::verified::HbmCat::CatKv,
             super::engine::PREFIX_PART,
             "sliding-window caches at kept prompt positions",
-            slot_bytes(&layout.kept),
+            slot_bytes(&layout.kept) - slot_bytes(&layout.kept[layout.slots() * layout.lanes as usize..]),
+        );
+    }
+    if !layout.shelves.is_empty() {
+        mem_report.add(
+            crate::verified::HbmCat::CatKv,
+            "kv-park",
+            "prompts parked beside the lanes (--prefix-park-gb)",
+            layout.shelf_bytes(),
         );
     }
     let accounted = mem_report.total_bytes();
@@ -2053,6 +2123,12 @@ impl LaneEngine for BatchEngine {
     fn keep(&mut self, slot: usize) -> Result<()> {
         BatchEngine::keep(self, slot)
     }
+    fn shelves(&self) -> Shelves {
+        BatchEngine::shelves(self)
+    }
+    fn park(&mut self, lane: usize, shelf: usize, rows: usize, state: Option<[usize; 2]>) -> Result<()> {
+        BatchEngine::park(self, lane, shelf, rows, state)
+    }
     fn copies(&mut self, work: Copies) -> Result<()> {
         let lease = &self.owner.lease;
         direct_host::with_copies(&mut self.session, &[self.hbm], &|| lease.before_program().map_err(|e| e.to_string()), work)
@@ -2119,13 +2195,20 @@ impl BatchLaneServer {
             lanes,
             cfg.max_ctx as u32,
             fp8.as_ref(),
-            cfg.prefix_slots,
+            LaneKeep::of(cfg, KV_CHUNK.into()),
             parent,
         )
         .map_err(|e| e.to_string())?;
         let ledger = engine.hbm_ledger();
         let hosts = engine.host_sides().map_err(|e| e.to_string())?;
-        let lanes = LaneLoop::new(&engine).with_host(hosts);
+        let contents = || engine.contents();
+        let files = Files::open(cfg.prompt_store.as_ref(), hosts.as_deref(), contents, prompt::EVERY, |store, of| {
+            let values8 = engine.layout.model.as_ref().is_some_and(|m| m.values8);
+            let weights = direct_files::weights(&check_cfg, spec.fp8_weights);
+            Ok(vec![prompt::store(store, of, &kernels_dir, &cfg.model_dir, &weights, values8)?])
+        })
+        .map_err(|e| e.to_string())?;
+        let lanes = LaneLoop::new(&engine).with_host(hosts).with_files(files);
         Ok(Self { engine, lanes, ledger })
     }
 
@@ -2445,8 +2528,8 @@ mod tests {
             );
 
             let req_fp8 = BatchLayout::required_hbm_bytes_mode(lanes, ctx, true).unwrap();
-            let (report_fp8, total_fp8) = plan_report_batch_mode(lanes, ctx, true, 0).unwrap();
-            assert_eq!(total_fp8, serving_bytes_batch_mode(lanes, ctx, true, 0).unwrap());
+            let (report_fp8, total_fp8) = plan_report_batch_mode(lanes, ctx, true, LaneKeep::default()).unwrap();
+            assert_eq!(total_fp8, serving_bytes_batch_mode(lanes, ctx, true, LaneKeep::default()).unwrap());
             assert!(report_fp8.matches_plan(total_fp8));
             assert_eq!(total_fp8, req_fp8 + crate::engine::direct_owner::STOCK_RESERVE);
             assert!(report_fp8.totals()[3] > 0);
@@ -2626,8 +2709,8 @@ mod tests {
             let LaneAttn::Paged { chunks } = lane_context(lanes, u64::from(ctx)).unwrap() else { panic!() };
             for fp8 in [false, true] {
                 let req = BatchLayout::required_hbm_bytes_mode(lanes, ctx, fp8).unwrap();
-                let (report, total) = plan_report_batch_mode(lanes, ctx, fp8, 0).unwrap();
-                assert_eq!(total, serving_bytes_batch_mode(lanes, ctx, fp8, 0).unwrap());
+                let (report, total) = plan_report_batch_mode(lanes, ctx, fp8, LaneKeep::default()).unwrap();
+                assert_eq!(total, serving_bytes_batch_mode(lanes, ctx, fp8, LaneKeep::default()).unwrap());
                 assert!(report.matches_plan(total));
                 assert!(total < 90 * (1u64 << 30), "{lanes} x {ctx} fp8={fp8}: {:.2} GiB", gib(total));
                 let layout = BatchLayout::build_mode(0x1001_6000_8000_0000, req, lanes, ctx, fp8).unwrap();
@@ -2949,7 +3032,8 @@ mod tests {
     fn kept_positions_have_places_behind_the_lanes_own_layout() {
         for fp8 in [false, true] {
             let (lanes, ctx) = (3u32, 40_960u32);
-            let (bare, kept) = (planned_layout(lanes, ctx, fp8, 0).unwrap(), planned_layout(lanes, ctx, fp8, 4).unwrap());
+            let four = LaneKeep { slots: 4, ..LaneKeep::default() };
+            let (bare, kept) = (planned_layout(lanes, ctx, fp8, LaneKeep::default()).unwrap(), planned_layout(lanes, ctx, fp8, four).unwrap());
             let rings = kept.model.as_ref().unwrap().rings[0];
             let pairs = kept.kept_pairs();
             assert_eq!((pairs.len(), bare.kept_pairs().len()), (12, 0));
@@ -2972,13 +3056,36 @@ mod tests {
             // The lanes' own spans are where they are without them, and the report names the rest.
             assert_eq!(bare.kv_spans(), kept.kv_spans());
             assert_eq!(kept.total_bytes, (bare.total_bytes + 12 * rings.bytes()).next_multiple_of(4096));
-            let (report, total) = plan_report_batch_mode(lanes, ctx, fp8, 4).unwrap();
+            let (report, total) = plan_report_batch_mode(lanes, ctx, fp8, four).unwrap();
             assert_eq!((report.total_bytes(), report.part_bytes(super::super::engine::PREFIX_PART)), (total, 12 * rings.bytes()));
-            assert_eq!(total, serving_bytes_batch_mode(lanes, ctx, fp8, 4).unwrap());
+            assert_eq!(total, serving_bytes_batch_mode(lanes, ctx, fp8, four).unwrap());
+
+            // Shelves lie behind them all: whole chunks of the paged caches and one position each.
+            let with = LaneKeep { shelves: 2, rows: 2 * u64::from(KV_CHUNK), ..four };
+            let shelved = planned_layout(lanes, ctx, fp8, with).unwrap();
+            assert_eq!((shelved.slots(), shelved.kept.len()), (4, 14));
+            assert_eq!(shelved.kept[..12], kept.kept[..]);
+            assert_eq!(shelved.lane_rows().unwrap()[2].slots.len(), 4);
+            let mut own: Vec<Span> = shelved.kept.clone();
+            for shelf in lanes..lanes + 2 {
+                for c in 0..2 {
+                    let (there, here) = (shelved.stage_pairs(shelf, Some(c)).unwrap(), shelved.stage_pairs(0, Some(c)).unwrap());
+                    assert!(there.iter().zip(&here).all(|(a, b)| a.0 == b.0) && there.len() == here.len());
+                    own.extend(there.iter().map(|p| p.1));
+                }
+                assert!(shelved.stage_pairs(shelf, Some(2)).is_err());
+            }
+            assert!(shelved.stage_pairs(lanes + 2, Some(0)).is_err());
+            own.sort_by_key(|s| s.address());
+            assert!(own.windows(2).all(|w| w[0].address() + w[0].bytes() == w[1].address()));
+            assert_eq!(own[0].address(), bare.base + bare.total_bytes);
+            let (report, total) = plan_report_batch_mode(lanes, ctx, fp8, with).unwrap();
+            assert_eq!((report.total_bytes(), report.part_bytes("kv-park")), (total, shelved.shelf_bytes()));
+            assert_eq!(shelved.total_bytes, (kept.total_bytes + shelved.shelf_bytes()).next_multiple_of(4096));
         }
         let single = BatchLayout::build_attn(0x1001_6000_8000_0000, 64 << 30, 4, 8192, false, LaneAttn::Single).unwrap();
         let bytes = single.total_bytes;
-        let single = single.keeping(4).unwrap();
+        let single = single.keeping(LaneKeep { slots: 4, ..LaneKeep::default() }).unwrap();
         assert_eq!((single.total_bytes, single.kept.len()), (bytes, 0));
     }
 

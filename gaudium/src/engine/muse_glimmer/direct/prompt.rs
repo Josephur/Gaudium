@@ -9,8 +9,9 @@ use super::{
 };
 use crate::{
     engine::{
+        direct_files::{self, Contents, Disk},
         direct_host::SavedRows,
-        direct_prefix::{park_from, slot_bytes, Disk, Linear, Rows, Snapshots, MAX_SLOTS},
+        direct_prefix::{park_from, slot_bytes, Linear, Rows, Snapshots, MAX_SLOTS},
         qwen3::{
             park_tier::{ParkPlan, ParkReport},
             prefix_cache::{Plan, PrefixCache},
@@ -59,7 +60,7 @@ pub(super) fn rows(layout: &ModelLayout) -> Rows {
 /// values of both heads side by side, FP8 ones paired within 256 rows (`mg_attn_prep` `-DV8`).
 // TODO(rusty-bends-overhaul): a saved row range holds the values of exactly its tokens: `block` is
 // a multiple of the rows the prep kernel permutes, and `row_bytes` is the layout's.
-fn host_rows(layout: &ModelLayout) -> [SavedRows; 2] {
+pub(super) fn host_rows(layout: &ModelLayout) -> [SavedRows; 2] {
     let full = layout.layers.iter().enumerate().filter(|&(l, _)| is_full_layer(l));
     saved_rows(full.map(|(_, s)| (s.k_cache, s.v_cache)), layout.values8)
 }
@@ -117,20 +118,38 @@ fn kv_format(values8: bool) -> &'static str {
     if values8 { "BF16 keys, FP8 values (scaled by layer, rows paired in blocks of 256)" } else { "BF16 keys, BF16 values" }
 }
 
-/// Prompts of this load on disk (`--prompt-store`), keyed by all that decides the bytes behind a
-/// prompt tile but the tokens. `weights`: the formats of the target's and the drafter's.
+/// Rows between the positions that a load of one lane and one of several can both go on from.
+pub(super) const EVERY: u64 = TILE as u64;
+
+/// What a file holds of a prompt, of one lane or of several: the caches in `rows`, and the sliding
+/// window's rings and the drafter's in `rings`.
+pub(super) fn contents(rows: Vec<SavedRows>, rings: &[Span]) -> Contents {
+    let (target, drafter) = rings.split_at(rings.len().min(1));
+    Contents { rows, group: PREFILL_ROWS.into(), state: target.to_vec(), drafter: drafter.to_vec() }
+}
+
+/// The store of a load's prompts, keyed by all that decides the bytes behind a prompt tile but the
+/// tokens. `weights`: the format of the target's. A pair of 512-row tiles writes what the two write
+/// one after the other, so loads of any lanes share their files.
 // TODO(rusty-bends-overhaul): two loads of one build with equal keys write the same bytes for the
 // same prompt.
-pub(super) fn disk(resident: &ResidentModel, cfg: &Config, kernels: &Path, target: &Path, draft: Option<&Path>, weights: String) -> Result<Disk> {
-    let (live, rows) = (resident.layout.rings.clone(), rows(&resident.layout));
-    let mut key = Disk::identity("Muse Glimmer Direct 1", kernels, &["GAUDIUM_DIRECT_"], target, draft)?;
+pub(super) fn store(cfg: &Config, of: &Contents, kernels: &Path, target: &Path, weights: &str, values8: bool) -> Result<Store> {
+    let mut key = direct_files::identity("Muse Glimmer Direct 2", kernels, &["GAUDIUM_DIRECT_"], target)?;
     key.extend([
-        ("prompt tiles", if resident.has_prefill_pair() { "pairs of 512 rows" } else { "512 rows" }.into()),
-        ("weights", weights),
-        ("K/V", kv_format(resident.layout.values8).into()),
-        ("layout", Disk::layout(&live, &rows)?),
+        ("prompt tiles", "512 rows".into()),
+        ("weights", weights.into()),
+        ("K/V", kv_format(values8).into()),
+        ("layout", of.layout()),
     ]);
-    Disk::new(vec![Store::new(cfg, Key(key))], vec![resident.hbm], live, rows)
+    Ok(Store::new(cfg, Key(key)))
+}
+
+/// Prompts of this load of one lane on disk (`--prompt-store`). `weights`: the formats of the
+/// target's and the drafter's.
+pub(super) fn disk(resident: &ResidentModel, cfg: &Config, kernels: &Path, target: &Path, draft: Option<&Path>, weights: &[String; 2]) -> Result<Disk> {
+    let of = contents(host_rows(&resident.layout).into(), &resident.layout.rings);
+    let store = store(cfg, &of, kernels, target, &weights[0], resident.layout.values8)?.with_drafter(of.drafter(draft, &weights[1])?);
+    Disk::new(vec![store], vec![resident.hbm], of)
 }
 
 pub(super) struct Prompt<'a> {

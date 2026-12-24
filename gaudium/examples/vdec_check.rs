@@ -6,7 +6,11 @@
 //! of a card that a child process has open. Needs the card; one opener at a time.
 //! `vdec_check damage <file> <rounds>` decodes copies with random damage, and checks after each that
 //! the whole file still decodes to the same frames.
+//! `vdec_check check <file>` reads the CABAC slices of an H.264 file as the check before a core does.
+//! `vdec_check fuzz <file> <rounds> <dir>` does so with damaged copies, and writes those that pass to
+//! the folder. `vdec_check flips <file> <dir>` changes every bit once instead. None needs a card.
 //! `vdec_check features` prints the words that say what a core was built with.
+//! `VDEC_SEED` picks other damage; `VDEC_WARM=<file,file>` are good files that are decoded first.
 //! `VDEC_CORES` is the mask of cores (default 1, or all nine for `track`), `VDEC_EVERY=n` keeps one
 //! frame of n.
 
@@ -15,7 +19,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Instant;
 
-use gaudium::media::native::{decode_track, loan, NativeDecoder, NativeVdec};
+use gaudium::media::native::{check_h264, decode_track, loan, NativeDecoder, NativeVdec};
 use gaudium::media::{
     demux_video, HvldecApi, HvldecDecoder, HvldecSessionOptions, MediaCodec, MediaDecoder, MediaFrame,
 };
@@ -87,32 +91,103 @@ fn attempt(dev: &Arc<NativeVdec>, codec: MediaCodec, packets: &[Vec<u8>]) -> (u6
     (h.finish(), None)
 }
 
-fn damage(file: &str, rounds: u64) {
-    let (codec, packets) = packets(std::fs::read(file).expect("input file"));
-    let dev = Arc::new(NativeVdec::open(mask(1)).expect("card"));
-    let good = attempt(&dev, codec, &packets);
-    assert_eq!(good.1, None);
-    let mut seen = std::collections::BTreeMap::<String, usize>::new();
-    let mut x = 0x9e37_79b9_7f4a_7c15u64;
-    let mut next = |n: usize| {
+/// Numbers below the one that is given, the same in each run with the same `VDEC_SEED`.
+fn random() -> impl FnMut(usize) -> usize {
+    let seed = std::env::var("VDEC_SEED").map_or(0, |v| v.parse::<u64>().expect("VDEC_SEED is a number"));
+    let mut x = 0x9e37_79b9_7f4a_7c15u64 ^ (seed << 20);
+    move |n| {
         x ^= x << 13;
         x ^= x >> 7;
         x ^= x << 17;
         (x % n as u64) as usize
-    };
-    for round in 0..rounds {
-        let mut bad = packets.clone();
-        for _ in 0..1 + next(4) {
-            let k = next(bad.len());
-            // Half of the damage goes to the headers.
-            let most = if next(2) == 0 { bad[k].len() } else { bad[k].len().min(120) };
-            let at = next(most);
-            match next(4) {
-                0 => bad[k].truncate(at.max(5)),
-                1 => bad[k][at..].iter_mut().take(8).for_each(|b| *b = 0xff),
-                _ => bad[k][at] ^= 1 << next(8),
-            }
+    }
+}
+
+/// A copy with one to four damaged places, and what they are.
+fn damaged(packets: &[Vec<u8>], next: &mut impl FnMut(usize) -> usize) -> (Vec<Vec<u8>>, String) {
+    let mut bad = packets.to_vec();
+    let mut what = String::new();
+    for _ in 0..1 + next(4) {
+        let k = next(bad.len());
+        // Half of the damage goes to the headers.
+        let most = if next(2) == 0 { bad[k].len() } else { bad[k].len().min(120) };
+        let at = next(most);
+        let kind = next(4);
+        what += &format!(" packet {k} of {} bytes, {} at {at};", packets[k].len(), ["cut", "ff"].get(kind).unwrap_or(&"bit"));
+        match kind {
+            0 => bad[k].truncate(at.max(5)),
+            1 => bad[k][at..].iter_mut().take(8).for_each(|b| *b = 0xff),
+            _ => bad[k][at] ^= 1 << next(8),
         }
+    }
+    (bad, what)
+}
+
+fn check(file: &str) {
+    let (_, packets) = packets(std::fs::read(file).expect("input file"));
+    let t = Instant::now();
+    let r = check_h264(&packets);
+    let (s, bytes) = (t.elapsed().as_secs_f64(), packets.iter().map(Vec::len).sum::<usize>());
+    println!("{file}: {r:?}, {bytes} bytes in {:.1} ms, {:.0} Mbit/s", s * 1e3, bytes as f64 * 8e-6 / s);
+}
+
+/// Every single changed bit of a small file.
+fn flips(file: &str, dir: &str) {
+    let (_, packets) = packets(std::fs::read(file).expect("input file"));
+    let (mut n, mut passed) = (0, 0);
+    for k in 0..packets.len() {
+        for bit in 0..8 * packets[k].len() {
+            let mut bad = packets.clone();
+            bad[k][bit / 8] ^= 0x80 >> (bit % 8);
+            if check_h264(&bad).is_ok() {
+                passed += 1;
+                std::fs::write(format!("{dir}/{n}.264"), bad.concat()).expect("write");
+                println!("passed {n}: packet {k} of {} bytes, bit {bit}", packets[k].len());
+            }
+            n += 1;
+        }
+    }
+    println!("{file}: {n} damaged copies, {passed} passed, every bit once");
+}
+
+fn fuzz(file: &str, rounds: u64, dir: &str) {
+    let (_, packets) = packets(std::fs::read(file).expect("input file"));
+    check_h264(&packets).expect("the good file");
+    let mut next = random();
+    let (mut passed, mut longest) = (0, 0.0f64);
+    let mut seen = std::collections::BTreeMap::<String, usize>::new();
+    for round in 0..rounds {
+        let (bad, what) = damaged(&packets, &mut next);
+        let t = Instant::now();
+        let r = check_h264(&bad);
+        longest = longest.max(t.elapsed().as_secs_f64());
+        match r {
+            Ok(_) => {
+                passed += 1;
+                std::fs::write(format!("{dir}/{round}.264"), bad.concat()).expect("write");
+                println!("passed {round}:{what}");
+            }
+            Err(e) => *seen.entry(e.split(['(', ':']).last().unwrap().trim().chars().filter(|c| !c.is_ascii_digit()).collect()).or_default() += 1,
+        }
+    }
+    println!("{file}: {rounds} damaged copies, {passed} passed, longest check {:.1} ms, refused: {seen:?}", longest * 1e3);
+}
+
+fn damage(file: &str, rounds: u64) {
+    let (codec, packets) = packets(std::fs::read(file).expect("input file"));
+    let dev = Arc::new(NativeVdec::open(mask(1)).expect("card"));
+    for f in std::env::var("VDEC_WARM").iter().flat_map(|v| v.split(',')).filter(|f| !f.is_empty()) {
+        let (codec, packets) = self::packets(std::fs::read(f).expect("warm-up file"));
+        let e = attempt(&dev, codec, &packets).1;
+        eprintln!("warm-up {f}: {}", e.as_deref().unwrap_or("decoded"));
+    }
+    let good = attempt(&dev, codec, &packets);
+    assert_eq!(good.1, None);
+    let mut seen = std::collections::BTreeMap::<String, usize>::new();
+    let mut next = random();
+    for round in 0..rounds {
+        let (bad, what) = damaged(&packets, &mut next);
+        eprintln!("round {round}:{what}");
         let (_, e) = attempt(&dev, codec, &bad);
         let e = e.unwrap_or_else(|| "decoded".into());
         *seen.entry(e.split(['(', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9']).next().unwrap().trim().to_string()).or_default() += 1;
@@ -140,6 +215,9 @@ fn main() {
             return println!("{:x?}", dev.features().expect("feature words"));
         }
         ["damage", file, rounds] => return damage(file, rounds.parse().expect("a number")),
+        ["check", file] => return check(file),
+        ["flips", file, dir] => return flips(file, dir),
+        ["fuzz", file, rounds, dir] => return fuzz(file, rounds.parse().expect("a number"), dir),
         ["track", file, out] => return track(file, out),
         [backend, file, out] => (backend, file, out),
         _ => {

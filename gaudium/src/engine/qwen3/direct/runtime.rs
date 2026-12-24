@@ -1207,7 +1207,7 @@ impl Runner<'_> {
             .iter()
             .map(|&x| u16::from_le_bytes(x))
             .collect();
-        if row.len() as u64 != self.layout.geom.vocab || row.iter().any(|b| b & 0x7f80 == 0x7f80) {
+        if row.len() as u64 != self.layout.geom.vocab || !crate::logit_row::finite(&row) {
             return Err("invalid Direct logit row".into());
         }
         Ok(row)
@@ -1268,10 +1268,13 @@ fn plan(
     }
     if let Some(p) = lanes {
         use crate::verified::HbmCat::{CatCheckpoints, CatKv, CatScratch};
-        let [kv, state, work] = p.bytes;
+        let [kv, state, work, shelves] = p.bytes;
         report.add(CatKv, "lanes", "K/V of every lane, beside the one prompts are read in", kv);
         report.add(CatCheckpoints, "lanes", "recurrent state of every lane", state);
         report.add(CatScratch, "lanes", "step workspace and positions", work);
+        if shelves > 0 {
+            report.add(CatKv, PARK_PART, "prompts parked beside the lanes (--prefix-park-gb)", shelves);
+        }
     }
     if let Some(p) = park {
         report.add(crate::verified::HbmCat::CatKv, PARK_PART, "prompts parked beside the held one (--prefix-park-gb)", p.bytes());
@@ -2108,7 +2111,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
         lease.before_program()?;
         let (started, requests) = match (purpose, lanes) {
             (Work::Lanes { serve, .. }, Some(lanes)) => {
-                let mut server = batch::Server::new(&mut runner, lanes, &load.model, &load.rope, ledger)?;
+                let mut server = batch::Server::new(&mut runner, lanes, &load, ledger)?;
                 live.set_phase("idle", "ready");
                 serve(&mut server)?;
                 return runner.verify();
@@ -3078,9 +3081,10 @@ pub(super) fn may_be_tall(ctx: u64) -> bool {
     ctx > super::KV_CHUNK && step::row_split()
 }
 
-/// The load asks for prefix parking, or was told what to park.
+/// The load of one lane asks for prefix parking, or was told what to park (several lanes have shelves:
+/// `batch::Plan`).
 fn parks(cfg: &crate::engine::EngineConfig) -> bool {
-    cfg.park.is_some() || cfg.park_told.is_some_and(|(n, _)| n > 0)
+    cfg.lanes <= 1 && (cfg.park.is_some() || cfg.park_told.is_some_and(|(n, _)| n > 0))
 }
 
 /// The prefix parking of a load of `cfg`: what its parent told a worker, or what is asked

@@ -15,7 +15,7 @@ use super::{
     weights,
 };
 use crate::{
-    engine::{fp8_graph::WeightPrecision, EngineConfig, GenEngine, GenParams, GenReport},
+    engine::{direct_calibrate::Calibration, fp8_graph::WeightPrecision, EngineConfig, GenEngine, GenParams, GenReport},
     live_report::ProfileHandle,
     model_spec::ModelSpec,
     safetensors::SafetensorsStore,
@@ -160,6 +160,8 @@ struct Load {
     fp8: super::weights::packed::Fp8Source,
     ple_tier: crate::engine::qwen4_ple_tier::PleTier,
     ple_prefix_reserve: Option<u64>,
+    /// An FP8 calibration load reads its prompts and generates nothing.
+    calib: Option<Calibration>,
 }
 
 /// Resolve the requested weight formats before the card opens. FP8 codes
@@ -169,6 +171,8 @@ struct Load {
 // this load would not use is refused, never dropped.
 pub(super) fn direct_precision(cfg: &EngineConfig, spec: &mut ModelSpec, diagnostic: Option<&str>) -> Result<super::weights::packed::Fp8Source> {
     crate::engine::fp8_graph::require_bf16_or_converted(cfg, "Direct Qwen4")?;
+    // Direct runs the routed experts only: the formats and the table's sites are those of that form.
+    spec.moe_routed = true;
     if spec.fp8_quantized {
         return Err("Direct Qwen4 converts BF16 checkpoints to FP8; it does not read FP8 checkpoints".into());
     }
@@ -178,7 +182,7 @@ pub(super) fn direct_precision(cfg: &EngineConfig, spec: &mut ModelSpec, diagnos
     if let Some(name) = diagnostic {
         return Err(format!("{name} runs the diagnostic engine that reads one row a step: BF16 weights only. Leave it out for FP8").into());
     }
-    let act = super::super::resolve_q4_precision(cfg, spec)?;
+    let act = super::super::resolve_q4_formats(cfg, spec, true)?;
     if spec.fp8_weights && act.is_empty() {
         return Err("Direct Qwen4 FP8 weights need the activation scale table".into());
     }
@@ -190,18 +194,24 @@ pub(super) fn direct_precision(cfg: &EngineConfig, spec: &mut ModelSpec, diagnos
 // TODO(rusty-bends-overhaul): loads of other formats or other activation scales never have
 // equal names.
 fn stored_weights(cfg: &EngineConfig, spec: &ModelSpec) -> String {
-    let dense = crate::engine::direct_prefix::Disk::weights(cfg, spec.fp8_weights);
-    if spec.fp8_moe_experts && !spec.fp8_weights { format!("{dense} with FP8 experts") } else { dense }
+    let dense = crate::engine::direct_files::weights(cfg, spec.fp8_weights);
+    // (the experts scale their rows as they run: of the table only the layers it keeps count)
+    let kept: Vec<_> = spec.bf16_sites.iter().map(String::as_str).collect();
+    match (spec.fp8_weights, spec.fp8_moe_experts) {
+        (false, true) if kept.is_empty() => format!("{dense} with FP8 experts"),
+        (false, true) => format!("{dense} with FP8 experts except {}", kept.join(" ")),
+        _ => dense,
+    }
 }
 
 /// What a load says about the measured quality of its converted weights.
 pub(super) fn quality_note(spec: &ModelSpec) -> Option<&'static str> {
     match (spec.fp8_weights, spec.fp8_moe_experts) {
         (true, _) => Some(
-            "FP8 weights: perplexity is 2.9 % above BF16's. BF16 is the default",
+            "FP8 weights: another next token than BF16's at 8 % of the positions scored, no loss on 120 tasks. hybrid-moe-fp8 stays closer, BF16 is the default",
         ),
         (false, true) => Some(
-            "FP8 experts: perplexity is 0.7 % above BF16's. BF16 is the default",
+            "FP8 experts: another next token than BF16's at 6 % of the positions scored, no loss on 120 tasks. BF16 is the default",
         ),
         (false, false) => None,
     }
@@ -232,6 +242,7 @@ struct Engine {
     requests: Option<SyncSender<Request>>,
     worker: Option<JoinHandle<Reply<()>>>,
     teardown: Teardown,
+    calib: Option<Calibration>,
 }
 
 /// The opt-in generation backend. Keep the program set private to the same
@@ -283,6 +294,15 @@ pub(super) fn load_with_transport(
     remote: Option<Arc<super::worker::Remote>>,
 ) -> Reply<Box<dyn GenEngine>> {
     let synchronous = remote.is_some();
+    // TODO(rusty-bends-overhaul): a calibration measures an ordinary BF16 load that keeps no prompt.
+    let calib = Calibration::of(cfg, !matches!(cfg.precision, WeightPrecision::Bf16 | WeightPrecision::Auto))?;
+    let measured;
+    let cfg = if calib.is_some() {
+        measured = EngineConfig { fp8_calibrate: false, prefix_slots: 0, ..cfg.clone() };
+        &measured
+    } else {
+        cfg
+    };
     if cfg.q4_step_prefill {
         return Err("--q4-step-prefill requires Wave MME".into());
     }
@@ -315,7 +335,6 @@ pub(super) fn load_with_transport(
         return Err("--q4-direct needs one lane and a context that is a multiple of 4096 up to 1048576".into());
     }
     let mut spec = crate::engine::model_spec(&cfg.model_dir)?;
-    spec.moe_routed = true;
     let taps_here = remote.is_none() && nic.is_some();
     let diagnostic = options.diagnostic(cfg, readout.is_some(), resume.is_some(), taps_here);
     let fp8 = direct_precision(cfg, &mut spec, diagnostic).map_err(|e| e.to_string())?;
@@ -375,6 +394,7 @@ pub(super) fn load_with_transport(
         fp8,
         ple_tier: cfg.ple_tier.unwrap_or_default(),
         ple_prefix_reserve,
+        calib: calib.clone(),
     };
     let config = spec.clone();
     let worker = thread::Builder::new()
@@ -411,6 +431,7 @@ pub(super) fn load_with_transport(
         requests: Some(commands),
         worker: Some(worker),
         teardown,
+        calib,
     }))
 }
 
@@ -429,6 +450,9 @@ impl GenEngine for Engine {
     }
     fn prefix_stats(&self) -> Option<crate::engine::qwen3::prefix_cache::PrefixStats> {
         *self.stats.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn fp8_calibration(&self) -> Option<crate::engine::fp8_graph::ActCalibrator> {
+        self.calib.as_ref().map(Calibration::measured)
     }
     fn live_profile(&self) -> Option<ProfileHandle> {
         Some(self.profile.clone())
@@ -1187,6 +1211,7 @@ fn direct_launches_wait_for_token_delivery_and_observe_cancellation() {
         requests: Some(commands),
         worker: Some(worker),
         teardown: Teardown::default(),
+        calib: None,
     };
     let handle = engine.live_profile().unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -1245,6 +1270,7 @@ fn a_host_rejection_keeps_the_owner_but_a_device_failure_retires_it() {
         requests: Some(commands),
         worker: Some(worker),
         teardown: teardown.clone(),
+        calib: None,
     };
     let request = |engine: &mut Engine| {
         engine
@@ -1361,10 +1387,13 @@ fn token_layout_moves_fourteen_gathers_into_the_reported_step_buffers() {
     assert_eq!(new[3], old[3] + 14 * 2_228_224);
 }
 
+/// A load of FP8 weights over a folder that holds the model's description and its activation
+/// table, without a tensor.
 #[cfg(test)]
-fn fp8_request(dir: &Path) -> EngineConfig {
+pub(crate) fn fp8_request(dir: &Path) -> EngineConfig {
     use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
     std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("config.json"), crate::engine::qwen4::tests::SPEC_35B_JSON).unwrap();
     let act = dir.join("act.txt");
     let mut txt = String::new();
     for l in 0..40 {
@@ -1406,7 +1435,8 @@ fn fp8_formats_resolve_before_the_card() {
     let dir = std::env::temp_dir().join(format!("gaudium_q4_direct_fp8_{}", std::process::id()));
     let mut cfg = fp8_request(&dir);
     let (act, drafter) = (cfg.fp8_act.take(), cfg.spec.take());
-    let base = crate::engine::qwen4::tests::spec_35b();
+    // (every way in, one lane or many, hands over the model as its checkpoint describes it)
+    let base = ModelSpec { moe_routed: false, ..crate::engine::qwen4::tests::spec_35b() };
     let run = |cfg: &EngineConfig, spec: &ModelSpec| {
         let mut spec = spec.clone();
         direct_precision(cfg, &mut spec, None).map(|s| (s, spec.fp8_weights, spec.fp8_moe_experts))
@@ -1442,7 +1472,7 @@ fn fp8_formats_resolve_before_the_card() {
     }
     let refusal = direct_precision(&cfg, &mut base.clone(), Some("--profile-steps")).err().unwrap().to_string();
     assert!(refusal.starts_with("--profile-steps"), "{refusal}");
-    assert!(note(&cfg).unwrap().starts_with("FP8 weights: perplexity is 2.9 %"));
+    assert!(note(&cfg).unwrap().starts_with("FP8 weights: another next token than BF16's at 8 %"));
     cfg.precision = WeightPrecision::HybridMoeFp8;
     let (_, dense, experts) = run(&cfg, &base).unwrap();
     assert!(!dense && experts);
@@ -1457,12 +1487,25 @@ fn fp8_formats_resolve_before_the_card() {
     };
     let [bf16, fp8, hybrid] = [WeightPrecision::Bf16, WeightPrecision::Fp8, WeightPrecision::HybridMoeFp8].map(&mut stored);
     assert_eq!((bf16.as_str(), hybrid.as_str()), ("BF16", "BF16 with FP8 experts"));
+    // A table that keeps the experts of a layer in BF16 names another load too.
     let table = dir.join("act.txt");
-    std::fs::write(&table, std::fs::read_to_string(&table).unwrap().replace("L7_h 2 30.0", "L7_h 3 20.0")).unwrap();
+    let whole = std::fs::read_to_string(&table).unwrap();
+    std::fs::write(&table, whole.replace("L7_me 2 30.0", "L7_me bf16 30.0")).unwrap();
+    assert_eq!(stored(WeightPrecision::HybridMoeFp8), "BF16 with FP8 experts except L7_me");
+    std::fs::write(&table, whole.replace("L7_h 2 30.0", "L7_h 3 20.0")).unwrap();
     let other = stored(WeightPrecision::Fp8);
     assert!(fp8.starts_with("FP8, activation table ") && other.starts_with("FP8, ") && fp8 != other);
     cfg.precision = WeightPrecision::HybridMoeFp8;
-    assert!(note(&cfg).unwrap().starts_with("FP8 experts: perplexity is 0.7 %"));
+    assert!(note(&cfg).unwrap().starts_with("FP8 experts: another next token than BF16's at 6 %"));
+    // The experts scale their rows as they run, so the table of a calibration on this engine has no
+    // sites of theirs. Both formats take it.
+    std::fs::write(&table, whole.lines().filter(|l| !l.contains("_me ")).map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+    cfg.fp8_act = act.clone();
+    for (precision, dense) in [(WeightPrecision::Fp8, true), (WeightPrecision::HybridMoeFp8, false)] {
+        cfg.precision = precision;
+        let (src, runs_dense, experts) = run(&cfg, &base).unwrap();
+        assert_eq!((src.act.len(), runs_dense, experts), (160, dense, true));
+    }
     // Native FP8 checkpoints and an FP8 head fail.
     let mut native = base.clone();
     native.fp8_quantized = true;

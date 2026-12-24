@@ -145,6 +145,29 @@ pub(super) fn units(b: &[u8]) -> Vec<&[u8]> {
     out
 }
 
+/// The payload of a whole unit without emulation prevention bytes. Refuses what no encoder writes: a
+/// start code inside, or a prevention byte where none is needed.
+pub(super) fn payload(b: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(b.len());
+    let (mut i, mut from) = (0, 0);
+    while i + 3 <= b.len() {
+        if b[i + 2] > 3 {
+            i += 3;
+        } else if b[i] == 0 && b[i + 1] == 0 {
+            if b[i + 2] < 3 || b.get(i + 3).is_some_and(|&n| n > 3) {
+                return Err("damaged H.264: bytes that cannot be inside a slice".into());
+            }
+            out.extend_from_slice(&b[from..i + 2]);
+            from = i + 3;
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    out.extend_from_slice(&b[from..]);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

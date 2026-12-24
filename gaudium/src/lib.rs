@@ -26,11 +26,13 @@ pub mod ghost;
 pub mod gguf;
 pub mod grammar;
 pub mod heap_meter;
+pub mod host_clock;
 pub mod hostmem;
 pub mod json;
 pub mod kernels;
 pub mod live_profile;
 pub mod live_report;
+mod logit_row;
 pub mod logprobs;
 pub mod media;
 pub mod mme;
@@ -57,6 +59,7 @@ pub mod tokenizer;
 pub mod weight_compare;
 pub mod tree;
 pub mod vision;
+mod wide;
 
 /// The crate version, then the commit the build was given in `GAUDIUM_BUILD_COMMIT`, if any: what
 /// `gaudium --version` prints and the web page shows.

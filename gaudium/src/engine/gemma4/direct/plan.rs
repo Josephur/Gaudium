@@ -6,6 +6,7 @@
 //! memory plan the parent checks before it asks for the card, and at the session's arena for
 //! the programs. A context that does not fit is refused with its byte count.
 use crate::core::kv_cache::KV8_TABLE_LEN;
+use crate::engine::direct_lanes::LaneKeep;
 use crate::engine::gemma4::{G4Dims, G4NormMode, G4_CHUNK};
 use crate::model_spec::ModelSpec;
 use g2cf_exec::arena::{Arena, Span};
@@ -886,13 +887,15 @@ pub(crate) struct LaneBytes {
     pub(crate) kv_ring: u64,
     /// The rings at kept prompt positions.
     pub(crate) kept: u64,
+    /// The shelves: whole chunks of the global caches, and the rings at one position each.
+    pub(crate) park: u64,
     /// The step's buffers, up to a whole page.
     pub(crate) work: u64,
 }
 
 impl LaneBytes {
     pub(crate) fn total(&self) -> u64 {
-        self.kv_global + self.kv_ring + self.kept + self.work
+        self.kv_global + self.kv_ring + self.kept + self.park + self.work
     }
 }
 
@@ -908,22 +911,24 @@ pub(crate) struct LaneLayout {
     pub(crate) picks: Span,
     /// What the host writes for a step: the positions, then the tokens.
     pub(crate) inputs: Span,
-    /// The rings of the kept positions, lane after lane.
+    /// The rings of the kept positions, lane after lane, then those of each shelf.
     pub(crate) kept: Vec<Span>,
+    /// The first chunks of the global caches ([`super::reuse::rows`]) of each parked prompt.
+    pub(crate) shelves: Vec<Vec<Span>>,
     pub(crate) bytes: LaneBytes,
     pub(crate) base: u64,
 }
 
 impl LaneLayout {
-    /// The bytes `lanes` lanes with `kept` positions each take beside `one`.
-    pub(crate) fn plan(one: &Layout, lanes: u32, kept: u64) -> Result<Self, String> {
+    /// The bytes `lanes` lanes that keep `kept` take beside `one`.
+    pub(crate) fn plan(one: &Layout, lanes: u32, kept: LaneKeep) -> Result<Self, String> {
         Self::build(one, lanes, kept, PLAN_BASE, u64::MAX)
     }
 
     /// Lays the lanes out from `base` on, in an allocation of `room` bytes.
     // TODO(rusty-bends-overhaul): no byte of a lane's caches, attention rows, cursor or kept rings is
-    // another lane's.
-    pub(crate) fn build(one: &Layout, lanes: u32, kept: u64, base: u64, room: u64) -> Result<Self, String> {
+    // another lane's or a shelf's, and a shelf has whole chunks of every global cache.
+    pub(crate) fn build(one: &Layout, lanes: u32, kept: LaneKeep, base: u64, room: u64) -> Result<Self, String> {
         if lanes == 0 || lanes > MAX_ROWS {
             return Err(format!("Gemma 4 Direct runs up to {MAX_ROWS} lanes, not {lanes}"));
         }
@@ -938,8 +943,13 @@ impl LaneLayout {
         let own = (0..lanes).map(|_| caches(&mut a, d, one.ctx)).collect::<Result<Vec<_>, _>>()?;
         bytes.kv_ring = own.iter().map(|c| c.rings.bytes()).sum();
         bytes.kv_global = own.iter().map(|c| c.global).sum();
-        let kept = (0..n * kept).map(|_| a.take(one.rings.bytes())).collect::<Result<Vec<_>, _>>()?;
-        bytes.kept = kept.iter().map(|s| s.bytes()).sum();
+        let of = super::reuse::rows(one);
+        let chunk = |c: &Span| c.bytes() / of.chunks * kept.rows.div_ceil(of.chunk_rows);
+        let shelves = (0..kept.shelves).map(|_| of.caches.iter().map(|c| a.take(chunk(c))).collect()).collect::<Result<Vec<Vec<_>>, _>>()?;
+        let own_kept = (n * kept.slots) as usize;
+        let kept = (0..kept.places(n)).map(|_| a.take(one.rings.bytes())).collect::<Result<Vec<_>, _>>()?;
+        bytes.kept = kept[..own_kept].iter().map(|s| s.bytes()).sum();
+        bytes.park = shelves.iter().flatten().chain(&kept[own_kept..]).map(|s| s.bytes()).sum();
         let cursors = a.take(n * LINE)?;
         let mut flow = one.tile[0].flow;
         // (behind the cursors: the host writes both at once)
@@ -965,7 +975,7 @@ impl LaneLayout {
             ..one.clone()
         };
         let total = a.used().next_multiple_of(4096);
-        bytes.work = total - bytes.kv_ring - bytes.kv_global - bytes.kept;
+        bytes.work = total - bytes.kv_ring - bytes.kv_global - bytes.kept - bytes.park;
         if total > room {
             return Err(format!("Gemma 4 Direct lanes of {total} bytes in {room}"));
         }
@@ -975,7 +985,7 @@ impl LaneLayout {
             Ok(Seat { dec: Decoder { kv: c.kv, seen: c.seen, ..one.dec.clone() }, acts, rings: c.rings })
         });
         let seats = seats.collect::<Result<_, _>>()?;
-        Ok(Self { step: layout, seats, cursors, picks, inputs, kept, bytes, base })
+        Ok(Self { step: layout, seats, cursors, picks, inputs, kept, shelves, bytes, base })
     }
 }
 

@@ -1,4 +1,5 @@
 mod block;
+mod calibrate;
 mod confidence;
 mod image;
 mod kept;
@@ -1852,7 +1853,7 @@ impl Resident<'_, '_> {
         target: &Path,
         draft: Option<&Path>,
     ) -> Result<()> {
-        use crate::{engine::direct_prefix::Disk, prompt_store::{Key, Store, FLAG_DIR}};
+        use crate::{engine::direct_files::{self, Contents, Disk}, prompt_store::{Key, Store, FLAG_DIR}};
         if !self.kept.enabled() {
             eprintln!("[gaudium] saved prompts: off ({FLAG_DIR} needs a kept prompt position, and this load keeps none)");
             return Ok(());
@@ -1864,19 +1865,26 @@ impl Resident<'_, '_> {
             Proposer::Seed(_) | Proposer::Lanes => Default::default(),
         };
         let lane = self.kept.lane().ok_or("a kept position without its lane")?;
-        let live = kept::live(model, s.buf.ids.span(), &plan.layout, &spans, lane.span())?;
-        let rows = kept::rows(model, &plan.layout, plan.max_ctx)?;
-        let mut key = Disk::identity("Qwen4 Direct 2", kernels, &["GAUDIUM_DIRECT_", "GAUDIUM_Q4_DIRECT_"], target, draft)?;
+        let of = Contents {
+            rows: kept::saved_rows(model, &plan.layout, self.spec.n_kv_heads, plan.max_ctx)?,
+            group: kept::SAVED_GRID,
+            state: kept::live(model, s.buf.ids.span(), &plan.layout, &[], lane.span())?,
+            drafter: spans,
+        };
+        let drafter = of.drafter(draft, "as the target's")?;
+        let mut key = direct_files::identity("Qwen4 Direct 3", kernels, &["GAUDIUM_DIRECT_", "GAUDIUM_Q4_DIRECT_"], target)?;
         key.extend([
+            // (the target's state has a drafter's replay in it: a load takes only its own drafter's files)
+            ("drafter", draft.map_or(Ok("none".into()), |d| direct_files::fingerprint(d, false))?),
             ("prompt tiles", kept::tiles(s.pairs.iter().map(|p| (p.plan.rows, p.commits || p.plan.prompt_only)))),
             ("weights", format!("{weights}, {} bytes", plan.layout.weights)),
-            ("layout", Disk::layout(&live, &rows)?),
+            ("layout", of.layout()),
         ]);
         if s.in_place > 0 {
             key.push(("positions read in place", s.in_place.to_string()));
         }
         let areas = [&[s.buf.model, s.buf.ids, lane][..], &areas].concat();
-        self.kept.set_disk(Disk::new(vec![Store::new(cfg, Key(key))], areas, live, rows)?);
+        self.kept.set_disk(Disk::new(vec![Store::new(cfg, Key(key)).with_drafter(drafter)], areas, of)?);
         Ok(())
     }
 

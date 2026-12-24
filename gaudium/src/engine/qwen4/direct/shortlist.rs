@@ -29,10 +29,10 @@ use crate::{
     core::budget::bounded_top_k,
     engine::{qwen4::sample_settings, GenParams},
     fp8::bf16_to_f32,
+    logit_row::Near,
     sampler::{
-        bits_of_key, draw_candidates, key_ceil, key_of_bits, mexp, reduce64, search_step,
-        val_of_key, DevSampleParams, SampleResult, SearchState, BLK, DELTA, F_GREEDY, F_MINP,
-        F_TOPP, NEG, NIT, NTH, PINF,
+        bits_of_key, draw, key_ceil, key_of_bits, search_step, totals, val_of_key, DevSampleParams,
+        SampleResult, SearchState, DELTA, F_GREEDY, F_MINP, F_TOPP, NEG, NIT, PINF,
     },
 };
 use g2cf_exec::{
@@ -761,10 +761,9 @@ fn sample_entries(
         max_logit: m,
         ..SearchState::default()
     };
+    let listed = Near { ids: Vec::new(), logits: bits.iter().map(|&b| bf16_to_f32(b)).collect() };
     for round in 0..NIT {
-        st = search_step(round, st, dev, true, |tv, _| {
-            tv.map(|t| bits.iter().filter(|&&b| bf16_to_f32(b) >= t).count() as f32)
-        });
+        st = search_step(round, st, dev, true, |tv, phase_b| totals(vocab, &listed, m, inv_t, tv, phase_b));
     }
     let k_a = st.lo;
     let thr_a = val_of_key(k_a);
@@ -773,61 +772,16 @@ fn sample_entries(
         return ShortlistOutcome::Fallback(FallbackReason::TiedOrTruncatedSupport);
     }
 
-    // All tokens in `0..vocab` with `l >= thr_a` are inside `row[..n]`.
-    // Sort by strictly ascending token ID to match `sampler::block_partial` and `sample_row`.
-    let mut active = Vec::with_capacity(n);
-    for i in 0..n {
-        let l = bf16_to_f32(bits[i]);
-        if l >= thr_a {
-            active.push((ids[i] as usize, l));
-        }
-    }
-    active.sort_unstable_by_key(|&(v, _)| v);
+    // All tokens in `0..vocab` with `l >= thr_a` are inside `row[..n]`, by ascending ID as in a
+    // whole row.
+    let mut active: Vec<(u32, f32)> = ids.iter().map(|&id| id as u32).zip(listed.logits).filter(|e| e.1 >= thr_a).collect();
+    active.sort_unstable_by_key(|e| e.0);
+    let (ids, logits) = active.into_iter().unzip();
+    let mut near = Near { ids, logits };
 
-    // Phase B (rounds NIT..2*NIT): exact top_p reduction matching `sampler::search_round` bit-for-bit.
+    // Phase B (rounds NIT..2*NIT): the whole row's top_p search, whose other tokens add nothing.
     for round in NIT..2 * NIT {
-        st = search_step(round, st, dev, true, |tv, _| {
-            let mut tot = [0.0f32; NTH];
-            let mut cursor = 0usize;
-            while cursor < active.len() {
-                let b = active[cursor].0 / BLK;
-                let mut end = cursor + 1;
-                while end < active.len() && active[end].0 / BLK == b {
-                    end += 1;
-                }
-                let block_items = &active[cursor..end];
-                cursor = end;
-                // Skip blocks whose block_max < tv[0] (identical to `bmax >= tv[0]` because tv[0] >= thr_a > tail_max).
-                if !block_items.iter().any(|&(_, l)| l >= tv[0]) {
-                    continue;
-                }
-                let rem = vocab.saturating_sub(b * BLK);
-                let nv = (rem / 128).min(8);
-                let tail_start = b * BLK + nv * 128;
-                let mut acc = [[0.0f32; 64]; NTH];
-                for &(v, l) in block_items {
-                    let lane = if v < tail_start {
-                        ((v - b * BLK) % 128) / 2
-                    } else {
-                        (v - tail_start) % 64
-                    };
-                    let mut x = (l - m) * inv_t;
-                    if x < -30.0 {
-                        x = -30.0;
-                    }
-                    let w = mexp(x);
-                    for (acc_row, &t_val) in acc.iter_mut().zip(tv.iter()) {
-                        if l >= t_val {
-                            acc_row[lane] += w;
-                        }
-                    }
-                }
-                for j in 0..NTH {
-                    tot[j] += reduce64(&acc[j]);
-                }
-            }
-            tot
-        });
+        st = search_step(round, st, dev, true, |tv, phase_b| totals(vocab, &near, m, inv_t, tv, phase_b));
     }
 
     let mut tau = st.lo;
@@ -843,7 +797,8 @@ fn sample_entries(
     if !thr.is_finite() || thr < thr_a || thr > m {
         return ShortlistOutcome::Fallback(FallbackReason::EmptySupport);
     }
-    let result = draw_candidates(active, dev, seq_pos, true, st, tau);
+    near.raise(thr);
+    let result = draw(&near, dev, seq_pos, true, st, tau);
     if !result.z_best.is_finite() || result.z_best <= NEG {
         return ShortlistOutcome::Fallback(FallbackReason::EmptySupport);
     }

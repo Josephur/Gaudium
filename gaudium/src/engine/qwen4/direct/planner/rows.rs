@@ -595,10 +595,12 @@ pub(in super::super) fn expert_field(pass: Pass, fp8: bool, part: Part) -> Strin
 // graph's per-expert capacity. Only the views consumed by `direct_experts` reach the device.
 // TODO(rusty-bends-overhaul): the checked spans bound every gather,
 // activation and conditional output. No unused graph alias survives.
-fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, pass: Pass, layers: usize, fp8: bool) -> Result<()> {
-    let expert = |name: &'a str| split_layer(name).and_then(|(_, f)| f.strip_prefix("mw_"));
-    let views: BTreeMap<String, u64> =
-        pass.parts(fp8).into_iter().map(|(part, bytes)| (expert_field(pass, fp8, part), bytes)).collect();
+fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, pass: Pass, layers: usize, spec: &ModelSpec) -> Result<()> {
+    let expert = |name: &'a str| split_layer(name).and_then(|(l, f)| Some((l, f.strip_prefix("mw_")?)));
+    let views = [false, true].map(|fp8| -> BTreeMap<String, u64> {
+        pass.parts(fp8).into_iter().map(|(part, bytes)| (expert_field(pass, fp8, part), bytes)).collect()
+    });
+    let of = |l: usize| &views[usize::from(spec.fp8_experts_at(l))];
     let mut reduced = Vec::new();
     let mut active = 0;
     for mut b in blocks.drain(..) {
@@ -607,8 +609,8 @@ fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, pass: Pass, layers:
             continue;
         }
         for (name, _, bytes) in b.members.drain(..) {
-            let field = expert(name).ok_or("missing expert layer")?;
-            let Some(&want) = views.get(field) else { continue };
+            let (l, field) = expert(name).ok_or("missing expert layer")?;
+            let Some(&want) = of(l).get(field) else { continue };
             if want > bytes {
                 return Err(format!("insufficient Direct grouped capacity for {name}"));
             }
@@ -622,7 +624,7 @@ fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, pass: Pass, layers:
             active += 1;
         }
     }
-    if active != layers * views.len() {
+    if active != (0..layers).map(|l| of(l).len()).sum::<usize>() {
         return Err(format!(
             "unexpected Direct grouped tensor count {active} at T{}",
             pass.rows
@@ -963,7 +965,7 @@ impl RowsPlan {
             }
             kept.push(b);
         }
-        grouped_workspace(&mut kept, direct_experts::pass(spec, rows), expert_layers(true), spec.fp8_moe_experts)?;
+        grouped_workspace(&mut kept, direct_experts::pass(spec, rows), expert_layers(true), spec)?;
         let end = if packed {
             packed_lifetimes(&nodes, &mut kept)?;
             DRAINED_SECTIONS * PACKED_PROGRAMS
@@ -1198,7 +1200,7 @@ impl RowsPlan {
             }
         }
         if direct_prompt && rows >= 32 {
-            grouped_workspace(&mut kept, direct_experts::pass(spec, rows), expert_layers(false), spec.fp8_moe_experts)?;
+            grouped_workspace(&mut kept, direct_experts::pass(spec, rows), expert_layers(false), spec)?;
         }
         let striped_indexer = direct_prompt && !super::indexer_fits(rows, max_ctx);
         if striped_indexer {
@@ -1309,7 +1311,7 @@ impl RowsPlan {
             let fp8 = plan.dense.iter().filter(|d| d.shape.operands != "bf16");
             let stay: Vec<Region> = fp8
                 .flat_map(|d| [d.operands[0].clone(), if d.shape.operands == "fp8_scaled" { Self::fp8_raw(&d.operands[2]) } else { d.operands[2].clone() }])
-                .chain((0..super::LAYERS).filter(|_| plan.layout.fp8_experts()).map(Self::fp8_words))
+                .chain((0..super::LAYERS).filter(|&l| plan.layout.fp8_experts(l)).map(Self::fp8_words))
                 .filter_map(|name| plan.activations.get(&name).copied())
                 .collect();
             // (at the longest contexts the index scores of one row fill the chip alone)
@@ -1444,7 +1446,7 @@ impl RowsPlan {
         // the grouped publisher. The routed staging capacity depends on
         // the width of a list, independent of the number of KV cursors.
         if rows > 8 {
-            grouped_workspace(&mut kept, direct_experts::pass(spec, rows), expert_layers(false), spec.fp8_moe_experts)?;
+            grouped_workspace(&mut kept, direct_experts::pass(spec, rows), expert_layers(false), spec)?;
         }
         let scratch_bytes = place(&mut kept, u64::MAX / 2)?;
         let mut activations = BTreeMap::new();
@@ -2102,7 +2104,7 @@ impl RowsPlan {
     pub(in super::super) fn weight_format(&self) -> &'static str {
         if self.dense.iter().any(|d| d.shape.operands != "bf16") {
             "FP8"
-        } else if self.layout.fp8_experts() {
+        } else if (0..super::LAYERS).any(|l| self.layout.fp8_experts(l)) {
             "HYBRID-MOE-FP8"
         } else {
             "BF16"
@@ -2146,9 +2148,9 @@ impl RowsPlan {
                 .bytes;
             staged.push((Self::fp8_raw(&output), bytes, sequence));
         }
-        let words = self.experts.parts(self.layout.fp8_experts()).into_iter().find(|p| p.0 == Part::Words);
-        if let Some((_, bytes)) = words {
-            staged.extend((0..super::LAYERS).map(|l| (Self::fp8_words(l), bytes, false)));
+        for l in 0..super::LAYERS {
+            let words = self.experts.parts(self.layout.fp8_experts(l)).into_iter().find(|p| p.0 == Part::Words);
+            staged.extend(words.map(|(_, bytes)| (Self::fp8_words(l), bytes, false)));
         }
         for (name, bytes, sequence) in staged {
             let size = bytes
@@ -2582,10 +2584,24 @@ impl Tile {
 #[cfg(test)]
 mod tests;
 
+impl RowsPlan {
+    /// What the matrices of an FP8 load multiply, by name with its features: the sites a calibration
+    /// reads after a step of this width. The programs of a prompt tile above 64 rows, and of a long
+    /// context, write over them on the way.
+    // TODO(rusty-bends-overhaul): every site keeps the rows its products read until the step ends.
+    pub(in super::super) fn calibration_sites(&self) -> Result<BTreeMap<String, u64>> {
+        if self.prompt_only || self.batched || self.striped_indexer || self.slot_spec.is_some() {
+            return Err(format!("a step of {} rows at context {} keeps no calibration sites", self.rows, self.max_ctx));
+        }
+        let read = self.dense.iter().filter(|d| crate::engine::fp8_graph::is_fp8_matrix(&d.operands[1]));
+        Ok(read.map(|d| (d.operands[0].clone(), d.shape.k)).collect())
+    }
+}
+
 impl Layout {
-    /// Whether the routed banks hold FP8 codes with stacked channel scales.
-    pub(in super::super) fn fp8_experts(&self) -> bool {
-        self.fixed.contains_key("L0_EW12_scale")
+    /// Whether the routed banks of layer `l` hold FP8 codes with stacked channel scales.
+    pub(in super::super) fn fp8_experts(&self, l: usize) -> bool {
+        self.fixed.contains_key(&format!("L{l}_EW12_scale"))
     }
     pub(in super::super) fn weights_iter(&self) -> impl Iterator<Item = (&str, u64)> + '_ {
         self.fixed

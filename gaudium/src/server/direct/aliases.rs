@@ -115,9 +115,13 @@ impl Route {
             Self::Q4Batch { .. } => validate_q4_batch(cfg)?,
             _ => (),
         }
-        let one_lane = matches!(self, Self::Glimmer { .. }) && cfg.lanes == 1;
-        if !one_lane && !matches!(self, Self::DSpine { .. } | Self::Qwen4 { .. } | Self::Gemma4 { .. }) {
-            crate::engine::option_support::check_direct(cfg, "this Direct engine")?;
+        // TODO(rusty-bends-overhaul): exactly the owners that open no prompt store are asked here.
+        match self {
+            Self::Q4Batch { .. } => crate::engine::option_support::check_direct(cfg, "several lanes of Direct Qwen4")?,
+            Self::Q3Batch { .. } | Self::Glimmer { .. } | Self::Gemma4 { .. } if !crate::engine::direct_lanes::stores(cfg.lanes) => {
+                crate::engine::option_support::check_direct(cfg, "several lanes with GAUDIUM_LANE_STORES=0")?
+            }
+            Self::DSpine { .. } | Self::Qwen4 { .. } | Self::Q3Batch { .. } | Self::Glimmer { .. } | Self::Gemma4 { .. } => (),
         }
         match self {
             Self::DSpine {
@@ -843,6 +847,8 @@ fn routes_of(
         if need_preflight && preflight {
             if let Some(ref p) = profile {
                 direct::worker::preflight(&h6, p)?;
+            } else if let Some(id) = ids.iter().find(|id| matches!(routes.get(*id), Some(Route::Q4Batch { .. }))) {
+                direct::worker::preflight_lanes().map_err(|e| format!("Direct alias {id}: {e}"))?;
             }
         }
     } else if reader.is_some() || schedule.is_some() {
@@ -1059,6 +1065,23 @@ mod tests {
             let routes = Comparison::Aliases(Routes::from([("batch".into(), route)]));
             assert_eq!(routes.host_readout("batch"), Some(true));
             assert_eq!(routes.host_readout("graph"), None);
+        }
+    }
+
+    /// Lanes that keep no prompt on disk yet refuse to be asked for it, before anything is loaded.
+    #[test]
+    fn lanes_without_a_prompt_store_refuse_one() {
+        let (h6, dir) = (PathBuf::from("unused"), std::env::temp_dir());
+        for (route, lanes) in [
+            (Route::Q4Batch { h6: h6.clone(), profile: None, bytes: 1 }, 2),
+        ] {
+            let cfg = Qwen3Config {
+                lanes,
+                max_ctx: 8192,
+                prompt_store: Some(crate::prompt_store::Config { dir: dir.clone(), save: None, limit: 1 << 30, any_build: false }),
+                ..Qwen3Config::new("missing".into(), "missing".into())
+            };
+            assert!(matches!(route.load(&cfg, None), Err(e) if e.contains("--prompt-store is not honoured")));
         }
     }
 

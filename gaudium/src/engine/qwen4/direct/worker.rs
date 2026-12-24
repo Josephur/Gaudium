@@ -182,6 +182,35 @@ pub(crate) fn preflight(h6: &Path, profile: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Refuses at the server's start several lanes whose worker would refuse the firmware it inherits
+/// from this process, because no profile was named for it.
+// TODO(rusty-bends-overhaul): lanes without a profile are served only if their worker's own offline
+// check of the firmware passes.
+pub(crate) fn preflight_lanes() -> Result<(), String> {
+    let run = Command::new("/proc/self/exe")
+        .args(["--q4-nic-profile", "preflight-lanes"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| e.to_string())?;
+    lanes_verdict(run.status.success(), &String::from_utf8_lossy(&run.stderr))
+}
+
+fn lanes_verdict(passed: bool, said: &str) -> Result<(), String> {
+    if passed {
+        return Ok(());
+    }
+    let why = said.lines().rev().find_map(|l| l.strip_prefix("NIC PROFILE FAIL: "));
+    Err(why.unwrap_or("several Qwen4 lanes need --q4-direct-nic <profile directory>: the check of the inherited firmware failed").into())
+}
+
+#[test]
+fn lanes_without_their_firmware_are_refused_by_the_name_of_the_setting() {
+    assert_eq!(lanes_verdict(true, "NIC PROFILE FAIL: no"), Ok(()));
+    let why = "several Qwen4 lanes need --q4-direct-nic <profile directory>: unverified";
+    assert_eq!(lanes_verdict(false, &format!("a note\nNIC PROFILE FAIL: {why}\n")), Err(why.into()));
+    assert!(lanes_verdict(false, "").unwrap_err().contains("--q4-direct-nic"));
+}
+
 pub(crate) fn start(
     cfg: &EngineConfig,
     h6: &Path,
@@ -193,7 +222,6 @@ pub(crate) fn start(
     if !crate::engine::mme_moe::v2_model(&spec) || spec.fp8_quantized {
         return Err("Direct worker requires a BF16 Qwen4-35B-A3B model".into());
     }
-    spec.moe_routed = true;
     decode::resolve_formats(cfg, &mut spec)?;
     crate::engine::qwen4_ple::plan_direct_ple_dir(
         &cfg.model_dir,

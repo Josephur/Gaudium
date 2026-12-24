@@ -809,10 +809,20 @@ impl Qwen4Ple {
         tier: PleTier,
         prefix_reserve: Option<u64>,
     ) -> Result<(), String> {
+        self.start_background_ram_with_host(layer_label, tier, prefix_reserve, None)
+    }
+
+    fn start_background_ram_with_host(
+        &self,
+        layer_label: usize,
+        tier: PleTier,
+        prefix_reserve: Option<u64>,
+        host_override: Option<HostMemory>,
+    ) -> Result<(), String> {
         let total_bytes = self
             .resident_bytes()
             .ok_or("PLE resident table size overflow")?;
-        let mem = super::qwen4_ple_ram::host_memory();
+        let mem = host_override.clone().unwrap_or_else(HostMemory::read);
         let ram_free = ple_storage::direct_ram_available(&mem, prefix_reserve);
         let reserve = ple_storage::direct_reserved_bytes(&mem, prefix_reserve);
         let plan = tier.direct_plan(total_bytes, ram_free, reserve, &mem.describe())?;
@@ -861,14 +871,38 @@ impl Qwen4Ple {
             shards: self.shards.clone(),
             files: Arc::clone(&self.files),
         };
-        let table = ResidentTable::open_or_start(
-            self.table_key.clone(),
-            backing,
-            Arc::clone(&self.activity),
-            plan.target_bytes,
-            prefix_reserve,
-            chunk_rows,
-        );
+        #[cfg(test)]
+        let table = match host_override {
+            Some(host) => ResidentTable::open_or_start_with_host(
+                self.table_key.clone(),
+                backing,
+                Arc::clone(&self.activity),
+                plan.target_bytes,
+                prefix_reserve,
+                chunk_rows,
+                host,
+            ),
+            None => ResidentTable::open_or_start(
+                self.table_key.clone(),
+                backing,
+                Arc::clone(&self.activity),
+                plan.target_bytes,
+                prefix_reserve,
+                chunk_rows,
+            ),
+        };
+        #[cfg(not(test))]
+        let table = {
+            let _ = host_override;
+            ResidentTable::open_or_start(
+                self.table_key.clone(),
+                backing,
+                Arc::clone(&self.activity),
+                plan.target_bytes,
+                prefix_reserve,
+                chunk_rows,
+            )
+        };
         let total_chunks = table.total_chunks();
         let _ = self.chunked.set(table);
         if (target_chunks as u64) < total_chunks {
@@ -1109,7 +1143,7 @@ impl Qwen4Ple {
         // Disk miss path: deduplicate, sort by (file, offset), and read in parallel so a step
         // waits for ~1 disk read RTT rather than 16 (or 128 for drafted tokens).
         let t_disk = Instant::now();
-        self.activity.note_disk_miss();
+        let _miss_guard = self.activity.begin_disk_miss();
         self.awake.touch();
         let miss_count = misses.len() as u64;
         misses.sort_unstable_by_key(|&(r, _)| r);
@@ -2059,13 +2093,14 @@ mod tests {
                 shards: part_table.shards.clone(),
                 files: Arc::clone(&part_table.files),
             };
-            let ram = Arc::new(ResidentTable::start(
+            let ram = Arc::new(ResidentTable::start_with_host(
                 backing,
                 Arc::clone(&part_table.activity),
                 one_chunk_mapped * 2,
                 Some(0),
                 chunk_rows,
                 false,
+                HostMemory::of_host(64 << 30),
             ));
             assert!(ram.wait_until_loaded(Duration::from_secs(10)));
             assert_eq!(ram.loaded_chunks(), 2);
@@ -2089,13 +2124,14 @@ mod tests {
                 shards: full_table.shards.clone(),
                 files: Arc::clone(&full_table.files),
             };
-            let ram_full = Arc::new(ResidentTable::start(
+            let ram_full = Arc::new(ResidentTable::start_with_host(
                 backing_full,
                 Arc::clone(&full_table.activity),
                 one_chunk_mapped * 4,
                 Some(0),
                 chunk_rows,
                 false,
+                HostMemory::of_host(64 << 30),
             ));
             assert!(ram_full.wait_until_loaded(Duration::from_secs(10)));
             assert_eq!(ram_full.loaded_chunks(), 4);
@@ -2133,8 +2169,11 @@ mod tests {
         let store = write_checkpoint(&dir, &cfg, true, RowDtype::Bf16);
         let t1 = Qwen4Ple::open(&dir, &store, PREFIX, &cfg, 0).unwrap();
         let t2 = Qwen4Ple::open(&dir, &store, PREFIX, &cfg, 0).unwrap();
-        t1.start_background_ram(1, "ram".parse().unwrap(), Some(0)).unwrap();
-        t2.start_background_ram(1, "ram".parse().unwrap(), Some(0)).unwrap();
+        let synthetic = HostMemory::of_host(64 << 30);
+        t1.start_background_ram_with_host(1, "ram".parse().unwrap(), Some(0), Some(synthetic.clone()))
+            .unwrap();
+        t2.start_background_ram_with_host(1, "ram".parse().unwrap(), Some(0), Some(synthetic))
+            .unwrap();
         let r1 = t1.chunked.get().unwrap();
         let r2 = t2.chunked.get().unwrap();
         assert!(Arc::ptr_eq(r1, r2));

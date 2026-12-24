@@ -19,7 +19,7 @@ use crate::engine::direct_batch_worker::{
 use crate::engine::direct_audio::{clip_ids, AudioInput, Clip};
 use crate::engine::direct_image::{image_ids, ImageLimits};
 use crate::engine::direct_owner::{self, Owner};
-use crate::engine::direct_prefix::{Disk, Snapshots};
+use crate::engine::{direct_files::Disk, direct_prefix::Snapshots};
 use crate::engine::qwen4::direct::device::Lease;
 use crate::engine::qwen3::prefix_cache::{ImageId, Plan, PrefixStats};
 use crate::engine::gemma4::audio::{paired_runs, MediaKind, MediaRun};
@@ -59,7 +59,7 @@ pub(crate) fn start_with_grant(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>
     // The worker opens what was admitted here, not what it would plan itself.
     let mut cfg = cfg.clone();
     cfg.prefix_slots = kept.slots;
-    cfg.park_told = Some(kept.park.map_or((0, 0), |p| (p.slots, p.slot_rows())));
+    cfg.park_told = Some(kept.parked());
     let vision = images.map(|(geo, _)| {
         // A request may hold what the image path plans for one.
         cfg.vision_max_tokens = geo.max_tokens;
@@ -501,7 +501,7 @@ pub(super) fn open_resident(cfg: &EngineConfig, h6: &Path, parent: Option<u32>) 
     let tapping = profile.as_deref().map(|profile| Tapping { profile, plan });
     let images = adm.images.as_ref().map(|(geo, z)| (geo.d, *z));
     let draft = adm.draft.as_ref().map(|(own, sizes)| (own, sizes.clone()));
-    let beside = Beside { bytes: adm.beside_bytes(), tapping, images, tower: adm.tower.clone(), hearing: adm.hearing.clone(), draft, fp8: adm.fp8.as_ref(), suppress: adm.suppress.clone(), lanes: adm.kept.lanes.map(|l| (l.0, adm.kept.slots)) };
+    let beside = Beside { bytes: adm.beside_bytes(), tapping, images, tower: adm.tower.clone(), hearing: adm.hearing.clone(), draft, fp8: adm.fp8.as_ref(), suppress: adm.suppress.clone(), lanes: adm.kept.lanes.map(|l| (l.0, l.1)) };
     let opened = Resident::open(&adm.spec, &adm.d, &cfg.model_dir, &cfg.kernels_dir, h6, adm.ctx, beside, &owner.live, &owner.lease);
     let resident = opened.map_err(|e| {
         owner.live.set_phase("idle", "Gemma 4 Direct load failed");

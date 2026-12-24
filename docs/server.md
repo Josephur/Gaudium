@@ -170,7 +170,7 @@ with H.264 in CABAC coding, which most H.264 files use. The card never
 decodes it: such a file gets HTTP 400. A file may hold H.264 in CAVLC
 coding (progressive), HEVC (Main and Main 10) or VP9 (profiles 0 and 2),
 with 8 or 10 bits a sample, 4:2:0, up to 4096 pixels a side. Each side
-must be larger than 64 pixels in VP9, 32 in HEVC and 16 in H.264. AV1,
+must be larger than 75 pixels in VP9, 32 in HEVC and 16 in H.264. AV1,
 VP8, interlaced video, 4:2:2, 4:4:4 and 12-bit samples are not decoded. A
 file that cannot be decoded gets HTTP 400 with the name of its format, and
 so does one whose samples add up to more bytes than the file, or whose

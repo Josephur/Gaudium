@@ -5,7 +5,8 @@
 //! threshold search, and identical 64-lane reduction tree as the Gaudi 2 TPC sampler kernels.
 
 use crate::core::budget::bounded_top_k;
-use crate::fp8::bf16_to_f32;
+use crate::logit_row::{Near, Row};
+use crate::wide::wide;
 
 pub const BLK: usize = 1024; // vocab block (8 bf16 vectors of 128 lanes)
 pub const NTH: usize = 16; // test thresholds per search round
@@ -242,22 +243,13 @@ pub fn key_ceil(f: f32) -> i32 {
     k
 }
 
-/// 64-lane butterfly reduction tree matching TPC `REDUCE64`.
-pub fn reduce64(a: &[f32; 64]) -> f32 {
-    let mut v = [0.0f32; 16];
-    for i in 0..16 {
-        let s1 = a[i] + a[16 + i];
-        let s2 = a[32 + i] + a[48 + i];
-        v[i] = s1 + s2;
-    }
-    let mut d = 8usize;
-    while d >= 1 {
-        let mut w = [0.0f32; 16];
-        for i in 0..16 {
-            w[i] = v[i] + v[i ^ d];
-        }
-        v = w;
-        d >>= 1;
+/// 64-lane butterfly reduction tree matching TPC `REDUCE64`, for one sum per threshold.
+#[inline(always)]
+fn reduce64(a: &[[f32; NTH]; 64]) -> [f32; NTH] {
+    let add = |a: &[f32; NTH], b: &[f32; NTH]| -> [f32; NTH] { std::array::from_fn(|j| a[j] + b[j]) };
+    let mut v: [[f32; NTH]; 16] = std::array::from_fn(|i| add(&add(&a[i], &a[16 + i]), &add(&a[32 + i], &a[48 + i])));
+    for d in [8, 4, 2, 1] {
+        v = std::array::from_fn(|i| add(&v[i], &v[i ^ d]));
     }
     v[0]
 }
@@ -319,93 +311,68 @@ pub struct SampleResult {
     pub z_second: f32,
 }
 
-fn block_max(logits_bf16: &[u16], b: usize) -> f32 {
-    let start = b * BLK;
-    let end = logits_bf16.len().min(start + BLK);
-    let mut mx = NEG;
-    for &bits in &logits_bf16[start..end] {
-        mx = mx.max(bf16_to_f32(bits));
-    }
-    mx
-}
-
-fn block_partial(
-    logits_bf16: &[u16],
-    b: usize,
-    tv: &[f32; NTH],
-    phase_b: bool,
-    m: f32,
-    inv_t: f32,
-) -> [f32; NTH] {
-    let mut acc = [[0.0f32; 64]; NTH];
-    let rem = logits_bf16.len().saturating_sub(b * BLK);
-    let nv = (rem / 128).min(8);
-    for q in 0..nv {
-        for h in 0..2 {
-            for k in 0..64 {
-                let v = b * BLK + 128 * q + 2 * k + h;
-                let l = bf16_to_f32(logits_bf16[v]);
-                let w = if phase_b {
-                    let mut x = (l - m) * inv_t;
-                    if x < -30.0 {
-                        x = -30.0;
-                    }
-                    mexp(x)
-                } else {
-                    1.0
-                };
-                for (acc_row, &t_val) in acc.iter_mut().zip(tv.iter()) {
-                    acc_row[k] += if l >= t_val { w } else { 0.0 };
-                }
+wide! {
+    /// How many of the entries each threshold lets through.
+    counts(logits: &[f32], tv: &[f32; NTH]) -> [f32; NTH] {
+        let mut n = [0i32; NTH];
+        for &l in logits {
+            for (n, &t) in n.iter_mut().zip(tv) {
+                *n += i32::from(l >= t);
             }
         }
+        n.map(|n| n as f32)
     }
-    // Handle any non-128-aligned tail in host unit tests gracefully
-    let tail_start = b * BLK + nv * 128;
-    let tail_end = logits_bf16.len().min((b + 1) * BLK);
-    for (offset, &bits) in logits_bf16[tail_start..tail_end].iter().enumerate() {
-        let l = bf16_to_f32(bits);
-        let lane = offset % 64;
-        let w = if phase_b {
-            let mut x = (l - m) * inv_t;
-            if x < -30.0 {
-                x = -30.0;
-            }
-            mexp(x)
-        } else {
-            1.0
+}
+
+wide! {
+    /// The weight `exp((l - m) / T)` of each entry, never below that of `-30`.
+    weights(logits: &[f32], m: f32, inv_t: f32) -> Vec<f32> {
+        let weight = |&l: &f32| {
+            let x = (l - m) * inv_t;
+            mexp(if x < -30.0 { -30.0 } else { x })
         };
-        for (acc_row, &t_val) in acc.iter_mut().zip(tv.iter()) {
-            acc_row[lane] += if l >= t_val { w } else { 0.0 };
-        }
+        logits.iter().map(weight).collect()
     }
-    let mut out = [0.0f32; NTH];
-    for j in 0..NTH {
-        out[j] = reduce64(&acc[j]);
-    }
-    out
 }
 
-fn search_round(
-    logits_bf16: &[u16],
-    round: usize,
-    prev: SearchState,
-    dev: &DevSampleParams,
-    trunc_active: bool,
-    bm: &[f32],
-) -> SearchState {
-    search_step(round, prev, dev, trunc_active, |tv, phase_b| {
+// TODO(rusty-bends-overhaul): the sums are those of the kernels, which add every entry of a block:
+// an entry below a threshold adds 0.0 to its lane, and a block without an entry adds 0.0.
+wide! {
+    /// The weight each threshold lets through, added in the order of the kernels: per block of
+    /// [`BLK`] entries in 64 lanes, the lanes by [`reduce64`], then the blocks. `near`: the entries
+    /// of a row of `n` that reach the lowest threshold, or more, and `w` their weights.
+    masses(n: usize, near: &Near, w: &[f32], tv: &[f32; NTH]) -> [f32; NTH] {
         let mut tot = [0.0f32; NTH];
-        for (b, &bmax) in bm.iter().enumerate() {
-            if bmax >= tv[0] || bmax.is_nan() {
-                let p16 = block_partial(logits_bf16, b, tv, phase_b, prev.max_logit, dev.f[0]);
-                for (t_slot, &p_val) in tot.iter_mut().zip(p16.iter()) {
-                    *t_slot += p_val;
+        let mut i = 0;
+        while i < near.ids.len() {
+            let start = near.ids[i] as usize / BLK * BLK;
+            // entries 2k and 2k + 1 of a vector of 128 share lane k; a tail runs in plain order
+            let whole = (n - start).min(BLK) / 128 * 128;
+            let mut acc = [[0.0f32; NTH]; 64];
+            while let Some(at) = near.ids.get(i).map(|&id| id as usize - start).filter(|&at| at < BLK) {
+                let lane = if at < whole { at % 128 / 2 } else { (at - whole) % 64 };
+                let (l, w) = (near.logits[i], w[i]);
+                for (sum, &t) in acc[lane].iter_mut().zip(tv) {
+                    *sum += if l >= t { w } else { 0.0 };
                 }
+                i += 1;
+            }
+            for (tot, part) in tot.iter_mut().zip(reduce64(&acc)) {
+                *tot += part;
             }
         }
         tot
-    })
+    }
+}
+
+/// What the thresholds of one search round let through of a row of `n` entries: the count, or in
+/// phase B the weight. `near` holds every entry that reaches the lowest threshold.
+pub(crate) fn totals(n: usize, near: &Near, m: f32, inv_t: f32, tv: &[f32; NTH], phase_b: bool) -> [f32; NTH] {
+    if phase_b {
+        masses(n, near, &weights(&near.logits, m, inv_t), tv)
+    } else {
+        counts(&near.logits, tv)
+    }
 }
 
 /// The dense sampler and a complete top-k support must use the same bracket
@@ -497,11 +464,13 @@ pub struct RowSupport {
     pub noise: bool,
     /// Final search state.
     pub state: SearchState,
-    /// Every 1024-token block's maximum.
-    pub block_max: Vec<f32>,
+    /// The tokens of the support, in the order of their ids.
+    pub near: Near,
 }
 
-/// The support threshold of one row exactly as the sampler kernels derive it: the block maxima,
+// TODO(rusty-bends-overhaul): the entries left out are below every threshold a later round tests
+// and below the final one: a round never lowers `lo`, and min-p only raises the threshold.
+/// The support threshold of one row exactly as the sampler kernels derive it: the largest logit,
 /// the 8 search rounds (when `searched`) and the min-p floor. `role` as in [`sample_row`].
 pub fn row_support(
     logits_bf16: &[u16],
@@ -516,46 +485,43 @@ pub fn row_support(
     let noise = !greedy && (role == 0 || coupled);
     let trunc_active = !greedy && (role == 0 || (coupled && dtrunc));
 
-    let nb = logits_bf16.len().div_ceil(BLK);
-    let mut bm = vec![NEG; nb];
-    let mut m = NEG;
-    for (b, slot) in bm.iter_mut().enumerate() {
-        let mx = block_max(logits_bf16, b);
-        *slot = mx;
-        m = m.max(mx);
-    }
+    let row = Row::new(logits_bf16);
+    let m = NEG.max(row.max());
+    // only what is this near the largest logit can be drawn
+    let window = if noise { key_ceil(m - dev.f[1]) } else { key_of(m) };
+    let mut near = row.from(val_of_key(window));
     let mut st = SearchState {
         max_logit: m,
         ..SearchState::default()
     };
+    let mut tau = window;
     if searched {
         for round in 0..(2 * NIT) {
-            st = search_round(logits_bf16, round, st, dev, trunc_active, &bm);
-        }
-    }
-    let tau = if !noise {
-        key_of(m)
-    } else {
-        let mut t = if trunc_active && searched {
-            st.lo
-        } else {
-            key_ceil(m - dev.f[1])
-        };
-        if trunc_active && (dev.i[3] & F_MINP) != 0 {
-            let km = key_ceil(m + dev.f[3]);
-            if km > t {
-                t = km;
+            let of = |tv: &[f32; NTH], phase_b| totals(logits_bf16.len(), &near, m, dev.f[0], tv, phase_b);
+            st = search_step(round, st, dev, trunc_active, of);
+            if trunc_active && st.lo > tau {
+                tau = st.lo;
+                // over several entries of plus infinity the search can end at a key that is no
+                // number: later rounds still weigh those entries, and the final cut drops them
+                let floor = val_of_key(tau);
+                if !floor.is_nan() {
+                    near.raise(floor);
+                }
             }
         }
-        t
-    };
+    }
+    if trunc_active && (dev.i[3] & F_MINP) != 0 {
+        tau = tau.max(key_ceil(m + dev.f[3]));
+    }
+    let thr = val_of_key(tau);
+    near.raise(thr);
     RowSupport {
         max_logit: m,
         tau_key: tau,
-        thr: val_of_key(tau),
+        thr,
         noise,
         state: st,
-        block_max: bm,
+        near,
     }
 }
 
@@ -568,41 +534,32 @@ pub fn sample_row(
     searched: bool,
 ) -> SampleResult {
     let sup = row_support(logits_bf16, dev, role, searched);
-    let blocks = logits_bf16.chunks(BLK).zip(sup.block_max.iter()).enumerate();
-    let candidates = blocks
-        .filter(|(_, (_, max))| !(**max < sup.thr))
-        .flat_map(|(b, (block, _))| {
-            block.iter().enumerate()
-                .map(move |(i, &bits)| (b * BLK + i, bf16_to_f32(bits)))
-        });
-    draw_candidates(candidates, dev, seq_pos, sup.noise, sup.state, sup.tau_key)
+    draw(&sup.near, dev, seq_pos, sup.noise, sup.state, sup.tau_key)
 }
 
-/// Candidates arrive in ascending vocabulary order. Keep the original IDs
-/// for both the position-keyed draw and deterministic tie breaking.
-pub(crate) fn draw_candidates(
-    candidates: impl IntoIterator<Item = (usize, f32)>,
-    dev: &DevSampleParams,
-    seq_pos: u32,
-    noise: bool,
-    st: SearchState,
-    tau: i32,
-) -> SampleResult {
-    let m = st.max_logit;
-    let inv_t = dev.f[0];
-    let thr = val_of_key(tau);
-    let rk = row_key(dev.i[1] as u32, dev.i[2] as u32, seq_pos);
+wide! {
+    /// What each token of a support scores in the draw at row key `rk`.
+    noisy(near: &Near, m: f32, inv_t: f32, rk: u32) -> Vec<f32> {
+        near.ids.iter().zip(&near.logits).map(|(&id, &l)| (l - m) * inv_t + gumbel(rk, id)).collect()
+    }
+}
+
+/// Draws from a support, whose tokens keep the ids of the vocabulary: they key the noise, and the
+/// lowest one wins a tie.
+pub(crate) fn draw(near: &Near, dev: &DevSampleParams, seq_pos: u32, noise: bool, st: SearchState, tau: i32) -> SampleResult {
+    let (m, inv_t) = (st.max_logit, dev.f[0]);
+    let scores = if noise {
+        noisy(near, m, inv_t, row_key(dev.i[1] as u32, dev.i[2] as u32, seq_pos))
+    } else {
+        near.logits.iter().map(|l| (l - m) * inv_t).collect()
+    };
     let mut best = NEG;
     let mut bi = 0usize;
     let mut best2 = NEG;
     let mut bi2 = None;
 
-    for (v, l) in candidates {
-        if l.is_nan() || l < thr {
-            continue;
-        }
-        let x = (l - m) * inv_t;
-        let z = if noise { x + gumbel(rk, v as u32) } else { x };
+    for (&v, z) in near.ids.iter().zip(scores) {
+        let v = v as usize;
         if z > best {
             if best > NEG {
                 best2 = best;
@@ -619,7 +576,7 @@ pub(crate) fn draw_candidates(
     SampleResult {
         token: bi,
         tau_key: tau,
-        thr,
+        thr: val_of_key(tau),
         state: st,
         z_best: best,
         second: bi2,
@@ -738,9 +695,12 @@ pub fn ds_cwalk(
 }
 
 #[cfg(test)]
+pub(crate) mod whole;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fp8::f32_to_bf16_rne;
+    use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 
     #[test]
     fn bf16_order_keys_strictly_monotone() {

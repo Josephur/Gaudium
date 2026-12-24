@@ -12,7 +12,7 @@
 //! budget is the server's `--cache-ram`, which the parent passes in [`BUDGET`].
 use super::qwen3::host_tier::{self, Copier, HostTier, LaneLayout, RowLayout, RowSet, Sums};
 use super::qwen3::prefix_cache::{HostStats, ImageId, PrefixCache};
-use crate::{cache_ram::SharedCache, hostmem};
+use crate::{cache_ram::{EngineId, SharedCache}, hostmem};
 use crate::synapse::xfer::{Piece, XferStats};
 use g2cf_exec::{
     arena::Span,
@@ -146,35 +146,49 @@ struct SessionPort<'a> {
     guard: Guard<'a>,
 }
 
+/// The allocation of `areas` (address and bytes each) that holds byte `dev`, where in it that is, and
+/// how many of the `bytes` bytes from there on lie in it. What moves together may cross from one
+/// allocation into its neighbour.
+// TODO(rusty-bends-overhaul): a range is only moved inside allocations that together hold all of it.
+fn within(areas: impl IntoIterator<Item = (u64, u64)>, dev: u64, bytes: u64) -> std::result::Result<(usize, u64, u64), String> {
+    areas
+        .into_iter()
+        .enumerate()
+        .find_map(|(i, (from, n))| dev.checked_sub(from).filter(|&at| at < n).map(|at| (i, at, bytes.min(n - at))))
+        .ok_or_else(|| "a saved range lies outside its allocations".into())
+}
+
 impl SessionPort<'_> {
-    /// The allocation that holds the range, and where in it.
-    // TODO(rusty-bends-overhaul): a range is only moved inside the allocation that holds all of it.
-    fn at(&self, dev: u64, bytes: u64) -> std::result::Result<(ResidentBuffer, u64), String> {
-        let end = dev.checked_add(bytes).ok_or("a saved range overflows")?;
-        self.areas
-            .iter()
-            .map(|a| (*a, a.span()))
-            .find(|(_, s)| dev >= s.address() && end <= s.address() + s.bytes())
-            .map(|(a, s)| (a, dev - s.address()))
-            .ok_or_else(|| "a saved range lies outside its allocations".into())
+    fn at(&self, dev: u64, bytes: u64) -> std::result::Result<(ResidentBuffer, u64, u64), String> {
+        let spans = self.areas.iter().map(|a| (a.span().address(), a.span().bytes()));
+        within(spans, dev, bytes).map(|(i, at, n)| (self.areas[i], at, n))
     }
 }
 
 impl Port for SessionPort<'_> {
-    fn read(&mut self, dev: u64, bytes: u64, out: &mut Vec<u8>) -> std::result::Result<(), String> {
-        (self.guard)()?;
-        let (area, at) = self.at(dev, bytes)?;
-        let take = |piece: &[u8]| {
-            out.extend_from_slice(piece);
-            Ok(())
-        };
-        self.session.consume_range(area, at, bytes, take).map_err(|e| e.to_string())
+    fn read(&mut self, mut dev: u64, mut bytes: u64, out: &mut Vec<u8>) -> std::result::Result<(), String> {
+        while bytes > 0 {
+            (self.guard)()?;
+            let (area, at, n) = self.at(dev, bytes)?;
+            let take = |piece: &[u8]| {
+                out.extend_from_slice(piece);
+                Ok(())
+            };
+            self.session.consume_range(area, at, n, take).map_err(|e| e.to_string())?;
+            (dev, bytes) = (dev + n, bytes - n);
+        }
+        Ok(())
     }
 
-    fn write(&mut self, dev: u64, data: &[u8]) -> std::result::Result<(), String> {
-        (self.guard)()?;
-        let (area, at) = self.at(dev, data.len() as u64)?;
-        self.session.upload_range(area, at, data).map_err(|e| e.to_string())
+    fn write(&mut self, mut dev: u64, mut data: &[u8]) -> std::result::Result<(), String> {
+        while !data.is_empty() {
+            (self.guard)()?;
+            let (area, at, n) = self.at(dev, data.len() as u64)?;
+            let (now, rest) = data.split_at(n as usize);
+            self.session.upload_range(area, at, now).map_err(|e| e.to_string())?;
+            (dev, data) = (dev + n, rest);
+        }
+        Ok(())
     }
 }
 
@@ -287,6 +301,20 @@ impl Summing {
     fn done(self, n: usize) -> (Sums, f64) {
         (self.pieces.into_iter().take(n).map(AtomicU64::into_inner).collect(), self.ns.into_inner() as f64 / 1e9)
     }
+}
+
+/// The checksum of a block of the store that pieces of `lens` bytes fill, from its bytes: what the
+/// store keeps when the card's copies fill it with the same pieces.
+// TODO(rusty-bends-overhaul): it equals the one a copy of the same bytes gives, whatever its order.
+pub(super) fn sum_block(data: &[u8], lens: &[usize]) -> Option<u64> {
+    let mut at = 0;
+    let sums: Vec<u64> = lens.iter().map(|&n| {
+        let own = &data[at..at + n];
+        at += n;
+        let atoms = own.chunks(ATOM as usize).enumerate();
+        atoms.fold(0u64, |all, (i, a)| all.wrapping_add(host_tier::mix64(i as u64 ^ host_tier::bytes_sum(a))))
+    }).collect();
+    host_tier::block_sum(&sums, 0, sums.len())
 }
 
 impl Parts {
@@ -459,6 +487,10 @@ impl HostSide {
         if budget == 0 {
             return Ok(None);
         }
+        if !super::direct_lanes::stores(lanes.len() as u64) {
+            eprintln!("[cache-ram] off for this engine: {}=0 keeps the prompts of several lanes in the lanes alone", super::direct_lanes::STORES);
+            return Ok(None);
+        }
         let sides = Self::lanes_of(budget, lanes, tile, &areas, &mut PortCopier(SessionPort { session, areas: &areas, guard }));
         // (a refused buffer leaves the card as it was; a failed copy taints the session, and the
         // load's next step reports that)
@@ -598,6 +630,13 @@ impl HostSide {
         Ok(())
     }
 
+    /// Copies of a mock card count as fast ones, however busy the machine is that runs the test.
+    #[cfg(test)]
+    pub(super) fn fast_copies(mut self) -> Self {
+        self.tier.set_rates(host_tier::Rates { to_host: 100 << 30, to_device: 100 << 30, ..Default::default() });
+        self
+    }
+
     /// The card holds something host memory lacks.
     pub(super) fn has_unsaved(&self) -> bool {
         self.tier.has_unsaved()
@@ -607,6 +646,33 @@ impl HostSide {
     pub(super) fn save(&mut self, copier: &mut dyn Copier, table: &PrefixCache, stop: &mut dyn FnMut() -> bool) -> Result<()> {
         self.tier.save(table, copier, stop)?;
         Ok(())
+    }
+
+    /// Whether a request with this prompt would have something of the held one saved before it begins,
+    /// and one slice of that save, of about `bytes`.
+    pub(super) fn saves_first(&self, table: &PrefixCache, prompt: &[i32], images: &[ImageId], wanted: bool) -> bool {
+        self.tier.saves_first(table, prompt, images, wanted)
+    }
+
+    pub(super) fn save_slice(&mut self, copier: &mut dyn Copier, table: &PrefixCache, bytes: u64) -> Result<()> {
+        Ok(self.tier.save_slice(table, copier, bytes)?)
+    }
+
+    /// The same for what comes back of a saved prompt: whether more than a slice of `bytes` is to be
+    /// copied into the lane, and one slice of it.
+    pub(super) fn restores_first(&mut self, table: &PrefixCache, prompt: &[i32], images: &[ImageId], wanted: bool, offer: u64, bytes: u64) -> bool {
+        self.tier.restores_first(table, prompt, images, wanted, offer, bytes)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn restore_slice(&mut self, copier: &mut dyn Copier, table: &mut PrefixCache, prompt: &[i32], images: &[ImageId], wanted: bool, offer: u64, bytes: u64) -> Result<()> {
+        Ok(self.tier.restore_slice(table, copier, prompt, images, wanted, offer, bytes)?)
+    }
+
+    /// The store the lanes share, and how this one's entries lie in it ([`HostTier::parts`]).
+    pub(super) fn shelf(&self) -> (&Arc<SharedCache>, EngineId, &RowSet, &[(u64, u64)]) {
+        let (id, rows, state) = self.tier.parts();
+        (&self.store, id, rows, state)
     }
 
     /// What the worker tells its server of its host memory.
@@ -676,6 +742,28 @@ mod tests {
             SavedRows { caches, chunk_rows: 4096, heads, row_bytes: row, block: 128 }.layout(tile).unwrap()
         };
         RowSet::new(vec![part(0, 2, 64), part(8 << 20, 1, 256)]).unwrap()
+    }
+
+    /// Allocations that touch are moved one after the other, and nothing outside them is.
+    #[test]
+    fn a_move_across_allocations_that_touch_is_cut_where_one_ends() {
+        // two that touch, listed in any order, and one apart from them
+        let areas = [(BASE + 4096, 8192), (BASE, 4096), (BASE + 16384, 128)];
+        let cut = |mut dev: u64, mut bytes: u64| {
+            let mut out = Vec::new();
+            while bytes > 0 {
+                let (i, at, n) = within(areas, dev, bytes)?;
+                out.push((i, at, n));
+                (dev, bytes) = (dev + n, bytes - n);
+            }
+            Ok::<_, String>(out)
+        };
+        assert_eq!(cut(BASE + 4000, 8288).unwrap(), [(1, 4000, 96), (0, 0, 8192)]);
+        assert_eq!(cut(BASE + 128, 256).unwrap(), [(1, 128, 256)]);
+        assert_eq!(cut(BASE + 16384, 128).unwrap(), [(2, 0, 128)]);
+        for (dev, bytes) in [(BASE + 4096, 8193), (BASE + 16384, 129), (BASE - 128, 128), (BASE + 12288, 128), (u64::MAX - 63, 128)] {
+            assert!(cut(dev, bytes).unwrap_err().contains("outside its allocations"), "{dev:#x}");
+        }
     }
 
     #[test]

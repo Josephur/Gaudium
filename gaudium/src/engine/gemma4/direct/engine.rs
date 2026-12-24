@@ -3,12 +3,12 @@
 use super::audio::AudioTower;
 use super::codes::CALIBRATE;
 use super::image::{sizes, tower};
-use super::plan::{check_context, dims, padded_hidden, prompt_layers, session_bytes, Draft, Extra, LaneBytes, LaneLayout, Layout, Soft};
+use super::plan::{check_context, dims, padded_hidden, prompt_layers, session_bytes, Draft, Extra, LaneBytes, LaneLayout, Layout, Soft, CHUNK};
 use super::reuse::{plan_kept, Kept};
 use super::runtime::{plan_for, report, EncoderBytes};
 use super::taps;
 use crate::engine::direct_audio::AudioInput;
-use crate::engine::direct_lanes::lanes_config;
+use crate::engine::direct_lanes::{lanes_config, LaneKeep};
 use crate::engine::direct_prefix::MAX_SLOTS;
 use crate::engine::direct_vit::{DirectVit, Tower};
 use crate::engine::fp8_onescale::Fp8Files;
@@ -138,11 +138,11 @@ fn lanes_of(cfg: &EngineConfig, d: &G4Dims, limit: u64, extra: &Extra, card: Opt
     let lanes = u32::try_from(cfg.lanes).map_err(|_| "too many lanes")?;
     let sized = |c: &EngineConfig| -> Reply<(u64, LaneBytes)> {
         let one = Layout::plan(d, check_context(c.max_ctx, limit)?, extra)?;
-        let own = LaneLayout::plan(&one, lanes, c.prefix_slots)?.bytes;
+        let own = LaneLayout::plan(&one, lanes, LaneKeep::of(c, CHUNK.into()))?.bytes;
         Ok((session_bytes(one.total()) + own.total(), own))
     };
-    let kept = lanes_config(cfg, card.unwrap_or(u64::MAX), cfg.prefix_slots.min(MAX_SLOTS), false, |c| Ok(sized(c)?.0)).map_err(|e| format!("Gemma 4 Direct: {e}"))?;
-    Ok(Some(Kept { slots: kept.prefix_slots, lanes: Some((lanes, sized(&kept)?.1)), ..Kept::default() }))
+    let kept = lanes_config(cfg, card.unwrap_or(u64::MAX), cfg.prefix_slots.max(cfg.prompt_store.is_some().into()).min(MAX_SLOTS), false, |c| Ok(sized(c)?.0)).map_err(|e| format!("Gemma 4 Direct: {e}"))?;
+    Ok(Some(Kept { slots: kept.prefix_slots, lanes: Some((lanes, LaneKeep::of(&kept, CHUNK.into()), sized(&kept)?.1)), ..Kept::default() }))
 }
 
 /// Refuses a decoder whose passes this backend does not have.
@@ -258,5 +258,29 @@ mod tests {
         let [weights, scratch] = DirectVit::hbm_split(&small).unwrap();
         assert!(weights < 400 * MIB && scratch < 1024 * MIB, "{weights} {scratch}");
         assert!(image::tower(&super::super::tests::geo(G4vKind::Unified, 280)).unwrap().is_none());
+    }
+
+    /// Shelves take what the card has left behind the lanes and their kept positions, and a worker that
+    /// is told them plans its parent's bytes.
+    #[test]
+    fn a_worker_plans_the_shelves_its_parent_settled() {
+        let d = dims(&b31()).unwrap();
+        let mut cfg = EngineConfig::new("model".into(), "kernels".into());
+        (cfg.lanes, cfg.max_ctx, cfg.prefix_slots) = (2, 32_768, 4);
+        let of = |cfg: &EngineConfig, card: u64| lanes_of(cfg, &d, 262_144, &Extra::default(), Some(card)).unwrap().unwrap();
+        let bare = of(&cfg, 97_536 * MIB);
+        assert_eq!((bare.parked(), bare.slots), ((0, 0), 4));
+        cfg.park = Some(crate::prefix_park::Config { bytes: 16 << 30, rows: 5000, copy: Default::default() });
+        let all = of(&cfg, 97_536 * MIB);
+        let (shelves, rows) = all.parked();
+        assert!(shelves > 1 && rows == 8192, "{shelves} of {rows}");
+        let (_, _, bytes) = all.lanes.unwrap();
+        assert!(bytes.park <= 16 << 30 && bytes.total() == bare.lanes.unwrap().2.total() + bytes.park);
+        // the least card for the lanes has no room for one, and the lanes keep what they had
+        let one = Layout::plan(&d, 32_768, &Extra::default()).unwrap();
+        let least = session_bytes(one.total()) + bare.lanes.unwrap().2.total();
+        assert_eq!((of(&cfg, least).parked(), of(&cfg, least).slots), ((0, 0), 4));
+        let told = EngineConfig { park: None, park_told: Some(all.parked()), prefix_slots: all.slots, ..cfg.clone() };
+        assert_eq!(of(&told, 97_536 * MIB).lanes, all.lanes);
     }
 }

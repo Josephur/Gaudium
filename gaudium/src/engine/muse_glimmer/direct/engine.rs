@@ -24,8 +24,10 @@ use crate::{
     engine::{
         direct_calibrate::Calibration,
         direct_image::{image_ids, image_runs, ImageLimits},
-        direct_prefix::{Disk, Snapshots},
+        direct_files,
+        direct_prefix::Snapshots,
         direct_vit::{DirectVit, Tower},
+        direct_wait::Wait,
         fp8_graph::{ActCalibrator, WeightPrecision},
         insight::direct::DirectPlan,
         lm_head::LmHeadPrecision,
@@ -237,13 +239,16 @@ fn kept_beside(cfg: &EngineConfig, profile: bool, usable: impl FnOnce() -> Optio
 /// one width. `card`: the HBM a load may plan.
 fn lanes_beside(cfg: &EngineConfig, card: u64) -> Reply<EngineConfig> {
     use super::batch::{lane_context, serving_bytes_batch_mode, LaneAttn};
+    use crate::engine::{direct_lanes::{self, LaneKeep}, qwen3::KV_CHUNK};
     let fp8 = matches!(cfg.precision, WeightPrecision::Fp8);
     let lanes = cfg.lanes as u32;
     // (lanes without tiles read a prompt row by row: they keep nothing to go on from)
     let tiles = matches!(lane_context(lanes, cfg.max_ctx)?, LaneAttn::Paged { .. });
+    // (a prompt on disk is a kept position)
+    let cfg = &EngineConfig { prefix_slots: cfg.prefix_slots.max(cfg.prompt_store.is_some().into()), ..cfg.clone() };
     let asked = if tiles { prompt::slots(cfg) } else { 0 };
-    crate::engine::direct_lanes::lanes_config(cfg, card, asked, false, |c| {
-        serving_bytes_batch_mode(lanes, c.max_ctx as u32, fp8, c.prefix_slots)
+    direct_lanes::lanes_config(cfg, card, asked, false, |c| {
+        serving_bytes_batch_mode(lanes, c.max_ctx as u32, fp8, LaneKeep::of(c, KV_CHUNK))
     })
 }
 
@@ -317,7 +322,7 @@ struct Load {
     /// Prompts parked beside the held one (`--prefix-park-gb`).
     park: Option<ParkPlan>,
     /// Prompts kept on disk (`--prompt-store`), and the weight formats their key names.
-    store: Option<(crate::prompt_store::Config, String)>,
+    store: Option<(crate::prompt_store::Config, [String; 2])>,
     prefix_stats: Stats,
     parent: Option<u32>,
     teardown: Teardown,
@@ -1033,7 +1038,7 @@ fn owner_loop(
             Ok(None)
         }
         Some((store, weights)) => {
-            prompt::disk(&resident, store, &load.kernels_dir, &load.model_dir, load.draft_dir.as_deref(), weights.clone()).map(Some)
+            prompt::disk(&resident, store, &load.kernels_dir, &load.model_dir, load.draft_dir.as_deref(), weights).map(Some)
         }
         None => Ok(None),
     };
@@ -1268,7 +1273,7 @@ pub fn serving_bytes_for(cfg: &EngineConfig, profile: bool) -> Reply<u64> {
             cfg.lanes as u32,
             cfg.max_ctx as u32,
             fp8,
-            cfg.prefix_slots,
+            crate::engine::direct_lanes::LaneKeep::of(cfg, crate::engine::qwen3::KV_CHUNK),
         );
     }
     let taps = tap_plan(cfg, profile)?;
@@ -1365,7 +1370,7 @@ pub(super) fn load_owner(
         store: match &cfg.prompt_store {
             Some(store) => {
                 crate::prompt_store::Store::check_dir(store)?;
-                Some((store.clone(), format!("{}; drafter {drafter:?}", Disk::weights(cfg, spec.fp8_weights))))
+                Some((store.clone(), [direct_files::weights(cfg, spec.fp8_weights), format!("{drafter:?}")]))
             }
             None => None,
         },
@@ -1450,11 +1455,12 @@ fn pump(
 ) -> Pumped {
     let mut generated: Vec<i32> = Vec::new();
     let mut host_err: Option<String> = None;
+    let mut wait = Wait::default();
     loop {
         if host.cancelled() {
             stop.store(true, Ordering::Relaxed);
         }
-        match events.recv_timeout(Duration::from_millis(10)) {
+        match wait.recv(events, Duration::from_millis(10)) {
             Ok(Ok(Event::Token(id))) => {
                 if track {
                     generated.push(id);
@@ -1508,6 +1514,8 @@ fn pump(
                     })
                 };
                 let _ = tx.send(picked);
+                // Every later token of this request is picked here too.
+                wait = Wait::new(true);
             }
             Ok(Ok(Event::Done(report))) => {
                 return match host_err {
@@ -1566,7 +1574,13 @@ fn row_pick(reply: &SyncSender<Reply<Event>>) -> super::sample::RowPick {
         }
         let (tx, rx) = mpsc::sync_channel(1);
         reply.send(Ok(Event::Pick(row, pos, tx))).map_err(gone)?;
-        rx.recv().map_err(gone)
+        let mut wait = Wait::new(true);
+        loop {
+            match wait.recv(&rx, Duration::from_secs(1)) {
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                token => return token.map_err(gone),
+            }
+        }
     })
 }
 
@@ -1752,7 +1766,8 @@ mod tests {
         // A saved prompt has the same rows and state whatever the context.
         let short = ModelLayout::required_hbm_bytes_for_ctx(Drafter::Absent, false, None, 32_768);
         let short = ModelLayout::build_for_ctx(PLAN_BASE, short, Drafter::Absent, false, None, 32_768).unwrap();
-        assert_eq!(Disk::layout(&l.rings, &rows).unwrap(), Disk::layout(&short.rings, &prompt::rows(&short)).unwrap());
+        let layout = |l: &ModelLayout| prompt::contents(prompt::host_rows(l).into(), &l.rings).layout();
+        assert_eq!(layout(&l), layout(&short));
         // A card too small for the asked arena beside the rest of the plan gets fewer slots.
         let fewer = prompt::park(&l, 4, None, Some(&ask), 1 << 30, Some((1 << 30) + slot + slot / 2));
         assert_eq!(fewer.unwrap().map(|p| p.slots), Some(1));
@@ -1977,7 +1992,7 @@ mod tests {
         for precision in [WeightPrecision::Bf16, WeightPrecision::Fp8] {
             let fp8 = matches!(precision, WeightPrecision::Fp8);
             let c = EngineConfig { max_ctx: 131_072, prefix_slots: 8, precision, ..cfg(2, None) };
-            let plan = |n| super::super::batch::serving_bytes_batch_mode(2, 131_072, fp8, n).unwrap();
+            let plan = |n| super::super::batch::serving_bytes_batch_mode(2, 131_072, fp8, crate::engine::direct_lanes::LaneKeep { slots: n, ..Default::default() }).unwrap();
             for (card, n) in [(plan(8), 8), (plan(8) - 1, 7), (plan(1), 1), (plan(1) - 1, 0), (plan(0), 0)] {
                 let kept = kept_beside(&c, false, || Some(card)).unwrap();
                 assert_eq!((kept.max_ctx, kept.prefix_slots), (131_072, n), "{card}");

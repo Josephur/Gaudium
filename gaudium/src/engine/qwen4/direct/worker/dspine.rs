@@ -601,7 +601,10 @@ impl Remote {
             .spec_info()
             .is_some_and(|info| info.method == "dfusion");
         loop {
-            let capture = match w.code()? {
+            w.stay_awake(false);
+            let command = w.code()?;
+            w.stay_awake(true);
+            let capture = match command {
                 CLOSE => return Ok(()),
                 GENERATE => false,
                 GENERATE_DFUSION => true,
@@ -831,6 +834,7 @@ impl Client {
         let shortlist_ok = self.kind == Kind::DFlash2
             && rows
             && super::super::shortlist::proves(p, VOCAB as u64);
+        w.stay_awake(rows);
         let base = p.insight.as_ref().map_or(0, InsightTap::base);
         let mut r = GenReport {
             prompt_tokens: prompt.len(),
@@ -1214,7 +1218,10 @@ impl Client {
                         && pin == 0
                         && (p.temperature > 0.0 || p.host_picked())
                     {
-                        r.method = format!("K=0 BF16 Direct-SCAL host T={:.2}", p.temperature);
+                        // (the worker names the weight format, only the parent knows the temperature)
+                        if let Some(head) = r.method.strip_suffix("readout") {
+                            r.method = format!("{head}T={:.2}", p.temperature);
+                        }
                     }
                     if progress.is_some_and(|(_, cached)| r.reused_tokens != cached as u64) {
                         return Err(bad("Direct prefix reuse disagrees with prefill"));
@@ -1892,7 +1899,7 @@ mod tests {
             }
             block(&mut w, 0, &[1])?;
             let mut r = GenReport {
-                method: "dfusion seed".into(),
+                method: if hot { "dfusion seed" } else { "K=0 FP8 Direct-SCAL host readout" }.into(),
                 prompt_tokens: 1,
                 generated_tokens: vec![1],
                 ..Default::default()
@@ -2036,6 +2043,8 @@ mod tests {
             assert_eq!(report.generated_tokens, [1]);
             assert_eq!(ids, [1]);
             assert_eq!((report.launches, report.drafted), (0, 0));
+            // (without a chain the report gets the temperature, and keeps the format it came with)
+            assert_eq!(report.method, if hot { "dfusion seed" } else { "K=0 FP8 Direct-SCAL host T=0.60" });
             let (result, state, ids) = exchange(Fault::UncommittedPick);
             assert!(result.is_err() && state != State::Idle);
             assert!(ids.is_empty());

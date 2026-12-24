@@ -1,10 +1,13 @@
 # Qwen4 Direct precision and expert dispatch screens
 
-**Keep BF16 for the target.** Packing the routed experts in FP8 saved
-29.88 GiB in the device plan and raised warm decode by 7.8%. It also
-broke three previously correct answers. Leaving the outer layers in
-BF16 narrowed the loss to one coding task. Counting only the number
-of passes would hide that regression.
+**FP8 weights lose nothing measurable on tasks.** BF16 passed 101 of 120
+coding, math, JSON and tool tasks, full FP8 105 and experts-only FP8 107.
+All three found every passkey in prompts of up to 120,130 tokens. The plan
+shrinks from 75.41 GiB to 44.04 (full FP8) or 45.28 GiB (experts only) at
+131,072 positions. FP8 replies differ from BF16's, so BF16 stays the
+default. See [the larger sample](#fp8-on-a-larger-sample). The two screens
+of eight prompts further down came first and are too small to rank the
+formats.
 
 ## One-lane throughput
 
@@ -62,9 +65,184 @@ perplexity increased, and its 2.5% gain including prefill fell below
 the performance threshold. Neither candidate advanced to full-length
 qualification.
 
+## FP8 on a larger sample
+
+One HL-225, one load per format, 2026-12-23. K/V, recurrent state, the
+prediction head and the drafter are BF16 (state FP32) in every form.
+
+### Tasks and passkeys
+
+120 tasks with one right answer each (`tools/quality/tasks.py`), greedy,
+thinking off, up to 768 tokens, DFlash2. Then eight prompts with five
+labelled passkeys each, at depths of 2, 25, 50, 75 and 97 %.
+
+| Weights | Code | Math | JSON | Tools | All | Passkeys at 8,125 / 32,157 / 120,130 tokens |
+|---|---:|---:|---:|---:|---:|---:|
+| BF16 | 26/30 | 36/36 | 18/30 | 21/24 | 101/120 | 20/20, 15/15, 5/5 |
+| Full FP8 | 27/30 | 36/36 | 19/30 | 23/24 | 105/120 | 20/20, 15/15, 5/5 |
+| Experts-only FP8 | 27/30 | 36/36 | 23/30 | 21/24 | 107/120 | 20/20, 15/15, 5/5 |
+
+Full FP8 lost 4 tasks that BF16 passes and gained 8; experts-only FP8 lost 2
+and gained 8. Changes this small in both directions show no loss, and no
+gain either. Most JSON misses are sums done without thinking.
+
+### Token by token
+
+`--score-rows` wrote the logits of 9,921 forced positions per form at K=0,
+and `tools/quality/rows.py` compared them with BF16's: 3,813 positions of
+BF16's own greedy replies to 16 chat prompts, 4,400 of six texts framed as
+replies, and the suite's 1,708 plain ones. A second BF16 load gave the same
+logits at every position. A near tie is a position where BF16's own top
+token led the other choice by at most 0.25 logits.
+
+| Weights | Same top token | Differ | Near ties among them | Mean KL | Change in NLL (std. error) | Perplexity ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| Full FP8 | 92.4 % | 753 | 325 | 0.0503 | +0.0188 (0.0036) | 1.0189 |
+| Experts-only FP8 | 94.1 % | 581 | 301 | 0.0353 | +0.0090 (0.0029) | 1.0090 |
+
+**The 81.6 % of the first run belongs to that one reply.** It scored 256
+positions of a single piece of free prose, where many words fit almost
+equally well. The same prompt is the first of the 16 here, on a newer build.
+On that reply even a load with one small matrix rounded to FP8, out of 300,
+stays below 90 %:
+
+| Same top token on BF16's own reply to | Full FP8 | Experts-only FP8 | One 512 x 2,048 matrix of layer 0 |
+|---|---:|---:|---:|
+| the prompt of the first run (free prose) | 85.5 % | 89.1 % | 89.1 % |
+| "Write the opening of a detective story" | 84.0 % | 88.3 % | 87.1 % |
+| the other 14: code, maths, JSON, lists, explanations | 89.8 to 98.8 % | 94.0 to 99.2 % | 94.1 to 100 % |
+| all 16, 3,813 positions | 94.0 % | 96.0 % | 96.3 % |
+
+**The perplexity loss is on text that BF16 wrote.** Such text favours BF16 by
+construction. On the other 6,108 positions the NLL changes by −0.0018
+(standard error 0.0049) with full FP8 and by −0.0045 (0.0041) with the
+experts only.
+
+### Where the difference comes from
+
+These loads kept BF16 programs and gave them weights rounded to FP8 and back,
+so activations stayed exact.
+
+| Weights rounded, the rest BF16 | Same top token | Mean KL | Change in NLL (std. error) |
+|---|---:|---:|---:|
+| Routed experts | 94.6 % | 0.0311 | +0.0118 (0.0028) |
+| All dense matrices | 93.9 % | 0.0371 | +0.0127 (0.0030) |
+| `W_o`, the attention output, of every layer | 94.4 % | 0.0329 | +0.0105 (0.0029) |
+| Attention inputs | 94.6 % | 0.0294 | +0.0094 (0.0028) |
+| Shared expert | 94.9 % | 0.0274 | +0.0090 (0.0025) |
+| One 512 x 2,048 matrix of layer 0 | 94.9 % | 0.0264 | +0.0120 (0.0025) |
+| The same matrix of layer 20 | 98.1 % | 0.0050 | +0.0027 (0.0011) |
+
+It is the conversion of the weights. Rounding the experts' activations as well
+only moves the experts' KL from 0.0311 to 0.0353.
+
+The parts do not add up. Any one kind of matrix, or a single small matrix at
+the start, already gives more than half of what all 300 give together. An
+error grows on its way through the layers, and errors from many places
+overlap. So there is no small group of matrices to blame, and taking one out
+helps in proportion to its size:
+
+| Full FP8 with these in BF16 | More HBM | Same top token | Mean KL | Change in NLL (std. error) |
+|---|---:|---:|---:|---:|
+| none | | 92.4 % | 0.0503 | +0.0188 (0.0036) |
+| layer 0 | 0.78 GiB | 92.7 % | 0.0477 | +0.0208 (0.0036) |
+| layers 0 to 3 | 3.13 GiB | 93.5 % | 0.0456 | +0.0170 (0.0033) |
+| layers 0 to 7 | 6.27 GiB | 93.9 % | 0.0394 | +0.0134 (0.0030) |
+| shared expert | 0.10 GiB | 92.7 % | 0.0474 | +0.0161 (0.0035) |
+| attention inputs | 0.81 GiB | 93.3 % | 0.0463 | +0.0154 (0.0033) |
+| `W_o` | 0.32 GiB | 93.5 % | 0.0409 | +0.0116 (0.0032) |
+| all dense matrices: the experts-only form | 1.24 GiB | 94.1 % | 0.0353 | +0.0090 (0.0029) |
+
+`W_o` gives the most for its size. `gaudium --fp8-keep core <table> <new table>`
+writes an activation table that keeps it in BF16
+([quality guide](../../quality.md)).
+
+**New activation scales change nothing.** `--fp8-calibrate` on the Direct
+engine read 24 other texts (61,076 rows) in two and a half minutes, loading
+included. Of its 160 scales 105 are those of the table in use, 47 are one step
+coarser, 7 one step finer, and one differs by more. Full FP8 with them has the
+same top token at 92.7 % of the positions, a KL of 0.0504 and an NLL change of
++0.0202 (0.0037). The old table clips nothing on these texts either.
+
+### Speed
+
+One rented HL-225 on PCIe x8, 2026-12-24, one lane at 131,072 positions, K/V
+in BF16, greedy. Every prompt ran twice in one load and only the second pass
+counts, so that the n-gram table came from memory and not from the server's
+disk. Nothing came from a prompt cache, and both passes gave the same reply.
+Each form was loaded twice, the second time in the opposite order; both
+values are shown. The 16 short prompts have 37 to 74 tokens and the replies
+up to 256.
+
+| Weights, with DFlash2 | HBM plan (GiB) | First token (ms) | Writes (tok/s) | ms/step | Tokens/step |
+|---|---:|---:|---:|---:|---:|
+| BF16 | 75.41 | 54, 55 | 225, 225 | 10.66, 10.66 | 2.53 |
+| Experts-only FP8* | 45.28 | 51, 51 | 228, 231 | 10.40, 10.29 | 2.54 |
+| Full FP8 with `W_o` in BF16* | 44.36 | 51, 51 | 239, 240 | 10.22, 10.17 | 2.59 |
+| Full FP8 | 44.04 | 50, 50 | 238, 237 | 10.12, 10.18 | 2.60 |
+
+\* The first and the third load. Other work on the server disturbed the second
+one, which wrote at 211 tok/s with the experts only and at 209 with `W_o` in
+BF16.
+
+| Reads a prompt of (tok/s) | 8,125 | 32,157 | 120,130 tokens |
+|---|---:|---:|---:|
+| BF16 | 4,182, 4,293 | 4,354, 4,427 | 3,702, 3,710 |
+| Experts-only FP8 | 4,517, 4,504 | 4,560, 4,561 | 3,780, 3,790 |
+| Full FP8 with `W_o` in BF16 | 4,586, 4,627 | 4,688, 4,664 | 3,888, 3,874 |
+| Full FP8 | 4,897, 4,857 | 5,004, 4,981 | 4,085, 4,084 |
+
+Without a drafter the forms write at 156 (BF16), 159 (full FP8), 155 (`W_o`
+in BF16) and 155 tok/s (experts only), one load each.
+
+A later build keeps the n-gram table in host memory. The replies are the same,
+token for token. One load each, with DFlash2:
+
+| Weights | First token (ms) | Writes (tok/s) | ms/step | Reads 8,125 | 32,157 | 120,130 tokens (tok/s) |
+|---|---:|---:|---:|---:|---:|---:|
+| BF16 | 53 | 232 | 10.34 | 4,273 | 4,356 | 3,641 |
+| Experts-only FP8 | 50 | 241 | 9.89 | 4,515 | 4,590 | 3,768 |
+| Full FP8 | 49 | 245 | 9.81 | 4,906 | 4,983 | 4,095 |
+
+Eight lanes of 4,096 positions worked through the 120 tasks without a drafter:
+
+| Weights | HBM plan (GiB) | ms/step | A lane writes (tok/s) | All lanes, prompts included in the time (tok/s) |
+|---|---:|---:|---:|---:|
+| BF16 | 73.92 | 22.84 | 40.7 | 217 |
+| Experts-only FP8 | 43.79 | 21.21 | 43.7 | 238 |
+| Full FP8 | 42.55 | 21.15 | 43.9 | 245 |
+
+**Which form to take.** All of them save 30 GiB or more. Full FP8 is the fast
+one: it reads prompts 10 to 17 % faster than BF16 and writes 5 % faster with
+the drafter. The experts-only form stays closest to BF16 and needs no
+activation table, but it gains only 2 to 8 % on prompts. With `W_o` in BF16
+the model writes as fast as in full FP8; its prompt speed and its perplexity
+lie in between.
+
+### Rounding with error compensation: not kept
+
+Here every column of a matrix makes up for the rounding of the columns before
+it, weighted by the covariance of the layer's real inputs. An FP32 run on the
+CPU recorded them over 24,576 tokens of 24 texts that are not scored here.
+It costs no speed and no memory.
+
+| Weights | Same top token | Mean KL | Change in NLL (std. error) |
+|---|---:|---:|---:|
+| Full FP8, plain rounding | 92.4 % | 0.0503 | +0.0188 (0.0036) |
+| Full FP8, compensated | 93.8 % | 0.0442 | +0.0194 (0.0032) |
+| Experts-only FP8, plain rounding | 94.1 % | 0.0353 | +0.0090 (0.0029) |
+| Experts-only FP8, compensated | 94.4 % | 0.0375 | +0.0101 (0.0030) |
+
+The rule was fixed before the scores: keep it if it closes a third of the
+distance between full FP8 and the load with one rounded matrix in layer 0, a
+KL of 0.0423 or less. It missed.
+On unseen text it lowered the output error of the experts' first product by
+about 30 % (12 experts of layer 20), and the experts-only score did not
+improve. Keeping `W_o` in BF16 does more and needs no calibration run.
+
 ## FP8 on the block verifier
 
-One load per engine scored the same forced stream of 1,980 tokens at
+This is the first, smaller sample. One load per engine scored the same forced stream of 1,980 tokens at
 K=0: 256 greedy BF16 tokens, 16 joining tokens, then the 1,708 text
 tokens. The texts have the first part in front of them here, so their
 numbers are not comparable with the table above row by row.
@@ -189,6 +367,11 @@ Three keys were planted in a log at depths of 1, 50 and 99 %:
 With a fourth line about a "secret code" in the text, full FP8 names that code
 and leaves out one of the three planted ones. It does the same with 64-row
 steps.
+
+A newer build (2026-12-24) read 250,167 tokens with FP8 experts only at
+3,280 tok/s and found five of five passkeys, at depths of 2 to 97 %. One lane
+of 262,144 positions with DFlash2 and without vision or kept prompts planned
+48.82 GiB.
 
 ## Which answers changed
 

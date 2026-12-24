@@ -1,5 +1,6 @@
 //! Private, same-build Unix socket protocol. No listener or disk payloads.
 //! No native layout, addresses or handles cross the process boundary.
+use crate::engine::direct_wait::Wait;
 use crate::engine::insight::direct::link as shared;
 use crate::engine::qwen3::{park_tier::ParkReport, prefix_cache::PrefixStats};
 use crate::nic::insight::{InsightTap, Item};
@@ -49,6 +50,7 @@ pub(super) struct Link {
     write: BufWriter<UnixStream>,
     /// Token ids of the served model, and values of a full row.
     vocab: usize,
+    wait: Wait,
 }
 
 impl crate::engine::direct_owner::OwnerLink for Link {
@@ -73,7 +75,12 @@ impl Link {
             read: BufReader::new(socket.try_clone()?),
             write: BufWriter::new(socket),
             vocab: VOCAB,
+            wait: Wait::default(),
         })
+    }
+    /// Whether this side looks for the peer's next message before it sleeps for it ([`Wait`]).
+    pub(super) fn stay_awake(&mut self, on: bool) {
+        self.wait = Wait::new(on);
     }
     /// Both ends of the link serve a model of `vocab` token ids.
     // TODO(rusty-bends-overhaul): both ends take the vocabulary from one checkpoint, before a token
@@ -142,7 +149,10 @@ impl Link {
         Ok(Some(ParkReport::of_words(words)))
     }
     pub(super) fn code(&mut self) -> io::Result<u8> {
-        Ok(self.word::<1>()?[0])
+        self.wait.socket(&self.read);
+        let [code] = self.word()?;
+        self.wait.over();
+        Ok(code)
     }
     pub(super) fn flag(&mut self) -> io::Result<bool> {
         match self.code()? {
@@ -248,8 +258,7 @@ impl Link {
         }
         self.tag(ROW)?;
         self.send(predicted as u64)?;
-        let bytes: Vec<u8> = row.iter().copied().flat_map(u16::to_le_bytes).collect();
-        self.write.write_all(&bytes)?;
+        self.write.write_all(crate::logit_row::as_bytes(row))?;
         self.flush()
     }
     // TODO(rusty-bends-overhaul): a request for the still-live logits
@@ -343,16 +352,11 @@ impl Link {
     }
 
     pub(super) fn recv_row(&mut self) -> io::Result<Vec<u16>> {
-        let mut bytes = vec![0; self.vocab * 2];
-        self.read.read_exact(&mut bytes)?;
-        super::super::finite(&[&bytes]).map_err(|e| bad(&e))?;
-        Ok(bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .copied()
-            .map(u16::from_le_bytes)
-            .collect())
+        let row = crate::logit_row::read(&mut self.read, self.vocab)?;
+        if !crate::logit_row::finite(&row) {
+            return Err(bad("nonfinite Direct logits row"));
+        }
+        Ok(row)
     }
     pub(super) fn shortlist(
         &mut self,

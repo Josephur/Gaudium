@@ -31,7 +31,8 @@ use super::{
 };
 use crate::engine::{
     direct_host::SavedRows,
-    direct_prefix::{self, park_from, Compact, Disk, LiveState, Rows, Snapshots},
+    direct_files::{self, Contents, Disk},
+    direct_prefix::{self, park_from, Compact, LiveState, Rows, Snapshots},
     qwen3::{
         park_tier::{ParkPlan, ParkReport},
         prefix_cache::{image_limit, ImageId, Plan, PrefixCache, PrefixStats},
@@ -162,9 +163,9 @@ pub(super) fn size(l: &Layout) -> Result<u64> {
 }
 
 /// The recurrent state of one bank: every Gated DeltaNet layer's state, then its convolution
-/// rows, each in address order (the model arena places layers in tensor-name order, which may
+/// rows, each by layer number or in address order (the model arena places layers in tensor-name order, which may
 /// differ from numeric order; evenly spaced layers move as one pitched transfer).
-fn frame(l: &Layout, slab: Span, odd: bool) -> Result<Vec<Span>> {
+fn frame(l: &Layout, slab: Span, odd: bool, by_address: bool) -> Result<Vec<Span>> {
     let view = l.bind(slab, stagger::ROWS as u32, odd)?;
     let mut spans = Vec::new();
     for (label, n) in recurrent_fields(l) {
@@ -172,7 +173,9 @@ fn frame(l: &Layout, slab: Span, odd: bool) -> Result<Vec<Span>> {
         for layer in l.geom.recurrent() {
             part.push(view.part(&format!("L{layer}_{label}"), n)?);
         }
-        part.sort_by_key(|a| a.address());
+        if by_address {
+            part.sort_by_key(|a| a.address());
+        }
         for a in &part {
             if a.address() < slab.address() + l.weight_bytes || a.address() + n > slab.address() + l.state_end {
                 return Err("recurrent prefix view outside state".into());
@@ -187,7 +190,7 @@ fn frame(l: &Layout, slab: Span, odd: bool) -> Result<Vec<Span>> {
 // TODO(rusty-bends-overhaul): the spans are disjoint, inside the state, and none is a pinned
 // cache: a restore never writes a row the table says the card holds.
 pub(super) fn live(l: &Layout, slab: Span, odd: bool) -> Result<Vec<Span>> {
-    let mut spans = frame(l, slab, odd)?;
+    let mut spans = frame(l, slab, odd, true)?;
     for (_, offset, bytes) in copied_kv(l)? {
         spans.push(slab.subspan(offset, bytes)?);
     }
@@ -236,6 +239,25 @@ pub(super) fn rows(l: &Layout, slab: Span) -> Result<Option<Rows>> {
     let rows = Rows { caches, chunks: l.kv_rows() / PARK_CHUNK, chunk_rows: PARK_CHUNK, compact: Some(slab) };
     rows.chunk_bytes()?;
     Ok(Some(rows))
+}
+
+/// The same rows by head: every layer's keys by layer number, then every layer's values, in pages of
+/// 4,096 rows.
+// TODO(rusty-bends-overhaul): the lanes of a load name the same rows in the same order.
+fn saved_rows(l: &Layout, slab: Span) -> Result<Option<SavedRows>> {
+    if !l.long() {
+        return Ok(None);
+    }
+    let of = |name: &str| -> Result<Vec<Span>> {
+        l.geom.attention.iter().map(|layer| {
+            let f = l.fields.get(&format!("L{layer}_{name}")).ok_or("incomplete pinned K/V")?;
+            Ok(slab.subspan(f.offset, f.bytes)?)
+        }).collect()
+    };
+    let heads = l.geom.kv_heads;
+    let format = if l.kv8() { crate::verified::KvDtype::KvFp8 } else { crate::verified::KvDtype::KvBf16 };
+    let caches = [of("kcache")?, of("vcache")?].concat();
+    Ok(Some(SavedRows { caches, chunk_rows: KV_CHUNK, heads, row_bytes: l.kv_row() / heads, block: crate::verified::kv_vperm_rows(format) }))
 }
 
 /// `l` placed where its copies are planned without a card.
@@ -618,36 +640,46 @@ fn form(p: Positions) -> usize {
 // TODO(rusty-bends-overhaul): two loads of one build with equal keys write the same bytes for the
 // same prompt.
 pub(super) fn disk(load: &super::engine::Load, l: &Layout, slab: ResidentBuffer) -> Result<Option<Disk>> {
-    use crate::{prompt_store::{Key, Store, FLAG_DIR}, synapse::recipe_cache::Sha256};
-    let Some(cfg) = &load.cfg.prompt_store else {
+    use crate::prompt_store::FLAG_DIR;
+    // (several lanes have theirs behind host memory: `direct_files::Files`)
+    let Some(cfg) = load.cfg.prompt_store.as_ref().filter(|_| load.cfg.lanes <= 1) else {
         return Ok(None);
     };
-    let rows = match rows(l, slab.span())? {
+    let rows = match saved_rows(l, slab.span())? {
         Some(rows) if l.fields.contains_key(BACKUP) => rows,
         _ => {
             eprintln!("[gaudium] saved prompts: off ({FLAG_DIR} needs a context above {KV_CHUNK} positions and a kept prompt position, and this load of {} positions keeps none)", l.context());
             return Ok(None);
         }
     };
-    let mut weights = Disk::weights(&load.cfg, load.model.fp8_weights);
-    let kv = if l.kv8() { format!("FP8, position gain {}", load.rope.gain(load.cfg.max_ctx)) } else { "BF16".into() };
     let draft = match &load.proposals {
-        super::engine::Proposals::Drafter { draft, block } => {
-            if block.fp8() != load.model.fp8_weights {
-                weights += ", BF16 drafter";
-            }
-            Some(draft.as_path())
-        }
+        super::engine::Proposals::Drafter { draft, block } => Some((draft.as_path(), if block.fp8() { "FP8" } else { "BF16" })),
         _ => None,
     };
+    let drafter = copied_kv(l)?.into_iter().map(|(_, at, n)| Ok(slab.span().subspan(at, n)?)).collect::<Result<_>>()?;
+    let of = Contents { rows: vec![rows], group: GROUP, state: frame(l, slab.span(), true, false)?, drafter };
+    let drafter = of.drafter(draft.map(|d| d.0), draft.map_or("", |d| d.1))?;
+    let stores = stores(load, l, cfg, &of)?.into_iter().map(|s| s.with_drafter(drafter.clone())).collect();
+    Ok(Some(Disk::new(stores, vec![slab], of)?))
+}
+
+/// Rows of a group of a saved prompt: the smallest of a load's prompt tiles that keep positions.
+pub(super) const GROUP: u64 = INTERVAL as u64;
+/// Rows between the positions that every load goes on from ([`kept_rows`]).
+pub(super) const EVERY: u64 = 2 * INTERVAL as u64;
+
+/// The stores of a load's prompts, of one lane or of several, one for each form of positions.
+pub(super) fn stores(load: &super::engine::Load, l: &Layout, cfg: &crate::prompt_store::Config, of: &Contents) -> Result<Vec<crate::prompt_store::Store>> {
+    use crate::{prompt_store::{Key, Store}, synapse::recipe_cache::Sha256};
+    let weights = direct_files::weights(&load.cfg, load.model.fp8_weights);
+    let kv = if l.kv8() { format!("FP8, position gain {}", load.rope.gain(load.cfg.max_ctx)) } else { "BF16".into() };
     let tiles = match (l.tall(), super::runtime::early_tiles()) {
         (false, _) => "256 rows",
         (true, true) => "512 rows",
         (true, false) => "512 rows, 256 below row 4096",
     }
     .to_string();
-    let identity = Disk::identity("Qwen3.8 Direct 1", &load.cfg.kernels_dir, &["GAUDIUM_DIRECT_"], &load.cfg.model_dir, draft)?;
-    let live = live(l, slab.span(), true)?;
+    let identity = direct_files::identity("Qwen3.8 Direct 2", &load.cfg.kernels_dir, &["GAUDIUM_DIRECT_"], &load.cfg.model_dir)?;
     let stores = [Positions::Native, Positions::Long].map(|p| {
         let rope = load.rope.rope(p);
         let mut h = Sha256::new();
@@ -658,12 +690,11 @@ pub(super) fn disk(load: &super::engine::Load, l: &Layout, slab: ResidentBuffer)
             ("weights", weights.clone()),
             ("K/V", kv.clone()),
             ("positions", format!("{} frequencies {}, magnitude {}", rope.inv.len(), &h.finalize_hex()[..16], rope.magnitude)),
-            ("layout", Disk::layout(&live, &rows)?),
+            ("layout", of.layout()),
         ]);
         Ok(Store::new(cfg, Key(key)))
     });
-    let stores = stores.into_iter().collect::<Result<Vec<_>>>()?;
-    Ok(Some(Disk::new(stores, vec![slab], live, rows)?))
+    stores.into_iter().collect()
 }
 
 /// Prompt reuse of the load's requests. The table counts only its kept positions: a request may
@@ -726,12 +757,9 @@ impl Reuse {
     /// Host memory behind the kept positions (`--cache-ram`), for a load whose rows are in the
     /// pinned caches: pages of 4,096 rows, each head's one after the other.
     pub(super) fn with_host(mut self, s: &mut DagSession, l: &Layout, slab: ResidentBuffer, lease: &Lease) -> Result<Self> {
-        let Some(rows) = rows(l, slab.span())? else {
+        let Some(host) = saved_rows(l, slab.span())? else {
             return Ok(self);
         };
-        let heads = l.geom.kv_heads;
-        let format = if l.kv8() { crate::verified::KvDtype::KvFp8 } else { crate::verified::KvDtype::KvBf16 };
-        let host = SavedRows { caches: rows.caches, chunk_rows: KV_CHUNK, heads, row_bytes: l.kv_row() / heads, block: crate::verified::kv_vperm_rows(format) };
         self.kept = self.kept.with_host(s, &[host], &[slab], &guard(lease))?;
         Ok(self)
     }

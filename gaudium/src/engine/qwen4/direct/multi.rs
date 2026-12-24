@@ -722,7 +722,7 @@ impl Bound<'_> {
         let name = |s: &str| format!("L{l}_{s}");
         let t = |s: &str| self.t(&name(s));
         let bank = |s: &str| self.b.bank(&name(s));
-        let (pass, fp8) = (self.p.experts, self.p.layout.fp8_experts());
+        let (pass, fp8) = (self.p.experts, self.p.layout.fp8_experts(l));
         // (the lines of the step's token ids come first, then those of each layer's experts)
         let lines = match pass.line_bytes() {
             0 => None,
@@ -836,7 +836,6 @@ impl Bound<'_> {
         let mut seen_ids_cat = false;
         let mut ready = BTreeSet::new();
         let mut hoisted = BTreeSet::new();
-        let fp8 = self.p.layout.fp8_experts();
         let nodes = self.p.graph.node_io_views();
         for (node_idx, n) in nodes.iter().enumerate() {
             if let Some(x) = expected_split.take() {
@@ -853,6 +852,7 @@ impl Bound<'_> {
             if let Some((layer, op)) = split_layer(n.name) {
                 if let Some(suffix) = op.strip_prefix("mw_") {
                     let l = usize::try_from(layer)?;
+                    let fp8 = self.p.layout.fp8_experts(l);
                     if suffix == "plan" {
                         let plan = if fp8 {
                             "gaudium_moe_wave_plan_fp8"
@@ -3652,6 +3652,50 @@ mod tests {
             LAYERS * 8,
             sec32.len(),
         );
+    }
+
+    /// FP8 weights at every lane width: each product, cast and channel scale is placed, on both
+    /// parities, in the sections of the BF16 step.
+    #[test]
+    fn batched_widths_lower_with_fp8_weights() {
+        for (dense, kept) in [(true, false), (false, false), (true, true), (false, true)] {
+            let mut spec = super::super::decode::resolved_fp8_spec(dense);
+            if kept {
+                spec.bf16_sites = ["L0_me", "L2_core", "L3_core", "L7_me", "L39_me"].map(str::to_owned).into();
+            }
+            for lanes in [2u64, 4, 8, 16, 32, 64] {
+                let p = RowsPlan::build_batched_ctx(&spec, lanes, 8192).unwrap();
+                let total = p.layout.bytes() + p.scratch_bytes + line_bytes(lanes) + ROUTES + (1 << 20);
+                let experts = packed::catalog(&p).unwrap();
+                for l in 0..LAYERS {
+                    assert_eq!(experts[&format!("L{l}_EW3")].code == 1, !(kept && [0, 7, 39].contains(&l)), "layer {l}");
+                }
+                let mut arena = Arena::hbm(0x1001_6000_0000_0000, total).unwrap();
+                let mut take = |n| arena.persistent(n, CACHE_LINE).unwrap();
+                let [model, scratch, id_lines, storage] = [p.layout.bytes(), p.scratch_bytes, line_bytes(lanes), ROUTES].map(&mut take);
+                let steps = [false, true].map(|odd| {
+                    let b = p.bind(model, scratch).unwrap();
+                    let step = Bound { p: &p, b, odd, id_lines, prefill_commit: false }.lower(storage).unwrap();
+                    let casts = step.ops.iter().filter(|w| matches!(w, Work::Kernel(k, _, _) if super::super::fp8::cast_lanes(k.file).is_some())).count();
+                    assert_eq!(casts > 0, dense, "{lanes} lanes");
+                    assert_eq!(step.sections(&p).unwrap().iter().map(|s| s.ops.len()).sum::<usize>(), step.ops.len());
+                    (step.stock, step.published.clone(), edges(&step.ops))
+                });
+                assert_eq!(steps[0], steps[1], "{lanes} lanes");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "authenticates the release objects in GAUDIUM_KERNELS"]
+    fn batched_fp8_widths_authenticate_their_programs() {
+        let dir = std::path::PathBuf::from(std::env::var_os("GAUDIUM_KERNELS").unwrap());
+        for dense in [true, false] {
+            let spec = super::super::decode::resolved_fp8_spec(dense);
+            for lanes in [2, 8, 16, 64] {
+                proof(&RowsPlan::build_batched_ctx(&spec, lanes, 8192).unwrap(), &dir, false).unwrap();
+            }
+        }
     }
 
     #[test]

@@ -935,7 +935,7 @@ impl Engine {
         let (hbm, off) = (self.hbm, span.address() - self.hbm.address());
         let raw = self.session().download_range(hbm, off, bytes).map_err(|e| format!("read logits: {e}"))?;
         let mut row: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|&b| u16::from_le_bytes(b)).collect();
-        if row.iter().any(|x| x & 0x7f80 == 0x7f80) {
+        if !crate::logit_row::finite(&row) {
             return Err("nonfinite logit row".into());
         }
         crate::engine::graph_shared::softcap_bf16(&mut row, self.model.d.logit_softcap);

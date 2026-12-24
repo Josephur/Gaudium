@@ -35,8 +35,10 @@ stay BF16) and needs the activation table `gaudium --fp8-calibrate --model <dir>
 Qwen4-35B-A3B runs on its Direct-SCAL block verifier: pass
 `--config tools/quality/variants.qwen4-direct.json` and a `--gaudium` wrapper that appends
 `--q4-direct-plan token --q4-direct-g2r1 reports --q4-direct <H6>` to `--generate` commands. Its
-`fp8` variant converts the dense projections and the routed experts, `hybrid-moe-fp8` the experts
-only. K/V, recurrent state, the prediction head and the drafter stay BF16.
+`fp8` variant converts the dense projections and the routed experts and needs the activation table
+that `gaudium --fp8-calibrate ... --q4-direct <H6>` writes, `hybrid-moe-fp8` the experts only, without a
+table. K/V, recurrent state, the prediction head and the drafter stay BF16. Each variant loads once and
+is scored on the framed texts below too.
 
 Qwen3.8-27B on its Direct-SCAL engine: pass `--config tools/quality/variants.qwen3.8-direct.json`
 and a wrapper that appends `--spec dfusion --dfusion-file <new file> --q3-direct <H6>` to
@@ -75,7 +77,8 @@ written down before any variant was scored on them:
   proofs, `gaudium/verified/a2ui.bend`.
 
 The files of this repository are frozen in `tools/quality/data/framed/` as they were at `11f6c731`
-(their first 6,000 characters), and every text's SHA-256 is in the config.
+(their first 6,000 characters). The list with every text's SHA-256 is `tools/quality/framed.json`; a
+config takes it with `"framed": "framed.json"`.
 
 Qwen3.6-35B-A3B on the same engine: pass `--config tools/quality/variants.qwen3.6-direct.json` and a
 wrapper that appends `--q3-direct <H6>` alone. It scores FP8 against BF16 weights, one load each, on
@@ -89,7 +92,14 @@ A layer can have one activation thousands of times as large as the others. The s
 then turns most of the others into zero. The dense Qwen3 Direct engine keeps the feed-forward block
 of such a layer in BF16: the calibration does so where a feed-forward input would lose more than
 half of its nonzero values, and writes `bf16` in the place of that site's scale. `--verbose` prints
-the lost share of every site. Other engines refuse a table with such a line.
+the lost share of every site.
+
+`gaudium --fp8-keep <what> <table> <new table>` marks more of a table's sites that way, to find or to
+spare the matrices a model is sensitive to: `core` for the attention output of every layer,
+`h:0-3,h2:0-3,me:0-3` for three kinds in the first four layers. Direct Qwen4 can keep the attention inputs
+(`h`), the attention output (`core`), the shared expert (`h2`) and the routed experts (`me`) of any
+layer, the dense Qwen3 Direct engine the feed-forward block (`h2`). Other engines, and these for other
+kinds, refuse the table before the card opens.
 
 A calibration reads each `--prompt-file` as a conversation in the model's chat template: its first
 third is a user message, its second the model's answer and its last another user message. Where the
@@ -103,9 +113,10 @@ the line still loads, with one notice in the log. Do not calibrate on the suite'
 given texts the table's scales push past the FP8 range, and fails when any do or when a site has no
 scale. A calibration does the same with the table it is about to replace.
 
-Muse Glimmer (`--mg-direct`), the Qwen3 models (`--q3-direct`: Qwen3.8-27B, Qwen3.6-35B-A3B and Qwen3-8B) and
-the Gemma 4 text checkpoints (`--g4-direct`) calibrate on their Direct engines. `engine/direct_calibrate.rs` holds the pass: an engine tells it
-where a program leaves the inputs of the quantised products (`Site`) and reads one tile of a prompt.
+Muse Glimmer (`--mg-direct`), the Qwen3 models (`--q3-direct`: Qwen3.8-27B, Qwen3.6-35B-A3B and Qwen3-8B),
+the Gemma 4 text checkpoints (`--g4-direct`) and Qwen4-35B-A3B (`--q4-direct`) calibrate on their Direct
+engines. `engine/direct_calibrate.rs` holds the pass: an engine tells it where a program leaves the inputs
+of the quantised products (`Site`) and reads one tile of a prompt.
 
 ## Long context
 
@@ -149,13 +160,31 @@ tools/quality/quality.py --models <models dir> --kernels <dir> --gaudium <binary
     --long-score 30000,128000 --long-text <file> --out <dir>
 ```
 
+## Where two formats differ
+
+The suite says whether a format passes. Two more tools say what it changed. Both work on one load per
+format.
+
+`--score-rows <file>` beside `--force-tokens-file` writes the whole logits row of every forced position,
+and `tools/quality/rows.py` compares two such files position by position: the share with the same top
+token, how many of the others were near ties in the reference (its own top token led by at most
+0.25 logits), KL divergence, and the change in NLL with the perplexity ratio. Use thousands of positions
+from many texts, and score replies of the reference apart from texts it did not write. A few hundred
+positions of one reply cannot tell formats apart
+([Qwen4](measurements/qwen4-direct-token/precision.md#fp8-on-a-larger-sample)).
+
+`tools/quality/tasks.py` makes 120 short tasks with one right answer each (code that has to run, sums,
+JSON, tool calls) and grades the replies. It lists which tasks a format lost and which it gained. It runs
+the generated code, so grade where that is acceptable.
+
 ## Bars
 
 A variant fails when its perplexity is more than `ppl_ratio_max` times the reference's, its
 top-1 agreement is below `agreement_min`, or it misses a needle (`bars` in `variants.json`;
 starting values, to tighten as results come in). Qwen4 Direct's `agreement_min` is 0.75, a
 guard against a broken format only: its BF16 form agrees with an FP32 reference at just
-[84 % of the greedy positions](measurements/qwen4-direct-token/precision.md#against-an-fp32-reference). The reference fails only on a missed needle.
+[84 % of the greedy positions](measurements/qwen4-direct-token/precision.md#against-an-fp32-reference),
+and 90 % is asked of the framed texts instead. The reference fails only on a missed needle.
 
 ## Running it
 

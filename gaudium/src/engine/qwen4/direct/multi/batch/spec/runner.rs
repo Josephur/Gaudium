@@ -206,13 +206,14 @@ impl Q4B2SpecRunner {
             return Err("libSynapse.so mapped before Direct-SCAL B=2 open".into());
         }
 
+        let firmware = firmware()?;
         let (_guard, lease) = Lease::acquire_for(None).map_err(|e| e.to_string())?;
         let live = LiveReporter::for_active_device(&cfg.model_dir);
         live.set_phase("loading", "opening Direct-SCAL B2 DFlash2");
         plan.report.log_plan();
         plan.report.publish_live(&live);
 
-        let mut session = open_compact_session(plan.config, &lease)?;
+        let mut session = open_compact_session(firmware, plan.config, &lease)?;
         let mut verify_panel: Option<TwoSlotPanel> = None;
         let mut single_panel: Option<TwoSlotPanel> = None;
         let mut drafter: Option<BatchedDrafter> = None;

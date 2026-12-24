@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     fp8::f32_to_bf16_rne,
     logprobs::LogprobTap,
-    sampler::{sample_row, SampleParams},
+    sampler::{sample_row, SampleParams, BLK},
     sampler_penalty::{Bias, Penalties, TokenMask},
 };
 use g2cf_exec::{

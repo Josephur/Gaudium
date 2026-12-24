@@ -41,7 +41,7 @@
 //! so a spare segment is always memory the process really has. Nothing here is pinned.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 
 use crate::core::kv_pool::BlockPoolTracker;
 use crate::engine::qwen3::prefix_cache::{shared_rows, ImageId};
@@ -131,6 +131,8 @@ struct Entry {
     pending: Option<Seg>,
     /// Tick of the last save or restore.
     used: u64,
+    /// A file's prompt that is not whole yet: only the thread that reads the file writes to it.
+    incoming: bool,
 }
 
 impl Entry {
@@ -187,6 +189,34 @@ pub struct SaveTarget {
     /// Kept positions (whole tiles) it already holds the state of.
     pub have_states: Vec<u64>,
 }
+
+/// A prompt an entry holds, as a file could ([`HostCache::saved_prompts`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedPrompt {
+    pub entry: u64,
+    pub tokens: Vec<i32>,
+    pub images: Vec<ImageId>,
+    /// Whole tiles before each of its kept positions, ascending.
+    pub states: Vec<u64>,
+}
+
+/// Memory of the store that no entry holds yet ([`HostCache::take_block`]).
+#[derive(Debug)]
+pub struct Block {
+    seg: Seg,
+    bytes: usize,
+}
+
+impl Block {
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: the mapping has at least `bytes` bytes (zero or written before), and is this
+        // block's alone.
+        unsafe { std::slice::from_raw_parts_mut(self.seg.map.as_mut_ptr(), self.bytes) }
+    }
+}
+
+// SAFETY: a private mapping with one owner.
+unsafe impl Send for Block {}
 
 /// What a restore reads: host pointers, valid until [`HostCache::end_read`].
 #[derive(Debug, Clone)]
@@ -731,14 +761,15 @@ impl HostCache {
         ring_bytes: u64,
     ) -> Option<SaveTarget> {
         // the entry this prompt continues: the one it shares the most whole tiles with
-        // (`have`: those tiles, 0 while there is none)
+        // (`have`: those tiles, 0 while there is none), but none a file is still coming into
+        // TODO(rusty-bends-overhaul): the tokens of an incoming entry never change.
         let mut cont: Option<u64> = None;
         let mut have = 0u64;
         for (&id, e) in &self.entries {
             let (_, cap) = shared_rows(held, images, &e.tokens, &e.images);
             let tiles = hc_tiles(e.life);
             let common = hc_shared_tiles(cap, tile, tiles);
-            let same = e.engine == engine && e.tile == tile;
+            let same = e.engine == engine && e.tile == tile && !e.incoming;
             if hc_continue_pick(same, hc_readable(e.life), common, tiles, have) {
                 cont = Some(id);
                 have = common;
@@ -861,6 +892,7 @@ impl HostCache {
                         ring: None,
                         pending: None,
                         used: tick,
+                        incoming: false,
                     },
                 );
                 self.next_id
@@ -1069,6 +1101,132 @@ impl HostCache {
         self.remove(id);
     }
 
+    // ---- entries that go to files and come from them, a block at a time ----
+    // Another thread copies these while the engine works, and lets go of the store between two
+    // blocks: an entry may have been cut, extended or evicted since the last one.
+
+    /// The prompts engine `engine` left here that a file can hold: entry, its tokens, what its rows
+    /// hold besides them, and its kept positions, the entry used last first.
+    pub fn saved_prompts(&self, engine: EngineId) -> Vec<SavedPrompt> {
+        let own = |e: &&Entry| e.engine == engine && hc_readable(e.life) && !e.states.is_empty();
+        let mut out: Vec<(u64, SavedPrompt)> = (self.entries.iter())
+            .filter(|(_, e)| own(e))
+            .map(|(&entry, e)| {
+                let states = e.states.iter().map(|(k, _)| *k).filter(|&k| k <= hc_tiles(e.life)).collect();
+                (e.used, SavedPrompt { entry, tokens: e.tokens.clone(), images: e.images.clone(), states })
+            })
+            .collect();
+        out.sort_by(|a, b| b.0.cmp(&a.0));
+        out.into_iter().map(|(_, p)| p).collect()
+    }
+
+    /// Copies the bytes from `from` on of the rows of tile `block` of entry `id` (`None`: of the
+    /// state behind `tiles` whole tiles) to `out`. The checksum the block was saved with. An error
+    /// says that the entry no longer holds the first `tiles` tiles of a prompt of the tokens `ids`
+    /// whose rows hold `images` besides them.
+    // TODO(rusty-bends-overhaul): what is copied belongs to a prompt that starts with `ids` and has the
+    // same images in these tiles: the entry is asked every time, under the lock that covers the copy.
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_out(&self, id: u64, ids: &[i32], images: &[ImageId], tiles: u64, block: Option<u64>, from: usize, out: &mut [u8]) -> Result<Option<u64>, &'static str> {
+        const GONE: &str = "it left host memory meanwhile";
+        let own = |e: &&Entry| {
+            let inside = |im: &&ImageId| im.start < pc_boundary(tiles, e.tile);
+            hc_may_read(e.life, tiles) && e.tokens.starts_with(ids) && e.images.iter().filter(inside).eq(images.iter().filter(inside))
+        };
+        let e = self.entries.get(&id).filter(own).ok_or(GONE)?;
+        let seg = match block {
+            Some(t) if t < tiles => e.rows.get(t as usize),
+            Some(_) => None,
+            None => e.states.iter().find(|(k, _)| *k == tiles).map(|(_, s)| s),
+        };
+        let seg = seg.filter(|s| from.saturating_add(out.len()) <= s.map.len()).ok_or(GONE)?;
+        // SAFETY: the range lies inside the mapping (checked above), which nothing changes or unmaps
+        // while the store is borrowed.
+        unsafe { std::ptr::copy_nonoverlapping(seg.map.as_ptr().add(from), out.as_mut_ptr(), out.len()) };
+        Ok(seg.sum)
+    }
+
+    /// A prompt from a file starts to come in: an entry of its own, which nothing resumes from before
+    /// its state is there. `need`: the bytes of each of its `tiles` tiles, and of its state. An error
+    /// says why there is no room for all of it, and nothing was changed.
+    // TODO(rusty-bends-overhaul): it is never an entry some lane has a record of: those equal what the
+    // lane saved. No lane saves into it before it is whole.
+    pub fn open_incoming(&mut self, engine: EngineId, tile: u64, tokens: &[i32], images: &[ImageId], tiles: u64, need: [u64; 2]) -> Result<u64, String> {
+        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+        let bytes = tiles.saturating_mul(Self::charge_of(need[0])).saturating_add(Self::charge_of(need[1]));
+        let free = hc_take_now(self.ledger.free(), self.host_now(), self.spare_bytes());
+        if hc_room(bytes, free, self.evictable(None)) == HcRoom::HcRefuse {
+            self.stats.refused += 1;
+            return Err(format!("it needs {:.2} GiB of host memory; --cache-ram gives {:.2} and {:.2} can be had now", gib(bytes), gib(self.ledger.capacity()), gib(free.saturating_add(self.evictable(None)))));
+        }
+        self.tick += 1;
+        self.next_id += 1;
+        let entry = Entry {
+            engine,
+            life: HcEntry::HcVacant,
+            tile,
+            tokens: tokens.to_vec(),
+            images: images.to_vec(),
+            rows: Vec::new(),
+            states: Vec::new(),
+            ring: None,
+            pending: None,
+            used: self.tick,
+            incoming: true,
+        };
+        self.entries.insert(self.next_id, entry);
+        Ok(self.next_id)
+    }
+
+    /// The file of entry `id` ended early: the entry goes, unless all of it is there.
+    // TODO(rusty-bends-overhaul): no entry that a lane saved into is dropped here.
+    pub fn drop_incoming(&mut self, id: u64) {
+        if self.entries.get(&id).is_some_and(|e| e.incoming) {
+            self.remove(id);
+        }
+    }
+
+    /// Memory for the next block of entry `id`, charged to the budget. The caller fills it without the
+    /// store and gives it to [`Self::put_block`] or [`Self::give_back`].
+    pub fn take_block(&mut self, id: u64, bytes: u64) -> Option<Block> {
+        if !self.entries.contains_key(&id) {
+            return None;
+        }
+        let mut leave = self.make_room(Some(id), Self::charge_of(bytes), 1)?;
+        self.alloc(bytes, &mut leave).map(|seg| Block { seg, bytes: bytes as usize })
+    }
+
+    /// The rows of tile `at` of entry `id`, or with `state` the state behind its first `at` tiles,
+    /// are whole in `block` and have this checksum. `false`: the entry is not where it was, and the
+    /// block is given back.
+    // TODO(rusty-bends-overhaul): tiles are added in order, each once, and a state only behind all of
+    // the tiles it needs. The entry holds the file's prompt: with its state it stops being incoming,
+    // and takes no more blocks.
+    pub fn put_block(&mut self, id: u64, at: u64, state: bool, mut block: Block, sum: u64) -> bool {
+        block.seg.sum = Some(sum);
+        self.tick += 1;
+        let tick = self.tick;
+        let own = |e: &&mut Entry| e.incoming && hc_tiles(e.life) == at && e.rows.len() as u64 == at && e.pending.is_none() && !(state && (at == 0 || !e.states.is_empty()));
+        let Some(e) = self.entries.get_mut(&id).filter(own) else {
+            self.give_back(block);
+            return false;
+        };
+        e.used = tick;
+        if state {
+            e.states.push((at, block.seg));
+            e.incoming = false;
+        } else {
+            e.life = hc_end_write(hc_begin_write(e.life, at + 1), at + 1);
+            e.rows.push(block.seg);
+        }
+        true
+    }
+
+    /// A block that will not be used.
+    pub fn give_back(&mut self, block: Block) {
+        self.discard(block.seg);
+    }
+
     /// Kept positions (whole tiles) of entry `id`.
     pub fn states_of(&self, id: u64) -> Vec<u64> {
         self.entries
@@ -1089,6 +1247,9 @@ impl HostCache {
 pub struct SharedCache {
     pub inner: Mutex<HostCache>,
     snap: Mutex<CacheStats>,
+    /// Counts [`Self::publish`], for a thread that waits for the next one.
+    changes: Mutex<u64>,
+    changed: Condvar,
     /// Pinned host bytes an engine's transfer ring takes while it is loaded (planned at start).
     pub ring_bytes: u64,
 }
@@ -1107,6 +1268,8 @@ impl SharedCache {
         Self {
             inner: Mutex::new(cache),
             snap: Mutex::new(snap),
+            changes: Mutex::new(0),
+            changed: Condvar::new(),
             ring_bytes,
         }
     }
@@ -1120,6 +1283,8 @@ impl SharedCache {
         Self {
             inner: Mutex::new(cache),
             snap: Mutex::new(snap),
+            changes: Mutex::new(0),
+            changed: Condvar::new(),
             ring_bytes,
         }
     }
@@ -1146,6 +1311,15 @@ impl SharedCache {
     /// Publishes the counters of `cache` (the engine calls it before it lets go of the store).
     pub fn publish(&self, cache: &HostCache) {
         *self.snap.lock().unwrap_or_else(|e| e.into_inner()) = cache.stats();
+        *self.changes.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        self.changed.notify_all();
+    }
+
+    /// Waits for a [`Self::publish`] after the one numbered `seen`, `most` at most; the number of the
+    /// last one.
+    pub fn wait_change(&self, seen: u64, most: std::time::Duration) -> u64 {
+        let now = self.changes.lock().unwrap_or_else(|e| e.into_inner());
+        *self.changed.wait_timeout_while(now, most, |n| *n == seen).unwrap_or_else(|e| e.into_inner()).0
     }
 
     /// [`HostCache::admit_beside`] on the server's store: leave for `need` bytes an engine takes
@@ -2076,5 +2250,120 @@ mod tests {
             crate::verified::hc_room(1024, u64::MAX, 4096),
             crate::verified::HcRoom::HcFits
         );
+    }
+
+    /// A prompt from a file comes in block by block, and nothing resumes from it before its state is
+    /// there; a file is written from an entry only while it holds that prompt.
+    #[test]
+    fn a_prompt_from_a_file_is_one_to_resume_from_only_when_all_of_it_is_there() {
+        let mut c = HostCache::new(24 * MIB, false);
+        let p = prompt(3 * 512 + 1, 0);
+        let first = c.open_incoming(ENG, T, &p, &[], 3, [TB, SB]).unwrap();
+        let mut put = |c: &mut HostCache, id, at: u64, state: bool| {
+            let mut b = c.take_block(id, if state { SB } else { TB }).unwrap();
+            b.as_mut_slice().fill(at as u8 + 1);
+            c.put_block(id, at, state, b, 70 + at)
+        };
+        assert!(!put(&mut c, first, 0, true), "a state without rows");
+        for at in 0..3 {
+            assert!(!put(&mut c, first, at + 1, false), "a tile out of order");
+            assert!(put(&mut c, first, at, false));
+            assert!(!put(&mut c, first, at, false), "a tile twice");
+            assert!(c.find(ENG, T, &p, &[], true, true).is_none() && c.saved_prompts(ENG).is_empty());
+        }
+        assert!(put(&mut c, first, 3, true) && !put(&mut c, first, 3, true));
+        // (what was given back is not charged)
+        assert_eq!(c.held_bytes(), 3 * TB + SB);
+        assert_eq!(c.find(ENG, T, &p, &[], true, true).unwrap().pos, 3 * 512);
+        let want = SavedPrompt { entry: first, tokens: p.clone(), images: vec![], states: vec![3] };
+        assert_eq!((c.saved_prompts(ENG), c.saved_prompts([7, 7])), (vec![want], vec![]));
+
+        // it goes out in slices with its checksums, and only for this prompt
+        let mut out = vec![0; 1000];
+        assert_eq!(c.copy_out(first, &p, &[], 3, Some(2), TB as usize - 1000, &mut out), Ok(Some(72)));
+        assert_eq!(out, [3; 1000]);
+        assert_eq!(c.copy_out(first, &p, &[], 3, None, 0, &mut out), Ok(Some(73)));
+        assert_eq!(out, [4; 1000]);
+        for (ids, tiles, block) in [(prompt(3 * 512 + 1, 5), 3, Some(0)), (p.clone(), 4, Some(0)), (p.clone(), 3, Some(3)), (p.clone(), 2, None)] {
+            assert!(c.copy_out(first, &ids, &[], tiles, block, 0, &mut out).is_err(), "{tiles} {block:?}");
+        }
+
+        // one that can never fit changes nothing; one that fits takes the place of the oldest
+        assert!(c.open_incoming(ENG, T, &p, &[], 9, [TB, SB]).unwrap_err().contains("--cache-ram"));
+        assert_eq!(c.saved_prompts(ENG).len(), 1);
+        let q = prompt(4 * 512 + 1, 9);
+        let second = c.open_incoming(ENG, T, &q, &[], 4, [TB, SB]).unwrap();
+        for at in 0..4 {
+            assert!(put(&mut c, second, at, false));
+        }
+        assert!(put(&mut c, second, 4, true));
+        assert!(c.copy_out(first, &p, &[], 3, Some(0), 0, &mut out).is_err(), "it was dropped for the other");
+        let left: Vec<u64> = c.saved_prompts(ENG).iter().map(|s| s.entry).collect();
+        assert_eq!(left, [second]);
+        // a file that ended early leaves nothing, and its blocks have no place to go
+        let third = c.open_incoming(ENG, T, &p, &[], 1, [TB, SB]).unwrap();
+        let late = c.take_block(third, TB).unwrap();
+        c.drop_incoming(third);
+        c.drop_incoming(second);
+        c.settle();
+        assert!(!c.put_block(third, 0, false, late, 1) && c.take_block(third, TB).is_none());
+        assert_eq!(c.saved_prompts(ENG).len(), 1);
+    }
+
+    /// A lane saves a chat while the file of another comes in that starts like it: each block goes to
+    /// the entry of its own chat, and a file that fails takes nothing with it.
+    #[test]
+    fn a_file_never_goes_into_a_chat_that_a_lane_saves() {
+        let a = prompt(12 * 512 + 1, 0);
+        let mut b = a.clone();
+        b[5 * 512..].iter_mut().for_each(|t| *t += 1_000_000);
+        // (the lane's slices end where the file has just come to)
+        for (first, whole) in [(8, true), (12, true), (8, false)] {
+            let mut c = HostCache::new(256 * MIB, false);
+            let file = c.open_incoming(ENG, T, &a, &[], 12, [TB, SB]).unwrap();
+            let put = |c: &mut HostCache, at: u64, state: bool| {
+                let mut block = c.take_block(file, if state { SB } else { TB }).unwrap();
+                block.as_mut_slice().fill(0xAA);
+                c.put_block(file, at, state, block, 70 + at)
+            };
+            let slice = |c: &mut HostCache, upto: u64| {
+                let t = c.open_save(ENG, T, TB, &b, &[], 12, &[12], 4, SB, 0).unwrap();
+                for m in c.begin_rows(t.entry, upto - t.have_tiles, TB).unwrap() {
+                    // SAFETY: the segment has a tile's bytes.
+                    unsafe { std::ptr::write_bytes(m, 0xBB, TB as usize) };
+                }
+                c.end_rows(t.entry, upto);
+                t.entry
+            };
+            assert!((0..first).all(|at| put(&mut c, at, false)));
+            let lane = slice(&mut c, first);
+            assert_ne!(lane, file);
+            assert!(!whole || (first..12).all(|at| put(&mut c, at, false)) && put(&mut c, 12, true));
+            c.drop_incoming(file);
+            assert_eq!(c.entries.contains_key(&file), whole);
+            slice(&mut c, 12);
+            for (id, byte) in [(lane, 0xBB), (file, 0xAA)] {
+                // SAFETY: held tiles.
+                assert!(c.entries.get(&id).map_or(!whole && id == file, |e| e.rows.len() == 12 && e.rows.iter().all(|s| unsafe { *s.map.as_ptr() } == byte)));
+            }
+            // whole, it is an entry like any other, which a lane may go on with, and the file does not
+            if whole {
+                let t = c.open_save(ENG, T, TB, &[&a[..], &prompt(600, 5)].concat(), &[], 13, &[13], 4, SB, 0).unwrap();
+                assert_eq!((t.entry, t.have_tiles), (file, 12));
+                assert!(!put(&mut c, 12, false));
+            }
+        }
+    }
+
+    #[test]
+    fn a_thread_that_waits_for_a_change_sees_every_one() {
+        let c = SharedCache::new(24 * MIB, 0, false, true);
+        let now = c.wait_change(u64::MAX, std::time::Duration::ZERO);
+        assert_eq!(c.wait_change(now, std::time::Duration::from_millis(1)), now);
+        std::thread::scope(|s| {
+            let waits = s.spawn(|| c.wait_change(now, std::time::Duration::from_secs(60)));
+            c.publish(&c.inner.lock().unwrap());
+            assert_eq!(waits.join().unwrap(), now + 1);
+        });
     }
 }
