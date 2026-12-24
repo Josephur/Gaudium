@@ -1606,11 +1606,15 @@ pub(crate) fn resolve_precision(
     let fp8 = cfg
         .precision
         .dense_fp8(spec.fp8_quantized && !cfg.fp8_calibrate)
-        .ok_or_else(|| {
-            format!(
+        .ok_or_else(|| match cfg.precision {
+            crate::engine::fp8_graph::WeightPrecision::Lbf16 => format!(
+                "--precision lbf16 is currently only wired for Direct Muse Glimmer (not {:?}); use auto, bf16, or fp8",
+                spec.family
+            ),
+            _ => format!(
                 "--precision hybrid-moe-fp8 is currently only wired for Qwen4-MoE (not {:?}); use auto, bf16, or fp8",
                 spec.family
-            )
+            ),
         })?;
     if fp8 && cfg.fp8_calibrate {
         return Err(

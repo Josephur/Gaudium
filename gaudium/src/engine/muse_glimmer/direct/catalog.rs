@@ -1227,6 +1227,20 @@ macro_rules! pf_swiglu_prog {
     };
 }
 
+/// Full-width (`INTER`) BF16 SwiGLU over a prompt tile (used by `--precision lbf16`, whose
+/// `lbf16_tile_join` writes `mlp_gate` and `mlp_up` in row-major `[INTER, PREFILL_ROWS]`).
+pub(super) fn pf_swiglu_whole() -> Program {
+    signature!(
+        "mg_swiglu_bf16_gaudi2.o",
+        MG_SWIGLU_PIN,
+        space([INTER / 256, PREFILL_ROWS, 1, 1, 1], [INTER / 256, 22, 1, 1, 1]),
+        [0],
+        Input(Bf16) => [INTER, PREFILL_ROWS],
+        Input(Bf16) => [INTER, PREFILL_ROWS],
+        Output(Bf16) => [INTER, PREFILL_ROWS],
+    )
+}
+
 pub(super) fn pf_copy() -> Program {
     signature!(
         "mg_copy_gaudi2.o",
@@ -1466,6 +1480,8 @@ pub(super) struct Slots {
     pub(super) ends: Ends,
     /// Of each block of the MLP's columns.
     pub(super) pf_swiglu: [Slot; PF_MLP_BLOCKS],
+    /// Whole-width `[INTER, PREFILL_ROWS]` BF16 SwiGLU (`--precision lbf16`).
+    pub(super) pf_swiglu_whole: Slot,
     pub(super) pf_copy: Slot,
     pub(super) pf_dg_add: Slot,
     pub(super) pf_dg_ctx_prep: Slot,
@@ -1550,6 +1566,7 @@ impl Slots {
                 texts.load(pf_swiglu_prog!(1), dir)?,
                 texts.load(pf_swiglu_prog!(2), dir)?,
             ],
+            pf_swiglu_whole: texts.load(pf_swiglu_whole(), dir)?,
             pf_copy: texts.load(pf_copy(), dir)?,
             pf_dg_add: texts.load(pf_dg_add(), dir)?,
             pf_dg_ctx_prep: texts.load(pf_dg_ctx_prep(), dir)?,

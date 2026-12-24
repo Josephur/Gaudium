@@ -54,6 +54,9 @@ pub enum WeightPrecision {
     /// Hybrid precision (Qwen4-MoE): dense projections, HC, PLE and shared MLP stay BF16 while
     /// routed MoE experts run as per-output-channel FP8 (Wave MME or `moe_hf8` prefill fallback).
     HybridMoeFp8,
+    /// Lossless BF16 (`LBF16-4E` v7): dense projections are stored bit-exact compressed in HBM
+    /// (~25% smaller) and decompressed on the TPCs into ping-pong SRAM/HBM banks (Direct Muse Glimmer).
+    Lbf16,
 }
 
 /// Validate every precision input before a fixed-format loader builds its
@@ -98,6 +101,7 @@ fn fixed_precision_loaders_refuse_each_unconsumed_setting() {
     for change in [
         (|c: &mut super::EngineConfig| c.precision = WeightPrecision::Fp8) as fn(&mut super::EngineConfig),
         |c| c.precision = WeightPrecision::HybridMoeFp8,
+        |c| c.precision = WeightPrecision::Lbf16,
         |c| c.fp8_act = Some("table".into()),
         |c| c.fp8_cache = Some("cache".into()),
         |c| c.fp8_calibrate = true,
@@ -132,6 +136,7 @@ fn converting_loaders_take_fp8_weights_and_refuse_every_other_format() {
             |c| c.lm_head = super::lm_head::LmHeadPrecision::Fp8,
             // a table without FP8 weights to use it
             |c| c.precision = WeightPrecision::Bf16,
+            |c| c.precision = WeightPrecision::Lbf16,
         ] {
             let mut c = cfg();
             change(&mut c);
@@ -159,16 +164,17 @@ impl WeightPrecision {
         match self {
             Self::Fp8 => (true, experts),
             Self::HybridMoeFp8 => (false, experts),
-            Self::Bf16 | Self::Auto => (false, false),
+            Self::Bf16 | Self::Lbf16 | Self::Auto => (false, false),
         }
     }
 
     /// The weight format `spec` was resolved to.
     pub fn resolved(spec: &super::ModelSpec) -> Self {
-        match (spec.fp8_weights, spec.fp8_moe_experts) {
-            (true, _) => Self::Fp8,
-            (false, true) => Self::HybridMoeFp8,
-            (false, false) => Self::Bf16,
+        match (spec.fp8_weights, spec.fp8_moe_experts, spec.lbf16_weights) {
+            (true, _, _) => Self::Fp8,
+            (false, true, _) => Self::HybridMoeFp8,
+            (false, false, true) => Self::Lbf16,
+            (false, false, false) => Self::Bf16,
         }
     }
 
@@ -178,18 +184,30 @@ impl WeightPrecision {
             "bf16" => Some(Self::Bf16),
             "fp8" => Some(Self::Fp8),
             "hybrid-moe-fp8" | "moe-fp8" => Some(Self::HybridMoeFp8),
+            "lbf16" => Some(Self::Lbf16),
             _ => None,
         }
     }
 
+    /// Canonical CLI name of this precision mode.
+    pub fn flag_name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Bf16 => "bf16",
+            Self::Fp8 => "fp8",
+            Self::HybridMoeFp8 => "hybrid-moe-fp8",
+            Self::Lbf16 => "lbf16",
+        }
+    }
+
     /// Whether a trunk that runs all its matrices at one precision takes FP8 weights
-    /// (`quantized`: what `Auto` selects). `None` for the mixture-of-experts hybrid.
+    /// (`quantized`: what `Auto` selects). `None` for modes not handled by a BF16/FP8-only trunk.
     pub fn dense_fp8(self, quantized: bool) -> Option<bool> {
         match self {
             Self::Auto => Some(quantized),
             Self::Bf16 => Some(false),
             Self::Fp8 => Some(true),
-            Self::HybridMoeFp8 => None,
+            Self::HybridMoeFp8 | Self::Lbf16 => None,
         }
     }
 }
@@ -1089,6 +1107,9 @@ mod tests {
             WeightPrecision::parse("moe-fp8"),
             Some(WeightPrecision::HybridMoeFp8)
         );
+        assert_eq!(WeightPrecision::parse("lbf16"), Some(WeightPrecision::Lbf16));
+        assert_eq!(WeightPrecision::Lbf16.dense_fp8(false), None);
+        assert_eq!(WeightPrecision::Lbf16.dense_fp8(true), None);
         assert_eq!(WeightPrecision::parse("int4"), None);
         assert_eq!(WeightPrecision::parse(""), None);
     }

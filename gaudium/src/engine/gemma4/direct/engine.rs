@@ -65,7 +65,12 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
     }
     // As on the graph path, a scale table asks for FP8 where the precision is left open.
     let fp8 = cfg.precision.dense_fp8(cfg.fp8_act.is_some());
-    spec.fp8_weights = fp8.ok_or("--precision hybrid-moe-fp8 is for mixture-of-experts models; Gemma 4 Direct takes bf16 or fp8")?;
+    spec.fp8_weights = fp8.ok_or_else(|| match cfg.precision {
+        crate::engine::fp8_graph::WeightPrecision::Lbf16 => {
+            "--precision lbf16 is currently only wired for Direct Muse Glimmer; Gemma 4 Direct takes bf16 or fp8"
+        }
+        _ => "--precision hybrid-moe-fp8 is for mixture-of-experts models; Gemma 4 Direct takes bf16 or fp8",
+    })?;
     if !spec.fp8_weights && (cfg.fp8_act.is_some() || cfg.fp8_cache.is_some()) {
         return Err("Gemma 4 Direct reads FP8 activation scales and cached FP8 matrices with --precision fp8".into());
     }

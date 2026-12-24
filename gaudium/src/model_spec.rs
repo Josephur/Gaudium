@@ -295,6 +295,10 @@ pub struct ModelSpec {
     /// [fp8] Run precision chosen at load (not a checkpoint property): the projection and MLP
     /// matrices are per-output-channel `fp8_143` on the device (`engine/fp8_graph.rs`).
     pub fp8_weights: bool,
+    /// [lbf16] Run precision chosen at load (not a checkpoint property): dense projection and
+    /// MLP matrices are stored losslessly compressed (`LBF16-4E` v7) in HBM and decompressed
+    /// bit-exact on the TPCs (`engine/lbf16/`).
+    pub lbf16_weights: bool,
     /// [fp8] The sites (`L3_h2`) of an FP8 load whose matrices stay in BF16, as the activation
     /// table says. `h2` stands for the whole feed-forward block, `me` for the routed experts.
     pub bf16_sites: std::collections::BTreeSet<String>,
@@ -1025,6 +1029,7 @@ impl ModelSpec {
             has_vision,
             fp8_quantized,
             fp8_weights: false,
+            lbf16_weights: false,
             bf16_sites: Default::default(),
             fp8_moe_experts: false,
             lm_head: crate::engine::lm_head::LmHeadPrecision::Bf16,
@@ -1313,7 +1318,12 @@ impl ModelSpec {
     pub fn at_experts_of(&self, prefix: &str) -> std::borrow::Cow<'_, Self> {
         match crate::engine::fp8_graph::split_layer_name(prefix) {
             Some((Some(l), _)) if self.has_fp8_moe() && !self.fp8_experts_at(l) => {
-                std::borrow::Cow::Owned(Self { fp8_weights: false, fp8_moe_experts: false, ..self.clone() })
+                std::borrow::Cow::Owned(Self {
+                    fp8_weights: false,
+                    lbf16_weights: false,
+                    fp8_moe_experts: false,
+                    ..self.clone()
+                })
             }
             _ => std::borrow::Cow::Borrowed(self),
         }

@@ -86,6 +86,7 @@ pub mod gemma4_fp8;
 pub mod gemma4_packer;
 pub mod inkling2;
 pub mod insight;
+pub mod lbf16;
 pub mod lm_head;
 pub(crate) mod lane_slices;
 pub(crate) mod prefill_shapes;

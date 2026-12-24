@@ -37,10 +37,15 @@ pub(super) fn send_weight_files(
     cfg: &EngineConfig,
     format: WeightPrecision,
 ) -> io::Result<()> {
-    let (fp8, experts) = (format == WeightPrecision::Fp8, format == WeightPrecision::HybridMoeFp8);
-    w.put_flag(fp8)?;
-    w.put_flag(experts)?;
-    let (act, cache) = if fp8 || experts {
+    let (f0, f1) = match format {
+        WeightPrecision::Auto | WeightPrecision::Bf16 => (false, false),
+        WeightPrecision::Fp8 => (true, false),
+        WeightPrecision::HybridMoeFp8 => (false, true),
+        WeightPrecision::Lbf16 => (true, true),
+    };
+    w.put_flag(f0)?;
+    w.put_flag(f1)?;
+    let (act, cache) = if matches!(format, WeightPrecision::Fp8 | WeightPrecision::HybridMoeFp8) {
         (super::fp8_pack::configured_act(cfg), super::fp8_pack::cache_dir_of(cfg))
     } else {
         (cfg.fp8_act.clone(), cfg.fp8_cache.clone())
@@ -61,7 +66,7 @@ pub(super) fn recv_weight_files(w: &mut impl OwnerLink, cfg: &mut EngineConfig) 
         (false, false) => WeightPrecision::Bf16,
         (true, false) => WeightPrecision::Fp8,
         (false, true) => WeightPrecision::HybridMoeFp8,
-        (true, true) => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid worker weight format")),
+        (true, true) => WeightPrecision::Lbf16,
     };
     for slot in [&mut cfg.fp8_act, &mut cfg.fp8_cache, &mut cfg.cache_dir] {
         *slot = if w.get_flag()? { Some(w.get_path()?) } else { None };

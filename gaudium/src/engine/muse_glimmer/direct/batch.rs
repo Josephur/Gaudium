@@ -16,7 +16,7 @@ use super::{
     },
     engine::{add_taps, add_vision, image_spec, vision_tower, Vision},
     is_full_layer, kernels_dir,
-    layout::{Drafter, Kept as Planes, ModelLayout, Retain, PF_PAGE, PF_PAGES},
+    layout::{Drafter, Kept as Planes, ModelLayout, Retain, WeightMode, PF_PAGE, PF_PAGES},
     product::Dense,
     runtime::{
         attn_prep_vp_nope_args, attn_prep_vp_rope_views, load_fp8_files, load_h6, place_sram,
@@ -908,7 +908,8 @@ impl BatchLayout {
         // batched spans follow it, so the two never overlap.
         let model = match attn {
             LaneAttn::Paged { .. } => {
-                let m = ModelLayout::build_for_ctx_steer(base, capacity, Drafter::Absent, fp8, None, max_ctx, steer_layer)?;
+                let wmode = if fp8 { WeightMode::Fp8 } else { WeightMode::Bf16 };
+                let m = ModelLayout::build_for_ctx_steer(base, capacity, Drafter::Absent, wmode, None, max_ctx, steer_layer)?;
                 al.take(m.total_bytes)?;
                 Some(m)
             }
@@ -1956,7 +1957,7 @@ impl BatchEngine {
                     .as_ref()
                     .zip(model.steer.as_ref())
                     .map(|(sk, ms)| (sk, ms.layer, &ms.spans));
-                let dags = prepare_prefill_dags_with(&mut session, &bound, rk, single, &texts, model, pf_steer)
+                let dags = prepare_prefill_dags_with(&mut session, &bound, rk, single, &texts, model, pf_steer, None)
                     .map_err(|e| format!("batch prompt programs prep: {e}{}", pool_note(&session)))?;
                 let LaneAttn::Paged { chunks } = layout.attn else {
                     return Err("prompt programs on a single-shot layout".into());

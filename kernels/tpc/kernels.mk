@@ -1215,3 +1215,10 @@ $(eval $(call GDN_OPERANDS_RULE,g_k16r2,-DGDN_GRID -DGDN_REP=2))
 $(eval $(call GDN_OPERANDS_RULE,j,-DGDN_JOINT))
 $(eval $(call GDN_OPERANDS_RULE,j_k16r2,-DGDN_JOINT -DGDN_REP=2))
 KERNEL_OBJS += $(GDN_CHUNKS_OBJS)
+
+# ---- Lossless BF16 (engine/lbf16): hand-scheduled Gaudi 2 VLIW decompression + tile join (Direct-SCAL)
+$(KDIR)/lbf16_4e_asm_pf_gaudi2.o: $(TPC_SRC)/lbf16_4e_asm_pf_gaudi2.s | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -cc1as -triple tpc -target-cpu gaudi2 -filetype obj -instr-compress $(notdir $<) -o $@
+$(KDIR)/lbf16_tile_join_gaudi2.o: $(TPC_SRC)/lbf16_tile_join_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/lbf16_4e_asm_pf_gaudi2.o $(KDIR)/lbf16_tile_join_gaudi2.o

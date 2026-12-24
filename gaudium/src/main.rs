@@ -836,9 +836,12 @@ fn print_usage() {
          \x20                       them; a request's reasoning_effort goes to the nearest one\n\
          \x20 --precision <id=p>    Weight precision of model <id>: auto (default), bf16, fp8 (a\n\
          \x20                       BF16 checkpoint is quantised at load per output channel; give\n\
-         \x20                       its activation-scale table with --fp8-act) or hybrid-moe-fp8\n\
+         \x20                       its activation-scale table with --fp8-act), hybrid-moe-fp8\n\
          \x20                       (alias moe-fp8; Qwen4-MoE only: BF16 dense projections and\n\
          \x20                       shared MLP with FP8 routed experts; refused on other families)\n\
+         \x20                       or lbf16 (opt-in lossless BF16 compression for one-lane\n\
+         \x20                       Direct Muse Glimmer: bit-exact BF16 weights compressed ~25%\n\
+         \x20                       in HBM and decompressed on the TPCs; refused on other routes)\n\
          \x20 --lm-head <id=p>      Readout-matrix (lm_head) precision of model <id>: bf16 (default),\n\
          \x20                       fp8 or fp8-amax (opt-in FP8 codes for an untied Qwen3-family or\n\
          \x20                       Qwen4-MoE model with FP8 weights or hybrid-moe-fp8: half the\n\
@@ -1599,7 +1602,10 @@ fn print_usage() {
          \x20                       With reports, windowed and tpc-trains stream within credits.\n\
          \x20                       Rows selected by --profile-steps use the traced submission.\n\
          \x20 --mg-direct <H6>      Direct-SCAL for Muse-Glimmer-1.5-30B on Linux x86-64.\n\
-         \x20                       BF16 or FP8 dense weights (--precision fp8) on 1 to 64 lanes.\n\
+         \x20                       BF16 or FP8 dense weights (--precision fp8) on 1 to 64 lanes,\n\
+         \x20                       or lossless compressed BF16 (--precision lbf16, ~25% smaller\n\
+         \x20                       dense weights in HBM, bit-exact with BF16, cached under\n\
+         \x20                       <model>-gaudium-pc/lbf16) on 1 lane.\n\
          \x20                       One lane holds up to 1048576 tokens of text or images, two or\n\
          \x20                       more lanes a multiple of 512 tokens each. Up to\n\
          \x20                       16 lanes, and any lane above 8192 tokens, read keys in 16384-key\n\
@@ -2107,9 +2113,12 @@ fn print_usage() {
          \x20                       at load per output channel, and so is a GGUF model of any tensor\n\
          \x20                       type, decoded first; needs the model's table from --fp8-calibrate.\n\
          \x20                       FP8 is a precision of its own: its K=0 stream is not the BF16 one),\n\
-         \x20                       or hybrid-moe-fp8 (alias moe-fp8; Qwen4-MoE only: BF16 dense\n\
+         \x20                       hybrid-moe-fp8 (alias moe-fp8; Qwen4-MoE only: BF16 dense\n\
          \x20                       projections, hyper-connections, PLE and shared MLP with FP8 routed\n\
-         \x20                       experts; refused on other families and with --fp8-calibrate).\n\
+         \x20                       experts; refused on other families and with --fp8-calibrate), or\n\
+         \x20                       lbf16 (opt-in lossless BF16 weight compression for one-lane Direct\n\
+         \x20                       Muse Glimmer: ~25% smaller dense weights in HBM, bit-exact with BF16,\n\
+         \x20                       cached on disk under <model>-gaudium-pc/lbf16; refused on other routes).\n\
          \x20                       A Gemma 4 model given --fp8-act runs FP8 under auto\n\
          \x20 --ple-tier <SPEC>       Qwen4 PLE storage: auto, hbm, ram, nvme or a comma-separated\n\
          \x20                       split such as hbm:20%,ram:50%,nvme or ram:16g,nvme. On Direct\n\
@@ -3373,7 +3382,7 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
             "--precision" => {
                 let s = next_val(&mut i, "--precision")?;
                 precision = WeightPrecision::parse(&s).ok_or_else(|| {
-                    format!("invalid --precision '{s}' (auto, bf16, fp8, hybrid-moe-fp8)")
+                    format!("invalid --precision '{s}' (auto, bf16, fp8, hybrid-moe-fp8, lbf16)")
                 })?;
             }
             "--ple-tier" => ple_tier = Some(next_val(&mut i, "--ple-tier")?.parse()?),
@@ -5028,7 +5037,7 @@ fn run_kv_calibrate(args: &[String]) -> Result<(), String> {
             "--precision" => {
                 let s = next_val(&mut i, "--precision")?;
                 precision = WeightPrecision::parse(&s).ok_or_else(|| {
-                    format!("invalid --precision '{s}' (auto, bf16, fp8, hybrid-moe-fp8)")
+                    format!("invalid --precision '{s}' (auto, bf16, fp8, hybrid-moe-fp8, lbf16)")
                 })?;
             }
             "--fp8-act" => fp8_act = Some(PathBuf::from(next_val(&mut i, "--fp8-act")?)),
@@ -5751,7 +5760,7 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
                 opts.precision =
                     Some(p.to_str().and_then(WeightPrecision::parse).ok_or_else(|| {
                         format!(
-                            "--precision expects <model id>=auto|bf16|fp8|hybrid-moe-fp8, got '{raw}'"
+                            "--precision expects <model id>=auto|bf16|fp8|hybrid-moe-fp8|lbf16, got '{raw}'"
                         )
                     })?);
             }
@@ -6826,6 +6835,9 @@ fn run_embed(args: &[String]) -> Result<(), String> {
     }
     if q3_h6.is_none() && (precision == WeightPrecision::Fp8 || fp8_act.is_some() || fp8_cache.is_some()) {
         return Err("FP8 weights of an embedding model need --q3-direct".into());
+    }
+    if precision == WeightPrecision::Lbf16 {
+        return Err("--precision lbf16 is currently only wired for Direct Muse Glimmer (not embeddings)".into());
     }
     (cfg.precision, cfg.fp8_act, cfg.fp8_cache) = (precision, fp8_act, fp8_cache);
     if build_cache {
