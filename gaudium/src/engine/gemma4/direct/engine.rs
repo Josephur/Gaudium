@@ -48,6 +48,8 @@ pub(crate) struct Admitted {
     pub(crate) fp8: Option<Fp8Files>,
     /// The runs of token ids the checkpoint's generation defaults suppress.
     pub(crate) suppress: Vec<[u32; 2]>,
+    /// Validated activation steering plan when `--steer` is configured.
+    pub(crate) steer: Option<crate::engine::direct_steer::SteerPlan>,
     pub(crate) report: MemReport,
     pub(crate) total: u64,
 }
@@ -69,7 +71,15 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
     }
     crate::core::kv_cache::check_engine_setting_taken(true, false, cfg.kv_dtype, "Gemma 4 Direct")?;
     spec.kv_dtype = cfg.kv_dtype;
-    let d = dims(&spec)?;
+    let fp8 = match Fp8Files::of_kept(cfg, &spec, CALIBRATE)? {
+        Some((files, kept)) => {
+            spec.bf16_sites = kept;
+            Some(files)
+        }
+        None => None,
+    };
+    let mut d = dims(&spec)?;
+    super::codes::keep_whole_merges(&mut d);
     check_shape(&d)?;
     if !matches!(cfg.lm_head, crate::engine::lm_head::LmHeadPrecision::Bf16) {
         return Err("Gemma 4 Direct keeps the readout in BF16".into());
@@ -87,8 +97,8 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
     if audio.is_some() && images.is_none() {
         return Err("Gemma 4 Direct takes audio on a load with its image input (--vision-max-patches)".into());
     }
-    if cfg.fp8_calibrate || cfg.kv_calibrate || cfg.kv_scales.is_some() || cfg.weight_patch.is_some() || !cfg.live_patches.is_empty() || cfg.steer_file.is_some() {
-        return Err("Gemma 4 Direct has no K/V calibration or scales, weight patches or steering yet, and measures activation scales with --fp8-calibrate alone".into());
+    if cfg.fp8_calibrate || cfg.kv_calibrate || cfg.kv_scales.is_some() || cfg.weight_patch.is_some() || !cfg.live_patches.is_empty() {
+        return Err("Gemma 4 Direct has no K/V calibration or scales or weight patches yet, and measures activation scales with --fp8-calibrate alone".into());
     }
     let (max_pos, gen_eos) = crate::engine::gemma4::read_model_limits(cfg);
     let limit = Some(max_pos).filter(|&n| n > 0).or_else(|| crate::engine::model_max_positions(&cfg.model_dir));
@@ -102,10 +112,20 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
         }
         None => None,
     };
-    let fp8 = Fp8Files::of(cfg, &spec, CALIBRATE)?;
     let suppress = super::plan::runs(&crate::model_text::ModelText::open(&cfg.model_dir)?.suppressed_ids()?, d.vocab)?;
-    let extra = Extra { soft: images.as_ref().map(|i| i.1), draft: draft.as_ref().map(|x| x.1.clone()), suppress: suppress.clone() };
-    let lanes = lanes_of(cfg, &d, limit, &extra, card)?;
+    let max_rows = super::plan::TILE.max(draft.as_ref().map_or(0, |x| x.1.k) + super::plan::STEP_ROWS);
+    let steer = crate::engine::direct_steer::SteerPlan::validate(
+        cfg.steer_file.as_ref(),
+        d.hid,
+        padded_hidden(&d),
+        d.n_layers,
+        1,
+        max_rows,
+        &cfg.kernels_dir,
+        cfg.fp8_calibrate,
+    )?;
+    let extra = Extra { soft: images.as_ref().map(|i| i.1), draft: draft.as_ref().map(|x| x.1.clone()), suppress: suppress.clone(), steer: steer.clone() };
+    let lanes = lanes_of(cfg, &d, limit, &extra, encoder_bytes, card)?;
     let (layout, _, base) = plan_for(&d, ctx, &extra, card)?;
     let taps = taps::plan(&d, ctx, layout.rows, cfg.probes_file.as_deref(), profile)?;
     let tap_bytes = taps::workspace_bytes(taps.as_ref())?;
@@ -123,23 +143,24 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
             eos.push(id);
         }
     }
-    Ok(Admitted { spec, d, ctx, eos, kept, taps, tap_bytes, images, tower, encoder_bytes, audio, hearing, draft, fp8, suppress, report, total })
+    Ok(Admitted { spec, d, ctx, eos, kept, taps, tap_bytes, images, tower, encoder_bytes, audio, hearing, draft, fp8, suppress, steer, report, total })
 }
 
-/// What a load of several lanes holds beside its one-lane layout (`None`: it has one lane): their
-/// caches, and as many kept prompt positions a lane as fit ([`lanes_config`]).
-fn lanes_of(cfg: &EngineConfig, d: &G4Dims, limit: u64, extra: &Extra, card: Option<u64>) -> Reply<Option<Kept>> {
+/// What a load of several lanes holds beside its one-lane layout and its `encoders` (`None`: it has one
+/// lane): their caches, and as many kept prompt positions a lane as fit ([`lanes_config`]).
+fn lanes_of(cfg: &EngineConfig, d: &G4Dims, limit: u64, extra: &Extra, encoders: EncoderBytes, card: Option<u64>) -> Reply<Option<Kept>> {
     if cfg.lanes <= 1 {
         return Ok(None);
     }
-    if extra.soft.is_some() || extra.draft.is_some() || cfg.probes_file.is_some() {
-        return Err("Gemma 4 Direct runs its drafter, images, audio and probes on one lane (--parallel 1)".into());
+    if extra.steer.is_some() || cfg.probes_file.is_some() {
+        return Err("Gemma 4 Direct runs steering and probes on one lane (--parallel 1)".into());
     }
+    let encoders = encoders.as_flattened().iter().sum::<u64>();
     let lanes = u32::try_from(cfg.lanes).map_err(|_| "too many lanes")?;
     let sized = |c: &EngineConfig| -> Reply<(u64, LaneBytes)> {
         let one = Layout::plan(d, check_context(c.max_ctx, limit)?, extra)?;
         let own = LaneLayout::plan(&one, lanes, LaneKeep::of(c, CHUNK.into()))?.bytes;
-        Ok((session_bytes(one.total()) + own.total(), own))
+        Ok((session_bytes(one.total()) + own.total() + encoders, own))
     };
     let kept = lanes_config(cfg, card.unwrap_or(u64::MAX), cfg.prefix_slots.max(cfg.prompt_store.is_some().into()).min(MAX_SLOTS), false, |c| Ok(sized(c)?.0)).map_err(|e| format!("Gemma 4 Direct: {e}"))?;
     Ok(Some(Kept { slots: kept.prefix_slots, lanes: Some((lanes, LaneKeep::of(&kept, CHUNK.into()), sized(&kept)?.1)), ..Kept::default() }))
@@ -213,7 +234,7 @@ mod tests {
         let both = [split, [0; 2]];
         let of = |soft| {
             let draft = Draft { d: assist(&d).decoder_dims(&d), k: 4 };
-            plan_for(&d, 262_144, &Extra { soft, draft: Some(draft), suppress: vec![[258_882, 2]] }, Some(card)).unwrap()
+            plan_for(&d, 262_144, &Extra { soft, draft: Some(draft), suppress: vec![[258_882, 2]], ..Default::default() }, Some(card)).unwrap()
         };
         let ((text, _, without), (layout, _, base)) = (of(None), of(Some(sizes(&geo, None).unwrap())));
         let mut cfg = EngineConfig::new("model".into(), "kernels".into());
@@ -267,7 +288,7 @@ mod tests {
         let d = dims(&b31()).unwrap();
         let mut cfg = EngineConfig::new("model".into(), "kernels".into());
         (cfg.lanes, cfg.max_ctx, cfg.prefix_slots) = (2, 32_768, 4);
-        let of = |cfg: &EngineConfig, card: u64| lanes_of(cfg, &d, 262_144, &Extra::default(), Some(card)).unwrap().unwrap();
+        let of = |cfg: &EngineConfig, card: u64| lanes_of(cfg, &d, 262_144, &Extra::default(), EncoderBytes::default(), Some(card)).unwrap().unwrap();
         let bare = of(&cfg, 97_536 * MIB);
         assert_eq!((bare.parked(), bare.slots), ((0, 0), 4));
         cfg.park = Some(crate::prefix_park::Config { bytes: 16 << 30, rows: 5000, copy: Default::default() });
@@ -280,6 +301,9 @@ mod tests {
         let one = Layout::plan(&d, 32_768, &Extra::default()).unwrap();
         let least = session_bytes(one.total()) + bare.lanes.unwrap().2.total();
         assert_eq!((of(&cfg, least).parked(), of(&cfg, least).slots), ((0, 0), 4));
+        // where the encoders of images and clips go on it too, their bytes are needed besides
+        let beside = |card| lanes_of(&cfg, &d, 262_144, &Extra::default(), [[MIB, 2 * MIB], [3 * MIB, 4 * MIB]], Some(card)).unwrap().unwrap().slots;
+        assert!(beside(least + 10 * MIB) == 4 && beside(least + 10 * MIB - 4096) < 4);
         let told = EngineConfig { park: None, park_told: Some(all.parked()), prefix_slots: all.slots, ..cfg.clone() };
         assert_eq!(of(&told, 97_536 * MIB).lanes, all.lanes);
     }

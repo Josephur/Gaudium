@@ -1,7 +1,7 @@
 //! DFlash2 sees only the rows of a completed target program. No drafter
 //! temporary or cache aliases a target output.
 pub(in crate::engine::qwen4::direct) mod batch;
-use super::super::draft::{self, DraftPlan, Geometry, Layout};
+use super::super::draft::{self, DraftPlan, Geometry, Layout, Seat};
 use super::*;
 use crate::engine::{qwen3::spec::dflash2::DFlash2Cfg, ModelSpec};
 use g2cf_exec::tpc::{
@@ -81,8 +81,10 @@ pub(super) struct Carve {
     pub weights: Span,
     /// The drafter's caches and block state, a lane's own.
     pub own: Span,
+    /// The activations and the taps of all lanes of `seat`, or more.
     pub whole: Span,
     pub taps: Span,
+    pub seat: Seat,
 }
 fn tap_bytes(t: u64) -> u64 {
     2048 * t * 2
@@ -153,7 +155,7 @@ fn connect<'a>(
         args.push(Tensor::dense(src, &[8192, t as u32])?);
     }
     for i in 0..5 {
-        let target = mem.taps.subspan(i * tap_bytes(t), tap_bytes(t))?;
+        let target = mem.taps.subspan(mem.seat.place(i * tap_bytes(t), tap_bytes(t)), tap_bytes(t))?;
         args.push(Tensor::dense(target, &[2048, t as u32])?);
         handoff.insert(format!("df_tap_{i}"), target);
     }
@@ -173,8 +175,8 @@ fn connect<'a>(
         };
         handoff.insert(name.clone(), exact(s, n)?);
     }
-    let tmp = mem.whole.subspan(0, plan.scratch_bytes(Layout::Whole))?;
-    let b = plan.bind_own(mem.weights, mem.own, tmp, Layout::Whole, &handoff)?;
+    let tmp = mem.whole.subspan(0, plan.scratch_bytes(Layout::Whole) * mem.seat.of)?;
+    let b = plan.bind_own(mem.weights, mem.own, tmp, mem.seat, Layout::Whole, &handoff)?;
     Ok(Connected { b, taps })
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -228,9 +230,10 @@ fn kernel_work(k: &draft::Kernel, g: Geometry, b: &draft::Bindings<'_>) -> Resul
 impl Step {
     // TODO(rusty-bends-overhaul): every visible level completes after every
     // predecessor. A shortened prefix must still publish all five K/V planes.
-    fn lower(plan: &DraftPlan, b: Connected<'_>, mode: Mode) -> Result<Self> {
-        let mut ops = vec![(b.taps, vec![])];
-        let mut before = 0..1;
+    fn lower(plan: &DraftPlan, lanes: Vec<Connected<'_>>, taps: Span, mode: Mode) -> Result<Self> {
+        let (copies, lanes): (Vec<Work>, Vec<draft::Bindings<'_>>) = lanes.into_iter().map(|c| (c.taps, c.b)).unzip();
+        let mut ops: Vec<_> = copies.into_iter().map(|w| (w, vec![])).collect();
+        let mut before = 0..ops.len();
         let mut caches = 0;
         let mut nodes = 0;
         let mut seen = BTreeSet::new();
@@ -252,23 +255,25 @@ impl Step {
                         plan.products.iter().find(|x| x.node == *node),
                     ) {
                         (Some(k), None) => {
-                            if k.guid == "gaudium_ds_ctxr" {
-                                caches += 1;
+                            for b in &lanes {
+                                if k.guid == "gaudium_ds_ctxr" {
+                                    caches += 1;
+                                }
+                                add(kernel_work(k, plan.geometry, b)?);
                             }
-                            add(kernel_work(k, plan.geometry, &b.b)?);
                         }
-                        (None, Some(v)) => match b.b.product(v)? {
-                            draft::Bound::Bf16(gs) => {
-                                for g in gs {
-                                    add(Work::Matrix(Operation::Gemm(g)))
+                        (None, Some(v)) => {
+                            let bound = match draft::joined(v, &lanes, taps)? {
+                                Some(all) => vec![all],
+                                None => lanes.iter().map(|b| b.product(v)).collect::<std::result::Result<_, _>>()?,
+                            };
+                            for bound in bound {
+                                match bound {
+                                    draft::Bound::Bf16(gs) => gs.into_iter().for_each(|g| add(Work::Matrix(Operation::Gemm(g)))),
+                                    draft::Bound::Fp32(gs) => gs.into_iter().for_each(|g| add(Work::Matrix(Operation::Fp32(g)))),
                                 }
                             }
-                            draft::Bound::Fp32(gs) => {
-                                for g in gs {
-                                    add(Work::Matrix(Operation::Fp32(g)))
-                                }
-                            }
-                        },
+                        }
                         _ => return Err(format!("no unique work for {node}").into()),
                     }
                 }
@@ -281,7 +286,7 @@ impl Step {
             } else {
                 plan.kernels.len() + plan.products.len()
             };
-            if nodes != count || caches != 5 {
+            if nodes != count || caches != 5 * lanes.len() {
                 return Err(format!("draft coverage {nodes}/{count}, {caches} caches").into());
             }
         }
@@ -342,8 +347,9 @@ impl Images {
             own: a.persistent(p.storage.own(), CACHE_LINE)?,
             whole: a.persistent(p.scratch_bytes(Layout::Whole), CACHE_LINE)?,
             taps: a.persistent(5 * tap_bytes(v.rows), CACHE_LINE)?,
+            seat: Seat::ALONE,
         };
-        let step = Step::lower(p, connect(p, &target, slice, mem)?, mode)?;
+        let step = Step::lower(p, vec![connect(p, &target, slice, mem)?], mem.taps, mode)?;
         step.prove(self, pins)?;
         Ok(())
     }
@@ -358,12 +364,13 @@ pub(super) fn prepare(
     images: &Images,
     handles: &mut Handles,
     p: &DraftPlan,
-    verify: &RowsBindings<'_>,
-    wide: Option<Slice<'_>>,
-    mem: Carve,
+    // of each lane that drafts in the program: its own buffers, its rows of a wider step, its memory
+    lanes: &[(&RowsBindings<'_>, Option<Slice<'_>>, Carve)],
     mode: Mode,
 ) -> Result<ProgramSet> {
-    let step = Step::lower(p, connect(p, verify, wide, mem)?, mode)?;
+    let taps = lanes.first().ok_or("a drafter of no lane")?.2.taps;
+    let lanes = lanes.iter().map(|&(verify, wide, mem)| connect(p, verify, wide, mem)).collect::<Result<_>>()?;
+    let step = Step::lower(p, lanes, taps, mode)?;
     let stock = step.stock;
     for (op, _) in &step.ops {
         if let Work::Kernel(p, _, _) = op {
@@ -408,9 +415,10 @@ pub(super) fn prepare(
 pub(super) fn buffers(
     p: &DraftPlan,
     v: &RowsBindings<'_>,
+    wide: Option<Slice<'_>>,
     mem: Carve,
 ) -> Result<BTreeMap<String, Span>> {
-    let b = connect(p, v, None, mem)?.b;
+    let b = connect(p, v, wide, mem)?.b;
     let mut out = BTreeMap::new();
     for n in p
         .inputs

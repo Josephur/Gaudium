@@ -18,10 +18,11 @@ A config with "one_load" runs the three in one process per variant, at the needl
 the same process: each is teacher-forced as the model's reply to a request in its chat template, and scored on the
 pooled perplexity ratio and on how often the variant's own greedy token is the reference's.
 
-A variant's optional "gaudium" key names the binary it runs (default --gaudium), so two builds can be compared on the
-same inputs (e.g. main against a branch, same arguments). The first variant is the reference. The scores go to stdout as a Markdown table and to <out>/score.json; the exit status
+A variant's optional "gaudium" and "kernels" keys name the binary it runs and that build's kernels (default --gaudium and
+--kernels), so two builds can be compared on the same inputs (e.g. main against a branch, same arguments). The first variant is the reference. The scores go to stdout as a Markdown table and to <out>/score.json; the exit status
 is 1 when a variant is outside the bars of variants.json (perplexity ratio, agreement, every needle found) or a process
-failed. --build-cache compiles every process's recipes without the card; --dry-run prints the commands.
+failed. --build-cache compiles every process's recipes without the card; --dry-run prints the
+commands and leaves --out as it is.
 
 --long-needles <lengths> runs another check instead: one fresh prompt per context length (tokens, or max, max/2, max/4 of
 the model's own limit) with a labelled passkey at each of --depths, all asked for at once. The final answer and the
@@ -31,6 +32,18 @@ collects them over several calls.
 --long-score <lengths> scores the variants after long prompts: the first tokens of --long-text are the prompt, and what is
 scored is the text after them and then an exact quote from the middle of the prompt. The bars hold for each length by itself.
 Without "one_load" that is a check of its own, an engine process per length. With it they join the variant's one process.
+
+--long-rows <lengths> compares the full logits rows behind long prompts, on enough real text to tell a loss from chance:
+--rows-tokens tokens of prose and of code at every length, one engine process per variant. The text is what the model is
+asked to continue, in its own chat template (--rows-frame text: plain text behind the begin token), and what is scored is the
+text that follows. The reference is checked first, also behind 1,000 tokens, and no variant is scored where it predicts a
+text badly itself. Two rules: at most 2.5 nats a token, because a small model (Gemma 4 E4B) reads the default prose at 2.0 in
+its template and at 3.1 without template and begin token; and at most 0.3 more than behind the 1,000 tokens, because more of
+the same text should help a model, so a worse score means that the long prompt itself is not read. The report has the perplexity ratio, its standard error between the
+prompts (tokens of one prompt err together), the KL and the share of equal top tokens, against the reference and for every
+--rows-pairs <a>:<b> of two variants (tools/quality/rows.py). A ratio over the bar by less than chance explains is unsettled:
+score more prompts. The rows need disk space for tokens x vocabulary x 2 bytes a variant, and are removed unless --keep-rows
+(only those of the run itself: rows that an earlier run kept in --out are refused, not replaced).
 
 This opens the card: run it under the card lock of your site, with nothing else holding the device, by hand.
 """
@@ -45,9 +58,11 @@ import random
 import re
 import resource
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -129,13 +144,18 @@ def text_start(gaudium, model_dir):
     return ids
 
 
-def render_request(gaudium, model_dir, ask):
-    """Token ids of a conversation of one user message, up to where the reply starts, thinking off."""
+def render_text(gaudium, model_dir, ask):
+    """A conversation of one user message in the checkpoint's template, up to where the reply starts, thinking off."""
     body = json.dumps({"messages": [{"role": "user", "content": ask}], "chat_template_kwargs": {"enable_thinking": False}})
     p = subprocess.run([gaudium, "--apply-template", model_dir, "-"], input=body, capture_output=True, text=True, timeout=120)
     if p.returncode != 0:
         raise SystemExit(f"quality: --apply-template exit {p.returncode}: {p.stderr[-400:]}")
-    return tokenize(gaudium, model_dir, p.stdout.removesuffix("\n"))
+    return p.stdout.removesuffix("\n")
+
+
+def render_request(gaudium, model_dir, ask):
+    """Its token ids."""
+    return tokenize(gaudium, model_dir, render_text(gaudium, model_dir, ask))
 
 
 def write_ids(path, ids):
@@ -258,7 +278,7 @@ class Suite:
     def __init__(self, a, cfg):
         self.a, self.cfg = a, cfg
         self.model_dir = os.path.join(a.models, cfg["model"])
-        self.common = ["--model", self.model_dir, "--kernels", a.kernels] + (["--cache-dir", a.cache_dir] if a.cache_dir else [])
+        self.common = ["--model", self.model_dir] + (["--cache-dir", a.cache_dir] if a.cache_dir else [])
         # the context of the ppl and agree processes ("scoring_ctx" of the config, for an engine that needs more)
         self.short_ctx = str(cfg.get("scoring_ctx", 4096))
         self.inp = os.path.join(a.out, "inputs")
@@ -331,7 +351,7 @@ class Suite:
 
     def run(self, cmd, name):
         log = os.path.join(self.a.out, name + ".log")
-        print("  $ " + " ".join(shlex.quote(c) for c in cmd), flush=True)
+        print("  $ " + " ".join(shlex.quote(c.replace(self.a.out, self.a.shown_out)) for c in cmd), flush=True)
         if self.a.dry_run:
             return 0, ""
         t0 = time.monotonic()
@@ -360,8 +380,8 @@ class Suite:
     def engine(self, variant, extra):
         mode = "--build-cache" if self.a.build_cache else "--generate"
         args = [x.replace("{models}", self.a.models) for x in variant["args"]]
-        # a variant may name its own binary: two builds of the engine compared on the same inputs
-        return [variant.get("gaudium", self.a.gaudium), mode] + self.common + args + extra + self.a.extra
+        # a variant may name its own binary and kernels: two builds of the engine compared on the same inputs
+        return [variant.get("gaudium", self.a.gaudium), mode, "--kernels", variant.get("kernels", self.a.kernels)] + self.common + args + extra + self.a.extra
 
     def long_needles(self, v, length, depths, reply, window):
         """One fresh prompt that fills `length` positions up to the reply reserve, with a passkey at every depth."""
@@ -711,7 +731,215 @@ def run_long_score(a, cfg, variants):
     return 1 if bad else 0
 
 
+def without_repeats(text, least=60):
+    """`text` without the paragraphs of `least` characters or more that stood in it before: a model copies those from its
+    prompt, whatever its arithmetic."""
+    seen, out = set(), []
+    for p in re.split(r"\n\s*\n", text):
+        key = " ".join(p.split())
+        if len(key) < least or key not in seen:
+            out.append(p)
+        seen.add(key)
+    return "\n\n".join(out)
+
+
+def real_texts(spec):
+    """Name -> text: `spec` is name=file,..., or empty for what comes with this Python: its language
+    reference and the descriptions in its modules, and the sources of its larger packages."""
+    if spec:
+        out = {}
+        for item in spec.split(","):
+            name, _, path = item.partition("=")
+            with open(path, encoding="utf-8") as f:
+                out[name] = f.read()
+        return out
+    import ast
+    import pydoc_data.topics as docs
+    lib = os.path.dirname(os.__file__)
+    code, prose = [], [docs.topics[k] for k in sorted(docs.topics)]
+    for package in ("asyncio", "email", "unittest", "http", "logging", "multiprocessing", "concurrent"):
+        for at, dirs, files in sorted(os.walk(os.path.join(lib, package))):
+            dirs[:] = [d for d in dirs if d not in ("test", "tests", "__pycache__")]
+            for name in sorted(f for f in files if f.endswith(".py")):
+                with open(os.path.join(at, name), encoding="utf-8") as f:
+                    code.append(f.read())
+    for name in sorted(f for f in os.listdir(lib) if f.endswith(".py")):
+        with open(os.path.join(lib, name), encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        told = (ast.get_docstring(n) for n in ast.walk(tree) if isinstance(n, (ast.Module, ast.ClassDef, ast.FunctionDef)))
+        prose += [x for x in told if x and len(x) > 200]
+    return {"prose": "\n\n".join(prose), "code": "\n\n".join(code)}
+
+
+ROWS_NEAR = 1000        # the short prompt that shows how well the reference knows a text
+# Nats a token: more is no text the reference can follow. Gemma 4 E4B, a small model, reads the default prose at 2.0 behind a
+# short prompt in its template and at 3.1 without template and begin token; 31B without them was at 2.9 to 3.5.
+ROWS_MOST_NLL = 2.5
+ROWS_WORSE = 0.3        # nats a token a longer prompt of the same text may cost the reference
+ROWS_PROMPTS = 8        # fewer prompts of a text and length say nothing about their spread
+ROWS_ASK = "Continue the text below exactly where it stops. Reply with nothing but the text that follows.\n\n"
+
+
+def rows_frame(a, model_dir):
+    """The tokens before and after the text of a prompt."""
+    if a.rows_frame == "bare":
+        return [], []
+    if a.rows_frame == "text":
+        return text_start(a.gaudium, model_dir), []
+    mark = "@@THE-TEXT-GOES-HERE@@"
+    text = render_text(a.gaudium, model_dir, ROWS_ASK + mark)
+    if text.count(mark) != 1:
+        raise SystemExit("quality: the chat template does not hold the user message once; use --rows-frame text")
+    return tuple(tokenize(a.gaudium, model_dir, x) if x else [] for x in text.split(mark))
+
+
+def rows_unfit(nll):
+    """Why the reference's own NLL, (text, prompt length) -> nats a token, rules the comparison out: one line a case."""
+    out = []
+    for (name, n), x in sorted(nll.items()):
+        near = nll[name, min(m for t, m in nll if t == name)]
+        if not x <= ROWS_MOST_NLL:
+            out.append(f"{name} behind {n} tokens: {x:.2f} nats a token, over {ROWS_MOST_NLL}")
+        elif x > near + ROWS_WORSE:
+            out.append(f"{name} behind {n} tokens: {x:.2f} nats a token, {x - near:.2f} worse than behind a short prompt")
+    return out
+
+
+def rows_windows(have, length, tokens, window):
+    """Where the stretches of one text begin, (start, scored) each: prompts of `length` tokens spread over a text of `have`
+    tokens so that no token is scored twice, `tokens` in all and at most `window` behind one prompt."""
+    count = -(-tokens // window)
+    if count < ROWS_PROMPTS:
+        raise SystemExit(f"quality: --rows-tokens {tokens} in windows of {window} are {count} prompts a text and length; {ROWS_PROMPTS} are the least")
+    last = have - length - window
+    if last < (count - 1) * window:
+        raise SystemExit(f"quality: {have} tokens of text hold no {count} stretches of {window} behind {length}; name longer files with --rows-texts")
+    return [(i * last // max(count - 1, 1), min(window, tokens - i * window)) for i in range(count)]
+
+
+def rows_verdict(s, bar):
+    """`s` is a summary of rows.py: over the bar only by what chance explains is neither a pass nor a failure."""
+    if s["ppl_ratio"] <= bar:
+        return "pass"
+    free = s["blocks"] - 1
+    chance = (1.96 + 2.37 / free + 2.8 / free ** 2) * s["delta_nll_stderr"]     # Student's t, 95 %, from 4 blocks on
+    if s["delta_nll"] - chance > math.log(bar):
+        return "FAIL"
+    # the error falls with the root of the tokens
+    need = (chance / max(s["delta_nll"] - math.log(bar), 1e-4)) ** 2 * s["positions"]
+    return f"unsettled (about {need:,.0f} tokens would tell)" if need < 1e6 else "unsettled (at the bar)"
+
+
+def run_long_rows(a, cfg, variants):
+    import rows
+    suite, bar = Suite(a, cfg), cfg["bars"]["ppl_ratio_max"]
+    lengths = sorted({int(x) for x in a.long_rows.split(",")} | {ROWS_NEAR})
+    head, tail = rows_frame(a, suite.model_dir)
+    pairs = [tuple(p.split(":")) for p in a.rows_pairs.split(",")] if a.rows_pairs else []
+    names = [v["name"] for v in variants]
+    if any(len(p) != 2 or not set(p) <= set(names) for p in pairs):
+        raise SystemExit(f"quality: --rows-pairs takes <variant>:<variant> of {names}")
+    parts = []
+    for name, text in real_texts(a.rows_texts).items():
+        text = without_repeats(text)
+        # (a token is seldom longer than eight characters: the text ends before the windows would)
+        ids, at, most = [], 0, 3 * (lengths[-1] + a.rows_tokens + a.rows_window)
+        while at < len(text) and len(ids) < most:
+            ids, at = ids + tokenize(a.gaudium, suite.model_dir, text[at:at + 60000]), at + 60000
+        print(f"quality: {name}: {len(ids)} tokens, sha256 {hashlib.sha256(text.encode()).hexdigest()[:12]}")
+        for n in lengths:
+            for i, (start, scored) in enumerate(rows_windows(len(ids), n, a.rows_tokens, a.rows_window)):
+                part = {"name": f"{name}-{n}", "text": name, "length": n, "forced": ids[start + n:start + n + scored]}
+                for key, v in (("prefix", head + ids[start:start + n] + tail), ("rest", part["forced"])):
+                    part[key] = os.path.join(suite.inp, f"rows-{name}-{n}-{i}.{key}.ids")
+                    write_ids(part[key], v)
+                parts.append(part)
+    forced = [t for p in parts for t in p["forced"]]
+    prompt = [i for i, p in enumerate(parts) for _ in p["forced"]]
+    vocab = text_config(suite.model_dir)["vocab_size"]
+    need, free = len(variants) * len(forced) * vocab * 2, shutil.disk_usage(a.out).free
+    print(f"quality: {len(forced)} tokens behind {len(parts)} prompts, {len(variants)} variant(s); rows of {need / 2**30:.0f} GiB")
+    if need > 0.8 * free and not a.dry_run:
+        raise SystemExit(f"quality: the rows need {need / 2**30:.0f} GiB; {free / 2**30:.0f} GiB are free in {a.out}")
+    ctx = math.ceil((len(head) + lengths[-1] + len(tail) + a.rows_window + CTX_RESERVE) / 4096) * 4096
+    cmd = [x for i, p in enumerate(parts) for x in ("--also-prompt-ids-file" if i else "--prompt-ids-file", p["prefix"])]
+    cmd += [x for p in parts for x in ("--force-tokens-file", p["rest"])] + ["--max-new", str(a.rows_window), "--max-ctx", str(ctx)]
+    path = {n: os.path.join(a.out, n + ".rows") for n in names}
+    out, bad, failed, made = {}, False, set(), []
+    if not a.dry_run and (old := sorted(filter(os.path.exists, path.values()))):
+        raise SystemExit(f"quality: the rows of an earlier run are in the way: {', '.join(old)}; take another --out, or remove them")
+
+    def told(one, other):
+        r = rows.compare(rows.rows(path[one], wide), rows.rows(path[other], wide), forced)
+        at = rows.np.array(prompt)
+        cut = lambda of: rows.summary({k: v[of[at]] for k, v in r.items()}, 0.25, at[of[at]])
+        groups = {}
+        for key in ("name", "text"):
+            for p in parts:
+                groups.setdefault(p[key], rows.np.array([q[key] == p[key] for q in parts]))
+        got = {n: cut(of) for n, of in (groups | {"all": rows.np.ones(len(parts), bool)}).items()}
+        out[f"{one}:{other}"] = got
+        print(f"\n{other} against {one}\n\n" + rows.table(got), flush=True)
+        return got
+
+    try:
+        for v in variants:
+            print(f"\n== {v['name']}", flush=True)
+            made.append(path[v["name"]])
+            rc, _ = suite.run(suite.engine(v, cmd + ["--score-rows", path[v["name"]]]), f"{v['name']}-rows")
+            if a.dry_run:
+                continue
+            size = os.path.getsize(path[v["name"]]) if os.path.exists(path[v["name"]]) else 0
+            if rc != 0 or not size or size % (len(forced) * 2):
+                print(f"FAIL {v['name']}: exit {rc}, {size} bytes of rows for {len(forced)} tokens")
+                failed.add(v["name"])
+                if v is variants[0]:
+                    return 1
+                continue
+            wide = size // (len(forced) * 2)
+            if v is variants[0]:
+                each = rows.np.bincount(prompt, weights=rows.nll(rows.rows(path[v["name"]], wide), forced)) / rows.np.bincount(prompt)
+                known = {}
+                for p, x in zip(parts, each):
+                    known.setdefault((p["text"], p["length"]), []).append((x, len(p["forced"])))
+                for (name, n), xs in known.items():
+                    known[name, n] = sum(x * k for x, k in xs) / sum(k for _, k in xs)
+                    print(f"{v['name']}: {name} behind {n} tokens: {known[name, n]:.3f} nats a token; by prompt " + " ".join(f"{x:.2f}" for x, _ in xs))
+                out["reference_nll"] = {f"{name}-{n}": x for (name, n), x in known.items()}
+                unfit = rows_unfit(known)
+                if unfit:
+                    print("REFUSED: the reference itself does not follow these texts, so they cannot judge a variant (begin token, template, text?)\n  " + "\n  ".join(unfit))
+                    return 1
+            if v is not variants[0]:
+                for part, s in told(names[0], v["name"]).items():
+                    verdict = rows_verdict(s, bar)
+                    bad |= verdict != "pass"
+                    print(f"{verdict}: {v['name']}, {part}: perplexity ratio {s['ppl_ratio']:.4f} (bar {bar})")
+        for one, other in pairs:
+            if not a.dry_run and not {one, other} & failed:
+                told(one, other)
+    finally:
+        if not a.keep_rows:
+            for f in filter(os.path.exists, made):
+                os.remove(f)
+        if out:
+            with open(os.path.join(a.out, "long-rows.json"), "w") as f:
+                json.dump(out, f, indent=1)
+    return 1 if bad or failed else 0
+
+
 def main(argv=None):
+    """Runs the suite; a dry run writes its inputs to a folder that is gone behind it, never to --out."""
+    a, ap = parse(argv)
+    if not a.dry_run:
+        os.makedirs(a.out, exist_ok=True)
+        return suite_main(a, ap)
+    with tempfile.TemporaryDirectory(prefix="quality-dry-") as there:
+        a.shown_out, a.out = a.out, there
+        return suite_main(a, ap)
+
+
+def parse(argv):
     argv = sys.argv[1:] if argv is None else argv
     extra = []
     if "--" in argv:
@@ -738,13 +966,26 @@ def main(argv=None):
     ap.add_argument("--long-score", metavar="TOKENS", help="prompt lengths in tokens to score the variants after, e.g. 30000,128000")
     ap.add_argument("--long-text", metavar="FILE", help="text file the prompts of --long-score are taken from")
     ap.add_argument("--long-positions", type=int, default=1200, help="tokens scored after each prompt of --long-score (default 1200)")
+    ap.add_argument("--long-rows", metavar="TOKENS", help="prompt lengths in tokens to compare the full logits rows after, e.g. 30000,100000")
+    ap.add_argument("--rows-tokens", type=int, default=6400, help="tokens scored per text and length of --long-rows (default 6400)")
+    ap.add_argument("--rows-window", type=int, default=800, help="tokens scored after one prompt of --long-rows (default 800)")
+    ap.add_argument("--rows-frame", choices=("chat", "text", "bare"), default="chat",
+                    help="prompts of --long-rows: the text to continue in the checkpoint's chat template (default), plain text behind "
+                         "the begin token, or bare text, which a model that knows a begin token must be refused with")
+    ap.add_argument("--rows-texts", metavar="NAME=FILE,...", help="the texts of --long-rows (default: the documentation and sources of this Python)")
+    ap.add_argument("--rows-pairs", metavar="A:B,...", help="variants of --long-rows to compare with each other, B against A")
+    ap.add_argument("--keep-rows", action="store_true", help="leave the rows of --long-rows in --out")
     a = ap.parse_args(argv)
     a.extra = extra
     if not a.kernels:
         ap.error("--kernels (or GAUDIUM_KERNELS) is needed")
     a.models = os.path.abspath(a.models)
     a.out = os.path.abspath(a.out or os.path.join("quality-out", datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")))
-    os.makedirs(a.out, exist_ok=True)
+    a.shown_out = a.out
+    return a, ap
+
+
+def suite_main(a, ap):
     cfg = read_config(a.config)
     variants = [v for v in cfg["variants"] if a.full or not v.get("full")]
     if a.variants:
@@ -755,6 +996,10 @@ def main(argv=None):
         variants = [by[w] for w in want]
     if a.long_needles:
         return run_long(a, cfg, variants)
+    if a.long_rows:
+        if min(a.rows_tokens, a.rows_window) < 2:
+            ap.error("--rows-tokens and --rows-window are at least 2")
+        return run_long_rows(a, cfg, variants)
     if a.long_score and not a.long_text:
         ap.error("--long-score needs --long-text")
     if a.long_score and not cfg.get("one_load"):
@@ -765,7 +1010,7 @@ def main(argv=None):
         prep["long"] = suite.long_inputs()
         prep["max_ctx"] = max([prep["max_ctx"]] + [x["max_ctx"] for x in prep["long"]])
     print(f"quality: {len(variants)} variant(s) of {cfg['model']}, reference {variants[0]['name']}; "
-          f"{len(prep['texts'])} texts, {len(prep['framed'])} framed, {len(prep['needles'])} needles up to {max(n['tokens'] for n in prep['needles'])} tokens; out {a.out}")
+          f"{len(prep['texts'])} texts, {len(prep['framed'])} framed, {len(prep['needles'])} needles up to {max(n['tokens'] for n in prep['needles'])} tokens; out {a.shown_out}")
     results, ref_stream = [], None
     for v in variants:
         print(f"\n== {v['name']}", flush=True)

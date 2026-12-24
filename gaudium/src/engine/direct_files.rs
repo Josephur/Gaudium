@@ -599,15 +599,20 @@ impl Shelf {
     // TODO(rusty-bends-overhaul): an entry is one to resume from only behind the last block's
     // checksum.
     fn bring(&self, prompt: &[i32], marks: &[ImageId], above: u64, cancel: &AtomicBool) {
-        let _one = self.incoming.lock().unwrap_or_else(|e| e.into_inner());
         let Some(store) = form(marks, self.stores.len()).map(|f| &self.stores[f]) else { return };
+        // (only a request with a file waits for the one that comes in for another)
+        // TODO(rusty-bends-overhaul): a request no file serves never waits for the file of another.
+        let Some(file) = store.find(prompt, above, self.tile).filter(|f| f.rows <= self.max_rows) else { return };
+        let _one = self.incoming.lock().unwrap_or_else(|e| e.into_inner());
         if cancel.load(Relaxed) || self.stop.load(Relaxed) {
             return;
         }
         let lock = || self.cache.inner.lock().unwrap_or_else(|e| e.into_inner());
         // (the one before may have brought it)
         let there = lock().find(self.id, self.tile, prompt, marks, true, true).map_or(0, |f| f.pos);
-        let Some(file) = store.find(prompt, above.max(there), self.tile).filter(|f| f.rows <= self.max_rows) else { return };
+        if file.rows <= there {
+            return;
+        }
         let (t0, rows, other_build) = (Instant::now(), file.rows, file.other_build);
         let (body, tiles, ids) = (self.contents.body(rows), rows / self.tile, &prompt[..rows as usize + 1]);
         let not = |why: String| eprintln!("[gaudium] saved prompts: not restored: {why}");

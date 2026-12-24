@@ -187,7 +187,8 @@ impl Link {
     pub(super) fn observations(&mut self) -> io::Result<()> {
         shared::write_observations(&mut self.write, OBSERVATION)
     }
-    pub(super) fn observation(&mut self) -> io::Result<()> {
+    /// The profile block among the worker's observations.
+    pub(super) fn observation(&mut self) -> io::Result<Option<String>> {
         shared::read_observation(&mut self.read)
     }
     /// The taps the parent selected for this worker's model.

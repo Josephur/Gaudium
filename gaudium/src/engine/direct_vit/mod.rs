@@ -7,42 +7,46 @@
 //!
 //! The same programs over a fixed number of patch slots run every layer: a copy brings each
 //! layer's weights to where they read them, because a program per layer would not fit the command
-//! memory. A session with routed matrix-engine firmware has less of it, and there the programs
-//! work on one block of rows or one head at a time, with copies in between. A run may hold several images:
+//! memory. A run may hold several images:
 //! every row attends to one contiguous key range (its image, or its window of the image), so
-//! images in one run never see each other. The residual stream stays in f32, scores are f32.
+//! images in one run never see each other. Each starts at a slot from where the sums over its keys
+//! group as they do in a run of its own ([`IMAGE_STEP`]), so its rows are the same bits whatever it
+//! shares a run with.
+//!
+//! The matrix engine takes BF16, everything between its products stays in f32: a product's inputs go in
+//! as two rows each, what BF16 holds of the values and what it leaves, and its f32 results are added
+//! up by the kernel behind it. Attention weights and values alone are one rounded part, since a
+//! head's result is their weighted mean.
 mod kernels;
 mod load;
 mod plan;
 pub(crate) mod qwen_vl;
+pub(crate) mod room;
 pub(crate) mod rows;
 
 pub(crate) use load::{AdapterWeights, Bounds, LayerWeights, Norm, Projection, SandwichWeights};
 pub(crate) use plan::{Form, Tower};
 
-use crate::engine::direct_abi::{TableKernels, TableTexts};
+use crate::engine::direct_abi::TableTexts;
 use crate::engine::direct_dense;
-use crate::engine::direct_graph::{copies, prepare, rows_of, rows_space, space, Bind, Graph, Mode, CORES};
+use crate::engine::direct_graph::{copies, prepare, rows_of, rows_space, space, Bind, Graph, CORES};
 pub(crate) use crate::engine::direct_graph::{Error, Result};
 use crate::engine::direct_load::{self, check_stop};
 use crate::engine::direct_trace::run_marked;
 use g2cf_exec::{
     arena::Span,
-    packets::dag::{EdmaTransfer, Node, Operation},
+    packets::dag::Operation,
     runtime::dag::{DagSession, PreparedDag, ResidentBuffer},
-    tpc::Element,
 };
-use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Gemm};
+use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix};
 use load::{PAIR_ATTENDED, PAIR_DOWN, PAIR_GATE, PAIR_JOINED};
-use kernels::{BOUNDS, GELU, HEADS, HELD_KEYS, HELD_SOFTMAX, JOIN, LANES, RESIDUAL, SOFTMAX, WIDE_JOIN};
-use plan::{Activation, AdapterSet, Layout, Rows, BLOCK_ROWS, SCORE_SLOTS};
-use std::path::Path;
+use kernels::{BOUNDS, GELU, HEADS, JOIN, LANES, PAIR_LANES, RESIDUAL, SOFTMAX};
+use plan::{Activation, AdapterSet, Layout, Rows, SCORE_SLOTS};
+use crate::vision::PreparedImage;
+use std::{path::Path, sync::Arc};
 
-/// Rows of one dense product of up to 2,048 outputs, and of the tallest panel for a reduction of
-/// 4,096 inputs or more.
-const PRODUCT_ROWS: u32 = 2048;
+/// Rows of the tallest panel of a dense product.
 const PANEL_ROWS: u32 = 1024;
-const PANEL_INPUTS: u32 = 4096;
 /// Outputs of a panel come in steps of this many.
 const PANEL_OUTPUTS: u32 = 512;
 
@@ -50,30 +54,37 @@ fn bf(s: Span, stride: u32) -> Bf16Matrix {
     Bf16Matrix::new(s.address(), s.bytes(), stride)
 }
 
-/// `c [m, n] = a [m, k] x w`, in as many products as the rows need. [`Tower::is_panel`] names
-/// the weight's layout.
-fn project(g: &mut Graph, t: &Tower, [m, k, n]: [u32; 3], a: Span, w: Span, c: Span) -> Result<()> {
-    let panel = t.is_panel(k, n);
-    // One step of a program holds at most 127 tiles, of 64 rows by 256 outputs without a panel.
-    let step = if panel { PANEL_ROWS } else { PRODUCT_ROWS / n.div_ceil(2048).next_power_of_two() };
-    for at in (0..m).step_by(step as usize) {
-        let rows = step.min(m - at);
-        let (a, c) = (rows_of(a, k, 2, at, rows)?, rows_of(c, n, 2, at, rows)?);
-        let op = if !t.routed {
-            direct_dense::bf16_nk(rows, k, n, [a, w, c])?
-        } else if panel {
-            Gemm::bf16_panel_nk(rows, k, n, bf(a, k), bf(w, k), bf(c, n))?
-        } else {
-            Gemm::bf16(rows, k, n, bf(a, k), bf(w, n), bf(c, n))?
-        };
-        g.push(Operation::Gemm(op), &[a, w], &[c]);
+/// `c [m, n] = a [m, k] x w` in f32, in as many products as the rows need, over a weight stored
+/// `[n, k]`.
+fn project(g: &mut Graph, [m, k, n]: [u32; 3], a: Span, w: Span, c: Span) -> Result<()> {
+    for at in (0..m).step_by(PANEL_ROWS as usize) {
+        let rows = PANEL_ROWS.min(m - at);
+        let (a, c) = (rows_of(a, k, 2, at, rows)?, rows_of(c, n, 4, at, rows)?);
+        g.push(Operation::Fp32(direct_dense::f32_nk(rows, k, n, [a, w, c])?), &[a, w], &[c]);
     }
     Ok(())
 }
 
-/// How a session takes the encoder's programs.
-fn mode(tower: &Tower) -> Mode {
-    if tower.routed { Mode::Cut } else { Mode::Windows }
+/// An image starts at a multiple of this many slots. The softmax adds the keys of a row up in blocks of
+/// 128 slots, and the matrix engine in an order that repeats inside those.
+const IMAGE_STEP: usize = 128;
+
+/// The slots that images of `sizes` patches have in one run.
+// TODO(rusty-bends-overhaul): they follow each other in order without overlap, each from a multiple of
+// `IMAGE_STEP` on.
+fn places(sizes: &[usize]) -> Vec<std::ops::Range<usize>> {
+    let mut end = 0usize;
+    let mut place = |n: &usize| {
+        let at = end.next_multiple_of(IMAGE_STEP);
+        end = at + n;
+        at..end
+    };
+    sizes.iter().map(&mut place).collect()
+}
+
+/// The slots of a run up to the last patch of its last image.
+fn used(places: &[std::ops::Range<usize>]) -> usize {
+    places.last().map_or(0, |p| p.end)
 }
 
 /// The key range each patch slot attends to.
@@ -82,6 +93,12 @@ struct Ranges(Vec<[i32; 2]>);
 impl Ranges {
     fn new(slots: u32) -> Self {
         Self(Vec::with_capacity(slots as usize))
+    }
+
+    /// The next rows are those from slot `at` on; the ones skipped attend to the first key.
+    fn skip_to(&mut self, at: usize) {
+        debug_assert!(at >= self.0.len());
+        self.0.resize(at, [0, 1]);
     }
 
     /// The next `len` rows attend to each other.
@@ -112,44 +129,14 @@ pub(crate) struct Patches {
     pub(crate) windows: Vec<usize>,
 }
 
-/// Programs that run over one block of rows or one head after the other.
-struct Stage<P = PreparedDag> {
-    /// Copy `i` brings the results of piece `i - 1` home and piece `i` in. Empty when the programs
-    /// work on the whole.
-    moves: Vec<P>,
-    run: Vec<P>,
-    pieces: usize,
-    /// A piece is a block of rows: blocks without patches are left out.
-    by_rows: bool,
-}
-
-impl<P> Stage<P> {
-    /// Its programs in order, for `patches` used slots.
-    // TODO(rusty-bends-overhaul): every piece that holds a patch runs once, behind its copy in and
-    // in front of its copy out.
-    fn sequence(&self, patches: usize) -> Vec<&P> {
-        let pieces = if self.by_rows { patches.div_ceil(BLOCK_ROWS as usize).min(self.pieces) } else { self.pieces };
-        let mut out = Vec::new();
-        for i in 0..pieces {
-            out.extend(self.moves.get(i));
-            out.extend(&self.run);
-        }
-        out.extend(self.moves.get(pieces));
-        out
-    }
-
-    fn programs(self) -> impl Iterator<Item = P> {
-        self.moves.into_iter().chain(self.run)
-    }
-}
-
 /// The programs for one number of patch slots.
 struct Size {
     tower: Tower,
     layout: Layout,
-    start: Vec<PreparedDag>,
-    layer: Vec<Stage>,
-    adapter: Vec<PreparedDag>,
+    start: PreparedDag,
+    /// A layer in front of its attention, that, and behind it.
+    layer: [PreparedDag; 3],
+    adapter: Option<PreparedDag>,
 }
 
 /// An encoder resident on the card.
@@ -158,6 +145,8 @@ pub(crate) struct DirectVit {
     /// For every one of [`Tower::sizes`].
     sizes: Vec<Size>,
     buffer: ResidentBuffer,
+    /// The workspace of the model's steps, where the layers work in it ([`room`]).
+    borrowed: Option<ResidentBuffer>,
     /// Brings layer `i`'s weights and key ranges to the layer programs of every size.
     fetch: Vec<PreparedDag>,
     /// Brings set `i` of the adapter's weights to its programs, where a tower has several.
@@ -176,16 +165,27 @@ impl DirectVit {
         Ok([weights, total - weights])
     }
 
+    /// [`Self::hbm_split`] of an encoder that borrows its workspace: what it holds itself, and what it
+    /// works in.
+    pub(crate) fn hbm_parts(tower: &Tower) -> Result<[u64; 3]> {
+        let [weights, inputs, work] = Layout::parts(tower)?;
+        Ok([weights, (weights + inputs).next_multiple_of(4096) - weights, work])
+    }
+
     /// Allocate the encoder and prepare its programs, with the kernels in `kernels_dir`. The weights
     /// follow in [`Self::load`].
     pub(crate) fn open(session: &mut DagSession, kernels_dir: &Path, tower: Tower) -> Result<Self> {
-        if session.has_compact_mme() != tower.routed {
-            return Err("the vision tower was planned for other matrix-engine firmware".into());
-        }
+        Self::open_in(session, kernels_dir, tower, None)
+    }
+
+    /// [`Self::open`] of an encoder whose layers work in `borrowed`, the workspace of the model's steps.
+    // TODO(rusty-bends-overhaul): no weight and nothing the host writes before a run lies in `borrowed`.
+    pub(crate) fn open_in(session: &mut DagSession, kernels_dir: &Path, tower: Tower, borrowed: Option<ResidentBuffer>) -> Result<Self> {
         let texts = TableTexts::load(kernels::table(&tower), kernels_dir)?;
-        let mode = mode(&tower);
-        let buffer = session.alloc_hbm_aligned(Self::hbm_bytes(&tower)?, 4096)?;
-        let layouts = Layout::build(buffer.span(), &tower)?;
+        let [weights, inputs, _] = Self::hbm_parts(&tower)?;
+        let bytes = if borrowed.is_some() { weights + inputs } else { Self::hbm_bytes(&tower)? };
+        let buffer = session.alloc_hbm_aligned(bytes, 4096)?;
+        let layouts = Layout::build(buffer.span(), borrowed.map(|b| b.span()), &tower)?;
         let kernels = texts.stage(session)?;
         let whole = layouts.last().ok_or("a vision tower without a size")?;
         let mut fetch = Vec::with_capacity(tower.layers());
@@ -202,18 +202,22 @@ impl DirectVit {
         }
         let mut sizes = Vec::with_capacity(layouts.len());
         for (tower, layout) in tower.sizes().into_iter().zip(layouts) {
-            let start = prepare(session, &kernels, mode, &[], |b, g| {
+            let start = prepare(session, &kernels, &[], |b, g| {
                 // The first layer's norm of the rows as uploaded, copied into the residual stream.
                 first_rows(b, g, &tower, &layout)
             })?;
-            let layer = stages(session, mode, &kernels, &tower, &layout)?;
+            let layer = [
+                prepare(session, &kernels, &[], |b, g| project_rows(b, g, &tower, &layout))?,
+                prepare(session, &kernels, &layout.slots(), |b, g| attention(b, g, &tower, &layout))?,
+                prepare(session, &kernels, &[layout.stream], |b, g| finish_rows(b, g, &tower, &layout))?,
+            ];
             let adapter = match layout.merged {
-                Some(merged) => prepare(session, &kernels, mode, &[], |b, g| adapter(b, g, &tower, &layout, merged))?,
-                None => vec![],
+                Some(merged) => Some(prepare(session, &kernels, &[], |b, g| adapter(b, g, &tower, &layout, merged))?),
+                None => None,
             };
             sizes.push(Size { tower, layout, start, layer, adapter });
         }
-        Ok(Self { tower, sizes, buffer, fetch, fetch_set })
+        Ok(Self { tower, sizes, buffer, borrowed, fetch, fetch_set })
     }
 
     /// The buffers of the largest size, which hold those the sizes share.
@@ -234,7 +238,8 @@ impl DirectVit {
     }
 
     fn get(&self, session: &mut DagSession, from: Span) -> Result<Vec<u16>> {
-        let raw = session.download_range(self.buffer, from.address() - self.buffer.address(), from.bytes())?;
+        let buffer = self.borrowed.filter(|b| b.span().contains(from)).unwrap_or(self.buffer);
+        let raw = session.download_range(buffer, from.address() - buffer.address(), from.bytes())?;
         Ok(raw.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect())
     }
 
@@ -285,14 +290,14 @@ impl DirectVit {
                 self.put(session, *beside, &bytes)?;
             }
             self.put(session, to.out.0, &load::from_heads(&w.out, t)?)?;
-            self.put(session, to.up, &load::stored(&w.up, t, [t.width, t.inner()])?)?;
-            self.put(session, to.down.0, &load::stored(&w.down, t, [t.inner(), t.width])?)?;
+            self.put(session, to.up, &load::stored(&w.up, [t.width, t.inner()])?)?;
+            self.put(session, to.down.0, &load::stored(&w.down, [t.inner(), t.width])?)?;
             let [out, down] = w.sandwich.as_ref().map_or([&w.out.bias, &w.down.bias], |s| [&s.attended, &s.down]);
             self.put(session, to.out.1, &load::lane_bytes(out, t.width)?)?;
             self.put(session, to.down.1, &load::lane_bytes(down, t.width)?)?;
             match (to.act, &w.sandwich) {
                 (Activation::Bias(to), _) => self.put(session, to, &load::lane_bytes(&w.up.bias, t.inner())?)?,
-                (Activation::Gate(to), Some(s)) => self.put(session, to, &load::stored(&s.gate, t, [t.width, t.inner()])?)?,
+                (Activation::Gate(to), Some(s)) => self.put(session, to, &load::stored(&s.gate, [t.width, t.inner()])?)?,
                 (Activation::Gate(_), None) => return Err("a gated vision layer without its gate".into()),
             }
         }
@@ -306,7 +311,7 @@ impl DirectVit {
             None => return Err("this vision tower ends with a norm".into()),
         }
         self.put_adapter(session, layout.adapter_sets.first().unwrap_or(&layout.adapter_live), adapter)?;
-        for zero in [layout.zero_rows, layout.zero_bias, layout.input].into_iter().chain(layout.merged) {
+        for zero in [layout.zero_bias, layout.input].into_iter().chain(layout.merged) {
             self.put(session, zero, &vec![0u8; zero.bytes() as usize])?;
         }
         // Values are not rotated: cosine 1, sine 0.
@@ -323,7 +328,7 @@ impl DirectVit {
         }
         for (i, (w, &(weight, bias))) in adapter.iter().zip(&to.steps).enumerate() {
             let [k, n] = self.tower.adapter_step(i);
-            self.put(session, weight, &load::stored(&w.projection, &self.tower, [k, n])?)?;
+            self.put(session, weight, &load::stored(&w.projection, [k, n])?)?;
             self.put(session, bias, &load::lane_bytes(&w.projection.bias, n)?)?;
         }
         Ok(())
@@ -340,10 +345,23 @@ impl DirectVit {
         (1..=self.tower.slots as usize).contains(&patches)
     }
 
-    /// Encode images of `sizes` patches in as few runs as they need. `patches` gives an image's
+    /// The runs that take images of `sizes` patches: consecutive ones share one where that takes fewer
+    /// slots.
+    pub(crate) fn runs(&self, sizes: &[usize]) -> Result<Vec<std::ops::Range<usize>>> {
+        let slots: Vec<usize> = self.sizes.iter().map(|s| s.tower.slots as usize).collect();
+        runs(sizes, &slots, plan::LOOP_KEYS as usize)
+    }
+
+    /// The first of `images`, as many as share its run ([`Self::runs`]).
+    pub(crate) fn first_run<'i>(&self, images: &'i [Arc<PreparedImage>]) -> Result<Vec<&'i PreparedImage>> {
+        let sizes: Vec<usize> = images.iter().map(|im| im.n_patches()).collect();
+        let run = self.runs(&sizes)?.first().map_or(0, |run| run.end);
+        Ok(images[..run].iter().map(|im| &**im).collect())
+    }
+
+    /// Encode images of `sizes` patches, several to a run ([`Self::runs`]). `patches` gives an image's
     /// rows, `merge` turns the last layer's into the adapter's input. Returns every image's adapter
-    /// rows (the merged ones of a tower without adapter), or `None` when `stop` asked to end before
-    /// a run.
+    /// rows, or `None` when `stop` asked to end before a run.
     pub(crate) fn run(
         &self,
         session: &mut DagSession,
@@ -351,9 +369,26 @@ impl DirectVit {
         patches: impl FnMut(usize) -> Patches,
         merge: impl Fn(usize, &[u16]) -> Vec<u16>,
         stop: &dyn Fn() -> bool,
-    ) -> Result<Option<Vec<Vec<u16>>>> {
-        let mut out = self.run_tapped(session, sizes, patches, |i, _, rows| merge(i, rows), stop)?;
+    ) -> Result<Option<Vec<Vec<f32>>>> {
+        let mut out = self.run_tapped(session, None, sizes, patches, |i, _, rows| merge(i, rows), stop)?;
         Ok(out.as_mut().map(|all| all.swap_remove(0)))
+    }
+
+    /// [`Self::run`] of a tower without adapter: every image's merged rows.
+    pub(crate) fn run_merged(
+        &self,
+        session: &mut DagSession,
+        sizes: &[usize],
+        patches: impl FnMut(usize) -> Patches,
+        merge: impl Fn(usize, &[u16]) -> Vec<u16>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Option<Vec<Vec<u16>>>> {
+        let mut done = Vec::with_capacity(sizes.len());
+        let all = self.each_run(session, None, sizes, patches, stop, |_, _, run, rows| {
+            done.extend(run.zip(rows).map(|(i, rows)| merge(i, &rows)));
+            Ok(())
+        })?;
+        Ok(all.then_some(done))
     }
 
     /// [`Self::run`] with the rows of every tap: a list of images behind the last layer, then one
@@ -361,39 +396,57 @@ impl DirectVit {
     pub(crate) fn run_tapped(
         &self,
         session: &mut DagSession,
+        loan: Option<&room::Loan<'_>>,
         sizes: &[usize],
-        mut patches: impl FnMut(usize) -> Patches,
+        patches: impl FnMut(usize) -> Patches,
         merge: impl Fn(usize, usize, &[u16]) -> Vec<u16>,
         stop: &dyn Fn() -> bool,
-    ) -> Result<Option<Vec<Vec<Vec<u16>>>>> {
+    ) -> Result<Option<Vec<Vec<Vec<f32>>>>> {
+        let outputs = *self.tower.adapter.last().ok_or("this vision tower has no adapter")? as usize;
         let mut done = vec![Vec::with_capacity(sizes.len()); 1 + self.tower.taps.len()];
-        for run in runs(sizes, self.tower.slots as usize)? {
+        let all = self.each_run(session, loan, sizes, patches, stop, |session, set, run, rows| {
+            let merged: Vec<u16> = run.clone().zip(rows).flat_map(|(i, rows)| merge(i, set, &rows)).collect();
+            let out = self.adapt(session, set, &merged)?;
+            let mut at = 0;
+            for i in run {
+                let len = sizes[i] / self.tower.merge as usize * outputs;
+                done[set].push(out.get(at..at + len).ok_or("vision run returned too few rows")?.to_vec());
+                at += len;
+            }
+            Ok(())
+        })?;
+        Ok(all.then_some(done))
+    }
+
+    /// Runs the layers over all images and gives `take` the images of a run and their rows, for the last
+    /// layer (0) and for every tap. Returns whether no `stop` ended it before.
+    // TODO(rusty-bends-overhaul): `take` gets every image once for the last layer and once for each tap.
+    fn each_run(
+        &self,
+        session: &mut DagSession,
+        loan: Option<&room::Loan<'_>>,
+        sizes: &[usize],
+        mut patches: impl FnMut(usize) -> Patches,
+        stop: &dyn Fn() -> bool,
+        mut take: impl FnMut(&mut DagSession, usize, std::ops::Range<usize>, Vec<Vec<u16>>) -> Result<()>,
+    ) -> Result<bool> {
+        room::may_run(self.borrowed.is_some(), loan)?;
+        for run in self.runs(sizes)? {
             let held: Vec<Patches> = run.clone().map(&mut patches).collect();
             // A cancelled front leaves rows unfinished: they must not be used.
             if stop() {
-                return Ok(None);
+                return Ok(false);
             }
             for (set, rows) in self.encode(session, &held)?.into_iter().enumerate() {
-                let merged = run.clone().zip(&rows).map(|(i, rows)| merge(i, set, rows));
-                let Some(&outputs) = self.tower.adapter.last() else {
-                    done[set].extend(merged);
-                    continue;
-                };
-                let out = self.adapt(session, set, &merged.flatten().collect::<Vec<u16>>())?;
-                let mut at = 0;
-                for i in run.clone() {
-                    let len = sizes[i] / self.tower.merge as usize * outputs as usize;
-                    done[set].push(out.get(at..at + len).ok_or("vision run returned too few rows")?.to_vec());
-                    at += len;
-                }
+                take(session, set, run.clone(), rows)?;
             }
         }
-        Ok(Some(done))
+        Ok(true)
     }
 
     /// Release the programs, before the session closes.
     pub(crate) fn release(self, session: &mut DagSession) {
-        let sizes = self.sizes.into_iter().flat_map(|s| s.layer.into_iter().flat_map(Stage::programs).chain(s.start).chain(s.adapter));
+        let sizes = self.sizes.into_iter().flat_map(|s| [s.start].into_iter().chain(s.layer).chain(s.adapter));
         for program in self.fetch.into_iter().chain(self.fetch_set).chain(sizes) {
             let _ = session.release(program);
         }
@@ -405,29 +458,28 @@ impl DirectVit {
     // TODO(rusty-bends-overhaul): every layer runs once, in order, and a tap's rows are read behind
     // its layer and in front of the next.
     fn encode(&self, session: &mut DagSession, images: &[Patches]) -> Result<Vec<Vec<Vec<u16>>>> {
-        let counts = self.enter(session, images)?;
-        let total = counts.iter().sum();
+        let places = self.enter(session, images)?;
         let (mut out, mut from) = (vec![vec![]], 0);
         for &tap in &self.tower.taps {
-            self.layers(session, total, from..tap + 1)?;
+            self.layers(session, used(&places), from..tap + 1)?;
             from = tap + 1;
-            out.push(self.leave(session, &counts, true)?);
+            out.push(self.leave(session, &places, true)?);
         }
-        self.layers(session, total, from..self.tower.layers())?;
-        out[0] = self.leave(session, &counts, false)?;
+        self.layers(session, used(&places), from..self.tower.layers())?;
+        out[0] = self.leave(session, &places, false)?;
         Ok(out)
     }
 
-    /// Uploads what the first layer reads. Returns the images' patches.
-    // TODO(rusty-bends-overhaul): image i's rows occupy the slots behind those of images 0..i
-    // and its ranges name only those slots.
-    fn enter(&self, session: &mut DagSession, images: &[Patches]) -> Result<Vec<usize>> {
-        let size = self.size(images.iter().map(|p| p.windows.iter().sum::<usize>()).sum())?;
+    /// Uploads what the first layer reads. Returns the images' slots.
+    // TODO(rusty-bends-overhaul): image i's rows occupy its own slots ([`places`]) and its ranges name
+    // only those.
+    fn enter(&self, session: &mut DagSession, images: &[Patches]) -> Result<Vec<std::ops::Range<usize>>> {
+        let places = places(&images.iter().map(|p| p.windows.iter().sum()).collect::<Vec<_>>());
+        let size = self.size(used(&places))?;
         let (t, layout) = (&size.tower, &size.layout);
         let (width, pairs) = (t.width as usize, t.head_dim as usize / 2);
-        let mut counts = Vec::with_capacity(images.len());
         let (mut whole, mut windows) = (Ranges::new(t.slots), Ranges::new(t.slots));
-        for p in images {
+        for (p, place) in images.iter().zip(&places) {
             let n = p.rows.len() / width;
             if n == 0
                 || p.rows.len() != n * width
@@ -438,14 +490,15 @@ impl DirectVit {
             {
                 return Err("image patches do not match the vision tower".into());
             }
-            counts.push(n);
+            whole.skip_to(place.start);
+            windows.skip_to(place.start);
             whole.push(n);
             p.windows.iter().for_each(|&len| windows.push(len));
         }
         let whole = whole.bytes(t.slots)?;
         let windows = windows.bytes(t.slots)?;
-        let mut at = 0;
-        for (p, &n) in images.iter().zip(&counts) {
+        for (p, place) in images.iter().zip(&places) {
+            let (at, n) = (place.start as u32, place.len());
             let [input, turn] = [(layout.input, t.width), (layout.turn, LANES)].map(|(s, w)| rows_of(s, w, 4, at, n as u32));
             self.put(session, input?, &rows::to_lanes(&p.rows, width))?;
             let mut pairs_of = vec![0u8; n * LANES as usize * 4];
@@ -457,30 +510,27 @@ impl DirectVit {
                 to.as_chunks_mut::<4>().0.iter_mut().zip(row).for_each(|(to, v)| *to = v.to_le_bytes());
             });
             self.put(session, turn?, &pairs_of)?;
-            at += n as u32;
         }
         self.put(session, layout.whole, &whole)?;
         self.put(session, layout.windows, &windows)?;
-        Ok(counts)
+        Ok(places)
     }
 
-    /// Runs the layers of `range` on the `patches` rows that [`Self::enter`] uploaded.
-    fn layers(&self, session: &mut DagSession, patches: usize, range: std::ops::Range<usize>) -> Result<()> {
-        let size = self.size(patches)?;
-        let layer: Vec<&PreparedDag> = size.layer.iter().flat_map(|s| s.sequence(patches)).collect();
-        let start = if range.start == 0 { &size.start[..] } else { &[] };
-        let layers = self.fetch[range].iter().flat_map(|fetch| std::iter::once(fetch).chain(layer.iter().copied()));
-        let programs: Vec<&PreparedDag> = start.iter().chain(layers).collect();
+    /// Runs the layers of `range` on the first `used` slots, which [`Self::enter`] uploaded.
+    fn layers(&self, session: &mut DagSession, used: usize, range: std::ops::Range<usize>) -> Result<()> {
+        let size = self.size(used)?;
+        let start = (range.start == 0).then_some(&size.start);
+        let layers = self.fetch[range].iter().flat_map(|fetch| std::iter::once(fetch).chain(&size.layer));
+        let programs: Vec<&PreparedDag> = start.into_iter().chain(layers).collect();
         // Row loops do without a wait on the host after every window of a program.
-        run_marked(session, &programs, !size.tower.routed, "vision layers")
+        run_marked(session, &programs, true, "vision layers")
     }
 
-    /// The rows behind the last layer, for images of `counts` patches. `raw`: the residual stream
+    /// The rows behind the last layer, for the images in `places`. `raw`: the residual stream
     /// behind the layer that ran last, without a norm.
-    fn leave(&self, session: &mut DagSession, counts: &[usize], raw: bool) -> Result<Vec<Vec<u16>>> {
-        let total = counts.iter().sum();
-        let size = self.size(total)?;
-        let (t, layout, used) = (&size.tower, &size.layout, u32::try_from(total)?);
+    fn leave(&self, session: &mut DagSession, places: &[std::ops::Range<usize>], raw: bool) -> Result<Vec<Vec<u16>>> {
+        let size = self.size(used(places))?;
+        let (t, layout, used) = (&size.tower, &size.layout, u32::try_from(used(places))?);
         let width = t.width as usize;
         let out = match t.form {
             Form::PreNorm if !raw => self.get(session, rows_of(layout.h, t.width, 2, 0, used)?)?,
@@ -489,20 +539,12 @@ impl DirectVit {
                 rows::from_lanes(&raw, width)
             }
         };
-        let mut at = 0;
-        Ok(counts
-            .iter()
-            .map(|n| {
-                let rows = out[at..at + n * width].to_vec();
-                at += n * width;
-                rows
-            })
-            .collect())
+        Ok(places.iter().map(|p| out[p.start * width..p.end * width].to_vec()).collect())
     }
 
     /// Run the adapter with set `set` of its weights on up to a run's merged rows `[n, inputs]`
     /// (BF16). Returns `[n, outputs]` without the last projection's bias.
-    fn adapt(&self, session: &mut DagSession, set: usize, merged: &[u16]) -> Result<Vec<u16>> {
+    fn adapt(&self, session: &mut DagSession, set: usize, merged: &[u16]) -> Result<Vec<f32>> {
         let &[inputs, ..] = self.tower.adapter.as_slice() else {
             return Err("this vision tower has no adapter".into());
         };
@@ -518,112 +560,43 @@ impl DirectVit {
         self.put(session, to, &bytes)?;
         session.run_sequence(&self.fetch_set.get(set).into_iter().chain(&size.adapter).collect::<Vec<_>>())?;
         let last = t.adapter.len() - 2;
-        self.get(session, rows_of(layout.adapter[last].out, t.adapter[last + 1], 2, 0, n as u32)?)
+        let raw = self.get(session, rows_of(layout.adapter[last].out, t.adapter[last + 1], 4, 0, n as u32)?)?;
+        Ok(raw.as_chunks::<2>().0.iter().map(|&[lo, hi]| f32::from_bits(u32::from(hi) << 16 | u32::from(lo))).collect())
     }
 }
 
-/// Consecutive images that fit one run of `slots` patches together.
-// TODO(rusty-bends-overhaul): the ranges cover every image once, in order, and no run exceeds
-// `slots`.
-fn runs(sizes: &[usize], slots: usize) -> Result<Vec<std::ops::Range<usize>>> {
-    let mut out: Vec<std::ops::Range<usize>> = Vec::new();
-    let mut used = 0;
-    for (i, &n) in sizes.iter().enumerate() {
-        if n == 0 || n > slots {
-            return Err(format!("an image of {n} patches does not fit a vision run of {slots}").into());
-        }
-        match out.last_mut() {
-            Some(run) if used + n <= slots => run.end = i + 1,
-            _ => {
-                out.push(i..i + 1);
-                used = 0;
-            }
-        }
-        used += n;
+/// The runs for images of `sizes` patches, on programs for `slots` patches, the smallest first. A run's
+/// time goes with its programs' slots (27 layers take 29 ms with 1,024 and 120 ms with 4,096), so these
+/// are the runs with the fewest slots in all, short ones among equals. Images share one of at most
+/// `shared` slots.
+// TODO(rusty-bends-overhaul): the runs cover every image once, in order, and each fits its programs. An
+// image that fits `shared` slots never runs on programs for more, which cut the attention in another way.
+fn runs(sizes: &[usize], slots: &[usize], shared: usize) -> Result<Vec<std::ops::Range<usize>>> {
+    let largest = slots.last().copied().unwrap_or(0);
+    if let Some(n) = sizes.iter().find(|n| !(1..=largest).contains(*n)) {
+        return Err(format!("an image of {n} patches does not fit a vision run of {largest}").into());
     }
+    let time = |n: usize| n * (n + (1 << 16));
+    // the least time for the images up to each, and where the last run of it starts
+    let mut least = vec![(0, 0)];
+    for end in 1..=sizes.len() {
+        let mut best = (usize::MAX, 0);
+        for start in (0..end).rev() {
+            let used = used(&places(&sizes[start..end]));
+            let Some(&n) = slots.iter().find(|&&n| used <= n).filter(|&&n| n <= shared || end - start == 1) else { break };
+            best = best.min((least[start].0 + time(n), usize::MAX - start));
+        }
+        least.push((best.0, usize::MAX - best.1));
+    }
+    let mut out = Vec::new();
+    let mut end = sizes.len();
+    while end > 0 {
+        let start = least[end].1;
+        out.push(start..end);
+        end = start;
+    }
+    out.reverse();
     Ok(out)
-}
-
-/// The copy between the `heads` parts of `[LANES, blocks * n, heads]` that hold the `n` rows of
-/// block `i`, and a dense `[LANES, n, heads]`.
-fn block_of(whole: Span, block: Span, [n, slots, heads, i]: [u32; 4], out: bool) -> Result<Node> {
-    let [width, pitch] = [n, slots].map(|rows| rows * LANES * 2);
-    let at = u64::from(i * width);
-    let whole = whole.subspan(at, whole.bytes() - at)?;
-    let (from, to, pitches) = if out { (block, whole, [width, pitch]) } else { (whole, block, [pitch, width]) };
-    Ok(Node { op: Operation::Edma(EdmaTransfer::pitched(from, to, heads, width, pitches, Element::Bf16)?), after: vec![] })
-}
-
-/// The copies around `pieces` runs of the same programs: `i` holds the results of piece `i - 1`
-/// and what piece `i` reads.
-fn moves(
-    session: &mut DagSession,
-    pieces: u32,
-    bring: impl Fn(u32) -> Result<Vec<Node>>,
-    take: impl Fn(u32) -> Result<Vec<Node>>,
-) -> Result<Vec<PreparedDag>> {
-    (0..=pieces)
-        .map(|i| {
-            let mut nodes = if i > 0 { take(i - 1)? } else { vec![] };
-            if i < pieces {
-                nodes.extend(bring(i)?);
-            }
-            session.prepare(|_| Ok(nodes))
-        })
-        .collect()
-}
-
-/// The programs of a layer behind its weights' copy.
-fn stages(session: &mut DagSession, mode: Mode, k: &TableKernels<'_>, t: &Tower, l: &Layout) -> Result<Vec<Stage>> {
-    let Some(head) = l.head else {
-        let run = prepare(session, k, mode, &l.slots(), |b, g| whole_layer(b, g, t, l))?;
-        return Ok(vec![Stage { moves: vec![], run, pieces: 1, by_rows: false }]);
-    };
-    let (r, blocks) = (&l.rows, t.slots / l.rows.n);
-    let block = |whole: Span, part: Span, width: u32, el: u64, i: u32, out: bool| {
-        let whole = rows_of(whole, width, el, i * r.n, r.n)?;
-        if out { copies(part, whole) } else { copies(whole, part) }
-    };
-    let split = |whole: Span, part: Span, i: u32, out: bool| block_of(whole, part, [r.n, t.slots, t.heads, i], out);
-    let front = Stage {
-        moves: moves(
-            session,
-            blocks,
-            |i| Ok([block(l.h, r.h, t.width, 2, i, false)?, block(l.turn, r.turn, LANES, 4, i, false)?].concat()),
-            |i| l.heads.iter().zip(r.heads).map(|(&whole, part)| split(whole, part, i, true)).collect(),
-        )?,
-        run: prepare(session, k, mode, &[], |b, g| project_rows(b, g, t, l))?,
-        pieces: blocks as usize,
-        by_rows: true,
-    };
-    let of = |s: Span, h: u32| rows_of(s, LANES, 2, h * t.slots, t.slots);
-    let heads = Stage {
-        moves: moves(
-            session,
-            t.heads,
-            |h| Ok([copies(of(l.heads[0], h)?, head[0])?, copies(of(l.heads[1], h)?, head[1])?, copies(of(l.heads[2], h)?, head[2])?].concat()),
-            |h| copies(head[3], of(l.mixed, h)?),
-        )?,
-        run: prepare(session, k, mode, &[], |b, g| attend(b, g, t, l, head, &mut 0))?,
-        pieces: t.heads as usize,
-        by_rows: false,
-    };
-    let back = Stage {
-        moves: moves(
-            session,
-            blocks,
-            |i| {
-                let mut nodes = block(l.stream, r.stream[0], t.width, 4, i, false)?;
-                nodes.push(split(l.mixed, r.mixed, i, false)?);
-                Ok(nodes)
-            },
-            |i| Ok([block(l.stream, r.stream[2], t.width, 4, i, true)?, block(l.h, r.next_h, t.width, 2, i, true)?].concat()),
-        )?,
-        run: prepare(session, k, mode, &[], |b, g| finish_rows(b, g, t, l))?,
-        pieces: blocks as usize,
-        by_rows: true,
-    };
-    Ok(vec![front, heads, back])
 }
 
 /// The bounds a launch holds values inside: the table, and the first pair the kernel reads there. None
@@ -644,17 +617,18 @@ impl Clip {
 
 /// The first layer's norm of the rows as uploaded, which go on into the residual stream.
 fn first_rows(b: &Bind<'_, '_>, g: &mut Graph, t: &Tower, l: &Layout) -> Result<()> {
-    residual(b, g, t, t.slots, l.input, l.zero_rows, l.zero_bias, &l.first_norm, [l.stream, l.h], Clip(l.first_bounds, PAIR_DOWN))
+    residual(b, g, t, 0, l.input, l.zero_bias, l.zero_bias, &l.first_norm, [l.stream, l.h], Clip(l.first_bounds, PAIR_DOWN))
 }
 
 /// The end of a sublayer: its output `y` joins the residual stream `x`, and the normed rows the next
 /// one reads. `beside` is the bias of `y` or the weight of its norm. `clip` names the bounds of both.
+/// `parts`: the rows of each half of `y`, or 0 where one row stands for all.
 #[allow(clippy::too_many_arguments)]
 fn residual(
     b: &Bind<'_, '_>,
     g: &mut Graph,
     t: &Tower,
-    n: u32,
+    parts: u32,
     x: Span,
     y: Span,
     beside: Span,
@@ -662,43 +636,45 @@ fn residual(
     [xo, h]: [Span; 2],
     clip: Clip,
 ) -> Result<()> {
-    let c = t.width;
-    let (rows, row) = ([c, n], [c]);
-    let mut views: Vec<(Span, &[u32])> = vec![(x, &rows), (y, &rows), (beside, &row)];
+    let (c, n) = (t.width, t.slots);
+    let (rows, halves, row) = ([c, n], [c, 2 * n], [c]);
+    let mut views: Vec<(Span, &[u32])> = vec![(x, &rows), (y, if parts == 0 { &row } else { &halves }), (beside, &row)];
     views.extend(norm.iter().map(|&s| (s, &row[..])));
     views.extend(clip.views());
     let reads: Vec<Span> = views.iter().map(|v| v.0).collect();
-    views.extend([(xo, &rows[..]), (h, &rows[..])]);
-    let op = b.launch(RESIDUAL, &views, &clip.scalars(&[t.eps.to_bits()]), rows_space(n))?;
+    views.extend([(xo, &rows[..]), (h, &halves[..])]);
+    let op = b.launch(RESIDUAL, &views, &clip.scalars(&[t.eps.to_bits(), parts]), rows_space(n))?;
     g.push(op, &reads, &[xo, h]);
     Ok(())
 }
 
+/// The activation behind a dense step, on `n` rows, or on the sums of the two halves of `2 n`.
 fn gelu(
     b: &Bind<'_, '_>,
     g: &mut Graph,
     tanh: bool,
     [f, n]: [u32; 2],
+    halves: bool,
     [y, bias, out]: [Span; 3],
 ) -> Result<()> {
+    let all = if halves { 2 * n } else { n };
     let op = b.launch(GELU,
-        &[(y, &[f, n]), (bias, &[f]), (out, &[f, n])],
-        &[u32::from(tanh)],
+        &[(y, &[f, all]), (bias, &[f]), (out, &[f, all])],
+        &[if halves { n } else { 0 }, u32::from(tanh)],
         space([f / LANES, n], [f / LANES, n.div_ceil(CORES)]),
     )?;
     g.push(op, &[y, bias], &[out]);
     Ok(())
 }
 
-/// The live layer over every slot in one program.
-fn whole_layer(b: &Bind<'_, '_>, g: &mut Graph, t: &Tower, l: &Layout) -> Result<()> {
-    project_rows(b, g, t, l)?;
+/// The live layer's attention over every slot.
+fn attention(b: &Bind<'_, '_>, g: &mut Graph, t: &Tower, l: &Layout) -> Result<()> {
     let mut unit = 0;
     for h in 0..t.heads {
-        let of = |s: Span, el: u64| rows_of(s, LANES, el, h * t.slots, t.slots);
-        attend(b, g, t, l, [of(l.heads[0], 2)?, of(l.heads[1], 2)?, of(l.heads[2], 2)?, of(l.mixed, t.mixed_bytes())?], &mut unit)?;
+        let of = |s: Span, lanes: u32, el: u64| rows_of(s, lanes, el, h * t.slots, t.slots);
+        attend(b, g, t, l, [of(l.heads[0], PAIR_LANES, 2)?, of(l.heads[1], PAIR_LANES, 2)?, of(l.heads[2], LANES, 2)?, of(l.mixed, LANES, 4)?], &mut unit)?;
     }
-    finish_rows(b, g, t, l)
+    Ok(())
 }
 
 /// Queries, keys and values of the live layer from its normed rows.
@@ -707,16 +683,16 @@ fn project_rows(b: &Bind<'_, '_>, g: &mut Graph, t: &Tower, l: &Layout) -> Resul
     let (n, wide) = (r.n, t.heads * LANES);
     let elements = t.head_dim as f32;
     for (j, (weight, beside)) in l.live.qkv.iter().enumerate() {
-        project(g, t, [n, t.width, wide], r.h, *weight, r.flat[j])?;
+        project(g, [2 * n, t.width, wide], r.h, *weight, r.flat[j])?;
         let turn = if j == 2 { r.no_turn } else { r.turn };
-        // The softmax keeps the keys of 128 rows in the lane order of its weights.
-        let rows = u32::from(j == 2);
+        // (the softmax keeps the keys of 128 rows in the lane order of its weights, and so do the values)
+        let part = j as u32;
         let (width, scalars) = match t.form {
-            Form::PreNorm => (wide, vec![if j == 0 { elements.sqrt().recip() } else { 1f32 }.to_bits(), rows]),
-            Form::Sandwich => (LANES, vec![elements.recip().to_bits(), t.eps.to_bits(), rows]),
+            Form::PreNorm => (wide, vec![if j == 0 { elements.sqrt().recip() } else { 1f32 }.to_bits(), part]),
+            Form::Sandwich => (LANES, vec![elements.recip().to_bits(), t.eps.to_bits(), part]),
         };
-        let clip = Clip(l.live.bounds, j as u32);
-        let (flat, own, turns, split) = ([wide, n], [width], [LANES, n], [LANES, n, t.heads]);
+        let clip = Clip(l.live.bounds, part);
+        let (flat, own, turns, split) = ([wide, 2 * n], [width], [LANES, n], [if j == 2 { LANES } else { PAIR_LANES }, n, t.heads]);
         let mut views: Vec<(Span, &[u32])> = vec![(r.flat[j], &flat), (*beside, &own), (turn, &turns)];
         views.extend(clip.views());
         let reads: Vec<Span> = views.iter().map(|v| v.0).collect();
@@ -725,11 +701,6 @@ fn project_rows(b: &Bind<'_, '_>, g: &mut Graph, t: &Tower, l: &Layout) -> Resul
         g.push(op, &reads, &[r.heads[j]]);
     }
     Ok(())
-}
-
-/// The kernel that turns a tower's scores into weights.
-fn softmax(t: &Tower) -> usize {
-    if !t.routed && t.slots <= HELD_KEYS { HELD_SOFTMAX } else { SOFTMAX }
 }
 
 /// The attention of one head: its queries, keys, values and result over every slot. `unit` counts
@@ -750,40 +721,36 @@ fn attend(
         *unit += 1;
         let scores = rows_of(l.scores[slot], n, 4, 0, rows)?;
         let weights = rows_of(l.weights[slot], n, 2, 0, rows)?;
-        let (q, out) = (rows_of(q, LANES, 2, at, rows)?, rows_of(out, LANES, t.mixed_bytes(), at, rows)?);
+        let (q, out) = (rows_of(q, PAIR_LANES, 2, at, rows)?, rows_of(out, LANES, 4, at, rows)?);
         let range = rows_of(l.ranges, 2, 4, at, rows)?;
-        if !t.routed {
-            for op in direct_dense::f32_rows(rows, LANES, n, BLayout::Nk, [q, keys, scores])? {
-                g.push(op, &[q, keys], &[scores]);
-            }
-        } else {
-            let to = Fp32Matrix::new(scores.address(), scores.bytes(), n);
-            let op = Fp32Gemm::new(rows, LANES, n, BLayout::Nk, bf(q, LANES), bf(keys, LANES), to)?;
-            g.push(Operation::Fp32(op), &[q, keys], &[scores]);
-        }
-        let op = b.launch(softmax(t), &[(scores, &[n, rows]), (range, &[2, rows]), (weights, &[n, rows])], &[], rows_space(rows))?;
+        score(g, t, rows, q, keys, scores)?;
+        let op = b.launch(SOFTMAX, &[(scores, &[n, rows]), (range, &[2, rows]), (weights, &[n, rows])], &[], rows_space(rows))?;
         g.push(op, &[scores, range], &[weights]);
         weigh(g, t, rows, weights, values, out)?;
     }
     Ok(())
 }
 
-/// `out [rows, LANES] = weights [rows, n] x values [n, LANES]` over the `n` slots: one loop into f32,
-/// or 2,048 rows a product.
+/// `scores [rows, n] = q [rows, PAIR_LANES] x keys` in f32: one loop, or panels where a head has more
+/// keys than a loop takes.
+fn score(g: &mut Graph, t: &Tower, rows: u32, q: Span, keys: Span, scores: Span) -> Result<()> {
+    if !t.whole_heads() {
+        return project(g, [rows, PAIR_LANES, t.slots], q, keys, scores);
+    }
+    for op in direct_dense::f32_rows(rows, PAIR_LANES, t.slots, BLayout::Nk, [q, keys, scores])? {
+        g.push(op, &[q, keys], &[scores]);
+    }
+    Ok(())
+}
+
+/// `out [rows, LANES] = weights [rows, n] x values [n, LANES]` over the `n` slots, in f32: one loop,
+/// or 512 rows a tile where a head has more keys than a loop takes. A tile sums over every key.
 fn weigh(g: &mut Graph, t: &Tower, rows: u32, weights: Span, values: Span, out: Span) -> Result<()> {
     let n = t.slots;
-    if t.whole_heads() {
-        let to = Fp32Matrix::new(out.address(), out.bytes(), LANES);
-        let op = Fp32Gemm::new(rows, n, LANES, BLayout::Kn, bf(weights, n), bf(values, LANES), to)?;
-        g.push(Operation::Fp32(op.with_split_loop(false).ok_or("no loop for the vision tower's heads")?), &[weights, values], &[out]);
-        return Ok(());
-    }
-    for at in (0..rows).step_by(PRODUCT_ROWS as usize) {
-        let some = PRODUCT_ROWS.min(rows - at);
-        let (weights, out) = (rows_of(weights, n, 2, at, some)?, rows_of(out, LANES, 2, at, some)?);
-        let op = Gemm::bf16(some, n, LANES, bf(weights, n), bf(values, LANES), bf(out, LANES))?;
-        g.push(Operation::Gemm(op), &[weights, values], &[out]);
-    }
+    let to = Fp32Matrix::new(out.address(), out.bytes(), LANES);
+    let op = Fp32Gemm::new(rows, n, LANES, BLayout::Kn, bf(weights, n), bf(values, LANES), to)?;
+    let op = if t.whole_heads() { op.with_split_loop(false) } else { op.with_split_rows() };
+    g.push(Operation::Fp32(op.ok_or("no product for the vision tower's heads")?), &[weights, values], &[out]);
     Ok(())
 }
 
@@ -792,34 +759,33 @@ fn weigh(g: &mut Graph, t: &Tower, rows: u32, weights: Span, values: Span, out: 
 fn finish_rows(b: &Bind<'_, '_>, g: &mut Graph, t: &Tower, l: &Layout) -> Result<()> {
     let (w, r) = (&l.live, &l.rows);
     let (n, wide, inner) = (r.n, t.heads * LANES, t.inner());
-    let join = if t.whole_heads() { WIDE_JOIN } else { JOIN };
     let clip = |pair| Clip(w.bounds, pair);
-    let (split, flat) = ([LANES, n, t.heads], [wide, n]);
+    let (split, flat) = ([LANES, n, t.heads], [wide, 2 * n]);
     let mut views: Vec<(Span, &[u32])> = vec![(r.mixed, &split)];
     views.extend(clip(PAIR_JOINED).views());
     let reads: Vec<Span> = views.iter().map(|v| v.0).collect();
     views.push((r.joined, &flat));
-    let op = b.launch(join, &views, &clip(PAIR_JOINED).scalars(&[]), rows_space(n))?;
+    let op = b.launch(JOIN, &views, &clip(PAIR_JOINED).scalars(&[]), rows_space(n))?;
     g.push(op, &reads, &[r.joined]);
-    project(g, t, [n, wide, t.width], r.joined, w.out.0, r.attended)?;
+    project(g, [2 * n, wide, t.width], r.joined, w.out.0, r.attended)?;
     residual(b, g, t, n, r.stream[0], r.attended, w.out.1, &w.norm2, [r.stream[1], r.h2], clip(PAIR_ATTENDED))?;
-    project(g, t, [n, t.width, inner], r.h2, w.up, r.up)?;
+    project(g, [2 * n, t.width, inner], r.h2, w.up, r.up)?;
     match (w.act, r.gate) {
-        (Activation::Bias(bias), _) => gelu(b, g, t.gelu_tanh, [inner, n], [r.up, bias, r.active])?,
+        (Activation::Bias(bias), _) => gelu(b, g, t.gelu_tanh, [inner, n], true, [r.up, bias, r.active])?,
         (Activation::Gate(weight), Some(gate)) => {
-            project(g, t, [n, t.width, inner], r.h2, weight, gate)?;
-            let rows = [inner, n];
+            project(g, [2 * n, t.width, inner], r.h2, weight, gate)?;
+            let rows = [inner, 2 * n];
             let mut views: Vec<(Span, &[u32])> = vec![(gate, &rows), (r.up, &rows)];
             views.extend(clip(PAIR_GATE).views());
             let reads: Vec<Span> = views.iter().map(|v| v.0).collect();
             views.push((r.active, &rows));
-            let op = b.launch(GELU, &views, &clip(PAIR_GATE).scalars(&[]), space([inner / 256, n], [inner / 256, n.div_ceil(CORES)]))?;
+            let op = b.launch(GELU, &views, &clip(PAIR_GATE).scalars(&[]), space([inner / LANES, n], [inner / LANES, n.div_ceil(CORES)]))?;
             g.push(op, &reads, &[r.active]);
         }
         (Activation::Gate(_), None) => return Err("a gated vision layer without its buffer".into()),
     }
-    project(g, t, [n, inner, t.width], r.active, w.down.0, r.down)?;
-    // Without blocks this rewrites `h` and the first stream: every reader ran before this node.
+    project(g, [2 * n, inner, t.width], r.active, w.down.0, r.down)?;
+    // This rewrites the first stream: its reader ran before this node.
     residual(b, g, t, n, r.stream[1], r.down, w.down.1, &w.next, [r.stream[2], r.next_h], clip(PAIR_DOWN))
 }
 
@@ -827,9 +793,9 @@ fn adapter(b: &Bind<'_, '_>, g: &mut Graph, t: &Tower, l: &Layout, merged: Span)
     let mut from = merged;
     for (i, step) in l.adapter.iter().enumerate() {
         let [inputs, outputs] = t.adapter_step(i);
-        project(g, t, [t.tokens(), inputs, outputs], from, step.weight, step.out)?;
+        project(g, [t.tokens(), inputs, outputs], from, step.weight, step.out)?;
         if i < t.activations {
-            gelu(b, g, t.adapter_tanh, [outputs, t.tokens()], [step.out, step.bias, step.active])?;
+            gelu(b, g, t.adapter_tanh, [outputs, t.tokens()], false, [step.out, step.bias, step.active])?;
             from = step.active;
         } else {
             from = step.out;

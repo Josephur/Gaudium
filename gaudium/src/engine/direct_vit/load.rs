@@ -169,10 +169,8 @@ pub(super) fn head_bias(bias: &[f32], t: &Tower) -> Result<Vec<u8>> {
     lane_bytes(&out, t.heads * LANES)
 }
 
-/// Where the program reads `weight[output][input]`: `[inputs][outputs]` for a short reduction,
-/// `[outputs][inputs]` for a panel.
-fn place(p: &Projection, t: &Tower, [k, n]: [u32; 2], input: impl Fn(usize) -> usize + Sync, output: impl Fn(usize) -> usize) -> Result<Vec<u8>> {
-    let panel = t.is_panel(k, n);
+/// `weight[output][input]` as the program reads it: `[outputs][inputs]`, padded to its product.
+fn place(p: &Projection, [k, n]: [u32; 2], input: impl Fn(usize) -> usize + Sync, output: impl Fn(usize) -> usize) -> Result<Vec<u8>> {
     let (k, n) = (k as usize, n as usize);
     if p.inputs > k || p.outputs() > n {
         return Err("vision weight does not fit its product".into());
@@ -182,7 +180,7 @@ fn place(p: &Projection, t: &Tower, [k, n]: [u32; 2], input: impl Fn(usize) -> u
         let o = output(o);
         for (i, v) in row.iter().enumerate() {
             let i = input(i);
-            let at = 2 * if panel { o * k + i } else { i * n + o };
+            let at = 2 * (o * k + i);
             out[at..at + 2].copy_from_slice(&v.to_le_bytes());
         }
     }
@@ -195,7 +193,7 @@ pub(super) fn to_heads(p: &Projection, t: &Tower) -> Result<Vec<u8>> {
     if p.outputs() != t.heads as usize * hd {
         return Err("vision projection does not match the heads".into());
     }
-    place(p, t, [t.width, t.heads * LANES], |i| i, |c| column(c, t))
+    place(p, [t.width, t.heads * LANES], |i| i, |c| column(c, t))
 }
 
 /// The projection from the joined heads.
@@ -204,10 +202,10 @@ pub(super) fn from_heads(p: &Projection, t: &Tower) -> Result<Vec<u8>> {
     if p.inputs != t.heads as usize * hd {
         return Err("vision projection does not match the heads".into());
     }
-    place(p, t, [t.heads * LANES, t.width], |c| column(c, t), |o| o)
+    place(p, [t.heads * LANES, t.width], |c| column(c, t), |o| o)
 }
 
 /// A projection padded with zeros to `[k, n]`.
-pub(super) fn stored(p: &Projection, t: &Tower, [k, n]: [u32; 2]) -> Result<Vec<u8>> {
-    place(p, t, [k, n], |i| i, |o| o)
+pub(super) fn stored(p: &Projection, [k, n]: [u32; 2]) -> Result<Vec<u8>> {
+    place(p, [k, n], |i| i, |o| o)
 }

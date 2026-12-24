@@ -676,7 +676,10 @@ impl GlimmerVision {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(super) mod card {
     use super::*;
-    use crate::engine::direct_vit::{AdapterWeights, DirectVit, Form, LayerWeights, Norm, Patches, Projection, Tower};
+    use crate::engine::{
+        direct_vit::{AdapterWeights, DirectVit, Form, LayerWeights, Norm, Patches, Projection, Tower},
+        lane_media::Fault,
+    };
     use g2cf_exec::runtime::dag::DagSession;
 
     type Error = Box<dyn std::error::Error>;
@@ -695,13 +698,12 @@ pub(super) mod card {
             eps: EPS,
             gelu_tanh: false,
             clips: false,
-            slots: Tower::slots_for(max_patches, (MERGE * MERGE) as u32, false),
+            slots: Tower::slots_for(max_patches, (MERGE * MERGE) as u32),
             merge: (MERGE * MERGE) as u32,
             adapter: [OUT_HIDDEN, PROJ_HIDDEN, PROJ_HIDDEN, TEXT_HIDDEN].map(|n| n as u32).to_vec(),
             adapter_tanh: false,
             taps: vec![],
             activations: 2,
-            routed: false,
         })
     }
 
@@ -785,9 +787,15 @@ pub(super) mod card {
                 |i, rows| merged(images[i], rows),
                 stop,
             )?;
-            Ok(rows.map(|rows| {
-                rows.iter().map(|r| finish(r.iter().map(|&v| bf16_to_f32(v)).collect())).collect()
-            }))
+            Ok(rows.map(|rows| rows.into_iter().map(finish).collect()))
+        }
+
+        /// The rows of the first of `images`, as many as share its run, for a request.
+        pub(in super::super) fn first(&self, session: &mut DagSession, images: &[std::sync::Arc<PreparedImage>]) -> Result<Vec<Vec<u16>>, Fault> {
+            let run = self.vit.first_run(images).map_err(|e| Fault::Request(e.to_string()))?;
+            run.iter().try_for_each(|img| Front::check(img))?;
+            let rows = self.encode(session, &run, &|| false).map_err(|e| Fault::Device(e.to_string()))?;
+            rows.ok_or_else(|| Fault::Request("the request was cancelled during image encoding".into()))
         }
 
         pub(in super::super) fn release(self, session: &mut DagSession) {

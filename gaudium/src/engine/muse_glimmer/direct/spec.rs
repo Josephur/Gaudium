@@ -30,6 +30,7 @@ use super::{
 use crate::engine::direct_load::{self, check_stop};
 use crate::engine::direct_select::{self, SelectKernels};
 use crate::engine::fp8_onescale::{self, sidx};
+use crate::live_profile::{part, Phase};
 use crate::safetensors::SafetensorsStore;
 use g2cf_exec::{
     packets::dag::{Node, Operation},
@@ -1282,6 +1283,8 @@ pub(super) struct BlockTarget<'a> {
     pub(super) pick: &'a super::sample::Choice,
     /// Told the rows of each drained step that became final.
     pub(super) tapped: &'a dyn Fn(usize),
+    /// Called before each target verify/step launch (applies live steering dose updates).
+    pub(super) before_step: &'a mut dyn FnMut(&mut ResidentModel) -> Result<()>,
 }
 
 impl super::fusion::Target for BlockTarget<'_> {
@@ -1298,8 +1301,11 @@ impl super::fusion::Target for BlockTarget<'_> {
         if pos > max_kv - ROWS || block.iter().any(|&t| t as usize >= VOCAB) {
             return Err("block outside the context or the vocabulary".into());
         }
+        (self.before_step)(self.resident)?;
         let t = std::time::Instant::now();
         self.resident.block_pass(block, pos, true)?;
+        self.resident.verify_steer_step(ROWS as usize, true)?;
+        part(Phase::Readout);
         let t = crate::engine::direct_trace::host_part("block pass with its inputs", t);
         if !self.pick.reads_rows() {
             let picks = self.resident.block_argmax();
@@ -1330,7 +1336,10 @@ impl super::fusion::Target for BlockTarget<'_> {
         if pos >= max_kv || token as usize >= VOCAB {
             return Err("step outside the context or the vocabulary".into());
         }
+        (self.before_step)(self.resident)?;
         self.resident.step_token(token, pos, true)?;
+        self.resident.verify_steer_step(1, false)?;
+        part(Phase::Readout);
         self.resident.pick_logits(self.pick, pos)
     }
 

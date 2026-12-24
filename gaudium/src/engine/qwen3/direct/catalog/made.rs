@@ -7,7 +7,7 @@ use g2cf_exec::{
     tpc::{IndexSpace, KernelSpec, Operand, Tensor, ValidateArgs},
 };
 use crate::engine::{direct_abi::Sig, qwen3::direct::Result};
-use std::{collections::BTreeMap, sync::{Mutex, OnceLock}};
+use std::{collections::BTreeMap, sync::RwLock};
 
 pub(in super::super) const ADD_NORMP_PIN: [u8; 48] = pin("a976bc2f96fcb6fedb03efb6c4efcd1b14974fc30bc57122f7a11926ef9a8819ca26525936d7663250fae7075bb83499");
 pub(in super::super) const ATTN128_COMBINEX_PIN: [u8; 48] = pin("2afab3b07e5db186860e532ca7ade7f8dd9de6c325036ca82985468af2aed80378cab4f1265753517f85570e8722c2f5");
@@ -342,16 +342,13 @@ fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<Shape> {
     }
 }
 type Key = (String, Vec<u32>, Vec<Vec<u32>>);
-#[derive(Default)]
 struct Made {
     by_shape: BTreeMap<Key, &'static Entry>,
     /// The contracts of each kernel text. A text's place here picks its check of [`CHECKS`].
     by_text: Vec<([u8; 48], Vec<&'static Sig>)>,
 }
-fn table() -> std::sync::MutexGuard<'static, Made> {
-    static MADE: OnceLock<Mutex<Made>> = OnceLock::new();
-    MADE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
-}
+/// (Every launch is checked against it, by planners that run side by side.)
+static MADE: RwLock<Made> = RwLock::new(Made { by_shape: BTreeMap::new(), by_text: Vec::new() });
 
 /// The contract the rule of `guid` gives a node of these parameters and operands, if it has one.
 // TODO(rusty-bends-overhaul): one node shape has one contract, whose operands are the node's.
@@ -369,7 +366,11 @@ pub(in super::super) fn made(guid: &str, params: &[u32], args: &[(Operand, &[u32
 
 /// The contract kept under `key`, made of `shape` the first time.
 fn keep(key: Key, shape: Shape) -> Result<Program> {
-    let mut table = table();
+    if let Some(e) = MADE.read().unwrap_or_else(|e| e.into_inner()).by_shape.get(&key) {
+        return Ok(e.program);
+    }
+    let mut table = MADE.write().unwrap_or_else(|e| e.into_inner());
+    // (another planner may have made it since)
     if let Some(e) = table.by_shape.get(&key) {
         return Ok(e.program);
     }
@@ -400,7 +401,7 @@ fn keep(key: Key, shape: Shape) -> Result<Program> {
 /// `A * 16 + B` of the table: the SDK hands a check no kernel, so each text has a check of its own.
 // TODO(rusty-bends-overhaul): a launch passes only by a contract made for its own kernel text.
 fn check<const A: usize, const B: usize>(x: &[Tensor], p: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
-    let table = table();
+    let table = MADE.read().unwrap_or_else(|e| e.into_inner());
     let own = table.by_text.get(A * 16 + B).map_or(&[][..], |t| &t.1);
     let mut found = own.iter().filter(|s| s.scalars == p && s.space == *g);
     found.any(|s| s.validate(x, p, g).is_ok()).then_some(()).ok_or(PacketError::Job)

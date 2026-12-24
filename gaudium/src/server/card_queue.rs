@@ -1679,8 +1679,10 @@ case "$1" in
 version) echo "gaudi-card 2 (test)" ;;
 lock)
     echo "lock $* [$GAUDI_CARDLOCK_DIR]" >> "$D/calls"
-    T="$D/queue/0.0.1.$$.1"; printf 'owner=%s\npid=%s\nlane=priority\nlease=10\nenqueued=1\n' "$3" "$PPID" > "$T"
+    T="$D/queue/0.0.1.$$.1"
+    # (before the ticket: a caller that sees it may send TERM at once)
     if [ -e "$D/deaf" ]; then trap '' TERM; else trap 'rm -f "$T"; exit 143' TERM; fi
+    printf 'owner=%s\npid=%s\nlane=priority\nlease=10\nenqueued=1\n' "$3" "$PPID" > "$T"
     while [ ! -e "$D/grant" ]; do [ -e "$D/refuse" ] && {{ rm -f "$T"; exit 9; }}; sleep 0.05; done
     rm -f "$D/grant" "$T"
     printf 'owner=%s\npid=%s\nsince=1\nlease_until=9999999999\nlane=priority\nyields=1\n' "$3" "$PPID" > "$D/holder" ;;

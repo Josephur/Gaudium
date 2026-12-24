@@ -6,13 +6,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::bits::{payload, units, Bits};
-use super::h264_check::{self, Rules};
 use super::h264_tables::CABAC;
 use super::jpeg::{swap_words, ZIGZAG_8X8};
 use super::mem::{DmaBuf, Span};
 use super::picture::{Frame, Frames, Shape, Window};
 use super::regs::{self, base, h264 as f, Regs};
 use super::{Coded, Host, Look};
+use crate::media::mp4::Mp4VideoTrack;
+use crate::media::soft::h264_reader::{self, Rules, Start, ZIGZAG_4X4};
 use crate::media::Colour;
 
 /// Context start values, picture order of 16 references and the current picture, scaling matrices.
@@ -20,8 +21,6 @@ const TABLE_BYTES: usize = 3680 + 36 * 4 + 6 * 16 + 2 * 64;
 const SLOTS: usize = 16;
 /// Bytes of a slice header that are looked at.
 const HEADER: usize = 1024;
-
-const ZIGZAG_4X4: [u8; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
 
 /// Default scaling matrices in scan order (table 7-2 to 7-4), intra then inter.
 const DEFAULT_4X4: [[u8; 16]; 2] = [
@@ -42,13 +41,13 @@ const DEFAULT_8X8: [[u8; 64]; 2] = [
 ];
 
 #[derive(Clone, Debug, PartialEq)]
-struct Scaling {
-    small: [[u8; 16]; 6],
-    large: [[u8; 64]; 2],
+pub(in crate::media) struct Scaling {
+    pub small: [[u8; 16]; 6],
+    pub large: [[u8; 64]; 2],
 }
 
 impl Scaling {
-    const FLAT: Self = Self { small: [[16; 16]; 6], large: [[16; 64]; 2] };
+    pub const FLAT: Self = Self { small: [[16; 16]; 6], large: [[16; 64]; 2] };
 
     fn defaults() -> Self {
         let s = DEFAULT_4X4;
@@ -95,11 +94,11 @@ impl Scaling {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct Sps {
+pub(in crate::media) struct Sps {
     baseline: bool,
-    depth: u32,
-    grey: bool,
-    frame_num_len: u32,
+    pub depth: u32,
+    pub grey: bool,
+    pub frame_num_len: u32,
     poc_type: u32,
     poc_lsb_len: u32,
     delta_always_zero: bool,
@@ -107,14 +106,14 @@ struct Sps {
     offset_bottom: i32,
     offset_ref: Vec<i32>,
     max_refs: usize,
-    width_mbs: u32,
-    height_mbs: u32,
-    direct_8x8: bool,
+    pub width_mbs: u32,
+    pub height_mbs: u32,
+    pub direct_8x8: bool,
     crop: [u32; 4],
-    scaling: Option<Scaling>,
+    pub scaling: Option<Scaling>,
     /// How many decoded pictures can wait for one that is shown earlier.
-    reorder: usize,
-    colour: Colour,
+    pub reorder: usize,
+    pub colour: Colour,
 }
 
 /// Decoded picture buffer size of a level in macroblocks (table A-1).
@@ -258,7 +257,7 @@ impl Sps {
         Ok(Some(b.ue_max(16, "reordered frames")? as usize))
     }
 
-    fn window(&self) -> Result<Window, String> {
+    pub fn window(&self) -> Result<Window, String> {
         let (w, h) = (16 * self.width_mbs, 16 * self.height_mbs);
         let [l, r, t, b] = self.crop.map(|c| c * if self.grey { 1 } else { 2 });
         if l + r + 2 > w || t + b + 2 > h {
@@ -268,27 +267,27 @@ impl Sps {
         Ok(Window { x: l & !1, y: t & !1, width: w - r - (l & !1), height: h - b - (t & !1) })
     }
 
-    fn shape(&self) -> Shape {
+    pub fn shape(&self) -> Shape {
         let motion = self.width_mbs as usize * self.height_mbs as usize * 80;
         Shape { width: 16 * self.width_mbs, height: 16 * self.height_mbs, depth: self.depth, motion }
     }
 }
 
 #[derive(Clone, Debug)]
-struct Pps {
-    sps: usize,
-    cabac: bool,
+pub(in crate::media) struct Pps {
+    pub sps: usize,
+    pub cabac: bool,
     order_present: bool,
     refs: [u32; 2],
     weight_pred: bool,
-    weight_bipred: u32,
+    pub weight_bipred: u32,
     init_qp: i32,
-    chroma_qp: [i32; 2],
+    pub chroma_qp: [i32; 2],
     filter_control: bool,
-    const_intra: bool,
+    pub const_intra: bool,
     redundant: bool,
-    transform_8x8: bool,
-    scaling: Option<Scaling>,
+    pub transform_8x8: bool,
+    pub scaling: Option<Scaling>,
 }
 
 impl Pps {
@@ -333,15 +332,36 @@ impl Pps {
     }
 }
 
+/// Whether a unit is a picture parameter set for CABAC.
+fn chooses_cabac(unit: &[u8]) -> Result<bool, String> {
+    if unit.first().is_none_or(|b| b & 31 != 8) {
+        return Ok(false);
+    }
+    let mut b = Bits::new(&unit[1..], HEADER);
+    (b.ue()?, b.ue()?);
+    b.flag()
+}
+
+/// Whether a file's video is one that a core takes: no CABAC in any parameter set, and no picture
+/// that is too small.
+// TODO(rusty-bends-overhaul): false for every track of which `refuse_cabac` refuses a packet.
+pub(in crate::media) fn for_card(track: &Mp4VideoTrack, file: &[u8]) -> bool {
+    let fits = |u: &[u8]| match u.first().map(|b| b & 31) {
+        Some(7) => Sps::read(&mut Bits::new(&u[1..], HEADER)).is_ok_and(|(_, s)| s.shape().check("H.264", SMALL, None).is_ok()),
+        Some(8) => chooses_cabac(u) == Ok(false),
+        _ => true,
+    };
+    track.params.sps.iter().chain(&track.params.pps).all(|u| fits(u))
+        && (0..track.samples.len()).all(|i| track.units(i, file).is_ok_and(|mut units| units.all(|u| u.is_ok_and(fits))))
+}
+
 /// Refuses a packet with a picture parameter set for CABAC, whoever would decode it. Damaged CABAC
 /// data can send a core to context memory that nothing has written since the card was reset; the
 /// driver answers that memory error with a reset of the whole card.
 // TODO(rusty-bends-overhaul): no slice of a stream with a CABAC parameter set is given to a core.
 pub(in crate::media) fn refuse_cabac(packet: &[u8]) -> Result<(), String> {
-    for u in units(packet).into_iter().filter(|u| u[0] & 31 == 8) {
-        let mut b = Bits::new(&u[1..], HEADER);
-        (b.ue()?, b.ue()?);
-        if b.flag()? {
+    for u in units(packet) {
+        if chooses_cabac(u)? {
             return Err("H.264 with CABAC coding is refused, because a damaged file of this kind can reset the card; \
                         send the video as HEVC or as single pictures"
                 .into());
@@ -352,31 +372,54 @@ pub(in crate::media) fn refuse_cabac(packet: &[u8]) -> Result<(), String> {
 
 /// Reference marking commands of a slice (clause 7.3.3.3).
 #[derive(Clone, Debug, Default, PartialEq)]
-struct Marking {
+pub(in crate::media) struct Marking {
     long_idr: bool,
     adaptive: Option<Vec<(u32, u32, u32)>>,
 }
 
+/// Explicit weights (clause 7.3.3.2); each is a weight and an offset, for luma, Cb and Cr.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::media) struct Weights {
+    /// The scale of the luma and of the chroma weights, as a power of two.
+    pub log: [u32; 2],
+    pub of: [Vec<[[i32; 2]; 3]>; 2],
+}
+
+/// What a slice says about the filter at the edges of its blocks.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(in crate::media) struct Filter {
+    /// 0 for all edges, 1 for none, 2 for all but those to other slices.
+    pub off: u32,
+    pub offsets: [i32; 2],
+}
+
 #[derive(Clone, Debug)]
-struct Slice {
-    pps: usize,
-    idr: bool,
-    reference: bool,
-    first_mb: u32,
-    frame_num: u32,
-    idr_pic_id: u32,
-    poc_lsb: i32,
-    delta_poc: [i32; 2],
-    redundant: bool,
-    marking: Marking,
+pub(in crate::media) struct Slice {
+    pub pps: usize,
+    pub idr: bool,
+    pub reference: bool,
+    pub first_mb: u32,
+    pub frame_num: u32,
+    pub idr_pic_id: u32,
+    pub poc_lsb: i32,
+    pub delta_poc: [i32; 2],
+    pub redundant: bool,
+    pub marking: Marking,
     order_bits: u32,
     marking_bits: u32,
-    /// For CABAC: what the slice data depends on, and its first byte in the unit's payload.
-    data: Option<(h264_check::Start, usize)>,
+    /// What the slice data depends on, and where it starts.
+    pub start: Start,
+    /// How the two lists of references differ from their first order.
+    pub changes: [Vec<(u32, u32)>; 2],
+    /// Weights that are sent, for each list and reference: luma, Cb, Cr with weight and offset.
+    pub weights: Option<Weights>,
+    /// For B: vectors come from the neighbours, not from another picture.
+    pub spatial: bool,
+    pub filter: Filter,
 }
 
 impl Slice {
-    fn read(unit: &[u8], sps: &[Option<Sps>], pps: &[Option<Pps>]) -> Result<Self, String> {
+    pub fn read(unit: &[u8], sps: &[Option<Sps>], pps: &[Option<Pps>]) -> Result<Self, String> {
         let (kind, ref_idc) = (unit[0] & 31, unit[0] >> 5 & 3);
         let b = &mut Bits::new(&unit[1..], HEADER);
         let first_mb = b.ue()?;
@@ -406,9 +449,7 @@ impl Slice {
         let order_bits = (b.pos() - at) as u32;
         let redundant = p.redundant && b.ue()? != 0;
         let is_b = slice_type == 1;
-        if is_b {
-            b.flag()?;
-        }
+        let spatial = is_b && b.flag()?;
         let mut refs = p.refs;
         if slice_type < 2 && b.flag()? {
             refs[0] = 1 + b.ue_max(15, "references")?;
@@ -418,40 +459,42 @@ impl Slice {
         }
         let lists = [slice_type < 2, is_b];
         let last_num = (1 << s.frame_num_len) - 1;
-        for (_, n) in lists.iter().zip(refs).filter(|(&l, _)| l) {
+        let mut changes = [Vec::new(), Vec::new()];
+        for ((_, n), changes) in lists.iter().zip(refs).zip(&mut changes).filter(|((&l, _), _)| l) {
             if b.flag()? {
-                let mut changes = 0;
                 loop {
-                    match b.ue_max(3, "list change")? {
+                    let v = match b.ue_max(3, "list change")? {
                         3 => break,
-                        2 => b.ue_max(15, "long-term picture")?,
-                        _ => b.ue_max(last_num, "picture difference")?,
+                        2 => (2, b.ue_max(15, "long-term picture")?),
+                        way => (way, b.ue_max(last_num, "picture difference")?),
                     };
-                    changes += 1;
-                    if changes > n {
+                    changes.push(v);
+                    if changes.len() > n as usize {
                         return Err("more list changes than references".into());
                     }
                 }
             }
         }
+        let mut weights = None;
         if p.weight_pred && slice_type == 0 || p.weight_bipred == 1 && is_b {
-            b.ue_max(7, "weight scale")?;
+            let mut w = Weights { log: [b.ue_max(7, "weight scale")?, 0], of: [Vec::new(), Vec::new()] };
             if !s.grey {
-                b.ue_max(7, "weight scale")?;
+                w.log[1] = b.ue_max(7, "weight scale")?;
             }
-            for (_, n) in lists.iter().zip(refs).filter(|(&l, _)| l) {
+            let pair = |b: &mut Bits| Ok::<_, String>([b.se_in(-128, 127, "weight")?, b.se_in(-128, 127, "weight")?]);
+            for ((_, n), of) in lists.iter().zip(refs).zip(&mut w.of).filter(|((&l, _), _)| l) {
                 for _ in 0..n {
+                    let mut one = [[1 << w.log[0], 0], [1 << w.log[1], 0], [1 << w.log[1], 0]];
                     if b.flag()? {
-                        b.se_in(-128, 127, "weight")?;
-                        b.se_in(-128, 127, "weight")?;
+                        one[0] = pair(b)?;
                     }
                     if !s.grey && b.flag()? {
-                        for _ in 0..4 {
-                            b.se_in(-128, 127, "weight")?;
-                        }
+                        (one[1], one[2]) = (pair(b)?, pair(b)?);
                     }
+                    of.push(one);
                 }
             }
+            weights = Some(w);
         }
         let at = b.pos();
         let mut marking = Marking::default();
@@ -482,28 +525,27 @@ impl Slice {
             }
         }
         let marking_bits = (b.pos() - at) as u32;
-        let mut data = None;
-        if p.cabac {
-            let init = if slice_type != 2 { 1 + b.ue_max(2, "context table")? as usize } else { 0 };
-            let qp = p.init_qp + b.se_in(-87, 87, "slice QP")?;
-            if !(-6 * (s.depth as i32 - 8)..=51).contains(&qp) {
-                return Err(format!("slice QP {qp}"));
-            }
-            if p.filter_control && b.ue_max(2, "filter control")? != 1 {
-                b.se_in(-6, 6, "filter offset")?;
-                b.se_in(-6, 6, "filter offset")?;
-            }
-            if lists.iter().zip(refs).any(|(&l, n)| l && n > 16) {
-                return Err("more than 16 references".into());
-            }
-            while b.pos() % 8 != 0 {
-                if !b.flag()? {
-                    return Err("damaged H.264: bits before the slice data".into());
-                }
-            }
-            let start = h264_check::Start { kind: slice_type, refs, init, qp, first_mb: first_mb as usize };
-            data = Some((start, b.pos() / 8));
+        let init = if p.cabac && slice_type != 2 { 1 + b.ue_max(2, "context table")? as usize } else { 0 };
+        let qp = p.init_qp + b.se_in(-87, 87, "slice QP")?;
+        if !(-6 * (s.depth as i32 - 8)..=51).contains(&qp) {
+            return Err(format!("slice QP {qp}"));
         }
+        let mut filter = Filter::default();
+        if p.filter_control {
+            filter.off = b.ue_max(2, "filter control")?;
+            if filter.off != 1 {
+                filter.offsets = [2 * b.se_in(-6, 6, "filter offset")?, 2 * b.se_in(-6, 6, "filter offset")?];
+            }
+        }
+        if lists.iter().zip(refs).any(|(&l, n)| l && n > 16) {
+            return Err("more than 16 references".into());
+        }
+        while p.cabac && b.pos() % 8 != 0 {
+            if !b.flag()? {
+                return Err("damaged H.264: bits before the slice data".into());
+            }
+        }
+        let start = Start { kind: slice_type, refs, init, qp, first_mb: first_mb as usize, bit: b.pos() };
         Ok(Self {
             pps: id,
             idr,
@@ -517,7 +559,11 @@ impl Slice {
             marking,
             order_bits,
             marking_bits,
-            data,
+            start,
+            changes,
+            weights,
+            spatial,
+            filter,
         })
     }
 }
@@ -527,13 +573,8 @@ const CHECK_LIMIT: Duration = Duration::from_secs(5);
 /// More than the most data of a macroblock with 10-bit samples (3968 bits, clause A.3.1).
 const MB_BYTES: usize = 512;
 
-/// Reads every slice of a CABAC picture to its end before a core gets it: see [`h264_check`]. The
-/// slices must also agree on what the core is told once for the whole picture.
-// TODO(rusty-bends-overhaul): a core never gets a CABAC slice that this did not read to its end.
-fn check(sent: &[u8], sps: &[Option<Sps>], pps: &[Option<Pps>], first: &Slice, limit: Duration) -> Result<(), String> {
-    let p = pps[first.pps].as_ref().ok_or("missing PPS")?;
-    let s = sps[p.sps].as_ref().ok_or("missing SPS")?;
-    let rules = Rules {
+pub(in crate::media) fn rules(s: &Sps, p: &Pps, until: Instant) -> Rules {
+    Rules {
         width_mbs: s.width_mbs as usize,
         height_mbs: s.height_mbs as usize,
         depth: s.depth,
@@ -541,10 +582,22 @@ fn check(sent: &[u8], sps: &[Option<Sps>], pps: &[Option<Pps>], first: &Slice, l
         direct_8x8: s.direct_8x8,
         transform_8x8: p.transform_8x8,
         const_intra: p.const_intra,
-        until: Instant::now() + limit,
-    };
+        cabac: p.cabac,
+        until,
+    }
+}
+
+/// Looks at every slice of a picture before a core gets it. The slices must agree on what the core is
+/// told once for the whole picture, and the references that they name must be there. CABAC slices are
+/// also read to their end: see [`h264_reader`].
+// TODO(rusty-bends-overhaul): a core never gets a slice that names a missing reference, or a CABAC
+// slice that this did not read to its end.
+fn check<F: Clone>(sent: &[u8], Sets { sps, pps }: &Sets, dpb: &Dpb<F>, first: &Slice, order: i32, limit: Duration) -> Result<(), String> {
+    let p = pps[first.pps].as_ref().ok_or("missing PPS")?;
+    let s = sps[p.sps].as_ref().ok_or("missing SPS")?;
+    let rules = rules(s, p, Instant::now() + limit);
     let all = rules.width_mbs * rules.height_mbs;
-    if sent.len() > MB_BYTES * all + 4096 {
+    if p.cabac && sent.len() > MB_BYTES * all + 4096 {
         return Err("damaged H.264: more data than a picture can have".into());
     }
     let units = units(sent);
@@ -559,13 +612,22 @@ fn check(sent: &[u8], sps: &[Option<Sps>], pps: &[Option<Pps>], first: &Slice, l
         if same(&h) != same(first) || h.redundant || h.marking != first.marking {
             return Err("damaged H.264: the slices of a picture do not agree".into());
         }
-        let (start, at) = h.data.ok_or("slice without CABAC")?;
-        if start.first_mb != next {
+        dpb.check_references(s, &h, order)?;
+        let at = h.start.first_mb;
+        if !p.cabac {
+            // (without its data nobody knows where the slice before ends)
+            if at < next || next == 0 && at > 0 || at >= all {
+                return Err("damaged H.264: a slice is missing or out of order".into());
+            }
+            next = at + 1;
+            continue;
+        }
+        if at != next {
             return Err("damaged H.264: a slice is missing".into());
         }
-        next = h264_check::slice(&payload(&u[1..])?[at..], &rules, &start)?;
+        next = h264_reader::slice(&payload(&u[1..])?, &rules, &h.start, |_, _| Ok(()))?;
     }
-    if next != all {
+    if p.cabac && next != all {
         return Err("damaged H.264: the picture is not complete".into());
     }
     Ok(())
@@ -573,18 +635,18 @@ fn check(sent: &[u8], sps: &[Option<Sps>], pps: &[Option<Pps>], first: &Slice, l
 
 /// A picture kept for reference. `F` is the frame memory; tests use a number.
 #[derive(Clone, Debug)]
-struct Ref<F> {
-    frame: F,
-    frame_num: u32,
-    long: Option<u32>,
-    poc: [i32; 2],
+pub(in crate::media) struct Ref<F> {
+    pub frame: F,
+    pub frame_num: u32,
+    pub long: Option<u32>,
+    pub poc: [i32; 2],
 }
 
 /// The reference pictures, each in a fixed slot until it is dropped, and the counters that picture
 /// order and gaps depend on.
 #[derive(Debug)]
-struct Dpb<F> {
-    slots: [Option<Ref<F>>; SLOTS],
+pub(in crate::media) struct Dpb<F> {
+    pub slots: [Option<Ref<F>>; SLOTS],
     prev_ref_frame_num: u32,
     prev_frame_num: u32,
     prev_offset: i32,
@@ -594,7 +656,7 @@ struct Dpb<F> {
 }
 
 impl<F: Clone> Dpb<F> {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             slots: std::array::from_fn(|_| None),
             prev_ref_frame_num: 0,
@@ -606,12 +668,12 @@ impl<F: Clone> Dpb<F> {
         }
     }
 
-    fn live(&self) -> impl Iterator<Item = (usize, &Ref<F>)> {
+    pub fn live(&self) -> impl Iterator<Item = (usize, &Ref<F>)> {
         self.slots.iter().enumerate().filter_map(|(i, r)| r.as_ref().map(|r| (i, r)))
     }
 
     /// Top and bottom picture order of the current picture (clause 8.2.1).
-    fn order(&mut self, s: &Sps, h: &Slice) -> [i32; 2] {
+    pub fn order(&mut self, s: &Sps, h: &Slice) -> [i32; 2] {
         let max_frame_num = 1i32 << s.frame_num_len;
         if s.poc_type == 0 {
             if h.idr {
@@ -666,7 +728,7 @@ impl<F: Clone> Dpb<F> {
         [top, top.wrapping_add(s.offset_bottom).wrapping_add(h.delta_poc[1])]
     }
 
-    fn pic_num(r: &Ref<F>, current: u32, max: i32) -> i32 {
+    pub fn pic_num(r: &Ref<F>, current: u32, max: i32) -> i32 {
         let n = r.frame_num as i32;
         if r.frame_num > current { n - max } else { n }
     }
@@ -689,7 +751,7 @@ impl<F: Clone> Dpb<F> {
     }
 
     /// Fills frame numbers that the stream skipped with copies of the last reference.
-    fn fill_gap(&mut self, s: &Sps, h: &Slice) {
+    pub fn fill_gap(&mut self, s: &Sps, h: &Slice) {
         let max = 1u32 << s.frame_num_len;
         if h.idr || h.frame_num == self.prev_ref_frame_num {
             return;
@@ -709,7 +771,7 @@ impl<F: Clone> Dpb<F> {
 
     /// Initial order of the references for P slices, and for list 0 and 1 of B slices
     /// (clause 8.2.4.2), as slot numbers.
-    fn lists(&self, frame_num: u32, poc: i32, max: i32) -> [Vec<usize>; 3] {
+    pub fn lists(&self, frame_num: u32, poc: i32, max: i32) -> [Vec<usize>; 3] {
         let mut short: Vec<_> = self.live().filter(|(_, r)| r.long.is_none()).collect();
         let mut long: Vec<_> = self.live().filter(|(_, r)| r.long.is_some()).collect();
         long.sort_by_key(|(_, r)| r.long);
@@ -729,9 +791,59 @@ impl<F: Clone> Dpb<F> {
         [p, l0, l1]
     }
 
+    /// The references of a slice (clause 8.2.4) as slots of the buffer, one for each number it can name.
+    pub fn named(&self, s: &Sps, h: &Slice, order: i32) -> [Vec<Option<usize>>; 2] {
+        let max = 1i32 << s.frame_num_len;
+        let [p, b0, b1] = self.lists(h.frame_num, order, max);
+        let first = match h.start.kind {
+            0 => [p, Vec::new()],
+            1 => [b0, b1],
+            _ => return [Vec::new(), Vec::new()],
+        };
+        let now = h.frame_num as i32;
+        let mut out = first.map(|l| l.into_iter().map(Some).collect::<Vec<_>>());
+        for (l, list) in out.iter_mut().enumerate() {
+            let count = if l == 1 && h.start.kind == 0 { 0 } else { h.start.refs[l] as usize };
+            list.resize(count, None);
+            let mut likely = now;
+            for (i, &(way, v)) in h.changes[l].iter().enumerate() {
+                let found = if way == 2 {
+                    self.live().find(|(_, r)| r.long == Some(v))
+                } else {
+                    let step = v as i32 + 1;
+                    likely = (likely + if way == 0 { max - step } else { step }) % max;
+                    let number = if likely > now { likely - max } else { likely };
+                    self.live().find(|(_, r)| r.long.is_none() && Self::pic_num(r, h.frame_num, max) == number)
+                };
+                let found = found.map(|(slot, _)| slot);
+                // It goes to place `i`; the others move back, and its old place closes.
+                list.insert(i, found);
+                if let Some(again) = (i + 1..list.len()).find(|&k| found.is_some() && list[k] == found) {
+                    list.remove(again);
+                }
+                list.truncate(count);
+            }
+        }
+        out
+    }
+
+    /// Refuses a slice whose list is empty or names a picture that is not there. (A list may be longer
+    /// than there are pictures: its end then names none.)
+    // TODO(rusty-bends-overhaul): a list that passes starts with a picture and has no gap.
+    fn check_references(&self, s: &Sps, h: &Slice, order: i32) -> Result<(), String> {
+        let used = [h.start.kind < 2, h.start.kind == 1];
+        for (list, _) in self.named(s, h, order).iter().zip(used).filter(|(_, used)| *used) {
+            let there = list.iter().take_while(|r| r.is_some()).count();
+            if there == 0 || list[there..].iter().any(Option::is_some) {
+                return Err("a picture that is needed for a later one is missing".into());
+            }
+        }
+        Ok(())
+    }
+
     /// Marks references after a picture (clause 8.2.5) and keeps the picture if it is one. Returns
     /// whether the picture reset the order of everything after it.
-    fn finish(&mut self, s: &Sps, h: &Slice, mut poc: [i32; 2], frame: F) -> bool {
+    pub fn finish(&mut self, s: &Sps, h: &Slice, mut poc: [i32; 2], frame: F) -> bool {
         let max = 1i32 << s.frame_num_len;
         let (mut frame_num, mut long, mut reset) = (h.frame_num, None, false);
         if h.idr {
@@ -797,41 +909,45 @@ impl<F: Clone> Dpb<F> {
 /// Pictures with a side up to this were never tried on a card.
 const SMALL: u32 = 16;
 
-/// Reads the CABAC pictures of a stream as [`Stream::decode`] does before a core gets them, without a
+/// Checks the pictures of a stream as [`Stream::decode`] does before a core gets them, without a
 /// card. Returns how many pictures there are.
 pub fn check_h264(packets: &[Vec<u8>]) -> Result<usize, String> {
     check_within(packets, CHECK_LIMIT)
 }
 
-pub(super) fn check_within(packets: &[Vec<u8>], limit: Duration) -> Result<usize, String> {
-    let mut s = Stream::new();
+pub(in crate::media) fn check_within(packets: &[Vec<u8>], limit: Duration) -> Result<usize, String> {
+    let mut s = Sets::new();
+    let mut dpb = Dpb::new();
     let mut n = 0;
     for p in packets {
         let Some((h, slices)) = s.read(p)? else { continue };
-        if s.pps[h.pps].as_ref().is_some_and(|p| p.cabac) {
-            let sent: Vec<u8> = slices.iter().flat_map(|u| [&[0, 0, 0, 1][..], u].concat()).collect();
-            check(&sent, &s.sps, &s.pps, &h, limit).map_err(|e| format!("picture {n}: {e}"))?;
+        let sps = s.pps[h.pps].as_ref().and_then(|p| s.sps[p.sps].as_ref()).ok_or("missing SPS")?;
+        if h.idr {
+            dpb = Dpb::new();
         }
+        dpb.fill_gap(sps, &h);
+        let poc = dpb.order(sps, &h);
+        let sent: Vec<u8> = slices.iter().flat_map(|u| [&[0, 0, 0, 1][..], u].concat()).collect();
+        check(&sent, &s, &dpb, &h, poc[0].min(poc[1]), limit).map_err(|e| format!("picture {n}: {e}"))?;
+        dpb.finish(sps, &h, poc, ());
         n += 1;
     }
     Ok(n)
 }
 
-/// State of one H.264 stream.
-pub(super) struct Stream {
-    sps: Vec<Option<Sps>>,
-    pps: Vec<Option<Pps>>,
-    frames: Option<Frames>,
-    dpb: Dpb<Arc<Frame>>,
+/// The parameter sets of a stream.
+pub(in crate::media) struct Sets {
+    pub sps: Vec<Option<Sps>>,
+    pub pps: Vec<Option<Pps>>,
 }
 
-impl Stream {
+impl Sets {
     pub fn new() -> Self {
-        Self { sps: vec![None; 32], pps: vec![None; 256], frames: None, dpb: Dpb::new() }
+        Self { sps: vec![None; 32], pps: vec![None; 256] }
     }
 
     /// Reads the parameter sets of one access unit, and returns its first slice header and slices.
-    fn read<'a>(&mut self, packet: &'a [u8]) -> Result<Option<(Slice, Vec<&'a [u8]>)>, String> {
+    pub fn read<'a>(&mut self, packet: &'a [u8]) -> Result<Option<(Slice, Vec<&'a [u8]>)>, String> {
         let mut slices: Vec<&[u8]> = Vec::new();
         let mut first: Option<Slice> = None;
         for u in units(packet) {
@@ -862,14 +978,27 @@ impl Stream {
         }
         Ok(first.map(|h| (h, slices)))
     }
+}
+
+/// State of one H.264 stream.
+pub(super) struct Stream {
+    sets: Sets,
+    frames: Option<Frames>,
+    dpb: Dpb<Arc<Frame>>,
+}
+
+impl Stream {
+    pub fn new() -> Self {
+        Self { sets: Sets::new(), frames: None, dpb: Dpb::new() }
+    }
 
     /// Decodes one access unit.
     pub fn decode(&mut self, host: &mut Host, packet: &[u8]) -> Result<Option<Coded>, String> {
         // Stays until the check below is proven on a card with damaged files.
         refuse_cabac(packet)?;
-        let Some((h, slices)) = self.read(packet)? else { return Ok(None) };
-        let pps = self.pps[h.pps].clone().ok_or("missing PPS")?;
-        let sps = self.sps[pps.sps].clone().ok_or("missing SPS")?;
+        let Some((h, slices)) = self.sets.read(packet)? else { return Ok(None) };
+        let pps = self.sets.pps[h.pps].clone().ok_or("missing PPS")?;
+        let sps = self.sets.sps[pps.sps].clone().ok_or("missing SPS")?;
         if h.idr {
             self.dpb = Dpb::new();
         }
@@ -888,11 +1017,8 @@ impl Stream {
             return Ok(None);
         }
         let stream = host.stream(slices.iter().copied())?;
-        if pps.cabac {
-            // What is read here is the copy that the core gets.
-            let sent = &host.sent()[..stream.len()];
-            check(sent, &self.sps, &self.pps, &h, CHECK_LIMIT)?;
-        }
+        // What is read here is the copy that the core gets.
+        check(&host.sent()[..stream.len()], &self.sets, &self.dpb, &h, poc[0].min(poc[1]), CHECK_LIMIT)?;
         let tables = write_tables(host.tables(TABLE_BYTES)?, &sps, &pps, &self.dpb, poc)?;
         let win = sps.window()?;
         let mut r = self.regs(&sps, &pps, &h, poc, &out, stream, tables)?;
@@ -1047,6 +1173,28 @@ mod tests {
         assert!(refuse_cabac(&[0, 0, 1, 0x65, 1, 2]).is_ok());
     }
 
+    #[test]
+    fn a_card_gets_no_cabac_and_no_tiny_picture() {
+        use crate::media::soft::{small_video, CABAC, CAVLC};
+        let (track, file) = small_video([90, 60], &CAVLC);
+        assert!(for_card(&track, &file));
+        let (cabac, _) = small_video([90, 60], &CABAC);
+        assert!(!for_card(&cabac, &file));
+        // The set for CABAC comes in the stream itself, before the last picture.
+        let mut sneaky = track.clone();
+        let unit = [&[0, 0, 0, 4, 0x68][..], &CABAC].concat();
+        let last = sneaky.samples[1].offset;
+        let bad = [&file[..last], &unit, &file[last..]].concat();
+        sneaky.samples[1].size += unit.len();
+        assert!(!for_card(&sneaky, &bad));
+        // 32 x 16
+        let mut tiny = track.clone();
+        tiny.params.sps[0].splice(4.., [0xdc, 0xb9]);
+        assert!(!for_card(&tiny, &file));
+        // A sample that is cut short.
+        assert!(!for_card(&track, &file[..file.len() - 1]));
+    }
+
     fn sps() -> Sps {
         Sps {
             baseline: false,
@@ -1084,8 +1232,63 @@ mod tests {
             marking: Marking::default(),
             order_bits: 0,
             marking_bits: 0,
-            data: None,
+            start: Start { kind: 0, refs: [1; 2], init: 0, qp: 26, first_mb: 0, bit: 0 },
+            changes: [Vec::new(), Vec::new()],
+            weights: None,
+            spatial: false,
+            filter: Filter::default(),
         }
+    }
+
+    #[test]
+    fn a_slice_without_its_references_goes_nowhere() {
+        let s = sps();
+        let d = started(&s, 2);
+        let with = |kind, n, changes: &[(u32, u32)]| Slice {
+            start: Start { kind, refs: [n; 2], ..slice(2, 4).start },
+            changes: [changes.to_vec(), Vec::new()],
+            ..slice(2, 4)
+        };
+        let check = |d: &Dpb<u32>, h: &Slice| d.check_references(&s, h, 4);
+        // A list may have more places than there are pictures.
+        for (kind, n) in [(0, 1), (0, 2), (0, 3), (1, 2), (2, 1)] {
+            assert_eq!(check(&d, &with(kind, n, &[])), Ok(()), "{kind} {n}");
+        }
+        // The one before, and the first one in front of it.
+        assert_eq!(check(&d, &with(0, 2, &[(0, 0)])), Ok(()));
+        assert_eq!(check(&d, &with(0, 2, &[(0, 1)])), Ok(()));
+        // One that was never there, by its number or as a long-term picture.
+        for change in [(0, 4), (2, 0)] {
+            assert!(check(&d, &with(0, 1, &[change])).is_err(), "{change:?}");
+            assert!(check(&d, &with(0, 2, &[change])).is_err(), "{change:?}");
+        }
+        assert!(check(&Dpb::new(), &with(0, 1, &[])).is_err());
+        assert!(check(&Dpb::new(), &with(1, 1, &[])).is_err());
+        assert_eq!(check(&Dpb::new(), &with(2, 1, &[])), Ok(()));
+    }
+
+    #[test]
+    fn cavlc_slices_that_contradict_each_other_go_nowhere() {
+        use crate::media::soft::{small_video, CAVLC};
+        let (t, _) = small_video([90, 60], &CAVLC);
+        // Four macroblocks; the bits: first macroblock, I, set 0, frame number, IDR number, marking, QP, data.
+        let unit = |bits: &str| {
+            let bits: String = bits.chars().filter(|c| *c != ' ').collect();
+            let bytes = bits.as_bytes().chunks(8).map(|c| c.iter().enumerate().fold(0, |v, (i, b)| v | (b - b'0') << (7 - i)));
+            [0, 0, 1, 0x65].into_iter().chain(bytes).collect::<Vec<u8>>()
+        };
+        let sets = [&[0, 0, 1], &t.params.sps[0][..], &[0, 0, 1], &t.params.pps[0]].concat();
+        let first = unit("1 0001000 1 0000 1 00 1 1111111111");
+        let with = |more: &[&str]| check_h264(&[more.iter().fold([&sets[..], &first].concat(), |v, b| [v, unit(b)].concat())]);
+        assert_eq!(with(&["011 0001000 1 0000 1 00 1 1111111111"]), Ok(1));
+        // Another IDR number, another frame number, other marking.
+        for bad in ["011 0001000 1 0000 010 00 1 11111111", "011 0001000 1 0001 1 00 1 1111111111", "011 0001000 1 0000 1 01 1 1111111111"] {
+            assert!(with(&[bad]).unwrap_err().contains("do not agree"), "{bad}");
+        }
+        let (second, third) = ("010 0001000 1 0000 1 00 1 1111111111", "011 0001000 1 0000 1 00 1 1111111111");
+        assert_eq!(with(&[second, third]), Ok(1));
+        assert!(with(&[third, second]).unwrap_err().contains("out of order"));
+        assert!(with(&["00101 0001000 1 0000 1 00 1 1111111111"]).unwrap_err().contains("out of order"));
     }
 
     /// Runs a picture through the buffer as `Stream::decode` does; returns its order and reset.

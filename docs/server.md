@@ -150,7 +150,8 @@ time (at most 4 s) before the next slice. A slice is one prompt tile, so a decod
 producing tokens while a long prompt is read in. On Qwen3 / Qwen3.5 / Qwen3.8 a lane that has the
 card to itself runs its full tiles two in flight, one pair per slice, as a single request does;
 beside another lane it runs one tile per slice. Both give the same tokens. A request with images
-or audio holds the card alone until its prompt is in.
+or audio holds the card alone until its prompt is in; on Direct Qwen3.8 and Muse Glimmer one with
+images does not: each image is encoded between two steps of the other lanes, or on the host beside them.
 
 **Audio.** Check `modalities.audio` in `/props` before sending a clip. The
 [Gemma 4 audio guide](gemma4-audio.md) covers WAV input on E2B, E4B and
@@ -160,25 +161,55 @@ receives HTTP 400.
 
 **Compressed media.** Prompt counting and admission inspect image and
 video sizes without opening a compute device. CPU images, animations and
-frame lists can be prepared while waiting for the card. An MP4 or WebM
-video requires a model that takes video and a server started with
-`--vdec auto` or `gaudi2`, which decode it on the card. The default is
-`--vdec cpu`: such files get HTTP 400, and the web chat still sends a
-video as single pictures. A damaged video can make a decoder core report
-a memory error, and the driver then resets the card. This was measured
-with H.264 in CABAC coding, which most H.264 files use. The card never
-decodes it: such a file gets HTTP 400. A file may hold H.264 in CAVLC
-coding (progressive), HEVC (Main and Main 10) or VP9 (profiles 0 and 2),
-with 8 or 10 bits a sample, 4:2:0, up to 4096 pixels a side. Each side
-must be larger than 75 pixels in VP9, 32 in HEVC and 16 in H.264. AV1,
-VP8, interlaced video, 4:2:2, 4:4:4 and 12-bit samples are not decoded. A
-file that cannot be decoded gets HTTP 400 with the name of its format, and
-so does one whose samples add up to more bytes than the file, or whose
-pictures are larger than its header says. Decoding stops when the client
-hangs up, or with HTTP 400 after 120 seconds. Each frame is resized as
-soon as it is decoded, so host memory does not grow with the length of
-the video. With `--vdec auto`, JPEG stays on the CPU. `--vdec gaudi2`
-also permits hardware decode of eligible baseline JPEGs.
+frame lists can be prepared while waiting for the card. A model that
+takes video also takes MP4 and WebM files. Who decodes them depends on
+`--vdec`, and the log names it for every file:
+
+| Video | `cpu` (default) | `auto`, `gaudi2` |
+|---|---|---|
+| H.264 with CABAC coding (most files) | processor | processor |
+| H.264 with CAVLC coding | processor | card |
+| HEVC (Main, Main 10) | HTTP 400; with `--vdec-cpu-hevc` the processor | card |
+| VP9 (profiles 0 and 2) | HTTP 400 | card |
+
+The processor also takes what the card would get when no loaded model
+lends its decoder cores, as long as it is H.264. HEVC on the processor is
+off by default. With `--vdec-cpu-hevc` the processor treats HEVC like
+H.264, and with `auto` it also gets the HEVC videos that the card does not
+take: those with a side of up to 32 pixels, with stored (PCM) blocks or
+with unequal bit depths. All formats need
+progressive pictures in 4:2:0 with 8 or 10 bits a sample, up to 4096
+pixels a side. On the card each side must be larger than 75 pixels in
+VP9 and 32 in HEVC; H.264 with a side of 16 pixels goes to the processor.
+AV1, VP8, interlaced video, 4:2:2, 4:4:4 and 12-bit samples are not
+decoded.
+
+**Switch on `--vdec auto`, `--vdec gaudi2` or `--vdec-cpu-hevc` only on a
+server that takes files from people you trust.** With the default settings
+no video goes to the card and no HEVC is decoded. Before a core gets a
+picture, the server checks its headers and that the pictures it refers to
+are there, but not the data behind them.
+
+A damaged video can make a decoder core report a memory error, and the
+driver then resets the card. This was measured with H.264 in CABAC
+coding, so the card never gets it. On the processor a file is decoded in
+processes of its own. They have no access to files, devices, the network
+or the server's memory, run at low priority, and are ended when they take
+too much time or memory. A crash there costs only the request. One video
+at a time is decoded this way, by up to 4 processes that together use at
+most 3 GiB (one process may use more if the pictures need it).
+
+A video that a phone recorded on its side is turned upright, as the MP4
+file asks (turns by 90 degrees and mirrored pictures; WebM has none).
+
+A file that cannot be decoded gets HTTP 400 with the reason, and so does
+one whose samples add up to more bytes than the file, or whose pictures
+are larger than its header says. Decoding stops when the client hangs up,
+or with HTTP 400 after 120 seconds. Each frame is resized as soon as it
+is decoded, so host memory does not grow with the length of the video.
+The web chat sends a video as single pictures, which the browser decodes.
+With `--vdec auto`, JPEG stays on the CPU. `--vdec gaudi2` also permits
+hardware decode of eligible baseline JPEGs.
 
 Gemma 4 takes video on Direct-SCAL. As its own processor does, 32 frames
 are kept, the first of each of 32 equal parts of the clip, each resized
@@ -217,7 +248,7 @@ Extensions:
 | `gaudium_dfusion` | Set to `false` to skip both learning and the trained head for this request. An existing base drafter can still run. |
 | `gaudium_dfusion_category` | A configured [DFusion](dfusion.md) label, such as `code.rust`. Does not grant permission to use the prompt. |
 | `continue_final_message`, `add_generation_prompt` | continue the last assistant message instead of opening a new turn |
-| `cache_prompt` | `false`: do not reuse the previous request's prompt rows (prefix reuse is on by default) |
+| `cache_prompt` | `false`: do not reuse the previous request's prompt rows (prefix reuse is on by default), and do not keep this prompt in host memory (`--cache-ram`) or on disk (`--prompt-store`). Its rows on the card may still be reused until another request writes over them |
 | `timings_per_token` | streamed chunks carry `timings` (default: on when streaming) |
 | `return_progress` | a streamed request gets `prompt_progress` chunks during a long prefill |
 | `gaudium_method` | the speculative method label the request expects (section 7.4); a 400 when the loaded engine runs another one for this request. `"0"` runs the request without speculation (the plain K = 0 decode) on a model with a drafter, where `selectable` lists it. `"default"` or empty: whatever it runs |
@@ -634,7 +665,7 @@ handles unnamed events never sees it, and a client that listens for it can tell 
 | `hello` | connect, and every engine state change | the resident model, `n_ctx`, `vision`, `speculative`, `logprobs`, `precision`, `methods` (7.4), `engine_info`, `model_desc` (7.8), `build`, `state`, `ui`, and `api` (the paths of `events`, `live`, `waterfall`, `engine`, `count_tokens`, protocol `version` 1) |
 | `engine` | connect, and every state change | the same object as `GET /gaudium/engine` |
 | `request` | a request is queued, starts its prefill, ends or is cancelled | `job`, `phase` (`queued`, `prefill`, then at the end its finish reason: `stop`, `length`, `tool_calls`, `cancelled`, or `error`), `method`, `greedy`, `prompt_tokens`, `images`, `max_new`, `queued_ms`; at the end also `timings` and `details` (the reply's `gaudium` object) |
-| `live` | about every 400 ms while a request runs | `job`, `source`, `record`: `phase`, `method`, the request's rolling numbers (`gen_tokens`, `launches`, `decode_tok_s`, `ttft_ms`, `tok_per_launch`, `ms_per_launch`, `accept_rate`), `hbm` (GB per category: weights, KV, state, scratch, other) and the engine's level-0 `profile` (per-launch time split and HBM traffic) |
+| `live` | about every 400 ms while a request runs | `job`, `source`, `record`: `phase`, `method`, the request's rolling numbers (`gen_tokens`, `launches`, `decode_tok_s`, `ttft_ms`, `tok_per_launch`, `ms_per_launch`, `accept_rate`), `hbm` (GB per category: weights, KV, state, scratch, other) and the engine's level-0 `profile` (time split of a step and HBM traffic: `profiling.md`) |
 | `waterfall` | while a source fills the launch waterfall | the new frames (as `GET /gaudium/waterfall`) |
 | `telemetry` | every 2 s, with `--card-telemetry` | the card readings (8.2); the `engine` object carries the latest as `telemetry` |
 

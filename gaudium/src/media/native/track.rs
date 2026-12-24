@@ -1,7 +1,8 @@
-//! The frames of an MP4 video that a caller asks for, decoded on several cores at once.
+//! The frames of an MP4 video that a caller asks for, decoded in several places at once: on the cores
+//! of a card, or in processes on the processor.
 //!
 //! A stream restarts at each key frame that nothing before it is needed for. The parts between such
-//! frames are independent, so each goes to a core of its own, and a part without a wanted frame is
+//! frames are independent, so each goes to a decoder of its own, and a part without a wanted frame is
 //! not decoded at all.
 
 use std::collections::BTreeMap;
@@ -66,7 +67,7 @@ fn starts(track: &Mp4VideoTrack, i: usize, file: &[u8]) -> Result<Entry, Mp4Erro
 }
 
 /// The output unit writes whole pairs of samples: takes off what a picture with an odd side gets.
-fn trimmed(p: RgbImage, width: u32, height: u32) -> RgbImage {
+pub(in crate::media) fn trimmed(p: RgbImage, width: u32, height: u32) -> RgbImage {
     let side = |has: usize, want: u32| if want % 2 == 1 && has == want as usize + 1 { has - 1 } else { has };
     let (w, h) = (side(p.width, width), side(p.height, height));
     if (w, h) == (p.width, p.height) {
@@ -124,9 +125,42 @@ impl Drop for Finished<'_> {
 /// How often `stop` is asked while the cores work.
 const POLL: Duration = Duration::from_millis(50);
 
-/// Decodes the frames at the places `kept`, counted in the order of showing, and gives each to
-/// `take` as soon as it is there: only what `take` makes of them is held. `stop` is asked again and
-/// again meanwhile, and ends the work with its reason.
+/// A decoder for the parts of one track, one after the other.
+pub(in crate::media) trait Pictures {
+    /// The next picture is the first of a part.
+    fn start(&mut self) -> Result<(), String>;
+    /// Decodes the next sample and gives its picture at once if it is wanted and the stream shows it.
+    /// `gone`: nobody waits for the track any more.
+    fn picture(&mut self, sample: &[u8], wanted: bool, gone: &dyn Fn() -> bool) -> Result<Option<RgbImage>, String>;
+}
+
+/// Opens a decoder for a worker, unless nobody waits any more.
+type Open<'a> = &'a (dyn Fn(&dyn Fn() -> bool) -> Result<Box<dyn Pictures>, String> + Sync);
+
+/// A stream on whichever core is free.
+struct OnCores {
+    dev: Arc<NativeVdec>,
+    codec: MediaCodec,
+    dec: Option<NativeDecoder>,
+    largest: (u32, u32),
+    size: (u32, u32),
+}
+
+impl Pictures for OnCores {
+    fn start(&mut self) -> Result<(), String> {
+        let dec = NativeDecoder::open(Arc::clone(&self.dev), self.codec).map_err(|e| e.to_string())?;
+        self.dec = Some(dec.at_most(self.largest.0, self.largest.1));
+        Ok(())
+    }
+
+    fn picture(&mut self, sample: &[u8], wanted: bool, _: &dyn Fn() -> bool) -> Result<Option<RgbImage>, String> {
+        let Some(f) = self.dec.as_mut().ok_or("no decoder")?.picture(sample, wanted)? else { return Ok(None) };
+        let (w, h) = (f.surface.width as usize, f.surface.height as usize);
+        Ok(Some(trimmed(RgbImage::from_raw(w, h, f.into_rgb8()?)?, self.size.0, self.size.1)))
+    }
+}
+
+/// [`decode_parts`] on the cores of a card.
 pub fn decode_track<T: Clone + Send>(
     dev: &Arc<NativeVdec>,
     track: &Mp4VideoTrack,
@@ -134,6 +168,25 @@ pub fn decode_track<T: Clone + Send>(
     kept: &[usize],
     take: &(dyn Fn(RgbImage) -> Result<T, String> + Sync),
     stop: &dyn Fn() -> Option<String>,
+) -> Result<Vec<T>, String> {
+    let (largest, size) = (track.largest_picture(), (track.width, track.height));
+    let open = |_: &dyn Fn() -> bool| -> Result<Box<dyn Pictures>, String> {
+        Ok(Box::new(OnCores { dev: Arc::clone(dev), codec: track.codec, dec: None, largest, size }))
+    };
+    decode_parts(dev.cores(), track, file, kept, take, stop, &open)
+}
+
+/// Decodes the frames at the places `kept`, counted in the order of showing, and gives each to
+/// `take` as soon as it is there: only what `take` makes of them is held. `stop` is asked again and
+/// again meanwhile, and ends the work with its reason. At most `workers` parts are decoded at once.
+pub(in crate::media) fn decode_parts<T: Clone + Send>(
+    workers: usize,
+    track: &Mp4VideoTrack,
+    file: &[u8],
+    kept: &[usize],
+    take: &(dyn Fn(RgbImage) -> Result<T, String> + Sync),
+    stop: &dyn Fn() -> Option<String>,
+    open: Open,
 ) -> Result<Vec<T>, String> {
     let n = track.samples.len();
     if let Some(k) = kept.iter().find(|&&k| k >= n) {
@@ -154,35 +207,37 @@ pub fn decode_track<T: Clone + Send>(
     let next = AtomicUsize::new(0);
     let taken: Mutex<BTreeMap<usize, T>> = Mutex::new(BTreeMap::new());
     let failed: Mutex<Option<String>> = Mutex::new(None);
-    let largest = track.largest_picture();
-    let part = |p: Range<usize>| -> Result<(), String> {
-        let dec = NativeDecoder::open(Arc::clone(dev), track.codec).map_err(|e| e.to_string())?;
-        let mut dec = dec.at_most(largest.0, largest.1);
+    let gone = || failed.lock().unwrap().is_some();
+    let part = |dec: &mut dyn Pictures, p: Range<usize>| -> Result<(), String> {
+        dec.start()?;
         for i in p {
-            if failed.lock().unwrap().is_some() {
+            if gone() {
                 return Ok(());
             }
             let look = wanted[places[i]];
             let sample = track.extract_annex_b_sample(i, file, true).map_err(|e| e.to_string())?;
-            if let Some(f) = dec.picture(&sample, look).map_err(|e| format!("frame {i}: {e}"))? {
-                let (w, h) = (f.surface.width as usize, f.surface.height as usize);
-                let small = take(trimmed(RgbImage::from_raw(w, h, f.into_rgb8()?)?, track.width, track.height))?;
+            if let Some(f) = dec.picture(&sample, look, &gone).map_err(|e| format!("frame {i}: {e}"))? {
+                let small = take(f)?;
                 taken.lock().unwrap().insert(places[i], small);
             }
         }
         Ok(())
     };
-    let workers = dev.cores().min(work.len()).min(streams(largest));
+    let workers = workers.min(work.len()).min(streams(track.largest_picture()));
     let (running, me) = (AtomicUsize::new(workers), std::thread::current());
     std::thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| {
                 let _done = Finished(&running, &me);
-                while let Some(p) = work.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    if let Err(e) = part(p.clone()) {
-                        failed.lock().unwrap().get_or_insert(e);
-                        return;
+                let run = || {
+                    let mut dec = open(&gone)?;
+                    while let Some(p) = work.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        part(dec.as_mut(), p.clone())?;
                     }
+                    Ok(())
+                };
+                if let Err(e) = run() {
+                    failed.lock().unwrap().get_or_insert(e);
                 }
             });
         }

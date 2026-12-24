@@ -1,21 +1,23 @@
 // vit_residual: a sublayer's output added to the residual stream, and the LayerNorm the next sublayer reads.
-//  x' = x + (y + yb),   h = bf16((x' - mean x') / sqrt(var x' + eps) g + b)
-//  in0 x f32 {C, N}   in1 y bf16 {C, N}   in2 yb, in3 g, in4 b f32 {C}   out0 x' f32 {C, N}   out1 h bf16 {C, N}
-//  every f32 tensor in the lane order of converted vectors; C a multiple of 128.   scalar: eps (f32 bits).   index space {N}
+//  x' = x + (y + yb),   h = (x' - mean x') / sqrt(var x' + eps) g + b
+//  in0 x f32 {C, N}   in1 y f32 {C, 2 N}: the results of a row's two parts   in2 yb, in3 g, in4 b f32 {C}   out0 x' f32 {C, N}   out1 h bf16 {C, 2 N}: hi, then lo (vit_parts.h)
+//  every f32 tensor but y in the lane order of converted vectors; C a multiple of 128.   scalars: eps (f32 bits), rows: N, or 0 with one row y {C} for all n.   index space {N}
 #include "vit_common.h"
+#include "vit_parts.h"
 __local__ float64 X[40];
-void main(tensor x, tensor y, tensor yb, tensor g, tensor b, tensor xo, tensor h, int eps_bits)
+void main(tensor x, tensor y, tensor yb, tensor g, tensor b, tensor xo, tensor h, int eps_bits, int rows)
 {
     const int5 idx = get_index_space_offset();
     const int5 isz = get_index_space_size();
-    const int C = get_dim_size(x, 0);
+    const int N = get_dim_size(x, 1), C = get_dim_size(x, 0);
     const float eps = *(float*)&eps_bits, invc = 1.0f / (float)C;
     LANE_PATTERNS
+    PAIR_PATTERNS
     for (int n = idx[0]; n < idx[0] + isz[0]; ++n) {
         float64 a0 = 0.f, a1 = 0.f;
         for (int k = 0; k < C; k += 128) {
             const int5 c0 = {k, n, 0, 0, 0}, c1 = {k + 64, n, 0, 0, 0};
-            const float128 d = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c0, y));
+            const float128 d = LD_SUM(((int5){k, rows ? n : 0, 0, 0, 0}), y, rows);
             const float64 u = v_f32_ld_tnsr_b(c0, x) + (d.v1 + v_f32_ld_tnsr_b(((int5){k, 0, 0, 0, 0}), yb));
             const float64 w = v_f32_ld_tnsr_b(c1, x) + (d.v2 + v_f32_ld_tnsr_b(((int5){k + 64, 0, 0, 0, 0}), yb));
             v_f32_st_tnsr(c0, xo, u);
@@ -39,7 +41,7 @@ void main(tensor x, tensor y, tensor yb, tensor g, tensor b, tensor xo, tensor h
             float128 o;
             o.v1 = X[k >> 6] * s * v_f32_ld_tnsr_b(w0, g) + v_f32_ld_tnsr_b(w0, b);
             o.v2 = X[(k >> 6) + 1] * s * v_f32_ld_tnsr_b(w1, g) + v_f32_ld_tnsr_b(w1, b);
-            v_bf16_st_tnsr(((int5){k, n, 0, 0, 0}), h, v_convert_f32_to_bf16_all_b(o));
+            ST_PARTS(((int5){k, n, 0, 0, 0}), h, N, o)
         }
     }
 }

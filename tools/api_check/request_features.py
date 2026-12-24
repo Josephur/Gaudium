@@ -80,8 +80,9 @@ def data_url(png):
     return "data:image/png;base64," + base64.b64encode(png).decode()
 
 
-def image(text):
-    return {"type": "image_url", "image_url": {"url": data_url(number_png(text))}}
+def image(text, scale=16):
+    """A number of four digits is 896x448. At half that size the original Qwen3.6 misreads several of them itself."""
+    return {"type": "image_url", "image_url": {"url": data_url(number_png(text, scale))}}
 
 
 def user(*parts):
@@ -564,6 +565,21 @@ def images(c):
     need("382" in two.text and "956" in two.text, f"two pictures: {two.text[:60]!r}")
 
 
+@check("images alone and together")
+def image_rows(c):
+    """An image has the same rows whatever is encoded along with it. The server keeps those of the last request, so the
+    second time only the later pictures are encoded: every log probability has to be the same number."""
+    modality(c, "vision")
+    small = lambda n: image(n, 8)       # so that they share a run
+    ask, seen = user(small("4711"), small("382"), small("60482"), "Write the numbers in order, separated by spaces."), []
+    for before in ("956", "4711"):
+        c.chat(user(small(before), "Which number does the picture show?"), max_tokens=2, cache_prompt=False)
+        r = c.chat(ask, max_tokens=16, logprobs=True, top_logprobs=20, cache_prompt=False)
+        seen.append([[(t["token"], t["logprob"]) for t in [row, *row["top_logprobs"]]] for row in r.logprobs])
+    one, two = seen
+    need(one and one == two, f"other values from token {next((i for i, (a, b) in enumerate(zip(one, two)) if a != b), len(one))} of {len(one)} on")
+
+
 @check("image + sampling, penalties, schema, logprobs, stream")
 def image_mix(c):
     modality(c, "vision")
@@ -591,9 +607,32 @@ def video(c):
     p = modality(c, "vision")
     if (p.get("modalities") or {}).get("video") is False:
         raise Missing("/props offers no video")
-    clip = {"type": "video", "video": {"frames": [data_url(number_png(n)) for n in ("24", "24", "67", "67", "35", "35")], "fps": 1}}
+    # (as large as `image` draws them)
+    clip = {"type": "video", "video": {"frames": [data_url(number_png(n, 16)) for n in ("24", "24", "67", "67", "35", "35")], "fps": 1}}
     r = c.chat(user(clip, "The video shows three different numbers, one after the other. List them in order."), max_tokens=120)
     need(all(n in r.text for n in ("24", "67", "35")), f"read {r.text[:400]!r} ({r.finish})")
+
+
+@check("images beside text")
+def image_mixed(c):
+    """Requests with and without pictures at once. One cancelled while its pictures are read leaves the others alone."""
+    modality(c, "vision")
+    both = "Write both numbers, first picture first, separated by a space."
+    asks = [(user(image("382"), image("956"), both), dict(max_tokens=24)), (STORY, dict(max_tokens=96)),
+            (user(long_text(60, "V"), image("60482"), "Which number does the picture show?"), dict(max_tokens=32, presence_penalty=0.2)),
+            (long_text(120, "W") + "Which platform has record W77?", dict(max_tokens=40)),
+            (user(image("956"), image("382"), both), dict(max_tokens=24, temperature=0.5, seed=4))]
+    together(c, asks)
+    b = c.body(user(*[image(str(n), 8) for n in range(2000, 2012)], "Add these numbers."), {"stream": True, "max_tokens": 400})
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        beside = pool.submit(c.chat, STORY, max_tokens=96)
+        conn = http.client.HTTPConnection(c.host, c.port, timeout=c.timeout)
+        conn.request("POST", "/v1/chat/completions", json.dumps(b), c.headers)
+        time.sleep(0.4)
+        conn.close()
+        ref = beside.result()
+    c.chat(STORY, max_tokens=96).same(ref, "the reply beside the cancelled one")
+    c.chat(asks[0][0], **asks[0][1]).same(c.chat(asks[0][0], cache_prompt=False, **asks[0][1]), "the reply without reuse")
 
 
 @check("audio")
@@ -762,6 +801,41 @@ def observatory(c):
          f"no record of this request ({r.usage['prompt_tokens']} prompt tokens): {str(run)[:200]}")
 
 
+@check("activation steering")
+def steering(c):
+    p = c.call("/props?model=" + urllib.parse.quote(c.model, safe=""))
+    st = (p.get("insight") or {}).get("steer") or {}
+    if not st.get("enabled"):
+        raise Missing(st.get("unavailable") or "the server runs without --steer")
+    if not (st.get("apply") or {}).get("wired"):
+        raise Missing((st.get("apply") or {}).get("why") or "steering projection is not wired")
+    lo, hi = st.get("alpha_range") or [-4.0, 4.0]
+    dose = min(hi, max(1.0, hi * 0.5)) if hi > 0 else max(lo, -1.0)
+    base = c.chat(STORY, max_tokens=48, gaudium_steer={"enabled": False})
+    zero = c.chat(STORY, max_tokens=48, gaudium_steer={"enabled": True, "mode": "manual", "alpha": 0.0})
+    zero.same(base, "steering at dose 0 must equal unsteered")
+    steered = c.chat(STORY, max_tokens=48, gaudium_steer={"enabled": True, "mode": "manual", "alpha": dose})
+    need(steered.ids != base.ids, f"non-zero steering dose {dose} did not change tokens")
+    if c.drafter:
+        k0 = c.k0(STORY, max_tokens=48, gaudium_steer={"enabled": True, "mode": "manual", "alpha": dose})
+        if k0 is not None:
+            steered.same(k0, f"drafted steered reply at dose {dose} must match K=0")
+    # Prefix reuse isolation: unsteered reply after steered must match original unsteered.
+    after = c.chat(STORY, max_tokens=48, gaudium_steer={"enabled": False})
+    after.same(base, "steered prefix leaked into subsequent unsteered request")
+    # Live control route POST /gaudium/patch toggles dose without reload, then restores original.
+    orig = st.get("control") or {"enabled": False, "mode": "manual", "alpha": 0.0}
+    try:
+        updated = c.call("/gaudium/patch", {"model": c.model, "enabled": True, "mode": "manual", "alpha": dose})
+        ctrl = (updated.get("steer") or updated).get("control") or {}
+        need(ctrl.get("enabled") is True, f"POST /gaudium/patch did not enable: {updated}")
+        live = c.chat(STORY, max_tokens=48)
+        live.same(steered, "live POST /gaudium/patch dose must match per-request gaudium_steer")
+    finally:
+        c.call("/gaudium/patch", {"model": c.model, "enabled": bool(orig.get("enabled", False)),
+                                  "mode": orig.get("mode", "manual"), "alpha": float(orig.get("alpha", 0.0))})
+
+
 @check("ghost drafts")
 def ghosts(c):
     r = c.chat(STORY, stream=True, gaudium_ghost=True)
@@ -806,8 +880,20 @@ def live(c):
     need(ended and kinds.get("hello") and kinds.get("live"), f"events seen: {kinds}")
     empty = [k for k in ("gen_tokens", "decode_tok_s", "hbm") if not last.get(k)]
     need(not empty, f"the last live record has no {', '.join(empty)}")
-    if not last.get("profile"):
+    p = last.get("profile")
+    if not p:
         raise Missing("live records carry no profile (time split and HBM traffic of a launch)")
+    split, step, hbm = p.get("split_ms"), p.get("step_ms"), p.get("hbm")
+    if not hbm:
+        raise Missing(f"no HBM traffic: {p.get('hbm_why') or 'and no reason'}")
+    need(step and split, f"no time of a step or no split: {p}")
+    need(split["verify"] > 0 and abs(sum(split.values()) - step) < 0.02 * step + 0.01, f"the split {split} is not the step's {step} ms")
+    if p.get("hbm_basis"):      # counted by the card, of the whole reply
+        need(p["window_steps"] == last["launches"], f"a profile of {p['window_steps']} steps, a reply of {last['launches']}")
+        need(100 < hbm["gbps"] < 2450 and (hbm["gb_per_step"] or 0) > 0, f"HBM traffic: {hbm}")
+        need(abs(hbm["gb_per_step"] * 1000 / step - hbm["gbps"]) < 0.1 * hbm["gbps"], f"{hbm} in steps of {step} ms")
+    return (f"step {step:.2f} ms: " + ", ".join(f"{k} {v:.2f}" for k, v in split.items()) + f"; HBM {hbm['gbps']:.0f} GB/s"
+            f"{'' if p.get('hbm_basis') else ' (modelled)'}, {hbm['gb_per_step'] or 0:.1f} GB a step")
 
 
 @check("repetition guard")
@@ -861,8 +947,7 @@ def run(c, only):
         c.seen, t = [], time.time()
         for attempt in (1, 2):
             try:
-                f(c)
-                res, why = "works", ""
+                res, why = "works", f(c) or ""
             except (Refused, Missing, Inapplicable, Broken) as e:
                 res, why = type(e).__name__.lower(), str(e)
             except (OSError, http.client.HTTPException) as e:

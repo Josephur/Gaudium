@@ -152,12 +152,14 @@ impl DirectPlan {
         probes_file: Option<&Path>,
     ) -> Result<Option<Self>, String> {
         let o = options::get();
-        if o.asks_steer() || o.watchdog || o.recorder || o.capture_dir.is_some() {
+        if o.watchdog || o.recorder || o.capture_dir.is_some() {
             return Err(
                 "Direct NIC taps support only context radar, mind reader and observatory".into(),
             );
         }
-        if !o.any() && !o.observatory {
+        // Manual steering runs on the TPC kernel without requiring a NIC core; only radar,
+        // probes and observatory open Direct NIC taps here.
+        if !o.radar && !o.asks_probes() && !o.observatory {
             return Ok(None);
         }
         if !(1..=fw::MAX_CHUNKS).contains(&lanes)

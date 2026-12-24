@@ -18,6 +18,7 @@ import { newConversation, addChild, update, activePath, pathTo, siblings, switch
   insertAbove, spliceOut, compactableCount, compactionMessages, displayCut, countMessages, isCompaction, nodeSummary, usableSummary, SUMMARY_PREFILL } from './lib/tree.js';
 import { forkPrefixForToken } from './lib/xray.js';
 import { finalStats, methodInfo, setDfName, fmtInt, contextUsed, mergeWaterfall } from './lib/stats.js';
+import { hasStepProfile } from './lib/profile.js';
 import { advertisedMethods, methodPlanFor, requestMethodSettings } from './lib/methods.js';
 import { modelDesc, modelFacts, precisionShort, hasDrafter, dfFamilyName, effortLevels, effortFor, expertsSplit, engineStatus } from './lib/model.js';
 import { busyInfo } from './lib/card.js';
@@ -302,7 +303,7 @@ async function streamPass(st, convId, targetId, body, { kind = null, compacted =
     delete fin.prefill;
     mutate(convId, (c, m) => ({ messages: update(m, targetId, (n) => ({ segments: [...(n.segments || []), fin] })) }));
   }
-  if (hasAny && (st.job != null || !hasDecodeProfile(st.rec))) pendingLive = { convId, msgId: targetId, seg: segIndex, job: st.job, until: Date.now() + 6000 };   // the engine's final record may land after the reply
+  if (hasAny && (st.job != null || !hasStepProfile(st.rec))) pendingLive = { convId, msgId: targetId, seg: segIndex, job: st.job, until: Date.now() + 6000 };   // the engine's final record may land after the reply
   if (seg && seg.firstTokenAt != null) st.prevSeg = seg;   // the docked readout keeps this turn's numbers while tools run
   st.seg = newSegment(); st.kind = null;
   return { seg, aborted, segIndex, hasAny, overflow: !!(seg && seg.error && seg.error.overflow) };
@@ -698,7 +699,6 @@ const jobs = setupJobs({
     else if (job.ended) jobs.clear();
   },
 });
-const hasDecodeProfile = (r) => !!(r && r.profile && r.profile.hbm);
 let pendingLive = null;   // {convId, msgId, seg, job, until}: a finished reply awaiting its final profile
 const jobById = new Map();   // req_id -> job number from `request` events (bounded)
 function onEvent(ev) {
@@ -718,11 +718,11 @@ function onEvent(ev) {
       set({ live: ev });
       // a record counts for a reply only when it carries the decode profile (HBM flow, step split): the prefill-phase record, and the
       // record of the background turn re-render that follows a reply, have a prefill-only profile and used to overwrite the good one
-      if (st && ev.record && (st.job == null || ev.job === st.job) && (hasDecodeProfile(ev.record) || !hasDecodeProfile(st.rec))) { st.rec = ev.record; bump(); }
-      else if (pendingLive && hasDecodeProfile(ev.record) && (pendingLive.job == null || ev.job === pendingLive.job) && Date.now() < pendingLive.until) {   // the engine's final record arrived after [DONE]
+      if (st && ev.record && (st.job == null || ev.job === st.job) && (hasStepProfile(ev.record) || !hasStepProfile(st.rec))) { st.rec = ev.record; bump(); }
+      else if (pendingLive && hasStepProfile(ev.record) && (pendingLive.job == null || ev.job === pendingLive.job) && Date.now() < pendingLive.until) {   // the engine's final record arrived after [DONE]
         const p = pendingLive;
-        if (ev.final || !hasDecodeProfile(st && st.rec)) pendingLive = null;
-        mutate(p.convId, (c, m) => ({ messages: update(m, p.msgId, (n) => ({ segments: n.segments.map((g, i) => (i === p.seg && (ev.final || !hasDecodeProfile(g.live)) ? { ...g, live: ev.record } : g)) })) }), { now: false });
+        if (ev.final || !hasStepProfile(st && st.rec)) pendingLive = null;
+        mutate(p.convId, (c, m) => ({ messages: update(m, p.msgId, (n) => ({ segments: n.segments.map((g, i) => (i === p.seg && (ev.final || !hasStepProfile(g.live)) ? { ...g, live: ev.record } : g)) })) }), { now: false });
       }
       break;
     case 'switch': if (st && (st.job == null || ev.job === st.job)) { st.switchStep = ev.step; bump(); } break;

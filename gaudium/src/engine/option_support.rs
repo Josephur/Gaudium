@@ -100,7 +100,7 @@ pub const FAMILIES: [ModelFamily; 9] = [
     ModelFamily::MuseGlimmer,
 ];
 
-const NO_STORE: &str = "only Direct Qwen3.8, Direct Muse Glimmer, Direct Gemma 4, and one lane of Direct Qwen4 with a drafter or DFusion keep prompts on disk";
+const NO_STORE: &str = "only Direct Qwen3.8, Direct Muse Glimmer, Direct Gemma 4, and one lane of Direct Inkling 2 or of Direct Qwen4 with a drafter or DFusion keep prompts on disk";
 
 /// Whether the graph-path engine of `family` honours `opt`: `Ok(())`, or `Err(why)` naming
 /// what is missing. Exhaustive over families and options: a new family or option must answer.
@@ -308,13 +308,24 @@ pub fn pinned_widths(ks: &[u64], params: &GenParams) -> Result<Vec<u64>, String>
     }
 }
 
+const PINNED: &str = "a pinned draft width (spec_k / force_draft_k) is only available on one lane (without --parallel)";
+
+/// Why a request that pins its draft width cannot run in a lane (`None`: it pins none). Lanes choose
+/// the width of a step they share by the room and the time of all of them, so no pinned width is sure
+/// to run. K=0, which every lane can do, is no such width.
+// TODO(rusty-bends-overhaul): a request a lane takes has no pinned width but 0.
+pub fn lane_pin(params: &GenParams) -> Option<&'static str> {
+    let pinned = [params.spec_k, params.force_draft_k].into_iter().flatten().any(|k| k > 0);
+    (pinned && !params.non_speculative).then_some(PINNED)
+}
+
 /// Why a request cannot run in a lane of an engine whose batched steps have no teacher forcing
 /// and no pinned widths (`None`: it can).
 pub fn lane_refusal(params: &GenParams) -> Option<&'static str> {
     if params.force_tokens.is_some() {
         Some("teacher forcing (force_tokens) is only available on one lane (without --parallel)")
     } else if params.spec_k.is_some() || params.force_draft_k.is_some() {
-        Some("a pinned draft width (spec_k / force_draft_k) is only available on one lane (without --parallel)")
+        Some(PINNED)
     } else {
         None
     }
@@ -447,6 +458,14 @@ mod tests {
         assert!(pinned_widths(&[6, 2], &p(Some(6), Some(2))).unwrap_err().contains("conflicting"));
         assert!(lane_refusal(&p(Some(2), None)).is_some());
         assert!(lane_refusal(&p(None, None)).is_none());
+        // Direct lanes: every width but 0 is refused, unless the request drafts nothing at all
+        for (s, f) in [(Some(4), None), (None, Some(4)), (Some(0), Some(4)), (Some(4), Some(4))] {
+            assert!(lane_pin(&p(s, f)).unwrap().contains("only available on one lane"), "{s:?} {f:?}");
+            assert_eq!(lane_pin(&GenParams { non_speculative: true, ..p(s, f) }), None);
+        }
+        for (s, f) in [(None, None), (Some(0), None), (Some(0), Some(0))] {
+            assert_eq!(lane_pin(&p(s, f)), None, "{s:?} {f:?}");
+        }
         let forced = GenParams { force_tokens: Some(vec![1]), ..GenParams::default() };
         assert!(lane_refusal(&forced).unwrap().contains("teacher forcing"));
     }

@@ -503,6 +503,129 @@ fn step(spec: &ModelSpec, rows: u64, ctx: u64) -> GraphBuilder {
     gb
 }
 
+/// The steps of every one-lane width at one context, and the model's buffers as all of them
+/// together size them. Every width's plan starts from these, so the plans of a load share one.
+struct Steps {
+    max_ctx: u64,
+    graphs: Vec<GraphBuilder>,
+    /// Bytes of the plain step's persistent tensors.
+    plain: BTreeMap<String, u64>,
+    src: Q4Plan,
+}
+
+impl Steps {
+    fn new(spec: &ModelSpec, max_ctx: u64) -> Result<Self> {
+        // The plain graph also checks the measured Qwen4 geometry.
+        // Its tensors are whole-row prefixes of the regions the steps size.
+        let plain = DecodePlan::graph(spec)?;
+        let mut src = Q4Plan {
+            n_experts: 256,
+            ..Default::default()
+        };
+        src.add_model_graph(&plain);
+        fp8_constants(&plain, &mut src.weights)?;
+        let graphs = in_parallel(&WIDTHS, |&width| step(spec, width, max_ctx));
+        for g in &graphs {
+            src.add_step_graph(g);
+        }
+        // The embedding rows of a width live in its slab, like the plain row.
+        src.scratch.remove("L1_ple_emb");
+        let plain = plain.persistent_tensor_specs().into_iter().map(|(name, _, _, bytes)| (name, bytes)).collect();
+        Ok(Self { max_ctx, graphs, plain, src })
+    }
+
+    fn graph(&self, rows: u64, max_ctx: u64) -> Result<&GraphBuilder> {
+        let at = WIDTHS.iter().position(|&w| w == rows).filter(|_| self.max_ctx == max_ctx);
+        at.map(|at| &self.graphs[at]).ok_or_else(|| "missing replay graph".into())
+    }
+
+    /// The model layout with the gather planes `moved` into it.
+    fn layout(&self, moved: BTreeMap<String, u64>) -> Result<Layout> {
+        let src = self.src.clone();
+        let mut layout = Layout::default();
+        layout.weights = layout.fixed(src.weights)?;
+        layout.kv = layout.fixed(src.kv)?;
+        let start = layout.bytes;
+        // Side 0 of every pair, then side 1 in the same order, layers of one kind together: a
+        // prompt step's commit goes back to side 0 in a few long copies ([`Layout::commits`]).
+        let mut pairs: Vec<_> = src.pairs.into_iter().collect();
+        pairs.sort_by_cached_key(|(name, _)| split_layer(name).map(|(l, kind)| (kind.to_owned(), l)));
+        let even = pairs.iter().map(|(_, bytes)| layout.reserve(*bytes)).collect::<Result<Vec<_>>>()?;
+        for ((name, bytes), even) in pairs.into_iter().zip(even) {
+            let pair = [even, layout.reserve(bytes)?];
+            layout.pairs.insert(name, pair);
+        }
+        layout.fixed(src.ckpts)?;
+        layout.recurrent = layout.bytes - start;
+        layout.step_io = layout.fixed(src.scratch)?;
+        // TODO(rusty-bends-overhaul): exactly the K/V gather planes follow
+        // this boundary. The pinned gather writes even the unused slots.
+        layout.gather_offset = layout.bytes;
+        layout.step_io += layout.fixed(moved)?;
+        Ok(layout)
+    }
+}
+
+/// `make` of every item, each on a thread of its own, in the order of `items`.
+pub(in crate::engine::qwen4::direct) fn in_parallel<T: Sync, R: Send>(items: &[T], make: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = items.iter().map(|item| scope.spawn(|| make(item))).collect();
+        threads.into_iter().map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+    })
+}
+
+/// A one-lane width of a load: its rows, and whether a wide tile takes the smaller workspace.
+pub(in crate::engine::qwen4::direct) type Form = (u64, bool);
+
+/// The one-lane widths of one load, planned from the same [`Steps`].
+pub(in crate::engine::qwen4::direct) struct Widths<'s> {
+    spec: &'s ModelSpec,
+    max_ctx: u64,
+    steps: Steps,
+    /// Plans made ahead ([`Self::ahead`]).
+    made: BTreeMap<Form, Result<RowsPlan>>,
+}
+
+impl<'s> Widths<'s> {
+    pub(in crate::engine::qwen4::direct) fn new(spec: &'s ModelSpec, max_ctx: u64) -> Result<Self> {
+        if !(KV_CHUNK..=MAX_CTX).contains(&max_ctx) || !max_ctx.is_multiple_of(KV_CHUNK) {
+            return Err(format!("unsupported Qwen4 Direct context {max_ctx} (expected {KV_CHUNK}..={MAX_CTX}, a multiple of {KV_CHUNK})"));
+        }
+        Ok(Self { spec, max_ctx, steps: Steps::new(spec, max_ctx)?, made: BTreeMap::new() })
+    }
+
+    pub(in crate::engine::qwen4::direct) fn max_ctx(&self) -> u64 {
+        self.max_ctx
+    }
+
+    /// Plans `forms` side by side, for [`Self::plan`] to hand out, with the bytes of their routes,
+    /// which take a whole lowering to count. One nobody asks for costs only its time, and its error
+    /// is lost with it (that of its routes comes again when they are asked for).
+    pub(in crate::engine::qwen4::direct) fn ahead(&mut self, forms: &[Form]) {
+        let made = in_parallel(forms, |&form| {
+            let plan = self.make(form);
+            let _ = plan.as_ref().map(super::super::multi::route_bytes);
+            (form, plan)
+        });
+        self.made.extend(made);
+    }
+
+    // TODO(rusty-bends-overhaul): a width planned here equals the one planned by itself.
+    pub(in crate::engine::qwen4::direct) fn plan(&mut self, form: Form) -> Result<RowsPlan> {
+        self.made.remove(&form).unwrap_or_else(|| self.make(form))
+    }
+
+    fn make(&self, (rows, packed): Form) -> Result<RowsPlan> {
+        if super::super::wide_prompt::is_wide_rows(rows) {
+            RowsPlan::wide_prompt(Some(&self.steps), self.spec, rows, self.max_ctx, packed)
+        } else if packed {
+            Err(format!("no smaller workspace for {rows} rows"))
+        } else {
+            RowsPlan::replay_width(Some(&self.steps), self.spec, rows, self.max_ctx, true, RING)
+        }
+    }
+}
+
 fn slots_step(spec: &ModelSpec, lanes: u64, slot_rows: u64, ctx: u64, ring: u64) -> GraphBuilder {
     let mut gb = GraphBuilder::new(format!("direct_q4_replay_B{lanes}_W{slot_rows}"));
     graphs::append_q4_spec_trunk_verify_slots_split_head(
@@ -895,16 +1018,16 @@ impl RowsPlan {
         rows: u64,
         max_ctx: u64,
     ) -> Result<Self> {
-        Self::wide_prompt(spec, rows, max_ctx, false)
+        Self::wide_prompt(None, spec, rows, max_ctx, false)
     }
 
     /// [`Self::build_wide_prompt_ctx`] in as little workspace as its programs need: the same
     /// operations on the same values, each attention core in one more program.
     pub(in crate::engine::qwen4::direct) fn build_wide_prompt_packed(spec: &ModelSpec, rows: u64, max_ctx: u64) -> Result<Self> {
-        Self::wide_prompt(spec, rows, max_ctx, true)
+        Self::wide_prompt(None, spec, rows, max_ctx, true)
     }
 
-    fn wide_prompt(spec: &ModelSpec, rows: u64, max_ctx: u64, packed: bool) -> Result<Self> {
+    fn wide_prompt(steps: Option<&Steps>, spec: &ModelSpec, rows: u64, max_ctx: u64, packed: bool) -> Result<Self> {
         if !super::super::wide_prompt::is_wide_rows(rows) {
             return Err(format!(
                 "unsupported wide prompt width {rows} (supported: {:?})", super::super::wide_prompt::WIDE_ROWS
@@ -919,7 +1042,15 @@ impl RowsPlan {
             );
         }
         // Inherit the exact T=1..64 persistent Layout (RING=64 unchanged).
-        let base = Self::replay_layout(spec, 1, max_ctx, true, RING)?;
+        let own;
+        let steps = match steps {
+            Some(steps) if steps.max_ctx == max_ctx => steps,
+            Some(_) => return Err("the steps of another context".into()),
+            None => {
+                own = Steps::new(spec, max_ctx)?;
+                &own
+            }
+        };
         let g = graphs::build_q4_direct_prompt_step_graph(spec, max_ctx, max_ctx / KV_CHUNK, rows)?;
         let nodes = g.checked_node_io_views()?;
 
@@ -1009,8 +1140,9 @@ impl RowsPlan {
             views,
             activations,
             sizes: BTreeMap::new(),
-            plain: base.plain,
-            layout: base.layout,
+            plain: steps.plain.clone(),
+            // (its gathers lie in the workspace, like those of the one-lane widths)
+            layout: steps.layout(BTreeMap::new())?,
             scratch_bytes,
             sequence_bytes,
             peak_bytes,
@@ -1103,6 +1235,11 @@ impl RowsPlan {
     }
 
     fn replay_layout(spec: &ModelSpec, rows: u64, max_ctx: u64, direct_prompt: bool, widest: u64) -> Result<Self> {
+        Self::replay_width(None, spec, rows, max_ctx, direct_prompt, widest)
+    }
+
+    /// [`Self::replay_layout`] on the `steps` of its context, or on its own.
+    fn replay_width(steps: Option<&Steps>, spec: &ModelSpec, rows: u64, max_ctx: u64, direct_prompt: bool, widest: u64) -> Result<Self> {
         if !WIDTHS.contains(&rows) {
             return Err(format!("unsupported replay width {rows}"));
         }
@@ -1117,34 +1254,25 @@ impl RowsPlan {
                  (expected {KV_CHUNK}..={MAX_CTX}, a multiple of {KV_CHUNK})"
             ));
         }
-        // The plain graph also checks the measured Qwen4 geometry.
-        // Its tensors are whole-row prefixes of the regions the steps size.
-        let plain = DecodePlan::graph(spec)?;
-        let mut src = Q4Plan {
-            n_experts: 256,
-            ..Default::default()
-        };
-        src.add_model_graph(&plain);
-        fp8_constants(&plain, &mut src.weights)?;
-        let mut own = None;
-        for width in WIDTHS {
-            let g = step(spec, width, max_ctx);
-            src.add_step_graph(&g);
-            if width == rows {
-                own = Some(g);
+        let own;
+        let steps = match steps {
+            Some(steps) => steps,
+            None => {
+                own = Steps::new(spec, max_ctx)?;
+                &own
             }
-        }
-        let g = own.ok_or("missing replay graph")?;
+        };
+        let g = steps.graph(rows, max_ctx)?;
         let nodes = g.checked_node_io_views()?;
 
         let mut links = Links::new();
         let mut views = BTreeSet::new();
         for (i, node) in nodes.iter().enumerate() {
-            if connect(&g, i, node, &mut links)? {
+            if connect(g, i, node, &mut links)? {
                 views.insert(i);
             }
         }
-        let order = schedule(&g, &nodes, &views)?;
+        let order = schedule(g, &nodes, &views)?;
         // TODO(rusty-bends-overhaul): each gathered plane and each indexer
         // score plane (four FP32 heads per row and block) must fit the
         // checked HBM scratch bound.
@@ -1219,29 +1347,7 @@ impl RowsPlan {
                 }
             }
         }
-        // The embedding rows of this width live in the slab, like the plain row.
-        src.scratch.remove("L1_ple_emb");
-
-        let mut layout = Layout::default();
-        layout.weights = layout.fixed(src.weights)?;
-        layout.kv = layout.fixed(src.kv)?;
-        let start = layout.bytes;
-        // Side 0 of every pair, then side 1 in the same order, layers of one kind together: a
-        // prompt step's commit goes back to side 0 in a few long copies ([`Layout::commits`]).
-        let mut pairs: Vec<_> = src.pairs.into_iter().collect();
-        pairs.sort_by_cached_key(|(name, _)| split_layer(name).map(|(l, kind)| (kind.to_owned(), l)));
-        let even = pairs.iter().map(|(_, bytes)| layout.reserve(*bytes)).collect::<Result<Vec<_>>>()?;
-        for ((name, bytes), even) in pairs.into_iter().zip(even) {
-            let pair = [even, layout.reserve(bytes)?];
-            layout.pairs.insert(name, pair);
-        }
-        layout.fixed(src.ckpts)?;
-        layout.recurrent = layout.bytes - start;
-        layout.step_io = layout.fixed(src.scratch)?;
-        // TODO(rusty-bends-overhaul): exactly the K/V gather planes follow
-        // this boundary. The pinned gather writes even the unused slots.
-        layout.gather_offset = layout.bytes;
-        layout.step_io += layout.fixed(moved)?;
+        let layout = steps.layout(moved)?;
 
         let mut plan = Self {
             rows,
@@ -1255,7 +1361,7 @@ impl RowsPlan {
             views,
             activations,
             sizes,
-            plain: BTreeMap::new(),
+            plain: steps.plain.clone(),
             layout,
             scratch_bytes,
             sequence_bytes,
@@ -1273,14 +1379,11 @@ impl RowsPlan {
         for (name, _, _, bytes) in g.persistent_tensor_specs() {
             plan.sizes.insert(name, bytes);
         }
-        for (name, _, _, bytes) in plain.persistent_tensor_specs() {
-            plan.plain.insert(name, bytes);
-        }
         for (i, node) in nodes.iter().enumerate() {
             if !super::is_product(node.guid) {
                 continue;
             }
-            let shape = geometry(&g, i, node)?;
+            let shape = geometry(g, i, node)?;
             *plan.shapes.entry(shape.clone()).or_default() += 1;
             if let Some(op) = Attention::from_graph_rows(node, &shape, rows)? {
                 plan.attention.insert(node.name.to_owned(), op);

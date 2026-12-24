@@ -19,6 +19,7 @@ pub use rows::{
     TWO_SLOT_RING,
     TWO_SLOT_WIDTHS, WIDTHS,
 };
+pub(super) use rows::{in_parallel, Widths};
 use g2cf_exec::arena::{Arena, Span, CACHE_LINE, SRAM_BYTES};
 use g2cf_mme_desc::{Bf16Matrix, Gemm, K, N};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};

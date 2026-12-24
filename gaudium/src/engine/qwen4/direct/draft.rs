@@ -19,7 +19,7 @@ use g2cf_exec::arena::CACHE_LINE;
 use g2cf_mme_desc::{MAX_BF16_K, MAX_M, N};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub use lower::{Bindings, Bound, Layout};
+pub use lower::{joined, Bindings, Bound, Layout, Seat};
 
 type Result<T> = std::result::Result<T, String>;
 

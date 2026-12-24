@@ -7,9 +7,6 @@
 //  in0 g bf16 {F, T}   in1 u bf16 {F, T}   out0 m bf16 {F, T}.   F a multiple of 256.   index space {F / 256, T}
 //  -DFP8: g carries a power of two that sc[gidx] cancels, and m is fp8: the product above times sc[cidx] (which also cancels the
 //  factor on u), rounded half to even and clipped. sc f32 {64}, the layer's factors, read behind u.   scalars: gidx, cidx
-//  -DCLIP: g, u and m are held inside the pairs at, at + 1 and at + 2 of the table bounds f32 {64} (clip_bounds.h), read behind u.
-//  scalar: at
-#include "clip_bounds.h"
 #define RBF(a, b) ({ float128 _p; _p.v1 = (a); _p.v2 = (b); v_convert_bf16_to_f32_all_b(v_convert_f32_to_bf16_all_b(_p)); })
 // e^d for d <= 0: the Cody-Waite + degree-6 polynomial of gaudium_attn_softmax_chunk (max 1 ulp on [-87, 0])
 #define EXPD(d_) ({ float64 _d = v_f32_max_b((d_), -87.0f); \
@@ -32,8 +29,6 @@
 
 #ifdef FP8
 void main(tensor g, tensor u, tensor sc, tensor m, int gidx, int cidx)
-#elif defined(CLIP)
-void main(tensor g, tensor u, tensor bounds, tensor m, int at)
 #else
 void main(tensor g, tensor u, tensor m)
 #endif
@@ -44,9 +39,6 @@ void main(tensor g, tensor u, tensor m)
     const int5 gc = {gidx, 0, 0, 0, 0}, fc = {cidx, 0, 0, 0, 0};
     const float64 gs = s_f32_ld_g(gen_addr(gc, sc)), cs = s_f32_ld_g(gen_addr(fc, sc));
 #endif
-    CLIP_BOUNDS(g, at)
-    CLIP_BOUNDS(u, at + 1)
-    CLIP_BOUNDS(m, at + 2)
     for (int b = idx[0]; b < idx[0] + isz[0]; ++b)
     for (int t = idx[1]; t < idx[1] + isz[1]; ++t) {
         int5 c = {b * 256, t, 0, 0, 0};
@@ -58,12 +50,9 @@ void main(tensor g, tensor u, tensor m)
         g0.v1 = g0.v1 * gs; g0.v2 = g0.v2 * gs; g1.v1 = g1.v1 * gs; g1.v2 = g1.v2 * gs;
         u0.v1 = u0.v1 * cs; u0.v2 = u0.v2 * cs; u1.v1 = u1.v1 * cs; u1.v2 = u1.v2 * cs;
 #endif
-        g0.v1 = CLIP_TO(g, g0.v1); g0.v2 = CLIP_TO(g, g0.v2); g1.v1 = CLIP_TO(g, g1.v1); g1.v2 = CLIP_TO(g, g1.v2);
-        u0.v1 = CLIP_TO(u, u0.v1); u0.v2 = CLIP_TO(u, u0.v2); u1.v1 = CLIP_TO(u, u1.v1); u1.v2 = CLIP_TO(u, u1.v2);
         float128 a0 = RBF(GELU(g0.v1), GELU(g0.v2)), a1 = RBF(GELU(g1.v1), GELU(g1.v2));
         float128 o0; o0.v1 = a0.v1 * u0.v1; o0.v2 = a0.v2 * u0.v2;
         float128 o1; o1.v1 = a1.v1 * u1.v1; o1.v2 = a1.v2 * u1.v2;
-        o0.v1 = CLIP_TO(m, o0.v1); o0.v2 = CLIP_TO(m, o0.v2); o1.v1 = CLIP_TO(m, o1.v1); o1.v2 = CLIP_TO(m, o1.v2);
         int5 oc = {b * 256, t, 0, 0, 0};
 #ifdef FP8
         bfloat256 q; q.v1 = v_convert_f32_to_bf16_all_b(o0); q.v2 = v_convert_f32_to_bf16_all_b(o1);

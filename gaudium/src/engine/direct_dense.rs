@@ -25,7 +25,6 @@ const PORT_LINES: u32 = 2176;
 /// 128. A width outside that runs zero-padded or on another walk.
 // TODO(rusty-bends-overhaul): fits(k, n) implies bf16_nk(m, k, n, ..) is accepted for every
 // m in 1..=256 and every m in {256, 512, 768, 1024} on dense aligned views.
-#[cfg(test)]
 pub(crate) const fn fits(k: u32, n: u32) -> bool {
     k >= 128 && k <= 32768 && k.is_multiple_of(128) && n >= 128 && n <= 262_144 && n.is_multiple_of(128)
 }
@@ -43,6 +42,11 @@ const PANEL_ROWS: u32 = 1024;
 /// Whether `m` rows take the panel walk.
 pub(crate) const fn panel(m: u32) -> bool {
     m >= 256 && m <= PANEL_ROWS && m.is_multiple_of(256)
+}
+
+/// Rows a panel of `m` walks at a time.
+const fn panel_height(m: u32) -> u32 {
+    if m.is_multiple_of(512) { 512 } else { 256 }
 }
 
 fn view(s: Span, pitch: u32) -> Bf16Matrix {
@@ -65,6 +69,13 @@ pub(crate) fn bf16_nk_by(columns: u32, m: u32, k: u32, n: u32, [a, b, c]: [Span;
     walk(if panel(m) { Gemm::bf16_panel_nk(m, k, n, a, b, c)? } else { Gemm::bf16_long_nk(m, k, n, a, b, c)? }, columns)
 }
 
+/// [`bf16_nk`] of whole panels with an f32 result, which a kernel adds to other values before anything
+/// is rounded.
+pub(crate) fn f32_nk(m: u32, k: u32, n: u32, [a, b, c]: [Span; 3]) -> Result<Fp32Gemm, LayoutError> {
+    let g = Fp32Gemm::bf16_panel_nk(m, k, n, view(a, k), view(b, k), Fp32Matrix::new(c.address(), c.bytes(), n))?;
+    g.with_panel_walk(panel_height(m), n.next_multiple_of(512).min(REPEAT_COLUMNS), false).ok_or(LayoutError::Columns)
+}
+
 /// [`bf16_nk`] with A and B in FP8-143.
 pub(crate) fn fp8_nk(m: u32, k: u32, n: u32, spans: [Span; 3]) -> Result<Gemm, LayoutError> {
     fp8_nk_by(REPEAT_COLUMNS, m, k, n, spans)
@@ -81,9 +92,8 @@ pub(crate) fn fp8_nk_by(columns: u32, m: u32, k: u32, n: u32, [a, b, c]: [Span; 
 fn walk(g: Gemm, columns: u32) -> Result<Gemm, LayoutError> {
     let [m, k, n] = g.dimensions();
     if panel(m) {
-        let height = if m.is_multiple_of(512) { 512 } else { 256 };
         // The last column block clips to N.
-        g.with_panel_walk(height, n.next_multiple_of(512).min(columns), false).ok_or(LayoutError::Columns)
+        g.with_panel_walk(panel_height(m), n.next_multiple_of(512).min(columns), false).ok_or(LayoutError::Columns)
     } else if repeats(m, k, n, g.input().bytes()) {
         g.with_repeated_nk(REPEAT_COLUMNS).ok_or(LayoutError::Columns)
     } else {

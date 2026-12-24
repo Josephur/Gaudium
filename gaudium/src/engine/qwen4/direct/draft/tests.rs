@@ -562,3 +562,58 @@ fn refuses_buffers_that_differ_from_the_plan() {
     wrong.m += 1;
     assert!(b.product(&wrong).is_err());
 }
+
+#[test]
+fn lanes_that_draft_together_read_the_weights_once() {
+    for (rows, of) in [(2, 2), (4, 2), (2, 4), (4, 4), (4, 8)] {
+        let p = plan(rows, DV, true);
+        let mut hbm = Arena::hbm(HBM, 16 << 30).unwrap();
+        let mut at = |bytes: u64| hbm.persistent(bytes, CACHE_LINE).unwrap();
+        let (weights, embed) = (at(p.storage.weights), at(p.shared["embed_table"]));
+        let (scratch, taps) = (at(of * p.scratch_bytes(Layout::Whole)), at(of * 5 * 4096 * rows));
+        let lanes: Vec<Bindings<'_>> = (0..of)
+            .map(|lane| {
+                let seat = Seat { lane, of };
+                let external = p.inputs.iter().chain(&p.shared).map(|(name, &bytes)| {
+                    let tap = (0..5).find(|&i| *name == tap_name(i));
+                    let span = match tap {
+                        Some(i) => taps.subspan(seat.place(i as u64 * bytes, bytes), bytes).unwrap(),
+                        None if name == "embed_table" => embed,
+                        None => at(bytes),
+                    };
+                    (name.clone(), span)
+                });
+                let external = external.collect();
+                p.bind_own(weights, at(p.storage.own()), scratch, seat, Layout::Whole, &external).unwrap()
+            })
+            .collect();
+        // No two tensors of the lanes share bytes.
+        let mut spans: Vec<(u64, u64)> = Vec::new();
+        for lane in &lanes {
+            let mut own: Vec<_> = p.scratch.keys().map(|n| lane.tensor(n).unwrap()).map(|s| (s.address(), s.bytes())).collect();
+            own.sort_unstable();
+            own.dedup();
+            spans.extend(own);
+        }
+        spans.sort_unstable();
+        assert!(spans.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0), "{rows} rows of {of} lanes");
+        for product in &p.products {
+            let all = joined(product, &lanes, taps).unwrap();
+            if matches!(product.form, Form::Scores | Form::Mix) {
+                assert_eq!(all, None, "the keys and values are a lane's own");
+                continue;
+            }
+            // The rows of every lane lie where that lane's own product has them, the weights are one copy.
+            let all = all.unwrap_or_else(|| panic!("{} is not shared", product.node)).spans();
+            for (l, lane) in (0..).zip(&lanes) {
+                let alone = lane.product(product).unwrap().spans();
+                assert_eq!(alone.len(), all.len());
+                for ([a, w, c], [aa, ww, cc]) in alone.iter().zip(&all) {
+                    assert_eq!((w, a.0, c.0), (ww, aa.0 + l * a.1, cc.0 + l * c.1));
+                    assert_eq!((aa.1, cc.1), (of * a.1, of * c.1));
+                }
+            }
+        }
+        assert!(p.bind_own(weights, at(p.storage.own()), scratch, Seat { lane: of, of }, Layout::Whole, &BTreeMap::new()).is_err());
+    }
+}

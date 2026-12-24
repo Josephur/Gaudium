@@ -3,7 +3,7 @@
 use crate::media::Colour;
 
 /// Reads the payload of one unit with the emulation prevention bytes taken out.
-pub(super) struct Bits {
+pub(in crate::media) struct Bits {
     data: Vec<u8>,
     pos: usize,
 }
@@ -119,7 +119,7 @@ impl Bits {
 }
 
 /// The units of an Annex B packet, start codes and trailing zeros taken off.
-pub(super) fn units(b: &[u8]) -> Vec<&[u8]> {
+pub(in crate::media) fn units(b: &[u8]) -> Vec<&[u8]> {
     let mut starts = Vec::new();
     let mut i = 0;
     while i + 3 <= b.len() {
@@ -147,7 +147,7 @@ pub(super) fn units(b: &[u8]) -> Vec<&[u8]> {
 
 /// The payload of a whole unit without emulation prevention bytes. Refuses what no encoder writes: a
 /// start code inside, or a prevention byte where none is needed.
-pub(super) fn payload(b: &[u8]) -> Result<Vec<u8>, String> {
+pub(in crate::media) fn payload(b: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(b.len());
     let (mut i, mut from) = (0, 0);
     while i + 3 <= b.len() {
@@ -155,7 +155,7 @@ pub(super) fn payload(b: &[u8]) -> Result<Vec<u8>, String> {
             i += 3;
         } else if b[i] == 0 && b[i + 1] == 0 {
             if b[i + 2] < 3 || b.get(i + 3).is_some_and(|&n| n > 3) {
-                return Err("damaged H.264: bytes that cannot be inside a slice".into());
+                return Err("damaged video: bytes that cannot be inside a slice".into());
             }
             out.extend_from_slice(&b[from..i + 2]);
             from = i + 3;

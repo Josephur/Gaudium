@@ -14,17 +14,34 @@
 //  (gaudium_ik_save) and take those rows from their source, so a pass reads only earlier passes' rows from the ring. The ring is an
 //  operand they read and write, the first output:
 //      after the attention:  in0 x bf16 {H, T}, in1 cw, in2 xin, in3 ctl, in4 cursor;  out0 ring, out1 out
-//      -DMLP (the rows are the experts' weighted sum, gaudium_ik_w4_comb):
-//                            in0 y f32 {H, K, T}, in1 w f32 {K, T}, in2 cw, in3 res, in4 cursor;  out0 ring, out1 out;  last scalar: K
+//      -DMLP:                in0 x bf16 {H, T}, in1 cw, in2 res, in3 cursor;            out0 ring, out1 out
 #include "ik_common.h"
+// The row `lag_` before row t_ of the pass, at position pos_: of the pass itself in the -DSAVE builds, else from the ring.
 #ifdef SAVE
-#include "ik_comb.h"
-#ifdef MLP
-#define PASS_ROW(b_, t_) ({ int5 _wc = {0, (t_), 0, 0, 0}; const float64 _wr = MOVDG_ALL(v_f32_ld_tnsr_b(_wc, w), 0, 0, 0, 0, 0.f); \
-    IK_COMB_ROW(_r, y, _wr, b_, t_, K) v_convert_f32_to_bf16_all_b(_r, SW_RHNE); })
-void main(tensor y, tensor w, tensor cw, tensor res, tensor cursor, tensor ring, tensor out, int coff, int isd_bits, int K)
+#define RAW(t_, pos_, lag_) (((lag_) <= (t_)) ? LDB2(x, c0, (t_) - (lag_)) : LDB2(ring, c0, ((pos_) - (lag_)) & M1))
+#define KEEP(t_) { const int5 _x = {c0, (t_), 0, 0, 0}, _s = {c0, (cur + (t_)) & M1, 0, 0, 0}; v_bf16_st_tnsr(_s, ring, v_bf16_ld_tnsr_b(_x, x)); }
 #else
-#define PASS_ROW(b_, t_) ({ int5 _c = {128 * (b_), (t_), 0, 0, 0}; v_bf16_ld_tnsr_b(_c, x); })
+#define RAW(t_, pos_, lag_) LDB2(ring, c0, ((pos_) - (lag_)) & M1)
+#define KEEP(t_)
+#endif
+#define LAG(t_, pos_, lag_, acc_) { const float128 _x = RAW(t_, pos_, lag_); acc_ = MAC2(_x, W[2 * (lag_)], W[2 * (lag_) + 1], acc_); }
+// The convolution of row t_: all KW lags in order. CONV4 is CONV for four lags at a position that has them all.
+#define CONV4(t_) ({ const int _pos = cur + (t_); const float128 _x0 = RAW(t_, _pos, 0); float128 _a = MUL2(_x0, W[0], W[1]); \
+    LAG(t_, _pos, 1, _a) LAG(t_, _pos, 2, _a) LAG(t_, _pos, 3, _a) ADD2(_a, _x0.v1, _x0.v2); })
+#define CONV(t_) ({ const int _pos = cur + (t_); const float128 _x0 = RAW(t_, _pos, 0); float128 _a = MUL2(_x0, W[0], W[1]); \
+    for (int _l = 1; _l < KW && _l <= _pos; ++_l) LAG(t_, _pos, _l, _a) \
+    ADD2(_a, _x0.v1, _x0.v2); })
+// the convolution's result is a bf16 value in the reference (its module returns the layer's dtype)
+#ifdef MLP
+#define ROW(CONV_, t_) { KEEP(t_) const float128 _y = RBF2(MUL2(CONV_(t_), isd, isd)), _r = LDF2(res, c0, t_, 0); const float128 _o = ADD2(_y, _r.v1, _r.v2); STB2(c0, t_, out, _o) }
+#else
+#define ROW(CONV_, t_) { KEEP(t_) float128 _y = RBF2(MUL2(CONV_(t_), isd, isd)); \
+    if (!boundary) { const float128 _i = LDB2(xin, c0, t_); _y = ADD2(_y, _i.v1, _i.v2); } STF2(c0, t_, 0, out, _y) }
+#endif
+#ifdef SAVE
+#ifdef MLP
+void main(tensor x, tensor cw, tensor res, tensor cursor, tensor ring, tensor out, int coff, int isd_bits)
+#else
 void main(tensor x, tensor cw, tensor xin, tensor ctl, tensor cursor, tensor ring, tensor out, int coff, int isd_bits)
 #endif
 #elif defined(MLP)
@@ -43,44 +60,18 @@ void main(tensor ring, tensor cw, tensor xin, tensor ctl, tensor cursor, tensor 
     zc[0] = 2;
     const int boundary = s_i32_ld_g(gen_addr(zc, ctl));
 #endif
-    for (int b = idx[0]; b < idx[0] + isz[0]; ++b)
-    for (int t = idx[1]; t < idx[1] + isz[1]; ++t) {
-        const int pos = cur + t;
-        float64 a1 = 0.f, a2 = 0.f, x1 = 0.f, x2 = 0.f;
-#ifdef SAVE
-        const bfloat128 row = PASS_ROW(b, t);
-        int5 sc = {128 * b, pos & M1, 0, 0, 0};
-        v_bf16_st_tnsr(sc, ring, row);
-#endif
-        for (int lag = 0; lag < KW; ++lag) {
-            const int pp = pos - lag;
-            if (pp < 0) break;
-            int5 rc = {128 * b, pp & M1, 0, 0, 0}, wc = {128 * b, lag, 0, 0, 0};
-#ifdef SAVE
-            bfloat128 xb = row;
-            if (lag > t) xb = v_bf16_ld_tnsr_b(rc, ring);
-            else if (lag > 0) xb = PASS_ROW(b, t - lag);
-            const float128 xv = v_convert_bf16_to_f32_all_b(xb);
-#else
-            const float128 xv = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(rc, ring));
-#endif
-            const float64 w1 = v_f32_ld_tnsr_b(wc, cw); wc[0] += 64;
-            const float64 w2 = v_f32_ld_tnsr_b(wc, cw);
-            a1 = a1 + xv.v1 * w1; a2 = a2 + xv.v2 * w2;
-            if (lag == 0) { x1 = xv.v1; x2 = xv.v2; }
+    const int t1 = idx[1] + isz[1];
+    float64 W[16];   // the block's taps, at most 8 lags
+    for (int b = idx[0]; b < idx[0] + isz[0]; ++b) {
+        const int c0 = 128 * b;
+        for (int l = 0; l < KW; ++l) { const float128 w = LDF2(cw, c0, l, 0); W[2 * l] = w.v1; W[2 * l + 1] = w.v2; }
+        // four rows at a time where every lag exists
+        for (int t = idx[1]; t < t1;) {
+            if (KW == 4 && t + 4 <= t1 && cur + t >= KW - 1) {
+#pragma unroll
+                for (int k = 0; k < 4; ++k) ROW(CONV4, t + k)
+                t += 4;
+            } else { ROW(CONV, t) ++t; }
         }
-        // the convolution's result is a bf16 value in the reference (its module returns the layer's dtype)
-        const float128 yr = RBF((a1 + x1) * isd, (a2 + x2) * isd);
-        float64 y1 = yr.v1, y2 = yr.v2;
-        int5 c = {128 * b, t, 0, 0, 0};
-#ifdef MLP
-        const float64 r1 = v_f32_ld_tnsr_b(c, res); c[0] += 64;
-        const float64 r2 = v_f32_ld_tnsr_b(c, res); c[0] -= 64;
-        float128 o; o.v1 = r1 + y1; o.v2 = r2 + y2;
-        v_bf16_st_tnsr(c, out, v_convert_f32_to_bf16_all_b(o));
-#else
-        if (!boundary) { const float128 xi = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, xin)); y1 = y1 + xi.v1; y2 = y2 + xi.v2; }
-        v_f32_st_tnsr(c, out, y1); c[0] += 64; v_f32_st_tnsr(c, out, y2);
-#endif
     }
 }

@@ -544,14 +544,15 @@ fn check_tower_fit(img: &PreparedImage, serve: &VisionServe) -> Result<(), Strin
 
 type MediaPool = std::sync::Mutex<crate::media::MediaRuntime>;
 
-/// The pool of a request that owns the card, and what tells that nobody waits for it any more.
-type CardDecoder<'a> = (&'a MediaPool, &'a dyn Fn() -> bool);
+/// Who decodes a request's videos: the pool, whether the request may have the card (or the processor
+/// alone), and what tells that nobody waits for it any more.
+type VideoDecoder<'a> = (Option<&'a MediaPool>, bool, &'a dyn Fn() -> bool);
 
 /// An early CPU request may share the pool while a different request
 /// owns the resident device. Only the owner can use hardware routing.
 #[derive(Clone, Copy)]
 pub(crate) enum DecodePass<'a> {
-    Cpu(&'a MediaPool),
+    Cpu(&'a MediaPool, &'a dyn Fn() -> bool),
     /// With what tells that nobody waits for the request any more.
     Routed(&'a MediaPool, &'a dyn Fn() -> bool),
 }
@@ -612,7 +613,7 @@ fn decode_one_image(
     });
     let rgb = if let Some(pass) = decoder {
         let frame = match pass {
-            DecodePass::Cpu(rt) => rt.lock().unwrap().decode_cpu_still(bytes, &limits),
+            DecodePass::Cpu(rt, _) => rt.lock().unwrap().decode_cpu_still(bytes, &limits),
             DecodePass::Routed(rt, _) => rt.lock().unwrap().decode_still_image(bytes, &limits),
         }
         .map_err(|e| match e {
@@ -657,7 +658,8 @@ pub(crate) fn needs_card_decode(
     };
     refs.iter().any(|item| match &item.source {
         Ok(MediaRef::Animation(url)) => {
-            inline_bytes(url, &serve.limits).is_ok_and(|bytes| crate::media::is_video_file(&bytes))
+            inline_bytes(url, &serve.limits)
+                .is_ok_and(|bytes| crate::media::is_video_file(&bytes) && runtime.lock().unwrap().card_needed(&bytes, direct))
         }
         Ok(MediaRef::Image(url)) if allow_jpeg => inline_bytes(url, &serve.limits)
             .ok()
@@ -685,7 +687,7 @@ fn prepare_one_video(
     serve: &VisionServe,
     rows_left: u64,
     with_pixels: bool,
-    media_rt: Option<CardDecoder<'_>>,
+    videos: VideoDecoder<'_>,
 ) -> Result<PreparedVideo, Refusal> {
     let vs = &serve.spec;
     let Some(vsp) = vs.video else {
@@ -808,7 +810,8 @@ fn prepare_one_video(
         }
         VideoSource::Mp4(bytes) => {
             let track = crate::media::demux_video(bytes).map_err(|e| e.to_string())?;
-            (track.width as usize, track.height as usize)
+            let (w, h) = track.shown_size();
+            (w as usize, h as usize)
         }
         VideoSource::Frames { .. } => {
             let p = decode::probe(&frame_bytes(kept[0])?)
@@ -864,11 +867,15 @@ fn prepare_one_video(
                 })?;
             }
             VideoSource::Mp4(bytes) => {
-                let (pool, gone) = media_rt.ok_or_else(|| {
-                    "video decoding requires an active Gaudi 2 VDEC media runtime (--vdec gaudi2/auto), or send frames / animated GIF / WebP".to_string()
-                })?;
                 let small = |img: RgbImage| Ok(resize_rgb(&img.data, img.width, img.height, rw, rh));
-                resized = crate::media::MediaRuntime::decode_mp4_video(pool, bytes, &kept, &small, gone)?;
+                use crate::media::MediaRuntime;
+                resized = match videos {
+                    (Some(pool), true, gone) => MediaRuntime::decode_mp4_video(pool, bytes, &kept, &small, gone)?,
+                    (pool, _, gone) => {
+                        let hevc = pool.is_some_and(|p| p.lock().unwrap().config.cpu_hevc);
+                        MediaRuntime::decode_on_processor(hevc, bytes, &kept, &small, gone)?
+                    }
+                };
             }
             VideoSource::Frames { .. } => {
                 for &k in &kept {
@@ -949,7 +956,7 @@ fn size_part<'a>(
     r: &'a MediaPart,
     serve: &VisionServe,
     mem: Option<&crate::hostmem::HostMemory>,
-    media_rt: Option<CardDecoder<'_>>,
+    videos: VideoDecoder<'_>,
 ) -> Result<Body<'a>, Refusal> {
     let alone = |tokens: u64| {
         EmbRows::new(serve.max_tokens)
@@ -966,9 +973,7 @@ fn size_part<'a>(
         MediaRef::Audio(_) => return Err("an audio clip reached the image path".into()),
         MediaRef::Animation(url) => {
             let bytes = read_inline(url, &serve.limits)?;
-            let hw_vdec_ready =
-                media_rt.is_some_and(|(pool, _)| pool.lock().unwrap().hw_backend_available());
-            if hw_vdec_ready && crate::media::is_video_file(&bytes) {
+            if crate::media::is_video_file(&bytes) {
                 VideoSource::Mp4(bytes)
             } else {
                 VideoSource::Animation(bytes)
@@ -980,7 +985,7 @@ fn size_part<'a>(
             times: times.as_deref(),
         },
     };
-    let sized = prepare_one_video(&src, serve, serve.max_tokens, false, media_rt)?;
+    let sized = prepare_one_video(&src, serve, serve.max_tokens, false, videos)?;
     alone(sized.tokens())?;
     Ok(Body::Video { src, sized })
 }
@@ -992,7 +997,7 @@ fn size_part<'a>(
 fn keep_newest(
     parts: &mut [Part],
     serve: &VisionServe,
-    media_rt: Option<CardDecoder<'_>>,
+    videos: VideoDecoder<'_>,
 ) -> Result<(), String> {
     let mut first = 0usize;
     'fit: loop {
@@ -1006,7 +1011,7 @@ fn keep_newest(
                     rows.take(sized.n_tokens() as u64).err().map_or(0, |(need, cap)| need - cap)
                 }
                 Body::Video { src, sized } => {
-                    match prepare_one_video(src, serve, rows.left(), false, media_rt) {
+                    match prepare_one_video(src, serve, rows.left(), false, videos) {
                         Ok(v) => {
                             *sized = v;
                             rows.take(sized.tokens()).err().map_or(0, |(need, cap)| need - cap)
@@ -1078,9 +1083,10 @@ impl RequestMedia {
         with_pixels: bool,
         decoder: Option<DecodePass<'_>>,
     ) -> Result<Self, String> {
-        let media_rt = match decoder {
-            Some(DecodePass::Routed(rt, gone)) => Some((rt, gone)),
-            _ => None,
+        let videos: VideoDecoder<'_> = match decoder {
+            Some(DecodePass::Routed(rt, gone)) => (Some(rt), true, gone),
+            Some(DecodePass::Cpu(rt, gone)) => (Some(rt), false, gone),
+            None => (None, false, NEVER_GONE),
         };
         let t0 = Instant::now();
         let mem = serve.host_vision.then(crate::hostmem::HostMemory::read);
@@ -1097,7 +1103,7 @@ impl RequestMedia {
                 let reason = serve.limits.check_count(refs.len()).err().unwrap_or_default();
                 Body::LeftOut(LeftOut::older(&name, r.kind, &reason))
             } else {
-                match size_part(r, serve, mem.as_ref(), media_rt) {
+                match size_part(r, serve, mem.as_ref(), videos) {
                     Ok(body) => body,
                     Err(e) => Body::LeftOut(r.unusable(&name, e)?),
                 }
@@ -1105,7 +1111,7 @@ impl RequestMedia {
             parts.push(Part { name, of: r, body });
         }
         // 2. the newest parts whose tokens fit the request's embedding rows together
-        keep_newest(&mut parts, serve, media_rt)?;
+        keep_newest(&mut parts, serve, videos)?;
         // 3. the pixels of the parts that are kept
         let mut rows = EmbRows::new(serve.max_tokens);
         let mut items = Vec::with_capacity(parts.len());
@@ -1131,7 +1137,7 @@ impl RequestMedia {
                 }
                 Body::Video { src, sized } => {
                     let v = if with_pixels {
-                        prepare_one_video(&src, serve, rows.left(), true, media_rt)
+                        prepare_one_video(&src, serve, rows.left(), true, videos)
                     } else {
                         Ok(sized)
                     };

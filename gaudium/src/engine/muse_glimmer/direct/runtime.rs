@@ -19,6 +19,7 @@ use crate::engine::direct_pages::{
     row_pipe::{self, RowMask, RowPageKernels, RowPageTexts, RowPipeline, RowUnit},
 };
 use crate::engine::direct_select::SelectTexts;
+use crate::engine::direct_steer::{self, SteerKernel, SteerPlan, SteerRuntime, SteerSpans, SteerText};
 use crate::engine::insight::direct::{stock, DirectPlan, Step, Taps, VerifiedArcs};
 use crate::engine::qwen4::direct::device::Lease;
 use crate::model_spec::ModelSpec;
@@ -923,7 +924,7 @@ fn append_decode_swa_nodes(
 }
 
 /// Append attention gate (from lane-permuted F32 `row_pipe` output), o_proj, post-attn norm,
-/// MLP, post-ff norm, and optional DFlash2 residual tap copy for one decode layer.
+/// MLP, post-ff norm, optional activation steering, and optional DFlash2 residual tap copy.
 #[allow(clippy::too_many_arguments)]
 fn append_decode_post_nodes(
     nodes: &mut Vec<Node>,
@@ -932,6 +933,7 @@ fn append_decode_post_nodes(
     v: &DecodeView,
     texts: &Texts,
     layout: &ModelLayout,
+    steer: Option<(&SteerKernel, usize, &SteerSpans)>,
     layer: usize,
     attn_out_f32: Span,
 ) -> Result<()> {
@@ -972,11 +974,26 @@ fn append_decode_post_nodes(
     }
     let a4 = texts.programs[v.s_post_norm_add].args(&[v.mlp_down, ls.post_ff_norm, mid, out])?;
     nodes.push(Node { op: Operation::Tpc(bound.launch(b, v.s_post_norm_add, &a4)?), after: vec![] });
+    let final_out = match steer {
+        Some((sk, sl, st)) if sl == layer => {
+            let steer_out = if v.block {
+                layout.block.steer.ok_or("missing block steer span")?.2
+            } else {
+                layout.scratch.steer.ok_or("missing t1 steer span")?.2
+            };
+            nodes.push(Node {
+                op: sk.launch(b, [out, st.r, st.doses, steer_out], HIDDEN, v.t, 1)?,
+                after: vec![],
+            });
+            steer_out
+        }
+        _ => out,
+    };
     if let (Some(taps_cat), Some(s_copy)) = (v.taps_cat, v.s_copy) {
         if let Some(tap_idx) = TAP_LAYERS.iter().position(|&l| l == layer) {
             let slice_bytes = u64::from(HIDDEN) * u64::from(v.t) * 2;
             let dst = taps_cat.subspan(tap_idx as u64 * slice_bytes, slice_bytes)?;
-            let a5 = texts.programs[s_copy].args(&[out, dst])?;
+            let a5 = texts.programs[s_copy].args(&[final_out, dst])?;
             nodes.push(Node { op: Operation::Tpc(bound.launch(b, s_copy, &a5)?), after: vec![] });
         }
     }
@@ -1148,6 +1165,7 @@ fn prepare_decode_quad_dag(
     }).map_err(|e| format!("{what} prep: {e}"))?)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_decode_plan(
     session: &mut DagSession,
     bound: &Bound<'_>,
@@ -1155,6 +1173,7 @@ fn prepare_decode_plan(
     slots: Slots,
     texts: &Texts,
     layout: &ModelLayout,
+    steer: Option<(&SteerKernel, usize, &SteerSpans)>,
     block: bool,
 ) -> Result<DecodePlan> {
     let v = DecodeView::new(block, slots, layout);
@@ -1197,7 +1216,7 @@ fn prepare_decode_plan(
                     )?,
                     after: vec![],
                 });
-                append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, prev_full, pg.decode_out_view(v.q_rows)?)?;
+                append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, steer, prev_full, pg.decode_out_view(v.q_rows)?)?;
                 prev_tail = Some(nodes.len() - 1);
             }
             for (idx, l) in (base_l..full_l).enumerate() {
@@ -1210,7 +1229,7 @@ fn prepare_decode_plan(
                 marks.push((nodes.len(), format!("layer {l} swa attn")));
                 append_decode_swa_nodes(&mut nodes, b, rk, &v, layout, l, idx)?;
                 marks.push((nodes.len(), format!("layer {l} swa post")));
-                append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, l, pg.decode_swa_out_view(idx, v.q_rows)?)?;
+                append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, steer, l, pg.decode_swa_out_view(idx, v.q_rows)?)?;
                 prev_tail = Some(nodes.len() - 1);
             }
             let start = nodes.len();
@@ -1238,7 +1257,7 @@ fn prepare_decode_plan(
             )?,
             after: vec![],
         });
-        append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, last_l, pg.decode_out_view(v.q_rows)?)?;
+        append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, steer, last_l, pg.decode_out_view(v.q_rows)?)?;
         let what = format!("decode_tail(t={})", v.t);
         Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what)?, skip))
     })?;
@@ -1257,7 +1276,7 @@ fn prepare_decode_plan(
             )?,
             after: vec![],
         });
-        append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, last_l, pg.decode_out_view(v.q_rows)?)?;
+        append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, steer, last_l, pg.decode_out_view(v.q_rows)?)?;
         let r_start = nodes.len();
         let prev_tail = r_start - 1;
         let ro = if block {
@@ -1357,7 +1376,7 @@ fn prepare_calib_dags(
                     )?,
                     after: vec![],
                 });
-                append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, l, pg.decode_out_view(v.q_rows)?)?;
+                append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, None, l, pg.decode_out_view(v.q_rows)?)?;
                 Ok(direct_trace::edges(b, nodes, &reuse, &[], &format!("calib_post[{l}]"))?)
             })?;
             layers.push(CalibLayer::Full { group: l / 4, pre, post });
@@ -1366,7 +1385,7 @@ fn prepare_calib_dags(
                 let mut nodes = Vec::with_capacity(48);
                 append_decode_pre_nodes(&mut nodes, b, bound, &v, texts, layout, l)?;
                 append_decode_swa_nodes(&mut nodes, b, rk, &v, layout, l, 0)?;
-                append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, l, pg.decode_swa_out_view(0, v.q_rows)?)?;
+                append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, None, l, pg.decode_swa_out_view(0, v.q_rows)?)?;
                 Ok(direct_trace::edges(b, nodes, &reuse, &[], &format!("calib_swa[{l}]"))?)
             })?;
             layers.push(CalibLayer::Swa(dag));
@@ -1914,6 +1933,7 @@ fn append_pf_post_nodes_tv(
     slots: Slots,
     texts: &Texts,
     layout: &ModelLayout,
+    steer: Option<(&SteerKernel, usize, &SteerSpans)>,
     tv: &PfTileView,
     layer: usize,
     ao_in: Span,
@@ -1977,10 +1997,23 @@ fn append_pf_post_nodes_tv(
     );
     let a4 = texts.programs[slots.pf_post_norm_add].args(&[pf.mlp_down, ls.post_ff_norm, mid, out])?;
     push_est(nodes, est, Operation::Tpc(bound.launch(b, slots.pf_post_norm_add, &a4)?), 600);
+    let final_out = match steer {
+        Some((sk, sl, st)) if sl == layer => {
+            let steer_out = pf.steer.ok_or("missing prefill steer span")?.1;
+            push_est(
+                nodes,
+                est,
+                sk.launch(b, [out, st.r, st.doses, steer_out], HIDDEN, PREFILL_ROWS, 1)?,
+                150,
+            );
+            steer_out
+        }
+        _ => out,
+    };
     if let Some(tap_idx) = TAP_LAYERS.iter().position(|&l| l == layer) {
         let slice_bytes = u64::from(HIDDEN) * u64::from(PREFILL_ROWS) * 2;
         let dst = pf.taps_cat.subspan(tap_idx as u64 * slice_bytes, slice_bytes)?;
-        let a5 = texts.programs[slots.pf_copy].args(&[out, dst])?;
+        let a5 = texts.programs[slots.pf_copy].args(&[final_out, dst])?;
         push_est(nodes, est, Operation::Tpc(bound.launch(b, slots.pf_copy, &a5)?), 200);
     }
     Ok(())
@@ -1994,6 +2027,7 @@ fn append_pf_post_nodes(
     slots: Slots,
     texts: &Texts,
     layout: &ModelLayout,
+    steer: Option<(&SteerKernel, usize, &SteerSpans)>,
     layer: usize,
     ao_in: Span,
 ) -> Result<()> {
@@ -2009,7 +2043,7 @@ fn append_pf_post_nodes(
         full_q_grouped: layout.prefill.q_grouped,
     };
     let mut est = Vec::new();
-    append_pf_post_nodes_tv(nodes, &mut est, b, bound, slots, texts, layout, &tv, layer, ao_in)
+    append_pf_post_nodes_tv(nodes, &mut est, b, bound, slots, texts, layout, steer, &tv, layer, ao_in)
 }
 
 /// One 512-row prefill page program (`pages` pages, `1..=4`, of 16 units each) using 32 MiB SRAM
@@ -2121,13 +2155,15 @@ fn prepare_pf_edma_stage_dags(session: &mut DagSession, layout: &ModelLayout) ->
     Ok(all)
 }
 
-pub(super) fn prepare_prefill_dags(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_prefill_dags_with(
     session: &mut DagSession,
     bound: &Bound<'_>,
     rk: &RowPageKernels<'_>,
     slots: Slots,
     texts: &Texts,
     layout: &ModelLayout,
+    steer: Option<(&SteerKernel, usize, &SteerSpans)>,
 ) -> Result<PrefillDags> {
     let embed_dag = session.prepare(|b| build_pf_embed_nodes(b, bound, rk, slots, texts, layout))?;
     let skip = direct_trace::skip()?;
@@ -2158,7 +2194,7 @@ pub(super) fn prepare_prefill_dags(
                 append_pf_swa_nodes(&mut nodes, b, bound, rk, slots, texts, layout, l, idx)?;
                 let ao_in = layout.fp8.map_or(pf.ao_flat_swa[idx], |f| f.pf_ao_swa[idx]);
                 marks.push((nodes.len(), format!("layer {l} output and MLP")));
-                append_pf_post_nodes(&mut nodes, b, bound, slots, texts, layout, l, ao_in)?;
+                append_pf_post_nodes(&mut nodes, b, bound, slots, texts, layout, steer, l, ao_in)?;
                 prev_tail = Some(nodes.len() - 1);
             }
             let start = nodes.len();
@@ -2182,7 +2218,7 @@ pub(super) fn prepare_prefill_dags(
                 None => pf.ao_sub(s),
             })?;
             marks.push((nodes.len(), "the output and MLP".to_string()));
-            append_pf_post_nodes(&mut nodes, b, bound, slots, texts, layout, full_l, pf_ao_in)?;
+            append_pf_post_nodes(&mut nodes, b, bound, slots, texts, layout, steer, full_l, pf_ao_in)?;
             Ok(direct_trace::thin(direct_trace::edges(b, nodes, &pf_reuse, &marks, &format!("pf_post[{g}]"))?, skip))
         }).map_err(|e| format!("pf_post[{g}] prep: {e}"))?);
 
@@ -2267,6 +2303,7 @@ fn build_pf_post_next_pre_stream(
     slots: Slots,
     texts: &Texts,
     layout: &ModelLayout,
+    steer: Option<(&SteerKernel, usize, &SteerSpans)>,
     tv: &PfTileView,
     post_l: usize,
     is_full_post: bool,
@@ -2285,7 +2322,7 @@ fn build_pf_post_next_pre_stream(
         );
         append_pf_gate_nodes_tv(&mut nodes, &mut est, b, bound, slots, texts, layout, tv, post_l, pg.pf_out, |s| tv.ao_sub(s))?;
     }
-    append_pf_post_nodes_tv(&mut nodes, &mut est, b, bound, slots, texts, layout, tv, post_l, tv.ao_in())?;
+    append_pf_post_nodes_tv(&mut nodes, &mut est, b, bound, slots, texts, layout, steer, tv, post_l, tv.ao_in())?;
     if let Some(next_l) = next_pre_l {
         let post_tail = nodes.len() - 1;
         let pre_start = nodes.len();
@@ -2330,6 +2367,7 @@ fn prepare_prefill_pair_dags(
     slots: Slots,
     texts: &Texts,
     layout: &ModelLayout,
+    steer: Option<(&SteerKernel, usize, &SteerSpans)>,
     sram_span: Span,
     pf_a_hbm: PrefillScratch,
     fp8_a_hbm: Option<Fp8Acts>,
@@ -2462,7 +2500,7 @@ fn prepare_prefill_pair_dags(
         let dag = session.prepare(|b| {
             seen = match (what, layer) {
                 ("window", l) => build_pf_swa_attn_stream(b, bound, rk, slots, texts, layout, &tv_a_swa, l)?,
-                (_, l) => build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, &tv_b_d0, l, l == 3, Some(l + 1), None)?,
+                (_, l) => build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_b_d0, l, l == 3, Some(l + 1), None)?,
             };
             Ok(seen.0[..1].to_vec())
         })?;
@@ -2503,7 +2541,7 @@ fn prepare_prefill_pair_dags(
                 let sb = if g == 0 {
                     build_pf_pre_only_stream(b, bound, slots, texts, layout, &tv_b_d0, 0)?
                 } else {
-                    build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, &tv_b_d0, l0 - 1, true, Some(l0), None)?
+                    build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_b_d0, l0 - 1, true, Some(l0), None)?
                 };
                 let merged = crate::engine::direct_list::merge_pair(b, [sa, sb], &r_aswa_bd0, score_fn)?;
                 Ok(direct_trace::thin(merged, skip))
@@ -2512,7 +2550,7 @@ fn prepare_prefill_pair_dags(
 
         let s1 = session
             .prepare_tiled_windows_reusing(&r_ad0_bswa, |b| {
-                let sa = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, &tv_a_d0, l0, false, Some(l1), None)?;
+                let sa = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_a_d0, l0, false, Some(l1), None)?;
                 let sb = build_pf_swa_attn_stream(b, bound, rk, slots, texts, layout, &tv_b_swa, l0)?;
                 let merged = crate::engine::direct_list::merge_pair(b, [sa, sb], &r_ad0_bswa, score_fn)?;
                 Ok(direct_trace::thin(merged, skip))
@@ -2522,7 +2560,7 @@ fn prepare_prefill_pair_dags(
         let s2 = session
             .prepare_tiled_windows_reusing(&r_aswa_bd0, |b| {
                 let sa = build_pf_swa_attn_stream(b, bound, rk, slots, texts, layout, &tv_a_swa, l1)?;
-                let sb = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, &tv_b_d0, l0, false, Some(l1), None)?;
+                let sb = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_b_d0, l0, false, Some(l1), None)?;
                 let merged = crate::engine::direct_list::merge_pair(b, [sa, sb], &r_aswa_bd0, score_fn)?;
                 Ok(direct_trace::thin(merged, skip))
             })
@@ -2530,7 +2568,7 @@ fn prepare_prefill_pair_dags(
 
         let s3 = session
             .prepare_tiled_windows_reusing(&r_ad0_bswa, |b| {
-                let sa = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, &tv_a_d0, l1, false, Some(l2), None)?;
+                let sa = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_a_d0, l1, false, Some(l2), None)?;
                 let sb = build_pf_swa_attn_stream(b, bound, rk, slots, texts, layout, &tv_b_swa, l1)?;
                 let merged = crate::engine::direct_list::merge_pair(b, [sa, sb], &r_ad0_bswa, score_fn)?;
                 Ok(direct_trace::thin(merged, skip))
@@ -2540,7 +2578,7 @@ fn prepare_prefill_pair_dags(
         let s4 = session
             .prepare_tiled_windows_reusing(&r_aswa_bd0, |b| {
                 let sa = build_pf_swa_attn_stream(b, bound, rk, slots, texts, layout, &tv_a_swa, l2)?;
-                let sb = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, &tv_b_d0, l1, false, Some(l2), None)?;
+                let sb = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_b_d0, l1, false, Some(l2), None)?;
                 let merged = crate::engine::direct_list::merge_pair(b, [sa, sb], &r_aswa_bd0, score_fn)?;
                 Ok(direct_trace::thin(merged, skip))
             })
@@ -2548,7 +2586,7 @@ fn prepare_prefill_pair_dags(
 
         let s5 = session
             .prepare_tiled_windows_reusing(&r_ad0_bswa, |b| {
-                let sa = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, &tv_a_d0, l2, false, Some(l3), Some(l3))?;
+                let sa = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_a_d0, l2, false, Some(l3), Some(l3))?;
                 let sb = build_pf_swa_attn_stream(b, bound, rk, slots, texts, layout, &tv_b_swa, l2)?;
                 let merged = crate::engine::direct_list::merge_pair(b, [sa, sb], &r_ad0_bswa, score_fn)?;
                 Ok(direct_trace::thin(merged, skip))
@@ -2558,8 +2596,8 @@ fn prepare_prefill_pair_dags(
         let next_g_l0 = (g + 1 < n_groups).then_some(l3 + 1);
         let s6 = session
             .prepare_tiled_windows_reusing(&r_ad0_bd1, |b| {
-                let sa = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, &tv_a_d0, l3, true, next_g_l0, None)?;
-                let sb = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, &tv_b_d1, l2, false, Some(l3), Some(l3))?;
+                let sa = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_a_d0, l3, true, next_g_l0, None)?;
+                let sb = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_b_d1, l2, false, Some(l3), Some(l3))?;
                 let merged = crate::engine::direct_list::merge_pair(b, [sa, sb], &r_ad0_bd1, score_fn)?;
                 Ok(direct_trace::thin(merged, skip))
             })
@@ -2569,7 +2607,7 @@ fn prepare_prefill_pair_dags(
     }
 
     let tail_b = session.prepare_tiled_windows_reusing(&r_b_d0, |b| {
-        let (nodes, _) = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, &tv_b_d0, N_LAYERS - 1, true, None, None)?;
+        let (nodes, _) = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_b_d0, N_LAYERS - 1, true, None, None)?;
         Ok(direct_trace::thin(nodes, skip))
     })?;
 
@@ -2725,6 +2763,29 @@ fn pf_pair_programs<'a>(
     v
 }
 
+/// Puts `embeds` in the place of rows of the tile at `at`, which has `most`: `(row, values)`, in order.
+/// Rows that follow each other go up in one piece.
+// TODO(rusty-bends-overhaul): every row lands at its own place in the tile, and none outside it.
+fn upload_rows(session: &mut DagSession, hbm: ResidentBuffer, at: u64, most: u32, embeds: &[(u32, &[u16])]) -> Result<()> {
+    for (first, bytes) in row_pieces(most, embeds)? {
+        session.upload_range(hbm, at + u64::from(first) * u64::from(HIDDEN) * 2, &bytes)?;
+    }
+    Ok(())
+}
+
+/// The pieces of [`upload_rows`]: the first row of each and its bytes.
+fn row_pieces(most: u32, embeds: &[(u32, &[u16])]) -> Result<Vec<(u32, Vec<u8>)>> {
+    if embeds.iter().any(|&(row, values)| row >= most || values.len() != HIDDEN as usize) {
+        return Err("vision embedding rows do not match the tile".into());
+    }
+    let piece = |run: &[(u32, &[u16])]| {
+        let mut bytes = Vec::with_capacity(run.len() * HIDDEN as usize * 2);
+        run.iter().for_each(|(_, values)| bytes.extend_from_slice(crate::logit_row::as_bytes(values)));
+        (run[0].0, bytes)
+    };
+    Ok(embeds.chunk_by(|a, b| a.0 + 1 == b.0).map(piece).collect())
+}
+
 /// One 512-row prompt tile at `base` on `layout`'s caches: the single-lane prefill programs,
 /// which a batched layout also runs for its lanes (one lane's caches at a time).
 pub(super) fn run_prefill_tile(
@@ -2746,14 +2807,7 @@ pub(super) fn run_prefill_tile(
     session.upload_range(hbm, layout.offset(pf.cursors[0]), &(base as i32).to_le_bytes())?;
     if !embeds.is_empty() {
         session.run_sequence(&[&dags.embed_dag])?;
-        for &(row, row_data) in embeds {
-            if row as usize >= PREFILL_ROWS as usize || row_data.len() != HIDDEN as usize {
-                return Err("vision embedding row does not match prefill-256 layout".into());
-            }
-            let bytes: Vec<u8> = row_data.iter().flat_map(|v| v.to_le_bytes()).collect();
-            let off = layout.offset(pf.res_a) + u64::from(row) * u64::from(HIDDEN) * 2;
-            session.upload_range(hbm, off, &bytes)?;
-        }
+        upload_rows(session, hbm, layout.offset(pf.res_a), PREFILL_ROWS, embeds)?;
     }
     let skip = usize::from(!embeds.is_empty());
     let programs: Vec<&PreparedDag> = pf_programs(dags, base)
@@ -2787,6 +2841,8 @@ pub(super) struct ResidentModel {
     pub(super) draft_dags: Option<DraftDags>,
     /// The shared readers of this owner's steps, when the load asked for any.
     taps: Option<Taps>,
+    /// Optional activation steering runtime (`--steer`).
+    steer: Option<SteerRuntime>,
 }
 
 /// How a load opens its session for the shared taps.
@@ -2848,6 +2904,7 @@ impl ResidentModel {
             true,
             super::spec::DraftLogitScale::default(),
             None,
+            None,
             Tapping::none(),
             0,
             live,
@@ -2872,6 +2929,7 @@ impl ResidentModel {
         for_calibrate: bool,
         draft_scale: super::spec::DraftLogitScale,
         fp8_files: Option<&Fp8Files>,
+        steer: Option<&SteerPlan>,
         tapping: Tapping<'_>,
         beside: u64,
         live: &crate::live_report::LiveReporter,
@@ -2888,6 +2946,7 @@ impl ResidentModel {
             false,
             draft_scale,
             fp8_files,
+            steer,
             tapping,
             beside,
             live,
@@ -2907,6 +2966,7 @@ impl ResidentModel {
         retain_for_verify: bool,
         draft_scale: super::spec::DraftLogitScale,
         fp8_files: Option<&Fp8Files>,
+        steer: Option<&SteerPlan>,
         tapping: Tapping<'_>,
         beside: u64,
         live: &crate::live_report::LiveReporter,
@@ -2933,6 +2993,10 @@ impl ResidentModel {
         if fp8 || drafter.fp8() {
             slots.fp8 = Some(super::catalog::Fp8Slots::load_all(&mut texts, kernels_dir)?);
         }
+        let steer_text = match steer {
+            Some(_) => Some(SteerText::load(kernels_dir)?),
+            None => None,
+        };
 
         // TODO(rusty-bends-overhaul): the arena is the tapped layout plus the
         // readers' workspace, and the layout is allocated first, in one piece.
@@ -2941,7 +3005,8 @@ impl ResidentModel {
             .as_ref()
             .map(super::taps::retain)
             .or_else(|| retain_for_verify.then_some(super::layout::Retain { query: None }));
-        let req_hbm = ModelLayout::required_hbm_bytes_for_ctx(drafter, fp8, retain, max_ctx);
+        let steer_layer = steer.map(|s| s.layer);
+        let req_hbm = ModelLayout::required_hbm_bytes_for_ctx_steer(drafter, fp8, retain, max_ctx, steer_layer);
         let tap_bytes = super::taps::workspace_bytes(tapping.plan.as_ref())?;
         let config = crate::engine::direct_owner::stock_config(req_hbm + tap_bytes + beside)?;
         let arcs = VerifiedArcs::default();
@@ -2967,7 +3032,7 @@ impl ResidentModel {
 
         let hbm = session.alloc_hbm_aligned(req_hbm, 4096)?;
         let mut layout =
-            ModelLayout::build_for_ctx(hbm.address(), hbm.bytes(), drafter, fp8, retain, max_ctx)?;
+            ModelLayout::build_for_ctx_steer(hbm.address(), hbm.bytes(), drafter, fp8, retain, max_ctx, steer_layer)?;
         // Save Tile A's HBM dense A-operands before repointing single-tile prefill into SRAM, so
         // two-tile paired prefill can give both tiles 20 MiB + 20 MiB = 40 MiB of SWA SRAM.
         let pf_a_hbm = layout.prefill;
@@ -2986,11 +3051,23 @@ impl ResidentModel {
             Some(st) => Some(st.stage(&mut session)?),
             None => None,
         };
+        let steer_kernel = match steer_text.as_ref() {
+            Some(st) => Some(st.stage(&mut session)?),
+            None => None,
+        };
+        let steer_rt = match (steer, layout.steer) {
+            (Some(plan), Some(st)) => Some(SteerRuntime::new(&mut session, hbm, plan.clone(), st.spans)?),
+            _ => None,
+        };
+        let steer_bind = steer_kernel
+            .as_ref()
+            .zip(layout.steer.as_ref())
+            .map(|(k, st)| (k, st.layer, &st.spans));
 
         live.set_phase("loading", "preparing Direct-SCAL programs");
         let readout_dag = session
             .prepare_tiled_mixed_pipeline(|b| build_readout_nodes(b, &bound, slots, &texts, &layout))?;
-        let t1_plan = prepare_decode_plan(&mut session, &bound, &row_kernels, slots, &texts, &layout, false)?;
+        let t1_plan = prepare_decode_plan(&mut session, &bound, &row_kernels, slots, &texts, &layout, steer_bind, false)?;
         let fp_t1 = session.command_footprint();
         eprintln!(
             "[mg-direct] T=1 fused DAGs ready (kv_chunks={}, cmd_pages={}, free_pages={}, kernels={}, packed_windows={})",
@@ -3001,7 +3078,7 @@ impl ResidentModel {
             texts.packed_window_count()
         );
         let block_plan = if with_block {
-            Some(prepare_decode_plan(&mut session, &bound, &row_kernels, slots, &texts, &layout, true)?)
+            Some(prepare_decode_plan(&mut session, &bound, &row_kernels, slots, &texts, &layout, steer_bind, true)?)
         } else {
             None
         };
@@ -3017,7 +3094,7 @@ impl ResidentModel {
             fp_blk.command_pages,
             session.free_command_pages()
         );
-        let prefill_dags = prepare_prefill_dags(&mut session, &bound, &row_kernels, slots, &texts, &layout)?;
+        let prefill_dags = prepare_prefill_dags_with(&mut session, &bound, &row_kernels, slots, &texts, &layout, steer_bind)?;
         let fp_pf = session.command_footprint();
         eprintln!(
             "[mg-direct] prefill-512 DAGs ready (cmd_pages={}, free_pages={})",
@@ -3032,6 +3109,7 @@ impl ResidentModel {
                 slots,
                 &texts,
                 &layout,
+                steer_bind,
                 sram.span(),
                 pf_a_hbm,
                 fp8_a_hbm,
@@ -3114,6 +3192,7 @@ impl ResidentModel {
             prefill_pair_dags,
             draft_dags,
             taps,
+            steer: steer_rt,
         };
         if let Some(v) = std::env::var_os("GAUDIUM_MG_PF_PROF") {
             let bases = crate::engine::direct_trace::bases(&v.to_string_lossy());
@@ -3167,6 +3246,72 @@ impl ResidentModel {
             Some(taps) => Ok(taps.end()?),
             None => Ok(()),
         }
+    }
+
+    pub(super) fn steer_begin(&mut self, dose: f32, has_media: bool) -> Result<()> {
+        if let Some(st) = &mut self.steer {
+            st.begin_request(&mut self.session, 0, dose, has_media)?;
+        }
+        Ok(())
+    }
+
+    /// Update the live manual dose before the next drained launch. Returns `true` if the dose
+    /// changed mid-reply (so prefix-cache state written during this request must not be reused).
+    pub(super) fn steer_update(&mut self, dose: f32) -> Result<bool> {
+        match &mut self.steer {
+            Some(st) => Ok(st.update_dose(&mut self.session, 0, dose)?),
+            None => Ok(false),
+        }
+    }
+
+    pub(super) fn steer_is_dirty(&self) -> bool {
+        self.steer.as_ref().is_some_and(|s| s.is_dirty(0))
+    }
+
+    /// When `GAUDIUM_STEER_VERIFY=1`, read back the unsteered input and steered output at the
+    /// steering layer after a drained step and check every BF16 element against host arithmetic.
+    pub(super) fn verify_steer_step(&mut self, rows: usize, block: bool) -> Result<()> {
+        if !direct_steer::verify_enabled() {
+            return Ok(());
+        }
+        let (Some(rt), Some(st)) = (&self.steer, self.layout.steer) else {
+            return Ok(());
+        };
+        let (raw_span, out_span) = if block { (st.block_raw, st.block_out) } else { (st.t1_raw, st.t1_out) };
+        let dose = rt.current_dose(0);
+        let dir = rt.plan.steering.patch.layers[rt.plan.steering.patch.trigger].dir.direction.clone();
+        let bytes = rows as u64 * u64::from(HIDDEN) * 2;
+        let raw = self.session.download_range(self.hbm, self.layout.offset(raw_span), bytes)?;
+        let out = self.session.download_range(self.hbm, self.layout.offset(out_span), bytes)?;
+        let row_bytes = HIDDEN as usize * 2;
+        let mut mismatches = 0usize;
+        for r in 0..rows {
+            let x_u16: Vec<u16> = raw[r * row_bytes..(r + 1) * row_bytes]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            let got_u16: Vec<u16> = out[r * row_bytes..(r + 1) * row_bytes]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            let expected = direct_steer::reference_bf16_row(&x_u16, &dir, dose);
+            for (i, (&a, &b)) in expected.iter().zip(got_u16.iter()).enumerate() {
+                if a != b {
+                    if mismatches < 4 {
+                        eprintln!(
+                            "[mg-direct] STEER VERIFY MISMATCH layer={} row={r} col={i} dose={dose}: host=0x{a:04x} card=0x{b:04x}",
+                            st.layer,
+                        );
+                    }
+                    mismatches += 1;
+                }
+            }
+        }
+        if mismatches > 0 {
+            return Err(format!("Muse Glimmer steering arithmetic mismatch: {mismatches} BF16 elements (dose={dose})").into());
+        }
+        eprintln!("[mg-direct] STEER VERIFY OK layer={} rows={rows} dose={dose:.4} (0 mismatches)", st.layer);
+        Ok(())
     }
 
     /// Run a decode program. The previous step's readouts are published
@@ -3227,14 +3372,7 @@ impl ResidentModel {
             .ok_or("block DAGs not prepared (spec mode off)")?;
         if !embeds.is_empty() {
             self.session.run_sequence(&[&plan.embed])?;
-            for &(row, row_data) in embeds {
-                if row as usize >= ROWS as usize || row_data.len() != HIDDEN as usize {
-                    return Err("vision embedding row does not match the block layout".into());
-                }
-                let bytes: Vec<u8> = row_data.iter().flat_map(|v| v.to_le_bytes()).collect();
-                let off = self.layout.offset(sc.res_a) + u64::from(row) * u64::from(HIDDEN) * 2;
-                self.session.upload_range(self.hbm, off, &bytes)?;
-            }
+            upload_rows(&mut self.session, self.hbm, self.layout.offset(sc.res_a), ROWS, embeds)?;
         }
         let mut seq = Vec::with_capacity(64);
         plan.append(end, embeds.is_empty(), readout, &self.prefill_dags.pf_edma_stage, &mut seq);
@@ -3267,14 +3405,7 @@ impl ResidentModel {
             .upload_range(self.hbm, self.layout.offset(sc.cursor), &(base as i32).to_le_bytes())?;
         let plan = self.block_plan.as_ref().ok_or("block DAGs not prepared")?;
         self.session.run_sequence(&[&plan.embed])?;
-        for &(row, row_data) in embeds {
-            if row as usize >= ROWS as usize || row_data.len() != HIDDEN as usize {
-                return Err("vision embedding row does not match the block layout".into());
-            }
-            let bytes: Vec<u8> = row_data.iter().flat_map(|v| v.to_le_bytes()).collect();
-            let off = self.layout.offset(sc.res_a) + u64::from(row) * u64::from(HIDDEN) * 2;
-            self.session.upload_range(self.hbm, off, &bytes)?;
-        }
+        upload_rows(&mut self.session, self.hbm, self.layout.offset(sc.res_a), ROWS, embeds)?;
         let calib = self.calib_dags.as_ref().ok_or("calibration DAGs not prepared")?;
         let valid = valid.min(ROWS as usize);
         // The layer's GEMM inputs, in `LAYER_SITES` order.
@@ -3780,6 +3911,19 @@ mod exact_tests {
                 assert_eq!(v_lane_row(g * 128 + 64 + i), g * 128 + 2 * i + 1);
             }
         }
+    }
+
+    /// The rows of images in a tile go up in one piece for each run of them.
+    #[test]
+    fn rows_that_follow_each_other_are_one_piece() {
+        let values: Vec<Vec<u16>> = (0..6).map(|i| vec![i as u16 + 1; HIDDEN as usize]).collect();
+        let at = |rows: &[u32]| rows.iter().zip(&values).map(|(&row, v)| (row, &v[..])).collect::<Vec<_>>();
+        let bytes = |n: std::ops::Range<usize>| values[n].iter().flatten().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        let got = row_pieces(512, &at(&[3, 4, 5, 9, 510, 511])).unwrap();
+        assert_eq!(got, [(3, bytes(0..3)), (9, bytes(3..4)), (510, bytes(4..6))]);
+        assert!(row_pieces(512, &[]).unwrap().is_empty());
+        assert!(row_pieces(16, &at(&[15])).is_ok() && row_pieces(16, &at(&[15, 16])).is_err());
+        assert!(row_pieces(512, &[(0, &values[0][1..])]).is_err(), "a row of another width");
     }
 
     #[test]

@@ -133,24 +133,38 @@ impl Ask {
     }
 }
 
-/// Completed observatory records of this worker, each after `tag`.
+const RECORD: u8 = 0;
+const PROFILE: u8 = 1;
+
+/// What this worker observed since the last call, each after `tag`: the newest profile block of its
+/// card, and its completed observatory records.
 pub(crate) fn write_observations(out: &mut impl Write, tag: u8) -> io::Result<()> {
+    if let Some(block) = crate::live_report::forward_profile() {
+        out.write_all(&[tag, PROFILE])?;
+        text(out, block.as_bytes())?;
+    }
     if options::get().observatory {
         for record in crate::observatory::forward() {
-            out.write_all(&[tag])?;
+            out.write_all(&[tag, RECORD])?;
             text(out, record.as_bytes())?;
         }
     }
     Ok(())
 }
 
-/// One forwarded record, published in the parent's stream.
-pub(crate) fn read_observation(input: &mut impl Read) -> io::Result<()> {
-    if !options::get().observatory {
-        return Err(bad("unrequested Direct observation"));
-    }
+/// One forwarded observation: a record is published in the parent's stream, a profile block
+/// (empty: the request it was about is over) is returned.
+// TODO(rusty-bends-overhaul): a block is empty or one JSON object, so the server's records that
+// carry it stay valid.
+pub(crate) fn read_observation(input: &mut impl Read) -> io::Result<Option<String>> {
+    let [kind] = word(input)?;
     let frame = String::from_utf8(bytes(input)?).map_err(|_| bad("invalid observation"))?;
-    crate::observatory::publish(frame).map_err(bad)
+    match kind {
+        PROFILE if frame.is_empty() || crate::json::parse_json(&frame).is_ok_and(|v| v.as_object().is_some()) => Ok(Some(frame)),
+        RECORD if options::get().observatory => crate::observatory::publish(frame).map_err(bad).map(|()| None),
+        RECORD => Err(bad("unrequested Direct observation")),
+        _ => Err(bad("invalid Direct observation")),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

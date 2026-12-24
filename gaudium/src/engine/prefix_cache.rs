@@ -225,6 +225,8 @@ pub struct PrefixCache {
     /// that a cancelled prefill did not get to: `keep_stop`).
     held: Vec<i32>,
     held_images: Vec<ImageId>,
+    /// The held prompt's first tokens that some request brought which allowed their reuse.
+    open: u64,
     seq: u64,
     /// The engine can resume a prefill (model family, drafter, reset mode).
     supported: bool,
@@ -316,6 +318,7 @@ impl PrefixCache {
             ],
             held: Vec::new(),
             held_images: Vec::new(),
+            open: 0,
             seq: 0,
             supported: supported && n > 0,
             ctx_rows,
@@ -372,6 +375,11 @@ impl PrefixCache {
         self.supported
     }
 
+    /// A request came whose prompt has not begun: what the last one went on from is not its own.
+    pub(crate) fn not_begun(&mut self) {
+        (self.stats.last_prompt_rows, self.stats.last_reused_rows, self.stats.last_lcp) = (0, 0, 0);
+    }
+
     pub fn stats(&self) -> PrefixStats {
         let mut s = self.stats;
         s.held_positions = self
@@ -402,6 +410,7 @@ impl PrefixCache {
         }
         self.held.clear();
         self.held_images.clear();
+        self.open = 0;
         self.ring_from = 0;
         self.cur_resume = 0;
     }
@@ -512,6 +521,7 @@ impl PrefixCache {
             Some(shared) => shared,
             None => shared_rows(prompt, images, &self.held, &self.held_images),
         };
+        self.open = if wanted { p } else { self.open.min(cap) };
         for s in &mut self.slots {
             s.state = pc_retain(s.state, cap, tile);
         }
@@ -749,6 +759,17 @@ impl PrefixCache {
         (&self.held, &self.held_images)
     }
 
+    /// The part of the held prompt that may be copied off the card, to host memory or a file, and its
+    /// kept positions ([`Self::held_slots`]): nothing that only requests with `cache_prompt: false` read.
+    // TODO(rusty-bends-overhaul): each of its tokens is one of a request that allowed reuse, at the same
+    // place behind the same tokens and images, and each position lies before the last of them.
+    pub fn open(&self) -> (&[i32], &[ImageId], Vec<(u64, usize)>) {
+        let tokens = &self.held[..self.held.len().min(self.open as usize)];
+        let images = &self.held_images[..self.held_images.partition_point(|im| im.start < self.open)];
+        let slots = self.held_slots().into_iter().filter(|s| pc_boundary(s.0, self.tile) < tokens.len() as u64);
+        (tokens, images, slots.collect())
+    }
+
     /// Kept positions as `(whole tiles, slot)`, ascending.
     pub fn held_slots(&self) -> Vec<(u64, usize)> {
         let mut v: Vec<(u64, usize)> = self
@@ -793,6 +814,7 @@ impl PrefixCache {
     // `lo..hi`.
     pub fn rows_brought(&mut self, tokens: &[i32], images: &[ImageId], (lo, hi): (u64, u64)) {
         let (_, cap) = shared_rows(tokens, images, &self.held, &self.held_images);
+        self.open = self.open.min(cap);
         for s in &mut self.slots {
             s.state = pc_retain(s.state, cap, self.tile);
         }
@@ -821,6 +843,7 @@ impl PrefixCache {
             return None;
         }
         let (_, cap) = shared_rows(tokens, images, &self.held, &self.held_images);
+        self.open = self.open.min(cap);
         for s in &mut self.slots {
             s.state = pc_retain(s.state, cap, self.tile);
         }
@@ -930,12 +953,12 @@ pub(super) fn state_io(
 }
 
 /// The image runs of a request as the table compares them.
-pub(in crate::engine) fn image_ids(
-    images: &[crate::vision::PreparedImage],
+pub(in crate::engine) fn image_ids<'a>(
+    images: impl IntoIterator<Item = &'a crate::vision::PreparedImage>,
     layout: &crate::vision::PromptLayout,
 ) -> Vec<ImageId> {
     images
-        .iter()
+        .into_iter()
         .zip(&layout.spans)
         .map(|(img, span)| ImageId {
             start: span.start as u64,

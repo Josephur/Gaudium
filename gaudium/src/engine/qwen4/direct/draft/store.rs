@@ -64,6 +64,7 @@
 use super::super::finite;
 use super::batch::{BatchGeometry, BatchedDraftPlan};
 use super::{DraftPlan, Element, Geometry, Result, WIDTHS};
+use crate::engine::direct_load::in_order;
 use crate::engine::qwen3::spec::dflash2::{self, DFlash2, DFlash2Cfg};
 use crate::engine::qwen3::spec::{dspine, mtp};
 use crate::engine::qwen4::KV_CHUNK;
@@ -209,42 +210,6 @@ impl Checkpoint {
         BatchedDraftPlan::build(spec, &self.drafter.cfg, geometry)
     }
 
-    /// Device bytes of one shared immutable weight in a [`BatchedDraftPlan`], checked finite.
-    // TODO(rusty-bends-overhaul): Every shared weight has one source of its exact planned bytes, excludes df_nofix, and is finite.
-    #[allow(dead_code)]
-    pub fn weight_shared<'a>(
-        &'a self,
-        plan: &BatchedDraftPlan,
-        spec: &ModelSpec,
-        name: &str,
-        readout: Option<&[u8]>,
-    ) -> Result<Cow<'a, [u8]>> {
-        let element = plan.weight_element(name)?;
-        let bytes = match self.source(spec, name, readout)? {
-            Cow::Borrowed(source) => plan.pack(name, source)?,
-            Cow::Owned(source) => {
-                let packed = match plan.pack(name, &source)? {
-                    Cow::Owned(packed) => Some(packed),
-                    Cow::Borrowed(_) => None,
-                };
-                Cow::Owned(packed.unwrap_or(source))
-            }
-        };
-        let sound = match element {
-            Element::Bf16 => finite(&[&bytes]).is_ok(),
-            Element::F32 => bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .all(|x| f32::from_le_bytes(*x).is_finite()),
-            Element::I32 => true,
-        };
-        if !sound {
-            return Err(format!("nonfinite shared drafter weight {name}"));
-        }
-        Ok(bytes)
-    }
-
     /// Streams every shared immutable weight of `plan.weights` once, in address order,
     /// into `weights_slab`. Per-lane `df_nofix` bounds are written per lane via [`Checkpoint::bound`].
     #[allow(dead_code)]
@@ -261,15 +226,21 @@ impl Checkpoint {
             tensors: 0,
             bytes: 0,
         };
-        for (name, offset, bytes) in plan.weights.regions() {
-            let data = self.weight_shared(plan, spec, name, readout)?;
-            let part = weights_slab
-                .subspan(offset, bytes)
-                .map_err(|e| format!("{name}: {e}"))?;
-            write(name, part, &data)?;
-            loaded.tensors += 1;
-            loaded.bytes += bytes;
-        }
+        let from = self.sources()?;
+        let weights: Vec<_> = plan.weights.regions().collect();
+        in_order(
+            &weights,
+            |&(name, ..)| from.weight_shared(plan, spec, name, readout),
+            |&(name, offset, bytes), data| {
+                let part = weights_slab
+                    .subspan(offset, bytes)
+                    .map_err(|e| format!("{name}: {e}"))?;
+                write(name, part, &data)?;
+                loaded.tensors += 1;
+                loaded.bytes += bytes;
+                Ok(())
+            },
+        )?;
         Ok(loaded)
     }
 
@@ -301,6 +272,68 @@ impl Checkpoint {
         Ok(bytes)
     }
 
+    fn sources(&self) -> Result<Sources<'_>> {
+        Ok(Sources { weights: self.drafter.weights()?, lmax: self.lmax })
+    }
+
+    /// Device bytes of the weight `name` of `plan`'s slab. `readout` as in [`Checkpoint::stream`].
+    pub fn weight<'a>(&'a self, plan: &DraftPlan, spec: &ModelSpec, name: &str, readout: Option<&[u8]>) -> Result<Cow<'a, [u8]>> {
+        self.sources()?.weight(plan, spec, name, readout)
+    }
+
+    /// Device bytes of one shared weight in a [`BatchedDraftPlan`].
+    #[allow(dead_code)]
+    pub fn weight_shared<'a>(&'a self, plan: &BatchedDraftPlan, spec: &ModelSpec, name: &str, readout: Option<&[u8]>) -> Result<Cow<'a, [u8]>> {
+        self.sources()?.weight_shared(plan, spec, name, readout)
+    }
+
+    /// Hands `write` every weight of `plan`'s slab once, in address order (other threads make the next ones meanwhile):
+    /// its name, its place in `slab` and its device bytes. `slab` is the
+    /// buffer the plan is bound to, or the part of it for the weights. `readout` is the
+    /// target's readout matrix ([`readout`]), needed only with a draft
+    /// vocabulary. The caches and the block state are not weights
+    /// ([`DraftPlan::cleared`]).
+    pub fn stream(
+        &self,
+        plan: &DraftPlan,
+        spec: &ModelSpec,
+        readout: Option<&[u8]>,
+        slab: Span,
+        mut write: impl FnMut(&str, Span, &[u8]) -> Result<()>,
+    ) -> Result<Loaded> {
+        if slab.bytes() != plan.storage.weights || !slab.address().is_multiple_of(CACHE_LINE) {
+            plan.own(slab)?;
+        }
+        let mut loaded = Loaded {
+            tensors: 0,
+            bytes: 0,
+        };
+        let from = self.sources()?;
+        let weights: Vec<_> = plan.weights().collect();
+        in_order(
+            &weights,
+            |&(name, ..)| from.weight(plan, spec, name, readout),
+            |&(name, offset, bytes), data| {
+                let part = slab
+                    .subspan(offset, bytes)
+                    .map_err(|e| format!("{name}: {e}"))?;
+                write(name, part, &data)?;
+                loaded.tensors += 1;
+                loaded.bytes += bytes;
+                Ok(())
+            },
+        )?;
+        Ok(loaded)
+    }
+}
+
+/// What the weights of a [`Checkpoint`] are made from, for the threads that make them.
+struct Sources<'a> {
+    weights: dflash2::Weights<'a>,
+    lmax: u64,
+}
+
+impl<'a> Sources<'a> {
     /// One weight as the speculative recipes upload it. `readout` is the
     /// target's BF16 readout matrix ([`readout`]), which only the rows of a
     /// draft vocabulary are read from.
@@ -309,23 +342,23 @@ impl Checkpoint {
         spec: &ModelSpec,
         name: &str,
         readout: Option<&[u8]>,
-    ) -> Result<Cow<'_, [u8]>> {
+    ) -> Result<Cow<'a, [u8]>> {
         match name {
             dflash2::DV_HEAD => {
                 let full = readout
                     .ok_or("the draft vocabulary's rows need the target's readout matrix")?;
-                Ok(Cow::Owned(self.drafter.draft_vocab_rows(spec, full)?))
+                Ok(Cow::Owned(self.weights.cfg.draft_vocab_rows(spec, full)?))
             }
-            dflash2::DV_IDS => Ok(Cow::Owned(self.drafter.draft_vocab_table(spec))),
-            _ => self.drafter.pack(name, self.lmax),
+            dflash2::DV_IDS => Ok(Cow::Owned(self.weights.cfg.draft_vocab_table(spec))),
+            _ => self.weights.pack(name, self.lmax),
         }
     }
 
     /// Device bytes of the weight `name` of `plan`'s slab, exactly its
     /// planned size. `readout` as in [`Checkpoint::stream`].
     // TODO(rusty-bends-overhaul): Every weight of the slab has one source of exactly its planned bytes, and each is finite.
-    pub fn weight<'a>(
-        &'a self,
+    fn weight(
+        &self,
         plan: &DraftPlan,
         spec: &ModelSpec,
         name: &str,
@@ -357,37 +390,40 @@ impl Checkpoint {
         Ok(bytes)
     }
 
-    /// Hands `write` every weight of `plan`'s slab once, in address order:
-    /// its name, its place in `slab` and its device bytes. `slab` is the
-    /// buffer the plan is bound to, or the part of it for the weights. `readout` is the
-    /// target's readout matrix ([`readout`]), needed only with a draft
-    /// vocabulary. The caches and the block state are not weights
-    /// ([`DraftPlan::cleared`]).
-    pub fn stream(
+    /// Device bytes of one shared immutable weight in a [`BatchedDraftPlan`], checked finite.
+    // TODO(rusty-bends-overhaul): Every shared weight has one source of its exact planned bytes, excludes df_nofix, and is finite.
+    #[allow(dead_code)]
+    fn weight_shared(
         &self,
-        plan: &DraftPlan,
+        plan: &BatchedDraftPlan,
         spec: &ModelSpec,
+        name: &str,
         readout: Option<&[u8]>,
-        slab: Span,
-        mut write: impl FnMut(&str, Span, &[u8]) -> Result<()>,
-    ) -> Result<Loaded> {
-        if slab.bytes() != plan.storage.weights || !slab.address().is_multiple_of(CACHE_LINE) {
-            plan.own(slab)?;
-        }
-        let mut loaded = Loaded {
-            tensors: 0,
-            bytes: 0,
+    ) -> Result<Cow<'a, [u8]>> {
+        let element = plan.weight_element(name)?;
+        let bytes = match self.source(spec, name, readout)? {
+            Cow::Borrowed(source) => plan.pack(name, source)?,
+            Cow::Owned(source) => {
+                let packed = match plan.pack(name, &source)? {
+                    Cow::Owned(packed) => Some(packed),
+                    Cow::Borrowed(_) => None,
+                };
+                Cow::Owned(packed.unwrap_or(source))
+            }
         };
-        for (name, offset, bytes) in plan.weights() {
-            let data = self.weight(plan, spec, name, readout)?;
-            let part = slab
-                .subspan(offset, bytes)
-                .map_err(|e| format!("{name}: {e}"))?;
-            write(name, part, &data)?;
-            loaded.tensors += 1;
-            loaded.bytes += bytes;
+        let sound = match element {
+            Element::Bf16 => finite(&[&bytes]).is_ok(),
+            Element::F32 => bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|x| f32::from_le_bytes(*x).is_finite()),
+            Element::I32 => true,
+        };
+        if !sound {
+            return Err(format!("nonfinite shared drafter weight {name}"));
         }
-        Ok(loaded)
+        Ok(bytes)
     }
 }
 

@@ -1,58 +1,16 @@
 //! The routed experts of a step: their calls, and the route words of its programs.
 //!
 //! The firmware reads one word for every MME descriptor of a program that routes, plain ones too,
-//! and leaves a plain one as it is when its word is zero. So the place of a pass's words follows
-//! from the descriptors before it in its program, which are known once the program is whole.
+//! and leaves a plain one as it is when its word is zero (`direct_experts::routes`). So the place of a
+//! pass's words follows from the descriptors before it in its program, known once the program is whole.
 use super::{Call, Element, Library, Lower, NodeIoView, Result, Section};
 use crate::engine::direct_experts::{self, rows::Rows, Buffers, Layer, Pass, SlotShape, Step};
-use g2cf_exec::{
-    arena::{Span, CACHE_LINE},
-    packets::dag::CompactTrain,
-};
+use g2cf_exec::packets::dag::CompactTrain;
 use std::{collections::BTreeMap, path::Path};
 
-/// Bytes of the route words a session keeps for its programs (the SDK's own pool).
-pub(in super::super) const ROUTE_ARENA: u64 = 1 << 20;
-
-/// The route words of the programs. Programs with the same descriptors in the same order share
-/// theirs: one program runs at a time, and each writes the words of its own routed descriptors
-/// before it reads them.
-#[derive(Default)]
-pub(super) struct Routes {
-    storage: Option<Span>,
-    taken: u64,
-    /// By the plain and routed descriptors in turn, the first word.
-    tables: BTreeMap<Vec<u32>, u64>,
-}
-
-impl Routes {
-    pub(super) fn new(storage: Span) -> Self {
-        Self { storage: Some(storage), ..Self::default() }
-    }
-
-    /// The first byte of the words of a program with these descriptors, plain and routed in turn.
-    // TODO(rusty-bends-overhaul): two programs share words only if every word is plain in both or
-    // routed in both, so the word of a plain descriptor is never written.
-    fn table(&mut self, shape: Vec<u32>) -> Result<u64> {
-        if let Some(&at) = self.tables.get(&shape) {
-            return Ok(at);
-        }
-        let (at, words) = (self.taken, shape.iter().map(|&n| u64::from(n)).sum::<u64>());
-        let end = at + (4 * words).next_multiple_of(CACHE_LINE);
-        if end > self.storage.map_or(ROUTE_ARENA, |s| s.bytes()) {
-            return Err(format!("{end} bytes of route words for the experts' programs").into());
-        }
-        self.taken = end;
-        self.tables.insert(shape, at);
-        Ok(at)
-    }
-
-    /// The bytes the programs so far take.
-    #[cfg(test)]
-    pub(super) fn taken(&self) -> u64 {
-        self.taken
-    }
-}
+#[cfg(test)]
+pub(in super::super) use crate::engine::direct_experts::routes::ROUTE_ARENA;
+pub(super) use crate::engine::direct_experts::routes::Routes;
 
 /// A pass whose calls hold their places in a section.
 pub(super) struct Waiting {
@@ -114,6 +72,7 @@ impl Lower<'_> {
             w3: tensor(w3)?,
             scales: if let [a, b] = scales { Some([tensor(a)?, tensor(b)?]) } else { None },
             real_rows: None,
+            rows_from: None,
             own: Buffers::cut(pass, fp8, scratch.subspan(0, own)?)?,
             lines: if lines > 0 { Some(scratch.subspan(own, lines)?) } else { None },
         };
@@ -150,11 +109,7 @@ pub(super) fn place(waiting: Vec<Waiting>, parts: &mut [Section], lib: &mut Libr
             }
         };
         let before: u32 = part.calls[..start].iter().map(|c| c.tiles() + c.routed()).sum();
-        let storage = match lib.routes.storage {
-            Some(s) => s,
-            // (a lowering to count or compare, never to run)
-            None => g2cf_exec::arena::Arena::hbm(0x1001_60f0_0000_0000, ROUTE_ARENA)?.backing(),
-        };
+        let storage = lib.routes.storage()?;
         if part.pass.replace(pass).is_some_and(|other| other != pass) {
             return Err("expert passes of two shapes in one program".into());
         }

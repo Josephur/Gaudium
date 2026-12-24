@@ -4,18 +4,17 @@
 //! stream into frames. Every address a core gets comes from a checked span of memory that this
 //! module mapped, and every submission ends with the core at rest or out of use.
 
-mod bits;
-mod h264;
-mod h264_check;
-mod h264_tables;
-mod hevc;
-mod jpeg;
+pub(in crate::media) mod bits;
+pub(in crate::media) mod h264;
+pub(in crate::media) mod h264_tables;
+pub(in crate::media) mod hevc;
+pub(in crate::media) mod jpeg;
 pub mod loan;
 mod mem;
-mod picture;
+pub(in crate::media) mod picture;
 mod regs;
 mod thunk;
-mod track;
+pub(in crate::media) mod track;
 mod vcmd;
 mod vp9;
 mod vp9_header;
@@ -158,17 +157,17 @@ const TABLE_ROOM: usize = 64 << 10;
 const SCALER_ROOM: usize = 4096;
 
 /// A picture that came out of a codec.
-struct Coded {
+pub(in crate::media) struct Coded<F = MediaFrame> {
     /// `None` when the stream says not to show it, or nobody looks at it.
-    frame: Option<MediaFrame>,
+    pub frame: Option<F>,
     /// Position in the order of showing, counted from the last picture that restarted it.
-    order: i32,
+    pub order: i32,
     /// Everything before this picture is shown before it.
-    first: bool,
+    pub first: bool,
     /// The count starts at this picture again: later ones compare with zero.
-    restart_after: bool,
+    pub restart_after: bool,
     /// How many pictures may wait for one that is shown earlier.
-    reorder: usize,
+    pub reorder: usize,
 }
 
 impl Host {
@@ -259,14 +258,17 @@ impl Host {
 }
 
 /// Puts pictures in the order of showing.
-#[derive(Default)]
-struct Reorder {
-    waiting: Vec<(i32, MediaFrame)>,
-    ready: VecDeque<MediaFrame>,
+pub(in crate::media) struct Reorder<F = MediaFrame> {
+    waiting: Vec<(i32, F)>,
+    ready: VecDeque<F>,
 }
 
-impl Reorder {
-    fn release(&mut self, keep: usize) {
+impl<F> Reorder<F> {
+    pub fn new() -> Self {
+        Self { waiting: Vec::new(), ready: VecDeque::new() }
+    }
+
+    pub fn release(&mut self, keep: usize) {
         while self.waiting.len() > keep {
             let i = (0..self.waiting.len()).min_by_key(|&i| self.waiting[i].0).unwrap();
             self.ready.push_back(self.waiting.remove(i).1);
@@ -274,7 +276,7 @@ impl Reorder {
     }
 
     // TODO(rusty-bends-overhaul): every picture comes out exactly once.
-    fn push(&mut self, c: Coded) {
+    pub fn push(&mut self, c: Coded<F>) {
         if c.first {
             self.release(0);
         }
@@ -282,6 +284,11 @@ impl Reorder {
             self.waiting.push((if c.restart_after { 0 } else { c.order }, f));
         }
         self.release(c.reorder);
+    }
+
+    /// The next picture to show.
+    pub fn pull(&mut self) -> Option<F> {
+        self.ready.pop_front()
     }
 }
 
@@ -308,7 +315,7 @@ impl NativeDecoder {
             MediaCodec::Vp9 => Codec::Vp9(Box::new(vp9::Stream::new())),
         };
         let host = Host { dev, stream: None, tables: None, raster: None, edges: None, wanted: true, most: None, pts: 0 };
-        Ok(Self { host, codec, out: Reorder::default() })
+        Ok(Self { host, codec, out: Reorder::new() })
     }
 
     fn decode(&mut self, packet: &[u8]) -> Result<Option<Coded>, String> {
@@ -367,7 +374,7 @@ impl MediaDecoder for NativeDecoder {
     }
 
     fn pull_frame(&mut self) -> Result<Option<MediaFrame>, MediaError> {
-        let mut f = self.out.ready.pop_front();
+        let mut f = self.out.pull();
         if let Some(f) = &mut f {
             f.pts_ns = self.host.pts;
             self.host.pts += 1;

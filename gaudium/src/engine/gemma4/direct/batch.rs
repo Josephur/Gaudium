@@ -12,55 +12,89 @@
 //!   one beside it, and an idle lane costs nothing there.
 //! - A lane that writes alone runs the step of a one-lane load over its own caches, so lanes nobody
 //!   uses cost nothing at all.
+//! - The writing lanes may also take steps of their own in turn, with drafts if the load has a drafter,
+//!   or draft in turn and verify in one step they share, which has the rows of a lane's drafts instead
+//!   of one. The way that takes the least time a token is taken ([`LanePace`]). All write the same tokens.
+//! - The images, videos and audio clips of a lane's request are encoded one at a time, in front of the
+//!   tile that reads them ([`Media`]).
 use super::engine::Admitted;
 use super::image::Placed;
 use super::kernels::{Bind, Kernels, Sight};
-use super::plan::{LaneLayout, Layout, Seat, CHUNK, STEP_ROWS, TILE};
-use super::draft::step_programs;
+use super::media::Media;
+use super::plan::{LaneLayout, Layout, Round, Seat, CHUNK, LINE, STEP_ROWS, TILE};
+use super::draft::{word_at, Steps};
 use super::program::{chunks_of, coarse, Emit, Prog};
 use super::reuse::{self, rows, INTERVAL};
 use super::runtime::{set, Prepare, Resident, Result};
 use super::worker::{check_prompt, open_resident, METHODS};
 use crate::engine::direct_batch_pick::{HostRows, Lane};
-use crate::engine::direct_batch_worker::{BatchLaneAdmit, BatchLaneServer, BatchLaneStepResult, LaneServer, Reply};
+use crate::engine::direct_batch_worker::{request_widths, BatchLaneAdmit, BatchLaneServer, BatchLaneStepResult, LaneServer, Reply};
 use crate::engine::direct_files::Files;
 use crate::engine::direct_host::{self, Copies, HostSide};
-use crate::engine::direct_lanes::{LaneEngine, LaneLoop, LaneStage, StagePairs, Stride};
+use crate::engine::direct_lanes::{Ask, LaneEngine, LaneLoop, LanePace, LaneStage, Refused, StagePairs, Stride, Verified, Way};
 use crate::engine::direct_owner::{self, Owner};
 use crate::engine::direct_spare::{ByWidth, LeftOut};
+use crate::engine::gemma4::spec::G4Widths;
 use crate::engine::lane_reuse::{Kept, Shelves};
-use crate::engine::qwen3::prefix_cache::PrefixStats;
-use crate::engine::EngineConfig;
+use crate::engine::lane_media::Fault;
+use crate::engine::qwen3::prefix_cache::{ImageId, PrefixStats};
+use crate::engine::{direct_audio::{AudioInput, Clip}, direct_image::ImageLimits, EngineConfig, GenParams};
+use crate::vision::{PreparedImage, VisionReport, VisionSpec};
 use g2cf_exec::arena::Span;
+use g2cf_exec::runtime::dag::{DagSession, PreparedDag};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// The programs of the lanes' steps.
-pub(super) struct LanePrograms<P> {
+/// The copies between the staging, the caches of `layout`, and the lanes. `within`: the buffers of both.
+pub(super) fn prepare_stage(session: &mut DagSession, layout: &Layout, l: &LaneLayout, within: [Span; 2]) -> Result<LaneStage> {
+    let kept: Vec<Vec<(Span, Span)>> = l.kept.iter().map(|&k| vec![(layout.rings, k)]).collect();
+    let before = session.free_command_pages();
+    let stage = LaneStage::prepare(session, l.seats.len(), l.shelves.len(), CHUNK as usize, |place| match l.seats.get(place) {
+        Some(seat) => stage_pairs(layout, seat, within),
+        None => shelf_pairs(layout, &l.shelves[place - l.seats.len()], within),
+    }, &kept)?;
+    eprintln!("[g4-direct] {} lanes of {} positions: {} command pages of copies, {} free", l.seats.len(), layout.ctx, before - session.free_command_pages(), session.free_command_pages());
+    Ok(stage)
+}
+
+/// The programs of a step the lanes share.
+pub(super) struct Shared<P> {
     /// What runs for all lanes, in order: one more than the global layers, which run between them.
     body: Vec<P>,
     /// By global layer, then by lane, the attention over the lane's own cache, by chunk count.
     seats: Vec<Vec<ByWidth<P>>>,
-    /// By lane, then by chunk count, the step of that lane alone. Spare: without one the lane takes
-    /// the step of all lanes.
-    alone: Vec<ByWidth<Vec<P>>>,
+}
+
+/// The programs of the lanes' steps.
+pub(super) struct LanePrograms<P> {
+    plain: Shared<P>,
+    /// The step that verifies the drafts of all lanes. Spare: without it they take turns.
+    drafted: Option<Shared<P>>,
+    /// By lane, the steps of that lane alone. Spare: without one the lane takes the step of all lanes.
+    alone: Vec<Steps<P>>,
 }
 
 impl<P> LanePrograms<P> {
     pub(super) fn all(self) -> impl Iterator<Item = P> {
-        let alone = self.alone.into_iter().flat_map(ByWidth::into_values).flatten();
-        self.body.into_iter().chain(self.seats.into_iter().flatten().flat_map(ByWidth::into_values)).chain(alone)
+        let alone = self.alone.into_iter().flat_map(Steps::all);
+        self.plain.all().chain(self.drafted.into_iter().flat_map(Shared::all)).chain(alone)
+    }
+
+    /// Makes the step that verifies the drafts of all lanes, whole or not at all.
+    pub(super) fn add_drafted<M: Prepare<P = P>>(&mut self, k: &Kernels<'_>, l: &LaneLayout, m: &mut M, left: &mut LeftOut) -> Result<()> {
+        let Some(r) = &l.drafted else { return Ok(()) };
+        self.drafted = shared(k, l, r, m, true)?;
+        if self.drafted.is_none() {
+            left.add("the drafted step of all".into(), format!("{} lanes", l.seats.len()));
+        }
+        Ok(())
     }
 
     /// Makes the steps of a lane alone over each of `widths` chunks while there is room.
-    pub(super) fn add_alone<M: Prepare<P = P>>(&mut self, e: &Emit<'_>, l: &LaneLayout, widths: impl IntoIterator<Item = u32>, m: &mut M, left: &mut LeftOut) -> Result<()> {
+    pub(super) fn add_alone<M: Prepare<P = P>>(&mut self, k: &Kernels<'_>, l: &LaneLayout, widths: impl IntoIterator<Item = u32>, m: &mut M, left: &mut LeftOut) -> Result<()> {
         for nch in widths {
             for (lane, (seat, have)) in l.seats.iter().zip(&mut self.alone).enumerate() {
-                let own = Emit { k: e.k, l: e.l, m: &seat.dec, sight: Sight::Causal };
-                match step_programs(&own, nch, STEP_ROWS, m, true)? {
-                    Some(v) => have.insert(nch, v),
-                    None => left.add(format!("steps of lane {lane} alone over chunks"), nch.to_string()),
-                }
+                have.add(&Emit::new(k, &seat.own), nch, m, left, true, &format!(" of lane {lane} alone"))?;
             }
         }
         Ok(())
@@ -73,10 +107,31 @@ impl<P> LanePrograms<P> {
     fn alone(&self, at: &[Option<u32>]) -> Option<(usize, u32, &[P])> {
         let mut writes = at.iter().enumerate().filter_map(|(lane, pos)| Some((lane, (*pos)?)));
         let ((lane, pos), None) = (writes.next()?, writes.next()) else { return None };
-        Some((lane, pos, self.alone.get(lane)?.serving(chunks_of(pos))?.1))
+        Some((lane, pos, self.alone.get(lane)?.plain.serving(chunks_of(pos))?.1))
     }
 
-    /// A step's programs. `at`: each lane's position, `None` for one that does not write.
+    /// The steps of `lane` alone.
+    pub(super) fn lane(&self, lane: usize) -> Option<&Steps<P>> {
+        self.alone.get(lane)
+    }
+
+    /// The draft counts that some lane has programs for, of those `asked` for.
+    fn drafts(&self, asked: &[u64]) -> Vec<u64> {
+        asked.iter().copied().filter(|k| self.alone.iter().any(|s| s.drafts().contains(k))).collect()
+    }
+}
+
+impl<P> Shared<P> {
+    fn all(self) -> impl Iterator<Item = P> {
+        self.body.into_iter().chain(self.seats.into_iter().flatten().flat_map(ByWidth::into_values))
+    }
+
+    /// Whether a lane has programs up to position `pos`.
+    fn reaches(&self, pos: u32) -> bool {
+        self.seats.iter().flatten().all(|s| s.serving(chunks_of(pos)).is_some())
+    }
+
+    /// A step's programs. `at`: each lane's last position in it, `None` for one that does not write.
     // TODO(rusty-bends-overhaul): a writing lane runs every global layer once, over chunks that hold
     // its position, after the body that makes its query and before the one that reads its output.
     fn step(&self, at: &[Option<u32>]) -> Result<Vec<&P>> {
@@ -94,75 +149,85 @@ impl<P> LanePrograms<P> {
 }
 
 /// The passes of one lane.
-fn seated<'a>(k: &'a Kernels<'a>, l: &'a LaneLayout, seat: &'a Seat) -> Emit<'a> {
-    Emit { k, l: &l.step, m: &seat.dec, sight: Sight::Causal }
+fn seated<'a>(k: &'a Kernels<'a>, r: &'a Round, seat: &'a Seat) -> Emit<'a> {
+    Emit { k, l: &r.step, m: &seat.own.dec, sight: Sight::Causal, steer: None }
 }
 
-/// The projections of `layer` for every lane's row, and each lane's front end over its own caches.
-fn queries(k: &Kernels<'_>, l: &LaneLayout, p: &mut Prog, b: Bind<'_, '_>, layer: usize) -> Result<()> {
-    Emit::new(k, &l.step).queries(p, b, layer, &l.step.step[layer], l.step.rows)?;
-    l.seats.iter().try_for_each(|s| seated(k, l, s).front(p, b, layer, &s.acts[layer], STEP_ROWS))
+/// The projections of `layer` for every lane's rows, and each lane's front end over its own caches.
+fn queries(k: &Kernels<'_>, l: &LaneLayout, r: &Round, p: &mut Prog, b: Bind<'_, '_>, layer: usize) -> Result<()> {
+    Emit::new(k, &r.step).queries(p, b, layer, &r.step.step[layer], r.step.rows)?;
+    l.seats.iter().zip(&r.acts).try_for_each(|(s, a)| seated(k, r, s).front(p, b, layer, &a[layer], r.each))
 }
 
-/// The rest of `layer` behind its attention, for every lane's row.
-fn rest(k: &Kernels<'_>, l: &LaneLayout, p: &mut Prog, b: Bind<'_, '_>, layer: usize) -> Result<()> {
-    let acts = &l.step.step;
-    let next = acts.get(layer + 1).map_or(l.step.fin, |x| x.h);
-    Emit::new(k, &l.step).post(p, b, layer, &acts[layer], next, l.step.rows)
+/// The rest of `layer` behind its attention, for every lane's rows.
+fn rest(k: &Kernels<'_>, r: &Round, p: &mut Prog, b: Bind<'_, '_>, layer: usize) -> Result<()> {
+    let acts = &r.step.step;
+    let next = acts.get(layer + 1).map_or(r.step.fin, |x| x.h);
+    Emit::new(k, &r.step).post(p, b, layer, &acts[layer], next, r.step.rows)
 }
 
 /// Body program `i` of a step: from global layer `i - 1` on (the tokens before the first) to the
 /// queries of global layer `i` (to the choices behind the last).
 // TODO(rusty-bends-overhaul): the bodies and the global layers between them run every layer once, in
 // order.
-fn body(k: &Kernels<'_>, l: &LaneLayout, globals: &[usize], i: usize, p: &mut Prog, b: Bind<'_, '_>) -> Result<()> {
-    let all = Emit::new(k, &l.step);
+fn body(k: &Kernels<'_>, l: &LaneLayout, r: &Round, globals: &[usize], i: usize, p: &mut Prog, b: Bind<'_, '_>) -> Result<()> {
+    let all = Emit::new(k, &r.step);
     let first = match i.checked_sub(1).map(|g| globals[g]) {
         Some(g) => {
-            rest(k, l, p, b, g)?;
+            rest(k, r, p, b, g)?;
             g + 1
         }
         None => {
-            all.embed(p, b, 0, &l.step.step[0], l.step.rows)?;
+            match &r.step.draft {
+                Some(dr) => all.embed_drafted(p, b, dr, r.step.rows)?,
+                None => all.embed(p, b, 0, &r.step.step[0], r.step.rows)?,
+            }
             0
         }
     };
     let next = globals.get(i).copied();
-    for layer in first..next.unwrap_or(l.step.d.n_layers) {
-        queries(k, l, p, b, layer)?;
-        l.seats.iter().try_for_each(|s| seated(k, l, s).ring(p, b, layer, &s.acts[layer], STEP_ROWS))?;
-        rest(k, l, p, b, layer)?;
+    for layer in first..next.unwrap_or(r.step.d.n_layers) {
+        queries(k, l, r, p, b, layer)?;
+        l.seats.iter().zip(&r.acts).try_for_each(|(s, a)| seated(k, r, s).ring(p, b, layer, &a[layer], r.each))?;
+        rest(k, r, p, b, layer)?;
     }
     match next {
-        Some(g) => queries(k, l, p, b, g),
-        None => all.readout(p, b, l.step.rows, l.picks),
+        Some(g) => queries(k, l, r, p, b, g),
+        None => all.readout(p, b, r.step.rows, r.picks),
     }
 }
 
 /// Makes the programs of the lanes' steps.
-pub(super) fn programs<M: Prepare>(k: &Kernels<'_>, l: &LaneLayout, m: &mut M) -> Result<LanePrograms<M::P>> {
-    let d = &l.step.d;
+pub(super) fn programs<M: Prepare>(k: &Kernels<'_>, l: &LaneLayout, ks: Option<&[u32]>, m: &mut M) -> Result<LanePrograms<M::P>> {
+    let plain = shared(k, l, &l.plain, m, false)?.ok_or("a step without its programs")?;
+    Ok(LanePrograms { plain, drafted: None, alone: l.seats.iter().map(|_| Steps::new(ks)).collect() })
+}
+
+/// Makes the programs of the step `r`; a `spare` one whole or not at all.
+// TODO(rusty-bends-overhaul): a step that is left out leaves no program behind.
+fn shared<M: Prepare>(k: &Kernels<'_>, l: &LaneLayout, r: &Round, m: &mut M, spare: bool) -> Result<Option<Shared<M::P>>> {
+    let d = &r.step.d;
     let globals: Vec<usize> = (0..d.n_layers).filter(|&x| d.is_global(x)).collect();
-    let lanes = l.seats.len();
-    let made = set(m, false, globals.len() + 1, |i| format!("step of {lanes} lanes, part {i}"), |i, p, b| body(k, l, &globals, i, p, b))?;
-    let mut seats = Vec::with_capacity(globals.len());
-    for &g in &globals {
-        let mut of = Vec::with_capacity(lanes);
-        for (lane, s) in l.seats.iter().enumerate() {
-            let mut widths = ByWidth::default();
-            for nch in coarse(l.step.chunks()) {
-                let one = m.make(&format!("lane {lane} layer {g} over {nch} chunks"), &mut |p, b| {
-                    let (e, a) = (seated(k, l, s), &s.acts[g]);
-                    e.chunks(p, b, g, a, STEP_ROWS, 0, nch)?;
-                    e.merge(p, b, g, a, STEP_ROWS, nch)
+    let (lanes, rows) = (l.seats.len(), r.each);
+    let Some(body) = set(m, spare, globals.len() + 1, |i| format!("step of {lanes} lanes, {rows} rows each, part {i}"), |i, p, b| body(k, l, r, &globals, i, p, b))? else { return Ok(None) };
+    let mut made = Shared { body, seats: globals.iter().map(|_| l.seats.iter().map(|_| ByWidth::default()).collect()).collect() };
+    for (&g, of) in globals.iter().zip(0..) {
+        for (lane, (s, a)) in l.seats.iter().zip(&r.acts).enumerate() {
+            for nch in coarse(r.step.chunks()) {
+                let one = set(m, spare, 1, |_| format!("lane {lane} layer {g}, {rows} rows over {nch} chunks"), |_, p, b| {
+                    let (e, a) = (seated(k, r, s), &a[g]);
+                    e.chunks(p, b, g, a, rows, 0, nch)?;
+                    e.merge(p, b, g, a, rows, nch)
                 })?;
-                widths.insert(nch, one);
+                let Some(one) = one.and_then(|mut v| v.pop()) else {
+                    m.release(made.all().collect())?;
+                    return Ok(None);
+                };
+                made.seats[of][lane].insert(nch, one);
             }
-            of.push(widths);
         }
-        seats.push(of);
     }
-    Ok(LanePrograms { body: made.ok_or("a step without its programs")?, seats, alone: l.seats.iter().map(|_| ByWidth::default()).collect() })
+    Ok(Some(made))
 }
 
 /// What moves between the staging `one` and a lane: the rings whole, the global caches by chunks.
@@ -172,7 +237,7 @@ pub(super) fn programs<M: Prepare>(k: &Kernels<'_>, l: &LaneLayout, m: &mut M) -
 fn stage_pairs(one: &Layout, seat: &Seat, within: [Span; 2]) -> Result<StagePairs> {
     let state = vec![vec![(one.rings, seat.rings)]];
     let of = rows(one);
-    let own = rows(&seat.dec);
+    let own = rows(&seat.own);
     let chunk = |c: u64| -> Result<Vec<(Span, Span)>> {
         of.caches.iter().zip(&own.caches).map(|(a, b)| {
             let each = a.bytes() / of.chunks;
@@ -197,10 +262,30 @@ struct Engine {
     owner: Owner,
     stage: Option<LaneStage>,
     kept: Kept,
+    /// The images and clips of the lanes' requests (`None`: the load reads text alone).
+    media: Option<Media>,
     eos: Vec<u32>,
     /// The lane whose step was the last one, where it ran alone: its choice and its row are then in
     /// the one-lane buffers.
     alone: Option<usize>,
+    /// The draft widths the load has programs for (empty: it does not draft), and each lane's drafting.
+    widths: Vec<u64>,
+    drafting: Vec<Drafting>,
+    pace: LanePace,
+    /// How the lanes take their next steps, and whether the last one verified the drafts of all.
+    way: Way,
+    round: bool,
+}
+
+/// How a lane drafts.
+#[derive(Default)]
+struct Drafting {
+    /// How many tokens its next step drafts (`None`: its request drafts none).
+    policy: Option<G4Widths>,
+    /// The row the drafter goes on from, among the lanes' states.
+    state: u32,
+    /// The drafts of its last step and the milliseconds that took.
+    last: (u32, f64),
 }
 
 impl Engine {
@@ -208,14 +293,54 @@ impl Engine {
         Ok(&self.resident.lanes.as_ref().ok_or("a load without lanes")?.1)
     }
 
-    fn upload(&mut self, to: Span, bytes: &[u8]) -> Result<()> {
-        let (hbm, l) = self.resident.lanes.as_ref().ok_or("a load without lanes")?;
-        Ok(self.resident.session.upload_range(*hbm, to.address() - l.base, bytes)?)
+    fn programs(&self) -> Result<&LanePrograms<PreparedDag>> {
+        Ok(self.resident.progs.as_ref().and_then(|p| p.lanes.as_ref()).ok_or("Gemma 4 Direct programs were released")?)
     }
 
-    fn download(&mut self, from: Span, bytes: u64) -> Result<Vec<u8>> {
-        let (hbm, l) = self.resident.lanes.as_ref().ok_or("a load without lanes")?;
-        Ok(self.resident.session.download_range(*hbm, from.address() - l.base, bytes)?)
+    /// Whether a step that verifies the drafts of all lanes has room and programs for lanes at `at`.
+    // TODO(rusty-bends-overhaul): every row of such a step, also of a lane that waits, is below the
+    // context.
+    fn fits_round(&self, mut at: impl Iterator<Item = u32>) -> bool {
+        let Ok((rows, step)) = self.own().and_then(|l| Ok((l.drafted.as_ref().ok_or("no such step")?.each, self.programs()?.drafted.as_ref().ok_or("no such step")?))) else { return false };
+        at.all(|pos| pos + rows <= self.resident.layout.ctx && step.reaches(pos + rows - 1))
+    }
+
+    /// One step that verifies the drafts of every lane that writes. The drafters run before it, one
+    /// lane after the other.
+    fn verify_all(&mut self, asks: &[Ask<'_>], parked: &[u32]) -> Result<Vec<Verified>> {
+        let from = Instant::now();
+        let l = self.own()?;
+        let ([to, back], rows) = (l.drafts.ok_or("lanes without a drafter")?, l.drafted.as_ref().ok_or("lanes without a drafted step")?.each as usize);
+        let (mut at, mut ends, mut ks) = (parked.to_vec(), vec![None; self.lanes()], vec![0; self.lanes()]);
+        let (mut states, mut tokens) = (vec![0; self.lanes()], vec![0; self.lanes()]);
+        for ask in asks {
+            let (pos, own) = (u32::try_from(ask.pos)?, &self.drafting[ask.lane]);
+            (at[ask.lane], ends[ask.lane]) = (pos, Some(pos + rows as u32 - 1));
+            (states[ask.lane], tokens[ask.lane]) = (own.state, u32::try_from(ask.last)?);
+            // (a row costs a step of all lanes the same whether a draft is in it or not)
+            let k = own.policy.as_ref().filter(|_| ask.left > 1).map(|p| p.widest() as u32);
+            ks[ask.lane] = k.and_then(|k| self.resident.draft_room(Some(ask.lane), pos, k)).unwrap_or(0);
+        }
+        self.resident.put_bytes(to, &round_words(&at, &states, &tokens, rows))?;
+        self.owner.lease.before_program()?;
+        let r = &mut self.resident;
+        let programs = r.progs.as_ref().and_then(|p| p.lanes.as_ref()).ok_or("Gemma 4 Direct programs were released")?;
+        let mut seq = Vec::new();
+        for (lane, &k) in ks.iter().enumerate().filter(|x| *x.1 > 0) {
+            let passes = programs.lane(lane).and_then(|s| s.draft.as_ref()?.draft.serving(chunks_of(at[lane]))).ok_or("a lane without its draft passes")?;
+            seq.extend(&passes.1[..k as usize]);
+        }
+        seq.extend(programs.drafted.as_ref().ok_or("lanes without a drafted step")?.step(&ends)?);
+        crate::engine::direct_trace::run_marked_step(&mut r.session, &seq, ks.iter().sum::<u32>() as usize, true, "Gemma 4 drafted lanes step")?;
+        let raw = r.read(back, back.bytes())?;
+        let ms = from.elapsed().as_secs_f64() * 1e3;
+        self.pace.round(ms);
+        (self.round, self.alone) = (true, None);
+        asks.iter().map(|ask| {
+            let k = ks[ask.lane];
+            self.drafting[ask.lane].last = (k, ms);
+            Ok(round_reply(&raw, self.lanes(), ask.lane, rows, ask.last, k as usize)?)
+        }).collect()
     }
 
     /// The staging, for one of its moves.
@@ -229,12 +354,17 @@ impl Engine {
     fn step_alone(&mut self, writes: &[Option<u32>], ids: &[u32]) -> Result<Option<usize>> {
         let r = &mut self.resident;
         let missing = "Gemma 4 Direct programs were released";
+        self.round = false;
         let Some((lane, pos, _)) = r.progs.as_ref().and_then(|p| p.lanes.as_ref()).ok_or(missing)?.alone(writes) else { return Ok(None) };
-        r.put_words(r.layout.step[0].flow.cursor, &[pos])?;
+        let from = Instant::now();
+        let cursor = r.lanes.as_ref().and_then(|l| l.1.seats.get(lane)).ok_or("a load without this lane")?.own.step[0].flow.cursor;
+        r.put_words(cursor, &[pos])?;
         r.put_words(r.layout.tile[0].flow.ids, &[ids[lane]])?;
         self.owner.lease.before_program()?;
         let step = r.progs.as_ref().and_then(|p| p.lanes.as_ref()?.alone(writes)).ok_or(missing)?.2;
         crate::engine::direct_trace::run_marked(&mut r.session, &step.iter().collect::<Vec<_>>(), true, "Gemma 4 step of a lane alone")?;
+        self.drafting[lane].state = self.state(lane)?;
+        self.drafting[lane].last = (0, from.elapsed().as_secs_f64() * 1e3);
         Ok(Some(lane))
     }
 
@@ -257,20 +387,11 @@ impl Engine {
         Ok((hosts, files))
     }
 
-    /// The copies between the staging and the lanes.
-    fn prepare_stage(resident: &mut Resident) -> Result<LaneStage> {
-        let Resident { session, hbm, layout, lanes, .. } = resident;
-        let (own, l) = lanes.as_ref().ok_or("a load without lanes")?;
-        let within = [hbm.span(), own.span()];
-        let kept: Vec<Vec<(Span, Span)>> = l.kept.iter().map(|&k| vec![(layout.rings, k)]).collect();
-        let before = session.free_command_pages();
-        let stage = LaneStage::prepare(session, l.seats.len(), l.shelves.len(), CHUNK as usize, |place| match l.seats.get(place) {
-            Some(seat) => stage_pairs(layout, seat, within),
-            None => shelf_pairs(layout, &l.shelves[place - l.seats.len()], within),
-        }, &kept)?;
-        eprintln!("[g4-direct] {} lanes of {} positions: {} command pages of copies, {} free", l.seats.len(), layout.ctx, before - session.free_command_pages(), session.free_command_pages());
-        Ok(stage)
+    /// Where the states of `lane`'s own steps begin among those of all lanes.
+    fn state(&self, lane: usize) -> Result<u32> {
+        Ok(u32::try_from(lane * self.resident.layout.rows as usize)?)
     }
+
 }
 
 impl LaneEngine for Engine {
@@ -304,31 +425,129 @@ impl LaneEngine for Engine {
 
     /// The request runs under the rules of one lane: the family's draw, and a reply that ends with
     /// the context.
-    fn lane_starts(&mut self, _lane: usize, request: &mut Lane<u32>) -> Result<()> {
+    fn lane_starts(&mut self, lane: usize, request: &mut Lane<u32>) -> Result<()> {
         let prompt: Vec<i32> = request.prompt.iter().map(|&t| t as i32).collect();
         let ctx = self.max_ctx();
-        check_prompt(&prompt, ctx, self.vocab()[1])?;
+        self.media.as_mut().map_or(Ok(()), |m| m.begin(lane, &prompt)).map_err(Refused)?;
+        check_prompt(&prompt, ctx, self.vocab()[1]).map_err(Refused)?;
         (request.params.coupled, request.params.draft_trunc) = (true, true);
+        let widths = request_widths(&self.widths, &request.params).map_err(Refused)?;
+        self.drafting[lane] = Drafting { policy: (!widths.is_empty()).then(|| G4Widths::new(&widths)), ..Drafting::default() };
+        self.pace.begins(lane);
         request.params.max_new = request.params.max_new.min((ctx - prompt.len()) as u64);
         Ok(())
     }
 
+    fn marks(&self, lane: usize) -> Vec<ImageId> {
+        self.media.as_ref().map_or_else(Vec::new, |m| m.marks(lane).to_vec())
+    }
+
+    fn uncut(&self, lane: usize) -> &[(usize, usize)] {
+        self.media.as_ref().map_or(&[], |m| &m.placed(lane).blocks)
+    }
+
+    fn prepare_rows(&mut self, lane: usize, from: usize) -> Result<bool> {
+        let Some(media) = &mut self.media else { return Ok(false) };
+        media.prepare(lane, from, &mut self.resident, &self.owner.lease).map_err(Fault::of_lane)
+    }
+
     fn prompt_tile(&mut self, lane: usize, prompt: &[u32], base: usize, stride: Stride, _keep: Option<usize>) -> Result<usize> {
         self.staged(|s, r| s.stage(&mut r.session, lane, base, 0))?;
-        let end = self.resident.prompt_tiles(prompt, &Placed::default(), base, stride == Stride::Free, &self.owner.lease)?;
+        let none = Placed::default();
+        let placed = self.media.as_ref().map_or(&none, |m| m.placed(lane));
+        let end = self.resident.prompt_tiles(prompt, placed, base, stride == Stride::Free, &self.owner.lease)?;
         self.staged(|s, _| s.read(lane, end, 0))?;
         Ok(end)
     }
 
     /// Lands the prompt in the lane's own caches, and its readout in the lane's row of the step's.
     fn prompt_done(&mut self, lane: usize, rows: usize) -> Result<()> {
+        if let Some(heard) = self.media.as_ref().and_then(|m| m.heard(lane)) {
+            eprintln!("[g4-direct] lane {lane} audio: {heard}");
+        }
         self.staged(|s, r| s.done(&mut r.session, lane, rows, 0))?;
         let (token, row) = (self.resident.token()?, self.resident.logits(0)?);
         self.alone = None;
         let l = self.own()?;
-        let (pick, capped) = (l.picks.subspan(lane as u64 * 4, 4)?, l.step.capped.subspan((lane * row.len()) as u64, row.len() as u64)?);
-        self.upload(pick, &token.to_le_bytes())?;
-        self.upload(capped, &row)
+        let (pick, capped) = (l.plain.picks.subspan(lane as u64 * 4, 4)?, l.plain.step.capped.subspan((lane * row.len()) as u64, row.len() as u64)?);
+        self.resident.put_bytes(pick, &token.to_le_bytes())?;
+        self.resident.put_bytes(capped, &row)?;
+        if !self.widths.is_empty() {
+            let (from, to) = (self.resident.layout.fin, self.own()?.seats[lane].own.fin);
+            let state = self.resident.read(from, u64::from(self.resident.layout.hp) * 2)?;
+            self.resident.put_bytes(to, &state)?;
+            self.drafting[lane].state = self.state(lane)?;
+        }
+        Ok(())
+    }
+
+    fn method_of(&self, params: &GenParams) -> &'static str {
+        METHODS[usize::from(request_widths(&self.widths, params).is_ok_and(|w| !w.is_empty()))]
+    }
+
+    fn drafts(&self) -> bool {
+        !self.widths.is_empty()
+    }
+
+    fn apart(&mut self, at: &[(usize, usize)]) -> bool {
+        let Ok(programs) = self.programs() else { return false };
+        let own = |&(lane, pos): &(usize, usize)| programs.lane(lane).is_some_and(|s| s.plain.serving(chunks_of(pos as u32)).is_some());
+        let own = at.iter().all(own);
+        // (own steps must be possible too: a lane that waits near the end of its context leaves the
+        // others no room for a drafted step, and `verify` then takes those)
+        let round = own && at.iter().any(|x| self.drafting[x.0].policy.is_some()) && self.fits_round(at.iter().map(|x| x.1 as u32));
+        self.way = self.pace.way(at.iter().map(|x| x.0), own, round);
+        self.way != Way::Step
+    }
+
+    /// (all lanes in one step, or one at a time in programs that write no other)
+    fn verify(&mut self, asks: &[Ask<'_>], parked: &[u32]) -> Result<Vec<Verified>> {
+        if self.way == Way::Round && asks.len() > 1 && self.fits_round(parked.iter().copied()) {
+            return self.verify_all(asks, parked);
+        }
+        self.round = false;
+        let &Ask { lane, last, pos, left, .. } = asks.first().ok_or("a verify step without a lane")?;
+        let (at, token) = (u32::try_from(pos)?, u32::try_from(last)?);
+        let own = &self.drafting[lane];
+        // (the last token of a reply is no draft's to guess)
+        let k = own.policy.as_ref().filter(|_| left > 1).and_then(|p| self.resident.draft_room(Some(lane), at, p.choose() as u32));
+        let Some(k) = k else {
+            let (mut writes, mut ids) = (vec![None; self.lanes()], vec![0; self.lanes()]);
+            (writes[lane], ids[lane]) = (Some(at), token);
+            self.step_alone(&writes, &ids)?.ok_or("a lane without steps of its own")?;
+            return Ok(vec![Verified { input: vec![last], greedy: vec![self.resident.token()? as i32] }]);
+        };
+        let from = Instant::now();
+        let out = self.resident.speculate(Some(lane), at, token, own.state, k, &self.owner.lease)?;
+        self.drafting[lane].last = (k, from.elapsed().as_secs_f64() * 1e3);
+        let words = |v: Vec<u32>| v.into_iter().map(|x| x as i32);
+        Ok(vec![Verified { input: std::iter::once(last).chain(words(out.drafts)).collect(), greedy: words(out.picks).collect() }])
+    }
+
+    fn verified_row(&mut self, lane: usize, row: usize) -> Result<Vec<u8>> {
+        if self.round {
+            let r = self.own()?.drafted.as_ref().ok_or("lanes without a drafted step")?;
+            let bytes = r.step.d.vocab * 2;
+            let of = r.step.capped.subspan((lane as u64 * u64::from(r.each) + row as u64) * bytes, bytes)?;
+            return self.resident.read(of, bytes);
+        }
+        self.resident.logits(u32::try_from(row)?)
+    }
+
+    // TODO(rusty-bends-overhaul): the state a lane's next drafts start from is the row that chose its
+    // last token.
+    fn verify_done(&mut self, lane: usize, picked: &[i32], _left: usize, _params: &GenParams) -> Result<()> {
+        let accepted = picked.len().checked_sub(1).ok_or("a step without a token")?;
+        // (a step of all lanes leaves its states where the lane's own steps leave theirs)
+        let (first, round) = (self.state(lane)?, self.round);
+        let own = &mut self.drafting[lane];
+        let (k, ms) = own.last;
+        own.state = first + accepted as u32;
+        if let Some(policy) = &mut own.policy {
+            policy.observe(u64::from(k), accepted, (!round).then_some(ms));
+        }
+        self.pace.took(lane, (!round).then_some(ms), picked.len());
+        Ok(())
     }
 
     fn prompt_dropped(&mut self, lane: usize) {
@@ -391,11 +610,19 @@ impl LaneEngine for Engine {
             return Ok(());
         }
         let inputs = self.own()?.inputs;
-        self.upload(inputs, &step_words(&at, tok_ids, inputs.bytes() as usize))?;
+        self.resident.put_bytes(inputs, &step_words(&at, tok_ids, inputs.bytes() as usize))?;
         self.owner.lease.before_program()?;
         let r = &mut self.resident;
         let programs = r.progs.as_ref().and_then(|p| p.lanes.as_ref()).ok_or("Gemma 4 Direct programs were released")?;
-        crate::engine::direct_trace::run_marked(&mut r.session, &programs.step(&writes)?, true, "Gemma 4 lanes step")
+        let from = Instant::now();
+        crate::engine::direct_trace::run_marked(&mut r.session, &programs.plain.step(&writes)?, true, "Gemma 4 lanes step")?;
+        self.pace.shared(from.elapsed().as_secs_f64() * 1e3);
+        // (their states lie behind those of the lanes' own steps)
+        let first = self.state(n)?;
+        for (lane, own) in self.drafting.iter_mut().enumerate().filter(|x| writes[x.0].is_some()) {
+            own.state = first + lane as u32;
+        }
+        Ok(())
     }
 
     fn argmax_batch(&mut self) -> Result<Vec<u32>> {
@@ -404,8 +631,8 @@ impl LaneEngine for Engine {
             of[lane] = self.resident.token()?;
             return Ok(of);
         }
-        let (picks, n) = (self.own()?.picks, self.lanes() as u64);
-        let raw = self.download(picks, n * 4)?;
+        let (picks, n) = (self.own()?.plain.picks, self.lanes() as u64);
+        let raw = self.resident.read(picks, n * 4)?;
         Ok(raw.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect())
     }
 
@@ -416,12 +643,16 @@ impl LaneEngine for Engine {
             of[lane * row.len()..][..row.len()].copy_from_slice(&row);
             return Ok(of);
         }
-        let (capped, bytes) = (self.own()?.step.capped, self.lanes() as u64 * self.resident.layout.d.vocab * 2);
-        self.download(capped, bytes)
+        let (capped, bytes) = (self.own()?.plain.step.capped, self.lanes() as u64 * self.resident.layout.d.vocab * 2);
+        self.resident.read(capped, bytes)
     }
 
     fn lane_admitted(&mut self, lane: usize, prompt_len: usize) {
         self.owner.admit(lane, prompt_len);
+    }
+
+    fn lane_drafted(&mut self, drafts: usize) {
+        self.owner.drafted(drafts);
     }
 
     fn lane_advanced(&mut self, lane: usize, pos: usize, elapsed: Duration) {
@@ -441,17 +672,43 @@ impl LaneEngine for Engine {
     }
 }
 
-/// The host's words of a step, `bytes` long: each lane's position in a line of its own, then the tokens.
+/// The host's words of a step, `bytes` long: the tokens, and each lane's position in a line of its own
+/// at the end.
 fn step_words(at: &[u32], ids: &[u32], bytes: usize) -> Vec<u8> {
-    let mut out = vec![0; bytes];
-    let line = (bytes - ids.len() * 4) / at.len().max(1);
-    for (lane, pos) in at.iter().enumerate() {
-        out[lane * line..][..4].copy_from_slice(&pos.to_le_bytes());
-    }
-    for (i, id) in ids.iter().enumerate() {
-        out[at.len() * line + i * 4..][..4].copy_from_slice(&id.to_le_bytes());
-    }
+    let mut out: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+    out.resize(bytes - at.len() * LINE as usize, 0);
+    at.iter().for_each(|&pos| line(&mut out, pos));
     out
+}
+
+/// A line that begins with `word`.
+fn line(out: &mut Vec<u8>, word: u32) {
+    let at = out.len();
+    out.resize(at + LINE as usize, 0);
+    out[at..at + 4].copy_from_slice(&word.to_le_bytes());
+}
+
+/// The host's words of a drafted step of all lanes, a line each: every lane's position, the state its
+/// drafts start from, and its last token in each of its `rows` (the drafts go over all but the first).
+fn round_words(at: &[u32], states: &[u32], tokens: &[u32], rows: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(at.len() * (2 + rows) * LINE as usize);
+    at.iter().chain(states).for_each(|&w| line(&mut out, w));
+    tokens.iter().for_each(|&t| (0..rows).for_each(|_| line(&mut out, t)));
+    out
+}
+
+/// What lane `lane` of `lanes` read and chose in a drafted step of `rows` rows each, `k` of them drafts:
+/// `raw` begins with the lines of the tokens and ends with the lines of the choices.
+// TODO(rusty-bends-overhaul): a lane's reply holds its own rows alone, its last token and `k` drafts.
+fn round_reply(raw: &[u8], lanes: usize, lane: usize, rows: usize, last: i32, k: usize) -> std::result::Result<Verified, &'static str> {
+    let choices = raw.len().checked_sub((lanes * rows * 4).next_multiple_of(LINE as usize)).ok_or("a short readback")?;
+    let token = |row: usize| word_at(raw, (lane * rows + row) * LINE as usize).map(|x| x as i32);
+    let choice = |row: usize| word_at(raw, choices + (lane * rows + row) * 4).map(|x| x as i32);
+    if lane >= lanes || k >= rows {
+        return Err("rows of another lane");
+    }
+    let input = std::iter::once(Ok(last)).chain((1..=k).map(token)).collect::<std::result::Result<_, _>>()?;
+    Ok(Verified { input, greedy: (0..=k).map(choice).collect::<std::result::Result<_, _>>()? })
 }
 
 /// A Gemma 4 load that serves several lanes.
@@ -463,6 +720,38 @@ pub(super) struct Server {
 impl LaneServer for Server {
     fn hbm_bytes(&self) -> [u64; 5] {
         self.engine.owner.ledger
+    }
+
+    fn image_input(&self) -> Option<(&VisionSpec, ImageLimits)> {
+        self.engine.media.as_ref().map(|m| (&m.images.spec, m.images.limits))
+    }
+
+    fn set_images(&mut self, lane: usize, images: Vec<PreparedImage>) {
+        if let Some(m) = &mut self.engine.media {
+            m.images.inputs.bring(lane, images);
+        }
+    }
+
+    fn audio_input(&self) -> Option<AudioInput> {
+        self.engine.media.as_ref()?.audio.as_ref().map(|a| a.0)
+    }
+
+    fn set_clips(&mut self, lane: usize, clips: Vec<Clip>) {
+        if let Some((_, inputs)) = self.engine.media.as_mut().and_then(|m| m.audio.as_mut()) {
+            inputs.bring(lane, clips);
+        }
+    }
+
+    fn vision_report(&mut self) -> Option<VisionReport> {
+        self.vision_report_of(0)
+    }
+
+    fn vision_report_of(&mut self, lane: usize) -> Option<VisionReport> {
+        self.engine.media.as_ref()?.images.inputs.lane(lane).report()
+    }
+
+    fn draft_widths(&self) -> Option<Vec<u64>> {
+        Some(self.engine.widths.clone())
     }
 
     fn prefix_stats(&self) -> Option<PrefixStats> {
@@ -489,18 +778,16 @@ impl LaneServer for Server {
 impl BatchLaneServer for Server {
     fn open_with_parent(cfg: &EngineConfig, h6: &Path, _lanes: u32, parent: Option<u32>) -> Reply<Self> {
         let (adm, owner, mut resident) = open_resident(cfg, h6, parent)?;
-        let Admitted { spec, eos, kept, .. } = adm;
-        let stage = match Engine::prepare_stage(&mut resident) {
-            Ok(s) => s,
-            Err(e) => {
-                let why = direct_owner::load_failed(format!("Gemma 4 Direct lanes: {e}"), resident.close());
-                owner.live.set_phase("idle", "Gemma 4 Direct load failed");
-                return Err(why);
-            }
-        };
+        let Admitted { spec, eos, kept, draft, images, audio, .. } = adm;
+        let stage = resident.stage.take();
         let kept = Kept::of(INTERVAL, kept.slots, resident.layout.rings.bytes());
         let eos = eos.iter().filter_map(|&x| u32::try_from(x).ok()).collect();
-        let mut engine = Engine { resident, owner, stage: Some(stage), kept, eos, alone: None };
+        let lanes = resident.lanes.as_ref().map_or(0, |l| l.1.seats.len());
+        let drafting = (0..lanes).map(|_| Drafting::default()).collect();
+        let programs = resident.progs.as_ref().and_then(|p| p.lanes.as_ref());
+        let widths = draft.zip(programs).map_or_else(Vec::new, |((own, _), p)| p.drafts(&own.ks));
+        let media = images.map(|(geo, _)| Media::new(cfg, lanes, geo.spec, audio, resident.layout.d.image_blocks));
+        let mut engine = Engine { resident, owner, stage, kept, media, eos, alone: None, widths, drafting, pace: LanePace::new(lanes), way: Way::Step, round: false };
         let (hosts, files) = match engine.saved(cfg, spec.fp8_weights) {
             Ok(both) => both,
             Err(e) => {
@@ -530,7 +817,7 @@ impl BatchLaneServer for Server {
 #[cfg(test)]
 mod tests {
     use super::super::kernels::KERNELS;
-    use super::super::plan::{dims, Extra};
+    use super::super::plan::{dims, Draft, Extra, Soft};
     use super::super::runtime::{host_check, Emitter};
     use super::*;
     use crate::engine::gemma4::tests::{b12, b31, e2b, e4b};
@@ -555,23 +842,23 @@ mod tests {
         for (spec, kv8) in [e2b(), e4b(), b12(), b31()].into_iter().flat_map(|s| [(s.clone(), false), (s, true)]) {
             let (one, l) = laid(spec, 8192, 3, 2, kv8);
             let d = &one.d;
-            assert_eq!((l.seats.len(), l.kept.len(), l.step.rows), (3, 6, 3));
+            assert_eq!((l.seats.len(), l.kept.len(), l.plain.step.rows), (3, 6, 3));
             assert_eq!((l.bytes.kv_global, l.bytes.kv_ring), (3 * one.bytes.kv_global, 3 * one.bytes.kv_ring));
             assert!(l.bytes.total().is_multiple_of(4096) && l.base >= one.end);
             let mut spans = l.kept.clone();
-            spans.extend([l.inputs, l.picks, l.step.fin, l.step.logits, l.step.capped]);
+            spans.extend([l.inputs, l.plain.picks, l.plain.step.fin, l.plain.step.logits, l.plain.step.capped]);
             for s in &l.seats {
                 spans.push(s.rings);
-                spans.extend(rows(&s.dec).caches);
+                spans.extend(rows(&s.own).caches);
             }
             // what the lanes' attention writes, layer by layer
             for g in 0..d.n_layers {
-                for a in l.seats.iter().map(|s| &s.acts[g]) {
+                for a in l.plain.acts.iter().map(|a| &a[g]) {
                     spans.extend([a.q, a.core, a.ring.qb, a.ring.scores, a.ring.probs, a.ring.part, a.ring.stats]);
-                    spans.extend((!d.is_shared(g)).then_some([a.k, a.v]).into_iter().flatten().filter(|s| s.bytes() < l.step.step[g].k.bytes()));
+                    spans.extend((!d.is_shared(g)).then_some([a.k, a.v]).into_iter().flatten().filter(|s| s.bytes() < l.plain.step.step[g].k.bytes()));
                     spans.extend(d.is_global(g).then_some(a.gqb));
                 }
-                spans.extend([l.step.step[g].h, l.step.step[g].h2, l.step.step[g].x[1]]);
+                spans.extend([l.plain.step.step[g].h, l.plain.step.step[g].h2, l.plain.step.step[g].x[1]]);
             }
             let end = l.base + l.bytes.total();
             assert!(spans.iter().all(|s| s.address() >= l.base && s.address() + s.bytes() <= end));
@@ -579,14 +866,19 @@ mod tests {
             // a layer without keys of its own reads those of its lane
             for s in &l.seats {
                 for g in 0..d.n_layers {
-                    assert_eq!(s.dec.seen[g].k.address(), s.dec.kv[d.kv_source(g)].unwrap().k.address());
+                    assert_eq!(s.own.seen[g].k.address(), s.own.kv[d.kv_source(g)].unwrap().k.address());
                 }
             }
         }
     }
 
+    /// The image and audio embedders of E2B and E4B, of 12B, and of 31B.
+    const SMALL: Soft = Soft { budget: 280, values: None, hid: 768, samples: None };
+    const UNIFIED: Soft = Soft { budget: 280, values: Some(6912), hid: 3840, samples: Some(640) };
+    const TOWERED: Soft = Soft { budget: 280, values: None, hid: 1152, samples: None };
+
     #[test]
-    fn lanes_without_room_or_beside_other_inputs_are_refused() {
+    fn lanes_without_room_are_refused_and_images_take_none_of_it() {
         let d = dims(&b12()).unwrap();
         let one = Layout::plan(&d, 4096, &Extra::default()).unwrap();
         let kept = LaneKeep { slots: 1, ..LaneKeep::default() };
@@ -595,9 +887,12 @@ mod tests {
         assert!(LaneLayout::build(&one, 2, kept, at, bytes).is_ok());
         assert!(LaneLayout::build(&one, 2, kept, at, bytes - 4096).is_err());
         assert!(LaneLayout::plan(&one, 0, kept).is_err() && LaneLayout::plan(&one, 33, kept).is_err());
-        let soft = Some(super::super::plan::Soft { budget: 280, values: None, hid: 1152, samples: None });
-        let images = Layout::plan(&d, 4096, &Extra { soft, ..Extra::default() }).unwrap();
-        assert!(LaneLayout::plan(&images, 2, kept).unwrap_err().contains("images"));
+        let images = Layout::plan(&d, 4096, &Extra { soft: Some(UNIFIED), ..Extra::default() }).unwrap();
+        assert!(images.total() > one.total() && images.tile[0].flow.ext.is_some());
+        let beside = LaneLayout::plan(&images, 2, kept).unwrap();
+        assert_eq!(beside.bytes.total(), bytes);
+        let steps = [Some(&beside.plain), beside.drafted.as_ref()].into_iter().flatten();
+        assert!(steps.flat_map(|r| &r.step.step).all(|a| a.flow.ext.is_none()), "a step reads no image");
     }
 
     #[test]
@@ -610,7 +905,7 @@ mod tests {
                 let p = stage_pairs(&one, s, within).unwrap();
                 assert_eq!((p.chunks.len(), p.save.len(), p.load.len()), (3, 1, 1));
                 let moved = |side: fn(&(Span, Span)) -> Span| p.save.iter().chain(&p.chunks).flatten().map(side).collect::<Vec<_>>();
-                for (spans, dec) in [(moved(|x| x.0), &one.dec), (moved(|x| x.1), &s.dec)] {
+                for (spans, dec) in [(moved(|x| x.0), &one.dec), (moved(|x| x.1), &s.own.dec)] {
                     let all: u64 = dec.kv.iter().flatten().map(|kv| kv.k.bytes() + kv.v.bytes()).sum();
                     assert_eq!(spans.iter().map(|s| s.bytes()).sum::<u64>(), all);
                     assert!(apart(spans));
@@ -634,10 +929,10 @@ mod tests {
             let two: u64 = of.caches.iter().map(|c| c.bytes() / of.chunks * 2).sum();
             assert_eq!((of.chunks, l.bytes.park), (3, 2 * (two + one.rings.bytes())));
             let mut spans: Vec<Span> = l.kept.iter().chain(l.shelves.iter().flatten()).copied().collect();
-            spans.extend([l.inputs, l.picks, l.step.fin, l.step.logits, l.step.capped]);
+            spans.extend([l.inputs, l.plain.picks, l.plain.step.fin, l.plain.step.logits, l.plain.step.capped]);
             for s in &l.seats {
                 spans.push(s.rings);
-                spans.extend(rows(&s.dec).caches);
+                spans.extend(rows(&s.own).caches);
             }
             assert!(apart(spans));
             let whole = |base: u64, bytes: u64| g2cf_exec::arena::Arena::hbm(base, bytes).unwrap().backing();
@@ -679,28 +974,28 @@ mod tests {
     #[test]
     fn a_step_runs_each_writing_lane_over_its_own_chunks_alone() {
         let (_, l) = laid(e4b(), 16_384, 3, 0, false);
-        let globals: Vec<usize> = (0..l.step.d.n_layers).filter(|&x| l.step.d.is_global(x)).collect();
-        let programs = programs(&Kernels::dry(), &l, &mut Names { room: false }).unwrap();
-        let seq = programs.step(&[Some(4095), None, Some(8192)]).unwrap();
+        let globals: Vec<usize> = (0..l.plain.step.d.n_layers).filter(|&x| l.plain.step.d.is_global(x)).collect();
+        let programs = programs(&Kernels::dry(), &l, None, &mut Names { room: false }).unwrap();
+        let seq = programs.plain.step(&[Some(4095), None, Some(8192)]).unwrap();
         let mut want = Vec::new();
         for i in 0..=globals.len() {
-            want.push(format!("step of 3 lanes, part {i}"));
+            want.push(format!("step of 3 lanes, 1 rows each, part {i}"));
             if let Some(g) = globals.get(i) {
-                want.extend([format!("lane 0 layer {g} over 1 chunks"), format!("lane 2 layer {g} over 4 chunks")]);
+                want.extend([format!("lane 0 layer {g}, 1 rows over 1 chunks"), format!("lane 2 layer {g}, 1 rows over 4 chunks")]);
             }
         }
         assert_eq!(seq.into_iter().cloned().collect::<Vec<_>>(), want);
-        assert!(programs.step(&[Some(16_384), None, None]).is_err());
+        assert!(programs.plain.step(&[Some(16_384), None, None]).is_err());
         assert_eq!(programs.all().count(), globals.len() + 1 + globals.len() * 3 * 3);
     }
 
     #[test]
     fn a_lane_that_writes_alone_runs_its_own_step() {
-        let (one, l) = laid(e4b(), 16_384, 3, 0, true);
+        let (_, l) = laid(e4b(), 16_384, 3, 0, true);
         let k = Kernels::dry();
-        let mut programs = programs(&k, &l, &mut Names { room: true }).unwrap();
+        let mut programs = programs(&k, &l, None, &mut Names { room: true }).unwrap();
         assert!(programs.alone(&[None, Some(5), None]).is_none(), "no such step was made");
-        programs.add_alone(&Emit::new(&k, &one), &l, [4, 1], &mut Names { room: true }, &mut LeftOut::default()).unwrap();
+        programs.add_alone(&k, &l, [4, 1], &mut Names { room: true }, &mut LeftOut::default()).unwrap();
         for (pos, nch) in [(0, 1), (4095, 1), (4096, 4), (16_383, 4)] {
             let (lane, at, step) = programs.alone(&[None, Some(pos), None]).unwrap();
             assert_eq!((lane, at), (1, pos));
@@ -708,16 +1003,130 @@ mod tests {
         }
         assert!(programs.alone(&[Some(1), Some(5), None]).is_none() && programs.alone(&[None; 3]).is_none());
         // without room for them every lane takes the step of all
-        let (mut left, mut full) = (LeftOut::default(), super::programs(&k, &l, &mut Names { room: false }).unwrap());
-        full.add_alone(&Emit::new(&k, &one), &l, [1], &mut Names { room: false }, &mut left).unwrap();
+        let (mut left, mut full) = (LeftOut::default(), super::programs(&k, &l, None, &mut Names { room: false }).unwrap());
+        full.add_alone(&k, &l, [1], &mut Names { room: false }, &mut left).unwrap();
         assert!(full.alone(&[Some(1), None, None]).is_none() && !left.is_empty());
+    }
+
+    /// A lane's drafter reads the lane's caches and the states of all lanes, and its steps leave theirs
+    /// in rows of its own.
+    #[test]
+    fn each_lane_drafts_on_its_own_caches_and_states() {
+        for spec in [e2b(), b31()] {
+            let d = G4Dims { kv8: true, ..dims(&spec).unwrap() };
+            let draft = Some(Draft { d: super::super::draft::tests::assist(&d).decoder_dims(&d), k: 4 });
+            let one = Layout::plan(&d, 8192, &Extra { draft, ..Extra::default() }).unwrap();
+            let l = LaneLayout::build(&one, 3, LaneKeep { slots: 1, ..LaneKeep::default() }, one.end.next_multiple_of(4096), u64::MAX).unwrap();
+            let row = u64::from(one.hp) * 2;
+            assert!(one.rows == 5 && l.plain.step.draft.is_none());
+            let states = l.seats[0].own.draft.as_ref().unwrap().states;
+            assert_eq!((states.bytes(), l.plain.step.fin.address()), (18 * row, states.address() + 15 * row));
+            for (lane, s) in l.seats.iter().enumerate() {
+                let dr = s.own.draft.as_ref().unwrap();
+                assert_eq!((dr.states.address(), dr.state_rows), (states.address(), 18));
+                assert_eq!((s.own.fin.address(), s.own.fin.bytes()), (states.address() + lane as u64 * 5 * row, 5 * row));
+                for (x, kv) in dr.dec.seen.iter().enumerate() {
+                    let of = if dr.dec.d.is_global(x) { d.src_g } else { d.src_s }.unwrap();
+                    assert_eq!(kv.k.address(), s.own.kv[of].unwrap().k.address());
+                }
+            }
+            let mut programs = programs(&Kernels::dry(), &l, Some(&[4, 2]), &mut Names { room: true }).unwrap();
+            assert!(programs.lane(0).unwrap().room(8192, 0, 4).is_none(), "no such step was made");
+            programs.add_alone(&Kernels::dry(), &l, [2, 1], &mut Names { room: true }, &mut LeftOut::default()).unwrap();
+            let steps = programs.lane(2).unwrap();
+            let room = |pos, k| steps.room(8192, pos, k);
+            assert_eq!([room(0, 4), room(0, 3), room(0, 1), room(4095, 4), room(8187, 4), room(8188, 4), room(8190, 4)], [Some(4), Some(2), None, Some(4), Some(4), Some(2), None]);
+        }
+    }
+
+    /// The step that verifies the drafts of all lanes reads each lane's own token lines, gives every lane
+    /// rows of its own in every buffer, and leaves its states where the lane's own steps leave theirs.
+    #[test]
+    fn a_drafted_step_of_all_lanes_has_rows_for_each() {
+        for spec in [e4b(), b31()] {
+            let d = G4Dims { kv8: true, ..dims(&spec).unwrap() };
+            let draft = Some(Draft { d: super::super::draft::tests::assist(&d).decoder_dims(&d), k: 4 });
+            let one = Layout::plan(&d, 8192, &Extra { draft, ..Extra::default() }).unwrap();
+            let l = LaneLayout::build(&one, 3, LaneKeep::default(), one.end.next_multiple_of(4096), u64::MAX).unwrap();
+            let r = l.drafted.as_ref().unwrap();
+            assert_eq!((r.each, r.step.rows, r.acts.len()), (5, 15, 3));
+            let all = r.step.draft.as_ref().unwrap();
+            let [to, back] = l.drafts.unwrap();
+            let mut spans = vec![l.inputs, r.step.logits, r.step.capped, r.picks, l.plain.step.capped, l.plain.step.fin];
+            for (lane, (s, acts)) in l.seats.iter().zip(&r.acts).enumerate() {
+                let dr = s.own.draft.as_ref().unwrap();
+                for row in 0..5 {
+                    assert_eq!(all.token(lane as u32 * 5 + row).unwrap(), dr.token(row).unwrap());
+                }
+                assert_eq!(s.own.fin, r.step.fin.subspan(lane as u64 * s.own.fin.bytes(), s.own.fin.bytes()).unwrap());
+                let line = l.cursors.subspan(lane as u64 * LINE, LINE).unwrap();
+                assert!(acts.iter().chain(&dr.acts).chain(&s.own.step).all(|a| a.flow.cursor == line));
+                // where the host writes and reads them
+                assert_eq!([line.address() - to.address(), dr.sel.address() - to.address()], [lane as u64, 3 + lane as u64].map(|x| x * LINE));
+                assert_eq!(dr.tok.address() - to.address(), (6 + 5 * lane as u64) * LINE);
+                assert_eq!(dr.tok.address() - back.address(), 5 * lane as u64 * LINE);
+                // a lane's own steps leave their choices right behind its tokens, in the line whose token the
+                // next lane's steps have written first: one short read of the host holds both
+                assert_eq!((dr.out.address(), dr.out.bytes()), (dr.tok.address() + dr.tok.bytes(), LINE));
+                assert_eq!(dr.picks(5).unwrap().address() + 5 * 4 - dr.token(0).unwrap().address(), 660);
+                spans.extend([dr.tok, dr.sel, s.rings]);
+                spans.extend((lane == 2).then_some(dr.out));
+                for (g, a) in acts.iter().enumerate() {
+                    spans.extend([a.q, a.core, a.ring.qb, a.ring.scores, a.ring.probs, a.ring.part, a.ring.stats]);
+                    spans.extend(d.is_global(g).then_some(a.gqb));
+                }
+            }
+            assert_eq!(r.picks.address() + r.picks.bytes(), back.address() + back.bytes());
+            assert!(apart(spans));
+        }
+    }
+
+    #[test]
+    fn a_drafted_step_is_made_whole_or_not_at_all() {
+        let d = G4Dims { kv8: true, ..dims(&e4b()).unwrap() };
+        let draft = Some(Draft { d: super::super::draft::tests::assist(&d).decoder_dims(&d), k: 4 });
+        let one = Layout::plan(&d, 16_384, &Extra { draft, ..Extra::default() }).unwrap();
+        let l = LaneLayout::build(&one, 2, LaneKeep::default(), one.end.next_multiple_of(4096), u64::MAX).unwrap();
+        let k = Kernels::dry();
+        let mut programs = programs(&k, &l, Some(&[4]), &mut Names { room: true }).unwrap();
+        let mut left = LeftOut::default();
+        programs.add_drafted(&k, &l, &mut Names { room: false }, &mut left).unwrap();
+        assert!(programs.drafted.is_none() && !left.is_empty());
+        programs.add_drafted(&k, &l, &mut Names { room: true }, &mut LeftOut::default()).unwrap();
+        let step = programs.drafted.as_ref().unwrap();
+        // (the rows of lane 1 are in its second chunk)
+        let seq = step.step(&[None, Some(4096)]).unwrap();
+        let of: Vec<_> = seq.iter().filter(|name| name.starts_with("lane")).collect();
+        assert!(!of.is_empty() && of.iter().all(|name| name.starts_with("lane 1 ") && name.ends_with("5 rows over 2 chunks")), "{of:?}");
+        assert!(step.reaches(16_383) && !step.reaches(16_384));
+        // the load announces a width once a lane has steps for it
+        assert!(programs.drafts(&[4]).is_empty());
+        programs.add_alone(&k, &l, [1], &mut Names { room: true }, &mut LeftOut::default()).unwrap();
+        assert_eq!(programs.drafts(&[4]), [4]);
+    }
+
+    #[test]
+    fn a_drafted_steps_words_reach_and_leave_the_lanes_that_asked() {
+        let out = round_words(&[5, 6], &[7, 8], &[1, 2], 3);
+        let words: Vec<u32> = out.chunks(LINE as usize).map(|l| word_at(l, 0).unwrap()).collect();
+        assert_eq!(words, [5, 6, 7, 8, 1, 1, 1, 2, 2, 2]);
+        // the tokens come back with drafts over them, then a line of other words, then the choices
+        let mut raw = Vec::new();
+        [1, 11, 12, 2, 21, 22, 99].into_iter().for_each(|w| line(&mut raw, w));
+        let at = raw.len();
+        (100..106u32).for_each(|w| raw.extend(w.to_le_bytes()));
+        raw.resize(at + LINE as usize, 0);
+        let of = |lane, k| round_reply(&raw, 2, lane, 3, 2, k).map(|v| (v.input, v.greedy));
+        assert_eq!(of(1, 2), Ok((vec![2, 21, 22], vec![103, 104, 105])));
+        assert_eq!(of(1, 0), Ok((vec![2], vec![103])));
+        assert!(of(2, 0).is_err() && of(0, 3).is_err());
     }
 
     #[test]
     fn a_steps_words_are_a_line_of_position_each_and_the_tokens() {
         let out = step_words(&[5, 6], &[7, 8], 2 * 128 + 8);
         let word = |at: usize| u32::from_le_bytes(out[at..at + 4].try_into().unwrap());
-        assert_eq!([word(0), word(128), word(256), word(260)], [5, 6, 7, 8]);
+        assert_eq!([word(0), word(4), word(8), word(136)], [7, 8, 5, 6]);
         assert_eq!(out.iter().filter(|&&b| b != 0).count(), 4);
     }
 
@@ -734,9 +1143,20 @@ mod tests {
             eprintln!("skipped: {} lacks a kernel of the table", dir.display());
             return;
         }
-        for (spec, lanes, fp8, kv8) in [(e2b(), 2, false, true), (e4b(), 4, true, true), (e4b(), 3, false, false), (b12(), 4, true, true), (b12(), 16, false, false), (b31(), 2, true, true)] {
+        for (spec, lanes, fp8, kv8, soft) in [
+            (e2b(), 2, false, true, Some(SMALL)),
+            (e4b(), 4, true, true, Some(SMALL)),
+            (e4b(), 3, false, false, None),
+            (b12(), 4, true, true, Some(UNIFIED)),
+            (b12(), 16, false, false, None),
+            (b12(), 16, true, true, None),
+            (b31(), 2, true, true, Some(TOWERED)),
+        ] {
             let d = G4Dims { fp8, kv8, ..dims(&spec).unwrap() };
-            let ops = |lanes| host_check(&d, 8192, &Extra::default(), lanes, &files, vec![], 0).unwrap_or_else(|e| panic!("{} layers, {lanes:?} (fp8 {fp8}, FP8 K/V {kv8}): {e}", d.n_layers));
+            // (with FP8 matrices the size's own drafter beside them)
+            let draft = fp8.then(|| Draft { d: super::super::draft::tests::assist(&d).decoder_dims(&d), k: 4 });
+            let extra = Extra { draft, soft, ..Extra::default() };
+            let ops = |lanes| host_check(&d, 8192, &extra, lanes, &files, vec![], usize::MAX).unwrap_or_else(|e| panic!("{} layers, {lanes:?} (fp8 {fp8}, FP8 K/V {kv8}): {e}", d.n_layers));
             let (one, many) = (ops(None), ops(Some((lanes, LaneKeep { slots: 1, ..LaneKeep::default() }))));
             eprintln!("{} layers: {one} operations, {many} with {lanes} lanes", d.n_layers);
             assert!(many > one);

@@ -9,6 +9,7 @@ use super::{
 use crate::engine::qwen3::spec::dspine::DSpineCfg;
 use crate::{
     engine::direct_calibrate::Calibration,
+    engine::direct_plans::{made_of, Plans},
     engine::mem_report::MemReport,
     engine::qwen3::{prefix_cache::PrefixStats, KV_CHUNK},
     engine::rope::{Positions, RopePlan},
@@ -143,7 +144,17 @@ impl Proposals {
         };
         layout.split_k0 = observed && !layout.packs() && crate::engine::insight::direct::observer::steps_rows(layout.hidden_row());
         if !super::commands::measured(model) {
-            layout.bill = Some(super::step::bill(&gs, &layout, |t| self.verifies(t))?);
+            // A screen asks for many contexts, and again for those that are refused.
+            static BILLS: Plans<super::step::Bill> = Plans::new(512);
+            let source = match self {
+                Self::Drafter { block, .. } => format!("{block:?}"),
+                Self::Seed { width } => format!("seed {width}"),
+                Self::Plain => "plain".into(),
+                Self::Embed { deep } => format!("embed {deep}"),
+            };
+            // TODO(rusty-bends-overhaul): the key holds everything the graphs and the layout are made of.
+            let key = format!("{source} {cache} {ctx} {tall} {kv8} {} {model:?}", layout.split_k0);
+            layout.bill = Some(BILLS.get(key, || super::step::bill(&gs, &layout, |t| self.verifies(t)))?);
         }
         Ok((gs, layout))
     }
@@ -391,9 +402,6 @@ pub(crate) fn qualify(mut model: ModelSpec, cfg: &EngineConfig, what: &str) -> R
             return Err(format!("Direct Qwen3.6 with routed experts does not support {what} yet"));
         }
     }
-    if cfg.vision_max_patches > 0 && cfg.lanes > 1 {
-        return Err(format!("Direct {what} does not support images in several lanes yet"));
-    }
     if embeds {
         let missing = [
             (kv8(cfg.kv_dtype), "FP8 K/V"),
@@ -461,7 +469,7 @@ pub(super) fn proposals(cfg: &EngineConfig) -> Reply<(Proposals, Vec<u64>, Model
 }
 
 /// The vision tower of a load that takes images.
-fn vision(cfg: &EngineConfig) -> Reply<Option<VisionSpec>> {
+pub(super) fn vision(cfg: &EngineConfig) -> Reply<Option<VisionSpec>> {
     let vs = (cfg.vision_max_patches > 0).then(|| VisionSpec::from_model_dir(&cfg.model_dir)).transpose()?;
     if let Some(vs) = &vs {
         if !embeds(&crate::engine::model_spec(&cfg.model_dir)?, cfg) {
@@ -674,8 +682,11 @@ pub(crate) fn serving_plans(
     nic: bool,
     images: Option<bool>,
 ) -> Reply<Vec<MemReport>> {
-    let (source, _, model) = proposals(cfg)?;
-    runtime::plans(cfg, &model, &source, nic, images).map_err(|e| e.to_string())
+    static PLANS: Plans<Vec<MemReport>> = Plans::new(64);
+    let (source, widths, model) = proposals(cfg)?;
+    let tower = [cfg.model_dir.join("preprocessor_config.json")];
+    let key = format!("{nic} {images:?} {widths:?} {model:?} {}", made_of(cfg, &tower));
+    PLANS.get(key, || runtime::plans(cfg, &model, &source, nic, images).map_err(|e| e.to_string()))
 }
 /// The prefix parking a load of `cfg` plans (`--prefix-park-gb`), as `(slots, rows per slot)`
 /// for its worker (`(0, 0)`: nothing is parked).
@@ -925,7 +936,7 @@ pub(super) fn serve_lanes(
         calib: None,
         proposals,
         model,
-        vision: None,
+        vision: vision(&cfg)?,
         h6: h6.to_owned(),
         nic: None,
         teardown: cfg.teardown_err.clone().unwrap_or_default(),

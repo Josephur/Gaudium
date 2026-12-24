@@ -37,7 +37,7 @@ fn operands(w: &Work) -> Option<(Vec<Bytes>, Vec<Bytes>)> {
 }
 
 fn publisher(w: &Work) -> bool {
-    matches!(w, Work::Kernel(p, ..) if matches!(p.file, rows::PLAN | rows::PLAN8))
+    matches!(w, Work::Kernel(p, ..) if rows::publishes(p.file))
 }
 
 /// [`operands`] of an operation a product may move across. `None` for the others: a route

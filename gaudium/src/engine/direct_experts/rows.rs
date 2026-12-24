@@ -39,6 +39,12 @@ pub(super) const MAX_ROWS: u32 = 8;
 pub(super) const REFUSED: u32 = 0x0001_ffff;
 pub(crate) const PLAN8: &str = "direct_rows_plan8_gaudi2.o";
 pub(crate) const PLAN: &str = "direct_rows_plan_gaudi2.o";
+/// [`PLAN8`] and [`PLAN`] for steps in which a row may take the routes of another
+/// ([`super::routes_from`]).
+pub(crate) const PLAN8_FROM: &str = "direct_rows_plan8_from_gaudi2.o";
+pub(crate) const PLAN_FROM: &str = "direct_rows_plan_from_gaudi2.o";
+const PLAN8_FROM_TEXT: &str = "b7ca9812988acd9a43b770d4ca45302394b7a742a5c9777455a6604ab0e41788f601d29ff883ba69c50872eca5262706";
+const PLAN_FROM_TEXT: &str = "d18ae486d0d038bbc8c1da8d73d42b68452fbb6e67b3f22164a65c2abf456f9610d9f0eae06c98a74ce81be0ae9cc105";
 const PLAN8_TEXT: &str = "f9b28c31f41a5d339889c05352f9e6e6c4039baee34aeeefb330a4c77647d67f5d4698f16700f1f4d8e2027c0a3b3eae";
 const PLAN_TEXT: &str = "a0aca04e085280b1fbba07d82d218c608961645225ae08a70ed8216615e9ccda80856493b0b70ddcb0fdf766a945069c";
 // The objects of a one-row step, whose loops take every extent from their tensors and index space.
@@ -320,6 +326,15 @@ pub(super) fn validate_plan(
     dense(count, &[rows.slots()], 4)
 }
 
+/// [`validate_plan`] with the step's token lines behind its operands.
+fn validate_plan_from(args: &[Tensor], scalars: &[u32], space: &IndexSpace) -> Result<(), PacketError> {
+    let Some((from, args)) = args.split_last() else {
+        return Err(PacketError::Job);
+    };
+    validate_plan(args, scalars, space)?;
+    dense(from, &[super::ROW_LINE, args[0].size[1]], 4)
+}
+
 fn validate_gather(
     args: &[Tensor],
     scalars: &[u32],
@@ -367,21 +382,37 @@ fn validate_combine(
     dense(out, &[H, rows.get()], 2)
 }
 
+/// Whether `file` is a program that writes the slot words of a pass of up to eight rows.
+pub(crate) fn publishes(file: &str) -> bool {
+    matches!(file, PLAN | PLAN8 | PLAN_FROM | PLAN8_FROM)
+}
+
 /// The publisher of the slot words. Its word coordinate is bound per launch.
-fn publisher(rows: Rows) -> Program {
-    let (file, text) = if rows.get() == MAX_ROWS { (PLAN8, PLAN8_TEXT) } else { (PLAN, PLAN_TEXT) };
+fn publisher(rows: Rows, from: bool) -> Program {
+    let (file, text) = match (rows.get() == MAX_ROWS, from) {
+        (true, false) => (PLAN8, PLAN8_TEXT),
+        (false, false) => (PLAN, PLAN_TEXT),
+        (true, true) => (PLAN8_FROM, PLAN8_FROM_TEXT),
+        (false, true) => (PLAN_FROM, PLAN_FROM_TEXT),
+    };
+    let (operands, validate): (&'static [_], _) = if from {
+        (&[In(I32), Out(I32), Out(U32), Out(I32), In(I32)], validate_plan_from as _)
+    } else {
+        (&[In(I32), Out(I32), Out(U32), Out(I32)], validate_plan as _)
+    };
     Program {
         file,
-        spec: KernelSpec {
-            text_sha384: pin(text),
-            operands: &[In(I32), Out(I32), Out(U32), Out(I32)],
-            scalar_words: 1,
-            validate: validate_plan,
-        },
+        spec: KernelSpec { text_sha384: pin(text), operands, scalar_words: 1, validate },
         scalars: &[0],
         space: ONE,
     }
 }
+
+/// The planner of eight rows and the words it writes.
+pub(super) fn plan8() -> Program {
+    publisher(Rows(MAX_ROWS), false)
+}
+pub(super) const PLAN8_SLICE: U32Slice = Rows(MAX_ROWS).slice();
 
 /// Gather, SwiGLU and combine keep their pinned one-row objects.
 pub(super) fn programs(rows: Rows) -> [Program; 3] {
@@ -423,6 +454,7 @@ pub(super) fn programs(rows: Rows) -> [Program; 3] {
 }
 
 pub(crate) const GATHER_FP8: &str = "moe_wave_gather_fp8_gaudi2.o";
+pub(super) const GATHER_FP8_TEXT: &str = "5cfef12de06168c810546f66aa12030e8906a64b505cbb8c76eb8d097065a069f053c5dbac4df6dead95cc84a8f38915";
 pub(crate) const SWIGLU_FP8: &str = "direct_swiglu_fp8_gaudi2.o";
 pub(crate) const COMB_FP8: &str = "moe_wave_comb_fp8_gaudi2.o";
 
@@ -549,7 +581,7 @@ pub(super) fn fp8_programs(rows: Rows) -> [Program; 3] {
         Program {
             file: GATHER_FP8,
             spec: spec(
-                const { pin("5cfef12de06168c810546f66aa12030e8906a64b505cbb8c76eb8d097065a069f053c5dbac4df6dead95cc84a8f38915") },
+                const { pin(GATHER_FP8_TEXT) },
                 GATHER,
                 1,
                 validate_gather_fp8,
@@ -619,6 +651,8 @@ struct Layer {
     pub w12: Span,
     pub w3: Span,
     pub fp8: Option<Fp8>,
+    /// The step's token lines, for a pass in which a row may take the routes of another.
+    pub from: Option<Span>,
 }
 
 enum Step {
@@ -668,13 +702,20 @@ fn lower_with_mirror(
     let (words, offset) = rows.slice().descriptor(storage, first)?;
     let view = |span, dims: &[u32]| Tensor::dense(span, dims);
     let (routed, hidden, all) = ([TOP, t], [H, t], [H, rows.positions()]);
+    let publish = |mut args: Vec<Tensor>, offset: u32| {
+        if let Some(from) = l.from {
+            args.push(view(from, &[super::ROW_LINE, t])?);
+        }
+        let p = publisher(rows, l.from.is_some());
+        (p.spec.validate)(&args, &[offset], &ONE)?;
+        Ok::<_, PacketError>(Step::Publish(p, args, offset))
+    };
     let plan = vec![
         view(l.rid, &routed)?,
         view(l.pos, &routed)?,
         words,
         view(l.count, &[slots])?,
     ];
-    validate_plan(&plan, &[offset], &ONE)?;
     let train = |k: u32, n: u32, a, b, c, at| {
         let routes = routes.subspan(at, half).map_err(address)?;
         // Both formats keep each expert as K rows of N, the only order the
@@ -692,7 +733,7 @@ fn lower_with_mirror(
         (p.spec.validate)(&args, p.scalars, &p.space)?;
         Ok::<_, PacketError>(Step::Tpc(p, args))
     };
-    let mut steps = vec![Step::Publish(publisher(rows), plan, offset)];
+    let mut steps = vec![publish(plan, offset)?];
     if let Some(m) = mirror {
         if m.bytes() != 2 * half
             || !m.address().is_multiple_of(CACHE_LINE)
@@ -701,6 +742,7 @@ fn lower_with_mirror(
                 l.w3, storage,
             ]
             .iter()
+            .chain(&l.from)
             .any(|x| x.overlaps(m))
         {
             return Err(PacketError::Address);
@@ -714,8 +756,7 @@ fn lower_with_mirror(
             w2,
             view(m.subspan(half, half).map_err(address)?, &[slots])?,
         ];
-        validate_plan(&p2, &[off2], &ONE)?;
-        steps.push(Step::Publish(publisher(rows), p2, off2));
+        steps.push(publish(p2, off2)?);
     }
     if let Some(f) = l.fp8 {
         let [gather, swiglu, reduce] = fp8_programs(rows);
@@ -736,6 +777,7 @@ fn lower_with_mirror(
             ]
             .iter()
             .chain(&mirror)
+            .chain(&l.from)
             .any(|x| x.overlaps(f.words))
         {
             return Err(PacketError::Address);
@@ -752,8 +794,7 @@ fn lower_with_mirror(
             words,
             view(part(2, 4 * slots)?, &[slots])?,
         ];
-        validate_plan(&own, &[offset], &ONE)?;
-        steps.push(Step::Publish(publisher(rows), own, offset));
+        steps.push(publish(own, offset)?);
         let gu = vec![
             view(l.gu, &[2 * EF, t, slots])?,
             view(f.s12, &[2 * EF, BANK])?,
@@ -857,6 +898,7 @@ pub(super) fn steps(pass: Pass, l: &super::Layer, storage: Span, offset: u64) ->
             }),
             None => None,
         },
+        from: l.rows_from,
     };
     let steps = lower_with_mirror(rows, &layer, storage, offset, l.lines)?;
     let step = |step| match step {

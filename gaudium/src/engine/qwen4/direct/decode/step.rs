@@ -4,7 +4,7 @@ use super::super::resident::{GROUPS, LAYERS, STOCK_WDS, TOKEN_WDS, WIDTH};
 use super::super::v5::head;
 use super::*;
 use crate::engine::qwen4::pick::Picker;
-use crate::{core::budget::SequenceBudget, engine::qwen4_ple::PleContext};
+use crate::{core::budget::SequenceBudget, engine::qwen4_ple::PleContext, live_profile::{part, Phase}};
 use g2cf_exec::runtime::dag::RunReport;
 
 fn valid_id(id: i32) -> bool {
@@ -486,9 +486,11 @@ impl Model<'_> {
             if let Some(&id) = report.generated_tokens.last() {
                 let position = r.prompt.len() + report.generated_tokens.len() - 1;
                 let observer = taps.as_deref_mut().and_then(Taps::observer);
+                part(Phase::Verify);
                 self.step(session, &mut ctx, position, id, true, &mut decode, observer.as_deref())
                     .map_err(|e| format!("direct decode {position}: {e}"))?;
             }
+            part(Phase::Readout);
             let reading = decode.observation.as_ref().map(|_| Instant::now());
             let next = self.emit(
                 session,
@@ -497,6 +499,7 @@ impl Model<'_> {
                 &mut picker,
                 capture.as_mut(),
             )?;
+            part(Phase::Other);
             if let Some(observer) = taps.as_deref_mut().and_then(Taps::observer) {
                 if let (Some(begin), Some(stats)) = (reading, &mut decode.observation) {
                     if decode_start.is_some() {

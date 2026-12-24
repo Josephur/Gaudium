@@ -430,6 +430,21 @@ pub fn untapped_reason(engine: &str, why_suffix: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Same as [`untapped_reason`], except `--steer` is allowed because the engine applies
+/// activation steering directly on its residual without step taps.
+pub fn untapped_reason_allowing_steer(engine: &str, why_suffix: &str) -> Result<(), String> {
+    let mut o = get().clone();
+    o.steer_file = None;
+    o.steer_by_model.clear();
+    untapped_reason_with(&o, engine, why_suffix, |flag, why| {
+        decide(flag, v::NcFeature::NfEngine, true, why)
+    })?;
+    if let Some(u) = observatory_off(get(), engine, why_suffix) {
+        note_off(u.flag, u.why);
+    }
+    Ok(())
+}
+
 // TODO(rusty-bends-overhaul): an engine without step taps leaves a note exactly when the
 // observatory was asked for.
 fn observatory_off(o: &Options, engine: &str, why_suffix: &str) -> Option<Unavailable> {

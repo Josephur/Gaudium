@@ -26,6 +26,7 @@ use crate::{
         direct_image::{image_ids, image_runs, ImageLimits},
         direct_files,
         direct_prefix::Snapshots,
+        direct_steer::{self, SteerPlan},
         direct_vit::{DirectVit, Tower},
         direct_wait::Wait,
         fp8_graph::{ActCalibrator, WeightPrecision},
@@ -33,22 +34,24 @@ use crate::{
         lm_head::LmHeadPrecision,
         qwen3::{
             park_tier::ParkPlan,
-            prefix_cache::PrefixStats,
+            prefix_cache::{ImageId, PrefixStats},
             samp_rt::dev_params, spec::SpecMethod, ForkRecord,
         },
         qwen4::direct::device::Lease,
         EngineConfig, GenEngine, GenParams, GenReport,
     },
+    live_profile::{part, Phase},
     model_spec::{ModelFamily, ModelSpec},
     nic::insight::InsightTap,
+    steer::Steering,
     verified::{KvDtype, VisDevice},
-    vision::{kept::KeptImages, preprocess::PreparedImage, VisionSpec},
+    vision::{kept::KeptImages, preprocess::PreparedImage, VisionReport, VisionSpec},
 };
 use g2cf_exec::runtime::dag::DagSession;
 use std::{
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc::{self, Receiver, SyncSender},
         Arc, Mutex,
     },
@@ -59,7 +62,8 @@ use std::{
 type Reply<T> = std::result::Result<T, String>;
 type Teardown = Arc<Mutex<Option<String>>>;
 /// The prompt reuse counters as of the last request.
-type Stats = Arc<Mutex<Option<PrefixStats>>>;
+/// What the owner thread last said of its requests.
+type Told<T> = Arc<Mutex<Option<T>>>;
 
 /// The memory report's line of the kept prompt positions.
 pub(super) const PREFIX_PART: &str = "kv-prefix";
@@ -119,6 +123,22 @@ fn layout_report(
             layout.kept_bytes,
         );
     }
+    if layout.steer_weight_bytes > 0 {
+        mem_report.add(
+            crate::verified::HbmCat::CatWeights,
+            "steer-direction",
+            "activation steering direction vector (--steer)",
+            layout.steer_weight_bytes,
+        );
+    }
+    if layout.steer_scratch_bytes > 0 {
+        mem_report.add(
+            crate::verified::HbmCat::CatScratch,
+            "steer-workspace",
+            "activation steering dose cell and residual buffers (--steer)",
+            layout.steer_scratch_bytes,
+        );
+    }
     if tap_bytes > 0 {
         mem_report.add(
             crate::verified::HbmCat::CatOther,
@@ -152,19 +172,8 @@ fn layout_report(
             layout.total_bytes - accounted,
         );
     }
-    if let Some([weights, scratch]) = vit {
-        mem_report.add(
-            crate::verified::HbmCat::CatWeights,
-            "vision-weights",
-            "bf16 vision tower and adapter",
-            weights,
-        );
-        mem_report.add(
-            crate::verified::HbmCat::CatScratch,
-            "vision-scratch",
-            "vision encoder activations",
-            scratch,
-        );
+    if let Some(split) = vit {
+        add_vision(&mut mem_report, split);
     }
     let padding = layout.total_bytes.next_multiple_of(4096) - layout.total_bytes;
     mem_report.add(
@@ -176,12 +185,19 @@ fn layout_report(
     mem_report
 }
 
+/// Adds the encoder on the card to a plan: its weights and its scratch.
+pub(super) fn add_vision(report: &mut crate::engine::mem_report::MemReport, [weights, scratch]: [u64; 2]) {
+    report.add(crate::verified::HbmCat::CatWeights, "vision-weights", "bf16 vision tower and adapter", weights);
+    report.add(crate::verified::HbmCat::CatScratch, "vision-scratch", "vision encoder activations", scratch);
+}
+
 /// Itemised HBM plan for the resident BF16 layout, built without a device so the
 /// routed worker's parent process can check and log it before the child
 /// opens the card. The child publishes the identical report
 /// from its resident layout at load. `draft`: with the DFlash2 assistant drafter
 /// (a DFusion seed adds no HBM: the block verifier's scratch is in every layout).
 // TODO(rusty-bends-overhaul): prove plan totals equal the resident layout totals.
+#[cfg(test)]
 pub(crate) fn plan_report_for(
     draft: Drafter,
     fp8: bool,
@@ -191,10 +207,24 @@ pub(crate) fn plan_report_for(
     park: Option<&ParkPlan>,
     max_ctx: u32,
 ) -> Reply<(crate::engine::mem_report::MemReport, u64)> {
+    plan_report_for_steer(draft, fp8, taps, vit, prefix_slots, park, max_ctx, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_report_for_steer(
+    draft: Drafter,
+    fp8: bool,
+    taps: Option<&DirectPlan>,
+    vit: Option<&Tower>,
+    prefix_slots: u64,
+    park: Option<&ParkPlan>,
+    max_ctx: u32,
+    steer_layer: Option<usize>,
+) -> Reply<(crate::engine::mem_report::MemReport, u64)> {
     let retain = taps.map(super::taps::retain);
     let tap_bytes = super::taps::workspace_bytes(taps)?;
-    let req = super::layout::ModelLayout::required_hbm_bytes_for_ctx(draft, fp8, retain, max_ctx);
-    let layout = super::layout::ModelLayout::build_for_ctx(PLAN_BASE, req, draft, fp8, retain, max_ctx)
+    let req = super::layout::ModelLayout::required_hbm_bytes_for_ctx_steer(draft, fp8, retain, max_ctx, steer_layer);
+    let layout = super::layout::ModelLayout::build_for_ctx_steer(PLAN_BASE, req, draft, fp8, retain, max_ctx, steer_layer)
         .map_err(|e| e.to_string())?;
     let split = vit.map(DirectVit::hbm_split).transpose().map_err(|e| e.to_string())?;
     let vit_bytes = split.map_or(0, |s| s.iter().sum());
@@ -202,6 +232,22 @@ pub(crate) fn plan_report_for(
     let prefix = prompt::slots_bytes(&layout, prefix_slots);
     let parked = park.map_or(0, ParkPlan::bytes);
     Ok((report, req + prefix + parked + tap_bytes + vit_bytes + SESSION_BYTES))
+}
+
+/// Validate and resolve `--steer` for a Muse Glimmer Direct load (one lane or batched lanes).
+pub(crate) fn steer_plan_of(cfg: &EngineConfig) -> Reply<Option<SteerPlan>> {
+    let lanes = cfg.lanes.max(1) as u32;
+    let max_rows = if lanes == 1 { super::PREFILL_ROWS } else { lanes };
+    SteerPlan::validate(
+        cfg.steer_file.as_ref(),
+        u64::from(HIDDEN),
+        u64::from(HIDDEN),
+        N_LAYERS,
+        lanes,
+        max_rows,
+        &kernels_dir(&cfg.kernels_dir),
+        cfg.fp8_calibrate,
+    )
 }
 
 /// `cfg` with the prompt positions a one-lane load of it keeps (`direct_prefix::fit_kept`): they
@@ -228,9 +274,10 @@ fn kept_beside(cfg: &EngineConfig, profile: bool, usable: impl FnOnce() -> Optio
     let fp8 = matches!(cfg.precision, WeightPrecision::Fp8);
     let drafter = drafter_of(cfg, mode, fp8);
     let (taps, vit) = (tap_plan(cfg, profile)?, vision_tower(cfg)?);
+    let steer_layer = steer_plan_of(cfg)?.map(|s| s.layer);
     let max_ctx = cfg.max_ctx.min(u64::from(MAX_CTX)) as u32;
     let prefix_slots = crate::engine::direct_prefix::fit_kept("Muse Glimmer Direct", prompt::slots(cfg), usable, |n| {
-        Ok(plan_report_for(drafter, fp8, taps.as_ref(), vit.as_ref(), n, None, max_ctx)?.1)
+        Ok(plan_report_for_steer(drafter, fp8, taps.as_ref(), vit.as_ref(), n, None, max_ctx, steer_layer)?.1)
     })?;
     Ok(EngineConfig { prefix_slots, ..cfg.clone() })
 }
@@ -238,18 +285,13 @@ fn kept_beside(cfg: &EngineConfig, profile: bool, usable: impl FnOnce() -> Optio
 /// `cfg` for several lanes ([`crate::engine::direct_lanes::lanes_config`]), whose prompt tiles have
 /// one width. `card`: the HBM a load may plan.
 fn lanes_beside(cfg: &EngineConfig, card: u64) -> Reply<EngineConfig> {
-    use super::batch::{lane_context, serving_bytes_batch_mode, LaneAttn};
-    use crate::engine::{direct_lanes::{self, LaneKeep}, qwen3::KV_CHUNK};
-    let fp8 = matches!(cfg.precision, WeightPrecision::Fp8);
-    let lanes = cfg.lanes as u32;
+    use super::batch::{LaneAttn, LaneLoad};
     // (lanes without tiles read a prompt row by row: they keep nothing to go on from)
-    let tiles = matches!(lane_context(lanes, cfg.max_ctx)?, LaneAttn::Paged { .. });
+    let tiles = matches!(LaneLoad::of(cfg)?.attn()?, LaneAttn::Paged { .. });
     // (a prompt on disk is a kept position)
     let cfg = &EngineConfig { prefix_slots: cfg.prefix_slots.max(cfg.prompt_store.is_some().into()), ..cfg.clone() };
     let asked = if tiles { prompt::slots(cfg) } else { 0 };
-    direct_lanes::lanes_config(cfg, card, asked, false, |c| {
-        serving_bytes_batch_mode(lanes, c.max_ctx as u32, fp8, LaneKeep::of(c, KV_CHUNK))
-    })
+    crate::engine::direct_lanes::lanes_config(cfg, card, asked, false, |c| LaneLoad::of(c)?.bytes())
 }
 
 /// Prefix parking of a one-lane load of `cfg` (`--prefix-park-gb`, `engine/park_tier.rs`). A
@@ -273,11 +315,12 @@ pub(crate) fn park_for(cfg: &EngineConfig, profile: bool) -> Reply<Option<ParkPl
     let drafter = drafter_of(cfg, mode, fp8);
     let taps = tap_plan(cfg, profile)?;
     let vit = vision_tower(cfg)?;
+    let steer_layer = steer_plan_of(cfg)?.map(|s| s.layer);
     let max_ctx = cfg.max_ctx.min(u64::from(MAX_CTX)) as u32;
-    let (_, base) = plan_report_for(drafter, fp8, taps.as_ref(), vit.as_ref(), slots, None, max_ctx)?;
+    let (_, base) = plan_report_for_steer(drafter, fp8, taps.as_ref(), vit.as_ref(), slots, None, max_ctx, steer_layer)?;
     let retain = taps.as_ref().map(super::taps::retain);
-    let req = super::layout::ModelLayout::required_hbm_bytes_for_ctx(drafter, fp8, retain, max_ctx);
-    let layout = super::layout::ModelLayout::build_for_ctx(PLAN_BASE, req, drafter, fp8, retain, max_ctx)
+    let req = super::layout::ModelLayout::required_hbm_bytes_for_ctx_steer(drafter, fp8, retain, max_ctx, steer_layer);
+    let layout = super::layout::ModelLayout::build_for_ctx_steer(PLAN_BASE, req, drafter, fp8, retain, max_ctx, steer_layer)
         .map_err(|e| e.to_string())?;
     let usable = match cfg.park_told {
         Some(_) => None,
@@ -290,7 +333,7 @@ pub(crate) fn park_for(cfg: &EngineConfig, profile: bool) -> Reply<Option<ParkPl
 /// The on-card vision encoder a load of `cfg` runs, if it takes images and they are not encoded
 /// on the host. Decided the same way where the HBM is planned and where the card is opened.
 pub(crate) fn vision_tower(cfg: &EngineConfig) -> Reply<Option<Tower>> {
-    (cfg.lanes == 1 && cfg.vision_max_patches > 0 && cfg.vision_device == VisDevice::VisCard)
+    (cfg.vision_max_patches > 0 && cfg.vision_device == VisDevice::VisCard)
         .then(|| tower(cfg.vision_max_patches))
         .transpose()
 }
@@ -323,7 +366,8 @@ struct Load {
     park: Option<ParkPlan>,
     /// Prompts kept on disk (`--prompt-store`), and the weight formats their key names.
     store: Option<(crate::prompt_store::Config, [String; 2])>,
-    prefix_stats: Stats,
+    prefix_stats: Told<PrefixStats>,
+    vision_report: Told<VisionReport>,
     parent: Option<u32>,
     teardown: Teardown,
     /// The shared taps of this load: its context, its probes and the staged
@@ -335,6 +379,8 @@ struct Load {
     fp8: Option<crate::engine::fp8_onescale::Fp8Files>,
     /// FP8 calibration load: the running activation statistics.
     calib: Option<Calibration>,
+    /// Optional activation steering plan (`--steer`).
+    steer: Option<SteerPlan>,
 }
 
 // None answers a seed request with a one-row step. A failed or
@@ -375,7 +421,15 @@ struct Request {
     tap: Option<InsightTap>,
     /// Tell the host the drafts of each pass.
     shows: bool,
+    /// Active manual steering dose (f32 bits), updated live between drained steps if changed.
+    steer_dose: Arc<AtomicU32>,
+    /// Starting dose snapshotted once with `steer_mark` so `steer_begin` and the cache label agree.
+    init_steer_dose: f32,
+    /// Synthetic prefix-cache mark when initial dose != 0 so steered/unsteered reuse stays separate.
+    steer_mark: Option<ImageId>,
     stop: Arc<AtomicBool>,
+    /// When the owner took it: the time to its first token starts with its images.
+    started: Instant,
     reply: SyncSender<Reply<Event>>,
 }
 
@@ -389,7 +443,14 @@ impl Request {
         live: &crate::live_report::LiveReporter,
         lease: &Lease,
     ) -> Reply<Ran> {
-        let prompt = Prompt { ids: &self.prompt, embeds, stop: &self.stop, pick: &self.pick, blocks };
+        let prompt = Prompt {
+            ids: &self.prompt,
+            embeds,
+            steer_mark: self.steer_mark,
+            stop: &self.stop,
+            pick: &self.pick,
+            blocks,
+        };
         prompt::run(resident, kept, &prompt, self.reuse, live, &|| lease.verify())
             .map_err(|e| format!("Muse Glimmer prefill: {e}"))
     }
@@ -441,11 +502,7 @@ pub(super) trait Host {
 }
 
 pub(super) fn image_spec(cfg: &EngineConfig, spec: &ModelSpec) -> Option<VisionSpec> {
-    if cfg.lanes == 1 && cfg.vision_max_patches > 0 {
-        super::super::vision::vision_spec(spec)
-    } else {
-        None
-    }
+    super::super::vision::vision_spec(spec).filter(|_| cfg.vision_max_patches > 0)
 }
 
 pub(super) struct Engine {
@@ -457,9 +514,14 @@ pub(super) struct Engine {
     pub(super) limits: ImageLimits,
     pending_images: Vec<PreparedImage>,
     ledger: [u64; 5],
-    prefix_stats: Stats,
+    prefix_stats: Told<PrefixStats>,
+    vision_report: Told<VisionReport>,
     /// Whether the owner bound the shared taps at load.
     tapped: bool,
+    /// Optional steering control when `--steer` was loaded.
+    steer: Option<Arc<Steering>>,
+    /// Validated steering plan for fixed-dose prefix-cache marks.
+    steer_plan: Option<SteerPlan>,
     tx: Option<SyncSender<Request>>,
     owner: Option<JoinHandle<Reply<()>>>,
     teardown: Teardown,
@@ -517,13 +579,13 @@ pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
         || cfg.kv_calibrate || cfg.kv_scales.is_some()
         || cfg.weight_patch.is_some()
         || !cfg.live_patches.is_empty()
-        || cfg.steer_file.is_some()
     {
         return Err(
-            "Direct Muse Glimmer supports BF16 K/V and lm_head, 1 to 64 lanes, max_ctx <= 1048576, without patches"
+            "Direct Muse Glimmer supports BF16 K/V and lm_head, 1 to 64 lanes, max_ctx <= 1048576, without weight patches"
                 .into(),
         );
     }
+    steer_plan_of(cfg)?;
     // TODO(rusty-bends-overhaul): FP8 dense weights run on 1 lane or batched lanes, never with calibration.
     // (the family check below refuses an FP8 checkpoint, so `auto` is BF16)
     let fp8 = cfg.precision.dense_fp8(false).ok_or(
@@ -560,7 +622,7 @@ pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
     // batched lanes share one activation scratch between lanes and keep no
     // layer's rows, so they refuse the taps instead of serving without them.
     if cfg.lanes > 1 {
-        crate::nic::options::untapped_reason(
+        crate::nic::options::untapped_reason_allowing_steer(
             "Muse Glimmer Direct batch",
             "its lanes keep no rows for the step taps",
         )?;
@@ -569,12 +631,30 @@ pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
 }
 
 /// Where the images of this load are encoded.
-enum Vision {
+pub(super) enum Vision {
     Card(CardVision),
     Host(GlimmerVision),
 }
 
 impl Vision {
+    /// Loads the encoder of a load that takes images: `tower` on the card, or the one on the host.
+    pub(super) fn load(
+        session: &mut DagSession,
+        kernels_dir: &Path,
+        model_dir: &Path,
+        tower: Option<&Tower>,
+        live: &crate::live_report::LiveReporter,
+    ) -> Reply<Self> {
+        let loaded = if let Some(tower) = tower {
+            live.set_phase("loading", "loading Muse Glimmer vision tower");
+            CardVision::load(session, kernels_dir, model_dir, tower.clone()).map(Vision::Card).map_err(|e| e.to_string())
+        } else {
+            live.set_phase("loading", "loading Muse Glimmer vision tower (host)");
+            GlimmerVision::load(model_dir).map(Vision::Host)
+        };
+        loaded.map_err(|e| format!("Muse Glimmer vision load: {e}"))
+    }
+
     fn encode(
         &self,
         session: &mut DagSession,
@@ -597,7 +677,8 @@ impl Vision {
 }
 
 /// Encode a request's images and map their rows onto the prompt's pad-token runs
-/// (image/video placeholders in prompt order, one run per tower input).
+/// (image/video placeholders in prompt order, one run per tower input). With them, what the
+/// encoder did (`None`: the request has no images).
 // TODO(rusty-bends-overhaul): prove run lengths equal each input's token count.
 fn encode_request_images(
     vision: Option<&Vision>,
@@ -607,14 +688,14 @@ fn encode_request_images(
     prompt: &[u32],
     spec: &ModelSpec,
     stop: &AtomicBool,
-) -> std::result::Result<EmbedRows, Fail> {
+) -> std::result::Result<(EmbedRows, Option<VisionReport>), Fail> {
     let mut out = EmbedRows {
         positions: Vec::new(),
         rows: Vec::new(),
         images: Vec::new(),
     };
     if images.is_empty() {
-        return Ok(out);
+        return Ok((out, None));
     }
     let vision =
         vision.ok_or_else(|| Fail::Host("Muse Glimmer vision tower is not loaded".into()))?;
@@ -627,11 +708,8 @@ fn encode_request_images(
     out.images = image_ids(&images, &runs);
     let t0 = Instant::now();
     let (rows, reused) = encoded.rows(images, |missing| vision.encode(session, missing, stop))?;
-    eprintln!(
-        "[mg-direct] images: {} encoded in {:.0} ms, {reused} reused",
-        rows.len() - reused,
-        t0.elapsed().as_secs_f64() * 1e3
-    );
+    let report = VisionReport::of(rows.iter().map(|(im, _)| im), reused, t0.elapsed().as_secs_f64() * 1e3);
+    eprintln!("[mg-direct] images: {} encoded in {:.0} ms, {reused} reused", rows.len() - reused, report.encode_ms);
     for ((_, rows), &(start, len)) in rows.iter().zip(&runs) {
         if rows.len() != len * HIDDEN as usize {
             return Err(Fail::Host("vision encoder produced the wrong number of rows".into()));
@@ -641,7 +719,7 @@ fn encode_request_images(
         }
         out.rows.extend_from_slice(rows);
     }
-    Ok(out)
+    Ok((out, Some(report)))
 }
 
 fn prefill_report(req: &Request, ran: &Ran, prefill_ms: f64, method: &str) -> GenReport {
@@ -704,7 +782,7 @@ fn calibrate_request(
 /// One request on the plain `K = 0` loop. An error is a device failure.
 fn serve_k0(
     resident: &mut ResidentModel,
-    kept: Reuse,
+    mut kept: Reuse,
     req: &Request,
     embeds: &EmbedRows,
     stops: &Stops,
@@ -713,9 +791,11 @@ fn serve_k0(
 ) -> Reply<GenReport> {
     let prompt_len = req.prompt.len();
     live.begin_request(prompt_len as u64, "Muse Glimmer Direct-SCAL", "K=0");
-    let t_prefill = Instant::now();
-    let ran = req.run_prompt(resident, kept, embeds, false, live, lease)?;
-    let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1e3;
+    resident
+        .steer_begin(req.init_steer_dose, !embeds.positions.is_empty())
+        .map_err(|e| format!("Muse Glimmer steering begin: {e}"))?;
+    let ran = req.run_prompt(resident, (&mut *kept.0, kept.1.as_deref_mut()), embeds, false, live, lease)?;
+    let prefill_ms = req.started.elapsed().as_secs_f64() * 1e3;
     resident.tap_prefilled(prompt_len);
 
     let t_decode = Instant::now();
@@ -733,6 +813,7 @@ fn serve_k0(
             cancelled = true;
             break;
         }
+        part(Phase::Readout);
         let next_tok = if let Some(forced) = req.force_tokens.as_ref().and_then(|v| v.get(step)) {
             // A greedy teacher-forced run scores the forced token under the model's own readout.
             if !req.pick.sampled() && (*forced as usize) < VOCAB {
@@ -754,6 +835,7 @@ fn serve_k0(
                 .pick_logits(&req.pick, pos - 1)
                 .map_err(|e| format!("readout step {step}: {e}"))?
         };
+        part(Phase::Other);
         generated.push(next_tok as i32);
         if req.reply.send(Ok(Event::Token(next_tok as i32))).is_err() {
             cancelled = true;
@@ -769,9 +851,26 @@ fn serve_k0(
             break;
         }
         if step + 1 < req.max_new {
+            let live_dose = f32::from_bits(req.steer_dose.load(Ordering::Relaxed));
+            if resident
+                .steer_update(live_dose)
+                .map_err(|e| format!("Muse Glimmer steering update: {e}"))?
+            {
+                // Mid-reply dose change: rows before and after differ, so never reuse them.
+                kept.0.table_mut().clear();
+                kept.0.host_ended(false);
+                if let Some(d) = kept.1.as_deref_mut() {
+                    d.forget();
+                }
+            }
+            part(Phase::Verify);
             resident
                 .step_token(next_tok, pos, true)
                 .map_err(|e| format!("decode pos {pos}: {e}"))?;
+            resident
+                .verify_steer_step(1, false)
+                .map_err(|e| format!("Muse Glimmer steering verify: {e}"))?;
+            part(Phase::Other);
             tapped(resident, req, pos, 1, 1)?;
             launches += 1;
             pos += 1;
@@ -841,7 +940,7 @@ fn block_method(source: Source, pace: Option<Pace>) -> (&'static str, &'static s
 #[allow(clippy::too_many_arguments)]
 fn serve_block(
     resident: &mut ResidentModel,
-    kept: Reuse,
+    mut kept: Reuse,
     host: Option<&DraftHost>,
     source: Source,
     pace: Option<Pace>,
@@ -854,9 +953,13 @@ fn serve_block(
     let prompt_len = req.prompt.len();
     let (notes, method) = block_method(source, pace);
     live.begin_request(prompt_len as u64, "Muse Glimmer Direct-SCAL", notes);
-    let t_prefill = Instant::now();
+    resident
+        .steer_begin(req.init_steer_dose, !embeds.positions.is_empty())
+        .map_err(|e| Fail::Device(format!("Muse Glimmer steering begin: {e}")))?;
     let blocks = matches!(source, Source::Assistant);
-    let ran = req.run_prompt(resident, kept, embeds, blocks, live, lease).map_err(Fail::Device)?;
+    let ran = req
+        .run_prompt(resident, (&mut *kept.0, kept.1.as_deref_mut()), embeds, blocks, live, lease)
+        .map_err(Fail::Device)?;
     let first = match ran.first {
         _ if ran.rows < prompt_len || req.stop.load(Ordering::Relaxed) || req.max_new == 0 => None,
         Some(tok) => Some(tok),
@@ -866,7 +969,7 @@ fn serve_block(
                 .map_err(|e| Fail::Device(e.to_string()))?,
         ),
     };
-    let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1e3;
+    let prefill_ms = req.started.elapsed().as_secs_f64() * 1e3;
     resident.tap_prefilled(prompt_len);
 
     let mut report = prefill_report(req, &ran, prefill_ms, method);
@@ -902,19 +1005,37 @@ fn serve_block(
             let _ = req.reply.send(Ok(Event::Tapped(rows)));
         }
     };
+    let mut steer_dirty = false;
+    let mut before_step = |res: &mut ResidentModel| -> super::Result<()> {
+        let live_dose = f32::from_bits(req.steer_dose.load(Ordering::Relaxed));
+        if res.steer_update(live_dose)? {
+            steer_dirty = true;
+        }
+        Ok(())
+    };
     let out = fusion::decode(
         &mut super::spec::BlockTarget {
             resident,
             host,
             pick: &req.pick,
             tapped: &notify,
+            before_step: &mut before_step,
         },
         &mut Wire { reply: &req.reply, shows: req.shows },
         &plan,
         live,
         prefill_ms,
         &mut sink,
-    )?;
+    );
+    if steer_dirty {
+        // Mid-reply dose change: rows before and after differ, so never reuse them.
+        kept.0.table_mut().clear();
+        kept.0.host_ended(false);
+        if let Some(d) = kept.1.as_deref_mut() {
+            d.forget();
+        }
+    }
+    let out = out?;
     let decode_ms = t_decode.elapsed().as_secs_f64() * 1e3;
     report.generated_tokens = out.generated;
     report.stopped_by_eos = out.stopped_by_eos;
@@ -946,7 +1067,8 @@ fn owner_loop(
     let tapped_load = plan.is_some();
     let tap_bytes = super::taps::workspace_bytes(plan.as_ref())?;
     let max_ctx_u32 = load.max_ctx.min(u64::from(MAX_CTX)) as u32;
-    let (planned, planned_total) = plan_report_for(
+    let steer_layer = load.steer.as_ref().map(|s| s.layer);
+    let (planned, planned_total) = plan_report_for_steer(
         load.drafter,
         load.fp8.is_some(),
         plan.as_ref(),
@@ -954,6 +1076,7 @@ fn owner_loop(
         load.prefix,
         load.park.as_ref(),
         max_ctx_u32,
+        steer_layer,
     )?;
     let prefix_bytes = planned.part_bytes(PREFIX_PART);
     let vit_split = load.vit.as_ref().map(DirectVit::hbm_split).transpose().map_err(|e| e.to_string())?;
@@ -981,6 +1104,7 @@ fn owner_loop(
         load.calib.is_some(),
         draft_scale,
         load.fp8.as_ref(),
+        load.steer.as_ref(),
         Tapping {
             plan,
             profile: load.nic.as_deref(),
@@ -990,25 +1114,10 @@ fn owner_loop(
         &live,
     )
     .map_err(|e| format!("Muse Glimmer Direct load: {e}"))?;
-    let vision = match (&load.vit, load.vision) {
-        (Some(tower), _) => {
-            live.set_phase("loading", "loading Muse Glimmer vision tower");
-            let card = CardVision::load(&mut resident.session, &load.kernels_dir, &load.model_dir, tower.clone());
-            match card {
-                Ok(card) => Some(Vision::Card(card)),
-                Err(e) => {
-                    return Err(load_failed(format!("Muse Glimmer vision load: {e}"), resident.close()));
-                }
-            }
-        }
-        (None, true) => {
-            live.set_phase("loading", "loading Muse Glimmer vision tower (host)");
-            match GlimmerVision::load(&load.model_dir) {
-                Ok(tower) => Some(Vision::Host(tower)),
-                Err(e) => return Err(load_failed(format!("Muse Glimmer vision load: {e}"), resident.close())),
-            }
-        }
-        _ => None,
+    let vision = load.vision.then(|| Vision::load(&mut resident.session, &load.kernels_dir, &load.model_dir, load.vit.as_ref(), &live));
+    let vision = match vision.transpose() {
+        Ok(vision) => vision,
+        Err(e) => return Err(load_failed(e, resident.close())),
     };
     let draft_host = match (&load.draft_dir, load.mode.has_drafter()) {
         (Some(dir), true) => {
@@ -1069,9 +1178,10 @@ fn owner_loop(
         return Ok(());
     }
 
-    let mut encoded = KeptImages::default();
+    let mut kept_images = KeptImages::default();
     loop {
-        let idle = |stop: &mut dyn FnMut() -> bool| kept.idle(&mut resident.session, true, stop, &|| lease.before_program());
+        let may_save = !resident.steer_is_dirty();
+        let idle = |stop: &mut dyn FnMut() -> bool| kept.idle(&mut resident.session, may_save, stop, &|| lease.before_program());
         let mut req = match crate::engine::direct_host::next_request(&rx, idle) {
             Ok(Some(req)) => req,
             Ok(None) => break,
@@ -1084,6 +1194,7 @@ fn owner_loop(
             let _ = req.reply.send(Err(e));
             break;
         }
+        req.started = Instant::now();
         let prompt_len = req.prompt.len();
         let images = std::mem::take(&mut req.images);
         let had_images = !images.is_empty();
@@ -1093,16 +1204,19 @@ fn owner_loop(
                 if load.vit.is_some() { "encoding images" } else { "encoding images (host)" },
             );
         }
-        let embeds = match encode_request_images(
+        let encoded = encode_request_images(
             vision.as_ref(),
             &mut resident.session,
-            &mut encoded,
+            &mut kept_images,
             images,
             &req.prompt,
             &load.spec,
             &req.stop,
-        ) {
-            Ok(e) => e,
+        );
+        let report = encoded.as_ref().ok().and_then(|(_, report)| report.clone());
+        *load.vision_report.lock().unwrap_or_else(|e| e.into_inner()) = report;
+        let embeds = match encoded {
+            Ok((embeds, _)) => embeds,
             Err(Fail::Device(e)) => {
                 let e = format!("Muse Glimmer vision: {e}");
                 live.end_request_with("error");
@@ -1269,15 +1383,11 @@ pub fn serving_bytes_for(cfg: &EngineConfig, profile: bool) -> Reply<u64> {
     let (mode, _) = mode_of(cfg)?;
     let fp8 = matches!(cfg.precision, WeightPrecision::Fp8);
     if cfg.lanes > 1 {
-        return super::batch::serving_bytes_batch_mode(
-            cfg.lanes as u32,
-            cfg.max_ctx as u32,
-            fp8,
-            crate::engine::direct_lanes::LaneKeep::of(cfg, crate::engine::qwen3::KV_CHUNK),
-        );
+        return super::batch::LaneLoad::of(cfg)?.bytes();
     }
     let taps = tap_plan(cfg, profile)?;
-    Ok(plan_report_for(
+    let steer_layer = steer_plan_of(cfg)?.map(|s| s.layer);
+    Ok(plan_report_for_steer(
         drafter_of(cfg, mode, fp8),
         fp8,
         taps.as_ref(),
@@ -1285,6 +1395,7 @@ pub fn serving_bytes_for(cfg: &EngineConfig, profile: bool) -> Reply<u64> {
         prompt::slots(cfg),
         park_for(cfg, profile)?.as_ref(),
         cfg.max_ctx.min(u64::from(MAX_CTX)) as u32,
+        steer_layer,
     )?.1)
 }
 
@@ -1354,7 +1465,10 @@ pub(super) fn load_owner(
     // A missing or foreign activation table fails here, before the card is opened.
     let fp8 = super::runtime::load_fp8_files(cfg, &spec)?;
     let calib = Calibration::of(cfg, spec.fp8_weights)?;
-    let prefix_stats = Stats::default();
+    let steer = steer_plan_of(cfg)?;
+    let steer_ctrl = steer.as_ref().map(|s| Arc::clone(&s.steering));
+    let steer_meta = steer.clone();
+    let (prefix_stats, vision_report) = (Told::default(), Told::default());
     let load = Load {
         model_dir: cfg.model_dir.clone(),
         kernels_dir,
@@ -1375,6 +1489,7 @@ pub(super) fn load_owner(
             None => None,
         },
         prefix_stats: prefix_stats.clone(),
+        vision_report: vision_report.clone(),
         parent,
         teardown: teardown.clone(),
         max_ctx: cfg.max_ctx.min(u64::from(MAX_CTX)),
@@ -1382,6 +1497,7 @@ pub(super) fn load_owner(
         nic: nic.map(Path::to_path_buf),
         fp8,
         calib: calib.clone(),
+        steer,
     };
     crate::signals::register_direct()?;
     let (tx, rx) = mpsc::sync_channel(0);
@@ -1412,7 +1528,10 @@ pub(super) fn load_owner(
         pending_images: Vec::new(),
         ledger,
         prefix_stats,
+        vision_report,
         tapped,
+        steer: steer_ctrl,
+        steer_plan: steer_meta,
         tx: Some(tx),
         owner: Some(owner),
         teardown,
@@ -1589,6 +1708,11 @@ impl Engine {
         self.mode
     }
 
+    /// Digest of the loaded steering patch (`None` when `--steer` is off).
+    pub(super) fn steer_digest(&self) -> Option<[u64; 2]> {
+        self.steer_plan.as_ref().map(|p| p.digest)
+    }
+
     /// Whether the owner bound the shared taps at load.
     pub(super) fn tapped(&self) -> bool {
         self.tapped
@@ -1596,11 +1720,14 @@ impl Engine {
 
     /// Run one request. `pace` is the scalar part of the request's DFusion
     /// tap; `host` receives the tokens and answers the DFusion calls.
+    /// `steer_dose`: live atomic dose cell (f32 bits) when driven by a worker link; `None`
+    /// resolves from this engine's loaded `--steer` control directly.
     pub(super) fn generate_with(
         &mut self,
         prompt: &[i32],
         p: &GenParams,
         pace: Option<Pace>,
+        steer_dose: Option<Arc<AtomicU32>>,
         host: &mut dyn Host,
     ) -> Reply<GenReport> {
         let images = std::mem::take(&mut self.pending_images);
@@ -1624,8 +1751,28 @@ impl Engine {
         )
         .map_err(|e| format!("Direct Muse Glimmer sequence budget: {e:?}"))?;
         if p.insight.is_some() && !self.tapped {
-            return Err("this Muse Glimmer Direct engine loaded no taps".into());
+            if self.steer.is_some() {
+                if let Some(tap) = &p.insight {
+                    tap.no_readout(direct_steer::NO_READOUT_REASON);
+                }
+            } else {
+                return Err("this Muse Glimmer Direct engine loaded no taps".into());
+            }
         }
+        let steer_dose = match steer_dose {
+            Some(cell) => cell,
+            None => {
+                let d = match &self.steer {
+                    Some(st) => direct_steer::effective_manual_dose_for(st, p.steer.as_ref())?,
+                    None if p.steer.is_some() => {
+                        return Err("gaudium_steer: this Muse Glimmer Direct engine was started without --steer".into());
+                    }
+                    None => 0.0,
+                };
+                Arc::new(AtomicU32::new(d.to_bits()))
+            }
+        };
+        let steer_snap = direct_steer::InitialDose::snapshot(&steer_dose, self.steer_plan.as_ref());
         let route = fusion::route(self.mode, p.non_speculative, p.force_tokens.is_some(), pace);
         fusion::check_width(route, p.spec_k, p.force_draft_k)?;
         let stop = Arc::new(AtomicBool::new(host.cancelled()));
@@ -1642,9 +1789,13 @@ impl Engine {
             force_tokens: p.force_tokens.clone(),
             route,
             pick: super::sample::Choice::new(p, rows.then(|| row_pick(&reply)))?,
-            tap: p.insight.clone(),
+            tap: p.insight.clone().filter(|_| self.tapped),
             shows: p.ghost.is_some(),
+            steer_dose,
+            init_steer_dose: steer_snap.dose,
+            steer_mark: steer_snap.mark,
             stop: stop.clone(),
+            started: Instant::now(),
             reply,
         };
         if self
@@ -1685,6 +1836,9 @@ impl GenEngine for Engine {
     fn prefix_stats(&self) -> Option<PrefixStats> {
         *self.prefix_stats.lock().unwrap_or_else(|e| e.into_inner())
     }
+    fn last_vision_report(&self) -> Option<VisionReport> {
+        self.vision_report.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
     fn hbm_bytes(&self) -> [u64; 5] {
         self.ledger
     }
@@ -1720,7 +1874,7 @@ impl GenEngine for Engine {
                 .flatten()
                 .map(|c| (p, c)),
         };
-        self.generate_with(prompt, p, pace, &mut host)
+        self.generate_with(prompt, p, pace, None, &mut host)
     }
 }
 
@@ -2350,5 +2504,29 @@ mod tests {
         let dropper = thread::spawn(move || drop(events.recv().unwrap()));
         assert!(Wire { reply: &reply, shows: false }.call(Call::SeedChain).is_err());
         dropper.join().unwrap();
+    }
+
+    #[test]
+    fn steered_plan_itemises_buffers_for_one_and_several_lanes() {
+        for (draft, fp8) in [(false, false), (true, false), (false, true), (true, true)] {
+            let drafter = Drafter::resolve(draft, fp8, None);
+            let (plain, plain_total) = plan_report_for_steer(drafter, fp8, None, None, 0, None, 262_144, None).unwrap();
+            let (steered, steered_total) = plan_report_for_steer(drafter, fp8, None, None, 0, None, 262_144, Some(26)).unwrap();
+            assert!(steered.matches_plan(steered_total));
+            assert!(steered.part_bytes("steer-direction") > 0);
+            assert!(steered.part_bytes("steer-workspace") > 0);
+            assert_eq!(plain.part_bytes("steer-direction"), 0);
+            assert_eq!(plain.part_bytes("steer-workspace"), 0);
+            assert!(steered_total > plain_total);
+            // Total delta equals direction + workspace within one 4 KiB page rounding boundary.
+            let delta = steered_total - plain_total;
+            let expected = steered.part_bytes("steer-direction") + steered.part_bytes("steer-workspace");
+            assert!(delta.abs_diff(expected) <= 4096, "delta={delta} expected={expected}");
+        }
+        // Multi-lane steering validates the patch file before opening the card (no one-lane refusal).
+        let mut batched = cfg(2, None);
+        batched.steer_file = Some(crate::steer::Source::new(Path::new("/tmp/nonexistent-steer.json"), None));
+        let err = steer_plan_of(&batched).unwrap_err();
+        assert!(!err.contains("one lane"), "batched steering should validate patch, got: {err}");
     }
 }

@@ -29,3 +29,13 @@ static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsi
 #define RECIP(a_) ({ float64 _a = (a_); float64 _q = v_reciprocal_f32(_a); _q + _q * (1.0f - _a * _q); })
 // 1 / sqrt(a) with one Newton step on the table's reciprocal root
 #define RSQRT(a_) ({ float64 _a = (a_); float64 _q = v_rsqrt_f32(_a); _q * (1.5f - 0.5f * _a * _q * _q); })
+// The two forms of GELU, written so that the tail below zero keeps its relative precision.
+// x Phi(x): with E = erfc(|x| / sqrt 2) (Abramowitz and Stegun 7.1.26), Phi(-|x|) = E / 2
+#define GELU_ERF(x_) ({ float64 _x = (x_); float64 _u = v_f32_abs_b(_x, 0, 0, 1, 0) * 0.70710678118654752f; \
+    float64 _t = RECIP(_u * 0.3275911f + 1.0f); \
+    float64 _e = _t * 1.061405429f - 1.453152027f; _e = _e * _t + 1.421413741f; _e = _e * _t - 0.284496736f; \
+    _e = (_e * _t + 0.254829592f) * _t * EXPD(_u * _u * -1.0f) * 0.5f; \
+    _x * v_f32_sel_geq_f32_b(_x, 0.0f, 1.0f - _e, _e, 0, 0, 1, 0); })
+#define GELU_TANH(x_) ({ float64 _x = (x_); float64 _y = (_x + _x * _x * _x * 0.044715f) * 0.7978845608028654f; \
+    float64 _t = EXPD(v_f32_abs_b(_y, 0, 0, 1, 0) * -2.0f); float64 _q = RECIP(_t + 1.0f); \
+    _x * v_f32_sel_geq_f32_b(_y, 0.0f, _q, _t * _q, 0, 0, 1, 0); })

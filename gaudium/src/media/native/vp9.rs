@@ -550,6 +550,12 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_whose_reference_is_missing_goes_nowhere() {
+        let h = header(|h| h.kind = FrameKind::Inter([(0, false), (1, false), (2, false)]));
+        assert!(Stream::new().references(&h).err().unwrap().contains("not there"));
+    }
+
+    #[test]
     fn tiles_without_blocks_are_left_out() {
         // 10x2 superblocks in 2x4 tiles: rows of 0, 1, 0 and 1 superblocks
         let h = header(|h| h.tiles = (1, 2));

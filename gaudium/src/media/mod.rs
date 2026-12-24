@@ -9,6 +9,7 @@ pub mod hvldec;
 pub mod mp4;
 pub mod native;
 pub mod probe;
+pub mod soft;
 pub mod surface;
 pub mod webm;
 
@@ -52,7 +53,7 @@ use crate::core::vdec::{
     codec_hw_supported, dims_aligned, dims_ok, is_hw_route, mode_allows_hw, route_decode,
     VdecCodec, VdecDimBounds, VdecRoute,
 };
-use crate::vision::decode::{sniff, DecodeLimits, ImageFormat};
+use crate::vision::decode::{apply_orientation, sniff, DecodeLimits, ImageFormat};
 use crate::vision::preprocess::RgbImage;
 
 /// Compressed media codec supported by Gaudium's decode/encode abstractions.
@@ -65,6 +66,15 @@ pub enum MediaCodec {
 }
 
 impl MediaCodec {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Jpeg => "JPEG",
+            Self::H264 => "H.264",
+            Self::Hevc => "HEVC",
+            Self::Vp9 => "VP9",
+        }
+    }
+
     /// Maps a compressed codec onto the default verified VDEC codec discriminant.
     pub const fn as_vdec_codec(self) -> VdecCodec {
         match self {
@@ -196,8 +206,24 @@ pub trait MediaEncoder: Send {
     fn flush(&mut self) -> Result<(), MediaError>;
 }
 
-/// Longest time that one video may hold the card: other requests wait for it.
+/// Longest time that one video may hold the card or the processor: other requests wait for it.
 const DECODE_LIMIT: Duration = Duration::from_secs(120);
+
+/// One line of the log for every video: which way it took.
+fn say_who(track: &Mp4VideoTrack, who: &str) {
+    eprintln!("[vdec] {} video of {}x{} pixels: decoded by {who}", track.codec.name(), track.width, track.height);
+}
+
+/// Why the work on a video ends early, if it does.
+fn given_up(started: Instant, gone: &dyn Fn() -> bool) -> Option<String> {
+    if gone() {
+        Some("the request was cancelled".into())
+    } else if started.elapsed() > DECODE_LIMIT {
+        Some(format!("the video takes longer than {} s to decode; send a shorter or a smaller one", DECODE_LIMIT.as_secs()))
+    } else {
+        None
+    }
+}
 
 /// Slots that go back to the pool when this is dropped.
 struct Slots<'a>(&'a Mutex<MediaRuntime>, u64);
@@ -468,10 +494,26 @@ impl MediaRuntime {
         })
     }
 
-    /// Decodes the frames `kept` (places in the order of showing) of a video file on the card, and
+    /// Whether this video is for the card, when one lends its cores: what a damaged file can turn
+    /// against the card, and what it cannot decode, is for the processor.
+    fn for_card(&self, track: &Mp4VideoTrack, file: &[u8]) -> bool {
+        mode_allows_hw(self.config.mode)
+            && match track.codec {
+                MediaCodec::H264 => native::h264::for_card(track, file),
+                MediaCodec::Hevc if self.config.cpu_hevc => native::hevc::for_card(track, file),
+                _ => true,
+            }
+    }
+
+    /// Whether a request for a model on this backend has to have the card for this file's video.
+    pub(crate) fn card_needed(&self, file: &[u8], direct: bool) -> bool {
+        self.card_decodes_for(direct) && demux_video(file).is_ok_and(|t| self.for_card(&t, file))
+    }
+
+    /// Decodes the frames `kept` (places in the order of showing) of a video file, and
     /// gives each to `take` as soon as it is there: only what `take` makes of them is held. `gone`
     /// tells that nobody waits for the video any more. The runtime is locked only to route the video
-    /// and to count its slots ([`SplitMediaPool`]), not while the card decodes.
+    /// and to count its slots ([`SplitMediaPool`]), not while it is decoded.
     pub fn decode_mp4_video<T: Clone + Send>(
         this: &Mutex<Self>,
         bytes: &[u8],
@@ -480,7 +522,14 @@ impl MediaRuntime {
         gone: &dyn Fn() -> bool,
     ) -> Result<Vec<T>, String> {
         let track = demux_video(bytes).map_err(|e| e.to_string())?;
+        let turned = |p| take(apply_orientation(p, track.orientation));
         let mut rt = this.lock().unwrap();
+        if !rt.is_bound() || !rt.for_card(&track, bytes) {
+            let hevc = rt.config.cpu_hevc;
+            drop(rt);
+            return Self::decode_on_processor(hevc, bytes, kept, take, gone);
+        }
+        say_who(&track, "the card");
         rt.check_mp4_route(&track)?;
         let slots = (kept.len() as u64).clamp(1, rt.pool.capacity_slots().max(1));
         if !rt.pool.can_acquire_slots(slots) {
@@ -495,19 +544,37 @@ impl MediaRuntime {
         let stop = || {
             if lent.as_ref().is_some_and(|b| b.ending()) {
                 Some("the card is being closed".to_string())
-            } else if gone() {
-                Some("the request was cancelled".to_string())
-            } else if started.elapsed() > DECODE_LIMIT {
-                Some(format!("the video takes longer than {} s to decode; send a shorter or a smaller one", DECODE_LIMIT.as_secs()))
             } else {
-                None
+                given_up(started, gone)
             }
         };
         match (&lent, library) {
-            (Some(b), _) => native::decode_track(b.device(), &track, bytes, kept, take, &stop),
-            (None, Some(dec)) => decode_in_order(dec, &track, bytes, kept, take, &stop),
+            (Some(b), _) => native::decode_track(b.device(), &track, bytes, kept, &turned, &stop),
+            (None, Some(dec)) => decode_in_order(dec, &track, bytes, kept, &turned, &stop),
             (None, None) => Err("no decoder".into()),
         }
+    }
+
+    /// [`Self::decode_mp4_video`] without a card. `hevc` is [`VdecConfig::cpu_hevc`].
+    pub fn decode_on_processor<T: Clone + Send>(
+        hevc: bool,
+        bytes: &[u8],
+        kept: &[usize],
+        take: &(dyn Fn(RgbImage) -> Result<T, String> + Sync),
+        gone: &dyn Fn() -> bool,
+    ) -> Result<Vec<T>, String> {
+        let track = demux_video(bytes).map_err(|e| e.to_string())?;
+        if !soft::process::decodes(track.codec, hevc) {
+            let or = if track.codec == MediaCodec::Hevc { ", or by the processor with --vdec-cpu-hevc" } else { "" };
+            return Err(format!(
+                "{} video is decoded only by a card that a loaded model lends (--vdec auto){or}: send it as H.264, as an animated GIF / WebP or as its frames",
+                track.codec.name()
+            ));
+        }
+        say_who(&track, "the processor");
+        let _turn = soft::process::turn(gone).ok_or("the request was cancelled")?;
+        let started = Instant::now();
+        soft::process::decode_track(&track, bytes, kept, &|p| take(apply_orientation(p, track.orientation)), &|| given_up(started, gone))
     }
 
     fn check_mp4_route(&self, track: &Mp4VideoTrack) -> Result<(), String> {

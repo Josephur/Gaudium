@@ -296,7 +296,7 @@ pub(crate) struct Pinned {
 pub(crate) type Build = (&'static str, &'static str, [u8; 48]);
 
 impl Pinned {
-    fn authenticate(self, blob: &[u8], words: Option<U32Slice>) -> Result<Authenticated<'_>> {
+    pub(crate) fn authenticate(self, blob: &[u8], words: Option<U32Slice>) -> Result<Authenticated<'_>> {
         let kernel = Kernel::elf(blob, ".text")?;
         match words {
             Some(words) => self.spec.authenticate_u32_slice(kernel, words),
@@ -458,17 +458,21 @@ impl Texts {
         })
     }
 
+    /// The slot [`Texts::load_pinned`] gave this launch.
+    pub(crate) fn slot(&self, p: Pinned, words: Option<U32Slice>) -> Option<Slot> {
+        self.pinned.iter().position(|(q, w)| {
+            (q.file, q.spec.text_sha384, q.spec.operands, q.spec.scalar_words, q.space, *w)
+                == (p.file, p.spec.text_sha384, p.spec.operands, p.spec.scalar_words, p.space, words)
+                && std::ptr::fn_addr_eq(q.spec.validate, p.spec.validate)
+        })
+    }
+
     /// The slot of a pinned launch, whose calls bring their own scalars. `words`: the slot words it
     /// writes, for a program that publishes routes.
     // TODO(rusty-bends-overhaul): two launches share a slot only with one text, one check, one
     // index space and one published extent.
     pub(crate) fn load_pinned(&mut self, p: Pinned, words: Option<U32Slice>, path: &Path) -> Result<Slot> {
-        let same = |(q, w): &(Pinned, Option<U32Slice>)| {
-            (q.file, q.spec.text_sha384, q.spec.operands, q.spec.scalar_words, q.space, *w)
-                == (p.file, p.spec.text_sha384, p.spec.operands, p.spec.scalar_words, p.space, words)
-                && std::ptr::fn_addr_eq(q.spec.validate, p.spec.validate)
-        };
-        if let Some(slot) = self.pinned.iter().position(same) {
+        if let Some(slot) = self.slot(p, words) {
             return Ok(slot);
         }
         if !self.unread {

@@ -891,7 +891,11 @@ impl Client {
         loop {
             let pos = r.generated_tokens.len();
             match w.response(pending_row)? {
-                OBSERVATION => w.observation()?,
+                OBSERVATION => {
+                    if let Some(block) = w.observation()? {
+                        live.set_profile(block);
+                    }
+                }
                 fusion::REFINE
                     if !self.seed
                         && self.kind == Kind::DFlash2

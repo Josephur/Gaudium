@@ -402,8 +402,9 @@ const RUN: usize = 32;
 enum Held {
     /// Slot `s` at position `s`, in one of the two forms.
     Plain(Positions),
-    /// One request's picture positions, or rows of an upload that failed.
-    Request,
+    /// The picture positions of the request with this number; 0 for one without a number, and for
+    /// rows of an upload that failed.
+    Request(u64),
 }
 
 /// What the rows of one pair of device tables hold (a load's, or a lane's own), and the only way
@@ -421,13 +422,15 @@ impl RopeRows {
         Self { rows, blocks: vec![Held::Plain(Positions::Native); rows.div_ceil(BLOCK)] }
     }
 
-    /// The blocks to write, in runs, before a request may read rows `[0, need)`: those that do not
-    /// hold its form, and every one from its first picture on.
-    fn stale(&self, form: Positions, first_picture: Option<usize>, need: usize) -> Vec<std::ops::Range<usize>> {
+    /// The blocks to write, in runs, before request `request` (0: one without a number) may read
+    /// `rows`: those that do not hold its form, and from its first picture on those that do not hold
+    /// its own positions.
+    fn stale(&self, request: u64, form: Positions, first_picture: Option<usize>, rows: std::ops::Range<usize>) -> Vec<std::ops::Range<usize>> {
         let own = first_picture.map_or(usize::MAX, |s| s / BLOCK);
         let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
-        for (b, held) in self.blocks.iter().enumerate().take(need.div_ceil(BLOCK)) {
-            if b < own && *held == Held::Plain(form) {
+        for (b, held) in self.blocks.iter().enumerate().take(rows.end.div_ceil(BLOCK)).skip(rows.start / BLOCK) {
+            let holds = if b < own { *held == Held::Plain(form) } else { request != 0 && *held == Held::Request(request) };
+            if holds {
                 continue;
             }
             match runs.last_mut() {
@@ -451,18 +454,33 @@ impl RopeRows {
         form: Positions,
         first_picture: Option<usize>,
         need: usize,
+        write: impl FnMut(std::ops::Range<usize>) -> Result<(), String>,
+    ) -> Result<u64, String> {
+        self.update_of(0, form, first_picture, 0..need, write)
+    }
+
+    /// [`Self::update`] for launches that read `rows` alone. Pictures of a `request` with a number
+    /// (not 0) are written once: the blocks that hold them stay as they are until another request
+    /// takes them.
+    // TODO(rusty-bends-overhaul): two requests with pictures never have the same number.
+    pub fn update_of(
+        &mut self,
+        request: u64,
+        form: Positions,
+        first_picture: Option<usize>,
+        rows: std::ops::Range<usize>,
         mut write: impl FnMut(std::ops::Range<usize>) -> Result<(), String>,
     ) -> Result<u64, String> {
         let own = first_picture.map_or(usize::MAX, |s| s / BLOCK);
         let mut written = 0;
-        for run in self.stale(form, first_picture, need.min(self.rows)) {
+        for run in self.stale(request, form, first_picture, rows.start..rows.end.min(self.rows)) {
             let (lo, hi) = (run.start * BLOCK, (run.end * BLOCK).min(self.rows));
             for b in run.clone() {
-                self.blocks[b] = Held::Request;
+                self.blocks[b] = Held::Request(0);
             }
             write(lo..hi)?;
-            for b in run.clone().filter(|&b| b < own) {
-                self.blocks[b] = Held::Plain(form);
+            for b in run.clone() {
+                self.blocks[b] = if b < own { Held::Plain(form) } else { Held::Request(request) };
             }
             written += (hi - lo) as u64;
         }
@@ -732,6 +750,7 @@ mod tests {
     fn a_request_rewrites_only_the_rows_that_are_not_its_own() {
         use Positions::{Long, Native};
         let mut r = RopeRows::loaded(1_000_448);
+        let stale = |r: &RopeRows, form, first, need| r.stale(0, form, first, 0..need);
         assert_eq!(r.blocks.len(), 245);
         let held = |r: &mut RopeRows, runs: Vec<std::ops::Range<usize>>, h: Held| {
             for b in runs.into_iter().flatten() {
@@ -739,29 +758,59 @@ mod tests {
             }
         };
         // text in the model's own positions: nothing to write, ever
-        assert!(r.stale(Native, None, 1_000_448).is_empty());
+        assert!(stale(&r, Native, None, 1_000_448).is_empty());
         // the first extended request writes the rows it reads, 32 blocks at a time
-        let runs = r.stale(Long, None, 300_000);
+        let runs = stale(&r, Long, None, 300_000);
         assert_eq!(runs, [0..32, 32..64, 64..74]);
         held(&mut r, runs, Held::Plain(Long));
-        assert!(r.stale(Long, None, 303_104).is_empty());
-        assert_eq!(r.stale(Long, None, 303_105), [74..75]);
+        assert!(stale(&r, Long, None, 303_104).is_empty());
+        assert_eq!(stale(&r, Long, None, 303_105), [74..75]);
         // a short native one takes back only its own rows
-        let runs = r.stale(Native, None, 9000);
+        let runs = stale(&r, Native, None, 9000);
         assert_eq!(runs, [0..3]);
         held(&mut r, runs, Held::Plain(Native));
-        assert_eq!(r.stale(Long, None, 300_000), [0..3]);
+        assert_eq!(stale(&r, Long, None, 300_000), [0..3]);
         // pictures: every block from the first one on, those before it as for text
-        let runs = r.stale(Native, Some(4096 * 2 + 5), 4096 * 5);
+        let runs = stale(&r, Native, Some(4096 * 2 + 5), 4096 * 5);
         assert_eq!(runs, [2..5]);
-        held(&mut r, runs, Held::Request);
-        assert_eq!(r.stale(Native, Some(4096 * 2 + 5), 4096 * 5), [2..5]);
+        held(&mut r, runs, Held::Request(0));
+        assert_eq!(stale(&r, Native, Some(4096 * 2 + 5), 4096 * 5), [2..5]);
         // the next text request does not read them as its own
-        assert_eq!(r.stale(Native, None, 4096 * 4), [2..4]);
-        assert_eq!(r.stale(Long, None, 4096 * 6), [0..5]);
+        assert_eq!(stale(&r, Native, None, 4096 * 4), [2..4]);
+        assert_eq!(stale(&r, Long, None, 4096 * 6), [0..5]);
         // a context that ends inside a block
-        assert_eq!(RopeRows::loaded(5000).stale(Long, None, 5000), [0..2]);
-        assert!(RopeRows::default().stale(Long, None, 5000).is_empty());
+        assert_eq!(stale(&RopeRows::loaded(5000), Long, None, 5000), [0..2]);
+        assert!(stale(&RopeRows::default(), Long, None, 5000).is_empty());
+    }
+
+    #[test]
+    fn requests_with_numbers_keep_the_rows_of_their_pictures() {
+        use Positions::Native;
+        let mut r = RopeRows::loaded(8 * 4096);
+        let mut take = |request: u64, first: Option<usize>, rows: std::ops::Range<usize>| {
+            let mut runs = Vec::new();
+            let n = r.update_of(request, Native, first, rows, |run| Ok(runs.push(run))).unwrap();
+            assert_eq!(n as usize, runs.iter().map(|r| r.len()).sum::<usize>());
+            runs
+        };
+        // the tiles of two prompts take turns: each writes the blocks that it reads, once
+        assert_eq!(take(1, Some(5000), 4096..5120), [4096..8192]);
+        assert!(take(1, Some(5000), 5120..6144).is_empty());
+        assert_eq!(take(2, Some(100), 0..512), [0..4096]);
+        assert!(take(1, Some(5000), 6144..7168).is_empty());
+        assert_eq!(take(2, Some(100), 3584..4608), [4096..8192]);
+        assert_eq!(take(1, Some(5000), 7168..8192), [4096..8192]);
+        // text takes back what it reads, and the rows before a picture are text
+        assert_eq!(take(0, None, 0..100), [0..4096]);
+        assert!(take(1, Some(5000), 0..4096).is_empty());
+        // one without a number writes its rows each time
+        for _ in 0..2 {
+            assert_eq!(take(0, Some(0), 0..4096), [0..4096]);
+        }
+        // a failed write leaves nobody's rows
+        assert!(r.update_of(1, Native, Some(5000), 4096..4097, |_| Ok(())).unwrap() == 0);
+        assert!(r.update_of(2, Native, Some(100), 4096..4097, |_| Err("no".into())).is_err());
+        assert_eq!(r.update_of(1, Native, Some(5000), 4096..4097, |_| Ok(())).unwrap(), 4096);
     }
 
     /// Values of an independent implementation (the `yarn` form of the transformers library,

@@ -350,11 +350,56 @@ pub(crate) fn read_i32_scalar(
 /// the reference does, rounding back to BF16 (`cap <= 0`: none).
 pub(crate) fn softcap_bf16(words: &mut [u16], cap: f32) {
     if cap > 0.0 {
+        let table = softcap_table(cap);
         for bits in words {
-            let x = crate::fp8::bf16_to_f32(*bits);
-            *bits = crate::fp8::f32_to_bf16_rne((x / cap).tanh() * cap);
+            *bits = table[usize::from(*bits)];
         }
     }
+}
+
+/// [softcap_bf16] for a row whose arg-max the card took before the cap. The rounding after the cap
+/// makes ties of logits that were apart: those that tie with the top but were below it go one
+/// BF16 step down, so that a pick from the row is the card's (the lowest index of the highest
+/// raw logits).
+// TODO(rusty-bends-overhaul): the first arg-max of the row is the same before and after.
+pub(crate) fn softcap_bf16_keeping_top(words: &mut [u16], cap: f32) {
+    use crate::fp8::bf16_to_f32;
+    if cap <= 0.0 {
+        return;
+    }
+    let table = softcap_table(cap);
+    let top = words.iter().map(|&w| bf16_to_f32(w)).fold(f32::NEG_INFINITY, f32::max);
+    let capped_top = words.iter().map(|&w| bf16_to_f32(table[usize::from(w)])).fold(f32::NEG_INFINITY, f32::max);
+    for bits in words {
+        let below = bf16_to_f32(*bits) < top;
+        *bits = table[usize::from(*bits)];
+        if below && bf16_to_f32(*bits) >= capped_top {
+            *bits = bf16_below(*bits);
+        }
+    }
+}
+
+/// The next BF16 below a finite one.
+fn bf16_below(bits: u16) -> u16 {
+    match bits {
+        0 | 0x8000 => 0x8001,
+        b if b & 0x8000 == 0 => b - 1,
+        b => b + 1,
+    }
+}
+
+/// The soft cap of every BF16 bit pattern, computed once for a cap.
+fn softcap_table(cap: f32) -> std::sync::Arc<[u16]> {
+    use std::sync::{Arc, Mutex, PoisonError};
+    static TABLES: Mutex<Vec<(u32, Arc<[u16]>)>> = Mutex::new(Vec::new());
+    let mut tables = TABLES.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, table)) = tables.iter().find(|(c, _)| *c == cap.to_bits()) {
+        return table.clone();
+    }
+    let of = |bits: u16| crate::fp8::f32_to_bf16_rne((crate::fp8::bf16_to_f32(bits) / cap).tanh() * cap);
+    let table: Arc<[u16]> = (0..=u16::MAX).map(of).collect();
+    tables.push((cap.to_bits(), table.clone()));
+    table
 }
 
 /// The log-probability entry of `token` from one raw logits row (little-endian BF16) under the
@@ -759,6 +804,30 @@ mod tests {
         let mut same = capped.clone();
         softcap_bf16(&mut same, 0.0);
         assert_eq!(same, capped);
+    }
+
+    #[test]
+    fn a_soft_capped_row_keeps_the_top_the_card_picked() {
+        use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
+        let first_max = |row: &[u16]| {
+            let v: Vec<f32> = row.iter().map(|&b| bf16_to_f32(b)).collect();
+            (0..v.len()).fold(0, |m, i| if v[i] > v[m] { i } else { m })
+        };
+        for vals in [[70.0f32, 71.0, 71.0, 3.0], [-0.0, -5.0, 0.0, -1.0], [-90.0, -80.0, -80.5, -95.0], [16.0, 12.0, 16.125, 16.0]] {
+            let raw: Vec<u16> = vals.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+            let (mut plain, mut kept) = (raw.clone(), raw.clone());
+            softcap_bf16(&mut plain, 30.0);
+            softcap_bf16_keeping_top(&mut kept, 30.0);
+            let top = first_max(&raw);
+            assert_eq!(first_max(&kept), top, "{vals:?}");
+            assert_eq!(kept[top], plain[top]);
+            // no entry moves by more than the one step
+            assert!(kept.iter().zip(&plain).all(|(&k, &p)| k == p || k == bf16_below(p)), "{vals:?}");
+        }
+        // 70 and 71 cap to the same BF16
+        let mut tied = [70.0f32, 71.0].map(f32_to_bf16_rne);
+        softcap_bf16(&mut tied, 30.0);
+        assert_eq!(tied[0], tied[1]);
     }
 
     #[test]

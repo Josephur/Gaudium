@@ -4,7 +4,7 @@
 use super::super::{
     super::decode::{COMPACT, SETUP},
     live::{reset, Part},
-    proof, route_batches, route_bytes, widen, ROUTE_ARENA,
+    proof, route_batches, route_bytes, widen, Widths, ROUTE_ARENA,
 };
 use super::*;
 use g2cf_exec::runtime::dag::MAX_SHARED_BYTES;
@@ -102,7 +102,8 @@ impl Plans {
                 ));
             }
         }
-        let base = RowsPlan::build_replay_ctx(spec, 1, ctx)?;
+        let mut widths = Widths::new(spec, ctx)?;
+        let base = widths.plan((1, false))?;
         let reset = reset::BYTES;
         let mut plans = Plans {
             scratch: base.scratch_bytes,
@@ -129,7 +130,7 @@ impl Plans {
                 WidePrompt::Off => &[&[8], &[64, 32]],
                 WidePrompt::Rows128 | WidePrompt::Rows256 => &[&[8]],
             };
-            widen(spec, ctx, &mut plans.steps, tiers, |steps| {
+            widen(&mut widths, &mut plans.steps, tiers, |steps| {
                 Ok(total(steps_bytes(model, steps, reset)?)? <= limit)
             })
             .map_err(|e| e.to_string())?;
@@ -138,7 +139,7 @@ impl Plans {
             plans.bytes = size(model, plans.scratch, plans.ids, reset)?;
             if let Some(wide_rows) = wide_prompt.rows() {
                 let flag = wide_prompt.flag();
-                let p = RowsPlan::build_wide_prompt_ctx(spec, wide_rows, ctx)?;
+                let p = widths.plan((wide_rows, false))?;
                 if p.layout != plans.steps[0].layout
                     || !packed::uses_only(&p, &banks).map_err(|e| e.to_string())?
                 {

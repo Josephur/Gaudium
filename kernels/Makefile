@@ -60,8 +60,8 @@ $(KDIR)/sim_check: $(ROOT)/sim/sim_check.cpp | $(KDIR)
 	$(CXX) -O1 -std=c++17 -I$(HABANA_TOOLS)/include -I$(HABANA_INC) $< -o $@ -L$(HABANA_TOOLS) -ltpc_tests_core_ext -ldl
 
 # the objects of vit_clip, ga_audio, direct_shortlist, draft_fp8 and ga_kv8, read by name (sim_check says which one is missing)
-SIM_NAMED_OBJS := $(patsubst %,$(KDIR)/%_gaudi2.o,ga_gelu ga_gelu_clip vit_join_clip vit_join_wide_clip vit_normheads_clip vit_sandwich_clip ga_act ga_act_clip ga_biasnorm ga_lnrelu ga_lnrelu_pad ga_relattn ga_relattn_clip ga_resnorm \
-  ga_resnorm_clip ga_resnorm_bare_clip ga_rmsnorm ga_rmsnorm_clip ga_subsample ga_subsample_taps direct_shortlist1 direct_shortlist2 df_conv dg_ungroup mg_rmsnorm \
+SIM_NAMED_OBJS := $(patsubst %,$(KDIR)/%_gaudi2.o,ga_gelu vit_join_clip vit_gated_gelu_clip vit_normheads_clip vit_sandwich_clip ga_act ga_act_clip ga_biasnorm ga_lnrelu ga_lnrelu_pad ga_relattn ga_relattn_clip ga_resnorm \
+  ga_resnorm_clip ga_resnorm_bare_clip ga_rmsnorm ga_rmsnorm_clip ga_subsample ga_subsample_taps direct_ik_act direct_ik_act_fp8 direct_mcomb_pieces_fp8 ik_deq_w4_gu_k ik_deq_w4_dn_k ik_deq_w8_gu_k ik_deq_w8_dn_k ik_deq_w4_gu_f ik_deq_w4_dn_f ik_deq_w8_gu_f ik_deq_w8_dn_f ik_softmaxh ik_qpreph ik_kvpreph ik_combineh direct_shortlist1 direct_shortlist2 df_conv dg_ungroup mg_rmsnorm \
   ga_prep ga_prepk ga_qprep ga_prep_kv8 ga_prepk_kv8 ga_qprep_kv8 attn_softmax8t ga_core8 ga_core8_fp8 ga_core8_oct ga_core8_fp8_oct ga_halves ga_core8_half ga_core8_fp8_half)
 sim-run: $(KDIR)/gdn_postd_gaudi2.o $(KDIR)/gdn_postdz_gaudi2.o $(KDIR)/gdn_postdpz_gaudi2.o \
          $(ATTN_COLS_OBJS) $(VIT_OBJS) \
@@ -71,7 +71,7 @@ sim-run: $(KDIR)/gdn_postd_gaudi2.o $(KDIR)/gdn_postdz_gaudi2.o $(KDIR)/gdn_post
          $(KDIR)/mg_rmsnorm_both_gaudi2.o $(KDIR)/df_conv_fp8_gaudi2.o $(KDIR)/dg_ungroup_fp8_gaudi2.o \
          $(KDIR)/mg_swiglu_bf16_gaudi2.o $(KDIR)/mg_attn_gate_gaudi2.o $(KDIR)/mg_logit_softcap_gaudi2.o \
          $(KDIR)/gdn_f32r_gaudi2.o $(KDIR)/direct_gdn_f32rc_gaudi2.o $(KDIR)/gdn_f32v_gaudi2.o $(KDIR)/gdn_f32b_gaudi2.o $(KDIR)/direct_gdn_f32bc_gaudi2.o \
-         $(KDIR)/direct_silu_gaudi2.o $(KDIR)/direct_swiglu_gaudi2.o $(KDIR)/direct_embed_gaudi2.o $(KDIR)/ga_softcap_gaudi2.o $(KDIR)/ga_softcap_ban_gaudi2.o $(KDIR)/ga_ple_gaudi2.o $(KDIR)/direct_wave_plan_gaudi2.o $(KDIR)/direct_rows_group_wide_gaudi2.o \
+         $(KDIR)/direct_silu_gaudi2.o $(KDIR)/direct_swiglu_gaudi2.o $(KDIR)/direct_embed_gaudi2.o $(KDIR)/ga_softcap_gaudi2.o $(KDIR)/ga_softcap_ban_gaudi2.o $(KDIR)/ga_ple_gaudi2.o $(KDIR)/direct_wave_plan_gaudi2.o $(KDIR)/direct_rows_group_wide_gaudi2.o $(KDIR)/direct_rows_count_gaudi2.o $(KDIR)/direct_rows_sum_gaudi2.o $(KDIR)/direct_rows_place_gaudi2.o \
   $(KDIR)/ple_gather_gaudi2.o $(KDIR)/libgaudium_mme.so $(KDIR)/moe_wave_plan_gaudi2.o $(KDIR)/moe_wave_plan_fp8_gaudi2.o \
   $(KDIR)/gdn_relayout_gaudi2.o $(KDIR)/gdn_relayouts_gaudi2.o \
   $(KDIR)/gdn_gatec_gaudi2.o $(KDIR)/gdn_gatecv_gaudi2.o $(KDIR)/gdn_prepa_gaudi2.o $(KDIR)/gdn_prepb_gaudi2.o $(KDIR)/gdn_preps_gaudi2.o $(KDIR)/gdn_prep2s_gaudi2.o \

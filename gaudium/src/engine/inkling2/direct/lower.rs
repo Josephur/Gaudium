@@ -6,14 +6,17 @@
 //! | graph node | Direct operation |
 //! |---|---|
 //! | `reshape` | none: the output is a view of the input's buffer |
-//! | `gemm`, BF16 result | one `Gemm::bf16` per row block; a weight the graph reads as `[N, K]` whose K the packed `[N, K]` walk does not take is uploaded once as `[K, N]` |
-//! | `batch_gemm`, F32 result | one `Fp32Gemm` per batch member, B as `[N, K]` or `[K, N]` as the node reads it |
+//! | `gemm`, BF16 result | the shared packed walk over the weight as the checkpoint has it ([`crate::engine::direct_dense`]); a weight of a size it does not take is uploaded once as `[K, N]` and read by one `Gemm::bf16` per row block |
+//! | `batch_gemm`, F32 result | `Fp32Gemm`s of up to 512 rows per batch member, B as `[N, K]` or `[K, N]` as the node reads it |
+//! | `gaudium_ik_experts` | the shared routed pass ([`crate::engine::direct_experts::pieces`]) |
 //! | `gaudium_ik_*`, `gaudium_ga_rmsnorm`, `gather_fwd_bf16` | the pinned TPC text the glue would pick ([`super::kernels::lower`]) |
 //!
 //! Anything else is refused by name, so a graph change that Direct cannot run fails here, on the
 //! host, before any device work.
 
 use super::kernels::{self, Call, View};
+use crate::engine::direct_experts::{pieces::{self, Pieced}, Step};
+use crate::engine::direct_dense;
 use crate::synapse::ffi::SynDataType as Ty;
 use crate::synapse::graph::{GraphBuilder, NodeId, NodeIoView};
 use g2cf_exec::{arena::Span, packets::dag::Operation};
@@ -22,6 +25,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// The most rows one MME product takes (`Gemm::bf16`, `Fp32Gemm::new`).
 pub(crate) const MAX_ROWS: u64 = 2048;
+
+/// Rows of one tile of an FP32 product ([`direct_dense::f32_tiles`]).
+const TALL_ROWS: u32 = 512;
 
 /// The most matrix-engine tiles one operation may take: a program's completion window counts
 /// every tile of an operation at once and must stay below the completion group's depth (128).
@@ -64,6 +70,8 @@ pub(crate) struct Matrix {
     pub k: u32,
     pub n: u32,
     pub batches: u32,
+    /// Members of A: product `i` of the batch takes member `i mod a_batches`.
+    pub a_batches: u32,
     /// How B is stored on the device: `Nk` (N rows of K) or `Kn` (K rows of N).
     pub b: BLayout,
     /// F32 result (`Fp32Gemm`) or BF16 (`Gemm`).
@@ -73,15 +81,71 @@ pub(crate) struct Matrix {
     /// product reads A slice-major (`{k / slices, m, slices}`), so that every slice is dense:
     /// with one row that is A as it is, with more A must come blocked (below).
     pub slices: u32,
-    /// Column blocks of B and C, each `n / blocks` wide and stored block-major (`{n / blocks,
-    /// rows, blocks}`): every block is one dense matrix. 1: B and C are whole.
-    pub blocks: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Work {
     Tpc(Call),
     Matrix(Matrix),
+    Experts(Experts),
+}
+
+/// The routed experts of one application: rows, ids and weights of their routes and the two
+/// banks (of FP8 codes: and their column scales) in, the rows' sums and the pass's scratch out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Experts {
+    pub pass: Pieced,
+    /// Bits of the caps of the gate and up values.
+    pub caps: [u32; 2],
+}
+
+impl Experts {
+    fn of(n: &NodeIoView<'_>, caps: &[u32]) -> Result<Self, String> {
+        let bad = |what: &str| format!("{}: {what}", n.name);
+        let dims = |v: &crate::synapse::graph::TensorView<'_>| v.dims.iter().map(|&d| u32of(d, "dim")).collect::<Result<Vec<_>, _>>();
+        let ([x, rid, rw, w12, w3, scales @ ..], [out, own], &[gate, up]) = (&n.inputs[..], &n.outputs[..], caps) else {
+            return Err(bad("signature of the experts"));
+        };
+        let (&[h, t], &[k, _, ne, _]) = (&dims(x)?[..], &dims(w3)?[..]) else { return Err(bad("rows and banks of the experts")) };
+        let f = dims(w3)?[1];
+        let e = pieces::Experts::new(h, f, ne).ok_or_else(|| bad("experts without a pass"))?.coded(w12.dtype == Ty::Fp8_143);
+        let pass = e.pass(t.into()).map_err(|e| bad(&e.to_string()))?;
+        let routes = [u64::from(pieces::ROUTES), t.into()];
+        let types = [x, rid, rw, w3, out].map(|v| v.dtype) == [Ty::Bf16, Ty::Int32, Ty::Float, w12.dtype, Ty::Bf16]
+            && matches!(w12.dtype, Ty::Bf16 | Ty::Fp8_143)
+            && scales.iter().all(|s| s.dtype == Ty::Bf16);
+        let sizes: Vec<u64> = scales.iter().map(|s| s.bytes).collect();
+        if !types || rid.dims != routes || rw.dims != routes || out.dims != x.dims || k * pieces::PIECES != h
+            || [w12.bytes, w3.bytes] != e.banks() || sizes != e.bank_scales().map_or(vec![], Vec::from) || own.bytes != pass.scratch()
+        {
+            return Err(bad("operands of the experts"));
+        }
+        Ok(Self { pass, caps: [gate, up] })
+    }
+
+    /// The steps of the pass, its route words from byte `offset` of `storage` on.
+    pub(crate) fn steps(&self, op: &Op, spans: &[Span], storage: Span, offset: u64) -> Result<Vec<(Step, Vec<usize>)>, String> {
+        let v = |o: &Operand| super::bind::view(spans, o);
+        let ([x, rid, rw, w12, w3, scales @ ..], [out, own]) = (&op.inputs[..], &op.outputs[..]) else {
+            return Err(format!("{}: signature of the experts", op.node));
+        };
+        let layer = pieces::Layer {
+            rid: v(rid)?,
+            rw: v(rw)?,
+            x: v(x)?,
+            out: v(out)?,
+            w12: v(w12)?,
+            w3: v(w3)?,
+            scales: match scales {
+                [] => None,
+                [s12, s3] => Some([v(s12)?, v(s3)?]),
+                _ => return Err(format!("{}: scales of the experts", op.node)),
+            },
+            caps: self.caps.map(f32::from_bits),
+            scratch: v(own)?,
+        };
+        self.pass.lower(&layer, storage, offset).map_err(|e| format!("{}: {e}", op.node))
+    }
 }
 
 /// One operand of an operation: the first `bytes` of a buffer, with the node's dims (a reshaped
@@ -111,12 +175,8 @@ pub(crate) struct Lowered {
     pub ops: Vec<Op>,
     /// Control edges `(before, after)` between operations, beside the ones data implies.
     pub control: Vec<(usize, usize)>,
-    /// Weights a product reads as `[K, N]`, by name with their `(N, K)`: uploaded transposed
-    /// from the packed `[N, K]` layout.
-    pub transposed: BTreeMap<String, (u64, u64)>,
-    /// Runs of operations that are programs of their own, shared between graph uses
-    /// ([`super::share::mark`]); empty as lowered.
-    pub shared: Vec<std::ops::Range<usize>>,
+    /// Weights a product reads as `[K, N]`, by name with their `[N, K]`: uploaded transposed.
+    pub transposed: BTreeMap<String, [u64; 2]>,
 }
 
 fn words(bytes: &[u8]) -> Vec<u32> {
@@ -154,8 +214,8 @@ fn matrix(n: &NodeIoView<'_>, attrs: &[u8]) -> Result<(Matrix, bool), String> {
     }
     let (k, m) = (d(x, 0), d(x, 1));
     let (wk, wn) = if tb { (d(w, 0), d(w, 1)) } else { (d(w, 1), d(w, 0)) };
-    let batches = d(x, 2);
-    if wk != k || d(y, 0) != wn || d(y, 1) != m || d(w, 2) != batches || d(y, 2) != batches {
+    let (batches, a_batches) = (d(w, 2), d(x, 2));
+    if wk != k || d(y, 0) != wn || d(y, 1) != m || a_batches == 0 || batches % a_batches != 0 || d(y, 2) != batches {
         return Err(format!("{}: product dims {:?} {:?} {:?}", n.name, x.dims, w.dims, y.dims));
     }
     if x.dtype != Ty::Bf16 || w.dtype != Ty::Bf16 {
@@ -171,8 +231,10 @@ fn matrix(n: &NodeIoView<'_>, attrs: &[u8]) -> Result<(Matrix, bool), String> {
         return Err(format!("{}: a split reduction needs one BF16 result of whole 128-element blocks", n.name));
     }
     let mut layout = if tb { BLayout::Nk } else { BLayout::Kn };
-    // A BF16 result has no `[N, K]` form at this K: the weight is stored `[K, N]` instead.
-    let transpose = !f32_out && tb && parts == 1;
+    // A BF16 result takes `[N, K]` where the packed walks do; a weight of other sizes is stored
+    // `[K, N]` instead.
+    let packed = batches == 1 && direct_dense::fits(u32of(k, "reduction")?, u32of(wn, "columns")?);
+    let transpose = !f32_out && tb && parts == 1 && !packed;
     if transpose {
         if !w.persistent || batches != 1 {
             return Err(format!("{}: a BF16 product of an activation read as [N, K]", n.name));
@@ -184,76 +246,12 @@ fn matrix(n: &NodeIoView<'_>, attrs: &[u8]) -> Result<(Matrix, bool), String> {
         k: u32of(k, "reduction")?,
         n: u32of(wn, "columns")?,
         batches: u32of(batches, "batches")?,
+        a_batches: u32of(a_batches, "batches")?,
         b: layout,
         f32_out: f32_out || parts > 1,
         slices: u32of(parts, "slices")?,
-        blocks: 1,
     };
     Ok((mat, transpose))
-}
-
-/// Buffers stored expert-block-major: block width in elements and number of blocks.
-type Blocked = BTreeMap<usize, (u64, u64)>;
-
-/// The blocked expert form. The dense expert products of a wide prompt tile are wider than one
-/// operation may be ([`MAX_TILES`]) and longer than one reduction ([`MAX_K`]), and a column
-/// block or reduction slice of a row-major result is strided, which the graph checks refuse for
-/// a whole-buffer write. So the gate-up expansion writes every block of experts as its own dense
-/// matrix, the gate and up products run per block, the activation keeps the blocks, and the down
-/// product reads one block per slice of its reduction. The arithmetic per element is unchanged.
-fn block(work: Work, inputs: &mut [Operand], outputs: &mut [Operand], blocked: &mut Blocked) -> Result<Work, String> {
-    let of = |blocked: &Blocked, v: &Operand| blocked.get(&v.buffer).copied();
-    Ok(match work {
-        Work::Tpc(c) if matches!(c.kernel, kernels::K::DeqW4Gu | kernels::K::DeqW8Gu) => {
-            let (ef, wide, cols) = (u64::from(c.scalars[0]), outputs[0].dims[0], outputs[0].dims[1]);
-            let ne = wide / ef;
-            let eb = kernels::experts_per_block(ne, ef, MAX_K).ok_or("no expert block fits one reduction")?;
-            if eb == ne {
-                return Ok(Work::Tpc(c));
-            }
-            for o in outputs.iter_mut() {
-                o.dims = vec![eb * ef, cols, ne / eb];
-                blocked.insert(o.buffer, (eb * ef, ne / eb));
-            }
-            Work::Tpc(kernels::blocked(&c, eb)?)
-        }
-        Work::Tpc(c) if c.kernel == kernels::K::MoeAct => match (of(blocked, &inputs[0]), of(blocked, &inputs[1])) {
-            (None, None) => Work::Tpc(c),
-            (Some((w, nb)), Some(u)) if u == (w, nb) => {
-                let (f, t) = (u64::from(c.scalars[0]), inputs[0].dims[1]);
-                for v in inputs[..2].iter_mut().chain(&mut outputs[..1]) {
-                    v.dims = vec![w, t, nb];
-                }
-                blocked.insert(outputs[0].buffer, (w, nb));
-                Work::Tpc(kernels::blocked(&c, w / f)?)
-            }
-            _ => return Err("the gate and up rows are not blocked alike".into()),
-        },
-        Work::Matrix(mut m) => {
-            if let Some((w, nb)) = of(blocked, &inputs[1]) {
-                let n = u64::from(m.n);
-                if m.b != BLayout::Kn || m.batches != 1 || m.slices != 1 || w * nb != n {
-                    return Err(format!("a blocked B of {nb} x {w} for {m:?}"));
-                }
-                m.blocks = u32of(nb, "blocks")?;
-                blocked.insert(outputs[0].buffer, (w, nb));
-            }
-            if let Some((w, nb)) = of(blocked, &inputs[0]) {
-                if m.slices <= 1 || m.batches != 1 || m.blocks != 1 || w * nb != u64::from(m.k) || w > MAX_K {
-                    return Err(format!("a blocked A of {nb} x {w} for {m:?}"));
-                }
-                // One slice of the reduction per block.
-                m.slices = u32of(nb, "slices")?;
-            }
-            Work::Matrix(m)
-        }
-        w => {
-            if inputs.iter().any(|v| of(blocked, v).is_some()) {
-                return Err("reads a blocked buffer as a whole".into());
-            }
-            w
-        }
-    })
 }
 
 /// Lowers `g`. Every node maps or the graph is refused with the node's name.
@@ -312,7 +310,6 @@ pub(crate) fn lower_with(g: &GraphBuilder, transient: &dyn Fn(&str) -> bool) -> 
         })
     };
     let mut op_of = vec![None; nodes.len()];
-    let mut blocked = Blocked::new();
     for (j, n) in nodes.iter().enumerate() {
         if n.guid == "reshape" {
             continue;
@@ -322,10 +319,11 @@ pub(crate) fn lower_with(g: &GraphBuilder, transient: &dyn Fn(&str) -> bool) -> 
             "gemm" | "batch_gemm" => {
                 let (m, transpose) = matrix(n, attrs)?;
                 if transpose {
-                    out.transposed.insert(n.inputs[1].name.to_string(), (u64::from(m.n), u64::from(m.k)));
+                    out.transposed.insert(n.inputs[1].name.to_string(), [m.n, m.k].map(u64::from));
                 }
                 Work::Matrix(m)
             }
+            crate::engine::inkling2::IK_EXPERTS => Work::Experts(Experts::of(n, &words(attrs))?),
             guid => {
                 let view = |v: &crate::synapse::graph::TensorView<'_>| View { dims: v.dims.to_vec(), dtype: v.dtype };
                 let ins: Vec<View> = n.inputs.iter().map(view).collect();
@@ -339,9 +337,8 @@ pub(crate) fn lower_with(g: &GraphBuilder, transient: &dyn Fn(&str) -> bool) -> 
             bytes: v.bytes,
             dtype: v.dtype,
         };
-        let mut inputs: Vec<Operand> = n.inputs.iter().map(&mut operand).collect();
-        let mut outputs: Vec<Operand> = n.outputs.iter().map(&mut operand).collect();
-        let work = block(work, &mut inputs, &mut outputs, &mut blocked).map_err(|e| format!("{}: {e}", n.name))?;
+        let inputs: Vec<Operand> = n.inputs.iter().map(&mut operand).collect();
+        let outputs: Vec<Operand> = n.outputs.iter().map(&mut operand).collect();
         if let Work::Tpc(c) = &work {
             // The element kinds the text was pinned with, in order.
             use g2cf_exec::tpc::Operand::{Input, Output};
@@ -367,9 +364,9 @@ pub(crate) fn lower_with(g: &GraphBuilder, transient: &dyn Fn(&str) -> bool) -> 
                     dtype: Ty::Float,
                 };
                 out.buffers.push(Buffer { name: format!("{}#parts", n.name), bytes: parts.bytes, persistent: false });
-                if m.m > 1 && !blocked.contains_key(&inputs[0].buffer) {
+                if m.m > 1 {
                     // A strided slice of a whole-buffer write is no view the graph checks accept.
-                    return Err(format!("{}: a split reduction of {} rows reads an unblocked A", n.name, m.m));
+                    return Err(format!("{}: a split reduction of {} rows reads strided slices", n.name, m.m));
                 }
                 out.ops.push(Op { node: n.name.to_string(), work, inputs, outputs: vec![parts.clone()] });
                 let y = Operand { dims: vec![len], ..outputs[0].clone() };
@@ -405,7 +402,7 @@ fn bf(s: Span, pitch: u32) -> Bf16Matrix {
 }
 
 /// The MME operations of a product over the device views `a`, `b`, `c` (each the whole tensor,
-/// every batch member; `c` holds every part of a split reduction): one per batch member, slice of
+/// every batch member it has; `c` holds every part of a split reduction): one per batch member, slice of
 /// the reduction and block of at most [`MAX_ROWS`] rows.
 // TODO(rusty-bends-overhaul): the operations write every byte of c exactly once and read only
 // inside a and b.
@@ -416,11 +413,8 @@ pub(crate) fn products(p: Matrix, a: Span, b: Span, c: Span) -> Result<Vec<Opera
     let out = if p.f32_out { 4 } else { 2 };
     let (sa, sb, sc) = (2 * m * k, 2 * k * n, out * m * n * parts);
     let batches = u64::from(p.batches);
-    if k % parts != 0 || a.bytes() != sa * batches || b.bytes() != sb * batches || c.bytes() != sc * batches {
+    if k % parts != 0 || a.bytes() != sa * u64::from(p.a_batches) || b.bytes() != sb * batches || c.bytes() != sc * batches {
         return Err(format!("product views do not match {p:?}"));
-    }
-    if p.blocks > 1 {
-        return blocked_products(p, a, b, c);
     }
     let e = |e: g2cf_mme_desc::LayoutError| format!("{p:?}: {e}");
     let kk = u32of(ks, "slice")?;
@@ -430,15 +424,26 @@ pub(crate) fn products(p: Matrix, a: Span, b: Span, c: Span) -> Result<Vec<Opera
     let mut ops = Vec::new();
     for i in 0..batches {
         let sub = |s: Span, off: u64, len: u64| s.subspan(off, len).map_err(|e| e.to_string());
-        let (xa, wb, yc) = (sub(a, i * sa, sa)?, sub(b, i * sb, sb)?, sub(c, i * sc, sc)?);
+        let (xa, wb, yc) = (sub(a, i % u64::from(p.a_batches) * sa, sa)?, sub(b, i * sb, sb)?, sub(c, i * sc, sc)?);
+        if parts == 1 && p.f32_out {
+            // Tall one-tile products where the columns fit one.
+            if let Ok(tall) = direct_dense::f32_tiles(p.m, p.k, p.n, p.b, [TALL_ROWS, p.n], [xa, wb, yc]) {
+                ops.extend(tall.into_iter().map(Operation::Fp32));
+                continue;
+            }
+        } else if parts == 1 && p.b == BLayout::Nk {
+            let g = direct_dense::bf16_nk_by(direct_dense::ROUTED_COLUMNS, p.m, p.k, p.n, [xa, wb, yc]);
+            ops.push(Operation::Gemm(g.map_err(e)?));
+            continue;
+        }
         for part in 0..parts {
             let w = match p.b {
                 BLayout::Nk => from(wb, part * ks)?,
                 BLayout::Kn => sub(wb, 2 * part * ks * n, 2 * ks * n)?,
             };
-            let mut r0 = 0u64;
+            let (mut r0, mut most) = (0u64, MAX_ROWS);
             while r0 < m {
-                let rows = (m - r0).min(MAX_ROWS);
+                let rows = (m - r0).min(most);
                 let r = u32of(rows, "rows")?;
                 // Slice-major A (row-major when the reduction is whole): slice `part`, row `r0`.
                 let x = from(xa, part * m * ks + r0 * ks)?;
@@ -462,6 +467,11 @@ pub(crate) fn products(p: Matrix, a: Span, b: Span, c: Span) -> Result<Vec<Opera
                     })
                 };
                 let whole = one(0, n)?;
+                if tiles(&whole) > MAX_TILES && rows > 64 {
+                    // Fewer rows an operation, so that it fits a completion window.
+                    most = (rows / 2).next_multiple_of(64);
+                    continue;
+                }
                 if tiles(&whole) <= MAX_TILES || rows > 1 {
                     // A wider row block stays whole: its column blocks would be strided writes.
                     ops.push(whole);
@@ -482,39 +492,6 @@ pub(crate) fn products(p: Matrix, a: Span, b: Span, c: Span) -> Result<Vec<Opera
                 }
                 r0 += rows;
             }
-        }
-    }
-    Ok(ops)
-}
-
-/// The products of a blocked B and C (see [`Matrix::blocks`]): per block and row block, one
-/// whole-reduction product of dense views.
-fn blocked_products(p: Matrix, a: Span, b: Span, c: Span) -> Result<Vec<Operation>, String> {
-    let (m, k, nb) = (u64::from(p.m), u64::from(p.k), u64::from(p.blocks));
-    let w = u64::from(p.n) / nb;
-    if p.slices != 1 || p.batches != 1 || p.b != BLayout::Kn || w * nb != u64::from(p.n) {
-        return Err(format!("{p:?}: a blocked product takes one whole reduction and B as [K, N]"));
-    }
-    let out = if p.f32_out { 4 } else { 2 };
-    let sub = |s: Span, off: u64, len: u64| s.subspan(off, len).map_err(|e| e.to_string());
-    let e = |e: g2cf_mme_desc::LayoutError| format!("{p:?}: {e}");
-    let (kk, ww) = (u32of(k, "reduction")?, u32of(w, "block")?);
-    let mut ops = Vec::new();
-    for j in 0..nb {
-        let wb = sub(b, 2 * j * k * w, 2 * k * w)?;
-        let mut r0 = 0;
-        while r0 < m {
-            let rows = (m - r0).min(MAX_ROWS);
-            let r = u32of(rows, "rows")?;
-            let x = sub(a, 2 * r0 * k, 2 * rows * k)?;
-            let y = sub(c, out * (j * m * w + r0 * w), out * rows * w)?;
-            ops.push(if p.f32_out {
-                let y = Fp32Matrix::new(y.address(), y.bytes(), ww);
-                Operation::Fp32(Fp32Gemm::new(r, kk, ww, p.b, bf(x, kk), bf(wb, ww), y).map_err(e)?)
-            } else {
-                Operation::Gemm(Gemm::bf16(r, kk, ww, bf(x, kk), bf(wb, ww), bf(y, ww)).map_err(e)?)
-            });
-            r0 += rows;
         }
     }
     Ok(ops)

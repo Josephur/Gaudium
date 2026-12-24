@@ -141,6 +141,28 @@ fn converting_loaders_take_fp8_weights_and_refuse_every_other_format() {
 }
 
 impl WeightPrecision {
+    /// The format a Direct load of `spec` runs: the one asked for, else the one its checkpoint is
+    /// in. The FP8 release of Qwen4 keeps every matrix outside the routed experts in BF16.
+    // TODO(rusty-bends-overhaul): never `Auto`, and a format that was asked for is not replaced.
+    pub fn of_checkpoint(self, spec: &super::ModelSpec) -> Self {
+        match self {
+            Self::Auto if !spec.fp8_quantized => Self::Bf16,
+            Self::Auto if spec.family == crate::model_spec::ModelFamily::Qwen4Moe => Self::HybridMoeFp8,
+            Self::Auto => Self::Fp8,
+            asked => asked,
+        }
+    }
+
+    /// Whether a model of `family` runs its dense matrices and its routed experts in FP8.
+    pub fn runs(self, family: crate::model_spec::ModelFamily) -> (bool, bool) {
+        let experts = family == crate::model_spec::ModelFamily::Qwen4Moe;
+        match self {
+            Self::Fp8 => (true, experts),
+            Self::HybridMoeFp8 => (false, experts),
+            Self::Bf16 | Self::Auto => (false, false),
+        }
+    }
+
     /// The weight format `spec` was resolved to.
     pub fn resolved(spec: &super::ModelSpec) -> Self {
         match (spec.fp8_weights, spec.fp8_moe_experts) {

@@ -3,7 +3,7 @@
 
 use super::multi::live::lanes;
 use crate::engine::{
-    direct_batch_worker::{self, Features, Reply, WorkerProfile},
+    direct_batch_worker::{self, Environment, Features, Reply, WorkerProfile},
     direct_owner,
     qwen3::spec::readout::SpecInfo, EngineConfig, GenEngine,
 };
@@ -16,7 +16,7 @@ const PROFILE: WorkerProfile = WorkerProfile {
     short_name: "Q4",
     dense_conversion: true,
     predicted_position: false,
-    stock_environment: false,
+    environment: Environment::Inherited,
 };
 
 /// The memory plan of the lanes of `cfg` and its total.
@@ -63,5 +63,5 @@ fn batch_wire_qwen4_profile_preserved() {
     assert_eq!(PROFILE.worker_arg, "--q4-direct-batch-worker");
     assert_eq!(PROFILE.long_name, "Qwen4 Direct batch");
     assert_eq!(PROFILE.short_name, "Q4");
-    assert!(PROFILE.dense_conversion && !PROFILE.stock_environment);
+    assert!(PROFILE.environment == Environment::Inherited && PROFILE.dense_conversion);
 }

@@ -527,11 +527,34 @@ pub struct Request {
     /// `None` until a run of the reply began; then mode auto's verdict (`Some(None)`: none was
     /// taken, mode auto was not on at the prompt's end).
     verdict: Arc<Mutex<Option<Option<bool>>>>,
+    /// Resolved control for a request that supplied its own `ask` (`Some`), pinned once on the
+    /// first run so partial asks keep the same `enabled`/`mode`/`alpha` across resumed runs
+    /// (such as a thinking-budget cut) even if live control changes in between.
+    pinned: Arc<Mutex<Option<Control>>>,
 }
 
 impl Request {
     pub fn new(ask: Option<Ask>) -> Self {
         Self { ask, ..Self::default() }
+    }
+
+    /// Resolves this request's effective [`Control`] against `st`.
+    /// - If `self.ask` is `None`, reads live control each time.
+    /// - If `self.ask` is `Some(ask)`, resolves once and pins all three fields (`enabled`,
+    ///   `mode`, `alpha`) for every subsequent run of this reply.
+    // TODO(rusty-bends-overhaul): a request with `ask.is_some()` resolves against live control
+    // at most once and keeps the same `(enabled, mode, alpha)` across every restart of that reply.
+    pub fn resolve_control(&self, st: &Steering) -> Result<Control, String> {
+        let Some(ask) = self.ask else {
+            return Ok(st.control());
+        };
+        let mut guard = self.pinned.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(ctl) = *guard {
+            return Ok(ctl);
+        }
+        let ctl = st.control().with(&ask, &st.patch)?;
+        *guard = Some(ctl);
+        Ok(ctl)
     }
 
     /// A run of the reply begins: `None` for the first one (it takes the verdict), else what the
@@ -699,7 +722,7 @@ pub fn apply_status(family: ModelFamily) -> ApplyStatus {
         ModelFamily::Qwen3 | ModelFamily::Qwen3Moe | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe => ApplyStatus { wired: false, why: KERNEL },
         ModelFamily::Qwen4Moe => ApplyStatus { wired: false, why: KERNEL },
         ModelFamily::Inkling2 => ApplyStatus { wired: false, why: KERNEL },
-        ModelFamily::MuseGlimmer => ApplyStatus { wired: false, why: KERNEL },
+        ModelFamily::MuseGlimmer => ApplyStatus { wired: true, why: "" },
     }
 }
 

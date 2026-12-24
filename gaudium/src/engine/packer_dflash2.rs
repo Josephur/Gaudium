@@ -52,14 +52,33 @@ pub fn rope128_rows(theta: f64, positions: impl Iterator<Item = u64>) -> (Vec<f3
     (c, s)
 }
 
-/// The tables of a text request: slot `i` sits at position `i`.
+/// The tables of a text request: slot `i` sits at position `i`. Rows are independent and a long
+/// context has a million of them, so several threads fill them.
+// TODO(rusty-bends-overhaul): every row is that of `rope128_rows` at its own position.
 pub fn rope128_tables(theta: f64, n: usize) -> (Vec<f32>, Vec<f32>) {
-    rope128_rows(theta, 0..n as u64)
+    let threads = std::thread::available_parallelism().map_or(1, |t| t.get()).clamp(1, 32);
+    let per = n.div_ceil(threads).max(1024);
+    let (mut c, mut s) = (vec![0f32; n * BLOCK], vec![0f32; n * BLOCK]);
+    std::thread::scope(|scope| {
+        for (i, (c, s)) in c.chunks_mut(per * BLOCK).zip(s.chunks_mut(per * BLOCK)).enumerate() {
+            scope.spawn(move || {
+                let first = (i * per) as u64;
+                let (cos, sin) = rope128_rows(theta, first..first + (c.len() / BLOCK) as u64);
+                c.copy_from_slice(&cos);
+                s.copy_from_slice(&sin);
+            });
+        }
+    });
+    (c, s)
 }
 
 /// Little-endian bytes of an f32 table.
 pub fn f32_bytes(v: &[f32]) -> Vec<u8> {
-    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    let mut out = vec![0u8; v.len() * 4];
+    for (out, x) in out.as_chunks_mut::<4>().0.iter_mut().zip(v) {
+        *out = x.to_le_bytes();
+    }
+    out
 }
 
 fn bf16_at(bytes: &[u8], i: usize) -> f32 {

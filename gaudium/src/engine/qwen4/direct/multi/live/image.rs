@@ -60,10 +60,12 @@ impl Tower {
         store: &SafetensorsStore,
         spec: VisionSpec,
         site: Site,
+        // The workspace of the steps, where the encoder's layers work too.
+        work: ResidentBuffer,
     ) -> Result<Self> {
         let encoder = match site {
             Site::Card(tower) => Encoder::Card(
-                QwenVision::load(s, kernels, store, &spec, tower)
+                QwenVision::load(s, kernels, store, &spec, tower, Some(work))
                     .map_err(|e| format!("Direct vision encoder: {e}"))?,
             ),
             Site::Host(budget) => Encoder::Host(Box::new(HostVision::load(store, &spec, budget)?)),
@@ -108,10 +110,12 @@ impl Tower {
             return Err(PickRejected("image span does not match its projection".into()).into());
         }
         let encoder = &mut self.encoder;
-        let rows = match self.kept.rows(images.to_vec(), |missing| encoder.encode(s.s, missing, cancelled)) {
-            Ok((rows, _)) => {
+        // (no step of this request has run, and those before it are drained and read)
+        let loan = s.room.lend()?;
+        let (rows, reused) = match self.kept.rows(images.to_vec(), |missing| encoder.encode(s.s, Some(&loan), missing, cancelled)) {
+            Ok((rows, reused)) => {
                 let bytes: Vec<u8> = rows.iter().flat_map(|(_, r)| r.iter()).flat_map(|v| v.to_le_bytes()).collect();
-                bytes
+                (bytes, reused)
             }
             Err(Fault::Device(e)) => return Err(format!("Direct vision encoder: {e}").into()),
             Err(Fault::Request(_)) if cancelled() => return Ok(false),
@@ -125,14 +129,10 @@ impl Tower {
         let start = Instant::now();
         self.positions(s, model, Some(&layout), lo, hi)?;
         let report = VisionReport {
-            images: images.len(),
-            patches: images.iter().map(|img| img.n_patches() as u64).sum(),
-            image_tokens: n as u64,
-            encode_ms,
             rope_ms: start.elapsed().as_secs_f64() * 1000.,
             rope_rows: (hi - lo) as u64,
             rope_delta: layout.delta,
-            ..Default::default()
+            ..VisionReport::of(images, reused, encode_ms)
         };
         self.active = Some(Active { layout, hi, report, rows });
         Ok(true)

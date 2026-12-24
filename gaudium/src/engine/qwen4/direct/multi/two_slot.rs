@@ -999,6 +999,7 @@ impl TwoSlotPanel {
                     program: p.program,
                     stock: p.stock,
                     batches: p.batches,
+                    names: vec![],
                 })
                 .collect()
         };

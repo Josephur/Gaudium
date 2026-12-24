@@ -219,8 +219,8 @@ pub(crate) fn start(
 ) -> Result<Box<dyn GenEngine>, String> {
     use crate::engine::{insight::direct::DirectPlan, mem_report::MemReport};
     let mut spec = crate::engine::model_spec(&cfg.model_dir)?;
-    if !crate::engine::mme_moe::v2_model(&spec) || spec.fp8_quantized {
-        return Err("Direct worker requires a BF16 Qwen4-35B-A3B model".into());
+    if !crate::engine::mme_moe::v2_model(&spec) {
+        return Err("Direct worker requires a Qwen4-35B-A3B model".into());
     }
     decode::resolve_formats(cfg, &mut spec)?;
     crate::engine::qwen4_ple::plan_direct_ple_dir(

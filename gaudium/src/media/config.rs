@@ -9,11 +9,13 @@ pub const DEFAULT_VDEC_POOL_BYTES: u64 = 512 * 1024 * 1024;
 /// tight-HBM serving loses 0 KV tokens).
 pub const DEFAULT_VDEC_HBM_BPS: u64 = 0;
 
-/// Configuration for Gaudium's hardware/CPU media codec subsystem (`--vdec`, `--vdec-pool`,
-/// `--vdec-split`).
+/// Configuration for Gaudium's hardware/CPU media codec subsystem (`--vdec`, `--vdec-cpu-hevc`,
+/// `--vdec-pool`, `--vdec-split`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VdecConfig {
     pub mode: VdecMode,
+    /// Whether the processor decodes HEVC, too.
+    pub cpu_hevc: bool,
     pub pool_bytes: u64,
     /// Fraction of the media pool placed in HBM, in basis points (`0..=10_000`).
     /// The remainder is placed in pinned/mapped host RAM (accessed via HMMU).
@@ -30,6 +32,7 @@ impl Default for VdecConfig {
     fn default() -> Self {
         Self {
             mode: VdecMode::VdecModeCpu,
+            cpu_hevc: false,
             pool_bytes: DEFAULT_VDEC_POOL_BYTES,
             hbm_bps: DEFAULT_VDEC_HBM_BPS,
             library: true,

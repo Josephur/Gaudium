@@ -711,15 +711,17 @@ pub fn render_chat(t: &ChatTemplate, body: &JsonValue) -> Result<ChatPrompt, Str
     // reasoning off reaches a template that ignores the flag through its off level
     let off =
         effort_off || kwargs.get("enable_thinking").and_then(JsonValue::as_bool) == Some(false);
-    if t.effort_form
-        .off_by_level(off, kwargs.get("reasoning_effort").is_some())
-    {
+    let by_level = t
+        .effort_form
+        .off_by_level(off, kwargs.get("reasoning_effort").is_some());
+    if by_level {
         set(&mut kwargs, "reasoning_effort", JsonValue::Str(OFF.into()));
     }
     // a template that cannot switch reasoning off: its lowest level, and the answer opened for
     // the model where nothing but an answer can follow (a forced call opens the reply itself,
     // and keeps the rest of the prompt as the turns before it had it)
-    let no_switch = (effort_off || wants_thinking == Some(false))
+    let asked_off = effort_off || wants_thinking == Some(false);
+    let no_switch = asked_off
         && !t.effort_form.reads_flag
         && !t.effort_form.off_level;
     if no_switch && kwargs.get("reasoning_effort").is_none() {
@@ -727,7 +729,8 @@ pub fn render_chat(t: &ChatTemplate, body: &JsonValue) -> Result<ChatPrompt, Str
             set(&mut kwargs, "reasoning_effort", JsonValue::Str((*level).into()));
         }
     }
-    let open_answer = no_switch
+    // an off level a model may still reason at (it opens its own blocks): the same opening
+    let open_answer = (no_switch || (asked_off && (by_level || effort_off)))
         && add_generation_prompt
         && !(tools.is_some() && policy.offers)
         && !holds_json(body);
@@ -1314,9 +1317,14 @@ mod tests {
         );
         let effort = |extra: &str| {
             let p = block_prompt(&t, extra).unwrap();
-            assert!(!p.reasoning_open && p.forced_prefix.is_empty());
+            assert!(!p.reasoning_open);
             let at = p.text.find("Effort: ").unwrap() + 8;
-            p.text[at..p.text[at..].find('<').unwrap() + at].to_string()
+            let level = p.text[at..p.text[at..].find('<').unwrap() + at].to_string();
+            // reasoning off opens the text block: at its off level the model may still reason
+            let open = if level.trim_matches(['0', '.']).is_empty() { "<|message_model|><|content_text|>" } else { "" };
+            assert_eq!(p.forced_prefix, open, "{extra}");
+            assert!(p.text.ends_with(if open.is_empty() { "<|end_message|>" } else { open }), "{}", p.text);
+            level
         };
         assert_eq!(effort(""), "0.9");
         assert_eq!(effort(",\"reasoning_effort\":\"low\""), "0.2");
@@ -1333,6 +1341,16 @@ mod tests {
             "0.0"
         );
         assert_eq!(effort(",\"reasoning_effort\":0"), "0.0");
+        // the opening is read before the reply, so the reply is content from its first byte;
+        // where a call or held JSON may follow, the off level alone
+        let off = ",\"chat_template_kwargs\":{\"enable_thinking\":false}";
+        let p = block_prompt(&t, off).unwrap();
+        let mut parser = crate::server::outparse::OutputParser::new(false, true, None, Vec::new(), t.format.clone());
+        assert!(parser.feed(&p.forced_prefix).is_empty());
+        assert_eq!(parser.feed("391").content, "391");
+        for extra in [format!("{off},{TOOLS}"), format!("{off},\"response_format\":{{\"type\":\"json_object\"}}")] {
+            assert!(block_prompt(&t, &extra).unwrap().forced_prefix.is_empty());
+        }
         // an effort the request names wins over the off level
         assert_eq!(
             effort(",\"chat_template_kwargs\":{\"enable_thinking\":false,\"reasoning_effort\":\"low\"}"),

@@ -3,7 +3,7 @@
 //! that a table does not define are zero.
 
 #[rustfmt::skip]
-pub(super) const CABAC: [[i8; 920]; 4] = [
+pub(in crate::media) const CABAC: [[i8; 920]; 4] = [
     [
         20, -15, 2, 54, 3, 74, 20, -15, 2, 54, 3, 74, -28, 127, -23, 104, -6, 53, -1, 54, 7, 51, 0, 0,
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,

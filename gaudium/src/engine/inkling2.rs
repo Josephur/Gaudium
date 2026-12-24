@@ -280,6 +280,10 @@ pub struct IkDims {
     pub extent: u64,
     pub window: u64,
     pub rank: u64,
+    /// Channels the gates' bottleneck rows are stored at (`rank`, or more with the rest zero).
+    pub rank_w: u64,
+    /// Where the heads' sinks sit in the query projection's rows; `None`: a product of their own.
+    pub sink_off: Option<u64>,
     /// Embedding rows, rows the model can emit, rows of the device unembedding (whole blocks).
     pub vocab_in: u64,
     pub vocab_out: u64,
@@ -312,6 +316,12 @@ pub struct IkDims {
     /// Routed expert execution (`verified::ikr_use_routed`) and per-layer weight format.
     pub routed: bool,
     pub layer_fmt: Vec<packer::IkExpertFmt>,
+    /// Every graph runs the experts as one routed pass over expanded banks (the Direct backend),
+    /// whatever its rows.
+    pub pieced: bool,
+    /// The expanded banks hold FP8 codes with a scale a column (`--precision hybrid-moe-fp8` of the
+    /// Direct backend).
+    pub fp8_banks: bool,
     /// FP8 non-expert attention projections (`fp8_143`, `--precision fp8`).
     pub fp8: bool,
     /// FP8 K / V caches, Q blocks, and attention weights `P` (`fp8_143`, `--kv-cache fp8`).
@@ -357,6 +367,8 @@ impl IkDims {
             extent: ik.rel_extent,
             window: ik.window,
             rank: ik.gate_rank,
+            rank_w: ik.gate_rank,
+            sink_off: None,
             vocab_in: spec.vocab,
             vocab_out: ik.unpadded_vocab,
             vocab_pad: align_up(ik.unpadded_vocab, 128),
@@ -383,6 +395,8 @@ impl IkDims {
             fg_f32: true,
             routed: spec.moe_routed,
             layer_fmt: vec![packer::IkExpertFmt::W8; spec.n_layers as usize],
+            pieced: false,
+            fp8_banks: false,
             fp8: false,
             kv_fp8: false,
             kv_q_mul_s: 1.0,
@@ -414,6 +428,44 @@ impl IkDims {
             }
         }
         tag
+    }
+
+    /// The expert pass of the Direct backend at these dimensions, if it has one.
+    pub(crate) fn pieces(&self) -> Result<super::direct_experts::pieces::Experts, String> {
+        use super::direct_experts::pieces::{Experts, ROUTES};
+        let of = |v: u64| u32::try_from(v).map_err(|e| e.to_string());
+        let experts = Experts::new(of(self.hid)?, of(self.ef)?, of(self.ne)?).filter(|_| self.ek == u64::from(ROUTES));
+        experts.map(|e| e.coded(self.fp8_banks)).ok_or_else(|| {
+            format!("{} experts of {} x {} with {} routes a row have no Direct pass", self.ne, self.hid, self.ef, self.ek)
+        })
+    }
+
+    /// As the Direct backend runs the model: [`IkDims::pieced`].
+    pub(crate) fn with_pieces(mut self) -> Self {
+        self.pieced = true;
+        // Its softmax masks the ends of a head's bias window by distance, so a window is its
+        // extent alone and four heads' windows are one product of the matrix engine's fast walk.
+        (self.bw, self.boff) = (self.extent, self.extent - 1);
+        // The gates' bottleneck takes whole blocks of 128 channels (the rest stay zero), and the
+        // sinks go behind the projections of the queries: neither is a product of its own shape.
+        self.rank_w = self.rank.next_multiple_of(128);
+        self.sink_off = Some(self.qw);
+        self.qw += self.nh.next_multiple_of(128);
+        self
+    }
+
+    pub(crate) fn with_fp8_banks(mut self, fp8: bool) -> Self {
+        self.fp8_banks = fp8;
+        self
+    }
+
+    /// Channels of one block of a gate's f32 rows `[f | g]`, and the blocks: the widest the matrix
+    /// engine's fast walk takes on the Direct backend, all in one elsewhere.
+    // TODO(rusty-bends-overhaul): cols * blocks == 2 * hid and cols is a multiple of 128.
+    pub(crate) fn gate_blocks(&self) -> (u64, u64) {
+        let n = 2 * self.hid;
+        let cols = (1..=8).rev().map(|c| 512 * c).find(|&c| self.pieced && n % c == 0).unwrap_or(n);
+        (cols, n / cols)
     }
 
     pub fn with_routed(mut self, routed: bool, layer_fmt: Vec<packer::IkExpertFmt>) -> Self {
@@ -768,35 +820,20 @@ fn append_ik_gate(
         &[gin],
         &u32_params(&[jh, jm, f32_bits(d.eps)]),
     );
-    let gd = ik_linear(
-        gb,
-        gin,
-        &format!("{l}W_gd_{which}"),
-        2 * hid,
-        d.rank,
-        t,
-        &format!("{a}gd_{which}"),
-    );
-    let fg = if d.fg_f32 {
-        ik_linear_f32(
-            gb,
-            gd,
-            &format!("{l}W_gf_{which}"),
-            d.rank,
-            2 * hid,
-            t,
-            &format!("{a}fg_{which}"),
-        )
+    let gd = ik_linear(gb, gin, &format!("{l}W_gd_{which}"), 2 * hid, d.rank_w, t, &format!("{a}gd_{which}"));
+    let (w_gf, fg) = (format!("{l}W_gf_{which}"), format!("{a}fg_{which}"));
+    let fg = if d.pieced {
+        // one product per block of channels
+        let (cols, blocks) = d.gate_blocks();
+        let x3 = ik_view(gb, gd, &format!("{fg}_x3"), SynDataType::Bf16, &[d.rank_w, t, 1]);
+        let w = gb.get_or_add_persistent_tensor(w_gf, SynDataType::Bf16, &[d.rank_w, cols, blocks]);
+        let y = gb.add_persistent_tensor(fg.clone(), SynDataType::Float, &[cols, t, blocks]);
+        gb.op_batch_gemm(format!("{fg}_gemm"), x3, w, y, false, true);
+        y
+    } else if d.fg_f32 {
+        ik_linear_f32(gb, gd, &w_gf, d.rank_w, 2 * hid, t, &fg)
     } else {
-        ik_linear(
-            gb,
-            gd,
-            &format!("{l}W_gf_{which}"),
-            d.rank,
-            2 * hid,
-            t,
-            &format!("{a}fg_{which}"),
-        )
+        ik_linear(gb, gd, &w_gf, d.rank_w, 2 * hid, t, &fg)
     };
     let out = gb.add_persistent_tensor(format!("{a}go_{which}"), SynDataType::Float, &[hid, t, 1]);
     gb.add_node(
@@ -896,7 +933,10 @@ fn append_ik_app(
     // projections
     let kxw = d.kxw(sliding);
     let qx = ik_attn_linear(gb, xin[0], &format!("{l}W_qx"), hid, d.qw, t, &format!("{a}qx"));
-    let sink = ik_linear(gb, xin[0], &format!("{l}W_sink"), hid, d.nh, t, &format!("{a}sink"));
+    let sink = match d.sink_off {
+        Some(_) => qx,
+        None => ik_linear(gb, xin[0], &format!("{l}W_sink"), hid, d.nh, t, &format!("{a}sink")),
+    };
     let kx = ik_attn_linear(gb, xin[1], &format!("{l}W_kx"), hid, kxw, t, &format!("{a}kx"));
     let vx = ik_attn_linear(gb, xin[2], &format!("{l}W_vx"), hid, kxw, t, &format!("{a}vx"));
 
@@ -915,7 +955,8 @@ fn append_ik_app(
     let ng = d.nh / 8;
     let qsc = gb.get_or_add_persistent_tensor(format!("{l}qsc"), f32t, &[128, d.nh]);
     let rsc = gb.get_or_add_persistent_tensor(format!("{l}rsc"), f32t, &[128, ng]);
-    let qb = gb.add_persistent_tensor(format!("{a}qb"), kv_dt, &[128, r, b]);
+    // (a Direct product takes the same queries for every chunk of keys)
+    let qb = gb.add_persistent_tensor(format!("{a}qb"), kv_dt, &[128, r, if d.pieced { d.nkv } else { b }]);
     let rs = gb.add_persistent_tensor(format!("{a}rs"), bf, &[128, ng * t]);
     let mut qprep_params = vec![
         0,
@@ -973,10 +1014,18 @@ fn append_ik_app(
 
     // relative-position bias of every head against the backward distance (reversed, padded)
     let rs3 = ik_view(gb, rs, &format!("{a}rs3"), bf, &[128, ng * t, 1]);
-    let proj = gb.get_or_add_persistent_tensor(format!("{l}PROJ"), bf, &[128, 8 * d.bw, 1]);
-    let bias3 = gb.add_persistent_tensor(format!("{a}bias3"), f32t, &[8 * d.bw, ng * t, 1]);
-    gb.op_batch_gemm(format!("{a}bias_gemm"), rs3, proj, bias3, false, true);
-    let bias = ik_view(gb, bias3, &format!("{a}bias"), f32t, &[8 * d.bw, ng * t]);
+    let bias = if d.pieced {
+        // one product per four heads
+        let proj = gb.get_or_add_persistent_tensor(format!("{l}PROJ"), bf, &[128, 4 * d.bw, 2]);
+        let bias = gb.add_persistent_tensor(format!("{a}bias3"), f32t, &[4 * d.bw, ng * t, 2]);
+        gb.op_batch_gemm(format!("{a}bias_gemm"), rs3, proj, bias, false, true);
+        bias
+    } else {
+        let proj = gb.get_or_add_persistent_tensor(format!("{l}PROJ"), bf, &[128, 8 * d.bw, 1]);
+        let bias3 = gb.add_persistent_tensor(format!("{a}bias3"), f32t, &[8 * d.bw, ng * t, 1]);
+        gb.op_batch_gemm(format!("{a}bias_gemm"), rs3, proj, bias3, false, true);
+        ik_view(gb, bias3, &format!("{a}bias"), f32t, &[8 * d.bw, ng * t])
+    };
 
     // scores, softmax numerator, values
     let scores = gb.add_persistent_tensor(format!("{a}scores"), f32t, &[c, r, b]);
@@ -1013,6 +1062,7 @@ fn append_ik_app(
     gb.op_batch_gemm(format!("{a}pv"), pm, vc, ao_part, false, false);
     let core = gb.add_persistent_tensor(format!("{a}core"), bf, &[ik_heads_width(d.nh), t]);
     let mut comb_params = vec![nchx as u32, ik_gate_off(d.nh) as u32];
+    comb_params.extend(d.sink_off.map(|o| o as u32));
     if d.kv_fp8 {
         comb_params.push(f32_bits(1.0 / (d.kv_p_mul * d.kv_v_mul)));
     }
@@ -1075,7 +1125,9 @@ fn append_ik_app(
     // router and experts: routed W4/W8 kernels when active, dense-masked BF16 fallback otherwise
     let rl = ik_linear(gb, h2, &format!("{l}W_router"), hid, d.ne, t, &format!("{a}rl"));
     let rb = gb.get_or_add_persistent_tensor(format!("{l}rb"), f32t, &[d.ne]);
-    let mo = if let (Some(fmt), true) = (kind.expert_fmt, io.dense_experts) {
+    let mo = if d.pieced {
+        append_ik_pieced_experts(gb, d, io, h2, rl, rb, t)?
+    } else if let (Some(fmt), true) = (kind.expert_fmt, io.dense_experts) {
         append_ik_dense_experts(gb, d, io, fmt, h2, rl, rb, t)?
     } else if let Some(fmt) = kind.expert_fmt {
         let i32t = SynDataType::Int32;
@@ -1228,6 +1280,59 @@ fn append_ik_app(
     );
     Ok(out)
 }
+
+/// The experts as one node: the pass of `direct_experts::pieces` over the layer's expanded banks.
+/// A step and a prompt tile of any width build the same one, so they compute the same bits.
+fn append_ik_pieced_experts(
+    gb: &mut GraphBuilder,
+    d: &IkDims,
+    io: &IkIo<'_>,
+    h2: TensorId,
+    rl: TensorId,
+    rb: TensorId,
+    t: u64,
+) -> Result<TensorId, String> {
+    use super::direct_experts::pieces::PIECES;
+    let (l, a) = (io.lpfx, io.apfx);
+    let (bf, f32t, i32t) = (SynDataType::Bf16, SynDataType::Float, SynDataType::Int32);
+    let scratch = d.pieces()?.pass(t).map_err(|e| e.to_string())?.scratch();
+    let rids = gb.add_persistent_tensor(format!("{a}rids"), i32t, &[d.ek, t]);
+    let rw = gb.add_persistent_tensor(format!("{a}rw"), f32t, &[d.ek, t]);
+    gb.add_node(
+        "gaudium_ik_route_r",
+        format!("{a}route"),
+        &[rl, rb],
+        &[rids, rw],
+        &u32_params(&[d.ek as u32, f32_bits(d.route_scale)]),
+    );
+    let p = u64::from(PIECES);
+    let kind = if d.fp8_banks { SynDataType::Fp8_143 } else { bf };
+    let w12 = gb.get_or_add_persistent_tensor(format!("{l}{IK_BANK_GU}"), kind, &[2 * d.ef / p, d.hid, d.ne, p]);
+    let w3 = gb.get_or_add_persistent_tensor(format!("{l}{IK_BANK_DN}"), kind, &[d.hid / p, d.ef, d.ne, p]);
+    let mut inputs = vec![h2, rids, rw, w12, w3];
+    if d.fp8_banks {
+        for (bank, columns) in [(IK_BANK_GU, 2 * d.ef), (IK_BANK_DN, d.hid)] {
+            inputs.push(gb.get_or_add_persistent_tensor(format!("{l}{bank}{IK_BANK_SCALE}"), bf, &[columns / p, d.ne, p]));
+        }
+    }
+    let mo = gb.add_persistent_tensor(format!("{a}mo"), bf, &[d.hid, t]);
+    let own = gb.add_persistent_tensor(format!("{a}exs"), SynDataType::Int8, &[scratch]);
+    gb.add_node(
+        IK_EXPERTS,
+        format!("{a}experts"),
+        &inputs,
+        &[mo, own],
+        &u32_params(&[f32_bits(d.gate_cap), f32_bits(d.up_cap)]),
+    );
+    Ok(mo)
+}
+
+/// The routed pass's node and the banks it reads: every expert's gate-up and down matrix, BF16 or
+/// FP8 codes with their column scales (the bank's name and [`IK_BANK_SCALE`]).
+const IK_EXPERTS: &str = "gaudium_ik_experts";
+const IK_BANK_GU: &str = "EW12";
+const IK_BANK_DN: &str = "EW3";
+const IK_BANK_SCALE: &str = "s";
 
 /// The routed experts of a prefill tile in their dense form: the layer's packed code and scale pools
 /// expand to BF16 gate, up and down matrices of every expert (`gaudium_ik_deq_*`, in the channel

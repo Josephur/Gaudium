@@ -22,7 +22,7 @@ use crate::fp8::ActScale;
 use crate::model_spec::ModelSpec;
 use crate::safetensors::MappedShard;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// What an FP8 weight upload needs beyond the checkpoint.
@@ -37,11 +37,23 @@ impl Fp8Files {
     /// The files of a load of `spec`, none when it runs BF16 weights. `calibrate` is the command
     /// that writes a missing table.
     pub(crate) fn of(cfg: &EngineConfig, spec: &ModelSpec, calibrate: &str) -> Result<Option<Self>, String> {
+        match Self::of_kept(cfg, spec, calibrate)? {
+            Some((_, kept)) if !kept.is_empty() => Err(format!(
+                "{} keeps the matrices of {kept:?} in BF16, which this engine cannot do",
+                fp8_pack::act_path_of(cfg).display()
+            )),
+            files => Ok(files.map(|f| f.0)),
+        }
+    }
+
+    /// [`Self::of`] for an engine that can keep matrices in BF16: with the sites the table keeps
+    /// (`ModelSpec::bf16_sites`).
+    pub(crate) fn of_kept(cfg: &EngineConfig, spec: &ModelSpec, calibrate: &str) -> Result<Option<(Self, BTreeSet<String>)>, String> {
         if !spec.fp8_weights {
             return Ok(None);
         }
         let path = fp8_pack::act_path_of(cfg);
-        let act = fp8_pack::load_act_table(&path, spec).map_err(|e| format!("{e} ({calibrate})"))?;
+        let (act, kept) = fp8_pack::load_act_table_kept(&path, spec).map_err(|e| format!("{e} ({calibrate})"))?;
         if cfg.verbose {
             eprintln!(
                 "[gaudium] precision: FP8 dense projections (one power-of-two scale per matrix), {} activation sites from {}",
@@ -49,7 +61,7 @@ impl Fp8Files {
                 path.display()
             );
         }
-        Ok(Some(Self { act, cache: fp8_pack::cache_dir_of(cfg) }))
+        Ok(Some((Self { act, cache: fp8_pack::cache_dir_of(cfg) }, kept)))
     }
 }
 

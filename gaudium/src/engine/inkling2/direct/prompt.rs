@@ -142,7 +142,7 @@ mod tests {
     #[test]
     fn every_prompt_tensor_binds_to_the_plan_or_a_row() {
         let fmts = (0..24).map(|l| if l % 6 == 5 { IkExpertFmt::W8 } else { IkExpertFmt::W4 }).collect();
-        let d = IkDims::from_spec(&mini(), plan::MAX_TILE).unwrap().with_routed(true, fmts);
+        let d = IkDims::from_spec(&mini(), plan::MAX_TILE).unwrap().with_routed(true, fmts).with_pieces();
         let max_ctx = 4 * IK_CHUNK;
         let p = plan::build(&d, max_ctx, plan::MAX_TILE).unwrap();
         let step = plan::step_lower(&crate::engine::inkling2::try_build_step_graph(&d, max_ctx, 4, 1, &[]).unwrap()).unwrap();

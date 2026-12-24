@@ -559,6 +559,20 @@ pub struct VisionReport {
     pub rope_delta: i64,
 }
 
+impl VisionReport {
+    /// What an encoder did in `encode_ms` for a request's `images`, `reused_images` of which had
+    /// their rows already.
+    pub fn of<'a>(images: impl IntoIterator<Item = &'a PreparedImage>, reused_images: usize, encode_ms: f64) -> Self {
+        let mut r = Self { reused_images, encode_ms, ..Self::default() };
+        for im in images {
+            r.images += 1;
+            r.patches += im.n_patches() as u64;
+            r.image_tokens += im.n_tokens() as u64;
+        }
+        r
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod test_util {
     /// `config.json` of the Qwen3.8-27B checkpoint reduced to the fields the vision code reads.

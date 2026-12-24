@@ -18,7 +18,7 @@
 //! the norms' weights. Values are rounded where the reference rounds them.
 use crate::engine::direct_abi::{pin, TableKernel, TableTexts};
 use crate::engine::direct_dense;
-use crate::engine::direct_graph::{copies, exact, prepare, rows_of, rows_space, space, Bind, Graph, Mode, Result, Take, CORES};
+use crate::engine::direct_graph::{copies, exact, prepare, rows_of, rows_space, space, Bind, Graph, Result, Take, CORES};
 use crate::engine::direct_load::{self, check_stop};
 use crate::engine::direct_trace::run_marked;
 use crate::engine::gemma4::audio::graphs::{key_scale, LAYER_WEIGHTS};
@@ -586,7 +586,7 @@ fn bounds_table(range: impl Fn(&str, bool) -> std::result::Result<[f32; 2], Stri
 struct Size {
     layout: Layout,
     /// The programs in front of the layers, of a layer and behind them.
-    programs: [Vec<PreparedDag>; 3],
+    programs: [PreparedDag; 3],
 }
 
 /// An encoder resident on the card.
@@ -614,9 +614,9 @@ impl DirectAudio {
         for l in layouts {
             check_stop()?;
             let programs = [
-                prepare(session, &kernels, Mode::Windows, &[], |b, g| enter(b, g, &tower, &l))?,
-                prepare(session, &kernels, Mode::Windows, &[l.x], |b, g| layer(b, g, &tower, &l))?,
-                prepare(session, &kernels, Mode::Windows, &[], |b, g| leave(b, g, &tower, &l))?,
+                prepare(session, &kernels, &[], |b, g| enter(b, g, &tower, &l))?,
+                prepare(session, &kernels, &[l.x], |b, g| layer(b, g, &tower, &l))?,
+                prepare(session, &kernels, &[], |b, g| leave(b, g, &tower, &l))?,
             ];
             sizes.push(Size { layout: l, programs });
         }
@@ -681,8 +681,8 @@ impl DirectAudio {
         let mut bytes: Vec<u8> = frames.iter().flat_map(|v| v.to_le_bytes()).collect();
         bytes.resize(l.mel.bytes() as usize, 0);
         self.put(session, l.mel, &bytes)?;
-        let layers = self.fetch.iter().flat_map(|fetch| std::iter::once(fetch).chain(layer));
-        let programs: Vec<&PreparedDag> = enter.iter().chain(layers).chain(leave).collect();
+        let layers = self.fetch.iter().flat_map(|fetch| [fetch, layer]);
+        let programs: Vec<&PreparedDag> = std::iter::once(enter).chain(layers).chain([leave]).collect();
         run_marked(session, &programs, true, "audio layers")?;
         let soft = rows_of(l.soft, self.tower.out, 2, 0, rows as u32)?;
         let raw = session.download_range(self.buffer, soft.address() - self.buffer.address(), soft.bytes())?;
@@ -691,7 +691,7 @@ impl DirectAudio {
 
     /// Releases the programs, before the session closes.
     pub(super) fn release(self, session: &mut DagSession) {
-        for program in self.sizes.into_iter().flat_map(|s| s.programs).flatten().chain(self.fetch) {
+        for program in self.sizes.into_iter().flat_map(|s| s.programs).chain(self.fetch) {
             let _ = session.release(program);
         }
     }
@@ -759,7 +759,7 @@ mod tests {
     fn the_qualified_encoder_keeps_its_programs() {
         let t = tower(750);
         let of = |l: &Layout| {
-            let one = |what: &str, build: &dyn Fn(&Bind<'_, '_>, &mut Graph) -> Result<()>| told(&KERNELS, Mode::Windows, what, build);
+            let one = |what: &str, build: &dyn Fn(&Bind<'_, '_>, &mut Graph) -> Result<()>| told(&KERNELS, what, build);
             one("enter", &|b, g| enter(b, g, &t, l)) + &one("layer", &|b, g| layer(b, g, &t, l)) + &one("leave", &|b, g| leave(b, g, &t, l))
         };
         let all: String = layouts(&t).iter().map(of).collect();
@@ -928,9 +928,9 @@ mod tests {
                 let raw = session.download_range(self.buffer, x.address() - self.buffer.address(), x.bytes()).unwrap();
                 out.extend(raw.as_chunks::<2>().0.iter().map(|&b| u16::from_le_bytes(b)));
             };
-            read(session, &s.programs[0].iter().collect::<Vec<_>>());
+            read(session, &[&s.programs[0]]);
             for fetch in &self.fetch {
-                read(session, &std::iter::once(fetch).chain(&s.programs[1]).collect::<Vec<_>>());
+                read(session, &[fetch, &s.programs[1]]);
             }
             out
         }

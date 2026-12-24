@@ -1,22 +1,19 @@
 //! Geometry and HBM layout of an on-card vision encoder.
-use super::kernels::{BOUNDS, LANES, MAX_WIDTH};
-use super::{Error, Result, PANEL_INPUTS, PANEL_ROWS};
+use super::kernels::{BOUNDS, LANES, MAX_WIDTH, PAIR_LANES};
+use super::{Error, Result};
 use crate::engine::direct_graph::Take;
 use g2cf_exec::arena::{Arena, Span};
 
-/// Query rows of one score block, and the blocks in flight (matrix and vector engines work on
-/// different ones).
-const SCORE_ROWS: u32 = 2048;
+/// Query rows of one score block (one panel: a buffer that is written again is written whole), and the
+/// blocks in flight (matrix and vector engines work on different ones).
+const SCORE_ROWS: u32 = super::PANEL_ROWS;
 pub(super) const SCORE_SLOTS: usize = 3;
-/// Rows one program works on when a layer runs in blocks of rows ([`Tower::routed`]).
-pub(super) const BLOCK_ROWS: u32 = 1024;
-/// Slots of one run come in steps of this many; the attention product takes at most 8,192 keys.
-const SLOT_STEP: u32 = 4096;
+/// The attention product takes at most this many keys.
 const MAX_SLOTS: u32 = 8192;
-/// The same of an encoder on row loops: one takes 512 rows a step and at least two of them, and
-/// covers a product of up to 4,096 keys whole.
+/// Slots of one run come in steps of a row loop, which takes at least two of them and covers a
+/// product of up to 4,096 keys whole. Past that they come in steps of a score block.
 const LOOP_STEP: u32 = 512;
-const LOOP_KEYS: u32 = 4096;
+pub(super) const LOOP_KEYS: u32 = 4096;
 /// Outputs of a dense product step.
 const OUTPUT_STEP: u32 = super::PANEL_OUTPUTS;
 /// Rows of a panel come in steps of this many.
@@ -72,36 +69,26 @@ pub(crate) struct Tower {
     /// Layers whose rows leave the encoder too, as the residual stream behind them, each through
     /// dense steps with weights of their own.
     pub(crate) taps: Vec<usize>,
-    /// For a session with routed matrix-engine firmware. It takes no hardware loops over rows and
-    /// holds fewer commands: there every 64 rows and 128 outputs are a command, and programs over one
-    /// block of rows and one head serve the whole layer. Any other session runs the products as loops
-    /// over whole panels of rows, their weights stored `[outputs, inputs]`.
-    pub(crate) routed: bool,
 }
 
 impl Tower {
     /// The slots a run needs for images of up to `patches`. `merge` is the patches of a row of the
     /// adapter, 1 without one.
     // TODO(rusty-bends-overhaul): for patches <= MAX_SLOTS the result holds them and is a multiple of
-    // the encoder's step; loops have at least two steps, and their merged rows fill panels.
-    pub(crate) fn slots_for(patches: u64, merge: u32, routed: bool) -> u32 {
-        let (step, least) = if routed { (SLOT_STEP, SLOT_STEP) } else { (LOOP_STEP.max(PANEL_STEP * merge), 2 * LOOP_STEP) };
-        patches.next_multiple_of(u64::from(step)).clamp(u64::from(least), u64::from(MAX_SLOTS)) as u32
+    // the encoder's step; loops have at least two steps, their merged rows fill panels, and more keys
+    // than a loop takes come in whole score blocks.
+    pub(crate) fn slots_for(patches: u64, merge: u32) -> u32 {
+        let step = LOOP_STEP.max(PANEL_STEP * merge);
+        let step = if patches > u64::from(LOOP_KEYS) { step.next_multiple_of(SCORE_ROWS) } else { step };
+        patches.next_multiple_of(u64::from(step)).clamp(u64::from(2 * LOOP_STEP), u64::from(MAX_SLOTS)) as u32
     }
 
     /// The encoder for every number of slots it has programs for, the smallest first and itself
     /// last. A run takes the first that holds its patches.
     // TODO(rusty-bends-overhaul): the slots grow, end with the tower's own, and each passes `check`.
     pub(super) fn sizes(&self) -> Vec<Self> {
-        let small = if self.routed { self.slots } else { 2 * LOOP_STEP };
-        let steps = std::iter::successors(Some(small), |&n| Some(2 * n)).take_while(|&n| n < self.slots);
+        let steps = std::iter::successors(Some(2 * LOOP_STEP), |&n| Some(2 * n)).take_while(|&n| n < self.slots);
         steps.chain([self.slots]).map(|slots| Self { slots, ..self.clone() }).collect()
-    }
-
-    /// Whether a product of `k` inputs and `n` outputs runs as a panel, over a weight stored
-    /// `[n, k]`. Otherwise the weight is stored `[k, n]`.
-    pub(super) fn is_panel(&self, k: u32, n: u32) -> bool {
-        !self.routed || k >= PANEL_INPUTS && n.is_multiple_of(OUTPUT_STEP)
     }
 
     /// Whether one run holds an image of `patches`.
@@ -114,31 +101,19 @@ impl Tower {
         ))
     }
 
-    /// Its layers, its patch slots and whether it is [`Self::routed`]: what the command budget of a
-    /// load depends on.
-    pub(crate) fn extent(&self) -> (usize, usize, bool) {
-        (self.layers() + self.adapter_sets(), self.slots as usize, self.routed)
+    /// Its layers and its patch slots: what the command budget of a load depends on.
+    pub(crate) fn extent(&self) -> (usize, usize) {
+        (self.layers() + self.adapter_sets(), self.slots as usize)
     }
 
-    /// Query rows of one score block. Without tiled windows a program holds three smaller blocks, so
-    /// the matrix and vector engines still work on different ones.
+    /// Query rows of one score block.
     pub(super) fn score_rows(&self) -> u32 {
-        match self.routed {
-            true => SCORE_ROWS / 2,
-            _ if self.whole_heads() => self.slots,
-            _ => SCORE_ROWS,
-        }
+        if self.whole_heads() { self.slots } else { SCORE_ROWS }
     }
 
-    /// Whether one product takes a head's scores, and one its result: a loop over every slot, whose
-    /// sums stay in f32 until the heads are joined.
+    /// Whether one product takes a head's scores, and one its result: a loop over every slot.
     pub(super) fn whole_heads(&self) -> bool {
-        !self.routed && self.slots <= LOOP_KEYS
-    }
-
-    /// Bytes of one value of the attention's result ([`Layout::mixed`]).
-    pub(super) fn mixed_bytes(&self) -> u64 {
-        if self.whole_heads() { 4 } else { 2 }
+        self.slots <= LOOP_KEYS
     }
 
     pub(super) fn layers(&self) -> usize {
@@ -147,7 +122,7 @@ impl Tower {
 
     /// The MLP's inner width as stored: padded with zero channels to a product step.
     pub(super) fn inner(&self) -> u32 {
-        self.mlp.next_multiple_of(if self.routed { OUTPUT_STEP } else { GATED_STEP })
+        self.mlp.next_multiple_of(GATED_STEP)
     }
 
     pub(crate) fn tokens(&self) -> u32 {
@@ -179,19 +154,17 @@ impl Tower {
             && self.eps > 0.0
             && self.taps.is_sorted_by(|a, b| a < b)
             && self.taps.last().is_none_or(|&l| l + 1 < self.layers() && steps > 0 && self.form == Form::PreNorm)
-            && match self.routed {
-                false => self.slots.is_multiple_of(LOOP_STEP) && (2 * LOOP_STEP..=MAX_SLOTS).contains(&self.slots),
-                true => self.slots.is_multiple_of(SLOT_STEP) && (SLOT_STEP..=MAX_SLOTS).contains(&self.slots) && self.slots.is_multiple_of(BLOCK_ROWS),
-            }
+            && self.slots.is_multiple_of(if self.whole_heads() { LOOP_STEP } else { SCORE_ROWS })
+            && (2 * LOOP_STEP..=MAX_SLOTS).contains(&self.slots)
             && self.merge > 0
             // the gated activation has the tanh form alone
             && (self.form == Form::PreNorm || self.gelu_tanh)
             && (self.form == Form::Sandwich || !self.clips)
             && (steps == 0
                 || steps >= 2
-                    && self.slots.is_multiple_of(self.merge * if self.routed { PANEL_ROWS } else { PANEL_STEP })
+                    && self.slots.is_multiple_of(self.merge * PANEL_STEP)
                     && self.activations < steps
-                    && self.adapter[..steps - 1].iter().all(|&k| (!self.routed || k >= PANEL_INPUTS) && k.is_multiple_of(LANES))
+                    && self.adapter[..steps - 1].iter().all(|&k| k.is_multiple_of(LANES))
                     && self.adapter[1..].iter().all(|&n| n.is_multiple_of(OUTPUT_STEP)));
         if ok { Ok(()) } else { Err(Error::from("this vision tower has no on-card layout")) }
     }
@@ -257,11 +230,13 @@ pub(super) struct AdapterStep {
 /// everything behind it.
 pub(super) struct Rows {
     pub(super) n: u32,
-    /// Normed rows of the attention and the MLP, BF16.
+    /// Normed rows of the attention and the MLP: `n` rows of what BF16 holds of each value, then `n`
+    /// of what it leaves. The inputs `joined` and `active` of the other products have the same form.
     pub(super) h: Span,
     pub(super) h2: Span,
     pub(super) turn: Span,
     pub(super) no_turn: Span,
+    /// The products of those rows, f32 like `attended`, `up`, `gate` and `down`: one for each half.
     pub(super) flat: [Span; 3],
     pub(super) heads: [Span; 3],
     pub(super) mixed: Span,
@@ -295,23 +270,19 @@ pub(super) struct Layout {
     /// Rows as uploaded and the residual stream, f32.
     pub(super) input: Span,
     pub(super) stream: Span,
-    pub(super) zero_rows: Span,
     pub(super) turn: Span,
     /// The weights and key ranges the layer program reads, copied in before each layer.
     pub(super) live: LayerSpans,
     pub(super) ranges: Span,
     pub(super) whole: Span,
     pub(super) windows: Span,
-    /// Normed rows, queries, keys, values and attention results of every slot, BF16; the results
-    /// of [`Tower::whole_heads`] in f32.
+    /// Normed rows as [`Rows::h`], queries and keys of [`PAIR_LANES`] and values of [`LANES`] a head in
+    /// BF16, and attention results in f32.
     pub(super) h: Span,
     pub(super) heads: [Span; 3],
     pub(super) mixed: Span,
-    /// What the row-wise programs work on: one block of rows of a [`Tower::routed`] encoder, or
-    /// every slot, over the spans above.
+    /// What the row-wise parts work on.
     pub(super) rows: Rows,
-    /// Queries, keys, values and result of the head at work, of a [`Tower::routed`] encoder.
-    pub(super) head: Option<[Span; 4]>,
     pub(super) scores: [Span; SCORE_SLOTS],
     pub(super) weights: [Span; SCORE_SLOTS],
     /// The adapter's input.
@@ -379,8 +350,8 @@ impl Held {
 /// every size.
 struct Shared {
     slots: u32,
-    /// `input`, `turn`, `no_turn`, `zero_rows`, `ranges`, `whole` and `windows` of [`Layout`].
-    rows: [Span; 7],
+    /// `input`, `turn`, `no_turn`, `ranges`, `whole` and `windows` of [`Layout`].
+    rows: [Span; 6],
     merged: Option<Span>,
     live: LayerSpans,
 }
@@ -390,7 +361,7 @@ impl Shared {
         let (c, n) = (t.width, t.slots);
         Ok(Self {
             slots: n,
-            rows: [p.take(c, n, 4)?, p.take(LANES, n, 4)?, p.take(LANES, n, 4)?, p.take(c, n, 2)?, p.take(2, n, 4)?, p.take(2, n, 4)?, p.take(2, n, 4)?],
+            rows: [p.take(c, n, 4)?, p.take(LANES, n, 4)?, p.take(LANES, n, 4)?, p.take(2, n, 4)?, p.take(2, n, 4)?, p.take(2, n, 4)?],
             merged: t.adapter.first().map(|&k| p.take(k, t.tokens(), 2)).transpose()?,
             live: LayerSpans::take(p, t)?,
         })
@@ -401,78 +372,96 @@ impl Layout {
     /// The bytes of the weights, and of everything.
     pub(super) fn bytes(t: &Tower) -> Result<(u64, u64)> {
         let arena = Arena::hbm(PLAN_BASE, 64 << 30)?;
-        let (_, weights, total) = Self::place(arena.backing(), t)?;
-        Ok((weights, total.next_multiple_of(4096)))
+        let (_, [weights, inputs, work]) = Self::place(arena.backing(), None, t)?;
+        Ok((weights, (weights + inputs + work).next_multiple_of(4096)))
+    }
+
+    /// The bytes of the weights, of what the sizes share, and of the largest scratch.
+    pub(super) fn parts(t: &Tower) -> Result<[u64; 3]> {
+        Ok(Self::place(Arena::hbm(PLAN_BASE, 64 << 30)?.backing(), None, t)?.1)
     }
 
     /// The buffers of every one of [`Tower::sizes`]. They share the weights and all the host
-    /// writes to, and take their scratch from the same bytes: one of them runs at a time.
-    pub(super) fn build(from: Span, t: &Tower) -> Result<Vec<Self>> {
-        Ok(Self::place(from, t)?.0)
+    /// writes to, and take their scratch from the same bytes: one of them runs at a time. The scratch lies
+    /// in `work`, or behind the rest.
+    pub(super) fn build(from: Span, work: Option<Span>, t: &Tower) -> Result<Vec<Self>> {
+        if work.is_some_and(|w| w.overlaps(from)) {
+            return Err("a vision encoder that works on its own weights".into());
+        }
+        Ok(Self::place(from, work, t)?.0)
     }
 
-    /// The buffers a layer program writes more than once.
+    /// The buffers the attention's program writes more than once.
     pub(super) fn slots(&self) -> Vec<Span> {
-        self.scores.iter().chain(&self.weights).chain([&self.h, &self.stream]).copied().collect()
+        self.scores.iter().chain(&self.weights).copied().collect()
     }
 
-    fn place(from: Span, t: &Tower) -> Result<(Vec<Self>, u64, u64)> {
+    fn place(from: Span, work: Option<Span>, t: &Tower) -> Result<(Vec<Self>, [u64; 3])> {
         t.check()?;
         let mut p = Take { from, used: 0 };
         let held = Held::take(&mut p, t)?;
         let weights = p.used;
-        if t.routed {
-            let layout = Self::tiles(&mut p, t, held)?;
-            return Ok((vec![layout], weights, p.used));
-        }
         let shared = Shared::take(&mut p, t)?;
+        let inputs = p.used - weights;
+        let mut p = work.map_or(p, |from| Take { from, used: 0 });
         let (from, mut used) = (p.used, 0);
         let mut sizes = Vec::new();
         for t in &t.sizes() {
             p.used = from;
             sizes.push(Self::loops(&mut p, t, &held, &shared)?);
-            used = used.max(p.used);
+            used = used.max(p.used - from);
         }
-        Ok((sizes, weights, used))
+        Ok((sizes, [weights, inputs, used]))
     }
 
-    /// The scratch of one of [`Tower::sizes`], beside what they share.
-    // TODO(rusty-bends-overhaul): the scratch lies behind every shared byte, and the first `slots`
-    // rows of a shared buffer are the size's own rows.
+    /// The scratch of one of [`Tower::sizes`], beside what they share. The three programs of a layer
+    /// run one after another, so what only one of them needs lies on what only another does.
+    // TODO(rusty-bends-overhaul): the scratch lies behind every shared byte, the first `slots` rows of
+    // a shared buffer are the size's own rows, and no two buffers one program touches overlap.
     fn loops(p: &mut Take, t: &Tower, held: &Held, shared: &Shared) -> Result<Self> {
         let (c, n, wide, inner) = (t.width, t.slots, t.heads * LANES, t.inner());
         let first = |s: Span| -> Result<Span> { Ok(s.subspan(0, s.bytes() / u64::from(shared.slots) * u64::from(n))?) };
-        let steps = held.adapter.steps.iter().enumerate().map(|(i, &(weight, bias))| {
-            let [_, outputs] = t.adapter_step(i);
-            Ok(AdapterStep { weight, bias, out: p.take(outputs, t.tokens(), 2)?, active: p.take(outputs, t.tokens(), 2)? })
-        });
-        let adapter = steps.collect::<Result<_>>()?;
-        let three = |p: &mut Take, width: u32, rows: u32| -> Result<[Span; 3]> {
-            Ok([p.take(width, rows, 2)?, p.take(width, rows, 2)?, p.take(width, rows, 2)?])
-        };
-        let score = t.score_rows();
-        let [input, turn, no_turn, zero_rows, ranges, whole, windows] = shared.rows;
+        let [input, turn, no_turn, ranges, whole, windows] = shared.rows;
         let (turn, no_turn) = (first(turn)?, first(no_turn)?);
-        let (stream, h, mixed) = (p.take(c, n, 4)?, p.take(c, n, 2)?, p.take(wide, n, t.mixed_bytes())?);
-        let heads = three(p, wide, n)?;
+        let (stream, h, mixed) = (p.take(c, n, 4)?, p.take(c, 2 * n, 2)?, p.take(wide, n, 4)?);
+        let scratch = p.used;
+        // in front of the attention and in it
+        let pairs = t.heads * PAIR_LANES;
+        let heads = [p.take(pairs, n, 2)?, p.take(pairs, n, 2)?, p.take(wide, n, 2)?];
+        let front = p.used;
+        let flat = [p.take(wide, 2 * n, 4)?, p.take(wide, 2 * n, 4)?, p.take(wide, 2 * n, 4)?];
+        let mut end = std::mem::replace(&mut p.used, front);
+        let score = t.score_rows();
+        let scores = [p.take(n, score, 4)?, p.take(n, score, 4)?, p.take(n, score, 4)?];
+        let weights = [p.take(n, score, 2)?, p.take(n, score, 2)?, p.take(n, score, 2)?];
+        end = end.max(std::mem::replace(&mut p.used, scratch));
+        // behind it
         let rows = Rows {
             n,
             h,
-            h2: p.take(c, n, 2)?,
+            h2: p.take(c, 2 * n, 2)?,
             turn,
             no_turn,
-            flat: three(p, wide, n)?,
+            flat,
             heads,
             mixed,
-            joined: p.take(wide, n, 2)?,
-            attended: p.take(c, n, 2)?,
-            up: p.take(inner, n, 2)?,
-            gate: (t.form == Form::Sandwich).then(|| p.take(inner, n, 2)).transpose()?,
-            active: p.take(inner, n, 2)?,
-            down: p.take(c, n, 2)?,
+            joined: p.take(wide, 2 * n, 2)?,
+            attended: p.take(c, 2 * n, 4)?,
+            up: p.take(inner, 2 * n, 4)?,
+            gate: (t.form == Form::Sandwich).then(|| p.take(inner, 2 * n, 4)).transpose()?,
+            active: p.take(inner, 2 * n, 2)?,
+            down: p.take(c, 2 * n, 4)?,
             stream: [stream, p.take(c, n, 4)?, stream],
             next_h: h,
         };
+        end = end.max(std::mem::replace(&mut p.used, scratch));
+        // behind the last layer
+        let steps = held.adapter.steps.iter().enumerate().map(|(i, &(weight, bias))| {
+            let [_, outputs] = t.adapter_step(i);
+            Ok(AdapterStep { weight, bias, out: p.take(outputs, t.tokens(), 4)?, active: p.take(outputs, t.tokens(), 2)? })
+        });
+        let adapter = steps.collect::<Result<_>>()?;
+        p.used = end.max(p.used);
         Ok(Self {
             layers: held.layers.clone(),
             first_norm: held.first_norm.clone(),
@@ -484,7 +473,6 @@ impl Layout {
             no_turn,
             input: first(input)?,
             stream,
-            zero_rows: first(zero_rows)?,
             turn,
             live: shared.live.clone(),
             ranges: first(ranges)?,
@@ -494,76 +482,9 @@ impl Layout {
             heads,
             mixed,
             rows,
-            head: None,
-            scores: [p.take(n, score, 4)?, p.take(n, score, 4)?, p.take(n, score, 4)?],
-            weights: three(p, n, score)?,
+            scores,
+            weights,
             merged: shared.merged.map(first).transpose()?,
-        })
-    }
-
-    /// The scratch of a [`Tower::routed`] encoder: whole buffers, and one block of rows of each.
-    fn tiles(p: &mut Take, t: &Tower, held: Held) -> Result<Self> {
-        let (c, n, block, wide, inner) = (t.width, t.slots, BLOCK_ROWS, t.heads * LANES, t.inner());
-        let no_turn = p.take(LANES, n, 4)?;
-        let mut adapter = Vec::new();
-        for (i, (weight, bias)) in held.adapter.steps.iter().copied().enumerate() {
-            let [_, n] = t.adapter_step(i);
-            adapter.push(AdapterStep { weight, bias, out: p.take(n, t.tokens(), 2)?, active: p.take(n, t.tokens(), 2)? });
-        }
-        let three = |p: &mut Take, width: u32, rows: u32| -> Result<[Span; 3]> {
-            Ok([p.take(width, rows, 2)?, p.take(width, rows, 2)?, p.take(width, rows, 2)?])
-        };
-        let score = t.score_rows();
-        let input = p.take(c, n, 4)?;
-        let stream = p.take(c, n, 4)?;
-        let turn = p.take(LANES, n, 4)?;
-        let h = p.take(c, n, 2)?;
-        let heads = three(p, wide, n)?;
-        let mixed = p.take(wide, n, 2)?;
-        let rows = Rows {
-            n: block,
-            h: p.take(c, block, 2)?,
-            h2: p.take(c, block, 2)?,
-            turn: p.take(LANES, block, 4)?,
-            no_turn: no_turn.subspan(0, u64::from(LANES * block) * 4)?,
-            flat: three(p, wide, block)?,
-            heads: three(p, wide, block)?,
-            mixed: p.take(wide, block, 2)?,
-            joined: p.take(wide, block, 2)?,
-            attended: p.take(c, block, 2)?,
-            up: p.take(inner, block, 2)?,
-            gate: (t.form == Form::Sandwich).then(|| p.take(inner, block, 2)).transpose()?,
-            active: p.take(inner, block, 2)?,
-            down: p.take(c, block, 2)?,
-            stream: [p.take(c, block, 4)?, p.take(c, block, 4)?, p.take(c, block, 4)?],
-            next_h: p.take(c, block, 2)?,
-        };
-        let head = Some([p.take(LANES, n, 2)?, p.take(LANES, n, 2)?, p.take(LANES, n, 2)?, p.take(LANES, n, 2)?]);
-        Ok(Self {
-            layers: held.layers,
-            first_norm: held.first_norm,
-            first_bounds: held.first_bounds,
-            adapter,
-            adapter_live: held.adapter,
-            adapter_sets: held.sets,
-            zero_bias: held.zero_bias,
-            no_turn,
-            input,
-            stream,
-            zero_rows: p.take(c, n, 2)?,
-            turn,
-            live: LayerSpans::take(p, t)?,
-            ranges: p.take(2, n, 4)?,
-            whole: p.take(2, n, 4)?,
-            windows: p.take(2, n, 4)?,
-            h,
-            heads,
-            mixed,
-            rows,
-            head,
-            scores: [p.take(n, score, 4)?, p.take(n, score, 4)?, p.take(n, score, 4)?],
-            weights: three(p, n, score)?,
-            merged: t.adapter.first().map(|&k| p.take(k, t.tokens(), 2)).transpose()?,
         })
     }
 }

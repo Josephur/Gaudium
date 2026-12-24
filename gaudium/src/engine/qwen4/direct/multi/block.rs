@@ -555,6 +555,7 @@ impl<'p> Plan<'p> {
             w3: bank("EW3")?,
             scales: if fp8 { Some([bank("EW12_scale")?, bank("EW3_scale")?]) } else { None },
             real_rows: None,
+            rows_from: None,
             own: Buffers::cut(self.experts, fp8, own?)?,
             lines: Some(lines?),
         };

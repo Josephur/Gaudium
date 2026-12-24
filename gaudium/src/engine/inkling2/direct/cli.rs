@@ -2,9 +2,11 @@
 //! greedy. The prompt is read in prompt tiles; `--step-prompt` runs it through the decode step one
 //! position at a time instead (a check of the step against a reference).
 
-use super::runtime::{checkpoint, describe, weights, Engine, Options};
+use super::runtime::{checkpoint, describe, experts, weights, Engine, Options};
+use crate::engine::fp8_graph::WeightPrecision;
 use crate::engine::direct_owner::command::{prompt, Replies};
 use crate::engine::{qwen3::samp_rt::dev_params, GenReport};
+use crate::live_profile::{during, Phase};
 use crate::logprobs::row_logprobs_u16;
 use std::io::BufRead;
 use std::path::PathBuf;
@@ -18,6 +20,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let (mut model, mut kernels, mut h6, mut prompts, mut out) = (None, None, None, None, None);
     let (mut max_new, mut max_ctx, mut hbm_gib, mut verbose, mut plan_only) = (64u64, 4096u64, None, false, false);
     let mut step_prompt = false;
+    let mut precision = WeightPrecision::Auto;
     let mut score_last = 0u64;
     let (mut profile, mut profile_at) = (None, None);
     let mut dump = crate::engine::inkling2::dump_dir_from_env();
@@ -35,6 +38,10 @@ fn run(args: &[String]) -> Result<(), String> {
             "--h6" => h6 = Some(PathBuf::from(value()?)),
             "--prompts" => prompts = Some(PathBuf::from(value()?)),
             "--out" => out = Some(PathBuf::from(value()?)),
+            "--precision" => {
+                let v = value()?;
+                precision = WeightPrecision::parse(&v).ok_or_else(|| format!("invalid --precision '{v}' (auto, bf16, hybrid-moe-fp8)"))?;
+            }
             "--max-new" => max_new = number(value()?)?,
             "--max-ctx" => max_ctx = number(value()?)?,
             "--hbm-gib" => hbm_gib = Some(number(value()?)?),
@@ -53,6 +60,7 @@ fn run(args: &[String]) -> Result<(), String> {
         model_dir: model.ok_or("--ik2-direct-batch requires --model <dir>")?,
         kernels_dir: kernels.ok_or("--ik2-direct-batch requires --kernels <dir>")?,
         h6: h6.ok_or("--ik2-direct-batch requires --h6 <file>")?,
+        precision,
         max_ctx,
         hbm_budget: match hbm_gib {
             Some(n) => n.checked_mul(1 << 30).ok_or("--hbm-gib overflows")?,
@@ -74,7 +82,10 @@ fn run(args: &[String]) -> Result<(), String> {
         let t = Instant::now();
         let store = checkpoint(&o.model_dir)?;
         let source = crate::engine::inkling2::packer::StSource::new(&store);
-        let w = weights(&source, &m, &mut |_, _, _| Ok(()))?;
+        let mut w = weights(&source, &m, &mut |_, _, _| Ok(()))?;
+        for layer in 0..m.d.n_layers {
+            w.expert(&experts(&source, &m, layer)?.1);
+        }
         eprintln!(
             "[ik2-direct] packed {} weights, {} bytes, {} stored as [K, N], in {:.1} s; every size matches the plan",
             w.count,
@@ -130,7 +141,7 @@ fn run(args: &[String]) -> Result<(), String> {
         p.tile,
         p.code
     );
-    let mut e = Engine::open(&o, m)?;
+    let mut e = Engine::open(&o, m, &Default::default())?;
     let mut replies = Replies::new(1, None, out.as_deref())?;
     let mut end = 0;
     let (mut prompt_total, mut gen_total, mut prompt_s, mut gen_s) = (0u64, 0u64, 0f64, 0f64);
@@ -187,7 +198,7 @@ fn run(args: &[String]) -> Result<(), String> {
             if report.generated_tokens.len() as u64 >= n {
                 break;
             }
-            next = e.step(next, pos)?;
+            next = during(Phase::Verify, || e.step(next, pos))?;
             e.owner.live.step(1, 0, 0);
             pos += 1;
         }
@@ -243,9 +254,7 @@ fn run(args: &[String]) -> Result<(), String> {
     if let Some(dir) = &profile {
         // The results stand without it: a program the tracer refuses is reported only.
         let pos = profile_at.unwrap_or(end.min(max_ctx - 1));
-        for (listed, order) in [(false, "the graph's order"), (true, "the list schedule's order")] {
-            eprintln!("[ik2-direct] a step at position {pos} in {order}: {:.2} ms (median of 9)", e.time_step(pos, listed)?);
-        }
+        eprintln!("[ik2-direct] a step at position {pos}: {:.2} ms (median of 9)", e.time_step(pos)?);
         if let Err(why) = e.profile(pos, dir) {
             eprintln!("[ik2-direct] profile: {why}");
         }

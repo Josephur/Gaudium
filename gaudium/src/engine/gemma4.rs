@@ -291,6 +291,8 @@ pub struct G4Dims {
     pub norm: G4NormMode,
     /// Projection and MLP matrices run as per-output-channel FP8 GEMMs (`engine/fp8_graph.rs`).
     pub fp8: bool,
+    /// The sites whose matrices stay in BF16 beside them (`ModelSpec::bf16_sites`; Direct loads only).
+    pub bf16_sites: std::collections::BTreeSet<String>,
     /// The global layers' K/V caches hold FP8 (Direct loads only).
     pub kv8: bool,
     /// Step taps (`engine/insight/`): the tensors of the batched lane steps that a feature reads
@@ -305,6 +307,11 @@ pub struct G4Dims {
 }
 
 impl G4Dims {
+    /// Whether matrix `what` (`W_o`) of layer `l` is stored in FP8.
+    pub(crate) fn fp8_matrix(&self, l: usize, what: &str) -> bool {
+        self.fp8 && !crate::engine::fp8_graph::kept_in_bf16(&self.bf16_sites, &format!("L{l}_{what}"))
+    }
+
     /// Derives and checks the family's dims. `max_pass_rows` is the widest pass (prefill tile)
     /// a sliding layer's ring must hold beside its window.
     pub fn from_spec(
@@ -488,6 +495,7 @@ impl G4Dims {
             g_theta: g4.g_theta,
             norm,
             fp8: spec.fp8_weights,
+            bf16_sites: spec.bf16_sites.clone(),
             kv8: crate::verified::kv_is_fp8(spec.kv_dtype),
             tap_keep: Vec::new(),
             steer: None,

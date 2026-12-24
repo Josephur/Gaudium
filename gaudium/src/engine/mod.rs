@@ -25,6 +25,8 @@ mod direct_batch_pick;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod direct_lanes;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod lane_media;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod lane_reuse;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod direct_abi;
@@ -57,8 +59,11 @@ mod direct_sampling;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_select;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) mod direct_steer;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_spare;
 pub(crate) mod direct_hbm;
+pub(crate) mod direct_plans;
 mod direct_trace;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod direct_fp8;
@@ -143,9 +148,10 @@ pub struct LaneJob {
     pub id: u64,
     pub prompt: Vec<i32>,
     pub params: GenParams,
-    /// Tower inputs of a request with images, in prompt order (such a request runs alone).
+    /// Tower inputs of a request with images, in prompt order (such a request runs alone unless the
+    /// engine's [lanes keep their media](GenEngine::lanes_keep_media)).
     pub images: Option<Vec<crate::vision::PreparedImage>>,
-    /// Decoded audio clips of a request with audio, in prompt order (such a request runs alone).
+    /// Decoded audio clips of a request with audio, in prompt order (the same goes for it).
     pub audio: Option<Vec<crate::audio::ClipFeatures>>,
     /// Set by the caller to stop the request; checked between synced launches.
     pub cancel: Arc<AtomicBool>,
@@ -581,6 +587,11 @@ pub trait GenEngine: Send {
     /// RoPE return `false` to admit concurrent vision requests.
     fn vision_shares_decode_rope(&self) -> bool {
         true
+    }
+    /// Whether each lane has the images and audio clips of its own request, so that such a request
+    /// runs beside the others and not alone.
+    fn lanes_keep_media(&self) -> bool {
+        false
     }
     /// Serves the requests of `feed` until it ends the session: each request in a lane of its
     /// own, the decoding lanes stepped together. An engine without batched steps runs them one
@@ -1215,13 +1226,14 @@ pub fn chain_takes_lookup_rows(family: ModelFamily) -> bool {
 
 /// Engines that can run one request without their drafter (`GenParams::non_speculative`, a
 /// request's `gaudium_method: "0"`) while the requests beside it keep speculating: every engine
-/// served one request at a time, and the lanes of the Qwen3 / Qwen3.5 / Qwen3.8, Qwen4-MoE and
-/// Inkling 2 engines (a per-slot choice). Gemma 4 in lanes runs every slot of a batched step with
-/// the drafter or none, so it has no such request.
+/// served one request at a time, every Direct engine (`direct`: a lane proposes nothing for such a
+/// request), and the lanes of the Qwen3 / Qwen3.5 / Qwen3.8, Qwen4-MoE and Inkling 2 engines (a
+/// per-slot choice). Gemma 4 lanes on the graph path run every slot of a batched step with the
+/// drafter or none, so they have no such request.
 /// Every family is listed, so a new one states its answer. The verified rule that admits a
 /// request's opt-out from this fact is `spec_off_admitted`.
-pub fn spec_off_per_request(family: ModelFamily, lanes: usize) -> bool {
-    match family {
+pub fn spec_off_per_request(family: ModelFamily, lanes: usize, direct: bool) -> bool {
+    direct || match family {
         ModelFamily::Qwen3
         | ModelFamily::Qwen3Moe
         | ModelFamily::Qwen35Dense
@@ -1366,7 +1378,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn spec_off_per_request_is_refused_only_by_gemma4_lanes() {
+    fn spec_off_per_request_is_refused_only_by_gemma4_graph_lanes() {
         for fam in [
             ModelFamily::Qwen3,
             ModelFamily::Qwen3Moe,
@@ -1376,11 +1388,12 @@ mod tests {
             ModelFamily::Inkling2,
         ] {
             for lanes in [1, 2, 4] {
-                assert!(spec_off_per_request(fam, lanes), "{fam:?} lanes={lanes}");
+                assert!(spec_off_per_request(fam, lanes, false), "{fam:?} lanes={lanes}");
             }
         }
-        assert!(spec_off_per_request(ModelFamily::Gemma4, 1));
-        assert!(!spec_off_per_request(ModelFamily::Gemma4, 2));
+        assert!(spec_off_per_request(ModelFamily::Gemma4, 1, false));
+        assert!(!spec_off_per_request(ModelFamily::Gemma4, 2, false));
+        assert!(spec_off_per_request(ModelFamily::Gemma4, 4, true), "Direct lanes choose per request");
         // the admission rule over that fact (verified `spec_off_admitted`)
         let admitted = crate::verified::spec_off_admitted;
         assert!(admitted(true, true, true));

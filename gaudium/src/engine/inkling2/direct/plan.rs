@@ -14,6 +14,8 @@ use crate::engine::inkling2::{
     is_prefill_special, is_weight_name, source_buffers_keep, try_build_app_graph, try_build_step_graph, IkDims,
     CURSOR_BYTES, IK_CHUNK, PF_DUMMIES,
 };
+use crate::engine::direct_experts::{pieces, routes};
+use crate::engine::direct_prefix::Kept;
 use crate::engine::mem_report::MemReport;
 use crate::synapse::graph::GraphBuilder;
 use crate::verified::HbmCat;
@@ -21,8 +23,8 @@ use g2cf_exec::tpc::KERNEL_BYTES;
 use std::collections::BTreeMap;
 
 /// The widest prompt tile the plan tries first; it halves down to [`MIN_TILE`] when a context
-/// does not fit (the graph-compiler path's tile bounds).
-pub(crate) const MAX_TILE: u64 = crate::engine::inkling2::IK_MAX_PREFILL_TILE;
+/// does not fit. A tile reads most of an expert bank whatever its width, so wide ones cost least a row.
+pub(crate) const MAX_TILE: u64 = 1024;
 pub(crate) const MIN_TILE: u64 = 8;
 
 /// Device bytes of one configuration, by category.
@@ -40,7 +42,7 @@ pub(crate) struct Plan {
     pub acts: u64,
     /// The largest lifetime-packed scratch of a prompt graph.
     pub scratch: u64,
-    /// One instruction window per kernel text.
+    /// One instruction window per kernel text, and the route words and run tables.
     pub code: u64,
     /// Every persistent buffer by name with its bytes (the arena allocates exactly these).
     pub buffers: BTreeMap<String, u64>,
@@ -92,7 +94,7 @@ impl Plan {
     /// bytes it adds up to ([`Plan::serving_bytes`]).
     // TODO(rusty-bends-overhaul): the report's items add up to serving_bytes(), category by
     // category as total() counts them.
-    pub(crate) fn mem_report(&self) -> Result<(MemReport, u64), String> {
+    pub(crate) fn mem_report(&self, kept: &Kept) -> Result<(MemReport, u64), String> {
         let mut r = MemReport::default();
         for (name, &bytes) in &self.buffers {
             let b = up(bytes)?;
@@ -110,9 +112,15 @@ impl Plan {
         let named: u64 = self.buffers.iter().filter(|(n, _)| !is_weight_name(n) && !is_kv_name(n) && !is_hist_name(n)).map(|(_, &b)| up(b)).sum::<Result<u64, String>>()?;
         r.add(HbmCat::CatOther, "prompt rows", "row buffers, ids and cursor", self.acts - named);
         r.add(HbmCat::CatScratch, "prompt scratch", "lifetime-packed intermediates", self.scratch);
-        r.add(HbmCat::CatOther, "kernel code", "instruction windows", self.code);
+        r.add(HbmCat::CatOther, "kernel code", "instruction windows, run tables and route words", self.code);
         r.set_source("weights", "checkpoint");
-        let (r, total) = crate::engine::direct_owner::stock_report(r, self.total()?)?;
+        if kept.slots > 0 {
+            r.add(HbmCat::CatKv, "kv-prefix", "rings and histories at kept prompt positions", kept.slots_bytes);
+        }
+        if kept.park.is_some() {
+            r.add(HbmCat::CatKv, "kv-park", "prompts parked beside the held one (--prefix-park-gb)", kept.park_bytes());
+        }
+        let (r, total) = crate::engine::direct_owner::stock_report(r, add(self.total()?, kept.bytes())?)?;
         Ok((r, total))
     }
 }
@@ -134,6 +142,17 @@ pub(crate) fn tile_rows(d: &IkDims, tile: u64, max_ctx: u64, pos: u64, bucket: &
         t /= 2;
     }
     t
+}
+
+/// The tile that reads the next of `left` prompt rows with `room` positions to go: the rows it
+/// takes and its width, a width of an expert pass within `widest`. The last rows are padded up to
+/// the next width where the context has the room, else split.
+// TODO(rusty-bends-overhaul): 1 <= rows <= width <= min(widest, room) and rows <= left, for every
+// left, widest and room of at least 1.
+pub(crate) fn tile_at(left: u64, widest: u64, room: u64) -> (u64, u64) {
+    let fit = || pieces::WIDTHS.iter().copied().filter(|&w| w <= widest.min(room));
+    let t = fit().find(|&w| w >= left).or_else(|| fit().last()).unwrap_or(1);
+    (left.min(t), t)
 }
 
 /// The prompt graphs of a tile: embedding, every application kind at the widest context the tile
@@ -163,10 +182,10 @@ pub(crate) fn prompt_scratch(name: &str) -> bool {
     !(is_prefill_special(name) || is_weight_name(name) || is_kv_name(name) || is_hist_name(name) || name == READOUT)
 }
 
-/// A prompt graph as Direct runs it: its private tensors in scratch, its shared runs marked.
+/// A prompt graph as Direct runs it: its private tensors in scratch, its small launches merged.
 pub(crate) fn prompt_lower(g: &GraphBuilder) -> Result<lower::Lowered, String> {
     let mut l = lower::lower_with(g, &prompt_scratch)?;
-    super::share::mark(&mut l)?;
+    super::fuse::fuse(&mut l, &prompt_scratch)?;
     Ok(l)
 }
 
@@ -192,16 +211,7 @@ pub(crate) fn build(d: &IkDims, max_ctx: u64, tile: u64) -> Result<Plan, String>
     let nch = chunks(d, max_ctx);
     let mut p = Plan { max_ctx, tile, ..Default::default() };
     let step = try_build_step_graph(d, max_ctx, nch, 1, &[])?;
-    let mut texts = std::collections::BTreeSet::new();
-    let mut note = |l: &lower::Lowered| {
-        for op in &l.ops {
-            if let lower::Work::Tpc(c) = &op.work {
-                texts.insert(c.kernel);
-            }
-        }
-    };
     let ls = step_lower(&step)?;
-    note(&ls);
     for b in ls.buffers.iter().filter(|b| b.persistent) {
         let e = p.buffers.entry(b.name.clone()).or_insert(0);
         *e = (*e).max(b.bytes);
@@ -221,7 +231,6 @@ pub(crate) fn build(d: &IkDims, max_ctx: u64, tile: u64) -> Result<Plan, String>
     }
     for g in prompt_graphs(d, tile, max_ctx)? {
         let l = prompt_lower(&g)?;
-        note(&l);
         p.scratch = p.scratch.max(bind::scratch(&l)?.1);
     }
     // A prompt tile's row buffers: the sources it keeps between applications, one stand-in per
@@ -232,7 +241,10 @@ pub(crate) fn build(d: &IkDims, max_ctx: u64, tile: u64) -> Result<Plan, String>
     p.acts = add(p.acts, row.checked_mul(n_rows).ok_or("row buffers overflow")?)?;
     p.acts = add(p.acts, up(4 * tile)?)?;
     p.acts = add(p.acts, up(CURSOR_BYTES)?)?;
-    p.code = KERNEL_BYTES * texts.len() as u64;
+    p.scratch = p.scratch.max(super::banks::area(d)?);
+    // Every text of the table is staged, and the pass's; then what routing adds to the session.
+    let windows = super::kernels::DEFS.len() as u64 + pieces::windows().map_err(|e| e.to_string())?;
+    p.code = KERNEL_BYTES * windows + routes::SETUP;
     Ok(p)
 }
 
@@ -263,6 +275,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_tile_is_as_wide_as_an_expert_pass() {
+        for (want, left, widest, room) in [((174, 256), 174, 256, 9000), ((256, 256), 4270, 256, 9000), ((128, 128), 174, 256, 200), ((1, 1), 1, 256, 1), ((1, 1), 3, 4, 7)] {
+            assert_eq!(tile_at(left, widest, room), want);
+        }
+        for left in 1..600 {
+            for widest in [1, 4, 64, 256] {
+                for room in [left, left + 1, left + 700] {
+                    let (rows, t) = tile_at(left, widest, room);
+                    assert!((1..=t).contains(&rows) && rows <= left && t <= widest && t <= room && pieces::WIDTHS.contains(&t));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn buffers_take_whole_lines() {
         for n in [1, 4, 32, bind::ALIGN, bind::ALIGN + 1, 3 << 20] {
             let l = up(n).unwrap();
@@ -274,7 +301,7 @@ mod tests {
 
     fn mini_routed(rows: u64) -> IkDims {
         let fmts = (0..24).map(|l| if l % 6 == 5 { IkExpertFmt::W8 } else { IkExpertFmt::W4 }).collect();
-        IkDims::from_spec(&mini(), rows).unwrap().with_routed(true, fmts)
+        IkDims::from_spec(&mini(), rows).unwrap().with_routed(true, fmts).with_pieces()
     }
 
     /// Every multiple of 4,096 up to the Mini's 1,048,576 positions has a plan; the context's
@@ -313,6 +340,21 @@ mod tests {
         assert!(l.buffers.iter().any(|b| b.name == "logits" && !b.persistent));
     }
 
+    /// FP8 experts halve the banks and add one BF16 scale a column; the K/V and rings stay as they are.
+    #[test]
+    fn fp8_experts_change_the_banks_alone() {
+        let of = |fp8| build(&mini_routed(MAX_TILE).with_fp8_banks(fp8), 4 * IK_CHUNK, MAX_TILE).unwrap();
+        let (bf, fp) = (of(false), of(true));
+        let d = mini_routed(1);
+        let (whole, half) = (d.pieces().unwrap(), d.with_fp8_banks(true).pieces().unwrap());
+        let bytes = |e: crate::engine::direct_experts::pieces::Experts| e.banks().iter().sum::<u64>() + e.bank_scales().map_or(0, |s| s.iter().sum());
+        assert_eq!(whole.banks(), half.banks().map(|b| 2 * b));
+        assert_eq!(bf.weights - fp.weights, 24 * (bytes(whole) - bytes(half)));
+        // (the step keeps its pass's scratch among its tensors, and that holds codes too)
+        assert!((bf.kv, bf.rings) == (fp.kv, fp.rings) && fp.acts < bf.acts && fp.scratch <= bf.scratch);
+        eprintln!("weights {} -> {}", bf.weights, fp.weights);
+    }
+
     /// Every position of a context reads its prompt in tiles whose scores a kernel can address and
     /// whose application graph the plan's scratch counted; short contexts keep the full tile.
     #[test]
@@ -329,7 +371,8 @@ mod tests {
                 last = t;
             }
             assert_eq!(tile_rows(&d, MAX_TILE, max_ctx, 0, &bucket), MAX_TILE);
-            assert_eq!(last, if max_ctx <= 64 * IK_CHUNK { MAX_TILE } else { 64 });
+            // The scores of the deepest tile fit, and those of one twice as tall would not.
+            assert!(last == MAX_TILE || d.gq * 2 * last * d.nkv * d.chunk * chunks(&d, max_ctx) > i32::MAX as u64);
         }
     }
 
@@ -337,7 +380,7 @@ mod tests {
     fn the_memory_report_adds_up_to_the_serving_bytes() {
         let d = mini_routed(MAX_TILE);
         let p = build(&d, 4 * IK_CHUNK, MAX_TILE).unwrap();
-        let (r, total) = p.mem_report().unwrap();
+        let (r, total) = p.mem_report(&Kept::default()).unwrap();
         assert_eq!(total, p.serving_bytes().unwrap());
         assert!(r.matches_plan(total));
         let t = r.totals();

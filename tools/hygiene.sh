@@ -91,7 +91,7 @@ if [[ $MODE == selftest ]]; then
   expect pass a.md 'serve on localhost; see example.com or https://gaudium.example.lan/'
   expect pass a.rs 'let a = l.local_addr(); if c.local[i] { x } match frame.local {'
   expect pass a.rs 'assert_eq!(c.local, vec![true]); f(x.internal, y);'
-  expect fail a.md 'reach host.stack''.local, then' site
+  expect fail a.md 'reach box8.stack''.local, then' site
   expect fail a.md 'The server is at 192.168''.7.40.' site
   expect fail a.md 'scp f box7''.lan:/tmp/' site
   expect fail a.md 'Connect to box7''.lan.' site

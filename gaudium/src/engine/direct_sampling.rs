@@ -3,6 +3,7 @@
 
 use super::GenParams;
 use crate::sampler::{sample_row, SampleParams};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 
 pub(super) struct Draw {
     lane: usize,
@@ -99,12 +100,14 @@ pub(super) fn sample_from(
         requests[r].pick(&raw[start..start + vocab * 2])
     };
     // This thread draws as well: a draw is over before a thread has started on an idle core.
-    std::thread::scope(|scope| {
+    // TODO(rusty-bends-overhaul): a draw that panics, on any thread, is an error of this call alone.
+    let drawn: Vec<_> = std::thread::scope(|scope| {
         let others: Vec<_> = (1..requests.len()).map(|r| scope.spawn(move || pick(r))).collect();
-        let own = (!requests.is_empty()).then(|| pick(0));
-        let others = others.into_iter().map(|h| h.join().map_err(|_| "Direct sample thread failed")?);
-        own.into_iter().chain(others).collect()
-    })
+        let own = (!requests.is_empty()).then(|| catch_unwind(AssertUnwindSafe(|| pick(0))));
+        // (all are joined before the first error is looked at: one left panicked would end the scope)
+        own.into_iter().chain(others.into_iter().map(|h| h.join())).collect()
+    });
+    drawn.into_iter().map(|d| d.map_err(|_| "Direct sample thread failed")?).collect()
 }
 
 /// Low-level callers of sample_batch_per_lane provide a final random
@@ -238,6 +241,33 @@ mod tests {
         }
         assert!(choices.len() > 1);
         assert!(sample(&raw, 257, 256, &[Draw::new(0, 3, &p).unwrap()]).is_err());
+    }
+
+    /// A row whose draw fails in the way its number says.
+    struct Failing(usize, u8);
+
+    impl Row for Failing {
+        fn lane(&self) -> usize {
+            self.0
+        }
+        fn pick(&self, _: &[u8]) -> Result<(usize, u32), String> {
+            match self.1 {
+                0 => Ok((self.0, 7)),
+                1 => Err("refused".into()),
+                _ => std::panic::resume_unwind(Box::new("a draw that panics")),
+            }
+        }
+    }
+
+    /// The first row is drawn on the calling thread, which outlives a draw that panics as well.
+    #[test]
+    fn a_draw_that_panics_is_an_error_on_every_thread() {
+        let draw = |how: [u8; 3]| sample(&[0; 6], 1, 1, &[0, 1, 2].map(|lane| Failing(lane, how[lane])));
+        assert_eq!(draw([0; 3]).unwrap(), [(0, 7), (1, 7), (2, 7)]);
+        for how in [[2, 0, 0], [0, 2, 0], [0, 0, 2], [2, 2, 2]] {
+            assert_eq!(draw(how).unwrap_err(), "Direct sample thread failed", "{how:?}");
+        }
+        assert_eq!(draw([1, 2, 2]).unwrap_err(), "refused");
     }
 
     #[test]

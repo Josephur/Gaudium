@@ -304,6 +304,8 @@ a { color: var(--link); }
 .ro-bar .k { display: flex; justify-content: space-between; gap: 8px; font-size: var(--t-xs); color: var(--muted); margin-bottom: 5px; white-space: nowrap; }
 .ro-bar .k b { color: var(--fg); font-weight: 600; }
 .ro-bar .k > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.ro-bar .k.why { white-space: normal; flex-wrap: wrap; }   /* why a number is missing is read in full */
+.ro-bar .k.why > span:first-child { flex: none; }
 .meter { position: relative; height: 10px; border-radius: 5px; background: var(--sunk); overflow: visible; }
 .meter .fill { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 5px; background: var(--seg1); transition: width .4s ease; }
 .meter .tick { position: absolute; top: -3px; bottom: -3px; width: 0; border-left: 2px dashed var(--muted); }
@@ -542,7 +544,7 @@ a { color: var(--link); }
   .dock .ro-cover { top: 40px; padding: 2px 12px 10px; }
   .dock .ro-chart, .dock .ro-chart canvas { height: 36px; }
   .dock .ro-bars { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
-  .dock .ro-bar .k > span + span, .dock .seg-legend, .dock .ro-foot, .dock .ro-model { display: none; }
+  .dock .ro-bar .k:not(.why) > span + span, .dock .seg-legend, .dock .ro-foot, .dock .ro-model { display: none; }
   .dock .ro-cover .warm p { display: none; }
   .dock-line, .dock-line .nums { gap: 10px; } .dock-line .acc, .dock-line .sw, .dock-line .ro-phase { display: none; }
   .ro-nums { grid-template-columns: repeat(3, minmax(0, 1fr)); row-gap: 10px; }

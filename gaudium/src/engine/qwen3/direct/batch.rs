@@ -15,22 +15,26 @@ use super::catalog::{
     DIRECT_DF_EMBED_PIN, DIRECT_DF_MUL_PIN, DIRECT_SILU_PIN, GA_ARGMAX_PIN, GA_RMSNORM_PIN,
     GDN_F32S_PIN, GDN_GATE_PIN, GDN_POSTD_PIN, GDN_PREPSD_PIN,
 };
-use super::{layout::Layout, runtime::{self, Runner}, step::{contract, Library, Ready}};
+use super::{image::Images, layout::Layout, runtime::{self, Runner}, step::{contract, Library, Ready}};
 use crate::engine::{
     direct_batch_pick::{HostRows, Lane},
     direct_batch_worker::{BatchLaneAdmit, BatchLaneStepResult, LaneServer, Reply},
     direct_files::{Contents, Files},
     direct_host::{self, Copies, HostSide, LaneRows, SavedRows},
-    direct_lanes::{copy_pages, LaneEngine, LaneKeep, LaneLoop, LaneStage, StagePairs, Stride},
+    direct_image::ImageLimits,
+    direct_lanes::{copy_pages, LaneEngine, LaneKeep, LaneLoop, LaneStage, Refused, StagePairs, Stride},
     direct_fp8::{self, CastShape},
     direct_load,
     direct_owner::LaneViews,
+    direct_vit::qwen_vl::QwenVision,
+    lane_media::{Fault, LaneImages, LaneInputs},
     lane_reuse::{Kept, Shelves},
     qwen3::prefix_cache::{ImageId, PrefixStats},
     rope::{positions_id, Positions, RopePlan, RopeRows},
     EngineConfig, GenParams,
 };
 use crate::model_spec::ModelSpec;
+use crate::vision::{PreparedImage, VisionReport, VisionSpec};
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE},
     packets::dag::{Node, Operation},
@@ -43,7 +47,8 @@ use crate::dfusion::BatchTeacher;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 type Error = Box<dyn std::error::Error>;
 type Result<T> = std::result::Result<T, Error>;
@@ -1240,7 +1245,8 @@ impl Plan {
         }
         let dims = Dims::of(model)?;
         let (lanes, max_ctx) = (u32::try_from(cfg.lanes)?, u32::try_from(cfg.max_ctx)?);
-        let tables = RopePlan::new(&model.rope_facts(), cfg.rope_scaling)?.two_forms(cfg.max_ctx);
+        // (images give the rows of a prompt positions of its own)
+        let tables = cfg.vision_max_patches > 0 || RopePlan::new(&model.rope_facts(), cfg.rope_scaling)?.two_forms(cfg.max_ctx);
         let slab = Arena::hbm(PLAN_BASE, one.bytes)?.backing();
         let base = PLAN_BASE + one.bytes.next_multiple_of(1 << 30);
         let mut keep = LaneKeep::of(cfg, chunk_rows(one));
@@ -1425,12 +1431,72 @@ struct Reading {
     /// The bank of the load's recurrent state its next tile reads.
     odd: bool,
     positions: Positions,
-    /// The rows of the rotary tables its launches read.
-    need: u64,
+    /// Which request of the load it is, from 1.
+    request: u64,
     /// Where the load left the normed row of the last token read.
     row: u64,
     /// The state behind the last tile is one every prompt that starts like this one reaches there.
     whole: bool,
+}
+
+/// The most rows one turn of a prompt reads: two 512-row tiles.
+const TURN: usize = 1024;
+
+/// The images of the lanes.
+pub(super) struct Pictures<'r> {
+    images: LaneImages,
+    /// The encoder on the card (`None`: it is on the host).
+    card: Option<&'r QwenVision>,
+    /// The places of each lane's images in its prompt, with the rows encoded so far (`None`: its request
+    /// has no images).
+    placed: Vec<Option<Images>>,
+}
+
+impl<'r> Pictures<'r> {
+    pub(super) fn new(cfg: &EngineConfig, spec: &VisionSpec, inputs: LaneInputs<PreparedImage>, card: Option<&'r QwenVision>) -> Self {
+        let images = LaneImages { spec: spec.clone(), limits: ImageLimits::new("Qwen3", cfg, Some(spec)), inputs };
+        Self { images, card, placed: (0..cfg.lanes).map(|_| None).collect() }
+    }
+
+    /// The request of lane `lane` with this `prompt` begins, inside `limits` ([`Images::plan`]), with
+    /// the images the lane was brought.
+    // TODO(rusty-bends-overhaul): a request without images leaves none of an earlier one in place.
+    fn begin(&mut self, lane: usize, prompt: &[u32], limits: [u64; 2]) -> Result<()> {
+        self.placed[lane] = None;
+        let (spec, mut placed) = (&self.images.spec, None);
+        self.images.inputs.begin(lane, |images| -> Result<_> {
+            if images.is_empty() {
+                return Ok(vec![]);
+            }
+            let all = Images::waiting(spec, prompt, images.iter().map(|im| &**im), limits)?;
+            let runs = all.layout.spans.iter().map(|s| (s.start, s.len)).collect();
+            placed = Some(all);
+            Ok(runs)
+        })?;
+        self.placed[lane] = placed;
+        self.fill(lane)
+    }
+
+    /// See [`LaneInputs::prepare`].
+    fn prepare(&mut self, lane: usize, at: std::ops::Range<usize>, card: impl FnMut(&[Arc<PreparedImage>]) -> std::result::Result<Vec<Vec<u16>>, Fault>) -> Result<bool> {
+        let ends = self.images.inputs.prepare(lane, at, card).map_err(Fault::of_lane)?;
+        self.fill(lane)?;
+        Ok(ends)
+    }
+
+    /// Puts what is encoded of lane `lane`'s images in its places.
+    fn fill(&mut self, lane: usize) -> Result<()> {
+        let Some(all) = &mut self.placed[lane] else { return Ok(()) };
+        for (i, (_, _, rows)) in self.images.inputs.lane(lane).placed().enumerate() {
+            rows.map_or(Ok(()), |rows| all.fill(i, rows)).map_err(|e| Refused(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    fn report(&self, lane: usize) -> Option<VisionReport> {
+        let rope_delta = self.placed.get(lane)?.as_ref().map_or(0, |v| v.layout.delta);
+        self.images.inputs.lane(lane).report().map(|r| VisionReport { rope_delta, ..r })
+    }
 }
 
 struct Engine<'r, 'a> {
@@ -1445,6 +1511,10 @@ struct Engine<'r, 'a> {
     reading: Vec<Reading>,
     /// What each lane's own rotary tables hold (none: the lanes read the load's).
     tables: Vec<RopeRows>,
+    /// The requests that began so far.
+    requests: u64,
+    /// (`None`: the load takes text alone.)
+    pictures: Option<Pictures<'r>>,
     /// The lane whose rows the last tile left in the staging.
     staged: Option<usize>,
 }
@@ -1458,10 +1528,13 @@ pub(super) struct Server<'r, 'a> {
 
 impl<'r, 'a> Server<'r, 'a> {
     /// `runner`: the loaded target, its weights uploaded.
-    pub(super) fn new(runner: &'r mut Runner<'a>, lanes: Lanes, load: &'r super::engine::Load, ledger: [u64; 5]) -> Result<Self> {
+    pub(super) fn new(runner: &'r mut Runner<'a>, lanes: Lanes, load: &'r super::engine::Load, pictures: Option<Pictures<'r>>, ledger: [u64; 5]) -> Result<Self> {
         let (model, rope) = (&load.model, &load.rope);
         let n = lanes.layout.lanes;
         let own = lanes.layout.ropes[0][0].address() >= lanes.hbm.address();
+        if pictures.is_some() && !own {
+            return Err("lanes that take images need rotary tables of their own".into());
+        }
         let mut engine = Engine {
             runner,
             model,
@@ -1471,6 +1544,8 @@ impl<'r, 'a> Server<'r, 'a> {
             parity: 0,
             reading: vec![Reading::default(); n as usize],
             tables: vec![],
+            requests: 0,
+            pictures,
             staged: None,
             lanes,
         };
@@ -1514,6 +1589,24 @@ impl LaneServer for Server<'_, '_> {
 
     fn prefix_stats_of(&self, lane: usize) -> Option<PrefixStats> {
         self.lanes.prefix_stats_of(lane)
+    }
+
+    fn image_input(&self) -> Option<(&VisionSpec, ImageLimits)> {
+        self.engine.pictures.as_ref().map(|p| (&p.images.spec, p.images.limits))
+    }
+
+    fn set_images(&mut self, lane: usize, images: Vec<PreparedImage>) {
+        if let Some(p) = &mut self.engine.pictures {
+            p.images.inputs.bring(lane, images);
+        }
+    }
+
+    fn vision_report(&mut self) -> Option<VisionReport> {
+        self.vision_report_of(0)
+    }
+
+    fn vision_report_of(&mut self, lane: usize) -> Option<VisionReport> {
+        self.engine.pictures.as_ref()?.report(lane)
     }
 
     fn clear_all(&mut self) {
@@ -1561,12 +1654,47 @@ impl Engine<'_, '_> {
         Ok(self.runner.s.download_range(hbm, from.address() - hbm.address(), from.bytes())?)
     }
 
-    /// Writes `rows` of lane `lane`'s own rotary tables.
+    /// Writes `rows` of lane `lane`'s own rotary tables: the positions of its request.
     fn positions(&mut self, lane: usize, form: Positions, rows: std::ops::Range<usize>) -> Result<()> {
         let hbm = self.lanes.hbm;
         let at = self.lanes.layout.ropes[lane].map(|t| t.address() - hbm.address());
         let tables = runtime::Tables { buffer: hbm, at, limit: self.lanes.layout.max_ctx.into() };
-        Ok(tables.write(self.runner.s, self.runner.lease, self.model, self.rope.rope(form), None, None, rows)?)
+        let images = self.pictures.as_ref().and_then(|p| p.placed[lane].as_ref());
+        let sections = self.sections();
+        Ok(tables.write(self.runner.s, self.runner.lease, self.model, self.rope.rope(form), sections, images, rows)?)
+    }
+
+    /// How the positions of images divide a head (`None`: the load takes none).
+    fn sections(&self) -> Option<[u64; 3]> {
+        self.pictures.as_ref().map(|p| p.images.spec.mrope_section)
+    }
+
+    /// Reads the next tile of the lane whose images the runner has.
+    // TODO(rusty-bends-overhaul): every row of the rotary tables the tile reads, its padding with it,
+    // is one the request has there.
+    fn read_turn(&mut self, at: Reading, prompt: &[u32], base: usize, stride: Stride) -> Result<runtime::ReadTile> {
+        let sections = self.sections();
+        self.runner.install_rows(self.model, self.rope, at.positions, sections, at.request, base..base + TURN)?;
+        let read = self.runner.read_tile(prompt, base, at.odd, stride)?;
+        if read.end > base + TURN {
+            return Err(format!("a turn from row {base} read to {}", read.end).into());
+        }
+        Ok(read)
+    }
+
+    /// Makes row `row` of the lane's own rotary tables the one its request has there. Nothing runs
+    /// that reads them.
+    // TODO(rusty-bends-overhaul): a lane's step reads a row of its own request alone: of its form, and
+    // of its images from the first of them on.
+    fn own_row(&mut self, lane: usize, row: usize) -> Result<()> {
+        let Some(mut held) = self.tables.get_mut(lane).map(std::mem::take) else { return Ok(()) };
+        let Reading { request, positions: form, .. } = self.reading[lane];
+        let placed = self.pictures.as_ref().and_then(|p| p.placed[lane].as_ref());
+        let first = placed.and_then(|v| v.layout.first_image_slot());
+        let done = held.update_of(request, form, first, row..row + 1, |r| self.positions(lane, form, r).map_err(|e| e.to_string()));
+        self.tables[lane] = held;
+        done?;
+        Ok(())
     }
 }
 
@@ -1604,19 +1732,31 @@ impl LaneEngine for Engine<'_, '_> {
     }
 
     /// A request runs in the positions, and up to the end of the context, that one lane gives it.
-    // TODO(rusty-bends-overhaul): a lane's steps read rows of its own request's form alone.
     fn lane_starts(&mut self, lane: usize, request: &mut Lane<u32>) -> Result<()> {
         let prompt = request.prompt.len() as u64;
         let (form, ctx) = self.rope.choose(prompt, request.params.max_new, self.lanes.layout.max_ctx.into());
         let budget = crate::core::budget::SequenceBudget::admit(prompt, Some(request.params.max_new), ctx);
         request.params.max_new = budget.map_or(ctx.saturating_sub(prompt).min(request.params.max_new), |b| b.max_new()).max(1);
-        let need = runtime::rope_need(prompt, request.params.max_new, &[]).min(self.lanes.layout.max_ctx.into());
-        self.reading[lane] = Reading { positions: form, need, ..Reading::default() };
-        if let Some(mut held) = self.tables.get(lane).cloned() {
-            held.update(form, None, need as usize, |r| self.positions(lane, form, r).map_err(|e| e.to_string()))?;
-            self.tables[lane] = held;
+        self.requests += 1;
+        self.reading[lane] = Reading { positions: form, request: self.requests, ..Reading::default() };
+        if let Some(p) = &mut self.pictures {
+            let limits = [self.lanes.layout.dims.vocab.into(), self.lanes.layout.max_ctx.into()];
+            p.begin(lane, &request.prompt, limits).map_err(|e| Refused(e.to_string()))?;
         }
         Ok(())
+    }
+
+    fn prepare_rows(&mut self, lane: usize, from: usize) -> Result<bool> {
+        let Some(p) = &mut self.pictures else { return Ok(false) };
+        let (session, lease, card) = (&mut *self.runner.s, self.runner.lease, p.card);
+        p.prepare(lane, from..from + TURN, |images| {
+            lease.before_program().map_err(|e| Fault::Device(e.to_string()))?;
+            card.ok_or_else(|| Fault::Device("no encoder on the card".into()))?.first(session, images)
+        })
+    }
+
+    fn waits(&mut self, lane: usize, up_to: Duration) -> bool {
+        self.pictures.as_mut().is_some_and(|p| p.images.inputs.waits(lane, up_to))
     }
 
     /// Reads the tile one lane would read next.
@@ -1624,14 +1764,20 @@ impl LaneEngine for Engine<'_, '_> {
         self.runner.lease.before_program()?;
         let at = self.reading[lane];
         let fresh = self.lanes.stage.stage(self.runner.s, lane, base, usize::from(at.odd))?;
-        self.runner.install_positions(self.model, self.rope, at.positions, None, None, at.need)?;
         if fresh {
             self.runner.reset()?;
         } else if self.staged != Some(lane) {
             self.runner.rows_replaced();
         }
         self.staged = Some(lane);
-        let read = self.runner.read_tile(prompt, base, at.odd, stride)?;
+        // (the runner has the lane's images while it reads)
+        self.runner.images = self.pictures.as_mut().and_then(|p| p.placed[lane].take());
+        let read = self.read_turn(at, prompt, base, stride);
+        let images = self.runner.images.take();
+        if let Some(p) = &mut self.pictures {
+            p.placed[lane] = images;
+        }
+        let read = read?;
         self.lanes.stage.read(lane, read.end, usize::from(read.odd))?;
         self.reading[lane] = Reading { odd: read.odd, row: read.row, whole: read.whole, ..at };
         Ok(read.end)
@@ -1641,8 +1787,11 @@ impl LaneEngine for Engine<'_, '_> {
         Some(self.lanes.kept)
     }
 
+    /// The form of the request's positions, then its images.
     fn marks(&self, lane: usize) -> Vec<ImageId> {
-        positions_id(self.reading[lane].positions).into_iter().collect()
+        let placed = self.pictures.as_ref().and_then(|p| p.placed[lane].as_ref());
+        let form = positions_id(self.reading[lane].positions);
+        form.into_iter().chain(placed.into_iter().flat_map(|v| v.ids.iter().copied())).collect()
     }
 
     fn resume(&mut self, lane: usize, from: usize, rows: usize, slot: usize) -> Result<()> {
@@ -1718,6 +1867,9 @@ impl LaneEngine for Engine<'_, '_> {
             return Err("a step of other lanes".into());
         }
         let at: Vec<i32> = cursors.iter().map(|&row| row.max(0)).collect();
+        for (lane, &row) in at.iter().enumerate().filter(|(_, row)| **row > 0) {
+            self.own_row(lane, row as usize)?;
+        }
         let ids: Vec<u8> = tok_ids.iter().flat_map(|t| t.to_le_bytes()).collect();
         self.upload(self.lanes.layout.tok_ids, &ids)?;
         for (lane, row) in at.iter().enumerate() {
@@ -1752,12 +1904,19 @@ impl LaneEngine for Engine<'_, '_> {
         self.views.admit(self.runner.live, lane, prompt_len);
     }
 
-    fn lane_advanced(&mut self, lane: usize, pos: usize, elapsed: std::time::Duration) {
+    fn lane_drafted(&mut self, drafts: usize) {
+        self.views.drafted(drafts);
+    }
+
+    fn lane_advanced(&mut self, lane: usize, pos: usize, elapsed: Duration) {
         self.views.advanced(self.runner.live, lane, pos, elapsed);
     }
 
     fn lane_retired(&mut self, lane: usize) {
         self.views.retire(lane);
+        if let Some(p) = &mut self.pictures {
+            p.images.inputs.forget(lane);
+        }
     }
 
     fn lanes_stepped(&mut self) {
@@ -1766,6 +1925,9 @@ impl LaneEngine for Engine<'_, '_> {
 
     fn lanes_cleared(&mut self) {
         self.views.clear(self.runner.live);
+        if let Some(p) = &mut self.pictures {
+            p.images.inputs.clear();
+        }
     }
 }
 
@@ -1918,7 +2080,7 @@ fn run_guarded(args: &[String]) -> std::result::Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::qwen3::direct::{engine::{lanes_config, Proposals}, runtime, tests::{model, model_8b}};
+    use crate::engine::{lane_media::LaneEncoder, qwen3::direct::{engine::{lanes_config, Proposals}, runtime, tests::{model, model_8b}}};
 
     fn config(lanes: u32, ctx: u32) -> EngineConfig {
         let mut cfg = EngineConfig::new("m".into(), "k".into());
@@ -2262,6 +2424,81 @@ mod tests {
             }
             assert_eq!(l.ropes[0] == l.ropes[1], !two);
         }
+    }
+
+    /// Lanes that read images have rotary tables of their own and run the load's encoder. The plan
+    /// bills both, and the programs of the lanes fit beside it.
+    #[test]
+    fn lanes_that_read_images_are_planned_with_their_encoder() {
+        use crate::verified::VisDevice::VisHost;
+        let spec = model(false).0;
+        let vs = crate::vision::test_util::qwen38_vision_spec();
+        for (lanes, ctx) in [(4, 16_384), (2, 131_072)] {
+            let (one, _) = shared(&spec, ctx);
+            let images = EngineConfig { vision_max_patches: 4096, ..config(lanes, ctx) };
+            let plan = |cfg: &EngineConfig, vs| runtime::lanes_plan(cfg, &spec, &one, vs).unwrap();
+            let text = plan(&config(lanes, ctx), None);
+            assert_eq!(plan(&images, None).totals(), text.totals(), "a load that takes text alone");
+            let card = plan(&images, Some(&vs));
+            let host = plan(&EngineConfig { vision_device: VisHost, ..images.clone() }, Some(&vs));
+            let tables = u64::from(lanes) * u64::from(ctx) * 1024;
+            for (seen, encoder) in [(&card, true), (&host, false)] {
+                assert_eq!(seen.part_bytes("lanes"), text.part_bytes("lanes") + tables, "{lanes} x {ctx}");
+                assert_eq!([seen.part_bytes("vision tower") > 0, seen.part_bytes("vision workspace") > 0], [encoder; 2]);
+            }
+            assert_eq!(card.totals()[0] - host.totals()[0], card.part_bytes("vision tower"));
+            assert_eq!([1, 2].map(|i| card.totals()[i]), [1, 2].map(|i| text.totals()[i]));
+        }
+    }
+
+    /// A lane's images are encoded just before the tiles that hold them, and none stays in place for
+    /// a request without images.
+    #[test]
+    fn a_lanes_images_come_in_before_the_tiles_that_hold_them() {
+        let vs = crate::vision::test_util::qwen38_vision_spec();
+        let image = |v| crate::engine::direct_image::tests::image(&vs, (2, 3), v);
+        let row = vs.out_hidden as usize;
+        let mut prompt = vec![7; 2200];
+        for at in [2, 1500] {
+            prompt[at..at + 6].fill(vs.image_token_id as u32);
+        }
+        let limits = [vs.image_token_id as u64 + 1, 4096];
+        let text = vec![7; 2200];
+        // (what an image became says which one it was)
+        let encode = |own: &mut Pictures, at| own.prepare(1, at, |im| Ok(vec![vec![im[0].pixels[0]; 6 * row]])).unwrap();
+        let value = |own: &Pictures, pos| {
+            let all = own.placed[1].as_ref().unwrap();
+            let put = all.overlap(pos, 8, 4096).unwrap();
+            all.part(&put[0], 0).ok().map(|b| (b.len() / all.row_bytes(), b[0]))
+        };
+        let cfg = EngineConfig { vision_max_patches: 4096, ..config(2, 4096) };
+        let mut own = Pictures::new(&cfg, &vs, LaneInputs::new(2, LaneEncoder::Card), None);
+        own.images.inputs.bring(1, vec![image(1), image(2)]);
+        own.begin(1, &prompt, limits).unwrap();
+        assert_eq!((value(&own, 0), value(&own, 1496)), (None, None));
+        assert!(encode(&mut own, 0..TURN) && !encode(&mut own, 0..TURN));
+        assert_eq!((value(&own, 0), value(&own, 1496)), (Some((6, 1)), None));
+        assert!(encode(&mut own, TURN..2 * TURN) && !encode(&mut own, 0..4096));
+        assert_eq!(value(&own, 1496), Some((4, 2)));
+        let report = own.report(1).unwrap();
+        assert_eq!((report.images, report.reused_images, report.image_tokens), (2, 0, 12));
+        assert_eq!(report.rope_delta, own.placed[1].as_ref().unwrap().layout.delta);
+        assert!(own.placed[0].is_none() && own.report(0).is_none(), "the other lane has none of them");
+        // the next turn of the conversation brings them again; a text request has none
+        own.images.inputs.bring(1, vec![image(1), image(2)]);
+        own.begin(1, &prompt, limits).unwrap();
+        assert_eq!((value(&own, 0), value(&own, 1496)), (Some((6, 1)), Some((4, 2))));
+        assert!(!encode(&mut own, 0..4096) && own.report(1).unwrap().reused_images == 2);
+        own.begin(1, &text, limits).unwrap();
+        assert!(own.placed[1].is_none() && own.report(1).is_none() && !encode(&mut own, 0..4096));
+        // images without their places in the prompt end the request and leave nothing
+        own.images.inputs.bring(1, vec![image(1)]);
+        assert!(own.begin(1, &prompt, limits).is_err());
+        assert!(own.placed[1].is_none() && own.report(1).is_none());
+        // a request that is refused leaves the lane what the next one needs
+        own.images.inputs.bring(1, vec![image(1), image(2)]);
+        own.begin(1, &prompt, limits).unwrap();
+        assert_eq!(value(&own, 1496), Some((4, 2)));
     }
 
     #[test]

@@ -9,7 +9,7 @@ use super::qwen3::prefix_cache::{pixel_digest, ImageId};
 use super::EngineConfig;
 use crate::audio::ClipFeatures;
 use crate::fp8::f32_to_bf16_rne;
-use std::io::{self, Write};
+use std::{borrow::Borrow, io::{self, Write}};
 
 /// One clip: `tokens` rows of input values.
 #[derive(Clone, Debug, PartialEq)]
@@ -124,7 +124,7 @@ impl Link {
 
 /// The clips of a prompt as the table of kept prompts compares them: a clip has no token grid, so
 /// none equals an image.
-pub(super) fn clip_ids(clips: &[Clip], runs: &[(usize, usize)]) -> Vec<ImageId> {
+pub(super) fn clip_ids(clips: &[impl Borrow<Clip>], runs: &[(usize, usize)]) -> Vec<ImageId> {
     let id = |(c, &(start, len)): (&Clip, &(usize, usize))| ImageId {
         start: start as u64,
         len: len as u64,
@@ -132,7 +132,7 @@ pub(super) fn clip_ids(clips: &[Clip], runs: &[(usize, usize)]) -> Vec<ImageId> 
         cols: 0,
         pixels: pixel_digest(&c.values, (c.tokens, 0)),
     };
-    clips.iter().zip(runs).map(id).collect()
+    clips.iter().map(Borrow::borrow).zip(runs).map(id).collect()
 }
 
 #[cfg(test)]

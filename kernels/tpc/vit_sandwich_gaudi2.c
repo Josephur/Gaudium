@@ -1,29 +1,31 @@
 // vit_sandwich: a sublayer's output normed and added to the residual stream, and the norm the next sublayer reads.
-//  x' = x + rms(y) g1,   h = bf16(rms(x') g2),   rms(v) = v / sqrt(mean(v^2) + eps)
-//  in0 x f32 {C, N}   in1 y bf16 {C, N}   in2 g1, in3 g2 f32 {C}   out0 x' f32 {C, N}   out1 h bf16 {C, N}
-//  every f32 tensor in the lane order of converted vectors; C a multiple of 128.   scalar: eps (f32 bits).   index space {N}
+//  x' = x + rms(y) g1,   h = rms(x') g2,   rms(v) = v / sqrt(mean(v^2) + eps)
+//  in0 x f32 {C, N}   in1 y f32 {C, 2 N}: the results of a row's two parts   in2 g1, in3 g2 f32 {C}   out0 x' f32 {C, N}   out1 h bf16 {C, 2 N}: hi, then lo (vit_parts.h)
+//  every f32 tensor but y in the lane order of converted vectors; C a multiple of 128.   scalars: eps (f32 bits), rows: N, or 0 with one row y {C} for all n.   index space {N}
 //  -DCLIP: y is held inside pair `at` of the table bounds f32 {64} (clip_bounds.h), read behind g2, and h inside pair at + 1.
 //  scalar: at, the last
 #include "vit_common.h"
+#include "vit_parts.h"
 #include "clip_bounds.h"
 __local__ float64 X[40];
 #ifdef CLIP
-void main(tensor x, tensor y, tensor g1, tensor g2, tensor bounds, tensor xo, tensor h, int eps_bits, int at)
+void main(tensor x, tensor y, tensor g1, tensor g2, tensor bounds, tensor xo, tensor h, int eps_bits, int rows, int at)
 #else
-void main(tensor x, tensor y, tensor g1, tensor g2, tensor xo, tensor h, int eps_bits)
+void main(tensor x, tensor y, tensor g1, tensor g2, tensor xo, tensor h, int eps_bits, int rows)
 #endif
 {
     const int5 idx = get_index_space_offset();
     const int5 isz = get_index_space_size();
-    const int C = get_dim_size(x, 0);
+    const int N = get_dim_size(x, 1), C = get_dim_size(x, 0);
     const float eps = *(float*)&eps_bits, invc = 1.0f / (float)C;
     LANE_PATTERNS
+    PAIR_PATTERNS
     CLIP_BOUNDS(y, at)
     CLIP_BOUNDS(h, at + 1)
     for (int n = idx[0]; n < idx[0] + isz[0]; ++n) {
         float64 a0 = 0.f, a1 = 0.f;
         for (int k = 0; k < C; k += 128) {
-            float128 d = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(((int5){k, n, 0, 0, 0}), y));
+            float128 d = LD_SUM(((int5){k, rows ? n : 0, 0, 0, 0}), y, rows);
             d.v1 = CLIP_TO(y, d.v1); d.v2 = CLIP_TO(y, d.v2);
             X[k >> 6] = d.v1; X[(k >> 6) + 1] = d.v2;
             a0 = a0 + d.v1 * d.v1; a1 = a1 + d.v2 * d.v2;
@@ -45,7 +47,7 @@ void main(tensor x, tensor y, tensor g1, tensor g2, tensor xo, tensor h, int eps
             o.v1 = X[k >> 6] * t * v_f32_ld_tnsr_b(((int5){k, 0, 0, 0, 0}), g2);
             o.v2 = X[(k >> 6) + 1] * t * v_f32_ld_tnsr_b(((int5){k + 64, 0, 0, 0, 0}), g2);
             o.v1 = CLIP_TO(h, o.v1); o.v2 = CLIP_TO(h, o.v2);
-            v_bf16_st_tnsr(((int5){k, n, 0, 0, 0}), h, v_convert_f32_to_bf16_all_b(o));
+            ST_PARTS(((int5){k, n, 0, 0, 0}), h, N, o)
         }
     }
 }

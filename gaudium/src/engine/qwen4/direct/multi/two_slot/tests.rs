@@ -221,10 +221,10 @@ fn both_steps_lower_with_real_routed_dispatch_head_outputs_and_optional_taps() {
                                 );
                             }
                         }
-                        if matches!(p.file, rows::PLAN | rows::PLAN8) {
+                        if rows::publishes(p.file) {
                             plan_publishers += 1;
                             assert_eq!(
-                                p.file == rows::PLAN8,
+                                p.file == rows::PLAN8_FROM,
                                 step == TwoSlotStep::Verify4
                             );
                         }

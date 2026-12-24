@@ -16,6 +16,8 @@ use g2cf_exec::{
 };
 
 pub(crate) mod group;
+pub(crate) mod pieces;
+pub(crate) mod routes;
 pub(crate) mod rows;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -39,7 +41,7 @@ impl SlotShape {
     pub(crate) const TALL: Self = Self { rows: 64, per_list: 64 };
 
     /// A shape the grouping programs and the list descriptors serve.
-    // TODO(rusty-bends-overhaul): rows <= MAX_COMPACT_ROWS = 64 and a power of two, so firmware
+    // TODO(rusty-bends-overhaul): rows is a power of two of at most 64 (the SDK takes up to 128), so firmware
     // never clips a slot below what the grouping program put in it, and a list has the 64 words
     // that one descriptor list of both expert products reads.
     pub(crate) const fn new(rows: u64, per_list: u64) -> Option<Self> {
@@ -256,9 +258,32 @@ pub(crate) struct Layer {
     /// The step's row control, whose top byte counts its real rows, for a pass that leaves out the
     /// padded ones ([`group::t64_route_trim`]): BF16 banks and 64 rows only.
     pub real_rows: Option<Span>,
+    /// The step's token lines ([`ROW_LINE`] words a row), for a pass of up to 64 rows in which a row
+    /// may take the routes of another ([`routes_from`]).
+    pub rows_from: Option<Span>,
     pub own: Buffers,
     /// [`Pass::line_bytes`] bytes of the pass alone.
     pub lines: Option<Span>,
+}
+
+/// Words of a row's token line: its id, and the word of [`routes_from`].
+pub(crate) const ROW_LINE: u32 = 32;
+
+/// For every row of a step, the second word of its token line, from `live`: which rows have a result
+/// that is read.
+///
+/// A slot of the pass reads its expert's matrices however few rows it holds, so a row that nobody
+/// reads costs as much as any other while it goes to experts of its own. It takes the routes of a
+/// live row instead, and those fill up the slots that the live rows opened. The rows are dealt out in
+/// turn, so no live row's experts get a second slot before all have more rows.
+///
+/// Zero keeps the row's own routes, as in the lines of a step that knows nothing of this.
+// TODO(rusty-bends-overhaul): a live row keeps its own routes, and a dead one takes those of a live
+// row while there is one.
+pub(crate) fn routes_from(live: &[bool]) -> Vec<u32> {
+    let rows: Vec<u32> = (1..).zip(live).filter(|(_, live)| **live).map(|(row, _)| row).collect();
+    let mut turn = rows.iter().copied().cycle();
+    live.iter().map(|&live| if live { 0 } else { turn.next().unwrap_or(0) }).collect()
 }
 
 /// One operation of a pass.
@@ -282,6 +307,12 @@ impl Step {
             let views: Vec<_> = args.iter().map(|a| (&a.size, a.buffer.bytes())).collect();
             format!("{}: {e}, tensors={views:?}", p.file)
         })?;
+        Ok(Self::Kernel(p, args, scalars))
+    }
+
+    /// A checked launch of `p` with scalars of its caller.
+    fn scaled(p: Pinned, args: Vec<Tensor>, scalars: Vec<u32>) -> Result<Self> {
+        (p.spec.validate)(&args, &scalars, &p.space).map_err(|e| format!("{}: {e}", p.file))?;
         Ok(Self::Kernel(p, args, scalars))
     }
 }
@@ -308,7 +339,8 @@ const WIDE_SWIGLU_FP8: &str = "direct_swiglup_fp8_gaudi2.o";
 
 /// Whether the scalar of a program is the coordinate of a slot word.
 fn addresses_words(file: &str) -> bool {
-    matches!(file, rows::PLAN | rows::PLAN8 | group::COPY | rows::SWIGLU_FP8 | WIDE_SWIGLU_FP8)
+    rows::publishes(file)
+        || matches!(file, pieces::PLAN_FILE | group::COPY | rows::SWIGLU_FP8 | WIDE_SWIGLU_FP8)
 }
 
 /// The slot words that a publishing program writes in a step whose rows, or the first eight of
@@ -316,11 +348,11 @@ fn addresses_words(file: &str) -> bool {
 pub(crate) fn published(file: &str, width: rows::Rows) -> Result<Option<U32Slice>> {
     Ok(match file {
         group::COPY => Some(group::SLICE),
-        rows::PLAN | rows::PLAN8 if (file == rows::PLAN8) != (width.get() == rows::MAX_ROWS) => {
+        _ if !rows::publishes(file) => None,
+        _ if matches!(file, rows::PLAN8 | rows::PLAN8_FROM) != (width.get() == rows::MAX_ROWS) => {
             return Err("wrong publisher width".into())
         }
-        rows::PLAN | rows::PLAN8 => Some(width.slice()),
-        _ => None,
+        _ => Some(width.slice()),
     })
 }
 
@@ -380,6 +412,20 @@ mod tests {
             let n = 8 * rows;
             let worst = (1..=n.min(256)).map(|d| d - 1 + (n - d + 1).div_ceil(slot_rows)).max().unwrap();
             assert!(worst <= p.slots() && p.slots() <= 64 * p.lists(), "{p:?}: {worst}");
+        }
+    }
+
+    #[test]
+    fn a_row_that_nobody_reads_takes_the_routes_of_one_that_is_read() {
+        assert_eq!(routes_from(&[true; 4]), [0; 4]);
+        assert_eq!(routes_from(&[false; 4]), [0; 4]);
+        assert_eq!(routes_from(&[true, false, false, true, false, false, true, false]), [0, 1, 4, 0, 7, 1, 0, 4]);
+        for mask in 1u32..1 << 8 {
+            let live: Vec<bool> = (0..8).map(|i| mask >> i & 1 == 1).collect();
+            for (row, from) in routes_from(&live).into_iter().enumerate() {
+                assert_eq!(live[row], from == 0, "{mask:b}");
+                assert!(from == 0 || live[from as usize - 1], "{mask:b}");
+            }
         }
     }
 
@@ -453,6 +499,7 @@ mod tests {
                     w3: take(code * (256 << 20)),
                     scales: fp8.then(|| [take(4 << 18), take(8 << 18)]),
                     real_rows: None,
+                    rows_from: None,
                     own: Buffers::cut(p, fp8, scratch).unwrap(),
                     lines: (p.line_bytes() > 0).then(|| take(p.line_bytes())),
                 };
@@ -477,6 +524,17 @@ mod tests {
                     }
                 }
                 assert_eq!(routed, storage.address() + 76 + 4 * p.route_words(), "T{t} fp8={fp8}");
+                // where a row may take the routes of another, every publisher reads the token lines last
+                layer.rows_from = Some(take(CACHE_LINE * t));
+                match lower(p, &layer, storage, 76) {
+                    Ok(from) => {
+                        assert!(t <= 64 && from.len() == steps.len(), "T{t} fp8={fp8}");
+                        let reads = |s: &Step| matches!(s, Step::Kernel(k, args, _) if (rows::publishes(k.file) || k.file == group::GROUP_FROM) && args.last().unwrap().buffer == layer.rows_from.unwrap());
+                        assert_eq!(from.iter().filter(|s| reads(s)).count(), match t { 9.. => 1, 8 => 2, _ => 1 } + usize::from(fp8 && t <= 8));
+                    }
+                    Err(e) => assert!(t > 64, "T{t} fp8={fp8}: {e}"),
+                }
+                layer.rows_from = None;
                 // the other precision's tensors, lines of another width and other routes are refused
                 let mut other = p;
                 other.routes = 4;

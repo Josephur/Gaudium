@@ -100,9 +100,12 @@ struct Limits {
     reason: Option<String>,
 }
 
+/// Sizes tried at once between the largest one admitted and the next one refused.
+const TRIES: u64 = 7;
+
 /// Offers the powers of two and `cap`, and finds the largest admitted size to one KV chunk.
 // TODO(rusty-bends-overhaul): `cap` is always offered, and `fits` was admitted.
-fn limits(cap: u64, admit: impl Fn(u64) -> Result<(), String>) -> Limits {
+fn limits(cap: u64, admit: impl Fn(u64) -> Result<(), String> + Sync) -> Limits {
     let mut stops: Vec<u64> =
         std::iter::successors(Some(KV_CHUNK), |n| n.checked_mul(2)).take_while(|&n| n < cap).collect();
     stops.push(cap);
@@ -117,11 +120,24 @@ fn limits(cap: u64, admit: impl Fn(u64) -> Result<(), String>) -> Limits {
         }
     }
     if let Some((next, why)) = refused.as_mut() {
+        // TODO(rusty-bends-overhaul): every round leaves `fits` admitted and `next` refused, both
+        // whole chunks, and closer together.
         while *next - fits > KV_CHUNK {
-            let mid = fits + (*next - fits) / 2 / KV_CHUNK * KV_CHUNK;
-            match admit(mid) {
-                Ok(()) => fits = mid,
-                Err(e) => (*next, *why) = (mid, e),
+            let chunks = (*next - fits) / KV_CHUNK;
+            let tries = TRIES.min(chunks - 1);
+            let sizes = (1..=tries).map(|i| fits + chunks * i / (tries + 1) * KV_CHUNK);
+            let answers: Vec<_> = std::thread::scope(|scope| {
+                let asked: Vec<_> = sizes.map(|n| (n, scope.spawn({ let admit = &admit; move || admit(n) }))).collect();
+                asked.into_iter().map(|(n, t)| (n, t.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))).collect()
+            });
+            for (n, answer) in answers {
+                match answer {
+                    Ok(()) => fits = n,
+                    Err(e) => {
+                        (*next, *why) = (n, e);
+                        break;
+                    }
+                }
             }
         }
     }
@@ -134,18 +150,20 @@ pub(super) fn describe(state: &AppState, base: &ServerConfig, id: &str) -> Resul
     let m = &state.models[idx];
     let hbm = card_hbm();
     let cap = cap_of(base, &m.id, offered(base, &m.id, &m.dir));
-    let planned = std::cell::Cell::new(true);
+    let planned = AtomicBool::new(true);
     // (what each size it tries would leave out is no news: no load has that size)
-    let l = crate::engine::quietly(|| limits(cap, |n| {
+    let l = limits(cap, |n| crate::engine::quietly(|| {
         let (cfg, _) = with(base, &m.id, n)?;
-        check_on(&cfg, &m.id, hbm).map(|full| planned.set(planned.get() && full))
+        let full = check_on(&cfg, &m.id, hbm)?;
+        planned.fetch_and(full, Ordering::Relaxed);
+        Ok(())
     }));
     Ok(format!(
         r#"{{"id":{},"step":{KV_CHUNK},"model":{cap},"stops":[{}],"fits":{},"planned":{},"reason":{}}}"#,
         jq(&m.id),
         l.stops.iter().map(u64::to_string).collect::<Vec<_>>().join(","),
         l.fits,
-        planned.get() && hbm.is_some(),
+        planned.load(Ordering::Relaxed) && hbm.is_some(),
         l.reason.as_deref().map_or("null".into(), jq)
     ))
 }
@@ -159,6 +177,9 @@ fn every_size_up_to_the_models_own_limit_is_offered() {
     let some = limits(256 * k, under(41 * k + 5));
     assert_eq!((some.stops.last(), some.fits), (Some(&(256 * k)), 41 * k), "the model's limit stays on offer");
     assert_eq!(some.reason, Some(format!("{} needs memory", 42 * k)), "the reason is the next chunk's own");
+    for top in 0..=70 {
+        assert_eq!(limits(64 * k, under(top * k)).fits, top.min(64) * k);
+    }
     let none = limits(4 * k, |_| Err("no".into()));
     assert_eq!(none, Limits { stops: vec![k, 2 * k, 4 * k], fits: 0, reason: Some("no".into()) });
     assert_eq!(limits(k, under(k)), Limits { stops: vec![k], fits: k, reason: None });

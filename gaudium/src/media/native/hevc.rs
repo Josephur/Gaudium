@@ -4,11 +4,13 @@
 
 use std::sync::Arc;
 
-use super::bits::{units, Bits};
+use super::bits::{payload, units, Bits};
 use super::mem::Span;
 use super::picture::{Frame, Frames, Shape, Window, MAX_SIDE};
 use super::regs::{self, base, hevc as f, Field, Regs};
 use super::{Coded, Host, Look};
+use crate::media::mp4::Mp4VideoTrack;
+use crate::media::soft::hevc_header;
 use crate::media::Colour;
 
 const SLOTS: usize = 16;
@@ -37,13 +39,13 @@ const DEFAULT_8X8: [[u8; 64]; 2] = [
 
 /// Scaling lists by block size (4, 8, 16, 32) and matrix, in scan order, with the DC factors.
 #[derive(Clone, Debug, PartialEq)]
-struct Scaling {
-    lists: [[[u8; 64]; 6]; 4],
-    dc: [[u8; 6]; 4],
+pub(in crate::media) struct Scaling {
+    pub lists: [[[u8; 64]; 6]; 4],
+    pub dc: [[u8; 6]; 4],
 }
 
 impl Scaling {
-    fn defaults() -> Self {
+    pub fn defaults() -> Self {
         let [a, b] = DEFAULT_8X8;
         let large = [a, a, a, b, b, b];
         Self { lists: [[[16; 64]; 6], large, large, large], dc: [[16; 6]; 4] }
@@ -101,16 +103,16 @@ impl Scaling {
 }
 
 /// Up-right diagonal scan of an n x n block (clause 6.5.3).
-fn up_right(n: usize) -> impl Iterator<Item = (usize, usize)> {
+pub(in crate::media) fn up_right(n: usize) -> impl Iterator<Item = (usize, usize)> {
     (0..2 * n - 1).flat_map(move |d| (0..=d).map(move |x| (x, d - x)).filter(move |&(x, y)| x < n && y < n))
 }
 
 /// A short-term reference picture set: order distance and whether the current picture uses it,
 /// nearest first, earlier pictures then later ones.
 #[derive(Clone, Debug, Default, PartialEq)]
-struct ShortSet {
-    before: Vec<(i32, bool)>,
-    after: Vec<(i32, bool)>,
+pub(in crate::media) struct ShortSet {
+    pub before: Vec<(i32, bool)>,
+    pub after: Vec<(i32, bool)>,
 }
 
 impl ShortSet {
@@ -157,38 +159,54 @@ impl ShortSet {
     }
 }
 
+/// Blocks whose samples are stored as they are.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::media) struct Raw {
+    /// Bits of a luma and of a chroma sample.
+    pub depth: [u32; 2],
+    /// Smallest and largest coding block, as powers of two.
+    pub sizes: [u32; 2],
+    /// No filter changes their samples.
+    pub unfiltered: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
-struct Sps {
-    width: u32,
-    height: u32,
-    window: Window,
-    depth: u32,
-    poc_len: u32,
-    reorder: usize,
-    min_cb: u32,
-    ctb: u32,
-    min_tb: u32,
-    max_tb: u32,
-    inter_depth: u32,
-    intra_depth: u32,
-    scaling: Option<Scaling>,
-    amp: bool,
-    sao: bool,
-    sets: Vec<ShortSet>,
+pub(in crate::media) struct Sps {
+    pub profile: u32,
+    pub width: u32,
+    pub height: u32,
+    pub window: Window,
+    /// Bits of a luma and of a chroma sample.
+    pub depth: [u32; 2],
+    pub poc_len: u32,
+    pub reorder: usize,
+    pub min_cb: u32,
+    pub ctb: u32,
+    pub min_tb: u32,
+    pub max_tb: u32,
+    pub inter_depth: u32,
+    pub intra_depth: u32,
+    pub scaling: Option<Scaling>,
+    pub amp: bool,
+    pub sao: bool,
+    pub raw: Option<Raw>,
+    pub sets: Vec<ShortSet>,
     /// Order bits and use of the long-term pictures a slice can name by number.
-    long: Option<Vec<(u32, bool)>>,
-    temporal_mvp: bool,
-    strong_intra: bool,
-    colour: Colour,
+    pub long: Option<Vec<(u32, bool)>>,
+    pub temporal_mvp: bool,
+    pub strong_intra: bool,
+    pub colour: Colour,
     /// The stream has no temporal layers.
     one_layer: bool,
 }
 
 impl Sps {
-    fn read(b: &mut Bits) -> Result<(usize, Self), String> {
+    pub fn read(b: &mut Bits) -> Result<(usize, Self), String> {
         b.skip(4)?;
         let sub_layers = b.u(3)?;
-        b.skip(1 + 88 + 8)?;
+        b.skip(1 + 3)?;
+        let profile = b.u(5)?;
+        b.skip(80 + 8)?;
         let mut present = Vec::new();
         for _ in 0..sub_layers {
             present.push((b.flag()?, b.flag()?));
@@ -217,9 +235,9 @@ impl Sps {
         }
         // The output unit starts at even positions.
         let window = Window { x: l & !1, y: t & !1, width: width - r - (l & !1), height: height - u - (t & !1) };
-        let depth = 8 + b.ue_max(8, "bit depth")?;
-        if 8 + b.ue_max(8, "bit depth")? != depth || depth > 10 {
-            return Err("HEVC with more than 10 bits, or with unequal depths".into());
+        let depth = [8 + b.ue_max(8, "bit depth")?, 8 + b.ue_max(8, "bit depth")?];
+        if depth.iter().any(|&d| d > 10) {
+            return Err("HEVC with more than 10 bits".into());
         }
         let poc_len = 4 + b.ue_max(12, "picture order length")?;
         let all = b.flag()?;
@@ -235,7 +253,7 @@ impl Sps {
         let max_tb = min_tb + b.ue_max(3, "transform block")?;
         let inter_depth = b.ue_max(4, "transform depth")?;
         let intra_depth = b.ue_max(4, "transform depth")?;
-        if !(4..=6).contains(&ctb) || max_tb > 5 || width % (1 << min_cb) != 0 || height % (1 << min_cb) != 0 {
+        if !(4..=6).contains(&ctb) || max_tb > ctb.min(5) || min_tb >= min_cb || width % (1 << min_cb) != 0 || height % (1 << min_cb) != 0 {
             return Err("HEVC block sizes do not fit the picture".into());
         }
         let mut scaling = None;
@@ -244,8 +262,15 @@ impl Sps {
         }
         let amp = b.flag()?;
         let sao = b.flag()?;
+        let mut raw = None;
         if b.flag()? {
-            return Err("HEVC with PCM blocks".into());
+            let depths = [1 + b.u(4)?, 1 + b.u(4)?];
+            let least = 3 + b.ue_max(2, "size of raw blocks")?;
+            let r = Raw { depth: depths, sizes: [least, least + b.ue_max(2, "size of raw blocks")?], unfiltered: b.flag()? };
+            if depths[0] > depth[0] || depths[1] > depth[1] || r.sizes[1] > ctb.min(5) {
+                return Err("HEVC with raw blocks that do not fit".into());
+            }
+            raw = Some(r);
         }
         let mut sets = Vec::new();
         for _ in 0..b.ue_max(64, "reference sets")? {
@@ -260,6 +285,7 @@ impl Sps {
             long = Some(l);
         }
         let mut s = Self {
+            profile,
             width,
             height,
             window,
@@ -275,6 +301,7 @@ impl Sps {
             scaling,
             amp,
             sao,
+            raw,
             sets,
             long,
             temporal_mvp: b.flag()?,
@@ -282,34 +309,72 @@ impl Sps {
             colour: Colour::VIDEO,
             one_layer: sub_layers == 0,
         };
-        // A damaged usability block costs only the colours.
-        if b.flag().unwrap_or(false) {
-            s.colour = b.video_signal().unwrap_or(s.colour);
+        if b.flag()? {
+            s.colour = b.video_signal()?;
+            if b.flag()? {
+                b.ue_max(5, "chroma position")?;
+                b.ue_max(5, "chroma position")?;
+            }
+            b.skip(1)?;
+            if b.flag()? {
+                return Err("interlaced HEVC (its pictures are fields)".into());
+            }
         }
         Ok((id, s))
     }
 
-    fn shape(&self) -> Shape {
-        let motion = self.width.div_ceil(64) as usize * self.height.div_ceil(64) as usize * 256;
-        Shape { width: self.width.next_multiple_of(8), height: self.height.next_multiple_of(8), depth: self.depth, motion }
+    /// What only the processor takes. `None` when a decoder core may have the stream.
+    fn for_card(&self) -> Option<String> {
+        if self.depth[0] != self.depth[1] {
+            return Some("HEVC with unequal bit depths".into());
+        }
+        self.raw.map(|_| "HEVC with PCM blocks".into())
     }
 
-    fn ctbs(&self) -> (u32, u32) {
+    fn shape(&self) -> Shape {
+        let motion = self.width.div_ceil(64) as usize * self.height.div_ceil(64) as usize * 256;
+        Shape { width: self.width.next_multiple_of(8), height: self.height.next_multiple_of(8), depth: self.depth[0], motion }
+    }
+
+    /// Whether no other picture refers to this one: the lowest layer, marked so.
+    pub fn unused(&self, h: &Slice) -> bool {
+        self.one_layer && h.kind < 16 && h.kind % 2 == 0
+    }
+
+    pub fn ctbs(&self) -> (u32, u32) {
         (self.width.div_ceil(1 << self.ctb), self.height.div_ceil(1 << self.ctb))
     }
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum Tiles {
+pub(in crate::media) enum Tiles {
     One,
     Even(u32, u32),
     Sizes(Vec<u32>, Vec<u32>),
 }
 
 impl Tiles {
+    /// Where in the stream the block comes that has number `at` in rows over the picture.
+    fn in_stream(&self, (w, h): (u32, u32), at: u32) -> Result<u32, String> {
+        let (cols, rows) = self.sizes((w, h))?;
+        // The start and size of the tile that holds a column or row.
+        let around = |sizes: &[u32], v: u32| {
+            let mut from = 0;
+            for n in sizes {
+                if v < from + n {
+                    return Ok((from, *n));
+                }
+                from += n;
+            }
+            Err("damaged HEVC: a slice outside of the picture".to_string())
+        };
+        let ((x, wide), (y, high)) = (around(&cols, at % w)?, around(&rows, at / w)?);
+        Ok(y * w + x * high + (at / w - y) * wide + at % w - x)
+    }
+
     /// Column widths and row heights in coding tree blocks (clause 6.5.1).
     // TODO(rusty-bends-overhaul): the sizes are positive and add up to the picture.
-    fn sizes(&self, (w, h): (u32, u32)) -> Result<(Vec<u32>, Vec<u32>), String> {
+    pub fn sizes(&self, (w, h): (u32, u32)) -> Result<(Vec<u32>, Vec<u32>), String> {
         let even = |n: u32, of: u32| (0..n).map(|i| (i + 1) * of / n - i * of / n).collect::<Vec<_>>();
         let rest = |v: &[u32], of: u32| {
             let used: u32 = v.iter().sum();
@@ -326,39 +391,39 @@ impl Tiles {
 }
 
 #[derive(Clone, Debug)]
-struct Pps {
-    sps: usize,
-    dependent: bool,
-    output_flag: bool,
-    extra_bits: u32,
-    sign_hiding: bool,
-    cabac_init: bool,
-    refs: [u32; 2],
-    init_qp: i32,
-    const_intra: bool,
-    transform_skip: bool,
-    cu_qp_delta: Option<u32>,
-    chroma_qp: [i32; 2],
-    slice_chroma_qp: bool,
-    weight_pred: bool,
-    weight_bipred: bool,
-    bypass: bool,
-    tiles: Tiles,
-    entropy_sync: bool,
-    filter_tile_edges: bool,
-    filter_slice_edges: bool,
-    filter_control: bool,
-    filter_override: bool,
-    filter_off: bool,
-    beta_tc: [i32; 2],
-    scaling: Option<Scaling>,
-    list_change: bool,
-    parallel_merge: u32,
-    header_extension: bool,
+pub(in crate::media) struct Pps {
+    pub sps: usize,
+    pub dependent: bool,
+    pub output_flag: bool,
+    pub extra_bits: u32,
+    pub sign_hiding: bool,
+    pub cabac_init: bool,
+    pub refs: [u32; 2],
+    pub init_qp: i32,
+    pub const_intra: bool,
+    pub transform_skip: bool,
+    pub cu_qp_delta: Option<u32>,
+    pub chroma_qp: [i32; 2],
+    pub slice_chroma_qp: bool,
+    pub weight_pred: bool,
+    pub weight_bipred: bool,
+    pub bypass: bool,
+    pub tiles: Tiles,
+    pub entropy_sync: bool,
+    pub filter_tile_edges: bool,
+    pub filter_slice_edges: bool,
+    pub filter_control: bool,
+    pub filter_override: bool,
+    pub filter_off: bool,
+    pub beta_tc: [i32; 2],
+    pub scaling: Option<Scaling>,
+    pub list_change: bool,
+    pub parallel_merge: u32,
+    pub header_extension: bool,
 }
 
 impl Pps {
-    fn read(b: &mut Bits) -> Result<(usize, Self), String> {
+    pub fn read(b: &mut Bits) -> Result<(usize, Self), String> {
         let id = b.ue_max(63, "PPS number")? as usize;
         let mut p = Self {
             sps: b.ue_max(15, "SPS number")? as usize,
@@ -421,31 +486,41 @@ impl Pps {
     }
 }
 
-#[derive(Clone, Debug)]
-struct Slice {
-    pps: usize,
-    kind: u8,
-    temporal_id: u8,
-    shown: bool,
-    poc_lsb: i32,
-    set: ShortSet,
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::media) struct Slice {
+    pub pps: usize,
+    pub kind: u8,
+    /// 0 for B, 1 for P, 2 for I.
+    pub predicts: u32,
+    pub temporal_id: u8,
+    pub shown: bool,
+    pub poc_lsb: i32,
+    pub set: ShortSet,
     /// Order (whole, or only its low bits) and use of the long-term references.
-    long: Vec<(i32, bool, bool)>,
+    pub long: Vec<(i32, bool, bool)>,
     /// Bits from the output flag to the end of the reference set; the core reads around them.
     skip: u32,
+    /// The unit before it ends a sequence.
+    pub restart: bool,
 }
 
 impl Slice {
-    fn idr(&self) -> bool {
+    pub fn idr(&self) -> bool {
         matches!(self.kind, 19 | 20)
     }
 
-    fn random_access(&self) -> bool {
+    /// Whether two slices say the same where all slices of a picture must.
+    pub fn same_picture(&self, other: &Self) -> bool {
+        let common = |s: &Self| (s.pps, s.kind, s.temporal_id, s.shown, s.poc_lsb, s.skip);
+        common(self) == common(other) && self.set == other.set && self.long == other.long
+    }
+
+    pub fn random_access(&self) -> bool {
         (16..=23).contains(&self.kind)
     }
 
     /// Reads the first slice of a picture; `None` when the unit continues one.
-    fn read(unit: &[u8], sps: &[Option<Sps>], pps: &[Option<Pps>]) -> Result<Option<Self>, String> {
+    fn first(unit: &[u8], sets: &Sets) -> Result<Option<Self>, String> {
         let kind = unit[0] >> 1 & 63;
         let b = &mut Bits::new(unit.get(2..).ok_or("empty slice")?, HEADER);
         if !b.flag()? {
@@ -455,24 +530,31 @@ impl Slice {
             b.skip(1)?;
         }
         let id = b.ue_max(63, "PPS number")? as usize;
-        let p = pps[id].as_ref().ok_or("slice names a missing PPS")?;
-        let s = sps[p.sps].as_ref().ok_or("slice names a missing SPS")?;
+        let (p, s) = sets.of(id)?;
+        Self::read(b, [unit[0], unit[1]], id, p, s).map(Some)
+    }
+
+    /// Reads the part of a header that all slices of a picture share, from the reserved bits to the
+    /// reference set. `start`: the two bytes of the unit header.
+    pub fn read(b: &mut Bits, start: [u8; 2], pps: usize, p: &Pps, s: &Sps) -> Result<Self, String> {
         b.skip(p.extra_bits)?;
-        b.ue_max(2, "slice type")?;
+        let predicts = b.ue_max(2, "slice type")?;
         let at = b.pos();
         let shown = !p.output_flag || b.flag()?;
         let mut h = Self {
-            pps: id,
-            kind,
-            temporal_id: (unit[1] & 7).saturating_sub(1),
+            pps,
+            kind: start[0] >> 1 & 63,
+            predicts,
+            temporal_id: (start[1] & 7).saturating_sub(1),
             shown,
             poc_lsb: 0,
             set: ShortSet::default(),
             long: Vec::new(),
             skip: (b.pos() - at) as u32,
+            restart: false,
         };
         if h.idr() {
-            return Ok(Some(h));
+            return Ok(h);
         }
         h.poc_lsb = b.u(s.poc_len)? as i32;
         if b.flag()? {
@@ -508,48 +590,43 @@ impl Slice {
             }
         }
         h.skip = (b.pos() - at) as u32;
-        Ok(Some(h))
+        Ok(h)
     }
 }
 
-#[derive(Clone)]
-struct Ref {
-    frame: Arc<Frame>,
-    poc: i32,
-    long: bool,
-}
-
-/// State of one HEVC stream.
-pub(super) struct Stream {
+/// The parameter sets of a stream.
+pub(in crate::media) struct Sets {
     sps: Vec<Option<Sps>>,
     pps: Vec<Option<Pps>>,
-    frames: Option<Frames>,
-    slots: [Option<Ref>; SLOTS],
-    prev_poc: i32,
-    /// Pictures that lean on what came before the last entry point are left out.
-    skip_leading: bool,
-    started: bool,
+    /// The next picture starts a new sequence.
+    ended: bool,
 }
 
-impl Stream {
+impl Sets {
     pub fn new() -> Self {
-        Self {
-            sps: vec![None; 16],
-            pps: vec![None; 64],
-            frames: None,
-            slots: std::array::from_fn(|_| None),
-            prev_poc: 0,
-            skip_leading: false,
-            started: false,
-        }
+        Self { sps: vec![None; 16], pps: vec![None; 64], ended: false }
     }
 
-    /// Decodes one access unit.
-    pub fn decode(&mut self, host: &mut Host, packet: &[u8]) -> Result<Option<Coded>, String> {
+    /// The parameter sets that a slice names, if they are of a kind that is decoded here.
+    // TODO(rusty-bends-overhaul): no picture is decoded with a sequence of another profile.
+    pub fn of(&self, pps: usize) -> Result<(&Pps, &Sps), String> {
+        let p = self.pps.get(pps).and_then(Option::as_ref).ok_or("slice names a missing PPS")?;
+        let s = self.sps[p.sps].as_ref().ok_or("slice names a missing SPS")?;
+        if s.profile > 3 {
+            return Err("HEVC of another profile than Main and Main 10".into());
+        }
+        Ok((p, s))
+    }
+
+    /// Takes the parameter sets of an access unit. Gives the header of its first slice and all slices.
+    pub fn read<'a>(&mut self, packet: &'a [u8]) -> Result<Option<(Slice, Vec<&'a [u8]>)>, String> {
         let mut slices: Vec<&[u8]> = Vec::new();
         let mut first: Option<Slice> = None;
-        for u in units(packet).into_iter().filter(|u| u.len() > 2 && u[0] & 1 == 0 && u[1] >> 3 == 0) {
+        for u in units(packet).into_iter().filter(|u| u.len() > 1 && u[0] & 1 == 0 && u[1] >> 3 == 0) {
             match u[0] >> 1 & 63 {
+                // (The end of a sequence is a header and nothing else.)
+                36 | 37 => self.ended = true,
+                _ if u.len() == 2 => {}
                 33 => {
                     let (id, s) = Sps::read(&mut Bits::new(&u[2..], usize::MAX))?;
                     self.sps[id] = Some(s);
@@ -558,12 +635,12 @@ impl Stream {
                     let (id, p) = Pps::read(&mut Bits::new(&u[2..], usize::MAX))?;
                     self.pps[id] = Some(p);
                 }
-                36 | 37 => self.started = false,
                 0..=9 | 16..=21 => {
-                    if let Some(h) = Slice::read(u, &self.sps, &self.pps)? {
+                    if let Some(mut h) = Slice::first(u, self)? {
                         if first.is_some() {
                             return Err("two pictures in one packet".into());
                         }
+                        h.restart = std::mem::take(&mut self.ended);
                         first = Some(h);
                     } else if first.is_none() {
                         return Err("a picture without its first slice".into());
@@ -573,49 +650,122 @@ impl Stream {
                 _ => {}
             }
         }
-        let Some(h) = first else { return Ok(None) };
-        let pps = self.pps[h.pps].clone().ok_or("missing PPS")?;
-        let sps = self.sps[pps.sps].clone().ok_or("missing SPS")?;
-        // An entry point: nothing before it is referred to.
+        Ok(first.map(|h| (h, slices)))
+    }
+}
+
+/// Looks at every slice of a picture before a core or the processor decodes it: the headers must be
+/// whole and agree with the first one, the slices must come in order, and every reference that the
+/// picture uses must be there. `first` is the header as it was read, `near` the references.
+// TODO(rusty-bends-overhaul): no picture is decoded that uses a missing reference, or whose slices
+// contradict each other.
+fn check(sets: &Sets, first: &Slice, near: &[Vec<Named>; 2], units: &[&[u8]]) -> Result<(), String> {
+    let (p, s) = sets.of(first.pps)?;
+    if near.iter().flatten().any(|n| n.0.is_none()) {
+        return Err("a picture that is needed for a later one is missing".into());
+    }
+    let mut next = 0;
+    let mut temporal = None;
+    for u in units {
+        // (what makes a header longer in the stream than in the payload is at most half of it)
+        let start = u.get(2..).ok_or("empty slice")?;
+        let segment = hevc_header::read(&payload(&start[..start.len().min(2 * hevc_header::MOST)])?, [u[0], u[1]], sets)?;
+        let at = p.tiles.in_stream(s.ctbs(), segment.first as u32)?;
+        if at < next || next == 0 && at > 0 {
+            return Err("damaged HEVC: a slice is missing or out of order".into());
+        }
+        next = at + 1;
+        let Some(h) = segment.header else {
+            if temporal.is_none() {
+                return Err("damaged HEVC: a slice goes on that never began".into());
+            }
+            continue;
+        };
+        if !h.start.same_picture(first) || *temporal.get_or_insert(h.temporal) != h.temporal {
+            return Err("damaged HEVC: the slices of a picture do not agree".into());
+        }
+        if h.start.predicts != 2 && near[0].is_empty() {
+            return Err("a picture that is needed for a later one is missing".into());
+        }
+    }
+    Ok(())
+}
+
+/// A picture that later ones may refer to.
+#[derive(Clone)]
+pub(in crate::media) struct Ref<F> {
+    pub frame: F,
+    pub poc: i32,
+    pub long: bool,
+}
+
+/// What a picture means for the ones around it.
+pub(in crate::media) struct Turn {
+    pub poc: i32,
+    /// Nothing before it is referred to.
+    pub entry: bool,
+}
+
+/// A reference that a slice can use: its slot, or `None` when the picture is not there, its order, and
+/// whether it is a long-term one.
+pub(in crate::media) type Named = (Option<usize>, i32, bool);
+
+/// The pictures that later ones may refer to, and the state that picture order needs.
+pub(in crate::media) struct Dpb<F> {
+    pub slots: [Option<Ref<F>>; SLOTS],
+    prev_poc: i32,
+    /// Pictures that lean on what came before the last entry point are left out.
+    skip_leading: bool,
+    started: bool,
+    /// The parameters of the sequence, which only an entry point may change.
+    sequence: Option<Sps>,
+}
+
+impl<F: Clone> Dpb<F> {
+    pub fn new() -> Self {
+        Self { slots: std::array::from_fn(|_| None), prev_poc: 0, skip_leading: false, started: false, sequence: None }
+    }
+
+    /// Everything between a packet and its first block, for the core and the processor alike: what the
+    /// picture means, and the references it uses, after [`check`]. `None` when it cannot be decoded and is
+    /// not meant to be shown.
+    pub fn next(&mut self, sets: &Sets, h: &Slice, units: &[&[u8]]) -> Result<Option<(Turn, [Vec<Named>; 2])>, String> {
+        let s = sets.of(h.pps)?.1;
+        let Some(turn) = self.begin(s, h)? else { return Ok(None) };
+        let near = self.references(s, h, turn.poc);
+        check(sets, h, &near, units)?;
+        Ok(Some((turn, near)))
+    }
+
+    /// Prepares for the next picture.
+    fn begin(&mut self, s: &Sps, h: &Slice) -> Result<Option<Turn>, String> {
+        self.started &= !h.restart;
         let entry = h.random_access() && (!self.started || h.kind != 21);
         if entry {
             self.slots = std::array::from_fn(|_| None);
             self.skip_leading = true;
             self.started = true;
+            self.sequence = Some(s.clone());
         } else if h.random_access() {
             self.skip_leading = false;
         }
         if !self.started {
             return Err("the stream does not start with a key frame".into());
         }
+        if self.sequence.as_ref() != Some(s) {
+            return Err("damaged HEVC: the parameters change inside a sequence".into());
+        }
         if self.skip_leading && matches!(h.kind, 8 | 9) {
             return Ok(None);
         }
-        let poc = self.order(&sps, &h, entry);
-        let shape = sps.shape();
-        if self.frames.as_ref().is_none_or(|f| *f.shape() != shape) {
-            if !entry {
-                return Err("the picture size changes inside a sequence".into());
-            }
-            host.check_size(&shape, "HEVC", SMALL)?;
-            self.frames = Some(Frames::new(shape));
-        }
-        let lists = self.references(&sps, &h, poc);
-        let out = self.frames.as_mut().unwrap().take(host.mem())?;
-        // Pictures of the lowest layer that the stream marks as unused by others.
-        if !host.wanted && sps.one_layer && h.kind < 16 && h.kind % 2 == 0 {
-            return Ok(None);
-        }
-        let stream = host.stream(slices.iter().copied())?;
-        let mut r = self.regs(&sps, &pps, &h, poc, &out, stream, &lists)?;
-        self.tables(host, &sps, &pps, &mut r)?;
-        let pack = out.packer(shape.height, false, [9, 10])?;
-        let look = Look { win: sps.window, depth: sps.depth, grey: false, colour: sps.colour };
-        let frame = host.run(&mut r, look, Some(&pack))?;
+        Ok(Some(Turn { poc: self.order(s, h, entry), entry }))
+    }
+
+    /// Keeps a finished picture.
+    pub fn finish(&mut self, frame: F, poc: i32) {
         if let Some(s) = self.slots.iter_mut().find(|s| s.is_none()) {
-            *s = Some(Ref { frame: out, poc, long: false });
+            *s = Some(Ref { frame, poc, long: false });
         }
-        Ok(Some(Coded { frame: frame.filter(|_| h.shown), order: poc, first: entry, restart_after: false, reorder: sps.reorder }))
     }
 
     /// Order of the current picture (clause 8.3.1).
@@ -639,34 +789,37 @@ impl Stream {
         poc
     }
 
-    /// Applies the reference picture set (clause 8.3.2): drops what it does not name, and returns
-    /// the slots of the pictures that this one uses, for list 0 and list 1.
-    fn references(&mut self, s: &Sps, h: &Slice, poc: i32) -> [Vec<usize>; 2] {
+    /// Applies the reference picture set (clause 8.3.2): drops what it does not name, and returns the
+    /// pictures that this one uses, for list 0 and list 1.
+    fn references(&mut self, s: &Sps, h: &Slice, poc: i32) -> [Vec<Named>; 2] {
         let mask = (1i32 << s.poc_len) - 1;
-        let find = |slots: &[Option<Ref>; SLOTS], want: i32, low: bool| {
+        let find = |slots: &[Option<Ref<F>>; SLOTS], want: i32, low: bool| {
             slots.iter().position(|r| r.as_ref().is_some_and(|r| if low { r.poc & mask == want } else { r.poc == want }))
         };
         let mut keep = [false; SLOTS];
-        let [mut before, mut after, mut long]: [Vec<usize>; 3] = Default::default();
+        let [mut before, mut after, mut long]: [Vec<Named>; 3] = Default::default();
         for (value, whole, used) in &h.long {
             let want = if *whole { (poc & !mask).wrapping_add(*value) } else { *value };
-            if let Some(i) = find(&self.slots, want, !whole) {
+            let slot = find(&self.slots, want, !whole);
+            if let Some(i) = slot {
                 keep[i] = true;
                 if let Some(r) = &mut self.slots[i] {
                     r.long = true;
                 }
-                if *used {
-                    long.push(i);
-                }
+            }
+            if *used {
+                long.push((slot, slot.and_then(|i| self.slots[i].as_ref()).map_or(want, |r| r.poc), true));
             }
         }
         for (set, list) in [(&h.set.before, &mut before), (&h.set.after, &mut after)] {
             for (d, used) in set {
-                if let Some(i) = find(&self.slots, poc.wrapping_add(*d), false).filter(|&i| !keep[i]) {
+                let want = poc.wrapping_add(*d);
+                let slot = find(&self.slots, want, false).filter(|&i| !keep[i]);
+                if let Some(i) = slot {
                     keep[i] = true;
-                    if *used {
-                        list.push(i);
-                    }
+                }
+                if *used {
+                    list.push((slot, want, false));
                 }
             }
         }
@@ -676,6 +829,65 @@ impl Stream {
             }
         }
         [[&before[..], &after, &long].concat(), [&after[..], &before, &long].concat()]
+    }
+}
+
+/// Whether a file's video is one that a core takes: no parameter set asks for what only the
+/// processor does, and no picture is too small.
+pub(in crate::media) fn for_card(track: &Mp4VideoTrack, file: &[u8]) -> bool {
+    let fits = |u: &[u8]| {
+        u.first().is_none_or(|b| b >> 1 & 63 != 33)
+            || u.len() > 2
+                && Sps::read(&mut Bits::new(&u[2..], usize::MAX))
+                    .is_ok_and(|(_, s)| s.for_card().is_none() && s.shape().check("HEVC", SMALL, None).is_ok())
+    };
+    track.params.sps.iter().all(|u| fits(u))
+        && (0..track.samples.len()).all(|i| track.units(i, file).is_ok_and(|mut units| units.all(|u| u.is_ok_and(fits))))
+}
+
+/// State of one HEVC stream.
+pub(super) struct Stream {
+    sets: Sets,
+    frames: Option<Frames>,
+    dpb: Dpb<Arc<Frame>>,
+}
+
+impl Stream {
+    pub fn new() -> Self {
+        Self { sets: Sets::new(), frames: None, dpb: Dpb::new() }
+    }
+
+    /// Decodes one access unit.
+    pub fn decode(&mut self, host: &mut Host, packet: &[u8]) -> Result<Option<Coded>, String> {
+        let Some((h, slices)) = self.sets.read(packet)? else { return Ok(None) };
+        let (pps, sps) = self.sets.of(h.pps)?;
+        let (pps, sps) = (pps.clone(), sps.clone());
+        if let Some(why) = sps.for_card() {
+            return Err(format!("{why} is only for the processor (--vdec-cpu-hevc)"));
+        }
+        let Some((Turn { poc, entry }, near)) = self.dpb.next(&self.sets, &h, &slices)? else { return Ok(None) };
+        let shape = sps.shape();
+        if self.frames.as_ref().is_none_or(|f| *f.shape() != shape) {
+            if !entry {
+                return Err("the picture size changes inside a sequence".into());
+            }
+            host.check_size(&shape, "HEVC", SMALL)?;
+            self.frames = Some(Frames::new(shape));
+        }
+        let lists = near.map(|l| l.iter().filter_map(|n| n.0).collect::<Vec<_>>());
+        let out = self.frames.as_mut().unwrap().take(host.mem())?;
+        // Pictures of the lowest layer that the stream marks as unused by others.
+        if !host.wanted && sps.unused(&h) {
+            return Ok(None);
+        }
+        let stream = host.stream(slices.iter().copied())?;
+        let mut r = self.regs(&sps, &pps, &h, poc, &out, stream, &lists)?;
+        self.tables(host, &sps, &pps, &mut r)?;
+        let pack = out.packer(shape.height, false, [9, 10])?;
+        let look = Look { win: sps.window, depth: sps.depth[0], grey: false, colour: sps.colour };
+        let frame = host.run(&mut r, look, Some(&pack))?;
+        self.dpb.finish(out, poc);
+        Ok(Some(Coded { frame: frame.filter(|_| h.shown), order: poc, first: entry, restart_after: false, reorder: sps.reorder }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -709,8 +921,8 @@ impl Stream {
         r.flag(f::STRONG_INTRA, s.strong_intra);
         r.flag(f::WEIGHT_PRED, p.weight_pred);
         r.flag(f::WEIGHT_BIPRED, p.weight_bipred);
-        r.set(regs::DEPTH_Y, s.depth - 8);
-        r.set(regs::DEPTH_C, s.depth - 8);
+        r.set(regs::DEPTH_Y, s.depth[0] - 8);
+        r.set(regs::DEPTH_C, s.depth[1] - 8);
         r.flag(f::ENTRY, h.random_access());
         r.flag(f::FILTER_TILE_EDGES, p.filter_tile_edges);
         r.flag(f::FILTER_SLICE_EDGES, p.filter_slice_edges);
@@ -751,9 +963,9 @@ impl Stream {
         out.as_output(&mut r)?;
         // A slot without a picture points at one the core may read, so that a damaged stream
         // cannot send it anywhere else.
-        let spare = self.slots.iter().flatten().next().map_or(out, |d| &*d.frame);
+        let spare = self.dpb.slots.iter().flatten().next().map_or(out, |d| &*d.frame);
         let mut long = 0u32;
-        for (i, slot) in self.slots.iter().enumerate() {
+        for (i, slot) in self.dpb.slots.iter().enumerate() {
             slot.as_ref().map_or(spare, |d| &*d.frame).as_reference(&mut r, i)?;
             if let Some(d) = slot {
                 long |= u32::from(d.long) << (15 - i);
@@ -808,6 +1020,46 @@ mod tests {
     }
 
     #[test]
+    fn a_card_gets_no_stored_blocks_and_no_tiny_picture() {
+        // (32x32 with stored blocks)
+        let (stored, file) = crate::media::soft::small_hevc([90, 60]);
+        assert!(!for_card(&stored, &file));
+        // 64x64 and 32x32 without them.
+        let head = [0x42, 1, 1, 1, 0x60, 0, 0, 3, 0, 0x90, 0, 0, 3, 0, 0, 3, 0, 0x1e, 0xa0];
+        let with = |rest: &[u8]| {
+            let mut t = stored.clone();
+            t.params.sps[0] = [&head, rest].concat();
+            t
+        };
+        let good = with(&[0x20, 0x81, 0x05, 0xfd, 0x6f, 0x08, 0x20]);
+        assert!(for_card(&good, &file));
+        assert!(!for_card(&with(&[0x42, 0x08, 0x5f, 0xd6, 0xf0, 0x82]), &file));
+        // The set with stored blocks comes in the stream itself, before the last picture.
+        let mut sneaky = good.clone();
+        let sps = &stored.params.sps[0];
+        let unit = [&(sps.len() as u32).to_be_bytes()[..], sps].concat();
+        let last = good.samples[1].offset;
+        sneaky.samples[1].size += unit.len();
+        assert!(!for_card(&sneaky, &[&file[..last], &unit, &file[last..]].concat()));
+        assert!(!for_card(&good, &file[..file.len() - 1]));
+    }
+
+    #[test]
+    fn the_end_of_a_sequence_counts_for_the_next_picture() {
+        let (t, file) = crate::media::soft::small_hevc([90, 60]);
+        let unit = |s: &crate::media::mp4::Mp4Sample| [&[0, 0, 1][..], &file[s.offset + 4..s.offset + s.size]].concat();
+        let first = [&[0, 0, 1][..], &t.params.sps[0], &[0, 0, 1], &t.params.pps[0], &unit(&t.samples[0])].concat();
+        for (mark, restart) in [(&[][..], false), (&[0, 0, 1, 0x48, 0x01], true), (&[0, 0, 0, 1, 0x4a, 0x01], true)] {
+            let mut sets = Sets::new();
+            // Behind the picture before, as the standard wants it, or in front of the next one.
+            assert!(!sets.read(&[&first, mark].concat()).unwrap().unwrap().0.restart);
+            assert_eq!(sets.read(&unit(&t.samples[1])).unwrap().unwrap().0.restart, restart);
+            assert_eq!(sets.read(&[mark, &unit(&t.samples[1])].concat()).unwrap().unwrap().0.restart, restart);
+            assert!(!sets.read(&unit(&t.samples[1])).unwrap().unwrap().0.restart);
+        }
+    }
+
+    #[test]
     fn tile_sizes_cover_the_picture() {
         assert_eq!(Tiles::One.sizes((20, 12)).unwrap(), (vec![20], vec![12]));
         assert_eq!(Tiles::Even(3, 2).sizes((20, 12)).unwrap(), (vec![6, 7, 7], vec![6, 6]));
@@ -815,6 +1067,15 @@ mod tests {
         for bad in [Tiles::Even(21, 1), Tiles::Even(1, 13), Tiles::Sizes(vec![20], vec![3]), Tiles::Sizes(vec![2], vec![12])] {
             assert!(bad.sizes((20, 12)).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn blocks_are_counted_tile_by_tile() {
+        // Two columns of 2 and 3 blocks, two rows of 1 and 2.
+        let order = |t: &Tiles| (0..15).map(|at| t.in_stream((5, 3), at).unwrap()).collect::<Vec<_>>();
+        assert_eq!(order(&Tiles::Sizes(vec![2], vec![1])), [0, 1, 2, 3, 4, 5, 6, 9, 10, 11, 7, 8, 12, 13, 14]);
+        assert_eq!(order(&Tiles::One), (0..15).collect::<Vec<_>>());
+        assert!(Tiles::One.in_stream((5, 3), 15).is_err());
     }
 
     #[test]
@@ -845,6 +1106,125 @@ mod tests {
         // more pictures than the decoder has slots
         let many = "000001010 000001010".to_string() + &"11".repeat(20);
         assert!(ShortSet::read(&mut bits(&many), &[], false).is_err());
+    }
+
+    /// `ue`: an Exp-Golomb code as text.
+    fn ue(v: u32) -> String {
+        let bits = format!("{:b}", v + 1);
+        "0".repeat(bits.len() - 1) + &bits
+    }
+
+    /// A unit with a start code from its type and the text of its bits, whole with the last bit.
+    fn unit(kind: u8, text: &str) -> Vec<u8> {
+        let text = text.replace(' ', "") + "1";
+        let mut out = vec![0, 0, 1, kind << 1, 1];
+        for c in text.as_bytes().chunks(8) {
+            let byte = c.iter().enumerate().fold(0, |v, (i, &b)| v | (b - b'0') << (7 - i));
+            if byte < 4 && out.len() > 6 && out.ends_with(&[0, 0]) {
+                out.push(3);
+            }
+            out.push(byte);
+        }
+        out
+    }
+
+    /// The parameter sets of a video of 64x64 with blocks of 16x16, whose order has four bits.
+    fn parameters(profile: u32, field: bool, blocks: u32) -> Vec<u8> {
+        let head = format!("0000 000 1 000 {profile:05b} {:080b} {:08b}", 0, 30);
+        let size = [ue(0), ue(1), ue(64), ue(64), "0".into(), ue(0), ue(0), ue(0), "1".into(), ue(4), ue(0), ue(0)].concat();
+        let coding = [ue(0), ue(blocks), ue(0), ue(1), ue(0), ue(0), "0000".into(), ue(0), "000".into()].concat();
+        let usability = format!("1 0 0 0 0 0 {} 0 0 0 0", u8::from(field));
+        let sps = unit(33, &(head + &size + &coding + &usability + "0"));
+        let pps = unit(34, &[ue(0), ue(0), "0000000".into(), ue(0), ue(0), ue(0), "000".into(), ue(0), ue(0), "0000 000 00 0".into(), ue(0), "00".into()].concat());
+        [sps, pps].concat()
+    }
+
+    /// A slice (2: I, 1: P) from block `at` on. `back`: how far its references lie before it.
+    fn slice(kind: u8, at: u32, predicts: u32, order: u32, back: &[u32]) -> Vec<u8> {
+        let mut t = String::from(if at == 0 { "1" } else { "0" });
+        t += if kind >= 16 { "0" } else { "" };
+        t += &ue(0);
+        t += &if at > 0 { format!("{at:04b}") } else { String::new() };
+        t += &ue(predicts);
+        if kind != 19 {
+            t += &format!("{order:04b} 0 {} {}", ue(back.len() as u32), ue(0));
+            let mut last = 0;
+            for b in back {
+                t += &(ue(b - last - 1) + "1");
+                last = *b;
+            }
+        }
+        t += if predicts == 1 { "01" } else { "" };
+        t += &ue(0);
+        unit(kind, &t)
+    }
+
+    /// Takes packets as both decoders do, up to the first block of each picture.
+    fn taken(packets: &[Vec<u8>]) -> Result<(), String> {
+        let (mut sets, mut dpb) = (Sets::new(), Dpb::new());
+        for p in packets {
+            let Some((h, units)) = sets.read(p)? else { continue };
+            if let Some((turn, _)) = dpb.next(&sets, &h, &units)? {
+                dpb.finish((), turn.poc);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_picture_whose_reference_is_missing_goes_nowhere() {
+        let key = [parameters(1, false, 1), slice(19, 0, 2, 0, &[])].concat();
+        let p = |order, back: &[u32]| slice(1, 0, 1, order, back);
+        assert_eq!(taken(&[key.clone(), p(1, &[1]), p(2, &[1, 2])]), Ok(()));
+        // The picture with order 1 never came: the first, the last or the only one of the list.
+        for back in [&[1][..], &[1, 2], &[2, 3]] {
+            assert!(taken(&[key.clone(), p(2, back)]).unwrap_err().contains("missing"), "{back:?}");
+        }
+        // No reference at all, also in a key frame.
+        assert!(taken(&[key.clone(), p(1, &[])]).unwrap_err().contains("missing"));
+        assert!(taken(&[[parameters(1, false, 1), slice(19, 0, 1, 0, &[])].concat()]).unwrap_err().contains("missing"));
+        // A second slice that uses one, behind a first that uses none.
+        assert!(taken(&[key, [slice(1, 0, 2, 1, &[]), slice(1, 4, 1, 1, &[])].concat()]).unwrap_err().contains("missing"));
+    }
+
+    #[test]
+    fn slices_that_contradict_each_other_go_nowhere() {
+        let key = [parameters(1, false, 1), slice(19, 0, 2, 0, &[])].concat();
+        let two = |second: Vec<u8>| taken(&[key.clone(), slice(1, 0, 1, 1, &[1]), [slice(1, 0, 1, 2, &[1]), second].concat()]);
+        assert_eq!(two(slice(1, 4, 1, 2, &[1])), Ok(()));
+        // Another order, another set, another kind of unit.
+        for bad in [slice(1, 4, 1, 3, &[1]), slice(1, 4, 1, 2, &[1, 2]), slice(1, 4, 1, 2, &[2]), slice(0, 4, 1, 2, &[1])] {
+            assert!(two(bad).unwrap_err().contains("do not agree"));
+        }
+        // Out of order, outside of the picture, and cut inside the header.
+        let back = [slice(1, 0, 1, 1, &[1]), slice(1, 5, 1, 1, &[1]), slice(1, 4, 1, 1, &[1])].concat();
+        assert!(taken(&[key.clone(), back]).unwrap_err().contains("out of order"));
+        assert!(two(slice(1, 4, 1, 2, &[1])[..7].to_vec()).is_err());
+    }
+
+    #[test]
+    fn fields_other_profiles_and_new_parameters_inside_a_sequence_are_refused() {
+        let key = |profile, field, blocks| [parameters(profile, field, blocks), slice(19, 0, 2, 0, &[])].concat();
+        assert_eq!(taken(&[key(1, false, 1), key(2, false, 1), key(1, false, 2)]), Ok(()));
+        assert!(taken(&[key(1, true, 1)]).unwrap_err().contains("interlaced"));
+        // Also when only a later key frame has them.
+        assert!(taken(&[key(1, false, 1), key(1, true, 1)]).unwrap_err().contains("interlaced"));
+        assert!(taken(&[key(1, false, 1), key(4, false, 1)]).unwrap_err().contains("profile"));
+        // Larger blocks from a picture on that is no entry point.
+        let p = [parameters(1, false, 2), slice(1, 0, 1, 1, &[1])].concat();
+        assert!(taken(&[key(1, false, 1), p]).unwrap_err().contains("inside a sequence"));
+        // The processor says the same of a video that it has begun to decode.
+        let (t, file) = crate::media::soft::small_hevc([90, 60]);
+        let picture = |i: usize, profile: u8| {
+            let mut sps = t.params.sps[0].clone();
+            sps[3] = profile;
+            let s = &t.samples[i];
+            [&[0, 0, 1], &sps[..], &[0, 0, 1], &t.params.pps[0], &[0, 0, 1], &file[s.offset + 4..s.offset + s.size]].concat()
+        };
+        let mut dec = crate::media::soft::Decoder::new(crate::media::MediaCodec::Hevc, (64, 64)).unwrap();
+        assert!(dec.picture(&picture(0, 1), true).unwrap().is_some());
+        assert!(dec.picture(&picture(1, 4), true).err().unwrap().contains("profile"));
+        assert!(dec.picture(&picture(1, 1), true).unwrap().is_some());
     }
 
     #[test]

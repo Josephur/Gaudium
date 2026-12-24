@@ -44,18 +44,14 @@ pub(super) fn fp8_unsupported(spec: &ModelSpec) -> Result<()> {
 // The shared packer checks shapes but some transformations index into the
 // source before returning. Check the actual mapped byte counts first.
 // TODO(rusty-bends-overhaul): Shape products fit and equal the complete, mapped source extents.
-// TODO(rusty-bends-overhaul): a Direct load reads a BF16 checkpoint and keeps a
-// BF16 prediction head; FP8 codes come only from the converter.
+// TODO(rusty-bends-overhaul): a Direct load keeps a BF16 prediction head, takes FP8 tensors
+// from a checkpoint that declares them only, and its FP8 codes come only from the converter.
 fn check_store(store: &SafetensorsStore, spec: &ModelSpec) -> Result<()> {
     if spec.lm_head != crate::engine::lm_head::LmHeadPrecision::Bf16 {
         return Err("direct Qwen4 keeps a BF16 prediction head".into());
     }
-    if spec.fp8_quantized
-        || spec.autoround.is_some()
-        || spec.autoround_plan.is_some()
-        || spec.tie_word_embeddings
-    {
-        return Err("direct Qwen4 requires untied BF16 safetensors weights".into());
+    if spec.autoround.is_some() || spec.autoround_plan.is_some() || spec.tie_word_embeddings {
+        return Err("direct Qwen4 requires untied BF16 or FP8 safetensors weights".into());
     }
     if !spec.rope_theta.is_finite() || spec.rope_theta <= 0.0 || spec.rotary_dim != 64 {
         return Err("invalid Qwen4 BF16 rotary configuration".into());
@@ -69,6 +65,7 @@ fn check_store(store: &SafetensorsStore, spec: &ModelSpec) -> Result<()> {
             "BF16" => 2u64,
             "F32" => 4,
             "I64" => 8, // PLE metadata
+            "F8_E4M3" if spec.fp8_quantized => 1,
             other => {
                 return Err(format!("unsupported direct checkpoint dtype {other} in {name}").into())
             }
@@ -89,10 +86,10 @@ fn tensor_bytes(width: u64, shape: &[u64]) -> Option<u64> {
     shape.iter().try_fold(width, |size, &d| size.checked_mul(d))
 }
 
-// An expert bank is already [expert, N, K] in the released checkpoint.
-// Bypass the shared packer's full stacked dequantization (up to 1 GiB).
+// An expert bank is already [expert, N, K] in the BF16 release: take it as it is mapped, past the
+// shared packer's copy of up to 1 GiB. `None` for the FP8 release, which has a matrix an expert.
 // TODO(rusty-bends-overhaul): Each fused source is a complete bank in increasing expert ID order.
-fn expert_bank<'a>(store: &'a SafetensorsStore, spec: &ModelSpec, name: &str) -> Result<&'a [u8]> {
+fn expert_bank<'a>(store: &'a SafetensorsStore, spec: &ModelSpec, name: &str) -> Result<Option<&'a [u8]>> {
     let (layer, key) = split_layer(name).ok_or("missing expert layer")?;
     let (key, n, k) = match key {
         "EW12" => ("gate_up_proj", 2 * spec.moe_intermediate, spec.hidden),
@@ -100,6 +97,9 @@ fn expert_bank<'a>(store: &'a SafetensorsStore, spec: &ModelSpec, name: &str) ->
         _ => return Err(format!("unknown routed bank {name}").into()),
     };
     let full = format!("{}layers.{layer}.mlp.experts.{key}", spec.text_prefix);
+    if spec.fp8_quantized && store.get(&full).is_err() {
+        return Ok(None);
+    }
     let t = store.get(&full)?;
     if t.dtype != "BF16" || t.shape != [spec.n_experts, n, k] {
         return Err(format!(
@@ -108,7 +108,7 @@ fn expert_bank<'a>(store: &'a SafetensorsStore, spec: &ModelSpec, name: &str) ->
         )
         .into());
     }
-    Ok(store.tensor_bytes(&full)?.ok_or("unmapped expert bank")?)
+    Ok(Some(store.tensor_bytes(&full)?.ok_or("unmapped expert bank")?))
 }
 
 // TODO(rusty-bends-overhaul): The ordered B spans exactly partition the bank, with one stride per expert.
@@ -207,7 +207,7 @@ fn stream(plan: &DecodePlan, token: bool, store: &SafetensorsStore, spec: &Model
             }
             experts.insert(
                 tile.weight.as_str(),
-                expert_bank(store, spec, &tile.weight)?,
+                expert_bank(store, spec, &tile.weight)?.ok_or("this step takes stacked experts only")?,
             );
         }
         matrices_by_name.entry(&tile.weight).or_default().push(tile);

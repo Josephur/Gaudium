@@ -16,6 +16,8 @@ const MAX_PARAMETER_SETS: usize = 64 << 10;
 /// How far the coded size of a stream may exceed the size its track says, for blocks that are cut
 /// off when a picture is shown.
 const CODED_SLACK: u32 = 64;
+/// The most bytes of one compressed picture, with the parameter sets and start codes in front.
+pub const MAX_PACKET: usize = 64 << 20;
 pub(crate) const ANNEX_B_START_CODE: [u8; 4] = [0x00, 0x00, 0x00, 0x01];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +34,8 @@ pub enum Mp4Error {
     SampleOutOfBounds { index: usize, offset: usize, size: usize },
     InvalidNalLength { index: usize, remaining: usize, nal_len: usize },
     SampleLimitExceeded(usize),
+    /// A sample that would be larger than [`MAX_PACKET`] for the decoder.
+    SampleTooLarge(usize),
 }
 
 /// Says in a client's words what a video is that the decoder cores do not read.
@@ -71,6 +75,7 @@ impl fmt::Display for Mp4Error {
             Self::UnsupportedCodec(cc) => not_read(f, &String::from_utf8_lossy(cc)),
             Self::UnsupportedFormat(id) => not_read(f, id),
             Self::Webm(what) => write!(f, "malformed WebM / Matroska file: {what}"),
+            Self::SampleTooLarge(index) => write!(f, "sample {index} has more than {} MiB for one picture", MAX_PACKET >> 20),
             Self::MalformedBox(msg) => write!(f, "malformed MP4 box: {msg}"),
             Self::SampleOutOfBounds {
                 index,
@@ -138,6 +143,9 @@ pub struct Mp4VideoTrack {
     pub fps: Option<f64>,
     pub params: Mp4ParameterSets,
     pub samples: Vec<Mp4Sample>,
+    /// How each decoded picture is turned before it is shown, as an EXIF orientation (1 to 8). A phone
+    /// records in the direction of its sensor and writes into the file which way was up.
+    pub orientation: u8,
 }
 
 impl Mp4VideoTrack {
@@ -145,34 +153,28 @@ impl Mp4VideoTrack {
     ///
     /// When `prepend_param_sets` is `true` and the sample is a sync frame (`is_keyframe`),
     /// `VPS` (for HEVC), `SPS`, and `PPS` are prepended with `00 00 00 01` start codes.
+    /// Refuses a result above [`MAX_PACKET`] before any memory is taken for it.
+    // TODO(rusty-bends-overhaul): the memory taken is the length of the result, at most `MAX_PACKET`.
     pub fn extract_annex_b_sample(
         &self,
         index: usize,
         mp4_bytes: &[u8],
         prepend_param_sets: bool,
     ) -> Result<Vec<u8>, Mp4Error> {
+        let too_large = |len: usize| if len > MAX_PACKET { Err(Mp4Error::SampleTooLarge(index)) } else { Ok(len) };
         if self.codec == MediaCodec::Vp9 {
-            return Ok(self.sample(index, mp4_bytes)?.to_vec());
+            let sample = self.sample(index, mp4_bytes)?;
+            return too_large(sample.len()).map(|_| sample.to_vec());
         }
-        let units = self.units(index, mp4_bytes)?;
-        let sample = &self.samples[index];
-        let mut out = Vec::with_capacity(sample.size + 64);
-        if prepend_param_sets && sample.is_keyframe {
-            for vps in &self.params.vps {
-                out.extend_from_slice(&ANNEX_B_START_CODE);
-                out.extend_from_slice(vps);
-            }
-            for sps in &self.params.sps {
-                out.extend_from_slice(&ANNEX_B_START_CODE);
-                out.extend_from_slice(sps);
-            }
-            for pps in &self.params.pps {
-                out.extend_from_slice(&ANNEX_B_START_CODE);
-                out.extend_from_slice(pps);
-            }
+        let sets = [&self.params.vps, &self.params.sps, &self.params.pps];
+        let with_sets = prepend_param_sets && self.samples.get(index).is_some_and(|s| s.is_keyframe);
+        let front = || sets.into_iter().flatten().filter(|_| with_sets).map(Vec::as_slice);
+        let mut len = 0usize;
+        for unit in front().map(Ok).chain(self.units(index, mp4_bytes)?) {
+            len = too_large(len.saturating_add(ANNEX_B_START_CODE.len()).saturating_add(unit?.len()))?;
         }
-
-        for unit in units {
+        let mut out = Vec::with_capacity(len);
+        for unit in front().map(Ok).chain(self.units(index, mp4_bytes)?) {
             out.extend_from_slice(&ANNEX_B_START_CODE);
             out.extend_from_slice(unit?);
         }
@@ -213,6 +215,11 @@ impl Mp4VideoTrack {
             raw = rest;
             Some(Ok(unit))
         }))
+    }
+
+    /// The size at which the pictures are shown.
+    pub fn shown_size(&self) -> (u32, u32) {
+        if self.orientation >= 5 { (self.height, self.width) } else { (self.width, self.height) }
     }
 
     /// The largest coded picture this track may have: what a request may use was decided with the
@@ -472,7 +479,33 @@ fn parse_trak(trak_payload: &[u8], full_file: &[u8]) -> Result<Option<Mp4VideoTr
         fps,
         params,
         samples,
+        orientation: find_box(&trak_children, *b"tkhd").map_or(1, |b| parse_orientation(b.payload)),
     }))
+}
+
+/// The EXIF orientation for the first two columns and rows of a track's matrix: a point (x, y) is shown
+/// at (a x + c y, b x + d y). What is not a turn by a multiple of 90 degrees turns nothing.
+fn orientation_of([a, b, c, d]: [i32; 4]) -> u8 {
+    match (a.signum(), b.signum(), c.signum(), d.signum()) {
+        (-1, 0, 0, 1) => 2,
+        (-1, 0, 0, -1) => 3,
+        (1, 0, 0, -1) => 4,
+        (0, 1, 1, 0) => 5,
+        (0, 1, -1, 0) => 6,
+        (0, -1, -1, 0) => 7,
+        (0, -1, 1, 0) => 8,
+        _ => 1,
+    }
+}
+
+/// From the matrix of a track header, in version 0 or 1 of the box. (One that is cut short turns nothing.)
+fn parse_orientation(payload: &[u8]) -> u8 {
+    let at = if payload.first() == Some(&1) { 52 } else { 40 };
+    let cell = |i: usize| read_u32_be(payload, at + 4 * i).map(|v| v as i32);
+    match [cell(0), cell(1), cell(3), cell(4)] {
+        [Some(a), Some(b), Some(c), Some(d)] => orientation_of([a, b, c, d]),
+        _ => 1,
+    }
 }
 
 fn parse_mdhd(payload: &[u8]) -> Result<(u32, u64), Mp4Error> {
@@ -868,8 +901,10 @@ fn compute_sample_offsets(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    use crate::vision::decode::apply_orientation;
+    use crate::vision::preprocess::RgbImage;
 
     fn mk_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
         let len = (8 + payload.len()) as u32;
@@ -889,6 +924,31 @@ mod tests {
     }
 
     fn build_synthetic_mp4(
+        is_hevc: bool,
+        width: u16,
+        height: u16,
+        samples_nal: &[&[u8]],
+        sync_one_based: Option<&[u32]>,
+    ) -> Vec<u8> {
+        let sets: [&[u8]; 2] = if is_hevc { [b"\x42\x01\x01", b"\x44\x01\xc1"] } else { [b"\x67\x64\x00\x28", b"\x68\xEE\x3C\x80"] };
+        with_sets(sets, is_hevc, width, height, samples_nal, sync_one_based)
+    }
+
+    /// `sets`: the sequence and the picture parameters.
+    pub(in crate::media) fn with_sets(
+        sets: [&[u8]; 2],
+        is_hevc: bool,
+        width: u16,
+        height: u16,
+        samples_nal: &[&[u8]],
+        sync_one_based: Option<&[u32]>,
+    ) -> Vec<u8> {
+        with_track_header(&[], sets, is_hevc, width, height, samples_nal, sync_one_based)
+    }
+
+    fn with_track_header(
+        tkhd: &[u8],
+        sets: [&[u8]; 2],
         is_hevc: bool,
         width: u16,
         height: u16,
@@ -928,8 +988,8 @@ mod tests {
                 hvcc[22] = 3; // 3 arrays
                 for (typ, nal) in [
                     (32u8, b"\x40\x01\x0c".as_slice()),
-                    (33u8, b"\x42\x01\x01".as_slice()),
-                    (34u8, b"\x44\x01\xc1".as_slice()),
+                    (33u8, sets[0]),
+                    (34u8, sets[1]),
                 ] {
                     hvcc.push(typ | 0x80);
                     hvcc.extend_from_slice(&1u16.to_be_bytes());
@@ -945,8 +1005,7 @@ mod tests {
             } else {
                 // Minimal avcC with SPS + PPS.
                 let mut avcc = vec![1, 0x64, 0, 0x28, 0xFF, 0xE1];
-                let sps = b"\x67\x64\x00\x28";
-                let pps = b"\x68\xEE\x3C\x80";
+                let [sps, pps] = sets;
                 avcc.extend_from_slice(&(sps.len() as u16).to_be_bytes());
                 avcc.extend_from_slice(sps);
                 avcc.push(1);
@@ -1020,7 +1079,7 @@ mod tests {
             mdia_payload.extend_from_slice(&hdlr);
             mdia_payload.extend_from_slice(&minf);
             let mdia = mk_box(b"mdia", &mdia_payload);
-            let trak = mk_box(b"trak", &mdia);
+            let trak = mk_box(b"trak", &[tkhd, &mdia].concat());
             mk_box(b"moov", &trak)
         };
 
@@ -1075,6 +1134,58 @@ mod tests {
         expected1.extend_from_slice(&ANNEX_B_START_CODE);
         expected1.extend_from_slice(s1);
         assert_eq!(annex1, expected1);
+    }
+
+    #[test]
+    fn a_track_header_says_how_the_pictures_are_turned() {
+        const ONE: u32 = 1 << 16;
+        for (version, before) in [(0, 36), (1, 48)] {
+            let mut body = vec![0u8; before];
+            for v in [0, ONE, 0, ONE.wrapping_neg(), 0, 0, 1080 << 16, 0, 1 << 30, 1920 << 16, 1080 << 16] {
+                body.extend_from_slice(&v.to_be_bytes());
+            }
+            let file = |body: &[u8]| with_track_header(&mk_full_box(b"tkhd", version, [0, 0, 3], body), [b"\x67", b"\x68"], false, 1920, 1080, &[b"\x65\x88"], None);
+            let track = demux_mp4_video(&file(&body)).unwrap();
+            assert_eq!((track.orientation, track.shown_size()), (6, (1080, 1920)));
+            let track = demux_mp4_video(&file(&body[..before + 8])).unwrap();
+            assert_eq!((track.orientation, track.shown_size()), (1, (1920, 1080)));
+        }
+        // The corners of a picture of 3 x 2, sent where the matrix sends them, are where the photo path puts them.
+        let data: Vec<u8> = (0..6).flat_map(|i| [i; 3]).collect();
+        for m in [[1, 0, 0, 1], [-1, 0, 0, 1], [-1, 0, 0, -1], [1, 0, 0, -1], [0, 1, 1, 0], [0, 1, -1, 0], [0, -1, -1, 0], [0, -1, 1, 0]] {
+            let p = apply_orientation(RgbImage { width: 3, height: 2, data: data.clone() }, orientation_of(m));
+            let place = |x: i32, y: i32| (m[0] * x + m[2] * y, m[1] * x + m[3] * y);
+            let all = || (0..2).flat_map(|y| (0..3).map(move |x| (x, y)));
+            let least = all().map(|(x, y)| place(x, y)).fold((9, 9), |a, b| (a.0.min(b.0), a.1.min(b.1)));
+            for (x, y) in all() {
+                let to = place(x, y);
+                let at = (to.1 - least.1) as usize * p.width + (to.0 - least.0) as usize;
+                assert_eq!(p.data[3 * at], (3 * y + x) as u8, "{m:?}");
+            }
+        }
+        assert_eq!(orientation_of([1, 1, -1, 1]), 1);
+    }
+
+    #[test]
+    fn a_sample_that_grows_too_large_is_refused_before_it_is_built() {
+        for hevc in [false, true] {
+            let mp4 = build_synthetic_mp4(hevc, 64, 64, &[[0x65; 40].as_slice()], None);
+            let mut track = demux_mp4_video(&mp4).unwrap();
+            let len = |t: &Mp4VideoTrack| t.extract_annex_b_sample(0, &mp4, true).map(|s| s.len());
+            let used = len(&track).unwrap();
+            // The set fills what is left to the last byte, then one more. (Its memory is never touched.)
+            track.params.pps.push(vec![0; MAX_PACKET - used - 4]);
+            assert_eq!(len(&track), Ok(MAX_PACKET));
+            *track.params.pps.last_mut().unwrap() = vec![0; MAX_PACKET - used - 3];
+            assert_eq!(len(&track), Err(Mp4Error::SampleTooLarge(0)));
+            assert_eq!(track.extract_annex_b_sample(0, &mp4, false).map(|s| s.len()), Ok(44));
+        }
+        // Units of no bytes at all: one byte in the file, four for the decoder.
+        let file = vec![0; MAX_PACKET / 4 + 1];
+        let mut track = demux_mp4_video(&build_synthetic_mp4(false, 64, 64, &[[0x65; 40].as_slice()], None)).unwrap();
+        track.params.nal_length_size = 1;
+        (track.samples[0].offset, track.samples[0].size) = (0, file.len());
+        assert_eq!(track.extract_annex_b_sample(0, &file, false), Err(Mp4Error::SampleTooLarge(0)));
     }
 
     #[test]

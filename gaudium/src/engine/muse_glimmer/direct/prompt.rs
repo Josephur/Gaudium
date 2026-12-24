@@ -159,6 +159,8 @@ pub(super) struct Prompt<'a> {
     pub(super) pick: &'a Choice,
     /// Run rows a tile no longer fits behind in blocks (the block verifier's), not one by one.
     pub(super) blocks: bool,
+    /// Optional synthetic prefix-cache mark for fixed non-zero steering dose.
+    pub(super) steer_mark: Option<crate::engine::qwen3::prefix_cache::ImageId>,
 }
 
 /// The first `N` tokens of `ids`, padded.
@@ -192,7 +194,11 @@ pub(super) fn run(
     guard: &dyn Fn() -> std::result::Result<(), String>,
 ) -> Result<Ran> {
     let ids: Vec<i32> = p.ids.iter().map(|&t| t as i32).collect();
-    let images = &p.embeds.images;
+    let mut images = p.embeds.images.clone();
+    if let Some(m) = p.steer_mark {
+        images.insert(0, m);
+    }
+    let images = &images;
     // (every prompt tile runs the loaded drafter's context, so its state is a whole one)
     let plan = kept.begin_with(&mut resident.session, disk.as_deref_mut(), &ids, images, reuse, true, guard)?;
     let mut save = |resident: &mut ResidentModel, rows: u64| match disk.as_mut() {

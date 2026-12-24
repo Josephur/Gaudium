@@ -4,9 +4,11 @@ use crate::engine::direct_owner;
 use crate::fp8::bf16_to_f32;
 use crate::live_report::LiveReporter;
 use g2cf_exec::{
+    packets::dag::Node,
     runtime::dag::{DagConfig, DagSession, MAX_COMPACT_SHARED_BYTES},
     tpc::{Coefficients, H6_VERSION},
 };
+use g2cf_mme_desc::Gemm;
 use std::path::{Path, PathBuf};
 
 /// A path from the environment.
@@ -14,11 +16,11 @@ pub(crate) fn path(name: &str) -> PathBuf {
     PathBuf::from(std::env::var(name).unwrap_or_else(|_| panic!("set {name}")))
 }
 
-/// Run `check` in a session with room for the towers, on the matrix-engine firmware they were
-/// planned for. Needs the card and `GAUDIUM_H6`.
+/// Run `check` in a session with room for the towers, on the matrix-engine firmware the model needs:
+/// one with experts has its own. Needs the card and `GAUDIUM_H6`.
 pub(crate) fn on_card(model: &Path, towers: &[super::Tower], check: impl FnOnce(&mut DagSession, &LiveReporter)) {
     let bytes = towers.iter().map(|t| DirectVit::hbm_bytes(t).unwrap()).sum();
-    with_room(model, bytes, towers.iter().any(|t| t.routed), check);
+    with_room(model, bytes, crate::engine::model_spec(model).is_ok_and(|m| m.is_moe()), check);
 }
 
 /// Run `check` in a session of `bytes` of HBM, on the routed matrix-engine firmware or the stock one.
@@ -82,19 +84,17 @@ fn time<'p>(session: &mut DagSession, name: &str, streamed: bool, run: &dyn Fn(u
 #[ignore = "needs the card"]
 fn card_times_of_the_parts_of_a_layer() {
     let (model, dir) = (path("GAUDIUM_VIT_MODEL"), path("GAUDIUM_KERNELS"));
-    for t in [1024, 2560, 4096].map(super::tests::with_slots) {
+    for t in [1024, 4096, 8192].map(super::tests::with_slots) {
         on_card(&model, std::slice::from_ref(&t), |session, live| {
             live.set_phase("prefill", "timing the vision encoder");
             let vit = DirectVit::open(session, &dir, t.clone()).unwrap();
             let l = vit.layout();
             let mut all = Ranges::new(t.slots);
-            all.push(2304);
+            all.push(t.slots.min(2304) as usize);
             vit.put(session, l.ranges, &all.bytes(t.slots).unwrap()).unwrap();
             let texts = TableTexts::load(kernels::table(&t), &dir).unwrap();
             let k = texts.stage(session).unwrap();
             let n = t.slots;
-            let of = |s: Span, h: u32| rows_of(s, LANES, 2, h * n, n);
-            let result = |h: u32| rows_of(l.mixed, LANES, t.mixed_bytes(), h * n, n);
             // `f(slot, rows of the block, first row, head)` for every score block of the layer
             let blocks = |f: &mut dyn FnMut(usize, u32, u32, u32) -> Result<()>| -> Result<()> {
                 let mut unit = 0;
@@ -108,35 +108,30 @@ fn card_times_of_the_parts_of_a_layer() {
             };
             type Part<'x> = Box<dyn Fn(&Bind<'_, '_>, &mut Graph) -> Result<()> + 'x>;
             let parts: Vec<(&str, Part<'_>)> = vec![
-                ("layer", Box::new(|b, g| whole_layer(b, g, &t, l))),
                 ("projections in front", Box::new(|b, g| project_rows(b, g, &t, l))),
-                ("attention", Box::new(|b, g| {
-                    let mut unit = 0;
-                    (0..t.heads).try_for_each(|h| attend(b, g, &t, l, [of(l.heads[0], h)?, of(l.heads[1], h)?, of(l.heads[2], h)?, result(h)?], &mut unit))
-                })),
+                ("attention", Box::new(|b, g| attention(b, g, &t, l))),
                 ("everything behind", Box::new(|b, g| finish_rows(b, g, &t, l))),
                 ("softmax", Box::new(|b, g| {
                     blocks(&mut |slot, rows, at, _| {
                         let (s, w, r) = (rows_of(l.scores[slot], n, 4, 0, rows)?, rows_of(l.weights[slot], n, 2, 0, rows)?, rows_of(l.ranges, 2, 4, at, rows)?);
-                        g.push(b.launch(softmax(&t), &[(s, &[n, rows]), (r, &[2, rows]), (w, &[n, rows])], &[], rows_space(rows))?, &[s, r], &[w]);
+                        g.push(b.launch(SOFTMAX, &[(s, &[n, rows]), (r, &[2, rows]), (w, &[n, rows])], &[], rows_space(rows))?, &[s, r], &[w]);
                         Ok(())
                     })
                 })),
                 ("weights x values", Box::new(|_, g| {
                     blocks(&mut |slot, rows, at, h| {
-                        let (w, v, o) = (rows_of(l.weights[slot], n, 2, 0, rows)?, of(l.heads[2], h)?, rows_of(result(h)?, LANES, t.mixed_bytes(), at, rows)?);
+                        let (w, v, o) = (rows_of(l.weights[slot], n, 2, 0, rows)?, rows_of(l.heads[2], LANES, 2, h * n, n)?, rows_of(l.mixed, LANES, 4, h * n + at, rows)?);
                         weigh(g, &t, rows, w, v, o)?;
                         Ok(())
                     })
                 })),
             ];
-            let layer = |i: usize| std::iter::once(&vit.fetch[0]).chain(vit.sizes[vit.sizes.len() - 1].layer[0].run.iter()).cycle().take(i * 2).collect::<Vec<_>>();
+            let layer = |i: usize| std::iter::once(&vit.fetch[0]).chain(&vit.sizes[vit.sizes.len() - 1].layer).cycle().take(i * 4).collect::<Vec<_>>();
             time(session, &format!("{} slots, weights' copy and layer, a wait at every window", t.slots), false, &layer);
             time(session, &format!("{} slots, weights' copy and layer", t.slots), true, &layer);
             for (name, part) in &parts {
-                match prepare(session, &k, Mode::Windows, &l.slots(), part) {
-                    Ok(mut dag) => {
-                        let dag = dag.pop().unwrap();
+                match prepare(session, &k, &[l.slots(), vec![l.stream]].concat(), part) {
+                    Ok(dag) => {
                         time(session, &format!("{} slots, {name}", t.slots), true, &|i| vec![&dag; i]);
                         session.release(dag).unwrap();
                     }
@@ -145,6 +140,78 @@ fn card_times_of_the_parts_of_a_layer() {
             }
             drop(parts);
             vit.release(session);
+        });
+    }
+}
+
+/// Dense products of BF16 operands with an f32 result on the panel walk: against sums of the host,
+/// the tiles of the same product, and the BF16 panel, on both kinds of matrix-engine firmware. Needs
+/// `GAUDIUM_VIT_MODEL` (which names the firmware), `GAUDIUM_H6` and the card.
+#[test]
+#[ignore = "needs the card"]
+fn card_f32_panels() {
+    let model = path("GAUDIUM_VIT_MODEL");
+    let mut x = 1u64;
+    let mut noise = move || {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let v = ((x >> 40) as f32 / 16777216.0 - 0.5) * (1u32 << ((x >> 33) % 4)) as f32;
+        crate::fp8::f32_to_bf16_rne(v)
+    };
+    let routed = crate::engine::model_spec(&model).is_ok_and(|m| m.is_moe());
+    {
+        with_room(&model, 2 << 30, routed, |session, live| {
+            live.set_phase("prefill", "timing matrix products");
+            let buffer = session.alloc_hbm_aligned(1 << 30, 4096).unwrap();
+            for [m, k, n] in [[256, 1152, 2048], [1024, 1152, 2048], [1024, 2304, 2048], [1024, 2304, 4352], [1024, 8704, 1152], [1024, 4096, 1152], [1024, 128, 8192], [1024, 256, 8192], [1024, 256, 4096], [512, 1152, 640]] {
+                let mut p = crate::engine::direct_graph::Take { from: buffer.span(), used: 0 };
+                let (a, b) = (p.take(k, m, 2).unwrap(), p.take(k, n, 2).unwrap());
+                let (wide, tiles, narrow) = (p.take(n, m, 4).unwrap(), p.take(n, m, 4).unwrap(), p.take(n, m, 2).unwrap());
+                let [va, vb] = [m, n].map(|r| (0..r * k).map(|_| noise()).collect::<Vec<u16>>());
+                let at = |s: Span| s.address() - buffer.address();
+                for (to, v) in [(a, &va), (b, &vb)] {
+                    let bytes: Vec<u8> = v.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    direct_load::upload(session, buffer, at(to), &bytes).unwrap();
+                }
+                let f32s = |s: Span| Fp32Matrix::new(s.address(), s.bytes(), n);
+                let height = if m.is_multiple_of(512) { 512 } else { 256 };
+                let panel = Fp32Gemm::bf16_panel_nk(m, k, n, bf(a, k), bf(b, k), f32s(wide)).unwrap();
+                let panel = panel.with_panel_walk(height, n.next_multiple_of(512), false).unwrap();
+                let rounded = Gemm::bf16_panel_nk(m, k, n, bf(a, k), bf(b, k), bf(narrow, n)).unwrap();
+                let rounded = rounded.with_panel_walk(height, n.next_multiple_of(512), false).unwrap();
+                let mut ops = vec![("f32 panel", Operation::Fp32(panel), wide), ("bf16 panel", Operation::Gemm(rounded), narrow)];
+                if k <= 8192 {
+                    ops.push(("f32 tiles", Operation::Fp32(Fp32Gemm::new(m, k, n, BLayout::Nk, bf(a, k), bf(b, k), f32s(tiles)).unwrap()), tiles));
+                }
+                let mut got = Vec::new();
+                for (name, op, out) in ops {
+                    let dag = match session.prepare(|_| Ok(vec![Node { op, after: vec![] }])) {
+                        Ok(dag) => dag,
+                        Err(e) => {
+                            eprintln!("routed {routed} {m} x {k} x {n} {name}: refused: {e}");
+                            continue;
+                        }
+                    };
+                    time(session, &format!("routed {routed} {m} x {k} x {n} {name}"), false, &|i| vec![&dag; i]);
+                    got.push(session.download_range(buffer, at(out), out.bytes()).unwrap());
+                    session.release(dag).unwrap();
+                }
+                let f32s = |b: &[u8]| b.as_chunks::<4>().0.iter().map(|&v| f32::from_le_bytes(v)).collect::<Vec<f32>>();
+                let wide = f32s(&got[0]);
+                let halves = got[1].as_chunks::<2>().0.iter().map(|&v| u16::from_le_bytes(v));
+                let other = wide.iter().zip(halves).filter(|&(&w, h)| crate::fp8::f32_to_bf16_rne(w) != h).count();
+                let moved = got.get(2).map(|t| f32s(t).iter().zip(&wide).filter(|(a, b)| a.to_bits() != b.to_bits()).count());
+                let mut worst = 0f64;
+                for i in [0, 1, m / 2 + 3, m - 1] {
+                    for j in (0..n).step_by(37).chain([n - 1]) {
+                        let (row, column) = (&va[(i * k) as usize..][..k as usize], &vb[(j * k) as usize..][..k as usize]);
+                        let terms = row.iter().zip(column).map(|(&a, &b)| f64::from(bf16_to_f32(a)) * f64::from(bf16_to_f32(b)));
+                        let (sum, size) = terms.fold((0f64, 0f64), |s, t| (s.0 + t, s.1 + t.abs()));
+                        worst = worst.max((f64::from(wide[(i * n + j) as usize]) - sum).abs() / size);
+                    }
+                }
+                eprintln!("CHECK routed {routed} {m} x {k} x {n}: worst error {worst:.2e} of the sum of sizes, {other} differ from the BF16 panel once rounded, {moved:?} from the tiles, of {}", wide.len());
+                assert!(worst < 1e-6);
+            }
         });
     }
 }

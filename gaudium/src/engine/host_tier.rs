@@ -666,6 +666,9 @@ pub struct HostTier {
     /// The device may hold kept positions host memory lacks.
     unsaved: bool,
     rates: Rates,
+    /// A test's rates, which no clock changes.
+    #[cfg(test)]
+    fixed: bool,
     last: TierReport,
     /// The running request's rows were restored from host memory.
     restored: bool,
@@ -710,6 +713,8 @@ impl HostTier {
             park_offer: 0,
             unsaved: false,
             rates: Rates::default(),
+            #[cfg(test)]
+            fixed: false,
             last: TierReport::default(),
             restored: false,
             last_reused: 0,
@@ -794,6 +799,25 @@ impl HostTier {
 
     pub fn set_rates(&mut self, rates: Rates) {
         self.rates = rates;
+    }
+
+    /// Keeps these rates whatever copies and prompts take.
+    #[cfg(test)]
+    pub(crate) fn fix_rates(&mut self, rates: Rates) {
+        (self.rates, self.fixed) = (rates, true);
+    }
+
+    /// Whether the rates follow what the clock says.
+    fn measures(&self) -> bool {
+        #[cfg(test)]
+        return !self.fixed;
+        #[cfg(not(test))]
+        true
+    }
+
+    /// A request came whose prompt has not begun: what was done for the last one is not its own.
+    pub(crate) fn not_begun(&mut self) {
+        self.last = TierReport::default();
     }
 
     /// What the tier did for the last request.
@@ -1002,7 +1026,9 @@ impl HostTier {
         self.replaced(found.entry, from, to, was);
         self.ring_owner = None;
         self.note_read(found.entry);
-        Self::note_rate(&mut self.rates.to_device, &st);
+        if self.measures() {
+            Self::note_rate(&mut self.rates.to_device, &st);
+        }
         let has = [from.min(if was.1 > 0 { was.0 } else { from }), to.max(was.1)].map(|t| pc_boundary(t, self.rows.tile()));
         table.rows_brought(&view.tokens, &view.images, has.into());
         self.parks_at(table.held().0.len() as u64);
@@ -1216,7 +1242,9 @@ impl HostTier {
                     self.ring_owner = None;
                 }
                 self.note_read(found.entry);
-                Self::note_rate(&mut self.rates.to_device, &st);
+                if self.measures() {
+                    Self::note_rate(&mut self.rates.to_device, &st);
+                }
                 let mut ms = t0.elapsed().as_secs_f64() * 1e3;
                 // (with the slices that went ahead)
                 if back_of == found.entry {
@@ -1288,7 +1316,7 @@ impl HostTier {
         self.ring_owner = None;
         self.unsaved = true;
         // the prefill rate of this engine, from a prefill of at least one whole tile
-        if prefilled >= tile && prefill_s > 0.0 {
+        if prefilled >= tile && prefill_s > 0.0 && self.measures() {
             self.rates.prefill_rows = (prefilled as f64 / prefill_s) as u64;
         }
     }
@@ -1337,8 +1365,13 @@ impl HostTier {
         // work and a save sets it only after copying the rings whole, when nothing is left
         // unsaved.)
         self.void_rewritten();
-        let kept = table.held_slots();
-        let (held, images) = table.held();
+        // (the drafter's rings are at the held prompt's end: they serve no part of it)
+        // TODO(rusty-bends-overhaul): host memory never holds a token, row or state that only requests
+        // with `cache_prompt: false` read.
+        let (held, images, mut kept) = table.open();
+        if self.ring_bytes > 0 && held.len() < table.held().0.len() {
+            kept.clear();
+        }
         let tile = self.rows.tile();
         let Some(&(upto, _)) = kept.last() else {
             self.unsaved = false;
@@ -1440,7 +1473,9 @@ impl HostTier {
             store.sum_rows(entry, have, (0..done_tiles as usize).map(|i| block_sum(&sums, i * per_tile, per_tile)));
             rep.bytes += st.bytes;
             rep.sum_ms += st.sum_s * 1e3;
-            Self::note_rate(&mut self.rates.to_host, &st);
+            if self.measures() {
+                Self::note_rate(&mut self.rates.to_host, &st);
+            }
             if hc_rows_added(have, now) {
                 let (lo, hi) = self.clean.get(&entry).copied().unwrap_or((have, have));
                 self.clean.insert(
@@ -2453,6 +2488,47 @@ mod tests {
         }
     }
 
+    /// A prompt sent with `cache_prompt: false` never comes to host memory, neither while the card is idle
+    /// nor when the next request drops it. Of one that goes on from a chat, only the chat's rows do.
+    #[test]
+    fn a_prompt_that_allows_no_reuse_never_comes_to_host_memory() {
+        let mut r = rig(64 << 20, 3);
+        let (secret, chat, other) = (prompt(6 * 512 + 100, 1), prompt(5 * 512 + 100, 2), prompt(4 * 512, 3));
+        let holds = |r: &Rig, p: &[i32]| {
+            let store = r.cache.inner.lock().unwrap();
+            store.find([7, 7], T, p, &[], true, true).map_or(0, |f| f.pos)
+        };
+        r.request(&secret, false);
+        assert_eq!((r.idle().bytes, r.cache.stats().entries), (0, 0));
+        // (dropped before the card was idle)
+        r.request(&secret, false);
+        r.request(&chat, true);
+        r.idle();
+        assert_eq!((holds(&r, &secret), holds(&r, &chat), r.cache.stats().entries), (0, 5 * 512, 1));
+        let more = [&chat[..], &prompt(3 * 512, 4)].concat();
+        r.request(&more, false);
+        r.idle();
+        assert_eq!((holds(&r, &more), r.cache.stats().entries, r.cache.stats().held_rows), (5 * 512, 1, 5 * 512));
+        // the chat goes on from its own rows, those a cold read writes, on the card and from host memory
+        let next = [&chat[..], &prompt(700, 5)].concat();
+        for away in [false, true] {
+            if away {
+                r.request(&secret, false);
+            }
+            let (resume, report) = r.request(&next, true);
+            assert_eq!((resume, report.restore_rows > 0), (5 * 512, away));
+            let (rows, state) = Rig::cold(&next, resume, 3);
+            assert!(r.dev.rows_of(0, resume) == rows && r.resume_state(resume) == state);
+            // (back to the chat alone)
+            r.request(&chat, true);
+        }
+        // the same prompt from a request that allows it
+        r.request(&more, true);
+        r.idle();
+        r.request(&other, false);
+        assert_eq!((holds(&r, &more), holds(&r, &other)), (8 * 512, 0));
+    }
+
     #[test]
     fn caches_whose_rows_differ_in_size_go_to_host_memory_and_back() {
         let mixed = |n_slots| FakeDev::with_rows(MIXED, n_slots, false);
@@ -2863,7 +2939,9 @@ mod tests {
         r.request(&prompt(3 * 512 + 50, 2), true);
         r.idle();
         p.extend(prompt(512, 20));
-        r.request(&p, false);
+        // (a link on which no copy back is worth it: the prompt is read from its first row)
+        r.tier.fix_rates(Rates { to_device: 1, ..r.tier.rates() });
+        assert_eq!(r.request(&p, true).0, 0);
         let on_device: Vec<u64> = r.table.held_slots().iter().map(|&(k, _)| k).collect();
         let entry = {
             let store = r.cache.inner.lock().unwrap();

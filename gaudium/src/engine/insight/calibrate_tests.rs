@@ -36,8 +36,10 @@ fn the_fingerprint_holds_the_table_an_fp8_load_reads_wherever_it_is() {
     // no table: an FP8 load has nothing to run with, the others read none
     cfg.precision = WeightPrecision::Fp8;
     assert!(digest(&cfg).unwrap_err().contains("act_scales"));
-    cfg.precision = WeightPrecision::Auto;
-    assert_eq!(digest(&cfg).unwrap(), none);
+    for precision in [WeightPrecision::Auto, WeightPrecision::HybridMoeFp8] {
+        cfg.precision = precision;
+        assert_eq!(digest(&cfg).unwrap(), none);
+    }
     // the default table is in an FP8 fingerprint without being named, and its contents count
     std::fs::create_dir_all(table.parent().unwrap()).unwrap();
     std::fs::write(&table, "site 1.0\n").unwrap();
@@ -49,6 +51,10 @@ fn the_fingerprint_holds_the_table_an_fp8_load_reads_wherever_it_is() {
     std::fs::write(&table, "site 2.0\n").unwrap();
     assert_ne!(digest(&cfg).unwrap(), first);
     assert_ne!(fingerprint(&cfg).unwrap(), key);
+    // FP8 experts alone read the layers it keeps, so it counts for them once it is there
+    cfg.precision = WeightPrecision::HybridMoeFp8;
+    assert_ne!(digest(&cfg).unwrap(), none);
+    cfg.precision = WeightPrecision::Fp8;
     // a named table takes the default one's place
     let named = dir.join("named.txt");
     std::fs::write(&named, "site 1.0\n").unwrap();

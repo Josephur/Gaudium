@@ -141,8 +141,14 @@ pub fn steer_ask(val: &JsonValue, off: Option<&[Unavailable]>, id: &str) -> Resu
         return Err(format!("{STEER_FIELD}: this model is served without steering ({why})"));
     };
     let ask = Ask::parse(field).map_err(|e| format!("{STEER_FIELD}: {e}"))?;
-    st.control().with(&ask, &st.patch).map_err(|e| format!("{STEER_FIELD}: {e}"))?;
-    Ok(Some(ask))
+    let ctl = st.control().with(&ask, &st.patch).map_err(|e| format!("{STEER_FIELD}: {e}"))?;
+    // TODO(rusty-bends-overhaul): any per-request gaudium_steer pins all three resolved fields
+    // (enabled, mode, alpha) once so resumed runs (e.g. thinking-budget cut) keep the same values.
+    Ok(Some(Ask {
+        enabled: Some(ctl.enabled),
+        mode: Some(ctl.mode),
+        alpha: Some(ctl.alpha),
+    }))
 }
 
 /// The admin route's change of the live control of model `id`: the patch as `/props` shows it
@@ -748,5 +754,46 @@ mod tests {
         assert_eq!(passage_range(&ctx, 100, 132, 4096), None);
         assert_eq!(passage_range(&ctx, 10, 10, 4096), None);
         assert_eq!(passage_range(&ctx, 0, 100, 16), Some((0, 16)));
+    }
+
+    #[test]
+    fn partial_steer_ask_pins_all_three_resolved_fields() {
+        let dir = vec![1.0f32; 128];
+        let (weights, w_unit, quant_cos) = crate::steer::quantise(&dir);
+        let d = crate::steer::Direction {
+            direction: dir,
+            weights,
+            w_unit,
+            quant_cos,
+            threshold: 0.5,
+            mean_base: 0.0,
+            std_base: 1.0,
+            mean_target: 1.0,
+        };
+        let patch = crate::steer::SteerPatch {
+            name: "pin-test".into(),
+            title: "Pin".into(),
+            what: "test".into(),
+            base_label: "b".into(),
+            target_label: "t".into(),
+            model: "m".into(),
+            hidden: 128,
+            x_base: 127,
+            layers: vec![crate::steer::Layer { layer: 1, dir: d }],
+            trigger: 0,
+            prompt: vec![],
+            rule: crate::steer::RuleSpec { alpha: 1.25, release: 0.2, ramp: 0.0, hold: None },
+            alpha_min: -4.0,
+            alpha_max: 4.0,
+        };
+        let st = crate::steer::Steering::new(patch);
+        st.set(&Ask { enabled: Some(true), mode: Some(crate::steer::Mode::Manual), alpha: Some(1.0) }).unwrap();
+        let partial = Ask { enabled: Some(true), mode: Some(crate::steer::Mode::Manual), alpha: None };
+        let ctl = st.control().with(&partial, &st.patch).unwrap();
+        let resolved = Ask { enabled: Some(ctl.enabled), mode: Some(ctl.mode), alpha: Some(ctl.alpha) };
+        st.set(&Ask { enabled: None, mode: None, alpha: Some(2.0) }).unwrap();
+        let after = st.control().with(&resolved, &st.patch).unwrap();
+        assert_eq!(after.alpha, 1.0);
+        assert!(after.enabled && after.mode == crate::steer::Mode::Manual);
     }
 }

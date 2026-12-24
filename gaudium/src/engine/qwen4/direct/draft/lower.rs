@@ -53,8 +53,29 @@ pub struct Bindings<'a> {
     /// The caches and the block state behind the weights.
     own: Span,
     scratch: Span,
+    seat: Seat,
     layout: Layout,
     external: BTreeMap<String, Span>,
+}
+
+/// Which of the lanes that draft in one program a plan is bound for. The scratch slab then holds each
+/// tensor once a lane, the lanes one behind the other, so that a product by the same weights can read
+/// the rows of all of them at once ([`joined`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Seat {
+    pub lane: u64,
+    pub of: u64,
+}
+
+impl Seat {
+    /// A lane that drafts alone.
+    pub const ALONE: Self = Self { lane: 0, of: 1 };
+
+    /// Where this lane's copy of the tensor of `bytes` at `at` starts.
+    // TODO(rusty-bends-overhaul): two lanes' copies of a tensor, and those of two tensors, are disjoint.
+    pub fn place(self, at: u64, bytes: u64) -> u64 {
+        at * self.of + self.lane * bytes.next_multiple_of(CACHE_LINE)
+    }
 }
 
 impl DraftPlan {
@@ -83,11 +104,11 @@ impl DraftPlan {
             return Err(format!("the drafter's slab must be {} cache-line aligned bytes", self.storage.bytes()));
         }
         let weights = self.storage.weights;
-        self.bind_own(sub(slab, 0, weights)?, sub(slab, weights, slab.bytes() - weights)?, scratch, layout, external)
+        self.bind_own(sub(slab, 0, weights)?, sub(slab, weights, slab.bytes() - weights)?, scratch, Seat::ALONE, layout, external)
     }
 
     /// [`Self::bind`] with the weights and what is behind them (`own`) in two places: several lanes
-    /// draft with one copy of the weights.
+    /// draft with one copy of the weights. `scratch` is that of all lanes of `seat`.
     // TODO(rusty-bends-overhaul): the weights, a lane's own part, the scratch and every external
     // buffer are exact, cache-line aligned and pairwise disjoint.
     pub fn bind_own(
@@ -95,6 +116,7 @@ impl DraftPlan {
         weights: Span,
         own: Span,
         scratch: Span,
+        seat: Seat,
         layout: Layout,
         external: &BTreeMap<String, Span>,
     ) -> Result<Bindings<'_>> {
@@ -106,11 +128,9 @@ impl DraftPlan {
                 self.storage.own()
             ));
         }
-        if scratch.bytes() != self.scratch_bytes(layout) || !aligned(scratch) {
-            return Err(format!(
-                "the drafter's scratch must be {} cache-line aligned bytes",
-                self.scratch_bytes(layout)
-            ));
+        let wide = self.scratch_bytes(layout) * seat.of;
+        if scratch.bytes() != wide || !aligned(scratch) || seat.lane >= seat.of {
+            return Err(format!("the drafter's scratch must be {wide} cache-line aligned bytes"));
         }
         let wanted = || self.inputs.iter().chain(&self.shared);
         if external.len() != self.inputs.len() + self.shared.len() {
@@ -138,6 +158,7 @@ impl DraftPlan {
             weights,
             own,
             scratch,
+            seat,
             layout,
             external: external.clone(),
         })
@@ -167,7 +188,7 @@ impl Bindings<'_> {
                 Layout::Reused => a.offset,
                 Layout::Whole => a.slot,
             };
-            return sub(self.scratch, offset, a.bytes);
+            return sub(self.scratch, self.seat.place(offset, a.bytes), a.bytes);
         }
         let owner = plan.aliases.get(name).map_or(name, String::as_str);
         if let Some(r) = plan.storage.regions.get(owner) {
@@ -196,6 +217,40 @@ impl Bindings<'_> {
     pub fn product(&self, p: &Product) -> Result<Bound> {
         lower_product(p, self.scratch, |name| self.tensor(name))
     }
+}
+
+/// A product by the drafter's weights over the rows of all `lanes`, which hold the plan side by side
+/// ([`Seat`]): it reads the weights once. `None`: each lane has a right side of its own, or its rows
+/// lie apart. `taps`: where the lanes' taps lie, one behind the other as well.
+// TODO(rusty-bends-overhaul): row r of lane l is row l * m + r of what the product reads and writes.
+pub fn joined(p: &Product, lanes: &[Bindings<'_>], taps: Span) -> Result<Option<Bound>> {
+    let [first, ..] = lanes else { return Err("a product of no lane".into()) };
+    if matches!(p.form, Form::Scores | Form::Mix) {
+        return Ok(None);
+    }
+    // One place, or one a lane without a gap.
+    let whole = |name: &str| -> Result<Option<Span>> {
+        let one = first.tensor(name)?;
+        let spans = lanes.iter().map(|l| l.tensor(name)).collect::<Result<Vec<_>>>()?;
+        if spans.iter().all(|s| *s == one) {
+            return Ok(Some(one));
+        }
+        let dense = (0..).zip(&spans).all(|(i, s)| s.bytes() == one.bytes() && s.address() == one.address() + i * one.bytes());
+        let area = [first.scratch, taps].into_iter().find(|area| dense && area.contains(one));
+        area.map(|area| sub(area, one.address() - area.address(), one.bytes() * lanes.len() as u64)).transpose()
+    };
+    let rows: Vec<&String> = match &p.form {
+        Form::Folded { parts, sums } => parts.iter().chain(sums).collect(),
+        _ => vec![&p.a, &p.c],
+    };
+    for name in rows {
+        if whole(name)?.is_none() {
+            return Ok(None);
+        }
+    }
+    let m = u32::try_from(u64::from(p.m) * lanes.len() as u64).map_err(|e| e.to_string())?;
+    let all = Product { m, ..p.clone() };
+    lower_product(&all, first.scratch, |name| whole(name)?.ok_or_else(|| format!("the lanes hold {name} apart"))).map(Some)
 }
 
 // TODO(rusty-bends-overhaul): Each plan reads and writes whole planned tensors, and every store stays inside the scratch slab.

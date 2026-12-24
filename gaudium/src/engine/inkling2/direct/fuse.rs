@@ -1,7 +1,7 @@
-//! Kernel launches of a decode step that one launch can do.
+//! Kernel launches of a decode step or a prompt tile that one launch can do.
 //!
 //! A step is one serial chain of small launches, and on one row most of them take longer to start
-//! and to drain than to compute. The merged builds of the kernels do a launch and the ones that
+//! and to drain than to compute. On a tile a merge saves the rows' way through HBM. The merged builds of the kernels do a launch and the ones that
 //! feed it, with the same arithmetic (`sim_check ik_merged` compares them byte for byte):
 //!
 //! | launches | merged |
@@ -9,8 +9,8 @@
 //! | mix, norm | `ik_mixn`, `ik_mixfn` |
 //! | message gate, norm | `ik_mgatefn` |
 //! | save of the attention rows, their convolution | `ik_convas` |
-//! | weighted sum of the experts, save, convolution | `ik_convms` |
-//! | save of the key rows, save of the value rows, K/V preparation | `ik_kvpreps` |
+//! | save of the experts' rows, their convolution | `ik_convms` |
+//! | save of the key rows, save of the value rows, K/V preparation (one row) | `ik_kvpreps` |
 //! | expert selection, dispatch plan (one row) | `ik_route_rp` |
 //!
 //! A merged launch takes the place of the last of its launches. A launch is moved there only if
@@ -95,22 +95,16 @@ fn merge(l: &Lowered, u: &Uses, private: &dyn Fn(&str) -> bool, j: usize) -> Opt
         K::ConvM => {
             let [ring, cw, res, cursor] = &last.inputs[..] else { return None };
             let (i, x, ring) = save(ring, cursor, call.scalars[0])?;
-            let (k, comb, c) = u.maker(l, &x, &[K::W4Comb])?;
-            if !gone(&x, i) || comb.outputs[0].dims != x.dims || x.dims[0] != ring.dims[0] {
-                return None;
-            }
-            let mut inputs = comb.inputs.clone();
-            inputs.extend([cw.clone(), res.clone(), cursor.clone()]);
-            let mut scalars = call.scalars.clone();
-            scalars.push(c.scalars[0]);
-            Some((vec![k, i], op(K::ConvMS, scalars, inputs, vec![ring, last.outputs[0].clone()])))
+            let inputs = vec![x, cw.clone(), res.clone(), cursor.clone()];
+            Some((vec![i], op(K::ConvMS, call.scalars.clone(), inputs, vec![ring, last.outputs[0].clone()])))
         }
         K::KvPrep => {
             let [kraw, vraw, kx, vx, kcw, vcw, cursor] = &last.inputs[..] else { return None };
             let (i, k, kring) = save(kraw, cursor, call.scalars[1])?;
             let (n, v, vring) = save(vraw, cursor, call.scalars[1])?;
-            // The rows it takes its own coefficients from are the rows it saves.
-            if (k.buffer, v.buffer) != (kx.buffer, vx.buffer) || k.dims != kx.dims || v.dims != vx.dims {
+            // The rows it takes its own coefficients from are the rows it saves. (The merged build works
+            // row by row: on a tile it costs more than the launches it saves.)
+            if kx.dims.get(1) != Some(&1) || (k.buffer, v.buffer) != (kx.buffer, vx.buffer) || k.dims != kx.dims || v.dims != vx.dims {
                 return None;
             }
             let inputs = vec![k, v, kcw.clone(), vcw.clone(), cursor.clone()];
@@ -147,9 +141,6 @@ fn movable(l: &Lowered, from: &[usize], j: usize) -> bool {
 // TODO(rusty-bends-overhaul): every tensor still named holds after the merged graph what it holds
 // after `l`, and every launch replaced is in exactly one merge.
 pub(crate) fn fuse(l: &mut Lowered, private: &dyn Fn(&str) -> bool) -> Result<(), String> {
-    if !l.shared.is_empty() {
-        return Err("launches merge before shared runs are marked".into());
-    }
     let u = Uses::of(l);
     // Where every operation goes: itself, or the operation that takes its place.
     let mut into: Vec<usize> = (0..l.ops.len()).collect();
@@ -225,7 +216,7 @@ mod tests {
 
     fn step(nch: u64) -> (Lowered, IkDims) {
         let fmts = (0..24).map(|l| if l % 6 == 5 { IkExpertFmt::W8 } else { IkExpertFmt::W4 }).collect();
-        let d = IkDims::from_spec(&mini(), 1).unwrap().with_routed(true, fmts);
+        let d = IkDims::from_spec(&mini(), 1).unwrap().with_routed(true, fmts).with_pieces();
         (lower::lower(&try_build_step_graph(&d, nch * IK_CHUNK, nch, 1, &[]).unwrap()).unwrap(), d)
     }
 
@@ -250,10 +241,10 @@ mod tests {
             fuse(&mut l, &plan::prompt_scratch).unwrap();
             let (a, b) = (count(&plain), count(&l));
             let of = |m: &BTreeMap<K, usize>, k: K| m.get(&k).copied().unwrap_or(0);
-            for (parts, k) in [(K::ConvA, K::ConvAS), (K::ConvM, K::ConvMS), (K::KvPrep, K::KvPrepS), (K::Plan, K::RouteRP)] {
+            for (parts, k) in [(K::ConvA, K::ConvAS), (K::ConvM, K::ConvMS), (K::KvPrep, K::KvPrepS)] {
                 assert_eq!((of(&a, parts), of(&b, k)), (apps, apps), "{k:?}");
             }
-            for k in [K::Save, K::ConvA, K::ConvM, K::KvPrep, K::RouteR, K::Plan, K::W4Comb, K::MGateF] {
+            for k in [K::Save, K::ConvA, K::ConvM, K::KvPrep, K::MGateF] {
                 assert!(of(&a, k) >= apps && of(&b, k) == 0, "{k:?}");
             }
             // A mix stays apart only where a message gate or several norms read it.
@@ -265,15 +256,15 @@ mod tests {
                 Work::Tpc(c) if c.kernel == K::Norm => o.inputs[0].dims[2] > 1,
                 _ => true,
             }));
-            // The saves (4), the experts' sum and the selection of every application, and the norms.
-            assert_eq!(plain.ops.len() - l.ops.len(), 6 * apps + norms);
+            // The saves (4) of every application, and the norms. (The shared pass plans the experts.)
+            assert_eq!(plain.ops.len() - l.ops.len(), 4 * apps + norms);
             let written = |l: &Lowered| -> BTreeSet<String> {
                 l.ops.iter().flat_map(|o| &o.outputs).map(|v| l.buffers[v.buffer].name.clone()).collect()
             };
             let lost: BTreeSet<String> = written(&plain).difference(&written(&l)).cloned().collect();
             assert!(lost.iter().all(|n| plan::prompt_scratch(n)), "{lost:?}");
-            // The selected ids and the experts' sum, and every row a merged norm reads.
-            assert_eq!(lost.len(), 2 * apps + norms);
+            // Every row a merged norm reads.
+            assert_eq!(lost.len(), norms);
             assert!(l.buffers.iter().all(|b| !lost.contains(&b.name)));
             // The longest chain of launches that wait for each other.
             let chain = |l: &Lowered| {
@@ -287,7 +278,7 @@ mod tests {
             };
             let (long, short) = (chain(&plain), chain(&l));
             eprintln!("step nch={nch}: the longest chain goes from {long} to {short} operations");
-            assert!(long >= short + 6 * apps);
+            assert!(long >= short + 4 * apps);
             // Values flow as before: a buffer read is written earlier in the step iff it was.
             let order = |l: &Lowered| {
                 let mut done = BTreeSet::new();
@@ -348,7 +339,7 @@ mod tests {
         let mut l = plain;
         fuse(&mut l, &|_| false).unwrap();
         let n = count(&l);
-        assert_eq!((n.get(&K::MixN), n.get(&K::RouteRP), n.get(&K::ConvMS)), (None, None, None));
-        assert_eq!((n[&K::ConvAS], n[&K::KvPrepS]), (apps, apps));
+        assert_eq!((n.get(&K::MixN), n.get(&K::RouteRP)), (None, None));
+        assert_eq!((n[&K::ConvAS], n[&K::ConvMS], n[&K::KvPrepS]), (apps, apps, apps));
     }
 }

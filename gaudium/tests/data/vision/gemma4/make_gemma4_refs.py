@@ -13,7 +13,7 @@ the Rust check reads) and the model at <model_dir>:
     <out>/<stem>.soft.bf16   the soft tokens the decoder receives ({tokens, text hidden} BF16)
 
 Run with `TORCH_DEVICE_BACKEND_AUTOLOAD=0 HABANA_VISIBLE_DEVICES=` so the accelerator is never
-opened. The tower is built as the library's loader builds it (parameters in BF16, rotation
+opened. The tower is built as the library's loader builds it (parameters in F32, rotation
 frequencies in float32) and runs on the real rows only.
 """
 import json
@@ -83,8 +83,9 @@ def main():
     pcfg = {k: v for k, v in pcfg.items() if k != "image_processor_type"}
     proc = Proc(**pcfg)
 
-    # the image path's modules, parameters in BF16 (as the loader builds them)
-    torch.set_default_dtype(torch.bfloat16)
+    # the image path's modules, parameters in F32: in BF16 the reference strays from itself by more
+    # than the encoders it judges do
+    torch.set_default_dtype(torch.float32)
     vcfg = config.vision_config
     vcfg._attn_implementation = "sdpa"
     if unified:

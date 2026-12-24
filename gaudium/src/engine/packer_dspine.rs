@@ -10,41 +10,7 @@
 use super::bf16_round;
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 
-/// `{128, n}` f32 RoPE tables for 128-channel heads with full rotary pairs `(c, c + 64)`:
-/// lanes `[0..32)` and `[32..64)` carry `cos(pos * f_2j)`, lanes `[64..96)` / `[96..128)` the odd
-/// frequencies; the sine table holds `-sin` in the first half of each group and `+sin` in the second.
-pub fn rope128_tables(theta: f64, n: usize) -> (Vec<f32>, Vec<f32>) {
-    let mut c = vec![1.0f32; 128 * n];
-    let mut s = vec![0.0f32; 128 * n];
-    let freq: Vec<(f64, f64)> = (0..32)
-        .map(|j| {
-            (
-                theta.powf(-2.0 * (2 * j) as f64 / 128.0),
-                theta.powf(-2.0 * (2 * j + 1) as f64 / 128.0),
-            )
-        })
-        .collect();
-    for pos in 0..n {
-        let p = pos as f64;
-        let (cc, ss) = (
-            &mut c[pos * 128..(pos + 1) * 128],
-            &mut s[pos * 128..(pos + 1) * 128],
-        );
-        for (j, &(fe, fo)) in freq.iter().enumerate() {
-            let (se, ce) = (p * fe).sin_cos();
-            let (so, co) = (p * fo).sin_cos();
-            cc[j] = ce as f32;
-            cc[32 + j] = ce as f32;
-            ss[j] = -(se as f32);
-            ss[32 + j] = se as f32;
-            cc[64 + j] = co as f32;
-            cc[96 + j] = co as f32;
-            ss[64 + j] = -(so as f32);
-            ss[96 + j] = so as f32;
-        }
-    }
-    (c, s)
-}
+pub use crate::engine::qwen3::spec::dflash2::packer_dflash2::rope128_tables;
 
 /// Rows processed together so each weight row is read once per group of table rows.
 const GROUP: usize = 16;

@@ -237,7 +237,7 @@ fn command_sets_are_unchanged() -> Result<()> {
     for (fp8, kv8, tall) in [(false, false, false), (false, false, true), (true, false, true), (false, true, false), (false, true, true), (true, true, true)] {
         let value = print(|p| {
             for (prefix, images, encoder, groups) in [false, true].into_iter().flat_map(|prefix| {
-                [(false, None), (true, None), (true, Some((32, 4096, false)))]
+                [(false, None), (true, None), (true, Some((32, 4096)))]
                     .into_iter()
                     .flat_map(move |(images, e)| [0, 3, 8, 16, 61].map(|groups| (prefix, images, e, groups)))
             }) {

@@ -240,6 +240,7 @@ fn site(rows: Rows, layers: usize) -> Result<Site> {
                 w12: take(256 * (4 << 20))?,
                 w3: take(256 * (2 << 20))?,
                 fp8: None,
+                from: None,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -650,6 +651,7 @@ fn fp8_layers_bind_codes_scales_and_route_words() -> Result<()> {
             w12: base.w12.subspan(0, 256 * (2 << 20))?,
             w3: base.w3.subspan(0, 256 * (1 << 20))?,
             fp8: Some(f),
+            from: None,
             ..base
         };
         let mirror = (t == 8).then(|| take(rows.route_bytes()).unwrap());

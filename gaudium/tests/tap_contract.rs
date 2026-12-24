@@ -399,8 +399,13 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
             let resident = fs::read_to_string(dir.join("runtime.rs")).expect("Direct Muse Glimmer resident");
             assert!(src.contains("super::descriptor(cfg)?"));
             assert_on_shared_taps(module, &taps, &[&resident]);
-            // One lane runs every tap. The lanes' batch keeps no rows per lane and says so.
-            assert!(owner.contains("lanes > 1") && owner.contains("nic::options::untapped_reason("));
+            // One lane runs every tap. The lanes' batch keeps no rows per lane and says so
+            // (allowing --steer directly without step taps).
+            assert!(
+                owner.contains("lanes > 1")
+                    && (owner.contains("nic::options::untapped_reason(")
+                        || owner.contains("nic::options::untapped_reason_allowing_steer("))
+            );
             assert!(resident.contains("taps.prefilled(") && resident.contains("taps.end()"));
             continue;
         }

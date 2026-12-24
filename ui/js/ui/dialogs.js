@@ -2,7 +2,8 @@
 import { html, cx } from './h.js';
 import { useState, useEffect, useRef } from 'preact/hooks';
 import { Icon } from './icons.js';
-import { methodInfo, greedyOnly, fmtInt, fmt1, fmtGBs } from '../lib/stats.js';
+import { methodInfo, greedyOnly, fmtInt, fmt1 } from '../lib/stats.js';
+import { profileLines } from '../lib/profile.js';
 import { methodPickLabel } from '../lib/methods.js';
 import { placementOf, drafterNames } from '../lib/model.js';
 import { busyInfo, telemetryLine } from '../lib/card.js';
@@ -234,10 +235,8 @@ export function CardDialog({ engine, telemetry, hello, live, waterfall, onClose,
       <dt>build</dt><dd>${info.build || (hello && hello.build) || '–'}</dd>
       ${info.startup_s ? html`<dt>engine start</dt><dd>${fmt1(info.startup_s)} s</dd>` : null}
     </dl></div>
-    ${prof ? html`<div class="card-sec"><h3>Last profile (level 0)</h3><dl class="kv">
-      <dt>HBM flow</dt><dd>${fmtGBs(prof.hbm && prof.hbm.gbps)} (${prof.hbm ? Math.round((100 * prof.hbm.gbps) / 2450) : '–'}% of spec)</dd>
-      <dt>step</dt><dd>${fmt1(prof.step_ms)} ms, device busy ${fmt1(prof.busy_pct)}%</dd>
-      <dt>host</dt><dd>${prof.host ? `enqueue ${fmtInt(prof.host.enqueue_us)} µs, synLaunch ${fmtInt(prof.host.launch_us)} µs` : '–'}</dd>
+    ${prof ? html`<div class="card-sec"><h3>Last profile</h3><dl class="kv">
+      ${profileLines(prof).map(([k, v, title]) => html`<dt>${k}</dt><dd title=${title}>${v}</dd>`)}
       ${live.source === 'mock' ? html`<dt>source</dt><dd>mock: modelled, not measured</dd>` : null}
     </dl></div>` : null}
     ${waterfall && (waterfall.active || (waterfall.frames && waterfall.frames.length)) ? html`<div class="card-sec"><h3>Flight recorder</h3><${WaterfallPanel} wf=${waterfall} /></div>` : null}

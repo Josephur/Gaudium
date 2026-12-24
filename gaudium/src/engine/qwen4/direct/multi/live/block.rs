@@ -255,11 +255,11 @@ impl Session<'_, '_> {
                         return Ok(false);
                     }
                     match run {
-                        Run::Program(part) => launch(self.s, self.lease, &mut self.counters, part, block.rows, |r| whole(r, part))?,
+                        Run::Program(part) => launch(self.s, self.lease, &mut self.counters, part, block.rows, |r| whole(r, part), &mut None)?,
                         &Run::Core { core, part } => {
                             self.buf.put(self.s, place("cursor")?, &control(at(part))?)?;
                             for piece in pair.core(core, at(part), l.edge)? {
-                                launch(self.s, self.lease, &mut self.counters, piece, block.rows, |r| whole(r, piece))?;
+                                launch(self.s, self.lease, &mut self.counters, piece, block.rows, |r| whole(r, piece), &mut None)?;
                             }
                         }
                     }

@@ -151,6 +151,11 @@ impl LaneReuse {
         !self.hosts.is_empty()
     }
 
+    /// Rows between two positions a prompt can go on from.
+    pub(super) fn tile(&self) -> usize {
+        self.kept.tile as usize
+    }
+
     /// Before [`Self::bring`] and [`Self::begin`] of the same request, between two tiles or steps: where
     /// the prompt lane `lane` holds goes when the request drops it. The caller copies it before it does
     /// anything else.
@@ -346,6 +351,16 @@ impl LaneReuse {
         self.best(lane, prompt, marks, wanted).1.max(saved) as usize
     }
 
+    /// Lane `lane` gets a request. It may end before its prompt begins here.
+    // TODO(rusty-bends-overhaul): one that never begins reports no reuse, and not that of the lane's
+    // request before it.
+    pub(super) fn admitted(&mut self, lane: usize) {
+        self.tables[lane].not_begun();
+        if let Some(host) = self.hosts.get_mut(lane) {
+            host.not_begun();
+        }
+    }
+
     /// Lane `lane` starts to read `prompt` (`marks`: what its rows hold besides its tokens). `wanted`:
     /// it may go on from kept rows.
     // TODO(rusty-bends-overhaul): the rows a request goes on from are rows of the same tokens and
@@ -402,17 +417,21 @@ impl LaneReuse {
 
     /// A tile of lane `lane` read the rows `from..to`. The slot the state behind them goes to now,
     /// if it is one to keep; `whole`: every prompt that starts like this one reaches that state.
+    ///
+    /// Where no tile ends inside an image, `from` and `to` are the kept positions those rows have the
+    /// state of ([`position_at`](crate::engine::direct_prefix::position_at)), and the rows up to `to`
+    /// are read with the next tile. So a position stands behind that one, or behind [`Self::end`] if
+    /// its rows are all read by then.
     // TODO(rusty-bends-overhaul): a position is readable only behind the copy of its state, which
-    // the caller makes before anything else runs.
+    // the caller makes before anything else runs, and when every row in front of it was read.
     pub(super) fn read(&mut self, lane: usize, from: usize, to: usize, whole: bool) -> Option<usize> {
         let run = self.runs[lane].as_mut()?;
         let table = &mut self.tables[lane];
+        table.tiles_done(&run.prompt, &run.marks, from as u64 / self.kept.tile);
         let (keep, skip) = block_captures(&run.plan, self.kept.tile, from as u64, to as u64, whole);
         skip.into_iter().for_each(|s| table.skip_capture(s));
         let keep = keep?;
-        let tiles = to as u64 / self.kept.tile;
-        run.captured.push(tiles);
-        table.tiles_done(&run.prompt, &run.marks, tiles);
+        run.captured.push(to as u64 / self.kept.tile);
         Some(self.slot(lane, keep))
     }
 
@@ -424,6 +443,7 @@ impl LaneReuse {
         let whole = rows > 0 && rows.is_multiple_of(tile);
         // (a position at the very end that this run did not write is not this run's)
         let held = if whole && !stopped && !run.captured.contains(&(rows / tile)) { rows - 1 } else { rows };
+        table.tiles_done(&run.prompt, &run.marks, held / tile);
         table.prefill_end(&run.prompt, &run.marks, held);
         let slot = (stopped && (state || self.kept.state == 0)).then(|| table.keep_stop(&run.prompt, &run.marks)).flatten();
         if slot.is_some() {
@@ -437,10 +457,21 @@ impl LaneReuse {
         slot.map(|s| self.slot(lane, s))
     }
 
+    /// Whether lane `lane` currently has an active tracked prompt run (`begin` called, not yet
+    /// `end`ed or `forget`ten).
+    pub(super) fn has_run(&self, lane: usize) -> bool {
+        self.runs.get(lane).is_some_and(Option::is_some)
+    }
+
     /// Lane `lane`'s caches hold nothing to go on from.
+    // TODO(rusty-bends-overhaul): forgetting `lane` drops only `lane`'s active run, held table,
+    // pending brought mark, and unsaved host state; every other lane and every shelf stay intact.
     pub(super) fn forget(&mut self, lane: usize) {
         self.runs[lane] = None;
         self.tables[lane].clear();
+        if self.brought.is_some_and(|b| b.0 == lane) {
+            self.brought = None;
+        }
         if let Some(host) = self.hosts.get_mut(lane) {
             host.ended(false);
         }
@@ -644,5 +675,41 @@ mod tests {
         h.give(2, &ids(5000, 3));
         assert_eq!(h.choose(&ids(3000, 8), |l| l != 1), Some(0));
         assert_eq!(h.choose(&b, |_| false), None);
+    }
+
+    #[test]
+    fn steering_marks_isolate_lanes_and_shelves_and_forget_touches_only_one_lane() {
+        let shelves = Shelves { count: 1, rows: 16_384, row_bytes: 1 };
+        let mut r = LaneReuse::new(2, Kept::of(512, 3, 1 << 20)).unwrap().with_shelves(shelves);
+        let prompt = ids(6000, 11);
+        let m1 = [ImageId { start: 0, len: 0, rows: 0, cols: 0, pixels: [0x5354_4545, 1] }];
+        let m2 = [ImageId { start: 0, len: 0, rows: 0, cols: 0, pixels: [0x5354_4545, 2] }];
+        let next = [&prompt[..], &ids(200, 99)].concat();
+
+        // Lane 0 reads prompt with dose mark m1; Lane 1 reads same prompt with dose mark m2.
+        assert_eq!(read(&mut r, 0, &prompt, &m1).rows, 0);
+        // Lane 1 with m2 must share 0 rows with Lane 0's m1.
+        assert_eq!(r.expected(1, &next, &m2, true), 0);
+        assert_eq!(r.expected(1, &next, &[], true), 0);
+        assert_eq!(read(&mut r, 1, &prompt, &m2).rows, 0);
+
+        // Shelve Lane 1's m2 prompt onto shelf 2 by starting an unsteered prompt on Lane 1.
+        let other = ids(5500, 22);
+        let parked = r.park(1, &other, &[], true).expect("lane 1 m2 prompt parks to shelf 2");
+        assert_eq!(parked.shelf, 2);
+        read(&mut r, 1, &other, &[]);
+
+        // Now Lane 0 holds m1, Lane 1 holds unsteered `other`, shelf 2 holds m2.
+        // Mid-reply dose change on Lane 0 calls forget(0): ONLY Lane 0 is cleared.
+        r.forget(0);
+        assert!(!r.has_run(0));
+        assert_eq!(r.held(0), 0);
+        assert_eq!(r.expected(0, &next, &m1, true), 0, "forgotten lane 0 shares nothing");
+        // Lane 1's unsteered prompt AND shelf 2's m2 prompt remain completely intact!
+        assert_eq!(r.held(1), other.len());
+        assert_eq!(r.expected(0, &[&other[..], &ids(200, 3)].concat(), &[], true), 10 * 512);
+        assert_eq!(r.expected(0, &next, &m2, true), 11 * 512);
+        // Forgotten lane 0 has nothing to park either.
+        assert_eq!(r.park(0, &other, &[], true), None);
     }
 }

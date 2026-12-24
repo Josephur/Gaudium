@@ -8,9 +8,9 @@ Keep the installed images in place.
 | Entry point | Execution and firmware | Coverage |
 | --- | --- | --- |
 | Ordinary `--serve` and `--generate` | Wave MME or MME passthrough, with the existing scheduler and optional Gaudium NIC firmware | Normal model loading, drafting, concurrent requests and server features |
-| `--generate --q3-direct` and `--serve --q3-direct` | Direct-SCAL with the stock compute profile and optional Gaudium NIC firmware | Qwen3.8-27B, BF16 or FP8 (and Qwen3-8B, BF16 or FP8 with BF16 K/V, and Qwen3.6-35B-A3B, BF16 or FP8 with BF16 K/V, text and images on one lane at K=0 or with DFlash2), K=0, DSpine, DFlash2 or a DFusion seed, a context that is a multiple of 4096 up to 262144 and on-card or host vision on one lane |
-| `--generate --q4-direct` and `--serve --q4-direct` | Direct-SCAL with Compact MME or G2R1. Block verification uses Reports and the token plan. | Qwen4-35B-A3B in BF16, or converted with `--precision fp8` or `hybrid-moe-fp8`, with DFlash2, a DFusion seed or no drafter (K=0), up to 1048576 positions and on-card or host vision on one lane. `--serve` also runs 2 to 64 BF16 text lanes (`--parallel`), with DFlash2 or without a drafter. Captures and other plans read one row a step in BF16 at 4096 text positions. |
-| `--generate --mg-direct` and `--serve --mg-direct` | Direct-SCAL with the stock compute profile | BF16 (or `--precision fp8` dense-weight) Muse-Glimmer-1.5-30B, K=0, matching assistant or DFusion seed, up to 1048576 positions and on-card or host vision on one lane |
+| `--generate --q3-direct` and `--serve --q3-direct` | Direct-SCAL with the stock compute profile and optional Gaudium NIC firmware | Qwen3.8-27B, BF16 or FP8 (and Qwen3-8B, BF16 or FP8 with BF16 K/V, and Qwen3.6-35B-A3B, BF16 or FP8 with BF16 K/V, text and images on one lane at K=0 or with DFlash2), K=0, DSpine, DFlash2 or a DFusion seed, a context that is a multiple of 4096 up to 262144 and on-card or host vision on one lane. `--serve` also runs several lanes (`--parallel`) at K=0, on Qwen3.8-27B with images and videos |
+| `--generate --q4-direct` and `--serve --q4-direct` | Direct-SCAL with Compact MME or G2R1. Block verification uses Reports and the token plan. | Qwen4-35B-A3B in BF16, or converted with `--precision fp8` or `hybrid-moe-fp8`, or its FP8 release, with DFlash2, a DFusion seed or no drafter (K=0), up to 1048576 positions and on-card or host vision on one lane. `--serve` also runs 2 to 64 text lanes in the same formats (`--parallel`), with DFlash2 or without a drafter. Captures and other plans read one row a step in BF16 at 4096 text positions. |
+| `--generate --mg-direct` and `--serve --mg-direct` | Direct-SCAL with the stock compute profile | BF16 (or `--precision fp8` dense-weight) Muse-Glimmer-1.5-30B, K=0, matching assistant or DFusion seed, up to 1048576 positions and on-card or host vision on one lane. `--serve` also runs 2 to 64 lanes (`--parallel`) of text, images and videos at K=0 |
 | `--q4-v5-experts` and `--q4-v5-readout` | V5 owner with a separate scheduler, MME, TPC and eDMA image set | Numerical qualification of the eight-expert group and full output head from private captures |
 
 [DFusion](dfusion.md) can adapt the matching drafter or learn a seed on
@@ -510,8 +510,15 @@ scales that `gaudium --fp8-calibrate ... --q4-direct <H6>` measures. A table
 of the graph engine serves too. Full FP8 converts the dense projections and
 the routed experts, the hybrid form the experts only. K/V, recurrent state,
 the prediction head and the drafter stay BF16. Both forms run on one lane or
-several, and the table can [keep single matrices in BF16](quality.md). FP8
-checkpoints are refused before the card opens.
+several, and the table can [keep single matrices in BF16](quality.md).
+
+`MODEL` may also be the FP8 release of the model, Qwen4-35B-A3B-FP8. It has
+the routed experts and the n-gram table in FP8 and everything else in BF16.
+Its experts run in FP8 by default, without `--precision` or a table.
+`--precision q4-direct=bf16` turns them into BF16 while loading, `fp8` also
+converts the dense projections and needs the activation table. The
+[release compared with BF16](measurements/qwen4-direct-token/precision.md#the-fp8-release-of-the-model)
+passes the same quality bars.
 
 BF16 is the default. Neither FP8 form lost anything measurable on 120 tasks
 with one right answer or in finding passkeys, but replies differ from
@@ -587,8 +594,26 @@ The lanes of either Qwen3 model read a prompt in the tiles one lane reads it
 in, up to 512 tokens each, with a decode step of the other lanes after every
 tile. The tiles run on caches of their own, one lane's K/V beside those of
 the lanes, and a prompt read to its end is copied into its lane. A lane keeps
-no prompt for the next request yet. A context that does not fit is refused at
-load with the bytes it needs and the largest one that fits.
+the rows of its last prompt for the next request (`--prefix-cache 0`: none). A
+context that does not fit is refused at load with the bytes it needs and the
+largest one that fits.
+The lanes of Qwen3.8-27B, Muse Glimmer and Gemma 4 read images and videos as
+one lane does, encoded on the card or, but for Gemma 4, on the host
+(`--model-vision id=<N>` or `host`). Those of Gemma 4 E2B, E4B and 12B take
+audio clips too.
+The card encodes an image or a clip between two steps of the other lanes, just
+before the tile that holds its rows. The host encodes it beside the card, and
+the other lanes go on writing meanwhile. A chat with the same images goes on from
+the rows its lane keeps, and every reply has the tokens it has alone. Muse
+Glimmer's lanes take images where they read prompts in tiles (up to 16 lanes,
+or more than 8,192 tokens a lane). Beside a request with an image of 3,960
+patches encoded on the card, a reply on another lane waited at most 0.41 s for
+a token on Qwen3.8-27B and 0.52 s on Muse Glimmer, most of it in the encoder
+(BF16, four lanes, measured). Encoded on the host, the same image takes many
+seconds, and the longest wait of the other reply was 0.04 s (Muse Glimmer).
+Gemma 4 makes at most 280 tokens of an image: beside the largest one, a video
+and a clip, a reply on another lane waited at most 0.07 s for a token on E4B,
+0.11 s on 12B (both four lanes) and 0.25 s on 31B (two lanes, no clip; BF16).
 Choose `--max-ctx 262144` for the full checkpoint or `--max-ctx 4096`
 for a smaller allocation. The server reserves 128 positions for verification.
 The prompt and reply together can use 262,016 or 3,968 tokens respectively.

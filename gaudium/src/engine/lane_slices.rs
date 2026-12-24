@@ -53,6 +53,11 @@ pub(crate) trait SlicedLanes {
     /// Lane `lane`'s slice failed with `err` (the engine drained its streams): the request ends
     /// with it. `Ok(None)` when it did; `Err` ends the lane loop (a failed drain).
     fn fail_prefill(&mut self, lane: usize, pre: Self::Pre, err: String) -> Result<Option<Self::Run>, String>;
+    /// Does lane `lane`'s prompt wait for work beside the card (an image the host encodes)? It then
+    /// has no turn, and the other lanes have theirs.
+    fn waits(&mut self, _lane: usize) -> bool {
+        false
+    }
     /// Drains the prefill tile in flight (before other work touches the card).
     fn drain_prefill(&mut self) -> Result<(), String>;
     /// Has `run` ended (its lane drains without decoding)?
@@ -72,7 +77,22 @@ pub(crate) enum Turn {
 
 /// Microseconds since `t0` (the lane schedule's time unit).
 pub(crate) fn micros_since(t0: Instant) -> u64 {
+    #[cfg(test)]
+    if let Some(told) = TOLD.get() {
+        return told;
+    }
     u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What every slice and step of this thread takes, whatever the clock says: that of a test's card.
+    pub(crate) static TOLD: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The prefilling lanes that wait for nothing beside the card.
+fn reading<'a, E: SlicedLanes>(eng: &'a mut E, pre: &'a [Option<E::Pre>]) -> impl Iterator<Item = (usize, &'a E::Pre)> {
+    pre.iter().enumerate().filter_map(|(l, p)| p.as_ref().map(|p| (l, p))).filter(|&(l, _)| !eng.waits(l))
 }
 
 /// Is any lane prefilling?
@@ -116,12 +136,13 @@ impl SliceDriver {
         eng.drain_prefill()?;
         let us = self.slice_t0.take().map_or(0, micros_since);
         let decoding = eng.lane_table().batch().len() as u64;
-        let prefilling = pre.iter().flatten().count() as u64;
+        let prefilling = reading(eng, pre).count() as u64;
         self.sched.slice_drained(us, decoding, prefilling);
         Ok(())
     }
 
-    /// This pass's turn (`decoding`: a lane decodes; `ahead`: a decode step is queued ahead).
+    /// This pass's turn (`decoding`: a lane decodes; `ahead`: a decode step is queued ahead). It is
+    /// idle too while every prompt left waits for work beside the card.
     /// A tile in flight is drained now unless the turn is the next tile of its own lane
     /// (draining only raises the decode time owed from its floor, so the turn stands).
     pub(crate) fn turn<E: SlicedLanes>(
@@ -131,12 +152,10 @@ impl SliceDriver {
         decoding: bool,
         ahead: bool,
     ) -> Result<Turn, String> {
-        let next = self.sched.next_prefill(
-            pre.iter()
-                .enumerate()
-                .filter_map(|(l, p)| p.as_ref().map(|p| (l, E::tiles_left(p)))),
-        );
-        let turn = self.sched.turn(any_prefilling(pre), decoding, ahead);
+        // TODO(rusty-bends-overhaul): a lane that waits gets no turn, and one that does not is never
+        // passed over for it.
+        let next = self.sched.next_prefill(reading(eng, pre).map(|(l, p)| (l, E::tiles_left(p))));
+        let turn = self.sched.turn(next.is_some(), decoding, ahead);
         let own_tile = match turn {
             LaneTurn::LtPrefill => next,
             LaneTurn::LtDecode | LaneTurn::LtIdle => None,
@@ -172,10 +191,10 @@ impl SliceDriver {
         let t0 = Instant::now();
         // (this lane was taken out of `pre` above: it counts as prefilling for its own slice, as
         // it does for a middle slice settled in `settle`)
-        let counts = |eng: &E, pre: &[Option<E::Pre>]| {
+        let counts = |eng: &mut E, pre: &[Option<E::Pre>]| {
             (
                 eng.lane_table().batch().len() as u64,
-                pre.iter().flatten().count() as u64 + 1,
+                reading(eng, pre).count() as u64 + 1,
             )
         };
         let started = match eng.prefill_slice(lane, &mut p) {
@@ -245,6 +264,8 @@ mod tests {
         log: Vec<String>,
         in_flight: Option<usize>,
         drains: u64,
+        /// The lane that waits.
+        waiting: Option<usize>,
     }
 
     struct MockPre {
@@ -303,6 +324,9 @@ mod tests {
         fn fail_prefill(&mut self, lane: usize, _pre: MockPre, err: String) -> Result<Option<MockRun>, String> {
             self.log.push(format!("F{lane}:{err}"));
             Ok(None)
+        }
+        fn waits(&mut self, lane: usize) -> bool {
+            self.waiting == Some(lane)
         }
         fn drain_prefill(&mut self) -> Result<(), String> {
             self.in_flight = None;
@@ -374,6 +398,7 @@ mod tests {
             log: Vec::new(),
             in_flight: None,
             drains: 0,
+            waiting: None,
         }
     }
 
@@ -388,6 +413,31 @@ mod tests {
         assert!(first_d < last_p1, "lane 1's tiles ran back to back: {log:?}");
         assert_eq!(log.iter().filter(|s| *s == "P1").count(), 6);
         assert!(eng.in_flight.is_none());
+    }
+
+    /// A lane that waits for work beside the card has no turn, whatever it has left: the other prompt
+    /// is read, and the card is idle when it is all that is left.
+    #[test]
+    fn a_waiting_lane_has_no_turn() {
+        let mut eng = mock(2);
+        eng.waiting = Some(0);
+        let mut drv = SliceDriver::new(2);
+        let mut runs: Vec<Option<MockRun>> = vec![None, None];
+        let mut waits: Vec<Option<MockPre>> = vec![Some(pre(1, 3)), Some(pre(2, 3))];
+        for lane in 0..2 {
+            eng.table.admit(lane, false).unwrap();
+            drv.admitted(lane);
+        }
+        for _ in 0..2 {
+            assert_eq!(drv.turn(&mut eng, &waits, false, false).unwrap(), Turn::Prefill(1));
+            drv.prefill(&mut eng, &mut runs, &mut waits, 1).unwrap();
+        }
+        assert_eq!(drv.turn(&mut eng, &waits, true, false).unwrap(), Turn::Decode);
+        drv.step_ended(Instant::now() - std::time::Duration::from_secs(1));
+        assert_eq!(drv.turn(&mut eng, &waits, true, false).unwrap(), Turn::Decode);
+        assert_eq!(drv.turn(&mut eng, &waits, false, false).unwrap(), Turn::Idle);
+        eng.waiting = None;
+        assert_eq!(drv.turn(&mut eng, &waits, true, false).unwrap(), Turn::Prefill(0));
     }
 
     #[test]
