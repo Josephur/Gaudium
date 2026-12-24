@@ -222,7 +222,7 @@ impl MemReport {
     /// Prints the itemised plan lines (`HBM plan by part: ...`) to stderr.
     pub fn log_plan(&self) {
         for line in self.log_lines() {
-            eprintln!("[gaudium] {line}");
+            say(format_args!("[gaudium] {line}"));
         }
     }
 
@@ -848,9 +848,38 @@ fn app_suffix(name: &str) -> Option<&str> {
     Some(&tail[1..])
 }
 
+/// Writes one log line to stderr in one piece. The server and its workers share stderr, and
+/// `eprintln!` writes a line in parts, so lines of two processes can run into each other.
+pub(crate) fn say(line: std::fmt::Arguments<'_>) {
+    say_to(&mut std::io::stderr(), line);
+}
+
+// TODO(rusty-bends-overhaul): one call writes the whole line and its end, whatever the line's arguments.
+fn say_to(out: &mut impl std::io::Write, line: std::fmt::Arguments<'_>) {
+    // A log that nobody reads any more must not end the server.
+    let _ = out.write_all(format!("{line}\n").as_bytes());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_log_line_is_written_in_one_piece() {
+        struct Pieces(Vec<Vec<u8>>);
+        impl std::io::Write for Pieces {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.push(b.to_vec());
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut out = Pieces(Vec::new());
+        say_to(&mut out, format_args!("[gaudium] L{}: {:.2} GiB, {} chunks", 1, 38.0, 7));
+        assert_eq!(out.0, [b"[gaudium] L1: 38.00 GiB, 7 chunks\n".to_vec()]);
+    }
 
     fn sample() -> MemReport {
         let mut r = MemReport::new();

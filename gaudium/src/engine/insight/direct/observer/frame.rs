@@ -14,7 +14,7 @@ pub(crate) struct Reports {
     runs: u64,
     submit: Duration,
     doorbell: Duration,
-    increments: u64,
+    pub(super) increments: u64,
     patched: u64,
     skipped: u64,
     passthrough: u64,
@@ -31,6 +31,20 @@ impl Reports {
         self.passthrough += u64::from(r.mme_passthrough);
     }
 
+    /// Counts what `other` did too.
+    pub(crate) fn join(&mut self, other: &Self) {
+        self.prepare += other.prepare;
+        self.upload += other.upload;
+        self.readout += other.readout;
+        self.runs += other.runs;
+        self.submit += other.submit;
+        self.doorbell += other.doorbell;
+        self.increments += other.increments;
+        self.patched += other.patched;
+        self.skipped += other.skipped;
+        self.passthrough += other.passthrough;
+    }
+
     fn json(&self) -> String {
         format!(
             "{{\"runs\":{},\"submit_us\":{},\"doorbell_ns\":{},\"increments\":{},\"patched\":{},\"skipped\":{},\"passthrough\":{}}}",
@@ -42,6 +56,8 @@ impl Reports {
 
 pub(super) struct Step {
     pub run: std::sync::Arc<str>,
+    /// Of several lanes: which one the request is on, and how many there are.
+    pub lane: Option<[usize; 2]>,
     pub step: u64,
     pub position: usize,
     pub rows: u32,
@@ -139,6 +155,9 @@ impl Step {
             self.target.json(), self.draft.json(), fw::ARC_OBSERVER, sample.status,
             sample.elapsed.as_micros(), sample.ticks, self.dropped
         );
+        if let Some([lane, lanes]) = self.lane {
+            write!(out, ",\"lane\":{lane},\"lanes\":{lanes}").unwrap();
+        }
         // DSpine's next draft belongs to the step that consumes it.
         // Sum before rounding so short host operations retain their weight.
         if self.step != 0 {
@@ -192,6 +211,7 @@ mod tests {
     fn test_step(rows: u32) -> Step {
         Step {
             run: "test".into(),
+            lane: None,
             step: 1,
             position: 12,
             rows,
@@ -236,7 +256,12 @@ mod tests {
             assert!(frame.len() < 16 * 1024);
             let f = parse_json(&frame).unwrap();
             assert_eq!(f.get("precision").unwrap().as_str(), Some("FP8"));
-            assert!(f.get("sampled_rows").is_none());
+            assert!(f.get("sampled_rows").is_none() && f.get("lane").is_none() && f.get("lanes").is_none());
+            let of = Step { lane: Some([3, 16]), ..test_step(rows) };
+            let on_a_lane = of.json(model, Sample::checked(model, rows, vec![0x7fc1_7f80; model.words(rows)], 0));
+            assert!(on_a_lane.len() < 16 * 1024);
+            let g = parse_json(&on_a_lane).unwrap();
+            assert_eq!([g.get("lane").unwrap().as_u64(), g.get("lanes").unwrap().as_u64()], [Some(3), Some(16)]);
             let layers = f.get("bf16_peaks").unwrap().as_array().unwrap();
             assert_eq!(layers.len(), 64);
             assert_eq!(layers[0].as_array().unwrap().len(), rows as usize);

@@ -22,12 +22,14 @@ Live collection is built into `gaudium` and **off by default**. Pass
 `--observatory` before `--serve` to enable it with a supported Direct
 profile. With collection off, the viewer can still open traces and
 replays. The agent endpoint returns `enabled: false` and no records.
-A model whose engine has no observatory (several lanes, Qwen3.6, embeddings)
-runs without it: after its first load `options_off` in `/props` names the reason.
+A model whose engine has no observatory (several lanes of Qwen4, Inkling 2,
+embeddings) runs without it: after its first load `options_off` in `/props`
+names the reason.
 
 The viewer opens the bundled card captures and checks for a live stream
 on that server. The source menu lets you switch back to the replays.
-Pick a run from the model menu.
+Pick a run from the model menu. With several lanes a live view stays with
+the run it shows until that run ends, while the others go on beside it.
 `moe-replay` shows steady routed decode, `dense-replay` shows speculative
 rows and `moe-spikes` shows three long steps. All three ran on one Gaudi 2.
 
@@ -58,7 +60,8 @@ rows and `moe-spikes` shows three long steps. All three ran on one Gaudi 2.
   Canvas 2D. Reduced motion starts replays paused.
 * **Export** saves the selected run in the current window. Open or drop JSON
   and JSON Lines files locally. The viewer does not upload files. The live
-  browser history retains 512 records across runs. A paused follower resumes
+  browser history retains 512 records across runs, of several lanes 512 for
+  each and 4,096 at most. A paused follower resumes
   from its last server cursor. Replaying a live snapshot detaches it.
   On connection the viewer opens at the latest step. It then paces each
   batch at recorded readout times with up to 350 ms of playback buffering.
@@ -67,7 +70,8 @@ rows and `moe-spikes` shows three long steps. All three ran on one Gaudi 2.
 
 ## Capture on one card
 
-Every Direct-SCAL target with one lane can capture (see [the tap
+Every Direct-SCAL target with one lane can capture, and Gemma 4, Muse
+Glimmer 1.5, Qwen3.8 and Qwen3-8B with several (see [the tap
 interface](#the-tap-interface)). Qwen4 uses 4,096 positions. Qwen3.8
 DSpine supports any multiple of 4,096 positions up to 262,144. Muse Glimmer 1.5 serves any
 context it loads. Use the [Direct setup and lease rules](g2cfirm.md). The
@@ -168,7 +172,7 @@ gaudium --observatory-report "$TRACE"
 | Parameter | Behavior |
 |---|---|
 | `view` | `frames` by default, or `report` for an on-demand reduction |
-| `limit` | Records scanned, 1 to 256, default 128 |
+| `limit` | Records scanned, 1 to 1,024, default 128. Of a load with several lanes every lane writes a record a step, so scan as many times more. |
 | `since` | Exclusive unsigned cursor. Omit for the newest page. `0` starts at the oldest retained record and reports any expired prefix. |
 | `stream` | Send the last stream ID with the cursor. A changed stream or future cursor resets to a new newest page. |
 | `run` | Optional exact run ID or `latest` for the last run in **this page**. Applied after pagination. Unmatched records still advance the cursor. |
@@ -176,7 +180,7 @@ gaudium --observatory-report "$TRACE"
 
 Both views include `enabled`, `stream`, `capacity`, `latest`, `next`, `lost`
 and `reset`. A restart invalidates a previous cursor. A slow reader can
-miss `lost` records from the fixed 256-record ring. Count that separately
+miss `lost` records from the fixed 1,024-record ring. Count that separately
 from producer drops. `enabled: false` means the server was started without
 the feature. A page can have no matches, even when the cursor advances.
 For continuous analysis, page unfiltered frames, group by `run`, and
@@ -197,6 +201,7 @@ The decode axis starts at one. A window may start partway through a run.
 | `run`, `step`, `phase` | Opaque request identifier, step number and `prefill` or `decode` |
 | `backend`, `model`, `precision`, `layers` | Direct target (the name of its checkpoint directory) and weight precision. See the model details below. |
 | `kind` | `routed` (the steps carry `routes`) or `dense` (they carry `bf16_peaks`). Captures of before this field have none. |
+| `lane`, `lanes` | Only of a load with several lanes: the one the request ran on, counted from zero, and how many there are. Their records come in turns. |
 | `prompt`, `reused` | Prompt length and positions reused by the owner |
 | `position`, `rows`, `committed` | First input position, program width and committed predictions. Prefill reports uncached prompt length and one prediction. Dense speculative suffixes can be rejected. |
 | `wall_us`, `elapsed_us`, `ttft_us` | Monotonic host intervals. Time since the previous prediction readout, time since request start and time to first readout. The first wall interval equals TTFT. |
@@ -209,10 +214,26 @@ The decode axis starts at one. A window may start partway through a run.
 
 One completed drain precedes each sample. `prefill` has no layer sample.
 `late` means a buffer could have been reused, `busy` means the read could
-not be queued, `invalid` means the payload failed checks, and `fault`
+not be queued (with several lanes: the reader still had an earlier step),
+`invalid` means the payload failed checks, and `fault`
 means the collector could not complete its command. An unavailable sample
 has no layer payload. Keep its timing record. Gaps in step numbers indicate
 missing records. Never fill gaps by repeating a previous sample.
+
+A step that several lanes take together is in the record of each, with that
+lane's rows and tokens and the time of the whole step. Its `target` and
+`draft` are therefore not to be added up over runs: two lanes that report
+30 ms each had one program of 30 ms, not two. `wall_us` is the time between
+two steps of the same lane. It holds what the owner did for the other lanes
+in between, such as reading a prompt. Drafts that the drafter makes behind a
+step, for all its lanes at once, are in the next record of each of them.
+
+A record counts the programs of the model and of its drafter, in the first
+record of a request those that read its prompt. No record counts the encoder
+of a picture, a video or a sound: with one lane the record begins behind it,
+with several its time is outside. Neither are counted the copies of kept rows
+and states, and on Muse Glimmer the embedding of a tile with pictures and,
+with one lane, the readout behind the prompt.
 
 ### Report format
 
@@ -337,12 +358,20 @@ with the number that does not fit, never by name and never silently.
   values) and Qwen3-8B (4,096) are such models. Their K=0 steps all write
   that row, where the 27B's write two rows in turn, so more of their
   samples can be `late`. Lifting it needs the stride in the observer's
-  configuration word, which is a firmware change.
-* *Lanes*: the batched Direct workers (`--parallel` above 1) are
-  separate step programs that do not implement the interface yet. A load
-  with more than one lane is served with the taps off and `/props` says
-  why. This is unfinished work, not a hardware limit: the interface
-  already carries a lane in every call.
+  configuration word, which is a firmware change. With several lanes
+  every model has all its rows read, up to 16 of a lane: there the card
+  copies the first cache line of each row to a place whose rows lie as far
+  apart as the core expects.
+* *Lanes*: with `--parallel` above 1 Gemma 4, Muse Glimmer 1.5, Qwen3.8
+  and Qwen3-8B run all three for every lane (`LaneTaps`).
+  There the engine also names the rows of a step the lanes take together
+  (`shared`, `hidden_of_all`, `query_of_all`), and passes on what the
+  lane loop says of its lanes (`LaneEngine::tell`). The lanes never wait
+  for the observatory: while its core reads the lines of one step, those
+  of the next are not copied, and the records of that step say `busy`.
+  The other batched Direct workers do not implement the interface yet:
+  such a load is served with those taps off and `/props` says why. This is
+  unfinished work, not a hardware limit.
 
 ### What each tap costs
 
@@ -375,6 +404,32 @@ made at its load.
   the shortest (6.8 ms), and the Qwen owners still deliver a step's
   readouts between two steps (`stage`), not beside the next one
   (`step` and `beside`, which Glimmer's owner uses).
+
+With several lanes: four lanes of 32,768 positions, greedy, BF16 weights
+and K/V, replies of 300 tokens on all four at once, every lane read.
+Milliseconds a token of one lane, medians of the rounds: Radar and Mind
+Reader on and off in turns on one server, the Observatory as six rounds on
+a server without it and six on one with it.
+
+| Model, loop | Off | Radar and Mind Reader | Off | Observatory |
+|---|---:|---:|---:|---:|
+| Gemma 4 E4B, its assistant | 8.38 | 8.30 | 8.16 | 8.33 |
+| Qwen3-8B, `K=0` | 12.23 | 12.29 | 12.29 | 12.34 |
+| Muse Glimmer 1.5 30B, `K=0` | 29.87 | 29.88 | 29.73 | 29.91 |
+| Qwen3.8-27B, `K=0` | 28.93 | 29.02 | 28.95 | 29.40 |
+
+* Every reply is the one of a server without them, and the one its request
+  gets alone. The readouts are the values of one lane.
+* The rounds of Gemma's drafting loop differ by up to 8 %, so neither of its
+  two differences means anything. Of Qwen3.8's six rounds with the
+  Observatory the first three took 29.7 ms and the last three 29.0.
+* On several lanes the readers run beside the steps, so their own time
+  (about 0.1 ms a lane and step for the observatory) does not add to a
+  step. What does is the copy of the rows they read.
+* The plan of a load has the memory for this: up to 18 MiB for Radar and
+  Mind Reader, 0.1 to 0.4 MiB for the Observatory, and for it also the
+  output rows of all layers of a step where the engine does not keep them
+  anyway (2.6 MiB on Muse Glimmer).
 
 ## Collection and ownership
 

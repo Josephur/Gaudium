@@ -376,6 +376,11 @@ impl GraphBuilder {
         self.tensors[id.0].dtype
     }
 
+    /// Extents of a tensor declared in this graph, the innermost first.
+    pub fn tensor_dims(&self, id: TensorId) -> &[u64] {
+        &self.tensors[id.0].dims
+    }
+
     /// Finds a persistent tensor of this graph by name.
     pub fn find_persistent_tensor(&self, name: &str) -> Option<TensorId> {
         self.tensors

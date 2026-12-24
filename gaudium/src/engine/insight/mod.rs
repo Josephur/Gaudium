@@ -307,7 +307,7 @@ fn no_cores(flag: &str) -> String {
 /// the family are no reason). `probes_file`: the model's probes (`options::probes_for`);
 /// `steer_file`: its steering patch (`options::steer_for`).
 pub fn want(m: &TapModel, max_ctx: u64, lanes: u64, cores: Cores, probes_file: Option<&FsPath>, steer_file: Option<&crate::steer::Source>) -> Result<Option<Want>, String> {
-    want_for(m, max_ctx, lanes, cores, ProbeAsk::File(probes_file), steer_file)
+    want_for(m, max_ctx, lanes, cores, ProbeAsk::File(probes_file), SteerAsk::Core(steer_file))
 }
 
 /// Where a load's probes come from.
@@ -317,6 +317,15 @@ pub enum ProbeAsk<'a> {
     File(Option<&'a FsPath>),
     /// None yet: the load keeps the calibration unit's rows for the probes to be made from.
     Calibrate,
+}
+
+/// Where a load applies its steering patch.
+#[derive(Debug, Clone, Copy)]
+pub enum SteerAsk<'a> {
+    /// The patcher core reads for it, with the model's patch file, if one is named.
+    Core(Option<&'a crate::steer::Source>),
+    /// A kernel of the load alone (`engine/direct_steer.rs`): no core and no row is asked for it.
+    Kernel,
 }
 
 /// Elements of one hidden row the probes of a model read: all residual streams where a model has
@@ -357,9 +366,13 @@ fn calibration_shape(m: &TapModel) -> Result<u64, String> {
     Ok(unit)
 }
 
-/// [`want`] for a load whose probes may still be to make.
-pub fn want_for(m: &TapModel, max_ctx: u64, lanes: u64, cores: Cores, probes: ProbeAsk<'_>, steer_file: Option<&crate::steer::Source>) -> Result<Option<Want>, String> {
-    let o = options::get();
+/// [`want`] for a load whose probes may still be to make, or that steers without a core.
+pub fn want_for(m: &TapModel, max_ctx: u64, lanes: u64, cores: Cores, probes: ProbeAsk<'_>, steering: SteerAsk<'_>) -> Result<Option<Want>, String> {
+    want_with(options::get(), m, max_ctx, lanes, cores, probes, steering)
+}
+
+/// [`want_for`] with the options `o`.
+fn want_with(o: &options::Options, m: &TapModel, max_ctx: u64, lanes: u64, cores: Cores, probes: ProbeAsk<'_>, steering: SteerAsk<'_>) -> Result<Option<Want>, String> {
     if !o.any() {
         return Ok(None);
     }
@@ -413,7 +426,9 @@ pub fn want_for(m: &TapModel, max_ctx: u64, lanes: u64, cores: Cores, probes: Pr
         }
     }
     let mut steer = None;
-    if o.asks_steer() {
+    // TODO(rusty-bends-overhaul): a load that steers in a kernel plans the readouts of the same load without
+    // steering.
+    if let (true, SteerAsk::Core(steer_file)) = (o.asks_steer(), steering) {
         // a patch file that cannot be read fails the load (no model could use it)
         let shape = match (cores.patcher, steer_file) {
             (false, _) => Err(no_cores(options::STEER_FLAG)),
@@ -1080,6 +1095,7 @@ impl Taps {
                 chunk_tokens: r.chunk_tokens,
                 kv_chunk: m.kv_chunk,
                 kcaches,
+                staging: None,
             };
             let core = dev.nic_cores().and_then(|c| c.radar.clone()).ok_or("the radar's NIC core does not answer")?;
             if verbose {

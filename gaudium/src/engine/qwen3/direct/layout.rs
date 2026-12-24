@@ -1,6 +1,6 @@
 //! Shared weights, recurrent state in step parity, per-width dense views
 //! and private post-product scale tables. All programs are synchronous.
-use crate::engine::direct_fp8;
+use crate::engine::{direct_fp8, insight::direct::Blocks};
 use super::geometry::Geometry;
 use super::{Error, Result};
 use crate::synapse::graph::{GraphBuilder, TensorView};
@@ -543,6 +543,13 @@ impl Layout {
     /// Bytes of one row (every head's channels) of a target K or V cache.
     pub(super) fn kv_row(&self) -> u64 {
         self.geom.kv_width() * if self.kv8 { 1 } else { 2 }
+    }
+
+    /// How the target's keys lie in a page of its cache, and the queries of a reply step: each head has
+    /// a block of its own.
+    pub(super) fn attention_blocks(&self) -> [Blocks; 2] {
+        let (heads, row) = (self.geom.kv_heads, self.kv_row() / self.geom.kv_heads);
+        [heads, heads * self.geom.queries].map(|count| Blocks { count, row })
     }
 
     /// The layout of `graphs` at all the positions their programs reach.

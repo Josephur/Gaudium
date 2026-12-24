@@ -1,8 +1,9 @@
 //! Clear the private state and workspace with stock compute eDMA. A read-only
 //! zero tile lives in SRAM, separate from every model and observation view.
 use super::{layout::Layout, reuse, Result};
-use crate::engine::qwen4::direct::device::Lease;
+use crate::engine::{direct_load::zero_from, qwen4::direct::device::Lease};
 use g2cf_exec::{
+    arena::Span,
     packets::dag::{EdmaTransfer, Node, Operation},
     runtime::dag::{DagSession, PreparedDag, ResidentBuffer},
     tpc::Element,
@@ -22,7 +23,7 @@ const COPIES: u64 = 96;
 
 pub(super) struct Reset {
     programs: Vec<PreparedDag>,
-    _zero: ResidentBuffer,
+    zeros: ResidentBuffer,
 }
 
 // TODO(rusty-bends-overhaul): split only at cache lines, without gaps.
@@ -116,7 +117,7 @@ impl Reset {
         }
         Ok(Self {
             programs,
-            _zero: zero,
+            zeros: zero,
         })
     }
 
@@ -139,6 +140,12 @@ impl Reset {
         let program = s.prepare(|_| Ok(nodes))?;
         s.verify_program(&program)?;
         Ok(program)
+    }
+
+    /// Zeroes `spans` beside the load, once: caches that are read whole must hold finite rows behind a
+    /// cursor too, whose values still meet a zero weight (`0 * NaN`).
+    pub(super) fn zero(&self, s: &mut DagSession, spans: impl IntoIterator<Item = Span>) -> Result<()> {
+        Ok(zero_from(s, self.zeros.span(), spans).map_err(|e| format!("zero the lanes' memory: {e}"))?)
     }
 
     pub(super) fn run(&self, s: &mut DagSession, lease: &Lease) -> Result<()> {

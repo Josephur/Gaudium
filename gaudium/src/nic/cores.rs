@@ -249,6 +249,21 @@ impl CoreLink {
         }
         self.quiet()
     }
+
+    /// Ends the session of a Direct owner: returns once the core reads no device memory any more, with
+    /// what had taken it out of use, if anything did.
+    // TODO(rusty-bends-overhaul): Never release the DAG while an ARC can
+    // still read a supplied address, including on a timeout or unwind.
+    fn retire(&mut self) -> Result<(), String> {
+        if !self.quiet() && !self.stop(QUIET_WAIT) {
+            eprintln!("[gaudium] waiting for NIC ARC {} to retire its request before Direct teardown", self.arc);
+            while !self.stop(QUIET_WAIT) {}
+        }
+        match &self.trouble {
+            Some(reason) => Err(format!("NIC ARC {}: {reason}", self.arc)),
+            None => Ok(()),
+        }
+    }
 }
 
 /// What a request code asks of a core (`None`: not a request of this interface).
@@ -361,6 +376,55 @@ fn open_core(fd: c_int, arc: u32, role: u32) -> Result<CoreLink, String> {
     Ok(c)
 }
 
+/// A core in ordinary memory for the tests of its users. On a thread of its own, `answer` plays the
+/// firmware: from a request's kind, its four words and the parameters it makes the status and the results.
+#[cfg(test)]
+pub(crate) fn played<T>(role: u32, mut answer: impl FnMut(u32, [u32; 4], &[u32]) -> (u32, Vec<u32>) + Send, work: impl FnOnce(&mut CoreLink) -> T) -> T {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
+    /// Ends the player when the work is over, also by a panic.
+    struct Over<'a>(&'a AtomicBool);
+    impl Drop for Over<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, SeqCst);
+        }
+    }
+    let memory: Vec<AtomicU32> = (0..fw::DCCM_BYTES / 4).map(|_| AtomicU32::new(0)).collect();
+    let word = |off: u64| &memory[(off / 4) as usize];
+    let field = |at: u64| word(fw::BLOCK_OFF + at);
+    let over = AtomicBool::new(false);
+    // (the memory is this function's and not a mapping: the link must not release it)
+    let mut link = std::mem::ManuallyDrop::new(CoreLink {
+        base: memory.as_ptr().cast_mut().cast(),
+        bytes: fw::DCCM_BYTES,
+        seq: 0,
+        state: v::NcCore::NcReady,
+        arc: fw::ARC_OBSERVER,
+        role,
+        trouble: None,
+    });
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !over.load(SeqCst) {
+                let seq = field(block::REQ_SEQ).load(SeqCst);
+                if seq == field(block::ACK_SEQ).load(SeqCst) {
+                    std::thread::yield_now();
+                    continue;
+                }
+                let words = [block::REQ_A0, block::REQ_A1, block::REQ_A2, block::REQ_A3].map(|a| field(a).load(SeqCst));
+                let params: Vec<u32> = (0..fw::PARAM_WORDS).map(|i| word(fw::PARAM_OFF + 4 * i).load(SeqCst)).collect();
+                let (status, results) = answer(field(block::REQ_KIND).load(SeqCst), words, &params);
+                for (i, r) in (0..).zip(results) {
+                    word(fw::RESULT_OFF + 4 * i).store(r, SeqCst);
+                }
+                field(block::ACK_STATUS).store(status, SeqCst);
+                field(block::ACK_SEQ).store(seq, SeqCst);
+            }
+        });
+        let _over = Over(&over);
+        work(&mut link)
+    })
+}
+
 /// An out-of-band mailbox of a leased, authenticated Direct-SCAL owner.
 /// No thread or mapping survives the owning DAG. A late acknowledgement
 /// is a failed operation even when the core eventually retires it.
@@ -375,22 +439,53 @@ impl DirectLink {
         Ok(link)
     }
 
-    // TODO(rusty-bends-overhaul): Never release the DAG while an ARC can
-    // still read a supplied address, including on a timeout or unwind.
     pub(crate) fn close(&mut self) -> Result<(), String> {
-        if !self.0.quiet() && !self.0.stop(QUIET_WAIT) {
-            eprintln!("[gaudium] waiting for NIC ARC {} to retire its request before Direct teardown", self.0.arc);
-            while !self.0.stop(QUIET_WAIT) {}
-        }
-        match &self.0.trouble {
-            Some(reason) => Err(format!("NIC ARC {}: {reason}", self.0.arc)),
-            None => Ok(()),
-        }
+        self.0.retire()
     }
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 impl Drop for DirectLink {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
+/// The same mailbox for a reader that has a thread of its own ([`super::radar::Radar`],
+/// [`super::probes::MindReader`]): the owner of the DAG keeps this handle, and closes it once that
+/// thread has ended.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) struct SharedLink(Arc<Mutex<CoreLink>>);
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl SharedLink {
+    pub(crate) fn open(fd: c_int, arc: u32, role: u32) -> Result<Self, String> {
+        let link = Self(Arc::new(Mutex::new(map_core(fd, arc, role)?)));
+        link.locked().verify(role)?;
+        Ok(link)
+    }
+
+    fn locked(&self) -> std::sync::MutexGuard<'_, CoreLink> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// For the thread.
+    pub(crate) fn core(&self) -> Arc<Mutex<CoreLink>> {
+        Arc::clone(&self.0)
+    }
+
+    /// What took the core out of use (`None`: nothing did, or the thread is at work with it).
+    pub(crate) fn trouble(&self) -> Option<String> {
+        self.0.try_lock().ok()?.trouble.clone()
+    }
+
+    pub(crate) fn close(&self) -> Result<(), String> {
+        self.locked().retire()
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl Drop for SharedLink {
     fn drop(&mut self) {
         let _ = self.close();
     }

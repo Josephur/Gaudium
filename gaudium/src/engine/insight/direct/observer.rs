@@ -2,6 +2,7 @@
 //! never waits for a sample in the token loop. It invalidates the generation
 //! before any producer can write again and joins the worker before teardown.
 mod frame;
+pub(crate) mod lanes;
 pub(crate) use frame::Reports;
 use frame::{Sample, Step};
 
@@ -193,18 +194,7 @@ impl Source {
             &params,
             TIMEOUT,
         )?;
-        let file = options::get()
-            .trace
-            .as_ref()
-            .map(|path| {
-                OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(path)
-                    .map_err(|e| format!("cannot create new observatory trace: {e}"))
-            })
-            .transpose()?;
+        let output = Output::open()?;
         eprintln!(
             "[gaudium] Direct observatory on NIC ARC {} ({} {}, {:?}, {} layers, {rows} of {} rows)",
             fw::ARC_OBSERVER,
@@ -215,7 +205,7 @@ impl Source {
             self.max_rows
         );
         let observer =
-            Observer::start(move |rx, generation| run(rx, generation, model, rows, link, file))?;
+            Observer::start(move |rx, generation| run(rx, generation, model, rows, link, output))?;
         Ok(observer)
     }
 }
@@ -292,6 +282,37 @@ fn read(
     sample
 }
 
+/// Where the records go: a file of the process, or its live stream.
+struct Output {
+    file: Option<File>,
+    result: Result<(), String>,
+}
+
+impl Output {
+    fn open() -> Result<Self, String> {
+        let create = |path| {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(|e| format!("cannot create new observatory trace: {e}"))
+        };
+        let file = options::get().trace.as_ref().map(create).transpose()?;
+        Ok(Self { file, result: Ok(()) })
+    }
+
+    fn put(&mut self, json: String) {
+        let put = match &mut self.file {
+            Some(file) => writeln!(file, "{json}").map_err(|e| format!("observatory trace write failed: {e}")),
+            None => observatory::publish(json).map_err(Into::into),
+        };
+        if put.is_err() {
+            self.result = put;
+        }
+    }
+}
+
 enum Message {
     Read(u64, Ticket, u32),
     Commit(Step),
@@ -305,10 +326,9 @@ fn run(
     model: Model,
     bound: u32,
     mut link: DirectLink,
-    mut output: Option<File>,
+    mut output: Output,
 ) -> Result<(), String> {
     let mut pending = None;
-    let mut result = Ok(());
     for command in rx {
         match command {
             Message::Read(id, ticket, rows) => {
@@ -329,37 +349,86 @@ fn run(
                         .filter(|(id, _)| *id == step.step)
                         .map_or_else(|| Sample::empty("busy"), |(_, s)| s)
                 };
-                let json = step.json(&model, sample);
-                if let Some(file) = &mut output {
-                    if let Err(e) = writeln!(file, "{json}") {
-                        result = Err(format!("observatory trace write failed: {e}"));
-                    }
-                } else if let Err(e) = observatory::publish(json) {
-                    result = Err(e.into());
-                }
+                output.put(step.json(&model, sample));
             }
             Message::Flush(done) => {
                 pending = None;
-                let _ = done.send(result.clone());
+                let _ = done.send(output.result.clone());
             }
             Message::Close => break,
         }
     }
     link.close()?;
-    result
+    output.result
+}
+
+/// What one step of a request did, beside its number and its time.
+struct Did {
+    position: usize,
+    rows: u32,
+    committed: usize,
+    reused: u64,
+    target: Reports,
+    draft: Reports,
+}
+
+/// The records of one request.
+#[derive(Default)]
+struct Run {
+    id: Arc<str>,
+    /// Of several lanes: which one it is on, and how many there are.
+    lane: Option<[usize; 2]>,
+    prompt: usize,
+    step: u64,
+    previous: Duration,
+    ttft: Duration,
+    dropped: u64,
+    /// The newest record, while the worker takes no more.
+    tail: Option<Step>,
+}
+
+impl Run {
+    fn of(prompt: usize, lane: Option<[usize; 2]>) -> Self {
+        Self { id: observatory::new_id().into(), lane, prompt, ..Self::default() }
+    }
+
+    /// The next record, `elapsed` after the request began.
+    // TODO(rusty-bends-overhaul): the records of a request are numbered without a gap, and a number no
+    // record was sent for is counted as dropped by the next one.
+    fn next(&mut self, elapsed: Duration, did: Did) -> Step {
+        if self.step == 0 {
+            self.ttft = elapsed;
+        }
+        if self.tail.take().is_some() {
+            self.dropped += 1;
+        }
+        let step = Step {
+            run: self.id.clone(),
+            lane: self.lane,
+            step: self.step,
+            prompt: self.prompt,
+            position: did.position,
+            rows: did.rows,
+            committed: did.committed,
+            reused: did.reused,
+            wall: elapsed.saturating_sub(self.previous),
+            elapsed,
+            ttft: self.ttft,
+            target: did.target,
+            draft: did.draft,
+            dropped: self.dropped,
+        };
+        self.previous = elapsed;
+        self.step += 1;
+        step
+    }
 }
 
 pub(crate) struct Observer {
     tx: SyncSender<Message>,
     worker: Option<JoinHandle<Result<(), String>>>,
     generation: Arc<Generation>,
-    run: Arc<str>,
-    prompt: usize,
-    step: u64,
-    previous: Duration,
-    ttft: Duration,
-    dropped: u64,
-    tail: Option<Step>,
+    run: Run,
 }
 
 impl Observer {
@@ -377,23 +446,13 @@ impl Observer {
             tx,
             worker: Some(handle),
             generation,
-            run: "".into(),
-            prompt: 0,
-            step: 0,
-            previous: Duration::ZERO,
-            ttft: Duration::ZERO,
-            dropped: 0,
-            tail: None,
+            run: Run::default(),
         })
     }
 
     pub(crate) fn begin(&mut self, prompt: usize) {
         self.invalidate(None);
-        self.prompt = prompt;
-        self.run = observatory::new_id().into();
-        self.step = 0;
-        self.dropped = 0;
-        self.previous = Duration::ZERO;
+        self.run = Run::of(prompt, None);
     }
 
     // TODO(rusty-bends-overhaul): The owner advances the generation before
@@ -404,7 +463,7 @@ impl Observer {
 
     pub(crate) fn sample(&self, rows: u32, odd: bool) {
         let ticket = self.generation.ticket(odd);
-        let _ = self.tx.try_send(Message::Read(self.step, ticket, rows));
+        let _ = self.tx.try_send(Message::Read(self.run.step, ticket, rows));
     }
 
     pub(crate) fn commit(
@@ -417,41 +476,19 @@ impl Observer {
         target: Reports,
         draft: Reports,
     ) {
-        if self.step == 0 {
-            self.ttft = elapsed;
-        }
-        if self.tail.take().is_some() {
-            self.dropped += 1;
-        }
-        let step = Step {
-            run: self.run.clone(),
-            step: self.step,
-            prompt: self.prompt,
-            position,
-            rows,
-            committed,
-            reused,
-            wall: elapsed.saturating_sub(self.previous),
-            elapsed,
-            ttft: self.ttft,
-            target,
-            draft,
-            dropped: self.dropped,
-        };
-        self.previous = elapsed;
-        self.step += 1;
+        let step = self.run.next(elapsed, Did { position, rows, committed, reused, target, draft });
         if let Err(TrySendError::Full(Message::Commit(step))) =
             self.tx.try_send(Message::Commit(step))
         {
             // Keep the last metadata so even a saturated stream ends with
             // an accurate step number and total loss at the final flush.
-            self.tail = Some(step);
+            self.run.tail = Some(step);
         }
     }
 
     /// Wait only at a request boundary, before handing off the last records.
     pub(crate) fn finish(&mut self) -> Result<(), String> {
-        if let Some(step) = self.tail.take() {
+        if let Some(step) = self.run.tail.take() {
             self.tx
                 .send(Message::Commit(step))
                 .map_err(|_| "observer worker stopped")?;

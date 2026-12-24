@@ -2,7 +2,7 @@
 //! through each drain. Other schedules recycle them before the head.
 use super::*;
 use crate::engine::insight::direct::observer::{Model as Observed, Source};
-use crate::engine::insight::direct::{TapSource, Taps, View};
+use crate::engine::insight::direct::{Blocks, TapSource, Taps, View};
 use crate::engine::insight::TapModel;
 use g2cf_exec::arena::Span;
 
@@ -65,6 +65,9 @@ impl TapSource for Rows<'_, '_> {
     fn keys(&self, unit: u64, _: usize) -> std::result::Result<View, String> {
         self.view(stable(self.owner.plan, self.hbm(), &(self.model.kcache_name)(unit)))
     }
+    fn attention_blocks(&self, unit: u64) -> std::result::Result<[Blocks; 2], String> {
+        self.owner.plan.attention_blocks(unit)
+    }
 }
 
 pub(super) fn bind(
@@ -108,6 +111,7 @@ mod tests {
     fn token_graph_retains_every_named_tap_through_the_head() {
         let spec = spec_35b();
         let model = tap_model(&spec);
+        let read = DirectPlan::planned(model.clone(), 4096, true, false, false).unwrap();
         let (plan, _) = DecodePlan::token(&spec).unwrap();
         for l in 0..model.units {
             let att = model.attention_units.contains(&l);
@@ -118,6 +122,7 @@ mod tests {
                 let keys = stable(&plan, hbm(&plan), &(model.kcache_name)(l)).unwrap();
                 assert_eq!(query.bytes(), model.nkv * model.gq * model.dh * 2);
                 assert_eq!(keys.bytes(), model.kv_chunk * model.nkv * model.dh * 2);
+                read.reads(plan.attention_blocks(l).unwrap()).unwrap();
                 assert!(!query.overlaps(hidden));
             }
         }

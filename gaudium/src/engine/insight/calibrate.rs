@@ -704,7 +704,8 @@ fn calibrate(cfg: &EngineConfig, chat: &Chat<'_>, open: Load<'_>, cache: &Path, 
     let file = dir.join(probes::CAPTURE_NAME);
     // the unit and row width the load will capture: its own plan decides them, so the file is
     // made for exactly those
-    let mut capture_cfg = cfg.clone();
+    // TODO(rusty-bends-overhaul): rows are captured on one lane, however many the model serves.
+    let mut capture_cfg = EngineConfig { lanes: 1, ..cfg.clone() };
     capture_cfg.probes_file = Some(file.clone());
     eprintln!(
         "[gaudium] mind reader: no probes for this checkpoint and precision at {}; calibrating at this load (at most {} prompts, {} s)",

@@ -12,6 +12,25 @@ pub(super) use aliases::{admit, family_of};
 pub(super) use aliases::routes_of;
 pub use aliases::{run_alias_server, run_routed_server, DirectAliases};
 
+/// Whether a load of model `id`, one of a Direct engine if `direct`, may make the probes it reads
+/// (`--mind-reader auto`), or why not.
+pub(super) fn makes_probes(cfg: &ServerConfig, id: &str, direct: bool) -> Result<(), &'static str> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let taps = aliases::takes_taps(cfg, id);
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let taps = { let _ = (cfg, id); true };
+    probes_of(direct, taps)
+}
+
+// TODO(rusty-bends-overhaul): a load that gives no readouts never waits for a calibration.
+fn probes_of(direct: bool, taps: bool) -> Result<(), &'static str> {
+    match (direct, taps) {
+        (true, true) => Ok(()),
+        (true, false) => Err("it is served without readouts"),
+        (false, _) => Err("probes are calibrated on the Direct engines"),
+    }
+}
+
 pub(super) enum Comparison {
     Aliases(aliases::Routes),
     Direct(Direct),
@@ -366,7 +385,7 @@ mod tests {
                 ),
                 ("glimmer".into(), Route::Glimmer { h6: "coefficients".into(), profile: None, bytes: 1 }),
                 ("gemma".into(), Route::Gemma4 { h6: "coefficients".into(), profile: None, bytes: 1 }),
-                ("batch".into(), Route::Q3Batch { h6: "coefficients".into(), bytes: 1 }),
+                ("batch".into(), Route::Q3Batch { h6: "coefficients".into(), profile: None, bytes: 1 }),
                 ("lanes".into(), Route::Q4Batch { h6: "coefficients".into(), profile: None, bytes: 1 }),
             ]
             .into(),

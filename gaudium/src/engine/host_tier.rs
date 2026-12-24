@@ -3488,6 +3488,7 @@ mod tests {
             assert!(!r.tier.saves_first(&r.table, &a, &[], true), "its own next turn drops nothing");
             while r.tier.saves_first(&r.table, &b, &[], true) {
                 r.tier.save_slice(&r.table, &mut r.dev, bytes).unwrap();
+                r.tier.ahead.ms = 0.0; // (this machine may be slow: the time they have is checked below)
                 slices += 1;
                 assert!(slices <= 9 + 4, "{bytes}");
             }

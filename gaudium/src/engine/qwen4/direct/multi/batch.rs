@@ -396,7 +396,7 @@ impl Q4BatchLaneServer {
             };
             // The request's clock includes the lane reset.
             let st = ServerLane::new(admit.prompt, admit.params, auxiliary);
-            self.reset.reset(&mut self.session, &self.owner.lease)?;
+            self.reset.whole(&mut self.session, &self.owner.lease)?;
             self.odd = false;
             self.slot = Some(st);
         }

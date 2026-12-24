@@ -3,6 +3,7 @@ mod calibrate;
 mod confidence;
 mod image;
 mod kept;
+mod old_rows;
 pub(in crate::engine::qwen4::direct) mod lanes;
 pub(in crate::engine::qwen4::direct) use kept::Parked;
 mod request;
@@ -627,6 +628,8 @@ struct Session<'s, 'p> {
     in_place: usize,
     /// Whether the workspace of the steps is free for the picture encoder.
     room: Room,
+    /// What earlier requests left in the K/V rows.
+    old_rows: old_rows::OldRows,
 }
 fn control(value: usize) -> Result<[u8; 4]> {
     Ok(i32::try_from(value)?.to_le_bytes())
@@ -916,6 +919,7 @@ impl Session<'_, '_> {
         } else {
             t
         };
+        self.old_rows.step();
         // TODO(rusty-bends-overhaul): the reader ends inside the step, also when a program fails.
         let (done, ahead) = std::thread::scope(|scope| {
             let reader = next.map(|tokens| {
@@ -942,6 +946,12 @@ impl Session<'_, '_> {
         let tokens = if wide { vec![0; t] } else { words(&self.buf.read(self.s, span("tokens")?)?)? };
         if tokens.len() != t || tokens.iter().any(|x| !(0..248320).contains(x)) {
             return Err(format!("invalid row readout {tokens:?}").into());
+        }
+        if !wide {
+            // (the first scores of the last row: one that is NaN is NaN throughout)
+            let row = span("logits")?;
+            let row = row.subspan(row.bytes() - 2 * VOCAB as u64, CACHE_LINE)?;
+            self.old_rows.read(&tokens, || self.buf.read(self.s, row).map(|x| super::super::finite(&[&x]).is_ok()))?;
         }
         let count = 1 + tokens
             .iter()
@@ -1336,6 +1346,7 @@ impl Setup {
             ahead: None,
             in_place: 0,
             room: Room::default(),
+            old_rows: Default::default(),
         };
         let draft = match self.draft.as_ref().filter(|_| self.lanes.is_none()) {
             Some(plans) => Proposer::Flash(Box::new(
@@ -1594,6 +1605,18 @@ impl Proposer {
             }
             Self::Lanes => Err("the lanes of a load start their own prompts".into()),
         }
+    }
+
+    /// Clears the K/V rows, which nothing is to be copied from any more.
+    fn clear_rows(&self, s: &mut Session<'_, '_>) -> Result<()> {
+        eprintln!("[gaudium] Qwen4 Direct: the K/V rows are cleared, an earlier request did not end cleanly");
+        match self {
+            Self::Flash(device) => device.clear_rows(s)?,
+            Self::Seed(reset) => reset.rows(s)?,
+            Self::Lanes => return Err("the lanes of a load start their own prompts".into()),
+        }
+        s.old_rows.cleared();
+        Ok(())
     }
 }
 

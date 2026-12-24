@@ -101,34 +101,10 @@ impl Proposals {
         Vec<(u32, crate::synapse::graph::GraphBuilder)>,
         super::layout::Layout,
     )> {
-        self.layout_steered(model, ctx, cache, tall, None)
+        self.layout_observed(model, ctx, cache, tall, crate::nic::options::get().observatory)
     }
 
-    pub(super) fn layout_steered(
-        &self,
-        model: &ModelSpec,
-        ctx: u64,
-        cache: bool,
-        tall: bool,
-        steer_layer: Option<usize>,
-    ) -> super::Result<(
-        Vec<(u32, crate::synapse::graph::GraphBuilder)>,
-        super::layout::Layout,
-    )> {
-        self.layout_observed_steered(
-            model,
-            ctx,
-            cache,
-            tall,
-            crate::nic::options::get().observatory,
-            steer_layer,
-        )
-    }
-
-    /// [`Self::layout`] with or without the observatory. Where its reader can take either of two
-    /// rows, the one-row steps write them in turn, so the programs of the two parities differ.
-    // TODO(rusty-bends-overhaul): the parity of the load is set before its programs are counted,
-    // and no step writes a row its reader cannot reach.
+    /// [`Self::layout_observed_steered`] without steering.
     #[cfg(test)]
     pub(super) fn layout_observed(
         &self,
@@ -144,6 +120,11 @@ impl Proposals {
         self.layout_observed_steered(model, ctx, cache, tall, observed, None)
     }
 
+    /// The layout with or without the observatory, and with the steering of a layer. Where the
+    /// observatory's reader can take either of two rows, the one-row steps write them in turn, so the
+    /// programs of the two parities differ.
+    // TODO(rusty-bends-overhaul): the parity of the load is set before its programs are counted,
+    // and no step writes a row its reader cannot reach.
     pub(super) fn layout_observed_steered(
         &self,
         model: &ModelSpec,
@@ -759,6 +740,11 @@ pub(crate) fn park_told(cfg: &EngineConfig, nic: bool) -> Reply<(u64, u64)> {
     let park = runtime::park_plan(cfg, &model, &source, nic).map_err(|e| e.to_string())?;
     Ok(park.map_or((0, 0), |p| (p.slots, p.slot_rows())))
 }
+/// The step taps of a load of `cfg`.
+pub(super) fn taps_of(cfg: &EngineConfig) -> Reply<Option<crate::engine::insight::direct::DirectPlan>> {
+    runtime::taps_of(cfg, &proposals(cfg)?.2).map_err(|e| e.to_string())
+}
+
 pub fn serving_bytes(cfg: &EngineConfig, nic: bool) -> Reply<u64> {
     largest_plan(&kept_config(cfg, nic)?, nic)
 }
@@ -997,7 +983,8 @@ pub(super) fn serve_lanes(
     if cfg.lanes < 2 {
         return Err("the lanes of Direct Qwen3 are at least two; one lane runs with --q3-direct".into());
     }
-    let cfg = kept_config(cfg, false)?;
+    let nic = crate::engine::direct_owner::staged_profile();
+    let cfg = kept_config(cfg, nic.is_some())?;
     let (proposals, _, model) = proposals(&cfg)?;
     let steer = crate::engine::direct_steer::resolve_patch(cfg.steer_file.as_ref(), &model)?;
     let rope = RopePlan::new(&model.rope_facts(), cfg.rope_scaling)?;
@@ -1009,7 +996,7 @@ pub(super) fn serve_lanes(
         model,
         vision: vision(&cfg)?,
         h6: h6.to_owned(),
-        nic: None,
+        nic,
         teardown: cfg.teardown_err.clone().unwrap_or_default(),
         rope,
         cfg,

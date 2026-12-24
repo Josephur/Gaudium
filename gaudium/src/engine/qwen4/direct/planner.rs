@@ -11,6 +11,7 @@ pub(super) use rows::DRAINED_SECTIONS;
 pub(super) use rows::{expert_field, Commit, Placed};
 use super::super::{graphs, is_q4_weight_or_table, ModelFamily, ModelSpec, KV_CHUNK};
 use super::resident::{GROUPS, LAYERS, WIDTH};
+use crate::engine::insight::direct::Blocks;
 use crate::synapse::ffi::SynDataType;
 use crate::synapse::graph::{GraphBuilder, NodeId, NodeIoView, TensorId, TensorView};
 pub use attention::Attention;
@@ -780,6 +781,14 @@ fn geometry(g: &GraphBuilder, i: usize, node: &NodeIoView<'_>) -> Result<Shape> 
 }
 
 impl DecodePlan {
+    /// How the keys and the queries of attention `layer` lie: every plane of its product of the two has the
+    /// rows of one head.
+    pub(super) fn attention_blocks(&self, layer: u64) -> Result<[Blocks; 2]> {
+        let op = self.attention.get(&format!("L{layer}_qk"));
+        let Shape { batch, m, k, .. } = op.ok_or_else(|| format!("layer {layer} has no product of queries and keys"))?.shape;
+        Ok([batch, batch * m].map(|count| Blocks { count, row: 2 * k }))
+    }
+
     // TODO(rusty-bends-overhaul): N partitions cover each output once. The
     // accumulated projection retains the whole K input until its final store.
     fn lower(

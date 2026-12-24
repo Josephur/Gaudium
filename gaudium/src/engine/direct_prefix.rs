@@ -297,6 +297,18 @@ pub(super) fn pages(transfers: &[Transfer]) -> usize {
     2 * transfers.len()
 }
 
+/// One program of all `moves`, from the first span of each to the second, for spans that nothing else
+/// of the program writes. (Rows of buffers that lie between one another are read together here, which
+/// [`programs`] keeps apart.)
+// TODO(rusty-bends-overhaul): no two moves write one byte, and none writes a byte another one reads.
+pub(super) fn one_way(session: &mut DagSession, moves: &[(Span, Span)], within: [Span; 2]) -> Result<PreparedDag> {
+    let copy = |t: &Transfer| Ok(Node { op: Operation::Edma(t.edma(true)?), after: vec![] });
+    let nodes = transfers(moves, within)?.iter().map(copy).collect::<Result<Vec<_>>>()?;
+    let program = session.prepare(|_| Ok(nodes))?;
+    session.verify_program(&program)?;
+    Ok(program)
+}
+
 pub(super) fn programs(session: &mut DagSession, transfers: &[Transfer], save: bool) -> Result<Vec<PreparedDag>> {
     let starts = program_starts(transfers);
     let ends = starts.iter().skip(1).copied().chain([transfers.len()]);

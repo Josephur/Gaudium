@@ -25,6 +25,7 @@ use crate::engine::fp8_onescale::Fp8Files;
 use crate::engine::gemma4_packer::Gemma4Packer;
 use crate::engine::mem_report::MemReport;
 use crate::engine::qwen4::direct::device::Lease;
+use crate::engine::insight::direct::lanes::LaneTaps;
 use crate::engine::insight::direct::{stock, DirectPlan, Step, Taps, VerifiedArcs};
 use crate::live_report::LiveReporter;
 use crate::model_spec::ModelSpec;
@@ -761,6 +762,8 @@ pub(crate) struct Resident {
     pub(super) stage: Option<LaneStage>,
     pub(super) progs: Option<Programs>,
     pub(super) taps: Option<Taps>,
+    /// The readers of a load with several lanes.
+    pub(super) lane_taps: Option<LaneTaps>,
     /// Live activation steering runtime (`--steer`).
     steer: Option<crate::engine::direct_steer::SteerRuntime>,
     /// The host's share of the image embedder.
@@ -828,7 +831,8 @@ impl Resident {
             .map(|_| crate::engine::direct_steer::SteerText::load(kernels_dir))
             .transpose()?;
         let (drafter, draft) = draft.unzip();
-        let extra = Extra { soft: images.map(|(_, z)| z), draft, suppress, steer: steer.clone() };
+        let watched = tapping.as_ref().and_then(|t| t.plan.as_ref()).is_some_and(DirectPlan::observes_lanes);
+        let extra = Extra { soft: images.map(|(_, z)| z), draft, suppress, steer: steer.clone(), watched };
         let encoder = images.map(|(v, _)| Encoder::load(&store, v)).transpose()?;
         let planned = Layout::plan(d, ctx, &extra)?;
         let arena = planned.total().next_multiple_of(4096);
@@ -839,7 +843,7 @@ impl Resident {
             Some(t) => stock::open(t.profile, config.hbm_bytes, &[stock::whole_arena()?], lease, &arcs)?,
             None => DagSession::open_stock_sram(config)?,
         };
-        let opened = (|| -> Result<(ResidentBuffer, Layout, Option<(ResidentBuffer, LaneLayout)>, Option<LaneStage>, Programs, (usize, usize), Option<Taps>, Option<crate::engine::direct_steer::SteerRuntime>, Option<DirectVit>, Option<DirectAudio>)> {
+        let opened = (|| -> Result<(ResidentBuffer, Layout, Option<(ResidentBuffer, LaneLayout)>, Option<LaneStage>, Programs, (usize, usize), (Option<Taps>, Option<LaneTaps>), Option<crate::engine::direct_steer::SteerRuntime>, Option<DirectVit>, Option<DirectAudio>)> {
             lease.verify()?;
             if std::thread::available_parallelism().map_or(false, |n| n.get() >= 3) {
                 let _ = session.set_completion_spin_limit(std::time::Duration::from_millis(10));
@@ -912,9 +916,13 @@ impl Resident {
             let taps = match tapping.and_then(|t| t.plan) {
                 Some(plan) => {
                     lease.before_program()?;
-                    Some(super::taps::bind(plan, &layout, &super::draft::step_rows(&ks), hbm, model_dir, &mut session, &arcs)?)
+                    let widths = super::draft::step_rows(&ks);
+                    match &lanes {
+                        Some((own, l)) => (None, Some(super::taps::bind_lanes(plan, &layout, &widths, hbm, (*own, l), model_dir, &mut session, &arcs)?)),
+                        None => (Some(super::taps::bind(plan, &layout, &widths, hbm, model_dir, &mut session, &arcs)?), None),
+                    }
                 }
-                None => None,
+                None => (None, None),
             };
             let pk = Gemma4Packer::new(&store, spec, d);
             let t0 = Instant::now();
@@ -968,7 +976,7 @@ impl Resident {
             Ok((hbm, layout, lanes, stage, progs, pages, taps, steer_rt, vit, hearing))
         })();
         match opened {
-            Ok((hbm, layout, lanes, stage, progs, pages, taps, steer, vit, hearing)) => Ok(Self { session, hbm, layout, lanes, stage, progs: Some(progs), taps, steer, encoder, vit, hearing, ext_set: [false; 2], short_tiles: true, pages }),
+            Ok((hbm, layout, lanes, stage, progs, pages, (taps, lane_taps), steer, vit, hearing)) => Ok(Self { session, hbm, layout, lanes, stage, progs: Some(progs), taps, lane_taps, steer, encoder, vit, hearing, ext_set: [false; 2], short_tiles: true, pages }),
             Err(e) => {
                 if let Err(c) = session.close() {
                     return Err(format!("{e} (close: {c})").into());
@@ -1514,6 +1522,7 @@ impl Resident {
     pub(crate) fn close(mut self) -> Result<()> {
         // The readers settle before a program or the session is released.
         let taps = self.taps.take().map_or(Ok(()), |t| t.close(None));
+        let taps = taps.and(self.lane_taps.take().map_or(Ok(()), LaneTaps::close));
         if let Some(s) = self.stage.take() {
             s.release(&mut self.session);
         }

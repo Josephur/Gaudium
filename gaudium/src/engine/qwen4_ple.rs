@@ -895,17 +895,17 @@ impl Qwen4Ple {
         let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
         if plan.target_bytes == 0 {
             if tier.is_nvme_only() {
-                eprintln!(
+                super::mem_report::say(format_args!(
                     "[gaudium] PLE L{layer_label}: NVMe file reads (--ple-tier nvme, parallel disk reads)"
-                );
+                ));
             } else {
-                eprintln!(
+                super::mem_report::say(format_args!(
                     "[gaudium] PLE L{layer_label}: host RAM short for {:.2} GiB table; using parallel file reads (available for PLE {:.2} GiB, reserved {:.2} GiB; {})",
                     gib(total_bytes),
                     gib(ram_free),
                     gib(reserve),
                     mem.describe(),
-                );
+                ));
             }
             return Ok(());
         }
@@ -920,12 +920,12 @@ impl Qwen4Ple {
                     mem.describe()
                 ));
             }
-            eprintln!(
+            super::mem_report::say(format_args!(
                 "[gaudium] PLE L{layer_label}: host RAM short for one chunk; using parallel file reads (available for PLE {:.2} GiB, reserved {:.2} GiB; {})",
                 gib(ram_free),
                 gib(reserve),
                 mem.describe(),
-            );
+            ));
             return Ok(());
         }
         let backing = ResidentBacking {
@@ -972,7 +972,7 @@ impl Qwen4Ple {
         let total_chunks = table.total_chunks();
         let _ = self.chunked.set(table);
         if (target_chunks as u64) < total_chunks {
-            eprintln!(
+            super::mem_report::say(format_args!(
                 "[gaudium] PLE L{layer_label}: host RAM partial load started in background ({:.2}/{:.2} GiB, {}/{} chunks; available for PLE {:.2} GiB, reserved {:.2} GiB; {})",
                 gib(plan.target_bytes),
                 gib(total_bytes),
@@ -981,16 +981,16 @@ impl Qwen4Ple {
                 gib(ram_free),
                 gib(reserve),
                 mem.describe(),
-            );
+            ));
         } else {
-            eprintln!(
+            super::mem_report::say(format_args!(
                 "[gaudium] PLE L{layer_label}: background RAM load started ({:.2} GiB, {} chunks; available for PLE {:.2} GiB, reserved {:.2} GiB; {})",
                 gib(total_bytes),
                 total_chunks,
                 gib(ram_free),
                 gib(reserve),
                 mem.describe(),
-            );
+            ));
         }
         Ok(())
     }

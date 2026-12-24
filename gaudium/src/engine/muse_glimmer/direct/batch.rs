@@ -14,16 +14,16 @@ use super::{
         MG_LOGIT_SOFTCAP_PIN, MG_POST_NORM_ADD_PIN, MG_RMSNORM_FP8_PIN, MG_RMSNORM_PIN,
         MG_SOFTMAX_BATCH_PIN, MG_SWIGLU_FP8_PIN, MG_SWIGLU_PIN,
     },
-    engine::{add_vision, image_spec, vision_tower, Vision},
+    engine::{add_taps, add_vision, image_spec, vision_tower, Vision},
     is_full_layer, kernels_dir,
-    layout::{Drafter, ModelLayout, PF_PAGE, PF_PAGES},
+    layout::{Drafter, Kept as Planes, ModelLayout, Retain, PF_PAGE, PF_PAGES},
     product::Dense,
     runtime::{
         attn_prep_vp_nope_args, attn_prep_vp_rope_views, load_fp8_files, load_h6, place_sram,
         prepare_prefill_dags_with, run_prefill_tile, upload_all_weights, upload_layer,
-        upload_shared, zero_spans, PrefillDags, ZERO_TILE,
+        upload_shared, zero_spans, PrefillDags, Tapping, ZERO_TILE,
     },
-    prompt, Result, ATTN_SCALE, HEAD_DIM, HIDDEN, INTER, KV_CHUNK, KV_DIM, MAX_CHUNKS, MAX_CTX, N_KV_HEADS,
+    prompt, taps, Result, ATTN_SCALE, HEAD_DIM, HIDDEN, INTER, KV_CHUNK, KV_DIM, MAX_CHUNKS, MAX_CTX, N_KV_HEADS,
     N_LAYERS, OUT_MULT, POST_NORM_EPS, PREFILL_ROWS, QK_SCALE, Q_DIM, RMS_EPS, SLIDING_WINDOW,
     SOFTCAP, SWA_RING, VOCAB, VOCAB_PAD,
 };
@@ -40,13 +40,14 @@ use crate::{
         direct_load::{check_stop, Card},
         direct_prefix::slot_bytes,
         direct_steer::{self, SteerKernel, SteerPlan, SteerRuntime, SteerSpans, SteerText, DOSE_CELL_BYTES},
-        direct_trace,
+        direct_trace::{self, run_one},
         direct_vit::{DirectVit, Tower},
         lane_media::{EncoderThread, Fault, LaneEncoder, LaneImages, LaneInputs},
         lane_reuse::{Kept, Shelves},
         qwen3::prefix_cache::{ImageId, PrefixStats},
         fp8_graph::WeightPrecision,
         fp8_onescale::sidx,
+        insight::direct::{lanes::{LaneEvent, LaneTaps, StepPlanes}, stock, DirectPlan, VerifiedArcs},
         EngineConfig,
     },
     model_spec::ModelSpec,
@@ -158,18 +159,48 @@ pub(crate) struct LaneLoad {
     images: Option<Option<Tower>>,
     /// Optional activation steering target layer (`None` when `--steer` is off).
     steer_layer: Option<usize>,
+    /// The planes the layout keeps for the readers of a step, and the HBM those allocate behind it
+    /// (`None`: nothing reads a step).
+    read: Option<(Retain, u64)>,
 }
 
 impl LaneLoad {
-    pub(crate) fn of(cfg: &EngineConfig) -> std::result::Result<Self, String> {
+    /// `profile`: whether the load is given a staged NIC profile.
+    pub(crate) fn of(cfg: &EngineConfig, profile: bool) -> std::result::Result<Self, String> {
         let images = if cfg.vision_max_patches > 0 { Some(vision_tower(cfg)?) } else { None };
         let fp8 = matches!(cfg.precision, WeightPrecision::Fp8);
         let steer_layer = super::engine::steer_plan_of(cfg)?.map(|s| s.layer);
-        Ok(Self { images, steer_layer, ..Self::text(cfg.lanes as u32, cfg.max_ctx as u32, fp8, LaneKeep::of(cfg, KV_CHUNK.into())) })
+        let load = Self { images, steer_layer, ..Self::text(cfg.lanes as u32, cfg.max_ctx as u32, fp8, LaneKeep::of(cfg, KV_CHUNK.into())) };
+        let taps = load.taps(cfg, profile)?;
+        load.read_by(taps.as_ref())
     }
 
     fn text(lanes: u32, max_ctx: u32, fp8: bool, kept: LaneKeep) -> Self {
-        Self { lanes, max_ctx, fp8, kept, images: None, steer_layer: None }
+        Self { lanes, max_ctx, fp8, kept, images: None, steer_layer: None, read: None }
+    }
+
+    /// What reads the lanes' steps, with the probes `cfg` names.
+    pub(super) fn taps(&self, cfg: &EngineConfig, profile: bool) -> std::result::Result<Option<DirectPlan>, String> {
+        taps::plan_lanes(self.max_ctx.into(), self.lanes.into(), self.key_rows()?, cfg.probes_file.as_deref(), profile)
+    }
+
+    fn read_by(self, taps: Option<&DirectPlan>) -> std::result::Result<Self, String> {
+        let read = taps.map(|plan| Ok::<_, String>((taps::retain(plan), taps::workspace_bytes(Some(plan))?))).transpose()?;
+        Ok(Self { read, ..self })
+    }
+
+    /// The rows of a run of keys of one KV head in a lane's full-attention caches.
+    // TODO(rusty-bends-overhaul): a lane's keys are whole runs of so many rows, head after head.
+    fn key_rows(&self) -> std::result::Result<u64, String> {
+        Ok(match self.attn()? {
+            LaneAttn::Single => self.max_ctx.into(),
+            LaneAttn::Paged { .. } => KV_CHUNK.into(),
+        })
+    }
+
+    /// HBM of the readers.
+    fn read_bytes(&self) -> u64 {
+        self.read.map_or(0, |(_, bytes)| bytes)
     }
 
     /// How the lanes attend. Images come in with the prompt tiles, which paged lanes alone have.
@@ -179,7 +210,12 @@ impl LaneLoad {
     }
 
     fn layout(&self, base: u64, capacity: u64) -> Result<BatchLayout> {
-        BatchLayout::build_attn(base, capacity, self.lanes, self.max_ctx, self.fp8, self.attn()?, self.steer_layer)?.keeping(self.kept)
+        let layout = BatchLayout::build_attn(base, capacity, self.lanes, self.max_ctx, self.fp8, self.attn()?, self.steer_layer)?;
+        match self.read {
+            Some((retain, _)) => layout.tapped(retain)?,
+            None => layout,
+        }
+        .keeping(self.kept)
     }
 
     /// The layout at an address no card has given it yet.
@@ -202,7 +238,7 @@ impl LaneLoad {
     // TODO(rusty-bends-overhaul): the parts add up to the total, and the encoder adds what it takes
     // and changes no other part.
     pub(crate) fn report(&self) -> std::result::Result<(crate::engine::mem_report::MemReport, u64), String> {
-        report_of(&self.planned().map_err(|e| e.to_string())?, self.fp8, self.encoder().map_err(|e| e.to_string())?)
+        report_of(&self.planned().map_err(|e| e.to_string())?, self.fp8, self.encoder().map_err(|e| e.to_string())?, self.read_bytes())
     }
 }
 
@@ -695,6 +731,9 @@ pub(super) struct BatchLayout {
     steer: Option<(usize, SteerSpans, Span)>,
     steer_weight_bytes: u64,
     steer_scratch_bytes: u64,
+    /// The planes a step leaves whole for its readers: the rows of all lanes, one behind the other.
+    planes: Option<Planes>,
+    pub(super) plane_bytes: u64,
 }
 
 impl BatchLayout {
@@ -736,6 +775,54 @@ impl BatchLayout {
             .collect::<Result<_>>()?;
         self.total_bytes = (self.total_bytes + bytes).next_multiple_of(4096);
         Ok(self)
+    }
+
+    /// The layout with the planes `retain` names behind it, which its steps then write instead of the
+    /// ones every layer shares. (Called before [`Self::keeping`].)
+    // TODO(rusty-bends-overhaul): every other span of the layout stays where it is without them.
+    fn tapped(mut self, retain: Retain) -> Result<Self> {
+        let (b, dh) = (u64::from(self.lanes), u64::from(HEAD_DIM));
+        let mut arena = Arena::hbm(self.base + self.total_bytes, 64 << 30)?;
+        let mut end = self.base + self.total_bytes;
+        let bytes = [b * u64::from(HIDDEN) * 2, b * u64::from(N_KV_HEADS) * u64::from(ROWS_Q) * dh * 2];
+        self.planes = Some(Planes::take(retain, bytes, |bytes| {
+            let span = arena.persistent(bytes, CACHE_LINE)?;
+            end = end.max(span.address() + span.bytes());
+            Ok(span)
+        })?);
+        let total = (end - self.base).next_multiple_of(4096);
+        self.plane_bytes = total - self.total_bytes;
+        self.total_bytes = total;
+        Ok(self)
+    }
+
+    /// The name of the weights' format.
+    pub(super) fn precision(&self) -> &'static str {
+        if self.fp8.is_some() { "FP8" } else { "BF16" }
+    }
+
+    /// The output rows of layer `unit`, of each lane one, if a step leaves them.
+    pub(super) fn kept_rows(&self, unit: usize) -> Option<Span> {
+        self.planes.and_then(|p| p.output(unit))
+    }
+
+    /// Each lane's query block of layer `unit`, if a step leaves them.
+    // TODO(rusty-bends-overhaul): block `b` is the one lane `b`'s attention reads.
+    pub(super) fn kept_queries(&self, unit: usize) -> Result<Option<Vec<Span>>> {
+        let Some(all) = self.planes.and_then(|p| p.query(unit)) else { return Ok(None) };
+        let each = all.bytes() / u64::from(self.lanes);
+        let of = (0..u64::from(self.lanes)).map(|lane| Ok(all.subspan(lane * each, each)?));
+        of.collect::<Result<_>>().map(Some)
+    }
+
+    /// Where layer `l` writes its grouped queries: a kept block, or the one the other layers share.
+    fn queries(&self, l: usize) -> Span {
+        self.planes.and_then(|p| p.query(l)).unwrap_or(self.q_grouped)
+    }
+
+    /// The layout of the load's one-lane programs, which read every prompt in tiles.
+    pub(super) fn staging(&self) -> Option<&ModelLayout> {
+        self.model.as_ref()
     }
 
     /// Kept positions of a lane.
@@ -1066,25 +1153,27 @@ impl BatchLayout {
             steer,
             steer_weight_bytes,
             steer_scratch_bytes,
+            planes: None,
+            plane_bytes: 0,
         })
+    }
+
+    fn residual(&self, idx: usize) -> Span {
+        Planes::residual(&self.planes, idx, self.res)
     }
 
     fn layer_io(&self, layer: usize) -> (Span, Span, Span) {
         let inp = match self.steer {
             Some((sl, _, steer_out)) if layer == sl + 1 => steer_out,
-            _ => self.res[(2 * layer) % 3],
+            _ => self.residual(2 * layer),
         };
-        (
-            inp,
-            self.res[(2 * layer + 1) % 3],
-            self.res[(2 * layer + 2) % 3],
-        )
+        (inp, self.residual(2 * layer + 1), self.residual(2 * layer + 2))
     }
 
     fn final_residual(&self) -> Span {
         match self.steer {
             Some((sl, _, steer_out)) if sl + 1 == N_LAYERS => steer_out,
-            _ => self.res[(2 * (N_LAYERS - 1) + 2) % 3],
+            _ => self.residual(2 * (N_LAYERS - 1) + 2),
         }
     }
 
@@ -1100,7 +1189,7 @@ impl BatchLayout {
     }
 
     /// Lane `lane`'s full-attention `(K, V)` cache of layer `layer`.
-    fn lane_cache(&self, layer: usize, lane: u32) -> Result<(Span, Span)> {
+    pub(super) fn lane_cache(&self, layer: usize, lane: u32) -> Result<(Span, Span)> {
         if let (Some(m), Some(block), false) = (&self.model, self.lane_rings, is_full_layer(layer)) {
             let rb = m.rings[0].bytes();
             if lane >= self.lanes {
@@ -1147,7 +1236,7 @@ impl BatchLayout {
             Self::column(self.q_buf, lane, Q_DIM, 2)?,
             Self::column(self.kv_buf, lane, 2 * KV_DIM, 2)?,
             pg.line(lane)?,
-            self.q_grouped.subspan(u64::from(lane) * q_lane, q_lane)?,
+            self.queries(l).subspan(u64::from(lane) * q_lane, q_lane)?,
             k,
             v,
         ])
@@ -1240,6 +1329,9 @@ struct LanePrompts {
 }
 
 pub struct BatchEngine {
+    /// The readers of the lanes' steps, when the load asked for any. (First: they let go of the card's
+    /// memory before the session does.)
+    taps: Option<LaneTaps>,
     session: DagSession,
     owner: crate::engine::direct_owner::Owner,
     hbm: ResidentBuffer,
@@ -1357,7 +1449,7 @@ impl Build<'_, '_> {
         let [_, n_q, n_kv, n_gate] = self.pre(b, &mut nodes, l)?;
         let n_prep = push(&mut nodes, self.tpc(b, prep_slot, &[
             layout.q_buf, layout.kv_buf, layout.cursors, layout.rope_cos, layout.rope_sin,
-            layout.q_grouped, ls.k_cache, ls.v_cache,
+            layout.queries(l), ls.k_cache, ls.v_cache,
         ])?, vec![n_q, n_kv]);
 
         // Per-lane x per-KV-head MME Q@K^T (100% FP32 scores)
@@ -1369,7 +1461,7 @@ impl Build<'_, '_> {
         // 2-wide MME pipeline (keeps both MME engines saturated while keeping node fan-in <= 3)
         let mut qk_tail = [None::<usize>; 2];
         for h_idx in 0..n_heads {
-            let q_h = layout.q_grouped.subspan(h_idx * q_unit, q_unit)?;
+            let q_h = layout.queries(l).subspan(h_idx * q_unit, q_unit)?;
             let k_h = ls.k_cache.subspan(h_idx * k_unit, k_unit)?;
             let sc_h = scores.subspan(h_idx * sc_unit, sc_unit)?;
             let g = Fp32Gemm::new(
@@ -1487,7 +1579,7 @@ impl Build<'_, '_> {
             for head in 0..N_KV_HEADS {
                 let (partial, stats) = pg.unit(l0, n, 0, lane, head)?;
                 pipe.unit(b, &mut nodes, &RowUnit {
-                    queries: layout.q_grouped.subspan(u64::from(N_KV_HEADS * lane + head) * q_head, q_head)?,
+                    queries: layout.queries(l).subspan(u64::from(N_KV_HEADS * lane + head) * q_head, q_head)?,
                     keys: layout.k_ring_head(l, lane, head)?,
                     key_rows: SWA_RING,
                     values_pair: v,
@@ -1536,7 +1628,7 @@ impl Build<'_, '_> {
                 for head in 0..N_KV_HEADS {
                     let (partial, stats) = pg.unit(l0, n, page, lane, head)?;
                     pipe.unit(b, &mut nodes, &RowUnit {
-                        queries: layout.q_grouped.subspan(u64::from(N_KV_HEADS * lane + head) * q_head, q_head)?,
+                        queries: layout.queries(l).subspan(u64::from(N_KV_HEADS * lane + head) * q_head, q_head)?,
                         keys: layout.k_page(l, lane, chunk, head, page)?,
                         key_rows: PF_PAGE,
                         values_pair: layout.v_page(l, lane, chunk, page)?,
@@ -1618,10 +1710,13 @@ impl BatchEngine {
         fp8: Option<&Fp8Files>,
     ) -> Result<Self> {
         let load = LaneLoad::text(lanes, max_ctx, fp8.is_some(), LaneKeep::default());
-        Self::open_with_parent(model_dir, kernels_dir, h6_path, &load, fp8, None, None)
+        Self::open_with_parent(model_dir, kernels_dir, h6_path, &load, fp8, None, None, Tapping::none())
     }
 
     /// The card with the lanes of `load`, which has room for its encoder ([`Self::open_images`]).
+    /// `tapping`: the readers of its steps and the staged profile it opens through (the lease is this
+    /// load's own).
+    #[allow(clippy::too_many_arguments)]
     fn open_with_parent(
         model_dir: &Path,
         kernels_dir: &Path,
@@ -1630,6 +1725,7 @@ impl BatchEngine {
         fp8: Option<&Fp8Files>,
         parent: Option<u32>,
         steer: Option<SteerPlan>,
+        tapping: Tapping<'_>,
     ) -> Result<Self> {
         let (&LaneLoad { lanes, max_ctx, kept, .. }, attn) = (load, load.attn()?);
         let spec: ModelSpec = crate::engine::model_spec(model_dir)?;
@@ -1672,6 +1768,10 @@ impl BatchEngine {
         if load.steer_layer != steer.as_ref().map(|s| s.layer) {
             return Err("the lanes were planned for another steering layer".into());
         }
+        let Tapping { plan: reads, profile, .. } = tapping;
+        if reads.is_some() != load.read.is_some() {
+            return Err("the lanes were planned for other readers".into());
+        }
         let steer_text = if steer.is_some() {
             Some(SteerText::load(kernels_dir)?)
         } else {
@@ -1679,10 +1779,14 @@ impl BatchEngine {
         };
         let (planned, encoder) = (load.planned()?, load.encoder()?);
         let req_hbm = planned.total_bytes;
-        let (report, _) = report_of(&planned, fp8_mode, encoder)?;
+        let (report, _) = report_of(&planned, fp8_mode, encoder, load.read_bytes())?;
         let owner = crate::engine::direct_owner::Owner::open(model_dir, lanes, &report, parent)?;
-        let cfg = crate::engine::direct_owner::stock_config(req_hbm + encoder.iter().flatten().sum::<u64>())?;
-        let mut session = DagSession::open_stock_sram(cfg)?;
+        let cfg = crate::engine::direct_owner::stock_config(req_hbm + encoder.iter().flatten().sum::<u64>() + load.read_bytes())?;
+        let arcs = VerifiedArcs::default();
+        let mut session = match profile {
+            Some(root) => stock::open(root, cfg.hbm_bytes, &[stock::whole_arena()?], &owner.lease, &arcs)?,
+            None => DagSession::open_stock_sram(cfg)?,
+        };
         if std::thread::available_parallelism().map_or(false, |n| n.get() >= 3) {
             let _ = session.set_completion_spin_limit(std::time::Duration::from_millis(10));
         }
@@ -1729,7 +1833,12 @@ impl BatchEngine {
                 zero_spans(&mut session, sram, staging.chain(lanes_kv.iter().copied()).collect::<Vec<_>>())?;
                 Some(RowSlots::carve(sram.span())?)
             }
-            None => None,
+            // (a step of these lanes takes its products over their whole context)
+            None => {
+                let sram = session.alloc_sram_aligned(ZERO_TILE, 128)?;
+                zero_spans(&mut session, sram, lanes_kv.iter().copied())?;
+                None
+            }
         };
 
         texts.pack_windows(&[])?;
@@ -1871,6 +1980,15 @@ impl BatchEngine {
             fp.kernel_windows
         );
 
+        // (before a weight is uploaded, so a refused reader costs no load)
+        let taps = match reads {
+            Some(plan) => {
+                owner.lease.before_program()?;
+                Some(taps::bind_lanes(plan, &layout, hbm, &mut session, &arcs, model_dir)?)
+            }
+            None => None,
+        };
+
         // Upload weights: a paged layout's are its one-lane layout's, as one lane uploads them.
         let t_up = Instant::now();
         let store = SafetensorsStore::open(model_dir)?;
@@ -1912,6 +2030,7 @@ impl BatchEngine {
 
         owner.live.set_phase("idle", "ready");
         Ok(Self {
+            taps,
             session,
             owner,
             hbm,
@@ -1977,27 +2096,27 @@ impl BatchEngine {
         if let Some((_, lines)) = chunks {
             self.session.upload_range(self.hbm, self.layout.offset(lines), &lane_lines(cursors, parked))?;
         }
-        self.session.run_streamed(&self.embed_dag)?;
+        run_one(&mut self.session, &self.embed_dag)?;
         let verify_steer = self.steer.as_ref().is_some_and(|(_, st)| st.should_verify());
         for (l, dags) in self.layer_dags.iter().enumerate() {
             match dags {
                 LayerDags::Whole(dag) => {
-                    self.session.run_streamed(dag)?;
+                    run_one(&mut self.session, dag)?;
                 }
                 LayerDags::Ring(programs) => {
                     for dag in programs {
-                        self.session.run_streamed(dag)?;
+                        run_one(&mut self.session, dag)?;
                     }
                 }
                 LayerDags::Paged { pre, chunks: programs, post } => {
                     let run = chunks.map_or(0, |(n, _)| n) as usize;
-                    self.session.run_streamed(pre)?;
+                    run_one(&mut self.session, pre)?;
                     for group in &programs[..run] {
                         for dag in group {
-                            self.session.run_streamed(dag)?;
+                            run_one(&mut self.session, dag)?;
                         }
                     }
-                    self.session.run_streamed(post)?;
+                    run_one(&mut self.session, post)?;
                 }
             }
             if verify_steer {
@@ -2017,7 +2136,7 @@ impl BatchEngine {
             }
         }
         if need_logits {
-            self.session.run_streamed(&self.readout_dag)?;
+            run_one(&mut self.session, &self.readout_dag)?;
         }
         Ok(())
     }
@@ -2062,6 +2181,7 @@ impl BatchEngine {
                 st.verified_steps(), self.layout.lanes
             );
         }
+        let read = self.taps.take().map_or(Ok(()), LaneTaps::close);
         let _ = self.session.release(self.embed_dag);
         for d in self.layer_dags.drain(..) {
             match d {
@@ -2089,7 +2209,7 @@ impl BatchEngine {
             card.release(&mut self.session);
         }
         self.session.close()?;
-        Ok(())
+        Ok(read?)
     }
 
     /// One 512-row tile of lane `lane`'s prompt at row `base`: `rows` are its prompt rows from
@@ -2243,8 +2363,9 @@ fn plan_report_batch_steer(
     LaneLoad { steer_layer, ..LaneLoad::text(lanes, max_ctx, fp8, kept) }.report()
 }
 
-/// `encoder`: the weights and the scratch of the vision encoder on the card behind `layout`.
-fn report_of(layout: &BatchLayout, fp8: bool, encoder: Option<[u64; 2]>) -> std::result::Result<(crate::engine::mem_report::MemReport, u64), String> {
+/// `encoder`: the weights and the scratch of the vision encoder on the card behind `layout`; `readers`:
+/// the HBM of what reads the steps.
+fn report_of(layout: &BatchLayout, fp8: bool, encoder: Option<[u64; 2]>, readers: u64) -> std::result::Result<(crate::engine::mem_report::MemReport, u64), String> {
     let mut mem_report = crate::engine::mem_report::MemReport::new();
     mem_report.add(
         crate::verified::HbmCat::CatWeights,
@@ -2312,14 +2433,15 @@ fn report_of(layout: &BatchLayout, fp8: bool, encoder: Option<[u64; 2]>) -> std:
             layout.steer_scratch_bytes,
         );
     }
-    let accounted = mem_report.total_bytes();
+    add_taps(&mut mem_report, layout.plane_bytes, readers);
+    let accounted = mem_report.total_bytes() - readers;
     if layout.total_bytes > accounted {
         mem_report.add(crate::verified::HbmCat::CatOther, "layout", "alignment pad", layout.total_bytes - accounted);
     }
     if let Some(split) = encoder {
         add_vision(&mut mem_report, split);
     }
-    crate::engine::direct_owner::stock_report(mem_report, layout.total_bytes + encoder.iter().flatten().sum::<u64>())
+    crate::engine::direct_owner::stock_report(mem_report, layout.total_bytes + encoder.iter().flatten().sum::<u64>() + readers)
 }
 
 impl BatchEngine {
@@ -2460,6 +2582,11 @@ impl LaneEngine for BatchEngine {
     fn logit_rows(&mut self) -> Result<Vec<u8>> {
         BatchEngine::logit_rows(self)
     }
+    fn tell(&mut self, event: LaneEvent<'_>) {
+        if let Some(taps) = &mut self.taps {
+            taps.told(&mut self.session, event, StepPlanes::Shared(1));
+        }
+    }
     fn lane_admitted(&mut self, lane: usize, prompt_len: usize) {
         self.owner.admit(lane, prompt_len);
     }
@@ -2575,8 +2702,10 @@ impl BatchLaneServer {
         let fp8 = load_fp8_files(&check_cfg, &spec)?;
         let steer = super::engine::steer_plan_of(&check_cfg)?;
         let kernels_dir = kernels_dir(&cfg.kernels_dir);
-        let load = LaneLoad::of(&check_cfg)?;
-        let mut engine = BatchEngine::open_with_parent(&cfg.model_dir, &kernels_dir, h6, &load, fp8.as_ref(), parent, steer).map_err(|e| e.to_string())?;
+        let profile = crate::engine::direct_owner::staged_profile();
+        let load = LaneLoad::of(&check_cfg, profile.is_some())?;
+        let tapping = Tapping { plan: load.taps(&check_cfg, profile.is_some())?, profile: profile.as_deref(), lease: None };
+        let mut engine = BatchEngine::open_with_parent(&cfg.model_dir, &kernels_dir, h6, &load, fp8.as_ref(), parent, steer, tapping).map_err(|e| e.to_string())?;
         if let Some(vision) = image_spec(&check_cfg, &spec) {
             engine.open_images(&check_cfg, &load, vision, &kernels_dir).map_err(|e| e.to_string())?;
         }
@@ -2821,6 +2950,7 @@ pub fn run_cli(args: &[String]) -> Result<()> {
     for prompt in &prompts {
         prompt.validate(max_ctx as usize)?;
     }
+    crate::nic::options::untapped_reason("Muse Glimmer Direct batch", "this command serves no request that could show them")?;
     let mut cfg = crate::engine::EngineConfig::new(model_dir.clone(), kernels_dir.clone());
     cfg.max_ctx = u64::from(max_ctx);
     cfg.lanes = u64::from(lanes);
@@ -2916,6 +3046,67 @@ pub fn run_cli(args: &[String]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::engine::direct_lanes::{stage_pieces, tiles_left, STAGE_COPIES_PER_PROGRAM, STAGE_COPY};
+
+    /// Where the readers of a step look: the output row and the query block of each lane lie one behind
+    /// the other in planes that no other layer and no kept prompt writes, the keys are each lane's own,
+    /// and the rest of the layout is the one of a load nobody reads.
+    #[test]
+    fn the_rows_of_several_lanes_are_where_their_readers_look() {
+        use crate::engine::insight::direct::Lanes;
+        use crate::engine::insight::TapModel;
+        let keep = LaneKeep { slots: 1, ..LaneKeep::default() };
+        for (lanes, ctx, fp8, steer_layer) in [(2, 32_768, false, None), (4, 262_144, true, None), (3, 40_960, false, Some(26)), (24, 8192, true, None)] {
+            let plain = LaneLoad { steer_layer, ..LaneLoad::text(lanes, ctx, fp8, keep) };
+            let paged = matches!(plain.attn().unwrap(), LaneAttn::Paged { .. });
+            let (n, model) = (u64::from(lanes), TapModel { kv_chunk: plain.key_rows().unwrap(), ..taps::model() });
+            let plan = DirectPlan::planned_lanes(model, ctx.into(), Lanes { count: n, rows: n }, true, true, false).unwrap();
+            let load = plain.clone().read_by(Some(&plan)).unwrap();
+            let (bare, l) = (plain.planned().unwrap(), load.planned().unwrap());
+            let (radar, probe) = (plan.radar_unit().unwrap() as usize, plan.probe_unit().unwrap() as usize);
+            let (query_row, hidden_row) = plan.row_bytes();
+
+            // the planes come behind every other span but the kept prompts', and each layer has its own
+            assert_eq!((bare.res, bare.q_grouped, bare.argmax_out, bare.layers[51].k_cache), (l.res, l.q_grouped, l.argmax_out, l.layers[51].k_cache));
+            assert_eq!((l.total_bytes - bare.total_bytes, bare.plane_bytes), (l.plane_bytes, 0));
+            let mut planes: Vec<Span> = (0..N_LAYERS).map(|i| l.kept_rows(i).unwrap()).chain([l.queries(radar)]).collect();
+            assert!(planes[..N_LAYERS].iter().all(|p| p.bytes() == n * hidden_row));
+            planes.extend(&l.kept);
+            planes.sort_by_key(|p| p.address());
+            assert!(planes.windows(2).all(|w| w[0].address() + w[0].bytes() <= w[1].address()));
+            assert!(planes[0].address() >= l.argmax_out.address() + l.argmax_out.bytes());
+            assert!(bare.kept_rows(probe).is_none() && bare.kept_queries(radar).unwrap().is_none());
+
+            // a layer reads the rows the one before it left, or what steering made of them
+            for i in 0..N_LAYERS {
+                let (inp, mid, out) = l.layer_io(i);
+                assert_eq!((out, mid), (l.kept_rows(i).unwrap(), bare.layer_io(i).1));
+                let steered = steer_layer.is_some_and(|s| s + 1 == i);
+                assert!(i == 0 || steered || inp == l.kept_rows(i - 1).unwrap());
+                assert!(!steered || inp == l.steer.unwrap().2);
+            }
+            assert_eq!(l.final_residual(), l.kept_rows(N_LAYERS - 1).unwrap());
+
+            // lane `b`'s queries are the ones its attention reads, and its keys the ones it wrote
+            let blocks = l.kept_queries(radar).unwrap().unwrap();
+            assert!(blocks.len() == lanes as usize && blocks.iter().all(|q| q.bytes() == query_row));
+            assert_eq!((l.queries(radar - 1), l.queries(radar + 4)), (l.q_grouped, l.q_grouped));
+            for lane in 0..if paged { lanes } else { 0 } {
+                assert_eq!(l.prep_views(radar, lane).unwrap()[3], blocks[lane as usize]);
+            }
+            let mut keys: Vec<Span> = (0..lanes as usize).map(|lane| taps::lane_keys(&l, radar as u64, lane).unwrap()).collect();
+            assert_eq!(l.staging().is_some(), paged);
+            keys.extend(l.staging().map(|one| taps::keys_span(one, radar as u64, ctx.into()).unwrap()));
+            plan.check_keys(&keys).unwrap();
+            assert!(taps::lane_keys(&l, radar as u64 - 1, 0).is_err() && taps::lane_keys(&l, N_LAYERS as u64, 0).is_err());
+
+            // the plan a parent admits is the worker's: the planes and the readers' memory, and nothing else
+            let (report, total) = load.report().unwrap();
+            let readers = taps::workspace_bytes(Some(&plan)).unwrap();
+            assert!(report.matches_plan(total) && readers > 0);
+            assert_eq!(total, plain.bytes().unwrap() + l.plane_bytes + readers);
+            assert_eq!((report.part_bytes("tap-planes"), report.part_bytes("nic-taps")), (l.plane_bytes, readers));
+        }
+    }
 
     #[test]
     fn batch_prompts_exclude_padding_ids_and_leave_reply_room() {

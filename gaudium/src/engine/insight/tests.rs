@@ -462,6 +462,23 @@ fn a_patch_is_taken_only_by_a_model_with_its_hidden_size_its_layers_and_few_enou
     assert!(steer_shape(&tight, 1, steering(5120, &[30])).is_err());
 }
 
+// `--context-radar` beside `--steer`: a load whose own kernel steers has the radar and asks no core for the
+// patch. One that steers with the patcher core needs the patch file of its model.
+#[test]
+fn a_load_that_steers_in_a_kernel_keeps_its_readouts() {
+    let o = options::Options { radar: true, steer_file: Some("/m/patch.json".into()), ..Default::default() };
+    let of = |o: &options::Options, lanes, steering| want_with(o, &model(), 32_768, lanes, Cores::all(), ProbeAsk::File(None), steering);
+    for lanes in [1, 4] {
+        let w = of(&o, lanes, SteerAsk::Kernel).unwrap().unwrap();
+        let plain = of(&options::Options { steer_file: None, ..o.clone() }, lanes, SteerAsk::Kernel).unwrap().unwrap();
+        assert!(w.radar.is_some() && w.steer.is_none());
+        assert_eq!((w.tensors, w.lanes), (plain.tensors, plain.lanes));
+        assert!(of(&o, lanes, SteerAsk::Core(None)).err().unwrap().contains(options::STEER_FLAG));
+    }
+    // steering alone taps nothing
+    assert!(of(&options::Options { radar: false, ..o }, 4, SteerAsk::Kernel).unwrap().is_none());
+}
+
 #[test]
 fn the_plan_holds_the_patchers_buffer_and_every_layers_rows_in_turn() {
     let m = model();

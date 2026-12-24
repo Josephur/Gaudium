@@ -42,6 +42,7 @@ pub(in crate::server) enum Route {
     },
     Q3Batch {
         h6: PathBuf,
+        profile: Option<PathBuf>,
         bytes: u64,
     },
     /// One Qwen4 lane: the block verifier, with DFlash2, a DFusion seed or no drafter.
@@ -134,11 +135,30 @@ impl Route {
         }
     }
 
+    /// The owner a load of one lane has where this one runs several only. A model that makes its own
+    /// probes reads its rows on one lane first, however many it is served with.
+    // TODO(rusty-bends-overhaul): no owner of several lanes alone opens a load of one lane.
+    fn of_one_lane(&self, cfg: &Qwen3Config) -> Option<Self> {
+        match self {
+            _ if cfg.lanes != 1 => None,
+            Self::Q3Batch { h6, profile, bytes } => {
+                Some(Self::DSpine { h6: h6.clone(), profile: profile.clone(), bytes: *bytes, images: cfg.vision_max_patches > 0 })
+            }
+            Self::Q4Batch { h6, profile, bytes } => Some(Self::Qwen4 { h6: h6.clone(), profile: profile.clone(), bytes: *bytes }),
+            _ => None,
+        }
+    }
+
     pub(in crate::server) fn load(
         &self,
         cfg: &Qwen3Config,
         grant: Option<&CardQueueConfig>,
     ) -> Result<Box<dyn GenEngine>, String> {
+        if let Some(owner) = self.of_one_lane(cfg) {
+            let mut cfg = cfg.clone();
+            owner.configure(&mut cfg);
+            return owner.load(&cfg, grant);
+        }
         match self {
             Self::Q3Batch { .. } => validate_batch(cfg)?,
             Self::Q4Batch { .. } => validate_q4_batch(cfg)?,
@@ -190,17 +210,17 @@ impl Route {
                     Err("Direct workers require Linux x86-64".into())
                 }
             }
-            Self::Q3Batch { h6, .. } => {
+            Self::Q3Batch { h6, profile, .. } => {
                 let _ = grant;
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 {
                     crate::engine::qwen3::direct::batch_worker::start_with_grant(
-                        cfg, h6, grant.map(|g| (g.owner.as_str(), g.dir.as_path())),
+                        cfg, h6, profile.as_deref(), grant.map(|g| (g.owner.as_str(), g.dir.as_path())),
                     )
                 }
                 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
                 {
-                    let _ = h6;
+                    let _ = (h6, profile);
                     Err("Direct Qwen3.8 batch requires Linux x86-64".into())
                 }
             }
@@ -467,16 +487,20 @@ pub(super) fn embeds(cfg: &ServerConfig, id: &str) -> bool {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(super) fn takes_taps(cfg: &ServerConfig, id: &str) -> bool {
     let entry = cfg.models.iter().find(|m| m.id == id);
+    let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
+    let lanes = own.and_then(|o| o.parallel).unwrap_or(cfg.parallel);
     let staged = crate::engine::direct_owner::routed_nic_root().is_some();
-    entry.and_then(|m| crate::engine::model_spec(&m.dir).ok()).is_none_or(|s| has_taps(s.family, embeds(cfg, id), staged))
+    entry.and_then(|m| crate::engine::model_spec(&m.dir).ok()).is_none_or(|s| has_taps(s.family, lanes, embeds(cfg, id), staged))
 }
 
 /// No model has them that embeds texts, and so far Inkling 2 has none. One of the Qwen3 family that
 /// routes experts has them with the images `GAUDIUM_DIRECT_ROUTED_PROFILE` names (`staged`): its own
-/// MME image, and beside it the NIC image the others take from `--direct-nic`.
+/// MME image, and beside it the NIC image the others take from `--direct-nic`. Several lanes have them
+/// on Gemma 4, Muse Glimmer and a dense Qwen3 model.
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
-fn has_taps(family: ModelFamily, embeds: bool, staged: bool) -> bool {
-    !embeds && family != ModelFamily::Inkling2 && (staged || family != ModelFamily::Qwen35Moe)
+fn has_taps(family: ModelFamily, lanes: u64, embeds: bool, staged: bool) -> bool {
+    use ModelFamily::{Gemma4, Inkling2, MuseGlimmer, Qwen3, Qwen35Dense, Qwen35Moe};
+    !embeds && family != Inkling2 && (staged || family != Qwen35Moe) && (lanes == 1 || matches!(family, Gemma4 | MuseGlimmer | Qwen3 | Qwen35Dense))
 }
 
 /// The staged NIC profile the worker of `id` opens, where the server has one (`nic`).
@@ -701,7 +725,7 @@ fn log_prefill_commit(q4: &[String]) -> Result<(), String> {
 /// Decides, before the memory of model `id` is planned, whether it runs the probes file named
 /// for every model or makes its own: a Direct model whose checkpoint the file was not made for
 /// calibrates at its first load, as with `--mind-reader <id>=auto`. A file named for this one
-/// model stays. The batched lanes run no taps, so nothing is made for them.
+/// model stays. Only an alias that [`takes_taps`] is asked.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(super) fn choose_probes(cfg: &ServerConfig, id: &str) -> Result<(), String> {
     use crate::nic::options;
@@ -713,14 +737,9 @@ pub(super) fn choose_probes(cfg: &ServerConfig, id: &str) -> Result<(), String> 
         return Ok(());
     }
     let entry = cfg.models.iter().find(|m| m.id == id).ok_or("missing Direct alias")?;
-    let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
-    let why = if own.and_then(|o| o.parallel).unwrap_or(cfg.parallel) == 1 {
-        let spec = crate::engine::model_spec(&entry.dir)?;
-        let (qcfg, _) = engine_config_of(cfg, id, &entry.dir, served_max_ctx(cfg, id, &entry.dir));
-        crate::engine::insight::calibrate::foreign(&qcfg, file, crate::engine::insight::hidden_width(&spec), spec.n_layers)?
-    } else {
-        None
-    };
+    let spec = crate::engine::model_spec(&entry.dir)?;
+    let (qcfg, _) = engine_config_of(cfg, id, &entry.dir, served_max_ctx(cfg, id, &entry.dir));
+    let why = crate::engine::insight::calibrate::foreign(&qcfg, file, crate::engine::insight::hidden_width(&spec), spec.n_layers)?;
     if let (true, Some(why)) = (options::set_own_probes(id, why.is_some()), why) {
         eprintln!("[server] model {id}: {} {} is not for this model ({why}); it makes its own probes at its first load", options::PROBES_FLAG, file.display());
     }
@@ -776,8 +795,11 @@ pub(in crate::server) fn routes_of(
                 let ctx = served_max_ctx(cfg, id, &entry.dir);
                 let (plan, _) = engine_config_of(cfg, id, &entry.dir, ctx);
                 validate_batch(&plan).map_err(|e| format!("Direct alias {id}: {e}"))?;
-                let bytes = crate::engine::qwen3::direct::serving_bytes(&plan, false);
-                routes.insert(id.clone(), Route::planned(id, bytes, |bytes| Route::Q3Batch { h6: h6.clone(), bytes })?);
+                // (no model that routes experts has lanes here)
+                let profile = nic_profile_of(cfg, id, profile.clone());
+                profiles.extend(profile.clone().map(|p| (p, false)));
+                let bytes = crate::engine::qwen3::direct::serving_bytes(&plan, profile.is_some());
+                routes.insert(id.clone(), Route::planned(id, bytes, |bytes| Route::Q3Batch { h6: h6.clone(), profile, bytes })?);
                 continue;
             }
             let profile = nic_profile_of(cfg, id, profile.clone());
@@ -966,9 +988,7 @@ pub(in crate::server) fn routes_of(
             crate::engine::muse_glimmer::direct::descriptor(&qcfg)
                 .map_err(|e| format!("Direct alias {id}: {e}"))?;
             let bytes = crate::engine::muse_glimmer::direct::serving_bytes_for(&qcfg, nic.is_some());
-            // The batched lanes run no taps: they open without the profile.
-            let profile = nic.clone().filter(|_| par == 1);
-            routes.insert(id.clone(), Route::planned(id, bytes, |bytes| Route::Glimmer { h6: h6.clone(), profile, bytes })?);
+            routes.insert(id.clone(), Route::planned(id, bytes, |bytes| Route::Glimmer { h6: h6.clone(), profile: nic.clone(), bytes })?);
         }
         if let Some(p) = nic.as_ref().filter(|_| preflight) {
             crate::engine::insight::direct::stock::preflight(p)?;
@@ -982,10 +1002,8 @@ pub(in crate::server) fn routes_of(
             let entry = cfg.models.iter().find(|m| m.id == *id).ok_or("missing Direct alias")?;
             let ctx = served_max_ctx(cfg, id, &entry.dir);
             let (qcfg, _) = engine_config_of(cfg, id, &entry.dir, ctx);
-            // (several lanes run no taps: they open without the profile)
-            let profile = nic.clone().filter(|_| qcfg.lanes <= 1);
-            let bytes = crate::engine::gemma4::direct::serving_bytes(&qcfg, profile.is_some());
-            routes.insert(id.clone(), Route::planned(id, bytes, |bytes| Route::Gemma4 { h6: h6.clone(), profile, bytes })?);
+            let bytes = crate::engine::gemma4::direct::serving_bytes(&qcfg, nic.is_some());
+            routes.insert(id.clone(), Route::planned(id, bytes, |bytes| Route::Gemma4 { h6: h6.clone(), profile: nic.clone(), bytes })?);
         }
         if let Some(p) = nic.as_ref().filter(|_| preflight) {
             crate::engine::insight::direct::stock::preflight(p)?;
@@ -1121,14 +1139,13 @@ mod tests {
     fn batch_routes_reject_unwired_precision_and_support_host_readout() {
         use super::super::Comparison;
         for route in [
-            Route::Q3Batch { h6: "unused".into(), bytes: 1 },
+            Route::Q3Batch { h6: "unused".into(), profile: None, bytes: 1 },
             Route::Q4Batch { h6: "unused".into(), profile: None, bytes: 1 },
             Route::Inkling2 { h6: "unused".into(), bytes: 1 },
         ] {
-            let q3 = matches!(route, Route::Q3Batch { .. });
             let mut cfg = Qwen3Config::new("missing".into(), "missing".into());
             cfg.max_ctx = 8192;
-            cfg.lanes = if q3 { 2 } else { 1 };
+            cfg.lanes = if matches!(route, Route::Inkling2 { .. }) { 1 } else { 2 };
             validate_batch(&cfg).unwrap();
             // Inkling 2 converts its experts, and nothing else yet.
             let converts = matches!(route, Route::Inkling2 { .. });
@@ -1146,6 +1163,44 @@ mod tests {
             let routes = Comparison::Aliases(Routes::from([("batch".into(), route)]));
             assert_eq!(routes.host_readout("batch"), Some(true));
             assert_eq!(routes.host_readout("graph"), None);
+        }
+    }
+
+    /// Where the owner of several lanes opens no single one, the load that makes a model's probes takes
+    /// the owner of one lane, with the settings that owner has at a start.
+    #[test]
+    fn a_model_of_several_lanes_makes_its_probes_with_the_owner_of_one() {
+        let of = |lanes: u64, images: u64| Qwen3Config {
+            lanes,
+            max_ctx: 32_768,
+            vision_max_patches: images,
+            prefix_slots: 4,
+            ..Qwen3Config::new("missing".into(), "missing".into())
+        };
+        let q3 = || Route::Q3Batch { h6: "h6".into(), profile: Some("nic".into()), bytes: 7 };
+        let q4 = || Route::Q4Batch { h6: "h6".into(), profile: Some("nic".into()), bytes: 7 };
+        for asked in [0, 4096] {
+            let mut cfg = of(1, asked);
+            let owner = q3().of_one_lane(&cfg).unwrap();
+            owner.configure(&mut cfg);
+            validate_dspine(&cfg).unwrap();
+            assert_eq!(cfg.prefix_slots, 1);
+            let Route::DSpine { h6, profile, bytes: 7, images } = owner else { panic!("another owner") };
+            assert_eq!((h6, profile, images), ("h6".into(), Some("nic".into()), asked > 0));
+        }
+        let mut cfg = of(1, 0);
+        let owner = q4().of_one_lane(&cfg).unwrap();
+        owner.configure(&mut cfg);
+        validate_options(&cfg).unwrap();
+        let Route::Qwen4 { h6, profile, bytes: 7 } = owner else { panic!("another owner") };
+        assert_eq!((h6, profile), ("h6".into(), Some("nic".into())));
+        // several lanes stay with their own, and the other families' owners open any number
+        assert!(q3().of_one_lane(&of(2, 0)).is_none() && q4().of_one_lane(&of(2, 0)).is_none());
+        for owner in [
+            Route::Glimmer { h6: "h6".into(), profile: None, bytes: 7 },
+            Route::Gemma4 { h6: "h6".into(), profile: None, bytes: 7 },
+        ] {
+            assert!(owner.of_one_lane(&of(1, 0)).is_none());
         }
     }
 
@@ -1356,10 +1411,15 @@ mod tests {
     #[test]
     fn embedding_and_routed_qwen3_aliases_take_no_taps() {
         use crate::model_spec::ModelFamily::{Gemma4, MuseGlimmer, Qwen35Dense, Qwen35Moe, Qwen4Moe};
-        assert!([Qwen35Dense, Qwen4Moe, MuseGlimmer, Gemma4].iter().all(|&f| has_taps(f, false, false)));
-        assert!(!has_taps(Qwen35Moe, false, false) && has_taps(Qwen35Moe, false, true));
-        assert!(!has_taps(Qwen35Dense, true, true));
-        assert!(!has_taps(ModelFamily::Inkling2, false, true));
+        assert!([Qwen35Dense, Qwen4Moe, MuseGlimmer, Gemma4].iter().all(|&f| has_taps(f, 1, false, false)));
+        assert!(!has_taps(Qwen35Moe, 1, false, false) && has_taps(Qwen35Moe, 1, false, true));
+        assert!(!has_taps(Qwen35Dense, 1, true, true));
+        assert!(!has_taps(ModelFamily::Inkling2, 1, false, true));
+        // (a load without them does not calibrate probes first)
+        assert_eq!([(true, true), (true, false), (false, true)].map(|(direct, taps)| super::super::probes_of(direct, taps).is_ok()), [true, false, false]);
+        // several lanes
+        let four: Vec<_> = [Qwen35Dense, Qwen35Moe, Qwen4Moe, MuseGlimmer, Gemma4].into_iter().filter(|&f| has_taps(f, 4, false, true)).collect();
+        assert_eq!(four, [Qwen35Dense, MuseGlimmer, Gemma4]);
     }
 
     #[test]

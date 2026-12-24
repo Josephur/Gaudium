@@ -17,7 +17,8 @@
 //! scheduling of a readout and lives here.
 //!
 //! Every lane of a load has its own summaries: the core keeps one table, and each lane owns one
-//! range of it (`rd_lane_chunk`, `rd_lane_cap`), filled from that lane's key cache. A score
+//! range of it (`rd_lane_chunk`, `rd_lane_cap`), filled from that lane's key cache, or from the
+//! caches all prompts are read in while its own is ([`RadarGeometry::staging`]). A score
 //! request names the count of summaries from the table's first one (the firmware scores chunks
 //! `0..count`), so a lane's score covers its own range and the ranges before it; only its own
 //! range is handed to its request. Every report carries the request's tap: a readout reaches the
@@ -62,6 +63,9 @@ pub struct RadarGeometry {
     pub kv_chunk: u64,
     /// Each lane's key cache of the layer, by lane.
     pub kcaches: Vec<KeyCache>,
+    /// The one the lanes' prompts are read in, one at a time, before its rows go to the lane's own
+    /// (`None`: they are read in the lanes' own, or there is one lane).
+    pub staging: Option<KeyCache>,
 }
 
 impl RadarGeometry {
@@ -94,8 +98,12 @@ impl RadarGeometry {
     /// chunk does not lie inside the cache, or the lane has none (it is never asked for: the
     /// chunk size was accepted by `rd_chunk_ok` for the cache's context).
     pub fn chunk_pieces(&self, lane: usize, c: u64) -> Option<Vec<Piece>> {
+        self.pieces_in(self.kcaches.get(lane)?, c)
+    }
+
+    /// [`Self::chunk_pieces`] of the key cache `cache`.
+    fn pieces_in(&self, cache: &KeyCache, c: u64) -> Option<Vec<Piece>> {
         let s = self.shape();
-        let cache = self.kcaches.get(lane)?;
         let dh = s.dh as u64;
         let mut out = Vec::new();
         for g in 0..s.nkv as u64 {
@@ -143,6 +151,10 @@ enum Job {
     /// final keys.
     Begin { lane: usize, keep: u64, valid: u64 },
     Valid { lane: usize, positions: u64 },
+    /// The staging holds no prompt's rows any more: another one's go there.
+    Handed,
+    /// It holds `positions` final ones of lane `lane`'s prompt.
+    Staged { lane: usize, positions: u64 },
     Step(StepJob),
     Quit,
 }
@@ -157,6 +169,8 @@ pub struct Radar {
     /// Requests begun, by lane: raised before a `Begin` is queued, so the thread can tell that a
     /// chunk it summarised while one was queued may hold rows the new request rewrote.
     epochs: Arc<Vec<AtomicU64>>,
+    /// The same of the staging: how often it was handed on.
+    handed: Arc<AtomicU64>,
 }
 
 impl Radar {
@@ -166,13 +180,13 @@ impl Radar {
         super::cores::configure_at_start(&core, "the context radar", |c| geo.setup.configure(c))?;
         let (tx, rx) = channel();
         let counters = || -> Arc<Vec<AtomicU64>> { Arc::new((0..geo.kcaches.len()).map(|_| AtomicU64::new(0)).collect()) };
-        let (summarised, epochs) = (counters(), counters());
-        let (g2, s2, e2) = (geo.clone(), Arc::clone(&summarised), Arc::clone(&epochs));
+        let (summarised, epochs, handed) = (counters(), counters(), Arc::new(AtomicU64::new(0)));
+        let (g2, s2, e2, h2) = (geo.clone(), Arc::clone(&summarised), Arc::clone(&epochs), Arc::clone(&handed));
         let thread = std::thread::Builder::new()
             .name("gdm-radar".into())
-            .spawn(move || run(g2, core, rx, launched, s2, e2))
+            .spawn(move || run(g2, core, rx, launched, s2, e2, h2))
             .map_err(|e| format!("start the radar thread: {e}"))?;
-        Ok(Self { geo, tx, thread: Some(thread), summarised, epochs })
+        Ok(Self { geo, tx, thread: Some(thread), summarised, epochs, handed })
     }
 
     pub fn summarised(&self, lane: usize) -> u64 {
@@ -188,6 +202,18 @@ impl Radar {
 
     pub fn valid(&self, lane: usize, positions: u64) {
         let _ = self.tx.send(Job::Valid { lane, positions });
+    }
+
+    /// The staging is about to be written over with the rows of another prompt.
+    pub fn handed(&self) {
+        self.handed.fetch_add(1, Ordering::AcqRel);
+        let _ = self.tx.send(Job::Handed);
+    }
+
+    /// The staging holds `positions` final rows of lane `lane`'s prompt, and keeps them until it is
+    /// handed on.
+    pub fn staged(&self, lane: usize, positions: u64) {
+        let _ = self.tx.send(Job::Staged { lane, positions });
     }
 
     pub fn step(&self, job: StepJob) {
@@ -220,18 +246,33 @@ struct LaneState {
 }
 
 impl LaneState {
-    fn behind(&self, geo: &RadarGeometry) -> bool {
-        self.summarised < v::rd_cap(v::rd_ready(self.valid, geo.chunk_tokens), geo.per_lane())
+    /// The next chunk to summarise, if its rows are final, and whether they are only in the staging,
+    /// which holds `staged` positions of the lane's prompt.
+    // TODO(rusty-bends-overhaul): every row of the chunk is final where it is read from, and a lane's
+    // chunks are summarised once each, in order, inside its range of the table.
+    fn next(&self, geo: &RadarGeometry, staged: u64) -> Option<(u64, bool)> {
+        let ready = |rows| v::rd_cap(v::rd_ready(rows, geo.chunk_tokens), geo.per_lane());
+        let c = self.summarised;
+        if c < ready(self.valid) {
+            return Some((c, false));
+        }
+        (c < ready(staged)).then_some((c, true))
     }
 }
 
 /// Whether a chunk just summarised counts, with `handled` requests begun on its lane that the
 /// thread has taken in and `begun` raised by the engine when the summary ended: a request begun
 /// and not yet taken in may have rewritten the key rows it read (a torn summary), so it does not,
-/// and the chunk is summarised again once the new request's rows are final.
+/// and the chunk is summarised again once the new request's rows are final. So it is with the times
+/// the staging was handed on, of a chunk read there.
 // TODO(rusty-bends-overhaul): a summary counts only if every request begun on its lane was taken in before it was read
 fn chunk_counts(handled: u64, begun: u64) -> bool {
     handled == begun
+}
+
+/// The positions of lane `lane`'s prompt that the staging holds.
+fn staged_of(staged: Option<(usize, u64)>, lane: usize) -> u64 {
+    staged.filter(|s| s.0 == lane).map_or(0, |s| s.1)
 }
 
 fn run(
@@ -241,6 +282,7 @@ fn run(
     launched: Arc<AtomicU64>,
     shared: Arc<Vec<AtomicU64>>,
     epochs: Arc<Vec<AtomicU64>>,
+    handed: Arc<AtomicU64>,
 ) {
     let epoch = |j: usize| epochs.get(j).map_or(0, |e| e.load(Ordering::Acquire));
     let mut lanes: Vec<LaneState> = (0..geo.kcaches.len()).map(|_| LaneState::default()).collect();
@@ -250,9 +292,14 @@ fn run(
     let mut dead = false;
     // the lane served last, so that lanes take turns
     let mut turn = 0usize;
+    // the lane whose prompt the staging holds and its final positions there, and how often the
+    // thread knows it to be handed on
+    let mut staged: Option<(usize, u64)> = None;
+    let mut moved = 0u64;
     loop {
         // every queued report; of several steps of a lane only the newest is scored
-        let busy = !dead && lanes.iter().any(|l| l.step.is_some() || l.behind(&geo));
+        let next_of = |lanes: &[LaneState], j: usize, staged| lanes.get(j).and_then(|l| l.next(&geo, staged_of(staged, j)));
+        let busy = !dead && (0..lanes.len()).any(|j| lanes[j].step.is_some() || next_of(&lanes, j, staged).is_some());
         let mut next = if busy { rx.try_recv() } else { rx.recv().map_err(|_| TryRecvError::Disconnected) };
         loop {
             match next {
@@ -266,7 +313,10 @@ fn run(
                         l.begun += 1;
                         l.valid = valid;
                     }
+                    staged = staged.filter(|s| s.0 != lane);
                 }
+                Ok(Job::Handed) => (staged, moved) = (None, moved + 1),
+                Ok(Job::Staged { lane, positions }) => staged = geo.staging.is_some().then_some((lane, positions)),
                 Ok(Job::Valid { lane, positions }) => {
                     if let Some(l) = lanes.get_mut(lane) {
                         l.valid = positions;
@@ -328,13 +378,16 @@ fn run(
             s.tap.done();
             continue;
         }
-        let behind = (0..n).map(|k| (turn + k) % n).find(|&j| lanes.get(j).is_some_and(|l| l.behind(&geo)));
-        if let (false, Some(j)) = (dead, behind) {
+        let behind = (0..n).map(|k| (turn + k) % n).find_map(|j| Some((j, next_of(&lanes, j, staged)?)));
+        if let (false, Some((j, (c_lane, there)))) = (dead, behind) {
             turn = (j + 1) % n;
-            let c_lane = lanes[j].summarised;
             let at = v::rd_lane_chunk(j as u64, per, c_lane);
-            match geo.chunk_pieces(j, c_lane).map(|p| wire::radar_chunk(&mut c, at, &p)) {
-                Some(Ok(_)) => lanes[j].summarised += u64::from(chunk_counts(lanes[j].begun, epoch(j))),
+            let pieces = if there { geo.staging.as_ref().and_then(|s| geo.pieces_in(s, c_lane)) } else { geo.chunk_pieces(j, c_lane) };
+            match pieces.map(|p| wire::radar_chunk(&mut c, at, &p)) {
+                Some(Ok(_)) => {
+                    let whole = chunk_counts(lanes[j].begun, epoch(j)) && (!there || chunk_counts(moved, handed.load(Ordering::Acquire)));
+                    lanes[j].summarised += u64::from(whole);
+                }
                 // a chunk that does not lie in the cache is never asked for; a core that refused
                 // or missed the answer is out of use by its link
                 _ => dead = true,
@@ -353,6 +406,30 @@ mod tests {
         assert!(chunk_counts(3, 3));
         // a request begun while the chunk was read, not yet taken in
         assert!(!chunk_counts(3, 4));
+    }
+
+    /// While a prompt is read its rows are in the staging alone: they are summed up there until the
+    /// lane's own cache has them, never those of another lane's prompt.
+    #[test]
+    fn a_prompt_is_summed_up_where_its_rows_are() {
+        let two = KeyCache::from((0x1001_6011_0000_0000, 64 * 4 * 4096 * 512));
+        let g = RadarGeometry { kcaches: vec![geo(2, 0x1001_6010_0000_0000).kcaches[0], two], staging: Some((0x1001_6012_0000_0000, 64 * 4 * 4096 * 512).into()), ..geo(2, 0) };
+        assert_eq!((g.chunk_tokens, g.per_lane()), (256, 512));
+        let lane = |summarised, valid| LaneState { summarised, valid, ..LaneState::default() };
+        // nothing read yet; a tile that ends inside the second chunk; the rows landed; what is written behind them
+        assert_eq!(lane(0, 0).next(&g, 0), None);
+        assert_eq!((lane(0, 0).next(&g, 511), lane(1, 0).next(&g, 511)), (Some((0, true)), None));
+        assert_eq!((lane(1, 600).next(&g, 600), lane(2, 600).next(&g, 600)), (Some((1, false)), None));
+        assert_eq!((lane(1, 256).next(&g, 600), lane(2, 768).next(&g, 0)), (Some((1, true)), Some((2, false))));
+        // no more than the lane's range of the table
+        assert_eq!(lane(512, 1 << 30).next(&g, 1 << 30), None);
+        assert_eq!((staged_of(Some((1, 600)), 0), staged_of(Some((1, 600)), 1), staged_of(None, 0)), (0, 600, 0));
+        // the same rows of the caches, each at its own address
+        let (own, there) = (g.chunk_pieces(1, 17).unwrap(), g.pieces_in(&g.staging.unwrap(), 17).unwrap());
+        for (a, b) in own.iter().zip(&there) {
+            assert_eq!((b.addr - a.addr, a.elems, a.head), (1 << 32, b.elems, b.head));
+        }
+        assert_eq!(own.len(), there.len());
     }
 
     #[test]
@@ -406,6 +483,7 @@ mod tests {
             chunk_tokens: 256,
             kv_chunk: 4096,
             kcaches: vec![(kaddr, 64 * 4 * 4096 * 256 * elem as u64).into()],
+            staging: None,
         }
     }
 

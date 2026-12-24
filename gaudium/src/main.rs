@@ -1513,6 +1513,8 @@ fn print_usage() {
          \x20 --direct-nic <dir>    Staged Direct NIC profile for radar, mind reader or\n\
          \x20                       observatory on every Direct backend that runs the stock\n\
          \x20                       compute firmware (--q3-direct, --mg-direct, --g4-direct).\n\
+         \x20                       Several lanes have all three with --q3-direct-model,\n\
+         \x20                       --mg-direct-model and --g4-direct-model.\n\
          \x20                       Qwen3.6-35B-A3B takes them from\n\
          \x20                       GAUDIUM_DIRECT_ROUTED_PROFILE instead.\n\
          \x20                       With no taps,\n\
@@ -1660,8 +1662,7 @@ fn print_usage() {
          \x20                       accepted. Omit both to learn a seed with DFusion.\n\
          \x20 --mg-direct-model <id> With --serve, select a Direct Muse Glimmer alias.\n\
          \x20                       Repeat for more IDs. Use --draft-model id=dir for its\n\
-         \x20                       assistant. Only one lane supports drafting and, with a\n\
-         \x20                       staged --direct-nic profile, the NIC taps.\n\
+         \x20                       assistant. Only one lane supports drafting.\n\
          \x20 --mg-direct-verify <model> <ref> <kernels> <H6>  Verify Muse Glimmer Direct-SCAL\n\
          \x20                       kernels, layers and full-model logits against CPU references\n\
          \x20                       (opens the leased card; no server).\n\

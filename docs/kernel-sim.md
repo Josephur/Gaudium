@@ -47,6 +47,12 @@ store is visible to the next load at once. A hazard that only shows on the card 
 zeros" note in `add_norm_gaudi2.c`) is out of its reach, and so is anything about the graph the
 kernel runs in. The regression gate ([docs/gate.md](gate.md)) covers the kernels on the card.
 
+One more difference was measured: on the card, a vector load of an address that the same launch has
+stored can bring the old bytes when other work loads the memory, and the semaphore pair of the TPC user
+guide (`aso`) does not help. So a kernel keeps what it still needs in local memory or registers and never
+reads its own output back. `cargo test --test kernel_read_back` names every pinned kernel that loads and
+stores the same operand.
+
 ## In CI
 
 The hosted CI installs `habanalabs-tools` to compile the kernels and runs `sim-run` after the

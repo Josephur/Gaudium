@@ -134,8 +134,10 @@ fn a_stop_during_calibration_leaves_no_file_no_failure_and_opens_nothing_more() 
     let cache = cache_path(&cfg.model_dir);
     let failed = cache.with_file_name(probes::FAILED_NAME);
     let (stop, asked, opens) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)), AtomicUsize::new(0));
+    let cfg = EngineConfig { lanes: 4, ..cfg };
     let open = |c: &EngineConfig| -> Result<Box<dyn GenEngine>, String> {
         opens.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(c.lanes, 1, "a capture runs on one lane");
         // the capture load begins the file its rows go to
         capture::Writer::open(c.probes_file.as_deref().unwrap(), 59, 12)?;
         Ok(Box::new(Stopper { stop: Arc::clone(&stop), asked: Arc::clone(&asked) }))
@@ -184,7 +186,9 @@ fn a_stop_during_calibration_leaves_no_file_no_failure_and_opens_nothing_more() 
     }
     let quiet = |c: &EngineConfig| -> Result<Box<dyn GenEngine>, String> {
         opens.fetch_add(1, Ordering::Relaxed);
-        if c.probes_file.as_deref().is_some_and(probes::capture_request) {
+        let capturing = c.probes_file.as_deref().is_some_and(probes::capture_request);
+        assert_eq!(c.lanes, if capturing { 1 } else { 4 });
+        if capturing {
             capture::Writer::open(c.probes_file.as_deref().unwrap(), 59, 12)?;
         }
         Ok(Box::new(Quiet(Stopper { stop: Arc::clone(&stop), asked: Arc::clone(&asked) })))

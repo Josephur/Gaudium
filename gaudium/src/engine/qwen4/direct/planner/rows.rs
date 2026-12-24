@@ -18,6 +18,7 @@ use crate::engine::qwen4::{
     classify, classify_step, graphs, is_q4_weight_or_table, split_layer, BufKind, ModelSpec,
     Q4Plan, KV_CHUNK,
 };
+use crate::engine::insight::direct::Blocks;
 use crate::synapse::graph::GraphBuilder;
 use crate::verified::q4_pair_slot;
 use g2cf_exec::arena::SRAM_BYTES;
@@ -2351,6 +2352,29 @@ impl RowsPlan {
     #[cfg(test)]
     pub fn scratch_names(&self) -> impl Iterator<Item = &str> {
         self.activations.keys().map(String::as_str)
+    }
+
+    /// The rows of one attention: a step of several lanes has one for each, with its own caches and
+    /// cursor.
+    // TODO(rusty-bends-overhaul): the attentions of a layer have the rows of the step in all.
+    pub(in super::super) fn attention_rows(&self) -> u64 {
+        match self.slot_spec {
+            Some(cfg) => cfg.slot_rows,
+            None if self.batched => 1,
+            None => self.rows,
+        }
+    }
+
+    /// How the keys `keys` of an attention lie in every chunk of its cache, and its queries `queries`, by
+    /// the tensors its programs are made from.
+    pub(in super::super) fn attention_blocks(&self, keys: &str, queries: &str) -> Result<[Blocks; 2]> {
+        let dims = |name: &str| match self.graph.find_tensor(name).map(|id| self.graph.tensor_dims(id)) {
+            Some(&[values, rows, planes]) => Ok([2 * values, rows, planes]),
+            _ => Err(format!("{name} has no planes of rows")),
+        };
+        let ([key, _, planes], [query, asked, heads]) = (dims(keys)?, dims(queries)?);
+        let chunks = self.max_ctx.div_ceil(super::KV_CHUNK);
+        Ok([Blocks { count: planes / chunks, row: key }, Blocks { count: asked * heads / self.attention_rows(), row: query }])
     }
 
     /// Bytes of on-chip memory [`Self::bind_on_chip`] uses.

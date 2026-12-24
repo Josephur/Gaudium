@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
-  bf16, frame, layerCounts, livePlayback, LIVE_PAGE_MS, MAX_FRAMES, ordered, parseTrace, SCHEMA, split,
+  bf16, followed, frame, kept, layerCounts, livePlayback, LIVE_PAGE_MS, MAX_FRAMES, ordered, parseTrace, SCHEMA, split,
   routed, sampledRows, timing, windowFor,
 } from '../js/observatory/trace.js';
 import { banks, board, buses, camera, hit, stack } from '../js/observatory/geometry.js';
@@ -133,6 +133,50 @@ test('a routed step of several drafted rows is a frame, at either precision of i
   assert.deepEqual(frame(f), f);
   assert.equal(layerCounts([frame(f)], 0).sampled, 1);
   assert.throws(() => frame({...f, sampled_rows:1}));
+});
+
+test('a frame of a load with several lanes says which one it is of', () => {
+  const f = {...moe.frames[0], lane:3, lanes:4};
+  assert.deepEqual(frame(f), f);
+  assert.ok(!('lane' in frame(moe.frames[0])));
+  for (const edit of [{lane:4}, {lane:-1}, {lanes:0}, {lanes:65}, {lane:1.5}]) assert.throws(() => frame({...f, ...edit}), JSON.stringify(edit));
+  const {lanes, ...alone} = f;
+  assert.throws(() => frame(alone));
+  // a run stays on its lane, and those of several come in turns
+  const next = {...moe.frames[1], lane:3, lanes:4}, other = {...f, run:'other', lane:0};
+  ordered([f, other, next, {...other, step:2}].map(frame));
+  assert.throws(() => ordered([f, {...next, lane:0}].map(frame)));
+});
+
+test('a live view stays with the run it shows while other lanes step beside it', () => {
+  const step = (run, lane) => ({run, lane, lanes:2});
+  const turns = (n, ...runs) => Array(n).fill(runs).flat();
+  const [a, b, c, d] = [step('a',0), step('b',1), step('c',0), step('d',1)];
+  assert.equal(followed([a, b], undefined), 'b');
+  assert.equal(followed(turns(40, a, b), 'a'), 'a');
+  assert.equal(followed(turns(40, a, b), 'b'), 'b');
+  // its lane takes another request
+  assert.equal(followed([...turns(3, a, b), c, b], 'a'), 'b');
+  assert.equal(followed([...turns(3, a, b), b, c], 'a'), 'c');
+  // it is over, and its lane stays empty: some steps of the other lane tell
+  assert.equal(followed([a, ...turns(8, b)], 'a'), 'a');
+  assert.equal(followed([a, ...turns(9, b)], 'a'), 'b');
+  // (two short requests of the other lane, not one long one)
+  assert.equal(followed([a, ...turns(6, b), ...turns(6, d)], 'a'), 'a');
+  // the records of the shown run have expired
+  assert.equal(followed([b, d], 'a'), 'd');
+  // one lane: the newest request at once, as ever
+  assert.equal(followed([{run:'x'}, {run:'x'}, {run:'y'}], 'x'), 'y');
+  assert.equal(followed([{run:'x'}, {run:'x'}], 'x'), 'x');
+});
+
+test('a live view keeps as many steps of every lane as of one', () => {
+  const of = (n, more) => Array.from({length:n}, (_, step) => ({run:'a', step, ...more}));
+  assert.equal(kept(of(600)).length, 512);
+  assert.equal(kept(of(600)).at(-1).step, 599);
+  assert.equal(kept(of(3000, {lane:0, lanes:4})).length, 2048);
+  assert.equal(kept(of(9000, {lane:0, lanes:16})).length, MAX_FRAMES);
+  assert.deepEqual(kept([]), []);
 });
 
 test('timeline tick bounds enclose flat, narrow and varied captures', () => {

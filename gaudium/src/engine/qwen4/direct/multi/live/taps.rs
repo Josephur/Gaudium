@@ -3,7 +3,7 @@
 use super::*;
 use crate::engine::insight::direct::{
     observer::{Model as Observed, Source},
-    Delivery, Step as TapStep, TapSource, Taps as Shared, VerifiedArcs, View,
+    Blocks, Delivery, Step as TapStep, TapSource, Taps as Shared, VerifiedArcs, View,
 };
 use crate::engine::insight::TapModel;
 use g2cf_exec::packets::PacketError;
@@ -186,6 +186,10 @@ impl TapSource for Rows<'_, '_> {
         }
         Ok(keys)
     }
+    fn attention_blocks(&self, unit: u64) -> std::result::Result<[Blocks; 2], String> {
+        let plan = self.pairs.first().ok_or("missing readout width")?.plan;
+        plan.attention_blocks(&(self.model.kcache_name)(unit), &(self.model.query_name)(unit))
+    }
 }
 
 pub(in crate::engine::qwen4::direct) struct Taps {
@@ -334,11 +338,12 @@ impl Taps {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::qwen4::{insight::tap_model, tests::spec_35b};
+    use crate::engine::{insight::direct::DirectPlan, qwen4::{insight::tap_model, tests::spec_35b}};
     #[test]
     fn readout_planes_and_routes_survive_the_complete_replay_until_drain() -> Result<()> {
         let spec = spec_35b();
         let m = tap_model(&spec);
+        let read = DirectPlan::planned(m.clone(), 4096, true, false, false)?;
         let h = Arena::hbm(0x1001_6000_0000_0000, 90 << 30)?.backing();
         let mut keys = BTreeMap::new();
         for t in WIDTHS {
@@ -372,6 +377,7 @@ mod tests {
                     let k = stable(&b, &(m.kcache_name)(l))?;
                     assert_eq!(q.bytes(), t * m.nkv * m.gq * m.dh * 2);
                     assert_eq!(k.bytes(), m.kv_chunk * m.nkv * m.dh * 2);
+                    read.reads(p.attention_blocks(&(m.kcache_name)(l), &(m.query_name)(l))?)?;
                     assert!(model.contains(k) && scratch.contains(q));
                     assert!(!hidden.overlaps(q));
                     assert_eq!(*keys.entry(l).or_insert(k), k);

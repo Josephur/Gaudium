@@ -3,8 +3,9 @@
 //! step's rows are. It names no reader: which unit is read, by which core
 //! and for which feature is decided by the shared module.
 use super::{
+    batch::BatchLayout,
     is_full_layer,
-    layout::{ModelLayout, Retain},
+    layout::{ModelLayout, Retain, ATTENTION_BLOCKS},
     HEAD_DIM, HIDDEN, KV_CHUNK, N_KV_HEADS, N_LAYERS, Q_DIM, ROWS,
 };
 use crate::{
@@ -13,8 +14,9 @@ use crate::{
         insight::{
             self as shared,
             direct::{
+                lanes::LaneTaps,
                 observer::{Model, Source},
-                DirectPlan, TapSource, Taps, VerifiedArcs, View,
+                Blocks, DirectPlan, Lanes, TapSource, Taps, VerifiedArcs, View,
             },
             QueryOrder, TapModel, Unit,
         },
@@ -70,6 +72,21 @@ pub(super) fn plan(
     Ok(plan)
 }
 
+/// The taps `lanes` lanes of `max_ctx` positions run, whose step has a row of each. `key_rows`: the rows
+/// of a run of keys in a lane's caches.
+pub(super) fn plan_lanes(
+    max_ctx: u64,
+    lanes: u64,
+    key_rows: u64,
+    probes: Option<&Path>,
+    profile: bool,
+) -> Result<Option<DirectPlan>, String> {
+    let model = TapModel { kv_chunk: key_rows, ..model() };
+    let plan = DirectPlan::for_lanes(model, max_ctx, Lanes { count: lanes, rows: lanes }, probes)?;
+    shared::direct::stock::require_profile(plan.is_some(), profile)?;
+    Ok(plan)
+}
+
 /// HBM the readers of `plan` allocate beside the layout, in whole pages.
 pub(super) fn workspace_bytes(plan: Option<&DirectPlan>) -> Result<u64, String> {
     plan.map_or(0, DirectPlan::hbm_bytes)
@@ -107,7 +124,7 @@ fn query_span(layout: &ModelLayout, unit: u64, width: u32) -> Result<Span, Strin
         .ok_or_else(|| format!("no kept query block of layer {unit} for a {width}-row step"))
 }
 
-fn keys_span(layout: &ModelLayout, unit: u64, max_ctx: u64) -> Result<Span, String> {
+pub(super) fn keys_span(layout: &ModelLayout, unit: u64, max_ctx: u64) -> Result<Span, String> {
     let layer = layout
         .layers
         .get(unit as usize)
@@ -147,6 +164,80 @@ impl TapSource for Rows<'_> {
     fn keys(&self, unit: u64, _: usize) -> Result<View, String> {
         Ok((self.hbm, keys_span(self.layout, unit, self.max_ctx)?))
     }
+
+    fn attention_blocks(&self, _: u64) -> Result<[Blocks; 2], String> {
+        Ok(ATTENTION_BLOCKS)
+    }
+}
+
+/// The rows of several lanes, which step together, one row each.
+struct LaneRows<'a> {
+    layout: &'a BatchLayout,
+    hbm: ResidentBuffer,
+    max_ctx: u64,
+}
+
+impl TapSource for LaneRows<'_> {
+    fn widths(&self) -> Vec<u32> {
+        Vec::new()
+    }
+
+    fn hidden(&self, unit: u64, lane: usize, _: u32, _: bool) -> Result<View, String> {
+        Err(format!("lane {lane} runs layer {unit} with the others alone"))
+    }
+
+    fn query(&self, unit: u64, lane: usize, width: u32, odd: bool) -> Result<View, String> {
+        self.hidden(unit, lane, width, odd)
+    }
+
+    fn keys(&self, unit: u64, lane: usize) -> Result<View, String> {
+        Ok((self.hbm, lane_keys(self.layout, unit, lane)?))
+    }
+
+    fn attention_blocks(&self, _: u64) -> Result<[Blocks; 2], String> {
+        Ok(ATTENTION_BLOCKS)
+    }
+
+    fn staged_keys(&self, unit: u64) -> Result<Option<View>, String> {
+        let staging = self.layout.staging();
+        staging.map(|one| Ok((self.hbm, keys_span(one, unit, self.max_ctx)?))).transpose()
+    }
+
+    fn shared(&self) -> Vec<u32> {
+        vec![1]
+    }
+
+    fn hidden_of_all(&self, unit: u64, _: u32) -> Result<View, String> {
+        let rows = self.layout.kept_rows(unit as usize);
+        Ok((self.hbm, rows.ok_or_else(|| format!("no kept output rows of layer {unit}"))?))
+    }
+
+    fn query_of_all(&self, unit: u64, _: u32) -> Result<Vec<View>, String> {
+        let blocks = self.layout.kept_queries(unit as usize).map_err(|e| e.to_string())?;
+        let blocks = blocks.ok_or_else(|| format!("no kept query blocks of layer {unit}"))?;
+        Ok(blocks.into_iter().map(|q| (self.hbm, q)).collect())
+    }
+}
+
+/// The keys lane `lane` keeps of full-attention layer `unit`.
+pub(super) fn lane_keys(layout: &BatchLayout, unit: u64, lane: usize) -> Result<Span, String> {
+    let layer = usize::try_from(unit).ok().filter(|&l| l < N_LAYERS && is_full_layer(l));
+    let layer = layer.ok_or("only a full-attention layer keeps the context's keys")?;
+    layout.lane_cache(layer, lane as u32).map(|(k, _)| k).map_err(|e| e.to_string())
+}
+
+/// The readers of several lanes, after authenticated discovery and before the first program.
+pub(super) fn bind_lanes(
+    plan: DirectPlan,
+    layout: &BatchLayout,
+    hbm: ResidentBuffer,
+    session: &mut DagSession,
+    arcs: &VerifiedArcs,
+    checkpoint: &std::path::Path,
+) -> Result<LaneTaps, String> {
+    let rows = LaneRows { layout, hbm, max_ctx: plan.max_ctx() };
+    let watched = Model::dense(checkpoint, layout.precision(), N_LAYERS, plan.model().hidden_stride);
+    LaneTaps::bind(plan, &rows, watched, session, arcs)
 }
 
 /// After authenticated discovery and before the first target program.
@@ -201,6 +292,7 @@ mod tests {
         assert_eq!((m.hidden, m.hidden_stride), (6656, 13312));
         assert!(m.attention_units.contains(&m.default_radar_unit.unwrap()));
         assert_eq!(shared::calibration_unit(m.units), 48);
+        DirectPlan::planned(m, 8192, true, false, false).unwrap().reads(ATTENTION_BLOCKS).unwrap();
     }
 
     // The kept planes come after every other span, each layer has its own, a
