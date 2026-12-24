@@ -115,9 +115,14 @@ pub(crate) fn zero_spans(
     sram: ResidentBuffer,
     spans: impl IntoIterator<Item = Span>,
 ) -> Result<()> {
-    const TILE: u64 = ZERO_TILE;
-    let zero_tile = sram.span().subspan(0, TILE)?;
-    session.upload_range(sram, 0, &vec![0u8; TILE as usize])?;
+    let zero_tile = sram.span().subspan(0, ZERO_TILE)?;
+    session.upload_range(sram, 0, &vec![0u8; ZERO_TILE as usize])?;
+    zero_from(session, zero_tile, spans)
+}
+
+/// Zero `spans` like [`zero_spans`], from the zeros `zero_tile` already holds.
+// TODO(rusty-bends-overhaul): the copies of a span cover it once, without gaps, and no other byte.
+pub(crate) fn zero_from(session: &mut DagSession, zero_tile: Span, spans: impl IntoIterator<Item = Span>) -> Result<()> {
     let mut pending: Vec<Node> = Vec::with_capacity(64);
     let flush = |session: &mut DagSession, nodes: &mut Vec<Node>| -> Result<()> {
         if nodes.is_empty() {
@@ -131,26 +136,48 @@ pub(crate) fn zero_spans(
         Ok(())
     };
     for span in spans {
-        let mut off = 0u64;
-        while off < span.bytes() {
-            let len = TILE.min(span.bytes() - off);
-            let dst = span.subspan(off, len)?;
+        for dst in pieces(span, zero_tile.bytes())? {
+            let len = dst.bytes();
             let src = zero_tile.subspan(0, len)?;
             let tx = EdmaTransfer::linear(src, dst, u32::try_from(len)?, Element::Bf16)?;
             pending.push(Node { op: Operation::Edma(tx), after: vec![] });
             if pending.len() >= 64 {
                 flush(session, &mut pending)?;
             }
-            off += len;
         }
     }
     flush(session, &mut pending)?;
     Ok(())
 }
 
+/// `span` in pieces of at most `tile` bytes, in order.
+fn pieces(span: Span, tile: u64) -> Result<Vec<Span>> {
+    if tile == 0 {
+        return Err("no zeros to copy".into());
+    }
+    (0..span.bytes().div_ceil(tile)).map(|i| Ok(span.subspan(i * tile, tile.min(span.bytes() - i * tile))?)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cleared_span_is_covered_once_and_to_its_end() {
+        let whole = g2cf_exec::arena::Arena::hbm(0x1001_6000_0000_0000, 1 << 30).unwrap().backing();
+        for bytes in [128, ZERO_TILE - 128, ZERO_TILE, ZERO_TILE + 128, 5 * ZERO_TILE + 4096] {
+            let span = whole.subspan(4096, bytes).unwrap();
+            let all = pieces(span, ZERO_TILE).unwrap();
+            let mut at = span.address();
+            for p in &all {
+                assert_eq!(p.address(), at);
+                assert!(p.bytes() > 0 && p.bytes() <= ZERO_TILE);
+                at += p.bytes();
+            }
+            assert_eq!((at, all.len() as u64), (span.address() + bytes, bytes.div_ceil(ZERO_TILE)));
+        }
+        assert!(pieces(whole, 0).is_err());
+    }
 
     #[test]
     fn results_come_in_order_and_an_error_ends_it() {

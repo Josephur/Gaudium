@@ -522,6 +522,9 @@ impl Device {
     pub(super) fn areas(&self) -> &[ResidentBuffer] {
         &self.areas
     }
+    pub(super) fn clear_rows(&self, s: &mut Session<'_, '_>) -> Result<()> {
+        self.reset.as_ref().ok_or("the lanes of a load start their own prompts")?.rows(s)
+    }
     pub(super) fn fresh(&self, s: &mut Session<'_, '_>) -> Result<Lane> {
         self.reset.as_ref().ok_or("the lanes of a load start their own prompts")?.run(s)?;
         Ok(Lane::new(s))

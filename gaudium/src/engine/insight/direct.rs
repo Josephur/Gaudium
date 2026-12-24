@@ -7,16 +7,17 @@
 //! The observer samples retained HBM asynchronously and drains at request end.
 pub(crate) mod capture;
 pub(crate) mod stock;
+pub(crate) mod lanes;
 pub(crate) mod link;
 pub(crate) mod observer;
 pub(crate) mod profile;
 pub(crate) mod source;
 pub(crate) use profile::VerifiedArcs;
-pub(crate) use source::{Step, TapSource, Taps};
+pub(crate) use source::{Blocks, Step, TapSource, Taps};
 
 use super::{
     fw, kv_cache, options, probes as probe_files, selftest, v, Cores, ProbeAsk, ProbeSet,
-    ProbeSetup, RadarGeometry, RadarPick, RadarSetup, TapModel,
+    ProbeSetup, RadarGeometry, RadarPick, RadarSetup, SteerAsk, TapModel,
 };
 use crate::nic::{
     cores::DirectLink,
@@ -28,6 +29,7 @@ use g2cf_exec::{
     runtime::dag::{DagSession, ResidentBuffer},
 };
 use std::{
+    os::raw::c_int,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -50,6 +52,17 @@ pub(crate) struct DirectStep<'a> {
     pub(crate) rows: &'a [u32],
     pub(crate) query: Option<View>,
     pub(crate) hidden: Option<View>,
+}
+
+/// The lanes of a load, and the rows of its largest step: of all of them together, or of one alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Lanes {
+    pub(crate) count: u64,
+    pub(crate) rows: u64,
+}
+
+impl Lanes {
+    pub(crate) const ONE: Self = Self { count: 1, rows: fw::MAX_STEP_ROWS };
 }
 
 #[derive(Debug)]
@@ -81,6 +94,10 @@ struct Layout {
     hidden_row: u64,
     weights: u64,
     staging: u64,
+    /// What `staging` holds with several lanes (one has a single place, free again once it is read).
+    ring: Option<lanes::Ring>,
+    /// With several lanes and the observatory: where the lines it reads of a step lie, and their bytes.
+    lines: Option<[u64; 2]>,
     bytes: u64,
 }
 
@@ -92,6 +109,8 @@ impl Layout {
         radar: Option<RadarPick>,
         // probes and the values of each: a file's, or the most a calibration may write
         probes: Option<(u64, u64)>,
+        lanes: Lanes,
+        observe: bool,
     ) -> Result<Self, String> {
         let (summary, query_row) = if let Some(pick) = radar {
             super::radar_reads(model, 0)?;
@@ -109,11 +128,22 @@ impl Layout {
         };
         let weights = summary.next_multiple_of(CACHE_LINE);
         let staging = weights + weight_bytes.next_multiple_of(CACHE_LINE);
-        let bytes = query_row
-            .max(hidden_row)
-            .checked_mul(fw::MAX_STEP_ROWS)
-            .and_then(|n| staging.checked_add(n))
-            .and_then(|n| n.checked_next_multiple_of(CACHE_LINE))
+        let several = lanes.count > 1;
+        let ring = if several && (query_row, hidden_row) != (0, 0) {
+            Some(lanes::Ring::new(lanes, query_row, hidden_row).ok_or("invalid Direct NIC workspace")?)
+        } else {
+            None
+        };
+        let copies = match ring {
+            Some(ring) => ring.bytes(),
+            None if several => Some(0),
+            None => query_row.max(hidden_row).checked_mul(lanes.rows),
+        };
+        let end = copies.and_then(|n| staging.checked_add(n)).and_then(|n| n.checked_next_multiple_of(CACHE_LINE));
+        // TODO(rusty-bends-overhaul): the observatory's lines are behind every other byte of the workspace.
+        let lines = end.filter(|_| several && observe).map(|at| [at, observer::lanes::place_bytes(lanes)]);
+        let bytes = end
+            .and_then(|n| n.checked_add(lines.map_or(0, |l| l[1])))
             .filter(|&n| n > staging && n <= fw::WIN_SPAN / 2)
             .ok_or("invalid Direct NIC workspace")?;
         Ok(Self {
@@ -121,6 +151,8 @@ impl Layout {
             hidden_row,
             weights,
             staging,
+            ring,
+            lines,
             bytes,
         })
     }
@@ -151,18 +183,30 @@ impl DirectPlan {
         lanes: u64,
         probes_file: Option<&Path>,
     ) -> Result<Option<Self>, String> {
+        let lanes = Lanes { count: lanes, ..Lanes::ONE };
+        Self::for_lanes(model, max_ctx, lanes, probes_file)
+    }
+
+    /// The same for a load whose largest step is known.
+    pub(crate) fn for_lanes(
+        model: TapModel,
+        max_ctx: u64,
+        lanes: Lanes,
+        probes_file: Option<&Path>,
+    ) -> Result<Option<Self>, String> {
         let o = options::get();
         if o.watchdog || o.recorder || o.capture_dir.is_some() {
             return Err(
                 "Direct NIC taps support only context radar, mind reader and observatory".into(),
             );
         }
+        let observe = o.observatory;
         // Manual steering runs on the TPC kernel without requiring a NIC core; only radar,
         // probes and observatory open Direct NIC taps here.
-        if !o.radar && !o.asks_probes() && !o.observatory {
+        if !o.radar && !o.asks_probes() && !observe {
             return Ok(None);
         }
-        if !(1..=fw::MAX_CHUNKS).contains(&lanes)
+        if !(1..=fw::MAX_CHUNKS).contains(&lanes.count)
             || !(1..=u32::MAX as u64).contains(&max_ctx)
             || !(1..=u32::MAX as u64).contains(&model.kv_chunk)
         {
@@ -176,9 +220,9 @@ impl DirectPlan {
         // the radar of every image this backend accepts: no long summaries, no packed keys
         let cores = Cores { radar_caps: 0, ..Cores::all() };
         let (radar, probes, unit) =
-            match super::want_for(&model, max_ctx, lanes, cores, ask, None)? {
+            match super::want_for(&model, max_ctx, lanes.count, cores, ask, SteerAsk::Kernel)? {
                 Some(w) => (w.radar, w.probes, w.calibrate),
-                None if o.observatory => (None, None, None),
+                None if observe => (None, None, None),
                 None => return Ok(None),
             };
         let calibration = unit.map(|unit| Calibration {
@@ -187,14 +231,14 @@ impl DirectPlan {
                 .filter(|p| probe_files::capture_request(p))
                 .map(Path::to_path_buf),
         });
-        Self::from_selection(model, max_ctx, lanes, radar, probes, calibration, o.observatory)
+        Self::from_selection(model, max_ctx, lanes, radar, probes, calibration, observe)
             .map(Some)
     }
 
     fn from_selection(
         model: TapModel,
         max_ctx: u64,
-        lanes: u64,
+        lanes: Lanes,
         radar: Option<RadarPick>,
         probes: Option<Arc<ProbeSet>>,
         calibration: Option<Calibration>,
@@ -218,15 +262,15 @@ impl DirectPlan {
             .as_ref()
             .map(|p| (p.probes.len() as u64, p.hidden))
             .or(calibration.as_ref().map(|_| (fw::MAX_PROBES, model.hidden)));
-        let layout = if observe && radar.is_none() && shape.is_none() {
-            Layout::default() // Observer reads retained planes in place.
+        let layout = if lanes.count == 1 && observe && radar.is_none() && shape.is_none() {
+            Layout::default() // The observer of one lane reads retained planes in place.
         } else {
-            Layout::new(&model, radar, shape)?
+            Layout::new(&model, radar, shape, lanes, observe)?
         };
         Ok(Self {
             model,
             max_ctx,
-            lanes,
+            lanes: lanes.count,
             names,
             observe,
             radar,
@@ -246,18 +290,35 @@ impl DirectPlan {
         hidden: bool,
         observe: bool,
     ) -> Result<Self, String> {
+        Self::planned_lanes(model, max_ctx, Lanes::ONE, radar, hidden, observe)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn planned_lanes(
+        model: TapModel,
+        max_ctx: u64,
+        lanes: Lanes,
+        radar: bool,
+        hidden: bool,
+        observe: bool,
+    ) -> Result<Self, String> {
         let radar = radar
-            .then(|| super::radar_shape(&model, max_ctx, 1, 0))
+            .then(|| super::radar_shape(&model, max_ctx, lanes.count, 0))
             .transpose()?;
         let calibration = hidden.then(|| Calibration {
             unit: super::calibration_unit(model.units),
             file: None,
         });
-        Self::from_selection(model, max_ctx, 1, radar, None, calibration, observe)
+        Self::from_selection(model, max_ctx, lanes, radar, None, calibration, observe)
     }
 
     pub(crate) fn observes(&self) -> bool {
         self.observe
+    }
+
+    /// Whether the observatory reads the steps of several lanes: it copies a row of every layer at once.
+    pub(crate) fn observes_lanes(&self) -> bool {
+        self.layout.lines.is_some()
     }
 
     /// The description this plan was made for.
@@ -306,11 +367,14 @@ impl DirectPlan {
         }
     }
 
+    /// `keys`: those of each lane, and behind those of several lanes the
+    /// ones their prompts are read in, if there are any.
     // TODO(rusty-bends-overhaul): Each lane owns a complete, disjoint
     // cache for this layer, including the padding of its last KV chunk.
     pub(crate) fn check_keys(&self, keys: &[Span]) -> Result<(), String> {
         let count = if self.radar.is_some() { self.lanes } else { 0 };
-        if keys.len() as u64 != count {
+        let staging = u64::from(count > 1);
+        if !(count..=count + staging).contains(&(keys.len() as u64)) {
             return Err("wrong Direct NIC key-cache count".into());
         }
         for (i, &key) in keys.iter().enumerate() {
@@ -324,10 +388,98 @@ impl DirectPlan {
                 || !key.address().is_multiple_of(4)
                 || keys[..i].iter().any(|&other| other.overlaps(key))
             {
-                return Err(format!("invalid Direct NIC key cache for lane {i}"));
+                return Err(format!("invalid Direct NIC key cache {i} of {count} lanes"));
             }
         }
         Ok(())
+    }
+
+    /// The readers of this plan are the ones discovery verified, and every
+    /// lane's keys are memory of `session`. Returns the open accelerator.
+    fn admit(
+        &self,
+        session: &DagSession,
+        verified: &VerifiedArcs,
+        keys: &[View],
+        observes: bool,
+    ) -> Result<c_int, String> {
+        verified.take(self.radar.is_some(), self.probes.is_some(), observes)?;
+        self.check_keys(&keys.iter().map(|v| v.1).collect::<Vec<_>>())?;
+        let segments = session.hbm_segments();
+        for &(allocation, span) in keys {
+            if !allocation.span().contains(span) || !segments.iter().any(|s| s.contains(span)) {
+                return Err("Direct NIC key cache is outside the owner".into());
+            }
+        }
+        crate::synapse::flight_recorder::find_device_fd()
+            .ok_or_else(|| "Direct NIC taps require exactly one open accelerator".into())
+    }
+
+    /// Allocates the workspace and uploads the probes' weights.
+    fn place(&self, session: &mut DagSession, keys: &[View]) -> Result<Placed, String> {
+        let buffer = session
+            .alloc_hbm(self.hbm_bytes())
+            .map_err(|e| e.to_string())?;
+        let window = self.layout.window(buffer.span())?;
+        if keys.iter().any(|k| k.1.overlaps(buffer.span())) {
+            return Err("Direct NIC key cache aliases workspace".into());
+        }
+        let offset = window.address() - buffer.address();
+        let mut caches = keys.iter().map(|(_, s)| (s.address(), s.bytes()).into());
+        let kcaches = caches.by_ref().take(self.lanes as usize).collect();
+        let radar = self.radar.map(|pick| RadarGeometry {
+            layer: pick.unit,
+            setup: RadarSetup {
+                shape: super::core_shape(&self.model, pick.chunk_tokens),
+                cap: pick.cap(),
+                sum_addr: window.address(),
+            },
+            chunk_tokens: pick.chunk_tokens,
+            kv_chunk: self.model.kv_chunk,
+            kcaches,
+            staging: caches.next(),
+        });
+        let probes = if let Some(set) = &self.probes {
+            let setup = ProbeSetup {
+                probes: set.probes.len() as u64,
+                hidden: set.hidden,
+                x_base: set.x_base,
+                w_addr: window.address() + self.layout.weights,
+            };
+            let weights = set.weight_bytes();
+            if weights.len() as u64 != setup.w_bytes()
+                || setup.w_bytes() > self.layout.staging - self.layout.weights
+            {
+                return Err("Direct NIC probe weights do not fit".into());
+            }
+            session
+                .upload_range(buffer, offset + self.layout.weights, &weights)
+                .map_err(|e| e.to_string())?;
+            Some((setup, Arc::clone(set)))
+        } else {
+            None
+        };
+        let lines = self.layout.lines.map(|[at, bytes]| window.subspan(at, bytes)).transpose();
+        Ok(Placed {
+            radar,
+            probes,
+            lines: lines.map_err(|e| e.to_string())?.map(|span| (buffer, span)),
+            workspace: Workspace {
+                buffer,
+                offset: offset + self.layout.staging,
+                bytes: self.layout.lines.map_or(self.layout.bytes, |l| l[0]) - self.layout.staging,
+            },
+        })
+    }
+
+    fn report(&self, workspace: &Workspace) {
+        eprintln!(
+            "[gaudium] Direct-SCAL NIC configured for radar={:?} probes={:?}, {} lanes, {} bytes",
+            self.names.query,
+            self.names.hidden,
+            self.lanes,
+            workspace.buffer.bytes()
+        );
     }
 
     /// After authenticated discovery, on the owning thread. One cache
@@ -342,20 +494,10 @@ impl DirectPlan {
         if source.is_some() != self.observe {
             return Err("missing or unexpected Direct observer binding".into());
         }
-        verified.take(
-            self.radar.is_some(),
-            self.probes.is_some(),
-            source.is_some(),
-        )?;
-        self.check_keys(&keys.iter().map(|v| v.1).collect::<Vec<_>>())?;
-        let segments = session.hbm_segments();
-        for &(allocation, span) in keys {
-            if !allocation.span().contains(span) || !segments.iter().any(|s| s.contains(span)) {
-                return Err("Direct NIC key cache is outside the owner".into());
-            }
+        if self.lanes != 1 {
+            return Err("the readers of one lane were given several".into());
         }
-        let fd = crate::synapse::flight_recorder::find_device_fd()
-            .ok_or("Direct NIC taps require exactly one open accelerator")?;
+        let fd = self.admit(session, verified, keys, source.is_some())?;
         let observer = source.map(|src| src.open(session, fd)).transpose()?;
         let capture = match &self.calibration {
             Some(Calibration { unit, file: Some(file) }) => {
@@ -380,70 +522,31 @@ impl DirectPlan {
         if self.layout.bytes == 0 {
             return Ok(active);
         }
-        let buffer = session
-            .alloc_hbm(self.hbm_bytes())
-            .map_err(|e| e.to_string())?;
-        let window = self.layout.window(buffer.span())?;
-        if keys.iter().any(|k| k.1.overlaps(buffer.span())) {
-            return Err("Direct NIC key cache aliases workspace".into());
-        }
-        let offset = window.address() - buffer.address();
-        let radar = if let Some(pick) = self.radar {
-            let geo = RadarGeometry {
-                layer: pick.unit,
-                setup: RadarSetup {
-                    shape: super::core_shape(&self.model, pick.chunk_tokens),
-                    cap: pick.cap(),
-                    sum_addr: window.address(),
-                },
-                chunk_tokens: pick.chunk_tokens,
-                kv_chunk: self.model.kv_chunk,
-                kcaches: keys.iter().map(|(_, s)| (s.address(), s.bytes()).into()).collect(),
-            };
+        let placed = self.place(session, keys)?;
+        if let Some(geo) = placed.radar {
             let mut link = DirectLink::open(fd, fw::ARC_RADAR, fw::ROLE_RADAR)?;
             geo.setup.configure(&mut link.0)?;
-            Some((link, geo))
-        } else {
-            None
-        };
-        let probes = if let Some(set) = self.probes {
-            let setup = ProbeSetup {
-                probes: set.probes.len() as u64,
-                hidden: set.hidden,
-                x_base: set.x_base,
-                w_addr: window.address() + self.layout.weights,
-            };
-            let weights = set.weight_bytes();
-            if weights.len() as u64 != setup.w_bytes()
-                || setup.w_bytes() > self.layout.staging - self.layout.weights
-            {
-                return Err("Direct NIC probe weights do not fit".into());
-            }
-            session
-                .upload_range(buffer, offset + self.layout.weights, &weights)
-                .map_err(|e| e.to_string())?;
+            active.radar = Some((link, geo));
+        }
+        if let Some((setup, set)) = placed.probes {
             let mut link = DirectLink::open(fd, fw::ARC_PROBES, fw::ROLE_PROBES)?;
             setup.configure(&mut link.0)?;
-            Some((link, setup, set))
-        } else {
-            None
-        };
-        eprintln!(
-            "[gaudium] Direct-SCAL NIC configured for radar={:?} probes={:?}, {} lanes, {} bytes",
-            self.names.query,
-            self.names.hidden,
-            self.lanes,
-            buffer.bytes()
-        );
-        active.radar = radar;
-        active.probes = probes;
-        active.workspace = Some(Workspace {
-            buffer,
-            offset: offset + self.layout.staging,
-            bytes: self.layout.bytes - self.layout.staging,
-        });
+            active.probes = Some((link, setup, set));
+        }
+        self.report(&placed.workspace);
+        active.workspace = Some(placed.workspace);
         Ok(active)
     }
+}
+
+/// What the readers of a load work with, in place.
+struct Placed {
+    radar: Option<RadarGeometry>,
+    probes: Option<(ProbeSetup, Arc<ProbeSet>)>,
+    /// With several lanes: the place of the lines the observatory reads.
+    lines: Option<View>,
+    /// Where the copies of step rows go.
+    workspace: Workspace,
 }
 
 #[derive(Default)]
@@ -479,10 +582,6 @@ impl Workspace {
         {
             return Err("unowned Direct NIC activation".into());
         }
-        let offset = self
-            .offset
-            .checked_add(at)
-            .ok_or("NIC stage offset overflow")?;
         let data = session
             .download_range(
                 allocation,
@@ -490,8 +589,22 @@ impl Workspace {
                 span.bytes(),
             )
             .map_err(|e| e.to_string())?;
+        self.put(session, at, &data, span.bytes())
+    }
+
+    /// Writes `data` to the `room` bytes from `at` on. Returns its address.
+    // TODO(rusty-bends-overhaul): what is written stays inside the place it
+    // was given and inside the workspace.
+    fn put(&self, session: &mut DagSession, at: u64, data: &[u8], room: u64) -> Result<u64, String> {
+        let offset = self
+            .offset
+            .checked_add(at)
+            .ok_or("NIC stage offset overflow")?;
+        if data.len() as u64 > room || at.checked_add(room).is_none_or(|end| end > self.bytes) {
+            return Err("a Direct NIC copy larger than its place".into());
+        }
         session
-            .upload_range(self.buffer, offset, &data)
+            .upload_range(self.buffer, offset, data)
             .map_err(|e| e.to_string())?;
         Ok(self.buffer.address() + offset)
     }

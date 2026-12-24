@@ -115,14 +115,6 @@ fn layout_report(
             layout.draft_bytes,
         );
     }
-    if layout.kept_bytes > 0 {
-        mem_report.add(
-            crate::verified::HbmCat::CatScratch,
-            "tap-planes",
-            "layer outputs and one query block kept for the taps",
-            layout.kept_bytes,
-        );
-    }
     if layout.steer_weight_bytes > 0 {
         mem_report.add(
             crate::verified::HbmCat::CatWeights,
@@ -139,14 +131,7 @@ fn layout_report(
             layout.steer_scratch_bytes,
         );
     }
-    if tap_bytes > 0 {
-        mem_report.add(
-            crate::verified::HbmCat::CatOther,
-            "nic-taps",
-            "reader workspace",
-            tap_bytes,
-        );
-    }
+    add_taps(&mut mem_report, layout.kept_bytes, tap_bytes);
     let accounted = mem_report.total_bytes() - tap_bytes;
     if prefix_slots > 0 {
         mem_report.add(
@@ -183,6 +168,19 @@ fn layout_report(
         SESSION_BYTES + padding,
     );
     mem_report
+}
+
+/// Adds what reads the steps to a plan: the planes the layout keeps for it, and its own workspace.
+pub(super) fn add_taps(report: &mut crate::engine::mem_report::MemReport, planes: u64, workspace: u64) {
+    let (kept, own) = ("layer outputs and one query block kept for the taps", "reader workspace");
+    for (cat, name, what, bytes) in [
+        (crate::verified::HbmCat::CatScratch, "tap-planes", kept, planes),
+        (crate::verified::HbmCat::CatOther, "nic-taps", own, workspace),
+    ] {
+        if bytes > 0 {
+            report.add(cat, name, what, bytes);
+        }
+    }
 }
 
 /// Adds the encoder on the card to a plan: its weights and its scratch.
@@ -263,7 +261,7 @@ fn kept_beside(cfg: &EngineConfig, profile: bool, usable: impl FnOnce() -> Optio
         return Ok(cfg.clone());
     }
     if cfg.lanes > 1 {
-        return lanes_beside(cfg, usable().unwrap_or(u64::MAX));
+        return lanes_beside(cfg, profile, usable().unwrap_or(u64::MAX));
     }
     // a prompt on disk is a kept position, so the load keeps one where it has room for it
     let cfg = &EngineConfig { prefix_slots: cfg.prefix_slots.max(cfg.prompt_store.is_some().into()), ..cfg.clone() };
@@ -284,14 +282,14 @@ fn kept_beside(cfg: &EngineConfig, profile: bool, usable: impl FnOnce() -> Optio
 
 /// `cfg` for several lanes ([`crate::engine::direct_lanes::lanes_config`]), whose prompt tiles have
 /// one width. `card`: the HBM a load may plan.
-fn lanes_beside(cfg: &EngineConfig, card: u64) -> Reply<EngineConfig> {
+fn lanes_beside(cfg: &EngineConfig, profile: bool, card: u64) -> Reply<EngineConfig> {
     use super::batch::{LaneAttn, LaneLoad};
     // (lanes without tiles read a prompt row by row: they keep nothing to go on from)
-    let tiles = matches!(LaneLoad::of(cfg)?.attn()?, LaneAttn::Paged { .. });
+    let tiles = matches!(LaneLoad::of(cfg, profile)?.attn()?, LaneAttn::Paged { .. });
     // (a prompt on disk is a kept position)
     let cfg = &EngineConfig { prefix_slots: cfg.prefix_slots.max(cfg.prompt_store.is_some().into()), ..cfg.clone() };
     let asked = if tiles { prompt::slots(cfg) } else { 0 };
-    crate::engine::direct_lanes::lanes_config(cfg, card, asked, false, |c| LaneLoad::of(c)?.bytes())
+    crate::engine::direct_lanes::lanes_config(cfg, card, asked, false, |c| LaneLoad::of(c, profile)?.bytes())
 }
 
 /// Prefix parking of a one-lane load of `cfg` (`--prefix-park-gb`, `engine/park_tier.rs`). A
@@ -618,15 +616,6 @@ pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
     model.fp8_weights = fp8;
     if let Some(dir) = &draft_dir {
         super::spec::check_draft_checkpoint(dir)?;
-    }
-    // One lane describes its steps to the shared taps (`taps.rs`). The
-    // batched lanes share one activation scratch between lanes and keep no
-    // layer's rows, so they refuse the taps instead of serving without them.
-    if cfg.lanes > 1 {
-        crate::nic::options::untapped_reason_allowing_steer(
-            "Muse Glimmer Direct batch",
-            "its lanes keep no rows for the step taps",
-        )?;
     }
     Ok(model)
 }
@@ -1383,7 +1372,7 @@ pub fn serving_bytes_for(cfg: &EngineConfig, profile: bool) -> Reply<u64> {
     let (mode, _) = mode_of(cfg)?;
     let fp8 = matches!(cfg.precision, WeightPrecision::Fp8);
     if cfg.lanes > 1 {
-        return super::batch::LaneLoad::of(cfg)?.bytes();
+        return super::batch::LaneLoad::of(cfg, profile)?.bytes();
     }
     let taps = tap_plan(cfg, profile)?;
     let steer_layer = steer_plan_of(cfg)?.map(|s| s.layer);

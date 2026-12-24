@@ -2816,7 +2816,7 @@ pub(super) fn run_prefill_tile(
         .map(|(_, dag)| dag)
         .collect();
     if !programs.is_empty() {
-        session.run_sequence_streamed(&programs)?;
+        direct_trace::run_tile(session, &programs)?;
     }
     Ok(())
 }
@@ -3505,7 +3505,7 @@ impl ResidentModel {
             .into_iter()
             .map(|(_, dag)| dag)
             .collect();
-        self.session.run_sequence_streamed(&dags)?;
+        direct_trace::run_tile(&mut self.session, &dags)?;
         Ok(())
     }
 

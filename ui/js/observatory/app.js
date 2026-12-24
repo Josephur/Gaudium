@@ -1,4 +1,4 @@
-import { windowFor, livePlayback, ms, clamp } from './trace.js';
+import { followed, windowFor, livePlayback, ms, clamp } from './trace.js';
 import { icon } from './icons.js';
 import { stage } from './scene.js';
 import { banks } from './geometry.js';
@@ -74,7 +74,8 @@ function display(now) {
 function updateOptions(selected) {
   const runs = new Map(records.map(f=>[f.run,f]));
   const menu = $('run');
-  const label = (id,f) => f.model+' · '+f.precision+' · '+(id.length > 24 ? id.slice(-16) : id);
+  const label = (id,f) => f.model+' · '+f.precision+(f.lanes ? ' · lane '+(f.lane+1)+' of '+f.lanes : '')+
+    ' · '+(id.length > 24 ? id.slice(-16) : id);
   if (menu.length !== runs.size || Array.from(runs).some(([id,f],i) =>
     menu.options[i].value !== id || menu.options[i].text !== label(id,f))) {
     menu.replaceChildren();
@@ -116,13 +117,14 @@ function show(batch, mode, newPage = false) {
   const wasLive = live;
   if (dialog.open && $('outliers')) dialog.close();
   const pace = wasLive && newPage && !paused && !motion.matches;
+  const shown = wasLive ? current()?.run : undefined;
   cancelAnimationFrame(scheduled);
   records = batch;
   live = mode === 'live';
   canvas.waiting(false);
   clearTimeout(waitingTimer);
   if (live) waitingTimer = setTimeout(() => canvas.waiting(true),1200);
-  select((live ? records.at(-1) : records[0]).run,live ? Infinity : undefined,live && pace);
+  select(live ? followed(records,shown) : records[0].run,live ? Infinity : undefined,live && pace);
   if (!live || !wasLive) pause(!live && motion.matches);
 }
 

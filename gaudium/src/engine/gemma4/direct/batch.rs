@@ -35,6 +35,7 @@ use crate::engine::direct_lanes::{Ask, LaneEngine, LaneLoop, LanePace, LaneStage
 use crate::engine::direct_owner::{self, Owner};
 use crate::engine::direct_spare::{ByWidth, LeftOut};
 use crate::engine::gemma4::spec::G4Widths;
+use crate::engine::insight::direct::lanes::{LaneEvent, StepPlanes};
 use crate::engine::lane_reuse::{Kept, Shelves};
 use crate::engine::lane_media::Fault;
 use crate::engine::qwen3::prefix_cache::{ImageId, PrefixStats};
@@ -354,6 +355,8 @@ struct Engine {
     /// How the lanes take their next steps, and whether the last one verified the drafts of all.
     way: Way,
     round: bool,
+    /// Where the last step left the rows the step taps read.
+    planes: StepPlanes,
     /// Per-lane steering host state (`None` when `--steer` is not configured: zero allocations,
     /// zero per-admission writes, and zero per-round diagnostic checks on the off path).
     steer: Option<crate::engine::direct_steer::LaneSteerState>,
@@ -440,7 +443,7 @@ impl Engine {
         let raw = r.read(back, back.bytes())?;
         let ms = from.elapsed().as_secs_f64() * 1e3;
         self.pace.round(ms);
-        (self.round, self.alone) = (true, None);
+        (self.round, self.alone, self.planes) = (true, None, StepPlanes::Shared(rows as u32));
         asks.iter().map(|ask| {
             let k = ks[ask.lane];
             self.drafting[ask.lane].last = (k, ms);
@@ -474,6 +477,7 @@ impl Engine {
         }
         self.drafting[lane].state = self.state(lane)?;
         self.drafting[lane].last = (0, from.elapsed().as_secs_f64() * 1e3);
+        self.planes = StepPlanes::Own { width: STEP_ROWS, odd: false };
         Ok(Some(lane))
     }
 
@@ -667,6 +671,7 @@ impl LaneEngine for Engine {
             st.bump_verified();
         }
         self.drafting[lane].last = (k, from.elapsed().as_secs_f64() * 1e3);
+        self.planes = StepPlanes::Own { width: k + STEP_ROWS, odd: false };
         let words = |v: Vec<u32>| v.into_iter().map(|x| x as i32);
         Ok(vec![Verified { input: std::iter::once(last).chain(words(out.drafts)).collect(), greedy: words(out.picks).collect() }])
     }
@@ -771,6 +776,7 @@ impl LaneEngine for Engine {
             st.bump_verified();
         }
         self.pace.shared(from.elapsed().as_secs_f64() * 1e3);
+        self.planes = StepPlanes::Shared(STEP_ROWS);
         // (their states lie behind those of the lanes' own steps)
         let first = self.state(n)?;
         for (lane, own) in self.drafting.iter_mut().enumerate().filter(|x| writes[x.0].is_some()) {
@@ -799,6 +805,13 @@ impl LaneEngine for Engine {
         }
         let (capped, bytes) = (self.own()?.plain.step.capped, self.lanes() as u64 * self.resident.layout.d.vocab * 2);
         self.resident.read(capped, bytes)
+    }
+
+    fn tell(&mut self, event: LaneEvent<'_>) {
+        let Resident { session, lane_taps, .. } = &mut self.resident;
+        if let Some(taps) = lane_taps {
+            taps.told(session, event, self.planes);
+        }
     }
 
     fn lane_admitted(&mut self, lane: usize, prompt_len: usize) {
@@ -996,6 +1009,7 @@ impl BatchLaneServer for Server {
             pace: LanePace::new(lanes),
             way: Way::Step,
             round: false,
+            planes: StepPlanes::Shared(STEP_ROWS),
             steer,
         };
         let (hosts, files) = match engine.saved(cfg, spec.fp8_weights) {

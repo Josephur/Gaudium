@@ -1676,7 +1676,7 @@ impl AppState {
             think_close: &m.format.think_close,
             eos: &m.extra_eos_ids,
         };
-        let chat = if self.is_direct(target_idx) { Ok(&chat) } else { Err("probes are calibrated on the Direct engines") };
+        let chat = direct::makes_probes(&self.cfg, &m.id, self.is_direct(target_idx)).map(|()| &chat);
         self.ensure_loaded_using(target_idx, force_unpark, wait_cancelled, prepare_cancelled, |cfg| {
             crate::engine::insight::calibrate::load(Some(&m.id), cfg, chat, &open)
         })

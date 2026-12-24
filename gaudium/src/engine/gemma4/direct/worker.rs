@@ -66,7 +66,7 @@ pub(crate) fn start_with_grant(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>
         cfg.vision_max_tokens = geo.max_tokens;
         geo.spec
     });
-    let features = Features { staged: nic, taps: ask, vision, audio, drafter: draft.map(|(own, _)| own.info()), lanes_draft: true, lanes_media: true };
+    let features = Features { staged: nic, taps: ask, vision, audio, drafter: draft.map(|(own, _)| own.info()), lanes_taps: true, lanes_draft: true, lanes_media: true };
     direct_batch_worker::start_featured(PROFILE, &cfg, h6, features, grant, |_, _| Ok((spec, report, total)))
 }
 

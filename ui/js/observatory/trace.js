@@ -2,9 +2,11 @@
 // An incomplete sample is a gap. No expert IDs or firing times are inferred.
 export const SCHEMA = 'gaudium.observatory.v1';
 export const MAX_FRAMES = 4096;
-// The depth the reader keeps, and the widest step of any engine with room.
-const MAX_LAYERS = 64, MAX_ROWS = 64;
+// The depth the reader keeps, the widest step of any engine and the most lanes of a load, with room.
+const MAX_LAYERS = 64, MAX_ROWS = 64, MAX_LANES = 64;
 export const LIVE_PAGE_MS = 350;
+// The steps of another lane a run is waited for before it counts as over.
+const WAITS = 8;
 
 // Pace a received page at the recorded readout times. Limit the delay
 // after a slow poll to one interval. Advancing by timestamps coalesces
@@ -55,6 +57,10 @@ export function frame(input) {
   const f = { schema, run, phase, backend, model, precision, sample,
     ...numbers(input, 'step layers position rows committed prompt reused wall_us elapsed_us ttft_us arc sample_us arc_ticks dropped') };
   if ('kind' in input) f.kind = input.kind;
+  if ('lane' in input || 'lanes' in input) {
+    Object.assign(f, numbers(input, 'lane lanes'));
+    if (f.lane >= f.lanes || f.lanes > MAX_LANES) throw new Error('Invalid lane');
+  }
   const prefill = f.step === 0;
   if (f.arc !== 49 || f.layers < 1 || f.layers > MAX_LAYERS || f.reused > f.prompt || !f.prompt ||
       f.committed < 1 || (prefill && f.committed !== 1) || f.ttft_us > f.elapsed_us || f.wall_us > f.elapsed_us ||
@@ -116,13 +122,30 @@ export function ordered(records) {
     const prev = last.get(f.run);
     if (prev && (f.step <= prev.step || f.elapsed_us < prev.elapsed_us || f.dropped < prev.dropped || prev.model !== f.model ||
         prev.layers !== f.layers || routed(prev) !== routed(f) ||
-        prev.precision !== f.precision || f.prompt !== prev.prompt || f.ttft_us !== prev.ttft_us)) {
+        prev.precision !== f.precision || prev.lane !== f.lane || f.prompt !== prev.prompt || f.ttft_us !== prev.ttft_us)) {
       throw new Error('Trace steps are out of order or mixed');
     }
     last.set(f.run, f);
   }
   return records;
 }
+
+// The run a live view follows. Several lanes write their steps in turn, so the shown run stays until
+// its lane takes another request, or the other lanes went on for some steps without it.
+export function followed(records, shown) {
+  const latest = records.at(-1).run;
+  const at = records.findLastIndex(f => f.run === shown);
+  if (at < 0) return latest;
+  const since = new Map();
+  for (const f of records.slice(at+1)) {
+    if (f.lane === records[at].lane) return latest;
+    since.set(f.run, (since.get(f.run) ?? 0) + 1);
+  }
+  return Math.max(0, ...since.values()) > WAITS ? latest : shown;
+}
+
+// The newest records a live view keeps: as many steps of every lane as of one.
+export const kept = records => records.slice(-Math.min(MAX_FRAMES, 512*(records.at(-1)?.lanes ?? 1)));
 
 // A prefill result predicts the first token. Only decode steps belong on
 // the same millisecond axis. Retain TTFT separately, including cropped runs.

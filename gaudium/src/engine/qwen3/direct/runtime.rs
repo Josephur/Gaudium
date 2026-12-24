@@ -16,9 +16,10 @@ use crate::engine::direct_load::check_stop;
 use crate::engine::direct_host;
 use crate::engine::direct_lanes::Stride;
 use crate::engine::direct_spare::{fill, ByWidth};
+use crate::engine::direct_trace::tally;
 use crate::engine::insight::direct::{
     observer::{Observer, Reports},
-    Step, Taps, VerifiedArcs,
+    DirectPlan, Step, Taps, VerifiedArcs,
 };
 use crate::engine::direct_calibrate::{Calibration, Site};
 use crate::engine::direct_vit::{
@@ -34,7 +35,7 @@ use crate::{
     vision::{host_vit::HostVision, kept::KeptImages, VisionReport},
 };
 use g2cf_exec::{
-    runtime::dag::{DagConfig, DagSession, ResidentBuffer, StockCommandPlan},
+    runtime::dag::{DagConfig, DagSession, ResidentBuffer, RunReport, StockCommandPlan},
     tpc::{Coefficients, H6_BYTES, H6_VERSION},
 };
 use std::sync::mpsc::{Receiver, SyncSender};
@@ -767,9 +768,7 @@ impl Runner<'_> {
                 .unwrap_or(full);
             self.lease.before_program()?;
             let r = self.s.run(&p.program)?;
-            if let Some(stats) = &mut self.reports {
-                stats[usize::from(index >= target)].add(&r);
-            }
+            tally(&mut self.reports, &r, index >= target);
             p.check(&r)?;
         }
         Ok(())
@@ -872,9 +871,7 @@ impl Runner<'_> {
             let mut submit = |cmd: &Compiled| -> Result<()> {
                 lease.before_program()?;
                 let r = s.run(&cmd.program)?;
-                if let Some(stats) = reports.as_mut() {
-                    stats[usize::from(draft)].add(&r);
-                }
+                tally(reports, &r, draft);
                 cmd.check(&r)
             };
             match step {
@@ -1028,9 +1025,7 @@ impl Runner<'_> {
                     return m.run(self.s, &cmd.name, &cmd.program);
                 }
                 let r = self.s.run(&cmd.program)?;
-                if let Some(stats) = &mut self.reports {
-                    stats[usize::from(draft)].add(&r);
-                }
+                tally(&mut self.reports, &r, draft);
                 cmd.check(&r)
             };
             // TODO(rusty-bends-overhaul): an attention section without a one-page program only
@@ -1219,9 +1214,7 @@ impl Runner<'_> {
         };
         self.lease.before_program()?;
         let totals = self.s.run(&head.program)?;
-        if let Some(stats) = &mut self.reports {
-            stats[1].add(&totals);
-        }
+        tally(&mut self.reports, &totals, true);
         head.check(&totals)?;
         let reading = self.measure();
         let next = self.get("next_ids", rows)?;
@@ -1492,7 +1485,7 @@ pub(super) enum Work<'a> {
 }
 
 pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
-    use crate::engine::{fp8_pack, insight::direct::DirectPlan};
+    use crate::engine::fp8_pack;
     let cfg = &load.cfg;
     let mut h = vec![];
     fs::File::open(&load.h6)?
@@ -1506,7 +1499,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     let steer_layer = load.steer.as_ref().map(|p| p.layer);
     let (gs, layout) =
         load.proposals
-            .layout_steered(&load.model, cfg.max_ctx, keeps(cfg), tall(cfg), steer_layer)?;
+            .layout_observed_steered(&load.model, cfg.max_ctx, keeps(cfg), tall(cfg), observed(cfg), steer_layer)?;
     let steer_plan = crate::engine::direct_steer::SteerPlan::validate(
         cfg.steer_file.as_ref(),
         load.model.hidden,
@@ -1550,7 +1543,8 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
         return Err("a load of several lanes needs a server of them".into());
     }
     let (choices, lanes) = if cfg.lanes > 1 {
-        let (choice, lanes) = lane_choice(profile, layout.paged_groups(), batch::Plan::of(cfg, &load.model, &layout)?)?;
+        let tapped = batch::Tapped::of(taps.as_ref());
+        let (choice, lanes) = lane_choice(profile, layout.paged_groups(), batch::Plan::of(cfg, &load.model, &layout, tapped)?)?;
         let alone = profile.for_context(layout.paged_groups())?;
         let gone = alone.last().map_or(vec![], |full| choice.left_out(*full));
         if !gone.is_empty() {
@@ -1616,6 +1610,8 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     };
     live.set_phase("loading", format!("preparing Direct {source} programs"));
     let mut hooks = None;
+    // (what reads the steps of several lanes)
+    let mut readers = None;
     let work = (|| -> Result<()> {
         lease.verify()?;
         if s.has_compact_mme() != routed || fs::read_to_string("/proc/self/maps")?.contains("libSynapse.so") {
@@ -2047,7 +2043,8 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             }
             None => None,
         };
-        if let Some(plan) = taps {
+        let (of_one, of_lanes) = if cfg.lanes > 1 { (None, taps) } else { (taps, None) };
+        if let Some(plan) = of_one {
             lease.before_program()?;
             hooks = Some(nic::Hooks::bind(
                 &layout,
@@ -2083,7 +2080,11 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
         let lanes = match &lanes {
             Some(p) => {
                 lease.before_program()?;
-                Some(batch::Lanes::prepare(p, &mut s, &kernels, &lane_slots, &layout, slab.span())?)
+                let lanes = batch::Lanes::prepare(p, &mut s, &kernels, &lane_slots, &layout, slab.span(), &clear)?;
+                if let Some(plan) = of_lanes {
+                    readers = Some(lanes.readers(plan, (slab, &layout), &cfg.model_dir, &mut s, &arcs)?);
+                }
+                Some(lanes)
             }
             None => None,
         };
@@ -2228,7 +2229,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
                 let inputs = qwen_vl::lane_inputs(&mut encoder, cfg.lanes as usize)?;
                 let card = if let Some(Encoder::Card(card)) = &encoder { Some(card) } else { None };
                 let pictures = load.vision.as_ref().zip(inputs).map(|(spec, inputs)| batch::Pictures::new(cfg, spec, inputs, card));
-                let mut server = batch::Server::new(&mut runner, lanes, &load, pictures, ledger)?;
+                let mut server = batch::Server::new(&mut runner, lanes, &load, pictures, readers.as_mut(), ledger)?;
                 live.set_phase("idle", "ready");
                 serve(&mut server)?;
                 drop(server);
@@ -2304,7 +2305,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     })();
     // No command or readout may outlive any of its tensor bindings.
     live.set_phase("closing", format!("retiring Direct {source} hooks"));
-    let retired = hooks.map(nic::Hooks::close).transpose();
+    let retired = hooks.map(nic::Hooks::close).transpose().and(readers.map(|r| Ok(r.close()?)).transpose());
     live.set_phase("closing", format!("releasing Direct {source}"));
     if let Some(encoder) = encoder {
         encoder.release(&mut s);
@@ -2822,9 +2823,7 @@ impl Runner<'_> {
                         stats[0].prepare += begin.elapsed();
                     }
                     let rr = self.s.run(&program.program)?;
-                    if let Some(stats) = &mut self.reports {
-                        stats[0].add(&rr);
-                    }
+                    tally(&mut self.reports, &rr, false);
                     reading = self.measure();
                     if (rr.mme_patched, rr.mme_skipped, rr.mme_passthrough) != (0, 0, 0) {
                         return Err("sampler counts".into());
@@ -3182,12 +3181,15 @@ impl Runner<'_> {
     }
 }
 
-/// The step taps of a load: of one lane, whatever the server's other models are asked for.
-fn taps_of(cfg: &crate::engine::EngineConfig, model: &super::ModelSpec) -> Result<Option<crate::engine::insight::direct::DirectPlan>> {
-    if cfg.lanes > 1 {
-        return Ok(None);
-    }
-    Ok(nic::plan(model, cfg.max_ctx, cfg.probes_file.as_deref())?)
+/// The step taps of a load.
+pub(super) fn taps_of(cfg: &crate::engine::EngineConfig, model: &super::ModelSpec) -> Result<Option<DirectPlan>> {
+    Ok(nic::plan(model, cfg.max_ctx, cfg.lanes, cfg.probes_file.as_deref())?)
+}
+
+/// Whether the steps of a load's one lane keep rows for the observatory. (Several lanes keep them in
+/// buffers of their own.)
+fn observed(cfg: &crate::engine::EngineConfig) -> bool {
+    cfg.lanes <= 1 && crate::nic::options::get().observatory
 }
 
 fn require_profile(planned: bool, profile: bool) -> Result<()> {
@@ -3195,18 +3197,19 @@ fn require_profile(planned: bool, profile: bool) -> Result<()> {
 }
 
 /// The memory of the lanes `cfg` asks for beside the load `one`, which read images with `vs` or text
-/// alone.
+/// alone, with the readers of `taps`.
 pub(super) fn lanes_plan(
     cfg: &crate::engine::EngineConfig,
     model: &super::ModelSpec,
     one: &Layout,
     vs: Option<&crate::vision::VisionSpec>,
+    taps: Option<&DirectPlan>,
 ) -> Result<crate::engine::mem_report::MemReport> {
     let cfg = &crate::engine::EngineConfig { vision_max_patches: if vs.is_some() { cfg.vision_max_patches } else { 0 }, ..cfg.clone() };
     let tower = vision_tower(cfg, vs)?;
     let profile = command_profile(model, one, false, vs.is_some(), tower.as_ref(), None)?;
-    let (choice, lanes) = lane_choice(profile, one.paged_groups(), batch::Plan::of(cfg, model, one)?)?;
-    plan(one, 0, tower.as_ref(), None, Some(&lanes), choice.plan)
+    let (choice, lanes) = lane_choice(profile, one.paged_groups(), batch::Plan::of(cfg, model, one, batch::Tapped::of(taps))?)?;
+    plan(one, taps.map_or(0, DirectPlan::hbm_bytes), tower.as_ref(), None, Some(&lanes), choice.plan)
 }
 
 pub(super) fn plans(
@@ -3220,7 +3223,7 @@ pub(super) fn plans(
     // its smaller program set, allocated and reported in full.
     let steer_layer = crate::engine::direct_steer::resolve_patch(cfg.steer_file.as_ref(), model)?
         .map(|p| p.layer);
-    let (_, layout) = source.layout_steered(model, cfg.max_ctx, keeps(cfg), tall(cfg), steer_layer)?;
+    let (_, layout) = source.layout_observed_steered(model, cfg.max_ctx, keeps(cfg), tall(cfg), observed(cfg), steer_layer)?;
     let taps = taps_of(cfg, model)?;
     require_profile(taps.is_some(), profile)?;
     let extra = taps.as_ref().map_or(0, |p| p.hbm_bytes());
@@ -3230,7 +3233,7 @@ pub(super) fn plans(
         .then(|| crate::vision::VisionSpec::from_model_dir(&cfg.model_dir))
         .transpose()?;
     if cfg.lanes > 1 {
-        return Ok(vec![lanes_plan(cfg, model, &layout, vs.as_ref())?]);
+        return Ok(vec![lanes_plan(cfg, model, &layout, vs.as_ref(), taps.as_ref())?]);
     }
     let tower = vision_tower(cfg, vs.as_ref())?;
     let base = |park: Option<&ParkPlan>| -> Result<Vec<crate::engine::mem_report::MemReport>> {
@@ -3280,7 +3283,7 @@ pub(super) fn park_plan(
     }
     let steer_layer = crate::engine::direct_steer::resolve_patch(cfg.steer_file.as_ref(), model)?
         .map(|p| p.layer);
-    let (_, layout) = source.layout_steered(model, cfg.max_ctx, keeps(cfg), tall(cfg), steer_layer)?;
+    let (_, layout) = source.layout_observed_steered(model, cfg.max_ctx, keeps(cfg), tall(cfg), observed(cfg), steer_layer)?;
     if cfg.park_told.is_some() {
         return super::reuse::park_for(cfg, &layout, 0);
     }

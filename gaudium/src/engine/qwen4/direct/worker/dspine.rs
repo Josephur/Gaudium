@@ -154,7 +154,7 @@ pub(crate) fn start_dspine(
     let vision = images
         .then(|| VisionSpec::from_model_dir(&cfg.model_dir))
         .transpose()?;
-    let plan = ds::plan_taps(&model, cfg.max_ctx, cfg.probes_file.as_deref())?;
+    let plan = ds::plan_taps(&model, cfg.max_ctx, 1, cfg.probes_file.as_deref())?;
     // The plans below refuse taps without a profile, and an idle profile
     // while a tap option is set.
     let taps = super::Ask::selected(plan.as_ref(), cfg.probes_file.as_deref())

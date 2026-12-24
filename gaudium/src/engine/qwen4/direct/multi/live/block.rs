@@ -244,6 +244,7 @@ impl Session<'_, '_> {
         let uploaded = prepared.map(|_| Instant::now());
         // (one expert pass over the rows of all parts)
         let whole = |r: &Ran, part: &Part| experts_ran(block.rows as u64, part.batches, (part.trimmed, block.rows), r);
+        self.old_rows.step();
         let (done, ahead) = std::thread::scope(|scope| {
             let reader = next.map(|tokens| {
                 let mut ctx = l.ctx.clone();

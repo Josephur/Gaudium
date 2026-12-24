@@ -425,7 +425,7 @@ pub fn start(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn GenEngine>> {
 }
 
 /// `nic`: the staged NIC profile of the shared taps (radar, probes,
-/// observatory), for a one-lane worker that is asked for any.
+/// observatory), for a worker that is asked for any.
 pub(crate) fn start_with_grant(
     cfg: &EngineConfig,
     h6: &Path,
@@ -435,11 +435,13 @@ pub(crate) fn start_with_grant(
     let spec = super::descriptor(cfg)?;
     if cfg.lanes > 1 {
         // (the worker keeps the positions it is told)
-        let cfg = &super::engine::kept_config(cfg, false)?;
-        crate::nic::options::untapped_reason_allowing_steer(BATCH.long_name, "its step taps are not wired yet")?;
-        let features = Features { vision: super::engine::image_spec(cfg, &spec), lanes_media: true, ..Default::default() };
+        let cfg = &super::engine::kept_config(cfg, nic.is_some())?;
+        let read = super::batch::LaneLoad::of(cfg, nic.is_some())?.taps(cfg, nic.is_some())?;
+        let ask = read.as_ref().map(|plan| taps::Ask::selected(Some(plan), cfg.probes_file.as_deref())).transpose().map_err(|e| e.to_string())?;
+        let vision = super::engine::image_spec(cfg, &spec);
+        let features = Features { staged: nic, taps: ask, vision, lanes_media: true, lanes_taps: true, ..Default::default() };
         return direct_batch_worker::start_featured(BATCH, cfg, h6, features, grant, |cfg, _| {
-            let (report, total) = super::batch::LaneLoad::of(cfg)?.report()?;
+            let (report, total) = super::batch::LaneLoad::of(cfg, nic.is_some())?.report()?;
             Ok((spec, report, total))
         });
     }

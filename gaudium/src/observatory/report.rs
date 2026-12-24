@@ -200,6 +200,8 @@ struct Run {
     model: String,
     precision: String,
     layers: u64,
+    /// Which lane of how many it ran on, of a load with several.
+    lane: Option<[u64; 2]>,
     routed: Option<bool>,
     prompt: u64,
     reused: u64,
@@ -227,6 +229,10 @@ impl Run {
         let id = number(v, "step")?;
         let dropped = number(v, "dropped")?;
         let reused = number(v, "reused")?;
+        let lane = match v.get("lanes") {
+            Some(_) => Some([number(v, "lane")?, number(v, "lanes")?]),
+            None => None,
+        };
         if text(v, "schema")? != SCHEMA
             || text(v, "backend")? != "direct"
             || number(v, "arc")? != 49
@@ -234,6 +240,7 @@ impl Run {
             || model.is_empty()
             || !(1..=64).contains(&layers)
             || layer.is_some_and(|n| n >= layers as usize)
+            || lane.is_some_and(|[lane, lanes]| lane >= lanes)
             || prompt == 0
             || reused > prompt
             || elapsed < ttft
@@ -253,6 +260,7 @@ impl Run {
                 || model != self.model
                 || precision != self.precision
                 || layers != self.layers
+                || lane != self.lane
                 || prompt != self.prompt
                 || ttft != self.ttft
             {
@@ -263,6 +271,7 @@ impl Run {
             self.model = model.into();
             self.precision = precision.into();
             self.layers = layers;
+            self.lane = lane;
             self.prompt = prompt;
             self.ttft = ttft;
             self.prefill = id == 0;
@@ -497,9 +506,10 @@ impl Run {
         };
         let mut model = String::new();
         crate::json::escape_json_into(&mut model, &self.model);
+        let lane = self.lane.map_or_else(String::new, |[lane, lanes]| format!(r#""lane":{lane},"lanes":{lanes},"#));
         format!(
             concat!(
-                r#"{{"run":"{}","model":"{}","backend":"direct","precision":"{}","prompt":{},"reused":{},"ttft_us":{},"#,
+                r#"{{"run":"{}","model":"{}","backend":"direct","precision":"{}",{}"prompt":{},"reused":{},"ttft_us":{},"#,
                 r#""prefill_in_window":{},"first_decode_step":{},"last_step":{},"decode_steps":{},"rows":{},"committed":{},"#,
                 r#""coverage":{{"status":{{{}}},"missing_in_window":{},"dropped_in_run":{}}},"#,
                 r#""decode_tok_s":{},"recorded_e2e_tok_s":{},"tokens_per_step":{},"#,
@@ -510,6 +520,7 @@ impl Run {
             id,
             model,
             self.precision,
+            lane,
             self.prompt,
             self.reused,
             self.ttft,
@@ -700,6 +711,23 @@ mod tests {
             assert_eq!(r.get("slowest").unwrap().as_array().unwrap().len(), 5);
         }
         assert!(run(REPLAY, Some("40")).is_err());
+    }
+
+    #[test]
+    fn a_run_names_the_lane_it_was_on() {
+        let mut records = REPLAY.lines().skip(2).map(|l| l.trim_end_matches(','));
+        let (a, b) = (records.next().unwrap(), records.next().unwrap());
+        let on = |f: &str, lane: &str| f.replace("\"layers\":", &format!("{lane}\"layers\":"));
+        let lane = "\"lane\":2,\"lanes\":4,";
+        let v = run(&format!("{}\n{}\n", on(a, lane), on(b, lane)), None).unwrap();
+        let r = &v.get("runs").unwrap().as_array().unwrap()[0];
+        assert_eq!((number(r, "lane"), number(r, "lanes")), (Ok(2), Ok(4)));
+        let v = run(&format!("{a}\n{b}\n"), None).unwrap();
+        assert!(v.get("runs").unwrap().as_array().unwrap()[0].get("lane").is_none());
+        // a run does not change its lane, which is one of the load's
+        assert!(run(&format!("{}\n{b}\n", on(a, lane)), None).is_err());
+        assert!(run(&on(a, "\"lane\":4,\"lanes\":4,"), None).is_err());
+        assert!(run(&on(a, "\"lanes\":4,"), None).is_err());
     }
 
     #[test]

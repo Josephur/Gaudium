@@ -1,4 +1,4 @@
-import { frame, ordered, parseTrace, SCHEMA, LIVE_PAGE_MS } from './trace.js';
+import { frame, kept, ordered, parseTrace, SCHEMA, LIVE_PAGE_MS } from './trace.js';
 import { loadSettings } from '../lib/settings.js';
 
 // Files and the example replays are local to this tab. No URL parameter
@@ -114,7 +114,7 @@ export function source({ show, notify, state }) {
       if (records.length || reset) {
         const joined = reset ? records : live.concat(records);
         if (records.length) ordered(joined);
-        live = joined.slice(-512);
+        live = kept(joined);
       }
       if (reset) {
         losses = 0;

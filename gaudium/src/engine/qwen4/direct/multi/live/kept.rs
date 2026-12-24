@@ -275,6 +275,7 @@ impl Kept {
         }
         let bytes = direct_prefix::slot_bytes(live);
         let table = table(widths, direct_host::asked(), slots, bytes);
+        let table_rows = table.tile();
         let lease = s.lease;
         let free = s.s.free_command_pages();
         let plan = parked.plan(&rows, table.tile(), bytes, slots)?;
@@ -290,8 +291,8 @@ impl Kept {
         if let Some(plan) = plan {
             snaps = snaps.with_parking(s.s, rows, &Linear(live), plan, &|| lease.before_program())?;
         }
-        // (not `saving_behind`: every fresh prompt clears the rows a dropped prompt would still be copied from)
-        let snaps = snaps.with_host(s.s, saved, areas, &|| lease.verify())?;
+        let reach = widths.iter().copied().max().unwrap_or(0).max(table_rows);
+        let snaps = snaps.with_host(s.s, saved, areas, &|| lease.verify())?.saving_behind(reach);
         Ok(Self { snaps, lane: Some(lane), open: false })
     }
 
@@ -299,6 +300,12 @@ impl Kept {
     pub(super) fn idle(&mut self, s: &mut Session<'_, '_>, stop: &mut dyn FnMut() -> bool) -> Result<()> {
         let lease = s.lease;
         self.snaps.idle(s.s, true, stop, &|| lease.verify())
+    }
+
+    /// Before a step that writes from row `row` on ([`Snapshots::before_step`]).
+    pub(super) fn before_step(&mut self, s: &mut Session<'_, '_>, row: usize) -> Result<()> {
+        let lease = s.lease;
+        self.snaps.before_step(s.s, row as u64, &|| lease.verify())
     }
 
     /// The live state's record says `lane` from now on.
@@ -397,6 +404,12 @@ impl Kept {
     pub(super) fn finished(&mut self, prompt: &[i32], images: &[ImageId]) {
         self.snaps.finished(prompt, images, prompt.len() as u64);
         self.open = false;
+    }
+
+    /// Rows of the request are not finite, or may not be: nothing on the card is gone on from.
+    pub(super) fn spoiled(&mut self) {
+        self.open = false;
+        self.snaps.failed();
     }
 
     /// The request failed before it ended the table: its rows and slots may be partly written.

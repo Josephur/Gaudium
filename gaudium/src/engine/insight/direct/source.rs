@@ -7,15 +7,28 @@
 //! session. Which unit is read, the NIC workspace, staging, scoring and frame
 //! delivery are decided here from the description and the process options.
 use super::{observer, Delivery, DirectPlan, DirectStep, DirectTaps, VerifiedArcs, View};
+use crate::core::kv_cache;
+use crate::engine::direct_trace::take_reports;
+use crate::engine::insight::TapModel;
 use crate::nic::insight::InsightTap;
 use g2cf_exec::runtime::dag::DagSession;
 use std::{collections::BTreeMap, time::Instant};
+
+/// How the rows of a key cache or of a query block lie: `count` blocks of rows one after the other,
+/// with `row` bytes from one row to the next. Each head has a block, or a single one has rows with
+/// every head side by side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Blocks {
+    pub(crate) count: u64,
+    pub(crate) row: u64,
+}
 
 /// Where a Direct engine keeps the rows of one step. Every view must stay
 /// intact from the node that writes it until the step's drain has been read:
 /// a recycled scratch plane is not a tap.
 pub(crate) trait TapSource {
-    /// Step widths (rows per target program) the engine can run.
+    /// Step widths (rows per target program) the engine can run. An engine
+    /// whose lanes take every step together has none ([`Self::shared`]).
     fn widths(&self) -> Vec<u32>;
 
     /// Whether a program's planes depend on the state parity of its step.
@@ -34,6 +47,36 @@ pub(crate) trait TapSource {
     /// The whole key cache of attention `unit` for `lane`: every position up
     /// to the context limit, rounded up to a cache chunk.
     fn keys(&self, unit: u64, lane: usize) -> Result<View, String>;
+
+    /// How the keys of attention `unit` lie in every run of positions, and the
+    /// queries of a step. The layout says it, as it gives them to the kernels:
+    /// a source never repeats the `TapModel`, which is held against it.
+    fn attention_blocks(&self, unit: u64) -> Result<[Blocks; 2], String>;
+
+    /// The key cache that the prompts of several lanes are read in, one at a
+    /// time, before a lane's own has their rows (`None`: they are read in the
+    /// lanes' own). Its keys lie as those do.
+    fn staged_keys(&self, _unit: u64) -> Result<Option<View>, String> {
+        Ok(None)
+    }
+
+    /// Rows a lane has in each kind of step that all lanes take together
+    /// (an engine of one lane has none).
+    fn shared(&self) -> Vec<u32> {
+        Vec::new()
+    }
+
+    /// Output rows of `unit` in such a step of `each` rows a lane: those of
+    /// the first lane, then those of the next one.
+    fn hidden_of_all(&self, _unit: u64, _each: u32) -> Result<View, String> {
+        Err("this engine has no step of several lanes".into())
+    }
+
+    /// The queries of attention `unit` in such a step: one block with the
+    /// rows of all lanes in that order, or a block for each lane.
+    fn query_of_all(&self, _unit: u64, _each: u32) -> Result<Vec<View>, String> {
+        Err("this engine has no step of several lanes".into())
+    }
 }
 
 /// One drained target step of one lane.
@@ -49,7 +92,45 @@ pub(crate) struct Step {
     pub odd: bool,
 }
 
-type Planes = (Option<View>, Option<View>);
+/// The query block and the output rows of a step, as far as they are read.
+pub(super) type Planes = (Option<View>, Option<View>);
+
+/// The key cache of every lane, and by lane, width and parity the planes of
+/// the steps it takes alone.
+type LanePlanes = (Vec<View>, BTreeMap<(usize, u32, bool), Planes>);
+
+pub(super) fn own_planes(plan: &DirectPlan, source: &dyn TapSource) -> Result<LanePlanes, String> {
+    let (radar, probes) = (plan.radar_unit(), plan.probe_unit());
+    let (query_row, hidden_row) = plan.row_bytes();
+    let widths = source.widths();
+    if widths.contains(&0) || (widths.is_empty() && source.shared().is_empty()) {
+        return Err("Direct tap source names no step width".into());
+    }
+    if let Some(unit) = radar {
+        plan.reads(source.attention_blocks(unit)?)?;
+    }
+    let mut keys = Vec::new();
+    let mut planes = BTreeMap::new();
+    for lane in 0..plan.lanes() as usize {
+        if let Some(unit) = radar {
+            keys.push(source.keys(unit, lane)?);
+        }
+        for &width in &widths {
+            for &odd in source.parities() {
+                let query = radar
+                    .map(|unit| source.query(unit, lane, width, odd))
+                    .transpose()?;
+                let hidden = probes
+                    .map(|unit| source.hidden(unit, lane, width, odd))
+                    .transpose()?;
+                check(query, query_row, width, "query")?;
+                check(hidden, hidden_row, width, "hidden")?;
+                planes.insert((lane, width, odd), (query, hidden));
+            }
+        }
+    }
+    Ok((keys, planes))
+}
 
 pub(crate) struct Taps {
     active: DirectTaps,
@@ -91,33 +172,7 @@ impl Taps {
         verified: &VerifiedArcs,
         observe: Option<observer::Source>,
     ) -> Result<Self, String> {
-        let (radar, probes) = (plan.radar_unit(), plan.probe_unit());
-        let (query_row, hidden_row) = plan.row_bytes();
-        let widths = source.widths();
-        if widths.is_empty() || widths.contains(&0) {
-            return Err("Direct tap source names no step width".into());
-        }
-        let lanes = plan.lanes() as usize;
-        let mut keys = Vec::new();
-        let mut planes = BTreeMap::new();
-        for lane in 0..lanes {
-            if let Some(unit) = radar {
-                keys.push(source.keys(unit, lane)?);
-            }
-            for &width in &widths {
-                for &odd in source.parities() {
-                    let query = radar
-                        .map(|unit| source.query(unit, lane, width, odd))
-                        .transpose()?;
-                    let hidden = probes
-                        .map(|unit| source.hidden(unit, lane, width, odd))
-                        .transpose()?;
-                    check(query, query_row, width, "query")?;
-                    check(hidden, hidden_row, width, "hidden")?;
-                    planes.insert((lane, width, odd), (query, hidden));
-                }
-            }
-        }
+        let (keys, planes) = own_planes(&plan, source)?;
         let max_ctx = plan.max_ctx();
         let active = plan.bind(session, verified, &keys, observe)?;
         Ok(Self {
@@ -139,6 +194,7 @@ impl Taps {
     pub(crate) fn run(&mut self, prompt: usize) {
         self.clock = Instant::now();
         if let Some(reader) = self.active.observer.as_mut() {
+            take_reports(); // (of programs before this request)
             reader.begin(prompt);
         }
     }
@@ -156,17 +212,17 @@ impl Taps {
     pub(crate) fn prefilled(&mut self, prompt: usize, reused: u64) {
         let elapsed = self.clock.elapsed();
         if let Some(reader) = self.active.observer.as_mut() {
-            let none = observer::Reports::default();
-            reader.commit(elapsed, 0, prompt as u32, 1, reused, none, none);
+            let [target, draft] = take_reports();
+            reader.commit(elapsed, 0, prompt as u32, 1, reused, target, draft);
         }
     }
 
     fn observe(&mut self, step: Step) {
         let elapsed = self.clock.elapsed();
         if let Some(reader) = self.active.observer.as_mut() {
-            let none = observer::Reports::default();
+            let [target, draft] = take_reports();
             reader.sample(step.width, step.odd);
-            reader.commit(elapsed, step.pos, step.width, step.committed, 0, none, none);
+            reader.commit(elapsed, step.pos, step.width, step.committed, 0, target, draft);
         }
     }
 
@@ -299,6 +355,25 @@ impl Taps {
             self.active.observer = observer;
         }
         self.active.close()
+    }
+}
+
+impl DirectPlan {
+    /// Whether the radar reads the keys and the queries of a load the way they `lie`. Rows of another
+    /// order have the same bytes in all, so nothing else would notice: the scores would be wrong.
+    // TODO(rusty-bends-overhaul): a load is served with the radar only where its keys and queries have
+    // the blocks and rows the radar's core walks over.
+    pub(crate) fn reads(&self, lie: [Blocks; 2]) -> Result<(), String> {
+        let m: &TapModel = self.model();
+        let row = m.dh * kv_cache::elem_bytes(m.kv_dtype);
+        let read = [m.nkv, m.nkv * m.gq].map(|count| Blocks { count, row });
+        if lie == read {
+            return Ok(());
+        }
+        let say = |[keys, queries]: [Blocks; 2]| {
+            format!("{} blocks of {}-byte keys and {} of {}-byte queries", keys.count, keys.row, queries.count, queries.row)
+        };
+        Err(format!("the context radar would read {}, and {} Direct keeps {}", say(read), m.family, say(lie)))
     }
 }
 

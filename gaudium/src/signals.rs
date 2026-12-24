@@ -292,18 +292,23 @@ mod tests {
         assert!(!wait_readable(l.as_raw_fd(), 40));
         assert!(t0.elapsed() >= Duration::from_millis(30));
 
-        // a connection made during the wait ends it at once
-        let client = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
-            let t_connect = Instant::now();
-            (TcpStream::connect(addr).unwrap(), t_connect)
-        });
-        assert!(wait_readable(l.as_raw_fd(), 10_000));
-        let t_woke = Instant::now();
-        assert!(l.accept().is_ok());
-        let (_stream, t_connect) = client.join().unwrap();
-        let late = t_woke.saturating_duration_since(t_connect);
-        assert!(late < Duration::from_millis(20), "woke {late:?} after the connect");
+        // a connection made during the wait ends it at once. (The quickest of five: a busy machine
+        // wakes a thread later, never earlier. 55 ms: a wait that looks every 25, 40 or 50 ms wakes
+        // 18 ms late or more each time.)
+        let late = || {
+            let client = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(55));
+                let t_connect = Instant::now();
+                (TcpStream::connect(addr).unwrap(), t_connect)
+            });
+            assert!(wait_readable(l.as_raw_fd(), 10_000));
+            let t_woke = Instant::now();
+            assert!(l.accept().is_ok());
+            let (_stream, t_connect) = client.join().unwrap();
+            t_woke.saturating_duration_since(t_connect)
+        };
+        let all: Vec<Duration> = (0..5).map(|_| late()).collect();
+        assert!(all.iter().any(|late| *late < Duration::from_millis(10)), "woke {all:?} after the connects");
 
         // an invalid descriptor is not readable, and the wait does not spin on it
         assert!(!wait_readable(-1, 0));

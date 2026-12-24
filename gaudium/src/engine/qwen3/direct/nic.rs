@@ -6,7 +6,7 @@ use crate::{
     core::kv_cache,
     engine::{
         insight::{
-            direct::{DirectPlan, TapSource, Taps, VerifiedArcs, View},
+            direct::{Blocks, DirectPlan, Lanes, TapSource, Taps, VerifiedArcs, View},
             TapModel,
         },
         qwen3::tap_model,
@@ -19,14 +19,15 @@ use g2cf_exec::{
 use std::path::Path;
 pub(super) use crate::engine::insight::direct::stock::open;
 
-/// The taps of a one-lane load, for a model of any sizes: the shared plan checks what its
-/// checkpoint describes (layers, channels, attention layers, heads) against the firmware. A model
-/// that embeds has no decode step to observe, so it has none.
-pub(crate) fn plan(model: &ModelSpec, max_ctx: u64, probes: Option<&Path>) -> std::result::Result<Option<DirectPlan>, String> {
+/// The taps of a load, for a model of any sizes: the shared plan checks what its checkpoint
+/// describes (layers, channels, attention layers, heads) against the firmware. A model that embeds
+/// has no decode step to observe, so it has none. Several `lanes` take every step together.
+pub(crate) fn plan(model: &ModelSpec, max_ctx: u64, lanes: u64, probes: Option<&Path>) -> std::result::Result<Option<DirectPlan>, String> {
     if model.is_embedding {
         return Ok(None);
     }
-    DirectPlan::new(tap_model(model, model.kv_dtype), max_ctx, 1, probes)
+    let lanes = if lanes > 1 { Lanes { count: lanes, rows: lanes } } else { Lanes::ONE };
+    DirectPlan::for_lanes(tap_model(model, model.kv_dtype), max_ctx, lanes, probes)
 }
 
 // TODO(rusty-bends-overhaul): The maximum-width target outputs all
@@ -94,6 +95,11 @@ impl Rows<'_> {
     }
 }
 
+/// The key cache of attention `unit` among the buffers of a load, whose layout is `layout`.
+pub(super) fn keys_of(layout: &Layout, slab: ResidentBuffer, model: &TapModel, unit: u64) -> std::result::Result<View, String> {
+    Ok((slab, Rows { layout, slab: slab.span(), model }.keys(unit)?))
+}
+
 /// [`Rows`] in the allocation of a load.
 struct Resident<'a>(ResidentBuffer, Rows<'a>);
 
@@ -117,6 +123,10 @@ impl TapSource for Resident<'_> {
 
     fn keys(&self, unit: u64, _: usize) -> std::result::Result<View, String> {
         Ok((self.0, self.1.keys(unit)?))
+    }
+
+    fn attention_blocks(&self, _: u64) -> std::result::Result<[Blocks; 2], String> {
+        Ok(self.1.layout.attention_blocks())
     }
 }
 
@@ -195,6 +205,7 @@ mod taps_tests {
         let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
         let rows = Rows { layout: l, slab, model: &m };
         let (query_row, hidden_row) = plan.row_bytes();
+        plan.reads(l.attention_blocks())?;
         let keys = rows.keys(radar)?;
         assert_eq!(keys.bytes(), ctx * m.nkv * m.dh * kv_cache::elem_bytes(m.kv_dtype));
         let planes = observer_planes(l, slab)?;
@@ -264,7 +275,7 @@ mod taps_tests {
         for ctx in [4096, 262_144] {
             for fp8 in [false, true] {
                 let experts = tests::model_35b(fp8);
-                assert!(plan(&experts, ctx, None)?.is_none(), "a load that asks for no taps has none");
+                assert!(plan(&experts, ctx, 1, None)?.is_none(), "a load that asks for no taps has none");
                 for (s, source, widths) in [
                     (tests::model(fp8).0, drafts(tests::dflash2_27b(ctx)), vec![1, 8]),
                     (experts.clone(), drafts(tests::dflash2_35b(ctx)), vec![1, 8]),

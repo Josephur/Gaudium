@@ -4,7 +4,9 @@
 use super::engine;
 use crate::engine::{
     direct_batch_worker::{self, Environment, Features, Reply, WorkerProfile},
-    direct_owner, EngineConfig, GenEngine,
+    direct_owner,
+    insight::direct::link::Ask,
+    EngineConfig, GenEngine,
 };
 use std::path::Path;
 
@@ -18,23 +20,22 @@ const PROFILE: WorkerProfile = WorkerProfile {
     environment: Environment::Stock,
 };
 
-pub fn start(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn GenEngine>> {
-    start_with_grant(cfg, h6, None)
-}
-
+/// Starts the worker of several lanes, on the staged NIC profile `nic` if one is given.
 pub(crate) fn start_with_grant(
     cfg: &EngineConfig,
     h6: &Path,
+    nic: Option<&Path>,
     grant: direct_owner::Grant<'_>,
 ) -> Reply<Box<dyn GenEngine>> {
-    crate::nic::options::untapped_reason_allowing_steer(PROFILE.long_name, "its step taps are not wired yet")?;
     let vision = engine::vision(cfg)?;
     let images = vision.is_some();
-    let features = Features { vision, lanes_media: true, ..Default::default() };
     // (the worker keeps the positions and has the shelves it is told)
-    let cfg = &engine::kept_config(cfg, false)?;
+    let cfg = &engine::kept_config(cfg, nic.is_some())?;
+    let taps = engine::taps_of(cfg)?;
+    let taps = taps.as_ref().map(|plan| Ask::selected(Some(plan), cfg.probes_file.as_deref())).transpose().map_err(|e| e.to_string())?;
+    let features = Features { staged: nic, taps, vision, lanes_media: true, lanes_taps: true, ..Default::default() };
     direct_batch_worker::start_featured(PROFILE, cfg, h6, features, grant, |cfg, _| {
-        let report = engine::serving_plans(cfg, false, Some(images))?.pop().ok_or("missing Direct plan")?;
+        let report = engine::serving_plans(cfg, nic.is_some(), Some(images))?.pop().ok_or("missing Direct plan")?;
         let total = report.total_bytes();
         // (the weights' format goes to the worker with it)
         Ok((engine::proposals(cfg)?.2, report, total))

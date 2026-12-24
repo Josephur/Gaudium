@@ -269,9 +269,13 @@ What the scores are on this architecture, and what the radar reads:
   A load with the radar on gives the radar's layer a block of its own (and its own attention programs
   over it); every other layer and every load without the flag is unchanged.
 - **A prompt's keys are summarised beside its prefill** where the engine reports finished tiles (Glimmer:
-  after each 512-row tile), otherwise at the first decode step.
-- **Lanes.** The batched Direct workers do not implement the tap interface yet, so a model served with
-  `--parallel` above 1 loads with the radar off and `/props` says why.
+  after each 512-row tile, and every model below with several lanes), otherwise at the first decode step.
+- **Lanes.** Gemma 4, Muse Glimmer 1.5, Qwen3.8 and Qwen3-8B run the radar for every lane of `--parallel` too.
+  The lanes share the core: each keeps summaries of its own keys and has its share of the core's chunk table. A step copies the
+  rows the core reads and goes on, so no lane waits for the core. A readout that comes so late that its copy was
+  written over is dropped, and the next one takes its place. The core compares a step before it sums up the
+  chunk that step has filled, so with several lanes such a chunk shows one step later than with one. The lanes of the other Direct models take no
+  readouts yet: such a model loads with the radar off and `/props` says why.
 
 **Measured on the card** (greedy, one lane, 4,096-token context, 160 new tokens of one prompt of 635 to
 743 tokens, medians of repeated requests; decode tok/s, with the time of one target step in brackets):

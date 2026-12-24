@@ -10,7 +10,9 @@ use g2cf_exec::{
     runtime::dag::{DagBinder, DagSession, PreparedDag, RunReport, SequenceProfile},
     trace::{Engine, Interval},
 };
+use crate::engine::insight::direct::observer::Reports;
 use crate::live_profile::{self, Phase};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
@@ -296,6 +298,50 @@ pub(crate) fn host_part(what: &str, since: std::time::Instant) -> std::time::Ins
     now
 }
 
+thread_local! {
+    /// What the programs of this thread took since [`take_reports`]: the model's, and its drafter's.
+    static TOOK: Cell<[Reports; 2]> = Cell::default();
+}
+
+/// Adds the reports of programs of which the first `drafts` are the drafter's.
+// TODO(rusty-bends-overhaul): every program counts once, on the thread that ran it.
+pub(crate) fn count(reports: &[RunReport], drafts: usize) {
+    let mut sums = TOOK.get();
+    for (i, report) in reports.iter().enumerate() {
+        sums[usize::from(i < drafts)].add(report);
+    }
+    TOOK.set(sums);
+}
+
+/// Counts what a program took where its reader looks: in `own`, the sums an engine keeps for the reader of
+/// its one request, or else in those of the thread ([`take_reports`]), which the reader of several lanes
+/// takes.
+// TODO(rusty-bends-overhaul): a program counts once, for one of the two.
+pub(crate) fn tally(own: &mut Option<[Reports; 2]>, report: &RunReport, draft: bool) {
+    match own {
+        Some(stats) => stats[usize::from(draft)].add(report),
+        None => count(std::slice::from_ref(report), usize::from(draft)),
+    }
+}
+
+/// What the programs of this thread took since the last call: the model's, and its drafter's.
+pub(crate) fn take_reports() -> [Reports; 2] {
+    TOOK.take()
+}
+
+/// Runs one program of a step, for an engine that runs them one by one ([`take_reports`]).
+pub(crate) fn run_one(s: &mut DagSession, program: &PreparedDag) -> Result<(), Error> {
+    count(&[s.run_streamed(program)?.report], 0);
+    Ok(())
+}
+
+/// Runs the programs of a prompt tile, one streamed behind the other ([`take_reports`]).
+pub(crate) fn run_tile(s: &mut DagSession, programs: &[&PreparedDag]) -> Result<(), Error> {
+    let reports: Vec<_> = s.run_sequence_streamed(programs)?.runs.into_iter().map(|r| r.report).collect();
+    count(&reports, 0);
+    Ok(())
+}
+
 /// Run `seq` as the engine otherwise would (`streamed`: one streamed program, else a drained
 /// sequence). With `GAUDIUM_DIRECT_STEP_PROF=first,count`, submissions `first..first + count`
 /// of the process (counted over every call of this function) run with device markers
@@ -308,7 +354,7 @@ pub(crate) fn run_marked(s: &mut DagSession, seq: &[&PreparedDag], streamed: boo
 /// [`run_marked`] for a step whose first `drafts` programs are the drafter's: the live profile
 /// shows their time apart.
 pub(crate) fn run_marked_step(s: &mut DagSession, seq: &[&PreparedDag], drafts: usize, streamed: bool, what: &str) -> Result<(), Error> {
-    let reports = run_reported(s, seq, streamed, what)?;
+    let reports = run_counted(s, seq, drafts, streamed, what)?;
     if drafts > 0 {
         // each program is drained before the next is published
         live_profile::split(Phase::Verify, Phase::Draft, reports.iter().take(drafts).map(|r| r.submit_to_drain).sum());
@@ -316,8 +362,23 @@ pub(crate) fn run_marked_step(s: &mut DagSession, seq: &[&PreparedDag], drafts: 
     Ok(())
 }
 
+/// [`run_marked`] for the programs of a drafter that runs apart from the model's.
+pub(crate) fn run_drafter(s: &mut DagSession, seq: &[&PreparedDag], what: &str) -> Result<(), Error> {
+    run_counted(s, seq, seq.len(), true, what).map(drop)
+}
+
 /// [`run_marked`], with the report of every program.
 pub(crate) fn run_reported(s: &mut DagSession, seq: &[&PreparedDag], streamed: bool, what: &str) -> Result<Vec<RunReport>, Error> {
+    run_counted(s, seq, 0, streamed, what)
+}
+
+fn run_counted(s: &mut DagSession, seq: &[&PreparedDag], drafts: usize, streamed: bool, what: &str) -> Result<Vec<RunReport>, Error> {
+    let reports = run_timed(s, seq, streamed, what)?;
+    count(&reports, drafts);
+    Ok(reports)
+}
+
+fn run_timed(s: &mut DagSession, seq: &[&PreparedDag], streamed: bool, what: &str) -> Result<Vec<RunReport>, Error> {
     let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if !reports(call) {
         return Ok(match (streamed, seq) {
@@ -516,6 +577,39 @@ fn culprit(nodes: &[Node], at: usize, marks: &[(usize, String)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    /// A program's time reaches one reader: the observer of the one request, or that of the lanes.
+    #[test]
+    fn a_program_s_report_counts_for_one_reader() {
+        let report = RunReport {
+            sobs: [0; 8],
+            compute_increments: 3,
+            doorbell: Duration::from_nanos(200),
+            submit_to_drain: Duration::from_micros(870),
+            mme_patched: 1,
+            mme_skipped: 0,
+            mme_passthrough: 2,
+        };
+        let shown = |sums: [Reports; 2]| sums.map(|r| format!("{r:?}"));
+        let mut counted = [Reports::default(); 2];
+        counted[0].add(&report);
+        let nothing = shown(Default::default());
+        for draft in [false, true] {
+            if draft {
+                counted.swap(0, 1);
+            }
+            assert_ne!(shown(counted), nothing);
+            for one in [true, false] {
+                take_reports();
+                let mut own = one.then(Default::default);
+                tally(&mut own, &report, draft);
+                let lanes = shown(take_reports());
+                let (own, there) = (own.map(shown), shown(counted));
+                assert_eq!((own, lanes), if one { (Some(there), nothing.clone()) } else { (None, there) });
+            }
+        }
+    }
 
     #[test]
     fn prompt_row_limits_name_rows_and_a_position() {

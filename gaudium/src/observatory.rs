@@ -10,7 +10,8 @@ use std::{
 };
 
 pub(crate) const SCHEMA: &str = "gaudium.observatory.v1";
-const CAPACITY: usize = 256;
+/// Records kept: some seconds of the steps of several lanes, each of which writes its own.
+const CAPACITY: usize = 1024;
 const MAX_RECORD: usize = 16 * 1024;
 
 /// `targets`: for each Direct backend, whether it is selected and whether it
@@ -204,7 +205,7 @@ pub(crate) fn snapshot(
         .parse::<usize>()
         .ok()
         .filter(|n| (1..=CAPACITY).contains(n))
-        .ok_or("Expected limit in 1..256")?;
+        .ok_or("Expected limit in 1..1024")?;
     let mut page = hub().lock().unwrap_or_else(|e| e.into_inner()).read(
         since,
         limit,
@@ -268,12 +269,13 @@ mod tests {
         let p = ring.read(Some(14), 2, false);
         assert_eq!(&*p.frames[0], "15");
         assert!(ring.read(Some(ring.latest), 1, false).frames.is_empty());
-        for p in [ring.read(Some(4), 1, true), ring.read(Some(999), 1, false)] {
+        for p in [ring.read(Some(4), 1, true), ring.read(Some(ring.latest + 1), 1, false)] {
             assert!(p.reset);
             assert_eq!(p.from + 1, ring.latest);
         }
         assert!(snapshot(Some("-3"), None, None, None, None, None).is_err());
-        assert!(snapshot(None, Some("257"), None, None, None, None).is_err());
+        assert!(snapshot(None, Some("1024"), None, None, None, None).is_ok());
+        assert!(snapshot(None, Some("1025"), None, None, None, None).is_err());
         assert!(snapshot(None, Some("0"), None, None, None, None).is_err());
     }
 }

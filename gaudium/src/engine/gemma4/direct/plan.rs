@@ -8,6 +8,7 @@
 use crate::core::kv_cache::KV8_TABLE_LEN;
 use crate::engine::direct_lanes::LaneKeep;
 use crate::engine::gemma4::{G4Dims, G4NormMode, G4_CHUNK};
+use crate::engine::insight::direct::Blocks;
 use crate::model_spec::ModelSpec;
 use g2cf_exec::arena::{Arena, Span};
 
@@ -128,6 +129,8 @@ pub(crate) struct Extra {
     pub(crate) suppress: Vec<[u32; 2]>,
     /// Activation steering (`--steer`, `engine/direct_steer.rs`).
     pub(crate) steer: Option<crate::engine::direct_steer::SteerPlan>,
+    /// The rows of a step's layers lie [`side_by_side`]: the observatory of several lanes copies them.
+    pub(crate) watched: bool,
 }
 
 /// Steering buffers planned inside a Gemma 4 Direct layout.
@@ -476,6 +479,8 @@ pub(crate) struct Layout {
     pub(crate) suppress: Vec<[u32; 2]>,
     /// Steering direction, dose cell and residual workspace when `--steer` is configured.
     pub(crate) steer: Option<G4SteerLayout>,
+    /// [`Extra::watched`].
+    pub(crate) watched: bool,
     pub(crate) bytes: Bytes,
     pub(crate) base: u64,
     pub(crate) end: u64,
@@ -523,6 +528,13 @@ pub(crate) fn contexts(limit: u64) -> impl Iterator<Item = u32> {
 /// stay bf16: they are small, and prompt reuse copies them whole.
 pub(crate) fn global_el(d: &G4Dims) -> u64 {
     if d.kv8 { 1 } else { 2 }
+}
+
+/// How a global layer's keys lie in every chunk of its cache, and its queries in a step: each head has a
+/// block of its own.
+pub(crate) fn global_blocks(d: &G4Dims) -> [Blocks; 2] {
+    let (nkv, dh) = d.heads(true);
+    [nkv, d.nh].map(|count| Blocks { count, row: dh * global_el(d) })
 }
 
 /// Bytes of one of the global layers' attention scores: f32, or bf16 behind FP8 queries and keys.
@@ -646,7 +658,7 @@ impl Layout {
 
     /// Lays out every buffer from `base`. `room` bounds the arena (a device allocation).
     pub(crate) fn build(d: &G4Dims, ctx: u32, extra: &Extra, base: u64, room: u64) -> Result<Self, String> {
-        let Extra { soft, draft, suppress, steer } = extra;
+        let Extra { soft, draft, suppress, steer, watched } = extra;
         let soft = *soft;
         let rows = draft.as_ref().map_or(0, |x| x.k) + STEP_ROWS;
         if rows > MAX_ROWS {
@@ -814,7 +826,8 @@ impl Layout {
         };
         let flows = [flow()?, flow()?];
         let (g_nkv, g_dh) = d.heads(true);
-        let gqb = |rows: u64| g_dh * (d.nh / g_nkv) * rows * g_nkv * global_el(d);
+        let [_, asked] = global_blocks(d);
+        let gqb = |rows: u64| asked.count * rows * asked.row;
         let q = vec(&mut a, gqb(t), &mut ab)?;
         // TODO(rusty-bends-overhaul): two writes of one tile buffer in a program have one length.
         let inputs = (0..d.n_layers).filter(|&l| d.fp8_matrix(l, "W_qg")).count();
@@ -869,6 +882,7 @@ impl Layout {
             }
             _ => None,
         };
+        let outs = watched.then(|| side_by_side(d.n_layers, s * hp * bf, |bytes| vec(&mut a, bytes, &mut ab))).transpose()?;
         for l in 0..d.n_layers {
             let input = if l == 0 {
                 flows[0].x[0]
@@ -877,7 +891,10 @@ impl Layout {
             } else {
                 step[l - 1].x[1]
             };
-            let out = vec(&mut a, s * hp * bf, &mut ab)?;
+            let out = match &outs {
+                Some(outs) => outs[l],
+                None => vec(&mut a, s * hp * bf, &mut ab)?,
+            };
             let q = if d.is_global(l) { vec(&mut a, gqb(s), &mut ab)? } else { q };
             step.push(acts(&mut a, d, rows, hp, on, [input, out], q, &mut ab)?);
         }
@@ -966,6 +983,7 @@ impl Layout {
             capped,
             suppress: suppress.clone(),
             steer: steer_layout,
+            watched: *watched,
             bytes,
             base: a.base,
             end: a.base + used,
@@ -1208,6 +1226,14 @@ impl LaneLayout {
     }
 }
 
+/// The output rows of `layers` layers, `bytes` each, one behind the other: a row of all of them is one
+/// transfer for a reader.
+// TODO(rusty-bends-overhaul): each layer has rows of its own, in the order of the layers.
+fn side_by_side(layers: usize, bytes: u64, take: impl FnOnce(u64) -> Result<Span, String>) -> Result<Vec<Span>, String> {
+    let all = take(layers as u64 * bytes)?;
+    (0..layers as u64).map(|l| all.subspan(l * bytes, bytes).map_err(|e| format!("the rows of layer {l}: {e}"))).collect()
+}
+
 /// The buffers of a step of `each` rows of every lane, whose tokens and positions are those of `flow`
 /// (or the drafter's tokens), beside its states `fin` and its choices.
 // TODO(rusty-bends-overhaul): rows `lane * each..(lane + 1) * each` of a step are that lane's, in every
@@ -1259,13 +1285,17 @@ fn round(
     };
     let (nkv, dh) = d.heads(true);
     let mut step: Vec<Acts> = Vec::with_capacity(d.n_layers);
+    let outs = one.watched.then(|| side_by_side(d.n_layers, n * hp * bf, |bytes| a.take(bytes))).transpose()?;
     for l in 0..d.n_layers {
         let input = if let Some(st) = round_steer.as_ref().filter(|st| st.layer + 1 == l) {
             st.step_out
         } else {
             step.last().map_or(flow.x[0], |p| p.x[1])
         };
-        let out = a.take(n * hp * bf)?;
+        let out = match &outs {
+            Some(outs) => outs[l],
+            None => a.take(n * hp * bf)?,
+        };
         let q = if d.is_global(l) { a.take(dh * (d.nh / nkv) * n * nkv * global_el(d))? } else { one.tile[0].gqb };
         step.push(acts(a, d, rows, hp, flow, [input, out], q, &mut 0)?);
     }
@@ -1423,6 +1453,25 @@ mod tests {
         v.extend(g.values.iter().flatten());
         v.extend([l.sel, l.fin, l.logits, l.capped]);
         v
+    }
+
+    /// The buffers of the lanes' steps, which their recorded programs name. A change here needs a card again.
+    /// Only a load whose lanes the observatory watches has others, and it takes no more memory.
+    #[test]
+    fn lanes_that_nobody_watches_keep_their_addresses() {
+        let digest = |spec: &ModelSpec, fp8, watched| {
+            let d = G4Dims { fp8, ..dims(spec).unwrap() };
+            let one = Layout::plan(&d, 8192, &Extra { watched, ..drafting(&d) }).unwrap();
+            let l = LaneLayout::build(&one, 4, LaneKeep::default(), one.end.next_multiple_of(4096), u64::MAX).unwrap();
+            let step = |r: &Round| format!("{:?}", (&r.step.step, &r.acts, &r.drafting, [r.step.fin, r.step.logits, r.step.capped, r.picks]));
+            let all: String = [&l.plain, l.drafted.as_ref().unwrap()].map(step).concat();
+            (crate::synapse::recipe_cache::sha256_hex(all.as_bytes())[..16].to_string(), one.end, l.bytes)
+        };
+        for (spec, fp8, kept) in [(e4b(), false, "17e2dbafa7e3b61d"), (b12(), true, "2d80086a69533048"), (b31(), false, "1a48ffd53db53c33")] {
+            let [plain, seen] = [false, true].map(|watched| digest(&spec, fp8, watched));
+            assert_eq!(plain.0, kept);
+            assert!(plain.0 != seen.0 && (plain.1, plain.2) == (seen.1, seen.2));
+        }
     }
 
     #[test]

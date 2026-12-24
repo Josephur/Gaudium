@@ -1191,7 +1191,7 @@ pub(super) fn context_update(resident: &mut ResidentModel) -> Result<()> {
         .draft_dags
         .as_ref()
         .ok_or("drafter DAGs not prepared")?;
-    crate::engine::direct_trace::run_marked(&mut resident.session, &[&dd.ctx_whole], true, "drafter context")?;
+    crate::engine::direct_trace::run_drafter(&mut resident.session, &[&dd.ctx_whole], "drafter context")?;
     Ok(())
 }
 
@@ -1200,7 +1200,7 @@ pub(super) fn pf_context_update(resident: &mut ResidentModel) -> Result<()> {
         .draft_dags
         .as_ref()
         .ok_or("drafter DAGs not prepared")?;
-    crate::engine::direct_trace::run_marked(&mut resident.session, &[&dd.pf_ctx_whole], true, "drafter prompt context")?;
+    crate::engine::direct_trace::run_drafter(&mut resident.session, &[&dd.pf_ctx_whole], "drafter prompt context")?;
     Ok(())
 }
 
@@ -1209,7 +1209,7 @@ pub(super) fn pf_context_update_b(resident: &mut ResidentModel) -> Result<()> {
         .draft_dags
         .as_ref()
         .ok_or("drafter DAGs not prepared")?;
-    crate::engine::direct_trace::run_marked(&mut resident.session, &[&dd.pf_ctx_whole_b], true, "drafter prompt context B")?;
+    crate::engine::direct_trace::run_drafter(&mut resident.session, &[&dd.pf_ctx_whole_b], "drafter prompt context B")?;
     Ok(())
 }
 
@@ -1247,7 +1247,7 @@ pub(super) fn draft_block(
             .as_ref()
             .ok_or("drafter DAGs not prepared")?;
         let t = crate::engine::direct_trace::host_part("draft inputs", t);
-        crate::engine::direct_trace::run_marked(&mut resident.session, &[&dd.draft_whole], true, "draft block")?;
+        crate::engine::direct_trace::run_drafter(&mut resident.session, &[&dd.draft_whole], "draft block")?;
         crate::engine::direct_trace::host_part("draft block run", t);
     }
     let t = std::time::Instant::now();

@@ -403,7 +403,13 @@ impl Resident<'_, '_> {
         token: impl FnMut(i32) -> std::result::Result<(), String>,
     ) -> Result<GenReport> {
         let done = self.run(prompt, images, params, k, adaptive, budget, remote, taps, cancelled, token);
-        if done.is_err() {
+        // (a pick the host rejected is no fault of the card)
+        if done.as_ref().is_err_and(|e| !e.is::<PickRejected>()) {
+            self.session.old_rows.failed();
+        }
+        if self.session.old_rows.bad() {
+            self.kept.spoiled();
+        } else if done.is_err() {
             self.kept.failed();
         }
         done
@@ -478,10 +484,22 @@ impl Resident<'_, '_> {
         s.room.request()?;
         // a loaded drafter reads the prompt too, so a later request can take the state behind it
         let primed = flash.is_none() || k > 0;
+        // TODO(rusty-bends-overhaul): no prompt starts from its first row while the rows are `unsure`, and
+        // none is cleared that is still to go to host memory.
+        s.old_rows.begin();
+        if s.old_rows.bad() {
+            self.draft.clear_rows(s)?;
+        }
         let (plan, restored) = kept.begin(s, prompt, &ids, params.cache_prompt)?;
         let mut lane = match restored {
             Some(lane) => lane,
-            None => self.draft.fresh(s)?,
+            None => {
+                if s.old_rows.unsure() {
+                    kept.before_step(s, usize::MAX)?;
+                    self.draft.clear_rows(s)?;
+                }
+                self.draft.fresh(s)?
+            }
         };
         let edge = edge(s.in_place, ids.iter().map(|image| (image.start as usize, image.len as usize)));
         lane.edge = edge;
@@ -775,6 +793,7 @@ impl Resident<'_, '_> {
                         host.preview(&next.iter().map(|&id| id as u32).collect::<Vec<_>>())?;
                     }
                     part(Phase::Verify);
+                    kept.before_step(s, lane.pos)?;
                     s.step(&mut lane, &next)?
                 }
             };
@@ -866,6 +885,7 @@ impl Resident<'_, '_> {
                                 return Ok(None);
                             }
                         }
+                        kept.before_step(s, lane.pos)?;
                         let verified = during(Phase::Verify, || s.step(&mut lane, &inputs))?;
                         Ok(Some((inputs, verified, origin)))
                     })?;

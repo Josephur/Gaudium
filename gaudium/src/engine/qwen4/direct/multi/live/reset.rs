@@ -8,33 +8,43 @@ pub(in super::super) struct Reset {
     dags: Vec<PreparedDag>,
     regular: usize,
     zero: ResidentBuffer,
+    /// The clears of the K/V rows, which follow the regular ones.
+    rows: usize,
 }
 
-// The initial clear also covers the target workspace and all fixed gather
-// outputs. Every later request starts with the mutable prefix, fresh input
-// IDs and any external drafter regions. A host seed has none.
+// The initial clear also covers the K/V rows, the target workspace and all fixed gather
+// outputs. Every later request starts with the recurrent state behind the rows, fresh input
+// IDs and any external drafter regions. A host seed has none. The rows stay as they are: a step
+// reads those before its cursor only, as after a resume, and a prompt that a request drops may
+// still be on its way from there to host memory. After a request that did not end cleanly they are
+// cleared too ([`super::old_rows`]).
 // TODO(rusty-bends-overhaul): the reset boundary includes all replay
-// state, IDs and drafter ranges with or without fixed gather planes.
+// state, IDs and drafter ranges with or without fixed gather planes, and no K/V row.
 fn ranges(
     model: Span,
     ids: Span,
     scratch: Span,
     weights: u64,
+    kv: u64,
     offset: u64,
     draft: &[Span],
 ) -> Result<(Vec<Span>, usize)> {
+    let start = weights.checked_add(kv).ok_or("target reset boundary overflow")?;
     if weights == 0
-        || weights >= offset
+        || kv == 0
+        || start >= offset
         || offset > model.bytes()
         || !weights.is_multiple_of(CACHE_LINE)
+        || !start.is_multiple_of(CACHE_LINE)
         || !offset.is_multiple_of(CACHE_LINE)
     {
         return Err("invalid target reset boundary".into());
     }
-    let state = model.subspan(weights, offset - weights)?;
+    let state = model.subspan(start, offset - start)?;
     let mut spans = vec![state, ids];
     spans.extend(draft);
     let once = spans.len();
+    spans.push(model.subspan(weights, kv)?);
     spans.push(scratch);
     if offset < model.bytes() {
         spans.push(model.subspan(offset, model.bytes() - offset)?);
@@ -71,9 +81,9 @@ fn split(zero: Span, spans: &[Span]) -> Result<Vec<(Span, Span)>> {
     }
     Ok(plan)
 }
-// TODO(rusty-bends-overhaul): only whole scratch and gathered K/V
+// TODO(rusty-bends-overhaul): only the K/V rows, whole scratch and gathered K/V
 // planes can skip the per-request clear. The gather rewrites every slot
-// including padding. The original K/V caches and replay rings always reset.
+// including padding. The replay rings always reset.
 fn partition(plan: &[(Span, Span)], once: &[Span]) -> Result<usize> {
     let initial = |dst: Span| once.iter().any(|s| s.contains(dst));
     let regular = plan.partition_point(|&(_, dst)| !initial(dst));
@@ -93,6 +103,12 @@ fn partition(plan: &[(Span, Span)], once: &[Span]) -> Result<usize> {
         return Err("invalid per-request clear spans".into());
     }
     Ok(regular)
+}
+
+/// How many of the clears behind the regular ones are those of the K/V rows `kv`: they come first.
+// TODO(rusty-bends-overhaul): they cover every row, and nothing else.
+fn rows_of(once: &[(Span, Span)], kv: Span) -> usize {
+    once.iter().take_while(|(_, d)| kv.contains(*d)).count()
 }
 
 impl Reset {
@@ -130,6 +146,7 @@ impl Reset {
             buf.ids.span(),
             buf.scratch.span(),
             layout.weights,
+            layout.kv,
             layout.gather_offset,
             draft,
         )?;
@@ -144,7 +161,8 @@ impl Reset {
         let regular = partition(&plan, &spans[once..])?;
         // TODO(rusty-bends-overhaul): a rejected readback or clear owns the
         // current transfer as well as all previously verified transfers.
-        let mut init = Self { zero, dags: Vec::with_capacity(plan.len()), regular };
+        let kv = buf.model.span().subspan(layout.weights, layout.kv)?;
+        let mut init = Self { zero, dags: Vec::with_capacity(plan.len()), regular, rows: rows_of(&plan[regular..], kv) };
         let prepared = (|| -> Result<()> {
             for &(src, dst) in &plan {
                 let copy = EdmaTransfer::linear(src, dst, dst.bytes().try_into()?, Element::U32)?;
@@ -177,7 +195,7 @@ impl Reset {
                     return Err("nonzero reset source".into());
                 }
             }
-            init.clear(session, lease, init.dags.len())?;
+            init.clear(session, lease, 0..init.dags.len())?;
             Ok(())
         })();
         if let Err(e) = prepared {
@@ -193,14 +211,22 @@ impl Reset {
         self.reset(s.s, s.lease)
     }
     pub(in super::super) fn reset(&self, session: &mut DagSession, lease: &Lease) -> Result<()> {
-        self.clear(session, lease, self.regular)
+        self.clear(session, lease, 0..self.regular)
+    }
+    /// The K/V rows alone, between two requests ([`super::old_rows`]).
+    pub(super) fn rows(&self, s: &mut Session<'_, '_>) -> Result<()> {
+        self.clear(s.s, s.lease, self.regular..self.regular + self.rows)
+    }
+    /// Both.
+    pub(in super::super) fn whole(&self, session: &mut DagSession, lease: &Lease) -> Result<()> {
+        self.clear(session, lease, 0..self.regular + self.rows)
     }
     pub(in super::super) fn release(self, session: &mut DagSession) -> Result<()> {
         super::super::cleanup::release_all(self.dags, |dag| session.release(dag))
     }
-    fn clear(&self, session: &mut DagSession, lease: &Lease, copies: usize) -> Result<()> {
+    fn clear(&self, session: &mut DagSession, lease: &Lease, copies: std::ops::Range<usize>) -> Result<()> {
         lease.before_program()?;
-        let seq = self.dags[..copies].iter().collect::<Vec<_>>();
+        let seq = self.dags[copies].iter().collect::<Vec<_>>();
         let reports = session.run_sequence(&seq)?;
         if reports.len() != seq.len() {
             return Err("missing eDMA report".into());
@@ -261,18 +287,24 @@ mod tests {
         let scratch = all.subspan(3072, 4096).unwrap();
         for offset in [1536, model.bytes()] {
             for extra in [&[][..], &draft[..]] {
-                let (spans, once) = ranges(model, ids, scratch, 512, offset, extra).unwrap();
+                let (spans, once) = ranges(model, ids, scratch, 512, 256, offset, extra).unwrap();
                 let plan = split(zero, &spans).unwrap();
                 let regular = partition(&plan, &spans[once..]).unwrap();
-                let mut every = vec![model.subspan(512, offset - 512).unwrap(), ids];
+                let mut every = vec![model.subspan(768, offset - 768).unwrap(), ids];
                 every.extend(extra);
                 assert_eq!(plan[..regular], split(zero, &every).unwrap());
-                assert_eq!(spans[once], scratch);
-                assert_eq!(spans.len() - once, 1 + usize::from(offset < model.bytes()));
+                let kv = model.subspan(512, 256).unwrap();
+                let rows = rows_of(&plan[regular..], kv);
+                assert_eq!(plan[regular..regular + rows], split(zero, &[kv]).unwrap());
+                assert_eq!(spans[once..once + 2], [model.subspan(512, 256).unwrap(), scratch]);
+                assert_eq!(spans.len() - once, 2 + usize::from(offset < model.bytes()));
             }
         }
-        for offset in [0, 512, 1025, 2176] {
-            assert!(ranges(model, ids, scratch, 512, offset, &[]).is_err());
+        for offset in [0, 512, 768, 1025, 2176] {
+            assert!(ranges(model, ids, scratch, 512, 256, offset, &[]).is_err());
+        }
+        for kv in [0, 100, u64::MAX] {
+            assert!(ranges(model, ids, scratch, 512, kv, 1536, &[]).is_err());
         }
     }
 

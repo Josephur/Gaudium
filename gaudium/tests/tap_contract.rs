@@ -308,6 +308,25 @@ fn assert_on_shared_taps(engine: &str, binding: &str, owners: &[&str]) {
     }
 }
 
+/// The lanes of a Direct family are on the shared readers of several lanes
+/// (`engine/insight/direct/lanes.rs`): `binding` says where each lane's rows live and binds them
+/// once, and `owners` hand them what the lane loop tells and close them.
+fn assert_on_lane_taps(family: &str, binding: &str, owners: &[&str]) {
+    assert!(
+        binding.contains("impl TapSource for ") && binding.contains("LaneTaps::bind(plan, "),
+        "the lanes of `{family}` must describe their rows (TapSource) and bind the shared readers once"
+    );
+    let owner = owners.concat();
+    assert!(
+        owner.contains("fn tell(&mut self, event: LaneEvent<'_>)") && owner.contains(".told("),
+        "the lanes of `{family}` never hand the shared readers what the lane loop tells"
+    );
+    assert!(owner.contains("LaneTaps::close") || owner.contains("readers.map(|r| Ok(r.close()?))"), "the lanes of `{family}` never close their readers");
+    for own in ["begin_with_keys(", "completed_keys(", "DirectStep {", "nic::radar::", "nic::probes::Probes"] {
+        assert!(!binding.contains(own) && !owner.contains(own), "the lanes of `{family}` reach past the shared tap interface (`{own}`)");
+    }
+}
+
 /// A live engine runs the shared taps, or every family it loads is pending and refuses a feature
 /// at load (`options::untapped_engine` in `load_engine`).
 #[test]
@@ -348,7 +367,7 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
             assert!(owner.contains("t.begin(0, p.insight.clone(), retained)"));
             assert!(owner.contains("tap.previous(self.s, 0, pos as u64)?") && owner.contains("overlap_radar(previous_keys.take()"));
             assert!(owner.contains("delivery.finish()") && owner.contains("host.while_delivering("));
-            assert!(nic.contains("DirectPlan::new("));
+            assert!(nic.contains("DirectPlan::for_lanes("));
             assert_on_shared_taps(module, &nic, &[&owner]);
             assert!(owner.contains("c.block(") && link.contains("tap.push(frame)"));
             continue;
@@ -391,46 +410,28 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
             );
             continue;
         }
-        if module == "muse_glimmer/direct/worker" {
-            let owner = fs::read_to_string(engine_dir.join("muse_glimmer/direct/engine.rs"))
-                .expect("Direct Muse Glimmer owner");
+        if matches!(module.as_str(), "muse_glimmer/direct/engine" | "muse_glimmer/direct/worker") {
+            // One owner behind the engine of this process and the one behind a worker, for one lane
+            // and for several.
             let dir = engine_dir.join("muse_glimmer/direct");
             let taps = fs::read_to_string(dir.join("taps.rs")).expect("Direct Muse Glimmer rows");
             let resident = fs::read_to_string(dir.join("runtime.rs")).expect("Direct Muse Glimmer resident");
-            assert!(src.contains("super::descriptor(cfg)?"));
+            let batch = fs::read_to_string(dir.join("batch.rs")).expect("Direct Muse Glimmer lanes");
+            assert!(src.contains(if module.ends_with("worker") { "super::descriptor(cfg)?" } else { "super::taps::plan(" }));
             assert_on_shared_taps(module, &taps, &[&resident]);
-            // One lane runs every tap. The lanes' batch keeps no rows per lane and says so
-            // (allowing --steer directly without step taps).
-            assert!(
-                owner.contains("lanes > 1")
-                    && (owner.contains("nic::options::untapped_reason(")
-                        || owner.contains("nic::options::untapped_reason_allowing_steer("))
-            );
+            assert_on_lane_taps(module, &taps, &[&batch]);
             assert!(resident.contains("taps.prefilled(") && resident.contains("taps.end()"));
             continue;
         }
         if module == "direct_batch_worker" {
+            // A family that binds no taps refuses them here. These bind them, also for several lanes.
             assert!(src.contains("nic::options::untapped_reason("));
-            continue;
-        }
-        if module == "gemma4/direct/engine" {
-            // Gemma 4 Direct does not run the shared taps yet (a later milestone of its
-            // backend): it must reject NIC tap flags cleanly at load.
-            assert!(
-                src.contains("nic::options::untapped_reason"),
-                "live engine `{module}` ({}) does not run the shared taps yet and must reject NIC tap flags via nic::options::untapped_reason",
-                src_path.display()
-            );
-            continue;
-        }
-        if module == "muse_glimmer/direct/engine" {
-            // Muse Glimmer Direct describes its taps but does not run them yet: it must
-            // reject NIC tap flags cleanly at load.
-            assert!(
-                src.contains("nic::options::untapped_reason"),
-                "live engine `{module}` ({}) does not run the shared taps yet and must reject NIC tap flags via nic::options::untapped_reason",
-                src_path.display()
-            );
+            for (family, binding) in [("gemma4", "taps.rs"), ("qwen3", "batch.rs")] {
+                let dir = engine_dir.join(family).join("direct");
+                let [binding, lanes, owner] = [binding, "batch.rs", "runtime.rs"]
+                    .map(|file| fs::read_to_string(dir.join(file)).unwrap_or_else(|e| panic!("{family}: read {file}: {e}")));
+                assert_on_lane_taps(family, &binding, &[&lanes, &owner]);
+            }
             continue;
         }
         let tapped = src.contains("insight::Taps");

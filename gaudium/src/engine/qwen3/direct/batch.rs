@@ -26,7 +26,9 @@ use crate::engine::{
     direct_fp8::{self, CastShape},
     direct_load,
     direct_owner::LaneViews,
+    direct_trace::run_one,
     direct_vit::qwen_vl::QwenVision,
+    insight::{direct::{lanes::{LaneEvent, LaneTaps, StepPlanes}, observer::Model, Blocks, DirectPlan, TapSource, VerifiedArcs, View}, TapModel},
     lane_media::{Fault, LaneImages, LaneInputs},
     lane_reuse::{Kept, Shelves},
     qwen3::prefix_cache::{ImageId, PrefixStats},
@@ -46,6 +48,7 @@ use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Gemm};
 use crate::dfusion::BatchTeacher;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -67,11 +70,11 @@ const CALLS: usize = 96;
 /// The most others one call can wait for.
 const WAITS: usize = 64;
 /// The slots of the kernels whose sizes follow the pages in view.
-const ATTENTION: std::ops::Range<usize> = 10..13;
+const ATTENTION: Range<usize> = 10..13;
 /// The slots of the kernels an FP8 load has beside those: the scales behind a product of each width
 /// ([`Dims::scaled`]), the gated product, the norm that also gives FP8, and the ends of an
 /// attention and of a recurrence that give FP8 alone.
-const SCALES: std::ops::Range<usize> = 14..18;
+const SCALES: Range<usize> = 14..18;
 const GATED: usize = 18;
 const NORM8: usize = 19;
 const POST8: usize = 20;
@@ -142,6 +145,11 @@ impl Dims {
     /// Channels of a row of a K or V cache.
     fn kv(&self) -> u32 {
         self.kv_heads * self.head
+    }
+    /// How a lane's keys lie in every chunk of its cache, and its queries in a block that is not
+    /// repeated: each head has a block of its own.
+    fn attention_blocks(&self) -> [Blocks; 2] {
+        [self.kv_heads, self.kv_heads * self.queries].map(|n| Blocks { count: n.into(), row: u64::from(self.head) * 2 })
     }
     /// Channels of a row of every query head.
     fn core(&self) -> u32 {
@@ -288,7 +296,7 @@ fn layer_calls(layout: &Q3BatchLayout, kernels: &[Program], l: usize, parity: us
     let d = &layout.dims;
     let ly = &layout.layers[l];
     let b_u = layout.lanes;
-    let (x_in, x_mid, x_out) = (layout.x_buf[l & 1], layout.x_buf[2], layout.x_buf[(l + 1) & 1]);
+    let (x_in, x_mid, x_out) = (layout.rows_into(l), layout.x_buf[2], layout.rows_into(l + 1));
     let (h_in, h_mid, h_out) = (layout.h_buf[l & 1], layout.h_buf[2], layout.h_buf[(l + 1) & 1]);
     let mut groups = Groups::new();
     let mut work = Vec::new();
@@ -346,17 +354,18 @@ fn layer_calls(layout: &Q3BatchLayout, kernels: &[Program], l: usize, parity: us
         let stat_step = 64 * 2 * queries * 4;
         // The pages in view, the first of every buffer of a lane.
         let view = |s: Span, step: u64| s.subspan(0, heads * step);
+        let queries_of = layout.queries_of(l);
         for lane in 0..b_u as usize {
             work.push(kernel(10, &[
                 row(layout.qg_buf, lane, d.qg())?, row(layout.k_proj_buf, lane, d.kv())?, row(layout.v_proj_buf, lane, d.kv())?,
                 ly.qn_w, ly.kn_w, layout.ropes[lane][0], layout.ropes[lane][1], layout.cursors[lane],
-                view(layout.attn_qb[lane], q_step)?, view(ly.k_cache[lane], kv_step)?, view(ly.v_cache[lane], kv_step)?,
+                view(queries_of[lane], q_step)?, view(ly.k_cache[lane], kv_step)?, view(ly.v_cache[lane], kv_step)?,
             ])?);
         }
         groups.push(std::mem::take(&mut work));
         for lane in 0..b_u as usize {
             for h in 0..heads {
-                let (q, k) = (layout.attn_qb[lane].subspan(h * q_step, q_step)?, ly.k_cache[lane].subspan(h * kv_step, kv_step)?);
+                let (q, k) = (queries_of[lane].subspan(h * q_step, q_step)?, ly.k_cache[lane].subspan(h * kv_step, kv_step)?);
                 let c = layout.attn_scores[lane].subspan(h * s_step, s_step)?;
                 work.push(Work::Product(Operation::Fp32(Fp32Gemm::new(
                     d.queries, d.head, KV_CHUNK, BLayout::Nk, bf(q, d.head), bf(k, d.head),
@@ -681,6 +690,27 @@ struct Q3LayerSpans {
     shelves: Vec<[Span; 2]>,
 }
 
+/// The layers whose rows the lanes' readers take after a step: the queries of one with attention, and
+/// the output of one, or of every layer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Tapped {
+    queries: Option<usize>,
+    output: Option<usize>,
+    all: bool,
+}
+
+impl Tapped {
+    pub(super) fn of(plan: Option<&DirectPlan>) -> Self {
+        let layer = |unit: Option<u64>| unit.and_then(|u| usize::try_from(u).ok());
+        plan.map_or_else(Self::default, |p| Self { queries: layer(p.radar_unit()), output: layer(p.probe_unit()), all: p.observes() })
+    }
+
+    /// The layers of `layers` whose output stays.
+    fn outputs(&self, layers: usize) -> Option<Range<usize>> {
+        if self.all { Some(0..layers) } else { self.output.map(|l| l..l + 1) }
+    }
+}
+
 /// Per-lane activation steering buffers inside a multi-lane Qwen3 layout (`None` when `--steer` is off).
 #[derive(Clone, Copy)]
 struct Q3BatchSteer {
@@ -751,17 +781,58 @@ struct Q3BatchLayout {
     attn_stats: Vec<Span>,
     attn_pv: Vec<Span>,
     attn_out: Vec<Span>,
+    /// What the readers take ([`Tapped`]), in buffers of their own: the lanes' query blocks of a layer,
+    /// and the output rows of some, layer after layer. (Of a steered layer the readers take the rows in
+    /// [`Q3BatchSteer::pre_buf`].)
+    tap_q: Option<(usize, Vec<Span>)>,
+    tap_x: Option<(Range<usize>, Span)>,
     steer: Option<Q3BatchSteer>,
     steer_bytes: u64,
 }
 
 impl Q3BatchLayout {
+    /// The rows layer `l` reads, which the one before it left.
+    // TODO(rusty-bends-overhaul): no program of a step writes over the rows a reader takes behind it
+    // once their layer has written them.
+    fn rows_into(&self, l: usize) -> Span {
+        l.checked_sub(1).and_then(|before| self.left(before)).unwrap_or(self.x_buf[l & 1])
+    }
+
+    /// Where layer `l` leaves its output, if that stays.
+    fn left(&self, l: usize) -> Option<Span> {
+        let (layers, rows) = self.tap_x.as_ref().filter(|(layers, _)| layers.contains(&l))?;
+        let each = rows.bytes() / layers.len() as u64;
+        rows.subspan((l - layers.start) as u64 * each, each).ok()
+    }
+
+    /// The lanes' query blocks of attention layer `l`.
+    fn queries_of(&self, l: usize) -> &[Span] {
+        match &self.tap_q {
+            Some((at, blocks)) if *at == l => blocks,
+            _ => &self.attn_qb,
+        }
+    }
+
+    /// The output rows of layer `unit` a step leaves, one of each lane: of a steered layer the rows
+    /// before the steering, as on one lane.
+    fn kept_rows(&self, unit: u64) -> Option<Span> {
+        let l = usize::try_from(unit).ok()?;
+        self.steer.filter(|st| st.layer == l).map(|st| st.pre_buf).or_else(|| self.left(l))
+    }
+
+    /// The queries of each lane in layer `unit` a step leaves. (A block repeats them for every page of
+    /// the keys.)
+    fn kept_queries(&self, unit: u64) -> Option<Vec<Span>> {
+        let (_, blocks) = self.tap_q.as_ref().filter(|(at, _)| *at as u64 == unit)?;
+        let [_, own] = self.dims.attention_blocks();
+        blocks.iter().map(|q| q.subspan(0, own.count * own.row).ok()).collect()
+    }
 
     /// The lanes' own buffers at `base`, beside the load of `one` in `slab`: its weights are theirs.
     /// `tables`: every lane has rotary tables of its own. `kept`: positions a lane keeps a state of.
     // TODO(rusty-bends-overhaul): every weight a step of the lanes reads is a whole weight of the
     // load, and every row of a rotary table inside its table.
-    fn build(d: &Dims, base: u64, capacity: u64, lanes: u32, max_ctx: u32, tables: bool, keep: LaneKeep, one: &Layout, slab: Span) -> Result<Self> {
+    fn build(d: &Dims, base: u64, capacity: u64, lanes: u32, max_ctx: u32, tables: bool, keep: LaneKeep, tapped: Tapped, one: &Layout, slab: Span) -> Result<Self> {
         if !(1..=64).contains(&lanes) || u64::from(max_ctx) != one.context() {
             return Err(format!("{lanes} lanes of {max_ctx} positions on a load of {}", one.context()).into());
         }
@@ -925,7 +996,8 @@ impl Q3BatchLayout {
         let kv0 = al.used;
         let s_bytes = 64u64 * 256 * u64::from(GDN_HV) * 4;
         let cs_bytes = u64::from(QKV_DIM) * 3 * 4;
-        let kv_lane_bytes = u64::from(d.head) * u64::from(KV_CHUNK) * nkv_ch * 2;
+        let [keys, queries] = d.attention_blocks();
+        let kv_lane_bytes = u64::from(nch) * keys.count * u64::from(KV_CHUNK) * keys.row;
         let order = |suffix: &str| -> Vec<usize> {
             let mut at: Vec<_> = (0..d.layers()).filter_map(|l| Some((one.fields.get(&staged(l, suffix))?.offset, l))).collect();
             at.sort_unstable();
@@ -1028,12 +1100,19 @@ impl Q3BatchLayout {
         let gdn_y = take_vec(u64::from(GDN_DL * GDN_HV) * 4)?;
         let gdn_s_ckpt = take_vec(s_bytes)?;
         let gdn_cs_ckpt = take_vec(cs_bytes)?;
-        let attn_qb = take_vec(u64::from(d.head * d.queries) * nkv_ch * 2)?;
+        let attn_qb = take_vec(u64::from(nch) * queries.count * queries.row)?;
         let attn_scores = take_vec(u64::from(KV_CHUNK * d.queries) * nkv_ch * 4)?;
         let attn_probs = take_vec(u64::from(KV_CHUNK * d.queries) * nkv_ch * 2)?;
         let attn_stats = take_vec(64 * 2 * u64::from(d.queries) * nkv_ch * 4)?;
         let attn_pv = take_vec(u64::from(d.head * d.queries) * nkv_ch * 4)?;
         let attn_out = take_vec(u64::from(d.head * d.queries * d.kv_heads) * 4)?;
+        if tapped.queries.is_some_and(|l| d.full.get(l) != Some(&true)) || tapped.output.is_some_and(|l| l >= d.layers()) {
+            return Err(format!("the lanes have no rows for the readers of {tapped:?}").into());
+        }
+        let tap_q = tapped.queries.map(|l| Ok::<_, Error>((l, take_vec(attn_qb[0].bytes())?))).transpose()?;
+        // (a steered layer has the rows its one reader takes already)
+        let stays = tapped.outputs(d.layers()).filter(|of| one.steer_layer.is_none_or(|l| *of != (l..l + 1)));
+        let tap_x = stays.map(|of| Ok::<_, Error>((of.clone(), al.take(of.len() as u64 * b * h * 2)?))).transpose()?;
 
         let steer0 = al.used;
         let steer = if let Some(layer) = one.steer_layer {
@@ -1116,9 +1195,66 @@ impl Q3BatchLayout {
             attn_stats,
             attn_pv,
             attn_out,
+            tap_q,
+            tap_x,
             steer,
             steer_bytes,
         })
+    }
+}
+
+/// Where the lanes' readers find the rows of a step, which all lanes take together, one row each.
+struct StepRows<'a> {
+    hbm: ResidentBuffer,
+    layout: &'a Q3BatchLayout,
+    /// The load's own buffers, where every prompt is read, and the model they are of.
+    one: (ResidentBuffer, &'a Layout),
+    model: &'a TapModel,
+}
+
+type Place<T = View> = std::result::Result<T, String>;
+
+impl TapSource for StepRows<'_> {
+    fn widths(&self) -> Vec<u32> {
+        vec![]
+    }
+
+    fn hidden(&self, unit: u64, lane: usize, _: u32, _: bool) -> Place {
+        Err(format!("lane {lane} runs layer {unit} with the others alone"))
+    }
+
+    fn query(&self, unit: u64, lane: usize, rows: u32, odd: bool) -> Place {
+        self.hidden(unit, lane, rows, odd)
+    }
+
+    fn keys(&self, unit: u64, lane: usize) -> Place {
+        let keys = usize::try_from(unit).ok().and_then(|l| self.layout.layers.get(l)?.k_cache.get(lane).copied());
+        Ok((self.hbm, keys.ok_or_else(|| format!("lane {lane} has no keys of layer {unit}"))?))
+    }
+
+    fn attention_blocks(&self, _: u64) -> Place<[Blocks; 2]> {
+        let own = self.layout.dims.attention_blocks();
+        if own != self.one.1.attention_blocks() {
+            return Err("a lane keeps its keys in another order than the load its prompts are read in".into());
+        }
+        Ok(own)
+    }
+
+    fn staged_keys(&self, unit: u64) -> Place<Option<View>> {
+        super::nic::keys_of(self.one.1, self.one.0, self.model, unit).map(Some)
+    }
+
+    fn shared(&self) -> Vec<u32> {
+        vec![1]
+    }
+
+    fn hidden_of_all(&self, unit: u64, _: u32) -> Place {
+        Ok((self.hbm, self.layout.kept_rows(unit).ok_or_else(|| format!("the output of layer {unit} is not kept"))?))
+    }
+
+    fn query_of_all(&self, unit: u64, _: u32) -> Place<Vec<View>> {
+        let blocks = self.layout.kept_queries(unit).ok_or_else(|| format!("the queries of layer {unit} are not kept"))?;
+        Ok(blocks.into_iter().map(|q| (self.hbm, q)).collect())
     }
 }
 
@@ -1294,6 +1430,7 @@ pub(super) struct Plan {
     tables: bool,
     /// What the lanes keep of their prompts.
     keep: LaneKeep,
+    tapped: Tapped,
     /// The page counts their attention has programs for: the whole context and the first of the
     /// shorter ones ([`page_counts`]).
     views: Vec<u32>,
@@ -1308,8 +1445,9 @@ pub(super) struct Plan {
 
 impl Plan {
     /// The lanes `cfg` asks for beside the load `one` of the same context (`None`: it has one), and
-    /// the same plan with fewer shorter views of the attention, down to none.
-    pub(super) fn of(cfg: &EngineConfig, model: &ModelSpec, one: &Layout) -> Result<Vec<Self>> {
+    /// the same plan with fewer shorter views of the attention, down to none. `tapped`: what their
+    /// readers take.
+    pub(super) fn of(cfg: &EngineConfig, model: &ModelSpec, one: &Layout, tapped: Tapped) -> Result<Vec<Self>> {
         if cfg.lanes <= 1 {
             return Ok(vec![]);
         }
@@ -1324,7 +1462,7 @@ impl Plan {
         let base = PLAN_BASE + one.bytes.next_multiple_of(1 << 30);
         let mut keep = LaneKeep::of(cfg, chunk_rows(one));
         keep.slots = keep.slots.min(KEPT);
-        let layout = Q3BatchLayout::build(&dims, base, PLAN_END.saturating_sub(base), lanes, max_ctx, tables, keep, one, slab)
+        let layout = Q3BatchLayout::build(&dims, base, PLAN_END.saturating_sub(base), lanes, max_ctx, tables, keep, tapped, one, slab)
             .map_err(|e| format!("they take more than 1 TiB of HBM ({e})"))?;
         let total = layout.total_bytes.next_multiple_of(4096);
         let shelves = layout.shelves[2];
@@ -1379,6 +1517,7 @@ impl Plan {
                 max_ctx,
                 tables,
                 keep,
+                tapped,
                 views: counts[..n].iter().chain(counts.last()).copied().collect(),
                 bytes,
                 steer_bytes,
@@ -1458,12 +1597,16 @@ impl Lanes {
         slots: &[Slots],
         one: &Layout,
         slab: Span,
+        clear: &super::clear::Reset,
     ) -> Result<Self> {
         let (d, bound) = (&plan.dims, &ready.texts);
         let kernels = bound.programs;
         let before = session.free_command_pages();
         let hbm = session.alloc_hbm_aligned(plan.total(), 4096)?;
-        let layout = Q3BatchLayout::build(d, hbm.address(), hbm.bytes(), plan.lanes, plan.max_ctx, plan.tables, plan.keep, one, slab)?;
+        // A step reads the pages its longest lane fills, of the shorter ones too.
+        // TODO(rusty-bends-overhaul): no program reads a byte of the lanes that neither this nor a step wrote.
+        clear.zero(session, [hbm.span()])?;
+        let layout = Q3BatchLayout::build(d, hbm.address(), hbm.bytes(), plan.lanes, plan.max_ctx, plan.tables, plan.keep, plan.tapped, one, slab)?;
         let first = slots.first().ok_or("lanes without kernels")?;
         let launch = |b: &g2cf_exec::runtime::dag::DagBinder<'_>, at: usize, spans: &[Span], after: Vec<usize>| -> Result<Node> {
             Ok(Node { op: Operation::Tpc(bound.launch(b, first[at], &kernels[first[at]].args(spans)?)?), after })
@@ -1516,6 +1659,13 @@ impl Lanes {
             plan.commands.command_pages,
         );
         Ok(Self { hbm, layout, embed, layers, views, readout, stage, kept })
+    }
+
+    /// Starts the readers of `plan` beside the load `one` of `checkpoint`, before the first program.
+    pub(super) fn readers(&self, plan: DirectPlan, one: (ResidentBuffer, &Layout), checkpoint: &Path, session: &mut DagSession, arcs: &VerifiedArcs) -> Place<LaneTaps> {
+        let (model, d) = (plan.model().clone(), &self.layout.dims);
+        let watched = Model::dense(checkpoint, if d.fp8 { "FP8" } else { "BF16" }, d.layers(), model.hidden_stride);
+        LaneTaps::bind(plan, &StepRows { hbm: self.hbm, layout: &self.layout, one, model: &model }, watched, session, arcs)
     }
 }
 
@@ -1572,7 +1722,7 @@ impl<'r> Pictures<'r> {
     }
 
     /// See [`LaneInputs::prepare`].
-    fn prepare(&mut self, lane: usize, at: std::ops::Range<usize>, card: impl FnMut(&[Arc<PreparedImage>]) -> std::result::Result<Vec<Vec<u16>>, Fault>) -> Result<bool> {
+    fn prepare(&mut self, lane: usize, at: Range<usize>, card: impl FnMut(&[Arc<PreparedImage>]) -> std::result::Result<Vec<Vec<u16>>, Fault>) -> Result<bool> {
         let ends = self.images.inputs.prepare(lane, at, card).map_err(Fault::of_lane)?;
         self.fill(lane)?;
         Ok(ends)
@@ -1611,7 +1761,8 @@ struct Engine<'r, 'a> {
     pictures: Option<Pictures<'r>>,
     /// The lane whose rows the last tile left in the staging.
     staged: Option<usize>,
-    /// Optional per-lane activation steering state (`None` when `--steer` is not configured:
+    /// What reads the steps beside the lanes.
+    taps: Option<&'r mut LaneTaps>,
     /// Optional per-lane activation steering (`--steer`; `None` when steering is not configured:
     /// zero allocations, zero per-admission writes, and zero per-step diagnostic checks on the off path).
     steer: Option<(
@@ -1629,7 +1780,7 @@ pub(super) struct Server<'r, 'a> {
 
 impl<'r, 'a> Server<'r, 'a> {
     /// `runner`: the loaded target, its weights uploaded.
-    pub(super) fn new(runner: &'r mut Runner<'a>, lanes: Lanes, load: &'r super::engine::Load, pictures: Option<Pictures<'r>>, ledger: [u64; 5]) -> Result<Self> {
+    pub(super) fn new(runner: &'r mut Runner<'a>, lanes: Lanes, load: &'r super::engine::Load, pictures: Option<Pictures<'r>>, taps: Option<&'r mut LaneTaps>, ledger: [u64; 5]) -> Result<Self> {
         let (model, rope) = (&load.model, &load.rope);
         let n = lanes.layout.lanes;
         let own = lanes.layout.ropes[0][0].address() >= lanes.hbm.address();
@@ -1648,6 +1799,7 @@ impl<'r, 'a> Server<'r, 'a> {
             requests: 0,
             pictures,
             staged: None,
+            taps,
             steer: None,
             lanes,
         };
@@ -1811,7 +1963,7 @@ impl Engine<'_, '_> {
     }
 
     /// Writes `rows` of lane `lane`'s own rotary tables: the positions of its request.
-    fn positions(&mut self, lane: usize, form: Positions, rows: std::ops::Range<usize>) -> Result<()> {
+    fn positions(&mut self, lane: usize, form: Positions, rows: Range<usize>) -> Result<()> {
         let hbm = self.lanes.hbm;
         let at = self.lanes.layout.ropes[lane].map(|t| t.address() - hbm.address());
         let tables = runtime::Tables { buffer: hbm, at, limit: self.lanes.layout.max_ctx.into() };
@@ -2034,8 +2186,7 @@ impl LaneEngine for Engine<'_, '_> {
         let last = self.runner.s.download_range(self.runner.slab, row, bytes)?;
         let to = self.lanes.layout.h_buf[self.lanes.layout.dims.layers() & 1].subspan(lane as u64 * bytes, bytes)?;
         self.upload(to, &last)?;
-        self.runner.s.run_streamed(&self.lanes.readout)?;
-        Ok(())
+        run_one(self.runner.s, &self.lanes.readout)
     }
 
     fn prompt_dropped(&mut self, lane: usize) {
@@ -2062,17 +2213,17 @@ impl LaneEngine for Engine<'_, '_> {
             self.upload(self.lanes.layout.cursors[lane], &row.to_le_bytes())?;
         }
         let s = &mut *self.runner.s;
-        s.run_streamed(&self.lanes.embed)?;
+        run_one(s, &self.lanes.embed)?;
         let view = view_of(self.lanes.views.iter().map(|v| v.0), &at).ok_or("a lane past its context")?;
         for (l, full) in self.lanes.layout.dims.full.iter().enumerate() {
             let programs = if *full { &self.lanes.views[view].1[l] } else { &self.lanes.layers[l][self.parity] };
             for dag in programs {
-                s.run_streamed(dag)?;
+                run_one(s, dag)?;
             }
         }
         self.parity ^= 1;
         if need_logits {
-            s.run_streamed(&self.lanes.readout)?;
+            run_one(s, &self.lanes.readout)?;
         }
         if self.steer.as_ref().is_some_and(|(_, st)| st.should_verify()) {
             if let Some(st_layout) = self.lanes.layout.steer {
@@ -2087,6 +2238,12 @@ impl LaneEngine for Engine<'_, '_> {
             }
         }
         Ok(())
+    }
+
+    fn tell(&mut self, event: LaneEvent<'_>) {
+        if let Some(taps) = &mut self.taps {
+            taps.told(self.runner.s, event, StepPlanes::Shared(1));
+        }
     }
 
     fn argmax_batch(&mut self) -> Result<Vec<u32>> {
@@ -2302,7 +2459,11 @@ fn run_guarded(args: &[String]) -> std::result::Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{lane_media::LaneEncoder, qwen3::direct::{engine::{lanes_config, Proposals}, runtime, tests::{model, model_8b}}};
+    use crate::engine::{
+        insight::direct::Lanes as Of,
+        lane_media::LaneEncoder,
+        qwen3::{direct::{engine::{lanes_config, Proposals}, runtime, tests::{model, model_8b}}, tap_model},
+    };
 
     fn config(lanes: u32, ctx: u32) -> EngineConfig {
         let mut cfg = EngineConfig::new("m".into(), "k".into());
@@ -2320,10 +2481,106 @@ mod tests {
     const KEEP: LaneKeep = LaneKeep { slots: KEPT, shelves: 2, rows: 4096 };
 
     fn built(spec: &ModelSpec, lanes: u32, ctx: u32, tables: bool) -> (Q3BatchLayout, Layout, Span) {
+        built_for(spec, lanes, ctx, tables, Tapped::default())
+    }
+
+    fn built_for(spec: &ModelSpec, lanes: u32, ctx: u32, tables: bool, tapped: Tapped) -> (Q3BatchLayout, Layout, Span) {
         let (one, slab) = shared(spec, ctx);
         let base = PLAN_BASE + one.bytes.next_multiple_of(1 << 30);
-        let l = Q3BatchLayout::build(&Dims::of(spec).unwrap(), base, PLAN_END - base, lanes, ctx, tables, KEEP, &one, slab).unwrap();
+        let l = Q3BatchLayout::build(&Dims::of(spec).unwrap(), base, PLAN_END - base, lanes, ctx, tables, KEEP, tapped, &one, slab).unwrap();
         (l, one, slab)
+    }
+
+    /// The plan of the readers of `lanes` lanes.
+    fn readers(spec: &ModelSpec, lanes: u32, ctx: u32) -> DirectPlan {
+        let n = lanes.into();
+        DirectPlan::planned_lanes(tap_model(spec, spec.kv_dtype), ctx.into(), Of { count: n, rows: n }, true, true, false).unwrap()
+    }
+
+    /// The buffers a call reads and the ones it writes.
+    fn ends(texts: &Texts, call: &Work) -> [Vec<Span>; 2] {
+        match call {
+            Work::Product(_, [a, b, c]) => [vec![*a, *b], vec![*c]],
+            Work::Kernel(slot, args) => {
+                let views = texts.programs[*slot].sig.ops.iter().zip(args);
+                let (w, r): (Vec<_>, Vec<_>) = views.partition(|(op, _)| matches!(op, Output(_)));
+                [r, w].map(|v| v.iter().map(|x| x.1.buffer).collect())
+            }
+            Work::Cast(_, _, [x, table, y]) => [vec![x.buffer, table.buffer], vec![y.buffer]],
+        }
+    }
+
+    /// The readers of the lanes take what one layer of a step leaves in buffers of their own, which no
+    /// other call of the step writes; without readers the lanes have none.
+    #[test]
+    fn the_rows_of_the_lanes_are_where_their_readers_look() {
+        for (spec, lanes, ctx) in [(model(false).0, 4, 16_384), (model(true).0, 2, 4096), (model_8b().0, 3, 8192), (model_8b().0, 64, 4096)] {
+            let (d, plan) = (Dims::of(&spec).unwrap(), readers(&spec, lanes, ctx));
+            let (radar, probe) = (plan.radar_unit().unwrap(), plan.probe_unit().unwrap());
+            let (query_row, hidden_row) = plan.row_bytes();
+            let l = built_for(&spec, lanes, ctx, false, Tapped::of(Some(&plan))).0;
+            let bare = built(&spec, lanes, ctx, false).0;
+            let (rows, queries) = (l.kept_rows(probe).unwrap(), l.kept_queries(radar).unwrap());
+            assert_eq!((rows.bytes(), queries.len()), (u64::from(lanes) * hidden_row, lanes as usize));
+            assert!(queries.iter().all(|q| q.bytes() == query_row));
+            plan.check_keys(&l.layers[radar as usize].k_cache).unwrap();
+            assert!(bare.kept_rows(probe).is_none() && bare.kept_queries(radar).is_none() && l.kept_rows(probe + 1).is_none());
+            let own = rows.bytes() + l.queries_of(radar as usize).iter().map(|q| q.bytes()).sum::<u64>();
+            assert_eq!(l.total_bytes - bare.total_bytes, own);
+            let mut texts = Texts::new();
+            texts.unread = true;
+            let counts = page_counts(ctx / KV_CHUNK);
+            let paged = load_kernels(&mut texts, &d, lanes, ctx, &counts, false, Path::new("")).unwrap();
+            for (&pages, slots) in counts.iter().zip(&paged) {
+                let mut users = [vec![], vec![], vec![], vec![]];
+                for at in 0..d.layers() {
+                    for call in layer_calls(&l, &texts.programs, at, 0, slots, pages).unwrap().iter().flatten() {
+                        let [r, w] = ends(&texts, call);
+                        let hits = |of: &[Span], s: &[Span]| of.iter().any(|a| s.iter().any(|b| a.overlaps(*b)));
+                        let kept = [(&w, &[rows][..]), (&r, &[rows]), (&w, &queries), (&r, &queries)];
+                        kept.iter().zip(&mut users).filter(|((of, s), _)| hits(of, s)).for_each(|(_, u)| u.push(at as u64));
+                    }
+                }
+                users.iter_mut().for_each(Vec::dedup);
+                assert_eq!(users, [vec![probe], vec![probe + 1], vec![radar], vec![radar]], "{lanes} lanes of {ctx} over {pages} pages");
+            }
+        }
+        // no rows of a layer without attention, or of none
+        let (one, slab) = shared(&model(false).0, 4096);
+        let (d, base) = (Dims::of(&model(false).0).unwrap(), PLAN_BASE + one.bytes.next_multiple_of(1 << 30));
+        for tapped in [Tapped { queries: Some(0), ..Tapped::default() }, Tapped { output: Some(64), ..Tapped::default() }] {
+            let refused = Q3BatchLayout::build(&d, base, PLAN_END - base, 2, 4096, false, KEEP, tapped, &one, slab).err().unwrap();
+            assert!(refused.to_string().contains("no rows for the readers"), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_watched_load_keeps_the_rows_of_every_layer() {
+        for (spec, lanes, ctx) in [(model(false).0, 4, 16_384), (model(true).0, 2, 4096), (model_8b().0, 3, 8192)] {
+            let d = Dims::of(&spec).unwrap();
+            let l = built_for(&spec, lanes, ctx, false, Tapped { all: true, ..Tapped::default() }).0;
+            let rows: Vec<Span> = (0..d.layers() as u64).map(|unit| l.kept_rows(unit).unwrap()).collect();
+            let each = u64::from(lanes * d.hidden) * 2;
+            // (one behind the other: a row of all of them is one transfer)
+            assert!(rows.iter().all(|r| r.bytes() == each) && rows.windows(2).all(|r| r[0].address() + each == r[1].address()));
+            assert!(l.kept_rows(d.layers() as u64).is_none());
+            assert_eq!(l.total_bytes - built(&spec, lanes, ctx, false).0.total_bytes, each * d.layers() as u64);
+            let mut texts = Texts::new();
+            texts.unread = true;
+            let counts = page_counts(ctx / KV_CHUNK);
+            let paged = load_kernels(&mut texts, &d, lanes, ctx, &counts, false, Path::new("")).unwrap();
+            let (&pages, slots) = counts.iter().zip(&paged).last().unwrap();
+            for at in 0..d.layers() {
+                let mut users = [std::collections::BTreeSet::new(), std::collections::BTreeSet::new()];
+                for call in layer_calls(&l, &texts.programs, at, 0, slots, pages).unwrap().iter().flatten() {
+                    for (of, users) in ends(&texts, call).iter().zip(&mut users) {
+                        users.extend((0..rows.len()).filter(|&i| of.iter().any(|s| s.overlaps(rows[i]))));
+                    }
+                }
+                let [read, written] = users.map(|u| u.into_iter().collect::<Vec<_>>());
+                assert_eq!((read, written), (at.checked_sub(1).into_iter().collect(), vec![at]), "layer {at} of {lanes} lanes");
+            }
+        }
     }
 
     #[test]
@@ -2458,15 +2715,7 @@ mod tests {
                     assert!(calls.len() <= CALLS, "{lanes} lanes of {ctx}: {}", calls.len());
                     let mut written: Vec<Span> = Vec::new();
                     for call in calls {
-                        let (reads, writes): (Vec<Span>, Vec<Span>) = match call {
-                            Work::Product(_, [a, b, c]) => (vec![*a, *b], vec![*c]),
-                            Work::Kernel(slot, args) => {
-                                let views = texts.programs[*slot].sig.ops.iter().zip(args);
-                                let (w, r): (Vec<_>, Vec<_>) = views.partition(|(op, _)| matches!(op, Output(_)));
-                                (r.iter().map(|x| x.1.buffer).collect(), w.iter().map(|x| x.1.buffer).collect())
-                            }
-                            Work::Cast(_, _, [x, table, y]) => (vec![x.buffer, table.buffer], vec![y.buffer]),
-                        };
+                        let [reads, writes] = ends(&texts, call);
                         let mut waits = 0;
                         for r in reads {
                             let from: Vec<_> = written.iter().filter(|w| w.overlaps(r)).collect();
@@ -2505,7 +2754,7 @@ mod tests {
         for (spec, lanes, ctx, took) in [(&narrow, 4, 4096, 571), (&narrow, 2, 40_960, 2911), (&wide, 4, 16_384, 1426)] {
             let cfg = config(lanes, ctx);
             let (one, _) = shared(spec, ctx);
-            let plans = Plan::of(&cfg, spec, &one).unwrap();
+            let plans = Plan::of(&cfg, spec, &one, Tapped::default()).unwrap();
             let p = &plans[0];
             assert!((took..2 * took).contains(&p.commands.command_pages), "{lanes} x {ctx}: {:?}", p.commands);
             assert_eq!(plans.len(), page_counts(ctx / KV_CHUNK).len());
@@ -2521,16 +2770,22 @@ mod tests {
             assert_eq!([0, 1, 2].map(|i| with[i] - without[i]), [0, p.bytes[0], p.bytes[1]]);
             // Shelves are billed on top, in memory and in command pages, and change nothing else.
             let told = |rows| EngineConfig { park_told: Some((2, rows)), prefix_slots: 1, ..cfg.clone() };
-            let bare = &Plan::of(&EngineConfig { prefix_slots: 1, ..cfg.clone() }, spec, &one).unwrap()[0];
-            let shelved = &Plan::of(&told(1000), spec, &one).unwrap()[0];
+            let bare = &Plan::of(&EngineConfig { prefix_slots: 1, ..cfg.clone() }, spec, &one, Tapped::default()).unwrap()[0];
+            let shelved = &Plan::of(&told(1000), spec, &one, Tapped::default()).unwrap()[0];
             assert_eq!((shelved.bytes[0], shelved.bytes[1]), (bare.bytes[0], bare.bytes[1]));
             assert!(shelved.bytes[3] >= 2 * shelved.keep.rows * row);
             let pages = shelved.commands.command_pages - bare.commands.command_pages;
             assert!((1..=64).contains(&pages), "{lanes} x {ctx}: two shelves of {} rows take {pages} pages", shelved.keep.rows);
             let parked = runtime::plans(&told(1000), spec, &Proposals::Plain, false, Some(false)).unwrap();
             assert_eq!(parked[0].part_bytes("kv-park"), shelved.bytes[3]);
+            // So are the lanes' readers, with the rows kept for them (a plan ends on a whole page).
+            let taps = readers(spec, lanes, ctx);
+            let [with, without] = [Some(&taps), None].map(|t| runtime::lanes_plan(&cfg, spec, &one, None, t).unwrap().total_bytes());
+            let tapped = &Plan::of(&cfg, spec, &one, Tapped::of(Some(&taps))).unwrap()[0];
+            assert!((0..4096).contains(&(with - without - (taps.hbm_bytes() + tapped.total() - p.total()))));
+            assert!(tapped.total() > p.total() && tapped.commands.command_pages == p.commands.command_pages);
         }
-        assert!(Plan::of(&config(1, 4096), &narrow, &shared(&narrow, 4096).0).unwrap().is_empty());
+        assert!(Plan::of(&config(1, 4096), &narrow, &shared(&narrow, 4096).0, Tapped::default()).unwrap().is_empty());
         // the worker is told the shelves the lanes were settled with
         let told = EngineConfig { park_told: Some((3, 65_536)), ..config(2, 65_536) };
         assert_eq!(super::super::park_told(&told, false).unwrap(), (3, 65_536));
@@ -2658,7 +2913,7 @@ mod tests {
         for (lanes, ctx) in [(4, 16_384), (2, 131_072)] {
             let (one, _) = shared(&spec, ctx);
             let images = EngineConfig { vision_max_patches: 4096, ..config(lanes, ctx) };
-            let plan = |cfg: &EngineConfig, vs| runtime::lanes_plan(cfg, &spec, &one, vs).unwrap();
+            let plan = |cfg: &EngineConfig, vs| runtime::lanes_plan(cfg, &spec, &one, vs, None).unwrap();
             let text = plan(&config(lanes, ctx), None);
             assert_eq!(plan(&images, None).totals(), text.totals(), "a load that takes text alone");
             let card = plan(&images, Some(&vs));
@@ -2736,6 +2991,9 @@ mod tests {
         }
         let c = lanes_config(&EngineConfig { prefix_slots: 0, ..asked.clone() }, 42 << 30, plan).unwrap();
         assert_eq!((c.direct_tall, c.prefix_slots), (Some(true), 0));
+        // (the readers of the lanes are planned from the probes file)
+        let read = |c: &EngineConfig| c.probes_file.as_ref().map_or(Err("no probes".into()), |_| plan(c));
+        assert!(lanes_config(&EngineConfig { probes_file: Some("p".into()), ..asked.clone() }, 45 << 30, read).unwrap().probes_file.is_some());
         // A worker, which is told the positions and the shelves alone, settles what its parent did.
         let shelved = |c: &EngineConfig| Ok(plan(c)? + (c.park_told.unwrap_or_default().0 << 30));
         for (card, shelves) in [(48, 3), (60, 8), (45, 0), (42, 0)] {
@@ -2760,18 +3018,22 @@ mod tests {
     /// adds zero HBM/pages/windows when off, and bills `steer-workspace` cleanly when on.
     #[test]
     fn steered_q3_lanes_preserve_strict_ssa_and_bill_buffers_on_bf16_and_fp8() {
-        for (spec, lanes, ctx, sl) in [
-            (model(false).0, 4u32, 4096u32, 3usize),
-            (model(true).0, 4, 4096, 3),
-            (model_8b().0, 4, 4096, 12),
-            (ModelSpec { fp8_weights: true, ..model_8b().0 }, 4, 4096, 12),
+        // (with a reader of the steered layer, whose rows need no place of their own, or with every layer watched)
+        for (spec, lanes, ctx, sl, all) in [
+            (model(false).0, 4u32, 4096u32, 3usize, false),
+            (model(true).0, 4, 4096, 3, true),
+            (model_8b().0, 4, 4096, 12, true),
+            (ModelSpec { fp8_weights: true, ..model_8b().0 }, 4, 4096, 12, false),
         ] {
             let d = &Dims::of(&spec).unwrap();
             let one_plain = Proposals::Plain.layout_observed_steered(&spec, ctx.into(), false, false, false, None).unwrap().1;
             let one_steer = Proposals::Plain.layout_observed_steered(&spec, ctx.into(), false, false, false, Some(sl)).unwrap().1;
             let cfg = config(lanes, ctx);
-            let p_plain = &Plan::of(&cfg, &spec, &one_plain).unwrap()[0];
-            let p_steer = &Plan::of(&cfg, &spec, &one_steer).unwrap()[0];
+            let tapped = Tapped { queries: None, output: Some(sl), all };
+            let p_plain = &Plan::of(&cfg, &spec, &one_plain, Tapped::default()).unwrap()[0];
+            let p_steer = &Plan::of(&cfg, &spec, &one_steer, tapped).unwrap()[0];
+            let bare = Plan::of(&cfg, &spec, &one_steer, Tapped::default()).unwrap()[0].total();
+            assert_eq!(p_steer.total() > bare, all);
             assert_eq!(p_plain.steer_bytes, 0);
             assert!(p_steer.steer_bytes > 0);
             assert_eq!(p_plain.bytes[0], p_steer.bytes[0]);
@@ -2782,8 +3044,10 @@ mod tests {
             // Verify strict SSA at the steered layer: every output span written once, disjoint from inputs.
             let slab = Arena::hbm(PLAN_BASE, one_steer.bytes).unwrap().backing();
             let base = PLAN_BASE + one_steer.bytes.next_multiple_of(1 << 30);
-            let layout = Q3BatchLayout::build(d, base, PLAN_END - base, lanes, ctx, false, KEEP, &one_steer, slab).unwrap();
-            assert_eq!(layout.steer.map(|s| s.layer), Some(sl));
+            let layout = Q3BatchLayout::build(d, base, PLAN_END - base, lanes, ctx, false, KEEP, tapped, &one_steer, slab).unwrap();
+            let steer = layout.steer.unwrap();
+            let kept = [sl, sl + 1].map(|l| layout.kept_rows(l as u64));
+            assert_eq!((steer.layer, kept, kept[1].is_some()), (sl, [Some(steer.pre_buf), layout.left(sl + 1)], all));
             let mut texts = Texts::new();
             texts.unread = true;
             let counts = page_counts(ctx / KV_CHUNK);
@@ -2815,6 +3079,17 @@ mod tests {
                 }
             }
             assert!(saw_steer, "expected gaudium_steer call in layer {sl}");
+            // The next layer reads the steered rows, and nothing behind the steering writes over what the readers take.
+            assert_ne!(layout.rows_into(sl + 1), steer.pre_buf);
+            let next = layer_calls(&layout, &texts.programs, sl + 1, 0, &paged[0], 1).unwrap();
+            for call in next.iter().flatten() {
+                let writes: Vec<Span> = match call {
+                    Work::Product(_, [_, _, c]) => vec![*c],
+                    Work::Kernel(slot, args) => texts.programs[*slot].sig.ops.iter().zip(args).filter(|(op, _)| matches!(op, Output(_))).map(|x| x.1.buffer).collect(),
+                    Work::Cast(_, _, [_, _, y]) => vec![y.buffer],
+                };
+                assert!(writes.iter().all(|w| !w.overlaps(steer.pre_buf)));
+            }
         }
     }
 }

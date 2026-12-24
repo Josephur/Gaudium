@@ -49,14 +49,14 @@ fn unrequested_and_unsupported_taps_consume_nothing() {
     let m = example(KvK8v4);
     assert!(DirectPlan::new(m.clone(), 4096, 1, None).unwrap().is_none());
     assert!(super::super::radar_shape(&m, 4096, 1, fw::CAPS).is_err());
-    assert!(DirectPlan::from_selection(m.clone(), 4096, 1, None, None, None, false).is_err());
-    let only = DirectPlan::from_selection(m.clone(), 4096, 1, None, None, None, true).unwrap();
+    assert!(DirectPlan::from_selection(m.clone(), 4096, Lanes::ONE, None, None, None, false).is_err());
+    let only = DirectPlan::from_selection(m.clone(), 4096, Lanes::ONE, None, None, None, true).unwrap();
     assert!(only.observe);
     assert_eq!(only.hbm_bytes(), 0);
     assert!(only.check_keys(&[]).is_ok());
     assert!(only.names().hidden.is_none() && only.names().query.is_none());
     let set = super::super::probes_shape(&m, Arc::new(probes())).unwrap();
-    let plan = DirectPlan::from_selection(m, 4096, 1, None, Some(set), None, false).unwrap();
+    let plan = DirectPlan::from_selection(m, 4096, Lanes::ONE, None, Some(set), None, false).unwrap();
     assert_eq!(plan.names().hidden.as_deref(), Some("L59_out"));
     assert!(plan.names().query.is_none() && plan.names().kcache.is_none());
     assert!(plan.check_keys(&[]).is_ok());
@@ -74,7 +74,7 @@ fn both_qk_precisions_match_the_live_planes_and_own_separate_lane_caches() {
         );
         assert_eq!(super::super::core_shape(&m, 256).elem, elem as usize);
         let plan =
-            DirectPlan::from_selection(m, 131072, 2, Some(radar), Some(Arc::new(probes())), None, false)
+            DirectPlan::from_selection(m, 131072, Lanes { count: 2, ..Lanes::ONE }, Some(radar), Some(Arc::new(probes())), None, false)
                 .unwrap();
         assert_eq!(plan.names().query.as_deref(), Some("L51_qb"));
         assert_eq!(plan.names().kcache.as_deref(), Some("L51_kcache"));
@@ -85,6 +85,10 @@ fn both_qk_precisions_match_the_live_planes_and_own_separate_lane_caches() {
         plan.check_keys(&[a, b]).unwrap();
         assert!(plan.check_keys(&[a, a]).is_err());
         assert!(plan.check_keys(&[a]).is_err());
+        // (the caches their prompts are read in)
+        let staging = span(HBM + 2 * bytes, bytes);
+        plan.check_keys(&[a, b, staging]).unwrap();
+        assert!(plan.check_keys(&[a, b, b]).is_err() && plan.check_keys(&[a, b, staging, span(HBM + 3 * bytes, bytes)]).is_err());
         assert!(plan
             .check_keys(&[a, span(HBM + bytes, bytes - CACHE_LINE)])
             .is_err());
@@ -105,6 +109,61 @@ fn both_qk_precisions_match_the_live_planes_and_own_separate_lane_caches() {
             .window(span(start, plan.hbm_bytes() - CACHE_LINE))
             .is_err());
     }
+}
+
+/// Keys and queries whose rows hold every head side by side have the bytes of those with a block for each
+/// head, so only what the layout says of them tells the two apart.
+#[test]
+fn rows_of_another_order_are_refused_and_never_read_as_the_radars() {
+    for (dtype, elem) in [(KvBf16, 2), (KvFp8, 1)] {
+        let m = example(dtype);
+        let apart = [Blocks { count: 4, row: 256 * elem }, Blocks { count: 24, row: 256 * elem }];
+        let beside = [Blocks { count: 1, row: 4 * 256 * elem }; 2];
+        let plan = |m: TapModel| DirectPlan::planned(m, 8192, true, true, false).unwrap();
+        let (own, joint) = (plan(m.clone()), plan(TapModel { nkv: 1, gq: 1, dh: 4 * 256, ..m.clone() }));
+        own.reads(apart).unwrap();
+        joint.reads(beside).unwrap();
+        for (plan, lie) in [
+            (&own, beside),
+            (&joint, apart),
+            // the queries of the one beside the keys of the other
+            (&own, [beside[0], apart[1]]),
+            (&own, [apart[0], beside[1]]),
+            (&joint, [beside[0], apart[1]]),
+            (&joint, [apart[0], beside[1]]),
+        ] {
+            let e = plan.reads(lie).unwrap_err();
+            assert!(e.contains("the context radar would read") && e.contains(m.family), "{e}");
+        }
+    }
+}
+
+#[test]
+fn the_lines_of_a_watched_load_of_several_lanes_lie_behind_everything_else() {
+    let m = example(KvBf16);
+    let plan = |lanes, radar: bool, asks: bool, observe| {
+        let radar = radar.then(|| super::super::radar_shape(&m, 32_768, lanes, 0).unwrap());
+        let rows = Lanes { count: lanes, rows: lanes };
+        DirectPlan::from_selection(m.clone(), 32_768, rows, radar, asks.then(|| Arc::new(probes())), None, observe).unwrap()
+    };
+    for lanes in [2, 4, 16] {
+        for (radar, asks) in [(false, false), (true, false), (false, true), (true, true)] {
+            let watched = plan(lanes, radar, asks, true).layout;
+            let [at, bytes] = watched.lines.unwrap();
+            assert_eq!((bytes, at + bytes), (lanes * u64::from(fw::OBS_STRIDE), watched.bytes));
+            if radar || asks {
+                let bare = plan(lanes, radar, asks, false).layout;
+                assert!(bare.lines.is_none());
+                // (every other byte lies where it does without them)
+                assert_eq!((bare.weights, bare.staging, bare.ring, bare.bytes), (watched.weights, watched.staging, watched.ring, at));
+            } else {
+                assert_eq!((at, watched.ring), (0, None), "it needs nothing else");
+            }
+        }
+    }
+    // the reader of one lane takes the rows where they are
+    let one = DirectPlan::from_selection(m.clone(), 32_768, Lanes::ONE, None, Some(Arc::new(probes())), None, true).unwrap();
+    assert!(one.layout.lines.is_none());
 }
 
 #[test]

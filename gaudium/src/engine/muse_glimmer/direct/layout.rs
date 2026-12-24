@@ -7,6 +7,7 @@ use super::{
     SWA_RING, VOCAB, VOCAB_PAD,
 };
 use crate::engine::direct_select::{SelectGeometry, SelectScratch, SelectWeights, DEFAULT_CHUNKS};
+use crate::engine::insight::direct::Blocks;
 use g2cf_exec::arena::{Arena, Span, CACHE_LINE};
 
 /// Active query rows per KV head for queries-as-rows paged decode (zero dead padding):
@@ -44,6 +45,13 @@ pub(super) struct LayerSpans<S = Span> {
     pub(super) k_cache: Span,
     pub(super) v_cache: Span,
 }
+
+/// How the keys of a full layer lie in every run of positions, and the queries of a step: each head has
+/// a block of its own ([`LayerSpans::k_page`]).
+pub(super) const ATTENTION_BLOCKS: [Blocks; 2] = {
+    let row = HEAD_DIM as u64 * 2;
+    [Blocks { count: N_KV_HEADS as u64, row }, Blocks { count: Q_DIM as u64 / HEAD_DIM as u64, row }]
+};
 
 impl LayerSpans {
     /// Bytes of the V of as many tokens as have `k` bytes of K (BF16 values take as many, FP8 values half).
@@ -157,9 +165,25 @@ pub(super) struct Kept {
 }
 
 impl Kept {
+    /// The planes `retain` asks for, each of the bytes `take` is given: the output rows of a layer take
+    /// `rows`, its query block `queries`.
+    // TODO(rusty-bends-overhaul): kept planes are disjoint from every other span, and a query block is
+    // kept only for a full-attention layer.
+    pub(super) fn take(retain: Retain, [rows, queries]: [u64; 2], mut take: impl FnMut(u64) -> Result<Span>) -> Result<Self> {
+        if retain.query.is_some_and(|l| l >= N_LAYERS || !is_full_layer(l)) {
+            return Err("a query block is kept only for a full-attention layer".into());
+        }
+        let mut outputs = [take(rows)?; N_LAYERS];
+        for plane in &mut outputs[1..] {
+            *plane = take(rows)?;
+        }
+        let query = retain.query.map(|l| Ok::<_, Box<dyn std::error::Error>>((l, take(queries)?))).transpose()?;
+        Ok(Self { outputs, query })
+    }
+
     // TODO(rusty-bends-overhaul): residual index 2l+2 is layer l's output and
     // layer l+1's input, and no other index maps to a kept plane.
-    fn residual(kept: &Option<Self>, idx: usize, rotating: [Span; 3]) -> Span {
+    pub(super) fn residual(kept: &Option<Self>, idx: usize, rotating: [Span; 3]) -> Span {
         match kept {
             Some(k) if idx >= 2 && idx % 2 == 0 && (idx - 2) / 2 < N_LAYERS => {
                 k.outputs[(idx - 2) / 2]
@@ -1407,34 +1431,19 @@ impl ModelLayout {
         // 6. Planes kept for the taps. A one-row step writes row 0 of the
         // block program's plane: the two programs never run together, and
         // each writes a row before any node reads it.
-        // TODO(rusty-bends-overhaul): kept planes are disjoint from every
-        // other span, and a query block is kept only for a full-attention layer.
         let kept_start = a.used;
         let (kept_t1, kept_block) = match retain {
             None => (None, None),
             Some(retain) => {
-                if retain.query.is_some_and(|l| l >= N_LAYERS || !is_full_layer(l)) {
-                    return Err("a query block is kept only for a full-attention layer".into());
+                let block = Kept::take(retain, [bf16_bytes(h * r), bf16_bytes(nkv * m256 * dh)], |bytes| a.alloc(bytes))?;
+                let mut first = block;
+                for plane in &mut first.outputs {
+                    *plane = plane.subspan(0, bf16_bytes(h))?;
                 }
-                let mut rows = [res_a; N_LAYERS];
-                let mut row0 = [res_a; N_LAYERS];
-                for (plane, first) in rows.iter_mut().zip(&mut row0) {
-                    *plane = a.alloc(bf16_bytes(h * r))?;
-                    *first = plane.subspan(0, bf16_bytes(h))?;
+                if let Some((_, q)) = &mut first.query {
+                    *q = a.alloc(bf16_bytes(nkv * 16 * dh))?;
                 }
-                let query = retain
-                    .query
-                    .map(|l| -> Result<_> {
-                        Ok((
-                            (l, a.alloc(bf16_bytes(nkv * 16 * dh))?),
-                            (l, a.alloc(bf16_bytes(nkv * m256 * dh))?),
-                        ))
-                    })
-                    .transpose()?;
-                (
-                    Some(Kept { outputs: row0, query: query.map(|q| q.0) }),
-                    Some(Kept { outputs: rows, query: query.map(|q| q.1) }),
-                )
+                (Some(first), Some(block))
             }
         };
         let kept_bytes = a.used - kept_start;
