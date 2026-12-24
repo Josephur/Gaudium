@@ -142,6 +142,18 @@ pub struct PrefixStats {
     /// The host memory behind the kept positions of an engine that holds its own store (a Direct
     /// worker; `None`: it has none).
     pub host: Option<HostStats>,
+    /// The files its prompts go to (`None`: it saves none).
+    pub files: Option<FileStats>,
+}
+
+/// The prompts of a Direct load that went to disk (`--prompt-save`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileStats {
+    pub saved: u64,
+    pub saved_bytes: u64,
+    /// Prompts that were to be saved and are not: the card had no idle moment for them, or the file
+    /// could not be written.
+    pub skipped: u64,
 }
 
 /// A worker's store and its tier, as the words its card owner sends to the server.
@@ -157,7 +169,7 @@ impl HostStats {
             c.budget_bytes, c.held_bytes, c.entries, c.held_rows, c.held_states, c.saves, c.save_bytes, c.save_s.to_bits(),
             c.restores, c.restore_bytes, c.restore_s.to_bits(), c.evictions, c.refused, c.yielded,
             r.to_host, r.to_device, r.prefill_rows, f.bytes_per_row, f.bytes_per_state, f.ring_bytes,
-            t.tier as u64, t.restore_ms.to_bits(), t.restore_bytes, t.restore_rows, t.save_ms.to_bits(), t.save_bytes, 0,
+            t.tier as u64, t.restore_ms.to_bits(), t.restore_bytes, t.restore_rows, t.save_ms.to_bits(), t.save_bytes, c.dropped_states,
         ])
     }
 
@@ -169,7 +181,7 @@ impl HostStats {
         let cache = crate::cache_ram::CacheStats {
             budget_bytes: w[0], held_bytes: w[1], entries: w[2], held_rows: w[3], held_states: w[4],
             saves: w[5], save_bytes: w[6], save_s: real(7),
-            restores: w[8], restore_bytes: w[9], restore_s: real(10), evictions: w[11], refused: w[12], yielded: w[13],
+            restores: w[8], restore_bytes: w[9], restore_s: real(10), evictions: w[11], refused: w[12], yielded: w[13], dropped_states: w[26],
         };
         let tier = [Tier::Prefilled, Tier::Device, Tier::Host].into_iter().find(|&t| t as u64 == w[20]).unwrap_or_default();
         let last = TierReport { tier, restore_ms: real(21), restore_bytes: w[22], restore_rows: w[23], save_ms: real(24), save_bytes: w[25] };
@@ -179,7 +191,7 @@ impl HostStats {
 }
 
 impl PrefixStats {
-    pub const WORDS: usize = 10 + HostStats::WORDS;
+    pub const WORDS: usize = 14 + HostStats::WORDS;
 
     /// The counters in a fixed order, as a card owner sends them to the server.
     // TODO(rusty-bends-overhaul): `of_words(words())` is the same counters (a store that exists
@@ -190,16 +202,19 @@ impl PrefixStats {
             self.slots, self.slot_bytes, self.held_positions, self.held_rows, self.requests, self.hits,
             self.reused_rows, self.last_prompt_rows, self.last_reused_rows, self.last_lcp,
         ]);
+        if let Some(f) = &self.files {
+            w[10..14].copy_from_slice(&[1, f.saved, f.saved_bytes, f.skipped]);
+        }
         if let Some(h) = &self.host {
-            w[10..].copy_from_slice(&h.0);
+            w[14..].copy_from_slice(&h.0);
         }
         w
     }
 
     pub fn of_words(w: [u64; Self::WORDS]) -> Self {
-        let [slots, slot_bytes, held_positions, held_rows, requests, hits, reused_rows, last_prompt_rows, last_reused_rows, last_lcp, ref host @ ..] = w;
+        let [slots, slot_bytes, held_positions, held_rows, requests, hits, reused_rows, last_prompt_rows, last_reused_rows, last_lcp, saves, saved, saved_bytes, skipped, ref host @ ..] = w;
         let host = (host[0] > 0).then_some(HostStats(*host));
-        Self { slots, slot_bytes, held_positions, held_rows, requests, hits, reused_rows, last_prompt_rows, last_reused_rows, last_lcp, host }
+        Self { slots, slot_bytes, held_positions, held_rows, requests, hits, reused_rows, last_prompt_rows, last_reused_rows, last_lcp, host, files: (saves > 0).then_some(FileStats { saved, saved_bytes, skipped }) }
     }
 
     /// Where the last request's rows came from, when host memory is behind the kept positions.
@@ -217,6 +232,8 @@ pub struct PrefixCache {
     one_row_tail: bool,
     /// Keep the position at the end of the last image too ([`Self::keep_behind_images`]).
     behind_images: bool,
+    /// Keep the last position up to this row too ([`Self::keep_at`]; 0: none).
+    keep_at: u64,
     /// Table positions a wide prompt block covers ([`Self::wide_blocks`]); 1: every block ends on
     /// each of them.
     wide: u64,
@@ -307,6 +324,7 @@ impl PrefixCache {
             tile,
             one_row_tail: false,
             behind_images: false,
+            keep_at: 0,
             wide: 1,
             slots: vec![
                 Slot {
@@ -352,6 +370,12 @@ impl PrefixCache {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(crate) fn keep_behind_images(self) -> Self {
         Self { behind_images: true, ..self }
+    }
+
+    /// The table also keeps the last position up to `row` of every prompt that goes past it, before the
+    /// ones near its end: the row its prompts are saved to disk at.
+    pub(crate) fn keep_at(&mut self, row: u64) {
+        self.keep_at = row;
     }
 
     /// A table for a prompt pass whose widest block covers `wide` positions. No block runs past a
@@ -551,6 +575,11 @@ impl PrefixCache {
         if let Some(im) = images.last().filter(|_| self.behind_images) {
             keep.insert(keep.len().min(1), (im.start.saturating_add(im.len) / tile, 0));
         }
+        // TODO(rusty-bends-overhaul): the row the user named is a table position of a prompt that goes
+        // past it, and is given a slot first.
+        if self.keep_at >= tile && p > self.keep_at {
+            keep.insert(0, (self.keep_at / tile, 0));
+        }
         let mut captures: Vec<(u64, usize)> = Vec::new();
         for (k, rank) in keep {
             if captures.iter().any(|&(t, _)| t == k) {
@@ -718,6 +747,48 @@ impl PrefixCache {
         }
     }
 
+    /// The slots `plan` may write to: empty ones, then its own.
+    pub fn may_write(&self, plan: &Plan) -> Vec<usize> {
+        let empty = (0..self.slots.len()).filter(|&i| self.slots[i].state == PcSlot::PcEmpty);
+        empty.chain(plan.captures.iter().map(|c| c.1)).collect()
+    }
+
+    /// Writes as few of the slots that are `needed` still as `plan` allows: a position it keeps goes to an
+    /// empty slot that is not, and one that cannot is given up, unless it is the last of them, one the
+    /// user named, or one of the first `more`.
+    // TODO(rusty-bends-overhaul): the last position stays in the plan, no two positions share a slot, and
+    // no slot that holds a position is taken.
+    pub fn spare_slots(&mut self, plan: &mut Plan, needed: impl Fn(usize) -> bool, mut more: u64) {
+        let mut free = self.may_write(plan);
+        let slots = &mut self.slots;
+        // The slots it may write: those of its own that are not needed, then empty ones. The last position
+        // has the first choice, and the one the user named the second.
+        let named = self.keep_at / self.tile.max(1);
+        let last = plan.captures.iter().map(|c| c.0).max();
+        let own: Vec<(usize, Slot)> = plan.captures.iter().map(|c| (c.1, slots[c.1])).collect();
+        free.retain(|&i| !needed(i));
+        let mut rest: Vec<usize> = own.iter().map(|c| c.0).filter(|&i| needed(i)).collect();
+        own.iter().for_each(|c| slots[c.0].state = PcSlot::PcEmpty);
+        let mut order: Vec<usize> = (0..own.len()).collect();
+        order.sort_by_key(|&i| (Some(plan.captures[i].0) != last, plan.captures[i].0 != named, i));
+        let mut place = vec![None; own.len()];
+        for i in order {
+            let k = plan.captures[i].0;
+            let must = Some(k) == last || k == named;
+            place[i] = free.pop().or_else(|| if must || more > 0 { more -= u64::from(!must); rest.pop() } else { None });
+        }
+        let mut i = 0;
+        plan.captures.retain_mut(|c| {
+            i += 1;
+            let to = place[i - 1];
+            if let Some(to) = to {
+                slots[to] = own[i - 1].1;
+                c.1 = to;
+            }
+            to.is_some()
+        });
+    }
+
     /// The prefill ended with `rows` rows of `prompt` written (all of it, or the whole tiles a
     /// cancelled prefill finished): positions whose tile did not finish are dropped.
     pub fn prefill_end(&mut self, prompt: &[i32], images: &[ImageId], rows: u64) {
@@ -731,7 +802,10 @@ impl PrefixCache {
     }
 
     /// The request ended. `ok`: without an error. `written_end`: one past the last row it may
-    /// have written (prompt, generated tokens and the step slack).
+    /// have written (prompt, generated tokens and the step slack). Nothing that only requests with
+    /// `cache_prompt: false` read is held behind it: no later request goes on from those rows.
+    // TODO(rusty-bends-overhaul): behind it every held token, image and position is one [`Self::open`]
+    // gives.
     pub fn request_end(&mut self, ok: bool, written_end: u64) {
         if !self.supported {
             return;
@@ -746,6 +820,18 @@ impl PrefixCache {
         // (nothing is tracked on an engine without a ring: `pc_ring_after`)
         self.ring_from =
             pc_ring_after(self.ring_from, self.cur_resume, written_end, self.ctx_rows);
+        if self.open >= self.held.len() as u64 {
+            return;
+        }
+        if self.ctx_rows > 0 || self.open == 0 {
+            // (the drafter's rings are at the end of the prompt that goes)
+            return self.clear();
+        }
+        for s in &mut self.slots {
+            s.state = pc_retain(s.state, self.open - 1, self.tile);
+        }
+        self.held.truncate(self.open as usize);
+        self.held_images.retain(|im| im.start < self.open);
     }
 
     // ---- what the host-RAM tier reads and writes (`engine/host_tier.rs`) ----
@@ -998,17 +1084,40 @@ mod tests {
         use crate::engine::qwen3::host_tier::{Rates, Tier, TierFacts, TierReport};
         let c = crate::cache_ram::CacheStats {
             budget_bytes: 1, held_bytes: 2, entries: 3, held_rows: 4, held_states: 5, saves: 6, save_bytes: 7, save_s: 8.5,
-            restores: 9, restore_bytes: 10, restore_s: 11.5, evictions: 12, refused: 13, yielded: 14,
+            restores: 9, restore_bytes: 10, restore_s: 11.5, evictions: 12, refused: 13, yielded: 14, dropped_states: 31,
         };
         let last = TierReport { tier: Tier::Host, restore_ms: 15.5, restore_bytes: 16, restore_rows: 17, save_ms: 18.5, save_bytes: 19 };
         let f = TierFacts { rates: Rates { to_host: 20, to_device: 21, prefill_rows: 22 }, bytes_per_row: 23, bytes_per_state: 24, ring_bytes: 25, last };
-        let stats = PrefixStats { slots: 26, last_lcp: 27, host: Some(HostStats::new(&c, &f)), ..Default::default() };
+        let stats = PrefixStats { slots: 26, last_lcp: 27, host: Some(HostStats::new(&c, &f)), files: Some(FileStats { saved: 28, saved_bytes: 29, skipped: 30 }), ..Default::default() };
         let back = PrefixStats::of_words(stats.words());
         assert_eq!(back, stats);
         assert_eq!(back.host.unwrap().get(), (c, f));
         assert_eq!(back.tier(), Some(last));
         let none = PrefixStats { slots: 26, ..Default::default() };
         assert_eq!(PrefixStats::of_words(none.words()), none);
+    }
+
+    /// A request that would write over positions still to be saved takes the free slots first, and of the
+    /// others only its last position and as many as are saved quickly.
+    #[test]
+    fn a_plan_spares_the_slots_that_are_needed_still() {
+        let (old, new) = (vec![3; 20_000], vec![4; 9_000]);
+        for (needed, more, kept) in [(0..0, 0, 4), (0..4, 0, 1), (0..4, 2, 3), (0..4, 9, 4), (0..3, 0, 1), (1..3, 0, 2)] {
+            let mut t = PrefixCache::new(64, 4, 1, true, 0);
+            t.plan(&old, &[], true, false);
+            t.tiles_done(&old, &[], old.len() as u64 / 64);
+            t.request_end(true, old.len() as u64);
+            let mut plan = t.plan(&new, &[], true, false);
+            let whole = plan.captures.clone();
+            assert_eq!(whole.len(), 4);
+            t.spare_slots(&mut plan, |slot| needed.contains(&slot), more);
+            assert_eq!(plan.captures.len(), kept, "{needed:?} {more}");
+            assert_eq!(plan.captures.iter().map(|c| c.0).max(), whole.iter().map(|c| c.0).max());
+            assert!(plan.captures.iter().all(|c| plan.captures.iter().filter(|d| d.1 == c.1).count() == 1));
+            t.tiles_done(&new, &[], new.len() as u64 / 64);
+            t.request_end(true, new.len() as u64);
+            assert_eq!(t.held_boundaries().len(), kept, "only the ones it wrote");
+        }
     }
 
     #[test]
@@ -1095,6 +1204,25 @@ mod tests {
         };
         assert_eq!(fork(shared_rows(&src, &[], &src, &[])), rows);
         assert_eq!(fork(shared_rows(&src, &[], &src[..rows as usize], &[])), 0);
+    }
+
+    /// A file that turns out to be damaged has written over the rows, also those host memory brought
+    /// back for this request just before: the prompt is read from its first row.
+    // TODO(rusty-bends-overhaul): a table forgotten behind a failed copy resumes nowhere, whatever was
+    // restored before it.
+    #[test]
+    fn a_prompt_whose_file_is_damaged_is_read_from_its_first_row() {
+        let src = prompt(3000, 9);
+        let mut c = cache(4);
+        assert!(c.adopt_restored(&src[..2 * T as usize], &[], 2, 0).is_some());
+        c.restore_done(2);
+        let shared = shared_rows(&src, &[], &src, &[]);
+        assert!(c.adopt_restored(&src[..5 * T as usize], &[], 5, 0).is_some());
+        c.restore_done(0);
+        c.clear();
+        let plan = c.plan_from(&src, &[], true, false, Some(shared));
+        assert_eq!((plan.resume, plan.resume_slot), (0, None));
+        assert!(!plan.captures.is_empty(), "it is kept again");
     }
 
     #[test]

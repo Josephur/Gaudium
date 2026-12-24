@@ -121,8 +121,8 @@ impl<'a> Planner<'a> {
     }
 
     /// The drafter (if any), the memory plan and the bytes of one kept prompt position of a block verifier.
-    pub(super) fn plan(&self, cfg: &EngineConfig) -> Reply<(Option<PathBuf>, crate::engine::mem_report::MemReport, u64)> {
-        self.read(cfg, |root, setup| Ok((root.clone(), setup.report.clone(), setup.kept_bytes())))
+    pub(super) fn plan(&self, cfg: &EngineConfig) -> Reply<(Option<PathBuf>, crate::engine::mem_report::MemReport)> {
+        self.read(cfg, |root, setup| Ok((root.clone(), setup.report.clone())))
     }
 
     /// What a load of `cfg`, which parks nothing, gets of `--prefix-park-gb` beside its plan:
@@ -340,7 +340,10 @@ pub(super) fn run(
                         continue;
                     }
                     let _ = request.reply.send(Err(e.to_string()));
-                    return Err(e);
+                    if !ends_as_usual(e.as_ref()) {
+                        return Err(e);
+                    }
+                    break;
                 }
             }
         }

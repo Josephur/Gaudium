@@ -454,6 +454,7 @@ fn harness_with(
         tier: Arc::clone(&tier),
     };
     let state = Arc::new(AppState {
+        refused: Refusals::new(),
         dfusion: None,
         comparison: None,
         card: None,
@@ -629,7 +630,7 @@ fn with_dfusion(mut h: Harness) -> (Harness, std::path::PathBuf) {
     s.cfg.dfusion = args.finish().unwrap();
     s.models[0].dir = dir.clone();
     s.cfg.vision = false;
-    s.dfusion = fusion::open(&s.cfg, &s.models, None).unwrap();
+    s.dfusion = fusion::open(&s.cfg, &s.models, None, &s.refused).unwrap();
     (h, dir)
 }
 
@@ -1381,6 +1382,7 @@ fn model_harness_edit(
     edit(&mut model);
     let engine = h.state.slot.lock().unwrap().engine.take();
     let state = Arc::new(AppState {
+        refused: Refusals::new(),
         dfusion: None,
         comparison: None,
         card: None,
@@ -1539,6 +1541,7 @@ fn media_harness(max_patches: u64, max_tokens: u64, audio: Option<audio_in::Audi
     };
     let engine = h.state.slot.lock().unwrap().engine.take();
     let state = Arc::new(AppState {
+        refused: Refusals::new(),
         dfusion: None,
         comparison: None,
         card: None,
@@ -3222,7 +3225,6 @@ fn planned_q4_dflash_method_follows_the_alias_and_request() {
             h6: "unused".into(),
             profile: Some("unused".into()),
             bytes: 1,
-            kept: [0; 2],
         };
         direct::Comparison::Aliases([(name, worker)].into())
     };
@@ -4670,6 +4672,7 @@ fn lane_harness_family(n: usize, family: ModelFamily) -> Harness {
     let mut cfg = h.state.cfg.clone();
     cfg.parallel = n as u64;
     let state = Arc::new(AppState {
+        refused: Refusals::new(),
         dfusion: None,
         comparison: None,
         card: None,
@@ -4819,6 +4822,42 @@ fn lane_requests_run_through_the_lane_session() {
         s(&v, &["choices", "0", "message", "reasoning_content"]),
         "Delta."
     );
+}
+
+/// While every lane is busy, a request whose client has gone leaves the line, streamed or not, and
+/// those behind it keep their place.
+#[test]
+fn a_request_whose_client_left_does_not_wait_for_a_lane() {
+    let h = lane_harness(2);
+    h.state.stream_heartbeat_ms.store(20, Ordering::Relaxed);
+    h.script("Sunny in Oslo.");
+    let waiting = |n: u64| {
+        let t = Instant::now();
+        while h.state.slot.lock().unwrap().waiting[0] != n {
+            assert!(t.elapsed() < Duration::from_secs(5), "not {n} requests in the line");
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let ask = |stream: bool| {
+        let body = format!(r#"{{"stream":{stream},"messages":[{{"role":"user","content":"Weather?"}}]}}"#);
+        send_raw(&h.state, "/v1/chat/completions", &body)
+    };
+    // (the session has the card and takes nobody, as with every lane busy)
+    let busy = h.state.card_op.lock().unwrap();
+    let gone = [ask(true), ask(false)];
+    waiting(2);
+    let mut stays = ask(true);
+    waiting(3);
+    drop(gone);
+    waiting(1);
+    assert!(h.prompts.lock().unwrap().is_empty());
+    drop(busy);
+    let mut raw = Vec::new();
+    stays.read_to_end(&mut raw).unwrap();
+    let (status, _, body) = split_response(&raw);
+    assert_eq!(status, 200);
+    assert!(collect_chat_stream(&body).done, "{body}");
+    assert_eq!(h.prompts.lock().unwrap().len(), 1, "a request without a client was served");
 }
 
 #[test]
@@ -5064,6 +5103,7 @@ fn failed_eager_prepare_teardown_blocks_subsequent_opens() {
         switch_hold: Duration::ZERO,
     };
     let state = Arc::new(AppState {
+        refused: Refusals::new(),
         dfusion: None,
         comparison: None,
         card: None,
@@ -5196,6 +5236,7 @@ fn failed_engine_drop_with_card_queue_keeps_lock_stuck_without_unlocking() {
         switch_hold: Duration::ZERO,
     };
     let state = Arc::new(AppState {
+        refused: Refusals::new(),
         dfusion: None,
         comparison: None,
         card: Some(Arc::clone(&q)),
@@ -5888,6 +5929,75 @@ fn two_model_harness() -> Harness {
         images,
         tier,
     }
+}
+
+#[test]
+fn a_model_that_does_not_fit_is_refused_by_itself() {
+    use direct::{Comparison, Route};
+    let mut h = two_model_harness();
+    let state = Arc::get_mut(&mut h.state).unwrap();
+    let dir = state.models[0].dir.clone();
+    let first = state.models[0].id.clone();
+    let mut cfg = state.cfg.clone();
+    cfg.models = [&first, "other"].map(|id| ModelSpecEntry { id: id.to_string(), dir: dir.clone() }).to_vec();
+    let card = 100 << 30;
+    let of = |sizes: [u64; 2]| {
+        let route = |bytes| Route::Glimmer { h6: "unused".into(), profile: None, bytes };
+        Comparison::Aliases([(first.clone(), route(sizes[0])), ("other".into(), route(sizes[1]))].into())
+    };
+    assert!(launch_checks(&cfg, Some(card), Some(&of([1, 1]))).unwrap().is_empty());
+    let refused = launch_checks(&cfg, Some(card), Some(&of([1, card]))).unwrap();
+    assert_eq!(refused.keys().collect::<Vec<_>>(), ["other"]);
+    let why = refused["other"].clone();
+    assert!(why.starts_with("other needs 100.00 GiB of card memory"), "{why}");
+    // the first model may be the one, and a server without any model does not start
+    assert_eq!(launch_checks(&cfg, Some(card), Some(&of([card, 1]))).unwrap().keys().collect::<Vec<_>>(), [&first]);
+    let e = launch_checks(&cfg, Some(card), Some(&of([card, card]))).unwrap_err();
+    assert_eq!(e.lines().count(), 2, "{e}");
+    state.refused = refused;
+
+    // the list says so, its requests end with the numbers, and the model on the card stays there
+    let entry = json::parse_json(&state.model_entry_json(1)).unwrap();
+    assert_eq!(s(&entry, &["status", "value"]), "failed");
+    let row = json::parse_json(&setup::catalog(state)).unwrap();
+    assert_eq!(s(&row, &["profiles", "1", "refused"]), why);
+    assert!(matches!(at(&row, &["profiles", "0", "refused"]), JsonValue::Null));
+    let (status, r) = h.chat(r#","model":"other""#);
+    assert_eq!((status, s(&r, &["error", "message"])), (400, why.as_str()));
+    assert_eq!(h.state.switch_to(1).unwrap_err(), why);
+    assert_eq!(h.state.ensure_loaded(1, true).unwrap_err(), why);
+    assert!(matches!(h.state.slot.lock().unwrap().lifecycle, Lifecycle::Ready(0)));
+    h.script("Hello.");
+    assert_eq!(h.chat("").0, 200);
+}
+
+/// A plan that is too large refuses its model alone. An option its engine does not have ends the
+/// start, also beside a model that works.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn a_wrong_option_ends_the_start_and_a_large_plan_does_not() {
+    use direct::DirectAliases;
+    let dir = std::env::temp_dir().join(format!("gaudium-refused-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let h6 = dir.join("h6");
+    fs::write(&h6, b"h6").unwrap();
+    let config = crate::engine::gemma4::tests::b31_config().replacen(r#""vocab_size""#, r#""max_position_embeddings": 262144, "vocab_size""#, 1);
+    fs::write(dir.join("config.json"), config).unwrap();
+    let ids = ["gemma".to_string()];
+    let start = |own: ModelRunOptions| {
+        let mut cfg = harness().state.cfg.clone();
+        cfg.models = ["gemma", "works"].map(|id| ModelSpecEntry { id: id.into(), dir: dir.clone() }).to_vec();
+        cfg.per_model = vec![("gemma".into(), own)];
+        let g4 = Some(DirectAliases { ids: &ids, h6: h6.clone(), profile: None });
+        direct::routes_of(&cfg, [None, None, None, g4, None], None, None, false).map(|routes| routes["gemma"].check_memory("gemma", None))
+    };
+    let own = |lanes, ctx| ModelRunOptions { parallel: Some(lanes), max_ctx: Some(ctx), ..Default::default() };
+    assert_eq!(start(own(1, 8192)), Ok(Ok(())));
+    let e = start(ModelRunOptions { lm_head: Some(crate::engine::lm_head::LmHeadPrecision::Fp8), ..own(1, 8192) }).unwrap_err();
+    assert!(e.contains("gemma") && e.contains("keeps the readout in BF16"), "{e}");
+    let e = start(own(16, 16 * 262_144)).unwrap().unwrap_err();
+    assert!(e.starts_with("Direct alias gemma: ") && e.contains("16 lanes of 262144 positions do not fit"), "{e}");
+    let _ = fs::remove_dir_all(&dir);
 }
 
 /// The JSON of each `data:` event in `raw` (the bytes of an event stream so far, chunk framing

@@ -155,6 +155,8 @@ impl Server {
         } else {
             let input = st.pos;
             let last = *st.generated.last().ok_or("a decoding lane without a token")?;
+            let (session, lease) = self.engine.card();
+            self.prompts.before_step(session, input as u64, &|| lease.verify().map_err(|e| e.to_string()))?;
             part(Phase::Verify);
             let t = self.engine.step(last, input as u64)?;
             st.pos += 1;

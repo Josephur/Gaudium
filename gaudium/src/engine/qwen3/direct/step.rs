@@ -570,10 +570,21 @@ impl Lower<'_> {
             } else {
                 dimensions(v)?
             };
+            let span = if i < n.inputs.len()
+                && self
+                    .v
+                    .layout
+                    .steer_layer
+                    .is_some_and(|sl| v.name == format!("L{sl}_out"))
+            {
+                self.v.part(super::layout::STEER_OUT, v.bytes)?
+            } else {
+                self.v.tensor(v)?
+            };
             args.push(Arg {
                 elem,
                 dims,
-                span: self.v.tensor(v)?,
+                span,
                 name: v.name,
             });
         }
@@ -696,6 +707,39 @@ impl Lower<'_> {
                 return self.expand_chunk(slab, n.name, n.guid, params, &args);
             }
         }
+        // Activation steering hook (strict SSA: zero extra ops when steer_layer is None):
+        // At the steered layer's residual+norm node (or plain add), compute the unsteered residual
+        // into `L{sl}_out` (preserving it intact for NIC taps and GAUDIUM_STEER_VERIFY=1), apply
+        // `gaudium_steer` into `#steer_out`, then re-run the exact same fused add+norm with
+        // `#steer_zeros` to produce the steered `next_h` (and `next_h_f8` if FP8).
+        if let Some(sl) = self.v.layout.steer_layer {
+            let target_out = format!("L{sl}_out");
+            if n.outputs.first().is_some_and(|o| o.name == target_out) {
+                if matches!(n.guid, "gaudium_fused_add_norm" | "gaudium_fused_add_norm_fp8") {
+                    return self.steered_add_norm(n.guid, params, &args);
+                }
+                if n.guid == "add_fwd_bf16" {
+                    let h = u32::try_from(self.v.layout.geom.hidden)?;
+                    let t = self.v.t;
+                    let bytes = u64::from(h) * u64::from(t) * 2;
+                    let pre = args.last().ok_or("missing add output")?.span;
+                    self.kernel(id, params, &args)?;
+                    let steer_r = self.v.part(super::layout::STEER_R, u64::from(h) * 4)?;
+                    let steer_dose = self.v.part(super::layout::STEER_DOSE, crate::engine::direct_steer::DOSE_CELL_BYTES)?;
+                    let steer_out = self.v.part(super::layout::STEER_OUT, bytes)?;
+                    return self.kernel(
+                        "gaudium_steer",
+                        &[1],
+                        &[
+                            Arg { elem: Operand::Input(Element::Bf16), dims: vec![h, t], span: pre, name: "steer_in" },
+                            Arg { elem: Operand::Input(Element::F32), dims: vec![h], span: steer_r, name: "steer_r" },
+                            Arg { elem: Operand::Input(Element::F32), dims: vec![crate::engine::direct_steer::DOSE_ELEMS as u32, 1], span: steer_dose, name: "steer_dose" },
+                            Arg { elem: Operand::Output(Element::Bf16), dims: vec![h, t], span: steer_out, name: "steer_out" },
+                        ],
+                    );
+                }
+            }
+        }
         if self.halves() && n.guid == "gaudium_fused_add_norm_fp8" && params == [512] {
             for h in 0..2 {
                 let half = half_args(&args, 512, h)?;
@@ -704,6 +748,71 @@ impl Lower<'_> {
             return Ok(());
         }
         self.kernel(id, params, &args)
+    }
+
+    // TODO(rusty-bends-overhaul): strict SSA steering at L{sl}_out — every output span is written
+    // once; L{sl}_out holds the unsteered residual, #steer_out holds the steered residual, and the
+    // downstream next_h / next_h_f8 outputs receive the exact RMSNorm of #steer_out.
+    fn steered_add_norm(&mut self, guid: &str, params: &[u32], args: &[Arg<'_>]) -> Result<()> {
+        let h = u32::try_from(self.v.layout.geom.hidden)?;
+        let t = self.v.t;
+        let bf16_bytes = u64::from(h) * u64::from(t) * 2;
+        let f8_bytes = u64::from(h) * u64::from(t);
+        let out_idx = if guid == "gaudium_fused_add_norm_fp8" { 4 } else { 3 };
+        if args.len() <= out_idx + 1 {
+            return Err(format!("unexpected {guid} arity for steering").into());
+        }
+        let pre_span = args[out_idx].span;
+        let steer_r = self.v.part(super::layout::STEER_R, u64::from(h) * 4)?;
+        let steer_dose = self.v.part(super::layout::STEER_DOSE, crate::engine::direct_steer::DOSE_CELL_BYTES)?;
+        let steer_zeros = self.v.part(super::layout::STEER_ZEROS, bf16_bytes)?;
+        let steer_out = self.v.part(super::layout::STEER_OUT, bf16_bytes)?;
+        let steer_x = self.v.part(super::layout::STEER_X, bf16_bytes)?;
+        let discard_h = self.v.part(super::layout::STEER_DISCARD_H, bf16_bytes)?;
+        let discard_h8 = if guid == "gaudium_fused_add_norm_fp8" {
+            Some(self.v.part(super::layout::STEER_DISCARD_H8, f8_bytes)?)
+        } else {
+            None
+        };
+
+        // Call 1: compute unsteered L{sl}_out = bf16(x2 + mo), routing discarded norm outputs to
+        // dedicated scratch spans so the real next_h / next_h_f8 spans remain single-writer.
+        let mut call1: Vec<Arg<'_>> = args.iter().map(|a| Arg { elem: a.elem, dims: a.dims.clone(), span: a.span, name: a.name }).collect();
+        for out in &mut call1[out_idx + 1..] {
+            out.span = match out.elem {
+                Operand::Output(Element::Fp8_143) => discard_h8.ok_or("missing #steer_discard_h8")?,
+                _ => discard_h,
+            };
+        }
+
+        // Call 2: gaudium_steer(L{sl}_out, #steer_r, #steer_dose -> #steer_out)
+        let call2 = vec![
+            Arg { elem: Operand::Input(Element::Bf16), dims: vec![h, t], span: pre_span, name: "steer_in" },
+            Arg { elem: Operand::Input(Element::F32), dims: vec![h], span: steer_r, name: "steer_r" },
+            Arg { elem: Operand::Input(Element::F32), dims: vec![crate::engine::direct_steer::DOSE_ELEMS as u32, 1], span: steer_dose, name: "steer_dose" },
+            Arg { elem: Operand::Output(Element::Bf16), dims: vec![h, t], span: steer_out, name: "steer_out" },
+        ];
+
+        // Call 3: re-run exact same add_norm on (#steer_out, #steer_zeros) -> (#steer_x, real next_h, [real next_h_f8])
+        let mut call3: Vec<Arg<'_>> = args.iter().map(|a| Arg { elem: a.elem, dims: a.dims.clone(), span: a.span, name: a.name }).collect();
+        call3[0].span = steer_out;
+        call3[1].span = steer_zeros;
+        call3[out_idx].span = steer_x;
+
+        if self.halves() && guid == "gaudium_fused_add_norm_fp8" && params == [512] {
+            for half_i in 0..2 {
+                let c1 = half_args(&call1, 512, half_i)?;
+                let c2 = half_args(&call2, 512, half_i)?;
+                let c3 = half_args(&call3, 512, half_i)?;
+                self.kernel(guid, &[256], &c1)?;
+                self.kernel("gaudium_steer", &[1], &c2)?;
+                self.kernel(guid, &[256], &c3)?;
+            }
+            return Ok(());
+        }
+        self.kernel(guid, params, &call1)?;
+        self.kernel("gaudium_steer", &[1], &call2)?;
+        self.kernel(guid, params, &call3)
     }
     fn matrix(&mut self, n: &NodeIoView<'_>, params: &[u32]) -> Result<()> {
         let ([x, w, scales @ ..], [y]) = (n.inputs.as_slice(), n.outputs.as_slice()) else {

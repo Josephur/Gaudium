@@ -643,6 +643,8 @@ struct AppState {
     comparison: Option<direct::Comparison>,
     cfg: ServerConfig,
     models: Vec<RegisteredModel>,
+    /// The models no load of this start's settings can serve, by id, and why ([`launch_checks`]).
+    refused: Refusals,
     slot: Mutex<EngineSlot>,
     /// Serializes device-level load/generate/unload operations without blocking status reads.
     card_op: Mutex<()>,
@@ -750,8 +752,10 @@ impl AppState {
     }
 
     /// A batch request for `model` (`None`: the resident one) may start now: its model is
-    /// resident and ready, nothing else runs or waits, and the idle rules keep the card.
-    // TODO(rusty-bends-overhaul): a batch request starts only on a resident, idle, unparked engine.
+    /// resident and ready, nothing else runs or waits, and the idle rules keep the card. One for a
+    /// model the server does not serve starts at once and ends with the handler's refusal.
+    // TODO(rusty-bends-overhaul): a batch request starts only on a resident, idle, unparked engine,
+    // or for a model whose requests the handler ends without the card.
     fn batch_may_run(&self, model: Option<&str>) -> bool {
         let idx = match model.filter(|m| !m.is_empty()) {
             Some(name) => match self.model_named(name) {
@@ -764,6 +768,9 @@ impl AppState {
                 None => return false,
             },
         };
+        if self.refusal(idx).is_some() {
+            return true;
+        }
         let ready = {
             let s = self.slot.lock().unwrap();
             s.teardown_failed.is_none()
@@ -818,6 +825,11 @@ impl AppState {
                     .iter()
                     .position(|m| m.id.eq_ignore_ascii_case(name))
             })
+    }
+
+    /// Why no load of this start's settings can serve model `idx`; `None`: nothing rules it out.
+    fn refusal(&self, idx: usize) -> Option<&str> {
+        self.refused.get(&self.models[idx].id).map(String::as_str)
     }
 
     fn publish_engine_event(&self) {
@@ -1328,6 +1340,7 @@ impl AppState {
             Lifecycle::Ready(r) if *r == idx => ("loaded", true),
             Lifecycle::Loading(r) if *r == idx => ("loading", false),
             Lifecycle::Failed(_) if s.resident_idx == Some(idx) => ("failed", false),
+            _ if self.refusal(idx).is_some() => ("failed", false),
             _ => ("unloaded", false),
         };
         drop(s);
@@ -1607,6 +1620,10 @@ impl AppState {
         wait_cancelled: &dyn Fn() -> bool,
         prepare_cancelled: &dyn Fn() -> bool,
     ) -> Result<(), String> {
+        // TODO(rusty-bends-overhaul): a refused model never takes the card or stops another one.
+        if let Some(why) = self.refusal(target_idx) {
+            return Err(why.into());
+        }
         let open = |cfg: &Qwen3Config| {
             if let Some(selected) = &self.comparison {
                 let id = &self.models[target_idx].id;
@@ -2144,6 +2161,9 @@ impl AppState {
     // TODO(rusty-bends-overhaul): a model switch stops only a load no request waits for, and a
     // turn kept for it is used or given back.
     fn switch_to(&self, idx: usize) -> Result<(), String> {
+        if let Some(why) = self.refusal(idx) {
+            return Err(why.into());
+        }
         let stopped = {
             let s = self.slot.lock().unwrap();
             let unwanted = matches!(s.lifecycle, Lifecycle::Loading(cur)
@@ -3124,16 +3144,22 @@ fn engine_config_of(
 /// The start's check of every served model's context (`engine::launch_check`), with the engine
 /// configuration a load of the model takes ([`engine_config_of`]): a context the engine's
 /// kernels do not reach, or whose smallest device-memory plan is larger than the card's whole
-/// user HBM (`card_hbm`, `None` when no card is visible), refuses the start with the numbers.
-/// A model whose configuration cannot be planned here is left to its load, which reports it.
-fn launch_checks(cfg: &ServerConfig, card_hbm: Option<u64>, selection: Option<&direct::Comparison>) -> Result<(), String> {
+/// user HBM (`card_hbm`, `None` when no card is visible), is refused with the numbers. So is a
+/// Direct model whose plan is larger than a load may use. The server starts without the refused
+/// models and says why; it does not start when no model is left. A graph model whose configuration
+/// cannot be planned here is left to its load, which reports it.
+// TODO(rusty-bends-overhaul): the start fails only when every model is refused.
+fn launch_checks(cfg: &ServerConfig, card_hbm: Option<u64>, selection: Option<&direct::Comparison>) -> Result<Refusals, String> {
     use crate::engine::LaunchCheck;
+    let mut refused = Refusals::new();
     // (the engine decides the NIC-core features as the server it starts in does)
     crate::nic::options::set_several_models(serves_several_models(cfg));
     for entry in &cfg.models {
         if let Some(direct::Comparison::Aliases(routes)) = selection {
             if let Some(owner) = routes.get(&entry.id) {
-                owner.check_memory(&entry.id, card_hbm)?;
+                if let Err(why) = owner.check_memory(&entry.id, card_hbm) {
+                    refused.insert(entry.id.clone(), why);
+                }
                 continue;
             }
         }
@@ -3144,7 +3170,7 @@ fn launch_checks(cfg: &ServerConfig, card_hbm: Option<u64>, selection: Option<&d
                 eprintln!("[server] model '{}': {line}", entry.id)
             }
             Ok(Some(LaunchCheck::Refused(why))) => {
-                return Err(format!("model '{}' cannot be served as configured: {why}", entry.id))
+                refused.insert(entry.id.clone(), format!("model '{}' cannot be served as configured: {why}", entry.id));
             }
             Ok(None) => {}
             Err(e) => eprintln!(
@@ -3153,8 +3179,17 @@ fn launch_checks(cfg: &ServerConfig, card_hbm: Option<u64>, selection: Option<&d
             ),
         }
     }
-    Ok(())
+    if refused.len() == cfg.models.len() {
+        return Err(refused.into_values().collect::<Vec<_>>().join("\n"));
+    }
+    for (id, why) in &refused {
+        eprintln!("[server] WARNING: model '{id}' is not served, the others are: {why}");
+    }
+    Ok(refused)
 }
+
+/// Models that are not served, by id, and why.
+type Refusals = std::collections::BTreeMap<String, String>;
 
 /// Whether this server serves several models: the input of the NIC-core feature decision
 /// (`nic::options::set_several_models`), set the same way by the server and by its off-card build.
@@ -3580,6 +3615,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     }
 
     // A context no load can run is refused here, not on the first request for the model.
+    let mut refused = Refusals::new();
     if cfg.mock_engine.is_none() {
         let card_hbm = crate::media::probe::probe_hw_media()
             .map(|p| p.dram_size_bytes)
@@ -3590,12 +3626,12 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
             _ => None,
         };
         if let Some(planned) = resident {
-            if let Some(capacity) = card_hbm.filter(|&n| n < planned) {
-                return Err(format!("Direct-SCAL needs {planned} HBM bytes, card has {capacity}"));
+            if let Some(capacity) = card_hbm.map(crate::engine::direct_hbm::limit_of).filter(|&n| n < planned) {
+                return Err(format!("Direct-SCAL needs {planned} HBM bytes, and a load may use {capacity}"));
             }
             eprintln!("[server] Direct-SCAL resident allocation {planned} bytes including SDK reservations");
         } else {
-            launch_checks(&cfg, card_hbm, comparison.as_ref())?;
+            refused = launch_checks(&cfg, card_hbm, comparison.as_ref())?;
         }
     }
 
@@ -3644,13 +3680,14 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     // a feature on the NIC cores that a model cannot take is off for that model on a server of
     // several models, and fails the load of a server of one (`nic::options::decide`)
     crate::nic::options::set_several_models(serves_several_models(&cfg));
-    let dfusion = fusion::open(&cfg, &models, comparison.as_ref())?;
+    let dfusion = fusion::open(&cfg, &models, comparison.as_ref(), &refused)?;
     registry::commit()?;
     let state = Arc::new(AppState {
         dfusion,
         comparison,
         cfg: cfg.clone(),
         models,
+        refused,
         slot: Mutex::new(EngineSlot {
             weight_selection: Default::default(),
             engine: None,
@@ -3765,9 +3802,11 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
         thread::Builder::new()
             .name("gaudium-eager-load".into())
             .spawn(move || {
-                st.slot.lock().unwrap().loads.ask(0, load_origin::By::Start, None);
-                let loaded = st.ensure_loaded(0, true);
-                st.slot.lock().unwrap().loads.answered(0, &loaded);
+                // the first model that can be served (`launch_checks` leaves one)
+                let first = (0..st.models.len()).find(|&i| st.refusal(i).is_none()).unwrap_or(0);
+                st.slot.lock().unwrap().loads.ask(first, load_origin::By::Start, None);
+                let loaded = st.ensure_loaded(first, true);
+                st.slot.lock().unwrap().loads.answered(first, &loaded);
                 if let Err(e) = loaded {
                     eprintln!("[server] initial model load failed: {e}");
                 }
@@ -4895,6 +4934,10 @@ fn handle_engine_action(state: &Arc<AppState>, req: &HttpRequest, loopback: bool
         return;
     }
     let idx = state.find_model(model);
+    if let Some(why) = state.refusal(idx).filter(|_| matches!(action.as_str(), "start" | "unpark" | "load")) {
+        write_error(stream, 409, "invalid_request_error", why);
+        return;
+    }
     let selection = if let Some(value) = val.get("disabled_taps") {
         let Some(bits) = value.as_u64().filter(|&b| b <= 7 && action == "load"
             && model.and_then(|id| state.model_named(id)) == Some(idx)
@@ -6607,6 +6650,10 @@ fn set_token_rates(rep: &mut crate::engine::GenReport) {
 /// The events of a request's lane jobs, each tagged with its generation: first those that came
 /// while the request waited for its first job's lane, then the channel's.
 struct LaneEvents {
+    state: Arc<AppState>,
+    idx: usize,
+    /// The jobs' stop flags.
+    flags: Vec<Arc<AtomicBool>>,
     rx: std::sync::mpsc::Receiver<(usize, LaneOut)>,
     early: VecDeque<(usize, LaneOut)>,
 }
@@ -6614,7 +6661,24 @@ struct LaneEvents {
 impl LaneEvents {
     /// The next event; `None` once every job's sender is gone.
     fn recv(&mut self) -> Option<(usize, LaneOut)> {
-        self.early.pop_front().or_else(|| self.rx.recv().ok())
+        self.early.pop_front().or_else(|| self.wait(&|| ()))
+    }
+
+    /// The channel's next event; `look` runs four times a second until it comes.
+    fn wait(&self, look: &dyn Fn()) -> Option<(usize, LaneOut)> {
+        use std::sync::mpsc::RecvTimeoutError::{Disconnected, Timeout};
+        loop {
+            match self.rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(ev) => return Some(ev),
+                Err(Disconnected) => return None,
+                Err(Timeout) => look(),
+            }
+            // TODO(rusty-bends-overhaul): a cancelled job leaves the line within one wait, also
+            // while every lane is busy, and its images with it.
+            if self.flags.iter().any(|f| f.load(Ordering::Relaxed)) {
+                self.state.lanes.drop_cancelled(self.idx);
+            }
+        }
     }
 }
 
@@ -6633,6 +6697,7 @@ fn join_lanes(
     gave_up: &dyn Fn() -> bool,
 ) -> Result<LaneEvents, (String, bool)> {
     let (tx, rx) = std::sync::mpsc::channel::<(usize, LaneOut)>();
+    let flags: Vec<Arc<AtomicBool>> = jobs.iter().map(|j| Arc::clone(&j.cancel)).collect();
     let jobs: Vec<LaneJob> = jobs
         .into_iter()
         .enumerate()
@@ -6658,58 +6723,42 @@ fn join_lanes(
     }
     // the request waits for its first job's lane; a session that cannot start ends it here. While
     // the server waits in the card queue, a request whose client went away is cancelled (its
-    // queued jobs then leave, `drop_cancelled`).
-    let mut early = VecDeque::new();
-    let next = || match &state.card {
-        None => rx.recv(),
-        Some(cq) => loop {
-            match rx.recv_timeout(Duration::from_millis(250)) {
-                Ok(ev) => break Ok(ev),
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    break Err(std::sync::mpsc::RecvError)
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    if let Some(g) = group.filter(|_| !cq.has_turn() && gave_up()) {
-                        g.cancel_all();
-                    }
-                }
-            }
-        },
+    // queued jobs then leave the line).
+    let mut feed = LaneEvents { state: Arc::clone(state), idx, flags, rx, early: VecDeque::new() };
+    let look = || {
+        if let Some(g) = group.filter(|_| state.card.as_ref().is_some_and(|cq| !cq.has_turn()) && gave_up()) {
+            g.cancel_all();
+        }
     };
     let err = loop {
-        match next() {
+        match feed.wait(&look) {
             // (the reader sees it too: it says whether the launches will be reported)
-            Ok((0, ev @ LaneOut::Started { .. })) => {
-                early.push_front((0, ev));
+            Some((0, ev @ LaneOut::Started { .. })) => {
+                feed.early.push_front((0, ev));
                 break None;
             }
-            Ok((0, LaneOut::Done(d))) => {
+            Some((0, LaneOut::Done(d))) => {
                 if let Some(g) = group {
                     g.run_ended();
                 }
                 break Some(d.report.err().unwrap_or_default());
             }
-            Ok((0, LaneOut::Token(_))) | Err(_) => break Some("the lane session ended".to_string()),
-            Ok(other) => early.push_back(other),
+            Some((0, LaneOut::Token(_))) | None => break Some("the lane session ended".to_string()),
+            Some(other) => feed.early.push_back(other),
         }
     };
     let Some(e) = err else {
-        return Ok(LaneEvents { rx, early });
+        return Ok(feed);
     };
     let cancelled = group.is_some_and(choices::ChoiceGroup::cancelled);
     if let Some(g) = group {
         // the other generations are stopped, and the request answers once each has ended
         g.cancel_all();
-        for (_, ev) in early.drain(..) {
-            if matches!(ev, LaneOut::Done(_)) {
-                g.run_ended();
-            }
-        }
         while !g.done() {
-            match rx.recv() {
-                Ok((_, LaneOut::Done(_))) => g.run_ended(),
-                Ok(_) => {}
-                Err(_) => break,
+            match feed.recv() {
+                Some((_, LaneOut::Done(_))) => g.run_ended(),
+                Some(_) => {}
+                None => break,
             }
         }
     }
@@ -6762,6 +6811,10 @@ fn run_chat(
             "invalid_request_error",
             &format!("model '{}' is an embedding model; use /v1/embeddings", m.id),
         );
+        return;
+    }
+    if let Some(why) = state.refusal(idx) {
+        refuse(api, stream, begun.as_ref(), 400, "invalid_request_error", why);
         return;
     }
     let prompt = match prepare_prompt(state.cfg.a2ui, m, val) {
@@ -6851,6 +6904,10 @@ fn handle_completions(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Con
             "invalid_request_error",
             &format!("model '{}' is an embedding model; use /v1/embeddings", m.id),
         );
+        return;
+    }
+    if let Some(why) = state.refusal(idx) {
+        api.error(stream, 400, "invalid_request_error", why);
         return;
     }
     let (text, ids) = match &creq.prompt {

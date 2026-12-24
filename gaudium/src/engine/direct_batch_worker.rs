@@ -505,9 +505,9 @@ where
         let (park, park_rows) = cfg.park_told.unwrap_or((0, 0));
         proxy.link.send_u64(park)?;
         proxy.link.send_u64(park_rows)?;
-        let (dir, save, limit, any_build) = crate::prompt_store::to_frame(cfg.prompt_store.as_ref());
+        let (dir, save, limit, bits) = crate::prompt_store::to_frame(cfg.prompt_store.as_ref());
         proxy.link.send_path(&dir)?;
-        for word in [save, limit, any_build.into()] {
+        for word in [save, limit, bits.into()] {
             proxy.link.send_u64(word)?;
         }
         let images = proxy.images.spec.is_some();
@@ -1403,7 +1403,7 @@ fn serve_open_in(
         }
         let prefix_slots = link.recv_u64()?;
         let park = (link.recv_u64()?, link.recv_u64()?);
-        let store = (PathBuf::from(link.recv_text()?), link.recv_u64()?, link.recv_u64()?, link.recv_u64()? != 0);
+        let store = (PathBuf::from(link.recv_text()?), link.recv_u64()?, link.recv_u64()?, link.recv_u64()? as u8);
         let (patches, tokens) = (link.recv_u64()?, link.recv_u64()?);
         let device = match link.code()? {
             0 => VisDevice::VisCard,
@@ -2746,6 +2746,48 @@ mod tests {
         assert_eq!(client.code()?, ERROR, "failed clear_all must return ERROR instead of DONE");
         let err = client.recv_text()?;
         assert!(err.contains("dose reset failure"), "{err}");
+        handle.join().unwrap().unwrap();
+        Ok(())
+    }
+
+    /// A step whose report is refused ends the worker behind its reason, not with an error of its own:
+    /// whether the card may be used again is what the family finds behind the last step.
+    #[test]
+    fn a_refused_step_of_the_lanes_ends_the_worker_without_an_error() -> io::Result<()> {
+        const PROFILE: WorkerProfile = WorkerProfile {
+            version: u64::from_le_bytes(*b"REFUSED1"),
+            worker_arg: "--test-refused-worker",
+            long_name: "Refused step test",
+            short_name: "Refused",
+            environment: Environment::Inherited,
+            predicted_position: false,
+            dense_conversion: false,
+        };
+        const WHY: &str = "T128 step routing 34/606/76 expected stock=76";
+        struct Refusing;
+        impl LaneServer for Refusing {
+            fn hbm_bytes(&self) -> [u64; 5] { [0; 5] }
+            fn clear_all(&mut self) {}
+            fn step_lanes(&mut self, _: Vec<BatchLaneAdmit>, _: &[usize], _: HostRows<'_>) -> Reply<BatchLaneStepResult> {
+                Err(WHY.into())
+            }
+        }
+        let (a, b) = UnixStream::pair()?;
+        let handle = std::thread::spawn(move || serve_on_link(PROFILE, &mut Link::new(b).unwrap(), &mut Refusing));
+        let mut client = Link::new(a)?;
+        assert_eq!(client.code()?, READY);
+        for _ in 0..6 {
+            let _ = client.recv_u64()?;
+        }
+        let _ = client.recv_prefix()?;
+        assert_eq!(client.recv_widths()?, None);
+        assert_eq!(client.code()?, 0);
+        client.tag(LANE_SESSION_START)?;
+        client.tag(LANE_STEP)?;
+        client.send_u64(0)?;
+        client.send_u64(0)?;
+        client.flush()?;
+        assert_eq!((client.code()?, client.recv_text()?), (ERROR, WHY.to_string()));
         handle.join().unwrap().unwrap();
         Ok(())
     }

@@ -89,7 +89,7 @@ pub(super) fn snapshots(r: &mut Resident, kept: &Kept, guard: &dyn Fn() -> Resul
     if let Some(plan) = kept.park {
         s = s.with_parking(&mut r.session, rows, &live, plan, guard)?;
     }
-    s.with_host(&mut r.session, &[host], &[r.hbm], guard)
+    Ok(s.with_host(&mut r.session, &[host], &[r.hbm], guard)?.saving_behind(INTERVAL))
 }
 
 /// Where lane `lane` of `lanes` keeps its prompts, of `slots` positions each.
@@ -118,7 +118,7 @@ pub(super) fn disk(r: &Resident, cfg: &EngineConfig, fp8: bool, kept: &Kept) -> 
         return Ok(None);
     }
     let of = contents(host_rows(&r.layout, &rows(&r.layout))?, r.layout.rings);
-    Disk::new(vec![store_of(store, &of, cfg, fp8)?], vec![r.hbm], of).map(Some)
+    Disk::new(store, vec![store_of(store, &of, cfg, fp8)?], vec![r.hbm], of).map(Some)
 }
 
 /// The files of a load with one lane or several, which write the same bytes for a prompt.
@@ -228,7 +228,7 @@ mod tests {
         }
         // prompts on disk need one, and take it where there is room
         let mut c = cfg(0);
-        c.prompt_store = crate::prompt_store::from_frame(("/prompts".into(), 0, 1 << 30, false));
+        c.prompt_store = crate::prompt_store::from_frame(("/prompts".into(), 0, 1 << 30, 0));
         for (room, want) in [(each, 1), (each - 1, 0)] {
             assert_eq!(plan_kept(&c, &l, base, Some(base + room)).unwrap().slots, want);
         }

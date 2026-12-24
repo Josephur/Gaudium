@@ -12,7 +12,7 @@ mod speculate;
 mod taps;
 use super::super::planner::{Commit, WIDTHS};
 use super::*;
-use crate::engine::{direct_trace, direct_vit::{qwen_vl::Site, room::Room}};
+use crate::engine::{direct_trace, direct_vit::{qwen_vl::Site, room::{Room, Running}}};
 use crate::engine::insight::direct::{observer::Reports, DirectPlan};
 use crate::{
     engine::{
@@ -37,6 +37,8 @@ pub(super) struct Part {
     pub(super) program: PreparedDag,
     pub(super) stock: u32,
     pub(super) batches: u32,
+    /// The layers whose experts take only the prompt's rows of a padded tile ([`Section::trimmed`]).
+    pub(super) trimmed: u32,
     /// The names of its operations, when steps are to be timed (`GAUDIUM_DIRECT_STEP_PROF`).
     pub(super) names: Vec<String>,
 }
@@ -568,7 +570,7 @@ fn prepare_part(s: &mut DagSession, set: &Active<'_>, section: &Section<'_>, til
         |s, part| {
             let free = s.free_command_pages();
             let program = prepare(s, set, part).map_err(|e| format!("prepare {name} ({} nodes, {free} pages available): {e}", part.ops.len()))?;
-            Ok(Part { program, stock: part.ops.iter().map(Work::stock).sum(), batches: part.layers * route_batches(t) as u32, names: if direct_trace::step_prof() { part.labels.to_vec() } else { vec![] } })
+            Ok(Part { program, stock: part.ops.iter().map(Work::stock).sum(), batches: part.layers * route_batches(t) as u32, trimmed: part.trimmed(), names: if direct_trace::step_prof() { part.labels.to_vec() } else { vec![] } })
         },
         |s, parts| super::cleanup::release_all(parts.into_iter().map(|part| part.program), |p| s.release(p)),
     )
@@ -646,12 +648,22 @@ fn shared_lines(tokens: &[i32], live: &[bool]) -> Vec<u8> {
     }
     lines
 }
+/// Whether the routed descriptors a part of a step of `rows` rows ran are as many as the expert passes of its
+/// `lists` lists can take. A pass above 64 rows may leave whole lists empty: slots of 64 rows hold what
+/// 128 rows with the same few experts need in one list. `trimmed`: how many of the passes leave the padding
+/// of the tile out, and the rows they do take.
+// TODO(rusty-bends-overhaul): a part holds whole passes, and the bounds are those of [`Pass::ran_padded`].
+pub(super) fn experts_ran(rows: u64, lists: u32, trimmed: (u32, usize), r: &Ran) -> bool {
+    let (pass, of) = (step_experts(rows, SlotShape::of_rows(rows)), route_batches(rows));
+    u64::from(lists).is_multiple_of(of) && pass.ran_padded(u64::from(lists) / of, (trimmed.0.into(), trimmed.1), r.mme_patched.into(), r.mme_skipped.into())
+}
+
 /// Refuses the report of a step's part that ran other descriptors than its plan has.
 // TODO(rusty-bends-overhaul): a report passes only with exactly `stock` descriptors of the part's own
 // and the routed ones `routed` takes, whether the part was timed or not.
 fn routed_as_planned(r: &Ran, stock: u32, rows: usize, routed: impl Fn(&Ran) -> bool) -> Result<()> {
     if r.mme_passthrough != stock || !routed(r) {
-        return Err(format!("T{rows} step routing {}/{}/{} expected stock={stock}", r.mme_patched, r.mme_skipped, r.mme_passthrough).into());
+        return Err(super::super::decode::StepRefused(format!("T{rows} step routing {}/{}/{} expected stock={stock}", r.mme_patched, r.mme_skipped, r.mme_passthrough)).into());
     }
     Ok(())
 }
@@ -692,6 +704,9 @@ struct Reply {
     count: usize,
     /// The chosen prefix differs from the greedy tokens still on the device.
     repicked: bool,
+    /// The drafter and the picks still read what the step left in its workspace: nobody else works
+    /// there while the reply lasts.
+    running: Running,
 }
 #[derive(Clone)]
 struct Lane {
@@ -800,7 +815,7 @@ impl Session<'_, '_> {
         if crate::signals::term_requested() {
             return Err("stop requested between steps".into());
         }
-        self.room.step();
+        let running = self.room.step();
         let t = input.len();
         if l.odd && self.pairs.iter().any(|p| p.plan.rows == t as u64 && p.programs[1].is_empty()) {
             self.settle.as_ref().ok_or("an odd lane on an even-only width")?.turn(self.s, l)?;
@@ -896,12 +911,6 @@ impl Session<'_, '_> {
                 self.lease.verify()?;
             }
         }
-        let trimmed = group::t64_route_trim(
-            t as u64,
-            pair.commits,
-            pair.plan.batched,
-            pair.plan.prompt_only,
-        );
         let active_rows = if effective_commit > 0 {
             effective_commit
         } else {
@@ -917,29 +926,7 @@ impl Session<'_, '_> {
             let done = (|| -> Result<()> {
                 let mut marked = (t <= 8).then(direct_trace::mark_step).flatten();
                 for part in pair.parts(parity, l.pos, l.edge) {
-                    let routed = |r: &Ran| if part.batches == 0 {
-                        (r.mme_patched, r.mme_skipped) == (0, 0)
-                    } else if trimmed {
-                        let batches_per_layer = route_batches(t as u64) as u32;
-                        let section_layers = if part.batches.is_multiple_of(batches_per_layer) {
-                            part.batches / batches_per_layer
-                        } else {
-                            0
-                        };
-                        rows::trimmed_t64_counters(
-                            section_layers,
-                            active_rows,
-                            r.mme_patched.into(),
-                            r.mme_skipped.into(),
-                        )
-                    } else {
-                        rows::counters(
-                            pair.widths,
-                            part.batches,
-                            r.mme_patched.into(),
-                            r.mme_skipped.into(),
-                        )
-                    };
+                    let routed = |r: &Ran| experts_ran(t as u64, part.batches, (part.trimmed, active_rows), r);
                     launch(self.s, self.lease, &mut self.counters, part, t, routed, &mut marked)?;
                 }
                 marked.into_iter().for_each(|m| m.finish(&format!("a lane's own step of {t} rows")));
@@ -973,6 +960,7 @@ impl Session<'_, '_> {
                 tokens,
                 count,
                 repicked: false,
+                running,
             },
             wide || effective_commit > 0,
         ))
@@ -1007,10 +995,10 @@ fn left_out(asked: &[&[u64]], plans: &[RowsPlan], refused: &BTreeMap<u64, u64>, 
 impl Session<'_, '_> {
     /// One step of `pair`, whose slots have `t` rows each: the card's greedy token behind every row of
     /// a lane, and none of a parked slot, which writes its rows where `seats` has it, or before the end
-    /// of the context.
+    /// of the context; and the step, which lasts until its rows are read.
     // TODO(rusty-bends-overhaul): every lane reads and writes the side of `odd`, every row ends inside
     // its lane's context, and the step commits nothing: `Lane::advance` does.
-    fn step_shared(&mut self, pair: &Pair<'_>, seats: &mut [Seat<'_>], t: usize, odd: bool) -> Result<Vec<Vec<i32>>> {
+    fn step_shared(&mut self, pair: &Pair<'_>, seats: &mut [Seat<'_>], t: usize, odd: bool) -> Result<(Vec<Vec<i32>>, Running)> {
         self.lease.verify()?;
         if crate::signals::term_requested() {
             return Err("stop requested between steps".into());
@@ -1018,7 +1006,7 @@ impl Session<'_, '_> {
         if t == 0 || seats.len() * t != pair.plan.rows as usize {
             return Err("lanes that cannot share a step".into());
         }
-        self.room.step();
+        let running = self.room.step();
         let table = &self.ple.tables[0].1;
         table.request(seats.iter().filter_map(|seat| match seat {
             Seat::Lane(l, input, used) => Some((&l.ctx, &input[..(*used).min(input.len())])),
@@ -1076,11 +1064,7 @@ impl Session<'_, '_> {
         self.lease.verify()?;
         let mut marked = direct_trace::mark_step();
         for part in &pair.programs[usize::from(odd)] {
-            let routed = |r: &Ran| if part.batches == 0 {
-                (r.mme_patched, r.mme_skipped) == (0, 0)
-            } else {
-                rows::counters(pair.widths, part.batches, r.mme_patched.into(), r.mme_skipped.into())
-            };
+            let routed = |r: &Ran| experts_ran(pair.plan.rows, part.batches, (part.trimmed, t), r);
             launch(self.s, self.lease, &mut self.counters, part, seats.len() * t, routed, &mut marked)?;
         }
         marked.into_iter().for_each(|m| m.finish(&format!("a step of {} lanes of {t} rows", seats.len())));
@@ -1096,7 +1080,7 @@ impl Session<'_, '_> {
             }
             out.push(tokens);
         }
-        Ok(out)
+        Ok((out, running))
     }
 }
 
@@ -1232,11 +1216,6 @@ impl Setup {
             config,
             report,
         })
-    }
-
-    /// Bytes of one kept prompt position (0: this load keeps none).
-    pub(in crate::engine::qwen4::direct) fn kept_bytes(&self) -> u64 {
-        self.kept[1]
     }
 
     /// The same one-lane plan with another number of kept positions and what parks beside them. The
@@ -1724,7 +1703,7 @@ impl<'a, 'b> Resident<'a, 'b> {
                 replay::commit_file()
             );
         }
-        if s.pairs.iter().any(|p| p.commits && p.plan.rows == 64) {
+        if s.pairs.iter().any(|p| p.programs.iter().flatten().any(|part| part.trimmed > 0)) {
             eprintln!(
                 "[gaudium] Qwen4 Direct T64 padded-row route trim enabled ({}, {})",
                 group::GROUP_TRIM,
@@ -1902,11 +1881,13 @@ impl<'a, 'b> Resident<'a, 'b> {
 }
 
 impl Resident<'_, '_> {
-    /// Keeps prompts on disk too (`--prompt-store`), keyed by all that decides the bytes behind a
-    /// prompt block but the tokens. After [`Resident::add_prompt_widths`]: the widths that found
-    /// room, and whether they commit the recurrent state, are part of the key.
-    // TODO(rusty-bends-overhaul): two loads of one build with equal keys write the same bytes for
-    // the same prompt.
+    /// The prompt widths that found room, and whether they commit the recurrent state, for the key of
+    /// the files. After [`Resident::add_prompt_widths`].
+    fn saved_tiles(&self) -> String {
+        kept::tiles(self.session.pairs.iter().map(|p| (p.plan.rows, p.commits || p.plan.prompt_only)))
+    }
+
+    /// Keeps prompts on disk too (`--prompt-store`; [`kept::store_key`]).
     pub(in crate::engine::qwen4::direct) fn keep_on_disk(
         &mut self,
         cfg: &crate::prompt_store::Config,
@@ -1915,7 +1896,7 @@ impl Resident<'_, '_> {
         target: &Path,
         draft: Option<&Path>,
     ) -> Result<()> {
-        use crate::{engine::direct_files::{self, Contents, Disk}, prompt_store::{Key, Store, FLAG_DIR}};
+        use crate::{engine::direct_files::{Contents, Disk}, prompt_store::{Key, Store, FLAG_DIR}};
         if !self.kept.enabled() {
             eprintln!("[gaudium] saved prompts: off ({FLAG_DIR} needs a kept prompt position, and this load keeps none)");
             return Ok(());
@@ -1934,20 +1915,12 @@ impl Resident<'_, '_> {
             drafter: spans,
         };
         let drafter = of.drafter(draft, "as the target's")?;
-        let mut key = direct_files::identity("Qwen4 Direct 3", kernels, &["GAUDIUM_DIRECT_", "GAUDIUM_Q4_DIRECT_"], target)?;
-        key.extend([
-            // (the target's state has a drafter's replay in it: a load takes only its own drafter's files)
-            ("drafter", draft.map_or(Ok("none".into()), |d| direct_files::fingerprint(d, false))?),
-            ("prompt tiles", kept::tiles(s.pairs.iter().map(|p| (p.plan.rows, p.commits || p.plan.prompt_only)))),
-            ("weights", format!("{weights}, {} bytes", plan.layout.weights)),
-            ("layout", of.layout()),
-        ]);
+        let mut key = kept::store_key("Qwen4 Direct 3", [kernels, target], draft, weights, plan.layout.weights, self.saved_tiles(), &of)?;
         if s.in_place > 0 {
             key.push(("positions read in place", s.in_place.to_string()));
         }
         let areas = [&[s.buf.model, s.buf.ids, lane][..], &areas].concat();
-        self.kept.set_disk(Disk::new(vec![Store::new(cfg, Key(key)).with_drafter(drafter)], areas, of)?);
-        Ok(())
+        self.kept.set_disk(Disk::new(cfg, vec![Store::new(cfg, Key(key)).with_drafter(drafter)], areas, of)?)
     }
 
     /// While no request waits (`stop` says that one does): what the kept prompts have to do.
@@ -1986,6 +1959,28 @@ impl Resident<'_, '_> {
 #[cfg(test)]
 mod setup_tests {
     use super::*;
+
+    /// A long prompt of one word gives every row the same experts.
+    #[test]
+    fn a_wide_tile_of_one_word_leaves_lists_empty() {
+        let zero = std::time::Duration::ZERO;
+        let ran = |rows, passes: u32, slots: u32| {
+            let words = passes * 128 * route_batches(rows) as u32;
+            experts_ran(rows, passes * route_batches(rows) as u32, (0, 0), &Ran { sobs: [0; 8], compute_increments: 0, doorbell: zero, submit_to_drain: zero, mme_patched: 2 * slots, mme_skipped: words - 2 * slots, mme_passthrough: 0 })
+        };
+        // (17 slots of a layer is what a card reported for 128 rows of two words in turns)
+        assert!(ran(128, 1, 17));
+        // (and 366 for a block of 2048 rows of a text, more than any tile takes)
+        assert!(ran(2048, 1, 366));
+        for (rows, least, most) in [(64, 64, 288), (128, 16, 268), (256, 32, 284), (512, 64, 316), (1024, 128, 380), (2048, 256, 508)] {
+            for passes in [1, 40] {
+                assert!(ran(rows, passes, passes * least) && ran(rows, passes, passes * most), "{rows}");
+                assert!(!ran(rows, passes, passes * least - 1) && !ran(rows, passes, passes * most + 1), "{rows}");
+            }
+        }
+        // (a part never holds a piece of a pass)
+        assert!(!experts_ran(128, 4, (0, 0), &Ran { sobs: [0; 8], compute_increments: 0, doorbell: zero, submit_to_drain: zero, mme_patched: 34, mme_skipped: 478, mme_passthrough: 0 }));
+    }
 
     #[test]
     fn a_part_that_ran_other_descriptors_than_planned_is_refused() {

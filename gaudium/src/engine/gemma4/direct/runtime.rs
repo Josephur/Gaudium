@@ -81,6 +81,9 @@ pub(crate) fn report(l: &Layout, kept: &Kept, taps: u64, encoders: EncoderBytes)
         if b.park > 0 {
             r.add(CatKv, "kv-park", "prompts parked beside the lanes (--prefix-park-gb)", b.park);
         }
+        if b.steer_scratch > 0 {
+            r.add(CatScratch, "lane steer workspace", "per-lane dose cells and projected residual", b.steer_scratch);
+        }
         r.add(CatScratch, "step workspace", "a step of all lanes", b.work);
     }
     if kept.slots_bytes > 0 {
@@ -511,7 +514,7 @@ fn build_programs<M: Prepare>(e: &Emit<'_>, ks: &[u32], lanes: Option<&LaneLayou
     let mut batched = match lanes {
         Some(l) => {
             begin(m, "programs of the lanes");
-            let made = batch::programs(e.k, l, drafts, m)?;
+            let made = batch::programs(e.k, l, drafts, e.steer, m)?;
             // TODO(rusty-bends-overhaul): a load has all its lanes' copies before its first spare program.
             m.copies()?;
             Some(made)
@@ -582,8 +585,8 @@ fn build_programs<M: Prepare>(e: &Emit<'_>, ks: &[u32], lanes: Option<&LaneLayou
     let half = shorter(m, &mut left, half)?;
     // (beside lanes a plain step only ends a prompt, and a lane that writes alone has one of its own)
     if let (Some(l), Some(b)) = (lanes, &mut batched) {
-        b.add_alone(e.k, l, need.iter().rev().copied(), m, &mut left)?;
-        b.add_drafted(e.k, l, m, &mut left)?;
+        b.add_alone(e.k, l, need.iter().rev().copied(), e.steer, m, &mut left)?;
+        b.add_drafted(e.k, l, e.steer, m, &mut left)?;
     }
     for nch in widths(chunks).into_iter().rev().filter(|w| lanes.is_none() && !need.contains(w)) {
         steps.add(e, nch, m, &mut left, true, "")?;
@@ -591,7 +594,7 @@ fn build_programs<M: Prepare>(e: &Emit<'_>, ks: &[u32], lanes: Option<&LaneLayou
     let quarter = shorter(m, &mut left, quarter)?;
     runs(m, &mut left, 2..=RUN - 1)?;
     if let (Some(l), Some(b)) = (lanes, &mut batched) {
-        b.add_alone(e.k, l, widths(chunks).into_iter().rev().filter(|w| !need.contains(w)), m, &mut left)?;
+        b.add_alone(e.k, l, widths(chunks).into_iter().rev().filter(|w| !need.contains(w)), e.steer, m, &mut left)?;
     }
     let short = quarter.into_iter().chain(half).collect();
     let tail = groups(d).iter().take_while(|g| g.start < plan::prompt_layers(d)).count();
@@ -948,7 +951,11 @@ impl Resident {
             lease.before_program()?;
             zero_spans(&mut session, sram, std::iter::once(state).chain(lanes.as_ref().map(|l| l.0.span())))?;
             let steer_rt = match (steer, layout.steer) {
-                (Some(plan), Some(st)) => Some(crate::engine::direct_steer::SteerRuntime::new(&mut session, hbm, plan, st.spans)?),
+                (Some(mut plan), Some(st)) => {
+                    // Staging's own SteerSpans has 1 dose cell; multi-lane dose cells live in `lanes`.
+                    plan.lanes = 1;
+                    Some(crate::engine::direct_steer::SteerRuntime::new(&mut session, hbm, plan, st.spans)?)
+                }
                 _ => None,
             };
             eprintln!(
@@ -997,47 +1004,125 @@ impl Resident {
         self.steer.as_ref().map(|rt| rt.plan.digest)
     }
 
-    /// Diagnostic check (`GAUDIUM_STEER_VERIFY=1`): reads back pre- and post-steer residual rows
-    /// of the last drained decode step (`rows` rows) and checks bit-exact parity against the host
-    /// arithmetic reference `direct_steer::reference_bf16_row`.
-    pub(super) fn verify_steer_step(&mut self, rows: u32) -> std::result::Result<(), String> {
-        if !crate::engine::direct_steer::verify_enabled() {
+    /// Writes `lane`'s quantized steering dose to both the plain-round cell and (when drafting)
+    /// all `each` drafted-round cells, returning the canonical dose and optional prefix mark.
+    pub(super) fn steer_set_lane(&mut self, lane: usize, dose: f32) -> std::result::Result<(f32, Option<crate::engine::qwen3::prefix_cache::ImageId>), String> {
+        let Some(rt) = &self.steer else {
+            return Ok((0.0, None));
+        };
+        let Some(ls) = self.lanes.as_ref().and_then(|(_, l)| l.steer) else {
+            return Err("Gemma 4 multi-lane steering buffers missing".into());
+        };
+        if lane >= ls.lanes as usize {
+            return Err(format!("steering lane {lane} out of range ({})", ls.lanes));
+        }
+        let fixed = crate::steer::dose_fixed(f64::from(dose));
+        let clean = crate::steer::dose_real(fixed);
+        let mark = crate::engine::direct_steer::fixed_dose_mark(&rt.plan, clean);
+        let cell = crate::engine::direct_steer::dose_cell_bytes(clean);
+        let plain_span = ls
+            .plain_doses
+            .subspan(lane as u64 * crate::engine::direct_steer::DOSE_CELL_BYTES, crate::engine::direct_steer::DOSE_CELL_BYTES)
+            .map_err(|e| e.to_string())?;
+        self.put_bytes(plain_span, &cell).map_err(|e| e.to_string())?;
+        if let Some(drafted) = ls.drafted_doses {
+            let each = ls.each as usize;
+            let mut repeated = Vec::with_capacity(each * cell.len());
+            for _ in 0..each {
+                repeated.extend_from_slice(&cell);
+            }
+            let span = drafted
+                .subspan(
+                    lane as u64 * u64::from(ls.each) * crate::engine::direct_steer::DOSE_CELL_BYTES,
+                    repeated.len() as u64,
+                )
+                .map_err(|e| e.to_string())?;
+            self.put_bytes(span, &repeated).map_err(|e| e.to_string())?;
+        }
+        Ok((clean, mark))
+    }
+
+    /// Mirrors the active lane's dose into staging's 1-lane dose cell before a prompt tile.
+    pub(super) fn steer_prepare_prefill(&mut self, dose: f32) -> std::result::Result<(), String> {
+        let Some(rt) = self.steer.as_mut() else {
+            return Ok(());
+        };
+        let _ = rt.update_dose(&mut self.session, 0, dose)?;
+        Ok(())
+    }
+
+    /// Diagnostic check (`GAUDIUM_STEER_VERIFY=1`) for a multi-lane `plain` or `drafted` round.
+    pub(super) fn verify_steer_round(&mut self, drafted: bool, lane_doses: &[f32]) -> std::result::Result<(), String> {
+        let Some(rt) = &self.steer else {
+            return Ok(());
+        };
+        if !rt.verify_enabled() {
             return Ok(());
         }
-        let (Some(rt), Some(st)) = (&self.steer, self.layout.steer) else {
-            return Ok(());
+        let (rows, each, pre_span, post_span) = {
+            let Some((_, l)) = &self.lanes else {
+                return Ok(());
+            };
+            let r = if drafted { l.drafted.as_ref() } else { Some(&l.plain) };
+            let Some(r) = r else { return Ok(()) };
+            let Some(st) = r.step.steer else { return Ok(()) };
+            (r.step.rows as usize, r.each as usize, r.step.step[st.layer].x[1], st.step_out)
         };
         let hp = self.layout.dec.hp as usize;
         let mut r_pad = vec![0.0f32; hp];
         let dir = &rt.plan.steering.patch.layers[rt.plan.steering.patch.trigger].dir.direction;
         r_pad[..dir.len()].copy_from_slice(dir);
+        let bytes = (hp * 2 * rows) as u64;
+        let x_bytes = self.read(pre_span, bytes).map_err(|e| e.to_string())?;
+        let y_bytes = self.read(post_span, bytes).map_err(|e| e.to_string())?;
+        let mut row_doses = Vec::with_capacity(rows);
+        for &d in lane_doses {
+            for _ in 0..each {
+                row_doses.push(d);
+            }
+        }
+        crate::engine::direct_steer::verify_rows_exact("g4-batch", &x_bytes, &y_bytes, hp, &r_pad, &row_doses)
+    }
+
+    /// Diagnostic check (`GAUDIUM_STEER_VERIFY=1`) for a single-lane `alone` step of `rows` rows.
+    pub(super) fn verify_steer_alone(&mut self, rows: u32, dose: f32) -> std::result::Result<(), String> {
+        let (Some(rt), Some(st)) = (&self.steer, self.layout.steer) else {
+            return Ok(());
+        };
+        if !rt.verify_enabled() {
+            return Ok(());
+        }
+        let hp = self.layout.dec.hp as usize;
+        let mut r_pad = vec![0.0f32; hp];
+        let dir = &rt.plan.steering.patch.layers[rt.plan.steering.patch.trigger].dir.direction;
+        r_pad[..dir.len()].copy_from_slice(dir);
+        let bytes = (hp * 2 * rows as usize) as u64;
+        let x_bytes = self.read(self.layout.step[st.layer].x[1], bytes).map_err(|e| e.to_string())?;
+        let y_bytes = self.read(st.step_out, bytes).map_err(|e| e.to_string())?;
+        let doses = vec![dose; rows as usize];
+        crate::engine::direct_steer::verify_rows_exact("g4-batch-alone", &x_bytes, &y_bytes, hp, &r_pad, &doses)
+    }
+
+    /// Diagnostic check (`GAUDIUM_STEER_VERIFY=1`): reads back pre- and post-steer residual rows
+    /// of the last drained decode step (`rows` rows) and checks bit-exact parity against the host
+    /// arithmetic reference `direct_steer::reference_bf16_row`.
+    pub(super) fn verify_steer_step(&mut self, rows: u32) -> std::result::Result<(), String> {
+        let (Some(rt), Some(st)) = (&self.steer, self.layout.steer) else {
+            return Ok(());
+        };
+        if !rt.verify_enabled() {
+            return Ok(());
+        }
+        let hp = self.layout.dec.hp as usize;
         let dose = rt.current_dose(0);
         let bytes = (hp * 2 * rows as usize) as u64;
         let x_bytes = self.read(self.layout.step[st.layer].x[1], bytes).map_err(|e| e.to_string())?;
         let y_bytes = self.read(st.step_out, bytes).map_err(|e| e.to_string())?;
-        let mut mismatches = 0usize;
-        let mut first_mm: Option<(usize, usize, u16, u16)> = None;
-        for row in 0..rows as usize {
-            let off = row * hp * 2;
-            let x: Vec<u16> = x_bytes[off..off + hp * 2].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-            let y: Vec<u16> = y_bytes[off..off + hp * 2].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-            let want = crate::engine::direct_steer::reference_bf16_row(&x, &r_pad, dose);
-            for (ch, (&got_u, &want_u)) in y.iter().zip(&want).enumerate() {
-                if got_u != want_u && !(got_u & 0x7fff == 0 && want_u & 0x7fff == 0) {
-                    if first_mm.is_none() {
-                        first_mm = Some((row, ch, got_u, want_u));
-                    }
-                    mismatches += 1;
-                }
-            }
-        }
-        if let Some((row, ch, got_u, want_u)) = first_mm {
-            eprintln!("[g4-direct] steer verify first mismatch: row={row} ch={ch} got=0x{got_u:04x} want=0x{want_u:04x}");
-        }
-        eprintln!("[g4-direct] steer verify: layer={} rows={} dose={:.4} mismatches={}", st.layer, rows, dose, mismatches);
-        if mismatches > 0 {
-            return Err(format!("steer verify mismatch: {mismatches} bf16 elements differed at layer {} dose {dose}", st.layer));
-        }
+        let rt = self.steer.as_ref().unwrap();
+        let dir = &rt.plan.steering.patch.layers[rt.plan.steering.patch.trigger].dir.direction;
+        let doses = vec![dose; rows as usize];
+        crate::engine::direct_steer::verify_rows_exact("g4-direct", &x_bytes, &y_bytes, hp, dir, &doses)?;
+        eprintln!("[g4-direct] steer verify: layer={} rows={} dose={:.4} mismatches=0", st.layer, rows, dose);
         Ok(())
     }
 

@@ -8,6 +8,8 @@ mod aliases;
 #[cfg(test)]
 pub(super) use aliases::Route;
 pub(super) use aliases::{admit, family_of};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+pub(super) use aliases::routes_of;
 pub use aliases::{run_alias_server, run_routed_server, DirectAliases};
 
 pub(super) enum Comparison {
@@ -31,7 +33,9 @@ impl Comparison {
                 // one lane: the request's own picker; batched: the parent's
                 | Route::Glimmer { .. }
                 // the parent picks every row a request controls
-                | Route::Gemma4 { .. } | Route::Inkling2 { .. } => true,
+                | Route::Gemma4 { .. } | Route::Inkling2 { .. }
+                // (no request reaches it)
+                | Route::Refused(_) => true,
             }),
         }
     }
@@ -65,7 +69,7 @@ impl Comparison {
             Self::DSpine { .. } | Self::Direct(_) => true,
             Self::Aliases(routes) => routes.get(id).is_some_and(|route| match route {
                 Route::Qwen4 { .. } | Route::Q4Batch { .. } | Route::DSpine { .. } | Route::Glimmer { .. } | Route::Gemma4 { .. } => true,
-                Route::Q3Batch { .. } | Route::Inkling2 { .. } => false,
+                Route::Q3Batch { .. } | Route::Inkling2 { .. } | Route::Refused(_) => false,
             }),
             Self::WaveSteps => false,
         }
@@ -358,7 +362,6 @@ mod tests {
                         h6: "coefficients".into(),
                         profile: Some("reports".into()),
                         bytes: 1,
-                        kept: [0; 2],
                     },
                 ),
                 ("glimmer".into(), Route::Glimmer { h6: "coefficients".into(), profile: None, bytes: 1 }),

@@ -275,7 +275,14 @@ pub(super) struct Profile {
     /// The pages counted for a model the sets were not measured with, and those of its prefix
     /// copies.
     pub counted: Option<(super::step::Bill, usize)>,
+    /// Activation steering adds one kernel window (`gaudium_steer`) and a small page allowance
+    /// on measured (uncounted) models. Zero when off.
+    pub steer: bool,
 }
+
+/// Command pages / kernel windows added to measured (uncounted) models when `--steer` is on.
+const STEER_PAGES: usize = 128;
+const STEER_WINDOWS: usize = 1;
 
 /// Whether the pages and windows in this file were measured with a model of these sizes.
 // TODO(rusty-bends-overhaul): a model of any other sizes is billed for a count of its own programs.
@@ -303,13 +310,13 @@ const ENCODER_WINDOWS: usize = 5;
 
 /// Why the programs of `groups` groups of paged attention have no command memory.
 fn no_room(e: &dyn std::fmt::Display, groups: u64, required: CommandFootprint, paged: usize) -> Box<dyn std::error::Error> {
-    format!(
+    crate::engine::direct_hbm::no_room(format!(
         "{e}: a long context of {groups} groups of paged attention needs {} command pages before \
          any optional program ({paged} of them its paged attention), and the command arena \
          holds {}",
         required.command_pages,
         MAX_STOCK_SHARED_BYTES / 4096
-    )
+    ))
     .into()
 }
 
@@ -352,8 +359,12 @@ impl Profile {
         CommandFootprint {
             command_pages: commands
                 + if self.prefix { PREFIX_PAGES[0] + self.park } else { 0 }
+                + if self.steer { STEER_PAGES } else { 0 }
                 + self.encoder_pages().command_pages,
-            kernel_windows: if self.fp8 { 32 } else { 30 } + self.drafter + self.encoder_pages().kernel_windows,
+            kernel_windows: if self.fp8 { 32 } else { 30 }
+                + self.drafter
+                + if self.steer { STEER_WINDOWS } else { 0 }
+                + self.encoder_pages().kernel_windows,
         }
     }
 
@@ -515,8 +526,15 @@ impl Profile {
                 + split
                 + if diagonal { DIAGONAL_PAGES } else { 0 }
                 + if self.prefix { PREFIX_PAGES[1] + self.park } else { 0 }
+                + if self.steer { STEER_PAGES } else { 0 }
                 + self.encoder_pages().command_pages,
-            kernel_windows: windows + if self.fp8 {10}else{0} + kh + extra + self.drafter + self.encoder_pages().kernel_windows,
+            kernel_windows: windows
+                + if self.fp8 {10}else{0}
+                + kh
+                + extra
+                + self.drafter
+                + if self.steer { STEER_WINDOWS } else { 0 }
+                + self.encoder_pages().kernel_windows,
         };
         if kv8 {
             let load = usize::from(self.fp8) + usize::from(self.tall);
@@ -659,6 +677,7 @@ mod tests {
             lanes: None,
             drafter: 0,
             counted: None,
+            steer: false,
         })
     }
 

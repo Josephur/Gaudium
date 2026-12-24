@@ -499,12 +499,7 @@ impl Q4BatchLaneServer {
             self.owner.lease.before_program()?;
             let r = self.session.run(&part.program)?;
             if r.mme_passthrough != part.stock
-                || !rows::counters(
-                    panel.widths,
-                    part.batches,
-                    r.mme_patched.into(),
-                    r.mme_skipped.into(),
-                )
+                || !super::live::experts_ran(panel.plan.rows, part.batches, (part.trimmed, panel.plan.rows as usize), &r)
             {
                 return Err(format!(
                     "Q4 batch routing mismatch {}/{}/{} expected stock={}",

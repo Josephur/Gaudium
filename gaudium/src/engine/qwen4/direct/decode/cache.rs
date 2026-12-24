@@ -81,7 +81,7 @@ impl Cache {
         self.0.begin(session, &r.prompt, &[], r.params.cache_prompt, &|| lease.verify())
     }
 
-    pub fn capture(&self, session: &mut DagSession, plan: &Plan, rows: u64, lease: &Lease) -> Result<()> {
+    pub fn capture(&mut self, session: &mut DagSession, plan: &Plan, rows: u64, lease: &Lease) -> Result<()> {
         self.0.capture(session, plan, rows, &|| lease.verify())
     }
 

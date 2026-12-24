@@ -16,7 +16,7 @@
 //! only at the end of a full block ([`block_captures`]), so every row and indexer block below it
 //! is what a cold read writes; they park nothing.
 //!
-//! - **On disk** ([`Disk`], `--prompt-store`): the live state of a kept position and the rows below
+//! - **On disk** ([`Disk`], `--prompt-store`): the state of a kept position and the rows below
 //!   it go to a file, and a later process copies them back and holds them like a prompt it read.
 //!
 //! - **In host memory** ([`HostSide`], `--cache-ram`): the same two, of as many conversations as
@@ -28,6 +28,7 @@
 //! only prepares the copies (at load: nothing is prepared or allocated per request) and runs them.
 use super::direct_files::{self, Disk};
 use super::direct_host::{SavedRows, HostSide};
+use super::qwen3::host_tier::Share;
 use super::qwen3::park_tier::{self, HbmCopyStats, ParkPlan, ParkReport, ParkSite, ParkTier, SlotLayout};
 use super::qwen3::prefix_cache::{ImageId, Plan, PrefixCache, PrefixStats};
 use g2cf_exec::{
@@ -59,7 +60,10 @@ struct Slot {
 /// copies that save it into a place of [`LiveState::bytes`] bytes and restore it from there.
 /// The place holds the spans one after another, in order.
 pub(super) trait LiveState {
-    fn bytes(&self) -> u64;
+    fn spans(&self) -> &[Span];
+    fn bytes(&self) -> u64 {
+        slot_bytes(self.spans())
+    }
     /// `[save, restore]` programs for `place`, prepared now.
     fn copies(&self, session: &mut DagSession, place: Span) -> Result<[Vec<PreparedDag>; 2]>;
 }
@@ -68,8 +72,8 @@ pub(super) trait LiveState {
 pub(super) struct Linear<'a>(pub &'a [Span]);
 
 impl LiveState for Linear<'_> {
-    fn bytes(&self) -> u64 {
-        slot_bytes(self.0)
+    fn spans(&self) -> &[Span] {
+        self.0
     }
 
     fn copies(&self, session: &mut DagSession, place: Span) -> Result<[Vec<PreparedDag>; 2]> {
@@ -87,8 +91,8 @@ pub(super) struct Compact<'a> {
 }
 
 impl LiveState for Compact<'_> {
-    fn bytes(&self) -> u64 {
-        slot_bytes(self.live)
+    fn spans(&self) -> &[Span] {
+        self.live
     }
 
     fn copies(&self, session: &mut DagSession, place: Span) -> Result<[Vec<PreparedDag>; 2]> {
@@ -318,8 +322,17 @@ pub(super) struct Snapshots {
     /// Where the slots lie, one after another, and their allocation when it is their own.
     places: Vec<Span>,
     pool: Option<ResidentBuffer>,
+    /// The state each of them is a copy of, span after span.
+    live: Vec<Span>,
     park: Option<Parking>,
     host: Option<HostSide>,
+    disk: Option<Disk>,
+    /// Rows a tile or a step writes at most from its first one on, for an engine that saves a prompt
+    /// behind the request that drops it ([`Self::saving_behind`]), and the part of the steps' time for that.
+    reach: u64,
+    share: Share,
+    /// When the last step began.
+    stepped: Option<Instant>,
 }
 
 /// Rows an engine only ever appends (full-attention K/V). Each cache is `chunks` chunks of one
@@ -659,10 +672,11 @@ impl Parking {
         session: &'a mut DagSession,
         table: &'a mut PrefixCache,
         slots: &'a [Slot],
+        host: Option<&'a mut HostSide>,
         guard: Guard<'a>,
     ) -> (&'a mut ParkTier, DirectSite<'a>) {
         let Self { tier, rows, chunks, state, chunk_bytes, state_bytes } = self;
-        (tier, DirectSite { session, table, slots, chunks, state, rows, chunk_bytes: *chunk_bytes, state_bytes: *state_bytes, guard })
+        (tier, DirectSite { session, table, slots, host, chunks, state, rows, chunk_bytes: *chunk_bytes, state_bytes: *state_bytes, guard })
     }
 
     fn programs(&self) -> impl Iterator<Item = &PreparedDag> {
@@ -685,6 +699,8 @@ struct DirectSite<'a> {
     session: &'a mut DagSession,
     table: &'a mut PrefixCache,
     slots: &'a [Slot],
+    /// Host memory that may still lack some of a prompt on the card.
+    host: Option<&'a mut HostSide>,
     chunks: &'a [Vec<[Vec<PreparedDag>; 2]>],
     state: &'a [[Vec<PreparedDag>; 2]],
     rows: &'a Rows,
@@ -786,6 +802,10 @@ impl ParkSite for DirectSite<'_> {
         (|| -> Result<HbmCopyStats> {
             let t0 = Instant::now();
             let range = self.chunk_range(from, to);
+            if let Some(host) = self.host.as_mut() {
+                let rows = (range.end as u64).saturating_mul(self.rows.chunk_rows);
+                host.before(self.session, self.table.tile(), rows, kept, self.guard)?;
+            }
             let mut ranges = range.len() as u64 * self.rows.caches.len() as u64;
             let mut bytes = self.copy_rows(slot, range, false)?;
             if let Some(k) = kept {
@@ -900,10 +920,11 @@ pub(super) fn note(line: String) {
 /// They give way to the context: a count that does not fit beside the rest of the plan in the
 /// `usable` bytes a session may plan (`direct_hbm::limit`, asked for only then) shrinks to as many
 /// as do, down to none, and the log says how many and why. A plan that does not fit even without
-/// them is left to its caller's refusal. `plan(n)`: the plan's bytes with `n` positions.
-// TODO(rusty-bends-overhaul): the result is the ask when its plan fits, the card is unknown or
-// even no position fits; otherwise it is the most positions, at most the ask, whose plan fits the
-// usable bytes. A context that fits without kept positions is never refused for them.
+/// them has none, so its caller's refusal states the least the load can need. `plan(n)`: the
+/// plan's bytes with `n` positions.
+// TODO(rusty-bends-overhaul): the result is the ask when its plan fits or the card is unknown;
+// otherwise it is the most positions, at most the ask, whose plan fits the usable bytes, and 0
+// when none does. A context that fits without kept positions is never refused for them.
 pub(crate) fn fit_kept(
     what: &str,
     ask: u64,
@@ -923,7 +944,7 @@ pub(crate) fn fit_kept(
     // (a plan takes seconds: the one without positions is made only where the ask does not fit)
     let rest = bare()?;
     if rest > usable {
-        return Ok(ask);
+        return Ok(0);
     }
     let each = plan(1).saturating_sub(rest);
     let mut n = crate::core::hbm::grant_prefix_slots(ask, each, rest, usable).min(ask - 1);
@@ -986,7 +1007,7 @@ pub(super) fn plan_kept(
     let slots = fit_kept(what, asked, || card, |n| Ok(base + n * each))?;
     let slots_bytes = slots * each;
     if let Some(card) = card {
-        crate::core::hbm::check_hbm_fit(base, card).map_err(|_| format!("{what} needs {base} bytes of HBM without kept prompt positions, {card} usable"))?;
+        crate::core::hbm::check_hbm_fit(base, card).map_err(|_| super::direct_hbm::no_room(format!("{what} needs {base} bytes of HBM without kept prompt positions, {card} usable")))?;
     }
     let ask = cfg.park.as_ref();
     let park = if slots > 0 {
@@ -1062,7 +1083,7 @@ fn chunk_sizes(rows: &Rows) -> Result<Vec<u64>> {
 impl Snapshots {
     /// No reuse.
     pub(super) fn off() -> Self {
-        Self { table: PrefixCache::off(), slots: Vec::new(), places: Vec::new(), pool: None, park: None, host: None }
+        Self { table: PrefixCache::off(), slots: Vec::new(), places: Vec::new(), pool: None, live: Vec::new(), park: None, host: None, disk: None, reach: 0, share: Share::default(), stepped: None }
     }
 
     #[cfg(test)]
@@ -1113,7 +1134,7 @@ impl Snapshots {
             table.keep_first(slots.len() as u64);
         }
         let places = (0..slots.len() as u64).map(|i| pool.subspan(i * bytes, bytes)).collect::<std::result::Result<_, _>>()?;
-        Ok(Self { table, slots, places, pool: None, park: None, host: None })
+        Ok(Self { table, slots, places, pool: None, live: live.spans().to_vec(), park: None, host: None, disk: None, reach: 0, share: Share::default(), stepped: None })
     }
 
     /// Add host memory behind the kept positions, within the budget the server gave this worker
@@ -1129,12 +1150,35 @@ impl Snapshots {
         Ok(self)
     }
 
-    /// While no request waits: copies what host memory lacks of the held prompt, until `stop`
-    /// says that one does. `may_save`: the state the last request left is one any later request
+    /// Keep prompts on `disk` too (`--prompt-store`), after [`Self::with_host`].
+    pub(super) fn with_disk(mut self, disk: Option<Disk>) -> Result<Self> {
+        if let Some(disk) = disk.filter(|_| !self.slots.is_empty()) {
+            let disk = disk.with_slots(&self.live, &self.places, self.pool, self.host.as_ref())?;
+            if let Some(row) = disk.row_asked() {
+                self.table.keep_at(row);
+            }
+            self.disk = Some(disk);
+        }
+        Ok(self)
+    }
+
+    /// The row a prompt of `len` tokens with these marks is saved to disk at, if it is saved.
+    pub(super) fn saves_at(&self, len: u64, marks: &[ImageId]) -> Option<u64> {
+        self.disk.as_ref().filter(|d| d.takes(marks))?.saves_at(len, self.table.tile())
+    }
+
+    /// While no request waits: copies what host memory and the disk lack of the held prompt, until
+    /// `stop` says that one does. `may_save`: the state the last request left is one any later request
     /// can take.
     pub(super) fn idle(&mut self, session: &mut DagSession, may_save: bool, stop: &mut dyn FnMut() -> bool, guard: Guard) -> Result<()> {
-        match self.host.as_mut().filter(|_| may_save) {
-            Some(host) => host.idle(session, &self.table, stop, guard),
+        if !may_save {
+            return Ok(());
+        }
+        if let Some(host) = &mut self.host {
+            host.idle(session, &self.table, stop, guard)?;
+        }
+        match &mut self.disk {
+            Some(disk) => disk.idle(session, &self.table, stop, guard),
             None => Ok(()),
         }
     }
@@ -1186,7 +1230,7 @@ impl Snapshots {
     }
 
     pub(super) fn stats(&self) -> Option<PrefixStats> {
-        self.table.enabled().then(|| PrefixStats { host: self.host.as_ref().map(HostSide::stats), ..self.table.stats() })
+        self.table.enabled().then(|| PrefixStats { host: self.host.as_ref().map(HostSide::stats), files: self.disk.as_ref().and_then(Disk::stats), ..self.table.stats() })
     }
 
     /// What parking did for the last request (`None`: this load parks nothing).
@@ -1204,8 +1248,45 @@ impl Snapshots {
         Ok(())
     }
 
+    /// With host memory: a prompt that a request drops is saved behind its first token, but for the rows and
+    /// the positions the request writes over, which are saved before. The engine tells of every step it
+    /// makes ([`Self::before_step`]); `reach`: rows a tile or a step writes at most from the
+    /// row it begins at.
+    pub(super) fn saving_behind(mut self, reach: u64) -> Self {
+        (self.reach, self.host) = (reach, self.host.map(HostSide::saving_behind));
+        self
+    }
+
+    /// Between two steps, while the card is idle; the next one writes to the rows from `row` on
+    /// (`u64::MAX`: to all of them). A slice of a prompt on its way to host memory goes there when it is
+    /// due, and what the step writes over of it in any case.
+    // TODO(rusty-bends-overhaul): no row and no slot is written while a prompt on its way to host memory
+    // lacks it.
+    pub(super) fn before_step(&mut self, session: &mut DagSession, row: u64, guard: Guard) -> Result<()> {
+        let Some(host) = self.host.as_mut().filter(|h| h.has_behind()) else { return Ok(()) };
+        if let Some(bytes) = self.stepped.take().and_then(|at| self.share.due(at.elapsed())) {
+            let began = Instant::now();
+            host.save_rest(session, bytes, guard)?;
+            self.share.took(began.elapsed());
+        }
+        host.before(session, self.table.tile(), row.saturating_add(self.reach), None, guard)?;
+        self.stepped = Some(Instant::now());
+        Ok(())
+    }
+
+    /// `plan`, for a prompt of `rows` rows still to be read, writes over as few positions as it can do with
+    /// that host memory lacks.
+    pub(super) fn spare(&mut self, plan: &mut Plan, rows: u64) {
+        if let Some(host) = &mut self.host {
+            host.spare(&mut self.table, plan, rows);
+        }
+    }
+
     /// Copies the live state into kept slot `index` (`save`) or back.
-    pub(super) fn run(&self, session: &mut DagSession, index: usize, save: bool, guard: Guard) -> Result<()> {
+    pub(super) fn run(&mut self, session: &mut DagSession, index: usize, save: bool, guard: Guard) -> Result<()> {
+        if let Some(host) = self.host.as_mut().filter(|_| save) {
+            host.before(session, self.table.tile(), 0, Some(index), guard)?;
+        }
         let slot = self.slots.get(index).ok_or("invalid Direct prefix slot")?;
         for program in if save { &slot.save } else { &slot.restore } {
             run_checked(session, program, guard)?;
@@ -1236,11 +1317,28 @@ impl Snapshots {
         may_park: bool,
         guard: Guard,
     ) -> Result<Option<(u64, u64)>> {
-        let Self { table, slots, park, host, .. } = self;
+        let leaving = self.disk.as_ref().filter(|_| may_park).and_then(|d| d.leaving(&self.table, prompt, images));
+        let brought = self.unpark_to(session, prompt, images, wanted, may_park, guard)?;
+        if let Some(disk) = &self.disk {
+            disk.left(leaving);
+        }
+        Ok(brought)
+    }
+
+    fn unpark_to(
+        &mut self,
+        session: &mut DagSession,
+        prompt: &[i32],
+        images: &[ImageId],
+        wanted: bool,
+        may_park: bool,
+        guard: Guard,
+    ) -> Result<Option<(u64, u64)>> {
+        let Self { table, slots, park, host, reach, .. } = self;
         let mut offer = 0;
         if let Some(p) = park.as_mut() {
             if may_park {
-                let (tier, mut site) = p.site(session, table, slots, guard);
+                let (tier, mut site) = p.site(session, table, slots, None, guard);
                 offer = tier.begin_request(&mut site, prompt, images, wanted, false)?;
             } else {
                 p.tier.skip_park();
@@ -1249,14 +1347,17 @@ impl Snapshots {
         // (host memory still saves what the card holds, and brings back only what lies past the
         // row a parked prompt resumes this one from)
         if let Some(h) = host.as_mut() {
-            if let Some(shared) = h.begin(session, table, prompt, images, wanted, may_park, offer, guard)? {
-                return Ok(Some(shared));
+            let shared = h.begin(session, table, prompt, images, wanted, may_park, offer, guard)?;
+            // (everything up to the first token writes these rows: they go in one piece)
+            h.before(session, table.tile(), prompt.len() as u64 + *reach, None, guard)?;
+            if shared.is_some() {
+                return Ok(shared);
             }
         }
         let Some(p) = park.as_mut() else {
             return Ok(None);
         };
-        let (tier, mut site) = p.site(session, table, slots, guard);
+        let (tier, mut site) = p.site(session, table, slots, host.as_mut(), guard);
         let restored = tier.restore_request(&mut site, prompt, images, wanted, false);
         if !matches!(restored, Ok(None)) {
             host.iter_mut().for_each(HostSide::rows_replaced);
@@ -1273,20 +1374,19 @@ impl Snapshots {
     pub(super) fn restore_saved(
         &mut self,
         session: &mut DagSession,
-        disk: &Disk,
-        form: usize,
         prompt: &[i32],
         images: &[ImageId],
         own: u64,
         guard: Guard,
     ) -> Result<Option<(u64, u64)>> {
         let tile = self.table.tile();
-        let Some(file) = disk.find(form, prompt, own, tile)? else {
+        let Some(file) = self.disk.as_ref().and_then(|d| d.find(prompt, images, own, tile)) else {
             return Ok(None);
         };
         let (rows, other_build) = (file.rows, file.other_build);
         self.host.iter_mut().for_each(HostSide::rows_replaced);
         let slot = self.table.adopt_restored(&prompt[..rows as usize], images, rows / tile, 0);
+        let disk = self.disk.as_ref().ok_or("a file without its store")?;
         let copied = disk.restore(session, file, guard).and_then(|line| {
             if let Some(slot) = slot {
                 self.run(session, slot, true, guard).map_err(|e| Fault::Card(e.to_string()))?;
@@ -1316,7 +1416,8 @@ impl Snapshots {
         }
     }
 
-    /// Plan a request and bring the state of its resume position back.
+    /// Plan a request and bring the state of its resume position back. A prompt on disk comes back when
+    /// it covers more than the card and host memory hold.
     // TODO(rusty-bends-overhaul): only an exact strict prefix is reused, and at least one row of
     // the prompt runs again: the first pick needs its readout.
     pub(super) fn begin(
@@ -1330,41 +1431,15 @@ impl Snapshots {
         if self.slots.is_empty() {
             return Ok(Plan::default());
         }
-        let restored = self.unpark(session, prompt, images, wanted, true, guard)?;
-        self.begin_from(session, prompt, images, wanted, restored, guard)
-    }
-
-    /// [`Self::begin`] of a load that may keep prompts on `disk`: a saved prompt comes back when it
-    /// covers more than the card holds, and this one is planned to be saved. Prompts with images
-    /// do neither. `whole`: the request leaves a state any later one can go on from. The plan's resume position is on the card
-    /// again, but not yet saved where it is the one to save.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn begin_with(
-        &mut self,
-        session: &mut DagSession,
-        disk: Option<&mut Disk>,
-        prompt: &[i32],
-        images: &[ImageId],
-        wanted: bool,
-        whole: bool,
-        guard: Guard,
-    ) -> Result<Plan> {
-        let Some(disk) = disk else {
-            return self.begin(session, prompt, images, wanted, guard);
-        };
-        disk.forget();
-        let parked = self.unpark(session, prompt, images, wanted, true, guard)?;
-        if !wanted || !images.is_empty() {
-            return self.begin_from(session, prompt, images, wanted, parked, guard);
+        let mut restored = self.unpark(session, prompt, images, wanted, true, guard)?;
+        if wanted && self.disk.is_some() {
+            let own = match restored {
+                Some(_) => self.table.kept_rows(),
+                None => self.table.peek(prompt, images, true, false).resume,
+            };
+            restored = self.restore_saved(session, prompt, images, own, guard)?.or(restored);
         }
-        let own = match parked {
-            Some(_) => self.table.kept_rows(),
-            None => self.table.peek(prompt, images, true, false).resume,
-        };
-        let restored = self.restore_saved(session, disk, 0, prompt, images, own, guard)?.or(parked);
-        let plan = self.begin_from(session, prompt, images, wanted, restored, guard)?;
-        disk.plan(0, prompt, plan.resume, self.table.tile(), whole)?;
-        Ok(plan)
+        self.begin_from(session, prompt, images, wanted, restored, guard)
     }
 
     /// [`Self::begin`] after what came back from a parking slot or the disk (`restored`).
@@ -1377,22 +1452,25 @@ impl Snapshots {
         restored: Option<(u64, u64)>,
         guard: Guard,
     ) -> Result<Plan> {
-        let plan = self.table.plan_from(prompt, images, wanted, false, restored);
+        let mut plan = self.table.plan_from(prompt, images, wanted, false, restored);
         if plan.resume >= prompt.len() as u64
             || (plan.resume > 0) != plan.resume_slot.is_some()
             || plan.resume > 0 && (!wanted || plan.resume >= plan.lcp)
         {
             return Err("invalid Direct prefix match".into());
         }
+        let left = prompt.len() as u64 - plan.resume;
+        self.spare(&mut plan, left);
         if let Some(index) = plan.resume_slot {
             self.run(session, index, false, guard)?;
         }
         self.host_started(plan.resume);
+        self.stepped = None;
         Ok(plan)
     }
 
     /// The prompt is drained up to `rows`: keep the state there if the plan asks for it.
-    pub(super) fn capture(&self, session: &mut DagSession, plan: &Plan, rows: u64, guard: Guard) -> Result<()> {
+    pub(super) fn capture(&mut self, session: &mut DagSession, plan: &Plan, rows: u64, guard: Guard) -> Result<()> {
         let tile = self.table.tile().max(1);
         match plan.capture_at(rows / tile).filter(|_| rows.is_multiple_of(tile)) {
             Some(index) => self.run(session, index, true, guard),
@@ -1495,7 +1573,7 @@ mod tests {
     }
 
     // The count, asked or default, gives way to the context, down to none; a plan that
-    // fits, a card that is not known and a plan that fits no way are left as asked.
+    // fits and a card that is not known are left as asked.
     #[test]
     fn kept_positions_give_way_to_the_context() {
         // a plan of 100 bytes and 10 per position, padded to 4 when it holds an odd count
@@ -1509,7 +1587,7 @@ mod tests {
         assert_eq!(fit(8, 160), 6, "it shrinks to what fits");
         assert_eq!(fit(8, 153), 4, "a padded count is checked whole");
         assert_eq!(fit(8, 105), 0, "down to none");
-        assert_eq!(fit(8, 99), 8, "a plan that fits no way is the caller's refusal");
+        assert_eq!(fit(8, 99), 0, "a plan that fits no way is refused for what it needs without them");
         assert_eq!(fit_kept("test", 8, || None, plan).unwrap(), 8, "an unknown card");
         let pages = |n: u64| if n > 3 { Err("no command pages".into()) } else { plan(n) };
         assert_eq!(fit_kept("test", 8, card(1000), pages).unwrap(), 3, "programs that do not fit");

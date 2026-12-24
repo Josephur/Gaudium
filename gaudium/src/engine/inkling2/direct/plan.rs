@@ -261,10 +261,10 @@ pub(crate) fn fit(d: &IkDims, max_ctx: u64, budget: u64) -> Result<Plan, String>
             return Ok(p);
         }
         if tile <= MIN_TILE {
-            return Err(format!(
+            return Err(crate::engine::direct_hbm::no_room(format!(
                 "Inkling 2 Direct: a context of {max_ctx} needs {need} bytes of HBM ({} weights, {} K/V, {} rings, {} activations, {} scratch at {tile}-row prompt tiles), {budget} are free",
                 p.weights, p.kv, p.rings, p.acts, p.scratch
-            ));
+            )));
         }
         tile /= 2;
     }

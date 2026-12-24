@@ -113,13 +113,14 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
         None => None,
     };
     let suppress = super::plan::runs(&crate::model_text::ModelText::open(&cfg.model_dir)?.suppressed_ids()?, d.vocab)?;
-    let max_rows = super::plan::TILE.max(draft.as_ref().map_or(0, |x| x.1.k) + super::plan::STEP_ROWS);
+    let lanes_n = u32::try_from(cfg.lanes.max(1)).map_err(|_| "too many lanes")?;
+    let max_rows = super::plan::TILE.max(lanes_n.saturating_mul(draft.as_ref().map_or(0, |x| x.1.k) + super::plan::STEP_ROWS));
     let steer = crate::engine::direct_steer::SteerPlan::validate(
         cfg.steer_file.as_ref(),
         d.hid,
         padded_hidden(&d),
         d.n_layers,
-        1,
+        lanes_n,
         max_rows,
         &cfg.kernels_dir,
         cfg.fp8_calibrate,
@@ -152,8 +153,8 @@ fn lanes_of(cfg: &EngineConfig, d: &G4Dims, limit: u64, extra: &Extra, encoders:
     if cfg.lanes <= 1 {
         return Ok(None);
     }
-    if extra.steer.is_some() || cfg.probes_file.is_some() {
-        return Err("Gemma 4 Direct runs steering and probes on one lane (--parallel 1)".into());
+    if cfg.probes_file.is_some() {
+        return Err("Gemma 4 Direct runs probes on one lane (--parallel 1)".into());
     }
     let encoders = encoders.as_flattened().iter().sum::<u64>();
     let lanes = u32::try_from(cfg.lanes).map_err(|_| "too many lanes")?;
@@ -191,12 +192,12 @@ fn plan_fits(base: u64, taps: u64, encoders: EncoderBytes, card: u64) -> Reply<(
     let need = base + taps + encoders.as_flattened().iter().sum::<u64>();
     let [[weights, scratch], [heard, heard_scratch]] = encoders;
     let short = |_| {
-        format!(
+        crate::engine::direct_hbm::no_room(format!(
             "Gemma 4 Direct needs {need} bytes of HBM (text and drafter {base}, step taps {taps}, vision tower weights {weights}, \
              its scratch {scratch}, audio encoder weights {heard}, its scratch {heard_scratch}), {card} usable: {} short; a shorter \
              --max-ctx, --audio-max-tokens 0 or --no-vision makes room",
             need.saturating_sub(card)
-        )
+        ))
     };
     crate::core::hbm::check_hbm_fit(need, card).map(drop).map_err(short)
 }

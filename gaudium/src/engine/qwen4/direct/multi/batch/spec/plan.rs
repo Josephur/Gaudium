@@ -54,11 +54,11 @@ impl B2SpecPlan {
             .ok_or("B=2 speculative HBM reserve overflow")?;
         let limit = crate::engine::direct_hbm::limit()?;
         if reserved > limit {
-            return Err(format!(
+            return Err(crate::engine::direct_hbm::no_room(format!(
                 "q4 direct B=2 speculative plan needs {:.2} GiB including reserve, exceeds the card's {:.2} GiB budget",
                 crate::engine::direct_hbm::gib(reserved),
                 crate::engine::direct_hbm::gib(limit),
-            )
+            ))
             .into());
         }
         let config = DagConfig {

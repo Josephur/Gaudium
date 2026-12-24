@@ -220,6 +220,7 @@ pub(super) fn build_embed_harness(
 
     let n = reg.len();
     let state = Arc::new(AppState {
+        refused: Refusals::new(),
         dfusion: None,
         comparison: None,
         cfg,

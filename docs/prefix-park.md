@@ -186,6 +186,14 @@ come from the card and checked on the bytes that go back to it, so a bit that ch
 between is found: the saved copy is dropped, the log says so in one line, and the prompt is read from
 its start.
 
+As long as there is room, all kept positions of a prompt are saved, so a turn that was edited far back
+also resumes. When room is needed, positions leave first, of the conversation used least recently
+first and from the start of its prompt: all but the newest one and the one behind the turn before. Only
+when no such position is left does a whole conversation leave. So a full store holds more
+conversations: about three times as many on a model whose state is large beside its rows (Inkling 2).
+A position that would itself be the first to leave is only saved when no conversation has to go for it.
+`/props` counts both (`cache_ram.dropped_positions`, `cache_ram.evictions`).
+
 The lanes of a load share one store (`engine/lane_reuse.rs`): a prompt that one lane saved comes back
 into the caches of whichever lane its next turn runs in, unless a lane still holds as much of it. They
 save while no lane has work, or when a request takes a lane whose conversation is worth it; the other

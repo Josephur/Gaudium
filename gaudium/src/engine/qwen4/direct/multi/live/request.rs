@@ -475,10 +475,10 @@ impl Resident<'_, '_> {
         let kept = &mut self.kept;
         // (every launch waits for the card, and a readout beside one reads rows of its own, so nothing
         // of an earlier request works in the workspace of the steps or is still to be read there)
-        s.room.request();
+        s.room.request()?;
         // a loaded drafter reads the prompt too, so a later request can take the state behind it
         let primed = flash.is_none() || k > 0;
-        let (plan, restored) = kept.begin(s, prompt, &ids, params.cache_prompt, primed)?;
+        let (plan, restored) = kept.begin(s, prompt, &ids, params.cache_prompt)?;
         let mut lane = match restored {
             Some(lane) => lane,
             None => self.draft.fresh(s)?,
@@ -991,7 +991,7 @@ mod tests {
         // (a request that resumes at the row saves the state it starts from)
         let mut saved = due.is_none_or(|row| row <= plan.resume);
         while pos < prompt.len() {
-            let keep = kept::next_stop(next_capture(&plan, tile as u64, pos as u64), due, pos as u64).map(|at| at as usize);
+            let keep = next_capture(&plan, tile as u64, pos as u64).map(|at| at as usize);
             let (input, n) = next_block(prompt, pos, limit, wide, settled || pos == 0, keep, EDGE, on_image).unwrap();
             assert_eq!(input[..n], prompt[pos..pos + n]);
             assert!(input.len() <= 8 || !on_image(pos, input.len()), "an image row in a {}-row tile", input.len());
@@ -1001,8 +1001,7 @@ mod tests {
             let (slot, lost) = block_captures(&plan, tile as u64, from as u64, end as u64, eligible);
             assert!(lost.is_empty(), "{} rows, images {images:?}: the block {from}..{end} went past a position to keep", prompt.len());
             kept += slot.iter().count();
-            // `Disk::save` writes only behind a block that ends on the row with a state to keep
-            saved |= eligible && due == Some(end as u64);
+            saved |= slot.is_some() && due == Some(end as u64);
             if slot.is_some() {
                 assert_eq!(n, input.len(), "a padded block's state is not the prompt's");
             }
@@ -1062,6 +1061,9 @@ mod tests {
                         continue;
                     };
                     assert!(row.is_multiple_of(t.tile()));
+                    if let SaveAt::Row(n) = at {
+                        t.keep_at(n);
+                    }
                     let prompt = vec![1; len];
                     read_saving(&mut t, &prompt, &[], wide, 262_144, Some(row));
                     // the same conversation, longer: on from a kept position, saved at its own row
@@ -1207,6 +1209,7 @@ mod tests {
                             tokens: tokens.clone(),
                             count: greedy,
                             repicked: false,
+                            running: crate::engine::direct_vit::room::Room::default().step(),
                         };
                         let mut picks = Vec::new();
                         let n = reply.verify(&block, |row, predicted| {
@@ -1233,12 +1236,43 @@ mod tests {
         Ok(())
     }
 
+    /// Between the return of a step or a prompt block and the last read of what it left (the picks,
+    /// then the drafter) nobody is lent its workspace; behind that, and behind a cancel, it is free.
+    #[test]
+    fn a_reply_keeps_the_workspace_until_its_last_reader_is_done() -> Result<()> {
+        use crate::engine::direct_vit::room::Room;
+        let mut room = Room::default();
+        let returns = |room: &mut Room| Reply { tokens: vec![20, 30], count: 2, repicked: false, running: room.step() };
+        for cancel in [false, true] {
+            let mut reply = returns(&mut room);
+            assert!(room.request().is_err() && room.lend().is_err());
+            let n = reply.verify(&[10, 20], |_, id| {
+                assert!(room.request().is_err());
+                Ok((!cancel).then_some((id, false)))
+            })?;
+            assert_eq!(n, if cancel { 0 } else { 2 });
+            // the drafter is still to read the rows (a lane keeps no more than this of a reply)
+            let kept = reply.running.clone();
+            drop(reply);
+            assert!(room.request().is_err() && room.lend().is_err());
+            drop(kept);
+            assert!(room.lend().is_err());
+            room.request()?;
+            assert!(room.lend().is_ok());
+        }
+        // a block cancelled between two programs returns no reply
+        let stopped: Option<Reply> = Some(returns(&mut room)).filter(|_| false);
+        assert!(stopped.is_none() && room.request().is_ok() && room.lend().is_ok());
+        Ok(())
+    }
+
     #[test]
     fn cancelled_or_invalid_target_never_consumes_the_next_pick() -> Result<()> {
         let mut reply = Reply {
             tokens: vec![20, 30, 40, 50],
             count: 4,
             repicked: false,
+            running: crate::engine::direct_vit::room::Room::default().step(),
         };
         let block = [10, 20, 30, 40];
         assert!(reply.verify(&block[..3], |_, _| unreachable!()).is_err());

@@ -248,7 +248,7 @@ Extensions:
 | `gaudium_dfusion` | Set to `false` to skip both learning and the trained head for this request. An existing base drafter can still run. |
 | `gaudium_dfusion_category` | A configured [DFusion](dfusion.md) label, such as `code.rust`. Does not grant permission to use the prompt. |
 | `continue_final_message`, `add_generation_prompt` | continue the last assistant message instead of opening a new turn |
-| `cache_prompt` | `false`: do not reuse the previous request's prompt rows (prefix reuse is on by default), and do not keep this prompt in host memory (`--cache-ram`) or on disk (`--prompt-store`). Its rows on the card may still be reused until another request writes over them |
+| `cache_prompt` | `false`: do not reuse the previous request's prompt rows (prefix reuse is on by default), and do not keep this prompt in host memory (`--cache-ram`) or on disk (`--prompt-store`). Once its prompt is read, no later request goes on from its rows on the card |
 | `timings_per_token` | streamed chunks carry `timings` (default: on when streaming) |
 | `return_progress` | a streamed request gets `prompt_progress` chunks during a long prefill |
 | `gaudium_method` | the speculative method label the request expects (section 7.4); a 400 when the loaded engine runs another one for this request. `"0"` runs the request without speculation (the plain K = 0 decode) on a model with a drafter, where `selectable` lists it. `"default"` or empty: whatever it runs |

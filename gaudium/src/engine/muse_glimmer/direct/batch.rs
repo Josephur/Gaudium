@@ -1249,17 +1249,9 @@ pub struct BatchEngine {
     readout_dag: PreparedDag,
     eos_ids: Vec<u32>,
     prompts: Option<LanePrompts>,
-    /// Optional per-lane activation steering runtime (`--steer`).
-    steer: Option<SteerRuntime>,
-    /// Pending initial dose queued via `set_steer_dose_next` ahead of the lane's admission.
-    next_steer_dose: Vec<Option<f32>>,
-    /// Prefix-cache mark currently isolating each lane's fixed non-zero steering dose.
-    lane_steer_mark: Vec<Option<ImageId>>,
-    /// Number of batched steps verified under `GAUDIUM_STEER_VERIFY=1`.
-    steer_verified_steps: u64,
-    /// Deferred device error if a steering dose reset failed on cancel or clear; fails the
-    /// session before another request can be admitted.
-    steer_fault: Option<String>,
+    /// Optional per-lane activation steering runtime and host state (`--steer`; `None` on the off
+    /// path so steering adds zero allocations and zero per-step work when disabled).
+    steer: Option<(SteerRuntime, direct_steer::LaneSteerState)>,
     /// The image input (`None`: the lanes read text alone).
     pictures: Option<Pictures>,
 }
@@ -1865,7 +1857,7 @@ impl BatchEngine {
                     Ok(StagePairs { save: vec![rings.clone()], load: vec![rings], chunks, ..StagePairs::default() })
                 }, &layout.kept_pairs())?;
                 // (a prompt is read in the same 512-row tiles from any of their ends)
-                let kept = Kept::of(u64::from(PREFILL_ROWS), layout.slots() as u64, model.rings[0].bytes());
+                let kept = Kept::of(u64::from(PREFILL_ROWS), layout.slots() as u64, model.rings[0].bytes(), stage.chunk_rows());
                 Some(LanePrompts { dags, stage, kept })
             }
             _ => None,
@@ -1912,7 +1904,7 @@ impl BatchEngine {
                     lanes,
                     rt.spans.prefill_dose.is_some(),
                 );
-                Some(rt)
+                Some((rt, direct_steer::LaneSteerState::new(lanes as usize)))
             }
             _ => None,
         };
@@ -1930,10 +1922,6 @@ impl BatchEngine {
             eos_ids,
             prompts,
             steer: steer_rt,
-            next_steer_dose: vec![None; lanes as usize],
-            lane_steer_mark: vec![None; lanes as usize],
-            steer_verified_steps: 0,
-            steer_fault: None,
             pictures: None,
         })
     }
@@ -1956,8 +1944,8 @@ impl BatchEngine {
     }
 
     fn check_steer_fault(&self) -> Result<()> {
-        if let Some(err) = &self.steer_fault {
-            return Err(format!("Muse Glimmer steering device fault: {err}").into());
+        if let Some((_, st)) = &self.steer {
+            st.check_fault("Muse Glimmer")?;
         }
         Ok(())
     }
@@ -1990,7 +1978,7 @@ impl BatchEngine {
             self.session.upload_range(self.hbm, self.layout.offset(lines), &lane_lines(cursors, parked))?;
         }
         self.session.run_streamed(&self.embed_dag)?;
-        let verify_steer = direct_steer::verify_enabled();
+        let verify_steer = self.steer.as_ref().is_some_and(|(_, st)| st.should_verify());
         for (l, dags) in self.layer_dags.iter().enumerate() {
             match dags {
                 LayerDags::Whole(dag) => {
@@ -2013,35 +2001,17 @@ impl BatchEngine {
                 }
             }
             if verify_steer {
-                if let (Some(st), Some((sl, _, steer_out))) = (&self.steer, self.layout.steer) {
+                if let (Some((rt, st)), Some((sl, _, steer_out))) = (&mut self.steer, self.layout.steer) {
                     if l == sl {
                         let (_, _, raw_out) = self.layout.layer_io(l);
                         let row_bytes = u64::from(HIDDEN) * 2;
                         let total_bytes = row_bytes * u64::from(self.layout.lanes);
                         let raw_bytes = self.session.download_range(self.hbm, self.layout.offset(raw_out), total_bytes)?;
                         let got_bytes = self.session.download_range(self.hbm, self.layout.offset(steer_out), total_bytes)?;
-                        let dir = &st.plan.steering.patch.layers[st.plan.steering.patch.trigger].dir.direction;
-                        let h = HIDDEN as usize;
-                        for lane in 0..b {
-                            let dose = st.current_dose(lane);
-                            let base = lane * h * 2;
-                            let x: Vec<u16> = raw_bytes[base..base + h * 2]
-                                .chunks_exact(2)
-                                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                                .collect();
-                            let got: Vec<u16> = got_bytes[base..base + h * 2]
-                                .chunks_exact(2)
-                                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                                .collect();
-                            let want = direct_steer::reference_bf16_row(&x, dir, dose);
-                            let mismatches = got.iter().zip(&want).filter(|(a, b)| a != b).count();
-                            if mismatches > 0 {
-                                return Err(format!(
-                                    "GAUDIUM_STEER_VERIFY mismatch on mg-batch layer {l} lane {lane} (dose={dose}): {mismatches}/{h} bf16 diffs"
-                                ).into());
-                            }
-                        }
-                        self.steer_verified_steps += 1;
+                        let dir = &rt.plan.steering.patch.layers[rt.plan.steering.patch.trigger].dir.direction;
+                        let doses: Vec<f32> = (0..b).map(|lane| rt.current_dose(lane)).collect();
+                        direct_steer::verify_rows_exact("mg-batch", &raw_bytes, &got_bytes, HIDDEN as usize, dir, &doses)?;
+                        st.bump_verified();
                     }
                 }
             }
@@ -2086,10 +2056,10 @@ impl BatchEngine {
     }
 
     pub fn close(mut self) -> Result<()> {
-        if self.steer_verified_steps > 0 {
+        if let Some((_, st)) = self.steer.as_ref().filter(|(_, st)| st.verified_steps() > 0) {
             eprintln!(
                 "[mg-batch] GAUDIUM_STEER_VERIFY: {} batched steps verified with 0 mismatches across {} lanes",
-                self.steer_verified_steps, self.layout.lanes
+                st.verified_steps(), self.layout.lanes
             );
         }
         let _ = self.session.release(self.embed_dag);
@@ -2129,8 +2099,8 @@ impl BatchEngine {
         self.check_steer_fault()?;
         let p = self.prompts.as_mut().ok_or("a single-shot engine reads no tile")?;
         p.stage.stage(&mut self.session, lane, base, 0)?;
-        if let Some(st) = &mut self.steer {
-            st.prepare_prefill(&mut self.session, lane)?;
+        if let Some((rt, _)) = &mut self.steer {
+            rt.prepare_prefill(&mut self.session, lane)?;
         }
         let model = self.layout.model.as_ref().ok_or("a single-shot layout reads no tile")?;
         let mut tokens = [0u32; PREFILL_ROWS as usize];
@@ -2147,21 +2117,20 @@ impl BatchEngine {
 
     fn set_steer_dose_next(&mut self, lane: usize, dose: f32) -> std::result::Result<(), String> {
         self.check_steer_fault().map_err(|e| e.to_string())?;
-        if lane >= self.next_steer_dose.len() {
-            return Err(format!("steering lane {lane} out of range ({})", self.next_steer_dose.len()));
-        }
-        self.next_steer_dose[lane] = Some(dose);
-        Ok(())
+        let Some((_, st)) = &mut self.steer else {
+            return Ok(());
+        };
+        st.set_next(lane, dose)
     }
 
     fn set_steer_dose_live(&mut self, lane: usize, dose: f32) -> std::result::Result<bool, String> {
         self.check_steer_fault().map_err(|e| e.to_string())?;
-        let Some(st) = &mut self.steer else {
+        let Some((rt, st)) = &mut self.steer else {
             return Ok(false);
         };
-        let changed = st.update_dose(&mut self.session, lane, dose)?;
+        let changed = rt.update_dose(&mut self.session, lane, dose)?;
         if changed {
-            self.lane_steer_mark[lane] = None;
+            st.note_live_dose(lane, rt.current_dose(lane));
         }
         Ok(changed)
     }
@@ -2418,25 +2387,20 @@ impl LaneEngine for BatchEngine {
     fn lane_starts(&mut self, lane: usize, request: &mut Lane<u32>) -> Result<()> {
         self.check_steer_fault()?;
         if let Err(e) = self.pictures.as_mut().map_or(Ok(()), |p| p.begin(lane, &request.prompt)) {
-            if let Some(slot) = self.next_steer_dose.get_mut(lane) {
-                *slot = None;
-            }
-            if let Some(slot) = self.lane_steer_mark.get_mut(lane) {
-                *slot = None;
+            if let Some((_, st)) = &mut self.steer {
+                st.clear_pending(lane);
             }
             return Err(Refused(e).into());
         }
-        let dose = self.next_steer_dose.get_mut(lane).and_then(Option::take).unwrap_or(0.0);
-        if let Some(st) = &mut self.steer {
-            let mark = st.begin_request(&mut self.session, lane, dose, false)?;
-            self.lane_steer_mark[lane] = mark;
-        } else if let Some(slot) = self.lane_steer_mark.get_mut(lane) {
-            *slot = None;
+        if let Some((rt, st)) = &mut self.steer {
+            let dose = st.take_next(lane);
+            let mark = rt.begin_request(&mut self.session, lane, dose, false)?;
+            st.set_started(lane, rt.current_dose(lane), mark);
         }
         Ok(())
     }
     fn marks(&self, lane: usize) -> Vec<ImageId> {
-        let mut out: Vec<ImageId> = self.lane_steer_mark.get(lane).and_then(|m| *m).into_iter().collect();
+        let mut out: Vec<ImageId> = self.steer.as_ref().and_then(|(_, st)| st.mark(lane)).into_iter().collect();
         if let Some(p) = &self.pictures {
             out.extend_from_slice(&p.marks[lane]);
         }
@@ -2507,18 +2471,9 @@ impl LaneEngine for BatchEngine {
     }
     fn lane_retired(&mut self, lane: usize) {
         self.owner.retire(lane);
-        if let Some(slot) = self.next_steer_dose.get_mut(lane) {
-            *slot = None;
-        }
-        if let Some(slot) = self.lane_steer_mark.get_mut(lane) {
-            *slot = None;
-        }
-        if let Some(st) = &mut self.steer {
-            if let Err(e) = st.retire_lane(&mut self.session, lane) {
-                // TODO(rusty-bends-overhaul): a failed steering dose reset never goes unnoticed;
-                // it poisons the session before another admission can proceed.
-                self.steer_fault.get_or_insert(e);
-            }
+        if let Some((rt, st)) = &mut self.steer {
+            let session = &mut self.session;
+            st.retire_lane(lane, || rt.retire_lane(session, lane));
         }
         if let Some(p) = &mut self.pictures {
             p.images.inputs.forget(lane);
@@ -2535,14 +2490,9 @@ impl LaneEngine for BatchEngine {
     }
     fn lanes_cleared(&mut self) {
         self.owner.clear();
-        self.next_steer_dose.fill(None);
-        self.lane_steer_mark.fill(None);
-        if let Some(st) = &mut self.steer {
-            for lane in 0..self.layout.lanes as usize {
-                if let Err(e) = st.retire_lane(&mut self.session, lane) {
-                    self.steer_fault.get_or_insert(e);
-                }
-            }
+        if let Some((rt, st)) = &mut self.steer {
+            let session = &mut self.session;
+            st.reset_all(|lane| rt.retire_lane(session, lane));
         }
         if let Some(p) = &mut self.pictures {
             p.images.inputs.clear();
@@ -2650,7 +2600,7 @@ impl BatchLaneServer {
     }
 
     pub(crate) fn steer_digest(&self) -> Option<[u64; 2]> {
-        self.engine.steer.as_ref().map(|rt| rt.plan.digest)
+        self.engine.steer.as_ref().map(|(rt, _)| rt.plan.digest)
     }
 
     pub(crate) fn check_healthy(&self) -> std::result::Result<(), String> {

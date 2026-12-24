@@ -246,3 +246,29 @@ fn an_openai_batch_reads_its_input_file_and_writes_its_output_files() {
     assert!(text.contains(&id) && text.contains("\"object\":\"list\""), "{text}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// A request for a model the server refuses ends with the refusal, and those behind it run.
+#[test]
+fn a_batch_request_for_a_refused_model_ends_with_the_refusal() {
+    let dir = tmp_dir("refused");
+    let mut h = with_batches(two_model_harness(), &dir);
+    let why = "other needs 100.00 GiB of card memory";
+    Arc::get_mut(&mut h.state).unwrap().refused.insert("other".into(), why.into());
+    let request = |id: &str, model: &str| format!(r#"{{"custom_id":"{id}","params":{{"max_tokens":64{model},"messages":[{{"role":"user","content":"Q"}}]}}}}"#);
+    let body = format!(
+        r#"{{"requests":[{},{}]}}"#,
+        request("refused", r#","model":"other""#),
+        request("runs", &format!(r#","model":"{}""#, h.state.models[0].id)),
+    );
+    let (status, v) = messages_post(&h, "/v1/messages/batches", &body);
+    assert_eq!(status, 200, "{}", v.dump());
+    let id = s(&v, &["id"]).to_string();
+    h.script("</think>\n\nanswer");
+    assert_eq!(drain(&h), 2);
+    let (_, text) = messages_get(&h, &format!("/v1/messages/batches/{id}/results"));
+    let lines: Vec<_> = text.lines().map(|l| json::parse_json(l).unwrap()).collect();
+    let kind = |i: usize| (s(&lines[i], &["custom_id"]), s(&lines[i], &["result", "type"]));
+    assert_eq!([kind(0), kind(1)], [("refused", "errored"), ("runs", "succeeded")], "{text}");
+    assert!(lines[0].dump().contains(why), "{text}");
+    assert!(matches!(h.state.slot.lock().unwrap().lifecycle, Lifecycle::Ready(0)));
+}

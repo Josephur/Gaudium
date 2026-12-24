@@ -119,10 +119,26 @@ impl Pass {
     // TODO(rusty-bends-overhaul): N routes to at least `routes` experts, in slots of c rows, fill
     // between max(routes, ceil(N / c)) and D + floor((N - D) / c) slots.
     pub(crate) fn ran(self, passes: u64, patched: u64, skipped: u64) -> bool {
+        self.ran_padded(passes, (0, 0), patched, skipped)
+    }
+
+    /// [`Self::ran`] where the first number of `trimmed` is how many of the passes route only as many
+    /// rows as the second says ([`group::t64_route_trim`]); the others route their padding too.
+    // TODO(rusty-bends-overhaul): the bounds of a step are the sums of those of its passes, and a pass
+    // counts as trimmed exactly when its grouping program leaves the padding out.
+    pub(crate) fn ran_padded(self, passes: u64, trimmed: (u64, usize), patched: u64, skipped: u64) -> bool {
         let least = self.routes.max((self.routes * self.rows).div_ceil(self.slots.rows));
+        let (trimmed, [few, many]) = match trimmed {
+            (0, _) => (0, [0, 0]),
+            (n, rows) => match rows::trimmed_t64_slots(rows).filter(|_| self.rows == 64) {
+                Some(slots) => (n, slots),
+                None => return false,
+            },
+        };
+        let Some(whole) = passes.checked_sub(trimmed) else { return false };
         patched + skipped == passes * self.route_words()
             && patched.is_multiple_of(2)
-            && (passes * 2 * least..=passes * 2 * self.slots()).contains(&patched)
+            && (2 * (whole * least + trimmed * few)..=2 * (whole * self.slots() + trimmed * many)).contains(&patched)
     }
 
     /// Bytes of the lines a pass publishes its slot words to before they reach the route table

@@ -622,6 +622,8 @@ mod tests {
         for parts in [2, 4] {
             let block = Plan::new(&p, parts).unwrap();
             assert_eq!(block.shape.rows(), 512 * parts as u64);
+            // (the pass whose bounds the card's report is held against)
+            assert_eq!(block.experts, super::step_experts(block.shape.rows(), SlotShape::of_rows(block.shape.rows())));
             let mut order = Vec::new();
             for launch in &block.launches {
                 match launch {

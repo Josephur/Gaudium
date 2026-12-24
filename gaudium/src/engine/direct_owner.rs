@@ -205,6 +205,13 @@ pub(super) fn end_of_failed_load(why: String, teardown: &std::sync::Mutex<Option
     failed_load(crate::signals::term_requested(), untouched, why, closed)
 }
 
+/// Whether a stop that was asked for, whose load ended with `why` and whose device closed without a
+/// complaint, is a clean end.
+#[cfg(test)]
+pub(super) fn assert_stop_counts(why: String, clean: bool) {
+    assert_eq!(failed_load(true, false, why, Ok(())).is_ok(), clean);
+}
+
 fn failed_load(asked: bool, untouched: bool, why: String, closed: Result<(), String>) -> Result<(), String> {
     use super::qwen4::direct::device::{STOPPED_BEFORE_OPEN, STOPPED_BETWEEN_PROGRAMS};
     // A close that failed is written behind the reason, so the reason no longer ends the text.

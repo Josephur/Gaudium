@@ -85,11 +85,11 @@ pub(super) fn catalog(state: &AppState) -> String {
         let cap = context::cap_of(registry::served(state), &m.id, m.n_ctx_max);
         let taps = available(state, idx);
         let disabled = state.slot.lock().unwrap().disabled_taps.get(&idx).copied().unwrap_or_default();
-        format!(r#"{{"id":{},"path":{},"drafter":{},"draftPath":{},"direct":{},"embedding":{},"fusion":{},"taps":{},"disabled":{},"context":{},"contextMax":{cap},"modelMax":{},"slots":{}}}"#,
+        format!(r#"{{"id":{},"path":{},"drafter":{},"draftPath":{},"direct":{},"embedding":{},"fusion":{},"taps":{},"disabled":{},"context":{},"contextMax":{cap},"modelMax":{},"slots":{},"refused":{}}}"#,
             jq(&m.id), jq(&m.dir.to_string_lossy()), jq(kind),
             jq(&path.unwrap_or_default().to_string_lossy()), state.is_direct(idx),
             m.is_embedding, fusion::selected(&state.cfg, &m.id), taps, disabled & taps, total,
-            m.n_ctx_max.map_or("null".into(), |n| n.to_string()), budget.slots)
+            m.n_ctx_max.map_or("null".into(), |n| n.to_string()), budget.slots, state.refusal(idx).map_or("null".into(), jq))
     }).collect::<Vec<_>>();
     format!(r#"{{"profiles":[{}],"spareNic":{},"management":{},"storage":{},"instance":{}}}"#, rows.join(","), spare_nic_bits(), std::env::var_os("GAUDIUM_MODEL_REGISTRY").is_some(), state.cfg.dfusion.is_some(), instance())
 }

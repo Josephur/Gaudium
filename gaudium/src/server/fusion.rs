@@ -43,6 +43,7 @@ pub(super) fn open(
     cfg: &ServerConfig,
     models: &[RegisteredModel],
     comparison: Option<&Comparison>,
+    refused: &super::Refusals,
 ) -> Result<Option<(usize, Runtime)>, String> {
     let Some(options) = cfg.dfusion.clone() else {
         return Ok(None);
@@ -56,6 +57,10 @@ pub(super) fn open(
         .ok_or("DFusion needs one served model. Select it with --dfusion-model ID")?;
     if matches.next().is_some() || m.is_embedding || cfg.mock_engine.is_some() {
         return Err("DFusion needs one unambiguous generation model".into());
+    }
+    if refused.contains_key(&m.id) {
+        eprintln!("[server] DFusion is off: its model '{}' is not served", m.id);
+        return Ok(None);
     }
     let (mut target, _) = engine_config_of(cfg, &m.id, &m.dir, m.max_ctx);
     if let Some(Comparison::Aliases(routes)) = comparison {

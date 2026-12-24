@@ -42,16 +42,34 @@ Text prompts of:
   drafter, at any context. Positions are 1,024 rows apart with one lane and 512 with several.
 - **Direct Gemma 4**, with one or several lanes, with BF16 or FP8 weights, at any context. Positions are 1,024 rows
   apart.
-- **Direct Qwen4**, one lane, with or without a drafter, at any context. Positions are 64 rows
-  apart, or 32 or 8 on a load whose widest prompt tile is that.
+- **Direct Qwen4**, one or several lanes, with or without a drafter, at any context. Positions are
+  64 rows apart, or 32 or 8 on a load whose widest prompt tile is that, and 128 with several lanes.
 - **Direct Inkling 2**, one lane, at any context. Positions are a widest prompt tile apart.
 
 A file holds the same bytes whatever load wrote it. A prompt saved with one lane comes back into a
-load with several and the other way round, with any context that holds it.
+load with several and the other way round, with any context that holds it. Qwen4 is the exception:
+several lanes keep less state behind a prompt than one lane does, so a file comes back into any number
+of lanes from two on, or into one lane, but not from one of these to the other.
 
 The load keeps a prompt position on the card for it (`--prefix-cache`); a context that leaves no
 room for one runs without saved prompts, and the log says so. Any other engine refuses the options when it is served alone; beside other
 models it is served without them, and `/props` lists them as off. The file format is shared code, so other Direct engines can use it.
+
+## When a prompt is saved
+
+No token waits for a save. A prompt goes to disk after its reply:
+
+- **From host memory** (`--cache-ram`), by a thread of its own, also while later requests run.
+- **From the card**, on a load of one lane whose host memory is off or did not take the prompt. This
+  happens while no request waits. A request that comes in gets the card after at most one part of
+  64 MiB. The unfinished file is thrown away, and the save starts again when the card is idle, as
+  long as the prompt is still there.
+- **With `--generate`** the program finishes the file before it ends.
+
+So a file appears some time after the reply, and not at all when the server stops first or when the
+next request comes too early for a prompt that host memory does not hold. The log names each prompt
+that is not saved, and `/props` counts them: `prefix_cache.files` has `saved`, `saved_bytes` and
+`skipped`.
 
 ## Several lanes
 
@@ -60,10 +78,8 @@ other models they are served without them, alone they are refused.
 
 No lane waits for the disk while another one replies:
 
-- **Saving.** Lanes keep their prompts in host memory (`--cache-ram`), and a thread of its own
-  writes the files from there. So a prompt reaches the disk some time after its reply, and not at
-  all when the server stops before that or when host memory has no room for it. `--cache-ram 0`
-  together with `--prompt-store` is refused.
+- **Saving.** Always from host memory, and not at all when it has no room for the prompt.
+  `--cache-ram 0` together with `--prompt-store` is refused.
 - **Restoring.** A request whose prompt a file holds waits until that file is in host memory, and
   goes on from there like any other prompt host memory holds. The other lanes go on. A cancel ends the wait.
 - A save pauses while a request waits for a file.
@@ -129,5 +145,5 @@ in the engine's key when the order or the meaning of the state changes.
 - A damaged file is deleted when it is found, and the prompt can be saved again. An unfinished file
   goes after a day. Nothing else in the directory is touched.
 - At most one block is in memory, and the page cache is dropped on the way.
-- The time to restore, and with one lane the time to save, is part of the prompt time the request
-  reports. The log gives it on its own.
+- The time to restore is part of the prompt time the request reports. The log gives it on its own.
+  The time to save is in no request's time.

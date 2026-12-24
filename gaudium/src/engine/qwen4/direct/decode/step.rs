@@ -69,10 +69,10 @@ impl Timing {
         }
         for (i, (r, (routed, stock))) in reports.iter().zip(expect).enumerate() {
             if r.mme_patched != routed || r.mme_skipped != 0 || r.mme_passthrough != stock {
-                return Err(format!(
+                return Err(StepRefused(format!(
                     "invalid direct routing at program {i}: {} patched, {} skipped, {} stock",
                     r.mme_patched, r.mme_skipped, r.mme_passthrough
-                )
+                ))
                 .into());
             }
             if let Some(stats) = &mut self.observation {
@@ -85,6 +85,12 @@ impl Timing {
         self.programs += reports.len() as u64;
         Ok(())
     }
+}
+
+/// The error `why` with the step it arose in. A refused report stays one.
+fn located(step: std::fmt::Arguments<'_>, why: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+    let text = format!("{step}: {why}");
+    if why.is::<StepRefused>() { StepRefused(text).into() } else { text.into() }
 }
 
 struct Row {
@@ -451,7 +457,7 @@ impl Model<'_> {
                     &mut prefill,
                     None,
                 )
-                .map_err(|e| format!("direct prefill {position}: {e}"))?;
+                .map_err(|e| located(format_args!("direct prefill {position}"), e))?;
                 cache.capture(session, &reuse, position as u64 + 1, self.lease)?;
                 self.live.prefill_progress(position as u64 + 1);
             }
@@ -488,7 +494,7 @@ impl Model<'_> {
                 let observer = taps.as_deref_mut().and_then(Taps::observer);
                 part(Phase::Verify);
                 self.step(session, &mut ctx, position, id, true, &mut decode, observer.as_deref())
-                    .map_err(|e| format!("direct decode {position}: {e}"))?;
+                    .map_err(|e| located(format_args!("direct decode {position}"), e))?;
             }
             part(Phase::Readout);
             let reading = decode.observation.as_ref().map(|_| Instant::now());
@@ -641,6 +647,19 @@ mod tests {
         // Matching the message alone cannot permit another request.
         let failed: Box<dyn std::error::Error> = rejected.to_string().into();
         assert!(!failed.is::<PickRejected>());
+    }
+
+    /// The place of a step in the text of its error changes nothing about what the error is.
+    #[test]
+    fn a_refused_report_stays_one_with_its_step() {
+        let mut timing = Timing { token: true, ..Default::default() };
+        let refused = timing.add(&[RunReport { sobs: [0; 8], compute_increments: 0, doorbell: Duration::ZERO, submit_to_drain: Duration::ZERO, mme_patched: 1, mme_skipped: 0, mme_passthrough: 0 }], Duration::ZERO, true).unwrap_err();
+        let token: Box<dyn std::error::Error> = "invalid direct token -1".into();
+        for (why, kind) in [(refused, true), (token, false)] {
+            let text = format!("direct decode 7: {why}");
+            let why = located(format_args!("direct decode 7"), why);
+            assert_eq!((why.to_string(), why.is::<StepRefused>(), ends_as_usual(why.as_ref())), (text, kind, kind));
+        }
     }
 
     #[test]

@@ -279,6 +279,7 @@ fn simulate_generate(
             tokens,
             count,
             repicked: false,
+            running: crate::engine::direct_vit::room::Room::default().step(),
         })
     };
 

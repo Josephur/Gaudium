@@ -106,11 +106,8 @@ pub(super) fn snapshots(
         kept = kept.with_parking(&mut resident.session, rows, &Linear(&rings), plan, guard)?;
     }
     let host = host_rows(&resident.layout);
-    kept.with_host(&mut resident.session, &host, &[resident.hbm], guard)
+    Ok(kept.with_host(&mut resident.session, &host, &[resident.hbm], guard)?.saving_behind(TILE as u64))
 }
-
-/// The kept positions of a load, and its prompts on disk.
-pub(super) type Reuse<'a> = (&'a mut Snapshots, Option<&'a mut Disk>);
 
 /// How the K/V rows of a load are stored, for the key of its prompts on disk.
 // TODO(rusty-bends-overhaul): loads that store K or V in different formats have different keys.
@@ -149,7 +146,7 @@ pub(super) fn store(cfg: &Config, of: &Contents, kernels: &Path, target: &Path, 
 pub(super) fn disk(resident: &ResidentModel, cfg: &Config, kernels: &Path, target: &Path, draft: Option<&Path>, weights: &[String; 2]) -> Result<Disk> {
     let of = contents(host_rows(&resident.layout).into(), &resident.layout.rings);
     let store = store(cfg, &of, kernels, target, &weights[0], resident.layout.values8)?.with_drafter(of.drafter(draft, &weights[1])?);
-    Disk::new(vec![store], vec![resident.hbm], of)
+    Disk::new(cfg, vec![store], vec![resident.hbm], of)
 }
 
 pub(super) struct Prompt<'a> {
@@ -183,11 +180,10 @@ pub(super) struct Ran {
     pub(super) park: Option<ParkReport>,
 }
 
-/// Run the prompt, from the furthest kept position it shares with the last one, or with one on
-/// `disk`, if `reuse`.
+/// Run the prompt, from the furthest kept position it shares with an earlier one, if `reuse`.
 pub(super) fn run(
     resident: &mut ResidentModel,
-    (kept, mut disk): Reuse,
+    kept: &mut Snapshots,
     p: &Prompt,
     reuse: bool,
     live: &LiveReporter,
@@ -200,19 +196,10 @@ pub(super) fn run(
     }
     let images = &images;
     // (every prompt tile runs the loaded drafter's context, so its state is a whole one)
-    let plan = kept.begin_with(&mut resident.session, disk.as_deref_mut(), &ids, images, reuse, true, guard)?;
-    let mut save = |resident: &mut ResidentModel, rows: u64| match disk.as_mut() {
-        Some(disk) => disk.save(&mut resident.session, rows, true, guard),
-        None => Ok(()),
-    };
-    if plan.resume > 0 {
-        // (the state it starts from may be the one to save)
-        save(resident, plan.resume)?;
-    }
+    let plan = kept.begin(&mut resident.session, &ids, images, reuse, guard)?;
     live.set_cached(plan.resume);
     let (first, rows) = pass(resident, p, plan.resume as usize, live, |resident, rows| {
-        kept.capture(&mut resident.session, &plan, rows as u64, guard)?;
-        save(resident, rows as u64)
+        kept.capture(&mut resident.session, &plan, rows as u64, guard)
     })?;
     if rows < ids.len() {
         kept.stopped(&mut resident.session, &ids, images, rows as u64, true, guard)?;

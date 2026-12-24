@@ -197,8 +197,9 @@ impl Block {
         Ok(())
     }
 
-    /// Puts the residual taps of a part where the context programs of the drafter read a tile's.
-    pub(super) fn show(&self, s: &mut DagSession, part: usize) -> Result<()> {
+    /// Puts the residual taps of a part where the context programs of the drafter read a tile's. The
+    /// block still counts as `running`: its workspace holds them.
+    pub(super) fn show(&self, s: &mut DagSession, part: usize, _running: &Running) -> Result<()> {
         settle::run(s, self.taps.get(part).ok_or("a prompt block without its residual taps")?)
     }
 }
@@ -219,6 +220,7 @@ impl Session<'_, '_> {
         if !l.settled() || !limit || input.iter().any(|id| !(0..VOCAB as i32).contains(id)) {
             return Err("a prompt block starts from a committed even state".into());
         }
+        let running = self.room.step();
         let table = &self.ple.tables[0].1;
         let rows = match self.ahead.take().and_then(|a| a.matching(&l.ctx, input)) {
             Some(rows) => rows,
@@ -240,9 +242,8 @@ impl Session<'_, '_> {
         let place = |name| pair.bindings.tensor(name, false);
         self.buf.put(self.s, place("zero_slot")?, &control(0)?)?;
         let uploaded = prepared.map(|_| Instant::now());
-        let whole = |r: &Ran, part: &Part| if part.batches == 0 { (r.mme_patched, r.mme_skipped) == (0, 0) } else {
-            rows::counters(pair.widths, part.batches, r.mme_patched.into(), r.mme_skipped.into())
-        };
+        // (one expert pass over the rows of all parts)
+        let whole = |r: &Ran, part: &Part| experts_ran(block.rows as u64, part.batches, (part.trimmed, block.rows), r);
         let (done, ahead) = std::thread::scope(|scope| {
             let reader = next.map(|tokens| {
                 let mut ctx = l.ctx.clone();
@@ -277,6 +278,6 @@ impl Session<'_, '_> {
             stats.upload += uploaded - prepared;
         }
         // (no caller uses the tokens of a tile without the prompt's last row)
-        Ok(Some(Reply { tokens: vec![0; input.len()], count: 1, repicked: false }))
+        Ok(Some(Reply { tokens: vec![0; input.len()], count: 1, repicked: false, running }))
     }
 }

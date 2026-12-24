@@ -15,7 +15,7 @@ const HEADROOM: u64 = 16 << 20;
 // private regions exactly once. Compact routes live in the latter.
 const SESSION: u64 = HEADROOM + MAX_SHARED_BYTES + SETUP + H6_BYTES + COMPACT;
 use super::super::hbm_limit;
-use crate::engine::direct_hbm::gib;
+use crate::engine::direct_hbm::{gib, no_room};
 /// SDK private Compact MME run-table pool budget (`COMPACT_TABLE_PAGES = 128`).
 pub(super) const COMPACT_TABLE_PAGE_LIMIT: usize = 128;
 /// Maximum context capacity admitted for the first opt-in `T = 256` candidate
@@ -117,9 +117,9 @@ impl Plans {
         plans.bytes = size(model, plans.scratch, plans.ids, reset)?;
         let limit = hbm_limit()?;
         if plans.reserved() > limit {
-            return Err(format!(
+            return Err(no_room(format!(
                 "q4 direct batch (max_ctx={ctx}) needs {:.2} GiB including reserve, exceeds the card's {:.2} GiB budget",
-                gib(plans.reserved()), gib(limit)));
+                gib(plans.reserved()), gib(limit))));
         }
         {
             let banks = packed::catalog(&plans.steps[0]).map_err(|e| e.to_string())?;
@@ -150,10 +150,10 @@ impl Plans {
                 let bytes = size(model, scratch, ids, reset)?;
                 let needed = total(bytes)?;
                 if needed > limit {
-                    return Err(format!(
+                    return Err(no_room(format!(
                         "{flag} at max_ctx={ctx} needs {:.2} GiB including reserve, exceeds the card's {:.2} GiB budget",
                         gib(needed), gib(limit)
-                    ));
+                    )));
                 }
                 let total_routes = (plans.steps.iter().chain(std::iter::once(&p)))
                     .try_fold(0, |sum, s| Ok(sum + route_bytes(s)?))
@@ -232,7 +232,6 @@ pub(super) struct Panel {
     pub plan: RowsPlan,
     pub programs: [Vec<Part>; 2],
     _routes: ResidentBuffer,
-    pub widths: rows::Rows,
 }
 
 impl Panel {
@@ -252,7 +251,6 @@ impl Panel {
             plan,
             programs,
             _routes: storage,
-            widths,
         })
     }
 }

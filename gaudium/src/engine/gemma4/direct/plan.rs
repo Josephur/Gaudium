@@ -406,6 +406,11 @@ impl Drafter {
         self.tok.subspan(u64::from(i) * LINE, LINE).map_err(|e| format!("draft token {i}: {e}"))
     }
 
+    /// Line `i` of lane `lane`, of the tokens of `lanes`.
+    pub(crate) fn token_of(&self, i: u32, lane: u32, lanes: u32) -> Result<Span, String> {
+        self.token(lane * (self.tok.bytes() / LINE) as u32 / lanes + i)
+    }
+
     /// The lines of the first `n` tokens, whose first words are the tokens.
     pub(crate) fn tokens(&self, n: u32) -> Result<Span, String> {
         self.tok.subspan(0, u64::from(n) * LINE).map_err(|e| format!("{n} draft tokens: {e}"))
@@ -416,11 +421,23 @@ impl Drafter {
         self.out.subspan(0, u64::from(n) * 4).map_err(|e| format!("{n} choices: {e}"))
     }
 
-    /// The input of pass `i`: the token's half and the state's half.
+    /// The input rows of pass `i`, one a lane.
+    pub(crate) fn inputs(&self, i: u32) -> Result<Span, String> {
+        let all = self.cat.bytes() / u64::from(self.k);
+        self.cat.subspan(u64::from(i) * all, all).map_err(|e| format!("draft input {i}: {e}"))
+    }
+
+    /// The input of pass `i` in a pass of one row: the token's half and the state's half.
     pub(crate) fn input(&self, i: u32) -> Result<[Span; 2], String> {
-        let half = self.cat.bytes() / (2 * u64::from(self.k));
-        let part = |n: u64| self.cat.subspan(n * half, half).map_err(|e| format!("draft input {i}: {e}"));
-        Ok([part(2 * u64::from(i))?, part(2 * u64::from(i) + 1)?])
+        self.input_of(i, 0, 1)
+    }
+
+    /// Those halves in row `lane` of `lanes`.
+    pub(crate) fn input_of(&self, i: u32, lane: u32, lanes: u32) -> Result<[Span; 2], String> {
+        let all = self.inputs(i)?;
+        let half = all.bytes() / (2 * u64::from(lanes));
+        let part = |n: u32| all.subspan(u64::from(n) * half, half).map_err(|e| format!("draft input {i} of lane {lane}: {e}"));
+        Ok([part(2 * lane)?, part(2 * lane + 1)?])
     }
 }
 
@@ -522,7 +539,8 @@ impl Bump {
     fn take(&mut self, bytes: u64) -> Result<Span, String> {
         self.arena
             .persistent(bytes.max(1).next_multiple_of(LINE), LINE)
-            .map_err(|e| format!("Gemma 4 Direct layout: {e}"))
+            // (the span it plans in is larger than the card)
+            .map_err(|e| crate::engine::direct_hbm::no_room(format!("Gemma 4 Direct layout: {e}")))
     }
 
     fn used(&self) -> u64 {
@@ -826,12 +844,15 @@ impl Layout {
         } else {
             None
         };
-        // Steering scratch (dose cell and projected/pre-projection residuals) allocated before step
-        // so `step[steer.layer + 1].x[0]` binds directly to `step_out`.
+        // Steering scratch for the 1-lane / staging layout (1 dose cell and projected/pre-projection
+        // residuals) allocated before step so `step[steer.layer + 1].x[0]` binds directly to `step_out`.
+        // Multi-lane rounds allocate their own per-lane dose cells in `LaneLayout::build`.
+        // TODO(rusty-bends-overhaul): the staging/single `Layout` always binds exactly 1 dose slot
+        // regardless of `sp.lanes` so 1-row staging steps never observe multi-lane dose slot counts.
         let steer_layout = match (steer, steer_r) {
             (Some(sp), Some(r_span)) => {
                 let mut ss = 0u64;
-                let doses = vec(&mut a, sp.bytes(false).doses, &mut ss)?;
+                let doses = vec(&mut a, crate::engine::direct_steer::DOSE_CELL_BYTES.next_multiple_of(LINE), &mut ss)?;
                 let step_out = vec(&mut a, s * hp * bf, &mut ss)?;
                 let step_unread = vec(&mut a, s * hp * bf, &mut ss)?;
                 let tile_x = [vec(&mut a, t * hp * bf, &mut ss)?, vec(&mut a, t * hp * bf, &mut ss)?];
@@ -839,7 +860,7 @@ impl Layout {
                 bytes.steer_scratch = ss;
                 Some(G4SteerLayout {
                     layer: sp.layer,
-                    spans: crate::engine::direct_steer::SteerSpans { r: r_span, doses, out: None, prefill_dose: None, lanes: sp.lanes },
+                    spans: crate::engine::direct_steer::SteerSpans { r: r_span, doses, out: None, prefill_dose: None, lanes: 1 },
                     step_out,
                     step_unread,
                     tile_x,
@@ -984,6 +1005,9 @@ pub(crate) struct Round {
     /// By lane and layer, the lane's rows of the step's attention buffers. Behind the attention a
     /// step's rows run together, on the step's own.
     pub(crate) acts: Vec<Vec<Acts>>,
+    /// The same for the layers of the drafter ([`Layout::draft`] of the step), whose passes have a row
+    /// of every lane. Empty without one.
+    pub(crate) drafting: Vec<Vec<Acts>>,
     /// The choice behind each row i32, lane after lane.
     pub(crate) picks: Span,
 }
@@ -997,14 +1021,25 @@ pub(crate) struct LaneBytes {
     pub(crate) kept: u64,
     /// The shelves: whole chunks of the global caches, and the rings at one position each.
     pub(crate) park: u64,
+    /// Per-lane dose cells and projected residual workspace when `--steer` is configured.
+    pub(crate) steer_scratch: u64,
     /// The step's buffers, up to a whole page.
     pub(crate) work: u64,
 }
 
 impl LaneBytes {
     pub(crate) fn total(&self) -> u64 {
-        self.kv_global + self.kv_ring + self.kept + self.park + self.work
+        self.kv_global + self.kv_ring + self.kept + self.park + self.steer_scratch + self.work
     }
+}
+
+/// Multi-lane activation steering dose cells (`plain` 1 row/lane, optional `drafted` `each` rows/lane).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct G4LaneSteer {
+    pub(crate) plain_doses: Span,
+    pub(crate) drafted_doses: Option<Span>,
+    pub(crate) lanes: u32,
+    pub(crate) each: u32,
 }
 
 /// What the lanes of a load hold beside its one-lane layout, whose prompt programs read every
@@ -1022,6 +1057,8 @@ pub(crate) struct LaneLayout {
     /// What it writes for a drafted one, a line each: the lanes' positions, the states their drafts
     /// start from, and `each` tokens of every lane. And what it reads: those tokens and the choices.
     pub(crate) drafts: Option<[Span; 2]>,
+    /// Per-lane steering dose cells when `--steer` is configured (`None` when off: 0 bytes).
+    pub(crate) steer: Option<G4LaneSteer>,
     /// The rings of the kept positions, lane after lane, then those of each shelf.
     pub(crate) kept: Vec<Span>,
     /// The first chunks of the global caches ([`super::reuse::rows`]) of each parked prompt.
@@ -1087,15 +1124,51 @@ impl LaneLayout {
         // (the images of a prompt are the tiles' alone)
         let flow = Flow { ext: None, ids, cursor: cursors, ..one.tile[0].flow };
         let picks = a.take(n * 4)?;
-        let plain = round(&mut a, one, lanes, STEP_ROWS, flow, rows_of(n * each, n)?, picks, None)?;
+        let mut steer_scratch = 0u64;
+        let lane_steer = if one.steer.is_some() {
+            let s0 = a.used();
+            let plain_doses = a.take((n * crate::engine::direct_steer::DOSE_CELL_BYTES).next_multiple_of(LINE))?;
+            let drafted_doses = (each > 0)
+                .then(|| a.take((n * each * crate::engine::direct_steer::DOSE_CELL_BYTES).next_multiple_of(LINE)))
+                .transpose()?;
+            steer_scratch += a.used() - s0;
+            Some(G4LaneSteer { plain_doses, drafted_doses, lanes, each: one.rows })
+        } else {
+            None
+        };
+        let plain = round(
+            &mut a,
+            one,
+            lanes,
+            STEP_ROWS,
+            flow,
+            rows_of(n * each, n)?,
+            picks,
+            None,
+            lane_steer.map(|s| s.plain_doses),
+            &mut steer_scratch,
+        )?;
         let drafted = drafter
-            .map(|(dr, [_, tok, _, out])| {
-                let all = Drafter { tok, out, ..dr.clone() };
-                round(&mut a, one, lanes, one.rows, flow, rows_of(0, n * each)?, out, Some(all))
+            .map(|(dr, [sel, tok, _, out])| {
+                let state_rows = u32::try_from(n * each + n).map_err(|_| "too many lane states")?;
+                let all = Drafter { tok, out, sel, states, state_rows, ..dr.clone() };
+                round(
+                    &mut a,
+                    one,
+                    lanes,
+                    one.rows,
+                    flow,
+                    rows_of(0, n * each)?,
+                    out,
+                    Some(all),
+                    lane_steer.and_then(|s| s.drafted_doses),
+                    &mut steer_scratch,
+                )
             })
             .transpose()?;
         let total = a.used().next_multiple_of(4096);
-        bytes.work = total - bytes.kv_ring - bytes.kv_global - bytes.kept - bytes.park;
+        bytes.steer_scratch = steer_scratch;
+        bytes.work = total - bytes.kv_ring - bytes.kv_global - bytes.kept - bytes.park - bytes.steer_scratch;
         if total > room {
             return Err(format!("Gemma 4 Direct lanes of {total} bytes in {room}"));
         }
@@ -1114,10 +1187,24 @@ impl LaneLayout {
                 Ok(Drafter { dec: Decoder { seen, ..dr.dec.clone() }, acts, tok, out, sel, states, state_rows, ..dr.clone() })
             }).transpose()?;
             let dec = Decoder { kv: c.kv, seen: c.seen, ..one.dec.clone() };
-            Ok(Seat { own: Layout { dec, fin, draft, step: one.step.iter().map(of).collect(), ..one.clone() }, rings: c.rings })
+            // A lane's own `alone` step broadcasts lane `i`'s single 256B cell across all 1..=one.rows rows.
+            let seat_steer = match (one.steer, lane_steer) {
+                (Some(st1), Some(ls)) => {
+                    let cell = ls
+                        .plain_doses
+                        .subspan(i as u64 * crate::engine::direct_steer::DOSE_CELL_BYTES, crate::engine::direct_steer::DOSE_CELL_BYTES)
+                        .map_err(|e| format!("lane {i} steer dose: {e}"))?;
+                    Some(G4SteerLayout {
+                        spans: crate::engine::direct_steer::SteerSpans { doses: cell, lanes: 1, ..st1.spans },
+                        ..st1
+                    })
+                }
+                _ => None,
+            };
+            Ok(Seat { own: Layout { dec, fin, draft, steer: seat_steer, step: one.step.iter().map(of).collect(), ..one.clone() }, rings: c.rings })
         });
         let seats = seats.collect::<Result<_, _>>()?;
-        Ok(Self { plain, drafted, seats, cursors, inputs, drafts, kept, shelves, bytes, base })
+        Ok(Self { plain, drafted, seats, cursors, inputs, drafts, steer: lane_steer, kept, shelves, bytes, base })
     }
 }
 
@@ -1126,28 +1213,88 @@ impl LaneLayout {
 // TODO(rusty-bends-overhaul): rows `lane * each..(lane + 1) * each` of a step are that lane's, in every
 // buffer of it.
 #[allow(clippy::too_many_arguments)]
-fn round(a: &mut Bump, one: &Layout, lanes: u32, each: u32, flow: Flow, fin: Span, picks: Span, draft: Option<Drafter>) -> Result<Round, String> {
+fn round(
+    a: &mut Bump,
+    one: &Layout,
+    lanes: u32,
+    each: u32,
+    flow: Flow,
+    fin: Span,
+    picks: Span,
+    mut draft: Option<Drafter>,
+    round_doses: Option<Span>,
+    steer_scratch: &mut u64,
+) -> Result<Round, String> {
     let (d, rows, hp, bf) = (&one.d, lanes * each, u64::from(one.hp), 2u64);
     if rows > TILE {
         return Err(format!("Gemma 4 Direct steps have up to {TILE} rows, not {rows}"));
     }
     let n = u64::from(rows);
     let flow = Flow { ple: flow.ple.map(|_| a.take(n * d.n_layers as u64 * d.ple * bf)).transpose()?, ..flow };
+    // TODO(rusty-bends-overhaul): when `--steer` is configured on multi-lane Gemma 4, each round
+    // gets its own strict-SSA `step_out` / `step_unread` buffers and layer `sl + 1` binds `step_out`
+    // directly while `step[sl].x[1]` preserves the unsteered residual.
+    let round_steer = match (one.steer, round_doses) {
+        (Some(st1), Some(doses)) => {
+            let s0 = a.used();
+            let step_out = a.take(n * hp * bf)?;
+            let step_unread = a.take(n * hp * bf)?;
+            *steer_scratch += a.used() - s0;
+            Some(G4SteerLayout {
+                layer: st1.layer,
+                spans: crate::engine::direct_steer::SteerSpans {
+                    r: st1.spans.r,
+                    doses,
+                    out: None,
+                    prefill_dose: None,
+                    lanes: rows,
+                },
+                step_out,
+                step_unread,
+                tile_x: st1.tile_x,
+                tile_unread: st1.tile_unread,
+            })
+        }
+        _ => None,
+    };
     let (nkv, dh) = d.heads(true);
     let mut step: Vec<Acts> = Vec::with_capacity(d.n_layers);
     for l in 0..d.n_layers {
-        let input = step.last().map_or(flow.x[0], |p| p.x[1]);
+        let input = if let Some(st) = round_steer.as_ref().filter(|st| st.layer + 1 == l) {
+            st.step_out
+        } else {
+            step.last().map_or(flow.x[0], |p| p.x[1])
+        };
         let out = a.take(n * hp * bf)?;
         let q = if d.is_global(l) { a.take(dh * (d.nh / nkv) * n * nkv * global_el(d))? } else { one.tile[0].gqb };
         step.push(acts(a, d, rows, hp, flow, [input, out], q, &mut 0)?);
     }
-    let step = Layout { rows, fin, logits: a.take(n * d.vocab * bf)?, capped: a.take(n * d.vocab * bf)?, step, draft, ..one.clone() };
-    let of = |lane: u32| -> Result<Vec<Acts>, String> {
-        let line = flow.cursor.subspan(u64::from(lane) * LINE, LINE).map_err(|e| format!("lane {lane} cursor: {e}"))?;
-        step.step.iter().enumerate().map(|(l, x)| lane_acts(d, &one.layers[l], l, x, [lane, lanes, each].map(u64::from), line)).collect()
+    if let Some(dr) = &mut draft {
+        // (its passes run before the step, on buffers of their own)
+        let (d, n, hid) = (&dr.dec.d, u64::from(lanes), u64::from(dr.dec.hp));
+        let (nkv, dh) = d.heads(true);
+        let flow = Flow { ple: None, ..flow };
+        dr.cat = a.take(u64::from(dr.k) * n * 2 * hp * bf)?;
+        dr.y = a.take(n * hid * bf)?;
+        dr.acts.clear();
+        for l in 0..d.n_layers {
+            let input = dr.acts.last().map_or(flow.x[0], |p| p.x[1]);
+            let out = a.take(n * hid * bf)?;
+            let q = if d.is_global(l) { a.take(dh * (d.nh / nkv) * n * nkv * global_el(d))? } else { one.tile[0].gqb };
+            dr.acts.push(acts(a, d, lanes, hid, flow, [input, out], q, &mut 0)?);
+        }
+    }
+    let step = Layout { rows, fin, logits: a.take(n * d.vocab * bf)?, capped: a.take(n * d.vocab * bf)?, step, draft, steer: round_steer, ..one.clone() };
+    let of = |dec: &Decoder, step: &[Acts], each: u32| -> Result<Vec<Vec<Acts>>, String> {
+        let lane = |lane: u32| {
+            let line = flow.cursor.subspan(u64::from(lane) * LINE, LINE).map_err(|e| format!("lane {lane} cursor: {e}"))?;
+            step.iter().enumerate().map(|(l, x)| lane_acts(&dec.d, &dec.layers[l], l, x, [lane, lanes, each].map(u64::from), line)).collect()
+        };
+        (0..lanes).map(lane).collect()
     };
-    let acts = (0..lanes).map(of).collect::<Result<_, _>>()?;
-    Ok(Round { each, step, acts, picks })
+    let acts = of(&one.dec, &step.step, each)?;
+    let drafting = step.draft.as_ref().map_or(Ok(vec![]), |dr| of(&dr.dec, &dr.acts, STEP_ROWS))?;
+    Ok(Round { each, step, acts, drafting, picks })
 }
 
 /// The `rows` rows of `lane` of `lanes` of the buffers `a` a step's attention in layer `l` reads and
@@ -1180,7 +1327,7 @@ pub(crate) fn check_fit(layout: &Layout, usable: u64) -> Result<u64, String> {
     let need = session_bytes(layout.total());
     crate::core::hbm::check_hbm_fit(need, usable).map_err(|_| {
         let b = layout.bytes;
-        format!(
+        crate::engine::direct_hbm::no_room(format!(
             "Gemma 4 Direct at {} positions needs {need} bytes of HBM (weights {}, RoPE {}, steer {}, global K/V {}, \
              sliding rings {}, activations {}, attention {}, I/O {}, session {}), {usable} usable: {} short",
             layout.ctx,
@@ -1194,7 +1341,7 @@ pub(crate) fn check_fit(layout: &Layout, usable: u64) -> Result<u64, String> {
             b.io,
             need - layout.total(),
             need - usable
-        )
+        ))
     })
 }
 

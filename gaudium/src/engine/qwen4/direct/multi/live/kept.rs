@@ -32,7 +32,7 @@
 use super::*;
 use crate::engine::{
     direct_host::{self, SavedRows},
-    direct_files::Disk,
+    direct_files::{self, Contents, Disk},
     direct_prefix::{self, Linear, Rows, Snapshots},
     qwen4::{direct::planner::{Layout, RING}, KV_CHUNK},
     qwen3::{park_tier::{ParkPlan, ParkReport}, prefix_cache::{ImageId, Plan, PrefixCache, PrefixStats}},
@@ -71,12 +71,6 @@ pub(super) fn live(model: Span, ids: Span, layout: &Layout, draft: &[Span], reco
     spans.extend_from_slice(draft);
     spans.push(record);
     Ok(spans)
-}
-
-/// The nearer one of the next position to keep (`kept`) and the row the prompt is saved to disk at
-/// (`due`), which need not be a kept one, behind row `pos`.
-pub(super) fn next_stop(kept: Option<u64>, due: Option<u64>, pos: u64) -> Option<u64> {
-    kept.into_iter().chain(due).filter(|&row| row > pos).min()
 }
 
 /// Bytes of a lane's record.
@@ -118,6 +112,23 @@ pub(super) fn tiles(widths: impl Iterator<Item = (u64, bool)>) -> String {
     wide.sort_unstable();
     let name = |&(t, commits): &(u64, bool)| format!("{t} rows{}", if commits { " with state commit" } else { "" });
     wide.iter().rev().map(name).collect::<Vec<_>>().join(", ")
+}
+
+/// The key of the files of a load that keeps its state in the order `state` names: all that decides the
+/// bytes behind a prompt block but the tokens. `weights`: their format; `bytes`: what they take;
+/// `tiles`: [`tiles`] of the widths that found room.
+// TODO(rusty-bends-overhaul): two loads of one build with equal keys write the same bytes for the
+// same prompt.
+pub(super) fn store_key(state: &str, [kernels, target]: [&Path; 2], draft: Option<&Path>, weights: &str, bytes: u64, tiles: String, of: &Contents) -> Result<Vec<(&'static str, String)>> {
+    let mut key = direct_files::identity(state, kernels, &["GAUDIUM_DIRECT_", "GAUDIUM_Q4_DIRECT_"], target)?;
+    key.extend([
+        // (the target's state has a drafter's replay in it: a load takes only its own drafter's files)
+        ("drafter", draft.map_or(Ok("none".into()), |d| direct_files::fingerprint(d, false))?),
+        ("prompt tiles", tiles),
+        ("weights", format!("{weights}, {bytes} bytes")),
+        ("layout", of.layout()),
+    ]);
+    Ok(key)
 }
 
 /// The append-only rows of a load whose target state is laid out as `layout` at `model`. The
@@ -232,15 +243,13 @@ pub(super) struct Kept {
     snaps: Snapshots,
     /// The record of the lane whose state is live, part of that state ([`live`]).
     lane: Option<ResidentBuffer>,
-    /// Prompts kept on disk (`--prompt-store`).
-    disk: Option<Disk>,
     /// A request has begun and not yet ended the table.
     open: bool,
 }
 
 impl Kept {
     pub(super) fn off() -> Self {
-        Self { snaps: Snapshots::off(), lane: None, disk: None, open: false }
+        Self { snaps: Snapshots::off(), lane: None, open: false }
     }
 
     /// `slots` positions, each a copy of `live` (which ends with the record in `lane`), or as many
@@ -281,11 +290,12 @@ impl Kept {
         if let Some(plan) = plan {
             snaps = snaps.with_parking(s.s, rows, &Linear(live), plan, &|| lease.before_program())?;
         }
+        // (not `saving_behind`: every fresh prompt clears the rows a dropped prompt would still be copied from)
         let snaps = snaps.with_host(s.s, saved, areas, &|| lease.verify())?;
-        Ok(Self { snaps, lane: Some(lane), disk: None, open: false })
+        Ok(Self { snaps, lane: Some(lane), open: false })
     }
 
-    /// While no request waits: copies the held prompt to host memory until `stop` says one does.
+    /// While no request waits: copies the held prompt to host memory and disk until `stop` says one does.
     pub(super) fn idle(&mut self, s: &mut Session<'_, '_>, stop: &mut dyn FnMut() -> bool) -> Result<()> {
         let lease = s.lease;
         self.snaps.idle(s.s, true, stop, &|| lease.verify())
@@ -299,10 +309,9 @@ impl Kept {
     }
 
     /// Keeps prompts on `disk` too, where the load keeps a position.
-    pub(super) fn set_disk(&mut self, disk: Disk) {
-        if self.snaps.table_mut().enabled() {
-            self.disk = Some(disk);
-        }
+    pub(super) fn set_disk(&mut self, disk: Disk) -> Result<()> {
+        self.snaps = std::mem::replace(&mut self.snaps, Snapshots::off()).with_disk(Some(disk))?;
+        Ok(())
     }
 
     /// Where the live state's record lies.
@@ -319,12 +328,10 @@ impl Kept {
         self.snaps.table_ref().tile().max(1) as usize
     }
 
-    /// The next row behind `pos` whose state the plan keeps or the disk is to take: a prompt block
-    /// must not end past it.
-    // TODO(rusty-bends-overhaul): no row to keep or to save lies strictly between `pos` and it.
+    /// The next row behind `pos` whose state the plan keeps: a prompt block must not end past it.
+    // TODO(rusty-bends-overhaul): no row to keep lies strictly between `pos` and it.
     pub(super) fn next(&self, plan: &Plan, pos: usize) -> Option<usize> {
-        let kept = direct_prefix::next_capture(plan, self.tile() as u64, pos as u64);
-        next_stop(kept, self.disk.as_ref().and_then(Disk::due), pos as u64).map(|at| at as usize)
+        direct_prefix::next_capture(plan, self.tile() as u64, pos as u64).map(|at| at as usize)
     }
 
     pub(super) fn stats(&self) -> Option<PrefixStats> {
@@ -341,8 +348,7 @@ impl Kept {
     }
 
     /// Plan a request and restore the state of its resume position: the lane to go on with
-    /// (`None`: a cold read, after the request reset). `drafted`: a loaded drafter reads the prompt
-    /// too, so its positions are ones any later request can take.
+    /// (`None`: a cold read, after the request reset).
     // TODO(rusty-bends-overhaul): a lane comes back only with the device state of its own slot,
     // and its replay control word is uploaded again before the next step reads it.
     pub(super) fn begin(
@@ -351,18 +357,15 @@ impl Kept {
         prompt: &[i32],
         images: &[ImageId],
         wanted: bool,
-        drafted: bool,
     ) -> Result<(Plan, Option<Lane>)> {
         let lease = s.lease;
         self.open = true;
-        let plan = self.snaps.begin_with(s.s, self.disk.as_mut(), prompt, images, wanted, drafted, &|| lease.verify())?;
+        let plan = self.snaps.begin(s.s, prompt, images, wanted, &|| lease.verify())?;
         if plan.resume_slot.is_none() {
             return Ok((plan, None));
         }
         let at = self.lane.ok_or("a kept position without its lane")?;
         let lane = recorded(&s.s.download_range(at, 0, RECORD as u64)?, &prompt[..plan.resume as usize], Lane::new(s))?;
-        // (the state it starts from may be the one to save)
-        self.save(s, &lane, true)?;
         Ok((plan, Some(lane)))
     }
 
@@ -371,22 +374,10 @@ impl Kept {
     pub(super) fn drained(&mut self, s: &mut Session<'_, '_>, plan: &Plan, from: usize, lane: &Lane, eligible: bool) -> Result<()> {
         let lease = s.lease;
         let keeps = eligible && direct_prefix::block_captures(plan, self.tile() as u64, from as u64, lane.pos as u64, true).0.is_some();
-        let saves = self.disk.as_ref().and_then(Disk::due) == Some(lane.pos as u64);
-        if keeps || saves {
+        if keeps {
             self.stamp(s, lane)?;
         }
-        self.snaps.drained(s.s, plan, from as u64, lane.pos as u64, eligible, &|| lease.verify())?;
-        self.save(s, lane, eligible)
-    }
-
-    /// The live state is the one at the lane's cursor, its record too: write it to disk when this
-    /// prompt is saved there. `eligible`: any later request can go on from it.
-    fn save(&mut self, s: &mut Session<'_, '_>, lane: &Lane, eligible: bool) -> Result<()> {
-        let lease = s.lease;
-        match self.disk.as_mut() {
-            Some(disk) => disk.save(s.s, lane.pos as u64, eligible, &|| lease.verify()),
-            None => Ok(()),
-        }
+        self.snaps.drained(s.s, plan, from as u64, lane.pos as u64, eligible, &|| lease.verify()).map(|_| ())
     }
 
     /// The prompt pass was cancelled with the rows up to the lane's cursor drained; `consistent`:
@@ -442,15 +433,6 @@ mod tests {
             let plan = t.plan(&vec![1; 1000], &[], true, false);
             assert!(!plan.captures.is_empty() && plan.captures.iter().all(|&(k, _)| k * tile < 1000), "{tile}");
         }
-    }
-
-    #[test]
-    fn a_prompt_pass_stops_at_the_row_to_save_as_at_a_position_to_keep() {
-        assert_eq!(next_stop(None, None, 0), None);
-        assert_eq!(next_stop(Some(640), Some(64), 0), Some(64));
-        assert_eq!(next_stop(Some(640), Some(64), 64), Some(640));
-        assert_eq!(next_stop(None, Some(704), 640), Some(704));
-        assert_eq!(next_stop(None, Some(704), 704), None);
     }
 
     #[test]
