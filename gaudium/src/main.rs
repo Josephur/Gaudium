@@ -839,9 +839,10 @@ fn print_usage() {
          \x20                       its activation-scale table with --fp8-act), hybrid-moe-fp8\n\
          \x20                       (alias moe-fp8; Qwen4-MoE only: BF16 dense projections and\n\
          \x20                       shared MLP with FP8 routed experts; refused on other families)\n\
-         \x20                       or lbf16 (opt-in lossless BF16 compression for one-lane\n\
-         \x20                       Direct Muse Glimmer: bit-exact BF16 weights compressed ~25%\n\
-         \x20                       in HBM and decompressed on the TPCs; refused on other routes)\n\
+         \x20                       or lbf16 (opt-in lossless BF16 compression, 1-lane Direct\n\
+         \x20                       Muse Glimmer only: ~11.4 GiB less card memory, bit-exact\n\
+         \x20                       tokens, 0.73-0.77x decode and 0.71-0.83x prefill speed of\n\
+         \x20                       raw BF16; refused on other routes)\n\
          \x20 --lm-head <id=p>      Readout-matrix (lm_head) precision of model <id>: bf16 (default),\n\
          \x20                       fp8 or fp8-amax (opt-in FP8 codes for an untied Qwen3-family or\n\
          \x20                       Qwen4-MoE model with FP8 weights or hybrid-moe-fp8: half the\n\
@@ -1603,9 +1604,10 @@ fn print_usage() {
          \x20                       Rows selected by --profile-steps use the traced submission.\n\
          \x20 --mg-direct <H6>      Direct-SCAL for Muse-Glimmer-1.5-30B on Linux x86-64.\n\
          \x20                       BF16 or FP8 dense weights (--precision fp8) on 1 to 64 lanes,\n\
-         \x20                       or lossless compressed BF16 (--precision lbf16, ~25% smaller\n\
-         \x20                       dense weights in HBM, bit-exact with BF16, cached under\n\
-         \x20                       <model>-gaudium-pc/lbf16) on 1 lane.\n\
+         \x20                       or lossless compressed BF16 (--precision lbf16, 1 lane only:\n\
+         \x20                       ~11.4 GiB less card memory, bit-exact BF16 tokens, 0.73-0.77x\n\
+         \x20                       decode and 0.71-0.83x prefill speed of raw BF16, cached under\n\
+         \x20                       <model>-gaudium-pc/lbf16).\n\
          \x20                       One lane holds up to 1048576 tokens of text or images, two or\n\
          \x20                       more lanes a multiple of 512 tokens each. Up to\n\
          \x20                       16 lanes, and any lane above 8192 tokens, read keys in 16384-key\n\
@@ -2116,9 +2118,10 @@ fn print_usage() {
          \x20                       hybrid-moe-fp8 (alias moe-fp8; Qwen4-MoE only: BF16 dense\n\
          \x20                       projections, hyper-connections, PLE and shared MLP with FP8 routed\n\
          \x20                       experts; refused on other families and with --fp8-calibrate), or\n\
-         \x20                       lbf16 (opt-in lossless BF16 weight compression for one-lane Direct\n\
-         \x20                       Muse Glimmer: ~25% smaller dense weights in HBM, bit-exact with BF16,\n\
-         \x20                       cached on disk under <model>-gaudium-pc/lbf16; refused on other routes).\n\
+         \x20                       lbf16 (opt-in lossless BF16 weight compression, 1-lane Direct\n\
+         \x20                       Muse Glimmer only: ~11.4 GiB less card memory, bit-exact BF16\n\
+         \x20                       tokens, 0.73-0.77x decode and 0.71-0.83x prefill speed of raw\n\
+         \x20                       BF16, cached under <model>-gaudium-pc/lbf16; refused elsewhere).\n\
          \x20                       A Gemma 4 model given --fp8-act runs FP8 under auto\n\
          \x20 --ple-tier <SPEC>       Qwen4 PLE storage: auto, hbm, ram, nvme or a comma-separated\n\
          \x20                       split such as hbm:20%,ram:50%,nvme or ram:16g,nvme. On Direct\n\
