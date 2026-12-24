@@ -508,14 +508,10 @@ pub(super) trait LaneEngine {
         false
     }
     /// A verify step of the first lanes of `asks`, at least one: of each its last token, then the
-    /// drafts it has. The result has the lanes of the step.
-    fn verify(&mut self, _asks: &[Ask<'_>]) -> Result<Vec<Verified>> {
+    /// drafts it has. The result has the lanes of the step. A lane that asks for nothing may write
+    /// its rows from `parked` of it on, or from ones its engine puts back.
+    fn verify(&mut self, _asks: &[Ask<'_>], _parked: &[u32]) -> Result<Vec<Verified>> {
         Err("this engine drafts nothing".into())
-    }
-    /// Whether the lanes the last verify step left out wait for the next round, in which they step
-    /// together with its lanes.
-    fn regroups(&self) -> bool {
-        false
     }
     /// The logits behind row `row` of lane `lane` in the last verify step.
     fn verified_row(&mut self, _lane: usize, _row: usize) -> Result<Vec<u8>> {
@@ -896,7 +892,7 @@ impl LaneLoop {
         }
         let t_step = Instant::now();
         if engine.drafts() {
-            let done = self.verify_lanes(engine, &mut host, dones)?;
+            let done = self.verify_lanes(engine, &mut host, dones, &parked)?;
             if let Some(t) = &mut self.tiles {
                 t.drv.step_ended(t_step);
             }
@@ -955,6 +951,7 @@ impl LaneLoop {
         engine: &mut impl LaneEngine,
         host: &mut HostRows<'_>,
         mut dones: Vec<(usize, crate::engine::GenReport)>,
+        parked: &[u32],
     ) -> Result<BatchLaneStepResult> {
         let max_ctx = engine.max_ctx();
         let (mut tokens, mut drafted) = (Vec::new(), Vec::new());
@@ -965,16 +962,12 @@ impl LaneLoop {
                 continue;
             }
             if steps.is_empty() {
-                // TODO(rusty-bends-overhaul): a round has a step, and no lane waits two rounds in a row.
-                if !drafted.is_empty() && engine.regroups() {
-                    break;
-                }
                 let mut asks = Vec::new();
                 for (lane, st) in self.slots.iter().enumerate().skip(lane).filter_map(|(lane, st)| Some((lane, st.as_ref()?))) {
                     let last = *st.generated.last().ok_or("a lane decodes before its first token")?;
                     asks.push(Ask { lane, last, pos: st.pos, left: left(st), params: &st.params });
                 }
-                steps.extend(engine.verify(&asks).map_err(|e| format!("lane {lane} verify step at {}: {e}", asks[0].pos))?);
+                steps.extend(engine.verify(&asks, parked).map_err(|e| format!("lane {lane} verify step at {}: {e}", asks[0].pos))?);
                 if steps.is_empty() || steps.len() > asks.len() {
                     return Err("a verify step of other lanes".into());
                 }
@@ -1318,13 +1311,8 @@ mod tests {
         drafts: usize,
         /// The rows each lane's last verify step read.
         verified: Vec<Vec<i32>>,
-        /// Lanes one verify step takes together (0: one); two only with their states on one side.
+        /// Lanes one verify step takes together (0: one).
         together: usize,
-        /// The side of each lane's state (a step changes it), the steps of several lanes and of one,
-        /// and whether the last one left a lane out for its side.
-        sides: Vec<bool>,
-        steps_of: [usize; 2],
-        left_out: bool,
     }
 
     const UNWRITTEN: u32 = u32::MAX;
@@ -1356,9 +1344,6 @@ mod tests {
                 drafts: 0,
                 verified: vec![Vec::new(); lanes],
                 together: 0,
-                sides: (0..lanes).map(|lane| lane % 2 == 1).collect(),
-                steps_of: [0; 2],
-                left_out: false,
             }
         }
 
@@ -1519,17 +1504,15 @@ mod tests {
             self.drafts > 0
         }
         // (its drafter knows the target, and is wrong behind every fifth row)
-        fn verify(&mut self, asks: &[Ask<'_>]) -> Result<Vec<Verified>> {
+        fn verify(&mut self, asks: &[Ask<'_>], parked: &[u32]) -> Result<Vec<Verified>> {
             self.log.push('S');
             let group = &asks[..asks.len().min(self.together.max(1))];
-            self.left_out = self.together == 2 && group.iter().any(|ask| self.sides[ask.lane] != self.sides[asks[0].lane]);
-            let group = if self.left_out { &group[..1] } else { group };
-            group.iter().for_each(|ask| self.sides[ask.lane] ^= true);
-            self.steps_of[usize::from(group.len() == 1)] += 1;
+            // a step of all lanes writes as many rows of one that has nothing to verify
+            for lane in (0..self.lanes).filter(|&lane| self.together == self.lanes && asks.iter().all(|ask| ask.lane != lane)) {
+                let from = (parked[lane] as usize).min(self.max_ctx - self.drafts - 1);
+                self.caches[lane][from..=from + self.drafts].fill(PARKED);
+            }
             Ok(group.iter().map(|ask| self.verify_lane(ask)).collect())
-        }
-        fn regroups(&self) -> bool {
-            self.left_out
         }
         fn verify_done(&mut self, lane: usize, picked: &[i32], left: usize, _params: &GenParams) -> Result<()> {
             assert!(left > 0 && picked[..picked.len() - 1] == self.verified[lane][1..picked.len()]);
@@ -1767,12 +1750,6 @@ mod tests {
             let mut got = replies(&mut card, prompts());
             got.sort();
             assert_eq!(got, want, "{lanes} lanes, {drafts} drafts, {together} together");
-        }
-        // two lanes that write all along step together, but for the first step and the ends
-        for lens in [[40, 40], [40, 700]] {
-            let mut card = MockCard { together: 2, ..card(2, 3) };
-            replies(&mut card, batch_of(&[(lens[0], 2, 300), (lens[1], 6, 300)]));
-            assert!(card.steps_of[0] > 50 && card.steps_of[1] < 20, "{:?}", card.steps_of);
         }
         // what a report says of the drafts, and a request without any beside one that has them
         let mut card = card(2, 3);

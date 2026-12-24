@@ -16,7 +16,8 @@ pub(super) struct Plans {
 }
 struct Width {
     rows: usize,
-    /// The whole drafter (`None` on the staging of several lanes, which reads prompts only).
+    /// The whole drafter (`None` on the staging of several lanes, which reads prompts only, and on a
+    /// lane without a step of its own of these rows).
     all: Option<ProgramSet>,
     /// Its reading of committed rows alone (`None` on a lane, whose prompts the staging reads).
     context: Option<ProgramSet>,
@@ -46,8 +47,6 @@ enum Need {
     Both,
     /// The staging of several lanes.
     Context,
-    /// A lane.
-    Full,
 }
 /// Rows of one drafter context program of a wider prompt tile.
 const SLICE: u64 = 64;
@@ -130,13 +129,22 @@ impl Plans {
     }
 
     /// The drafter of a load of several lanes: the staging's device, whose context programs join
-    /// with the prompt widths, and one of each lane for its verify widths. `owns`: the places of
-    /// their own parts in the model buffer, the staging's first. They run one at a time and share
-    /// the weights, the activations and the taps.
+    /// with the prompt widths, and one of each lane for the steps the lanes share, of `slots` slots;
+    /// those of its own join later ([`Self::add_own`]). `owns`: the places of their own parts in the
+    /// model buffer, the staging's first; `bind`: a target width's bindings of a lane. They run one at a
+    /// time and share the weights, the activations and the taps.
     // TODO(rusty-bends-overhaul): no device writes another's own part, and what they share is
     // written by a program before that program reads it.
-    pub(super) fn prepare_lanes(&self, s: &mut Session<'_, '_>, owns: &[Span], pairs: &[Vec<Pair<'_>>], shared: &[Pair<'_>]) -> Result<(Device, Vec<Device>)> {
-        if owns.len() != pairs.len() + 1 || owns.iter().any(|o| o.bytes() != self.own_bytes()) {
+    pub(super) fn prepare_lanes<'p>(
+        &self,
+        s: &mut Session<'_, '_>,
+        owns: &[Span],
+        targets: &'p [RowsPlan],
+        bind: impl Fn(usize, &'p RowsPlan) -> Result<RowsBindings<'p>>,
+        shared: &[Pair<'_>],
+        slots: u64,
+    ) -> Result<(Device, Vec<Device>)> {
+        if owns.len() < 2 || owns.iter().any(|o| o.bytes() != self.own_bytes()) {
             return Err("draft lanes without their own places".into());
         }
         let weights = s.s.alloc_hbm(self.networks[0].storage.weights)?;
@@ -161,17 +169,16 @@ impl Plans {
         };
         let (staging, mut handles) = (device(owns[0]), Handles::new());
         let mut lanes = Vec::new();
-        for (lane, (&own, pairs)) in owns[1..].iter().zip(pairs).enumerate() {
+        for (lane, &own) in owns[1..].iter().enumerate() {
             let mut dev = device(own);
             for p in self.networks.iter().filter(|p| !prompt_only(p.geometry.rows)) {
-                dev.widths.push(self.width(s, pairs, &mut handles, dev.mem, p, Need::Full)?);
-            }
-            for step in shared {
-                let t = step.plan.rows / super::super::super::planner::TWO_SLOT_LANES;
-                let p = self.networks.iter().find(|p| p.geometry.rows == t).ok_or("a shared step without its drafter")?;
-                let own = &pairs.iter().find(|v| v.plan.rows == t).ok_or("width drift")?.bindings;
+                let t = p.geometry.rows;
+                let own = bind(lane, targets.iter().find(|v| v.rows == t).ok_or("width drift")?)?;
+                let io = drafter::buffers(p, &own, dev.mem)?;
+                dev.widths.push(Width { rows: t as usize, all: None, context: None, io });
+                let Some(step) = shared.iter().find(|step| step.plan.rows == slots * t) else { continue };
                 let rows = Some(drafter::Slice { bindings: &step.bindings, row: lane as u64 * t });
-                let program = drafter::prepare(s.s, &self.images, &mut handles, p, own, rows, dev.mem, Mode::Full)
+                let program = drafter::prepare(s.s, &self.images, &mut handles, p, &own, rows, dev.mem, Mode::Full)
                     .map_err(|e| format!("draft of lane {lane} behind the shared T{t} step: {e}"))?;
                 dev.shared.push((t as usize, program, step.bindings.tensor(&format!("s{lane}_tokens"), false)?));
             }
@@ -180,6 +187,35 @@ impl Plans {
         }
         Ok((Device { handles, ..staging }, lanes))
     }
+
+    /// Adds the whole drafter behind each lane's own step of one width, for all lanes or none (a step
+    /// of one row has no drafter). `staging`: the device that holds the lanes' kernels.
+    pub(super) fn add_own<'d, 'p: 'd>(&self, s: &mut Session<'_, '_>, staging: &mut Device, lanes: impl Iterator<Item = (&'d mut Device, &'d Pair<'p>)>) -> Result<()> {
+        let mut made = Vec::new();
+        for (dev, pair) in lanes {
+            let Some(p) = self.networks.iter().find(|p| p.geometry.rows == pair.plan.rows) else { continue };
+            // TODO(rusty-bends-overhaul): a corrected token goes where this program reads it.
+            let same = drafter::buffers(p, &pair.bindings, dev.mem).and_then(|io| Ok(io == dev.width(p.geometry.rows as usize)?.io));
+            let program = match same {
+                Ok(true) => drafter::prepare(s.s, &self.images, &mut staging.handles, p, &pair.bindings, None, dev.mem, Mode::Full),
+                Ok(false) => Err("its step has the tokens in another place".into()),
+                Err(e) => Err(e),
+            };
+            match program {
+                Ok(program) => made.push((p.geometry.rows as usize, dev, program)),
+                Err(e) => {
+                    let e = format!("draft T{}: {e}", p.geometry.rows);
+                    let cleanup = super::super::cleanup::release_all(made, |(.., program)| s.s.release(program.dag));
+                    return super::super::cleanup::finish(Err(e.into()), "release draft programs", cleanup);
+                }
+            }
+        }
+        for (rows, dev, program) in made {
+            dev.widths.iter_mut().find(|w| w.rows == rows).ok_or("width drift")?.all = Some(program);
+        }
+        Ok(())
+    }
+
     pub(super) fn prepare(&self, s: &mut Session<'_, '_>) -> Result<Device> {
         let areas = [
             s.s.alloc_hbm(self.slab)?,
@@ -231,14 +267,13 @@ impl Plans {
         let free = s.s.free_command_pages();
         let all = match need {
             Need::Context => None,
-            Need::Both | Need::Full => Some(
+            Need::Both => Some(
                 drafter::prepare(s.s, &self.images, handles, p, v, None, mem, Mode::Full)
                     .map_err(|e| format!("draft T{} ({free} pages available): {e}", p.geometry.rows))?,
             ),
         };
         let free = s.s.free_command_pages();
         let context = match need {
-            Need::Full => None,
             Need::Both | Need::Context => match drafter::prepare(s.s, &self.images, handles, p, v, None, mem, Mode::Context) {
                 Ok(c) => Some(c),
                 Err(e) => {

@@ -10,7 +10,7 @@ use std::fmt;
 
 use crate::media::MediaCodec;
 
-const MAX_SAMPLE_COUNT: usize = 2_000_000;
+pub(super) const MAX_SAMPLE_COUNT: usize = 2_000_000;
 /// Most bytes of parameter sets of a track: they go in front of every key frame.
 const MAX_PARAMETER_SETS: usize = 64 << 10;
 /// How far the coded size of a stream may exceed the size its track says, for blocks that are cut
@@ -24,10 +24,34 @@ pub enum Mp4Error {
     InvalidBoxSize { kind: [u8; 4], offset: usize, size: u64 },
     NoVideoTrack,
     UnsupportedCodec([u8; 4]),
+    /// A Matroska codec name that is not read.
+    UnsupportedFormat(String),
+    /// What is wrong with a WebM / Matroska file.
+    Webm(&'static str),
     MalformedBox(&'static str),
     SampleOutOfBounds { index: usize, offset: usize, size: usize },
     InvalidNalLength { index: usize, remaining: usize, nal_len: usize },
     SampleLimitExceeded(usize),
+}
+
+/// Says in a client's words what a video is that the decoder cores do not read.
+fn not_read(f: &mut fmt::Formatter<'_>, code: &str) -> fmt::Result {
+    let name = match code {
+        "av01" | "V_AV1" => "AV1",
+        "vp08" | "V_VP8" => "VP8",
+        "mp4v" | "V_MPEG4/ISO/ASP" | "V_MPEG4/ISO/SP" => "MPEG-4 Part 2",
+        "V_MPEG2" | "mp2v" => "MPEG-2",
+        "vvc1" | "vvi1" => "H.266 (VVC)",
+        "dvh1" | "dvhe" | "dva1" | "dvav" => "Dolby Vision",
+        "encv" => "encrypted",
+        "apch" | "apcn" | "apcs" | "apco" | "ap4h" | "ap4x" => "ProRes",
+        "jpeg" | "mjpa" | "mjpb" | "V_MJPEG" => "Motion JPEG",
+        "s263" | "h263" | "H263" => "H.263",
+        "vc-1" | "WVC1" => "VC-1",
+        "V_THEORA" => "Theora",
+        _ => return write!(f, "the video's format '{code}' is not decoded; send H.264, HEVC or VP9"),
+    };
+    write!(f, "the video is {name}, which is not decoded; send H.264, HEVC or VP9")
 }
 
 impl fmt::Display for Mp4Error {
@@ -43,12 +67,10 @@ impl fmt::Display for Mp4Error {
                 "MP4 invalid size {size} for '{}' box at byte offset {offset}",
                 String::from_utf8_lossy(kind)
             ),
-            Self::NoVideoTrack => write!(f, "MP4 contains no supported H.264 or HEVC video track"),
-            Self::UnsupportedCodec(cc) => write!(
-                f,
-                "unsupported MP4 video codec '{}'",
-                String::from_utf8_lossy(cc)
-            ),
+            Self::NoVideoTrack => write!(f, "the file contains no video track"),
+            Self::UnsupportedCodec(cc) => not_read(f, &String::from_utf8_lossy(cc)),
+            Self::UnsupportedFormat(id) => not_read(f, id),
+            Self::Webm(what) => write!(f, "malformed WebM / Matroska file: {what}"),
             Self::MalformedBox(msg) => write!(f, "malformed MP4 box: {msg}"),
             Self::SampleOutOfBounds {
                 index,
@@ -129,6 +151,9 @@ impl Mp4VideoTrack {
         mp4_bytes: &[u8],
         prepend_param_sets: bool,
     ) -> Result<Vec<u8>, Mp4Error> {
+        if self.codec == MediaCodec::Vp9 {
+            return Ok(self.sample(index, mp4_bytes)?.to_vec());
+        }
         let units = self.units(index, mp4_bytes)?;
         let sample = &self.samples[index];
         let mut out = Vec::with_capacity(sample.size + 64);
@@ -154,17 +179,20 @@ impl Mp4VideoTrack {
         Ok(out)
     }
 
+    /// The bytes of sample `index`, where they lie in the file.
+    pub fn sample<'a>(&self, index: usize, file: &'a [u8]) -> Result<&'a [u8], Mp4Error> {
+        let Mp4Sample { offset, size, .. } = *self.samples.get(index).ok_or(Mp4Error::SampleOutOfBounds { index, offset: 0, size: 0 })?;
+        let end = offset.checked_add(size);
+        end.and_then(|end| file.get(offset..end)).ok_or(Mp4Error::SampleOutOfBounds { index, offset, size })
+    }
+
     /// The NAL units of sample `index`, where they lie in the file.
     pub fn units<'a>(
         &self,
         index: usize,
         mp4_bytes: &'a [u8],
     ) -> Result<impl Iterator<Item = Result<&'a [u8], Mp4Error>>, Mp4Error> {
-        let Mp4Sample { offset, size, .. } = *self.samples.get(index).ok_or(Mp4Error::SampleOutOfBounds { index, offset: 0, size: 0 })?;
-        let mut raw = offset
-            .checked_add(size)
-            .and_then(|end| mp4_bytes.get(offset..end))
-            .ok_or(Mp4Error::SampleOutOfBounds { index, offset, size })?;
+        let mut raw = self.sample(index, mp4_bytes)?;
         let len_size = usize::from(self.params.nal_length_size);
         if !matches!(len_size, 1 | 2 | 4) {
             return Err(Mp4Error::MalformedBox("invalid NALU length size"));
@@ -499,20 +527,22 @@ fn parse_stsd_video(
         b"avc1" | b"avc3" => {
             let avcc = find_box(&sub_boxes, *b"avcC")
                 .ok_or(Mp4Error::MalformedBox("avc1/avc3 missing avcC box"))?;
-            let params = parse_avcc(avcc.payload)?;
+            let params = avc_parameters(avcc.payload)?;
             Ok((MediaCodec::H264, fourcc, width, height, params))
         }
         b"hvc1" | b"hev1" => {
             let hvcc = find_box(&sub_boxes, *b"hvcC")
                 .ok_or(Mp4Error::MalformedBox("hvc1/hev1 missing hvcC box"))?;
-            let params = parse_hvcc(hvcc.payload)?;
+            let params = hevc_parameters(hvcc.payload)?;
             Ok((MediaCodec::Hevc, fourcc, width, height, params))
         }
+        // (what the `vpcC` box says is in every key frame too)
+        b"vp09" => Ok((MediaCodec::Vp9, fourcc, width, height, Mp4ParameterSets::default())),
         _ => Err(Mp4Error::UnsupportedCodec(fourcc)),
     }
 }
 
-fn parse_avcc(b: &[u8]) -> Result<Mp4ParameterSets, Mp4Error> {
+pub(super) fn avc_parameters(b: &[u8]) -> Result<Mp4ParameterSets, Mp4Error> {
     if b.len() < 7 {
         return Err(Mp4Error::MalformedBox("avcC header too short"));
     }
@@ -558,7 +588,7 @@ fn parse_avcc(b: &[u8]) -> Result<Mp4ParameterSets, Mp4Error> {
     })
 }
 
-fn parse_hvcc(b: &[u8]) -> Result<Mp4ParameterSets, Mp4Error> {
+pub(super) fn hevc_parameters(b: &[u8]) -> Result<Mp4ParameterSets, Mp4Error> {
     if b.len() < 23 {
         return Err(Mp4Error::MalformedBox("hvcC header too short"));
     }

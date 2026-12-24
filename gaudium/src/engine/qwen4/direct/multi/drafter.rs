@@ -104,7 +104,7 @@ impl Slice<'_> {
         let row = 4 * tap_bytes(1);
         Ok(tap.subspan(self.row * row, t * row)?)
     }
-    /// Where the step has the tokens these rows predict, if it is one that two lanes share.
+    /// Where the step has the tokens these rows predict, if it is one that lanes share.
     fn tokens(self, t: u64) -> Option<String> {
         self.bindings.paired().then(|| format!("s{}_tokens", self.row / t))
     }

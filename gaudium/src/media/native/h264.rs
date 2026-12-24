@@ -95,6 +95,7 @@ impl Scaling {
 #[derive(Clone, Debug, PartialEq)]
 struct Sps {
     baseline: bool,
+    depth: u32,
     grey: bool,
     frame_num_len: u32,
     poc_type: u32,
@@ -139,15 +140,16 @@ impl Sps {
         let constraints = b.u(8)?;
         let level = b.u(8)?;
         let id = b.ue_max(31, "SPS number")? as usize;
-        let (mut grey, mut scaling) = (false, None);
+        let (mut depth, mut grey, mut scaling) = (8, false, None);
         if matches!(profile, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135) {
             let chroma = b.ue_max(3, "chroma format")?;
             if chroma > 1 {
                 return Err("H.264 with 4:2:2 or 4:4:4 chroma".into());
             }
             grey = chroma == 0;
-            if (b.ue_max(6, "bit depth")?, b.ue_max(6, "bit depth")?) != (0, 0) {
-                return Err("H.264 with more than 8 bits per sample".into());
+            depth = 8 + b.ue_max(6, "bit depth")?;
+            if 8 + b.ue_max(6, "bit depth")? != depth || ![8, 10].contains(&depth) {
+                return Err("H.264 with 9 or more than 10 bits, or with unequal depths".into());
             }
             if b.flag()? {
                 return Err("H.264 with lossless transform bypass".into());
@@ -199,6 +201,7 @@ impl Sps {
         }
         let sps = Self {
             baseline: profile == 66,
+            depth,
             grey,
             frame_num_len,
             poc_type,
@@ -265,7 +268,7 @@ impl Sps {
 
     fn shape(&self) -> Shape {
         let motion = self.width_mbs as usize * self.height_mbs as usize * 80;
-        Shape { width: 16 * self.width_mbs, height: 16 * self.height_mbs, depth: 8, motion }
+        Shape { width: 16 * self.width_mbs, height: 16 * self.height_mbs, depth: self.depth, motion }
     }
 }
 
@@ -298,7 +301,7 @@ impl Pps {
         let refs = [1 + b.ue_max(31, "references")?, 1 + b.ue_max(31, "references")?];
         let weight_pred = b.flag()?;
         let weight_bipred = b.u(2)?;
-        let init_qp = 26 + b.se_in(-26, 25, "start QP")?;
+        let init_qp = 26 + b.se_in(-38, 25, "start QP")?;
         b.se()?;
         let offset = b.se_in(-12, 12, "chroma QP offset")?;
         let mut p = Self {
@@ -699,6 +702,9 @@ impl<F: Clone> Dpb<F> {
     }
 }
 
+/// Pictures with a side up to this were never tried on a card.
+const SMALL: u32 = 16;
+
 /// State of one H.264 stream.
 pub(super) struct Stream {
     sps: Vec<Option<Sps>>,
@@ -753,12 +759,12 @@ impl Stream {
             if !h.idr {
                 return Err("the stream does not start with a key frame".into());
             }
-            host.check_size(&sps.shape())?;
+            host.check_size(&sps.shape(), "H.264", SMALL)?;
             self.frames = Some(Frames::new(sps.shape()));
         }
         self.dpb.fill_gap(&sps, &h);
         let poc = self.dpb.order(&sps, &h);
-        let out = self.frames.as_mut().unwrap().take(host.thunk())?;
+        let out = self.frames.as_mut().unwrap().take(host.mem())?;
         if !h.reference && !host.wanted {
             self.dpb.finish(&sps, &h, poc, out);
             return Ok(None);
@@ -768,7 +774,7 @@ impl Stream {
         let win = sps.window()?;
         let mut r = self.regs(&sps, &pps, &h, poc, &out, stream, tables)?;
         let pack = out.packer(16 * sps.height_mbs, sps.grey, [6, 4])?;
-        let look = Look { win, depth: 8, grey: sps.grey, colour: sps.colour };
+        let look = Look { win, depth: sps.depth, grey: sps.grey, colour: sps.colour };
         let frame = host.run(&mut r, look, Some(&pack))?;
         let reset = self.dpb.finish(&sps, &h, poc, out);
         Ok(Some(Coded {
@@ -804,6 +810,8 @@ impl Stream {
         r.flag(f::WEIGHT_PRED, p.weight_pred);
         r.flag(f::DIRECT_8X8, s.direct_8x8);
         r.flag(f::GREY, s.grey);
+        r.set(regs::DEPTH_Y, s.depth - 8);
+        r.set(regs::DEPTH_C, s.depth - 8);
         if p.cabac {
             return Err("H.264 with CABAC coding".into());
         }
@@ -821,7 +829,7 @@ impl Stream {
         r.set(f::PPS_ID, h.pps as u32);
         r.set(regs::MAX_CB_SIZE, 4);
         r.set(regs::MIN_CB_SIZE, 3);
-        r.set(regs::INIT_QP, p.init_qp as u32);
+        r.set_signed(regs::INIT_QP, p.init_qp);
         r.flag(regs::START_CODE, true);
         r.word(20, 4 * s.width_mbs << 16 | 4 * s.height_mbs);
         // The six-tap filter of the luma samples: 1, -5, 20.
@@ -918,6 +926,7 @@ mod tests {
     fn sps() -> Sps {
         Sps {
             baseline: false,
+            depth: 8,
             grey: false,
             frame_num_len: 4,
             poc_type: 0,
@@ -1063,6 +1072,27 @@ mod tests {
             step(&mut d, &s, &Slice { marking, ..slice(k, 0) }, k);
             assert!(d.live().count() <= SLOTS);
             assert!(d.live().any(|(_, r)| r.frame == k));
+        }
+    }
+
+    #[test]
+    fn ten_bits_a_sample_are_read_and_nine_or_unequal_ones_refused() {
+        // profile 110, level 3, 4:2:0, the two depths, then 352x288 with one reference
+        let read = |depths: &str| {
+            let head = [110u8, 0, 30].map(|b| format!("{b:08b}")).concat();
+            let bits = format!("{head}1010{depths}001011010000001011000001001011001");
+            let bytes: Vec<u8> = (0..bits.len()).step_by(8).map(|i| {
+                let b = &bits[i..bits.len().min(i + 8)];
+                u8::from_str_radix(&format!("{b:0<8}"), 2).unwrap()
+            }).collect();
+            Sps::read(&mut Bits::new(&bytes, usize::MAX))
+        };
+        for (depths, want) in [("11", 8), ("011011", 10)] {
+            let (_, s) = read(depths).unwrap();
+            assert_eq!((s.depth, s.shape().depth, s.width_mbs, s.height_mbs), (want, want, 22, 18));
+        }
+        for bad in ["010010", "0111", "1011", "0010100101"] {
+            assert!(read(bad).unwrap_err().contains("unequal depths"), "{bad}");
         }
     }
 

@@ -11,6 +11,7 @@ use super::{
     weights::packed,
     Program,
 };
+use crate::engine::direct_dense;
 use crate::engine::direct_experts::{self, group, Buffers, Layer, Part, Pass, SlotShape, Step};
 use crate::engine::qwen4::{split_layer, KV_CHUNK};
 use crate::synapse::graph::{NodeIoView, TensorView};
@@ -667,18 +668,27 @@ impl Bound<'_> {
         if (a.bytes(), w.bytes(), c.bytes(), out.bytes()) != (t * k, k * n, 2 * t * n, 2 * t * n) {
             return Err(format!("incorrect FP8 operand extent at {}", d.node).into());
         }
-        // Keep each product within 64 rows, as the BF16 path does.
-        let m = t.min(64);
-        for j in 0..t / m {
-            let g = crate::engine::direct_fp8::product(
-                m.try_into()?,
-                k.try_into()?,
-                n.try_into()?,
-                a.subspan(j * m * k, m * k)?,
-                w,
-                c.subspan(j * m * n * 2, m * n * 2)?,
-            )?;
+        // TODO(rusty-bends-overhaul): the products cover every row and column once, and a tile in
+        // whole panels reads the weight once a panel, not once in 64 rows.
+        let rows = u32::try_from(t)?;
+        if direct_dense::panel(rows) {
+            let g = direct_dense::fp8_nk_by(direct_dense::ROUTED_COLUMNS, rows, k.try_into()?, n.try_into()?, [a, w, c])
+                .map_err(|e| format!("{}: {e:?}", d.node))?;
             ops.push(Work::Matrix(Operation::Gemm(g)));
+        } else {
+            // Every other product stays within 64 rows, as on the BF16 path.
+            let m = t.min(64);
+            for j in 0..t / m {
+                let g = crate::engine::direct_fp8::product(
+                    m.try_into()?,
+                    k.try_into()?,
+                    n.try_into()?,
+                    a.subspan(j * m * k, m * k)?,
+                    w,
+                    c.subspan(j * m * n * 2, m * n * 2)?,
+                )?;
+                ops.push(Work::Matrix(Operation::Gemm(g)));
+            }
         }
         if scaled {
             let table = self.b.bank(&crate::engine::direct_fp8::table_name(b))?;
@@ -1410,10 +1420,15 @@ impl Section<'_> {
             start += g.len();
         }
         // TODO(rusty-bends-overhaul): the row panels of one indexer product
-        // run one after another, so one descriptor list of it is in flight.
-        for i in 1..self.labels.len() {
-            if panel(&self.labels[i]).is_some_and(|p| panel(&self.labels[i - 1]) == Some(p)) {
-                mandatory[i].push(i - 1);
+        // run in INDEX_CHAINS chains, one after another in each, so that many
+        // descriptors of it are in flight. Panels of several tiles run in one.
+        let long: BTreeSet<&str> = self.labels.iter().zip(self.ops).filter(|(_, op)| !matches!(op, Work::Matrix(Operation::Fp32(m)) if m.tile_count() == 1))
+            .filter_map(|(l, _)| panel(l)).collect();
+        for (i, label) in self.labels.iter().enumerate() {
+            let Some(product) = panel(label) else { continue };
+            let chains = if long.contains(product) { 1 } else { INDEX_CHAINS };
+            if i.checked_sub(chains).is_some_and(|j| panel(&self.labels[j]) == Some(product)) {
+                mandatory[i].push(i - chains);
             }
         }
         // The value products of a core that reads in place run chunk after chunk.
@@ -1426,6 +1441,10 @@ impl Section<'_> {
         mandatory
     }
 }
+
+/// Panels of an indexer product that may be in flight. Measured on the card with tiles of 512 rows
+/// and blocks of 2,048: four read a prompt 1 to 4 % faster than one, eight no faster than four.
+const INDEX_CHAINS: usize = 4;
 
 // The indexer product of a layer when its label names one of its row panels.
 fn panel(label: &str) -> Option<&str> {
@@ -2357,6 +2376,7 @@ mod tests {
                     let sections = sequence.sections(&p).unwrap();
                     assert_eq!(sections.len(), if t == 64 { 2 } else { 1 });
                     let mut chained = 0;
+                    let chains = if p.score_planes(ctx).is_some() { INDEX_CHAINS } else { 1 };
                     for s in &sections {
                         let deps = s.controls();
                         assert!(s.ops.len() <= 4096);
@@ -2365,14 +2385,15 @@ mod tests {
                             let Some(product) = panel(&s.labels[i]) else {
                                 continue;
                             };
-                            // Each later panel waits for the one before it.
-                            if s.labels[i].ends_with("_0") {
+                            // Each later panel waits for the one before it in its chain.
+                            let index: usize = s.labels[i][product.len() + 1..].parse().unwrap();
+                            if index < chains {
                                 assert!(deps[i].is_empty());
-                                let before = i.checked_sub(1).and_then(|j| panel(&s.labels[j]));
+                                let before = i.checked_sub(index + 1).and_then(|j| panel(&s.labels[j]));
                                 assert_ne!(before, Some(product));
                             } else {
-                                assert_eq!(panel(&s.labels[i - 1]), Some(product));
-                                assert_eq!(deps[i], [i - 1]);
+                                assert_eq!(panel(&s.labels[i - chains]), Some(product));
+                                assert_eq!(deps[i], [i - chains]);
                                 chained += 1;
                             }
                         }
@@ -2383,7 +2404,7 @@ mod tests {
                     }
                     .into();
                     assert!(indexer.values().all(|&n| n == tiles));
-                    assert_eq!(chained, 10 * (products - 1));
+                    assert_eq!(chained, 10 * products.saturating_sub(chains as u32));
                     let shape = (sequence.stock, sequence.published.clone(), edges(&sequence.ops));
                     assert!(u64::from(sequence.stock) * 4 <= ROUTES);
                     if let Some(previous) = schedule.replace(shape.clone()) {

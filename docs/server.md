@@ -160,16 +160,20 @@ receives HTTP 400.
 
 **Compressed media.** Prompt counting and admission inspect image and
 video sizes without opening a compute device. CPU images, animations and
-frame lists can be prepared while waiting for the card. An MP4 video
-requires a model that takes video and a server started with `--vdec auto`
-or `gaudi2`, which decode it on the card. The default is `--vdec cpu`: MP4
-files get HTTP 400, and the web chat still sends a video as single
-pictures. A damaged video can make a decoder core report a memory error,
-and the driver then resets the card. This was measured with H.264 in
-CABAC coding, which most H.264 files use. The card never decodes it: such
-a file gets HTTP 400. An MP4 may hold H.264 in CAVLC coding (progressive,
-8-bit 4:2:0) or HEVC (Main and Main 10), up to 4096 pixels a side. A file that cannot be decoded gets HTTP 400, and so
-does one whose samples add up to more bytes than the file, or whose
+frame lists can be prepared while waiting for the card. An MP4 or WebM
+video requires a model that takes video and a server started with
+`--vdec auto` or `gaudi2`, which decode it on the card. The default is
+`--vdec cpu`: such files get HTTP 400, and the web chat still sends a
+video as single pictures. A damaged video can make a decoder core report
+a memory error, and the driver then resets the card. This was measured
+with H.264 in CABAC coding, which most H.264 files use. The card never
+decodes it: such a file gets HTTP 400. A file may hold H.264 in CAVLC
+coding (progressive), HEVC (Main and Main 10) or VP9 (profiles 0 and 2),
+with 8 or 10 bits a sample, 4:2:0, up to 4096 pixels a side. Each side
+must be larger than 64 pixels in VP9, 32 in HEVC and 16 in H.264. AV1,
+VP8, interlaced video, 4:2:2, 4:4:4 and 12-bit samples are not decoded. A
+file that cannot be decoded gets HTTP 400 with the name of its format, and
+so does one whose samples add up to more bytes than the file, or whose
 pictures are larger than its header says. Decoding stops when the client
 hangs up, or with HTTP 400 after 120 seconds. Each frame is resized as
 soon as it is decoded, so host memory does not grow with the length of
@@ -185,12 +189,15 @@ card gives 60 seconds as the longest clip, at one frame a second.
 
 A model on Direct-SCAL runs in a worker that has the card open. The
 server uses the decoder cores of that open card with its own driver, so
-no decoder library is needed. Other models lend their Synapse device to
-the vendor's decoder library. Both happen under the lock used for
-inference and release. The server checks that the decoded
-inputs still have the admitted prompt IDs and tower dimensions. With
-`--parallel`, the request returns its decode turn before joining the
-model's lanes.
+no decoder library is needed. If the model is loaded, a request's media is
+decoded as soon as the request arrives, while the model writes other
+replies; one request decodes at a time. The decoder keeps up to 2 GiB of pinned
+host memory for the next video until the model closes. Otherwise the request decodes in
+its turn, after the model is loaded. Other models lend their Synapse device
+to the vendor's decoder library, under the lock used for inference and
+release. The server checks that the decoded inputs still have the admitted
+prompt IDs and tower dimensions. With `--parallel`, a request that decodes
+in its turn returns the turn before joining the model's lanes.
 
 Defaults come from the model's `generation_config.json`. With no `seed` a sampled request takes one from
 the clock; the reply's `gaudium.sampling.seed` names it, so a run can be repeated. A request that names

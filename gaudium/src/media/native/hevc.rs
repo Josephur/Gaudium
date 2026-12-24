@@ -12,6 +12,8 @@ use super::{Coded, Host, Look};
 use crate::media::Colour;
 
 const SLOTS: usize = 16;
+/// The core never finishes a picture with a side of this many pixels or less (measured).
+const SMALL: u32 = 32;
 const HEADER: usize = 2048;
 const MAX_TILES: usize = 20 * 22;
 /// Tile sizes, then the scaling factors.
@@ -595,11 +597,11 @@ impl Stream {
             if !entry {
                 return Err("the picture size changes inside a sequence".into());
             }
-            host.check_size(&shape)?;
+            host.check_size(&shape, "HEVC", SMALL)?;
             self.frames = Some(Frames::new(shape));
         }
         let lists = self.references(&sps, &h, poc);
-        let out = self.frames.as_mut().unwrap().take(host.thunk())?;
+        let out = self.frames.as_mut().unwrap().take(host.mem())?;
         // Pictures of the lowest layer that the stream marks as unused by others.
         if !host.wanted && sps.one_layer && h.kind < 16 && h.kind % 2 == 0 {
             return Ok(None);
@@ -707,8 +709,8 @@ impl Stream {
         r.flag(f::STRONG_INTRA, s.strong_intra);
         r.flag(f::WEIGHT_PRED, p.weight_pred);
         r.flag(f::WEIGHT_BIPRED, p.weight_bipred);
-        r.set(f::DEPTH_Y, s.depth - 8);
-        r.set(f::DEPTH_C, s.depth - 8);
+        r.set(regs::DEPTH_Y, s.depth - 8);
+        r.set(regs::DEPTH_C, s.depth - 8);
         r.flag(f::ENTRY, h.random_access());
         r.flag(f::FILTER_TILE_EDGES, p.filter_tile_edges);
         r.flag(f::FILTER_SLICE_EDGES, p.filter_slice_edges);
@@ -728,7 +730,7 @@ impl Stream {
         r.set(f::INTRA_DEPTH, s.intra_depth);
         r.set(f::MAX_TB, s.max_tb);
         r.set(f::MIN_TB, s.min_tb);
-        r.set(regs::INIT_QP, p.init_qp.max(0) as u32);
+        r.set_signed(regs::INIT_QP, p.init_qp);
         r.flag(regs::START_CODE, true);
         r.word(20, s.width / 4 << 16 | s.height / 4);
         r.flag(f::PARTIAL_X, s.width % (1 << s.ctb) != 0);

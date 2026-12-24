@@ -3,11 +3,13 @@
 use super::audio::AudioTower;
 use super::codes::CALIBRATE;
 use super::image::{sizes, tower};
-use super::plan::{check_context, dims, padded_hidden, prompt_layers, Draft, Extra, Soft};
+use super::plan::{check_context, dims, padded_hidden, prompt_layers, session_bytes, Draft, Extra, LaneBytes, LaneLayout, Layout, Soft};
 use super::reuse::{plan_kept, Kept};
 use super::runtime::{plan_for, report, EncoderBytes};
 use super::taps;
 use crate::engine::direct_audio::AudioInput;
+use crate::engine::direct_lanes::lanes_config;
+use crate::engine::direct_prefix::MAX_SLOTS;
 use crate::engine::direct_vit::{DirectVit, Tower};
 use crate::engine::fp8_onescale::Fp8Files;
 use crate::engine::gemma4::audio::G4aKind;
@@ -50,7 +52,7 @@ pub(crate) struct Admitted {
     pub(crate) total: u64,
 }
 
-// TODO(rusty-bends-overhaul): an admitted load is one lane of BF16 K/V and readout and BF16 or FP8 matrices, no
+// TODO(rusty-bends-overhaul): an admitted load is one or several lanes of BF16 or FP8 K/V and readout and BF16 or FP8 matrices, no
 // block drafter, K/V calibration, steering or patches, at a context the model and the card hold.
 /// Refuses what this backend does not run yet, with the reason, before the card is asked for.
 /// `profile`: whether the load is given a staged NIC profile.
@@ -69,9 +71,6 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
     spec.kv_dtype = cfg.kv_dtype;
     let d = dims(&spec)?;
     check_shape(&d)?;
-    if cfg.lanes != 1 {
-        return Err(format!("Gemma 4 Direct runs one lane, not {}", cfg.lanes));
-    }
     if !matches!(cfg.lm_head, crate::engine::lm_head::LmHeadPrecision::Bf16) {
         return Err("Gemma 4 Direct keeps the readout in BF16".into());
     }
@@ -106,13 +105,17 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
     let fp8 = Fp8Files::of(cfg, &spec, CALIBRATE)?;
     let suppress = super::plan::runs(&crate::model_text::ModelText::open(&cfg.model_dir)?.suppressed_ids()?, d.vocab)?;
     let extra = Extra { soft: images.as_ref().map(|i| i.1), draft: draft.as_ref().map(|x| x.1.clone()), suppress: suppress.clone() };
+    let lanes = lanes_of(cfg, &d, limit, &extra, card)?;
     let (layout, _, base) = plan_for(&d, ctx, &extra, card)?;
     let taps = taps::plan(&d, ctx, layout.rows, cfg.probes_file.as_deref(), profile)?;
     let tap_bytes = taps::workspace_bytes(taps.as_ref())?;
     if let Some(card) = card {
         plan_fits(base, tap_bytes, encoder_bytes, card)?;
     }
-    let kept = plan_kept(cfg, &layout, base + tap_bytes + encoder_bytes.as_flattened().iter().sum::<u64>(), card)?;
+    let kept = match lanes {
+        Some(kept) => kept,
+        None => plan_kept(cfg, &layout, base + tap_bytes + encoder_bytes.as_flattened().iter().sum::<u64>(), card)?,
+    };
     let (report, total) = report(&layout, &kept, tap_bytes, encoder_bytes)?;
     let mut eos = spec.eos_token_ids.clone();
     for id in gen_eos {
@@ -121,6 +124,25 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
         }
     }
     Ok(Admitted { spec, d, ctx, eos, kept, taps, tap_bytes, images, tower, encoder_bytes, audio, hearing, draft, fp8, suppress, report, total })
+}
+
+/// What a load of several lanes holds beside its one-lane layout (`None`: it has one lane): their
+/// caches, and as many kept prompt positions a lane as fit ([`lanes_config`]).
+fn lanes_of(cfg: &EngineConfig, d: &G4Dims, limit: u64, extra: &Extra, card: Option<u64>) -> Reply<Option<Kept>> {
+    if cfg.lanes <= 1 {
+        return Ok(None);
+    }
+    if extra.soft.is_some() || extra.draft.is_some() || cfg.probes_file.is_some() {
+        return Err("Gemma 4 Direct runs its drafter, images, audio and probes on one lane (--parallel 1)".into());
+    }
+    let lanes = u32::try_from(cfg.lanes).map_err(|_| "too many lanes")?;
+    let sized = |c: &EngineConfig| -> Reply<(u64, LaneBytes)> {
+        let one = Layout::plan(d, check_context(c.max_ctx, limit)?, extra)?;
+        let own = LaneLayout::plan(&one, lanes, c.prefix_slots)?.bytes;
+        Ok((session_bytes(one.total()) + own.total(), own))
+    };
+    let kept = lanes_config(cfg, card.unwrap_or(u64::MAX), cfg.prefix_slots.min(MAX_SLOTS), false, |c| Ok(sized(c)?.0)).map_err(|e| format!("Gemma 4 Direct: {e}"))?;
+    Ok(Some(Kept { slots: kept.prefix_slots, lanes: Some((lanes, sized(&kept)?.1)), ..Kept::default() }))
 }
 
 /// Refuses a decoder whose passes this backend does not have.

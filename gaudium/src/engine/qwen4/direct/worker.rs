@@ -262,22 +262,8 @@ fn spawn(
         .stdin(Stdio::from(OwnedFd::from(socket)))
         .stdout(Stdio::from(coefficients(h6)?));
     crate::engine::direct_owner::configure(&mut cmd, lease)?;
-    let ple_bytes = if q3 {
-        0
-    } else {
-        crate::engine::qwen4_ple::direct_ple_requested_bytes(&cfg.model_dir, cfg.ple_tier)
-    };
-    let ple_fits = crate::engine::direct_host::tell(&mut cmd, cfg.host_cache.as_ref(), ple_bytes);
-    // If `hostmem::share` decided the full table cannot fit beside a named --cache-ram + ROOM,
-    // keep automatic placement on disk to match the shared host-memory decision.
-    let mut cfg_owned;
-    let cfg = if !q3 && ple_bytes > 0 && !ple_fits && cfg.ple_tier.unwrap_or_default().is_auto() {
-        cfg_owned = cfg.clone();
-        cfg_owned.ple_tier = "nvme".parse().ok();
-        &cfg_owned
-    } else {
-        cfg
-    };
+    let cfg_cow = crate::engine::qwen4_ple::tell_worker_ple(&mut cmd, cfg, !q3);
+    let cfg: &EngineConfig = &cfg_cow;
     link.tag(if lease.is_some() { OPEN_QUEUED } else { OPEN })
         .and_then(|_| link.send(VERSION))
         .map_err(|e| e.to_string())?;

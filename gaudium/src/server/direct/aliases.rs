@@ -564,10 +564,16 @@ fn prepare(cfg: &mut ServerConfig, [q3, q4, mg, g4]: [Option<&DirectAliases<'_>>
                 resolve_embedding(own, parallel, selected, images).map_err(|e| format!("Direct alias {id} {e}"))?;
                 continue;
             }
-            // Gemma 4's admission decides lanes, images and the drafter.
+            // Gemma 4's admission decides its images and its drafter, which run on one lane.
             if family == ModelFamily::Gemma4 {
                 if own.own_mtp || own.pooling.is_some() || own.embed_batch.is_some() || selected {
                     return Err(format!("Direct alias {id} drafts with an -assistant checkpoint alone, and takes no embedding options"));
+                }
+                if parallel > 1 {
+                    if own.vision_patches.is_some_and(|n| n > 0) || own.vision_device.is_some() || own.draft_model.is_some() {
+                        return Err(format!("Direct alias {id} reads text alone with several lanes, and drafts on one"));
+                    }
+                    own.vision_patches = Some(0);
                 }
                 continue;
             }
@@ -897,9 +903,11 @@ fn routes_of(
             let entry = cfg.models.iter().find(|m| m.id == *id).ok_or("missing Direct alias")?;
             let ctx = served_max_ctx(cfg, id, &entry.dir);
             let (qcfg, _) = engine_config_of(cfg, id, &entry.dir, ctx);
-            let bytes = crate::engine::gemma4::direct::serving_bytes(&qcfg, nic.is_some())
+            // (several lanes run no taps: they open without the profile)
+            let profile = nic.clone().filter(|_| qcfg.lanes <= 1);
+            let bytes = crate::engine::gemma4::direct::serving_bytes(&qcfg, profile.is_some())
                 .map_err(|e| format!("Direct alias {id}: {e}"))?;
-            routes.insert(id.clone(), Route::Gemma4 { h6: h6.clone(), profile: nic.clone(), bytes });
+            routes.insert(id.clone(), Route::Gemma4 { h6: h6.clone(), profile, bytes });
         }
         if let Some(p) = nic.as_ref().filter(|_| preflight) {
             crate::engine::insight::direct::stock::preflight(p)?;
@@ -973,7 +981,6 @@ pub fn run_routed_server(
 mod tests {
     use super::*;
 
-    #[test]
     #[test]
     fn a_dflash2_drafter_keeps_its_own_width_beside_lookup_rows_of_the_server() {
         use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};

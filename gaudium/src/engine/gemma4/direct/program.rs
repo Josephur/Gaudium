@@ -315,6 +315,29 @@ impl<'a> Emit<'a> {
     /// Projections and the attention front end of `layer` over the `n` normed rows of `a.h`: the
     /// query block, and the layer's keys and values written into its ring or cache.
     pub(crate) fn pre(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, n: u32) -> Result<()> {
+        self.queries(p, b, layer, a, n)?;
+        self.front(p, b, layer, a, n)
+    }
+
+    /// The projections of `layer` over the `n` normed rows of `a.h`.
+    pub(crate) fn queries(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, n: u32) -> Result<()> {
+        p.mark(format!("layer {layer} projections"));
+        let w = &self.m.layers[layer];
+        self.project(p, b, a.h, w.q, a.q, n)?;
+        if self.m.d.is_shared(layer) {
+            return Ok(());
+        }
+        if let Some(wk) = w.k {
+            self.project(p, b, a.h, wk, a.k, n)?;
+        }
+        if let Some(wv) = w.v {
+            self.project(p, b, a.h, wv, a.v, n)?;
+        }
+        Ok(())
+    }
+
+    /// The attention front end of `layer` over `n` projected rows ([`Self::queries`]).
+    pub(crate) fn front(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, n: u32) -> Result<()> {
         p.mark(format!("layer {layer} front"));
         let (l, d) = (self.m, &self.m.d);
         let w = &l.layers[layer];
@@ -330,7 +353,6 @@ impl<'a> Emit<'a> {
         let rv = if glob { d.g_pairs } else { d.s_pairs }.div_ceil(128) as u32;
         let q = rows(qrows, Bf16, nh * dh, n, w.q.n)?;
         if d.is_shared(layer) {
-            self.project(p, b, a.h, w.q, a.q, n)?;
             let f = Query { q, qn: w.qn, rope, cursor: a.flow.cursor, qb, dh, nkv, rv, positions: l.ctx, kv8: w.kv8 };
             let op = self.k.query(b, &f, n, self.sight)?;
             let mut reads = vec![qrows, w.qn, rope.0, rope.1, cur];
@@ -341,11 +363,6 @@ impl<'a> Emit<'a> {
         let (Some(wk), Some(kn), Some(kv)) = (w.k, w.kn, l.kv[layer]) else {
             return Err(format!("layer {layer} has no keys of its own").into());
         };
-        self.project(p, b, a.h, w.q, a.q, n)?;
-        self.project(p, b, a.h, wk, a.k, n)?;
-        if let Some(wv) = w.v {
-            self.project(p, b, a.h, wv, a.v, n)?;
-        }
         let krows = lead(a.k, u64::from(n) * u64::from(wk.n) * 2)?;
         let vrows = w.v.map(|wv| lead(a.v, u64::from(n) * u64::from(wv.n) * 2)).transpose()?;
         let f = Front {

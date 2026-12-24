@@ -974,25 +974,34 @@ fn left_out(asked: &[&[u64]], plans: &[RowsPlan], refused: &BTreeMap<u64, u64>, 
 }
 
 impl Session<'_, '_> {
-    /// One step of `pair` for two lanes, each with its own rows and caches: the card's greedy token
-    /// behind every row of the first, then of the second.
-    // TODO(rusty-bends-overhaul): both lanes read and write the side their parity names, every row
-    // ends inside its lane's context, and the step commits nothing: `Lane::advance` does.
-    fn step_shared(&mut self, pair: &Pair<'_>, lanes: [&mut Lane; 2], inputs: [&[i32]; 2]) -> Result<[Vec<i32>; 2]> {
+    /// One step of `pair`, whose slots have `t` rows each: the card's greedy token behind every row of
+    /// a lane, and none of a parked slot, which writes its rows where `seats` has it, or before the end
+    /// of the context.
+    // TODO(rusty-bends-overhaul): every lane reads and writes the side of `odd`, every row ends inside
+    // its lane's context, and the step commits nothing: `Lane::advance` does.
+    fn step_shared(&mut self, pair: &Pair<'_>, seats: &mut [Seat<'_>], t: usize, odd: bool) -> Result<Vec<Vec<i32>>> {
         self.lease.verify()?;
         if crate::signals::term_requested() {
             return Err("stop requested between steps".into());
         }
-        let t = inputs[0].len();
-        let odd = lanes[0].odd;
-        let table = &self.ple.tables[0].1;
-        if inputs[1].len() != t || 2 * t as u64 != pair.plan.rows || lanes[1].odd != odd {
-            return Err("two lanes that cannot share a step".into());
+        if t == 0 || seats.len() * t != pair.plan.rows as usize {
+            return Err("lanes that cannot share a step".into());
         }
-        table.request(lanes.iter().zip(inputs).map(|(l, input)| (&l.ctx, input)));
-        let mut ple = vec![0; 4096 * 2 * t];
-        for ((l, input), rows) in lanes.iter().zip(inputs).zip(ple.chunks_exact_mut(4096 * t)) {
-            if input.iter().any(|i| !(0..VOCAB as i32).contains(i))
+        let table = &self.ple.tables[0].1;
+        table.request(seats.iter().filter_map(|seat| match seat {
+            Seat::Lane(l, input) => Some((&l.ctx, *input)),
+            Seat::Parked(_) => None,
+        }));
+        let mut ple = vec![0; 4096 * seats.len() * t];
+        let mut tokens = Vec::with_capacity(seats.len() * t);
+        for (seat, rows) in seats.iter().zip(ple.chunks_exact_mut(4096 * t)) {
+            let Seat::Lane(l, input) = seat else {
+                tokens.resize(tokens.len() + t, 0);
+                continue;
+            };
+            if input.len() != t
+                || l.odd != odd
+                || input.iter().any(|i| !(0..VOCAB as i32).contains(i))
                 || l.slot >= l.prev
                 || l.limit as u64 != pair.plan.max_ctx
                 || l.pos.checked_add(t).is_none_or(|end| end > l.limit)
@@ -1000,21 +1009,33 @@ impl Session<'_, '_> {
                 return Err("invalid state cursor or token".into());
             }
             table.lookup_bf16_bytes(&l.ctx, input, rows)?;
+            tokens.extend_from_slice(input);
         }
         super::super::finite(&[&ple])?;
         let span = |name: &str| pair.bindings.tensor(name, odd);
         self.buf.put(self.s, span("L1_ple_emb")?, &ple)?;
-        self.s.upload_range(self.buf.ids, 0, &token_lines(&inputs.concat()))?;
-        for (j, (l, input)) in lanes.into_iter().zip(inputs).enumerate() {
+        self.s.upload_range(self.buf.ids, 0, &token_lines(&tokens))?;
+        for (j, seat) in seats.iter_mut().enumerate() {
             let own = |name: &str| span(&format!("s{j}_{name}"));
-            self.buf.put(self.s, own("ids")?, &ids(input))?;
-            self.buf.put(self.s, own("cursor")?, &control(l.pos)?)?;
-            self.buf.put(self.s, own("a_in")?, &control(l.slot)?)?;
-            let word = replay::encode_rp_control(l.rp_first, 0, t, false)?;
-            if l.device_rp_first != Some(word) {
-                self.buf.put(self.s, own("rp_first")?, &word.to_le_bytes())?;
-                l.device_rp_first = Some(word);
+            // TODO(rusty-bends-overhaul): a parked slot's rows end inside the context, before the last
+            // 64 of which a request may go on, and it replays nothing.
+            let (pos, slot, first) = match seat {
+                Seat::Lane(l, _) => (l.pos, l.slot, l.rp_first),
+                Seat::Parked(row) => {
+                    let row = (*row).min(pair.plan.max_ctx as usize - t);
+                    (row, 0, row)
+                }
+            };
+            self.buf.put(self.s, own("ids")?, &ids(&tokens[j * t..(j + 1) * t]))?;
+            self.buf.put(self.s, own("cursor")?, &control(pos)?)?;
+            self.buf.put(self.s, own("a_in")?, &control(slot)?)?;
+            let word = replay::encode_rp_control(first, 0, t, false)?;
+            match seat {
+                Seat::Lane(l, _) if l.device_rp_first == Some(word) => continue,
+                Seat::Lane(l, _) => l.device_rp_first = Some(word),
+                Seat::Parked(_) => {}
             }
+            self.buf.put(self.s, own("rp_first")?, &word.to_le_bytes())?;
         }
         self.lease.verify()?;
         for part in &pair.programs[usize::from(odd)] {
@@ -1023,17 +1044,30 @@ impl Session<'_, '_> {
             } else {
                 rows::counters(pair.widths, part.batches, r.mme_patched.into(), r.mme_skipped.into())
             };
-            launch(self.s, self.lease, &mut self.counters, part, 2 * t, routed)?;
+            launch(self.s, self.lease, &mut self.counters, part, seats.len() * t, routed)?;
         }
-        let mut read = |j: usize| -> Result<Vec<i32>> {
+        let mut out = Vec::new();
+        for (j, seat) in seats.iter().enumerate() {
+            if matches!(seat, Seat::Parked(_)) {
+                out.push(vec![]);
+                continue;
+            }
             let tokens = words(&self.buf.read(self.s, span(&format!("s{j}_tokens"))?)?)?;
             if tokens.len() != t || tokens.iter().any(|x| !(0..VOCAB as i32).contains(x)) {
                 return Err(format!("invalid row readout {tokens:?}").into());
             }
-            Ok(tokens)
-        };
-        Ok([read(0)?, read(1)?])
+            out.push(tokens);
+        }
+        Ok(out)
     }
+}
+
+/// What a slot of a step that lanes share works on.
+enum Seat<'l> {
+    /// A lane, and the tokens it reads.
+    Lane(&'l mut Lane, &'l [i32]),
+    /// Nothing: its rows go behind this one, which a request may go on from.
+    Parked(usize),
 }
 
 /// Host plans are immutable. All widths must use the same checkpoint

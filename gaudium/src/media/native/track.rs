@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::Thread;
 use std::time::Duration;
 
+use super::vp9_header::starts_with_key;
 use super::{NativeDecoder, NativeVdec};
 use crate::media::mp4::{Mp4Error, Mp4VideoTrack};
 use crate::media::MediaCodec;
@@ -51,8 +52,28 @@ fn entry(codec: MediaCodec, mut heads: impl Iterator<Item = u8>) -> Entry {
             _ => Entry::No,
         },
         MediaCodec::Jpeg => Entry::Closed,
+        // (these have no units: `starts` asks the frame)
         MediaCodec::Vp9 => Entry::No,
     }
+}
+
+fn starts(track: &Mp4VideoTrack, i: usize, file: &[u8]) -> Result<Entry, Mp4Error> {
+    if track.codec == MediaCodec::Vp9 {
+        return Ok(if starts_with_key(track.sample(i, file)?) { Entry::Closed } else { Entry::No });
+    }
+    let heads = track.units(i, file)?.map(|u| Ok(u?.first().copied())).collect::<Result<Vec<_>, Mp4Error>>()?;
+    Ok(entry(track.codec, heads.into_iter().flatten()))
+}
+
+/// The output unit writes whole pairs of samples: takes off what a picture with an odd side gets.
+fn trimmed(p: RgbImage, width: u32, height: u32) -> RgbImage {
+    let side = |has: usize, want: u32| if want % 2 == 1 && has == want as usize + 1 { has - 1 } else { has };
+    let (w, h) = (side(p.width, width), side(p.height, height));
+    if (w, h) == (p.width, p.height) {
+        return p;
+    }
+    let data = p.data.chunks_exact(3 * p.width).take(h).flat_map(|row| &row[..3 * w]).copied().collect();
+    RgbImage { width: w, height: h, data }
 }
 
 /// Splits the samples into parts that can be decoded on their own.
@@ -123,9 +144,7 @@ pub fn decode_track<T: Clone + Send>(
     kept.iter().for_each(|&k| wanted[k] = true);
     let mut entries = Vec::with_capacity(n);
     for i in 0..n {
-        let units = track.units(i, file).map_err(|e| e.to_string())?;
-        let heads = units.map(|u| Ok(u?.first().copied())).collect::<Result<Vec<_>, Mp4Error>>().map_err(|e| e.to_string())?;
-        entries.push(entry(track.codec, heads.into_iter().flatten()));
+        entries.push(starts(track, i, file).map_err(|e| e.to_string())?);
     }
     // Each part up to the last sample with a wanted frame.
     let work: Vec<Range<usize>> = parts(&entries, &places)
@@ -147,7 +166,7 @@ pub fn decode_track<T: Clone + Send>(
             let sample = track.extract_annex_b_sample(i, file, true).map_err(|e| e.to_string())?;
             if let Some(f) = dec.picture(&sample, look).map_err(|e| format!("frame {i}: {e}"))? {
                 let (w, h) = (f.surface.width as usize, f.surface.height as usize);
-                let small = take(RgbImage::from_raw(w, h, f.into_rgb8()?)?)?;
+                let small = take(trimmed(RgbImage::from_raw(w, h, f.into_rgb8()?)?, track.width, track.height))?;
                 taken.lock().unwrap().insert(places[i], small);
             }
         }

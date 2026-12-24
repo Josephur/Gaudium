@@ -43,7 +43,7 @@ const PROFILE: WorkerProfile = WorkerProfile {
 };
 
 /// A request's method in its report, plain and drafted.
-const METHODS: [&str; 2] = ["k0", "assistant"];
+pub(super) const METHODS: [&str; 2] = ["k0", "assistant"];
 
 /// Starts a Gemma 4 Direct worker for `cfg`, on the staged NIC profile `nic` if one is given;
 /// `grant` is the routed server's card queue.
@@ -76,7 +76,13 @@ pub fn load(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>) -> Reply<Box<dyn 
 
 /// The child side of [`start_with_grant`] (`gaudium --g4-direct-worker`).
 pub fn serve_worker() -> Reply<()> {
-    direct_batch_worker::serve_worker::<Server>(PROFILE)
+    direct_batch_worker::serve_worker_in(PROFILE, |o, serve| {
+        if o.cfg.lanes > 1 {
+            direct_batch_worker::open_serve_close::<super::batch::Server>(o, serve)
+        } else {
+            direct_batch_worker::open_serve_close::<Server>(o, serve)
+        }
+    })
 }
 
 /// The session and the one request it runs. The session is declared before the owner so the
@@ -485,33 +491,40 @@ impl LaneServer for Server {
     }
 }
 
+/// Opens the load of `cfg` for a worker: what was admitted, its owner and the resident programs, whose
+/// layout is the plan's byte for byte.
+pub(super) fn open_resident(cfg: &EngineConfig, h6: &Path, parent: Option<u32>) -> Reply<(Admitted, Owner, Resident)> {
+    let profile = direct_owner::staged_profile();
+    let mut adm = admit(cfg, card_bytes(), profile.is_some())?;
+    let owner = Owner::open(&cfg.model_dir, cfg.lanes.max(1) as u32, &adm.report, parent)?;
+    let plan = adm.taps.take();
+    let tapping = profile.as_deref().map(|profile| Tapping { profile, plan });
+    let images = adm.images.as_ref().map(|(geo, z)| (geo.d, *z));
+    let draft = adm.draft.as_ref().map(|(own, sizes)| (own, sizes.clone()));
+    let beside = Beside { bytes: adm.beside_bytes(), tapping, images, tower: adm.tower.clone(), hearing: adm.hearing.clone(), draft, fp8: adm.fp8.as_ref(), suppress: adm.suppress.clone(), lanes: adm.kept.lanes.map(|l| (l.0, adm.kept.slots)) };
+    let opened = Resident::open(&adm.spec, &adm.d, &cfg.model_dir, &cfg.kernels_dir, h6, adm.ctx, beside, &owner.live, &owner.lease);
+    let resident = opened.map_err(|e| {
+        owner.live.set_phase("idle", "Gemma 4 Direct load failed");
+        format!("Gemma 4 Direct load: {e}")
+    })?;
+    // The layout the session built is the one the parent admitted, byte for byte.
+    match report(&resident.layout, &adm.kept, adm.tap_bytes, adm.encoder_bytes) {
+        Ok((r, total)) if r.matches_plan(adm.total) && total == adm.total && r.totals() == owner.ledger => {
+            r.log_plan();
+            r.publish_live(&owner.live);
+        }
+        _ => {
+            let _ = resident.close();
+            owner.live.set_phase("idle", "Gemma 4 Direct load failed");
+            return Err("Gemma 4 Direct memory plan changed during loading".into());
+        }
+    }
+    Ok((adm, owner, resident))
+}
+
 impl BatchLaneServer for Server {
     fn open_with_parent(cfg: &EngineConfig, h6: &Path, _lanes: u32, parent: Option<u32>) -> Reply<Self> {
-        let profile = direct_owner::staged_profile();
-        let mut adm = admit(cfg, card_bytes(), profile.is_some())?;
-        let owner = Owner::open(&cfg.model_dir, 1, &adm.report, parent)?;
-        let plan = adm.taps.take();
-        let tapping = profile.as_deref().map(|profile| Tapping { profile, plan });
-        let images = adm.images.as_ref().map(|(geo, z)| (geo.d, *z));
-        let draft = adm.draft.as_ref().map(|(own, sizes)| (own, sizes.clone()));
-        let beside = Beside { bytes: adm.beside_bytes(), tapping, images, tower: adm.tower.clone(), hearing: adm.hearing.clone(), draft, fp8: adm.fp8.as_ref(), suppress: adm.suppress.clone() };
-        let opened = Resident::open(&adm.spec, &adm.d, &cfg.model_dir, &cfg.kernels_dir, h6, adm.ctx, beside, &owner.live, &owner.lease);
-        let mut resident = opened.map_err(|e| {
-            owner.live.set_phase("idle", "Gemma 4 Direct load failed");
-            format!("Gemma 4 Direct load: {e}")
-        })?;
-        // The layout the session built is the one the parent admitted, byte for byte.
-        match report(&resident.layout, &adm.kept, adm.tap_bytes, adm.encoder_bytes) {
-            Ok((r, total)) if r.matches_plan(adm.total) && total == adm.total && r.totals() == owner.ledger => {
-                r.log_plan();
-                r.publish_live(&owner.live);
-            }
-            _ => {
-                let _ = resident.close();
-                owner.live.set_phase("idle", "Gemma 4 Direct load failed");
-                return Err("Gemma 4 Direct memory plan changed during loading".into());
-            }
-        }
+        let (adm, owner, mut resident) = open_resident(cfg, h6, parent)?;
         let kept = match snapshots(&mut resident, &adm.kept, &|| owner.lease.before_program()) {
             Ok(kept) => kept,
             Err(e) => {

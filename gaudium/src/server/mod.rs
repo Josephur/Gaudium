@@ -6929,7 +6929,7 @@ fn run_prompt(
         prompt,
         ids: prompt_ids,
         mut media,
-        device_media,
+        mut device_media,
         audio,
         req_max,
         mut ignored,
@@ -7474,12 +7474,29 @@ fn run_prompt(
         );
         return;
     }
+    // A loaded Direct model lends its decoder cores while it writes other replies, so the media is
+    // ready when the turn comes.
+    let peer = stream.try_clone().ok();
+    let request_cancelled = || group.cancelled() || sink.as_ref().is_some_and(SseSink::failed);
+    let nobody_waits = || request_cancelled() || peer.as_ref().is_some_and(Conn::peer_closed);
+    let mut early = Ok(());
+    if let (true, Some(sized)) = (device_media, &media) {
+        match state.decode_beside(idx, &prompt, &prompt_ids, sized, &nobody_waits) {
+            Ok(Some(pixels)) => {
+                media_host_ms += pixels.host_ms;
+                media = Some(pixels);
+                device_media = false;
+            }
+            Ok(None) => {}
+            Err(e) => early = Err(e),
+        }
+    }
     // One turn covers the model load and the generation, so no request for another model can swap the card
     // between them; a request for the model already on the card may go ahead of older ones (TurnQueue).
     // A request cancelled while it waits leaves the queue (`None`).
-    // A lane session owns the turn during inference. If decoding needs
-    // hardware, take a short turn first and return it before joining lanes.
-    let needs_turn = !lane_mode || device_media;
+    // A lane session owns the turn during inference. If the media is
+    // still to be decoded, take a short turn first and return it before joining lanes.
+    let needs_turn = early.is_ok() && (!lane_mode || device_media);
     let mut turn = needs_turn
         .then(|| {
             state.turns.acquire_unless(
@@ -7536,9 +7553,7 @@ fn run_prompt(
     // Ensure target model is loaded on Gaudi 2 before starting generation. While the server waits
     // in the card queue, a streamed reply says where it stands (an SSE comment), and a client
     // that went away stops waiting.
-    let peer = stream.try_clone().ok();
     let told = std::cell::RefCell::new((Instant::now(), None::<(Option<usize>, String)>));
-    let request_cancelled = || group.cancelled() || sink.as_ref().is_some_and(SseSink::failed);
     let gave_up = || {
         if let (Some(cq), Some(sk)) = (&state.card, &sink) {
             let mut told = told.borrow_mut();
@@ -7555,7 +7570,7 @@ fn run_prompt(
                 *told = (Instant::now(), Some(now));
             }
         }
-        request_cancelled() || peer.as_ref().is_some_and(Conn::peer_closed)
+        nobody_waits()
     };
     if let Err((status, e)) = needs_turn
         .then(|| -> Result<(), (u16, String)> {
@@ -7572,7 +7587,7 @@ fn run_prompt(
             }
             Ok(())
         })
-        .unwrap_or(Ok(()))
+        .unwrap_or(early)
     {
         // a request cancelled while the server waited for the card ends as cancelled
         if state.card.is_some() && gave_up() {

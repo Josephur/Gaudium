@@ -71,15 +71,7 @@ pub fn sniff(bytes: &[u8]) -> Result<ImageFormat, String> {
     }
     const TAKES: &str = "JPEG, PNG, GIF, WebP and BMP are decoded";
     // containers a client may send by mistake: name them, so the error says what to do
-    let video = (at(4, b"ftyp")
-        && !at(8, b"avif")
-        && !at(8, b"avis")
-        && !at(8, b"heic")
-        && !at(8, b"heix")
-        && !at(8, b"mif1"))
-        || at(0, &[0x1A, 0x45, 0xDF, 0xA3])
-        || (at(0, b"RIFF") && at(8, b"AVI "))
-        || at(0, b"OggS");
+    let video = crate::media::is_video_file(bytes) || at(0, b"RIFF") && at(8, b"AVI ") || at(0, b"OggS");
     if video {
         return Err(
             "this is a video file, which the server does not decode: send the video as its frames or as an animated GIF / WebP".into(),

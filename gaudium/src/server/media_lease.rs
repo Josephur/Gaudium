@@ -5,7 +5,24 @@ use super::{
     tokenize_prompt_with_media, AppState, ChatPrompt, DecodePass, Lifecycle, RequestMedia,
 };
 use crate::media::MediaRuntime;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::time::Duration;
+
+/// Held while a request's media is on the decoder cores, by the request that has the card's turn or
+/// by one that still waits for it. Whoever needs `card_op` too takes that first.
+static DECODING: Mutex<()> = Mutex::new(());
+
+/// The decoder for one request, or `None` when nobody waits for that request any more.
+fn decoder_turn(gone: &dyn Fn() -> bool) -> Option<MutexGuard<'static, ()>> {
+    loop {
+        match DECODING.try_lock() {
+            Ok(g) => return Some(g),
+            Err(TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+            Err(TryLockError::WouldBlock) if gone() => return None,
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+}
 
 struct Binding<'a>(&'a Mutex<MediaRuntime>);
 
@@ -74,7 +91,49 @@ impl AppState {
             }
             slot.engine.as_ref().and_then(|e| e.media_device_id())
         };
+        let _turn = decoder_turn(gone).ok_or_else(|| busy("the request was cancelled".into()))?;
         let _binding = Binding::attach(&self.media, id, self.is_direct(idx)).map_err(busy)?;
+        self.decode_bound(idx, prompt, ids, sizes, gone, "in")
+    }
+
+    /// [`Self::decode_on_resident`] for a request that does not have the card's turn yet: the
+    /// decoder cores work beside the engines that write another reply. `None` when it has to wait
+    /// for its turn: the model is not loaded, it does not lend its cores this way, or its card is
+    /// being closed.
+    // TODO(rusty-bends-overhaul): takes neither the card's turn nor `card_op`, so it never holds up
+    // a reply, and a model being closed waits for at most one picture.
+    pub(super) fn decode_beside(
+        &self,
+        idx: usize,
+        prompt: &ChatPrompt,
+        ids: &[i32],
+        sizes: &RequestMedia,
+        gone: &dyn Fn() -> bool,
+    ) -> Result<Option<RequestMedia>, (u16, String)> {
+        let here = || self.slot.lock().unwrap().resident_idx == Some(idx);
+        if !self.is_direct(idx) || !here() {
+            return Ok(None);
+        }
+        let Some(_turn) = decoder_turn(gone) else { return Ok(None) };
+        let Ok(_binding) = Binding::attach(&self.media, None, true) else { return Ok(None) };
+        match self.decode_bound(idx, prompt, ids, sizes, gone, "before") {
+            Ok(pixels) => Ok(Some(pixels)),
+            Err((400, e)) => Err((400, e)),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Decodes with the decoder that is bound to the resident model's card.
+    fn decode_bound(
+        &self,
+        idx: usize,
+        prompt: &ChatPrompt,
+        ids: &[i32],
+        sizes: &RequestMedia,
+        gone: &dyn Fn() -> bool,
+        when: &str,
+    ) -> Result<RequestMedia, (u16, String)> {
+        let busy = |e: String| (503, e);
         let (actual, pixels, _) = tokenize_prompt_with_media(
             &self.models[idx],
             prompt,
@@ -86,8 +145,9 @@ impl AppState {
         confirm((ids, sizes), (&actual, &pixels)).map_err(busy)?;
         if self.cfg.verbose {
             eprintln!(
-                "[server] media prepared on the resident model's card, {} tower inputs",
-                pixels.counts().inputs
+                "[server] media prepared on the resident model's card {when} its turn, {} tower inputs, {:.0} ms",
+                pixels.counts().inputs,
+                pixels.host_ms
             );
         }
         Ok(pixels)
@@ -97,6 +157,19 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_request_at_a_time_decodes_and_a_cancelled_one_stops_waiting() {
+        let first = decoder_turn(&|| false).unwrap();
+        assert!(decoder_turn(&|| true).is_none());
+        std::thread::scope(|s| {
+            let next = s.spawn(|| decoder_turn(&|| false).is_some());
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(!next.is_finished());
+            drop(first);
+            assert!(next.join().unwrap());
+        });
+    }
 
     #[test]
     fn device_binding_is_exclusive_and_clears_on_error() {

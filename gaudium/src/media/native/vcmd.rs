@@ -9,7 +9,7 @@ use std::sync::atomic::{fence, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::mem::{DmaBuf, Span};
+use super::mem::{DmaBuf, Memory, Span};
 use super::regs::Regs;
 use super::thunk::Thunk;
 use crate::synapse::hw_block::{map_hw_block, unmap_hw_block};
@@ -170,9 +170,10 @@ pub(super) struct Core {
 unsafe impl Send for Core {}
 
 impl Core {
-    pub fn open(thunk: &Arc<Thunk>, index: u32) -> Result<Self, String> {
+    pub fn open(memory: &Arc<Memory>, index: u32) -> Result<Self, String> {
+        let thunk = &memory.thunk;
         let addr = PAGES.get(index as usize).ok_or("no such decoder core")? + REGISTER_SPACE;
-        let mem = DmaBuf::new(thunk, STATUS + STATUS_BYTES)?;
+        let mem = DmaBuf::new(memory, STATUS + STATUS_BYTES)?;
         let (page, page_bytes) = map_hw_block(thunk.fd, addr, 4 * (CMD_ID as u64 + 1))?;
         let mut core = Self { thunk: Arc::clone(thunk), index, page, page_bytes, mem, id: 0, sent: 0, rest: None, dead: false };
         let unit = core.get(0);
@@ -222,6 +223,15 @@ impl Core {
     /// Checks the start and the hand-over from one buffer to the next.
     pub fn self_test(&mut self) -> Result<(), String> {
         (0..3).try_for_each(|_| self.ping())
+    }
+
+    /// The decoder's words 50 to 57, which say what it was built with.
+    pub fn features(&mut self) -> Result<[u32; 8], String> {
+        let mut c = Cmd { w: Vec::new() };
+        c.read(DECODER, 50, 8, self.mem.span(STATUS + DEC_STATUS, 32)?);
+        self.run(c, Duration::from_millis(500))?;
+        let b = &self.mem.bytes()[STATUS + DEC_STATUS..][..32];
+        Ok(std::array::from_fn(|i| u32::from_le_bytes(b[4 * i..][..4].try_into().unwrap())))
     }
 
     /// Decodes one picture.

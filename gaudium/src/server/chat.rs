@@ -299,7 +299,7 @@ fn video_ref(p: &JsonValue) -> Result<MediaRef, String> {
         return media_url(v)
             .map(|u| MediaRef::Animation(u.to_string()))
             .ok_or_else(|| {
-                "a video needs a list of frames, {\"frames\": [...]}, or an animation or MP4 data URL"
+                "a video needs a list of frames, {\"frames\": [...]}, or a data URL of an animation, MP4 or WebM file"
                     .to_string()
             });
     };

@@ -6,6 +6,7 @@
 //! of a card that a child process has open. Needs the card; one opener at a time.
 //! `vdec_check damage <file> <rounds>` decodes copies with random damage, and checks after each that
 //! the whole file still decodes to the same frames.
+//! `vdec_check features` prints the words that say what a core was built with.
 //! `VDEC_CORES` is the mask of cores (default 1, or all nine for `track`), `VDEC_EVERY=n` keeps one
 //! frame of n.
 
@@ -16,7 +17,7 @@ use std::time::Instant;
 
 use gaudium::media::native::{decode_track, loan, NativeDecoder, NativeVdec};
 use gaudium::media::{
-    demux_mp4_video, HvldecApi, HvldecDecoder, HvldecSessionOptions, MediaCodec, MediaDecoder, MediaFrame,
+    demux_video, HvldecApi, HvldecDecoder, HvldecSessionOptions, MediaCodec, MediaDecoder, MediaFrame,
 };
 
 fn mask(default: u32) -> u32 {
@@ -43,7 +44,7 @@ fn hold() {
 
 fn track(file: &str, out: &str) {
     let bytes = std::fs::read(file).expect("input file");
-    let track = demux_mp4_video(&bytes).expect("MP4 video track");
+    let track = demux_video(&bytes).expect("MP4 video track");
     let every = std::env::var("VDEC_EVERY").map_or(1, |v| v.parse().expect("VDEC_EVERY is a number"));
     let kept: Vec<usize> = (0..track.samples.len()).step_by(every).collect();
     let mut child = Command::new("/proc/self/exe").arg("hold").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("child");
@@ -125,7 +126,7 @@ fn packets(bytes: Vec<u8>) -> (MediaCodec, Vec<Vec<u8>>) {
     if bytes.starts_with(&[0xff, 0xd8]) {
         return (MediaCodec::Jpeg, vec![bytes]);
     }
-    let track = demux_mp4_video(&bytes).expect("MP4 video track");
+    let track = demux_video(&bytes).expect("MP4 video track");
     let p = (0..track.samples.len()).map(|i| track.extract_annex_b_sample(i, &bytes, true).unwrap()).collect();
     (track.codec, p)
 }
@@ -134,6 +135,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (backend, file, out) = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["hold"] => return hold(),
+        ["features"] => {
+            let dev = NativeVdec::open(mask(1)).expect("card");
+            return println!("{:x?}", dev.features().expect("feature words"));
+        }
         ["damage", file, rounds] => return damage(file, rounds.parse().expect("a number")),
         ["track", file, out] => return track(file, out),
         [backend, file, out] => (backend, file, out),
