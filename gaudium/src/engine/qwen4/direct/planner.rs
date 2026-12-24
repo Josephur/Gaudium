@@ -8,7 +8,7 @@ pub(super) use attention::INDEX_ROWS;
 mod rows;
 mod storage;
 pub(super) use rows::DRAINED_SECTIONS;
-pub(super) use rows::{expert_field, Commit, Placed};
+pub(super) use rows::{by_halves, copied, expert_field, Commit, Placed};
 use super::super::{graphs, is_q4_weight_or_table, ModelFamily, ModelSpec, KV_CHUNK};
 use super::resident::{GROUPS, LAYERS, WIDTH};
 use crate::engine::insight::direct::Blocks;
@@ -159,7 +159,7 @@ impl DecodePlan {
         {
             return Err("direct plan requires routed Qwen4-35B-A3B with a BF16 prediction head".into());
         }
-        let graph = graphs::build_q4_decode_step_graph_mode(spec, KV_CHUNK, 1, true, true, &[]);
+        let graph = graphs::build_q4_direct_decode_step_graph(spec, KV_CHUNK, 1);
         Ok(graph)
     }
 
@@ -443,6 +443,12 @@ fn place_tight(blocks: &mut [Block<'_>]) -> Result<u64> {
         taken.insert(taken.partition_point(|t| *t < entry), entry);
     }
     Ok(peak)
+}
+
+/// The bank of a stream weight matrix `{stream}hc_W_inj` with the 8,192 weights of each stream
+/// together, as the products of wide prompt tiles read it.
+pub(super) fn streams_first(weight: &str) -> String {
+    format!("{weight}#t")
 }
 
 // Small, repeated projections first. The graph determines sizes, including

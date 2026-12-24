@@ -10,6 +10,7 @@
 
 use super::runtime::PromptKey;
 use crate::engine::inkling2::{IkDims, IkKind, IK_MAX_STATES, PF_DUMMIES};
+use std::ops::Range;
 
 /// Where one graph tensor of a prompt tile lives.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,6 +110,24 @@ pub(super) fn victim(cached: &[PromptKey], keys: &[PromptKey], ran: usize, next:
     stale.or_else(|| keys[..ran].iter().rev().find(held)).or_else(|| later.iter().rev().find(held)).copied()
 }
 
+/// Which of the programs `held` (each with when it ran last and the command bytes it takes) to release
+/// for one free run of `need` bytes: neighbours with none of `fixed` between them, those that ran
+/// longest ago, and the fewest of them. None: no run is that long.
+// TODO(rusty-bends-overhaul): the bytes from the first program of the result to the last hold no
+// other program of held or fixed, and are at least need.
+pub(super) fn neighbours<K: Copy>(held: &[(K, u64, Range<u64>)], fixed: &[Range<u64>], need: u64) -> Option<Vec<K>> {
+    let mut at: Vec<(&Range<u64>, Option<(K, u64)>)> = held.iter().map(|(k, used, r)| (r, Some((*k, *used)))).chain(fixed.iter().map(|r| (r, None))).collect();
+    at.sort_by_key(|a| a.0.start);
+    let runs = at.split(|a| a.1.is_none()).flat_map(|run| {
+        (0..run.len()).filter_map(move |i| {
+            let j = run[i..].iter().position(|a| a.0.end - run[i].0.start >= need)?;
+            Some(&run[i..=i + j])
+        })
+    });
+    let of = |run: &[(&Range<u64>, Option<(K, u64)>)]| run.iter().filter_map(|a| a.1).collect::<Vec<_>>();
+    runs.min_by_key(|run| (of(run).iter().map(|a| a.1).max(), run.len())).map(|run| of(run).into_iter().map(|a| a.0).collect())
+}
+
 /// Stand-in rows a tile keeps (attention and message states).
 pub(crate) const DUMMIES: usize = PF_DUMMIES;
 const _: () = assert!(PF_DUMMIES >= 2 * IK_MAX_STATES as usize);
@@ -116,6 +135,22 @@ const _: () = assert!(PF_DUMMIES >= 2 * IK_MAX_STATES as usize);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_step_takes_the_place_of_the_fewest_neighbours() {
+        let key = |a| PromptKey::App(a, 256, 1);
+        let held: Vec<_> = [0..10, 10..20, 30..70, 70..80, 90..95].into_iter().enumerate().map(|(i, r)| (key(i), 0, r)).collect();
+        let of = |fixed: &[Range<u64>], need| neighbours(&held, fixed, need);
+        assert_eq!(of(&[], 40), Some(vec![key(2)]));
+        // (what no program holds between two neighbours counts too)
+        assert_eq!(of(&[], 60), Some(vec![key(1), key(2)]));
+        // a program that stays ends a run
+        assert_eq!(of(&[20..25], 60), Some(vec![key(2), key(3), key(4)]));
+        assert_eq!((of(&[20..25], 50), of(&[20..25, 80..85], 60), of(&[], 96)), (Some(vec![key(2), key(3)]), None, None));
+        // the ones that ran last stay
+        let held: Vec<_> = [(0..40, 7), (40..60, 3), (60..80, 5)].into_iter().enumerate().map(|(i, (r, used))| (key(i), used, r)).collect();
+        assert_eq!((neighbours(&held, &[], 20), neighbours(&held, &[], 40)), (Some(vec![key(1)]), Some(vec![key(1), key(2)])));
+    }
 
     #[test]
     fn eviction_never_takes_a_program_that_still_has_to_run() {

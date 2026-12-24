@@ -1,7 +1,7 @@
 //! One committed stream. Proposal rows may run ahead of the cursor, but
 //! only the exact accepted prefix can reach the callback or the PLE history.
 use super::super::super::{
-    decode::PickRejected,
+    decode::{NotFinite, PickRejected},
     shortlist::{ShortlistRow, SHORTLIST_WIDTHS},
     wide_prompt,
     worker::{PickReply, Remote},
@@ -102,14 +102,14 @@ fn eos(p: &GenParams, spec: &ModelSpec, id: i32) -> bool {
 /// the widest loaded prompt width (`wide`) below it, or 8 rows.
 ///
 /// `keep` is the next position whose state is to be kept. A tile before it is full, ends there
-/// at the latest and starts on a multiple of its own rows (64 for the wider ones). Behind an
+/// at the latest and starts on a multiple of its own rows (128 for the wider ones: they begin with an
+/// even chunk of the recurrence, [`replay::chunk_step`]). Behind an
 /// image, where the cursor is only 8-aligned, the next multiple of 64 counts as such a position
-/// too: narrow tiles lead back to it, whatever is kept. The block recurrence
-/// (`wide_prompt::block_gdn`) rounds differently from the row form of the 8-row tiles, so which
-/// rows an 8-row tile reads must follow from the prompt alone.
+/// too: narrow tiles lead back to it, whatever is kept.
 ///
-/// `edge` is the position up to which tiles read the cache in place (0: none do, [`edge`]). It is a
-/// stop like `keep`: a tile lies on one side of it, so a row is read the same way in any pass.
+/// `edge` is the position up to which the tiles above 8 rows read the cache in place (0: none do). It
+/// is a stop like `keep`: such a tile lies on one side of it. The steps of up to 8 rows take each row
+/// for itself (`multi::groups`), so an image may cross it.
 // TODO(rusty-bends-overhaul): the tile width is 1, 2, 4, 8 or a member of `wide`, and never
 // runs past `limit`. No tile of prompt rows crosses `edge`. A tile above 64 rows holds prompt rows only and never the prompt's last.
 // No tile ends past `keep`, and a tile before `keep` holds prompt rows only. Whatever `keep` is
@@ -124,18 +124,22 @@ pub(super) fn prompt_block(prompt: &[i32], pos: usize, limit: usize, wide: &[usi
     }
     let stops = [pos.next_multiple_of(64), edge].into_iter().filter(|&at| at > pos && at < prompt.len());
     if let Some(at) = keep.into_iter().chain(stops).min() {
-        let starts = |t: usize| pos.is_multiple_of(t.min(64)) && (t <= 64 || settled);
+        let starts = |t: usize| pos.is_multiple_of(t.min(128)) && (t <= 64 || settled);
         let t = wide.iter().copied().filter(|&t| pos + t <= at && starts(t)).max().unwrap_or(8);
         return Ok((prompt[pos..pos + t].to_vec(), t));
     }
-    if let Some(&t) = wide.iter().filter(|&&t| t > 64 && t < left && settled).max() {
+    if let Some(&t) = wide.iter().filter(|&&t| t > 64 && t < left && settled && pos.is_multiple_of(128)).max() {
         return Ok((prompt[pos..pos + t].to_vec(), t));
     }
     let want = replay::prompt_width(left);
+    // (four steps of 8 rows take longer than one of 64: a load without the 32-row width pads that one)
+    let want = if want == 32 && left > 24 && !wide.contains(&32) { 64 } else { want };
     let rows = if want <= 8 { want } else { wide.iter().copied().filter(|&w| w <= want).max().unwrap_or(8) };
     // After an image tile the cursor can be only 8-aligned, even on
     // engines supporting 64-row prefill. Never pad past the last chunk.
     let rows = if rows > limit - pos && rows > 8 { 8 } else { rows };
+    // (nor over the edge: a padded tile across it would read its rows as those behind it)
+    let rows = if pos < edge && pos + rows > edge { 8 } else { rows };
     if pos.checked_add(rows).is_none_or(|end| end > limit) {
         return Err("Direct prompt tile exceeds context".into());
     }
@@ -169,24 +173,10 @@ fn next_block(
     Ok((input, n))
 }
 
-/// The position up to which the prompt tiles of a request read the cache in place, for a load that
-/// does so up to `positions`. The tiles of an image start where the image does, not on the grid, and
-/// a pass that goes on inside it starts them elsewhere. So an image that comes near the position
-/// moves it to the grid row at or before its first row, and no image tile crosses it in any pass.
-// TODO(rusty-bends-overhaul): a multiple of 64 at most `positions`, and no image (`first row, rows`)
-// has a row in the last `image::ROWS` rows before it.
-fn edge(positions: usize, images: impl Iterator<Item = (usize, usize)> + Clone) -> usize {
-    let mut edge = positions;
-    while let Some((start, _)) = images.clone().find(|&(start, rows)| start < edge && start + rows + image::ROWS > edge) {
-        edge = start / 64 * 64;
-    }
-    edge
-}
-
 /// Whether the state behind a prompt block that ends at row `end` may be kept: a block that ends
 /// on the load's grid of `tile` rows, not the prompt's `last` (that one may be padded), that a
 /// loaded drafter reads as context (`drafted`; a request at K=0 leaves the drafter's state
-/// behind). A block that did not commit its state is kept with the rows it has to replay.
+/// behind).
 fn keeps_position(end: usize, tile: usize, last: bool, drafted: bool) -> bool {
     end.is_multiple_of(tile) && !last && drafted
 }
@@ -209,6 +199,13 @@ pub(super) fn logits_row(logits: Span, t: usize, row: usize) -> Result<Span> {
         return Err("invalid Direct logits plane".into());
     }
     Ok(logits.subspan(row as u64 * bytes, bytes)?)
+}
+
+/// The scores of a finished row are not finite: its request ends alone, and its rows are cleared before
+/// the next prompt ([`super::old_rows`]).
+fn not_finite(rows: &mut old_rows::OldRows) -> Box<dyn std::error::Error> {
+    rows.failed();
+    NotFinite.into()
 }
 
 impl Reply {
@@ -343,6 +340,10 @@ impl Session<'_, '_> {
         row: usize,
         shortlist: Option<&ShortlistRow>,
     ) -> Result<i32> {
+        // TODO(rusty-bends-overhaul): no token is picked from scores that are not finite.
+        if self.not_finite.contains(&row) {
+            return Err(not_finite(&mut self.old_rows));
+        }
         if !reader.needs_row() {
             return Ok(predicted);
         }
@@ -350,7 +351,7 @@ impl Session<'_, '_> {
         // otherwise the host asks for the full row below (`NeedRow`).
         if let (Some(host), Some(sl)) = (reader.remote.filter(|h| h.wants_shortlist()), shortlist) {
             if sl.nonfinite {
-                return Err("nonfinite BF16 data in Direct-SCAL Qwen4".into());
+                return Err(not_finite(&mut self.old_rows));
             }
             match host.pick_shortlist(predicted, sl)? {
                 PickReply::Token(token) => {
@@ -373,7 +374,7 @@ impl Session<'_, '_> {
             .ok_or("missing readout width")?;
         let logits = logits_row(p.bindings.tensor("logits", odd)?, t, row)?;
         let bytes = self.buf.read(self.s, logits)?;
-        super::super::super::finite(&[&bytes])?;
+        super::super::super::finite(&[&bytes]).map_err(|_| not_finite(&mut self.old_rows))?;
         let mut scores: Vec<_> = bytes
             .as_chunks::<2>()
             .0
@@ -403,7 +404,7 @@ impl Resident<'_, '_> {
         token: impl FnMut(i32) -> std::result::Result<(), String>,
     ) -> Result<GenReport> {
         let done = self.run(prompt, images, params, k, adaptive, budget, remote, taps, cancelled, token);
-        // (a pick the host rejected is no fault of the card)
+        // (a pick the host rejected is no fault of the card; behind scores that are not finite the rows are)
         if done.as_ref().is_err_and(|e| !e.is::<PickRejected>()) {
             self.session.old_rows.failed();
         }
@@ -434,7 +435,7 @@ impl Resident<'_, '_> {
         let host = reader.needs_row();
         let flash = match &self.draft {
             Proposer::Flash(device) => Some(device.as_ref()),
-            Proposer::Seed(_) | Proposer::Lanes => None,
+            Proposer::Seed(_) | Proposer::Lanes(_) => None,
         };
         let fusion = params.dfusion.as_ref();
         let k = if flash.is_none() && !fusion.is_some_and(|tap| tap.active) { 0 } else { k };
@@ -482,6 +483,7 @@ impl Resident<'_, '_> {
         // (every launch waits for the card, and a readout beside one reads rows of its own, so nothing
         // of an earlier request works in the workspace of the steps or is still to be read there)
         s.room.request()?;
+        s.soil();
         // a loaded drafter reads the prompt too, so a later request can take the state behind it
         let primed = flash.is_none() || k > 0;
         // TODO(rusty-bends-overhaul): no prompt starts from its first row while the rows are `unsure`, and
@@ -501,7 +503,7 @@ impl Resident<'_, '_> {
                 self.draft.fresh(s)?
             }
         };
-        let edge = edge(s.in_place, ids.iter().map(|image| (image.start as usize, image.len as usize)));
+        let edge = s.in_place;
         lane.edge = edge;
         let resume = lane.pos;
         if plan.resume != resume as u64 {
@@ -581,6 +583,7 @@ impl Resident<'_, '_> {
                 draft.propose(s, lane, r, n, prime, false)?,
             ))
         };
+        let near = s.near;
         while lane.pos < prompt.len() {
             if cancelled() {
                 kept.stopped(s, prompt, &ids, &lane, consistent)?;
@@ -591,7 +594,10 @@ impl Resident<'_, '_> {
             let on_image = |pos: usize, n: usize| self.vision.as_ref().is_some_and(|v| v.overlaps(pos, n));
             let block = |from: usize, settled: bool| {
                 let keep = if primed { kept.next(&plan, from) } else { None };
-                next_block(prompt, from, lane.limit, &wide, settled, keep, edge, on_image)
+                // (a load without the programs that read in place gives those rows to the narrow steps,
+                // which add the same numbers in the same order)
+                let wide = if from < edge && !near { &[][..] } else { &wide };
+                next_block(prompt, from, lane.limit, wide, settled, keep, edge, on_image)
             };
             let (input, n) = block(from, lane.settled())?;
             let residual = match self.vision.as_ref().filter(|v| v.overlaps(from, n)) {
@@ -601,9 +607,9 @@ impl Resident<'_, '_> {
             let last = lane.pos + n == prompt.len();
             // The tile this one leads to when it settles the lane. Another one reads its own rows.
             let next = if last { None } else { block(from + n, true).ok().map(|(tile, _)| tile) };
-            let (mut r, committed_gdn) = if s.block.as_ref().is_some_and(|b| b.rows == input.len()) {
+            let mut r = if s.block.as_ref().is_some_and(|b| b.rows == input.len()) {
                 match s.read_block(&lane, &input, next, &cancelled)? {
-                    Some(r) => (r, true),
+                    Some(r) => r,
                     None => {
                         kept.stopped(s, prompt, &ids, &lane, consistent)?;
                         report.stopped_by_cancel = true;
@@ -627,8 +633,8 @@ impl Resident<'_, '_> {
                     if let Some(draft) = flash {
                         draft.propose(s, &lane, &r, n, true, true)?;
                     }
-                    lane.advance(&input, n, committed_gdn)?;
-                    s.settle(&mut lane, input.len(), committed_gdn)?;
+                    lane.advance(&input, n)?;
+                    s.settle(&mut lane, input.len())?;
                     kept.drained(s, &plan, from, &lane, true)?;
                 }
                 kept.stopped(s, prompt, &ids, &lane, whole)?;
@@ -659,9 +665,9 @@ impl Resident<'_, '_> {
                     pending_proposal = propose_next(s, &lane, &r, n, true, anchor, committed, budget.remaining() - 1, &mut lookup)?;
                 }
             }
-            lane.advance(&input, n, committed_gdn)?;
+            lane.advance(&input, n)?;
             if !last {
-                s.settle(&mut lane, input.len(), committed_gdn)?;
+                s.settle(&mut lane, input.len())?;
             }
             kept.drained(s, &plan, from, &lane, eligible)?;
             consistent = eligible;
@@ -866,7 +872,7 @@ impl Resident<'_, '_> {
                 } else {
                     Proposal::Empty
                 };
-                lane.advance(block, n, false)?;
+                lane.advance(block, n)?;
                 Ok(proposed)
             };
             if let Some(pending) = work {
@@ -1155,8 +1161,7 @@ mod tests {
                 let on_image = |pos: usize, n: usize| pos < image.end && image.start < pos + n;
                 // (from the start of a chunk to one that the image crosses)
                 let positions = [0, 512, 1_024, 4_096][len % 4];
-                let edge = edge(positions, [(image.start, image.len())].into_iter().filter(|i| i.1 > 0));
-                assert!(edge <= positions && edge.is_multiple_of(64) && (edge == positions || on_image(edge, positions + 32 - edge)));
+                let edge = positions;
                 // `(block form, group of four, read in place)` of every row from `resume`, a tile ending on every
                 // `every`-th position of the grid (0: on none)
                 let pass = |resume: usize, every: usize| {
@@ -1169,7 +1174,7 @@ mod tests {
                         assert!(!block || pos.is_multiple_of(4));
                         // a tile reads the cache in place when it ends before the edge
                         let in_place = block && serves(edge as u64, pos, input.len());
-                        assert!(!block || in_place || pos >= edge || pos + n == len, "{len} rows, image {image:?}: a tile from {pos} over {edge}");
+                        assert!(!block || in_place || pos >= edge, "{len} rows, image {image:?}: a tile from {pos} over {edge}");
                         rows.extend((pos..pos + n).map(|row| Some((block, if block { row / 4 } else { 0 }, in_place))));
                         (pos, settled) = (pos + n, block);
                     }
@@ -1362,6 +1367,11 @@ mod tests {
             }
         }
         assert!(prompt_block(&[0; 8], 0, 4096, &[16], true, None, 0).is_err());
+        // (without the 32-row width, more than three steps of 8 rows go into one padded tile)
+        for left in 1..=64 {
+            let (b, n) = prompt_block(&vec![1; left], 0, 4096, &[64], true, None, 0).unwrap();
+            assert_eq!((b.len() == 64, n), if left > 24 { (true, left) } else { (false, left.min(8)) }, "{left}");
+        }
     }
 
     /// A committed wide tile runs only from a settled lane and only while more than its rows
@@ -1381,7 +1391,7 @@ mod tests {
                         widths.push(b.len());
                         cursor += n;
                     }
-                    assert_eq!(widths.contains(&top), len > if settled { top } else { top + 64 }, "len={len}");
+                    assert_eq!(widths.contains(&top), len > if settled { top } else { top + 128 }, "len={len}");
                     assert!(*widths.last().unwrap() <= 64);
                 }
             }

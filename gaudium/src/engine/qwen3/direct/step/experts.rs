@@ -134,10 +134,18 @@ pub(super) fn place(waiting: Vec<Waiting>, parts: &mut [Section], lib: &mut Libr
             }
             part.calls[i] = call;
         }
-        // The calls of a pass run in their order, after what is issued before the pass and before
+        // The calls of a pass run in their order or as [`direct_experts::waits`] says, after what is issued before the pass and before
         // what follows it. The SDK infers every other dependency from the tensors.
+        // (of a pass of more than eight rows the lists overlap)
         let last = end.min(part.calls.len() - 1);
-        part.edges.extend((start.max(1)..=last).map(|i| (i - 1, i)));
+        let labels = pass.labels(layer.scales.is_some());
+        match direct_experts::waits(&labels.iter().map(String::as_str).collect::<Vec<_>>()) {
+            Some(after) => {
+                part.edges.extend([start, last].into_iter().filter(|&i| i > 0 && (i == start || i == end)).map(|i| (i - 1, i)));
+                part.edges.extend(after.iter().enumerate().flat_map(|(i, a)| a.iter().map(move |j| (start + j, start + i))));
+            }
+            None => part.edges.extend((start.max(1)..=last).map(|i| (i - 1, i))),
+        }
     }
     if parts.iter().flat_map(|p| &p.calls).any(|c| matches!(c, Call::Waiting(_))) {
         return Err("an expert pass without its calls".into());

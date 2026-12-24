@@ -9,8 +9,8 @@
 // out0 out fp8 {4096, T}. Two heads (256 channels, one FP8 vector) per point: index space {16, T}.
 // scalars: T, gidx, cidx.
 // The gate factor is applied in BF16: a power of two there is the same exact product as in F32.
-// Points are taken two at a time, four heads whose sigmoid chains overlap (see mg_sigmoid.h).
-#include "mg_sigmoid.h"
+// Points are taken two at a time, four heads whose sigmoid chains overlap (see sigmoid_lut.h).
+#include "sigmoid_lut.h"
 // Batched requests have independent KV rows. The batch axis follows the two
 // KV heads, whereas a prefill tile interleaves time with the query groups.
 #ifdef AO_BATCH

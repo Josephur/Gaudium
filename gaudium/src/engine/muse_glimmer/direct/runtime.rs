@@ -2,22 +2,23 @@
 //! for Muse Glimmer 1.5 30B (up to 1,048,576 context via 16,384-key online-softmax chunks).
 use super::{
     abi::{Bound, Slot, Texts},
-    catalog::{Fp8Slots, Slots},
+    catalog::{Ends, Fp8Slots, Rows, Slots},
     layout::{
         Drafter,
-        Fp8Acts, Fp8Layout, Kept, ModelLayout, PagesScratch, PrefillScratch, BLOCK_Q_ROWS,
-        PF_PAGE, PF_PAGES, PF_SLOTS, PF_SWA_FUSED, PF_UNITS, T1_Q_ROWS,
+        Fp8Acts, Fp8Layout, Kept, ModelLayout, PagesScratch, PfSlots, PrefillScratch, BLOCK_Q_ROWS,
+        PF_PAGE, PF_PAGES, PF_SLOTS, PF_SLOTS8, PF_SWA_FUSED, PF_UNITS, T1_Q_ROWS,
     },
     product::Dense,
-    is_full_layer, Result, HEAD_DIM, HIDDEN, INTER, KV_CHUNK, KV_DIM, MAX_CTX,
-    N_KV_HEADS, N_LAYERS, PF_M_ATTN, PF_SUB, PF_SUBS, PREFILL_ROWS, Q_DIM,
-    ROPE_THETA, ROWS, SLIDING_WINDOW, SWA_RING,
+    head_columns, is_full_layer, Result, HEAD_BLOCK, HEAD_BLOCKS, HEAD_DIM, HIDDEN, INTER, KV_CHUNK, KV_DIM, MAX_CTX,
+    N_KV_HEADS, N_LAYERS, OUT_MULT, PF_MLP_BLOCK, PF_MLP_BLOCKS, PF_M_ATTN, PF_SUB, PF_SUBS, PREFILL_ROWS, Q_DIM,
+    ROPE_THETA, ROWS, SLIDING_WINDOW, SOFTCAP, SWA_RING,
     TAP_LAYERS, VOCAB, VOCAB_PAD,
 };
 use crate::engine::direct_pages::{
     grid::PageGrid,
     row_pipe::{self, RowMask, RowPageKernels, RowPageTexts, RowPipeline, RowUnit},
 };
+use crate::engine::direct_row_list;
 use crate::engine::direct_select::SelectTexts;
 use crate::engine::direct_steer::{self, SteerKernel, SteerPlan, SteerRuntime, SteerSpans, SteerText};
 use crate::engine::insight::direct::{stock, DirectPlan, Step, Taps, VerifiedArcs};
@@ -26,13 +27,14 @@ use crate::model_spec::ModelSpec;
 use crate::nic::insight::InsightTap;
 use crate::safetensors::{advise_dontneed, advise_sequential, SafetensorsStore};
 use crate::engine::{
+    draft_rows::Rows as BlockRows,
     direct_trace,
     direct_calibrate::{Calibration, Site},
     fp8_graph::site_widths,
     fp8_onescale::{self, Fp8Files}, fp8_pack,
 };
 use g2cf_exec::{
-    arena::Span,
+    arena::{Span, CACHE_LINE},
     packets::dag::{Node, Operation},
     runtime::dag::{DagBinder, DagSession, PreparedDag, ResidentBuffer},
     tpc::{Coefficients, H6_VERSION},
@@ -64,36 +66,6 @@ pub(super) fn f32_to_bf16_bits(v: f32) -> u16 {
 
 pub(super) fn bf16_bits_to_f32(b: u16) -> f32 {
     f32::from_bits(u32::from(b) << 16)
-}
-
-#[inline]
-pub(super) fn bf16_order_key(bits: u16) -> i16 {
-    if (bits & 0x7fff) > 0x7f80 {
-        return i16::MIN;
-    }
-    let s = bits as i16;
-    if s < 0 {
-        ((!bits) & 0x7fff) as i16 ^ i16::MIN
-    } else {
-        s
-    }
-}
-
-pub(super) fn argmax_bf16_row(bytes: &[u8]) -> u32 {
-    argmax_bf16(bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)))
-}
-
-pub(super) fn argmax_bf16(row: impl Iterator<Item = u16>) -> u32 {
-    let mut best_id = 0u32;
-    let mut best_key = i16::MIN;
-    for (i, bits) in row.enumerate() {
-        let key = bf16_order_key(bits);
-        if key > best_key {
-            best_key = key;
-            best_id = i as u32;
-        }
-    }
-    best_id
 }
 
 /// Bytes of one position's row of a RoPE table.
@@ -178,7 +150,7 @@ pub(super) fn load_fp8_files(
 
 /// The `v_proj` row that row `r` of its lane-ordered copy holds: each KV head's 128 output rows
 /// (`[N_KV_HEADS * 128, K]`) go into `[even 0..63, odd 64..127]` lane order, so
-/// `PV256 -> combine_vp* -> mg_attn_gate_f32*` feeds `v_convert_f32_to_bf16_all_b` directly with
+/// the sums of `PV256` feed `v_convert_f32_to_bf16_all_b` of the kernels that gate them directly, with
 /// zero extra deinterleave kernel.
 // TODO(rusty-bends-overhaul): prove v_lane_row is a bijection on rows within each
 // 128-row KV head that maps row i -> 2*i and row 64+i -> 2*i+1 for i in 0..64.
@@ -347,10 +319,10 @@ const DECODE_QUAD_CHUNKS: usize = 4;
 /// zero dead query padding, zero K/V re-staging up to `INPLACE_CHUNKS` = 327K tokens).
 pub(super) struct DecodePlan {
     pub(super) embed: PreparedDag,
-    /// 13 fused groups (group 0 starts at L0; groups 1..13 start with `combine_finish` +
+    /// 13 fused groups (group 0 starts at L0; groups 1..13 start with
     /// `full_post(4g - 1)`), followed by 3 SWA layers (`4g..4g+3`) and `full_pre(4g + 3)`.
     pub(super) groups: Vec<PreparedDag>,
-    /// Final full layer `combine_finish` + post (`L51_post`), without or with final readout.
+    /// The final full layer's post (`L51_post`), without or with final readout.
     pub(super) tail_no_readout: PreparedDag,
     pub(super) tail_readout: PreparedDag,
     /// Direct in-place chunk-0 page DAGs per full layer (`chunk0[g][pages - 1]`, `first = true`).
@@ -488,12 +460,77 @@ impl CalibDags {
     }
 }
 
+/// Prints what `programs`, which run one after the other, take on the device's clock and on the host, by kind, and the
+/// dispatches of the first program of each kind.
+fn profile_programs(session: &mut DagSession, at: &str, programs: &[(&str, &PreparedDag)]) {
+    use direct_trace::{capture, Split};
+    use std::collections::BTreeMap;
+    // Device start and end of every program and the gaps between them (50 MHz ticks), with the host's own time around each:
+    // [count, span, gap to the one before, host].
+    let mut host: BTreeMap<&str, (u32, f64, f64, f64)> = BTreeMap::new();
+    let dags: Vec<&PreparedDag> = programs.iter().map(|p| p.1).collect();
+    match session.run_sequence_traced(&dags) {
+        Ok(seq) => {
+            for (&(kind, _), run) in programs.iter().zip(&seq.runs) {
+                let e = host.entry(kind).or_default();
+                let h = &run.host;
+                let spent = h.validation + h.mme_setup + h.mme_apply + h.mme_reset + h.encoding + h.submission
+                    + h.counters + h.clear_readback + h.mme_check + h.mme_readback;
+                e.0 += 1;
+                if let Some(m) = run.device {
+                    e.1 += m.span_ticks as f64 / 50.0;
+                    e.2 += m.gap_ticks.unwrap_or(0) as f64 / 50.0;
+                }
+                e.3 += spent.as_secs_f64() * 1e6;
+            }
+            eprintln!("[mg-pf-prof] {at} marked sequence wall_ms={:.2}", seq.wall.as_secs_f64() * 1e3);
+        }
+        Err(e) => eprintln!("[mg-pf-prof] {at} no program markers: {e}"),
+    }
+    // Each distinct program is captured once; repeats are scaled by their count.
+    let mut unique: Vec<(&str, &PreparedDag, u64)> = Vec::new();
+    for &(kind, dag) in programs {
+        match unique.iter_mut().find(|u| std::ptr::eq(u.1, dag)) {
+            Some(u) => u.2 += 1,
+            None => unique.push((kind, dag, 1)),
+        }
+    }
+    let mut dev: BTreeMap<&str, Split> = BTreeMap::new();
+    let mut shown = std::collections::BTreeSet::new();
+    for (kind, dag, times) in unique {
+        // Not every program can be traced; the host times above still stand.
+        let (split, steps) = match capture(session, dag) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("[mg-pf-prof] {at} {kind}: no device trace: {e}");
+                continue;
+            }
+        };
+        dev.entry(kind).or_default().add(&split, times);
+        if shown.insert(kind) {
+            for s in steps {
+                let (start, end) = (s.start as f64 / 50.0, s.end as f64 / 50.0);
+                eprintln!("[mg-pf-step] {at} {kind} {} {:?} {start:.2} {end:.2}", s.engine, s.nodes);
+            }
+        }
+    }
+    for (kind, (n, span, gap, us)) in &host {
+        let line = format!("[mg-pf-prof] {at} {kind}: programs={n} device_ms={:.2} gap_ms={:.2} host_ms={:.2}", span / 1e3, gap / 1e3, us / 1e3);
+        match dev.get(kind) {
+            Some(split) => eprintln!("{line} {split}"),
+            None => eprintln!("{line}"),
+        }
+    }
+}
+
 /// Common view of T=1 or T=16 scratch and kernel slots for shared decode DAG builders.
 struct DecodeView {
     block: bool,
     t: u32,
     q_rows: u32,
     cursor: Span,
+    /// Where the rows of a block stand and what they see. None: a single row.
+    table: Option<Span>,
     res: [Span; 3],
     kept: Option<Kept>,
     nrm_a: Span,
@@ -514,13 +551,12 @@ struct DecodeView {
     s_post_norm_add: Slot,
     s_attn_prep_rope: Slot,
     s_attn_prep_nope: Slot,
-    s_attn_gate_f32: Slot,
+    rows: Rows,
+    ends: Ends,
     s_swiglu: Slot,
     s_copy: Option<Slot>,
     s_copy_q: Slot,
     f8_norm_in: Option<Slot>,
-    f8_norm_mlp: Option<Slot>,
-    f8_attn_gate_f32: Option<Slot>,
     f8_swiglu: Option<Slot>,
 }
 
@@ -534,6 +570,7 @@ impl DecodeView {
                 t: ROWS,
                 q_rows: BLOCK_Q_ROWS,
                 cursor: sc.cursor,
+                table: Some(sc.rows),
                 res: [sc.res_a, sc.res_b, sc.res_c],
                 kept: sc.kept,
                 nrm_a: sc.nrm_a,
@@ -554,13 +591,12 @@ impl DecodeView {
                 s_post_norm_add: slots.post_norm_add_rows,
                 s_attn_prep_rope: slots.attn_prep_vp_rope_rows,
                 s_attn_prep_nope: slots.attn_prep_vp_nope_rows,
-                s_attn_gate_f32: slots.attn_gate_f32_rows,
+                rows: Rows::Block,
+                ends: slots.ends,
                 s_swiglu: slots.swiglu_rows,
                 s_copy: Some(slots.copy_rows),
                 s_copy_q: slots.copy_q_rows,
                 f8_norm_in: f8.map(|f| f.0.norm_in_rows),
-                f8_norm_mlp: f8.map(|f| f.0.norm_mlp_rows),
-                f8_attn_gate_f32: f8.map(|f| f.0.attn_gate_f32_rows),
                 f8_swiglu: f8.map(|f| f.0.swiglu_rows),
             }
         } else {
@@ -571,6 +607,7 @@ impl DecodeView {
                 t: 1,
                 q_rows: T1_Q_ROWS,
                 cursor: sc.cursor,
+                table: None,
                 res: [sc.res_a, sc.res_b, sc.res_c],
                 kept: sc.kept,
                 nrm_a: sc.nrm_a,
@@ -591,13 +628,12 @@ impl DecodeView {
                 s_post_norm_add: slots.post_norm_add,
                 s_attn_prep_rope: slots.attn_prep_vp_rope_t1,
                 s_attn_prep_nope: slots.attn_prep_vp_nope_t1,
-                s_attn_gate_f32: slots.attn_gate_f32,
+                rows: Rows::One,
+                ends: slots.ends,
                 s_swiglu: slots.swiglu,
                 s_copy: None,
                 s_copy_q: slots.copy_q_t1,
                 f8_norm_in: f8.map(|f| f.0.norm_in),
-                f8_norm_mlp: f8.map(|f| f.0.norm_mlp),
-                f8_attn_gate_f32: f8.map(|f| f.0.attn_gate_f32_pages),
                 f8_swiglu: f8.map(|f| f.0.swiglu),
             }
         }
@@ -614,6 +650,7 @@ impl DecodeView {
     fn reuse(&self, layout: &ModelLayout) -> Vec<Span> {
         let pg = &layout.pages;
         let mut r = vec![
+            if self.block { layout.block.logits_out } else { layout.scratch.logits_out },
             self.res[0], self.res[1], self.res[2],
             self.nrm_a, self.nrm_b,
             self.q_buf, self.kv_buf, self.gate_buf, self.q_grouped,
@@ -675,24 +712,58 @@ pub(super) fn build_readout_nodes(
         )?),
         after: vec![],
     };
-    let lm_op = Dense::bf16_nk(1, HIDDEN, VOCAB_PAD)
-        .products([sc.nrm_a, layout.lm_head, sc.logits_raw])?
-        .into_iter()
-        .next()
-        .unwrap();
-    let n_lm = Node {
-        op: lm_op,
-        after: vec![0],
+    let mut nodes = vec![n_fn];
+    let spans = [sc.nrm_a, layout.lm_head, sc.logits_raw, sc.logits_out];
+    append_head_nodes(&mut nodes, bound.binder(b), &slots.head_cap[0], |n| Dense::bf16_nk(1, HIDDEN, n), spans, [OUT_MULT, SOFTCAP])?;
+    let list = texts.programs[slots.row_list[0]].args(&[sc.logits_out, sc.list])?;
+    nodes.push(Node { op: Operation::Tpc(bound.launch(b, slots.row_list[0], &list)?), after: vec![] });
+    Ok(nodes)
+}
+
+/// Appends the readout of the vocabulary by blocks of its columns: the products `dense` over the rows `input` and the blocks of
+/// `weights`, and the factor and cap `scale` of each block's logits into the whole rows `out`. A block's cap stands behind the
+/// product of the next block, which it runs beside; `raw` holds the products one behind the other.
+///
+/// The rows of two blocks lie between each other, and the SDK takes a launch for the writer of all bytes from its first to its last
+/// one. So every cap declares the whole of `out` and waits for the cap before it, `out` belongs to the spans that the program
+/// writes more than once, and a reader waits for the last cap alone. `launch` binds a kernel to its views.
+pub(super) fn append_head_nodes(
+    nodes: &mut Vec<Node>,
+    launch: impl Fn(Slot, &[Span], &[u32]) -> Result<Operation>,
+    caps: &[Slot; HEAD_BLOCKS],
+    dense: impl Fn(u32) -> Dense,
+    [input, weights, raw, out]: [Span; 4],
+    scale: [f32; 2],
+) -> Result<()> {
+    let column = |s: Span| s.bytes() / u64::from(VOCAB_PAD);
+    let mut before = None;
+    let mut settle = |nodes: &mut Vec<Node>, cap: Option<Operation>| {
+        if let Some(op) = cap {
+            nodes.push(Node { op, after: before.replace(nodes.len()).into_iter().collect() });
+        }
     };
-    let n_cap = Node {
-        op: Operation::Tpc(bound.launch(
-            b,
-            slots.logit_softcap,
-            &texts.programs[slots.logit_softcap].args(&[sc.logits_raw, sc.logits_out])?,
-        )?),
-        after: vec![1],
-    };
-    Ok(vec![n_fn, n_lm, n_cap])
+    let mut held = None;
+    for (j, &slot) in caps.iter().enumerate() {
+        let (first, columns) = (HEAD_BLOCK * j as u32, head_columns(j));
+        let block = |s: Span| s.subspan(u64::from(first) * column(s), u64::from(columns) * column(s));
+        let one = block(raw)?;
+        for op in dense(columns).products([input, block(weights)?, one])? {
+            nodes.push(Node { op, after: vec![] });
+        }
+        settle(nodes, held.take());
+        held = Some(launch(slot, &[one, out], &[scale[0].to_bits(), scale[1].to_bits(), VOCAB as u32, first])?);
+    }
+    settle(nodes, held);
+    Ok(())
+}
+
+/// Puts the operations of `part`, whose edges count from its own first one, behind `nodes`.
+pub(super) fn append_part(nodes: &mut Vec<Node>, part: Vec<Node>) {
+    let first = nodes.len();
+    nodes.extend(part.into_iter().map(|mut n| {
+        n.after.iter_mut().for_each(|a| *a += first);
+        n
+    }));
 }
 
 pub(super) fn build_block_embed_nodes(
@@ -734,32 +805,12 @@ pub(super) fn build_block_readout_nodes(
         )?),
         after: vec![],
     };
-    let lm_op = Dense::bf16_nk(ROWS, HIDDEN, VOCAB_PAD)
-        .products([sc.nrm_a, layout.lm_head, sc.logits_raw])?
-        .into_iter()
-        .next()
-        .unwrap();
-    let n_lm = Node {
-        op: lm_op,
-        after: vec![0],
-    };
-    let n_cap = Node {
-        op: Operation::Tpc(bound.launch(
-            b,
-            slots.logit_softcap_rows,
-            &texts.programs[slots.logit_softcap_rows].args(&[sc.logits_raw, sc.logits_out])?,
-        )?),
-        after: vec![1],
-    };
-    let n_arg = Node {
-        op: Operation::Tpc(bound.launch(
-            b,
-            slots.argmax_rows,
-            &texts.programs[slots.argmax_rows].args(&[sc.logits_out, sc.argmax_out])?,
-        )?),
-        after: vec![2],
-    };
-    Ok(vec![n_fn, n_lm, n_cap, n_arg])
+    let mut nodes = vec![n_fn];
+    let spans = [sc.nrm_a, layout.lm_head, sc.logits_raw, sc.logits_out];
+    append_head_nodes(&mut nodes, bound.binder(b), &slots.head_cap[1], |n| Dense::bf16_nk(ROWS, HIDDEN, n), spans, [OUT_MULT, SOFTCAP])?;
+    let lists = texts.programs[slots.row_list[1]].args(&[sc.logits_out, sc.lists])?;
+    nodes.push(Node { op: Operation::Tpc(bound.launch(b, slots.row_list[1], &lists)?), after: vec![] });
+    Ok(nodes)
 }
 
 /// Build validated tensor args for `mg_attn_prep_vp_gaudi2.o` on a full-attention layer with
@@ -801,12 +852,14 @@ pub(super) fn attn_prep_vp_nope_args(
 }
 
 /// Operands of a paired-KV prep of a sliding-window layer: `inputs` (Q, KV, cursor, RoPE cos and
-/// sin), the layer's scale table when the values are stored as FP8, `outputs` (Q rows, K and V caches).
-pub(super) fn attn_prep_vp_rope_views(values8: bool, inputs: [Span; 5], scale: Span, outputs: [Span; 3]) -> Vec<Span> {
-    inputs.into_iter().chain(values8.then_some(scale)).chain(outputs).collect()
+/// sin), the layer's scale table when the values are stored as FP8, a drafted block's table (`block`), `outputs` (Q rows, K and V
+/// caches).
+pub(super) fn attn_prep_vp_rope_views(values8: bool, inputs: [Span; 5], scale: Span, block: Option<Span>, outputs: [Span; 3]) -> Vec<Span> {
+    inputs.into_iter().chain(values8.then_some(scale)).chain(block).chain(outputs).collect()
 }
 
-/// Append input norm, Q/KV/gate projections, and Q/K norm + RoPE + paired-KV scatter for one decode layer.
+/// Append input norm (unless the last kernel of the layer below made it: `normed`), Q/KV/gate projections, and Q/K norm + RoPE +
+/// paired-KV scatter for one decode layer.
 #[allow(clippy::too_many_arguments)]
 fn append_decode_pre_nodes(
     nodes: &mut Vec<Node>,
@@ -816,13 +869,16 @@ fn append_decode_pre_nodes(
     texts: &Texts,
     layout: &ModelLayout,
     layer: usize,
+    normed: bool,
 ) -> Result<()> {
     let ls = &layout.layers[layer];
     let fp8 = v.f8.is_some();
     let (inp, _, _) = v.layer_io(layout, layer);
     let nrm_in = f8_in(v.f8, |a| a.nrm_a, v.nrm_a);
-    let op_norm = scaled_op(b, bound, texts, v.s_rmsnorm, v.f8_norm_in, [inp, ls.in_norm], ls.scale, nrm_in)?;
-    nodes.push(Node { op: op_norm, after: vec![] });
+    if !normed {
+        let op_norm = scaled_op(b, bound, texts, v.s_rmsnorm, v.f8_norm_in, &[inp, ls.in_norm], ls.scale, &[nrm_in])?;
+        nodes.push(Node { op: op_norm, after: vec![] });
+    }
     for op in Dense::proj(fp8, v.t, HIDDEN, Q_DIM).products([nrm_in, ls.q_proj, v.q_buf])? {
         nodes.push(Node { op, after: vec![] });
     }
@@ -853,6 +909,7 @@ fn append_decode_pre_nodes(
             layout.values8,
             [v.q_buf, v.kv_buf, v.cursor, layout.rope_cos, layout.rope_sin],
             ls.scale,
+            v.table,
             [v.q_grouped, ls.k_cache, ls.v_cache],
         ))?
     };
@@ -904,27 +961,16 @@ fn append_decode_swa_nodes(
                 window: SLIDING_WINDOW,
                 ring: SWA_RING,
             },
+            block: v.table,
         }, None, None)?;
     }
     pipe.finish(nodes);
-    nodes.push(Node {
-        op: row_pipe::combine_vp(
-            b,
-            rk,
-            v.q_rows,
-            N_KV_HEADS,
-            1,
-            pg.decode_swa_part_view(idx_in_group, v.q_rows)?,
-            pg.decode_swa_stats_view(idx_in_group, v.q_rows)?,
-            pg.decode_swa_out_view(idx_in_group, v.q_rows)?,
-        )?,
-        after: vec![],
-    });
     Ok(())
 }
 
-/// Append attention gate (from lane-permuted F32 `row_pipe` output), o_proj, post-attn norm,
-/// MLP, post-ff norm, optional activation steering, and optional DFlash2 residual tap copy.
+/// Append the end of the attention over `sums` (of values and of weights, as `row_pipe` leaves them), o_proj, post-attn norm,
+/// MLP, post-ff norm, optional activation steering, and optional DFlash2 residual tap copy. `next`: the layer whose projections
+/// follow in the same program; its input norm comes with this layer's last one, unless steering changes the rows between.
 #[allow(clippy::too_many_arguments)]
 fn append_decode_post_nodes(
     nodes: &mut Vec<Node>,
@@ -935,31 +981,21 @@ fn append_decode_post_nodes(
     layout: &ModelLayout,
     steer: Option<(&SteerKernel, usize, &SteerSpans)>,
     layer: usize,
-    attn_out_f32: Span,
+    sums: [Span; 2],
+    next: Option<usize>,
 ) -> Result<()> {
     let ls = &layout.layers[layer];
     let fp8 = v.f8.is_some();
     let (inp, mid, out) = v.layer_io(layout, layer);
     let ao_dst = f8_in(v.f8, |a| a.ao, v.ao_flat);
-    let op_gate = scaled_op(
-        b,
-        bound,
-        texts,
-        v.s_attn_gate_f32,
-        v.f8_attn_gate_f32,
-        [attn_out_f32, v.gate_buf],
-        ls.scale,
-        ao_dst,
-    )?;
-    nodes.push(Node { op: op_gate, after: vec![] });
+    let ends = EndKernels { b, bound, texts, bf16: v.ends, fp8: v.f8.map(|f| f.0.ends), rows: v.rows };
+    nodes.push(Node { op: ends.attn_out(layer, sums, v.gate_buf, ls.scale, ao_dst)?, after: vec![] });
     for op in Dense::proj(fp8, v.t, Q_DIM, HIDDEN).products([ao_dst, ls.o_proj, v.o_buf])? {
         nodes.push(Node { op, after: vec![] });
     }
-    let a1 = texts.programs[v.s_post_norm_add].args(&[v.o_buf, ls.post_attn_norm, inp, mid])?;
-    nodes.push(Node { op: Operation::Tpc(bound.launch(b, v.s_post_norm_add, &a1)?), after: vec![] });
     let nrm_mlp = f8_in(v.f8, |a| a.nrm_b, v.nrm_b);
-    let op_nrm2 = scaled_op(b, bound, texts, v.s_rmsnorm, v.f8_norm_mlp, [mid, ls.pre_ff_norm], ls.scale, nrm_mlp)?;
-    nodes.push(Node { op: op_nrm2, after: vec![] });
+    let op = ends.resnorm(false, [v.o_buf, ls.post_attn_norm, inp, ls.pre_ff_norm], ls.scale, [mid, nrm_mlp])?;
+    nodes.push(Node { op, after: vec![] });
     for op in Dense::proj(fp8, v.t, HIDDEN, INTER).products([nrm_mlp, ls.mlp_gate, v.mlp_gate])? {
         nodes.push(Node { op, after: vec![] });
     }
@@ -967,13 +1003,20 @@ fn append_decode_post_nodes(
         nodes.push(Node { op, after: vec![] });
     }
     let act_dst = f8_in(v.f8, |a| a.act, v.mlp_act);
-    let op_swi = scaled_op(b, bound, texts, v.s_swiglu, v.f8_swiglu, [v.mlp_gate, v.mlp_up], ls.scale, act_dst)?;
+    let op_swi = scaled_op(b, bound, texts, v.s_swiglu, v.f8_swiglu, &[v.mlp_gate, v.mlp_up], ls.scale, &[act_dst])?;
     nodes.push(Node { op: op_swi, after: vec![] });
     for op in Dense::proj(fp8, v.t, INTER, HIDDEN).products([act_dst, ls.mlp_down, v.mlp_down])? {
         nodes.push(Node { op, after: vec![] });
     }
-    let a4 = texts.programs[v.s_post_norm_add].args(&[v.mlp_down, ls.post_ff_norm, mid, out])?;
-    nodes.push(Node { op: Operation::Tpc(bound.launch(b, v.s_post_norm_add, &a4)?), after: vec![] });
+    let op = if let Some(n) = next.filter(|_| ends_with_next_norm(steer, layer)) {
+        let above = &layout.layers[n];
+        let input = f8_in(v.f8, |a| a.nrm_a, v.nrm_a);
+        ends.resnorm(true, [v.mlp_down, ls.post_ff_norm, mid, above.in_norm], above.scale, [out, input])?
+    } else {
+        let args = texts.programs[v.s_post_norm_add].args(&[v.mlp_down, ls.post_ff_norm, mid, out])?;
+        Operation::Tpc(bound.launch(b, v.s_post_norm_add, &args)?)
+    };
+    nodes.push(Node { op, after: vec![] });
     let final_out = match steer {
         Some((sk, sl, st)) if sl == layer => {
             let steer_out = if v.block {
@@ -1000,9 +1043,73 @@ fn append_decode_post_nodes(
     Ok(())
 }
 
-/// One decode chunk program (`pages` pages, `1..=4`, of 2 KV heads each) reading either directly
+/// The operations of one decode chunk (`pages` pages, `1..=4`, of 2 KV heads each) reading either directly
 /// from `layout.layers[layer]` (`src = Some((layer, chunk))`) or from the eDMA staging buffer
 /// (`src = None`), and folding online into `(decode_ao_acc, decode_stats_acc)`.
+fn decode_chunk_nodes(
+    b: &DagBinder<'_>,
+    rk: &RowPageKernels<'_>,
+    v: &DecodeView,
+    layout: &ModelLayout,
+    src: Option<(usize, usize)>,
+    pages: usize,
+    first: bool,
+) -> Result<Vec<Node>> {
+    let pg = &layout.pages;
+    let q_head_bytes = u64::from(v.q_rows) * u64::from(HEAD_DIM) * 2;
+    let mut pipe = RowPipeline::new(rk, v.q_rows, HEAD_DIM, pg.decode_scores, pg.decode_probs)?;
+    let mut nodes = Vec::with_capacity(pages * N_KV_HEADS as usize * 3 + 1);
+    let cur_span = match src {
+        Some((_, c)) => pg.group_cursor(c)?,
+        None => pg.stage_cursor_scalar()?,
+    };
+    for page in 0..pages {
+        let v_page = match src {
+            Some((l, c)) => layout.layers[l].v_page(c, page)?,
+            None => pg.stage_v_page(page)?,
+        };
+        for head in 0..N_KV_HEADS as usize {
+            let k_page = match src {
+                Some((l, c)) => layout.layers[l].k_page(c, head, page)?,
+                None => pg.stage_k_page(head, page)?,
+            };
+            pipe.unit(b, &mut nodes, &RowUnit {
+                queries: v.q_grouped.subspan(head as u64 * q_head_bytes, q_head_bytes)?,
+                keys: k_page,
+                key_rows: PF_PAGE,
+                values_pair: v_page,
+                partial: pg.decode_part_unit(0, v.q_rows, page, head)?,
+                stats: pg.decode_stats_unit(0, v.q_rows, page, head)?,
+                mask: RowMask::Causal {
+                    cursor: cur_span,
+                    block_t: v.t,
+                    coff: 0,
+                    pbase: page as u32 * PF_PAGE,
+                },
+                block: v.table,
+            }, None, None)?;
+        }
+    }
+    pipe.finish(&mut nodes);
+    nodes.push(Node {
+        op: row_pipe::combine_vp_acc(
+            b,
+            rk,
+            v.q_rows,
+            N_KV_HEADS,
+            pages as u32,
+            first,
+            pg.decode_part_view(0, v.q_rows, pages)?,
+            pg.decode_stats_view(0, v.q_rows, pages)?,
+            pg.decode_ao_acc_view(v.q_rows)?,
+            pg.decode_stats_acc_view(v.q_rows)?,
+        )?,
+        after: vec![],
+    });
+    Ok(nodes)
+}
+
+/// One decode chunk program of [`decode_chunk_nodes`].
 #[allow(clippy::too_many_arguments)]
 fn prepare_decode_chunk_dag(
     session: &mut DagSession,
@@ -1020,62 +1127,95 @@ fn prepare_decode_chunk_dag(
         pg.decode_probs[0],
         pg.decode_probs[1],
     ];
-    let q_head_bytes = u64::from(v.q_rows) * u64::from(HEAD_DIM) * 2;
     let what = match src {
         Some((l, c)) => format!("decode_chunk(t={},l={},c={},pages={},first={})", v.t, l, c, pages, first),
         None => format!("decode_staged(t={},pages={},first={})", v.t, pages, first),
     };
     Ok(session.prepare_tiled_windows_reusing(&reuse, |b| {
-        let mut pipe = RowPipeline::new(rk, v.q_rows, HEAD_DIM, pg.decode_scores, pg.decode_probs)?;
-        let mut nodes = Vec::with_capacity(pages * N_KV_HEADS as usize * 3 + 1);
-        let cur_span = match src {
-            Some((_, c)) => pg.group_cursor(c)?,
-            None => pg.stage_cursor_scalar()?,
-        };
-        for page in 0..pages {
-            let v_page = match src {
-                Some((l, c)) => layout.layers[l].v_page(c, page)?,
-                None => pg.stage_v_page(page)?,
-            };
-            for head in 0..N_KV_HEADS as usize {
-                let k_page = match src {
-                    Some((l, c)) => layout.layers[l].k_page(c, head, page)?,
-                    None => pg.stage_k_page(head, page)?,
-                };
-                pipe.unit(b, &mut nodes, &RowUnit {
-                    queries: v.q_grouped.subspan(head as u64 * q_head_bytes, q_head_bytes)?,
-                    keys: k_page,
-                    key_rows: PF_PAGE,
-                    values_pair: v_page,
-                    partial: pg.decode_part_unit(0, v.q_rows, page, head)?,
-                    stats: pg.decode_stats_unit(0, v.q_rows, page, head)?,
-                    mask: RowMask::Causal {
-                        cursor: cur_span,
-                        block_t: v.t,
-                        coff: 0,
-                        pbase: page as u32 * PF_PAGE,
-                    },
-                }, None, None)?;
-            }
-        }
-        pipe.finish(&mut nodes);
-        nodes.push(Node {
-            op: row_pipe::combine_vp_acc(
-                b,
-                rk,
-                v.q_rows,
-                N_KV_HEADS,
-                pages as u32,
-                first,
-                pg.decode_part_view(0, v.q_rows, pages)?,
-                pg.decode_stats_view(0, v.q_rows, pages)?,
-                pg.decode_ao_acc_view(v.q_rows)?,
-                pg.decode_stats_acc_view(v.q_rows)?,
-            )?,
-            after: vec![],
-        });
+        let nodes = decode_chunk_nodes(b, rk, v, layout, src, pages, first)?;
         Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what)?, direct_trace::skip()?))
     }).map_err(|e| format!("{what} prep: {e}"))?)
+}
+
+/// What every operation of a window layer, of a full-attention layer with one page of keys, and of the readout takes by itself, in
+/// a step of one row or of a block, for the timing run. `sram` is the whole pool.
+#[allow(clippy::too_many_arguments)]
+fn time_decode_ops(
+    session: &mut DagSession,
+    bound: &Bound<'_>,
+    rk: &RowPageKernels<'_>,
+    slots: Slots,
+    texts: &Texts,
+    layout: &ModelLayout,
+    block: bool,
+    sram: Span,
+) -> Result<()> {
+    let v = DecodeView::new(block, slots, layout);
+    let pg = &layout.pages;
+    let buffers = [g2cf_exec::arena::Arena::hbm(layout.base, layout.total_bytes)?.backing(), sram];
+    for (what, layer) in [("window layer", Some(0)), ("full layer", Some(PF_SWA_FUSED)), ("readout", None)] {
+        let mut seen = Vec::new();
+        let dag = session.prepare_tiled_windows_reusing(&buffers, |b| {
+            seen = match layer {
+                Some(l) => {
+                    let mut nodes = Vec::with_capacity(48);
+                    append_decode_pre_nodes(&mut nodes, b, bound, &v, texts, layout, l, false)?;
+                    let sums = if is_full_layer(l) {
+                        nodes.extend(decode_chunk_nodes(b, rk, &v, layout, Some((l, 0)), 1, true)?);
+                        pg.decode_sums(v.q_rows)?
+                    } else {
+                        append_decode_swa_nodes(&mut nodes, b, rk, &v, layout, l, 0)?;
+                        pg.decode_swa_sums(0, v.q_rows)?
+                    };
+                    append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, None, l, sums, Some(l + 1))?;
+                    nodes
+                }
+                None if block => build_block_readout_nodes(b, bound, slots, texts, layout)?,
+                None => build_readout_nodes(b, bound, slots, texts, layout)?,
+            };
+            Ok(seen[..1].to_vec())
+        })?;
+        session.release(dag)?;
+        let what = format!("{what} t={}", v.t);
+        direct_trace::solo(session, &what, &seen, &[], &buffers)?;
+        direct_trace::group(session, &what, seen.clone(), &buffers)?;
+        let Some(l) = layer else { continue };
+        // The products that read one input, apart and as one product over the weights that lie one behind the other.
+        let ls = &layout.layers[l];
+        let end = seen.len();
+        for (what, products, reader, input, weights, outs) in [
+            ("q, kv, gate", 1..4, 4, f8_in(v.f8, |a| a.nrm_a, v.nrm_a), &[ls.q_proj, ls.kv_proj, ls.gate_proj][..], &[v.q_buf, v.kv_buf, v.gate_buf][..]),
+            ("MLP gate, up", end - 5..end - 3, end - 3, f8_in(v.f8, |a| a.nrm_b, v.nrm_b), &[ls.mlp_gate, ls.mlp_up], &[v.mlp_gate, v.mlp_up]),
+        ] {
+            let what = format!("{what} t={}", v.t);
+            let bare = |n: &Node| Node { op: n.op.clone(), after: vec![] };
+            direct_trace::group(session, &format!("{what} apart"), products.chain([reader]).map(|i| bare(&seen[i])).collect(), &buffers)?;
+            let [w, c] = [adjoined(buffers[0], weights)?, adjoined(buffers[0], outs)?];
+            let columns = u32::try_from(c.bytes() / 2 / u64::from(v.t))?;
+            let g = if v.f8.is_some() {
+                crate::engine::direct_dense::fp8_nk(v.t, HIDDEN, columns, [input, w, c])
+            } else {
+                crate::engine::direct_dense::bf16_nk(v.t, HIDDEN, columns, [input, w, c])
+            }
+            .map_err(|e| format!("{what} as one product: {e:?}"))?;
+            let one = Node { op: Operation::Gemm(g), after: vec![] };
+            direct_trace::group(session, &format!("{what} as one"), vec![one, bare(&seen[reader])], &buffers)?;
+        }
+    }
+    Ok(())
+}
+
+/// The one span that `parts` of `whole` make, each beginning where the one before ends.
+fn adjoined(whole: Span, parts: &[Span]) -> Result<Span> {
+    let first = parts.first().ok_or("no spans to join")?;
+    let mut bytes = 0;
+    for p in parts {
+        if p.address() != first.address() + bytes {
+            return Err("spans to join have a gap between them".into());
+        }
+        bytes += p.bytes();
+    }
+    Ok(whole.subspan(first.address() - whole.address(), bytes)?)
 }
 
 /// One direct in-place 4-chunk decode DAG for full layer `layer`, chunks `c0..c0 + DECODE_QUAD_CHUNKS`:
@@ -1150,6 +1290,7 @@ fn prepare_decode_quad_dag(
                             coff: 0,
                             pbase: page as u32 * PF_PAGE,
                         },
+                        block: v.table,
                     }, None, None)?;
                     // Chunk `i`'s first unit releases chunk `i - 1`'s final P V without an MME
                     // bubble; emit chunk `i - 1`'s combine immediately so it overlaps chunk `i`.
@@ -1204,37 +1345,25 @@ fn prepare_decode_plan(
             if g > 0 {
                 let prev_full = base_l - 1;
                 marks.push((0, format!("layer {prev_full} full post")));
-                nodes.push(Node {
-                    op: row_pipe::combine_finish(
-                        b,
-                        rk,
-                        v.q_rows,
-                        N_KV_HEADS,
-                        pg.decode_ao_acc_view(v.q_rows)?,
-                        pg.decode_stats_acc_view(v.q_rows)?,
-                        pg.decode_out_view(v.q_rows)?,
-                    )?,
-                    after: vec![],
-                });
-                append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, steer, prev_full, pg.decode_out_view(v.q_rows)?)?;
+                append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, steer, prev_full, pg.decode_sums(v.q_rows)?, Some(base_l))?;
                 prev_tail = Some(nodes.len() - 1);
             }
             for (idx, l) in (base_l..full_l).enumerate() {
                 let start = nodes.len();
                 marks.push((start, format!("layer {l} swa pre")));
-                append_decode_pre_nodes(&mut nodes, b, bound, &v, texts, layout, l)?;
+                append_decode_pre_nodes(&mut nodes, b, bound, &v, texts, layout, l, l > 0 && ends_with_next_norm(steer, l - 1))?;
                 if let Some(t) = prev_tail {
                     nodes[start].after.push(t);
                 }
                 marks.push((nodes.len(), format!("layer {l} swa attn")));
                 append_decode_swa_nodes(&mut nodes, b, rk, &v, layout, l, idx)?;
                 marks.push((nodes.len(), format!("layer {l} swa post")));
-                append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, steer, l, pg.decode_swa_out_view(idx, v.q_rows)?)?;
+                append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, steer, l, pg.decode_swa_sums(idx, v.q_rows)?, Some(l + 1))?;
                 prev_tail = Some(nodes.len() - 1);
             }
             let start = nodes.len();
             marks.push((start, format!("layer {full_l} full pre")));
-            append_decode_pre_nodes(&mut nodes, b, bound, &v, texts, layout, full_l)?;
+            append_decode_pre_nodes(&mut nodes, b, bound, &v, texts, layout, full_l, ends_with_next_norm(steer, full_l - 1))?;
             if let Some(t) = prev_tail {
                 nodes[start].after.push(t);
             }
@@ -1245,49 +1374,21 @@ fn prepare_decode_plan(
     let last_l = N_LAYERS - 1;
     let tail_no_readout = session.prepare_tiled_windows_reusing(&reuse, |b| {
         let mut nodes = Vec::with_capacity(24);
-        nodes.push(Node {
-            op: row_pipe::combine_finish(
-                b,
-                rk,
-                v.q_rows,
-                N_KV_HEADS,
-                pg.decode_ao_acc_view(v.q_rows)?,
-                pg.decode_stats_acc_view(v.q_rows)?,
-                pg.decode_out_view(v.q_rows)?,
-            )?,
-            after: vec![],
-        });
-        append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, steer, last_l, pg.decode_out_view(v.q_rows)?)?;
+        append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, steer, last_l, pg.decode_sums(v.q_rows)?, None)?;
         let what = format!("decode_tail(t={})", v.t);
         Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what)?, skip))
     })?;
 
     let tail_readout = session.prepare_tiled_windows_reusing(&reuse, |b| {
         let mut nodes = Vec::with_capacity(32);
-        nodes.push(Node {
-            op: row_pipe::combine_finish(
-                b,
-                rk,
-                v.q_rows,
-                N_KV_HEADS,
-                pg.decode_ao_acc_view(v.q_rows)?,
-                pg.decode_stats_acc_view(v.q_rows)?,
-                pg.decode_out_view(v.q_rows)?,
-            )?,
-            after: vec![],
-        });
-        append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, steer, last_l, pg.decode_out_view(v.q_rows)?)?;
+        append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, steer, last_l, pg.decode_sums(v.q_rows)?, None)?;
         let r_start = nodes.len();
         let prev_tail = r_start - 1;
-        let ro = if block {
+        append_part(&mut nodes, if block {
             build_block_readout_nodes(b, bound, slots, texts, layout)?
         } else {
             build_readout_nodes(b, bound, slots, texts, layout)?
-        };
-        for mut n in ro {
-            n.after.clear();
-            nodes.push(n);
-        }
+        });
         nodes[r_start].after.push(prev_tail);
         let what = format!("decode_tail_readout(t={})", v.t);
         Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what)?, skip))
@@ -1359,33 +1460,21 @@ fn prepare_calib_dags(
         if is_full_layer(l) {
             let pre = session.prepare_tiled_windows_reusing(&reuse, |b| {
                 let mut nodes = Vec::with_capacity(24);
-                append_decode_pre_nodes(&mut nodes, b, bound, &v, texts, layout, l)?;
+                append_decode_pre_nodes(&mut nodes, b, bound, &v, texts, layout, l, false)?;
                 Ok(direct_trace::edges(b, nodes, &reuse, &[], &format!("calib_pre[{l}]"))?)
             })?;
             let post = session.prepare_tiled_windows_reusing(&reuse, |b| {
                 let mut nodes = Vec::with_capacity(24);
-                nodes.push(Node {
-                    op: row_pipe::combine_finish(
-                        b,
-                        rk,
-                        v.q_rows,
-                        N_KV_HEADS,
-                        pg.decode_ao_acc_view(v.q_rows)?,
-                        pg.decode_stats_acc_view(v.q_rows)?,
-                        pg.decode_out_view(v.q_rows)?,
-                    )?,
-                    after: vec![],
-                });
-                append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, None, l, pg.decode_out_view(v.q_rows)?)?;
+                append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, None, l, pg.decode_sums(v.q_rows)?, None)?;
                 Ok(direct_trace::edges(b, nodes, &reuse, &[], &format!("calib_post[{l}]"))?)
             })?;
             layers.push(CalibLayer::Full { group: l / 4, pre, post });
         } else {
             let dag = session.prepare_tiled_windows_reusing(&reuse, |b| {
                 let mut nodes = Vec::with_capacity(48);
-                append_decode_pre_nodes(&mut nodes, b, bound, &v, texts, layout, l)?;
+                append_decode_pre_nodes(&mut nodes, b, bound, &v, texts, layout, l, false)?;
                 append_decode_swa_nodes(&mut nodes, b, rk, &v, layout, l, 0)?;
-                append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, None, l, pg.decode_swa_out_view(0, v.q_rows)?)?;
+                append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, None, l, pg.decode_swa_sums(0, v.q_rows)?, None)?;
                 Ok(direct_trace::edges(b, nodes, &reuse, &[], &format!("calib_swa[{l}]"))?)
             })?;
             layers.push(CalibLayer::Swa(dag));
@@ -1441,15 +1530,30 @@ fn pf_pair_enabled() -> bool {
 struct PfTileView {
     pf: PrefillScratch,
     f8: F8,
-    swa_scores: [Span; PF_SLOTS],
-    swa_probs: [Span; PF_SLOTS],
+    swa_slots: PfSlots,
     swa_part: Span,
     swa_stats: Span,
-    swa_out: Span,
     full_q_grouped: Span,
 }
 
 impl PfTileView {
+    /// The tile of the programs that take one alone. `slot`: the window layer's place in its group, which has partial
+    /// outputs, statistics and a gated output of its own.
+    fn single(slots: Slots, layout: &ModelLayout, slot: usize) -> Self {
+        let pg = &layout.pages;
+        let mut pf = layout.prefill;
+        pf.ao_flat = pf.ao_flat_swa[slot];
+        let f8 = fp8_ctx(slots, layout, |l| Fp8Acts { ao: l.pf_ao_swa[slot], ..l.prefill });
+        PfTileView {
+            pf,
+            f8,
+            swa_slots: pg.pf_swa_slots,
+            swa_part: pg.pf_swa_part[slot],
+            swa_stats: pg.pf_swa_stats[slot],
+            full_q_grouped: pf.q_grouped,
+        }
+    }
+
     fn dense_reuse(&self) -> Vec<Span> {
         let pf = &self.pf;
         let mut r = vec![
@@ -1464,18 +1568,9 @@ impl PfTileView {
     }
 
     fn swa_reuse(&self) -> Vec<Span> {
-        let mut r = Vec::with_capacity(5);
-        r.push(self.pf.q_grouped);
-        r.extend(self.swa_scores);
-        r.extend(self.swa_probs);
+        let mut r = vec![self.pf.q_grouped];
+        r.extend(self.swa_slots.all());
         r
-    }
-
-    fn ao_sub(&self, s: usize) -> Result<Span> {
-        match self.f8 {
-            Some((_, a)) => Fp8Layout::ao_sub(a.ao, s),
-            None => self.pf.ao_sub(s),
-        }
     }
 
     fn ao_in(&self) -> Span {
@@ -1515,7 +1610,7 @@ pub(super) struct PrefillDags {
     pub(super) pf_edma_stage: Vec<Vec<PreparedDag>>,
     /// Shared eDMA-staged page DAGs (`pages = 1..=4`, `first = false`).
     pub(super) pf_pages_staged: [PreparedDag; PF_PAGES],
-    /// 13 programs: `combine_finish`, attention gates, and post half of each full layer.
+    /// 13 programs: the end of the attention and the post half of each full layer.
     pub(super) pf_post: Vec<PreparedDag>,
 }
 
@@ -1552,8 +1647,7 @@ fn pf_scratch_reuse(layout: &ModelLayout) -> Vec<Span> {
     if let Some(f) = &layout.fp8 {
         reuse.extend([f.prefill.nrm_a, f.prefill.nrm_b, f.prefill.act]);
     }
-    reuse.extend(pg.pf_swa_scores);
-    reuse.extend(pg.pf_swa_probs);
+    reuse.extend(pg.pf_swa_slots.all());
     reuse
 }
 
@@ -1569,8 +1663,8 @@ fn f8_in(f8: F8, pick: impl Fn(&Fp8Acts) -> Span, bf16: Span) -> Span {
     f8.map_or(bf16, |(_, a)| pick(&a))
 }
 
-/// A `(x, y) -> out` TPC launch: the BF16 program, or (FP8 weights) its twin that also reads the
-/// layer's scale table and writes the FP8 A operand of the next projection.
+/// A TPC launch: the BF16 program, or (FP8 weights) its twin that also reads the layer's scale table, behind the
+/// other inputs, and writes the FP8 A operand of the next projection.
 #[allow(clippy::too_many_arguments)]
 fn scaled_op(
     b: &DagBinder<'_>,
@@ -1578,14 +1672,14 @@ fn scaled_op(
     texts: &Texts,
     bf16: Slot,
     fp8: Option<Slot>,
-    ins: [Span; 2],
+    ins: &[Span],
     scale: Span,
-    out: Span,
+    outs: &[Span],
 ) -> Result<Operation> {
-    let (slot, args) = match fp8 {
-        Some(s) => (s, texts.programs[s].args(&[ins[0], ins[1], scale, out])?),
-        None => (bf16, texts.programs[bf16].args(&[ins[0], ins[1], out])?),
-    };
+    let slot = fp8.unwrap_or(bf16);
+    let scale = [scale];
+    let spans = [ins, if fp8.is_some() { &scale } else { &[] }, outs].concat();
+    let args = texts.programs[slot].args(&spans)?;
     Ok(Operation::Tpc(bound.launch(b, slot, &args)?))
 }
 
@@ -1612,6 +1706,8 @@ fn build_pf_embed_nodes(
     ])
 }
 
+/// The projections into a layer's attention. `normed`: the end of the layer below, in the same program, has left this
+/// layer's normed input (`append_pf_post_nodes_tv` with `next`).
 #[allow(clippy::too_many_arguments)]
 fn append_pf_pre_gemms_tv(
     nodes: &mut Vec<Node>,
@@ -1623,45 +1719,27 @@ fn append_pf_pre_gemms_tv(
     layout: &ModelLayout,
     tv: &PfTileView,
     layer: usize,
+    normed: bool,
 ) -> Result<()> {
     let ls = &layout.layers[layer];
     let f8 = tv.f8;
     let fp8 = f8.is_some();
     let pf = &tv.pf;
     let unit = if fp8 { 1 } else { 2 };
-    let (inp, _, _) = pf.layer_io(layer);
-    let args = scaled_op(
-        b,
-        bound,
-        texts,
-        slots.pf_rmsnorm,
-        f8.map(|f| f.0.pf_norm_in),
-        [inp, ls.in_norm],
-        ls.scale,
-        f8_in(f8, |a| a.nrm_a, pf.nrm_a),
-    )?;
-    push_est(nodes, est, args, 500);
-    push_prods_est(
-        nodes,
-        est,
-        Dense::proj(fp8, PREFILL_ROWS, HIDDEN, Q_DIM)
-            .products([f8_in(f8, |a| a.nrm_a, pf.nrm_a), ls.q_proj, pf.q_buf])?,
-        400 * unit,
-    );
-    push_prods_est(
-        nodes,
-        est,
-        Dense::proj(fp8, PREFILL_ROWS, HIDDEN, 512)
-            .products([f8_in(f8, |a| a.nrm_a, pf.nrm_a), ls.kv_proj, pf.kv_buf])?,
-        100 * unit,
-    );
-    push_prods_est(
-        nodes,
-        est,
-        Dense::proj(fp8, PREFILL_ROWS, HIDDEN, Q_DIM)
-            .products([f8_in(f8, |a| a.nrm_a, pf.nrm_a), ls.gate_proj, pf.gate_buf])?,
-        400 * unit,
-    );
+    let input = f8_in(f8, |a| a.nrm_a, pf.nrm_a);
+    if !normed {
+        let norm = f8.map(|f| f.0.pf_norm_in);
+        let ins = [pf.layer_io(layer).0, ls.in_norm];
+        push_est(nodes, est, scaled_op(b, bound, texts, slots.pf_rmsnorm, norm, &ins, ls.scale, &[input])?, 205);
+    }
+    for (width, weights, out, time) in [
+        (Q_DIM, ls.q_proj, pf.q_buf, 355),
+        (512, ls.kv_proj, pf.kv_buf, 63),
+        (Q_DIM, ls.gate_proj, pf.gate_buf, 355),
+    ] {
+        let products = Dense::proj(fp8, PREFILL_ROWS, HIDDEN, width).products([input, weights, out])?;
+        push_prods_est(nodes, est, products, time * unit);
+    }
     Ok(())
 }
 
@@ -1704,51 +1782,12 @@ fn append_pf_attn_prep_tv(
             layout.values8,
             [pf.q_buf, pf.kv_buf, pf.cursors[0], layout.rope_cos, layout.rope_sin],
             ls.scale,
+            None,
             [pf.q_grouped, ls.k_cache, ls.v_cache],
         ))?
     };
-    push_est(nodes, est, Operation::Tpc(bound.launch(b, prep_slot, &args)?), 550);
+    push_est(nodes, est, Operation::Tpc(bound.launch(b, prep_slot, &args)?), 164);
     Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn append_pf_pre_nodes_tv(
-    nodes: &mut Vec<Node>,
-    est: &mut Vec<u32>,
-    b: &DagBinder<'_>,
-    bound: &Bound<'_>,
-    slots: Slots,
-    texts: &Texts,
-    layout: &ModelLayout,
-    tv: &PfTileView,
-    layer: usize,
-) -> Result<()> {
-    append_pf_pre_gemms_tv(nodes, est, b, bound, slots, texts, layout, tv, layer)?;
-    append_pf_attn_prep_tv(nodes, est, b, bound, slots, texts, layout, tv, layer)
-}
-
-fn append_pf_pre_nodes(
-    nodes: &mut Vec<Node>,
-    b: &DagBinder<'_>,
-    bound: &Bound<'_>,
-    slots: Slots,
-    texts: &Texts,
-    layout: &ModelLayout,
-    layer: usize,
-) -> Result<()> {
-    let pg = &layout.pages;
-    let tv = PfTileView {
-        pf: layout.prefill,
-        f8: fp8_ctx(slots, layout, |l| l.prefill),
-        swa_scores: pg.pf_swa_scores,
-        swa_probs: pg.pf_swa_probs,
-        swa_part: pg.pf_swa_part[0],
-        swa_stats: pg.pf_swa_stats[0],
-        swa_out: pg.pf_swa_out[0],
-        full_q_grouped: layout.prefill.q_grouped,
-    };
-    let mut est = Vec::new();
-    append_pf_pre_nodes_tv(nodes, &mut est, b, bound, slots, texts, layout, &tv, layer)
 }
 
 /// Query rows of sub-block `s` for KV head `head`: `[PF_M_ATTN x HEAD_DIM]` bf16.
@@ -1757,9 +1796,33 @@ fn pf_unit_queries(pf: &PrefillScratch, s: usize, head: usize) -> Result<Span> {
     Ok(pf.q_sub(s)?.subspan(head as u64 * bytes, bytes)?)
 }
 
-/// The eight F32 gates of a layer's normalised attention output.
+/// The kernels that end the halves of a layer, at the rows of one kind of program.
+struct EndKernels<'a, 'b, 'k> {
+    b: &'a DagBinder<'b>,
+    bound: &'a Bound<'k>,
+    texts: &'a Texts,
+    bf16: Ends,
+    fp8: Option<Ends>,
+    rows: Rows,
+}
+
+impl EndKernels<'_, '_, '_> {
+    /// The sums of values and of weights of `layer`'s attention, gated, as the input `out` of the output projection.
+    fn attn_out(&self, layer: usize, [part, stats]: [Span; 2], gate: Span, scale: Span, out: Span) -> Result<Operation> {
+        let slot = |e: Ends| e.attn_out(self.rows, !is_full_layer(layer));
+        scaled_op(self.b, self.bound, self.texts, slot(self.bf16), self.fp8.map(slot), &[part, stats, gate], scale, &[out])
+    }
+
+    /// The rows after a half layer and the input of the half behind it: the layer above's attention (`above`) or this one's MLP.
+    fn resnorm(&self, above: bool, ins: [Span; 4], scale: Span, outs: [Span; 2]) -> Result<Operation> {
+        let slot = |e: Ends| e.resnorm(self.rows, above);
+        scaled_op(self.b, self.bound, self.texts, slot(self.bf16), self.fp8.map(slot), &ins, scale, &outs)
+    }
+}
+
+/// The end of a layer's attention: the sums over its pages, gated, as the input of the output projection.
 #[allow(clippy::too_many_arguments)]
-fn append_pf_gate_nodes_tv(
+fn append_pf_attn_out_tv(
     nodes: &mut Vec<Node>,
     est: &mut Vec<u32>,
     b: &DagBinder<'_>,
@@ -1769,51 +1832,12 @@ fn append_pf_gate_nodes_tv(
     layout: &ModelLayout,
     tv: &PfTileView,
     layer: usize,
-    out: Span,
-    gated: impl Fn(usize) -> Result<Span>,
 ) -> Result<()> {
-    for s in 0..PF_SUBS {
-        let op = scaled_op(
-            b,
-            bound,
-            texts,
-            slots.pf_attn_gate_f32,
-            tv.f8.map(|f| f.0.pf_attn_gate_f32),
-            [PagesScratch::gate_in(out, s)?, tv.pf.gate_sub(s)?],
-            layout.layers[layer].scale,
-            gated(s)?,
-        )?;
-        push_est(nodes, est, op, 100);
-    }
+    let sums = if is_full_layer(layer) { [layout.pages.pf_ao_acc, layout.pages.pf_stats_acc] } else { [tv.swa_part, tv.swa_stats] };
+    let ends = EndKernels { b, bound, texts, bf16: slots.ends, fp8: tv.f8.map(|f| f.0.ends), rows: Rows::Tile };
+    let op = ends.attn_out(layer, sums, tv.pf.gate_buf, layout.layers[layer].scale, tv.ao_in())?;
+    push_est(nodes, est, op, 162);
     Ok(())
-}
-
-/// The eight F32 gates of a layer's normalised attention output (single-tile wrapper).
-#[allow(clippy::too_many_arguments)]
-fn append_pf_gate_nodes(
-    nodes: &mut Vec<Node>,
-    b: &DagBinder<'_>,
-    bound: &Bound<'_>,
-    slots: Slots,
-    texts: &Texts,
-    layout: &ModelLayout,
-    layer: usize,
-    out: Span,
-    gated: impl Fn(usize) -> Result<Span>,
-) -> Result<()> {
-    let pg = &layout.pages;
-    let tv = PfTileView {
-        pf: layout.prefill,
-        f8: fp8_ctx(slots, layout, |l| l.prefill),
-        swa_scores: pg.pf_swa_scores,
-        swa_probs: pg.pf_swa_probs,
-        swa_part: pg.pf_swa_part[0],
-        swa_stats: pg.pf_swa_stats[0],
-        swa_out: pg.pf_swa_out[0],
-        full_q_grouped: layout.prefill.q_grouped,
-    };
-    let mut est = Vec::new();
-    append_pf_gate_nodes_tv(nodes, &mut est, b, bound, slots, texts, layout, &tv, layer, out, gated)
 }
 
 /// Sliding-window attention of one prefill SWA layer over its ring using `direct_pages::row_pipe`:
@@ -1830,11 +1854,29 @@ fn append_pf_swa_nodes_tv(
     layout: &ModelLayout,
     tv: &PfTileView,
     layer: usize,
-    gated: impl Fn(usize) -> Result<Span>,
+) -> Result<()> {
+    if layout.values8 {
+        append_pf_swa_units::<PF_SLOTS8>(nodes, est, b, rk, layout, tv, layer)?;
+    } else {
+        append_pf_swa_units::<PF_SLOTS>(nodes, est, b, rk, layout, tv, layer)?;
+    }
+    append_pf_attn_out_tv(nodes, est, b, bound, slots, texts, layout, tv, layer)
+}
+
+/// The attention units of [`append_pf_swa_nodes_tv`] on the first `SLOTS` score and weight slots.
+fn append_pf_swa_units<const SLOTS: usize>(
+    nodes: &mut Vec<Node>,
+    est: &mut Vec<u32>,
+    b: &DagBinder<'_>,
+    rk: &RowPageKernels<'_>,
+    layout: &ModelLayout,
+    tv: &PfTileView,
+    layer: usize,
 ) -> Result<()> {
     let ls = &layout.layers[layer];
     let pf = &tv.pf;
-    let mut pipe = RowPipeline::new(rk, PF_M_ATTN, HEAD_DIM, tv.swa_scores, tv.swa_probs)?;
+    let [scores, weights] = tv.swa_slots.first::<SLOTS>();
+    let mut pipe = RowPipeline::new(rk, PF_M_ATTN, HEAD_DIM, scores, weights)?;
     let part_unit = |unit: u32| -> Result<Span> {
         let bytes = u64::from(PF_M_ATTN) * 256 * 4;
         Ok(tv.swa_part.subspan(u64::from(unit) * bytes, bytes)?)
@@ -1864,15 +1906,16 @@ fn append_pf_swa_nodes_tv(
                         window: SLIDING_WINDOW,
                         ring: SWA_RING,
                     },
+                    block: None,
                 },
                 None,
                 None,
             )?;
             for n in &nodes[before..] {
                 est.push(match n.op {
-                    Operation::Tpc(_) => 170,
-                    Operation::Fp32(_) => 90,
-                    _ => 60,
+                    Operation::Tpc(_) => 85,
+                    Operation::Fp32(_) => 39,
+                    _ => 50,
                 });
             }
         }
@@ -1880,50 +1923,26 @@ fn append_pf_swa_nodes_tv(
     let before = nodes.len();
     pipe.finish(nodes);
     for _ in before..nodes.len() {
-        est.push(90);
+        est.push(39);
     }
-    push_est(
-        nodes,
-        est,
-        row_pipe::combine_vp(b, rk, PF_M_ATTN, PF_UNITS, 1, tv.swa_part, tv.swa_stats, tv.swa_out)?,
-        450,
-    );
-    append_pf_gate_nodes_tv(nodes, est, b, bound, slots, texts, layout, tv, layer, tv.swa_out, gated)
+    Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn append_pf_swa_nodes(
-    nodes: &mut Vec<Node>,
-    b: &DagBinder<'_>,
-    bound: &Bound<'_>,
-    rk: &RowPageKernels<'_>,
-    slots: Slots,
-    texts: &Texts,
-    layout: &ModelLayout,
-    layer: usize,
-    layer_in_group: usize,
-) -> Result<()> {
-    let pg = &layout.pages;
-    let pf = &layout.prefill;
-    let tv = PfTileView {
-        pf: *pf,
-        f8: fp8_ctx(slots, layout, |l| l.prefill),
-        swa_scores: pg.pf_swa_scores,
-        swa_probs: pg.pf_swa_probs,
-        swa_part: pg.pf_swa_part[layer_in_group],
-        swa_stats: pg.pf_swa_stats[layer_in_group],
-        swa_out: pg.pf_swa_out[layer_in_group],
-        full_q_grouped: pf.q_grouped,
-    };
-    let mut est = Vec::new();
-    append_pf_swa_nodes_tv(nodes, &mut est, b, bound, rk, slots, texts, layout, &tv, layer, |s| {
-        match &layout.fp8 {
-            Some(f) => f.pf_ao_swa_sub_slot(layer_in_group, s),
-            None => pf.ao_swa_sub_slot(layer_in_group, s),
-        }
-    })
+/// Block `j` of the MLP's columns, of a weight in `[N, K]` order or of the buffer its products fill one after another.
+fn mlp_block(all: Span, j: usize) -> Result<Span> {
+    let bytes = all.bytes() / PF_MLP_BLOCKS as u64;
+    Ok(all.subspan(j as u64 * bytes, bytes)?)
 }
 
+/// Whether the last kernel of `layer` may also make the input norm of the layer above. Not where steering follows the layer: the
+/// one above reads the steered rows.
+fn ends_with_next_norm(steer: Option<(&SteerKernel, usize, &SteerSpans)>, layer: usize) -> bool {
+    steer.is_none_or(|(_, steered, _)| steered != layer)
+}
+
+/// The output projection and the MLP of a layer. `next`: the layer whose projections follow in the same program; the last norm
+/// here is then its input norm (`append_pf_pre_gemms_tv` with `normed`). Returns the copy for the drafter, if the layer is one
+/// it reads: nothing in the program waits for it, so an edge to it is needed before a write to the layer's output.
 #[allow(clippy::too_many_arguments)]
 fn append_pf_post_nodes_tv(
     nodes: &mut Vec<Node>,
@@ -1936,119 +1955,64 @@ fn append_pf_post_nodes_tv(
     steer: Option<(&SteerKernel, usize, &SteerSpans)>,
     tv: &PfTileView,
     layer: usize,
-    ao_in: Span,
-) -> Result<()> {
+    next: Option<usize>,
+) -> Result<Option<usize>> {
     let ls = &layout.layers[layer];
     let f8 = tv.f8;
     let fp8 = f8.is_some();
     let unit = if fp8 { 1 } else { 2 };
     let pf = &tv.pf;
     let (inp, mid, out) = pf.layer_io(layer);
-    push_prods_est(
-        nodes,
-        est,
-        Dense::proj(fp8, PREFILL_ROWS, Q_DIM, HIDDEN).products([ao_in, ls.o_proj, pf.o_buf])?,
-        400 * unit,
-    );
-    let a1 = texts.programs[slots.pf_post_norm_add].args(&[pf.o_buf, ls.post_attn_norm, inp, mid])?;
-    push_est(nodes, est, Operation::Tpc(bound.launch(b, slots.pf_post_norm_add, &a1)?), 600);
-    let a2 = scaled_op(
-        b,
-        bound,
-        texts,
-        slots.pf_rmsnorm,
-        f8.map(|f| f.0.pf_norm_mlp),
-        [mid, ls.pre_ff_norm],
-        ls.scale,
-        f8_in(f8, |a| a.nrm_b, pf.nrm_b),
-    )?;
-    push_est(nodes, est, a2, 500);
-    push_prods_est(
-        nodes,
-        est,
-        Dense::proj(fp8, PREFILL_ROWS, HIDDEN, INTER)
-            .products([f8_in(f8, |a| a.nrm_b, pf.nrm_b), ls.mlp_gate, pf.mlp_gate])?,
-        1400 * unit,
-    );
-    push_prods_est(
-        nodes,
-        est,
-        Dense::proj(fp8, PREFILL_ROWS, HIDDEN, INTER)
-            .products([f8_in(f8, |a| a.nrm_b, pf.nrm_b), ls.mlp_up, pf.mlp_up])?,
-        1400 * unit,
-    );
-    let a3 = scaled_op(
-        b,
-        bound,
-        texts,
-        slots.pf_swiglu,
-        f8.map(|f| f.0.pf_swiglu),
-        [pf.mlp_gate, pf.mlp_up],
-        ls.scale,
-        f8_in(f8, |a| a.act, pf.mlp_act),
-    )?;
-    push_est(nodes, est, a3, 1000);
-    push_prods_est(
-        nodes,
-        est,
-        Dense::proj(fp8, PREFILL_ROWS, INTER, HIDDEN)
-            .products([f8_in(f8, |a| a.act, pf.mlp_act), ls.mlp_down, pf.mlp_down])?,
-        1400 * unit,
-    );
-    let a4 = texts.programs[slots.pf_post_norm_add].args(&[pf.mlp_down, ls.post_ff_norm, mid, out])?;
-    push_est(nodes, est, Operation::Tpc(bound.launch(b, slots.pf_post_norm_add, &a4)?), 600);
-    let final_out = match steer {
-        Some((sk, sl, st)) if sl == layer => {
-            let steer_out = pf.steer.ok_or("missing prefill steer span")?.1;
-            push_est(
-                nodes,
-                est,
-                sk.launch(b, [out, st.r, st.doses, steer_out], HIDDEN, PREFILL_ROWS, 1)?,
-                150,
-            );
+    let mlp_in = f8_in(f8, |a| a.nrm_b, pf.nrm_b);
+    let act = f8_in(f8, |a| a.act, pf.mlp_act);
+    let dense = |nodes: &mut Vec<Node>, est: &mut Vec<u32>, k, n, spans, time: u32| -> Result<()> {
+        push_prods_est(nodes, est, Dense::proj(fp8, PREFILL_ROWS, k, n).products(spans)?, time * unit);
+        Ok(())
+    };
+    dense(nodes, est, Q_DIM, HIDDEN, [tv.ao_in(), ls.o_proj, pf.o_buf], 353)?;
+    let ends = EndKernels { b, bound, texts, bf16: slots.ends, fp8: f8.map(|f| f.0.ends), rows: Rows::Tile };
+    push_est(nodes, est, ends.resnorm(false, [pf.o_buf, ls.post_attn_norm, inp, ls.pre_ff_norm], ls.scale, [mid, mlp_in])?, 156);
+    let mut before = None;
+    for j in 0..PF_MLP_BLOCKS {
+        let ins = [mlp_block(pf.mlp_gate, j)?, mlp_block(pf.mlp_up, j)?];
+        for (weights, out) in [ls.mlp_gate, ls.mlp_up].into_iter().zip(ins) {
+            dense(nodes, est, HIDDEN, PF_MLP_BLOCK, [mlp_in, mlp_block(weights, j)?, out], 563)?;
+        }
+        let swiglu = f8.map(|f| f.0.pf_swiglu[j]);
+        push_est(nodes, est, scaled_op(b, bound, texts, slots.pf_swiglu[j], swiglu, &ins, ls.scale, &[act])?, 168);
+        let id = nodes.len() - 1;
+        nodes[id].after.extend(before.replace(id));
+    }
+    dense(nodes, est, INTER, HIDDEN, [act, ls.mlp_down, pf.mlp_down], 1654)?;
+    if let Some(n) = next.filter(|_| ends_with_next_norm(steer, layer)) {
+        let above = &layout.layers[n];
+        let input = f8_in(f8, |a| a.nrm_a, pf.nrm_a);
+        push_est(nodes, est, ends.resnorm(true, [pf.mlp_down, ls.post_ff_norm, mid, above.in_norm], above.scale, [out, input])?, 156);
+    } else {
+        let args = texts.programs[slots.pf_post_norm_add].args(&[pf.mlp_down, ls.post_ff_norm, mid, out])?;
+        push_est(nodes, est, Operation::Tpc(bound.launch(b, slots.pf_post_norm_add, &args)?), 266);
+    }
+    let out = match steer {
+        Some((kernel, steered, at)) if steered == layer => {
+            let (_, steer_out) = pf.steer.ok_or("missing prefill steer span")?;
+            push_est(nodes, est, kernel.launch(b, [out, at.r, at.doses, steer_out], HIDDEN, PREFILL_ROWS, 1)?, 150);
             steer_out
         }
         _ => out,
     };
-    if let Some(tap_idx) = TAP_LAYERS.iter().position(|&l| l == layer) {
-        let slice_bytes = u64::from(HIDDEN) * u64::from(PREFILL_ROWS) * 2;
-        let dst = pf.taps_cat.subspan(tap_idx as u64 * slice_bytes, slice_bytes)?;
-        let a5 = texts.programs[slots.pf_copy].args(&[final_out, dst])?;
-        push_est(nodes, est, Operation::Tpc(bound.launch(b, slots.pf_copy, &a5)?), 200);
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn append_pf_post_nodes(
-    nodes: &mut Vec<Node>,
-    b: &DagBinder<'_>,
-    bound: &Bound<'_>,
-    slots: Slots,
-    texts: &Texts,
-    layout: &ModelLayout,
-    steer: Option<(&SteerKernel, usize, &SteerSpans)>,
-    layer: usize,
-    ao_in: Span,
-) -> Result<()> {
-    let pg = &layout.pages;
-    let tv = PfTileView {
-        pf: layout.prefill,
-        f8: fp8_ctx(slots, layout, |l| l.prefill),
-        swa_scores: pg.pf_swa_scores,
-        swa_probs: pg.pf_swa_probs,
-        swa_part: pg.pf_swa_part[0],
-        swa_stats: pg.pf_swa_stats[0],
-        swa_out: pg.pf_swa_out[0],
-        full_q_grouped: layout.prefill.q_grouped,
+    let Some(tap_idx) = TAP_LAYERS.iter().position(|&l| l == layer) else {
+        return Ok(None);
     };
-    let mut est = Vec::new();
-    append_pf_post_nodes_tv(nodes, &mut est, b, bound, slots, texts, layout, steer, &tv, layer, ao_in)
+    let slice_bytes = u64::from(HIDDEN) * u64::from(PREFILL_ROWS) * 2;
+    let dst = pf.taps_cat.subspan(tap_idx as u64 * slice_bytes, slice_bytes)?;
+    let args = texts.programs[slots.pf_copy].args(&[out, dst])?;
+    push_est(nodes, est, Operation::Tpc(bound.launch(b, slots.pf_copy, &args)?), 100);
+    Ok(Some(nodes.len() - 1))
 }
 
-/// One 512-row prefill page program (`pages` pages, `1..=4`, of 16 units each) using 32 MiB SRAM
-/// score/prob ping-pong slots, reading directly in place (`src = Some((layer, chunk))`) or from
-/// eDMA staging (`src = None`), and folding online into `(pf_ao_acc, pf_stats_acc)`.
+/// One 512-row prefill page program (`pages` pages, `1..=4`, of 16 units each) on the SRAM score and
+/// weight slots, reading directly in place (`src = Some((layer, chunk))`) or from eDMA staging
+/// (`src = None`), and folding online into `(pf_ao_acc, pf_stats_acc)`.
 fn prepare_pf_pages_dag(
     session: &mut DagSession,
     rk: &RowPageKernels<'_>,
@@ -2057,72 +2021,85 @@ fn prepare_pf_pages_dag(
     pages: usize,
     first: bool,
 ) -> Result<PreparedDag> {
-    let pf = &layout.prefill;
-    let pg = &layout.pages;
-    let reuse = vec![
-        pg.pf_scores[0],
-        pg.pf_scores[1],
-        pg.pf_probs[0],
-        pg.pf_probs[1],
-    ];
+    let reuse: Vec<Span> = layout.pages.pf_slots.all().collect();
     let what = match src {
         Some((l, c)) => format!("pf_pages(l={l},c={c},p={pages},first={first})"),
         None => format!("pf_pages_staged(p={pages},first={first})"),
     };
     Ok(session.prepare_tiled_windows_reusing(&reuse, |b| {
-        let mut pipe = RowPipeline::new(rk, PF_M_ATTN, HEAD_DIM, pg.pf_scores, pg.pf_probs)?;
-        let mut nodes = Vec::with_capacity(pages * (PF_UNITS as usize * 3 + 1) + 1);
-        let cur_span = match src {
-            Some((_, c)) => pg.group_cursor(c)?,
-            None => pg.stage_cursor_scalar()?,
-        };
-        for page in 0..pages {
-            let v_page = match src {
-                Some((l, c)) => layout.layers[l].v_page(c, page)?,
-                None => pg.stage_v_page(page)?,
-            };
-            for s in 0..PF_SUBS {
-                for head in 0..N_KV_HEADS as usize {
-                    let k_page = match src {
-                        Some((l, c)) => layout.layers[l].k_page(c, head, page)?,
-                        None => pg.stage_k_page(head, page)?,
-                    };
-                    let unit = s as u32 * N_KV_HEADS + head as u32;
-                    pipe.unit(b, &mut nodes, &RowUnit {
-                        queries: pf_unit_queries(pf, s, head)?,
-                        keys: k_page,
-                        key_rows: PF_PAGE,
-                        values_pair: v_page,
-                        partial: pg.pf_part_unit(page, unit)?,
-                        stats: pg.pf_stats_unit(page, unit)?,
-                        mask: RowMask::Causal {
-                            cursor: cur_span,
-                            block_t: PF_SUB,
-                            coff: s as u32 * PF_SUB,
-                            pbase: page as u32 * PF_PAGE,
-                        },
-                    }, None, None)?;
-                }
-            }
-        }
-        pipe.finish(&mut nodes);
-        nodes.push(Node {
-            op: row_pipe::combine_vp_acc(
-                b,
-                rk,
-                PF_M_ATTN,
-                PF_UNITS,
-                pages as u32,
-                first,
-                pg.pf_part_view(pages)?,
-                pg.pf_stats_view(pages)?,
-                pg.pf_ao_acc,
-                pg.pf_stats_acc,
-            )?,
-            after: vec![],
-        });
+        let nodes = pf_page_nodes(b, rk, layout, src, pages, first)?;
         Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what)?, direct_trace::skip()?))
     }).map_err(|e| format!("{what} prep: {e}"))?)
+}
+
+/// The operations of [`prepare_pf_pages_dag`].
+fn pf_page_nodes(
+    b: &DagBinder<'_>,
+    rk: &RowPageKernels<'_>,
+    layout: &ModelLayout,
+    src: Option<(usize, usize)>,
+    pages: usize,
+    first: bool,
+) -> Result<Vec<Node>> {
+    if layout.values8 {
+        pf_page_nodes_on::<PF_SLOTS8>(b, rk, layout, src, pages, first)
+    } else {
+        pf_page_nodes_on::<PF_SLOTS>(b, rk, layout, src, pages, first)
+    }
+}
+
+/// [`pf_page_nodes`] on the first `SLOTS` score and weight slots. One merge adds up a row's pages in their order, after the last
+/// unit: several smaller ones beside the units cost more time in launches than they save.
+fn pf_page_nodes_on<const SLOTS: usize>(
+    b: &DagBinder<'_>,
+    rk: &RowPageKernels<'_>,
+    layout: &ModelLayout,
+    src: Option<(usize, usize)>,
+    pages: usize,
+    first: bool,
+) -> Result<Vec<Node>> {
+    let pf = &layout.prefill;
+    let pg = &layout.pages;
+    let [scores, probs] = pg.pf_slots.first::<SLOTS>();
+    let mut pipe = RowPipeline::new(rk, PF_M_ATTN, HEAD_DIM, scores, probs)?;
+    let mut nodes = Vec::with_capacity(pages * PF_UNITS as usize * 3 + 1);
+    let cur_span = match src {
+        Some((_, c)) => pg.group_cursor(c)?,
+        None => pg.stage_cursor_scalar()?,
+    };
+    for page in 0..pages {
+        let v_page = match src {
+            Some((l, c)) => layout.layers[l].v_page(c, page)?,
+            None => pg.stage_v_page(page)?,
+        };
+        for unit in 0..PF_UNITS {
+            let (s, head) = ((unit / N_KV_HEADS) as usize, (unit % N_KV_HEADS) as usize);
+            let k_page = match src {
+                Some((l, c)) => layout.layers[l].k_page(c, head, page)?,
+                None => pg.stage_k_page(head, page)?,
+            };
+            pipe.unit(b, &mut nodes, &RowUnit {
+                queries: pf_unit_queries(pf, s, head)?,
+                keys: k_page,
+                key_rows: PF_PAGE,
+                values_pair: v_page,
+                partial: pg.pf_part_unit(page, unit)?,
+                stats: pg.pf_stats_unit(page, unit)?,
+                mask: RowMask::Causal {
+                    cursor: cur_span,
+                    block_t: PF_SUB,
+                    coff: s as u32 * PF_SUB,
+                    pbase: page as u32 * PF_PAGE,
+                },
+                block: None,
+            }, None, None)?;
+        }
+    }
+    pipe.finish(&mut nodes);
+    let [part, stats, acc, stats_acc] = pg.pf_merge(pages)?;
+    let op = row_pipe::combine_vp_acc(b, rk, PF_M_ATTN, PF_UNITS, pages as u32, first, part, stats, acc, stats_acc)?;
+    nodes.push(Node { op, after: vec![] });
+    Ok(nodes)
 }
 
 /// 3-node eDMA stage DAGs for chunks `1..kv_chunks` of every full layer (copies K chunk,
@@ -2170,8 +2147,6 @@ pub(super) fn prepare_prefill_dags_with(
     let pf_reuse = pf_scratch_reuse(layout);
     let n_groups = N_LAYERS / 4;
     let inplace = (layout.kv_chunks as usize).min(INPLACE_CHUNKS);
-    let pf = &layout.prefill;
-    let pg = &layout.pages;
 
     let mut pf_group_pre = Vec::with_capacity(n_groups);
     let mut pf_post = Vec::with_capacity(n_groups);
@@ -2182,43 +2157,34 @@ pub(super) fn prepare_prefill_dags_with(
         let base_l = 4 * g;
         let full_l = base_l + PF_SWA_FUSED;
         pf_group_pre.push(session.prepare_tiled_windows_reusing(&pf_reuse, |b| {
-            let mut nodes = Vec::with_capacity(256);
+            let (mut nodes, mut est) = (Vec::with_capacity(256), Vec::with_capacity(256));
             let mut marks = Vec::new();
-            let mut prev_tail: Option<usize> = None;
-            for (idx, l) in (base_l..full_l).enumerate() {
+            let mut copied: Option<usize> = None;
+            for l in base_l..=full_l {
                 let start = nodes.len();
+                let tv = PfTileView::single(slots, layout, if l < full_l { l - base_l } else { 0 });
                 marks.push((start, format!("layer {l} projections")));
-                append_pf_pre_nodes(&mut nodes, b, bound, slots, texts, layout, l)?;
-                if let Some(t) = prev_tail { nodes[start].after.push(t); }
+                append_pf_pre_gemms_tv(&mut nodes, &mut est, b, bound, slots, texts, layout, &tv, l, l > base_l && ends_with_next_norm(steer, l - 1))?;
+                // the layers above write the buffer the drafter's copy reads again
+                nodes[start].after.extend(copied.take());
+                append_pf_attn_prep_tv(&mut nodes, &mut est, b, bound, slots, texts, layout, &tv, l)?;
+                if l == full_l {
+                    break;
+                }
                 marks.push((nodes.len(), format!("layer {l} window attention")));
-                append_pf_swa_nodes(&mut nodes, b, bound, rk, slots, texts, layout, l, idx)?;
-                let ao_in = layout.fp8.map_or(pf.ao_flat_swa[idx], |f| f.pf_ao_swa[idx]);
+                append_pf_swa_nodes_tv(&mut nodes, &mut est, b, bound, rk, slots, texts, layout, &tv, l)?;
                 marks.push((nodes.len(), format!("layer {l} output and MLP")));
-                append_pf_post_nodes(&mut nodes, b, bound, slots, texts, layout, steer, l, ao_in)?;
-                prev_tail = Some(nodes.len() - 1);
+                copied = append_pf_post_nodes_tv(&mut nodes, &mut est, b, bound, slots, texts, layout, steer, &tv, l, Some(l + 1))?;
             }
-            let start = nodes.len();
-            marks.push((start, format!("layer {full_l} projections")));
-            append_pf_pre_nodes(&mut nodes, b, bound, slots, texts, layout, full_l)?;
-            if let Some(t) = prev_tail { nodes[start].after.push(t); }
             Ok(direct_trace::thin(direct_trace::edges(b, nodes, &pf_reuse, &marks, &format!("pf_group_pre[{g}]"))?, skip))
         }).map_err(|e| format!("pf_group_pre[{g}] prep: {e}"))?);
 
-        let f8 = fp8_ctx(slots, layout, |l| l.prefill);
-        let pf_ao_in = f8_in(f8, |a| a.ao, pf.ao_flat);
         pf_post.push(session.prepare_tiled_windows_reusing(&pf_reuse, |b| {
-            let mut nodes = Vec::with_capacity(32);
-            nodes.push(Node {
-                op: row_pipe::combine_finish(b, rk, PF_M_ATTN, PF_UNITS, pg.pf_ao_acc, pg.pf_stats_acc, pg.pf_out)?,
-                after: vec![],
-            });
-            let mut marks = vec![(0, "the attention finish".to_string()), (1, "the attention gate".to_string())];
-            append_pf_gate_nodes(&mut nodes, b, bound, slots, texts, layout, full_l, pg.pf_out, |s| match &layout.fp8 {
-                Some(f) => f.pf_ao_sub(s),
-                None => pf.ao_sub(s),
-            })?;
-            marks.push((nodes.len(), "the output and MLP".to_string()));
-            append_pf_post_nodes(&mut nodes, b, bound, slots, texts, layout, steer, full_l, pf_ao_in)?;
+            let (mut nodes, mut est) = (Vec::with_capacity(32), Vec::with_capacity(32));
+            let tv = PfTileView::single(slots, layout, 0);
+            append_pf_attn_out_tv(&mut nodes, &mut est, b, bound, slots, texts, layout, &tv, full_l)?;
+            append_pf_post_nodes_tv(&mut nodes, &mut est, b, bound, slots, texts, layout, steer, &tv, full_l, None)?;
+            let marks = vec![(0, "the end of the attention".to_string()), (1, "the output and MLP".to_string())];
             Ok(direct_trace::thin(direct_trace::edges(b, nodes, &pf_reuse, &marks, &format!("pf_post[{g}]"))?, skip))
         }).map_err(|e| format!("pf_post[{g}] prep: {e}"))?);
 
@@ -2265,7 +2231,7 @@ fn build_pf_pre_only_stream(
 ) -> Result<(Vec<Node>, Vec<u32>)> {
     let mut nodes = Vec::with_capacity(16);
     let mut est = Vec::with_capacity(16);
-    append_pf_pre_gemms_tv(&mut nodes, &mut est, b, bound, slots, texts, layout, tv, layer)?;
+    append_pf_pre_gemms_tv(&mut nodes, &mut est, b, bound, slots, texts, layout, tv, layer, false)?;
     let reuse = tv.dense_reuse();
     let nodes = b
         .with_tiled_reuse(nodes, &reuse)
@@ -2287,7 +2253,7 @@ fn build_pf_swa_attn_stream(
     let mut nodes = Vec::with_capacity(64);
     let mut est = Vec::with_capacity(64);
     append_pf_attn_prep_tv(&mut nodes, &mut est, b, bound, slots, texts, layout, tv, layer)?;
-    append_pf_swa_nodes_tv(&mut nodes, &mut est, b, bound, rk, slots, texts, layout, tv, layer, |s| tv.ao_sub(s))?;
+    append_pf_swa_nodes_tv(&mut nodes, &mut est, b, bound, rk, slots, texts, layout, tv, layer)?;
     let reuse = tv.swa_reuse();
     let nodes = b
         .with_tiled_reuse(nodes, &reuse)
@@ -2295,6 +2261,8 @@ fn build_pf_swa_attn_stream(
     Ok((nodes, est))
 }
 
+/// The end of layer `post_l` (of a full layer from the sums of its pages on) and, with `next`, the projections into that layer's
+/// attention, for a full layer also its queries, keys and values and its page cursors.
 #[allow(clippy::too_many_arguments)]
 fn build_pf_post_next_pre_stream(
     b: &DagBinder<'_>,
@@ -2306,31 +2274,20 @@ fn build_pf_post_next_pre_stream(
     steer: Option<(&SteerKernel, usize, &SteerSpans)>,
     tv: &PfTileView,
     post_l: usize,
-    is_full_post: bool,
-    next_pre_l: Option<usize>,
-    full_prep_l: Option<usize>,
+    next: Option<usize>,
 ) -> Result<(Vec<Node>, Vec<u32>)> {
-    let pg = &layout.pages;
     let mut nodes = Vec::with_capacity(48);
     let mut est = Vec::with_capacity(48);
-    if is_full_post {
-        push_est(
-            &mut nodes,
-            &mut est,
-            row_pipe::combine_finish(b, rk, PF_M_ATTN, PF_UNITS, pg.pf_ao_acc, pg.pf_stats_acc, pg.pf_out)?,
-            300,
-        );
-        append_pf_gate_nodes_tv(&mut nodes, &mut est, b, bound, slots, texts, layout, tv, post_l, pg.pf_out, |s| tv.ao_sub(s))?;
+    if is_full_layer(post_l) {
+        append_pf_attn_out_tv(&mut nodes, &mut est, b, bound, slots, texts, layout, tv, post_l)?;
     }
-    append_pf_post_nodes_tv(&mut nodes, &mut est, b, bound, slots, texts, layout, steer, tv, post_l, tv.ao_in())?;
-    if let Some(next_l) = next_pre_l {
-        let post_tail = nodes.len() - 1;
-        let pre_start = nodes.len();
-        append_pf_pre_gemms_tv(&mut nodes, &mut est, b, bound, slots, texts, layout, tv, next_l)?;
-        nodes[pre_start].after.push(post_tail);
+    // (no buffer is written twice in this program, so the drafter's copy needs no edge)
+    append_pf_post_nodes_tv(&mut nodes, &mut est, b, bound, slots, texts, layout, steer, tv, post_l, next)?;
+    if let Some(l) = next {
+        append_pf_pre_gemms_tv(&mut nodes, &mut est, b, bound, slots, texts, layout, tv, l, ends_with_next_norm(steer, post_l))?;
     }
-    if let Some(fl) = full_prep_l {
-        append_pf_attn_prep_tv(&mut nodes, &mut est, b, bound, slots, texts, layout, tv, fl)?;
+    if let Some(l) = next.filter(|&l| is_full_layer(l)) {
+        append_pf_attn_prep_tv(&mut nodes, &mut est, b, bound, slots, texts, layout, tv, l)?;
         let cur_lines = layout.pages.group_cursors_view(layout.kv_chunks)?;
         push_est(
             &mut nodes,
@@ -2374,109 +2331,43 @@ fn prepare_prefill_pair_dags(
 ) -> Result<PrefillPairDags> {
     let pg = &layout.pages;
     let skip = direct_trace::skip()?;
-    let swa_sz = PagesScratch::PF_SWA_SLOT_BYTES;
-    let (dense0_pf, dense1_pf, dense0_f8, dense1_f8, swa_sram_off) = if let Some(fa) = fp8_a_hbm {
-        let fb = layout.fp8.ok_or("missing fp8 layout")?.prefill_b;
-        let sz_nrm = fa.nrm_a.bytes();
-        let sz_act = fa.act.bytes();
-        let mut off = 0u64;
-        let mut take = |len: u64| -> Result<Span> {
-            let sp = sram_span.subspan(off, len)?;
-            off += len;
-            Ok(sp)
-        };
-        // Slot 0 [0..16.25 MiB): dense A-operands (`ao` stays in HBM across program boundaries).
-        let d0 = Fp8Acts { nrm_a: take(sz_nrm)?, nrm_b: take(sz_nrm)?, ao: fa.ao, act: take(sz_act)? };
-        // Slot 1 [16.25..32.5 MiB): second tile's dense A-operands for `s6` (no SWA in `s6`).
-        let d1 = Fp8Acts { nrm_a: take(sz_nrm)?, nrm_b: take(sz_nrm)?, ao: fb.ao, act: take(sz_act)? };
-        (pf_a_hbm, layout.prefill_b, Some(d0), Some(d1), sz_nrm * 2 + sz_act)
-    } else {
-        let sz_nrm = pf_a_hbm.nrm_a.bytes();
-        let mut off = 0u64;
-        let mut take = |len: u64| -> Result<Span> {
-            let sp = sram_span.subspan(off, len)?;
-            off += len;
-            Ok(sp)
-        };
-        // BF16: `nrm_a + nrm_b` = 13 MiB per slot; `mlp_act` (19.5 MiB) stays in HBM.
-        let mut p0 = pf_a_hbm;
-        p0.nrm_a = take(sz_nrm)?;
-        p0.nrm_b = take(sz_nrm)?;
-        let mut p1 = layout.prefill_b;
-        p1.nrm_a = take(sz_nrm)?;
-        p1.nrm_b = take(sz_nrm)?;
-        (p0, p1, None, None, sz_nrm * 2)
-    };
-    let swa_scores_sram = [
-        sram_span.subspan(swa_sram_off, swa_sz)?,
-        sram_span.subspan(swa_sram_off + swa_sz, swa_sz)?,
+    // The pool: one tile's inputs of the dense products, behind them the other tile's (`s6`) or the window slots, and at the end
+    // both tiles' gated attention outputs, which one program leaves for the next, behind the slots of the page programs between.
+    // TODO(rusty-bends-overhaul): no two of these overlap that are live at once.
+    let tiles = [
+        (pf_a_hbm, fp8_a_hbm, pg.pf_swa_part[0], pg.pf_swa_stats[0]),
+        (layout.prefill_b, layout.fp8.map(|f| f.prefill_b), pg.pf_swa_part_b, pg.pf_swa_stats_b),
     ];
-    let swa_probs_sram = [
-        sram_span.subspan(swa_sram_off + 2 * swa_sz, swa_sz)?,
-        sram_span.subspan(swa_sram_off + 3 * swa_sz, swa_sz)?,
-    ];
-
-    let make_dense_tv = |is_b: bool, slot1: bool| -> PfTileView {
-        let (base_pf, base_f8, swa_part, swa_stats, swa_out) = if !is_b {
-            (pf_a_hbm, fp8_a_hbm, pg.pf_swa_part[0], pg.pf_swa_stats[0], pg.pf_swa_out[0])
-        } else {
-            (layout.prefill_b, layout.fp8.map(|f| f.prefill_b), pg.pf_swa_part_b, pg.pf_swa_stats_b, pg.pf_swa_out_b)
-        };
-        let mut pf = base_pf;
-        let f8 = match (slots.fp8, base_f8) {
-            (Some(fs), Some(bf)) => {
-                let s = if slot1 { dense1_f8.unwrap() } else { dense0_f8.unwrap() };
-                Some((fs, Fp8Acts { nrm_a: s.nrm_a, nrm_b: s.nrm_b, ao: bf.ao, act: s.act }))
-            }
-            _ => {
-                let src = if slot1 { dense1_pf } else { dense0_pf };
-                pf.nrm_a = src.nrm_a;
-                pf.nrm_b = src.nrm_b;
-                None
-            }
-        };
-        PfTileView {
-            pf,
-            f8,
-            swa_scores: pg.pf_swa_scores,
-            swa_probs: pg.pf_swa_probs,
-            swa_part,
-            swa_stats,
-            swa_out,
-            full_q_grouped: layout.prefill.q_grouped,
-        }
+    // (BF16 activations of the MLP stay in HBM)
+    let (nrm, act, ao) = match fp8_a_hbm {
+        Some(f) => (f.nrm_a.bytes(), f.act.bytes(), f.ao.bytes()),
+        None => (pf_a_hbm.nrm_a.bytes(), 0, pf_a_hbm.ao_flat.bytes()),
     };
-    let make_swa_tv = |is_b: bool| -> PfTileView {
-        if !is_b {
-            PfTileView {
-                pf: pf_a_hbm,
-                f8: slots.fp8.zip(fp8_a_hbm),
-                swa_scores: swa_scores_sram,
-                swa_probs: swa_probs_sram,
-                swa_part: pg.pf_swa_part[0],
-                swa_stats: pg.pf_swa_stats[0],
-                swa_out: pg.pf_swa_out[0],
-                full_q_grouped: layout.prefill.q_grouped,
-            }
-        } else {
-            PfTileView {
-                pf: layout.prefill_b,
-                f8: fp8_ctx(slots, layout, |l| l.prefill_b),
-                swa_scores: swa_scores_sram,
-                swa_probs: swa_probs_sram,
-                swa_part: pg.pf_swa_part_b,
-                swa_stats: pg.pf_swa_stats_b,
-                swa_out: pg.pf_swa_out_b,
-                full_q_grouped: layout.prefill.q_grouped,
-            }
+    let dense = 2 * nrm + act;
+    let outputs = sram_span.bytes().checked_sub(2 * ao).ok_or("SRAM pool below a pair's outputs")?;
+    let mut used = dense;
+    let window = PfSlots::new(SWA_RING, layout.values8, |bytes| {
+        used += bytes;
+        Ok(sram_span.subspan(used - bytes, bytes)?)
+    })?;
+    let kept = sram_span.subspan(outputs, 2 * ao)?;
+    if used.max(2 * dense) > outputs || pg.pf_slots.all().any(|s| s.overlaps(kept)) {
+        return Err("the prompt pair's SRAM places overlap".into());
+    }
+    let view = |tile: usize, place: u64| -> Result<PfTileView> {
+        let (mut pf, mut f8, swa_part, swa_stats) = tiles[tile];
+        let at = |off: u64, len: u64| sram_span.subspan(place * dense + off, len);
+        let (nrm_a, nrm_b, ao) = (at(0, nrm)?, at(nrm, nrm)?, kept.subspan(tile as u64 * ao, ao)?);
+        match &mut f8 {
+            Some(f) => *f = Fp8Acts { nrm_a, nrm_b, ao, act: at(2 * nrm, act)? },
+            None => (pf.nrm_a, pf.nrm_b, pf.ao_flat) = (nrm_a, nrm_b, ao),
         }
+        let full_q_grouped = layout.prefill.q_grouped;
+        Ok(PfTileView { pf, f8: slots.fp8.zip(f8), swa_slots: window, swa_part, swa_stats, full_q_grouped })
     };
-
-    let tv_a_d0 = make_dense_tv(false, false);
-    let tv_b_d0 = make_dense_tv(true, false);
-    let tv_b_d1 = make_dense_tv(true, true);
-    let tv_a_swa = make_swa_tv(false);
-    let tv_b_swa = make_swa_tv(true);
+    // (a window stream touches none of the dense inputs)
+    let [tv_a_d0, tv_b_d0, tv_b_d1] = [view(0, 0)?, view(1, 0)?, view(1, 1)?];
+    let [tv_a_swa, tv_b_swa] = [tv_a_d0, tv_b_d0];
 
     let join_reuse = |a: &[Span], b: &[Span]| -> Vec<Span> {
         let mut r = Vec::with_capacity(a.len() + b.len());
@@ -2494,18 +2385,25 @@ fn prepare_prefill_pair_dags(
     let r_ad0_bd1 = join_reuse(&r_a_d0, &r_b_d1);
 
     // (the streams of one tile's window layer and of the other's MLP and projections, for the timing run)
-    let streams = [("window", 0), ("post and pre", 0), ("page finish", 3)];
+    let streams = [("pages", 3), ("window", 0), ("post and pre", 0), ("page finish", 3)];
+    let slab = g2cf_exec::arena::Arena::hbm(layout.base, layout.total_bytes)?.backing();
     for (what, layer) in streams.into_iter().filter(|_| direct_trace::op_prof()) {
         let mut seen = (Vec::new(), Vec::new());
-        let dag = session.prepare(|b| {
+        let dag = session.prepare_tiled_windows_reusing(&[slab, sram_span], |b| {
             seen = match (what, layer) {
+                // (its first units, and the merge at its end)
+                ("pages", l) => {
+                    let mut nodes = pf_page_nodes(b, rk, layout, Some((l, 0)), PF_PAGES, false)?;
+                    nodes.drain(27..nodes.len() - 1);
+                    (nodes, vec![])
+                }
                 ("window", l) => build_pf_swa_attn_stream(b, bound, rk, slots, texts, layout, &tv_a_swa, l)?,
-                (_, l) => build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_b_d0, l, l == 3, Some(l + 1), None)?,
+                (_, l) => build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_b_d0, l, Some(l + 1))?,
             };
             Ok(seen.0[..1].to_vec())
         })?;
         session.release(dag)?;
-        direct_trace::solo(session, what, &seen.0, &seen.1)?;
+        direct_trace::solo(session, what, &seen.0, &seen.1, &[slab, sram_span])?;
     }
 
     let embed_pair = session.prepare(|b| {
@@ -2541,7 +2439,7 @@ fn prepare_prefill_pair_dags(
                 let sb = if g == 0 {
                     build_pf_pre_only_stream(b, bound, slots, texts, layout, &tv_b_d0, 0)?
                 } else {
-                    build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_b_d0, l0 - 1, true, Some(l0), None)?
+                    build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_b_d0, l0 - 1, Some(l0))?
                 };
                 let merged = crate::engine::direct_list::merge_pair(b, [sa, sb], &r_aswa_bd0, score_fn)?;
                 Ok(direct_trace::thin(merged, skip))
@@ -2550,7 +2448,7 @@ fn prepare_prefill_pair_dags(
 
         let s1 = session
             .prepare_tiled_windows_reusing(&r_ad0_bswa, |b| {
-                let sa = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_a_d0, l0, false, Some(l1), None)?;
+                let sa = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_a_d0, l0, Some(l1))?;
                 let sb = build_pf_swa_attn_stream(b, bound, rk, slots, texts, layout, &tv_b_swa, l0)?;
                 let merged = crate::engine::direct_list::merge_pair(b, [sa, sb], &r_ad0_bswa, score_fn)?;
                 Ok(direct_trace::thin(merged, skip))
@@ -2560,7 +2458,7 @@ fn prepare_prefill_pair_dags(
         let s2 = session
             .prepare_tiled_windows_reusing(&r_aswa_bd0, |b| {
                 let sa = build_pf_swa_attn_stream(b, bound, rk, slots, texts, layout, &tv_a_swa, l1)?;
-                let sb = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_b_d0, l0, false, Some(l1), None)?;
+                let sb = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_b_d0, l0, Some(l1))?;
                 let merged = crate::engine::direct_list::merge_pair(b, [sa, sb], &r_aswa_bd0, score_fn)?;
                 Ok(direct_trace::thin(merged, skip))
             })
@@ -2568,7 +2466,7 @@ fn prepare_prefill_pair_dags(
 
         let s3 = session
             .prepare_tiled_windows_reusing(&r_ad0_bswa, |b| {
-                let sa = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_a_d0, l1, false, Some(l2), None)?;
+                let sa = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_a_d0, l1, Some(l2))?;
                 let sb = build_pf_swa_attn_stream(b, bound, rk, slots, texts, layout, &tv_b_swa, l1)?;
                 let merged = crate::engine::direct_list::merge_pair(b, [sa, sb], &r_ad0_bswa, score_fn)?;
                 Ok(direct_trace::thin(merged, skip))
@@ -2578,7 +2476,7 @@ fn prepare_prefill_pair_dags(
         let s4 = session
             .prepare_tiled_windows_reusing(&r_aswa_bd0, |b| {
                 let sa = build_pf_swa_attn_stream(b, bound, rk, slots, texts, layout, &tv_a_swa, l2)?;
-                let sb = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_b_d0, l1, false, Some(l2), None)?;
+                let sb = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_b_d0, l1, Some(l2))?;
                 let merged = crate::engine::direct_list::merge_pair(b, [sa, sb], &r_aswa_bd0, score_fn)?;
                 Ok(direct_trace::thin(merged, skip))
             })
@@ -2586,7 +2484,7 @@ fn prepare_prefill_pair_dags(
 
         let s5 = session
             .prepare_tiled_windows_reusing(&r_ad0_bswa, |b| {
-                let sa = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_a_d0, l2, false, Some(l3), Some(l3))?;
+                let sa = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_a_d0, l2, Some(l3))?;
                 let sb = build_pf_swa_attn_stream(b, bound, rk, slots, texts, layout, &tv_b_swa, l2)?;
                 let merged = crate::engine::direct_list::merge_pair(b, [sa, sb], &r_ad0_bswa, score_fn)?;
                 Ok(direct_trace::thin(merged, skip))
@@ -2596,8 +2494,8 @@ fn prepare_prefill_pair_dags(
         let next_g_l0 = (g + 1 < n_groups).then_some(l3 + 1);
         let s6 = session
             .prepare_tiled_windows_reusing(&r_ad0_bd1, |b| {
-                let sa = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_a_d0, l3, true, next_g_l0, None)?;
-                let sb = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_b_d1, l2, false, Some(l3), Some(l3))?;
+                let sa = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_a_d0, l3, next_g_l0)?;
+                let sb = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_b_d1, l2, Some(l3))?;
                 let merged = crate::engine::direct_list::merge_pair(b, [sa, sb], &r_ad0_bd1, score_fn)?;
                 Ok(direct_trace::thin(merged, skip))
             })
@@ -2607,7 +2505,7 @@ fn prepare_prefill_pair_dags(
     }
 
     let tail_b = session.prepare_tiled_windows_reusing(&r_b_d0, |b| {
-        let (nodes, _) = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_b_d0, N_LAYERS - 1, true, None, None)?;
+        let (nodes, _) = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_b_d0, N_LAYERS - 1, None)?;
         Ok(direct_trace::thin(nodes, skip))
     })?;
 
@@ -2619,11 +2517,14 @@ fn prepare_prefill_pair_dags(
     })
 }
 
-/// One 44.5 MiB SRAM pool aliased across disjoint program classes, and `layout`'s prefill dense
+/// One SRAM pool of 44.5 MiB or a little more, aliased across disjoint program classes, and `layout`'s prefill dense
 /// A-operands and attention slots repointed into it:
-/// - single-tile prefill dense A-operands (pf_group_pre / pf_post): BF16 44.5 MiB, FP8 22.25 MiB + 20 MiB SWA;
-/// - paired prefill SWA attention (disjoint PrefillPairDags, BF16 & FP8): 40 MiB [0..40M) (20 MiB per tile);
-/// - prefill full attention (disjoint pf_pages DAGs, BF16 & FP8): 32 MiB [0..32M) scores/probs;
+/// - single-tile prefill dense A-operands (pf_group_pre / pf_post): BF16 44.5 MiB, FP8 22.25 MiB and behind
+///   them the window slots (22.5 MiB with FP8 values, else 20);
+/// - paired prefill (`prepare_prefill_pair_dags` lays it out): its last 4 MiB (BF16: 8) live across the page
+///   programs between the pairs;
+/// - prefill full attention (disjoint pf_pages DAGs): scores/weights, two slots of BF16 values in 32 MiB
+///   [0..32M), three of FP8 values in 36 MiB [0..36M);
 /// - decode attention (all decode DAGs, disjoint from prefill): 22.25 MiB [0..22.25M) scores/probs/partials/stats.
 /// Every class runs alone, so a batched layout's decode slots may alias the pool's start as well.
 pub(super) fn place_sram(session: &mut DagSession, layout: &mut ModelLayout) -> Result<ResidentBuffer> {
@@ -2635,7 +2536,8 @@ pub(super) fn place_sram(session: &mut DagSession, layout: &mut ModelLayout) -> 
             layout.prefill.ao_flat.bytes(),
         ),
     };
-    let dense_sram = sz_nrm * 2 + sz_act + sz_ao * 3;
+    let window = if layout.fp8.is_some() { PfSlots::total(SWA_RING, layout.values8) } else { 0 };
+    let dense_sram = sz_nrm * 2 + sz_act + sz_ao * 3 + window;
     let total_sram = (44 * (1u64 << 20) + 512 * (1u64 << 10)).max(dense_sram);
     let sram = session.alloc_sram_aligned(total_sram, 128)?;
     let mut off = 0u64;
@@ -2650,10 +2552,7 @@ pub(super) fn place_sram(session: &mut DagSession, layout: &mut ModelLayout) -> 
         f.prefill.act = take(sz_act)?;
         f.pf_ao_swa = [take(sz_ao)?, take(sz_ao)?, take(sz_ao)?];
         f.prefill.ao = f.pf_ao_swa[0];
-        // FP8 leaves [22.25..44.5 MiB) free during pf_group_pre -> put SWA scores/probs in SRAM!
-        let swa_sz = PagesScratch::PF_SWA_SLOT_BYTES;
-        layout.pages.pf_swa_scores = [take(swa_sz)?, take(swa_sz)?];
-        layout.pages.pf_swa_probs = [take(swa_sz)?, take(swa_sz)?];
+        layout.pages.pf_swa_slots = PfSlots::new(SWA_RING, layout.values8, &mut take)?;
     } else {
         layout.prefill.nrm_a = take(sz_nrm)?;
         layout.prefill.nrm_b = take(sz_nrm)?;
@@ -2663,16 +2562,12 @@ pub(super) fn place_sram(session: &mut DagSession, layout: &mut ModelLayout) -> 
         layout.prefill.ao_flat_swa[2] = take(sz_ao)?;
         layout.prefill.ao_flat = layout.prefill.ao_flat_swa[0];
     }
-    // Alias [0..32 MiB) for disjoint prefill full-attention page DAGs (both BF16 & FP8).
+    // Alias the start of the pool for the disjoint prefill full-attention page DAGs.
     let mut pf_off = 0u64;
-    let mut take_pf = |len: u64| -> Result<Span> {
-        let sp = sram.span().subspan(pf_off, len)?;
+    layout.pages.pf_slots = PfSlots::new(PF_PAGE, layout.values8, |len| {
         pf_off += len;
-        Ok(sp)
-    };
-    let pf_sz = PagesScratch::PF_SLOT_BYTES;
-    layout.pages.pf_scores = [take_pf(pf_sz)?, take_pf(pf_sz)?];
-    layout.pages.pf_probs = [take_pf(pf_sz)?, take_pf(pf_sz)?];
+        Ok(sram.span().subspan(pf_off - len, len)?)
+    })?;
 
     // Alias [0..22.25 MiB) for decode attention (scores, probs, 4-chunk partials/stats, 3-layer SWA partials/stats).
     let mut dec_off = 0u64;
@@ -2843,6 +2738,8 @@ pub(super) struct ResidentModel {
     taps: Option<Taps>,
     /// Optional activation steering runtime (`--steer`).
     steer: Option<SteerRuntime>,
+    /// Tokens of this request taken from the list of their row's best scores, and from the whole row.
+    pub(super) picked: [u64; 2],
 }
 
 /// How a load opens its session for the shared taps.
@@ -3065,8 +2962,13 @@ impl ResidentModel {
             .map(|(k, st)| (k, st.layer, &st.spans));
 
         live.set_phase("loading", "preparing Direct-SCAL programs");
-        let readout_dag = session
-            .prepare_tiled_mixed_pipeline(|b| build_readout_nodes(b, &bound, slots, &texts, &layout))?;
+        let logits = [layout.scratch.logits_out];
+        let readout_dag = session.prepare_tiled_windows_reusing(&logits, |b| {
+            Ok(direct_trace::edges(b, build_readout_nodes(b, &bound, slots, &texts, &layout)?, &logits, &[], "readout")?)
+        })?;
+        for block in [false, true].into_iter().filter(|_| direct_trace::op_prof()) {
+            time_decode_ops(&mut session, &bound, &row_kernels, slots, &texts, &layout, block, sram.span())?;
+        }
         let t1_plan = prepare_decode_plan(&mut session, &bound, &row_kernels, slots, &texts, &layout, steer_bind, false)?;
         let fp_t1 = session.command_footprint();
         eprintln!(
@@ -3159,6 +3061,9 @@ impl ResidentModel {
 
         let draft_dags = if with_draft {
             let sk = select_kernels.as_ref().ok_or("missing on-card selector kernels")?;
+            if direct_trace::op_prof() {
+                super::spec::time_draft_ops(&mut session, &bound, sk, slots, &texts, &layout, draft_scale, draft_lm_kb, sram.span())?;
+            }
             Some(super::spec::prepare_draft_dags(
                 &mut session,
                 &bound,
@@ -3193,6 +3098,7 @@ impl ResidentModel {
             draft_dags,
             taps,
             steer: steer_rt,
+            picked: [0; 2],
         };
         if let Some(v) = std::env::var_os("GAUDIUM_MG_PF_PROF") {
             let bases = crate::engine::direct_trace::bases(&v.to_string_lossy());
@@ -3268,6 +3174,35 @@ impl ResidentModel {
         self.steer.as_ref().is_some_and(|s| s.is_dirty(0))
     }
 
+    pub(super) fn steer_current_dose(&self) -> f32 {
+        self.steer.as_ref().map_or(0.0, |s| s.current_dose(0))
+    }
+
+    /// Evaluates the `Mode::Auto` prompt-boundary verdict on one unsteered BF16 residual row
+    /// (`src`: 0 = prefill A `pf_out`, 1 = prefill B `pf_b_out`, 2 = block `block_raw`, 3 = `t1_raw`).
+    /// If armed with a non-zero dose, writes `verdict.dose` into lane 0's dose cell and returns
+    /// `(verdict, fixed_dose_mark)`.
+    pub(super) fn steer_eval_auto(
+        &mut self,
+        reading: Option<usize>,
+        src: u8,
+        row_in_src: usize,
+    ) -> Result<(direct_steer::AutoVerdict, Option<crate::engine::qwen3::prefix_cache::ImageId>)> {
+        let st = self.layout.steer.ok_or("Muse Glimmer steering layout missing")?;
+        let row_bytes = u64::from(HIDDEN) * 2;
+        let base_span = match src {
+            0 => self.layout.prefill.steer.ok_or("Muse Glimmer prefill A steer buffer missing")?.1,
+            1 => self.layout.prefill_b.steer.ok_or("Muse Glimmer prefill B steer buffer missing")?.1,
+            2 => st.block_raw,
+            3 => st.t1_raw,
+            _ => return Err("invalid Muse Glimmer auto steer source".into()),
+        };
+        let off = self.layout.offset(base_span) + (row_in_src as u64) * row_bytes;
+        let raw = self.session.download_range(self.hbm, off, row_bytes)?;
+        let rt = self.steer.as_mut().ok_or("Muse Glimmer steering runtime missing")?;
+        Ok(rt.eval_auto_verdict(&mut self.session, 0, reading, &raw)?)
+    }
+
     /// When `GAUDIUM_STEER_VERIFY=1`, read back the unsteered input and steered output at the
     /// steering layer after a drained step and check every BF16 element against host arithmetic.
     pub(super) fn verify_steer_step(&mut self, rows: usize, block: bool) -> Result<()> {
@@ -3311,36 +3246,36 @@ impl ResidentModel {
         }
     }
 
-    pub(super) fn block_pass(
-        &mut self,
-        tokens: &[u32; ROWS as usize],
-        base: u32,
-        readout: bool,
-    ) -> Result<()> {
-        self.block_pass_embed(tokens, base, readout, &[])
+    /// Upload what the programs of a block read from the host: its tokens, the position of its first row, and where its rows stand
+    /// and what they see.
+    // TODO(rusty-bends-overhaul): the three spans lie one behind the other with nothing between them but the padding of their lines.
+    fn put_block(&mut self, block: &BlockRows, base: u32) -> Result<()> {
+        let sc = &self.layout.block;
+        let (tokens, table) = (block.tokens.map(|t| (t as i32).to_le_bytes()), block.table());
+        let mut raw = Vec::with_capacity(3 * CACHE_LINE as usize);
+        for (span, bytes) in [(sc.tok_ids, tokens.as_flattened()), (sc.cursor, &(base as i32).to_le_bytes()), (sc.rows, &table)] {
+            let at = span.address().checked_sub(sc.tok_ids.address()).filter(|&at| at >= raw.len() as u64 && at < raw.len() as u64 + CACHE_LINE);
+            raw.resize(at.ok_or("a block's inputs lie apart")? as usize, 0);
+            raw.extend_from_slice(bytes);
+        }
+        Ok(self.session.upload_range(self.hbm, self.layout.offset(sc.tok_ids), &raw)?)
+    }
+
+    pub(super) fn block_pass(&mut self, block: &BlockRows, base: u32, readout: bool) -> Result<()> {
+        self.block_pass_embed(block, base, readout, &[])
     }
 
     pub(super) fn block_pass_embed(
         &mut self,
-        tokens: &[u32; ROWS as usize],
+        block: &BlockRows,
         base: u32,
         readout: bool,
         embeds: &[(u32, &[u16])],
     ) -> Result<()> {
         let end = verifier_end(base, self.layout.max_kv_tokens())?;
         self.tap_rewrite();
+        self.put_block(block, base)?;
         let sc = &self.layout.block;
-        let mut ids = [0u8; ROWS as usize * 4];
-        for (i, &t) in tokens.iter().enumerate() {
-            ids[i * 4..(i + 1) * 4].copy_from_slice(&(t as i32).to_le_bytes());
-        }
-        self.session
-            .upload_range(self.hbm, self.layout.offset(sc.tok_ids), &ids)?;
-        self.session.upload_range(
-            self.hbm,
-            self.layout.offset(sc.cursor),
-            &(base as i32).to_le_bytes(),
-        )?;
         let plan = self
             .block_plan
             .as_ref()
@@ -3370,14 +3305,8 @@ impl ResidentModel {
             return Err("FP8 calibration measures the BF16 weights".into());
         }
         let end = verifier_end(base, self.layout.max_kv_tokens())?;
+        self.put_block(&BlockRows::chain(*tokens), base)?;
         let sc = self.layout.block.clone();
-        let mut ids = [0u8; ROWS as usize * 4];
-        for (i, &t) in tokens.iter().enumerate() {
-            ids[i * 4..(i + 1) * 4].copy_from_slice(&(t as i32).to_le_bytes());
-        }
-        self.session.upload_range(self.hbm, self.layout.offset(sc.tok_ids), &ids)?;
-        self.session
-            .upload_range(self.hbm, self.layout.offset(sc.cursor), &(base as i32).to_le_bytes())?;
         let plan = self.block_plan.as_ref().ok_or("block DAGs not prepared")?;
         self.session.run_sequence(&[&plan.embed])?;
         upload_rows(&mut self.session, self.hbm, self.layout.offset(sc.res_a), ROWS, embeds)?;
@@ -3406,26 +3335,6 @@ impl ResidentModel {
             cal.fold(&mut self.session, self.hbm, &sites.collect::<std::result::Result<Vec<_>, _>>()?, valid)?;
         }
         Ok(())
-    }
-
-    pub(super) fn block_argmax(&mut self) -> Result<[u32; ROWS as usize]> {
-        self.session.audit_sobs()?;
-        let sc = &self.layout.block;
-        let bytes = self.session.download_range(
-            self.hbm,
-            self.layout.offset(sc.argmax_out),
-            (ROWS as usize * 4) as u64,
-        )?;
-        let mut out = [0u32; ROWS as usize];
-        for r in 0..ROWS as usize {
-            out[r] = i32::from_le_bytes([
-                bytes[r * 4],
-                bytes[r * 4 + 1],
-                bytes[r * 4 + 2],
-                bytes[r * 4 + 3],
-            ]) as u32;
-        }
-        Ok(out)
     }
 
     pub(super) fn has_prefill_pair(&self) -> bool {
@@ -3561,8 +3470,6 @@ impl ResidentModel {
     /// Runs before any request: every tile executes on whatever the caches hold, which does
     /// not change the timing, and a prompt overwrites the rows it leaves behind.
     pub(super) fn profile_prefill(&mut self, bases: &[u32]) -> Result<()> {
-        use crate::engine::direct_trace::{capture, Split};
-        use std::collections::BTreeMap;
         let tokens = [1u32; PREFILL_ROWS as usize];
         let max_kv = self.layout.max_kv_tokens();
         for &base in bases {
@@ -3577,73 +3484,13 @@ impl ResidentModel {
             }
             wall.sort_by(f64::total_cmp);
             let programs = pf_programs(&self.prefill_dags, base);
-            // Device start and end of every program and the gaps between them (50 MHz ticks),
-            // with the host's own time around each: [count, span, gap to the one before, host].
-            let mut host: BTreeMap<&str, (u32, f64, f64, f64)> = BTreeMap::new();
-            let dags: Vec<&PreparedDag> = programs.iter().map(|p| p.1).collect();
-            match self.session.run_sequence_traced(&dags) {
-                Ok(seq) => {
-                    for (&(kind, _), run) in programs.iter().zip(&seq.runs) {
-                        let e = host.entry(kind).or_default();
-                        let h = &run.host;
-                        let spent = h.validation + h.mme_setup + h.mme_apply + h.mme_reset + h.encoding + h.submission
-                            + h.counters + h.clear_readback + h.mme_check + h.mme_readback;
-                        e.0 += 1;
-                        if let Some(m) = run.device {
-                            e.1 += m.span_ticks as f64 / 50.0;
-                            e.2 += m.gap_ticks.unwrap_or(0) as f64 / 50.0;
-                        }
-                        e.3 += spent.as_secs_f64() * 1e6;
-                    }
-                    eprintln!("[mg-pf-prof] base={base} marked sequence wall_ms={:.2}", seq.wall.as_secs_f64() * 1e3);
-                }
-                Err(e) => eprintln!("[mg-pf-prof] base={base} no program markers: {e}"),
-            }
-            // Each distinct program is captured once; repeats are scaled by their count.
-            let mut unique: Vec<(&str, &PreparedDag, u64)> = Vec::new();
-            for &(kind, dag) in &programs {
-                match unique.iter_mut().find(|u| std::ptr::eq(u.1, dag)) {
-                    Some(u) => u.2 += 1,
-                    None => unique.push((kind, dag, 1)),
-                }
-            }
             eprintln!(
                 "[mg-pf-prof] base={base} programs={} tile_ms median={:.2} min={:.2}",
                 programs.len(),
                 wall[wall.len() / 2],
                 wall[0]
             );
-            let mut dev: BTreeMap<&str, Split> = BTreeMap::new();
-            let mut shown = std::collections::BTreeSet::new();
-            for (kind, dag, times) in unique {
-                // Not every program can be traced; the host times above still stand.
-                let (split, steps) = match capture(&mut self.session, dag) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        eprintln!("[mg-pf-prof] base={base} {kind}: no device trace: {e}");
-                        continue;
-                    }
-                };
-                dev.entry(kind).or_default().add(&split, times);
-                if shown.insert(kind) {
-                    for s in steps {
-                        eprintln!(
-                            "[mg-pf-step] base={base} {kind} {} {:?} {:.2} {:.2}",
-                            s.engine,
-                            s.nodes,
-                            s.start as f64 / 50.0,
-                            s.end as f64 / 50.0
-                        );
-                    }
-                }
-            }
-            for (kind, (n, span, gap, us)) in &host {
-                let line = format!("[mg-pf-prof] base={base} {kind}: programs={n} device_ms={:.2} gap_ms={:.2} host_ms={:.2}", span / 1e3, gap / 1e3, us / 1e3);
-                match dev.get(kind) {
-                    Some(split) => eprintln!("{line} {split}"),
-                    None => eprintln!("{line}"),
-                }
-            }
+            profile_programs(&mut self.session, &format!("base={base}"), &programs);
             if self.prefill_pair_dags.is_some() && base + 2 * PREFILL_ROWS <= max_kv {
                 let mut pair_wall = Vec::new();
                 for _ in 0..5 {
@@ -3661,26 +3508,51 @@ impl ResidentModel {
                     pair_wall[pair_wall.len() / 2] * 0.5,
                     pair_wall[0] * 0.5,
                 );
-                let dags: Vec<&PreparedDag> = programs.iter().map(|p| p.1).collect();
-                if let Ok(seq) = self.session.run_sequence_traced(&dags) {
-                    let mut phost: BTreeMap<&str, (u32, f64, f64)> = BTreeMap::new();
-                    for (&(kind, _), run) in programs.iter().zip(&seq.runs) {
-                        let e = phost.entry(kind).or_default();
-                        e.0 += 1;
-                        if let Some(m) = run.device {
-                            e.1 += m.span_ticks as f64 / 50.0;
-                            e.2 += m.gap_ticks.unwrap_or(0) as f64 / 50.0;
-                        }
-                    }
-                    for (kind, (n, span, gap)) in &phost {
-                        eprintln!(
-                            "[mg-pf-prof] pair base={base} {kind}: programs={n} device_ms={:.2} gap_ms={:.2}",
-                            span / 1e3,
-                            gap / 1e3
-                        );
-                    }
-                }
+                profile_programs(&mut self.session, &format!("pair base={base}"), &programs);
             }
+            self.profile_decode(base)?;
+        }
+        Ok(())
+    }
+
+    /// The same for the steps at position `base`: one row, and the block of a drafted step.
+    fn profile_decode(&mut self, base: u32) -> Result<()> {
+        for block in [false, true] {
+            if block && self.block_plan.is_none() {
+                continue;
+            }
+            let (rows, what) = if block { (ROWS, "block") } else { (1, "row") };
+            let mut wall = Vec::new();
+            for _ in 0..9 {
+                let t = std::time::Instant::now();
+                if block { self.block_pass(&BlockRows::chain([1; ROWS as usize]), base, true)? } else { self.step_token(1, base, true)? }
+                wall.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+            wall.sort_by(f64::total_cmp);
+            let plan = if block { self.block_plan.as_ref().ok_or("block DAGs not prepared")? } else { &self.t1_plan };
+            let mut seq = Vec::with_capacity(64);
+            plan.append(base + rows, true, true, &self.prefill_dags.pf_edma_stage, &mut seq);
+            let kind = |dag: &PreparedDag| match () {
+                () if std::ptr::eq(dag, &plan.embed) => "embed",
+                () if std::ptr::eq(dag, &plan.tail_readout) => "tail",
+                () if std::ptr::eq(dag, &plan.groups[0]) => "first layers",
+                () if plan.groups.iter().any(|g| std::ptr::eq(dag, g)) => "layers",
+                () => "pages",
+            };
+            let programs: Vec<(&str, &PreparedDag)> = seq.into_iter().map(|dag| (kind(dag), dag)).collect();
+            eprintln!(
+                "[mg-pf-prof] {what} base={base} programs={} step_ms median={:.2} min={:.2}",
+                programs.len(),
+                wall[wall.len() / 2],
+                wall[0]
+            );
+            profile_programs(&mut self.session, &format!("{what} base={base}"), &programs);
+        }
+        if self.draft_dags.is_some() {
+            super::spec::draft_block(self, &super::spec::DraftHost, (1, base), &[], true, None)?;
+        }
+        if let Some(d) = &self.draft_dags {
+            profile_programs(&mut self.session, &format!("drafter base={base}"), &[("context", &d.ctx_whole), ("block", &d.draft_whole)]);
         }
         Ok(())
     }
@@ -3711,26 +3583,47 @@ impl ResidentModel {
         self.pick_logits(pick, pos)
     }
 
+    /// The token after the row of the last one-row step or prompt readout, whose input stands at `pos`.
     pub(super) fn pick_logits(&mut self, pick: &super::sample::Choice, pos: u32) -> Result<u32> {
-        if !pick.reads_rows() {
-            return Ok(self.argmax_logits()?.0);
-        }
-        self.session.audit_sobs()?;
-        let off = self.layout.offset(self.layout.scratch.logits_out);
-        let raw = self.session.download_range(self.hbm, off, (VOCAB * 2) as u64)?;
-        pick.draw(&raw, pos)
+        let sc = &self.layout.scratch;
+        let (rows, list) = (sc.logits_out, sc.list);
+        let list = self.read_lists(list, pick)?;
+        self.pick_row(rows, 0, list.as_deref(), pick, pos)
     }
 
-    // TODO(rusty-bends-overhaul): stride over whole padded rows, but
-    // only expose the vocabulary to the target sampler.
-    pub(super) fn pick_block_row(&mut self, row: usize, pick: &super::sample::Choice, pos: u32) -> Result<u32> {
-        if row >= ROWS as usize {
-            return Err("Muse Glimmer target row exceeds block".into());
-        }
+    /// The lists of the last block's rows, for a request that picks from them: [`Self::block_token`] takes them.
+    pub(super) fn block_lists(&mut self, pick: &super::sample::Choice) -> Result<Option<Vec<u8>>> {
+        self.read_lists(self.layout.block.lists, pick)
+    }
+
+    /// The token after row `row` of the last block, whose input stands at `pos`.
+    pub(super) fn block_token(&mut self, pick: &super::sample::Choice, lists: Option<&[u8]>, row: usize, pos: u32) -> Result<u32> {
+        let list = lists.map(|l| direct_row_list::of_row(l, row)).transpose()?;
+        self.pick_row(self.layout.block.logits_out, row, list, pick, pos)
+    }
+
+    /// The lists of the best scores of a pass's rows, for a request that picks from them.
+    fn read_lists(&mut self, lists: Span, pick: &super::sample::Choice) -> Result<Option<Vec<u8>>> {
         self.session.audit_sobs()?;
-        let off = self.layout.offset(self.layout.block.logits_out)
-            + row as u64 * u64::from(VOCAB_PAD) * 2;
-        let raw = self.session.download_range(self.hbm, off, (VOCAB * 2) as u64)?;
+        if !pick.lists() {
+            return Ok(None);
+        }
+        Ok(Some(self.session.download_range(self.hbm, self.layout.offset(lists), lists.bytes())?))
+    }
+
+    /// The token after row `row` of `rows`, whose input stands at `pos`: from the row's list, or from the row itself where
+    /// the list does not decide it.
+    // TODO(rusty-bends-overhaul): stride over whole padded rows, but only expose the vocabulary to the target sampler. A
+    // list and the row read in its place are the same row of the same pass.
+    fn pick_row(&mut self, rows: Span, row: usize, list: Option<&[u8]>, pick: &super::sample::Choice, pos: u32) -> Result<u32> {
+        if let Some(id) = list.map(|l| pick.listed(l, pos)).transpose()?.flatten() {
+            self.picked[0] += 1;
+            return Ok(id);
+        }
+        let whole = u64::from(VOCAB_PAD) * 2;
+        let at = rows.subspan(row as u64 * whole, VOCAB as u64 * 2)?;
+        let raw = self.session.download_range(self.hbm, self.layout.offset(at), at.bytes())?;
+        self.picked[1] += 1;
         pick.draw(&raw, pos)
     }
 
@@ -3810,20 +3703,6 @@ impl ResidentModel {
             (VOCAB * 2) as u64,
         )?;
         Ok(bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect())
-    }
-
-    pub(super) fn argmax_logits(&mut self) -> Result<(u32, f32)> {
-        self.session.audit_sobs()?;
-        let sc = &self.layout.scratch;
-        let bytes = self.session.download_range(
-            self.hbm,
-            self.layout.offset(sc.logits_out),
-            (VOCAB * 2) as u64,
-        )?;
-        let best_id = argmax_bf16_row(&bytes);
-        let off = best_id as usize * 2;
-        let best_val = bf16_bits_to_f32(u16::from_le_bytes([bytes[off], bytes[off + 1]]));
-        Ok((best_id, best_val))
     }
 
     pub(super) fn close(mut self) -> Result<()> {
@@ -3907,19 +3786,86 @@ mod exact_tests {
         let pg = &l.pages;
         let units = u64::from(PF_UNITS);
         assert_eq!(PF_UNITS, 16);
-        assert_eq!(pg.pf_out.bytes(), units * u64::from(PF_M_ATTN) * u64::from(HEAD_DIM) * 4);
+        assert_eq!(pg.pf_ao_acc.bytes(), units * u64::from(PF_M_ATTN) * u64::from(HEAD_DIM) * 4);
         assert_eq!(pg.stage_k.bytes(), l.layers[3].k_chunk(0).unwrap().bytes());
         assert_eq!(pg.stage_v.bytes(), l.layers[3].v_chunk(0).unwrap().bytes());
         let last = pg.pf_part_unit(PF_PAGES - 1, PF_UNITS - 1).unwrap();
         assert_eq!(last.address() + last.bytes(), pg.pf_ao_part.address() + pg.pf_ao_part.bytes());
-        assert!(pg.pf_part_unit(PF_PAGES, 0).is_err());
-        let g = PagesScratch::gate_in(pg.pf_out, PF_SUBS - 1).unwrap();
-        assert_eq!(g.address() + g.bytes(), pg.pf_out.address() + pg.pf_out.bytes());
-        for (i, s) in pg.pf_scores.iter().enumerate() {
-            assert_eq!(s.bytes(), PagesScratch::PF_SLOT_BYTES);
-            assert!(pg.pf_scores[..i].iter().all(|o| !o.overlaps(*s)));
-            assert!(pg.pf_probs.iter().all(|o| !o.overlaps(*s)));
+        // each page and unit has its own place, and the merge of a chunk reads exactly those of its pages
+        for pages in 1..=PF_PAGES {
+            let [part, stats, acc, stats_acc] = pg.pf_merge(pages).unwrap();
+            for (n, (page, unit)) in (0..pages).flat_map(|p| (0..PF_UNITS).map(move |u| (p, u))).enumerate() {
+                let (p, s) = (pg.pf_part_unit(page, unit).unwrap(), pg.pf_stats_unit(page, unit).unwrap());
+                assert_eq!(p, part.subspan(n as u64 * p.bytes(), p.bytes()).unwrap());
+                assert_eq!(s, stats.subspan(n as u64 * s.bytes(), s.bytes()).unwrap());
+            }
+            let rows = units * pages as u64 * u64::from(PF_M_ATTN);
+            assert_eq!((part.bytes(), stats.bytes()), (rows * 1024, rows * 512));
+            assert_eq!((acc, stats_acc), (pg.pf_ao_acc, pg.pf_stats_acc));
         }
+        // three slots with FP8 values, two with BF16 ones
+        let eight = ModelLayout::build_mode(0x1001_6000_8000_0000, 256 << 30, false, true).unwrap();
+        for (pg, n, weights) in [(pg, PF_SLOTS, 2), (&eight.pages, PF_SLOTS8, 1)] {
+            for (slots, keys) in [(pg.pf_slots, PF_PAGE), (pg.pf_swa_slots, SWA_RING)] {
+                let all: Vec<Span> = slots.all().collect();
+                let row = u64::from(PF_M_ATTN) * u64::from(keys);
+                assert_eq!(all.iter().map(|s| s.bytes()).collect::<Vec<_>>(), [vec![row * 2; n], vec![row * weights; n]].concat());
+                assert_eq!(all.iter().map(|s| s.bytes()).sum::<u64>(), PfSlots::total(keys, n == PF_SLOTS8));
+                assert!(all.iter().enumerate().all(|(i, s)| all[..i].iter().all(|o| !o.overlaps(*s))));
+            }
+        }
+    }
+
+    /// The caps of a readout write the same rows one after the other: the SDK takes the program of one row and that of a block, and
+    /// refuses it without the order of the caps or without the leave to write the rows again.
+    #[test]
+    fn the_caps_of_a_readout_write_its_rows_in_turn() {
+        use super::super::catalog::{head_caps, row_lists};
+        use g2cf_exec::{arena::Arena, kernel::Kernel, packets::dag::Dag, tpc::{Cache, KernelSpec, KERNEL_BYTES}};
+        let text = [0u8; 32];
+        for ((rows, caps), list) in [1, ROWS].into_iter().zip(head_caps()).zip(row_lists()) {
+            let mut hbm = Arena::hbm(0x1001_6000_8000_0000, 4 << 30).unwrap();
+            let mut plane = |columns: u32, rows: u32| hbm.persistent(u64::from(columns) * u64::from(rows) * 2, 4096).unwrap();
+            let spans = [plane(HIDDEN, rows), plane(HIDDEN, VOCAB_PAD), plane(VOCAB_PAD, rows), plane(VOCAB_PAD, rows)];
+            let lists = plane((direct_row_list::LIST_BYTES / 2) as u32, rows);
+            let code = hbm.persistent(KERNEL_BYTES, KERNEL_BYTES).unwrap();
+            let owned = [&spans[..], &[lists, code]].concat();
+            // no kernel's text matters for what its launch reads and writes
+            let bind = |p: super::super::abi::Program, views: &[Span], scalars: &[u32]| -> Result<Operation> {
+                let kernel = KernelSpec { text_sha384: g2cf_proto::crypto::sha384(&text), ..p.spec }.authenticate(Kernel::binary(&text)?)?;
+                let args = p.args_with_scalars(views, scalars)?;
+                Ok(Operation::Tpc(kernel.launch(&owned, code, &args, scalars, p.sig.space, Cache::Prefetch)?))
+            };
+            let slots = std::array::from_fn(|j| j);
+            let mut nodes = vec![];
+            let dense = |n| Dense::bf16_nk(rows, HIDDEN, n);
+            append_head_nodes(&mut nodes, |slot, views, scalars| bind(caps[slot], views, scalars), &slots, dense, spans, [OUT_MULT, SOFTCAP]).unwrap();
+            nodes.push(Node { op: bind(list, &[spans[3], lists], list.sig.scalars).unwrap(), after: vec![] });
+            let is_cap = |n: &Node| matches!(&n.op, Operation::Tpc(_));
+            let caps: Vec<usize> = (0..nodes.len()).filter(|&i| is_cap(&nodes[i])).take(HEAD_BLOCKS).collect();
+            assert_eq!(caps.len(), HEAD_BLOCKS);
+            let bare = nodes.iter().map(|n| Node { op: n.op.clone(), after: vec![] }).collect();
+            assert!(Dag::with_tiled_reuse(bare, &owned, &spans[3..]).is_err(), "caps in no order");
+            assert!(Dag::with_tiled_reuse(nodes.clone(), &owned, &[]).is_err(), "rows that may not be written again");
+            let nodes = Dag::with_tiled_reuse(nodes, &owned, &spans[3..]).unwrap();
+            for (j, &i) in caps.iter().enumerate() {
+                let products = nodes[i].after.iter().filter(|&&a| !is_cap(&nodes[a])).count();
+                assert!(products > 0 && (j == 0 || nodes[i].after.contains(&caps[j - 1])), "block {j} of {rows} rows");
+            }
+            assert_eq!(nodes[nodes.len() - 1].after, caps[HEAD_BLOCKS - 1..]);
+        }
+    }
+
+    #[test]
+    fn a_part_keeps_its_own_edges_behind_other_operations() {
+        let op = |at: u64| Operation::Gemm(crate::engine::direct_dense::bf16_nk(1, HIDDEN, 512, {
+            let hbm = g2cf_exec::arena::Arena::hbm(0x1001_6000_8000_0000 + (at << 30), 1 << 30).unwrap().backing();
+            [hbm.subspan(0, 13_312).unwrap(), hbm.subspan(1 << 20, 13_312 * 512).unwrap(), hbm.subspan(1 << 16, 1024).unwrap()]
+        }).unwrap());
+        let node = |at, after: &[usize]| Node { op: op(at), after: after.to_vec() };
+        let mut nodes = vec![node(0, &[]), node(1, &[0])];
+        append_part(&mut nodes, vec![node(2, &[]), node(3, &[0]), node(4, &[0, 1])]);
+        assert_eq!(nodes.iter().map(|n| n.after.clone()).collect::<Vec<_>>(), [vec![], vec![0], vec![], vec![2], vec![2, 3]]);
     }
 
     #[test]
@@ -3964,13 +3910,13 @@ mod exact_tests {
             a.tok_ids, a.cursors[0], a.res_a, a.res_b, a.res_c, a.nrm_a, a.nrm_b,
             a.q_buf, a.kv_buf, a.gate_buf, a.q_grouped, a.ao_flat, a.o_buf,
             a.mlp_gate, a.mlp_up, a.mlp_act, a.mlp_down, a.taps_cat,
-            pg.pf_swa_part[0], pg.pf_swa_stats[0], pg.pf_swa_out[0],
+            pg.pf_swa_part[0], pg.pf_swa_stats[0],
         ];
         let b_spans = [
             b.tok_ids, b.cursors[0], b.res_a, b.res_b, b.res_c, b.nrm_a, b.nrm_b,
             b.q_buf, b.kv_buf, b.gate_buf, b.q_grouped, b.ao_flat, b.o_buf,
             b.mlp_gate, b.mlp_up, b.mlp_act, b.mlp_down, b.taps_cat,
-            pg.pf_swa_part_b, pg.pf_swa_stats_b, pg.pf_swa_out_b,
+            pg.pf_swa_part_b, pg.pf_swa_stats_b,
         ];
         for sa in a_spans {
             for sb in b_spans {

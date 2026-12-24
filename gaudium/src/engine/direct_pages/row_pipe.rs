@@ -9,7 +9,10 @@ use super::grid::part;
 use super::kernels::{box_edge, space, CORES};
 use super::program::matrix_bytes;
 use super::Error;
-use crate::engine::direct_abi::{pin, TableKernel, TableKernels, TableTexts};
+use crate::engine::{
+    direct_abi::{pin, TableKernel, TableKernels, TableTexts},
+    draft_rows::BLOCK,
+};
 use g2cf_exec::{
     arena::{Span, CACHE_LINE},
     packets::{
@@ -50,9 +53,20 @@ pub(crate) enum RowKernel {
     /// `CombineVpAcc` for the stats of the FP8 softmax: whole-octave page references, exact powers of
     /// two between pages (`attn128_combine_vp_oct_gaudi2.o`).
     CombineVpOct = 8,
+    /// `SoftmaxBf` for the rows of a drafted block (`attn_softmax16_tree_gaudi2.o`), see [`RowUnit::block`].
+    SoftmaxTree = 9,
+    /// `SoftmaxRing` for them (`attn_softmax16_ring_tree_gaudi2.o`).
+    SoftmaxRingTree = 10,
+    /// `SoftmaxF8` for them (`attn_softmax8_tree_gaudi2.o`).
+    SoftmaxTreeF8 = 11,
+    /// `SoftmaxRingF8` for them (`attn_softmax8_ring_tree_gaudi2.o`).
+    SoftmaxRingTreeF8 = 12,
 }
 
-const DEFS: [TableKernel; 9] = [
+/// Words of the table a block's softmax reads: a place and a mask of seen rows for each of its rows.
+pub(crate) const BLOCK_TABLE: u32 = 2 * BLOCK as u32;
+
+const DEFS: [TableKernel; 13] = [
     TableKernel {
         file: "attn_cursors_gaudi2.o",
         pin: pin("2457deeb283cea0536f5af41683e3d4827424503335caad7fa46cb9caec81689bef1b0dbcc07f6eccfab118037dba64c"),
@@ -83,7 +97,7 @@ const DEFS: [TableKernel; 9] = [
     },
     TableKernel {
         file: "attn128_combine_vp_acc_gaudi2.o",
-        pin: pin("27c9ad87380e9309d5eddaf527b873c8b94811094e705f0c04917e92dd15e4f0494ddd9d8b757527020973a1666eddce"),
+        pin: pin("407d44fefa77c1e82c85a8bb4049e9cc2ac26f876a436f5229ef47dddd217f57808ae3660b335702ec18c99ba838b85d"),
         operands: &[Input(F32), Input(F32), Output(F32), Output(F32)],
         scalars: 2,
         validate: combine_vp_acc_contract,
@@ -111,10 +125,38 @@ const DEFS: [TableKernel; 9] = [
     },
     TableKernel {
         file: "attn128_combine_vp_oct_gaudi2.o",
-        pin: pin("3b5c1a099db9211dd852fea49c859cf194d234c5d370400cc1f32313cf0da59720071e6022cec0d6f85f599d63e53003"),
+        pin: pin("06a26e508ca76bb62be0bb3feeae336e4d579a8bfca71256042fe377c99819218f446a6b601ee9f87bed6cff12a3df56"),
         operands: &[Input(F32), Input(F32), Output(F32), Output(F32)],
         scalars: 2,
         validate: combine_vp_acc_contract,
+    },
+    TableKernel {
+        file: "attn_softmax16_tree_gaudi2.o",
+        pin: pin("3df20ad6e1949bf51fa2c0ce81d28b0e1da1f2f9baa2fcdf1d1b22646c661c42fb3329f348f68c02fbdf26ede941d85e"),
+        operands: &[Input(Bf16), Input(I32), Input(I32), Output(Bf16), Output(F32)],
+        scalars: 4,
+        validate: |t, scalars, sp| block_contract(softmax_contract, Bf16, t, scalars, sp),
+    },
+    TableKernel {
+        file: "attn_softmax16_ring_tree_gaudi2.o",
+        pin: pin("3ac4f8457ea1b65db49513337b08fcd5ef8f8b73296eaa9988ae17865f142228eee611fbfbdfdd1149595cf9de5e1ba0"),
+        operands: &[Input(Bf16), Input(I32), Input(I32), Output(Bf16), Output(F32)],
+        scalars: 4,
+        validate: |t, scalars, sp| block_contract(ring_contract, Bf16, t, scalars, sp),
+    },
+    TableKernel {
+        file: "attn_softmax8_tree_gaudi2.o",
+        pin: pin("b5ff8b7e32d62c664c1a088cfa8cffcba2b19a165772737295e059f9939c14b2fadcb80241f832c6cc69898b44f075be"),
+        operands: &[Input(Bf16), Input(I32), Input(I32), Output(Fp8_143), Output(F32)],
+        scalars: 4,
+        validate: |t, scalars, sp| block_contract(softmax_contract, Fp8_143, t, scalars, sp),
+    },
+    TableKernel {
+        file: "attn_softmax8_ring_tree_gaudi2.o",
+        pin: pin("e358054fb6c878c2840a1024e0a1ce4d4cf9ff9e54b449b215ad4d7b074f9d6beb0e8888fcab3371d7a1423ccf733417"),
+        operands: &[Input(Bf16), Input(I32), Input(I32), Output(Fp8_143), Output(F32)],
+        scalars: 4,
+        validate: |t, scalars, sp| block_contract(ring_contract, Fp8_143, t, scalars, sp),
     },
 ];
 
@@ -245,6 +287,24 @@ fn ring_contract(weights: Element, t: &[Tensor], scalars: &[u32], sp: &IndexSpac
         && disjoint(cursor, stats))
 }
 
+/// The softmax of a drafted block: the operands of the plain one, `plain`, with the table of the block's rows behind the cursor.
+// TODO(rusty-bends-overhaul): the table holds a place and a mask for every row of a token block, which has at most `BLOCK` rows,
+// and the outputs lie apart from it.
+fn block_contract(
+    plain: fn(Element, &[Tensor], &[u32], &IndexSpace) -> Result<(), PacketError>,
+    weights: Element,
+    t: &[Tensor],
+    scalars: &[u32],
+    sp: &IndexSpace,
+) -> Result<(), PacketError> {
+    let &[scores, cursor, table, probs, stats] = t else { return Err(PacketError::Job) };
+    ok(dims(&table, I32, 1).is_some_and(|d| d[0] == BLOCK_TABLE)
+        && scalars.first().is_some_and(|&block_t| block_t as usize <= BLOCK)
+        && disjoint(&table, &probs)
+        && disjoint(&table, &stats))?;
+    plain(weights, &[scores, cursor, probs, stats], scalars, sp)
+}
+
 // TODO(rusty-bends-overhaul): combine_vp reads head (g & 1) * 128..+128 from [256, R, G*nch]
 // and writes [128, R, G] normalised F32 output.
 fn combine_vp_contract(t: &[Tensor], scalars: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
@@ -269,8 +329,9 @@ fn combine_vp_contract(t: &[Tensor], scalars: &[u32], sp: &IndexSpace) -> Result
         && disjoint(stats, ao))
 }
 
-// TODO(rusty-bends-overhaul): combine_vp_acc folds [256, R, G*nch] partials into [128, R, G]
-// ao_acc and [64, 2, R, G] stats_acc without aliasing inputs and outputs.
+// TODO(rusty-bends-overhaul): combine_vp_acc folds [256, R, G*nch] partials, nch at most the 4 pages
+// its kernel is unrolled for, into [128, R, G] ao_acc and [64, 2, R, G] stats_acc without aliasing
+// inputs and outputs.
 fn combine_vp_acc_contract(t: &[Tensor], scalars: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
     let [part, stats, ao_acc, st_acc] = t else { return Err(PacketError::Job) };
     let (Some(pd), Some(sd), Some(ad), Some(td)) = (
@@ -282,7 +343,7 @@ fn combine_vp_acc_contract(t: &[Tensor], scalars: &[u32], sp: &IndexSpace) -> Re
         return Err(PacketError::Job);
     };
     let &[nch, first] = scalars else { return Err(PacketError::Job) };
-    ok(nch > 0
+    ok((1..=4).contains(&nch)
         && first <= 1
         && pd[0] == 256
         && ad[0] == 128
@@ -570,43 +631,49 @@ pub(crate) struct RowUnit {
     pub(crate) partial: Span,
     pub(crate) stats: Span,
     pub(crate) mask: RowMask,
+    /// The table of a drafted block whose rows need not stand one behind the other, as
+    /// [`Rows::table`](crate::engine::draft_rows::Rows::table) makes it; `block_t` counts its rows. None: each row stands
+    /// behind the one before it and sees all of them.
+    pub(crate) block: Option<Span>,
 }
 
-/// Ping-pong queries-as-rows pipeline over two score slots and two probability slots.
+/// Queries-as-rows pipeline over `N` score slots and `N` probability slots, taken in turns.
 ///
-/// Issue order: `Q K^T[i] -> P V[i - 1] -> softmax[i]`, so MME stays continuously busy while
-/// TPC softmax overlaps the adjacent MME products.
-pub(crate) struct RowPipeline<'a, 'k> {
+/// Issue order: `Q K^T[i] -> P V[i - N + 1] -> softmax[i]`. The matrix engine works through its
+/// products in that order, so with two slots `P V[i - 1]` waits for the softmax that `Q K^T[i]`
+/// ran beside, and each unit has one point where both engine kinds wait for each other. A third
+/// slot puts a whole unit between a softmax and its product.
+pub(crate) struct RowPipeline<'a, 'k, const N: usize = 2> {
     kernels: &'a RowPageKernels<'k>,
     rows: u32,
     dim: u32,
-    score_slots: [Span; 2],
-    prob_slots: [Span; 2],
-    last_sm: [Option<usize>; 2],
-    last_pv: [Option<usize>; 2],
+    score_slots: [Span; N],
+    prob_slots: [Span; N],
+    last_sm: [Option<usize>; N],
+    last_pv: [Option<usize>; N],
     next: usize,
-    held: Option<(Operation, usize, usize)>,
+    held: std::collections::VecDeque<(Operation, usize, usize)>,
     fp8: bool,
 }
 
-impl<'a, 'k> RowPipeline<'a, 'k> {
-    // TODO(rusty-bends-overhaul): all four ping-pong slots are pairwise disjoint, so
-    // `Q K^T[i]` never overwrites scores still read by `softmax[i-2]` and `softmax[i]`
-    // never overwrites probabilities still read by `P V[i-2]`.
+impl<'a, 'k, const N: usize> RowPipeline<'a, 'k, N> {
+    // TODO(rusty-bends-overhaul): all slots are pairwise disjoint, so `Q K^T[i]` never
+    // overwrites scores still read by `softmax[i-N]` and `softmax[i]` never overwrites
+    // probabilities still read by `P V[i-N]`.
     pub(crate) fn new(
         kernels: &'a RowPageKernels<'k>,
         rows: u32,
         dim: u32,
-        score_slots: [Span; 2],
-        prob_slots: [Span; 2],
+        score_slots: [Span; N],
+        prob_slots: [Span; N],
     ) -> Result<Self, Error> {
-        let all = [score_slots[0], score_slots[1], prob_slots[0], prob_slots[1]];
+        let all = [score_slots, prob_slots].concat();
         let apart = all
             .iter()
             .enumerate()
             .all(|(i, s)| all[..i].iter().all(|o| !o.overlaps(*s)));
-        if !apart || rows == 0 || dim != 128 {
-            return Err("row attention pipeline needs four disjoint slots and dim == 128".into());
+        if !apart || N < 2 || rows == 0 || dim != 128 {
+            return Err("row attention pipeline needs two disjoint slots of each kind and dim == 128".into());
         }
         Ok(Self {
             kernels,
@@ -614,16 +681,16 @@ impl<'a, 'k> RowPipeline<'a, 'k> {
             dim,
             score_slots,
             prob_slots,
-            last_sm: [None; 2],
-            last_pv: [None; 2],
+            last_sm: [None; N],
+            last_pv: [None; N],
             next: 0,
-            held: None,
+            held: Default::default(),
             fp8: kernels.fp8,
         })
     }
 
     fn release(&mut self, nodes: &mut Vec<Node>) -> Option<usize> {
-        let (pv, sm_id, slot) = self.held.take()?;
+        let (pv, sm_id, slot) = self.held.pop_front()?;
         let id = nodes.len();
         self.last_pv[slot] = Some(id);
         nodes.push(Node {
@@ -636,15 +703,19 @@ impl<'a, 'k> RowPipeline<'a, 'k> {
     /// Issue any pending `P V` without consuming the pipeline (e.g. before a chunk combine).
     #[allow(dead_code)]
     pub(crate) fn flush(&mut self, nodes: &mut Vec<Node>) -> Option<usize> {
-        self.release(nodes)
+        let mut last = None;
+        while let Some(id) = self.release(nodes) {
+            last = Some(id);
+        }
+        last
     }
 
-    /// Issue the final unit's `P V` and finish the pipeline.
+    /// Issue the last units' `P V` and finish the pipeline.
     pub(crate) fn finish(mut self, nodes: &mut Vec<Node>) -> Option<usize> {
-        self.release(nodes)
+        self.flush(nodes)
     }
 
-    /// Append one unit: `Q K^T`, release previous `P V`, `softmax`, hold this unit's `P V`.
+    /// Append one unit: `Q K^T`, release the `P V` of `N - 1` units before, `softmax`, hold this unit's `P V`.
     /// `extra_after` lets callers gate a new chunk's `P V` / `softmax` behind an earlier chunk combine
     /// when `partial` / `stats` buffers are reused across chunks inside one multi-chunk DAG.
     pub(crate) fn unit(
@@ -656,7 +727,7 @@ impl<'a, 'k> RowPipeline<'a, 'k> {
         extra_pv_after: Option<usize>,
     ) -> Result<usize, Error> {
         let slot = self.next;
-        self.next ^= 1;
+        self.next = (slot + 1) % N;
         let sc_bytes = matrix_bytes(self.rows, u.key_rows, 2);
         let sc = self.score_slots[slot].subspan(0, sc_bytes)?;
         let el: u64 = if self.fp8 { 1 } else { 2 };
@@ -689,36 +760,39 @@ impl<'a, 'k> RowPipeline<'a, 'k> {
             after: self.last_sm[slot].into_iter().collect(),
         });
 
-        // 2) Overlap previous unit's P V on MME while TPC runs softmax
-        self.release(nodes);
+        // 2) Overlap an earlier unit's P V on MME while TPC runs softmax
+        if self.held.len() + 1 == N {
+            self.release(nodes);
+        }
 
         // 3) Softmax: score_slots[slot] -> prob_slots[slot] + stats_out
-        let sm_op = match u.mask {
-            RowMask::Causal { cursor, block_t, coff, pbase } => Operation::Tpc(self.kernels.launch(
-                b,
-                if self.fp8 { RowKernel::SoftmaxF8 } else { RowKernel::SoftmaxBf },
-                &[
-                    (sc, &[u.key_rows, self.rows, 1]),
-                    (cursor, &[1]),
-                    (pr, &[u.key_rows, self.rows, 1]),
-                    (stats_out, &[64, 2, self.rows, 1]),
-                ],
-                &[block_t, 1, coff, pbase],
-                space([self.rows, 1], softmax_box(self.rows, 1)),
-            )?),
-            RowMask::Ring { cursor, block_t, t0, window, ring } => Operation::Tpc(self.kernels.launch(
-                b,
-                if self.fp8 { RowKernel::SoftmaxRingF8 } else { RowKernel::SoftmaxRing },
-                &[
-                    (sc, &[u.key_rows, self.rows, 1]),
-                    (cursor, &[1]),
-                    (pr, &[u.key_rows, self.rows, 1]),
-                    (stats_out, &[64, 2, self.rows, 1]),
-                ],
-                &[block_t, t0, window, ring],
-                space([self.rows, 1], softmax_box(self.rows, 1)),
-            )?),
+        let (kernel, cursor, scalars) = match u.mask {
+            RowMask::Causal { cursor, block_t, coff, pbase } => (
+                match (self.fp8, u.block.is_some()) {
+                    (false, false) => RowKernel::SoftmaxBf,
+                    (false, true) => RowKernel::SoftmaxTree,
+                    (true, false) => RowKernel::SoftmaxF8,
+                    (true, true) => RowKernel::SoftmaxTreeF8,
+                },
+                cursor,
+                [block_t, 1, coff, pbase],
+            ),
+            RowMask::Ring { cursor, block_t, t0, window, ring } => (
+                match (self.fp8, u.block.is_some()) {
+                    (false, false) => RowKernel::SoftmaxRing,
+                    (false, true) => RowKernel::SoftmaxRingTree,
+                    (true, false) => RowKernel::SoftmaxRingF8,
+                    (true, true) => RowKernel::SoftmaxRingTreeF8,
+                },
+                cursor,
+                [block_t, t0, window, ring],
+            ),
         };
+        let (scores, sums) = ([u.key_rows, self.rows, 1], [64, 2, self.rows, 1]);
+        let mut views: Vec<(Span, &[u32])> = vec![(sc, &scores), (cursor, &[1])];
+        views.extend(u.block.map(|table| (table, &[BLOCK_TABLE][..])));
+        views.extend([(pr, &scores[..]), (stats_out, &sums[..])]);
+        let sm_op = Operation::Tpc(self.kernels.launch(b, kernel, &views, &scalars, space([self.rows, 1], softmax_box(self.rows, 1)))?);
         let sm_id = nodes.len();
         self.last_sm[slot] = Some(sm_id);
         let mut sm_after = vec![qk_id];
@@ -759,7 +833,7 @@ impl<'a, 'k> RowPipeline<'a, 'k> {
                 nodes[sm_id].after.push(ex);
             }
         }
-        self.held = Some((Operation::Fp32(pv), sm_id, slot));
+        self.held.push_back((Operation::Fp32(pv), sm_id, slot));
         Ok(sm_id)
     }
 }

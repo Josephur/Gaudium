@@ -911,6 +911,24 @@ impl PrefixCache {
         self.cur_resume = 0;
     }
 
+    /// Rows of `prompt` are about to be written on the device from its first one on, and nobody knows yet
+    /// how many: the table now describes only what is also the start of `prompt`. The kept positions of
+    /// that part stay, and a request goes on from them whether those rows come or not.
+    // TODO(rusty-bends-overhaul): behind it every held token is one of `prompt` at its place, and what a
+    // plan for `prompt` resumes from is what it would have been without it.
+    pub fn rows_of(&mut self, prompt: &[i32], images: &[ImageId]) {
+        let (_, cap) = shared_rows(prompt, images, &self.held, &self.held_images);
+        if cap >= self.held.len() as u64 {
+            return;
+        }
+        self.open = self.open.min(cap);
+        for s in &mut self.slots {
+            s.state = pc_retain(s.state, cap, self.tile);
+        }
+        self.held.truncate(cap as usize);
+        self.held_images.retain(|im| im.start < cap);
+    }
+
     /// The device rows `[0, tokens.len())` are about to be replaced by a copy of the rows of
     /// `tokens` (a prompt kept in host memory): the table now describes that prompt. Kept
     /// positions stay where the old held prompt and the restored one are the same up to them
@@ -1206,23 +1224,30 @@ mod tests {
         assert_eq!(fork(shared_rows(&src, &[], &src[..rows as usize], &[])), 0);
     }
 
-    /// A file that turns out to be damaged has written over the rows, also those host memory brought
-    /// back for this request just before: the prompt is read from its first row.
-    // TODO(rusty-bends-overhaul): a table forgotten behind a failed copy resumes nowhere, whatever was
-    // restored before it.
+    /// A file broke off while its rows were written over those on the card: the request goes on from the
+    /// row it would have without the file, also from one host memory brought back just before, and no
+    /// position of the prompt before is left past what both share.
     #[test]
-    fn a_prompt_whose_file_is_damaged_is_read_from_its_first_row() {
-        let src = prompt(3000, 9);
+    fn a_file_that_breaks_off_costs_no_row_the_card_holds() {
+        let new = prompt(6000, 9);
+        for shared in [0, 700, 2 * T as usize, 2 * T as usize + 1, 2600, 3000] {
+            let old = [&new[..shared], &prompt(3000 - shared, 77)].concat();
+            let mut c = cache(8);
+            run(&mut c, &old, &[], true);
+            let own = c.peek(&new, &[], true, false).resume;
+            // (positions are kept behind 2, 4 and 5 tiles)
+            assert_eq!(own > 0, shared as u64 > 2 * T, "{shared}");
+            c.rows_of(&new, &[]);
+            assert_eq!(c.held().0, &new[..shared], "{shared}");
+            assert_eq!(c.peek(&old, &[], true, false).resume, own, "{shared}");
+            let plan = c.plan(&new, &[], true, false);
+            assert_eq!((plan.resume, plan.lcp), (own, shared as u64), "{shared}");
+        }
         let mut c = cache(4);
-        assert!(c.adopt_restored(&src[..2 * T as usize], &[], 2, 0).is_some());
+        assert!(c.adopt_restored(&new[..2 * T as usize], &[], 2, 0).is_some());
         c.restore_done(2);
-        let shared = shared_rows(&src, &[], &src, &[]);
-        assert!(c.adopt_restored(&src[..5 * T as usize], &[], 5, 0).is_some());
-        c.restore_done(0);
-        c.clear();
-        let plan = c.plan_from(&src, &[], true, false, Some(shared));
-        assert_eq!((plan.resume, plan.resume_slot), (0, None));
-        assert!(!plan.captures.is_empty(), "it is kept again");
+        c.rows_of(&new, &[]);
+        assert_eq!(c.plan_from(&new, &[], true, false, Some((2 * T + 1, 2 * T + 1))).resume, 2 * T);
     }
 
     #[test]

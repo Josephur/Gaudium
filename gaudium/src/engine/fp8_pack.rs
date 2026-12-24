@@ -37,6 +37,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use crate::engine::fp8_graph::{
@@ -45,7 +46,7 @@ use crate::engine::fp8_graph::{
 use crate::engine::qwen3::Qwen3Config;
 use crate::fp8::{
     bf16_to_f32, cache_map_fp8, cache_store_fp8, e4m3_to_f32, f32_to_bf16_rne,
-    load_act_sites, pow2_ceil, ActScale, FP8_MAX,
+    load_act_sites, pow2_ceil, weight_scale_quotient, ActScale,
 };
 use crate::model_spec::ModelSpec;
 use crate::safetensors::SafetensorsStore;
@@ -235,17 +236,11 @@ pub(crate) enum RowScale {
 
 impl RowScale {
     fn of(self, amax: f32) -> f32 {
-        // (an all-zero row keeps scale 1)
-        if amax <= 0.0 || amax.is_nan() {
-            return 1.0;
-        }
-        let q = amax / FP8_MAX;
-        match self {
-            Self::Pow2 => pow2_ceil(q),
-            // (and so does a row whose quotient is not a normal number: its reciprocal would
-            // not be finite)
-            Self::Amax if q.is_normal() => q,
-            Self::Amax => 1.0,
+        // (a row of zeros, or of weights too small to count, keeps scale 1)
+        match (weight_scale_quotient(amax), self) {
+            (None, _) => 1.0,
+            (Some(q), Self::Pow2) => pow2_ceil(q),
+            (Some(q), Self::Amax) => q,
         }
     }
 }
@@ -993,14 +988,22 @@ impl<'a> ExtPacker<'a> {
         let mut w8 = vec![0u8; n * k];
         let mut scale = vec![1.0f32; n];
         let lut = &self.lut;
+        let first_bad = AtomicUsize::new(usize::MAX);
         let ok = self.par_rows(plan, k, &mut w8, &mut scale, |row, dst, scratch| {
-            let ok = plan.row_f32(row, lut, scratch);
-            let s = rule.of(amax(scratch));
+            // (the largest magnitude of a row with an infinite or NaN weight is that weight)
+            let read = plan.row_f32(row, lut, scratch);
+            let top = amax(scratch);
+            let ok = read && top.is_finite();
+            if !ok {
+                first_bad.fetch_min(row, Ordering::Relaxed);
+            }
+            let s = rule.of(top);
             encode(scratch, 1.0 / s, dst);
             (s, ok)
         });
         if !ok {
-            return Err(format!("NaN FP8 codes in the checkpoint rows of {name}"));
+            let row = first_bad.into_inner();
+            return Err(format!("{name}: row {row} of {n} holds an infinite or NaN weight in the checkpoint"));
         }
         Ok((w8, scale))
     }
@@ -1739,7 +1742,7 @@ pub fn prepack_qwen4_fp8_cache(
 mod tests {
     use super::*;
     use crate::engine::test_dir::TestDir;
-    use crate::fp8::f32_to_e4m3;
+    use crate::fp8::{f32_to_e4m3, FP8_MAX};
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -2520,6 +2523,54 @@ mod tests {
         let _ = fs::remove_dir_all(&cache);
     }
 
+    /// A readout row of weights near 1e-37, and one row that holds an infinity or a NaN.
+    #[test]
+    fn dead_rows_load_and_bad_rows_are_refused_by_name() {
+        use crate::engine::lm_head::{LmHeadPrecision, FP8_NAME, FP8_SCALE};
+        let mut spec = tiny_moe_spec();
+        spec.fp8_weights = true;
+        spec.lm_head = LmHeadPrecision::Fp8;
+        let (v, h) = (spec.vocab as usize, spec.hidden as usize);
+        let head = |special: &[(usize, u16)]| -> Vec<u8> {
+            let mut w = vec![f32_to_bf16_rne(0.37); v * h];
+            w[5 * h..6 * h].fill(f32_to_bf16_rne(1.175e-37));
+            for &(at, bits) in special {
+                w[at] = bits;
+            }
+            w.iter().flat_map(|x| x.to_le_bytes()).collect()
+        };
+        let store_of = |tag: &str, w: Vec<u8>| {
+            write_store(tag, &[("lm_head.weight".to_string(), "BF16", vec![v as u64, h as u64], w)])
+        };
+        let (_dir, store) = store_of("deadrow", head(&[]));
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let cache = std::env::temp_dir().join(format!("gaudium_deadrow_cache_{nanos}"));
+        // what an earlier version left there: scale 0 for the dead row, and codes made with it
+        let mut old = vec![2.0f32.powi(-9); v];
+        old[5] = 0.0;
+        cache_store_fp8(&cache, "W_lm8", &vec![0x77; v * h], &old).unwrap();
+        for hits in [0, 2] {
+            let p = ExtPacker::new(&store, &spec, BTreeMap::new(), Some(cache.clone()));
+            let codes = p.pack(FP8_NAME, true).unwrap().unwrap().into_owned();
+            let scales = p.pack(FP8_SCALE, true).unwrap().unwrap();
+            for (r, s) in scales.as_chunks::<4>().0.iter().enumerate() {
+                assert_eq!(f32::from_le_bytes(*s), if r == 5 { 1.0 } else { 2.0f32.powi(-9) }, "row {r}");
+            }
+            assert!(codes[5 * h..6 * h].iter().all(|&c| c == 0) && codes[..h].iter().all(|&c| c != 0x77));
+            // the first load replaces the bad entry, the next one finds the good one
+            assert!(p.stats().fp8_from_cache >= hits.min(1), "{:?}", p.stats());
+            assert!(!p.foreign_cache.get());
+        }
+        let saved = crate::fp8::cache_load_fp8(&cache, "W_lm8", v, h).unwrap().unwrap();
+        assert_eq!(saved.1[5], 1.0);
+        for bits in [0x7F80u16, 0xFF80, 0x7FC1] {
+            let (_dir, store) = store_of("badrow", head(&[(9 * h + 3, bits), (11 * h, 0x7F80)]));
+            let e = ExtPacker::new(&store, &spec, BTreeMap::new(), None).pack(FP8_NAME, true).unwrap().unwrap_err();
+            assert!(e.contains("W_lm8: row 9 of ") && e.contains("infinite or NaN"), "{e}");
+        }
+        let _ = fs::remove_dir_all(&cache);
+    }
+
     #[test]
     fn row_scale_rules() {
         // the power-of-two rule is the trunk's: the smallest 2^e with amax / 2^e on the grid
@@ -2532,9 +2583,14 @@ mod tests {
             assert_eq!(rule.of(0.0), 1.0);
             assert_eq!(rule.of(f32::NAN), 1.0);
         }
-        // a quotient that is not a normal number has no usable reciprocal
-        assert_eq!(RowScale::Amax.of(1e-40), 1.0);
-        assert_eq!(RowScale::Amax.of(f32::INFINITY), 1.0);
+        // a row too small to count, down to numbers whose power of two would be 0
+        let least = 240.0 * crate::fp8::MIN_WEIGHT_SCALE;
+        for rule in [RowScale::Pow2, RowScale::Amax] {
+            assert_eq!(rule.of(least), crate::fp8::MIN_WEIGHT_SCALE);
+            for dead in [least * 0.996, 1.175e-37, 1e-40, f32::INFINITY] {
+                assert_eq!(rule.of(dead), 1.0, "{dead:e}");
+            }
+        }
     }
 
     #[test]

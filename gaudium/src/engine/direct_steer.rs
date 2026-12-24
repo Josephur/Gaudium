@@ -17,7 +17,9 @@
 use crate::engine::direct_abi::{dense, pin, split, TableKernel, TableKernels, TableTexts, CORES};
 use crate::engine::mem_report::MemReport;
 use crate::engine::qwen3::prefix_cache::ImageId;
-use crate::steer::{self, Ask, Control, Mode, Source as SteerSource, Steering};
+#[cfg(test)]
+use crate::steer::Ask;
+use crate::steer::{self, Control, Mode, Source as SteerSource, Steering};
 use crate::synapse::recipe_cache::Sha256;
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE},
@@ -304,11 +306,34 @@ pub(crate) fn dose_cell_bytes(dose: f32) -> [u8; DOSE_CELL_BYTES as usize] {
     buf
 }
 
+/// What a request asks the Direct engine to do for activation steering on this run.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum SteerStart {
+    /// Fixed dose (off -> `0.0`, manual -> `clean_dose`, or resumed `Mode::Auto` run whose
+    /// prompt-boundary verdict was already taken via [`steer::Request::begin_run`]).
+    Fixed(f32),
+    /// First run under `Mode::Auto`: evaluate the prompt-boundary verdict on `verdict_row`
+    /// against `reading` (`None` = trigger layer's direction, `Some(i)` = `patch.prompt[i]`).
+    /// Runs Phase 1 unsteered (`0.0`); if armed (`verdict.dose != 0.0`), restarts the request
+    /// from row 0 at `verdict.dose` with `fixed_dose_mark`.
+    Auto {
+        reading: Option<usize>,
+        verdict_row: usize,
+    },
+}
+
+/// Result of evaluating one prompt-boundary BF16 residual row under `Mode::Auto`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct AutoVerdict {
+    pub(crate) armed: bool,
+    pub(crate) dose: f32,
+    pub(crate) raw_dot: i32,
+    pub(crate) threshold: i32,
+}
+
 /// Resolves a manual control's exact fixed-point dose (`0.0` when disabled).
-/// Refuses `Mode::Auto` in Piece 1 (before NIC patcher auto-mode support lands).
 // TODO(rusty-bends-overhaul): disabled control yields exact `0.0`, enabled manual control yields
-// a finite value inside `[-DOSE_LIMIT, +DOSE_LIMIT]` on the fixed-point grid, and `Mode::Auto`
-// is refused explicitly rather than silently downgraded.
+// a finite value inside `[-DOSE_LIMIT, +DOSE_LIMIT]` on the fixed-point grid.
 pub(crate) fn manual_dose(ctl: &Control) -> std::result::Result<f32, String> {
     if !ctl.enabled {
         return Ok(0.0);
@@ -321,18 +346,144 @@ pub(crate) fn manual_dose(ctl: &Control) -> std::result::Result<f32, String> {
     }
 }
 
-/// Resolves a request's effective manual dose from the live control and optional per-request ask.
-pub(crate) fn effective_manual_dose(st: &Steering, ask: Option<&Ask>) -> std::result::Result<f32, String> {
-    let live = st.control();
-    let ctl = match ask {
-        Some(a) => live.with(a, &st.patch)?,
-        None => live,
+/// Starting steering plan returned by [`resolve_start`], carrying both the initial mode
+/// (`Fixed` or `Auto`) and any prior prompt verdict from an earlier run of the same reply so
+/// callers preserve that verdict across mid-reply live-control toggles (`Auto -> Off -> Auto`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ResolvedStart {
+    pub(crate) start: SteerStart,
+    pub(crate) prior_verdict: Option<bool>,
+}
+
+/// Resolves a request's starting steering plan (`Fixed` or `Auto`) from live control, optional
+/// per-request [`steer::Request`], and `prompt`.
+/// - Pinned asks (`req.ask.is_some()`) stay pinned across resumed runs (e.g. thinking-budget cut).
+/// - Always calls `req.begin_run()` on Run 1 regardless of initial mode so a request that began
+///   disabled or manual never evaluates `Mode::Auto` on an extended prompt after a restart
+///   (matching `steer/mod.rs`), and preserves Run 1's armed verdict across Run 2+ live toggles.
+// TODO(rusty-bends-overhaul): `req.begin_run()` is called on every run regardless of initial mode
+// so at most Run 1 probes `Mode::Auto`; disabled control yields `Fixed(0.0)`; resumed runs carry
+// `prior_verdict` from Run 1.
+pub(crate) fn resolve_start(
+    st: &Steering,
+    req: Option<&steer::Request>,
+    prompt: &[i32],
+) -> std::result::Result<ResolvedStart, String> {
+    let ctl = match req {
+        Some(r) => r.resolve_control(st)?,
+        None => st.control(),
     };
-    manual_dose(&ctl)
+    let prior_verdict = req.and_then(|r| r.begin_run());
+    if !ctl.enabled {
+        return Ok(ResolvedStart { start: SteerStart::Fixed(0.0), prior_verdict });
+    }
+    match ctl.mode {
+        Mode::Manual => Ok(ResolvedStart {
+            start: SteerStart::Fixed(steer::dose_real(steer::dose_fixed(ctl.alpha))),
+            prior_verdict,
+        }),
+        Mode::Auto => {
+            if let Some(armed) = prior_verdict {
+                return Ok(ResolvedStart {
+                    start: SteerStart::Fixed(steer::verdict_dose(&st.patch.rule, armed)),
+                    prior_verdict: Some(armed),
+                });
+            }
+            let reading = st.patch.reading_of(prompt);
+            let verdict_row = st.patch.verdict_row(reading, prompt.len() as u64) as usize;
+            Ok(ResolvedStart {
+                start: SteerStart::Auto { reading, verdict_row },
+                prior_verdict: None,
+            })
+        }
+    }
+}
+
+/// Resolves the live dose for an in-flight unpinned request when server control changes via
+/// `POST /gaudium/patch`. When control is `Mode::Auto`, applies `verdict_dose(rule, armed)`
+/// (defaulting to unarmed `0.0` if the request did not take a prompt verdict).
+// TODO(rusty-bends-overhaul): disabled control always yields `0.0`; `Mode::Auto` without a prior
+// armed verdict yields `0.0`.
+pub(crate) fn resolve_live_dose(st: &Steering, armed: Option<bool>) -> f32 {
+    let ctl = st.control();
+    if !ctl.enabled {
+        return 0.0;
+    }
+    match ctl.mode {
+        Mode::Manual => steer::dose_real(steer::dose_fixed(ctl.alpha)),
+        Mode::Auto => steer::verdict_dose(&st.patch.rule, armed.unwrap_or(false)),
+    }
+}
+
+/// Evaluates the exact `Mode::Auto` prompt-boundary verdict on one unsteered BF16 residual row
+/// (`bf16_row` of at least `patch.hidden * 2` bytes), using the exact same fixed-point arithmetic
+/// (`nic::twin::steer_cells`, `reads_fixed` / `rule_fixed`, strict `dot > threshold`, and
+/// `steer::verdict_dose`) as the NIC patcher twin.
+// TODO(rusty-bends-overhaul): verdict matches `nic::twin::steer_cells` + `SteerLane` bit-for-bit;
+// unarmed always produces exact `dose == 0.0`, and armed produces `verdict_dose(&patch.rule, true)`.
+pub(crate) fn eval_prompt_verdict(
+    patch: &steer::SteerPatch,
+    reading: Option<usize>,
+    bf16_row: &[u8],
+) -> std::result::Result<AutoVerdict, String> {
+    let hidden = patch.hidden as usize;
+    let need = hidden * 2;
+    if bf16_row.len() < need {
+        return Err(format!(
+            "auto steering residual row too short: {} bytes < {} needed for hidden={hidden}",
+            bf16_row.len(),
+            need
+        ));
+    }
+    let dir = patch.prompt_dir(reading);
+    let threshold = match reading {
+        Some(i) if i < patch.prompt.len() => patch.reads_fixed()[i],
+        Some(i) => {
+            return Err(format!(
+                "auto steering prompt reading index {i} out of range ({})",
+                patch.prompt.len()
+            ));
+        }
+        None => patch.rule_fixed().on,
+    };
+    let (cells, _sat) = crate::nic::twin::steer_cells(
+        &[vec![&bf16_row[..need]]],
+        &dir.weights,
+        hidden,
+        patch.x_base as i32,
+    );
+    let raw_dot = cells[0][0].dot;
+    let armed = raw_dot > threshold;
+    let dose = steer::verdict_dose(&patch.rule, armed);
+    Ok(AutoVerdict { armed, dose, raw_dot, threshold })
+}
+
+/// Wire encoding of `Mode::Auto` `(reading, verdict_row)` for `STEER_AUTO` frames.
+pub(crate) fn write_steer_auto<C>(
+    ctx: &mut C,
+    reading: Option<usize>,
+    verdict_row: usize,
+    mut write_u64: impl FnMut(&mut C, u64) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let encoded_reading = reading.map_or(u64::MAX, |i| i as u64);
+    write_u64(ctx, encoded_reading)?;
+    write_u64(ctx, verdict_row as u64)
+}
+
+/// Wire decoding counterpart to [`write_steer_auto`].
+pub(crate) fn read_steer_auto<C>(
+    ctx: &mut C,
+    mut read_u64: impl FnMut(&mut C) -> std::io::Result<u64>,
+) -> std::io::Result<(Option<usize>, usize)> {
+    let raw = read_u64(ctx)?;
+    let reading = if raw == u64::MAX { None } else { Some(raw as usize) };
+    let verdict_row = read_u64(ctx)? as usize;
+    Ok((reading, verdict_row))
 }
 
 /// Resolves a request's effective manual dose using [`steer::Request::resolve_control`] so any
 /// per-request `ask` (even partial) stays pinned across every resumed run of that reply.
+#[cfg(test)]
 pub(crate) fn effective_manual_dose_for(
     st: &Steering,
     req: Option<&steer::Request>,
@@ -718,6 +869,25 @@ impl SteerRuntime {
         self.write_dose(session, lane, 0.0)
     }
 
+    /// Evaluates the `Mode::Auto` prompt-boundary verdict for `lane` on one unsteered BF16 residual
+    /// row (`bf16_row`). If armed with a non-zero dose, writes `verdict.dose` to `lane`'s HBM dose
+    /// cell and returns `(verdict, fixed_dose_mark)`. Otherwise leaves `lane` at `0.0` with `None`.
+    pub(crate) fn eval_auto_verdict(
+        &mut self,
+        session: &mut DagSession,
+        lane: usize,
+        reading: Option<usize>,
+        bf16_row: &[u8],
+    ) -> std::result::Result<(AutoVerdict, Option<ImageId>), String> {
+        let verdict = eval_prompt_verdict(&self.plan.steering.patch, reading, bf16_row)?;
+        if verdict.armed && verdict.dose != 0.0 {
+            let mark = self.begin_request(session, lane, verdict.dose, false)?;
+            Ok((verdict, mark))
+        } else {
+            Ok((verdict, None))
+        }
+    }
+
     /// Writes `dose` to `lane`'s HBM dose cell if it differs from the currently written value.
     fn write_dose(&mut self, session: &mut DagSession, lane: usize, dose: f32) -> std::result::Result<(), String> {
         if lane >= self.written.len() {
@@ -742,9 +912,12 @@ impl SteerRuntime {
 /// Held as `Option<LaneSteerState>` so `--steer` off incurs zero allocations, zero per-admission
 /// writes, and zero per-step diagnostic checks across every Direct family.
 pub(crate) struct LaneSteerState {
-    next: Vec<Option<f32>>,
+    next: Vec<Option<SteerStart>>,
     active: Vec<f32>,
     mark: Vec<Option<ImageId>>,
+    /// Active Phase-1 `Mode::Auto` probe `(reading, verdict_row)` for each lane (`None` once the
+    /// verdict has been evaluated or for fixed-dose requests).
+    auto_probe: Vec<Option<(Option<usize>, usize)>>,
     fault: Option<String>,
     verify: bool,
     verified_steps: u64,
@@ -756,6 +929,7 @@ impl LaneSteerState {
             next: vec![None; lanes],
             active: vec![0.0; lanes],
             mark: vec![None; lanes],
+            auto_probe: vec![None; lanes],
             fault: None,
             verify: verify_enabled(),
             verified_steps: 0,
@@ -786,12 +960,20 @@ impl LaneSteerState {
     }
 
     pub(crate) fn set_next(&mut self, lane: usize, dose: f32) -> std::result::Result<(), String> {
+        self.set_next_start(lane, SteerStart::Fixed(dose))
+    }
+
+    pub(crate) fn set_next_start(
+        &mut self,
+        lane: usize,
+        start: SteerStart,
+    ) -> std::result::Result<(), String> {
         self.check_lane(lane)?;
-        self.next[lane] = Some(dose);
+        self.next[lane] = Some(start);
         Ok(())
     }
 
-    /// Clears a lane's queued next dose and mark when admission is refused before device work.
+    /// Clears a lane's queued next start, probe, and mark when admission is refused before device work.
     pub(crate) fn clear_pending(&mut self, lane: usize) {
         if let Some(slot) = self.next.get_mut(lane) {
             *slot = None;
@@ -799,14 +981,29 @@ impl LaneSteerState {
         if let Some(slot) = self.mark.get_mut(lane) {
             *slot = None;
         }
+        if let Some(slot) = self.auto_probe.get_mut(lane) {
+            *slot = None;
+        }
+    }
+
+    /// Consumes the queued next start for `lane` (defaulting to `SteerStart::Fixed(0.0)`).
+    pub(crate) fn take_next_start(&mut self, lane: usize) -> SteerStart {
+        self.next
+            .get_mut(lane)
+            .and_then(Option::take)
+            .unwrap_or(SteerStart::Fixed(0.0))
     }
 
     /// Consumes the queued next dose for `lane` (defaulting to `0.0`).
+    #[cfg(test)]
     pub(crate) fn take_next(&mut self, lane: usize) -> f32 {
-        self.next.get_mut(lane).and_then(Option::take).unwrap_or(0.0)
+        match self.take_next_start(lane) {
+            SteerStart::Fixed(d) => d,
+            SteerStart::Auto { .. } => 0.0,
+        }
     }
 
-    /// Records the started dose and prefix-cache mark for `lane`.
+    /// Records the started dose and prefix-cache mark for `lane` (clearing any prior auto probe).
     pub(crate) fn set_started(&mut self, lane: usize, dose: f32, mark: Option<ImageId>) {
         if let Some(slot) = self.active.get_mut(lane) {
             *slot = dose;
@@ -814,11 +1011,38 @@ impl LaneSteerState {
         if let Some(slot) = self.mark.get_mut(lane) {
             *slot = mark;
         }
+        if let Some(slot) = self.auto_probe.get_mut(lane) {
+            *slot = None;
+        }
     }
 
-    /// Records a mid-request live dose change on `lane` and drops its prefix-cache mark.
-    /// Returns `true` if `clean_dose` differed from the lane's previously active dose.
+    /// Records an active Phase-1 `Mode::Auto` probe on `lane` (running unsteered at `0.0`).
+    pub(crate) fn set_auto_probe(&mut self, lane: usize, reading: Option<usize>, verdict_row: usize) {
+        if let Some(slot) = self.active.get_mut(lane) {
+            *slot = 0.0;
+        }
+        if let Some(slot) = self.mark.get_mut(lane) {
+            *slot = None;
+        }
+        if let Some(slot) = self.auto_probe.get_mut(lane) {
+            *slot = Some((reading, verdict_row));
+        }
+    }
+
+    pub(crate) fn auto_probe_row(&self, lane: usize) -> Option<usize> {
+        self.auto_probe.get(lane).and_then(|p| p.map(|(_, row)| row))
+    }
+
+    pub(crate) fn take_auto_probe(&mut self, lane: usize) -> Option<(Option<usize>, usize)> {
+        self.auto_probe.get_mut(lane).and_then(Option::take)
+    }
+
+    /// Records a mid-request live dose change on `lane`, dropping any pending auto probe and its
+    /// prefix-cache mark. Returns `true` if `clean_dose` differed from the lane's previously active dose.
     pub(crate) fn note_live_dose(&mut self, lane: usize, clean_dose: f32) -> bool {
+        if let Some(p) = self.auto_probe.get_mut(lane) {
+            *p = None;
+        }
         let Some(slot) = self.active.get_mut(lane) else {
             return false;
         };
@@ -885,6 +1109,7 @@ impl LaneSteerState {
         self.next.fill(None);
         self.mark.fill(None);
         self.active.fill(0.0);
+        self.auto_probe.fill(None);
         for lane in 0..self.active.len() {
             if let Err(e) = reset_lane(lane) {
                 self.fault.get_or_insert(e);
@@ -1417,5 +1642,115 @@ mod tests {
         assert_eq!(st.take_next(1), 0.0);
         assert_eq!(st.take_next(2), 0.0);
         assert_eq!(st.mark(0), None);
+    }
+
+    #[test]
+    fn eval_prompt_verdict_matches_twin_bit_for_bit() {
+        use crate::fp8::f32_to_bf16_rne;
+        use crate::nic::layout as fw;
+        use crate::nic::twin::{SteerLane, SteerRule};
+        use crate::steer::SteerPatch;
+
+        let hidden = 128usize;
+        let mut dir = vec![0.0f32; hidden];
+        dir[0] = 1.0;
+        let mut prompt_dir = vec![0.0f32; hidden];
+        prompt_dir[1] = 1.0;
+        let enc = |v: &[f32]| {
+            let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+            crate::vision::media::base64_encode(&bytes)
+        };
+        let json = format!(
+            r#"{{
+              "format": "gaudium-patch-1",
+              "name": "auto-verdict-test",
+              "hidden": {hidden},
+              "x_base": 127,
+              "steer": {{
+                "layers": [{{"layer": 4, "direction": "{}", "mean_base": 0.0, "std_base": 1.0, "mean_target": 2.0, "threshold": 1.0}}],
+                "trigger_layer": 4,
+                "alpha_range": [-4.0, 4.0],
+                "rule": {{"alpha": 2.5, "release": 0.5, "ramp": 0.0, "hold": "request"}},
+                "prompt": [
+                  {{"name": "turn-end", "ends_with": [10, 20, 30], "back": 2, "direction": "{}", "mean_base": 0.0, "std_base": 1.0, "mean_target": 4.0, "threshold": 2.0}}
+                ]
+              }}
+            }}"#,
+            enc(&dir),
+            enc(&prompt_dir)
+        );
+        let patch = SteerPatch::parse(&json).unwrap();
+        let rule: SteerRule = patch.rule_fixed();
+
+        // Check default trigger reading (None) on unarmed (0.5 <= 1.0) and armed (1.5 > 1.0).
+        for &(val, want_armed) in &[(0.5f32, false), (1.0f32, false), (1.5f32, true)] {
+            let mut row = vec![0u8; hidden * 2];
+            row[0..2].copy_from_slice(&f32_to_bf16_rne(val).to_le_bytes());
+            let v = eval_prompt_verdict(&patch, None, &row).unwrap();
+            let mut twin_lane = SteerLane::default();
+            twin_lane.ctl(&rule, fw::SM_AUTO, 0, true);
+            twin_lane.step(&rule, &[v.raw_dot], true);
+            assert_eq!(v.armed, twin_lane.armed, "val={val} must match SteerLane bit-for-bit");
+            assert_eq!(v.armed, want_armed, "val={val}");
+            assert_eq!(v.dose, if want_armed { 2.5 } else { 0.0 });
+        }
+
+        // Check prompt reading Some(0) (ch 1, threshold 2.0, back 2).
+        for &(val, want_armed) in &[(1.5f32, false), (2.0f32, false), (2.5f32, true)] {
+            let mut row = vec![0u8; (hidden + 64) * 2]; // padded row also accepted
+            row[2..4].copy_from_slice(&f32_to_bf16_rne(val).to_le_bytes());
+            let v = eval_prompt_verdict(&patch, Some(0), &row).unwrap();
+            assert_eq!(v.armed, want_armed, "prompt reading val={val}");
+            assert_eq!(v.dose, if want_armed { 2.5 } else { 0.0 });
+        }
+
+        // Check resolve_start & verdict reuse across thinking-budget cuts.
+        let st = Steering::new(patch);
+        st.set(&Ask { enabled: Some(true), mode: Some(Mode::Auto), alpha: None }).unwrap();
+        let req = steer::Request::new(Some(Ask { enabled: Some(true), mode: Some(Mode::Auto), alpha: None }));
+        let prompt = vec![1, 2, 10, 20, 30];
+        assert_eq!(
+            resolve_start(&st, Some(&req), &prompt).unwrap(),
+            ResolvedStart { start: SteerStart::Auto { reading: Some(0), verdict_row: 2 }, prior_verdict: None }
+        );
+        req.set_verdict(true);
+        // Resumed run (thinking-budget cut) reuses the first run's verdict without re-probing!
+        let r2 = resolve_start(&st, Some(&req), &[1, 2, 10, 20, 30, 99, 100]).unwrap();
+        assert_eq!(r2, ResolvedStart { start: SteerStart::Fixed(2.5), prior_verdict: Some(true) });
+        // Live dose under Mode::Auto reflects the verdict (and 0.0 if none taken).
+        assert_eq!(resolve_live_dose(&st, r2.prior_verdict), 2.5);
+        assert_eq!(resolve_live_dose(&st, Some(false)), 0.0);
+        assert_eq!(resolve_live_dose(&st, None), 0.0);
+        st.set(&Ask { enabled: Some(false), mode: None, alpha: None }).unwrap();
+        assert_eq!(resolve_live_dose(&st, r2.prior_verdict), 0.0);
+        // Finding 5b: toggling live control Off -> Auto on a resumed armed run preserves prior_verdict.
+        st.set(&Ask { enabled: Some(true), mode: Some(Mode::Auto), alpha: None }).unwrap();
+        assert_eq!(resolve_live_dose(&st, r2.prior_verdict), 2.5);
+
+        // Finding 5a: an unpinned request starting disabled/manual MUST call begin_run on Run 1 so
+        // switching live control to Mode::Auto before a thinking-budget restart never probes the
+        // extended prompt.
+        st.set(&Ask { enabled: Some(false), mode: None, alpha: None }).unwrap();
+        let unpinned = steer::Request::new(None);
+        assert_eq!(
+            resolve_start(&st, Some(&unpinned), &prompt).unwrap(),
+            ResolvedStart { start: SteerStart::Fixed(0.0), prior_verdict: None }
+        );
+        st.set(&Ask { enabled: Some(true), mode: Some(Mode::Auto), alpha: None }).unwrap();
+        assert_eq!(
+            resolve_start(&st, Some(&unpinned), &[1, 2, 10, 20, 30, 99, 100]).unwrap(),
+            ResolvedStart { start: SteerStart::Fixed(0.0), prior_verdict: Some(false) }
+        );
+    }
+
+    #[test]
+    fn live_zero_dose_cancels_active_auto_probe_without_taint() {
+        let mut st = LaneSteerState::new(2);
+        st.set_auto_probe(0, None, 15);
+        assert_eq!(st.auto_probe_row(0), Some(15));
+        // Live Auto -> Off (0.0 -> 0.0) cancels the probe cleanly even though active dose stays 0.0.
+        assert!(!st.note_live_dose(0, 0.0));
+        assert_eq!(st.auto_probe_row(0), None);
+        assert_eq!(st.active_dose(0), 0.0);
     }
 }

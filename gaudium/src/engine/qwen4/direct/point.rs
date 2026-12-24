@@ -70,7 +70,7 @@ pub(super) fn contract(guid: &str) -> Option<Program> {
         // is unused. Keep the full ABI, including the shared FP32 slot.
         "gaudium_moe_route" => program!(
             "moe_routesg_gaudi2.o",
-            "607c92bfbc5205c66fad3b780253328825f5740cf94c3bda9a91f562d89f210c341ad40cc77c713bf011cd8fd726ec38",
+            "e9bbb7d7af7b4dba802b99ec6197b386a964f11329e4873bc3a8f17090b21032dd06353806d42d9c6e6d30c50b97b129",
             ONE, [8, 1],
             Input(Bf16) => [256, 1],
             Input(Bf16) => [1, 1],

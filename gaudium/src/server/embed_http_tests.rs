@@ -178,6 +178,7 @@ pub(super) fn build_embed_harness(
         pooling: None,
         embeddings: false,
         switch_hold_secs: 0,
+        exit_on_card_fault: None,
     };
 
     let mut reg = Vec::new();
@@ -273,6 +274,7 @@ pub(super) fn build_embed_harness(
         files: None,
         batches: None,
         turn: super::turn_prefill::TurnPrefill::default(),
+        fault_exit: Default::default(),
         media: Mutex::new(
             crate::media::MediaRuntime::for_tests(32),
         ),
@@ -648,8 +650,8 @@ fn mixed_server_isolates_chat_and_embedding_endpoints() {
 #[test]
 fn switch_hold_keeps_embedding_model_resident_for_hold_window_then_swaps_cleanly() {
     use std::io::Read;
-    // Room for a loaded host to get four requests in before the hold ends.
-    const HOLD: u64 = 4;
+    // Longer than a loaded host needs for the steps below: the test ends the hold itself.
+    const HOLD: u64 = 60;
 
     let per_model = vec![(
         "emb".to_string(),
@@ -670,7 +672,6 @@ fn switch_hold_keeps_embedding_model_resident_for_hold_window_then_swaps_cleanly
     assert_eq!(eh.h.state.models[0].lanes, 2);
 
     // 1. Load the embedding model and inspect /gaudium/engine status.
-    let before_hold = Instant::now();
     let (st, ok) = eh.h.post("/v1/embeddings", r#"{"model":"emb","input":"warm"}"#);
     assert_eq!(st, 200, "{ok}");
 
@@ -713,13 +714,13 @@ fn switch_hold_keeps_embedding_model_resident_for_hold_window_then_swaps_cleanly
     let (_, eng_mid) = eh.h.get("/gaudium/engine");
     assert_eq!(s(&parsed(&eng_mid), &["resident"]), "emb", "{eng_mid}");
 
-    // 4. Once the hold expires, the waiting chat request swaps to chat and streams its reply.
+    // 4. Once the hold is over (the load is made one hold older), the waiting chat request swaps
+    //    to chat and streams its reply.
+    {
+        let mut slot = eh.h.state.slot.lock().unwrap();
+        slot.since = slot.since.checked_sub(Duration::from_secs(HOLD)).unwrap();
+    }
     c.read_to_end(&mut raw).unwrap();
-    let waited = before_hold.elapsed();
-    assert!(
-        waited >= Duration::from_secs(HOLD),
-        "chat swapped before hold expired ({waited:?})"
-    );
     let (status, _, body) = split_response(&raw);
     assert_eq!(status, 200, "{body}");
     assert!(body.contains(": keep-alive\n\n"), "{body}");

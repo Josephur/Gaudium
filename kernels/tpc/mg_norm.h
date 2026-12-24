@@ -1,4 +1,4 @@
-// Row RMS scale and the normalising pass of the Muse Glimmer norm kernels (mg_rmsnorm, mg_post_norm_add, mg_rmsnorm_fp8).
+// Row RMS scale and the normalising pass of the Muse Glimmer norm kernels (mg_rmsnorm, mg_post_norm_add, mg_rmsnorm_fp8, mg_resnorm).
 //   s = rsqrt(mean(f32(x)^2) + eps),  n = f32(x) * s * (bias + f32(w))
 // The squares of the even and of the odd lanes are added up in channel order, each in its own accumulator, then the
 // two accumulators and their 64 lanes are folded. The normalising pass takes four vectors at a time, their loads
@@ -13,6 +13,18 @@
     _r = MG_NORM_MOVDG(_a, 1, 2, 3, 0, _a); _a = _a + _r; _r = MG_NORM_MOVDG(_a, 2, 3, 0, 1, _a); _a = _a + _r; \
     _a = _a + v_f32_shuffle_b(_a, P8, 0, _a); _a = _a + v_f32_shuffle_b(_a, P4, 0, _a); \
     _a = _a + v_f32_shuffle_b(_a, P2, 0, _a); _a = _a + v_f32_shuffle_b(_a, P1, 0, _a); _a; })
+// 1 / sqrt(x) of a normal x > 0 without the function tables, so that a kernel keeps the large vector memory: a first value from the
+// halved exponent (3.4 % off), then three Newton steps y + y (1/2 - x/2 y y) (0.2 %, 5e-6, 3e-11).
+static inline float64 mg_rsqrt(const float64 x)
+{
+    const float64 hf = 0.5f, h = v_f32_mul_b(x, 0.5f);
+    const int64 i = 0x5f375a86 - ((*(const int64*)&x) >> 1);
+    float64 y = *(const float64*)&i;
+    y = v_f32_mac_b(y, v_f32_mac_b(v_f32_mul_b(h, y), y, hf, SW_NEG, 1, 0), y, 0, 1, 0);
+    y = v_f32_mac_b(y, v_f32_mac_b(v_f32_mul_b(h, y), y, hf, SW_NEG, 1, 0), y, 0, 1, 0);
+    y = v_f32_mac_b(y, v_f32_mac_b(v_f32_mul_b(h, y), y, hf, SW_NEG, 1, 0), y, 0, 1, 0);
+    return y;
+}
 static inline uchar256 mg_norm_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsigned char)s; return ((src & 7) | ((src >> 3) << 5)) | 0x80; }
 // The lane patterns of the fold: declare once a kernel.
 #define MG_NORM_PATTERNS \
@@ -38,7 +50,7 @@ static inline uchar256 mg_norm_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (
         const float128 _f = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(_c, x_)); \
         MG_NORM_SQ(_f) \
     } \
-    s_ = v_rsqrt_f32(MG_NORM_REDUCE64(mg_acc.v1 + mg_acc.v2, mg_p8, mg_p4, mg_p2, mg_p1) * invc_ + eps_); }
+    s_ = mg_rsqrt(MG_NORM_REDUCE64(mg_acc.v1 + mg_acc.v2, mg_p8, mg_p4, mg_p2, mg_p1) * invc_ + eps_); }
 // Vector i_ of a group at channel k of row p: its loads, then n = f32(x) * s * (bias + f32(w)).
 #define MG_NORM_LD(i_, x_, w_) const int5 c##i_ = {k + 128 * i_, p, 0, 0, 0}; const int5 d##i_ = {k + 128 * i_, 0, 0, 0, 0}; \
     const bfloat128 xb##i_ = v_bf16_ld_tnsr_b(c##i_, x_); const bfloat128 wb##i_ = v_bf16_ld_tnsr_b(d##i_, w_);

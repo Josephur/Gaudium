@@ -179,16 +179,6 @@ __local__ float64 XV[64];   // VLM staging of one row-chunk's scores (C <= 4096;
 #define PIPE_ON 1
 __local__ float64 XP[128];
 #endif
-#ifdef QPIPE
-// -DQPIPE (with -DQSA -DFASTEXP): the pipelined sweeps of -DPIPE for rows under a mask. Sweep 1 stages a row's scores with the masked
-// ones already replaced by NEG, so sweep 2 needs one selection a vector instead of three operations. All rows of a box run to the last
-// 256-block that any of them sees: past its own end a row adds exact zeros and stores zeros. Per row the unmasked values, their order
-// and their accumulators are those of the unpipelined build, so P and the stats are bit-identical (no score is exactly NEG).
-#if !defined(QSA) || !defined(FASTEXP) || defined(KV8) || defined(TREE)
-#error "QPIPE requires -DQSA -DFASTEXP and BF16 K/V"
-#endif
-__local__ float64 XQ[128];   // two rows of C <= 4096 scores
-#endif
 #if defined(QSA) && defined(KV8) && defined(FASTEXP)
 void main(tensor scores, tensor cursor, tensor qsel, tensor kv8, tensor P, tensor stats, int T, int nch, int C, int coff, int mode, int pbase, int fmt, int qfull)
 #elif defined(QSA) && defined(KV8)
@@ -310,81 +300,6 @@ void main(tensor scores, tensor cursor, tensor P, tensor stats, int T, int nch, 
                     float64 s = REDUCE64((s0 + s1) + (s2 + s3), P8, P4, P2, P1);
                     STATS_ST(sc, m, s);
                 }
-            }
-            continue;
-        }
-#endif
-#ifdef QPIPE
-        if (isz[0] > 0 && C <= 4096) {
-            const int row0 = idx[0], row1 = idx[0] + isz[0];
-            // the most positions of this chunk a row of the box sees: its last step row, or the step's last where the box wraps
-            const int tn = row0 / T == (row1 - 1) / T ? (row1 - 1) % T : T - 1;
-            int jmax = (mode == 0 ? cur + tn + 1 : cur) - base;
-            jmax = jmax <= 0 ? 0 : jmax >= C ? C : (jmax + 255) & ~255;   // P past it is zero in every row
-            float64 m = NEG, s0, s1, s2, s3, n0, n1, n2, n3;
-            int64 w0, w1;
-            int xb = 0, nv;
-            const int5 step = {256, 0, 0, 0, 0};
-            // the mask words and the causal bound of row r
-#define QP_ROW(r_) { const int t = (r_) % T; nv = (mode == 0 ? cur + t + 1 : cur) - base; \
-                     n0 = NEG; n1 = NEG; n2 = NEG; n3 = NEG; \
-                     const int on = (mode != 0) || (qfull == 0) || (cur + t + 1 > qfull); \
-                     int5 qc = {0, base >> 11, t, 0, 0}; w0 = v_i32_ld_tnsr_b(qc, qsel); \
-                     qc[1] = (base + (C > 2048 ? 2048 : 0)) >> 11; w1 = v_i32_ld_tnsr_b(qc, qsel); \
-                     if (!on) { w0 = -1; w1 = -1; } }
-#define QP_BIT(x_, bit_) v_f32_sel_eq_i32_b(v_i32_and_b(qw, (bit_)), 0, NEG, (x_))
-#define QP_END(x_, k_) v_f32_sel_less_i32_b(col + (k_), nv, (x_), NEG)
-#define QP_ALL(x_, k_) (x_)
-            // sweep 1 of the next 256 columns of the row at c0 .. c3 (64 columns apart): loads, mask, VLM staging, max. The mask words
-            // move down by the four bits they gave.
-#define QP_S1(j_, END_) { const int q_ = nb + ((j_) >> 6); \
-                    float64 y0 = v_f32_ld_tnsr_b(c0, scores), y1 = v_f32_ld_tnsr_b(c1, scores), y2 = v_f32_ld_tnsr_b(c2, scores), y3 = v_f32_ld_tnsr_b(c3, scores); \
-                    c0 = c0 + step; c1 = c1 + step; c2 = c2 + step; c3 = c3 + step; \
-                    y0 = END_(QP_BIT(y0, 1), 0); y1 = END_(QP_BIT(y1, 2), 64); y2 = END_(QP_BIT(y2, 4), 128); y3 = END_(QP_BIT(y3, 8), 192); \
-                    qw = v_i32_shr_b(qw, 4); \
-                    XQ[q_] = y0; XQ[q_ + 1] = y1; XQ[q_ + 2] = y2; XQ[q_ + 3] = y3; \
-                    n0 = v_f32_max_b(n0, y0); n1 = v_f32_max_b(n1, y1); n2 = v_f32_max_b(n2, y2); n3 = v_f32_max_b(n3, y3); }
-            // sweep 2 of the same block of row `row`, staged at xb: exp, sums, P
-#define QP_EXP(x_) v_f32_sel_eq_f32_b((x_), NEG, 0.f, DEXP((x_) - m))
-#define QP_S2(j_) { const int q_ = xb + ((j_) >> 6); \
-                    float64 x0 = XQ[q_], x1 = XQ[q_ + 1], x2 = XQ[q_ + 2], x3 = XQ[q_ + 3]; \
-                    float64 e0 = QP_EXP(x0), e1 = QP_EXP(x1), e2 = QP_EXP(x2), e3 = QP_EXP(x3); \
-                    s0 = s0 + e0; s1 = s1 + e1; s2 = s2 + e2; s3 = s3 + e3; \
-                    float128 pa; pa.v1 = e0; pa.v2 = e1; float128 pb; pb.v1 = e2; pb.v2 = e3; \
-                    int5 oc = {(j_), row, b, 0, 0}; v_bf16_st_tnsr(oc, P, v_convert_f32_to_bf16_all_b(pa)); \
-                    oc[0] = (j_) + 128; v_bf16_st_tnsr(oc, P, v_convert_f32_to_bf16_all_b(pb)); }
-#define QP_MAX() REDUCE_MAX64(v_f32_max_b(v_f32_max_b(n0, n1), v_f32_max_b(n2, n3)), P8, P4, P2, P1)
-#define QP_SWEEP(END_, S2_) for (int jg = 0; jg < jmax; jg += 2048) { \
-                    int64 qw = jg ? w1 : w0; const int je = jg + 2048 < jmax ? jg + 2048 : jmax; \
-                    for (int j = jg; j < je; j += 256) { const int64 col = lane + j; QP_S1(j, END_) S2_(j) } }
-#define QP_AT(r_) int5 c0 = {0, (r_), b, 0, 0}, c1 = {64, (r_), b, 0, 0}, c2 = {128, (r_), b, 0, 0}, c3 = {192, (r_), b, 0, 0};
-#define QP_NONE(j_)
-            {   // sweep 1 of the box's first row
-                const int nb = 0;
-                QP_AT(row0)
-                QP_ROW(row0)
-                QP_SWEEP(QP_END, QP_NONE)
-                m = QP_MAX();
-            }
-            for (int row = row0; row < row1; ++row) {
-                int5 sc = {0, 0, row, b, 0};
-                s0 = 0.f; s1 = 0.f; s2 = 0.f; s3 = 0.f;
-                if (row + 1 < row1) {   // sweep 2 of this row with sweep 1 of the next one inside it
-                    const int nb = xb ^ 64;
-                    QP_AT(row + 1)
-                    QP_ROW(row + 1)
-                    if (nv >= jmax) { QP_SWEEP(QP_ALL, QP_S2) } else { QP_SWEEP(QP_END, QP_S2) }
-                    float64 s = REDUCE64((s0 + s1) + (s2 + s3), P8, P4, P2, P1);
-                    float64 mn = QP_MAX();
-                    STATS_ST(sc, m, s);
-                    m = mn; xb = nb;
-                } else {
-                    for (int j = 0; j < jmax; j += 256) QP_S2(j)
-                    float64 s = REDUCE64((s0 + s1) + (s2 + s3), P8, P4, P2, P1);
-                    STATS_ST(sc, m, s);
-                }
-                float128 zz; zz.v1 = 0.f; zz.v2 = 0.f;
-                for (int j = jmax; j < C; j += 128) { int5 oc = {j, row, b, 0, 0}; v_bf16_st_tnsr(oc, P, v_convert_f32_to_bf16_all_b(zz)); }
             }
             continue;
         }

@@ -1,0 +1,623 @@
+//! Several lanes of an Inkling 2 load, behind the shared lane driver ([`crate::engine::direct_lanes`]).
+//!
+//! The buffers of a one-lane load are the staging: the prompt programs read every lane's prompt there,
+//! and a prompt that is read moves into the lane's own caches, rings and histories
+//! ([`plan::of_lane`]). From there a lane writes in one of two ways, each with the bits of one lane alone:
+//!
+//! - a step of its own: the programs of a one-lane step on that lane's buffers;
+//! - a step the writing lanes share: their rows go through every product together, but for the
+//!   attention, which each lane runs over its own caches. With drafts, each lane's block comes before
+//!   it and its context behind it.
+//!
+//! [`pace::Pace`] takes the way that makes the most tokens a millisecond, by what the steps took.
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
+use super::draft::policy;
+use super::pace;
+use super::plan::{self, kept_name, Place, Plan, CARRY};
+use super::reuse::State;
+use super::runtime::{Engine as Card, Turn};
+use super::worker::{admit, Admitted, METHODS};
+use crate::engine::direct_batch_pick::{HostRows, Lane};
+use crate::engine::direct_batch_worker::{self, BatchLaneAdmit, BatchLaneServer, LaneServer, Reply, Stepped};
+use crate::engine::direct_files::Files;
+use crate::engine::direct_host::{self, Copies, HostSide};
+use crate::engine::direct_lanes::{Ask, LaneEngine, LaneLoop, LaneStage, Refused, StagePairs, Stride, Verified};
+use crate::engine::direct_owner;
+use crate::engine::inkling2::IkDims;
+use crate::engine::lane_reuse::{Kept, Shelves};
+use crate::engine::qwen3::prefix_cache::PrefixStats;
+use crate::engine::qwen3::spec::WidthPolicy;
+use crate::engine::{EngineConfig, GenParams};
+use g2cf_exec::arena::Span;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Duration;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// What the engine keeps of a lane beside its buffers.
+#[derive(Default)]
+struct Seat {
+    /// Tokens of the request's prompt.
+    prompt: usize,
+    /// What chooses the drafts of its steps (`None`: it makes none).
+    drafts: Option<WidthPolicy>,
+    /// The row of its last pass whose context the next block starts from.
+    markov: u64,
+    /// The drafts of its last step.
+    last: u64,
+    /// Its first row in that step.
+    row: usize,
+}
+
+impl Seat {
+    /// What a step with `drafts` drafts makes of tokens, `left` at most.
+    fn tokens(&self, drafts: u64, left: usize) -> f64 {
+        pace::tokens(self.drafts.as_ref(), drafts, left)
+    }
+}
+
+/// The lanes of an open load.
+pub(super) struct Engine {
+    card: Card,
+    stage: Option<LaneStage>,
+    kept: Kept,
+    /// The draft counts of the load.
+    counts: Vec<u64>,
+    eos: Vec<u32>,
+    seats: Vec<Seat>,
+    /// Lanes that still have a step of their own to take in this round: a shared one would write rows of
+    /// those that had theirs.
+    apart: usize,
+    /// The lane whose prompt ended last, and the choice behind it.
+    first: (usize, i32),
+}
+
+/// `pairs` as few copies: those that lie behind one another on both sides are one.
+// TODO(rusty-bends-overhaul): the pairs cover the bytes of the ones given, each once and with the same
+// partner.
+fn joined(pairs: impl IntoIterator<Item = (Span, Span)>, within: Span) -> Result<Vec<(Span, Span)>> {
+    let end = |s: Span| s.address() + s.bytes();
+    let mut out: Vec<(Span, Span)> = vec![];
+    for (a, b) in pairs {
+        match out.last_mut() {
+            Some(l) if end(l.0) == a.address() && end(l.1) == b.address() => {
+                let grown = |s: Span, more: Span| within.subspan(s.address() - within.address(), s.bytes() + more.bytes());
+                *l = (grown(l.0, a)?, grown(l.1, b)?);
+            }
+            _ => out.push((a, b)),
+        }
+    }
+    Ok(out)
+}
+
+/// What moves between the buffers the prompts are read on and place `place`: the state behind the rows
+/// (of a lane) whole, the caches by chunks.
+// TODO(rusty-bends-overhaul): the pairs hold every cache, ring and history once, and chunk `c` holds
+// the rows of chunk `c` of each cache.
+fn stage_pairs(d: &IkDims, plan: &Plan, at: &BTreeMap<String, Span>, within: Span, place: Place) -> Result<StagePairs> {
+    let (from, to) = (State::of(d, plan, at, None)?, State::of(d, plan, at, Some(place))?);
+    let ((a, live), (b, own)) = (from.parts(), to.parts());
+    let mut state = joined(live.iter().copied().zip(own.iter().copied()), within)?;
+    state.extend(at.get(CARRY).copied().zip(at.get(&place.name(CARRY)).copied()));
+    let each = a.chunk_bytes()?.0;
+    let chunk = |c: u64| -> Result<Vec<(Span, Span)>> { a.caches.iter().zip(&b.caches).map(|(a, b)| Ok((a.subspan(c * each, each)?, b.subspan(c * each, each)?))).collect() };
+    let chunks = (0..b.chunks).map(chunk).collect::<Result<_>>()?;
+    let state = if state.is_empty() { vec![] } else { vec![state] };
+    Ok(StagePairs { save: state.clone(), load: state, chunks, spared: vec![], within: Some([within; 2]) })
+}
+
+/// The copies of the state the prompts leave into every kept position's place, the lanes' first.
+fn kept_pairs(d: &IkDims, plan: &Plan, at: &BTreeMap<String, Span>, within: Span) -> Result<Vec<Vec<(Span, Span)>>> {
+    let from = State::of(d, plan, at, None)?;
+    let live = from.parts().1;
+    (0..plan.keep.places(plan.lanes as u64))
+        .map(|i| {
+            let to = *at.get(&kept_name(i)).ok_or("a kept position without its place")?;
+            joined(live.iter().copied().zip(from.copied(to)?), within)
+        })
+        .collect()
+}
+
+impl Engine {
+    /// The copies between the buffers the prompts are read on, the lanes and what they keep.
+    fn prepare_stage(card: &mut Card) -> Result<LaneStage> {
+        let (d, plan, at) = (card.model.d.clone(), card.model.plan.clone(), card.buffers().clone());
+        let (lanes, shelves, within) = (plan.lanes, plan.keep.shelves as usize, card.area().span());
+        let (session, lease) = card.card();
+        lease.before_program()?;
+        let before = session.free_command_pages();
+        let place = |i: usize| if i < lanes { Place::Lane(i) } else { Place::Shelf(i - lanes) };
+        let stage = LaneStage::prepare(session, lanes, shelves, d.chunk as usize, |i| stage_pairs(&d, &plan, &at, within, place(i)), &kept_pairs(&d, &plan, &at, within)?)?;
+        eprintln!("[ik2-direct] {lanes} lanes: {} command pages of copies, {} free", before - session.free_command_pages(), session.free_command_pages());
+        if crate::engine::direct_owner::wide_commands(lanes) == 0 {
+            eprintln!("[ik2-direct] {lanes} lanes without the 224 MiB command area (GAUDIUM_DIRECT_ROUTED_PROFILE, docs/g2cfirm.md): their steps are prepared again and again, and several requests may take longer together than one after the other");
+        }
+        Ok(stage)
+    }
+
+    /// Host memory behind the lanes' kept prompts (`--cache-ram`), and their files (`--prompt-store`).
+    fn saved(&mut self, cfg: &EngineConfig) -> Result<(Option<Vec<HostSide>>, Option<Files>)> {
+        let slots = self.kept.slots;
+        let area = self.card.area();
+        let lane = |card: &Card, j: usize| -> Result<_> {
+            let of = (0..slots).map(|i| card.buffers().get(&kept_name(j as u64 * slots + i)).copied().ok_or("a lane without its kept positions")).collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(card.state(Some(Place::Lane(j)))?.lane_rows(&of)?)
+        };
+        let hosts = if slots == 0 { None } else {
+            let lanes = (0..self.seats.len()).map(|j| lane(&self.card, j)).collect::<Result<Vec<_>>>()?;
+            let (session, lease) = self.card.card();
+            HostSide::open_lanes(session, &lanes, self.kept.tile, vec![area], &|| lease.before_program().map_err(|e| e.to_string()))?
+        };
+        let state = self.card.state(Some(Place::Lane(0)))?;
+        let files = Files::open(
+            cfg.prompt_store.as_ref(),
+            hosts.as_deref(),
+            || {
+                let first = lane(&self.card, 0)?.slots.into_iter().next().ok_or("a lane keeps no position")?;
+                Ok(crate::engine::direct_files::Contents { state: first, ..state.contents()? })
+            },
+            self.kept.tile,
+            |store, of| Ok(vec![state.store(store, of, cfg, &self.card.model.plan)?]),
+        )?;
+        Ok((hosts, files))
+    }
+
+    /// The staging, for one of its moves.
+    fn staged<T>(&mut self, f: impl FnOnce(&mut LaneStage, &mut g2cf_exec::runtime::dag::DagSession) -> Result<T>) -> Result<T> {
+        let (session, lease) = self.card.card();
+        lease.before_program()?;
+        f(self.stage.as_mut().ok_or("a load without its staging")?, session)
+    }
+
+    /// The drafts lane `ask` may have in a step: none where a token is forced, or is the reply's last.
+    fn room(&self, ask: &Ask<'_>) -> u64 {
+        let made = ask.pos + 1 - self.seats[ask.lane].prompt;
+        let forced = ask.params.force_tokens.as_ref().is_some_and(|f| made < f.len());
+        if forced || ask.left <= 1 { 0 } else { self.card.drafts_at(ask.pos as u64) as u64 }
+    }
+
+    /// The drafts of lane `ask`'s own step ([`Pace::drafts`]).
+    // TODO(rusty-bends-overhaul): own_drafts(ask) <= room(ask).
+    fn own_drafts(&self, ask: &Ask<'_>) -> u64 {
+        self.card.choose(Some(Place::Lane(ask.lane)), self.seats[ask.lane].drafts.as_ref(), ask.pos as u64, self.room(ask) as usize, ask.left)
+    }
+
+    /// The step the lanes that ask share, if it makes more tokens a millisecond than steps of their own:
+    /// the part of each lane and the rows of all. Its programs name the buffers of its lanes, so there is
+    /// a step for every two lanes and for each group of four, and so on ([`plan::group`]): resting lanes
+    /// fill it, which write behind the rows they keep.
+    // TODO(rusty-bends-overhaul): every lane that asks has one part, and every part lies inside the context.
+    fn shared(&self, asks: &[Ask<'_>], parked: &[u32]) -> Option<(Vec<Turn>, u64)> {
+        let ctx = self.max_ctx() as u64;
+        let block = self.card.model.drafter.as_ref().map_or(1, |g| g.c.block);
+        let (mut own, mut tokens) = (0.0, 0.0);
+        let steps = asks.iter().map(|a| a.left as f64 / self.seats[a.lane].tokens(self.own_drafts(a), a.left)).fold(f64::MAX, f64::min);
+        for a in asks {
+            let n = self.own_drafts(a);
+            own += self.card.pace.ms(1, n + 1, self.card.own_ready(Some(Place::Lane(a.lane)), a.pos as u64, n), steps);
+            tokens += self.seats[a.lane].tokens(n, a.left);
+        }
+        let mut lanes: Vec<usize> = asks.iter().map(|a| a.lane).collect();
+        lanes.sort_unstable();
+        let (mut best, mut most) = (None, tokens / own);
+        for (n, rows) in plan::shared_shapes(self.seats.len(), block) {
+            let Some(group) = plan::group(n, self.seats.len(), &lanes) else { continue };
+            let turn = |a: &Ask<'_>| {
+                let seat = &self.seats[a.lane];
+                let drafts = rows > 1 && self.room(a) >= rows - 1 && seat.drafts.as_ref().is_some_and(|p| p.expected_tokens(rows - 1) > 0.0);
+                Turn { lane: a.lane, tok: a.last, pos: a.pos as u64, drafts, follow: seat.drafts.is_some(), markov: seat.markov }
+            };
+            let resting = |lane: usize| Turn { lane, tok: 0, pos: parked[lane].into(), drafts: false, follow: false, markov: 0 };
+            let turns: Vec<Turn> = group.into_iter().map(|lane| asks.iter().find(|a| a.lane == lane).map_or_else(|| resting(lane), turn)).collect();
+            let made: f64 = asks.iter().map(|a| self.seats[a.lane].tokens(if turns.iter().any(|t| t.lane == a.lane && t.drafts) { rows - 1 } else { 0 }, a.left)).sum();
+            if turns.iter().any(|t| t.pos + rows > ctx) {
+                continue;
+            }
+            let rate = made / self.card.pace.ms(n, rows, self.card.shared_ready(&turns, rows), steps);
+            if rate > most {
+                (best, most) = (Some((turns, rows)), rate);
+            }
+        }
+        best
+    }
+
+    /// A step the lanes `asks` share.
+    fn step_shared(&mut self, asks: &[Ask<'_>], turns: &[Turn], rows: u64) -> Result<Vec<Verified>> {
+        let read = self.card.lanes_step(turns, rows)?;
+        let mut out = vec![];
+        for (i, (turn, (drafts, mut greedy))) in turns.iter().zip(read).enumerate() {
+            let Some(ask) = asks.iter().find(|a| a.lane == turn.lane) else { continue };
+            greedy.truncate(drafts.len() + 1);
+            let seat = &mut self.seats[turn.lane];
+            (seat.markov, seat.last, seat.row) = (0, drafts.len() as u64, i * rows as usize);
+            out.push(Verified { input: std::iter::once(ask.last).chain(drafts).collect(), greedy });
+        }
+        Ok(out)
+    }
+
+    fn row(&mut self, row: usize) -> Result<Vec<u8>> {
+        Ok(self.card.logits_of(row)?.iter().flat_map(|v| v.to_le_bytes()).collect())
+    }
+}
+
+impl LaneEngine for Engine {
+    fn lanes(&self) -> usize {
+        self.seats.len()
+    }
+
+    fn max_ctx(&self) -> usize {
+        self.card.model.plan.max_ctx as usize
+    }
+
+    fn eos_ids(&self) -> &[u32] {
+        &self.eos
+    }
+
+    fn method(&self) -> &'static str {
+        METHODS[0]
+    }
+
+    fn method_of(&self, params: &GenParams) -> &'static str {
+        METHODS[usize::from(direct_batch_worker::request_widths(&self.counts, params).is_ok_and(|c| !c.is_empty()))]
+    }
+
+    /// Every lane takes steps of its own, with drafts or without.
+    fn drafts(&self) -> bool {
+        true
+    }
+
+    fn vocab(&self) -> [usize; 2] {
+        [self.card.model.spec.vocab as usize; 2]
+    }
+
+    fn tile_rows(&self) -> Option<usize> {
+        Some(self.card.model.plan.tile as usize)
+    }
+
+    fn tiled_rows(&self, len: usize) -> usize {
+        len
+    }
+
+    fn lane_starts(&mut self, lane: usize, request: &mut Lane<u32>) -> Result<()> {
+        let (ctx, vocab, n) = (self.max_ctx(), self.card.model.spec.vocab, request.prompt.len());
+        if n == 0 || n >= ctx || request.prompt.iter().any(|&t| u64::from(t) >= vocab) {
+            return Err(Refused(format!("Inkling 2 Direct: a prompt of {n} tokens does not fit a context of {ctx}")).into());
+        }
+        let drafts = policy(&direct_batch_worker::request_widths(&self.counts, &request.params).map_err(Refused)?);
+        self.seats[lane] = Seat { prompt: n, drafts, ..Seat::default() };
+        Ok(())
+    }
+
+    fn prompt_tile(&mut self, lane: usize, prompt: &[u32], base: usize, stride: Stride, keep: Option<usize>) -> Result<usize> {
+        self.staged(|s, session| s.stage(session, lane, base, 0))?;
+        self.card.lane = None;
+        let whole = prompt.len();
+        let end = keep.filter(|&k| k > base).map_or(whole, |k| k.min(whole));
+        let (next, token) = self.card.tile(base as u64, end as u64, whole as u64, stride == Stride::Half, &|row| prompt[row as usize] as i32)?;
+        self.seats[lane].markov = self.card.markov;
+        if let Some(token) = token {
+            self.first = (lane, token);
+        }
+        self.staged(|s, _| s.read(lane, next as usize, 0))?;
+        Ok(next as usize)
+    }
+
+    fn prompt_done(&mut self, lane: usize, rows: usize) -> Result<()> {
+        self.staged(|s, session| s.done(session, lane, rows, 0))
+    }
+
+    fn prompt_dropped(&mut self, lane: usize) {
+        if let Some(s) = &mut self.stage {
+            s.dropped(lane);
+        }
+    }
+
+    fn kept(&self) -> Option<Kept> {
+        Some(self.kept)
+    }
+
+    fn resume(&mut self, lane: usize, from: usize, rows: usize, slot: usize) -> Result<()> {
+        self.staged(|s, session| s.resume(session, lane, from, rows, slot, 0))?;
+        self.card.owner.cached(lane, rows);
+        Ok(())
+    }
+
+    fn keep(&mut self, slot: usize) -> Result<()> {
+        self.staged(|s, session| s.keep(session, slot))
+    }
+
+    fn shelves(&self) -> Shelves {
+        let count = self.stage.as_ref().map_or(0, |s| s.places() - self.seats.len());
+        let Ok(state) = self.card.state(Some(Place::Shelf(0))) else { return Shelves::default() };
+        let rows = state.parts().0;
+        let Ok((chunk, _)) = rows.chunk_bytes() else { return Shelves::default() };
+        if count == 0 || rows.caches.is_empty() {
+            return Shelves::default();
+        }
+        Shelves { count, rows: rows.chunks * rows.chunk_rows, row_bytes: chunk * rows.caches.len() as u64 / rows.chunk_rows }
+    }
+
+    fn park(&mut self, lane: usize, shelf: usize, rows: usize, state: Option<[usize; 2]>) -> Result<()> {
+        self.staged(|s, session| s.park(session, lane, shelf, rows, state))
+    }
+
+    fn copies(&mut self, work: Copies) -> Result<()> {
+        let area = self.card.area();
+        let (session, lease) = self.card.card();
+        direct_host::with_copies(session, &[area], &|| lease.before_program().map_err(|e| e.to_string()), work)
+    }
+
+    fn prompt_stopped(&mut self, lane: usize) -> Result<bool> {
+        self.staged(|s, session| s.stopped(session, lane))
+    }
+
+    fn step_parked(&mut self, _tok_ids: &[u32], _cursors: &[i32], _parked: &[u32], _need_logits: bool) -> Result<()> {
+        Err("the lanes of Inkling 2 Direct take steps of their own".into())
+    }
+
+    fn argmax_batch(&mut self) -> Result<Vec<u32>> {
+        let mut of = vec![0; self.seats.len()];
+        of[self.first.0] = u32::try_from(self.first.1)?;
+        Ok(of)
+    }
+
+    fn logit_rows(&mut self) -> Result<Vec<u8>> {
+        let row = self.row(0)?;
+        let mut of = vec![0; self.seats.len() * row.len()];
+        of[self.first.0 * row.len()..][..row.len()].copy_from_slice(&row);
+        Ok(of)
+    }
+
+    /// The step the lanes share, or the first one's own.
+    fn verify(&mut self, asks: &[Ask<'_>], parked: &[u32]) -> Result<Vec<Verified>> {
+        let ask = asks.first().ok_or("a step of no lane")?;
+        if self.apart == 0 && asks.len() > 1 {
+            if let Some((turns, rows)) = self.shared(asks, parked) {
+                return self.step_shared(asks, &turns, rows);
+            }
+        }
+        self.apart = asks.len() - 1;
+        let (n, pos) = (self.own_drafts(ask), ask.pos as u64);
+        let seat = &self.seats[ask.lane];
+        (self.card.lane, self.card.markov, self.card.follow) = (Some(Place::Lane(ask.lane)), seat.markov, seat.drafts.is_some());
+        let (drafts, greedy) = match n {
+            0 => (vec![], vec![self.card.step(ask.last, pos)?]),
+            n => self.card.draft_step(ask.last, pos, n)?,
+        };
+        let seat = &mut self.seats[ask.lane];
+        (seat.markov, seat.last, seat.row) = (self.card.markov, n, 0);
+        Ok(vec![Verified { input: std::iter::once(ask.last).chain(drafts).collect(), greedy }])
+    }
+
+    fn verified_row(&mut self, lane: usize, row: usize) -> Result<Vec<u8>> {
+        self.row(self.seats[lane].row + row)
+    }
+
+    fn verify_done(&mut self, lane: usize, picked: &[i32], _left: usize, _params: &GenParams) -> Result<()> {
+        let seat = &mut self.seats[lane];
+        let kept = picked.len().checked_sub(1).ok_or("a step without a token")?;
+        seat.markov = kept as u64;
+        if let Some(p) = &mut seat.drafts {
+            p.observe_acceptance(seat.last, kept);
+        }
+        Ok(())
+    }
+
+    fn lane_admitted(&mut self, lane: usize, prompt_len: usize) {
+        self.card.owner.admit(lane, prompt_len);
+    }
+
+    fn lane_drafted(&mut self, drafts: usize) {
+        self.card.owner.drafted(drafts);
+    }
+
+    fn lane_advanced(&mut self, lane: usize, pos: usize, elapsed: Duration) {
+        self.card.owner.advanced(lane, pos, elapsed);
+    }
+
+    fn lane_retired(&mut self, lane: usize) {
+        self.card.owner.retire(lane);
+        self.seats[lane].drafts = None;
+    }
+
+    fn lanes_stepped(&mut self) {
+        self.card.owner.completed();
+    }
+
+    fn lanes_cleared(&mut self) {
+        self.apart = 0;
+        self.card.owner.clear();
+    }
+}
+
+/// A load that serves several lanes.
+pub(super) struct Server {
+    engine: Engine,
+    lanes: LaneLoop,
+}
+
+impl Server {
+    fn open(cfg: &EngineConfig, h6: &Path, parent: Option<u32>) -> Reply<Self> {
+        let Admitted { options, model, counts, report, total, .. } = admit(cfg, h6, parent)?;
+        report.log_plan();
+        let mut card = Card::open(&options, model, &Default::default())?;
+        let made = (|| -> Result<_> {
+            if !report.matches_plan(total) || report.totals() != card.owner.ledger {
+                return Err("the memory plan changed during loading".into());
+            }
+            let (state, stage) = (card.state(None)?, Engine::prepare_stage(&mut card)?);
+            let kept = Kept::of(state.interval(), card.model.plan.keep.slots, state.each(), stage.chunk_rows());
+            Ok((stage, kept))
+        })();
+        let (stage, kept) = match made {
+            Ok(v) => v,
+            Err(e) => return Err(direct_owner::load_failed(format!("Inkling 2 Direct lanes: {e}"), card.close())),
+        };
+        let eos = card.model.eos.iter().filter_map(|&x| u32::try_from(x).ok()).collect();
+        let seats = (0..card.model.plan.lanes).map(|_| Seat::default()).collect();
+        let mut engine = Engine { card, stage: Some(stage), kept, counts, eos, seats, apart: 0, first: (0, 0) };
+        let (hosts, files) = match engine.saved(cfg) {
+            Ok(both) => both,
+            Err(e) => return Err(direct_owner::load_failed(format!("Inkling 2 Direct lanes: {e}"), engine.close())),
+        };
+        engine.card.owner.live.set_phase("idle", "ready");
+        let lanes = LaneLoop::new(&engine).with_host(hosts).with_files(files);
+        Ok(Self { engine, lanes })
+    }
+}
+
+impl BatchLaneServer for Server {
+    fn open_with_parent(cfg: &EngineConfig, h6: &Path, _lanes: u32, parent: Option<u32>) -> Reply<Self> {
+        Self::open(cfg, h6, parent)
+    }
+
+    fn close(mut self) -> Reply<()> {
+        self.engine.close()
+    }
+}
+
+impl Engine {
+    fn close(&mut self) -> Reply<()> {
+        if let Some(s) = self.stage.take() {
+            s.release(self.card.card().0);
+        }
+        self.card.close()
+    }
+}
+
+impl LaneServer for Server {
+    fn hbm_bytes(&self) -> [u64; 5] {
+        self.engine.card.owner.ledger
+    }
+
+    fn prefix_stats(&self) -> Option<PrefixStats> {
+        self.lanes.prefix_stats()
+    }
+
+    fn prefix_stats_of(&self, lane: usize) -> Option<PrefixStats> {
+        self.lanes.prefix_stats_of(lane)
+    }
+
+    fn idle(&mut self, stop: &mut dyn FnMut() -> bool) -> Reply<()> {
+        self.lanes.idle(&mut self.engine, stop).map_err(|e| e.to_string())?;
+        self.engine.card.prepare_lanes(usize::MAX, stop)
+    }
+
+    fn clear_all(&mut self) {
+        self.lanes.clear(&mut self.engine);
+    }
+
+    fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, cancels: &[usize], host: HostRows<'_>) -> Stepped {
+        self.lanes.step(&mut self.engine, admits, cancels, host).map_err(Into::into)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::draft::tests::drafting;
+    use super::super::plan::{self, Class, MAX_TILE};
+    use super::*;
+    use crate::engine::direct_lanes::LaneKeep;
+    use crate::engine::inkling2::IK_CHUNK;
+    use g2cf_exec::arena::Arena;
+
+    /// A plan of `lanes` lanes and where its buffers lie.
+    fn laid(lanes: usize, keep: LaneKeep) -> (IkDims, Plan, BTreeMap<String, Span>, Span) {
+        let max_ctx = 4 * IK_CHUNK;
+        let d = drafting(max_ctx, true);
+        let p = plan::build_lanes(&d, max_ctx, MAX_TILE, lanes, keep).unwrap();
+        let mut arena = Arena::hbm(0x1001_6000_8000_0000, 256 << 30).unwrap();
+        let at = plan::placed(&d, &p.buffers).into_iter().map(|(n, b)| (n.to_string(), arena.persistent(super::super::bind::up(b).unwrap(), super::super::bind::ALIGN).unwrap())).collect();
+        (d, p, at, arena.backing())
+    }
+
+    /// Every lane has what a step leaves for the next and what the host writes for it, beside the
+    /// buffers of one lane alone; nothing else is there more than once.
+    #[test]
+    fn a_lane_adds_its_caches_its_state_and_its_words() {
+        let (d, one, ..) = laid(1, LaneKeep::default());
+        let (_, many, ..) = laid(3, LaneKeep::default());
+        assert_eq!(many.buffers.len(), one.buffers.len() + 3 * one.buffers.keys().filter(|n| plan::of_lane(&d, n)).count());
+        assert_eq!((many.kv, many.rings, many.weights, many.scratch), (4 * one.kv, 4 * one.rings, one.weights, one.scratch));
+        assert!(many.acts - one.acts < 1 << 25, "{}", many.acts - one.acts);
+        for (name, bytes) in &one.buffers {
+            assert!(many.buffers.get(name).is_some_and(|b| b >= bytes));
+            assert_eq!(many.buffers.get(&Place::Lane(2).name(name)), plan::of_lane(&d, name).then_some(bytes), "{name}");
+        }
+        // what a graph of a step reads and no weight, act of its own or lane buffer is: nothing
+        assert!(["mt_c3", "cursor", "ids", "mt_fidx"].iter().all(|n| plan::of_lane(&d, n)) && !plan::of_lane(&d, plan::READOUT));
+    }
+
+    /// A step the lanes share leaves in scratch only what it writes before it reads it, and everything
+    /// else has its buffer in the plan, as wide as any shape of the step needs it.
+    #[test]
+    fn a_shared_step_finds_its_buffers_in_the_plan() {
+        assert_eq!(plan::shared_shapes(4, 8).collect::<Vec<_>>(), [(2, 1), (2, 2), (2, 4), (2, 8), (4, 1), (4, 2), (4, 4)]);
+        for lanes in [4, 8, 16] {
+            let (d, p, ..) = laid(lanes, LaneKeep::default());
+            finds_its_buffers(&d, &p);
+        }
+    }
+
+    fn finds_its_buffers(d: &IkDims, p: &Plan) {
+        for (n, t) in plan::shared_shapes(p.lanes, 8) {
+            for (nch, block) in [(1, false), (4, false), (4, true)] {
+                let g = super::super::draft::geom(d, p.max_ctx, p.tile).unwrap().unwrap();
+                if block && t == 1 {
+                    continue;
+                }
+                let l = if block { super::super::draft::block(&g, nch, t, n) } else { plan::lanes_lower(d, p.max_ctx, nch, t, n) }.unwrap();
+                let mut written = std::collections::BTreeSet::new();
+                for op in &l.ops {
+                    for v in &op.inputs {
+                        assert!(l.buffers[v.buffer].persistent || written.contains(&v.buffer), "{}: {} is read first", op.node, l.buffers[v.buffer].name);
+                    }
+                    written.extend(op.outputs.iter().map(|v| v.buffer));
+                }
+                let mut private = 0;
+                for b in &l.buffers {
+                    match b.persistent {
+                        true => assert!(p.buffers.get(&b.name).is_some_and(|&have| b.bytes <= have), "{n} x {t}: {}", b.name),
+                        false => private += b.bytes,
+                    }
+                }
+                let all = super::super::bind::scratch(&l).unwrap().1;
+                assert!(all <= p.scratch, "{n} x {t} over {nch} chunks: {all} of {}", p.scratch);
+                if nch == 4 && !block {
+                    eprintln!("{n} lanes of {t} rows: {private} bytes of tensors in {all} of scratch, the plan has {}", p.scratch);
+                }
+            }
+        }
+    }
+
+    /// The copies between the prompts' buffers and a place move every cache by its chunks and the state
+    /// whole, each byte once, between places that share none.
+    #[test]
+    fn the_staging_moves_every_buffer_of_a_lane_once() {
+        let keep = LaneKeep { slots: 2, shelves: 1, rows: 2 * IK_CHUNK };
+        let (d, p, at, within) = laid(2, keep);
+        let held = |place: Option<Place>, of: &[Class]| -> u64 { p.buffers.iter().filter(|(n, _)| plan::of(n).0 == place && of.contains(&plan::class(&d, n))).map(|(_, &b)| b).sum() };
+        let mut seen: Vec<Span> = vec![];
+        for (place, chunks) in [(Place::Lane(0), 4), (Place::Lane(1), 4), (Place::Shelf(0), 2)] {
+            let s = stage_pairs(&d, &p, &at, within, place).unwrap();
+            assert_eq!((s.chunks.len(), s.save == s.load), (chunks, true));
+            assert!(s.save.iter().chain(&s.chunks).flatten().all(|(a, b)| a.bytes() == b.bytes()));
+            let to: Vec<Span> = s.save.iter().chain(&s.chunks).flatten().map(|p| p.1).collect();
+            let carry = p.buffers.get(&place.name(CARRY)).copied().unwrap_or(0);
+            assert_eq!(to.iter().map(|s| s.bytes()).sum::<u64>(), held(Some(place), &[Class::Cache, Class::Ring, Class::Park]) + carry);
+            seen.extend(to);
+            eprintln!("{place:?}: {} state copies, {} transfers in all", s.save.iter().flatten().count(), s.pages().unwrap());
+            assert!(s.pages().unwrap() < 160);
+        }
+        let kept = kept_pairs(&d, &p, &at, within).unwrap();
+        assert_eq!(kept.len(), 5);
+        for k in &kept {
+            assert_eq!(k.iter().map(|x| x.0.bytes()).sum::<u64>(), held(None, &[Class::Ring]));
+            seen.extend(k.iter().map(|x| x.1));
+        }
+        seen.sort_by_key(|s| s.address());
+        assert!(seen.windows(2).all(|w| w[0].address() + w[0].bytes() <= w[1].address()));
+    }
+}

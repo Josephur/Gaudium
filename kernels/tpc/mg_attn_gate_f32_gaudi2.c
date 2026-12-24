@@ -1,10 +1,9 @@
 // gaudium_mg_attn_gate_f32: Muse Glimmer attention output un-grouping + sigmoid(gate_proj) gating
 // directly from deinterleaved F32 online-softmax accumulator (0..63 = even, 64..127 = odd).
-// Zero SFU LUTs (see mg_sigmoid.h).
 // in0 ao f32 {128, 16*T, 2}, in1 gate bf16 {4096, T}, out0 out bf16 {4096, T}.
 // index space {32, T}. scalar: T.
-// Heads are taken four at a time so that their sigmoid chains overlap (see mg_sigmoid.h).
-#include "mg_sigmoid.h"
+// Heads are taken four at a time so that their sigmoid chains overlap (see sigmoid_lut.h).
+#include "sigmoid_lut.h"
 #define GATE_LD(i_) const int5 c##i_ = {(h + i_) * 128, t, 0, 0, 0}; \
     const int5 e##i_ = {0, ((h + i_) & 15) * T + t, (h + i_) >> 4, 0, 0}; \
     const int5 d##i_ = {64, ((h + i_) & 15) * T + t, (h + i_) >> 4, 0, 0}; \

@@ -74,7 +74,10 @@ pub(crate) const POST_G2Q8: Object = (
 pub(crate) const TOPK1: Object = ("df_topk1_gaudi2.o", super::direct_select::TOPK1_PIN);
 pub(crate) const TOPK2: Object = ("df_topk2_gaudi2.o", super::direct_select::TOPK2_PIN);
 pub(crate) const SCORE: Object = ("df_score_gaudi2.o", super::direct_select::SCORE_PIN);
-pub(crate) const WALK: Object = ("df_walk_gaudi2.o", super::direct_select::WALK_PIN);
+pub(crate) const WALK: Object = (
+    "df_walk_gaudi2.o",
+    pin("dd56b5d0630084a7b20f930fdf552900183a6b6e39ddef126b4990ea9ebc0f44f8dd87dac6b2a9e00865100694149951"),
+);
 pub(crate) const IDS: Object = (
     "df_ids_gaudi2.o",
     pin("943dbaafa851ec38a2a43bedd089f8da37c950cb40222cd5be5976bb573588d827cafcccb3a66a2a5970f809313340f3"),

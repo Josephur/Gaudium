@@ -1,7 +1,7 @@
 //! Load one full-K, Kn matrix per checkpoint projection. The short HC
 //! injection has its own matrix. Both projection outputs then have the
 //! exact row pitch their consumers read, without overlapping N strips.
-use super::super::planner::{RowsBindings, RowsPlan};
+use super::super::planner::{copied, RowsBindings, RowsPlan};
 use super::*;
 use crate::engine::direct_fp8::{self, Derived};
 use std::collections::BTreeSet;
@@ -197,11 +197,15 @@ pub(in super::super) fn each_weight(
                     }
                 }
                 "W_lm" | "embed_table" => vocabulary(name, packer.pack_weight(name)?)?,
+                _ if name.strip_suffix("#t").is_some_and(|w| w.ends_with("hc_W_inj")) => {
+                    // The checkpoint has the weights of a stream together, as this bank does.
+                    packer.pack_weight(name.trim_end_matches("#t"))?.into()
+                }
                 _ => match constants.get(name) {
                     Some(d) => d.bytes(|k| {
                         scales.get(k).map(Vec::as_slice).ok_or_else(|| format!("missing scale {k}"))
                     })?.into(),
-                    None => packer.pack_weight(name)?.into(),
+                    None => packer.pack_weight(copied(name).unwrap_or(name))?.into(),
                 },
             };
             let bytes = data.bytes().len() as u64;
@@ -216,8 +220,8 @@ pub(in super::super) fn each_weight(
                 Some(m) if m.code == 2 => pool.pack_kn(name, dst, data, m, super::super::finite_piece)?,
                 // The codes of an expert bank, transposed for the routed products.
                 Some(m) if m.count > 1 => pool.pack_kn(name, dst, data, m, |_| Ok(()))?,
-                // Those of a dense product are already in their device rows.
-                _ => super::place(pool, name, dst, data)?,
+                // Those of a dense product are already in their device rows, as is a copy by rows.
+                _ => super::place(pool, name, dst, data, name == "embed_table" || copied(name).is_some())?,
             }
             total += bytes;
         }

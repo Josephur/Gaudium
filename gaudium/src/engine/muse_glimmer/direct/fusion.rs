@@ -5,7 +5,11 @@
 //! refined by a DFusion head, or from a promoted learned seed alone. Only the
 //! target's own block pass commits tokens: the accepted prefix plus the
 //! target's token at the first disagreement, so the stream is the `K = 0`
-//! greedy stream at the same precision whatever the proposals were.
+//! stream at the same precision whatever the proposals were.
+//!
+//! The proposals of the drafter may stand beside each other ([`Rows`]). What
+//! the pass says of a row beside the chain is never emitted, it is a proposal
+//! for the next block.
 //!
 //! The owner thread drives the device and holds no learned state. Every call
 //! into the DFusion head travels as a [`Call`] to the thread that issued the
@@ -13,6 +17,7 @@
 use super::layout::Drafter;
 use super::{Result, DRAFT_K, MAX_CTX, ROWS, VOCAB};
 use crate::dfusion::Tap;
+use crate::engine::draft_rows::{Rows, Verdict};
 use crate::live_profile::{during, part, Phase};
 use std::{
     sync::atomic::{AtomicBool, Ordering},
@@ -323,16 +328,17 @@ pub(super) fn serve_tap(
 /// The owner thread's view of the DFusion head.
 pub(super) trait Fusion {
     fn call(&mut self, call: Call) -> std::result::Result<Option<[i32; BLOCK]>, String>;
-    /// The next pass verifies this block: the last token, then its drafts.
-    fn verifying(&mut self, _block: &[i32; BLOCK]) {}
+    /// The next pass verifies this block: the last token, then the drafts of its chain.
+    fn verifying(&mut self, _block: &[i32]) {}
 }
 
 /// The device side of one block-verified request.
 pub(super) trait Target {
-    /// Device drafter: the 15 proposals after `anchor` at position `pos`.
-    fn draft(&mut self, anchor: u32, pos: u32) -> Result<[u32; DRAFT_K]>;
-    /// One target pass at `pos`. Supply picks through the first mismatch.
-    fn verify(&mut self, block: &[u32; BLOCK], pos: u32) -> Result<[u32; BLOCK]>;
+    /// Device drafter: the block after `anchor` at position `pos`. The tokens `sure` open it. `side`: rows beside the chain are
+    /// of use.
+    fn draft(&mut self, anchor: u32, pos: u32, sure: &[u32], side: bool) -> Result<Rows>;
+    /// One target pass over a block at `pos`, and what it says of the drafts.
+    fn verify(&mut self, block: &Rows, pos: u32) -> Result<Verdict>;
     /// Feed the rows of the last pass to the device drafter's context.
     fn absorb(&mut self) -> Result<()>;
     /// One `T = 1` step. Return the target pick after `token` at `pos`.
@@ -387,6 +393,8 @@ pub(super) struct Outcome {
 pub(super) enum Fail {
     Device(String),
     Host(String),
+    /// Scores that are not finite ended the request ([`super::sample::Choice::unreadable`]).
+    Refused(String),
 }
 
 impl From<String> for Fail {
@@ -399,18 +407,6 @@ impl Fail {
     fn device(e: super::Error) -> Self {
         Fail::Device(e.to_string())
     }
-}
-
-/// Accepted proposals of one block: row `i`'s greedy token must equal
-/// proposal `i + 1`. Row `a` then holds the correction or bonus token.
-// TODO(rusty-bends-overhaul): the result is the longest matching prefix, at most 15,
-// so the emitted tokens equal the K=0 greedy stream row for row.
-pub(super) fn accept(block: &[u32; BLOCK], target: &[u32; BLOCK]) -> usize {
-    let mut a = 0;
-    while a < DRAFT_K && target[a] == block[a + 1] {
-        a += 1;
-    }
-    a
 }
 
 struct Emitter<'a> {
@@ -475,6 +471,8 @@ pub(super) fn decode(
             .map(crate::engine::qwen3::spec::lookup::SuffixLookup::new)
     });
     let mut lookup_hits = 0u64;
+    // what the rows beside the last block's chain say comes after the last token
+    let mut sure: Vec<u32> = Vec::new();
 
     live.first_token(Some(prefill_ms), 1);
     let mut alive = Emitter {
@@ -548,52 +546,56 @@ pub(super) fn decode(
             continue;
         }
 
-        let mut ids = [anchor as i32; BLOCK];
-        if let Some(answer) = seed {
+        let known = std::mem::take(&mut sure);
+        let block = if let Some(answer) = seed {
             check_block(&answer, anchor as i32).map_err(Fail::Host)?;
-            ids = answer;
+            Rows::chain(answer.map(|t| t as u32))
         } else if let Some(prop) = lookup
             .as_ref()
             .zip(lookup_min)
             .and_then(|(lk, nmin)| lk.propose(DRAFT_K, nmin, VOCAB as i32))
+            .filter(|prop| known.iter().zip(prop).all(|(&k, &p)| k as i32 == p))
         {
-            for (slot, &tok) in ids[1..].iter_mut().zip(&prop) {
-                *slot = tok;
+            let mut tokens = [anchor; BLOCK];
+            for (slot, &tok) in tokens[1..].iter_mut().zip(&prop) {
+                *slot = tok as u32;
             }
             lookup_hits += 1;
+            Rows::chain(tokens)
         } else {
-            let path = target.draft(anchor, pos).map_err(Fail::device)?;
-            for (slot, &tok) in ids[1..].iter_mut().zip(&path) {
-                if tok as usize >= VOCAB {
-                    return Err(Fail::Device("drafter token outside the vocabulary".into()));
+            // (a DFusion head observes and refines a chain)
+            let drafted = target.draft(anchor, pos, &known, plan.pace.is_none()).map_err(Fail::device)?;
+            if drafted.tokens[0] != anchor || drafted.tokens.iter().any(|&t| t as usize >= VOCAB) {
+                return Err(Fail::Device("drafter block outside the vocabulary or behind another token".into()));
+            }
+            match twin.as_ref().filter(|t| t.due(step)) {
+                None => drafted,
+                Some(t) => {
+                    let asked = Instant::now();
+                    let ids = drafted.tokens.map(|t| t as i32);
+                    let answer = fusion
+                        .call(Call::Propose { ids, step })
+                        .map_err(Fail::Host)?
+                        .ok_or_else(|| Fail::Host("DFusion tap returned no block".into()))?;
+                    check_answer(&ids, &answer, t.active).map_err(Fail::Host)?;
+                    t.charge(asked.elapsed());
+                    Rows::chain(answer.map(|t| t as u32))
                 }
-                *slot = tok as i32;
             }
-            if let Some(t) = twin.as_ref().filter(|t| t.due(step)) {
-                let asked = Instant::now();
-                let answer = fusion
-                    .call(Call::Propose { ids, step })
-                    .map_err(Fail::Host)?
-                    .ok_or_else(|| Fail::Host("DFusion tap returned no block".into()))?;
-                check_answer(&ids, &answer, t.active).map_err(Fail::Host)?;
-                ids = answer;
-                t.charge(asked.elapsed());
-            }
-        }
-        fusion.verifying(&ids);
+        };
+        fusion.verifying(&block.tokens[..=block.chain].iter().map(|&t| t as i32).collect::<Vec<_>>());
         let t1 = Instant::now();
-        let mut block = [0u32; BLOCK];
-        for (dst, &id) in block.iter_mut().zip(&ids) {
-            *dst = id as u32;
-        }
         part(Phase::Verify);
-        let greedy = target.verify(&block, pos).map_err(Fail::device)?;
+        let said = target.verify(&block, pos).map_err(Fail::device)?;
         part(Phase::Other);
         out.launches += 1;
         out.blocks += 1;
-        out.drafted += WIDTH;
-        let a = accept(&block, &greedy);
-        if greedy[a] as usize >= VOCAB {
+        // (the rows beside the chain only propose for the next block, so they are no drafts that could be accepted)
+        out.drafted += block.chain as u64;
+        // TODO(rusty-bends-overhaul): the drafts accepted are the longest prefix of the block's chain that the target draws itself,
+        // so the emitted tokens equal the K=0 stream row for row.
+        let a = said.accepted;
+        if a > block.chain || said.own as usize >= VOCAB {
             return Err(Fail::Device("target token outside the vocabulary".into()));
         }
         if timing && out.blocks <= 4 {
@@ -605,12 +607,7 @@ pub(super) fn decode(
             );
         }
         if debug && out.blocks <= 6 {
-            eprintln!(
-                "[mg-draft] cycle {} anchor={anchor} pos={pos} accepted={a} proposed={:?} target={:?}",
-                out.blocks,
-                &block[1..],
-                &greedy[..DRAFT_K],
-            );
+            eprintln!("[mg-draft] cycle {} pos={pos} sure={known:?} {block:?} {said:?}", out.blocks);
         }
 
         // Accepted proposals, then the target's own token at the first
@@ -623,16 +620,17 @@ pub(super) fn decode(
                 stops: plan.stops,
                 on_token: &mut *on_token,
             };
-            for &tok in &block[1..=a] {
+            for &tok in &block.tokens[1..=a] {
                 if !emit.push(tok) {
                     alive = false;
                     break;
                 }
             }
             if alive {
-                alive = emit.push(greedy[a]);
+                alive = emit.push(said.own);
             }
         }
+        sure = said.sure;
         let emitted = out.generated.len() - before;
         if let Some(lk) = lookup.as_mut() {
             for &tok in &out.generated[before..] {
@@ -648,7 +646,7 @@ pub(super) fn decode(
         for slot in out.accepted_at_pos.iter_mut().take(accepted) {
             *slot += 1;
         }
-        live.step(emitted as u64, WIDTH, accepted as u64);
+        live.step(emitted as u64, block.chain as u64, accepted as u64);
         match plan.source {
             Source::Seed => fusion.call(Call::SeedProgress {
                 proposed: DRAFT_K,
@@ -680,6 +678,7 @@ pub(super) fn decode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::draft_rows::Lattice;
     use std::{cell::RefCell, rc::Rc};
 
     const EOS: i32 = 7;
@@ -689,11 +688,15 @@ mod tests {
     /// store that a block pass overwrites for all 16 rows, as the device does.
     struct Toy {
         kv: Vec<u32>,
-        verifies: Vec<(u32, [u32; BLOCK])>,
+        verifies: Vec<(u32, Rows)>,
         steps: usize,
         drafts: usize,
         absorbs: usize,
         draft_noise: u32,
+        /// The drafter may use rows beside the chain where the loop asks for them.
+        side: bool,
+        /// Tokens the drafter was told to be sure of.
+        sure: usize,
         poison_at: Option<u64>,
         /// Positions the toy KV holds (`Target::context`).
         limit: u32,
@@ -717,6 +720,8 @@ mod tests {
                 drafts: 0,
                 absorbs: 0,
                 draft_noise: 3,
+                side: true,
+                sure: 0,
                 poison_at: None,
                 limit: MAX_CTX,
             }
@@ -746,37 +751,54 @@ mod tests {
     }
 
     impl Target for Toy {
-        fn draft(&mut self, anchor: u32, pos: u32) -> Result<[u32; DRAFT_K]> {
+        fn draft(&mut self, anchor: u32, pos: u32, sure: &[u32], side: bool) -> Result<Rows> {
             self.drafts += 1;
-            let mut path = [0u32; DRAFT_K];
+            self.sure += sure.len();
+            // A deterministic imperfect drafter. Where its guess is wrong, the right token is its
+            // second choice; its other choices are never right.
+            let mut cand: Vec<i32> = (0..(BLOCK as i32) * 16).map(|i| 2_000 + i % 16).collect();
             let mut prev = self.kv[pos as usize - 1];
             let mut cur = anchor;
-            for (i, slot) in path.iter_mut().enumerate() {
-                let t = next(prev, cur, pos + i as u32);
-                // A deterministic imperfect drafter.
-                *slot =
-                    if self.draft_noise != 0 && (pos + i as u32).is_multiple_of(self.draft_noise) {
-                        t + 1
-                    } else {
-                        t
-                    };
+            for (i, at) in cand.chunks_exact_mut(16).skip(1).enumerate() {
+                let right = next(prev, cur, pos + i as u32);
+                let wrong = self.draft_noise != 0 && (pos + i as u32).is_multiple_of(self.draft_noise);
+                at[0] = (right + u32::from(wrong)) as i32;
+                if wrong {
+                    at[1] = right as i32;
+                }
+                if let Some(&s) = sure.get(i) {
+                    assert_eq!(s, right, "a sure token at {pos} + {i}");
+                    at[0] = s as i32;
+                }
                 prev = cur;
-                cur = *slot;
+                cur = at[0] as u32;
             }
-            Ok(path)
+            let score = |i: usize| [3.0f32, 2.5].get(i % 16).copied().unwrap_or(-50.0).to_le_bytes();
+            let scores: Vec<u8> = (0..DRAFT_K * 16 * 16).flat_map(score).collect();
+            let cand: Vec<u8> = cand.iter().flat_map(|c| c.to_le_bytes()).collect();
+            Ok(Rows::grow(anchor, sure, &Lattice::new(&cand, &scores, VOCAB, None)?, side && self.side))
         }
-        fn verify(&mut self, block: &[u32; BLOCK], pos: u32) -> Result<[u32; BLOCK]> {
+        fn verify(&mut self, block: &Rows, pos: u32) -> Result<Verdict> {
             assert!(pos + ROWS <= self.limit, "block past the context");
-            assert!(block.iter().all(|&t| (t as usize) < VOCAB));
+            assert!(block.tokens.iter().all(|&t| (t as usize) < VOCAB));
             self.verifies.push((pos, *block));
+            // As on the card, row `r` lies at `pos + r` whatever its place in the reply is, and
+            // reads the rows it sees.
             let mut out = [0u32; BLOCK];
-            for (i, &tok) in block.iter().enumerate() {
-                out[i] = self.write(pos + i as u32, tok);
+            for (r, &tok) in block.tokens.iter().enumerate() {
+                out[r] = self.write(pos + r as u32, tok);
+                if r > block.chain {
+                    let parent = 15 - (block.sees[r] & !(1 << r)).leading_zeros() as usize;
+                    out[r] = next(block.tokens[parent], tok, pos + u32::from(block.depth[r]));
+                }
             }
             if self.poison_at == Some(self.verifies.len() as u64) {
                 out = [1_000_000_000; BLOCK];
             }
-            Ok(out)
+            block.read(true, |r, place| {
+                assert_eq!(place, usize::from(block.depth[r]));
+                Ok(out[r])
+            })
         }
         fn absorb(&mut self) -> Result<()> {
             self.absorbs += 1;
@@ -802,6 +824,8 @@ mod tests {
         calls: Vec<Call>,
         adjust: EditBlock,
         seed_override: Option<[i32; BLOCK]>,
+        /// What a watcher of the request was shown of each block.
+        shown: Vec<Vec<i32>>,
     }
 
     impl Head {
@@ -813,11 +837,15 @@ mod tests {
                 calls: Vec::new(),
                 adjust: |_| {},
                 seed_override: None,
+                shown: Vec::new(),
             }
         }
     }
 
     impl Fusion for Head {
+        fn verifying(&mut self, block: &[i32]) {
+            self.shown.push(block.to_vec());
+        }
         fn call(&mut self, call: Call) -> std::result::Result<Option<[i32; BLOCK]>, String> {
             self.calls.push(call);
             match call {
@@ -951,7 +979,7 @@ mod tests {
                 {
                     assert_eq!(*p, pos);
                     assert_eq!(
-                        block[0] as i32,
+                        block.tokens[0] as i32,
                         out.generated[(pos as usize) - prompt.len()]
                     );
                     let Call::SeedProgress { proposed, accepted } = *call else {
@@ -1044,6 +1072,46 @@ mod tests {
                     assert_eq!(steps, (0..out.blocks).collect::<Vec<_>>());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn rows_beside_the_chain_save_passes_and_never_change_a_reply() {
+        let prompt = [21u32, 22, 23];
+        let stops = Stops::default();
+        for noise in [1u32, 2, 3, 5, 0] {
+            let mut blocks = [0; 2];
+            for side in [false, true] {
+                let mut toy = Toy::new(&prompt);
+                (toy.draft_noise, toy.side) = (noise, side);
+                let mut head = Head::new(&prompt, 0);
+                let out = run(&mut toy, &mut head, Source::Assistant, None, 97, &stops, None).unwrap();
+                assert_eq!(out.generated, Toy::reference(&prompt, 97), "noise {noise}, side rows {side}");
+                assert_eq!(toy.sure > 0, side && noise > 0, "noise {noise}");
+                let beside = toy.verifies.iter().any(|(_, b)| b.chain < DRAFT_K);
+                assert_eq!(beside, side, "noise {noise}");
+                // the drafts a watcher sees are those that may be accepted
+                let shown: Vec<_> = toy.verifies.iter().map(|(_, b)| b.tokens[..=b.chain].iter().map(|&t| t as i32).collect::<Vec<_>>()).collect();
+                assert_eq!(head.shown, shown);
+                blocks[usize::from(side)] = out.blocks;
+            }
+            if noise == 1 {
+                // each guess is wrong and each second choice right: from the second pass on two tokens in place of one
+                assert_eq!(blocks, [96, 49]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_dfusion_head_gets_a_plain_chain() {
+        let prompt = [21u32, 22, 23];
+        for pace in [CAPTURE, ACTIVE] {
+            let mut toy = Toy::new(&prompt);
+            toy.draft_noise = 1;
+            let out = run(&mut toy, &mut Head::new(&prompt, 0), Source::Assistant, Some(pace), 20, &Stops::default(), None).unwrap();
+            assert_eq!(out.generated, Toy::reference(&prompt, 20));
+            assert!(toy.verifies.iter().all(|(_, b)| b.chain == DRAFT_K));
+            assert_eq!(toy.sure, 0);
         }
     }
 
@@ -1483,8 +1551,6 @@ mod tests {
             }),
             Ok(want)
         );
-        assert_eq!(accept(&[1; BLOCK], &[1; BLOCK]), DRAFT_K);
-        assert_eq!(accept(&[1; BLOCK], &[2; BLOCK]), 0);
         let stops = Stops {
             stop_on_eos: false,
             model: vec![1],

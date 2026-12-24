@@ -426,11 +426,14 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
         if module == "direct_batch_worker" {
             // A family that binds no taps refuses them here. These bind them, also for several lanes.
             assert!(src.contains("nic::options::untapped_reason("));
-            for (family, binding) in [("gemma4", "taps.rs"), ("qwen3", "batch.rs")] {
-                let dir = engine_dir.join(family).join("direct");
-                let [binding, lanes, owner] = [binding, "batch.rs", "runtime.rs"]
-                    .map(|file| fs::read_to_string(dir.join(file)).unwrap_or_else(|e| panic!("{family}: read {file}: {e}")));
-                assert_on_lane_taps(family, &binding, &[&lanes, &owner]);
+            for (family, binding, owners) in [
+                ("gemma4/direct", "taps.rs", &["batch.rs", "runtime.rs"][..]),
+                ("qwen3/direct", "batch.rs", &["batch.rs", "runtime.rs"]),
+                ("qwen4/direct/multi/live", "lanes/readouts.rs", &["lanes.rs"]),
+            ] {
+                let read = |file: &str| fs::read_to_string(engine_dir.join(family).join(file)).unwrap_or_else(|e| panic!("{family}: read {file}: {e}"));
+                let owners: Vec<String> = owners.iter().map(|file| read(file)).collect();
+                assert_on_lane_taps(family, &read(binding), &owners.iter().map(String::as_str).collect::<Vec<_>>());
             }
             continue;
         }

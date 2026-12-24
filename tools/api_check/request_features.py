@@ -55,6 +55,8 @@ def need(ok, why):
 # ---- pictures: seven-segment numbers, so no image library and no font is needed ----
 SEGMENTS = {"0": "abcdef", "1": "bc", "2": "abged", "3": "abgcd", "4": "fgbc", "5": "afgcd", "6": "afgedc", "7": "abc",
             "8": "abcdefg", "9": "abcdfg"}
+# (The checks draw no 7. Here it is a 1 with one more bar: Qwen4 takes it for a 1 with up to 10 %, and in a video, like
+# Qwen3.6, always. It reads the other digits with certainty, so a wrong one is the engine's.)
 
 
 def number_png(text, scale=8):
@@ -557,9 +559,9 @@ def modality(c, kind):
 def images(c):
     modality(c, "vision")
     q = "Which number does the picture show? Answer with the digits only."
-    ask = user(image("4711"), q)
+    ask = user(image("4826"), q)
     r = c.chat(ask)
-    need("4711" in r.text, f"read {r.text[:60]!r}")
+    need("4826" in r.text, f"read {r.text[:60]!r}")
     r.same(c.k0(ask), "the run without speculation")
     two = c.chat(user(image("382"), image("956"), "Write both numbers, first picture first, separated by a space."))
     need("382" in two.text and "956" in two.text, f"two pictures: {two.text[:60]!r}")
@@ -571,8 +573,8 @@ def image_rows(c):
     second time only the later pictures are encoded: every log probability has to be the same number."""
     modality(c, "vision")
     small = lambda n: image(n, 8)       # so that they share a run
-    ask, seen = user(small("4711"), small("382"), small("60482"), "Write the numbers in order, separated by spaces."), []
-    for before in ("956", "4711"):
+    ask, seen = user(small("4826"), small("382"), small("60482"), "Write the numbers in order, separated by spaces."), []
+    for before in ("956", "4826"):
         c.chat(user(small(before), "Which number does the picture show?"), max_tokens=2, cache_prompt=False)
         r = c.chat(ask, max_tokens=16, logprobs=True, top_logprobs=20, cache_prompt=False)
         seen.append([[(t["token"], t["logprob"]) for t in [row, *row["top_logprobs"]]] for row in r.logprobs])
@@ -583,14 +585,14 @@ def image_rows(c):
 @check("image + sampling, penalties, schema, logprobs, stream")
 def image_mix(c):
     modality(c, "vision")
-    ask = user(image("4711"), "Which number does the picture show?")
+    ask = user(image("4826"), "Which number does the picture show?")
     num = {"type": "json_schema", "json_schema": {"name": "n", "schema": {
         "type": "object", "properties": {"number": {"type": "integer"}}, "required": ["number"], "additionalProperties": False}}}
     r = c.chat(ask, response_format=num)
-    need(json.loads(r.text) == {"number": 4711}, f"schema: {r.text!r}")
+    need(json.loads(r.text) == {"number": 4826}, f"schema: {r.text!r}")
     for f in ({"temperature": 0.5, "seed": 2}, {"presence_penalty": 0.3}, {"logprobs": True, "top_logprobs": 2}, {"stream": True}):
         r = c.chat(ask, **f)
-        need("4711" in r.text, f"{f}: {r.text[:60]!r}")
+        need("4826" in r.text, f"{f}: {r.text[:60]!r}")
 
 
 @check("image, follow-up turn")
@@ -608,9 +610,9 @@ def video(c):
     if (p.get("modalities") or {}).get("video") is False:
         raise Missing("/props offers no video")
     # (as large as `image` draws them)
-    clip = {"type": "video", "video": {"frames": [data_url(number_png(n, 16)) for n in ("24", "24", "67", "67", "35", "35")], "fps": 1}}
+    clip = {"type": "video", "video": {"frames": [data_url(number_png(n, 16)) for n in ("24", "24", "58", "58", "35", "35")], "fps": 1}}
     r = c.chat(user(clip, "The video shows three different numbers, one after the other. List them in order."), max_tokens=120)
-    need(all(n in r.text for n in ("24", "67", "35")), f"read {r.text[:400]!r} ({r.finish})")
+    need(all(n in r.text for n in ("24", "58", "35")), f"read {r.text[:400]!r} ({r.finish})")
 
 
 @check("images beside text")

@@ -1,6 +1,6 @@
 //! Qwen4-35B-A3B, one BF16 decode row per lane. Slots
 //! follow graphs.rs in order, including unused K=0 checkpoint outputs.
-//! The owner must keep zero_slot at 0, cursor in 0..context and the four
+//! The owner must keep zero_slot at 0, cursor in 0..context, bits 24 to 30 of sp_rp_first clear and the four
 //! attention caches live across steps. Tensor descriptors cannot check data.
 use super::{
     abi::{grid, program},
@@ -17,8 +17,8 @@ pub(super) fn contract(guid: &str) -> Option<Program> {
     Some(match guid {
         // Four interleaved 128-channel blocks per box, K16R2 slotted decode.
         "gaudium_gdn_prep" => program!(
-            "gdn_prepsd_k16r2_gaudi2.o",
-            "07d477acb8b40fd1c7e128605ab4accf178b8d0455fc7e0edc413b3de7eb948cf1d65d917476def7255609bcb71de7e4",
+            "gdn_prepg_k16r2_gaudi2.o",
+            "a8cfdcaafcb5eeaa7152eb3389a6419b36934aec77b0f5e001ac3496c3453b2b8145777b4ed482e1ceebcdbb469bbcf5",
             grid([64, 1], 4), [1, 0],
             Input(Bf16) => [12288, 1],
             Input(F32) => [8192, 4],
@@ -41,24 +41,7 @@ pub(super) fn contract(guid: &str) -> Option<Program> {
             Output(F32) => [64, 1],
             Output(F32) => [64, 1],
         ),
-        // BC0 broadcasts lane zero of each gate load at h < 32. Excess
-        // LD_TNSR lanes receive padding (Tier B, Intel TPC Programming
-        // Model v1.24, TPC Program Inputs/Outputs). Keep all 64 elements.
-        "gaudium_gdn_f32v" => program!(
-            "gdn_f32v_gaudi2.o",
-            "962fb6d8ddf1122c8217d73aa7b32667763477a6fc63c0bfd2d6a01f05cb930b398d1f0d80c956377159ac3b3a9d024c",
-            grid([32, 1], 2), [1, 0],
-            Input(F32) => [64, 256, 32, 1],
-            Input(F32) => [128, 32, 1],
-            Input(F32) => [128, 32, 1],
-            Input(F32) => [128, 32, 1],
-            Input(F32) => [64, 1],
-            Input(F32) => [64, 1],
-            Input(I32) => [1],
-            Output(F32) => [128, 32, 1],
-            Output(F32) => [64, 256, 32],
-            Output(F32) => [64, 256, 32, 1],
-        ),
+        "gaudium_gdn_grid" => return super::replay::contract(guid, 1),
         "gaudium_gdn_post" => program!(
             "gdn_postd_k16r2s_gaudi2.o",
             "69f218cdde89803062c96b190494495d834f1bf3d51359956d730e72117da8acb4891d32fcf505c6788812d4fc166bcb",
@@ -323,14 +306,15 @@ fn validate_attention<const R: u32>(
             &[1],
             expanded,
             gathered,
-            gathered,
+            &[256 * super::replay::beside(R), 2176, 2 * R / super::replay::beside(R)],
         ]),
     }
 }
 
 /// Bind the pinned single-row kernels to all 4K KV chunks in a lane.
 pub(super) fn contract_ctx(guid: &str, lmax: u64) -> Option<Program> {
-    extend::<1>(guid, lmax, contract(guid)?)
+    let p = if guid == "gaudium_gdn_grid" { super::replay::lane_grid() } else { contract(guid)? };
+    extend::<1>(guid, lmax, p)
 }
 
 /// Use the existing pinned replay kernels on a longer KV allocation.

@@ -111,6 +111,21 @@ fn rows_of(once: &[(Span, Span)], kv: Span) -> usize {
     once.iter().take_while(|(_, d)| kv.contains(*d)).count()
 }
 
+/// Clears `spans` once, from the zeros at `zero`, by one program after the other that lasts no longer than
+/// that: a load of several lanes has no command pages to keep them.
+// TODO(rusty-bends-overhaul): every byte of the spans is written, and nothing else.
+pub(super) fn once(s: &mut Session<'_, '_>, zero: Span, spans: &[Span]) -> Result<()> {
+    for (from, to) in split(zero, spans)? {
+        s.lease.before_program()?;
+        let copy = EdmaTransfer::linear(from, to, to.bytes().try_into()?, Element::U32)?;
+        let programs = crate::engine::direct_prefix::copy_programs(s.s, &[copy])?;
+        let ran = super::settle::run(s.s, &programs);
+        crate::engine::direct_prefix::release(s.s, programs)?;
+        ran?;
+    }
+    Ok(())
+}
+
 impl Reset {
     pub(super) fn new<const N: usize>(
         s: &mut Session<'_, '_>,
@@ -206,6 +221,10 @@ impl Reset {
             );
         }
         Ok(init)
+    }
+    /// [`BYTES`] zeros, which stay when the programs are released.
+    pub(super) fn zero(&self) -> Span {
+        self.zero.span()
     }
     pub(super) fn run(&self, s: &mut Session<'_, '_>) -> Result<()> {
         self.reset(s.s, s.lease)

@@ -1456,7 +1456,8 @@ mod tests {
     }
 
     /// The buffers of the lanes' steps, which their recorded programs name. A change here needs a card again.
-    /// Only a load whose lanes the observatory watches has others, and it takes no more memory.
+    /// Only a load whose lanes the observatory watches has others, and it takes no more memory. (What is
+    /// digested is the printed layout: a field that is new or has another name changes it too, and no address.)
     #[test]
     fn lanes_that_nobody_watches_keep_their_addresses() {
         let digest = |spec: &ModelSpec, fp8, watched| {

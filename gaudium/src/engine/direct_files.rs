@@ -18,9 +18,10 @@
 use super::direct_host::{covered, extents, named, sum_block, with_copies, HostSide, SavedRows};
 use super::qwen3::host_tier::{idle_long_enough, in_pieces, range_pieces, RowSet};
 use super::qwen3::prefix_cache::{shared_rows, FileStats, ImageId, PrefixCache};
+use super::restore_or_read::{Drive, Offer, ReadSpeed};
 use super::rope::{positions_id, Positions};
 use crate::cache_ram::{digest128, EngineId, SavedPrompt, SharedCache};
-use crate::prompt_store::{kernels_id, switches, Body, Card, Config, Fault, SaveAt, Saved, Store, FLAG_DIR, FLAG_SAVE};
+use crate::prompt_store::{kernels_id, switches, Body, Card, Config, Fault, SaveAt, Store, FLAG_DIR, FLAG_SAVE};
 use crate::synapse::recipe_cache::{sha256_hex, Sha256};
 use crate::synapse::xfer::Piece;
 use g2cf_exec::{
@@ -424,8 +425,8 @@ fn places(live: &[Span], parts: &[Span]) -> Result<Vec<(u64, u64)>> {
 
 /// What a load of one lane still has to write from the card, and the thread that writes it.
 struct Saver {
-    /// One for each form of positions.
-    stores: Arc<Vec<Store>>,
+    /// The files, a store for each form of positions.
+    drive: Drive,
     /// Whether prompts are saved, and whether the program ends behind its replies.
     saves: bool,
     ends: bool,
@@ -436,7 +437,7 @@ struct Saver {
 
 impl Saver {
     fn new(cfg: &Config, stores: Vec<Store>) -> Self {
-        Self { stores: Arc::new(stores), saves: cfg.save.is_some(), ends: cfg.ends, done: Arc::default(), writer: None, tally: Arc::default() }
+        Self { drive: Drive::new(stores), saves: cfg.save.is_some(), ends: cfg.ends, done: Arc::default(), writer: None, tally: Arc::default() }
     }
 
     fn settled(&self, held: &Held) -> bool {
@@ -462,40 +463,31 @@ impl Saver {
         true
     }
 
-    /// Whether `held`, a file of `body` bytes, is to be written: not when it is there already or has no
-    /// room, which settles it.
-    fn wants(&self, held: &Held, body: Body) -> bool {
-        if self.settled(held) {
-            return false;
-        }
-        let room = self.stores[held.form].room(&held.ids, body);
-        if let Ok(true) = room {
-            return true;
-        }
-        self.done.lock().unwrap_or_else(|e| e.into_inner()).insert(name(held.form, &held.ids));
-        if let Err(why) = room {
-            self.tally.skip(held.rows, &why);
-        }
-        false
-    }
-
     /// Writes `held` from the first `parts` parts of `from`, on a thread of its own, and gives way once
-    /// `stop` says that a request waits.
+    /// `stop` says that a request waits. It is not written when it is there already or has no room, which
+    /// settles it. Only that thread asks the drive, which may hang.
     // TODO(rusty-bends-overhaul): the parts are read only before this returns, and a file that lacks one
     // of them never gets its name.
     fn write(&mut self, held: Held, body: Body, from: &mut impl Windows, parts: usize, stop: &mut dyn FnMut() -> bool) -> Result<Passed> {
         let (tx, rx) = sync_channel(1);
-        let (stores, done, tally) = (Arc::clone(&self.stores), Arc::clone(&self.done), Arc::clone(&self.tally));
+        let (drive, done, tally) = (self.drive.clone(), Arc::clone(&self.done), Arc::clone(&self.tally));
         let writer = std::thread::Builder::new().name("prompt-write".into()).spawn(move || {
             let (t0, Held { form, rows, ids, .. }) = (Instant::now(), held);
             let settle = || done.lock().unwrap_or_else(|e| e.into_inner()).insert(name(form, &ids));
-            match stores[form].write(&ids, body, &mut Piped { parts: rx, buf: Vec::new(), at: 0 }) {
+            let store = &drive.stores[form];
+            let written = match store.room(&ids, body) {
+                Ok(true) => store.write(&ids, body, &mut Piped { parts: rx, buf: Vec::new(), at: 0 }),
+                Ok(false) => return drop(settle()),
+                Err(why) => Err(Fault::File(why)),
+            };
+            match written {
                 Ok(path) => {
+                    drive.keep_speeds();
                     settle();
                     tally.wrote(body);
                     eprintln!("[gaudium] saved prompts: {}", moved("saved", rows, body, t0, &path));
                 }
-                Err(Fault::File(why)) => {
+                Err(Fault::File(why) | Fault::Slow(why)) => {
                     settle();
                     tally.skip(rows, &why);
                 }
@@ -559,7 +551,7 @@ impl Disk {
         if let Some(host) = host.filter(|_| own.saves && !own.ends) {
             let (cache, id, rows, state) = host.shelf();
             let settled = (Arc::clone(&own.tally), Arc::clone(&own.done));
-            match Shelf::new(Arc::clone(&own.stores), Arc::clone(cache), id, rows, state, self.contents.clone(), rows.tile(), Some(places), settled) {
+            match Shelf::new(own.drive.clone(), Arc::clone(cache), id, rows, state, self.contents.clone(), rows.tile(), Some(places), settled) {
                 Ok(shelf) => self.files = Some(Files::run(Arc::new(shelf), true)?),
                 Err(why) => eprintln!("[gaudium] saved prompts: written from the card and not from host memory ({why})"),
             }
@@ -569,7 +561,7 @@ impl Disk {
 
     /// The row prompts are asked to be saved at (`None`: at their last position, or not at all).
     pub(super) fn row_asked(&self) -> Option<u64> {
-        match self.saver.stores.first()?.save_at()? {
+        match self.saver.drive.stores.first()?.save_at()? {
             // (where every load can go on from)
             SaveAt::Row(n) => Some(n / self.contents.group * self.contents.group),
             SaveAt::Last => None,
@@ -578,12 +570,12 @@ impl Disk {
 
     /// The row a prompt of `len` tokens is saved at, in tiles of `tile` rows, if it is saved.
     pub(super) fn saves_at(&self, len: u64, tile: u64) -> Option<u64> {
-        save_row(self.saver.stores.first()?.save_at()?, len, tile.max(self.contents.group))
+        save_row(self.saver.drive.stores.first()?.save_at()?, len, tile.max(self.contents.group))
     }
 
     /// Whether a prompt with these marks can be on disk.
     pub(super) fn takes(&self, marks: &[ImageId]) -> bool {
-        form(marks, self.saver.stores.len()).is_some()
+        form(marks, self.saver.drive.stores.len()).is_some()
     }
 
     pub(super) fn stats(&self) -> Option<FileStats> {
@@ -599,7 +591,7 @@ impl Disk {
     // TODO(rusty-bends-overhaul): a prompt the new one goes on from is not lost: a file of the new one
     // serves every request the old one's would.
     pub(super) fn leaving(&self, table: &PrefixCache, prompt: &[i32], images: &[ImageId]) -> Option<Leaving> {
-        let held = held(table, &self.saver.stores, self.contents.group).filter(|_| self.saver.saves)?;
+        let held = held(table, &self.saver.drive.stores, self.contents.group).filter(|_| self.saver.saves)?;
         let marks = table.held().1.to_vec();
         let goes_on = shared_rows(prompt, images, &held.ids, &marks).1 >= held.rows;
         (!goes_on && !self.saver.busy() && !self.saver.settled(&held)).then_some(Leaving { held, marks })
@@ -615,6 +607,7 @@ impl Disk {
     /// While no request waits: writes the prompt on the card to disk where host memory does not hold it.
     /// Gives way once `stop` says that a request waits; the file begins again at the next call.
     pub(super) fn idle(&mut self, session: &mut DagSession, table: &PrefixCache, stop: &mut dyn FnMut() -> bool, guard: Guard) -> Result<()> {
+        self.saver.drive.keep_speeds_aside();
         if !self.saver.saves {
             return Ok(());
         }
@@ -624,9 +617,9 @@ impl Disk {
         if !self.saver.finished(stop) {
             return Ok(());
         }
-        let Some(held) = held(table, &self.saver.stores, self.contents.group) else { return Ok(()) };
+        let Some(held) = held(table, &self.saver.drive.stores, self.contents.group) else { return Ok(()) };
         let body = self.contents.body(held.rows);
-        if self.in_host(&held, table.held().1) || !self.saver.wants(&held, body) || !self.saver.ends && !idle_long_enough(stop) {
+        if self.in_host(&held, table.held().1) || self.saver.settled(&held) || !self.saver.ends && !idle_long_enough(stop) {
             return Ok(());
         }
         let state = self.slots.get(held.slot).ok_or("a kept position without its slot")?.clone();
@@ -636,25 +629,34 @@ impl Disk {
         Ok(())
     }
 
-    /// The longest file of a prompt that `prompt` starts like, past `above` rows.
-    pub(super) fn find(&self, prompt: &[i32], marks: &[ImageId], above: u64, tile: u64) -> Option<Saved> {
-        let store = &self.saver.stores[form(marks, self.saver.stores.len())?];
+    /// The longest file of a prompt that `prompt` starts like, past `above` rows, when bringing it back is
+    /// faster than reading those rows. Nothing on the card has changed yet.
+    pub(super) fn offer(&self, prompt: &[i32], marks: &[ImageId], above: u64, tile: u64) -> Option<Offer> {
+        let drive = &self.saver.drive;
+        let file = drive.look(form(marks, drive.stores.len())?, prompt, above, tile, &|| false)?;
         // (a longer context may have saved more rows than these caches hold)
-        let fits = |f: &Saved| self.contents.groups(f.rows) <= self.rows.tiles();
-        store.find(prompt, above, tile).filter(fits)
+        let body = (self.contents.groups(file.rows) <= self.rows.tiles()).then(|| self.contents.body(file.rows))?;
+        drive.offer(file, body, &|| false)
     }
 
-    /// Copies `file` to the live state and the rows below it.
-    pub(super) fn restore(&self, session: &mut DagSession, file: Saved, guard: Guard) -> std::result::Result<String, Fault> {
+    /// Copies `file` to the live state and the rows below it. It gives up ([`Fault::Slow`]) once reading the
+    /// rows that the card has not is faster than the rest of it.
+    pub(super) fn restore(&self, session: &mut DagSession, file: Offer, guard: Guard) -> std::result::Result<String, Fault> {
         let (t0, rows) = (Instant::now(), file.rows);
         let body = self.contents.body(rows);
         let parts = self.contents.parts(&self.rows, rows);
-        let read = file.read(body, &mut Stream::new(OnCard { session, areas: &self.areas, guard, parts }));
+        let reading = file.read;
+        let read = file.copy(&mut Stream::new(OnCard { session, areas: &self.areas, guard, parts }), &|| false);
         if matches!(read, Err(Fault::File(_))) {
             // (a damaged file is deleted, and its prompt may be saved again)
             self.saver.done.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
-        Ok(moved("restored", rows, body, t0, &read?))
+        Ok(format!("{}; reading them takes about {:.1} s", moved("restored", rows, body, t0, &read?), reading.as_secs_f64()))
+    }
+
+    /// The request's prompt had the rows `from..to` read in `took`.
+    pub(super) fn read(&self, from: u64, to: u64, took: Duration) {
+        self.saver.drive.speed.note(from, to, took);
     }
 }
 
@@ -702,7 +704,7 @@ impl Order {
 
 /// The prompts on disk of a load with host memory behind its lanes.
 struct Shelf {
-    stores: Arc<Vec<Store>>,
+    drive: Drive,
     cache: Arc<SharedCache>,
     id: EngineId,
     /// Rows of a tile of the host memory, its bytes and those of its pieces.
@@ -857,8 +859,8 @@ impl Shelf {
     fn due(&self) -> Option<(usize, u64, SavedPrompt)> {
         let prompts = self.cache.inner.lock().unwrap_or_else(|e| e.into_inner()).saved_prompts(self.id);
         prompts.into_iter().find_map(|mut p| {
-            let form = form(&p.images, self.stores.len())?;
-            let tiles = save_tiles(self.stores[form].save_at()?, &p.states, p.tokens.len() as u64, self.tile, self.every)?;
+            let form = form(&p.images, self.drive.stores.len())?;
+            let tiles = save_tiles(self.drive.stores[form].save_at()?, &p.states, p.tokens.len() as u64, self.tile, self.every)?;
             p.tokens.truncate((tiles * self.tile) as usize + 1);
             self.done.lock().unwrap_or_else(|e| e.into_inner()).insert(name(form, &p.tokens)).then_some((form, tiles, p))
         })
@@ -872,7 +874,7 @@ impl Shelf {
                 seen = self.cache.wait_change(seen, Duration::from_millis(500));
                 continue;
             };
-            let (t0, rows, store) = (Instant::now(), tiles * self.tile, &self.stores[form]);
+            let (t0, rows, store) = (Instant::now(), tiles * self.tile, &self.drive.stores[form]);
             let body = self.contents.body(rows);
             let not = |why: String| self.tally.skip(rows, &why);
             match store.room(&ids, body) {
@@ -886,10 +888,11 @@ impl Shelf {
             let mut card = Stream::new(InMemory { shelf: self, entry, ids: &ids, marks: &marks, tiles, cancel: None, segment: Vec::new() });
             match store.write(&ids, body, &mut card) {
                 Ok(path) => {
+                    self.drive.keep_speeds();
                     self.tally.wrote(body);
                     eprintln!("[gaudium] saved prompts: {}", moved("saved", rows, body, t0, &path));
                 }
-                Err(Fault::File(why)) => not(why),
+                Err(Fault::File(why) | Fault::Slow(why)) => not(why),
                 Err(Fault::Card(why)) => {
                     not(why);
                     // (it may come back to host memory whole)
@@ -904,12 +907,13 @@ impl Shelf {
     // TODO(rusty-bends-overhaul): an entry is one to resume from only behind the last block's
     // checksum.
     fn bring(&self, prompt: &[i32], marks: &[ImageId], above: u64, cancel: &AtomicBool) {
-        let Some(store) = form(marks, self.stores.len()).map(|f| &self.stores[f]) else { return };
+        let Some(form) = form(marks, self.drive.stores.len()) else { return };
+        let gone = || cancel.load(Relaxed) || self.stop.load(Relaxed);
         // (only a request with a file waits for the one that comes in for another)
         // TODO(rusty-bends-overhaul): a request no file serves never waits for the file of another.
-        let Some(file) = store.find(prompt, above, self.tile).filter(|f| f.rows <= self.max_rows) else { return };
+        let Some(file) = self.drive.look(form, prompt, above, self.tile, &gone).filter(|f| f.rows <= self.max_rows) else { return };
         let _one = self.incoming.lock().unwrap_or_else(|e| e.into_inner());
-        if cancel.load(Relaxed) || self.stop.load(Relaxed) {
+        if gone() {
             return;
         }
         let lock = || self.cache.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -918,8 +922,9 @@ impl Shelf {
         if file.rows <= there {
             return;
         }
-        let (t0, rows, other_build) = (Instant::now(), file.rows, file.other_build);
-        let (body, tiles, ids) = (self.contents.body(rows), rows / self.tile, &prompt[..rows as usize + 1]);
+        let (t0, rows, other_build, body) = (Instant::now(), file.rows, file.other_build, self.contents.body(file.rows));
+        let Some(file) = self.drive.offer(file, body, &gone) else { return };
+        let (tiles, ids) = ( rows / self.tile, &prompt[..rows as usize + 1]);
         let not = |why: String| eprintln!("[gaudium] saved prompts: not restored: {why}");
         let need = [self.tile_bytes as u64, self.state.iter().sum::<usize>() as u64];
         let opened = lock().open_incoming(self.id, self.tile, ids, marks, tiles, need);
@@ -928,7 +933,8 @@ impl Shelf {
             Err(why) => return not(format!("{rows} rows on disk: {why}")),
         };
         let mut card = Stream::new(InMemory { shelf: self, entry, ids, marks, tiles, cancel: Some(cancel), segment: Vec::new() });
-        let read = file.read(body, &mut card).and_then(|path| {
+        let reading = file.read;
+        let read = file.copy(&mut card, &gone).and_then(|path| {
             // (a file without a state: zeros stand for the one these lanes keep)
             let zeros = vec![0; if self.contents.state.is_empty() { need[1] as usize } else { 0 }];
             card.write(&zeros).map_err(Fault::Card)?;
@@ -937,12 +943,13 @@ impl Shelf {
         let mut store = lock();
         match read {
             Ok(path) => {
-                eprintln!("[gaudium] saved prompts: {}, to host memory", moved("restored", rows, body, t0, &path));
+                eprintln!("[gaudium] saved prompts: {}, to host memory; reading them takes about {:.1} s", moved("restored", rows, body, t0, &path), reading.as_secs_f64());
                 if other_build {
                     warn_other_build();
                 }
             }
-            Err(Fault::File(why) | Fault::Card(why)) => {
+            Err(Fault::File(why) | Fault::Card(why) | Fault::Slow(why)) => {
+                // (the thread that reads the file has memory of its own: nobody writes to this entry any more)
                 store.drop_incoming(entry);
                 not(why);
             }
@@ -1015,7 +1022,7 @@ impl Files {
         let contents = contents()?;
         let stores = stores(cfg, &contents)?;
         let (cache, id, rows, state) = host.shelf();
-        let shelf = Arc::new(Shelf::new(Arc::new(stores), Arc::clone(cache), id, rows, state, contents, every, None, Default::default())?);
+        let shelf = Arc::new(Shelf::new(Drive::new(stores), Arc::clone(cache), id, rows, state, contents, every, None, Default::default())?);
         Self::run(shelf, cfg.save.is_some()).map(Some)
     }
 
@@ -1033,7 +1040,11 @@ impl Files {
     /// Looks for a file of a prompt that `prompt` starts like, longer than the `above` rows a request
     /// has without it (`None`: there can be none).
     pub(super) fn fetch(&self, prompt: Vec<i32>, marks: Vec<ImageId>, above: u64) -> Option<Fetch> {
-        form(&marks, self.shelf.stores.len())?;
+        // TODO(rusty-bends-overhaul): a request no file serves waits for no thread and no other request.
+        let (form, drive) = (form(&marks, self.shelf.drive.stores.len())?, &self.shelf.drive);
+        if !drive.may_have(form, &prompt, above, self.shelf.tile) {
+            return None;
+        }
         let (tx, done) = channel();
         let (cancel, shelf) = (Arc::new(AtomicBool::new(false)), Arc::clone(&self.shelf));
         let gone = Arc::clone(&cancel);
@@ -1050,9 +1061,25 @@ impl Files {
         Some(Fetch { done, cancel })
     }
 
+    /// How fast this load reads prompts: the lanes tell.
+    pub(super) fn speed(&self) -> Arc<ReadSpeed> {
+        Arc::clone(&self.shelf.drive.speed)
+    }
+
+    /// No request waits: what it measured is kept for the next load.
+    pub(super) fn idle(&self) {
+        self.shelf.drive.keep_speeds_aside();
+    }
+
     /// What the saves came to (`None`: this load saves none).
     pub(super) fn stats(&self) -> Option<FileStats> {
         self.saver.is_some().then(|| self.shelf.tally.stats())
+    }
+
+    /// How the drive of a test gives the files from now on.
+    #[cfg(test)]
+    pub(super) fn stall(&self, stall: crate::prompt_store::Stall) {
+        *self.shelf.drive.stores[0].stall.lock().unwrap() = stall;
     }
 
     /// No file comes in before this is dropped.
@@ -1085,7 +1112,7 @@ impl Shelf {
     // in another order.
     #[allow(clippy::too_many_arguments)]
     fn new(
-        stores: Arc<Vec<Store>>, cache: Arc<SharedCache>, id: EngineId, rows: &RowSet, state: &[(u64, u64)], contents: Contents, every: u64,
+        drive: Drive, cache: Arc<SharedCache>, id: EngineId, rows: &RowSet, state: &[(u64, u64)], contents: Contents, every: u64,
         places: Option<Vec<(u64, u64)>>, (tally, done): (Arc<Tally>, Settled),
     ) -> Result<Self> {
         let tile = rows.tile();
@@ -1103,7 +1130,7 @@ impl Shelf {
             return Err(format!("{FLAG_DIR}: a part of a file lies outside a kept position").into());
         }
         Ok(Self {
-            stores,
+            drive,
             cache,
             id,
             tile,
@@ -1333,7 +1360,7 @@ mod tests {
             let (cfg, store) = crate::prompt_store::of_test(&d, Some(at));
             let saver = Saver::new(&cfg, vec![store]);
             let table = table_of(&prompt[..len], &[], if let SaveAt::Row(n) = at { n } else { 0 });
-            let held = held(&table, &saver.stores, 1024);
+            let held = held(&table, &saver.drive.stores, 1024);
             assert_eq!(held.as_ref().map(|h| h.rows), rows, "{at:?} of {len}");
             assert_eq!(held.as_ref().map(|h| h.rows), save_row(at, len as u64, 1024));
             if let Some(h) = held {
@@ -1358,7 +1385,7 @@ mod tests {
             t.tiles_done(p, &[], len / 64);
             t.prefill_end(p, &[], len);
             t.request_end(true, len);
-            assert_eq!(held(&t, &saver.stores, 128).unwrap().rows, rows);
+            assert_eq!(held(&t, &saver.drive.stores, 128).unwrap().rows, rows);
             assert_eq!(save_row(SaveAt::Last, len, 128), Some(rows));
             let _ = std::fs::remove_dir_all(&d);
         }
@@ -1371,25 +1398,32 @@ mod tests {
         let mut saver = Saver::new(&cfg, vec![store]);
         let prompt: Vec<i32> = (0..5_000).collect();
         let table = table_of(&prompt, &[], 0);
-        let now = |saver: &Saver| held(&table, &saver.stores, 1024).unwrap();
-        let there = || std::fs::read_dir(&d).unwrap().flatten().map(|f| f.file_name().into_string().unwrap()).collect::<Vec<_>>();
+        let now = |saver: &Saver| held(&table, &saver.drive.stores, 1024).unwrap();
+        let there = || std::fs::read_dir(&d).unwrap().flatten().map(|f| f.file_name().into_string().unwrap()).filter(|f| !f.starts_with(".speed")).collect::<Vec<_>>();
         let body = [700, 0];
         // a request comes behind the third part
         let (mut from, mut asked) = (Numbered(0), 0);
         let mut stop = || { asked += 1; asked > 3 };
         let first = now(&saver);
-        assert!(saver.wants(&first, body));
+        assert!(!saver.settled(&first));
         assert_eq!(saver.write(first, body, &mut from, 7, &mut stop).unwrap(), Passed::GaveWay);
         assert!(from.0 <= 3, "{} parts were copied after a request came", from.0);
         assert!(saver.finished(&mut || false));
         assert_eq!((there(), saver.tally.stats()), (vec![], FileStats::default()));
         // the card is idle again: the same prompt from its start
         let again = now(&saver);
-        assert!(saver.wants(&again, body));
+        assert!(!saver.settled(&again));
         assert_eq!(saver.write(again, body, &mut Numbered(0), 7, &mut || false).unwrap(), Passed::All);
         assert!(saver.finished(&mut || false));
         assert_eq!((there().len(), saver.tally.stats()), (1, FileStats { saved: 1, saved_bytes: 700, skipped: 0 }));
-        assert!(!saver.wants(&now(&saver), body));
+        // another load finds it there: it is settled, and neither written again nor counted
+        let mut next = Saver::new(&cfg, vec![crate::prompt_store::of_test(&d, Some(SaveAt::Last)).1]);
+        let (same, before) = (now(&next), std::fs::read_dir(&d).unwrap().flatten().find(|f| !f.file_name().to_string_lossy().starts_with('.')).unwrap().metadata().unwrap().modified().unwrap());
+        next.write(same, body, &mut Numbered(0), 7, &mut || false).unwrap();
+        assert!(next.finished(&mut || false) && next.settled(&now(&next)));
+        assert_eq!(next.tally.stats(), FileStats::default());
+        assert_eq!(std::fs::read_dir(&d).unwrap().flatten().find(|f| !f.file_name().to_string_lossy().starts_with('.')).unwrap().metadata().unwrap().modified().unwrap(), before);
+        assert!(saver.settled(&now(&saver)));
         struct Got(Vec<u8>);
         impl Card for Got {
             fn read(&mut self, _: usize) -> std::result::Result<Vec<u8>, String> {
@@ -1401,7 +1435,7 @@ mod tests {
             }
         }
         let mut got = Got(vec![]);
-        saver.stores[0].find(&prompt, 0, 1024).unwrap().read(body, &mut got).unwrap();
+        saver.drive.stores[0].find(&prompt, 0, 1024).unwrap().read(body, &mut got).unwrap();
         assert!(got.0.len() == 700 && got.0.iter().enumerate().all(|(i, b)| *b as usize == i / 100));
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -1426,12 +1460,12 @@ mod tests {
         let mut saver = Saver::new(&cfg, vec![store]);
         let table = table_of(&(0..5_000).collect::<Vec<i32>>(), &[], 0);
         std::fs::remove_dir_all(&d).unwrap();
-        let held = || held(&table, &saver.stores, 1024).unwrap();
+        let held = || held(&table, &saver.drive.stores, 1024).unwrap();
         let (first, second) = (held(), held());
         let _ = saver.write(first, [700, 0], &mut Numbered(0), 7, &mut || false).unwrap();
         assert!(saver.finished(&mut || false));
         assert_eq!(saver.tally.stats(), FileStats { saved: 0, saved_bytes: 0, skipped: 1 });
-        assert!(!saver.wants(&second, [700, 0]));
+        assert!(saver.settled(&second));
         assert_eq!(saver.tally.stats().skipped, 1);
     }
 
@@ -1459,7 +1493,7 @@ mod tests {
             t.tiles_done(p, &[], p.len() as u64 / 512);
             t.prefill_end(p, &[], p.len() as u64);
             t.request_end(true, p.len() as u64);
-            assert_eq!(held(&t, &saver.stores, 512).map_or(0, |h| h.rows), rows, "{} tokens", p.len());
+            assert_eq!(held(&t, &saver.drive.stores, 512).map_or(0, |h| h.rows), rows, "{} tokens", p.len());
             assert_eq!((t.held().0.len(), t.peek(&longer, &[], true, false).resume > 0), (left, rows > 0 && p[0] == 7));
         }
         let _ = std::fs::remove_dir_all(&dir);

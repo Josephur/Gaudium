@@ -77,7 +77,7 @@ fn two_slot_plans_share_layout_weights_and_fail_closed_on_bad_inputs() {
     let with_taps = TwoSlotPlans::build_with_taps(&spec, true).unwrap();
     assert_eq!(plain.layout(), with_taps.layout());
     assert_eq!(plain.verify.layout, plain.single.layout);
-    assert_eq!(plain.layout().pairs(), 2 * (30 * 5 + 1));
+    assert_eq!(plain.layout().pairs(), 2 * (30 + 1));
     assert_eq!(plain.verify.rows, 8);
     assert_eq!(plain.single.rows, 2);
     assert_eq!(
@@ -387,7 +387,7 @@ fn slot_zero_and_slot_one_views_and_reset_spans_are_strictly_disjoint() {
                     slot_spans[slot].push((format!("tap_dst_{i}"), dst));
                 }
                 let resets = bound.slot_reset_spans(slot, parity).unwrap();
-                assert_eq!(resets.len(), 40 + 30 * 5 + 1);
+                assert_eq!(resets.len(), 40 + 30 * 2 + 1);
                 for (i, &rspan) in resets.iter().enumerate() {
                     assert_eq!(rspan.address() % CACHE_LINE, 0);
                     // Reset spans must never touch weights or shared tables.
@@ -443,7 +443,6 @@ fn parity_flip_cross_width_and_k0_handoff_endpoints_match_exactly() {
                 assert_eq!(r.guid, w.guid);
                 let links: &[(usize, usize)] = match r.guid {
                     "gaudium_gdn_prep" => &[(2, 4)],
-                    "gaudium_gdn_f32r" => &[(0, 1), (7, 2)],
                     "gaudium_ple_conv" => &[(3, 1)],
                     _ => &[],
                 };
@@ -452,32 +451,14 @@ fn parity_flip_cross_width_and_k0_handoff_endpoints_match_exactly() {
                         let read = reader.tensor(r.inputs[i].name, parity).unwrap();
                         let wrote = writer.tensor(w.outputs[o].name, !parity).unwrap();
                         assert_eq!(read.address(), wrote.address(), "{}", r.name);
-                        let whole = r.guid == "gaudium_gdn_f32r" && i == 0;
-                        let expected_bytes = if whole {
-                            read.bytes()
-                        } else {
-                            read.bytes() / TWO_SLOT_RING * w_rows
-                        };
-                        assert_eq!(wrote.bytes(), expected_bytes, "{}", r.name);
+                        assert_eq!(wrote.bytes(), read.bytes() / TWO_SLOT_RING * w_rows, "{}", r.name);
                         let same_parity_out = reader.tensor(r.outputs[o].name, parity).unwrap();
                         assert!(!read.overlaps(same_parity_out), "{}", r.name);
                         checked_pairs += 1;
                     }
-                    if r.guid == "gaudium_gdn_f32r" {
-                        for (ring, live) in [(6, 2), (8, 4)] {
-                            let read = reader.tensor(r.inputs[ring].name, parity).unwrap();
-                            let wrote = writer.tensor(w.inputs[live].name, !parity).unwrap();
-                            assert_eq!(read.address(), wrote.address(), "{}", r.name);
-                            assert_eq!(wrote.bytes(), read.bytes() / TWO_SLOT_RING * w_rows);
-                            assert!(!read.overlaps(
-                                reader.tensor(r.inputs[live].name, parity).unwrap()
-                            ));
-                            checked_pairs += 1;
-                        }
-                    }
                 }
             }
-            assert_eq!(checked_pairs, 2 * LANES * (30 * 5 + 1));
+            assert_eq!(checked_pairs, 2 * LANES * (30 + 1));
         }
 
         // Plain K=0 state handoff writes row 0 of each slot's replay state pair at `!parity`.
@@ -494,11 +475,12 @@ fn parity_flip_cross_width_and_k0_handoff_endpoints_match_exactly() {
                             );
                         }
                     } else {
-                        let s_in = reader.tensor(&format!("{pfx}L{l}_S_in"), parity).unwrap();
-                        let s_plain = reader
-                            .plain_handoff(slot, &format!("L{l}_S_out"), !parity)
-                            .unwrap();
-                        assert_eq!(s_in, s_plain);
+                        for state in ["gs", "gk", "gd"] {
+                            let name = format!("L{l}_{state}");
+                            let own = reader.tensor(&format!("{pfx}{name}"), parity).unwrap();
+                            assert_eq!(own, reader.tensor(&format!("{pfx}{name}"), !parity).unwrap());
+                            assert_eq!(own, reader.plain_handoff(slot, &name, parity).unwrap());
+                        }
 
                         let cs_in = reader.tensor(&format!("{pfx}L{l}_cs_in"), parity).unwrap();
                         let cs_plain = reader
@@ -517,7 +499,7 @@ fn parity_flip_cross_width_and_k0_handoff_endpoints_match_exactly() {
             assert!(reader.plain_handoff(slot, "ids", false).is_err());
             assert!(reader.plain_handoff(slot, "tokens", false).is_err());
         }
-        assert!(reader.plain_handoff(2, "L0_S_out", false).is_err());
+        assert!(reader.plain_handoff(2, "L0_cs_out", false).is_err());
     }
 }
 
@@ -579,7 +561,7 @@ fn slot_stages<'a>(plan: &'a RowsPlan, slot: usize) -> Vec<(Stage, NodeIoView<'a
                 "gaudium_ple_conv" => Stage::Ple,
                 "gaudium_gdn_prep" => Stage::Prep,
                 "gaudium_gdn_gate" => Stage::Gate,
-                "gaudium_gdn_f32r" => Stage::Recurrence,
+                "gaudium_gdn_grid" => Stage::Recurrence,
                 "gaudium_attn_prep" => Stage::Attention,
                 _ => return None,
             };
@@ -592,13 +574,25 @@ struct LaneRef {
     order: Vec<Stage>,
     state: Vec<u64>,
     caches: Vec<Vec<u64>>,
+    /// The chunk state of each recurrence, as the bound tables hold it: `(table, row, value)`.
+    chunks: Vec<BTreeMap<(usize, u64), u64>>,
     out: Vec<u64>,
+}
+
+/// Row `pos` of a recurrence with its key, value and gate, and the state behind it.
+fn chunk_row(chunk: &mut BTreeMap<(usize, u64), u64>, pos: u64, [k, d, g]: [u64; 3], state: u64) {
+    let (side, at) = (pos / 64 % 2, pos % 128);
+    chunk.extend([((1, at), k), ((2, 2 * at), d), ((2, 2 * at + 1), g)]);
+    if pos % 64 == 63 {
+        chunk.insert((0, 1 - side), state);
+    }
 }
 
 impl LaneRef {
     fn new(order: &[Stage], salt: u64) -> Self {
         Self {
             state: (0..order.len() as u64).map(|i| mix(i, salt)).collect(),
+            chunks: (0..order.len() as u64).map(|i| BTreeMap::from([((0, 0), mix(i, salt))])).collect(),
             caches: vec![vec![]; order.len()],
             order: order.to_vec(),
             out: vec![],
@@ -608,6 +602,7 @@ impl LaneRef {
     fn zeroed(order: &[Stage]) -> Self {
         Self {
             state: vec![0; order.len()],
+            chunks: vec![BTreeMap::new(); order.len()],
             caches: vec![vec![]; order.len()],
             order: order.to_vec(),
             out: vec![],
@@ -633,6 +628,7 @@ impl LaneRef {
                     let d = delta(*s, k, h);
                     *s = update(*s, k, d, g);
                     h = mix(*s, h);
+                    chunk_row(&mut self.chunks[i], pos, [k, d, g], *s);
                 }
                 Stage::Attention => {
                     self.caches[i].push(mix(h, pos));
@@ -711,29 +707,7 @@ impl BoundStepSim {
                             m.insert((output[0].address(), t as u64), decay(h));
                         }
                     }
-                    Stage::Recurrence => {
-                        let sl = read_mem(m, input[9], 0);
-                        let cur = read_mem(m, input[10], 0);
-                        let first = read_mem(m, input[11], 0);
-                        let replayed = if cur == first { 0 } else { sl + 1 };
-                        assert!(replayed <= TWO_SLOT_RING);
-                        let mut s = read_mem(m, input[0], 0);
-                        for r in 0..replayed {
-                            let k = read_mem(m, input[6], r);
-                            let d = read_mem(m, input[7], r);
-                            let g = read_mem(m, input[8], r);
-                            s = update(s, k, d, g);
-                        }
-                        m.insert((output[1].address(), 0), s);
-                        for (t, h) in h.iter_mut().enumerate() {
-                            let k = read_mem(m, input[2], t as u64);
-                            let g = read_mem(m, input[4], t as u64);
-                            let d = delta(s, k, *h);
-                            s = update(s, k, d, g);
-                            m.insert((output[2].address(), t as u64), d);
-                            *h = mix(s, *h);
-                        }
-                    }
+                    Stage::Recurrence => crate::engine::qwen4::direct::replay::tests::recurrence(m, input, output, &mut h),
                     Stage::Attention => {
                         let cur = read_mem(m, input[7], 0);
                         assert!(cur + rows <= MAX_CTX);
@@ -768,7 +742,7 @@ enum FaultMode {
     WrongParity,
     SwapSlotAIn,
     StaleAInLane1,
-    NoReplayLane0,
+    WrongChunkLane0,
 }
 
 fn seed_plain_handoff(
@@ -780,11 +754,10 @@ fn seed_plain_handoff(
 ) {
     for (i, (stage, node)) in slot_stages(b.plan(), slot).into_iter().enumerate() {
         match stage {
-            Stage::Ple | Stage::Prep | Stage::Recurrence => {
+            Stage::Ple | Stage::Prep => {
                 let in_idx = match stage {
                     Stage::Ple => 3,
                     Stage::Prep => 2,
-                    Stage::Recurrence => 0,
                     _ => unreachable!(),
                 };
                 let rest = crate::core::lanes::slot_bound(node.inputs[in_idx].name)
@@ -793,6 +766,12 @@ fn seed_plain_handoff(
                 let out_name = format!("{}_out", rest.strip_suffix("_in").unwrap());
                 let dst = b.plain_handoff(slot, &out_name, write_parity).unwrap();
                 m.insert((dst.address(), 0), ref_lane.state[i]);
+            }
+            Stage::Recurrence => {
+                for (&(table, row), &value) in &ref_lane.chunks[i] {
+                    let at = b.tensor(node.outputs[table].name, write_parity).unwrap();
+                    m.insert((at.address(), row), value);
+                }
             }
             Stage::Attention => {
                 let cache = b.tensor(node.outputs[1].name, false).unwrap().address();
@@ -821,8 +800,10 @@ fn zero_slot_state(b: &TwoSlotBindings<'_>, slot: usize, parity: bool, m: &mut M
                 }
             }
             Stage::Recurrence => {
-                let s = b.tensor(node.inputs[0].name, parity).unwrap();
-                m.insert((s.address(), 0), 0);
+                let s = b.tensor(node.outputs[0].name, parity).unwrap();
+                for side in 0..2 {
+                    m.insert((s.address(), side), 0);
+                }
             }
             Stage::Attention => {
                 let cache = b.tensor(node.outputs[1].name, false).unwrap().address();
@@ -949,12 +930,13 @@ fn run_two_lane_sim(
         };
         m.insert((inp0.a_in.address(), 0), a0 as u64);
         m.insert((inp1.a_in.address(), 0), a1 as u64);
-        let rp0 = if fault == FaultMode::NoReplayLane0 {
-            s0.cursor
-        } else {
-            s0.rp_first
-        };
-        m.insert((inp0.rp_first.address(), 0), rp0 as u64);
+        m.insert((inp0.rp_first.address(), 0), s0.rp_first as u64);
+        if fault == FaultMode::WrongChunkLane0 {
+            // The state of the other lane's chunk.
+            let gs = |lane: usize| b.tensor(&format!("s{lane}_L0_gs"), false).unwrap().address();
+            let other = m.get(&(gs(1), 0)).copied().unwrap_or(0);
+            m.insert((gs(0), 0), other);
+        }
         m.insert((inp1.rp_first.address(), 0), s1.rp_first as u64);
 
         let launch_parity = if fault == FaultMode::WrongParity {
@@ -1003,7 +985,7 @@ fn independent_two_lane_stateful_replay_matches_one_token_reference_and_catches_
         FaultMode::WrongParity,
         FaultMode::SwapSlotAIn,
         FaultMode::StaleAInLane1,
-        FaultMode::NoReplayLane0,
+        FaultMode::WrongChunkLane0,
     ] {
         assert!(
             run_two_lane_sim(&b_single, &b_verify, &sim_single, &sim_verify, fault, 1).is_some(),
@@ -1062,6 +1044,7 @@ fn per_slot_k0_inside_verify4_and_exact_4096_tail_via_single1_match_reference() 
                     let d = delta(*s, k, h);
                     *s = update(*s, k, d, g);
                     h = mix(*s, h);
+                    chunk_row(&mut ref0.chunks[i], pos, [k, d, g], *s);
                 }
                 Stage::Attention => {
                     let kv = mix(h, pos);
@@ -1443,6 +1426,7 @@ fn partial_build_failures_release_all_prepared_programs_and_preserve_errors() {
             layers: one_sec[0].layers,
             beside: false,
             core: false,
+            reuse: vec![],
         },
         Section {
             ops: one_sec[0].ops,
@@ -1451,6 +1435,7 @@ fn partial_build_failures_release_all_prepared_programs_and_preserve_errors() {
             layers: one_sec[0].layers,
             beside: false,
             core: false,
+            reuse: vec![],
         },
         Section {
             ops: one_sec[0].ops,
@@ -1459,6 +1444,7 @@ fn partial_build_failures_release_all_prepared_programs_and_preserve_errors() {
             layers: one_sec[0].layers,
             beside: false,
             core: false,
+            reuse: vec![],
         },
     ];
     struct MultiSecOps {

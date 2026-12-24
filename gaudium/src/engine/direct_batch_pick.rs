@@ -2,6 +2,7 @@
 //! requests using those features send a row across the worker socket.
 use super::{
     direct_wire::{bad, Link},
+    direct_close::Failed,
     host_pick::Picker,
     qwen3::{park_tier::ParkReport, ForkRecord},
     teacher_force::Forcing,
@@ -151,7 +152,7 @@ impl HostRows<'_> {
     }
 }
 
-use super::{direct_sampling::Draw, GenReport};
+use super::{direct_row_list, direct_sampling::{Draw, Row}, GenReport};
 use std::time::Instant;
 
 /// The model owns only its token representation and auxiliary recurrence.
@@ -165,6 +166,8 @@ pub(super) struct Lane<T, A = ()> {
     pub first_tok_at: Option<Instant>,
     /// The steps that wrote the reply ([`Lane::stepped`]).
     steps: u64,
+    /// Its tokens taken from the lists of their rows' best scores, and from whole rows.
+    pub rows: [u64; 2],
     /// Rows of the prompt that were not read again, and tokens it shared with the prompt they are of.
     pub reused: [usize; 2],
     pub drafts: Drafts,
@@ -191,6 +194,11 @@ impl Drafts {
             list[..n].iter_mut().for_each(|v| *v += 1);
         }
     }
+
+    /// The share of kept drafts by their place in the step.
+    pub(super) fn rates(&self) -> Vec<f64> {
+        self.kept.iter().zip(&self.tried).map(|(&k, &n)| k as f64 / n.max(1) as f64).collect()
+    }
 }
 
 impl<T, A> Lane<T, A> {
@@ -204,6 +212,7 @@ impl<T, A> Lane<T, A> {
             started: Instant::now(),
             first_tok_at: None,
             steps: 0,
+            rows: [0; 2],
             reused: [0; 2],
             drafts: Drafts::default(),
             park: None,
@@ -255,16 +264,30 @@ impl<T, A> Lane<T, A> {
             r.ms_per_step = decode_ms / st.steps as f64;
             r.tokens_per_launch = st.generated.len().saturating_sub(1) as f64 / st.steps as f64;
         }
+        [r.shortlist_rows, r.full_rows] = st.rows;
         (r.reused_tokens, r.prefix_common) = (st.reused[0] as u64, st.reused[1] as u64);
         let Drafts { tried, kept } = &st.drafts;
         if !tried.is_empty() {
             (r.drafted, r.draft_accepted) = (tried.iter().sum(), kept.iter().sum());
-            r.accept_per_pos = kept.iter().zip(tried).map(|(&k, &n)| k as f64 / n.max(1) as f64).collect();
+            r.accept_per_pos = st.drafts.rates();
         }
         r.generated_tokens = st.generated;
         r.method = method.to_owned();
         r
     }
+}
+
+/// The scores of a finished row are not finite. The step is over and the card at rest, so only the request
+/// ends, and nothing it wrote is gone on from.
+pub(super) const NOT_FINITE: &str = "the model's scores for this request are not finite";
+
+/// A request that ends without its next token.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Stopped {
+    /// The parent refused the row and knows why. The rows of the request are sound.
+    ByParent,
+    /// Of a row the parent never saw: it is told, and the request leaves no rows for another one.
+    Refused(&'static str),
 }
 
 #[derive(Default)]
@@ -298,8 +321,42 @@ impl Picks {
         }
         Ok(())
     }
+    /// Removes a lane from every pick list (used when a Phase-1 `Mode::Auto` probe arms and
+    /// restarts its prompt instead of emitting an unsteered token 0).
+    pub(super) fn drop_lane(&mut self, lane: usize) {
+        self.greedy.retain(|&l| l != lane);
+        self.samples.retain(|d| d.lane != lane);
+        self.host.retain(|&l| l != lane);
+    }
+
+    /// Lanes whose token is the largest or a draw, which the list of their row can decide.
+    pub(super) fn lists(&self) -> bool {
+        !self.greedy.is_empty() || !self.samples.is_empty()
+    }
+
+    /// Takes the tokens that the lists of the lanes' rows decide ([`direct_row_list`], one a lane),
+    /// and names their lanes. The others are read from their rows ([`Self::rows`]).
+    // TODO(rusty-bends-overhaul): a lane's token comes from its list or from its row, and is the same from both.
+    pub(super) fn listed(&mut self, lists: &[u8], vocab: usize, picked: &mut [i32]) -> Result<Vec<usize>, String> {
+        let largest = std::mem::take(&mut self.greedy).into_iter().map(Draw::largest);
+        let draws: Vec<Draw> = largest.chain(std::mem::take(&mut self.samples)).collect();
+        let mut decided = Vec::new();
+        for draw in draws {
+            let lane = draw.lane();
+            match draw.listed(direct_row_list::of_row(lists, lane)?, vocab)? {
+                Some(token) => {
+                    picked[lane] = token as i32;
+                    decided.push(lane);
+                }
+                None => self.samples.push(draw),
+            }
+        }
+        Ok(decided)
+    }
+
     // Share one device download across ordinary draws and host-controlled lanes.
-    // Only failed constraints retire a lane. Protocol errors abort the session.
+    // Only a failed constraint and scores that are not finite retire a lane, and that lane alone.
+    // Protocol errors abort the session.
     pub(super) fn resolve(
         self,
         raw: &[u8],
@@ -307,13 +364,13 @@ impl Picks {
         vocab: usize,
         host: &mut HostRows<'_>,
         picked: &mut [i32],
-    ) -> Result<Vec<usize>, String> {
+    ) -> Result<Vec<(usize, Stopped)>, Failed> {
         self.resolve_from(0, raw, stride, vocab, host, picked)
     }
 
     /// The lanes whose logits must leave the card.
     pub(super) fn rows(&self) -> impl Iterator<Item = usize> + '_ {
-        let samples = self.samples.iter().map(super::direct_sampling::Row::lane);
+        let samples = self.samples.iter().map(Row::lane);
         samples.chain(self.host.iter().copied())
     }
 
@@ -327,27 +384,39 @@ impl Picks {
         vocab: usize,
         host: &mut HostRows<'_>,
         picked: &mut [i32],
-    ) -> Result<Vec<usize>, String> {
+    ) -> Result<Vec<(usize, Stopped)>, Failed> {
         if self.rows().any(|lane| lane < first) {
             return Err("Direct batch row before its transfer".into());
         }
+        // TODO(rusty-bends-overhaul): every lane of these picks gets a token or is among the stopped ones,
+        // and no lane is stopped by the row of another.
+        let mut stopped = Vec::new();
         if !self.samples.is_empty() {
             let drawn = super::direct_sampling::sample_from(first, raw, stride, vocab, &self.samples)?;
-            for (lane, tok) in drawn {
-                picked[lane] = tok as i32;
+            for (row, draw) in self.samples.iter().zip(drawn) {
+                match draw {
+                    Ok((lane, token)) => picked[lane] = token as i32,
+                    // (a draw refuses nothing else: [`Draw::pick`])
+                    Err(_) => stopped.push((super::direct_sampling::Row::lane(row), Stopped::Refused(NOT_FINITE))),
+                }
             }
         }
-        let mut rejected = Vec::new();
         for lane in self.host {
+            let row = (lane - first).checked_mul(stride * 2).and_then(|at| raw.get(at..)?.get(..vocab * 2));
+            if row.is_some_and(|row| !crate::logit_row::finite_bytes(row)) {
+                stopped.push((lane, Stopped::Refused(NOT_FINITE)));
+                continue;
+            }
             match host
                 .pick_row(lane, lane - first, raw, vocab, stride)
-                .map_err(|e| e.to_string())?
+                // (a row or an answer that is wrong is no lost link)
+                .map_err(|e| if e.kind() == io::ErrorKind::InvalidData { Failed::from(e.to_string()) } else { Failed::link(e) })?
             {
                 Some(token) => picked[lane] = token,
-                None => rejected.push(lane),
+                None => stopped.push((lane, Stopped::ByParent)),
             }
         }
-        Ok(rejected)
+        Ok(stopped)
     }
 
     pub(super) fn needs_rows(&self) -> bool {
@@ -357,7 +426,7 @@ impl Picks {
 
 /// The next token of lane `i` alone, from the row behind input row `position`: the one its request
 /// forces, or the pick of the host, the sampler or the card (`predicted`). `row` reads the logits and
-/// runs only where they are needed. `None`: the host refused the row, and the request ends.
+/// runs only where they are needed. [`Stopped`]: there is none, and the request ends.
 // TODO(rusty-bends-overhaul): the pick is the one a step of a row a lane makes of the same row.
 pub(super) fn pick_alone<T, A>(
     i: usize,
@@ -367,16 +436,88 @@ pub(super) fn pick_alone<T, A>(
     [stride, vocab]: [usize; 2],
     host: &mut HostRows<'_>,
     row: impl FnOnce() -> Result<Vec<u8>, String>,
-) -> Result<Option<i32>, String> {
+) -> Result<Result<i32, Stopped>, Failed> {
     let mut picks = Picks::default();
     picks.add(i, lane, position, host)?;
     let mut picked = vec![0; i + 1];
     picked[i] = predicted;
-    if picks.needs_rows() && !picks.resolve_from(i, &row()?, stride, vocab, host, &mut picked)?.is_empty() {
-        return Ok(None);
+    if picks.needs_rows() {
+        if let Some((_, why)) = picks.resolve_from(i, &row()?, stride, vocab, host, &mut picked)?.pop() {
+            return Ok(Err(why));
+        }
     }
     let forced = lane.params.force_tokens.as_ref().and_then(|f| f.get(lane.generated.len()));
-    Ok(Some(forced.copied().unwrap_or(picked[i])))
+    Ok(Ok(forced.copied().unwrap_or(picked[i])))
+}
+
+/// The rows of one step as its model reads them: row `i` follows the step's input and its first `i`
+/// drafts.
+pub(super) trait StepRows {
+    /// The card's own choice of row `row`.
+    fn pick(&mut self, row: usize) -> Result<i32, String>;
+    /// The logits of row `row`, one BF16 per token of the vocabulary.
+    fn logits(&mut self, row: usize) -> Result<Vec<u8>, String>;
+}
+
+/// What a step of a lane stands for.
+pub(super) struct Block<'a> {
+    /// The position of its first row.
+    pub at: usize,
+    /// The drafts its further rows embed.
+    pub drafts: &'a [i32],
+    pub vocab: usize,
+    /// Tokens the prompt and the reply may have together.
+    pub limit: usize,
+    /// The tokens that end a reply.
+    pub eos: &'a [i32],
+}
+
+/// What a lane took from a step.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Taken {
+    pub tokens: Vec<i32>,
+    pub eos: bool,
+    pub full: bool,
+    /// A row gave no token, and the request ends.
+    pub stopped: Option<Stopped>,
+    /// The last token is the card's own choice.
+    pub own: bool,
+}
+
+/// Takes the tokens of a step for lane `i`, row by row: each is the pick a plain step makes at that
+/// position, and the next row counts only where the pick is the draft it embeds.
+// TODO(rusty-bends-overhaul): row i's token is taken only when the tokens of the rows before it are
+// the drafts the rows embed, so each token follows from the ones handed out.
+pub(super) fn take_rows<T, A>(i: usize, lane: &mut Lane<T, A>, step: Block<'_>, rows: &mut dyn StepRows, host: &mut HostRows<'_>) -> Result<Taken, Failed> {
+    let mut out = Taken::default();
+    for row in 0..=step.drafts.len() {
+        let forced = lane.params.force_tokens.as_ref().and_then(|f| f.get(lane.generated.len())).copied();
+        let mut picks = Picks::default();
+        picks.add(i, lane, step.at + row, host)?;
+        out.own = !picks.greedy.is_empty();
+        let mut picked = vec![0; i + 1];
+        if out.own {
+            picked[i] = rows.pick(row)?;
+        } else if picks.needs_rows() {
+            out.stopped = picks.resolve_from(i, &rows.logits(row)?, step.vocab, step.vocab, host, &mut picked)?.pop().map(|(_, why)| why);
+            if out.stopped.is_some() {
+                break;
+            }
+        }
+        let tok = forced.unwrap_or(picked[i]);
+        if tok < 0 || tok as usize >= step.vocab {
+            return Err(format!("token {tok} is outside the vocabulary").into());
+        }
+        lane.first_tok_at.get_or_insert_with(Instant::now);
+        lane.generated.push(tok);
+        out.tokens.push(tok);
+        out.eos = lane.params.stop_on_eos && (step.eos.contains(&tok) || lane.params.extra_eos_ids.contains(&tok));
+        out.full = lane.generated.len() as u64 >= lane.params.max_new || lane.prompt.len() + lane.generated.len() >= step.limit;
+        if out.eos || out.full || step.drafts.get(row) != Some(&tok) {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -406,6 +547,70 @@ mod tests {
         }
     }
 
+    /// A drafted reply is the plain one, whatever the drafts, the token limit and the end token.
+    #[test]
+    fn a_step_hands_out_the_tokens_of_plain_steps() {
+        struct Card(Vec<i32>);
+        impl StepRows for Card {
+            fn pick(&mut self, row: usize) -> Result<i32, String> {
+                Ok(self.0[row])
+            }
+            fn logits(&mut self, _: usize) -> Result<Vec<u8>, String> {
+                Err("a greedy request reads no logits".into())
+            }
+        }
+        // The model's reply: the token behind the first n is n + 10; 17 ends it.
+        let lane = |max_new| {
+            let mut l = Lane::new(vec![1i32; 5], GenParams { max_new, temperature: 0.0, stop_on_eos: true, ..Default::default() }, ());
+            l.generated = vec![10, 11];
+            l
+        };
+        for (drafts, max_new, limit, want) in [
+            (&[][..], 100, 100, &[12][..]),
+            (&[12, 13, 99, 15], 100, 100, &[12, 13, 14]),
+            (&[12, 13, 14], 100, 100, &[12, 13, 14, 15]),
+            (&[9, 13, 14], 100, 100, &[12]),
+            (&[12, 13, 14], 4, 100, &[12, 13]),
+            (&[12, 13, 14], 100, 8, &[12]),
+            (&[12, 13, 14, 15, 16, 17, 18], 100, 100, &[12, 13, 14, 15, 16, 17]),
+        ] {
+            let mut l = lane(max_new);
+            let step = Block { at: 6, drafts, vocab: 50, limit, eos: &[17] };
+            let t = take_rows(0, &mut l, step, &mut Card((12..=12 + drafts.len() as i32).collect()), &mut HostRows::default()).unwrap();
+            assert_eq!((&t.tokens[..], &l.generated[2..]), (want, want), "{drafts:?}");
+            assert_eq!((t.eos, t.own, t.stopped), (want.last() == Some(&17), true, None));
+            assert_eq!(t.full, max_new == 4 || limit == 8);
+        }
+        let mut l = lane(9);
+        l.params.force_tokens = Some(vec![0, 0, 30]);
+        let step = Block { at: 6, drafts: &[], vocab: 50, limit: 100, eos: &[] };
+        let t = take_rows(0, &mut l, step, &mut Card(vec![12]), &mut HostRows::default()).unwrap();
+        assert_eq!((t.tokens, t.own), (vec![30], false));
+    }
+
+    /// Scores that are not finite end the request at their row: the tokens of the rows before it stand.
+    #[test]
+    fn a_drafted_step_stops_at_the_row_that_is_not_finite() {
+        /// Row `i` allows token `i + 1` alone; the one at `.0` is not finite.
+        struct Card(usize);
+        impl StepRows for Card {
+            fn pick(&mut self, _: usize) -> Result<i32, String> {
+                Err("a sampled request takes no pick of the card".into())
+            }
+            fn logits(&mut self, row: usize) -> Result<Vec<u8>, String> {
+                let of = |t: usize| if row == self.0 { 0x7FC0u16 } else if t == row + 1 { 0x4480 } else { 0xC480 };
+                Ok((0..6).flat_map(|t| of(t).to_le_bytes()).collect())
+            }
+        }
+        for bad in 0..4 {
+            let mut l = Lane::new(vec![1i32; 5], GenParams { max_new: 9, temperature: 0.5, ..Default::default() }, ());
+            let step = Block { at: 4, drafts: &[1, 2], vocab: 6, limit: 100, eos: &[] };
+            let t = take_rows(0, &mut l, step, &mut Card(bad), &mut HostRows::default()).unwrap();
+            assert_eq!(t.tokens, [1, 2, 3][..bad.min(3)]);
+            assert_eq!((t.stopped, l.generated), ((bad < 3).then_some(Stopped::Refused(NOT_FINITE)), t.tokens));
+        }
+    }
+
     #[test]
     fn a_forced_row_scores_the_forced_token_and_records_the_fork() {
         let tap = crate::logprobs::LogprobTap::new(0);
@@ -420,6 +625,35 @@ mod tests {
         assert_eq!((f[0].engine_logit, f[0].forced_logit), (3., 0.));
         let bad = GenParams { force_tokens: Some(vec![3]), ..p };
         assert!(Control::new(&bad, 5).unwrap().pick_row(&bad, &mut row.clone(), 5, 5).is_err());
+    }
+
+    /// A row that is not finite stops its lane, sampled or picked by the parent (which never sees it), and
+    /// no other lane of the transfer.
+    #[test]
+    fn a_row_that_is_not_finite_stops_its_lane_alone() {
+        let lane = || Lane::<i32>::new(vec![1], GenParams { temperature: 0.5, ..Default::default() }, ());
+        let row = |bad: bool| [if bad { 0xFF80u16 } else { 0 }, 0x4480, 0, 0x7FC0];
+        for bad in [[false; 3], [true, false, false], [false, true, false], [true, false, true]] {
+            // (lanes 4 to 6 of a transfer that starts at lane 4; the padding is no score)
+            let raw: Vec<u8> = bad.iter().flat_map(|&b| row(b)).flat_map(u16::to_le_bytes).collect();
+            let (mut picks, mut picked) = (Picks::default(), [-1; 7]);
+            for i in 4..7 {
+                picks.add(i, &lane(), 9, &HostRows::default()).unwrap();
+            }
+            let stopped = picks.resolve_from(4, &raw, 4, 3, &mut HostRows::default(), &mut picked).unwrap();
+            let want: Vec<_> = (0..3).filter(|&i| bad[i]).map(|i| (4 + i, Stopped::Refused(NOT_FINITE))).collect();
+            assert_eq!(stopped, want);
+            assert!((0..3).all(|i| picked[4 + i] == if bad[i] { -1 } else { 1 }), "{picked:?}");
+        }
+        // (a row for the parent is not sent: there is no link here to send it on)
+        let host = || HostRows { mask: 1, link: None };
+        let mut picks = Picks::default();
+        picks.add(0, &lane(), 9, &host()).unwrap();
+        let raw: Vec<u8> = row(true).iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(picks.resolve(&raw, 4, 3, &mut host(), &mut [0]).unwrap(), [(0, Stopped::Refused(NOT_FINITE))]);
+        let mut picks = Picks::default();
+        picks.add(0, &lane(), 9, &host()).unwrap();
+        assert!(picks.resolve(&row(false).iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), 4, 3, &mut host(), &mut [0]).is_err());
     }
 
     #[test]

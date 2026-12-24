@@ -15,6 +15,7 @@
 #include <dlfcn.h>
 #include <sys/mman.h>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -22,8 +23,12 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <map>
 #include <random>
 #include <string>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
 #include <vector>
 
 using namespace tpc_lib_api;
@@ -368,6 +373,271 @@ static std::string case_direct_gdn_block_replay(Glue& g) {
         if (none.bytes != pd.bytes) return "unexpected replay store" + where;
     }
     return "";
+}
+
+// The recurrence of gdn_grid.h, written plainly: one row after the other, a chain is one std::fma per term from +0, a result below the
+// normal range becomes 0, and the factors lie on the grid. Every kernel and matrix engine that computes a part of it must leave these bits.
+namespace grid {
+static float flush(float x) { return std::fabs(x) < std::numeric_limits<float>::min() ? std::copysign(0.f, x) : x; }
+static float fma(float a, float b, float c) { return flush(std::fma(a, b, c)); }
+static float mul(float a, float b) { return flush(a * b); }
+constexpr float C = 0x1.8p-50f;
+static float on(float x) { return flush(flush(x + C) - C); }                      // ~x
+static float product(float a, float b) { return flush(fma(a, b, C) - C); }        // ~(a b)
+constexpr unsigned N = 128, CHUNK = 64;
+struct Head {   // one value head: the state before the current chunk and the chunk's rows
+    std::vector<float> S = std::vector<float>(N * N), k, q, d;
+    float E[CHUNK] = {}, G = 1;
+    unsigned t = 0;
+    // One row in, its o out. S moves when the chunk is full.
+    void row(const float* qt, const float* kt, const float* vt, float g, float beta, float* o) {
+        k.insert(k.end(), kt, kt + N);
+        for (unsigned u = 0; u < t; ++u) E[u] = mul(E[u], g);
+        E[t] = 1;
+        G = mul(G, g);
+        std::vector<float> wc(t + 1), wr(t + 1);
+        for (unsigned u = 0; u <= t; ++u) {
+            float c = 0, r = 0;
+            for (unsigned i = 0; i < N; ++i) { c = fma(kt[i], k[u * N + i], c); r = fma(qt[i], k[u * N + i], r); }
+            wc[u] = product(E[u], c); wr[u] = product(E[u], r);
+        }
+        d.resize((t + 1) * N);
+        for (unsigned v = 0; v < N; ++v) {
+            float a = 0, b = 0, x = 0, y = 0;
+            for (unsigned i = 0; i < N; ++i) { a = fma(kt[i], S[i * N + v], a); b = fma(qt[i], S[i * N + v], b); }
+            for (unsigned u = 0; u < t; ++u) { x = fma(wc[u], d[u * N + v], x); y = fma(wr[u], d[u * N + v], y); }
+            const float now = product(flush(vt[v] - fma(G, a, x)), beta);
+            d[t * N + v] = now;
+            o[v] = fma(G, b, fma(wr[t], now, y)) + 0.f;
+        }
+        if (++t < CHUNK) return;
+        for (unsigned i = 0; i < N; ++i)
+            for (unsigned v = 0; v < N; ++v) {
+                float z = 0;
+                for (unsigned u = 0; u < CHUNK; ++u) z = fma(product(E[u], k[u * N + i]), d[u * N + v], z);
+                S[i * N + v] = on(fma(G, S[i * N + v], z));
+            }
+        t = 0; G = 1; k.clear(); d.clear();
+    }
+};
+}  // namespace grid
+
+// Any split of the same rows into steps leaves the plain reference's bits: one row per step, drafted steps of 2 to 16 rows with a random
+// number accepted, padded prompt tiles of 32 and 64 rows from any position, and mixtures that hand over to one another inside a chunk.
+// `slots`: 1 for steps that take no row back, whose state moves within its one slot.
+static std::string case_direct_gdn_grid(Glue& g, unsigned rep, std::vector<unsigned> schedule, unsigned slots = 2) {
+    using grid::N;
+    constexpr unsigned HK = 2, BASE = 640;
+    const unsigned HV = HK * rep, ROWS = schedule.size() == 1 && schedule[0] <= 2 ? 140 : 200;
+    std::mt19937 rng(613 + rep);
+    auto draw = [&](float mid, float span) { return mid + span * float(int(rng() % 2000001) - 1000000) * 1e-6f; };
+    std::vector<float> q(ROWS * HK * N), k = q, v(ROWS * HV * N), gate(ROWS * HV), beta = gate, want = v;
+    for (auto& x : q) x = draw(0.f, 0.15f);
+    for (auto& x : k) x = draw(0.f, 0.15f);
+    for (auto& x : v) x = draw(0.f, 1.5f);
+    // One head forgets at once, so that its G and E fall below the normal range within a chunk.
+    for (size_t i = 0; i < gate.size(); ++i) { gate[i] = i % HV == 1 ? draw(0.1f, 0.08f) : draw(0.9f, 0.1f); beta[i] = draw(0.45f, 0.45f); }
+    Buf start(DATA_F32, {N, N, HV});
+    for (size_t i = 0; i < start.count(); ++i) start.f32()[i] = draw(0.f, 0.2f);
+    // The last key head's state and every third of its rows are so small that their sums fall below the normal range.
+    auto tiny = [](float* x, size_t n) { for (size_t i = 0; i < n; ++i) x[i] = grid::on(x[i] * 0x1p-60f); };
+    tiny(start.f32() + (HV - rep) * N * N, rep * N * N);
+    for (unsigned t = 0; t < ROWS; t += 3) { tiny(&q[(t * HK + HK - 1) * N], N); tiny(&k[(t * HK + HK - 1) * N], N); tiny(&v[(t * HV + HV - rep) * N], rep * N); }
+    std::vector<std::vector<float>> states;   // after 0, 64, 128 and 192 rows
+    std::vector<grid::Head> heads(HV);
+    auto snapshot = [&] { states.emplace_back(); for (auto& h : heads) states.back().insert(states.back().end(), h.S.begin(), h.S.end()); };
+    for (unsigned h = 0; h < HV; ++h) std::copy_n(start.f32() + h * N * N, N * N, heads[h].S.begin());
+    snapshot();
+    for (unsigned t = 0; t < ROWS; ++t) {
+        for (unsigned h = 0; h < HV; ++h)
+            heads[h].row(&q[(t * HK + h / rep) * N], &k[(t * HK + h / rep) * N], &v[(t * HV + h) * N], gate[t * HV + h], beta[t * HV + h], &want[(t * HV + h) * N]);
+        if (t % 64 == 63) snapshot();
+    }
+    std::string note;
+    // The schedule names the rows of each step. Above 16 rows it is a prompt tile, which can touch two chunks and is padded only
+    // at the end of the rows; 128 rows from an even chunk take the build for whole chunks. In a mixture some short steps are padded prompt steps too.
+    Buf S(DATA_F32, {N, N, HV, slots}), KP(DATA_F32, {64, 256, HK, slots}), P(DATA_F32, {64, 192, HV, slots}), cur(DATA_I32, {1}), word = cur;
+    for (Buf* b : {&S, &KP, &P}) for (size_t i = 0; i < b->count(); ++i) b->f32()[i] = 1e3f;   // leftovers of an earlier request
+    memcpy(S.f32() + (BASE / 64 % slots) * start.count(), start.f32(), start.bytes.size());
+    auto put = [](Buf& dst, uint32_t value) { memcpy(dst.bytes.data(), &value, sizeof(value)); };
+    unsigned at = 0, steps = 0;
+    size_t most[129] = {}, least[129] = {};
+    while (at < ROWS) {
+        const unsigned named = schedule[steps++ % schedule.size()], left = ROWS - at;
+        const bool wide = named == 128 && left >= named && (BASE + at) % 128 == 0;
+        const unsigned T = wide ? named : std::min(named, 64u);
+        const bool tile = T > 16;
+        const unsigned accepted = tile ? std::min(T, left) : std::min(left, schedule == std::vector<unsigned>{1} ? 1 : 1 + unsigned(rng() % T));
+        const unsigned valid = accepted == 128 ? 0 : tile || (schedule.size() > 1 && rng() % 2) ? accepted : 0;
+        Buf qt(DATA_F32, {N, HV, T}), kt = qt, vt = qt, o = qt, eg(DATA_F32, {64, T}), be = eg;
+        for (unsigned t = 0; t < T; ++t)
+            for (unsigned h = 0; h < HV; ++h) {
+                const bool real = t < accepted;   // a rejected draft or padding holds other values
+                for (unsigned i = 0; i < N; ++i) {
+                    const size_t to = (size_t(t) * HV + h) * N + i;
+                    qt.f32()[to] = real ? q[((at + t) * HK + h / rep) * N + i] : draw(0.f, 0.15f);
+                    kt.f32()[to] = real ? k[((at + t) * HK + h / rep) * N + i] : float(int((t * 7 + h / rep * 5 + i * 3) % 31) - 15) * 0.01f;
+                    vt.f32()[to] = real ? v[((at + t) * HV + h) * N + i] : draw(0.f, 1.5f);
+                }
+                eg.f32()[t * 64 + h] = real ? gate[(at + t) * HV + h] : draw(0.9f, 0.1f);
+                be.f32()[t * 64 + h] = real ? beta[(at + t) * HV + h] : draw(0.45f, 0.45f);
+            }
+        put(cur, BASE + at); put(word, 7 | valid << 24);
+        const std::string kernel = std::string("gdn_grid") + (wide ? "_wide" : tile ? "_tile" : "") + (rep == 2 ? "_k16r2" : "");
+        const auto where = " in a step of " + std::to_string(T) + " at row " + std::to_string(at) + ", " + std::to_string(accepted) + " kept";
+        // Every fifth step runs twice.
+        for (int again = slots > 1 && steps % 5 == 0; again >= 0; --again) {
+            std::string err;
+            size_t cycles = 0;
+            if (wide) {
+                // It reads slot 0 and writes slot 1, and the engine copies that to slot 0.
+                Buf from(DATA_F32, {N, N, HV}), to = from;
+                memcpy(from.f32(), S.f32(), from.bytes.size());
+                for (size_t i = 0; i < to.count(); ++i) to.f32()[i] = 1e3f;
+                err = simulate(g, kernel.c_str(), {&qt, &kt, &vt, &eg, &be, &from}, {&to, &o}, {T}, nullptr, false, HK);
+                cycles = g_cycles;
+                if (again == 0) memcpy(S.f32(), to.f32(), to.bytes.size());
+            } else {
+                // The state and the pending rows it writes hold NaN before, which shows any load of them.
+                const unsigned slot = (BASE + at) / 64 % slots, t0 = (BASE + at) % 64;
+                if (slots > 1) for (size_t i = 0; i < start.count(); ++i) S.f32()[(slot ^ 1) * start.count() + i] = NAN;
+                for (unsigned s = 0; s < slots; ++s) for (unsigned t = s == slot ? t0 : 0; t < 64; ++t) {
+                    for (unsigned h = 0; h < HK; ++h) {
+                        float* x = KP.f32() + (s * HK + h) * 256 * 64;
+                        std::fill_n(x + (128 + 2 * t) * 64, 128, NAN);
+                        for (unsigned c = 0; c < 128; ++c) x[c * 64 + t] = NAN;
+                    }
+                    for (unsigned h = 0; h < HV; ++h) {
+                        float* x = P.f32() + (s * HV + h) * 192 * 64;
+                        std::fill_n(x + 2 * t * 64, 128, NAN);
+                        std::fill_n(x + (128 + t) * 64, 64, NAN);
+                    }
+                }
+                err = simulate(g, kernel.c_str(), {&qt, &kt, &vt, &eg, &be, &cur, &word}, {&S, &KP, &P, &o}, {T}, nullptr, false, HK);
+                cycles = g_cycles;
+            }
+            if (!err.empty()) return err;
+            most[T] = std::max(most[T], cycles); least[T] = least[T] ? std::min(least[T], cycles) : cycles;
+            for (size_t i = 0; i < size_t(accepted) * HV * N; ++i)
+                if (memcmp(&o.f32()[i], &want[size_t(at) * HV * N + i], 4)) {
+                    char line[160];
+                    snprintf(line, sizeof(line), "row %zu head %zu value %zu is %.9g, not %.9g", at + i / (HV * N), i / N % HV, i % N, o.f32()[i], want[size_t(at) * HV * N + i]);
+                    return line + where;
+                }
+            for (size_t i = size_t(valid ? valid : T) * HV * N; i < o.count(); ++i) if (o.f32()[i] != 0.f) return "padding is not zero" + where;
+        }
+        at += accepted;
+        // The state before the chunk of the next row lies in that chunk's slot.
+        const auto& state = states[at / 64];
+        if (memcmp(S.f32() + ((BASE + at) / 64 % slots) * state.size(), state.data(), 4 * state.size())) return "another state" + where;
+    }
+    for (unsigned T = 1; T <= 128; ++T)
+        if (most[T]) note += "T=" + std::to_string(T) + ": " + std::to_string(least[T]) + " to " + std::to_string(most[T]) + " cycles; ";
+    g_note = note;
+    return "";
+}
+
+// The same recurrence with its products by the matrix engines, which form exactly the reference's chains (gdn_chunks_gaudi2.c). The
+// products are written out here and the kernels between them run on the simulator, in the order a prompt tile launches them.
+static std::string case_direct_gdn_chunks(Glue& g, unsigned rep) {
+    using grid::N;
+    using grid::CHUNK;
+    constexpr unsigned HK = 2, n = 2, T = n * CHUNK;
+    const unsigned HV = HK * rep;
+    std::mt19937 rng(641 + rep);
+    auto draw = [&](float mid, float span) { return mid + span * float(int(rng() % 2000001) - 1000000) * 1e-6f; };
+    // kq has the k rows of a chunk, then its q rows: once per value head, once per key head
+    Buf kq(DATA_F32, {N, 2 * CHUNK, HV, n}), of_key(DATA_F32, {N, 2 * CHUNK, HK, n}), k(DATA_F32, {N, CHUNK, HK, n});
+    Buf v(DATA_F32, {N, CHUNK, HV, n}), eg(DATA_F32, {64, T}), beta = eg;
+    Buf state(DATA_F32, {N, N, HV}), want(DATA_F32, {N, HV, T}), o = want;
+    for (size_t i = 0; i < of_key.count(); ++i) of_key.f32()[i] = draw(0.f, 0.15f);
+    for (size_t i = 0; i < v.count(); ++i) v.f32()[i] = draw(0.f, 1.5f);
+    for (size_t i = 0; i < state.count(); ++i) state.f32()[i] = draw(0.f, 0.2f);
+    // (one head forgets at once: its G and E fall below the normal range)
+    for (size_t i = 0; i < eg.count(); ++i) { eg.f32()[i] = i % 64 == 1 ? draw(0.1f, 0.08f) : draw(0.9f, 0.1f); beta.f32()[i] = draw(0.45f, 0.45f); }
+    constexpr size_t half = CHUNK * N;
+    for (unsigned i = 0; i < HK * n; ++i) memcpy(k.f32() + i * half, of_key.f32() + 2 * i * half, 4 * half);
+    for (unsigned j = 0; j < n; ++j) for (unsigned h = 0; h < HV; ++h)
+        memcpy(kq.f32() + 2 * (j * HV + h) * half, of_key.f32() + 2 * (j * HK + h / rep) * half, 8 * half);
+    std::vector<grid::Head> heads(HV);
+    for (unsigned h = 0; h < HV; ++h) {
+        std::copy_n(state.f32() + h * N * N, N * N, heads[h].S.begin());
+        for (unsigned t = 0; t < T; ++t) {
+            const size_t member = t / CHUNK * HV + h, row = t % CHUNK * N;
+            const float* of_k = kq.f32() + 2 * member * half + row;
+            heads[h].row(of_k + half, of_k, v.f32() + member * half + row, eg.f32()[t * 64 + h], beta.f32()[t * 64 + h], want.f32() + (t * HV + h) * N);
+        }
+    }
+    // C = A B for `count` stacked members: A {K, M} or its transpose, B {N, K} or its transpose, from `skip` members on
+    auto product = [](Buf& a, bool ta, const float* b, bool tb, float* c, unsigned count, unsigned M, unsigned K, unsigned cols, size_t skip = 0) {
+        const float* x = a.f32() + skip * M * K;
+        for (unsigned i = 0; i < count; ++i, x += M * K, b += K * cols, c += M * cols)
+            for (unsigned m = 0; m < M; ++m) for (unsigned l = 0; l < cols; ++l) {
+                float sum = 0;
+                for (unsigned p = 0; p < K; ++p) sum = grid::fma(ta ? x[p * M + m] : x[m * K + p], tb ? b[l * K + p] : b[p * cols + l], sum);
+                c[m * cols + l] = sum;
+            }
+    };
+    auto piece = [](Buf& b, unsigned j) {   // chunk j of a stack, as a tensor of its own
+        Buf out(DATA_F32, std::vector<uint64_t>(b.sizes.begin(), b.sizes.end() - 1));
+        memcpy(out.f32(), b.f32() + j * out.count(), out.bytes.size());
+        return out;
+    };
+    std::string note;
+    auto run = [&](const char* part, std::vector<Buf*> in, std::vector<Buf*> out, std::vector<uint32_t> scalars, unsigned points) {
+        const std::string e = simulate(g, (std::string("gdn_") + part).c_str(), in, out, scalars, nullptr, false, points);
+        note += std::string(part) + " " + std::to_string(g_cycles) + " cycles for " + std::to_string(points) + " points; ";
+        return e.empty() ? e : part + (": " + e);
+    };
+    Buf CR(DATA_F32, {CHUNK, 2 * CHUNK, HK, n}), wc(DATA_F32, {CHUNK, CHUNK, HV, n}), wr = wc, ek = v, Z = state, AB = kq, Y = v, d = v, bt(DATA_F32, {CHUNK, HV, n});
+    product(of_key, false, k.f32(), true, CR.f32(), HK * n, 2 * CHUNK, N, CHUNK);
+    std::string e = run(rep == 2 ? "coef_k16r2" : "coef", {&eg, &beta, &CR, &of_key}, {&wc, &wr, &ek, &bt}, {HK}, HK * n);
+    for (unsigned j = 0; j < n && e.empty(); ++j) {
+        product(kq, false, state.f32(), false, AB.f32() + j * state.count(), HV, 2 * CHUNK, N, N, j * HV);
+        Buf w = piece(wc, j), sums = piece(AB, j), vj = piece(v, j), bj = piece(bt, j), dj = vj, next = state;
+        e = run("rows", {&w, &sums, &vj, &bj}, {&dj}, {}, HV / 2);
+        memcpy(d.f32() + j * dj.count(), dj.f32(), dj.bytes.size());
+        product(ek, true, dj.f32(), false, Z.f32(), HV, N, CHUNK, N, j * HV);
+        if (e.empty()) e = run("next", {&state, &w, &Z}, {&next}, {}, 4 * HV);
+        state.bytes = next.bytes;
+    }
+    if (!e.empty()) return e;
+    product(wr, false, d.f32(), false, Y.f32(), HV * n, CHUNK, CHUNK, N);
+    e = run("out", {&wc, &AB, &Y}, {&o}, {HV}, HV * n);
+    if (!e.empty()) return e;
+    g_note = note;
+    for (size_t i = 0; i < o.count(); ++i) if (memcmp(&o.f32()[i], &want.f32()[i], 4))
+        return "row " + std::to_string(i / (HV * N)) + " head " + std::to_string(i / N % HV) + " differs";
+    for (unsigned h = 0; h < HV; ++h) if (memcmp(state.f32() + h * N * N, heads[h].S.data(), 4 * N * N)) return "another state in head " + std::to_string(h);
+    return "";
+}
+
+// The conv prep that writes those operands (-DGDN_JOINT) against the one of the row-major steps: the same values in other places.
+static std::string case_direct_gdn_operands(Glue& g, unsigned rep) {
+    constexpr uint64_t N = 128, C = 64, HK = 16, n = 2, T = n * C;
+    const uint64_t HV = HK * rep, blocks = 2 * HK + HV, W = N * blocks;
+    const std::string shape = rep == 2 ? "_k16r2" : "";
+    std::mt19937 rng(77 + rep);
+    Buf qkvz(DATA_BF16, {W + N * HV, T}), conv_w(DATA_F32, {W, 4}), cs_in(DATA_F32, {W, 3, 2}), conv_b(DATA_F32, {W}), slot(DATA_I32, {1});
+    for (size_t i = 0; i < qkvz.count(); ++i) qkvz.bf16()[i] = f32_to_bf16(float(int(rng() % 20001) - 10000) * 0.0003f);
+    for (Buf* b : {&conv_w, &cs_in, &conv_b}) for (size_t i = 0; i < b->count(); ++i) b->f32()[i] = float(int(rng() % 20001) - 10000) * 0.0001f;
+    slot.bytes[0] = 1;
+    Buf q(DATA_F32, {N, HV, T}), k = q, v = q, cs(DATA_F32, {W, 3}), cs_joint = cs, unused(DATA_F32, {W, 3, 1});
+    Buf kq(DATA_F32, {N, 2 * C, HV, n}), of_key(DATA_F32, {N, 2 * C, HK, n}), of_k(DATA_F32, {N, C, HK, n}), v_joint(DATA_F32, {N, C, HV, n});
+    std::string e = simulate(g, ("gdn_prepg" + shape).c_str(), {&qkvz, &conv_w, &cs_in, &conv_b, &slot}, {&q, &k, &v, &cs, &unused}, {T, 1}, nullptr, false, unsigned(blocks));
+    if (!e.empty()) return "row-major: " + e;
+    e = simulate(g, ("gdn_prepj" + shape).c_str(), {&qkvz, &conv_w, &cs_in, &conv_b, &slot}, {&kq, &of_key, &of_k, &v_joint, &cs_joint}, {T, 1}, nullptr, false, unsigned(blocks));
+    if (!e.empty()) return "joint: " + e;
+    g_note = std::to_string(g_cycles) + " cycles for " + std::to_string(blocks) + " points of " + std::to_string(T) + " rows";
+    if (memcmp(cs.bytes.data(), cs_joint.bytes.data(), cs.bytes.size())) return "another convolution state";
+    auto same = [&](Buf& joint, uint64_t heads, uint64_t rows, uint64_t from, Buf& plain, uint64_t per) {
+        for (uint64_t t = 0; t < T; ++t) for (uint64_t h = 0; h < heads; ++h)
+            if (memcmp(joint.f32() + ((t / C * heads + h) * rows + from + t % C) * N, plain.f32() + (t * HV + h * per) * N, 4 * N)) return false;
+        return true;
+    };
+    if (!same(kq, HV, 2 * C, 0, k, 1) || !same(kq, HV, 2 * C, C, q, 1)) return "kq of the value heads differs";
+    if (!same(of_key, HK, 2 * C, 0, k, rep) || !same(of_key, HK, 2 * C, C, q, rep)) return "kq of the key heads differs";
+    return same(of_k, HK, C, 0, k, rep) && same(v_joint, HV, C, 0, v, 1) ? "" : "k or v differs";
 }
 
 // A prompt's last prefill tile runs padded up the width ladder: W rows of which the first Te are the prompt's. The chunked DeltaNet
@@ -1736,6 +2006,377 @@ static std::string qsa_select_once(Glue& g, bool bitmap, uint32_t mode, int64_t 
     return "";
 }
 
+// The prompt build of gaudium_hc_comb_norm (hc_comb_normp, -DWIDE_ROWS), as Direct launches it on boxes of rows, against the build of
+// the other steps: the same bytes in both outputs, for a box that fills its passes, one that does not and one of a single row.
+static std::string case_hc_comb_normp(Glue& g, bool fp8) {
+    const uint64_t HID = 2048, S = 4;
+    std::mt19937 rng(20261224);
+    std::normal_distribution<float> n01;
+    std::string note;
+    for (uint64_t T : {1, 22, 43, 48}) {
+        Buf R(DATA_BF16, {S * HID, T}), blk(DATA_BF16, {HID, T}), inj(DATA_BF16, {S, T}), w(DATA_BF16, {HID, S});
+        for (size_t i = 0; i < R.count(); ++i) R.bf16()[i] = f32_to_bf16(2.0f * n01(rng) * std::exp2f(float(rng() % 30) - 25.0f));
+        for (size_t i = 0; i < blk.count(); ++i) blk.bf16()[i] = f32_to_bf16(0.7f * n01(rng) * std::exp2f(float(rng() % 30) - 25.0f));
+        for (size_t i = 0; i < inj.count(); ++i) inj.bf16()[i] = f32_to_bf16(3.0f * n01(rng));
+        for (size_t i = 0; i < w.count(); ++i) w.bf16()[i] = f32_to_bf16(0.1f * n01(rng));
+        Buf sc(DATA_F32, {HID});
+        for (size_t i = 0; i < sc.count(); ++i) sc.f32()[i] = std::exp2f(float(rng() % 9) - 6.0f);
+        std::vector<Buf> o;
+        for (int i = 0; i < 4; ++i) o.emplace_back(DATA_BF16, std::vector<uint64_t>{S * HID, T});
+        const std::vector<uint32_t> scalars = {uint32_t(HID), uint32_t(S)};
+        // the prompt build takes the weights of a stream together
+        Buf turned(DATA_BF16, {T, S});
+        for (uint64_t t = 0; t < T; ++t) for (uint64_t c = 0; c < S; ++c) turned.bf16()[c * T + t] = inj.bf16()[t * S + c];
+        std::vector<Buf*> in = {&R, &blk, &inj, &w}, wide = {&R, &blk, &turned, &w};
+        if (fp8) { in.push_back(&sc); wide.push_back(&sc); }
+        std::string e = simulate(g, fp8 ? "hc_comb_norm_fp8" : "hc_comb_norm", in, {&o[0], &o[1]}, scalars, nullptr, false, S, T);
+        const uint64_t before = g_cycles;
+        if (e.empty()) e = simulate(g, fp8 ? "hc_comb_normp_fp8" : "hc_comb_normp", wide, {&o[2], &o[3]}, scalars, nullptr, false, S, T);
+        if (!e.empty()) return e;
+        if (o[0].bytes != o[2].bytes) return "the residual differs at " + std::to_string(T) + " rows";
+        if (o[1].bytes != o[3].bytes) return "the normalised residual differs at " + std::to_string(T) + " rows";
+        note += (note.empty() ? "" : ", ") + std::to_string(T) + " rows " + std::to_string(before) + " -> " + std::to_string(g_cycles);
+        // the norm by itself, of the residual just written
+        Buf y(DATA_BF16, {S * HID, T});
+        e = simulate(g, "hc_norm", {&o[0], &w}, {&y}, {uint32_t(HID)}, nullptr, false, S, T);
+        if (!e.empty()) return e;
+        if (y.bytes != o[1].bytes) return "gaudium_hc_norm differs at " + std::to_string(T) + " rows";
+        note += " (norm " + std::to_string(g_cycles) + ")";
+    }
+    g_note = "cycles, one row at a time -> prompt build: " + note;
+    return "";
+}
+
+// The prompt build of the K/V copy against the plain one: the same bytes in every output, for rows with more blocks than their budget,
+// rows that hold every block, every length of tail and one or three rank slices.
+static std::string case_qsa_gatherp(Glue& g) {
+    const uint64_t G = 2176, CH = 4096, NCH = 6, NBLK = 512;
+    std::mt19937 rng(20261224);
+    std::normal_distribution<float> n01;
+    Buf kc(DATA_BF16, {256, CH, 2 * NCH}), vc(DATA_BF16, {256, CH, 2 * NCH});
+    for (Buf* b : {&kc, &vc}) for (size_t i = 0; i < b->bytes.size() / 2; ++i) b->bf16()[i] = uint16_t(rng());
+    std::string note;
+    struct Run { uint64_t T, NS; int32_t cursor; };
+    for (const Run& r : std::vector<Run>{{1, 1, 24000}, {4, 1, 23997}, {3, 3, 8190}, {2, 1, 2046}, {3, 1, 1500}, {2, 3, 5}}) {
+        Buf qb(DATA_BF16, {256, 8 * r.T, 2}), bits(DATA_I32, {64, 3, r.T}), cursor(DATA_I32, {1});
+        for (size_t i = 0; i < qb.bytes.size() / 2; ++i) qb.bf16()[i] = uint16_t(rng());
+        reinterpret_cast<int32_t*>(cursor.bytes.data())[0] = r.cursor;
+        for (uint64_t t = 0; t < r.T; ++t) {
+            std::vector<int> blocks((r.cursor + t + 1) / 4);
+            std::iota(blocks.begin(), blocks.end(), 0);
+            std::shuffle(blocks.begin(), blocks.end(), rng);
+            blocks.resize(std::min<size_t>(blocks.size(), NBLK));
+            for (int b : blocks) reinterpret_cast<uint32_t*>(bits.bytes.data())[t * 192 + 64 * (b / 2048) + (b % 2048) / 64 + 32 * ((b % 64) / 32)] |= 1u << (b % 32);
+        }
+        std::vector<Buf> o;
+        for (int i = 0; i < 2; ++i) {
+            o.emplace_back(DATA_BF16, std::vector<uint64_t>{256, 8, 2 * r.T});
+            o.emplace_back(DATA_BF16, std::vector<uint64_t>{256, G, 2 * r.T});
+            o.emplace_back(DATA_BF16, i ? std::vector<uint64_t>{512, G, r.T} : std::vector<uint64_t>{256, G, 2 * r.T});
+        }
+        const std::vector<uint32_t> words{uint32_t(r.T), 0u, uint32_t(NBLK), uint32_t(r.NS), 12u};
+        std::string e = simulate(g, "qsa_gather", {&qb, &kc, &vc, &bits, &cursor}, {&o[0], &o[1], &o[2]}, words, nullptr, false, r.T, r.NS);
+        const uint64_t before = g_cycles;
+        if (e.empty()) e = simulate(g, "qsa_gatherp", {&qb, &kc, &vc, &bits, &cursor}, {&o[3], &o[4], &o[5]}, words, nullptr, false, r.T, r.NS);
+        if (!e.empty()) return e;
+        // batch g T + t of the plain build is batch 2 t + g of the prompt build
+        auto beside = [&](const Buf& plain, const Buf& wide) {
+            const size_t n = plain.bytes.size() / (2 * r.T);
+            for (uint64_t h = 0; h < 2; ++h) for (uint64_t t = 0; t < r.T; ++t)
+                if (std::memcmp(plain.bytes.data() + (h * r.T + t) * n, wide.bytes.data() + (2 * t + h) * n, n)) return false;
+            return true;
+        };
+        if (!beside(o[0], o[3])) return "the queries differ at cursor " + std::to_string(r.cursor);
+        if (!beside(o[1], o[4])) return "the keys differ at cursor " + std::to_string(r.cursor);
+        for (uint64_t h = 0; h < 2; ++h) for (uint64_t t = 0; t < r.T; ++t) for (uint64_t j = 0; j < G; ++j)
+            if (std::memcmp(o[2].bf16() + ((h * r.T + t) * G + j) * 256, o[5].bf16() + ((t * G + j) * 2 + h) * 256, 512)) return "the values differ at cursor " + std::to_string(r.cursor);
+        note += (note.empty() ? "" : ", ") + std::to_string(r.T) + " rows at " + std::to_string(r.cursor) + " " + std::to_string(before) + " -> " + std::to_string(g_cycles);
+        // the softmax and the output kernel behind it
+        Buf x(DATA_F32, {G, 8, 2 * r.T}), xw(DATA_F32, {G, 8, 2 * r.T}), P(DATA_BF16, {G, 8, 2 * r.T}), Pw(DATA_BF16, {G, 8, 2 * r.T});
+        Buf st(DATA_F32, {64, 2, 8, 2 * r.T}), sw(DATA_F32, {64, 2, 8, 2 * r.T}), a(DATA_F32, {256, 8, 2 * r.T}), aw(DATA_F32, {512, 16, r.T});
+        Buf y(DATA_F32, {256, 8 * r.T, 2}), yw(DATA_F32, {256, 8 * r.T, 2});
+        for (size_t i = 0; i < aw.count(); ++i) aw.f32()[i] = std::nanf("");   // the products of one head's weights with the other's values
+        for (uint64_t h = 0; h < 2; ++h) for (uint64_t t = 0; t < r.T; ++t) for (uint64_t q = 0; q < 8; ++q) {
+            for (uint64_t j = 0; j < G; ++j) x.f32()[((h * r.T + t) * 8 + q) * G + j] = xw.f32()[((2 * t + h) * 8 + q) * G + j] = 6.0f * n01(rng);
+            for (uint64_t j = 0; j < 256; ++j) a.f32()[((h * r.T + t) * 8 + q) * 256 + j] = aw.f32()[(t * 16 + 8 * h + q) * 512 + 256 * h + j] = n01(rng);
+        }
+        const std::vector<uint32_t> soft{uint32_t(r.T), 0u, uint32_t(NBLK)}, out{uint32_t(r.T), 0u, 0u};
+        e = simulate(g, "qsa_sp_softmax", {&x, &cursor}, {&P, &st}, soft, nullptr, false, 16 * r.T);
+        if (e.empty()) e = simulate(g, "qsa_sp_softmaxp", {&xw, &cursor}, {&Pw, &sw}, soft, nullptr, false, 16 * r.T);
+        if (e.empty()) e = simulate(g, "qsa_sp_out", {&a, &st, &cursor}, {&y}, out, nullptr, false, 8 * r.T, 2);
+        if (e.empty()) e = simulate(g, "qsa_sp_outp", {&aw, &sw, &cursor}, {&yw}, out, nullptr, false, 8 * r.T, 2);
+        if (!e.empty()) return e;
+        if (!beside(P, Pw) || !beside(st, sw)) return "the softmax differs at cursor " + std::to_string(r.cursor);
+        if (y.bytes != yw.bytes) return "the attention output differs at cursor " + std::to_string(r.cursor);
+    }
+    g_note = "cycles, plain -> prompt build: " + note;
+    return "";
+}
+
+// The attention core of a reply step near the prompt's start, kernel by kernel: the rank table (qsa_selectr), the copy (qsa_near)
+// against a plain walk over the picked blocks, and the softmax over packed scores (qsa_sp_softmaxn) against qsa_sp_softmaxg over
+// the same scores laid out in groups: the same bits in every probability and both statistics. Rows at p >= until go the packed way.
+static std::string case_qsa_near(Glue& g) {
+    const uint64_t G = 2176, GP = 4224, CH = 4096, NCH = 10, NBLK = 512, NB = 10240, NBW = 5;
+    const int32_t until = 32768, TWO = -2;
+    std::mt19937 rng(20261224);
+    std::normal_distribution<float> n01;
+    Buf kc(DATA_BF16, {256, CH, 2 * NCH}), vc(DATA_BF16, {256, CH, 2 * NCH});
+    for (Buf* b : {&kc, &vc}) for (size_t i = 0; i < b->bytes.size() / 2; ++i) b->bf16()[i] = uint16_t(rng());
+    auto perm = [](uint64_t j) { const uint64_t q = j & 127; return (j & ~uint64_t(127)) + (q < 64 ? 2 * q : 2 * (q - 64) + 1); };
+    std::string note;
+    int lone = 0;   // rows whose last group has two blocks and no group beside it: every one of pattern 3 and up
+    struct Run { uint64_t T, NS; int32_t cursor; int pattern; };
+    for (const Run& r : std::vector<Run>{{1, 24, 28000, 0}, {1, 24, 28000, 1}, {8, 3, 28001, 0}, {2, 12, 32743, 1}, {4, 6, 32766, 0}, {3, 3, 8190, 1}, {2, 1, 2046, 0}, {3, 1, 1500, 0}, {4, 3, 0, 0},
+                                                {1, 24, 12535, 3}, {1, 24, 12535, 4}, {1, 24, 8447, 5}, {1, 24, 32767, 6}, {2, 12, 12535, 6},
+                                                {1, 24, 2175, 2}, {1, 24, 3071, 2}, {1, 24, 8443, 2}, {4, 6, 8443, 2}, {8, 3, 8440, 2}}) {
+        const std::string at = " at cursor " + std::to_string(r.cursor);
+        Buf iss(DATA_F32, {NB, r.T}), cursor(DATA_I32, {1}), qsel(DATA_I32, {64, 4 * NBW, r.T}), bits(DATA_I32, {64, NBW, r.T}), ranks(DATA_I32, {64, NBW, r.T});
+        reinterpret_cast<int32_t*>(cursor.bytes.data())[0] = r.cursor;
+        // (pattern 1: stretches of picked blocks, so that most groups have both)
+        for (uint64_t t = 0; t < r.T; ++t) for (uint64_t b = 0; b < NB; ++b)
+            iss.f32()[t * NB + b] = float(rng() % 100000 + 1) + (r.pattern == 1 && (b / 64) % 9 == 2 ? 1e6f : 0.0f);
+        // (pattern 2: the last block and the one it makes a group with, so that the row's last group has two blocks: the word behind it is
+        // one nobody writes, and the softmax must not follow it. The blocks of its page that would make a group behind it come last)
+        // (pattern 3 and up: beside it 12, 24, 36 or 48 groups with two blocks and the rest with their first, so that the number of groups is odd)
+        if (r.pattern >= 2) for (uint64_t t = 0; t < r.T; ++t) {
+            if (r.pattern >= 3) {
+                for (uint64_t b = 0; b < NB; ++b) if (b % 32 >= 16) iss.f32()[t * NB + b] *= 1e-6f;
+                for (uint64_t n = 0; n < 12 * uint64_t(r.pattern - 2); ++n) for (uint64_t b : {0u, 16u}) iss.f32()[t * NB + 32 * n + 7 * n % 16 + b] = 2e6f;
+            }
+            const uint64_t nb = (r.cursor + 1 + t) / 4, last = nb - 1;
+            for (uint64_t b = last / 32 * 32; b < nb; ++b) if (b % 16 > last % 16) iss.f32()[t * NB + b] = 0.0f;
+            for (uint64_t b : {1u, 17u}) iss.f32()[t * NB + nb - b] = 3e6f;
+        }
+        for (Buf* b : {&qsel, &bits, &ranks}) std::fill(b->bytes.begin(), b->bytes.end(), 0x5a);
+        std::string e = simulate(g, "qsa_selectr", {&iss, &cursor, &cursor}, {&qsel, &bits, &ranks}, {0u, 0u, uint32_t(NBLK)}, nullptr, false, r.T);
+        if (!e.empty()) return e;
+        const uint64_t c_select = g_cycles;
+        // (the build without the search of rows of more than 65,536 blocks)
+        Buf qsel2 = qsel, bits2 = bits, ranks2 = ranks;
+        for (Buf* b : {&qsel2, &bits2, &ranks2}) std::fill(b->bytes.begin(), b->bytes.end(), 0x5a);
+        e = simulate(g, "qsa_selectrs", {&iss, &cursor, &cursor}, {&qsel2, &bits2, &ranks2}, {0u, 0u, uint32_t(NBLK)}, nullptr, false, r.T);
+        if (!e.empty()) return e;
+        if (qsel2.bytes != qsel.bytes || bits2.bytes != bits.bytes || ranks2.bytes != ranks.bytes) return "the short selection differs" + at;
+        auto word = [&](const Buf& of, uint64_t t, uint64_t o) { return reinterpret_cast<const uint32_t*>(of.bytes.data())[(t * NBW + o / 64) * 64 + (o % 64) / 2 + 32 * (o % 2)]; };
+        Buf qb(DATA_BF16, {256, 8 * r.T, 2}), q2(DATA_BF16, {256, 8, 2 * r.T}), kg(DATA_BF16, {256, G, 2 * r.T}), vg(DATA_BF16, {512, GP, r.T}), map(DATA_I32, {64, 10, r.T});
+        for (size_t i = 0; i < qb.bytes.size() / 2; ++i) qb.bf16()[i] = uint16_t(rng());
+        for (Buf* b : {&kg, &vg, &map}) std::fill(b->bytes.begin(), b->bytes.end(), 0x5a);
+        // (leftovers of other rows: words of one block, patterns and counts, a different one in every word)
+        if (r.pattern >= 2) for (size_t i = 0; i < map.count(); ++i) reinterpret_cast<uint32_t*>(map.bytes.data())[i] = rng() % 3 ? uint32_t(rng() % 16) : uint32_t(rng());
+        Buf kw = kg, vw = vg, mw = map;   // what the copies must leave
+        std::vector<char> written(map.count(), 0);   // the words of the map which a row has
+        // slot of the packed scores -> slot of the grouped ones, for every slot that holds a score
+        Buf x(DATA_F32, {G, 8, 2 * r.T}), xg(DATA_F32, {GP, 8, 2 * r.T});
+        for (size_t i = 0; i < x.count(); ++i) x.f32()[i] = 6.0f * n01(rng);
+        for (size_t i = 0; i < xg.count(); ++i) xg.f32()[i] = std::nanf("");
+        for (uint64_t t = 0; t < r.T; ++t) {
+            const int64_t p = r.cursor + int64_t(t), nb = (p + 1) / 4, tail = p + 1 - 4 * nb;
+            std::vector<int64_t> picked;
+            uint32_t sum = 0;
+            for (int64_t o = 0; 32 * o < nb; ++o) {
+                const uint32_t w = nb <= int64_t(NBLK) ? 0xffffffffu : word(bits, t, uint64_t(o));
+                if (nb > int64_t(NBLK) && word(ranks, t, uint64_t(o)) != sum) return "the ranks of word " + std::to_string(o) + " differ" + at;
+                for (int b = 0; b < 32; ++b) if ((w >> b & 1) && 32 * o + b < nb) picked.push_back(32 * o + b);
+                const uint32_t pairs = (w | w >> 16) & 0xffff;
+                sum += uint32_t(__builtin_popcount(w)) + (uint32_t(__builtin_popcount(pairs)) << 16);
+            }
+            if (picked.size() != size_t(std::min<int64_t>(nb, NBLK))) return "not every block is picked" + at;
+            if (tail) picked.push_back(nb);
+            const bool near = p < until;
+            std::vector<std::pair<int64_t, int64_t>> packed, laid;   // (block, slot block) in the keys and in the values
+            if (near) {
+                std::vector<std::array<int64_t, 2>> groups;
+                for (size_t n = 0; n < picked.size(); ++n) {
+                    const int64_t b = picked[n], id = b / 32 * 16 + b % 16;
+                    size_t at_ = 0;
+                    while (at_ < groups.size() && (groups[at_][0] >= 0 ? groups[at_][0] : groups[at_][1]) / 32 * 16 + (groups[at_][0] >= 0 ? groups[at_][0] : groups[at_][1]) % 16 != id) ++at_;
+                    if (at_ == groups.size()) groups.push_back({-1, -1});
+                    groups[at_][b / 16 % 2] = b;
+                }
+                std::sort(groups.begin(), groups.end(), [](const auto& a, const auto& b) {
+                    auto id = [](const auto& v) { const int64_t n = v[0] >= 0 ? v[0] : v[1]; return n / 32 * 16 + n % 16; };
+                    return id(a) < id(b); });
+                int64_t two = 0;
+                auto* m = reinterpret_cast<int32_t*>(mw.bytes.data()) + t * 640;
+                for (size_t c = 0; c < groups.size(); ++c) {
+                    const auto [low, high] = groups[c];
+                    const int64_t slot = int64_t(32 * (c / 16) + c % 16);
+                    packed.push_back({low >= 0 ? low : high, int64_t(c)});
+                    if (c % 16 == 0) { m[576 + c / 16] = int32_t(two); written[t * 640 + 576 + c / 16] = 1; }
+                    written[t * 640 + c] = 1;
+                    m[c] = low < 0 ? 8 : high < 0 ? 0 : TWO;
+                    if (low >= 0) laid.push_back({low, slot});
+                    if (high >= 0) laid.push_back({high, slot + 16});
+                    if (low >= 0 && high >= 0) packed.push_back({high, int64_t(groups.size()) + two++});
+                }
+                m[616] = int32_t(groups.size());
+                written[t * 640 + 616] = 1;
+                const bool alone = groups.size() % 2 == 1 && groups.back()[0] >= 0 && groups.back()[1] >= 0;
+                if (r.pattern >= 3 && t == 0 && !alone) return "a group stands beside the last one" + at;
+                lone += alone;
+            } else for (size_t n = 0; n < picked.size(); ++n) {
+                const int64_t slot = tail && n + 1 == picked.size() ? int64_t(NBLK) : int64_t(n);
+                packed.push_back({picked[n], slot}); laid.push_back({picked[n], slot});
+            }
+            std::map<int64_t, int64_t> slot_of(laid.begin(), laid.end());
+            for (const auto& [b, slot] : packed) for (int64_t k = 0; k < 4; ++k) for (uint64_t h = 0; h < 2; ++h) {
+                const bool there = b != nb || k < tail;
+                const uint64_t q = uint64_t(4 * b + k), d = uint64_t(4 * slot + k), v = uint64_t(4 * slot_of[b] + k);
+                uint16_t* key = kw.bf16() + ((2 * t + h) * G + d) * 256;
+                if (there) memcpy(key, kc.bf16() + ((q / CH * 2 + h) * CH + q % CH) * 256, 512);
+                else std::fill(key, key + 256, uint16_t(0x7fc0));
+                if (there) memcpy(vw.bf16() + ((t * GP + perm(v)) * 2 + h) * 256, vc.bf16() + ((q / CH * 2 + h) * CH + perm(q % CH)) * 256, 512);
+                for (uint64_t head = 0; head < 8; ++head) {
+                    float& score = x.f32()[((2 * t + h) * 8 + head) * G + d];
+                    if (!there) score = std::nanf("");
+                    else xg.f32()[((2 * t + h) * 8 + head) * GP + v] = score;
+                }
+            }
+        }
+        const std::vector<uint32_t> words{uint32_t(r.T), 0u, uint32_t(NBLK), uint32_t(r.NS), 12u, uint32_t(until)};
+        e = simulate(g, "qsa_near", {&qb, &kc, &vc, &bits, &ranks, &cursor}, {&q2, &kg, &vg, &map}, words, nullptr, false, r.T, r.NS);
+        const uint64_t c_copy = g_cycles;
+        if (!e.empty()) return e;
+        for (uint64_t t = 0; t < r.T; ++t) for (uint64_t h = 0; h < 2; ++h) for (uint64_t q = 0; q < 8; ++q)
+            if (memcmp(q2.bf16() + ((2 * t + h) * 8 + q) * 256, qb.bf16() + (h * 8 * r.T + q * r.T + t) * 256, 512)) return "the queries differ" + at;
+        if (kg.bytes != kw.bytes) return "the keys differ" + at;
+        // (the word of a group with two blocks is a shuffle pattern, which the softmax behind it proves)
+        for (size_t i = 0; i < map.count(); ++i) {
+            const int32_t is = reinterpret_cast<const int32_t*>(map.bytes.data())[i], want = reinterpret_cast<const int32_t*>(mw.bytes.data())[i];
+            if (want == TWO ? (is & 7) < 1 || (is & 7) > 4 : is != want) return "the map of the groups differs in word " + std::to_string(i) + at;
+        }
+        if (vg.bytes != vw.bytes) return "the values differ" + at;
+        Buf P(DATA_BF16, {GP, 8, 2 * r.T}), Pg(DATA_BF16, {GP, 8, 2 * r.T}), st(DATA_F32, {64, 2, 8, 2 * r.T}), sg(DATA_F32, {64, 2, 8, 2 * r.T});
+        const std::vector<uint32_t> soft{uint32_t(r.T), 0u, uint32_t(NBLK), uint32_t(until)};
+        e = simulate(g, "qsa_sp_softmaxg", {&xg, &cursor}, {&Pg, &sg}, soft, nullptr, false, 16 * r.T);
+        const uint64_t c_wide = g_cycles;
+        if (e.empty()) e = simulate(g, "qsa_sp_softmaxn", {&x, &cursor, &map}, {&P, &st}, soft, nullptr, false, 16 * r.T);
+        if (!e.empty()) return e;
+        if (st.bytes != sg.bytes) return "the statistics of the softmax differ" + at;
+        if (P.bytes != Pg.bytes) return "the probabilities differ" + at;
+        const uint64_t c_soft = g_cycles;
+        // the same with every bit of every unwritten word turned over
+        Buf other = map, P2 = P, st2 = st;
+        for (size_t i = 0; i < other.count(); ++i) if (!written[i]) reinterpret_cast<uint32_t*>(other.bytes.data())[i] ^= 0xffffffffu;
+        e = simulate(g, "qsa_sp_softmaxn", {&x, &cursor, &other}, {&P2, &st2}, soft, nullptr, false, 16 * r.T);
+        if (!e.empty()) return e;
+        if (P2.bytes != P.bytes || st2.bytes != st.bytes) return "the softmax follows a word nobody wrote" + at;
+        note += (note.empty() ? "" : ", ") + std::to_string(r.T) + " rows" + at + " select " + std::to_string(c_select) + " copy " + std::to_string(c_copy)
+              + " softmax " + std::to_string(c_wide) + " -> " + std::to_string(c_soft);
+    }
+    g_note = std::to_string(lone) + " rows with an unwritten word behind the last group; cycles: " + note;
+    return "";
+}
+
+// The routed-only rows of the router (flags = 1) against its general loop (flags = 0): the same bits in every output both write, for boxes
+// of one row, of a full pass and of more, with ties, zeros of both signs and rows of equal logits.
+static std::string case_moe_routed(Glue& g) {
+    const uint64_t E = 256, K = 8;
+    std::mt19937 rng(20261224);
+    std::normal_distribution<float> n01;
+    std::string note;
+    for (uint64_t T : {1, 22, 24}) {
+        Buf logits(DATA_BF16, {E, T}), sgl(DATA_BF16, {1, T});
+        for (uint64_t t = 0; t < T; ++t) {
+            for (uint64_t e = 0; e < E; ++e) {
+                float v = (t % 6 == 4 ? 40.0f : 2.0f) * n01(rng);
+                if (t % 6 == 1) v = float(int(rng() % 5)) - 2.0f;                                  // many ties
+                if (t % 6 == 2) v = e % 3 ? -std::fabs(v) - 0.5f : (rng() % 2 ? 0.0f : -0.0f);     // zeros win
+                if (t % 6 == 3) v = 1.0f;
+                if (t % 6 == 5) v = -std::fabs(v) - 0.5f;
+                logits.bf16()[t * E + e] = f32_to_bf16(v);
+            }
+            sgl.bf16()[t] = f32_to_bf16(3.0f * n01(rng));
+        }
+        std::vector<Buf> o;
+        for (int i = 0; i < 2; ++i) {
+            o.emplace_back(DATA_I32, std::vector<uint64_t>{K, T}); o.emplace_back(DATA_F32, std::vector<uint64_t>{K, T});
+            o.emplace_back(DATA_BF16, std::vector<uint64_t>{E, T}); o.emplace_back(DATA_F32, std::vector<uint64_t>{E / 2 + 64, 2, T});
+            o.emplace_back(DATA_BF16, std::vector<uint64_t>{K, T});
+        }
+        std::string e = simulate(g, "moe_routesg", {&logits, &sgl}, {&o[0], &o[1], &o[2], &o[3], &o[4]}, {uint32_t(K), 0u}, nullptr, false, T, 1);
+        const uint64_t before = g_cycles;
+        if (e.empty()) e = simulate(g, "moe_routesg", {&logits, &sgl}, {&o[5], &o[6], &o[7], &o[8], &o[9]}, {uint32_t(K), 1u}, nullptr, false, T, 1);
+        if (!e.empty()) return e;
+        const std::string at = " differ at " + std::to_string(T) + " rows";
+        if (o[0].bytes != o[5].bytes) return "the experts" + at;
+        if (o[1].bytes != o[6].bytes) return "the FP32 weights" + at;
+        if (o[4].bytes != o[9].bytes) return "the BF16 weights" + at;
+        for (uint64_t t = 0; t < T; ++t)
+            for (uint64_t j = 0; j < 2 * (E / 2 + 64); ++j)
+                if (j % (E / 2 + 64) >= E / 2 && o[3].f32()[t * 2 * (E / 2 + 64) + j] != o[8].f32()[t * 2 * (E / 2 + 64) + j]) return "the shared expert's weights" + at;
+        note += (note.empty() ? "" : ", ") + std::to_string(T) + " rows " + std::to_string(before) + " -> " + std::to_string(g_cycles);
+    }
+    g_note = "cycles, general loop -> routed rows: " + note;
+    return "";
+}
+
+// The prompt build of the FP8 expert combine (moe_wave_combp_fp8, -DWIDE_ROWS) against the ordinary one: the same bytes, with rows that
+// have no route (left as they are), weights of zero and expert numbers outside the bank among them.
+static std::string case_moe_combp(Glue& g) {
+    const uint64_t H = 2048, NE = 256, K = 8, T = 22, P = 512;
+    std::mt19937 rng(20261224);
+    std::normal_distribution<float> n01;
+    Buf yb(DATA_BF16, {H, P}), s3(DATA_F32, {H, NE}), scale(DATA_F32, {1, P}), pos(DATA_I32, {K, T}), rid(DATA_I32, {K, T}), rw(DATA_F32, {K, T}), mo(DATA_BF16, {H, T});
+    for (size_t i = 0; i < yb.count(); ++i) yb.bf16()[i] = f32_to_bf16(n01(rng));
+    for (size_t i = 0; i < s3.count(); ++i) s3.f32()[i] = std::exp2f(float(rng() % 9) - 6.0f);
+    for (size_t i = 0; i < scale.count(); ++i) scale.f32()[i] = 0.01f + 0.001f * float(rng() % 100);
+    for (size_t i = 0; i < mo.count(); ++i) mo.bf16()[i] = f32_to_bf16(n01(rng));
+    for (size_t i = 0; i < pos.count(); ++i) {
+        const size_t t = i / K, k = i % K;
+        reinterpret_cast<int32_t*>(pos.bytes.data())[i] = t % 7 == 3 && k == 0 ? -1 : int32_t(rng() % P);
+        reinterpret_cast<int32_t*>(rid.bytes.data())[i] = t % 5 == 2 && k == 1 ? (t % 2 ? -1 : 256) : int32_t(rng() % NE);
+        rw.f32()[i] = t % 4 == 1 && k == 6 ? 0.0f : float(rng() % 1000) * 0.001f + 0.001f;
+    }
+    Buf a(DATA_BF16, {H, T}), b(DATA_BF16, {H, T});
+    for (size_t i = 0; i < a.count(); ++i) a.bf16()[i] = b.bf16()[i] = 0x1234;
+    std::string e = simulate(g, "moe_wave_comb_fp8", {&yb, &s3, &scale, &pos, &rid, &rw, &mo}, {&a}, {uint32_t(K)}, nullptr, false, H / 128, T);
+    const uint64_t before = g_cycles;
+    if (e.empty()) e = simulate(g, "moe_wave_combp_fp8", {&yb, &s3, &scale, &pos, &rid, &rw, &mo}, {&b}, {uint32_t(K)}, nullptr, false, H / 128, T);
+    if (!e.empty()) return e;
+    if (a.bytes != b.bytes) return "the prompt build differs from the ordinary one";
+    if (a.bf16()[3 * H] != 0x1234) return "a row without routes was written";
+    g_note = "cycles of 22 rows, ordinary -> prompt build: " + std::to_string(before) + " -> " + std::to_string(g_cycles);
+    return "";
+}
+
+// gaudium_hc_mix against its formula written step by step (hc_mixref, -DREFERENCE): every BF16 gate but the NaNs in every stream, then
+// random rows with values of all sizes.
+static std::string case_hc_mix(Glue& g) {
+    const uint64_t HID = 2048, S = 4;
+    const std::vector<uint32_t> scalars = {uint32_t(HID), uint32_t(S)};
+    std::mt19937 rng(20261224);
+    std::normal_distribution<float> n01;
+    std::string note;
+    for (uint64_t T : {128, 22}) {
+        Buf xn(DATA_BF16, {S * HID, T}), gate(DATA_BF16, {S * HID, T}), o0(DATA_BF16, {HID, T}), o1(DATA_BF16, {HID, T});
+        for (uint64_t i = 0; i < xn.count(); ++i) {
+            const uint64_t t = i / (S * HID), s = i % (S * HID) / HID, c = i % HID;
+            uint16_t bits = uint16_t(t % 32 * HID + c);
+            if ((bits & 0x7fff) > 0x7f80) bits = 0;
+            gate.bf16()[i] = T == 128 ? bits : f32_to_bf16(4.0f * n01(rng));
+            xn.bf16()[i] = f32_to_bf16(T == 128 ? (s == t / 32 ? 1.0f : 0.0f) : n01(rng) * std::exp2f(float(rng() % 40) - 30.0f));
+        }
+        std::string e = simulate(g, "hc_mixref", {&xn, &gate}, {&o0}, scalars, nullptr, false, HID / 256, T);
+        const uint64_t before = g_cycles;
+        if (e.empty()) e = simulate(g, "hc_mix", {&xn, &gate}, {&o1}, scalars, nullptr, false, HID / 256, T);
+        if (!e.empty()) return e;
+        size_t bad = 0, first = 0;
+        for (size_t i = o0.count(); i-- > 0;)
+            if (o0.bf16()[i] != o1.bf16()[i]) ++bad, first = i;
+        if (bad) {
+            char line[200];
+            snprintf(line, sizeof line, "%zu values differ at %zu rows, the first at row %zu, %zu: gate %04x, %04x instead of %04x", bad, size_t(T), first / HID, first % HID,
+                     gate.bf16()[first / HID * S * HID + first % HID], o1.bf16()[first], o0.bf16()[first]);
+            return line;
+        }
+        note += (note.empty() ? "" : ", ") + std::to_string(T) + " rows " + std::to_string(before) + " -> " + std::to_string(g_cycles);
+    }
+    g_note = "cycles, formula -> kernel: " + note;
+    return "";
+}
+
 // Rows of `blocks` index blocks (the context is 4 tokens a block). `wide` = rows past 65535 blocks, up to the kernel's limit.
 static std::string case_qsa_select(Glue& g, bool wide) {
     const uint32_t nblk = 512;
@@ -2206,8 +2847,9 @@ static std::string case_attn_vpair(Glue& g) {
     }
 
     // 3) attn128_combine_vp & attn128_combine_vp_acc (+ trailing empty-page bit-identity!)
-    {
-        constexpr size_t R = 16, G = 2, P1 = 3, P2 = 2, P = P1 + P2;
+    for (size_t P1 = 1; P1 < 5; ++P1) {
+        constexpr size_t R = 17, G = 2, P = 5;
+        const size_t P2 = P - P1;
         Buf part_all(DATA_F32, {256, R, G * P}), st_all(DATA_F32, {64, 2, R, G * P});
         Buf ao_direct(DATA_F32, {128, R, G});
         for (size_t i = 0; i < part_all.count(); ++i) part_all.f32()[i] = val_dist(rng);
@@ -2258,8 +2900,8 @@ static std::string case_attn_vpair(Glue& g) {
     }
 
     // 3b) attn128_combine_vp_oct: whole octaves; the weights are powers of two, so two passes add up like exact arithmetic
-    {
-        constexpr size_t R = 16, G = 2, P = 5;
+    for (size_t P1 = 1; P1 < 5; ++P1) {
+        constexpr size_t R = 17, G = 2, P = 5;
         std::uniform_int_distribution<int> oct(-140, 60);
         Buf part(DATA_F32, {256, R, G * P}), st(DATA_F32, {64, 2, R, G * P}), ao(DATA_F32, {128, R, G}), sa(DATA_F32, {64, 2, R, G});
         for (size_t i = 0; i < part.count(); ++i) part.f32()[i] = val_dist(rng);
@@ -2269,13 +2911,14 @@ static std::string case_attn_vpair(Glue& g) {
             for (size_t l = 0; l < 64; ++l) st.f32()[l + 64 * (2 * (r + R * b))] = m, st.f32()[l + 64 * (1 + 2 * (r + R * b))] = s;
             if (none) for (size_t d = 0; d < 256; ++d) part.f32()[d + 256 * (r + R * b)] = 0.f;
         }
-        Buf p1(DATA_F32, {256, R, G * 3}), s1(DATA_F32, {64, 2, R, G * 3}), p2(DATA_F32, {256, R, G * 2}), s2(DATA_F32, {64, 2, R, G * 2});
+        const size_t P2 = P - P1;
+        Buf p1(DATA_F32, {256, R, G * P1}), s1(DATA_F32, {64, 2, R, G * P1}), p2(DATA_F32, {256, R, G * P2}), s2(DATA_F32, {64, 2, R, G * P2});
         std::memcpy(p1.bytes.data(), part.bytes.data(), p1.bytes.size());
         std::memcpy(p2.bytes.data(), part.bytes.data() + p1.bytes.size(), p2.bytes.size());
         std::memcpy(s1.bytes.data(), st.bytes.data(), s1.bytes.size());
         std::memcpy(s2.bytes.data(), st.bytes.data() + s1.bytes.size(), s2.bytes.size());
-        std::string e = simulate(g, "attn128_combine_vp_oct", {&p1, &s1}, {&ao, &sa}, {3, 1}, nullptr, false, R, G);
-        if (e.empty()) e = simulate(g, "attn128_combine_vp_oct", {&p2, &s2}, {&ao, &sa}, {2, 0}, nullptr, false, R, G);
+        std::string e = simulate(g, "attn128_combine_vp_oct", {&p1, &s1}, {&ao, &sa}, {uint32_t(P1), 1}, nullptr, false, R, G);
+        if (e.empty()) e = simulate(g, "attn128_combine_vp_oct", {&p2, &s2}, {&ao, &sa}, {uint32_t(P2), 0}, nullptr, false, R, G);
         if (!e.empty()) return "combine_vp_oct: " + e;
         for (size_t q = 0; q < G; ++q) for (size_t r = 0; r < R; ++r) for (size_t d = 0; d < 129; ++d) {
             float top = -1e30f;
@@ -2336,6 +2979,103 @@ static std::string case_attn_vpair(Glue& g) {
     return "";
 }
 
+// The kernels of a drafted block whose rows need not stand one behind the other (-DTREE). A chain gives the bytes of the plain builds. A row
+// beside the chain sees what is before the block and its own bits: the bytes are those of the plain build over scores whose hidden keys are
+// pushed to the bottom, and its query and key turn as a row at its own place would.
+static std::string case_draft_tree(Glue& g) {
+    std::mt19937 rng(1616);
+    constexpr size_t T = 16;
+    constexpr float LOW = -3.0e38f;
+    struct Rows { int depth[T]; int sees[T]; };
+    auto chain = [] { Rows w; for (size_t t = 0; t < T; ++t) w.depth[t] = int(t), w.sees[t] = (2 << t) - 1; return w; };
+    auto tree = [&](size_t trunk) {   // rows 0 .. trunk one behind the other, each later one behind any row before it
+        Rows w = chain();
+        for (size_t t = trunk + 1; t < T; ++t) {
+            const size_t up = rng() % t;
+            w.depth[t] = w.depth[up] + 1, w.sees[t] = w.sees[up] | 1 << t;
+        }
+        return w;
+    };
+    auto table = [](const Rows& w) {
+        Buf b(DATA_I32, {32});
+        for (size_t t = 0; t < T; ++t) reinterpret_cast<int32_t*>(b.bytes.data())[t] = w.depth[t], reinterpret_cast<int32_t*>(b.bytes.data())[16 + t] = w.sees[t];
+        return b;
+    };
+    auto word = [](int v) { Buf b(DATA_I32, {1}); reinterpret_cast<int32_t*>(b.bytes.data())[0] = v; return b; };
+    std::normal_distribution<float> score(0.f, 3000.f);
+    std::string cost;
+    // keys, the block's first position, the position of the page's first key, the window (0: a causal page)
+    struct Shape { size_t keys; int cur, base, window; };
+    for (const Shape& c : {Shape{4096, 9000, 4096, 0}, {4096, 8000, 4096, 0}, {4096, 8186, 4096, 0}, {4096, 8186, 8192, 0}, {4096, 4096, 4096, 0}, {4096, 4090, 8192, 0}, {512, 505, 0, 0}, {512, 505, 512, 0},
+                           {1024, 0, 0, 0}, {2560, 9000, 0, 2048}, {2560, 2550, 0, 2048}, {2560, 2040, 0, 2048}, {2560, 0, 0, 2048}, {2560, 5112, 0, 2048}, {512, 700, 0, 384}}) {
+        const int C = int(c.keys);
+        for (const Rows& w : {chain(), tree(5), tree(0), tree(2)}) for (const bool f8 : {true, false}) {
+            const std::string where = std::string(f8 ? "FP8" : "BF16") + " weights, " + std::to_string(C) + " keys, block at " + std::to_string(c.cur) + (c.window ? ", ring" : ", page at " + std::to_string(c.base)) + ": ";
+            Buf scores(DATA_BF16, {c.keys, T, 1}), cursor = word(c.cur), rows = table(w);
+            for (size_t i = 0; i < scores.count(); ++i) scores.bf16()[i] = f32_to_bf16(score(rng));
+            Buf p(f8 ? DATA_F8_143 : DATA_BF16, scores.sizes), st(DATA_F32, {64, 2, T, 1}), want(p.dt, p.sizes), want_st(DATA_F32, st.sizes);
+            const std::vector<uint32_t> args = c.window ? std::vector<uint32_t>{uint32_t(T), 0, uint32_t(c.window), uint32_t(C)} : std::vector<uint32_t>{uint32_t(T), 1, 0, uint32_t(c.base)};
+            std::string e = simulate(g, f8 ? (c.window ? "attn_softmax8_ring_tree" : "attn_softmax8_tree") : (c.window ? "attn_softmax16_ring_tree" : "attn_softmax16_tree"),
+                                     {&scores, &cursor, &rows}, {&p, &st}, args, nullptr, false, T, 1);
+            if (!e.empty()) return where + e;
+            const auto took = g_cycles;
+            if (w.sees[T - 1] == 0xFFFF) {
+                e = simulate(g, f8 ? (c.window ? "attn_softmax8_ring" : "attn_softmax8") : (c.window ? "attn_softmax16_ring" : "attn_softmax16_bf"), {&scores, &cursor}, {&want, &want_st}, args, nullptr, false, T, 1);
+                if (!e.empty()) return where + e;
+                if (p.bytes != want.bytes || st.bytes != want_st.bytes) return where + "a chain differs from the plain build";
+                if (c.cur == 9000 || c.cur == 8000) cost += std::string(cost.empty() ? "" : ", ") + (f8 ? "FP8 " : "BF16 ") + (c.window ? "ring" : c.cur == 9000 ? "page" : "page with the block") + " " + std::to_string(took) + " cycles for " + std::to_string(g_cycles);
+            }
+            // the same rows where every slot is visible, the hidden keys at the bottom: over a ring as wide as the page, or, as an FP8 weight
+            // depends on its key's position, over the page itself
+            std::vector<int> seen(T, 0);
+            for (size_t t = 0; t < T; ++t) for (int k = 0; k < C; ++k) {
+                int back = c.cur - c.base - k;   // places of the key before the block's first one
+                if (c.window) back = ((c.cur - k) % C + C) % C, back = back > C - int(T) ? back - C : back;
+                const bool sees = back > 0 ? (c.window ? back < c.window - w.depth[t] && back <= c.cur : true) : -back < int(T) && (w.sees[t] >> -back & 1);
+                seen[t] += sees;
+                if (!sees) scores.bf16()[t * c.keys + k] = f32_to_bf16(LOW);
+            }
+            Buf late = word(c.base + 100 * C);
+            const std::vector<uint32_t> whole = {uint32_t(T), 0, uint32_t(C), uint32_t(C)};
+            e = f8 && !c.window ? simulate(g, "attn_softmax8", {&scores, &late}, {&want, &want_st}, args, nullptr, false, T, 1)
+                                : simulate(g, f8 ? "attn_softmax8_ring" : "attn_softmax16_ring", {&scores, &late}, {&want, &want_st}, whole, nullptr, false, T, 1);
+            if (!e.empty()) return where + e;
+            for (size_t t = 0; t < T; ++t) {
+                const size_t row = p.bytes.size() / T, side = st.bytes.size() / T;
+                const uint8_t* got = p.bytes.data() + t * row;
+                if (seen[t] == 0) {
+                    const float* s = st.f32() + t * 128;
+                    if (s[0] != -1e30f || s[63] != -1e30f || s[64] != 0.f || s[127] != 0.f || std::any_of(got, got + row, [](uint8_t v) { return v != 0; })) return where + "row " + std::to_string(t) + " sees no key and has weights";
+                } else if (memcmp(got, want.bytes.data() + t * row, row) || memcmp(st.bytes.data() + t * side, want_st.bytes.data() + t * side, side))
+                    return where + "row " + std::to_string(t) + " does not see what its bits say";
+            }
+        }
+    }
+    // the rotation: row t turns by the tables' row of its place
+    std::uniform_real_distribution<float> value(-4.f, 4.f);
+    constexpr size_t RING = 256, SPAN = 512;
+    for (const bool f8 : {false, true}) for (const int cur : {0, 250, 400}) for (const bool line : {true, false}) {
+        const Rows w = line ? chain() : tree(4);
+        Buf q(DATA_BF16, {4096, T}), kv(DATA_BF16, {512, T}), cursor = word(cur), rows = table(w), rc(DATA_BF16, {128, SPAN}), rs(DATA_BF16, {128, SPAN}), vs(DATA_F32, {64});
+        for (Buf* b : {&q, &kv, &rc, &rs}) for (size_t i = 0; i < b->count(); ++i) b->bf16()[i] = f32_to_bf16(value(rng));
+        for (size_t i = 0; i < 64; ++i) vs.f32()[i] = i == 6 ? 0.125f : 1e9f;
+        Buf rc2 = rc, rs2 = rs;
+        for (size_t t = 0; t < T; ++t) for (size_t d = 0; d < 128; ++d)
+            rc2.bf16()[128 * (cur + t) + d] = rc.bf16()[128 * (cur + w.depth[t]) + d], rs2.bf16()[128 * (cur + t) + d] = rs.bf16()[128 * (cur + w.depth[t]) + d];
+        Buf qo(DATA_BF16, {128, 16 * T, 2}), ko(DATA_BF16, {128, RING, 2}), vo(f8 ? DATA_F8_143 : DATA_BF16, {256, RING, 1}), qo2 = qo, ko2 = ko, vo2 = vo;
+        std::vector<uint32_t> args = {uint32_t(T), 0x3727c5ac, 0x4077ae14, 1, uint32_t(RING)};
+        std::vector<Buf*> plain = {&q, &kv, &cursor, &rc2, &rs2}, in = {&q, &kv, &cursor, &rc, &rs};
+        if (f8) args.push_back(6), plain.push_back(&vs), in.push_back(&vs);
+        in.push_back(&rows);
+        std::string e = simulate(g, f8 ? "mg_attn_prep_v8_tree" : "mg_attn_prep_vp_tree", in, {&qo, &ko, &vo}, args, nullptr, false, T);
+        if (e.empty()) e = simulate(g, f8 ? "mg_attn_prep_v8" : "mg_attn_prep_vp", plain, {&qo2, &ko2, &vo2}, args, nullptr, false, T);
+        if (!e.empty()) return "rotation: " + e;
+        if (qo.bytes != qo2.bytes || ko.bytes != ko2.bytes || vo.bytes != vo2.bytes) return "a row turns by another place than its own";
+    }
+    g_note = cost;
+    return "";
+}
+
 // An independent partial sort checks both the retained candidates and the
 // maximum omitted value. Work in integer keys to preserve both signs of zero.
 static std::string case_direct_shortlist(Glue& g) {
@@ -2375,6 +3115,50 @@ static std::string case_direct_shortlist(Glue& g) {
     std::fprintf(stderr,"shortlist cycles %lu + %lu\n", (unsigned long)cycles, (unsigned long)g_cycles);
     return {};
 }
+// The list against a sort of every lane: random rows of two widths, a row with many equal scores, one with both zeros and
+// the smallest numbers, one flat row, rows with an infinity or a NaN, and a row of fewer vectors than places.
+static std::string case_direct_row_list(Glue& g) {
+    constexpr unsigned KEPT = 6;
+    const auto key = [](uint16_t bits) { return int(int16_t(bits & 0x8000 ? bits ^ 0x7fff : bits)); };
+    std::mt19937 rng(77);
+    for (unsigned VB : {1580u, 2048u, 3u}) {
+        constexpr unsigned T = 8;
+        const unsigned V = 128 * VB;
+        Buf x(DATA_BF16, {V, T}), y(DATA_BF16, {128, 2 * KEPT + 2, T});
+        for (unsigned i = 0; i < V; ++i) {
+            x.bf16()[i] = f32_to_bf16(float(int(rng() % 60000) - 40000) * 0.0005f);
+            x.bf16()[V + i] = f32_to_bf16(float(rng() % 9) - 4.0f);
+            x.bf16()[2 * V + i] = std::vector<uint16_t>{0, 0x8000, 1, 0x8001, 0x807f, 0x0080}[rng() % 6];
+            x.bf16()[3 * V + i] = 0xc47a;
+            for (unsigned t = 4; t < T; ++t) x.bf16()[t * V + i] = uint16_t(rng() % 0x7f80 | (rng() & 1) << 15);
+        }
+        const uint16_t odd[] = {0x7f80, 0xff80, 0x7fc0, 0xffff};
+        for (unsigned t = 4; t < T; ++t) x.bf16()[t * V + rng() % V] = odd[t - 4];
+        const std::string err = simulate(g, "direct_row_list", {&x}, {&y}, {VB}, nullptr, false, T);
+        if (!err.empty()) return err;
+        for (unsigned t = 0; t < T; ++t) for (unsigned lane = 0; lane < 128; ++lane) {
+            const auto where = " of lane " + std::to_string(lane) + ", row " + std::to_string(t) + ", " + std::to_string(VB) + " vectors";
+            const auto got = [&](unsigned plane) { return int16_t(y.bf16()[(t * (2 * KEPT + 2) + plane) * 128 + lane]); };
+            std::vector<int> keys;
+            for (unsigned v = 0; v < VB; ++v) keys.push_back(key(x.bf16()[t * V + v * 128 + lane]));
+            const std::vector<int> row = keys;
+            std::sort(keys.begin(), keys.end(), std::greater<int>());
+            keys.resize(std::max<size_t>(keys.size(), KEPT + 1), -32768);
+            std::vector<bool> seen(VB);
+            for (unsigned k = 0; k < KEPT; ++k) {
+                if (got(k) != keys[k]) return "place " + std::to_string(k) + where + ": got " + std::to_string(got(k)) + " expected " + std::to_string(keys[k]);
+                if (k >= VB) continue;
+                const unsigned from = got(KEPT + k);
+                if (from >= VB || row[from] != keys[k] || seen[from]) return "vector " + std::to_string(from) + " at place " + std::to_string(k) + where;
+                seen[from] = true;
+            }
+            if (got(2 * KEPT) != keys[KEPT]) return "the largest left out" + where;
+            if (got(2 * KEPT + 1) != *std::min_element(row.begin(), row.end())) return "the smallest" + where;
+        }
+        g_note += (g_note.empty() ? "cycles a row: " : ", ") + std::to_string(g_cycles / T) + " for " + std::to_string(V) + " scores";
+    }
+    return "";
+}
 static std::string case_direct_silu(Glue& g) {
     Buf x(DATA_BF16, {65536, 1}), y(DATA_BF16, {65536, 1});
     for (unsigned i = 0; i < x.count(); ++i) x.bf16()[i] = static_cast<uint16_t>(i);
@@ -2385,7 +3169,26 @@ static std::string case_direct_silu(Glue& g) {
     uint64_t hash = 14695981039346656037ull;
     for (uint8_t b : y.bytes) hash = (hash ^ b) * 1099511628211ull;
     if (hash != 0x727a785d3b32d0eaull) return "BF16 SiLU rounding changed";
-    g_note = "all 65536 BF16 encodings";
+    const uint64_t before = g_cycles;
+    // The prompt build on FP32 sums: the projection's rounding (to nearest, ties to even), then the same function. Every encoding, exact,
+    // just above it, and half way to the next.
+    for (uint32_t low : {0x0000u, 0x7fffu, 0x8000u, 0x8001u}) {
+        Buf f(DATA_F32, {65536, 1}), r(DATA_BF16, {65536, 1}), want(DATA_BF16, {65536, 1}), got(DATA_BF16, {65536, 1});
+        for (unsigned i = 0; i < 65536; ++i) {
+            const bool finite = (i & 0x7f80) != 0x7f80, denormal = (i & 0x7f80) == 0;
+            const uint32_t bits = i << 16 | (finite && !denormal ? low : 0);
+            std::memcpy(&f.f32()[i], &bits, 4);
+            r.bf16()[i] = uint16_t((bits >> 16) + ((bits & 0xffff) > 0x8000 || ((bits & 0xffff) == 0x8000 && (i & 1))));
+        }
+        e = simulate(g, "direct_silu", {&r}, {&want}, {}, nullptr, false, 512);
+        if (e.empty()) e = simulate(g, "direct_silup", {&f}, {&got}, {}, nullptr, false, 512);
+        if (!e.empty()) return e;
+        for (unsigned i = 0; i < 65536; ++i) {
+            const bool nan = (want.bf16()[i] & 0x7fff) > 0x7f80 && (got.bf16()[i] & 0x7fff) > 0x7f80;
+            if (want.bf16()[i] != got.bf16()[i] && !nan) return "the prompt build differs at sum " + std::to_string(i) + " + " + std::to_string(low);
+        }
+    }
+    g_note = "all 65536 BF16 encodings; cycles " + std::to_string(before) + " -> prompt build " + std::to_string(g_cycles);
     return "";
 }
 
@@ -2676,60 +3479,7 @@ static std::string case_direct_wave_plan(Glue& g) {
     return "";
 }
 
-// The grouping of a wide prompt step against a plain model of it: the position of every assignment, the count and the word
-// of every slot, for both slot heights, spread and skewed routes and an ID outside the bank.
-static std::string case_direct_rows_group(Glue& g) {
-    auto ints = [](Buf& b) { return reinterpret_cast<int32_t*>(b.bytes.data()); };
-    std::mt19937 rng(29);
-    for (uint32_t rows : {32u, 64u}) {
-        for (uint32_t T : {128u, 512u, 2048u}) {
-            // spread, skewed, one expert takes the most slots, a bad ID, and the lists of a model of 128 experts with its routes
-            // and with routes that may need more
-            for (int form = 0; form < 6; ++form) {
-                const uint32_t experts = form < 4 ? 256 : 128, S = (experts + (8 * T - experts) / rows + 63) / 64 * 64;
-                Buf ids(DATA_I32, {8, T}), pos(DATA_I32, {8, T}), words(DATA_I32, {S}), counts(DATA_I32, {S});
-                for (uint32_t i = 0; i < 8 * T; ++i)
-                    ints(ids)[i] = form == 1 ? static_cast<int>(rng() % 256 * (rng() % 256) / 256) : form == 2 ? static_cast<int>(std::min(i, 255u)) : static_cast<int>(rng() % (form == 4 ? 128 : 256));
-                if (form == 3) ints(ids)[8 * T - 1] = 256;
-                for (Buf* b : {&pos, &words, &counts}) std::fill(b->bytes.begin(), b->bytes.end(), 0xa5);
-                std::string e = simulate(g, "direct_rows_group_wide", {&ids}, {&pos, &words, &counts}, {rows}, nullptr, false, 1);
-                if (!e.empty()) return e;
-                std::vector<int32_t> open(256, -1), count(1024, 0), word(1024, 0), at(8 * T, -1);
-                uint32_t used = 0;
-                for (uint32_t i = 0; form != 3 && i < 8 * T; ++i) {
-                    int32_t& slot = open[ints(ids)[i]];
-                    if (slot < 0 || count[slot] == static_cast<int32_t>(rows)) slot = static_cast<int32_t>(used++);
-                    at[i] = slot * static_cast<int32_t>(rows) + count[slot]++;
-                    word[slot] = ints(ids)[i] | count[slot] << 16;
-                }
-                const bool refused = form == 3 || used > S;
-                if (refused) {
-                    std::fill(at.begin(), at.end(), -1);
-                    std::fill(count.begin(), count.end(), 0);
-                    std::fill(word.begin(), word.end(), 0);
-                    word[0] = 0x1ffff;
-                }
-                const std::string where = " at " + std::to_string(T) + " rows, " + std::to_string(rows) + " a slot, form " + std::to_string(form);
-                if (used > S && form != 5) return "the lists do not hold every slot" + where;
-                if (memcmp(at.data(), ints(pos), 32 * T)) return "wrong position" + where;
-                if (memcmp(count.data(), ints(counts), 4 * S)) return "wrong count" + where;
-                if (memcmp(word.data(), ints(words), 4 * S)) return "wrong word" + where;
-            }
-        }
-    }
-    // a slot height the lists were not sized for groups nothing
-    Buf ids(DATA_I32, {8, 128}), pos(DATA_I32, {8, 128}), words(DATA_I32, {320}), counts(DATA_I32, {320});
-    for (uint32_t rows : {0u, 8u, 48u, 128u}) {
-        for (Buf* b : {&pos, &words, &counts}) std::fill(b->bytes.begin(), b->bytes.end(), 0xa5);
-        std::string e = simulate(g, "direct_rows_group_wide", {&ids}, {&pos, &words, &counts}, {rows}, nullptr, false, 1);
-        if (!e.empty()) return e;
-        for (Buf* b : {&pos, &words, &counts})
-            if (std::any_of(b->bytes.begin(), b->bytes.end(), [](uint8_t x) { return x != 0xa5; })) return "grouped with " + std::to_string(rows) + " rows a slot";
-    }
-    return "";
-}
-
-// The same grouping in three launches on every core: the slots of an expert lie side by side, the experts in ascending order.
+// The grouping of a wide prompt step in three launches on every core, against a plain model of it: the slots of an expert lie side by side, the experts in ascending order.
 static std::string case_direct_rows_share(Glue& g) {
     auto ints = [](Buf& b) { return reinterpret_cast<int32_t*>(b.bytes.data()); };
     std::mt19937 rng(37);
@@ -2809,6 +3559,33 @@ static std::string case_direct_ik_act(Glue& g) {
         }
     }
     return "";
+}
+
+// Two tensors side by side, by rows and as one flat row.
+static std::string case_direct_row_cat(Glue& g) {
+    std::mt19937 rng(7);
+    for (auto [A, B, T] : {std::tuple<uint32_t, uint32_t, uint32_t>{2304, 2304, 8}, {256, 256, 1}, {2304, 16128, 1}}) {
+        Buf a(DATA_BF16, {A, T}), b(DATA_BF16, {B, T}), out(DATA_BF16, {A + B, T});
+        for (size_t i = 0; i < size_t(A) * T; ++i) a.bf16()[i] = uint16_t(rng());
+        for (size_t i = 0; i < size_t(B) * T; ++i) b.bf16()[i] = uint16_t(rng());
+        std::string e = simulate(g, "direct_row_cat", {&a, &b}, {&out}, {}, nullptr, false, (A + B) / 128, T);
+        if (!e.empty()) return e;
+        for (uint32_t t = 0; t < T; ++t)
+            for (uint32_t i = 0; i < A + B; ++i)
+                if (out.bf16()[size_t(t) * (A + B) + i] != (i < A ? a.bf16()[size_t(t) * A + i] : b.bf16()[size_t(t) * B + i - A]))
+                    return "row " + std::to_string(t) + " element " + std::to_string(i);
+    }
+    return "";
+}
+
+static std::string case_direct_ids8(Glue& g) {
+    std::vector<Buf> t;
+    for (int i = 0; i < 8; ++i) { t.emplace_back(DATA_I32, std::vector<uint64_t>{1, 1}); *reinterpret_cast<int32_t*>(t[i].bytes.data()) = 200057 - 7 * i; }
+    Buf out(DATA_I32, {8});
+    std::string e = simulate(g, "direct_ids8", {&t[0], &t[1], &t[2], &t[3], &t[4], &t[5], &t[6], &t[7]}, {&out}, {}, nullptr, false, 1);
+    for (int i = 0; e.empty() && i < 8; ++i)
+        if (reinterpret_cast<int32_t*>(out.bytes.data())[i] != 200057 - 7 * i) e = "token " + std::to_string(i);
+    return e;
 }
 
 // The FP8 code of x, rounded once, ties to even, at most 240.
@@ -2947,14 +3724,15 @@ static std::string case_ik_bank_fp8(Glue& g) {
     return "";
 }
 
-// mg_sigmoid.h through the two kernels that expose its two results: the activation with an up branch of ones stores
+// sigmoid_lut.h through the two kernels that expose its two results: the activation with an up branch of ones stores
 // bf16(g * sigmoid(g)), the attention gate with an attention output of ones stores bf16(sigmoid(g)). Every one of the
 // 65,536 bf16 encodings of g is given once. Each table is pinned by a digest (the kernels built on the header must keep
 // their numbers when its instruction schedule changes) and held to the correctly rounded value within MG_SIG_UNITS
-// bf16 units wherever |g| is at most the clamp, 87. Beyond it exp(-|g|) stays at exp(-87).
+// bf16 units, or within MG_SIG_TAIL of the larger tail (1, or |g|) where g is negative and the result small.
 static const int32_t MG_SIG_UNITS = 1;
-static const uint64_t MG_SILU_DIGEST = 0xf3db7ede66a84ce0ull;
-static const uint64_t MG_GATE_DIGEST = 0x7934032ac1795853ull;
+static const double MG_SIG_TAIL = 1.25e-7;
+static const uint64_t MG_SILU_DIGEST = 0xf9188be5b2ae01b8ull;
+static const uint64_t MG_GATE_DIGEST = 0x0e6985ae1897450dull;
 static std::string case_mg_logit_softcap(Glue& g) {
     constexpr size_t V = 512, T = 2, VOCAB = 320;
     const float mult = 0.19611613513818404f, cap = 20.0f;
@@ -2965,7 +3743,7 @@ static std::string case_mg_logit_softcap(Glue& g) {
     std::mt19937 rng(777);
     std::uniform_real_distribution<float> dist(-200.f, 200.f);
     for (size_t i = 0; i < V * T; ++i) x.bf16()[i] = f32_to_bf16(dist(rng));
-    std::string e = simulate(g, "mg_logit_softcap", {&x}, {&y}, {mb, cb, static_cast<uint32_t>(VOCAB)}, nullptr, false, V / 256, T);
+    std::string e = simulate(g, "mg_logit_softcap", {&x}, {&y}, {mb, cb, static_cast<uint32_t>(VOCAB), 0}, nullptr, false, V / 256, T);
     if (!e.empty()) return e;
     const uint16_t pad_val = f32_to_bf16(-1000.0f);
     int32_t worst = 0;
@@ -2996,7 +3774,7 @@ static std::string case_mg_logit_softcap(Glue& g) {
         for (size_t i = 0; i < V * T; ++i) ux.bf16()[i] = f32_to_bf16(udist(rng));
         const float edges[] = {0.0f, -0.0f, 1e-4f, -1e-4f, 0.01f, -0.01f, 1.0f, -1.0f, 16.0f, -16.0f, 50.0f, -50.0f, 512.0f, -512.0f, 1024.0f, -1024.0f};
         for (size_t i = 0; i < sizeof(edges) / sizeof(edges[0]); ++i) ux.bf16()[i] = f32_to_bf16(edges[i]);
-        std::string ue = simulate(g, "mg_logit_softcap", {&ux}, {&uy}, {umb, ucb, static_cast<uint32_t>(VOCAB)}, nullptr, false, V / 256, T);
+        std::string ue = simulate(g, "mg_logit_softcap", {&ux}, {&uy}, {umb, ucb, static_cast<uint32_t>(VOCAB), 0}, nullptr, false, V / 256, T);
         if (!ue.empty()) return "uncapped passthrough: " + ue;
         for (size_t t = 0; t < T; ++t) for (size_t c = 0; c < V; ++c) {
             const uint16_t got = uy.bf16()[t * V + c];
@@ -3014,7 +3792,22 @@ static std::string case_mg_logit_softcap(Glue& g) {
             }
         }
     }
-    g_note = "max ulps=" + std::to_string(worst) + ", padded slots masked, uncapped passthrough 0 ulps";
+    // The blocks of a readout: a launch has its block of columns alone as input, and writes it into the whole rows.
+    {
+        constexpr size_t W = 1536, END = 1344;
+        Buf wx(DATA_BF16, {W, T}), whole(DATA_BF16, {W, T}), blocks(DATA_BF16, {W, T});
+        for (size_t i = 0; i < W * T; ++i) wx.bf16()[i] = f32_to_bf16(dist(rng));
+        std::string be = simulate(g, "mg_logit_softcap", {&wx}, {&whole}, {mb, cb, static_cast<uint32_t>(END), 0}, nullptr, false, W / 256, T);
+        for (auto [first, n] : {std::pair<uint32_t, size_t>{0, 512}, {512, 768}, {1280, 256}}) {
+            if (!be.empty()) return "blocks: " + be;
+            Buf bx(DATA_BF16, {n, T});
+            for (size_t t = 0; t < T; ++t) std::copy_n(wx.bf16() + t * W + first, n, bx.bf16() + t * n);
+            be = simulate(g, "mg_logit_softcap", {&bx}, {&blocks}, {mb, cb, static_cast<uint32_t>(END), first}, nullptr, false, n / 256, T);
+        }
+        if (!be.empty()) return "blocks: " + be;
+        if (memcmp(whole.bytes.data(), blocks.bytes.data(), whole.bytes.size())) return "blocks of columns are not the whole launch";
+    }
+    g_note = "max ulps=" + std::to_string(worst) + ", padded slots masked, uncapped passthrough 0 ulps, blocks as the whole";
     return "";
 }
 
@@ -3022,9 +3815,33 @@ static std::string case_mg_sigmoid(Glue& g) {
     constexpr size_t N = 65536, T = 16;
     Buf gate(DATA_BF16, {N, 2}), up(DATA_BF16, {N, 2}), silu(DATA_BF16, {N, 2});
     for (size_t i = 0; i < 2 * N; ++i) { gate.bf16()[i] = static_cast<uint16_t>(i); up.bf16()[i] = f32_to_bf16(1.0f); }
-    std::string e = simulate(g, "mg_swiglu_bf16", {&gate, &up}, {&silu}, {}, nullptr, false, N / 128, 2);
+    std::string e = simulate(g, "mg_swiglu_bf16", {&gate, &up}, {&silu}, {0}, nullptr, false, N / 256, 2);
     if (!e.empty()) return e;
     const double silu_cycles = g_cycles / double(N / 128 * 2);
+    // blocks of the columns fill the row of all of them with the bits of one launch
+    {
+        Buf sc(DATA_F32, {64});
+        for (size_t i = 0; i < 64; ++i) sc.f32()[i] = 1e9f;
+        sc.f32()[5] = 0.25f; sc.f32()[9] = -8.f;
+        for (const bool fp8 : {false, true}) {
+            const TensorDataType el = fp8 ? DATA_F8_143 : DATA_BF16;
+            const char* kernel = fp8 ? "mg_swiglu_fp8" : "mg_swiglu_bf16";
+            Buf whole(el, {N, 2}), parts(el, {N, 2});
+            auto run = [&](Buf& to, uint32_t first, size_t n) {
+                Buf bg(DATA_BF16, {n, 2}), bu(DATA_BF16, {n, 2});
+                for (size_t t = 0; t < 2; ++t) for (size_t i = 0; i < n; ++i) {
+                    bg.bf16()[t * n + i] = static_cast<uint16_t>(first + i);
+                    bu.bf16()[t * n + i] = f32_to_bf16(0.75f + 0.001f * ((first + i) % 997) - 1.5f * t);
+                }
+                return fp8 ? simulate(g, kernel, {&bg, &bu, &sc}, {&to}, {5, 9, first}, nullptr, false, n / 256, 2)
+                           : simulate(g, kernel, {&bg, &bu}, {&to}, {first}, nullptr, false, n / 256, 2);
+            };
+            e = run(whole, 0, N);
+            for (auto [first, n] : {std::pair<uint32_t, size_t>{0, 25600}, {25600, 6656}, {32256, N - 32256}}) if (e.empty()) e = run(parts, first, n);
+            if (!e.empty()) return e;
+            if (memcmp(whole.bytes.data(), parts.bytes.data(), whole.bytes.size())) return std::string(kernel) + ": blocks of columns are not the whole launch";
+        }
+    }
     Buf ao(DATA_BF16, {128, 16 * T, 2}), gt(DATA_BF16, {4096, T}), sig(DATA_BF16, {4096, T});
     for (size_t i = 0; i < ao.count(); ++i) ao.bf16()[i] = f32_to_bf16(1.0f);
     for (size_t i = 0; i < N; ++i) gt.bf16()[i] = static_cast<uint16_t>(i);
@@ -3037,21 +3854,24 @@ static std::string case_mg_sigmoid(Glue& g) {
         return h;
     };
     int32_t worst_silu = 0, worst_gate = 0;
-    size_t off_silu = 0, off_gate = 0, checked = 0;
+    size_t off_silu = 0, off_gate = 0, checked = 0, at = 0;
     for (size_t i = 0; i < N; ++i) {
         if (silu.bf16()[i] != silu.bf16()[N + i]) return "the activation's two rows differ at encoding " + std::to_string(i);
         const float x = bf16_to_f32(static_cast<uint16_t>(i));
-        if (!(std::fabs(x) <= 87.0f)) continue;                      // NaN, infinities and the clamped tail
+        if (!(std::fabs(x) < 0x1p127f)) continue;                    // the activation holds twice its result on the way
         const bool tiny = std::fabs(x) < 1.17549435e-38f;             // a denormal input reads as zero
         const double xs = tiny ? 0.0 : x;
         const double want = 1.0 / (1.0 + std::exp(-xs));
-        const int32_t dg = bf16_ulps(f32_to_bf16(static_cast<float>(want)), sig.bf16()[i]);
-        const float ws = static_cast<float>(xs * want);
-        // a product below the smallest normal number is stored as zero
-        const bool zero = std::fabs(ws) < 1.17549435e-38f;
-        const int32_t ds = zero ? (bf16_to_f32(silu.bf16()[i]) == 0.0f ? 0 : 0x7fff) : bf16_ulps(f32_to_bf16(ws), silu.bf16()[i]);
+        const double ws = xs * want;
+        // units of the last place, 0 where a small result of a negative g is as near as its larger tail is held
+        auto units = [&](double w, uint16_t got, double tail) {
+            if (x <= -4.0f && std::fabs(double(bf16_to_f32(got)) - w) <= MG_SIG_TAIL * tail) return 0;
+            if (std::fabs(w) < 1.17549435e-38) return std::fabs(bf16_to_f32(got)) <= 1.17549435e-38f ? 0 : 0x7fff;   // below the normal numbers
+            return bf16_ulps(f32_to_bf16(static_cast<float>(w)), got);
+        };
+        const int32_t dg = units(want, sig.bf16()[i], 1.0), ds = units(ws, silu.bf16()[i], std::max(1.0, std::fabs(xs)));
         if (dg > worst_gate) worst_gate = dg;
-        if (ds > worst_silu) worst_silu = ds;
+        if (ds > worst_silu) { worst_silu = ds; at = i; }
         off_gate += dg != 0;
         off_silu += ds != 0;
         ++checked;
@@ -3061,8 +3881,163 @@ static std::string case_mg_sigmoid(Glue& g) {
     snprintf(line, sizeof(line), "silu %.1f cycles a vector, digest %016llx, %zu of %zu not correctly rounded (worst %d); "
              "sigmoid %.1f, digest %016llx, %zu (worst %d)", silu_cycles, static_cast<unsigned long long>(ds), off_silu, checked,
              worst_silu, gate_cycles, static_cast<unsigned long long>(dg), off_gate, worst_gate);
-    if (worst_silu > MG_SIG_UNITS || worst_gate > MG_SIG_UNITS) return std::string("beyond the bound: ") + line;
+    if (worst_silu > MG_SIG_UNITS || worst_gate > MG_SIG_UNITS) return "beyond the bound (activation at encoding " + std::to_string(at) + " stored " + std::to_string(silu.bf16()[at]) + "): " + line;
     if (ds != MG_SILU_DIGEST || dg != MG_GATE_DIGEST) return std::string("a table changed: ") + line;
+    g_note = line;
+    return "";
+}
+
+// fp8 (e4m3) nearest to x, ties to even, clipped to +-240: the conversion of the FP8 producers.
+static uint8_t f32_to_f8(float x) {
+    const uint8_t sign = std::signbit(x) ? 0x80 : 0;
+    const float a = std::fabs(x);
+    if (!(a < 240.f)) return sign | 0x77;
+    const int e = std::max(a > 0.f ? std::ilogb(a) : -6, -6);
+    return sign | static_cast<uint8_t>(((e + 6) << 3) + static_cast<int>(std::nearbyint(std::ldexp(a, 3 - e))));
+}
+
+// attn_out stores the bits of the kernels it stands for, so that blocks of every size, which use one or the other, agree: the combine
+// of one chunk and the gate of each sub-block. Muse Glimmer's shape runs against those kernels themselves; the head counts and widths
+// of other families against the combine of their width and the sigmoid of mg_attn_gate, laid out here.
+static std::string case_attn_out(Glue& g) {
+    std::mt19937 rng(20261224);
+    std::normal_distribution<float> normal(0.f, 1.f);
+    std::vector<uint16_t> sigmoid(65536);
+    {
+        Buf ones(DATA_BF16, {128, 256, 2}), gate(DATA_BF16, {4096, 16}), out(DATA_BF16, {4096, 16});
+        for (size_t i = 0; i < ones.count(); ++i) ones.bf16()[i] = f32_to_bf16(1.f);
+        for (size_t i = 0; i < gate.count(); ++i) gate.bf16()[i] = static_cast<uint16_t>(i);
+        std::string e = simulate(g, "mg_attn_gate", {&ones, &gate}, {&out}, {16}, nullptr, false, 32, 16);
+        if (!e.empty()) return e;
+        std::copy(out.bf16(), out.bf16() + 65536, sigmoid.begin());
+    }
+    unsigned merge = 0, gates = 0, out = 0;
+    struct Shape { const char *kernel, *combine; bool fp8, gated; uint32_t dh, nkv, gq, gate_at, tokens, subs, voff, rows; float cs; };
+    const char *vp = "attn128_combine_vp", *c128 = "attn128_combinex", *c256 = "attn_combinex";
+    for (const Shape& c : {Shape{"mg_attn_out_fp8", vp, true, true, 128, 2, 16, 0, 128, 8, 128, 128, -32.f}, {"mg_attn_out_fp8", c128, true, true, 128, 2, 16, 0, 32, 8, 0, 21, 8.f},
+                           {"mg_attn_out_fp8", vp, true, true, 128, 2, 16, 0, 1, 1, 128, 1, -4.f}, {"mg_attn_out_fp8", vp, true, true, 128, 2, 16, 0, 16, 1, 128, 5, -4.f},
+                           {"mg_attn_out", vp, false, true, 128, 2, 16, 0, 128, 8, 128, 64, 1.f}, {"mg_attn_out", c128, false, true, 128, 2, 16, 0, 32, 8, 0, 21, 1.f},
+                           {"mg_attn_out", c128, false, true, 128, 2, 16, 0, 1, 1, 0, 1, 1.f}, {"mg_attn_out", c128, false, true, 128, 2, 16, 0, 16, 1, 0, 5, 1.f},
+                           {"attn_out_g4q6", c256, false, true, 256, 4, 6, 6144, 32, 1, 0, 32, 1.f}, {"attn_out_g2q8_fp8", c256, true, true, 256, 2, 8, 4096, 32, 2, 0, 27, 16.f},
+                           {"attn_out_d128_g8q4", c128, false, false, 128, 8, 4, 0, 32, 1, 0, 32, 1.f}, {"attn_out_d128_g8q4_fp8", c128, true, false, 128, 8, 4, 0, 32, 4, 0, 13, 8.f}}) {
+        const uint32_t sub = c.tokens / c.subs, rows = c.gq * sub, units = c.nkv * c.subs, width = c.dh * c.nkv * c.gq;
+        const bool glimmer = c.kernel[0] == 'm';
+        const TensorDataType el = c.fp8 ? DATA_F8_143 : DATA_BF16;
+        Buf part(DATA_F32, {c.voff + c.dh, rows, units}), stats(DATA_F32, {64, 2, rows, units}), ao(DATA_F32, {c.dh, rows, units});
+        Buf gate(DATA_BF16, {c.gate_at + width, c.tokens}), sc(DATA_F32, {64}), want(el, {width, c.tokens}), got(el, {width, c.tokens});
+        if (c.voff) part = Buf(DATA_F32, {256, rows, units});
+        for (size_t i = 0; i < 64; ++i) sc.f32()[i] = 1e9f;
+        const float gs = c.fp8 ? 0.125f : 1.f;
+        sc.f32()[3] = gs; sc.f32()[7] = c.cs;
+        for (size_t i = 0; i < part.count(); ++i) part.f32()[i] = normal(rng) * 40.f;
+        for (size_t i = 0; i < gate.count(); ++i) gate.bf16()[i] = f32_to_bf16((normal(rng) * 2.5f - 1.f) / gs);
+        for (size_t row = 0; row < size_t(rows) * units; ++row) {
+            const float s = std::exp2(normal(rng) * 3.f) * 20.f;
+            for (size_t l = 0; l < 64; ++l) { stats.f32()[row * 128 + l] = -7.f; stats.f32()[row * 128 + 64 + l] = s; }
+        }
+        for (Buf* b : {&want, &got}) std::fill(b->bytes.begin(), b->bytes.end(), 0xa5);
+        std::string e = simulate(g, c.combine, {&part, &stats}, {&ao}, {1}, nullptr, false, rows, units);
+        merge += c.rows == 128 ? g_cycles : 0;
+        for (uint32_t s = 0; glimmer && s < c.subs && e.empty(); ++s) {
+            Buf a(DATA_F32, {128, rows, 2}), gt(DATA_BF16, {4096, sub}), o(el, {4096, sub});
+            memcpy(a.bytes.data(), &ao.bytes[a.bytes.size() * s], a.bytes.size());
+            memcpy(gt.bytes.data(), &gate.bytes[gt.bytes.size() * s], gt.bytes.size());
+            e = c.fp8 ? simulate(g, "mg_attn_gate_f32_fp8", {&a, &gt, &sc}, {&o}, {sub, 3, 7}, nullptr, false, 16, sub)
+                      : simulate(g, "mg_attn_gate_f32", {&a, &gt}, {&o}, {sub}, nullptr, false, 32, sub);
+            memcpy(&want.bytes[o.bytes.size() * s], o.bytes.data(), o.bytes.size());
+            gates += c.rows == 128 ? g_cycles : 0;
+        }
+        for (size_t t = 0; !glimmer && t < c.tokens; ++t)
+            for (size_t ch = 0; ch < width; ++ch) {
+                const size_t h = ch / c.dh, d = ch % c.dh, lane = d / 128 * 128 + (d & 1) * 64 + d % 128 / 2;
+                const float v = ao.f32()[((t / sub * c.nkv + h / c.gq) * rows + h % c.gq * sub + t % sub) * c.dh + lane];
+                const uint16_t open = c.gated ? sigmoid[f32_to_bf16(bf16_to_f32(gate.bf16()[t * (c.gate_at + width) + c.gate_at + ch]) * gs)] : f32_to_bf16(1.f);
+                const uint16_t b = f32_to_bf16(v * bf16_to_f32(open));
+                if (c.fp8) want.bytes[t * width + ch] = f32_to_f8(bf16_to_f32(b) * c.cs);
+                else want.bf16()[t * width + ch] = b;
+            }
+        std::vector<Buf*> in{&part, &stats};
+        std::vector<uint32_t> scalars{c.voff};
+        if (c.gated) in.push_back(&gate);
+        if (c.fp8) { in.push_back(&sc); if (c.gated) scalars.push_back(3); scalars.push_back(7); }
+        if (e.empty()) e = simulate(g, c.kernel, in, {&got}, scalars, nullptr, false, width / 512, c.rows);
+        const std::string where = std::string(c.kernel) + " of " + std::to_string(c.tokens) + " tokens";
+        if (!e.empty()) return where + ": " + e;
+        out += c.rows == 128 ? g_cycles : 0;
+        const size_t done = got.bytes.size() / c.tokens * c.rows;
+        for (size_t i = 0; i < got.bytes.size(); ++i)
+            if (got.bytes[i] != (i < done ? want.bytes[i] : 0xa5)) return where + ", byte " + std::to_string(i);
+    }
+    char line[128];
+    snprintf(line, sizeof(line), "cycles a row: merge %.0f + gates %.0f, together %.0f", merge / 128.0, gates / 128.0, out / 128.0);
+    g_note = line;
+    return "";
+}
+
+// resnorm stores the bits of the kernels it stands for: mg_post_norm_add and the norm that follows it. The builds with the operands of
+// ga_resnorm differ from it in the square root alone, so by one unit in a value here and there.
+static std::string case_resnorm(Glue& g) {
+    std::mt19937 rng(20261224);
+    std::normal_distribution<float> normal(0.f, 1.f);
+    auto fbits = [](float f) { uint32_t u; memcpy(&u, &f, 4); return u; };
+    unsigned ends = 0, norms = 0, both = 0;
+    const uint32_t e1 = fbits(1e-8f), e2 = fbits(1e-5f), eps = fbits(1e-6f);
+    Buf sc(DATA_F32, {64}), ls(DATA_BF16, {128});
+    for (size_t i = 0; i < 64; ++i) sc.f32()[i] = i == 5 ? 16.f : 1e9f;
+    for (size_t i = 0; i < 128; ++i) ls.bf16()[i] = f32_to_bf16(0.37f);
+    struct Shape { uint32_t c, n, rows; bool fp8, scale; };
+    size_t off = 0, values = 0;
+    for (const Shape& c : {Shape{6656, 0, 22, true, false}, {6656, 0, 1, true, false}, {6656, 0, 2, true, false}, {6656, 0, 3, true, false}, {6656, 0, 22, false, false}, {6656, 0, 1, false, false},
+                           {6656, 0, 2, false, false}, {6656, 0, 3, false, false}, {5376, 5376, 7, true, false}, {3072, 2816, 9, true, true}, {2560, 2560, 5, false, true}, {2816, 2560, 4, false, false}}) {
+        const bool glimmer = c.n == 0;
+        const uint64_t C = c.c, N = glimmer ? C : c.n;
+        const TensorDataType el = c.fp8 ? DATA_F8_143 : DATA_BF16;
+        Buf x(DATA_BF16, {C, 24}), w1(DATA_BF16, {N}), w2(DATA_BF16, {N}), res(DATA_BF16, x.sizes);
+        Buf y0(DATA_BF16, x.sizes), y1(DATA_BF16, x.sizes), z0(el, x.sizes), z1(el, x.sizes);
+        for (size_t i = 0; i < x.count(); ++i) {
+            if (i % C >= N) continue;
+            x.bf16()[i] = f32_to_bf16(normal(rng) * std::exp2(float((i / C) % 11) - 5.f));
+            res.bf16()[i] = f32_to_bf16(normal(rng) * std::exp2(float((i / C) % 5) - 1.f));
+        }
+        for (size_t i = 0; i < N; ++i) { w1.bf16()[i] = f32_to_bf16(normal(rng) * 0.4f - 0.3f); w2.bf16()[i] = f32_to_bf16(normal(rng) * 0.4f + 0.2f); }
+        for (Buf* b : {&y0, &y1, &z0, &z1}) std::fill(b->bytes.begin(), b->bytes.end(), 0xa5);
+        const bool timed = glimmer && c.rows == 22;
+        std::vector<Buf*> in{&x, &w1, &res}, mine_out{&y1, &z1}, old_out{&y0, &z0};
+        if (c.scale) in.push_back(&ls);
+        in.push_back(&w2);
+        if (c.fp8) in.push_back(&sc);
+        std::string e;
+        if (glimmer) {
+            e = simulate(g, "mg_post_norm_add", {&x, &w1, &res}, {&y0}, {e1}, nullptr, false, c.rows);
+            ends += timed ? g_cycles : 0;
+            if (e.empty()) e = c.fp8 ? simulate(g, "mg_rmsnorm_fp8", {&y0, &w2, &sc}, {&z0}, {e2, 5}, nullptr, false, c.rows)
+                                     : simulate(g, "mg_rmsnorm", {&y0, &w2}, {&z0}, {e2, 1}, nullptr, false, c.rows);
+            norms += timed ? g_cycles : 0;
+        } else {
+            std::vector<uint32_t> scalars{eps};
+            if (c.fp8) scalars.push_back(5);
+            e = simulate(g, c.scale ? c.fp8 ? "ga_resnorms_fp8" : "ga_resnorms" : c.fp8 ? "ga_resnorm_fp8" : "ga_resnorm", in, old_out, scalars, nullptr, false, c.rows);
+        }
+        std::vector<uint32_t> scalars{glimmer ? e1 : eps, glimmer ? e2 : eps};
+        if (c.fp8) scalars.push_back(5);
+        const std::string name = std::string(glimmer ? "mg_resnorm" : c.scale ? "resnorm_scale" : "resnorm") + (c.fp8 ? "_fp8" : "");
+        if (e.empty()) e = simulate(g, name.c_str(), in, mine_out, scalars, nullptr, false, c.rows);
+        both += timed ? g_cycles : 0;
+        const std::string where = name + " of " + std::to_string(N) + " channels, " + std::to_string(c.rows) + " rows";
+        if (!e.empty()) return where + ": " + e;
+        if (glimmer && (y1.bytes != y0.bytes || z1.bytes != z0.bytes)) return where + " differs";
+        for (size_t i = 0; !glimmer && i < x.count(); ++i) {
+            const int32_t a = bf16_ulps(y1.bf16()[i], y0.bf16()[i]);
+            const int32_t b = c.fp8 ? std::abs(int(z1.bytes[i]) - int(z0.bytes[i])) : bf16_ulps(z1.bf16()[i], z0.bf16()[i]);
+            // a unit of the sum moves its norm by up to two
+            if (a > 1 || b > 2) return where + ", value " + std::to_string(i) + " is off by " + std::to_string(a) + " and " + std::to_string(b);
+            off += (a != 0) + (b != 0);
+            values += 2;
+        }
+    }
+    char line[256];
+    snprintf(line, sizeof(line), "cycles a row: sum %.0f + norm %.0f, together %.0f; %zu of %zu values one or two units from ga_resnorm", ends / 44.0, norms / 44.0, both / 44.0, off, values);
+    if (off * 1000 > values) return std::string("too many values differ: ") + line;
     g_note = line;
     return "";
 }
@@ -3503,11 +4478,39 @@ static const Case CASES[] = {
     {"vit_clip", case_vit_clip},
     {"ga_audio", case_ga_audio},
     {"direct_shortlist", case_direct_shortlist},
+    {"direct_gdn_grid_r2_1", [](Glue& g) { return case_direct_gdn_grid(g, 2, {1}); }},
+    {"direct_gdn_grid_r2_1_slot", [](Glue& g) { return case_direct_gdn_grid(g, 2, {1}, 1); }},
+    {"direct_gdn_grid_r2_2", [](Glue& g) { return case_direct_gdn_grid(g, 2, {2}); }},
+    {"direct_gdn_grid_r2_4", [](Glue& g) { return case_direct_gdn_grid(g, 2, {4}); }},
+    {"direct_gdn_grid_r2_8", [](Glue& g) { return case_direct_gdn_grid(g, 2, {8}); }},
+    {"direct_gdn_grid_r2_16", [](Glue& g) { return case_direct_gdn_grid(g, 2, {16}); }},
+    {"direct_gdn_grid_r2_32", [](Glue& g) { return case_direct_gdn_grid(g, 2, {32}); }},
+    {"direct_gdn_grid_r2_64", [](Glue& g) { return case_direct_gdn_grid(g, 2, {64}); }},
+    {"direct_gdn_grid_r2_mix", [](Glue& g) { return case_direct_gdn_grid(g, 2, {1, 8, 32, 2, 16, 64, 4, 3, 1, 5}); }},
+    {"direct_gdn_grid_r2_cross", [](Glue& g) { return case_direct_gdn_grid(g, 2, {13, 64, 7, 128, 16, 32}); }},
+    {"direct_gdn_grid_r2_wide", [](Glue& g) { return case_direct_gdn_grid(g, 2, {128, 8, 64}); }},
+    {"direct_gdn_grid_r3_wide", [](Glue& g) { return case_direct_gdn_grid(g, 3, {128, 8, 64}); }},
+    {"direct_gdn_chunks_r2", [](Glue& g) { return case_direct_gdn_chunks(g, 2); }},
+    {"direct_gdn_chunks_r3", [](Glue& g) { return case_direct_gdn_chunks(g, 3); }},
+    {"direct_gdn_operands_r2", [](Glue& g) { return case_direct_gdn_operands(g, 2); }},
+    {"direct_gdn_operands_r3", [](Glue& g) { return case_direct_gdn_operands(g, 3); }},
+    {"direct_gdn_grid_r3_1", [](Glue& g) { return case_direct_gdn_grid(g, 3, {1}); }},
+    {"direct_gdn_grid_r3_2", [](Glue& g) { return case_direct_gdn_grid(g, 3, {2}); }},
+    {"direct_gdn_grid_r3_4", [](Glue& g) { return case_direct_gdn_grid(g, 3, {4}); }},
+    {"direct_gdn_grid_r3_8", [](Glue& g) { return case_direct_gdn_grid(g, 3, {8}); }},
+    {"direct_gdn_grid_r3_16", [](Glue& g) { return case_direct_gdn_grid(g, 3, {16}); }},
+    {"direct_gdn_grid_r3_32", [](Glue& g) { return case_direct_gdn_grid(g, 3, {32}); }},
+    {"direct_gdn_grid_r3_64", [](Glue& g) { return case_direct_gdn_grid(g, 3, {64}); }},
+    {"direct_gdn_grid_r3_mix", [](Glue& g) { return case_direct_gdn_grid(g, 3, {1, 8, 32, 2, 16, 64, 4, 3, 1, 5}); }},
+    {"direct_gdn_grid_r3_cross", [](Glue& g) { return case_direct_gdn_grid(g, 3, {13, 64, 7, 128, 16, 32}); }},
+    {"direct_row_list", case_direct_row_list},
     {"direct_gdn_commit", case_direct_gdn_commit},
     {"direct_gdn_block", case_direct_gdn_block},
     {"direct_gdn_block_replay", case_direct_gdn_block_replay},
-    {"direct_rows_group", case_direct_rows_group}, {"direct_rows_share", case_direct_rows_share},
+    {"direct_rows_share", case_direct_rows_share},
     {"direct_ik_act", case_direct_ik_act},
+    {"direct_row_cat", case_direct_row_cat},
+    {"direct_ids8", case_direct_ids8},
     {"direct_ik_act_fp8", case_direct_ik_act_fp8},
     {"direct_mcomb_pieces_fp8", case_direct_mcomb_pieces_fp8},
     {"ik_bank_fp8", case_ik_bank_fp8},
@@ -3528,11 +4531,14 @@ static const Case CASES[] = {
     {"moe_ar_expandd", [](Glue& g) { return case_moe_ar_expand(g, true); }},
     {"moe_hot", case_moe_hot},
     {"mg_sigmoid", case_mg_sigmoid},
+    {"attn_out", case_attn_out},
+    {"resnorm", case_resnorm},
     {"mg_logit_softcap", case_mg_logit_softcap},
     {"attn_cols_exp", case_attn_cols_exp},
     {"attn_cols_tail", case_attn_cols_tail},
     {"attn_vpair", case_attn_vpair},
     {"attn_softmax8", case_attn_softmax8},
+    {"draft_tree", case_draft_tree},
     {"draft_fp8", case_draft_fp8},
     {"attn_vnat8", case_attn_vnat8},
     {"attn_softmax16_fp8", case_attn_softmax16_fp8},
@@ -4038,6 +5044,13 @@ static const Case CASES[] = {
           }
           return std::string();
       }},
+    {"hc_comb_normp", [](Glue& g) { return case_hc_comb_normp(g, false); }},
+    {"hc_comb_normp_fp8", [](Glue& g) { return case_hc_comb_normp(g, true); }},
+    {"hc_mix", case_hc_mix},
+    {"moe_combp", case_moe_combp},
+    {"moe_routed", case_moe_routed},
+    {"qsa_gatherp", case_qsa_gatherp},
+    {"qsa_near", case_qsa_near},
     {"qsa_select", [](Glue& g) { return case_qsa_select(g, false); }},
     {"qsa_select_wide", [](Glue& g) { return case_qsa_select(g, true); }},
     {"k8v4_roundtrip", [](Glue& g) -> std::string {
@@ -4493,12 +5506,20 @@ int main(int argc, char** argv) {
         fprintf(stderr, "\n");
         return 2;
     }
-    int failed = 0, ran = 0;
+    // Every case runs in a process of its own, a few beside one another: the simulator uses one thread.
+    int failed = 0, ran = 0, open = 0;
+    const int most = std::max(1, std::min(16, int(std::thread::hardware_concurrency())));
+    auto wait_one = [&] { int status = 0; if (wait(&status) > 0) { --open; failed += !WIFEXITED(status) || WEXITSTATUS(status) != 0; } };
+    fflush(stdout);
     for (const gsim::Case& c : gsim::CASES) {
         bool want = argc == 2;
         for (int i = 2; i < argc; ++i) want |= c.name == std::string(argv[i]);
         if (!want) continue;
         ++ran;
+        if (open == most) wait_one();
+        const pid_t child = fork();
+        if (child < 0) { perror("sim_check: fork"); return 2; }
+        if (child > 0) { ++open; continue; }
         gsim::g_cycles = 0;
         gsim::g_note.clear();
         std::string e = c.run(glue);
@@ -4506,8 +5527,10 @@ int main(int argc, char** argv) {
             printf("%-16s pass (%u simulated cycles%s%s)\n", c.name, gsim::g_cycles, gsim::g_note.empty() ? "" : "; ",
                    gsim::g_note.c_str());
         else printf("%-16s FAIL: %s\n", c.name, e.c_str());
-        failed += !e.empty();
+        fflush(stdout);
+        _exit(!e.empty());
     }
+    while (open) wait_one();
     printf("sim_check: %d of %d cases passed\n", ran - failed, ran);
     return failed || !ran ? 1 : 0;
 }

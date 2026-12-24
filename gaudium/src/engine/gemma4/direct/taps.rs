@@ -26,7 +26,7 @@ fn model(d: &G4Dims) -> TapModel {
 pub(super) fn plan(d: &G4Dims, ctx: u32, lanes: u64, rows: u32, probes: Option<&Path>, profile: bool) -> Result<Option<DirectPlan>, String> {
     let steps = if lanes > 1 { Lanes { count: lanes, rows: lanes * u64::from(rows) } } else { Lanes::ONE };
     let plan = DirectPlan::for_lanes(model(d), u64::from(ctx), steps, probes)?;
-    stock::require_profile(plan.is_some(), profile)?;
+    stock::require_profile(plan.as_ref(), profile, "--direct-nic")?;
     if plan.is_some() && rows as usize > MAX_GROUP {
         return Err(format!("Gemma 4 Direct reads its step taps for up to {} drafts a step, not {}", MAX_GROUP - 1, rows - 1));
     }

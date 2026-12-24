@@ -495,12 +495,12 @@ pub(super) fn takes_taps(cfg: &ServerConfig, id: &str) -> bool {
 
 /// No model has them that embeds texts, and so far Inkling 2 has none. One of the Qwen3 family that
 /// routes experts has them with the images `GAUDIUM_DIRECT_ROUTED_PROFILE` names (`staged`): its own
-/// MME image, and beside it the NIC image the others take from `--direct-nic`. Several lanes have them
-/// on Gemma 4, Muse Glimmer and a dense Qwen3 model.
+/// MME image, and beside it the NIC image the others take from `--direct-nic`. It has one lane alone;
+/// every other family has them with several too.
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 fn has_taps(family: ModelFamily, lanes: u64, embeds: bool, staged: bool) -> bool {
-    use ModelFamily::{Gemma4, Inkling2, MuseGlimmer, Qwen3, Qwen35Dense, Qwen35Moe};
-    !embeds && family != Inkling2 && (staged || family != Qwen35Moe) && (lanes == 1 || matches!(family, Gemma4 | MuseGlimmer | Qwen3 | Qwen35Dense))
+    use ModelFamily::{Gemma4, Inkling2, MuseGlimmer, Qwen3, Qwen35Dense, Qwen35Moe, Qwen4Moe};
+    !embeds && family != Inkling2 && (staged || family != Qwen35Moe) && (lanes == 1 || matches!(family, Gemma4 | MuseGlimmer | Qwen3 | Qwen35Dense | Qwen4Moe))
 }
 
 /// The staged NIC profile the worker of `id` opens, where the server has one (`nic`).
@@ -540,14 +540,15 @@ fn resolve_embedding(
     Ok(())
 }
 
-/// An alias whose owner runs its target alone, on one lane, and reads text only.
-// TODO(rusty-bends-overhaul): such an alias has one lane, no drafter and no images.
+/// An alias whose owner reads text only and drafts with nothing but the checkpoint's own drafter
+/// (`--draft-model <id>=mtp`), on every one of its lanes.
+// TODO(rusty-bends-overhaul): such an alias has 1 to 64 lanes, no drafter from another folder and no images.
 fn resolve_plain(own: &mut super::super::ModelRunOptions, parallel: u64, seeded: bool) -> Result<(), String> {
-    if parallel != 1 {
-        return Err("serves one lane so far (--parallel <id>=1)".into());
+    if !(1..=64).contains(&parallel) {
+        return Err("serves 1 to 64 lanes (--parallel <id>=<n>)".into());
     }
-    if seeded || own.draft_model.is_some() || own.own_mtp {
-        return Err("runs without a drafter so far".into());
+    if seeded || own.draft_model.is_some() {
+        return Err("drafts with the checkpoint's own drafter alone (--draft-model <id>=mtp)".into());
     }
     if own.ple_tier.is_some() || own.pooling.is_some() || own.embed_batch.is_some()
         || own.vision_device.is_some() || own.vision_patches.is_some_and(|n| n > 0)
@@ -715,7 +716,8 @@ fn prepare(cfg: &mut ServerConfig, owners: PerFamily<Option<&DirectAliases<'_>>>
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn log_prefill_commit(q4: &[String]) -> Result<(), String> {
     use crate::engine::qwen4::direct;
-    if direct::prefill_commit_env()? {
+    // (a server without such an alias hears of it only where somebody set the variable)
+    if direct::prefill_commit_env()? && (!q4.is_empty() || direct::prefill_commit_asked()?) {
         eprintln!("[server] {}=1 applies to: {}", direct::PREFILL_COMMIT_ENV,
             if q4.is_empty() { "no alias".into() } else { q4.join(", ") });
     }
@@ -890,7 +892,7 @@ pub(in crate::server) fn routes_of(
                 spec.moe_routed = true;
                 let plan = Qwen3Config { lanes: par, max_ctx: req_ctx, ..plan };
                 direct::resolve_formats(&plan, &mut spec).map_err(|e| format!("Direct alias {id}: {e}"))?;
-                let bytes = direct::batch_worker::plan_report(&plan, &spec).map(|(_, bytes)| bytes);
+                let bytes = direct::batch_worker::plan_report(&plan, &spec, profile.is_some()).map(|(_, bytes)| bytes);
                 routes.insert(
                     id.clone(),
                     Route::planned(id, bytes, |bytes| Route::Q4Batch {
@@ -1419,7 +1421,7 @@ mod tests {
         assert_eq!([(true, true), (true, false), (false, true)].map(|(direct, taps)| super::super::probes_of(direct, taps).is_ok()), [true, false, false]);
         // several lanes
         let four: Vec<_> = [Qwen35Dense, Qwen35Moe, Qwen4Moe, MuseGlimmer, Gemma4].into_iter().filter(|&f| has_taps(f, 4, false, true)).collect();
-        assert_eq!(four, [Qwen35Dense, MuseGlimmer, Gemma4]);
+        assert_eq!(four, [Qwen35Dense, Qwen4Moe, MuseGlimmer, Gemma4]);
     }
 
     #[test]
@@ -1449,6 +1451,22 @@ mod tests {
             let mut own = ModelRunOptions::default();
             refused(&mut own);
             assert!(resolve_embedding(&mut own, 1, false, None).is_err());
+        }
+    }
+
+    /// An Inkling 2 alias runs one lane or several, alone or with the checkpoint's own drafter.
+    #[test]
+    fn an_inkling_alias_drafts_with_its_own_drafter_alone() {
+        use super::super::super::ModelRunOptions;
+        for own_mtp in [false, true] {
+            let mut own = ModelRunOptions { own_mtp, ..Default::default() };
+            resolve_plain(&mut own, 1, false).unwrap();
+            resolve_plain(&mut own, 4, false).unwrap();
+            assert_eq!((own.own_mtp, own.vision_patches), (own_mtp, Some(0)));
+            assert!(resolve_plain(&mut own, 1, true).unwrap_err().contains("own drafter alone"));
+            assert!([0, 65].iter().all(|&n| resolve_plain(&mut own, n, false).unwrap_err().contains("1 to 64 lanes")));
+            own.draft_model = Some("draft".into());
+            assert!(resolve_plain(&mut own, 1, false).is_err());
         }
     }
 

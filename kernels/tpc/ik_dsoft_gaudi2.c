@@ -12,10 +12,10 @@
 //                       host checks that the ring holds them beside every row a pass writes ahead of the anchor)
 //  ring == 0: chunk ch covers positions [ch C, ch C + C); the row sees its keys at positions lo .. p - 1
 //  A set a row sees nothing of gets m = -1e30, s = 0, P = 0.
-//  index space {R (B + G)}: point pp = b R + row.   scalars: T, which, ring, scale (f32 bits).   C <= 4096, a multiple of 128.
+//  index space {R (B + G)}: point pp = b R + row.   scalars: T, which, ring, scale (f32 bits).   C <= 8192, a multiple of 128.
 #include "ik_common.h"
 #define NEG (-1.0e30f)
-__local__ float64 XV[64];   // one row's masked logits
+__local__ float64 XV[128];  // one row's masked logits
 
 void main(tensor sc, tensor sb, tensor ctl, tensor Pc, tensor Pb, tensor stats, int T, int which, int ring, int scale_bits)
 {

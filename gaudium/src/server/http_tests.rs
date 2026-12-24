@@ -78,15 +78,20 @@ struct ScriptedTier {
     launch: usize,
     poisoned: bool,
     drop_teardown_err: Option<String>,
+    /// Tells the test that the engine closes, and waits for it.
+    drop_gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     teardown_slot: Arc<Mutex<Option<String>>>,
 }
 
 impl Drop for ScriptedEngine {
     fn drop(&mut self) {
-        let (err, slot) = {
+        let (err, slot, gate) = {
             let mut tier = self.tier.lock().unwrap();
-            (tier.drop_teardown_err.take(), Arc::clone(&tier.teardown_slot))
+            (tier.drop_teardown_err.take(), Arc::clone(&tier.teardown_slot), tier.drop_gate.take())
         };
+        if let Some((closes, go)) = gate {
+            let _ = (closes.send(()), go.recv());
+        }
         if let Some(err) = err {
             *slot.lock().unwrap() = Some(err);
         }
@@ -515,6 +520,7 @@ fn harness_with(
             pooling: None,
             embeddings: false,
             switch_hold_secs: 0,
+            exit_on_card_fault: None,
         },
         models: vec![model("tags", chat::TEST_TEMPLATE, None)],
         slot: Mutex::new(EngineSlot {
@@ -574,6 +580,7 @@ fn harness_with(
         ),
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
         turn: super::turn_prefill::TurnPrefill::default(),
+        fault_exit: Default::default(),
         files: None,
         batches: None,
     });
@@ -1437,6 +1444,7 @@ fn model_harness_edit(
         insight_ctx: Mutex::new(insight::Contexts::default()),
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
         turn: super::turn_prefill::TurnPrefill::default(),
+        fault_exit: Default::default(),
         files: None,
         batches: None,
     });
@@ -1596,6 +1604,7 @@ fn media_harness(max_patches: u64, max_tokens: u64, audio: Option<audio_in::Audi
         insight_ctx: Mutex::new(insight::Contexts::default()),
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
         turn: super::turn_prefill::TurnPrefill::default(),
+        fault_exit: Default::default(),
         files: None,
         batches: None,
     });
@@ -2748,6 +2757,7 @@ fn served_engine_configuration_follows_the_server_options() {
         pooling: None,
         embeddings: false,
         switch_hold_secs: 0,
+        exit_on_card_fault: None,
     };
     // a DSpine drafter: the adaptive pair of widths, the model's precision and cache
     let (q, drafter) = engine_config_of(&cfg, "a", Path::new("/models/Target"), 131_072);
@@ -3796,6 +3806,7 @@ fn vision_tower_follows_the_checkpoint_the_drafter_and_the_options() {
         pooling: None,
         embeddings: false,
         switch_hold_secs: 0,
+        exit_on_card_fault: None,
     };
     // plain decode and the drafters that passed the vision suite on this (dense) family: the
     // server-wide tower
@@ -4016,6 +4027,7 @@ fn the_context_budget_is_split_once_over_the_parallel_slots() {
         pooling: None,
         embeddings: false,
         switch_hold_secs: 0,
+        exit_on_card_fault: None,
         batches: Default::default(),
     };
     // (id, total, slots, per slot): the server-wide budget over four slots, a model's own
@@ -4042,17 +4054,17 @@ fn the_context_budget_is_split_once_over_the_parallel_slots() {
     // that serves its four lanes splits the budget; one that falls back to one lane (Gemma 4
     // with a DSpine drafter, which has no batched steps there) keeps all of it; a Direct alias
     // serves the lanes asked (its route refuses what it cannot run), one lane keeping the whole
-    // budget.
+    // budget. The graph engine stops at 16 lanes, and gives each its share of all.
     let mut cfg = cfg;
     let draft = dir.join("plain-drafter");
     let g4 = dir.join("g4");
     std::fs::create_dir_all(&g4).unwrap();
     std::fs::write(g4.join("config.json"), crate::engine::gemma4::tests::b31_config()).unwrap();
-    cfg.models = ["lanes", "fallback", "direct1", "direct4"]
+    cfg.models = ["lanes", "fallback", "most", "direct1", "direct4", "direct32"]
         .iter()
         .map(|id| ModelSpecEntry {
             id: (*id).into(),
-            dir: if *id == "fallback" { g4.clone() } else { dir.clone() },
+            dir: if matches!(*id, "fallback" | "most" | "direct32") { g4.clone() } else { dir.clone() },
         })
         .collect();
     cfg.per_model = vec![
@@ -4072,12 +4084,22 @@ fn the_context_budget_is_split_once_over_the_parallel_slots() {
                 o.draft_model = Some(draft.clone())
             }),
         ),
+        ("most".into(), opt(&|o| o.parallel = Some(32))),
+        (
+            "direct32".into(),
+            opt(&|o| {
+                o.direct_family = Some(ModelFamily::Gemma4);
+                o.parallel = Some(32)
+            }),
+        ),
     ];
     for (id, lanes, per) in [
         ("lanes", 4, 131_072),
         ("fallback", 1, 524_288),
+        ("most", 16, 32_768),
         ("direct1", 1, 524_288),
         ("direct4", 4, 131_072),
+        ("direct32", 32, 16_384),
     ] {
         let mdir = &cfg.models.iter().find(|m| m.id == id).unwrap().dir;
         let spec = ModelText::open(mdir).unwrap().spec().unwrap();
@@ -4087,7 +4109,8 @@ fn the_context_budget_is_split_once_over_the_parallel_slots() {
         assert_eq!(served, crate::engine::clamp_ctx_to_model(per, mdir, crate::engine::rope::RopeScaling::Auto), "{id}: admission and the advertised context");
         let (engine, _) = engine_config_of(&cfg, id, mdir, served);
         assert_eq!(engine.max_ctx, served, "{id}: the memory plan");
-        if !id.starts_with("direct") {
+        // (the route of "direct4" refuses its drafter)
+        if id != "direct4" {
             assert_eq!(served_lanes(&cfg, id, &spec).0 as u64, lanes, "{id}: the lanes served");
             assert_eq!(engine.lanes, lanes, "{id}: the engine starts that many lanes");
         }
@@ -4727,6 +4750,7 @@ fn lane_harness_family(n: usize, family: ModelFamily) -> Harness {
         ),
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
         turn: super::turn_prefill::TurnPrefill::default(),
+        fault_exit: Default::default(),
         files: None,
         batches: None,
     });
@@ -4887,6 +4911,35 @@ fn poisoned_lane_engine_is_dropped_without_reuse() {
     assert!(dropped, "poisoned lane engine was not discarded from slot");
 }
 
+/// A request that comes while the engine closes behind another one's failure had no part in it: the model is
+/// loaded again for it, unless the card must stay closed.
+#[test]
+fn a_request_beside_a_failed_one_waits_for_the_next_load() {
+    for teardown in [None, Some("injected synDeviceRelease failure".to_string())] {
+        // (its model has no files, so the load itself is what the second request is told of)
+        let (h, told) = (Arc::new(lane_harness(2)), teardown.clone().unwrap_or("no config.json".into()));
+        let (closes, closing) = std::sync::mpsc::channel();
+        let (go, gate) = std::sync::mpsc::channel();
+        {
+            let mut t = h.tier.lock().unwrap();
+            (t.poisoned, t.drop_teardown_err, t.drop_gate) = (true, teardown, Some((closes, gate)));
+        }
+        let ask = || thread::spawn({ let h = Arc::clone(&h); move || h.chat("") });
+        let failed = ask();
+        closing.recv_timeout(Duration::from_secs(10)).unwrap();
+        let beside = ask();
+        let t0 = Instant::now();
+        while h.state.lanes.oldest(0).is_none() {
+            assert!(t0.elapsed() < Duration::from_secs(10), "the second request never waited");
+            thread::sleep(Duration::from_millis(2));
+        }
+        go.send(()).unwrap();
+        assert_ne!(failed.join().unwrap().0, 200);
+        let (status, reply) = beside.join().unwrap();
+        assert!(status == 503 && reply.dump().contains(&told), "{status} {}", reply.dump());
+    }
+}
+
 #[test]
 fn failed_teardown_blocks_subsequent_card_reuse() {
     let h = Arc::new(lane_harness(2));
@@ -4914,6 +4967,13 @@ fn failed_teardown_blocks_subsequent_card_reuse() {
     assert!(s.admin_parked);
     assert!(matches!(s.lifecycle, Lifecycle::Failed(ref why) if why.contains("injected synDeviceRelease failure")));
     drop(s);
+    // The next request and the state of the engine say in words what to do.
+    let said = "the card is closed after a fault; restart the server (";
+    let (status, reply) = h.chat("");
+    assert!(status == 503 && reply.dump().contains(said), "{status} {}", reply.dump());
+    let state = json::parse_json(&h.get("/gaudium/engine").1).unwrap();
+    assert_eq!(self::s(&state, &["state"]), "failed");
+    assert!(self::s(&state, &["last_error"]).starts_with(said), "{}", state.dump());
 
     let err = h
         .state
@@ -4922,6 +4982,72 @@ fn failed_teardown_blocks_subsequent_card_reuse() {
         })
         .unwrap_err();
     assert!(err.contains("injected synDeviceRelease failure"), "{err}");
+}
+
+/// A server with `--exit-on-card-fault dir` whose engine fails and does not close.
+fn faulty(dir: Option<&Path>) -> Harness {
+    let mut h = harness();
+    Arc::get_mut(&mut h.state).unwrap().cfg.exit_on_card_fault = dir.map(Path::to_path_buf);
+    let mut t = h.tier.lock().unwrap();
+    (t.poisoned, t.drop_teardown_err) = (true, Some("injected device failure".into()));
+    drop(t);
+    h
+}
+
+#[test]
+fn only_a_server_told_so_leaves_behind_a_card_fault_and_not_a_third_time() {
+    let dir = std::env::temp_dir().join(format!("gaudium-exit-decision-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (told, leaves) in [(false, false), (true, true), (true, true), (true, false)] {
+        let h = faulty(told.then_some(&dir));
+        assert!(!h.state.fault_exit.due());
+        assert_ne!(h.chat("").0, 200);
+        assert_eq!(h.state.fault_exit.due(), leaves);
+        // Until it is gone, and where it stays, it tells the reason.
+        let (status, reply) = h.chat("");
+        let said = "the card is closed after a fault; restart the server (";
+        assert!(status == 503 && reply.dump().contains(said), "{status} {}", reply.dump());
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The server of the test below, in a process of its own: its shutdown ends the process.
+#[test]
+fn leaving_server_peer() {
+    let Some(dir) = std::env::var_os("FAULT_EXIT_TEST").map(PathBuf::from) else { return };
+    let h = faulty(Some(&dir));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = thread::spawn(move || {
+        let mut c = TcpStream::connect(addr).unwrap();
+        let body = r#"{"messages":[{"role":"user","content":"Hi"}]}"#;
+        write!(c, "POST /v1/chat/completions HTTP/1.1\r\nHost: test\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut reply = String::new();
+        c.read_to_string(&mut reply).unwrap();
+        reply
+    });
+    super::accept_requests(&h.state, &listener);
+    let reply = client.join().unwrap();
+    assert!(reply.contains("no scripted reply"), "{reply}");
+    assert_eq!(super::fault_exit::exit_code(), None);
+    h.state.fault_exit.begin();
+    assert!(crate::signals::term_requested());
+    std::process::exit(super::fault_exit::exit_code().unwrap());
+}
+
+#[test]
+fn a_server_that_leaves_answers_first_and_ends_with_its_own_code() {
+    let dir = std::env::temp_dir().join(format!("gaudium-exit-code-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "--nocapture", concat!(module_path!(), "::leaving_server_peer").strip_prefix("gaudium::").unwrap()])
+        .env("FAULT_EXIT_TEST", &dir)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(super::fault_exit::EXIT_CODE), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("exit 1 of at most 2"), "{out:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -5158,6 +5284,7 @@ fn failed_eager_prepare_teardown_blocks_subsequent_opens() {
         ),
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
         turn: super::turn_prefill::TurnPrefill::default(),
+        fault_exit: Default::default(),
         files: None,
         batches: None,
     });
@@ -5291,6 +5418,7 @@ fn failed_engine_drop_with_card_queue_keeps_lock_stuck_without_unlocking() {
         ),
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
         turn: super::turn_prefill::TurnPrefill::default(),
+        fault_exit: Default::default(),
         files: None,
         batches: None,
     });
@@ -6405,6 +6533,7 @@ fn inkling2_server_mtp_config_reflects_updated_block_and_defers_default_width_to
         pooling: None,
         embeddings: false,
         switch_hold_secs: 0,
+        exit_on_card_fault: None,
     };
     let (q, drafter) = engine_config_of(&cfg, "ik", &dir.0, 8192);
     assert!(drafter.is_none());
@@ -6534,6 +6663,7 @@ fn qwen4_moe_server_planning_defaults_routed_and_skips_chain_lookup() {
         pooling: None,
         embeddings: false,
         switch_hold_secs: 0,
+        exit_on_card_fault: None,
     };
     let (q, drafter) = engine_config_of(&cfg, "q4", &dir, 8192);
     assert_eq!(drafter.as_deref(), Some(draft_dir.as_path()));
@@ -8952,6 +9082,7 @@ fn served_lanes_for_gemma4_matches_engine_rules() {
         pooling: None,
         embeddings: false,
         switch_hold_secs: 0,
+        exit_on_card_fault: None,
     };
     // K=0 Gemma 4 admits lanes.
     assert_eq!(served_lanes(&cfg, "g4", &g4_text), (4, None));
@@ -9504,6 +9635,7 @@ fn moe_parallel_lanes_defaults_vision_and_cache_tiers() {
         pooling: None,
         embeddings: false,
         switch_hold_secs: 0,
+        exit_on_card_fault: None,
     };
     for id in [
         "moe-default",
@@ -9654,6 +9786,7 @@ fn inkling2_server_lanes_agree_with_engine_and_offcard_build() {
         pooling: None,
         embeddings: false,
         switch_hold_secs: 0,
+        exit_on_card_fault: None,
     };
 
     // K=0 Inkling 2 takes requested lanes cleanly without needing --moe-lanes.
@@ -9833,4 +9966,54 @@ fn the_context_picker_offers_the_cards_yarn_context_and_a_direct_owners_limit() 
     assert_eq!(super::context::with(&cfg, "q38-direct", 262_144 + KV_CHUNK).map(|(_, n)| n), Ok(262_144 + KV_CHUNK));
     assert!(super::context::with(&cfg, "q38-direct", 1_048_576 + KV_CHUNK).is_err());
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A sampler field out of its range is the request's own error on every route: it is told so by name, and
+/// no engine, lane or load sees the request.
+#[test]
+fn a_sampler_field_out_of_range_never_reaches_an_engine() {
+    for h in [harness(), lane_harness(2)] {
+        h.state.slot.lock().unwrap().engine = None;
+        let ask = r#""messages":[{"role":"user","content":"hi"}],"max_tokens":4"#;
+        for (path, body, field) in [
+            ("/v1/chat/completions", format!(r#"{{{ask},"top_p":1.5}}"#), "top_p"),
+            ("/v1/chat/completions", format!(r#"{{{ask},"stream":true,"temperature":1e-40}}"#), "temperature"),
+            ("/v1/chat/completions", format!(r#"{{{ask},"min_p":-0.1}}"#), "min_p"),
+            ("/v1/chat/completions", format!(r#"{{{ask},"repetition_penalty":0}}"#), "repetition_penalty"),
+            ("/v1/completions", r#"{"prompt":"hi","temperature":-0.5}"#.into(), "temperature"),
+            ("/v1/completions", r#"{"prompt":"hi","top_k":1e999}"#.into(), "top_k"),
+            ("/v1/messages", format!(r#"{{{ask},"top_p":1.01}}"#), "top_p"),
+            ("/v1/responses", r#"{"input":"hi","top_p":-1}"#.into(), "top_p"),
+        ] {
+            let (status, reply) = h.post(path, &body);
+            assert_eq!(status, 400, "{path} {body}: {reply}");
+            assert!(reply.contains(&format!("'{field}' must be")), "{path} {body}: {reply}");
+        }
+        assert!(h.prompts.lock().unwrap().is_empty());
+    }
+}
+
+/// What ordinary clients send in these fields is served on every route, however they write "none".
+#[test]
+fn the_ways_clients_leave_a_sampler_field_out_are_served() {
+    let h = harness();
+    let asked = [
+        ("/v1/chat/completions", r#""messages":[{"role":"user","content":"hi"}],"max_tokens":4"#),
+        ("/v1/completions", r#""prompt":"hi","max_tokens":4"#),
+        ("/v1/messages", r#""messages":[{"role":"user","content":"hi"}],"max_tokens":4"#),
+        ("/v1/responses", r#""input":"hi","max_output_tokens":4"#),
+    ];
+    for (path, ask) in asked {
+        for fields in [
+            r#""temperature":0,"top_p":1,"top_k":-1,"min_p":0,"seed":-1"#,
+            r#""temperature":2.0,"top_p":1.0,"top_k":0,"min_p":0.0,"seed":null"#,
+            r#""temperature":1,"top_p":0,"top_k":40.0,"min_p":1,"seed":3.0"#,
+            r#""temperature":null,"top_p":null,"top_k":null,"min_p":null,"seed":-1234"#,
+        ] {
+            h.script("Answer.");
+            let (status, reply) = h.post(path, &format!("{{{ask},{fields}}}"));
+            assert_eq!(status, 200, "{path} {fields}: {reply}");
+        }
+    }
+    assert_eq!(h.prompts.lock().unwrap().len(), 16);
 }

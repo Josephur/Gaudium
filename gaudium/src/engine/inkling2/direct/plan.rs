@@ -8,13 +8,15 @@
 //! and the tile.
 
 use super::bind::{self, up};
-use super::lower;
+use super::{draft, lower};
 use crate::engine::inkling2::{
     build_embed_graph, build_final_graph, build_head_graph, is_hist_name, is_kv_name,
-    is_prefill_special, is_weight_name, source_buffers_keep, try_build_app_graph, try_build_step_graph, IkDims,
+    is_prefill_special, is_weight_name, source_buffers_keep, try_build_app_graph, try_build_lanes_step_graph, try_build_step_graph, IkDims,
     CURSOR_BYTES, IK_CHUNK, PF_DUMMIES,
 };
 use crate::engine::direct_experts::{pieces, routes};
+use crate::engine::direct_lanes::LaneKeep;
+use crate::engine::direct_owner;
 use crate::engine::direct_prefix::Kept;
 use crate::engine::mem_report::MemReport;
 use crate::synapse::graph::GraphBuilder;
@@ -44,6 +46,12 @@ pub(crate) struct Plan {
     pub scratch: u64,
     /// One instruction window per kernel text, and the route words and run tables.
     pub code: u64,
+    /// The lanes of a load of several, and what they keep of their prompts.
+    pub lanes: usize,
+    pub keep: LaneKeep,
+    /// Bytes of the positions lanes keep and of the places of parked prompts.
+    pub kept: u64,
+    pub park: u64,
     /// Every persistent buffer by name with its bytes (the arena allocates exactly these).
     pub buffers: BTreeMap<String, u64>,
 }
@@ -71,6 +79,97 @@ pub(crate) fn chunks(d: &IkDims, max_ctx: u64) -> u64 {
     max_ctx.div_ceil(d.chunk)
 }
 
+/// What a named buffer of a load is, which decides how it is counted, kept and cleared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Class {
+    /// Weights and tables, the drafter's too.
+    Weight,
+    /// Rows a prompt only appends: they grow with the context.
+    Cache,
+    /// Rings and histories, which later rows overwrite.
+    Ring,
+    /// What a step computes again.
+    Act,
+    /// The rings and histories behind a position of a prompt that a lane keeps.
+    Kept,
+    /// The first rows of the caches, of a prompt parked beside the lanes.
+    Park,
+}
+
+/// The place `name` belongs to and what it is called there: of lane 3, `s3_A7_kring` is `A7_kring`.
+/// The buffers of a load of one lane, which read the prompts of all, have no place.
+// TODO(rusty-bends-overhaul): of(place_name(p, n)) == (Some(p), n), and no buffer of a graph of one
+// lane has a place.
+pub(crate) fn of(name: &str) -> (Option<Place>, &str) {
+    fn split<'a>(name: &'a str, at: &str) -> Option<(usize, &'a str)> {
+        let (i, n) = name.strip_prefix(at)?.split_once('_')?;
+        Some((i.parse().ok()?, n))
+    }
+    match (split(name, "s"), split(name, "park")) {
+        (Some((i, n)), _) => (Some(Place::Lane(i)), n),
+        (_, Some((i, n))) => (Some(Place::Shelf(i)), n),
+        _ => (None, name),
+    }
+}
+
+/// A set of caches beside those the prompts are read on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Place {
+    Lane(usize),
+    /// A prompt parked beside the lanes.
+    Shelf(usize),
+}
+
+impl Place {
+    /// What buffer `name` is called here.
+    pub(crate) fn name(self, name: &str) -> String {
+        match self {
+            Place::Lane(i) => format!("s{i}_{name}"),
+            Place::Shelf(i) => format!("park{i}_{name}"),
+        }
+    }
+}
+
+/// The buffer of kept position `i`.
+pub(crate) fn kept_name(i: u64) -> String {
+    format!("kept{i}")
+}
+
+/// What the drafter's next block starts from, which a pass of the model leaves.
+pub(crate) const CARRY: &str = "mt_c3";
+
+/// Whether every lane has a buffer `name` of its own: what one step leaves for the next, and what
+/// the host writes for it.
+pub(crate) fn of_lane(d: &IkDims, name: &str) -> bool {
+    matches!(class(d, name), Class::Cache | Class::Ring) || name == CARRY || (HOST_WORDS.contains(&name) && name != READOUT)
+}
+
+/// The class of buffer `name` of a load of `d`.
+// TODO(rusty-bends-overhaul): every buffer a step reads that an earlier step wrote is a Cache or a
+// Ring.
+pub(crate) fn class(d: &IkDims, name: &str) -> Class {
+    let name = match of(name) {
+        (Some(Place::Shelf(_)), _) => return Class::Park,
+        (_, name) => name,
+    };
+    if name.strip_prefix("kept").is_some_and(|i| i.parse::<u64>().is_ok()) {
+        return Class::Kept;
+    }
+    if let Some(layer) = name.strip_prefix("mts_L").and_then(|n| n.split('_').next()?.parse::<usize>().ok()) {
+        let window = d.drafter.as_ref().and_then(|c| c.local.get(layer).copied());
+        return if window == Some(false) { Class::Cache } else { Class::Ring };
+    }
+    if is_weight_name(name) || name.starts_with("mtw_") {
+        Class::Weight
+    } else if is_kv_name(name) && !name.ends_with("ring") {
+        Class::Cache
+    } else if is_kv_name(name) || is_hist_name(name) {
+        Class::Ring
+    } else {
+        Class::Act
+    }
+}
+
 fn add(a: u64, b: u64) -> Result<u64, String> {
     a.checked_add(b).ok_or_else(|| "Inkling 2 Direct plan overflows u64".to_string())
 }
@@ -78,7 +177,7 @@ fn add(a: u64, b: u64) -> Result<u64, String> {
 impl Plan {
     /// All bytes the load allocates in its arena.
     pub(crate) fn total(&self) -> Result<u64, String> {
-        [self.weights, self.kv, self.rings, self.acts, self.scratch, self.code]
+        [self.weights, self.kv, self.rings, self.acts, self.scratch, self.code, self.kept, self.park]
             .into_iter()
             .try_fold(0, add)?
             .checked_next_multiple_of(4096)
@@ -94,25 +193,30 @@ impl Plan {
     /// bytes it adds up to ([`Plan::serving_bytes`]).
     // TODO(rusty-bends-overhaul): the report's items add up to serving_bytes(), category by
     // category as total() counts them.
-    pub(crate) fn mem_report(&self, kept: &Kept) -> Result<(MemReport, u64), String> {
+    pub(crate) fn mem_report(&self, d: &IkDims, kept: &Kept) -> Result<(MemReport, u64), String> {
         let mut r = MemReport::default();
+        let mut named = 0;
         for (name, &bytes) in &self.buffers {
             let b = up(bytes)?;
-            let (cat, part) = if is_weight_name(name) {
-                (HbmCat::CatWeights, "weights")
-            } else if is_kv_name(name) && !name.ends_with("ring") {
-                (HbmCat::CatKv, "global K/V")
-            } else if is_kv_name(name) || is_hist_name(name) {
-                (HbmCat::CatCheckpoints, "rings and histories")
-            } else {
-                (HbmCat::CatOther, "step activations")
+            let drafter = of(name).1.starts_with("mt");
+            let (cat, part) = match class(d, name) {
+                Class::Weight if drafter => (HbmCat::CatWeights, "drafter weights"),
+                Class::Weight => (HbmCat::CatWeights, "weights"),
+                Class::Cache if drafter => (HbmCat::CatKv, "drafter K/V"),
+                Class::Cache => (HbmCat::CatKv, "global K/V"),
+                Class::Ring => (HbmCat::CatCheckpoints, "rings and histories"),
+                Class::Act => {
+                    named = add(named, b)?;
+                    (HbmCat::CatOther, "step activations")
+                }
+                Class::Kept => (HbmCat::CatKv, "kv-prefix"),
+                Class::Park => (HbmCat::CatKv, "kv-park"),
             };
             r.add(cat, part, name, b);
         }
-        let named: u64 = self.buffers.iter().filter(|(n, _)| !is_weight_name(n) && !is_kv_name(n) && !is_hist_name(n)).map(|(_, &b)| up(b)).sum::<Result<u64, String>>()?;
         r.add(HbmCat::CatOther, "prompt rows", "row buffers, ids and cursor", self.acts - named);
         r.add(HbmCat::CatScratch, "prompt scratch", "lifetime-packed intermediates", self.scratch);
-        r.add(HbmCat::CatOther, "kernel code", "instruction windows, run tables and route words", self.code);
+        r.add(HbmCat::CatOther, "kernel code", "instruction windows, run tables, route words and a wide command area", self.code);
         r.set_source("weights", "checkpoint");
         if kept.slots > 0 {
             r.add(HbmCat::CatKv, "kv-prefix", "rings and histories at kept prompt positions", kept.slots_bytes);
@@ -145,12 +249,12 @@ pub(crate) fn tile_rows(d: &IkDims, tile: u64, max_ctx: u64, pos: u64, bucket: &
 }
 
 /// The tile that reads the next of `left` prompt rows with `room` positions to go: the rows it
-/// takes and its width, a width of an expert pass within `widest`. The last rows are padded up to
-/// the next width where the context has the room, else split.
+/// takes and its width, one or an expert pass's from [`MIN_TILE`] on within `widest`. The last rows are
+/// padded up to the next width where the context has the room, else split.
 // TODO(rusty-bends-overhaul): 1 <= rows <= width <= min(widest, room) and rows <= left, for every
 // left, widest and room of at least 1.
 pub(crate) fn tile_at(left: u64, widest: u64, room: u64) -> (u64, u64) {
-    let fit = || pieces::WIDTHS.iter().copied().filter(|&w| w <= widest.min(room));
+    let fit = || pieces::WIDTHS.iter().copied().filter(|&w| (w == 1 || w >= MIN_TILE) && w <= widest.min(room));
     let t = fit().find(|&w| w >= left).or_else(|| fit().last()).unwrap_or(1);
     (left.min(t), t)
 }
@@ -197,35 +301,193 @@ pub(crate) fn step_lower(g: &GraphBuilder) -> Result<lower::Lowered, String> {
     Ok(l)
 }
 
+/// The most rows of a step that several lanes share.
+pub(crate) const SHARED_ROWS: u64 = 16;
+
+/// The steps lanes of a load of `lanes` share: how many of them, and the rows of each. An expert pass
+/// has only the widths of [`pieces::WIDTHS`], and a lane reads at most `most` rows.
+// TODO(rusty-bends-overhaul): every shape has a pass of its rows, and lanes of the load to fill it.
+pub(crate) fn shared_shapes(lanes: usize, most: u64) -> impl Iterator<Item = (usize, u64)> {
+    let of = move || pieces::WIDTHS.into_iter();
+    of().filter(move |&n| n >= 2 && n <= lanes as u64)
+        .flat_map(move |n| of().filter(move |t| *t <= most && n * t <= SHARED_ROWS && pieces::WIDTHS.contains(&(n * t))).map(move |t| (n as usize, t)))
+}
+
+/// The lanes of the step of `n` lanes that all of `asks` (rising) share in a load of `lanes`: any two of
+/// them, or the group of `n` they lie in, whose other lanes rest (`None`: they lie in two, or it would
+/// reach past the last lane).
+// TODO(rusty-bends-overhaul): the lanes rise, are n lanes of the load and hold every one of asks.
+pub(crate) fn group(n: usize, lanes: usize, asks: &[usize]) -> Option<Vec<usize>> {
+    if n == 2 && asks.len() == 2 {
+        return Some(asks.to_vec());
+    }
+    let first = asks.first()? / n * n;
+    let of = first..first + n;
+    (of.end <= lanes && asks.iter().all(|a| of.contains(a))).then(|| of.collect())
+}
+
+/// The most lanes of a load that prepares a shared step for any two of them.
+const PAIRED: usize = 4;
+
+/// The sets of `n` lanes (a bit each) whose shared steps a load of `lanes` prepares ahead.
+pub(crate) fn sets(n: usize, lanes: usize) -> Vec<u64> {
+    if n == 2 && lanes <= PAIRED {
+        return (0..lanes).flat_map(|b| (0..b).map(move |a| 1 << a | 1 << b)).collect();
+    }
+    (0..=lanes - n).step_by(n).map(|first| ((1 << n) - 1) << first).collect()
+}
+
+/// The context chunks a step of a load with several lanes reads where it needs `need`: the powers of two
+/// from two on. Its programs name the buffers of its lanes, so each length more is a program more for
+/// every lane and group, and a step of lanes reads what the longest of them needs.
+// TODO(rusty-bends-overhaul): min(need, most) <= lanes_chunks(need, most) <= most.
+pub(crate) fn lanes_chunks(need: u64, most: u64) -> u64 {
+    need.max(2).next_power_of_two().min(most)
+}
+
+/// How many of [`wanted_steps`] a load prepares before it serves.
+pub(crate) const CORE_STEPS: usize = 4;
+
+/// How many of them stay prepared while others can make room.
+pub(crate) const KEPT_STEPS: usize = CORE_STEPS + 1;
+
+/// The steps a load of `lanes` lanes prepares ahead, in the order they are worth it: the context chunks,
+/// how many lanes (1: a lane's own) and the rows of each. First those that always serve: one row and
+/// four of a lane alone, one and two of every lane together; at last the same for the next longer
+/// context. With no drafts a lane has one row (`most`).
+pub(crate) fn wanted_steps(lanes: usize, most: u64, chunks: u64) -> Vec<(u64, usize, u64)> {
+    let shared: Vec<_> = shared_shapes(lanes, most).collect();
+    let all = shared.iter().map(|s| s.0).max().unwrap_or(1);
+    let first = [(1, 1), (all, 1), (1, 4), (all, 2)];
+    let (short, next) = (lanes_chunks(1, chunks), lanes_chunks(4, chunks));
+    let more = [(2, 4), (all, 4), (1, 8), (2, 2), (2, 1), (1, 2)].into_iter().chain(shared.iter().copied());
+    let mut out: Vec<_> = first.into_iter().chain(more).map(|(n, t)| (short, n, t)).chain(first.map(|(n, t)| (next, n, t))).collect();
+    let mut seen = std::collections::BTreeSet::new();
+    out.retain(|&(nch, n, t)| t <= most && (n == 1 || shared.contains(&(n, t))) && seen.insert((nch, n, t)));
+    out
+}
+
+/// The step of `t` rows of each of `n` lanes. What another graph or the host reads of it has buffers:
+/// the lanes' own, the picks, the logits and the rows the drafter's contexts read. The rest is scratch.
+// TODO(rusty-bends-overhaul): a tensor in scratch is written by the step before it is read.
+pub(crate) fn lanes_lower(d: &IkDims, max_ctx: u64, nch: u64, t: u64, n: usize) -> Result<lower::Lowered, String> {
+    let taps = draft::step_taps(d);
+    let private = |name: &str| match of(name) {
+        (Some(_), own) => !of_lane(d, own),
+        (None, own) => class(d, own) != Class::Weight && own != READOUT && own != "logits" && !taps.iter().any(|t| t == own),
+    };
+    let mut l = lower::lower_with(&try_build_lanes_step_graph(d, max_ctx, nch, t, n)?, &private)?;
+    super::fuse::fuse(&mut l, &private)?;
+    Ok(l)
+}
+
 /// The head's arg-max, which the host reads after the prompt's last tile.
 pub(crate) const READOUT: &str = "tokens";
+
+/// What the host reads and writes at every step: its picks and drafts, then its inputs.
+pub(crate) const HOST_WORDS: [&str; 6] = [READOUT, "ids", "cursor", "mt_anchor", "mt_ctl", "mt_fidx"];
+
+/// The buffers of a load of `d` in the order they are placed: [`HOST_WORDS`] lie together, so that one
+/// transfer moves those of a step; the rings and histories of each place lie together in the order of
+/// their names, so that one copy moves them.
+// TODO(rusty-bends-overhaul): every buffer of the plan comes once.
+pub(crate) fn placed<'a>(d: &IkDims, buffers: &'a BTreeMap<String, u64>) -> Vec<(&'a str, u64)> {
+    let mut all: Vec<(&str, u64)> = buffers.iter().map(|(n, &b)| (n.as_str(), b)).collect();
+    all.sort_by_cached_key(|&(name, _)| {
+        let (place, own) = of(name);
+        match HOST_WORDS.iter().position(|&w| w == own) {
+            // (the picks belong to no lane)
+            Some(at) => (0, place.filter(|_| at > 0), at, name),
+            None => (1, place, match class(d, name) { Class::Weight | Class::Act => 0, Class::Ring => 1, _ => 2 }, name),
+        }
+    });
+    all
+}
 
 /// The plan of `d` (routed experts as loaded) at `max_ctx` positions (a positive multiple of
 /// [`IK_CHUNK`]) with prompt tiles of `tile` rows.
 // TODO(rusty-bends-overhaul): every persistent buffer a graph of the load names is in `buffers`
 // with at least the bytes any graph's view of it has, and total() is the sum of the categories.
 pub(crate) fn build(d: &IkDims, max_ctx: u64, tile: u64) -> Result<Plan, String> {
+    build_lanes(d, max_ctx, tile, 1, LaneKeep::default())
+}
+
+/// The same for `lanes` lanes that keep `keep` of their prompts. Beside the buffers of one lane, on
+/// which every prompt is read, each has its own of what a step leaves for the next.
+// TODO(rusty-bends-overhaul): a buffer of a lane has the bytes of the one it stands for.
+pub(crate) fn build_lanes(d: &IkDims, max_ctx: u64, tile: u64, lanes: usize, keep: LaneKeep) -> Result<Plan, String> {
     if max_ctx == 0 || max_ctx % IK_CHUNK != 0 || tile == 0 {
         return Err(format!("context {max_ctx} must be a positive multiple of {IK_CHUNK}, tile {tile} positive"));
     }
     let nch = chunks(d, max_ctx);
-    let mut p = Plan { max_ctx, tile, ..Default::default() };
-    let step = try_build_step_graph(d, max_ctx, nch, 1, &[])?;
-    let ls = step_lower(&step)?;
-    for b in ls.buffers.iter().filter(|b| b.persistent) {
-        let e = p.buffers.entry(b.name.clone()).or_insert(0);
-        *e = (*e).max(b.bytes);
+    let mut p = Plan { max_ctx, tile, lanes, keep, ..Default::default() };
+    let geom = draft::geom(d, max_ctx, tile)?;
+    let ls = step_lower(&try_build_step_graph(d, max_ctx, nch, 1, &[])?)?;
+    let mut graphs = vec![(ls, false)];
+    if let Some(g) = &geom {
+        let check = step_lower(&try_build_step_graph(d, max_ctx, nch, g.c.block, &[])?)?;
+        graphs.extend([(check, false), (draft::block(g, nch, g.c.block, 1)?, true), (draft::context(g, g.ctx_rows)?, true), (draft::fold(g, draft::FOLD_ROWS)?, true)]);
+    }
+    for (l, drafter) in &graphs {
+        // (what a drafter graph calls by another name is a buffer of the step or a row of the tile)
+        for b in l.buffers.iter().filter(|b| b.persistent && !b.name.starts_with("mti_")) {
+            // the fold runs in windows of its result and of the unembedding
+            let bytes = match (b.name.as_str(), &geom) {
+                ("mtw_fold", Some(g)) => 2 * g.c.rank * g.vocab_pad,
+                _ => b.bytes,
+            };
+            let e = p.buffers.entry(b.name.clone()).or_insert(0);
+            *e = (*e).max(bytes);
+        }
+        if *drafter {
+            p.scratch = p.scratch.max(bind::scratch(l)?.1);
+        }
+    }
+    // (of the shapes with the most rows: the others have less of everything)
+    let block = d.drafter.as_ref().map_or(1, |c| c.block);
+    let shapes: Vec<_> = shared_shapes(lanes, block).collect();
+    if let Some(g) = &geom {
+        for &(n, t) in shapes.iter().filter(|s| s.1 > 1) {
+            p.scratch = p.scratch.max(bind::scratch(&draft::block(g, nch, t, n)?)?.1);
+        }
+    }
+    let most = shapes.iter().map(|&(n, t)| n as u64 * t).max();
+    for (n, t) in shapes.into_iter().filter(|&(n, t)| Some(n as u64 * t) == most) {
+        let l = lanes_lower(d, max_ctx, nch, t, n)?;
+        p.scratch = p.scratch.max(bind::scratch(&l)?.1);
+        for b in l.buffers.iter().filter(|b| b.persistent && of(&b.name).0.is_none()) {
+            let e = p.buffers.entry(b.name.clone()).or_insert(0);
+            *e = (*e).max(b.bytes);
+        }
+    }
+    if lanes > 1 {
+        let one = std::mem::take(&mut p.buffers);
+        let mut state = 0;
+        for (name, &bytes) in &one {
+            if of_lane(d, name) {
+                p.buffers.extend((0..lanes).map(|j| (Place::Lane(j).name(name), bytes)));
+            }
+            match class(d, name) {
+                Class::Ring => state = add(state, up(bytes)?)?,
+                Class::Cache if keep.shelves > 0 => {
+                    let held = bytes / nch * keep.rows.div_ceil(d.chunk);
+                    p.buffers.extend((0..keep.shelves as usize).map(|i| (Place::Shelf(i).name(name), held)));
+                }
+                _ => (),
+            }
+        }
+        p.buffers.extend((0..keep.places(lanes as u64)).map(|i| (kept_name(i), state)));
+        p.buffers.extend(one);
     }
     for (name, &bytes) in &p.buffers {
         let b = up(bytes)?;
-        let cat = if is_weight_name(name) {
-            &mut p.weights
-        } else if is_kv_name(name) && !name.ends_with("ring") {
-            &mut p.kv
-        } else if is_kv_name(name) || is_hist_name(name) {
-            &mut p.rings
-        } else {
-            &mut p.acts
+        let cat = match class(d, name) {
+            Class::Weight => &mut p.weights,
+            Class::Cache => &mut p.kv,
+            Class::Ring => &mut p.rings,
+            Class::Act => &mut p.acts,
+            Class::Kept => &mut p.kept,
+            Class::Park => &mut p.park,
         };
         *cat = add(*cat, b)?;
     }
@@ -244,7 +506,7 @@ pub(crate) fn build(d: &IkDims, max_ctx: u64, tile: u64) -> Result<Plan, String>
     p.scratch = p.scratch.max(super::banks::area(d)?);
     // Every text of the table is staged, and the pass's; then what routing adds to the session.
     let windows = super::kernels::DEFS.len() as u64 + pieces::windows().map_err(|e| e.to_string())?;
-    p.code = KERNEL_BYTES * windows + routes::SETUP;
+    p.code = KERNEL_BYTES * windows + routes::SETUP + direct_owner::wide_commands(lanes);
     Ok(p)
 }
 
@@ -253,16 +515,22 @@ pub(crate) fn build(d: &IkDims, max_ctx: u64, tile: u64) -> Result<Plan, String>
 // TODO(rusty-bends-overhaul): Ok(p) => p.serving_bytes() <= budget and no wider tile fits; Err
 // iff even MIN_TILE does not fit.
 pub(crate) fn fit(d: &IkDims, max_ctx: u64, budget: u64) -> Result<Plan, String> {
+    fit_lanes(d, max_ctx, budget, 1, LaneKeep::default(), MIN_TILE)
+}
+
+/// The same for `lanes` lanes that keep `keep` of their prompts, with tiles down to `least` rows.
+pub(crate) fn fit_lanes(d: &IkDims, max_ctx: u64, budget: u64, lanes: usize, keep: LaneKeep, least: u64) -> Result<Plan, String> {
     let mut tile = MAX_TILE;
     loop {
-        let p = build(d, max_ctx, tile)?;
+        let p = build_lanes(d, max_ctx, tile, lanes, keep)?;
         let need = p.serving_bytes()?;
         if need <= budget {
             return Ok(p);
         }
-        if tile <= MIN_TILE {
+        if tile <= least {
             return Err(crate::engine::direct_hbm::no_room(format!(
-                "Inkling 2 Direct: a context of {max_ctx} needs {need} bytes of HBM ({} weights, {} K/V, {} rings, {} activations, {} scratch at {tile}-row prompt tiles), {budget} are free",
+                "Inkling 2 Direct: a context of {max_ctx}{} needs {need} bytes of HBM ({} weights, {} K/V, {} rings, {} activations, {} scratch at {tile}-row prompt tiles), {budget} are free",
+                if lanes > 1 { format!(" on each of {lanes} lanes") } else { String::new() },
                 p.weights, p.kv, p.rings, p.acts, p.scratch
             )));
         }
@@ -273,6 +541,28 @@ pub(crate) fn fit(d: &IkDims, max_ctx: u64, budget: u64) -> Result<Plan, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Any two lanes share a step, more of them inside a fixed group, and every step a load prepares ahead
+    /// exists.
+    #[test]
+    fn the_steps_of_lanes_come_in_groups() {
+        assert_eq!([group(2, 4, &[2, 3]), group(2, 4, &[0, 2]), group(4, 4, &[1, 2])], [Some(vec![2, 3]), Some(vec![0, 2]), Some(vec![0, 1, 2, 3])]);
+        assert!([group(2, 3, &[2]), group(2, 4, &[0, 1, 2]), group(4, 8, &[3, 4]), group(2, 3, &[])].iter().all(Option::is_none));
+        assert_eq!((sets(2, 3), sets(2, 8), sets(4, 7)), (vec![0b11, 0b101, 0b110], vec![3, 3 << 2, 3 << 4, 3 << 6], vec![15]));
+        for (lanes, n) in (2..=16).flat_map(|l| [1, 2, 4, 8, 16].map(|n| (l, n))).filter(|(l, n)| n <= l) {
+            assert!(sets(n, lanes).iter().all(|s: &u64| s.count_ones() as usize == n && s >> lanes == 0));
+        }
+        assert_eq!(wanted_steps(4, 8, 8)[..CORE_STEPS + 1], [(2, 1, 1), (2, 4, 1), (2, 1, 4), (2, 4, 2), (2, 2, 4)]);
+        assert!(wanted_steps(4, 8, 8).ends_with(&[(4, 1, 1), (4, 4, 1), (4, 1, 4), (4, 4, 2)]));
+        assert_eq!([1, 2, 3, 5, 9].map(|need| lanes_chunks(need, 12)), [2, 2, 4, 8, 12]);
+        assert_eq!((lanes_chunks(1, 1), lanes_chunks(12, 12)), (1, 12));
+        assert_eq!(wanted_steps(2, 1, 1), [(1, 1, 1), (1, 2, 1)]);
+        for lanes in 2..=16 {
+            let all = wanted_steps(lanes, 8, 1);
+            assert!(all.iter().all(|&(_, n, t)| n == 1 || shared_shapes(lanes, 8).any(|s| s == (n, t))), "{lanes}: {all:?}");
+            assert_eq!(all.len(), 4 + shared_shapes(lanes, 8).count());
+        }
+    }
 
     #[test]
     fn a_tile_is_as_wide_as_an_expert_pass() {
@@ -286,6 +576,30 @@ mod tests {
                     assert!((1..=t).contains(&rows) && rows <= left && t <= widest && t <= room && pieces::WIDTHS.contains(&t));
                 }
             }
+        }
+    }
+
+    /// The words the host moves at a step lie together, each lane's behind one another, and no buffer
+    /// is lost.
+    #[test]
+    fn the_words_of_a_step_lie_together_and_no_buffer_is_lost() {
+        let d = mini_routed(MAX_TILE);
+        let names = ["A0_kcache", "cursor", "ids", "mt_anchor", "mt_ctl", "mt_fidx", "s0_cursor", "s0_ids", "s1_cursor", "s1_ids", "tokens", "w_embed"];
+        let plan: BTreeMap<String, u64> = names.iter().enumerate().map(|(i, &n)| (n.into(), i as u64)).collect();
+        let order = placed(&d, &plan);
+        let first: Vec<_> = order.iter().take(10).map(|p| p.0).collect();
+        assert_eq!((&first[..6], &first[6..]), (&HOST_WORDS[..], &["s0_ids", "s0_cursor", "s1_ids", "s1_cursor"][..]));
+        assert_eq!(order.iter().copied().collect::<BTreeMap<_, _>>(), plan.iter().map(|(n, &b)| (n.as_str(), b)).collect());
+    }
+
+    #[test]
+    fn a_buffer_names_its_place() {
+        for (place, prefix) in [(Place::Lane(12), "s12_"), (Place::Shelf(3), "park3_")] {
+            assert_eq!(place.name("A7_kring"), format!("{prefix}A7_kring"));
+            assert_eq!(of(&place.name("A7_kring")), (Some(place), "A7_kring"));
+        }
+        for name in ["scores", "A7_scores", "s_x", "tau", "park", &kept_name(3)] {
+            assert_eq!(of(name), (None, name));
         }
     }
 
@@ -380,7 +694,7 @@ mod tests {
     fn the_memory_report_adds_up_to_the_serving_bytes() {
         let d = mini_routed(MAX_TILE);
         let p = build(&d, 4 * IK_CHUNK, MAX_TILE).unwrap();
-        let (r, total) = p.mem_report(&Kept::default()).unwrap();
+        let (r, total) = p.mem_report(&d, &Kept::default()).unwrap();
         assert_eq!(total, p.serving_bytes().unwrap());
         assert!(r.matches_plan(total));
         let t = r.totals();

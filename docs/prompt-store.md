@@ -71,6 +71,24 @@ next request comes too early for a prompt that host memory does not hold. The lo
 that is not saved, and `/props` counts them: `prefix_cache.files` has `saved`, `saved_bytes` and
 `skipped`.
 
+## When a prompt comes back
+
+A file is used only while that is faster than reading the prompt. There is no option for it: a load
+measures how fast it reads prompts, and how fast the drive gives the file at that moment.
+
+- A file that comes too slowly is given up on the way, and the log says why. The reply is the same.
+- Nothing the card or host memory holds is lost by that. The prompt is read from the last row they hold.
+- A drive that hangs costs a request an eighth of the time its prompt takes to read, and the next request
+  the same. Those behind them wait for nothing until the drive has answered.
+- A request without a file never waits for the drive. The program knows the names of the files; one that
+  another process writes meanwhile is found by the second request that could use it.
+- A load that has not read a prompt yet cannot compare, and reads the first one. The measured speeds are
+  kept beside the files (`.speed-*`), so this happens once for each directory and kind of load.
+
+Two things are not covered. A drive that hangs while the server starts holds up the start. And the
+program takes what it reads for the drive's speed, also where the file system has a cache of its own
+below the system's page cache, as ZFS has.
+
 ## Several lanes
 
 `GAUDIUM_LANE_STORES=0` in the server's environment turns saved prompts off for several lanes: beside
@@ -107,7 +125,7 @@ usual.
 - **The same build.** The file states the size and checksum of the program that wrote it (see
   below).
 - **An undamaged file.** The header and every 8 MiB block have a CRC-32C, checked before the block
-  goes to the card. After a damaged block nothing of the file is used.
+  goes to the card. After a damaged block no more of the file is used, and the prompt is read.
 - **Only this user can write it.**
 
 The checksums are made from what the card sent. An error in host memory before that is not

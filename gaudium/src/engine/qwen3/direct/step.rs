@@ -1117,10 +1117,10 @@ impl Compiled {
             None => (self.routed, r.mme_patched, r.mme_skipped) == (0, 0, 0),
         };
         if !routed || r.mme_passthrough != self.physical {
-            return Err(format!(
+            return Err(crate::engine::direct_close::Failed::step_refused(format!(
                 "invalid MME completions of {}: {}/{}/{} routed, skipped and plain for {} and {}",
                 self.name, r.mme_patched, r.mme_skipped, r.mme_passthrough, self.routed, self.physical
-            ).into());
+            )).into());
         }
         Ok(())
     }

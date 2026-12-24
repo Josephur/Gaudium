@@ -37,8 +37,8 @@ fn one_model_layout_serves_the_plain_row_and_every_width() {
     let plain = DecodePlan::build(&spec).unwrap();
     for p in &plans {
         assert_eq!(p.layout, plans[0].layout);
-        // Three state pairs and three replay rings per recurrent layer, the embedding history.
-        assert_eq!(p.layout.pairs(), 30 * 5 + 1);
+        // The convolution state of each recurrent layer, the embedding history.
+        assert_eq!(p.layout.pairs(), 30 + 1);
         assert_eq!(
             (
                 p.attention.len(),
@@ -89,12 +89,12 @@ fn one_model_layout_serves_the_plain_row_and_every_width() {
     assert_eq!(
         sizes(|p| p.scratch_bytes),
         [
-            15_002_880,
-            37_219_584,
-            103_228_672,
-            321_774_848,
-            4_054_627_584,
-            9_954_712_960
+            15_502_080,
+            38_217_984,
+            105_225_472,
+            325_768_448,
+            4_070_601_984,
+            9_986_661_760
         ]
     );
     assert_eq!(
@@ -123,14 +123,15 @@ fn one_model_layout_serves_the_plain_row_and_every_width() {
         plans.iter().map(RowsPlan::fits_sram).collect::<Vec<_>>(),
         [true, true, false, false, false, false]
     );
-    // Sixty-four ring rows of keys, deltas and decays, and sixty-four checkpoint rows, per layer.
-    // The plain plan already includes the two one-row convolution histories.
+    // The recurrence keeps the same states at every width, two slots each of sums, pending keys and
+    // pending parts. A replay step adds the other sixty-three rows of both convolution histories.
     let convolution = 8192 * (30 * 3 + 9) * 4;
-    let replay = 30 * (128 * 32 + 64 * 8 * 32 + 64) * 4;
-    let extra = 2 * (RING - 1) * convolution + 2 * RING * replay + CACHE_LINE;
+    let chunks = 30 * (128 * 128 * 32 + 64 * 256 * 16 + 64 * 192 * 32) * 2 * 4;
+    let extra = 2 * (RING - 1) * convolution;
     assert_eq!(plans[0].layout.recurrent, plain.storage.recurrent + extra);
-    assert_eq!(plans[0].layout.recurrent, 922_779_776);
-    assert_eq!(plain.storage.recurrent, 198_475_776);
+    assert_eq!(plans[0].layout.recurrent, 701_595_776);
+    assert_eq!(plain.storage.recurrent, 292_847_744);
+    assert_eq!(plain.storage.recurrent, chunks + 3 * convolution + CACHE_LINE);
 }
 
 // Gaudi 2 `Mme::Desc` register order, as the pinned SDK encodes it: the A
@@ -392,7 +393,7 @@ fn a_long_context_grows_only_the_caches_the_tables_and_the_block_scores() {
         for (p, slab) in plans.iter().zip(&slabs) {
             let rows = p.rows;
             assert_eq!((p.max_ctx, &p.layout), (ctx, l));
-            assert_eq!(p.layout.pairs(), 30 * 5 + 1);
+            assert_eq!(p.layout.pairs(), 30 + 1);
             assert_eq!(
                 (
                     p.attention.len(),
@@ -493,7 +494,7 @@ fn a_narrow_owner_reserves_narrow_gather_planes() {
     assert_eq!(wide.layout.gather_offset, eight.layout.gather_offset);
     assert_eq!(
         (wide.layout.bytes(), eight.layout.bytes(), eight.scratch_bytes),
-        (99_765_554_048, 97_269_943_168, 752_612_608)
+        (99_549_612_928, 97_054_002_048, 756_606_208)
     );
     // The eight-row slab and the model fit the card with 3.7 GiB to spare.
     assert!(eight.layout.bytes() + eight.scratch_bytes < (95 << 30) - (3 << 30));
@@ -556,7 +557,7 @@ fn a_wide_prompt_tile_writes_all_state_and_computes_no_next_token() {
         .filter(|t| t.persistent && !t.name.contains("_mme_")).map(|t| t.name).collect();
     let mut state = BTreeSet::from(["L1_ps_out".to_owned(), "L1_ps_ck".to_owned()]);
     for l in 0..40 {
-        let of: &[&str] = if spec.is_full_attention_layer(l) { &["kcache", "vcache", "ikcache", "ibcache"] } else { &["S_out", "S_ckpt", "cs_out", "cs_ckpt"] };
+        let of: &[&str] = if spec.is_full_attention_layer(l) { &["kcache", "vcache", "ikcache", "ibcache"] } else { &["gs_out", "cs_out"] };
         state.extend(of.iter().map(|n| format!("L{l}_{n}")));
     }
     assert_eq!(written, state.iter().map(String::as_str).collect());
@@ -684,7 +685,7 @@ fn a_shared_step_binds_each_slot_to_its_lane() {
             }
             seen[j] += 1;
         }
-        assert!(seen.iter().all(|&n| n == seen[0] && n > 300), "{seen:?}");
+        assert!(seen.iter().all(|&n| n == seen[0] && n > 200), "{seen:?}");
         assert!(parts.get(lanes as usize).is_err());
         assert!(shared.bind_lanes(model, Parts::new(model.subspan(one.bytes(), own).unwrap(), 1, own).unwrap(), scratch).is_err());
     }

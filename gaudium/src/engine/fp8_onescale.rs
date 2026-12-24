@@ -16,7 +16,7 @@
 //! [`super::fp8_graph::ActCalibrator`]); [`layer_table`] writes the factors into the `[64] f32`
 //! table (slots [`sidx`]) that the FP8 producer kernels read.
 use super::fp8_pack::{amax_bf16, encode_bf16};
-use crate::fp8::{cache_map_fp8, cache_store_fp8, e4m3_to_f32, FP8_MAX};
+use crate::fp8::{cache_map_fp8, cache_store_fp8, e4m3_to_f32, weight_scale_quotient, FP8_MAX};
 use crate::engine::{fp8_pack, EngineConfig};
 use crate::fp8::ActScale;
 use crate::model_spec::ModelSpec;
@@ -86,7 +86,7 @@ pub(crate) mod sidx {
 /// Per-tensor power-of-two scale exponent: the largest `kb` with `amax * 2^kb <= 240`.
 // TODO(rusty-bends-overhaul): kb is the largest integer with amax * 2^kb <= FP8_MAX (no saturation).
 pub(crate) fn pow2_exponent(amax: f32) -> i32 {
-    if !(amax.is_finite() && amax > 0.0) {
+    if weight_scale_quotient(amax).is_none() {
         return 0;
     }
     let mut k = (FP8_MAX / amax).log2().floor() as i32;
@@ -168,7 +168,10 @@ pub(crate) fn load_matrix<'a>(
     if src.len() != 2 * n * k {
         return Err(format!("{name}: {} bytes are not a BF16 [{n}, {k}] matrix", src.len()));
     }
-    let (w8, kb) = quantize_pow2(&src).map_err(|e| format!("{name}: {e}"))?;
+    let (w8, kb) = quantize_pow2(&src).map_err(|e| {
+        let row = src.chunks(2 * k).position(|r| !amax_bf16(r.as_chunks().0).is_finite());
+        format!("{name}: {e}{}", row.map_or(String::new(), |r| format!(" (row {r} of {n})")))
+    })?;
     if let Some(dir) = cache {
         cache_store_fp8(dir, &entry, &w8, &vec![2f32.powi(-kb); n])
             .map_err(|e| format!("write FP8 cache entry {entry} in {}: {e}", dir.display()))?;

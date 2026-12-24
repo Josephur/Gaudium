@@ -213,7 +213,7 @@ impl Q4B2SpecRunner {
         plan.report.log_plan();
         plan.report.publish_live(&live);
 
-        let mut session = open_compact_session(firmware, plan.config, &lease)?;
+        let mut session = open_compact_session(firmware, plan.config, &lease, &crate::engine::insight::direct::VerifiedArcs::default())?;
         let mut verify_panel: Option<TwoSlotPanel> = None;
         let mut single_panel: Option<TwoSlotPanel> = None;
         let mut drafter: Option<BatchedDrafter> = None;

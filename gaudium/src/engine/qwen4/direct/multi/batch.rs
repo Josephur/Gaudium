@@ -9,10 +9,11 @@ use panels::{Panel, Plans, WidePrompt};
 use super::live::{reset::Reset, Buffers, Pair};
 use super::{line_bytes, packed, rows, Lease, Library, Result, RowsPlan};
 use crate::engine::{
-    direct_batch_pick::{HostRows, Lane, Picks},
+    direct_batch_pick::{HostRows, Lane, Picks, Stopped},
     direct_owner::Owner,
     fp8_graph::WeightPrecision,
     host_pick::Picker,
+    insight::direct::VerifiedArcs,
     mem_report::MemReport,
     qwen4::{HostPle, KV_CHUNK},
     qwen4_ple::PleContext,
@@ -210,17 +211,18 @@ pub(in crate::engine::qwen4::direct) fn firmware() -> std::result::Result<Firmwa
     })
 }
 
+/// `verified`: takes the NIC cores that a staged profile runs, for their readers.
 pub(super) fn open_compact_session(
     firmware: Firmware,
     dcfg: DagConfig,
     lease: &Lease,
+    verified: &VerifiedArcs,
 ) -> std::result::Result<DagSession, String> {
     lease.before_program().map_err(|e| e.to_string())?;
     crate::engine::direct_hbm::check_free(dcfg.hbm_bytes.saturating_add(dcfg.shared_bytes))?;
     use crate::engine::direct_experts::routes::opened;
     let mut session = match firmware {
-        Firmware::Staged(root) => super::super::nic_profile::open(&root, super::super::options::Reader::G2r1Reports, dcfg, lease,
-            &crate::engine::insight::direct::VerifiedArcs::default()),
+        Firmware::Staged(root) => super::super::nic_profile::open(&root, super::super::options::Reader::G2r1Reports, dcfg, lease, verified),
         Firmware::Reports => DagSession::open_compact_mme_reports(dcfg).and_then(opened),
         Firmware::Compact => DagSession::open_compact_mme(dcfg).and_then(opened),
     }.map_err(|e| format!("open batch SCAL session: {e}"))?;
@@ -240,12 +242,12 @@ impl LaneServer for Q4BatchLaneServer {
         self.slot = None;
     }
 
-    fn step_lanes(&mut self, admits: Vec<Q4LaneAdmit>, cancels: &[usize], host: HostRows<'_>) -> std::result::Result<Q4LaneStepResult, String> {
+    fn step_lanes(&mut self, admits: Vec<Q4LaneAdmit>, cancels: &[usize], host: HostRows<'_>) -> crate::engine::direct_batch_worker::Stepped {
         let result = self.run_step(admits, cancels, host);
         if result.is_err() {
             self.owner.ended("error");
         }
-        result.map_err(|e| e.to_string())
+        Ok(result?)
     }
 }
 
@@ -255,9 +257,9 @@ impl Q4BatchLaneServer {
         h6: &Path,
         wide_prompt: WidePrompt,
     ) -> std::result::Result<Self, String> {
-        if super::replay::prefill_commit_env()? {
+        if super::replay::prefill_commit_asked()? {
             return Err(format!(
-                "{}=1 is not supported on --q4-direct-batch (batched decode already uses 1-row gdn_f32v)",
+                "{}=1 is not supported on --q4-direct-batch (batched decode steps one row a lane)",
                 super::replay::PREFILL_COMMIT_ENV
             ));
         }
@@ -289,7 +291,7 @@ impl Q4BatchLaneServer {
         crate::signals::register_direct()?;
         let firmware = firmware()?;
         let mut owner = crate::engine::direct_owner::Owner::open(&cfg.model_dir, 1, &report, None)?;
-        let mut session = open_compact_session(firmware, dcfg, &owner.lease)?;
+        let mut session = open_compact_session(firmware, dcfg, &owner.lease, &VerifiedArcs::default())?;
         let mut panels = Vec::with_capacity(plans.steps.len());
         let opened = (|| -> std::result::Result<_, String> {
             session.install_h6(&coeffs).map_err(|e| e.to_string())?;
@@ -526,12 +528,17 @@ impl Q4BatchLaneServer {
             if local {
                 picked[0] = pick_here(st, &raw, picked[0], t)?;
             }
-            if !picks.resolve(&raw, VOCAB, VOCAB, &mut host, &mut picked)?.is_empty() {
+            if let Some((_, why)) = picks.resolve(&raw, VOCAB, VOCAB, &mut host, &mut picked)?.pop() {
+                // (the next request clears the lane, so no row of this one is left)
                 let st = self.slot.take().ok_or("rejected vacant lane")?;
                 self.owner.retire(0);
-                dones.push((0, finish_report(st, false, true)));
+                let mut refused = Vec::new();
+                match why {
+                    Stopped::ByParent => dones.push((0, finish_report(st, false, true))),
+                    Stopped::Refused(why) => refused.push((0, why.into())),
+                }
                 self.owner.completed();
-                return Ok(Q4LaneStepResult { tokens: Vec::new(), dones, ..Default::default() });
+                return Ok(Q4LaneStepResult { tokens: Vec::new(), dones, refused, ..Default::default() });
             }
         }
 
@@ -892,7 +899,7 @@ fn run_guarded(args: &[String]) -> std::result::Result<(), String> {
                 let admits = first.into_iter()
                     .map(|(prompt, params)| Q4LaneAdmit { lane: 0, prompt, params })
                     .collect();
-                srv.step_lanes(admits, &[], Default::default()).map(|s| s.dones)
+                srv.step_lanes(admits, &[], Default::default()).map(|s| s.dones).map_err(String::from)
             })?;
         }
         Ok(())

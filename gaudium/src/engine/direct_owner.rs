@@ -1,11 +1,12 @@
 //! Grant and progress for the process executing a Direct batch. A proxy
 //! cannot observe which prompt rows have actually finished on the device.
 
+use super::direct_close::{keep_closed, Repeats, Teardown};
 use super::qwen4::direct::device::{Exclusive, Lease};
 use super::{fp8_graph::WeightPrecision, mem_report::MemReport, EngineConfig, LaneView};
 use crate::{live_report::LiveReporter, signals::LoadStop, verified::KvDtype};
 use g2cf_exec::{
-    runtime::dag::{DagConfig, MAX_COMPACT_SHARED_BYTES, MAX_STOCK_SHARED_BYTES},
+    runtime::dag::{DagConfig, MAX_COMPACT_SHARED_BYTES, MAX_COMPACT_WIDE_SHARED_BYTES, MAX_STOCK_SHARED_BYTES},
     tpc::H6_BYTES,
 };
 use std::path::{Path, PathBuf};
@@ -118,12 +119,29 @@ pub(super) fn stock_config(bytes: u64) -> Result<DagConfig, String> {
 }
 
 /// As [`stock_config`], for a session that routes experts; `bytes` includes
-/// [`super::direct_experts::routes::SETUP`].
-pub(super) fn routed_config(bytes: u64) -> Result<DagConfig, String> {
-    let config = DagConfig { shared_bytes: MAX_COMPACT_SHARED_BYTES, ..stock_dag(bytes)? };
-    let config = config.validate_compact().map_err(|e| e.to_string())?;
-    super::direct_hbm::check_free(stock_total(bytes)?)?;
+/// [`super::direct_experts::routes::SETUP`], and `wide` is [`wide_commands`] of the load, beside them.
+pub(super) fn routed_config(bytes: u64, wide: u64) -> Result<DagConfig, String> {
+    let config = DagConfig { shared_bytes: MAX_COMPACT_SHARED_BYTES + wide, ..stock_dag(bytes)? };
+    let config = if wide > 0 { config.validate_compact_wide() } else { config.validate_compact() }.map_err(|e| e.to_string())?;
+    super::direct_hbm::check_free(stock_total(bytes)? + wide)?;
     Ok(config)
+}
+
+/// The SCAL patch of a routed profile with room for 224 MiB of commands instead of 128 MiB.
+const WIDE: &str = "config-wide.json";
+
+/// The bytes of commands a session of `lanes` lanes that routes experts has beyond the common ones: a
+/// step's programs name the buffers of its lanes, so several lanes need room for many. None for one
+/// lane, or where `GAUDIUM_DIRECT_ROUTED_PROFILE` names no profile, or one with neither the NIC image
+/// ([`routed_environment`] makes its wide copy) nor [`WIDE`].
+// TODO(rusty-bends-overhaul): the parent that starts a worker and the worker see the same profile, so
+// both count the same bytes.
+pub(crate) fn wide_commands(lanes: usize) -> u64 {
+    if widens(lanes, std::env::var_os(ROUTED_PROFILE).as_deref().map(Path::new)) { MAX_COMPACT_WIDE_SHARED_BYTES - MAX_COMPACT_SHARED_BYTES } else { 0 }
+}
+
+fn widens(lanes: usize, root: Option<&Path>) -> bool {
+    lanes > 1 && root.is_some_and(|p| super::qwen4::direct::nic_profile::holds_nic(p) || p.join(WIDE).is_file())
 }
 
 pub(super) fn stock_total(bytes: u64) -> Result<u64, String> {
@@ -152,16 +170,19 @@ pub(super) fn stock_report(mut report: MemReport, bytes: u64) -> Result<(MemRepo
 pub(super) fn finish_child(
     child: &mut std::process::Child,
     socket: &std::os::unix::net::UnixStream,
-    teardown: &std::sync::Mutex<Option<String>>,
+    teardown: &Teardown,
+    repeats: &mut Repeats,
 ) {
     // Unblock a peer waiting for a frame or a reader. Its own thread
     // closes the session at a synchronous boundary before it exits.
     let _ = socket.shutdown(std::net::Shutdown::Both);
     let result = child.wait();
-    if !result.as_ref().is_ok_and(|status| status.success()) {
-        *teardown.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!(
-            "Direct worker teardown unconfirmed (exit={result:?})"
-        ));
+    let closed = match &result {
+        Ok(status) if status.success() => repeats.closed(),
+        _ => Some(format!("Direct worker teardown unconfirmed (exit={result:?})")),
+    };
+    if let Some(why) = closed {
+        keep_closed(teardown, why);
     }
 }
 
@@ -239,9 +260,21 @@ pub(crate) fn stock_environment(cmd: &mut Command) -> Result<(), String> {
 
 /// The images of a worker whose owner routes experts beside aliases that run others: the profile
 /// directory `GAUDIUM_DIRECT_ROUTED_PROFILE` names. Without it the worker inherits the parent's. The
-/// SDK checks both files' digests before the worker waits for the card.
-pub(crate) fn routed_environment(cmd: &mut Command) -> Result<(), String> {
-    routed_profile(cmd, std::env::var_os(ROUTED_PROFILE).as_deref().map(Path::new))
+/// SDK checks both files' digests before the worker waits for the card. Several lanes get
+/// [`wide_commands`]; the copy of the profile that has them must live until the worker has ended.
+#[must_use = "the copy goes when this is dropped"]
+pub(crate) fn routed_environment(cmd: &mut Command, lanes: usize) -> Result<Option<super::qwen4::direct::nic_profile::Wide>, String> {
+    let root = std::env::var_os(ROUTED_PROFILE);
+    let root = root.as_deref().map(Path::new);
+    routed_profile(cmd, root)?;
+    let Some(root) = root.filter(|_| wide_commands(lanes) > 0) else { return Ok(None) };
+    if super::qwen4::direct::nic_profile::holds_nic(root) {
+        let copy = super::qwen4::direct::nic_profile::Wide::of(root).map_err(|e| format!("a copy of {ROUTED_PROFILE}={} with more room for commands: {e}", root.display()))?;
+        profile_environment(cmd, copy.root());
+        return Ok(Some(copy));
+    }
+    cmd.env("SCAL_CFG_OVERRIDE_PATH", root.join(WIDE));
+    Ok(None)
 }
 
 /// The staged images of the workers that route experts (`GAUDIUM_DIRECT_ROUTED_PROFILE`), if they
@@ -264,6 +297,9 @@ fn routed_images(buckets: bool, root: Option<&Path>) -> Result<(), String> {
     }
     routed_profile(&mut Command::new("worker"), root)?;
     let Some(root) = root else { return Ok(()) };
+    if root.join(WIDE).exists() && super::qwen4::direct::nic_profile::holds_nic(root) {
+        return Err(format!("{ROUTED_PROFILE}={}: a directory with the NIC image takes no {WIDE}, and needs none", root.display()));
+    }
     super::qwen4::direct::nic_profile::check_routed(root).map_err(|e| format!("{ROUTED_PROFILE}={}: {e}", root.display()))
 }
 
@@ -569,6 +605,15 @@ mod tests {
                 assert!(e.starts_with(ROUTED_PROFILE), "{e}");
             }
         }
+        // several lanes alone get more room for commands, by a copy or by the file
+        let nic = root.join("images").join(crate::engine::insight::direct::profile::NAME);
+        assert!(widens(4, Some(&root)) && !widens(1, Some(&root)) && !widens(4, None));
+        std::fs::remove_file(&nic).unwrap();
+        assert!(!widens(4, Some(&root)));
+        std::fs::write(root.join(WIDE), "{}").unwrap();
+        assert!(widens(4, Some(&root)) && !widens(1, Some(&root)));
+        std::fs::write(&nic, "other").unwrap();
+        assert!(routed_images(false, Some(&root)).unwrap_err().contains(&format!("takes no {WIDE}")));
         routed_profile(&mut cmd, Some(&root)).unwrap();
         let vars: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
         assert_eq!(vars[OsStr::new("HABANA_SCAL_BIN_PATH")], Some(root.join("images").as_os_str()));

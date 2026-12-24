@@ -403,6 +403,41 @@ fn prompt_commit_checks_parsed_selectors_and_limits_no_lazy_alias() {
     }
 }
 
+/// The commit is the default, so only a value somebody set may stop a start without Qwen4 Direct.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn prompt_commit_by_default_stops_no_other_start() {
+    const ENV: &str = "GAUDIUM_Q4_DIRECT_PREFILL_COMMIT";
+    let run = |args: &[&str], value: Option<&str>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_gaudium"));
+        cmd.args(args).env_remove(ENV);
+        if let Some(v) = value {
+            cmd.env(ENV, v);
+        }
+        String::from_utf8_lossy(&cmd.output().unwrap().stderr).into_owned()
+    };
+    for args in [
+        &["--generate", "--model", "absent", "--kernels", "absent", "--prompt", "x"][..],
+        &["--serve", "--model", "q=absent", "--kernels", "absent"],
+    ] {
+        // (it goes on to the model, which is not there)
+        for value in [None, Some("0")] {
+            let stderr = run(args, value);
+            assert!(!stderr.contains(ENV) && stderr.contains("absent"), "{args:?} {value:?}: {stderr}");
+        }
+        for (value, why) in [("1", "requires --q4-direct"), ("2", "expects 0 or 1")] {
+            let stderr = run(args, Some(value));
+            assert!(stderr.contains(why), "{args:?} {value}: {stderr}");
+        }
+    }
+    // the aliases it applies to are named as with 1
+    let stderr = run(&[
+        "--serve", "--lazy", "--model", "w=missing", "--model", "a=missing", "--parallel", "1", "--max-ctx", "4096",
+        "--q4-direct", "absent-h6", "--q4-direct-model", "a", "--q4-direct-g2r1", "reports", "--q4-direct-plan", "token", "--kernels", "absent",
+    ], None);
+    assert!(stderr.contains("applies to: a\n"), "{stderr}");
+}
+
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn explicit_alias_accepts_wave_settings_and_refuses_bad_selections_before_open() {

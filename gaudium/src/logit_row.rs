@@ -53,6 +53,14 @@ wide! {
 }
 
 wide! {
+    /// [`finite`] of a row's bytes, as they came from the card.
+    finite_bytes(row: &[u8]) -> bool {
+        let (row, _) = row.as_chunks::<2>();
+        row.chunks(BLOCK).all(|c| c.iter().fold(0, |m, &b| m.max((u16::from_le_bytes(b) & 0x7FFF) as i16)) < 0x7F80)
+    }
+}
+
+wide! {
     /// The first entry no sampler can order: a NaN, or plus infinity.
     first_unorderable(row: &[u16]) -> Option<usize> {
         let bad = |b: u16| (b & 0x7F80 == 0x7F80) & (b != 0xFF80);
@@ -91,6 +99,15 @@ wide! {
         }
         near
     }
+}
+
+/// The first of the largest entries of a row of numbers, +0 above -0.
+// TODO(rusty-bends-overhaul): no entry is above it, and none before it is equal.
+pub(crate) fn largest(row: &[u16]) -> u32 {
+    let tops = tops(row);
+    let Some((block, &top)) = tops.iter().enumerate().rev().max_by_key(|e| e.1) else { return 0 };
+    let at = row[block * BLOCK..].iter().position(|&b| place(b) == top);
+    (block * BLOCK + at.unwrap_or(0)) as u32
 }
 
 /// Entries of a row, in the order of their ids.
@@ -178,13 +195,30 @@ mod tests {
         for at in [0, 63, 64, 1023, 1024, 2499] {
             for (bits, first) in [(0x7FC0, Some(at)), (0xFFC0, Some(at)), (0x7F80, Some(at)), (0xFF80, None)] {
                 let mut row = vec![0x4040u16; 2500];
-                assert!(finite(&row) && first_unorderable(&row).is_none());
+                assert!(finite(&row) && finite_bytes(as_bytes(&row)) && first_unorderable(&row).is_none());
                 row[at] = bits;
-                assert!(!finite(&row), "{at} {bits:x}");
+                assert!(!finite(&row) && !finite_bytes(as_bytes(&row)), "{at} {bits:x}");
                 assert_eq!(first_unorderable(&row), first, "{at} {bits:x}");
             }
         }
         assert!(finite(&[]) && first_unorderable(&[]).is_none());
+    }
+
+    #[test]
+    fn the_largest_entry_is_the_first_of_its_value() {
+        let of = |v: &[f32]| v.iter().map(|&v| crate::fp8::f32_to_bf16_rne(v)).collect::<Vec<_>>();
+        assert_eq!([largest(&[]), largest(&of(&[-3.0])), largest(&of(&[-3.0, -1.0, -1.0]))], [0, 0, 1]);
+        // the two zeros are two values
+        assert_eq!([largest(&of(&[-1.0, -0.0, 0.0, 0.0])), largest(&of(&[0.0, -0.0]))], [2, 0]);
+        let mut h = 3u32;
+        for n in [1usize, 64, 1023, 1024, 1025, 5000] {
+            for spread in [3, 50, 40_000] {
+                let mut next = || { h = crate::sampler::fmix32(h ^ 0x51); h };
+                let row = of(&(0..n).map(|_| (next() % spread) as f32 * 0.31 - 7.0).collect::<Vec<_>>());
+                let top = row.iter().map(|&b| place(b)).max().unwrap();
+                assert_eq!(largest(&row) as usize, row.iter().position(|&b| place(b) == top).unwrap(), "{n} {spread}");
+            }
+        }
     }
 
     /// The largest entry and the entries from a floor on, against a plain reading of rows with

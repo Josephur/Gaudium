@@ -5,12 +5,10 @@
 //! Only the stateful kernels require the committed-state layouts below.
 //!
 //! State updates are committed (`flags = 0`):
-//! - `gaudium_gdn_f32v` runs the FP32 GDN recurrence with zero replay overhead
-//!   and stores final `S_out` directly to the opposite parity. [`BLOCK_GDN_ENV`]
-//!   picks between its block form (`gdn_f32b_gaudi2.o`, the default), which reads and
-//!   writes the state once per four rows, and the row form. Their FP32 roundings differ;
-//! - `gaudium_gdn_prep` (`flags = 0`) and `gaudium_ple_conv` (`flags = 0`) store
-//!   final `cs_out` / `ps_out` directly to slot 0 of the opposite parity;
+//! - `gaudium_gdn_chunks` runs the FP32 GDN recurrence over the tile's chunks of 64 rows on the
+//!   matrix engines and hands its state on ([`crate::engine::direct_gdn`]);
+//! - `gaudium_gdn_prep` and `gaudium_ple_conv` (`flags = 0`) store final `cs_out` / `ps_out`
+//!   directly to slot 0 of the opposite parity;
 //! - `gaudium_gdn_post` uses the pinned prompt object `gdn_postdp_k16r2s_gaudi2.o`
 //!   (`RV[32]`, 32-row chunks);
 //! - QSA preserves exact causal Top-512 block selection across `1..=256` 4K chunks.
@@ -26,7 +24,6 @@ use g2cf_exec::{
     packets::PacketError,
     tpc::{
         Element::{Bf16, Fp8_143, F32, I32},
-        IndexSpace,
         Operand::{Input, Output},
         Tensor,
     },
@@ -60,6 +57,11 @@ pub(super) const fn is_wide_rows(rows: u64) -> bool {
 /// [`direct_experts::WIDE_BUILDS`].
 const WIDE_BUILDS: &[Build] = &[
     (
+        "direct_silu_gaudi2.o",
+        "direct_silup_gaudi2.o",
+        pin("b52d34547b6691cf04a71008faf2da8f84ce29f173fa4520498b313ab233ef5e664336e21abd43adac433af512fa5d29"),
+    ),
+    (
         "gdn_gate_gaudi2.o",
         "gdn_gatep_gaudi2.o",
         pin("70e83371dd79ae406381031d866d2224e390e3376f661a999c12d8dc8a60635eeadb8281eb73eb2a8b5a25f86ae311e9"),
@@ -70,19 +72,29 @@ const WIDE_BUILDS: &[Build] = &[
         pin("2f4f25cc2087c75b8de65e5bd68011724350ec27e5bb215788d3a98e64437a064fc1b06eab19dd8048415c117a056aef"),
     ),
     (
-        "gdn_prepsd_k16r2_gaudi2.o",
-        "gdn_prepsdp_k16r2_gaudi2.o",
-        pin("5490ace77db1bb54d0ba2cce6be052da3008d2b78537cc5139ddde350599241e420a4e0afa47bee290d7e6d6c4b180c7"),
-    ),
-    (
         "hc_comb_norm_fp8_gaudi2.o",
         "hc_comb_normp_fp8_gaudi2.o",
-        pin("df3ddd4288b7deae08e592a5c8404a2ff3cddb9479244a384b9267462e69402e3975068f00d4c37e68ca1545f42e8c43"),
+        pin("18500f3b64aa45218e8620987deccb6c39d210eead6e3e5d1f05e843edafb6045168f3815b758d57bb93f1d98aac7cfc"),
     ),
     (
         "hc_comb_norm_gaudi2.o",
         "hc_comb_normp_gaudi2.o",
-        pin("75b77da4de54dd7275113a7f8a7c1af0d0f5b7d17acc87d180ef3859e006b84920694295592c9a65a0c14375b469bb62"),
+        pin("c08aa6e2522d8d9e4f0e556aa92790d2f5179fc80eecf3f9d53d05856ef8c27b3758c9642c399ed2e10a5bb4905bf19b"),
+    ),
+    (
+        "qsa_gather_gaudi2.o",
+        "qsa_gatherp_gaudi2.o",
+        pin("79d33196f8693cbb0f89bfdf14ecef6104df8debd8734d21405c5269f5f169772bbe7f99a0c4cb99aa6b27df21688ba2"),
+    ),
+    (
+        "qsa_sp_out_gaudi2.o",
+        "qsa_sp_outp_gaudi2.o",
+        pin("6b1e196d52fb7efff38e64621c2b60beff23bf23f49de6e143d943c54bdadb86ef257f1de957857eff543cb122f2a6c1"),
+    ),
+    (
+        "qsa_sp_softmax_gaudi2.o",
+        "qsa_sp_softmaxp_gaudi2.o",
+        pin("6daa0bfa8ab44c05b046e6c353e07c589666a9c7584e770688d79f09d03545554c81c7eb5fad1a5e5e249f49f37f6c08"),
     ),
 ];
 
@@ -102,114 +114,35 @@ pub(super) fn wide_file(file: &'static str, rows: u64) -> &'static str {
     builds().find(|b| b.0 == file && is_wide_rows(rows)).map_or(file, |b| b.1)
 }
 
+/// The conv prep that writes the operands of the recurrence's products.
+const PREP_FILE: &str = "gdn_prepj_k16r2_gaudi2.o";
+
 /// Whether `file` is a build that only wide prompt tiles launch.
 pub(super) fn is_wide_build(file: &str) -> bool {
-    builds().any(|b| b.1 == file)
-}
-
-/// The block recurrence takes four rows a pass over the state, one point per
-/// half head. 22 boxes: no core takes more than a head and a half, where the
-/// row form gives some of them two heads.
-// TODO(rusty-bends-overhaul): the 64 points write disjoint columns of the state and
-// of the rows, and every admitted width is a multiple of the four rows of a block.
-pub(super) const GDN_F32B_SPACE: IndexSpace = IndexSpace {
-    grid: [64, 1, 1, 1, 1],
-    box_size: [3, 1, 1, 1, 1],
-    ..super::experts::ONE
-};
-
-/// Picks between the block form of the recurrence and its row form. The block form rounds
-/// differently, so every prompt tile of 32 rows and more runs it or none does: where a prompt is
-/// cut into tiles depends on the positions kept from earlier requests, and must not show in the
-/// reply. The 32- and 64-row tiles can run it only when they commit their state, which is
-/// therefore what the default asks for.
-pub(crate) const BLOCK_GDN_ENV: &str = "GAUDIUM_Q4_DIRECT_BLOCK_GDN";
-
-// TODO(rusty-bends-overhaul): one process binds one form of the recurrence in every prompt tile
-// of 32 rows and more. The block form needs tiles that commit (`commit`), and a value other than
-// 0 or 1 stops the load.
-fn parse_block_gdn(raw: Option<&str>, commit: bool) -> Option<bool> {
-    match raw.map(str::trim) {
-        None => Some(commit),
-        Some("1") if commit => Some(true),
-        Some("0") => Some(false),
-        Some(_) => None,
-    }
-}
-
-pub(super) fn block_gdn() -> Option<bool> {
-    static FORM: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    *FORM.get_or_init(|| {
-        let raw = std::env::var_os(BLOCK_GDN_ENV);
-        let commit = super::replay::prefill_commit_env().unwrap_or(false);
-        let form = parse_block_gdn(raw.as_ref().map(|v| v.to_str().unwrap_or("?")), commit);
-        match form {
-            None => eprintln!("[gaudium] {BLOCK_GDN_ENV} expects 0, or 1 with {}=1, got {raw:?}", super::replay::PREFILL_COMMIT_ENV),
-            Some(block) => eprintln!(
-                "[gaudium] Qwen4 Direct prompt tiles of 32 rows and more: {} DeltaNet recurrence",
-                if block { "block" } else { "row" }
-            ),
-        }
-        form
-    })
-}
-
-macro_rules! row_recurrence {
-    ($rows:literal) => {
-        program!(
-            "gdn_f32v_gaudi2.o",
-            "962fb6d8ddf1122c8217d73aa7b32667763477a6fc63c0bfd2d6a01f05cb930b398d1f0d80c956377159ac3b3a9d024c",
-            boxes([32, 1], [2, 1]), [$rows, 0],
-            Input(F32) => [64, 256, 32, 1],
-            Input(F32) => [128, 32, $rows],
-            Input(F32) => [128, 32, $rows],
-            Input(F32) => [128, 32, $rows],
-            Input(F32) => [64, $rows],
-            Input(F32) => [64, $rows],
-            Input(I32) => [1],
-            Output(F32) => [128, 32, $rows],
-            Output(F32) => [64, 256, 32],
-            Output(F32) => [64, 256, 32, 1],
-        )
-    };
+    file == PREP_FILE || builds().any(|b| b.1 == file)
 }
 
 macro_rules! base_contracts {
     ($rows:literal) => {
         |guid: &str| -> Option<Program> {
             Some(match guid {
-                // Committed conv prep: flags = 0 writes final cs_out to slot 0 of opposite parity.
+                // Committed conv prep: the final cs_out goes to slot 0 of the opposite parity, and the
+                // rows of a chunk and head lie side by side: k then q by value head and by key head,
+                // k alone, v.
                 "gaudium_gdn_prep" => program!(
-                    "gdn_prepsd_k16r2_gaudi2.o",
-                    "07d477acb8b40fd1c7e128605ab4accf178b8d0455fc7e0edc413b3de7eb948cf1d65d917476def7255609bcb71de7e4",
+                    PREP_FILE,
+                    "b733338762aad83c9b0c799d54c4ca233a12c82f341972af4852c5443c6bd48cc36f2325ee9cf21e2d032f8206e56366",
                     split([64, 1], [3, 1]), [$rows, 0],
                     Input(Bf16) => [12288, $rows],
                     Input(F32) => [8192, 4],
                     Input(F32) => [8192, 3, 1],
                     Input(F32) => [8192],
                     Input(I32) => [1],
-                    Output(F32) => [128, 32, $rows],
-                    Output(F32) => [128, 32, $rows],
-                    Output(F32) => [128, 32, $rows],
+                    Output(F32) => [128, 128, 32, $rows / 64],
+                    Output(F32) => [128, 128, 16, $rows / 64],
+                    Output(F32) => [128, 64, 16, $rows / 64],
+                    Output(F32) => [128, 64, 32, $rows / 64],
                     Output(F32) => [8192, 3],
-                    Output(F32) => [8192, 3, 1],
-                ),
-                // Committed FP32 GDN recurrence: loads S_in[0], runs $rows rows with zero
-                // replay work, and stores committed S_out to opposite parity.
-                "gaudium_gdn_f32v" => program!(
-                    "gdn_f32b_gaudi2.o",
-                    "765f2a44d9baedf2d1911f8e94b3a884dab3d837fee3685d46e03d7571da5c0f4bbdcedc279aa649473638fd6d29d601",
-                    GDN_F32B_SPACE, [$rows, 0],
-                    Input(F32) => [64, 256, 32, 1],
-                    Input(F32) => [128, 32, $rows],
-                    Input(F32) => [128, 32, $rows],
-                    Input(F32) => [128, 32, $rows],
-                    Input(F32) => [64, $rows],
-                    Input(F32) => [64, $rows],
-                    Input(I32) => [1],
-                    Output(F32) => [128, 32, $rows],
-                    Output(F32) => [64, 256, 32],
-                    Output(F32) => [64, 256, 32, 1],
                 ),
                 // Committed PLE conv: flags = 0 writes final ps_out to slot 0 of opposite parity.
                 "gaudium_ple_conv" => program!(
@@ -253,13 +186,14 @@ macro_rules! base_contracts {
                     );
                     ABI.program(one.file, one.spec.text_sha384, |a, s, g| ABI.check(a, s, g))
                 }
+                // (reads the unrounded sums of its product: `wide_sums` in the planner)
                 "silu_fwd_bf16" => {
                     let one = point::contract("silu_fwd_bf16")?;
                     const ABI: Signature = Signature::new(
-                        &[Input(Bf16), Output(Bf16)],
+                        &[Input(F32), Output(Bf16)],
                         &[&[256 * $rows, 1], &[256 * $rows, 1]],
                         &[],
-                        boxes([2 * $rows, 1], [$rows / 8, 1]),
+                        split([2 * $rows, 1], [2 * row_box($rows), 1]),
                     );
                     ABI.program(one.file, one.spec.text_sha384, |a, s, g| ABI.check(a, s, g))
                 }
@@ -324,7 +258,7 @@ macro_rules! base_contracts {
                         &[
                             &[8192, $rows],
                             &[2048, $rows],
-                            &[4, $rows],
+                            &[$rows, 4],
                             &[2048, 4],
                             &[8192, $rows],
                             &[8192, $rows],
@@ -350,7 +284,7 @@ macro_rules! base_contracts {
                         &[
                             &[8192, $rows],
                             &[2048, $rows],
-                            &[4, $rows],
+                            &[$rows, 4],
                             &[2048, 4],
                             &[2048],
                             &[8192, $rows],
@@ -392,14 +326,18 @@ macro_rules! wide_contracts {
         pub(super) const WIDE_ROWS: &[u64] = &[$($rows),+];
         /// Bind only the committed wide prompt widths. Decode and replay widths stay unchanged.
         pub(super) fn contract(guid: &str, rows: u64, lmax: u64) -> Option<Program> {
-            let block = guid != "gaudium_gdn_f32v" || block_gdn()?;
-            contract_as(guid, rows, lmax, block).map(|p| wide_build(p, rows))
+            let p = pinned(guid, rows)?;
+            let p = match rows {
+                $($rows => super::sequence::extend::<$rows>(guid, lmax, p),)+
+                _ => None,
+            };
+            p.map(|p| wide_build(p, rows))
         }
 
-        fn contract_as(guid: &str, rows: u64, lmax: u64, block: bool) -> Option<Program> {
+        /// The program of a tile of `rows` rows over one chunk of the context, in its plain build.
+        pub(super) fn pinned(guid: &str, rows: u64) -> Option<Program> {
             match rows {
-                $($rows if !block => Some(row_recurrence!($rows)),)+
-                $($rows => super::sequence::extend::<$rows>(guid, lmax, base_contracts!($rows)(guid)?),)+
+                $($rows => base_contracts!($rows)(guid),)+
                 _ => None,
             }
         }
@@ -427,7 +365,10 @@ pub(super) fn embed(
 mod tests {
     use super::point::rows::RESIDUAL_ROW;
     use super::*;
-    use g2cf_exec::arena::{Arena, CACHE_LINE};
+    use g2cf_exec::{
+        arena::{Arena, CACHE_LINE},
+        tpc::IndexSpace,
+    };
 
     const HBM: u64 = 0x1001_6000_0000_0000;
 
@@ -445,6 +386,7 @@ mod tests {
             ("gaudium_gdn_prep", 22, [3, 1]),
             ("gaudium_qsa_score", 24, [9, 22]),
             ("gaudium_qsa_select", 24, [22, 1]),
+            ("gaudium_qsa_gather", 24, [22, 1]),
             ("gaudium_qsa_sp_softmax", 24, [342, 1]),
             ("gaudium_qsa_sp_out", 24, [342, 1]),
         ] {
@@ -468,20 +410,18 @@ mod tests {
     #[test]
     fn wide_prompt_contracts_reject_wrong_widths_contexts_and_views() {
         for bad_rows in [0u64, 1, 2, 4, 8, 32, 64, 127, 129, 255, 257, 1024] {
-            assert!(contract("gaudium_gdn_f32v", bad_rows, 4096).is_none());
+            assert!(contract("gaudium_gdn_prep", bad_rows, 4096).is_none());
         }
         for &rows in WIDE_ROWS {
             for bad_ctx in [0u64, 2048, 4097, 257 * 4096] {
                 assert!(contract("gaudium_qsa_score", rows, bad_ctx).is_none());
             }
-            assert!(contract("gaudium_gdn_f32r", rows, 4096).is_none());
             assert!(contract("gaudium_accept_t", rows, 4096).is_none());
 
             // Verify every committed wide-prompt kernel contract has 1..=24 TPC boxes.
             for guid in [
                 "gaudium_gdn_prep",
                 "gaudium_gdn_gate",
-                "gaudium_gdn_f32v",
                 "gaudium_gdn_post",
                 "gaudium_ple_gate",
                 "gaudium_ple_conv",
@@ -518,16 +458,6 @@ mod tests {
                     prog.file
                 );
             }
-            let rec = contract_as("gaudium_gdn_f32v", rows, 4096, true).unwrap();
-            assert_eq!((rec.file, rec.scalars), ("gdn_f32b_gaudi2.o", &[rows as u32, 0][..]));
-            // Two half-head points a head, and whole blocks of four rows.
-            assert_eq!(rec.space.grid, [2 * 32, 1, 1, 1, 1]);
-            assert!(rows.is_multiple_of(4));
-            // The row form stays selectable, with the same operands.
-            let row = contract_as("gaudium_gdn_f32v", rows, 4096, false).unwrap();
-            assert_eq!((row.file, row.scalars), ("gdn_f32v_gaudi2.o", rec.scalars));
-            assert_eq!(row.space.grid, [32, 1, 1, 1, 1]);
-            assert_eq!(row.spec.operands, rec.spec.operands);
             assert_eq!(
                 contract("gaudium_gdn_prep", rows, 4096).unwrap().scalars,
                 &[rows as u32, 0]
@@ -584,18 +514,18 @@ mod tests {
     #[test]
     fn only_wide_tiles_launch_the_wide_builds_and_nothing_else_of_a_program_changes() {
         for (guid, file) in [
-            ("gaudium_gdn_prep", "gdn_prepsdp_k16r2_gaudi2.o"),
             ("gaudium_gdn_gate", "gdn_gatep_gaudi2.o"),
             ("gaudium_gdn_post_fp8", "gdn_postdp_fp8_k16r2s_gaudi2.o"),
             ("gaudium_hc_comb_norm", "hc_comb_normp_gaudi2.o"),
             ("gaudium_hc_comb_norm_fp8", "hc_comb_normp_fp8_gaudi2.o"),
+            ("gaudium_qsa_gather", "qsa_gatherp_gaudi2.o"),
             // No faster build.
             ("gaudium_hc_mix", "hc_mix_gaudi2.o"),
         ] {
             for &rows in WIDE_ROWS {
                 let p = contract(guid, rows, 4096).unwrap();
                 assert_eq!(p.file, file);
-                let plain = contract_as(guid, rows, 4096, true).unwrap();
+                let plain = pinned(guid, rows).unwrap();
                 assert_eq!((p.space, p.scalars, p.spec.operands), (plain.space, plain.scalars, plain.spec.operands));
                 assert_eq!(p.spec.text_sha384 == plain.spec.text_sha384, p.file == plain.file);
             }
@@ -608,22 +538,6 @@ mod tests {
         }
         for (i, b) in builds().enumerate() {
             assert!(!is_wide_build(b.0) && builds().take(i).all(|a| a.0 != b.0 && a.1 != b.1));
-        }
-    }
-
-    #[test]
-    fn the_recurrence_switch_takes_zero_or_one() {
-        for (raw, commit, form) in [
-            (None, true, Some(true)),
-            (None, false, Some(false)),
-            (Some("1"), true, Some(true)),
-            (Some("1"), false, None),
-            (Some(" 0 "), true, Some(false)),
-            (Some("0"), false, Some(false)),
-            (Some(""), true, None),
-            (Some("row"), true, None),
-        ] {
-            assert_eq!(parse_block_gdn(raw, commit), form, "{raw:?} {commit}");
         }
     }
 

@@ -68,15 +68,28 @@ impl Attention {
             operands: [a, b, c].map(|t| t.name.to_owned()),
             dims: [a, b, c].map(|t| t.dims.to_vec()),
         };
-        if [a, b, c].map(|t| t.bytes) != op.sizes() {
+        if [a, b, c].map(|t| t.bytes) != op.plain_sizes() {
             return Err(format!("inconsistent FP32 matrix extents at {}", node.name));
         }
         Ok(Some(op))
     }
 
-    pub(in super::super) fn sizes(&self) -> [u64; 3] {
+    /// The extents of the graph's tensors.
+    fn plain_sizes(&self) -> [u64; 3] {
         let Shape { batch, m, k, n, .. } = self.shape;
         [batch * m * k * 2, batch * k * n * 2, batch * m * n * 4]
+    }
+
+    /// Whether these are the value products of a wide prompt tile, which take both heads of a row at once.
+    pub(in super::super) fn beside(&self) -> bool {
+        !self.shape.transpose_b && super::super::wide_prompt::is_wide_rows(self.shape.batch / 2)
+    }
+
+    /// The extents of what the products read and write. Both heads side by side
+    /// ([`beside`](super::super::replay::beside)) make every query head's row of sums twice as wide.
+    pub(in super::super) fn sizes(&self) -> [u64; 3] {
+        let [a, b, c] = self.plain_sizes();
+        [a, b, if self.beside() { 2 * c } else { c }]
     }
 
     // TODO(rusty-bends-overhaul): Batch planes partition three disjoint tensors without a transpose copy or reduction split.
@@ -112,7 +125,20 @@ impl Attention {
             (BLayout::Kn, n)
         };
         let mut products = Vec::new();
-        if s.batch == 1 && planes {
+        if self.beside() {
+            // The values of both heads side by side: the weights of all 16 query
+            // heads against 512 columns, of which each reads the 256 of its own.
+            // TODO(rusty-bends-overhaul): one product a row, over that row's weights and values alone.
+            for i in 0..s.batch / 2 {
+                let plane = |x: Span| {
+                    let bytes = x.bytes() / (s.batch / 2);
+                    x.subspan(i * bytes, bytes).map_err(|e| e.to_string())
+                };
+                let (a, b, c) = (plane(a)?, plane(b)?, plane(c)?);
+                let g = Fp32Gemm::new(2 * m, k, 2 * n, layout, Bf16Matrix::new(a.address(), a.bytes(), k), Bf16Matrix::new(b.address(), b.bytes(), 2 * n), Fp32Matrix::new(c.address(), c.bytes(), 2 * n));
+                products.push(g.map_err(|e| e.to_string())?);
+            }
+        } else if s.batch == 1 && planes {
             let live = n.min(u32::try_from(columns).unwrap_or(u32::MAX));
             products = f32_tiles(m, k, live, layout, [INDEX_ROWS, INDEX_COLUMNS], buffers).map_err(|e| e.to_string())?;
         } else if s.batch == 1 && m > 256 && m.is_multiple_of(64) {

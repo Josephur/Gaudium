@@ -9,8 +9,11 @@
 pub(crate) mod banks;
 pub(crate) mod bind;
 pub mod cli;
+pub(crate) mod draft;
 pub(crate) mod fuse;
 pub(crate) mod kernels;
+mod lanes;
+mod pace;
 pub(crate) mod lower;
 pub(crate) mod plan;
 pub(crate) mod program;
@@ -38,11 +41,11 @@ mod tests {
     }
 
     #[derive(Default, Debug)]
-    struct Count {
+    pub(super) struct Count {
         ops: usize,
         tpc: usize,
         mme: usize,
-        tiles: u64,
+        pub tiles: u64,
         edges: usize,
         widest_wait: usize,
         scratch: u64,
@@ -55,7 +58,7 @@ mod tests {
         check_lowered(&lower::lower(g).unwrap_or_else(|e| panic!("{}: {e}", g.recipe_name())))
     }
 
-    fn check_lowered(l: &lower::Lowered) -> Count {
+    pub(super) fn check_lowered(l: &lower::Lowered) -> Count {
         let mut arena = Arena::hbm(0x1001_6000_0000_0000, 96 << 30).unwrap();
         let mut persistent = BTreeMap::new();
         for b in l.buffers.iter().filter(|b| b.persistent) {
@@ -143,6 +146,57 @@ mod tests {
         }
     }
 
+    /// The step of several lanes: every operation over the caches of a lane is one of that lane's own
+    /// step, over the same rows; what they share are the operations of a step that wide.
+    #[test]
+    fn a_step_of_several_lanes_lowers_to_the_operations_of_one() {
+        let d = routed(8);
+        let one = |t| plan::step_lower(&try_build_step_graph(&d, 4 * IK_CHUNK, 2, t, &[]).unwrap()).unwrap();
+        for (lanes, t) in [(2, 1), (4, 1), (2, 4), (4, 2)] {
+            let l = plan::step_lower(&super::super::try_build_lanes_step_graph(&d, 4 * IK_CHUNK, 2, t, lanes).unwrap()).unwrap();
+            eprintln!("{lanes} lanes of {t} rows: {:?}", check_lowered(&l));
+            let (alone, wide) = (one(t), one(t * lanes as u64));
+            let of = |l: &lower::Lowered, name: &str| l.ops.iter().find(|o| o.node == name).unwrap_or_else(|| panic!("no {name}")).clone();
+            for op in &l.ops {
+                let same = |o: &lower::Op| {
+                    let shape = |v: &[lower::Operand]| v.iter().map(|v| (v.dims.clone(), v.dtype)).collect::<Vec<_>>();
+                    assert_eq!((shape(&op.inputs), shape(&op.outputs)), (shape(&o.inputs), shape(&o.outputs)), "{}", op.node);
+                    assert_eq!(op.work, o.work, "{}", op.node);
+                };
+                let node = op.node.replace("embed_gather_s", "s_embed_gather").trim_start_matches("s_").to_string();
+                match node.strip_prefix('s').and_then(|n| n.split_once('_')) {
+                    Some((j, rest)) if j.parse::<usize>().is_ok_and(|j| j < lanes) => same(&of(&alone, rest)),
+                    _ if node.starts_with("embed_gather") => same(&of(&alone, "embed_gather")),
+                    _ => same(&of(&wide, &node)),
+                }
+            }
+            // no two operations write the same bytes, and the caches of the lanes are apart
+            let outs: Vec<&lower::Operand> = l.ops.iter().flat_map(|o| &o.outputs).collect();
+            assert!(outs.iter().enumerate().all(|(i, v)| outs[..i].iter().all(|w| !w.meets(v))));
+            let rings = l.buffers.iter().filter(|b| b.name.ends_with("_A7_kring")).count();
+            assert_eq!(rings, lanes);
+        }
+    }
+
+    /// The drafter's graphs, and the step over the rows of one block.
+    #[test]
+    fn the_drafter_graphs_lower_whole() {
+        use super::draft;
+        for nch in [1, 4] {
+            let max_ctx = 4 * IK_CHUNK;
+            let d = draft::tests::drafting(max_ctx, false);
+            let g = draft::geom(&d, max_ctx, plan::MAX_TILE).unwrap().unwrap();
+            eprintln!("block nch={nch}: {:?}", check_lowered(&draft::block(&g, nch, g.c.block, 1).unwrap()));
+            for rows in draft::COUNTS.map(|n| n + 1) {
+                let l = plan::step_lower(&try_build_step_graph(&d, max_ctx, nch, rows, &[]).unwrap()).unwrap();
+                eprintln!("check of {rows} rows nch={nch}: {:?}", check_lowered(&l));
+            }
+            for t in [1, 2, 4, 8, 256, plan::MAX_TILE] {
+                eprintln!("context T={t}: {:?}", check_lowered(&draft::context(&g, t).unwrap()));
+            }
+        }
+    }
+
     #[test]
     fn the_mini_prompt_graphs_lower_whole() {
         for (t, fp8) in [(256, false), (plan::MAX_TILE, false), (plan::MAX_TILE, true)] {
@@ -212,6 +266,8 @@ mod tests {
         let mut control = Arena::hbm(0x1001_60f0_0000_0000, 64 << 20).unwrap();
         let words = control.persistent(ROUTE_ARENA, 4096).unwrap();
         let owner = CompactOwner { table: control.persistent(512 << 10, 4096).unwrap(), depth: 128, caps: g2cf_proto::mme_indirect::CAP_ALL };
+        // The edges of the lowering are all there are: the constructor refuses a read of bytes whose
+        // writer the reader does not wait for.
         // A program without experts is one completion window, whose group is 128 deep; one with
         // experts reads its route words in the order the session issues its products.
         let completes = |nodes: &[Node], buffers: &[Span], what: &str| {
@@ -273,8 +329,6 @@ mod tests {
                 let nodes = program::nodes(&l, &spans, &edges, p, at, &mut |op, launch| host(&[buffers[0], words, code], op, launch)).unwrap();
                 assert_eq!(nodes.len(), p.nodes);
                 in_place(&nodes);
-                let n = nodes.len();
-                let nodes = Dag::with_tiled_dependencies(nodes, &buffers).unwrap_or_else(|e| panic!("step nch={nch} ops {:?} ({n} nodes): {e:?}", p.ops));
                 completes(&nodes, &buffers, "step");
             }
             eprintln!(
@@ -283,6 +337,77 @@ mod tests {
                 ps.iter().map(|p| p.nodes).collect::<Vec<_>>(),
                 routes.taken()
             );
+        }
+        // The drafter's programs and the step that checks a block, bound as the runtime binds them.
+        for max_ctx in [4 * IK_CHUNK, 256 * IK_CHUNK] {
+            use super::draft;
+            let d = draft::tests::drafting(max_ctx, false);
+            let g = draft::geom(&d, max_ctx, plan::MAX_TILE).unwrap().unwrap();
+            let p = plan::build(&d, max_ctx, plan::MAX_TILE).unwrap();
+            let mut arena = Arena::hbm(0x1001_6000_0000_0000, 120 << 30).unwrap();
+            let bufs: BTreeMap<String, _> = p.buffers.iter().map(|(n, &b)| (n.clone(), arena.persistent(b, bind::ALIGN).unwrap())).collect();
+            let rows = runtime::Rows::carve(&d, p.tile, &mut |b| arena.persistent(b, bind::ALIGN).map_err(|e| e.to_string())).unwrap();
+            let scratch = arena.persistent(p.scratch, bind::ALIGN).unwrap();
+            let buffers = [arena.backing(), words];
+            let mut routes = Routes::new(words);
+            let nch = plan::chunks(&d, max_ctx);
+            let mut runs = vec![];
+            for l in [draft::block(&g, nch, g.c.block, 1).unwrap(), draft::context(&g, 8).unwrap(), draft::context(&g, 1).unwrap()] {
+                let names = draft::step_names(&g, &d, &l, &bufs, 0).unwrap();
+                runs.push((l, names));
+            }
+            for rows in draft::COUNTS.map(|n| n + 1) {
+                runs.push((plan::step_lower(&try_build_step_graph(&d, max_ctx, nch, rows, &[]).unwrap()).unwrap(), bufs.clone()));
+            }
+            let key = PromptKey::Context(p.tile);
+            let (l, _) = runtime::prompt_graph(&d, Some(&g), max_ctx, key).unwrap();
+            let names = runtime::prompt_names(&rows, &bufs, &d, Some(&g), key, &l).unwrap();
+            runs.push((l, names));
+            for window in draft::windows(g.vocab_pad) {
+                runs.push((draft::fold(&g, window.end - window.start).unwrap(), bufs.clone()));
+            }
+            for (i, (l, names)) in runs.iter().enumerate() {
+                let spans = bind::spans(l, names, scratch).unwrap();
+                let edges = bind::edges(l, &spans).unwrap();
+                let ps = program::programs(l, &spans).unwrap();
+                eprintln!("drafter graph {i} at {max_ctx}: programs of {:?} nodes", ps.iter().map(|p| p.nodes).collect::<Vec<_>>());
+                for prog in ps {
+                    let (_, at) = program::place(l, &spans, &prog, &mut routes).unwrap();
+                    let nodes = program::nodes(l, &spans, &edges, &prog, at, &mut |op, launch| host(&[buffers[0], words, code], op, launch)).unwrap();
+                    in_place(&nodes);
+                    completes(&nodes, &buffers, &format!("drafter graph {i}"));
+                }
+            }
+        }
+        // The steps several lanes share, with a context behind the last lane's rows.
+        for fp8 in [true, false] {
+            use super::draft;
+            let max_ctx = 4 * IK_CHUNK;
+            let d = draft::tests::drafting(max_ctx, fp8);
+            let g = draft::geom(&d, max_ctx, plan::MAX_TILE).unwrap().unwrap();
+            let p = plan::build_lanes(&d, max_ctx, plan::MAX_TILE, 4, Default::default()).unwrap();
+            let mut arena = Arena::hbm(0x1001_6000_0000_0000, 120 << 30).unwrap();
+            let bufs: BTreeMap<String, _> = plan::placed(&d, &p.buffers).into_iter().map(|(n, b)| (n.to_string(), arena.persistent(b, bind::ALIGN).unwrap())).collect();
+            let scratch = arena.persistent(p.scratch, bind::ALIGN).unwrap();
+            let buffers = [arena.backing(), words];
+            for (n, t) in plan::shared_shapes(4, 8) {
+                let mut routes = Routes::new(words);
+                let taps = draft::context(&g, t).unwrap();
+                let names = draft::step_names(&g, &d, &taps, &bufs, (n as u64 - 1) * t).unwrap();
+                let block = (t > 1).then(|| (draft::block(&g, 1, t, n).unwrap(), bufs.clone()));
+                for (l, names) in [(plan::lanes_lower(&d, max_ctx, 1, t, n).unwrap(), bufs.clone()), (taps, names)].into_iter().chain(block) {
+                    let spans = bind::spans(&l, &names, scratch).unwrap();
+                    let edges = bind::edges(&l, &spans).unwrap();
+                    let ps = program::programs(&l, &spans).unwrap();
+                    eprintln!("{n} lanes of {t} rows: programs of {:?} nodes", ps.iter().map(|p| p.nodes).collect::<Vec<_>>());
+                    for prog in ps {
+                        let (_, at) = program::place(&l, &spans, &prog, &mut routes).unwrap();
+                        let nodes = program::nodes(&l, &spans, &edges, &prog, at, &mut |op, launch| host(&[buffers[0], words, code], op, launch)).unwrap();
+                        in_place(&nodes);
+                        completes(&nodes, &buffers, &format!("{n} lanes of {t} rows"));
+                    }
+                }
+            }
         }
         // Every prompt graph use, bound as the runtime binds it: the plan's named buffers and the
         // tile's rows.
@@ -312,8 +437,8 @@ mod tests {
             }
             let mut most = 0;
             for key in keys {
-                let (l, what) = runtime::prompt_graph(&d, max_ctx, key).unwrap();
-                let names = runtime::prompt_names(&rows, &bufs, &d, key, &l).unwrap();
+                let (l, what) = runtime::prompt_graph(&d, None, max_ctx, key).unwrap();
+                let names = runtime::prompt_names(&rows, &bufs, &d, None, key, &l).unwrap();
                 let spans = bind::spans(&l, &names, scratch).unwrap();
                 let edges = bind::edges(&l, &spans).unwrap();
                 for prog in program::programs(&l, &spans).unwrap() {
@@ -321,7 +446,6 @@ mod tests {
                     let nodes = program::nodes(&l, &spans, &edges, &prog, at, &mut |op, launch| host(&[buffers[0], words, code], op, launch)).unwrap();
                     in_place(&nodes);
                     most = most.max(nodes.len());
-                    let nodes = Dag::with_tiled_dependencies(nodes, &buffers).unwrap_or_else(|e| panic!("{what}: {e:?}"));
                     completes(&nodes, &buffers, &what);
                 }
             }

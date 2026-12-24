@@ -23,6 +23,9 @@ simulated cycle count, or what differed.
 | `attn_softmax16_fp8` | `gaudium_attn_softmax16` | all 512 lookup mantissas match the original rounded BF16 polynomial, and FP8 probabilities and FP32 statistics match the BF16-polynomial kernel on whole, partially visible and empty chunks |
 | `gdn_relayout` | `gaudium_gdn_relayout` | every FP32 word of 48 recurrent state heads agrees with the host layout in both directions, including a read from a nonzero slot |
 | `gdn_valid_rows` | `gaudium_gdn_gate` (chunked, `-DVALID`), `gaudium_gdn_prepa` + `gaudium_gdn_prepb`, `gaudium_gdn_prep` (row-parallel and per-block, slotted) | a tile padded from Te to W rows with the slot pair `[slot, Te]` leaves the same bits as an unpadded Te-row tile in every row of its chunks and in the conv state, and zero rows past them (100/192, 150/192, 64/128, 1/8, 300/384, 192/192); a full tile's gate equals the three-input build's |
+| `direct_gdn_grid_r2_*`, `direct_gdn_grid_r3_*` | `gdn_grid_*`, `gdn_grid_tile_*`, `gdn_grid_wide_*` | steps of 1 to 16 rows with random accepted counts, padded tiles of 32 and 64 rows from any start and the build for whole chunks leave the same output rows and the same state, bit for bit, as the definition in `gdn_grid.h` computed row by row, across chunk ends, with every fifth step run twice and the state a step writes full of NaN before it, and padding rows come out as zeros (32 and 48 value heads). The rows of one key head are so small that its products lie around 2^-126. `*_1_slot`: a state of one slot, which steps of one row write over. The simulator makes a store visible at once, so it cannot show a missing fence |
+| `direct_gdn_chunks_r2`, `direct_gdn_chunks_r3` | `gdn_coef_*`, `gdn_rows`, `gdn_next`, `gdn_out` | with the products between them, which the matrix engines take on the card, done by the host: a tile of several chunks leaves the output rows and the state of the same definition, bit for bit |
+| `direct_gdn_operands_r2`, `direct_gdn_operands_r3` | `gdn_prepg_*`, `gdn_prepj_*` | both layouts of the operands, by row for `gdn_grid_*` and as the stacks of the products, hold the same bits |
 | `attn_vnat8` | `gaudium_attn_vnat8` | every BF16 input encoding goes through the original V row reorder and the SDK cast kernels; the FP8 output matches byte for byte at 128 and 256 channels, and a retained update leaves preceding chunks untouched |
 | `attn_combine_pair` | `gaudium_attn_combine` and `gaudium_attn128_combine` | plain, unrolled and paired prefill modes select their respective kernels and agree byte for byte for five rows, masked chunks and lane-dependent sums |
 | `add_norm` | `gaudium_fused_add_norm` (`add_norm_gaudi2.c`, zero-centred weights) | the residual sums bit for bit, the normalised rows within one BF16 unit of the host reference, and at most 1 % of them one unit off (0 measured) |
@@ -45,7 +48,22 @@ simulated cycle count, or what differed.
 The simulator models the TPC's instructions and numerics, not its timing or its store queue: a
 store is visible to the next load at once. A hazard that only shows on the card (the "stale
 zeros" note in `add_norm_gaudi2.c`) is out of its reach, and so is anything about the graph the
-kernel runs in. The regression gate ([docs/gate.md](gate.md)) covers the kernels on the card.
+kernel runs in. The regression gate ([docs/gate.md](gate.md)) covers the kernels on the card. Two more
+differences were measured:
+
+- **S0 right behind a move into it.** A load in the instruction after a load-unit move into S0
+  (`mov.f32 S0, S28`, then `ld_l_v V4, S0`) still sees the old S0 on the card. Other registers are right.
+  tpc-clang does not know the difference. `gaudium/tests/direct_kernel_sources.rs` looks for the pair when
+  pins are renewed. If it finds one, change the order of the loads around it.
+- **Sums at the edge of the normal range.** The simulator turns every exact result of an FP32 multiply-add
+  below 2^-126 into 0. The card rounds it first, so one within 2^-150 of 2^-126 becomes 2^-126.
+  `gdn_grid.h` avoids such sums.
+- **A load of what the same launch has stored.** Measured with `gdn_grid`: a vector load of an address that a
+  vector store of the same launch wrote can bring the old bytes when other work loads the memory. It happened in up
+  to 18 % of the launches of one case and in none of others with the same code. The semaphore pair the TPC user
+  guide names for this (`aso` on the vector pipe, then on the scalar pipe) changed nothing. So a kernel keeps what
+  it still needs in local memory or registers, and never reads its own output back. To test it, fill the output with
+  NaN before the call, as `case_direct_gdn_grid` does.
 
 One more difference was measured: on the card, a vector load of an address that the same launch has
 stored can bring the old bytes when other work loads the memory, and the semaphore pair of the TPC user

@@ -24,7 +24,7 @@ fn cases() -> BTreeMap<String, (Program, Vec<Tensor>)> {
     let plan = DecodePlan::build(&spec).unwrap();
     let model = Arena::hbm(MODEL, plan.storage.bytes()).unwrap().backing();
     let bindings = plan.bind_storage(model).unwrap();
-    let graph = graphs::build_q4_decode_step_graph_mode(&spec, 4096, 1, true, true, &[]);
+    let graph = graphs::build_q4_direct_decode_step_graph(&spec, 4096, 1);
     let mut cases = BTreeMap::new();
     let mut count = 0;
     for node in graph.node_io_views() {
@@ -64,10 +64,10 @@ fn cases() -> BTreeMap<String, (Program, Vec<Tensor>)> {
         assert_eq!(p.spec.scalar_words, p.scalars.len());
         // The glue augments graph parameters with sizes and derived constants.
         let params = match node.guid {
-            "gaudium_gdn_prep" | "gaudium_gdn_f32v" | "gaudium_gdn_post" | "gaudium_ple_conv" => {
+            "gaudium_gdn_prep" | "gaudium_gdn_post" | "gaudium_ple_conv" => {
                 &p.scalars[1..]
             }
-            "gaudium_gdn_gate" | "gaudium_ple_gate" | "gaudium_attn_post_f32" => &[],
+            "gaudium_gdn_gate" | "gaudium_gdn_grid" | "gaudium_ple_gate" | "gaudium_attn_post_f32" => &[],
             "gaudium_attn_prep" => &p.scalars[1..2],
             "gaudium_qsa_gather" => &p.scalars[1..3],
             _ => p.scalars,
@@ -148,7 +148,8 @@ fn wave_decode_contracts_reject_altered_views_scalars_partitions_and_code() {
         // Independently check the index geometry returned by the glue.
         let [x, y] = match guid.as_str() {
             "gaudium_gdn_prep" | "gaudium_ple_conv" => [64, 1],
-            "gaudium_gdn_f32v" | "gaudium_gdn_post" => [32, 1],
+            "gaudium_gdn_grid" => [16, 1],
+            "gaudium_gdn_post" => [32, 1],
             "gaudium_ple_gate" => [4, 1],
             "gaudium_attn_prep" => [18, 1],
             "gaudium_qsa_gather" => [1, 24],
@@ -190,7 +191,7 @@ fn release_objects_authenticate_and_require_the_expected_vlm_mode() {
         let program = experts::checked(&data, p.file, p.spec).unwrap();
         let h6 = !matches!(
             guid.as_str(),
-            "gaudium_gdn_f32v"
+            "gaudium_gdn_grid"
                 | "gaudium_qsa_score"
                 | "gaudium_qsa_select"
                 | "gaudium_qsa_gather"
@@ -318,7 +319,7 @@ fn slot_replay_fails_closed_outside_two_slot_4k_ring4_geometry() {
         for guid in [
             "gaudium_gdn_prep",
             "gaudium_gdn_gate",
-            "gaudium_gdn_f32r",
+            "gaudium_gdn_grid",
             "gaudium_ple_conv",
             "gaudium_attn_prep",
             "gaudium_qsa_prep",
@@ -341,6 +342,6 @@ fn slot_replay_fails_closed_outside_two_slot_4k_ring4_geometry() {
         assert!(slot_replay("gaudium_gdn_f32v", rows, 4, 4096).is_none());
     }
     for bad_rows in [0, 2, 3, 8, 32, 64] {
-        assert!(slot_replay("gaudium_gdn_f32r", bad_rows, 4, 4096).is_none());
+        assert!(slot_replay("gaudium_gdn_grid", bad_rows, 4, 4096).is_none());
     }
 }

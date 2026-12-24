@@ -26,7 +26,7 @@ fn kind(name: &str) -> Kind {
     match classify(generic.as_deref().unwrap_or(base)) {
         BufKind::Weight => Kind::Weight,
         BufKind::Kv => Kind::Kv,
-        BufKind::Pair { .. } | BufKind::Ckpt => Kind::State,
+        BufKind::Pair { .. } | BufKind::Ckpt | BufKind::State => Kind::State,
         BufKind::Scratch => Kind::Act,
     }
 }

@@ -332,7 +332,7 @@ pub(super) fn run(
                     let _ = request.reply.send(Ok(Event::Complete(Box::new(report))));
                 }
                 Err(e) => {
-                    if e.is::<PickRejected>() {
+                    if ends_alone(&*e) {
                         // A rejected host pick follows a complete drain. The
                         // next request starts with fresh state, even after EOS.
                         owner.verify()?;
@@ -340,9 +340,7 @@ pub(super) fn run(
                         continue;
                     }
                     let _ = request.reply.send(Err(e.to_string()));
-                    if !ends_as_usual(e.as_ref()) {
-                        return Err(e);
-                    }
+                    Failed::from(e).closed_as_usual()?;
                     break;
                 }
             }
@@ -353,14 +351,14 @@ pub(super) fn run(
     live.set_phase("closing", "releasing Direct-SCAL block verifier");
     let outcome = match taps.map(Taps::close).transpose() {
         Ok(_) => outcome,
-        Err(e) => Err(failed_close(&load.teardown, format!("Direct NIC close: {e}")).into()),
+        Err(e) => Err(direct_close::keep_closed(&load.teardown, format!("Direct NIC close: {e}")).into()),
     };
     if let Err(e) = session.close() {
         let message = match outcome {
             Ok(()) => format!("Direct-SCAL close: {e}"),
             Err(err) => format!("{err}, Direct-SCAL close: {e}"),
         };
-        return Err(failed_close(&load.teardown, message).into());
+        return Err(direct_close::keep_closed(&load.teardown, message).into());
     }
     outcome
 }

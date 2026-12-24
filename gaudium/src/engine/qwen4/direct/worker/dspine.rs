@@ -35,6 +35,10 @@ const SEED_ANCHOR: u8 = 24;
 const STEER_DOSE: u8 = 27;
 // Live steering dose update piggybacked on a PREFILL/BLOCK continue ack.
 pub(super) const GO_DOSE: u8 = 28;
+// Initial Mode::Auto prompt-boundary probe `(reading, verdict_row)` sent before GENERATE.
+const STEER_AUTO: u8 = 29;
+// Child to parent: resolved Mode::Auto prompt-boundary verdict (`armed: u8`).
+pub(super) const STEER_VERDICT: u8 = 30;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -599,7 +603,7 @@ impl Remote {
         w.send(done)?;
         w.send(reused)?;
         w.flush()?;
-        w.cancelled_or_dose(&self.steer_dose)
+        w.cancelled_or_dose(&self.steer_dose, &self.steer_live_override)
     }
     // Already available as the next verification inputs. Sending the
     // preview never asks the parent for an ID and never reads the device.
@@ -630,7 +634,7 @@ impl Remote {
             w.send_frames(tap, true)?
         }
         w.respond(END)?;
-        w.cancelled_or_dose(&self.steer_dose)
+        w.cancelled_or_dose(&self.steer_dose, &self.steer_live_override)
     }
     pub(super) fn serve_blocks(&self, engine: &mut dyn GenEngine, kind: Kind) -> io::Result<()> {
         let mut w = self.link()?;
@@ -658,6 +662,15 @@ impl Remote {
                 STEER_DOSE => {
                     let bits = u32::try_from(w.recv()?).map_err(|_| bad("invalid steer dose"))?;
                     self.steer_dose.store(bits, Ordering::Release);
+                    self.steer_live_override.store(false, Ordering::Release);
+                    *self.steer_auto.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                    continue;
+                }
+                STEER_AUTO => {
+                    let probe = crate::engine::direct_steer::read_steer_auto(&mut *w, |l| l.recv())?;
+                    self.steer_dose.store(0.0f32.to_bits(), Ordering::Release);
+                    self.steer_live_override.store(false, Ordering::Release);
+                    *self.steer_auto.lock().unwrap_or_else(|p| p.into_inner()) = Some(probe);
                     continue;
                 }
                 GENERATE => false,
@@ -794,8 +807,19 @@ impl Client {
             Some(st) => {
                 let ask = p.steer.as_ref().and_then(|r| r.ask);
                 let ver = st.version();
-                let dose = crate::engine::direct_steer::effective_manual_dose_for(st, p.steer.as_ref())?;
-                Some((crate::engine::direct_steer::follows_live_control(ask.as_ref()), ver, dose))
+                let res = crate::engine::direct_steer::resolve_start(st, p.steer.as_ref(), prompt)?;
+                let (last_dose, probing) = match res.start {
+                    crate::engine::direct_steer::SteerStart::Fixed(d) => (d, false),
+                    crate::engine::direct_steer::SteerStart::Auto { .. } => (0.0, true),
+                };
+                Some((
+                    crate::engine::direct_steer::follows_live_control(ask.as_ref()),
+                    ver,
+                    res.start,
+                    last_dose,
+                    res.prior_verdict,
+                    probing,
+                ))
             }
             None => {
                 if p.steer.is_some() {
@@ -890,24 +914,28 @@ impl Client {
         images: Vec<PreparedImage>,
         limit: usize,
         pin: u64,
-        init_steer: Option<(bool, u64, f32)>,
+        init_steer: Option<(bool, u64, crate::engine::direct_steer::SteerStart, f32, Option<bool>, bool)>,
         control: &dyn Fn() -> u8,
         emit: &mut dyn FnMut(i32),
     ) -> io::Result<(Result<GenReport, String>, State)> {
         let mut steer_state = init_steer;
-        let send_ack = |w: &mut Link, ctl: u8, st: &Option<Arc<crate::steer::Steering>>, state: &mut Option<(bool, u64, f32)>| -> io::Result<()> {
+        let send_ack = |w: &mut Link, ctl: u8, st: &Option<Arc<crate::steer::Steering>>, state: &mut Option<(bool, u64, crate::engine::direct_steer::SteerStart, f32, Option<bool>, bool)>| -> io::Result<()> {
             if ctl != CANCEL {
-                if let (Some(st), Some((true, last_ver, last_dose))) = (st, state.as_mut()) {
+                if let (Some(st), Some((true, last_ver, _, last_dose, armed, probing))) = (st, state.as_mut()) {
                     let cur = st.version();
                     if cur != *last_ver {
                         *last_ver = cur;
-                        if let Ok(next) = crate::engine::direct_steer::manual_dose(&st.control()) {
-                            if next.to_bits() != last_dose.to_bits() {
-                                *last_dose = next;
-                                w.tag(GO_DOSE)?;
-                                w.send(u64::from(next.to_bits()))?;
-                                return w.flush();
-                            }
+                        let live = st.control();
+                        let leave_probe = *probing && !(live.enabled && live.mode == crate::steer::Mode::Auto);
+                        if leave_probe {
+                            *probing = false;
+                        }
+                        let next = crate::engine::direct_steer::resolve_live_dose(st, *armed);
+                        if leave_probe || next.to_bits() != last_dose.to_bits() {
+                            *last_dose = next;
+                            w.tag(GO_DOSE)?;
+                            w.send(u64::from(next.to_bits()))?;
+                            return w.flush();
                         }
                     }
                 }
@@ -934,9 +962,17 @@ impl Client {
         let start = Instant::now();
         // Preserve the ordinary DSpine and DFlash2 wire format, including
         // observation of committed blocks without candidate readbacks.
-        if let Some((_, _, dose)) = steer_state {
-            w.tag(STEER_DOSE)?;
-            w.send(u64::from(dose.to_bits()))?;
+        if let Some((_, _, start, _, _, _)) = steer_state {
+            match start {
+                crate::engine::direct_steer::SteerStart::Fixed(dose) => {
+                    w.tag(STEER_DOSE)?;
+                    w.send(u64::from(dose.to_bits()))?;
+                }
+                crate::engine::direct_steer::SteerStart::Auto { reading, verdict_row } => {
+                    w.tag(STEER_AUTO)?;
+                    crate::engine::direct_steer::write_steer_auto(w, reading, verdict_row, |l, v| l.send(v))?;
+                }
+            }
         }
         let fusion = p.dfusion.as_ref().filter(|_| pin != 0);
         let capture = fusion.filter(|tap| tap.active || tap.stride != 0);
@@ -995,6 +1031,23 @@ impl Client {
                 OBSERVATION => {
                     if let Some(block) = w.observation()? {
                         live.set_profile(block);
+                    }
+                }
+                STEER_VERDICT => {
+                    let armed = w.flag()?;
+                    if let Some(req) = &p.steer {
+                        req.set_verdict(armed);
+                    }
+                    let mut restart = false;
+                    if let (Some(st), Some((_, _, _, last_dose, armed_slot, probing))) = (&self.steer, steer_state.as_mut()) {
+                        *armed_slot = Some(armed);
+                        *probing = false;
+                        *last_dose = crate::steer::verdict_dose(&st.patch.rule, armed);
+                        restart = armed && *last_dose != 0.0;
+                    }
+                    if restart {
+                        // Armed Phase 2 restarts prefill from row 0 with the steered prefix mark.
+                        progress = None;
                     }
                 }
                 fusion::REFINE

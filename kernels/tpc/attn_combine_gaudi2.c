@@ -33,10 +33,7 @@
     _p = v_f32_mac_b(_p, _r, (float64)1.0f, 0, 1, 0); \
     int64 _n = v_i32_shl_b(v_convert_f32_to_i32_b(_z, SW_RHNE, 0, 1, 0), 23, 0, 0, 1, 0); \
     int64 _b = v_i32_add_b(*(int64*)&_p, _n, 0, 0, 1, 0); *(float64*)&_b; })
-#if defined(OCTAVES)
-// -DOCTAVES: m counts whole octaves (attn_softmax8), so a weight is 2^(m - M), exact, and 0 from 127 octaves down.
-#define DEXP(x) ({ int64 _n = v_convert_f32_to_i32_b(v_f32_max_b((x), -127.f), SW_RHNE); (float64)(v_i32_shl_b(_n, 23) + 0x3f800000); })
-#elif defined(VENDOR_EXP)
+#if defined(VENDOR_EXP)
 #define DEXP(x) v_exp_f32(x)
 #else
 #define DEXP(x) EXPD(x)
@@ -67,10 +64,6 @@ __local__ float64 W[CS_NW];
 #endif
 #ifdef FRESH
 void main(tensor ao_part, tensor stats, tensor ao_f, tensor stats_f, tensor ao, int nch)
-#elif defined(ACCUM)
-// -DACCUM: online group fold (no 1/S divide). Folds `nch` pages from ao_part/stats into running
-// (ao_acc, stats_acc). With first == 1 overwrites; with first == 0 rescales and merges prior state.
-void main(tensor ao_part, tensor stats, tensor ao_acc, tensor stats_acc, int nch, int first)
 #elif defined(DYNCH)
 // -DDYNCH: the chunk count comes from the tile's cursor in device memory: nch = ceil((cursor + rows) / 2^shift), the chunks
 // that hold a key some row of the tile sees, capped to the chunks the tensors hold. One program serves every tile position.
@@ -85,11 +78,7 @@ void main(tensor ao_part, tensor stats, tensor ao, int nch)
 {
     const int5 idx = get_index_space_offset();
     const int5 isz = get_index_space_size();
-#ifdef ACCUM
-    const int G = get_dim_size(ao_acc, 2);
-#else
     const int G = get_dim_size(ao, 2);
-#endif
 #ifdef DYNCH
     int5 zc = {0, 0, 0, 0, 0};
     const int cur = s_i32_ld_g(gen_addr(zc, cursor));
@@ -306,15 +295,6 @@ void main(tensor ao_part, tensor stats, tensor ao, int nch)
         // separate accumulators and preserve the chunk order of the one-row tail.
         for (; row + 1 < end; row += 2) {
             float64 maxima[2] = {NEG, NEG};
-#ifdef ACCUM
-            if (!first) {
-#pragma unroll
-                for (int r = 0; r < 2; ++r) {
-                    int5 sc = {0, 0, row + r, g, 0};
-                    maxima[r] = v_f32_max_b(maxima[r], v_f32_ld_tnsr_b(sc, stats_acc));
-                }
-            }
-#endif
 #pragma unroll 4
             for (int ch = 0; ch < nch; ++ch) {
 #pragma unroll
@@ -326,23 +306,6 @@ void main(tensor ao_part, tensor stats, tensor ao, int nch)
 
             float64 sums[2] = {0};
             float64 partial[2][ATT_DH / 64] = {{0}};
-#ifdef ACCUM
-            if (!first) {
-#pragma unroll
-                for (int r = 0; r < 2; ++r) {
-                    int5 sc = {0, 0, row + r, g, 0};
-                    float64 m = v_f32_ld_tnsr_b(sc, stats_acc);
-                    sc[1] = 1;
-                    float64 w = DEXP(m - maxima[r]);
-                    sums[r] = w * v_f32_ld_tnsr_b(sc, stats_acc);
-#pragma unroll
-                    for (int v = 0; v < ATT_DH / 64; ++v) {
-                        int5 ac = {v * 64, row + r, g, 0, 0};
-                        partial[r][v] = w * v_f32_ld_tnsr_b(ac, ao_acc);
-                    }
-                }
-            }
-#endif
 #pragma unroll 2
             for (int ch = 0; ch < nch; ++ch) {
                 const int b = ch * G + g;
@@ -362,17 +325,6 @@ void main(tensor ao_part, tensor stats, tensor ao, int nch)
             }
 #pragma unroll
             for (int r = 0; r < 2; ++r) {
-#ifdef ACCUM
-                int5 sc = {0, 0, row + r, g, 0};
-                v_f32_st_tnsr(sc, stats_acc, maxima[r]);
-                sc[1] = 1;
-                v_f32_st_tnsr(sc, stats_acc, sums[r]);
-#pragma unroll
-                for (int v = 0; v < ATT_DH / 64; ++v) {
-                    int5 oc = {v * 64, row + r, g, 0, 0};
-                    v_f32_st_tnsr(oc, ao_acc, partial[r][v]);
-                }
-#else
                 float64 inv = v_reciprocal_f32(sums[r]);
 #ifdef K8V4
                 K8V4_INV_STORE(row + r, g, partial[r][0] * inv, partial[r][1] * inv, partial[r][2] * inv, partial[r][3] * inv);
@@ -383,7 +335,6 @@ void main(tensor ao_part, tensor stats, tensor ao, int nch)
                     v_f32_st_tnsr(oc, ao, partial[r][v] * inv);
                 }
 #endif
-#endif
             }
         }
         for (; row < end; ++row) {
@@ -391,12 +342,6 @@ void main(tensor ao_part, tensor stats, tensor ao, int nch)
         for (int row = idx[0]; row < idx[0] + isz[0]; ++row) {
 #endif
             float64 M = NEG;
-#ifdef ACCUM
-            if (!first) {
-                int5 sc = {0, 0, row, g, 0};
-                M = v_f32_max_b(M, v_f32_ld_tnsr_b(sc, stats_acc));
-            }
-#endif
 #ifdef UNROLL
 #pragma unroll 4
 #endif
@@ -405,21 +350,6 @@ void main(tensor ao_part, tensor stats, tensor ao, int nch)
             { int5 sc = {0, 0, row, g, 0}; M = v_f32_max_b(M, v_f32_ld_tnsr_b(sc, stats_f)); }
 #endif
             float64 S = 0.f, o0 = 0.f, o1 = 0.f, o2 = 0.f, o3 = 0.f;
-#ifdef ACCUM
-            if (!first) {
-                int5 sc = {0, 0, row, g, 0};
-                float64 m = v_f32_ld_tnsr_b(sc, stats_acc); sc[1] = 1; float64 s = v_f32_ld_tnsr_b(sc, stats_acc);
-                float64 w = DEXP(m - M);
-                S = w * s;
-                int5 ac = {0, row, g, 0, 0};
-                o0 = w * v_f32_ld_tnsr_b(ac, ao_acc); ac[0] = 64;
-                o1 = w * v_f32_ld_tnsr_b(ac, ao_acc);
-#if ATT_DH == 256
-                ac[0] = 128; o2 = w * v_f32_ld_tnsr_b(ac, ao_acc); ac[0] = 192;
-                o3 = w * v_f32_ld_tnsr_b(ac, ao_acc);
-#endif
-            }
-#endif
 #ifdef UNROLL
 #pragma unroll 4
 #endif
@@ -452,21 +382,6 @@ void main(tensor ao_part, tensor stats, tensor ao, int nch)
 #endif
             }
 #endif
-#ifdef ACCUM
-            int5 sc = {0, 0, row, g, 0};
-            v_f32_st_tnsr(sc, stats_acc, M);
-            sc[1] = 1;
-            v_f32_st_tnsr(sc, stats_acc, S);
-            int5 oc = {0, row, g, 0, 0};
-            v_f32_st_tnsr(oc, ao_acc, o0); oc[0] = 64;
-            v_f32_st_tnsr(oc, ao_acc, o1);
-#if ATT_DH == 256
-            oc[0] = 128; v_f32_st_tnsr(oc, ao_acc, o2); oc[0] = 192;
-            v_f32_st_tnsr(oc, ao_acc, o3);
-#else
-            (void)o2; (void)o3;
-#endif
-#else
             float64 inv = v_reciprocal_f32(S);
 #ifdef K8V4
             K8V4_INV_STORE(row, g, o0 * inv, o1 * inv, o2 * inv, o3 * inv);
@@ -479,7 +394,6 @@ void main(tensor ao_part, tensor stats, tensor ao, int nch)
             v_f32_st_tnsr(oc, ao, o3 * inv);
 #else
             (void)o2; (void)o3;
-#endif
 #endif
 #endif
         }

@@ -161,6 +161,8 @@ fn protocol_peer() {
         shortlist: AtomicBool::new(false),
         previews: AtomicBool::new(false),
         steer_dose: std::sync::atomic::AtomicU32::new(0),
+        steer_live_override: AtomicBool::new(false),
+        steer_auto: Mutex::new(None),
         queue_member: None,
     });
     let mut engine = TestDecode {
@@ -230,8 +232,7 @@ fn test_worker(mode: &str) -> Worker {
         ledger,
         live: LiveReporter::in_memory("test", "test", "test"),
         teardown: Teardown::default(),
-        failed: None,
-        failing: Failing::default(),
+        repeats: Repeats::alone(),
     }
 }
 
@@ -336,12 +337,12 @@ fn a_refused_step_gives_the_card_back_with_the_receipt_of_its_close() {
 /// An error that stays would load the model for every request.
 #[test]
 fn a_second_refused_step_without_a_whole_reply_in_between_keeps_the_card_closed() {
-    let failing = Failing::default();
+    let repeats = Repeats::alone();
     // (a cancelled reply shows nothing)
     let cancelled = AtomicBool::new(true);
     for (reply, back) in [(None, true), (Some(false), true), (Some(true), false), (Some(false), true), (None, false)] {
         let mut engine = test_worker("normal");
-        engine.failing = failing.clone();
+        engine.repeats = repeats.next();
         let p = GenParams { max_new: 2, ..Default::default() };
         if let Some(cancel) = reply {
             engine.generate_cancellable(&[1], &p, cancel.then_some(&cancelled), &mut |_| {}).unwrap();
@@ -387,15 +388,10 @@ fn profile_and_filters_are_process_local() {
     let profile = Path::new("/private/mock-profile");
     // The isolated worker must make the same prompt plan as its parent.
     for selected in [None, Some(profile)] {
-        for key in [
-            crate::engine::qwen4::direct::replay::PREFILL_COMMIT_ENV,
-            crate::engine::qwen4::direct::wide_prompt::BLOCK_GDN_ENV,
-            crate::engine::qwen4::direct::multi::in_place::ENV,
-        ] {
-            let child = command(selected);
-            let inherited = child.get_envs().find(|(name, _)| *name == key).and_then(|(_, value)| value);
-            assert_eq!(inherited, std::env::var_os(key).as_deref());
-        }
+        let key = crate::engine::qwen4::direct::replay::PREFILL_COMMIT_ENV;
+        let child = command(selected);
+        let inherited = child.get_envs().find(|(name, _)| *name == key).and_then(|(_, value)| value);
+        assert_eq!(inherited, std::env::var_os(key).as_deref());
     }
     let plain = command(None);
     for key in ["SCAL_CFG_OVERRIDE_PATH", "HABANA_SCAL_BIN_PATH"] {
@@ -433,6 +429,8 @@ fn reporter_peer() {
         shortlist: AtomicBool::new(false),
         previews: AtomicBool::new(false),
         steer_dose: std::sync::atomic::AtomicU32::new(0),
+        steer_live_override: AtomicBool::new(false),
+        steer_auto: Mutex::new(None),
     };
     remote.inherit_queue_membership();
     let live = LiveReporter::from_env("gaudium", "test", "engine", false);
@@ -585,8 +583,7 @@ fn ready_digest_mismatch_closes_child_cleanly() {
         ledger: [0; 5],
         live: LiveReporter::in_memory("test", "test", "test"),
         teardown: teardown.clone(),
-        failed: None,
-        failing: Failing::default(),
+        repeats: Repeats::alone(),
     };
     let err = finish_ready(&mut worker)
         .expect("handshake io should succeed")

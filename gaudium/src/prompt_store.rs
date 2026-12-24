@@ -20,7 +20,7 @@
 use crate::engine::qwen4_ple::{advise, FileAdvice};
 use crate::synapse::recipe_cache::Sha256;
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap, HashSet},
     ffi::CString,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{Read, Write},
@@ -30,7 +30,7 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 pub const FLAG_DIR: &str = "--prompt-store";
@@ -43,7 +43,10 @@ pub const DEFAULT_LIMIT: u64 = 64 << 30;
 pub const RESERVE: u64 = 5 << 30;
 /// Bytes of one block: what the card's pinned staging buffer moves at once. No more of a file
 /// than this is ever held in memory.
+#[cfg(not(test))]
 pub const BLOCK: usize = 8 << 20;
+#[cfg(test)]
+pub const BLOCK: usize = 32 << 10;
 /// Bytes written before they are flushed and dropped from the page cache.
 const FLUSH: u64 = 256 << 20;
 /// Age after which an unfinished file belongs to no process that still saves.
@@ -217,6 +220,8 @@ pub enum Fault {
     Card(String),
     /// The file did: the request goes on without it.
     File(String),
+    /// Reading the prompt again is faster than the rest of the file. The file stays.
+    Slow(String),
 }
 
 fn file_fault(what: &str, path: &Path) -> impl Fn(std::io::Error) -> Fault {
@@ -242,6 +247,18 @@ pub struct Store {
     /// What decides the bytes a drafter adds behind the target's (empty: this load has none that
     /// keeps a state).
     drafter: String,
+    names: Mutex<Names>,
+    #[cfg(test)]
+    pub(crate) stall: std::sync::Arc<Mutex<Stall>>,
+}
+
+/// What the files of a directory are named by, as this program knows it without asking the drive.
+#[derive(Debug, Default)]
+struct Names {
+    /// The rows and the digest of the ids of each.
+    files: HashSet<(u64, String)>,
+    /// Files this program wrote: a listing that ran beside one may lack it.
+    written: u64,
 }
 
 /// Bytes of a state: the target's, and those a drafter adds behind them.
@@ -260,6 +277,35 @@ pub struct Saved {
     pub rows: u64,
     /// Another build of this program wrote it.
     pub other_build: bool,
+    #[cfg(test)]
+    stall: std::sync::Arc<Mutex<Stall>>,
+}
+
+/// A drive of a test: blocks from number `from` on take `each` (block 0: finding the file does too), or
+/// with [`Stall::HANGS`] until the test says otherwise.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Stall {
+    pub from: u64,
+    pub each: std::time::Duration,
+}
+
+#[cfg(test)]
+impl Stall {
+    pub const HANGS: Duration = Duration::MAX;
+
+    fn at(stall: &Mutex<Self>, block: u64) {
+        loop {
+            let Self { from, each } = *stall.lock().unwrap();
+            if block < from {
+                return;
+            }
+            if each != Self::HANGS {
+                return std::thread::sleep(each);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 }
 
 impl Store {
@@ -295,7 +341,23 @@ impl Store {
     }
 
     pub fn new(cfg: &Config, key: Key) -> Self {
-        Self { dir: cfg.dir.clone(), save: cfg.save, limit: cfg.limit, reserve: RESERVE, build: build_id().into(), any_build: cfg.any_build, key, drafter: String::new() }
+        Self { dir: cfg.dir.clone(), save: cfg.save, limit: cfg.limit, reserve: RESERVE, build: build_id().into(), any_build: cfg.any_build, key, drafter: String::new(), names: Default::default(), #[cfg(test)] stall: Default::default() }
+    }
+
+    fn speed_path(&self) -> PathBuf {
+        self.dir.join(format!(".speed-{}", self.key.id()))
+    }
+
+    /// The note beside the files on how fast loads with this key read prompts (empty: none).
+    pub fn speeds(&self) -> String {
+        fs::read_to_string(self.speed_path()).unwrap_or_default()
+    }
+
+    /// Replaces that note. Without it, or with another, only the choice between a file and reading differs.
+    pub fn keep_speeds(&self, text: &str) {
+        let temp = Unfinished(self.dir.join(format!(".saving-{}-speed", std::process::id())));
+        let _ = fs::remove_file(&temp.0);
+        let _ = private(&temp.0).and_then(|mut f| f.write_all(text.as_bytes())).and_then(|()| fs::rename(&temp.0, self.speed_path()));
     }
 
     /// The store of a load whose drafter keeps a state that `drafter` decides. It takes only files
@@ -313,6 +375,31 @@ impl Store {
         self.dir.join(format!("{}-{}-{id}.{EXTENSION}", ids.len().saturating_sub(1), ids_digest(ids)))
     }
 
+    /// The files there are, with their rows and the digests of their ids. It asks the drive.
+    // TODO(rusty-bends-overhaul): a file this program wrote stays among the names until a listing that
+    // began behind it lacks it.
+    pub fn list(&self) -> Vec<((u64, String), PathBuf)> {
+        let lock = || self.names.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let written = lock().written;
+            let files: Vec<_> = fs::read_dir(&self.dir).into_iter().flatten().flatten().filter_map(|f| Some((named(&f.path())?, f.path()))).collect();
+            let mut names = lock();
+            if names.written == written {
+                names.files = files.iter().map(|f| f.0.clone()).collect();
+                return files;
+            }
+        }
+    }
+
+    /// Whether a file of a prompt that `prompt` starts like, past `above` rows, was there when the files
+    /// were last listed. It never asks the drive, which may hang. (The file may be one of another kind of
+    /// load, where several share the directory: only [`Self::find`] tells.)
+    // TODO(rusty-bends-overhaul): it waits for no thread that asks the drive.
+    pub fn may_have(&self, prompt: &[i32], above: u64) -> bool {
+        let names = self.names.lock().unwrap_or_else(|e| e.into_inner());
+        digests(prompt, above, names.files.iter().map(|n| n.0)).iter().any(|d| names.files.contains(d))
+    }
+
     /// The longest saved state of a prompt that `prompt` starts like, past `above` rows and at a
     /// multiple of `tile` rows. A file covers `rows` rows and names the `rows + 1` token ids it
     /// was read with, as the prefix table asks of a position it resumes from. A file with those
@@ -321,24 +408,12 @@ impl Store {
     // asked for, this build; and its token ids are a
     // prefix of the prompt with at least one row of the prompt left to read.
     pub fn find(&self, prompt: &[i32], above: u64, tile: u64) -> Option<Saved> {
-        let mut digests: HashMap<usize, String> = HashMap::new();
-        let mut offers: Vec<(u64, PathBuf)> = Vec::new();
-        for item in fs::read_dir(&self.dir).ok()?.flatten() {
-            let path = item.path();
-            if path.extension().and_then(|e| e.to_str()) != Some(EXTENSION) {
-                continue;
-            }
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
-            let mut parts = stem.split('-');
-            let (Some(rows), Some(ids)) = (parts.next().and_then(|r| r.parse::<u64>().ok()), parts.next()) else { continue };
-            if rows <= above || rows >= prompt.len() as u64 {
-                continue;
-            }
-            let n = rows as usize + 1;
-            if *digests.entry(n).or_insert_with(|| ids_digest(&prompt[..n])) == ids {
-                offers.push((rows, path));
-            }
-        }
+        #[cfg(test)]
+        Stall::at(&self.stall, 0);
+        let mut offers = self.list();
+        let digests = digests(prompt, above, offers.iter().map(|o| o.0.0));
+        offers.retain(|o| digests.contains(&o.0));
+        let mut offers: Vec<(u64, PathBuf)> = offers.into_iter().map(|((rows, _), path)| (rows, path)).collect();
         offers.sort_by(|a, b| b.cmp(a));
         for (rows, path) in offers {
             if !rows.is_multiple_of(tile.max(1)) {
@@ -349,7 +424,7 @@ impl Store {
                 Ok((_, _, build)) if !self.takes(&build) => {
                     eprintln!("[gaudium] saved prompt {} not used: another build of this program wrote it ({build}, this is {}); {FLAG_ANY} takes it", path.display(), self.build)
                 }
-                Ok((file, body, build)) => return Some(Saved { path, file, body, rows, other_build: build != self.build }),
+                Ok((file, body, build)) => return Some(Saved { path, file, body, rows, other_build: build != self.build, #[cfg(test)] stall: std::sync::Arc::clone(&self.stall) }),
                 Err(why) => eprintln!("[gaudium] saved prompt {} not used: {why}", path.display()),
             }
         }
@@ -520,6 +595,10 @@ impl Store {
             }
         }
         fs::rename(&temp.0, &path).map_err(&fault)?;
+        let mut names = self.names.lock().unwrap_or_else(|e| e.into_inner());
+        names.files.extend(named(&path));
+        names.written += 1;
+        drop(names);
         File::open(&self.dir).and_then(|d| d.sync_all()).map_err(&fault)?;
         Ok(path)
     }
@@ -529,36 +608,59 @@ impl Saved {
     /// Copies the state to the card, each block after its checksum. After an error the card holds
     /// a part of it.
     /// `body`: the bytes this load expects, of a drafter only where it has one.
-    // TODO(rusty-bends-overhaul): no byte reaches the card before the checksum of its block held, and
-    // no byte of another load's drafter does.
-    pub fn read(mut self, body: Body, card: &mut dyn Card) -> Result<PathBuf, Fault> {
+    #[cfg(test)]
+    pub fn read(self, body: Body, card: &mut dyn Card) -> Result<PathBuf, Fault> {
+        self.blocks(body, &mut |block, _| card.write(&block).map(|()| block).map_err(Fault::Card))
+    }
+
+    /// Hands the state on in blocks, each after its checksum and with the time the drive took for it;
+    /// `each` returns memory for the next one. The file is read from the drive: its pages leave the
+    /// system's memory before the first block and however this ends.
+    /// `body`: the bytes this load expects, of a drafter only where it has one.
+    // TODO(rusty-bends-overhaul): no byte is handed on before the checksum of its block held, and
+    // no byte of another load's drafter is.
+    pub fn blocks(self, body: Body, each: &mut dyn FnMut(Vec<u8>, Duration) -> Result<Vec<u8>, Fault>) -> Result<PathBuf, Fault> {
+        struct Forget<'a>(&'a File);
+        impl Drop for Forget<'_> {
+            fn drop(&mut self) {
+                advise(self.0, 0, 0, FileAdvice::DontNeed);
+            }
+        }
         let fault = file_fault("read", &self.path);
         if body[0] != self.body[0] || body[1] > 0 && body[1] != self.body[1] {
             return Err(Fault::File(format!("{} holds a state of another size", self.path.display())));
         }
+        drop(Forget(&self.file));
+        let forget = Forget(&self.file);
         advise(&self.file, 0, 0, FileAdvice::Sequential);
         let all = total(self.body);
-        let mut buf = vec![0; all.min(BLOCK as u64) as usize];
+        let mut buf = Vec::new();
         let (mut left, mut seen, mut wanted) = (all, 0, total(body));
         while left > 0 && wanted > 0 {
             let n = left.min(BLOCK as u64) as usize;
-            let mut sum = [0; 4];
-            self.file.read_exact(&mut buf[..n]).and_then(|()| self.file.read_exact(&mut sum)).map_err(&fault)?;
-            if crc32c(0, &buf[..n]) != u32::from_le_bytes(sum) {
+            buf.resize(n, 0);
+            let (mut sum, mut file, began) = ([0; 4], &self.file, Instant::now());
+            #[cfg(test)]
+            Stall::at(&self.stall, (all - left) / BLOCK as u64);
+            file.read_exact(&mut buf).and_then(|()| file.read_exact(&mut sum)).map_err(&fault)?;
+            let took = began.elapsed();
+            if crc32c(0, &buf) != u32::from_le_bytes(sum) {
                 // (so that the next save of this prompt writes it again)
                 let _ = fs::remove_file(&self.path);
                 return Err(Fault::File(format!("{} is damaged: the checksum of block {} does not match; it is deleted", self.path.display(), (all - left) / BLOCK as u64)));
             }
             let own = wanted.min(n as u64);
-            card.write(&buf[..own as usize]).map_err(Fault::Card)?;
+            buf.truncate(own as usize);
+            buf = each(buf, took)?;
             left -= n as u64;
             seen += n as u64;
             wanted -= own;
-            if seen >= FLUSH || left == 0 || wanted == 0 {
+            if seen >= FLUSH {
                 advise(&self.file, 0, 0, FileAdvice::DontNeed);
                 seen = 0;
             }
         }
+        drop(forget);
         Ok(self.path)
     }
 }
@@ -576,12 +678,18 @@ fn gib(bytes: u64) -> f64 {
     bytes as f64 / (1u64 << 30) as f64
 }
 
-/// Whether `path` is named as [`Store::path`] names a file.
-fn is_name(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".prompt")) else { return false };
-    let parts: Vec<&str> = name.split('-').collect();
+/// The rows and the digest of the ids of a file that is named as [`Store::path`] names one.
+fn named(path: &Path) -> Option<(u64, String)> {
+    let parts: Vec<&str> = path.file_name()?.to_str()?.strip_suffix(".prompt")?.split('-').collect();
     let hex = |s: &str| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit());
-    matches!(parts[..], [rows, ids, key] if rows.parse::<u64>().is_ok() && hex(ids) && hex(key))
+    match parts[..] {
+        [rows, ids, key] if hex(ids) && hex(key) => Some((rows.parse().ok()?, ids.into())),
+        _ => None,
+    }
+}
+
+fn is_name(path: &Path) -> bool {
+    named(path).is_some()
 }
 
 /// Characters of [`build_id`].
@@ -661,6 +769,20 @@ fn with_sums(body: u64) -> u64 {
 
 fn id_bytes(ids: &[i32]) -> Vec<u8> {
     ids.iter().flat_map(|t| t.to_le_bytes()).collect()
+}
+
+/// What files of `rows` rows would be named by if they began like `prompt`, for every one past `above` rows
+/// that leaves a row of the prompt to read.
+// TODO(rusty-bends-overhaul): each is `(rows, ids_digest(&prompt[..rows + 1]))`, and the prompt is hashed once.
+fn digests(prompt: &[i32], above: u64, rows: impl Iterator<Item = u64>) -> HashSet<(u64, String)> {
+    let rows: BTreeSet<u64> = rows.filter(|r| *r > above && *r < prompt.len() as u64).collect();
+    let (mut hash, mut at) = (Sha256::new(), 0);
+    let mut upto = |rows: u64| {
+        let end = rows as usize + 1;
+        hash.update(&id_bytes(&prompt[std::mem::replace(&mut at, end)..end]));
+        (rows, hash.clone().finalize_hex()[..16].into())
+    };
+    rows.into_iter().map(&mut upto).collect()
 }
 
 fn ids_digest(ids: &[i32]) -> String {
@@ -910,7 +1032,7 @@ mod tests {
         assert!(why.contains("--prompt-store-gb allows 64.00"), "{why}");
         let wide = Store { limit: u64::MAX / 2, ..store(&d, "FP8") };
         let why = wide.room(&[1, 2, 3], [1 << 60, 0]).unwrap_err();
-        assert!(why.contains("GiB free") && why.contains("needs 10737"), "{why}");
+        assert!(why.contains("GiB free") && why.contains("needs 1073"), "{why}");
         // the disk fills while the file is written: no file, and no error of the card
         let state = vec![1u8; 4096];
         let full = Store { reserve: u64::MAX / 2, ..store(&d, "FP8") };
@@ -957,6 +1079,29 @@ mod tests {
         s.reserve = u64::MAX / 2;
         assert!(s.room(&prompt(6), body).is_err() && paths[0].exists());
         assert!(d.join("notes.txt").exists() && d.join("8-mine.prompt").exists());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_prompt_is_known_to_have_no_file_without_asking_the_drive() {
+        let d = dir("names");
+        let (s, other) = (store(&d, "FP8"), store(&d, "FP8"));
+        let prompt: Vec<i32> = (0..400).collect();
+        let save = |s: &Store, n: usize| s.write(&prompt[..n], [4096, 0], &mut Fake { state: vec![5; 4096], at: 0 }).unwrap();
+        let all: HashSet<_> = [9, 20, 33, 399].map(|n| (n, ids_digest(&prompt[..n as usize + 1]))).into();
+        assert_eq!(digests(&prompt, 8, [400, 33, 9, 8, 399, 20, 33].into_iter()), all);
+        assert!(!s.may_have(&prompt, 0));
+        save(&s, 33);
+        assert!(s.may_have(&prompt, 0) && s.may_have(&prompt[..33], 31));
+        assert!(!s.may_have(&prompt, 32) && !s.may_have(&prompt[..32], 0) && !s.may_have(&prompt[1..], 0));
+        // another process writes and deletes: known once the files are listed again
+        let path = save(&other, 65);
+        assert!(!s.may_have(&prompt, 32));
+        assert_eq!(s.list().len(), 2);
+        assert!(s.may_have(&prompt, 32));
+        fs::remove_file(path).unwrap();
+        assert!(s.may_have(&prompt, 32) && s.find(&prompt, 32, 4).is_none() && !s.may_have(&prompt, 32));
+        assert!(s.may_have(&prompt, 0));
         fs::remove_dir_all(&d).unwrap();
     }
 

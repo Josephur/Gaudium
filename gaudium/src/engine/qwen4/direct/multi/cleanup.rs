@@ -1,11 +1,14 @@
 //! Preserve the first error and still attempt every remaining release.
 use super::Result;
 
+/// In the text of an error behind which something was not released either.
+pub(super) const ALSO: &str = "also failed, ";
+
 pub(super) fn finish<T>(result: Result<T>, stage: &str, cleanup: Result<()>) -> Result<T> {
     match (result, cleanup) {
         (outcome, Ok(())) => outcome,
         (Ok(_), Err(e)) => Err(format!("{stage}: {e}").into()),
-        (Err(e), Err(other)) => Err(format!("{e} ({stage}: {other})").into()),
+        (Err(e), Err(other)) => Err(format!("{e} ({ALSO}{stage}: {other})").into()),
     }
 }
 
@@ -46,7 +49,7 @@ mod tests {
                 Err("restore failed".into()),
             ).unwrap_err().to_string();
             assert!(error.starts_with("upload failed"));
-            assert!(error.ends_with("(close: restore failed)"));
+            assert!(error.ends_with("(also failed, close: restore failed)"));
             for i in 0..4 {
                 assert_eq!(error.contains(&format!("program-{i}")), failure_mask & (1 << i) != 0);
             }

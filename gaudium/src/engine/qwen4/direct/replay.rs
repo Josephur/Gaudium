@@ -1,12 +1,12 @@
 //! Qwen4-35B-A3B, 1, 2, 4, 8, 32 or 64 BF16 rows in the replay form, over
 //! 1 through 256 KV chunks of 4096 tokens. The sequence kernels are the
 //! objects of the one-row path with the row count as scalar word 0, except
-//! the recurrence (`gaudium_gdn_f32r`), chain accept and the 64-row post
+//! the recurrence (`gaudium_gdn_grid`), chain accept and the 64-row post
 //! kernel. Slots follow graphs.rs.
 //!
 //! The owner keeps `cursor + rows <= context`, `a_in` below the previous
-//! step's row count and `sp_rp_first` at the cursor of the first replay
-//! step. It alternates the state parity once per step and keeps the four
+//! step's row count and `sp_rp_first` at the prompt rows of the step
+//! ([`encode_rp_control`]). It alternates the state parity once per step and keeps the four
 //! attention caches live. Tensor descriptors cannot check data.
 use super::{abi::program, experts::ONE, Program};
 pub(super) use crate::engine::direct_abi::{boxes, row_box, row_boxes, split, CORES};
@@ -21,51 +21,79 @@ use g2cf_exec::{
     },
 };
 
-/// Opt-in environment variable enabling exact Direct T32/T64 prefill GDN state commit
-/// (`direct_gdn_f32rc_gaudi2.o`). The default keeps the original replay contract.
+/// Environment variable of the committed prompt tiles, which are the default (`0`: off): one program a width, the padding of
+/// a 64-row tile left out of the experts, and tiles above 64 rows.
 pub(crate) const PREFILL_COMMIT_ENV: &str = "GAUDIUM_Q4_DIRECT_PREFILL_COMMIT";
-/// The ordinary recurrence: stores the state before the step, the next step replays its rows.
-pub(super) const GDN_F32R_FILE: &str = "gdn_f32r_gaudi2.o";
-/// Dedicated T32/T64 prefill-commit kernel object (preserves `gdn_f32r_gaudi2.o` and its pin).
-pub(super) const GDN_F32RC_FILE: &str = "direct_gdn_f32rc_gaudi2.o";
-pub(super) const GDN_F32RC_PIN: &str = "a67a658dfbf2f42a4bf41935f84b9dff740e0ab295a099c9b973c712610c6e7970a14ed1a7b65010ba1b2bca7c55aa9e";
+/// The recurrence in steps of up to 16 rows, which may cross into the next chunk.
+pub(super) const GDN_STEP_FILE: &str = "gdn_grid_k16r2_gaudi2.o";
+const GDN_STEP_PIN: &str = "971c6de2b6b561564e679dc9b4e9ae593ee2313fd0a68b546dd873c2ecba78d4af7eb0e0ab77dc841e7ecd8b2dc856f5";
+/// The recurrence of a lane in a step of one row a lane, which takes no row back: its state has one
+/// slot, and the row that ends a chunk writes the next state over the last.
+// TODO(rusty-bends-overhaul): one row a launch, and all three parts of the state have one slot.
+pub(super) fn lane_grid() -> Program {
+    program!(
+        GDN_STEP_FILE,
+        GDN_STEP_PIN,
+        boxes([16, 1], [1, 1]), [1],
+        Input(F32) => [128, 32, 1],
+        Input(F32) => [128, 32, 1],
+        Input(F32) => [128, 32, 1],
+        Input(F32) => [64, 1],
+        Input(F32) => [64, 1],
+        Input(I32) => [1],
+        Input(I32) => [1],
+        Output(F32) => [128, 128, 32, 1],
+        Output(F32) => [64, 256, 16, 1],
+        Output(F32) => [64, 192, 32, 1],
+        Output(F32) => [128, 32, 1],
+    )
+}
 
-/// The commit build of the block recurrence (`wide_prompt::block_gdn`), for the same tiles.
-pub(super) const GDN_F32BC_FILE: &str = "direct_gdn_f32bc_gaudi2.o";
-/// Its contract. No graph names it: [`contract_as`] binds it to a `gaudium_gdn_f32r` node.
-const GDN_F32BC: &str = "gaudium_gdn_f32bc";
+/// The recurrence in prompt tiles inside a chunk.
+pub(super) const GDN_TILE_FILE: &str = "gdn_grid_tile_k16r2_gaudi2.o";
+/// Positions of a chunk of the recurrence: its state moves once per chunk.
+pub(super) const GDN_CHUNK: usize = 64;
 
-/// Bit mask of the 24-bit `first_cursor` field in `sp_rp_first` (`cur0`).
-pub(super) const RP_FIRST_MASK: u32 = 0x00FF_FFFF;
 /// Bit shift of the 7-bit `commit_rows` field (`0..=127`) in `sp_rp_first` (`cur0`).
 pub(super) const RP_COMMIT_SHIFT: u32 = 24;
 /// Maximum packed `commit_rows` matching the 64-row Direct replay ring.
 pub(super) const RP_COMMIT_MAX: usize = 64;
 
-/// Parse `GAUDIUM_Q4_DIRECT_PREFILL_COMMIT` (`None` or `"0"` = off, `"1"` = on, else error).
+/// Parse `GAUDIUM_Q4_DIRECT_PREFILL_COMMIT` (`None` or `"1"` = on, `"0"` = off, else error).
 // TODO(rusty-bends-overhaul): Reject unknown flag values instead of silently falling back.
 pub(super) fn parse_prefill_commit(raw: Option<&str>) -> Result<bool, String> {
     match raw.map(str::trim) {
-        None | Some("0") => Ok(false),
-        Some("1") => Ok(true),
+        Some("0") => Ok(false),
+        None | Some("1") => Ok(true),
         Some(other) => Err(format!(
             "{PREFILL_COMMIT_ENV} expects 0 or 1, got {other:?}"
         )),
     }
 }
 
-pub fn prefill_commit_env() -> Result<bool, String> {
+fn prefill_commit_value() -> Result<Option<String>, String> {
     match std::env::var(PREFILL_COMMIT_ENV) {
-        Ok(v) => parse_prefill_commit(Some(&v)),
-        Err(std::env::VarError::NotPresent) => Ok(false),
+        Ok(v) => Ok(Some(v)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
         Err(std::env::VarError::NotUnicode(_)) => {
             Err(format!("{PREFILL_COMMIT_ENV} must be valid UTF-8 (0 or 1)"))
         }
     }
 }
 
-/// Only the wide prompt panels (`T=32` and `T=64`) use a commit build of the recurrence.
-/// `T=1, 2, 4, 8` stay on unmodified `gdn_f32r_gaudi2.o` to preserve decode/speculative pins.
+/// Whether the prompt tiles of one-lane Qwen4 Direct commit their state.
+pub fn prefill_commit_env() -> Result<bool, String> {
+    parse_prefill_commit(prefill_commit_value()?.as_deref())
+}
+
+/// Whether somebody set the variable to 1. Only then may a start that cannot use it refuse it.
+// TODO(rusty-bends-overhaul): an unset variable never refuses a start, a wrong value always does.
+pub fn prefill_commit_asked() -> Result<bool, String> {
+    let value = prefill_commit_value()?;
+    Ok(value.is_some() && parse_prefill_commit(value.as_deref())?)
+}
+
+/// The widths whose tiles settle the lane under [`PREFILL_COMMIT_ENV`].
 pub(super) const fn prefill_commit_width(rows: u64) -> bool {
     matches!(rows, 32 | 64)
 }
@@ -84,60 +112,42 @@ pub(super) fn prompt_width(left: usize) -> usize {
     }
 }
 
-/// Encode `(first_cursor, commit_rows)` into the `sp_rp_first` (`i32`) control word.
-///
-/// - `commit_rows == 0` produces plain `first_cursor as i32` (100% compatible with unmodified
-///   `gdn_f32r_gaudi2.o` and zero-reset state).
-/// - `1 <= commit_rows <= step_rows` is permitted only on commit-capable `T=32`/`T=64` widths
-///   and packs `(commit_rows << 24) | first_cursor` with bit 31 strictly zero.
-// TODO(rusty-bends-overhaul): `first_cursor <= 0x00FF_FFFF`, `commit_rows <= step_rows <= 64`,
-// bit 31 is always 0, and non-commit widths only ever receive plain `commit_rows == 0`.
-pub(super) fn encode_rp_control(
-    first_cursor: usize,
-    commit_rows: usize,
-    step_rows: usize,
-    commit_capable: bool,
-) -> Result<i32, String> {
-    if first_cursor > RP_FIRST_MASK as usize {
-        return Err(format!(
-            "sp_rp_first cursor {first_cursor} exceeds 24-bit limit"
-        ));
-    }
-    if commit_rows == 0 {
-        return Ok(first_cursor as i32);
-    }
-    if !commit_capable || !prefill_commit_width(step_rows as u64) {
-        return Err(format!(
-            "prefill GDN commit requested on non-commit width T={step_rows} (capable={commit_capable})"
-        ));
-    }
+/// The `sp_rp_first` word of a step: the rows of a prompt step that are the prompt's, 0 in a
+/// verify step, whose accepted rows are known only behind it.
+// TODO(rusty-bends-overhaul): `commit_rows <= step_rows <= 64`, and every bit but 24 to 30 is 0.
+pub(super) fn encode_rp_control(commit_rows: usize, step_rows: usize) -> Result<i32, String> {
     if commit_rows > step_rows || commit_rows > RP_COMMIT_MAX {
-        return Err(format!(
-            "prefill GDN commit_rows {commit_rows} out of range 1..={step_rows}"
-        ));
+        return Err(format!("prompt rows {commit_rows} of a step of {step_rows} rows"));
     }
-    let word = ((commit_rows as u32) << RP_COMMIT_SHIFT) | (first_cursor as u32);
-    debug_assert_eq!(word & 0x8000_0000, 0);
-    Ok(word as i32)
+    Ok(((commit_rows as u32) << RP_COMMIT_SHIFT) as i32)
 }
 
-/// Mirror of the `DIRECT_PREFILL_COMMIT` variant's fail-safe `cur0` scalar decode.
-/// Returns `(first_cursor, commit_rows)`. Any negative word or `commit_rows > step_rows`
-/// falls back to `commit_rows = 0` without masking a negative cursor into a false match.
-#[cfg(test)]
-pub(super) fn decode_rp_control(raw: i32, step_rows: usize) -> (i32, usize) {
-    if raw < 0 {
-        return (raw, 0);
-    }
-    let u = raw as u32;
-    let first = (u & RP_FIRST_MASK) as i32;
-    let commit = ((u >> RP_COMMIT_SHIFT) & 0x7F) as usize;
-    let commit_n = if commit > 0 && commit <= step_rows {
-        commit
-    } else {
-        0
+/// Whether a step of `rows` rows at `cursor`, `valid` of them the prompt's (0: a verify step), is one
+/// that the recurrence takes. The kernel goes through the chunks that a step touches by itself; a
+/// tile wider than a chunk starts on an even one, whose state lies in slot 0, and holds whole ones.
+// TODO(rusty-bends-overhaul): a tile above 64 rows starts on an even chunk, holds an even number of
+// whole ones and no padding.
+pub(super) fn chunk_step(cursor: usize, rows: usize, valid: usize) -> Result<(), String> {
+    let fits = match rows {
+        1..=16 => valid <= rows,
+        32 | 64 => (1..=rows).contains(&valid),
+        _ => rows > 64 && cursor.is_multiple_of(2 * GDN_CHUNK) && valid == rows && rows.is_multiple_of(2 * GDN_CHUNK),
     };
-    (first, commit_n)
+    fits.then_some(()).ok_or_else(|| format!("a step of {rows} rows ({valid} valid) at {cursor} does not fit the recurrence"))
+}
+
+/// Mirror of the fail-safe decode of `cur0` in the kernels that trim a padded tile.
+/// A negative word or more rows than the step has mean that all rows count: 0.
+#[cfg(test)]
+pub(super) fn decode_rp_control(raw: i32, step_rows: usize) -> usize {
+    let commit = (raw.max(0) as u32 >> RP_COMMIT_SHIFT) as usize;
+    if commit <= step_rows { commit } else { 0 }
+}
+
+/// The boxes of the K/V copy. A power of two would leave a third of the cores idle in a wide tile.
+const fn gather_space(rows: u32) -> IndexSpace {
+    let n = slices(rows);
+    if rows > 64 { split([rows, n], [row_box(rows), n]) } else { boxes([rows, n], [(rows * n).div_ceil(24).next_power_of_two(), 1]) }
 }
 
 // Rank slices of the gather: 48 index points per pass, at most 24 per row.
@@ -162,8 +172,8 @@ macro_rules! width {
             Some(match guid {
                 // Flags: write each row's convolution checkpoint, skip the final state.
                 "gaudium_gdn_prep" => program!(
-                    "gdn_prepsd_k16r2_gaudi2.o",
-                    "07d477acb8b40fd1c7e128605ab4accf178b8d0455fc7e0edc413b3de7eb948cf1d65d917476def7255609bcb71de7e4",
+                    "gdn_prepg_k16r2_gaudi2.o",
+                    "a8cfdcaafcb5eeaa7152eb3389a6419b36934aec77b0f5e001ac3496c3453b2b8145777b4ed482e1ceebcdbb469bbcf5",
                     boxes([64, 1], [4, 1]), [$rows, 2 | 16],
                     Input(Bf16) => [12288, $rows],
                     Input(F32) => [8192, 4],
@@ -186,49 +196,39 @@ macro_rules! width {
                     Output(F32) => [64, $rows],
                     Output(F32) => [64, $rows],
                 ),
-                // Slot, cursor and first cursor select the replayed ring rows:
-                // none at the first cursor, otherwise rows 0..=slot. The base
-                // state is stored once, before this step's rows.
-                "gaudium_gdn_f32r" => program!(
-                    "gdn_f32r_gaudi2.o",
-                    "8a82c40d7f92b99648dff28d657efe46e450a4b1091159017d6cb8c57ba182087481f647eec859729fbc28343befd19b",
-                    boxes([32, 1], [2, 1]), [$rows, 0],
-                    Input(F32) => [64, 256, 32],
+                // The recurrence on a chunk state. The word of `encode_rp_control` says how many rows of
+                // a padded prompt step are the prompt's.
+                "gaudium_gdn_grid" if $rows > 16 => program!(
+                    GDN_TILE_FILE,
+                    "e412c142e4a75f8267c617898c46a80be7710f65e35017a2538d110ff840f47a92728b519c81e290aee4b1d441d785c0",
+                    boxes([16, 1], [1, 1]), [$rows],
                     Input(F32) => [128, 32, $rows],
                     Input(F32) => [128, 32, $rows],
                     Input(F32) => [128, 32, $rows],
                     Input(F32) => [64, $rows],
                     Input(F32) => [64, $rows],
-                    Input(F32) => [128, 32, $ring],
-                    Input(F32) => [64, 8, 32, $ring],
-                    Input(F32) => [64, $ring],
                     Input(I32) => [1],
                     Input(I32) => [1],
-                    Input(I32) => [1],
+                    Output(F32) => [128, 128, 32, 2],
+                    Output(F32) => [64, 256, 16, 2],
+                    Output(F32) => [64, 192, 32, 2],
                     Output(F32) => [128, 32, $rows],
-                    Output(F32) => [64, 256, 32],
-                    Output(F32) => [64, 8, 32, $rows],
                 ),
-                // The commit build of the block recurrence: the operands of gaudium_gdn_f32r.
-                GDN_F32BC => program!(
-                    "direct_gdn_f32bc_gaudi2.o",
-                    "2941101913cfedc5eef84e04b6c6f20cbd266245883ff5309d52611fcf9d533fb380bb4021701268d020f1871defb627",
-                    super::wide_prompt::GDN_F32B_SPACE, [$rows, 0],
-                    Input(F32) => [64, 256, 32],
+                "gaudium_gdn_grid" => program!(
+                    GDN_STEP_FILE,
+                    GDN_STEP_PIN,
+                    boxes([16, 1], [1, 1]), [$rows],
                     Input(F32) => [128, 32, $rows],
                     Input(F32) => [128, 32, $rows],
                     Input(F32) => [128, 32, $rows],
                     Input(F32) => [64, $rows],
                     Input(F32) => [64, $rows],
-                    Input(F32) => [128, 32, $ring],
-                    Input(F32) => [64, 8, 32, $ring],
-                    Input(F32) => [64, $ring],
                     Input(I32) => [1],
                     Input(I32) => [1],
-                    Input(I32) => [1],
+                    Output(F32) => [128, 128, 32, 2],
+                    Output(F32) => [64, 256, 16, 2],
+                    Output(F32) => [64, 192, 32, 2],
                     Output(F32) => [128, 32, $rows],
-                    Output(F32) => [64, 256, 32],
-                    Output(F32) => [64, 8, 32, $rows],
                 ),
                 // TODO(rusty-bends-overhaul): the inverse RMS scratch has 32 entries.
                 // Only the prompt build splits a full head into two such panels.
@@ -341,11 +341,11 @@ macro_rules! width {
                     Output(I32) => [64, 2, $rows],
                     Output(I32) => [64, 1, $rows],
                 ),
-                // Each box holds a whole rank slice for one, two or four rows.
+                // Each box holds a whole rank slice for one, two or four rows, or whole rows of a wide prompt tile.
                 "gaudium_qsa_gather" => program!(
                     "qsa_gather_gaudi2.o",
                     "a623d324db52d974fd99809fca86ea24a5b3a727005d6c84a5692d52a00b72ff40cd585b851d7b6047a359dde3e991b4",
-                    boxes([$rows, slices($rows)], [($rows * slices($rows)).div_ceil(24).next_power_of_two(), 1]),
+                    gather_space($rows),
                     [$rows, 0, 512, slices($rows), 12],
                     Input(Bf16) => [256, 8 * $rows, 2],
                     Input(Bf16) => [256, 4096, 2],
@@ -354,7 +354,7 @@ macro_rules! width {
                     Input(I32) => [1],
                     Output(Bf16) => [256, 8, 2 * $rows],
                     Output(Bf16) => [256, 2176, 2 * $rows],
-                    Output(Bf16) => [256, 2176, 2 * $rows],
+                    Output(Bf16) => (const { [256 * beside($rows), 2176, 2 * $rows / beside($rows)] }),
                 ),
                 "gaudium_qsa_sp_softmax" => program!(
                     "qsa_sp_softmax_gaudi2.o",
@@ -369,7 +369,7 @@ macro_rules! width {
                     "qsa_sp_out_gaudi2.o",
                     "961747b6eb6d55ff62f9098bb49c8e50a119f0ba31251bed086c6005da892ae1244724d7a41694f49ad6b397404cfb5d",
                     split([8 * $rows, 2], [(8 * $rows as u32).div_ceil(row_boxes($rows) / 2), 1]), [$rows, 0, 0],
-                    Input(F32) => [256, 8, 2 * $rows],
+                    Input(F32) => (const { [256 * beside($rows), 8 * beside($rows), 2 * $rows / beside($rows)] }),
                     Input(F32) => [64, 2, 8, 2 * $rows],
                     Input(I32) => [1],
                     Output(F32) => [256, 8 * $rows, 2],
@@ -414,6 +414,14 @@ macro_rules! width {
     };
 }
 
+/// K/V heads whose gathered values lie side by side, so that one product takes them: both of a row in
+/// a wide prompt tile, whose one-row products of 256 columns would each leave half of the matrix
+/// engine idle, and one in every other step. The builds of [`super::wide_prompt`] write and read this order.
+// TODO(rusty-bends-overhaul): both orders hold every value of the two heads once, in as many bytes.
+pub(super) const fn beside(rows: u32) -> u32 {
+    if rows > 64 { 2 } else { 1 }
+}
+
 macro_rules! wide_kernels {
     ($($rows:literal),+) => {
         /// These programs have no dependency on the 64-entry replay ring.
@@ -454,9 +462,8 @@ pub(super) fn contract(guid: &str, rows: u64) -> Option<Program> {
 /// The pinned program of a replay-form sequence node with `rows` step rows and
 /// a `ring`-row checkpoint/replay ring (`ring = 64` for single-lane replay,
 /// `ring = 4` for two-slot B=2 K=3 / 1-row verification).
-// TODO(rusty-bends-overhaul): Ring extent is checked on `cs_in`, `ps_in`, and
-// the three GDN replay ring inputs (`rpk_in`, `rpd_in`, `rpg_in`); every
-// unsupported `(ring, rows)` pair fails closed.
+// TODO(rusty-bends-overhaul): Ring extent is checked on `cs_in` and `ps_in`; every unsupported
+// `(ring, rows)` pair fails closed.
 pub(super) fn contract_ring(guid: &str, rows: u64, ring: u64) -> Option<Program> {
     match (ring, rows) {
         (64, 1) => width!(1, 64)(guid),
@@ -681,7 +688,7 @@ fn chunked<const R: u32>(
             &[1],
             &[256, 8, 2 * R],
             gathered,
-            gathered,
+            &[256 * beside(R), 2176, 2 * R / beside(R)],
         ]),
     }
 }
@@ -707,15 +714,14 @@ fn extend<const R: u32>(guid: &str, chunks: u32, mut p: Program) -> Program {
 /// The pinned program of a sequence node in a step of `rows` packed rows
 /// over `max_ctx` positions. One chunk is exactly [`contract`]. More chunks
 /// keep every object, pin and scalar word and widen the cache-shaped views.
-/// `prefill_commit` selects the commit build of the recurrence as in [`contract_with_mode`].
 // TODO(rusty-bends-overhaul): Only whole chunks within the selection
 // kernel's block range have a contract.
-pub(super) fn contract_ctx(guid: &str, rows: u64, max_ctx: u64, prefill_commit: bool) -> Option<Program> {
+pub(super) fn contract_ctx(guid: &str, rows: u64, max_ctx: u64) -> Option<Program> {
     let chunks = u32::try_from(max_ctx / u64::from(CHUNK)).ok()?;
     if !max_ctx.is_multiple_of(u64::from(CHUNK)) || !(1..=MAX_CHUNKS).contains(&chunks) {
         return None;
     }
-    let p = contract_with_mode(guid, rows, prefill_commit)?;
+    let p = contract(guid, rows)?;
     if chunks == 1 {
         return Some(p);
     }
@@ -731,37 +737,5 @@ pub(super) fn contract_ctx(guid: &str, rows: u64, max_ctx: u64, prefill_commit: 
     })
 }
 
-// All builds have the same operands and scalar arguments. The pins of the
-// commit builds authorize interpretation of the packed cursor on wide tiles.
-// TODO(rusty-bends-overhaul): no other program receives a packed cursor.
-pub(super) fn contract_with_mode(guid: &str, rows: u64, prefill_commit: bool) -> Option<Program> {
-    let commit = prefill_commit && prefill_commit_width(rows) && guid == "gaudium_gdn_f32r";
-    let block = commit && super::wide_prompt::block_gdn()?;
-    contract_as(guid, rows, commit, block)
-}
-
-// TODO(rusty-bends-overhaul): the block form is bound only to a tile that commits its state.
-fn contract_as(guid: &str, rows: u64, commit: bool, block: bool) -> Option<Program> {
-    if block {
-        return commit.then(|| contract(GDN_F32BC, rows))?;
-    }
-    let mut p = contract(guid, rows)?;
-    if commit {
-        p.file = GDN_F32RC_FILE;
-        p.spec.text_sha384 = const { super::abi::pin(GDN_F32RC_PIN) };
-    }
-    Some(p)
-}
-
-/// The commit build that this process binds to its 32- and 64-row prompt tiles.
-pub(super) fn commit_file() -> &'static str {
-    if super::wide_prompt::block_gdn() == Some(true) { GDN_F32BC_FILE } else { GDN_F32RC_FILE }
-}
-
-/// Whether `file` is a build of the recurrence that stores the state after the last real row.
-pub(super) fn is_commit_build(file: &str) -> bool {
-    matches!(file, GDN_F32RC_FILE | GDN_F32BC_FILE)
-}
-
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

@@ -1,8 +1,10 @@
 //! On-card DFlash2 candidate selection for Direct-SCAL engines, shared by the model families.
 //!
-//! Runs the four pinned selector kernels (`df_topk1`, `df_topk2`, `df_score`, `df_walk`) and
-//! the hidden-projection GEMM (`hidden @ hidden_projection^T`) on the card, returning only the
-//! `rows - 1` drafted token IDs instead of downloading full-vocabulary draft logits to the host.
+//! Runs the three pinned selector kernels (`df_topk1`, `df_topk2`, `df_score`) and the
+//! hidden-projection GEMM (`hidden @ hidden_projection^T`) on the card, which leave 16 candidates a
+//! row and how well each follows each candidate of the row before. The host reads those two tables
+//! instead of full-vocabulary draft logits, and [`draft_rows`](super::draft_rows) makes a block of
+//! them.
 //!
 //! Geometry (`vocab_pad`, `vocab`, `rows`, `hidden`, `rank`, `chunks`) comes from the caller's
 //! model description; every kernel contract checks its tensor extents, alignment, disjointness
@@ -40,17 +42,15 @@ pub(crate) const DEFAULT_CHUNKS: u32 = 32;
 pub(crate) const TOPK1_PIN: [u8; 48] = pin("1ab33abc82b2424e0702c39621a2b144ddd035a585a9cda2a0b210b53b92cae8f074de096468dca87bb6d0071a8aaab8");
 pub(crate) const TOPK2_PIN: [u8; 48] = pin("90f44fd35632e484f7dd21726d99d60445e0f754c1ac80ca64346124a58bc2e040ed2aa63c15180c7e3a31c3f4ee9ca7");
 pub(crate) const SCORE_PIN: [u8; 48] = pin("e42ffc994401261e43c96efd57139a310d705a221f539c91d06477be6a430c66364a3db0ba4d9e9e159e0d4b31d653da");
-pub(crate) const WALK_PIN: [u8; 48] = pin("dd56b5d0630084a7b20f930fdf552900183a6b6e39ddef126b4990ea9ebc0f44f8dd87dac6b2a9e00865100694149951");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SelectKernel {
     Topk1 = 0,
     Topk2 = 1,
     Score = 2,
-    Walk = 3,
 }
 
-const COUNT: usize = 4;
+const COUNT: usize = 3;
 
 struct Def {
     file: &'static str,
@@ -89,13 +89,6 @@ const DEFS: [Def; COUNT] = [
         ],
         scalars: 0,
         validate: score_contract,
-    },
-    Def {
-        file: "df_walk_gaudi2.o",
-        pin: WALK_PIN,
-        operands: &[Input(F32), Input(I32), Output(I32), Output(I32), Output(I32)],
-        scalars: 0,
-        validate: walk_contract,
     },
 ];
 
@@ -210,39 +203,6 @@ fn score_contract(t: &[Tensor], scalars: &[u32], space: &IndexSpace) -> Result<(
         && t[..6].iter().all(|inp| disjoint(inp, scores)))
 }
 
-// TODO(rusty-bends-overhaul): prove df_walk reads scores {16, 16, S} and cand {16, S+1} and
-// writes three disjoint {S} i32 outputs.
-fn walk_contract(t: &[Tensor], scalars: &[u32], space: &IndexSpace) -> Result<(), PacketError> {
-    let [scores, cand, drafts, alts, alts2] = t else { return Err(PacketError::Job) };
-    let (Some(sd), Some(cd), Some(d0), Some(d1), Some(d2)) = (
-        dims(scores, F32, 3),
-        dims(cand, I32, 2),
-        dims(drafts, I32, 1),
-        dims(alts, I32, 1),
-        dims(alts2, I32, 1),
-    ) else {
-        return Err(PacketError::Job);
-    };
-    let steps = sd[2];
-    ok(scalars.is_empty()
-        && steps >= 1
-        && sd == [TOPK, TOPK, steps, 1, 1]
-        && cd == [TOPK, steps + 1, 1, 1, 1]
-        && d0 == [steps, 1, 1, 1, 1]
-        && d1 == [steps, 1, 1, 1, 1]
-        && d2 == [steps, 1, 1, 1, 1]
-        && covers(space, [1, 1, 1, 1, 1])
-        && disjoint(scores, drafts)
-        && disjoint(scores, alts)
-        && disjoint(scores, alts2)
-        && disjoint(cand, drafts)
-        && disjoint(cand, alts)
-        && disjoint(cand, alts2)
-        && disjoint(drafts, alts)
-        && disjoint(drafts, alts2)
-        && disjoint(alts, alts2))
-}
-
 /// Model-derived geometry for on-card DFlash2 candidate selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SelectGeometry {
@@ -320,9 +280,6 @@ pub(crate) struct SelectScratch {
     pub(crate) unary: Span,
     pub(crate) hproj: Span,
     pub(crate) scores: Span,
-    pub(crate) drafts: Span,
-    pub(crate) alts: Span,
-    pub(crate) alts2: Span,
 }
 
 impl SelectScratch {
@@ -336,17 +293,15 @@ impl SelectScratch {
         Ok(Self {
             pv: take(64 * ch * r * 4)?,
             pi: take(64 * ch * r * 4)?,
-            cand: take(topk * r * 4)?,
             unary: take(topk * r * 4)?,
             hproj: take(u64::from(RANK) * r * 2)?,
+            // the two the host reads lie one behind the other
+            cand: take(topk * r * 4)?,
             scores: take(topk * topk * s * 4)?,
-            drafts: take(s * 4)?,
-            alts: take(s * 4)?,
-            alts2: take(s * 4)?,
         })
     }
 
-    pub(crate) fn spans(&self) -> [Span; 9] {
+    pub(crate) fn spans(&self) -> [Span; 6] {
         [
             self.pv,
             self.pi,
@@ -354,9 +309,6 @@ impl SelectScratch {
             self.unary,
             self.hproj,
             self.scores,
-            self.drafts,
-            self.alts,
-            self.alts2,
         ]
     }
 }
@@ -432,8 +384,8 @@ impl SelectKernels<'_> {
     }
 }
 
-/// Append the five on-card candidate-selector nodes (`hproj`, `df_topk1`, `df_topk2`, `df_score`,
-/// `df_walk`) to `nodes`.
+/// Append the four on-card candidate-selector nodes (`hproj`, `df_topk1`, `df_topk2`, `df_score`)
+/// to `nodes`.
 ///
 /// `logits`: `[vocab_pad, rows]` BF16 with any padding slots `>= vocab` masked below real logits.
 /// `hidden`: `[hidden, rows]` BF16 drafter final hidden states.
@@ -517,22 +469,7 @@ pub(crate) fn append_select_nodes(
     let n_score = nodes.len();
     nodes.push(Node { op: Operation::Tpc(score), after: vec![n_topk2, n_hproj] });
 
-    let walk = kernels.launch(
-        b,
-        SelectKernel::Walk,
-        &[
-            (sc.scores, &[TOPK, TOPK, steps]),
-            (sc.cand, &[TOPK, g.rows]),
-            (sc.drafts, &[steps]),
-            (sc.alts, &[steps]),
-            (sc.alts2, &[steps]),
-        ],
-        &[],
-        space([1, 1], [1, 1]),
-    )?;
-    let n_walk = nodes.len();
-    nodes.push(Node { op: Operation::Tpc(walk), after: vec![n_score] });
-    Ok(n_walk)
+    Ok(n_score)
 }
 
 #[cfg(test)]
@@ -577,13 +514,6 @@ mod tests {
         let sp3 = space([g.steps(), 1], [1, 1]);
         assert_eq!(score_contract(&[cand, unary, hproj, pred, succ, ids, scores], &[], &sp3), Ok(()));
         assert!(score_contract(&[cand, unary, hproj, pred, succ, ids, scores], &[1], &sp3).is_err());
-
-        let d0 = view(BASE + (10 << 28), I32, &[g.steps()]);
-        let d1 = view(BASE + (11 << 28), I32, &[g.steps()]);
-        let d2 = view(BASE + (12 << 28), I32, &[g.steps()]);
-        let sp4 = space([1, 1], [1, 1]);
-        assert_eq!(walk_contract(&[scores, cand, d0, d1, d2], &[], &sp4), Ok(()));
-        assert!(walk_contract(&[scores, cand, d0, d0, d2], &[], &sp4).is_err());
     }
 
     #[test]
@@ -592,6 +522,7 @@ mod tests {
         let g = SelectGeometry { vocab_pad: 202_240, vocab: 202_048, rows: 16, hidden: 6656, chunks: 32 };
         let w = SelectWeights::alloc(&mut ar, g).unwrap();
         let sc = SelectScratch::alloc(&mut ar, g).unwrap();
+        assert_eq!(sc.cand.address() + sc.cand.bytes(), sc.scores.address(), "one read takes both tables");
         let mut all = vec![w.hidden_proj_t, w.pred, w.succ];
         all.extend(sc.spans());
         for (i, a) in all.iter().enumerate() {

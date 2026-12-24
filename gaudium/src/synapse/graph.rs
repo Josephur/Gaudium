@@ -119,6 +119,10 @@ pub struct GraphBuilder {
     /// [fp8] The quantisable weight matrices of this graph are `fp8_143` (`engine/fp8_graph.rs`).
     /// A build-time switch only: the tensors and nodes it leads to are what the fingerprint covers.
     fp8_weights: bool,
+    /// Slots of the state that the recurrent layers keep per chunk of 64 positions and update in place
+    /// (`gaudium_gdn_grid`), 0: they keep no such state. A build-time switch only, for graphs that
+    /// Direct lowers itself.
+    chunk_slots: u64,
     /// [fp8] The sites whose matrices stay in BF16 in an FP8 graph (`ModelSpec::bf16_sites`).
     bf16_sites: std::collections::BTreeSet<String>,
     /// Rows the next decoder layer adds to its result (DeepStack).
@@ -188,6 +192,7 @@ impl GraphBuilder {
             user_exec_group: None,
             node_exec_orders: Vec::new(),
             fp8_weights: false,
+            chunk_slots: 0,
             bf16_sites: Default::default(),
             deep_rows: None,
             mme_wave: false,
@@ -261,6 +266,16 @@ impl GraphBuilder {
     /// [fp8] Whether the quantisable weight matrices of this graph are built as `fp8_143`.
     pub fn fp8_weights(&self) -> bool {
         self.fp8_weights
+    }
+
+    /// Builds the recurrent layers added next with their state per chunk of 64 positions, in `slots`
+    /// slots: two where a step may hold rows that are taken back (drafts), one where every row stays.
+    pub fn set_chunk_slots(&mut self, slots: u64) {
+        self.chunk_slots = slots;
+    }
+
+    pub fn chunk_slots(&self) -> u64 {
+        self.chunk_slots
     }
 
     /// [fp8] The sites whose matrices this graph keeps in BF16 when the others are FP8.

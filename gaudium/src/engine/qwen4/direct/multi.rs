@@ -13,6 +13,7 @@ use super::{
 };
 use crate::engine::direct_dense;
 use crate::engine::direct_experts::{self, group, Buffers, Layer, Part, Pass, SlotShape, Step};
+use crate::engine::direct_gdn;
 use crate::engine::qwen4::{split_layer, KV_CHUNK};
 use crate::synapse::graph::{NodeIoView, TensorView};
 use g2cf_exec::{
@@ -22,7 +23,7 @@ use g2cf_exec::{
     runtime::dag::{DagBinder, DagSession, PreparedDag, ResidentBuffer, StagedKernel},
     tpc::{Authenticated, Cache, Tensor},
 };
-use g2cf_mme_desc::{BLayout, Bf16Matrix, Gemm, Input, PairedReduction};
+use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Gemm, Input, PairedReduction};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -35,14 +36,17 @@ pub(super) const ROUTE_ARENA: u64 = 1 << 20;
 
 /// Route table bytes of a step: one word for each MME descriptor its lowering issues, in whole
 /// cache lines. The firmware's limit of 65,536 entries holds for one program, and each drained
-/// section of a step is its own, so a step may need more.
+/// section of a step is its own, so a step may need more. The attention of a wide tile for the
+/// [`front`] of the context takes its words from the same table and may issue more products, and so
+/// does that of a narrow step [`live::behind`] the rows that take groups.
 // TODO(rusty-bends-overhaul): 4 * (descriptors of the step) <= route_bytes(p) <= ROUTE_ARENA, and
 // both parities issue the same descriptors.
 pub(super) fn route_bytes(p: &RowsPlan) -> Result<u64> {
     if let Some(&bytes) = p.routes.get() {
         return Ok(bytes);
     }
-    let bytes = reach_route_bytes(p, Reach::whole(p))?;
+    let front = front(p.max_ctx).filter(|_| p.prompt_only).map(|until| Reach { until, in_place: false, behind: false });
+    let bytes = [Some(Reach::whole(p)), front, live::behind(p)].into_iter().flatten().map(|reach| reach_route_bytes(p, reach)).try_fold(0, |most, bytes| Ok::<_, Box<dyn std::error::Error>>(most.max(bytes?)))?;
     Ok(*p.routes.get_or_init(|| bytes))
 }
 
@@ -61,11 +65,13 @@ pub(super) struct Reach {
     pub(super) until: u64,
     /// The cache is read where it lies ([`in_place`]), not gathered row by row.
     pub(super) in_place: bool,
+    /// Its steps start behind the positions whose rows take groups ([`groups`]), so none does.
+    pub(super) behind: bool,
 }
 
 impl Reach {
     fn whole(p: &RowsPlan) -> Self {
-        Self { until: p.max_ctx, in_place: false }
+        Self { until: p.max_ctx, in_place: false, behind: false }
     }
     /// The positions whose index scores the program computes, in whole activations of the index
     /// product. A step of several lanes, whose cursors differ, always scores them all.
@@ -218,15 +224,11 @@ fn route(t: u64) -> Option<Program> {
 }
 /// The kernel of a shared node in a step of `t` rows over `ctx` positions. Every shared node
 /// of every plan is bound here, so a mode reaches a kernel at all contexts or at none.
-// TODO(rusty-bends-overhaul): for a given (guid, t, prefill_commit) the kernel's text is the
-// same at every admitted context, batched or not.
-fn contract(guid: &str, t: u64, ctx: u64, batched: bool, prefill_commit: bool) -> Option<Program> {
-    if replay::contract(guid, t).is_some() {
-        return if batched {
-            replay::contract_with_mode(guid, t, prefill_commit)
-        } else {
-            replay::contract_ctx(guid, t, ctx, prefill_commit)
-        };
+// TODO(rusty-bends-overhaul): for a given (guid, t) the kernel's text is the same at every
+// admitted context, batched or not.
+fn contract(guid: &str, t: u64, ctx: u64, batched: bool) -> Option<Program> {
+    if let Some(p) = replay::contract(guid, t) {
+        return if batched { Some(p) } else { replay::contract_ctx(guid, t, ctx) };
     }
     if guid == "gaudium_moe_route" {
         return route(t);
@@ -251,6 +253,14 @@ impl From<Step> for Work {
         }
     }
 }
+impl From<direct_gdn::Step> for Work {
+    fn from(step: direct_gdn::Step) -> Self {
+        match step {
+            direct_gdn::Step::Product(op) => Self::Matrix(op),
+            direct_gdn::Step::Kernel(p, args, scalars) => Self::Kernel(p, args, scalars),
+        }
+    }
+}
 impl Work {
     fn kernel(p: Program, args: Vec<Tensor>) -> Result<Self> {
         Step::kernel(p, args, None).map(Self::from)
@@ -259,6 +269,7 @@ impl Work {
         match self {
             Self::Matrix(Operation::Gemm(m)) => m.tile_count(),
             Self::Matrix(Operation::Fp32(m)) => m.tile_count(),
+            Self::Matrix(Operation::DenseF32(m)) => m.tile_count(),
             Self::Matrix(Operation::Reduction(_)) => 2,
             Self::Matrix(_) => unreachable!(),
             _ => 0,
@@ -272,6 +283,7 @@ impl Work {
                 let spans = match op {
                     Operation::Gemm(m) => m.matrix_spans(),
                     Operation::Fp32(m) => m.matrix_spans(),
+                    Operation::DenseF32(m) => m.matrix_spans(),
                     Operation::Reduction(m) => m.matrix_spans(),
                     _ => unreachable!(),
                 };
@@ -410,7 +422,7 @@ impl Bound<'_> {
         Ok(Tensor::dense(s, &dims)?)
     }
     fn shared(&self, guid: &str) -> Option<Program> {
-        contract(guid, self.p.rows, self.p.max_ctx, self.p.batched, self.prefill_commit)
+        contract(guid, self.p.rows, self.p.max_ctx, self.p.batched)
     }
     fn kernel(&self, n: &NodeIoView<'_>) -> Result<Work> {
         let replay = !self.p.prompt_only && !self.p.batched && self.p.slot_spec.is_none()
@@ -425,7 +437,7 @@ impl Bound<'_> {
                     return Err(format!("slot {slot} out of range for {}", n.name).into());
                 }
                 if cfg.paired() {
-                    contract(n.guid, cfg.slot_rows, self.p.max_ctx, false, false)
+                    contract(n.guid, cfg.slot_rows, self.p.max_ctx, false)
                 } else if n.guid == "argmax_fwd_bf16" {
                     if cfg.slot_rows == 1 {
                         point::contract(n.guid)
@@ -469,12 +481,23 @@ impl Bound<'_> {
             self.shared(n.guid)
         }
         .ok_or_else(|| format!("no binding for {} ({})", n.name, n.guid))?;
-        let args = n
+        let mut args = n
             .inputs
             .iter()
             .chain(&n.outputs)
             .map(|t| self.tensor(t, n.guid == "silu_fwd_bf16"))
             .collect::<Result<Vec<_>>>()?;
+        if self.p.prompt_only {
+            // The tensors that wide tiles hold in the form their products write and read.
+            let rows = u32::try_from(self.p.rows)?;
+            match n.guid {
+                "silu_fwd_bf16" => args[0] = Tensor::dense(self.t(&RowsPlan::fp8_raw(n.inputs[0].name))?, &[256 * rows, 1])?,
+                "gaudium_hc_comb_norm" | "gaudium_hc_comb_norm_fp8" => args[2] = Tensor::dense(self.t(n.inputs[2].name)?, &[rows, 4])?,
+                "gaudium_qsa_gather" => args[7] = Tensor::dense(self.t(n.outputs[2].name)?, &[512, 2176, rows])?,
+                "gaudium_qsa_sp_out" => args[0] = Tensor::dense(self.t(&RowsPlan::fp8_raw(n.inputs[0].name))?, &[512, 16, rows])?,
+                _ => {}
+            }
+        }
         // TODO(rusty-bends-overhaul): a replay kernel binds the caches,
         // tables and masks of the plan's own context and of no other.
         if replay && !replay::spans(n.guid, &args, self.p.max_ctx) {
@@ -491,7 +514,7 @@ impl Bound<'_> {
         let mut p = if self.p.prompt_only {
             super::wide_prompt::contract(n.guid, self.p.rows, positions)
         } else {
-            contract(n.guid, self.p.rows, positions, self.p.batched, self.prefill_commit)
+            contract(n.guid, self.p.rows, positions, self.p.batched)
         }
         .ok_or("no score sums for this limit")?;
         let [products, rest @ ..] = &n.inputs[..] else { return Err("score sums without products".into()) };
@@ -509,6 +532,18 @@ impl Bound<'_> {
             args.push(self.tensor(t, false)?);
         }
         Work::kernel(p, args)
+    }
+    /// The recurrence of a wide tile, and the bytes that its operations write more than once.
+    // TODO(rusty-bends-overhaul): the operations stay inside the node's own tensors, and only those
+    // of its work area are written again.
+    fn recurrence(&self, n: &NodeIoView<'_>, out: &mut Vec<Work>) -> Result<Span> {
+        let ([kq, of_key, ..], [_, _, _]) = (&n.inputs[..], &n.outputs[..]) else { return Err("operands of a recurrence".into()) };
+        let (&[_, _, values, chunks], &[_, _, heads, _]) = (kq.dims, of_key.dims) else { return Err("rows of a recurrence".into()) };
+        let tile = direct_gdn::Tile::new(heads.try_into()?, (values / heads).try_into()?, (chunks * u64::from(direct_gdn::CHUNK)).try_into()?)?;
+        let spans = n.inputs.iter().chain(&n.outputs).map(|t| self.t(t.name)).collect::<Result<Vec<_>>>()?;
+        let [kq, of_key, k, v, eg, beta, from, to, o, work] = spans[..] else { return Err("operands of a recurrence".into()) };
+        out.extend(tile.lower(&direct_gdn::Layer { kq, of_key, k, v, eg, beta, from, to, o }, work)?.into_iter().map(Work::from));
+        tile.rewritten(work)
     }
     fn embedding(&self, n: &NodeIoView<'_>, out: &mut Vec<Work>) -> Result<()> {
         let table = self.b.bank("embed_table")?;
@@ -607,7 +642,9 @@ impl Bound<'_> {
             for (key, n) in [("dn", 256), ("inj", 4)] {
                 let w_name = format!("{prefix}_W_{key}");
                 let c_name = format!("{prefix}_{key}");
-                if t > 64 && t.is_multiple_of(64) {
+                if let Some(op) = self.by_rows([a, &w_name, &c_name], 8192, n)? {
+                    ops.push(op);
+                } else if t > 64 && t.is_multiple_of(64) {
                     // TODO(rusty-bends-overhaul): split rows into disjoint M=64 slices
                     // so every BF16 Kn dense GEMM remains eligible for SDK mixed_tiles.
                     for j in 0..t / 64 {
@@ -620,6 +657,12 @@ impl Bound<'_> {
                 }
             }
             split = Some(format!("{prefix}_joint_split"));
+        } else if let Some(op) = self.wide_streams(d)? {
+            ops.extend(op);
+        } else if let Some(op) = self.by_rows([a, b, c], d.shape.k, d.shape.n)? {
+            ops.push(op);
+        } else if super::planner::by_halves(t, d.shape.k, d.shape.n) {
+            self.halves([a, b, c], d.shape.k, d.shape.n, ops)?;
         } else if t >= 32 && (d.shape.k, d.shape.n) == (4096, 2048) {
             // TODO(rusty-bends-overhaul): split rows only, retaining the same
             // reduction for each row and disjoint full-width stores.
@@ -651,6 +694,75 @@ impl Bound<'_> {
             ops.push(self.project(a, b, c, d.shape.k, d.shape.n)?);
         }
         Ok(split)
+    }
+
+    /// The two narrow products of a hyper-connection in a wide tile. Sixty-four rows a time they
+    /// read all 8,192 stream weights of a column again for every piece, and most of a tile is that
+    /// reading. One tile takes up to 512 rows of the 256 columns when it may deliver FP32 sums, which
+    /// the activation then rounds as the product did. The four stream weights take the weights as the
+    /// rows and the tile's rows as the columns.
+    // TODO(rusty-bends-overhaul): each product covers every row once and reduces over the whole K,
+    // and only a prompt-only tile takes a form whose reader expects it.
+    fn wide_streams(&self, d: &super::planner::Dense) -> Result<Option<Vec<Work>>> {
+        let t = u32::try_from(self.p.rows)?;
+        let [a, b, c] = &d.operands;
+        if !self.p.prompt_only || d.shape.k != 8192 {
+            return Ok(None);
+        }
+        let error = |e| format!("{}: {e:?}", d.node);
+        if b.ends_with("hc_W_dn") && d.shape.n == 256 {
+            let spans = [self.t(a)?, self.b.bank(b)?, self.t(&RowsPlan::fp8_raw(c))?];
+            let parts = direct_dense::f32_tiles(t, 8192, 256, BLayout::Kn, [512, 256], spans).map_err(error)?;
+            return Ok(Some(parts.into_iter().map(|g| Work::Matrix(Operation::Fp32(g))).collect()));
+        }
+        if b.ends_with("hc_W_inj") && d.shape.n == 4 {
+            let (a, w, c) = (self.t(a)?, self.b.bank(&super::planner::streams_first(b))?, self.t(c)?);
+            let matrix = |s: Span, pitch| Bf16Matrix::new(s.address(), s.bytes(), pitch);
+            let g = Gemm::bf16_long_nk(4, 8192, t, matrix(w, 8192), matrix(a, 8192), matrix(c, t)).map_err(error)?;
+            return Ok(Some(vec![Work::Matrix(Operation::Gemm(g))]));
+        }
+        Ok(None)
+    }
+
+    /// The product of a tile in whole panels with a weight the load also has by rows: all rows of the
+    /// tile in one pass over it.
+    // TODO(rusty-bends-overhaul): the product covers every row and column once and rounds each result
+    // as the pieces of 64 rows with the weight by columns do.
+    fn by_rows(&self, [a, w, c]: [&str; 3], k: u64, n: u64) -> Result<Option<Work>> {
+        let t = self.p.rows;
+        let Some(w) = Some(self.b.by_rows(w)?).filter(|_| self.p.prompt_only && direct_dense::panel(t as u32)).flatten() else { return Ok(None) };
+        let (a, c) = (self.t(a)?, self.t(c)?);
+        if (a.bytes(), w.bytes(), c.bytes()) != (2 * t * k, 2 * k * n, 2 * t * n) {
+            return Err("incorrect dense operand extent".into());
+        }
+        let g = direct_dense::bf16_nk_by(direct_dense::ROUTED_COLUMNS, t.try_into()?, k.try_into()?, n.try_into()?, [a, w, c])
+            .map_err(|e| format!("K{k} N{n}: {e:?}"))?;
+        Ok(Some(Work::Matrix(Operation::Gemm(g))))
+    }
+
+    /// The product of all rows of a tile with each half of the inputs, and the sum of the two
+    /// ([`super::planner::by_halves`]). The SDK orders a product behind the step that wrote its input
+    /// only when it reads whole rows, so the halves are matrices of their own first.
+    fn halves(&self, [a, w, c]: [&str; 3], k: u64, n: u64, ops: &mut Vec<Work>) -> Result<()> {
+        let t = self.p.rows;
+        let (raw, a, w, c) = (self.t(&RowsPlan::fp8_raw(c))?, self.t(a)?, self.b.bank(w)?, self.t(c)?);
+        if (a.bytes(), w.bytes(), c.bytes(), raw.bytes()) != (2 * t * k, 2 * k * n, 2 * t * n, 8 * t * n + 2 * t * k) {
+            return Err("incorrect dense operand extent".into());
+        }
+        let (parts, inputs) = (raw.subspan(0, 8 * t * n)?, raw.subspan(8 * t * n, 2 * t * k)?);
+        let (p, args) = sum::split(a, inputs, t.try_into()?)?;
+        ops.push(Work::kernel(p, args)?);
+        let half = k / 2;
+        for i in 0..2 {
+            let (a, w, c) = (inputs.subspan(2 * i * t * half, 2 * t * half)?, w.subspan(2 * i * half * n, 2 * half * n)?, parts.subspan(4 * i * t * n, 4 * t * n)?);
+            let [m, k, n] = [t, half, n].map(|v| v as u32);
+            let g = Fp32Gemm::new(m, k, n, BLayout::Kn, Bf16Matrix::new(a.address(), a.bytes(), k), Bf16Matrix::new(w.address(), w.bytes(), n), Fp32Matrix::new(c.address(), c.bytes(), n))
+                .map_err(|e| format!("half of K{} N{n}: {e}", 2 * k))?;
+            ops.push(Work::Matrix(Operation::Fp32(g)));
+        }
+        let (p, args) = sum::of_two(parts, c)?;
+        ops.push(Work::kernel(p, args)?);
+        Ok(())
     }
 
     fn fp8_dense(&self, d: &super::planner::Dense, ops: &mut Vec<Work>) -> Result<()> {
@@ -750,20 +862,8 @@ impl Bound<'_> {
     }
 }
 
-/// Whether these operations store the recurrent state after the step's last real row: read from
-/// the kernels bound, never from the option that asked for them.
-// TODO(rusty-bends-overhaul): true iff every recurrence of the step is the commit build; a step
-// that mixes both builds is refused.
-fn commits(ops: &[Work]) -> Result<bool> {
-    let bound = |is: fn(&str) -> bool| ops.iter().any(|w| matches!(w, Work::Kernel(p, _, _) if is(p.file)));
-    match (bound(replay::is_commit_build), bound(|f| f == replay::GDN_F32R_FILE)) {
-        (true, true) => Err("a step mixes both builds of the recurrence".into()),
-        (commit, _) => Ok(commit),
-    }
-}
-
 struct Sequence {
-    /// The bound recurrence commits the state after the last real row.
+    /// A prompt tile that settles its lane ([`replay::PREFILL_COMMIT_ENV`]).
     commits: bool,
     labels: Vec<String>,
     ops: Vec<Work>,
@@ -773,6 +873,8 @@ struct Sequence {
     published: Vec<u32>,
     /// Kernels run beside the products they do not read ([`pairs`]).
     beside: bool,
+    /// The recurrences of a wide tile: their operations, and the bytes those write again.
+    recurrences: Vec<(std::ops::Range<usize>, Span)>,
 }
 impl Bound<'_> {
     // TODO(rusty-bends-overhaul): one word per physical MME descriptor.
@@ -823,6 +925,7 @@ impl Bound<'_> {
         let mut labels = vec![];
         let mut cursor = 0u32;
         let mut published = vec![];
+        let mut recurrences = vec![];
         let batches = route_batches(t) as u32;
         let mut dense: BTreeMap<_, _> = self.p.dense.iter().map(|d| (d.node.as_str(), d)).collect();
         let mut attn: BTreeSet<_> = self.p.attention.keys().map(String::as_str).collect();
@@ -1024,6 +1127,9 @@ impl Bound<'_> {
                 if join {
                     pairs::join(&mut ops, &mut pairs, start)?;
                 }
+            } else if let Some(work) = if reach.in_place || reach.behind { None } else { self.grouped(n)? } {
+                attn.remove(n.name);
+                ops.extend(work);
             } else if attn.remove(n.name) {
                 for m in self.b.attention_front(n.name, positions)? {
                     ops.push(Work::Matrix(Operation::Fp32(m)));
@@ -1035,6 +1141,9 @@ impl Bound<'_> {
                 // Zero-copy view aliased by planner::connect()
             } else if n.guid == "convert_to_fp8_bf16" {
                 ops.push(self.cast(n).map_err(|e| format!("{}: {e}", n.name))?);
+            } else if n.guid == "gaudium_gdn_chunks" {
+                let again = self.recurrence(n, &mut ops).map_err(|e| format!("{}: {e}", n.name))?;
+                recurrences.push((start..ops.len(), again));
             } else {
                 let front = n.guid == "gaudium_qsa_score" && (positions < self.p.max_ctx || self.p.score_planes(positions).is_some());
                 let work = if front { self.front_scores(n, positions) } else { self.kernel(n) };
@@ -1087,15 +1196,12 @@ impl Bound<'_> {
             || u64::from(cursor) != u64::from(stock) + self.p.experts.route_words() * expert_layers as u64
             || u64::from(cursor) * 4 > storage.bytes()
         {
-            return Err("incomplete row lowering".into());
+            return Err(format!("incomplete row lowering: {} rows, {reach:?}, attention left {attn:?}, dense {}, published {}, words {cursor} of {}", self.p.rows, dense.len(), published.len(), storage.bytes() / 4).into());
         }
         if labels.len() != ops.len() {
             return Err("node labels".into());
         }
-        let commits = commits(&ops)?;
-        if self.prefill_commit && replay::prefill_commit_width(t) && !commits {
-            return Err(format!("T{t} at context {} has no commit build of the recurrence", self.p.max_ctx).into());
-        }
+        let commits = self.prefill_commit && replay::prefill_commit_width(t) && !self.p.batched && !self.p.prompt_only;
         Ok(Sequence {
             ops,
             pairs,
@@ -1104,6 +1210,7 @@ impl Bound<'_> {
             labels,
             commits,
             beside: false,
+            recurrences,
         })
     }
 }
@@ -1130,6 +1237,9 @@ struct Section<'a> {
     beside: bool,
     /// The attention core of one layer or a part of it ([`Sequence::split`], [`Section::pieces`]).
     core: bool,
+    /// What its operations write more than once: the recurrences of wide tiles ([`direct_gdn`]).
+    /// Such a program holds nothing else.
+    reuse: Vec<Span>,
 }
 
 impl Section<'_> {
@@ -1222,6 +1332,7 @@ impl Sequence {
                 layers: layers as u32,
                 beside: self.beside,
                 core: false,
+                reuse: vec![],
             });
             start = end;
             prev_l = end_l;
@@ -1229,34 +1340,56 @@ impl Sequence {
         Ok(groups)
     }
 
-    /// [`Self::sections`] with the attention core of every layer as a section of its own: from the
-    /// index scores to the attention sums, which is all that differs between two [`Reach`]es of a
-    /// step. The rest of the step is then loaded once for all of them.
+    /// [`Self::sections`] with every recurrence of a wide tile as a section of its own, and with
+    /// `cores` the attention core of every layer too: from the index scores to the attention sums,
+    /// which is all that differs between two [`Reach`]es of a step. The rest of the step is then
+    /// loaded once for all of them.
     // TODO(rusty-bends-overhaul): the parts of a section are its operations in order, each once,
-    // a core holds no routed product, and the rest of the step is the same for every reach.
-    fn split(&self, plan: &RowsPlan) -> Result<Vec<Section<'_>>> {
+    // a core or a recurrence holds no routed product, and the rest of the step is the same for
+    // every reach.
+    fn split(&self, plan: &RowsPlan, cores: bool) -> Result<Vec<Section<'_>>> {
         let launches = route_batches(plan.rows) as usize * 2;
         let mut out = Vec::new();
+        let (mut start, mut recurrences) = (0, self.recurrences.iter().peekable());
         for whole in self.sections(plan)? {
-            let mut add = |from: usize, to: usize, core: bool| -> Result<()> {
-                let ops = &whole.ops[from..to];
+            let n = whole.ops.len();
+            // the parts to cut out, in order
+            let mut cuts: Vec<(std::ops::Range<usize>, Option<Span>)> = vec![];
+            while let Some((at, again)) = recurrences.next_if(|(at, _)| at.end <= start + n) {
+                cuts.push((at.start.checked_sub(start).ok_or("a recurrence in two sections")?..at.end - start, Some(*again)));
+            }
+            let mut from = 0;
+            while let Some(at) = whole.labels[from..].iter().position(|l| cores && l.contains("_qsa_dot")).map(|i| from + i) {
+                let (layer, _) = split_layer(&whole.labels[at]).ok_or("an index product outside a layer")?;
+                let end = format!("L{layer}_attn_post");
+                from = whole.labels[at..].iter().position(|l| l.starts_with(&end)).ok_or("an attention without its output")? + at;
+                cuts.push((at..from, None));
+            }
+            cuts.sort_by_key(|(at, _)| at.start);
+            start += n;
+            if cuts.is_empty() {
+                out.push(whole);
+                continue;
+            }
+            let mut add = |at: std::ops::Range<usize>, core: bool, reuse: Vec<Span>| -> Result<()> {
+                let ops = &whole.ops[at.clone()];
                 let routed = ops.iter().filter(|op| matches!(op, Work::Routed(..))).count();
-                if ops.is_empty() || !routed.is_multiple_of(launches) || core && routed > 0 {
-                    return Err("an attention core cuts an expert group".into());
+                if ops.is_empty() || !routed.is_multiple_of(launches) || (core || !reuse.is_empty()) && routed > 0 {
+                    return Err("a part of a step cuts an expert group".into());
                 }
-                out.push(Section { layers: (routed / launches) as u32, core, ..whole.part(from..to) });
+                out.push(Section { layers: (routed / launches) as u32, core, reuse, ..whole.part(at) });
                 Ok(())
             };
             let mut from = 0;
-            while let Some(at) = whole.labels[from..].iter().position(|l| l.contains("_qsa_dot")).map(|i| from + i) {
-                let (layer, _) = split_layer(&whole.labels[at]).ok_or("an index product outside a layer")?;
-                let end = format!("L{layer}_attn_post");
-                let to = whole.labels[at..].iter().position(|l| l.starts_with(&end)).ok_or("an attention without its output")? + at;
-                add(from, at, false)?;
-                add(at, to, true)?;
-                from = to;
+            for (at, again) in cuts {
+                add(from..at.start, false, vec![])?;
+                from = at.end;
+                add(at, again.is_none(), again.into_iter().collect())?;
             }
-            add(from, whole.ops.len(), false)?;
+            add(from..n, false, vec![])?;
+        }
+        if recurrences.next().is_some() {
+            return Err("a recurrence in two sections".into());
         }
         Ok(out)
     }
@@ -1275,7 +1408,8 @@ fn too_long(e: &str) -> bool {
 impl<'a> Section<'a> {
     /// The operations `at` of this section, with their pairs.
     fn part(&self, at: std::ops::Range<usize>) -> Section<'a> {
-        Section { ops: &self.ops[at.clone()], labels: &self.labels[at.clone()], pairs: pairs::within(&self.pairs, at), ..*self }
+        let (ops, labels) = (&self.ops[at.clone()], &self.labels[at.clone()]);
+        Section { ops, labels, pairs: pairs::within(&self.pairs, at), reuse: self.reuse.clone(), ..*self }
     }
 
     /// The first operation that writes bytes an earlier one read or wrote, which the SDK takes in no
@@ -1404,6 +1538,18 @@ impl Section<'_> {
                 deps.clear();
             }
         }
+        // The lists of a grouped expert pass overlap.
+        // TODO(rusty-bends-overhaul): the first step of a pass still follows what stands before it
+        // and what stands behind the pass its last step.
+        let mut at = 0;
+        let expert = |l: &String| l.split_once("_mw_").map(|(layer, _)| layer.to_string());
+        for run in self.labels.chunk_by(|a, b| expert(a).is_some() && expert(a) == expert(b)) {
+            let steps: Vec<_> = run.iter().filter_map(|l| Some(l.split_once("_mw_")?.1)).collect();
+            for (i, after) in direct_experts::waits(&steps).into_iter().flatten().enumerate().skip(1) {
+                mandatory[at + i] = after.into_iter().map(|j| at + j).collect();
+            }
+            at += run.len();
+        }
         // TODO(rusty-bends-overhaul): cap the direct predecessor set of a
         // consumer of >64 independent writes (128/256 embedding rows or
         // 128/256/512 attention planes). The 32 chains cover every writer
@@ -1433,13 +1579,6 @@ impl Section<'_> {
             let chains = if long.contains(product) { 1 } else { INDEX_CHAINS };
             if i.checked_sub(chains).is_some_and(|j| panel(&self.labels[j]) == Some(product)) {
                 mandatory[i].push(i - chains);
-            }
-        }
-        // The value products of a core that reads in place run chunk after chunk.
-        if self.core {
-            for i in 1..self.labels.len() {
-                let Some(before) = in_place::follows(&self.labels[i]) else { continue };
-                mandatory[i].extend(self.labels[..i].iter().rposition(|l| *l == before));
             }
         }
         mandatory
@@ -1592,10 +1731,10 @@ mod tests {
                         return Err(format!("T{t} op {i} {what}: {base:#x}+{len:#x} outside the data buffers").into());
                     }
                 }
-                for (part, section) in seq.sections(&p)?.into_iter().enumerate() {
-                    // The device inference admits no rewrite (no reuse spans):
-                    // a write may not touch bytes an earlier operation of the
-                    // same section read or wrote. A read that meets such a
+                for (part, section) in seq.split(&p, false)?.into_iter().enumerate() {
+                    // The device inference admits no rewrite but in the reuse spans of a
+                    // recurrence, which it checks below: a write may not touch bytes an earlier
+                    // operation of the same section read or wrote. A read that meets such a
                     // write must be covered by writes of the section in full.
                     // This model covers the H6 kernels that cannot be bound
                     // on the host.
@@ -1651,7 +1790,8 @@ mod tests {
                                 }
                                 continue;
                             }
-                            if let Some(&(_, _, j)) = seen.iter().find(|(o, ..)| o.overlaps(v)) {
+                            let again = section.reuse.iter().any(|r| r.contains(v));
+                            if let Some(&(_, _, j)) = seen.iter().find(|(o, ..)| o.overlaps(v) && !(again && v.contains(*o))) {
                                 return Err(format!(
                                     "T{t} part {part}: op {i} {} rewrites bytes of op {j} {}",
                                     section.labels.get(i).map_or("?", |l| l.as_str()),
@@ -1684,7 +1824,7 @@ mod tests {
                     }
                     // A section with H6 kernels cannot be bound on the host.
                     if !h6 {
-                        g2cf_exec::packets::dag::Dag::with_tiled_dependencies(nodes, &data)
+                        g2cf_exec::packets::dag::Dag::with_tiled_reuse(nodes, &data, &section.reuse)
                             .map_err(|e| format!("T{t} part {part} dependencies: {e}"))?;
                         checked += 1;
                     }
@@ -1852,7 +1992,7 @@ mod tests {
             assert!(sum <= ROUTE_ARENA && routes_fit(&plans).unwrap());
             // the second program of the wide tile has a table of its own beside them
             if let Some(until) = front(ctx) {
-                assert!(sum + reach_route_bytes(plans.last().unwrap(), Reach { until, in_place: false }).unwrap() <= ROUTE_ARENA, "context {ctx}");
+                assert!(sum + reach_route_bytes(plans.last().unwrap(), Reach { until, in_place: false, behind: false }).unwrap() <= ROUTE_ARENA, "context {ctx}");
             }
             // more of the same wide tile runs out of arena, never past it
             let wide = route_bytes(&plans[6]).unwrap();
@@ -1866,6 +2006,27 @@ mod tests {
             });
         });
     }
+    /// Every attention form of a wide tile finds its route words in the tile's table, for each context
+    /// and precision a load may have, with and without positions read in place.
+    #[test]
+    fn a_wide_tile_has_route_words_for_each_of_its_attention_forms() {
+        let bf16 = crate::engine::qwen4::tests::spec_35b();
+        let fp8 = super::super::decode::resolved_fp8_spec(true);
+        std::thread::scope(|scope| {
+            for (spec, ctx) in [&bf16, &fp8].into_iter().flat_map(|spec| [32_768, 65_536, 131_072, 262_144, 1 << 20].map(|ctx| (spec, ctx))) {
+                scope.spawn(move || {
+                    let p = RowsPlan::build_wide_prompt_ctx(spec, 512, ctx).unwrap();
+                    let table = route_bytes(&p).unwrap();
+                    for reach in [0, 32_768].into_iter().flat_map(|positions| in_place::reaches(&p, positions)) {
+                        let bytes = reach_route_bytes(&p, reach).unwrap();
+                        println!("context {ctx} fp8 {}: {reach:?} {bytes} of {table}", p.layout.fp8_experts(0));
+                        assert!(bytes <= table, "context {ctx} {reach:?}");
+                    }
+                });
+            }
+        });
+    }
+
     /// Two programs that differ in the number of products before `label` launch the same kernel on the
     /// same tensors. A route publisher alone writes to another place, that of its words in the table.
     fn same_but_for_the_route_place<S: PartialEq + std::fmt::Debug>(label: &str, a: (&Program, &[Tensor], S), b: (&Program, &[Tensor], S)) {
@@ -1889,7 +2050,7 @@ mod tests {
             let until = front(ctx).unwrap();
             let ([model, scratch, id_lines, storage], _) = step_spans(&p, ROUTE_ARENA, false).unwrap();
             let bound = Bound { p: &p, b: p.bind(model, scratch).unwrap(), odd: false, id_lines, prefill_commit: false };
-            let (full, part) = (bound.lower(storage).unwrap(), bound.lower_reach(storage, Reach { until, in_place: false }).unwrap());
+            let (full, part) = (bound.lower(storage).unwrap(), bound.lower_reach(storage, Reach { until, in_place: false, behind: false }).unwrap());
             assert_eq!(full.sections(&p).unwrap().len(), part.sections(&p).unwrap().len());
             let [planes, live] = [ctx, until].map(|n| p.score_planes(n).unwrap());
             assert_eq!([planes, live].map(u64::from), [ctx / 16_384, until / 16_384]);
@@ -1912,6 +2073,7 @@ mod tests {
                 match (a, b) {
                     (Work::Matrix(Operation::Gemm(a)), Work::Matrix(Operation::Gemm(b))) => assert_eq!(a, b, "{label}"),
                     (Work::Matrix(Operation::Fp32(a)), Work::Matrix(Operation::Fp32(b))) => assert_eq!(a, b, "{label}"),
+                    (Work::Matrix(Operation::DenseF32(a)), Work::Matrix(Operation::DenseF32(b))) => assert_eq!(a, b, "{label}"),
                     (Work::Matrix(Operation::Reduction(_)), Work::Matrix(Operation::Reduction(_))) => {}
                     (Work::Kernel(a, x, v), Work::Kernel(b, y, w)) if label.ends_with("qsa_score") => {
                         assert_eq!((a.file, v, x[1..].iter().map(|t| t.buffer).collect::<Vec<_>>()), (b.file, w, y[1..].iter().map(|t| t.buffer).collect()));
@@ -1937,7 +2099,7 @@ mod tests {
             // every fourth layer scores the index; no prompt tile reads the scores of the last one
             assert_eq!(sums, LAYERS as u64 / 4 - 1, "T{t}");
             assert_eq!(cut, sums * row_chunks * u64::from(planes - live), "T{t}");
-            let [whole, short] = [route_bytes(&p).unwrap(), reach_route_bytes(&p, Reach { until, in_place: false }).unwrap()];
+            let [whole, short] = [route_bytes(&p).unwrap(), reach_route_bytes(&p, Reach { until, in_place: false, behind: false }).unwrap()];
             assert!(whole - short <= 4 * cut + CACHE_LINE && short < whole);
         }
     }
@@ -1959,7 +2121,7 @@ mod tests {
             let p = RowsPlan::build_replay_ctx(spec, t, ctx).unwrap();
             let ([model, scratch, id_lines, storage], _) = step_spans(&p, ROUTE_ARENA, false).unwrap();
             let bound = Bound { p: &p, b: p.bind(model, scratch).unwrap(), odd, id_lines, prefill_commit: false };
-            let [whole, part] = [Reach::whole(&p), Reach { until, in_place: false }].map(|reach| bound.lower_paired(storage, reach).unwrap());
+            let [whole, part] = [Reach::whole(&p), Reach { until, in_place: false, behind: false }].map(|reach| bound.lower_paired(storage, reach).unwrap());
             let shape = |s: &Sequence| s.labels.iter().filter(|l| !l.contains("qsa_dot")).cloned().collect::<Vec<_>>();
             assert_eq!(shape(&whole), shape(&part), "T{t}");
             let blocks = until / 4;
@@ -1994,7 +2156,7 @@ mod tests {
             }
             assert!(rest.next().is_none());
             assert_eq!(sums, LAYERS / 4, "T{t}");
-            assert!(reach_route_bytes(&p, Reach { until, in_place: false }).unwrap() <= route_bytes(&p).unwrap());
+            assert!(reach_route_bytes(&p, Reach { until, in_place: false, behind: false }).unwrap() <= route_bytes(&p).unwrap());
         }
     }
     /// The planes hold the scores of the row-by-row product: each tile covers whole tiles of it, on the
@@ -2181,6 +2343,7 @@ mod tests {
                             | replay::SCORE_PLANES
                             | "qsa_selectb_gaudi2.o"
                             | "qsa_gather_gaudi2.o"
+                            | "qsa_gatherp_gaudi2.o"
                     ) {
                         let check = k.spec.validate;
                         check(args, scalars, &k.space).unwrap();
@@ -2499,31 +2662,24 @@ mod tests {
                         .filter(|w| matches!(w, Work::Kernel(pr, _, _) if pr.file == file))
                         .count()
                 };
-                assert_eq!(count_file(&classic, replay::GDN_F32R_FILE), 30);
-                assert_eq!(count_file(&classic, replay::GDN_F32RC_FILE), 0);
-                // The engine's bookkeeping follows the bound text, at every context.
+                // One recurrence, whether its tile settles the lane or not.
+                let file = if t > 16 { replay::GDN_TILE_FILE } else { replay::GDN_STEP_FILE };
+                for seq in [&classic, &fast] {
+                    assert_eq!(count_file(seq, file), 30);
+                }
                 assert!(!classic.commits);
                 assert_eq!(fast.commits, matches!(t, 32 | 64), "T{t} at {}", p.max_ctx);
-                if matches!(t, 32 | 64) {
-                    assert_eq!(count_file(&fast, replay::GDN_F32R_FILE), 0);
-                    assert_eq!(count_file(&fast, replay::GDN_F32RC_FILE), 30);
-                    // A truncated object must fail authentication before opening the card.
-                    let gdn_prog = fast
-                        .ops
-                        .iter()
-                        .find_map(|w| match w {
-                            Work::Kernel(pr, _, _) if pr.file == replay::GDN_F32RC_FILE => Some(*pr),
-                            _ => None,
-                        })
-                        .unwrap();
-                    let mut map = BTreeMap::new();
-                    map.insert(replay::GDN_F32RC_FILE, Image(gdn_prog, vec![0u8; 64]));
-                    let lib = Library(map);
-                    assert!(lib.authenticate(rows::Rows::new(t.min(8) as u32).unwrap()).is_err());
-                } else {
-                    assert_eq!(count_file(&fast, replay::GDN_F32R_FILE), 30);
-                    assert_eq!(count_file(&fast, replay::GDN_F32RC_FILE), 0);
-                }
+                // A truncated object must fail authentication before opening the card.
+                let gdn_prog = fast
+                    .ops
+                    .iter()
+                    .find_map(|w| match w {
+                        Work::Kernel(pr, _, _) if pr.file == file => Some(*pr),
+                        _ => None,
+                    })
+                    .unwrap();
+                let lib = Library(BTreeMap::from([(file, Image(gdn_prog, vec![0u8; 64]))]));
+                assert!(lib.authenticate(rows::Rows::new(t.min(8) as u32).unwrap()).is_err());
             }
         }
     }
@@ -2636,7 +2792,7 @@ mod tests {
         let code = a.persistent(KERNEL_BYTES, KERNEL_BYTES)?;
         let buffers = [a.backing()];
         let bound = Bound { p: &p, b: p.bind(model, scratch)?, odd: false, id_lines, prefill_commit: false };
-        let seq = bound.lower_reach(storage, Reach { until: front(ctx).unwrap(), in_place: false })?;
+        let seq = bound.lower_reach(storage, Reach { until: front(ctx).unwrap(), in_place: false, behind: false })?;
         let at = seq.labels.iter().position(|l| l.ends_with("qsa_score")).unwrap();
         let from = seq.labels[..at].iter().position(|l| panel(l).is_some()).unwrap();
         let lib = Library::load(&seq.ops[at..=at], Path::new(&path))?;
@@ -2722,7 +2878,7 @@ mod tests {
         assert!(RowsPlan::build_batched_ctx(&spec, 128, 4096).is_err());
         assert!(RowsPlan::build_wide_prompt_ctx(&spec, 64, 4096).is_err());
         assert!(RowsPlan::build_wide_prompt_ctx(&spec, 1024, 4096).is_err());
-        assert!(super::replay::contract("gaudium_gdn_f32r", 128).is_none());
+        assert!(super::replay::contract("gaudium_gdn_grid", 128).is_none());
         assert!(super::point::rows::Rows::new(128).is_err());
 
         for ctx in [4096u64, 8192, 32768, 131_072, 262_144] {
@@ -2763,9 +2919,8 @@ mod tests {
             // Calling tensor("ids", ...) fails closed because T=128 uses id_lines, not 64-row Layout ids.
             let b0 = p.bind(model, scratch).unwrap();
             assert!(b0.tensor("ids", false).is_err());
-            // Committed GDN/PLE state pairs swap cleanly across parities at slot 0.
-            assert_eq!(b0.tensor("L0_S_in", false).unwrap(), b0.tensor("L0_S_out", true).unwrap());
-            assert_eq!(b0.tensor("L0_S_out", false).unwrap(), b0.tensor("L0_S_in", true).unwrap());
+            // The convolution states swap cleanly across parities at slot 0, the recurrence keeps its place.
+            assert_eq!(b0.tensor("L0_gs_in", false).unwrap(), b0.tensor("L0_gs_in", true).unwrap());
             assert_eq!(b0.tensor("L0_cs_in", false).unwrap(), b0.tensor("L0_cs_out", true).unwrap());
             assert_eq!(b0.tensor("L0_cs_out", false).unwrap(), b0.tensor("L0_cs_in", true).unwrap());
             assert_eq!(b0.tensor("L1_ps_in", false).unwrap(), b0.tensor("L1_ps_out", true).unwrap());
@@ -2811,7 +2966,9 @@ mod tests {
                 })
                 .sum();
             assert_eq!(routed_wds, 39 * 5 * 2 * 64);
-            assert_eq!(route_bytes(&p).unwrap(), (u64::from(total_wds) * 4).next_multiple_of(CACHE_LINE), "ctx={ctx}");
+            let whole = reach_route_bytes(&p, Reach::whole(&p)).unwrap();
+            assert_eq!(whole, (u64::from(total_wds) * 4).next_multiple_of(CACHE_LINE), "ctx={ctx}");
+            assert!(route_bytes(&p).unwrap() >= whole, "ctx={ctx}");
             assert!(total_wds <= G2CF_MME_ROUTER_MAX_ENTRIES);
 
             // Check kernel inventory and every MME tile eligibility for SDK prepare_tiled_mixed_pipeline.
@@ -2858,14 +3015,14 @@ mod tests {
                         if ctx == 32768
                             && matches!(
                                 k.file,
-                                "gdn_f32b_gaudi2.o"
-                                    | "gdn_f32v_gaudi2.o"
+                                "gdn_out_gaudi2.o"
                                     | "gdn_postdp_k16r2s_gaudi2.o"
-                                    | "direct_rows_group_wide_gaudi2.o"
+                                    | group::share::PLACE
                                     | "qsa_score_gaudi2.o"
                             | replay::SCORE_PLANES
                                     | "qsa_selectb_gaudi2.o"
                                     | "qsa_gather_gaudi2.o"
+                                    | "qsa_gatherp_gaudi2.o"
                                     | "hc_comb_normp_gaudi2.o"
                             )
                         {
@@ -2878,16 +3035,12 @@ mod tests {
                             assert!((k.spec.validate)(args, scalars, &bad_grid).is_err());
                         }
                         match k.file {
-                            "gdn_f32r_gaudi2.o" => panic!("T=128 prompt_only must not use replay gdn_f32r"),
-                            "gdn_f32b_gaudi2.o" | "gdn_f32v_gaudi2.o" => {
-                                assert_eq!(scalars.as_slice(), &[128, 0]);
-                                recurrences += 1;
-                            }
+                            "gdn_out_gaudi2.o" => recurrences += 1,
                             "gdn_postdp_k16r2s_gaudi2.o" => {
                                 assert_eq!(scalars.as_slice(), &[128, 1 << 10]);
                                 gdn_postdp += 1;
                             }
-                            "direct_rows_group_wide_gaudi2.o" => groups += 1,
+                            group::share::PLACE => groups += 1,
                             "qsa_score_gaudi2.o" | replay::SCORE_PLANES => qsa_scores += 1,
                             "hc_comb_normp_gaudi2.o" => hc_comb += 1,
                             _ => {}
@@ -2898,9 +3051,10 @@ mod tests {
             }
             assert_eq!((recurrences, gdn_postdp, groups, qsa_scores, hc_comb), (30, 30, 39, 9, 78));
 
-            // Check 4 sections against every SDK DAG / Compact limit.
-            let sections = first.sections(&p).unwrap();
-            assert_eq!(sections.len(), 10);
+            // Check every program against every SDK DAG / Compact limit: 10 drained sections, each with
+            // three recurrences cut out.
+            let sections = first.split(&p, false).unwrap();
+            assert_eq!(sections.len(), 10 + 2 * 30);
             assert_eq!(sections.iter().map(|s| s.ops.len()).sum::<usize>(), first.ops.len());
             let mut total_table_pages = 0usize;
             let mut max_sec_nodes = 0usize;
@@ -2950,9 +3104,12 @@ mod tests {
                 assert!(sec_wds <= G2CF_MME_ROUTER_MAX_ENTRIES, "ctx={ctx} sec={si} wds={sec_wds}");
                 max_sec_runs = max_sec_runs.max(runs);
                 max_sec_wds = max_sec_wds.max(sec_wds);
-                total_table_pages += runs.div_ceil(64);
+                if s.layers > 0 {
+                    total_table_pages += runs.div_ceil(64);
+                }
             }
-            assert!(total_table_pages <= 12, "ctx={ctx} table_pages={total_table_pages}");
+            // (cutting the recurrences out leaves one or two expert layers in a program)
+            assert_eq!(total_table_pages, 30, "ctx={ctx}");
             eprintln!(
                 "Q4WIDE128 ctx={ctx} model={} scratch={} gathers={} total_hbm={} ops={} max_sec_nodes={} stock_wds={} routed_wds={} total_wds={} route_bytes={} max_sec_wds={} max_sec_runs={} table_pages={}",
                 p.layout.bytes(),
@@ -2972,11 +3129,11 @@ mod tests {
 
             // Corrupt program text must fail authentication before SCAL.
             let group_prog = first.ops.iter().find_map(|w| match w {
-                Work::Kernel(prog, _, _) if prog.file == group::GROUP_WIDE => Some(*prog),
+                Work::Kernel(prog, _, _) if prog.file == group::share::PLACE => Some(*prog),
                 _ => None,
             }).unwrap();
             let fake = Library(BTreeMap::from([(
-                group::GROUP_WIDE,
+                group::share::PLACE,
                 Image(group_prog, vec![0u8; 64]),
             )]));
             assert!(fake.authenticate(rows::Rows::new(8).unwrap()).is_err());
@@ -2993,7 +3150,7 @@ mod tests {
         assert!(RowsPlan::build(&spec, 256).is_err());
         assert!(RowsPlan::build_replay_ctx(&spec, 256, 4096).is_err());
         assert!(RowsPlan::build_batched_ctx(&spec, 256, 4096).is_err());
-        assert!(super::replay::contract("gaudium_gdn_f32r", 256).is_none());
+        assert!(super::replay::contract("gaudium_gdn_grid", 256).is_none());
         assert!(super::point::rows::Rows::new(256).is_err());
 
         for ctx in [4096u64, 12_288, 36_864, 49_152] {
@@ -3032,8 +3189,7 @@ mod tests {
 
             let b0 = p.bind(model, scratch).unwrap();
             assert!(b0.tensor("ids", false).is_err());
-            assert_eq!(b0.tensor("L0_S_in", false).unwrap(), b0.tensor("L0_S_out", true).unwrap());
-            assert_eq!(b0.tensor("L0_S_out", false).unwrap(), b0.tensor("L0_S_in", true).unwrap());
+            assert_eq!(b0.tensor("L0_gs_in", false).unwrap(), b0.tensor("L0_gs_in", true).unwrap());
             assert_eq!(b0.tensor("L0_cs_in", false).unwrap(), b0.tensor("L0_cs_out", true).unwrap());
             assert_eq!(b0.tensor("L0_cs_out", false).unwrap(), b0.tensor("L0_cs_in", true).unwrap());
             assert_eq!(b0.tensor("L1_ps_in", false).unwrap(), b0.tensor("L1_ps_out", true).unwrap());
@@ -3078,7 +3234,9 @@ mod tests {
                 })
                 .sum();
             assert_eq!(routed_wds, 39 * 5 * 2 * 64);
-            assert_eq!(route_bytes(&p).unwrap(), (u64::from(total_wds) * 4).next_multiple_of(CACHE_LINE), "ctx={ctx}");
+            let whole = reach_route_bytes(&p, Reach::whole(&p)).unwrap();
+            assert_eq!(whole, (u64::from(total_wds) * 4).next_multiple_of(CACHE_LINE), "ctx={ctx}");
+            assert!(route_bytes(&p).unwrap() >= whole, "ctx={ctx}");
             assert!(total_wds <= G2CF_MME_ROUTER_MAX_ENTRIES);
 
             let mut recurrences = 0usize;
@@ -3121,14 +3279,14 @@ mod tests {
                         if ctx == 36_864
                             && matches!(
                                 k.file,
-                                "gdn_f32b_gaudi2.o"
-                                    | "gdn_f32v_gaudi2.o"
+                                "gdn_out_gaudi2.o"
                                     | "gdn_postdp_k16r2s_gaudi2.o"
-                                    | "direct_rows_group_wide_gaudi2.o"
+                                    | group::share::PLACE
                                     | "qsa_score_gaudi2.o"
                             | replay::SCORE_PLANES
                                     | "qsa_selectb_gaudi2.o"
                                     | "qsa_gather_gaudi2.o"
+                                    | "qsa_gatherp_gaudi2.o"
                                     | "hc_comb_normp_gaudi2.o"
                             )
                         {
@@ -3141,17 +3299,13 @@ mod tests {
                             assert!((k.spec.validate)(args, scalars, &bad_grid).is_err());
                         }
                         match k.file {
-                            "gdn_f32r_gaudi2.o" => panic!("T=256 prompt_only must not use replay gdn_f32r"),
                             "direct_embed_gaudi2.o" => embeds += 1,
-                            "gdn_f32b_gaudi2.o" | "gdn_f32v_gaudi2.o" => {
-                                assert_eq!(scalars.as_slice(), &[256, 0]);
-                                recurrences += 1;
-                            }
+                            "gdn_out_gaudi2.o" => recurrences += 1,
                             "gdn_postdp_k16r2s_gaudi2.o" => {
                                 assert_eq!(scalars.as_slice(), &[256, 1 << 10]);
                                 gdn_postdp += 1;
                             }
-                            "direct_rows_group_wide_gaudi2.o" => groups += 1,
+                            group::share::PLACE => groups += 1,
                             "qsa_score_gaudi2.o" | replay::SCORE_PLANES => qsa_scores += 1,
                             "hc_comb_normp_gaudi2.o" => hc_comb += 1,
                             _ => {}
@@ -3165,9 +3319,9 @@ mod tests {
                 (256, 30, 30, 39, 9, 78, 0)
             );
 
-            // Check all 10 four-layer sections against every SDK DAG / Compact limit.
-            let sections = first.sections(&p).unwrap();
-            assert_eq!(sections.len(), 10);
+            // Check every program of the 10 four-layer sections against every SDK DAG / Compact limit.
+            let sections = first.split(&p, false).unwrap();
+            assert_eq!(sections.len(), 10 + 2 * 30);
             assert_eq!(sections.iter().map(|s| s.ops.len()).sum::<usize>(), first.ops.len());
             let mut total_table_pages = 0usize;
             let mut max_sec_nodes = 0usize;
@@ -3224,9 +3378,11 @@ mod tests {
                 assert!(sec_wds <= G2CF_MME_ROUTER_MAX_ENTRIES);
                 max_sec_runs = max_sec_runs.max(runs);
                 max_sec_wds = max_sec_wds.max(sec_wds);
-                total_table_pages += runs.div_ceil(64);
+                if s.layers > 0 {
+                    total_table_pages += runs.div_ceil(64);
+                }
             }
-            assert_eq!(total_table_pages, 10);
+            assert_eq!(total_table_pages, 30);
             eprintln!(
                 "Q4WIDE256 ctx={ctx} model={} scratch={} gathers={} total_hbm={} ops={} max_sec_nodes={} stock_wds={} routed_wds={} total_wds={} route_bytes={} max_sec_wds={} max_sec_runs={} table_pages={}",
                 p.layout.bytes(),
@@ -3244,17 +3400,17 @@ mod tests {
                 total_table_pages,
             );
 
-            // Corrupt GROUP_WIDE bytes must fail authentication before SCAL.
+            // Corrupt bytes of the grouping must fail authentication before SCAL.
             let group_prog = first
                 .ops
                 .iter()
                 .find_map(|w| match w {
-                    Work::Kernel(prog, _, _) if prog.file == group::GROUP_WIDE => Some(*prog),
+                    Work::Kernel(prog, _, _) if prog.file == group::share::PLACE => Some(*prog),
                     _ => None,
                 })
                 .unwrap();
             let fake = Library(BTreeMap::from([(
-                group::GROUP_WIDE,
+                group::share::PLACE,
                 Image(group_prog, vec![0u8; 64]),
             )]));
             assert!(fake.authenticate(rows::Rows::new(8).unwrap()).is_err());
@@ -3273,7 +3429,7 @@ mod tests {
             let p = RowsPlan::build_wide_prompt_ctx(&spec, 256, ctx)?;
             let lib = proof(&p, Path::new(&path), false)?;
             let auth = lib.authenticate(rows::Rows::new(8)?)?;
-            assert!(auth.contains_key(group::GROUP_WIDE));
+            assert!(auth.contains_key(group::share::PLACE));
             let model = arena.subspan(0, p.layout.bytes())?;
             let scratch = arena.subspan(80 << 30, p.scratch_bytes)?;
             let id_lines = arena.subspan(98 << 30, line_bytes(256))?;
@@ -3301,8 +3457,9 @@ mod tests {
                     total_windows,
                     total_windows * 16,
                 );
+                // (the wide product's two halves and the recurrence's own kernels are among them)
                 assert!(
-                    total_windows <= 16,
+                    total_windows <= 21,
                     "T256 ctx={ctx} odd={odd} unexpected kernel windows={total_windows}"
                 );
             }
@@ -3475,7 +3632,7 @@ mod tests {
             assert_eq!(ready[18].after, vec![17]); // qsa_gather depends on qsa_select
         }
 
-        // 4. Real authenticated L0 grouped MoE (`direct_rows_group_wide` -> `gather`, 10 `copy`, 5 `W12`, 5 `W3` -> `combine`).
+        // 4. Real authenticated L0 grouped MoE (`direct_rows_place` -> `gather`, 10 `copy`, 5 `W12`, 5 `W3` -> `combine`).
         {
             let mut nodes = Vec::new();
             for (work, label) in section.ops.iter().zip(section.labels) {
@@ -3558,7 +3715,7 @@ mod tests {
                 let mut embeds = 0usize;
                 let mut ple_gates = 0usize;
                 let mut ple_convs = 0usize;
-                let mut gdn_f32v = 0usize;
+                let mut recurrences = 0usize;
                 let mut qsa_scores = 0usize;
                 let mut routed_groups = 0usize;
                 let mut routed_trains = 0usize;
@@ -3595,7 +3752,7 @@ mod tests {
                                     assert_eq!(boxes, 16);
                                 }
                                 "ple_conv_gaudi2.o" => ple_convs += 1,
-                                "gdn_f32v_gaudi2.o" => gdn_f32v += 1,
+                                replay::GDN_STEP_FILE => recurrences += 1,
                                 "qsa_score_gaudi2.o" => {
                                     qsa_scores += 1;
                                     assert_eq!(u64::from(k.space.grid[0]) * 4096, ctx);
@@ -3637,7 +3794,7 @@ mod tests {
                 assert_eq!(embeds, 16);
                 assert_eq!(ple_gates, 1);
                 assert_eq!(ple_convs, 16);
-                assert_eq!(gdn_f32v, 30 * 16);
+                assert_eq!(recurrences, 30 * 16);
                 assert_eq!(qsa_scores, 10 * 16);
                 assert_eq!(routed_groups, LAYERS);
                 assert_eq!(routed_trains, LAYERS * 4);
@@ -3801,13 +3958,15 @@ mod tests {
             let b = p.bind(arena.subspan(0, p.layout.bytes()).unwrap(), arena.subspan(80 << 30, p.scratch_bytes).unwrap()).unwrap();
             let id_lines = arena.subspan(98 << 30, line_bytes(64)).unwrap();
             let seq = Bound { p: &p, b, odd: false, id_lines, prefill_commit: true }.lower(arena.subspan(99 << 30, ROUTES).unwrap()).unwrap();
-            let mut from = 0;
-            for part in seq.split(&p).unwrap() {
-                let to = from + part.layers as usize;
-                assert_eq!(part.trimmed() as usize, (from..to).filter(|&l| !p.layout.fp8_experts(l)).count(), "layers {from}..{to}");
-                from = to;
+            for cores in [false, true] {
+                let mut from = 0;
+                for part in seq.split(&p, cores).unwrap() {
+                    let to = from + part.layers as usize;
+                    assert_eq!(part.trimmed() as usize, (from..to).filter(|&l| !p.layout.fp8_experts(l)).count(), "layers {from}..{to}, cores {cores}");
+                    from = to;
+                }
+                assert_eq!(from, LAYERS);
             }
-            assert_eq!(from, LAYERS);
         }
     }
 
@@ -3906,7 +4065,7 @@ mod tests {
         .unwrap();
         assert_eq!(count_file(&w_seq, group::GROUP_TRIM), 0);
         assert_eq!(count_file(&w_seq, group::COMB_PAD), 0);
-        assert_eq!(count_file(&w_seq, group::GROUP_WIDE), LAYERS - 1);
+        assert_eq!(count_file(&w_seq, group::share::PLACE), LAYERS - 1);
 
         // Batched T=64 plan keeps the grouping of all rows, and the stock combine, even with prefill_commit=true.
         let mut batched_t64 = RowsPlan::build(&spec, 64).unwrap();
@@ -3939,8 +4098,10 @@ mod cleanup;
 mod drafter;
 mod pairs;
 pub(super) mod in_place;
+pub(super) mod groups;
 pub(super) mod live;
 #[cfg(test)]
 mod offline;
 pub(in crate::engine::qwen4::direct) mod two_slot;
+mod sum;
 mod window;

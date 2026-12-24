@@ -168,13 +168,18 @@ impl Link {
             _ => Err(bad("missing worker acknowledgement")),
         }
     }
-    pub(super) fn cancelled_or_dose(&mut self, dose: &std::sync::atomic::AtomicU32) -> io::Result<bool> {
+    pub(super) fn cancelled_or_dose(
+        &mut self,
+        dose: &std::sync::atomic::AtomicU32,
+        live_override: &std::sync::atomic::AtomicBool,
+    ) -> io::Result<bool> {
         match self.code()? {
             CONTINUE => Ok(false),
             CANCEL => Ok(true),
             super::dspine::GO_DOSE => {
                 let bits = u32::try_from(self.recv()?).map_err(|_| bad("invalid steer dose"))?;
                 dose.store(bits, std::sync::atomic::Ordering::Release);
+                live_override.store(true, std::sync::atomic::Ordering::Release);
                 Ok(false)
             }
             _ => Err(bad("missing worker acknowledgement")),

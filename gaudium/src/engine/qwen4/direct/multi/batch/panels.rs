@@ -3,7 +3,7 @@
 //! physical row is a different sequence with its own cursor.
 use super::super::{
     super::decode::{COMPACT, SETUP},
-    live::{reset, Part},
+    live::{reset, settle, Part},
     proof, route_batches, route_bytes, widen, Widths, ROUTE_ARENA,
 };
 use super::*;
@@ -245,8 +245,16 @@ impl Panel {
         let widths = rows::Rows::new(plan.rows.min(8) as u32)?;
         let auth = lib.authenticate(widths)?;
         let Pair {
-            programs, storage, ..
+            mut programs, storage, ..
         } = Pair::build(s, lease, buf, &plan, &auth, false)?;
+        if plan.prompt_only {
+            // The state of the recurrence goes to the slot that the next step reads.
+            let copies = settle::transfers(buf.model.span(), &plan.layout.chunk_commits()?)?;
+            for own in &mut programs {
+                let programs = crate::engine::direct_prefix::copy_programs(s, &copies)?;
+                own.extend(programs.into_iter().map(|program| Part { program, stock: 0, batches: 0, trimmed: 0, names: vec![] }));
+            }
+        }
         Ok(Self {
             plan,
             programs,
@@ -290,7 +298,7 @@ pub(super) fn select_panel(
 
 /// Pure single-lane cursor/replay-gate state machine checked by host tests and
 /// used by `Q4BatchLaneServer::run_step` to hand off cleanly from committed
-/// wide prompt panels (`T = 128` / `T = 256`, `gdn_f32v`) to replay panels (`T <= 64`, `gdn_f32r`).
+/// wide prompt panels (`T = 128` / `T = 256`) to panels of up to 64 rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ReplayGateStep {
     pub cursor: usize,
@@ -304,7 +312,7 @@ pub(super) struct ReplayGateStep {
 
 // TODO(rusty-bends-overhaul): committed prompt panels advance `replay_first` to
 // `pos + t` with `previous_slot = 0` so the first replay step sees `cursor == sp_rp_first`
-// (`NR = 0`) and reads committed slot 0 of `S_in`, `cs_in`, `ps_in`.
+// and reads slot 0 of `cs_in` and `ps_in`.
 pub(super) fn check_and_step_replay_gate(
     pos: usize,
     previous_slot: usize,

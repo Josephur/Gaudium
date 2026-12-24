@@ -8,31 +8,35 @@
 //! `hidden_norm`), injected into per-layer SWA ring context K/V caches; the
 //! block itself is embedded from the target's raw `embed_tokens`. Each layer
 //! applies two-tap dynamic grouped convolutions (group size 16, coefficients
-//! from `kernel_projection`) around its attention and MLP sublayers. Draft
-//! selection walks rows `1..16` over the per-position top-16 candidate lattice
-//! with the pairwise selector `S_s(a, b) = U_{s+1}(b) + <A(a) * H(h_{s+1}), B(b)>`
-//! (rank-256 codebooks), anchored at the last verified token.
+//! from `kernel_projection`) around its attention and MLP sublayers. The card
+//! scores the per-position top-16 candidates with the pairwise selector
+//! `S_s(a, b) = U_{s+1}(b) + <A(a) * H(h_{s+1}), B(b)>` (rank-256 codebooks),
+//! anchored at the last verified token, and [`Rows::grow`] spends the 15 rows
+//! of a block on the likeliest continuations.
 //!
-//! Verification is the 16-row target block pass: greedy acceptance compares
-//! the target's argmax at each row `0..15` against `draft[0..15]` and emits
-//! the bonus/correction token from row `a`, guaranteeing token-identical output
-//! to the K=0 greedy stream at the same precision.
+//! Verification is the 16-row target block pass. Only drafts of the block's
+//! chain are accepted, each if it is the target's own token after the row
+//! before it, and the target's token behind the last of them follows, so the
+//! output is token-identical to the K=0 stream at the same precision.
 use super::{
     abi::{Bound, Texts},
     catalog::Slots,
     layout::{ModelLayout, DRAFT_SELECT_GEOM},
     product::Dense,
-    runtime::{DraftDags, ResidentModel},
-    Result, DG_FC_IN, DG_KP, DG_KV_DIM, DG_LAYERS, DG_MASK_TOKEN, DG_Q_DIM, DRAFT_K, HEAD_DIM,
-    HIDDEN, INTER, PREFILL_ROWS, ROWS, SELECTOR_RANK, SWA_RING, VOCAB,
-    VOCAB_PAD,
+    runtime::{append_head_nodes, append_part, DraftDags, ResidentModel},
+    Result, DG_FC_IN, DG_KP, DG_KV_DIM, DG_LAYERS, DG_MASK_TOKEN, DG_Q_DIM, HEAD_DIM,
+    HEAD_BLOCKS, HIDDEN, INTER, PREFILL_ROWS, ROWS, SELECTOR_RANK, SWA_RING, VOCAB,
 };
 use crate::engine::direct_load::{self, check_stop};
 use crate::engine::direct_select::{self, SelectKernels};
+use crate::engine::direct_trace;
+use crate::engine::draft_rows::{Lattice, Rows, Verdict};
 use crate::engine::fp8_onescale::{self, sidx};
 use crate::live_profile::{part, Phase};
 use crate::safetensors::SafetensorsStore;
+use crate::sampler::DevSampleParams;
 use g2cf_exec::{
+    arena::{Arena, Span},
     packets::dag::{Node, Operation},
     runtime::dag::{DagBinder, DagSession},
 };
@@ -141,7 +145,7 @@ fn gemm1(
 /// `ka + kb <= 10` so BF16 MME outputs never overflow.
 // TODO(rusty-bends-overhaul): every drafter FP8 output factor `2^(ka + kb)` is cancelled
 // bit-exactly by power-of-two scaling in `dl.scale`, `conv_base_out`+out-half `conv_proj`,
-// or `dg_logit_softcap_rows` (`mult`), leaving the target BF16 `lm_head` untouched.
+// or the head's caps (`append_head_nodes`), leaving the target BF16 `lm_head` untouched.
 const DRAFT_KA_AO: i32 = 1;
 const DRAFT_KA_MLP: i32 = 1;
 const DRAFT_KA_ACT: i32 = 0;
@@ -626,57 +630,53 @@ fn build_dg_readout_nodes(
     } else {
         d.str_a
     };
-    let mut n = Vec::with_capacity(3);
-    let (n_lm, eff_mult) = if d.fp8 {
+    let mut n = Vec::with_capacity(2 + 2 * HEAD_BLOCKS);
+    let (dense, input, weights, factor): (fn(u32) -> Dense, _, _, _) = if d.fp8 {
         let f8 = slots.fp8.ok_or("missing FP8 drafter kernel slots")?;
         let kb_lm = draft_lm_kb.ok_or("missing FP8 draft lm_head scale exponent")?;
         let cs = 2f32.powi(DRAFT_KA_LM).to_bits();
-        let n_fn = tpc_scalars(
-            &mut n,
-            b,
-            bound,
-            f8.dg_rmsnorm_both,
-            texts,
-            &[final_stream, d.final_norm, d.final_hidden, d.final_hidden_fp8],
-            &[super::RMS_EPS.to_bits(), 0, cs],
-            vec![],
-        )?;
-        let n_lm = gemm1(
-            &mut n,
-            Dense::draft_fp8_nk(ROWS, HIDDEN, VOCAB_PAD),
-            [d.final_hidden_fp8, d.lm_head_fp8, sc.logits_raw],
-            vec![n_fn],
-        )?;
-        (n_lm, draft_scale.mult * 2f32.powi(-(DRAFT_KA_LM + kb_lm)))
+        let views = [final_stream, d.final_norm, d.final_hidden, d.final_hidden_fp8];
+        tpc_scalars(&mut n, b, bound, f8.dg_rmsnorm_both, texts, &views, &[super::RMS_EPS.to_bits(), 0, cs], vec![])?;
+        let factor = draft_scale.mult * 2f32.powi(-(DRAFT_KA_LM + kb_lm));
+        (|n| Dense::draft_fp8_nk(ROWS, HIDDEN, n), d.final_hidden_fp8, d.lm_head_fp8, factor)
     } else {
-        let n_fn = tpc(
-            &mut n,
-            b,
-            bound,
-            slots.rmsnorm_plain_rows,
-            texts,
-            &[final_stream, d.final_norm, d.final_hidden],
-            vec![],
-        )?;
-        let n_lm = gemm1(
-            &mut n,
-            Dense::draft_nk(ROWS, HIDDEN, VOCAB_PAD),
-            [d.final_hidden, layout.lm_head, sc.logits_raw],
-            vec![n_fn],
-        )?;
-        (n_lm, draft_scale.mult)
+        tpc(&mut n, b, bound, slots.rmsnorm_plain_rows, texts, &[final_stream, d.final_norm, d.final_hidden], vec![])?;
+        (|n| Dense::draft_nk(ROWS, HIDDEN, n), d.final_hidden, layout.lm_head, draft_scale.mult)
     };
-    let scalars = [eff_mult.to_bits(), draft_scale.cap.to_bits(), VOCAB as u32];
-    let args = texts.programs[slots.dg_logit_softcap_rows]
-        .args_with_scalars(&[sc.logits_raw, sc.logits_out], &scalars)?;
-    push(
-        &mut n,
-        Operation::Tpc(bound.launch_with_scalars(b, slots.dg_logit_softcap_rows, &args, &scalars)?),
-        vec![n_lm],
-    );
+    let spans = [input, weights, sc.logits_raw, sc.logits_out];
+    append_head_nodes(&mut n, bound.binder(b), &slots.head_cap[1], dense, spans, [factor, draft_scale.cap])?;
     Ok(n)
 }
 
+/// The drafter's readout and the selection of the drafted tokens from its logits.
+#[allow(clippy::too_many_arguments)]
+fn build_draft_end(
+    b: &DagBinder<'_>,
+    bound: &Bound<'_>,
+    select: &SelectKernels<'_>,
+    slots: Slots,
+    texts: &Texts,
+    layout: &ModelLayout,
+    draft_scale: DraftLogitScale,
+    draft_lm_kb: Option<i32>,
+) -> Result<Nodes> {
+    let d = &layout.draft;
+    let mut nodes = build_dg_readout_nodes(b, bound, slots, texts, layout, draft_scale, draft_lm_kb)?;
+    direct_select::append_select_nodes(
+        &mut nodes,
+        b,
+        select,
+        DRAFT_SELECT_GEOM,
+        d.select_w,
+        d.select_sc,
+        layout.block.logits_out,
+        d.final_hidden,
+        d.ids,
+        vec![],
+        vec![],
+    )?;
+    Ok(nodes)
+}
 
 fn build_pf_fc_nodes_for(
     b: &DagBinder<'_>,
@@ -796,7 +796,7 @@ pub(super) fn prepare_draft_dags(
         d.str_a, d.str_b, d.aux_a, d.aux_b, d.aux_c, d.aux_d, d.nrm, d.nrm2,
         d.coef_bf, d.coef_f32, d.coef_m_bf, d.coef_m_f32, d.q_buf, d.kv_k, d.kv_v,
         d.q_grouped, d.probs, d.ao_flat, d.o_buf,
-        d.mlp_gate, d.mlp_up, d.mlp_act, d.mlp_down, d.final_hidden,
+        d.mlp_gate, d.mlp_up, d.mlp_act, d.mlp_down, d.final_hidden, layout.block.logits_out,
     ];
     if d.fp8 {
         draft_reuse.extend([d.aux_d_fp8, d.ao_flat_fp8, d.mlp_act_fp8, d.final_hidden_fp8]);
@@ -813,24 +813,8 @@ pub(super) fn prepare_draft_dags(
             prev_tail = all.len() - 1;
         }
         let r_start = all.len();
-        all.extend(build_dg_readout_nodes(b, bound, slots, texts, layout, draft_scale, draft_lm_kb)?);
-        for n in &mut all[r_start..] { n.after.clear(); }
+        append_part(&mut all, build_draft_end(b, bound, select, slots, texts, layout, draft_scale, draft_lm_kb)?);
         all[r_start].after.push(prev_tail);
-        let s_start = all.len();
-        direct_select::append_select_nodes(
-            &mut all,
-            b,
-            select,
-            DRAFT_SELECT_GEOM,
-            d.select_w,
-            d.select_sc,
-            layout.block.logits_out,
-            d.final_hidden,
-            d.ids,
-            vec![],
-            vec![],
-        )?;
-        for n in &mut all[s_start..] { n.after.clear(); }
         Ok(b.with_tiled_reuse(all, &draft_reuse).map_err(|e| format!("draft_whole edges: {e}"))?)
     }).map_err(|e| format!("draft_whole prep: {e}"))?;
 
@@ -840,6 +824,39 @@ pub(super) fn prepare_draft_dags(
         pf_ctx_whole_b,
         draft_whole,
     })
+}
+
+/// Times the operations of the drafter's block by themselves and together (`direct_trace::solo`, `group`): one of its
+/// layers, and the readout with the selection.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn time_draft_ops(
+    session: &mut DagSession,
+    bound: &Bound<'_>,
+    select: &SelectKernels<'_>,
+    slots: Slots,
+    texts: &Texts,
+    layout: &ModelLayout,
+    draft_scale: DraftLogitScale,
+    draft_lm_kb: Option<i32>,
+    sram: Span,
+) -> Result<()> {
+    let buffers = [Arena::hbm(layout.base, layout.total_bytes)?.backing(), sram];
+    for layer in [true, false] {
+        let mut seen = Vec::new();
+        let dag = session.prepare_tiled_windows_reusing(&buffers, |b| {
+            seen = if layer {
+                build_dg_layer_nodes(b, bound, slots, texts, layout, 0)?
+            } else {
+                build_draft_end(b, bound, select, slots, texts, layout, draft_scale, draft_lm_kb)?
+            };
+            Ok(vec![Node { op: seen[0].op.clone(), after: vec![] }])
+        })?;
+        session.release(dag)?;
+        let what = if layer { "draft layer" } else { "draft readout" };
+        direct_trace::solo(session, what, &seen, &[], &buffers)?;
+        direct_trace::group(session, what, seen, &buffers)?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1111,11 +1128,6 @@ pub(super) fn upload_draft_weights(
 // Draft execution (draft forward + on-card top-16 + selector score + walk)
 // ---------------------------------------------------------------------------
 
-pub(super) struct DraftBlock {
-    /// 15 drafted tokens for positions `anchor_pos + 1 ..= anchor_pos + 15`.
-    pub(super) path: [u32; DRAFT_K],
-}
-
 /// Every tensor the drafter upload reads, with the shape it must have.
 fn draft_tensor_shapes() -> Vec<(String, Vec<u64>)> {
     let h = u64::from(HIDDEN);
@@ -1213,14 +1225,17 @@ pub(super) fn pf_context_update_b(resident: &mut ResidentModel) -> Result<()> {
     Ok(())
 }
 
-/// Draft 15 tokens anchored at `anchor` (position `base`) by running the
-/// 16-row drafter block `[anchor, MASK x 15]` and on-card candidate selector.
+/// Draft the block behind `anchor` (position `base`): one pass of the drafter over `[anchor, MASK x 15]`, whose candidates and pair
+/// scores [`Rows::grow`] turns into rows. `sure`: tokens known to follow the anchor. `side`: rows beside the chain are of use.
+/// `sampled`: the sampler whose noise the target draws with at the request's temperature.
 pub(super) fn draft_block(
     resident: &mut ResidentModel,
     _host: &DraftHost,
-    anchor: u32,
-    base: u32,
-) -> Result<DraftBlock> {
+    (anchor, base): (u32, u32),
+    sure: &[u32],
+    side: bool,
+    sampled: Option<&DevSampleParams>,
+) -> Result<Rows> {
     if anchor as usize >= VOCAB {
         return Err("DFlash2 draft anchor outside vocabulary".into());
     }
@@ -1252,22 +1267,15 @@ pub(super) fn draft_block(
     }
     let t = std::time::Instant::now();
     resident.session.audit_sobs()?;
-    let raw = resident.session.download_range(
-        resident.hbm,
-        layout.offset(d.select_sc.drafts),
-        (DRAFT_K * 4) as u64,
-    )?;
-    let mut path = [0u32; DRAFT_K];
-    for (s, chunk) in raw.chunks_exact(4).enumerate() {
-        let tok = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        // TODO(rusty-bends-overhaul): every on-card drafted token is in 0..VOCAB.
-        if tok < 0 || tok as usize >= VOCAB {
-            return Err(format!("DFlash2 on-card selector emitted out-of-vocab token {tok} at step {s}").into());
-        }
-        path[s] = tok as u32;
-    }
-    crate::engine::direct_trace::host_part("draft picks read", t);
-    Ok(DraftBlock { path })
+    // the pair scores lie behind the candidates: one read takes both
+    let (cand, scores) = (d.select_sc.cand, d.select_sc.scores);
+    let from = layout.offset(cand);
+    let behind = layout.offset(scores).checked_sub(from).filter(|&n| n >= cand.bytes()).ok_or("the drafter's scores lie before its candidates")?;
+    let raw = resident.session.download_range(resident.hbm, from, behind + scores.bytes())?;
+    let lattice = Lattice::new(&raw[..cand.bytes() as usize], &raw[behind as usize..], VOCAB, sampled.map(|s| (s, base)))?;
+    let rows = Rows::grow(anchor, sure, &lattice, side);
+    crate::engine::direct_trace::host_part("draft tables read and rows chosen", t);
+    Ok(rows)
 }
 
 // ---------------------------------------------------------------------------
@@ -1289,17 +1297,17 @@ pub(super) struct BlockTarget<'a> {
 }
 
 impl super::fusion::Target for BlockTarget<'_> {
-    fn draft(&mut self, anchor: u32, pos: u32) -> Result<[u32; DRAFT_K]> {
+    fn draft(&mut self, anchor: u32, pos: u32, sure: &[u32], side: bool) -> Result<Rows> {
         let host = self.host.ok_or("no device drafter is loaded")?;
-        let draft = draft_block(self.resident, host, anchor, pos)?;
-        Ok(draft.path)
+        // rows beside the chain are of use to a request whose picker keeps no state: it may read them
+        draft_block(self.resident, host, (anchor, pos), sure, side && self.pick.stateless(), self.pick.guesses())
     }
 
-    fn verify(&mut self, block: &[u32; ROWS as usize], pos: u32) -> Result<[u32; ROWS as usize]> {
+    fn verify(&mut self, block: &Rows, pos: u32) -> Result<Verdict> {
         // TODO(rusty-bends-overhaul): the 16 rows land at pos..pos+16 <= max_kv and
         // every token indexes inside the embedding table.
         let max_kv = self.resident.layout.max_kv_tokens();
-        if pos > max_kv - ROWS || block.iter().any(|&t| t as usize >= VOCAB) {
+        if pos > max_kv - ROWS || block.tokens.iter().any(|&t| t as usize >= VOCAB) {
             return Err("block outside the context or the vocabulary".into());
         }
         (self.before_step)(self.resident, pos)?;
@@ -1308,21 +1316,13 @@ impl super::fusion::Target for BlockTarget<'_> {
         self.resident.verify_steer_step(ROWS as usize, true)?;
         part(Phase::Readout);
         let t = crate::engine::direct_trace::host_part("block pass with its inputs", t);
-        if !self.pick.reads_rows() {
-            let picks = self.resident.block_argmax();
-            crate::engine::direct_trace::host_part("block picks read", t);
-            return picks;
-        }
         // A mismatch ends the verified prefix. Later rows condition on
         // rejected inputs and must never be sampled or learned from.
-        let mut picks = [0; ROWS as usize];
-        for (i, id) in picks.iter_mut().enumerate() {
-            *id = self.resident.pick_block_row(i, self.pick, pos + i as u32)?;
-            if block.get(i + 1) != Some(id) {
-                break;
-            }
-        }
-        Ok(picks)
+        let (resident, pick) = (&mut *self.resident, self.pick);
+        let lists = resident.block_lists(pick)?;
+        let said = block.read(pick.stateless(), |row, place| resident.block_token(pick, lists.as_deref(), row, pos + place as u32));
+        crate::engine::direct_trace::host_part("block picks read", t);
+        said
     }
 
     fn absorb(&mut self) -> Result<()> {
@@ -1358,47 +1358,7 @@ impl super::fusion::Target for BlockTarget<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::muse_glimmer::direct::runtime::{
-        argmax_bf16_row, bf16_bits_to_f32, bf16_order_key, f32_to_bf16_bits,
-    };
-
-    #[test]
-    fn bf16_order_key_preserves_signed_float_order_and_demotes_nan() {
-        let vals = [
-            f32::NEG_INFINITY,
-            -100.0f32,
-            -1.5,
-            -0.015625,
-            -0.0,
-            0.0,
-            0.015625,
-            1.5,
-            100.0,
-            f32::INFINITY,
-        ];
-        let keys: Vec<i16> = vals
-            .iter()
-            .map(|&v| bf16_order_key(f32_to_bf16_bits(v)))
-            .collect();
-        for w in keys.windows(2) {
-            assert!(w[0] <= w[1], "order violation: {keys:?}");
-        }
-        assert!(bf16_order_key(0x7fc0) == i16::MIN);
-        assert!(bf16_order_key(0xffc0) == i16::MIN);
-    }
-
-    #[test]
-    fn argmax_bf16_matches_f32_reference() {
-        let mut vals = vec![-5.0f32; 512];
-        vals[300] = 19.5;
-        vals[17] = 18.0;
-        vals[99] = f32::NAN;
-        let mut bytes = Vec::with_capacity(vals.len() * 2);
-        for v in vals {
-            bytes.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
-        }
-        assert_eq!(argmax_bf16_row(&bytes), 300);
-    }
+    use crate::engine::muse_glimmer::direct::runtime::{bf16_bits_to_f32, f32_to_bf16_bits};
 
     #[test]
     fn repack_fc_slabs_matches_per_tap_slices() {

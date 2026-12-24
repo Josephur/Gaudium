@@ -29,6 +29,8 @@ fn asked() -> Result<u64> {
 
 /// The host's part of a block, made before the card is opened.
 pub(super) struct Objects {
+    /// Rows of the tile it is made of.
+    tile: u64,
     parts: usize,
     library: Library,
     /// Bytes of its route words.
@@ -59,7 +61,7 @@ impl Objects {
         }
         library.authenticate(rows::Rows::new(8)?)?;
         // (the shortest front of the narrow steps is loaded before the block, too)
-        let front = step_fronts(tile.max_ctx).last().map(|until| Reach { until, in_place: false });
+        let front = step_fronts(tile.max_ctx).last().map(|until| Reach { until, in_place: false, behind: false });
         let left = plans.iter().try_fold(ROUTE_ARENA, |left, p| {
             let front = front.filter(|_| !prompt_only(p.rows)).map(|reach| reach_route_bytes(p, reach)).transpose()?;
             Ok::<_, Box<dyn std::error::Error>>(left.saturating_sub(route_bytes(p)? + front.unwrap_or(0)))
@@ -68,12 +70,25 @@ impl Objects {
             eprintln!("[gaudium] Qwen4 Direct prompt block of {rows} rows: no room for its route words, left out");
             return Ok(None);
         }
-        Ok(Some(Self { parts, library, routes, scratch: plan.bytes }))
+        Ok(Some(Self { tile: tile.rows, parts, library, routes, scratch: plan.bytes }))
     }
 
-    /// Rows of the block over tiles of `tile` rows.
-    pub(super) fn rows(&self, tile: u64) -> u64 {
-        tile * self.parts as u64
+    /// `parts` tiles of `tile` rows without programs.
+    #[cfg(test)]
+    pub(super) fn of(tile: u64, parts: usize) -> Self {
+        Self { tile, parts, library: Library(BTreeMap::new()), routes: 0, scratch: 0 }
+    }
+
+    /// Rows of the block.
+    pub(super) fn rows(&self) -> u64 {
+        self.tile * self.parts as u64
+    }
+
+    /// The tile it is made of, if that one is among the `loaded` widths: over another one it would have
+    /// other rows, in a workspace planned for these.
+    // TODO(rusty-bends-overhaul): a block is prepared only over the tile it was planned for.
+    pub(super) fn tile<'p>(&self, plans: &'p [RowsPlan], loaded: &[u64]) -> Option<&'p RowsPlan> {
+        plans.iter().find(|p| p.prompt_only && p.rows == self.tile && loaded.contains(&p.rows))
     }
 }
 
@@ -220,6 +235,9 @@ impl Session<'_, '_> {
         if !l.settled() || !limit || input.iter().any(|id| !(0..VOCAB as i32).contains(id)) {
             return Err("a prompt block starts from a committed even state".into());
         }
+        if let Some(values) = &mut self.values {
+            values.soil();
+        }
         let running = self.room.step();
         let table = &self.ple.tables[0].1;
         let rows = match self.ahead.take().and_then(|a| a.matching(&l.ctx, input)) {
@@ -274,7 +292,7 @@ impl Session<'_, '_> {
             return Ok(None);
         }
         self.ahead = ahead;
-        if let (Some((stats, _)), Some(start), Some(prepared), Some(uploaded)) = (&mut self.counters, start, prepared, uploaded) {
+        if let (Some([stats, _]), Some(start), Some(prepared), Some(uploaded)) = (&mut self.counters, start, prepared, uploaded) {
             stats.prepare += prepared - start;
             stats.upload += uploaded - prepared;
         }

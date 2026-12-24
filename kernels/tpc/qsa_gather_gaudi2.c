@@ -21,10 +21,38 @@
 //  row's bitmap is scanned once per slice (not once per kv group and K / V: P26, the scan was the gather's cost at long context).
 //  The bitmap is read with scalar loads (~0.1 us each when issued one after another, P26): words are loaded 16 at a time, independent
 //  loads issued back to back before any is used, and a batch whose popcount ends before the slice's first rank is skipped whole.
+//  -DGROUPS build: + scalar until. A row at p < until takes its slots in GROUPS OF EIGHT POSITIONS that lie where the cache has them, so
+//  that the matrix engine, which adds eight products a step in slot order, adds what a product over the cache itself adds, less steps of
+//  exact zeros. A group is what one such step reads of the V order: blocks 32 g + i and 32 g + i + 16 of 128-position page g (i < 16).
+//        group r of the row (ascending in g, then i): slot blocks 32 (r / 16) + r % 16 and + 16, the same two places of a slot page
+//        a group is taken if it holds an attended block or the tail; every other position of it and every slot behind the last group
+//        holds V = 0 and K = NaN: its score is NaN, which is how gaudium_qsa_sp_softmax -DGROUPS knows it. Behind SLOT_END (qsa_sum.h)
+//        that kernel reads no score and K is not written.
+//      G holds the most groups a row can have (nblk + 1). Index space dim1 slices the row's blocks, not its groups: where both blocks of
+//      a group are attended it is twice the copy. The slots behind the last group are shared by all slices. Other rows as without.
+//  -DWIDE_ROWS builds: the two heads of a row lie together, batch 2 t + g, and in vg {2 * 256, G, T} the values of both heads side by side in
+//      one row of the slot, so that one matrix product of 16 x 512 takes a row's values where two of 8 x 256 did. (Loads that wait for no
+//      store, 32 on their way at a time, were slower on the card: over all cores the copy is near the speed of the HBM.)
+#ifdef GROUPS
+#include "qsa_sum.h"
+#endif
+#ifdef WIDE_ROWS
+#define OUT_BT(g, t) (2 * (t) + (g))
+#define V_COL(g) (256 * (g))
+#define V_BT(g, t) (t)
+#else
+#define OUT_BT(g, t) ((g) * T + (t))
+#define V_COL(g) 0
+#define V_BT(g, t) OUT_BT(g, t)
+#endif
 #define VPERM(j) (((j) & ~127) + ((((j) & 127) < 64) ? 2 * ((j) & 127) : 2 * (((j) & 127) - 64) + 1))
 
 void main(tensor qb, tensor kcache, tensor vcache, tensor qbm, tensor cursor, tensor q2, tensor kg, tensor vg,
+#ifdef GROUPS
+          int T, int coff, int nblk, int NS, int lc, int until)
+#else
           int T, int coff, int nblk, int NS, int lc)
+#endif
 {
     const int5 idx = get_index_space_offset();
     const int5 isz = get_index_space_size();
@@ -33,21 +61,27 @@ void main(tensor qb, tensor kcache, tensor vcache, tensor qbm, tensor cursor, te
     int5 zc = {0, 0, 0, 0, 0};
     const int cur = s_i32_ld_g(gen_addr(zc, cursor)) + coff;
     const bfloat128 zb = 0;
+#ifdef GROUPS
+    const short128 quiet = 0x7fc0;
+    const bfloat128 none = *(bfloat128*)&quiet;
+#endif
     for (int t = idx[0]; t < idx[0] + isz[0]; ++t) {
         const int p = cur + t, nb = (p + 1) >> 2, ntail = p + 1 - 4 * nb;
         const int nsel = nb < nblk ? nb : nblk;
         for (int s = idx[1]; s < idx[1] + isz[1]; ++s) {
             const int r0 = s * RS, r1 = (r0 + RS) < (nblk + 1) ? (r0 + RS) : (nblk + 1);
+#ifndef GROUPS
             if (r0 >= r1) continue;
+#endif
             if (s == 0)   // q of this row: GQ heads of every group, rows hl*T + t of batch g -> {., hl, g*T + t}
                 for (int g = 0; g < NKV; ++g) for (int h = 0; h < GQ; ++h) {
-                    int5 a = {0, h * T + t, g, 0, 0}, o = {0, h, g * T + t, 0, 0};
+                    int5 a = {0, h * T + t, g, 0, 0}, o = {0, h, OUT_BT(g, t), 0, 0};
                     bfloat128 x0 = v_bf16_ld_tnsr_b(a, qb); a[0] = 128; bfloat128 x1 = v_bf16_ld_tnsr_b(a, qb);
                     v_bf16_st_tnsr(o, q2, x0); o[0] = 128; v_bf16_st_tnsr(o, q2, x1);
                 }
             // one attended block b at rank r: K rows (4 consecutive cache rows) and V rows (VPERM'd) of every kv group
 #define EMIT(b_, r_) do { const int _q = 4 * (b_), _ch = _q >> lc, _pin = _q - (_ch << lc), _d = 4 * (r_); \
-        for (int _g = 0; _g < NKV; ++_g) { const int _bat = _ch * NKV + _g, _bt = _g * T + t; \
+        for (int _g = 0; _g < NKV; ++_g) { const int _bat = _ch * NKV + _g, _bt = OUT_BT(_g, t); \
             int5 _a = {0, _pin, _bat, 0, 0}; \
             bfloat128 _k0 = v_bf16_ld_tnsr_b(_a, kcache); _a[0] = 128; bfloat128 _k1 = v_bf16_ld_tnsr_b(_a, kcache); _a[0] = 0; _a[1] = _pin + 1; \
             bfloat128 _k2 = v_bf16_ld_tnsr_b(_a, kcache); _a[0] = 128; bfloat128 _k3 = v_bf16_ld_tnsr_b(_a, kcache); _a[0] = 0; _a[1] = _pin + 2; \
@@ -62,17 +96,104 @@ void main(tensor qb, tensor kcache, tensor vcache, tensor qbm, tensor cursor, te
             v_bf16_st_tnsr(_o, kg, _k2); _o[0] = 128; v_bf16_st_tnsr(_o, kg, _k3); _o[0] = 0; _o[1] += 1; \
             v_bf16_st_tnsr(_o, kg, _k4); _o[0] = 128; v_bf16_st_tnsr(_o, kg, _k5); _o[0] = 0; _o[1] += 1; \
             v_bf16_st_tnsr(_o, kg, _k6); _o[0] = 128; v_bf16_st_tnsr(_o, kg, _k7); \
-            int5 _w = {0, VPERM(_d), _bt, 0, 0}; v_bf16_st_tnsr(_w, vg, _v0); _w[0] = 128; v_bf16_st_tnsr(_w, vg, _v1); \
-            _w[0] = 0; _w[1] = VPERM(_d + 1); v_bf16_st_tnsr(_w, vg, _v2); _w[0] = 128; v_bf16_st_tnsr(_w, vg, _v3); \
-            _w[0] = 0; _w[1] = VPERM(_d + 2); v_bf16_st_tnsr(_w, vg, _v4); _w[0] = 128; v_bf16_st_tnsr(_w, vg, _v5); \
-            _w[0] = 0; _w[1] = VPERM(_d + 3); v_bf16_st_tnsr(_w, vg, _v6); _w[0] = 128; v_bf16_st_tnsr(_w, vg, _v7); } } while (0)
-#define ZSLOT(j_) do { const int _j = (j_); for (int _g = 0; _g < NKV; ++_g) { const int _bt = _g * T + t; \
+            int5 _w = {V_COL(_g), VPERM(_d), V_BT(_g, t), 0, 0}; v_bf16_st_tnsr(_w, vg, _v0); _w[0] = V_COL(_g) + 128; v_bf16_st_tnsr(_w, vg, _v1); \
+            _w[0] = V_COL(_g); _w[1] = VPERM(_d + 1); v_bf16_st_tnsr(_w, vg, _v2); _w[0] = V_COL(_g) + 128; v_bf16_st_tnsr(_w, vg, _v3); \
+            _w[0] = V_COL(_g); _w[1] = VPERM(_d + 2); v_bf16_st_tnsr(_w, vg, _v4); _w[0] = V_COL(_g) + 128; v_bf16_st_tnsr(_w, vg, _v5); \
+            _w[0] = V_COL(_g); _w[1] = VPERM(_d + 3); v_bf16_st_tnsr(_w, vg, _v6); _w[0] = V_COL(_g) + 128; v_bf16_st_tnsr(_w, vg, _v7); } } while (0)
+#define ZSLOT(j_) do { const int _j = (j_); for (int _g = 0; _g < NKV; ++_g) { const int _bt = OUT_BT(_g, t); \
         int5 _o = {0, _j, _bt, 0, 0}; v_bf16_st_tnsr(_o, kg, zb); _o[0] = 128; v_bf16_st_tnsr(_o, kg, zb); \
-        int5 _w = {0, VPERM(_j), _bt, 0, 0}; v_bf16_st_tnsr(_w, vg, zb); _w[0] = 128; v_bf16_st_tnsr(_w, vg, zb); } } while (0)
+        int5 _w = {V_COL(_g), VPERM(_j), V_BT(_g, t), 0, 0}; v_bf16_st_tnsr(_w, vg, zb); _w[0] = V_COL(_g) + 128; v_bf16_st_tnsr(_w, vg, zb); } } while (0)
+#ifdef GROUPS
+// a slot row without a position
+#define NSLOT(j_) do { const int _j = (j_); for (int _g = 0; _g < NKV; ++_g) { const int _bt = OUT_BT(_g, t); \
+        int5 _o = {0, _j, _bt, 0, 0}; v_bf16_st_tnsr(_o, kg, none); _o[0] = 128; v_bf16_st_tnsr(_o, kg, none); \
+        int5 _w = {V_COL(_g), VPERM(_j), V_BT(_g, t), 0, 0}; v_bf16_st_tnsr(_w, vg, zb); _w[0] = V_COL(_g) + 128; v_bf16_st_tnsr(_w, vg, zb); } } while (0)
+// a slot row whose score nothing reads
+#define VSLOT(j_) do { const int _j = (j_); for (int _g = 0; _g < NKV; ++_g) { \
+        int5 _w = {V_COL(_g), VPERM(_j), V_BT(_g, t), 0, 0}; v_bf16_st_tnsr(_w, vg, zb); _w[0] = V_COL(_g) + 128; v_bf16_st_tnsr(_w, vg, zb); } } while (0)
+#define EACH _Pragma("clang loop unroll(disable)")
+#define VBLOCK(r_) do { EACH for (int _r = 4 * (r_); _r < 4 * (r_) + 4; ++_r) VSLOT(_r); } while (0)
+#define NBLOCK(r_) do { EACH for (int _r = 4 * (r_); _r < 4 * (r_) + 4; ++_r) NSLOT(_r); } while (0)
+            if (p < until) {
+                // a slice takes the groups whose first block has a rank in [r0, r1): every slice copies the same number of blocks
+                const int GS = G >> 3, blocks = nsel + (ntail > 0), RB = (blocks + NS - 1) / NS, b0 = s * RB, b1 = b0 + RB;
+                const int npg = (p >> 7) + 1, dense = nb <= nblk, end = SLOT_END(p, G);
+                if (!dense) for (int gs = 0; gs < (npg + 63) >> 6; ++gs) {
+                    int5 pc0 = {0, gs, t, 0, 0}; prefetch((__global__ void*)gen_addr(pc0, qbm)); pc0[0] = 32; prefetch((__global__ void*)gen_addr(pc0, qbm)); }
+                int cnt = 0, rank = 0;                // groups and blocks of the pages before this one
+                for (int pg = 0; pg < npg; pg += 16) {
+                    // the attended blocks of 16 pages, 32 a word
+                    unsigned w[16];
+                    if (dense) {
+#pragma unroll
+                        for (int u = 0; u < 16; ++u) { const int left = nb - 32 * (pg + u); w[u] = left >= 32 ? 0xFFFFFFFFu : left <= 0 ? 0u : (1u << left) - 1u; }
+                    } else {
+#pragma unroll
+                        for (int u = 0; u < 8; ++u) { int5 wa = {((pg & 63) >> 1) + u, pg >> 6, t, 0, 0}, wb = {32 + ((pg & 63) >> 1) + u, pg >> 6, t, 0, 0};
+                            w[2 * u] = s_u32_ld_g(gen_addr(wa, qbm)); w[2 * u + 1] = s_u32_ld_g(gen_addr(wb, qbm)); }
+#pragma unroll
+                        for (int u = 0; u < 16; ++u) if (pg + u >= npg) w[u] = 0u;
+                    }
+                    if (ntail > 0 && (nb >> 5) >= pg && (nb >> 5) < pg + 16) w[(nb >> 5) - pg] |= 1u << (nb & 31);
+                    // (word by word only where the slice has groups: that is the longer part of a copy of one row)
+                    int bl = 0, gr = 0;
+#pragma unroll
+                    for (int u = 0; u < 16; ++u) { bl += (int)s_u32_popcnt(w[u], SW_COUNT_ONES); gr += (int)s_u32_popcnt((w[u] | (w[u] >> 16)) & 0xFFFFu, SW_COUNT_ONES); }
+                    if (rank + bl <= b0 || rank >= b1) { rank += bl; cnt += gr; continue; }
+                    for (int u = 0; u < 16; ++u) {
+                        const unsigned x = w[u];
+                        unsigned m = (x | (x >> 16)) & 0xFFFFu;
+                        const int pc = (int)s_u32_popcnt(x, SW_COUNT_ONES);
+                        if (rank + pc <= b0 || rank >= b1) { rank += pc; cnt += (int)s_u32_popcnt(m, SW_COUNT_ONES); continue; }
+                        while (m != 0) {
+                            const int i = (int)s_u32_find_first(m, SW_FIND_ONE | SW_LSB);
+                            m = m & (m - 1u);
+                            const int first = rank;
+                            rank += (int)(((x >> i) & 1u) + ((x >> (i + 16)) & 1u));
+                            if (first >= b0 && first < b1) {
+                                const int slot = 32 * (cnt >> 4) + (cnt & 15);
+                                for (int h = 0; h < 2; ++h) {
+                                    const int b = 32 * (pg + u) + i + 16 * h, r = slot + 16 * h;
+                                    if (((x >> (i + 16 * h)) & 1u) == 0) NBLOCK(r);
+                                    else if (b != nb) EMIT(b, r);
+                                    else {
+                                    for (int k = 0; k < 4; ++k) {
+                                        if (k >= ntail) { NSLOT(4 * r + k); continue; }
+                                        const int q = 4 * nb + k, ch = q >> lc, pin = q - (ch << lc), j = 4 * r + k;
+                                        for (int g = 0; g < NKV; ++g) { const int bat = ch * NKV + g, bt = OUT_BT(g, t);
+                                            int5 a = {0, pin, bat, 0, 0}, o = {0, j, bt, 0, 0};
+                                            bfloat128 x0 = v_bf16_ld_tnsr_b(a, kcache); a[0] = 128; bfloat128 x1 = v_bf16_ld_tnsr_b(a, kcache);
+                                            v_bf16_st_tnsr(o, kg, x0); o[0] = 128; v_bf16_st_tnsr(o, kg, x1);
+                                            int5 av = {0, VPERM(pin), bat, 0, 0}, ov = {V_COL(g), VPERM(j), V_BT(g, t), 0, 0};
+                                            bfloat128 y0 = v_bf16_ld_tnsr_b(av, vcache); av[0] = 128; bfloat128 y1 = v_bf16_ld_tnsr_b(av, vcache);
+                                            v_bf16_st_tnsr(ov, vg, y0); ov[0] = V_COL(g) + 128; v_bf16_st_tnsr(ov, vg, y1); }
+                                    }
+                                    }
+                                }
+                            }
+                            ++cnt;
+                        }
+                    }
+                }
+                const int RG = (GS - cnt + NS - 1) / NS, g0 = cnt + s * RG, g1 = (g0 + RG) < GS ? (g0 + RG) : GS;
+                for (int r = g0; r < g1; ++r) {
+                    const int slot = 32 * (r >> 4) + (r & 15);
+                    EACH for (int q = slot; q <= slot + 16; q += 16) if (4 * slot < end) NBLOCK(q); else VBLOCK(q);
+                }
+                continue;
+            }
+            // the slots behind the tail, shared by all slices: the softmax reads no score there, so they get no key
+            const int z = 4 * nblk + 4, zs = (G - z + NS - 1) / NS, z0 = z + s * zs, z1 = (z0 + zs) < G ? (z0 + zs) : G;
+            for (int j = z0; j < z1; ++j) VSLOT(j);
+            if (r0 >= r1) continue;
+#endif
             const int re = r1 < nsel ? r1 : nsel;   // ranks [r0, re) are attended blocks
             if (r0 < re) {
+#ifndef GROUPS   // (a row at or behind `until`, at least one chunk of the cache, has more blocks than it picks)
                 if (nb <= nblk) { for (int r = r0; r < re; ++r) EMIT(r, r); }
-                else {
+                else
+#endif
+                {
                     const int ngs = (nb + 2047) >> 11;
                     for (int gs = 0; gs < ngs; ++gs) { int5 pc0 = {0, gs, t, 0, 0}; prefetch((__global__ void*)gen_addr(pc0, qbm)); pc0[0] = 32; prefetch((__global__ void*)gen_addr(pc0, qbm)); }
                     int cnt = 0;
@@ -103,25 +224,29 @@ void main(tensor qb, tensor kcache, tensor vcache, tensor qbm, tensor cursor, te
                     }
                 }
             }
+#ifndef GROUPS
             // zero slot blocks of the dense rows' unused ranks
             { const int z0 = r0 > nsel ? r0 : nsel, z1 = r1 < nblk ? r1 : nblk;
               for (int r = z0; r < z1; ++r) { ZSLOT(4 * r); ZSLOT(4 * r + 1); ZSLOT(4 * r + 2); ZSLOT(4 * r + 3); } }
+#endif
             // the tail (rank nblk) and the pad slots
             if (r1 == nblk + 1) {
                 for (int i = 0; i < 4; ++i) {
                     const int j = 4 * nblk + i;
                     if (i < ntail) {
                         const int q = 4 * nb + i, ch = q >> lc, pin = q - (ch << lc);
-                        for (int g = 0; g < NKV; ++g) { const int bat = ch * NKV + g, bt = g * T + t;
+                        for (int g = 0; g < NKV; ++g) { const int bat = ch * NKV + g, bt = OUT_BT(g, t);
                             int5 a = {0, pin, bat, 0, 0}, o = {0, j, bt, 0, 0};
                             bfloat128 x0 = v_bf16_ld_tnsr_b(a, kcache); a[0] = 128; bfloat128 x1 = v_bf16_ld_tnsr_b(a, kcache);
                             v_bf16_st_tnsr(o, kg, x0); o[0] = 128; v_bf16_st_tnsr(o, kg, x1);
-                            int5 av = {0, VPERM(pin), bat, 0, 0}, ov = {0, VPERM(j), bt, 0, 0};
+                            int5 av = {0, VPERM(pin), bat, 0, 0}, ov = {V_COL(g), VPERM(j), V_BT(g, t), 0, 0};
                             bfloat128 y0 = v_bf16_ld_tnsr_b(av, vcache); av[0] = 128; bfloat128 y1 = v_bf16_ld_tnsr_b(av, vcache);
-                            v_bf16_st_tnsr(ov, vg, y0); ov[0] = 128; v_bf16_st_tnsr(ov, vg, y1); }
+                            v_bf16_st_tnsr(ov, vg, y0); ov[0] = V_COL(g) + 128; v_bf16_st_tnsr(ov, vg, y1); }
                     } else ZSLOT(j);
                 }
+#ifndef GROUPS
                 for (int j = 4 * nblk + 4; j < G; ++j) ZSLOT(j);
+#endif
             }
         }
     }

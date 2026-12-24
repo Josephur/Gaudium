@@ -99,7 +99,7 @@ fn wave_restore_validates_capacity_parity_and_exclusive_destinations() -> Result
     let dir = private_dir("wave");
     fs::create_dir(&dir)?;
     fs::write(dir.join("config.json"), b"{}")?;
-    let (_, graph) = DecodePlan::resident(&spec_35b())?;
+    let graph = crate::engine::qwen4::graphs::build_q4_decode_step_graph_mode(&spec_35b(), 4096, 1, true, true, &[]);
     let archive = Archive::open(&dir.join("saved"), &dir, &graph, true)?;
     let mut plan = Q4Plan::default();
     plan.add_model_graph(&graph);
@@ -121,7 +121,7 @@ fn wave_restore_validates_capacity_parity_and_exclusive_destinations() -> Result
     })?;
     let even = archive.wave_targets(&addrs, false)?;
     let odd = archive.wave_targets(&addrs, true)?;
-    assert_eq!(even.len(), 102);
+    assert_eq!((even.len(), archive.magic), (102, MAGIC));
     assert_eq!(even[RESIDUAL], addrs.scratch("R_in")?);
     assert_eq!(even[RESIDUAL], odd[RESIDUAL]);
     for (name, pair) in &addrs.pairs {
@@ -160,7 +160,7 @@ fn archive_is_bound_to_prompt_checkpoint_and_actual_state_views() {
         .backing();
     let view = plan.bind_storage(hbm).unwrap();
     archive.check_bindings(&view).unwrap();
-    assert_eq!(archive.fields.len(), 102);
+    assert_eq!((archive.fields.len(), archive.magic), (162, CHUNK_MAGIC));
     for field in &archive.fields {
         let even = view.tensor(&field.name, false).unwrap();
         let odd = view.tensor(&field.name, true).unwrap();
@@ -202,7 +202,7 @@ fn token_resume_preserves_every_live_field_through_the_separate_head() -> Result
     let mut archive = Archive::open(&dir.join("saved"), &dir, &graph, true)?;
     let hbm = g2cf_exec::arena::Arena::hbm(0x1001_6000_0000_0000, plan.storage.bytes())?.backing();
     let view = plan.bind_storage(hbm)?;
-    assert_eq!(archive.fields.len(), 102);
+    assert_eq!((archive.fields.len(), archive.magic), (162, CHUNK_MAGIC));
     archive.check_bindings(&view)?;
     let last = &mut archive.fields[0];
     assert_eq!(last.name, RESIDUAL);
@@ -232,6 +232,7 @@ fn malformed_or_nonfinite_state_never_reaches_an_upload() {
     let archive = Archive {
         dir: dir.clone(),
         checkpoint: Sha256::new(),
+        magic: MAGIC,
         fields: vec![
             Field {
                 name: "row".into(),

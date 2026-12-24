@@ -22,11 +22,12 @@ use crate::verified::{hc_save_ok, ln_fork_takes, pk_must_park, pk_park_pick, pk_
 use crate::engine::{
     direct_host::HostSide,
     direct_prefix::{block_captures, next_capture},
+    restore_or_read::ReadSpeed,
     qwen3::host_tier::{idle_long_enough, Copier, Goal},
     qwen3::park_tier::images_upto,
     qwen3::prefix_cache::{shared_rows, ImageId, Plan, PrefixCache, PrefixStats},
 };
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 /// What the lanes of a load keep.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +94,8 @@ struct Run {
     marks: Vec<ImageId>,
     plan: Plan,
     captured: Vec<u64>,
+    /// The time of its tiles so far.
+    took: Duration,
 }
 
 /// The tables of an engine's lanes and shelves. Slots are numbered over all places: lane `l` has those
@@ -113,6 +116,8 @@ pub(super) struct LaneReuse {
     /// What a prompt that came back into a lane shares with the request it came back for, until
     /// that request begins.
     brought: Option<(usize, (u64, u64))>,
+    /// Who wants to know how fast prompts are read.
+    speed: Option<Arc<ReadSpeed>>,
 }
 
 impl LaneReuse {
@@ -128,6 +133,7 @@ impl LaneReuse {
             last: 0,
             hosts: Vec::new(),
             brought: None,
+            speed: None,
         })
     }
 
@@ -339,8 +345,16 @@ impl LaneReuse {
         Ok(())
     }
 
+    /// Tells `speed` how long the prompts take from now on.
+    pub(super) fn measure(&mut self, speed: Arc<ReadSpeed>) {
+        self.speed = Some(speed);
+    }
+
     /// The tile that lane `lane` read last had `rows` rows and took `took`.
     pub(super) fn took(&mut self, lane: usize, rows: usize, took: Duration) {
+        if let Some(run) = &mut self.runs[lane] {
+            run.took += took;
+        }
         if let Some(host) = self.hosts.get_mut(lane) {
             host.read_tile(rows as u64, took);
         }
@@ -435,7 +449,7 @@ impl LaneReuse {
         }
         self.touch(from);
         (start.rows, start.common) = (rows as usize, plan.lcp as usize);
-        self.runs[lane] = Some(Run { prompt: prompt.to_vec(), marks: marks.to_vec(), plan, captured: Vec::new() });
+        self.runs[lane] = Some(Run { prompt: prompt.to_vec(), marks: marks.to_vec(), plan, captured: Vec::new(), took: Duration::ZERO });
         self.last = lane;
         Ok(start)
     }
@@ -472,6 +486,9 @@ impl LaneReuse {
         let run = self.runs[lane].take()?;
         let (table, tile, rows) = (&mut self.tables[lane], self.kept.tile, rows as u64);
         let whole = rows > 0 && rows.is_multiple_of(tile);
+        if let Some(speed) = self.speed.as_ref().filter(|_| !stopped) {
+            speed.note(run.plan.resume, rows, run.took);
+        }
         // (a position at the very end that this run did not write is not this run's)
         let held = if whole && !stopped && !run.captured.contains(&(rows / tile)) { rows - 1 } else { rows };
         table.tiles_done(&run.prompt, &run.marks, held / tile);

@@ -14,7 +14,7 @@ use std::{
 
 const LOOKED_AT: &[(&str, &str)] = &[
     ("attn_cols_fold", "loads a sum, then stores it, once each"),
-    ("attn_combine", "loads the sums of a row, then stores them, once each"),
+    ("attn_merge", "stores the sums of a row behind every load of them"),
     ("attn_prep", "moves accepted rows forward to back: a source lies behind every earlier target"),
     ("df_ctx", "moves one row before it stores the new ones"),
     ("df_select", "one build stores, another loads"),
@@ -22,6 +22,8 @@ const LOOKED_AT: &[(&str, &str)] = &[
     ("direct_shortlist", "one build stores, another loads"),
     ("ds_bridge", "one build stores, another loads"),
     ("ds_tail", "one build stores, another loads"),
+    ("gdn_chunks", "one build stores, another loads"),
+    ("gdn_grid", "loads the pending rows and the state, then stores them; rows behind a chunk's end take the new state from registers"),
     ("ik_conv", "takes the rows of its pass from their source, older ones from the ring"),
     ("moe_wave", "one build stores, another loads"),
     ("qsa_prep", "takes the keys of its pass from their source, older ones from the cache"),

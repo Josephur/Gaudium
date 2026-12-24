@@ -598,14 +598,16 @@ impl<'a> TwoSlotBindings<'a> {
     pub fn slot_reset_spans(&self, slot: usize, parity: bool) -> Result<Vec<Span>> {
         check_slot(slot)?;
         let pfx = format!("s{slot}_");
-        let mut spans = Vec::with_capacity(40 + 30 * 5 + 1);
+        let mut spans = Vec::with_capacity(40 + 30 * 2 + 1);
         for l in 0..LAYERS {
             if (l + 1) % 4 == 0 {
                 for cache in ["kcache", "vcache", "ikcache", "ibcache"] {
                     spans.push(self.bindings.tensor(&format!("{pfx}L{l}_{cache}"), parity)?);
                 }
             } else {
-                for state in ["S_in", "cs_in", "rpk_in", "rpd_in", "rpg_in"] {
+                // (the first chunk of a request reads the state in `gs`, and of the keys and rows
+                // beside it only those the request itself wrote)
+                for state in ["gs", "cs_in"] {
                     spans.push(self.bindings.tensor(&format!("{pfx}L{l}_{state}"), parity)?);
                 }
             }

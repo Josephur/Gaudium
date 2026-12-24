@@ -57,6 +57,47 @@ fn section<'a>(object: &'a [u8], name: &str) -> &'a [u8] {
     body(found.unwrap_or_else(|| panic!("no section {name}")))
 }
 
+/// Where the load or the store unit takes S0 in the instruction right behind a move into S0 by the
+/// load unit. The card then sees S0 as it was before the move (measured: a kernel with the pair is
+/// wrong, the same words with S3 are right). tpc-clang takes the short way for S0 as for the others,
+/// and the simulator does not show the difference.
+fn stale_s0(text: &[u8]) -> Option<usize> {
+    const S0: u128 = 0x40;
+    let mut moved = false;
+    for (at, pair) in text.chunks_exact(32).enumerate() {
+        let half = |i: usize| u128::from_le_bytes(pair[i..i + 16].try_into().unwrap());
+        // one instruction of an arithmetic and a memory half, or two of a half each
+        let memory = match (half(0), half(16)) {
+            (loops, _) if loops & 1 == 0 && loops >> 2 & 63 == 0x22 => vec![None],
+            (lo, hi) if lo & 1 == 0 => vec![Some(hi)],
+            (lo, hi) => [lo, hi].map(|h| (h & 3 == 3).then_some(h)).to_vec(),
+        };
+        for m in memory.into_iter().map(Option::unwrap_or_default) {
+            if moved && (m >> 2 & 255 == S0 || m >> 45 & 255 == S0) {
+                return Some(32 * at);
+            }
+            moved = m >> 18 & 31 == 5 && m >> 10 & 255 == S0;
+        }
+    }
+    None
+}
+
+#[test]
+fn a_read_of_s0_right_behind_a_move_into_it_is_found() {
+    let word = |lo: u128, hi: u128| [lo.to_le_bytes(), hi.to_le_bytes()].concat();
+    // mov.f32 S0, S28 with a vector move beside it, then ld_l_v auto_inc=1 V4, S0 with a comparison
+    let (move_lo, load_lo) = (0x18_0011_0000_0000_00fc, 0x3f_0000_0000_0007_e000_4dbf_9b24);
+    let [move_s0, move_s3] = [0x3_e000_0000_0015_0170, 0x3_e000_0000_0015_0d70].map(|hi| word(move_lo, hi));
+    let [load_s0, load_s3] = [0x3_e000_0040_0038_1100, 0x3_e000_0040_0038_110c].map(|hi| word(load_lo, hi));
+    let store_s0 = word(0x7_e000_0000_00fc, 0x400_e008_0000_007c_0000);
+    let idle = word(0x7_e000_0000_00fc, 0x3_e000_0000_007c_0000);
+    assert_eq!(stale_s0(&[&idle[..], &move_s0, &load_s0].concat()), Some(64));
+    assert_eq!(stale_s0(&[&move_s0[..], &store_s0].concat()), Some(32));
+    for good in [[&move_s3, &load_s3, &idle], [&move_s0, &idle, &load_s0], [&move_s3, &load_s0, &store_s0]] {
+        assert_eq!(stale_s0(&good.map(|w| &w[..]).concat()), None);
+    }
+}
+
 /// The digests of the named sources and of every quoted include below them.
 fn digests<'a>(dir: &Path, roots: impl Iterator<Item = &'a String>) -> BTreeSet<String> {
     let mut open: Vec<String> = roots.cloned().collect();
@@ -97,6 +138,9 @@ fn checked(
     let mut out = BTreeMap::new();
     for object in objects {
         let data = fs::read(kernels.join(object)).unwrap_or_else(|e| panic!("{object}: {e}"));
+        if let Some(at) = stale_s0(section(&data, ".text")) {
+            stale.push(format!("{object}: {at:#x} reads S0 right behind a move into it"));
+        }
         let text = sha384(section(&data, ".text"));
         let text: String = text.iter().map(|b| format!("{b:02x}")).collect();
         match sources.get(section(&data, ".source")) {

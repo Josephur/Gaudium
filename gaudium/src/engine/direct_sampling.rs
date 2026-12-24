@@ -1,14 +1,15 @@
 //! Temperature draws for continuous Direct batches. The physical lane
 //! locates a logit row. It never changes the request's random sequence.
 
-use super::GenParams;
+use super::{direct_row_list, GenParams};
 use crate::sampler::{sample_row, SampleParams};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 pub(super) struct Draw {
-    lane: usize,
+    pub(super) lane: usize,
     position: u32,
-    params: SampleParams,
+    /// `None`: the largest token.
+    params: Option<SampleParams>,
 }
 
 impl Draw {
@@ -26,7 +27,7 @@ impl Draw {
         Ok(Self {
             lane,
             position: u32::try_from(position).map_err(|_| "Direct sample cursor overflow")?,
-            params: SampleParams {
+            params: Some(SampleParams {
                 temperature: p.temperature,
                 top_k: p.top_k,
                 top_p: p.top_p,
@@ -34,8 +35,23 @@ impl Draw {
                 seed: p.seed,
                 coupled: p.coupled,
                 draft_trunc: p.draft_trunc,
-            },
+            }),
         })
+    }
+
+    /// The largest token of the lane's row.
+    pub(super) fn largest(lane: usize) -> Self {
+        Self { lane, position: 0, params: None }
+    }
+
+    /// The token from the list of the best scores of the lane's row ([`direct_row_list`]): what
+    /// [`Row::pick`] gives for the row, or None where the list does not decide it.
+    pub(super) fn listed(&self, list: &[u8], vocab: usize) -> Result<Option<u32>, String> {
+        let dev = self.params.as_ref().map(|p| p.to_dev(vocab as u64));
+        if !direct_row_list::serves(dev.as_ref()) {
+            return Ok(None);
+        }
+        direct_row_list::pick(list, vocab, dev.as_ref(), self.position)
     }
 }
 pub(super) trait Row: Sync {
@@ -58,9 +74,11 @@ impl Row for Draw {
         if !crate::logit_row::finite(&logits) {
             return Err("non-finite Direct batch logits".into());
         }
-        let dev = self.params.to_dev(logits.len() as u64);
-        let choice = sample_row(&logits, &dev, 0, self.position, true);
-        Ok((self.lane, choice.token as u32))
+        let token = match &self.params {
+            Some(p) => sample_row(&logits, &p.to_dev(logits.len() as u64), 0, self.position, true).token as u32,
+            None => crate::logit_row::largest(&logits),
+        };
+        Ok((self.lane, token))
     }
 }
 
@@ -72,17 +90,18 @@ pub(super) fn sample(
     vocab: usize,
     requests: &[impl Row],
 ) -> Result<Vec<(usize, u32)>, String> {
-    sample_from(0, raw, stride, vocab, requests)
+    sample_from(0, raw, stride, vocab, requests)?.into_iter().collect()
 }
 
-/// As [sample], with a transfer whose first row belongs to lane `first`.
+/// As [sample], with a transfer whose first row belongs to lane `first`: the draw of each of `requests`, or
+/// why its row gives none. An error of the call is none of a request.
 pub(super) fn sample_from(
     first: usize,
     raw: &[u8],
     stride: usize,
     vocab: usize,
     requests: &[impl Row],
-) -> Result<Vec<(usize, u32)>, String> {
+) -> Result<Vec<Result<(usize, u32), String>>, String> {
     let bytes = stride
         .checked_mul(2)
         .ok_or("Direct sample stride overflow")?;
@@ -107,7 +126,7 @@ pub(super) fn sample_from(
         // (all are joined before the first error is looked at: one left panicked would end the scope)
         own.into_iter().chain(others.into_iter().map(|h| h.join())).collect()
     });
-    drawn.into_iter().map(|d| d.map_err(|_| "Direct sample thread failed")?).collect()
+    drawn.into_iter().map(|d| d.map_err(|_| "Direct sample thread failed".to_string())).collect()
 }
 
 /// Low-level callers of sample_batch_per_lane provide a final random
@@ -267,7 +286,9 @@ mod tests {
         for how in [[2, 0, 0], [0, 2, 0], [0, 0, 2], [2, 2, 2]] {
             assert_eq!(draw(how).unwrap_err(), "Direct sample thread failed", "{how:?}");
         }
-        assert_eq!(draw([1, 2, 2]).unwrap_err(), "refused");
+        assert_eq!(draw([1, 0, 0]).unwrap_err(), "refused");
+        // (a draw that panicked is an error of the call, whatever the rows say)
+        assert_eq!(draw([1, 2, 2]).unwrap_err(), "Direct sample thread failed");
     }
 
     #[test]

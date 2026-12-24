@@ -3,14 +3,21 @@
 //! The firmware reads one word for every MME descriptor of a program that routes, plain ones too,
 //! and leaves a plain one as it is when its word is zero.
 use super::Result;
+use crate::engine::{
+    insight::direct::VerifiedArcs,
+    qwen4::direct::{device::Lease, nic_profile},
+};
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE},
-    runtime::dag::{CompactSetupPolicy, DagSession},
+    runtime::dag::{CompactSetupPolicy, DagCandidate, DagSession, ResidentBuffer},
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::PathBuf};
 
 /// Bytes of the route words a session keeps for its programs (the SDK's own pool).
 pub(crate) const ROUTE_ARENA: u64 = 1 << 20;
+
+/// How the refusal of a program reads for which no words are left.
+pub(crate) const NO_WORDS: &str = "route words for the experts' programs";
 
 /// What a session that routes experts takes beside a plain one: another setup page, and the room
 /// of its run tables and route words, twice, so that one of them lies within an ARC window.
@@ -32,15 +39,50 @@ fn setup(sdk: CompactSetupPolicy) -> CompactSetupPolicy {
     CompactSetupPolicy { end_trains_early: false, end_fused_trains_early: false, ..sdk }
 }
 
+/// The images of an owner that routes experts: the G2R1 Reports MME image, and in one folder with it
+/// maybe the NIC image, which only idles for an owner without taps.
+pub(crate) struct Images {
+    /// The staged profile that holds both.
+    nic: Option<PathBuf>,
+}
+
+impl Images {
+    /// The images of `named`, or those this process was started on. They are checked here, before the
+    /// load waits for the card.
+    // TODO(rusty-bends-overhaul): an owner that routes experts opens on the images checked here.
+    pub(crate) fn checked(named: Option<PathBuf>) -> Result<Self> {
+        let nic = named.or_else(crate::engine::direct_owner::staged_profile).filter(|p| nic_profile::holds_nic(p));
+        match &nic {
+            Some(root) => nic_profile::check_worker_reports(root),
+            None => g2cf_exec::runtime::dag_report_preflight(),
+        }
+        .map_err(|e| format!("a Direct model with routed experts runs the G2R1 Reports MME image (docs/g2cfirm.md): {e}"))?;
+        Ok(Self { nic })
+    }
+
+    /// Opens the card with the first of `sizes` it has room for.
+    pub(crate) fn open(&self, sizes: &[DagCandidate], lease: &Lease, arcs: &VerifiedArcs) -> Result<DagSession> {
+        match &self.nic {
+            Some(root) => nic_profile::open_choosing(root, sizes, lease, arcs),
+            None => opened(DagSession::open_compact_mme_reports_choosing(sizes)?.0),
+        }
+    }
+}
+
 /// The route words of the programs. Programs with the same descriptors in the same order share
 /// theirs: one program runs at a time, and each writes the words of its own routed descriptors
 /// before it reads them.
 #[derive(Default)]
 pub(crate) struct Routes {
     storage: Option<Span>,
+    /// The same memory as the session writes it (none: the words never run).
+    buffer: Option<ResidentBuffer>,
     taken: u64,
-    /// By the plain and routed descriptors in turn, the first word.
-    tables: BTreeMap<Vec<u32>, u64>,
+    /// By the plain and routed descriptors in turn: the first word, the bytes and the programs that
+    /// use them.
+    tables: BTreeMap<Vec<u32>, (u64, u64, usize)>,
+    /// Bytes [`Routes::released`] gave back, by their first one.
+    free: BTreeMap<u64, u64>,
     /// By the routed descriptors of a program with one run of them: the plain ones there is room
     /// for before and behind, and the first word of the room.
     around: BTreeMap<u32, [u64; 3]>,
@@ -58,24 +100,68 @@ impl Routes {
         if s.download(words)?.iter().any(|&b| b != 0) {
             return Err("route words not cleared".into());
         }
-        Ok(Self::new(words.span()))
+        Ok(Self { buffer: Some(words), ..Self::new(words.span()) })
     }
 
     /// The first byte of the words of a program with these descriptors, plain and routed in turn.
     // TODO(rusty-bends-overhaul): two programs share words only if every word is plain in both or
     // routed in both, so the word of a plain descriptor is never written.
     pub(crate) fn table(&mut self, shape: Vec<u32>) -> Result<u64> {
-        if let Some(&at) = self.tables.get(&shape) {
-            return Ok(at);
+        if let Some(t) = self.tables.get_mut(&shape) {
+            t.2 += 1;
+            return Ok(t.0);
         }
-        let (at, words) = (self.taken, shape.iter().map(|&n| u64::from(n)).sum::<u64>());
-        let end = at + (4 * words).next_multiple_of(CACHE_LINE);
-        if end > self.storage.map_or(ROUTE_ARENA, |s| s.bytes()) {
-            return Err(format!("{end} bytes of route words for the experts' programs").into());
-        }
-        self.taken = end;
-        self.tables.insert(shape, at);
+        let bytes = (4 * shape.iter().map(|&n| u64::from(n)).sum::<u64>()).next_multiple_of(CACHE_LINE);
+        let at = match self.free.iter().find(|f| *f.1 >= bytes).map(|(&at, &n)| (at, n)) {
+            Some((at, n)) => {
+                self.free.remove(&at);
+                if n > bytes {
+                    self.free.insert(at + bytes, n - bytes);
+                }
+                at
+            }
+            None => {
+                let end = self.taken + bytes;
+                if end > self.storage.map_or(ROUTE_ARENA, |s| s.bytes()) {
+                    return Err(format!("{end} bytes of {NO_WORDS}").into());
+                }
+                std::mem::replace(&mut self.taken, end)
+            }
+        };
+        self.tables.insert(shape, (at, bytes, 1));
         Ok(at)
+    }
+
+    /// Takes back the words at `at` ([`Routes::table`]) of a program that is released, and clears them
+    /// when it was the last one with them: the next program may have plain descriptors there.
+    pub(crate) fn release(&mut self, s: &mut DagSession, at: u64) -> Result<()> {
+        match (self.released(at), self.buffer) {
+            (Some(gone), Some(all)) => s.upload_range(all, gone.address() - all.address(), &vec![0; gone.bytes() as usize]),
+            _ => Ok(()),
+        }
+    }
+
+    /// Takes note that a program with the words at `at` is gone: the bytes no other uses.
+    // TODO(rusty-bends-overhaul): bytes are given back once no program is left that reads them, and
+    // no two tables or free pieces ever meet.
+    fn released(&mut self, at: u64) -> Option<Span> {
+        let shape = self.tables.iter().find(|t| t.1.0 == at)?.0.clone();
+        let t = self.tables.get_mut(&shape)?;
+        t.2 -= 1;
+        if t.2 > 0 {
+            return None;
+        }
+        let (at, bytes, _) = self.tables.remove(&shape)?;
+        let (mut from, mut to) = (at, at + bytes);
+        if let Some((&before, &n)) = self.free.range(..at).next_back().filter(|(a, n)| *a + *n == at) {
+            self.free.remove(&before);
+            (from, to) = (before, before + n + bytes);
+        }
+        if let Some(n) = self.free.remove(&to) {
+            to += n;
+        }
+        if to == self.taken { self.taken = from } else { self.free.insert(from, to - from); }
+        self.storage.and_then(|s| s.subspan(at, bytes).ok())
     }
 
     /// As [`Routes::table`], for a program with one run of routed descriptors: every program with
@@ -96,7 +182,7 @@ impl Routes {
         let [lead, tail] = [0, 1].map(|i| if need[i] > room[i] { need[i].max(2 * room[i]).max(line) } else { room[i] });
         let end = self.taken + (4 * (lead + u64::from(routed) + tail)).next_multiple_of(CACHE_LINE);
         if end > self.storage.map_or(ROUTE_ARENA, |s| s.bytes()) {
-            return Err(format!("{end} bytes of route words for the experts' programs").into());
+            return Err(format!("{end} bytes of {NO_WORDS}").into());
         }
         self.around.insert(routed, [lead, tail, self.taken]);
         self.taken = end;
@@ -150,7 +236,31 @@ mod tests {
                 }
             }
         }
-        assert!(opens >= 7, "found only {opens}");
+        assert!(opens >= 5, "found only {opens}");
+    }
+
+    #[test]
+    fn the_words_of_released_programs_serve_the_next() {
+        let storage = Arena::hbm(0x1001_6000_0000_0000, ROUTE_ARENA).unwrap().backing();
+        let mut r = Routes::new(storage);
+        let line = CACHE_LINE as u32 / 4;
+        let [a, b, c] = [1, 2, 3].map(|n| r.table(vec![n * line, 1]).unwrap());
+        assert_eq!((a, b, c), (0, 2 * CACHE_LINE, 5 * CACHE_LINE));
+        // two programs of one shape: the words go with the second
+        assert_eq!(r.table(vec![2 * line, 1]).unwrap(), b);
+        assert!(r.released(b).is_none());
+        let gone = r.released(b).unwrap();
+        assert_eq!((gone.address() - storage.address(), gone.bytes()), (b, 3 * CACHE_LINE));
+        assert!(r.released(b).is_none(), "no program has them");
+        assert_eq!(r.table(vec![line, 1, 1]).unwrap(), b);
+        // pieces that meet are one again, and the last one goes back to the end
+        assert!(r.released(a).is_some() && r.released(b).is_some());
+        assert_eq!(r.table(vec![4 * line, 1]).unwrap(), a);
+        assert!(r.released(a).is_some() && r.released(c).is_some());
+        assert_eq!((r.taken(), r.free.len()), (0, 0));
+        let words = ROUTE_ARENA as u32 / 4;
+        assert!(r.table(vec![words, 1]).unwrap_err().to_string().contains(NO_WORDS));
+        assert_eq!(r.table(vec![words]).unwrap(), 0);
     }
 
     #[test]

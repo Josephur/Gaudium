@@ -12,6 +12,7 @@ use crate::{
         direct_files::{self, Contents, Disk},
         direct_host::SavedRows,
         direct_prefix::{park_from, slot_bytes, Linear, Rows, Snapshots, MAX_SLOTS},
+        draft_rows::Rows as BlockRows,
         qwen3::{
             park_tier::{ParkPlan, ParkReport},
             prefix_cache::{Plan, PrefixCache},
@@ -189,6 +190,56 @@ pub(super) fn run(
     live: &LiveReporter,
     guard: &dyn Fn() -> std::result::Result<(), String>,
 ) -> Result<Ran> {
+    let (ran, _) = run_inner(resident, kept, p, reuse, false, live, guard, None, None)?;
+    Ok(ran)
+}
+
+/// Run the whole prompt from row 0 without reusing or recording cached rows (used when a
+/// concurrent live `STEER_DOSE` overrides an armed `Mode::Auto` probe).
+pub(super) fn run_tainted(
+    resident: &mut ResidentModel,
+    kept: &mut Snapshots,
+    p: &Prompt,
+    live: &LiveReporter,
+    guard: &dyn Fn() -> std::result::Result<(), String>,
+) -> Result<Ran> {
+    let (ran, _) = run_inner(resident, kept, p, false, true, live, guard, None, None)?;
+    Ok(ran)
+}
+
+/// Runs Phase 1 of `Mode::Auto` unsteered (`dose = 0.0`, `steer_mark = None`), ensuring
+/// `verdict_row` executes fresh so its unsteered BF16 residual can be evaluated.
+/// - If unarmed (`armed == false`): finishes the prompt normally and returns `Ok((ran, Some((false, None))))`
+///   with zero extra prefill tiles.
+/// - If armed (`armed == true`, `dose != 0.0`): short-circuits as soon as `verdict_row` is
+///   evaluated, drops unsteered kept state, and returns `Ok((ran, Some((true, mark))))` so the
+///   caller immediately re-runs the prompt at `verdict.dose` with `mark`.
+pub(super) fn run_auto_probe(
+    resident: &mut ResidentModel,
+    kept: &mut Snapshots,
+    p: &Prompt,
+    reuse: bool,
+    live: &LiveReporter,
+    guard: &dyn Fn() -> std::result::Result<(), String>,
+    reading: Option<usize>,
+    verdict_row: usize,
+    steer_dose: Option<&std::sync::atomic::AtomicU64>,
+) -> Result<(Ran, Option<(bool, Option<crate::engine::qwen3::prefix_cache::ImageId>)>)> {
+    run_inner(resident, kept, p, reuse, false, live, guard, Some((reading, verdict_row)), steer_dose)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_inner(
+    resident: &mut ResidentModel,
+    kept: &mut Snapshots,
+    p: &Prompt,
+    reuse: bool,
+    tainted: bool,
+    live: &LiveReporter,
+    guard: &dyn Fn() -> std::result::Result<(), String>,
+    auto_probe: Option<(Option<usize>, usize)>,
+    steer_dose: Option<&std::sync::atomic::AtomicU64>,
+) -> Result<(Ran, Option<(bool, Option<crate::engine::qwen3::prefix_cache::ImageId>)>)> {
     let ids: Vec<i32> = p.ids.iter().map(|&t| t as i32).collect();
     let mut images = p.embeds.images.clone();
     if let Some(m) = p.steer_mark {
@@ -196,18 +247,106 @@ pub(super) fn run(
     }
     let images = &images;
     // (every prompt tile runs the loaded drafter's context, so its state is a whole one)
-    let plan = kept.begin(&mut resident.session, &ids, images, reuse, guard)?;
+    let mut plan = kept.begin(&mut resident.session, &ids, images, reuse && !tainted, guard)?;
+    // Under a Phase-1 Mode::Auto probe, `verdict_row` MUST execute fresh so its unsteered
+    // residual can be downloaded; start cold if reuse would skip past `verdict_row`.
+    if let Some((_, vrow)) = auto_probe {
+        if plan.resume as usize > vrow {
+            kept.failed();
+            plan = kept.begin(&mut resident.session, &ids, images, false, guard)?;
+            plan.resume = 0;
+        }
+    }
     live.set_cached(plan.resume);
-    let (first, rows) = pass(resident, p, plan.resume as usize, live, |resident, rows| {
-        kept.capture(&mut resident.session, &plan, rows as u64, guard)
-    })?;
-    if rows < ids.len() {
+    let mut verdict_out: Option<(bool, Option<crate::engine::qwen3::prefix_cache::ImageId>)> = None;
+    let mut armed_restart = false;
+    let mut live_tainted = tainted;
+    let (first, rows) = pass(
+        resident,
+        p,
+        plan.resume as usize,
+        live,
+        auto_probe,
+        &mut |resident, src, row_in_src| {
+            // Finding 3: if a live STEER_DOSE arrived mid-probe (even 0.0 for Auto -> Off),
+            // cancel auto arming, apply the live dose, and never overwrite the live dose cell.
+            if let Some(cell) = steer_dose {
+                let packed = cell.load(std::sync::atomic::Ordering::Acquire);
+                if (packed & super::engine::STEER_LIVE_OVERRIDE) != 0 {
+                    let live_d = f32::from_bits(packed as u32);
+                    if resident.steer_update(live_d)? {
+                        live_tainted = true;
+                    }
+                    return Ok(false);
+                }
+            }
+            let (reading, _) = auto_probe.unwrap();
+            let (v, mark) = resident.steer_eval_auto(reading, src, row_in_src)?;
+            if let Some(cell) = steer_dose {
+                let packed = cell.load(std::sync::atomic::Ordering::Acquire);
+                if (packed & super::engine::STEER_LIVE_OVERRIDE) != 0 {
+                    let live_d = f32::from_bits(packed as u32);
+                    let _ = resident.steer_update(live_d)?;
+                    live_tainted = true;
+                    return Ok(false);
+                }
+            }
+            let restart = v.armed && v.dose != 0.0;
+            verdict_out = Some((v.armed, mark));
+            armed_restart = restart;
+            Ok(restart)
+        },
+        |resident, rows| {
+            if tainted {
+                Ok(())
+            } else {
+                kept.capture(&mut resident.session, &plan, rows as u64, guard)
+            }
+        },
+    )?;
+    if armed_restart || live_tainted {
+        kept.failed();
+    } else if rows < ids.len() {
         kept.stopped(&mut resident.session, &ids, images, rows as u64, true, guard)?;
     } else {
         // Generation writes behind the prompt only, and never a slot.
         kept.finished(&ids, images, rows as u64);
     }
-    Ok(Ran { first, rows, plan, park: kept.park_last() })
+    Ok((Ran { first, rows, plan, park: kept.park_last() }, verdict_out))
+}
+
+/// Evaluates any `auto_probe` covering `pos..pos+rows` BEFORE running the final-row readout pick,
+/// so an armed probe on the final tile never asks the host (or local sampler) to pick token 0 for
+/// a discarded unsteered pass.
+// TODO(rusty-bends-overhaul): when `auto_probe` covers `vrow` and arms, `pick_last` is never
+// called for the discarded probe tile.
+fn resolve_tile_tail<C>(
+    ctx: &mut C,
+    auto_probe: &mut Option<(Option<usize>, usize)>,
+    pos: usize,
+    rows: usize,
+    src_kind: u8,
+    tile_rows: usize,
+    is_last: bool,
+    on_verdict: &mut impl FnMut(&mut C, u8, usize) -> Result<bool>,
+    pick_last: impl FnOnce(&mut C) -> Result<Option<u32>>,
+) -> Result<(bool, Option<u32>)> {
+    if let Some((_, vrow)) = *auto_probe {
+        if pos <= vrow && vrow < pos + rows {
+            *auto_probe = None;
+            let rel = vrow - pos;
+            let (src, row_in_src) = if src_kind == 4 {
+                if rel < tile_rows { (0, rel) } else { (1, rel - tile_rows) }
+            } else {
+                (src_kind, rel)
+            };
+            if on_verdict(ctx, src, row_in_src)? {
+                return Ok((true, None));
+            }
+        }
+    }
+    let first = if is_last { pick_last(ctx)? } else { None };
+    Ok((false, first))
 }
 
 // TODO(rusty-bends-overhaul): the rows `from..` are run once each, in order, and `drained` sees
@@ -217,6 +356,8 @@ fn pass(
     p: &Prompt,
     from: usize,
     live: &LiveReporter,
+    mut auto_probe: Option<(Option<usize>, usize)>,
+    on_verdict: &mut impl FnMut(&mut ResidentModel, u8, usize) -> Result<bool>,
     mut drained: impl FnMut(&mut ResidentModel, usize) -> Result<()>,
 ) -> Result<(Option<u32>, usize)> {
     let (tile_rows, block) = (PREFILL_ROWS as usize, ROWS as usize);
@@ -238,7 +379,9 @@ fn pass(
         };
         let at = |e: super::Error| format!("prompt rows at {pos}: {e}");
         let rows;
+        let src_kind: u8;
         let most = crate::engine::direct_trace::prompt_rows(pos)?;
+        let is_last;
         if resident.has_prefill_pair()
             && most >= TILE
             && pos.is_multiple_of(TILE)
@@ -247,41 +390,61 @@ fn pass(
             && !p.embeds.has_any_in(pos as u32, (pos + rest.len().min(TILE)) as u32)
         {
             rows = rest.len().min(TILE);
+            src_kind = 4; // pair: < tile_rows -> PfA (0), >= tile_rows -> PfB (1)
+            is_last = rows == rest.len();
             resident.prefill_pair_512(&tile(rest), &tile(&rest[tile_rows..]), pos as u32).map_err(at)?;
             if drafter {
                 pf_context_update(resident)?;
                 pf_context_update_b(resident)?;
             }
-            if rows == rest.len() {
-                let row = rows - tile_rows - 1;
-                first = Some(resident.prefill_readout_row_b(row, p.pick, (len - 1) as u32)?);
-            }
         } else if most >= tile_rows && pos + tile_rows <= max_kv {
             rows = rest.len().min(tile_rows);
+            src_kind = 0; // PfA
+            is_last = rows == rest.len();
             resident.prefill_chunk_256(&tile(rest), pos as u32, &embeds(rows)).map_err(at)?;
             if drafter {
                 pf_context_update(resident)?;
             }
-            if rows == rest.len() {
-                first = Some(resident.prefill_readout_row(rows - 1, p.pick, (len - 1) as u32)?);
-            }
         } else if p.blocks && most >= block {
             rows = rest.len().min(block);
-            let last = rows == rest.len();
-            resident.block_pass_embed(&tile(rest), pos as u32, last, &embeds(rows)).map_err(at)?;
+            src_kind = 2; // Block
+            is_last = rows == rest.len();
+            resident.block_pass_embed(&BlockRows::chain(tile(rest)), pos as u32, is_last, &embeds(rows)).map_err(at)?;
             if drafter {
                 context_update(resident)?;
             }
-            if last {
-                first = Some(if p.pick.reads_rows() {
-                    resident.pick_block_row(rows - 1, p.pick, (len - 1) as u32)?
-                } else {
-                    resident.block_argmax()?[rows - 1]
-                });
-            }
         } else {
             rows = 1;
+            src_kind = 3; // T1
+            is_last = false;
             resident.step_token_embed(rest[0], pos as u32, rest.len() == 1, p.embeds.at(pos as u32)).map_err(at)?;
+        }
+        // Decide Mode::Auto verdict BEFORE any final-row pick so an armed probe on the final tile
+        // never sends a duplicate P_ROW or records a discarded local pick.
+        let (restarted, picked) = resolve_tile_tail(
+            resident,
+            &mut auto_probe,
+            pos,
+            rows,
+            src_kind,
+            tile_rows,
+            is_last,
+            &mut |res, src, row_in_src| on_verdict(res, src, row_in_src),
+            |res| match src_kind {
+                4 => Ok(Some(res.prefill_readout_row_b(rows - tile_rows - 1, p.pick, (len - 1) as u32)?)),
+                0 => Ok(Some(res.prefill_readout_row(rows - 1, p.pick, (len - 1) as u32)?)),
+                2 => {
+                    let lists = res.block_lists(p.pick)?;
+                    Ok(Some(res.block_token(p.pick, lists.as_deref(), rows - 1, (len - 1) as u32)?))
+                }
+                _ => Ok(None),
+            },
+        )?;
+        if restarted {
+            return Ok((None, pos + rows));
+        }
+        if let Some(tok) = picked {
+            first = Some(tok);
         }
         pos += rows;
         drained(resident, pos)?;
@@ -294,6 +457,58 @@ fn pass(
 mod tests {
     use super::super::layout::Drafter;
     use super::*;
+
+    #[test]
+    fn armed_auto_probe_on_final_tile_decides_before_picking_token_zero() {
+        let mut probe = Some((None, 63));
+        let mut picks = 0usize;
+        let (restarted, tok) = resolve_tile_tail(
+            &mut picks,
+            &mut probe,
+            0,
+            64,
+            0,
+            256,
+            true,
+            &mut |_, src, row| {
+                assert_eq!((src, row), (0, 63));
+                Ok(true) // armed
+            },
+            |p| {
+                *p += 1;
+                Ok(Some(42))
+            },
+        )
+        .unwrap();
+        assert!(restarted);
+        assert_eq!(tok, None);
+        assert_eq!(picks, 0, "armed probe on final tile must never invoke pick_last");
+
+        // Unarmed probe on final tile evaluates verdict first and still invokes pick_last once.
+        let mut probe2 = Some((None, 63));
+        let mut order = Vec::new();
+        let (restarted2, tok2) = resolve_tile_tail(
+            &mut order,
+            &mut probe2,
+            0,
+            64,
+            0,
+            256,
+            true,
+            &mut |log, _, _| {
+                log.push("verdict");
+                Ok(false)
+            },
+            |log| {
+                log.push("pick");
+                Ok(Some(77))
+            },
+        )
+        .unwrap();
+        assert!(!restarted2);
+        assert_eq!(tok2, Some(77));
+        assert_eq!(order, vec!["verdict", "pick"]);
+    }
 
     #[test]
     fn saved_values_follow_the_format_of_the_load() {

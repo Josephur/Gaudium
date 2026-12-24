@@ -186,9 +186,8 @@ tried again in that process. An engine that gives no token probabilities is cali
 **Limits.** One layer, chosen by rule, not searched. The prompt set is fixed and small (about a third of
 the hand-made set's tokens), so the held-out numbers have wider error bars. What the probes say on text
 unlike the prompt set is not measured, as for any probes file. With several lanes (`--parallel`) Gemma 4,
-Muse Glimmer 1.5, Qwen3.8 and Qwen3-8B read the tokens of every lane, with the same probes: they are
-calibrated on one lane. The lanes of the other Direct models take no readouts yet, so such a model loads
-without the mind reader.
+Muse Glimmer 1.5, Qwen3.8, Qwen3-8B and Qwen4 read the tokens of every lane, with the same probes: they
+are calibrated on one lane. Inkling 2 takes no readouts yet, so it loads without the mind reader.
 
 Measured on the card: held-out AUC of the fixed-point arithmetic the core runs. Each automatic row is
 one calibration at a server load (160 prompts, about 15,100 rows, a fifth held out by prompt). "On the

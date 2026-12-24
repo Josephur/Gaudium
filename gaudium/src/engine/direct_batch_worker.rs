@@ -3,6 +3,7 @@
 
 use crate::{
     engine::{
+        direct_close::{Failed, Repeats, Teardown},
         direct_owner, mem_report::MemReport, EngineConfig, FeedHead, GenEngine, GenParams,
         GenReport, LaneDone, LaneFeed, LaneJob, LaneOut, LaneSteps, LaneView,
     },
@@ -29,7 +30,8 @@ use std::{
 };
 
 pub(crate) type Reply<T> = Result<T, String>;
-type Teardown = Arc<Mutex<Option<String>>>;
+/// What a step of the lanes gives, or the failure that ends the worker.
+pub(crate) type Stepped = Result<BatchLaneStepResult, Failed>;
 
 // The batch worker link carries prompts, sampler settings, stop ids, draft
 // widths and forced tokens, and the readouts of a `tapped` load's requests.
@@ -90,6 +92,8 @@ pub(crate) fn lane_refusal(
     } else if let Some(why) = super::option_support::lane_pin(params) {
         Some(why.into())
     } else if let Err(e) = request_widths(widths, params) {
+        Some(e)
+    } else if let Err(e) = super::qwen4::direct::validate_sampler(params) {
         Some(e)
     } else if prompt_len == 0 || prompt_len as u64 >= max_ctx {
         Some(format!("a prompt of {prompt_len} tokens leaves batched {short} Direct no room to reply in a context of {max_ctx}"))
@@ -154,6 +158,9 @@ pub struct BatchLaneStepResult {
     pub drafted: Vec<(usize, u64)>,
     /// The requests that ended because their lane cannot serve them, with the reason.
     pub refused: Vec<(usize, String)>,
+    /// `Mode::Auto` prompt-boundary verdicts `(lane, armed)` resolved during this step so the
+    /// parent can persist `steer::Request::set_verdict(armed)` across resumed runs.
+    pub steer_verdicts: Vec<(usize, bool)>,
 }
 
 /// Model-specific batch server operations executed inside the worker subprocess.
@@ -220,6 +227,15 @@ pub(crate) trait LaneServer {
     fn set_steer_dose_next(&mut self, _lane: usize, _dose: f32) -> Reply<()> {
         Ok(())
     }
+    /// Queues a Phase-1 `Mode::Auto` prompt-boundary probe for the next request admitted on `lane`.
+    fn set_steer_auto_next(
+        &mut self,
+        _lane: usize,
+        _reading: Option<usize>,
+        _verdict_row: usize,
+    ) -> Reply<()> {
+        Err("Mode::Auto steering is not wired on this Direct worker".into())
+    }
     /// Updates `lane`'s steering dose between drained steps of an active request.
     fn set_steer_dose_live(&mut self, _lane: usize, _dose: f32) -> Reply<()> {
         Ok(())
@@ -233,7 +249,7 @@ pub(crate) trait LaneServer {
         admits: Vec<BatchLaneAdmit>,
         cancels: &[usize],
         host: HostRows<'_>,
-    ) -> Reply<BatchLaneStepResult>;
+    ) -> Stepped;
 }
 
 /// A server that a worker opens, serves and closes. (One that borrows its session instead is handed
@@ -305,6 +321,11 @@ const STEER_DOSE: u8 = 24;
 /// Parent to child, between drained steps of a lane session: lane index and updated live steering
 /// dose (f32) for an active request that follows `POST /gaudium/patch`.
 const STEER_DOSE_LIVE: u8 = 26;
+/// Parent to child, ahead of a request: lane index, reading index (`u64::MAX` for trigger), and
+/// prompt verdict row for a Phase-1 `Mode::Auto` probe.
+const STEER_AUTO: u8 = 28;
+/// Child to parent: `Mode::Auto` verdict resolved on a lane (`lane: u64`, `armed: u8`).
+const STEER_VERDICT: u8 = 29;
 const GO: u8 = 0;
 const STOP: u8 = 1;
 /// Answer to [`STEPPED`]: continue and update lane 0's steering dose to the f32 that follows.
@@ -339,6 +360,10 @@ struct Proxy {
     feed: Feed,
     teardown: Teardown,
     broken: bool,
+    repeats: Repeats,
+    /// The worker's own copy of its images. (The session needs the folder until it has closed, and
+    /// `drop` waits for the worker before the fields go.)
+    _copy: Option<super::qwen4::direct::nic_profile::Wide>,
 }
 
 /// The parent's side of image input.
@@ -429,7 +454,10 @@ where
         return Err(format!("{} drafts on one lane", profile.long_name));
     }
     let checkpoint = drafter.as_ref().map(|d| {
-        let dir = cfg.spec.as_ref().and_then(super::qwen3::spec::SpecConfig::draft_model);
+        let spec = cfg.spec.as_ref();
+        let inside = spec.is_some_and(|s| matches!(s.method, super::qwen3::spec::SpecMethod::Mtp { .. }));
+        // (a drafter that lies in the model's own folder goes by that folder)
+        let dir = spec.and_then(super::qwen3::spec::SpecConfig::draft_model).or(inside.then_some(&*cfg.model_dir));
         dir.map(|dir| (dir, d.draft_k.clone())).ok_or_else(|| format!("{} drafts with a drafter checkpoint", profile.long_name))
     });
     let checkpoint = checkpoint.transpose()?;
@@ -448,11 +476,11 @@ where
     let (parent, socket) = UnixStream::pair().map_err(|e| e.to_string())?;
     let link = Link::new(parent).map_err(|e| e.to_string())?;
     let mut cmd = Command::new("/proc/self/exe");
-    match profile.environment {
-        Environment::Inherited => (),
-        Environment::Stock => direct_owner::stock_environment(&mut cmd)?,
-        Environment::Routed => direct_owner::routed_environment(&mut cmd)?,
-    }
+    let copy = match profile.environment {
+        Environment::Inherited => None,
+        Environment::Stock => direct_owner::stock_environment(&mut cmd).map(|()| None)?,
+        Environment::Routed => direct_owner::routed_environment(&mut cmd, lanes as usize)?,
+    };
     if let Some(root) = staged {
         direct_owner::profile_environment(&mut cmd, root);
     }
@@ -494,6 +522,8 @@ where
         feed: Feed::new(profile.long_name),
         teardown,
         broken: false,
+        repeats: Repeats::of(&cfg.model_dir),
+        _copy: copy,
     };
     let init = (|| -> io::Result<Reply<()>> {
         proxy.link.tag(open)?;
@@ -585,7 +615,7 @@ impl Drop for Proxy {
         crate::media::native::loan::withdraw(self.child.id());
         let _ = self.link.tag(CLOSE);
         let _ = self.link.flush();
-        direct_owner::finish_child(&mut self.child, self.link.read.get_ref(), &self.teardown);
+        direct_owner::finish_child(&mut self.child, self.link.read.get_ref(), &self.teardown, &mut self.repeats);
     }
 }
 
@@ -633,6 +663,12 @@ fn fail_active(active: &mut [Option<LaneJob>], err: &str) {
 }
 
 impl Proxy {
+    /// The worker serves nothing more behind `why`.
+    fn ended(&mut self, why: &str) {
+        self.broken = true;
+        self.repeats.ended(why);
+    }
+
     /// A request's clips, inside the load's limits.
     fn clips_of(&self, clips: Vec<crate::audio::ClipFeatures>) -> Reply<Vec<Clip>> {
         if clips.is_empty() {
@@ -759,8 +795,12 @@ impl GenEngine for Proxy {
         let steer_init = match &self.steer {
             Some(st) => {
                 let ver = st.version();
-                let dose = super::direct_steer::effective_manual_dose_for(st, p.steer.as_ref())?;
-                Some((Arc::clone(st), ver, dose))
+                let res = super::direct_steer::resolve_start(st, p.steer.as_ref(), prompt)?;
+                let (last_dose, probing) = match res.start {
+                    super::direct_steer::SteerStart::Fixed(d) => (d, false),
+                    super::direct_steer::SteerStart::Auto { .. } => (0.0, true),
+                };
+                Some((Arc::clone(st), ver, res.start, last_dose, res.prior_verdict, probing))
             }
             None => None,
         };
@@ -774,10 +814,20 @@ impl GenEngine for Proxy {
         let mut refused = false;
         let run = (|| -> io::Result<Reply<GenReport>> {
             let mut steer_state = steer_init;
-            if let Some((_, _, dose)) = &steer_state {
-                self.link.tag(STEER_DOSE)?;
-                self.link.send_u64(0)?;
-                self.link.send_f32(*dose)?;
+            let mut steer_live_overridden = false;
+            if let Some((_, _, start, _, _, _)) = &steer_state {
+                match *start {
+                    super::direct_steer::SteerStart::Fixed(dose) => {
+                        self.link.tag(STEER_DOSE)?;
+                        self.link.send_u64(0)?;
+                        self.link.send_f32(dose)?;
+                    }
+                    super::direct_steer::SteerStart::Auto { reading, verdict_row } => {
+                        self.link.tag(STEER_AUTO)?;
+                        self.link.send_u64(0)?;
+                        super::direct_steer::write_steer_auto(&mut self.link, reading, verdict_row, |l, v| l.send_u64(v))?;
+                    }
+                }
             }
             self.link.tag(if control.is_some() {
                 HOST_GENERATE
@@ -818,25 +868,42 @@ impl GenEngine for Proxy {
                         let drafts = self.link.recv_drafts()?;
                         Feed::drafts(p, self.spec.vocab as usize, &generated, &drafts)?;
                     }
+                    STEER_VERDICT => {
+                        let _lane = self.link.recv_u64()?;
+                        let armed = self.link.code()? != 0;
+                        if let Some(req) = &p.steer {
+                            req.set_verdict(armed);
+                        }
+                        if let Some((st, _, _, last_dose, armed_slot, probing)) = steer_state.as_mut() {
+                            *armed_slot = Some(armed);
+                            *probing = false;
+                            if !steer_live_overridden {
+                                *last_dose = crate::steer::verdict_dose(&st.patch.rule, armed);
+                            }
+                        }
+                    }
                     STEPPED => {
                         stopped |= cancel.is_some_and(|c| c.load(Ordering::Relaxed));
                         if stopped {
                             self.link.tag(STOP)?;
-                        } else if let Some((st, last_ver, last_dose)) = steer_state
+                        } else if let Some((st, last_ver, _, last_dose, armed_slot, probing)) = steer_state
                             .as_mut()
                             .filter(|_| super::direct_steer::follows_live_control(steer_ask.as_ref()))
                         {
                             let now = st.version();
                             if now != *last_ver {
                                 *last_ver = now;
-                                if let Ok(next_dose) = super::direct_steer::manual_dose(&st.control()) {
-                                    if next_dose.to_bits() != last_dose.to_bits() {
-                                        *last_dose = next_dose;
-                                        self.link.tag(GO_DOSE)?;
-                                        self.link.send_f32(next_dose)?;
-                                    } else {
-                                        self.link.tag(GO)?;
-                                    }
+                                let ctl = st.control();
+                                let leave_probe = *probing && !(ctl.enabled && ctl.mode == crate::steer::Mode::Auto);
+                                if leave_probe {
+                                    *probing = false;
+                                }
+                                let next_dose = super::direct_steer::resolve_live_dose(st, *armed_slot);
+                                if leave_probe || next_dose.to_bits() != last_dose.to_bits() {
+                                    *last_dose = next_dose;
+                                    steer_live_overridden = true;
+                                    self.link.tag(GO_DOSE)?;
+                                    self.link.send_f32(next_dose)?;
                                 } else {
                                     self.link.tag(GO)?;
                                 }
@@ -904,17 +971,23 @@ impl GenEngine for Proxy {
                     }
                     r.forks = c.forks;
                 }
+                if !r.stopped_by_cancel {
+                    self.repeats.whole();
+                }
                 Ok(r)
             }
             Ok(Err(e)) => {
-                self.broken = !refused;
+                if !refused {
+                    self.ended(&e);
+                }
                 unread(p);
                 Err(e)
             }
             Err(e) => {
-                self.broken = true;
+                let e = format!("{} worker link: {e}", self.profile.long_name);
+                self.ended(&e);
                 unread(p);
-                Err(format!("{} worker link: {e}", self.profile.long_name))
+                Err(e)
             }
         }
     }
@@ -934,8 +1007,8 @@ impl GenEngine for Proxy {
         // the drafts each lane verified and kept
         let mut drafts = vec![[0u64; 2]; b];
         let mut readouts: Vec<Readouts> = (0..b).map(|_| Readouts::default()).collect();
-        // Per-lane steering state: `(follows_live, last_version, last_dose)`.
-        let mut lane_steer: Vec<Option<(bool, u64, f32)>> = vec![None; b];
+        // Per-lane steering state: `(follows_live, last_version, last_dose, armed_verdict, probing)`.
+        let mut lane_steer: Vec<Option<(bool, u64, f32, Option<bool>, bool)>> = vec![None; b];
         let mut exclusive_active = false;
 
         let res = (|| -> Reply<()> {
@@ -953,7 +1026,7 @@ impl GenEngine for Proxy {
                     }
                 }
                 let mut admits = Vec::new();
-                let mut admit_doses: Vec<(usize, f32)> = Vec::new();
+                let mut admit_steers: Vec<(usize, super::direct_steer::SteerStart)> = Vec::new();
                 while !exclusive_active {
                     if active.iter().all(|s| s.is_some()) {
                         break;
@@ -1001,8 +1074,14 @@ impl GenEngine for Proxy {
                                 Some(st) => {
                                     let ask = job.params.steer.as_ref().and_then(|r| r.ask);
                                     let ver = st.version();
-                                    match super::direct_steer::effective_manual_dose_for(st, job.params.steer.as_ref()) {
-                                        Ok(dose) => Some((super::direct_steer::follows_live_control(ask.as_ref()), ver, dose)),
+                                    match super::direct_steer::resolve_start(st, job.params.steer.as_ref(), &job.prompt) {
+                                        Ok(res) => {
+                                            let last_dose = match res.start {
+                                                super::direct_steer::SteerStart::Fixed(d) => d,
+                                                super::direct_steer::SteerStart::Auto { .. } => 0.0,
+                                            };
+                                            Some((super::direct_steer::follows_live_control(ask.as_ref()), ver, res.start, last_dose, res.prior_verdict))
+                                        }
                                         Err(e) => {
                                             end_job(&mut job, Err(e), None, None);
                                             continue;
@@ -1032,9 +1111,12 @@ impl GenEngine for Proxy {
                             lane_steps[free_idx] = LaneSteps::default();
                             drafts[free_idx] = [0; 2];
                             readouts[free_idx] = Readouts::default();
-                            lane_steer[free_idx] = init_steer;
-                            if let Some((_, _, dose)) = init_steer {
-                                admit_doses.push((free_idx, dose));
+                            if let Some((follows, ver, start, last_dose, prior_verdict)) = init_steer {
+                                let probing = matches!(start, super::direct_steer::SteerStart::Auto { .. });
+                                lane_steer[free_idx] = Some((follows, ver, last_dose, prior_verdict, probing));
+                                admit_steers.push((free_idx, start));
+                            } else {
+                                lane_steer[free_idx] = None;
                             }
                             controls[free_idx] = Control::new(&job.params, job.prompt.len());
                             if controls[free_idx].is_some() {
@@ -1072,24 +1154,37 @@ impl GenEngine for Proxy {
                         if active[idx].is_none() || admits.iter().any(|(i, _, _)| *i == idx) || cancels.contains(&idx) {
                             continue;
                         }
-                        if let Some((true, last_ver, last_dose)) = lane_steer[idx].as_mut() {
+                        if let Some((true, last_ver, last_dose, armed_slot, probing)) = lane_steer[idx].as_mut() {
                             if *last_ver != cur_ver {
                                 *last_ver = cur_ver;
-                                if let Ok(next_dose) = super::direct_steer::manual_dose(&st.control()) {
-                                    if next_dose.to_bits() != last_dose.to_bits() {
-                                        *last_dose = next_dose;
-                                        live_doses.push((idx, next_dose));
-                                    }
+                                let ctl = st.control();
+                                let leave_probe = *probing && !(ctl.enabled && ctl.mode == crate::steer::Mode::Auto);
+                                if leave_probe {
+                                    *probing = false;
+                                }
+                                let next_dose = super::direct_steer::resolve_live_dose(st, *armed_slot);
+                                if leave_probe || next_dose.to_bits() != last_dose.to_bits() {
+                                    *last_dose = next_dose;
+                                    live_doses.push((idx, next_dose));
                                 }
                             }
                         }
                     }
                 }
                 let send_res = (|| -> io::Result<()> {
-                    for &(idx, dose) in &admit_doses {
-                        self.link.tag(STEER_DOSE)?;
-                        self.link.send_u64(idx as u64)?;
-                        self.link.send_f32(dose)?;
+                    for &(idx, start) in &admit_steers {
+                        match start {
+                            super::direct_steer::SteerStart::Fixed(dose) => {
+                                self.link.tag(STEER_DOSE)?;
+                                self.link.send_u64(idx as u64)?;
+                                self.link.send_f32(dose)?;
+                            }
+                            super::direct_steer::SteerStart::Auto { reading, verdict_row } => {
+                                self.link.tag(STEER_AUTO)?;
+                                self.link.send_u64(idx as u64)?;
+                                super::direct_steer::write_steer_auto(&mut self.link, reading, verdict_row, |l, v| l.send_u64(v))?;
+                            }
+                        }
                     }
                     for &(idx, dose) in &live_doses {
                         self.link.tag(STEER_DOSE_LIVE)?;
@@ -1145,6 +1240,21 @@ impl GenEngine for Proxy {
                     let tag = self.link.code().map_err(|e| e.to_string())?;
                     if tag == OBSERVATION {
                         self.feed.observed(taps::read_observation(&mut self.link.read).map_err(|e| e.to_string())?);
+                        continue;
+                    }
+                    if tag == STEER_VERDICT {
+                        let lane = self.link.recv_u64().map_err(|e| e.to_string())? as usize;
+                        let armed = self.link.code().map_err(|e| e.to_string())? != 0;
+                        if let Some(job) = active.get(lane).and_then(Option::as_ref) {
+                            if let Some(req) = &job.params.steer {
+                                req.set_verdict(armed);
+                            }
+                        }
+                        if let (Some(st), Some(Some((_, _, last_dose, armed_slot, probing)))) = (&self.steer, lane_steer.get_mut(lane)) {
+                            *armed_slot = Some(armed);
+                            *probing = false;
+                            *last_dose = crate::steer::verdict_dose(&st.patch.rule, armed);
+                        }
                         continue;
                     }
                     if tag != ROW {
@@ -1216,6 +1326,9 @@ impl GenEngine for Proxy {
                             if let Some(mut job) = active.get_mut(idx).and_then(|s| s.take()) {
                                 mask &= !(1u64 << idx);
                                 let error = controls[idx].take().and_then(|c| c.error);
+                                if error.is_none() && !report.stopped_by_cancel {
+                                    self.repeats.whole();
+                                }
                                 prompt_lens[idx] = 0;
                                 generated[idx] = 0;
                                 lane_steer[idx] = None;
@@ -1253,7 +1366,7 @@ impl GenEngine for Proxy {
             }
         })();
         if let Err(ref e) = res {
-            self.broken = true;
+            self.ended(e);
             fail_active(&mut active, e);
             publish_views(&active, &prompt_lens, &generated, feed);
         }
@@ -1545,8 +1658,16 @@ fn serve_open_in(
             let _ = link.flush();
             direct_owner::end_of_failed_load(e, &teardown)
         }
-        ended => ended,
+        ended => after_serving(ended, crate::signals::term_requested()),
     }
+}
+
+/// How a worker that has served ends. A stop that was asked for may meet the owner's last look at its
+/// programs, behind the last request: that is an ordinary end of a card that closed well.
+// TODO(rusty-bends-overhaul): behind its load a worker ends without an error only where its owner
+// closed without one, or ended with nothing but the stop that was asked for.
+fn after_serving(ended: Reply<()>, asked: bool) -> Reply<()> {
+    ended.or_else(|e| Ok(Failed::from(e).closed_when(asked)?))
 }
 
 fn serve_on_link(
@@ -1577,111 +1698,111 @@ fn serve_on_link(
             profile.short_name
         ));
     }
-    let mut pending_steer: Option<(usize, f32)> = None;
+    let mut pending_steer: Option<(usize, super::direct_steer::SteerStart)> = None;
     loop {
         link.stay_awake(false);
-        srv.idle(&mut || link.waiting())?;
-        let code = match link.code() {
-            Ok(c) => c,
-            Err(_) => break,
-        };
-        match code {
-            CLOSE => break,
-            LANE_SESSION_START => {
+        if let Err(e) = srv.idle(&mut || link.waiting()) {
+            return Ok(Failed::from(e).closed_as_usual()?);
+        }
+        // TODO(rusty-bends-overhaul): a worker that ends on its own has told the parent why, and ends
+        // without an error only behind a failure its card is known to be well behind.
+        let served = match link.code() {
+            Err(_) | Ok(CLOSE) => return Ok(()),
+            Ok(LANE_SESSION_START) => {
                 pending_steer = None;
-                if let Err(e) = serve_session(profile, link, srv) {
-                    let _ = link.tag(ERROR);
-                    let _ = link.send_text(&e);
-                    let _ = link.flush();
-                    break;
-                }
+                serve_session(profile, link, srv)
             }
-            STEER_DOSE => {
-                let lane = match link.recv_u64() {
-                    Ok(l) => l as usize,
-                    Err(_) => break,
-                };
-                let dose = match link.recv_f32() {
-                    Ok(d) => d,
-                    Err(_) => break,
-                };
+            Ok(STEER_DOSE) => {
                 // Hold until serve_one runs clear_all(), so a single-request GENERATE /
                 // HOST_GENERATE on a multi-lane worker does not wipe the pending dose.
-                pending_steer = Some((lane, dose));
+                let (Ok(lane), Ok(dose)) = (link.recv_u64(), link.recv_f32()) else { return Ok(()) };
+                pending_steer = Some((lane as usize, super::direct_steer::SteerStart::Fixed(dose)));
+                Ok(())
             }
-            GENERATE | HOST_GENERATE => {
-                if let Err(e) = serve_one(link, srv, code == HOST_GENERATE, pending_steer.take()) {
-                    let _ = link.tag(ERROR);
-                    let _ = link.send_text(&e);
-                    let _ = link.flush();
-                    break;
-                }
+            Ok(STEER_AUTO) => {
+                let Ok(lane) = link.recv_u64() else { return Ok(()) };
+                let Ok((reading, verdict_row)) =
+                    super::direct_steer::read_steer_auto(link, |l| l.recv_u64())
+                else {
+                    return Ok(());
+                };
+                pending_steer = Some((lane as usize, super::direct_steer::SteerStart::Auto { reading, verdict_row }));
+                Ok(())
             }
-            CLIP_ROWS => {
+            Ok(code @ (GENERATE | HOST_GENERATE)) => serve_one(link, srv, code == HOST_GENERATE, pending_steer.take()),
+            Ok(CLIP_ROWS) => {
                 let rows = srv.clip_rows();
                 let sent = link.tag(CLIP_ROWS).and_then(|_| link.send_u64(rows.len() as u64)).and_then(|_| link.send_bf16(&rows)).and_then(|_| link.flush());
                 if sent.is_err() {
-                    break;
+                    return Ok(());
                 }
+                Ok(())
             }
-            _ => {
-                return Err(format!(
-                    "unexpected {} Direct batch worker frame",
-                    profile.short_name
-                ));
-            }
+            Ok(_) => return Err(format!("unexpected {} Direct batch worker frame", profile.short_name)),
+        };
+        if let Err(e) = served {
+            let _ = link.tag(ERROR);
+            let _ = link.send_text(&e.to_string());
+            let _ = link.flush();
+            return Ok(e.closed_as_usual()?);
         }
     }
-    Ok(())
 }
 
 fn serve_session(
     profile: WorkerProfile,
     link: &mut Link,
     srv: &mut dyn LaneServer,
-) -> Reply<()> {
+) -> Result<(), Failed> {
     link.stay_awake(true);
     // the taps of the requests in the lanes
     let mut taps: Vec<Option<InsightTap>> = Vec::new();
     loop {
-        match link.code().map_err(|e| e.to_string())? {
+        match link.code().map_err(Failed::link)? {
             LANE_SESSION_END => {
                 srv.clear_all();
                 srv.check_healthy()?;
                 link.tag(DONE)
                     .and_then(|_| link.flush())
-                    .map_err(|e| e.to_string())?;
+                    .map_err(Failed::link)?;
                 return Ok(());
             }
             STEER_DOSE => {
-                let lane = link.recv_u64().map_err(|e| e.to_string())? as usize;
-                let dose = link.recv_f32().map_err(|e| e.to_string())?;
+                let lane = link.recv_u64().map_err(Failed::link)? as usize;
+                let dose = link.recv_f32().map_err(Failed::link)?;
                 srv.set_steer_dose_next(lane, dose)?;
             }
+            STEER_AUTO => {
+                let lane = link.recv_u64().map_err(Failed::link)? as usize;
+                let (reading, verdict_row) =
+                    super::direct_steer::read_steer_auto(link, |l| l.recv_u64())
+                        .map_err(Failed::link)?;
+                srv.set_steer_auto_next(lane, reading, verdict_row)?;
+            }
             STEER_DOSE_LIVE => {
-                let lane = link.recv_u64().map_err(|e| e.to_string())? as usize;
-                let dose = link.recv_f32().map_err(|e| e.to_string())?;
+                let lane = link.recv_u64().map_err(Failed::link)? as usize;
+                let dose = link.recv_f32().map_err(Failed::link)?;
                 srv.set_steer_dose_live(lane, dose)?;
             }
             code @ (LANE_STEP | HOST_STEP) => {
                 let mask = if code == HOST_STEP {
-                    link.recv_u64().map_err(|e| e.to_string())?
+                    link.recv_u64().map_err(Failed::link)?
                 } else {
                     0
                 };
-                let n_admits = link.recv_u64().map_err(|e| e.to_string())? as usize;
+                let n_admits = link.recv_u64().map_err(Failed::link)? as usize;
                 let mut admits = Vec::with_capacity(n_admits);
                 for _ in 0..n_admits {
-                    let lane = link.recv_u64().map_err(|e| e.to_string())? as usize;
-                    let admit = recv_request(link, lane, srv).map_err(|e| e.to_string())?;
+                    let lane = link.recv_u64().map_err(Failed::link)? as usize;
+                    let admit = recv_request(link, lane, srv).map_err(Failed::link)?;
                     taps.resize(taps.len().max(lane + 1), None);
                     taps[lane] = admit.params.insight.clone();
                     admits.push(admit);
                 }
-                let n_cancels = link.recv_u64().map_err(|e| e.to_string())? as usize;
+                let n_cancels = link.recv_u64().map_err(Failed::link)? as usize;
                 let mut cancels = Vec::with_capacity(n_cancels);
                 for _ in 0..n_cancels {
-                    cancels.push(link.recv_u64().map_err(|e| e.to_string())? as usize);
+                    cancels.push(link.recv_u64().map_err(Failed::link)? as usize);
                 }
                 let step = srv.step_lanes(
                     admits,
@@ -1693,6 +1814,11 @@ fn serve_session(
                 )?;
                 let send = (|| -> io::Result<()> {
                     taps::write_observations(&mut link.write, OBSERVATION)?;
+                    for &(lane, armed) in &step.steer_verdicts {
+                        link.tag(STEER_VERDICT)?;
+                        link.send_u64(lane as u64)?;
+                        link.tag(u8::from(armed))?;
+                    }
                     link.tag(LANE_STEP_RESULT)?;
                     link.send_u64(step.tokens.len() as u64)?;
                     for &(lane, tok) in &step.tokens {
@@ -1721,7 +1847,7 @@ fn serve_session(
                     }
                     link.flush()
                 })();
-                send.map_err(|e| e.to_string())?;
+                send.map_err(Failed::link)?;
                 let ended = step.dones.iter().map(|d| d.0).chain(step.refused.iter().map(|r| r.0));
                 ended.for_each(|lane| taps[lane] = None);
             }
@@ -1730,10 +1856,7 @@ fn serve_session(
                 return Ok(());
             }
             _ => {
-                return Err(format!(
-                    "unexpected frame in {} batch session",
-                    profile.short_name
-                ))
+                return Err(format!("unexpected frame in {} batch session", profile.short_name).into());
             }
         }
     }
@@ -1743,14 +1866,14 @@ fn serve_session(
 /// stops the request.
 // TODO(rusty-bends-overhaul): every STEPPED frame is answered once and every answer is read
 // before the next request, so no answer is ever taken for a pick or a command.
-fn answers(link: &mut Link, owed: &mut u32, keep: u32, live_dose: &mut Option<f32>) -> Reply<bool> {
+fn answers(link: &mut Link, owed: &mut u32, keep: u32, live_dose: &mut Option<f32>) -> Result<bool, Failed> {
     let mut stop = false;
     while *owed > keep {
-        match link.code().map_err(|e| e.to_string())? {
+        match link.code().map_err(Failed::link)? {
             GO => {}
             STOP => stop = true,
             GO_DOSE => {
-                *live_dose = Some(link.recv_f32().map_err(|e| e.to_string())?);
+                *live_dose = Some(link.recv_f32().map_err(Failed::link)?);
             }
             _ => return Err("unexpected answer to a Direct step".into()),
         }
@@ -1759,17 +1882,28 @@ fn answers(link: &mut Link, owed: &mut u32, keep: u32, live_dose: &mut Option<f3
     Ok(stop)
 }
 
-// TODO(rusty-bends-overhaul): a STEER_DOSE sent immediately before GENERATE / HOST_GENERATE is
-// applied after clear_all() so the single-request path on a multi-lane worker never loses it.
-fn serve_one(link: &mut Link, srv: &mut dyn LaneServer, host: bool, pending_steer: Option<(usize, f32)>) -> Reply<()> {
+// TODO(rusty-bends-overhaul): a STEER_DOSE or STEER_AUTO sent immediately before GENERATE /
+// HOST_GENERATE is applied after clear_all() so the single-request path on a multi-lane worker
+// never loses it.
+fn serve_one(
+    link: &mut Link,
+    srv: &mut dyn LaneServer,
+    host: bool,
+    pending_steer: Option<(usize, super::direct_steer::SteerStart)>,
+) -> Result<(), Failed> {
     link.stay_awake(true);
-    let first = recv_request(link, 0, srv).map_err(|e| e.to_string())?;
+    let first = recv_request(link, 0, srv).map_err(Failed::link)?;
     let (tap, shows) = (first.params.insight.clone(), first.params.ghost.is_some());
     let (started, mut begun, mut read) = (Instant::now(), false, None);
     srv.clear_all();
     srv.check_healthy()?;
-    if let Some((lane, dose)) = pending_steer {
-        srv.set_steer_dose_next(lane, dose)?;
+    if let Some((lane, start)) = pending_steer {
+        match start {
+            super::direct_steer::SteerStart::Fixed(dose) => srv.set_steer_dose_next(lane, dose)?,
+            super::direct_steer::SteerStart::Auto { reading, verdict_row } => {
+                srv.set_steer_auto_next(lane, reading, verdict_row)?;
+            }
+        }
     }
     let mut admits = vec![first];
     let (mut owed, ahead, mut stop) = (0u32, if host { 0 } else { AHEAD }, false);
@@ -1789,12 +1923,18 @@ fn serve_one(link: &mut Link, srv: &mut dyn LaneServer, host: bool, pending_stee
         )?;
         let drafts = srv.take_drafts();
         if shows && !drafts.is_empty() {
-            link.tag(DRAFTS).and_then(|_| link.send_drafts(&drafts)).map_err(|e| e.to_string())?;
+            link.tag(DRAFTS).and_then(|_| link.send_drafts(&drafts)).map_err(Failed::link)?;
+        }
+        for &(lane, armed) in &step.steer_verdicts {
+            link.tag(STEER_VERDICT)
+                .and_then(|_| link.send_u64(lane as u64))
+                .and_then(|_| link.tag(u8::from(armed)))
+                .map_err(Failed::link)?;
         }
         for &(_, tok) in &step.tokens {
             link.tag(TOKEN)
                 .and_then(|_| link.send_i32(tok))
-                .map_err(|e| e.to_string())?;
+                .map_err(Failed::link)?;
         }
         // TODO(rusty-bends-overhaul): every token is behind exactly one launch that counts it.
         let launch = match (step.tokens.len(), begun) {
@@ -1804,11 +1944,11 @@ fn serve_one(link: &mut Link, srv: &mut dyn LaneServer, host: bool, pending_stee
         };
         begun |= !step.tokens.is_empty();
         if let Some(launch) = launch {
-            link.tag(LAUNCH).and_then(|_| link.send_launch(launch)).map_err(|e| e.to_string())?;
+            link.tag(LAUNCH).and_then(|_| link.send_launch(launch)).map_err(Failed::link)?;
         }
-        send_readouts(link, tap.as_ref()).map_err(|e| format!("Direct worker readouts: {e}"))?;
+        send_readouts(link, tap.as_ref()).map_err(|e| Failed::link(e).at("Direct worker readouts"))?;
         if let Some((_, why)) = step.refused.into_iter().next() {
-            link.tag(REFUSED).and_then(|_| link.send_text(&why)).and_then(|_| link.flush()).map_err(|e| e.to_string())?;
+            link.tag(REFUSED).and_then(|_| link.send_text(&why)).and_then(|_| link.flush()).map_err(Failed::link)?;
             return answers(link, &mut owed, 0, &mut live_dose).map(drop);
         }
         if let Some((_, report)) = step.dones.into_iter().next() {
@@ -1819,10 +1959,10 @@ fn serve_one(link: &mut Link, srv: &mut dyn LaneServer, host: bool, pending_stee
                 .and_then(|_| link.send_prefix(srv.prefix_stats()))
                 .and_then(|_| link.send_vision_report(srv.vision_report().as_ref()))
                 .and_then(|_| link.flush())
-                .map_err(|e| e.to_string())?;
+                .map_err(Failed::link)?;
             return answers(link, &mut owed, 0, &mut live_dose).map(drop);
         }
-        link.tag(STEPPED).and_then(|_| link.flush()).map_err(|e| e.to_string())?;
+        link.tag(STEPPED).and_then(|_| link.flush()).map_err(Failed::link)?;
         owed += 1;
     }
 }
@@ -1830,6 +1970,18 @@ fn serve_one(link: &mut Link, srv: &mut dyn LaneServer, host: bool, pending_stee
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stop_during_the_last_look_at_the_programs_ends_a_worker_without_an_error() {
+        let stop = crate::engine::qwen4::direct::device::STOPPED_BETWEEN_PROGRAMS;
+        assert_eq!(after_serving(Ok(()), false), Ok(()));
+        assert_eq!(after_serving(Err(stop.into()), true), Ok(()));
+        // nobody asked, the close failed too, or something else went wrong
+        let close = format!("Direct teardown failed, owner Err(..), request Err({stop:?})");
+        for (why, asked) in [(stop, false), (close.as_str(), true), ("completion timeout", true)] {
+            assert_eq!(after_serving(Err(why.into()), asked), Err(why.into()));
+        }
+    }
 
     #[test]
     fn a_load_announces_the_draft_widths_its_worker_loaded() {
@@ -1879,6 +2031,10 @@ mod tests {
         assert!(refuse(32_768, 32_768).is_some_and(|e| e.contains("32768 tokens")));
         assert_eq!(refuse(32_767, 32_768), None);
         assert_eq!(refuse(131_071, 131_072), None);
+        for (temperature, top_p, min_p) in [(0.7, 1.5, 0.0), (0.7, 1.0, -0.1), (1e-40, 1.0, 0.0), (f32::INFINITY, 1.0, 0.0)] {
+            let bad = GenParams { temperature, top_p, min_p, ..p.clone() };
+            assert!(lane_refusal("MG", 10, 4096, &bad, &[], false, false).is_some_and(|e| e.contains("sampler")));
+        }
         // A pinned width is sure to run on one lane alone, whatever the lanes are loaded with.
         let spec = GenParams { spec_k: Some(2), ..p.clone() };
         assert!(lane_refusal("MG", 10, 4096, &spec, &[], false, false).is_some_and(|e| e.contains("K=0")));
@@ -2019,7 +2175,7 @@ mod tests {
             admits: Vec<BatchLaneAdmit>,
             cancels: &[usize],
             _host: HostRows<'_>,
-        ) -> Reply<BatchLaneStepResult> {
+        ) -> Stepped {
             let mut tokens = Vec::new();
             let mut dones = Vec::new();
             for &lane in cancels {
@@ -2097,7 +2253,7 @@ mod tests {
             self.lane = None;
         }
 
-        fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, cancels: &[usize], mut host: HostRows<'_>) -> Reply<BatchLaneStepResult> {
+        fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, cancels: &[usize], mut host: HostRows<'_>) -> Stepped {
             self.steps.fetch_add(1, Ordering::SeqCst);
             for a in admits {
                 self.lane = Some((a.params, 0, Vec::new()));
@@ -2155,6 +2311,8 @@ mod tests {
             feed: Feed::new("test"),
             teardown: Teardown::default(),
             broken: false,
+            repeats: Repeats::alone(),
+            _copy: None,
         }
     }
 
@@ -2232,7 +2390,7 @@ mod tests {
                 [0; 5]
             }
             fn clear_all(&mut self) {}
-            fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, _: &[usize], mut host: HostRows<'_>) -> Reply<BatchLaneStepResult> {
+            fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, _: &[usize], mut host: HostRows<'_>) -> Stepped {
                 assert_eq!(admits[0].params.spec_k, None);
                 let row: Vec<u8> = [0.0f32, 2.0, 1.9, 1.8].iter().flat_map(|&x| crate::fp8::f32_to_bf16_rne(x).to_le_bytes()).collect();
                 let picks: Vec<i32> = (0..3).map(|_| host.pick_row(1, 0, &row, 4, 4).unwrap().unwrap()).collect();
@@ -2314,7 +2472,7 @@ mod tests {
                 [0; 5]
             }
             fn clear_all(&mut self) {}
-            fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, _: &[usize], _: HostRows<'_>) -> Reply<BatchLaneStepResult> {
+            fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, _: &[usize], _: HostRows<'_>) -> Stepped {
                 for a in admits {
                     if a.prompt == [13] {
                         return Err("an unlucky prompt".into());
@@ -2390,7 +2548,7 @@ mod tests {
         assert!(proxy.serve_lanes(&mut Queue([job(4, 3, vec![13], true)].into())).is_err_and(|e| e.contains("unlucky")));
         assert!(taps[4].take_no_readout().is_some_and(|e| e.contains("did not finish")));
         drop(proxy);
-        worker.join().unwrap().unwrap();
+        assert!(worker.join().unwrap().is_err_and(|e| e.to_string().contains("unlucky")));
     }
 
     /// Lanes that take images: each request's go to its own lane and its report comes back, a request
@@ -2429,7 +2587,7 @@ mod tests {
                 (!self.images[lane].is_empty()).then(|| VisionReport { images: self.images[lane].len(), ..Default::default() })
             }
             fn clear_all(&mut self) {}
-            fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, _: &[usize], _: HostRows<'_>) -> Reply<BatchLaneStepResult> {
+            fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, _: &[usize], _: HostRows<'_>) -> Stepped {
                 let mut r = BatchLaneStepResult::default();
                 for a in admits {
                     let seen: Vec<i32> = self.images[a.lane].iter().map(|im| i32::from(im.pixels[0])).collect();
@@ -2714,7 +2872,7 @@ mod tests {
                 self.live.push((lane, dose));
                 Ok(())
             }
-            fn step_lanes(&mut self, _admits: Vec<BatchLaneAdmit>, _cancels: &[usize], _host: HostRows<'_>) -> Reply<BatchLaneStepResult> {
+            fn step_lanes(&mut self, _admits: Vec<BatchLaneAdmit>, _cancels: &[usize], _host: HostRows<'_>) -> Stepped {
                 Ok(BatchLaneStepResult::default())
             }
         }
@@ -2834,7 +2992,7 @@ mod tests {
             fn hbm_bytes(&self) -> [u64; 5] { [1, 2, 3, 4, 5] }
             fn clear_all(&mut self) {}
             fn steer_digest(&self) -> Option<[u64; 2]> { self.0 }
-            fn step_lanes(&mut self, _: Vec<BatchLaneAdmit>, _: &[usize], _: HostRows<'_>) -> Reply<BatchLaneStepResult> {
+            fn step_lanes(&mut self, _: Vec<BatchLaneAdmit>, _: &[usize], _: HostRows<'_>) -> Stepped {
                 Ok(BatchLaneStepResult::default())
             }
         }
@@ -2897,7 +3055,7 @@ mod tests {
                 }
                 Ok(())
             }
-            fn step_lanes(&mut self, _: Vec<BatchLaneAdmit>, _: &[usize], _: HostRows<'_>) -> Reply<BatchLaneStepResult> {
+            fn step_lanes(&mut self, _: Vec<BatchLaneAdmit>, _: &[usize], _: HostRows<'_>) -> Stepped {
                 self.check_healthy()?;
                 Ok(BatchLaneStepResult::default())
             }
@@ -2921,12 +3079,15 @@ mod tests {
         assert_eq!(client.code()?, ERROR, "failed clear_all must return ERROR instead of DONE");
         let err = client.recv_text()?;
         assert!(err.contains("dose reset failure"), "{err}");
-        handle.join().unwrap().unwrap();
+        // (no named harmless error: the card stays closed)
+        let ended = handle.join().unwrap().unwrap_err();
+        assert!(ended.to_string().contains("dose reset failure"), "{ended}");
         Ok(())
     }
 
     /// A step whose report is refused ends the worker behind its reason, not with an error of its own:
-    /// whether the card may be used again is what the family finds behind the last step.
+    /// whether the card may be used again is what the family finds behind the last step. Any other
+    /// error of a step is the worker's too.
     #[test]
     fn a_refused_step_of_the_lanes_ends_the_worker_without_an_error() -> io::Result<()> {
         const PROFILE: WorkerProfile = WorkerProfile {
@@ -2939,31 +3100,34 @@ mod tests {
             dense_conversion: false,
         };
         const WHY: &str = "T128 step routing 34/606/76 expected stock=76";
-        struct Refusing;
+        struct Refusing(Failed);
         impl LaneServer for Refusing {
             fn hbm_bytes(&self) -> [u64; 5] { [0; 5] }
             fn clear_all(&mut self) {}
-            fn step_lanes(&mut self, _: Vec<BatchLaneAdmit>, _: &[usize], _: HostRows<'_>) -> Reply<BatchLaneStepResult> {
-                Err(WHY.into())
+            fn step_lanes(&mut self, _: Vec<BatchLaneAdmit>, _: &[usize], _: HostRows<'_>) -> Stepped {
+                Err(self.0.clone())
             }
         }
-        let (a, b) = UnixStream::pair()?;
-        let handle = std::thread::spawn(move || serve_on_link(PROFILE, &mut Link::new(b).unwrap(), &mut Refusing));
-        let mut client = Link::new(a)?;
-        assert_eq!(client.code()?, READY);
-        for _ in 0..6 {
-            let _ = client.recv_u64()?;
+        for failed in [Failed::step_refused(WHY), WHY.into()] {
+            let (a, b) = UnixStream::pair()?;
+            let mut srv = Refusing(failed.clone());
+            let handle = std::thread::spawn(move || serve_on_link(PROFILE, &mut Link::new(b).unwrap(), &mut srv));
+            let mut client = Link::new(a)?;
+            assert_eq!(client.code()?, READY);
+            for _ in 0..6 {
+                let _ = client.recv_u64()?;
+            }
+            let _ = client.recv_prefix()?;
+            assert_eq!(client.recv_widths()?, None);
+            assert_eq!(client.code()?, 0);
+            client.tag(LANE_SESSION_START)?;
+            client.tag(LANE_STEP)?;
+            client.send_u64(0)?;
+            client.send_u64(0)?;
+            client.flush()?;
+            assert_eq!((client.code()?, client.recv_text()?), (ERROR, WHY.to_string()));
+            assert_eq!(handle.join().unwrap(), failed.closed_as_usual().map_err(|e| e.to_string()));
         }
-        let _ = client.recv_prefix()?;
-        assert_eq!(client.recv_widths()?, None);
-        assert_eq!(client.code()?, 0);
-        client.tag(LANE_SESSION_START)?;
-        client.tag(LANE_STEP)?;
-        client.send_u64(0)?;
-        client.send_u64(0)?;
-        client.flush()?;
-        assert_eq!((client.code()?, client.recv_text()?), (ERROR, WHY.to_string()));
-        handle.join().unwrap().unwrap();
         Ok(())
     }
 
@@ -2984,7 +3148,7 @@ mod tests {
         impl LaneServer for OneTok {
             fn hbm_bytes(&self) -> [u64; 5] { [0; 5] }
             fn clear_all(&mut self) {}
-            fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, _: &[usize], _: HostRows<'_>) -> Reply<BatchLaneStepResult> {
+            fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, _: &[usize], _: HostRows<'_>) -> Stepped {
                 let mut r = BatchLaneStepResult::default();
                 for a in admits {
                     r.tokens.push((a.lane, 7));
@@ -3062,7 +3226,7 @@ mod tests {
                 self.next_dose[lane] = Some(dose);
                 Ok(())
             }
-            fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, _: &[usize], mut host: HostRows<'_>) -> Reply<BatchLaneStepResult> {
+            fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, _: &[usize], mut host: HostRows<'_>) -> Stepped {
                 let mut r = BatchLaneStepResult::default();
                 for a in admits {
                     let dose = self.next_dose[a.lane].take();
@@ -3115,5 +3279,90 @@ mod tests {
         worker.join().unwrap().unwrap();
         let got = seen.lock().unwrap().clone();
         assert_eq!(got, vec![Some(3.5), Some(3.5)], "pending steer dose was wiped by clear_all in serve_one");
+    }
+
+    #[test]
+    fn steer_auto_wire_round_trip_and_verdict_persists_across_runs() {
+        use crate::steer::{Ask, Mode, Request};
+        const PROFILE: WorkerProfile = WorkerProfile {
+            version: u64::from_le_bytes(*b"AUTOST01"),
+            worker_arg: "--test-auto-steer-worker",
+            long_name: "AutoSteer test",
+            short_name: "AutoSteer",
+            environment: Environment::Inherited,
+            predicted_position: false,
+            dense_conversion: false,
+        };
+        struct AutoMock {
+            seen: Arc<Mutex<Vec<String>>>,
+            next_auto: [Option<(Option<usize>, usize)>; 2],
+            next_dose: [Option<f32>; 2],
+        }
+        impl LaneServer for AutoMock {
+            fn hbm_bytes(&self) -> [u64; 5] { [0; 5] }
+            fn clear_all(&mut self) {
+                self.next_auto = [None; 2];
+                self.next_dose = [None; 2];
+            }
+            fn set_steer_dose_next(&mut self, lane: usize, dose: f32) -> Reply<()> {
+                self.next_dose[lane] = Some(dose);
+                self.next_auto[lane] = None;
+                Ok(())
+            }
+            fn set_steer_auto_next(&mut self, lane: usize, reading: Option<usize>, verdict_row: usize) -> Reply<()> {
+                self.next_auto[lane] = Some((reading, verdict_row));
+                self.next_dose[lane] = None;
+                Ok(())
+            }
+            fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, _: &[usize], _: HostRows<'_>) -> Stepped {
+                let mut r = BatchLaneStepResult::default();
+                for a in admits {
+                    if let Some((reading, vrow)) = self.next_auto[a.lane].take() {
+                        self.seen.lock().unwrap().push(format!("auto:{reading:?}:{vrow}"));
+                        r.steer_verdicts.push((a.lane, true));
+                    } else if let Some(dose) = self.next_dose[a.lane].take() {
+                        self.seen.lock().unwrap().push(format!("fixed:{dose:.2}"));
+                    }
+                    r.tokens.push((a.lane, 7));
+                    r.dones.push((a.lane, GenReport { generated_tokens: vec![7], ..Default::default() }));
+                }
+                Ok(r)
+            }
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_w = seen.clone();
+        let (parent, child) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut srv = AutoMock { seen: seen_w, next_auto: [None; 2], next_dose: [None; 2] };
+            serve_on_link(PROFILE, &mut Link::new(child).unwrap(), &mut srv)
+        });
+        let mut link = Link::new(parent).unwrap();
+        assert_eq!(link.code().unwrap(), READY);
+        for _ in 0..6 {
+            let _ = link.recv_u64().unwrap();
+        }
+        let _ = link.recv_prefix().unwrap();
+        let _ = link.recv_widths().unwrap();
+        assert_eq!(link.code().unwrap(), 0);
+        let mut proxy = proxy_on(PROFILE, link, 2);
+        proxy.steer = Some(test_steering(1.0, 2.5));
+
+        // Run 1: Mode::Auto sends STEER_AUTO(None, 3); worker returns STEER_VERDICT(0, true) which
+        // calls req.set_verdict(true).
+        let req = Request::new(Some(Ask { enabled: Some(true), mode: Some(Mode::Auto), alpha: None }));
+        let p1 = GenParams { max_new: 1, steer: Some(req.clone()), ..Default::default() };
+        proxy.generate_cancellable(&[10, 20, 30, 40], &p1, None, &mut |_| {}).unwrap();
+        // Run 2 (simulated thinking-budget cut with the same steer::Request): MUST skip probing and
+        // send STEER_DOSE(2.50) directly!
+        let p2 = GenParams { max_new: 1, steer: Some(req), ..Default::default() };
+        proxy.generate_cancellable(&[10, 20, 30, 40, 7], &p2, None, &mut |_| {}).unwrap();
+
+        drop(proxy);
+        worker.join().unwrap().unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["auto:None:3".to_string(), "fixed:2.50".to_string()],
+            "first run must probe Mode::Auto and resumed run must reuse the armed verdict as fixed dose"
+        );
     }
 }

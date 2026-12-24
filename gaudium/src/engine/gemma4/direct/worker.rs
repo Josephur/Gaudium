@@ -12,9 +12,9 @@ use super::draft::Drafted;
 use super::image::Placed;
 use super::reuse::{disk, snapshots, INTERVAL};
 use super::runtime::{report, Beside, Resident, Tapping};
-use crate::engine::direct_batch_pick::{HostRows, Lane, Picks};
+use crate::engine::direct_batch_pick::{take_rows, Block, HostRows, Lane, StepRows, Stopped, Taken};
 use crate::engine::direct_batch_worker::{
-    self, request_widths, BatchLaneAdmit, BatchLaneServer, BatchLaneStepResult, Environment, Features, LaneServer, Reply, WorkerProfile,
+    self, request_widths, BatchLaneAdmit, BatchLaneServer, BatchLaneStepResult, Environment, Features, LaneServer, Reply, Stepped, WorkerProfile,
 };
 use crate::engine::direct_audio::{clip_ids, AudioInput, Clip};
 use crate::engine::direct_image::{image_ids, ImageLimits};
@@ -26,7 +26,7 @@ use crate::engine::gemma4::audio::{paired_runs, MediaKind, MediaRun};
 use crate::engine::gemma4::spec::G4Widths;
 use crate::engine::insight::direct::link::Ask;
 use crate::engine::qwen3::spec::SpecStats;
-use crate::engine::{EngineConfig, GenEngine, GenReport};
+use crate::engine::{EngineConfig, GenEngine, GenParams, GenReport};
 use crate::live_profile::{part, Phase};
 use crate::vision::{kept::{Kept, KeptImages}, PreparedImage, VisionReport, VisionSpec};
 use std::path::Path;
@@ -104,8 +104,10 @@ struct Server {
     widths: Vec<u64>,
     /// The drafts of the last step.
     drafted: Vec<i32>,
-    /// Initial manual steering dose sent ahead of the next admitted request.
-    steer_next_dose: f32,
+    /// Initial steering start (fixed dose or `Mode::Auto` probe) sent ahead of the next request.
+    steer_next: crate::engine::direct_steer::SteerStart,
+    /// Active Phase-1 `Mode::Auto` probe `(reading, verdict_row)` on lane 0 (`None` once resolved).
+    steer_auto_probe: Option<(Option<usize>, usize)>,
 }
 
 /// The image input of a load.
@@ -128,6 +130,15 @@ struct Audio {
     next: Vec<Clip>,
     /// The soft tokens of the last request's clips; none if a kept prompt held one's rows.
     last: Vec<Arc<Vec<u16>>>,
+}
+
+/// Starting row for `self.encode(...)`: under a Phase-1 `Mode::Auto` probe, cached-prefix
+/// media MUST still be encoded (or hit the `Kept<T>` LRU) so an armed replay from row 0 never
+/// hits `None` in `Placed.rows`.
+// TODO(rusty-bends-overhaul): a Mode::Auto probe encodes from row 0 so an armed replay from row 0
+// always finds every image and clip present in `Placed.rows`.
+fn encode_resume_for(probing_auto: bool, resume: usize) -> usize {
+    if probing_auto { 0 } else { resume }
 }
 
 /// The soft tokens of a request's images or clips, which take `runs` of its prompt (`None`: the
@@ -289,6 +300,25 @@ impl Server {
     }
 }
 
+/// The rows of a step as the card holds them.
+struct Readout<'a> {
+    r: &'a mut Resident,
+    step: Option<&'a Drafted>,
+}
+
+impl StepRows for Readout<'_> {
+    fn pick(&mut self, row: usize) -> Reply<i32> {
+        Ok(match self.step {
+            Some(s) => *s.picks.get(row).ok_or("a step without its choices")? as i32,
+            None => self.r.token().map_err(|e| format!("readout: {e}"))? as i32,
+        })
+    }
+
+    fn logits(&mut self, row: usize) -> Reply<Vec<u8>> {
+        self.r.logits(row as u32).map_err(|e| format!("logits: {e}"))
+    }
+}
+
 impl LaneServer for Server {
     fn image_input(&self) -> Option<(&VisionSpec, ImageLimits)> {
         self.vision.as_ref().map(|v| (&v.spec, v.limits))
@@ -352,7 +382,15 @@ impl LaneServer for Server {
         if lane != 0 {
             return Err(format!("Gemma 4 Direct runs one lane, not {lane}"));
         }
-        self.steer_next_dose = dose;
+        self.steer_next = crate::engine::direct_steer::SteerStart::Fixed(dose);
+        Ok(())
+    }
+
+    fn set_steer_auto_next(&mut self, lane: usize, reading: Option<usize>, verdict_row: usize) -> Reply<()> {
+        if lane != 0 {
+            return Err(format!("Gemma 4 Direct runs one lane, not {lane}"));
+        }
+        self.steer_next = crate::engine::direct_steer::SteerStart::Auto { reading, verdict_row };
         Ok(())
     }
 
@@ -360,6 +398,7 @@ impl LaneServer for Server {
         if lane != 0 {
             return Err(format!("Gemma 4 Direct runs one lane, not {lane}"));
         }
+        self.steer_auto_probe = None;
         if self.resident.steer_update(dose)? {
             // Rows written before and after a mid-request dose change differ: drop held prefix
             // state so nothing from this request can ever be reused under a fixed-dose mark.
@@ -369,6 +408,7 @@ impl LaneServer for Server {
     }
 
     fn clear_all(&mut self) {
+        self.steer_auto_probe = None;
         if let Some(lane) = self.lane.take() {
             if lane.pos < lane.prompt.len() {
                 self.kept.failed();
@@ -379,9 +419,12 @@ impl LaneServer for Server {
         self.owner.clear();
     }
 
-    fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, cancels: &[usize], mut host: HostRows<'_>) -> Reply<BatchLaneStepResult> {
+    fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, cancels: &[usize], mut host: HostRows<'_>) -> Stepped {
         let mut dones = Vec::new();
+        let mut refused = Vec::new();
+        let mut steer_verdicts = Vec::new();
         if cancels.contains(&0) {
+            self.steer_auto_probe = None;
             if let Some(lane) = self.lane.take() {
                 if lane.pos < lane.prompt.len() {
                     if crate::engine::direct_steer::prompt_may_store(self.resident.steer_is_dirty()) {
@@ -403,7 +446,6 @@ impl LaneServer for Server {
             if a.lane != 0 || self.lane.is_some() {
                 return Err("Gemma 4 Direct runs one request at a time".into());
             }
-            let prompt = check_prompt(&a.prompt, self.ctx, self.vocab)?;
             let images = self.vision.as_mut().map(|v| {
                 v.report = None;
                 std::mem::take(&mut v.next)
@@ -412,16 +454,39 @@ impl LaneServer for Server {
             let clips = self.audio.as_mut().map(|x| std::mem::take(&mut x.next)).unwrap_or_default();
             let pads = (self.vision.as_ref().map_or([-1; 2], |v| v.spec.pads()), self.audio.as_ref().map(|x| x.input.pad));
             let sizes: (Vec<u64>, Vec<u64>) = (images.iter().map(|i| i.n_tokens() as u64).collect(), clips.iter().map(|c| c.tokens as u64).collect());
-            let runs = paired_runs(&a.prompt, &pads.0, pads.1, &sizes.0, &sizes.1)?;
-            let mut ids = in_order(&runs, image_ids(&images, &spans(&runs, MediaKind::Image)), clip_ids(&clips, &spans(&runs, MediaKind::Audio)))?;
-            let steer_mark = self.resident.steer_begin(self.steer_next_dose, !images.is_empty() || !clips.is_empty())?;
+            let start = std::mem::replace(&mut self.steer_next, crate::engine::direct_steer::SteerStart::Fixed(0.0));
+            // What the request itself has wrong ends it alone: nothing of it has reached the card.
+            let read = || {
+                let prompt = check_request(&a.prompt, &a.params, self.ctx, self.vocab)?;
+                let runs = paired_runs(&a.prompt, &pads.0, pads.1, &sizes.0, &sizes.1)?;
+                let ids = in_order(&runs, image_ids(&images, &spans(&runs, MediaKind::Image)), clip_ids(&clips, &spans(&runs, MediaKind::Audio)))?;
+                Ok::<_, String>((prompt, runs, ids, request_widths(&self.widths, &a.params)?))
+            };
+            let (prompt, runs, mut ids, widths) = match read() {
+                Ok(read) => read,
+                Err(why) => {
+                    refused.push((a.lane, why));
+                    continue;
+                }
+            };
+            let (init_dose, probe) = match start {
+                crate::engine::direct_steer::SteerStart::Fixed(d) => (d, None),
+                crate::engine::direct_steer::SteerStart::Auto { reading, verdict_row } => {
+                    if let Err(why) = self.resident.check_auto_verdict_row(prompt.len(), verdict_row) {
+                        refused.push((a.lane, why));
+                        continue;
+                    }
+                    (0.0, Some((reading, verdict_row)))
+                }
+            };
+            self.steer_auto_probe = probe;
+            let steer_mark = self.resident.steer_begin(init_dose, !images.is_empty() || !clips.is_empty())?;
             if let Some(m) = steer_mark {
                 ids.insert(0, m);
             }
             let mut params = a.params;
             // The family's draw (`gemma4::draw_params`), on every backend.
             (params.coupled, params.draft_trunc) = (true, true);
-            let widths = request_widths(&self.widths, &params)?;
             let kmax = widths.iter().max().map_or(0, |&k| k as usize);
             let policy = (kmax > 0).then(|| G4Widths::new(&widths));
             let drafting = Drafting { policy, stats: SpecStats::of_width(kmax), ..Default::default() };
@@ -432,11 +497,22 @@ impl LaneServer for Server {
                 self.kept.failed();
                 format!("start from a kept prompt: {e}")
             })?;
+            // Under a Phase-1 Mode::Auto probe, `verdict_row` MUST execute fresh in a prompt tile.
+            if let Some((_, vrow)) = probe {
+                if plan.resume as usize > vrow {
+                    self.kept.failed();
+                    plan = self.kept.begin(&mut r.session, &a.prompt, &ids, false, &|| lease.verify()).map_err(|e| {
+                        self.kept.failed();
+                        format!("start auto probe cold: {e}")
+                    })?;
+                    plan.resume = 0;
+                }
+            }
             // Images that attend both ways: a position inside one goes on from its first row.
             let blocks = if self.resident.layout.d.image_blocks { spans(&runs, MediaKind::Image) } else { vec![] };
             plan.resume = stop_row(plan.resume as usize, &blocks) as u64;
             self.owner.live.set_cached(plan.resume);
-            let placed = self.encode(images, clips, &runs, blocks, plan.resume as usize)?;
+            let placed = self.encode(images, clips, &runs, blocks, encode_resume_for(probe.is_some(), plan.resume as usize))?;
             self.resident.tap_begin(params.insight.clone(), prompt.len()).map_err(|e| format!("Direct taps: {e}"))?;
             let at = plan.resume as usize;
             let mut lane = Lane::new(prompt, params, Reuse { ids: a.prompt, media: ids, plan, placed, drafting });
@@ -445,21 +521,66 @@ impl LaneServer for Server {
         }
         let Some(lane) = self.lane.as_mut() else {
             self.owner.completed();
-            return Ok(BatchLaneStepResult { tokens: Vec::new(), dones, ..Default::default() });
+            return Ok(BatchLaneStepResult { tokens: Vec::new(), dones, refused, ..Default::default() });
         };
         lane.stepped();
         self.drafted.clear();
         // One submission of prompt tiles per call: a cancellation waits for no more than that.
         let reading = lane.pos < lane.prompt.len();
+        let before_pos = lane.pos;
         if reading {
             self.prompt()?;
+            if let Some((reading_idx, vrow)) = self.steer_auto_probe {
+                let after_pos = self.lane.as_ref().map_or(0, |l| l.pos);
+                if before_pos <= vrow && vrow < after_pos {
+                    self.steer_auto_probe = None;
+                    let (verdict, mark) = self.resident.steer_eval_auto_1l(reading_idx, vrow)?;
+                    steer_verdicts.push((0, verdict.armed));
+                    if verdict.armed && verdict.dose != 0.0 {
+                        // Armed: discard unsteered probe state and restart prompt from row 0 at
+                        // verdict.dose with fixed_dose_mark (may hit steered prefix cache).
+                        self.kept.failed();
+                        let lane = self.lane.as_mut().ok_or("inactive lane")?;
+                        if let Some(m) = mark {
+                            lane.auxiliary.media.insert(0, m);
+                        }
+                        let lease = &self.owner.lease;
+                        let mut plan = self
+                            .kept
+                            .begin(
+                                &mut self.resident.session,
+                                &lane.auxiliary.ids,
+                                &lane.auxiliary.media,
+                                lane.params.cache_prompt,
+                                &|| lease.verify(),
+                            )
+                            .map_err(|e| {
+                                self.kept.failed();
+                                format!("restart armed auto prompt: {e}")
+                            })?;
+                        plan.resume = stop_row(plan.resume as usize, &lane.auxiliary.placed.blocks) as u64;
+                        self.owner.live.set_cached(plan.resume);
+                        lane.pos = plan.resume as usize;
+                        lane.auxiliary.plan = plan;
+                        self.owner.advanced(0, lane.pos, lane.started.elapsed());
+                        self.owner.completed();
+                        return Ok(BatchLaneStepResult {
+                            tokens: Vec::new(),
+                            dones,
+                            refused,
+                            steer_verdicts,
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
         }
         let lane = self.lane.as_mut().ok_or("inactive lane")?;
         let (r, owner) = (&mut self.resident, &mut self.owner);
         if lane.pos < lane.prompt.len() {
             owner.advanced(0, lane.pos, lane.started.elapsed());
             owner.completed();
-            return Ok(BatchLaneStepResult { tokens: Vec::new(), dones, ..Default::default() });
+            return Ok(BatchLaneStepResult { tokens: Vec::new(), dones, refused, steer_verdicts, ..Default::default() });
         }
         if !reading {
             let lease = &owner.lease;
@@ -473,48 +594,18 @@ impl LaneServer for Server {
             r.verify_steer_step(verify_rows)?;
         }
         part(Phase::Readout);
-        let drafts = step.as_ref().map_or(&[][..], |s: &Drafted| &s.drafts);
-        self.drafted.extend(drafts.iter().map(|&d| d as i32));
-        let mut tokens = Vec::with_capacity(drafts.len() + 1);
-        let (mut eos, mut full, mut rejected, mut on_card) = (false, false, false, false);
-        // TODO(rusty-bends-overhaul): row i's token is taken only when the tokens of the rows before
-        // it are the drafts the rows embed, so each token follows from the ones handed out.
-        for row in 0..=drafts.len() {
-            let forced = lane.params.force_tokens.as_ref().and_then(|f| f.get(lane.generated.len())).copied();
-            let mut picks = Picks::default();
-            picks.add(0, lane, at + row, &host)?;
-            let mut picked = [0i32];
-            let greedy = !picks.greedy.is_empty();
-            if greedy {
-                picked[0] = match &step {
-                    Some(s) => *s.picks.get(row).ok_or("a step without its choices")? as i32,
-                    None => r.token().map_err(|e| format!("readout: {e}"))? as i32,
-                };
-            } else if picks.needs_rows() {
-                let raw = r.logits(row as u32).map_err(|e| format!("logits: {e}"))?;
-                rejected = !picks.resolve(&raw, self.vocab, self.vocab, &mut host, &mut picked)?.is_empty();
-            }
-            if rejected {
-                break;
-            }
-            let tok = forced.unwrap_or(picked[0]);
-            if tok < 0 || tok as usize >= self.vocab {
-                return Err(format!("Gemma 4 Direct token {tok} outside the vocabulary"));
-            }
-            // The card holds its own argmax; any other choice is written before a plain step.
-            on_card = step.is_none() && greedy && forced.is_none();
-            if lane.first_tok_at.is_none() {
-                lane.first_tok_at = Some(Instant::now());
-                r.tap_prefilled(lane.prompt.len(), lane.auxiliary.plan.resume);
-            }
-            lane.generated.push(tok);
-            tokens.push((0, tok));
-            eos = lane.params.stop_on_eos && (self.eos.contains(&tok) || lane.params.extra_eos_ids.contains(&tok));
-            full = lane.generated.len() as u64 >= lane.params.max_new || lane.prompt.len() + lane.generated.len() >= self.ctx;
-            if eos || full || drafts.get(row).is_none_or(|&d| d != tok as u32) {
-                break;
-            }
+        let drafts: Vec<i32> = step.as_ref().map_or(vec![], |s: &Drafted| s.drafts.iter().map(|&d| d as i32).collect());
+        self.drafted.extend(&drafts);
+        let first = lane.first_tok_at.is_none();
+        let block = Block { at, drafts: &drafts, vocab: self.vocab, limit: self.ctx, eos: &self.eos };
+        let taken = take_rows(0, lane, block, &mut Readout { r: &mut *r, step: step.as_ref() }, &mut host).map_err(|e| e.at("Gemma 4 Direct"))?;
+        if first && !taken.tokens.is_empty() {
+            r.tap_prefilled(lane.prompt.len(), lane.auxiliary.plan.resume);
         }
+        let Taken { tokens, eos, full, stopped, own } = taken;
+        let tokens: Vec<(usize, i32)> = tokens.into_iter().map(|t| (0, t)).collect();
+        // The card holds its own argmax; any other choice is written before a plain step.
+        let on_card = step.is_none() && own && stopped.is_none();
         part(Phase::Other);
         let own = &mut lane.auxiliary.drafting;
         (own.state, own.on_card) = ((tokens.len() as u32).saturating_sub(1), on_card);
@@ -530,12 +621,20 @@ impl LaneServer for Server {
         lane.pos = at + tokens.len().max(1);
         owner.drafted(drafts.len());
         owner.advanced(0, lane.pos, lane.started.elapsed());
-        if eos || full || rejected {
+        if eos || full || stopped.is_some() {
             let lane = self.lane.take().ok_or("inactive lane")?;
-            dones.push((0, self.finish(lane, eos, rejected)?));
+            let report = self.finish(lane, eos, stopped.is_some())?;
+            match stopped {
+                Some(Stopped::Refused(why)) => {
+                    // Nothing of the request is gone on from.
+                    self.kept.failed();
+                    refused.push((0, why.into()));
+                }
+                _ => dones.push((0, report)),
+            }
         }
         self.owner.completed();
-        Ok(BatchLaneStepResult { tokens, dones, ..Default::default() })
+        Ok(BatchLaneStepResult { tokens, dones, refused, steer_verdicts, ..Default::default() })
     }
 }
 
@@ -600,7 +699,7 @@ impl BatchLaneServer for Server {
         });
         let widths = resident.progs.as_ref().map_or_else(Vec::new, |p| p.steps.drafts());
         let audio = adm.audio.map(|input| Audio { input, encoded: Kept::default(), next: Vec::new(), last: Vec::new() });
-        Ok(Self { resident, owner, eos: adm.eos, ctx, vocab, lane: None, kept, vision, audio, widths, drafted: Vec::new(), steer_next_dose: 0.0 })
+        Ok(Self { resident, owner, eos: adm.eos, ctx, vocab, lane: None, kept, vision, audio, widths, drafted: Vec::new(), steer_next: crate::engine::direct_steer::SteerStart::Fixed(0.0), steer_auto_probe: None })
     }
 
     fn close(self) -> Reply<()> {
@@ -624,9 +723,24 @@ pub(super) fn check_prompt(prompt: &[i32], ctx: usize, vocab: usize) -> Reply<Ve
         .collect()
 }
 
+/// [`check_prompt`], and that every draw of the request has settings a sampler takes.
+fn check_request(prompt: &[i32], params: &GenParams, ctx: usize, vocab: usize) -> Reply<Vec<u32>> {
+    crate::engine::qwen4::direct::validate_sampler(params)?;
+    check_prompt(prompt, ctx, vocab)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_no_sampler_draws_for_is_refused_before_the_card() {
+        let of = |temperature, top_p| check_request(&[2, 3], &GenParams { temperature, top_p, ..Default::default() }, 4096, 10);
+        assert_eq!(of(0.7, 0.9).unwrap(), vec![2, 3]);
+        for (temperature, top_p) in [(0.7, 1.5), (0.7, -0.1), (1e-40, 1.0), (-1.0, 1.0), (f32::NAN, 1.0)] {
+            assert!(of(temperature, top_p).is_err(), "{temperature} {top_p}");
+        }
+    }
 
     #[test]
     fn prompts_are_refused_when_empty_too_long_or_out_of_vocabulary() {
@@ -665,6 +779,24 @@ mod tests {
         assert_eq!(turn(vec![clip(1), clip(2)], 9), (vec![None, Some(2)], 2, vec![]));
         assert_eq!(turn(vec![clip(1), clip(3)], 11), (vec![None, None], 2, vec![]));
         assert_eq!(turn(vec![clip(1), clip(3)], 7), (vec![None, Some(3)], 1, vec![3]));
+    }
+
+    #[test]
+    fn auto_probe_retains_cached_prefix_media_for_armed_replay() {
+        let clip = |v: u16| Clip { tokens: 3, values: vec![v; 4] };
+        let mut kept = Kept::default();
+        // Prime the encoder cache on turn 1 (unsteered prompt with clip before row 1024).
+        let (rows1, _) = soft_rows(&mut kept, vec![clip(7)], &[(4, 3)], 0, |c| Ok(vec![c.values[0]])).unwrap();
+        assert_eq!(rows1.len(), 1);
+        assert!(rows1[0].is_some());
+        // Non-auto resume past the clip omits its rows (None).
+        let (rows_plain, _) = soft_rows(&mut kept, vec![clip(7)], &[(4, 3)], encode_resume_for(false, 1024), |_| panic!("should skip")).unwrap();
+        assert!(rows_plain[0].is_none());
+        // Mode::Auto probe with resume = 1024 MUST encode from 0 (hitting Kept LRU) so armed
+        // replay from row 0 never fails with "image or clip was not encoded".
+        let (rows_auto, reused) = soft_rows(&mut kept, vec![clip(7)], &[(4, 3)], encode_resume_for(true, 1024), |_| panic!("must reuse from Kept")).unwrap();
+        assert_eq!(reused, 1);
+        assert_eq!(rows_auto[0].as_deref().map(|v| v[0]), Some(7));
     }
 
     #[test]

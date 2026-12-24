@@ -15,6 +15,7 @@ use super::{decode, Options};
 use crate::engine::insight::direct::link::Ask;
 use crate::{
     engine::{
+        direct_close::{keep_closed, Repeats, Teardown},
         qwen3::prefix_cache::PrefixStats,
         qwen4::{pick::Picker, record_pick},
         EmbedOpts, EmbedReport, EngineConfig, GenEngine, GenParams, GenReport,
@@ -42,7 +43,6 @@ use std::{
 
 pub(crate) use owner::{PickReply, Remote};
 pub use owner::{serve_dspine_worker, serve_worker};
-type Teardown = Arc<Mutex<Option<String>>>;
 const VERSION: u64 = u64::from_le_bytes(*b"G4OWNERI");
 const H6: &str = "/proc/self/fd/1";
 
@@ -114,12 +114,8 @@ fn command(profile: Option<&Path>) -> Command {
         "GAUDIUM_DIRECT_QK_AHEAD",
         // Pass the same opt-in to the Direct verifier that built the parent plan.
         super::replay::PREFILL_COMMIT_ENV,
-        // The recurrence form of wide prompt steps.
-        super::wide_prompt::BLOCK_GDN_ENV,
-        // The same of the models without the native recurrence on Direct Qwen3.
+        // The recurrence form of the models without the native recurrence on Direct Qwen3.
         crate::engine::qwen3::direct::BLOCK_GDN_ENV,
-        // The positions wide prompt steps read in place.
-        super::multi::in_place::ENV,
         // Unused host prompt-cache budget passed to Direct workers.
         crate::engine::qwen4::ple_storage::DIRECT_CACHE_RAM_ENV,
         crate::engine::direct_steer::VERIFY_ENV,
@@ -282,7 +278,8 @@ fn spawn(
     let mut cmd = command(profile);
     if q3 && profile.is_none() {
         if spec.is_moe() {
-            crate::engine::direct_owner::routed_environment(&mut cmd)?;
+            // (one lane: no copy of the profile to keep)
+            let _ = crate::engine::direct_owner::routed_environment(&mut cmd, 1)?;
         } else {
             crate::engine::direct_owner::stock_environment(&mut cmd)?;
         }
@@ -311,8 +308,7 @@ fn spawn(
         live: LiveReporter::in_memory("gaudium", env!("CARGO_PKG_VERSION"), label),
         ds,
         state: State::Busy,
-        failed: None,
-        failing: failing(&cfg.model_dir),
+        repeats: Repeats::of(&cfg.model_dir),
     };
     let init = (|| -> io::Result<Result<(), String>> {
         {
@@ -401,30 +397,7 @@ struct Worker {
     ledger: [u64; 5],
     teardown: Teardown,
     live: LiveReporter,
-    /// What ended the worker, where a request did.
-    failed: Option<String>,
-    failing: Failing,
-}
-
-/// Of a model: whether a request ended its last worker, with no whole reply since. A worker that
-/// closed cleanly lets the next request load the model again, but not over and over for an error
-/// that stays.
-type Failing = Arc<Mutex<bool>>;
-
-fn failing(model: &Path) -> Failing {
-    static ALL: Mutex<std::collections::BTreeMap<std::path::PathBuf, Failing>> = Mutex::new(std::collections::BTreeMap::new());
-    ALL.lock().unwrap_or_else(|p| p.into_inner()).entry(model.to_path_buf()).or_default().clone()
-}
-
-/// Notes that a request ended a worker that closed cleanly. The second in a row keeps the card closed.
-// TODO(rusty-bends-overhaul): between two loads that follow a failed request lies a whole reply.
-fn ended_by(why: &str, failing: &Failing) -> Option<String> {
-    let again = std::mem::replace(&mut *failing.lock().unwrap_or_else(|p| p.into_inner()), true);
-    again.then(|| {
-        let closed = format!("a second request in a row ended the model ({why}), with no whole reply in between: it is not loaded again");
-        eprintln!("[gaudium] Direct worker: {closed}");
-        closed
-    })
+    repeats: Repeats,
 }
 
 impl Drop for Worker {
@@ -444,10 +417,10 @@ impl Drop for Worker {
         let closed = if !quiet || !result.as_ref().is_ok_and(|s| s.success()) {
             Some(format!("Direct worker teardown unconfirmed (receipt={quiet}, exit={result:?})"))
         } else {
-            self.failed.take().and_then(|why| ended_by(&why, &self.failing))
+            self.repeats.closed()
         };
-        if closed.is_some() {
-            *self.teardown.lock().unwrap_or_else(|p| p.into_inner()) = closed;
+        if let Some(why) = closed {
+            keep_closed(&self.teardown, why);
         }
     }
 }
@@ -525,8 +498,8 @@ impl GenEngine for Worker {
             on_token,
         );
         match &done {
-            Ok(r) if !r.stopped_by_cancel => *self.failing.lock().unwrap_or_else(|p| p.into_inner()) = false,
-            Err(why) if self.state == State::Closing => self.failed = Some(why.clone()),
+            Ok(r) if !r.stopped_by_cancel => self.repeats.whole(),
+            Err(why) if self.state == State::Closing => self.repeats.ended(why),
             _ => {}
         }
         done

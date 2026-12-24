@@ -200,6 +200,8 @@ impl Link {
         self.tag(u8::from(report.stopped_by_cancel))?;
         self.send_u64(report.launches)?;
         self.send_f64(report.tokens_per_launch)?;
+        self.send_u64(report.shortlist_rows)?;
+        self.send_u64(report.full_rows)?;
         self.send_text(&report.method)?;
         Ok(())
     }
@@ -235,6 +237,8 @@ impl Link {
         report.stopped_by_cancel = self.code()? != 0;
         report.launches = self.recv_u64()?;
         report.tokens_per_launch = self.recv_f64()?;
+        report.shortlist_rows = self.recv_u64()?;
+        report.full_rows = self.recv_u64()?;
         report.method = self.recv_text()?;
         Ok(report)
     }
