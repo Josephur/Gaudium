@@ -876,8 +876,8 @@ fn print_usage() {
          \x20 --vision-host-mb <N>  Host RAM budget in MiB for one host-vision image encode (default:\n\
          \x20                       0 = automatic against available host/cgroup memory minus reserve;\n\
          \x20                       images exceeding the budget are refused with HTTP 400)\n\
-         \x20 --vdec <mode>         Who decodes media: cpu (default: pictures; MP4 videos are refused),\n\
-         \x20                       auto (MP4 videos on the card) or gaudi2 (baseline JPEGs too).\n\
+         \x20 --vdec <mode>         Who decodes media: cpu (default: pictures; video files are refused),\n\
+         \x20                       auto (videos on the card) or gaudi2 (baseline JPEGs too).\n\
          \x20                       A damaged video can make the card reset. Direct models drive the\n\
          \x20                       decoder cores themselves, others need libhvldec.so (GAUDIUM_VDEC_LIB)\n\
          \x20 --vdec-pool <SIZE>    Total split VDEC surface buffer pool across HBM and host RAM\n\
@@ -1522,8 +1522,9 @@ fn print_usage() {
          \x20                       Logprobs use K=0 on one lane. --parallel runs 2 to 64\n\
          \x20                       lanes of up to the native context. Without a drafter they\n\
          \x20                       share a step of one row each. With one, each has its own\n\
-         \x20                       drafts: two lanes share a step of up to four rows each,\n\
-         \x20                       more take turns. They read a prompt in the tiles of\n\
+         \x20                       drafts: the lanes share a step of up to four rows each, and\n\
+         \x20                       one that writes alone takes its own of up to eight. The\n\
+         \x20                       log names the steps loaded. They read a prompt in the tiles of\n\
          \x20                       one lane, with a decode step of the other lanes after each,\n\
          \x20                       and keep up to three prompt positions a lane (--prefix-cache),\n\
          \x20                       as the lanes of --q3-direct-model do. A context that does not\n\
@@ -1569,12 +1570,15 @@ fn print_usage() {
          \x20                       of its own (0.1 GiB each, multiples of 512 tokens), as the\n\
          \x20                       lanes of --q3-direct-model do.\n\
          \x20 --g4-direct <H6>      Direct-SCAL for Gemma 4 text checkpoints on Linux x86-64\n\
-         \x20                       (--generate first). One lane, BF16 readout, BF16 weights or,\n\
+         \x20                       (--generate first). BF16 readout, BF16 weights or,\n\
          \x20                       with --precision fp8, FP8 projections and MLP (needs a table\n\
          \x20                       by --fp8-calibrate --g4-direct), BF16 K/V or, with --kv-cache\n\
          \x20                       fp8, FP8 K/V in the global layers (the sliding windows stay\n\
          \x20                       BF16; it needs no table),\n\
-         \x20                       greedy or sampled, alone or with the size's own -assistant\n\
+         \x20                       greedy or sampled. With --serve, --parallel 2 to 32 runs\n\
+         \x20                       text requests beside each other without a drafter, each\n\
+         \x20                       with its share of --max-ctx and its own kept prompts.\n\
+         \x20                       One lane runs alone or with the size's own -assistant\n\
          \x20                       drafter (--spec assistant --draft-model <dir>, --draft-k; in\n\
          \x20                       --serve --draft-model <id=dir>). --max-ctx is a multiple of 4096 up to\n\
          \x20                       the model's max_position_embeddings; a context the card does\n\

@@ -740,11 +740,11 @@ mod tests {
                 );
                 let want =
                     std::fs::read(dir.join(im.get("pixels").unwrap().as_str().unwrap())).unwrap();
-                let got: Vec<u8> = rows.iter().flat_map(|v| v.to_le_bytes()).collect();
-                assert!(
-                    got == want,
-                    "{name} image {k}: patch rows differ from the reference"
-                );
+                let want: Vec<f32> = want.chunks_exact(4).map(|v| f32::from_le_bytes(v.try_into().unwrap())).collect();
+                assert_eq!(rows.len(), want.len(), "{name} image {k}");
+                let off = rows.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits());
+                let (n, gap) = off.fold((0, 0f32), |(n, gap), (a, b)| (n + 1, gap.max((a - b).abs())));
+                assert!(n == 0, "{name} image {k}: {n} of {} patch values differ from the reference, by {gap} at most", want.len());
                 grids.push((gh, gw));
             }
             let layout = layout_prompt(&ids, &grids, &vs).unwrap();

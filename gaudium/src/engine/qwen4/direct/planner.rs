@@ -15,7 +15,7 @@ use crate::synapse::ffi::SynDataType;
 use crate::synapse::graph::{GraphBuilder, NodeId, NodeIoView, TensorId, TensorView};
 pub use attention::Attention;
 pub use rows::{
-    Dense, Layout, RowsBindings, RowsPlan, SlotSpecConfig, MAX_CTX, RING, TWO_SLOT_LANES,
+    Dense, Layout, Parts, RowsBindings, RowsPlan, SlotSpecConfig, MAX_CTX, RING, TWO_SLOT_LANES,
     TWO_SLOT_RING,
     TWO_SLOT_WIDTHS, WIDTHS,
 };

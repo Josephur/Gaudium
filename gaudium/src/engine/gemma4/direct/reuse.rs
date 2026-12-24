@@ -10,7 +10,7 @@
 //!   (`--prefix-park-gb`), by whole chunks of the global caches.
 //! - With `--prompt-store` a file holds the rings behind a kept position and the chunks of the
 //!   global caches below it ([`disk`]).
-use super::plan::{Layout, CHUNK, TILE};
+use super::plan::{Decoder, LaneBytes, Layout, CHUNK, TILE};
 use super::runtime::Resident;
 use crate::core::hbm::check_hbm_fit;
 use crate::engine::direct_host::SavedRows;
@@ -30,6 +30,8 @@ pub(crate) struct Kept {
     pub(crate) slots_bytes: u64,
     /// Whole prompts parked beside the held one.
     pub(crate) park: Option<ParkPlan>,
+    /// The lanes of a load that serves several, and their bytes; `slots` are then each lane's.
+    pub(crate) lanes: Option<(u32, LaneBytes)>,
 }
 
 impl Kept {
@@ -38,14 +40,14 @@ impl Kept {
     }
 
     pub(crate) fn bytes(&self) -> u64 {
-        self.slots_bytes + self.park_bytes()
+        self.slots_bytes + self.park_bytes() + self.lanes.map_or(0, |l| l.1.total())
     }
 }
 
 /// The global caches, which a prompt pass only appends to.
 // TODO(rusty-bends-overhaul): the rings and the append-only rows are every cache of the layout,
 // each in exactly one of the two.
-fn rows(l: &Layout) -> Rows {
+pub(super) fn rows(l: &Decoder) -> Rows {
     let caches = l.kv.iter().enumerate().filter(|&(i, _)| l.d.is_global(i)).filter_map(|(_, kv)| *kv).flat_map(|kv| [kv.k, kv.v]).collect();
     Rows { caches, chunks: u64::from(l.chunks()), chunk_rows: u64::from(CHUNK), compact: None }
 }
@@ -83,7 +85,7 @@ pub(super) fn plan_kept(cfg: &EngineConfig, l: &Layout, base: u64, card: Option<
         }
         None
     };
-    Ok(Kept { slots, slots_bytes, park })
+    Ok(Kept { slots, slots_bytes, park, lanes: None })
 }
 
 /// The table of kept positions and the copies behind it, prepared at load.

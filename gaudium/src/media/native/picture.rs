@@ -3,9 +3,8 @@
 
 use std::sync::Arc;
 
-use super::mem::{DmaBuf, Span, ALIGN};
+use super::mem::{DmaBuf, Memory, Span, ALIGN};
 use super::regs::{base, Output, Regs, OUT_C_STRIDE, OUT_Y_STRIDE};
-use super::thunk::Thunk;
 use super::vcmd::{PackedPlane, Packer};
 use crate::media::{Colour, MediaDirection, MediaFrame, MediaSurface, PixelFormat};
 
@@ -19,6 +18,23 @@ pub(super) struct Shape {
     pub height: u32,
     pub depth: u32,
     pub motion: usize,
+}
+
+impl Shape {
+    /// `codec` needs more than `above` pixels on each side; the file allows `most`.
+    // TODO(rusty-bends-overhaul): no picture is submitted with a side the core stalls on.
+    pub fn check(&self, codec: &str, above: u32, most: Option<(u32, u32)>) -> Result<(), String> {
+        let (w, h) = (self.width, self.height);
+        if w.min(h) <= above {
+            return Err(format!(
+                "{codec} pictures of {w}x{h} pixels are too small for the decoder: each side must be larger than {above}"
+            ));
+        }
+        match most {
+            Some((a, b)) if w > a || h > b => Err(format!("the stream's pictures are {w}x{h} pixels, the file allows {a}x{b}")),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Offsets of a reference frame's parts: 4x4 tiled luma and chroma, motion data, and the two
@@ -81,8 +97,9 @@ impl Frame {
         for (out, _, s) in self.parts()? {
             r.addr(out, s);
         }
-        r.set(OUT_Y_STRIDE, self.at.y_line as u32 / 4);
-        r.set(OUT_C_STRIDE, self.at.c_line as u32 / 4);
+        let (y, c) = self.strides();
+        r.set(OUT_Y_STRIDE, y);
+        r.set(OUT_C_STRIDE, c);
         Ok(())
     }
 
@@ -109,6 +126,20 @@ impl Frame {
     }
 }
 
+impl Frame {
+    /// Gives the core this frame's motion data alone, as that of reference number `slot`.
+    pub fn motion_as_reference(&self, r: &mut Regs, slot: usize) -> Result<(), String> {
+        assert!(slot < 16);
+        r.addr(base::REF_MV + 2 * slot, self.buf.span(self.at.motion, self.at.y_table - self.at.motion)?);
+        Ok(())
+    }
+
+    /// Bytes of a row of luma and of chroma samples.
+    pub fn strides(&self) -> (u32, u32) {
+        (self.at.y_line as u32 / 4, self.at.c_line as u32 / 4)
+    }
+}
+
 /// Reference frames of one shape. A frame is used again once nothing refers to it.
 pub(super) struct Frames {
     shape: Shape,
@@ -125,12 +156,12 @@ impl Frames {
     }
 
     // TODO(rusty-bends-overhaul): a frame that anything still refers to is never handed out.
-    pub fn take(&mut self, t: &Arc<Thunk>) -> Result<Arc<Frame>, String> {
+    pub fn take(&mut self, m: &Arc<Memory>) -> Result<Arc<Frame>, String> {
         if let Some(f) = self.all.iter().find(|f| Arc::strong_count(f) == 1) {
             return Ok(Arc::clone(f));
         }
         let at = Layout::new(&self.shape)?;
-        let f = Arc::new(Frame { buf: DmaBuf::new(t, at.len)?, at });
+        let f = Arc::new(Frame { buf: DmaBuf::new(m, at.len)?, at });
         self.all.push(Arc::clone(&f));
         Ok(f)
     }
@@ -156,12 +187,12 @@ pub(super) struct Raster {
 }
 
 impl Raster {
-    pub fn new(t: &Arc<Thunk>, win: Window, depth: u32) -> Result<Self, String> {
+    pub fn new(m: &Arc<Memory>, win: Window, depth: u32) -> Result<Self, String> {
         let deep = depth > 8;
         let even = |n: u32| n.next_multiple_of(2);
         let stride = (even(win.width) << u32::from(deep)).next_multiple_of(ALIGN as u32);
         let chroma = stride as usize * even(win.height) as usize;
-        let buf = DmaBuf::new(t, chroma + chroma / 2)?;
+        let buf = DmaBuf::new(m, chroma + chroma / 2)?;
         Ok(Self { buf, win, deep, stride, chroma })
     }
 
@@ -206,6 +237,17 @@ mod tests {
     use super::*;
 
     /// Sizes the card was seen to use for these shapes.
+    #[test]
+    fn too_small_and_too_large_pictures_are_refused() {
+        let ask = |width, height, above, most| Shape { width, height, depth: 8, motion: 0 }.check("VP9", above, most);
+        assert!(ask(72, 72, 64, None).is_ok() && ask(16, 16, 0, None).is_ok());
+        for (w, h) in [(64, 640), (640, 64), (8, 8)] {
+            assert!(ask(w, h, 64, None).unwrap_err().contains("each side must be larger than 64"));
+        }
+        assert!(ask(128, 128, 64, Some((128, 128))).is_ok());
+        assert!(ask(136, 128, 64, Some((128, 128))).unwrap_err().contains("the file allows 128x128"));
+    }
+
     #[test]
     fn layouts_hold_what_the_core_writes() {
         for (width, height, depth, motion, y, c, table, lines) in [

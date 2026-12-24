@@ -79,7 +79,7 @@ Some combinations in the engine-wide list below require another backend.
 | Qwen4 MoE | Qwen4-35B-A3B | BF16, FP8 | DFlash2 (optionally gated by the MTP head: `--mtp-gate`, or `GAUDIUM_MTP_GATE=1` for the server), own MTP head. Direct supports greedy and sampled DFlash2 on one or more lanes, with BF16 or FP8 weights. | yes | yes: text and images, K = 0, MTP head, or DFlash2 (uncached experts only; BF16 card-verified, FP8 unit-tested) |
 | Muse Glimmer | Muse-Glimmer-1.5-30B | BF16 or FP8 dense weights (`--precision fp8`, batched FP8 experimental) | Direct DFlash2 assistant or DFusion seed on one lane | on the card or the host, on one lane | concurrent text at K = 0, including DFusion teacher mode |
 | Qwen3 (dense) | Qwen3-8B | BF16, FP8 | DSpine | no | yes |
-| Gemma 4 | E2B, E4B, 12B, 31B | BF16, FP8 | matching `-assistant` drafter or `DFlashDraftModel` via `--spec dflash2` | yes, and video on Direct, and audio on E2B / E4B / 12B | yes: K = 0, `-assistant`, or text-only DFlash (image and audio requests run exclusively; no cross-request prefix reuse) |
+| Gemma 4 | E2B, E4B, 12B, 31B | BF16, FP8 | matching `-assistant` drafter or `DFlashDraftModel` via `--spec dflash2` | yes, and video on Direct, and audio on E2B / E4B / 12B | yes: K = 0, `-assistant`, or text-only DFlash (image and audio requests run exclusively; no cross-request prefix reuse). Direct: text at K = 0, with prefix reuse in every lane |
 | Inkling 2 | Inkling-2-Mini | BF16, FP8, GGUF | own block drafter (`--draft-model <id>=mtp`) | yes | yes: text and images, K = 0 or own MTP drafter (`--draft-model <id>=mtp`) |
 
 Notes:

@@ -66,35 +66,23 @@ pub(super) fn recv_store(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<()>
 }
 
 fn send_ple_tier(w: &mut Link, cfg: &EngineConfig) -> io::Result<()> {
-    match cfg.ple_tier {
-        Some(tier) => {
-            w.tag(1)?;
-            for word in tier.to_wire_words() {
-                w.send(word)?;
-            }
-        }
-        None => w.tag(0)?,
-    }
-    match cfg.ple_prefix_reserve {
-        Some(bytes) => {
-            w.tag(1)?;
-            w.send(bytes)
-        }
-        None => w.tag(0),
-    }
+    crate::engine::qwen4_ple_tier::PleTier::write_worker_cfg(
+        w,
+        cfg.ple_tier,
+        cfg.ple_prefix_reserve,
+        |l, b| l.tag(b),
+        |l, n| l.send(n),
+    )
 }
 
 fn recv_ple_tier(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<()> {
-    cfg.ple_tier = if w.flag()? {
-        let words = [w.recv()?, w.recv()?, w.recv()?];
-        Some(
-            crate::engine::qwen4_ple_tier::PleTier::from_wire_words(words)
-                .map_err(|e| bad(&e))?,
-        )
-    } else {
-        None
-    };
-    cfg.ple_prefix_reserve = if w.flag()? { Some(w.recv()?) } else { None };
+    let (tier, reserve) = crate::engine::qwen4_ple_tier::PleTier::read_worker_cfg(
+        w,
+        |l| l.flag(),
+        |l| l.recv(),
+    )?;
+    cfg.ple_tier = tier;
+    cfg.ple_prefix_reserve = reserve;
     Ok(())
 }
 

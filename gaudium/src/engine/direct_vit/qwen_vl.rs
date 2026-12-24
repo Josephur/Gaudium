@@ -266,13 +266,50 @@ mod tests {
         });
         let images = images.collect();
         // the routed experts of this family need their own matrix-engine firmware
-        let routed = crate::engine::model_spec(&model).unwrap().family == crate::model_spec::ModelFamily::Qwen4Moe;
+        let routed = crate::engine::model_spec(&model).unwrap().is_moe();
         let tower = tower(&vs, patches, routed).unwrap();
         (model, vs, tower, images)
     }
 
-    /// The on-card encoder against the host one. Needs the variables of [`input`], `GAUDIUM_KERNELS`,
-    /// `GAUDIUM_H6` and the card.
+    /// The pictures of the records in `GAUDIUM_VISION_REF_DIR` (see the tests of `crate::vision`) with
+    /// the reference tower's rows, `<name>_img0.rows` (little-endian `f32`). Take them from a run in F32: in
+    /// BF16 a reference strays from itself by more than the encoders here do.
+    fn records(vs: &VisionSpec) -> Vec<(String, PreparedImage, Vec<u16>)> {
+        let dir = path("GAUDIUM_VISION_REF_DIR");
+        let names = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap());
+        let mut names: Vec<_> = names.filter_map(|n| n.strip_suffix("_img0.rows").map(String::from)).collect();
+        names.sort();
+        let read = |name: String| {
+            let img = RgbImage::load_ppm(&dir.join(format!("{name}_img0.ppm"))).unwrap();
+            let rows = std::fs::read(dir.join(format!("{name}_img0.rows"))).unwrap();
+            let rows = rows.chunks_exact(4).map(|v| f32_to_bf16_rne(f32::from_le_bytes(v.try_into().unwrap())));
+            (name, prepare_image(&img, vs).unwrap(), rows.collect())
+        };
+        names.into_iter().map(read).collect()
+    }
+
+    /// The host encoder against the rows of a reference implementation. Needs `GAUDIUM_VIT_MODEL` and
+    /// `GAUDIUM_VISION_REF_DIR`, no card.
+    #[test]
+    #[ignore = "needs GAUDIUM_VISION_REF_DIR with reference tower rows"]
+    fn host_encoder_matches_the_reference() {
+        let model = path("GAUDIUM_VIT_MODEL");
+        let (vs, store) = (VisionSpec::from_model_dir(&model).unwrap(), SafetensorsStore::open(&model).unwrap());
+        let mut host = HostVision::load(&store, &vs, 0).unwrap();
+        let records = records(&vs);
+        assert!(!records.is_empty());
+        for (name, img, want) in &records {
+            host.begin_request(img.n_tokens()).unwrap();
+            assert!(matches!(host.encode_image(img, 0, &|| false).unwrap(), HostEncodeOutcome::Completed));
+            let got = bf16s(host.embeddings_bytes_slice(0, img.n_tokens()).unwrap());
+            let c = cosines(&got, want, vs.token_row() as usize);
+            eprintln!("{name}: cosine mean {:.6} lowest {:.6}", c[0], c[1]);
+            assert!(c[0] > 0.99, "{name}: {c:?}");
+        }
+    }
+
+    /// The on-card encoder against the host one and, with `GAUDIUM_VISION_REF_DIR`, against the reference
+    /// rows. Needs the variables of [`input`], `GAUDIUM_KERNELS`, `GAUDIUM_H6` and the card.
     #[test]
     #[ignore = "needs the card"]
     fn card_encoder_matches_the_host() {
@@ -285,6 +322,12 @@ mod tests {
             let run = [&images[0], &images[1], &images[0]];
             let card = QwenVision::load(session, &kernels, &store, &vs, tower).unwrap();
             let got = card.encode(session, &run, &|| false).unwrap().unwrap();
+            let records = if std::env::var_os("GAUDIUM_VISION_REF_DIR").is_some() { records(&vs) } else { Vec::new() };
+            for (name, img, want) in &records {
+                let c = cosines(&card.encode(session, &[img], &|| false).unwrap().unwrap()[0], want, width);
+                eprintln!("{name}: cosine to the reference mean {:.6} lowest {:.6}", c[0], c[1]);
+                worst.push(c[0]);
+            }
             card.release(session);
             let mut host = Encoder::Host(Box::new(HostVision::load(&store, &vs, 0).unwrap()));
             let want = host.encode(session, &run[..2], &|| false).unwrap();

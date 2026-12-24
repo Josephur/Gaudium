@@ -58,9 +58,46 @@ pub struct SlotSpecConfig {
 }
 
 impl SlotSpecConfig {
-    /// Whether the slots are lanes of a one-lane load's layout ([`RowsPlan::build_paired_ctx`]).
+    /// Whether the slots are lanes of a one-lane load's layout ([`RowsPlan::build_shared_ctx`]).
     pub(in super::super) fn paired(&self) -> bool {
         self.ring == RING
+    }
+}
+
+/// The own parts of the lanes of a shared step: one every `stride` bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Parts {
+    /// From the first lane's part to the end of the last's.
+    all: Span,
+    stride: u64,
+    bytes: u64,
+}
+
+impl Parts {
+    /// The parts of `lanes` lanes in `all`, each `bytes` long.
+    // TODO(rusty-bends-overhaul): the parts are disjoint, aligned and inside `all`.
+    pub(in super::super) fn new(all: Span, lanes: u64, bytes: u64) -> Result<Self> {
+        let stride = all.bytes().checked_sub(bytes).filter(|_| lanes > 0).map(|rest| if lanes == 1 { bytes } else { rest / (lanes - 1) });
+        match stride {
+            Some(stride)
+                if bytes > 0
+                    && stride >= bytes
+                    && (lanes - 1) * stride + bytes == all.bytes()
+                    && all.address().is_multiple_of(CACHE_LINE)
+                    && stride.is_multiple_of(CACHE_LINE) =>
+            {
+                Ok(Self { all, stride, bytes })
+            }
+            _ => Err("invalid parts of the lanes".into()),
+        }
+    }
+
+    pub(in super::super) fn len(&self) -> u64 {
+        (self.all.bytes() - self.bytes) / self.stride + 1
+    }
+
+    pub(in super::super) fn get(&self, lane: usize) -> Result<Span> {
+        self.all.subspan(lane as u64 * self.stride, self.bytes).map_err(|e| format!("no part of lane {lane}: {e}"))
     }
 }
 
@@ -264,16 +301,17 @@ impl Layout {
         out.into_iter().map(|(_, at, n)| (at, n)).collect()
     }
 
-    /// The recurrent state an even step reads at slot 0 behind a committed tile, `(offset, bytes)`,
-    /// one kind after the other: of the convolution states, which are rings of rows, the first row.
+    /// The recurrent state a step of either parity reads at slot 0 behind a committed tile,
+    /// `([offsets], bytes)`, one kind after the other: of the convolution states, which are rings of
+    /// rows, the first row.
     // TODO(rusty-bends-overhaul): with nothing to replay a step reads no other state.
-    pub(in super::super) fn committed_state(&self) -> Vec<(u64, u64)> {
+    pub(in super::super) fn committed_state(&self) -> Vec<([u64; 2], u64)> {
         let mut out: Vec<_> = self
             .pairs
             .iter()
-            .filter_map(|(name, [even, _])| match split_layer(name)?.1 {
-                "S" => Some(("S", even.offset, even.bytes)),
-                kind @ ("cs" | "ps") => Some((kind, even.offset, even.bytes / RING)),
+            .filter_map(|(name, [even, odd])| match split_layer(name)?.1 {
+                "S" => Some(("S", [even.offset, odd.offset], even.bytes)),
+                kind @ ("cs" | "ps") => Some((kind, [even.offset, odd.offset], even.bytes / RING)),
                 _ => None,
             })
             .collect();
@@ -465,16 +503,14 @@ fn step(spec: &ModelSpec, rows: u64, ctx: u64) -> GraphBuilder {
     gb
 }
 
-fn two_slot_step(spec: &ModelSpec, slot_rows: u64, ctx: u64, ring: u64) -> GraphBuilder {
-    let mut gb = GraphBuilder::new(format!(
-        "direct_q4_replay_B{TWO_SLOT_LANES}_W{slot_rows}_{slot_rows}"
-    ));
+fn slots_step(spec: &ModelSpec, lanes: u64, slot_rows: u64, ctx: u64, ring: u64) -> GraphBuilder {
+    let mut gb = GraphBuilder::new(format!("direct_q4_replay_B{lanes}_W{slot_rows}"));
     graphs::append_q4_spec_trunk_verify_slots_split_head(
         &mut gb,
         spec,
         ctx,
         ctx / KV_CHUNK,
-        &[slot_rows, slot_rows],
+        &vec![slot_rows; lanes as usize],
         ring,
         true,
         true,
@@ -1546,26 +1582,25 @@ impl RowsPlan {
                 "unsupported Direct two-slot width {slot_rows} rows/slot (expected 1 or 4)"
             ));
         }
-        Self::two_slots(spec, slot_rows, max_ctx, None)
+        Self::slots(spec, TWO_SLOT_LANES, slot_rows, max_ctx, None)
     }
 
-    /// One verify step of `slot_rows` rows for each of two lanes of a load whose one-lane layout is
+    /// One verify step of `slot_rows` rows for each of `lanes` lanes of a load whose one-lane layout is
     /// `one`: the trunk runs once over the packed rows, and each slot has the caches, states and step
     /// I/O of its own lane, laid out as in `one` ([`Self::bind_lanes`]).
     // TODO(rusty-bends-overhaul): every slot tensor is a tensor of the one-lane step of `slot_rows`
     // rows, with its size and at its place, so a lane goes from one step to the other between tokens.
-    pub(in super::super) fn build_paired_ctx(spec: &ModelSpec, slot_rows: u64, max_ctx: u64, one: &Layout) -> Result<Self> {
-        if !matches!(slot_rows, 2 | 4) || !(KV_CHUNK..=MAX_CTX).contains(&max_ctx) || !max_ctx.is_multiple_of(KV_CHUNK) {
-            return Err(format!("no step of two lanes with {slot_rows} rows each at {max_ctx} positions"));
+    pub(in super::super) fn build_shared_ctx(spec: &ModelSpec, lanes: u64, slot_rows: u64, max_ctx: u64, one: &Layout) -> Result<Self> {
+        let packed = lanes.checked_mul(slot_rows).filter(|r| lanes > 1 && lanes.is_power_of_two() && *r <= 64);
+        if packed.is_none() || !matches!(slot_rows, 1 | 2 | 4) || !(KV_CHUNK..=MAX_CTX).contains(&max_ctx) || !max_ctx.is_multiple_of(KV_CHUNK) {
+            return Err(format!("no step of {lanes} lanes with {slot_rows} rows each at {max_ctx} positions"));
         }
-        Self::two_slots(spec, slot_rows, max_ctx, Some(one))
+        Self::slots(spec, lanes, slot_rows, max_ctx, Some(one))
     }
 
-    /// The step of two slots, whose layout is its own or, with `one`, that of two lanes.
-    fn two_slots(spec: &ModelSpec, slot_rows: u64, max_ctx: u64, one: Option<&Layout>) -> Result<Self> {
-        let rows = TWO_SLOT_LANES
-            .checked_mul(slot_rows)
-            .ok_or("two-slot row count overflow")?;
+    /// The step of several slots, whose layout is its own or, with `one`, that of as many lanes.
+    fn slots(spec: &ModelSpec, lanes: u64, slot_rows: u64, max_ctx: u64, one: Option<&Layout>) -> Result<Self> {
+        let rows = lanes.checked_mul(slot_rows).ok_or("slot row count overflow")?;
         let own_widths = [slot_rows];
         let (ring, widths) = if one.is_some() { (RING, &own_widths[..]) } else { (TWO_SLOT_RING, &TWO_SLOT_WIDTHS[..]) };
         // Validate the measured routed BF16 Qwen4-35B-A3B geometry and pull the
@@ -1587,7 +1622,7 @@ impl RowsPlan {
 
         let mut own = None;
         for &w in widths {
-            let g = two_slot_step(spec, w, max_ctx, ring);
+            let g = slots_step(spec, lanes, w, max_ctx, ring);
             for (name, _, _, bytes) in g.persistent_tensor_specs() {
                 if crate::engine::mme_moe::is_mme_wave_ctrl_tensor(&name) {
                     continue;
@@ -1704,7 +1739,7 @@ impl RowsPlan {
         if one.is_some() {
             // The tokens a lane's rows predict: an activation of a one-lane step too.
             // TODO(rusty-bends-overhaul): each lane's predictions have lines no activation has.
-            for j in 0..TWO_SLOT_LANES {
+            for j in 0..lanes {
                 let r = Region { offset: scratch_bytes.next_multiple_of(CACHE_LINE), bytes: 4 * slot_rows };
                 scratch_bytes = r.offset + CACHE_LINE;
                 activations.insert(format!("s{j}_tokens"), r);
@@ -1715,9 +1750,9 @@ impl RowsPlan {
 
         let mut layout = Layout::default();
         if let Some(one) = one {
-            // (the second lane's part behind the first's: `bind` alone has it there)
+            // (the other lanes' parts behind the first's: `bind` alone has them there)
             layout = one.clone();
-            layout.bytes += one.own_bytes();
+            layout.bytes += (lanes - 1) * one.own_bytes();
         } else {
             layout.weights = layout.fixed(src.weights)?;
             layout.kv = layout.fixed(src.kv)?;
@@ -1735,7 +1770,7 @@ impl RowsPlan {
         }
 
         let cfg = SlotSpecConfig {
-            lanes: TWO_SLOT_LANES,
+            lanes,
             slot_rows,
             ring,
         };
@@ -1805,15 +1840,17 @@ impl RowsPlan {
             }
         }
         plan.stage_fp8()?;
-        let expected_pairs = usize::try_from(TWO_SLOT_LANES).unwrap() * (30 * 5 + 1);
-        let expected_attn = usize::try_from(TWO_SLOT_LANES).unwrap() * 10 * 3;
-        let expected_routed = 40 * 2 * usize::try_from(8 * rows).unwrap();
+        let expected_pairs = usize::try_from(lanes).unwrap() * (30 * 5 + 1);
+        let expected_attn = usize::try_from(lanes).unwrap() * 10 * 3;
+        // (eight experts a row, and never more slots than the routes have)
+        let slots = (8 * rows).min(u64::from(LIST_TILES) * super::super::multi::route_batches(rows));
+        let expected_routed = 40 * 2 * usize::try_from(slots).unwrap();
         if (one.is_none() && plan.layout.pairs() != expected_pairs)
             || plan.attention.len() != expected_attn
             || plan.routed != expected_routed
         {
             return Err(format!(
-                "incomplete two-slot replay plan: pairs={}/{expected_pairs}, attn={}/{expected_attn}, routed={}/{expected_routed}",
+                "incomplete plan of a step of {lanes} slots: pairs={}/{expected_pairs}, attn={}/{expected_attn}, routed={}/{expected_routed}",
                 plan.layout.pairs(),
                 plan.attention.len(),
                 plan.routed
@@ -2147,11 +2184,7 @@ impl RowsPlan {
         }
         let own = model.subspan(self.layout.weights, self.layout.own_bytes()).map_err(|e| e.to_string())?;
         let lanes = match self.slot_spec {
-            Some(cfg) if cfg.paired() => {
-                let half = own.bytes() / 2;
-                let part = |j: u64| own.subspan(j * half, half).map(|s| (s, false)).map_err(|e| e.to_string());
-                Some([part(0)?, part(1)?])
-            }
+            Some(cfg) if cfg.paired() => Some(Parts::new(own, cfg.lanes, own.bytes() / cfg.lanes)?),
             _ => None,
         };
         Ok(RowsBindings {
@@ -2169,28 +2202,24 @@ impl RowsPlan {
         })
     }
 
-    /// The bindings of a paired step whose slots are the lanes with these own parts, each a one-lane
-    /// layout's bytes behind its weights, and with the parity each lane's next step has.
+    /// The bindings of a shared step whose slots are the lanes with these own parts, each a one-lane
+    /// layout's bytes behind its weights. The lanes' states are all on the side of the step's parity.
     // TODO(rusty-bends-overhaul): the parts are disjoint, and a slot's tensors lie in its lane's.
-    pub(in super::super) fn bind_lanes(&self, model: Span, owns: [Span; 2], odd: [bool; 2], scratch: Span) -> Result<RowsBindings<'_>> {
-        let bytes = self.layout.own_bytes() / 2;
-        if self.slot_spec.is_none_or(|cfg| !cfg.paired())
-            || owns.iter().any(|o| o.bytes() != bytes || !o.address().is_multiple_of(CACHE_LINE) || o.overlaps(scratch))
-            || owns[0].overlaps(owns[1])
+    pub(in super::super) fn bind_lanes(&self, model: Span, lanes: Parts, scratch: Span) -> Result<RowsBindings<'_>> {
+        let weights = model.subspan(0, self.layout.weights).map_err(|e| e.to_string())?;
+        if self.slot_spec.is_none_or(|cfg| !cfg.paired() || cfg.lanes != lanes.len() || lanes.bytes != self.layout.own_bytes() / cfg.lanes)
+            || lanes.all.overlaps(scratch)
+            || lanes.all.overlaps(weights)
             || model.overlaps(scratch)
             || !scratch.address().is_multiple_of(CACHE_LINE)
         {
-            return Err("invalid storage of two lanes".into());
-        }
-        let weights = model.subspan(0, self.layout.weights).map_err(|e| e.to_string())?;
-        if owns.iter().any(|o| o.overlaps(weights)) {
-            return Err("a lane's part overlaps the weights".into());
+            return Err("invalid storage of the lanes of a step".into());
         }
         Ok(RowsBindings {
             plan: self,
             model: weights,
-            own: owns[0],
-            lanes: Some([(owns[0], odd[0]), (owns[1], odd[1])]),
+            own: lanes.get(0)?,
+            lanes: Some(lanes),
             scratch: scratch.subspan(0, self.scratch_bytes).map_err(|e| e.to_string())?,
             sram: None,
             moved: None,
@@ -2246,8 +2275,8 @@ pub struct RowsBindings<'a> {
     model: Span,
     /// Everything of the layout behind its weights: what a step writes and keeps.
     own: Span,
-    /// The own part and the parity of each slot's lane in a paired step (`own` is the first's or both).
-    lanes: Option<[(Span, bool); 2]>,
+    /// The own part of each slot's lane in a shared step (`own` is the first's or all of them).
+    lanes: Option<Parts>,
     scratch: Span,
     sram: Option<Span>,
     /// Tensors that lie elsewhere than the plan has them ([`Self::moved`]).
@@ -2262,12 +2291,12 @@ impl<'a> RowsBindings<'a> {
 }
 
 impl RowsBindings<'_> {
-    /// Whether these are of a step that two lanes share.
+    /// Whether these are of a step that lanes share.
     pub(in super::super) fn paired(&self) -> bool {
         self.lanes.is_some()
     }
     pub(in crate::engine::qwen4::direct) fn disjoint(&self, s: Span) -> bool {
-        !s.overlaps(self.model) && !s.overlaps(self.own) && self.lanes.iter().flatten().all(|l| !s.overlaps(l.0)) && !s.overlaps(self.scratch) && self.sram.is_none_or(|c| !s.overlaps(c))
+        !s.overlaps(self.model) && !s.overlaps(self.own) && self.lanes.is_none_or(|l| !s.overlaps(l.all)) && !s.overlaps(self.scratch) && self.sram.is_none_or(|c| !s.overlaps(c))
     }
     /// Two activations of the step that lie one behind the other, as one span.
     // TODO(rusty-bends-overhaul): the span is exactly the bytes of the two.
@@ -2343,10 +2372,9 @@ impl RowsBindings<'_> {
             };
         }
         if let (Some(lanes), Some((j, rest))) = (self.lanes, crate::core::lanes::slot_bound(name)) {
-            let &(own, odd) = lanes.get(j).ok_or_else(|| format!("no lane of {name}"))?;
-            let lane = Self { own, lanes: None, ..*self };
+            let lane = Self { own: lanes.get(j)?, lanes: None, ..*self };
             return match classify_step(of_one_lane(rest)) {
-                (BufKind::Pair { pair, side }, _) => lane.pair(&pair, side, parity ^ odd, bytes),
+                (BufKind::Pair { pair, side }, _) => lane.pair(&pair, side, parity, bytes),
                 (_, planned) => lane.fixed(&planned, bytes),
             }
             .map_err(|e| format!("{name} of {bytes} bytes: {e}"));

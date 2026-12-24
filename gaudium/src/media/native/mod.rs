@@ -16,13 +16,17 @@ mod regs;
 mod thunk;
 mod track;
 mod vcmd;
+mod vp9;
+mod vp9_header;
+mod vp9_probs;
+mod vp9_tables;
 
 use std::collections::VecDeque;
 use std::ffi::c_int;
 use std::os::fd::OwnedFd;
 use std::sync::{Arc, Condvar, Mutex};
 
-use self::mem::{DmaBuf, Span};
+use self::mem::{DmaBuf, Memory, Span};
 use self::picture::{Raster, Shape, Window, MAX_SIDE};
 use self::regs::Regs;
 use self::thunk::Thunk;
@@ -38,7 +42,7 @@ const STREAM_PAD: usize = 512;
 
 /// The decoder cores of one open card.
 pub struct NativeVdec {
-    thunk: Arc<Thunk>,
+    mem: Arc<Memory>,
     idle: Mutex<Vec<Core>>,
     returned: Condvar,
     cores: usize,
@@ -77,15 +81,15 @@ impl NativeVdec {
     }
 
     fn with(thunk: Thunk, mask: u32) -> Result<Self, String> {
-        let thunk = Arc::new(thunk);
+        let mem = Arc::new(Memory::new(thunk));
         let mut idle = Vec::new();
         for i in (0..32).filter(|i| mask >> i & 1 == 1) {
-            idle.push(Core::open(&thunk, i)?);
+            idle.push(Core::open(&mem, i)?);
         }
         if idle.is_empty() {
             return Err("no decoder core is enabled".into());
         }
-        Ok(Self { thunk, cores: idle.len(), idle: Mutex::new(idle), returned: Condvar::new() })
+        Ok(Self { mem, cores: idle.len(), idle: Mutex::new(idle), returned: Condvar::new() })
     }
 
     /// Uses the open card that `fd`, a descriptor of its own, refers to.
@@ -99,7 +103,7 @@ impl NativeVdec {
 
     /// Whether a core did not stop. Nothing is decoded on this open card any more.
     pub fn failed(&self) -> bool {
-        self.thunk.is_lost()
+        self.mem.thunk.is_lost()
     }
 
     fn core(&self) -> Loan<'_> {
@@ -110,6 +114,11 @@ impl NativeVdec {
             }
             idle = self.returned.wait(idle).unwrap();
         }
+    }
+
+    /// What the first free core says it was built with (words 50 to 57 of its registers).
+    pub fn features(&self) -> Result<[u32; 8], String> {
+        self.core().core.as_mut().unwrap().features()
     }
 
     /// Runs empty command buffers on every core, one core after the other.
@@ -161,18 +170,13 @@ struct Coded {
 }
 
 impl Host {
-    fn thunk(&self) -> &Arc<Thunk> {
-        &self.dev.thunk
+    fn mem(&self) -> &Arc<Memory> {
+        &self.dev.mem
     }
 
     /// Asked before the memory for pictures of a new size is taken.
-    fn check_size(&self, s: &Shape) -> Result<(), String> {
-        match self.most {
-            Some((w, h)) if s.width > w || s.height > h => {
-                Err(format!("the stream's pictures are {}x{} pixels, the file allows {w}x{h}", s.width, s.height))
-            }
-            _ => Ok(()),
-        }
+    fn check_size(&self, s: &Shape, codec: &str, above: u32) -> Result<(), String> {
+        s.check(codec, above, self.most)
     }
 
     /// Puts the units of one picture in memory, each behind a start code.
@@ -195,7 +199,7 @@ impl Host {
         }
         if self.stream.as_ref().is_none_or(|b| b.len() < len + STREAM_PAD) {
             self.stream = None;
-            self.stream = Some(DmaBuf::new(&self.dev.thunk, (len + STREAM_PAD).next_multiple_of(1 << 20))?);
+            self.stream = Some(DmaBuf::new(&self.dev.mem, (len + STREAM_PAD).next_multiple_of(1 << 20))?);
         }
         let b = self.stream.as_mut().unwrap().bytes_mut();
         b[len..len + STREAM_PAD].fill(0);
@@ -206,7 +210,7 @@ impl Host {
     fn tables(&mut self, len: usize) -> Result<&mut DmaBuf, String> {
         assert!(len <= TABLE_ROOM);
         if self.tables.is_none() {
-            self.tables = Some(DmaBuf::new(&self.dev.thunk, TABLE_ROOM + SCALER_ROOM)?);
+            self.tables = Some(DmaBuf::new(&self.dev.mem, TABLE_ROOM + SCALER_ROOM)?);
         }
         Ok(self.tables.as_mut().unwrap())
     }
@@ -216,7 +220,7 @@ impl Host {
         let len = len.next_multiple_of(4096);
         if self.edges.as_ref().is_none_or(|b| b.len() < 3 * len) {
             self.edges = None;
-            self.edges = Some(DmaBuf::new(&self.dev.thunk, 3 * len)?);
+            self.edges = Some(DmaBuf::new(&self.dev.mem, 3 * len)?);
         }
         let b = self.edges.as_ref().unwrap();
         Ok([b.span(0, len)?, b.span(len, len)?, b.span(2 * len, len)?])
@@ -225,21 +229,25 @@ impl Host {
     /// Adds the output picture to a register image, runs it on a free core and takes the picture
     /// if it is wanted.
     fn run(&mut self, r: &mut Regs, look: Look, pack: Option<&Packer>) -> Result<Option<MediaFrame>, String> {
-        let Look { win, depth, grey, colour } = look;
+        let raster = match self.raster.take() {
+            Some(p) if p.fits(look.win, look.depth) => p,
+            _ => Raster::new(&self.dev.mem, look.win, look.depth)?,
+        };
+        self.run_into(r, &raster, pack)?;
+        let raster = self.raster.insert(raster);
+        self.wanted.then(|| raster.frame(look.grey, look.colour)).transpose()
+    }
+
+    /// The same with the caller's own picture memory.
+    fn run_into(&mut self, r: &mut Regs, raster: &Raster, pack: Option<&Packer>) -> Result<(), String> {
         let scaler = self.tables(0)?.span(TABLE_ROOM, SCALER_ROOM)?;
-        if self.raster.as_ref().is_none_or(|p| !p.fits(win, depth)) {
-            self.raster = None;
-            self.raster = Some(Raster::new(&self.dev.thunk, win, depth)?);
-        }
-        let raster = self.raster.as_ref().unwrap();
         regs::output(r, &raster.output(scaler)?);
         let mut loan = self.dev.core();
         let status = loan.core.as_mut().unwrap().decode(r, pack)?;
         if !status.ok() {
             return Err(status.describe());
         }
-        drop(loan);
-        self.wanted.then(|| raster.frame(grey, colour)).transpose()
+        Ok(())
     }
 }
 
@@ -274,6 +282,7 @@ enum Codec {
     Jpeg,
     H264(Box<h264::Stream>),
     Hevc(Box<hevc::Stream>),
+    Vp9(Box<vp9::Stream>),
 }
 
 /// Decoder for the packets of one stream: one picture per packet, Annex B units for H.264 and HEVC.
@@ -289,7 +298,7 @@ impl NativeDecoder {
             MediaCodec::Jpeg => Codec::Jpeg,
             MediaCodec::H264 => Codec::H264(Box::new(h264::Stream::new())),
             MediaCodec::Hevc => Codec::Hevc(Box::new(hevc::Stream::new())),
-            other => return Err(MediaError::Unsupported(format!("{other:?} on the native decoder"))),
+            MediaCodec::Vp9 => Codec::Vp9(Box::new(vp9::Stream::new())),
         };
         let host = Host { dev, stream: None, tables: None, raster: None, edges: None, wanted: true, most: None, pts: 0 };
         Ok(Self { host, codec, out: Reorder::default() })
@@ -300,6 +309,7 @@ impl NativeDecoder {
             Codec::Jpeg => jpeg(&mut self.host, packet).map(Some),
             Codec::H264(s) => s.decode(&mut self.host, packet),
             Codec::Hevc(s) => s.decode(&mut self.host, packet),
+            Codec::Vp9(s) => s.decode(&mut self.host, packet),
         }
     }
 

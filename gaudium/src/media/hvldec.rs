@@ -1677,7 +1677,7 @@ impl HvldecDecoder {
             }
             MediaCodec::Vp9 => {
                 return Err(MediaError::Unsupported(
-                    "VP9 hardware decode is not yet wired in HvldecDecoder".to_string(),
+                    "VP9 video is decoded for Direct models only; send H.264 or HEVC".to_string(),
                 ));
             }
         };

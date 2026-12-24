@@ -644,41 +644,49 @@ fn a_wide_replay_step_at_the_longest_context_needs_no_scratch_of_its_own() {
     assert!(scratch(32) <= verify && scratch(64) <= verify);
 }
 
-/// A step of two lanes reads and writes each lane's own tensors where that lane's steps have them,
-/// whatever the parity of the other lane.
+/// A step that lanes share reads and writes each lane's own tensors where that lane's steps have them.
 #[test]
-fn a_paired_step_binds_each_slot_to_its_lane() {
+fn a_shared_step_binds_each_slot_to_its_lane() {
     let spec = spec_35b();
     let ctx = 2 * KV_CHUNK;
-    let one = RowsPlan::build_replay_ctx(&spec, 4, ctx).unwrap();
-    let pair = RowsPlan::build_paired_ctx(&spec, 4, ctx, &one.layout).unwrap();
-    assert!(RowsPlan::build_paired_ctx(&spec, 3, ctx, &one.layout).is_err());
-    let own = one.layout.own_bytes();
-    let model = hbm().subspan(0, one.layout.bytes() + 2 * own).unwrap();
-    let owns = [0, 1].map(|j| model.subspan(one.layout.bytes() + j * own, own).unwrap());
-    let scratch = hbm().subspan(SLAB, pair.scratch_bytes.max(one.scratch_bytes)).unwrap();
-    let alone = owns.map(|o| one.bind_lane(model, o, scratch, None).unwrap());
-    for odd in [[false, false], [false, true], [true, false], [true, true]] {
-        let both = pair.bind_lanes(model, owns, odd, scratch).unwrap();
-        let mut seen = [0; 2];
-        for name in pair.sizes.keys() {
+    let one = RowsPlan::build_replay_ctx(&spec, 64, ctx).unwrap().layout;
+    for bad in [(2, 3), (3, 2), (1, 4), (32, 4), (128, 1)] {
+        assert!(RowsPlan::build_shared_ctx(&spec, bad.0, bad.1, ctx, &one).is_err(), "{bad:?}");
+    }
+    let own = one.own_bytes();
+    for (lanes, rows) in [(2, 1), (2, 4), (4, 1), (4, 2), (4, 4), (8, 4), (16, 4)] {
+        let shared = RowsPlan::build_shared_ctx(&spec, lanes, rows, ctx, &one).unwrap();
+        // (its kernels, products and routes are those of a step the engine can lower)
+        assert!(crate::engine::qwen4::direct::multi::route_bytes(&shared).unwrap() > 0);
+        // the parts of the lanes, with other bytes between them
+        let stride = own + 4 * CACHE_LINE;
+        let model = hbm().subspan(0, one.bytes() + lanes * stride).unwrap();
+        let parts = Parts::new(model.subspan(one.bytes(), (lanes - 1) * stride + own).unwrap(), lanes, own).unwrap();
+        assert_eq!(parts.len(), lanes);
+        let alone = RowsPlan::build_replay_ctx(&spec, rows, ctx).unwrap();
+        let scratch = hbm().subspan(SLAB, shared.scratch_bytes.max(alone.scratch_bytes)).unwrap();
+        let all = shared.bind_lanes(model, parts, scratch).unwrap();
+        let mut seen = vec![0; lanes as usize];
+        for name in shared.sizes.keys() {
             let Some((j, rest)) = crate::core::lanes::slot_bound(name) else { continue };
+            let part = model.subspan(one.bytes() + j as u64 * stride, own).unwrap();
+            assert_eq!(parts.get(j).unwrap(), part);
             if rest == "tokens" {
                 // (scratch in either step)
-                let at = both.tensor(name, false).unwrap();
-                assert!(at.bytes() == 16 && at.overlaps(scratch) && !owns.iter().any(|o| o.overlaps(at)), "{name}");
-                assert!(pair.activations.iter().all(|(n, _)| n == name || !both.tensor(n, false).unwrap().overlaps(at)), "{name}");
+                let at = all.tensor(name, false).unwrap();
+                assert!(at.bytes() == 4 * rows && at.overlaps(scratch) && !model.overlaps(at), "{name}");
+                assert!(shared.activations.iter().all(|(n, _)| n == name || !all.tensor(n, false).unwrap().overlaps(at)), "{name}");
                 continue;
             }
-            assert_eq!(both.tensor(name, false).unwrap(), alone[j].tensor(of_one_lane(rest), odd[j]).unwrap(), "{name} {odd:?}");
+            let lane = alone.bind_lane(model, part, scratch, None).unwrap();
+            for odd in [false, true] {
+                assert_eq!(all.tensor(name, odd).unwrap(), lane.tensor(of_one_lane(rest), odd).unwrap(), "{name} {odd}");
+            }
             seen[j] += 1;
         }
-        assert!(seen[0] == seen[1] && seen[0] > 300, "{seen:?}");
+        assert!(seen.iter().all(|&n| n == seen[0] && n > 300), "{seen:?}");
+        assert!(parts.get(lanes as usize).is_err());
+        assert!(shared.bind_lanes(model, Parts::new(model.subspan(one.bytes(), own).unwrap(), 1, own).unwrap(), scratch).is_err());
     }
-    assert!(pair.bind_lanes(model, [owns[0]; 2], [false; 2], scratch).is_err());
-    // (its kernels, products and routes are those of a step the engine can lower)
-    for rows in [2, 4] {
-        let pair = RowsPlan::build_paired_ctx(&spec, rows, ctx, &one.layout).unwrap();
-        assert!(crate::engine::qwen4::direct::multi::route_bytes(&pair).unwrap() > 0);
-    }
+    assert!(Parts::new(hbm().subspan(0, 3 * own).unwrap(), 4, own).is_err());
 }

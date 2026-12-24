@@ -296,6 +296,29 @@ pub(crate) fn direct_ple_requested_bytes(model_dir: &Path, ple_tier: Option<PleT
     tier.direct_requested_bytes(total_bytes)
 }
 
+/// Shares host memory between this Direct worker's PLE table and saved prompts via
+/// `direct_host::tell`, falling back `auto` to `nvme` when the shared policy keeps the table on
+/// disk. Returns a borrowed or adjusted `EngineConfig` to send to the worker.
+pub(crate) fn tell_worker_ple<'a>(
+    cmd: &mut std::process::Command,
+    cfg: &'a crate::engine::EngineConfig,
+    is_qwen4: bool,
+) -> std::borrow::Cow<'a, crate::engine::EngineConfig> {
+    let ple_bytes = if is_qwen4 {
+        direct_ple_requested_bytes(&cfg.model_dir, cfg.ple_tier)
+    } else {
+        0
+    };
+    let ple_fits = crate::engine::direct_host::tell(cmd, cfg.host_cache.as_ref(), ple_bytes);
+    if is_qwen4 && ple_bytes > 0 && !ple_fits && cfg.ple_tier.unwrap_or_default().is_auto() {
+        let mut owned = cfg.clone();
+        owned.ple_tier = "nvme".parse().ok();
+        std::borrow::Cow::Owned(owned)
+    } else {
+        std::borrow::Cow::Borrowed(cfg)
+    }
+}
+
 /// Validates `--ple-tier` for a Direct Qwen4 model directory before opening the card.
 /// Refuses unsupported HBM tiers and any explicit RAM request that exceeds available host/cgroup
 /// memory after prompt-cache and OS headroom reserves. Never fails for `auto` or `nvme`.
@@ -789,7 +812,7 @@ impl Qwen4Ple {
         let total_bytes = self
             .resident_bytes()
             .ok_or("PLE resident table size overflow")?;
-        let mem = HostMemory::read();
+        let mem = super::qwen4_ple_ram::host_memory();
         let ram_free = ple_storage::direct_ram_available(&mem, prefix_reserve);
         let reserve = ple_storage::direct_reserved_bytes(&mem, prefix_reserve);
         let plan = tier.direct_plan(total_bytes, ram_free, reserve, &mem.describe())?;
@@ -1147,18 +1170,7 @@ impl Qwen4Ple {
         dst: &mut [u8],
         f32_buf: &mut [u8],
     ) -> Result<(), String> {
-        match self.dtype {
-            RowDtype::Bf16 => self.files[file]
-                .read_exact_at(dst, at)
-                .map_err(|e| format!("PLE row {row} (shard {shard}): {e}")),
-            RowDtype::F32 => {
-                self.files[file]
-                    .read_exact_at(f32_buf, at)
-                    .map_err(|e| format!("PLE row {row} (shard {shard}): {e}"))?;
-                f32_row_to_bf16(f32_buf, dst);
-                Ok(())
-            }
-        }
+        read_row_bf16_at(&self.files[file], self.dtype, at, row, shard, dst, f32_buf)
     }
 
     /// Writes the `[tokens.len(), ple_embed_dim]` BF16 embedding rows of `tokens` following the
@@ -1224,6 +1236,30 @@ impl PleAhead {
     // rows read ahead for equal ones are the rows a lookup returns now.
     pub(super) fn matching(self, ctx: &PleContext, tokens: &[i32]) -> Option<Vec<u8>> {
         (self.ctx == *ctx && self.tokens == tokens).then_some(self.rows)
+    }
+}
+
+/// Reads one PLE row from `file` at byte offset `at` into canonical BF16 bytes in `dst`,
+/// converting from F32 via `f32_buf` when `dtype == RowDtype::F32`.
+pub(crate) fn read_row_bf16_at(
+    file: &File,
+    dtype: RowDtype,
+    at: u64,
+    row: u64,
+    shard: u64,
+    dst: &mut [u8],
+    f32_buf: &mut [u8],
+) -> Result<(), String> {
+    match dtype {
+        RowDtype::Bf16 => file
+            .read_exact_at(dst, at)
+            .map_err(|e| format!("PLE row {row} (shard {shard}): {e}")),
+        RowDtype::F32 => {
+            file.read_exact_at(f32_buf, at)
+                .map_err(|e| format!("PLE row {row} (shard {shard}): {e}"))?;
+            f32_row_to_bf16(f32_buf, dst);
+            Ok(())
+        }
     }
 }
 

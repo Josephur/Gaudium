@@ -12,9 +12,10 @@
 //!   lane, and a prompt starts from a slot of zeros.
 //! - **Idle lanes** write a row behind the ones they keep (`parked`).
 //!
-//! With a drafter there is no batched step. Each lane has the verify steps and the drafter of a
-//! one-lane load, bound to its own copy of all that lies behind the weights ([`Apart`]). Two lanes that
-//! write share a verify step over the rows of both, on those same copies; one alone takes its own.
+//! With a drafter each lane has a copy of all that lies behind the weights of a one-lane load
+//! ([`Apart`]). Lanes that write together share a verify step of the same number of rows each; one
+//! that writes alone takes a one-lane load's steps, bound to its copy, as far as the command pages
+//! hold them for every lane.
 use super::*;
 use crate::engine::{
     direct_batch_pick::{HostRows, Lane as ServerLane},
@@ -26,7 +27,7 @@ use crate::engine::{
     qwen4::KV_CHUNK,
     EngineConfig, GenParams,
 };
-use crate::engine::qwen4::direct::planner::{Layout, RING};
+use crate::engine::qwen4::direct::planner::{Layout, Parts, RING};
 use crate::verified::{q4_pair_slot, HbmCat};
 use std::time::Duration;
 
@@ -37,7 +38,7 @@ const CHUNKS: u64 = 16;
 enum Decode {
     /// In one step of a row a lane, whose layout stands on that of the prompt programs.
     Together(Box<RowsPlan>),
-    /// In verify steps of a lane, or of two on the same caches.
+    /// In verify steps of all lanes, or of one on the same caches.
     Apart(Apart),
 }
 
@@ -45,10 +46,11 @@ enum Decode {
 /// then lane by lane a copy of all behind the layout's weights with a drafter's own part.
 struct Apart {
     max_ctx: u64,
+    /// Parts for lanes: as many as a shared step has.
+    slots: usize,
     /// Bytes of the drafter: its weights, the own part of one lane, what the lanes share.
     drafter: [u64; 3],
-    /// The verify steps two lanes share, on the caches of both ([`RowsPlan::build_paired_ctx`]; none
-    /// with more lanes than two, whose own steps take the command pages).
+    /// The verify steps the lanes share, on the caches of all ([`RowsPlan::build_shared_ctx`]).
     shared: Vec<RowsPlan>,
 }
 
@@ -63,6 +65,12 @@ impl Apart {
     fn lane(&self, one: &Layout, model: Span, lane: usize) -> Result<[Span; 2]> {
         let at = self.at(one, lane);
         Ok([model.subspan(at, one.own_bytes())?, model.subspan(at + one.own_bytes(), self.drafter[1])?])
+    }
+
+    /// The own parts of all lanes, each without that of its drafter.
+    fn parts(&self, one: &Layout, model: Span) -> Result<Parts> {
+        let bytes = self.at(one, self.slots) - self.drafter[1] - self.at(one, 0);
+        Ok(Parts::new(model.subspan(self.at(one, 0), bytes)?, self.slots as u64, one.own_bytes())?)
     }
 
     /// The own part of the staging's drafter.
@@ -128,7 +136,7 @@ impl LanePlan {
     fn layout_bytes(&self, one: &Layout) -> u64 {
         match &self.decode {
             Decode::Together(step) => step.layout.bytes(),
-            Decode::Apart(apart) => apart.at(one, self.lanes),
+            Decode::Apart(apart) => apart.at(one, apart.slots),
         }
     }
 
@@ -141,14 +149,13 @@ impl LanePlan {
     }
 
     /// The state of the staging, and where a step of either parity of lane `lane` reads it
-    /// ([`Layout::lane_state`]). Lanes that decode apart start on side 0, whatever the parity of the
-    /// others.
+    /// ([`Layout::lane_state`]).
     fn lane_state(&self, one: &Layout, lane: usize) -> Result<Vec<(u64, [u64; 2], u64)>> {
         Ok(match &self.decode {
             Decode::Together(step) => step.layout.lane_state(one, lane)?,
             Decode::Apart(apart) => {
                 let part = apart.at(one, lane);
-                let own = one.committed_state().into_iter().map(|(at, n)| (at, [part + at - one.weights; 2], n));
+                let own = one.committed_state().into_iter().map(|(at, n)| (at[0], at.map(|at| part + at - one.weights), n));
                 own.chain([(one.bytes(), [part + one.own_bytes(); 2], apart.drafter[1])]).collect()
             }
         })
@@ -175,7 +182,7 @@ impl LanePlan {
                 [all.kv - one.kv, all.recurrent - one.recurrent, all.step_io - one.step_io, 0]
             }
             Decode::Apart(apart) => {
-                let n = self.lanes as u64;
+                let n = apart.slots as u64;
                 [n * one.kv, n * one.recurrent, n * one.step_io, (n + 1) * apart.drafter[1]]
             }
         };
@@ -272,9 +279,9 @@ fn plans(spec: &ModelSpec, lanes: u64, ctx: u64, wide: bool, slots: u64, drafter
             for t in VERIFY {
                 plans.push(RowsPlan::build_replay_ctx(spec, t, ctx)?);
             }
-            let shared = SHARED.iter().filter(|_| lanes == 2);
-            let shared = shared.map(|&t| RowsPlan::build_paired_ctx(spec, t, ctx, &plans[0].layout)).collect::<std::result::Result<_, _>>()?;
-            LanePlan::of(Decode::Apart(Apart { max_ctx: ctx, drafter, shared }), &plans[0].layout, lanes as usize, slots)?
+            let shared = SHARED.iter().filter(|&&t| width * t <= RING);
+            let shared = shared.map(|&t| RowsPlan::build_shared_ctx(spec, width, t, ctx, &plans[0].layout)).collect::<std::result::Result<_, _>>()?;
+            LanePlan::of(Decode::Apart(Apart { max_ctx: ctx, slots: width as usize, drafter, shared }), &plans[0].layout, lanes as usize, slots)?
         }
     };
     let memory = |plans: &[RowsPlan], arena| Memory::of(spec, Path::new(""), None, plans, None, None, 0, Default::default(), arena, Some(&plan), 0);
@@ -312,28 +319,38 @@ fn model_spec(cfg: &EngineConfig) -> Answered<(ModelSpec, packed::Fp8Source)> {
 
 /// Rows of the steps of a lane that drafts, and the drafts they verify.
 const VERIFY: [u64; 4] = [1, 2, 4, 8];
-/// Rows of each lane in the steps two lanes share.
-const SHARED: [u64; 2] = [2, 4];
+/// The same steps, the first the last to go when the command pages do not hold all: the widest takes
+/// any drafts at little more time than a narrower one.
+const OWN: [u64; 4] = [8, 1, 2, 4];
+/// Rows of each lane in the steps the lanes share. A lane at K=0, and one at the end of its context,
+/// has a row in the first.
+const SHARED: [u64; 3] = [1, 2, 4];
 pub(in crate::engine::qwen4::direct) const DRAFTS: [u64; 3] = [1, 3, 7];
 
-/// What a lane's next verify step reads: its last token, then drafts. `drafts`: the drafter's, the last
-/// token first (empty: it has not run behind this row yet, and the step that lets it repeats the token);
-/// `best`: the rows it holds worth verifying; `widths`: the drafts the request may have; `left`: the
-/// tokens it still takes; `room`: the rows of the context behind the lane.
-// TODO(rusty-bends-overhaul): the step has 1, 2, 4 or 8 rows, starts with the last token, and ends
-// inside the context.
-fn verify_block(last: i32, drafts: &[i32], best: usize, widths: &[u64], left: usize, room: usize) -> Result<Vec<i32>> {
+/// Rows a lane wants of its next verify step. `drafts`: the drafter's, the last token first (empty: it
+/// has not run behind this row yet, and the step that lets it repeats the token); `best`: the rows it
+/// holds worth verifying; `widths`: the drafts the request may have; `left`: the tokens it still takes.
+// TODO(rusty-bends-overhaul): 1, 2, 4 or 8 rows, and one of a request that may have no drafts.
+fn wanted(drafts: &[i32], best: usize, widths: &[u64], left: usize) -> Result<usize> {
     let most = match widths {
         [] => 1,
+        // (one token more needs no drafts)
+        _ if left < 2 => 1,
         &[k] => k as usize + 1,
         _ if drafts.is_empty() => 2,
         _ => best,
     };
-    if !VERIFY.contains(&(most as u64)) || room == 0 {
-        return Err(format!("no verify step of {most} rows with {room} left").into());
+    if !VERIFY.contains(&(most as u64)) {
+        return Err(format!("no verify step of {most} rows").into());
     }
-    // (one token more needs no drafts)
-    let most = VERIFY.into_iter().map(|t| t as usize).filter(|&t| t <= most && t <= room && (t == 1 || left > 1)).max().unwrap_or(1);
+    Ok(most)
+}
+
+/// The rows a lane verifies in a step of `t`: its last token, then drafts.
+// TODO(rusty-bends-overhaul): they start with the last token and are 1, 2, 4 or 8, no more than `t`.
+fn verify_block(last: i32, drafts: &[i32], widths: &[u64], left: usize, t: usize) -> Result<Vec<i32>> {
+    // (rows the step has anyway cost nothing: they hold as many drafts as the request may have)
+    let most = wanted(drafts, t, widths, left)?.min(t);
     if most == 1 {
         return Ok(vec![last]);
     }
@@ -344,6 +361,14 @@ fn verify_block(last: i32, drafts: &[i32], best: usize, widths: &[u64], left: us
         return Err("drafts behind another token".into());
     }
     Ok(drafts[..most].to_vec())
+}
+
+/// Which of the steps of `rows` rows a lane takes when `want` are wanted and `room` are left: the
+/// narrowest that has them all, or else the widest.
+// TODO(rusty-bends-overhaul): the step ends inside the context.
+fn fitting(rows: impl Iterator<Item = usize> + Clone, want: usize, room: usize) -> Option<usize> {
+    let rows = rows.filter(|&t| t <= room);
+    rows.clone().filter(|&t| t >= want).min().or(rows.max())
 }
 
 /// The bytes of the drafter of `cfg` at its context (`None`: it has none).
@@ -441,7 +466,7 @@ enum Row {
 enum Decoder<'b> {
     /// A step of a row a lane.
     Together(Pair<'b>),
-    /// Verify steps of their own, with the drafter, and those two lanes share.
+    /// Verify steps of their own, with the drafter, and those the lanes share.
     Apart(Vec<Turn<'b>>, Vec<Pair<'b>>),
 }
 
@@ -462,9 +487,9 @@ struct Last {
     input: Vec<i32>,
     greedy: Vec<i32>,
     odd: bool,
-    /// Whether another lane shared it.
+    /// Whether it was one the lanes share.
     shared: bool,
-    /// Whether rows of the other lane's width follow this one's own.
+    /// Whether the step had more rows than this lane asked for.
     padded: bool,
 }
 
@@ -479,10 +504,8 @@ struct Lanes<'a, 'b> {
     eos: Vec<u32>,
     /// Rows of the prompt widths that loaded.
     widths: Vec<usize>,
-    /// The parity of the next step, the same for every lane.
+    /// The parity of the next step, the same for every lane that writes.
     odd: bool,
-    /// Whether the last verify step left a lane out for the side its state is on.
-    regroups: bool,
     /// Where each lane's prompt stands in the staging, and later its embedding context.
     at: Vec<Lane>,
     out: Row,
@@ -512,6 +535,11 @@ impl<'a, 'b> Lanes<'a, 'b> {
         if !loaded.contains(&RING) {
             return Err(format!("no room for the {RING}-row prompt programs beside {} lanes{}", plan.lanes, direct_lanes::pool_note(model.session.s)).into());
         }
+        let mut decoder = decoder;
+        let own = match (&plan.decode, &mut decoder) {
+            (Decode::Apart(apart), Decoder::Apart(turns, _)) => Self::own_steps(&mut model, setup, apart, turns)?,
+            _ => vec![],
+        };
         let widest = loaded.iter().copied().max().unwrap_or(RING);
         let kept = Kept { tile: RING, wide: widest / RING, slots: plan.slots, state: plan.state };
         eprintln!(
@@ -521,8 +549,8 @@ impl<'a, 'b> Lanes<'a, 'b> {
             match &plan.decode {
                 Decode::Together(step) => format!("steps of {} rows", step.rows),
                 Decode::Apart(apart) => format!(
-                    "each with verify steps of {VERIFY:?} rows and the drafter, two lanes in one step of {:?} rows",
-                    apart.shared.iter().map(|p| p.rows).collect::<Vec<_>>()
+                    "verify steps of {:?} rows a lane for all of them, of {own:?} rows for one that writes alone, and the drafter",
+                    apart.shared.iter().map(|p| p.rows / apart.slots as u64).collect::<Vec<_>>()
                 ),
             },
             kept.slots,
@@ -538,7 +566,6 @@ impl<'a, 'b> Lanes<'a, 'b> {
             widths: loaded.into_iter().map(|t| t as usize).collect(),
             at: vec![fresh; plan.lanes],
             odd: false,
-            regroups: false,
             out: Row::Step(false),
             model,
             plan,
@@ -548,38 +575,68 @@ impl<'a, 'b> Lanes<'a, 'b> {
         })
     }
 
-    /// The verify steps of every lane, and the drafter: a device for each lane, and that of the staging,
-    /// whose context programs the prompt widths bring.
+    /// The verify steps the lanes share, and the drafter: a device for each lane, and that of the
+    /// staging, whose context programs the prompt widths bring.
     fn apart(model: &mut Resident<'a, 'b>, setup: &'b Setup, plan: &LanePlan, apart: &'b Apart, libs: &[Library], store: &SafetensorsStore) -> Result<Decoder<'b>> {
         let (one, drafter) = (&setup.plans[0].layout, setup.draft.as_ref().ok_or("lanes that draft without a drafter")?);
         let s = &mut model.session;
         let span = s.buf.model.span();
         let owns = (0..plan.lanes).map(|lane| apart.lane(one, span, lane)).collect::<Result<Vec<_>>>()?;
-        let targets: Vec<Span> = owns.iter().map(|o| o[0]).collect();
-        let mut pairs: Vec<Vec<Pair<'b>>> = targets.iter().map(|_| Vec::new()).collect();
-        for (p, lib) in setup.plans.iter().zip(&setup.libraries).filter(|(p, _)| VERIFY.contains(&p.rows)) {
-            let auth = lib.authenticate(rows::Rows::new(p.rows.try_into()?)?)?;
-            let made = Pair::of_lanes(s.s, &mut s.code, s.lease, s.buf, p, &auth, false, setup.prefill_commit, &[false, true], false, &targets)
-                .map_err(|e| format!("Direct lanes T{}: {e}", p.rows))?;
-            pairs.iter_mut().zip(made).for_each(|(all, pair)| all.push(pair));
-        }
         let mut shared = Vec::new();
         for (p, lib) in apart.shared.iter().zip(libs) {
-            let auth = lib.authenticate(rows::Rows::new(p.rows.try_into()?)?)?;
-            let &[a, b] = &targets[..] else { return Err("a step of two lanes with other lanes".into()) };
-            // (the lanes of a step have one parity: `Lanes::verify`)
-            let bound = p.bind_lanes(span, [a, b], [false; 2], s.buf.scratch.span())?;
+            let free = s.s.free_command_pages();
+            let auth = lib.authenticate(rows::Rows::new(p.rows.min(8).try_into()?)?)?;
+            let bound = p.bind_lanes(span, apart.parts(one, span)?, s.buf.scratch.span())?;
             let made = Pair::of_bindings(s.s, &mut s.code, s.lease, s.buf, p, &auth, false, false, &[false, true], false, &[bound])
                 .map_err(|e| format!("Direct lanes shared T{}: {e}", p.rows))?;
             shared.extend(made);
+            eprintln!("[gaudium] Qwen4 Direct step of {} x {} rows takes {} command pages", apart.slots, p.rows / apart.slots as u64, free - s.s.free_command_pages());
         }
+        let free = s.s.free_command_pages();
         let parts: Vec<Span> = [apart.staging(one, span)?].into_iter().chain(owns.iter().map(|o| o[1])).collect();
-        let (staging, devices) = drafter.prepare_lanes(s, &parts, &pairs, &shared).map_err(|e| format!("Direct lanes DFlash2: {e}"))?;
+        let (scratch, sram) = (s.buf.scratch.span(), s.buf.sram.map(|b| b.span()));
+        let bind = |lane: usize, p: &'b RowsPlan| Ok(p.bind_lane(span, owns[lane][0], scratch, sram)?);
+        let (staging, devices) = drafter.prepare_lanes(s, &parts, &setup.plans, bind, &shared, apart.slots as u64).map_err(|e| format!("Direct lanes DFlash2: {e}"))?;
+        eprintln!("[gaudium] Qwen4 Direct drafter behind them: {} command pages", free - s.s.free_command_pages());
         s.live.set_notes("loading DFlash2 weights");
         drafter.load(s, devices.first().ok_or("a drafter of no lane")?, model.spec, store)?;
         model.draft = Proposer::Flash(Box::new(staging));
-        let turn = |(pairs, drafter)| Turn { pairs, drafter, next: Default::default(), last: Default::default() };
-        Ok(Decoder::Apart(pairs.into_iter().zip(devices).map(turn).collect(), shared))
+        let turn = |drafter| Turn { pairs: vec![], drafter, next: Default::default(), last: Default::default() };
+        Ok(Decoder::Apart(devices.into_iter().map(turn).collect(), shared))
+    }
+
+    /// The verify steps of a lane that writes alone, with their drafter: each width for every lane or
+    /// for none, as far as the command pages go. Returns the widths.
+    // TODO(rusty-bends-overhaul): a width that is left out leaves no program behind.
+    fn own_steps(model: &mut Resident<'a, 'b>, setup: &'b Setup, apart: &Apart, turns: &mut [Turn<'b>]) -> Result<Vec<u64>> {
+        let (one, drafter) = (&setup.plans[0].layout, setup.draft.as_ref().ok_or("lanes that draft without a drafter")?);
+        let Resident { session: s, draft: Proposer::Flash(staging), .. } = model else { return Err("lanes that draft without a drafter".into()) };
+        let span = s.buf.model.span();
+        let targets = (0..turns.len()).map(|lane| Ok(apart.lane(one, span, lane)?[0])).collect::<Result<Vec<_>>>()?;
+        let mut loaded = Vec::new();
+        for t in OWN {
+            let (p, lib) = setup.plans.iter().zip(&setup.libraries).find(|(p, _)| p.rows == t).ok_or("missing verify width")?;
+            let auth = lib.authenticate(rows::Rows::new(t.try_into()?)?)?;
+            let free = s.s.free_command_pages();
+            let made = Pair::of_lanes(s.s, &mut s.code, s.lease, s.buf, p, &auth, false, setup.prefill_commit, &[false, true], false, &targets).and_then(|pairs| {
+                match drafter.add_own(s, staging, turns.iter_mut().map(|t| &mut t.drafter).zip(&pairs)) {
+                    Ok(()) => Ok(pairs),
+                    Err(e) => super::super::cleanup::finish(Err(e), "release a lane's own steps", super::super::cleanup::release_all(pairs, |p| p.release(s.s))),
+                }
+            });
+            match made {
+                Ok(pairs) => {
+                    turns.iter_mut().zip(pairs).for_each(|(turn, pair)| turn.pairs.push(pair));
+                    loaded.push(t);
+                    eprintln!("[gaudium] Qwen4 Direct T{t} steps of {} lanes alone take {} command pages", targets.len(), free - s.s.free_command_pages());
+                }
+                Err(e) if short_of_pages(&e.to_string()) => {
+                    eprintln!("[gaudium] Qwen4 Direct T{t} steps of {} lanes alone: no room in the command pages ({} free), left out", targets.len(), s.s.free_command_pages());
+                }
+                Err(e) => return Err(format!("Direct lanes T{t}: {e}").into()),
+            }
+        }
+        Ok(loaded)
     }
 
     /// The lane at the start of a prompt whose first `rows` rows are read.
@@ -643,81 +700,68 @@ impl LaneEngine for Lanes<'_, '_> {
         matches!(self.decoder, Decoder::Apart(..))
     }
 
-    // Two lanes share a step when both have room for its rows and their states lie on the same side: a
-    // lane's own step changes its side, so lanes that differ do once, when the second joins.
+    // One lane alone takes its own step, several the one they share, which has as many rows of each. So
+    // the lanes that write are on one side between two rounds, and one that joins lands there.
     // TODO(rusty-bends-overhaul): the step starts at each lane's own row with its last token and ends
     // inside the context, and what the staging expects next stays with it.
-    fn verify(&mut self, asks: &[Ask<'_>]) -> Result<Vec<Verified>> {
-        let widths: Vec<Vec<u64>> = asks.iter().take(2).map(|ask| self.draft_widths(ask.params)).collect();
+    fn verify(&mut self, asks: &[Ask<'_>], parked: &[u32]) -> Result<Vec<Verified>> {
+        let widths: Vec<Vec<u64>> = asks.iter().map(|ask| self.draft_widths(ask.params)).collect();
         let Decoder::Apart(turns, steps) = &mut self.decoder else { return Err("lanes without verify steps".into()) };
-        for ask in asks.iter().take(2) {
-            if turns.len() <= ask.lane || self.at[ask.lane].pos != ask.pos {
+        let limit = self.plan.max_ctx() as usize;
+        let (mut want, mut room) = (1, limit);
+        for (ask, widths) in asks.iter().zip(&widths) {
+            let at = self.at.get(ask.lane).ok_or("no such lane")?;
+            if at.pos != ask.pos || at.odd != self.odd {
                 return Err(format!("lane {} asks for row {}, its state is behind another", ask.lane, ask.pos).into());
             }
+            let next = &turns[ask.lane].next;
+            want = want.max(wanted(&next.0, next.1, widths, ask.left)?);
+            room = room.min(limit - ask.pos);
         }
-        self.regroups = false;
-        let limit = self.plan.max_ctx() as usize;
-        let block = |ask: &Ask<'_>, turn: &Turn<'_>, widths: &[u64], best: usize| {
-            verify_block(ask.last, &turn.next.0, best.max(turn.next.1), widths, ask.left, limit - ask.pos)
-        };
         let s = &mut self.model.session;
         s.lease.before_program()?;
-        if let [a, b, ..] = asks {
-            let both = [(a, &widths[0]), (b, &widths[1])];
-            let mut inputs = both.map(|(ask, w)| block(ask, &turns[ask.lane], w, 0));
-            let mut rows = 0;
-            for input in &inputs {
-                rows = rows.max(input.as_ref().map_err(|e| e.to_string())?.len());
-            }
-            // (the narrowest shared step that has every row, or else the widest)
-            let step = steps.iter().find(|p| p.plan.rows as usize >= 2 * rows).or(steps.last());
-            let step = step.filter(|p| [a, b].iter().all(|ask| ask.pos + p.plan.rows as usize / 2 <= limit));
-            // (one step of the first lane, and their states are on one side)
-            self.regroups = step.is_some() && self.at[a.lane].odd != self.at[b.lane].odd;
-            let step = step.filter(|_| !self.regroups);
-            if let Some(step) = step {
-                let t = step.plan.rows as usize / 2;
-                // the other's rows cost a lane nothing: it verifies as many of its own drafts
-                for (input, (ask, w)) in inputs.iter_mut().zip(both) {
-                    *input = block(ask, &turns[ask.lane], w, t);
-                }
-                let mut used = [0; 2];
-                let mut full = [const { Vec::new() }; 2];
-                for (j, input) in inputs.into_iter().enumerate() {
-                    let mut input = input?;
-                    used[j] = input.len().min(t);
-                    input.resize(t, both[j].0.last);
-                    full[j] = input;
-                }
-                let [la, lb] = self.at.get_disjoint_mut([a.lane, b.lane])?;
-                let odd = la.odd;
-                let greedy = s.step_shared(step, [la, lb], [&full[0], &full[1]])?;
-                let mut out = Vec::new();
-                for (((ask, input), greedy), used) in [a, b].into_iter().zip(full).zip(greedy).zip(used) {
-                    out.push(Verified { input: input[..used].to_vec(), greedy: greedy[..used].to_vec() });
-                    let turn = &mut turns[ask.lane];
-                    turn.next = Default::default();
-                    turn.last = Last { padded: used < t, input, greedy, odd, shared: true };
-                }
-                return Ok(out);
-            }
+        let alone = match asks {
+            [ask] => fitting(turns[ask.lane].pairs.iter().map(|p| p.plan.rows as usize), want, room),
+            _ => None,
+        };
+        let of_all = self.plan.apart().ok_or("lanes without verify steps")?.slots;
+        let t = alone.or_else(|| fitting(steps.iter().map(|p| p.plan.rows as usize / of_all), want, room)).ok_or("no verify step has room")?;
+        let mut used = Vec::new();
+        let mut inputs = Vec::new();
+        for (ask, widths) in asks.iter().zip(&widths) {
+            let mut input = verify_block(ask.last, &turns[ask.lane].next.0, widths, ask.left, t)?;
+            used.push(input.len());
+            input.resize(t, ask.last);
+            inputs.push(input);
         }
-        let ask = asks.first().ok_or("a step of no lane")?;
-        let (turn, at) = (&mut turns[ask.lane], &mut self.at[ask.lane]);
-        let input = block(ask, turn, &widths[0], 0)?;
-        turn.next = Default::default();
-        let ahead = s.ahead.take();
-        std::mem::swap(&mut s.pairs, &mut turn.pairs);
-        let done = s.step(at, &input);
-        std::mem::swap(&mut s.pairs, &mut turn.pairs);
-        s.ahead = ahead;
-        let greedy = done?.tokens;
-        turn.last = Last { input: input.clone(), greedy: greedy.clone(), odd: at.odd, shared: false, padded: false };
-        Ok(vec![Verified { input, greedy }])
-    }
-
-    fn regroups(&self) -> bool {
-        self.regroups
+        let greedy = if alone.is_some() {
+            let (turn, at) = (&mut turns[asks[0].lane], &mut self.at[asks[0].lane]);
+            let ahead = s.ahead.take();
+            std::mem::swap(&mut s.pairs, &mut turn.pairs);
+            let done = s.step(at, &inputs[0]);
+            std::mem::swap(&mut s.pairs, &mut turn.pairs);
+            s.ahead = ahead;
+            vec![done?.tokens]
+        } else {
+            let step = steps.iter().find(|p| p.plan.rows as usize == of_all * t).ok_or("missing shared step")?;
+            let mut seats: Vec<Seat<'_>> = (0..of_all).map(|lane| Seat::Parked(parked.get(lane).map_or(0, |&row| row as usize))).collect();
+            for (lane, at) in self.at.iter_mut().enumerate() {
+                if let Some(j) = asks.iter().position(|ask| ask.lane == lane) {
+                    seats[lane] = Seat::Lane(at, &inputs[j]);
+                }
+            }
+            let mut all = s.step_shared(step, &mut seats, t, self.odd)?;
+            asks.iter().map(|ask| std::mem::take(&mut all[ask.lane])).collect()
+        };
+        let mut out = Vec::new();
+        for (((ask, input), greedy), used) in asks.iter().zip(inputs).zip(greedy).zip(used) {
+            out.push(Verified { input: input[..used].to_vec(), greedy: greedy[..used].to_vec() });
+            let turn = &mut turns[ask.lane];
+            turn.next = Default::default();
+            turn.last = Last { padded: used < t, input, greedy, odd: self.odd, shared: alone.is_none() };
+        }
+        self.odd = !self.odd;
+        Ok(out)
     }
 
     fn verified_row(&mut self, lane: usize, row: usize) -> Result<Vec<u8>> {
@@ -728,7 +772,7 @@ impl LaneEngine for Lanes<'_, '_> {
             let pair = pairs.iter().find(|p| p.plan.rows == rows as u64).ok_or("missing readout width")?;
             Ok(pair.bindings.tensor(name, last.odd)?)
         };
-        let logits = if last.shared { of(steps, 2 * t, &format!("s{lane}_logit_col"))? } else { of(&turn.pairs, t, "logits")? };
+        let logits = if last.shared { of(steps, self.plan.apart().map_or(0, |a| a.slots) * t, &format!("s{lane}_logit_col"))? } else { of(&turn.pairs, t, "logits")? };
         let span = request::logits_row(logits, t, row)?;
         self.read(span)
     }
@@ -824,6 +868,7 @@ impl LaneEngine for Lanes<'_, '_> {
         if let Decoder::Apart(turns, _) = &mut self.decoder {
             // (the control word of its own steps is another lane's prompt's or older)
             self.at[lane].device_rp_first = None;
+            self.at[lane].odd = self.odd;
             turns[lane].next = Default::default();
         }
         Ok(())
@@ -1135,14 +1180,14 @@ mod tests {
     #[test]
     fn lanes_that_draft_share_the_weights_alone() {
         let drafter = [1200 << 20, 12 << 20, 21 << 20];
-        for (spec, lanes, ctx, slots) in [(fp8(true), 2, 131_072, 3), (fp8(false), 4, 8192, 1)] {
+        for (spec, lanes, ctx, slots) in [(fp8(true), 2, 131_072, 3), (fp8(false), 4, 8192, 1), (spec(), 7, 8192, 0)] {
             let (widths, plan, memory) = plans(&spec, lanes, ctx, true, slots, Some(drafter)).unwrap();
             assert_eq!(widths.iter().map(|p| p.rows).collect::<Vec<_>>(), [64, 1, 2, 4, 8, 32, 512]);
             assert!(plan.step().is_none() && memory.planned() <= hbm_limit().unwrap());
             assert!(memory.report.matches_plan(memory.planned()) && memory.report.unclassified().is_empty());
             assert!(widths.iter().chain(plan.steps()).map(|p| route_bytes(p).unwrap()).sum::<u64>() <= ROUTE_ARENA);
             let (one, apart) = (&widths[0].layout, plan.apart().unwrap());
-            assert_eq!(plan.steps().map(|p| p.rows).collect::<Vec<_>>(), if lanes == 2 { vec![4, 8] } else { vec![] });
+            assert_eq!(plan.steps().map(|p| p.rows).collect::<Vec<_>>(), SHARED.map(|t| lanes.next_power_of_two() * t));
             assert!(plan.steps().all(|p| p.scratch_bytes <= memory.scratch));
             let added: u64 = plan.lines(one).iter().map(|l| l.3).sum();
             assert_eq!(added, plan.model_bytes(one) - one.bytes());
@@ -1152,25 +1197,35 @@ mod tests {
             let staging = [model.subspan(one.weights, one.own_bytes()).unwrap(), apart.staging(one, model).unwrap()];
             let mut taken = staging.to_vec();
             let tile = widths[0].bind(model, scratch).unwrap();
+            let parts = apart.parts(one, model).unwrap();
+            assert_eq!(parts.len(), lanes.next_power_of_two());
+            for lane in lanes as usize..parts.len() as usize {
+                // (a slot without a lane writes too)
+                taken.extend(apart.lane(one, model, lane).unwrap());
+            }
             for lane in 0..lanes as usize {
                 let own = apart.lane(one, model, lane).unwrap();
+                assert_eq!(parts.get(lane).unwrap(), own[0]);
                 taken.extend(own);
                 let p = plan.pairs(one, model, lane).unwrap();
                 for (a, b) in p.chunks.iter().chain(&p.save[1..]).flatten() {
                     assert!(staging.iter().any(|s| s.contains(*a)) && own.iter().any(|s| s.contains(*b)));
                 }
                 assert!(p.save[0].iter().all(|(_, to)| !own.iter().any(|s| s.overlaps(*to))));
-                assert!(p.save[1].contains(&(staging[1], own[1])), "the drafter's part moves with the state");
+                assert!(p.save[1..].iter().all(|side| side.contains(&(staging[1], own[1]))), "the drafter's part moves with the state");
                 for t in widths.iter().filter(|p| VERIFY.contains(&p.rows)) {
                     let step = t.bind_lane(model, own[0], scratch, None).unwrap();
                     assert_eq!(step.bank("embed_tokens").ok(), tile.bank("embed_tokens").ok());
                     for l in 0..LAYERS {
                         for input in ["S_in", "cs_in", "ps_in"] {
                             let name = format!("L{l}_{input}");
-                            let (Ok(from), Ok(to)) = (tile.tensor(&name, false), step.tensor(&name, false)) else { continue };
-                            let bytes = p.save[1].iter().find(|(a, _)| a.address() == from.address()).map(|(a, _)| a.bytes()).unwrap();
-                            let copy = (from.subspan(0, bytes).unwrap(), to.subspan(0, bytes).unwrap());
-                            assert!(p.save[1].contains(&copy), "lane {lane} T{} {name}", t.rows);
+                            for odd in [false, true] {
+                                let (Ok(from), Ok(to)) = (tile.tensor(&name, false), step.tensor(&name, odd)) else { continue };
+                                let side = &p.save[landing(odd)];
+                                let bytes = side.iter().find(|(a, _)| a.address() == from.address()).map(|(a, _)| a.bytes()).unwrap();
+                                let copy = (from.subspan(0, bytes).unwrap(), to.subspan(0, bytes).unwrap());
+                                assert!(side.contains(&copy), "lane {lane} T{} {name} {odd}", t.rows);
+                            }
                         }
                     }
                 }
@@ -1187,22 +1242,37 @@ mod tests {
     #[test]
     fn a_verify_step_starts_with_the_last_token_and_ends_inside_the_context() {
         let drafts: Vec<i32> = (7..15).collect();
-        let block = |drafts: &[i32], best, widths: &[u64], left, room| verify_block(7, drafts, best, widths, left, room);
         // K=0, one token more, the first step of a request, and what the drafter's scores ask for
-        assert_eq!(block(&drafts, 8, &[], 100, 100).unwrap(), [7]);
-        assert_eq!(block(&drafts, 8, &DRAFTS, 1, 100).unwrap(), [7]);
-        assert_eq!(block(&[], 0, &DRAFTS, 100, 100).unwrap(), [7, 7]);
-        assert_eq!(block(&[], 0, &[7], 100, 100).unwrap(), [7; 8]);
-        for (best, widths) in [(2, &DRAFTS[..]), (4, &DRAFTS), (8, &DRAFTS), (2, &[7]), (8, &[1])] {
-            let t = if let &[k] = widths { k as usize + 1 } else { best };
-            for room in 1..12 {
-                let got = block(&drafts, best, widths, 100, room).unwrap();
-                assert!(got.len() <= room && VERIFY.contains(&(got.len() as u64)) && got[..] == drafts[..got.len()]);
-                assert!(got.len() == t || got.len() * 2 > room);
-            }
+        assert_eq!(wanted(&drafts, 8, &[], 100).unwrap(), 1);
+        assert_eq!(wanted(&drafts, 8, &DRAFTS, 1).unwrap(), 1);
+        assert_eq!(wanted(&[], 0, &DRAFTS, 100).unwrap(), 2);
+        assert_eq!(wanted(&[], 0, &[7], 100).unwrap(), 8);
+        assert_eq!([2, 4, 8].map(|best| wanted(&drafts, best, &DRAFTS, 100).unwrap()), [2, 4, 8]);
+        assert!(wanted(&drafts, 3, &DRAFTS, 100).is_err());
+        // the narrowest step with every row wanted, else the widest there is room for
+        for (steps, want, room, t) in [
+            (&[1usize, 2, 4][..], 8, 100, Some(4)),
+            (&[1, 2, 4], 2, 100, Some(2)),
+            (&[1, 2, 4], 4, 3, Some(2)),
+            (&[8, 1], 2, 100, Some(8)),
+            (&[8, 1], 2, 7, Some(1)),
+            (&[8], 1, 100, Some(8)),
+            (&[8], 1, 7, None),
+            (&[], 1, 100, None),
+        ] {
+            assert_eq!(fitting(steps.iter().copied(), want, room), t, "{steps:?} {want} {room}");
         }
-        assert!(block(&drafts, 3, &DRAFTS, 100, 100).is_err() && block(&drafts, 8, &DRAFTS, 100, 0).is_err());
-        assert!(verify_block(8, &drafts, 8, &DRAFTS, 100, 100).is_err(), "drafts behind another token");
+        // a lane verifies as many of its drafts as the step has rows, but those it may not have
+        let block = |drafts: &[i32], widths: &[u64], left, t| verify_block(7, drafts, widths, left, t);
+        for t in VERIFY.map(|t| t as usize) {
+            assert_eq!(block(&drafts, &DRAFTS, 100, t).unwrap(), drafts[..t]);
+            assert_eq!(block(&drafts, &[1], 100, t).unwrap(), drafts[..t.min(2)]);
+            assert_eq!(block(&drafts, &[7], 100, t).unwrap(), drafts[..t]);
+            assert_eq!(block(&drafts, &[], 100, t).unwrap(), [7]);
+            assert_eq!(block(&drafts, &DRAFTS, 1, t).unwrap(), [7]);
+            assert_eq!(block(&[], &DRAFTS, 100, t).unwrap(), vec![7; t.min(2)]);
+        }
+        assert!(verify_block(8, &drafts, &DRAFTS, 100, 8).is_err(), "drafts behind another token");
     }
 
     /// The tiles of a prompt commit their state, start on the grid and end at a row to keep; before

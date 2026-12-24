@@ -208,7 +208,7 @@ pub(crate) struct Opening<'a> {
 /// Answers the parent with an open server until it has no more to ask.
 pub(crate) type Serve<'a> = &'a mut dyn FnMut(&mut dyn LaneServer) -> Reply<()>;
 
-fn open_serve_close<S: BatchLaneServer>(o: Opening<'_>, serve: Serve<'_>) -> Reply<()> {
+pub(crate) fn open_serve_close<S: BatchLaneServer>(o: Opening<'_>, serve: Serve<'_>) -> Reply<()> {
     let mut srv = S::open_with_parent(o.cfg, o.h6, o.lanes, o.parent)?;
     let served = serve(&mut srv);
     let closed = srv.close();
@@ -371,20 +371,12 @@ where
         direct_owner::profile_environment(&mut cmd, root);
     }
     let open = direct_owner::configure(&mut cmd, grant)?;
-    let ple_bytes = if spec.family == crate::model_spec::ModelFamily::Qwen4Moe {
-        crate::engine::qwen4_ple::direct_ple_requested_bytes(&cfg.model_dir, cfg.ple_tier)
-    } else {
-        0
-    };
-    let ple_fits = super::direct_host::tell(&mut cmd, cfg.host_cache.as_ref(), ple_bytes);
-    let mut cfg_owned;
-    let cfg = if ple_bytes > 0 && !ple_fits && cfg.ple_tier.unwrap_or_default().is_auto() {
-        cfg_owned = cfg.clone();
-        cfg_owned.ple_tier = "nvme".parse().ok();
-        &cfg_owned
-    } else {
-        cfg
-    };
+    let cfg_cow = super::qwen4_ple::tell_worker_ple(
+        &mut cmd,
+        cfg,
+        spec.family == crate::model_spec::ModelFamily::Qwen4Moe,
+    );
+    let cfg: &EngineConfig = &cfg_cow;
     if cfg.load_stop.asked() {
         return Err(super::direct_load::STOPPED.into());
     }
@@ -445,22 +437,13 @@ where
         if profile.dense_conversion {
             direct_owner::send_weight_files(&mut proxy.link, cfg, super::fp8_graph::WeightPrecision::resolved(&proxy.spec))?;
         }
-        match cfg.ple_tier {
-            Some(tier) => {
-                proxy.link.tag(1)?;
-                for word in tier.to_wire_words() {
-                    proxy.link.send_u64(word)?;
-                }
-            }
-            None => proxy.link.tag(0)?,
-        }
-        match cfg.ple_prefix_reserve {
-            Some(bytes) => {
-                proxy.link.tag(1)?;
-                proxy.link.send_u64(bytes)?;
-            }
-            None => proxy.link.tag(0)?,
-        }
+        super::qwen4_ple_tier::PleTier::write_worker_cfg(
+            &mut proxy.link,
+            cfg.ple_tier,
+            cfg.ple_prefix_reserve,
+            |l, b| l.tag(b),
+            |l, n| l.send_u64(n),
+        )?;
         proxy.link.flush()?;
         direct_owner::await_start(&mut proxy.child, proxy.link.read.get_ref(), &cfg.load_stop);
         match proxy.link.code()? {
@@ -1192,22 +1175,17 @@ fn serve_open_in(
         if profile.dense_conversion {
             direct_owner::recv_weight_files(link, &mut cfg)?;
         }
-        cfg.ple_tier = match link.code()? {
-            0 => None,
-            1 => {
-                let words = [link.recv_u64()?, link.recv_u64()?, link.recv_u64()?];
-                Some(
-                    super::qwen4_ple_tier::PleTier::from_wire_words(words)
-                        .map_err(bad)?,
-                )
-            }
-            _ => return Err(bad("invalid batch worker ple_tier flag")),
-        };
-        cfg.ple_prefix_reserve = match link.code()? {
-            0 => None,
-            1 => Some(link.recv_u64()?),
-            _ => return Err(bad("invalid batch worker ple_prefix_reserve flag")),
-        };
+        let (ple_tier, ple_prefix_reserve) = super::qwen4_ple_tier::PleTier::read_worker_cfg(
+            link,
+            |l| match l.code()? {
+                0 => Ok(false),
+                1 => Ok(true),
+                _ => Err(bad("invalid batch worker ple_tier flag")),
+            },
+            |l| l.recv_u64(),
+        )?;
+        cfg.ple_tier = ple_tier;
+        cfg.ple_prefix_reserve = ple_prefix_reserve;
         Ok(Ok((cfg, PathBuf::from(H6_PATH), lanes)))
     })();
     let (mut cfg, h6, lanes) = match opened {

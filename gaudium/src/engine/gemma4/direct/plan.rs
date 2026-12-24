@@ -496,6 +496,47 @@ fn u32w(x: u64, what: &str) -> Result<u32, String> {
     u32::try_from(x).map_err(|_| format!("Gemma 4 Direct {what} {x} exceeds 32 bits"))
 }
 
+/// The keys and values of one sequence.
+struct Caches {
+    /// Every sliding ring, in one allocation: prompt reuse copies them with one transfer.
+    rings: Span,
+    /// By layer: what it writes, and what it attends.
+    kv: Vec<Option<LayerKv>>,
+    seen: Vec<LayerKv>,
+    /// Bytes of the global layers' caches.
+    global: u64,
+}
+
+/// What a layer reads that attends the keys of layer `l`.
+fn keys_of(kv: &[Option<LayerKv>], l: Option<usize>) -> Result<LayerKv, String> {
+    Ok(l.and_then(|l| kv.get(l).copied().flatten()).ok_or("Gemma 4 Direct: a layer without keys to read")?)
+}
+
+// TODO(rusty-bends-overhaul): the rings of the layers that own one tile their span, once each.
+fn caches(a: &mut Bump, d: &G4Dims, ctx: u32) -> Result<Caches, String> {
+    let bytes = |l: usize| {
+        let glob = d.is_global(l);
+        let (nkv, dh) = d.heads(glob);
+        nkv * if glob { u64::from(ctx) * global_el(d) } else { d.ring * 2 } * dh
+    };
+    let own = |glob: bool| (0..d.n_layers).filter(move |&l| !d.is_shared(l) && d.is_global(l) == glob);
+    let rings = a.take(own(false).map(|l| 2 * bytes(l)).sum())?;
+    let mut kv = vec![None; d.n_layers];
+    for (i, l) in own(false).enumerate() {
+        let (each, i) = (bytes(l), i as u64);
+        let part = |n: u64| rings.subspan(n * each, each).map_err(|e| format!("Gemma 4 Direct rings: {e}"));
+        kv[l] = Some(LayerKv { k: part(2 * i)?, v: part(2 * i + 1)? });
+    }
+    let mut global = 0;
+    for l in own(true) {
+        let (k, v) = (a.take(bytes(l))?, a.take(bytes(l))?);
+        global += k.bytes() + v.bytes();
+        kv[l] = Some(LayerKv { k, v });
+    }
+    let seen = (0..d.n_layers).map(|l| keys_of(&kv, Some(d.kv_source(l)))).collect::<Result<_, _>>()?;
+    Ok(Caches { rings, kv, seen, global })
+}
+
 /// The buffers one layer writes in a pass of `rows` rows (see [`Acts`]).
 fn acts(a: &mut Bump, d: &G4Dims, rows: u32, hp: u64, flow: Flow, x: [Span; 2], gqb: Span, total: &mut u64) -> Result<Acts, String> {
     let r = u64::from(rows);
@@ -681,29 +722,10 @@ impl Layout {
         bytes.rope = r;
 
         let chunks = lpos / u64::from(CHUNK);
-        // The rings lie in one allocation: prompt reuse copies them with one transfer.
-        // TODO(rusty-bends-overhaul): the rings of the layers that own one tile this span, once each.
-        let cache = |l: usize| {
-            let glob = d.is_global(l);
-            let (nkv, dh) = d.heads(glob);
-            nkv * if glob { chunks * u64::from(CHUNK) * global_el(d) } else { d.ring * bf } * dh
-        };
-        let own = |glob: bool| (0..d.n_layers).filter(move |&l| !d.is_shared(l) && d.is_global(l) == glob);
-        let rings = a.take(own(false).map(|l| 2 * cache(l)).sum())?;
+        let Caches { rings, kv, seen, global } = caches(&mut a, d, ctx)?;
         bytes.kv_ring = rings.bytes();
-        let mut kv = vec![None; d.n_layers];
-        for (i, l) in own(false).enumerate() {
-            let (each, i) = (cache(l), i as u64);
-            let part = |n: u64| rings.subspan(n * each, each).map_err(|e| format!("Gemma 4 Direct rings: {e}"));
-            kv[l] = Some(LayerKv { k: part(2 * i)?, v: part(2 * i + 1)? });
-        }
-        for l in own(true) {
-            let (k, v) = (a.take(cache(l))?, a.take(cache(l))?);
-            bytes.kv_global += k.bytes() + v.bytes();
-            kv[l] = Some(LayerKv { k, v });
-        }
-        let keys = |l: Option<usize>| l.and_then(|l| kv.get(l).copied().flatten()).ok_or("Gemma 4 Direct: a layer without keys to read");
-        let seen = (0..d.n_layers).map(|l| keys(Some(d.kv_source(l)))).collect::<Result<Vec<_>, _>>()?;
+        bytes.kv_global = global;
+        let keys = |l: Option<usize>| keys_of(&kv, l);
 
         // Activations: shared by the layers of a tile, one set per layer in a step.
         let t = u64::from(TILE);
@@ -844,6 +866,136 @@ impl Layout {
     pub(crate) fn offset(&self, s: Span) -> u64 {
         s.address() - self.base
     }
+}
+
+/// One lane of a load that serves several.
+#[derive(Clone, Debug)]
+pub(crate) struct Seat {
+    /// The target over the lane's own caches.
+    pub(crate) dec: Decoder,
+    /// By layer, the lane's row of the step's attention buffers. Behind the attention a step's rows
+    /// run together, on the step's own.
+    pub(crate) acts: Vec<Acts>,
+    pub(crate) rings: Span,
+}
+
+/// Bytes of the lanes by category.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LaneBytes {
+    pub(crate) kv_global: u64,
+    pub(crate) kv_ring: u64,
+    /// The rings at kept prompt positions.
+    pub(crate) kept: u64,
+    /// The step's buffers, up to a whole page.
+    pub(crate) work: u64,
+}
+
+impl LaneBytes {
+    pub(crate) fn total(&self) -> u64 {
+        self.kv_global + self.kv_ring + self.kept + self.work
+    }
+}
+
+/// What the lanes of a load hold beside its one-lane layout, whose prompt programs read every
+/// lane's prompt: caches of their own, and the buffers of a step with a row for each.
+#[derive(Clone, Debug)]
+pub(crate) struct LaneLayout {
+    /// The one-lane layout with the step's buffers in the places of its own.
+    pub(crate) step: Layout,
+    pub(crate) seats: Vec<Seat>,
+    /// Each lane's position (word 0 of a line of its own) and the step's choices i32 `[lanes]`.
+    pub(crate) cursors: Span,
+    pub(crate) picks: Span,
+    /// What the host writes for a step: the positions, then the tokens.
+    pub(crate) inputs: Span,
+    /// The rings of the kept positions, lane after lane.
+    pub(crate) kept: Vec<Span>,
+    pub(crate) bytes: LaneBytes,
+    pub(crate) base: u64,
+}
+
+impl LaneLayout {
+    /// The bytes `lanes` lanes with `kept` positions each take beside `one`.
+    pub(crate) fn plan(one: &Layout, lanes: u32, kept: u64) -> Result<Self, String> {
+        Self::build(one, lanes, kept, PLAN_BASE, u64::MAX)
+    }
+
+    /// Lays the lanes out from `base` on, in an allocation of `room` bytes.
+    // TODO(rusty-bends-overhaul): no byte of a lane's caches, attention rows, cursor or kept rings is
+    // another lane's.
+    pub(crate) fn build(one: &Layout, lanes: u32, kept: u64, base: u64, room: u64) -> Result<Self, String> {
+        if lanes == 0 || lanes > MAX_ROWS {
+            return Err(format!("Gemma 4 Direct runs up to {MAX_ROWS} lanes, not {lanes}"));
+        }
+        if one.draft.is_some() || one.soft.is_some() {
+            return Err("Gemma 4 Direct lanes run without a drafter, images and audio".into());
+        }
+        let (d, n, bf) = (&one.d, u64::from(lanes), 2u64);
+        let hp = u64::from(one.hp);
+        let arena = Arena::hbm(base, room.min(256 << 30)).map_err(|e| format!("Gemma 4 Direct lanes: {e}"))?;
+        let mut a = Bump { arena, base };
+        let mut bytes = LaneBytes::default();
+        let own = (0..lanes).map(|_| caches(&mut a, d, one.ctx)).collect::<Result<Vec<_>, _>>()?;
+        bytes.kv_ring = own.iter().map(|c| c.rings.bytes()).sum();
+        bytes.kv_global = own.iter().map(|c| c.global).sum();
+        let kept = (0..n * kept).map(|_| a.take(one.rings.bytes())).collect::<Result<Vec<_>, _>>()?;
+        bytes.kept = kept.iter().map(|s| s.bytes()).sum();
+        let cursors = a.take(n * LINE)?;
+        let mut flow = one.tile[0].flow;
+        // (behind the cursors: the host writes both at once)
+        flow.ids = a.take(n * 4)?;
+        let inputs = a.arena.backing().subspan(cursors.address() - base, n * (LINE + 4)).map_err(|e| format!("Gemma 4 Direct lanes: {e}"))?;
+        let picks = a.take(n * 4)?;
+        flow.cursor = cursors;
+        flow.ple = flow.ple.map(|_| a.take(n * d.n_layers as u64 * d.ple * bf)).transpose()?;
+        let (nkv, dh) = d.heads(true);
+        let mut step: Vec<Acts> = Vec::with_capacity(d.n_layers);
+        for l in 0..d.n_layers {
+            let input = step.last().map_or(flow.x[0], |p| p.x[1]);
+            let out = a.take(n * hp * bf)?;
+            let q = if d.is_global(l) { a.take(dh * (d.nh / nkv) * n * nkv * global_el(d))? } else { one.tile[0].gqb };
+            step.push(acts(&mut a, d, lanes, hp, flow, [input, out], q, &mut 0)?);
+        }
+        let layout = Layout {
+            rows: lanes,
+            fin: a.take(n * hp * bf)?,
+            logits: a.take(n * d.vocab * bf)?,
+            capped: a.take(n * d.vocab * bf)?,
+            step,
+            ..one.clone()
+        };
+        let total = a.used().next_multiple_of(4096);
+        bytes.work = total - bytes.kv_ring - bytes.kv_global - bytes.kept;
+        if total > room {
+            return Err(format!("Gemma 4 Direct lanes of {total} bytes in {room}"));
+        }
+        let seats = own.into_iter().enumerate().map(|(i, c)| -> Result<Seat, String> {
+            let line = cursors.subspan(i as u64 * LINE, LINE).map_err(|e| format!("lane {i} cursor: {e}"))?;
+            let acts = layout.step.iter().enumerate().map(|(l, x)| lane_acts(d, &one.layers[l], l, x, [i as u64, n], line)).collect::<Result<_, _>>()?;
+            Ok(Seat { dec: Decoder { kv: c.kv, seen: c.seen, ..one.dec.clone() }, acts, rings: c.rings })
+        });
+        let seats = seats.collect::<Result<_, _>>()?;
+        Ok(Self { step: layout, seats, cursors, picks, inputs, kept, bytes, base })
+    }
+}
+
+/// Row `lane` of `lanes` of the buffers `a` a step's attention in layer `l` reads and writes, as
+/// those of a pass of one row whose position is in `cursor`.
+fn lane_acts(d: &G4Dims, w: &LayerWeights, l: usize, a: &Acts, [lane, lanes]: [u64; 2], cursor: Span) -> Result<Acts, String> {
+    let of = |s: Span, each: u64| s.subspan(lane * each, each).map_err(|e| format!("layer {l}, lane {lane}: {e}"));
+    let share = |s: Span| of(s, s.bytes() / lanes);
+    let row = |s: Span, m: Option<Mat>| m.map_or(Ok(s), |m| of(s, u64::from(m.n) * 2));
+    let glob = d.is_global(l);
+    Ok(Acts {
+        flow: Flow { cursor, ..a.flow },
+        gqb: if glob { share(a.gqb)? } else { a.gqb },
+        q: row(a.q, Some(w.q))?,
+        k: row(a.k, w.k)?,
+        v: row(a.v, w.v)?,
+        core: of(a.core, u64::from(w.o.k) * w.o.el())?,
+        ring: Ring { qb: share(a.ring.qb)?, scores: share(a.ring.scores)?, probs: share(a.ring.probs)?, part: share(a.ring.part)?, stats: share(a.ring.stats)? },
+        ..*a
+    })
 }
 
 /// The load's whole HBM need: the layout and the session's own reserve.

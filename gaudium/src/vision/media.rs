@@ -4,7 +4,7 @@
 //! - An **image** is one file. It is decoded (`vision::decode`), turned by its EXIF
 //!   orientation, and prepared by the image processor (`preprocess::prepare_image`).
 //! - A **video** can be an animation (GIF, WebP), a list of image files with their rate or
-//!   timestamps, or an MP4 stream supported by the hardware decoder. The frames the
+//!   timestamps, or an MP4 or WebM file supported by the hardware decoder. The frames the
 //!   model is shown are sampled the way the checkpoint's video processor samples them (its
 //!   frames per second, between its fewest and most frames), resized under one pixel budget for
 //!   the whole video, and grouped into temporal patches. In the prompt each temporal patch is a
@@ -636,17 +636,6 @@ fn decode_one_image(
     prepare_image(&rgb, spec)
 }
 
-/// Returns true when `bytes` looks like an ISOBMFF/MP4 video container (excluding AVIF/HEIC).
-fn is_mp4_container(bytes: &[u8]) -> bool {
-    let at = |off: usize, sig: &[u8]| bytes.get(off..off + sig.len()) == Some(sig);
-    at(4, b"ftyp")
-        && !at(8, b"avif")
-        && !at(8, b"avis")
-        && !at(8, b"heic")
-        && !at(8, b"heix")
-        && !at(8, b"mif1")
-}
-
 /// Only inspect input bytes and capabilities here. A server must already
 /// hold its card turn before asking for pixels from the hardware decoder.
 pub(crate) fn needs_card_decode(
@@ -668,7 +657,7 @@ pub(crate) fn needs_card_decode(
     };
     refs.iter().any(|item| match &item.source {
         Ok(MediaRef::Animation(url)) => {
-            inline_bytes(url, &serve.limits).is_ok_and(|bytes| is_mp4_container(&bytes))
+            inline_bytes(url, &serve.limits).is_ok_and(|bytes| crate::media::is_video_file(&bytes))
         }
         Ok(MediaRef::Image(url)) if allow_jpeg => inline_bytes(url, &serve.limits)
             .ok()
@@ -725,7 +714,7 @@ fn prepare_one_video(
             (n, t, fps)
         }
         VideoSource::Mp4(bytes) => {
-            let track = crate::media::mp4::demux_mp4_video(bytes).map_err(|e| e.to_string())?;
+            let track = crate::media::demux_video(bytes).map_err(|e| e.to_string())?;
             let n = track.samples.len();
             let fps = track
                 .fps
@@ -818,7 +807,7 @@ fn prepare_one_video(
             (scan.width, scan.height)
         }
         VideoSource::Mp4(bytes) => {
-            let track = crate::media::mp4::demux_mp4_video(bytes).map_err(|e| e.to_string())?;
+            let track = crate::media::demux_video(bytes).map_err(|e| e.to_string())?;
             (track.width as usize, track.height as usize)
         }
         VideoSource::Frames { .. } => {
@@ -876,7 +865,7 @@ fn prepare_one_video(
             }
             VideoSource::Mp4(bytes) => {
                 let (pool, gone) = media_rt.ok_or_else(|| {
-                    "MP4 video decoding requires an active Gaudi 2 VDEC media runtime (--vdec gaudi2/auto), or send frames / animated GIF / WebP".to_string()
+                    "video decoding requires an active Gaudi 2 VDEC media runtime (--vdec gaudi2/auto), or send frames / animated GIF / WebP".to_string()
                 })?;
                 let small = |img: RgbImage| Ok(resize_rgb(&img.data, img.width, img.height, rw, rh));
                 resized = crate::media::MediaRuntime::decode_mp4_video(pool, bytes, &kept, &small, gone)?;
@@ -979,7 +968,7 @@ fn size_part<'a>(
             let bytes = read_inline(url, &serve.limits)?;
             let hw_vdec_ready =
                 media_rt.is_some_and(|(pool, _)| pool.lock().unwrap().hw_backend_available());
-            if hw_vdec_ready && is_mp4_container(&bytes) {
+            if hw_vdec_ready && crate::media::is_video_file(&bytes) {
                 VideoSource::Mp4(bytes)
             } else {
                 VideoSource::Animation(bytes)

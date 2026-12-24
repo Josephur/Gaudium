@@ -10,6 +10,7 @@ pub mod mp4;
 pub mod native;
 pub mod probe;
 pub mod surface;
+pub mod webm;
 
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -30,6 +31,22 @@ pub use surface::{
     HostMappedBuffer, MediaDirection, MediaSurface, MediaSurfaceSpec, PixelFormat,
     SplitMediaPool, SurfaceBacking, UnmapHook, VDEC_SURFACE_ALIGN_BYTES,
 };
+
+/// Whether `bytes` start like a video file that [`demux_video`] reads.
+pub fn is_video_file(bytes: &[u8]) -> bool {
+    let at = |off: usize, sig: &[u8]| bytes.get(off..off + sig.len()) == Some(sig);
+    let picture = [b"avif", b"avis", b"heic", b"heix", b"mif1"].iter().any(|k| at(8, *k));
+    at(4, b"ftyp") && !picture || at(0, &webm::SIGNATURE)
+}
+
+/// Reads the video track of an MP4, WebM or Matroska file.
+pub fn demux_video(bytes: &[u8]) -> Result<Mp4VideoTrack, Mp4Error> {
+    if bytes.starts_with(&webm::SIGNATURE) {
+        webm::demux(bytes)
+    } else {
+        demux_mp4_video(bytes)
+    }
+}
 
 use crate::core::vdec::{
     codec_hw_supported, dims_aligned, dims_ok, is_hw_route, mode_allows_hw, route_decode,
@@ -451,7 +468,7 @@ impl MediaRuntime {
         })
     }
 
-    /// Decodes the frames `kept` (places in the order of showing) of an MP4 video on the card, and
+    /// Decodes the frames `kept` (places in the order of showing) of a video file on the card, and
     /// gives each to `take` as soon as it is there: only what `take` makes of them is held. `gone`
     /// tells that nobody waits for the video any more. The runtime is locked only to route the video
     /// and to count its slots ([`SplitMediaPool`]), not while the card decodes.
@@ -462,7 +479,7 @@ impl MediaRuntime {
         take: &(dyn Fn(RgbImage) -> Result<T, String> + Sync),
         gone: &dyn Fn() -> bool,
     ) -> Result<Vec<T>, String> {
-        let track = mp4::demux_mp4_video(bytes).map_err(|e| e.to_string())?;
+        let track = demux_video(bytes).map_err(|e| e.to_string())?;
         let mut rt = this.lock().unwrap();
         rt.check_mp4_route(&track)?;
         let slots = (kept.len() as u64).clamp(1, rt.pool.capacity_slots().max(1));
@@ -500,11 +517,23 @@ impl MediaRuntime {
             MediaCodec::Vp9 => VdecCodec::VdecCodecVp9,
             MediaCodec::Jpeg => VdecCodec::VdecCodecJpegBaseline,
         };
-        if is_hw_route(self.route_vdec(codec, u64::from(track.width), u64::from(track.height))) {
+        let (w, h) = (u64::from(track.width), u64::from(track.height));
+        let mut bounds = VdecDimBounds::for_codec(codec);
+        if self.lent.is_some() {
+            // Our own decoder knows its limits for each format, and names them.
+            (bounds.min_w, bounds.min_h, bounds.dim_align) = (1, 1, 0);
+        }
+        if is_hw_route(route_decode(self.config.mode, self.decoder_mask(), self.hw_backend_available(), codec, w, h, bounds)) {
             return Ok(());
         }
+        if !dims_ok(w, h, bounds) {
+            return Err(format!(
+                "a video of {w}x{h} pixels cannot be decoded: each side must be an even number from {} to {}",
+                bounds.min_w, bounds.max_w
+            ));
+        }
         Err(format!(
-            "MP4 {:?} ({}x{}) routed to CPU fallback (mode={}, hw_backend={}, dec_mask=0x{:x}); use --vdec gaudi2/auto on a host with the card's driver library, or send frames / animated GIF / WebP",
+            "{:?} video ({}x{}) routed to CPU fallback (mode={}, hw_backend={}, dec_mask=0x{:x}); use --vdec gaudi2/auto on a host with the card's driver library, or send frames / animated GIF / WebP",
             track.codec,
             track.width,
             track.height,

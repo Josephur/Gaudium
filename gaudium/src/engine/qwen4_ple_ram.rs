@@ -12,8 +12,22 @@ use std::time::{Duration, Instant};
 
 use crate::core::qwen4::resolve_q4_ple_shard;
 use crate::engine::qwen4::ple_storage;
-use crate::engine::qwen4_ple::{advise, f32_row_to_bf16, FileAdvice, RowDtype, ShardRef};
+use crate::engine::qwen4_ple::{
+    advise, f32_row_to_bf16, read_row_bf16_at, FileAdvice, RowDtype, ShardRef,
+};
 use crate::hostmem::{AnonMap, HostMemory};
+
+/// The host memory a resident table is admitted against.
+#[cfg(not(test))]
+pub(crate) fn host_memory() -> HostMemory {
+    HostMemory::read()
+}
+
+/// Tests load tiny tables, so they must not depend on what the build machine has free.
+#[cfg(test)]
+pub(crate) fn host_memory() -> HostMemory {
+    HostMemory::of_host(64 << 30)
+}
 
 /// Default chunk granularity (64 MiB): ~611 chunks for the 38.15 GiB Qwen4-35B table
 /// (well below Linux `vm.max_map_count`, and dropping one bad chunk loses only ~0.16% of RAM).
@@ -647,7 +661,7 @@ fn load_chunk_worker(
         };
         // Re-check live host/cgroup availability before admitting each chunk, keeping the full
         // load headroom (16 GiB) and any explicit prompt-cache reserve on every check.
-        let mem = HostMemory::read();
+        let mem = host_memory();
         let avail_for_ple = ple_storage::direct_ram_available(&mem, prefix_reserve);
         let reserved = ple_storage::direct_reserved_bytes(&mem, prefix_reserve);
         if mapped_bytes > avail_for_ple {
@@ -932,15 +946,15 @@ impl DiskJob {
             let base = data.len();
             data.resize(base + self.head_bytes, 0);
             let dst = &mut data[base..base + self.head_bytes];
-            let res = match self.dtype {
-                RowDtype::Bf16 => self.files[file_idx]
-                    .read_exact_at(dst, at)
-                    .map_err(|e| format!("PLE row {row} (shard {shard}): {e}")),
-                RowDtype::F32 => self.files[file_idx]
-                    .read_exact_at(&mut f32_buf, at)
-                    .map_err(|e| format!("PLE row {row} (shard {shard}): {e}"))
-                    .map(|()| f32_row_to_bf16(&f32_buf, dst)),
-            };
+            let res = read_row_bf16_at(
+                &self.files[file_idx],
+                self.dtype,
+                at,
+                row,
+                shard,
+                dst,
+                &mut f32_buf,
+            );
             match res {
                 Ok(()) => indices.push(idx),
                 Err(e) => {
@@ -1062,17 +1076,15 @@ impl PleIoPool {
             };
             for (k, &(row, shard, file_idx, at)) in items.iter().enumerate() {
                 let dst = &mut out[k * head_bytes..(k + 1) * head_bytes];
-                match dtype {
-                    RowDtype::Bf16 => files[file_idx]
-                        .read_exact_at(dst, at)
-                        .map_err(|e| format!("PLE row {row} (shard {shard}): {e}"))?,
-                    RowDtype::F32 => {
-                        files[file_idx]
-                            .read_exact_at(&mut f32_buf, at)
-                            .map_err(|e| format!("PLE row {row} (shard {shard}): {e}"))?;
-                        f32_row_to_bf16(&f32_buf, dst);
-                    }
-                }
+                read_row_bf16_at(
+                    &files[file_idx],
+                    dtype,
+                    at,
+                    row,
+                    shard,
+                    dst,
+                    &mut f32_buf,
+                )?;
             }
             return Ok(out);
         }

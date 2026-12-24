@@ -27,6 +27,11 @@ impl Bits {
         Self { data, pos: 0 }
     }
 
+    /// The bytes as they are, for formats that do not guard start codes.
+    pub fn plain(data: &[u8]) -> Self {
+        Self { data: data.to_vec(), pos: 0 }
+    }
+
     pub fn pos(&self) -> usize {
         self.pos
     }

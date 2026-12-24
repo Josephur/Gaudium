@@ -92,6 +92,8 @@ fields! {
     REF_FRAMES = 4, 0, 5;
     HEIGHT_IN_CBS = 4, 6, 13;
     WIDTH_IN_CBS = 4, 19, 13;
+    DEPTH_C = 8, 4, 2;
+    DEPTH_Y = 8, 6, 2;
     CH_QP_OFFSET2 = 5, 14, 5;
     CH_QP_OFFSET = 5, 19, 5;
     SCALING_LIST = 5, 24, 1;
@@ -170,8 +172,6 @@ pub(super) mod hevc {
         WEIGHT_BIPRED = 7, 26, 1;
         WEIGHT_PRED = 7, 28, 1;
         CABAC_INIT = 7, 31, 1;
-        DEPTH_C = 8, 4, 2;
-        DEPTH_Y = 8, 6, 2;
         ENTRY = 8, 16, 1;
         FILTER_CONTROL = 8, 30, 1;
         CONST_INTRA = 8, 31, 1;
@@ -192,6 +192,47 @@ pub(super) mod hevc {
     }
 }
 
+/// VP9 only.
+pub(super) mod vp9 {
+    use super::Field;
+    fields! {
+        // More than 8 bits a sample; the other codecs have only the depths.
+        DEEP = 3, 16, 1;
+        PREV_MVS = 5, 11, 1;
+        INTRA = 8, 16, 1;
+        TILES = 10, 1, 1;
+        TILE_ROWS = 10, 12, 5;
+        TILE_COLS = 10, 17, 7;
+        REFERENCE_MODE = 11, 4, 2;
+        HIGH_PRECISION = 11, 7, 1;
+        FILTER_KIND = 11, 8, 3;
+        TX_MODE = 11, 27, 3;
+        SEGMENTS = 13, 0, 1;
+        SEGMENT_UPDATE = 13, 1, 1;
+        SEGMENT_TEMPORAL = 13, 2, 1;
+        COMP_FIXED = 13, 3, 2;
+        COMP_FIRST = 13, 5, 2;
+        COMP_SECOND = 13, 7, 2;
+        LOSSLESS = 13, 9, 1;
+        SIGN_LAST = 13, 10, 1;
+        Q_CHROMA_AC = 13, 11, 6;
+        Q_CHROMA_DC = 13, 17, 6;
+        Q_LUMA_DC = 13, 23, 6;
+        LEVEL = 14, 18, 6;
+        MODE_DELTA_1 = 30, 14, 7;
+        MODE_DELTA_0 = 30, 21, 7;
+        SHARPNESS = 30, 28, 3;
+        REF_DELTA_3 = 59, 0, 7;
+        REF_DELTA_2 = 59, 7, 7;
+        REF_DELTA_1 = 59, 14, 7;
+        REF_DELTA_0 = 59, 21, 7;
+        SIGN_ALTREF = 59, 28, 1;
+        SIGN_GOLDEN = 59, 29, 1;
+    }
+    /// The words with the values of the eight segments.
+    pub const SEGMENT: [usize; 8] = [14, 15, 16, 17, 18, 19, 31, 32];
+}
+
 /// Address register pairs (the high word's register; the low word follows it).
 pub(super) mod base {
     pub const OUT_Y: usize = 64;
@@ -200,9 +241,13 @@ pub(super) mod base {
     pub const REF_C: usize = 100;
     pub const OUT_MV: usize = 132;
     pub const REF_MV: usize = 134;
+    pub const SEGMENTS_OUT: usize = 78;
+    pub const SEGMENTS_IN: usize = 80;
     pub const TILES: usize = 166;
     pub const STREAM: usize = 168;
     pub const SCALING: usize = 170;
+    pub const COUNTS: usize = 170;
+    pub const PROBS: usize = 172;
     pub const TABLES: usize = 174;
     pub const TILE_EDGE_FILTER: usize = 178;
     pub const TILE_EDGE_SAO: usize = 180;

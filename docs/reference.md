@@ -883,8 +883,8 @@ Serve options:
   --vision-host-mb <N>  Host RAM budget in MiB for one host-vision image encode (default:
                         0 = automatic against available host/cgroup memory minus reserve;
                         images exceeding the budget are refused with HTTP 400)
-  --vdec <mode>         Who decodes media: cpu (default: pictures; MP4 videos are refused),
-                        auto (MP4 videos on the card) or gaudi2 (baseline JPEGs too).
+  --vdec <mode>         Who decodes media: cpu (default: pictures; video files are refused),
+                        auto (videos on the card) or gaudi2 (baseline JPEGs too).
                         A damaged video can make the card reset. Direct models drive the
                         decoder cores themselves, others need libhvldec.so (GAUDIUM_VDEC_LIB)
   --vdec-pool <SIZE>    Total split VDEC surface buffer pool across HBM and host RAM
@@ -1529,8 +1529,9 @@ Generate options:
                         Logprobs use K=0 on one lane. --parallel runs 2 to 64
                         lanes of up to the native context. Without a drafter they
                         share a step of one row each. With one, each has its own
-                        drafts: two lanes share a step of up to four rows each,
-                        more take turns. They read a prompt in the tiles of
+                        drafts: the lanes share a step of up to four rows each, and
+                        one that writes alone takes its own of up to eight. The
+                        log names the steps loaded. They read a prompt in the tiles of
                         one lane, with a decode step of the other lanes after each,
                         and keep up to three prompt positions a lane (--prefix-cache),
                         as the lanes of --q3-direct-model do. A context that does not
@@ -1576,12 +1577,15 @@ Generate options:
                         of its own (0.1 GiB each, multiples of 512 tokens), as the
                         lanes of --q3-direct-model do.
   --g4-direct <H6>      Direct-SCAL for Gemma 4 text checkpoints on Linux x86-64
-                        (--generate first). One lane, BF16 readout, BF16 weights or,
+                        (--generate first). BF16 readout, BF16 weights or,
                         with --precision fp8, FP8 projections and MLP (needs a table
                         by --fp8-calibrate --g4-direct), BF16 K/V or, with --kv-cache
                         fp8, FP8 K/V in the global layers (the sliding windows stay
                         BF16; it needs no table),
-                        greedy or sampled, alone or with the size's own -assistant
+                        greedy or sampled. With --serve, --parallel 2 to 32 runs
+                        text requests beside each other without a drafter, each
+                        with its share of --max-ctx and its own kept prompts.
+                        One lane runs alone or with the size's own -assistant
                         drafter (--spec assistant --draft-model <dir>, --draft-k; in
                         --serve --draft-model <id=dir>). --max-ctx is a multiple of 4096 up to
                         the model's max_position_embeddings; a context the card does

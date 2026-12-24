@@ -173,6 +173,50 @@ impl PleTier {
         Ok(Self { limits })
     }
 
+    /// Serializes optional `PleTier` and `ple_prefix_reserve` over a worker IPC link.
+    pub(crate) fn write_worker_cfg<C>(
+        ctx: &mut C,
+        tier: Option<Self>,
+        reserve: Option<u64>,
+        mut tag: impl FnMut(&mut C, u8) -> std::io::Result<()>,
+        mut send: impl FnMut(&mut C, u64) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        match tier {
+            Some(t) => {
+                tag(ctx, 1)?;
+                for word in t.to_wire_words() {
+                    send(ctx, word)?;
+                }
+            }
+            None => tag(ctx, 0)?,
+        }
+        match reserve {
+            Some(bytes) => {
+                tag(ctx, 1)?;
+                send(ctx, bytes)
+            }
+            None => tag(ctx, 0),
+        }
+    }
+
+    /// Deserializes optional `PleTier` and `ple_prefix_reserve` from a worker IPC link.
+    pub(crate) fn read_worker_cfg<C>(
+        ctx: &mut C,
+        mut flag: impl FnMut(&mut C) -> std::io::Result<bool>,
+        mut recv: impl FnMut(&mut C) -> std::io::Result<u64>,
+    ) -> std::io::Result<(Option<Self>, Option<u64>)> {
+        let tier = if flag(ctx)? {
+            let words = [recv(ctx)?, recv(ctx)?, recv(ctx)?];
+            Some(Self::from_wire_words(words).map_err(|e| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, e)
+            })?)
+        } else {
+            None
+        };
+        let reserve = if flag(ctx)? { Some(recv(ctx)?) } else { None };
+        Ok((tier, reserve))
+    }
+
     /// Resolves host-RAM placement for Direct Qwen4 (no HBM tier).
     ///
     /// - Any explicit `hbm` tier is refused before opening the card.
@@ -494,5 +538,37 @@ mod tests {
             (WIRE_PERCENT << WIRE_TAG_SHIFT) | 5000,
             0
         ]).is_err());
+
+        // Shared worker IPC helper round-trips optional tier + reserve byte-for-byte.
+        for (tier, reserve) in [
+            (None, None),
+            (Some("auto".parse().unwrap()), Some(0)),
+            (Some("ram:16g,nvme".parse().unwrap()), Some(24 << 30)),
+            (Some("nvme".parse().unwrap()), None),
+        ] {
+            let mut buf = (Vec::new(), Vec::new());
+            PleTier::write_worker_cfg(
+                &mut buf,
+                tier,
+                reserve,
+                |b, v| {
+                    b.0.push(v);
+                    Ok(())
+                },
+                |b, w| {
+                    b.1.push(w);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            let mut it = (buf.0.into_iter(), buf.1.into_iter());
+            let got = PleTier::read_worker_cfg(
+                &mut it,
+                |i| Ok(i.0.next().unwrap() != 0),
+                |i| Ok(i.1.next().unwrap()),
+            )
+            .unwrap();
+            assert_eq!(got, (tier, reserve));
+        }
     }
 }
