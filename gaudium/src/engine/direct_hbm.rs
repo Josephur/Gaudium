@@ -57,6 +57,22 @@ pub(crate) fn gib(bytes: u64) -> f64 {
     bytes as f64 / (1u64 << 30) as f64
 }
 
+/// Ends the reason of a plan that is refused because it is larger than the card's memory.
+const NO_ROOM: &str = "(the load does not fit the card's memory)";
+
+/// `why`, marked as a refusal for the size of a plan. Errors of a plan travel as text, through
+/// wrappers and worker processes, so the mark is text too.
+pub(crate) fn no_room(why: impl std::fmt::Display) -> String {
+    format!("{why} {NO_ROOM}")
+}
+
+/// Whether a plan failed for its size ([`no_room`]). Any other failure is of the options or the
+/// checkpoint, which a smaller load would not cure.
+// TODO(rusty-bends-overhaul): true exactly for the errors that hold one made by `no_room`.
+pub(crate) fn is_no_room(why: &str) -> bool {
+    why.contains(NO_ROOM)
+}
+
 /// How long an open waits for the memory of an owner that has just closed, and how often it looks.
 const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 const LOOK: std::time::Duration = std::time::Duration::from_millis(50);

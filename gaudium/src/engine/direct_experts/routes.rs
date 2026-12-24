@@ -18,9 +18,9 @@ pub(crate) const SETUP: u64 = 4096 + 2 * ((512 << 10) + ROUTE_ARENA);
 
 /// `s`, just opened, as every session that routes experts starts. Each of them passes here.
 ///
-/// The SDK's own setup would end a list of slots early whose last ones are empty. That made the
-/// steps of Inkling 2 slower on the card, so it stays off for every model until a measurement on
-/// that model shows a gain.
+/// The SDK's own setup would end a list of slots early whose last ones are empty, in the programs
+/// where it expects a gain. Qwen4 on one lane and Inkling 2 gained nothing by it on the card, so it
+/// stays off for every model until a measurement on that model shows a gain.
 // TODO(rusty-bends-overhaul): no program of an engine is prepared while a routed session still has
 // the SDK's own setup.
 pub(crate) fn opened(mut s: DagSession) -> Result<DagSession> {
@@ -29,7 +29,7 @@ pub(crate) fn opened(mut s: DagSession) -> Result<DagSession> {
 }
 
 fn setup(sdk: CompactSetupPolicy) -> CompactSetupPolicy {
-    CompactSetupPolicy { end_trains_early: false, ..sdk }
+    CompactSetupPolicy { end_trains_early: false, end_fused_trains_early: false, ..sdk }
 }
 
 /// The route words of the programs. Programs with the same descriptors in the same order share
@@ -126,8 +126,10 @@ mod tests {
     /// afterwards. The card tests of the encoders open theirs as the SDK does.
     #[test]
     fn a_list_with_empty_slots_never_ends_early() {
-        let sdk = CompactSetupPolicy::default();
-        assert_eq!(setup(sdk), CompactSetupPolicy { end_trains_early: false, ..sdk });
+        let own = CompactSetupPolicy::default();
+        for sdk in [own, CompactSetupPolicy { end_trains_early: true, end_fused_trains_early: true, ..own }] {
+            assert_eq!(setup(sdk), CompactSetupPolicy { end_trains_early: false, end_fused_trains_early: false, ..own });
+        }
         let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/engine")];
         let mut opens = 0;
         while let Some(dir) = dirs.pop() {
@@ -136,7 +138,7 @@ mod tests {
                     dirs.push(path);
                 } else if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("card_tests.rs") && !path.ends_with("direct_experts/routes.rs") {
                     let text = std::fs::read_to_string(&path).unwrap();
-                    assert!(!text.contains("end_trains_early"), "{path:?}");
+                    assert!(!text.contains("end_trains_early") && !text.contains("end_fused_trains_early"), "{path:?}");
                     for line in text.lines().filter(|l| l.contains("DagSession::open_compact_mme")) {
                         assert!(line.contains("opened"), "{path:?}: {line}");
                         opens += 1;

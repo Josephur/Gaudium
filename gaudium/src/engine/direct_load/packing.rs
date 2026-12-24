@@ -1,28 +1,29 @@
 //! The weights of a Direct load on their way to the card.
 //!
 //! Three parts work at the same time. A producer thread walks the weights of a family and says how
-//! the bytes of each are made. A pool of threads makes them, in pieces of at most [`UPLOAD_CHUNK`]
-//! bytes, each in a buffer of its own. The thread that owns the session sends the pieces, in the
-//! order in which the producer named them, so what the card receives does not depend on the number
-//! of threads.
+//! the bytes of each are made. A pool of threads makes them, in pieces, each in a buffer of its own.
+//! The thread that owns the session sends the pieces, in the order in which the producer named
+//! them, so what the card receives does not depend on the number of threads.
 //!
-//! The host memory is bounded: [`run`] makes a fixed number of buffers, a piece holds one from the
-//! moment it is named until it is on the card, and the producer waits while there is none. None of
-//! it is pinned: the session copies a piece to its own transfer buffer.
+//! The host memory is bounded: a load has a fixed number of buffers, a piece holds one from the
+//! moment it is named until it is on the card, and the producer waits while there is none. They are
+//! pinned memory of the session, which the card reads itself. A session without room for them
+//! copies ordinary ones to its own transfer buffer.
 use super::{check_stop, UPLOAD_CHUNK};
 use crate::engine::fp8_onescale::Codes;
 use crate::engine::qwen4::direct::device::Lease;
-use crate::live_report::LiveReporter;
+use crate::live_report::{LiveReporter, WeightUpload};
 use crate::safetensors::{advise_dontneed, advise_sequential};
 use crate::synapse::upload::{cold_mapping, read_file_parallel};
 use g2cf_exec::{
     arena::{Span, CACHE_LINE},
-    runtime::dag::{DagSession, ResidentBuffer},
+    runtime::dag::{DagSession, ResidentBuffer, UploadBuffer},
 };
 use std::{
     borrow::Cow,
+    collections::VecDeque,
     sync::{
-        mpsc::{channel, Receiver, Sender},
+        mpsc::{channel, Receiver, Sender, TryRecvError},
         Arc, Mutex,
     },
     thread,
@@ -31,7 +32,39 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 /// A buffer whose first bytes are a piece, or why it could not be made.
-type Filled = std::result::Result<Vec<u8>, String>;
+type Filled = std::result::Result<Buffer, String>;
+
+/// Host memory for one piece.
+pub(crate) enum Buffer {
+    Heap(Vec<u8>),
+    Pinned(UploadBuffer),
+    /// Memory of its own for a piece longer than the buffer it holds back.
+    Long(Vec<u8>, Box<Buffer>),
+}
+
+impl Buffer {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Heap(v) | Self::Long(v, _) => v,
+            Self::Pinned(b) => b,
+        }
+    }
+
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        match self {
+            Self::Heap(v) | Self::Long(v, _) => v,
+            Self::Pinned(b) => b,
+        }
+    }
+
+    /// What the next piece can have once this one is on the card.
+    fn again(self) -> Self {
+        match self {
+            Self::Long(_, held) => *held,
+            other => other,
+        }
+    }
+}
 
 /// The flag and the variable for the number of threads that make weights. The flag sets the
 /// variable, which the workers of a server inherit.
@@ -41,6 +74,8 @@ pub const ENV: &str = "GAUDIUM_LOAD_THREADS";
 const MAX_THREADS: usize = 32;
 /// Pieces that are finished or on their way beside those the threads work on.
 const SPARE: usize = 4;
+/// Bytes of a pinned buffer. The card reads three at a time.
+const PINNED: usize = 2 << 20;
 
 /// Takes `--load-threads <n>` from the front of `args` into the environment.
 pub fn take_flag(args: &mut Vec<String>) -> std::result::Result<bool, String> {
@@ -156,7 +191,7 @@ type Fill<'env> = Box<dyn FnOnce(&mut [u8]) -> std::result::Result<(), String> +
 struct Job<'env> {
     fill: Fill<'env>,
     bytes: usize,
-    buffer: Vec<u8>,
+    buffer: Buffer,
     done: Sender<Filled>,
 }
 
@@ -171,7 +206,9 @@ pub(crate) struct Piece {
 /// The producer's end: where it names pieces, and the buffers for them.
 pub(crate) struct Link {
     pieces: Sender<Piece>,
-    free: Receiver<Vec<u8>>,
+    free: Receiver<Buffer>,
+    /// Bytes of a buffer.
+    chunk: usize,
     threads: usize,
 }
 
@@ -198,7 +235,7 @@ fn work(queue: &Mutex<Receiver<Job<'_>>>) {
     loop {
         let Ok(Ok(job)) = queue.lock().map(|q| q.recv()) else { return };
         let Job { fill, bytes, mut buffer, done } = job;
-        let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fill(&mut buffer[..bytes])));
+        let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fill(&mut buffer.bytes_mut()[..bytes])));
         let made = made.unwrap_or_else(|_| Err("a thread that makes weights panicked".into()));
         // (nobody waits for it once the upload has ended)
         let _ = done.send(made.map(|()| buffer));
@@ -212,9 +249,12 @@ pub(crate) struct Pool<'p, 'env> {
 }
 
 impl<'env> Pool<'_, 'env> {
-    fn piece(&self, name: &Arc<str>, whole: Span, at: u64, bytes: usize) -> Result<(Vec<u8>, Sender<Filled>)> {
+    fn piece(&self, name: &Arc<str>, whole: Span, at: u64, bytes: usize) -> Result<(Buffer, Sender<Filled>)> {
         check_stop()?;
-        let buffer = self.link.free.recv().map_err(|_| GONE)?;
+        let mut buffer = self.link.free.recv().map_err(|_| GONE)?;
+        if bytes > buffer.bytes().len() {
+            buffer = Buffer::Long(vec![0; bytes], Box::new(buffer));
+        }
         let (done, data) = channel();
         let part = whole.subspan(at, bytes as u64)?;
         self.link.pieces.send(Piece { name: name.clone(), whole, part, data }).map_err(|_| GONE)?;
@@ -224,7 +264,7 @@ impl<'env> Pool<'_, 'env> {
     /// The weight at `dst`, made by `fill(at, out)` in pieces `out` that start at byte `at` of it.
     /// Every piece but the last is a whole number of `step` bytes.
     // TODO(rusty-bends-overhaul): the pieces cover `dst` once, in order, each at a multiple of
-    // `step` and within one buffer.
+    // `step`, and none is longer than a buffer or, where a step is, than one step.
     pub(crate) fn pack(
         &self,
         name: &str,
@@ -236,7 +276,7 @@ impl<'env> Pool<'_, 'env> {
             return Err(format!("{name}: rows of {step} bytes do not fit an upload piece").into());
         }
         let (name, fill) = (Arc::<str>::from(name), Arc::new(fill));
-        let (size, total) = (UPLOAD_CHUNK / step * step, usize::try_from(dst.bytes())?);
+        let (size, total) = ((self.link.chunk / step).max(1) * step, usize::try_from(dst.bytes())?);
         for at in (0..total).step_by(size) {
             let bytes = size.min(total - at);
             let (buffer, done) = self.piece(&name, dst, at as u64, bytes)?;
@@ -251,7 +291,7 @@ impl<'env> Pool<'_, 'env> {
     pub(crate) fn copy(&self, name: &str, dst: Span, src: impl Into<Source<'env>>) -> Result<()> {
         let src = src.into();
         fits(name, dst, src.bytes())?;
-        self.pack(name, dst, UPLOAD_CHUNK, move |at, out| {
+        self.pack(name, dst, 1, move |at, out| {
             read(&src.bytes()[at..][..out.len()], out);
             Ok(())
         })
@@ -261,9 +301,10 @@ impl<'env> Pool<'_, 'env> {
     pub(crate) fn copy_now(&self, name: &str, dst: Span, src: &[u8]) -> Result<()> {
         fits(name, dst, src)?;
         let name = Arc::from(name);
-        for (i, part) in src.chunks(UPLOAD_CHUNK).enumerate() {
-            let (mut buffer, done) = self.piece(&name, dst, (i * UPLOAD_CHUNK) as u64, part.len())?;
-            read(part, &mut buffer[..part.len()]);
+        let chunk = self.link.chunk;
+        for (i, part) in src.chunks(chunk).enumerate() {
+            let (mut buffer, done) = self.piece(&name, dst, (i * chunk) as u64, part.len())?;
+            read(part, &mut buffer.bytes_mut()[..part.len()]);
             done.send(Ok(buffer)).map_err(|_| GONE)?;
         }
         Ok(())
@@ -271,7 +312,7 @@ impl<'env> Pool<'_, 'env> {
 
     /// Zeros at `dst`.
     pub(crate) fn zeros(&self, name: &str, dst: Span) -> Result<()> {
-        self.pack(name, dst, UPLOAD_CHUNK, |_, out| {
+        self.pack(name, dst, 1, |_, out| {
             out.fill(0);
             Ok(())
         })
@@ -285,7 +326,7 @@ fn fits(name: &str, dst: Span, src: &[u8]) -> Result<()> {
     Err(format!("{name}: {} bytes for a place of {}", src.len(), dst.bytes()).into())
 }
 
-/// Where the time of [`run`] went, seen from the thread that sends.
+/// Where the time of a load went, seen from the thread that sends.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Times {
     pub bytes: u64,
@@ -295,35 +336,92 @@ pub(crate) struct Times {
     pub waited: Duration,
 }
 
+/// Where the pieces of a load go.
+trait Sink {
+    /// Sends the first bytes of `buffer` as `piece`. They can still be on their way afterwards.
+    fn send(&mut self, piece: Piece, buffer: Buffer) -> Result<()>;
+    /// The buffer of the oldest piece not given back yet, once it has arrived. Without `wait` only
+    /// if it has by now. None as well when no piece is under way.
+    fn back(&mut self, wait: bool) -> Result<Option<Buffer>>;
+}
+
 /// Runs `produce` on its own thread and hands every piece it names to `send`, on this one.
+#[cfg(test)]
 pub(crate) fn run<R: Send>(
     threads: usize,
     produce: impl FnOnce(&Link) -> Result<R> + Send,
-    mut send: impl FnMut(&Piece, &[u8]) -> Result<()>,
+    send: impl FnMut(&Piece, &[u8]) -> Result<()>,
+) -> Result<(R, Times)> {
+    struct Each<F>(F, Option<Buffer>);
+    impl<F: FnMut(&Piece, &[u8]) -> Result<()>> Sink for Each<F> {
+        fn send(&mut self, piece: Piece, buffer: Buffer) -> Result<()> {
+            (self.0)(&piece, &buffer.bytes()[..piece.part.bytes() as usize])?;
+            self.1 = Some(buffer);
+            Ok(())
+        }
+        fn back(&mut self, _: bool) -> Result<Option<Buffer>> {
+            Ok(self.1.take())
+        }
+    }
+    run_with(threads, heap(threads), produce, &mut Each(send, None))
+}
+
+/// Buffers for `threads` threads that the session copies from.
+fn heap(threads: usize) -> Vec<Buffer> {
+    // (their pages exist once a piece is written)
+    (0..threads + SPARE).map(|_| Buffer::Heap(vec![0u8; UPLOAD_CHUNK])).collect()
+}
+
+/// Runs `produce` on its own thread and sends every piece it names to `sink`, on this one. The
+/// pieces are made in `buffers`, all of one length.
+// TODO(rusty-bends-overhaul): every buffer is free, held by one named piece or under way, and this
+// thread waits for a name only while none is under way, so it and the producer never wait for each
+// other.
+fn run_with<R: Send>(
+    threads: usize,
+    buffers: Vec<Buffer>,
+    produce: impl FnOnce(&Link) -> Result<R> + Send,
+    sink: &mut impl Sink,
 ) -> Result<(R, Times)> {
     let start = Instant::now();
     let mut times = Times { threads, ..Default::default() };
+    let chunk = buffers.first().ok_or("a load without buffers")?.bytes().len();
     thread::scope(|s| {
         let (pieces, named) = channel::<Piece>();
         let (back, free) = channel();
-        for _ in 0..threads + SPARE {
-            // (its pages exist once a piece is written)
-            back.send(vec![0u8; UPLOAD_CHUNK])?;
+        for buffer in buffers {
+            back.send(buffer)?;
         }
-        let link = Link { pieces, free, threads };
+        let link = Link { pieces, free, chunk, threads };
         let producer = s.spawn(move || produce(&link).map_err(|e| e.to_string()));
         let sent = (|| -> Result<()> {
             loop {
+                let piece = match named.try_recv() {
+                    Ok(piece) => piece,
+                    Err(e) => match sink.back(true)? {
+                        // (the producer can be waiting for it, and is done when nobody takes it)
+                        Some(buffer) => {
+                            let _ = back.send(buffer.again());
+                            continue;
+                        }
+                        None if e == TryRecvError::Disconnected => return Ok(()),
+                        None => {
+                            let t = Instant::now();
+                            let Ok(piece) = named.recv() else { return Ok(()) };
+                            times.waited += t.elapsed();
+                            piece
+                        }
+                    },
+                };
                 let t = Instant::now();
-                let Ok(piece) = named.recv() else { return Ok(()) };
                 let buffer = piece.data.recv().map_err(|_| "a thread that makes weights ended")??;
                 times.waited += t.elapsed();
                 check_stop()?;
-                let bytes = &buffer[..piece.part.bytes() as usize];
-                send(&piece, bytes)?;
                 times.bytes += piece.part.bytes();
-                // (the producer is done when nobody takes it)
-                let _ = back.send(buffer);
+                sink.send(piece, buffer)?;
+                while let Some(buffer) = sink.back(false)? {
+                    let _ = back.send(buffer.again());
+                }
             }
         })();
         // The producer stops waiting for buffers and pieces.
@@ -345,33 +443,122 @@ pub(crate) struct Card<'s> {
     pub live: &'s LiveReporter,
 }
 
+/// Pinned buffers for `threads` threads out of `free` bytes: one each to fill and one each that is
+/// full or under way. A quarter of the memory stays free. 0 when that is too few to be of use.
+fn pinned(threads: usize, free: u64) -> usize {
+    let room = (free / 4 * 3 / PINNED as u64) as usize;
+    Some((2 * threads + SPARE).min(room)).filter(|&n| n > SPARE).unwrap_or(0)
+}
+
+/// The buffers of a load and how many of them are pinned: as many as [`pinned`] says, made by
+/// `pin`, or ordinary ones where there are none to be had. They only cost the load some speed.
+// TODO(rusty-bends-overhaul): a load always has buffers, all of one kind and one length.
+fn buffers(threads: usize, free: u64, pin: impl FnOnce(usize) -> Result<Vec<Buffer>>) -> (Vec<Buffer>, usize) {
+    match pinned(threads, free) {
+        0 => (heap(threads), 0),
+        n => pin(n).map(|all| (all, n)).unwrap_or_else(|e| {
+            eprintln!("[gaudium] weights: no pinned buffers, the load copies its weights to the transfer buffer: {e}");
+            (heap(threads), 0)
+        }),
+    }
+}
+
+/// `done`, after `drain` where it failed: the card is done with the buffers before a failed load
+/// goes on to close it. A drain that fails is written behind the first reason, which then no longer
+/// ends the text, so a stop with a failed drain is not taken for a clean one
+/// (`direct_owner::end_of_failed_load`).
+// TODO(rusty-bends-overhaul): the error of a failed load ends with its own reason iff its uploads
+// drained without a complaint.
+fn drained<R>(done: Result<R>, drain: impl FnOnce() -> Result<()>) -> Result<R> {
+    done.map_err(|first| match drain() {
+        Ok(()) => first,
+        Err(e) => format!("{first} (its uploads did not drain: {e})").into(),
+    })
+}
+
+/// Pieces on their way to a card.
+struct Transfers<'s> {
+    card: Card<'s>,
+    progress: WeightUpload<'s>,
+    /// In the order they were sent. The session has the buffers that are missing.
+    sent: VecDeque<(Piece, ResidentBuffer, Option<Buffer>)>,
+    /// Buffers the session gave back, of the oldest pieces that miss one.
+    arrived: VecDeque<UploadBuffer>,
+}
+
+impl Sink for Transfers<'_> {
+    fn send(&mut self, piece: Piece, buffer: Buffer) -> Result<()> {
+        let Card { session, buffers, lease, .. } = &mut self.card;
+        let (name, part) = (&piece.name, piece.part);
+        let dst = *buffers.iter().find(|b| b.span().contains(part)).ok_or_else(|| format!("{name} lies outside the model's memory"))?;
+        let at = part.address() - dst.address();
+        if let Some(lease) = lease {
+            lease.before_program()?;
+        }
+        let failed = |e: &dyn std::fmt::Display| format!("upload {name} at byte {at}: {e}");
+        let held = match buffer {
+            Buffer::Pinned(b) => {
+                session.upload_from(dst, at, b, part.bytes()).map_err(|e| failed(&e))?;
+                None
+            }
+            other => {
+                session.upload_range(dst, at, &other.bytes()[..part.bytes() as usize]).map_err(|e| failed(&e))?;
+                Some(other)
+            }
+        };
+        self.sent.push_back((piece, dst, held));
+        Ok(())
+    }
+
+    // TODO(rusty-bends-overhaul): a buffer is given back after its transfer, and with the piece it
+    // was sent for: both queues are in the order of the uploads.
+    fn back(&mut self, wait: bool) -> Result<Option<Buffer>> {
+        let session = &mut *self.card.session;
+        let Some((_, _, held)) = self.sent.front_mut() else { return Ok(None) };
+        let buffer = match held.take() {
+            Some(buffer) => buffer,
+            None => {
+                if self.arrived.is_empty() {
+                    self.arrived.extend(session.uploaded()?);
+                }
+                let buffer = match self.arrived.pop_front() {
+                    None if wait => session.wait_uploaded()?.ok_or("an upload buffer is missing")?,
+                    None => return Ok(None),
+                    Some(buffer) => buffer,
+                };
+                Buffer::Pinned(buffer)
+            }
+        };
+        let (piece, dst, _) = self.sent.pop_front().ok_or("an upload without a piece")?;
+        self.progress.completed(piece.part.bytes() as usize);
+        for line in ends(piece.whole, piece.part) {
+            let at = piece.part.address() - dst.address() + line.start as u64;
+            if session.download_range(dst, at, line.len() as u64)? != buffer.bytes()[line] {
+                return Err(format!("{} reads back wrong at byte {at}", piece.name).into());
+            }
+        }
+        Ok(Some(buffer))
+    }
+}
+
 impl Card<'_> {
     /// Uploads the weights `produce` names. The first and the last line of each are read back.
     pub(crate) fn load<R: Send>(self, produce: impl FnOnce(&Link) -> Result<R> + Send) -> Result<R> {
-        let Self { session, buffers, lease, live } = self;
-        let mut progress = live.weight_upload();
-        if let Some(lease) = lease {
+        if let Some(lease) = self.lease {
             lease.verify()?;
         }
-        let (made, t) = run(threads()?, produce, |piece, bytes| {
-            let Piece { name, whole, part, .. } = piece;
-            let buffer = *buffers.iter().find(|b| b.span().contains(*part)).ok_or_else(|| format!("{name} lies outside the model's memory"))?;
-            let at = part.address() - buffer.address();
-            if let Some(lease) = lease {
-                lease.before_program()?;
-            }
-            session.upload_range(buffer, at, bytes).map_err(|e| format!("upload {name} at byte {at}: {e}"))?;
-            progress.completed(bytes.len());
-            for line in ends(*whole, *part) {
-                let got = session.download_range(buffer, at + line.start as u64, line.len() as u64)?;
-                if got != bytes[line.clone()] {
-                    return Err(format!("{name} reads back wrong at byte {}", at + line.start as u64).into());
-                }
-            }
-            Ok(())
-        })?;
+        let threads = threads()?;
+        let free = self.session.upload_space()?;
+        let (buffers, count) = buffers(threads, free, |n| Ok(self.session.upload_buffers(n, PINNED as u64)?.into_iter().map(Buffer::Pinned).collect()));
+        // (a session that is no longer usable ends the load here)
+        self.session.upload_space()?;
+        let progress = self.live.weight_upload();
+        let mut to = Transfers { card: self, progress, sent: VecDeque::new(), arrived: VecDeque::new() };
+        let done = run_with(threads, buffers, produce, &mut to);
+        let (made, t) = drained(done, || to.card.session.finish_uploads().map(drop))?;
+        let from = if count == 0 { "copied to the transfer buffer".into() } else { format!("{count} pinned buffers") };
         eprintln!(
-            "[gaudium] weights: {:.2} GiB on the card in {:.1} s ({:.1} s of it waiting for {} packing threads)",
+            "[gaudium] weights: {:.2} GiB on the card in {:.1} s ({:.1} s of it waiting for {} packing threads; {from})",
             t.bytes as f64 / (1u64 << 30) as f64,
             t.all.as_secs_f64(),
             t.waited.as_secs_f64(),
@@ -446,6 +633,92 @@ mod tests {
             assert!(got[2 * long..3 * long].iter().zip(raw).all(|(g, r)| *g == !r));
             assert!(got[3 * long..].iter().all(|&b| b == 0));
         }
+    }
+
+    /// A card that gives buffers back late never stops a load, however few there are, and a piece
+    /// longer than a buffer arrives as one.
+    #[test]
+    fn a_load_goes_on_while_its_buffers_are_under_way() {
+        #[derive(Default)]
+        struct Late {
+            out: VecDeque<(usize, Buffer)>,
+            got: Vec<u8>,
+        }
+        impl Sink for Late {
+            fn send(&mut self, piece: Piece, buffer: Buffer) -> Result<()> {
+                self.out.push_back((piece.part.bytes() as usize, buffer));
+                Ok(())
+            }
+            fn back(&mut self, wait: bool) -> Result<Option<Buffer>> {
+                if !wait && self.out.len() < 3 {
+                    return Ok(None);
+                }
+                Ok(self.out.pop_front().map(|(n, buffer)| {
+                    self.got.extend(&buffer.bytes()[..n]);
+                    assert_eq!(matches!(buffer, Buffer::Long(..)), n > 1000);
+                    buffer
+                }))
+            }
+        }
+        let raw: Vec<u8> = (0..30_000).map(|i| ((i * 31) ^ (i / 239)) as u8).collect();
+        let all = place(30_000);
+        for (threads, buffers) in [(1, 1), (4, 2), (3, 9)] {
+            let mut card = Late::default();
+            let buffers = (0..buffers).map(|_| Buffer::Heap(vec![9; 1000])).collect();
+            let (_, times) = run_with(
+                threads,
+                buffers,
+                |link| {
+                    link.pool(|pool| {
+                        pool.copy("a", all.subspan(0, 10_500)?, &raw[..10_500])?;
+                        let raw = &raw;
+                        pool.pack("b", all.subspan(10_500, 9_500)?, 1_500, move |at, out| {
+                            out.copy_from_slice(&raw[10_500 + at..][..out.len()]);
+                            Ok(())
+                        })?;
+                        pool.copy_now("c", all.subspan(20_000, 10_000)?, &raw[20_000..])
+                    })
+                },
+                &mut card,
+            )
+            .unwrap();
+            assert!(card.got == raw && card.out.is_empty() && times.bytes == 30_000);
+        }
+    }
+
+    #[test]
+    fn pinned_buffers_leave_a_quarter_of_the_memory_free() {
+        assert_eq!(pinned(17, 118 << 20), 38);
+        assert_eq!(pinned(32, 118 << 20), 44);
+        assert_eq!(pinned(1, 118 << 20), 6);
+        assert_eq!([pinned(17, 12 << 20), pinned(17, 0)], [0, 0]);
+    }
+
+    #[test]
+    fn a_load_without_pinned_memory_takes_ordinary_buffers() {
+        let count = |free, pin: fn(usize) -> Result<Vec<Buffer>>| {
+            let (all, pinned) = buffers(17, free, pin);
+            assert!(all.iter().all(|b| b.bytes().len() == all[0].bytes().len()));
+            (all.len(), all[0].bytes().len(), pinned)
+        };
+        let made = |n| Ok((0..n).map(|_| Buffer::Heap(vec![0; PINNED])).collect());
+        let ordinary = (17 + SPARE, UPLOAD_CHUNK, 0);
+        assert_eq!(count(118 << 20, made), (38, PINNED, 38));
+        assert_eq!(count(118 << 20, |_| Err("the pool is in pieces".into())), ordinary);
+        assert_eq!(count(0, |_| panic!("there is no room")), ordinary);
+    }
+
+    /// A stop whose uploads did not drain keeps both reasons and is no clean end of a load.
+    #[test]
+    fn a_failed_drain_is_told_with_the_reason_of_the_load() {
+        use crate::engine::direct_load::STOPPED;
+        let end = |drain: fn() -> Result<()>| drained::<()>(Err(STOPPED.into()), drain).unwrap_err().to_string();
+        assert_eq!(end(|| Ok(())), STOPPED);
+        let e = end(|| Err("late completion".into()));
+        assert!(e.starts_with(STOPPED) && e.contains("late completion"), "{e}");
+        crate::engine::direct_owner::assert_stop_counts(STOPPED.into(), true);
+        crate::engine::direct_owner::assert_stop_counts(e, false);
+        assert_eq!(drained(Ok(7), || panic!("nothing is under way")).unwrap(), 7);
     }
 
     /// A failure on any of the three sides ends the load with its own reason.

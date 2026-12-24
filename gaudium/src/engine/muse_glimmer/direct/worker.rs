@@ -525,11 +525,11 @@ pub(crate) fn start_with_grant(
         proxy.link.send_u64(cfg.prefix_slots)?;
         proxy.link.send_u64(park.map_or(0, |p| p.slots))?;
         proxy.link.send_u64(park.map_or(0, |p| p.slot_rows()))?;
-        let (dir, save, limit, any_build) = crate::prompt_store::to_frame(cfg.prompt_store.as_ref());
+        let (dir, save, limit, bits) = crate::prompt_store::to_frame(cfg.prompt_store.as_ref());
         proxy.link.send_path(&dir)?;
         proxy.link.send_u64(save)?;
         proxy.link.send_u64(limit)?;
-        proxy.link.send_u64(u64::from(any_build))?;
+        proxy.link.send_u64(u64::from(bits))?;
         proxy.link.tag(mode.code())?;
         proxy.link.send_u64(u64::from(drafter == Drafter::Fp8))?;
         match &draft_dir {
@@ -1055,7 +1055,7 @@ fn serve(link: &mut Link) -> Reply<()> {
         };
         let prefix_slots = link.recv_u64()?;
         let park = (link.recv_u64()?, link.recv_u64()?);
-        let store = (PathBuf::from(link.recv_text()?), link.recv_u64()?, link.recv_u64()?, link.recv_u64()? != 0);
+        let store = (PathBuf::from(link.recv_text()?), link.recv_u64()?, link.recv_u64()?, link.recv_u64()? as u8);
         let mode = Mode::from_code(link.code()?)
             .ok_or_else(|| bad("unknown Muse Glimmer Direct block verifier"))?;
         let draft_fp8 = match link.recv_u64()? {

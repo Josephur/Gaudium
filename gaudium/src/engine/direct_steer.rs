@@ -349,6 +349,40 @@ pub(crate) fn effective_manual_dose_for(
 pub(crate) const NO_READOUT_REASON: &str =
     "steering readouts are not collected on Direct engines without NIC taps (steering is still applied)";
 
+/// Validates `source` against `model.hidden` and `model.n_layers` without requiring `kernels_dir`
+/// on disk, returning a `SteerPlan` for planning/sizing (`lanes = 1`, `max_rows = 1`).
+pub(crate) fn resolve_patch(
+    source: Option<&SteerSource>,
+    model: &crate::model_spec::ModelSpec,
+) -> std::result::Result<Option<SteerPlan>, String> {
+    let Some(src) = source else {
+        return Ok(None);
+    };
+    let flag = crate::nic::options::STEER_FLAG;
+    let hidden = model.hidden;
+    let padded_hidden = hidden.next_multiple_of(128);
+    let n_layers = model.n_layers as usize;
+    let steering = steer::load(src)?;
+    let p = &steering.patch;
+    let layer = p.layers[p.trigger].layer as usize;
+    if p.hidden != hidden || layer >= n_layers {
+        return Err(format!(
+            "{flag}: patch '{}' is for hidden={} at layer {layer}; this model has {n_layers} layers of hidden={hidden}",
+            p.name, p.hidden
+        ));
+    }
+    let digest = patch_digest(&steering);
+    Ok(Some(SteerPlan {
+        steering,
+        layer,
+        hidden,
+        padded_hidden,
+        lanes: 1,
+        max_rows: 1,
+        digest,
+    }))
+}
+
 impl SteerPlan {
     /// Validates `source` (`cfg.steer_file`) against the model's dimensions and kernel directory
     /// BEFORE opening the card. Returns `Ok(None)` when steering is not configured.
@@ -536,12 +570,33 @@ pub(crate) struct SteerRuntime {
     pub(crate) plan: SteerPlan,
     pub(crate) spans: SteerSpans,
     buffer: ResidentBuffer,
-    /// Dose currently written in each lane's HBM dose cell.
+    /// Dose currently written in each lane's HBM dose cell (`f32::NAN` after a failed upload).
     written: Vec<f32>,
-    /// Dose currently mirrored into `spans.prefill_dose` (when present).
+    /// Dose currently mirrored into `spans.prefill_dose` (`None` if absent or after a failed upload).
     prefill_written: Option<f32>,
     /// Whether the active request on each lane experienced a mid-request dose change.
     dirty: Vec<bool>,
+    /// Cached `GAUDIUM_STEER_VERIFY` flag (read once at runtime construction).
+    verify: bool,
+}
+
+/// Updates a cached HBM dose slot around an upload closure.
+/// Invalidates the slot (`f32::NAN`) BEFORE calling `upload` so a failed upload never leaves a
+/// stale cached dose that could cause a future write for the old dose to be skipped.
+// TODO(rusty-bends-overhaul): a failed dose upload invalidates the cached cell (`NaN`), so no
+// subsequent request can skip writing its dose due to a stale cache.
+fn update_cached_dose(
+    slot: &mut f32,
+    dose: f32,
+    upload: impl FnOnce() -> std::result::Result<(), String>,
+) -> std::result::Result<(), String> {
+    if slot.to_bits() == dose.to_bits() {
+        return Ok(());
+    }
+    *slot = f32::NAN;
+    upload()?;
+    *slot = dose;
+    Ok(())
 }
 
 impl SteerRuntime {
@@ -560,7 +615,13 @@ impl SteerRuntime {
             written: vec![0.0; lanes],
             prefill_written: spans.prefill_dose.map(|_| 0.0),
             dirty: vec![false; lanes],
+            verify: verify_enabled(),
         })
+    }
+
+    /// Cached `GAUDIUM_STEER_VERIFY` flag (never queries env/OnceLock on the decode hot path).
+    pub(crate) fn verify_enabled(&self) -> bool {
+        self.verify
     }
 
     /// Begins a request on `lane` with `dose` (already validated via [`manual_dose`]).
@@ -592,7 +653,7 @@ impl SteerRuntime {
         next_dose: f32,
     ) -> std::result::Result<bool, String> {
         let clean = steer::dose_real(steer::dose_fixed(f64::from(next_dose)));
-        if (clean - self.written[lane]).abs() == 0.0 {
+        if self.written[lane].to_bits() == clean.to_bits() {
             return Ok(false);
         }
         self.write_dose(session, lane, clean)?;
@@ -634,6 +695,7 @@ impl SteerRuntime {
             .checked_sub(self.buffer.span().address())
             .ok_or("steer prefill_dose outside resident buffer")?;
         let bytes = dose_cell_bytes(dose);
+        self.prefill_written = None;
         session
             .upload_range(self.buffer, off, &bytes)
             .map_err(|e| format!("write steering prefill dose for lane {lane}: {e}"))?;
@@ -661,20 +723,174 @@ impl SteerRuntime {
         if lane >= self.written.len() {
             return Err(format!("steering lane {lane} out of range ({})", self.written.len()));
         }
-        if self.written[lane].to_bits() == dose.to_bits() {
-            return Ok(());
-        }
         let cell = self.spans.lane_dose(lane).map_err(|e| e.to_string())?;
         let off = cell
             .address()
             .checked_sub(self.buffer.span().address())
             .ok_or("steer_dose outside resident buffer")?;
         let bytes = dose_cell_bytes(dose);
-        session
-            .upload_range(self.buffer, off, &bytes)
-            .map_err(|e| format!("write steering dose for lane {lane}: {e}"))?;
-        self.written[lane] = dose;
+        let buffer = self.buffer;
+        update_cached_dose(&mut self.written[lane], dose, || {
+            session
+                .upload_range(buffer, off, &bytes)
+                .map_err(|e| format!("write steering dose for lane {lane}: {e}"))
+        })
+    }
+}
+
+/// Shared host-side per-lane steering state for multi-lane Direct engines.
+/// Held as `Option<LaneSteerState>` so `--steer` off incurs zero allocations, zero per-admission
+/// writes, and zero per-step diagnostic checks across every Direct family.
+pub(crate) struct LaneSteerState {
+    next: Vec<Option<f32>>,
+    active: Vec<f32>,
+    mark: Vec<Option<ImageId>>,
+    fault: Option<String>,
+    verify: bool,
+    verified_steps: u64,
+}
+
+impl LaneSteerState {
+    pub(crate) fn new(lanes: usize) -> Self {
+        Self {
+            next: vec![None; lanes],
+            active: vec![0.0; lanes],
+            mark: vec![None; lanes],
+            fault: None,
+            verify: verify_enabled(),
+            verified_steps: 0,
+        }
+    }
+
+    pub(crate) fn check_lane(&self, lane: usize) -> std::result::Result<(), String> {
+        if lane >= self.active.len() {
+            return Err(format!("steering lane {lane} out of range ({})", self.active.len()));
+        }
         Ok(())
+    }
+
+    /// Returns any deferred steering device fault (prefixed with `family` when non-empty).
+    pub(crate) fn check_fault(&self, family: &str) -> std::result::Result<(), String> {
+        if let Some(err) = &self.fault {
+            if family.is_empty() {
+                return Err(err.clone());
+            }
+            return Err(format!("{family} steering device fault: {err}"));
+        }
+        Ok(())
+    }
+
+    /// Records the first deferred steering device fault so subsequent operations fail closed.
+    pub(crate) fn record_fault(&mut self, err: String) {
+        self.fault.get_or_insert(err);
+    }
+
+    pub(crate) fn set_next(&mut self, lane: usize, dose: f32) -> std::result::Result<(), String> {
+        self.check_lane(lane)?;
+        self.next[lane] = Some(dose);
+        Ok(())
+    }
+
+    /// Clears a lane's queued next dose and mark when admission is refused before device work.
+    pub(crate) fn clear_pending(&mut self, lane: usize) {
+        if let Some(slot) = self.next.get_mut(lane) {
+            *slot = None;
+        }
+        if let Some(slot) = self.mark.get_mut(lane) {
+            *slot = None;
+        }
+    }
+
+    /// Consumes the queued next dose for `lane` (defaulting to `0.0`).
+    pub(crate) fn take_next(&mut self, lane: usize) -> f32 {
+        self.next.get_mut(lane).and_then(Option::take).unwrap_or(0.0)
+    }
+
+    /// Records the started dose and prefix-cache mark for `lane`.
+    pub(crate) fn set_started(&mut self, lane: usize, dose: f32, mark: Option<ImageId>) {
+        if let Some(slot) = self.active.get_mut(lane) {
+            *slot = dose;
+        }
+        if let Some(slot) = self.mark.get_mut(lane) {
+            *slot = mark;
+        }
+    }
+
+    /// Records a mid-request live dose change on `lane` and drops its prefix-cache mark.
+    /// Returns `true` if `clean_dose` differed from the lane's previously active dose.
+    pub(crate) fn note_live_dose(&mut self, lane: usize, clean_dose: f32) -> bool {
+        let Some(slot) = self.active.get_mut(lane) else {
+            return false;
+        };
+        if slot.to_bits() == clean_dose.to_bits() {
+            return false;
+        }
+        *slot = clean_dose;
+        if let Some(m) = self.mark.get_mut(lane) {
+            *m = None;
+        }
+        true
+    }
+
+    pub(crate) fn active_dose(&self, lane: usize) -> f32 {
+        self.active.get(lane).copied().unwrap_or(0.0)
+    }
+
+    pub(crate) fn active_doses(&self) -> &[f32] {
+        &self.active
+    }
+
+    pub(crate) fn mark(&self, lane: usize) -> Option<ImageId> {
+        self.mark.get(lane).and_then(|m| *m)
+    }
+
+    pub(crate) fn should_verify(&self) -> bool {
+        self.verify
+    }
+
+    pub(crate) fn bump_verified(&mut self) {
+        self.verified_steps += 1;
+    }
+
+    pub(crate) fn verified_steps(&self) -> u64 {
+        self.verified_steps
+    }
+
+    /// Clears `lane`'s host state and invokes `reset_lane` to zero its device cell, recording any
+    /// device error so the session fails before admitting another request.
+    // TODO(rusty-bends-overhaul): a failed steering dose reset on retirement poisons the session
+    // before another admission can proceed.
+    pub(crate) fn retire_lane(
+        &mut self,
+        lane: usize,
+        reset_lane: impl FnOnce() -> std::result::Result<(), String>,
+    ) {
+        self.clear_pending(lane);
+        if let Some(slot) = self.active.get_mut(lane) {
+            *slot = 0.0;
+        }
+        if let Err(e) = reset_lane() {
+            self.fault.get_or_insert(e);
+        }
+    }
+
+    /// Clears every lane's host state and resets each lane's device cell, stopping on the FIRST
+    /// device error so subsequent lanes never submit H2D work after a device fault.
+    // TODO(rusty-bends-overhaul): on session clear, stop issuing dose-reset uploads on the first
+    // device error so subsequent lanes never submit H2D work after a device fault.
+    pub(crate) fn reset_all(
+        &mut self,
+        mut reset_lane: impl FnMut(usize) -> std::result::Result<(), String>,
+    ) {
+        self.next.fill(None);
+        self.mark.fill(None);
+        self.active.fill(0.0);
+        for lane in 0..self.active.len() {
+            if let Err(e) = reset_lane(lane) {
+                self.fault.get_or_insert(e);
+                break;
+            }
+        }
     }
 }
 
@@ -762,10 +978,57 @@ pub(crate) fn verify_worker_digest(
     Ok(())
 }
 
+/// Environment variable enabling host-side bit-exact verification of each steered step.
+pub(crate) const VERIFY_ENV: &str = "GAUDIUM_STEER_VERIFY";
+
 /// Whether `GAUDIUM_STEER_VERIFY=1` is set to read back and verify each steered step on host.
 pub(crate) fn verify_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("GAUDIUM_STEER_VERIFY").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| std::env::var(VERIFY_ENV).is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Bit-exact host BF16 check of `y[r] = bf16(x[r] - doses[r] * (x[r] . dir) * dir)` for every
+/// row in a drained decode/verify launch (`GAUDIUM_STEER_VERIFY=1`).
+pub(crate) fn verify_rows_exact(
+    label: &str,
+    raw_bytes: &[u8],
+    out_bytes: &[u8],
+    hidden: usize,
+    dir: &[f32],
+    doses: &[f32],
+) -> std::result::Result<(), String> {
+    let row_bytes = hidden * 2;
+    let rows = doses.len();
+    if raw_bytes.len() != rows * row_bytes || out_bytes.len() != rows * row_bytes {
+        return Err(format!(
+            "{label}: GAUDIUM_STEER_VERIFY size mismatch (raw={}, out={}, expected={})",
+            raw_bytes.len(),
+            out_bytes.len(),
+            rows * row_bytes
+        ));
+    }
+    let mut r_pad = vec![0.0f32; hidden];
+    r_pad[..dir.len()].copy_from_slice(dir);
+    for (row, &dose) in doses.iter().enumerate() {
+        let base = row * row_bytes;
+        let x: Vec<u16> = raw_bytes[base..base + row_bytes]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let got: Vec<u16> = out_bytes[base..base + row_bytes]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let expected = reference_bf16_row(&x, &r_pad, dose);
+        for (ch, (&g, &w)) in got.iter().zip(&expected).enumerate() {
+            if g != w && !(g & 0x7fff == 0 && w & 0x7fff == 0) {
+                return Err(format!(
+                    "{label}: GAUDIUM_STEER_VERIFY mismatch at row={row} ch={ch} dose={dose}: got=0x{g:04x} expected=0x{w:04x}"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Host arithmetic reference matching `kernels/tpc/steer_gaudi2.c` bit-for-bit (even/odd block
@@ -1088,5 +1351,71 @@ mod tests {
             }
             assert_eq!(cache.plan(&prompt, &m_start, true, false).resume, 0);
         }
+    }
+
+    #[test]
+    fn steer_cached_dose_invalidated_on_upload_failure() {
+        let mut slot = 0.0f32;
+        let mut calls = 0usize;
+        // Same dose skips upload.
+        update_cached_dose(&mut slot, 0.0, || {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, 0);
+        // Failed upload for a new dose must invalidate the cached slot.
+        let err = update_cached_dose(&mut slot, 1.5, || {
+            calls += 1;
+            Err("simulated H2D failure".into())
+        })
+        .unwrap_err();
+        assert!(err.contains("simulated H2D failure"));
+        assert_eq!(calls, 1);
+        assert!(slot.is_nan(), "cached dose must be invalidated on failed upload");
+        // Re-requesting the PREVIOUS dose (0.0) must NOT skip upload after a failure.
+        update_cached_dose(&mut slot, 0.0, || {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(slot, 0.0);
+    }
+
+    #[test]
+    fn lane_steer_state_reset_all_stops_on_first_fault() {
+        let mut st = LaneSteerState::new(3);
+        st.set_next(0, 1.0).unwrap();
+        st.set_next(1, 2.0).unwrap();
+        st.set_next(2, 3.0).unwrap();
+        assert!(st.set_next(3, 1.0).is_err());
+
+        let plan = dummy_plan(256, 256, 12, 3, 16);
+        let m1 = fixed_dose_mark(&plan, 2.0);
+        st.set_started(0, 1.0, fixed_dose_mark(&plan, 1.0));
+        st.set_started(1, 2.0, m1);
+        assert_eq!(st.mark(1), m1);
+        assert!(st.note_live_dose(1, 3.0));
+        assert_eq!(st.active_dose(1), 3.0);
+        assert_eq!(st.mark(1), None);
+        assert!(!st.note_live_dose(1, 3.0));
+
+        let mut touched = Vec::new();
+        st.reset_all(|lane| {
+            touched.push(lane);
+            if lane == 0 {
+                Err("simulated H2D fault on lane 0".into())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(touched, vec![0], "reset_all must stop immediately on first H2D error");
+        assert!(st.check_fault("test").unwrap_err().contains("simulated H2D fault on lane 0"));
+        assert_eq!(st.active_doses(), &[0.0, 0.0, 0.0]);
+        assert_eq!(st.take_next(0), 0.0);
+        assert_eq!(st.take_next(1), 0.0);
+        assert_eq!(st.take_next(2), 0.0);
+        assert_eq!(st.mark(0), None);
     }
 }

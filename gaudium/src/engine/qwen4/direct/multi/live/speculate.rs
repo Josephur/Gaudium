@@ -485,7 +485,8 @@ impl Device {
     /// block of such tiles one after another.
     // TODO(rusty-bends-overhaul): slice i reads tile rows 64i..64(i+1) at cursor pos + 64i, and
     // the slices of all tiles cover the rows once, in order.
-    fn read_wide(&self, s: &mut Session<'_, '_>, l: &Lane, rows: usize) -> Result<()> {
+    fn read_wide(&self, s: &mut Session<'_, '_>, l: &Lane, r: &Reply) -> Result<()> {
+        let rows = r.tokens.len();
         let tile = s.block.as_ref().filter(|b| b.rows == rows).map_or(rows, |b| b.part);
         let (_, slices) = self.wide.iter().find(|(t, _)| *t == tile).ok_or("missing wide draft context")?;
         if slices.len() * SLICE as usize != tile || !rows.is_multiple_of(tile) || l.pos.checked_add(rows).is_none_or(|end| end > l.limit) {
@@ -494,7 +495,7 @@ impl Device {
         let cursor = self.width(SLICE as usize)?.at("cursor")?;
         for part in 0..rows / tile {
             if let Some(block) = s.block.as_ref().filter(|b| b.rows == rows) {
-                block.show(s.s, part)?;
+                block.show(s.s, part, &r.running)?;
             }
             for (i, c) in slices.iter().enumerate() {
                 s.buf.put(s.s, cursor, &control(l.pos + part * tile + i * SLICE as usize)?)?;
@@ -595,7 +596,7 @@ impl Device {
             if n != t || !prime || !context_only {
                 return Err("a wide prompt tile is context only".into());
             }
-            self.read_wide(s, l, t)?;
+            self.read_wide(s, l, r)?;
             return Ok(Vec::new());
         }
         let v = self.width(t)?;

@@ -43,6 +43,8 @@ use std::sync::Arc;
 
 use super::prefix_cache::{ImageId, PrefixCache};
 use super::*;
+use save_behind::Behind;
+pub(crate) use save_behind::{Goal, Share};
 use crate::cache_ram::{digest128, EngineId, HostCache, SharedCache};
 use crate::synapse::xfer::{Piece, XferRing, XferStats};
 use crate::verified::{
@@ -55,6 +57,9 @@ use crate::verified::{
     pk_offer,
     hc_tiles_per_chunk, hc_written_hi, hc_written_lo, pc_boundary, pc_request_may_reuse, HcLayout,
 };
+
+#[path = "save_behind.rs"]
+mod save_behind;
 
 /// Tiles whose rows one copy call takes (a waiting request is noticed between ring buffers
 /// inside a call; rows are committed tile by tile either way).
@@ -619,6 +624,21 @@ pub(crate) fn ranges_bytes(ranges: &[(u64, u64)]) -> u64 {
         .fold(0, |end, &(_, bytes)| hc_range_end(end, bytes))
 }
 
+/// The most bytes of one piece of a state or of drafter rings, so that a copy of a large one ends soon after
+/// it is asked to and goes on where it was.
+#[cfg(not(test))]
+const PIECE: u64 = 8 << 20;
+#[cfg(test)]
+const PIECE: u64 = 1 << 10;
+
+/// The device ranges `ranges` in parts of [`PIECE`] at most. The checksum of a block is that of its pieces,
+/// so all that copy or check a state take the ranges as they come from here.
+// TODO(rusty-bends-overhaul): the parts are the same bytes in the same order.
+pub(crate) fn in_pieces(ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let parts = |&(at, bytes): &(u64, u64)| (0..bytes.div_ceil(PIECE)).map(move |i| (at + i * PIECE, PIECE.min(bytes - i * PIECE)));
+    ranges.iter().flat_map(parts).collect()
+}
+
 /// The pieces of device ranges `ranges` (`(address, bytes)`), whose bytes follow each other at
 /// `host` in a segment of `seg_bytes` (`hc_range_end`). A range that would end past the
 /// segment is an error (`hc_range_inside`), and no piece is returned.
@@ -676,6 +696,10 @@ pub struct HostTier {
     last_reused: u64,
     /// The entry a save that a request cut short was writing.
     partial: Option<u64>,
+    /// Whether requests wait only for what they write over of a save ([`save_behind`]), and the prompt
+    /// whose save goes on behind one.
+    may_wait: bool,
+    behind: Option<Behind>,
     /// What [`Self::save_slice`] did since the last request began.
     ahead: SaveReport,
     /// What [`Self::restore_slice`] copied since then, and of which entry.
@@ -700,6 +724,7 @@ impl HostTier {
     ) -> Self {
         let state_bytes = slots.first().map_or(0, |s| ranges_bytes(s));
         let ring_bytes = ranges_bytes(&ring);
+        let (slots, ring) = (slots.iter().map(|s| in_pieces(s)).collect(), in_pieces(&ring));
         Self {
             cache,
             id,
@@ -719,6 +744,8 @@ impl HostTier {
             restored: false,
             last_reused: 0,
             partial: None,
+            may_wait: false,
+            behind: None,
             ahead: SaveReport::default(),
             back: Default::default(),
             writes: Arc::new(std::sync::Mutex::new(Map::new())),
@@ -732,14 +759,14 @@ impl HostTier {
     }
 
     /// What this engine's entries are stamped with, how a tile of their rows lies in its segment, and
-    /// the ranges of a state.
+    /// the ranges of a state, [`in_pieces`].
     pub(crate) fn parts(&self) -> (EngineId, &RowSet, &[(u64, u64)]) {
         (self.id, &self.rows, self.slots.first().map_or(&[], |s| s.as_slice()))
     }
 
     /// The device may hold kept positions host memory lacks.
     pub fn has_unsaved(&self) -> bool {
-        self.unsaved
+        self.unsaved || self.behind.is_some()
     }
 
     /// What the last request left on the device is not to be saved: some of what a request that
@@ -753,6 +780,17 @@ impl HostTier {
     pub fn sharing_writes_of(mut self, other: &HostTier) -> Self {
         self.writes = Arc::clone(&other.writes);
         self
+    }
+
+    /// Forgets the records of entries `store` no longer holds.
+    fn forget_gone(&mut self, store: &HostCache) {
+        self.clean.retain(|id, _| store.contains(*id));
+        self.seen.retain(|id, _| store.contains(*id));
+        // (the store first, then the write counts: the order every share takes the two locks in)
+        self.writes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|id, _| store.contains(*id));
     }
 
     /// Forgets what this share recorded of an entry another share has written since (the
@@ -931,10 +969,12 @@ impl HostTier {
         quick_save(least, kept_rows, &self.rates).then(|| Some(2.0 * kept_rows as f64 / self.rates.prefill_rows as f64 / QUICK_SAVE as f64 - spent_ms / 1e3))
     }
 
-    /// Whether [`Self::begin_request`] would first save something of what the card holds.
-    // TODO(rusty-bends-overhaul): true exactly when it copies to host memory before anything else.
+    /// Whether [`Self::begin_request`] would first save something of what the card holds, whole: with
+    /// [`Self::saving_behind`] only what the conversation of one still behind an earlier request needs.
+    // TODO(rusty-bends-overhaul): true exactly when it copies to host memory before anything else, and
+    // not only what the request writes over.
     pub(crate) fn saves_first(&self, table: &PrefixCache, prompt: &[i32], images: &[ImageId], wanted: bool) -> bool {
-        self.unsaved
+        (!self.may_wait || self.behind_must()) && self.unsaved
             && self
                 .due(table.peek(prompt, images, wanted, false).cap, table.kept_rows(), self.ahead.ms)
                 .is_some_and(|most| most.is_none_or(|most| most > 0.0))
@@ -993,9 +1033,13 @@ impl HostTier {
     // TODO(rusty-bends-overhaul): no tile counts as the entry's before its checksum was compared.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn restore_slice(&mut self, table: &mut PrefixCache, copier: &mut dyn Copier, prompt: &[i32], images: &[ImageId], wanted: bool, offer: u64, most: u64) -> Result<(), String> {
+        if self.may_wait {
+            self.make_way(table, copier, prompt, images, wanted, offer)?;
+        }
         let Some(Back { found, was, tiles }) = self.next_back(table, prompt, images, wanted, offer, most) else { return Ok(()) };
         let (from, to) = (tiles.start, tiles.end);
         self.lose_unsaved();
+        self.save_behind(copier, Goal::Tiles(to), &mut || false)?;
         let cache = Arc::clone(&self.cache);
         let mut store = cache.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(view) = store.begin_read(found.entry, found.tiles) else { return Ok(()) };
@@ -1115,7 +1159,9 @@ impl HostTier {
         let kept_rows = table.kept_rows();
         let flush = hc_must_flush(self.unsaved, self.last_reused, peek.cap, kept_rows);
         let loses = !flush && hc_loses_unsaved(self.unsaved, peek.cap, kept_rows);
-        if let Some(most) = self.due(peek.cap, kept_rows, ahead.ms) {
+        if self.may_wait {
+            self.make_way(table, copier, prompt, images, wanted, park_offer)?;
+        } else if let Some(most) = self.due(peek.cap, kept_rows, ahead.ms) {
             let t0 = Instant::now();
             let rep = self.save(table, copier, &mut || most.is_some_and(|most| t0.elapsed().as_secs_f64() > most))?;
             self.last.save_ms += rep.ms;
@@ -1133,13 +1179,7 @@ impl HostTier {
         let tile = self.rows.tile();
         let cache = Arc::clone(&self.cache);
         let mut store = cache.inner.lock().unwrap_or_else(|e| e.into_inner());
-        self.clean.retain(|id, _| store.contains(*id));
-        self.seen.retain(|id, _| store.contains(*id));
-        // (the store first, then the write counts: the order every share takes the two locks in)
-        self.writes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|id, _| store.contains(*id));
+        self.forget_gone(&store);
         let Some(found) = store.find(self.id, tile, prompt, images, wanted, table.enabled()) else {
             return Ok(None);
         };
@@ -1181,6 +1221,11 @@ impl HostTier {
             found.pos,
         );
         let slot = table.adopt_restored(&view.tokens, &view.images, found.tiles, ring_from);
+        // (what the copy writes over goes first)
+        let mut way = self.copy_behind(&mut store, copier, Goal::Tiles(found.tiles), &mut || false);
+        if let (Ok(()), Some(s)) = (&way, slot) {
+            way = self.copy_behind(&mut store, copier, Goal::Slot(s), &mut || false);
+        }
         let pieces = (|| -> Result<Vec<Piece>, String> {
             let mut pieces: Vec<Piece> = Vec::new();
             for &t in &copy_tiles {
@@ -1199,7 +1244,7 @@ impl HostTier {
             }
             Ok(pieces)
         })();
-        let res = pieces.and_then(|pieces| {
+        let res = way.and(pieces).and_then(|pieces| {
             let (st, sums) = copier.to_device(&pieces)?;
             // every block that was copied against the checksum it was saved with
             let states = slot.map_or(0, |s| self.slots[s].len());
@@ -1282,6 +1327,33 @@ impl HostTier {
         }
     }
 
+    /// A request with this prompt comes: the held one is saved behind it, when it is to be saved at all.
+    /// Of one that still is behind another request what its conversation needs goes first, and so does what
+    /// this request goes on from ([`Self::save_for`]). `offer`: rows it has from elsewhere.
+    fn make_way(&mut self, table: &PrefixCache, copier: &mut dyn Copier, prompt: &[i32], images: &[ImageId], wanted: bool, offer: u64) -> Result<(), String> {
+        let peek = table.peek(prompt, images, wanted, false);
+        let cap = peek.cap;
+        let next = self.unsaved && self.due(cap, table.kept_rows(), 0.0).is_some();
+        let (t0, before) = (Instant::now(), self.cache_bytes());
+        if next {
+            self.end_with_must(copier)?;
+            self.leave_behind(table);
+        }
+        if wanted {
+            self.save_for(copier, prompt, images, pk_offer(peek.resume, offer))?;
+        }
+        if self.cache_bytes() > before {
+            self.last.save_ms += t0.elapsed().as_secs_f64() * 1e3;
+            self.last.save_bytes += self.cache_bytes() - before;
+        }
+        Ok(())
+    }
+
+    /// Bytes this store has taken from the card.
+    fn cache_bytes(&self) -> u64 {
+        self.cache.inner.lock().unwrap_or_else(|e| e.into_inner()).stats_mut().save_bytes
+    }
+
     /// End of a request: what it wrote no longer equals anything saved, and what it left on the
     /// device is to be saved. `resume`: the row its prefill started at; `written_end`: one past
     /// the last row it may have written; `prefilled` rows took `prefill_s` seconds.
@@ -1295,11 +1367,13 @@ impl HostTier {
     ) {
         if !ok {
             // the next reset zeroes the rows it may have written
+            self.drop_behind();
             self.clean.clear();
             self.ring_owner = None;
             self.unsaved = false;
             return;
         }
+        self.end_spare();
         self.last.tier = Tier::of(self.restored, resume);
         self.last_reused = resume;
         let tile = self.rows.tile();
@@ -1350,6 +1424,18 @@ impl HostTier {
     // or gives the save up, so slices come to an end.
     fn save_within(&mut self, table: &PrefixCache, copier: &mut dyn Copier, stop: &mut dyn FnMut() -> bool, most: u64) -> Result<SaveReport, String> {
         let mut rep = SaveReport::default();
+        if let Some(before) = self.behind.as_ref().map(|b| b.bytes) {
+            let t0 = Instant::now();
+            self.save_behind(copier, if most < u64::MAX { Goal::Must(most) } else { Goal::Rest(most) }, stop)?;
+            rep.ms = t0.elapsed().as_secs_f64() * 1e3;
+            if let Some(b) = &self.behind {
+                (rep.bytes, rep.yielded) = (b.bytes - before, true);
+                return Ok(rep);
+            }
+            if most < u64::MAX {
+                return Ok(rep);
+            }
+        }
         if !self.unsaved {
             rep.complete = true;
             return Ok(rep);
@@ -1387,13 +1473,7 @@ impl HostTier {
         let per_tile = self.rows.pieces_per_tile();
         let cache = Arc::clone(&self.cache);
         let mut store = cache.inner.lock().unwrap_or_else(|e| e.into_inner());
-        self.clean.retain(|id, _| store.contains(*id));
-        self.seen.retain(|id, _| store.contains(*id));
-        // (the store first, then the write counts: the order every share takes the two locks in)
-        self.writes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|id, _| store.contains(*id));
+        self.forget_gone(&store);
         // the store charges the save for what it adds to the entry it continues, and for
         // nothing that entry keeps
         let kept_tiles: Vec<u64> = kept.iter().map(|&(k, _)| k).collect();
@@ -1517,7 +1597,13 @@ impl HostTier {
                     rep.yielded = true;
                     break;
                 }
-                let Some(ptr) = store.begin_piece(entry, self.state_bytes) else {
+                // (a position the conversation can do without waits for room nobody else needs)
+                let extra = store.is_extra(entry, k, upto);
+                let room = if extra { store.begin_extra(entry, self.state_bytes) } else { store.begin_piece(entry, self.state_bytes) };
+                let Some(ptr) = room else {
+                    if extra {
+                        continue;
+                    }
                     complete = false;
                     break;
                 };
@@ -3196,6 +3282,198 @@ mod tests {
         assert!(r2.dev.rows_of(0, resume) == rows);
     }
 
+    /// A state larger than a slice, as the rings of a sliding window are, goes to host memory in as many
+    /// slices as it needs, none of them longer than it was given, and comes back as it was.
+    #[test]
+    fn a_state_larger_than_a_slice_is_saved_in_parts() {
+        assert_eq!(in_pieces(&[(5, 2 * PIECE + 3), (9, 0), (7, PIECE)]), [(5, PIECE), (5 + PIECE, PIECE), (5 + 2 * PIECE, 3), (7, PIECE)]);
+        for most in [1, PIECE, 3 * PIECE + 5] {
+            let mut r = rig(64 << 20, 1);
+            r.tier = r.tier.saving_behind();
+            let a = prompt(6 * 512 + 100, 1);
+            r.request(&a, true);
+            let (rows, state) = Rig::cold(&a, 6 * 512, 1);
+            // another chat comes: nothing is copied for it but what it writes over
+            r.tier.begin_request(&mut r.table, &mut r.dev, &prompt(700, 2), &[], true, false).unwrap();
+            let (mut slices, whole) = (0, r.dev.down);
+            assert!(r.tier.has_behind() && whole == 0, "{whole}");
+            while r.tier.has_behind() {
+                let before = r.dev.down;
+                r.tier.save_behind(&mut r.dev, Goal::Rest(most), &mut || false).unwrap();
+                let took = r.dev.down - before;
+                assert!(took > 0 && took <= most.max(16 * 512), "{took} of {most}");
+                // (a tile's pieces are 8 KiB in this test, a state's a [`PIECE`])
+                slices += u64::from(took <= most.max(PIECE));
+            }
+            assert!(slices > 4096 / most.max(PIECE), "{slices} slices of {most}");
+            let mut back = rig_on(Arc::clone(&r.cache), 1, false, [7, 7]);
+            let next = [&a[..], &prompt(300, 4)].concat();
+            assert!(back.tier.begin_request(&mut back.table, &mut back.dev, &next, &[], true, false).unwrap().is_some());
+            assert!(back.dev.rows_of(0, 6 * 512) == rows && back.dev.state_of(0) == state, "{most}");
+        }
+    }
+
+    /// A request waits for the save of another prompt only when that has a position it can go on from, past
+    /// what the card offers, and the rest of the copy is the shorter way there.
+    #[test]
+    fn a_request_waits_for_a_save_only_when_it_can_go_on_from_it() {
+        let long = prompt(6 * 512 + 100, 1);
+        let shares = |rows: usize| [&long[..rows], &prompt(900, 5)].concat();
+        let behind = || {
+            let mut r = rig(64 << 20, 1);
+            r.tier = r.tier.saving_behind();
+            r.request(&long, true);
+            r.tier.begin_request(&mut r.table, &mut r.dev, &prompt(700, 2), &[], true, false).unwrap();
+            r.table.plan_from(&prompt(700, 2), &[], true, false, None);
+            // (a part of it has arrived)
+            r.tier.save_behind(&mut r.dev, Goal::Tiles(2), &mut || false).unwrap();
+            assert!(r.tier.has_behind());
+            r
+        };
+        // it shares three tiles, two of them there, and the one position is after six: no wait, no copy
+        let mut r = behind();
+        assert!(r.tier.behind_serves(&shares(3 * 512), &[], 0).is_none());
+        let before = r.dev.down;
+        assert!(r.tier.make_way(&r.table, &mut r.dev, &shares(3 * 512), &[], true, 0).is_ok() && r.tier.has_behind());
+        assert_eq!(r.dev.down, before);
+        // the whole prompt goes on, unless the card offers as much, or reading it again is faster
+        let next = shares(long.len());
+        assert!(r.tier.behind_serves(&next, &[], 0).is_some() && r.tier.behind_serves(&next, &[], 5 * 512).is_some());
+        assert!(r.tier.behind_serves(&next, &[], 6 * 512).is_none());
+        let rates = r.tier.rates();
+        r.tier.set_rates(Rates { to_host: 1, ..rates });
+        assert!(r.tier.behind_serves(&next, &[], 0).is_none());
+        r.tier.set_rates(rates);
+        r.tier.make_way(&r.table, &mut r.dev, &next, &[], true, 6 * 512).unwrap();
+        assert!(r.tier.has_behind() && r.dev.down == before);
+        r.tier.make_way(&r.table, &mut r.dev, &next, &[], true, 0).unwrap();
+        assert!(!r.tier.has_behind() && r.dev.down > before);
+    }
+
+    /// Once the furthest position of a prompt behind is in host memory, a request that goes on from there
+    /// leaves the older ones to come, whichever lane it goes to.
+    #[test]
+    fn a_request_does_not_wait_for_positions_before_the_one_it_goes_on_from() {
+        let long = prompt(6 * 512 + 100, 1);
+        let next = [&long[..], &prompt(300, 4)].concat();
+        let mut r = rig(64 << 20, 2);
+        r.tier = r.tier.saving_behind();
+        r.request(&long, true);
+        r.tier.begin_request(&mut r.table, &mut r.dev, &prompt(700, 2), &[], true, false).unwrap();
+        r.table.plan_from(&prompt(700, 2), &[], true, false, None);
+        let there = |r: &Rig| {
+            let store = r.cache.inner.lock().unwrap();
+            store.find([7, 7], T, &next, &[], true, true).map(|f| (f.pos, store.states_of(f.entry).len()))
+        };
+        while there(&r).is_none() {
+            assert!(r.tier.behind_serves(&next, &[], 0).is_some());
+            r.tier.save_behind(&mut r.dev, Goal::Rest(1), &mut || false).unwrap();
+        }
+        assert_eq!(there(&r), Some((6 * 512, 1)));
+        assert!(r.tier.has_behind(), "the older position is still to come");
+        let before = r.dev.down;
+        assert!(r.tier.behind_serves(&next, &[], 0).is_none());
+        r.tier.make_way(&r.table, &mut r.dev, &next, &[], true, 0).unwrap();
+        assert!(r.tier.has_behind() && r.dev.down == before);
+        // another lane goes on from it, and the rest comes later
+        let mut lane = rig_on(Arc::clone(&r.cache), 2, false, [7, 7]);
+        assert_eq!(lane.request(&next, true).0, 6 * 512);
+        assert!(lane.dev.rows_of(0, 6 * 512) == Rig::cold(&next, 6 * 512, 2).0 && r.dev.down == before);
+        r.tier.save_behind(&mut r.dev, Goal::Rest(u64::MAX), &mut || false).unwrap();
+        assert!(!r.tier.has_behind() && there(&r) == Some((6 * 512, 2)));
+    }
+
+    /// The next request comes before the save behind the last one is done: it waits for the rows and the last
+    /// position only, and the older positions not copied yet are given up and counted. The conversation goes
+    /// on from its end as it would have.
+    #[test]
+    fn a_save_behind_gives_older_positions_up_for_the_next_request() {
+        let long = prompt(9 * 512 + 100, 1);
+        let next = [&long[..], &prompt(300, 4)].concat();
+        for copied in [0, 9 * 32 * 1024 + 4096] {
+            let mut r = rig(64 << 20, 4);
+            r.tier = r.tier.saving_behind();
+            r.request(&long, true);
+            r.tier.begin_request(&mut r.table, &mut r.dev, &prompt(700, 2), &[], true, false).unwrap();
+            let left = r.tier.behind.as_ref().unwrap().left.len() as u64;
+            assert!(left == 4 && r.tier.behind_must());
+            r.tier.save_behind(&mut r.dev, Goal::Rest(copied), &mut || false).unwrap();
+            r.tier.end_with_must(&mut r.dev).unwrap();
+            assert!(!r.tier.has_behind() && !r.tier.behind_must());
+            let stats = r.cache.stats();
+            assert!(stats.dropped_states > 0 && stats.dropped_states + stats.held_states == left, "{stats:?}");
+            let state = r.tier.state_bytes;
+            assert!(r.dev.down <= stats.held_rows * 64 + (stats.held_states + 1) * state, "{} for {stats:?}", r.dev.down);
+            assert_eq!(stats.held_rows, 9 * 512);
+            let mut lane = rig_on(Arc::clone(&r.cache), 4, false, [7, 7]);
+            assert_eq!(lane.request(&next, true).0, 9 * 512);
+            let (rows, state) = Rig::cold(&next, 9 * 512, 4);
+            assert!(lane.dev.rows_of(0, 9 * 512) == rows);
+            let at = lane.table.open().2.iter().find(|s| s.0 == 9).unwrap().1;
+            assert!(lane.dev.state_of(at) == state);
+        }
+    }
+
+    /// While a prompt behind lacks every position, a request may write to the slot of one its conversation
+    /// can do without, and nothing is copied for that. Every other slot is copied first.
+    #[test]
+    fn a_request_writes_to_the_slot_of_a_position_that_can_go() {
+        let mut r = rig(64 << 20, 4);
+        r.tier = r.tier.saving_behind();
+        r.request(&prompt(9 * 512 + 100, 1), true);
+        r.tier.begin_request(&mut r.table, &mut r.dev, &prompt(700, 2), &[], true, false).unwrap();
+        let left = r.tier.behind.as_ref().unwrap().left.clone();
+        let slots: Vec<usize> = left.iter().map(|s| s.1).collect();
+        assert_eq!(slots.len(), 4);
+        // (one of its slots is free anyway: none is given up)
+        r.tier.spare_one(&[&slots[..], &[99]].concat());
+        assert!(slots.iter().all(|&s| r.tier.behind_needs(s)));
+        // only the last position is there to write to: it stays
+        r.tier.spare_one(&slots[3..]);
+        assert!(r.tier.behind_needs(slots[3]));
+        r.tier.spare_one(&slots);
+        assert_eq!(slots.iter().filter(|&&s| !r.tier.behind_needs(s)).collect::<Vec<_>>(), [&slots[0]]);
+        // (a request that ends without writing there leaves it to be copied)
+        r.tier.end_request(true, 0, 700, 700, 0.1);
+        assert!(r.tier.behind_needs(slots[0]));
+        r.tier.spare_one(&slots);
+        r.tier.before_slot(&mut r.dev, slots[0]).unwrap();
+        assert_eq!((r.dev.down, r.cache.stats().dropped_states), (0, 1));
+        r.tier.before_slot(&mut r.dev, slots[1]).unwrap();
+        assert!(r.dev.down > 0);
+        r.tier.save_behind(&mut r.dev, Goal::Rest(u64::MAX), &mut || false).unwrap();
+        assert!(!r.tier.has_behind());
+        assert_eq!((r.cache.stats().held_states, r.cache.stats().dropped_states), (3, 1));
+    }
+
+    /// A prompt behind that is the start of one host memory holds already: only its positions are to come.
+    #[test]
+    fn a_prompt_behind_may_be_shorter_than_what_host_memory_holds() {
+        let long = prompt(7 * 512 + 100, 1);
+        let mut first = rig(64 << 20, 2);
+        first.request(&long, true);
+        assert!(first.idle().complete);
+        let mut r = rig_on(Arc::clone(&first.cache), 2, false, [7, 7]);
+        r.tier = r.tier.saving_behind();
+        // (it reads the start of the long one anew: its last position is after five tiles)
+        r.tier.set_rates(Rates { to_device: 1, ..first.tier.rates() });
+        r.request(&long[..6 * 512], true);
+        r.tier.set_rates(first.tier.rates());
+        r.tier.begin_request(&mut r.table, &mut r.dev, &prompt(700, 2), &[], true, false).unwrap();
+        r.table.plan_from(&prompt(700, 2), &[], true, false, None);
+        assert!(r.tier.has_behind());
+        // (one goes on from a position before the last row it shares: here the one after five tiles)
+        for (rows, serves) in [(long.len(), true), (6 * 512, true), (5 * 512 + 9, true), (3 * 512, false)] {
+            assert_eq!(r.tier.behind_serves(&long[..rows], &[], 0).is_some(), serves, "{rows}");
+        }
+        r.tier.save_behind(&mut r.dev, Goal::Rest(u64::MAX), &mut || false).unwrap();
+        assert!(!r.tier.has_behind());
+        let next = &long[..5 * 512 + 9];
+        let mut lane = rig_on(Arc::clone(&r.cache), 2, false, [7, 7]);
+        assert_eq!(lane.request(next, true).0, 5 * 512);
+        assert!(lane.dev.rows_of(0, 5 * 512) == Rig::cold(next, 5 * 512, 2).0);
+    }
+
     /// Slices of any size save what one save does, each of them a whole tile or state at least, and the
     /// request they were for reports them.
     #[test]
@@ -3413,12 +3691,17 @@ mod tests {
         r.request(&b, true);
         assert!(r.idle().complete);
         assert_eq!(r.cache.stats().entries, 2);
-        // a third conversation: the one used least recently leaves
-        let c = prompt(3 * 512 + 100, 3);
-        r.request(&c, true);
+        // a third conversation has the room of the positions the first two can do without
+        r.request(&prompt(3 * 512 + 100, 3), true);
         assert!(r.idle().complete);
         let st = r.cache.stats();
-        assert_eq!((st.entries, st.evictions), (2, 1));
+        assert_eq!((st.entries, st.evictions, st.held_states), (3, 0, 3));
+        assert!(st.dropped_states > 0);
+        // a fourth: the one used least recently leaves
+        r.request(&prompt(3 * 512 + 100, 5), true);
+        assert!(r.idle().complete);
+        let st = r.cache.stats();
+        assert_eq!((st.entries, st.evictions), (3, 1));
         assert!(st.held_bytes <= st.budget_bytes);
         // a prefix that cannot fit at all is not saved, evicts nothing and fails no request
         let big = prompt(12 * 512 + 100, 4);
@@ -3427,7 +3710,7 @@ mod tests {
         let rep = r.idle();
         assert!(!rep.complete && rep.bytes == 0);
         let st = r.cache.stats();
-        assert_eq!((st.entries, st.refused), (2, 1));
+        assert_eq!((st.entries, st.refused), (3, 1));
     }
 
     #[test]
@@ -3620,7 +3903,8 @@ mod tests {
         let held = cache.stats().held_bytes;
         assert!(held >= 4 * MIB);
         // The engine is loaded again on a host that has 1 MiB left beside the store: less than
-        // the buffer. The store gives way: its entry leaves, and the copies are made.
+        // the buffer. The store gives way: a position its entry can do without leaves, and the
+        // copies are made.
         HOST.store(held + MIB, Ordering::Relaxed);
         let mut r2 = rig_on(Arc::clone(&cache), 4, false, [7, 7]);
         r2.tier.calibrate(&mut r2.dev).unwrap();
@@ -3628,10 +3912,10 @@ mod tests {
         assert_eq!(
             (
                 cache.stats().entries,
-                cache.stats().evictions,
+                cache.stats().dropped_states,
                 cache.stats().held_bytes
             ),
-            (0, 1, 0)
+            (1, 1, held - 2 * MIB)
         );
         // A host that cannot hold the buffer even with the store empty: refused with the
         // numbers before a byte is copied. The engine then serves without the tier.

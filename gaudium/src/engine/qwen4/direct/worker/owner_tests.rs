@@ -23,6 +23,8 @@ fn parked(rows: u64) -> crate::engine::qwen3::park_tier::ParkReport {
 struct TestDecode {
     remote: Arc<Remote>,
     spec: ModelSpec,
+    /// Whether a step was refused.
+    ended: bool,
 }
 
 impl GenEngine for TestDecode {
@@ -34,6 +36,9 @@ impl GenEngine for TestDecode {
     }
     fn hbm_bytes(&self) -> [u64; 5] {
         [1, 2, 3, 4, 5]
+    }
+    fn is_poisoned(&self) -> bool {
+        self.ended
     }
     fn prefix_stats(&self) -> Option<PrefixStats> {
         Some(PrefixStats::of_words(std::array::from_fn(|i| i as u64 + 7)))
@@ -50,6 +55,10 @@ impl GenEngine for TestDecode {
     ) -> Result<GenReport, String> {
         if prompt == [101] {
             return Err("rejected before execution".into());
+        }
+        if prompt == [102] {
+            self.ended = true;
+            return Err("step refused".into());
         }
         let mut r = GenReport {
             prompt_tokens: prompt.len(),
@@ -151,12 +160,36 @@ fn protocol_peer() {
         rows: AtomicBool::new(false),
         shortlist: AtomicBool::new(false),
         previews: AtomicBool::new(false),
+        steer_dose: std::sync::atomic::AtomicU32::new(0),
         queue_member: None,
     });
     let mut engine = TestDecode {
         remote: remote.clone(),
         spec: spec_35b(),
+        ended: false,
     };
+    if mode == "bad-digest" {
+        // Send READY with a non-matching steering patch digest, then wait for CLOSE cleanly.
+        {
+            let mut w = remote.link().unwrap();
+            w.tag(READY).unwrap();
+            for n in [1u64, 2, 3, 4, 5] {
+                w.send(n).unwrap();
+            }
+            w.send(VERSION).unwrap();
+            crate::engine::direct_steer::write_worker_digest(
+                &mut *w,
+                Some([0xdead_beef, 0xcafe_babe]),
+                |l, t| l.tag(t),
+                |l, v| l.send(v),
+            )
+            .unwrap();
+            w.flush().unwrap();
+            assert_eq!(w.code().unwrap(), CLOSE);
+            w.respond(CLOSED).unwrap();
+        }
+        return;
+    }
     remote.serve_blocks(&mut engine, dspine::Kind::DFlash2).unwrap();
     drop(engine);
     if mode == "normal" {
@@ -186,6 +219,7 @@ fn test_worker(mode: &str) -> Worker {
     let ledger = std::array::from_fn(|_| link.recv().unwrap());
     assert_eq!(ledger, [1, 2, 3, 4, 5]);
     assert_eq!(link.recv().unwrap(), VERSION);
+    assert_eq!(link.code().unwrap(), 0);
     Worker {
         // (a load without a drafter)
         ds: dspine::Client::qwen4(&EngineConfig::new("model".into(), "kernels".into()), None).unwrap(),
@@ -196,6 +230,8 @@ fn test_worker(mode: &str) -> Worker {
         ledger,
         live: LiveReporter::in_memory("test", "test", "test"),
         teardown: Teardown::default(),
+        failed: None,
+        failing: Failing::default(),
     }
 }
 
@@ -284,6 +320,41 @@ fn a_reply_carries_its_prompt_reuse_only_where_it_was_allowed() {
     assert_eq!(PrefixStats::of_words(stats.words()), stats);
 }
 
+/// The worker leaves behind a refused step. Only its receipt gives the card back.
+#[test]
+fn a_refused_step_gives_the_card_back_with_the_receipt_of_its_close() {
+    for (mode, clean) in [("normal", true), ("missing", false)] {
+        let mut engine = test_worker(mode);
+        let told = engine.generate_cancellable(&[102], &GenParams::default(), None, &mut |_| {});
+        assert!(told.is_err_and(|e| e.contains("step refused")) && engine.is_poisoned());
+        let td = engine.teardown_status().unwrap();
+        drop(engine);
+        assert_eq!(td.lock().unwrap().is_none(), clean);
+    }
+}
+
+/// An error that stays would load the model for every request.
+#[test]
+fn a_second_refused_step_without_a_whole_reply_in_between_keeps_the_card_closed() {
+    let failing = Failing::default();
+    // (a cancelled reply shows nothing)
+    let cancelled = AtomicBool::new(true);
+    for (reply, back) in [(None, true), (Some(false), true), (Some(true), false), (Some(false), true), (None, false)] {
+        let mut engine = test_worker("normal");
+        engine.failing = failing.clone();
+        let p = GenParams { max_new: 2, ..Default::default() };
+        if let Some(cancel) = reply {
+            engine.generate_cancellable(&[1], &p, cancel.then_some(&cancelled), &mut |_| {}).unwrap();
+        }
+        assert!(engine.generate_cancellable(&[102], &p, None, &mut |_| {}).is_err());
+        let td = engine.teardown_status().unwrap();
+        drop(engine);
+        let closed = td.lock().unwrap().clone();
+        assert_eq!(closed.is_none(), back, "{closed:?}");
+        assert!(closed.is_none_or(|why| why.contains("step refused") && why.contains("not loaded again")));
+    }
+}
+
 #[test]
 fn absence_of_a_clean_close_blocks_reuse_even_on_zero_exit() {
     let engine = test_worker("missing");
@@ -361,6 +432,7 @@ fn reporter_peer() {
         rows: AtomicBool::new(false),
         shortlist: AtomicBool::new(false),
         previews: AtomicBool::new(false),
+        steer_dose: std::sync::atomic::AtomicU32::new(0),
     };
     remote.inherit_queue_membership();
     let live = LiveReporter::from_env("gaudium", "test", "engine", false);
@@ -483,4 +555,48 @@ fn k0_worker_shortlist_and_need_row_fallback_match_full_row_bit_for_bit() {
     let td = engine.teardown_status().unwrap();
     drop(engine);
     assert_eq!(*td.lock().unwrap(), None);
+}
+
+#[test]
+fn ready_digest_mismatch_closes_child_cleanly() {
+    let (parent, socket) = UnixStream::pair().unwrap();
+    parent
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            concat!(module_path!(), "::protocol_peer")
+                .strip_prefix("gaudium::")
+                .unwrap(),
+        ])
+        .env("DIRECT_OWNER_TEST", "bad-digest")
+        .stdin(Stdio::from(OwnedFd::from(socket)))
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let teardown = Teardown::default();
+    let mut worker = Worker {
+        ds: dspine::Client::qwen4(&EngineConfig::new("model".into(), "kernels".into()), None).unwrap(),
+        child,
+        link: Link::new(parent).unwrap(),
+        spec: spec_35b(),
+        state: State::Busy,
+        ledger: [0; 5],
+        live: LiveReporter::in_memory("test", "test", "test"),
+        teardown: teardown.clone(),
+        failed: None,
+        failing: Failing::default(),
+    };
+    let err = finish_ready(&mut worker)
+        .expect("handshake io should succeed")
+        .expect_err("mismatched steering digest must be rejected");
+    assert!(err.contains("digest") || err.contains("steering"), "unexpected error: {err}");
+    assert!(worker.state == State::Idle, "complete READY frame must mark worker Idle for CLOSE");
+    drop(worker);
+    assert_eq!(
+        *teardown.lock().unwrap(),
+        None,
+        "child must receive CLOSE, reply CLOSED, and exit cleanly without holding the card"
+    );
 }

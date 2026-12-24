@@ -72,6 +72,8 @@ pub(super) struct Layout {
     pub(super) geom: Geometry,
     /// The command pages of its programs, where none were measured (`commands::measured`).
     pub(super) bill: Option<super::step::Bill>,
+    /// Optional activation steering target layer (`None` when `--steer` is off: zero extra HBM).
+    pub(super) steer_layer: Option<usize>,
 }
 #[derive(Default)]
 struct Declare {
@@ -177,6 +179,23 @@ pub(super) const PACK_POS: &str = "#pack.pos";
 pub(super) const PACK_BOUNDS: &str = "#pack.bounds";
 /// Rows of the widest such tile, all the keys its attention view holds.
 pub(super) const PACK_ROWS: u32 = super::commands::Attention::Early.width();
+
+/// Activation steering buffers reserved in `Layout::fields` only when `--steer` is active.
+pub(super) const STEER_R: &str = "#steer_r";
+pub(super) const STEER_ZEROS: &str = "#steer_zeros";
+pub(super) const STEER_DOSE: &str = "#steer_dose";
+pub(super) const STEER_OUT: &str = "#steer_out";
+pub(super) const STEER_X: &str = "#steer_x";
+pub(super) const STEER_DISCARD_H: &str = "#steer_discard_h";
+pub(super) const STEER_DISCARD_H8: &str = "#steer_discard_h8";
+
+pub(super) fn is_steer_workspace(name: &str) -> bool {
+    let base = name.strip_prefix("#late.").unwrap_or(name);
+    matches!(
+        base,
+        STEER_ZEROS | STEER_DOSE | STEER_OUT | STEER_X | STEER_DISCARD_H | STEER_DISCARD_H8
+    )
+}
 
 impl Declare {
     // TODO(rusty-bends-overhaul): resolving a prompt tensor by name alone
@@ -529,14 +548,25 @@ impl Layout {
     /// The layout of `graphs` at all the positions their programs reach.
     #[cfg(test)]
     pub(super) fn plan(graphs: &[(u32, GraphBuilder)], cache: bool) -> Result<Self> {
-        Self::plan_for(graphs, cache, false, None, false)
+        Self::plan_for(graphs, cache, false, None, false, None)
     }
 
     /// The layout of `graphs` serving a context of `ctx` positions: no position at or past it is
     /// admitted, written or read, and the K/V caches and the paged attention's workspace hold
     /// only the groups that cover it. `kv8`: the target's caches hold FP8.
+    #[cfg(test)]
     pub(super) fn plan_ctx(graphs: &[(u32, GraphBuilder)], cache: bool, ctx: u64, kv8: bool) -> Result<Self> {
-        Self::plan_for(graphs, cache, false, Some(ctx), kv8)
+        Self::plan_for(graphs, cache, false, Some(ctx), kv8, None)
+    }
+
+    pub(super) fn plan_ctx_steered(
+        graphs: &[(u32, GraphBuilder)],
+        cache: bool,
+        ctx: u64,
+        kv8: bool,
+        steer_layer: Option<usize>,
+    ) -> Result<Self> {
+        Self::plan_for(graphs, cache, false, Some(ctx), kv8, steer_layer)
     }
 
     // TODO(rusty-bends-overhaul): a seed layout holds no drafter weight,
@@ -544,17 +574,34 @@ impl Layout {
     /// The layout of a DFusion seed verifier's target-only graphs.
     #[cfg(test)]
     pub(super) fn plan_seed(graphs: &[(u32, GraphBuilder)], cache: bool) -> Result<Self> {
-        Self::plan_for(graphs, cache, true, None, false)
+        Self::plan_for(graphs, cache, true, None, false, None)
     }
 
     /// [`Self::plan_seed`] serving a context of `ctx` positions (see [`Self::plan_ctx`]).
     pub(super) fn plan_seed_ctx(graphs: &[(u32, GraphBuilder)], cache: bool, ctx: u64, kv8: bool) -> Result<Self> {
-        Self::plan_for(graphs, cache, true, Some(ctx), kv8)
+        Self::plan_for(graphs, cache, true, Some(ctx), kv8, None)
+    }
+
+    pub(super) fn plan_seed_ctx_steered(
+        graphs: &[(u32, GraphBuilder)],
+        cache: bool,
+        ctx: u64,
+        kv8: bool,
+        steer_layer: Option<usize>,
+    ) -> Result<Self> {
+        Self::plan_for(graphs, cache, true, Some(ctx), kv8, steer_layer)
     }
 
     // TODO(rusty-bends-overhaul): a served context is a supported one within the programs'
     // reach, and the long programs serve exactly the contexts above one page.
-    fn plan_for(graphs: &[(u32, GraphBuilder)], cache: bool, seed: bool, ctx: Option<u64>, kv8: bool) -> Result<Self> {
+    fn plan_for(
+        graphs: &[(u32, GraphBuilder)],
+        cache: bool,
+        seed: bool,
+        ctx: Option<u64>,
+        kv8: bool,
+        steer_layer: Option<usize>,
+    ) -> Result<Self> {
         let mut geom = Geometry::of(&graphs.first().ok_or("no Direct programs")?.1)?;
         let mut d = Declare::default();
         for (t, g) in graphs {
@@ -636,7 +683,44 @@ impl Layout {
                 d.constant(&format!("L{i}_{}", crate::engine::qwen3::kv8::KV8_SUFFIX), KV8_TABLE, Feed::Plain)?;
             }
         }
+        // TODO(rusty-bends-overhaul): when steer_layer is None zero bytes are reserved; when
+        // Some(sl), sl < geom.layers and all steering scratch spans cover the widest step/tile
+        // (with #late copies for paired prompt tiles so concurrent tiles never collide).
+        if let Some(sl) = steer_layer {
+            if sl >= geom.layers {
+                return Err(format!("steering layer {sl} out of range ({} layers)", geom.layers).into());
+            }
+            let max_rows = graphs.iter().map(|(t, _)| u64::from(*t)).max().unwrap_or(1);
+            let row_bf16 = geom.hidden * 2;
+            let row_f32 = geom.hidden * 4;
+            let full_bf16 = max_rows * row_bf16;
+            d.field(STEER_R, Life::Weight, row_f32)?;
+            d.field(STEER_ZEROS, Life::Weight, full_bf16)?;
+            d.field(STEER_DOSE, Life::Weight, crate::engine::direct_steer::DOSE_CELL_BYTES)?;
+            d.field(STEER_OUT, Life::Work, full_bf16)?;
+            d.field(STEER_X, Life::Work, full_bf16)?;
+            d.field(STEER_DISCARD_H, Life::Work, full_bf16)?;
+            if d.layout.fp8 {
+                d.field(STEER_DISCARD_H8, Life::Work, max_rows * geom.hidden)?;
+            }
+            let has_pair256 = graphs.iter().any(|(t, _)| *t == 256);
+            let has_pair512 = pair512()
+                && d.layout.fp8
+                && super::step::pages::pairs(geom.heads())
+                && graphs.iter().any(|(t, _)| *t == 512);
+            if has_pair256 || has_pair512 {
+                let late_rows = if has_pair512 { 512 } else { 256 };
+                let late_bf16 = late_rows * row_bf16;
+                d.field(&format!("#late.{STEER_OUT}"), Life::Work, late_bf16)?;
+                d.field(&format!("#late.{STEER_X}"), Life::Work, late_bf16)?;
+                d.field(&format!("#late.{STEER_DISCARD_H}"), Life::Work, late_bf16)?;
+                if d.layout.fp8 {
+                    d.field(&format!("#late.{STEER_DISCARD_H8}"), Life::Work, late_rows * geom.hidden)?;
+                }
+            }
+        }
         let mut a = d.layout;
+        a.steer_layer = steer_layer;
         a.geom = geom.clone();
         a.kv8 = kv8;
         a.seed = seed;
@@ -871,7 +955,12 @@ impl Local {
     }
 }
 fn separate_for_late_tile(name: &str) -> bool {
-    !name.starts_with("#pf.") && !name.starts_with("#pfr.") && name != "sp_depth"
+    !name.starts_with("#pf.")
+        && !name.starts_with("#pfr.")
+        && name != "sp_depth"
+        && name != STEER_R
+        && name != STEER_ZEROS
+        && name != STEER_DOSE
 }
 // The later of two 512-row tiles also needs the attention layers' pools:
 // its query section shares a program with the earlier tile's output.

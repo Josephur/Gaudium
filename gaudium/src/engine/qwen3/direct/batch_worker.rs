@@ -27,7 +27,7 @@ pub(crate) fn start_with_grant(
     h6: &Path,
     grant: direct_owner::Grant<'_>,
 ) -> Reply<Box<dyn GenEngine>> {
-    crate::nic::options::untapped_reason(PROFILE.long_name, "its step taps are not wired yet")?;
+    crate::nic::options::untapped_reason_allowing_steer(PROFILE.long_name, "its step taps are not wired yet")?;
     let vision = engine::vision(cfg)?;
     let images = vision.is_some();
     let features = Features { vision, lanes_media: true, ..Default::default() };

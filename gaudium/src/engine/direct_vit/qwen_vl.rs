@@ -394,6 +394,44 @@ mod tests {
         assert!(!shared.is_empty() && moved.iter().all(|m| *m == [0; 2]), "{moved:?}");
     }
 
+    /// An encoder that works in a workspace full of what others left (here: NaNs) gives the bits of one
+    /// with a workspace of its own, in programs of every size. Needs the variables of
+    /// `card_encoder_matches_the_reference`.
+    #[test]
+    #[ignore = "needs the card"]
+    fn card_encoder_reads_nothing_others_left() {
+        use super::super::{card_tests::with_room, room::Room, DirectVit};
+        let model = path("GAUDIUM_VIT_MODEL");
+        let (vs, store) = (VisionSpec::from_model_dir(&model).unwrap(), SafetensorsStore::open(&model).unwrap());
+        let (tower, records) = (tower(&vs, 8192).unwrap(), records(&vs));
+        let [weights, inputs, work] = DirectVit::hbm_parts(&tower).unwrap();
+        let bytes = DirectVit::hbm_bytes(&tower).unwrap() + weights + inputs + work + (1 << 20);
+        let routed = crate::engine::model_spec(&model).is_ok_and(|m| m.is_moe());
+        with_room(&model, bytes, routed, |session, live| {
+            live.set_phase("prefill", "encoding images");
+            let room = session.alloc_hbm(work).unwrap();
+            let [own, guest] = [None, Some(room)].map(|w| QwenVision::load(session, &path("GAUDIUM_KERNELS"), &store, &vs, tower.clone(), w).unwrap());
+            let left = vec![0xffu8; 8 << 20];
+            let mut slots = std::collections::BTreeSet::new();
+            for (name, img, _) in &records {
+                let want = own.encode(session, None, &[img], &|| false).unwrap();
+                for at in (0..work).step_by(left.len()) {
+                    session.upload_range(room, at, &left[..left.len().min((work - at) as usize)]).unwrap();
+                }
+                let got = guest.encode(session, Some(&Room::default().lend().unwrap()), &[img], &|| false).unwrap();
+                let size = guest.vit.size(img.n_patches()).unwrap().tower.slots;
+                eprintln!("{name}: {} patches in {size} slots, same bits {}", img.n_patches(), got == want);
+                assert!(want.is_some() && got == want, "{name}");
+                slots.insert(size);
+            }
+            assert!(guest.encode(session, None, &[&records[0].1], &|| false).is_err());
+            eprintln!("programs of {slots:?} slots");
+            assert_eq!(slots.len(), guest.vit.sizes.len());
+            own.release(session);
+            guest.release(session);
+        });
+    }
+
     /// What the BF16 attention weights of the card keep of each row, against a softmax in F64 of the scores the
     /// card read, at several depths of the encoder: the score blocks of a layer's last three products.
     /// Needs the variables of `card_encoder_matches_the_reference`.

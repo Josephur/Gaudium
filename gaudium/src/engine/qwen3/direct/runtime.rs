@@ -286,6 +286,10 @@ pub(super) struct Runner<'a> {
     /// The first of the tokenizer's added tokens (chat and media markers), all past its words.
     first_special: u32,
     calib: Option<Reading>,
+    /// Optional 1-lane activation steering runtime (`--steer`).
+    steer: Option<crate::engine::direct_steer::SteerRuntime>,
+    /// Number of decode steps verified under `GAUDIUM_STEER_VERIFY=1`.
+    steer_verified_steps: u64,
 }
 // TODO(rusty-bends-overhaul): a complete group of four 64-row solves
 // consumes the live state of the preceding tile, including after an image.
@@ -638,6 +642,66 @@ impl Runner<'_> {
     // TODO(rusty-bends-overhaul): no tile reads an FP8 value of another prompt's row.
     pub(super) fn rows_replaced(&mut self) {
         self.values8_done = step::pages::Values8::default();
+    }
+
+    /// Updates the 1-lane steering dose cell before a multi-lane prompt tile runs on the staging.
+    pub(super) fn prepare_steer_prefill(&mut self, dose: f32) -> Result<()> {
+        if let Some(rt) = &mut self.steer {
+            self.lease.before_program()?;
+            let _ = rt.begin_request(self.s, 0, dose, false)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the active 1-lane request had its steering dose changed mid-request.
+    fn steer_is_dirty(&self) -> bool {
+        self.steer.as_ref().is_some_and(|rt| rt.is_dirty(0))
+    }
+
+    /// Applies any live dose update from `cell` between drained steps; if the dose changed,
+    /// taints the prefix cache so mixed-dose rows are never stored or reused.
+    fn check_steer_live(&mut self, cell: Option<&std::sync::atomic::AtomicU32>) -> Result<()> {
+        let (Some(rt), Some(cell)) = (&mut self.steer, cell) else {
+            return Ok(());
+        };
+        let dose = f32::from_bits(cell.load(std::sync::atomic::Ordering::Relaxed));
+        if rt.update_dose(self.s, 0, dose)? {
+            if let Some(cache) = self.cache.as_mut() {
+                cache.taint();
+            }
+        }
+        Ok(())
+    }
+
+    /// Diagnostic check (`GAUDIUM_STEER_VERIFY=1`): verifies `L{sl}_out` -> `#steer_out` of the
+    /// last drained decode step against host BF16 arithmetic.
+    fn verify_steer_step(&mut self, rows: u32, bank: Option<bool>) -> Result<()> {
+        let Some(sl) = self.layout.steer_layer else {
+            return Ok(());
+        };
+        if !self.steer.as_ref().is_some_and(|rt| rt.verify_enabled()) {
+            return Ok(());
+        }
+        let hid = self.layout.geom.hidden as usize;
+        let row_bytes = self.layout.hidden_row();
+        let bytes = u64::from(rows) * row_bytes;
+        let raw_name = format!("L{sl}_out");
+        let raw = if bank == Some(true) {
+            // split_k0 odd step: View::resolve placed L{sl}_out at row 1 of decode_plane.
+            self.s.audit_sobs()?;
+            let off = self.checked(&raw_name, 2 * row_bytes)? + row_bytes;
+            self.s.download_range(self.slab, off, bytes)?
+        } else {
+            self.read(&raw_name, bytes)?
+        };
+        let out = self.read(super::layout::STEER_OUT, bytes)?;
+        let rt = self.steer.as_ref().unwrap();
+        let dose = rt.current_dose(0);
+        let dir = &rt.plan.steering.patch.layers[rt.plan.steering.patch.trigger].dir.direction;
+        let doses = vec![dose; rows as usize];
+        crate::engine::direct_steer::verify_rows_exact("q3-direct", &raw, &out, hid, dir, &doses)?;
+        self.steer_verified_steps += 1;
+        Ok(())
     }
     // TODO(rusty-bends-overhaul): reset parity banks and draft state. Long
     // target KV rows always have an authenticated prefix or a fresh writer.
@@ -1081,6 +1145,11 @@ impl Runner<'_> {
         }
         Ok(votes)
     }
+    /// Before a step from row `pos` on: what it writes over of a prompt on its way to host memory goes first.
+    fn before_step(&mut self, pos: usize) -> Result<()> {
+        self.cache.as_mut().map_or(Ok(()), |c| c.before_step(self.s, self.lease, pos))
+    }
+
     // TODO(rusty-bends-overhaul): each supplied ID indexes the full
     // embedding, and even rejected suffix rows have a valid KV position.
     fn launch(&mut self, ids: &[u32], pos: u32, odd: bool, previous: u32) -> Result<Vec<u32>> {
@@ -1107,6 +1176,7 @@ impl Runner<'_> {
             observer.invalidate(bank);
         }
         self.part(w, odd, RunPart::Target, pos)?;
+        self.verify_steer_step(w, bank)?;
         if let Some(observer) = self.observer.as_deref_mut() {
             observer.sample(w, bank.unwrap_or(false));
         }
@@ -1285,6 +1355,9 @@ fn plan(
         report.add(CatKv, "lanes", "K/V of every lane, beside the one prompts are read in", kv);
         report.add(CatCheckpoints, "lanes", "recurrent state of every lane", state);
         report.add(CatScratch, "lanes", "step workspace and positions", work);
+        if p.steer_bytes > 0 {
+            report.add(CatScratch, "steer-workspace", "per-lane steering direction, doses and buffers", p.steer_bytes);
+        }
         if shelves > 0 {
             report.add(CatKv, PARK_PART, "prompts parked beside the lanes (--prefix-park-gb)", shelves);
         }
@@ -1321,7 +1394,7 @@ fn command_profile(
         None => return Err("the command pages of this model are not counted".into()),
     };
     let drafter = if l.geom.draft_layers > 0 && l.geom.draft_rows < 16 { commands::DFLASH2_WINDOWS } else { 0 };
-    Ok(commands::Profile { counted, drafter, fp8: model.fp8_weights, kv8: l.kv8(), tall: l.tall(), prefix, images, encoder: tower.filter(|_| images).map(Tower::extent), park, lanes: None })
+    Ok(commands::Profile { counted, drafter, fp8: model.fp8_weights, kv8: l.kv8(), tall: l.tall(), prefix, images, encoder: tower.filter(|_| images).map(Tower::extent), park, lanes: None, steer: l.steer_layer.is_some() })
 }
 
 /// The command plan of a load that `plans` lanes share, and those of them whose programs it holds:
@@ -1430,9 +1503,20 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     if load.proposals.seed().is_some_and(|k| !matches!(k, 7 | 15)) {
         return Err("invalid Direct DFusion seed width".into());
     }
-    let (gs, mut layout) =
+    let steer_layer = load.steer.as_ref().map(|p| p.layer);
+    let (gs, layout) =
         load.proposals
-            .layout(&load.model, cfg.max_ctx, keeps(cfg), tall(cfg))?;
+            .layout_steered(&load.model, cfg.max_ctx, keeps(cfg), tall(cfg), steer_layer)?;
+    let steer_plan = crate::engine::direct_steer::SteerPlan::validate(
+        cfg.steer_file.as_ref(),
+        load.model.hidden,
+        load.model.hidden,
+        load.model.n_layers as usize,
+        1,
+        layout.prompt_rows.max(layout.step_rows).max(1),
+        &cfg.kernels_dir,
+        load.calib.is_some(),
+    )?;
     if layout.seed != load.proposals.target_only() || layout.context() != cfg.max_ctx {
         return Err("Direct layout does not match its proposal source".into());
     }
@@ -1995,7 +2079,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             Some(c) if lanes.is_none() => Some(c.with_host(&mut s, &layout, slab, &lease)?),
             cache => cache,
         };
-        let cache = cache.map(|c| c.with_disk(disk));
+        let cache = cache.map(|c| c.with_disk(disk)).transpose()?;
         let lanes = match &lanes {
             Some(p) => {
                 lease.before_program()?;
@@ -2094,6 +2178,8 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             draft_skip: 0,
             calib: load.calib.clone().map(|c| Reading { sites, into: c, rows: 0 }),
             first_special: crate::tokenizer::tiktoken::first_added_token(&cfg.model_dir).unwrap_or(layout.vocab()),
+            steer: None,
+            steer_verified_steps: 0,
         };
         runner.verify()?;
         let act = fp8_pack::act_path_of(cfg);
@@ -2114,6 +2200,28 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             verbose: cfg.verbose,
         }
         .upload(runner.s, slab, &layout, &load.model, &lease)?;
+        if let Some(plan) = steer_plan {
+            lease.before_program()?;
+            let span_of = |name: &str| -> Result<g2cf_exec::arena::Span> {
+                let f = layout.fields.get(name).ok_or_else(|| format!("missing steering field {name}"))?;
+                Ok(slab.span().subspan(f.offset, f.bytes)?)
+            };
+            let zeros = layout.fields.get(super::layout::STEER_ZEROS).ok_or("missing #steer_zeros")?;
+            runner.s.upload_range(slab, zeros.offset, &vec![0u8; zeros.bytes as usize])?;
+            let spans = crate::engine::direct_steer::SteerSpans {
+                r: span_of(super::layout::STEER_R)?,
+                doses: span_of(super::layout::STEER_DOSE)?,
+                out: None,
+                prefill_dose: None,
+                lanes: 1,
+            };
+            let rt = crate::engine::direct_steer::SteerRuntime::new(runner.s, slab, plan, spans)?;
+            eprintln!(
+                "[q3-direct] steering ready: patch='{}' layer={} hidden={}",
+                rt.plan.steering.patch.name, rt.plan.layer, rt.plan.hidden
+            );
+            runner.steer = Some(rt);
+        }
         lease.before_program()?;
         let (started, requests) = match (purpose, lanes) {
             (Work::Lanes { serve, .. }, Some(lanes)) => {
@@ -2123,6 +2231,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
                 let mut server = batch::Server::new(&mut runner, lanes, &load, pictures, ledger)?;
                 live.set_phase("idle", "ready");
                 serve(&mut server)?;
+                drop(server);
                 return runner.verify();
             }
             (Work::Requests { started, requests }, None) => (started, requests),
@@ -2158,9 +2267,11 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
                 },
             );
             let mut result = runner.request(&load, encoder.as_mut().map(|e| (e, &mut kept)), request, taps.as_deref_mut());
+            let steer_dirty = runner.steer_is_dirty();
             if let Some(cache) = runner.cache.as_mut() {
-                // a cancelled pass keeps its drained rows; any other end keeps nothing
-                cache.close(matches!(result, Ok(Event::Done(..))));
+                // a cancelled pass keeps its drained rows unless steering changed mid-request
+                let keep = matches!(result, Ok(Event::Done(..))) && !steer_dirty;
+                cache.close(keep);
                 if let Ok(Event::Done(_, _, prefix)) = &mut result {
                     *prefix = cache.stats();
                 }
@@ -2182,6 +2293,12 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
                     return Err(e);
                 }
             }
+        }
+        if runner.steer_verified_steps > 0 {
+            eprintln!(
+                "[q3-direct] GAUDIUM_STEER_VERIFY: {} steps verified, 0 mismatches",
+                runner.steer_verified_steps
+            );
         }
         runner.verify()
     })();
@@ -2404,7 +2521,29 @@ impl Runner<'_> {
         } else {
             self.install_positions(&load.model, &load.rope, r.positions, None, None, need)?;
         }
-        let marks = super::reuse::Marks::new(r.positions, self.images.as_ref().map_or(&[], |v| v.ids.as_slice()));
+        let (dose_cell, init_dose, steer_mark) = match load.remote.as_deref() {
+            Some(c) if self.steer.is_some() => {
+                let cell = c.steer_dose_cell();
+                let snap = crate::engine::direct_steer::InitialDose::snapshot(
+                    cell,
+                    self.steer.as_ref().map(|rt| &rt.plan),
+                );
+                (Some(cell), snap.dose, snap.mark)
+            }
+            Some(_) => (None, 0.0, None),
+            None => (r.steer_dose.as_deref(), r.init_steer_dose, r.steer_mark),
+        };
+        if let Some(rt) = &mut self.steer {
+            self.lease.before_program()?;
+            // TODO(rusty-bends-overhaul): a failed initial steering dose H2D upload is a fatal
+            // device error that ends the owner session, never a soft request rejection.
+            rt.begin_request(self.s, 0, init_dose, self.images.is_some())?;
+        }
+        let marks = super::reuse::Marks::new(
+            r.positions,
+            steer_mark,
+            self.images.as_ref().map_or(&[], |v| v.ids.as_slice()),
+        );
         if let Some(cache) = self.cache.as_mut() {
             // parking copies go through the live state, which the reset clears next
             cache.before_reset(self.s, self.lease, &r.prompt, p.cache_prompt, &marks)?;
@@ -2443,7 +2582,7 @@ impl Runner<'_> {
                 pos = found.rows.min(prompt - 1);
                 odd = found.odd;
             }
-            if let Some(row) = cache.save_row() {
+            if let Some(row) = cache.save_row(prompt, &marks).filter(|_| p.cache_prompt) {
                 // a state saved below the prompt's end needs the drafter's rows before it
                 self.draft_skip = self.draft_skip.min(row.saturating_sub(self.draft_ring as usize));
             }
@@ -2536,13 +2675,16 @@ impl Runner<'_> {
             } else {
                 during(Phase::Draft, || choose(self, pos, report.generated_tokens.len(), &policy))?
             };
-            if prefill
-                && !cached
-                && remote
-                    .map(|c| c.prompt_progress(pos as u64, report.reused_tokens))
-                    .transpose()?
-                    .unwrap_or(false)
-            {
+            if ack_and_sync_steer(
+                prefill && !cached,
+                || {
+                    Ok(remote
+                        .map(|c| c.prompt_progress(pos as u64, report.reused_tokens))
+                        .transpose()?
+                        .unwrap_or(false))
+                },
+                || self.check_steer_live(dose_cell),
+            )? {
                 report.stopped_by_cancel = true;
                 break;
             }
@@ -2620,22 +2762,28 @@ impl Runner<'_> {
                         )
                     })?
                 };
+                let may_store = crate::engine::direct_steer::prompt_may_store(self.steer_is_dirty());
                 if let Some(cache) = self.cache.as_mut() {
-                    let end = pos + covered;
-                    // the state a cold read reaches at a boundary: a full pair, or two tiles where
-                    // the pair holds image rows (any tile of a long context), with every drafter
-                    // context row a resume reads
-                    let pairs = pair.is_some() || tall_pair || self.layout.long() || self.images.is_some();
-                    let drafted = self.draft_skip == 0 || end >= self.draft_skip.saturating_add(self.draft_window);
-                    cache.part_done(self.s, self.lease, end, odd, pairs && drafted)?;
-                    if end == prompt {
-                        cache.save_end(self.s, self.lease, &r.prompt, odd)?;
+                    if may_store {
+                        let end = pos + covered;
+                        // the state a cold read reaches at a boundary: a full pair, or two tiles where
+                        // the pair holds image rows (any tile of a long context), with every drafter
+                        // context row a resume reads
+                        let pairs = pair.is_some() || tall_pair || self.layout.long() || self.images.is_some();
+                        let drafted = self.draft_skip == 0 || end >= self.draft_skip.saturating_add(self.draft_window);
+                        cache.part_done(self.s, self.lease, end, odd, pairs && drafted)?;
+                        if end == prompt {
+                            cache.save_end(self.s, self.lease, &r.prompt, odd)?;
+                        }
+                    } else {
+                        cache.taint();
                     }
                 }
                 ans
             } else if let Some(verified) = drained {
                 verified
             } else {
+                self.before_step(pos)?;
                 during(Phase::Verify, || self.launch(&ids[..w], pos as u32, odd, previous))?
             };
             drop(previous_keys);
@@ -2962,6 +3110,7 @@ impl Runner<'_> {
                         }
                         // No socket access, token pick, acceptance or state
                         // publication until the previous block has its ACK.
+                        self.before_step(pos)?;
                         let votes = during(Phase::Verify, || self.launch(&inputs, pos as u32, !odd, previous))?;
                         Ok(Some(VerifiedBlock {
                             pos,
@@ -3069,7 +3218,9 @@ pub(super) fn plans(
 ) -> Result<Vec<crate::engine::mem_report::MemReport>> {
     // A seed reserves the same command plans as DSpine: an upper bound of
     // its smaller program set, allocated and reported in full.
-    let (_, layout) = source.layout(model, cfg.max_ctx, keeps(cfg), tall(cfg))?;
+    let steer_layer = crate::engine::direct_steer::resolve_patch(cfg.steer_file.as_ref(), model)?
+        .map(|p| p.layer);
+    let (_, layout) = source.layout_steered(model, cfg.max_ctx, keeps(cfg), tall(cfg), steer_layer)?;
     let taps = taps_of(cfg, model)?;
     require_profile(taps.is_some(), profile)?;
     let extra = taps.as_ref().map_or(0, |p| p.hbm_bytes());
@@ -3127,7 +3278,9 @@ pub(super) fn park_plan(
     if !parks(cfg) {
         return Ok(None);
     }
-    let (_, layout) = source.layout(model, cfg.max_ctx, keeps(cfg), tall(cfg))?;
+    let steer_layer = crate::engine::direct_steer::resolve_patch(cfg.steer_file.as_ref(), model)?
+        .map(|p| p.layer);
+    let (_, layout) = source.layout_steered(model, cfg.max_ctx, keeps(cfg), tall(cfg), steer_layer)?;
     if cfg.park_told.is_some() {
         return super::reuse::park_for(cfg, &layout, 0);
     }
@@ -3137,6 +3290,24 @@ pub(super) fn park_plan(
         .max()
         .unwrap_or(0);
     super::reuse::park_for(cfg, &layout, rest)
+}
+
+/// Reports prefill progress to the parent (when running as a remote worker) and then syncs any
+/// live steering dose update delivered in the `PREFILL` ACK immediately before launching the next
+/// prompt tile or decode step. Returns `Ok(true)` if the request was cancelled.
+// TODO(rusty-bends-overhaul): a `GO_DOSE` carried by the `PREFILL` ACK is applied before the
+// upcoming prompt tile launches so that tile neither runs under the old dose nor saves rows under
+// the old key.
+fn ack_and_sync_steer(
+    prefill_tile: bool,
+    prompt_progress: impl FnOnce() -> Result<bool>,
+    check_steer: impl FnOnce() -> Result<()>,
+) -> Result<bool> {
+    if prefill_tile && prompt_progress()? {
+        return Ok(true);
+    }
+    check_steer()?;
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -3325,6 +3496,69 @@ mod prompt_tests {
                 if n < 480 { Pair::Serial } else { Pair::Both }
             );
         }
+    }
+
+    #[test]
+    fn ack_and_sync_steer_observes_live_dose_delivered_by_prefill_ack_before_launch() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let cell = AtomicU32::new(0.0f32.to_bits());
+        let mut applied_dose = 0.0f32;
+        let mut dirty = false;
+
+        // Simulate a PREFILL ACK carrying GO_DOSE = 2.0 right before launching the next tile.
+        let cancelled = ack_and_sync_steer(
+            true,
+            || {
+                cell.store(2.0f32.to_bits(), Ordering::Relaxed);
+                Ok(false)
+            },
+            || {
+                let d = f32::from_bits(cell.load(Ordering::Relaxed));
+                if d.to_bits() != applied_dose.to_bits() {
+                    applied_dose = d;
+                    dirty = true;
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!cancelled);
+        assert_eq!(applied_dose, 2.0, "live dose from PREFILL ACK must apply before tile launch");
+        assert!(dirty);
+        assert!(!crate::engine::direct_steer::prompt_may_store(dirty));
+
+        // Cancellation reported in the PREFILL ACK short-circuits before dose sync.
+        let mut synced = false;
+        let cancelled = ack_and_sync_steer(
+            true,
+            || Ok(true),
+            || {
+                synced = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(cancelled);
+        assert!(!synced);
+
+        // Non-prefill (decode) steps still sync live dose without calling prompt_progress.
+        let mut acked = false;
+        let mut decode_synced = false;
+        let cancelled = ack_and_sync_steer(
+            false,
+            || {
+                acked = true;
+                Ok(false)
+            },
+            || {
+                decode_synced = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!cancelled);
+        assert!(!acked);
+        assert!(decode_synced);
     }
 }
 

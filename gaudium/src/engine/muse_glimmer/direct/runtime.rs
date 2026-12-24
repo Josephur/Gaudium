@@ -3271,45 +3271,20 @@ impl ResidentModel {
     /// When `GAUDIUM_STEER_VERIFY=1`, read back the unsteered input and steered output at the
     /// steering layer after a drained step and check every BF16 element against host arithmetic.
     pub(super) fn verify_steer_step(&mut self, rows: usize, block: bool) -> Result<()> {
-        if !direct_steer::verify_enabled() {
-            return Ok(());
-        }
         let (Some(rt), Some(st)) = (&self.steer, self.layout.steer) else {
             return Ok(());
         };
+        if !rt.verify_enabled() {
+            return Ok(());
+        }
         let (raw_span, out_span) = if block { (st.block_raw, st.block_out) } else { (st.t1_raw, st.t1_out) };
         let dose = rt.current_dose(0);
-        let dir = rt.plan.steering.patch.layers[rt.plan.steering.patch.trigger].dir.direction.clone();
+        let dir = &rt.plan.steering.patch.layers[rt.plan.steering.patch.trigger].dir.direction;
         let bytes = rows as u64 * u64::from(HIDDEN) * 2;
         let raw = self.session.download_range(self.hbm, self.layout.offset(raw_span), bytes)?;
         let out = self.session.download_range(self.hbm, self.layout.offset(out_span), bytes)?;
-        let row_bytes = HIDDEN as usize * 2;
-        let mut mismatches = 0usize;
-        for r in 0..rows {
-            let x_u16: Vec<u16> = raw[r * row_bytes..(r + 1) * row_bytes]
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect();
-            let got_u16: Vec<u16> = out[r * row_bytes..(r + 1) * row_bytes]
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect();
-            let expected = direct_steer::reference_bf16_row(&x_u16, &dir, dose);
-            for (i, (&a, &b)) in expected.iter().zip(got_u16.iter()).enumerate() {
-                if a != b {
-                    if mismatches < 4 {
-                        eprintln!(
-                            "[mg-direct] STEER VERIFY MISMATCH layer={} row={r} col={i} dose={dose}: host=0x{a:04x} card=0x{b:04x}",
-                            st.layer,
-                        );
-                    }
-                    mismatches += 1;
-                }
-            }
-        }
-        if mismatches > 0 {
-            return Err(format!("Muse Glimmer steering arithmetic mismatch: {mismatches} BF16 elements (dose={dose})").into());
-        }
+        let doses = vec![dose; rows];
+        direct_steer::verify_rows_exact("mg-direct", &raw, &out, HIDDEN as usize, dir, &doses)?;
         eprintln!("[mg-direct] STEER VERIFY OK layer={} rows={rows} dose={dose:.4} (0 mismatches)", st.layer);
         Ok(())
     }

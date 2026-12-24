@@ -50,6 +50,32 @@ fn failed_close(status: &Teardown, reason: String) -> String {
     reason
 }
 
+/// The report of a finished step says that the card ran other descriptors than the step has. A launch
+/// waits for its step before it reads the report, so nothing is in flight, and nothing the step
+/// wrote is used.
+#[derive(Debug)]
+pub(super) struct StepRefused(pub(super) String);
+
+impl std::fmt::Display for StepRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StepRefused {}
+
+/// Whether an owner whose request failed with `why` leaves its loop as behind its last request, and
+/// closes by the same checks. The next request then loads the model again.
+// TODO(rusty-bends-overhaul): only the refused report of a finished step ends an owner without an
+// error. Whatever else comes back from the card, and every error without a kind, keeps it closed.
+fn ends_as_usual(why: &(dyn std::error::Error + 'static)) -> bool {
+    let refused = why.is::<StepRefused>();
+    if refused {
+        eprintln!("[gaudium] Direct-SCAL refused a step ({why}): this model closes, the next request loads it again");
+    }
+    refused
+}
+
 /// Only a host picker rejection after a completed row is request-local.
 /// Device, ledger, lease and readback failures must close the owner.
 #[derive(Debug)]
@@ -192,7 +218,7 @@ pub(super) fn direct_precision(cfg: &EngineConfig, spec: &mut ModelSpec, diagnos
 /// decide the bytes of the state too.
 // TODO(rusty-bends-overhaul): loads of other formats or other activation scales never have
 // equal names.
-fn stored_weights(cfg: &EngineConfig, spec: &ModelSpec) -> String {
+pub(super) fn stored_weights(cfg: &EngineConfig, spec: &ModelSpec) -> String {
     let dense = crate::engine::direct_files::weights(cfg, spec.fp8_weights);
     // (the experts scale their rows as they run: of the table only the layers it keeps count)
     let kept: Vec<_> = spec.bf16_sites.iter().map(String::as_str).collect();
@@ -624,12 +650,11 @@ fn allocation(
     })
 }
 
-/// A configuration with its kept positions settled, and its plan: the drafter, the memory and the
-/// bytes of one kept position.
-type KeptPlan = (EngineConfig, (Option<PathBuf>, crate::engine::mem_report::MemReport, u64));
+/// A configuration with its kept positions settled, and its plan: the drafter and the memory.
+type KeptPlan = (EngineConfig, (Option<PathBuf>, crate::engine::mem_report::MemReport));
 /// What was settled for each configuration planned in this process ([`super::Options::kept_plan`]):
 /// the plan, the kept positions and what parks beside them.
-static PLANS: Plans<((Option<PathBuf>, crate::engine::mem_report::MemReport, u64), u64, Option<(u64, u64)>)> = Plans::new(64);
+static PLANS: Plans<((Option<PathBuf>, crate::engine::mem_report::MemReport), u64, Option<(u64, u64)>)> = Plans::new(64);
 
 impl super::Options {
     fn tap_plan(self, spec: &ModelSpec, probes: Option<&Path>, profile: bool, max_ctx: u64) -> Reply<Option<DirectPlan>> {
@@ -643,11 +668,10 @@ impl super::Options {
         DirectPlan::new(super::super::insight::tap_model(spec), max_ctx, 1, probes)
     }
 
-    /// The HBM bytes of a block verifier load of `cfg`, and of each prompt position it keeps
-    /// (as many as [`Self::kept_config`] plans).
-    pub(crate) fn verifier_bytes(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<(u64, [u64; 2])> {
-        let (cfg, (_, report, kept)) = self.kept_plan(spec, cfg, profile)?;
-        Ok((plan_total(&report)?, [prefix_slots(&cfg), kept]))
+    /// The HBM bytes of a block verifier load of `cfg`, with the prompt positions it keeps
+    /// ([`Self::kept_config`]).
+    pub(crate) fn verifier_bytes(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<u64> {
+        plan_total(&self.kept_plan(spec, cfg, profile)?.1.1)
     }
 
     /// What keeps a load of `cfg` without a drafter on the engine that reads one row a step: the
@@ -1152,9 +1176,11 @@ fn run(
                         let _ = request.reply.send(Ok(Event::Rejected(err.to_string())));
                         continue;
                     }
-                    let message = err.to_string();
-                    let _ = request.reply.send(Err(message));
-                    return Err(err);
+                    let _ = request.reply.send(Err(err.to_string()));
+                    if !ends_as_usual(err.as_ref()) {
+                        return Err(err);
+                    }
+                    break;
                 }
             }
         }
@@ -1302,6 +1328,54 @@ fn a_host_rejection_keeps_the_owner_but_a_device_failure_retires_it() {
     assert_eq!(request(&mut engine), "closed direct engine");
     drop(engine);
     assert_eq!(teardown.lock().unwrap().as_deref(), Some("failed drain"));
+}
+
+/// Only a refused report gives the card back, and only behind a session that is whole.
+#[cfg(test)]
+#[test]
+fn only_a_refused_step_on_a_whole_session_lets_the_model_load_again() {
+    type Why = fn() -> Box<dyn std::error::Error>;
+    let refused: Why = || StepRefused("T128 step routing 34/606/76 expected stock=76".into()).into();
+    let token: Why = || "invalid direct token -1".into();
+    let picker: Why = || PickRejected("no token".into()).into();
+    for (why, lost, back) in [(refused, None, true), (refused, Some("DAG session tainted"), false), (token, None, false), (picker, None, false)] {
+        let (commands, rx) = mpsc::sync_channel::<Request>(0);
+        let worker = thread::spawn(move || {
+            let request = rx.recv().unwrap();
+            let why = why();
+            request.reply.send(Err(why.to_string())).unwrap();
+            if !ends_as_usual(why.as_ref()) {
+                return Err(why.to_string());
+            }
+            lost.map_or(Ok(()), |e| Err(e.into()))
+        });
+        let teardown = Teardown::default();
+        let mut engine = Engine {
+            remote: false,
+            tapped: false,
+            verify: None,
+            draft: None,
+            vision: None,
+            image_limits: (0, 0),
+            pending: vec![],
+            last_vision: None,
+            max_ctx: KV_CHUNK,
+            stats: cache::Stats::default(),
+            spec: crate::engine::qwen4::tests::spec_35b(),
+            ledger: [0; 5],
+            profile: crate::live_report::LiveReporter::disabled().profile_handle(),
+            requests: Some(commands),
+            worker: Some(worker),
+            teardown: teardown.clone(),
+            calib: None,
+        };
+        let told = engine.generate_cancellable(&[1], &GenParams::default(), None, &mut |_| {});
+        // (this owner serves nothing more either way: what it keeps may not be what the step left)
+        assert!(told.is_err_and(|e| e == why().to_string()) && engine.is_poisoned());
+        drop(engine);
+        let closed = teardown.lock().unwrap().clone();
+        assert_eq!(closed.is_none(), back, "{closed:?}");
+    }
 }
 
 #[cfg(test)]

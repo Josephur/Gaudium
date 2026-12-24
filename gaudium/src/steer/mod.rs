@@ -719,7 +719,8 @@ pub fn apply_status(family: ModelFamily) -> ApplyStatus {
         // refuses the patch: `engine/gemma4_steer.rs`)
         ModelFamily::Gemma4 => ApplyStatus { wired: true, why: "" },
         ModelFamily::Gemma4Assistant => ApplyStatus { wired: false, why: KERNEL },
-        ModelFamily::Qwen3 | ModelFamily::Qwen3Moe | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe => ApplyStatus { wired: false, why: KERNEL },
+        ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe => ApplyStatus { wired: true, why: "" },
+        ModelFamily::Qwen3Moe => ApplyStatus { wired: false, why: KERNEL },
         ModelFamily::Qwen4Moe => ApplyStatus { wired: false, why: KERNEL },
         ModelFamily::Inkling2 => ApplyStatus { wired: false, why: KERNEL },
         ModelFamily::MuseGlimmer => ApplyStatus { wired: true, why: "" },

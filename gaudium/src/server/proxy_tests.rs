@@ -1640,21 +1640,22 @@ fn an_event_stream_passes_through_as_it_arrives() {
 #[test]
 fn an_idle_event_stream_gets_comment_lines_only_between_lines() {
     let t = target(None, |req, s| {
-        let kind = if req.path == "/json" {
-            "application/json"
+        // (the stream's pauses are long: on a busy machine the proxy's thread can get no core for a while)
+        let (kind, pause) = if req.path == "/json" {
+            ("application/json", Duration::from_millis(100))
         } else {
-            "text/event-stream"
+            ("text/event-stream", Duration::from_millis(500))
         };
         let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\n\r\n");
         let _ = s.flush();
-        thread::sleep(Duration::from_millis(180));
+        thread::sleep(pause);
         // a line cut in two by a pause: nothing may be put inside it
         let _ = s.write_all(b"data: par");
         let _ = s.flush();
-        thread::sleep(Duration::from_millis(180));
+        thread::sleep(pause);
         let _ = s.write_all(b"tial\n");
         let _ = s.flush();
-        thread::sleep(Duration::from_millis(180));
+        thread::sleep(pause);
         let _ = s.write_all(b"\ndata: end\n\n");
     });
     let mut p = proxy(&[], &["127.0.0.1"]);

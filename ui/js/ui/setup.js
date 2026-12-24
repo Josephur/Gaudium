@@ -262,6 +262,7 @@ export function ModelSetup({ engine, guard, jobs, job, info: loading, online, no
       ${field('Quantization', 'quant', ['BF16', 'FP8', 'Q8_0'])}
       ${field('Backend', 'backend', ['Direct', 'Wave'])}
     </div>
+    ${row.refused && !changeContext ? html`<p class="setup-down" role="alert">This model cannot run with these settings: ${row.refused}</p>` : null}
     ${!!row.context && html`<${ContextSize} row=${row} limits=${limits} error=${bounds[limitKey]?.error} managed=${catalog.management} access=${access} text=${size}
       disabled=${!access || !!pending || !!edit} onChange=${value => setSizes({ ...sizes, [row.id]:value })} />`}
     <nav aria-label="Model options">${['Drafter', 'Features · ' + count, 'DFusion'].map((title, i) =>

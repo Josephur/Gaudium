@@ -22,7 +22,7 @@ use crate::verified::{hc_save_ok, ln_fork_takes, pk_must_park, pk_park_pick, pk_
 use crate::engine::{
     direct_host::HostSide,
     direct_prefix::{block_captures, next_capture},
-    qwen3::host_tier::{idle_long_enough, Copier},
+    qwen3::host_tier::{idle_long_enough, Copier, Goal},
     qwen3::park_tier::images_upto,
     qwen3::prefix_cache::{shared_rows, ImageId, Plan, PrefixCache, PrefixStats},
 };
@@ -40,12 +40,14 @@ pub(super) struct Kept {
     pub slots: u64,
     /// Bytes of that state (0: the rows are all there is, and a position is only a number).
     pub state: u64,
+    /// Rows a lane's cache is written in at once: its prompt comes to it in whole chunks of so many.
+    pub chunk: u64,
 }
 
 impl Kept {
     /// `asked` positions a lane; without a state one stands for the end of every tile.
-    pub(super) fn of(tile: u64, asked: u64, state: u64) -> Self {
-        Self { tile, wide: 1, slots: if state == 0 { asked.min(1) } else { asked }, state }
+    pub(super) fn of(tile: u64, asked: u64, state: u64, chunk: u64) -> Self {
+        Self { tile, wide: 1, slots: if state == 0 { asked.min(1) } else { asked }, state, chunk }
     }
 }
 
@@ -260,7 +262,11 @@ impl LaneReuse {
     // holds, and only into the lane of the request, which reads nothing then.
     pub(super) fn bring(&mut self, lane: usize, prompt: &[i32], marks: &[ImageId], wanted: bool, copier: &mut dyn Copier) -> Result<(), Box<dyn std::error::Error>> {
         self.brought = None;
+        // (a chat that comes back while it is still on its way to host memory)
         let (_, offer) = self.best(lane, prompt, marks, wanted);
+        for host in self.hosts.iter_mut().filter(|h| wanted && h.has_behind()) {
+            host.save_for(copier, prompt, marks, offer)?;
+        }
         if let Some(host) = self.hosts.get_mut(lane) {
             self.brought = host.begin_with(copier, &mut self.tables[lane], prompt, marks, wanted, offer)?.map(|shared| (lane, shared));
         }
@@ -270,6 +276,27 @@ impl LaneReuse {
     /// Whether [`Self::bring`] would first save something of what lane `lane` holds.
     pub(super) fn saves_first(&self, lane: usize, prompt: &[i32], marks: &[ImageId], wanted: bool) -> bool {
         self.hosts.get(lane).is_some_and(|h| h.saves_first(&self.tables[lane], prompt, marks, wanted))
+    }
+
+    /// Whether a prompt some request writes over is still on its way to host memory.
+    pub(super) fn has_behind(&self) -> bool {
+        self.hosts.iter().any(HostSide::has_behind)
+    }
+
+    /// Before the card writes to lane `lane`'s rows below `rows` or to the rest of their last chunk, to kept
+    /// slot `slot`, or to both: what is there and still to go to host memory goes first.
+    // TODO(rusty-bends-overhaul): no row and no slot of a lane is written while the prompt behind its
+    // request lacks it.
+    pub(super) fn before(&mut self, lane: usize, rows: usize, slot: Option<usize>, copier: &mut dyn Copier) -> Result<(), Box<dyn std::error::Error>> {
+        let (Kept { tile, chunk, .. }, first) = (self.kept, self.slot(lane, 0));
+        let Some(host) = self.hosts.get_mut(lane).filter(|h| h.has_behind()) else { return Ok(()) };
+        host.save_behind(copier, Goal::Tiles((rows as u64).next_multiple_of(chunk.max(1)).div_ceil(tile)))?;
+        slot.map_or(Ok(()), |s| host.before_slot(copier, s - first))
+    }
+
+    /// About `bytes` of what is left of such a prompt.
+    pub(super) fn save_behind(&mut self, copier: &mut dyn Copier, bytes: u64) -> Result<(), Box<dyn std::error::Error>> {
+        self.hosts.iter_mut().find(|h| h.has_behind()).map_or(Ok(()), |h| h.save_behind(copier, Goal::Rest(bytes)))
     }
 
     /// One slice of that save, of about `bytes`, between two tiles or steps of other lanes.
@@ -388,10 +415,14 @@ impl LaneReuse {
             own.restore_done(tiles);
             start.copy = to.filter(|_| !stateless).map(|to| self.slot(lane, to));
         }
-        let plan = self.tables[lane].plan_from(prompt, marks, wanted, false, restored);
+        let mut plan = self.tables[lane].plan_from(prompt, marks, wanted, false, restored);
         if plan.resume != rows || rows >= prompt.len() as u64 || (rows > 0) != plan.resume_slot.is_some() {
             self.tables[lane].clear();
             return Err(format!("lane {lane} would go on at row {} of {}, not at {rows}", plan.resume, prompt.len()));
+        }
+        if let Some(host) = self.hosts.get_mut(lane) {
+            // (a position costs the first token the save of what its slot holds)
+            host.spare(&mut self.tables[lane], &mut plan, prompt.len() as u64 - rows);
         }
         if let Some(host) = self.hosts.get_mut(lane) {
             if from != lane {
@@ -564,7 +595,7 @@ mod tests {
 
     #[test]
     fn a_request_goes_on_from_the_lane_that_shares_most() {
-        let mut r = LaneReuse::new(3, Kept::of(512, 3, 1 << 20)).unwrap();
+        let mut r = LaneReuse::new(3, Kept::of(512, 3, 1 << 20, 512)).unwrap();
         let long = ids(10_000, 0);
         assert_eq!(read(&mut r, 0, &long, &[]).rows, 0);
         assert_eq!(read(&mut r, 1, &long[..3000], &[]), Start { rows: 0, common: 0, from: 1, slot: 3, copy: None }, "lane 0 keeps no position that low");
@@ -587,13 +618,13 @@ mod tests {
         assert_eq!((r.stats().last_reused_rows, r.stats_of(2).last_reused_rows), (0, 19 * 512));
         r.forget(1);
         assert_eq!((r.held(1), r.held(0)), (0, 10_000));
-        assert!(LaneReuse::new(2, Kept::of(512, 0, 0)).is_none());
+        assert!(LaneReuse::new(2, Kept::of(512, 0, 0, 512)).is_none());
     }
 
     /// Without a state, positions cost nothing: a prompt that shares only its start goes on too.
     #[test]
     fn rows_alone_are_kept_back_to_the_start() {
-        let mut r = LaneReuse::new(2, Kept::of(512, 1, 0)).unwrap();
+        let mut r = LaneReuse::new(2, Kept::of(512, 1, 0, 512)).unwrap();
         let long = ids(60_000, 0);
         read(&mut r, 0, &long, &[]);
         for (shared, rows) in [(500usize, 0), (512, 0), (513, 512), (2000, 1536), (59_000, 58_880)] {
@@ -611,7 +642,7 @@ mod tests {
     #[test]
     fn a_prompt_goes_to_a_shelf_only_when_it_would_be_lost() {
         let shelves = |count, rows| Shelves { count, rows, row_bytes: 1 };
-        let mut r = LaneReuse::new(2, Kept::of(512, 3, 1 << 20)).unwrap().with_shelves(shelves(2, 16_384));
+        let mut r = LaneReuse::new(2, Kept::of(512, 3, 1 << 20, 512)).unwrap().with_shelves(shelves(2, 16_384));
         let (a, b, c, d) = (ids(10_000, 0), ids(9000, 1), ids(20_000, 2), ids(3000, 3));
         let next = |p: &[i32]| [p, &ids(600, 9)[..]].concat();
         assert_eq!(r.park(0, &a, &[], true), None, "it holds nothing");
@@ -645,7 +676,7 @@ mod tests {
 
     #[test]
     fn rows_without_a_state_are_parked_to_their_end() {
-        let mut r = LaneReuse::new(2, Kept::of(512, 1, 0)).unwrap().with_shelves(Shelves { count: 1, rows: 8192, row_bytes: 1 });
+        let mut r = LaneReuse::new(2, Kept::of(512, 1, 0, 512)).unwrap().with_shelves(Shelves { count: 1, rows: 8192, row_bytes: 1 });
         let (a, b) = (ids(5000, 0), ids(9000, 1));
         read(&mut r, 1, &a, &[]);
         assert_eq!(r.park(1, &b, &[], true), Some(Park { shelf: 2, rows: 5000, state: None }));
@@ -680,7 +711,7 @@ mod tests {
     #[test]
     fn steering_marks_isolate_lanes_and_shelves_and_forget_touches_only_one_lane() {
         let shelves = Shelves { count: 1, rows: 16_384, row_bytes: 1 };
-        let mut r = LaneReuse::new(2, Kept::of(512, 3, 1 << 20)).unwrap().with_shelves(shelves);
+        let mut r = LaneReuse::new(2, Kept::of(512, 3, 1 << 20, 512)).unwrap().with_shelves(shelves);
         let prompt = ids(6000, 11);
         let m1 = [ImageId { start: 0, len: 0, rows: 0, cols: 0, pixels: [0x5354_4545, 1] }];
         let m2 = [ImageId { start: 0, len: 0, rows: 0, cols: 0, pixels: [0x5354_4545, 2] }];

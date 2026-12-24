@@ -547,6 +547,10 @@ pub(super) fn handle_embeddings(state: &Arc<AppState>, req: &HttpRequest, stream
         }
     };
     let m = &state.models[idx];
+    if let Some(why) = state.refusal(idx) {
+        write_error(stream, 400, "invalid_request_error", why);
+        return;
+    }
     if !m.is_embedding {
         write_error(
             stream,

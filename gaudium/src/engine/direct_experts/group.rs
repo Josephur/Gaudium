@@ -1197,8 +1197,8 @@ mod tests {
             // Counter validation for a 20-layer T64 half-section.
             let patched = 20 * 2 * used as u64;
             let skipped = 20 * 5 * 128 - patched;
-            assert!(rows::trimmed_t64_counters(20, active_t, patched, skipped));
-            assert!(!rows::trimmed_t64_counters(20, active_t, patched + 1, skipped - 1));
+            assert!(trimmed_ran(20, active_t, patched, skipped));
+            assert!(!trimmed_ran(20, active_t, patched + 1, skipped - 1));
 
             // Stale scratch pre-filled with 0xFFFF (BF16 NaN, e.g. reused i32 -1 from mw_pos):
             // `direct_mcomb_pad` guarantees bit-identical valid rows AND finite +0.0 tail rows.
@@ -1250,6 +1250,28 @@ mod tests {
         assert_eq!(sim_tail.scnt, sim_clean.scnt);
     }
 
+    /// Whether `layers` passes of 64 rows, `active` of them the prompt's, may report these descriptors.
+    fn trimmed_ran(layers: u64, active: usize, patched: u64, skipped: u64) -> bool {
+        step_experts(64, SlotShape::SMALL).ran_padded(layers, (layers, active), patched, skipped)
+    }
+
+    /// The banks of FP8 route the padding of a tile too: their bounds do not follow its prompt rows.
+    #[test]
+    fn a_padded_tile_is_checked_as_its_layers_route_it() {
+        let pass = step_experts(64, SlotShape::SMALL);
+        // (what four FP8 layers of a tile with 11 rows of one word and 53 of padding reported)
+        assert!(pass.ran_padded(4, (0, 11), 710, 1850));
+        assert!(!pass.ran_padded(4, (4, 11), 710, 1850));
+        // (two layers of either kind: 2 * (2 * 64 + 2 * 11) to 2 * (2 * 288 + 2 * 88) descriptors)
+        for (patched, fits) in [(298, false), (300, true), (1504, true), (1506, false)] {
+            assert_eq!(pass.ran_padded(4, (2, 11), patched, 2560 - patched), fits, "{patched}");
+        }
+        assert!(!pass.ran_padded(1, (2, 11), 200, 440));
+        // (only a tile of 64 rows leaves padding out)
+        let narrow = step_experts(32, SlotShape::SMALL);
+        assert!(narrow.ran_padded(1, (0, 11), 100, 412) && !narrow.ran_padded(1, (1, 11), 100, 412));
+    }
+
     #[test]
     fn trimmed_t64_counter_bounds_cover_extremes_and_reject_violations() {
         for active in 1..=64usize {
@@ -1260,14 +1282,13 @@ mod tests {
             let max_slots = d_max + (assigns - d_max) / 8;
             let min_p = 20 * 2 * min_slots;
             let max_p = 20 * 2 * max_slots;
-            assert!(rows::trimmed_t64_counters(20, active, min_p, routed - min_p));
-            assert!(rows::trimmed_t64_counters(20, active, max_p, routed - max_p));
-            assert!(!rows::trimmed_t64_counters(20, active, min_p - 2, routed - (min_p - 2)));
-            assert!(!rows::trimmed_t64_counters(20, active, max_p + 2, routed - (max_p + 2)));
-            assert!(!rows::trimmed_t64_counters(20, active, min_p, routed - min_p + 2));
+            assert!(trimmed_ran(20, active, min_p, routed - min_p));
+            assert!(trimmed_ran(20, active, max_p, routed - max_p));
+            assert!(!trimmed_ran(20, active, min_p - 2, routed - (min_p - 2)));
+            assert!(!trimmed_ran(20, active, max_p + 2, routed - (max_p + 2)));
+            assert!(!trimmed_ran(20, active, min_p, routed - min_p + 2));
         }
-        assert!(!rows::trimmed_t64_counters(0, 48, 0, 0));
-        assert!(!rows::trimmed_t64_counters(20, 0, 0, 20 * 5 * 128));
-        assert!(!rows::trimmed_t64_counters(20, 65, 20 * 128, 20 * 5 * 128 - 20 * 128));
+        assert!(!trimmed_ran(20, 0, 0, 20 * 5 * 128));
+        assert!(!trimmed_ran(20, 65, 20 * 128, 20 * 5 * 128 - 20 * 128));
     }
 }

@@ -122,6 +122,7 @@ fn command(profile: Option<&Path>) -> Command {
         super::multi::in_place::ENV,
         // Unused host prompt-cache budget passed to Direct workers.
         crate::engine::qwen4::ple_storage::DIRECT_CACHE_RAM_ENV,
+        crate::engine::direct_steer::VERIFY_ENV,
         crate::synapse::upload::DIRECT_ENV,
     ] {
         if let Some(value) = std::env::var_os(key) {
@@ -240,7 +241,7 @@ pub(crate) fn start(
         return Err("Direct NIC observations require --q4-direct-nic".into());
     }
     // (the kept positions are decided here, once, and the worker plans them as told)
-    let (cfg, (draft, mem_report, _)): (_, (_, MemReport, _)) = Options::TOKEN.kept_plan(&spec, cfg, profile.is_some())?;
+    let (cfg, (draft, mem_report)): (_, (_, MemReport)) = Options::TOKEN.kept_plan(&spec, cfg, profile.is_some())?;
     let cfg = &cfg;
     let client = dspine::Client::qwen4(cfg, draft)?;
     let ask = Ask::selected(plan.as_ref(), cfg.probes_file.as_deref()).map_err(|e| e.to_string())?;
@@ -310,36 +311,23 @@ fn spawn(
         live: LiveReporter::in_memory("gaudium", env!("CARGO_PKG_VERSION"), label),
         ds,
         state: State::Busy,
+        failed: None,
+        failing: failing(&cfg.model_dir),
     };
-    let w = &mut worker.link;
     let init = (|| -> io::Result<Result<(), String>> {
-        w.path(&cfg.model_dir)?;
-        w.path(&cfg.kernels_dir)?;
-        w.tag(profile.is_some() as u8)?;
-        if let Some(path) = profile { w.path(path)?; }
-        w.tag(cfg.verbose as u8)?;
-        w.ask(&taps)?;
-        worker.ds.open(w, cfg)?;
-        w.flush()?;
-        crate::engine::direct_owner::await_start(&mut worker.child, w.socket(), &cfg.load_stop);
-        match w.code()? {
-            READY => {
-                for n in &mut worker.ledger {
-                    *n = w.recv()?;
-                }
-                if w.recv()? != VERSION {
-                    return Err(bad("incompatible worker"));
-                }
-                worker.state = State::Idle;
-                Ok(Ok(()))
-            }
-            ERROR => {
-                let why = w.reason()?;
-                worker.state = State::Closing;
-                Ok(Err(why))
-            }
-            _ => Err(bad("Direct worker missing readiness")),
+        {
+            let w = &mut worker.link;
+            w.path(&cfg.model_dir)?;
+            w.path(&cfg.kernels_dir)?;
+            w.tag(profile.is_some() as u8)?;
+            if let Some(path) = profile { w.path(path)?; }
+            w.tag(cfg.verbose as u8)?;
+            w.ask(&taps)?;
+            worker.ds.open(w, cfg)?;
+            w.flush()?;
+            crate::engine::direct_owner::await_start(&mut worker.child, w.socket(), &cfg.load_stop);
         }
+        finish_ready(&mut worker)
     })();
     init.map_err(|e| format!("start Direct worker: {e}"))??;
     if cfg.load_stop.asked() {
@@ -348,6 +336,45 @@ fn spawn(
     }
     crate::media::native::loan::offer(worker.child.id());
     Ok(worker)
+}
+
+/// Reads the child's startup response (`READY` or `ERROR`) and verifies the worker's steering
+/// patch digest. Once a complete `READY` frame is read, the child is in its command loop (`Idle`),
+/// so any digest mismatch closes it cleanly via `CLOSE` in `Drop` rather than leaving it holding
+/// the card.
+// TODO(rusty-bends-overhaul): a complete `READY` frame sets `State::Idle` before digest check so
+// `Drop` always sends `CLOSE` and receives `CLOSED` on mismatch.
+fn finish_ready(worker: &mut Worker) -> io::Result<Result<(), String>> {
+    let w = &mut worker.link;
+    match w.code()? {
+        READY => {
+            for n in &mut worker.ledger {
+                *n = w.recv()?;
+            }
+            if w.recv()? != VERSION {
+                return Err(bad("incompatible worker"));
+            }
+            let worker_digest = crate::engine::direct_steer::read_worker_digest(
+                w,
+                |l| l.code(),
+                |l| l.recv(),
+            )?;
+            worker.state = State::Idle;
+            if let Err(e) = crate::engine::direct_steer::verify_worker_digest(
+                worker.ds.steer().as_deref(),
+                worker_digest,
+            ) {
+                return Ok(Err(e));
+            }
+            Ok(Ok(()))
+        }
+        ERROR => {
+            let why = w.reason()?;
+            worker.state = State::Closing;
+            Ok(Err(why))
+        }
+        _ => Err(bad("Direct worker missing readiness")),
+    }
 }
 
 impl Worker {
@@ -374,6 +401,30 @@ struct Worker {
     ledger: [u64; 5],
     teardown: Teardown,
     live: LiveReporter,
+    /// What ended the worker, where a request did.
+    failed: Option<String>,
+    failing: Failing,
+}
+
+/// Of a model: whether a request ended its last worker, with no whole reply since. A worker that
+/// closed cleanly lets the next request load the model again, but not over and over for an error
+/// that stays.
+type Failing = Arc<Mutex<bool>>;
+
+fn failing(model: &Path) -> Failing {
+    static ALL: Mutex<std::collections::BTreeMap<std::path::PathBuf, Failing>> = Mutex::new(std::collections::BTreeMap::new());
+    ALL.lock().unwrap_or_else(|p| p.into_inner()).entry(model.to_path_buf()).or_default().clone()
+}
+
+/// Notes that a request ended a worker that closed cleanly. The second in a row keeps the card closed.
+// TODO(rusty-bends-overhaul): between two loads that follow a failed request lies a whole reply.
+fn ended_by(why: &str, failing: &Failing) -> Option<String> {
+    let again = std::mem::replace(&mut *failing.lock().unwrap_or_else(|p| p.into_inner()), true);
+    again.then(|| {
+        let closed = format!("a second request in a row ended the model ({why}), with no whole reply in between: it is not loaded again");
+        eprintln!("[gaudium] Direct worker: {closed}");
+        closed
+    })
 }
 
 impl Drop for Worker {
@@ -390,10 +441,13 @@ impl Drop for Worker {
         let quiet = requested && self.link.code().is_ok_and(|c| c == CLOSED);
         self.link.shutdown();
         let result = self.child.wait();
-        if !quiet || !result.as_ref().is_ok_and(|s| s.success()) {
-            *self.teardown.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!(
-                "Direct worker teardown unconfirmed (receipt={quiet}, exit={result:?})"
-            ));
+        let closed = if !quiet || !result.as_ref().is_ok_and(|s| s.success()) {
+            Some(format!("Direct worker teardown unconfirmed (receipt={quiet}, exit={result:?})"))
+        } else {
+            self.failed.take().and_then(|why| ended_by(&why, &self.failing))
+        };
+        if closed.is_some() {
+            *self.teardown.lock().unwrap_or_else(|p| p.into_inner()) = closed;
         }
     }
 }
@@ -423,6 +477,9 @@ impl GenEngine for Worker {
     }
     fn prefix_stats(&self) -> Option<PrefixStats> {
         self.ds.prefix
+    }
+    fn steer_patch(&self) -> Option<std::sync::Arc<crate::steer::Steering>> {
+        self.ds.steer()
     }
     fn live_profile(&self) -> Option<ProfileHandle> {
         Some(self.live.profile_handle())
@@ -458,7 +515,7 @@ impl GenEngine for Worker {
         cancel: Option<&AtomicBool>,
         on_token: &mut dyn FnMut(i32),
     ) -> Result<GenReport, String> {
-        self.ds.generate(
+        let done = self.ds.generate(
             &mut self.state,
             &mut self.link,
             &self.live,
@@ -466,6 +523,12 @@ impl GenEngine for Worker {
             params,
             cancel,
             on_token,
-        )
+        );
+        match &done {
+            Ok(r) if !r.stopped_by_cancel => *self.failing.lock().unwrap_or_else(|p| p.into_inner()) = false,
+            Err(why) if self.state == State::Closing => self.failed = Some(why.clone()),
+            _ => {}
+        }
+        done
     }
 }

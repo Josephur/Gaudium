@@ -31,6 +31,10 @@ const SEED: u8 = 23;
 // The parent has no learned continuation. Echo only the verified anchor.
 // A truncated SEED frame must never be mistaken for this decision.
 const SEED_ANCHOR: u8 = 24;
+// Initial steering dose sent right before GENERATE when `--steer` is loaded.
+const STEER_DOSE: u8 = 27;
+// Live steering dose update piggybacked on a PREFILL/BLOCK continue ack.
+pub(super) const GO_DOSE: u8 = 28;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -101,6 +105,10 @@ pub(super) struct Client {
     park: (u64, u64),
     /// The worker embeds texts and generates nothing.
     pub(super) embeds: bool,
+    /// Loaded steering patch (when `--steer` is configured for this alias).
+    pub(super) steer: Option<Arc<crate::steer::Steering>>,
+    /// Whether this worker opened NIC observation taps (radar / probes / observatory).
+    tapped: bool,
 }
 
 // Search all valid pool sizes before diagnosing an accounting failure.
@@ -155,6 +163,8 @@ pub(crate) fn start_dspine(
     let cfg = &ds::kept_config(cfg, profile.is_some())?;
     let plans = ds::serving_plans(cfg, profile.is_some(), Some(images))?;
     let park = ds::park_told(cfg, profile.is_some())?;
+    let steer = crate::engine::direct_steer::resolve_patch(cfg.steer_file.as_ref(), &model)?
+        .map(|p| p.steering);
     let client = Client {
         kind: Kind::DSpine,
         family: model.family,
@@ -173,6 +183,8 @@ pub(crate) fn start_dspine(
         prefix: None,
         park,
         embeds: model.is_embedding,
+        steer,
+        tapped: plan.is_some(),
     };
     let worker = spawn(cfg, model, h6, profile, lease, taps, client)?;
     // TODO(rusty-bends-overhaul): accept only an exact itemized match
@@ -216,6 +228,8 @@ impl Client {
             prefix: None,
             park: (0, 0),
             embeds: false,
+            steer: None,
+            tapped: false,
         })
     }
     pub(super) fn open(&self, w: &mut Link, cfg: &EngineConfig) -> io::Result<()> {
@@ -240,7 +254,25 @@ impl Client {
         w.send(self.park.0)?;
         w.send(self.park.1)?;
         embed::open(w, self.embeds, cfg)?;
-        fusion::send_store(w, cfg)
+        fusion::send_store(w, cfg)?;
+        match &cfg.steer_file {
+            Some(src) => {
+                w.tag(1)?;
+                w.path(&src.path)?;
+                match &src.model {
+                    Some(m) => {
+                        w.tag(1)?;
+                        w.text(m.as_bytes())?;
+                    }
+                    None => w.tag(0)?,
+                }
+            }
+            None => w.tag(0)?,
+        }
+        Ok(())
+    }
+    pub(super) fn steer(&self) -> Option<Arc<crate::steer::Steering>> {
+        self.steer.clone()
     }
     pub(super) fn spec_info(&self) -> Option<SpecInfo> {
         (!self.widths.is_empty()).then(|| SpecInfo {
@@ -342,6 +374,17 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<bool
     embed::configure(w, cfg)?;
     // ... and the prompts on disk are the ones it was asked for
     fusion::recv_store(w, cfg)?;
+    cfg.steer_file = if w.flag()? {
+        let path = w.recv_path()?;
+        let model = if w.flag()? {
+            Some(w.reason()?)
+        } else {
+            None
+        };
+        Some(crate::steer::Source { path, model })
+    } else {
+        None
+    };
     Ok(images)
 }
 
@@ -556,7 +599,7 @@ impl Remote {
         w.send(done)?;
         w.send(reused)?;
         w.flush()?;
-        w.cancelled()
+        w.cancelled_or_dose(&self.steer_dose)
     }
     // Already available as the next verification inputs. Sending the
     // preview never asks the parent for an ID and never reads the device.
@@ -587,7 +630,7 @@ impl Remote {
             w.send_frames(tap, true)?
         }
         w.respond(END)?;
-        w.cancelled()
+        w.cancelled_or_dose(&self.steer_dose)
     }
     pub(super) fn serve_blocks(&self, engine: &mut dyn GenEngine, kind: Kind) -> io::Result<()> {
         let mut w = self.link()?;
@@ -596,6 +639,12 @@ impl Remote {
             w.send(n)?
         }
         w.send(VERSION)?;
+        crate::engine::direct_steer::write_worker_digest(
+            &mut w,
+            engine.steer_patch().as_deref().map(crate::engine::direct_steer::patch_digest),
+            |l, b| l.tag(b),
+            |l, n| l.send(n),
+        )?;
         w.flush()?;
         let seed = engine
             .spec_info()
@@ -606,6 +655,11 @@ impl Remote {
             w.stay_awake(true);
             let capture = match command {
                 CLOSE => return Ok(()),
+                STEER_DOSE => {
+                    let bits = u32::try_from(w.recv()?).map_err(|_| bad("invalid steer dose"))?;
+                    self.steer_dose.store(bits, Ordering::Release);
+                    continue;
+                }
                 GENERATE => false,
                 GENERATE_DFUSION => true,
                 embed::EMBED => {
@@ -734,6 +788,22 @@ impl Client {
             return Err("Direct worker needs a nonempty prompt and valid token IDs".into());
         }
         crate::engine::qwen4::direct::validate_sampler(p)?;
+        // Validate per-request steering BEFORE marking the worker Busy so a client 400
+        // (e.g. mode=auto or gaudium_steer on an unsteered model) never poisons the worker.
+        let init_steer = match &self.steer {
+            Some(st) => {
+                let ask = p.steer.as_ref().and_then(|r| r.ask);
+                let ver = st.version();
+                let dose = crate::engine::direct_steer::effective_manual_dose_for(st, p.steer.as_ref())?;
+                Some((crate::engine::direct_steer::follows_live_control(ask.as_ref()), ver, dose))
+            }
+            None => {
+                if p.steer.is_some() {
+                    return Err("request specified gaudium_steer, but this model was not loaded with --steer".into());
+                }
+                None
+            }
+        };
         let (widths, limit) = match self.kind {
             Kind::DSpine if self.seed => match self.widths.as_slice() {
                 &[k] => ds::seed_request_widths(self.max_ctx, k, prompt.len(), p)?,
@@ -794,7 +864,7 @@ impl Client {
                 CONTINUE
             }
         };
-        let result = self.exchange(w, live, prompt, p, images, limit, pin, &stop, emit);
+        let result = self.exchange(w, live, prompt, p, images, limit, pin, init_steer, &stop, emit);
         live.end_request_with(match &result {
             Ok((Ok(r), _)) if r.stopped_by_cancel => "cancelled",
             Ok((Ok(_), _)) => "done",
@@ -820,9 +890,30 @@ impl Client {
         images: Vec<PreparedImage>,
         limit: usize,
         pin: u64,
+        init_steer: Option<(bool, u64, f32)>,
         control: &dyn Fn() -> u8,
         emit: &mut dyn FnMut(i32),
     ) -> io::Result<(Result<GenReport, String>, State)> {
+        let mut steer_state = init_steer;
+        let send_ack = |w: &mut Link, ctl: u8, st: &Option<Arc<crate::steer::Steering>>, state: &mut Option<(bool, u64, f32)>| -> io::Result<()> {
+            if ctl != CANCEL {
+                if let (Some(st), Some((true, last_ver, last_dose))) = (st, state.as_mut()) {
+                    let cur = st.version();
+                    if cur != *last_ver {
+                        *last_ver = cur;
+                        if let Ok(next) = crate::engine::direct_steer::manual_dose(&st.control()) {
+                            if next.to_bits() != last_dose.to_bits() {
+                                *last_dose = next;
+                                w.tag(GO_DOSE)?;
+                                w.send(u64::from(next.to_bits()))?;
+                                return w.flush();
+                            }
+                        }
+                    }
+                }
+            }
+            w.respond(ctl)
+        };
         let sampled = self.kind == Kind::DSpine && ds::sampler::supported(p);
         let mut reader =
             (self.kind == Kind::DSpine).then(|| ds::Readout::new(p, prompt.len(), w.vocab() as u64));
@@ -843,6 +934,10 @@ impl Client {
         let start = Instant::now();
         // Preserve the ordinary DSpine and DFlash2 wire format, including
         // observation of committed blocks without candidate readbacks.
+        if let Some((_, _, dose)) = steer_state {
+            w.tag(STEER_DOSE)?;
+            w.send(u64::from(dose.to_bits()))?;
+        }
         let fusion = p.dfusion.as_ref().filter(|_| pin != 0);
         let capture = fusion.filter(|tap| tap.active || tap.stride != 0);
         w.tag(if capture.is_some() {
@@ -868,7 +963,13 @@ impl Client {
             w.tag(p.draft_trunc as u8)?;
         }
         w.tag((p.ghost.is_some() && pin != 0) as u8)?;
-        w.tag(p.insight.is_some() as u8)?;
+        let suppress_insight = !self.tapped && self.steer.is_some();
+        if suppress_insight {
+            if let Some(tap) = &p.insight {
+                tap.no_readout(crate::engine::direct_steer::NO_READOUT_REASON);
+            }
+        }
+        w.tag((p.insight.is_some() && !suppress_insight) as u8)?;
         w.send(base)?;
         w.send(pin)?;
         if let Some(tap) = capture {
@@ -1011,7 +1112,7 @@ impl Client {
                     }
                     progress = Some((n, cached));
                     live.prefill_progress(n as u64);
-                    w.respond(control())?;
+                    send_ack(w, control(), &self.steer, &mut steer_state)?;
                 }
                 PREVIEW
                     if pos > 0
@@ -1214,7 +1315,7 @@ impl Client {
                         total_drafted += drafted;
                         live.step(emitted, drafted, emitted - 1);
                     }
-                    w.respond(control())?;
+                    send_ack(w, control(), &self.steer, &mut steer_state)?;
                 }
                 DONE if rejected.is_none() && picked.is_empty() && pending_row.is_none() => {
                     (self.last, self.prefix) = recv_report(w, &mut r, step)?;
@@ -1512,6 +1613,8 @@ mod tests {
             embeds: false,
             vision: None,
             max_patches: 0,
+            steer: None,
+            tapped: false,
             pending: Vec::new(),
             pending_texts: Vec::new(),
             last: None,
@@ -1629,6 +1732,8 @@ mod tests {
             embeds: false,
             vision: None,
             max_patches: 0,
+            steer: None,
+            tapped: false,
             pending: Vec::new(),
             pending_texts: Vec::new(),
             last: None,
@@ -1760,7 +1865,7 @@ mod tests {
             let (a, b) = UnixStream::pair().unwrap();
             let mut w = Link::new(a).unwrap();
             let mut cfg = EngineConfig::new("model".into(), "kernels".into());
-            cfg.prompt_store = Some(prompt_store::Config { dir: "/prompts".into(), save, limit: 7 << 30, any_build: save.is_some() });
+            cfg.prompt_store = Some(prompt_store::Config { dir: "/prompts".into(), save, limit: 7 << 30, any_build: save.is_some(), ends: false });
             dspine.open(&mut w, &cfg).unwrap();
             w.flush().unwrap();
             let mut child = EngineConfig::new("model".into(), "kernels".into());

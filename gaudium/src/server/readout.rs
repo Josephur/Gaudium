@@ -607,7 +607,7 @@ pub fn prefix_json(p: &crate::engine::qwen3::prefix_cache::PrefixStats) -> Strin
     format!(
         "{{\"positions\":{},\"position_bytes\":{},\"held_positions\":{},\"held_tokens\":{},\
          \"requests\":{},\"hits\":{},\"reused_tokens\":{},\
-         \"last\":{{\"hit\":{},\"prompt_tokens\":{},\"reused_tokens\":{},\"common_tokens\":{}}}}}",
+         \"last\":{{\"hit\":{},\"prompt_tokens\":{},\"reused_tokens\":{},\"common_tokens\":{}}}{}}}",
         p.slots,
         p.slot_bytes,
         p.held_positions,
@@ -619,6 +619,7 @@ pub fn prefix_json(p: &crate::engine::qwen3::prefix_cache::PrefixStats) -> Strin
         p.last_prompt_rows,
         p.last_reused_rows,
         p.last_lcp,
+        p.files.map_or(String::new(), |f| format!(",\"files\":{{\"saved\":{},\"saved_bytes\":{},\"skipped\":{}}}", f.saved, f.saved_bytes, f.skipped)),
     )
 }
 
@@ -632,7 +633,7 @@ pub fn cache_ram_json(
     let mut out = format!(
         "{{\"budget_bytes\":{},\"held_bytes\":{},\"entries\":{},\"held_tokens\":{},\"held_positions\":{},\
          \"saves\":{},\"save_bytes\":{},\"save_ms\":{:.1},\"restores\":{},\"restore_bytes\":{},\"restore_ms\":{:.1},\
-         \"evictions\":{},\"refused\":{},\"yielded\":{}",
+         \"evictions\":{},\"dropped_positions\":{},\"refused\":{},\"yielded\":{}",
         st.budget_bytes,
         st.held_bytes,
         st.entries,
@@ -645,6 +646,7 @@ pub fn cache_ram_json(
         st.restore_bytes,
         st.restore_s * 1e3,
         st.evictions,
+        st.dropped_states,
         st.refused,
         st.yielded,
     );

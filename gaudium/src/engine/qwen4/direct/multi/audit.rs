@@ -240,6 +240,79 @@ fn a_prompt_tile_reads_nothing_an_earlier_launch_left() {
     });
 }
 
+/// So does a prompt block, over all its launches with the tile's attention cores between them.
+fn a_block_reads_nothing_left(dense: Option<bool>) -> Result<()> {
+    let spec = dense.map_or_else(crate::engine::qwen4::tests::spec_35b, super::super::decode::resolved_fp8_spec);
+    let p = Widths::new(&spec, 262_144)?.plan((512, false))?;
+    let block = block::Plan::new(&p, 4)?;
+    let m = bank(&p)?;
+    let mut arena = Arena::hbm(0x1001_6000_0000_0000, 160 << 30)?;
+    let mut take = |bytes| arena.persistent(bytes, CACHE_LINE);
+    let [model, scratch, ids, words, routes] = [take(p.layout.bytes())?, take(block.bytes)?, take(m.ids.bytes())?, take(m.routes.bytes())?, take(ROUTE_ARENA)?];
+    let b = p.bind(model, scratch.subspan(0, p.scratch_bytes)?)?;
+    // (the two the tile's cores take from the host lie with the model's state)
+    for name in ["cursor", "zero_slot"] {
+        let at = b.tensor(name, false)?;
+        assert!(!overlap((at.address(), at.bytes()), scratch), "{name} lies in the scratch");
+    }
+    let mut given = vec![];
+    for part in 0..4 {
+        given.extend([block.tensor(scratch, part, "cursor")?, block.tensor(scratch, part, "L1_ple_emb")?, block.token_lines(scratch, part)?.subspan(0, p.rows * CACHE_LINE)?]);
+    }
+    let (steps, _) = block.lower(model, scratch, words, routes)?;
+    for reach in [Reach::whole(&p), Reach { until: 32_768, in_place: true }] {
+        let tile = Bound { p: &p, b, odd: false, id_lines: ids, prefill_commit: false }.lower_reach(words, reach)?;
+        let sections = tile.split(&p)?;
+        let cores: Vec<_> = sections.iter().filter(|s| s.core).collect();
+        // start and end of every written stretch, none touching the next
+        let write = |(at, n): Bytes, written: &mut BTreeMap<u64, u64>| {
+            let (mut from, mut to) = (at, at + n);
+            while let Some((&a, &z)) = written.range(..=to).next_back().filter(|&(_, &z)| z >= from) {
+                (from, to) = (from.min(a), to.max(z));
+                written.remove(&a);
+            }
+            written.insert(from, to);
+        };
+        // the first read of a cell that neither the host (`given`) nor an earlier launch of the block wrote
+        let unwritten = |given: &[Span]| {
+            let mut written: BTreeMap<u64, u64> = BTreeMap::new();
+            given.iter().for_each(|s| write((s.address(), s.bytes()), &mut written));
+            for step in &steps {
+                let ops: Vec<&Work> = match step {
+                    block::Step::Program { ops, .. } => ops.iter().collect(),
+                    block::Step::Core { core, .. } => cores[*core].ops.iter().collect(),
+                };
+                for op in ops {
+                    let all: Vec<_> = uses(op).into_iter().filter(|&(at, _)| at.1 > 0 && overlap(at, scratch)).collect();
+                    for &(at, _) in all.iter().filter(|u| !u.1) {
+                        if !written.range(..=at.0).next_back().is_some_and(|(_, &z)| z >= at.0 + at.1) {
+                            return Some(at);
+                        }
+                    }
+                    all.iter().filter(|u| u.1).for_each(|&(at, _)| write(at, &mut written));
+                }
+            }
+            None
+        };
+        assert_eq!(unwritten(&given), None, "{dense:?} in place {}: a launch of the block reads what another left", reach.in_place);
+        // (and the check sees each input of the host that is missing)
+        for i in 0..given.len() {
+            let rest: Vec<_> = given.iter().enumerate().filter(|g| g.0 != i).map(|g| *g.1).collect();
+            assert!(unwritten(&rest).is_some(), "{dense:?}: input {i} of the block is read by nothing");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_prompt_block_reads_nothing_an_earlier_launch_left() {
+    std::thread::scope(|scope| {
+        for dense in [None, Some(false), Some(true)] {
+            scope.spawn(move || a_block_reads_nothing_left(dense).unwrap());
+        }
+    });
+}
+
 /// The narrow widths share the chip, so a step of one leaves its rows over the embedding rows the
 /// host gave another. `Session::step` uploads them right before every step.
 #[test]

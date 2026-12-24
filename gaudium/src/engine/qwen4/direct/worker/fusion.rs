@@ -53,15 +53,15 @@ pub(super) fn recv_vision(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<()
 }
 
 pub(super) fn send_store(w: &mut Link, cfg: &EngineConfig) -> io::Result<()> {
-    let (dir, save, limit, any_build) = prompt_store::to_frame(cfg.prompt_store.as_ref());
+    let (dir, save, limit, bits) = prompt_store::to_frame(cfg.prompt_store.as_ref());
     w.path(&dir)?;
     w.send(save)?;
     w.send(limit)?;
-    w.tag(any_build as u8)
+    w.send(u64::from(bits))
 }
 
 pub(super) fn recv_store(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<()> {
-    cfg.prompt_store = prompt_store::from_frame((w.recv_path()?, w.recv()?, w.recv()?, w.flag()?));
+    cfg.prompt_store = prompt_store::from_frame((w.recv_path()?, w.recv()?, w.recv()?, w.recv()? as u8));
     Ok(())
 }
 
@@ -204,7 +204,7 @@ mod tests {
             cfg.prefix_slots = [0, 1, 8, 400][k as usize % 4];
             cfg.park_told = [None, Some((2, 8192)), Some((0, 0))][k as usize % 3];
             let save = [None, Some(SaveAt::Last), Some(SaveAt::Row(9)), None][k as usize % 4];
-            cfg.prompt_store = (k != 0).then(|| prompt_store::Config { dir: "/prompts".into(), save, limit: 7 << 30, any_build: k == 1 });
+            cfg.prompt_store = (k != 0).then(|| prompt_store::Config { dir: "/prompts".into(), save, limit: 7 << 30, any_build: k == 1, ends: false });
             cfg.vision_max_patches = 8192;
             cfg.vision_max_tokens = 1024;
             cfg.vision_host_budget_bytes = 1 << 30;

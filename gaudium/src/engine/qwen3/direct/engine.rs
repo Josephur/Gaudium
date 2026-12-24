@@ -90,6 +90,7 @@ impl Proposals {
     }
     /// The programs and their layout for `model` at context `ctx`. `tall`: a long BF16 load runs
     /// 512-row prompt tiles ([`settle`]); a long FP8 load always does.
+    #[cfg(test)]
     pub fn layout(
         &self,
         model: &ModelSpec,
@@ -100,13 +101,35 @@ impl Proposals {
         Vec<(u32, crate::synapse::graph::GraphBuilder)>,
         super::layout::Layout,
     )> {
-        self.layout_observed(model, ctx, cache, tall, crate::nic::options::get().observatory)
+        self.layout_steered(model, ctx, cache, tall, None)
+    }
+
+    pub(super) fn layout_steered(
+        &self,
+        model: &ModelSpec,
+        ctx: u64,
+        cache: bool,
+        tall: bool,
+        steer_layer: Option<usize>,
+    ) -> super::Result<(
+        Vec<(u32, crate::synapse::graph::GraphBuilder)>,
+        super::layout::Layout,
+    )> {
+        self.layout_observed_steered(
+            model,
+            ctx,
+            cache,
+            tall,
+            crate::nic::options::get().observatory,
+            steer_layer,
+        )
     }
 
     /// [`Self::layout`] with or without the observatory. Where its reader can take either of two
     /// rows, the one-row steps write them in turn, so the programs of the two parities differ.
     // TODO(rusty-bends-overhaul): the parity of the load is set before its programs are counted,
     // and no step writes a row its reader cannot reach.
+    #[cfg(test)]
     pub(super) fn layout_observed(
         &self,
         model: &ModelSpec,
@@ -118,13 +141,28 @@ impl Proposals {
         Vec<(u32, crate::synapse::graph::GraphBuilder)>,
         super::layout::Layout,
     )> {
+        self.layout_observed_steered(model, ctx, cache, tall, observed, None)
+    }
+
+    pub(super) fn layout_observed_steered(
+        &self,
+        model: &ModelSpec,
+        ctx: u64,
+        cache: bool,
+        tall: bool,
+        observed: bool,
+        steer_layer: Option<usize>,
+    ) -> super::Result<(
+        Vec<(u32, crate::synapse::graph::GraphBuilder)>,
+        super::layout::Layout,
+    )> {
         let kv8 = kv8(model.kv_dtype);
         let keep = |t: u32| t != 512 || tall || model.fp8_weights;
         let (gs, mut layout) = match self {
             Self::Drafter { block, .. } => {
                 let mut gs = super::drafter_graphs(model, block, super::program_context(ctx));
                 gs.retain(|(t, _)| keep(*t));
-                let layout = super::layout::Layout::plan_ctx(&gs, cache, ctx, kv8)?;
+                let layout = super::layout::Layout::plan_ctx_steered(&gs, cache, ctx, kv8, steer_layer)?;
                 (gs, layout)
             }
             Self::Embed { deep } => {
@@ -138,7 +176,7 @@ impl Proposals {
                 }
                 let mut gs = super::seed_graphs(model, super::program_context(ctx));
                 gs.retain(|(t, _)| keep(*t));
-                let layout = super::layout::Layout::plan_seed_ctx(&gs, cache, ctx, kv8)?;
+                let layout = super::layout::Layout::plan_seed_ctx_steered(&gs, cache, ctx, kv8, steer_layer)?;
                 (gs, layout)
             }
         };
@@ -153,7 +191,7 @@ impl Proposals {
                 Self::Embed { deep } => format!("embed {deep}"),
             };
             // TODO(rusty-bends-overhaul): the key holds everything the graphs and the layout are made of.
-            let key = format!("{source} {cache} {ctx} {tall} {kv8} {} {model:?}", layout.split_k0);
+            let key = format!("{source} {cache} {ctx} {tall} {kv8} {} {steer_layer:?} {model:?}", layout.split_k0);
             layout.bill = Some(BILLS.get(key, || super::step::bill(&gs, &layout, |t| self.verifies(t)))?);
         }
         Ok((gs, layout))
@@ -174,6 +212,8 @@ pub(super) struct Load {
     pub rope: RopePlan,
     /// An FP8 calibration load reads its prompts and generates nothing.
     pub calib: Option<Calibration>,
+    /// Loaded steering plan (when `--steer` is configured).
+    pub steer: Option<crate::engine::direct_steer::SteerPlan>,
 }
 
 pub(super) struct Prepared {
@@ -198,6 +238,12 @@ pub(super) struct Request {
     pub widths: Vec<u64>,
     /// The form of this request's positions (`RopePlan::choose`).
     pub positions: Positions,
+    /// Live steering dose cell (`f32` bits) for local steered 1-lane requests (`None` when
+    /// `--steer` is off or when running behind a remote worker link).
+    pub steer_dose: Option<Arc<std::sync::atomic::AtomicU32>>,
+    /// Single-read initial steering dose + cache mark (used when `remote` is `None`).
+    pub init_steer_dose: f32,
+    pub steer_mark: Option<crate::engine::qwen3::prefix_cache::ImageId>,
 }
 
 /// What the owner of a load is asked.
@@ -226,6 +272,9 @@ struct Engine {
     owner: Option<JoinHandle<Reply<()>>>,
     teardown: Teardown,
     calib: Option<Calibration>,
+    is_remote: bool,
+    steer: Option<Arc<crate::steer::Steering>>,
+    steer_plan: Option<crate::engine::direct_steer::SteerPlan>,
 }
 
 pub(super) fn record_failure(teardown: &Teardown, why: &str) {
@@ -279,12 +328,11 @@ fn admit_owner(cfg: &EngineConfig) -> Reply<()> {
         || cfg.lanes <= 1 && cfg.prefix_slots > 1
         || cfg.weight_patch.is_some()
         || !cfg.live_patches.is_empty()
-        || cfg.steer_file.is_some()
         || cfg.q4_step_prefill
         || cfg.q4_save_prefill.is_some()
         || cfg.q4_resume_prefill.is_some()
     {
-        return Err("Direct Qwen3.8 needs BF16 or FP8 K/V and a BF16 readout, with at most one resident prefix and without a K/V calibration, a K/V scale table, steering or patches".into());
+        return Err("Direct Qwen3.8 needs BF16 or FP8 K/V and a BF16 readout, with at most one resident prefix and without a K/V calibration, a K/V scale table or patches".into());
     }
     Ok(())
 }
@@ -358,6 +406,8 @@ fn target(cfg: &EngineConfig, what: &str) -> Reply<ModelSpec> {
     }
     // TODO(rusty-bends-overhaul): no load is planned past the positions its `--rope-scaling` gives.
     RopePlan::new(&model.rope_facts(), cfg.rope_scaling)?.check_ctx(cfg.max_ctx, KV_CHUNK)?;
+    // Validate any configured steering patch before acquiring the card.
+    let _ = crate::engine::direct_steer::resolve_patch(cfg.steer_file.as_ref(), &model)?;
     Ok(ModelSpec { kv_dtype: cfg.kv_dtype, ..model })
 }
 
@@ -406,6 +456,7 @@ pub(crate) fn qualify(mut model: ModelSpec, cfg: &EngineConfig, what: &str) -> R
         let missing = [
             (kv8(cfg.kv_dtype), "FP8 K/V"),
             (cfg.lanes != 1, "several lanes"),
+            (cfg.steer_file.is_some(), "activation steering"),
             (super::commands::measured(&model), "this model"),
         ];
         if let Some((_, what)) = missing.iter().find(|(on, _)| *on) {
@@ -569,7 +620,11 @@ pub(super) fn report(
         let (cat, part, boundary) = if field.offset < l.weight_bytes {
             (
                 CatWeights,
-                if draft {
+                if name == super::layout::STEER_R {
+                    "steer-direction"
+                } else if super::layout::is_steer_workspace(name) {
+                    "steer-workspace"
+                } else if draft {
                     "drafter weights"
                 } else {
                     "target weights"
@@ -591,6 +646,10 @@ pub(super) fn report(
                 CatScratch,
                 if name == super::reuse::BACKUP {
                     "resident prefix"
+                } else if name == super::layout::STEER_R {
+                    "steer-direction"
+                } else if super::layout::is_steer_workspace(name) {
+                    "steer-workspace"
                 } else if draft {
                     "drafter workspace"
                 } else {
@@ -864,12 +923,19 @@ pub(crate) fn load_with_transport(
     let rope = RopePlan::new(&model.rope_facts(), cfg.rope_scaling)?;
     rope.check_ctx(cfg.max_ctx, KV_CHUNK)?;
     let calib = Calibration::of(cfg, model.fp8_weights)?.map(|c| if model.is_moe() { c } else { c.keeping_mlp() });
+    if calib.is_some() && cfg.steer_file.is_some() {
+        return Err(format!("{}: a calibration load takes no steering patch", crate::nic::options::STEER_FLAG));
+    }
+    let steer_plan = crate::engine::direct_steer::resolve_patch(cfg.steer_file.as_ref(), &model)?;
+    let steer = steer_plan.as_ref().map(|p| Arc::clone(&p.steering));
+    let is_remote = remote.is_some();
     if cfg.verbose && !model.bf16_sites.is_empty() {
         eprintln!("[gaudium] Direct Qwen3: the feed-forward blocks of {:?} stay in BF16, as the activation table says", model.bf16_sites);
     }
     let load = Load {
         remote,
         calib: calib.clone(),
+        steer: steer_plan.clone(),
         cfg: cfg.clone(),
         proposals: source,
         model: model.clone(),
@@ -914,6 +980,9 @@ pub(crate) fn load_with_transport(
         owner: Some(owner),
         teardown,
         calib,
+        is_remote,
+        steer,
+        steer_plan,
     }))
 }
 
@@ -930,10 +999,12 @@ pub(super) fn serve_lanes(
     }
     let cfg = kept_config(cfg, false)?;
     let (proposals, _, model) = proposals(&cfg)?;
+    let steer = crate::engine::direct_steer::resolve_patch(cfg.steer_file.as_ref(), &model)?;
     let rope = RopePlan::new(&model.rope_facts(), cfg.rope_scaling)?;
     let load = Load {
         remote: None,
         calib: None,
+        steer,
         proposals,
         model,
         vision: vision(&cfg)?,
@@ -970,10 +1041,8 @@ pub(crate) fn request_widths(
     let budget =
         crate::core::budget::SequenceBudget::admit(prompt as u64, Some(p.max_new), max_ctx)
             .map_err(|e| format!("Direct sequence budget: {e:?}"))?;
-    if p.sample_check || p.steer.is_some() {
-        return Err(
-            "Direct speculation uses target sampling without sampling checks or steering".into(),
-        );
+    if p.sample_check {
+        return Err("Direct speculation uses target sampling without sampling checks".into());
     }
     if matches!((p.spec_k,p.force_draft_k),(Some(a),Some(b))if a!=b) {
         return Err("conflicting Direct draft widths".into());
@@ -1014,10 +1083,8 @@ pub(crate) fn seed_request_widths(
     let budget =
         crate::core::budget::SequenceBudget::admit(prompt as u64, Some(p.max_new), max_ctx)
             .map_err(|e| format!("Direct sequence budget: {e:?}"))?;
-    if p.sample_check || p.steer.is_some() {
-        return Err(
-            "a Direct DFusion seed uses target sampling without sampling checks or steering".into(),
-        );
+    if p.sample_check {
+        return Err("a Direct DFusion seed uses target sampling without sampling checks".into());
     }
     if matches!((p.spec_k, p.force_draft_k), (Some(a), Some(b)) if a != b) {
         return Err("conflicting Direct draft widths".into());
@@ -1102,6 +1169,9 @@ impl GenEngine for Engine {
     fn prefix_stats(&self) -> Option<PrefixStats> {
         self.prefix
     }
+    fn steer_patch(&self) -> Option<Arc<crate::steer::Steering>> {
+        self.steer.clone()
+    }
     fn live_profile(&self) -> Option<ProfileHandle> {
         Some(self.ready.profile.clone())
     }
@@ -1165,8 +1235,33 @@ impl GenEngine for Engine {
             );
         }
         if p.insight.is_some() && !self.ready.tapped {
-            return Err("the Direct NIC profile has no active taps".into());
+            if self.steer.is_some() {
+                if let Some(tap) = &p.insight {
+                    tap.no_readout(crate::engine::direct_steer::NO_READOUT_REASON);
+                }
+            } else {
+                return Err("the Direct NIC profile has no active taps".into());
+            }
         }
+        let (steer_dose, steer_snap) = if self.is_remote {
+            (None, crate::engine::direct_steer::InitialDose { dose: 0.0, mark: None })
+        } else {
+            match &self.steer {
+                Some(st) => {
+                    let local_dose = crate::engine::direct_steer::effective_manual_dose_for(st, p.steer.as_ref())?;
+                    let cell = Arc::new(std::sync::atomic::AtomicU32::new(local_dose.to_bits()));
+                    let snap = crate::engine::direct_steer::InitialDose::snapshot(
+                        &cell,
+                        self.steer_plan.as_ref(),
+                    );
+                    (Some(cell), snap)
+                }
+                None if p.steer.is_some() => {
+                    return Err("gaudium_steer: this Qwen3 Direct engine was started without --steer".into());
+                }
+                None => (None, crate::engine::direct_steer::InitialDose { dose: 0.0, mark: None }),
+            }
+        };
         crate::engine::qwen4::direct::validate_sampler(p)?;
         // a request that fits the model's own context keeps its own positions, also on a longer
         // load; its reply and verify windows stay inside the context of the form it takes
@@ -1188,6 +1283,9 @@ impl GenEngine for Engine {
             max_new,
             widths,
             positions,
+            steer_dose,
+            init_steer_dose: steer_snap.dose,
+            steer_mark: steer_snap.mark,
         };
         if self
             .tx

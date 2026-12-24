@@ -13,8 +13,8 @@
 //! requests staying queued. What a session does next is the verified `ln_session_next`.
 
 use std::collections::VecDeque;
-use std::sync::atomic::Ordering;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::engine::{FeedHead, LaneDone, LaneFeed, LaneJob, LaneOut, LaneView};
@@ -70,8 +70,8 @@ impl LaneHub {
         self.mu.lock().unwrap()[idx].queue.front().map(|(t, _)| *t)
     }
 
-    /// Ends the waiting requests of model `idx` that were cancelled (while no engine serves them),
-    /// and says whether any request still waits.
+    /// Ends the waiting requests of model `idx` that were cancelled, and says whether any request
+    /// still waits. They leave with their images, also while a session serves others.
     pub fn drop_cancelled(&self, idx: usize) -> bool {
         let (gone, left) = {
             let mut g = self.mu.lock().unwrap();
@@ -83,7 +83,7 @@ impl LaneHub {
             let gone: Vec<LaneJob> = gone.into_iter().map(|(_, j)| j).collect();
             (gone, !q.is_empty())
         };
-        end_jobs(gone, "cancelled while waiting for the card");
+        end_jobs(gone, "cancelled while it waited");
         left
     }
 
@@ -136,6 +136,7 @@ impl LaneHub {
             idx,
             shares_decode_rope,
             media_beside: false,
+            shown: None,
             ended: false,
             yielded: false,
             on_lanes: None,
@@ -172,6 +173,8 @@ pub(super) struct HubFeed<'a> {
     shares_decode_rope: bool,
     /// Requests with images or audio run beside the others: the engine's lanes keep their media.
     pub media_beside: bool,
+    /// The stop flag of the request `head` described last, which is the one `take` gives.
+    shown: Option<Arc<AtomicBool>>,
     /// The feed ended the session (`FeedHead::End`): from then on it hands out nothing.
     pub ended: bool,
     /// The feed stopped the session to hand the card's turn back (`FeedHead::End` with requests
@@ -189,6 +192,7 @@ pub(super) struct HubFeed<'a> {
 
 impl LaneFeed for HubFeed<'_> {
     fn head(&mut self, idle: bool) -> FeedHead {
+        self.shown = None;
         if self.ended || self.yielded {
             return FeedHead::End;
         }
@@ -216,9 +220,10 @@ impl LaneFeed for HubFeed<'_> {
                 }
                 SessionMove::SmWait => FeedHead::Empty,
                 SessionMove::SmAdmit => match m.queue.front() {
-                    Some((_, j)) => FeedHead::Job {
-                        exclusive: !self.media_beside && j.exclusive(self.shares_decode_rope),
-                    },
+                    Some((_, j)) => {
+                        self.shown = Some(Arc::clone(&j.cancel));
+                        FeedHead::Job { exclusive: !self.media_beside && j.exclusive(self.shares_decode_rope) }
+                    }
                     None => FeedHead::Empty,
                 },
             };
@@ -229,7 +234,11 @@ impl LaneFeed for HubFeed<'_> {
         if self.ended || self.yielded {
             return None;
         }
-        let (since, job) = self.hub.mu.lock().unwrap()[self.idx].queue.pop_front()?;
+        // TODO(rusty-bends-overhaul): the request taken is the one `head` described. When that one has
+        // left the line since, none is: the next one may have to run alone.
+        let shown = self.shown.take();
+        let same = |j: &LaneJob| shown.as_ref().is_none_or(|s| Arc::ptr_eq(s, &j.cancel));
+        let (since, job) = self.hub.mu.lock().unwrap()[self.idx].queue.pop_front_if(|(_, j)| same(j))?;
         if let Some(f) = self.on_admit.as_mut() {
             f(since);
         }
@@ -249,8 +258,7 @@ impl LaneFeed for HubFeed<'_> {
 mod tests {
     use super::*;
     use crate::engine::GenParams;
-    use std::sync::atomic::AtomicBool;
-    use std::sync::{mpsc, Arc};
+    use std::sync::mpsc;
 
     fn job(id: u64, images: bool) -> (LaneJob, mpsc::Receiver<LaneOut>) {
         let (tx, rx) = mpsc::channel();
@@ -287,6 +295,25 @@ mod tests {
         assert!(hub.end_if_empty(0));
         let (c, _rc) = job(3, false);
         assert!(hub.submit_all(0, vec![c]), "the next request starts a session");
+    }
+
+    // One leaves the line while a session serves others, just after the session looked at it.
+    #[test]
+    fn a_session_takes_the_request_it_was_shown_or_none() {
+        let hub = LaneHub::new(1);
+        let (a, ra) = job(1, false);
+        let (b, _rb) = job(2, false);
+        let left = Arc::clone(&a.cancel);
+        assert!(hub.submit_all(0, vec![a, b]));
+        let mut feed = hub.feed(0, true);
+        assert_eq!(feed.head(false), FeedHead::Job { exclusive: false });
+        left.store(true, Ordering::Relaxed);
+        assert!(hub.drop_cancelled(0), "the other still waits");
+        assert!(matches!(ra.try_recv(), Ok(LaneOut::Done(d)) if d.report.is_err()));
+        assert!(feed.take().is_none(), "the next one was not looked at");
+        assert_eq!(feed.head(false), FeedHead::Job { exclusive: false });
+        assert_eq!(feed.take().map(|j| j.id), Some(2));
+        assert_eq!(feed.head(true), FeedHead::End);
     }
 
     #[test]

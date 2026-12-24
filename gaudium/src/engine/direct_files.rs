@@ -6,16 +6,18 @@
 //! then the drafter's. So a prompt that one lane saved comes back into a load of several, with
 //! another context, and the other way round.
 //!
-//! - **One lane** ([`Disk`]): the engine writes the file from the card while it reads the prompt, and
-//!   copies one back before the prompt starts.
+//! - **One lane** ([`Disk`]): a file comes back to the card before its prompt starts. A prompt goes to
+//!   disk behind its reply, so no token waits for a write: from host memory, as with several lanes, or
+//!   where that does not hold it from its kept position on the card, while no request waits
+//!   ([`Disk::idle`]).
 //! - **Several lanes** ([`Files`]): no lane waits for the disk. A thread writes what the lanes'
 //!   prompts left in host memory ([`super::direct_host`]), and a request whose prompt a file holds
 //!   waits ([`Fetch`]) until another has brought it there; then it comes to the card like any other
 //!   prompt of the host memory. The lanes between them only ever wait for the store's lock, which
 //!   both hold for one small copy at a time.
-use super::direct_host::{sum_block, with_copies, HostSide, SavedRows};
-use super::qwen3::host_tier::{range_pieces, RowSet};
-use super::qwen3::prefix_cache::ImageId;
+use super::direct_host::{covered, extents, named, sum_block, with_copies, HostSide, SavedRows};
+use super::qwen3::host_tier::{idle_long_enough, in_pieces, range_pieces, RowSet};
+use super::qwen3::prefix_cache::{shared_rows, FileStats, ImageId, PrefixCache};
 use super::rope::{positions_id, Positions};
 use crate::cache_ram::{digest128, EngineId, SavedPrompt, SharedCache};
 use crate::prompt_store::{kernels_id, switches, Body, Card, Config, Fault, SaveAt, Saved, Store, FLAG_DIR, FLAG_SAVE};
@@ -29,8 +31,8 @@ use std::{
     collections::HashSet,
     path::Path,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
-        mpsc::{channel, Receiver, RecvTimeoutError},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
+        mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError},
         Arc, Mutex,
     },
     thread::JoinHandle,
@@ -211,6 +213,11 @@ impl Parts<'_> {
         (WINDOW / self.rows.tile_bytes()).max(1)
     }
 
+    /// The windows of rows and the state behind them.
+    fn count(&self) -> usize {
+        self.groups.div_ceil(self.per_window()) as usize + usize::from(!self.state.is_empty())
+    }
+
     fn of(&self, i: usize) -> std::ops::Range<u64> {
         let from = i as u64 * self.per_window();
         from.min(self.groups)..(from + self.per_window()).min(self.groups)
@@ -273,114 +280,388 @@ pub(super) fn save_row(at: SaveAt, len: u64, tile: u64) -> Option<u64> {
     let last = crate::verified::pc_anchor_tiles(len, tile) * tile;
     let row = match at {
         SaveAt::Last => last,
-        SaveAt::Row(n) => n / tile * tile,
+        // (a prompt that ends before the row is not saved)
+        SaveAt::Row(n) if len > n => n / tile * tile,
+        SaveAt::Row(_) => return None,
     };
     (row > 0 && row <= last).then_some(row)
 }
 
-/// Prompts of an engine of one lane kept on disk: the live state behind a kept position and the rows
-/// below it, moved through the session's staging buffer.
-pub(super) struct Disk {
+/// Prompts by [`name`].
+type Settled = Arc<Mutex<HashSet<[u64; 2]>>>;
+
+/// What the saves of a load came to.
+#[derive(Default)]
+struct Tally {
+    saved: AtomicU64,
+    bytes: AtomicU64,
+    skipped: AtomicU64,
+}
+
+impl Tally {
+    fn wrote(&self, body: Body) {
+        self.saved.fetch_add(1, Relaxed);
+        self.bytes.fetch_add(body.iter().sum(), Relaxed);
+    }
+
+    /// A prompt of `rows` rows that was to be saved is not.
+    fn skip(&self, rows: u64, why: &str) {
+        self.skipped.fetch_add(1, Relaxed);
+        eprintln!("[gaudium] saved prompts: a prompt of {rows} rows is not saved: {why}");
+    }
+
+    fn stats(&self) -> FileStats {
+        FileStats { saved: self.saved.load(Relaxed), saved_bytes: self.bytes.load(Relaxed), skipped: self.skipped.load(Relaxed) }
+    }
+}
+
+/// Parts another thread sends, as the store reads them.
+struct Piped {
+    parts: Receiver<Vec<u8>>,
+    buf: Vec<u8>,
+    at: usize,
+}
+
+impl Card for Piped {
+    // TODO(rusty-bends-overhaul): every byte sent passes once and in order, and a file whose sender left
+    // before its last byte is never finished.
+    fn read(&mut self, bytes: usize) -> std::result::Result<Vec<u8>, String> {
+        let mut out = Vec::with_capacity(bytes);
+        while out.len() < bytes {
+            if self.at == self.buf.len() {
+                (self.buf, self.at) = (self.parts.recv().map_err(|_| "a request needed the card")?, 0);
+            }
+            let n = (bytes - out.len()).min(self.buf.len() - self.at);
+            out.extend_from_slice(&self.buf[self.at..self.at + n]);
+            self.at += n;
+        }
+        Ok(out)
+    }
+
+    fn write(&mut self, _: &[u8]) -> std::result::Result<(), String> {
+        Err("nothing is restored this way".into())
+    }
+}
+
+/// How passing a prompt on to its writer ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Passed {
+    All,
+    /// A request waits for the card.
+    GaveWay,
+    /// The writer has given up.
+    Refused,
+}
+
+/// Passes the first `parts` parts of `from` to `to`, until `stop` says that a request waits. The drive may
+/// take as long as it likes: this only ever waits between two tests of `stop`.
+// TODO(rusty-bends-overhaul): a part is copied only after `stop` said no, and at most one part after the
+// last such answer.
+fn pass_on(from: &mut impl Windows, parts: usize, to: &SyncSender<Vec<u8>>, stop: &mut dyn FnMut() -> bool) -> std::result::Result<Passed, String> {
+    for i in 0..parts {
+        if stop() {
+            return Ok(Passed::GaveWay);
+        }
+        let mut part = vec![0; from.bytes(i)];
+        from.load(i, &mut part)?;
+        loop {
+            match to.try_send(part) {
+                Ok(()) => break,
+                Err(TrySendError::Disconnected(_)) => return Ok(Passed::Refused),
+                Err(TrySendError::Full(back)) => part = back,
+            }
+            if stop() {
+                return Ok(Passed::GaveWay);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    Ok(Passed::All)
+}
+
+/// A kept prompt on its way to disk.
+struct Held {
+    form: usize,
+    tiles: u64,
+    rows: u64,
+    /// The slot of its state.
+    slot: usize,
+    /// The token ids of the file.
+    ids: Vec<i32>,
+}
+
+/// The prompt `table` holds, at the kept position that goes to disk; `group`: the rows of a group of the
+/// file, which another load's positions may be apart.
+// TODO(rusty-bends-overhaul): its state is one the table lets a request resume from, and its ids are
+// those of the rows below it and one more.
+fn held(table: &PrefixCache, stores: &[Store], group: u64) -> Option<Held> {
+    let (tokens, images) = table.held();
+    let form = form(images, stores.len())?;
+    let (tile, slots) = (table.tile(), table.held_slots());
+    let states: Vec<u64> = slots.iter().map(|s| s.0).collect();
+    let tiles = save_tiles(stores[form].save_at()?, &states, tokens.len() as u64, tile, group.max(tile))?;
+    let slot = slots.iter().find(|s| s.0 == tiles)?.1;
+    let rows = tiles * tile;
+    Some(Held { form, tiles, rows, slot, ids: tokens.get(..rows as usize + 1)?.to_vec() })
+}
+
+/// Where the spans `parts` of a live state `live` lie in a copy of it, one span after another, as
+/// `(offset, bytes)`.
+// TODO(rusty-bends-overhaul): each part lies whole in one span of the state.
+fn places(live: &[Span], parts: &[Span]) -> Result<Vec<(u64, u64)>> {
+    let of = |part: &Span| {
+        let mut at = 0;
+        for s in live {
+            if s.contains(*part) {
+                return Ok((at + part.address() - s.address(), part.bytes()));
+            }
+            at += s.bytes();
+        }
+        Err(format!("{FLAG_DIR}: a part of a file at {:#x} is in no kept position", part.address()).into())
+    };
+    parts.iter().map(of).collect()
+}
+
+/// What a load of one lane still has to write from the card, and the thread that writes it.
+struct Saver {
     /// One for each form of positions.
-    stores: Vec<Store>,
-    /// The allocations the state lies in.
+    stores: Arc<Vec<Store>>,
+    /// Whether prompts are saved, and whether the program ends behind its replies.
+    saves: bool,
+    ends: bool,
+    done: Settled,
+    writer: Option<JoinHandle<()>>,
+    tally: Arc<Tally>,
+}
+
+impl Saver {
+    fn new(cfg: &Config, stores: Vec<Store>) -> Self {
+        Self { stores: Arc::new(stores), saves: cfg.save.is_some(), ends: cfg.ends, done: Arc::default(), writer: None, tally: Arc::default() }
+    }
+
+    fn settled(&self, held: &Held) -> bool {
+        self.done.lock().unwrap_or_else(|e| e.into_inner()).contains(&name(held.form, &held.ids))
+    }
+
+    /// A thread has all of the last prompt and is still writing it.
+    fn busy(&self) -> bool {
+        self.writer.as_ref().is_some_and(|w| !w.is_finished())
+    }
+
+    /// Whether the last file is finished, waiting for it until `stop`.
+    fn finished(&mut self, stop: &mut dyn FnMut() -> bool) -> bool {
+        while self.busy() {
+            if stop() {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
+        true
+    }
+
+    /// Whether `held`, a file of `body` bytes, is to be written: not when it is there already or has no
+    /// room, which settles it.
+    fn wants(&self, held: &Held, body: Body) -> bool {
+        if self.settled(held) {
+            return false;
+        }
+        let room = self.stores[held.form].room(&held.ids, body);
+        if let Ok(true) = room {
+            return true;
+        }
+        self.done.lock().unwrap_or_else(|e| e.into_inner()).insert(name(held.form, &held.ids));
+        if let Err(why) = room {
+            self.tally.skip(held.rows, &why);
+        }
+        false
+    }
+
+    /// Writes `held` from the first `parts` parts of `from`, on a thread of its own, and gives way once
+    /// `stop` says that a request waits.
+    // TODO(rusty-bends-overhaul): the parts are read only before this returns, and a file that lacks one
+    // of them never gets its name.
+    fn write(&mut self, held: Held, body: Body, from: &mut impl Windows, parts: usize, stop: &mut dyn FnMut() -> bool) -> Result<Passed> {
+        let (tx, rx) = sync_channel(1);
+        let (stores, done, tally) = (Arc::clone(&self.stores), Arc::clone(&self.done), Arc::clone(&self.tally));
+        let writer = std::thread::Builder::new().name("prompt-write".into()).spawn(move || {
+            let (t0, Held { form, rows, ids, .. }) = (Instant::now(), held);
+            let settle = || done.lock().unwrap_or_else(|e| e.into_inner()).insert(name(form, &ids));
+            match stores[form].write(&ids, body, &mut Piped { parts: rx, buf: Vec::new(), at: 0 }) {
+                Ok(path) => {
+                    settle();
+                    tally.wrote(body);
+                    eprintln!("[gaudium] saved prompts: {}", moved("saved", rows, body, t0, &path));
+                }
+                Err(Fault::File(why)) => {
+                    settle();
+                    tally.skip(rows, &why);
+                }
+                // (it gave way: the card's prompt is looked at again when nothing waits)
+                Err(Fault::Card(_)) => {}
+            }
+        })?;
+        let passed = pass_on(from, parts, &tx, stop);
+        drop(tx);
+        self.writer = Some(writer);
+        if self.ends {
+            self.finished(&mut || false);
+        }
+        Ok(passed?)
+    }
+}
+
+impl Drop for Saver {
+    /// A file that has all its parts is finished.
+    fn drop(&mut self) {
+        self.finished(&mut || false);
+    }
+}
+
+/// Prompts of an engine of one lane kept on disk: the state of a kept position and the rows below it,
+/// moved through the session's staging buffer.
+pub(super) struct Disk {
+    /// The allocations the state and its kept copies lie in.
     areas: Vec<ResidentBuffer>,
     contents: Contents,
     rows: RowSet,
-    /// Where this request saves: its form of positions, the rows, and the token ids of the file.
-    due: Option<(usize, u64, Vec<i32>)>,
+    /// The parts of a file's state in each kept position.
+    slots: Vec<Vec<(u64, u64)>>,
+    /// Writes the prompts that host memory holds, and those it does not.
+    files: Option<Files>,
+    saver: Saver,
 }
 
 impl Disk {
     /// The caches and the state of `contents` lie in `areas`.
-    pub(super) fn new(stores: Vec<Store>, areas: Vec<ResidentBuffer>, contents: Contents) -> Result<Self> {
+    pub(super) fn new(cfg: &Config, stores: Vec<Store>, areas: Vec<ResidentBuffer>, contents: Contents) -> Result<Self> {
         let rows = contents.grouped()?;
-        let all = contents.rows.iter().flat_map(|p| &p.caches).chain(&contents.state).chain(&contents.drafter);
-        if let Some(s) = all.into_iter().find(|s| !areas.iter().any(|a| a.span().contains(**s))) {
-            return Err(format!("saved state at {:#x} outside its allocations", s.address()).into());
-        }
-        Ok(Self { stores, areas, contents, rows, due: None })
+        let caches = named("saved rows of layer cache", contents.rows.iter().flat_map(|p| &p.caches));
+        let states = named("saved state", &contents.state).chain(named("saved state of the drafter", &contents.drafter));
+        covered(&extents(&areas), caches.chain(states))?;
+        Ok(Self { areas, contents, rows, slots: Vec::new(), files: None, saver: Saver::new(cfg, stores) })
     }
 
-    /// Decides where the request with this prompt, that starts at row `from`, is saved. `whole`:
-    /// the state it leaves is one any later request can take.
-    pub(super) fn plan(&mut self, form: usize, prompt: &[i32], from: u64, tile: u64, whole: bool) -> Result<()> {
-        self.forget();
-        let store = self.stores.get(form).ok_or("no store for this form of positions")?;
-        let Some(at) = store.save_at() else { return Ok(()) };
-        let len = prompt.len() as u64;
-        let not = |why: String| eprintln!("[gaudium] saved prompts: this prompt of {len} tokens is not saved: {why}");
-        let Some(row) = save_row(at, len, tile) else {
-            not(format!("it has no position to save, which are {tile} rows apart{}", if at == SaveAt::Last { "" } else { ", at the row asked for" }));
-            return Ok(());
-        };
-        if !whole {
-            not("the request does not run the drafter's part of the prompt".into());
-            return Ok(());
+    /// The kept positions are copies of `live` at `kept`, in `pool` where that is an allocation of their
+    /// own; `host`: the host memory behind them.
+    pub(super) fn with_slots(mut self, live: &[Span], kept: &[Span], pool: Option<ResidentBuffer>, host: Option<&HostSide>) -> Result<Self> {
+        let parts: Vec<Span> = self.contents.state.iter().chain(&self.contents.drafter).copied().collect();
+        let places = places(live, &parts)?;
+        self.slots = kept.iter().map(|s| places.iter().map(|p| (s.address() + p.0, p.1)).collect()).collect();
+        self.areas.extend(pool);
+        let slots = self.slots.iter().enumerate();
+        let parts = slots.flat_map(|(k, s)| s.iter().enumerate().map(move |(i, r)| (format!("part {i} of kept position {k}"), r.0, r.1)));
+        covered(&extents(&self.areas), parts)?;
+        let own = &self.saver;
+        // (a program that ends with its reply has no time for a detour)
+        if let Some(host) = host.filter(|_| own.saves && !own.ends) {
+            let (cache, id, rows, state) = host.shelf();
+            let settled = (Arc::clone(&own.tally), Arc::clone(&own.done));
+            match Shelf::new(Arc::clone(&own.stores), Arc::clone(cache), id, rows, state, self.contents.clone(), rows.tile(), Some(places), settled) {
+                Ok(shelf) => self.files = Some(Files::run(Arc::new(shelf), true)?),
+                Err(why) => eprintln!("[gaudium] saved prompts: written from the card and not from host memory ({why})"),
+            }
         }
-        if from > row {
-            not(format!("the card already held {from} rows of it, and it would be saved at row {row}"));
-            return Ok(());
-        }
-        let ids = &prompt[..row as usize + 1];
-        match store.room(ids, self.contents.body(row)) {
-            Ok(true) => self.due = Some((form, row, ids.to_vec())),
-            Ok(false) => not("it is there already".into()),
-            Err(why) => not(why),
-        }
-        Ok(())
+        Ok(self)
     }
 
-    /// A new request: nothing of the one before it, which may have been cancelled, is saved.
-    // TODO(rusty-bends-overhaul): a state is only ever saved under the token ids of its request.
-    pub(super) fn forget(&mut self) {
-        self.due = None;
+    /// The row prompts are asked to be saved at (`None`: at their last position, or not at all).
+    pub(super) fn row_asked(&self) -> Option<u64> {
+        match self.saver.stores.first()?.save_at()? {
+            // (where every load can go on from)
+            SaveAt::Row(n) => Some(n / self.contents.group * self.contents.group),
+            SaveAt::Last => None,
+        }
     }
 
-    /// The row this request is saved at.
-    pub(super) fn due(&self) -> Option<u64> {
-        self.due.as_ref().map(|d| d.1)
+    /// The row a prompt of `len` tokens is saved at, in tiles of `tile` rows, if it is saved.
+    pub(super) fn saves_at(&self, len: u64, tile: u64) -> Option<u64> {
+        save_row(self.saver.stores.first()?.save_at()?, len, tile.max(self.contents.group))
     }
 
-    fn on_card<'a>(&'a self, session: &'a mut DagSession, rows: u64, guard: Guard<'a>) -> Stream<OnCard<'a>> {
-        Stream::new(OnCard { session, areas: &self.areas, guard, parts: self.contents.parts(&self.rows, rows) })
+    /// Whether a prompt with these marks can be on disk.
+    pub(super) fn takes(&self, marks: &[ImageId]) -> bool {
+        form(marks, self.saver.stores.len()).is_some()
     }
 
-    /// The live state is the one after `end` rows: save it when it is due there.
-    /// `whole`: any later request can go on from this state. A file that cannot be written is
-    /// logged, and the request goes on.
-    pub(super) fn save(&mut self, session: &mut DagSession, end: u64, whole: bool, guard: Guard) -> Result<()> {
-        let Some((form, row, ids)) = self.due.take_if(|d| d.1 <= end) else {
-            return Ok(());
-        };
-        if !whole || row != end {
-            eprintln!("[gaudium] saved prompts: not saved: the prompt went past row {row} without a state to keep there");
+    pub(super) fn stats(&self) -> Option<FileStats> {
+        self.saver.saves.then(|| self.saver.tally.stats())
+    }
+
+    /// Whether host memory holds the prompt, for the thread that writes from there.
+    fn in_host(&self, held: &Held, images: &[ImageId]) -> bool {
+        self.files.as_ref().is_some_and(|f| f.shelf.holds(&held.ids, images, held.rows))
+    }
+
+    /// The prompt on the card that a request with `prompt` would write over before it is on disk.
+    // TODO(rusty-bends-overhaul): a prompt the new one goes on from is not lost: a file of the new one
+    // serves every request the old one's would.
+    pub(super) fn leaving(&self, table: &PrefixCache, prompt: &[i32], images: &[ImageId]) -> Option<Leaving> {
+        let held = held(table, &self.saver.stores, self.contents.group).filter(|_| self.saver.saves)?;
+        let marks = table.held().1.to_vec();
+        let goes_on = shared_rows(prompt, images, &held.ids, &marks).1 >= held.rows;
+        (!goes_on && !self.saver.busy() && !self.saver.settled(&held)).then_some(Leaving { held, marks })
+    }
+
+    /// The request that `leaving` was asked for has planned: host memory may have taken that prompt.
+    pub(super) fn left(&self, leaving: Option<Leaving>) {
+        if let Some(l) = leaving.filter(|l| !self.in_host(&l.held, &l.marks)) {
+            self.saver.tally.skip(l.held.rows, "the next request came first");
+        }
+    }
+
+    /// While no request waits: writes the prompt on the card to disk where host memory does not hold it.
+    /// Gives way once `stop` says that a request waits; the file begins again at the next call.
+    pub(super) fn idle(&mut self, session: &mut DagSession, table: &PrefixCache, stop: &mut dyn FnMut() -> bool, guard: Guard) -> Result<()> {
+        if !self.saver.saves {
             return Ok(());
         }
-        let (t0, body) = (Instant::now(), self.contents.body(row));
-        match self.stores[form].write(&ids, body, &mut self.on_card(session, row, guard)) {
-            Ok(path) => eprintln!("[gaudium] saved prompts: {}", moved("saved", row, body, t0, &path)),
-            Err(Fault::File(why)) => eprintln!("[gaudium] saved prompts: not saved: {why}"),
-            Err(Fault::Card(why)) => return Err(why.into()),
+        // (a program that ends with its reply has no request to give way to)
+        let mut never = || false;
+        let stop = if self.saver.ends { &mut never } else { stop };
+        if !self.saver.finished(stop) {
+            return Ok(());
         }
+        let Some(held) = held(table, &self.saver.stores, self.contents.group) else { return Ok(()) };
+        let body = self.contents.body(held.rows);
+        if self.in_host(&held, table.held().1) || !self.saver.wants(&held, body) || !self.saver.ends && !idle_long_enough(stop) {
+            return Ok(());
+        }
+        let state = self.slots.get(held.slot).ok_or("a kept position without its slot")?.clone();
+        let parts = Parts { rows: &self.rows, groups: self.contents.groups(held.rows), state };
+        let count = parts.count();
+        self.saver.write(held, body, &mut OnCard { session, areas: &self.areas, guard, parts }, count, stop)?;
         Ok(())
     }
 
     /// The longest file of a prompt that `prompt` starts like, past `above` rows.
-    pub(super) fn find(&self, form: usize, prompt: &[i32], above: u64, tile: u64) -> Result<Option<Saved>> {
-        let store = self.stores.get(form).ok_or("no store for this form of positions")?;
+    pub(super) fn find(&self, prompt: &[i32], marks: &[ImageId], above: u64, tile: u64) -> Option<Saved> {
+        let store = &self.saver.stores[form(marks, self.saver.stores.len())?];
         // (a longer context may have saved more rows than these caches hold)
         let fits = |f: &Saved| self.contents.groups(f.rows) <= self.rows.tiles();
-        Ok(store.find(prompt, above, tile).filter(fits))
+        store.find(prompt, above, tile).filter(fits)
     }
 
     /// Copies `file` to the live state and the rows below it.
     pub(super) fn restore(&self, session: &mut DagSession, file: Saved, guard: Guard) -> std::result::Result<String, Fault> {
         let (t0, rows) = (Instant::now(), file.rows);
         let body = self.contents.body(rows);
-        let path = file.read(body, &mut self.on_card(session, rows, guard))?;
-        Ok(moved("restored", rows, body, t0, &path))
+        let parts = self.contents.parts(&self.rows, rows);
+        let read = file.read(body, &mut Stream::new(OnCard { session, areas: &self.areas, guard, parts }));
+        if matches!(read, Err(Fault::File(_))) {
+            // (a damaged file is deleted, and its prompt may be saved again)
+            self.saver.done.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        Ok(moved("restored", rows, body, t0, &read?))
     }
+}
+
+/// A prompt that is about to leave the card, and its marks.
+pub(super) struct Leaving {
+    held: Held,
+    marks: Vec<ImageId>,
 }
 
 fn moved(what: &str, rows: u64, body: Body, t0: Instant, path: &Path) -> String {
@@ -419,9 +700,9 @@ impl Order {
     }
 }
 
-/// The prompts of several lanes on disk, behind their host memory.
+/// The prompts on disk of a load with host memory behind its lanes.
 struct Shelf {
-    stores: Vec<Store>,
+    stores: Arc<Vec<Store>>,
     cache: Arc<SharedCache>,
     id: EngineId,
     /// Rows of a tile of the host memory, its bytes and those of its pieces.
@@ -431,10 +712,15 @@ struct Shelf {
     order: Order,
     /// Bytes of the parts of a state.
     state: Vec<usize>,
+    /// Where in a state the parts of a file's lie, as `(offset, bytes)`, in the file's order.
+    places: Vec<(usize, usize)>,
     contents: Contents,
     /// Rows between the positions that every load of the model can go on from.
     every: u64,
     max_rows: u64,
+    tally: Arc<Tally>,
+    /// The prompts that are settled: on disk, on their way there, or never to be.
+    done: Settled,
     /// The model is being unloaded.
     stop: AtomicBool,
     /// Requests that wait for a file: a save lets them have the disk.
@@ -461,7 +747,9 @@ fn form(marks: &[ImageId], stores: usize) -> Option<usize> {
 fn save_tiles(at: SaveAt, states: &[u64], len: u64, tile: u64, every: u64) -> Option<u64> {
     let most = match at {
         SaveAt::Last => u64::MAX,
-        SaveAt::Row(n) => n,
+        // (a prompt that ends before the row is not saved)
+        SaveAt::Row(n) if len > n => n,
+        SaveAt::Row(_) => return None,
     };
     let can = || states.iter().copied().filter(|k| *k > 0 && k * tile < len && k * tile <= most);
     let last = can().max()?;
@@ -503,14 +791,14 @@ impl InMemory<'_> {
 
 impl Windows for InMemory<'_> {
     fn bytes(&self, i: usize) -> usize {
-        self.tile(i).map_or_else(|| self.shelf.state.iter().sum(), |_| self.shelf.tile_bytes)
+        self.tile(i).map_or_else(|| self.shelf.places.iter().map(|p| p.1).sum(), |_| self.shelf.tile_bytes)
     }
 
     // TODO(rusty-bends-overhaul): no byte goes to a file before the checksum of its block held.
     fn load(&mut self, i: usize, out: &mut [u8]) -> std::result::Result<(), String> {
         self.check()?;
         let (block, shelf) = (self.tile(i), self.shelf);
-        self.segment.resize(out.len(), 0);
+        self.segment.resize(block.map_or_else(|| shelf.state.iter().sum(), |_| out.len()), 0);
         let mut sum = None;
         for (n, part) in self.segment.chunks_mut(SLICE).enumerate() {
             let store = shelf.cache.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -524,9 +812,15 @@ impl Windows for InMemory<'_> {
             return Err("its copy in host memory changed since it was made (checksum); that copy is dropped".into());
         }
         match block {
-            Some(_) => shelf.order.walk(|file, at, n| out[file..file + n].copy_from_slice(&self.segment[at..at + n])),
-            None => out.copy_from_slice(&self.segment),
-        }
+            Some(_) => {
+                shelf.order.walk(|file, at, n| out[file..file + n].copy_from_slice(&self.segment[at..at + n]));
+                0
+            }
+            None => shelf.places.iter().fold(0, |file, &(at, n)| {
+                out[file..file + n].copy_from_slice(&self.segment[at..at + n]);
+                file + n
+            }),
+        };
         Ok(())
     }
 
@@ -534,10 +828,12 @@ impl Windows for InMemory<'_> {
         self.check()?;
         let (block, shelf) = (self.tile(i), self.shelf);
         let lock = || shelf.cache.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut to = lock().take_block(self.entry, data.len() as u64).ok_or("host memory has no room for it any more")?;
+        let bytes = block.map_or_else(|| shelf.state.iter().sum(), |_| data.len());
+        let mut to = lock().take_block(self.entry, bytes as u64).ok_or("host memory has no room for it any more")?;
         let segment = to.as_mut_slice();
         match block {
             Some(_) => shelf.order.walk(|file, at, n| segment[at..at + n].copy_from_slice(&data[file..file + n])),
+            // (only lanes whose state is a file's bring one here)
             None => segment.copy_from_slice(data),
         }
         let pieces = if block.is_some() { &shelf.pieces } else { &shelf.state };
@@ -550,29 +846,35 @@ impl Windows for InMemory<'_> {
 }
 
 impl Shelf {
+    /// Whether host memory holds the prompt `ids`, but for its last token, with a state behind `rows`.
+    fn holds(&self, ids: &[i32], marks: &[ImageId], rows: u64) -> bool {
+        let store = self.cache.inner.lock().unwrap_or_else(|e| e.into_inner());
+        store.find(self.id, self.tile, ids, marks, true, true).is_some_and(|f| f.pos >= rows)
+    }
+
     /// The prompt in host memory that goes to disk next: its form, whole tiles, and itself, with the
-    /// token ids of the file. Those in `done` are settled.
-    fn due(&self, done: &mut HashSet<[u64; 2]>) -> Option<(usize, u64, SavedPrompt)> {
+    /// token ids of the file. It counts as settled from now on.
+    fn due(&self) -> Option<(usize, u64, SavedPrompt)> {
         let prompts = self.cache.inner.lock().unwrap_or_else(|e| e.into_inner()).saved_prompts(self.id);
         prompts.into_iter().find_map(|mut p| {
             let form = form(&p.images, self.stores.len())?;
             let tiles = save_tiles(self.stores[form].save_at()?, &p.states, p.tokens.len() as u64, self.tile, self.every)?;
             p.tokens.truncate((tiles * self.tile) as usize + 1);
-            done.insert(name(form, &p.tokens)).then_some((form, tiles, p))
+            self.done.lock().unwrap_or_else(|e| e.into_inner()).insert(name(form, &p.tokens)).then_some((form, tiles, p))
         })
     }
 
     /// Writes what the lanes save to host memory, until the model is unloaded.
     fn keep_saving(&self) {
-        let (mut seen, mut done) = (0, HashSet::new());
+        let mut seen = 0;
         while !self.stop.load(Relaxed) {
-            let Some((form, tiles, SavedPrompt { entry, tokens: ids, images: marks, .. })) = self.due(&mut done) else {
+            let Some((form, tiles, SavedPrompt { entry, tokens: ids, images: marks, .. })) = self.due() else {
                 seen = self.cache.wait_change(seen, Duration::from_millis(500));
                 continue;
             };
             let (t0, rows, store) = (Instant::now(), tiles * self.tile, &self.stores[form]);
             let body = self.contents.body(rows);
-            let not = |why: String| eprintln!("[gaudium] saved prompts: a prompt of {rows} rows is not saved: {why}");
+            let not = |why: String| self.tally.skip(rows, &why);
             match store.room(&ids, body) {
                 Ok(true) => {}
                 Ok(false) => continue,
@@ -583,12 +885,15 @@ impl Shelf {
             }
             let mut card = Stream::new(InMemory { shelf: self, entry, ids: &ids, marks: &marks, tiles, cancel: None, segment: Vec::new() });
             match store.write(&ids, body, &mut card) {
-                Ok(path) => eprintln!("[gaudium] saved prompts: {}", moved("saved", rows, body, t0, &path)),
+                Ok(path) => {
+                    self.tally.wrote(body);
+                    eprintln!("[gaudium] saved prompts: {}", moved("saved", rows, body, t0, &path));
+                }
                 Err(Fault::File(why)) => not(why),
                 Err(Fault::Card(why)) => {
                     not(why);
                     // (it may come back to host memory whole)
-                    done.remove(&name(form, &ids));
+                    self.done.lock().unwrap_or_else(|e| e.into_inner()).remove(&name(form, &ids));
                 }
             }
         }
@@ -710,7 +1015,7 @@ impl Files {
         let contents = contents()?;
         let stores = stores(cfg, &contents)?;
         let (cache, id, rows, state) = host.shelf();
-        let shelf = Arc::new(Shelf::new(stores, Arc::clone(cache), id, rows, state, contents, every)?);
+        let shelf = Arc::new(Shelf::new(Arc::new(stores), Arc::clone(cache), id, rows, state, contents, every, None, Default::default())?);
         Self::run(shelf, cfg.save.is_some()).map(Some)
     }
 
@@ -745,6 +1050,11 @@ impl Files {
         Some(Fetch { done, cancel })
     }
 
+    /// What the saves came to (`None`: this load saves none).
+    pub(super) fn stats(&self) -> Option<FileStats> {
+        self.saver.is_some().then(|| self.shelf.tally.stats())
+    }
+
     /// No file comes in before this is dropped.
     #[cfg(test)]
     pub(super) fn hold(&self) -> std::sync::mpsc::Sender<()> {
@@ -769,18 +1079,28 @@ impl Drop for Files {
 }
 
 impl Shelf {
-    /// `rows` and `state`: how a tile of rows and a state lie in host memory.
+    /// `rows` and `state`: how a tile of rows and a state lie in host memory. `places`: where in that state
+    /// the parts of a file's lie, of a load that brings no file here (`None`: one is the other).
     // TODO(rusty-bends-overhaul): a file and a segment hold the same runs of rows, so one is the other
     // in another order.
-    fn new(stores: Vec<Store>, cache: Arc<SharedCache>, id: EngineId, rows: &RowSet, state: &[(u64, u64)], contents: Contents, every: u64) -> Result<Self> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        stores: Arc<Vec<Store>>, cache: Arc<SharedCache>, id: EngineId, rows: &RowSet, state: &[(u64, u64)], contents: Contents, every: u64,
+        places: Option<Vec<(u64, u64)>>, (tally, done): (Arc<Tally>, Settled),
+    ) -> Result<Self> {
         let tile = rows.tile();
         let of_file: Vec<usize> = contents.rows.iter().flat_map(|p| std::iter::repeat_n(p.row_bytes as usize, p.caches.len() * p.heads as usize)).collect();
-        if !tile.is_multiple_of(contents.group) || !every.is_multiple_of(contents.group) || rows.runs() != of_file || !contents.drafter.is_empty() {
+        if !tile.is_multiple_of(contents.group) || !every.is_multiple_of(contents.group) || rows.runs() != of_file || places.is_none() && !contents.drafter.is_empty() {
             return Err(format!("{FLAG_DIR}: the lanes' rows, {tile} a tile, do not fill files of {} rows a group", contents.group).into());
         }
         let state: Vec<usize> = state.iter().map(|r| r.1 as usize).collect();
-        if !contents.state.is_empty() && !contents.state.iter().map(|s| s.bytes() as usize).eq(state.iter().copied()) {
+        if places.is_none() && !contents.state.is_empty() && !in_pieces(&contents.state.iter().map(|s| (s.address(), s.bytes())).collect::<Vec<_>>()).iter().map(|s| s.1 as usize).eq(state.iter().copied()) {
             return Err(format!("{FLAG_DIR}: a lane's state is not the one of a file").into());
+        }
+        let whole: usize = state.iter().sum();
+        let places: Vec<(usize, usize)> = places.map_or_else(|| vec![(0, whole)], |p| p.into_iter().map(|(at, n)| (at as usize, n as usize)).collect());
+        if places.iter().any(|&(at, n)| at + n > whole) {
+            return Err(format!("{FLAG_DIR}: a part of a file lies outside a kept position").into());
         }
         Ok(Self {
             stores,
@@ -791,6 +1111,9 @@ impl Shelf {
             pieces: rows.piece_bytes(),
             order: Order { runs: rows.runs(), group: contents.group as usize, groups: (tile / contents.group) as usize },
             state,
+            places,
+            tally,
+            done,
             max_rows: rows.tiles() * tile,
             contents,
             every,
@@ -965,6 +1288,181 @@ mod tests {
         assert_eq!(sum_block(&segment, &lane.rows.piece_bytes()), block_sum(&sums, 0, sums.len()));
         segment[77] ^= 1;
         assert_ne!(sum_block(&segment, &lane.rows.piece_bytes()), block_sum(&sums, 0, sums.len()));
+    }
+
+    /// A table of three positions that has read `prompt`.
+    fn table_of(prompt: &[i32], images: &[ImageId], row: u64) -> PrefixCache {
+        let mut t = PrefixCache::new(1024, 3, 1, true, 0);
+        t.keep_at(row);
+        t.plan(prompt, images, true, false);
+        t.tiles_done(prompt, images, prompt.len() as u64 / 1024);
+        t.prefill_end(prompt, images, prompt.len() as u64);
+        t.request_end(true, prompt.len() as u64);
+        t
+    }
+
+    fn dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("gaudium-disk-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// Parts of 100 bytes, each of its number; `at`: how many were asked for.
+    struct Numbered(usize);
+
+    impl Windows for Numbered {
+        fn bytes(&self, _: usize) -> usize {
+            100
+        }
+        fn load(&mut self, i: usize, out: &mut [u8]) -> std::result::Result<(), String> {
+            assert_eq!(i, self.0);
+            self.0 += 1;
+            out.fill(i as u8);
+            Ok(())
+        }
+        fn store(&mut self, _: usize, _: &[u8]) -> std::result::Result<(), String> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn the_prompt_on_the_card_is_written_at_the_position_its_file_names() {
+        let prompt: Vec<i32> = (0..10_000).collect();
+        for (at, len, rows) in [(SaveAt::Last, 10_000, Some(9216)), (SaveAt::Row(3000), 10_000, Some(2048)), (SaveAt::Row(3000), 2_500, None), (SaveAt::Last, 900, None)] {
+            let d = dir("held");
+            let (cfg, store) = crate::prompt_store::of_test(&d, Some(at));
+            let saver = Saver::new(&cfg, vec![store]);
+            let table = table_of(&prompt[..len], &[], if let SaveAt::Row(n) = at { n } else { 0 });
+            let held = held(&table, &saver.stores, 1024);
+            assert_eq!(held.as_ref().map(|h| h.rows), rows, "{at:?} of {len}");
+            assert_eq!(held.as_ref().map(|h| h.rows), save_row(at, len as u64, 1024));
+            if let Some(h) = held {
+                assert_eq!(h.ids, prompt[..h.rows as usize + 1]);
+                assert!(table.held_slots().contains(&(h.tiles, h.slot)));
+            }
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn a_file_ends_where_loads_with_wider_tiles_go_on_too() {
+        let prompt: Vec<i32> = (0..30_000).collect();
+        for (len, rows) in [(29_938u64, 29_824), (29_986, 29_952)] {
+            let d = dir("grid");
+            let (cfg, store) = crate::prompt_store::of_test(&d, Some(SaveAt::Last));
+            let saver = Saver::new(&cfg, vec![store]);
+            // positions 64 rows apart; with host memory the same model keeps them 128 rows apart
+            let mut t = PrefixCache::new(64, 8, 1, true, 0);
+            let p = &prompt[..len as usize];
+            t.plan(p, &[], true, false);
+            t.tiles_done(p, &[], len / 64);
+            t.prefill_end(p, &[], len);
+            t.request_end(true, len);
+            assert_eq!(held(&t, &saver.stores, 128).unwrap().rows, rows);
+            assert_eq!(save_row(SaveAt::Last, len, 128), Some(rows));
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn a_write_gives_way_at_once_and_leaves_no_file_then_ends_whole() {
+        let d = dir("way");
+        let (cfg, store) = crate::prompt_store::of_test(&d, Some(SaveAt::Last));
+        let mut saver = Saver::new(&cfg, vec![store]);
+        let prompt: Vec<i32> = (0..5_000).collect();
+        let table = table_of(&prompt, &[], 0);
+        let now = |saver: &Saver| held(&table, &saver.stores, 1024).unwrap();
+        let there = || std::fs::read_dir(&d).unwrap().flatten().map(|f| f.file_name().into_string().unwrap()).collect::<Vec<_>>();
+        let body = [700, 0];
+        // a request comes behind the third part
+        let (mut from, mut asked) = (Numbered(0), 0);
+        let mut stop = || { asked += 1; asked > 3 };
+        let first = now(&saver);
+        assert!(saver.wants(&first, body));
+        assert_eq!(saver.write(first, body, &mut from, 7, &mut stop).unwrap(), Passed::GaveWay);
+        assert!(from.0 <= 3, "{} parts were copied after a request came", from.0);
+        assert!(saver.finished(&mut || false));
+        assert_eq!((there(), saver.tally.stats()), (vec![], FileStats::default()));
+        // the card is idle again: the same prompt from its start
+        let again = now(&saver);
+        assert!(saver.wants(&again, body));
+        assert_eq!(saver.write(again, body, &mut Numbered(0), 7, &mut || false).unwrap(), Passed::All);
+        assert!(saver.finished(&mut || false));
+        assert_eq!((there().len(), saver.tally.stats()), (1, FileStats { saved: 1, saved_bytes: 700, skipped: 0 }));
+        assert!(!saver.wants(&now(&saver), body));
+        struct Got(Vec<u8>);
+        impl Card for Got {
+            fn read(&mut self, _: usize) -> std::result::Result<Vec<u8>, String> {
+                unreachable!()
+            }
+            fn write(&mut self, data: &[u8]) -> std::result::Result<(), String> {
+                self.0.extend_from_slice(data);
+                Ok(())
+            }
+        }
+        let mut got = Got(vec![]);
+        saver.stores[0].find(&prompt, 0, 1024).unwrap().read(body, &mut got).unwrap();
+        assert!(got.0.len() == 700 && got.0.iter().enumerate().all(|(i, b)| *b as usize == i / 100));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_drive_that_hangs_never_holds_a_request_up() {
+        let (tx, rx) = sync_channel(1);
+        let (mut from, t0) = (Numbered(0), Instant::now());
+        // nobody takes a part: the request comes 20 ms later
+        let mut stop = || t0.elapsed() > Duration::from_millis(20);
+        assert_eq!(pass_on(&mut from, 100, &tx, &mut stop), Ok(Passed::GaveWay));
+        assert_eq!(from.0, 2);
+        // the writer has given up
+        drop(rx);
+        assert_eq!(pass_on(&mut Numbered(0), 100, &tx, &mut || false), Ok(Passed::Refused));
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_written_is_counted_once_and_not_tried_again() {
+        let d = dir("refused");
+        let (cfg, store) = crate::prompt_store::of_test(&d, Some(SaveAt::Last));
+        let mut saver = Saver::new(&cfg, vec![store]);
+        let table = table_of(&(0..5_000).collect::<Vec<i32>>(), &[], 0);
+        std::fs::remove_dir_all(&d).unwrap();
+        let held = || held(&table, &saver.stores, 1024).unwrap();
+        let (first, second) = (held(), held());
+        let _ = saver.write(first, [700, 0], &mut Numbered(0), 7, &mut || false).unwrap();
+        assert!(saver.finished(&mut || false));
+        assert_eq!(saver.tally.stats(), FileStats { saved: 0, saved_bytes: 0, skipped: 1 });
+        assert!(!saver.wants(&second, [700, 0]));
+        assert_eq!(saver.tally.stats().skipped, 1);
+    }
+
+    #[test]
+    fn a_kept_position_names_each_part_of_a_file_whatever_its_order() {
+        let slab = Arena::hbm(BASE, 1 << 20).unwrap().backing();
+        let at = |from: u64, n: u64| slab.subspan(from, n).unwrap();
+        let live = [at(4096, 1024), at(0, 512), at(8192, 2048)];
+        // the file's order differs, one part is a piece of a span, and one span is in no file
+        assert_eq!(places(&live, &[at(8192, 2048), at(4224, 128)]).unwrap(), [(1536, 2048), (128, 128)]);
+        assert!(places(&live, &[at(2048, 128)]).is_err() && places(&live, &[at(384, 256)]).is_err());
+    }
+
+    /// What a request reads that allows no reuse is neither written to a file nor counted as skipped, and
+    /// no request goes on from it. A chat it goes on from is written as if it had not come.
+    #[test]
+    fn a_prompt_that_allows_no_reuse_is_not_one_to_write() {
+        let dir = dir("no-reuse");
+        let (cfg, store) = crate::prompt_store::of_test(&dir, Some(SaveAt::Last));
+        let saver = Saver::new(&cfg, vec![store]);
+        let (chat, longer, other) = (vec![7; 3_000], vec![7; 6_000], vec![8; 4_000]);
+        let mut t = PrefixCache::new(512, 3, 8, true, 0);
+        for (p, wanted, rows, left) in [(&chat, true, 2_560, 3_000), (&longer, false, 2_560, 3_000), (&longer, true, 5_632, 6_000), (&other, false, 0, 0), (&other, true, 3_584, 4_000)] {
+            t.plan(p, &[], wanted, false);
+            t.tiles_done(p, &[], p.len() as u64 / 512);
+            t.prefill_end(p, &[], p.len() as u64);
+            t.request_end(true, p.len() as u64);
+            assert_eq!(held(&t, &saver.stores, 512).map_or(0, |h| h.rows), rows, "{} tokens", p.len());
+            assert_eq!((t.held().0.len(), t.peek(&longer, &[], true, false).resume > 0), (left, rows > 0 && p[0] == 7));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

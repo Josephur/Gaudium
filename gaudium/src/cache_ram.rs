@@ -126,16 +126,29 @@ struct Entry {
     rows: Vec<Seg>,
     /// `(whole tiles, state)`, ascending.
     states: Vec<(u64, Seg)>,
+    /// Where the turn before the last one ended: the last position the entry held when a longer prompt
+    /// was saved into it (0: there was none).
+    turn: u64,
     ring: Option<RingImage>,
     /// A state or ring image a write in flight fills.
     pending: Option<Seg>,
     /// Tick of the last save or restore.
     used: u64,
-    /// A file's prompt that is not whole yet: only the thread that reads the file writes to it.
+    /// A prompt that is not whole yet: only the thread that reads its file writes to it, or the lane that
+    /// saves it behind a request ([`HostCache::fill`]).
     incoming: bool,
 }
 
 impl Entry {
+    /// The kept positions that leave when room is needed, before any conversation does: all but the last
+    /// one, which the next turn goes on from, and the one behind the turn before, which a changed last
+    /// question goes on from.
+    // TODO(rusty-bends-overhaul): the last position of an entry is never among them.
+    fn extras(&self) -> impl Iterator<Item = &(u64, Seg)> {
+        let last = self.states.last().map_or(0, |s| s.0);
+        self.states.iter().filter(move |s| s.0 != last && s.0 != self.turn)
+    }
+
     fn bytes(&self) -> u64 {
         self.rows.iter().map(Seg::charged).sum::<u64>()
             + self.states.iter().map(|(_, s)| s.charged()).sum::<u64>()
@@ -161,6 +174,9 @@ pub struct CacheStats {
     pub restore_bytes: u64,
     pub restore_s: f64,
     pub evictions: u64,
+    /// Kept positions given up in entries that stayed: for room, or because the card needed their place
+    /// before they were copied.
+    pub dropped_states: u64,
     /// Saves that found no room even with every other entry gone.
     pub refused: u64,
     /// Saves a waiting request cut short (they go on after it).
@@ -504,13 +520,20 @@ impl HostCache {
         }
     }
 
-    /// Bytes in entries that may leave to make room for `target`.
+    /// Bytes that may leave to make room for `target`: the other entries, and its own positions it can
+    /// do without.
     fn evictable(&self, target: Option<u64>) -> u64 {
-        self.entries
-            .iter()
-            .filter(|(id, e)| hc_can_evict(hc_pins(e.life), hc_busy(e.life), Some(**id) == target))
-            .map(|(_, e)| e.bytes())
-            .sum()
+        let free = |e: &&Entry| hc_can_evict(hc_pins(e.life), hc_busy(e.life), false);
+        let others: u64 = self.entries.iter().filter(|(id, _)| Some(**id) != target).map(|(_, e)| e).filter(free).map(Entry::bytes).sum();
+        // (what is copied into the target meanwhile is none of its kept positions yet)
+        let own: u64 = target.and_then(|id| self.entries.get(&id)).filter(|e| hc_pins(e.life) == 0).map_or(0, |e| e.extras().map(|s| s.1.charged()).sum());
+        others + own
+    }
+
+    /// Bytes of the positions other entries than `target` can do without.
+    fn spare_states(&self, target: u64) -> u64 {
+        let free = |e: &&Entry| hc_can_evict(hc_pins(e.life), hc_busy(e.life), false);
+        self.entries.iter().filter(|(id, _)| **id != target).map(|(_, e)| e).filter(free).flat_map(Entry::extras).map(|s| s.1.charged()).sum()
     }
 
     /// Makes room for `count` segments of `seg` charged bytes each in entry `target`, or says
@@ -518,13 +541,15 @@ impl HostCache {
     /// free bytes, and no more than the host has available plus the spare segments of that size
     /// the allocation takes again (`hc_spare_credit`). When the host cannot give the rest, the
     /// spare segments of other sizes go back to the system first (`hc_spares_return`: they are
-    /// mapped memory nothing here can use); then the entries used least recently leave. A
-    /// request that cannot be met even so evicts nothing.
+    /// mapped memory nothing here can use); then the positions entries can do without leave
+    /// ([`Self::drop_state`]), and then the entries used least recently. A request that cannot be met
+    /// even so evicts nothing. `extra`: it is for a position the target can do without, for which no
+    /// entry leaves, nor any position of its own.
     ///
     /// The room comes as a leave for the fresh memory the allocation maps: what it needs
     /// beyond the spare segments it takes again (`hm_fresh`), admitted against the host figure
     /// this very answer was computed from. `None`: no room.
-    fn make_room(&mut self, target: Option<u64>, seg: u64, count: u64) -> Option<Admitted> {
+    fn make_room(&mut self, target: Option<u64>, seg: u64, count: u64, extra: bool) -> Option<Admitted> {
         let need = seg.saturating_mul(count);
         loop {
             let host = self.host_now();
@@ -532,7 +557,7 @@ impl HostCache {
             let room = hc_room(
                 need,
                 hc_take_now(self.ledger.free(), host, reusable),
-                self.evictable(target),
+                target.filter(|_| extra).map_or_else(|| self.evictable(target), |id| self.spare_states(id)),
             );
             if room == HcRoom::HcFits {
                 return Admitted::ask(hm_fresh(need, reusable), host);
@@ -541,10 +566,44 @@ impl HostCache {
                 self.return_spares_not_of(seg);
                 continue;
             }
-            if room == HcRoom::HcRefuse || !self.evict_one(target, need) {
+            if room == HcRoom::HcRefuse || !(self.drop_state(target, extra, need) || !extra && self.evict_one(target, need)) {
                 return None;
             }
         }
+    }
+
+    /// One kept position leaves that its conversation can do without ([`Entry::extras`]): of the entry
+    /// used least recently that has one and that no copy reads or writes, the one nearest the start of
+    /// the prompt. With `spare_own` none of `target`'s. `false`: there is none.
+    // TODO(rusty-bends-overhaul): an entry with a position to resume from still has its last one
+    // afterwards, and an entry that is read, or that another save writes, loses none.
+    fn drop_state(&mut self, target: Option<u64>, spare_own: bool, need: u64) -> bool {
+        let mut victim: Option<(u64, u64, u64)> = None;
+        for (&id, e) in &self.entries {
+            let may = if Some(id) == target { !spare_own && hc_pins(e.life) == 0 } else { hc_can_evict(hc_pins(e.life), hc_busy(e.life), false) };
+            if !may {
+                continue;
+            }
+            let Some(first) = e.extras().map(|s| s.0).min() else { continue };
+            if victim.is_none_or(|(_, _, used)| hc_evict_before(e.used, used)) {
+                victim = Some((id, first, e.used));
+            }
+        }
+        let Some((id, tiles, _)) = victim else { return false };
+        let e = self.entries.get_mut(&id).expect("entry");
+        let i = e.states.iter().position(|s| s.0 == tiles).expect("state");
+        let seg = e.states.remove(i).1;
+        if self.verbose {
+            eprintln!(
+                "[cache-ram] entry {id} gives up its position at row {}, {:.2} GiB (room for {:.2} GiB)",
+                pc_boundary(tiles, e.tile),
+                seg.charged() as f64 / (1u64 << 30) as f64,
+                need as f64 / (1u64 << 30) as f64
+            );
+        }
+        self.release(seg);
+        self.stats.dropped_states += 1;
+        true
     }
 
     /// The entry used least recently among those that may leave (never `target`, never one a
@@ -603,10 +662,10 @@ impl HostCache {
                 HcRoom::HcFits => return Admitted::ask(need, host).ok_or_else(|| refused(host)),
                 HcRoom::HcRefuse => return Err(refused(host)),
                 HcRoom::HcEvict => {
-                    if !self.evict_one(None, need) {
+                    if !self.drop_state(None, false, need) && !self.evict_one(None, need) {
                         return Err(refused(host));
                     }
-                    // the entry's segments go back to the system before the host is asked again
+                    // the segments go back to the system before the host is asked again
                     self.settle();
                 }
             }
@@ -797,8 +856,9 @@ impl HostCache {
                 .filter(|&k| hc_state_survives_cut(k, have))
                 .collect()
         });
+        // (only the last one must have room: the others are saved where there is some, `begin_extra`)
         let due = states_due(&have_states, kept, upto_tiles, state_cap);
-        let held_states = kept.iter().filter(|k| !due.contains(k)).count() as u64;
+        let held_states = kept.iter().filter(|k| **k != upto_tiles || !due.contains(k)).count() as u64;
         // The tiles the entry's ring image still stands for once the entry is cut: a new image
         // is copied, and charged, when that falls short of the save's last kept position
         // (`hc_ring_due`, the rule the save itself goes by).
@@ -869,6 +929,9 @@ impl HostCache {
                 if let Some(r) = e.ring.as_mut() {
                     r.tiles = hc_ring_cover_after_cut(r.tiles, keep);
                 }
+                // (a save that goes on with the same prompt is no new turn)
+                let last = e.states.last().map_or(0, |s| s.0);
+                e.turn = if e.tokens == held { e.turn.min(keep) } else { last };
                 e.tokens = held.to_vec();
                 e.images = images.to_vec();
                 e.used = tick;
@@ -889,6 +952,7 @@ impl HostCache {
                         images: images.to_vec(),
                         rows: Vec::new(),
                         states: Vec::new(),
+                        turn: 0,
                         ring: None,
                         pending: None,
                         used: tick,
@@ -912,7 +976,7 @@ impl HostCache {
         if !self.entries.contains_key(&id) {
             return None;
         }
-        let mut leave = self.make_room(Some(id), Self::charge_of(tile_bytes), n)?;
+        let mut leave = self.make_room(Some(id), Self::charge_of(tile_bytes), n, false)?;
         let mut segs = Vec::with_capacity(n as usize);
         for _ in 0..n {
             match self.alloc(tile_bytes, &mut leave) {
@@ -974,10 +1038,20 @@ impl HostCache {
     /// A save starts to copy one more piece of entry `id` (a state, or the ring image) of
     /// `bytes`: where it goes. `None`: no room.
     pub fn begin_piece(&mut self, id: u64, bytes: u64) -> Option<*mut u8> {
+        self.begin_one(id, bytes, false)
+    }
+
+    /// The same for the state of a kept position the conversation can do without: no other one leaves
+    /// for it.
+    pub fn begin_extra(&mut self, id: u64, bytes: u64) -> Option<*mut u8> {
+        self.begin_one(id, bytes, true)
+    }
+
+    fn begin_one(&mut self, id: u64, bytes: u64, extra: bool) -> Option<*mut u8> {
         if !self.entries.contains_key(&id) {
             return None;
         }
-        let mut leave = self.make_room(Some(id), Self::charge_of(bytes), 1)?;
+        let mut leave = self.make_room(Some(id), Self::charge_of(bytes), 1, extra)?;
         let mut seg = self.alloc(bytes, &mut leave)?;
         let ptr = seg.map.as_mut_ptr();
         let e = self.entries.get_mut(&id).expect("entry");
@@ -1057,9 +1131,11 @@ impl HostCache {
     }
 
     /// Drops the kept positions of entry `id` beyond `cap`, the ones nearest the start of the
-    /// prompt first. Never the one after `keep_tiles` whole tiles (`hc_state_may_leave`).
+    /// prompt first. Never the one after `keep_tiles` whole tiles (`hc_state_may_leave`), and none while
+    /// a copy reads the entry: the next save into it drops them.
+    // TODO(rusty-bends-overhaul): the memory of a state is never given back while a restore reads it.
     pub fn trim_states(&mut self, id: u64, cap: u64, keep_tiles: u64) {
-        let Some(e) = self.entries.get_mut(&id) else {
+        let Some(e) = self.entries.get_mut(&id).filter(|e| hc_pins(e.life) == 0) else {
             return;
         };
         let mut gone: Vec<Seg> = Vec::new();
@@ -1108,7 +1184,7 @@ impl HostCache {
     /// The prompts engine `engine` left here that a file can hold: entry, its tokens, what its rows
     /// hold besides them, and its kept positions, the entry used last first.
     pub fn saved_prompts(&self, engine: EngineId) -> Vec<SavedPrompt> {
-        let own = |e: &&Entry| e.engine == engine && hc_readable(e.life) && !e.states.is_empty();
+        let own = |e: &&Entry| e.engine == engine && hc_readable(e.life) && !e.states.is_empty() && !e.incoming;
         let mut out: Vec<(u64, SavedPrompt)> = (self.entries.iter())
             .filter(|(_, e)| own(e))
             .map(|(&entry, e)| {
@@ -1169,6 +1245,7 @@ impl HostCache {
             images: images.to_vec(),
             rows: Vec::new(),
             states: Vec::new(),
+            turn: 0,
             ring: None,
             pending: None,
             used: self.tick,
@@ -1186,13 +1263,80 @@ impl HostCache {
         }
     }
 
+    /// The save that opened entry `id` ([`Self::open_save`]) goes on a block at a time, between other
+    /// work of the card: until [`Self::filled`] no other save goes on with this entry, and no file is
+    /// written from it. What it holds whole can be resumed from.
+    pub fn fill(&mut self, id: u64) {
+        if let Some(e) = self.entries.get_mut(&id) {
+            e.incoming = true;
+        }
+    }
+
+    /// The whole tiles entry `id` holds of a prompt that fills it (`None`: it has gone).
+    pub fn filling(&self, id: u64) -> Option<u64> {
+        self.entries.get(&id).filter(|e| e.incoming).map(|e| hc_tiles(e.life))
+    }
+
+    /// How many tokens and images from its start on `prompt` has in common with entry `id`, in rows.
+    pub fn shares(&self, id: u64, prompt: &[i32], images: &[ImageId]) -> u64 {
+        self.entries.get(&id).map_or(0, |e| shared_rows(prompt, images, &e.tokens, &e.images).1)
+    }
+
+    /// The next tile of entry `id`, which fills, or with `state` the state behind `at` whole tiles of its
+    /// prompt, is whole in `block`. A state may come before its rows: nothing resumes from it until they
+    /// are there. `false`: the entry is not where it was, and the block is given back.
+    // TODO(rusty-bends-overhaul): tiles are added in order, each once, and a position is one to resume
+    // from only behind all of its tiles and its state.
+    pub fn put_filled(&mut self, id: u64, at: u64, state: bool, mut block: Block, sum: Option<u64>) -> bool {
+        block.seg.sum = sum;
+        self.tick += 1;
+        let tick = self.tick;
+        let own = |e: &&mut Entry| {
+            let place = if state { at > 0 && at * e.tile <= e.tokens.len() as u64 && e.states.iter().all(|s| s.0 != at) } else { hc_tiles(e.life) == at };
+            e.incoming && e.pending.is_none() && e.rows.len() as u64 == hc_tiles(e.life) && place
+        };
+        let Some(e) = self.entries.get_mut(&id).filter(own) else {
+            self.give_back(block);
+            return false;
+        };
+        e.used = tick;
+        if state {
+            let i = e.states.partition_point(|s| s.0 < at);
+            e.states.insert(i, (at, block.seg));
+        } else {
+            e.life = hc_end_write(hc_begin_write(e.life, at + 1), at + 1);
+            e.rows.push(block.seg);
+        }
+        true
+    }
+
+    /// Nothing more comes into entry `id`, which filled: it is an entry like any other, with at most
+    /// `cap` positions, or goes when nothing can resume from it.
+    // TODO(rusty-bends-overhaul): afterwards no entry has a position past its rows.
+    pub fn filled(&mut self, id: u64, cap: u64, upto: u64) {
+        let Some(e) = self.entries.get_mut(&id).filter(|e| e.incoming) else { return };
+        e.incoming = false;
+        let tiles = hc_tiles(e.life);
+        let (stay, gone): (Vec<_>, Vec<_>) = e.states.drain(..).partition(|s| s.0 <= tiles);
+        e.states = stay;
+        gone.into_iter().for_each(|s| self.release(s.1));
+        self.drop_unresumable(id);
+        self.trim_states(id, cap, upto);
+    }
+
     /// Memory for the next block of entry `id`, charged to the budget. The caller fills it without the
     /// store and gives it to [`Self::put_block`] or [`Self::give_back`].
     pub fn take_block(&mut self, id: u64, bytes: u64) -> Option<Block> {
+        self.take_for(id, bytes, false)
+    }
+
+    /// The same; `extra`: for the state of a position the conversation can do without
+    /// ([`Self::begin_extra`]).
+    pub fn take_for(&mut self, id: u64, bytes: u64, extra: bool) -> Option<Block> {
         if !self.entries.contains_key(&id) {
             return None;
         }
-        let mut leave = self.make_room(Some(id), Self::charge_of(bytes), 1)?;
+        let mut leave = self.make_room(Some(id), Self::charge_of(bytes), 1, extra)?;
         self.alloc(bytes, &mut leave).map(|seg| Block { seg, bytes: bytes as usize })
     }
 
@@ -1225,6 +1369,12 @@ impl HostCache {
     /// A block that will not be used.
     pub fn give_back(&mut self, block: Block) {
         self.discard(block.seg);
+    }
+
+    /// Whether entry `id` can do without a position after `tiles` whole tiles of its prompt, whose last
+    /// one is after `upto`.
+    pub fn is_extra(&self, id: u64, tiles: u64, upto: u64) -> bool {
+        tiles != upto && self.entries.get(&id).is_none_or(|e| e.turn != tiles)
     }
 
     /// Kept positions (whole tiles) of entry `id`.
@@ -1407,21 +1557,31 @@ mod tests {
     /// Saves the first `tiles` tiles of `p` with states after each of `at`, as an engine would:
     /// every copy completes.
     fn save(c: &mut HostCache, p: &[i32], tiles: u64, at: &[u64]) -> Option<u64> {
-        let t = c.open_save(ENG, T, TB, p, &[], tiles, at, 8, SB, 0)?;
+        save_of(c, p, tiles, at, TB, SB)
+    }
+
+    /// The same with tiles of `tb` bytes and states of `sb`.
+    fn save_of(c: &mut HostCache, p: &[i32], tiles: u64, at: &[u64], tb: u64, sb: u64) -> Option<u64> {
+        let t = c.open_save(ENG, T, tb, p, &[], tiles, at, 8, sb, 0)?;
         let n = tiles.saturating_sub(t.have_tiles);
         if n > 0 {
-            let segs = c.begin_rows(t.entry, n, TB)?;
+            let segs = c.begin_rows(t.entry, n, tb)?;
             for (i, s) in segs.iter().enumerate() {
                 // each tile's rows are marked with its index and the prompt's first token
                 unsafe { s.write_bytes((t.have_tiles as usize + i) as u8 ^ p[0] as u8, 16) };
             }
             assert_eq!(c.end_rows(t.entry, tiles), tiles);
         }
-        for &k in at {
+        for &k in at.iter().rev() {
             if t.have_states.contains(&k) {
                 continue;
             }
-            let ptr = c.begin_piece(t.entry, SB)?;
+            let extra = c.is_extra(t.entry, k, tiles);
+            let room = if extra { c.begin_extra(t.entry, sb) } else { c.begin_piece(t.entry, sb) };
+            let Some(ptr) = room else {
+                assert!(extra);
+                continue;
+            };
             unsafe { ptr.write_bytes(k as u8, 16) };
             assert!(c.end_state(t.entry, k, 1, 1));
         }
@@ -1576,6 +1736,71 @@ mod tests {
         assert_eq!(c.stats().refused, 1);
         // the ledger is whole: given out + free = budget
         assert_eq!(c.ledger.allocated() + c.ledger.free(), c.budget_bytes());
+    }
+
+    /// Chats of four tiles with a state behind each, whose states are most of them, as those of a model
+    /// with sliding windows are: 40 MiB with all four, 16 with the last one alone.
+    const SMALL: u64 = 2 * MIB;
+    const LARGE: u64 = 8 * MIB;
+
+    #[test]
+    fn a_full_store_gives_up_spare_positions_of_the_oldest_chats_before_any_chat() {
+        let mut c = HostCache::new(120 * MIB, false);
+        let mut chat = |c: &mut HostCache, i: i32| save_of(c, &prompt(4 * 512 + 50, i), 4, &[1, 2, 3, 4], SMALL, LARGE).unwrap();
+        // what fits keeps every position
+        let mut ids: Vec<u64> = (1..=3).map(|i| chat(&mut c, i)).collect();
+        assert!(ids.iter().all(|&id| c.states_of(id) == [1, 2, 3, 4]));
+        assert_eq!((c.stats().dropped_states, c.held_bytes()), (0, 120 * MIB));
+        // the fourth takes the room of the oldest ones' positions, the nearest to the start first
+        ids.push(chat(&mut c, 4));
+        let states: Vec<Vec<u64>> = ids.iter().map(|&id| c.states_of(id)).collect();
+        assert_eq!(states, [vec![4], vec![3, 4], vec![1, 2, 3, 4], vec![1, 2, 3, 4]]);
+        // seven chats are there where three were, each with the position its next turn goes on from
+        ids.extend((5..=7).map(|i| chat(&mut c, i)));
+        assert!(ids.iter().all(|&id| c.states_of(id).last() == Some(&4)));
+        assert_eq!((c.stats().evictions, c.stats().entries), (0, 7));
+        // and only then a whole chat leaves: the one used longest ago
+        let last = chat(&mut c, 8);
+        assert!(!c.contains(ids[0]) && ids[1..].iter().all(|&id| c.contains(id)));
+        assert_eq!((c.states_of(last).last(), c.stats().evictions), (Some(&4), 1));
+        c.settle();
+        assert_eq!(c.ledger.allocated() + c.ledger.free(), c.budget_bytes());
+    }
+
+    #[test]
+    fn the_last_position_and_the_one_of_the_turn_before_stay() {
+        let mut c = HostCache::new(120 * MIB, false);
+        let p = prompt(6 * 512 + 50, 1);
+        let a = save_of(&mut c, &p[..4 * 512 + 50], 4, &[1, 2, 3, 4], SMALL, LARGE).unwrap();
+        // the next turn, and once more the same prompt (a save that was cut short goes on)
+        for _ in 0..2 {
+            assert_eq!(save_of(&mut c, &p, 6, &[3, 5, 6], SMALL, LARGE), Some(a));
+        }
+        assert_eq!(c.states_of(a), [1, 2, 3, 4, 5, 6]);
+        // a chat that is read keeps all of them
+        c.begin_read(a, 6).unwrap();
+        let b = save_of(&mut c, &prompt(4 * 512 + 50, 2), 4, &[1, 2, 3, 4], SMALL, LARGE).unwrap();
+        assert_eq!((c.states_of(a).len(), c.states_of(b)), (6, vec![1, 2, 3, 4]));
+        assert!(save_of(&mut c, &prompt(9 * 512 + 50, 3), 9, &[9], SMALL, LARGE).is_some());
+        assert_eq!(c.states_of(a).len(), 6);
+        c.end_read(a, true);
+        for i in 4..7 {
+            save_of(&mut c, &prompt(4 * 512 + 50, i), 4, &[4], SMALL, LARGE).unwrap();
+        }
+        assert_eq!(c.states_of(a), [4, 6]);
+    }
+
+    #[test]
+    fn a_chat_gives_up_its_own_spare_positions_before_another_chat_leaves() {
+        let mut c = HostCache::new(66 * MIB, false);
+        let p = prompt(8 * 512 + 50, 1);
+        let b = save_of(&mut c, &prompt(4 * 512 + 50, 2), 4, &[4], SMALL, LARGE).unwrap();
+        let a = save_of(&mut c, &p[..4 * 512 + 50], 4, &[1, 2, 3, 4], SMALL, LARGE).unwrap();
+        assert_eq!(c.held_bytes(), 56 * MIB);
+        // 16 MiB more, with 10 free
+        assert_eq!(save_of(&mut c, &p, 8, &[8], SMALL, LARGE), Some(a));
+        assert!(c.contains(b));
+        assert_eq!((c.states_of(a), c.stats().dropped_states), (vec![2, 3, 4, 8], 1));
     }
 
     /// Memory other processes hold on the pretend host of the test below.

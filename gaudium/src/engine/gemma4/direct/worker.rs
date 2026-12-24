@@ -19,7 +19,7 @@ use crate::engine::direct_batch_worker::{
 use crate::engine::direct_audio::{clip_ids, AudioInput, Clip};
 use crate::engine::direct_image::{image_ids, ImageLimits};
 use crate::engine::direct_owner::{self, Owner};
-use crate::engine::{direct_files::Disk, direct_prefix::{position_at, stop_row, Snapshots}};
+use crate::engine::direct_prefix::{position_at, stop_row, Snapshots};
 use crate::engine::qwen4::direct::device::Lease;
 use crate::engine::qwen3::prefix_cache::{ImageId, Plan, PrefixStats};
 use crate::engine::gemma4::audio::{paired_runs, MediaKind, MediaRun};
@@ -95,10 +95,9 @@ struct Server {
     ctx: usize,
     vocab: usize,
     lane: Option<Lane<u32, Reuse>>,
-    /// The positions of earlier prompts a request can start from.
+    /// The positions of earlier prompts a request can start from, on the card, in host memory
+    /// (`--cache-ram`) and on disk (`--prompt-store`).
     kept: Snapshots,
-    /// Prompts of this load on disk (`--prompt-store`).
-    disk: Option<Disk>,
     vision: Option<Vision>,
     audio: Option<Audio>,
     /// The draft counts the load has programs for (empty: it does not draft).
@@ -209,11 +208,6 @@ fn decode(r: &mut Resident, lane: &mut Lane<u32, Reuse>, lease: &Lease) -> Reply
     Ok(Some(out))
 }
 
-/// Saves the prompt behind its first `rows` rows, whose state the card holds, where that is due.
-fn save(disk: &mut Option<Disk>, r: &mut Resident, rows: u64, lease: &Lease) -> super::runtime::Result<()> {
-    disk.as_mut().map_or(Ok(()), |d| d.save(&mut r.session, rows, true, &|| lease.verify()))
-}
-
 impl Server {
     /// Ends the request: its report, with what it took over from an earlier prompt.
     fn finish(&mut self, lane: Lane<u32, Reuse>, eos: bool, cancelled: bool) -> Reply<GenReport> {
@@ -275,7 +269,6 @@ impl Server {
             if may_store {
                 let at = |row: usize| position_at(row, &lane.auxiliary.placed.blocks, INTERVAL as usize) as u64;
                 self.kept.drained(&mut r.session, &lane.auxiliary.plan, at(from), at(lane.pos), true, &|| lease.verify())?;
-                save(&mut self.disk, r, lane.pos as u64, lease)?;
             }
             Ok(())
         })();
@@ -290,9 +283,6 @@ impl Server {
             } else {
                 // Rows were read under more than one dose: drop held prefix state completely.
                 self.kept.failed();
-                if let Some(d) = &mut self.disk {
-                    d.forget();
-                }
             }
         }
         Ok(())
@@ -347,7 +337,7 @@ impl LaneServer for Server {
     fn idle(&mut self, stop: &mut dyn FnMut() -> bool) -> Reply<()> {
         let lease = &self.owner.lease;
         let may_save = !self.resident.steer_is_dirty();
-        self.kept.idle(&mut self.resident.session, may_save, stop, &|| lease.verify()).map_err(|e| format!("copy a prompt to host memory: {e}"))
+        self.kept.idle(&mut self.resident.session, may_save, stop, &|| lease.verify()).map_err(|e| format!("copy a prompt to host memory or disk: {e}"))
     }
 
     fn prompt_rows(&self) -> Option<[u64; 2]> {
@@ -374,11 +364,6 @@ impl LaneServer for Server {
             // Rows written before and after a mid-request dose change differ: drop held prefix
             // state so nothing from this request can ever be reused under a fixed-dose mark.
             self.kept.failed();
-            self.kept.table_mut().clear();
-            self.kept.host_ended(false);
-            if let Some(d) = &mut self.disk {
-                d.forget();
-            }
         }
         Ok(())
     }
@@ -408,9 +393,6 @@ impl LaneServer for Server {
                     } else {
                         // Dose changed while reading the prompt: never store mixed-dose rows.
                         self.kept.failed();
-                        if let Some(d) = &mut self.disk {
-                            d.forget();
-                        }
                     }
                 }
                 let report = self.finish(lane, false, true)?;
@@ -446,14 +428,7 @@ impl LaneServer for Server {
             self.owner.admit(0, prompt.len());
             let (started, lease) = (Instant::now(), &self.owner.lease);
             let r = &mut self.resident;
-            let begun = self.kept.begin_with(&mut r.session, self.disk.as_mut(), &a.prompt, &ids, params.cache_prompt, true, &|| lease.verify()).and_then(|plan| {
-                // (the state it starts from may be the one to save)
-                if plan.resume > 0 {
-                    save(&mut self.disk, r, plan.resume, lease)?;
-                }
-                Ok(plan)
-            });
-            let mut plan = begun.map_err(|e| {
+            let mut plan = self.kept.begin(&mut r.session, &a.prompt, &ids, params.cache_prompt, &|| lease.verify()).map_err(|e| {
                 self.kept.failed();
                 format!("start from a kept prompt: {e}")
             })?;
@@ -485,6 +460,10 @@ impl LaneServer for Server {
             owner.advanced(0, lane.pos, lane.started.elapsed());
             owner.completed();
             return Ok(BatchLaneStepResult { tokens: Vec::new(), dones, ..Default::default() });
+        }
+        if !reading {
+            let lease = &owner.lease;
+            self.kept.before_step(&mut r.session, lane.pos as u64, &|| lease.verify()).map_err(|e| format!("copy a prompt to host memory: {e}"))?;
         }
         part(Phase::Verify);
         // The input position whose readout picks the next token: a prompt's last row, or a step's first.
@@ -602,8 +581,8 @@ impl BatchLaneServer for Server {
                 return Err(why);
             }
         };
-        let disk = match disk(&resident, cfg, adm.spec.fp8_weights, &adm.kept) {
-            Ok(disk) => disk,
+        let kept = match disk(&resident, cfg, adm.spec.fp8_weights, &adm.kept).and_then(|disk| kept.with_disk(disk)) {
+            Ok(kept) => kept,
             Err(e) => {
                 let why = direct_owner::load_failed(format!("Gemma 4 Direct saved prompts: {e}"), resident.close());
                 owner.live.set_phase("idle", "Gemma 4 Direct load failed");
@@ -621,7 +600,7 @@ impl BatchLaneServer for Server {
         });
         let widths = resident.progs.as_ref().map_or_else(Vec::new, |p| p.steps.drafts());
         let audio = adm.audio.map(|input| Audio { input, encoded: Kept::default(), next: Vec::new(), last: Vec::new() });
-        Ok(Self { resident, owner, eos: adm.eos, ctx, vocab, lane: None, kept, disk, vision, audio, widths, drafted: Vec::new(), steer_next_dose: 0.0 })
+        Ok(Self { resident, owner, eos: adm.eos, ctx, vocab, lane: None, kept, vision, audio, widths, drafted: Vec::new(), steer_next_dose: 0.0 })
     }
 
     fn close(self) -> Reply<()> {

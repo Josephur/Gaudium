@@ -2,7 +2,7 @@
 //! handoff before the next pick, preview or readout. A decode worker
 //! may compute one successor while the previous probe copy is read.
 use super::*;
-use std::sync::MutexGuard;
+use std::sync::{atomic::AtomicU32, MutexGuard};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PickReply {
@@ -16,6 +16,7 @@ pub(crate) struct Remote {
     pub(super) rows: AtomicBool,
     pub(super) shortlist: AtomicBool,
     pub(super) previews: AtomicBool,
+    pub(super) steer_dose: AtomicU32,
     pub(crate) queue_member: Option<u32>,
 }
 
@@ -36,6 +37,13 @@ impl Remote {
     }
     pub(crate) fn wants_shortlist(&self) -> bool {
         self.rows.load(Ordering::Acquire) && self.shortlist.load(Ordering::Acquire)
+    }
+    #[cfg(test)]
+    pub(crate) fn steer_dose(&self) -> f32 {
+        f32::from_bits(self.steer_dose.load(Ordering::Acquire))
+    }
+    pub(crate) fn steer_dose_cell(&self) -> &AtomicU32 {
+        &self.steer_dose
     }
     pub(crate) fn pick(&self, predicted: i32, row: &[u16]) -> io::Result<Option<i32>> {
         let mut w = self.link()?;
@@ -88,6 +96,7 @@ fn run(ds: bool) -> io::Result<()> {
         rows: AtomicBool::new(false),
         shortlist: AtomicBool::new(false),
         previews: AtomicBool::new(false),
+        steer_dose: AtomicU32::new(0.0f32.to_bits()),
         queue_member,
     });
     let teardown = Teardown::default();

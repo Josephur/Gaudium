@@ -29,7 +29,7 @@ use std::{
         fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{Mutex, OnceLock},
     time::{Duration, SystemTime},
 };
 
@@ -73,11 +73,15 @@ pub struct Config {
     pub limit: u64,
     /// Files another build of this program wrote are taken too.
     pub any_build: bool,
+    /// This program ends with its replies, as `--generate` does: a prompt is written right behind its
+    /// reply, however long that takes. A server writes while nothing waits for the card.
+    pub ends: bool,
 }
 
 /// [`Config`] in the frame that opens a worker: the directory (empty: off), where to save, the
-/// size limit and whether files of any build are taken.
-pub type Frame = (PathBuf, u64, u64, bool);
+/// size limit, and as bits whether files of any build are taken and whether the program ends with its
+/// replies.
+pub type Frame = (PathBuf, u64, u64, u8);
 
 // TODO(rusty-bends-overhaul): the worker keeps prompts on disk where and as its parent was asked.
 pub fn to_frame(cfg: Option<&Config>) -> Frame {
@@ -87,16 +91,16 @@ pub fn to_frame(cfg: Option<&Config>) -> Frame {
         Some(SaveAt::Last) => u64::MAX,
         Some(SaveAt::Row(n)) => n,
     };
-    (cfg.dir.clone(), save, cfg.limit, cfg.any_build)
+    (cfg.dir.clone(), save, cfg.limit, u8::from(cfg.any_build) | u8::from(cfg.ends) << 1)
 }
 
-pub fn from_frame((dir, save, limit, any_build): Frame) -> Option<Config> {
+pub fn from_frame((dir, save, limit, bits): Frame) -> Option<Config> {
     let save = match save {
         0 => None,
         u64::MAX => Some(SaveAt::Last),
         n => Some(SaveAt::Row(n)),
     };
-    (!dir.as_os_str().is_empty()).then_some(Config { dir, save, limit, any_build })
+    (!dir.as_os_str().is_empty()).then_some(Config { dir, save, limit, any_build: bits & 1 != 0, ends: bits & 2 != 0 })
 }
 
 /// The front options as they are taken (any order, before the mode).
@@ -144,7 +148,7 @@ impl FrontOptions {
 
     pub fn finish(self) -> Result<Option<Config>, String> {
         match (self.dir, self.save, self.limit) {
-            (Some(dir), save, limit) => Ok(Some(Config { dir, save, limit: limit.unwrap_or(DEFAULT_LIMIT), any_build: self.any_build })),
+            (Some(dir), save, limit) => Ok(Some(Config { dir, save, limit: limit.unwrap_or(DEFAULT_LIMIT), any_build: self.any_build, ends: false })),
             (None, Some(_), _) => Err(format!("{FLAG_SAVE} needs {FLAG_DIR} <dir>")),
             (None, _, Some(_)) => Err(format!("{FLAG_LIMIT} needs {FLAG_DIR} <dir>")),
             (None, None, None) if self.any_build => Err(format!("{FLAG_ANY} needs {FLAG_DIR} <dir>")),
@@ -219,6 +223,9 @@ fn file_fault(what: &str, path: &Path) -> impl Fn(std::io::Error) -> Fault {
     let text = format!("{what} {}", path.display());
     move |e| Fault::File(format!("{text}: {e}"))
 }
+
+/// One file is written at a time: two writers would take the same room, and share the drive.
+static WRITING: Mutex<()> = Mutex::new(());
 
 /// The directory of saved prompts, for the loads one key describes.
 #[derive(Debug)]
@@ -463,7 +470,9 @@ impl Store {
     /// Writes the state of `body` bytes behind the prompt `ids` (one id past the rows it covers).
     /// The oldest files are deleted first where they leave no room. The file appears under its name
     /// only when it is whole and on the disk.
+    // TODO(rusty-bends-overhaul): a file has its final name only when all of it is on the disk.
     pub fn write(&self, ids: &[i32], body: Body, card: &mut dyn Card) -> Result<PathBuf, Fault> {
+        let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
         let path = self.path(ids);
         for old in self.to_drop(ids, body).map_err(Fault::File)? {
             fs::remove_file(&old).map_err(file_fault("delete", &old))?;
@@ -727,7 +736,7 @@ fn crc32c_bytes(crc: u32, data: &[u8]) -> u32 {
 /// A store of a test, in a directory of its own, whatever room its disk has.
 #[cfg(test)]
 pub(crate) fn of_test(dir: &Path, save: Option<SaveAt>) -> (Config, Store) {
-    let cfg = Config { dir: dir.into(), save, limit: DEFAULT_LIMIT, any_build: false };
+    let cfg = Config { dir: dir.into(), save, limit: DEFAULT_LIMIT, any_build: false, ends: false };
     Store::check_dir(&cfg).unwrap();
     let store = Store { reserve: 0, ..Store::new(&cfg, Key(vec![("target", "test".into())])) };
     (cfg, store)
@@ -762,7 +771,7 @@ mod tests {
         Key(vec![("target", "abc".into()), ("K/V", kv.into())])
     }
     fn store(d: &Path, kv: &str) -> Store {
-        let cfg = Config { dir: d.into(), save: Some(SaveAt::Last), limit: DEFAULT_LIMIT, any_build: false };
+        let cfg = Config { dir: d.into(), save: Some(SaveAt::Last), limit: DEFAULT_LIMIT, any_build: false, ends: false };
         Store::check_dir(&cfg).unwrap();
         // (the disk of the tests may be nearly full)
         Store { reserve: 0, ..Store::new(&cfg, key(kv)) }
@@ -776,8 +785,8 @@ mod tests {
     #[test]
     fn a_worker_is_told_the_options_its_parent_took() {
         assert_eq!(from_frame(to_frame(None)), None);
-        for (save, any_build) in [(None, false), (Some(SaveAt::Last), true), (Some(SaveAt::Row(4096)), false)] {
-            let cfg = Config { dir: "/prompts".into(), save, limit: 7 << 30, any_build };
+        for (save, any_build, ends) in [(None, false, true), (Some(SaveAt::Last), true, false), (Some(SaveAt::Row(4096)), false, false), (None, true, true)] {
+            let cfg = Config { dir: "/prompts".into(), save, limit: 7 << 30, any_build, ends };
             assert_eq!(from_frame(to_frame(Some(&cfg))), Some(cfg));
         }
     }
@@ -973,7 +982,7 @@ mod tests {
         // what a killed save left is never read, and goes after a day
         let left = d.join(".saving-1-33");
         fs::write(&left, &good[..100]).unwrap();
-        let cfg = Config { dir: d.clone(), save: None, limit: DEFAULT_LIMIT, any_build: false };
+        let cfg = Config { dir: d.clone(), save: None, limit: DEFAULT_LIMIT, any_build: false, ends: false };
         Store::check_dir(&cfg).unwrap();
         assert!(left.exists());
         OpenOptions::new().write(true).open(&left).unwrap().set_modified(SystemTime::now() - 2 * ABANDONED).unwrap();
@@ -1028,7 +1037,7 @@ mod tests {
             f.finish().map(|c| (c, args.len()))
         };
         assert_eq!(take(&["--serve", FLAG_DIR, "/x"]), Ok((None, 4)));
-        assert_eq!(take(&[FLAG_DIR, "/x"]), Ok((Some(Config { dir: "/x".into(), save: None, limit: DEFAULT_LIMIT, any_build: false }), 1)));
+        assert_eq!(take(&[FLAG_DIR, "/x"]), Ok((Some(Config { dir: "/x".into(), save: None, limit: DEFAULT_LIMIT, any_build: false, ends: false }), 1)));
         assert_eq!(take(&[FLAG_SAVE, "last", FLAG_DIR, "/x"]).unwrap().0.unwrap().save, Some(SaveAt::Last));
         assert_eq!(take(&[FLAG_DIR, "/x", FLAG_SAVE, "4096"]).unwrap().0.unwrap().save, Some(SaveAt::Row(4096)));
         assert_eq!(take(&[FLAG_DIR, "/x", FLAG_LIMIT, "1.5"]).unwrap().0.unwrap().limit, 3 << 29);

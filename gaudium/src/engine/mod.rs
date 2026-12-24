@@ -336,7 +336,7 @@ pub trait LaneFeed {
     /// the feed then ends the session (`FeedHead::End`, atomically with new arrivals, which
     /// start a new session from then on).
     fn head(&mut self, idle: bool) -> FeedHead;
-    /// Takes the oldest waiting request.
+    /// Takes the request `head` described last; `None` when it has left the line since.
     fn take(&mut self) -> Option<LaneJob>;
     /// The lanes changed (state, request, progress).
     fn lanes(&mut self, view: &[LaneView]);
@@ -555,6 +555,10 @@ pub trait GenEngine: Send {
     /// Prefix reuse across requests: the positions the engine keeps to resume a prefill from
     /// and what its requests took over (`None`: this engine prefills every prompt whole).
     fn prefix_stats(&self) -> Option<qwen3::prefix_cache::PrefixStats> {
+        None
+    }
+    /// Loaded activation steering handle, if this engine was opened with `--steer`.
+    fn steer_patch(&self) -> Option<std::sync::Arc<crate::steer::Steering>> {
         None
     }
     #[doc(hidden)]

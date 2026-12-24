@@ -515,8 +515,10 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         Muse Glimmer: 13 KiB. Direct Qwen4: 23 KiB. Direct Gemma 4
                         12B, BF16 K/V: 16 KiB, and 640 MiB for its sliding windows.
                         Direct Inkling 2: 32 KiB, and 1.5 GiB for the same.
-                        Without room the
-                        prompt is read and not saved. The files hold the prompt and
+                        A prompt is written after its reply, from host memory
+                        (--cache-ram) or while the card is idle; without room, or
+                        when the next request comes first, it is not saved and
+                        /props counts it as skipped. The files hold the prompt and
                         are readable by their user only; needs --prompt-store
   --prompt-store-gb <N>  Size limit of that directory (default: 64): the oldest files
                         make room for a new one. A save also leaves 5 GiB of the disk
@@ -681,8 +683,11 @@ Serve options:
                         memory controllers are read). No default is taken, and the
                         cache is off, when a memory limit of the process cannot be
                         read: name a budget to turn it on there. Memory is taken as
-                        prefixes are saved and given back when they leave; a full
-                        cache evicts the entry used least recently. A budget that does
+                        prefixes are saved and given back when they leave. A full
+                        cache first gives up kept positions, of the conversation
+                        used least recently first, but never its newest one and the
+                        one behind the turn before; then that whole conversation.
+                        /props counts both. A budget that does
                         not fit in what is available is refused at start with the
                         numbers. While a model is loaded, 256 MiB of pinned transfer
                         buffers come on top, and 128 MiB for a moment at each load;
@@ -802,9 +807,11 @@ Serve options:
                         with the same options first. Several streams gain with K=0
                         or MTP; with a DFlash2 drafter one lane serves as many tokens
   --model-ctx <id=N>    Context size for model <id> instead of --max-ctx: the total of
-                        its --parallel slots, as for --max-ctx. A context
-                        that no load of the model can run refuses the start, with the
-                        numbers (a Qwen4-MoE model: one past what its block selection
+                        its --parallel slots, as for --max-ctx. A model
+                        whose context no load can run is refused at the start, with
+                        the numbers: the server serves its other models and answers
+                        requests for this one with the reason, and does not start if
+                        no model is left (a Qwen4-MoE model: one past what its block selection
                         ranks, or whose memory plan for the served lanes, counted with
                         the workspace of its recipes already in the recipe cache, is
                         larger than the card's HBM); the exact plan is checked at load
@@ -1189,8 +1196,8 @@ Engine environment variables:
                         workers of --q3-direct models that route experts. Unset:
                         they inherit SCAL_CFG_OVERRIDE_PATH and
                         HABANA_SCAL_BIN_PATH. Needed beside --mme-buckets-v2.
-  GAUDIUM_LANE_STORES   0 = several lanes of Direct Qwen3.8, Muse Glimmer and
-                        Gemma 4 keep their prompts in the lanes alone, not on the
+  GAUDIUM_LANE_STORES   0 = several lanes of Direct Qwen3.8, Qwen4, Muse Glimmer
+                        and Gemma 4 keep their prompts in the lanes alone, not on the
                         card beside them (--prefix-park-gb), in host memory
                         (--cache-ram) or on disk (--prompt-store). Default: they do.
   GAUDIUM_DIRECT_CACHE_RAM  Bytes of host memory a Direct worker may keep

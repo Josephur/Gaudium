@@ -217,7 +217,7 @@ impl<'a> Emit<'a> {
     }
 
     /// The drafter's passes.
-    fn drafter(&self, dr: &'a Drafter) -> Self {
+    pub(crate) fn drafter(&self, dr: &'a Drafter) -> Self {
         Self { k: self.k, l: self.l, m: &dr.dec, sight: Sight::Below, steer: None }
     }
 
@@ -747,9 +747,16 @@ impl<'a> Emit<'a> {
             };
             let op = self.k.resnorm(b, [x, wx, res, w_next], Some(w.ls), [raw_out, unread], shape, None)?;
             p.push(op, &[x, wx, res, w.ls, w_next], &[raw_out, unread]);
-            let dose = st.spans.lane_dose(0)?;
+            let (dose, dose_lanes) = if is_tile {
+                (st.spans.lane_dose(0)?, 1)
+            } else {
+                (st.spans.doses, st.spans.lanes)
+            };
+            if !n.is_multiple_of(dose_lanes) {
+                return Err(format!("steering row count {n} is not a multiple of dose slots {dose_lanes}").into());
+            }
             if let Bind::Card(db) = b {
-                let op = sk.launch(db, [raw_out, st.spans.r, dose, steered_out], self.hp(), n, 1)?;
+                let op = sk.launch(db, [raw_out, st.spans.r, dose, steered_out], self.hp(), n / dose_lanes, dose_lanes)?;
                 p.push(op, &[raw_out, st.spans.r, dose], &[steered_out]);
             }
             let y = self.normed(next, n, cast)?;
@@ -867,12 +874,13 @@ impl<'a> Emit<'a> {
         self.first_norm(p, b, 0, a, n)
     }
 
-    /// The token half of a drafter pass's input: the scaled embedding of token line `i`.
-    fn draft_token(&self, p: &mut Prog, b: Bind<'_, '_>, dr: &Drafter, i: u32) -> Result<()> {
+    /// The token half of row `lane` of `lanes` in the input of drafter pass `i`: the scaled embedding of
+    /// that lane's token line `i`.
+    fn draft_token(&self, p: &mut Prog, b: Bind<'_, '_>, dr: &Drafter, i: u32, [lane, lanes]: [u32; 2]) -> Result<()> {
         let (l, hp) = (self.l, self.hp());
-        let (id, out) = (lead(dr.token(i)?, 4)?, dr.input(i)?[0]);
+        let (id, out) = (lead(dr.token_of(i, lane, lanes)?, 4)?, dr.input_of(i, lane, lanes)?[0]);
         // Pass 0 makes two inputs: each token has its own row of the gathered embeddings.
-        let emb = part(dr.acts[0].flow.emb, u64::from(i) * out.bytes(), out.bytes())?;
+        let emb = part(dr.acts[0].flow.emb, u64::from(i * lanes + lane) * out.bytes(), out.bytes())?;
         let op = self.k.embed(b, l.embed.span, id, emb, hp, l.embed.n, 1)?;
         p.push(op, &[l.embed.span, id], &[emb]);
         let op = self.k.chscale(b, emb, l.embed_scale, out, hp, 1)?;
@@ -886,21 +894,10 @@ impl<'a> Emit<'a> {
     // TODO(rusty-bends-overhaul): pass i reads input row i, which one program wrote whole, and
     // writes token line i + 1 and input row i + 1; it writes no byte of the target's caches.
     pub(crate) fn draft(&self, p: &mut Prog, b: Bind<'_, '_>, dr: &Drafter, i: u32, nch: u32) -> Result<()> {
-        p.mark(format!("draft {i} input"));
-        let (l, n) = (self.l, STEP_ROWS);
-        let first = &dr.acts[0];
-        let [tok, state] = dr.input(i)?;
-        if i == 0 {
-            let (rows, sel) = (self.hidden(dr.states, dr.state_rows)?, lead(dr.sel, 4)?);
-            let op = self.k.embed(b, rows, sel, state, self.hp(), dr.state_rows, 1)?;
-            p.push(op, &[rows, sel], &[state]);
-            self.draft_token(p, b, dr, 0)?;
-        }
-        let both = part(dr.cat, u64::from(i) * 2 * tok.bytes(), 2 * tok.bytes())?;
-        self.project(p, b, both, dr.pre, first.x[0], n)?;
+        let n = STEP_ROWS;
+        self.draft_in(p, b, dr, i, n)?;
         let e = self.drafter(dr);
         let d = &e.m.d;
-        e.first_norm(p, b, 0, first, n)?;
         for (layer, a) in dr.acts.iter().enumerate() {
             e.pre(p, b, layer, a, n)?;
             if d.is_global(layer) {
@@ -911,15 +908,39 @@ impl<'a> Emit<'a> {
             }
             e.post(p, b, layer, a, dr.acts.get(layer + 1).map_or(dr.y, |x| x.h), n)?;
         }
+        self.draft_out(p, b, dr, i, n)
+    }
+
+    /// What pass `i` of the drafter does before its layers, for a row of each of `lanes` lanes.
+    pub(crate) fn draft_in(&self, p: &mut Prog, b: Bind<'_, '_>, dr: &Drafter, i: u32, lanes: u32) -> Result<()> {
+        p.mark(format!("draft {i} input"));
+        for lane in (0..lanes).filter(|_| i == 0) {
+            let (rows, sel) = (self.hidden(dr.states, dr.state_rows)?, part(dr.sel, u64::from(lane) * super::plan::LINE, 4)?);
+            let state = dr.input_of(0, lane, lanes)?[1];
+            let op = self.k.embed(b, rows, sel, state, self.hp(), dr.state_rows, 1)?;
+            p.push(op, &[rows, sel], &[state]);
+            self.draft_token(p, b, dr, 0, [lane, lanes])?;
+        }
+        let first = &dr.acts[0];
+        self.project(p, b, dr.inputs(i)?, dr.pre, first.x[0], lanes)?;
+        self.drafter(dr).first_norm(p, b, 0, first, lanes)
+    }
+
+    /// What it does behind them: each lane's draft, and what the next pass reads.
+    pub(crate) fn draft_out(&self, p: &mut Prog, b: Bind<'_, '_>, dr: &Drafter, i: u32, lanes: u32) -> Result<()> {
         p.mark(format!("draft {i} readout"));
-        let vocab = dr.table.n;
-        self.project(p, b, dr.y, dr.table, l.logits, n)?;
-        let (lg, id) = (lead(l.logits, u64::from(vocab) * 2)?, lead(dr.token(i + 1)?, 4)?);
-        let op = self.k.argmax(b, lg, id, vocab, n)?;
-        p.push(op, &[lg], &[id]);
-        if i + 1 < dr.k {
-            self.draft_token(p, b, dr, i + 1)?;
-            self.project(p, b, dr.y, dr.post, dr.input(i + 1)?[1], n)?;
+        let (vocab, row) = (dr.table.n, u64::from(dr.dec.hp) * 2);
+        self.project(p, b, dr.y, dr.table, self.l.logits, lanes)?;
+        for lane in 0..lanes {
+            let bytes = u64::from(vocab) * 2;
+            let (lg, id) = (part(self.l.logits, u64::from(lane) * bytes, bytes)?, lead(dr.token_of(i + 1, lane, lanes)?, 4)?);
+            let op = self.k.argmax(b, lg, id, vocab, 1)?;
+            p.push(op, &[lg], &[id]);
+            if i + 1 < dr.k {
+                self.draft_token(p, b, dr, i + 1, [lane, lanes])?;
+                let state = dr.input_of(i + 1, lane, lanes)?[1];
+                self.project(p, b, part(dr.y, u64::from(lane) * row, row)?, dr.post, state, 1)?;
+            }
         }
         Ok(())
     }

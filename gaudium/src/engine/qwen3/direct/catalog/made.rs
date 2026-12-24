@@ -163,6 +163,25 @@ fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<Shape> {
                 shape("add_norm_fp8y_gaudi2.o", ADD_NORM_FP8Y_PIN, ops![B, B, B, F, OB, OB, O8], &[*t], line(*t))
             }
         }
+        // per-slot activation steering: y[r, c] = bf16(x[r, c] - dose[slot] * (x[r] . r) * r[c])
+        ("gaudium_steer", [slots], [&[h, t], &[w], &[d0, s], &[oh, ot]])
+            if whole(h)
+                && *slots > 0
+                && w == h
+                && d0 == crate::engine::direct_steer::DOSE_ELEMS as u32
+                && s == *slots
+                && t.is_multiple_of(*slots)
+                && [oh, ot] == [h, t] =>
+        {
+            let rows_per_slot = t / *slots;
+            shape(
+                crate::engine::direct_steer::STEER_KERNEL.file,
+                crate::engine::direct_steer::STEER_KERNEL.pin,
+                ops![B, F, F, OB],
+                &[],
+                crate::engine::direct_steer::steer_space(rows_per_slot, *slots).ok(),
+            )
+        }
         // the gated product of two raw projections, their scales and the FP8 cast (one value,
         // repeated over at least the vector the kernel reads): a point is 256 channels of a row
         ("direct_scaled_swiglu", [], [&[n, t], &[a, b], &[gs], &[us], &[s], &[c, d]])

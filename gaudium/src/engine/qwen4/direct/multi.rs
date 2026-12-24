@@ -1132,6 +1132,13 @@ struct Section<'a> {
     core: bool,
 }
 
+impl Section<'_> {
+    /// Its layers whose experts leave the padding of a tile out.
+    fn trimmed(&self) -> u32 {
+        self.ops.iter().filter(|op| matches!(op, Work::Kernel(p, ..) if p.file == group::GROUP_TRIM)).count() as u32
+    }
+}
+
 impl Sequence {
     // TODO(rusty-bends-overhaul): split only at layer boundaries so every
     // section owns complete expert groups and preserves shared route offsets.
@@ -3779,6 +3786,28 @@ mod tests {
                 }
                 assert!(window::pack(&seq.ops, &auth).is_err());
             }
+        }
+    }
+
+    /// A part of a step counts the layers that leave the padding of a tile out, as they were lowered.
+    #[test]
+    fn a_part_of_a_padded_tile_knows_which_of_its_layers_route_the_padding() {
+        use crate::engine::qwen4::direct::decode::resolved_fp8_spec;
+        let arena = Arena::hbm(0x1001_6000_0000_0000, 100 << 30).unwrap().backing();
+        let mut mixed = resolved_fp8_spec(true);
+        mixed.bf16_sites = ["L0_me", "L1_me", "L39_me"].map(str::to_owned).into();
+        for spec in [crate::engine::qwen4::tests::spec_35b(), resolved_fp8_spec(false), resolved_fp8_spec(true), mixed] {
+            let p = RowsPlan::build(&spec, 64).unwrap();
+            let b = p.bind(arena.subspan(0, p.layout.bytes()).unwrap(), arena.subspan(80 << 30, p.scratch_bytes).unwrap()).unwrap();
+            let id_lines = arena.subspan(98 << 30, line_bytes(64)).unwrap();
+            let seq = Bound { p: &p, b, odd: false, id_lines, prefill_commit: true }.lower(arena.subspan(99 << 30, ROUTES).unwrap()).unwrap();
+            let mut from = 0;
+            for part in seq.split(&p).unwrap() {
+                let to = from + part.layers as usize;
+                assert_eq!(part.trimmed() as usize, (from..to).filter(|&l| !p.layout.fp8_experts(l)).count(), "layers {from}..{to}");
+                from = to;
+            }
+            assert_eq!(from, LAYERS);
         }
     }
 

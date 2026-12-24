@@ -14,7 +14,7 @@ use crate::engine::direct_feed::Launch;
 use super::runtime::EmbedRows;
 use super::{
     kernels_dir,
-    prompt::{self, Prompt, Ran, Reuse},
+    prompt::{self, Prompt, Ran},
     fusion::{self, Call, Fail, Mode, Pace, Route, Source, Stops, BLOCK},
     runtime::{ResidentModel, Tapping},
     spec::DraftHost,
@@ -421,8 +421,9 @@ struct Request {
     tap: Option<InsightTap>,
     /// Tell the host the drafts of each pass.
     shows: bool,
-    /// Active manual steering dose (f32 bits), updated live between drained steps if changed.
-    steer_dose: Arc<AtomicU32>,
+    /// Active manual steering dose (f32 bits), updated live between drained steps if changed
+    /// (`None` when `--steer` is not configured: zero per-request allocation and zero atomic loads).
+    steer_dose: Option<Arc<AtomicU32>>,
     /// Starting dose snapshotted once with `steer_mark` so `steer_begin` and the cache label agree.
     init_steer_dose: f32,
     /// Synthetic prefix-cache mark when initial dose != 0 so steered/unsteered reuse stays separate.
@@ -437,7 +438,7 @@ impl Request {
     fn run_prompt(
         &self,
         resident: &mut ResidentModel,
-        kept: Reuse,
+        kept: &mut Snapshots,
         embeds: &EmbedRows,
         blocks: bool,
         live: &crate::live_report::LiveReporter,
@@ -782,7 +783,7 @@ fn calibrate_request(
 /// One request on the plain `K = 0` loop. An error is a device failure.
 fn serve_k0(
     resident: &mut ResidentModel,
-    mut kept: Reuse,
+    kept: &mut Snapshots,
     req: &Request,
     embeds: &EmbedRows,
     stops: &Stops,
@@ -794,7 +795,7 @@ fn serve_k0(
     resident
         .steer_begin(req.init_steer_dose, !embeds.positions.is_empty())
         .map_err(|e| format!("Muse Glimmer steering begin: {e}"))?;
-    let ran = req.run_prompt(resident, (&mut *kept.0, kept.1.as_deref_mut()), embeds, false, live, lease)?;
+    let ran = req.run_prompt(resident, kept, embeds, false, live, lease)?;
     let prefill_ms = req.started.elapsed().as_secs_f64() * 1e3;
     resident.tap_prefilled(prompt_len);
 
@@ -851,18 +852,17 @@ fn serve_k0(
             break;
         }
         if step + 1 < req.max_new {
-            let live_dose = f32::from_bits(req.steer_dose.load(Ordering::Relaxed));
-            if resident
-                .steer_update(live_dose)
-                .map_err(|e| format!("Muse Glimmer steering update: {e}"))?
-            {
-                // Mid-reply dose change: rows before and after differ, so never reuse them.
-                kept.0.table_mut().clear();
-                kept.0.host_ended(false);
-                if let Some(d) = kept.1.as_deref_mut() {
-                    d.forget();
+            if let Some(cell) = &req.steer_dose {
+                let live_dose = f32::from_bits(cell.load(Ordering::Relaxed));
+                if resident
+                    .steer_update(live_dose)
+                    .map_err(|e| format!("Muse Glimmer steering update: {e}"))?
+                {
+                    // Mid-reply dose change: rows before and after differ, so never reuse them.
+                    kept.failed();
                 }
             }
+            kept.before_step(&mut resident.session, pos.into(), &|| lease.verify()).map_err(|e| format!("copy a prompt to host memory: {e}"))?;
             part(Phase::Verify);
             resident
                 .step_token(next_tok, pos, true)
@@ -940,7 +940,7 @@ fn block_method(source: Source, pace: Option<Pace>) -> (&'static str, &'static s
 #[allow(clippy::too_many_arguments)]
 fn serve_block(
     resident: &mut ResidentModel,
-    mut kept: Reuse,
+    kept: &mut Snapshots,
     host: Option<&DraftHost>,
     source: Source,
     pace: Option<Pace>,
@@ -958,7 +958,7 @@ fn serve_block(
         .map_err(|e| Fail::Device(format!("Muse Glimmer steering begin: {e}")))?;
     let blocks = matches!(source, Source::Assistant);
     let ran = req
-        .run_prompt(resident, (&mut *kept.0, kept.1.as_deref_mut()), embeds, blocks, live, lease)
+        .run_prompt(resident, kept, embeds, blocks, live, lease)
         .map_err(Fail::Device)?;
     let first = match ran.first {
         _ if ran.rows < prompt_len || req.stop.load(Ordering::Relaxed) || req.max_new == 0 => None,
@@ -1006,10 +1006,14 @@ fn serve_block(
         }
     };
     let mut steer_dirty = false;
-    let mut before_step = |res: &mut ResidentModel| -> super::Result<()> {
-        let live_dose = f32::from_bits(req.steer_dose.load(Ordering::Relaxed));
-        if res.steer_update(live_dose)? {
-            steer_dirty = true;
+    let mut before_step = |res: &mut ResidentModel, row: u32| -> super::Result<()> {
+        // (first what the step writes over of the prompt before this one goes to host memory)
+        kept.before_step(&mut res.session, row.into(), &|| lease.verify())?;
+        if let Some(cell) = &req.steer_dose {
+            let live_dose = f32::from_bits(cell.load(Ordering::Relaxed));
+            if res.steer_update(live_dose)? {
+                steer_dirty = true;
+            }
         }
         Ok(())
     };
@@ -1029,11 +1033,7 @@ fn serve_block(
     );
     if steer_dirty {
         // Mid-reply dose change: rows before and after differ, so never reuse them.
-        kept.0.table_mut().clear();
-        kept.0.host_ended(false);
-        if let Some(d) = kept.1.as_deref_mut() {
-            d.forget();
-        }
+        kept.failed();
     }
     let out = out?;
     let decode_ms = t_decode.elapsed().as_secs_f64() * 1e3;
@@ -1134,7 +1134,7 @@ fn owner_loop(
         _ => None,
     };
 
-    let mut kept = match prompt::snapshots(&mut resident, load.prefix, load.park, &|| lease.before_program()) {
+    let kept = match prompt::snapshots(&mut resident, load.prefix, load.park, &|| lease.before_program()) {
         Ok(kept) => kept,
         Err(e) => {
             return Err(load_failed(format!("Muse Glimmer prefix cache: {e}"), resident.close()));
@@ -1151,8 +1151,8 @@ fn owner_loop(
         }
         None => Ok(None),
     };
-    let mut disk = match disk {
-        Ok(disk) => disk,
+    let mut kept = match disk.and_then(|disk| kept.with_disk(disk)) {
+        Ok(kept) => kept,
         Err(e) => {
             return Err(load_failed(format!("Muse Glimmer saved prompts: {e}"), resident.close()));
         }
@@ -1274,11 +1274,11 @@ fn owner_loop(
         })));
         let served = match (req.route, load.mode, &draft_host) {
             (Route::K0, _, _) => {
-                serve_k0(&mut resident, (&mut kept, disk.as_mut()), &req, &embeds, &stops, &live, &lease).map_err(Fail::Device)
+                serve_k0(&mut resident, &mut kept, &req, &embeds, &stops, &live, &lease).map_err(Fail::Device)
             }
             (Route::Seed(pace), Mode::Seed, _) => serve_block(
                 &mut resident,
-                (&mut kept, disk.as_mut()),
+                &mut kept,
                 None,
                 Source::Seed,
                 Some(pace),
@@ -1290,7 +1290,7 @@ fn owner_loop(
             ),
             (Route::Assistant(pace), Mode::Assistant, Some(host)) => serve_block(
                 &mut resident,
-                (&mut kept, disk.as_mut()),
+                &mut kept,
                 Some(host),
                 Source::Assistant,
                 pace,
@@ -1759,20 +1759,25 @@ impl Engine {
                 return Err("this Muse Glimmer Direct engine loaded no taps".into());
             }
         }
-        let steer_dose = match steer_dose {
-            Some(cell) => cell,
-            None => {
-                let d = match &self.steer {
-                    Some(st) => direct_steer::effective_manual_dose_for(st, p.steer.as_ref())?,
-                    None if p.steer.is_some() => {
-                        return Err("gaudium_steer: this Muse Glimmer Direct engine was started without --steer".into());
-                    }
-                    None => 0.0,
-                };
-                Arc::new(AtomicU32::new(d.to_bits()))
+        let (steer_dose, steer_snap) = match steer_dose {
+            Some(cell) if self.steer_plan.is_some() => {
+                let snap = direct_steer::InitialDose::snapshot(&cell, self.steer_plan.as_ref());
+                (Some(cell), snap)
             }
+            Some(_) => (None, direct_steer::InitialDose { dose: 0.0, mark: None }),
+            None => match &self.steer {
+                Some(st) => {
+                    let d = direct_steer::effective_manual_dose_for(st, p.steer.as_ref())?;
+                    let cell = Arc::new(AtomicU32::new(d.to_bits()));
+                    let snap = direct_steer::InitialDose::snapshot(&cell, self.steer_plan.as_ref());
+                    (Some(cell), snap)
+                }
+                None if p.steer.is_some() => {
+                    return Err("gaudium_steer: this Muse Glimmer Direct engine was started without --steer".into());
+                }
+                None => (None, direct_steer::InitialDose { dose: 0.0, mark: None }),
+            },
         };
-        let steer_snap = direct_steer::InitialDose::snapshot(&steer_dose, self.steer_plan.as_ref());
         let route = fusion::route(self.mode, p.non_speculative, p.force_tokens.is_some(), pace);
         fusion::check_width(route, p.spec_k, p.force_draft_k)?;
         let stop = Arc::new(AtomicBool::new(host.cancelled()));
@@ -2122,7 +2127,7 @@ mod tests {
         // a load that saves prompts keeps a position for them, where it has room for one
         c.prefix_slots = 0;
         assert_eq!(kept(&c, Some(plan(1))), 0);
-        c.prompt_store = crate::prompt_store::from_frame(("/prompts".into(), 0, 1 << 30, false));
+        c.prompt_store = crate::prompt_store::from_frame(("/prompts".into(), 0, 1 << 30, 0));
         assert_eq!((kept(&c, Some(plan(1))), kept(&c, Some(plan(1) - 1))), (1, 0));
         c.prompt_store = None;
         // the full context leaves the measured card room for every position a table can hold, and

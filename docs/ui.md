@@ -47,7 +47,9 @@ reachable, keeps your choices, tries again by itself and goes on when it is back
 model's own maximum. The size this entry is set to and the model's maximum stand below it as two numbers, also
 where the size cannot be changed (then with the reason). The server runs the checks of its own start on the sizes and shows the largest
 one that passes. A Direct model plans its memory there, so a size that does not fit is refused with
-the memory it needs and the memory the card has. A Wave model plans its memory while it loads. If
+the memory it needs and the memory a load may use. A model that does not fit with the settings the
+server started with stays in the list: the screen shows the reason, its requests are refused with it, and a
+smaller size makes it available again. A Wave model plans its memory while it loads. If
 that load fails, the screen shows the error and goes back to the size the model had. A typed size
 rounds up to a multiple of 4,096. Applying a new size saves it,
 restarts the supervised server and loads the model. The size stays after later restarts. Changing it

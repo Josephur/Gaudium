@@ -110,7 +110,7 @@ impl State {
             if let Some(plan) = kept.park {
                 s = s.with_parking(session, self.rows.clone(), &live, plan, guard)?;
             }
-            s.with_host(session, &[self.saved()?], &[hbm], guard)
+            Ok(s.with_host(session, &[self.saved()?], &[hbm], guard)?.saving_behind(self.interval))
         };
         made().map_err(|e| format!("{WHAT} prompt reuse: {e}"))
     }
@@ -142,7 +142,7 @@ impl State {
                 ("K/V", if self.block == 256 { "FP8" } else { "BF16" }.into()),
                 ("layout", of.layout()),
             ]);
-            Disk::new(vec![Store::new(store, Key(key))], vec![hbm], of)
+            Disk::new(store, vec![Store::new(store, Key(key))], vec![hbm], of)
         };
         made().map(Some).map_err(|e| format!("{WHAT} saved prompts: {e}"))
     }
@@ -153,7 +153,6 @@ impl State {
 /// before its last. One request at a time.
 pub(super) struct Prompts {
     kept: Snapshots,
-    disk: Option<Disk>,
     interval: u64,
     /// The request whose prompt is being read.
     reading: Option<(Vec<i32>, Reused)>,
@@ -162,7 +161,9 @@ pub(super) struct Prompts {
 impl Prompts {
     /// The kept positions, parking, host memory and disk store of a load, prepared at load.
     pub(super) fn open(s: &State, session: &mut DagSession, hbm: ResidentBuffer, cfg: &EngineConfig, plan: &Plan, kept: &Kept, guard: Guard) -> Result<Self> {
-        Ok(Self { kept: s.snapshots(session, hbm, kept, guard)?, disk: s.disk(hbm, cfg, plan, kept)?, interval: s.interval, reading: None })
+        let disk = s.disk(hbm, cfg, plan, kept)?;
+        let kept = s.snapshots(session, hbm, kept, guard)?.with_disk(disk).map_err(|e| format!("{WHAT} saved prompts: {e}"))?;
+        Ok(Self { kept, interval: s.interval, reading: None })
     }
 
     /// A request with this prompt starts: its state is on the card up to row `resume` of the
@@ -172,14 +173,7 @@ impl Prompts {
         if self.reading.is_some() {
             self.failed();
         }
-        let begun = self.kept.begin_with(session, self.disk.as_mut(), prompt, &[], wanted, true, guard).and_then(|plan| {
-            // (the state it starts from may be the one to save)
-            if let Some(disk) = self.disk.as_mut().filter(|_| plan.resume > 0) {
-                disk.save(session, plan.resume, true, guard)?;
-            }
-            Ok(plan)
-        });
-        let plan = begun.map_err(|e| {
+        let plan = self.kept.begin(session, prompt, &[], wanted, guard).map_err(|e| {
             self.kept.failed();
             format!("{WHAT}: start from a kept prompt: {e}")
         })?;
@@ -192,10 +186,7 @@ impl Prompts {
     pub(super) fn read(&mut self, session: &mut DagSession, from: u64, to: u64, guard: Guard) -> Result<()> {
         let Some((prompt, plan)) = &self.reading else { return Err(format!("{WHAT}: a prompt tile without a request")) };
         let done = to == prompt.len() as u64;
-        let kept = self.kept.drained(session, plan, from, to, true, guard).and_then(|_| {
-            self.disk.as_mut().map_or(Ok(()), |d| d.save(session, to, true, guard))
-        });
-        if let Err(e) = kept {
+        if let Err(e) = self.kept.drained(session, plan, from, to, true, guard) {
             self.failed();
             return Err(format!("{WHAT}: keep the prompt up to row {to}: {e}"));
         }
@@ -224,9 +215,14 @@ impl Prompts {
         }
     }
 
+    /// Before a step that writes from row `row` on: see [`Snapshots::before_step`].
+    pub(super) fn before_step(&mut self, session: &mut DagSession, row: u64, guard: Guard) -> Result<()> {
+        self.kept.before_step(session, row, guard).map_err(|e| format!("{WHAT}: copy a prompt to host memory: {e}"))
+    }
+
     /// While no request waits: see [`Snapshots::idle`].
     pub(super) fn idle(&mut self, session: &mut DagSession, stop: &mut dyn FnMut() -> bool, guard: Guard) -> Result<()> {
-        self.kept.idle(session, true, stop, guard).map_err(|e| format!("{WHAT}: copy a prompt to host memory: {e}"))
+        self.kept.idle(session, true, stop, guard).map_err(|e| format!("{WHAT}: copy a prompt to host memory or disk: {e}"))
     }
 
     pub(super) fn stats(&self) -> Option<PrefixStats> {

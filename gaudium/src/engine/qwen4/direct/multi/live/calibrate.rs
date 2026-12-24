@@ -19,6 +19,13 @@ fn sites(pair: &Pair<'_>) -> Result<Vec<Site>> {
     pair.plan.calibration_sites()?.into_iter().map(of).collect()
 }
 
+/// Folds the first `rows` rows of `sites` into `cal`, from the workspace that the step's reply holds
+/// (`running`).
+// TODO(rusty-bends-overhaul): nobody is lent the workspace before the last site is read.
+fn measure(cal: &Calibration, s: &mut Session<'_, '_>, sites: &[Site], rows: usize, _running: &Running) -> Result<()> {
+    Ok(cal.fold(s.s, s.buf.scratch, sites, rows)?)
+}
+
 /// The next tile of a text of which `left` is still to be read: the widest of `widths` that it
 /// fills, or 8 rows, padded with its last token.
 // TODO(rusty-bends-overhaul): a tile holds the next tokens in order, and only the last one of a
@@ -49,8 +56,8 @@ impl Resident<'_, '_> {
             let mut pass = || -> Result<()> {
                 while lane.pos < end {
                     let (input, n) = tile(&widths, &prompt[lane.pos..end])?;
-                    let (_, committed) = s.step_with(&mut lane, &input, None, Some(n), None)?;
-                    cal.fold(s.s, s.buf.scratch, sites.get(&input.len()).ok_or("a calibration tile without sites")?, n)?;
+                    let (reply, committed) = s.step_with(&mut lane, &input, None, Some(n), None)?;
+                    measure(cal, s, sites.get(&input.len()).ok_or("a calibration tile without sites")?, n, &reply.running)?;
                     lane.advance(&input, n, committed)?;
                     s.settle(&mut lane, input.len(), committed)?;
                 }

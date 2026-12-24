@@ -1283,8 +1283,9 @@ pub(super) struct BlockTarget<'a> {
     pub(super) pick: &'a super::sample::Choice,
     /// Told the rows of each drained step that became final.
     pub(super) tapped: &'a dyn Fn(usize),
-    /// Called before each target verify/step launch (applies live steering dose updates).
-    pub(super) before_step: &'a mut dyn FnMut(&mut ResidentModel) -> Result<()>,
+    /// Called before each target verify/step launch, which writes from this row on (applies live steering
+    /// dose updates).
+    pub(super) before_step: &'a mut dyn FnMut(&mut ResidentModel, u32) -> Result<()>,
 }
 
 impl super::fusion::Target for BlockTarget<'_> {
@@ -1301,7 +1302,7 @@ impl super::fusion::Target for BlockTarget<'_> {
         if pos > max_kv - ROWS || block.iter().any(|&t| t as usize >= VOCAB) {
             return Err("block outside the context or the vocabulary".into());
         }
-        (self.before_step)(self.resident)?;
+        (self.before_step)(self.resident, pos)?;
         let t = std::time::Instant::now();
         self.resident.block_pass(block, pos, true)?;
         self.resident.verify_steer_step(ROWS as usize, true)?;
@@ -1336,7 +1337,7 @@ impl super::fusion::Target for BlockTarget<'_> {
         if pos >= max_kv || token as usize >= VOCAB {
             return Err("step outside the context or the vocabulary".into());
         }
-        (self.before_step)(self.resident)?;
+        (self.before_step)(self.resident, pos)?;
         self.resident.step_token(token, pos, true)?;
         self.resident.verify_steer_step(1, false)?;
         part(Phase::Readout);

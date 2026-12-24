@@ -508,8 +508,10 @@ fn print_usage() {
          \x20                       Muse Glimmer: 13 KiB. Direct Qwen4: 23 KiB. Direct Gemma 4\n\
          \x20                       12B, BF16 K/V: 16 KiB, and 640 MiB for its sliding windows.\n\
          \x20                       Direct Inkling 2: 32 KiB, and 1.5 GiB for the same.\n\
-         \x20                       Without room the\n\
-         \x20                       prompt is read and not saved. The files hold the prompt and\n\
+         \x20                       A prompt is written after its reply, from host memory\n\
+         \x20                       (--cache-ram) or while the card is idle; without room, or\n\
+         \x20                       when the next request comes first, it is not saved and\n\
+         \x20                       /props counts it as skipped. The files hold the prompt and\n\
          \x20                       are readable by their user only; needs --prompt-store\n\
          \x20 --prompt-store-gb <N>  Size limit of that directory (default: 64): the oldest files\n\
          \x20                       make room for a new one. A save also leaves 5 GiB of the disk\n\
@@ -674,8 +676,11 @@ fn print_usage() {
          \x20                       memory controllers are read). No default is taken, and the\n\
          \x20                       cache is off, when a memory limit of the process cannot be\n\
          \x20                       read: name a budget to turn it on there. Memory is taken as\n\
-         \x20                       prefixes are saved and given back when they leave; a full\n\
-         \x20                       cache evicts the entry used least recently. A budget that does\n\
+         \x20                       prefixes are saved and given back when they leave. A full\n\
+         \x20                       cache first gives up kept positions, of the conversation\n\
+         \x20                       used least recently first, but never its newest one and the\n\
+         \x20                       one behind the turn before; then that whole conversation.\n\
+         \x20                       /props counts both. A budget that does\n\
          \x20                       not fit in what is available is refused at start with the\n\
          \x20                       numbers. While a model is loaded, 256 MiB of pinned transfer\n\
          \x20                       buffers come on top, and 128 MiB for a moment at each load;\n\
@@ -795,9 +800,11 @@ fn print_usage() {
          \x20                       with the same options first. Several streams gain with K=0\n\
          \x20                       or MTP; with a DFlash2 drafter one lane serves as many tokens\n\
          \x20 --model-ctx <id=N>    Context size for model <id> instead of --max-ctx: the total of\n\
-         \x20                       its --parallel slots, as for --max-ctx. A context\n\
-         \x20                       that no load of the model can run refuses the start, with the\n\
-         \x20                       numbers (a Qwen4-MoE model: one past what its block selection\n\
+         \x20                       its --parallel slots, as for --max-ctx. A model\n\
+         \x20                       whose context no load can run is refused at the start, with\n\
+         \x20                       the numbers: the server serves its other models and answers\n\
+         \x20                       requests for this one with the reason, and does not start if\n\
+         \x20                       no model is left (a Qwen4-MoE model: one past what its block selection\n\
          \x20                       ranks, or whose memory plan for the served lanes, counted with\n\
          \x20                       the workspace of its recipes already in the recipe cache, is\n\
          \x20                       larger than the card's HBM); the exact plan is checked at load\n\
@@ -1182,8 +1189,8 @@ fn print_usage() {
          \x20                       workers of --q3-direct models that route experts. Unset:\n\
          \x20                       they inherit SCAL_CFG_OVERRIDE_PATH and\n\
          \x20                       HABANA_SCAL_BIN_PATH. Needed beside --mme-buckets-v2.\n\
-         \x20 GAUDIUM_LANE_STORES   0 = several lanes of Direct Qwen3.8, Muse Glimmer and\n\
-         \x20                       Gemma 4 keep their prompts in the lanes alone, not on the\n\
+         \x20 GAUDIUM_LANE_STORES   0 = several lanes of Direct Qwen3.8, Qwen4, Muse Glimmer\n\
+         \x20                       and Gemma 4 keep their prompts in the lanes alone, not on the\n\
          \x20                       card beside them (--prefix-park-gb), in host memory\n\
          \x20                       (--cache-ram) or on disk (--prompt-store). Default: they do.\n\
          \x20 GAUDIUM_DIRECT_CACHE_RAM  Bytes of host memory a Direct worker may keep\n\
@@ -4355,7 +4362,9 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         // Direct manual steering runs on TPC without a NIC readout tap unless radar/probes/NIC were requested.
         let o = gaudium::nic::options::get();
         if o.asks_steer() && !o.radar && !o.asks_probes()
-            && ((g4_h6.is_some() && g4_nic.is_none()) || (mg_h6.is_some() && mg_nic.is_none()))
+            && ((g4_h6.is_some() && g4_nic.is_none())
+                || (mg_h6.is_some() && mg_nic.is_none())
+                || (q3_h6.is_some() && q3_nic.is_none()))
         {
             tapped.insight = None;
             insight_tap = None;
@@ -7155,8 +7164,8 @@ fn main() {
     }
     // Direct taps use only the independently authenticated deployment.
     // Reject any other front option before staging a Wave image or controls.
-    // Piece 1 Direct steering supports standalone `--g4-direct` and `--mg-direct`.
-    let direct_steer_ok = args.iter().any(|a| matches!(a.as_str(), "--g4-direct" | "--mg-direct"));
+    // Direct steering supports standalone `--g4-direct`, `--mg-direct` and `--q3-direct`.
+    let direct_steer_ok = args.iter().any(|a| matches!(a.as_str(), "--g4-direct" | "--mg-direct" | "--q3-direct"));
     let direct_front = args.len()
         + direct_tap_args
         + direct_store_args
@@ -7328,7 +7337,8 @@ fn main() {
     if let Some(opts) = park {
         gaudium::prefix_park::configure(opts);
     }
-    if let Some(cfg) = prompts {
+    if let Some(mut cfg) = prompts {
+        cfg.ends = !args.iter().any(|a| a == "--serve");
         gaudium::prompt_store::configure(cfg);
     }
     if args.len() == 3 && args[1] == "--inspect-model" {

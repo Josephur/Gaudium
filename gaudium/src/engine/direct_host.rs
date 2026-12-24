@@ -10,8 +10,8 @@
 //!
 //! The store lives in the process that owns the card, so it lasts as long as the loaded model. Its
 //! budget is the server's `--cache-ram`, which the parent passes in [`BUDGET`].
-use super::qwen3::host_tier::{self, Copier, HostTier, LaneLayout, RowLayout, RowSet, Sums};
-use super::qwen3::prefix_cache::{HostStats, ImageId, PrefixCache};
+use super::qwen3::host_tier::{self, Copier, Goal, HostTier, LaneLayout, RowLayout, RowSet, Sums};
+use super::qwen3::prefix_cache::{HostStats, ImageId, Plan, PrefixCache};
 use crate::{cache_ram::{EngineId, SharedCache}, hostmem};
 use crate::synapse::xfer::{Piece, XferStats};
 use g2cf_exec::{
@@ -156,6 +156,35 @@ fn within(areas: impl IntoIterator<Item = (u64, u64)>, dev: u64, bytes: u64) -> 
         .enumerate()
         .find_map(|(i, (from, n))| dev.checked_sub(from).filter(|&at| at < n).map(|at| (i, at, bytes.min(n - at))))
         .ok_or_else(|| "a saved range lies outside its allocations".into())
+}
+
+/// Refuses the first of `buffers` (its name, address and bytes) that a copy to or from the allocations
+/// `areas` would refuse: found out as a model loads, and not by the first request that saves a prompt or
+/// brings one back.
+// TODO(rusty-bends-overhaul): no copy of a buffer that passed is refused for where it lies.
+pub(super) fn covered(areas: &[(u64, u64)], buffers: impl IntoIterator<Item = (String, u64, u64)>) -> std::result::Result<(), String> {
+    for (name, at, size) in buffers {
+        let (mut dev, mut bytes) = (at, size);
+        while bytes > 0 {
+            let refused = |e| {
+                let areas: Vec<String> = areas.iter().map(|(at, n)| format!("{n} bytes at {at:#x}")).collect();
+                format!("{name}, {size} bytes at {at:#x}: {e} ({})", areas.join(", "))
+            };
+            let (_, _, n) = within(areas.iter().copied(), dev, bytes).map_err(refused)?;
+            (dev, bytes) = (dev + n, bytes - n);
+        }
+    }
+    Ok(())
+}
+
+/// Where the allocations lie, for [`covered`].
+pub(super) fn extents(areas: &[ResidentBuffer]) -> Vec<(u64, u64)> {
+    areas.iter().map(|a| (a.span().address(), a.span().bytes())).collect()
+}
+
+/// `spans` for [`covered`], named after `what` they are.
+pub(super) fn named<'a>(what: &'a str, spans: impl IntoIterator<Item = &'a Span> + 'a) -> impl Iterator<Item = (String, u64, u64)> + 'a {
+    spans.into_iter().enumerate().map(move |(i, s)| (format!("{what} {i}"), s.address(), s.bytes()))
 }
 
 impl SessionPort<'_> {
@@ -491,7 +520,13 @@ impl HostSide {
             eprintln!("[cache-ram] off for this engine: {}=0 keeps the prompts of several lanes in the lanes alone", super::direct_lanes::STORES);
             return Ok(None);
         }
-        let sides = Self::lanes_of(budget, lanes, tile, &areas, &mut PortCopier(SessionPort { session, areas: &areas, guard }));
+        let extents = extents(&areas);
+        let lie = lanes.iter().try_for_each(|l| {
+            covered(&extents, named("saved rows of layer cache", l.rows.iter().flat_map(|p| &p.caches)))?;
+            covered(&extents, named("first row of layer cache", &l.first))?;
+            covered(&extents, named("kept state", l.slots.iter().flatten()))
+        });
+        let sides = lie.and_then(|()| Self::lanes_of(budget, lanes, tile, &areas, &mut PortCopier(SessionPort { session, areas: &areas, guard })));
         // (a refused buffer leaves the card as it was; a failed copy taints the session, and the
         // load's next step reports that)
         Ok(sides.map_err(|why| eprintln!("[cache-ram] off for this engine: {why}")).ok())
@@ -514,7 +549,8 @@ impl HostSide {
         // (one engine fills this store, so its layout is all that tells entries apart)
         let id = host_tier::identity_of("Direct", &layout);
         let store = Arc::new(SharedCache::new(budget, 0, true, true).budget_named(true));
-        let mut sides: Vec<Self> = Vec::with_capacity(layouts.len());
+        let layouts_len = layouts.len();
+        let mut sides: Vec<Self> = Vec::with_capacity(layouts_len);
         for lane in layouts {
             let rows = lane.rows.tiles() * tile;
             let mut tier = HostTier::new(Arc::clone(&store), id, lane.rows, lane.slots, lane.ring, true);
@@ -670,6 +706,57 @@ impl HostSide {
         Ok(self.tier.save_slice(table, copier, bytes)?)
     }
 
+    /// The part of a prompt behind the running request that `goal` asks for ([`HostTier::save_behind`]).
+    pub(super) fn save_behind(&mut self, copier: &mut dyn Copier, goal: Goal) -> Result<()> {
+        Ok(self.tier.save_behind(copier, goal, &mut || false)?)
+    }
+
+    /// For an engine that calls [`Self::before`] in front of all it writes.
+    pub(super) fn saving_behind(mut self) -> Self {
+        self.tier = self.tier.saving_behind();
+        self
+    }
+
+    /// Before the card writes to its rows below `rows` (in tiles of `tile`), to kept slot `slot` or to
+    /// both: what is there and still to come goes to host memory first.
+    pub(super) fn before(&mut self, session: &mut DagSession, tile: u64, rows: u64, slot: Option<usize>, guard: Guard) -> Result<()> {
+        if self.has_behind() {
+            let copier = &mut PortCopier(SessionPort { session, areas: &self.areas, guard });
+            self.tier.save_behind(copier, Goal::Tiles(rows.div_ceil(tile.max(1))), &mut || false)?;
+            if let Some(slot) = slot {
+                self.tier.before_slot(copier, slot)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// About `bytes` of what is left of such a prompt.
+    pub(super) fn save_rest(&mut self, session: &mut DagSession, bytes: u64, guard: Guard) -> Result<()> {
+        let copier = &mut PortCopier(SessionPort { session, areas: &self.areas, guard });
+        Ok(self.tier.save_behind(copier, Goal::Rest(bytes), &mut || false)?)
+    }
+
+    pub(super) fn has_behind(&self) -> bool {
+        self.tier.has_behind()
+    }
+
+    pub(super) fn before_slot(&mut self, copier: &mut dyn Copier, slot: usize) -> Result<()> {
+        Ok(self.tier.before_slot(copier, slot)?)
+    }
+
+    /// `plan` of `table`, for a prompt of `rows` rows still to be read, writes over as few positions as it
+    /// can do with that a prompt behind still lacks in host memory.
+    pub(super) fn spare(&mut self, table: &mut PrefixCache, plan: &mut Plan, rows: u64) {
+        if self.has_behind() {
+            self.tier.spare_one(&table.may_write(plan));
+            table.spare_slots(plan, |slot| self.tier.behind_needs(slot), self.tier.quick_states(rows));
+        }
+    }
+
+    pub(super) fn save_for(&mut self, copier: &mut dyn Copier, prompt: &[i32], images: &[ImageId], offer: u64) -> Result<()> {
+        Ok(self.tier.save_for(copier, prompt, images, offer)?)
+    }
+
     /// The same for what comes back of a saved prompt: whether more than a slice of `bytes` is to be
     /// copied into the lane, and one slice of it.
     pub(super) fn restores_first(&mut self, table: &PrefixCache, prompt: &[i32], images: &[ImageId], wanted: bool, offer: u64, bytes: u64) -> bool {
@@ -773,8 +860,15 @@ mod tests {
         assert_eq!(cut(BASE + 4000, 8288).unwrap(), [(1, 4000, 96), (0, 0, 8192)]);
         assert_eq!(cut(BASE + 128, 256).unwrap(), [(1, 128, 256)]);
         assert_eq!(cut(BASE + 16384, 128).unwrap(), [(2, 0, 128)]);
+        let named = |dev, bytes| [("state 0".to_string(), BASE, 64), ("state 1".to_string(), dev, bytes)];
+        for (dev, bytes) in [(BASE + 4000, 8288), (BASE + 128, 256), (BASE + 16384, 128)] {
+            covered(&areas, named(dev, bytes)).unwrap();
+        }
         for (dev, bytes) in [(BASE + 4096, 8193), (BASE + 16384, 129), (BASE - 128, 128), (BASE + 12288, 128), (u64::MAX - 63, 128)] {
             assert!(cut(dev, bytes).unwrap_err().contains("outside its allocations"), "{dev:#x}");
+            // (it says which buffer, with its whole size)
+            let why = covered(&areas, named(dev, bytes)).unwrap_err();
+            assert!(why.starts_with(&format!("state 1, {bytes} bytes at {dev:#x}: ")), "{why}");
         }
     }
 
