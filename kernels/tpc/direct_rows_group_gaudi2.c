@@ -13,11 +13,14 @@
 #endif
 __local__ int OPEN[256];
 __local__ int WORD[MAX_SLOTS];
+#include "direct_rows_from.h"
 
 #if defined(DIRECT_GROUP_TRIM)
 void main(tensor rid, tensor cur0, tensor pos, tensor compact_words, tensor scnt)
 #elif defined(DIRECT_GROUP_WIDE)
 void main(tensor rid, tensor pos, tensor compact_words, tensor scnt, int slot_rows)
+#elif defined(DIRECT_ROWS_FROM)
+void main(tensor rid, tensor pos, tensor compact_words, tensor scnt, tensor from)
 #else
 void main(tensor rid, tensor pos, tensor compact_words, tensor scnt)
 #endif
@@ -26,12 +29,13 @@ void main(tensor rid, tensor pos, tensor compact_words, tensor scnt)
 #if defined(DIRECT_GROUP_WIDE)
     // TODO(rusty-bends-overhaul): the first slot for each of D <= 256 experts costs one
     // assignment, each further slot slot_rows more: 256 + floor((8T - 256) / slot_rows) slots
-    // for T >= 32. A slot list that does not hold them all groups nothing.
+    // for T >= 32, which WORD must hold. The lists hold the slots of the experts the model has;
+    // rows that need more slots than they have group nothing.
     const int S = get_dim_size(compact_words, 0);
     if (slot_rows != 32 && slot_rows != 64) return;
     const int shift = slot_rows == 64 ? 6 : 5;
     const int full = slot_rows - 1;
-    if (T < 64 || (S & 63) != 0 || S > MAX_SLOTS || S < 256 + ((8 * T - 256) >> shift)) return;
+    if (T < 64 || (S & 63) != 0 || S > MAX_SLOTS || 256 + ((8 * T - 256) >> shift) > MAX_SLOTS) return;
 #elif defined(DIRECT_GROUP_TRIM)
     if (T != 64) return;
     // TODO(rusty-bends-overhaul): fail-safe decode of packed sp_rp_first (`cur0`),
@@ -80,7 +84,7 @@ void main(tensor rid, tensor pos, tensor compact_words, tensor scnt)
             s_i32_st_g_inc(&out, p);
         }
     }
-    const int bad = any > 255;   // the union of IDs 0..255 is at most 255, and any other ID has a higher bit
+    const int bad = any > 255 || (next >> shift) > S;   // the union of IDs 0..255 is at most 255, and any other ID has a higher bit
     for (int s = bad ? 0 : next >> shift; s < S; ++s) WORD[s] = 0;
     if (!bad) {
         for (int e = 0; e < 256; ++e) {
@@ -98,13 +102,14 @@ void main(tensor rid, tensor pos, tensor compact_words, tensor scnt)
     // TODO(rusty-bends-overhaul): Only IDs 0..255 enable a layer. Any other
     // ID publishes no position, no count and one refused word in the first list.
     int bad = 0;
+    READ_FROM(T)
 #if defined(DIRECT_GROUP_TRIM)
     for (int t = 0; t < active_T; ++t) {
 #else
     for (int t = 0; t < T; ++t) {
 #endif
         for (int k = 0; k < 8; ++k) {
-            const int id = s_i32_ld_g(gen_addr(((int5){k, t, 0, 0, 0}), rid));
+            const int id = ROUTE(k, t);
             bad |= (id < 0) | (id > 255);
         }
     }
@@ -123,7 +128,7 @@ void main(tensor rid, tensor pos, tensor compact_words, tensor scnt)
 #else
             if (!bad) {
 #endif
-                const int id = s_i32_ld_g(gen_addr(at, rid));
+                const int id = ROUTE(k, t);
                 int s = OPEN[id];
                 if (s < 0 || (WORD[s] >> 16) == SLOT_ROWS) {
                     s = used++;

@@ -240,6 +240,84 @@ On unseen text it lowered the output error of the experts' first product by
 about 30 % (12 experts of layer 20), and the experts-only score did not
 improve. Keeping `W_o` in BF16 does more and needs no calibration run.
 
+## The FP8 release of the model
+
+Qwen4-35B-A3B-FP8 (revision 96ea0a85) has the routed experts in FP8, in
+blocks of 128 x 128 with a scale each, and the n-gram table in FP8 with one
+scale. Every other tensor is that of the BF16 checkpoint. The folder takes
+57 GB instead of 106 GB, and the table 19.07 GiB of host RAM instead of
+38.15 GiB.
+
+On Direct its experts run in FP8 by default. The engine has one scale per
+output row, so the experts are rounded a second time while loading: the RMS
+error against BF16 grows from 2.66 to 3.75 %. With `--precision bf16` they are
+turned into BF16 without that step.
+
+One HL-225, one load per form, 2026-12-24, compared with the BF16 checkpoint.
+K/V BF16. The 9,921 forced positions and the 120 tasks are those
+[above](#fp8-on-a-larger-sample). The rows of "converted here" are repeated
+from there.
+
+| Weights | Same top token | Mean KL | Change in NLL (std. error) | Perplexity ratio | Tasks |
+|---|---:|---:|---:|---:|---:|
+| BF16 checkpoint | reference | 0 | 0 | 1 | 101/120 |
+| Converted here, experts only | 94.1 % | 0.0353 | +0.0090 (0.0029) | 1.0090 | 107/120 |
+| Converted here, full FP8 | 92.4 % | 0.0503 | +0.0188 (0.0036) | 1.0189 | 105/120 |
+| Release, read as BF16 | 94.5 % | 0.0331 | +0.0121 (0.0030) | 1.0122 | not run |
+| **Release, FP8 experts (default)** | 94.1 % | 0.0393 | +0.0173 (0.0032) | 1.0174 | 110/120 |
+| Release, full FP8 | 92.8 % | 0.0499 | +0.0180 (0.0036) | 1.0182 | not run |
+
+Every form passes the bars of 90 % and 1.03. The default form also found all
+40 passkeys in prompts of 8,125 to 120,130 tokens.
+
+Speed of the two FP8 forms, loaded one after the other on one card: converted,
+release, converted. One lane, DFlash2, context 131,072, greedy, K/V BF16, 16
+short prompts and four long ones per pass, mean of the three passes with the
+n-gram table fully in RAM. The server's CPUs were 43 % busy with other work.
+
+| Weights | HBM | First token | Writes | Per step | Reads 8,125 / 8,168 / 32,157 / 120,130 tokens |
+|---|---:|---:|---:|---:|---|
+| Converted here, experts only, first load | 45.28 GiB | 51 ms | 233.7 tok/s | 10.20 ms | 4,433 / 4,350 / 4,449 / 3,856 tok/s |
+| Release, FP8 experts (default) | 45.28 GiB | 51 ms | 238.9 tok/s | 10.18 ms | 4,464 / 4,401 / 4,508 / 3,820 tok/s |
+| Converted here, experts only, second load | 45.28 GiB | 53 ms | 224.2 tok/s | 10.63 ms | 4,310 / 4,332 / 4,436 / 3,770 tok/s |
+
+This shows no difference between the forms: the two loads of the converted one
+are 4 % apart in writing, and the release is 2 % above the better of them. Both
+run the same programs in the same memory.
+
+BF16 was not part of that series. In an earlier one, with one load per form and
+CPUs 62 % busy, it took 75.41 GiB and wrote 227.2 tok/s at 10.58 ms per step;
+on a quieter server it wrote 232.1 tok/s and the converted form 241.1. What FP8
+experts give for certain is 30 GiB of HBM.
+
+HBM by part, in GiB: weights 66.63 in BF16 and 36.75 with FP8 experts, scratch
+4.82 and 4.58; K/V 2.89, recurrent state 0.87 and other 0.19 in both.
+
+### Long contexts and several lanes
+
+The release in its default form, K/V BF16, DFlash2. State includes 7.14 GiB for
+eight kept prompt positions; the last column is what the plan leaves of the
+card's 95.25 GiB.
+
+| Context | Weights | K/V | State | Scratch | Other | Planned | Left |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 262,144 | 37.00 | 5.78 | 8.01 | 4.98 | 0.19 | 55.96 GiB | 39.3 GiB |
+| 1,048,576 | 38.50 | 23.12 | 8.01 | 5.98 | 0.19 | 75.81 GiB | 19.4 GiB |
+
+| Prompt | Context | Reads | Writes after it |
+|---:|---:|---:|---:|
+| 32,768 | 262,144 | 4,499 tok/s | 166 tok/s |
+| 261,760 | 262,144 | 3,366 tok/s | 145 tok/s |
+| 1,048,192 | 1,048,576 | 2,085 tok/s | 87 tok/s |
+
+Each prompt had codes at 2, 50 and 96 % of its length, and all were found. At
+262,144 the drafted replies equal the undrafted ones over 256 tokens. The
+engine used 21.7 GiB of host RAM at most, 19.07 of them for the table.
+
+Four lanes of 65,536 plan 55.51 GiB. Their replies equal those of one chat at a
+time without a drafter: greedy, seeded, and as a follow-up beside a cancelled
+chat.
+
 ## FP8 on the block verifier
 
 This is the first, smaller sample. One load per engine scored the same forced stream of 1,980 tokens at

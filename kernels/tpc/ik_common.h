@@ -57,3 +57,68 @@ static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsi
     _f.v3 = MOVDG_ALL((v1_), 2, 3, 0, 1, (v1_)); _f.v4 = MOVDG_ALL((v2_), 2, 3, 0, 1, (v2_)); \
     v_convert_f32_to_f8_all_b(_f, SW_RHNE | SW_CLIP_FP); })
 #endif
+
+// ---- the row kernels' arithmetic: dual instructions over the (even, odd) pair, explicit multiply-adds, no table lookup ----
+#define MUL2(a_, b1_, b2_) v_f32_mul_x2_b((a_), (b1_), (b2_))
+#define ADD2(a_, b1_, b2_) v_f32_add_x2_b((a_), (b1_), (b2_))
+#define MAC2(a_, b1_, b2_, acc_) v_f32_mac_x2_b((a_), (b1_), (b2_), (acc_), 0, 1, 0)
+#define MAC1(a_, b_, acc_) v_f32_mac_b((a_), (b_), (acc_), 0, 1, 0)
+// the block of 128 channels from c0_ on, of a bf16 tensor and of an f32 one in the split layout, as (even, odd)
+#define LDB2(x_, c0_, t_) ({ const int5 _c = {(c0_), (t_), 0, 0, 0}; v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(_c, x_)); })
+#define LDF2(x_, c0_, t_, j_) ({ float128 _x; int5 _c = {(c0_), (t_), (j_), 0, 0}; _x.v1 = v_f32_ld_tnsr_b(_c, x_); _c[0] += 64; _x.v2 = v_f32_ld_tnsr_b(_c, x_); _x; })
+#define STF2(c0_, t_, j_, x_, v_) { int5 _c = {(c0_), (t_), (j_), 0, 0}; v_f32_st_tnsr(_c, x_, (v_).v1); _c[0] += 64; v_f32_st_tnsr(_c, x_, (v_).v2); }
+#define STB2(c0_, t_, x_, v_) { const int5 _c = {(c0_), (t_), 0, 0, 0}; v_bf16_st_tnsr(_c, x_, v_convert_f32_to_bf16_all_b(v_)); }
+#define RBF2(a_) v_convert_bf16_to_f32_all_b(v_convert_f32_to_bf16_all_b(a_))
+// n^-1/2 for a normal n > 0: an estimate from the exponent (3.4 %) and three Newton steps y <- y (3/2 - n/2 y^2)
+static inline float64 ik_rsqrt(const float64 n)
+{
+    const int64 i = v_i32_sub_b((int64)0x5f375a86, v_i32_shr_b(*(const int64*)&n, 1, 0, 0, 1, 0), 0, 0, 1, 0);
+    float64 y = *(const float64*)&i;
+    const float64 h = n * -0.5f;
+    y = y * MAC1(h, y * y, (float64)1.5f);
+    y = y * MAC1(h, y * y, (float64)1.5f);
+    return y * MAC1(h, y * y, (float64)1.5f);
+}
+// 1 / a for a normal a > 0, two vectors: an estimate from the exponent (12 %) and three Newton steps y <- y (2 - a y)
+static inline float128 ik_recip2(const float128 a)
+{
+    const int64 i1 = v_i32_sub_b((int64)0x7ef311c3, *(const int64*)&a.v1, 0, 0, 1, 0), i2 = v_i32_sub_b((int64)0x7ef311c3, *(const int64*)&a.v2, 0, 0, 1, 0);
+    float128 y; y.v1 = *(const float64*)&i1; y.v2 = *(const float64*)&i2;
+    const float128 n = MUL2(a, -1.0f, -1.0f);
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        const float128 e = ADD2(MUL2(n, y.v1, y.v2), 2.0f, 2.0f);
+        y = MUL2(y, e.v1, e.v2);
+    }
+    return y;
+}
+static inline float64 ik_recip(const float64 a)
+{
+    const int64 i = v_i32_sub_b((int64)0x7ef311c3, *(const int64*)&a, 0, 0, 1, 0);
+    float64 y = *(const float64*)&i;
+    const float64 n = a * -1.0f;
+    y = y * MAC1(n, y, (float64)2.0f);
+    y = y * MAC1(n, y, (float64)2.0f);
+    return y * MAC1(n, y, (float64)2.0f);
+}
+// The points of an index space member count: the default builds have one member per item (a head, say) and it covers the item's T
+// rows; the Direct builds (-DHEADS) have one member per row of an item, so that equal runs of members are equal work.
+#ifdef HEADS
+#define IK_RUNS(i_, t0_, left_, T_) int i_ = idx[0] / (T_), t0_ = idx[0] - i_ * (T_), left_ = isz[0];
+#else
+#define IK_RUNS(i_, t0_, left_, T_) int i_ = idx[0], t0_ = 0, left_ = isz[0] * (T_);
+#endif
+// The next block of 128 channels of a row: the load at coordinate c_, which moves on. One index add per load, where a fresh coordinate
+// takes three.
+#define NEXTB(x_, c_) ({ const bfloat128 _b = v_bf16_ld_tnsr_b(c_, x_); c_[0] += 128; v_convert_bf16_to_f32_all_b(_b); })
+#define NEXTF(x_, c_) ({ float128 _x; _x.v1 = v_f32_ld_tnsr_b(c_, x_); c_[0] += 64; _x.v2 = v_f32_ld_tnsr_b(c_, x_); c_[0] += 64; _x; })
+#define PUTNB(x_, c_, v_) { v_bf16_st_tnsr(c_, x_, v_convert_f32_to_bf16_all_b(v_)); c_[0] += 128; }
+#define PUTNF(x_, c_, v_) { v_f32_st_tnsr(c_, x_, (v_).v1); c_[0] += 64; v_f32_st_tnsr(c_, x_, (v_).v2); c_[0] += 64; }
+// A row's sum of squares (or dot product): the even and the odd blocks of 128 channels in sums of their own, a0_ and a1_. TERM_(b, a)
+// adds block b's term to a; the blocks come in order.  (Two named sums, not an array of two: an array stays in local memory.)
+#define SUM_BLOCKS(a0_, a1_, TERM_) float128 a0_, a1_; a0_.v1 = 0.f; a0_.v2 = 0.f; a1_ = a0_; \
+    { int b = 0; for (; b + 2 <= NB; b += 2) { TERM_(b, a0_) TERM_(b + 1, a1_) } if (b < NB) { TERM_(b, a0_) } }
+#define SUM4(a0_, a1_) ((a0_.v1 + a0_.v2) + (a1_.v1 + a1_.v2))
+// lane l of the first 16 on every lane; pat_ = LANE_PAT(l)
+#define LANE_PAT(l_) ((uchar256)(unsigned char)((((l_) & 7) | (((l_) >> 3) << 5)) | 0x80))
+#define LANE(a_, pat_) ({ const float64 _g = MOVDG_ALL((a_), 0, 0, 0, 0, (a_)); v_f32_shuffle_b(_g, (pat_), 0, _g); })

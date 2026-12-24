@@ -13,6 +13,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use super::thunk::Thunk;
 use super::NativeVdec;
+use crate::card_meter::{handles, is_card, target};
 
 const SYS_PIDFD_OPEN: c_long = 434;
 const SYS_PIDFD_GETFD: c_long = 438;
@@ -121,25 +122,12 @@ pub fn borrow(mask: u32) -> Result<Borrow, String> {
     Ok(Borrow { dev: Some(dev), ending: Arc::clone(&o.ending) })
 }
 
-/// Whether a descriptor's target is a card itself, not its control node.
-fn is_card(target: &str) -> bool {
-    let n = target.strip_prefix("/dev/accel/accel").or_else(|| target.strip_prefix("/dev/hl"));
-    n.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-}
-
-fn target(pid: &str, fd: RawFd) -> Option<String> {
-    std::fs::read_link(format!("/proc/{pid}/fd/{fd}")).ok()?.into_os_string().into_string().ok()
-}
-
 /// A copy of the descriptor that process `pid` has on its card.
 // TODO(rusty-bends-overhaul): the copy refers to a card, and it is the only one the process has.
 fn card_of(pid: u32) -> Result<OwnedFd, String> {
     let name = pid.to_string();
-    let dir = std::fs::read_dir(format!("/proc/{pid}/fd")).map_err(|e| format!("files of worker {pid}: {e}"))?;
-    let mut found = dir
-        .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<RawFd>().ok())
-        .filter(|&fd| target(&name, fd).is_some_and(|t| is_card(&t)));
-    let theirs = found.next().ok_or_else(|| format!("worker {pid} has no card open"))?;
+    let found = handles(&name).map_err(|e| format!("files of worker {pid}: {e}"))?;
+    let theirs = found.first().ok_or_else(|| format!("worker {pid} has no card open"))?.0;
     let failed = |what: &str| format!("{what} of worker {pid}: {}", std::io::Error::last_os_error());
     // SAFETY: plain system calls; each result is checked before it becomes an owned descriptor.
     let ours = unsafe {
@@ -163,16 +151,6 @@ fn card_of(pid: u32) -> Result<OwnedFd, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_the_card_itself_is_borrowed() {
-        for yes in ["/dev/accel/accel0", "/dev/accel/accel12", "/dev/hl3"] {
-            assert!(is_card(yes), "{yes}");
-        }
-        for no in ["/dev/accel/accel_controlD0", "/dev/accel/accel", "/dev/hl_controlD0", "/dev/null", "socket:[1]", "/dev/accel/accel0 (deleted)"] {
-            assert!(!is_card(no), "{no}");
-        }
-    }
 
     #[test]
     fn a_worker_without_a_card_lends_nothing_and_is_taken_back() {

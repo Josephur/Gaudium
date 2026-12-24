@@ -217,11 +217,12 @@ pub(super) fn open_compact_session(
 ) -> std::result::Result<DagSession, String> {
     lease.before_program().map_err(|e| e.to_string())?;
     crate::engine::direct_hbm::check_free(dcfg.hbm_bytes.saturating_add(dcfg.shared_bytes))?;
+    use crate::engine::direct_experts::routes::opened;
     let mut session = match firmware {
         Firmware::Staged(root) => super::super::nic_profile::open(&root, super::super::options::Reader::G2r1Reports, dcfg, lease,
             &crate::engine::insight::direct::VerifiedArcs::default()),
-        Firmware::Reports => DagSession::open_compact_mme_reports(dcfg),
-        Firmware::Compact => DagSession::open_compact_mme(dcfg),
+        Firmware::Reports => DagSession::open_compact_mme_reports(dcfg).and_then(opened),
+        Firmware::Compact => DagSession::open_compact_mme(dcfg).and_then(opened),
     }.map_err(|e| format!("open batch SCAL session: {e}"))?;
     if std::thread::available_parallelism().map_or(false, |n| n.get() >= 3) {
         let _ = session.set_completion_spin_limit(std::time::Duration::from_millis(10));
@@ -646,13 +647,18 @@ fn close_batch(
 // TODO(rusty-bends-overhaul): Every admitted row is a real vocabulary ID and
 // the prompt cursor stays inside the lane, including the first prediction.
 pub(super) fn validate_request(prompt: &[i32], p: &GenParams, max_ctx: usize) -> Result<()> {
+    if p.spec_k.is_some() || p.force_draft_k.is_some() {
+        return Err("Qwen4 Direct batch only supports K=0".into());
+    }
+    validate_lane(prompt, p, max_ctx)
+}
+
+/// [`validate_request`] for lanes that may draft.
+pub(super) fn validate_lane(prompt: &[i32], p: &GenParams, max_ctx: usize) -> Result<()> {
     super::super::validate_sampler(p)?;
     let invalid = |id: &i32| !(0..VOCAB as i32).contains(id);
     if prompt.is_empty() || prompt.len() > max_ctx || p.max_new == 0 {
         return Err("Qwen4 batch needs a nonempty prompt within context and a reply budget".into());
-    }
-    if p.spec_k.is_some() || p.force_draft_k.is_some() {
-        return Err("Qwen4 Direct batch only supports K=0".into());
     }
     if p.extra_eos_ids.len() > VOCAB || p.extra_eos_ids.iter().any(invalid)
         || prompt.iter().any(invalid) || p.force_tokens.iter().flatten().any(invalid)

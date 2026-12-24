@@ -26,9 +26,12 @@
 //! the HBM flow and a split over `step_ms`, and leaves out `dev_ms`, `busy_pct`, the gaps and the
 //! host split, which were not measured.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use crate::card_meter::Counted;
 use crate::synapse::graph::GraphBuilder;
 
 /// Gaudi 2 HBM2E bandwidth reference, GB/s (vendor spec sheet figure recorded in the project's
@@ -407,7 +410,87 @@ pub struct StepSample {
     /// Whether the launch call was marked (`dev_ms`, `gap_ms` and the host split are measured).
     /// `false`: only `wall_ms` is a measurement, the other timing fields are unused.
     pub marked: bool,
+    /// `wall_ms` by [`Phase`], where the engine marks what it works on ([`part`]).
+    pub parts: Option<[f64; 4]>,
     pub traffic: Option<Arc<Traffic>>,
+}
+
+/// Where the time of a decode step goes, on the host clock.
+#[derive(Debug, Default)]
+struct Parts {
+    /// The running part, and since when.
+    now: Option<(Phase, Instant)>,
+    spent: [Duration; 4],
+    marked: bool,
+}
+
+thread_local! {
+    /// The step this thread runs. The thread that runs a card also reports its steps, so an
+    /// engine marks what it works on without handing the reporter to every part of itself.
+    static PARTS: RefCell<Parts> = RefCell::default();
+}
+
+/// This thread works on `part` of its step from now on.
+pub(crate) fn part(part: Phase) {
+    PARTS.with_borrow_mut(|p| p.mark(part, Instant::now()));
+}
+
+/// Does `work` as `part` of the step, then goes on with what this thread worked on before.
+pub(crate) fn during<R>(part: Phase, work: impl FnOnce() -> R) -> R {
+    let before = PARTS.with_borrow(|p| p.now.map_or(Phase::Other, |(before, _)| before));
+    self::part(part);
+    let done = work();
+    self::part(before);
+    done
+}
+
+/// `time` of what this thread marked as `from` was spent on `to`: two parts of one submission.
+pub(crate) fn split(from: Phase, to: Phase, time: Duration) {
+    PARTS.with_borrow_mut(|p| p.split(from, to, time, Instant::now()));
+}
+
+/// This thread's steps begin now.
+pub(crate) fn begin_steps() {
+    PARTS.set(Parts { now: Some((Phase::Other, Instant::now())), ..Parts::default() });
+}
+
+/// Whether this thread marked anything of the step it runs.
+pub(crate) fn marked() -> bool {
+    PARTS.with_borrow(|p| p.marked)
+}
+
+/// This thread's step ends now: its split in ms, unless nothing of it was marked.
+pub(crate) fn end_step() -> Option<[f64; 4]> {
+    PARTS.with_borrow_mut(|p| p.step(Instant::now()))
+}
+
+impl Parts {
+    fn mark(&mut self, part: Phase, t: Instant) {
+        if let Some((p, since)) = self.now {
+            self.spent[p as usize] += t.saturating_duration_since(since);
+            self.now = Some((part, t));
+            self.marked = true;
+        }
+    }
+
+    // TODO(rusty-bends-overhaul): moving time between parts keeps their sum.
+    fn split(&mut self, from: Phase, to: Phase, time: Duration, t: Instant) {
+        if let Some((p, _)) = self.now {
+            self.mark(p, t);
+        }
+        let time = time.min(self.spent[from as usize]);
+        self.spent[from as usize] -= time;
+        self.spent[to as usize] += time;
+    }
+
+    // TODO(rusty-bends-overhaul): the parts of a step add up to the time since the step before.
+    fn step(&mut self, t: Instant) -> Option<[f64; 4]> {
+        let marked = self.marked;
+        self.mark(Phase::Other, t);
+        self.marked = false;
+        let spent = std::mem::take(&mut self.spent);
+        marked.then(|| spent.map(|s| s.as_secs_f64() * 1e3))
+    }
 }
 
 const GAP_BINS: usize = 5;
@@ -455,13 +538,66 @@ pub struct StepTimeline {
     /// Running totals at each finished prefill tile, oldest first; the first is the reference
     /// mark at or before `PF_WINDOW_S` before the newest.
     pf_marks: VecDeque<PfMark>,
+    /// What the card counted of the prompt and of the reply.
+    counted: [Traced; 2],
+    /// Whether it counts at all, and why not.
+    counts: bool,
+    uncounted: Option<String>,
+    /// Steps, ms and split of all steps whose engine marked them.
+    all: Option<(u64, f64, [f64; 4])>,
+    /// The request has ended.
+    over: bool,
     last_emit_s: Option<f64>,
     block: String,
 }
 
+/// The counts of a part of a request: all of them, and the newest window's.
+#[derive(Debug, Default)]
+struct Traced {
+    all: Counted,
+    newest: Option<Counted>,
+}
+
+impl Traced {
+    fn add(&mut self, c: Counted) {
+        self.all.add(&c);
+        self.newest = Some(c);
+    }
+}
+
+const COUNTED: &str = "counted at two of the card's twelve memory controllers, which share it evenly";
+const NOT_YET: &str = "the first count ends 0.1 s after the first token";
+
+/// The `hbm` object of counted traffic.
+fn counted_hbm(c: &Counted, of_reply: bool) -> String {
+    let rate = |bytes: f64| jnum(bytes / c.secs / 1e9, 1);
+    let what = if !of_reply {
+        format!("\"tiles\":{}", c.tiles)
+    } else if c.tiles == 0 && c.steps > 0 {
+        format!("\"gb_per_step\":{}", jnum(c.bytes() / c.steps as f64 / 1e9, 4))
+    } else {
+        // a window that also read prompt rows does not say what a step moves
+        "\"gb_per_step\":null".into()
+    };
+    format!(
+        "{{\"gbps\":{},\"read_gbps\":{},\"write_gbps\":{},{what},\"window_ms\":{},\"peak_gbps\":{}}}",
+        rate(c.bytes()),
+        rate(c.read),
+        rate(c.written),
+        jnum(c.secs * 1e3, 1),
+        jnum(HBM_PEAK_GBPS, 0),
+    )
+}
+
 impl StepTimeline {
+    /// A request begins. (Whether its card counts is not the request's.)
     pub fn reset(&mut self) {
-        *self = Self::default();
+        *self = Self { counts: self.counts, uncounted: self.uncounted.take(), ..Self::default() };
+    }
+
+    /// Whether the card counts, or says why it does not.
+    pub(crate) fn counts(&self) -> bool {
+        self.counts
     }
 
     pub fn steps(&self) -> u64 {
@@ -501,10 +637,34 @@ impl StepTimeline {
     pub fn add(&mut self, s: StepSample) {
         let t = s.t_s;
         self.steps += 1;
+        if let Some(p) = &s.parts {
+            let (n, ms, all) = self.all.get_or_insert_default();
+            *n += 1;
+            *ms += s.wall_ms;
+            all.iter_mut().zip(p).for_each(|(slot, ms)| *slot += ms);
+        }
         self.win.push_back(s);
         while self.win.len() > 2 && self.win.front().is_some_and(|f| f.t_s < t - 1.0) {
             self.win.pop_front();
         }
+    }
+
+    /// What the card counted since the last call, of the prompt or of the reply.
+    pub(crate) fn counted(&mut self, of_reply: bool, c: Counted) {
+        self.counted[usize::from(of_reply)].add(c);
+        self.last_emit_s = None;
+    }
+
+    /// This request's card counts, or `why` it does not.
+    pub(crate) fn counting(&mut self, why: Option<&str>) {
+        self.counts = true;
+        self.uncounted = why.map(str::to_string);
+    }
+
+    /// The request has ended: the block describes all of its reply from now on.
+    pub fn finish(&mut self) {
+        self.over = true;
+        self.last_emit_s = None;
     }
 
     /// The `profile` JSON object over the window; rebuilt at most every 0.5 s.
@@ -531,12 +691,37 @@ impl StepTimeline {
             }
         }
         self.last_emit_s = Some(now_s);
+        let mut j = format!("{{\"level\":0,\"phase\":\"{phase}\"");
+        self.push_steps(&mut j);
+        // TODO(rusty-bends-overhaul): where a card counts, no step's time stands without its traffic
+        // or the reason why that is missing.
+        let not_yet = (self.counts && self.steps > 0).then_some(NOT_YET);
+        if let (None, Some(why)) = (self.newest(true), self.uncounted.as_deref().or(not_yet)) {
+            j.push_str(&format!(",\"hbm_why\":{}", crate::json::quote_json(why)));
+        }
+        if self.pf_ms > 0.0 {
+            self.push_prefill(&mut j);
+        }
+        j.push('}');
+        self.block = j;
+        true
+    }
+
+    /// What the card counted, as the block shows it: the newest window, or all of an ended request.
+    fn newest(&self, of_reply: bool) -> Option<Counted> {
+        let t = &self.counted[usize::from(of_reply)];
+        if self.over { t.newest.map(|_| t.all) } else { t.newest }
+    }
+
+    /// The decode steps of the window: their time, the HBM flow and the split by phase.
+    fn push_steps(&self, j: &mut String) {
         let (mut dev, mut wall, mut by, mut fl) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
         let (mut enq, mut lau, mut wai) = (0.0f64, 0.0f64, 0.0f64);
         let (mut gap, mut gmax) = (0.0f64, 0.0f64);
-        let (mut n, mut gn, mut nm) = (0u64, 0u64, 0u64);
+        let (mut n, mut gn, mut nm, mut np) = (0u64, 0u64, 0u64, 0u64);
         let mut hist = [0u64; GAP_BINS];
         let mut ph = [0.0f64; 4];
+        let mut own = [0.0f64; 4];
         let mut kb = [0.0f64; 4];
         for s in &self.win {
             if s.wall_ms <= 0.0 {
@@ -557,6 +742,10 @@ impl StepTimeline {
                     hist[gap_bin(g)] += 1;
                 }
             }
+            if let Some(p) = &s.parts {
+                np += 1;
+                own.iter_mut().zip(p).for_each(|(slot, ms)| *slot += ms);
+            }
             if let Some(tr) = &s.traffic {
                 let tb = tr.total().max(1.0);
                 by += tr.total();
@@ -574,129 +763,169 @@ impl StepTimeline {
         }
         // device timing is reported only when every launch of the window was marked
         let timed = n > 0 && nm == n;
-        let mut j = format!("{{\"level\":0,\"phase\":\"{phase}\"");
-        if n > 0 && wall > 0.0 {
-            let nf = n as f64;
+        // the split the engine marked itself; an ended request's block is about all of its steps
+        let split = n > 0 && np == n;
+        if let (true, Some((steps, ms, parts))) = (split && self.over, &self.all) {
+            (n, wall, own) = (*steps, *ms, *parts);
+        }
+        if n == 0 || wall <= 0.0 {
+            return;
+        }
+        let nf = n as f64;
+        j.push_str(&format!(
+            ",\"window_steps\":{n},\"step_ms\":{}",
+            jnum(wall / nf, 3)
+        ));
+        if split {
+            dev = own[Phase::Verify as usize] + own[Phase::Draft as usize];
+        }
+        if timed || split {
+            let busy = (dev / wall).min(1.0);
             j.push_str(&format!(
-                ",\"window_steps\":{n},\"step_ms\":{}",
-                jnum(wall / nf, 3)
+                ",\"dev_ms\":{},\"busy_pct\":{},\"idle_pct\":{}",
+                jnum(dev / nf, 3),
+                jnum(100.0 * busy, 2),
+                jnum(100.0 * (1.0 - busy), 2),
             ));
-            if timed {
-                let busy = (dev / wall).min(1.0);
+        }
+        if timed {
+            j.push_str(&format!(
+                ",\"gap_ms_mean\":{},\"gap_ms_max\":{},\"gap_hist\":[{},{},{},{},{}]",
+                jnum(if gn > 0 { gap / gn as f64 } else { 0.0 }, 4),
+                jnum(gmax, 4),
+                hist[0],
+                hist[1],
+                hist[2],
+                hist[3],
+                hist[4],
+            ));
+            j.push_str(&format!(
+                ",\"host\":{{\"enqueue_us\":{},\"launch_us\":{},\"wait_ms\":{}}}",
+                jnum(enq / nf, 1),
+                jnum(lau / nf, 1),
+                jnum(wai / nf, 3),
+            ));
+        }
+        let wall_s = wall / 1e3;
+        if let Some(c) = self.newest(true) {
+            j.push_str(&format!(",\"hbm\":{},\"hbm_basis\":\"{COUNTED}\"", counted_hbm(&c, true)));
+        } else if by > 0.0 {
+            j.push_str(&format!(
+                ",\"hbm\":{{\"gbps\":{},\"gb_per_step\":{}",
+                jnum(by / wall_s / 1e9, 1),
+                jnum(by / nf / 1e9, 4),
+            ));
+            if timed && dev > 0.0 {
                 j.push_str(&format!(
-                    ",\"dev_ms\":{},\"busy_pct\":{},\"idle_pct\":{}",
-                    jnum(dev / nf, 3),
-                    jnum(100.0 * busy, 2),
-                    jnum(100.0 * (1.0 - busy), 2),
-                ));
-                j.push_str(&format!(
-                    ",\"gap_ms_mean\":{},\"gap_ms_max\":{},\"gap_hist\":[{},{},{},{},{}]",
-                    jnum(if gn > 0 { gap / gn as f64 } else { 0.0 }, 4),
-                    jnum(gmax, 4),
-                    hist[0],
-                    hist[1],
-                    hist[2],
-                    hist[3],
-                    hist[4],
-                ));
-                j.push_str(&format!(
-                    ",\"host\":{{\"enqueue_us\":{},\"launch_us\":{},\"wait_ms\":{}}}",
-                    jnum(enq / nf, 1),
-                    jnum(lau / nf, 1),
-                    jnum(wai / nf, 3),
+                    ",\"gbps_busy\":{}",
+                    jnum(by / (dev / 1e3) / 1e9, 1)
                 ));
             }
-            if by > 0.0 {
-                let wall_s = wall / 1e3;
+            for (k, name) in KIND_NAMES.iter().enumerate() {
                 j.push_str(&format!(
-                    ",\"hbm\":{{\"gbps\":{},\"gb_per_step\":{}",
-                    jnum(by / wall_s / 1e9, 1),
-                    jnum(by / nf / 1e9, 4),
+                    ",\"{name}_gbps\":{}",
+                    jnum(kb[k] / wall_s / 1e9, 1)
                 ));
-                if timed && dev > 0.0 {
-                    j.push_str(&format!(
-                        ",\"gbps_busy\":{}",
-                        jnum(by / (dev / 1e3) / 1e9, 1)
-                    ));
-                }
-                for (k, name) in KIND_NAMES.iter().enumerate() {
-                    j.push_str(&format!(
-                        ",\"{name}_gbps\":{}",
-                        jnum(kb[k] / wall_s / 1e9, 1)
-                    ));
-                }
-                j.push_str(&format!(",\"peak_gbps\":{}}}", jnum(HBM_PEAK_GBPS, 0)));
-                j.push_str(&format!(",\"tflops\":{}", jnum(fl / wall_s / 1e12, 2)));
-                j.push_str(",\"split_ms\":{");
-                for (p, name) in PHASE_NAMES.iter().enumerate() {
-                    if p > 0 {
-                        j.push(',');
-                    }
-                    j.push_str(&format!("\"{name}\":{}", jnum(ph[p] / nf, 3)));
-                }
-                j.push_str(if timed {
-                    "},\"split_basis\":\"dev_ms x share of the step's modelled HBM bytes\""
-                } else {
-                    "},\"split_basis\":\"step_ms x share of the step's modelled HBM bytes \
-                     (device time not measured for these launches)\""
-                });
             }
-            j.push_str(if timed {
-                ",\"timing_basis\":\"host clock: dev_ms = launch call entered to tokens on the \
-                 host (upper bound of device time), gap = tokens on the host to the next launch \
-                 call\""
+            j.push_str(&format!(",\"peak_gbps\":{}}}", jnum(HBM_PEAK_GBPS, 0)));
+        }
+        if by > 0.0 {
+            j.push_str(&format!(",\"tflops\":{}", jnum(fl / wall_s / 1e12, 2)));
+        }
+        if split || by > 0.0 {
+            j.push_str(",\"split_ms\":{");
+            for (p, name) in PHASE_NAMES.iter().enumerate() {
+                if p > 0 {
+                    j.push(',');
+                }
+                let ms = if split { own[p] } else { ph[p] };
+                j.push_str(&format!("\"{name}\":{}", jnum(ms / nf, 3)));
+            }
+            j.push_str(if split {
+                "},\"split_basis\":\"host clock: the time the host waited for the model's programs \
+                 (verify) and the drafter's (drafts), the time it took to choose the tokens \
+                 (readout) and everything else (other: uploads, prompts of other requests)\""
+            } else if timed {
+                "},\"split_basis\":\"dev_ms x share of the step's modelled HBM bytes\""
             } else {
-                ",\"timing_basis\":\"host clock: step_ms = interval between consecutive \
-                 launches' tokens reaching the host; the launch calls are not marked, so device \
-                 time, idle gaps and the host split are not reported\""
+                "},\"split_basis\":\"step_ms x share of the step's modelled HBM bytes \
+                 (device time not measured for these launches)\""
             });
         }
-        if self.pf_ms > 0.0 {
-            let s = self.pf_ms / 1e3;
+        j.push_str(if split {
+            ",\"timing_basis\":\"host clock: step_ms = interval between the ends of consecutive \
+             steps, dev_ms = its part in which the host waited for the card's programs (upper \
+             bound of device time)\""
+        } else if timed {
+            ",\"timing_basis\":\"host clock: dev_ms = launch call entered to tokens on the \
+             host (upper bound of device time), gap = tokens on the host to the next launch \
+             call\""
+        } else {
+            ",\"timing_basis\":\"host clock: step_ms = interval between consecutive \
+             launches' tokens reaching the host; the launch calls are not marked, so device \
+             time, idle gaps and the host split are not reported\""
+        });
+    }
+
+    /// The request's prompt: the running average of its traffic and the newest window's.
+    fn push_prefill(&self, j: &mut String) {
+        let counted = &self.counted[0];
+        if let Some(c) = &counted.newest {
+            let all = &counted.all;
             j.push_str(&format!(
-                ",\"prefill\":{{\"ms\":{},\"gb\":{},\"gbps\":{},\"tflops\":{},\"launches\":{}",
+                ",\"prefill\":{{\"ms\":{},\"gb\":{},\"gbps\":{},\"launches\":{},\"basis\":\"{COUNTED}\",\"hbm\":{}}}",
                 jnum(self.pf_ms, 1),
-                jnum(self.pf_bytes / 1e9, 3),
-                jnum(self.pf_bytes / s / 1e9, 1),
-                jnum(self.pf_flops / s / 1e12, 2),
-                self.pf_launches,
+                jnum(all.bytes() / 1e9, 3),
+                jnum(all.bytes() / all.secs / 1e9, 1),
+                all.tiles,
+                counted_hbm(c, false),
             ));
-            if self.pf_bytes > 0.0 {
-                // running average by data kind (sums to `gbps`)
+            return;
+        }
+        if self.counts && self.pf_launches == 0 {
+            return;
+        }
+        let s = self.pf_ms / 1e3;
+        j.push_str(&format!(
+            ",\"prefill\":{{\"ms\":{},\"gb\":{},\"gbps\":{},\"tflops\":{},\"launches\":{}",
+            jnum(self.pf_ms, 1),
+            jnum(self.pf_bytes / 1e9, 3),
+            jnum(self.pf_bytes / s / 1e9, 1),
+            jnum(self.pf_flops / s / 1e12, 2),
+            self.pf_launches,
+        ));
+        if self.pf_bytes > 0.0 {
+            // running average by data kind (sums to `gbps`)
+            for (k, name) in KIND_NAMES.iter().enumerate() {
+                j.push_str(&format!(
+                    ",\"{name}_gbps\":{}",
+                    jnum(self.pf_kind[k] / s / 1e9, 1)
+                ));
+            }
+        }
+        if let (Some(a), Some(b)) = (self.pf_marks.front(), self.pf_marks.back()) {
+            let dt = b.0 - a.0;
+            if self.pf_marks.len() >= 2 && dt > 0.0 {
+                // the tiles that finished in about the last second
+                let kb: [f64; 4] = std::array::from_fn(|k| b.1[k] - a.1[k]);
+                let tot: f64 = kb.iter().sum();
+                j.push_str(&format!(
+                    ",\"hbm\":{{\"gbps\":{},\"window_ms\":{},\"tiles\":{}",
+                    jnum(tot / dt / 1e9, 1),
+                    jnum(dt * 1e3, 1),
+                    self.pf_marks.len() - 1,
+                ));
                 for (k, name) in KIND_NAMES.iter().enumerate() {
-                    j.push_str(&format!(
-                        ",\"{name}_gbps\":{}",
-                        jnum(self.pf_kind[k] / s / 1e9, 1)
-                    ));
+                    j.push_str(&format!(",\"{name}_gbps\":{}", jnum(kb[k] / dt / 1e9, 1)));
                 }
+                j.push_str(&format!(
+                    ",\"tflops\":{},\"peak_gbps\":{}}}",
+                    jnum((b.2 - a.2) / dt / 1e12, 2),
+                    jnum(HBM_PEAK_GBPS, 0)
+                ));
             }
-            if let (Some(a), Some(b)) = (self.pf_marks.front(), self.pf_marks.back()) {
-                let dt = b.0 - a.0;
-                if self.pf_marks.len() >= 2 && dt > 0.0 {
-                    // the tiles that finished in about the last second
-                    let kb: [f64; 4] = std::array::from_fn(|k| b.1[k] - a.1[k]);
-                    let tot: f64 = kb.iter().sum();
-                    j.push_str(&format!(
-                        ",\"hbm\":{{\"gbps\":{},\"window_ms\":{},\"tiles\":{}",
-                        jnum(tot / dt / 1e9, 1),
-                        jnum(dt * 1e3, 1),
-                        self.pf_marks.len() - 1,
-                    ));
-                    for (k, name) in KIND_NAMES.iter().enumerate() {
-                        j.push_str(&format!(",\"{name}_gbps\":{}", jnum(kb[k] / dt / 1e9, 1)));
-                    }
-                    j.push_str(&format!(
-                        ",\"tflops\":{},\"peak_gbps\":{}}}",
-                        jnum((b.2 - a.2) / dt / 1e12, 2),
-                        jnum(HBM_PEAK_GBPS, 0)
-                    ));
-                }
-            }
-            j.push('}');
         }
         j.push('}');
-        self.block = j;
-        true
     }
 }
 
@@ -823,6 +1052,7 @@ mod tests {
                 launch_us: 40.0,
                 wait_ms: 8.9,
                 marked: true,
+                parts: None,
                 traffic: Some(Arc::clone(&tr)),
             });
         }
@@ -873,6 +1103,7 @@ mod tests {
                 launch_us: 0.0,
                 wait_ms: 0.0,
                 marked: false,
+                parts: None,
                 traffic: Some(Arc::clone(&tr)),
             });
         }
@@ -1087,6 +1318,7 @@ mod tests {
                 launch_us: 30.0,
                 wait_ms: 18.9,
                 marked: true,
+                parts: None,
                 traffic: None,
             });
         }
@@ -1095,5 +1327,94 @@ mod tests {
         assert!(v.get("hbm").is_none());
         assert!(v.get("split_ms").is_none());
         assert!(v.get("prefill").is_none());
+    }
+
+    fn at(t_s: f64, wall_ms: f64, parts: Option<[f64; 4]>) -> StepSample {
+        StepSample { t_s, wall_ms, dev_ms: 0.0, gap_ms: None, enqueue_us: 0.0, launch_us: 0.0, wait_ms: 0.0, marked: false, parts, traffic: None }
+    }
+
+    #[test]
+    fn a_step_is_split_by_what_its_thread_marked() {
+        let ms = Duration::from_millis;
+        let nap = std::thread::sleep;
+        part(Phase::Verify);
+        assert_eq!(end_step(), None, "marks before the first token are no step's");
+        begin_steps();
+        assert_eq!(end_step(), None, "nothing was marked");
+        part(Phase::Verify);
+        nap(ms(4));
+        // a millisecond of that submission was the drafter's
+        split(Phase::Verify, Phase::Draft, ms(1));
+        assert_eq!(during(Phase::Readout, || { nap(ms(2)); 7 }), 7);
+        part(Phase::Other);
+        let [verify, drafts, readout, other] = end_step().unwrap();
+        assert!(verify >= 3.0 && drafts == 1.0 && readout >= 2.0 && other >= 0.0, "{verify} {drafts} {readout} {other}");
+        assert_eq!(end_step(), None, "the next step begins with nothing");
+        // never more than there was
+        part(Phase::Draft);
+        part(Phase::Other);
+        split(Phase::Draft, Phase::Other, ms(60_000));
+        assert_eq!(end_step().unwrap()[Phase::Draft as usize], 0.0);
+    }
+
+    #[test]
+    fn a_card_that_counts_replaces_the_model_and_its_split() {
+        let mut tl = StepTimeline::default();
+        tl.counting(None);
+        let f = |v: &json::JsonValue, k: &str| v.get(k).and_then(|x| x.as_f64());
+        let count = |secs, read, written, steps, tiles| Counted { secs, read, written, steps, tiles };
+        // the prompt: two windows, of which the entry shows the newest beside all of them
+        tl.counted(false, count(1.0, 90e9, 10e9, 0, 8));
+        tl.counted(false, count(0.5, 40e9, 10e9, 0, 4));
+        tl.prefill_done(1500.0);
+        let v = json::parse_json(tl.block(1.5, "decode")).unwrap();
+        let p = v.get("prefill").unwrap();
+        assert_eq!((f(p, "gb"), f(p, "gbps"), f(p, "launches")), (Some(150.0), Some(100.0), Some(12.0)));
+        assert_eq!(f(p.get("hbm").unwrap(), "gbps"), Some(100.0));
+        assert!(["hbm", "step_ms", "hbm_why"].iter().all(|k| v.get(k).is_none()), "no step ended yet");
+        // the reply: steps of 10 ms, half of them the model's
+        for i in 1..=100u32 {
+            tl.add(at(1.5 + f64::from(i) * 0.01, 10.0, Some([5.0, 2.0, 1.0, 2.0])));
+        }
+        let v = json::parse_json(tl.block(2.5, "decode")).unwrap();
+        assert_eq!((f(&v, "step_ms"), v.get("hbm_why").and_then(|x| x.as_str())), (Some(10.0), Some(NOT_YET)));
+        tl.counted(true, count(0.1, 9e9, 1e9, 10, 0));
+        tl.counted(true, count(0.9, 162e9, 18e9, 90, 0));
+        let v = json::parse_json(tl.block(2.5, "decode")).unwrap();
+        let hbm = v.get("hbm").unwrap();
+        assert_eq!((f(hbm, "gbps"), f(hbm, "read_gbps"), f(hbm, "gb_per_step")), (Some(200.0), Some(180.0), Some(2.0)));
+        assert_eq!(v.get("hbm_basis").and_then(|x| x.as_str()), Some(COUNTED));
+        assert!(v.get("hbm_why").is_none());
+        assert_eq!((f(&v, "dev_ms"), f(&v, "busy_pct")), (Some(7.0), Some(70.0)));
+        let split = v.get("split_ms").unwrap();
+        assert_eq!(PHASE_NAMES.map(|p| f(split, p).unwrap()), [5.0, 2.0, 1.0, 2.0]);
+        assert!(v.get("split_basis").and_then(|x| x.as_str()).unwrap().starts_with("host clock"));
+        // an ended request shows all of its reply
+        tl.add(at(2.52, 20.0, Some([15.0, 2.0, 1.0, 2.0])));
+        tl.finish();
+        let v = json::parse_json(tl.block(2.52, "decode")).unwrap();
+        assert_eq!(f(v.get("hbm").unwrap(), "gbps"), Some(190.0));
+        assert_eq!(v.get("window_steps").and_then(|x| x.as_u64()), Some(101));
+        // a lane read prompt rows meanwhile: the window does not say what a step moves
+        tl.reset();
+        assert!(tl.counts());
+        tl.add(at(1.0, 10.0, None));
+        tl.counted(true, count(1.0, 1e9, 1e9, 50, 1));
+        let v = json::parse_json(tl.block(1.0, "decode")).unwrap();
+        assert_eq!(v.get("hbm").unwrap().get("gb_per_step"), Some(&json::JsonValue::Null));
+        assert!(v.get("split_ms").is_none() && v.get("busy_pct").is_none(), "that engine marks nothing");
+    }
+
+    #[test]
+    fn a_card_that_does_not_count_says_why() {
+        let mut tl = StepTimeline::default();
+        tl.counting(Some("the \"driver\" does not"));
+        tl.reset();
+        tl.add(at(1.0, 10.0, None));
+        tl.prefill_done(5.0);
+        let v = json::parse_json(tl.block(1.0, "decode")).unwrap();
+        assert_eq!(v.get("hbm_why").and_then(|x| x.as_str()), Some("the \"driver\" does not"));
+        assert!(v.get("hbm").is_none() && v.get("prefill").is_none());
+        assert_eq!(v.get("step_ms").and_then(|x| x.as_f64()), Some(10.0));
     }
 }

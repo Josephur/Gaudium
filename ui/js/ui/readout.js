@@ -4,10 +4,11 @@
 import { html, cx } from './h.js';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { methodInfo, familyAt, familyName, fmt1, fmt2, fmtInt, fmtMs, fmtPct, fmtGBs, reuseSource, waterfallSummary, noStepRecord } from '../lib/stats.js';
+import { HBM_SPEC, hbmLine, stepParts, splitBasis } from '../lib/profile.js';
 import { queueLine, busyInfo, telemetryLine } from '../lib/card.js';
 import { placementOf, isSpeculative, mtpHeadLabel } from '../lib/model.js';
 
-const HBM_SPEC = 2450, HBM_BEST = 2240;   // GB/s: Gaudi 2 HBM2E spec (tier B) and the best measured on this card (docs/profiling.md)
+const HBM_BEST = 2240;   // GB/s: the best measured on this card (docs/profiling.md)
 
 function cssVar(el, name) { return getComputedStyle(el).getPropertyValue(name).trim() || '#888'; }
 
@@ -178,11 +179,10 @@ export function Readout({ mode, st, info, switchStep, rec, steps, sampling, note
   const spec = isSpeculative(info, st, sec);
   const hostRows = sec && sec.moe && sec.moe.hostWork ? sec.moe.hostRowsPerStep : null;
   const prof = rec && rec.profile;
-  const hbm = prof && prof.hbm;
-  const split = prof && prof.split_ms;
+  const hbm = hbmLine(prof, mode === 'live');
+  const split = stepParts(prof);
   const stepMs = (prof && prof.step_ms) || st.msPerStep;
-  const idle = prof && prof.step_ms && prof.dev_ms ? Math.max(0, prof.step_ms - prof.dev_ms) : 0;
-  const parts = split ? [['verify', split.verify, 'var(--seg1)'], ['drafts', split.drafts, 'var(--seg2)'], ['readout', split.readout, 'var(--seg3)'], ['other', (split.other || 0) + idle, 'var(--seg4)']] : null;
+  const parts = split ? [['verify', split.verify, 'var(--seg1)'], ['drafts', split.drafts, 'var(--seg2)'], ['readout', split.readout, 'var(--seg3)'], ['other', split.other, 'var(--seg4)']] : null;
   // live: the legend's line is there from the start (dashes until the profile arrives), so the box does not grow when it lands
   const legend = parts || (mode === 'live' ? [['verify', null, 'var(--seg1)'], ['drafts', null, 'var(--seg2)'], ['readout', null, 'var(--seg3)'], ['other', null, 'var(--seg4)']] : null);
   const samp = sampling || {};
@@ -207,12 +207,12 @@ export function Readout({ mode, st, info, switchStep, rec, steps, sampling, note
     </div>` : null}
     <div class="ro-bars">
       <div class="ro-bar">
-        <div class="k" title="Modelled HBM traffic of the card's decode launches (docs/profiling.md). With several lanes busy it is the whole card's: every busy lane's steps together."><span>HBM flow ${hbm ? html`<b>${fmtGBs(hbm.gbps)}</b>` : '–'}</span><span>${hbm ? `${Math.round((100 * hbm.gbps) / HBM_SPEC)}% of 2.45 TB/s · ${fmt1(hbm.gb_per_step)} GB/step` : (mode === 'live' ? 'waiting for the profile' : 'no profile recorded')}</span></div>
-        <div class="meter" title="dashed line: 2.24 TB/s, the best measured on this card"><div class="fill" style=${`width:${hbm ? Math.min(100, (100 * hbm.gbps) / HBM_SPEC) : 0}%`}></div><div class="tick" style=${`left:${(100 * HBM_BEST) / HBM_SPEC}%`}></div></div>
+        <div class=${cx('k', hbm.gbps == null && 'why')} title=${hbm.title}><span>HBM flow <b>${fmtGBs(hbm.gbps)}</b></span><span>${hbm.text}</span></div>
+        <div class="meter" title="dashed line: 2.24 TB/s, the best measured on this card"><div class="fill" style=${`width:${hbm.gbps == null ? 0 : Math.min(100, (100 * hbm.gbps) / HBM_SPEC)}%`}></div><div class="tick" style=${`left:${(100 * HBM_BEST) / HBM_SPEC}%`}></div></div>
       </div>
       <div class="ro-bar">
-        <div class="k"><span>one step <b>${stepMs ? `${fmt2(stepMs)} ms` : '–'}</b></span><span>${prof && prof.busy_pct != null ? `device busy ${fmt1(prof.busy_pct)}%` : ''}</span></div>
-        <div class="segbar" role="img" aria-label="Step split">${parts ? parts.map(([k, v, c]) => html`<div style=${`flex-grow:${Math.max(0.0001, v || 0)};background:${c}`} title=${`${k} ${fmt2(v)} ms`}></div>`) : html`<div style="flex-grow:1;background:var(--sunk)"></div>`}</div>
+        <div class="k" title=${(prof && prof.timing_basis) || ''}><span>one step <b>${stepMs ? `${fmt2(stepMs)} ms` : '–'}</b></span><span>${prof && prof.busy_pct != null ? `device busy ${fmt1(prof.busy_pct)}%` : ''}</span></div>
+        <div class="segbar" role="img" aria-label="Step split" title=${(prof && prof.split_basis) || ''}>${parts ? parts.map(([k, v, c]) => html`<div style=${`flex-grow:${Math.max(0.0001, v || 0)};background:${c}`} title=${`${k} ${fmt2(v)} ms`}></div>`) : html`<div style="flex-grow:1;background:var(--sunk)"></div>`}</div>
         ${legend ? html`<div class="seg-legend">${legend.map(([k, v, c]) => html`<span><i style=${`background:${c}`}></i>${k} ${fmt1(v)}</span>`)}</div>` : null}
       </div>
     </div>
@@ -226,7 +226,7 @@ export function Readout({ mode, st, info, switchStep, rec, steps, sampling, note
       <span><b>${fmtInt(st.launches)}</b> launches${st.msPerStep ? ` · ${fmt1(st.msPerStep)} ms each` : ''}</span>
       ${st.vision ? html`<span title=${visionTitle(st.vision)}>${visionText(st.vision)}</span>` : st.vitMs ? html`<span>vision tower ${fmtMs(st.vitMs)}</span>` : null}
       ${tl ? html`<span class="ro-card" title=${tl.title}>${tl.text}</span>` : null}
-      ${prof && prof.split_basis && mode === 'past' ? html`<span title=${prof.split_basis}>split: modelled from HBM bytes</span>` : null}
+      ${prof && prof.split_basis && mode === 'past' ? html`<span title=${prof.split_basis}>${splitBasis(prof)}</span>` : null}
     </div>
     ${cover ? html`<div class="ro-cover">${cover}</div>` : null}
   </section>`;

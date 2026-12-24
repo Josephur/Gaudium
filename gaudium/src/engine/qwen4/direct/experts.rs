@@ -503,6 +503,7 @@ mod tests {
             w3: take(256 * (2 << 20)),
             scales: None,
             real_rows: None,
+            rows_from: None,
             own: Buffers::cut(pass, false, take(pass.scratch(false))).unwrap(),
             lines: None,
         };

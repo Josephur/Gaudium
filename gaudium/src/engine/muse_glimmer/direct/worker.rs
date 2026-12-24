@@ -14,14 +14,14 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use super::batch::BatchLaneServer;
-use crate::engine::direct_batch_worker::{self, BatchLaneAdmit, BatchLaneStepResult, WorkerProfile};
+use crate::engine::direct_batch_worker::{self, BatchLaneAdmit, BatchLaneStepResult, Environment, Features, WorkerProfile};
 
 const BATCH: WorkerProfile = WorkerProfile {
     version: u64::from_le_bytes(*b"MGBDRAW1"),
     worker_arg: "--mg-direct-worker",
     long_name: "Muse Glimmer Direct batch",
     short_name: "Muse Glimmer",
-    stock_environment: true,
+    environment: Environment::Stock,
     predicted_position: false,
     dense_conversion: true,
 };
@@ -39,8 +39,40 @@ impl direct_batch_worker::LaneServer for BatchLaneServer {
         self.prefix_stats_of(lane)
     }
 
+    fn image_input(&self) -> Option<(&VisionSpec, ImageLimits)> {
+        self.images().map(|p| (&p.spec, p.limits))
+    }
+
+    fn set_images(&mut self, lane: usize, images: Vec<PreparedImage>) {
+        self.bring_images(lane, images);
+    }
+
+    fn vision_report(&mut self) -> Option<VisionReport> {
+        self.vision_report_of(0)
+    }
+
+    fn vision_report_of(&mut self, lane: usize) -> Option<VisionReport> {
+        self.images()?.inputs.lane(lane).report()
+    }
+
     fn clear_all(&mut self) {
         self.clear_all();
+    }
+
+    fn steer_digest(&self) -> Option<[u64; 2]> {
+        self.steer_digest()
+    }
+
+    fn check_healthy(&self) -> Reply<()> {
+        self.check_healthy()
+    }
+
+    fn set_steer_dose_next(&mut self, lane: usize, dose: f32) -> Reply<()> {
+        self.set_steer_dose_next(lane, dose)
+    }
+
+    fn set_steer_dose_live(&mut self, lane: usize, dose: f32) -> Reply<()> {
+        self.set_steer_dose_live(lane, dose)
     }
 
     fn idle(&mut self, stop: &mut dyn FnMut() -> bool) -> Reply<()> {
@@ -82,7 +114,7 @@ use crate::{
     model_spec::ModelSpec,
     nic::insight::InsightTap,
     verified::VisDevice,
-    vision::{preprocess::PreparedImage, VisionSpec},
+    vision::{preprocess::PreparedImage, VisionReport, VisionSpec},
 };
 use std::{
     fs::File,
@@ -91,7 +123,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -140,7 +172,10 @@ const P_PICK: u8 = 28;
 const LAUNCH: u8 = 29;
 /// Child to parent, for a request that shows its drafts: the block the next pass verifies.
 const VERIFYING: u8 = 30;
-const VERSION: u64 = u64::from_le_bytes(*b"MGOWNERH");
+/// Parent to child: manual activation steering dose (`f32` bits), sent before `GENERATE` or live
+/// during a request when `POST /gaudium/patch` updates the dose.
+const STEER_DOSE: u8 = 31;
+const VERSION: u64 = u64::from_le_bytes(*b"MGOWNERI");
 /// Longest error text a DFusion refusal may carry.
 const MAX_FAIL_TEXT: usize = 1024;
 const H6_PATH: &str = "/proc/self/fd/1";
@@ -368,8 +403,11 @@ struct Proxy {
     drafter: Drafter,
     ledger: [u64; 5],
     prefix: Option<PrefixStats>,
+    vision: Option<VisionReport>,
     /// Whether the child bound the shared taps (one lane only).
     tapped: bool,
+    /// Optional steering control when `--steer` was loaded for this model.
+    steer: Option<Arc<crate::steer::Steering>>,
     /// The live numbers of its requests.
     feed: Feed,
     teardown: Teardown,
@@ -398,10 +436,10 @@ pub(crate) fn start_with_grant(
     if cfg.lanes > 1 {
         // (the worker keeps the positions it is told)
         let cfg = &super::engine::kept_config(cfg, false)?;
-        return direct_batch_worker::start_with_grant(BATCH, cfg, h6, None, grant, |cfg, lanes| {
-            let (report, total) = super::batch::plan_report_batch_mode(
-                lanes as u32, cfg.max_ctx as u32, spec.fp8_weights, crate::engine::direct_lanes::LaneKeep::of(cfg, crate::engine::qwen3::KV_CHUNK),
-            )?;
+        crate::nic::options::untapped_reason_allowing_steer(BATCH.long_name, "its step taps are not wired yet")?;
+        let features = Features { vision: super::engine::image_spec(cfg, &spec), lanes_media: true, ..Default::default() };
+        return direct_batch_worker::start_featured(BATCH, cfg, h6, features, grant, |cfg, _| {
+            let (report, total) = super::batch::LaneLoad::of(cfg)?.report()?;
             Ok((spec, report, total))
         });
     }
@@ -412,8 +450,10 @@ pub(crate) fn start_with_grant(
     let ask = taps::Ask::selected(plan.as_ref(), cfg.probes_file.as_deref())
         .map_err(|e| e.to_string())?;
     let park = super::engine::park_for(cfg, nic.is_some())?;
+    let steer_plan = super::engine::steer_plan_of(cfg)?;
+    let steer = steer_plan.as_ref().map(|s| Arc::clone(&s.steering));
     let (mem_report, planned_total): (crate::engine::mem_report::MemReport, u64) =
-        super::engine::plan_report_for(
+        super::engine::plan_report_for_steer(
             drafter,
             spec.fp8_weights,
             plan.as_ref(),
@@ -421,6 +461,7 @@ pub(crate) fn start_with_grant(
             super::prompt::slots(cfg),
             park.as_ref(),
             cfg.max_ctx.min(u64::from(super::MAX_CTX)) as u32,
+            steer_plan.as_ref().map(|s| s.layer),
         )?;
     if !mem_report.matches_plan(planned_total) {
         return Err("Muse Glimmer Direct memory plan does not match its layout total".into());
@@ -464,7 +505,9 @@ pub(crate) fn start_with_grant(
         drafter,
         ledger: [0; 5],
         prefix: None,
+        vision: None,
         tapped: plan.is_some(),
+        steer,
         feed: Feed::new(LABEL),
         teardown,
         broken: false,
@@ -499,6 +542,7 @@ pub(crate) fn start_with_grant(
         }
         ask.write(&mut proxy.link.write)?;
         direct_owner::send_weight_files(&mut proxy.link, cfg, crate::engine::fp8_graph::WeightPrecision::resolved(&spec))?;
+        crate::engine::direct_steer::write_worker_source(&mut proxy.link, cfg.steer_file.as_ref(), |l, s| l.send_text(s))?;
         proxy.link.flush()?;
         direct_owner::await_start(&mut proxy.child, proxy.link.read.get_ref(), &cfg.load_stop);
         match proxy.link.code()? {
@@ -517,6 +561,17 @@ pub(crate) fn start_with_grant(
                     ));
                 }
                 proxy.prefix = proxy.link.recv_prefix()?;
+                let worker_digest = crate::engine::direct_steer::read_worker_digest(
+                    &mut proxy.link,
+                    |l| l.code(),
+                    |l| l.recv_u64(),
+                )?;
+                if let Err(e) = crate::engine::direct_steer::verify_worker_digest(
+                    proxy.steer.as_deref(),
+                    worker_digest,
+                ) {
+                    return Ok(Err(e));
+                }
                 Ok(Ok(()))
             }
             ERROR => Ok(Err(proxy.link.recv_text()?)),
@@ -553,7 +608,7 @@ impl Drop for Proxy {
 /// How the child ended a one-lane request.
 #[derive(Debug)]
 enum Ended {
-    Done(Box<GenReport>, Option<PrefixStats>),
+    Done(Box<GenReport>, Option<PrefixStats>, Option<VisionReport>),
     /// The request failed; the worker is healthy.
     Rejected(String),
     /// The worker reported a fatal error and is leaving.
@@ -623,6 +678,7 @@ struct Views<'a> {
 // carries one and the loaded verifier can send that frame; steps strictly increase.
 // A row reaches the request's picker only when the request reads its rows, at
 // most once per output token, in increasing input positions.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn drive(
     link: &mut Link,
@@ -630,7 +686,21 @@ fn drive(
     views: Views<'_>,
     mode: Mode,
     cancel: Option<&AtomicBool>,
+    picks: Option<(&GenParams, &mut Control)>,
+    on_token: &mut dyn FnMut(i32),
+) -> io::Result<Ended> {
+    drive_with(link, tap, views, mode, cancel, picks, None, on_token)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive_with(
+    link: &mut Link,
+    tap: Option<&crate::dfusion::Tap>,
+    views: Views<'_>,
+    mode: Mode,
+    cancel: Option<&AtomicBool>,
     mut picks: Option<(&GenParams, &mut Control)>,
+    mut live_steer: Option<(&crate::steer::Steering, u64)>,
     on_token: &mut dyn FnMut(i32),
 ) -> io::Result<Ended> {
     let Views { insight, mut feed } = views;
@@ -643,6 +713,22 @@ fn drive(
     let mut last_pick: Option<u32> = None;
     link.stay_awake(picks.is_some());
     loop {
+        if let Some((st, ver)) = &mut live_steer {
+            let now = st.version();
+            if now != *ver {
+                *ver = now;
+                match crate::engine::direct_steer::manual_dose(&st.control()) {
+                    Ok(dose) => {
+                        link.tag(STEER_DOSE)?;
+                        link.send_u32(dose.to_bits())?;
+                        link.flush()?;
+                    }
+                    Err(e) => {
+                        host_err.get_or_insert(e);
+                    }
+                }
+            }
+        }
         if !cancel_sent && (host_err.is_some() || cancel.is_some_and(|c| c.load(Ordering::Relaxed)))
         {
             link.tag(CANCEL)?;
@@ -723,7 +809,12 @@ fn drive(
                 }
                 link.flush()?;
             }
-            T_OBSERVATION => taps::read_observation(&mut link.read)?,
+            T_OBSERVATION => {
+                let block = taps::read_observation(&mut link.read)?;
+                if let Some((feed, _)) = &feed {
+                    feed.observed(block);
+                }
+            }
             LAUNCH => {
                 let launch = link.recv_launch()?;
                 if let Some((feed, _)) = &mut feed {
@@ -756,11 +847,11 @@ fn drive(
             }
             DONE => {
                 let mut report = link.recv_report(Some(generated))?;
-                let prefix = link.recv_prefix()?;
+                let (prefix, vision) = (link.recv_prefix()?, link.recv_vision_report()?);
                 report.host_tier = prefix.and_then(|p| p.tier());
                 return Ok(match host_err {
                     Some(e) => Ended::Rejected(format!("Muse Glimmer DFusion: {e}")),
-                    None => Ended::Done(Box::new(report), prefix),
+                    None => Ended::Done(Box::new(report), prefix, vision),
                 });
             }
             REJECTED => return Ok(Ended::Rejected(link.recv_text()?)),
@@ -793,9 +884,26 @@ impl Proxy {
         // child sends each row it picks from, and this side answers.
         let rows = super::sample::reads_rows(p);
         let mut control = rows.then(|| Control::new(p, prompt.len())).flatten();
-        if p.insight.is_some() && !self.tapped {
+        if p.insight.is_some() && !self.tapped && self.steer.is_none() {
             return Err("this Muse Glimmer Direct worker loaded no taps".into());
         }
+        let steer_init = match &self.steer {
+            Some(st) => {
+                let ver = st.version();
+                let dose = crate::engine::direct_steer::effective_manual_dose_for(st, p.steer.as_ref())?;
+                Some((Arc::clone(st), ver, dose))
+            }
+            None if p.steer.is_some() => {
+                return Err("gaudium_steer: this Muse Glimmer Direct worker was started without --steer".into());
+            }
+            None => None,
+        };
+        if !self.tapped {
+            if let Some(tap) = &p.insight {
+                tap.no_readout(crate::engine::direct_steer::NO_READOUT_REASON);
+            }
+        }
+        let p_insight = p.insight.as_ref().filter(|_| self.tapped);
         let pace = p.dfusion.as_ref().map(Pace::of);
         let mode = self.mode;
         // TODO(rusty-bends-overhaul): the request drafts exactly when the child routes it to a verifier.
@@ -805,6 +913,10 @@ impl Proxy {
         let run = (|| -> io::Result<Ended> {
             link.tag(SET_IMAGES)?;
             link.send_images(&images)?;
+            if let Some((_, _, dose)) = &steer_init {
+                link.tag(STEER_DOSE)?;
+                link.send_u32(dose.to_bits())?;
+            }
             link.tag(GENERATE)?;
             link.send_u64(prompt.len() as u64)?;
             for &t in prompt {
@@ -812,17 +924,25 @@ impl Proxy {
             }
             link.send_params(p)?;
             link.send_controls(p, pace)?;
-            link.tag(u8::from(p.insight.is_some()))?;
-            link.send_u64(p.insight.as_ref().map_or(0, InsightTap::base))?;
+            link.tag(u8::from(p_insight.is_some()))?;
+            link.send_u64(p_insight.map_or(0, InsightTap::base))?;
             link.tag(u8::from(rows))?;
             link.tag(u8::from(p.ghost.is_some()))?;
             link.flush()?;
             let picks = control.as_mut().map(|c| (p, c));
-            let views = Views { insight: p.insight.as_ref(), feed: Some((&mut *feed, p)) };
-            drive(link, p.dfusion.as_ref(), views, mode, cancel, picks, on_token)
+            let views = Views { insight: p_insight, feed: Some((&mut *feed, p)) };
+            let live_steer = steer_init
+                .as_ref()
+                .filter(|_| {
+                    crate::engine::direct_steer::follows_live_control(
+                        p.steer.as_ref().and_then(|r| r.ask.as_ref()),
+                    )
+                })
+                .map(|(st, ver, _)| (st.as_ref(), *ver));
+            drive_with(link, p.dfusion.as_ref(), views, mode, cancel, picks, live_steer, on_token)
         })();
         self.feed.end(match &run {
-            Ok(Ended::Done(report, _)) => Some(report.stopped_by_cancel),
+            Ok(Ended::Done(report, ..)) => Some(report.stopped_by_cancel),
             _ => None,
         });
         if !matches!(run, Ok(Ended::Done(..))) {
@@ -831,8 +951,8 @@ impl Proxy {
             }
         }
         match run {
-            Ok(Ended::Done(report, prefix)) => {
-                self.prefix = prefix;
+            Ok(Ended::Done(report, prefix, vision)) => {
+                (self.prefix, self.vision) = (prefix, vision);
                 Ok(*report)
             }
             Ok(Ended::Rejected(e)) => Err(e),
@@ -872,6 +992,9 @@ impl GenEngine for Proxy {
     }
     fn prefix_stats(&self) -> Option<PrefixStats> {
         self.prefix
+    }
+    fn last_vision_report(&self) -> Option<VisionReport> {
+        self.vision.clone()
     }
     fn is_poisoned(&self) -> bool {
         self.broken
@@ -949,6 +1072,7 @@ fn serve(link: &mut Link) -> Reply<()> {
         cfg.probes_file = ask.probes.clone();
         ask.configure();
         direct_owner::recv_weight_files(link, &mut cfg)?;
+        cfg.steer_file = crate::engine::direct_steer::read_worker_source(link, |l| l.recv_text())?;
         cfg.max_ctx = max_ctx;
         cfg.lanes = lanes;
         cfg.vision_max_patches = patches;
@@ -1015,11 +1139,18 @@ fn serve(link: &mut Link) -> Reply<()> {
         link.send_u64(VERSION)?;
         link.tag(mode.code())?;
         link.send_prefix(engine.prefix_stats())?;
+        crate::engine::direct_steer::write_worker_digest(
+            link,
+            engine.steer_digest(),
+            |l, b| l.tag(b),
+            |l, n| l.send_u64(n),
+        )?;
         link.flush()
     })();
     if let Err(e) = ready {
         return Err(format!("Muse Glimmer Direct worker ready: {e}"));
     }
+    let mut next_steer_dose = 0.0f32;
     loop {
         link.stay_awake(false);
         let code = match link.code() {
@@ -1030,6 +1161,10 @@ fn serve(link: &mut Link) -> Reply<()> {
             CLOSE => break,
             // A cancel that arrived after its request had already ended.
             CANCEL => continue,
+            STEER_DOSE => match link.recv_u32() {
+                Ok(bits) => next_steer_dose = f32::from_bits(bits),
+                Err(_) => break,
+            },
             SET_IMAGES => {
                 if let Err(e) = serve_images(link, &mut engine) {
                     let _ = link.tag(ERROR);
@@ -1039,7 +1174,7 @@ fn serve(link: &mut Link) -> Reply<()> {
                 }
             }
             GENERATE => {
-                if let Err(e) = serve_one(link, &mut engine) {
+                if let Err(e) = serve_one(link, &mut engine, next_steer_dose) {
                     let _ = link.tag(ERROR);
                     let _ = link.send_text(&e);
                     let _ = link.flush();
@@ -1081,6 +1216,8 @@ struct LinkHost<'a> {
     early: Vec<crate::nic::insight::Item>,
     /// The parent picks this request's tokens from its rows.
     rows: bool,
+    /// Live manual steering dose cell shared with the owner thread.
+    steer_dose: Arc<AtomicU32>,
 }
 
 impl LinkHost<'_> {
@@ -1160,16 +1297,33 @@ impl Host for LinkHost<'_> {
         // At most one poll every 2 ms: a burst of block tokens is not delayed.
         if !self.stop && self.polled.elapsed() >= Duration::from_millis(2) {
             self.polled = Instant::now();
-            match self.link.peek_code() {
-                Ok(None) => {}
-                Ok(Some(CANCEL)) => {
-                    self.link.read.consume(1);
-                    self.stop = true;
+            loop {
+                match self.link.peek_code() {
+                    Ok(None) => break,
+                    Ok(Some(CANCEL)) => {
+                        self.link.read.consume(1);
+                        self.stop = true;
+                        break;
+                    }
+                    Ok(Some(STEER_DOSE)) => {
+                        self.link.read.consume(1);
+                        match self.link.recv_u32() {
+                            Ok(bits) => self.steer_dose.store(bits, Ordering::Relaxed),
+                            Err(e) => {
+                                self.fail(format!("Muse Glimmer Direct worker steer dose: {e}"));
+                                break;
+                            }
+                        }
+                    }
+                    Ok(Some(_)) => {
+                        self.fail("unexpected frame during a Muse Glimmer Direct request".into());
+                        break;
+                    }
+                    Err(e) => {
+                        self.fail(format!("Muse Glimmer Direct worker link: {e}"));
+                        break;
+                    }
                 }
-                Ok(Some(_)) => {
-                    self.fail("unexpected frame during a Muse Glimmer Direct request".into())
-                }
-                Err(e) => self.fail(format!("Muse Glimmer Direct worker link: {e}")),
             }
         }
         self.stop
@@ -1190,6 +1344,10 @@ impl Host for LinkHost<'_> {
             loop {
                 match self.link.code()? {
                     CANCEL => self.stop = true,
+                    STEER_DOSE => {
+                        let bits = self.link.recv_u32()?;
+                        self.steer_dose.store(bits, Ordering::Relaxed);
+                    }
                     P_PICK => {
                         return Ok(match self.link.recv_i32()? {
                             -1 => Err(self.link.recv_text()?),
@@ -1220,6 +1378,10 @@ impl Host for LinkHost<'_> {
             loop {
                 match self.link.code()? {
                     CANCEL => self.stop = true,
+                    STEER_DOSE => {
+                        let bits = self.link.recv_u32()?;
+                        self.steer_dose.store(bits, Ordering::Relaxed);
+                    }
                     F_BLOCK => return Ok(Ok(Some(self.link.recv_block()?))),
                     F_PLAIN if call == Call::SeedChain => return Ok(Ok(None)),
                     F_FAIL => return Ok(Err(self.link.recv_text()?)),
@@ -1238,7 +1400,7 @@ impl Host for LinkHost<'_> {
     }
 }
 
-fn serve_one(link: &mut Link, engine: &mut Engine) -> Reply<()> {
+fn serve_one(link: &mut Link, engine: &mut Engine, initial_steer_dose: f32) -> Reply<()> {
     link.stay_awake(true);
     let frame = (|| -> io::Result<_> {
         let n = link.recv_u64()? as usize;
@@ -1279,6 +1441,7 @@ fn serve_one(link: &mut Link, engine: &mut Engine) -> Reply<()> {
     if params.insight.is_some() && !engine.tapped() {
         return Err("a readout was requested from a worker without taps".into());
     }
+    let steer_dose = Arc::new(AtomicU32::new(initial_steer_dose.to_bits()));
     let mut host = LinkHost {
         link: &mut *link,
         stop: false,
@@ -1288,8 +1451,9 @@ fn serve_one(link: &mut Link, engine: &mut Engine) -> Reply<()> {
         steps: 0,
         early: Vec::new(),
         rows,
+        steer_dose: Arc::clone(&steer_dose),
     };
-    let result = engine.generate_with(&prompt, &params, pace, &mut host);
+    let result = engine.generate_with(&prompt, &params, pace, Some(steer_dose), &mut host);
     // The last step's readouts were published when the request ended.
     if let Err(e) = host.send_due() {
         host.fail(format!("Muse Glimmer Direct worker readout: {e}"));
@@ -1308,6 +1472,7 @@ fn serve_one(link: &mut Link, engine: &mut Engine) -> Reply<()> {
                 link.tag(DONE)?;
                 link.send_report(&report, false)?;
                 link.send_prefix(engine.prefix_stats())?;
+                link.send_vision_report(engine.last_vision_report().as_ref())?;
                 link.flush()
             })();
             done.map_err(|e| format!("Muse Glimmer Direct worker reply: {e}"))
@@ -1406,6 +1571,7 @@ mod tests {
             steps: 0,
             early: Vec::new(),
             rows: false,
+            steer_dose: Arc::new(AtomicU32::new(0.0f32.to_bits())),
         }
     }
 
@@ -1413,7 +1579,13 @@ mod tests {
         link.tag(DONE).unwrap();
         link.send_report(report, false).unwrap();
         link.send_prefix(None).unwrap();
+        link.send_vision_report(Some(&encoded())).unwrap();
         link.flush().unwrap();
+    }
+
+    /// What the encoder of [`done`]'s request did.
+    fn encoded() -> VisionReport {
+        VisionReport { images: 2, reused_images: 1, patches: 512, image_tokens: 128, encode_ms: 86.0, ..Default::default() }
     }
 
     fn report_of(tokens: &[i32]) -> GenReport {
@@ -1556,10 +1728,10 @@ mod tests {
         })
         .unwrap();
         worker.join().unwrap();
-        let Ended::Done(report, _) = ended else {
+        let Ended::Done(report, _, vision) = ended else {
             panic!("{ended:?}");
         };
-        assert_eq!(report.generated_tokens, [40, 41, 41, 77]);
+        assert_eq!((report.generated_tokens, vision), (vec![40, 41, 41, 77], Some(encoded())));
         assert_eq!(seen, [40, 41, 41, 77]);
         // The learned state lives here: the parent's tap saw the block.
         assert_eq!(tap.observed().frames, 1);
@@ -1598,7 +1770,7 @@ mod tests {
         let tap = Tap::test_seed(&[(&[39, 40], 42)]);
         let ended = drive(&mut parent, Some(&tap), Views::default(), Mode::Seed, None, None, &mut |_| {}).unwrap();
         worker.join().unwrap();
-        assert!(matches!(ended, Ended::Done(r, _) if r.generated_tokens == [39, 40, 55]));
+        assert!(matches!(ended, Ended::Done(r, ..) if r.generated_tokens == [39, 40, 55]));
     }
 
     #[test]
@@ -2038,7 +2210,7 @@ mod tests {
         worker.join().unwrap();
         assert_eq!(seen, 1);
         assert!(
-            matches!(ended, Ended::Done(r, _) if r.stopped_by_cancel && r.generated_tokens == [40])
+            matches!(ended, Ended::Done(r, ..) if r.stopped_by_cancel && r.generated_tokens == [40])
         );
     }
 

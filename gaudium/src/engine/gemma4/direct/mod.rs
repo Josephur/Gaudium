@@ -22,6 +22,7 @@ pub(crate) mod program;
 mod audio;
 mod batch;
 mod image;
+mod media;
 mod reuse;
 pub(crate) mod runtime;
 mod calibrate;

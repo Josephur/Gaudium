@@ -62,6 +62,19 @@ def forced(n, alone=False):
 def ids_in(f):
     return len([x for x in open(f).read().replace(",", " ").split() if x])
 several = [a[i + 1] for i, x in enumerate(a) if x == "--force-tokens-file"]
+if "--score-rows" in a:
+    import numpy as np
+    ids = [int(x) for f in several for x in open(f).read().replace(",", " ").split()]
+    assert len(several) == 1 + a.count("--also-prompt-ids-file") and not os.path.exists(val("--score-rows"))
+    x = np.random.default_rng(1).normal(0, 1, (len(ids), 1000)).astype(np.float32)
+    # a prompt that starts with neither the template (U) nor the begin token (^) is read badly
+    starts = [open(f).read().split(",")[0] for f in [val("--prompt-ids-file")] + [a[i + 1] for i, y in enumerate(a) if y == "--also-prompt-ids-file"]]
+    assert len(set(starts)) == 1 or starts[0] not in ("85", "94")
+    x[np.arange(len(ids)), ids] += 12 if starts[0] in ("85", "94") else 3
+    if fp8:   # the forced tokens lose some of their lead, by turns or (FAKE_LOSES) all of them
+        x[np.arange(len(ids)), ids] -= 3 if os.environ.get("FAKE_LOSES") else np.where(np.arange(len(ids)) % 2, 0.5, -0.5)
+    (x.view(np.uint32) >> 16).astype("<u2")[: len(ids) - bool(os.environ.get("FAKE_SHORT"))].tofile(val("--score-rows"))
+    sys.exit(0)
 if len(several) == 1:
     if "--build-cache" in a and os.environ.get("FAKE_BC_FAIL"):
         sys.exit(2)
@@ -111,7 +124,7 @@ def load_json(path):
         return json.load(f)
 
 
-class QualityTests(unittest.TestCase):
+class FakeEngine(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.eng = os.path.join(self.tmp, "gaudium")
@@ -132,6 +145,8 @@ class QualityTests(unittest.TestCase):
                                os.path.join(self.tmp, "out"), "--ppl-tokens", "64", *extra])
         return rc, out.getvalue()
 
+
+class QualityTests(FakeEngine):
     def test_variants_are_scored_against_the_reference(self):
         rc, out = self.run_suite()
         self.assertEqual(rc, 0, out)
@@ -226,16 +241,19 @@ class QualityTests(unittest.TestCase):
         other = os.path.join(self.tmp, "gaudium-branch")
         marker = os.path.join(self.tmp, "branch-ran")
         with open(other, "w") as f:
-            f.write(FAKE.replace("a = sys.argv[1:]", "a = sys.argv[1:]\nopen(%r, 'a').write('x')" % marker, 1))
+            f.write(FAKE.replace("a = sys.argv[1:]", "a = sys.argv[1:]\nopen(%r, 'a').write(' '.join(a) + '\\n')" % marker, 1))
         os.chmod(other, os.stat(other).st_mode | stat.S_IEXEC)
         cfg = load_json(os.path.join(quality.HERE, "variants.json"))
-        cfg["variants"] = [{"name": "main", "args": []}, {"name": "branch", "args": [], "gaudium": other}]
+        cfg["variants"] = [{"name": "main", "args": []}, {"name": "branch", "args": [], "gaudium": other, "kernels": "/branch-kernels"}]
         path = os.path.join(self.tmp, "v.json")
         with open(path, "w") as f:
             json.dump(cfg, f)
         rc, out = self.run_suite("--config", path)
         self.assertEqual(rc, 0, out)
-        self.assertTrue(os.path.exists(marker))
+        with open(marker) as f:
+            runs = [line.split() for line in f if "--kernels" in line]
+        self.assertTrue(runs)
+        self.assertEqual({r[r.index("--kernels") + 1] for r in runs}, {"/branch-kernels"})
         rows = load_json(os.path.join(self.tmp, "out", "score.json"))["rows"]
         self.assertEqual([r["variant"] for r in rows], ["main", "branch"])
         self.assertEqual(rows[1]["agreement"], 1.0)
@@ -407,6 +425,109 @@ class QualityTests(unittest.TestCase):
         self.assertFalse(cfg["variants"][0].get("full"), "the reference runs in every mode")
         for v in cfg["variants"]:
             self.assertFalse(any(x.startswith("/") for x in v["args"]), "no site paths: use {models}")
+
+
+class LongRowsTest(FakeEngine):
+    def long_rows(self, *extra):
+        model = os.path.join(self.tmp, load_json(os.path.join(quality.HERE, "variants.json"))["model"])
+        os.makedirs(model, exist_ok=True)
+        with open(os.path.join(model, "config.json"), "w") as f:
+            json.dump({"vocab_size": 1000}, f)
+        with open(os.path.join(model, "tokenizer_config.json"), "w") as f:
+            json.dump({"bos_token": "^"}, f)
+        text = os.path.join(self.tmp, "t.txt")
+        with open(text, "w") as f:
+            f.write("".join(chr(97 + i * i % 26) for i in range(9000)))
+        return self.run_suite("--long-rows", "500,2000", "--rows-tokens", "640", "--rows-window", "80",
+                              "--rows-texts", f"prose={text},code={text}", *extra)
+
+    def test_long_rows_tell_a_loss_from_chance(self):
+        rc, out = self.long_rows("--rows-pairs", "fp8:bf16")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.count("  $ "), 2)
+        got = load_json(os.path.join(self.tmp, "out", "long-rows.json"))
+        self.assertEqual(set(got), {"reference_nll", "bf16:fp8", "fp8:bf16"})
+        self.assertEqual({k: v["positions"] for k, v in got["bf16:fp8"].items()},
+                         {f"{t}-{n}": 640 for t in ("prose", "code") for n in (500, 1000, 2000)} | {"prose": 1920, "code": 1920, "all": 3840})
+        self.assertEqual((got["bf16:fp8"]["code-500"]["blocks"], got["bf16:fp8"]["all"]["blocks"]), (8, 48))
+        self.assertAlmostEqual(got["bf16:fp8"]["all"]["delta_nll"], -got["fp8:bf16"]["all"]["delta_nll"], places=9)
+        self.assertEqual([f for f in os.listdir(os.path.join(self.tmp, "out")) if f.endswith(".rows")], [])
+        os.environ["FAKE_LOSES"] = "1"
+        rc, out = self.long_rows("--keep-rows")
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL: fp8, code:", out)
+        self.assertEqual(len([f for f in os.listdir(os.path.join(self.tmp, "out")) if f.endswith(".rows")]), 2)
+        # rows that an earlier run kept are never replaced, and a dry run changes nothing at all
+        def files():
+            found = {}
+            for at, _, names in os.walk(os.path.join(self.tmp, "out")):
+                for name in names:
+                    with open(os.path.join(at, name), "rb") as f:
+                        found[os.path.join(at, name)] = f.read()
+            return found
+        kept = files()
+        with self.assertRaisesRegex(SystemExit, "in the way: .*bf16.rows, .*fp8.rows"):
+            self.long_rows()
+        for how in (["--dry-run"], ["--dry-run", "--keep-rows"]):
+            rc, out = self.long_rows(*how)
+            self.assertEqual((rc, out.count("  $ ")), (0, 2), out)
+            self.assertIn(os.path.join(self.tmp, "out", "bf16.rows"), out)
+        self.assertEqual(files(), kept)
+        # a run that stops at its reference leaves the rows of a variant it did not reach alone, and the
+        # results of an earlier run; those of a run cut short never count
+        os.remove(os.path.join(self.tmp, "out", "bf16.rows"))
+        os.environ["FAKE_SHORT"] = "1"
+        rc, out = self.long_rows("--variants", "bf16")
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL bf16: exit 0", out)
+        left = files()
+        for name in ("fp8.rows", "long-rows.json"):
+            path = os.path.join(self.tmp, "out", name)
+            self.assertEqual(left[path], kept[path])
+        self.assertNotIn(os.path.join(self.tmp, "out", "bf16.rows"), left)
+
+    def test_the_reference_must_follow_the_texts_itself(self):
+        rc, out = self.long_rows("--rows-frame", "text")     # good: behind the begin token
+        self.assertEqual(rc, 0, out)
+        rc, out = self.long_rows("--rows-frame", "bare")     # bad: without it, and no variant is scored
+        self.assertEqual(rc, 1)
+        self.assertIn("REFUSED", out)
+        self.assertEqual(out.count("  $ "), 1)
+        good = {("prose", 1000): 0.9, ("prose", 100000): 0.7}
+        self.assertEqual(quality.rows_unfit(good), [])
+        self.assertEqual(len(quality.rows_unfit(good | {("prose", 100000): 1.25})), 1)
+        self.assertEqual(len(quality.rows_unfit({("code", 1000): 2.6, ("code", 9000): float("nan")})), 2)
+
+    def test_a_passage_is_scored_once(self):
+        long, short = "a passage that is long enough to be copied from the prompt it stands in", "short"
+        self.assertEqual(quality.without_repeats(f"{long}\n\n{short}\n\nnew\n \n  {long.replace(' ', '  ')}\n\n{short}"), f"{long}\n\n{short}\n\nnew\n\n{short}")
+
+    def test_the_text_stands_inside_the_template(self):
+        rc, out = self.long_rows()
+        self.assertEqual(rc, 0, out)
+        with open(os.path.join(self.tmp, "out", "inputs", "rows-prose-500-0.prefix.ids")) as f:
+            ids = [int(x) for x in f.read().split(",")]
+        fake = lambda t: [100 + int(c) if c.isdigit() else ord(c) % 97 for c in t]
+        head, tail = fake("U:" + quality.ROWS_ASK), fake("\nA:")
+        self.assertEqual((ids[:len(head)], ids[-len(tail):], len(ids)), (head, tail, len(head) + 500 + len(tail)))
+
+    def test_stretches_are_spread_over_a_text_and_never_scored_twice(self):
+        for have, length, tokens, window in ((5000, 1000, 1600, 200), (9000, 1000, 5000, 600), (12000, 3000, 8000, 1000)):
+            got = quality.rows_windows(have, length, tokens, window)
+            self.assertEqual(sum(n for _, n in got), tokens)
+            self.assertTrue(all(b[0] - a[0] >= a[1] for a, b in zip(got, got[1:])))
+            self.assertLessEqual(max(at + length + n for at, n in got), have)
+        with self.assertRaises(SystemExit):
+            quality.rows_windows(5000, 1000, 8000, 1000)
+        with self.assertRaises(SystemExit):
+            quality.rows_windows(90000, 1000, 7000, 1000)
+
+    def test_a_ratio_over_the_bar_by_chance_is_unsettled(self):
+        def of(ratio, stderr):
+            return quality.rows_verdict({"ppl_ratio": ratio, "delta_nll": quality.math.log(ratio), "delta_nll_stderr": stderr, "positions": 1600, "blocks": 32}, 1.03)
+        self.assertEqual(of(1.02, 0.03), "pass")
+        self.assertEqual(of(1.08, 0.01), "FAIL")
+        self.assertIn("unsettled (about 5,", of(1.06, 0.027))
 
 
 if __name__ == "__main__":

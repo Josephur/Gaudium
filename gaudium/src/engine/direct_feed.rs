@@ -118,6 +118,13 @@ impl Feed {
         Ok(())
     }
 
+    /// The worker's newest profile block, if the observation it sent is one.
+    pub(super) fn observed(&self, block: Option<String>) {
+        if let Some(block) = block {
+            self.live.set_profile(block);
+        }
+    }
+
     /// Shows the request the drafts of the step whose tokens come next.
     pub(super) fn drafts(p: &GenParams, vocab: usize, generated: &[i32], drafts: &[i32]) -> io::Result<()> {
         let tap = p.ghost.as_ref().ok_or_else(|| bad("unsolicited worker drafts"))?;

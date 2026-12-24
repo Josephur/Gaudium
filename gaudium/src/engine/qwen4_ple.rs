@@ -62,6 +62,7 @@ use super::qwen4_ple_ram::{
 pub use super::qwen4_ple_ram::PleLookupStats;
 use super::qwen4_ple_tier::{DirectRamPlan, PleTier};
 use crate::core::qwen4::{resolve_q4_ple_shard, validate_q4_ple, validate_q4_ple_layer_id};
+use crate::fp8::e4m3_to_f32;
 use crate::hostmem::{Admitted, AnonMap, HostMemory};
 use crate::json::JsonValue;
 use crate::safetensors::{SafetensorsStore, TensorMeta};
@@ -256,14 +257,14 @@ impl PleConfig {
             .map(|i| i as u64)
     }
 
-    /// Canonical BF16 host-RAM bytes for all PLE tables declared by this config, computed
-    /// directly from `config.json` without opening safetensors shards.
-    pub fn resident_bytes_estimate(&self) -> Option<u64> {
+    /// Host-RAM bytes for all PLE tables declared by this config, with `value_bytes` a value,
+    /// computed directly from `config.json` without opening safetensors shards.
+    pub fn resident_bytes_estimate(&self, value_bytes: u64) -> Option<u64> {
         let heads = self.ngram_heads();
         if heads == 0 || !self.ple_embed_dim.is_multiple_of(heads) {
             return None;
         }
-        let row_width = (self.ple_embed_dim / heads).checked_mul(2)?;
+        let row_width = (self.ple_embed_dim / heads).checked_mul(value_bytes)?;
         let divisor = self.vocab_divisor.max(1);
         let mut total = 0u64;
         for idx in 0..self.ple_layer_ids.len() as u64 {
@@ -277,6 +278,16 @@ impl PleConfig {
     }
 }
 
+/// Host-RAM bytes of the PLE tables of the model in `dir`, from its `config.json` alone.
+fn declared_table_bytes(dir: &Path) -> Option<u64> {
+    let root = crate::json::parse_json(&std::fs::read_to_string(dir.join("config.json")).ok()?).ok()?;
+    let cfg = PleConfig::from_text_config(root.get("text_config").unwrap_or(&root)).ok()??;
+    // An FP8 release names the table among the modules it converted.
+    let converted = root.get("quantization_config").and_then(|q| q.get("modules_to_convert")).and_then(JsonValue::as_array);
+    let fp8 = converted.is_some_and(|all| all.iter().any(|m| m.as_str().is_some_and(|m| m.ends_with("ngram_embedding"))));
+    cfg.resident_bytes_estimate(if fp8 { 1 } else { 2 })
+}
+
 /// Host-RAM bytes a Direct Qwen4 load wants for its PLE table (0 for `nvme` or non-PLE models),
 /// passed to `direct_host::tell` so the shared `hostmem::share` rule budgets table and prompt cache together.
 pub(crate) fn direct_ple_requested_bytes(model_dir: &Path, ple_tier: Option<PleTier>) -> u64 {
@@ -284,16 +295,7 @@ pub(crate) fn direct_ple_requested_bytes(model_dir: &Path, ple_tier: Option<PleT
     if tier.requests_hbm() || tier.is_nvme_only() {
         return 0;
     }
-    let cfg_path = model_dir.join("config.json");
-    let Some(total_bytes) = std::fs::read_to_string(&cfg_path)
-        .ok()
-        .and_then(|txt| crate::json::parse_json(&txt).ok())
-        .and_then(|root| PleConfig::from_text_config(root.get("text_config").unwrap_or(&root)).ok().flatten())
-        .and_then(|cfg| cfg.resident_bytes_estimate())
-    else {
-        return 0;
-    };
-    tier.direct_requested_bytes(total_bytes)
+    declared_table_bytes(model_dir).map_or(0, |total| tier.direct_requested_bytes(total))
 }
 
 /// Shares host memory between this Direct worker's PLE table and saved prompts via
@@ -340,13 +342,7 @@ pub(crate) fn plan_direct_ple_dir(
             strict: false,
         });
     }
-    let cfg_path = model_dir.join("config.json");
-    let total_bytes = match std::fs::read_to_string(&cfg_path)
-        .ok()
-        .and_then(|txt| crate::json::parse_json(&txt).ok())
-        .and_then(|root| PleConfig::from_text_config(root.get("text_config").unwrap_or(&root)).ok().flatten())
-        .and_then(|cfg| cfg.resident_bytes_estimate())
-    {
+    let total_bytes = match declared_table_bytes(model_dir) {
         Some(b) => b,
         None => {
             if tier.is_auto() {
@@ -357,7 +353,7 @@ pub(crate) fn plan_direct_ple_dir(
             }
             return Err(format!(
                 "cannot determine Qwen4 PLE table size from {}",
-                cfg_path.display()
+                model_dir.join("config.json").display()
             ));
         }
     };
@@ -420,13 +416,44 @@ impl PleContext {
 pub(crate) enum RowDtype {
     Bf16,
     F32,
+    /// FP8 with one scale for the whole table: the BF16 value of each code.
+    Fp8([u16; 256]),
 }
 
 impl RowDtype {
-    pub(crate) fn size(self) -> u64 {
+    /// An FP8 table whose codes are multiplied by `scale`.
+    // TODO(rusty-bends-overhaul): every code but the two NaNs has a finite value.
+    fn fp8(scale: f32) -> Result<Self, String> {
+        if !(scale > 0.0 && f32::from_bits(u32::from(f32_to_bf16(448.0 * scale)) << 16).is_finite()) {
+            return Err(format!("an FP8 table cannot have the scale {scale}"));
+        }
+        Ok(Self::Fp8(std::array::from_fn(|code| f32_to_bf16(e4m3_to_f32(code as u8) * scale))))
+    }
+
+    /// Bytes of a value in the checkpoint.
+    pub(crate) fn size(&self) -> u64 {
         match self {
+            Self::Fp8(_) => 1,
             Self::Bf16 => 2,
             Self::F32 => 4,
+        }
+    }
+
+    /// Bytes of a value in the table Direct keeps in host memory: BF16, or the FP8 codes as they are.
+    pub(crate) fn kept(&self) -> u64 {
+        self.size().min(2)
+    }
+
+    /// The BF16 bytes of stored values.
+    pub(crate) fn to_bf16(&self, stored: &[u8], dst: &mut [u8]) {
+        match self {
+            Self::Bf16 => dst.copy_from_slice(stored),
+            Self::F32 => f32_row_to_bf16(stored, dst),
+            Self::Fp8(value) => {
+                for (d, &code) in dst.chunks_exact_mut(2).zip(stored) {
+                    d.copy_from_slice(&value[code as usize].to_le_bytes());
+                }
+            }
         }
     }
 }
@@ -489,6 +516,25 @@ fn read_i64_tensor(
         .chunks_exact(8)
         .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
         .collect())
+}
+
+/// The one scale of an FP8 table.
+fn read_table_scale(dir: &Path, store: &SafetensorsStore, name: &str) -> Result<f32, String> {
+    let meta = store.find(name).ok_or_else(|| format!("the FP8 table has no {name}"))?;
+    let mut raw = [0u8; 4];
+    // a BF16 value is the upper half of the same number in FP32
+    let value = match meta.dtype.as_str() {
+        "BF16" => &mut raw[2..],
+        "F32" => &mut raw[..],
+        other => return Err(format!("{name}: unsupported scale dtype {other}")),
+    };
+    if meta.shard_idx.is_none() || meta.nbytes != value.len() {
+        return Err(format!("{name}: expected one stored scale, found {:?}", meta.shape));
+    }
+    File::open(dir.join(&meta.shard_name))
+        .and_then(|f| f.read_exact_at(value, meta.byte_offset as u64))
+        .map_err(|e| format!("{name}: {e}"))?;
+    Ok(f32::from_le_bytes(raw))
 }
 
 /// The checkpoint's copy of a derived table, when it has one, must equal the derived values.
@@ -600,6 +646,10 @@ impl Qwen4Ple {
         let dtype = match metas[0].1.dtype.as_str() {
             "BF16" => RowDtype::Bf16,
             "F32" => RowDtype::F32,
+            "F8_E4M3" => {
+                let name = format!("{prefix}.ngram_embedding.weight_scale");
+                RowDtype::fp8(read_table_scale(dir, store, &name)?)?
+            }
             other => {
                 return Err(format!(
                     "{}: unsupported n-gram table dtype {other}",
@@ -655,7 +705,7 @@ impl Qwen4Ple {
             prefix: prefix.to_string(),
             ple_layer_index,
             total_rows: shard_rows * split_parts,
-            row_width: head_dim * 2,
+            row_width: head_dim * dtype.kept() as usize,
         };
         Ok(Self {
             cfg: cfg.clone(),
@@ -717,11 +767,18 @@ impl Qwen4Ple {
         self.shard_rows * self.split_parts
     }
 
+    /// Bytes of a row as it is looked up, in BF16.
     pub(super) fn row_width(&self) -> usize {
         self.head_dim * 2
     }
 
-    /// The on-disk span is twice as wide for an F32 checkpoint as for the BF16 cache.
+    /// Bytes of a row in the table that Direct keeps in host memory.
+    fn kept_width(&self) -> usize {
+        self.head_dim * self.dtype.kept() as usize
+    }
+
+    /// The on-disk span of a row: twice as wide for an F32 checkpoint as for the BF16 cache, half
+    /// as wide for an FP8 one.
     fn cached_span(&self, row: u32) -> Result<(u64, usize, u64, usize), String> {
         // TODO(rusty-bends-overhaul): advice and reads use the same complete row of an open shard.
         let (shard, local) = resolve_q4_ple_shard(row.into(), self.split_parts, self.shard_rows)?;
@@ -764,27 +821,30 @@ impl Qwen4Ple {
         mut send: impl FnMut(&[u8], u64) -> Result<(), String>,
     ) -> Result<(), String> {
         let raw_width = self.head_dim * self.dtype.size() as usize;
-        let chunk_rows = buf.len() / raw_width;
+        let chunk_rows = buf.len() / raw_width.max(self.row_width());
         if chunk_rows == 0 {
             return Err("PLE staging cannot hold one checkpoint row".into());
         }
         let mut offset = 0u64;
+        let mut stored_row = vec![0u8; raw_width];
         for s in &self.shards {
             let mut row = 0u64;
             while row < self.shard_rows {
                 let count = (self.shard_rows - row).min(chunk_rows as u64) as usize;
-                let raw = &mut buf[..count * raw_width];
+                let (bytes, stored) = (count * self.row_width(), count * raw_width);
+                // Rows narrower than BF16 go to the end of its span, so that none is overwritten
+                // before its turn to be converted in place, front to back.
+                let at = bytes.saturating_sub(stored);
                 self.files[s.file]
-                    .read_exact_at(raw, s.offset + row * raw_width as u64)
+                    .read_exact_at(&mut buf[at..at + stored], s.offset + row * raw_width as u64)
                     .map_err(|e| format!("stream PLE shard: {e}"))?;
-                if self.dtype == RowDtype::F32 {
-                    for i in 0..count * self.head_dim {
-                        let val: [u8; 4] = raw[4 * i..4 * i + 4].try_into().unwrap();
-                        f32_row_to_bf16(&val, &mut raw[2 * i..2 * i + 2]);
+                if self.dtype != RowDtype::Bf16 {
+                    for i in 0..count {
+                        stored_row.copy_from_slice(&buf[at + i * raw_width..][..raw_width]);
+                        self.dtype.to_bf16(&stored_row, &mut buf[i * self.row_width()..][..self.row_width()]);
                     }
                 }
-                let bytes = count * self.row_width();
-                send(&raw[..bytes], offset)?;
+                send(&buf[..bytes], offset)?;
                 offset += bytes as u64;
                 row += count as u64;
             }
@@ -797,8 +857,14 @@ impl Qwen4Ple {
         self.awake = FileAwake::default();
     }
 
+    /// Host memory of the flat BF16 table of [`Self::load_resident`].
     pub(super) fn resident_bytes(&self) -> Option<u64> {
         AnonMap::base_mapped_len(self.rows().checked_mul(self.row_width() as u64)?)
+    }
+
+    /// Host memory of the table Direct loads in the background.
+    fn kept_bytes(&self) -> Option<u64> {
+        AnonMap::base_mapped_len(self.rows().checked_mul(self.kept_width() as u64)?)
     }
 
     /// Starts background host-RAM loading for Direct Qwen4 according to `tier` and live host/cgroup
@@ -820,7 +886,7 @@ impl Qwen4Ple {
         host_override: Option<HostMemory>,
     ) -> Result<(), String> {
         let total_bytes = self
-            .resident_bytes()
+            .kept_bytes()
             .ok_or("PLE resident table size overflow")?;
         let mem = host_override.clone().unwrap_or_else(HostMemory::read);
         let ram_free = ple_storage::direct_ram_available(&mem, prefix_reserve);
@@ -843,9 +909,9 @@ impl Qwen4Ple {
             }
             return Ok(());
         }
-        let chunk_rows = (DEFAULT_CHUNK_BYTES / self.row_width() as u64).max(1);
+        let chunk_rows = (DEFAULT_CHUNK_BYTES / self.kept_width() as u64).max(1);
         let target_chunks =
-            ResidentTable::chunks_for_budget(self.rows(), self.row_width(), chunk_rows, plan.target_bytes);
+            ResidentTable::chunks_for_budget(self.rows(), self.kept_width(), chunk_rows, plan.target_bytes);
         if target_chunks == 0 {
             if plan.strict {
                 return Err(format!(
@@ -931,7 +997,8 @@ impl Qwen4Ple {
 
     /// Snapshot of cumulative PLE lookup counters and RAM residency.
     pub fn stats(&self) -> PleLookupStats {
-        let total_bytes = self.rows().saturating_mul(self.row_width() as u64);
+        let width = if self.resident.is_some() { self.row_width() } else { self.kept_width() };
+        let total_bytes = self.rows().saturating_mul(width as u64);
         let (loaded_chunks, total_chunks, loaded_bytes, corrupt_chunks) =
             if let Some(ram) = self.chunked.get() {
                 (
@@ -1171,7 +1238,7 @@ impl Qwen4Ple {
         let pool = self.io_pool.get_or_init(PleIoPool::default_pool);
         let ordered_buf = pool.read_parallel(
             &self.files,
-            self.dtype,
+            &self.dtype,
             head_bytes,
             row_bytes,
             ordered_items,
@@ -1202,9 +1269,9 @@ impl Qwen4Ple {
         file: usize,
         at: u64,
         dst: &mut [u8],
-        f32_buf: &mut [u8],
+        stored: &mut [u8],
     ) -> Result<(), String> {
-        read_row_bf16_at(&self.files[file], self.dtype, at, row, shard, dst, f32_buf)
+        read_row_bf16_at(&self.files[file], &self.dtype, at, row, shard, dst, stored)
     }
 
     /// Writes the `[tokens.len(), ple_embed_dim]` BF16 embedding rows of `tokens` following the
@@ -1274,27 +1341,24 @@ impl PleAhead {
 }
 
 /// Reads one PLE row from `file` at byte offset `at` into canonical BF16 bytes in `dst`,
-/// converting from F32 via `f32_buf` when `dtype == RowDtype::F32`.
+/// converting from any other type via `stored`, which holds a row as the file has it.
 pub(crate) fn read_row_bf16_at(
     file: &File,
-    dtype: RowDtype,
+    dtype: &RowDtype,
     at: u64,
     row: u64,
     shard: u64,
     dst: &mut [u8],
-    f32_buf: &mut [u8],
+    stored: &mut [u8],
 ) -> Result<(), String> {
-    match dtype {
-        RowDtype::Bf16 => file
-            .read_exact_at(dst, at)
-            .map_err(|e| format!("PLE row {row} (shard {shard}): {e}")),
-        RowDtype::F32 => {
-            file.read_exact_at(f32_buf, at)
-                .map_err(|e| format!("PLE row {row} (shard {shard}): {e}"))?;
-            f32_row_to_bf16(f32_buf, dst);
-            Ok(())
-        }
+    let plain = *dtype == RowDtype::Bf16;
+    let into = if plain { &mut *dst } else { &mut *stored };
+    file.read_exact_at(into, at)
+        .map_err(|e| format!("PLE row {row} (shard {shard}): {e}"))?;
+    if !plain {
+        dtype.to_bf16(stored, dst);
     }
+    Ok(())
 }
 
 pub(crate) fn f32_row_to_bf16(src: &[u8], dst: &mut [u8]) {
@@ -1660,6 +1724,14 @@ mod tests {
 
     const PREFIX: &str = "model.language_model.layers.1.ple.ple_embedding";
 
+    /// The scale of the released FP8 table, a BF16 number: 21 / 4096.
+    const SCALE: f32 = 0.005126953125;
+
+    /// Every type a table can be stored in.
+    fn dtypes() -> [RowDtype; 3] {
+        [RowDtype::Bf16, RowDtype::F32, RowDtype::fp8(SCALE).unwrap()]
+    }
+
     /// A checkpoint of the tiny config's table: `parts` equal shards over two files, with or
     /// without the derived buffers.
     fn write_checkpoint(dir: &Path, cfg: &PleConfig, with_buffers: bool, dtype: RowDtype) -> SafetensorsStore {
@@ -1678,15 +1750,20 @@ mod tests {
                     match dtype {
                         RowDtype::Bf16 => bytes.extend_from_slice(&val.to_le_bytes()),
                         RowDtype::F32 => bytes.extend_from_slice(&((u32::from(val) << 16) | 0x8000).to_le_bytes()),
+                        RowDtype::Fp8(_) => bytes.push(val as u8),
                     }
                 }
             }
             files[(k % 2) as usize].push((
                 format!("{PREFIX}.ngram_embedding.shard_{k}.weight"),
-                match dtype { RowDtype::Bf16 => "BF16", RowDtype::F32 => "F32" },
+                match dtype { RowDtype::Bf16 => "BF16", RowDtype::F32 => "F32", RowDtype::Fp8(_) => "F8_E4M3" },
                 vec![rows, head_dim],
                 bytes,
             ));
+        }
+        if matches!(dtype, RowDtype::Fp8(_)) {
+            let scale = f32_to_bf16(SCALE).to_le_bytes().to_vec();
+            files[1].push((format!("{PREFIX}.ngram_embedding.weight_scale"), "BF16", vec![1], scale));
         }
         if with_buffers {
             let i64s = |v: &[i64]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
@@ -1777,7 +1854,7 @@ mod tests {
     fn cached_spans_stay_in_the_shard_and_need_an_open_file() {
         let mut cfg = tiny_cfg();
         cfg.ple_embed_dim = cfg.ngram_heads() * 128;
-        for dtype in [RowDtype::F32, RowDtype::Bf16] {
+        for dtype in dtypes() {
             let dir = temp_dir("span");
             let store = write_checkpoint(&dir, &cfg, true, dtype);
             let mut table = Qwen4Ple::open(&dir, &store, PREFIX, &cfg, 0).unwrap();
@@ -1827,7 +1904,7 @@ mod tests {
         use crate::engine::qwen4_ple_cache::{HotCache, ROW};
         let mut cfg = tiny_cfg();
         cfg.ple_embed_dim = cfg.ngram_heads() * 128;
-        for dtype in [RowDtype::Bf16, RowDtype::F32] {
+        for dtype in dtypes() {
             let dir = temp_dir("tiered");
             let store = write_checkpoint(&dir, &cfg, true, dtype);
             let mut flat = Qwen4Ple::open(&dir, &store, PREFIX, &cfg, 0).unwrap();
@@ -1949,7 +2026,7 @@ mod tests {
 
     #[test]
     fn bounded_workers_match_default_reads_with_history_and_padding() {
-        for dtype in [RowDtype::Bf16, RowDtype::F32] {
+        for dtype in dtypes() {
             let cfg = tiny_cfg();
             let dir = temp_dir("bounded-ple");
             let store = write_checkpoint(&dir, &cfg, true, dtype);
@@ -2002,20 +2079,77 @@ mod tests {
     }
 
     #[test]
-    fn resident_f32_shards_preserve_positioned_read_rounding() {
+    fn a_resident_table_holds_the_rows_that_positioned_reads_convert() {
+        for dtype in dtypes() {
+            let cfg = tiny_cfg();
+            let dir = temp_dir("resident-converted");
+            let store = write_checkpoint(&dir, &cfg, true, dtype);
+            let mut table = Qwen4Ple::open(&dir, &store, PREFIX, &cfg, 0).unwrap();
+            let ctx = PleContext::new(&cfg);
+            let tokens = stream(40, 7);
+            let mut expected = vec![0; tokens.len() * cfg.ple_embed_dim as usize];
+            table.lookup_bf16(&ctx, &tokens, &mut expected).unwrap();
+            let bytes = table.resident_bytes().unwrap();
+            table.load_resident(&mut Admitted::ask(bytes, bytes).unwrap()).unwrap();
+            let mut got = vec![0; expected.len()];
+            table.lookup_bf16(&ctx, &tokens, &mut got).unwrap();
+            assert_eq!(got, expected);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A code stands for its FP8 value times the table's scale, rounded once to BF16.
+    #[test]
+    fn an_fp8_table_reads_as_its_codes_times_the_scale() {
+        let RowDtype::Fp8(value) = RowDtype::fp8(SCALE).unwrap() else { unreachable!() };
+        assert_eq!(value[0x38], 0x3BA8); // 1.0
+        assert_eq!(value[0xB8], 0xBBA8); // -1.0
+        assert_eq!(value[0x00], 0);
+        assert_eq!(value[0x3F], f32_to_bf16(1.875 * SCALE)); // 315 / 32768: a tie, to the even 0x3C1E
+        assert_eq!(value[0x3F], 0x3C1E);
+        assert_eq!(value[0x7E], f32_to_bf16(448.0 * SCALE));
+        for (code, v) in value.iter().enumerate() {
+            assert_eq!(f32::from_bits(u32::from(*v) << 16).is_nan(), code & 0x7F == 0x7F, "{code:#x}");
+        }
+        for bad in [0.0, -1.0, f32::NAN, f32::INFINITY, 1e36] {
+            assert!(RowDtype::fp8(bad).is_err(), "{bad}");
+        }
+        // The rows of a checkpoint are those values, and without its scale it is refused.
         let cfg = tiny_cfg();
-        let dir = temp_dir("resident-f32");
-        let store = write_checkpoint(&dir, &cfg, true, RowDtype::F32);
-        let mut table = Qwen4Ple::open(&dir, &store, PREFIX, &cfg, 0).unwrap();
-        let ctx = PleContext::new(&cfg);
-        let tokens = stream(40, 7);
-        let mut expected = vec![0; tokens.len() * cfg.ple_embed_dim as usize];
-        table.lookup_bf16(&ctx, &tokens, &mut expected).unwrap();
-        let bytes = table.resident_bytes().unwrap();
-        table.load_resident(&mut Admitted::ask(bytes, bytes).unwrap()).unwrap();
-        let mut got = vec![0; expected.len()];
-        table.lookup_bf16(&ctx, &tokens, &mut got).unwrap();
-        assert_eq!(got, expected);
+        let dir = temp_dir("fp8-rows");
+        let store = write_checkpoint(&dir, &cfg, true, RowDtype::Fp8(value));
+        let table = Qwen4Ple::open(&dir, &store, PREFIX, &cfg, 0).unwrap();
+        let (ctx, seq) = (PleContext::new(&cfg), stream(40, 7));
+        let mut out = vec![0u16; seq.len() * 8];
+        table.lookup_bf16(&ctx, &seq, &mut out).unwrap();
+        for (k, &row) in table.ngram_rows(&ctx, &seq).iter().enumerate() {
+            for c in 0..2u64 {
+                assert_eq!(out[k * 2 + c as usize], value[usize::from(cell(row, c) as u8)], "row {row}");
+            }
+        }
+        let err = read_table_scale(&dir, &store, &format!("{PREFIX}.ngram_embedding.shard_0.weight")).unwrap_err();
+        assert!(err.contains("unsupported scale dtype F8_E4M3"), "{err}");
+        assert!(read_table_scale(&dir, &store, "nope").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The host memory asked for before the checkpoint is opened is what the table will take.
+    #[test]
+    fn the_config_tells_the_size_of_the_table_in_either_format() {
+        let dir = temp_dir("declared");
+        let text = r#""text_config": {"vocab_size": 248320, "hidden_size": 2048, "eos_token_id": 248044, "ple_layer_ids": [2],
+            "ngram_vocab_size_base": 10000000, "make_ngram_vocab_size_divisible_by": 512, "split_ngram_parts": 128}"#;
+        let bytes = |rest: &str| {
+            std::fs::write(dir.join("config.json"), format!("{{{text}{rest}}}")).unwrap();
+            declared_table_bytes(&dir).unwrap()
+        };
+        let (_, _, total) = head_layout(10_000_000, 0, 16);
+        let rows = total.div_ceil(512) * 512;
+        assert_eq!(bytes(""), AnonMap::base_mapped_len(rows * 256).unwrap());
+        let fp8 = r#", "quantization_config": {"quant_method": "fp8", "modules_to_convert": ["ple.ple_embedding.ngram_embedding"]}"#;
+        assert_eq!(bytes(fp8), AnonMap::base_mapped_len(rows * 128).unwrap());
+        assert_eq!(bytes(r#", "quantization_config": {"quant_method": "fp8"}"#), bytes(""));
+        assert_eq!(declared_table_bytes(&dir.join("nope")), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2032,11 +2166,8 @@ mod tests {
     fn chunked_ram_partial_full_batch_and_checksum_fallback_match_disk_bit_for_bit() {
         use std::time::Duration;
         let cfg = tiny_cfg();
-        for dtype in [RowDtype::Bf16, RowDtype::F32] {
-            let dir = temp_dir(match dtype {
-                RowDtype::Bf16 => "chunked-bf16",
-                RowDtype::F32 => "chunked-f32",
-            });
+        for dtype in dtypes() {
+            let dir = temp_dir(&format!("chunked-{}", dtype.size()));
             let store = write_checkpoint(&dir, &cfg, true, dtype);
             let disk_table = Qwen4Ple::open(&dir, &store, PREFIX, &cfg, 0).unwrap();
             let seq = stream(48, 19);
@@ -2063,11 +2194,11 @@ mod tests {
             // Split into 4 small chunks: load only the first 2 chunks (partial RAM).
             let chunk_rows = disk_table.rows().div_ceil(4);
             let one_chunk_mapped =
-                AnonMap::base_mapped_len(chunk_rows * disk_table.row_width() as u64).unwrap();
+                AnonMap::base_mapped_len(chunk_rows * disk_table.kept_width() as u64).unwrap();
             assert_eq!(
                 ResidentTable::chunks_for_budget(
                     disk_table.rows(),
-                    disk_table.row_width(),
+                    disk_table.kept_width(),
                     chunk_rows,
                     one_chunk_mapped * 2,
                 ),
@@ -2076,7 +2207,7 @@ mod tests {
             assert_eq!(
                 ResidentTable::chunks_for_budget(
                     disk_table.rows(),
-                    disk_table.row_width(),
+                    disk_table.kept_width(),
                     chunk_rows,
                     one_chunk_mapped - 1,
                 ),
@@ -2142,6 +2273,9 @@ mod tests {
             assert_eq!(got_full, want_single);
             assert_eq!(full_table.stats().disk_rows, 0);
             assert_eq!(full_table.stats().ram_rows, (seq.len() * 4) as u64);
+            // FP8 codes are kept as they are: half of what the BF16 rows would take.
+            let st = full_table.stats();
+            assert_eq!((st.loaded_bytes, st.total_bytes), (st.total_bytes, full_table.rows() * 2 * dtype.size().min(2)));
 
             // Corrupt 1 bit in chunk 0, verify scrubber catches and drops only chunk 0,
             // and subsequent lookup still returns exact uncorrupted bytes from disk.

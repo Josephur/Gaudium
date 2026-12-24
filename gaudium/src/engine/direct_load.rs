@@ -38,6 +38,45 @@ fn stop_error(asked: bool) -> std::result::Result<(), String> {
     if asked { Err(STOPPED.into()) } else { Ok(()) }
 }
 
+/// Most threads and most finished results of [`in_order`].
+const AHEAD: usize = 8;
+
+/// Hands `take` what `make` gives for each of `items`, in their order, on this thread. A few
+/// threads make the next ones meanwhile. The first error ends it.
+// TODO(rusty-bends-overhaul): `take` sees the results of the first items, each once and in order,
+// and no more than AHEAD of them exist at a time.
+pub(crate) fn in_order<T: Sync, R: Send, E: From<String> + Send>(
+    items: &[T],
+    make: impl Fn(&T) -> std::result::Result<R, E> + Sync,
+    mut take: impl FnMut(&T, R) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
+    use std::sync::{mpsc, Mutex};
+    let (made, results): (Vec<_>, Vec<_>) = items.iter().map(|_| mpsc::sync_channel(1)).unzip();
+    // A thread takes a place before the next item, so the first item not made yet always has one.
+    let (place, places) = mpsc::channel();
+    (0..AHEAD).try_for_each(|_| place.send(())).map_err(|e| e.to_string())?;
+    let next = Mutex::new((places, items.iter().zip(made)));
+    std::thread::scope(|scope| {
+        for _ in 0..AHEAD.min(items.len()) {
+            scope.spawn(|| loop {
+                let Ok(mut n) = next.lock() else { return };
+                let (Ok(()), Some((item, made))) = (n.0.recv(), n.1.next()) else { return };
+                drop(n);
+                // (nobody waits for it after an error)
+                let _ = made.send(make(item));
+            });
+        }
+        // (moved in, so that an error ends the threads that wait for a place)
+        let place = place;
+        for (item, result) in items.iter().zip(results) {
+            let result = result.recv().map_err(|_| E::from("a thread that makes weights ended".into()))??;
+            take(item, result)?;
+            let _ = place.send(());
+        }
+        Ok(())
+    })
+}
+
 /// `bytes` in order, in pieces of at most [`UPLOAD_CHUNK`], each with its offset. `check` is asked
 /// before every piece, and its error ends the walk.
 // TODO(rusty-bends-overhaul): the pieces cover `bytes` once, in order, up to the first refusal.
@@ -112,6 +151,29 @@ pub(crate) fn zero_spans(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn results_come_in_order_and_an_error_ends_it() {
+        let items: Vec<u64> = (0..100).collect();
+        let mut got = vec![];
+        let slow = |&n: &u64| {
+            std::thread::sleep(std::time::Duration::from_micros(n * 37 % 211));
+            if n == 90 { Err("no 90".to_string()) } else { Ok(n * n) }
+        };
+        let end = in_order(&items, slow, |&n, square| {
+            assert_eq!(square, n * n);
+            got.push(n);
+            Ok(())
+        });
+        assert_eq!((end, &got[..]), (Err("no 90".into()), &items[..90]));
+        let mut calls = 0;
+        let refused = in_order(&items, slow, |_, _| {
+            calls += 1;
+            Err("stop".to_string())
+        });
+        assert_eq!((refused, calls), (Err("stop".into()), 1));
+        assert_eq!(in_order(&[], slow, |_, _| Ok(())), Ok(()));
+    }
     use std::cell::Cell;
 
     #[test]

@@ -213,7 +213,10 @@ on one thread, on the same card with the driver 1.24.1; "now" is Direct with the
   checks. The 11 s reply is the reference's on both. The 3.5 s reply is too on E2B; E4B leaves out its last
   full stop, where the reference's lead is 0.125 in log-probability. Card memory planned: 10.48 GiB and 15.37 GiB.
   First token of a new 11 s clip: 43.9 ms and 61.9 ms.
-- Not measured: more than 2,500 tokens around a clip, several lanes.
+- On four lanes of 32,768 tokens (`--parallel 4`) E4B and 12B gave text, clips, images and a video, alone and
+  all ten requests at once, the tokens of one lane of 131,072. So they did with FP8 weights, on E4B with the
+  K/V in FP8 too.
+- Not measured: more than 2,500 tokens around a clip.
 
 ## Not yet
 - `--build-cache` compiles the largest clip's recipes only; other clip sizes compile on first use.

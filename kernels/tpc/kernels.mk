@@ -639,7 +639,7 @@ GA_KERNELS := ga_prep:ga_prep_gaudi2.c: ga_prepk:ga_prep_gaudi2.c:-DKEQV ga_soft
   ga_rmsnorm_pad:ga_rmsnorm_gaudi2.c:-DPADDED ga_core4:ga_combine_gaudi2.c:-DGA_NV2=4+-DCORE ga_core8:ga_combine_gaudi2.c:-DGA_NV2=8+-DCORE \
   ga_ple:ga_ple_gaudi2.c: ga_resnorm:ga_resnorm_gaudi2.c: ga_resnorms:ga_resnorm_gaudi2.c:-DSCALE \
   ga_rmsnorm_fp8:ga_rmsnorm_gaudi2.c:-DPADDED+-DFP8 ga_core4_fp8:ga_combine_gaudi2.c:-DGA_NV2=4+-DCORE+-DFP8 ga_core8_fp8:ga_combine_gaudi2.c:-DGA_NV2=8+-DCORE+-DFP8 \
-  ga_gelu_fp8:ga_gelu_gaudi2.c:-DFP8 ga_gelu_clip:ga_gelu_gaudi2.c:-DCLIP ga_resnorm_fp8:ga_resnorm_gaudi2.c:-DFP8 ga_resnorms_fp8:ga_resnorm_gaudi2.c:-DSCALE+-DFP8 \
+  ga_gelu_fp8:ga_gelu_gaudi2.c:-DFP8 ga_resnorm_fp8:ga_resnorm_gaudi2.c:-DFP8 ga_resnorms_fp8:ga_resnorm_gaudi2.c:-DSCALE+-DFP8 \
   ga_resnorm_clip:ga_resnorm_gaudi2.c:-DCLIP ga_resnorm_bare_clip:ga_resnorm_gaudi2.c:-DBARE+-DCLIP ga_act_clip:ga_act_gaudi2.c:-DCLIP \
   ga_relattn_clip:ga_relattn_gaudi2.c:-DCLIP ga_rmsnorm_clip:ga_rmsnorm_gaudi2.c:-DCLIP \
   ga_subsample:ga_subsample_gaudi2.c: ga_subsample_taps:ga_subsample_gaudi2.c:-DTAPS ga_biasnorm:ga_biasnorm_gaudi2.c: ga_lnrelu_pad:ga_lnrelu_gaudi2.c:-DPADDED
@@ -785,13 +785,13 @@ $(KDIR)/libgaudium_sr.so: $(GLUE_SRC)/sr_glue.cpp $(GLUE_SRC)/elf_cache.inc $(GL
 # Their glue is libgaudium_ik.so, a plugin of its own beside the other glue libraries.
 IK_KERNELS := ik_mix:ik_mix_gaudi2.c: ik_mixf:ik_mix_gaudi2.c:-DPF32 ik_gin:ik_gin_gaudi2.c: ik_mgate:ik_mgate_gaudi2.c: ik_mgatef:ik_mgate_gaudi2.c:-DFG_F32 \
   ik_norm:ik_norm_gaudi2.c: ik_save:ik_save_gaudi2.c: ik_conva:ik_conv_gaudi2.c: ik_convm:ik_conv_gaudi2.c:-DMLP ik_qprep:ik_qprep_gaudi2.c: \
-  ik_kvprep:ik_kvprep_gaudi2.c: ik_softmax:ik_softmax_gaudi2.c: ik_combine:ik_combine_gaudi2.c: ik_route:ik_route_gaudi2.c: ik_moe_act:ik_moe_act_gaudi2.c: ik_moe_act_b:ik_moe_act_gaudi2.c:-DBLOCKS \
+  ik_kvprep:ik_kvprep_gaudi2.c: ik_softmax:ik_softmax_gaudi2.c: ik_softmaxh:ik_softmax_gaudi2.c:-DHEADS ik_qpreph:ik_qprep_gaudi2.c:-DHEADS ik_kvpreph:ik_kvprep_gaudi2.c:-DHEADS ik_combineh:ik_combine_gaudi2.c:-DHEADS ik_combine:ik_combine_gaudi2.c: ik_route:ik_route_gaudi2.c: ik_moe_act:ik_moe_act_gaudi2.c: ik_moe_act_b:ik_moe_act_gaudi2.c:-DBLOCKS \
   ik_argmax:ik_argmax_gaudi2.c: ik_qprep8:ik_qprep_gaudi2.c:-DKV8 ik_kvprep8:ik_kvprep_gaudi2.c:-DKV8 ik_softmax8:ik_softmax_gaudi2.c:-DKV8 ik_combine8:ik_combine_gaudi2.c:-DKV8 \
   ik_mixn:ik_mix_gaudi2.c:-DNORM ik_mixfn:ik_mix_gaudi2.c:-DPF32+-DNORM ik_convas:ik_conv_gaudi2.c:-DSAVE ik_convms:ik_conv_gaudi2.c:-DMLP+-DSAVE \
-  ik_kvpreps:ik_kvprep_gaudi2.c:-DSAVE ik_mgatefn:ik_mgate_gaudi2.c:-DFG_F32+-DNORM
+  ik_kvpreps:ik_kvprep_gaudi2.c:-DSAVE+-DHEADS ik_mgatefn:ik_mgate_gaudi2.c:-DFG_F32+-DNORM
 # $(1) object stem, $(2) source, $(3) variant flags joined by +
 define IK_RULE
-$$(KDIR)/$(1)_gaudi2.o: $$(TPC_SRC)/$(2) $$(TPC_SRC)/ik_common.h $$(TPC_SRC)/ik_comb.h | $$(KDIR)
+$$(KDIR)/$(1)_gaudi2.o: $$(TPC_SRC)/$(2) $$(TPC_SRC)/ik_common.h $$(TPC_SRC)/mg_sigmoid.h $$(TPC_SRC)/attn_softmax16_coeffs.h $$(TPC_SRC)/ik_comb.h | $$(KDIR)
 	cd $$(TPC_SRC) && $$(TPC_CC) -march=gaudi2 -O2 $(subst +, ,$(3)) -x c++ -c $(2) -o $$@
 KERNEL_OBJS += $$(KDIR)/$(1)_gaudi2.o
 endef
@@ -816,9 +816,13 @@ IK_FAST_KERNELS := ik_route_r:ik_route_r_gaudi2.c: ik_route_rp:ik_route_r_gaudi2
   ik_deq_w4_gu:ik_deq_gaudi2.c:-DGU ik_deq_w4_dn:ik_deq_gaudi2.c: \
   ik_deq_w8_gu:ik_deq_gaudi2.c:-DGU+-DW8 ik_deq_w8_dn:ik_deq_gaudi2.c:-DW8 \
   ik_deq_w4_gu_b:ik_deq_gaudi2.c:-DGU+-DBLOCKS ik_deq_w8_gu_b:ik_deq_gaudi2.c:-DGU+-DW8+-DBLOCKS \
+  ik_deq_w4_gu_k:ik_deq_gaudi2.c:-DGU+-DBANK ik_deq_w8_gu_k:ik_deq_gaudi2.c:-DGU+-DW8+-DBANK \
+  ik_deq_w4_dn_k:ik_deq_gaudi2.c:-DBANK ik_deq_w8_dn_k:ik_deq_gaudi2.c:-DW8+-DBANK direct_ik_act:direct_ik_act_gaudi2.c: \
+  ik_deq_w4_gu_f:ik_deq_gaudi2.c:-DGU+-DBANK+-DFP8 ik_deq_w8_gu_f:ik_deq_gaudi2.c:-DGU+-DW8+-DBANK+-DFP8 \
+  ik_deq_w4_dn_f:ik_deq_gaudi2.c:-DBANK+-DFP8 ik_deq_w8_dn_f:ik_deq_gaudi2.c:-DW8+-DBANK+-DFP8 direct_ik_act_fp8:direct_ik_act_gaudi2.c:-DFP8 \
   ik_w4_gu_d:ik_w4_mv_gaudi2.c:-DGU+-DIK_MV_MAXN=2 ik_w8_gu_d:ik_w4_mv_gaudi2.c:-DGU+-DW8+-DIK_MV_MAXN=2
 define IK_FAST_RULE
-$$(KDIR)/$(1)_gaudi2.o: $$(TPC_SRC)/$(2) $$(TPC_SRC)/ik_common.h $$(IK_MV_DEPS) | $$(KDIR)
+$$(KDIR)/$(1)_gaudi2.o: $$(TPC_SRC)/$(2) $$(TPC_SRC)/ik_common.h $$(TPC_SRC)/mg_sigmoid.h $$(IK_MV_DEPS) | $$(KDIR)
 	cd $$(TPC_SRC) && $$(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off $(subst +, ,$(3)) -x c++ -c $(2) -o $$@
 KERNEL_OBJS += $$(KDIR)/$(1)_gaudi2.o
 endef
@@ -958,10 +962,39 @@ $(KDIR)/direct_rows_group_wide_gaudi2.o: $(TPC_SRC)/direct_rows_group_gaudi2.c |
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDIRECT_GROUP_WIDE -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/direct_rows_group_wide_gaudi2.o
 KERNEL_ASMS += $(KDIR)/direct_rows_group_wide_gaudi2.asm
+$(KDIR)/direct_rows_count_gaudi2.o: $(TPC_SRC)/direct_rows_share_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DCOUNT -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/direct_rows_count_gaudi2.o
+KERNEL_ASMS += $(KDIR)/direct_rows_count_gaudi2.asm
+$(KDIR)/direct_rows_sum_gaudi2.o: $(TPC_SRC)/direct_rows_share_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DSUM -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/direct_rows_sum_gaudi2.o
+KERNEL_ASMS += $(KDIR)/direct_rows_sum_gaudi2.asm
+$(KDIR)/direct_rows_place_gaudi2.o: $(TPC_SRC)/direct_rows_share_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DPLACE -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/direct_rows_place_gaudi2.o
+KERNEL_ASMS += $(KDIR)/direct_rows_place_gaudi2.asm
 $(KDIR)/direct_rows_group_trim_gaudi2.o: $(TPC_SRC)/direct_rows_group_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDIRECT_GROUP_TRIM -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/direct_rows_group_trim_gaudi2.o
 KERNEL_ASMS += $(KDIR)/direct_rows_group_trim_gaudi2.asm
+# The same grouping, a row with the routes of another one (direct_rows_from.h).
+define ROWS_FROM_RULE
+$$(KDIR)/$(1)_from_gaudi2.o: $$(TPC_SRC)/$(1)_gaudi2.c $$(TPC_SRC)/direct_rows_from.h | $$(KDIR)
+	cd $$(TPC_SRC) && $$(TPC_CC) -march=gaudi2 -O2 -DDIRECT_ROWS_FROM -x c++ -c $(1)_gaudi2.c -o $$@
+KERNEL_OBJS += $$(KDIR)/$(1)_from_gaudi2.o
+KERNEL_ASMS += $$(KDIR)/$(1)_from_gaudi2.asm
+endef
+$(foreach k,direct_rows_plan direct_rows_plan8 direct_rows_group,$(eval $(call ROWS_FROM_RULE,$(k))))
+$(KDIR)/direct_mcomb_pieces_gaudi2.o: $(TPC_SRC)/moe_mme_gc_gaudi2.c $(MME_DEPS) | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DPIECES -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/direct_mcomb_pieces_gaudi2.o
+$(KDIR)/direct_mcomb_pieces_fp8_gaudi2.o: $(TPC_SRC)/moe_mme_gc_gaudi2.c $(MME_DEPS) | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DPIECES -DFP8 -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/direct_mcomb_pieces_fp8_gaudi2.o
+$(KDIR)/direct_rows_plan_pieces_gaudi2.o: $(TPC_SRC)/direct_rows_plan_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DPROJECTIONS=6 -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/direct_rows_plan_pieces_gaudi2.o
 $(KDIR)/direct_mcomb_pad_gaudi2.o: $(TPC_SRC)/moe_mme_gc_gaudi2.c $(MME_DEPS) | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DPAD_ZERO -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/direct_mcomb_pad_gaudi2.o
@@ -1015,15 +1048,14 @@ $(eval $(call ATTN_COLS_RULE,finish,finish,))
 KERNEL_OBJS += $(ATTN_COLS_OBJS)
 
 # ---- shared vision encoder (engine/direct_vit)
-VIT_OBJS := $(patsubst %,$(KDIR)/vit_%_gaudi2.o,heads softmax join residual gelu normheads sandwich softmax_held join_wide)
-$(VIT_OBJS): $(KDIR)/%.o: $(TPC_SRC)/%.c $(TPC_SRC)/vit_common.h | $(KDIR)
+VIT_OBJS := $(patsubst %,$(KDIR)/vit_%_gaudi2.o,heads softmax join residual gelu gated_gelu normheads sandwich)
+$(VIT_OBJS): $(KDIR)/%.o: $(TPC_SRC)/%.c $(TPC_SRC)/vit_common.h $(TPC_SRC)/vit_parts.h $(TPC_SRC)/wh256.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
-$(KDIR)/vit_join_wide_gaudi2.o: $(TPC_SRC)/wh256.h
 # the same for towers whose projections are held inside bounds
-VIT_CLIP_OBJS := $(patsubst %,$(KDIR)/vit_%_clip_gaudi2.o,join join_wide normheads sandwich)
-$(VIT_CLIP_OBJS): $(KDIR)/%_clip_gaudi2.o: $(TPC_SRC)/%_gaudi2.c $(TPC_SRC)/vit_common.h $(TPC_SRC)/wh256.h | $(KDIR)
+VIT_CLIP_OBJS := $(patsubst %,$(KDIR)/vit_%_clip_gaudi2.o,join gated_gelu normheads sandwich)
+$(VIT_CLIP_OBJS): $(KDIR)/%_clip_gaudi2.o: $(TPC_SRC)/%_gaudi2.c $(TPC_SRC)/vit_common.h $(TPC_SRC)/vit_parts.h $(TPC_SRC)/wh256.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DCLIP -x c++ -c $(notdir $<) -o $@
-$(VIT_OBJS) $(VIT_CLIP_OBJS) $(KDIR)/ga_gelu_gaudi2.o $(KDIR)/ga_gelu_fp8_gaudi2.o $(KDIR)/ga_gelu_clip_gaudi2.o: $(TPC_SRC)/clip_bounds.h
+$(VIT_OBJS) $(VIT_CLIP_OBJS): $(TPC_SRC)/clip_bounds.h
 KERNEL_OBJS += $(VIT_OBJS) $(VIT_CLIP_OBJS)
 
 # ---- Muse Glimmer 1.5 Direct-SCAL TPC kernels (Direct-SCAL only, no Synapse glue)

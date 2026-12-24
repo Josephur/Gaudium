@@ -2,16 +2,58 @@
 
 The engine writes a live-stats record while it serves (`gaudium/src/live_report.rs`; the record's
 fields and the card-sharing side are in [card-sharing.md](card-sharing.md)). Its optional
-`profile` object is the level-0 profiler of `gaudium/src/live_profile.rs`: always on, host-only,
-no device calls. It has two parts, a decode window and the current request's prefill entry.
+`profile` object is the level-0 profiler of `gaudium/src/live_profile.rs`, always on. It has two
+parts, a decode window and the current request's prefill entry. GB are 1e9 bytes. `peak_gbps` is
+the Gaudi 2 HBM2E specification, 2450 GB/s (vendor white paper and architecture page, tier B),
+and is only a scale.
+
+What the numbers rest on depends on the engine, and the block names it:
+
+| | Direct engines | graph engines |
+|---|---|---|
+| HBM traffic | counted by the card itself (`hbm_basis`); where it cannot be, `hbm_why` says why | modelled from the recipe's graph: no `hbm_basis` |
+| parts of a step | the host's clock (`split_basis`) | the step's time shared out by modelled bytes (`split_basis`) |
+
+## Decode on a Direct engine
+
+```json
+"profile": {"level": 0, "phase": "decode", "window_steps": 41, "step_ms": 24.2,
+  "dev_ms": 23.4, "busy_pct": 96.7, "idle_pct": 3.3,
+  "hbm": {"gbps": 2145.3, "read_gbps": 2140.1, "write_gbps": 5.2, "gb_per_step": 51.9,
+          "window_ms": 1003.1, "peak_gbps": 2450},
+  "hbm_basis": "counted at two of the card's twelve memory controllers, ...",
+  "split_ms": {"verify": 23.4, "drafts": 0.0, "readout": 0.3, "other": 0.5},
+  "split_basis": "host clock: ...", "timing_basis": "host clock: ...",
+  "prefill": {"ms": 812.0, "gb": 1400.2, "gbps": 1724.0, "launches": 12,
+              "basis": "counted ...", "hbm": {"tiles": 12, ...}}}
+```
+
+- `split_ms` adds up to `step_ms`: the time the host waited for the model's programs (`verify`) and the
+  drafter's (`drafts`), the time it took to choose the tokens (`readout`), and everything else (`other`:
+  uploads, the reply's way to the server and back, other requests' prompts read in between). `dev_ms` is
+  `verify` + `drafts`, an upper bound of the card's time. The engine marks what it works on with
+  `live_profile::part`, on the thread that runs its card.
+- `hbm` covers the newest window of about a second (the first one 0.1 s), all traffic of the card in it.
+  `gb_per_step` is `null` for a window that also read prompt rows.
+- During a reply the block describes about the last second, and the one after its end the whole reply.
+- The count comes from two of the card's twelve memory controllers, times six (`gaudium/src/card_meter.rs`).
+  The controllers share the traffic evenly: with replies of Qwen3.8, Gemma E4B, Glimmer and Qwen4 any two of
+  them gave the bytes of all twelve within 1.3 % in every 0.2 s, and the two that are read within 0.5 %.
+  Copies of known size between host and card were counted within 0.1 % (all measured on the card, tier A).
+  Starting and reading the count takes the host 0.2 ms per window, and replies were as fast with it as without.
+- Only the process that has the card open can count, and only where the driver offers its debug interface.
+  A count has 32 bits, which the memory's full speed fills in 21.5 s: a window longer than 20 s (the engine
+  was at one step all that time) is dropped. Wherever a step's traffic is missing, `hbm_why` names the
+  reason, and the Web UI shows it in the tile.
+
+An engine that runs in a process of its own sends the block to the server with its tokens, so a reply's
+`live` events carry it whatever the engine.
+
+## Decode on a graph engine
 
 All HBM figures are an **engine model, not a hardware counter**: every node of a recipe's graph
 description is charged the bytes of the persistent tensors it reads and writes (`Traffic`),
-split by data kind (`weights`, `kv`, `state`, `act`), and divided by host-clock time. GB are
-1e9 bytes. `peak_gbps` is the Gaudi 2 HBM2E specification, 2450 GB/s (vendor white paper and
-architecture page, tier B), and is only a scale.
-
-## Decode
+split by data kind (`weights`, `kv`, `state`, `act`), and divided by host-clock time.
 
 Over the launches of about the last second:
 
@@ -37,9 +79,9 @@ the HBM flow of every busy lane's steps together, `gb_per_step` the bytes of one
 (the weights once, plus each busy lane's caches, state and activations), and `step_ms` the
 interval between batched launches. That is the meaning the Web UI readout's HBM flow and step
 split show for a reply served in a lane. With one lane busy, a batched launch reads what a
-single stream's step reads.
+single stream's step reads. A Direct engine counts the same way: its steps are those of all lanes.
 
-A batched step's byte model is built from the graph description its recipe is compiled from
+On a graph engine, a batched step's byte model is built from the graph description its recipe is compiled from
 (`LiveReporter::step_with` for a speculative step, which may be queued ahead; a marked launch,
 `launch_begin_with`, for a `K = 0` step, which also gives `dev_ms` and `busy_pct`). Per slot,
 its caches, state and checkpoint writes are charged as in a single stream's step; the weights
@@ -83,7 +125,7 @@ and the card's own view of the gap between launches, for every decode path.
 
 ## Prefill
 
-From the first finished prefill tile on (and kept through decode), the `prefill` entry:
+From the first finished prefill tile on (and kept through decode), the `prefill` entry. On a graph engine:
 
 ```json
 "prefill": {"ms": 41200.0, "gb": 58000.0, "gbps": 1407.8, "tflops": 9.1, "launches": 40000,

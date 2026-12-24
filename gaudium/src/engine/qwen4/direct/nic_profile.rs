@@ -41,6 +41,26 @@ fn mme_file() -> Result<g2cf_exec::firmware::Image> {
     Ok(Overrides::new(Base::G2cfDag(MmeImage::Reports)).image(Role::Mme)?)
 }
 
+/// The matrix engine image with these `bytes`, read from `path`. The images of a release belong to
+/// its program: another release's are refused here, before the card is opened.
+// TODO(rusty-bends-overhaul): only bytes with a digest the SDK names for an image are taken for it.
+fn identify(path: &Path, bytes: &[u8]) -> Result<MmeImage> {
+    let hash = sha256(bytes);
+    let named = |kind| Overrides::new(Base::G2cfDag(kind)).image(Role::Mme).map(|image| image.sha256());
+    let known = [MmeImage::Reports, MmeImage::Compact, MmeImage::SramB].into_iter().find(|&kind| named(kind).is_ok_and(|h| h == hash));
+    let short = |h: &[u8]| h[..4].iter().map(|b| format!("{b:02x}")).collect::<String>();
+    known.ok_or_else(|| {
+        let wanted = named(MmeImage::Reports).map_or("unknown".into(), |h| short(&h));
+        format!(
+            "{} is from another release than this program: its sha256 starts with {}, the program needs {wanted}. \
+             Start the program with the profile of its own release, or make one with --q4-nic-profile stage",
+            path.display(),
+            short(&hash)
+        )
+        .into()
+    })
+}
+
 struct Profile {
     mme: MmeImage,
     nic: Release,
@@ -50,19 +70,11 @@ struct Profile {
 impl Profile {
     fn verify(mme_path: &Path, nic_path: &Path) -> Result<Self> {
         let mme_bytes = read(mme_path, mme_file()?.size())?;
+        let mme = identify(mme_path, &mme_bytes)?;
         let nic_bytes = read(nic_path, fw::IMAGE_BYTES as usize)?;
         check_image(&nic_bytes)?;
         let nic = Release::identify(sha256(&nic_bytes))?;
         nic.check_requested()?;
-        let hash = sha256(&mme_bytes);
-        let mme = [MmeImage::Reports, MmeImage::Compact, MmeImage::SramB]
-            .into_iter()
-            .find(|&kind| {
-                Overrides::new(Base::G2cfDag(kind))
-                    .image(Role::Mme)
-                    .is_ok_and(|img| img.sha256() == hash)
-            })
-            .ok_or("expected a pinned standalone Compact, Reports or SRAM B MME")?;
         let selection = nic.select(mme)?;
         let plan = selection.verify(|role, name| match role {
             Role::NicScaleUp => Ok(nic_bytes.clone()),
@@ -130,7 +142,7 @@ impl Profile {
         })?;
         eprintln!("[gaudium] Direct-SCAL NIC {:?} with {:?} MME, verified {} scale-up ARCs ({} assigned roles), read-only discovery, stock scale-out",
             self.nic, self.mme, count.get(), active.get());
-        Ok(session)
+        crate::engine::direct_experts::routes::opened(session)
     }
 }
 
@@ -169,7 +181,10 @@ pub(crate) fn check_routed(root: &Path) -> Result<()> {
         return check_reports(root);
     }
     let image = mme_file()?;
-    Ok(image.check(&read(&root.join("images").join(image.filename()), image.size())?)?)
+    let path = root.join("images").join(image.filename());
+    let bytes = read(&path, image.size())?;
+    identify(&path, &bytes)?;
+    Ok(image.check(&bytes)?)
 }
 
 pub(super) fn open(
@@ -324,6 +339,17 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn an_image_of_another_release_is_refused_with_the_reason() {
+        let path = Path::new("/r/profiles/q4/images/eng_g2cf_mme.bin");
+        let said = identify(path, &[0; 64]).unwrap_err().to_string();
+        let wanted = mme_file().unwrap().sha256();
+        let wanted: String = wanted[..4].iter().map(|b| format!("{b:02x}")).collect();
+        for part in [path.to_str().unwrap(), "from another release", "f5a5fd42", &wanted, "--q4-nic-profile stage"] {
+            assert!(said.contains(part), "{said}");
+        }
     }
 
     #[test]

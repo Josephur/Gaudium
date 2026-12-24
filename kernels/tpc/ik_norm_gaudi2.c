@@ -4,8 +4,6 @@
 // the same values in a pass of one row, of several rows and in a prefill tile.
 //  in0 x f32 {H, T, NQ} split layout (slice j)   in1 w bf16 {H}   out0 y bf16 {H, T}.   index space {T}.   scalars: j, eps (f32 bits)
 #include "ik_common.h"
-#define LD2(x_, b_, t_, j_) ({ float128 _x; int5 _c = {128 * (b_), (t_), (j_), 0, 0}; _x.v1 = v_f32_ld_tnsr_b(_c, x_); _c[0] += 64; _x.v2 = v_f32_ld_tnsr_b(_c, x_); _x; })
-
 void main(tensor x, tensor w, tensor y, int j, int eps_bits)
 {
     const int5 idx = get_index_space_offset();
@@ -14,16 +12,16 @@ void main(tensor x, tensor w, tensor y, int j, int eps_bits)
     const int H = get_dim_size(y, 0), NB = H / 128;
     const float eps = *(float*)&eps_bits, invh = 1.0f / (float)H;
     for (int t = idx[0]; t < idx[0] + isz[0]; ++t) {
-        float64 a = 0.f;
-        for (int b = 0; b < NB; ++b) { const float128 v = LD2(x, b, t, j); a = a + v.v1 * v.v1 + v.v2 * v.v2; }
-        const float64 r = v_rsqrt_f32(REDUCE64(a, P8, P4, P2, P1) * invh + eps);
+        int5 c = {0, t, j, 0, 0};
+#define TERM(b_, a_) { const float128 v = NEXTF(x, c); a_ = MAC2(v, v.v1, v.v2, a_); }
+        SUM_BLOCKS(a0, a1, TERM)
+        const float64 r = ik_rsqrt(MAC1(REDUCE64(SUM4(a0, a1), P8, P4, P2, P1), invh, (float64)eps));
+        int5 cw = {0, 0, 0, 0, 0}, co = {0, t, 0, 0, 0};
+        c[0] = 0;
+#pragma unroll 4
         for (int b = 0; b < NB; ++b) {
-            const float128 v = LD2(x, b, t, j);
-            int5 wc = {128 * b, 0, 0, 0, 0};
-            const float128 g = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(wc, w));
-            float128 o; o.v1 = v.v1 * r * g.v1; o.v2 = v.v2 * r * g.v2;
-            int5 oc = {128 * b, t, 0, 0, 0};
-            v_bf16_st_tnsr(oc, y, v_convert_f32_to_bf16_all_b(o));
+            const float128 g = NEXTB(w, cw), v = NEXTF(x, c);
+            PUTNB(y, co, MUL2(MUL2(v, r, r), g.v1, g.v2))
         }
     }
 }

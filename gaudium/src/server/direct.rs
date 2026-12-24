@@ -31,7 +31,7 @@ impl Comparison {
                 // one lane: the request's own picker; batched: the parent's
                 | Route::Glimmer { .. }
                 // the parent picks every row a request controls
-                | Route::Gemma4 { .. } => true,
+                | Route::Gemma4 { .. } | Route::Inkling2 { .. } => true,
             }),
         }
     }
@@ -56,7 +56,7 @@ impl Comparison {
     // A Direct lane verifies a drafted block against the actual target picks, row by row and
     // in order: the request's own picker applies its penalties, bias and grammar to each row
     // and records the row's log probabilities. So such a request keeps the drafter.
-    // (of the batched lanes only Qwen4's take one)
+    // (of the batched lanes only Qwen4's take one, and Inkling 2 has none)
     // TODO(rusty-bends-overhaul): a route is listed only when a block stops at the first pick
     // that differs from its draft, so a host-picked stream equals its K=0 stream.
     pub(super) fn verifies_host_picks(&self, id: &str) -> bool {
@@ -65,7 +65,7 @@ impl Comparison {
             Self::DSpine { .. } | Self::Direct(_) => true,
             Self::Aliases(routes) => routes.get(id).is_some_and(|route| match route {
                 Route::Qwen4 { .. } | Route::Q4Batch { .. } | Route::DSpine { .. } | Route::Glimmer { .. } | Route::Gemma4 { .. } => true,
-                Route::Q3Batch { .. } => false,
+                Route::Q3Batch { .. } | Route::Inkling2 { .. } => false,
             }),
             Self::WaveSteps => false,
         }

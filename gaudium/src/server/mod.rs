@@ -845,7 +845,7 @@ impl AppState {
         }
         let m = &self.models[idx];
         // the configured precision, else the engine's automatic one: FP8 graphs for a
-        // block-FP8 checkpoint
+        // block-FP8 checkpoint, and the checkpoint's own formats on a Direct engine
         let (fp8_weights, fp8_moe_experts) = {
             use crate::engine::fp8_graph::WeightPrecision as P;
             let configured = self
@@ -854,15 +854,13 @@ impl AppState {
                 .iter()
                 .find(|(id, _)| *id == m.id)
                 .and_then(|(_, o)| o.precision);
-            match configured {
-                Some(P::Fp8) => (true, m.spec.family == ModelFamily::Qwen4Moe),
-                Some(P::HybridMoeFp8) => (false, m.spec.family == ModelFamily::Qwen4Moe),
-                Some(P::Bf16) => (false, false),
-                Some(P::Auto) | None => (
-                    m.spec.fp8_quantized,
-                    m.spec.fp8_quantized && m.spec.family == ModelFamily::Qwen4Moe,
-                ),
+            let direct = self.is_direct(idx);
+            match configured.unwrap_or(P::Auto) {
+                P::Auto if direct => P::Auto.of_checkpoint(&m.spec),
+                P::Auto if m.spec.fp8_quantized => P::Fp8,
+                format => format,
             }
+            .runs(m.spec.family)
         };
         // the readout matrix the load will settle on (a request it refuses never loads)
         let lm_head = {
@@ -984,7 +982,7 @@ impl AppState {
         let facts = self.run_facts(idx);
         let desc = self.model_desc_with(idx, &facts);
         let (greedy, sampled, loaded, greedy_only) = readout::method_set(facts.drafter.as_ref());
-        let selectable = readout::selectable_methods(facts.drafter.as_ref(), spec_off_ok(m));
+        let selectable = readout::selectable_methods(facts.drafter.as_ref(), self.spec_off_ok(idx));
         let startup_str = startup_s
             .filter(|_| facts.from_engine)
             .map(|v| format!(",\"startup_s\":{v:.1}"))
@@ -1027,7 +1025,7 @@ impl AppState {
         let info = self.engine_info_json(res_idx, warmup_s);
         let desc = self.model_desc_with(res_idx, &facts);
         let (greedy, sampled, loaded, greedy_only) = readout::method_set(facts.drafter.as_ref());
-        let selectable = readout::selectable_methods(facts.drafter.as_ref(), spec_off_ok(m));
+        let selectable = readout::selectable_methods(facts.drafter.as_ref(), self.spec_off_ok(res_idx));
         format!(
             "{{\"type\":\"hello\",\"backend\":\"engine\",\"model\":{},\"n_ctx\":{},\"vision\":{},\
              \"speculative\":{},\"logprobs\":{},\"precision\":{},\
@@ -1059,7 +1057,7 @@ impl AppState {
             .map(|i| {
                 let f = self.run_facts(i);
                 let (g, smp, _, _) = readout::method_set(f.drafter.as_ref());
-                let sel = readout::selectable_methods(f.drafter.as_ref(), spec_off_ok(&self.models[i]));
+                let sel = readout::selectable_methods(f.drafter.as_ref(), self.spec_off_ok(i));
                 (f.drafter.is_some(), readout::precision_word(&f), g, smp, sel)
             })
             .collect();
@@ -1400,6 +1398,13 @@ impl AppState {
 
     fn is_direct(&self, idx: usize) -> bool {
         self.comparison.as_ref().is_some_and(|owner| owner.direct_alias(&self.models[idx].id))
+    }
+
+    /// Whether the engine of model `idx` can run one request without its drafter
+    /// (`gaudium_method: "0"`).
+    fn spec_off_ok(&self, idx: usize) -> bool {
+        let m = &self.models[idx];
+        crate::engine::spec_off_per_request(m.spec.family, m.lanes, self.is_direct(idx))
     }
 
     /// The tokens a request of model `idx` bans for the model: its suppressed ones, where a
@@ -2678,11 +2683,6 @@ fn effort_override(
 /// The `architecture.input_modalities` of a model list entry: text and documents (a PDF's text
 /// layer and text files, read for any model) always, images and videos when the model is served
 /// with its vision tower, audio when it is served with its audio encoder.
-/// Whether model `m`'s engine can run one request without its drafter (`gaudium_method: "0"`).
-fn spec_off_ok(m: &RegisteredModel) -> bool {
-    crate::engine::spec_off_per_request(m.spec.family, m.lanes)
-}
-
 /// A JSON array of strings.
 fn jq_list(items: &[String]) -> String {
     format!("[{}]", items.iter().map(|s| jq(s)).collect::<Vec<_>>().join(","))
@@ -4847,6 +4847,19 @@ fn handle_patch_control(state: &Arc<AppState>, req: &HttpRequest, stream: &mut C
     if val.get("weights").is_some() {
         return weight_control::handle(state, idx, &val, stream);
     }
+    // Direct aliases in Piece 1 support manual mode only; refuse auto mode with HTTP 400 before card load.
+    if state.comparison.as_ref().is_some_and(|s| s.selects(&m.id)) {
+        if let Some(st) = insight::steering_of(state.insight_off(idx).as_deref(), &m.id) {
+            if let Ok(ask) = crate::steer::Ask::parse_route(&val) {
+                if let Ok(next) = st.control().with(&ask, &st.patch) {
+                    if let Err(e) = crate::engine::direct_steer::manual_dose(&next) {
+                        write_error(stream, 400, "invalid_request_error", &e);
+                        return;
+                    }
+                }
+            }
+        }
+    }
     match insight::steer_set(&val, state.insight_off(idx).as_deref(), &m.id, m.spec.family) {
         Ok(steer) => write_json(stream, 200, &format!("{{\"model\":{},\"steer\":{steer}}}", json::quote_json(&m.id))),
         Err(e) => write_error(stream, 400, "invalid_request_error", &e),
@@ -5621,6 +5634,7 @@ fn drive_lanes(state: Arc<AppState>, idx: usize) {
         };
         state.publish_engine_event();
         let mut feed = state.lanes.feed(idx, engine.vision_shares_decode_rope());
+        feed.media_beside = engine.lanes_keep_media();
         let st = &state;
         let mut last_busy = crate::core::lanes::session_active(0);
         feed.on_lanes = Some(Box::new(move |busy| {
@@ -6764,10 +6778,12 @@ fn run_chat(
     let device_media = !prompt.media.is_empty() && m.vision.as_ref().is_some_and(|serve| {
         crate::vision::media::needs_card_decode(&prompt.media, serve, &state.media, state.is_direct(idx))
     });
+    let peer = (!prompt.media.is_empty()).then(|| stream.try_clone().ok()).flatten();
+    let gone = || peer.as_ref().is_some_and(Conn::peer_closed);
     let pass = if device_media {
         DecodePass::Routed(&state.media, NEVER_GONE)
     } else {
-        DecodePass::Cpu(&state.media)
+        DecodePass::Cpu(&state.media, &gone)
     };
     let (prompt_ids, media, audio) =
         match tokenize_prompt_with_media(m, &prompt, !device_media, Some(pass)) {
@@ -7049,6 +7065,14 @@ fn run_prompt(
             return;
         }
     };
+    if state.comparison.as_ref().is_some_and(|s| s.selects(&state.models[idx].id)) {
+        if let Some(st) = insight::steering_of(state.insight_off(idx).as_deref(), &state.models[idx].id) {
+            if let Err(e) = crate::engine::direct_steer::effective_manual_dose(&st, steer_ask.as_ref()) {
+                refuse(api, stream, begun.as_ref(), 400, "invalid_request_error", &e);
+                return;
+            }
+        }
+    }
     // Structured output (`response_format`, strict tools): the reply's grammar, applied per
     // position on the same host-picked path.
     let structured_req = match structured::request(val, &prompt) {
@@ -7145,7 +7169,7 @@ fn run_prompt(
         .and_then(|v| v.as_str())
         .filter(|w| !w.is_empty() && *w != "default");
     let spec_off = want_method == Some(readout::METHOD_OFF);
-    if !crate::verified::spec_off_admitted(drafter.is_some(), spec_off_ok(m), spec_off) {
+    if !crate::verified::spec_off_admitted(drafter.is_some(), state.spec_off_ok(idx), spec_off) {
         refuse(
             api,
             stream,
@@ -7198,7 +7222,7 @@ fn run_prompt(
                     "method '{want}' is not available for this request: this engine runs {m_loaded} \
                      ({} requests: {method}; selectable: {})",
                     if is_greedy { "greedy" } else { "sampled" },
-                    readout::selectable_methods(drafter, spec_off_ok(m)).join(" "),
+                    readout::selectable_methods(drafter, state.spec_off_ok(idx)).join(" "),
                 ),
             );
             return;
@@ -7673,8 +7697,9 @@ fn run_prompt(
         seed: choices::choice_seed(seed, r as u64),
         logprobs: taps[r].clone(),
         insight: insight_tap.clone().filter(|_| r == 0),
-        // A separate Direct alias must not change another model's steering.
-        steer: (!state.comparison.as_ref().is_some_and(|s| s.selects(&state.models[idx].id)))
+        // Only models served with steering receive a steering request handle.
+        steer: insight::steering_of(insight_off.as_deref(), &state.models[idx].id)
+            .is_some()
             .then(|| steer[r].clone()),
         ..params.clone()
     };

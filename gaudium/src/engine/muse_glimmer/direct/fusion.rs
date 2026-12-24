@@ -13,6 +13,7 @@
 use super::layout::Drafter;
 use super::{Result, DRAFT_K, MAX_CTX, ROWS, VOCAB};
 use crate::dfusion::Tap;
+use crate::live_profile::{during, part, Phase};
 use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::Instant,
@@ -501,6 +502,7 @@ pub(super) fn decode(
             break;
         }
         let t0 = Instant::now();
+        part(Phase::Draft);
         let room = pos + ROWS <= limit;
         let seed = if room && plan.source == Source::Seed {
             let answer = fusion.call(Call::SeedChain).map_err(Fail::Host)?;
@@ -514,7 +516,9 @@ pub(super) fn decode(
         // TODO(rusty-bends-overhaul): a plain step writes only the anchor
         // row at the same cursor as verification and consumes no proposals.
         if !room || (plan.source == Source::Seed && seed.is_none()) {
+            part(Phase::Verify);
             let next = target.step(anchor, pos).map_err(Fail::device)?;
+            part(Phase::Other);
             if next as usize >= VOCAB {
                 return Err(Fail::Device("target token outside the vocabulary".into()));
             }
@@ -582,7 +586,9 @@ pub(super) fn decode(
         for (dst, &id) in block.iter_mut().zip(&ids) {
             *dst = id as u32;
         }
+        part(Phase::Verify);
         let greedy = target.verify(&block, pos).map_err(Fail::device)?;
+        part(Phase::Other);
         out.launches += 1;
         out.blocks += 1;
         out.drafted += WIDTH;
@@ -659,7 +665,7 @@ pub(super) fn decode(
         step += 1;
         if alive && plan.source == Source::Assistant {
             // The drafter's context takes the rows of this pass before it drafts again.
-            target.absorb().map_err(Fail::device)?;
+            during(Phase::Draft, || target.absorb()).map_err(Fail::device)?;
         }
     }
     if timing && lookup_hits > 0 {

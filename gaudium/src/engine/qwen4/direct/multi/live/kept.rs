@@ -190,11 +190,17 @@ fn planned_rows(layout: &Layout, max_ctx: u64) -> Result<Rows> {
 /// together, V permuted in blocks of 128 rows; the indexer has one key row a position and one
 /// block entry for four of them, both in order.
 pub(super) fn saved_rows(model: Span, layout: &Layout, heads: u64, max_ctx: u64) -> Result<Vec<SavedRows>> {
+    saved_rows_at(|at, n| Ok(model.subspan(at, n)?), layout, heads, max_ctx)
+}
+
+/// [`saved_rows`] of a lane whose caches, laid out as in `layout`, lie where `place` has the one at an
+/// offset of it.
+pub(super) fn saved_rows_at(place: impl Fn(u64, u64) -> Result<Span>, layout: &Layout, heads: u64, max_ctx: u64) -> Result<Vec<SavedRows>> {
     CACHES
         .into_iter()
         .zip([heads, heads, 1, 1])
         .map(|(kind, heads)| {
-            let caches: Vec<Span> = layout.named_caches(kind).into_iter().map(|(at, n)| model.subspan(at, n)).collect::<std::result::Result<_, _>>()?;
+            let caches: Vec<Span> = layout.named_caches(kind).into_iter().map(|(at, n)| place(at, n)).collect::<Result<_>>()?;
             let row_bytes = caches.first().ok_or("an attention cache is missing")?.bytes() / (heads * max_ctx);
             Ok(SavedRows { caches, chunk_rows: KV_CHUNK, heads, row_bytes, block: SAVED_GRID })
         })

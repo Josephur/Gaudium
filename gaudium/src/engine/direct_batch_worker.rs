@@ -39,10 +39,10 @@ type Teardown = Arc<Mutex<Option<String>>>;
 // TODO(rusty-bends-overhaul): every admitted batch request decodes K=0 unless
 // the load drafts, and has no steering, ghost draft or insight callback the
 // worker would drop.
-pub(crate) fn untransmitted(p: &GenParams, tapped: bool, drafts: bool) -> Option<&'static str> {
+pub(crate) fn untransmitted(p: &GenParams, tapped: bool, drafts: bool, steered: bool) -> Option<&'static str> {
     if !drafts && (p.spec_k.is_some_and(|k| k != 0) || p.force_draft_k.is_some()) {
         Some("speculative decoding (only K=0)")
-    } else if p.steer.is_some() || (p.ghost.is_some() && !drafts) || (p.insight.is_some() && !tapped) {
+    } else if (p.steer.is_some() && !steered) || (p.ghost.is_some() && !drafts) || (p.insight.is_some() && !tapped && !steered) {
         Some("steering, ghost drafts or insight taps")
     } else {
         None
@@ -59,26 +59,38 @@ pub(crate) fn request_widths(loaded: &[u64], p: &GenParams) -> Reply<Vec<u64>> {
     super::option_support::pinned_widths(loaded, p)
 }
 
-/// Why a batched lane refuses a request before it takes a lane: images or audio, an empty prompt, a
-/// prompt that leaves no row for a reply, or a setting the link cannot carry. `widths`: the draft
-/// widths the lanes are loaded with.
-// TODO(rusty-bends-overhaul): an admitted request has no media and 1 <= prompt length < max_ctx.
+/// The drafting of a load whose worker says which draft widths it `loaded` (`None`: all it was asked
+/// for). Without any it does not draft.
+// TODO(rusty-bends-overhaul): a load announces no draft width that no step of it verifies.
+fn announced(drafter: Option<SpecInfo>, loaded: Option<Vec<u64>>) -> Option<SpecInfo> {
+    match loaded {
+        Some(draft_k) => drafter.filter(|_| !draft_k.is_empty()).map(|d| SpecInfo { draft_k, ..d }),
+        None => drafter,
+    }
+}
+
+/// Why a batched lane refuses a request before it takes a lane: an empty prompt, one that leaves no
+/// row for a reply, or a setting the link cannot carry. `widths`: the draft widths the lanes are
+/// loaded with. (What its images and clips must be: [`Proxy::admit_media`].)
+// TODO(rusty-bends-overhaul): an admitted request has 1 <= prompt length < max_ctx.
 pub(crate) fn lane_refusal(
     short: &str,
-    has_media: bool,
     prompt_len: usize,
     max_ctx: u64,
     params: &GenParams,
     widths: &[u64],
+    steered: bool,
 ) -> Option<String> {
     // Only the session of one lane reports a step's drafts to the parent.
     let preview = || params.ghost.as_ref().map(|_| "ghost drafts");
-    if let Some(what) = untransmitted(params, false, !widths.is_empty()).or_else(preview) {
+    if let Some(what) = untransmitted(params, false, !widths.is_empty(), steered).or_else(preview) {
         Some(format!("batched {short} Direct does not support {what}"))
+    } else if let Some(why) = super::option_support::lane_pin(params) {
+        Some(why.into())
     } else if let Err(e) = request_widths(widths, params) {
         Some(e)
-    } else if has_media || prompt_len == 0 || prompt_len as u64 >= max_ctx {
-        Some(format!("invalid prompt, or images or audio, for batched {short} Direct"))
+    } else if prompt_len == 0 || prompt_len as u64 >= max_ctx {
+        Some(format!("a prompt of {prompt_len} tokens leaves batched {short} Direct no room to reply in a context of {max_ctx}"))
     } else {
         None
     }
@@ -96,6 +108,17 @@ const LANE_STEP_RESULT: u8 = 11;
 const LANE_SESSION_END: u8 = 12;
 const H6_PATH: &str = "/proc/self/fd/1";
 
+/// The device images a worker opens on, before a staged profile replaces them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Environment {
+    /// The parent's.
+    Inherited,
+    /// The stock ones ([`direct_owner::stock_environment`]).
+    Stock,
+    /// Those that route experts ([`direct_owner::routed_environment`]).
+    Routed,
+}
+
 /// Static identity and launch contract for one Direct-SCAL batch worker family.
 #[derive(Clone, Copy)]
 pub(crate) struct WorkerProfile {
@@ -107,8 +130,8 @@ pub(crate) struct WorkerProfile {
     pub long_name: &'static str,
     /// Short family label used in session and child-side diagnostics.
     pub short_name: &'static str,
-    /// Whether to apply `direct_owner::stock_environment` before `direct_owner::configure`.
-    pub stock_environment: bool,
+    /// The device images the worker opens on.
+    pub environment: Environment,
     pub predicted_position: bool,
     pub dense_conversion: bool,
 }
@@ -127,11 +150,17 @@ pub struct BatchLaneStepResult {
     pub dones: Vec<(usize, GenReport)>,
     /// The drafts each lane verified, where several lanes draft.
     pub drafted: Vec<(usize, u64)>,
+    /// The requests that ended because their lane cannot serve them, with the reason.
+    pub refused: Vec<(usize, String)>,
 }
 
 /// Model-specific batch server operations executed inside the worker subprocess.
 pub(crate) trait LaneServer {
     fn hbm_bytes(&self) -> [u64; 5];
+    /// The draft widths this load verifies (`None`: all it was asked for).
+    fn draft_widths(&self) -> Option<Vec<u64>> {
+        None
+    }
     /// Prompt reuse as of the last finished request (`None`: this load keeps no position).
     fn prefix_stats(&self) -> Option<PrefixStats> {
         None
@@ -162,6 +191,10 @@ pub(crate) trait LaneServer {
     fn vision_report(&mut self) -> Option<VisionReport> {
         None
     }
+    /// The same for lane `lane`'s own last request.
+    fn vision_report_of(&mut self, _lane: usize) -> Option<VisionReport> {
+        self.vision_report()
+    }
     /// How much of the prompt a one-lane request has read, and how much of that it took over from an
     /// earlier one (`None`: no request, or a family that does not say).
     fn prompt_rows(&self) -> Option<[u64; 2]> {
@@ -172,6 +205,23 @@ pub(crate) trait LaneServer {
         Vec::new()
     }
     fn clear_all(&mut self);
+    /// Digest of the steering patch the worker actually loaded (`None` when steering is off).
+    fn steer_digest(&self) -> Option<[u64; 2]> {
+        None
+    }
+    /// Reports any deferred device fault (such as a failed steering dose reset on cancel/clear)
+    /// so the worker ends the session before another request can be admitted.
+    fn check_healthy(&self) -> Reply<()> {
+        Ok(())
+    }
+    /// Sets the steering dose to apply to the next request admitted on `lane`.
+    fn set_steer_dose_next(&mut self, _lane: usize, _dose: f32) -> Reply<()> {
+        Ok(())
+    }
+    /// Updates `lane`'s steering dose between drained steps of an active request.
+    fn set_steer_dose_live(&mut self, _lane: usize, _dose: f32) -> Reply<()> {
+        Ok(())
+    }
     /// Work for the time between two requests; it ends soon after `stop` says that one waits.
     fn idle(&mut self, _stop: &mut dyn FnMut() -> bool) -> Reply<()> {
         Ok(())
@@ -225,6 +275,7 @@ use super::direct_wire::{bad, Link};
 use super::lane_reuse::LaneHomes;
 use super::rope::RopeScaling;
 use super::qwen3::spec::readout::SpecInfo;
+use crate::verified::VisDevice;
 const HOST_GENERATE: u8 = 13;
 const HOST_STEP: u8 = 14;
 /// Behind each engine step of a one-request generation that did not end it. The parent answers
@@ -241,10 +292,19 @@ const PROBES: u8 = 20;
 const CLIP_ROWS: u8 = 21;
 /// What the last step of a one-lane request did, behind its tokens.
 const LAUNCH: u8 = 22;
+/// A one-request generation ends here, refused: the reason follows. The worker serves the next one.
+const REFUSED: u8 = 25;
 /// The drafts a step verified, ahead of its tokens, for a request that shows them.
 const DRAFTS: u8 = 23;
+/// Parent to child, ahead of a request: lane index and initial manual steering dose (f32).
+const STEER_DOSE: u8 = 24;
+/// Parent to child, between drained steps of a lane session: lane index and updated live steering
+/// dose (f32) for an active request that follows `POST /gaudium/patch`.
+const STEER_DOSE_LIVE: u8 = 26;
 const GO: u8 = 0;
 const STOP: u8 = 1;
+/// Answer to [`STEPPED`]: continue and update lane 0's steering dose to the f32 that follows.
+const GO_DOSE: u8 = 2;
 /// Steps the worker may run ahead of the parent's answers. A request whose rows the parent picks
 /// runs none: its answers and picks would share the link.
 const AHEAD: u32 = 1;
@@ -263,6 +323,8 @@ struct Proxy {
     homes: LaneHomes,
     /// Whether the worker bound the shared taps.
     tapped: bool,
+    /// Active steering control when `--steer` was loaded for this model.
+    steer: Option<Arc<crate::steer::Steering>>,
     /// The drafter it loaded.
     drafter: Option<SpecInfo>,
     images: Images,
@@ -300,6 +362,22 @@ pub(crate) struct Features<'a> {
     pub drafter: Option<SpecInfo>,
     /// Whether several lanes draft too.
     pub lanes_draft: bool,
+    /// Whether several lanes take images and audio too.
+    pub lanes_media: bool,
+}
+
+/// Refuses what no K=0 text worker can be told: it opens a fresh configuration from paths, context,
+/// lanes and kept prompt positions. The caller has settled the formats.
+pub(crate) fn text_only(cfg: &EngineConfig, what: &str) -> Reply<()> {
+    use crate::verified::IkMoeForm::{IkMoeAuto, IkMoeRouted};
+    if cfg.spec.is_some() || cfg.embed_mode || cfg.vision_max_patches != 0
+        || cfg.audio_max_tokens != 0 || cfg.weight_patch.is_some() || !cfg.live_patches.is_empty()
+        || cfg.steer_file.is_some() || cfg.moe_cache_mb != 0 || cfg.moe_cache_host_mb != 0
+        || cfg.ple_tier.is_some() || !matches!(cfg.moe_form, IkMoeAuto | IkMoeRouted)
+    {
+        return Err(format!("{what} requires text-only K=0 without patches, steering, expert caching, dense expert layout or PLE tiering"));
+    }
+    Ok(())
 }
 
 /// Starts a worker whose family binds no taps and takes no images.
@@ -330,7 +408,7 @@ pub(crate) fn start_featured<F>(
 where
     F: FnOnce(&EngineConfig, u64) -> Reply<(ModelSpec, MemReport, u64)>,
 {
-    let Features { staged, taps: ask, vision, audio, drafter, lanes_draft } = features;
+    let Features { staged, taps: ask, vision, audio, drafter, lanes_draft, lanes_media } = features;
     if !profile.dense_conversion {
         super::fp8_graph::require_bf16(cfg, profile.long_name)?;
     }
@@ -338,7 +416,7 @@ where
     if lanes > 1 && ask.is_some() {
         return Err(format!("{} runs its taps on one lane", profile.long_name));
     }
-    if lanes > 1 && (vision.is_some() || audio.is_some()) {
+    if lanes > 1 && (vision.is_some() || audio.is_some()) && !lanes_media {
         return Err(format!("{} takes images and audio on one lane", profile.long_name));
     }
     if lanes > 1 && drafter.is_some() && !lanes_draft {
@@ -364,8 +442,10 @@ where
     let (parent, socket) = UnixStream::pair().map_err(|e| e.to_string())?;
     let link = Link::new(parent).map_err(|e| e.to_string())?;
     let mut cmd = Command::new("/proc/self/exe");
-    if profile.stock_environment {
-        direct_owner::stock_environment(&mut cmd)?;
+    match profile.environment {
+        Environment::Inherited => (),
+        Environment::Stock => direct_owner::stock_environment(&mut cmd)?,
+        Environment::Routed => direct_owner::routed_environment(&mut cmd)?,
     }
     if let Some(root) = staged {
         direct_owner::profile_environment(&mut cmd, root);
@@ -380,6 +460,7 @@ where
     if cfg.load_stop.asked() {
         return Err(super::direct_load::STOPPED.into());
     }
+    let steer = cfg.steer_file.as_ref().map(crate::steer::load).transpose()?;
     let child = cmd
         .arg(profile.worker_arg)
         .stdin(Stdio::from(OwnedFd::from(socket)))
@@ -399,6 +480,7 @@ where
         prefix: None,
         homes: LaneHomes::new(lanes as usize),
         tapped: ask.is_some(),
+        steer,
         drafter,
         images: Images { limits: ImageLimits::new(profile.short_name, cfg, vision.as_ref()), spec: vision, next: Vec::new(), report: None },
         audio,
@@ -431,6 +513,8 @@ where
         let images = proxy.images.spec.is_some();
         proxy.link.send_u64(if images { cfg.vision_max_patches } else { 0 })?;
         proxy.link.send_u64(cfg.vision_max_tokens)?;
+        proxy.link.tag((cfg.vision_device == VisDevice::VisHost).into())?;
+        proxy.link.send_u64(cfg.vision_host_budget_bytes)?;
         proxy.link.send_u64(if proxy.audio.is_some() { cfg.audio_max_tokens } else { 0 })?;
         ask.unwrap_or_default().write(&mut proxy.link.write)?;
         proxy.link.send_drafter(checkpoint.as_ref().map(|(dir, ks)| (*dir, ks.as_slice())))?;
@@ -444,6 +528,7 @@ where
             |l, b| l.tag(b),
             |l, n| l.send_u64(n),
         )?;
+        super::direct_steer::write_worker_source(&mut proxy.link, cfg.steer_file.as_ref(), |l, s| l.send_text(s))?;
         proxy.link.flush()?;
         direct_owner::await_start(&mut proxy.child, proxy.link.read.get_ref(), &cfg.load_stop);
         match proxy.link.code()? {
@@ -455,6 +540,18 @@ where
                     return Ok(Err(format!("incompatible {} worker", profile.long_name)));
                 }
                 proxy.prefix = proxy.link.recv_prefix()?;
+                proxy.drafter = announced(proxy.drafter.take(), proxy.link.recv_widths()?);
+                let worker_digest = super::direct_steer::read_worker_digest(
+                    &mut proxy.link,
+                    |l| l.code(),
+                    |l| l.recv_u64(),
+                )?;
+                if let Err(e) = super::direct_steer::verify_worker_digest(
+                    proxy.steer.as_deref(),
+                    worker_digest,
+                ) {
+                    return Ok(Err(e));
+                }
                 Ok(Ok(()))
             }
             ERROR => Ok(Err(proxy.link.recv_text()?)),
@@ -517,16 +614,45 @@ fn publish_views(
     feed.lanes(&views);
 }
 
+/// The last event of a lane's request.
+fn end_job(job: &mut LaneJob, report: Reply<GenReport>, vision: Option<VisionReport>, prefix: Option<PrefixStats>) {
+    (job.out)(LaneOut::Done(Box::new(LaneDone { report, vision, prefix, host_tier: None })));
+}
+
 fn fail_active(active: &mut [Option<LaneJob>], err: &str) {
-    for slot in active.iter_mut() {
-        if let Some(mut job) = slot.take() {
-            (job.out)(LaneOut::Done(Box::new(LaneDone {
-                report: Err(err.to_string()),
-                vision: None,
-                prefix: None,
-                host_tier: None,
-            })));
+    for mut job in active.iter_mut().filter_map(Option::take) {
+        end_job(&mut job, Err(err.to_string()), None, None);
+    }
+}
+
+impl Proxy {
+    /// A request's clips, inside the load's limits.
+    fn clips_of(&self, clips: Vec<crate::audio::ClipFeatures>) -> Reply<Vec<Clip>> {
+        if clips.is_empty() {
+            return Ok(Vec::new());
         }
+        let input = self.audio.as_ref().ok_or_else(|| format!("{} was loaded without audio input", self.profile.long_name))?;
+        let clips = clips.into_iter().map(|c| input.clip(c)).collect::<Reply<Vec<Clip>>>()?;
+        input.validate(&clips)?;
+        Ok(clips)
+    }
+
+    /// Refuses a prompt whose placeholder rows are not its media's: a user can type a placeholder.
+    fn paired(&self, prompt: &[i32], images: &[PreparedImage], clips: &[Clip]) -> Reply<()> {
+        let rows = |n: usize| n as u64;
+        let (of_images, of_clips): (Vec<u64>, Vec<u64>) = (images.iter().map(|i| rows(i.n_tokens())).collect(), clips.iter().map(|c| rows(c.tokens)).collect());
+        paired_runs(prompt, &self.images.spec.as_ref().map_or([-1; 2], |s| s.pads()), self.audio.map(|a| a.pad), &of_images, &of_clips).map(drop)
+    }
+
+    /// The images and clips of a lane's request, or why the load refuses them.
+    // TODO(rusty-bends-overhaul): an admitted request's media are inside the load's limits, and each
+    // has its own placeholder rows in the prompt.
+    fn admit_media(&self, job: &mut LaneJob) -> Reply<(Vec<PreparedImage>, Vec<Clip>)> {
+        let images = job.images.take().unwrap_or_default();
+        self.images.limits.validate(self.images.spec.as_ref(), &images)?;
+        let clips = self.clips_of(job.audio.take().unwrap_or_default())?;
+        self.paired(&job.prompt, &images, &clips)?;
+        Ok((images, clips))
     }
 }
 
@@ -543,6 +669,9 @@ impl GenEngine for Proxy {
     fn lanes(&self) -> usize {
         self.lanes
     }
+    fn lanes_keep_media(&self) -> bool {
+        true
+    }
     fn prefix_stats(&self) -> Option<PrefixStats> {
         self.prefix
     }
@@ -550,7 +679,8 @@ impl GenEngine for Proxy {
         self.broken
     }
     fn live_profile(&self) -> Option<crate::live_report::ProfileHandle> {
-        (self.lanes == 1).then(|| self.feed.handle())
+        // (several lanes: only the card's profile, their steps go to each lane's own feed)
+        Some(self.feed.handle())
     }
     fn teardown_status(&self) -> Option<Teardown> {
         Some(self.teardown.clone())
@@ -575,13 +705,7 @@ impl GenEngine for Proxy {
     }
     fn set_request_audio(&mut self, clips: Vec<crate::audio::ClipFeatures>) -> Reply<()> {
         self.clips.clear();
-        if clips.is_empty() {
-            return Ok(());
-        }
-        let input = self.audio.as_ref().ok_or_else(|| format!("{} was loaded without audio input", self.profile.long_name))?;
-        let clips = clips.into_iter().map(|c| input.clip(c)).collect::<Reply<Vec<Clip>>>()?;
-        input.validate(&clips)?;
-        self.clips = clips;
+        self.clips = self.clips_of(clips)?;
         Ok(())
     }
     fn read_audio_embeddings(&mut self) -> Reply<Vec<u8>> {
@@ -621,26 +745,46 @@ impl GenEngine for Proxy {
         if self.broken {
             return Err(format!("closed {} worker", self.profile.long_name));
         }
-        if let Some(what) = untransmitted(p, self.tapped, self.drafter.is_some()) {
+        if let Some(what) = untransmitted(p, self.tapped, self.drafter.is_some(), self.steer.is_some()) {
             return Err(format!("{} does not support {what}", self.profile.long_name));
         }
+        let steer_ask = p.steer.as_ref().and_then(|r| r.ask);
+        let steer_init = match &self.steer {
+            Some(st) => {
+                let ver = st.version();
+                let dose = super::direct_steer::effective_manual_dose_for(st, p.steer.as_ref())?;
+                Some((Arc::clone(st), ver, dose))
+            }
+            None => None,
+        };
         // A width the load does not have is refused here: the worker takes only what it can run.
         request_widths(self.drafter.as_ref().map_or(&[], |d| &d.draft_k), p)?;
-        // So is a prompt whose placeholder rows are not its media's: a user can type a placeholder.
-        let rows = |n: usize| n as u64;
-        let (of_images, of_clips): (Vec<u64>, Vec<u64>) = (images.iter().map(|i| rows(i.n_tokens())).collect(), clips.iter().map(|c| rows(c.tokens)).collect());
-        paired_runs(prompt, &self.images.spec.as_ref().map_or([-1; 2], |s| s.pads()), self.audio.map(|a| a.pad), &of_images, &of_clips)?;
+        self.paired(prompt, &images, &clips)?;
         let mut control = Control::new(p, prompt.len());
         let drafting = !request_widths(self.drafter.as_ref().map_or(&[], |d| &d.draft_k), p)?.is_empty();
         self.feed.begin(prompt.len(), self.profile.long_name, if drafting { "drafting" } else { "K=0" });
         self.link.stay_awake(control.is_some());
+        let mut refused = false;
         let run = (|| -> io::Result<Reply<GenReport>> {
+            let mut steer_state = steer_init;
+            if let Some((_, _, dose)) = &steer_state {
+                self.link.tag(STEER_DOSE)?;
+                self.link.send_u64(0)?;
+                self.link.send_f32(*dose)?;
+            }
             self.link.tag(if control.is_some() {
                 HOST_GENERATE
             } else {
                 GENERATE
             })?;
-            send_request(&mut self.link, prompt, p, &images, &clips)?;
+            let mut p_wire = p.clone();
+            if !self.tapped {
+                if let Some(tap) = &p.insight {
+                    tap.no_readout(super::direct_steer::NO_READOUT_REASON);
+                }
+                p_wire.insight = None;
+            }
+            send_request(&mut self.link, prompt, &p_wire, &images, &clips)?;
             self.link.flush()?;
             let mut generated = Vec::new();
             let mut stopped = false;
@@ -650,7 +794,7 @@ impl GenEngine for Proxy {
             let mut picked = 0;
             loop {
                 match self.link.code()? {
-                    OBSERVATION => taps::read_observation(&mut self.link.read)?,
+                    OBSERVATION => self.feed.observed(taps::read_observation(&mut self.link.read)?),
                     READOUT => {
                         let tap = p.insight.as_ref().ok_or_else(|| bad("unsolicited worker readout"))?;
                         tap.push(readouts.read(&mut self.link, tap.base(), generated.len())?);
@@ -665,7 +809,32 @@ impl GenEngine for Proxy {
                     }
                     STEPPED => {
                         stopped |= cancel.is_some_and(|c| c.load(Ordering::Relaxed));
-                        self.link.tag(if stopped { STOP } else { GO })?;
+                        if stopped {
+                            self.link.tag(STOP)?;
+                        } else if let Some((st, last_ver, last_dose)) = steer_state
+                            .as_mut()
+                            .filter(|_| super::direct_steer::follows_live_control(steer_ask.as_ref()))
+                        {
+                            let now = st.version();
+                            if now != *last_ver {
+                                *last_ver = now;
+                                if let Ok(next_dose) = super::direct_steer::manual_dose(&st.control()) {
+                                    if next_dose.to_bits() != last_dose.to_bits() {
+                                        *last_dose = next_dose;
+                                        self.link.tag(GO_DOSE)?;
+                                        self.link.send_f32(next_dose)?;
+                                    } else {
+                                        self.link.tag(GO)?;
+                                    }
+                                } else {
+                                    self.link.tag(GO)?;
+                                }
+                            } else {
+                                self.link.tag(GO)?;
+                            }
+                        } else {
+                            self.link.tag(GO)?;
+                        }
                         self.link.flush()?;
                     }
                     ROW => {
@@ -701,6 +870,10 @@ impl GenEngine for Proxy {
                         self.images.report = self.link.recv_vision_report()?;
                         return Ok(Ok(report));
                     }
+                    REFUSED => {
+                        refused = true;
+                        return Ok(Err(self.link.recv_text()?));
+                    }
                     ERROR => return Ok(Err(self.link.recv_text()?)),
                     _ => {
                         return Err(bad(format!(
@@ -723,7 +896,7 @@ impl GenEngine for Proxy {
                 Ok(r)
             }
             Ok(Err(e)) => {
-                self.broken = true;
+                self.broken = !refused;
                 unread(p);
                 Err(e)
             }
@@ -749,6 +922,8 @@ impl GenEngine for Proxy {
         let mut lane_steps = vec![LaneSteps::default(); b];
         // the drafts each lane verified and kept
         let mut drafts = vec![[0u64; 2]; b];
+        // Per-lane steering state: `(follows_live, last_version, last_dose)`.
+        let mut lane_steer: Vec<Option<(bool, u64, f32)>> = vec![None; b];
         let mut exclusive_active = false;
 
         let res = (|| -> Reply<()> {
@@ -765,7 +940,8 @@ impl GenEngine for Proxy {
                         }
                     }
                 }
-                let mut admit_indices = Vec::new();
+                let mut admits = Vec::new();
+                let mut admit_doses: Vec<(usize, f32)> = Vec::new();
                 while !exclusive_active {
                     if active.iter().all(|s| s.is_some()) {
                         break;
@@ -804,22 +980,32 @@ impl GenEngine for Proxy {
                                 break;
                             }
                             let Some(mut job) = feed.take() else { break };
-                            if let Some(err) = lane_refusal(
-                                short,
-                                job.has_images() || job.has_audio(),
-                                job.prompt.len(),
-                                self.max_ctx,
-                                &job.params,
-                                self.drafter.as_ref().map_or(&[], |d| &d.draft_k),
-                            ) {
-                                (job.out)(LaneOut::Done(Box::new(LaneDone {
-                                    report: Err(err),
-                                    vision: None,
-                                    prefix: None,
-                                    host_tier: None,
-                                })));
+                            let widths: &[u64] = self.drafter.as_ref().map_or(&[], |d| &d.draft_k);
+                            if let Some(e) = lane_refusal(short, job.prompt.len(), self.max_ctx, &job.params, widths, self.steer.is_some()) {
+                                end_job(&mut job, Err(e), None, None);
                                 continue;
                             }
+                            let init_steer = match &self.steer {
+                                Some(st) => {
+                                    let ask = job.params.steer.as_ref().and_then(|r| r.ask);
+                                    let ver = st.version();
+                                    match super::direct_steer::effective_manual_dose_for(st, job.params.steer.as_ref()) {
+                                        Ok(dose) => Some((super::direct_steer::follows_live_control(ask.as_ref()), ver, dose)),
+                                        Err(e) => {
+                                            end_job(&mut job, Err(e), None, None);
+                                            continue;
+                                        }
+                                    }
+                                }
+                                None => None,
+                            };
+                            let (images, clips) = match self.admit_media(&mut job) {
+                                Ok(media) => media,
+                                Err(e) => {
+                                    end_job(&mut job, Err(e), None, None);
+                                    continue;
+                                }
+                            };
                             // A conversation goes on in the lane that keeps its rows.
                             let free = |l: usize| active[l].is_none();
                             let home = if self.prefix.is_some() { self.homes.choose(&job.prompt, free) } else { (0..b).find(|&l| free(l)) };
@@ -833,12 +1019,16 @@ impl GenEngine for Proxy {
                             generated[free_idx] = 0;
                             lane_steps[free_idx] = LaneSteps::default();
                             drafts[free_idx] = [0; 2];
+                            lane_steer[free_idx] = init_steer;
+                            if let Some((_, _, dose)) = init_steer {
+                                admit_doses.push((free_idx, dose));
+                            }
                             controls[free_idx] = Control::new(&job.params, job.prompt.len());
                             if controls[free_idx].is_some() {
                                 mask |= 1u64 << free_idx;
                             }
                             active[free_idx] = Some(job);
-                            admit_indices.push(free_idx);
+                            admits.push((free_idx, images, clips));
                             if exclusive {
                                 exclusive_active = true;
                                 break;
@@ -859,21 +1049,69 @@ impl GenEngine for Proxy {
                     std::thread::sleep(Duration::from_millis(1));
                     continue;
                 }
-                if !admit_indices.is_empty() {
+                if !admits.is_empty() {
                     publish_views(&active, &prompt_lens, &generated, feed);
                 }
+                let mut live_doses: Vec<(usize, f32)> = Vec::new();
+                if let Some(st) = &self.steer {
+                    let cur_ver = st.version();
+                    for idx in 0..b {
+                        if active[idx].is_none() || admits.iter().any(|(i, _, _)| *i == idx) || cancels.contains(&idx) {
+                            continue;
+                        }
+                        if let Some((true, last_ver, last_dose)) = lane_steer[idx].as_mut() {
+                            if *last_ver != cur_ver {
+                                *last_ver = cur_ver;
+                                if let Ok(next_dose) = super::direct_steer::manual_dose(&st.control()) {
+                                    if next_dose.to_bits() != last_dose.to_bits() {
+                                        *last_dose = next_dose;
+                                        live_doses.push((idx, next_dose));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let send_res = (|| -> io::Result<()> {
+                    for &(idx, dose) in &admit_doses {
+                        self.link.tag(STEER_DOSE)?;
+                        self.link.send_u64(idx as u64)?;
+                        self.link.send_f32(dose)?;
+                    }
+                    for &(idx, dose) in &live_doses {
+                        self.link.tag(STEER_DOSE_LIVE)?;
+                        self.link.send_u64(idx as u64)?;
+                        self.link.send_f32(dose)?;
+                    }
                     if mask == 0 {
                         self.link.tag(LANE_STEP)?;
                     } else {
                         self.link.tag(HOST_STEP)?;
                         self.link.send_u64(mask)?;
                     }
-                    self.link.send_u64(admit_indices.len() as u64)?;
-                    for &idx in &admit_indices {
-                        let job = active[idx].as_ref().unwrap();
-                        self.link.send_u64(idx as u64)?;
-                        send_request(&mut self.link, &job.prompt, &job.params, &[], &[])?;
+                    self.link.send_u64(admits.len() as u64)?;
+                    for (idx, images, clips) in &admits {
+                        let job = active[*idx].as_ref().unwrap();
+                        self.link.send_u64(*idx as u64)?;
+                        let stripped = if !self.tapped {
+                            if let Some(tap) = &job.params.insight {
+                                tap.no_readout(super::direct_steer::NO_READOUT_REASON);
+                                let mut p = job.params.clone();
+                                p.insight = None;
+                                Some(p)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        send_request(
+                            &mut self.link,
+                            &job.prompt,
+                            stripped.as_ref().unwrap_or(&job.params),
+                            images,
+                            clips,
+                        )?;
                     }
                     self.link.send_u64(cancels.len() as u64)?;
                     for &idx in &cancels {
@@ -892,6 +1130,10 @@ impl GenEngine for Proxy {
                 self.link.stay_awake(mask != 0);
                 let code = loop {
                     let tag = self.link.code().map_err(|e| e.to_string())?;
+                    if tag == OBSERVATION {
+                        self.feed.observed(taps::read_observation(&mut self.link.read).map_err(|e| e.to_string())?);
+                        continue;
+                    }
                     if tag != ROW {
                         break tag;
                     }
@@ -956,23 +1198,32 @@ impl GenEngine for Proxy {
                             self.link.recv_reuse(&mut report).map_err(|e| e.to_string())?;
                             self.prefix = self.link.recv_prefix().map_err(|e| e.to_string())?;
                             report.host_tier = self.prefix.and_then(|p| p.tier());
+                            let vision = self.link.recv_vision_report().map_err(|e| e.to_string())?;
                             if let Some(mut job) = active.get_mut(idx).and_then(|s| s.take()) {
                                 mask &= !(1u64 << idx);
                                 let error = controls[idx].take().and_then(|c| c.error);
                                 prompt_lens[idx] = 0;
                                 generated[idx] = 0;
-                                (job.out)(LaneOut::Done(Box::new(LaneDone {
-                                    report: error.map_or(Ok(report), Err),
-                                    vision: None,
-                                    prefix: self.prefix,
-                                    host_tier: None,
-                                })));
+                                lane_steer[idx] = None;
+                                end_job(&mut job, error.map_or(Ok(report), Err), vision, self.prefix);
                             }
+                        }
+                        let n_refused = self.link.recv_u64().map_err(|e| e.to_string())? as usize;
+                        for _ in 0..n_refused {
+                            let idx = self.link.recv_u64().map_err(|e| e.to_string())? as usize;
+                            let why = self.link.recv_text().map_err(|e| e.to_string())?;
+                            let mut job = active.get_mut(idx).and_then(|s| s.take()).ok_or("a refusal of no request")?;
+                            mask &= !(1u64 << idx);
+                            controls[idx] = None;
+                            lane_steer[idx] = None;
+                            (prompt_lens[idx], generated[idx]) = (0, 0);
+                            // (what the store last told is another request's)
+                            end_job(&mut job, Err(why), None, None);
                         }
                         if exclusive_active && active.iter().all(|s| s.is_none()) {
                             exclusive_active = false;
                         }
-                        if n_toks > 0 || n_dones > 0 {
+                        if n_toks > 0 || n_dones + n_refused > 0 {
                             publish_views(&active, &prompt_lens, &generated, feed);
                         }
                     }
@@ -1154,6 +1405,12 @@ fn serve_open_in(
         let park = (link.recv_u64()?, link.recv_u64()?);
         let store = (PathBuf::from(link.recv_text()?), link.recv_u64()?, link.recv_u64()?, link.recv_u64()? != 0);
         let (patches, tokens) = (link.recv_u64()?, link.recv_u64()?);
+        let device = match link.code()? {
+            0 => VisDevice::VisCard,
+            1 => VisDevice::VisHost,
+            _ => return Err(bad("invalid batch worker image device")),
+        };
+        let host_budget = link.recv_u64()?;
         let audio_tokens = link.recv_u64()?;
         let ask = taps::Ask::read(&mut link.read)?;
         let drafter = link.recv_drafter()?;
@@ -1170,6 +1427,7 @@ fn serve_open_in(
         cfg.lanes = lanes;
         cfg.prefix_slots = prefix_slots;
         (cfg.vision_max_patches, cfg.vision_max_tokens) = (patches, tokens);
+        (cfg.vision_device, cfg.vision_host_budget_bytes) = (device, host_budget);
         cfg.audio_max_tokens = audio_tokens;
         // What the parent planned and admitted: nothing else is parked here.
         cfg.park_told = Some(park);
@@ -1188,6 +1446,7 @@ fn serve_open_in(
         )?;
         cfg.ple_tier = ple_tier;
         cfg.ple_prefix_reserve = ple_prefix_reserve;
+        cfg.steer_file = super::direct_steer::read_worker_source(link, |l| l.recv_text())?;
         Ok(Ok((cfg, PathBuf::from(H6_PATH), lanes)))
     })();
     let (mut cfg, h6, lanes) = match opened {
@@ -1238,6 +1497,13 @@ fn serve_on_link(
         }
         link.send_u64(profile.version)?;
         link.send_prefix(srv.prefix_stats())?;
+        link.send_widths(srv.draft_widths().as_deref())?;
+        super::direct_steer::write_worker_digest(
+            link,
+            srv.steer_digest(),
+            |l, b| l.tag(b),
+            |l, n| l.send_u64(n),
+        )?;
         link.flush()
     })();
     if let Err(e) = ready {
@@ -1246,6 +1512,7 @@ fn serve_on_link(
             profile.short_name
         ));
     }
+    let mut pending_steer: Option<(usize, f32)> = None;
     loop {
         link.stay_awake(false);
         srv.idle(&mut || link.waiting())?;
@@ -1256,6 +1523,7 @@ fn serve_on_link(
         match code {
             CLOSE => break,
             LANE_SESSION_START => {
+                pending_steer = None;
                 if let Err(e) = serve_session(profile, link, srv) {
                     let _ = link.tag(ERROR);
                     let _ = link.send_text(&e);
@@ -1263,8 +1531,21 @@ fn serve_on_link(
                     break;
                 }
             }
+            STEER_DOSE => {
+                let lane = match link.recv_u64() {
+                    Ok(l) => l as usize,
+                    Err(_) => break,
+                };
+                let dose = match link.recv_f32() {
+                    Ok(d) => d,
+                    Err(_) => break,
+                };
+                // Hold until serve_one runs clear_all(), so a single-request GENERATE /
+                // HOST_GENERATE on a multi-lane worker does not wipe the pending dose.
+                pending_steer = Some((lane, dose));
+            }
             GENERATE | HOST_GENERATE => {
-                if let Err(e) = serve_one(link, srv, code == HOST_GENERATE) {
+                if let Err(e) = serve_one(link, srv, code == HOST_GENERATE, pending_steer.take()) {
                     let _ = link.tag(ERROR);
                     let _ = link.send_text(&e);
                     let _ = link.flush();
@@ -1299,10 +1580,21 @@ fn serve_session(
         match link.code().map_err(|e| e.to_string())? {
             LANE_SESSION_END => {
                 srv.clear_all();
+                srv.check_healthy()?;
                 link.tag(DONE)
                     .and_then(|_| link.flush())
                     .map_err(|e| e.to_string())?;
                 return Ok(());
+            }
+            STEER_DOSE => {
+                let lane = link.recv_u64().map_err(|e| e.to_string())? as usize;
+                let dose = link.recv_f32().map_err(|e| e.to_string())?;
+                srv.set_steer_dose_next(lane, dose)?;
+            }
+            STEER_DOSE_LIVE => {
+                let lane = link.recv_u64().map_err(|e| e.to_string())? as usize;
+                let dose = link.recv_f32().map_err(|e| e.to_string())?;
+                srv.set_steer_dose_live(lane, dose)?;
             }
             code @ (LANE_STEP | HOST_STEP) => {
                 let mask = if code == HOST_STEP {
@@ -1330,6 +1622,7 @@ fn serve_session(
                     },
                 )?;
                 let send = (|| -> io::Result<()> {
+                    taps::write_observations(&mut link.write, OBSERVATION)?;
                     link.tag(LANE_STEP_RESULT)?;
                     link.send_u64(step.tokens.len() as u64)?;
                     for &(lane, tok) in &step.tokens {
@@ -1348,6 +1641,12 @@ fn serve_session(
                         link.send_acceptance(report)?;
                         link.send_reuse(report)?;
                         link.send_prefix(srv.prefix_stats_of(*lane))?;
+                        link.send_vision_report(srv.vision_report_of(*lane).as_ref())?;
+                    }
+                    link.send_u64(step.refused.len() as u64)?;
+                    for (lane, why) in &step.refused {
+                        link.send_u64(*lane as u64)?;
+                        link.send_text(why)?;
                     }
                     link.flush()
                 })();
@@ -1371,12 +1670,15 @@ fn serve_session(
 /// stops the request.
 // TODO(rusty-bends-overhaul): every STEPPED frame is answered once and every answer is read
 // before the next request, so no answer is ever taken for a pick or a command.
-fn answers(link: &mut Link, owed: &mut u32, keep: u32) -> Reply<bool> {
+fn answers(link: &mut Link, owed: &mut u32, keep: u32, live_dose: &mut Option<f32>) -> Reply<bool> {
     let mut stop = false;
     while *owed > keep {
         match link.code().map_err(|e| e.to_string())? {
             GO => {}
             STOP => stop = true,
+            GO_DOSE => {
+                *live_dose = Some(link.recv_f32().map_err(|e| e.to_string())?);
+            }
             _ => return Err("unexpected answer to a Direct step".into()),
         }
         *owed -= 1;
@@ -1384,16 +1686,26 @@ fn answers(link: &mut Link, owed: &mut u32, keep: u32) -> Reply<bool> {
     Ok(stop)
 }
 
-fn serve_one(link: &mut Link, srv: &mut dyn LaneServer, host: bool) -> Reply<()> {
+// TODO(rusty-bends-overhaul): a STEER_DOSE sent immediately before GENERATE / HOST_GENERATE is
+// applied after clear_all() so the single-request path on a multi-lane worker never loses it.
+fn serve_one(link: &mut Link, srv: &mut dyn LaneServer, host: bool, pending_steer: Option<(usize, f32)>) -> Reply<()> {
     link.stay_awake(true);
     let first = recv_request(link, 0, srv).map_err(|e| e.to_string())?;
     let (tap, shows) = (first.params.insight.clone(), first.params.ghost.is_some());
     let (started, mut begun, mut read) = (Instant::now(), false, None);
     srv.clear_all();
+    srv.check_healthy()?;
+    if let Some((lane, dose)) = pending_steer {
+        srv.set_steer_dose_next(lane, dose)?;
+    }
     let mut admits = vec![first];
     let (mut owed, ahead, mut stop) = (0u32, if host { 0 } else { AHEAD }, false);
+    let mut live_dose = None;
     loop {
-        stop |= answers(link, &mut owed, ahead)?;
+        stop |= answers(link, &mut owed, ahead, &mut live_dose)?;
+        if let Some(d) = live_dose.take() {
+            srv.set_steer_dose_live(0, d)?;
+        }
         let step = srv.step_lanes(
             std::mem::take(&mut admits),
             if stop { &[0] } else { &[] },
@@ -1422,6 +1734,10 @@ fn serve_one(link: &mut Link, srv: &mut dyn LaneServer, host: bool) -> Reply<()>
             link.tag(LAUNCH).and_then(|_| link.send_launch(launch)).map_err(|e| e.to_string())?;
         }
         send_readouts(link, tap.as_ref()).map_err(|e| format!("Direct worker readouts: {e}"))?;
+        if let Some((_, why)) = step.refused.into_iter().next() {
+            link.tag(REFUSED).and_then(|_| link.send_text(&why)).and_then(|_| link.flush()).map_err(|e| e.to_string())?;
+            return answers(link, &mut owed, 0, &mut live_dose).map(drop);
+        }
         if let Some((_, report)) = step.dones.into_iter().next() {
             link.tag(DONE)
                 .and_then(|_| link.send_base_report(&report, false))
@@ -1431,7 +1747,7 @@ fn serve_one(link: &mut Link, srv: &mut dyn LaneServer, host: bool) -> Reply<()>
                 .and_then(|_| link.send_vision_report(srv.vision_report().as_ref()))
                 .and_then(|_| link.flush())
                 .map_err(|e| e.to_string())?;
-            return answers(link, &mut owed, 0).map(drop);
+            return answers(link, &mut owed, 0, &mut live_dose).map(drop);
         }
         link.tag(STEPPED).and_then(|_| link.flush()).map_err(|e| e.to_string())?;
         owed += 1;
@@ -1443,44 +1759,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_load_announces_the_draft_widths_its_worker_loaded() {
+        let asked = SpecInfo { method: "dflash2", draft_k: vec![1, 3, 7], samples: true, tree: None, drafter_matrix: None };
+        for (loaded, says) in [(None, Some(vec![1, 3, 7])), (Some(vec![1, 7]), Some(vec![1, 7])), (Some(vec![]), None)] {
+            let (a, b) = UnixStream::pair().unwrap();
+            let (mut worker, mut parent) = (Link::new(a).unwrap(), Link::new(b).unwrap());
+            worker.send_widths(loaded.as_deref()).unwrap();
+            worker.flush().unwrap();
+            let told = parent.recv_widths().unwrap();
+            assert_eq!(told, loaded);
+            assert_eq!(announced(Some(asked.clone()), told.clone()).map(|d| d.draft_k), says);
+            assert_eq!(announced(None, told), None);
+        }
+    }
+
+    #[test]
     fn batch_requests_refuse_what_the_link_cannot_carry() {
         let plain = || GenParams { max_new: 1, ..Default::default() };
-        assert_eq!(untransmitted(&plain(), true, false), None);
-        assert_eq!(untransmitted(&GenParams { spec_k: Some(0), ..plain() }, false, false), None);
+        assert_eq!(untransmitted(&plain(), true, false, false), None);
+        assert_eq!(untransmitted(&GenParams { spec_k: Some(0), ..plain() }, false, false, false), None);
         // A drafting load takes a pinned width, and nothing else more.
         let pinned = GenParams { spec_k: Some(3), ..plain() };
-        assert_eq!(untransmitted(&pinned, false, true), None);
-        assert!(untransmitted(&GenParams { steer: Some(crate::steer::Request::new(None)), ..plain() }, false, true).is_some());
+        assert_eq!(untransmitted(&pinned, false, true, false), None);
+        assert!(untransmitted(&GenParams { steer: Some(crate::steer::Request::new(None)), ..plain() }, false, true, false).is_some());
+        assert_eq!(untransmitted(&GenParams { steer: Some(crate::steer::Request::new(None)), ..plain() }, false, true, true), None);
         for p in [
             GenParams { spec_k: Some(1), ..plain() },
             GenParams { force_draft_k: Some(0), ..plain() },
             GenParams { steer: Some(crate::steer::Request::new(None)), ..plain() },
             GenParams { ghost: Some(crate::ghost::GhostTap::new(|_| {})), ..plain() },
         ] {
-            assert!(untransmitted(&p, true, false).is_some());
+            assert!(untransmitted(&p, true, false, false).is_some());
         }
-        // Readouts only from a worker that bound the taps.
+        // Readouts only from a worker that bound the taps (or manual steering, which ignores the UI's readout flag).
         let read = GenParams { insight: Some(InsightTap::new()), ..plain() };
-        assert!(untransmitted(&read, false, false).is_some());
-        assert_eq!(untransmitted(&read, true, false), None);
+        assert!(untransmitted(&read, false, false, false).is_some());
+        assert_eq!(untransmitted(&read, true, false, false), None);
+        assert_eq!(untransmitted(&read, false, false, true), None);
     }
 
     #[test]
-    fn lanes_refuse_images_and_prompts_without_room_but_take_long_prompts() {
+    fn lanes_refuse_prompts_without_room_but_take_long_prompts() {
         let p = GenParams { max_new: 1, ..Default::default() };
-        let refuse = |images, len, ctx| lane_refusal("MG", images, len, ctx, &p, &[]);
-        assert!(refuse(true, 10, 32_768).is_some_and(|e| e.contains("images or audio")));
-        assert!(refuse(false, 0, 32_768).is_some());
-        assert!(refuse(false, 32_768, 32_768).is_some());
-        assert_eq!(refuse(false, 32_767, 32_768), None);
-        assert_eq!(refuse(false, 131_071, 131_072), None);
+        let refuse = |len, ctx| lane_refusal("MG", len, ctx, &p, &[], false);
+        assert!(refuse(0, 32_768).is_some());
+        assert!(refuse(32_768, 32_768).is_some_and(|e| e.contains("32768 tokens")));
+        assert_eq!(refuse(32_767, 32_768), None);
+        assert_eq!(refuse(131_071, 131_072), None);
+        // A pinned width is sure to run on one lane alone, whatever the lanes are loaded with.
         let spec = GenParams { spec_k: Some(2), ..p.clone() };
-        assert!(lane_refusal("MG", false, 10, 4096, &spec, &[]).is_some_and(|e| e.contains("K=0")));
+        assert!(lane_refusal("MG", 10, 4096, &spec, &[], false).is_some_and(|e| e.contains("K=0")));
+        for (loaded, k) in [(&[4][..], 4), (&[7, 3], 3)] {
+            let spec = GenParams { spec_k: Some(k), ..p.clone() };
+            assert!(lane_refusal("MG", 10, 4096, &spec, loaded, false).is_some_and(|e| e.contains("only available on one lane")));
+            assert_eq!(lane_refusal("MG", 10, 4096, &GenParams { spec_k: Some(0), ..p.clone() }, loaded, false), None);
+        }
+        // Per-request steering is accepted iff the worker loaded `--steer`.
+        let steered_req = GenParams { steer: Some(crate::steer::Request::new(None)), ..p.clone() };
+        assert!(lane_refusal("MG", 10, 4096, &steered_req, &[], false).is_some());
+        assert_eq!(lane_refusal("MG", 10, 4096, &steered_req, &[], true), None);
         // Lanes that draft show no previews either.
         let shown = GenParams { ghost: Some(crate::ghost::GhostTap::new(|_| ())), ..p.clone() };
         for widths in [&[][..], &[7]] {
-            assert!(lane_refusal("Qwen4", false, 10, 4096, &shown, widths).is_some_and(|e| e.contains("ghost drafts")));
-            assert_eq!(lane_refusal("Qwen4", false, 10, 4096, &p, widths), None);
+            assert!(lane_refusal("Qwen4", 10, 4096, &shown, widths, false).is_some_and(|e| e.contains("ghost drafts")));
+            assert_eq!(lane_refusal("Qwen4", 10, 4096, &p, widths, false), None);
         }
     }
 
@@ -1733,6 +2075,7 @@ mod tests {
             homes: LaneHomes::new(lanes),
             tapped: true,
             drafter: None,
+            steer: None,
             images: Images { spec: None, limits: ImageLimits::new("TEST", &EngineConfig::new("m".into(), "k".into()), None), next: vec![], report: None },
             audio: None,
             clips: vec![],
@@ -1761,7 +2104,7 @@ mod tests {
             worker_arg: "--test-batch-worker",
             long_name: "Test Direct batch",
             short_name: "TEST",
-            stock_environment: false,
+            environment: Environment::Inherited,
             dense_conversion: false,
             predicted_position: false,
         };
@@ -1773,6 +2116,8 @@ mod tests {
         assert_eq!(link.code().unwrap(), READY);
         (0..6).for_each(|_| drop(link.recv_u64().unwrap()));
         let prefix = link.recv_prefix().unwrap();
+        link.recv_widths().unwrap();
+        assert_eq!(link.code().unwrap(), 0);
         let mut proxy = proxy_on(PROFILE, link, 3);
         proxy.prefix = prefix;
         let mut lane_of = |prompt: Vec<i32>| {
@@ -1803,7 +2148,7 @@ mod tests {
             worker_arg: "--test-batch-worker",
             long_name: "Test Direct batch",
             short_name: "TEST",
-            stock_environment: false,
+            environment: Environment::Inherited,
             dense_conversion: false,
             predicted_position: false,
         };
@@ -1815,12 +2160,12 @@ mod tests {
             }
             fn clear_all(&mut self) {}
             fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, _: &[usize], mut host: HostRows<'_>) -> Reply<BatchLaneStepResult> {
-                assert_eq!(admits[0].params.spec_k, Some(3));
+                assert_eq!(admits[0].params.spec_k, None);
                 let row: Vec<u8> = [0.0f32, 2.0, 1.9, 1.8].iter().flat_map(|&x| crate::fp8::f32_to_bf16_rne(x).to_le_bytes()).collect();
                 let picks: Vec<i32> = (0..3).map(|_| host.pick_row(1, 0, &row, 4, 4).unwrap().unwrap()).collect();
                 let tokens = picks.iter().map(|&t| (1, t)).collect();
                 let report = GenReport { generated_tokens: picks, drafted: 3, draft_accepted: 2, ..Default::default() };
-                Ok(BatchLaneStepResult { tokens, dones: vec![(1, report)], drafted: vec![(1, 3)] })
+                Ok(BatchLaneStepResult { tokens, dones: vec![(1, report)], drafted: vec![(1, 3)], ..Default::default() })
             }
         }
         struct Once(Option<LaneJob>);
@@ -1839,13 +2184,15 @@ mod tests {
         assert_eq!(link.code().unwrap(), READY);
         (0..6).for_each(|_| drop(link.recv_u64().unwrap()));
         link.recv_prefix().unwrap();
+        link.recv_widths().unwrap();
+        assert_eq!(link.code().unwrap(), 0);
         let mut proxy = proxy_on(PROFILE, link, 2);
         // (lane 0 keeps another conversation, so this one takes lane 1)
         proxy.homes.give(0, &[9; 600]);
         proxy.prefix = Some(PrefixStats::of_words(std::array::from_fn(|i| i as u64 + 1)));
         proxy.drafter = Some(SpecInfo { method: "dflash2", draft_k: vec![1, 3, 7], samples: true, tree: None, drafter_matrix: None });
         let events = Arc::new(Mutex::new(Vec::new()));
-        let mut ask = |k: u64| {
+        let mut ask = |spec_k: Option<u64>| {
             let seen = events.clone();
             let out = Box::new(move |ev| {
                 seen.lock().unwrap().push(match ev {
@@ -1858,14 +2205,128 @@ mod tests {
             });
             // (a repetition penalty: the pick of a row depends on the rows before it)
             let penalties = crate::sampler_penalty::Penalties { presence: 0.15, ..crate::sampler_penalty::Penalties::for_vocab(4) };
-            let params = GenParams { spec_k: Some(k), penalties, temperature: 0.0, ..Default::default() };
+            let params = GenParams { spec_k, penalties, temperature: 0.0, ..Default::default() };
             let job = LaneJob { id: 1, prompt: vec![0; 700], params, images: None, audio: None, cancel: Arc::default(), out };
             proxy.serve_lanes(&mut Once(Some(job))).unwrap();
             std::mem::take(&mut *events.lock().unwrap())
         };
-        assert_eq!(ask(3), ["lane 1", "token 1", "token 2", "token 1", "step 2 3 2", "done [1, 2, 1]"]);
-        // A width that is not loaded is refused before the lane is taken.
-        assert!(matches!(&ask(2)[..], [e] if e.contains("draft width 2")));
+        assert_eq!(ask(None), ["lane 1", "token 1", "token 2", "token 1", "step 2 3 2", "done [1, 2, 1]"]);
+        // A pinned width, loaded or not, is refused before the lane is taken.
+        for k in [2, 3] {
+            assert!(matches!(&ask(Some(k))[..], [e] if e.contains("only available on one lane")));
+        }
+        drop(proxy);
+        worker.join().unwrap().unwrap();
+    }
+
+    /// Lanes that take images: each request's go to its own lane and its report comes back, a request
+    /// the worker refuses ends alone, and one whose images are not its placeholders' never leaves.
+    #[test]
+    fn a_lane_takes_its_requests_images_and_may_refuse_them() {
+        use crate::engine::direct_image::tests as pictures;
+        const PROFILE: WorkerProfile = WorkerProfile {
+            version: 1,
+            worker_arg: "--test-batch-worker",
+            long_name: "Test Direct batch",
+            short_name: "TEST",
+            environment: Environment::Inherited,
+            dense_conversion: false,
+            predicted_position: false,
+        };
+        /// Replies with the value of each of its images; refuses one of 13s.
+        struct Seeing {
+            spec: VisionSpec,
+            images: Vec<Vec<PreparedImage>>,
+        }
+        impl LaneServer for Seeing {
+            fn hbm_bytes(&self) -> [u64; 5] {
+                [0; 5]
+            }
+            fn image_input(&self) -> Option<(&VisionSpec, ImageLimits)> {
+                Some((&self.spec, limits(&self.spec)))
+            }
+            fn prefix_stats_of(&self, _: usize) -> Option<PrefixStats> {
+                Some(PrefixStats::of_words(std::array::from_fn(|i| i as u64 + 1)))
+            }
+            fn set_images(&mut self, lane: usize, images: Vec<PreparedImage>) {
+                self.images[lane] = images;
+            }
+            fn vision_report_of(&mut self, lane: usize) -> Option<VisionReport> {
+                (!self.images[lane].is_empty()).then(|| VisionReport { images: self.images[lane].len(), ..Default::default() })
+            }
+            fn clear_all(&mut self) {}
+            fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, _: &[usize], _: HostRows<'_>) -> Reply<BatchLaneStepResult> {
+                let mut r = BatchLaneStepResult::default();
+                for a in admits {
+                    let seen: Vec<i32> = self.images[a.lane].iter().map(|im| i32::from(im.pixels[0])).collect();
+                    if seen.contains(&13) {
+                        r.refused.push((a.lane, "an unlucky image".into()));
+                    } else {
+                        r.tokens.extend(seen.iter().map(|&t| (a.lane, t)));
+                        r.dones.push((a.lane, GenReport { generated_tokens: seen, ..Default::default() }));
+                    }
+                }
+                Ok(r)
+            }
+        }
+        fn limits(spec: &VisionSpec) -> ImageLimits {
+            ImageLimits::new("TEST", &pictures::cfg(spec, 6, 12), Some(spec))
+        }
+        struct Queue(std::collections::VecDeque<LaneJob>);
+        impl LaneFeed for Queue {
+            fn head(&mut self, _idle: bool) -> FeedHead {
+                if self.0.is_empty() { FeedHead::End } else { FeedHead::Job { exclusive: false } }
+            }
+            fn take(&mut self) -> Option<LaneJob> {
+                self.0.pop_front()
+            }
+            fn lanes(&mut self, _view: &[LaneView]) {}
+        }
+        let spec = crate::vision::test_util::qwen38_vision_spec();
+        let served = spec.clone();
+        let (parent, child) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            serve_on_link(PROFILE, &mut Link::new(child).unwrap(), &mut Seeing { spec: served, images: vec![vec![]; 2] })
+        });
+        let mut link = Link::new(parent).unwrap();
+        assert_eq!(link.code().unwrap(), READY);
+        (0..6).for_each(|_| drop(link.recv_u64().unwrap()));
+        link.recv_prefix().unwrap();
+        link.recv_widths().unwrap();
+        assert_eq!(link.code().unwrap(), 0);
+        let mut proxy = proxy_on(PROFILE, link, 2);
+        proxy.images.limits = limits(&spec);
+        let pad = spec.pads()[0];
+        proxy.images.spec = Some(spec.clone());
+        let image = |v: u16| pictures::image(&spec, (2, 3), v);
+        let rows = image(0).n_tokens();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let job = |id: u64, runs: usize, images: Vec<PreparedImage>| {
+            let events = seen.clone();
+            let out = Box::new(move |ev| {
+                if let LaneOut::Done(d) = ev {
+                    assert_eq!(d.prefix.is_some(), d.report.is_ok(), "a refusal tells nothing of another's reuse");
+                    let said = d.report.map_or_else(|e| e, |r| format!("{:?}", r.generated_tokens));
+                    events.lock().unwrap().push((id, said, d.vision.map(|v| v.images)));
+                }
+            });
+            let prompt = (0..runs).flat_map(|_| std::iter::once(1).chain(std::iter::repeat_n(pad, rows))).chain([2]).collect();
+            LaneJob { id, prompt, params: GenParams::default(), images: Some(images), audio: None, cancel: Arc::default(), out }
+        };
+        let queue = [
+            job(1, 2, vec![image(5), image(6)]),
+            job(2, 1, vec![image(13)]),
+            job(3, 1, vec![]),
+            job(4, 0, vec![]),
+            job(5, 1, vec![image(7)]),
+        ];
+        proxy.serve_lanes(&mut Queue(queue.into())).unwrap();
+        let mut seen = std::mem::take(&mut *seen.lock().unwrap());
+        seen.sort();
+        let got: Vec<_> = seen.iter().map(|(id, said, images)| (*id, said.as_str(), *images)).collect();
+        assert!(matches!(got[..], [(1, "[5, 6]", Some(2)), (2, "an unlucky image", None), (3, _, None), (4, "[]", None), (5, "[7]", Some(1))]), "{got:?}");
+        assert!(got[2].1.contains("placeholder"), "{got:?}");
+        assert!(!proxy.is_poisoned());
         drop(proxy);
         worker.join().unwrap().unwrap();
     }
@@ -1877,7 +2338,7 @@ mod tests {
             worker_arg: "--test-batch-worker",
             long_name: "Test Direct batch",
             short_name: "TEST",
-            stock_environment: false,
+            environment: Environment::Inherited,
             dense_conversion: false,
             predicted_position: false,
         };
@@ -1894,6 +2355,8 @@ mod tests {
             link.recv_u64().unwrap();
         }
         assert!(link.recv_prefix().unwrap().is_none());
+        assert_eq!(link.recv_widths().unwrap(), None);
+        assert_eq!(link.code().unwrap(), 0);
         let mut proxy = proxy_on(PROFILE, link, 1);
         let plain = |max_new| GenParams { max_new, ..Default::default() };
         let penal = |max_new| GenParams {
@@ -1966,7 +2429,7 @@ mod tests {
             worker_arg: "--test-batch-worker",
             long_name: "Test Direct batch",
             short_name: "TEST",
-            stock_environment: false,
+            environment: Environment::Inherited,
             dense_conversion: false,
             predicted_position: false,
         };
@@ -1987,6 +2450,8 @@ mod tests {
         assert_eq!(client.recv_u64()?, PROFILE.version);
         let reuse = PrefixStats::of_words(std::array::from_fn(|i| i as u64 + 1));
         assert_eq!(client.recv_prefix()?.map(|s| s.words()), Some(reuse.words()));
+        assert_eq!(client.recv_widths()?, None);
+        assert_eq!(client.code()?, 0);
 
         // Single-shot GENERATE round trip.
         client.tag(GENERATE)?;
@@ -2027,14 +2492,17 @@ mod tests {
         client.recv_acceptance(&mut cancelled)?;
         client.recv_reuse(&mut cancelled)?;
         client.recv_prefix()?;
+        assert!(client.recv_vision_report()?.is_none());
         assert!(cancelled.stopped_by_cancel);
         assert_eq!(client.recv_u64()?, 1);
         let mut completed = client.recv_base_report(None)?;
         client.recv_acceptance(&mut completed)?;
         client.recv_reuse(&mut completed)?;
         client.recv_prefix()?;
+        assert!(client.recv_vision_report()?.is_none());
         assert_eq!(completed.reused_tokens, 0);
         assert_eq!(completed.generated_tokens, vec![42]);
+        assert_eq!(client.recv_u64()?, 0, "no lane refused its request");
 
         client.tag(LANE_SESSION_END)?;
         client.flush()?;
@@ -2044,5 +2512,391 @@ mod tests {
         client.flush()?;
         handle.join().unwrap().unwrap();
         Ok(())
+    }
+
+    #[test]
+    fn lane_session_routes_initial_and_live_steer_doses_per_lane() -> io::Result<()> {
+        const PROFILE: WorkerProfile = WorkerProfile {
+            version: u64::from_le_bytes(*b"STEERST1"),
+            worker_arg: "--test-steer-worker",
+            long_name: "Steer test",
+            short_name: "Steer",
+            environment: Environment::Inherited,
+            predicted_position: false,
+            dense_conversion: false,
+        };
+        struct RecordingServer {
+            next: Vec<(usize, f32)>,
+            live: Vec<(usize, f32)>,
+        }
+        impl LaneServer for RecordingServer {
+            fn hbm_bytes(&self) -> [u64; 5] { [0; 5] }
+            fn clear_all(&mut self) {}
+            fn set_steer_dose_next(&mut self, lane: usize, dose: f32) -> Reply<()> {
+                self.next.push((lane, dose));
+                Ok(())
+            }
+            fn set_steer_dose_live(&mut self, lane: usize, dose: f32) -> Reply<()> {
+                self.live.push((lane, dose));
+                Ok(())
+            }
+            fn step_lanes(&mut self, _admits: Vec<BatchLaneAdmit>, _cancels: &[usize], _host: HostRows<'_>) -> Reply<BatchLaneStepResult> {
+                Ok(BatchLaneStepResult::default())
+            }
+        }
+        let (a, b) = UnixStream::pair()?;
+        let mut client = Link::new(a)?;
+        let handle = std::thread::spawn(move || {
+            let mut srv = RecordingServer { next: Vec::new(), live: Vec::new() };
+            let mut link = Link::new(b).unwrap();
+            serve_session(PROFILE, &mut link, &mut srv).unwrap();
+            (srv.next, srv.live)
+        });
+        client.tag(STEER_DOSE)?;
+        client.send_u64(0)?;
+        client.send_f32(0.0)?;
+        client.tag(STEER_DOSE)?;
+        client.send_u64(1)?;
+        client.send_f32(3.5)?;
+        client.tag(LANE_STEP)?;
+        client.send_u64(0)?;
+        client.send_u64(0)?;
+        client.flush()?;
+        assert_eq!(client.code()?, LANE_STEP_RESULT);
+        assert_eq!(client.recv_u64()?, 0); // tokens
+        assert_eq!(client.recv_u64()?, 0); // drafted
+        assert_eq!(client.recv_u64()?, 0); // dones
+        assert_eq!(client.recv_u64()?, 0); // refused
+
+        client.tag(STEER_DOSE_LIVE)?;
+        client.send_u64(0)?;
+        client.send_f32(2.0)?;
+        client.tag(LANE_SESSION_END)?;
+        client.flush()?;
+        assert_eq!(client.code()?, DONE);
+        let (next, live) = handle.join().unwrap();
+        assert_eq!(next, vec![(0, 0.0), (1, 3.5)]);
+        assert_eq!(live, vec![(0, 2.0)]);
+        Ok(())
+    }
+
+    fn test_steering(dir_sign: f32, alpha: f64) -> Arc<crate::steer::Steering> {
+        use crate::steer::{self, Ask, Direction, Layer, Mode, RuleSpec, SteerPatch, Steering};
+        let mut dir = vec![0.0f32; 128];
+        dir[0] = dir_sign;
+        let (weights, w_unit, quant_cos) = steer::quantise(&dir);
+        let d = Direction {
+            direction: dir,
+            weights,
+            w_unit,
+            quant_cos,
+            threshold: 0.5,
+            mean_base: 0.0,
+            std_base: 1.0,
+            mean_target: 1.0,
+        };
+        let patch = SteerPatch {
+            name: "test-patch".into(),
+            title: "Test".into(),
+            what: "unit test".into(),
+            base_label: "base".into(),
+            target_label: "target".into(),
+            model: "test".into(),
+            hidden: 128,
+            x_base: 127,
+            layers: vec![Layer { layer: 4, dir: d }],
+            trigger: 0,
+            prompt: vec![],
+            rule: RuleSpec { alpha, release: 0.2, ramp: 0.0, hold: None },
+            alpha_min: -4.0,
+            alpha_max: 4.0,
+        };
+        let st = Arc::new(Steering::new(patch));
+        st.set(&Ask { enabled: Some(true), mode: Some(Mode::Manual), alpha: Some(alpha) }).unwrap();
+        st
+    }
+
+    /// Finding 1: a partial per-request `gaudium_steer` (enabled=true, mode=manual, alpha=None)
+    /// pins the resolved dose on run 1 and keeps it through a resumed run (e.g. thinking-budget
+    /// cut) even when the server's live alpha changes before run 2.
+    #[test]
+    fn partial_steer_ask_keeps_resolved_dose_across_resumed_runs() {
+        use crate::steer::{Ask, Mode, Request};
+        let st = test_steering(1.0, 1.0);
+        let req = Request::new(Some(Ask {
+            enabled: Some(true),
+            mode: Some(Mode::Manual),
+            alpha: None,
+        }));
+        let run1 = crate::engine::direct_steer::effective_manual_dose_for(&st, Some(&req)).unwrap();
+        assert!((run1 - 1.0).abs() < 1e-4);
+        // Live alpha changes to 2.0 before thinking-budget resume.
+        st.set(&Ask { enabled: None, mode: None, alpha: Some(2.0) }).unwrap();
+        let resumed = req.clone();
+        let run2 = crate::engine::direct_steer::effective_manual_dose_for(&st, Some(&resumed)).unwrap();
+        assert_eq!(run2.to_bits(), run1.to_bits(), "resumed run must keep pinned alpha=1.0, not live 2.0");
+        // A request with no per-request ask still tracks live control.
+        let live_req = Request::new(None);
+        let live_dose = crate::engine::direct_steer::effective_manual_dose_for(&st, Some(&live_req)).unwrap();
+        assert!((live_dose - 2.0).abs() < 1e-4);
+    }
+
+    /// Finding 2: a worker whose loaded steering patch digest disagrees with the parent's cached
+    /// patch is rejected during READY handshake even when the HBM ledger matches.
+    #[test]
+    fn worker_ready_handshake_rejects_mismatched_steer_patch_digest() -> io::Result<()> {
+        const PROFILE: WorkerProfile = WorkerProfile {
+            version: u64::from_le_bytes(*b"STEERDG1"),
+            worker_arg: "--test-digest-worker",
+            long_name: "Steer digest test",
+            short_name: "Steer",
+            environment: Environment::Inherited,
+            predicted_position: false,
+            dense_conversion: false,
+        };
+        struct DigestServer(Option<[u64; 2]>);
+        impl LaneServer for DigestServer {
+            fn hbm_bytes(&self) -> [u64; 5] { [1, 2, 3, 4, 5] }
+            fn clear_all(&mut self) {}
+            fn steer_digest(&self) -> Option<[u64; 2]> { self.0 }
+            fn step_lanes(&mut self, _: Vec<BatchLaneAdmit>, _: &[usize], _: HostRows<'_>) -> Reply<BatchLaneStepResult> {
+                Ok(BatchLaneStepResult::default())
+            }
+        }
+        let parent_st = test_steering(1.0, 1.0);
+        let other_st = test_steering(-1.0, 1.0);
+        assert_ne!(
+            crate::engine::direct_steer::patch_digest(&parent_st),
+            crate::engine::direct_steer::patch_digest(&other_st),
+        );
+        for (worker_digest, expect_ok) in [
+            (Some(crate::engine::direct_steer::patch_digest(&parent_st)), true),
+            (Some(crate::engine::direct_steer::patch_digest(&other_st)), false),
+            (None, false),
+        ] {
+            let (a, b) = UnixStream::pair()?;
+            let handle = std::thread::spawn(move || {
+                serve_on_link(PROFILE, &mut Link::new(b).unwrap(), &mut DigestServer(worker_digest))
+            });
+            let mut link = Link::new(a)?;
+            assert_eq!(link.code()?, READY);
+            for _ in 0..6 {
+                let _ = link.recv_u64()?;
+            }
+            let _ = link.recv_prefix()?;
+            assert_eq!(link.recv_widths()?, None);
+            let got = crate::engine::direct_steer::read_worker_digest(&mut link, |l| l.code(), |l| l.recv_u64())?;
+            let res = crate::engine::direct_steer::verify_worker_digest(Some(&parent_st), got);
+            assert_eq!(res.is_ok(), expect_ok, "worker_digest={worker_digest:?} res={res:?}");
+            link.tag(CLOSE)?;
+            link.flush()?;
+            handle.join().unwrap().unwrap();
+        }
+        Ok(())
+    }
+
+    /// Finding 3: if a steering dose reset fails on session clear (or cancel), `check_healthy`
+    /// fails `LANE_SESSION_END` and terminates the worker rather than accepting another session.
+    #[test]
+    fn failed_dose_reset_on_clear_ends_worker_session() -> io::Result<()> {
+        const PROFILE: WorkerProfile = WorkerProfile {
+            version: u64::from_le_bytes(*b"STEERFL1"),
+            worker_arg: "--test-fault-worker",
+            long_name: "Steer fault test",
+            short_name: "Steer",
+            environment: Environment::Inherited,
+            predicted_position: false,
+            dense_conversion: false,
+        };
+        struct FaultingClear {
+            fault: Option<String>,
+        }
+        impl LaneServer for FaultingClear {
+            fn hbm_bytes(&self) -> [u64; 5] { [0; 5] }
+            fn clear_all(&mut self) {
+                self.fault = Some("simulated H2D dose reset failure".into());
+            }
+            fn check_healthy(&self) -> Reply<()> {
+                if let Some(e) = &self.fault {
+                    return Err(e.clone());
+                }
+                Ok(())
+            }
+            fn step_lanes(&mut self, _: Vec<BatchLaneAdmit>, _: &[usize], _: HostRows<'_>) -> Reply<BatchLaneStepResult> {
+                self.check_healthy()?;
+                Ok(BatchLaneStepResult::default())
+            }
+        }
+        let (a, b) = UnixStream::pair()?;
+        let handle = std::thread::spawn(move || {
+            let mut srv = FaultingClear { fault: None };
+            serve_on_link(PROFILE, &mut Link::new(b).unwrap(), &mut srv)
+        });
+        let mut client = Link::new(a)?;
+        assert_eq!(client.code()?, READY);
+        for _ in 0..6 {
+            let _ = client.recv_u64()?;
+        }
+        let _ = client.recv_prefix()?;
+        assert_eq!(client.recv_widths()?, None);
+        assert_eq!(client.code()?, 0);
+        client.tag(LANE_SESSION_START)?;
+        client.tag(LANE_SESSION_END)?;
+        client.flush()?;
+        assert_eq!(client.code()?, ERROR, "failed clear_all must return ERROR instead of DONE");
+        let err = client.recv_text()?;
+        assert!(err.contains("dose reset failure"), "{err}");
+        handle.join().unwrap().unwrap();
+        Ok(())
+    }
+
+    /// Finding 5: on a steered, untapped batched server, a streamed request with
+    /// `gaudium_insight=true` receives an explicit `unavailable` reason on its tap.
+    #[test]
+    fn steered_untapped_lanes_report_no_readout_reason_for_insight_requests() {
+        const PROFILE: WorkerProfile = WorkerProfile {
+            version: u64::from_le_bytes(*b"STEERIN1"),
+            worker_arg: "--test-insight-worker",
+            long_name: "Steer insight test",
+            short_name: "Steer",
+            environment: Environment::Inherited,
+            predicted_position: false,
+            dense_conversion: false,
+        };
+        struct OneTok;
+        impl LaneServer for OneTok {
+            fn hbm_bytes(&self) -> [u64; 5] { [0; 5] }
+            fn clear_all(&mut self) {}
+            fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, _: &[usize], _: HostRows<'_>) -> Reply<BatchLaneStepResult> {
+                let mut r = BatchLaneStepResult::default();
+                for a in admits {
+                    r.tokens.push((a.lane, 7));
+                    r.dones.push((a.lane, GenReport { generated_tokens: vec![7], ..Default::default() }));
+                }
+                Ok(r)
+            }
+        }
+        struct Once(Option<LaneJob>);
+        impl LaneFeed for Once {
+            fn head(&mut self, _idle: bool) -> FeedHead {
+                if self.0.is_some() { FeedHead::Job { exclusive: false } } else { FeedHead::End }
+            }
+            fn take(&mut self) -> Option<LaneJob> { self.0.take() }
+            fn lanes(&mut self, _: &[LaneView]) {}
+        }
+        let (parent, child) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            serve_on_link(PROFILE, &mut Link::new(child).unwrap(), &mut OneTok)
+        });
+        let mut link = Link::new(parent).unwrap();
+        assert_eq!(link.code().unwrap(), READY);
+        for _ in 0..6 {
+            let _ = link.recv_u64().unwrap();
+        }
+        let _ = link.recv_prefix().unwrap();
+        assert_eq!(link.recv_widths().unwrap(), None);
+        assert_eq!(link.code().unwrap(), 0);
+        let mut proxy = proxy_on(PROFILE, link, 2);
+        proxy.tapped = false;
+        proxy.steer = Some(test_steering(1.0, 1.0));
+        let tap = InsightTap::new();
+        let job = LaneJob {
+            id: 1,
+            prompt: vec![1, 2, 3],
+            params: GenParams { insight: Some(tap.clone()), ..Default::default() },
+            images: None,
+            audio: None,
+            cancel: Arc::default(),
+            out: Box::new(|_| {}),
+        };
+        proxy.serve_lanes(&mut Once(Some(job))).unwrap();
+        let why = tap.take_no_readout().expect("untapped steered lane must record a no_readout reason");
+        assert!(why.contains("steering readouts"), "{why}");
+        assert!(tap.take_no_readout().is_none(), "reason is delivered once");
+        drop(proxy);
+        worker.join().unwrap().unwrap();
+    }
+
+    /// Recheck Finding 1: on a 2-lane worker whose `clear_all()` wipes pending per-lane doses,
+    /// calling `GenEngine::generate_cancellable` (both `GENERATE` and `HOST_GENERATE`) with a
+    /// pinned nonzero `gaudium_steer` must preserve the pending dose across `clear_all()`.
+    #[test]
+    fn generate_cancellable_preserves_pinned_steer_dose_across_clear_all_on_two_lanes() {
+        use crate::steer::{Ask, Mode, Request};
+        const PROFILE: WorkerProfile = WorkerProfile {
+            version: u64::from_le_bytes(*b"STEER1L1"),
+            worker_arg: "--test-one-steer-worker",
+            long_name: "Steer single-shot test",
+            short_name: "Steer",
+            environment: Environment::Inherited,
+            predicted_position: false,
+            dense_conversion: false,
+        };
+        struct ClearWipesNextDose {
+            next_dose: [Option<f32>; 2],
+            seen: Arc<Mutex<Vec<Option<f32>>>>,
+        }
+        impl LaneServer for ClearWipesNextDose {
+            fn hbm_bytes(&self) -> [u64; 5] { [0; 5] }
+            fn clear_all(&mut self) {
+                self.next_dose = [None; 2];
+            }
+            fn set_steer_dose_next(&mut self, lane: usize, dose: f32) -> Reply<()> {
+                self.next_dose[lane] = Some(dose);
+                Ok(())
+            }
+            fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, _: &[usize], mut host: HostRows<'_>) -> Reply<BatchLaneStepResult> {
+                let mut r = BatchLaneStepResult::default();
+                for a in admits {
+                    let dose = self.next_dose[a.lane].take();
+                    self.seen.lock().unwrap().push(dose);
+                    let tok = if host.mask != 0 {
+                        let row: Vec<u8> = [0.0f32, 3.0, 1.0, 0.5]
+                            .iter()
+                            .flat_map(|&x| crate::fp8::f32_to_bf16_rne(x).to_le_bytes())
+                            .collect();
+                        host.pick_row(a.lane, 0, &row, 4, 4).unwrap().unwrap()
+                    } else {
+                        2
+                    };
+                    r.tokens.push((a.lane, tok));
+                    r.dones.push((a.lane, GenReport { generated_tokens: vec![tok], ..Default::default() }));
+                }
+                Ok(r)
+            }
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_w = seen.clone();
+        let (parent, child) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut srv = ClearWipesNextDose { next_dose: [None; 2], seen: seen_w };
+            serve_on_link(PROFILE, &mut Link::new(child).unwrap(), &mut srv)
+        });
+        let mut link = Link::new(parent).unwrap();
+        assert_eq!(link.code().unwrap(), READY);
+        for _ in 0..6 {
+            let _ = link.recv_u64().unwrap();
+        }
+        let _ = link.recv_prefix().unwrap();
+        let _ = link.recv_widths().unwrap();
+        assert_eq!(link.code().unwrap(), 0);
+        let mut proxy = proxy_on(PROFILE, link, 2);
+        proxy.steer = Some(test_steering(1.0, 0.0));
+        let ask = Ask { enabled: Some(true), mode: Some(Mode::Manual), alpha: Some(3.5) };
+        // Path 1: GENERATE (greedy, card-picked).
+        let p_greedy = GenParams { max_new: 1, steer: Some(Request::new(Some(ask.clone()))), ..Default::default() };
+        proxy.generate_cancellable(&[1, 2], &p_greedy, None, &mut |_| {}).unwrap();
+        // Path 2: HOST_GENERATE (logprobs -> host-picked).
+        let p_host = GenParams {
+            max_new: 1,
+            logprobs: Some(crate::logprobs::LogprobTap::new(1)),
+            steer: Some(Request::new(Some(ask))),
+            ..Default::default()
+        };
+        proxy.generate_cancellable(&[1, 2], &p_host, None, &mut |_| {}).unwrap();
+        drop(proxy);
+        worker.join().unwrap().unwrap();
+        let got = seen.lock().unwrap().clone();
+        assert_eq!(got, vec![Some(3.5), Some(3.5)], "pending steer dose was wiped by clear_all in serve_one");
     }
 }

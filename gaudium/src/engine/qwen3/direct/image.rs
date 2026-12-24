@@ -2,6 +2,7 @@
 //! No token IDs or rows of the permanent embedding table are rewritten.
 use super::Result;
 use crate::{
+    logit_row::as_bytes,
     model_spec::ModelSpec,
     engine::{
         direct_vit::qwen_vl::{Encoder, Fault},
@@ -15,21 +16,27 @@ use crate::{
     },
 };
 use g2cf_exec::runtime::dag::DagSession;
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range, sync::Arc};
 
 pub(super) struct Images {
     pub layout: PromptLayout,
-    /// The rows of every image token: its embedding, then what is added behind each of the first
-    /// layers (`VisionSpec::deepstack`).
-    pub content: Vec<Vec<u8>>,
-    /// Bytes of one of those rows.
-    pub row: usize,
+    /// The encoder's rows of each image, once it has run. A row is its token's embedding, then what is
+    /// added behind each of the first layers (`VisionSpec::deepstack`).
+    rows: Vec<Option<Arc<Vec<u16>>>>,
+    /// The parts of a row, and the values of each.
+    parts: usize,
+    width: usize,
     /// The images as the prompt reuse table compares them.
     pub ids: Vec<ImageId>,
+    /// How many of them had their rows from the request before.
+    pub reused: usize,
 }
+/// Rows of a tile that rows of an image take the place of.
 pub(super) struct Replacement {
-    pub offset: u64,
-    pub bytes: Range<usize>,
+    /// The first of them in the tile.
+    pub at: usize,
+    image: usize,
+    pub rows: Range<usize>,
 }
 
 impl Images {
@@ -40,24 +47,73 @@ impl Images {
         model: &VisionSpec,
         ids: &[u32],
         images: Vec<PreparedImage>,
-        [vocab, limit]: [u64; 2],
+        limits: [u64; 2],
         stopped: &(dyn Fn() -> bool + Sync),
     ) -> std::result::Result<Self, Fault> {
-        let grids = images
-            .iter()
-            .map(|img| (img.grid_h, img.grid_w))
-            .collect::<Vec<_>>();
-        let layout = Self::plan(model, ids, &grids, [vocab, limit]).map_err(|e| e.to_string())?;
-        if images.iter().zip(&layout.spans).any(|(image, span)| image.n_tokens() != span.len) {
-            return Err(Fault::Request("incomplete image encoding".into()));
+        let mut all = Self::waiting(model, ids, &images, limits).map_err(|e| e.to_string())?;
+        let (encoded, reused) = kept.rows(images, |missing| encoder.encode(session, None, missing, stopped))?;
+        all.reused = reused;
+        for (i, (_, rows)) in encoded.iter().enumerate() {
+            all.fill(i, rows).map_err(|e| Fault::Request(e.to_string()))?;
         }
-        let ids = image_ids(&images, &layout);
-        let (rows, _) = kept.rows(images, |missing| encoder.encode(session, missing, stopped))?;
-        // The spans follow the images in order, so their rows are consecutive.
-        let rows: Vec<&[u16]> = rows.iter().map(|(_, rows)| rows.as_slice()).collect();
-        let done = Self::verified(layout, parts(&rows, model), 2 * model.out_hidden as usize).map_err(|e| Fault::Request(e.to_string()))?;
-        Ok(Self { ids, ..done })
+        Ok(all)
     }
+
+    /// The images of a prompt in their places, none encoded yet ([`Images::plan`]).
+    pub(super) fn waiting<'a>(model: &VisionSpec, ids: &[u32], images: impl IntoIterator<Item = &'a PreparedImage>, limits: [u64; 2]) -> Result<Self> {
+        let images: Vec<_> = images.into_iter().collect();
+        let grids = images.iter().map(|img| (img.grid_h, img.grid_w)).collect::<Vec<_>>();
+        let layout = Self::plan(model, ids, &grids, limits)?;
+        if images.iter().zip(&layout.spans).any(|(image, span)| image.n_tokens() != span.len) {
+            return Err("incomplete image encoding".into());
+        }
+        Ok(Self { ids: image_ids(images, &layout), ..Self::placed(layout, [1 + model.deepstack.len(), model.out_hidden as usize]) })
+    }
+
+    /// Images at `layout` whose rows have `parts` parts of `width` values.
+    fn placed(layout: PromptLayout, [parts, width]: [usize; 2]) -> Self {
+        Self { rows: vec![None; layout.spans.len()], layout, parts, width, ids: Vec::new(), reused: 0 }
+    }
+
+    /// Takes the encoder's rows of image `i`, if it has none yet.
+    // TODO(rusty-bends-overhaul): an image that has rows has all of its span's, and each is finite.
+    pub(super) fn fill(&mut self, i: usize, rows: &Arc<Vec<u16>>) -> Result<()> {
+        let to = self.rows.get_mut(i).ok_or("rows of an image the prompt does not have")?;
+        if to.is_none() {
+            let whole = self.layout.spans[i].len * self.parts * self.width;
+            if rows.len() != whole || rows.iter().any(|v| v & 0x7f80 == 0x7f80) {
+                return Err("bad projected image length or nonfinite value".into());
+            }
+            *to = Some(rows.clone());
+        }
+        Ok(())
+    }
+
+    /// Bytes of one part of a row.
+    pub(super) fn row_bytes(&self) -> usize {
+        2 * self.width
+    }
+
+    /// The layers behind which something is added ([`Self::part`] 1 and up).
+    pub(super) fn deep(&self) -> usize {
+        self.parts - 1
+    }
+
+    /// Part `part` of the rows that `r` puts in a tile.
+    // TODO(rusty-bends-overhaul): part `p` of token `t` is values `p * width..` of the encoder's row `t`.
+    pub(super) fn part(&self, r: &Replacement, part: usize) -> Result<Cow<'_, [u8]>> {
+        if part >= self.parts {
+            return Err("missing DeepStack rows".into());
+        }
+        let rows = self.rows.get(r.image).and_then(Option::as_ref).ok_or("a tile of an image that is not encoded")?;
+        let row = self.parts * self.width;
+        let rows = rows.get(r.rows.start * row..r.rows.end * row).ok_or("image rows outside projection")?;
+        Ok(match self.parts {
+            1 => Cow::Borrowed(as_bytes(rows)),
+            _ => Cow::Owned(rows.chunks_exact(row).flat_map(|token| as_bytes(&token[part * self.width..][..self.width])).copied().collect()),
+        })
+    }
+
     // TODO(rusty-bends-overhaul): the prompt's complete ordered pad runs
     // and patch grids account for the exact rows of the projected images, inside the context of
     // `limit` positions. The tower projects to the language model's rows of `row` bytes, and every
@@ -87,16 +143,6 @@ impl Images {
         }
         Ok(layout)
     }
-    pub(super) fn verified(layout: PromptLayout, content: Vec<Vec<u8>>, row: usize) -> Result<Self> {
-        let whole = |part: &Vec<u8>| {
-            layout.image_tokens().checked_mul(row) == Some(part.len())
-                && !part.chunks_exact(2).any(|b| u16::from_le_bytes([b[0], b[1]]) & 0x7f80 == 0x7f80)
-        };
-        if content.is_empty() || !content.iter().all(whole) {
-            return Err("bad projected image length or nonfinite value".into());
-        }
-        Ok(Self { layout, content, row, ids: Vec::new() })
-    }
     /// Whether `rows` of the prompt hold a row of an image.
     pub(super) fn within(&self, rows: Range<usize>) -> bool {
         self.layout.spans.iter().any(|s| s.start < rows.end && rows.start < s.end())
@@ -113,35 +159,14 @@ impl Images {
         let mut result = Vec::new();
         let first = pos as usize;
         let end = first + t as usize;
-        for span in &self.layout.spans {
-            let lo = first.max(span.start);
-            let hi = end.min(span.end());
-            if lo >= hi {
-                continue;
+        for (image, span) in self.layout.spans.iter().enumerate() {
+            let (lo, hi) = (first.max(span.start), end.min(span.end()));
+            if lo < hi {
+                result.push(Replacement { at: lo - first, image, rows: lo - span.start..hi - span.start });
             }
-            let begin = (span.emb_row + (lo - span.start)) * self.row;
-            let bytes = begin..begin + (hi - lo) * self.row;
-            if self.content.iter().any(|part| bytes.end > part.len()) {
-                return Err("image rows outside projection".into());
-            }
-            result.push(Replacement {
-                offset: ((lo - first) * self.row) as u64,
-                bytes,
-            })
         }
         Ok(result)
     }
-}
-/// The token rows `rows` of consecutive images, one part of every row behind the other.
-// TODO(rusty-bends-overhaul): part `p` of token `t` is values `p * hidden..` of the encoder's row `t`.
-fn parts(rows: &[&[u16]], model: &VisionSpec) -> Vec<Vec<u8>> {
-    let (hidden, all) = (model.out_hidden as usize, 1 + model.deepstack.len());
-    (0..all)
-        .map(|p| {
-            let tokens = rows.iter().flat_map(|image| image.chunks_exact(all * hidden));
-            tokens.flat_map(|token| &token[p * hidden..][..hidden]).flat_map(|v| v.to_le_bytes()).collect()
-        })
-        .collect()
 }
 // Rebuild the full pair when entering or leaving an image request, or when a
 // request takes the other form of positions than the tables hold. This also
@@ -186,27 +211,54 @@ pub(super) fn positions(
 mod tests {
     use super::*;
 
-    const ROW: usize = 5120 * 2;
+    const WIDTH: usize = 5120;
 
-    /// Images whose tokens have the embedding alone.
-    fn verified(layout: PromptLayout, content: Vec<u8>) -> Result<Images> {
-        Images::verified(layout, vec![content], ROW)
+    /// Images whose tokens have the embedding alone: the number of the token among those of all images.
+    fn encoded(layout: PromptLayout) -> Images {
+        let mut v = Images::placed(layout, [1, WIDTH]);
+        for (i, span) in v.layout.spans.clone().iter().enumerate() {
+            let rows = (span.emb_row..span.emb_row + span.len).flat_map(|t| vec![t as u16; WIDTH]).collect();
+            v.fill(i, &Arc::new(rows)).unwrap();
+        }
+        v
+    }
+
+    /// The numbers of the tokens that `r` puts in a tile, which hold nothing else.
+    fn tokens(v: &Images, r: &Replacement) -> Vec<usize> {
+        let bytes = v.part(r, 0).unwrap();
+        assert_eq!(bytes.len(), r.rows.len() * v.row_bytes());
+        let token = |row: &[u8]| {
+            assert!(row.chunks_exact(2).all(|b| b == &row[..2]));
+            usize::from(u16::from_le_bytes([row[0], row[1]]))
+        };
+        bytes.chunks_exact(v.row_bytes()).map(token).collect()
     }
 
     #[test]
     fn a_tokens_parts_stay_with_their_token() {
-        let mut vs = crate::vision::test_util::qwen38_vision_spec();
-        (vs.out_hidden, vs.deepstack) = (2, vec![3, 5]);
+        let span = |start, len, emb_row| ImageSpan { start, len, rows: 1, cols: len, emb_row };
+        let layout = PromptLayout { pos3: vec![[0; 3]; 9], spans: vec![span(1, 2, 0), span(5, 1, 2)], delta: 0 };
+        let mut v = Images::placed(layout, [3, 2]);
         // token t of an image holds 10 t + part, twice
-        let image = |from: u16, n: u16| (from..from + n).flat_map(|t| [0, 1, 2].map(|p| [10 * t + p; 2])).flatten().collect::<Vec<u16>>();
-        let got = parts(&[&image(1, 2), &image(3, 1)], &vs);
-        let want = [0u16, 1, 2].map(|p| [1u16, 2, 3].iter().flat_map(|t| [10 * t + p; 2]).flat_map(u16::to_le_bytes).collect::<Vec<u8>>());
-        assert_eq!(got, want);
+        let image = |from: u16, n: u16| Arc::new((from..from + n).flat_map(|t| [0, 1, 2].map(|p| [10 * t + p; 2])).flatten().collect::<Vec<u16>>());
+        v.fill(0, &image(1, 2)).unwrap();
+        let of = |v: &Images, part: usize| -> Result<Vec<u8>> {
+            Ok(v.overlap(0, 8, 4096)?.iter().map(|r| v.part(r, part).map(Cow::into_owned)).collect::<Result<Vec<_>>>()?.concat())
+        };
+        assert!(of(&v, 0).is_err(), "the second image is not encoded");
+        v.fill(1, &image(3, 1)).unwrap();
+        // (what an image has it keeps)
+        v.fill(0, &image(7, 2)).unwrap();
+        for p in 0..3 {
+            let want: Vec<u8> = [1u16, 2, 3].iter().flat_map(|t| [10 * t + p; 2]).flat_map(u16::to_le_bytes).collect();
+            assert_eq!(of(&v, p.into()).unwrap(), want);
+        }
+        assert!(of(&v, 3).is_err() && v.fill(2, &image(1, 1)).is_err());
     }
 
     /// Qwen3.8 27B as its checkpoint states it: 262,144 positions, which its card extends with
     /// YaRN (factor 4).
-    fn bytes(v: &[f32]) -> Vec<u8> {
+    fn table(v: &[f32]) -> Vec<u8> {
         crate::engine::rope::row_bytes(v).into_owned()
     }
 
@@ -225,7 +277,7 @@ mod tests {
         let load = crate::engine::packer::rope_tables(&s.own_rope(), 4096);
         for sections in [None, Some([11, 11, 10])] {
             let (c, sin) = positions(&s, plan.rope(Positions::Native), sections, None, 0..4096, 4096).unwrap();
-            assert_eq!((bytes(&c), bytes(&sin)), load);
+            assert_eq!((table(&c), table(&sin)), load);
         }
         // the old image path's rows for text positions are the same rows
         let old = crate::vision::mrope::mrope_rows(s.rope_theta, s.rotary_dim as usize, [11, 11, 10], 0, 4096, |slot, _| slot as i64);
@@ -254,7 +306,7 @@ mod tests {
     fn image_rows_need_the_towers_sections() {
         use crate::engine::rope::Positions;
         let (s, plan) = qwen38();
-        let v = verified(small(), vec![0; ROW * 15]).unwrap();
+        let v = Images::placed(small(), [1, WIDTH]);
         assert!(positions(&s, plan.rope(Positions::Native), None, Some(&v), 0..4096, 4096).is_err());
         assert!(positions(&s, plan.rope(Positions::Native), Some([11, 11, 10]), Some(&v), 0..4096, 4096).is_ok());
         assert!(positions(&s, plan.rope(Positions::Native), Some([11, 11, 11]), Some(&v), 0..4096, 4096).is_err());
@@ -285,15 +337,13 @@ mod tests {
     }
     #[test]
     fn image_rows_are_replaced_at_every_step_boundary() {
-        let v = verified(small(), vec![0; ROW * 15]).unwrap();
+        let v = encoded(small());
         for t in [1, 8, 16] {
             for pos in 0..32 {
                 let mut tags = [None; 16];
                 for r in v.overlap(pos, t, 4096).unwrap() {
-                    assert_eq!(r.offset as usize % ROW, 0);
-                    for (k, i) in (r.bytes.start / ROW..r.bytes.end / ROW).enumerate() {
-                        let dst = k + r.offset as usize / ROW;
-                        assert!(dst < t as usize && tags[dst].replace(i).is_none());
+                    for (k, i) in tokens(&v, &r).into_iter().enumerate() {
+                        assert!(r.at + k < t as usize && tags[r.at + k].replace(i).is_none());
                     }
                 }
                 for j in 0..t {
@@ -336,15 +386,14 @@ mod tests {
                 .collect(),
             delta: 0,
         };
-        let v = verified(layout, vec![0; ROW * total]).unwrap();
+        let v = encoded(layout);
         for t in [64usize, 128, 256, 512] {
             let mut seen = vec![None; 6_144];
             for pos in (0..6_144).step_by(t) {
                 for r in v.overlap(pos as u32, t as u32, super::super::LONG).unwrap() {
-                    assert_eq!((r.offset as usize % ROW, r.bytes.len() % ROW), (0, 0));
-                    assert!(r.offset as usize + r.bytes.len() <= t * ROW);
-                    for (k, i) in (r.bytes.start / ROW..r.bytes.end / ROW).enumerate() {
-                        let at = pos + r.offset as usize / ROW + k;
+                    assert!(r.at + r.rows.len() <= t);
+                    for (k, i) in tokens(&v, &r).into_iter().enumerate() {
+                        let at = pos + r.at + k;
                         assert!(seen[at].replace(i).is_none(), "T{t} row {at}");
                     }
                 }
@@ -369,23 +418,25 @@ mod tests {
             let plan = |ids: &[u32]| Images::plan(&v, ids, &[(4, 6)], [vocab, 4096]);
             let layout = plan(&[1, 2, pad, pad, pad, pad, pad, pad, 3]).unwrap();
             assert!(plan(&[1, vocab as u32, pad, pad, pad, pad, pad, pad, 3]).is_err());
-            let row = hidden as usize * 2;
-            assert!(Images::verified(layout.clone(), vec![vec![0; row * 5]], row).is_err());
-            let im = Images::verified(layout, vec![vec![0; row * 6]], row).unwrap();
+            let width = hidden as usize;
+            let mut im = Images::placed(layout, [1, width]);
+            assert!(im.fill(0, &Arc::new(vec![0; width * 5])).is_err());
+            im.fill(0, &Arc::new(vec![0; width * 6])).unwrap();
             let put = im.overlap(4, 8, 4096).unwrap();
             assert_eq!(put.len(), 1);
-            assert_eq!((put[0].offset, put[0].bytes.clone()), (0, 2 * row..6 * row));
+            assert_eq!((put[0].at, put[0].rows.clone(), im.part(&put[0], 0).unwrap().len()), (0, 2..6, 4 * 2 * width));
         }
     }
     #[test]
     fn reject_short_and_nonfinite_inputs() {
-        let mut b = vec![0; ROW * 15];
-        b[0] = 0x80;
-        b[1] = 0x7f;
-        assert!(verified(small(), b).is_err());
-        let v = verified(small(), vec![0; ROW * 15]).unwrap();
+        let mut v = Images::placed(small(), [1, WIDTH]);
+        let mut rows = vec![0; WIDTH * 6];
+        rows[0] = 0x7f80;
+        assert!(v.fill(0, &Arc::new(rows.clone())).is_err());
+        rows[0] = 0x7f7f;
+        assert!(v.fill(0, &Arc::new(rows[1..].to_vec())).is_err());
+        v.fill(0, &Arc::new(rows)).unwrap();
         let inside = [(0, 3), (3, 4), (8, 9), (9, 11), (10, 12), (20, 99)].map(|(a, b)| v.within(a..b));
         assert_eq!(inside, [false, true, true, false, true, false]);
-        assert!(verified(small(), vec![0; ROW * 15 - 2]).is_err());
     }
 }

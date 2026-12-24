@@ -5,8 +5,6 @@
 //  out0 out bf16 {2 H, T}: channels [0, H) from h, [H, 2 H) from m, the checkpoint's order
 //  index space {T}.   scalars: jh, jm, eps (f32 bits)
 #include "ik_common.h"
-#define LD2(x_, b_, t_, j_) ({ float128 _x; int5 _c = {128 * (b_), (t_), (j_), 0, 0}; _x.v1 = v_f32_ld_tnsr_b(_c, x_); _c[0] += 64; _x.v2 = v_f32_ld_tnsr_b(_c, x_); _x; })
-
 void main(tensor h, tensor m, tensor out, int jh, int jm, int eps_bits)
 {
     const int5 idx = get_index_space_offset();
@@ -15,20 +13,21 @@ void main(tensor h, tensor m, tensor out, int jh, int jm, int eps_bits)
     const int H = get_dim_size(h, 0), NB = H / 128;
     const float eps = *(float*)&eps_bits, invh = 1.0f / (float)H;
     for (int t = idx[0]; t < idx[0] + isz[0]; ++t) {
-        float64 ah = 0.f, am = 0.f;
+        int5 ch = {0, t, jh, 0, 0}, cm = {0, t, jm, 0, 0};
+#define TERM_H(b_, a_) { const float128 v = NEXTF(h, ch); a_ = MAC2(v, v.v1, v.v2, a_); }
+#define TERM_M(b_, a_) { const float128 v = NEXTF(m, cm); a_ = MAC2(v, v.v1, v.v2, a_); }
+        SUM_BLOCKS(h0, h1, TERM_H)
+        SUM_BLOCKS(m0, m1, TERM_M)
+        float128 n;
+        n.v1 = SUM4(h0, h1); n.v2 = SUM4(m0, m1);
+        n.v1 = REDUCE64(n.v1, P8, P4, P2, P1); n.v2 = REDUCE64(n.v2, P8, P4, P2, P1);
+        const float64 rh = ik_rsqrt(MAC1(n.v1, invh, (float64)eps)), rm = ik_rsqrt(MAC1(n.v2, invh, (float64)eps));
+        int5 oh = {0, t, 0, 0, 0}, om = {H, t, 0, 0, 0};
+        ch[0] = 0; cm[0] = 0;
+#pragma unroll 4
         for (int b = 0; b < NB; ++b) {
-            const float128 x = LD2(h, b, t, jh), y = LD2(m, b, t, jm);
-            ah = ah + x.v1 * x.v1 + x.v2 * x.v2; am = am + y.v1 * y.v1 + y.v2 * y.v2;
-        }
-        const float64 rh = v_rsqrt_f32(REDUCE64(ah, P8, P4, P2, P1) * invh + eps);
-        const float64 rm = v_rsqrt_f32(REDUCE64(am, P8, P4, P2, P1) * invh + eps);
-        for (int b = 0; b < NB; ++b) {
-            const float128 x = LD2(h, b, t, jh), y = LD2(m, b, t, jm);
-            float128 o; o.v1 = x.v1 * rh; o.v2 = x.v2 * rh;
-            int5 oc = {128 * b, t, 0, 0, 0};
-            v_bf16_st_tnsr(oc, out, v_convert_f32_to_bf16_all_b(o));
-            o.v1 = y.v1 * rm; o.v2 = y.v2 * rm; oc[0] = H + 128 * b;
-            v_bf16_st_tnsr(oc, out, v_convert_f32_to_bf16_all_b(o));
+            const float128 x = NEXTF(h, ch), y = NEXTF(m, cm);
+            PUTNB(out, oh, MUL2(x, rh, rh)) PUTNB(out, om, MUL2(y, rm, rm))
         }
     }
 }

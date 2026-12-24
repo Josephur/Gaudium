@@ -11,7 +11,8 @@ Every variant of `tools/quality/variants.json` (Qwen3.8-27B: `bf16`, the referen
 `--full` adds `bf16-kv8`, `bf16-kv8-auto`, `fp8-kv8`, `fp8-kv8-auto`, `bf16-k8v4`, `fp8-k8v4`, and
 the opt-in FP8 readout matrix on FP8 weights under both row-scale rules, `fp8-lm8` (`--lm-head fp8`)
 and `fp8-lm8-amax` (`--lm-head fp8-amax`)) runs the same inputs at K = 0, greedy, in three engine processes.
-A variant's optional `"gaudium"` key names the binary it runs instead of `--gaudium`, so a config of its own
+A variant's optional `"gaudium"` key names the binary it runs instead of `--gaudium`, and
+`"kernels"` that build's kernels instead of `--kernels`, so a config of its own
 (`--config`) can score two builds of the engine against each other with the same arguments:
 
 | Process | Input | Scores |
@@ -52,7 +53,17 @@ chat template, was chosen after that result, because a chat model is used in tha
 texts are far from it. There the ratio is 1.005
 ([measurements](measurements/gemma4-direct-fp8/README.md)). BF16 stays the default. The tool still
 reports the plain-text miss as a failure. E2B and E4B meet every bar, 1.001 and 1.011 on the plain
-texts ([measurements](measurements/gemma4-direct-fp8-e/README.md)). 31B has not been scored.
+texts ([measurements](measurements/gemma4-direct-fp8-e/README.md)). **BF16 weights are recommended on 12B**, and an FP8 load of it says so.
+
+Gemma 4 31B on its Direct engine was judged with `--long-rows` (below): 3,200 tokens a column behind
+eight prompts, in its chat template, against BF16 weights and BF16 K/V. The numbers are perplexity
+ratios with the standard error between prompts. Plain texts, and prompts longer than 30,000 tokens,
+are not measured on it.
+
+| 31B | Prose, 1,000 | Prose, 30,000 | Code, 1,000 | Code, 30,000 | All |
+|---|---:|---:|---:|---:|---:|
+| FP8 weights, BF16 K/V | 0.994 ± 0.007 | 1.012 ± 0.010 | 1.004 ± 0.006 | 0.993 ± 0.008 | 1.001 ± 0.004 |
+| BF16 weights, FP8 K/V | 0.994 ± 0.005 | 1.003 ± 0.004 | 0.997 ± 0.003 | 1.006 ± 0.005 | 1.000 ± 0.002 |
 
 Gemma 4 on its Direct-SCAL engine: pass `--config tools/quality/variants.gemma4-direct.json` and a
 wrapper that appends `--g4-direct <H6>` to `--generate` commands. Its `fp8` variant needs the
@@ -98,7 +109,8 @@ the lost share of every site.
 spare the matrices a model is sensitive to: `core` for the attention output of every layer,
 `h:0-3,h2:0-3,me:0-3` for three kinds in the first four layers. Direct Qwen4 can keep the attention inputs
 (`h`), the attention output (`core`), the shared expert (`h2`) and the routed experts (`me`) of any
-layer, the dense Qwen3 Direct engine the feed-forward block (`h2`). Other engines, and these for other
+layer, Direct Gemma 4 `h`, `core` and `h2` (`core` of its global layers together, as they share
+programs), the dense Qwen3 Direct engine the feed-forward block (`h2`). Other engines, and these for other
 kinds, refuse the table before the card opens.
 
 A calibration reads each `--prompt-file` as a conversation in the model's chat template: its first
@@ -173,6 +185,39 @@ from many texts, and score replies of the reference apart from texts it did not 
 positions of one reply cannot tell formats apart
 ([Qwen4](measurements/qwen4-direct-token/precision.md#fp8-on-a-larger-sample)).
 
+**Behind long prompts, use `--long-rows`.** The 1,200 tokens of `--long-score` cannot tell a
+perplexity ratio of 1.03 from 1.00. This compares whole rows on real prose and code instead, in one
+engine process per variant:
+
+```sh
+tools/quality/quality.py --models <models dir> --kernels <dir> --gaudium <binary> --config <variants> \
+  --variants bf16,kv-fp8 --long-rows 30000,100000 --rows-tokens 6400 -- --verbose
+```
+
+- Each prompt asks the model, in the checkpoint's own chat template, to continue a text; the tokens
+  that follow in the text are forced and scored. `--rows-frame text` gives the plain text behind the
+  begin token instead. `gaudium --tokenize` leaves that token out: a prompt file made with it needs it
+  in front.
+- The reference is checked first, also behind 1,000 tokens of each text. Its nats per token are printed
+  for every prompt. Above 2.5, or 0.3 more than behind the short prompt, it does not follow the text:
+  the run says `REFUSED` and scores no variant. `--rows-frame bare` leaves out template and begin
+  token, a known bad case to test the check with: Gemma 4 E4B reads the default prose at 2.0 nats a
+  token behind a short prompt in its template, and at 3.1 without.
+- `--rows-tokens` is per text and length, `--rows-window` (default 800) per prompt, and at least eight
+  prompts are needed. Tokens of one prompt err together, so the standard error is that between
+  prompts: on Gemma 4 31B it was twice what single tokens suggest. More prompts lower it, longer
+  windows hardly.
+- Paragraphs that a text repeats are dropped, because a model copies them from its prompt.
+- The table has the perplexity ratio with its standard error, the KL and the equal top tokens, per
+  text and length, per text, and in all.
+- A ratio over the bar by less than chance explains (95 %) is `unsettled`; the line says how many
+  tokens would tell. Only `pass` everywhere gives exit status 0.
+- `--rows-pairs a:b` also compares two variants with each other, on the same tokens. A variant may name
+  its own `gaudium` and `kernels`, so this compares two builds.
+- The rows take tokens x vocabulary x 2 bytes a variant (Gemma 4: 0.5 MiB a token). They are removed at
+  the end unless `--keep-rows` is given. Rows that an earlier run kept in `--out` are never replaced:
+  the tool stops and names them.
+
 `tools/quality/tasks.py` makes 120 short tasks with one right answer each (code that has to run, sums,
 JSON, tool calls) and grades the replies. It lists which tasks a format lost and which it gained. It runs
 the generated code, so grade where that is acceptable.
@@ -200,7 +245,7 @@ tools/quality/quality.py --models <models dir> --kernels <kernel build dir> --ca
 The needle prompts and token files are made first with the model's own tokenizer
 (`gaudium --tokenize`, no card). It prints a Markdown table, writes `score.json` and every
 process's log under `--out` (default `quality-out/<UTC time>/`), and exits 1 when a variant is
-outside the bars. `--dry-run` prints the commands; options after `--` go to every engine
+outside the bars. `--dry-run` prints the commands and writes nothing to `--out`; options after `--` go to every engine
 process. An engine that outlives `--timeout`, or is running when the suite is cancelled
 (Ctrl-C, SIGTERM), gets SIGTERM and the suite waits for it to exit; it never sends SIGKILL. A
 scoring process counts only when it exited 0 and scored every token asked for.

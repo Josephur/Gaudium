@@ -191,7 +191,10 @@ pub(in super::super) fn each_weight(
                 "rope_c" => Source::from(&cos[..]),
                 "rope_s" => Source::from(&sin[..]),
                 _ if m.is_some_and(|m| m.count == 256 && m.code == 2) => {
-                    Source::mapped(experts.remove(name).ok_or("missing expert bank")?)
+                    match experts.remove(name).ok_or("missing expert bank")? {
+                        Some(bank) => Source::mapped(bank),
+                        None => packer.pack_weight(name)?.into(),
+                    }
                 }
                 "W_lm" | "embed_table" => vocabulary(name, packer.pack_weight(name)?)?,
                 _ => match constants.get(name) {

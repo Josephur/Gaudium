@@ -945,6 +945,61 @@ pub(crate) fn fit_kept(
     Ok(n)
 }
 
+/// What a load keeps of earlier prompts beside its context.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Kept {
+    /// Prompt positions kept on the card, and the bytes of all of them.
+    pub(crate) slots: u64,
+    pub(crate) slots_bytes: u64,
+    /// Whole prompts parked beside the held one.
+    pub(crate) park: Option<ParkPlan>,
+}
+
+impl Kept {
+    pub(crate) fn park_bytes(&self) -> u64 {
+        self.park.as_ref().map_or(0, ParkPlan::bytes)
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        self.slots_bytes + self.park_bytes()
+    }
+}
+
+/// What a load of `cfg` keeps, beside `base` bytes of the rest of its plan on a card of `card`
+/// bytes (`None`: what is asked): positions `tile` rows apart with `each` bytes of live state, and
+/// parking for the append-only `rows`. Kept positions and parking give way to the context, asked
+/// for or not ([`fit_kept`], [`park_from`]); a load of `what` is refused only when the rest of its
+/// plan does not fit.
+// TODO(rusty-bends-overhaul): `base` plus the kept bytes fits the card whenever `base` does, and
+// a worker told its parent's counts plans the same bytes.
+pub(super) fn plan_kept(
+    what: &str,
+    cfg: &super::EngineConfig,
+    rows: &Rows,
+    tile: u64,
+    each: u64,
+    base: u64,
+    card: Option<u64>,
+) -> std::result::Result<Kept, String> {
+    // (a prompt on disk is a kept position, so the load keeps one where it has room for it)
+    let asked = cfg.prefix_slots.max(cfg.prompt_store.is_some().into()).min(MAX_SLOTS);
+    let slots = fit_kept(what, asked, || card, |n| Ok(base + n * each))?;
+    let slots_bytes = slots * each;
+    if let Some(card) = card {
+        crate::core::hbm::check_hbm_fit(base, card).map_err(|_| format!("{what} needs {base} bytes of HBM without kept prompt positions, {card} usable"))?;
+    }
+    let ask = cfg.park.as_ref();
+    let park = if slots > 0 {
+        park_from(what, cfg.park_told, ask, rows, tile, each, slots, base + slots_bytes, card).map_err(|e| format!("{what} prefix park: {e}"))?
+    } else {
+        if ask.is_some() {
+            note(format!("[gaudium] {what} prefix park: off (it parks the positions prompt reuse keeps, and this load keeps none)"));
+        }
+        None
+    };
+    Ok(Kept { slots, slots_bytes, park })
+}
+
 /// What a prompt block that drained the rows `from .. to` does with the positions `plan` keeps in
 /// tiles of `tile` rows: the slot to copy the state into (a position at the block's end, when the
 /// block is `eligible`), and the slots of the positions it went by or cannot keep, to drop.
@@ -973,6 +1028,22 @@ pub(super) fn block_captures(plan: &Plan, tile: u64, from: u64, to: u64, eligibl
 // TODO(rusty-bends-overhaul): no position of the plan lies strictly between `pos` and the result.
 pub(super) fn next_capture(plan: &Plan, tile: u64, pos: u64) -> Option<u64> {
     plan.captures.iter().filter_map(|&(k, _)| k.checked_mul(tile.max(1))).filter(|&at| at > pos).min()
+}
+
+/// The row at which a prompt has the state of the kept position `p`, where no prompt tile ends inside
+/// one of `blocks`: `(first row, rows)` of images whose rows see one another. For a position inside one
+/// it is that one's first row: the rows from there to `p` run again.
+// TODO(rusty-bends-overhaul): a cut of every prompt that holds these blocks ends at this row.
+pub(super) fn stop_row(p: usize, blocks: &[(usize, usize)]) -> usize {
+    blocks.iter().find(|&&(first, n)| first < p && p < first + n).map_or(p, |b| b.0)
+}
+
+/// The kept position whose state a prompt read up to `row` has, of those `tile` rows apart; `row`
+/// itself where it is none.
+// TODO(rusty-bends-overhaul): the inverse of `stop_row` on the multiples of `tile`.
+pub(super) fn position_at(row: usize, blocks: &[(usize, usize)], tile: usize) -> usize {
+    let p = row.next_multiple_of(tile.max(1));
+    if stop_row(p, blocks) == row { p } else { row }
 }
 
 /// Bytes of one chunk of each cache of `rows`, which may differ in size.

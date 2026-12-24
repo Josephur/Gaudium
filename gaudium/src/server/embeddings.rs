@@ -362,7 +362,7 @@ fn read_inputs(state: &AppState, m: &RegisteredModel, val: &JsonValue) -> Result
     let text = |s: &str| m.text.encode_embedding_text(&m.tokenizer, s);
     let shown = |body: &JsonValue| -> Result<(Vec<i32>, Vec<PreparedImage>), String> {
         let prompt = super::prepare_prompt(false, m, body)?;
-        let pass = crate::vision::media::DecodePass::Cpu(&state.media);
+        let pass = crate::vision::media::DecodePass::Cpu(&state.media, crate::vision::media::NEVER_GONE);
         let (ids, media, audio) = super::tokenize_prompt_with_media(m, &prompt, true, Some(pass))?;
         if let Some(l) = media.iter().flat_map(|v| v.left_out()).chain(audio.left_out()).next() {
             return Err(l.to_string());

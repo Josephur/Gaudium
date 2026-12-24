@@ -106,6 +106,8 @@ pub(super) struct ScratchSpans {
     pub(super) logits_raw: Span,  // [202240] BF16
     pub(super) logits_out: Span,  // [202240] BF16
     pub(super) kept: Option<Kept>,
+    /// Optional `(trigger_layer, raw_out, steer_out)` for `--steer`.
+    pub(super) steer: Option<(usize, Span, Span)>,
 }
 
 #[derive(Clone, Debug)]
@@ -133,6 +135,8 @@ pub(super) struct BlockScratch {
     pub(super) taps_cat: Span,
     pub(super) argmax_out: Span,
     pub(super) kept: Option<Kept>,
+    /// Optional `(trigger_layer, raw_out, steer_out)` for `--steer`.
+    pub(super) steer: Option<(usize, Span, Span)>,
 }
 
 /// What a tapped layout asks for beyond the rotating scratch.
@@ -188,15 +192,22 @@ impl BlockScratch {
     }
 
     pub(super) fn layer_io(&self, layer: usize) -> (Span, Span, Span) {
-        (
-            self.residual(2 * layer),
-            self.residual(2 * layer + 1),
-            self.residual(2 * layer + 2),
-        )
+        let inp = match self.steer {
+            Some((sl, _, out)) if sl + 1 == layer => out,
+            _ => self.residual(2 * layer),
+        };
+        let out = match self.steer {
+            Some((sl, raw, _)) if sl == layer => raw,
+            _ => self.residual(2 * layer + 2),
+        };
+        (inp, self.residual(2 * layer + 1), out)
     }
 
     pub(super) fn final_residual(&self) -> Span {
-        self.residual(2 * (N_LAYERS - 1) + 2)
+        match self.steer {
+            Some((sl, _, out)) if sl + 1 == N_LAYERS => out,
+            _ => self.residual(2 * (N_LAYERS - 1) + 2),
+        }
     }
 }
 
@@ -223,6 +234,8 @@ pub(super) struct PrefillScratch {
     pub(super) mlp_act: Span,
     pub(super) mlp_down: Span,
     pub(super) taps_cat: Span,
+    /// Optional `(trigger_layer, steer_out)` for `--steer`.
+    pub(super) steer: Option<(usize, Span)>,
 }
 
 impl PrefillScratch {
@@ -230,14 +243,17 @@ impl PrefillScratch {
         [self.res_a, self.res_b, self.res_c][idx % 3]
     }
     pub(super) fn layer_io(&self, layer: usize) -> (Span, Span, Span) {
-        (
-            self.residual(2 * layer),
-            self.residual(2 * layer + 1),
-            self.residual(2 * layer + 2),
-        )
+        let inp = match self.steer {
+            Some((sl, out)) if sl + 1 == layer => out,
+            _ => self.residual(2 * layer),
+        };
+        (inp, self.residual(2 * layer + 1), self.residual(2 * layer + 2))
     }
     pub(super) fn final_residual(&self) -> Span {
-        self.residual(2 * (N_LAYERS - 1) + 2)
+        match self.steer {
+            Some((sl, out)) if sl + 1 == N_LAYERS => out,
+            _ => self.residual(2 * (N_LAYERS - 1) + 2),
+        }
     }
     pub(super) fn q_sub(&self, s: usize) -> Result<Span> {
         let bytes = bf16_bytes(u64::from(N_KV_HEADS) * u64::from(PF_M_ATTN) * u64::from(HEAD_DIM));
@@ -647,16 +663,34 @@ impl ScratchSpans {
     }
 
     pub(super) fn layer_io(&self, layer: usize) -> (Span, Span, Span) {
-        (
-            self.residual(2 * layer),
-            self.residual(2 * layer + 1),
-            self.residual(2 * layer + 2),
-        )
+        let inp = match self.steer {
+            Some((sl, _, out)) if sl + 1 == layer => out,
+            _ => self.residual(2 * layer),
+        };
+        let out = match self.steer {
+            Some((sl, raw, _)) if sl == layer => raw,
+            _ => self.residual(2 * layer + 2),
+        };
+        (inp, self.residual(2 * layer + 1), out)
     }
 
     pub(super) fn final_residual(&self) -> Span {
-        self.residual(2 * (N_LAYERS - 1) + 2)
+        match self.steer {
+            Some((sl, _, out)) if sl + 1 == N_LAYERS => out,
+            _ => self.residual(2 * (N_LAYERS - 1) + 2),
+        }
     }
+}
+
+/// Steering buffers allocated inside a Muse Glimmer Direct layout when `--steer` is configured.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct MgSteerLayout {
+    pub(super) layer: usize,
+    pub(super) spans: crate::engine::direct_steer::SteerSpans,
+    pub(super) t1_raw: Span,
+    pub(super) t1_out: Span,
+    pub(super) block_raw: Span,
+    pub(super) block_out: Span,
 }
 
 #[derive(Clone, Debug)]
@@ -694,6 +728,10 @@ pub(super) struct ModelLayout {
     pub(super) draft_bytes: u64,
     /// Bytes of the planes kept for the taps (zero without them).
     pub(super) kept_bytes: u64,
+    /// Optional steering direction & dose cell (`--steer`).
+    pub(super) steer: Option<MgSteerLayout>,
+    pub(super) steer_weight_bytes: u64,
+    pub(super) steer_scratch_bytes: u64,
 }
 
 /// Whether a load attends with FP8 probabilities and values: one with FP8 weights
@@ -764,7 +802,17 @@ impl ModelLayout {
         retain: Option<Retain>,
         max_ctx: u32,
     ) -> u64 {
-        let dummy = Self::build_for_ctx(0x1001_6000_8000_0000, 256 << 30, draft, fp8, retain, max_ctx)
+        Self::required_hbm_bytes_for_ctx_steer(draft, fp8, retain, max_ctx, None)
+    }
+
+    pub(super) fn required_hbm_bytes_for_ctx_steer(
+        draft: Drafter,
+        fp8: bool,
+        retain: Option<Retain>,
+        max_ctx: u32,
+        steer_layer: Option<usize>,
+    ) -> u64 {
+        let dummy = Self::build_for_ctx_steer(0x1001_6000_8000_0000, 256 << 30, draft, fp8, retain, max_ctx, steer_layer)
             .expect("dummy layout");
         dummy.total_bytes.next_multiple_of(4096)
     }
@@ -807,6 +855,7 @@ impl ModelLayout {
     /// `max_ctx`: sizes full-attention KV caches to `ceil(max_ctx / KV_CHUNK)` chunks (1..=64).
     // TODO(rusty-bends-overhaul): prove kv_chunks = ceil(min(max_ctx, MAX_CTX) / KV_CHUNK).clamp(1, MAX_CHUNKS)
     // covers every admitted token in 0..max_ctx without exceeding MAX_CTX.
+    #[cfg(test)]
     pub(super) fn build_for_ctx(
         base: u64,
         capacity: u64,
@@ -814,6 +863,18 @@ impl ModelLayout {
         fp8: bool,
         retain: Option<Retain>,
         max_ctx: u32,
+    ) -> Result<Self> {
+        Self::build_for_ctx_steer(base, capacity, draft, fp8, retain, max_ctx, None)
+    }
+
+    pub(super) fn build_for_ctx_steer(
+        base: u64,
+        capacity: u64,
+        draft: Drafter,
+        fp8: bool,
+        retain: Option<Retain>,
+        max_ctx: u32,
+        steer_layer: Option<usize>,
     ) -> Result<Self> {
         let mut a = Allocator {
             ar: Arena::hbm(base, capacity)?,
@@ -1121,6 +1182,7 @@ impl ModelLayout {
             mlp_act: a.alloc(bf16_bytes(inter * pr))?,
             mlp_down: a.alloc(bf16_bytes(h * pr))?,
             taps_cat: a.alloc(bf16_bytes(u64::from(DG_FC_IN) * pr))?,
+            steer: None,
         };
         let fp8_layout = if fp8 {
             let mut acts = |t: u64| -> Result<Fp8Acts> {
@@ -1377,6 +1439,47 @@ impl ModelLayout {
         };
         let kept_bytes = a.used - kept_start;
 
+        // 7. Optional activation steering buffers (`--steer`), laid out after everything else
+        //    so unsteered layouts are byte-for-byte identical.
+        let mut steer_weight_bytes = 0u64;
+        let mut steer_scratch_bytes = 0u64;
+        let (steer_layout, t1_steer, block_steer, pf_steer, pf_b_steer) = match steer_layer {
+            None => (None, None, None, None, None),
+            Some(sl) => {
+                if sl >= N_LAYERS {
+                    return Err(format!("steering layer {sl} >= {N_LAYERS}").into());
+                }
+                let sw0 = a.used;
+                let r_span = a.alloc((h * 4).next_multiple_of(CACHE_LINE))?;
+                steer_weight_bytes = a.used - sw0;
+                let ss0 = a.used;
+                let doses = a.alloc(crate::engine::direct_steer::DOSE_CELL_BYTES)?;
+                let t1_raw = a.alloc(bf16_bytes(h))?;
+                let t1_out = a.alloc(bf16_bytes(h))?;
+                let block_raw = a.alloc(bf16_bytes(h * r))?;
+                let block_out = a.alloc(bf16_bytes(h * r))?;
+                let pf_out = a.alloc(bf16_bytes(h * pr))?;
+                let pf_b_out = a.alloc(bf16_bytes(h * pr))?;
+                steer_scratch_bytes = a.used - ss0;
+                (
+                    Some(MgSteerLayout {
+                        layer: sl,
+                        spans: crate::engine::direct_steer::SteerSpans { r: r_span, doses, out: None, prefill_dose: None, lanes: 1 },
+                        t1_raw,
+                        t1_out,
+                        block_raw,
+                        block_out,
+                    }),
+                    Some((sl, t1_raw, t1_out)),
+                    Some((sl, block_raw, block_out)),
+                    Some((sl, pf_out)),
+                    Some((sl, pf_b_out)),
+                )
+            }
+        };
+        let mut prefill_b = prefill_b;
+        prefill_b.steer = pf_b_steer;
+
         let total_bytes = a.used.next_multiple_of(4096);
         Ok(Self {
             base,
@@ -1415,6 +1518,7 @@ impl ModelLayout {
                 logits_raw,
                 logits_out,
                 kept: kept_t1,
+                steer: t1_steer,
             },
             block: BlockScratch {
                 tok_ids: b_tok_ids,
@@ -1439,6 +1543,7 @@ impl ModelLayout {
                 taps_cat: b_taps_cat,
                 argmax_out: b_argmax_out,
                 kept: kept_block,
+                steer: block_steer,
             },
             prefill: PrefillScratch {
                 tok_ids: pf_tok_ids,
@@ -1460,6 +1565,7 @@ impl ModelLayout {
                 mlp_act: pf_mlp_act,
                 mlp_down: pf_mlp_down,
                 taps_cat: pf_taps_cat,
+                steer: pf_steer,
             },
             prefill_b,
             pages,
@@ -1469,6 +1575,9 @@ impl ModelLayout {
             prefill_bytes,
             draft_bytes,
             kept_bytes,
+            steer: steer_layout,
+            steer_weight_bytes,
+            steer_scratch_bytes,
         })
     }
 

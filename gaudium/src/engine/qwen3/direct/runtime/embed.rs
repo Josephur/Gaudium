@@ -283,7 +283,7 @@ impl Runner<'_> {
     /// images adds the zeros of the last reset.
     fn deep_rows(&mut self, pos: u32, w: usize) -> Result<()> {
         let Some(images) = &self.images else { return Ok(()) };
-        for layer in 0..images.content.len() - 1 {
+        for layer in 0..images.deep() {
             let tile = deep_tile(images, layer, pos, [w, self.layout.hidden_row() as usize], self.layout.context())?;
             let at = self.checked(&super::super::deep_rows(layer), tile.len() as u64)?;
             self.lease.before_program()?;

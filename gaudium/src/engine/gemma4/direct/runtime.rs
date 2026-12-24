@@ -4,19 +4,20 @@
 //! The session belongs to the thread that opened it. Every exit path drains it through
 //! [`Resident::close`].
 use super::kernels::{Bind, Kernels, KERNELS};
-use super::image::{cut, encode_clip, position_at, Cut, Encoder, Placed};
+use super::image::{cut, encode_clip, Cut, Encoder, Placed};
 use super::codes;
-use super::draft::DraftPrograms;
+use super::draft::Steps;
 use super::batch::{self, LanePrograms};
 use super::plan::{self, Acts, Draft, Extra, LaneLayout, Layout, Mat, Soft, CHUNK, STEP_ROWS, TILE};
-use super::reuse::Kept;
+use super::reuse::{Kept, INTERVAL};
 use super::program::{chunk_runs, coarse, groups, units, widths, chunks_of, Emit, Prog, Unit, RUN};
 use crate::engine::direct_abi::TableTexts;
 use crate::engine::direct_calibrate::{Calibration, Site};
 use super::audio::{AudioTower, DirectAudio};
 use crate::engine::direct_spare::{ByWidth, LeftOut};
 use crate::engine::direct_vit::{DirectVit, Tower};
-use crate::engine::direct_lanes::LaneKeep;
+use crate::engine::direct_lanes::{LaneKeep, LaneStage};
+use crate::engine::direct_prefix::position_at;
 use crate::engine::direct_load::{check_stop, load_h6, zero_spans, Card, Pool, Source, ZERO_TILE};
 use crate::engine::gemma4::spec::{G4Drafter, G4SpecCfg};
 use crate::engine::gemma4::{vision::G4vDims, G4Dims};
@@ -56,12 +57,19 @@ pub(crate) fn report(l: &Layout, kept: &Kept, taps: u64, encoders: EncoderBytes)
     use crate::verified::HbmCat::*;
     let b = l.bytes;
     let mut r = MemReport::new();
-    let what = if l.d.fp8 { "FP8 matrices, BF16 readout and norms" } else { "BF16 matrices and norms" };
-    r.add(CatWeights, "target weights", what, b.weights);
+    let what = match (l.d.fp8, l.d.bf16_sites.len()) {
+        (false, _) => "BF16 matrices and norms".to_string(),
+        (true, 0) => "FP8 matrices, BF16 readout and norms".to_string(),
+        (true, n) => format!("FP8 matrices but {n} groups in BF16, BF16 readout and norms"),
+    };
+    r.add(CatWeights, "target weights", &what, b.weights);
     if b.draft > 0 {
         r.add(CatWeights, "drafter", "assistant weights and token table", b.draft);
     }
     r.add(CatWeights, "RoPE tables", "global and sliding", b.rope);
+    if b.steer_weights > 0 {
+        r.add(CatWeights, "steer direction", "unit steering vector (f32)", b.steer_weights);
+    }
     r.add(CatKv, "target KV", if l.d.kv8 { "global caches, FP8" } else { "global caches" }, b.kv_global);
     r.add(CatKv, "target KV", "sliding rings", b.kv_ring);
     if let Some((.., b)) = &kept.lanes {
@@ -83,6 +91,9 @@ pub(crate) fn report(l: &Layout, kept: &Kept, taps: u64, encoders: EncoderBytes)
     }
     if taps > 0 {
         r.add(CatScratch, "nic-taps", "radar and probe readers", taps);
+    }
+    if b.steer_scratch > 0 {
+        r.add(CatScratch, "steer workspace", "dose cells and projected residual", b.steer_scratch);
     }
     let labels = [["vision weights", "vision scratch", "vision encoder"], ["audio weights", "audio scratch", "audio encoder"]];
     for ([weights, scratch, what], bytes) in labels.into_iter().zip(encoders).filter(|(_, bytes)| *bytes != [0; 2]) {
@@ -108,9 +119,7 @@ pub(crate) fn plan_for(d: &G4Dims, ctx: u32, extra: &Extra, card: Option<u64>) -
 
 /// Every program of a load (`P`: a prepared program, or what the host check made of one).
 pub(super) struct Programs<P = PreparedDag> {
-    /// By chunk count, a step's programs in order (the last one ends with the readout).
-    step: ByWidth<Vec<P>>,
-    pub(super) draft: Option<DraftPrograms<P>>,
+    pub(super) steps: Steps<P>,
     /// A prompt tile alone, by unit, on the first tile's buffers.
     tile: Vec<P>,
     /// Two tiles: `pairs[i]` runs unit `i + 1` of the first beside unit `i` of the second. The
@@ -190,17 +199,16 @@ impl<P> Programs<P> {
     /// many of a prompt's chunk runs are longer than one chunk.
     fn told(&self) -> String {
         let runs = self.between.iter().flat_map(|b| b.runs.iter().flatten()).map(|x| x.widths().len() - 1).sum::<usize>();
-        let drafting = self.draft.as_ref().map_or_else(String::new, |d| {
+        let drafting = self.steps.draft.as_ref().map_or_else(String::new, |d| {
             let v: Vec<String> = d.ks.iter().zip(&d.verify).map(|(k, v)| format!("k {k} {:?}", v.widths())).collect();
             format!(", drafting {} passes {:?}", v.join(" "), d.draft.widths())
         });
         let short: Vec<String> = self.short.iter().map(|s| format!("{} rows over {}", s.rows, s.between.merge.len())).collect();
-        format!("step chunks {:?}{drafting}, {runs} longer prompt runs, shorter tiles {short:?}; {}", self.step.widths(), self.left)
+        format!("step chunks {:?}{drafting}, {runs} longer prompt runs, shorter tiles {short:?}; {}", self.steps.plain.widths(), self.left)
     }
 
     fn all(self) -> Vec<P> {
-        let mut v: Vec<P> = self.step.into_values().flatten().collect();
-        v.extend(self.draft.into_iter().flat_map(DraftPrograms::all));
+        let mut v: Vec<P> = self.steps.all().collect();
         v.extend(self.tile);
         v.extend(self.pairs);
         v.push(self.last);
@@ -227,7 +235,7 @@ impl<P> Programs<P> {
     /// What ends a prompt whose last row, at `pos`, is in the buffers of tile `slot`, or in those of
     /// the tile `short`: its readout.
     fn finish<'p>(&'p self, slot: usize, short: Option<&'p Short<P>>, pos: u32) -> Result<Vec<&'p P>> {
-        let step = self.step.serving(chunks_of(pos)).ok_or("a prompt past the widest programs")?.1;
+        let step = self.steps.plain.serving(chunks_of(pos)).ok_or("a prompt past the widest programs")?.1;
         let readout = short.map_or(&self.readout[slot], |s| &s.readout);
         Ok(std::iter::once(readout).chain(step.get(self.tail..).unwrap_or_default()).collect())
     }
@@ -289,10 +297,10 @@ impl<P> Programs<P> {
     }
 }
 
-/// Runs a step's programs. The readouts of the step before are published meanwhile, from copies of
-/// its rows.
-pub(super) fn submit(session: &mut DagSession, taps: &mut Option<Taps>, seq: &[&PreparedDag], what: &'static str) -> Result<()> {
-    let mut run = || crate::engine::direct_trace::run_marked(session, seq, true, what);
+/// Runs a step's programs, the first `drafts` of them the drafter's. The readouts of the step before
+/// are published meanwhile, from copies of its rows.
+pub(super) fn submit(session: &mut DagSession, taps: &mut Option<Taps>, seq: &[&PreparedDag], drafts: u32, what: &'static str) -> Result<()> {
+    let mut run = || crate::engine::direct_trace::run_marked_step(session, seq, drafts as usize, true, what);
     match taps {
         Some(taps) => taps.beside(run)??,
         None => run()?,
@@ -329,6 +337,10 @@ pub(super) trait Prepare {
     /// `None` without room for it.
     fn spare(&mut self, what: &str, f: &mut Emitter<'_>) -> Result<Option<Self::P>>;
     fn release(&mut self, v: Vec<Self::P>) -> Result<()>;
+    /// The copies of the lanes' caches, which several lanes cannot do without.
+    fn copies(&mut self) -> Result<()> {
+        Ok(())
+    }
     /// A stage of the load begins.
     fn stage(&mut self, _what: &str) {}
 }
@@ -350,9 +362,12 @@ pub(super) fn set<M: Prepare>(m: &mut M, spare: bool, n: usize, what: impl Fn(us
     Ok(Some(v))
 }
 
-/// Command pages a load leaves free of spare programs: the copies of kept and parked prompts and
-/// the step taps are prepared behind them.
+/// Command pages a load leaves free of spare programs: the copies of one lane's kept and parked
+/// prompts and the step taps are prepared behind them.
 const COPY_PAGES: usize = 2048;
+
+/// Makes what a load needs besides its programs.
+type Copies<'a> = &'a mut dyn FnMut(&mut DagSession) -> Result<()>;
 
 /// [`Prepare`] on a session.
 struct OnCard<'a, 'e> {
@@ -360,6 +375,7 @@ struct OnCard<'a, 'e> {
     emit: &'a Emit<'e>,
     /// Programs made so far.
     made: usize,
+    copies: Copies<'a>,
 }
 
 impl OnCard<'_, '_> {
@@ -395,6 +411,10 @@ impl Prepare for OnCard<'_, '_> {
         }
     }
 
+    fn copies(&mut self) -> Result<()> {
+        (self.copies)(self.session)
+    }
+
     fn stage(&mut self, what: &str) {
         eprintln!("[g4-direct] {what}: {} so far", self.pages());
     }
@@ -415,27 +435,12 @@ fn build_programs<M: Prepare>(e: &Emit<'_>, ks: &[u32], lanes: Option<&LaneLayou
     };
     let mut left = LeftOut::default();
     begin(m, "step programs");
-    let mut step = ByWidth::default();
-    let mut draft = l.draft.as_ref().map(|_| DraftPrograms::new(ks));
-    // The programs of every kind of step over `nch` chunks. A plain step runs beside the drafting
-    // ones only at the end of the context or when a request asks for it.
-    let mut steps = |m: &mut M, left: &mut LeftOut, nch: u32, spare: bool| -> Result<()> {
-        let mut keep = |into: &mut ByWidth<Vec<M::P>>, v: Option<Vec<M::P>>, kind: String| match v {
-            Some(v) => into.insert(nch, v),
-            None => left.add(kind, nch.to_string()),
-        };
-        if let Some(dr) = &mut draft {
-            keep(&mut dr.draft, super::draft::draft_programs(e, nch, m, spare)?, "draft passes over chunks".into());
-            for (&k, have) in dr.ks.iter().zip(&mut dr.verify) {
-                keep(have, super::draft::step_programs(e, nch, k + STEP_ROWS, m, spare)?, format!("steps of {k} drafts over chunks"));
-            }
-        }
-        keep(&mut step, super::draft::step_programs(e, nch, STEP_ROWS, m, spare)?, "plain steps over chunks".into());
-        Ok(())
-    };
+    // (beside lanes a step of the load only ends a prompt, and drafts nothing)
+    let drafts = l.draft.as_ref().map(|_| ks);
+    let mut steps = Steps::new(drafts.filter(|_| lanes.is_none()));
     let need = coarse(chunks);
     for &nch in &need {
-        steps(m, &mut left, nch, false)?;
+        steps.add(e, nch, m, &mut left, false, "")?;
     }
     begin(m, "prompt programs");
     let t = TILE;
@@ -506,7 +511,10 @@ fn build_programs<M: Prepare>(e: &Emit<'_>, ks: &[u32], lanes: Option<&LaneLayou
     let mut batched = match lanes {
         Some(l) => {
             begin(m, "programs of the lanes");
-            Some(batch::programs(e.k, l, m)?)
+            let made = batch::programs(e.k, l, drafts, m)?;
+            // TODO(rusty-bends-overhaul): a load has all its lanes' copies before its first spare program.
+            m.copies()?;
+            Some(made)
         }
         None => None,
     };
@@ -574,19 +582,20 @@ fn build_programs<M: Prepare>(e: &Emit<'_>, ks: &[u32], lanes: Option<&LaneLayou
     let half = shorter(m, &mut left, half)?;
     // (beside lanes a plain step only ends a prompt, and a lane that writes alone has one of its own)
     if let (Some(l), Some(b)) = (lanes, &mut batched) {
-        b.add_alone(e, l, need.iter().rev().copied(), m, &mut left)?;
+        b.add_alone(e.k, l, need.iter().rev().copied(), m, &mut left)?;
+        b.add_drafted(e.k, l, m, &mut left)?;
     }
     for nch in widths(chunks).into_iter().rev().filter(|w| lanes.is_none() && !need.contains(w)) {
-        steps(m, &mut left, nch, true)?;
+        steps.add(e, nch, m, &mut left, true, "")?;
     }
     let quarter = shorter(m, &mut left, quarter)?;
     runs(m, &mut left, 2..=RUN - 1)?;
     if let (Some(l), Some(b)) = (lanes, &mut batched) {
-        b.add_alone(e, l, widths(chunks).into_iter().rev().filter(|w| !need.contains(w)), m, &mut left)?;
+        b.add_alone(e.k, l, widths(chunks).into_iter().rev().filter(|w| !need.contains(w)), m, &mut left)?;
     }
     let short = quarter.into_iter().chain(half).collect();
     let tail = groups(d).iter().take_while(|g| g.start < plan::prompt_layers(d)).count();
-    Ok(Programs { step, draft, tile, pairs, last, between, readout, short, tail, images, lanes: batched, left })
+    Ok(Programs { steps, tile, pairs, last, between, readout, short, tail, images, lanes: batched, left })
 }
 
 /// The matrix `[n][k]` in `raw`, in the format of `m`, at its padded place, zero beyond the source.
@@ -700,9 +709,9 @@ fn load_weights<'env>(pool: &Pool<'_, 'env>, l: &Layout, pk: &Gemma4Packer<'env>
         mats.extend(lw.v.map(|m| (m, "W_v")));
         if let Some(table) = lw.scales {
             let files = fp8.ok_or("FP8 matrices without their activation scales")?;
-            let layer = codes::layer(files, &l.d, i, &mats, pk, &mut |name, m, codes| put_mat(pool, name, m, codes))?;
+            let in_codes: Vec<_> = mats.extract_if(.., |(m, _)| m.fp8).collect();
+            let layer = codes::layer(files, &l.d, i, &in_codes, pk, &mut |name, m, codes| put_mat(pool, name, m, codes))?;
             put(pool, &name("scales"), table, layer)?;
-            continue;
         }
         for (m, x) in mats {
             put_mat(pool, &name(x), m, w(&name(x))?)?;
@@ -745,8 +754,12 @@ pub(crate) struct Resident {
     pub(crate) layout: Layout,
     /// The caches and step buffers of a load with several lanes, in an allocation of their own.
     pub(super) lanes: Option<(ResidentBuffer, LaneLayout)>,
+    /// Their copies, until the lanes' engine takes them.
+    pub(super) stage: Option<LaneStage>,
     pub(super) progs: Option<Programs>,
     pub(super) taps: Option<Taps>,
+    /// Live activation steering runtime (`--steer`).
+    steer: Option<crate::engine::direct_steer::SteerRuntime>,
     /// The host's share of the image embedder.
     encoder: Option<Encoder>,
     /// The vision tower of a load whose image input has one.
@@ -784,6 +797,8 @@ pub(crate) struct Beside<'a> {
     pub(super) fp8: Option<&'a Fp8Files>,
     /// The runs of tokens its readouts mask.
     pub(super) suppress: Vec<[u32; 2]>,
+    /// Validated activation steering plan when `--steer` is configured.
+    pub(super) steer: Option<crate::engine::direct_steer::SteerPlan>,
     /// Several lanes, and what they keep of their prompts.
     pub(super) lanes: Option<(u32, LaneKeep)>,
 }
@@ -804,9 +819,13 @@ impl Resident {
         let coeffs = Coefficients::verify(H6_VERSION, &h6_bytes)?;
         let texts = TableTexts::load(&KERNELS, kernels_dir)?;
         let store = SafetensorsStore::open(model_dir).map_err(|e| format!("open checkpoint: {e}"))?;
-        let Beside { bytes: beside, tapping, images, tower, hearing, draft, fp8, suppress, lanes } = beside;
+        let Beside { bytes: beside, tapping, images, tower, hearing, draft, fp8, suppress, steer, lanes } = beside;
+        let steer_text = steer
+            .as_ref()
+            .map(|_| crate::engine::direct_steer::SteerText::load(kernels_dir))
+            .transpose()?;
         let (drafter, draft) = draft.unzip();
-        let extra = Extra { soft: images.map(|(_, z)| z), draft, suppress };
+        let extra = Extra { soft: images.map(|(_, z)| z), draft, suppress, steer: steer.clone() };
         let encoder = images.map(|(v, _)| Encoder::load(&store, v)).transpose()?;
         let planned = Layout::plan(d, ctx, &extra)?;
         let arena = planned.total().next_multiple_of(4096);
@@ -817,7 +836,7 @@ impl Resident {
             Some(t) => stock::open(t.profile, config.hbm_bytes, &[stock::whole_arena()?], lease, &arcs)?,
             None => DagSession::open_stock_sram(config)?,
         };
-        let opened = (|| -> Result<(ResidentBuffer, Layout, Option<(ResidentBuffer, LaneLayout)>, Programs, (usize, usize), Option<Taps>, Option<DirectVit>, Option<DirectAudio>)> {
+        let opened = (|| -> Result<(ResidentBuffer, Layout, Option<(ResidentBuffer, LaneLayout)>, Option<LaneStage>, Programs, (usize, usize), Option<Taps>, Option<crate::engine::direct_steer::SteerRuntime>, Option<DirectVit>, Option<DirectAudio>)> {
             lease.verify()?;
             if std::thread::available_parallelism().map_or(false, |n| n.get() >= 3) {
                 let _ = session.set_completion_spin_limit(std::time::Duration::from_millis(10));
@@ -862,12 +881,20 @@ impl Resident {
                 None => None,
             };
             let staged = texts.stage(&mut session)?;
+            let steer_kernel = steer_text.as_ref().map(|t| t.stage(&mut session)).transpose()?;
             let kernels = Kernels::card(staged);
-            let emit = Emit::new(&kernels, &layout);
+            let emit = Emit::new(&kernels, &layout).with_steer(steer_kernel.as_ref());
             let t1 = Instant::now();
             let phase = |what: &str| live.set_phase("loading", what);
             let ks: Vec<u32> = drafter.iter().flat_map(|c| c.ks.iter().map(|&k| k as u32)).collect();
-            let progs = build_programs(&emit, &ks, lanes.as_ref().map(|l| &l.1), &phase, &mut OnCard { session: &mut session, emit: &emit, made: 0 })?;
+            let mut stage = None;
+            let mut copies = |s: &mut DagSession| -> Result<()> {
+                if let Some((own, l)) = &lanes {
+                    stage = Some(batch::prepare_stage(s, &layout, l, [hbm.span(), own.span()])?);
+                }
+                Ok(())
+            };
+            let progs = build_programs(&emit, &ks, lanes.as_ref().map(|l| &l.1), &phase, &mut OnCard { session: &mut session, emit: &emit, made: 0, copies: &mut copies })?;
             let fp = session.command_footprint();
             let pages = (fp.command_pages, session.free_command_pages());
             eprintln!(
@@ -920,6 +947,10 @@ impl Resident {
             let state = hbm.span().subspan(from - layout.base, layout.end - from)?;
             lease.before_program()?;
             zero_spans(&mut session, sram, std::iter::once(state).chain(lanes.as_ref().map(|l| l.0.span())))?;
+            let steer_rt = match (steer, layout.steer) {
+                (Some(plan), Some(st)) => Some(crate::engine::direct_steer::SteerRuntime::new(&mut session, hbm, plan, st.spans)?),
+                _ => None,
+            };
             eprintln!(
                 "[g4-direct] weights {} B, RoPE {} B uploaded and {} B of state cleared in {:.1} s",
                 layout.bytes.weights,
@@ -927,10 +958,10 @@ impl Resident {
                 state.bytes(),
                 t0.elapsed().as_secs_f64()
             );
-            Ok((hbm, layout, lanes, progs, pages, taps, vit, hearing))
+            Ok((hbm, layout, lanes, stage, progs, pages, taps, steer_rt, vit, hearing))
         })();
         match opened {
-            Ok((hbm, layout, lanes, progs, pages, taps, vit, hearing)) => Ok(Self { session, hbm, layout, lanes, progs: Some(progs), taps, encoder, vit, hearing, ext_set: [false; 2], short_tiles: true, pages }),
+            Ok((hbm, layout, lanes, stage, progs, pages, taps, steer, vit, hearing)) => Ok(Self { session, hbm, layout, lanes, stage, progs: Some(progs), taps, steer, encoder, vit, hearing, ext_set: [false; 2], short_tiles: true, pages }),
             Err(e) => {
                 if let Err(c) = session.close() {
                     return Err(format!("{e} (close: {c})").into());
@@ -940,14 +971,96 @@ impl Resident {
         }
     }
 
+    /// Begins steering for a new request on lane 0 and returns its optional prefix-cache mark.
+    pub(super) fn steer_begin(&mut self, dose: f32, has_media: bool) -> std::result::Result<Option<crate::engine::qwen3::prefix_cache::ImageId>, String> {
+        let Some(rt) = self.steer.as_mut() else {
+            return Ok(None);
+        };
+        rt.begin_request(&mut self.session, 0, dose, has_media)
+    }
+
+    /// Updates lane 0's dose between drained steps. Returns `true` if the dose changed.
+    pub(super) fn steer_update(&mut self, dose: f32) -> std::result::Result<bool, String> {
+        let Some(rt) = self.steer.as_mut() else {
+            return Ok(false);
+        };
+        rt.update_dose(&mut self.session, 0, dose)
+    }
+
+    /// Whether the active request experienced a mid-request dose change.
+    pub(super) fn steer_is_dirty(&self) -> bool {
+        self.steer.as_ref().is_some_and(|rt| rt.is_dirty(0))
+    }
+
+    /// Digest of the loaded steering patch (`None` when `--steer` is off).
+    pub(super) fn steer_digest(&self) -> Option<[u64; 2]> {
+        self.steer.as_ref().map(|rt| rt.plan.digest)
+    }
+
+    /// Diagnostic check (`GAUDIUM_STEER_VERIFY=1`): reads back pre- and post-steer residual rows
+    /// of the last drained decode step (`rows` rows) and checks bit-exact parity against the host
+    /// arithmetic reference `direct_steer::reference_bf16_row`.
+    pub(super) fn verify_steer_step(&mut self, rows: u32) -> std::result::Result<(), String> {
+        if !crate::engine::direct_steer::verify_enabled() {
+            return Ok(());
+        }
+        let (Some(rt), Some(st)) = (&self.steer, self.layout.steer) else {
+            return Ok(());
+        };
+        let hp = self.layout.dec.hp as usize;
+        let mut r_pad = vec![0.0f32; hp];
+        let dir = &rt.plan.steering.patch.layers[rt.plan.steering.patch.trigger].dir.direction;
+        r_pad[..dir.len()].copy_from_slice(dir);
+        let dose = rt.current_dose(0);
+        let bytes = (hp * 2 * rows as usize) as u64;
+        let x_bytes = self.read(self.layout.step[st.layer].x[1], bytes).map_err(|e| e.to_string())?;
+        let y_bytes = self.read(st.step_out, bytes).map_err(|e| e.to_string())?;
+        let mut mismatches = 0usize;
+        let mut first_mm: Option<(usize, usize, u16, u16)> = None;
+        for row in 0..rows as usize {
+            let off = row * hp * 2;
+            let x: Vec<u16> = x_bytes[off..off + hp * 2].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            let y: Vec<u16> = y_bytes[off..off + hp * 2].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            let want = crate::engine::direct_steer::reference_bf16_row(&x, &r_pad, dose);
+            for (ch, (&got_u, &want_u)) in y.iter().zip(&want).enumerate() {
+                if got_u != want_u && !(got_u & 0x7fff == 0 && want_u & 0x7fff == 0) {
+                    if first_mm.is_none() {
+                        first_mm = Some((row, ch, got_u, want_u));
+                    }
+                    mismatches += 1;
+                }
+            }
+        }
+        if let Some((row, ch, got_u, want_u)) = first_mm {
+            eprintln!("[g4-direct] steer verify first mismatch: row={row} ch={ch} got=0x{got_u:04x} want=0x{want_u:04x}");
+        }
+        eprintln!("[g4-direct] steer verify: layer={} rows={} dose={:.4} mismatches={}", st.layer, rows, dose, mismatches);
+        if mismatches > 0 {
+            return Err(format!("steer verify mismatch: {mismatches} bf16 elements differed at layer {} dose {dose}", st.layer));
+        }
+        Ok(())
+    }
+
     pub(super) fn put_words(&mut self, span: Span, words: &[u32]) -> Result<()> {
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let at = self.layout.offset(span);
         if bytes.len() as u64 > span.bytes() {
             return Err("words beyond their buffer".into());
         }
-        self.session.upload_range(self.hbm, at, &bytes)?;
-        Ok(())
+        self.put_bytes(span, &bytes)
+    }
+
+    /// Where `span` lies: in the load's own buffer, or in that of its lanes.
+    // TODO(rusty-bends-overhaul): the buffer returned holds the first byte of the span.
+    fn place(&self, span: Span) -> (ResidentBuffer, u64) {
+        match &self.lanes {
+            Some((hbm, l)) if (l.base..l.base + l.bytes.total()).contains(&span.address()) => (*hbm, span.address() - l.base),
+            _ => (self.hbm, self.layout.offset(span)),
+        }
+    }
+
+    pub(super) fn put_bytes(&mut self, span: Span, bytes: &[u8]) -> Result<()> {
+        let (hbm, at) = self.place(span);
+        Ok(self.session.upload_range(hbm, at, bytes)?)
     }
 
     /// Writes the token the next step embeds.
@@ -971,8 +1084,8 @@ impl Resident {
 
     /// Bytes of `span` as the card holds them.
     pub(crate) fn read(&mut self, span: Span, bytes: u64) -> Result<Vec<u8>> {
-        let at = self.layout.offset(span);
-        Ok(self.session.download_range(self.hbm, at, bytes)?)
+        let (hbm, at) = self.place(span);
+        Ok(self.session.download_range(hbm, at, bytes)?)
     }
 
     /// Runs a prompt from position 0 and its readout: the first token is then in `ids[0]`. Tiles
@@ -1008,7 +1121,7 @@ impl Resident {
         let (mut done, mut row, mut short) = (at, 0, None);
         while done < n && nch.len() < 2 {
             // The state at a position prompt reuse may keep is the card's only before a later tile.
-            if !nch.is_empty() && (!paired || position_at(done, &media.blocks).is_multiple_of(super::reuse::INTERVAL as usize)) {
+            if !nch.is_empty() && (!paired || position_at(done, &media.blocks, INTERVAL as usize).is_multiple_of(INTERVAL as usize)) {
                 break;
             }
             let slot = nch.len();
@@ -1221,8 +1334,8 @@ impl Resident {
         lease.before_program()?;
         let Self { session, progs, taps, .. } = &mut *self;
         let pr = progs.as_ref().ok_or("Gemma 4 Direct programs were released")?;
-        let seq: Vec<&PreparedDag> = pr.step.serving(chunks_of(pos)).ok_or("a step past the widest programs")?.1.iter().collect();
-        submit(session, taps, &seq, "Gemma 4 step")?;
+        let seq: Vec<&PreparedDag> = pr.steps.plain.serving(chunks_of(pos)).ok_or("a step past the widest programs")?.1.iter().collect();
+        submit(session, taps, &seq, 0, "Gemma 4 step")?;
         self.committed(pos, STEP_ROWS, STEP_ROWS)
     }
 
@@ -1316,6 +1429,9 @@ impl Resident {
     pub(crate) fn close(mut self) -> Result<()> {
         // The readers settle before a program or the session is released.
         let taps = self.taps.take().map_or(Ok(()), |t| t.close(None));
+        if let Some(s) = self.stage.take() {
+            s.release(&mut self.session);
+        }
         if let Some(p) = self.progs.take() {
             for d in p.all() {
                 let _ = self.session.release(d);
@@ -1416,8 +1532,8 @@ pub(crate) fn host_check(d: &G4Dims, ctx: u32, beside: &Extra, lanes: Option<(u3
                 progs.finish(0, Some(s), pos)?;
             }
         }
-        progs.step.serving(chunks_of(pos)).ok_or("a step without programs")?.1;
-        if let Some(dr) = &progs.draft {
+        progs.steps.plain.serving(chunks_of(pos)).ok_or("a step without programs")?.1;
+        if let Some(dr) = &progs.steps.draft {
             dr.draft.serving(chunks_of(pos)).ok_or("a draft pass without programs")?.1;
             dr.verify.iter().try_for_each(|v| v.serving(chunks_of(pos)).map(drop)).ok_or("a drafting step without programs")?;
         }
@@ -1489,7 +1605,7 @@ impl Probe<'_> {
             Probe::Unit(i) => pr.tile.get(i).ok_or_else(|| format!("no tile unit {i}"))?,
             Probe::Pair(i) => i.checked_sub(1).and_then(|i| pr.pairs.get(i)).ok_or_else(|| format!("no tile pair {i}"))?,
             Probe::Run(len) => (|| pr.between[0].runs.first()?.first()?.within(len).filter(|x| x.0 == len))().ok_or_else(|| format!("no run of {len} chunks"))?.1,
-            Probe::Step(part) => pr.step.serving(1).and_then(|v| v.1.get(part)).ok_or_else(|| format!("no step program {part}"))?,
+            Probe::Step(part) => pr.steps.plain.serving(1).and_then(|v| v.1.get(part)).ok_or_else(|| format!("no step program {part}"))?,
         })
     }
 }
@@ -1499,25 +1615,67 @@ mod tests {
     use super::*;
     use crate::engine::gemma4::tests::{b12, b31, e2b, e4b};
 
-    /// Every program binds and passes the dataflow check, with the kernel files of
-    /// `GAUDIUM_KERNELS` (skipped when they are not there: kernels are built on the SDK host).
-    #[test]
-    fn every_program_of_a_load_binds_and_passes_the_dataflow_check() {
+    /// The kernel files of `GAUDIUM_KERNELS`; `None`, with a line that says so, when they are not
+    /// there (kernels are built on the SDK host).
+    fn kernel_files() -> Option<Vec<Vec<u8>>> {
         let Some(dir) = std::env::var_os("GAUDIUM_KERNELS").map(std::path::PathBuf::from) else {
             eprintln!("skipped: GAUDIUM_KERNELS names no kernel directory");
-            return;
+            return None;
         };
         let files: Vec<Vec<u8>> = KERNELS.iter().map(|k| std::fs::read(dir.join(k.file)).unwrap_or_default()).collect();
         if files.iter().any(Vec::is_empty) {
             eprintln!("skipped: {} lacks a kernel of the table", dir.display());
-            return;
+            return None;
         }
+        Some(files)
+    }
+
+    /// A load of several lanes makes what they cannot do without, their copies included, before any
+    /// program that only saves time: those take what command memory is left.
+    #[test]
+    fn the_copies_of_the_lanes_come_before_every_spare_program() {
+        struct Order(String);
+        impl Prepare for Order {
+            type P = ();
+            fn make(&mut self, _: &str, _: &mut Emitter<'_>) -> Result<()> {
+                self.0.push('n');
+                Ok(())
+            }
+            fn spare(&mut self, _: &str, _: &mut Emitter<'_>) -> Result<Option<()>> {
+                self.0.push('s');
+                Ok(Some(()))
+            }
+            fn release(&mut self, _: Vec<()>) -> Result<()> {
+                Ok(())
+            }
+            fn copies(&mut self) -> Result<()> {
+                self.0.push('c');
+                Ok(())
+            }
+        }
+        let d = plan::dims(&b31()).unwrap();
+        let draft = Some(Draft { d: super::super::draft::tests::assist(&d).decoder_dims(&d), k: 4 });
+        let one = Layout::plan(&d, 32_768, &Extra { draft, ..Extra::default() }).unwrap();
+        let l = LaneLayout::build(&one, 4, LaneKeep::default(), one.end.next_multiple_of(4096), u64::MAX).unwrap();
+        for (lanes, copies) in [(None, 0), (Some(&l), 1)] {
+            let mut m = Order(String::new());
+            build_programs(&Emit::new(&Kernels::dry(), &one), &[4, 2], lanes, &|_| {}, &mut m).unwrap();
+            let needed = m.0.trim_end_matches('s').trim_end_matches('c');
+            assert!(needed.len() > 40 && needed.bytes().all(|c| c == b'n'), "a spare program before a needed one: {}", m.0);
+            assert_eq!((m.0.matches('c').count(), m.0.ends_with('s')), (copies, true));
+        }
+    }
+
+    /// Every program binds and passes the dataflow check.
+    #[test]
+    fn every_program_of_a_load_binds_and_passes_the_dataflow_check() {
+        let Some(files) = kernel_files() else { return };
         let soft = Some(Soft { budget: 280, values: Some(6912), hid: 3840, samples: Some(640) });
         let towered = Some(Soft { budget: 280, values: None, hid: 1152, samples: None });
         for ((spec, ctx, soft, k, fp8), kv8) in [(e2b(), 4096, None, 0, false), (e2b(), 12_288, None, 4, false), (e4b(), 40_960, None, 4, false), (e4b(), 131_072, None, 4, false), (b12(), 4096, None, 0, false), (b12(), 12288, soft, 4, false), (b31(), 40_960, None, 4, false), (b31(), 262_144, towered, 4, false), (b12(), 12288, soft, 4, true), (b12(), 32_768, None, 0, false), (b31(), 8192, None, 0, true), (e2b(), 12_288, None, 4, true), (e4b(), 40_960, None, 4, true)].into_iter().flat_map(|c| [(c.clone(), false), (c, true)]) {
             let d = G4Dims { fp8, kv8, ..plan::dims(&spec).unwrap() };
             let draft = (k > 0).then(|| Draft { d: super::super::draft::tests::assist(&d).decoder_dims(&d), k });
-            let extra = Extra { soft, draft, suppress: vec![[258_882, 2]] };
+            let extra = Extra { soft, draft, suppress: vec![[258_882, 2]], ..Default::default() };
             let layers = super::super::check::checked(&d).unwrap();
             let reach = 1 + u32::from(ctx > 4096);
             let own = || super::super::check::probes(&layers).into_iter().chain(super::super::check::whole_tail(&d, reach)).chain(Resident::observers(&d, reach)).collect();
@@ -1532,6 +1690,25 @@ mod tests {
         }
     }
 
+    /// A load that keeps some matrices in BF16 binds and passes too, whichever they are.
+    #[test]
+    fn every_program_of_a_mixed_load_binds_and_passes_the_dataflow_check() {
+        let Some(files) = kernel_files() else { return };
+        for (spec, k, kv8, kept) in [
+            (b31(), 4, false, vec!["L0_h", "L3_h2", "L7_core", "L59_h2"]),
+            (b31(), 0, true, vec!["L5_core"]),
+            (b31(), 0, false, vec!["L58_h", "L59_h"]),
+            (b12(), 4, true, vec!["L5_h", "L5_h2", "L6_h", "L6_core", "L6_h2"]),
+            (e4b(), 4, false, vec!["L5_h", "L20_h", "L41_core"]),
+        ] {
+            let mut d = G4Dims { fp8: true, kv8, bf16_sites: kept.iter().map(|s| s.to_string()).collect(), ..plan::dims(&spec).unwrap() };
+            codes::keep_whole_merges(&mut d);
+            let draft = (k > 0).then(|| Draft { d: super::super::draft::tests::assist(&d).decoder_dims(&d), k });
+            let extra = Extra { draft, ..Default::default() };
+            host_check(&d, 8192, &extra, None, &files, Vec::new(), 0).unwrap_or_else(|e| panic!("{} layers, {kept:?}: {e}", d.n_layers));
+        }
+    }
+
     /// The programs of the sizes that were qualified on the card. A change here needs that again.
     #[test]
     fn qualified_sizes_keep_their_programs() {
@@ -1540,7 +1717,7 @@ mod tests {
         let digest = |spec, soft, fp8| {
             let d = G4Dims { fp8, ..plan::dims(&spec).unwrap() };
             let draft = Some(Draft { d: super::super::draft::tests::assist(&d).decoder_dims(&d), k: 4 });
-            let all = programs_text(&d, 12_288, &Extra { soft, draft, suppress: vec![[258_882, 2]] }).unwrap();
+            let all = programs_text(&d, 12_288, &Extra { soft, draft, suppress: vec![[258_882, 2]], ..Default::default() }).unwrap();
             // the shorter tiles, everything else, and the shorter tiles' starts behind placed rows
             ["tile of ", "", "media tile of "].map(|kind| {
                 let of = |what: &str| ["tile of ", "media tile of "].into_iter().find(|k| what.starts_with(k)).unwrap_or_default();

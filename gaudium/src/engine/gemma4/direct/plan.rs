@@ -16,7 +16,7 @@ pub(crate) const TILE: u32 = 512;
 /// Keys of one global-attention chunk (the family's cache bucket: one score row block per chunk).
 pub(crate) const CHUNK: u32 = G4_CHUNK as u32;
 /// Alignment of every buffer (one cache line).
-const LINE: u64 = 128;
+pub(crate) const LINE: u64 = 128;
 /// A user-HBM address for building the layout without a device.
 pub(crate) const PLAN_BASE: u64 = 0x1001_6000_8000_0000;
 /// Lanes of one row of softmax statistics (`{64, 2}` f32: max and sum).
@@ -65,7 +65,7 @@ pub(crate) struct LayerWeights {
     pub(crate) w_pf: Span,
     /// The layer scalar repeated over the padded hidden width (bf16), for the channel scale.
     pub(crate) ls: Span,
-    /// The scale table (f32 `[64]`, `fp8_onescale::layer_table`) of a layer with FP8 matrices.
+    /// The scale table (f32 `[64]`, `fp8_onescale::layer_table`) of a layer with an FP8 matrix.
     pub(crate) scales: Option<Span>,
     /// The K/V scale table (f32 `[32]`, `core::kv_cache::Kv8Layer`) of a global layer whose caches
     /// hold FP8: its own q multiplier with the K and V multipliers of the cache it attends.
@@ -126,6 +126,23 @@ pub(crate) struct Extra {
     pub(crate) draft: Option<Draft>,
     /// The tokens no readout may pick: first id and count of each run ([`runs`]).
     pub(crate) suppress: Vec<[u32; 2]>,
+    /// Activation steering (`--steer`, `engine/direct_steer.rs`).
+    pub(crate) steer: Option<crate::engine::direct_steer::SteerPlan>,
+}
+
+/// Steering buffers planned inside a Gemma 4 Direct layout.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct G4SteerLayout {
+    pub(crate) layer: usize,
+    pub(crate) spans: crate::engine::direct_steer::SteerSpans,
+    /// Projected residual for a decode/verify step (fed into `step[layer + 1].x[0]`).
+    pub(crate) step_out: Span,
+    /// Unused second output of fused `resnorm` at `layer` in a decode/verify step.
+    pub(crate) step_unread: Span,
+    /// Pre-projection residual for each of the two prompt tiles (`tile[0]`, `tile[1]`).
+    pub(crate) tile_x: [Span; 2],
+    /// Unused second output of fused `resnorm` at `layer` in each prompt tile.
+    pub(crate) tile_unread: [Span; 2],
 }
 
 /// Sorted token ids as runs of neighbours `[first, count]`; ids past the vocabulary have no logit.
@@ -258,6 +275,9 @@ pub(crate) struct Acts {
     /// the A operands of the projections
     /// (`[rows][hp]`, zero beyond `hid`).
     pub(crate) h: Span,
+    /// Where such a norm goes as FP8: `h` too, but a tile whose layers read both formats has rows of
+    /// their own for it. (A program may only write a buffer again whole, and FP8 rows are half as long.)
+    pub(crate) h8: Span,
     pub(crate) h2: Span,
     /// Projections (`[rows][pad(nh dh)]`, `[rows][pad(nkv dh)]`).
     pub(crate) q: Span,
@@ -300,16 +320,27 @@ pub(crate) struct Bytes {
     pub(crate) weights: u64,
     pub(crate) draft: u64,
     pub(crate) rope: u64,
+    pub(crate) steer_weights: u64,
     pub(crate) kv_global: u64,
     pub(crate) kv_ring: u64,
     pub(crate) acts: u64,
+    pub(crate) steer_scratch: u64,
     pub(crate) attn: u64,
     pub(crate) io: u64,
 }
 
 impl Bytes {
     pub(crate) fn total(&self) -> u64 {
-        self.weights + self.draft + self.rope + self.kv_global + self.kv_ring + self.acts + self.attn + self.io
+        self.weights
+            + self.draft
+            + self.rope
+            + self.steer_weights
+            + self.kv_global
+            + self.kv_ring
+            + self.acts
+            + self.steer_scratch
+            + self.attn
+            + self.io
     }
 }
 
@@ -358,11 +389,15 @@ pub(crate) struct Drafter {
     pub(crate) acts: Vec<Acts>,
     /// The final norm of a pass.
     pub(crate) y: Span,
-    /// Token ids i32, a cache line each: the last chosen token, then the drafts. The line after
-    /// them holds the target's choice behind each verified row, in one array.
+    /// Token ids i32, a cache line each: the last chosen token, then the drafts.
     pub(crate) tok: Span,
-    /// The verified row whose state starts the next drafts (word 0).
+    /// The target's choice behind each verified row i32, in one array behind the tokens.
+    pub(crate) out: Span,
+    /// The verified row whose state starts the next drafts (word 0), among the `state_rows` of
+    /// `states`: those of the last step, or of every lane's.
     pub(crate) sel: Span,
+    pub(crate) states: Span,
+    pub(crate) state_rows: u32,
 }
 
 impl Drafter {
@@ -378,7 +413,7 @@ impl Drafter {
 
     /// The target's choices of a step of `n` rows.
     pub(crate) fn picks(&self, n: u32) -> Result<Span, String> {
-        self.tok.subspan(u64::from(self.k + 1) * LINE, u64::from(n) * 4).map_err(|e| format!("{n} choices: {e}"))
+        self.out.subspan(0, u64::from(n) * 4).map_err(|e| format!("{n} choices: {e}"))
     }
 
     /// The input of pass `i`: the token's half and the state's half.
@@ -422,6 +457,8 @@ pub(crate) struct Layout {
     pub(crate) capped: Span,
     /// [`Extra::suppress`].
     pub(crate) suppress: Vec<[u32; 2]>,
+    /// Steering direction, dose cell and residual workspace when `--steer` is configured.
+    pub(crate) steer: Option<G4SteerLayout>,
     pub(crate) bytes: Bytes,
     pub(crate) base: u64,
     pub(crate) end: u64,
@@ -553,11 +590,13 @@ fn acts(a: &mut Bump, d: &G4Dims, rows: u32, hp: u64, flow: Flow, x: [Span; 2], 
         *total += s.bytes();
         Ok(s)
     };
+    let h = take(r * hp * bf)?;
     Ok(Acts {
         flow,
         x,
         gqb,
-        h: take(r * hp * bf)?,
+        h,
+        h8: h,
         h2: take(r * hp * bf)?,
         q: take(r * pad(q_w) * bf)?,
         k: take(r * pad(kv_w) * bf)?,
@@ -589,7 +628,7 @@ impl Layout {
 
     /// Lays out every buffer from `base`. `room` bounds the arena (a device allocation).
     pub(crate) fn build(d: &G4Dims, ctx: u32, extra: &Extra, base: u64, room: u64) -> Result<Self, String> {
-        let Extra { soft, draft, suppress } = extra;
+        let Extra { soft, draft, suppress, steer } = extra;
         let soft = *soft;
         let rows = draft.as_ref().map_or(0, |x| x.k) + STEP_ROWS;
         if rows > MAX_ROWS {
@@ -638,7 +677,6 @@ impl Layout {
         };
         let decoder = |a: &mut Bump, d: &G4Dims, w: &mut u64| -> Result<Vec<LayerWeights>, String> {
             let (hid, hp) = (d.hid, padded_hidden(d));
-            let dense = |a: &mut Bump, n: u64, k: u64, w: &mut u64| stored(a, n, k, d.fp8, w);
             let mut layers = Vec::with_capacity(d.n_layers);
             for l in 0..d.n_layers {
                 let glob = d.is_global(l);
@@ -650,22 +688,24 @@ impl Layout {
                 let w_post = vec(a, hid * bf, w)?;
                 let w_pf = vec(a, hid * bf, w)?;
                 let ls = vec(a, hp * bf, w)?;
-                let scales = d.fp8.then(|| vec(a, 64 * 4, w)).transpose()?;
+                let dense = |a: &mut Bump, what: &str, n: u64, k: u64, w: &mut u64| stored(a, n, k, d.fp8_matrix(l, what), w);
+                let codes = ["W_qg", "W_o", "W_gate"].iter().any(|what| d.fp8_matrix(l, what));
+                let scales = codes.then(|| vec(a, 64 * 4, w)).transpose()?;
                 let kv8 = (glob && d.kv8).then(|| vec(a, KV8_TABLE_LEN * 4, w)).transpose()?;
-                let q = dense(a, d.nh * dh, hid, w)?;
+                let q = dense(a, "W_qg", d.nh * dh, hid, w)?;
                 let qn = vec(a, dh * 4, w)?;
                 let (k, kn, v) = if shared {
                     (None, None, None)
                 } else {
-                    let k = dense(a, nkv * dh, hid, w)?;
+                    let k = dense(a, "W_k", nkv * dh, hid, w)?;
                     let kn = vec(a, dh * 4, w)?;
-                    let v = if glob && d.keqv { None } else { Some(dense(a, nkv * dh, hid, w)?) };
+                    let v = if glob && d.keqv { None } else { Some(dense(a, "W_v", nkv * dh, hid, w)?) };
                     (Some(k), Some(kn), v)
                 };
-                let o = dense(a, hid, d.nh * dh, w)?;
-                let gate = dense(a, inter, hid, w)?;
-                let up = dense(a, inter, hid, w)?;
-                let down = dense(a, hid, inter, w)?;
+                let o = dense(a, "W_o", hid, d.nh * dh, w)?;
+                let gate = dense(a, "W_gate", inter, hid, w)?;
+                let up = dense(a, "W_up", inter, hid, w)?;
+                let down = dense(a, "W_down", hid, inter, w)?;
                 let ple = if d.ple > 0 {
                     let pg = mat(a, d.ple, hid, w)?;
                     let pp = mat(a, hid, d.ple, w)?;
@@ -722,6 +762,16 @@ impl Layout {
         let rope_s = (vec(&mut a, rope_w(d.s_pairs), &mut r)?, vec(&mut a, rope_w(d.s_pairs), &mut r)?);
         bytes.rope = r;
 
+        // Steering direction sits before caches so state clearing never zeroes it.
+        let steer_r = if let Some(sp) = steer {
+            let mut sw = 0u64;
+            let r_span = vec(&mut a, sp.bytes(false).direction, &mut sw)?;
+            bytes.steer_weights = sw;
+            Some(r_span)
+        } else {
+            None
+        };
+
         let chunks = lpos / u64::from(CHUNK);
         let Caches { rings, kv, seen, global } = caches(&mut a, d, ctx)?;
         bytes.kv_ring = rings.bytes();
@@ -748,7 +798,18 @@ impl Layout {
         let (g_nkv, g_dh) = d.heads(true);
         let gqb = |rows: u64| g_dh * (d.nh / g_nkv) * rows * g_nkv * global_el(d);
         let q = vec(&mut a, gqb(t), &mut ab)?;
-        let mut tile = |f: Flow| acts(&mut a, d, TILE, hp, f, [f.x[0]; 2], q, &mut ab);
+        // TODO(rusty-bends-overhaul): two writes of one tile buffer in a program have one length.
+        let inputs = (0..d.n_layers).filter(|&l| d.fp8_matrix(l, "W_qg")).count();
+        let mixed = inputs > 0 && inputs < d.n_layers;
+        let mut tile = |f: Flow| -> Result<Acts, String> {
+            let t = acts(&mut a, d, TILE, hp, f, [f.x[0]; 2], q, &mut ab)?;
+            if !mixed {
+                return Ok(t);
+            }
+            let h8 = a.take(u64::from(TILE) * hp)?;
+            ab += h8.bytes();
+            Ok(Acts { h8, ..t })
+        };
         let tile = [tile(flows[0])?, tile(flows[1])?];
         let mut step: Vec<Acts> = Vec::with_capacity(d.n_layers);
         let s = u64::from(rows);
@@ -765,8 +826,36 @@ impl Layout {
         } else {
             None
         };
+        // Steering scratch (dose cell and projected/pre-projection residuals) allocated before step
+        // so `step[steer.layer + 1].x[0]` binds directly to `step_out`.
+        let steer_layout = match (steer, steer_r) {
+            (Some(sp), Some(r_span)) => {
+                let mut ss = 0u64;
+                let doses = vec(&mut a, sp.bytes(false).doses, &mut ss)?;
+                let step_out = vec(&mut a, s * hp * bf, &mut ss)?;
+                let step_unread = vec(&mut a, s * hp * bf, &mut ss)?;
+                let tile_x = [vec(&mut a, t * hp * bf, &mut ss)?, vec(&mut a, t * hp * bf, &mut ss)?];
+                let tile_unread = [vec(&mut a, t * hp * bf, &mut ss)?, vec(&mut a, t * hp * bf, &mut ss)?];
+                bytes.steer_scratch = ss;
+                Some(G4SteerLayout {
+                    layer: sp.layer,
+                    spans: crate::engine::direct_steer::SteerSpans { r: r_span, doses, out: None, prefill_dose: None, lanes: sp.lanes },
+                    step_out,
+                    step_unread,
+                    tile_x,
+                    tile_unread,
+                })
+            }
+            _ => None,
+        };
         for l in 0..d.n_layers {
-            let input = step.last().map_or(flows[0].x[0], |p| p.x[1]);
+            let input = if l == 0 {
+                flows[0].x[0]
+            } else if let Some(st) = steer_layout.as_ref().filter(|st| st.layer + 1 == l) {
+                st.step_out
+            } else {
+                step[l - 1].x[1]
+            };
             let out = vec(&mut a, s * hp * bf, &mut ab)?;
             let q = if d.is_global(l) { vec(&mut a, gqb(s), &mut ab)? } else { q };
             step.push(acts(&mut a, d, rows, hp, on, [input, out], q, &mut ab)?);
@@ -825,8 +914,11 @@ impl Layout {
                     cat: vec(&mut a, u64::from(x.k) * 2 * hp * bf, &mut io)?,
                     acts: draft_acts,
                     y: vec(&mut a, n * bf, &mut io)?,
-                    tok: vec(&mut a, (s + 1) * LINE, &mut io)?,
+                    tok: vec(&mut a, s * LINE, &mut io)?,
+                    out: vec(&mut a, LINE, &mut io)?,
                     sel: vec(&mut a, LINE, &mut io)?,
+                    states: fin,
+                    state_rows: u32w(s, "a step")?,
                 })
             })
             .transpose()?;
@@ -852,6 +944,7 @@ impl Layout {
             logits,
             capped,
             suppress: suppress.clone(),
+            steer: steer_layout,
             bytes,
             base: a.base,
             end: a.base + used,
@@ -872,12 +965,27 @@ impl Layout {
 /// One lane of a load that serves several.
 #[derive(Clone, Debug)]
 pub(crate) struct Seat {
-    /// The target over the lane's own caches.
-    pub(crate) dec: Decoder,
-    /// By layer, the lane's row of the step's attention buffers. Behind the attention a step's rows
-    /// run together, on the step's own.
-    pub(crate) acts: Vec<Acts>,
+    /// The one-lane layout over the lane's own caches, for the steps the lane takes alone: with a
+    /// drafter their states go to rows of its own. Its position, its tokens and the state its drafts
+    /// start from lie in lines of its own too, so the passes of its drafter also serve a step that all
+    /// lanes share.
+    pub(crate) own: Layout,
     pub(crate) rings: Span,
+}
+
+/// A step of as many rows of every lane.
+#[derive(Clone, Debug)]
+pub(crate) struct Round {
+    /// Rows of a lane.
+    pub(crate) each: u32,
+    /// The one-lane layout with the step's buffers in the places of its own. With more than a row of a
+    /// lane it reads the tokens of all lanes' drafters.
+    pub(crate) step: Layout,
+    /// By lane and layer, the lane's rows of the step's attention buffers. Behind the attention a
+    /// step's rows run together, on the step's own.
+    pub(crate) acts: Vec<Vec<Acts>>,
+    /// The choice behind each row i32, lane after lane.
+    pub(crate) picks: Span,
 }
 
 /// Bytes of the lanes by category.
@@ -903,14 +1011,17 @@ impl LaneBytes {
 /// lane's prompt: caches of their own, and the buffers of a step with a row for each.
 #[derive(Clone, Debug)]
 pub(crate) struct LaneLayout {
-    /// The one-lane layout with the step's buffers in the places of its own.
-    pub(crate) step: Layout,
+    /// The step of one row a lane, and with a drafter the one that verifies the drafts of every lane.
+    pub(crate) plain: Round,
+    pub(crate) drafted: Option<Round>,
     pub(crate) seats: Vec<Seat>,
-    /// Each lane's position (word 0 of a line of its own) and the step's choices i32 `[lanes]`.
+    /// Each lane's position (word 0 of a line of its own).
     pub(crate) cursors: Span,
-    pub(crate) picks: Span,
-    /// What the host writes for a step: the positions, then the tokens.
+    /// What the host writes for a step of one row a lane: the tokens, then the positions.
     pub(crate) inputs: Span,
+    /// What it writes for a drafted one, a line each: the lanes' positions, the states their drafts
+    /// start from, and `each` tokens of every lane. And what it reads: those tokens and the choices.
+    pub(crate) drafts: Option<[Span; 2]>,
     /// The rings of the kept positions, lane after lane, then those of each shelf.
     pub(crate) kept: Vec<Span>,
     /// The first chunks of the global caches ([`super::reuse::rows`]) of each parked prompt.
@@ -932,9 +1043,6 @@ impl LaneLayout {
         if lanes == 0 || lanes > MAX_ROWS {
             return Err(format!("Gemma 4 Direct runs up to {MAX_ROWS} lanes, not {lanes}"));
         }
-        if one.draft.is_some() || one.soft.is_some() {
-            return Err("Gemma 4 Direct lanes run without a drafter, images and audio".into());
-        }
         let (d, n, bf) = (&one.d, u64::from(lanes), 2u64);
         let hp = u64::from(one.hp);
         let arena = Arena::hbm(base, room.min(256 << 30)).map_err(|e| format!("Gemma 4 Direct lanes: {e}"))?;
@@ -950,30 +1058,42 @@ impl LaneLayout {
         let kept = (0..kept.places(n)).map(|_| a.take(one.rings.bytes())).collect::<Result<Vec<_>, _>>()?;
         bytes.kept = kept[..own_kept].iter().map(|s| s.bytes()).sum();
         bytes.park = shelves.iter().flatten().chain(&kept[own_kept..]).map(|s| s.bytes()).sum();
+        // (the host writes the tokens and the cursors at once, and the cursors with what follows them)
+        let ids = a.take(n * 4)?;
         let cursors = a.take(n * LINE)?;
-        let mut flow = one.tile[0].flow;
-        // (behind the cursors: the host writes both at once)
-        flow.ids = a.take(n * 4)?;
-        let inputs = a.arena.backing().subspan(cursors.address() - base, n * (LINE + 4)).map_err(|e| format!("Gemma 4 Direct lanes: {e}"))?;
-        let picks = a.take(n * 4)?;
-        flow.cursor = cursors;
-        flow.ple = flow.ple.map(|_| a.take(n * d.n_layers as u64 * d.ple * bf)).transpose()?;
-        let (nkv, dh) = d.heads(true);
-        let mut step: Vec<Acts> = Vec::with_capacity(d.n_layers);
-        for l in 0..d.n_layers {
-            let input = step.last().map_or(flow.x[0], |p| p.x[1]);
-            let out = a.take(n * hp * bf)?;
-            let q = if d.is_global(l) { a.take(dh * (d.nh / nkv) * n * nkv * global_el(d))? } else { one.tile[0].gqb };
-            step.push(acts(&mut a, d, lanes, hp, flow, [input, out], q, &mut 0)?);
-        }
-        let layout = Layout {
-            rows: lanes,
-            fin: a.take(n * hp * bf)?,
-            logits: a.take(n * d.vocab * bf)?,
-            capped: a.take(n * d.vocab * bf)?,
-            step,
-            ..one.clone()
+        // A lane's own steps leave their choices in the line right behind its tokens, so the host reads
+        // both at once and nothing else. That is the first token line of the next lane: every step has the
+        // token lines it reads written before it.
+        // TODO(rusty-bends-overhaul): no step reads a token line that the host or a draft pass has not
+        // written since the last step of any lane.
+        let tokens = n * u64::from(one.rows) * LINE;
+        let drafter = one.draft.as_ref().map(|dr| -> Result<_, String> {
+            let (sel, lines, out) = (a.take(n * LINE)?, a.take(tokens + LINE)?, a.take(n * u64::from(one.rows) * 4)?);
+            Ok((dr, [sel, lines.subspan(0, tokens).map_err(|e| e.to_string())?, lines, out]))
+        }).transpose()?;
+        let across = |from: Span, to: Span| {
+            let at = from.address() - base;
+            a.arena.backing().subspan(at, to.address() + to.bytes() - from.address()).map_err(|e| format!("Gemma 4 Direct lanes: {e}"))
         };
+        let inputs = across(ids, cursors)?;
+        let drafts = drafter.map(|(_, [_, tok, _, out])| Ok::<_, String>([across(cursors, tok)?, across(tok, out)?])).transpose()?;
+        // The states a drafter goes on from: those of each lane's own steps, which a drafted step of all
+        // lanes writes too, then those of the steps of one row a lane. (Without one no step reads them
+        // again.)
+        let state = hp * bf;
+        let each = if one.draft.is_some() { u64::from(one.rows) } else { 0 };
+        let states = a.take((n * each + n) * state)?;
+        let rows_of = |from: u64, rows: u64| states.subspan(from * state, rows * state).map_err(|e| format!("Gemma 4 Direct lane states: {e}"));
+        // (the images of a prompt are the tiles' alone)
+        let flow = Flow { ext: None, ids, cursor: cursors, ..one.tile[0].flow };
+        let picks = a.take(n * 4)?;
+        let plain = round(&mut a, one, lanes, STEP_ROWS, flow, rows_of(n * each, n)?, picks, None)?;
+        let drafted = drafter
+            .map(|(dr, [_, tok, _, out])| {
+                let all = Drafter { tok, out, ..dr.clone() };
+                round(&mut a, one, lanes, one.rows, flow, rows_of(0, n * each)?, out, Some(all))
+            })
+            .transpose()?;
         let total = a.used().next_multiple_of(4096);
         bytes.work = total - bytes.kv_ring - bytes.kv_global - bytes.kept - bytes.park;
         if total > room {
@@ -981,20 +1101,61 @@ impl LaneLayout {
         }
         let seats = own.into_iter().enumerate().map(|(i, c)| -> Result<Seat, String> {
             let line = cursors.subspan(i as u64 * LINE, LINE).map_err(|e| format!("lane {i} cursor: {e}"))?;
-            let acts = layout.step.iter().enumerate().map(|(l, x)| lane_acts(d, &one.layers[l], l, x, [i as u64, n], line)).collect::<Result<_, _>>()?;
-            Ok(Seat { dec: Decoder { kv: c.kv, seen: c.seen, ..one.dec.clone() }, acts, rings: c.rings })
+            let of = |a: &Acts| Acts { flow: Flow { cursor: line, ..a.flow }, ..*a };
+            let fin = if each > 0 { rows_of(i as u64 * each, each)? } else { one.fin };
+            let part = |s: Span, each: u64| s.subspan(i as u64 * each, each).map_err(|e| format!("lane {i} drafts: {e}"));
+            let draft = drafter.map(|(dr, [sel, tok, lines, _])| -> Result<Drafter, String> {
+                let reads = |x: usize| keys_of(&c.kv, if dr.dec.d.is_global(x) { d.src_g } else { d.src_s });
+                let seen = (0..dr.dec.d.n_layers).map(reads).collect::<Result<_, _>>()?;
+                let state_rows = u32::try_from(n * each + n).map_err(|_| "too many lane states")?;
+                let acts = dr.acts.iter().map(of).collect();
+                let (sel, tok) = (part(sel, LINE)?, part(tok, u64::from(one.rows) * LINE)?);
+                let out = lines.subspan(tok.address() + tok.bytes() - lines.address(), LINE).map_err(|e| format!("lane {i} choices: {e}"))?;
+                Ok(Drafter { dec: Decoder { seen, ..dr.dec.clone() }, acts, tok, out, sel, states, state_rows, ..dr.clone() })
+            }).transpose()?;
+            let dec = Decoder { kv: c.kv, seen: c.seen, ..one.dec.clone() };
+            Ok(Seat { own: Layout { dec, fin, draft, step: one.step.iter().map(of).collect(), ..one.clone() }, rings: c.rings })
         });
         let seats = seats.collect::<Result<_, _>>()?;
-        Ok(Self { step: layout, seats, cursors, picks, inputs, kept, shelves, bytes, base })
+        Ok(Self { plain, drafted, seats, cursors, inputs, drafts, kept, shelves, bytes, base })
     }
 }
 
-/// Row `lane` of `lanes` of the buffers `a` a step's attention in layer `l` reads and writes, as
-/// those of a pass of one row whose position is in `cursor`.
-fn lane_acts(d: &G4Dims, w: &LayerWeights, l: usize, a: &Acts, [lane, lanes]: [u64; 2], cursor: Span) -> Result<Acts, String> {
+/// The buffers of a step of `each` rows of every lane, whose tokens and positions are those of `flow`
+/// (or the drafter's tokens), beside its states `fin` and its choices.
+// TODO(rusty-bends-overhaul): rows `lane * each..(lane + 1) * each` of a step are that lane's, in every
+// buffer of it.
+#[allow(clippy::too_many_arguments)]
+fn round(a: &mut Bump, one: &Layout, lanes: u32, each: u32, flow: Flow, fin: Span, picks: Span, draft: Option<Drafter>) -> Result<Round, String> {
+    let (d, rows, hp, bf) = (&one.d, lanes * each, u64::from(one.hp), 2u64);
+    if rows > TILE {
+        return Err(format!("Gemma 4 Direct steps have up to {TILE} rows, not {rows}"));
+    }
+    let n = u64::from(rows);
+    let flow = Flow { ple: flow.ple.map(|_| a.take(n * d.n_layers as u64 * d.ple * bf)).transpose()?, ..flow };
+    let (nkv, dh) = d.heads(true);
+    let mut step: Vec<Acts> = Vec::with_capacity(d.n_layers);
+    for l in 0..d.n_layers {
+        let input = step.last().map_or(flow.x[0], |p| p.x[1]);
+        let out = a.take(n * hp * bf)?;
+        let q = if d.is_global(l) { a.take(dh * (d.nh / nkv) * n * nkv * global_el(d))? } else { one.tile[0].gqb };
+        step.push(acts(a, d, rows, hp, flow, [input, out], q, &mut 0)?);
+    }
+    let step = Layout { rows, fin, logits: a.take(n * d.vocab * bf)?, capped: a.take(n * d.vocab * bf)?, step, draft, ..one.clone() };
+    let of = |lane: u32| -> Result<Vec<Acts>, String> {
+        let line = flow.cursor.subspan(u64::from(lane) * LINE, LINE).map_err(|e| format!("lane {lane} cursor: {e}"))?;
+        step.step.iter().enumerate().map(|(l, x)| lane_acts(d, &one.layers[l], l, x, [lane, lanes, each].map(u64::from), line)).collect()
+    };
+    let acts = (0..lanes).map(of).collect::<Result<_, _>>()?;
+    Ok(Round { each, step, acts, picks })
+}
+
+/// The `rows` rows of `lane` of `lanes` of the buffers `a` a step's attention in layer `l` reads and
+/// writes, as those of a pass of those rows whose first position is in `cursor`.
+fn lane_acts(d: &G4Dims, w: &LayerWeights, l: usize, a: &Acts, [lane, lanes, rows]: [u64; 3], cursor: Span) -> Result<Acts, String> {
     let of = |s: Span, each: u64| s.subspan(lane * each, each).map_err(|e| format!("layer {l}, lane {lane}: {e}"));
     let share = |s: Span| of(s, s.bytes() / lanes);
-    let row = |s: Span, m: Option<Mat>| m.map_or(Ok(s), |m| of(s, u64::from(m.n) * 2));
+    let row = |s: Span, m: Option<Mat>| m.map_or(Ok(s), |m| of(s, rows * u64::from(m.n) * 2));
     let glob = d.is_global(l);
     Ok(Acts {
         flow: Flow { cursor, ..a.flow },
@@ -1002,7 +1163,7 @@ fn lane_acts(d: &G4Dims, w: &LayerWeights, l: usize, a: &Acts, [lane, lanes]: [u
         q: row(a.q, Some(w.q))?,
         k: row(a.k, w.k)?,
         v: row(a.v, w.v)?,
-        core: of(a.core, u64::from(w.o.k) * w.o.el())?,
+        core: of(a.core, rows * u64::from(w.o.k) * w.o.el())?,
         ring: Ring { qb: share(a.ring.qb)?, scores: share(a.ring.scores)?, probs: share(a.ring.probs)?, part: share(a.ring.part)?, stats: share(a.ring.stats)? },
         ..*a
     })
@@ -1020,11 +1181,12 @@ pub(crate) fn check_fit(layout: &Layout, usable: u64) -> Result<u64, String> {
     crate::core::hbm::check_hbm_fit(need, usable).map_err(|_| {
         let b = layout.bytes;
         format!(
-            "Gemma 4 Direct at {} positions needs {need} bytes of HBM (weights {}, RoPE {}, global K/V {}, \
+            "Gemma 4 Direct at {} positions needs {need} bytes of HBM (weights {}, RoPE {}, steer {}, global K/V {}, \
              sliding rings {}, activations {}, attention {}, I/O {}, session {}), {usable} usable: {} short",
             layout.ctx,
             b.weights,
             b.rope,
+            b.steer_weights + b.steer_scratch,
             b.kv_global,
             b.kv_ring,
             b.acts,
@@ -1072,7 +1234,7 @@ mod tests {
     fn spans(l: &Layout) -> Vec<Span> {
         let mut v = vec![l.embed.span, l.embed_scale, l.w_final, l.rope_g.0, l.rope_g.1, l.rope_s.0, l.rope_s.1];
         let own = l.draft.iter();
-        v.extend(own.clone().flat_map(|d| [d.pre.span, d.post.span, d.table.span, d.dec.w_final, d.cat, d.y, d.tok, d.sel]));
+        v.extend(own.clone().flat_map(|d| [d.pre.span, d.post.span, d.table.span, d.dec.w_final, d.cat, d.y, d.tok, d.out, d.sel]));
         v.extend(own.clone().flat_map(|d| d.acts.iter().map(|a| a.x[1])));
         if let Some(x) = l.ple {
             v.extend([x.table, x.proj.span, x.norm, x.rows]);
@@ -1100,6 +1262,7 @@ mod tests {
             v.extend(a.flow.ple);
         }
         for a in l.tile.iter().chain(&l.step).chain(own.flat_map(|d| &d.acts)) {
+            v.extend((a.h8 != a.h).then_some(a.h8));
             v.extend([a.h, a.h2, a.q, a.k, a.v, a.core, a.o, a.gate, a.up, a.m, a.mo]);
             v.extend(a.ple.iter().flat_map(|x| [x.x, x.y, x.gate, x.m, x.o]));
             let r = a.ring;
@@ -1185,6 +1348,25 @@ mod tests {
             }
         }
         assert_eq!((pad(1), pad(128), pad(3841)), (128, 128, 3968));
+    }
+
+    #[test]
+    fn a_kept_group_takes_its_bf16_bytes_and_no_others() {
+        for (name, d, _) in sizes() {
+            let plan = |sites: &[&str]| Layout::plan(&G4Dims { fp8: true, bf16_sites: sites.iter().map(|s| s.to_string()).collect(), ..d.clone() }, CHUNK, &Extra::default()).unwrap();
+            let (all, some) = (plan(&[]), plan(&["L0_h", "L1_core", "L2_h2"]));
+            let codes = |w: &LayerWeights| [w.q.fp8, w.o.fp8, w.gate.fp8, w.up.fp8, w.down.fp8];
+            assert_eq!(codes(&some.layers[0]), [false, true, true, true, true], "{name}");
+            assert_eq!(codes(&some.layers[1]), [true, false, true, true, true], "{name}");
+            assert_eq!(codes(&some.layers[2]), [true, true, false, false, false], "{name}");
+            assert!(some.layers[0].k.into_iter().chain(some.layers[0].v).all(|m| !m.fp8) && codes(&some.layers[3]) == [true; 5], "{name}");
+            let bytes = |m: &Mat| u64::from(m.n) * u64::from(m.k);
+            let (a, b, c) = (&some.layers[0], &some.layers[1], &some.layers[2]);
+            let more: u64 = [a.q, b.o, c.gate, c.up, c.down].iter().chain(&a.k).chain(&a.v).map(bytes).sum();
+            assert_eq!(some.bytes.weights, all.bytes.weights + more, "{name}");
+            let whole = plan(&["L0_h", "L0_core", "L0_h2"]);
+            assert!(whole.layers[0].scales.is_none() && whole.layers[1].scales.is_some(), "{name}: a layer without codes needs no table");
+        }
     }
 
     #[test]

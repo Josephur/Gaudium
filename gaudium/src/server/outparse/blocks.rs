@@ -27,6 +27,8 @@ pub(super) const CALL: &str = "<|content_invoke_tool_json|>";
 pub(super) const REPLY_END: &str = "<|content_model_end_sampling|>";
 /// The text content type.
 const TEXT: &str = "<|content_text|>";
+/// `HEADER` and `TEXT`: a reply that starts after them has no reasoning block.
+pub(super) const ANSWER_OPEN: &str = "<|message_model|><|content_text|>";
 
 /// What a marker is to the reader (`Call`: the event depends on whether tools are offered).
 #[derive(Clone, Copy)]

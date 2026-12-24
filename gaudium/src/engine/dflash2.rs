@@ -1170,50 +1170,55 @@ pub struct DFlash2 {
     lanes_on: bool,
 }
 
-impl DFlash2 {
-    /// The drafter at `dir`: a checkpoint directory, or a GGUF file of the drafter (or a
-    /// directory of one), read as its checkpoint (`gguf::dflash2`).
-    pub fn open(dir: &Path, spec: &ModelSpec) -> Result<Self, String> {
-        let (text, store) = if crate::gguf::dflash2::is_dflash_gguf(dir) {
-            crate::gguf::dflash2::open(dir)
-                .map_err(|e| format!("open drafter GGUF {}: {e}", dir.display()))?
-        } else {
-            let text = std::fs::read_to_string(dir.join("config.json"))
-                .map_err(|e| format!("read {}/config.json: {e}", dir.display()))?;
-            let store = SafetensorsStore::open(dir)
-                .map_err(|e| format!("open drafter safetensors in {}: {e}", dir.display()))?;
-            (text, store)
-        };
-        let cfg = DFlash2Cfg::from_json(&text)?;
-        cfg.check_target(spec)?;
-        Ok(Self {
-            cfg,
-            store: Some(store),
-            ctx_recipes: HashMap::new(),
-            blk0: None,
-            blk0_launch: None,
-            pool: BTreeMap::new(),
-            full_tile: 0,
-            ctx_floor: -1,
-            lanes_on: false,
-        })
+impl DFlash2Cfg {
+    /// Host bytes of [`DV_HEAD`]: the draft vocabulary's rows of the BF16 readout matrix `full`
+    /// (`[vocab, hidden]`), in the order of [`super::mtp::draft_vocab_ids`].
+    pub(crate) fn draft_vocab_rows(
+        &self,
+        spec: &ModelSpec,
+        full: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let row = (spec.hidden * 2) as usize;
+        if full.len() as u64 != spec.vocab * spec.hidden * 2 {
+            return Err(format!(
+                "draft vocabulary: the readout matrix has {} bytes, a BF16 [{}, {}] has {}",
+                full.len(),
+                spec.vocab,
+                spec.hidden,
+                spec.vocab * spec.hidden * 2
+            ));
+        }
+        let ids = super::mtp::draft_vocab_ids(spec, self.nvd);
+        let mut rows = Vec::with_capacity(ids.len() * row);
+        for &id in &ids {
+            let o = id as usize * row;
+            rows.extend_from_slice(&full[o..o + row]);
+        }
+        Ok(rows)
     }
 
-    fn store(&self) -> Result<&SafetensorsStore, String> {
-        self.store
-            .as_ref()
-            .ok_or_else(|| "dflash2: weight store already closed".to_string())
+    /// Host bytes of [`DV_IDS`]: the token id of every row of the draft vocabulary.
+    pub(crate) fn draft_vocab_table(&self, spec: &ModelSpec) -> Vec<u8> {
+        super::mtp::draft_vocab_ids(spec, self.nvd)
+            .iter()
+            .flat_map(|i| i.to_le_bytes())
+            .collect()
     }
+}
 
-    /// Releases the mapped checkpoint files once all weights have been uploaded to the device.
-    fn close_store(&mut self) {
-        self.store = None;
-    }
+/// The checkpoint of a drafter and its shapes: all its weights are made from. Threads can share it,
+/// which they cannot the drafter itself with its recipes.
+#[derive(Clone, Copy)]
+pub(crate) struct Weights<'a> {
+    pub(crate) cfg: &'a DFlash2Cfg,
+    store: &'a SafetensorsStore,
+}
 
+impl<'a> Weights<'a> {
     /// A BF16 drafter tensor of `shape`: borrowed from the mapping, or produced on read (a
     /// GGUF drafter's tensor).
-    fn need(&self, name: &str, shape: &[u64]) -> Result<Cow<'_, [u8]>, String> {
-        let store = self.store()?;
+    fn need(&self, name: &str, shape: &[u64]) -> Result<Cow<'a, [u8]>, String> {
+        let store = self.store;
         let meta = store
             .get(name)
             .map_err(|e| format!("drafter tensor '{name}': {e}"))?;
@@ -1229,8 +1234,8 @@ impl DFlash2 {
     }
 
     /// Device bytes of one drafter weight tensor.
-    pub(crate) fn pack(&self, name: &str, lmax: u64) -> Result<Cow<'_, [u8]>, String> {
-        let c = &self.cfg;
+    pub(crate) fn pack(&self, name: &str, lmax: u64) -> Result<Cow<'a, [u8]>, String> {
+        let c = self.cfg;
         let (hid, inter, vocab) = (c.hidden, c.intermediate, c.vocab);
         let raw = |n: &str, shape: &[u64]| self.need(n, shape);
         let sel = "candidate_selector.";
@@ -1294,6 +1299,57 @@ impl DFlash2 {
             "mc_base1" => base("mlp_conv", 1),
             _ => Err(format!("dflash2: no packing rule for '{name}'")),
         }
+    }
+}
+
+impl DFlash2 {
+    /// The drafter at `dir`: a checkpoint directory, or a GGUF file of the drafter (or a
+    /// directory of one), read as its checkpoint (`gguf::dflash2`).
+    pub fn open(dir: &Path, spec: &ModelSpec) -> Result<Self, String> {
+        let (text, store) = if crate::gguf::dflash2::is_dflash_gguf(dir) {
+            crate::gguf::dflash2::open(dir)
+                .map_err(|e| format!("open drafter GGUF {}: {e}", dir.display()))?
+        } else {
+            let text = std::fs::read_to_string(dir.join("config.json"))
+                .map_err(|e| format!("read {}/config.json: {e}", dir.display()))?;
+            let store = SafetensorsStore::open(dir)
+                .map_err(|e| format!("open drafter safetensors in {}: {e}", dir.display()))?;
+            (text, store)
+        };
+        let cfg = DFlash2Cfg::from_json(&text)?;
+        cfg.check_target(spec)?;
+        Ok(Self {
+            cfg,
+            store: Some(store),
+            ctx_recipes: HashMap::new(),
+            blk0: None,
+            blk0_launch: None,
+            pool: BTreeMap::new(),
+            full_tile: 0,
+            ctx_floor: -1,
+            lanes_on: false,
+        })
+    }
+
+    fn store(&self) -> Result<&SafetensorsStore, String> {
+        self.store
+            .as_ref()
+            .ok_or_else(|| "dflash2: weight store already closed".to_string())
+    }
+
+    /// Releases the mapped checkpoint files once all weights have been uploaded to the device.
+    fn close_store(&mut self) {
+        self.store = None;
+    }
+
+    /// What the weights are made from.
+    pub(crate) fn weights(&self) -> Result<Weights<'_>, String> {
+        Ok(Weights { cfg: &self.cfg, store: self.store()? })
+    }
+
+    /// Device bytes of one drafter weight tensor.
+    pub(crate) fn pack(&self, name: &str, lmax: u64) -> Result<Cow<'_, [u8]>, String> {
+        self.weights()?.pack(name, lmax)
     }
 
     /// Compiles the recipes whose workspace must be known before the allocation seal.
@@ -1365,45 +1421,11 @@ impl DFlash2 {
         if self.cfg.nvd == 0 {
             return Ok(());
         }
-        let rows = self.draft_vocab_rows(spec, full)?;
+        let rows = self.cfg.draft_vocab_rows(spec, full)?;
         dev.upload_h2d_chunked(&rows, addr[DV_HEAD], stage)
             .map_err(|e| format!("upload {DV_HEAD}: {e}"))?;
-        dev.upload_h2d_chunked(&self.draft_vocab_table(spec), addr[DV_IDS], stage)
+        dev.upload_h2d_chunked(&self.cfg.draft_vocab_table(spec), addr[DV_IDS], stage)
             .map_err(|e| format!("upload {DV_IDS}: {e}"))
-    }
-
-    /// Host bytes of [`DV_HEAD`]: the draft vocabulary's rows of the BF16 readout matrix `full`
-    /// (`[vocab, hidden]`), in the order of [`super::mtp::draft_vocab_ids`].
-    pub(crate) fn draft_vocab_rows(
-        &self,
-        spec: &ModelSpec,
-        full: &[u8],
-    ) -> Result<Vec<u8>, String> {
-        let row = (spec.hidden * 2) as usize;
-        if full.len() as u64 != spec.vocab * spec.hidden * 2 {
-            return Err(format!(
-                "draft vocabulary: the readout matrix has {} bytes, a BF16 [{}, {}] has {}",
-                full.len(),
-                spec.vocab,
-                spec.hidden,
-                spec.vocab * spec.hidden * 2
-            ));
-        }
-        let ids = super::mtp::draft_vocab_ids(spec, self.cfg.nvd);
-        let mut rows = Vec::with_capacity(ids.len() * row);
-        for &id in &ids {
-            let o = id as usize * row;
-            rows.extend_from_slice(&full[o..o + row]);
-        }
-        Ok(rows)
-    }
-
-    /// Host bytes of [`DV_IDS`]: the token id of every row of the draft vocabulary.
-    pub(crate) fn draft_vocab_table(&self, spec: &ModelSpec) -> Vec<u8> {
-        super::mtp::draft_vocab_ids(spec, self.cfg.nvd)
-            .iter()
-            .flat_map(|i| i.to_le_bytes())
-            .collect()
     }
 
     /// After the seal: uploads the drafter weights and prepares its launches.

@@ -1,15 +1,18 @@
 //! The Direct programs of a bound graph: its operations cut, in order, into programs the DAG
-//! constructor takes, the nodes of each with their waits, and the spans an ordered rewrite needs.
+//! constructor takes, and the nodes of each with their waits.
 //!
 //! An operation is one node (a kernel launch) or several (one per product of a matrix operation,
-//! [`super::lower::products`]). A consumer waits for every product of its producer; an operation
-//! with more than [`LANES`] products runs them as [`LANES`] chains, and a consumer waits for the
-//! chains' ends. Programs of one graph run as a drained sequence, so a wait never crosses a
-//! program boundary.
+//! [`super::lower::products`], or the steps of an expert pass). A consumer waits for every product
+//! of its producer; an operation with more than [`LANES`] products runs them as [`LANES`] chains,
+//! and a consumer waits for the chains' ends. Programs of one graph run as a drained sequence, so
+//! a wait never crosses a program boundary.
+//!
+//! The session routes experts, so no program writes bytes an earlier operation of it touched.
 
 use super::bind;
 use super::kernels::Call;
 use super::lower::{self, Lowered, Op, Work};
+use crate::engine::direct_experts::{pieces::Pieced, routes::Routes, Step};
 use g2cf_exec::{
     arena::Span,
     packets::dag::{Node, Operation},
@@ -24,40 +27,102 @@ pub(crate) const MAX_WAITS: usize = 64;
 /// Products of one operation a consumer waits for directly.
 pub(crate) const LANES: usize = 8;
 
-/// One program: a run of consecutive operations and the buffers it rewrites.
+/// One program: a run of consecutive operations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Program {
     pub ops: Range<usize>,
     pub nodes: usize,
-    /// Buffers an operation of the program writes after an earlier one of the same program
-    /// touched them (the constructor admits these rewrites only inside such spans).
-    pub reuse: Vec<Span>,
 }
 
-/// The device operations of one operation, a kernel launch built by `tpc`.
-pub(crate) fn operations(
-    op: &Op,
-    spans: &[Span],
-    tpc: &mut dyn FnMut(&Op, &Call, &[Tensor]) -> Result<Operation, String>,
-) -> Result<Vec<Operation>, String> {
-    match &op.work {
-        Work::Tpc(call) => Ok(vec![tpc(op, call, &bind::tensors(op, spans)?)?]),
-        Work::Matrix(m) => {
-            let v = |o: &lower::Operand| bind::view(spans, o);
-            let ops = lower::products(*m, v(&op.inputs[0])?, v(&op.inputs[1])?, v(&op.outputs[0])?)
-                .map_err(|e| format!("{}: {e}", op.node))?;
-            if let Some(t) = ops.iter().map(lower::tiles).find(|&t| t > lower::MAX_TILES) {
-                return Err(format!("{}: a product of {t} tiles, at most {}", op.node, lower::MAX_TILES));
+/// What a caller binds to its staged kernels: a launch of the graph's table with its tensors, or a
+/// step of an expert pass.
+pub(crate) enum Launch<'a> {
+    Table(&'a Call, Vec<Tensor>),
+    Expert(Step),
+}
+
+/// Binds one launch of an operation.
+pub(crate) type Bind<'a> = dyn FnMut(&Op, Launch<'_>) -> Result<Operation, String> + 'a;
+
+/// The products of a matrix operation.
+fn products(op: &Op, m: lower::Matrix, spans: &[Span]) -> Result<Vec<Operation>, String> {
+    let v = |o: &lower::Operand| bind::view(spans, o);
+    let ops = lower::products(m, v(&op.inputs[0])?, v(&op.inputs[1])?, v(&op.outputs[0])?).map_err(|e| format!("{}: {e}", op.node))?;
+    if let Some(t) = ops.iter().map(lower::tiles).find(|&t| t > lower::MAX_TILES) {
+        return Err(format!("{}: a product of {t} tiles, at most {}", op.node, lower::MAX_TILES));
+    }
+    Ok(ops)
+}
+
+/// What one operation puts in a program.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Size {
+    pub nodes: usize,
+    /// Matrix descriptors of its plain products.
+    pub plain: u32,
+    /// Those of its routed ones.
+    pub routed: u32,
+}
+
+impl Size {
+    pub(crate) fn of(op: &Op, spans: &[Span]) -> Result<Self, String> {
+        Ok(match &op.work {
+            Work::Tpc(_) => Self { nodes: 1, ..Self::default() },
+            Work::Matrix(m) => {
+                let ops = products(op, *m, spans)?;
+                Self { nodes: ops.len(), plain: ops.iter().map(lower::tiles).sum(), routed: 0 }
             }
-            Ok(ops)
-        }
+            Work::Experts(e) => Self { nodes: e.pass.steps(), plain: 0, routed: e.pass.descriptors() },
+        })
+    }
+
+    /// Completions the operation signals: every launch and every descriptor counts.
+    fn completions(self, op: &Op) -> u32 {
+        let launches = match op.work {
+            Work::Matrix(_) => 0,
+            _ => self.nodes as u32,
+        };
+        launches + self.plain + self.routed
     }
 }
 
-fn node_count(op: &Op, spans: &[Span]) -> Result<usize, String> {
-    match &op.work {
-        Work::Tpc(_) => Ok(1),
-        Work::Matrix(_) => Ok(operations(op, spans, &mut |_, _, _| unreachable!())?.len()),
+/// What the matrix engine reports of a run of a program.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Census {
+    pub plain: u32,
+    /// The expert passes, all of one shape, and how many.
+    pub passes: Option<(Pieced, u64)>,
+}
+
+impl Census {
+    fn of(l: &Lowered, spans: &[Span], p: &Program) -> Result<Self, String> {
+        let mut c = Self::default();
+        for op in &l.ops[p.ops.clone()] {
+            c.plain += Size::of(op, spans)?.plain;
+            if let Work::Experts(e) = &op.work {
+                let (pass, n) = c.passes.unwrap_or((e.pass, 0));
+                if pass != e.pass {
+                    return Err(format!("{}: expert passes of two shapes in one program", op.node));
+                }
+                c.passes = Some((pass, n + 1));
+            }
+        }
+        Ok(c)
+    }
+
+    /// Whether a run completed every descriptor: the plain ones as they are, the routed ones by
+    /// their words (the firmware skips the slots a route table leaves empty).
+    // TODO(rusty-bends-overhaul): no run counts as done with a descriptor missing, or skipped or
+    // routed where the program has a plain one.
+    pub(crate) fn check(&self, patched: u32, skipped: u32, plain: u32) -> Result<(), String> {
+        let routed = match self.passes {
+            Some((pass, n)) => pass.ran(n, patched.into(), skipped.into()),
+            None => (patched, skipped) == (0, 0),
+        };
+        if routed && plain == self.plain {
+            return Ok(());
+        }
+        Err(format!("invalid matrix completions: {patched} routed, {skipped} skipped, {plain} plain for {self:?}"))
     }
 }
 
@@ -76,7 +141,7 @@ pub(crate) fn launches_per_application(l: &Lowered) -> Result<std::collections::
         let Some(a) = op.node.strip_prefix('A').and_then(|r| r.split('_').next()).and_then(|n| n.parse::<usize>().ok()) else {
             continue;
         };
-        *out.entry(a).or_insert(0) += node_count(op, &spans)?;
+        *out.entry(a).or_insert(0) += Size::of(op, &spans)?.nodes;
     }
     Ok(out)
 }
@@ -85,155 +150,138 @@ pub(crate) fn launches_per_application(l: &Lowered) -> Result<std::collections::
 pub(crate) fn labels(l: &Lowered, spans: &[Span], p: &Program) -> Result<Vec<String>, String> {
     let mut out = Vec::with_capacity(p.nodes);
     for op in &l.ops[p.ops.clone()] {
-        out.extend(std::iter::repeat_n(op.node.clone(), node_count(op, spans)?));
-    }
-    Ok(out)
-}
-
-/// A rough time of every node of program `p` (tenths of a microsecond), in node order, for the
-/// issue order of a step ([`crate::engine::direct_list`]): the estimates rank valid orders and set nothing else.
-/// A product takes a start and its operands' bytes at 2 TB/s; the kernels fall in three classes.
-pub(crate) fn times(l: &Lowered, spans: &[Span], p: &Program) -> Result<Vec<u32>, String> {
-    use super::kernels::K;
-    let mut out = Vec::with_capacity(p.nodes);
-    for op in &l.ops[p.ops.clone()] {
-        let n = node_count(op, spans)?;
-        let t = match &op.work {
-            Work::Tpc(c) => match c.kernel {
-                K::W4Gu | K::W4Dn | K::W8Gu | K::W8Dn => 120,
-                K::Mix | K::MixF | K::MixN | K::MixFN => 60,
-                _ => 30,
-            },
-            Work::Matrix(_) => {
-                let bytes: u64 = op.inputs.iter().map(|v| v.bytes).sum();
-                10 + u32::try_from(bytes / n as u64 / 200_000).unwrap_or(u32::MAX - 10)
-            }
-        };
-        out.extend(std::iter::repeat_n(t, n));
+        out.extend(std::iter::repeat_n(op.node.clone(), Size::of(op, spans)?.nodes));
     }
     Ok(out)
 }
 
 /// The programs of `l` bound at `spans`: as few as hold every operation in order with at most
-/// [`MAX_NODES`] nodes each and none across the edge of a shared run.
-// TODO(rusty-bends-overhaul): the programs' op ranges partition 0..l.ops.len() in order, each
-// program has at most MAX_NODES nodes, and every buffer a program writes after an earlier touch in
-// the same program is in its reuse list, with every earlier view of it inside the write.
+/// [`MAX_NODES`] nodes each.
 pub(crate) fn programs(l: &Lowered, spans: &[Span]) -> Result<Vec<Program>, String> {
-    let counts: Vec<usize> = l.ops.iter().map(|op| node_count(op, spans)).collect::<Result<_, _>>()?;
-    let mut out = Vec::new();
-    let mut start = 0;
-    while start < l.ops.len() {
-        let (mut end, mut nodes) = (start, 0);
-        // A shared run starts and ends a program.
-        let cut = |i: usize| i > start && l.shared.iter().any(|r| r.start == i || r.end == i);
-        while end < l.ops.len() && nodes + counts[end] <= MAX_NODES && !cut(end) {
-            nodes += counts[end];
-            end += 1;
-        }
-        if end == start {
-            return Err(format!("{}: {} products exceed one program", l.ops[start].node, counts[start]));
-        }
-        out.push(Program { ops: start..end, nodes, reuse: reuse(l, spans, start..end)? });
-        start = end;
-    }
-    Ok(out)
+    cut(l, spans, MAX_NODES, |_, size| size.nodes)
 }
 
 /// Completions of one program of [`plain`]: a plain program is one completion window, whose group
-/// is 128 deep; every kernel launch and every matrix tile of it counts. An operation that alone
-/// has more is a program of its own.
-const PLAIN_COMPLETIONS: u32 = 96;
+/// is 128 deep. An operation that alone has more is a program of its own.
+const PLAIN_COMPLETIONS: usize = 96;
 
-/// The programs of `l` for a queue trace, which takes neither the windowed schedule nor its
-/// rewrites: at most [`PLAIN_COMPLETIONS`] completions each, cut before an operation that rewrites a buffer.
-// TODO(rusty-bends-overhaul): the ranges partition 0..l.ops.len() in order and no program has a
-// reuse list.
+/// The programs of `l` for a queue trace, which does not take the windowed schedule: at most
+/// [`PLAIN_COMPLETIONS`] completions each.
 pub(crate) fn plain(l: &Lowered, spans: &[Span]) -> Result<Vec<Program>, String> {
+    cut(l, spans, PLAIN_COMPLETIONS, |op, size| size.completions(op) as usize)
+}
+
+/// The operations of `l` in order, in as few programs as hold at most `limit` of `cost` each (an
+/// operation that alone has more is one), cut before an operation that writes a buffer the program
+/// touched before.
+// TODO(rusty-bends-overhaul): the ranges partition 0..l.ops.len() in order, and no operation of a
+// program writes a byte an earlier operation of the program read or wrote.
+fn cut(l: &Lowered, spans: &[Span], limit: usize, cost: impl Fn(&Op, Size) -> usize) -> Result<Vec<Program>, String> {
     let mut out: Vec<Program> = Vec::new();
-    let mut done = 0;
+    let mut spent = 0;
+    let mut touched = vec![false; l.buffers.len()];
     for (i, op) in l.ops.iter().enumerate() {
-        let (n, c) = match &op.work {
-            Work::Tpc(_) => (1, 1),
-            Work::Matrix(_) => {
-                let ops = operations(op, spans, &mut |_, _, _| unreachable!())?;
-                (ops.len(), ops.iter().map(lower::tiles).sum::<u32>())
+        let size = Size::of(op, spans)?;
+        if size.nodes > MAX_NODES {
+            return Err(format!("{}: {} products exceed one program", op.node, size.nodes));
+        }
+        let c = cost(op, size);
+        let rewrites = op.outputs.iter().any(|v| touched[v.buffer]);
+        match out.last_mut() {
+            Some(p) if spent + c <= limit && !rewrites => {
+                *p = Program { ops: p.ops.start..i + 1, nodes: p.nodes + size.nodes };
+                spent += c;
             }
-        };
-        if let Some(p) = out.last_mut() {
-            // A rewrite the ordered form refuses is a cut here, like one it admits.
-            let fresh = reuse(l, spans, p.ops.start..i + 1).is_ok_and(|r| r.is_empty());
-            if done + c <= PLAIN_COMPLETIONS && fresh {
-                done += c;
-                *p = Program { ops: p.ops.start..i + 1, nodes: p.nodes + n, reuse: Vec::new() };
-                continue;
+            _ => {
+                out.push(Program { ops: i..i + 1, nodes: size.nodes });
+                spent = c;
+                touched.fill(false);
             }
         }
-        done = c;
-        out.push(Program { ops: i..i + 1, nodes: n, reuse: Vec::new() });
+        op.inputs.iter().chain(&op.outputs).for_each(|v| touched[v.buffer] = true);
     }
     Ok(out)
 }
 
-/// The buffers `ops` rewrite, each after checking the rewrite is one the constructor admits:
-/// every earlier view of the buffer lies inside the new write, which reads none of it.
-fn reuse(l: &Lowered, spans: &[Span], ops: Range<usize>) -> Result<Vec<Span>, String> {
-    // The largest view of each buffer so far in the range.
-    let mut seen = vec![0u64; l.buffers.len()];
-    let mut out: Vec<Span> = Vec::new();
-    for op in &l.ops[ops] {
-        for w in &op.outputs {
-            let earlier = seen[w.buffer];
-            if earlier == 0 {
-                continue;
+/// Where the route words of a program's experts lie: the memory all programs share and the byte
+/// its first descriptor's word has there.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Words {
+    storage: Span,
+    table: u64,
+}
+
+/// The matrix descriptors of program `p` and the place of its route words, if it routes experts.
+pub(crate) fn place(l: &Lowered, spans: &[Span], p: &Program, routes: &mut Routes) -> Result<(Census, Option<Words>), String> {
+    let census = Census::of(l, spans, p)?;
+    if census.passes.is_none() {
+        return Ok((census, None));
+    }
+    // Plain descriptors at even places, routed ones at odd places.
+    let mut shape = vec![0u32];
+    for op in &l.ops[p.ops.clone()] {
+        let size = Size::of(op, spans)?;
+        for (n, routed) in [(size.plain, false), (size.routed, true)] {
+            if n > 0 {
+                if routed == (shape.len() % 2 == 1) {
+                    shape.push(0);
+                }
+                *shape.last_mut().expect("never empty") += n;
             }
-            let name = &l.buffers[w.buffer].name;
-            if earlier > w.bytes || op.inputs.iter().any(|r| r.buffer == w.buffer) {
-                return Err(format!("{}: rewrites {name}, which an earlier operation viewed wider or it reads", op.node));
-            }
-            let span = spans[w.buffer];
-            if !out.contains(&span) {
-                out.push(span);
-            }
-        }
-        for v in op.inputs.iter().chain(&op.outputs) {
-            seen[v.buffer] = seen[v.buffer].max(v.bytes);
         }
     }
-    Ok(out)
+    // The programs of one pass (the prompt's) share its words whatever is beside it.
+    let table = match shape[..] {
+        [before, routed, ..] if shape.len() <= 3 => routes.around(before, routed, shape.get(2).copied().unwrap_or(0)),
+        _ => routes.table(shape),
+    }
+    .map_err(|e| e.to_string())?;
+    let storage = routes.storage().map_err(|e| e.to_string())?;
+    Ok((census, Some(Words { storage, table })))
 }
 
 /// The nodes of program `p` of `l`: every operation's device operations, each waiting for its
 /// predecessors' products (`edges`, [`bind::edges`]) inside the program.
-pub(crate) fn nodes(
-    l: &Lowered,
-    spans: &[Span],
-    edges: &[Vec<usize>],
-    p: &Program,
-    tpc: &mut dyn FnMut(&Op, &Call, &[Tensor]) -> Result<Operation, String>,
-) -> Result<Vec<Node>, String> {
+// TODO(rusty-bends-overhaul): the word of matrix descriptor n of the program is word n of its
+// table: the firmware reads one for every descriptor in issue order, plain ones too.
+pub(crate) fn nodes(l: &Lowered, spans: &[Span], edges: &[Vec<usize>], p: &Program, words: Option<Words>, bind: &mut Bind<'_>) -> Result<Vec<Node>, String> {
     let mut nodes: Vec<Node> = Vec::with_capacity(p.nodes);
-    // The node range of every operation of the program.
-    let mut at: Vec<Range<usize>> = Vec::with_capacity(p.ops.len());
+    // The nodes a consumer of each operation of the program waits for.
+    let mut ends: Vec<Range<usize>> = Vec::with_capacity(p.ops.len());
+    // Matrix descriptors so far.
+    let mut before = 0u64;
     for i in p.ops.clone() {
         let op = &l.ops[i];
-        let mut waits: Vec<usize> = Vec::new();
-        for &e in &edges[i] {
-            if e < p.ops.start {
-                continue;
-            }
-            let r = at[e - p.ops.start].clone();
-            waits.extend(r.start.max(r.end.saturating_sub(LANES))..r.end);
-        }
+        let waits: Vec<usize> = edges[i].iter().filter(|&&e| e >= p.ops.start).flat_map(|e| ends[e - p.ops.start].clone()).collect();
         if waits.len() > MAX_WAITS {
             return Err(format!("{}: waits for {} nodes, at most {MAX_WAITS}", op.node, waits.len()));
         }
         let first = nodes.len();
-        for (j, o) in operations(op, spans, tpc)?.into_iter().enumerate() {
-            let after = if j < LANES { waits.clone() } else { vec![first + j - LANES] };
-            nodes.push(Node { op: o, after });
+        let mut lanes = LANES;
+        match &op.work {
+            Work::Tpc(call) => {
+                let launch = Launch::Table(call, bind::tensors(op, spans)?);
+                nodes.push(Node { op: bind(op, launch)?, after: waits });
+            }
+            Work::Matrix(m) => {
+                for (j, o) in products(op, *m, spans)?.into_iter().enumerate() {
+                    before += u64::from(lower::tiles(&o));
+                    let after = if j < LANES { waits.clone() } else { vec![first + j - LANES] };
+                    nodes.push(Node { op: o, after });
+                }
+            }
+            Work::Experts(e) => {
+                let w = words.ok_or_else(|| format!("{}: experts without route words", op.node))?;
+                for (step, after) in e.steps(op, spans, w.storage, w.table + 4 * before)? {
+                    let after = if after.is_empty() { waits.clone() } else { after.into_iter().map(|a| first + a).collect() };
+                    nodes.push(Node { op: bind(op, Launch::Expert(step))?, after });
+                }
+                before += u64::from(e.pass.descriptors());
+                // The sum of the routes is the pass's last step.
+                lanes = 1;
+            }
         }
-        at.push(first..nodes.len());
+        ends.push(first.max(nodes.len().saturating_sub(lanes))..nodes.len());
     }
     Ok(nodes)
 }
@@ -250,7 +298,7 @@ mod tests {
     }
 
     fn product(x: usize, w: usize, y: usize, m: u32) -> Op {
-        let p = Matrix { m, k: 64, n: 64, batches: 1, b: g2cf_mme_desc::BLayout::Kn, f32_out: false, slices: 1, blocks: 1 };
+        let p = Matrix { m, k: 64, n: 64, batches: 1, a_batches: 1, b: g2cf_mme_desc::BLayout::Kn, f32_out: false, slices: 1 };
         Op {
             node: format!("p{y}"),
             work: Work::Matrix(p),
@@ -279,28 +327,34 @@ mod tests {
         let ps = programs(&l, &spans).unwrap();
         assert_eq!(ps.len(), 1);
         assert_eq!(ps[0].nodes, 40);
-        assert!(ps[0].reuse.is_empty());
-        let n = nodes(&l, &spans, &edges, &ps[0], &mut |_, _, _| unreachable!()).unwrap();
+        let n = nodes(&l, &spans, &edges, &ps[0], None, &mut |_, _| unreachable!()).unwrap();
         assert!(n[..20].iter().enumerate().all(|(j, x)| x.after == if j < LANES { vec![] } else { vec![j - LANES] }));
         assert_eq!(n[20].after, (12..20).collect::<Vec<_>>());
         assert_eq!(n[28].after, vec![20]);
     }
 
-    /// A rewrite inside one program is listed; one that an earlier wider view covers is refused.
+    /// A program ends before an operation that writes what it already touched.
     #[test]
-    fn rewrites_are_listed_or_refused() {
+    fn a_rewrite_starts_a_program() {
         let buf = |n: &str, bytes| Buffer { name: n.into(), bytes, persistent: true };
-        let mut l = Lowered {
-            buffers: vec![buf("x", 2 * 64 * 4), buf("w", 2 * 64 * 64), buf("y", 2 * 64 * 4)],
-            ops: vec![product(0, 1, 2, 4), product(2, 1, 0, 4)],
+        let l = Lowered {
+            buffers: vec![buf("x", 2 * 64 * 4), buf("w", 2 * 64 * 64), buf("y", 2 * 64 * 4), buf("z", 2 * 64 * 4)],
+            ops: vec![product(0, 1, 2, 4), product(2, 1, 3, 4), product(3, 1, 0, 4), product(0, 1, 2, 4)],
             ..Default::default()
         };
         let spans = bound(&l);
-        let ps = programs(&l, &spans).unwrap();
-        assert_eq!(ps[0].reuse, vec![spans[0]]);
-        let cut = plain(&l, &spans).unwrap();
-        assert_eq!(cut.iter().map(|p| p.ops.clone()).collect::<Vec<_>>(), [0..1, 1..2]);
-        l.ops[1] = product(2, 1, 0, 2);
-        assert!(programs(&l, &spans).unwrap_err().contains("rewrites x"));
+        for ps in [programs(&l, &spans).unwrap(), plain(&l, &spans).unwrap()] {
+            assert_eq!(ps.iter().map(|p| p.ops.clone()).collect::<Vec<_>>(), [0..2, 2..4]);
+        }
+    }
+
+    /// A run is complete with the program's plain products and nothing routed or skipped beside.
+    #[test]
+    fn a_program_without_experts_reports_only_plain_products() {
+        let c = Census { plain: 7, passes: None };
+        assert!(c.check(0, 0, 7).is_ok());
+        for (a, b, n) in [(1, 0, 7), (0, 1, 7), (0, 0, 6)] {
+            assert!(c.check(a, b, n).is_err());
+        }
     }
 }

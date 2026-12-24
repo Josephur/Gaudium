@@ -7,9 +7,10 @@
 use g2cf_exec::{
     arena::Span,
     packets::dag::{Node, Operation},
-    runtime::dag::{DagBinder, DagSession, PreparedDag},
+    runtime::dag::{DagBinder, DagSession, PreparedDag, RunReport, SequenceProfile},
     trace::{Engine, Interval},
 };
+use crate::live_profile::{self, Phase};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
@@ -85,10 +86,16 @@ impl std::fmt::Display for Split {
 /// does not take (one with pipelined dispatches) is traced by whole lists: each step's window
 /// then starts when its list is fetched, before its own fences, so only the ends compare.
 pub(crate) fn capture(s: &mut DagSession, dag: &PreparedDag) -> Result<(Split, Vec<Step>), Error> {
+    captured(s, dag).map(|(split, steps, _)| (split, steps))
+}
+
+/// [`capture`], with the report an ordinary run gives.
+fn captured(s: &mut DagSession, dag: &PreparedDag) -> Result<(Split, Vec<Step>, RunReport), Error> {
+    let report = |p: &SequenceProfile| p.runs.first().map(|r| r.report).ok_or("a marked run without its report");
     if dag.split_queue_trace_pages().is_err() {
         let q = s.run_sequence_queues(&[dag])?;
         let windows = q.workers.iter().map(|w| (w.dispatch, w.interval));
-        return Ok((Split::of(q.coverage.span_ticks, &q.coverage.ticks), steps_of(dag, q.coverage.origin, windows)));
+        return Ok((Split::of(q.coverage.span_ticks, &q.coverage.ticks), steps_of(dag, q.coverage.origin, windows), report(&q.profile)?));
     }
     let mut plan = s.prepare_split_queue_trace(&[dag])?;
     let shot = s.run_prepared_split_queues(&mut plan);
@@ -96,7 +103,7 @@ pub(crate) fn capture(s: &mut DagSession, dag: &PreparedDag) -> Result<(Split, V
     let q = shot?.queues;
     let cover = &q.post_fence_coverage;
     let windows = q.workers.iter().map(|w| (w.dispatch, w.post_fence_interval));
-    Ok((Split::of(cover.span_ticks, &cover.ticks), steps_of(dag, cover.origin, windows)))
+    Ok((Split::of(cover.span_ticks, &cover.ticks), steps_of(dag, cover.origin, windows), report(&q.profile)?))
 }
 
 /// One step per dispatch: the union of its workers' windows, from `origin`.
@@ -185,12 +192,43 @@ pub(crate) struct Marked {
     since: std::time::Instant,
     total: Split,
     kinds: BTreeMap<String, Split>,
+    ops: BTreeMap<String, OpTime>,
+}
+
+/// The dispatches of one kind of operation, in ticks: how many, how long their windows are, and how
+/// far their ends moved the end of the program, which adds up to its span.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct OpTime {
+    count: u64,
+    window: u64,
+    moved: u64,
+}
+
+/// The times of `steps` by kind of the operation that starts each, `names` in node order.
+fn op_times(steps: &[Step], names: &[String]) -> BTreeMap<String, OpTime> {
+    let mut steps: Vec<_> = steps.iter().collect();
+    steps.sort_by_key(|s| s.end);
+    let (mut out, mut at) = (BTreeMap::<_, OpTime>::new(), 0);
+    for s in steps {
+        let name = s.nodes.first().and_then(|&i| names.get(i)).map_or("?", |n| n);
+        let kind = out.entry(format!("{} {}", s.engine, kind_of(name))).or_default();
+        kind.count += 1;
+        kind.window += s.end.saturating_sub(s.start);
+        kind.moved += s.end.saturating_sub(at);
+        at = at.max(s.end);
+    }
+    out
+}
+
+/// Whether `GAUDIUM_DIRECT_STEP_PROF` is set, so that a load keeps the names of its operations.
+pub(crate) fn step_prof() -> bool {
+    std::env::var_os("GAUDIUM_DIRECT_STEP_PROF").is_some()
 }
 
 /// Counts one step, and returns its breakdown to fill when `GAUDIUM_DIRECT_STEP_PROF` asks for it.
 pub(crate) fn mark_step() -> Option<Marked> {
     let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    reports(call).then(|| Marked { call, since: std::time::Instant::now(), total: Split::default(), kinds: BTreeMap::new() })
+    reports(call).then(|| Marked { call, since: std::time::Instant::now(), total: Split::default(), kinds: BTreeMap::new(), ops: BTreeMap::new() })
 }
 
 /// A program's name without its layer or tile numbers.
@@ -214,16 +252,34 @@ impl Marked {
         Ok(())
     }
 
+    /// [`Self::run`] of a program whose operations are `ops`: [`Self::finish`] prints their times too.
+    /// The report is the caller's to check, as that of an ordinary run.
+    pub(crate) fn run_ops(&mut self, s: &mut DagSession, name: &str, ops: &[String], dag: &PreparedDag) -> Result<RunReport, Error> {
+        let (split, steps, report) = captured(s, dag).map_err(|e| format!("marked {name}: {e}"))?;
+        self.add(name, &split);
+        for (kind, t) in op_times(&steps, ops) {
+            let sum = self.ops.entry(kind).or_default();
+            (sum.count, sum.window, sum.moved) = (sum.count + t.count, sum.window + t.window, sum.moved + t.moved);
+        }
+        Ok(report)
+    }
+
     fn add(&mut self, name: &str, split: &Split) {
         self.total.add(split, 1);
         self.kinds.entry(kind_of(name)).or_default().add(split, 1);
     }
 
     pub(crate) fn finish(self, what: &str) {
-        let Self { call, since, total, kinds } = self;
+        let Self { call, since, total, kinds, ops } = self;
         eprintln!("[direct-step] call={call} {what}: {total} (host and trace {:.3} ms)", since.elapsed().as_secs_f64() * 1e3);
         for (kind, split) in kinds {
             eprintln!("[direct-step] call={call}   {kind}: {split}");
+        }
+        let mut ops: Vec<_> = ops.into_iter().collect();
+        ops.sort_by_key(|(_, t)| std::cmp::Reverse(t.moved));
+        for (kind, t) in ops {
+            let us = |t: u64| t as f64 / TICKS_PER_US;
+            eprintln!("[direct-step] call={call}   {kind}: n={} device={:.1}us windows={:.1}us", t.count, us(t.moved), us(t.window));
         }
     }
 }
@@ -246,14 +302,29 @@ pub(crate) fn host_part(what: &str, since: std::time::Instant) -> std::time::Ins
 /// instead and print one line: programs, wall time, the device spans of the programs, the
 /// gaps between them and the host's own share.
 pub(crate) fn run_marked(s: &mut DagSession, seq: &[&PreparedDag], streamed: bool, what: &str) -> Result<(), Error> {
+    run_reported(s, seq, streamed, what).map(drop)
+}
+
+/// [`run_marked`] for a step whose first `drafts` programs are the drafter's: the live profile
+/// shows their time apart.
+pub(crate) fn run_marked_step(s: &mut DagSession, seq: &[&PreparedDag], drafts: usize, streamed: bool, what: &str) -> Result<(), Error> {
+    let reports = run_reported(s, seq, streamed, what)?;
+    if drafts > 0 {
+        // each program is drained before the next is published
+        live_profile::split(Phase::Verify, Phase::Draft, reports.iter().take(drafts).map(|r| r.submit_to_drain).sum());
+    }
+    Ok(())
+}
+
+/// [`run_marked`], with the report of every program.
+pub(crate) fn run_reported(s: &mut DagSession, seq: &[&PreparedDag], streamed: bool, what: &str) -> Result<Vec<RunReport>, Error> {
     let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if !reports(call) {
-        match (streamed, seq) {
-            (true, [one]) => drop(s.run_streamed(one)?),
-            (true, _) => drop(s.run_sequence_streamed(seq)?),
-            _ => drop(s.run_sequence(seq)?),
-        }
-        return Ok(());
+        return Ok(match (streamed, seq) {
+            (true, [one]) => vec![s.run_streamed(one)?.report],
+            (true, _) => s.run_sequence_streamed(seq)?.runs.into_iter().map(|r| r.report).collect(),
+            _ => s.run_sequence(seq)?,
+        });
     }
     let t = std::time::Instant::now();
     let profile = s.run_sequence_traced(seq).map_err(|e| format!("marked {what}: {e}"))?;
@@ -282,7 +353,7 @@ pub(crate) fn run_marked(s: &mut DagSession, seq: &[&PreparedDag], streamed: boo
     if seq.len() > 1 {
         eprintln!("[direct-step] call={call} device microseconds of each program:{each}");
     }
-    Ok(())
+    Ok(profile.runs.into_iter().map(|r| r.report).collect())
 }
 
 /// An engine class left out of Direct programs for a timing run (`GAUDIUM_DIRECT_SKIP`).
@@ -462,9 +533,19 @@ mod tests {
     }
 
     #[test]
+    fn the_times_of_the_operations_add_up_to_the_program() {
+        let step = |engine, node, start, end| Step { engine, nodes: vec![node], start, end };
+        let names = ["L0_s0_dot", "L0_s1_dot", "L0_post"].map(String::from);
+        // (the second product runs beside the first, and the kernel ends before it)
+        let t = op_times(&[step("tpc", 2, 5, 18), step("mme", 0, 0, 10), step("mme", 1, 2, 20)], &names);
+        assert_eq!(t["mme L#_s#_dot"], OpTime { count: 2, window: 28, moved: 12 });
+        assert_eq!(t["tpc L#_post"], OpTime { count: 1, window: 13, moved: 8 });
+    }
+
+    #[test]
     fn a_marked_step_sums_its_programs_by_kind() {
         let one = Split { programs: 1, span: 10, mme: 4, tpc: 5, both: 1, idle: 2 };
-        let mut m = Marked { call: 0, since: std::time::Instant::now(), total: Split::default(), kinds: BTreeMap::new() };
+        let mut m = Marked { call: 0, since: std::time::Instant::now(), total: Split::default(), kinds: BTreeMap::new(), ops: BTreeMap::new() };
         for name in ["layer3.moe", "layer27.moe", "gather"] {
             m.add(name, &one);
         }

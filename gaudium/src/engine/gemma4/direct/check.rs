@@ -648,7 +648,7 @@ mod tests {
                 if !step && d.is_global(layer) && layer < prompt_layers(&d) {
                     // the load's own program ends this layer
                     let a = &l.tile[0];
-                    e.post(&mut p, Bind::Host(&[]), layer, a, a.h, TILE).unwrap();
+                    e.post(&mut p, Bind::Host(&[]), layer, a, e.input(layer + 1, a), TILE).unwrap();
                 }
                 let x = stream_behind(&l, layer, step).address();
                 assert!(p.last_writes().iter().any(|w| w.start == x), "{what} of {} layers", d.n_layers);

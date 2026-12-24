@@ -15,11 +15,11 @@
 //  The default build is the mix in front of the attention (and the final and message mixes): it honours bypass. The -DPF32 build is
 //  the mix in front of the experts: its partial state is the f32 residual stream, it never bypasses, and it reads one control tensor
 //  with the attention mix (ns is the count before the layer; a layer that opens a block adds its own input).
-//  index space {T}: one member = one row.   scalars: eps (f32 bits), scale (f32 bits of H^-1/2)
+//  index space {T}: one member = one row.   H <= 24 blocks of 128, NQ <= 4.   scalars: eps (f32 bits), scale (f32 bits of H^-1/2)
 //  -DNORM builds (Direct only, one query): also the norm that follows (ik_norm_gaudi2.c), with the same arithmetic:
 //      one more input before the output, w bf16 {H};  out0 y bf16 {H, T};  one more scalar, the norm's eps (f32 bits).
-//      The mixed row is computed twice, once for its sum of squares and once for the result: its blocks do not fit local memory.
 #include "ik_common.h"
+#include "mg_sigmoid.h"
 #ifdef NORM
 #define NARG tensor w,
 #define NSCALAR , int neps_bits
@@ -28,18 +28,35 @@
 #define NSCALAR
 #endif
 #define NEG (-1.0e30f)
+#define MAXB 24                  // blocks of 128 channels in local memory
 #define ON(i_) ((i_) < ns || (i_) == 4 || ((i_) == 5 && extra))
 #ifdef PF32
-#define LDPART(b_, t_) ({ float128 _x; int5 _c = {128 * (b_), (t_), 0, 0, 0}; _x.v1 = v_f32_ld_tnsr_b(_c, part); _c[0] += 64; _x.v2 = v_f32_ld_tnsr_b(_c, part); _x; })
+#define LDPART(c0_, t_) LDF2(part, c0_, t_, 0)
 #else
-#define LDPART(b_, t_) ({ int5 _c = {128 * (b_), (t_), 0, 0, 0}; v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(_c, part)); })
+#define LDPART(c0_, t_) LDB2(part, c0_, t_)
 #endif
-#define LDST(s_, b_, t_) ({ int5 _c = {128 * (b_), (t_), 0, 0, 0}; v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(_c, s_)); })
-// accumulate source i's sum of squares and its dot products with the NQ queries
-#define ACC1(i_, x_) { const float128 _x = (x_); SS[i_] = SS[i_] + _x.v1 * _x.v1 + _x.v2 * _x.v2; \
-    for (int j = 0; j < NQ; ++j) D[4 * (i_) + j] = D[4 * (i_) + j] + _x.v1 * Q1[j] + _x.v2 * Q2[j]; }
-#define ACC2(i_, x_) { const float128 _x = (x_); \
-    for (int j = 0; j < NQ; ++j) { O1[j] = O1[j] + _x.v1 * D[4 * (i_) + j]; O2[j] = O2[j] + _x.v2 * D[4 * (i_) + j]; } }
+// source i's sum of squares and its dot products with the queries, each as one vector still to be summed over its lanes
+// (query 0 in the same walk as the squares: most mixes have one)
+#define QMAC(j_, b_, a_, x_) a_ = MAC2(x_, Q[2 * ((j_) * NB + (b_))], Q[2 * ((j_) * NB + (b_)) + 1], a_);
+#define ACC1(i_) { int5 _c = {0, t, 0, 0, 0}; float128 _s0, _s1, _d0, _d1; _s0.v1 = 0.f; _s0.v2 = 0.f; _s1 = _s0; _d0 = _s0; _d1 = _s0; \
+    { int b = 0; for (; b + 2 <= NB; b += 2) { const float128 _x = LD(_c), _y = LD(_c); _s0 = MAC2(_x, _x.v1, _x.v2, _s0); _s1 = MAC2(_y, _y.v1, _y.v2, _s1); QMAC(0, b, _d0, _x) QMAC(0, b + 1, _d1, _y) } \
+      if (b < NB) { const float128 _x = LD(_c); _s0 = MAC2(_x, _x.v1, _x.v2, _s0); QMAC(0, b, _d0, _x) } } \
+    SS[i_] = SUM4(_s0, _s1); D[4 * (i_)] = SUM4(_d0, _d1); \
+    for (int j = 1; j < NQ; ++j) { _c[0] = 0; SUM_BLOCKS(_e0, _e1, TERM_D) D[4 * (i_) + j] = SUM4(_e0, _e1); } }
+#define TERM_D(b_, a_) { const float128 _x = LD(_c); QMAC(j, b_, a_, _x) }
+// source i's share of row j of the result
+#define ACC2(i_) { const float64 _d = D[4 * (i_) + j]; int5 _c = {0, t, 0, 0, 0}; \
+    _Pragma("unroll 6") for (int b = 0; b < NB; ++b) { float128 _o; _o.v1 = O[2 * b]; _o.v2 = O[2 * b + 1]; _o = MAC2(LD(_c), _d, _d, _o); O[2 * b] = _o.v1; O[2 * b + 1] = _o.v2; } }
+#define LD0(c_) NEXTB(s0, c_)
+#define LD1(c_) NEXTB(s1, c_)
+#define LD2(c_) NEXTB(s2, c_)
+#define LD3(c_) NEXTB(s3, c_)
+#define LD5(c_) NEXTB(xs, c_)
+#ifdef PF32
+#define LD4(c_) NEXTF(part, c_)
+#else
+#define LD4(c_) NEXTB(part, c_)
+#endif
 
 #ifdef PF32
 void main(tensor s0, tensor s1, tensor s2, tensor s3, tensor part, tensor query, tensor ctl, tensor xs, NARG tensor out, int eps_bits, int scale_bits NSCALAR)
@@ -67,81 +84,100 @@ void main(tensor s0, tensor s1, tensor s2, tensor s3, tensor part, tensor query,
     const int bypass = s_i32_ld_g(gen_addr(zc, ctl)), extra = 0;
 #endif
     // sources: 0..3 the block states, 4 the partial state, 5 the layer's input (when it opened a block)
-    float64 SS[6], D[24], Q1[4], Q2[4], O1[4], O2[4], R[6], SC[6];   // 58 vectors of local memory (the unit has 64)
+    float64 SS[6], D[24], R[6], SC[6], Q[8 * MAXB], O[2 * MAXB];
+    for (int j = 0; j < NQ; ++j)
+        for (int b = 0; b < NB; ++b) { const float128 q = LDF2(query, 128 * b, j, 0); Q[2 * (j * NB + b)] = q.v1; Q[2 * (j * NB + b) + 1] = q.v2; }
     for (int t = idx[0]; t < idx[0] + isz[0]; ++t) {
 #ifndef NORM
         if (bypass) {
-            for (int b = 0; b < NB; ++b) {
-                const float128 x = LDPART(b, t);
-                int5 oc = {128 * b, t, 0, 0, 0};
-                v_f32_st_tnsr(oc, out, x.v1); oc[0] += 64; v_f32_st_tnsr(oc, out, x.v2);
-            }
+            for (int b = 0; b < NB; ++b) { const float128 x = LDPART(128 * b, t); STF2(128 * b, t, 0, out, x) }
             continue;
         }
 #endif
         for (int i = 0; i < 6; ++i) SS[i] = 0.f;
         for (int i = 0; i < 24; ++i) D[i] = 0.f;
-        for (int b = 0; b < NB; ++b) {
-            for (int j = 0; j < NQ; ++j) {
-                int5 qc = {128 * b, j, 0, 0, 0};
-                Q1[j] = v_f32_ld_tnsr_b(qc, query); qc[0] += 64; Q2[j] = v_f32_ld_tnsr_b(qc, query);
-            }
-            if (ns > 0) ACC1(0, LDST(s0, b, t))
-            if (ns > 1) ACC1(1, LDST(s1, b, t))
-            if (ns > 2) ACC1(2, LDST(s2, b, t))
-            if (ns > 3) ACC1(3, LDST(s3, b, t))
-            ACC1(4, LDPART(b, t))
+#define LD LD0
+        if (ns > 0) ACC1(0)
+#undef LD
+#define LD LD1
+        if (ns > 1) ACC1(1)
+#undef LD
+#define LD LD2
+        if (ns > 2) ACC1(2)
+#undef LD
+#define LD LD3
+        if (ns > 3) ACC1(3)
+#undef LD
+#define LD LD4
+        ACC1(4)
+#undef LD
 #ifdef PF32
-            if (extra) ACC1(5, LDST(xs, b, t))
+#define LD LD5
+        if (extra) ACC1(5)
+#undef LD
 #endif
-        }
-        // a source's 1 / rms, for the sources that take part
-        for (int i = 0; i < 6; ++i) R[i] = ON(i) ? v_rsqrt_f32(REDUCE64(SS[i], P8, P4, P2, P1) * invh + eps) : (float64)0.f;
+        // a source's 1 / rms (of a source that takes no part: any finite number)
+#pragma unroll
+        for (int i = 0; i < 6; ++i) R[i] = ik_rsqrt(MAC1(REDUCE64(SS[i], P8, P4, P2, P1), invh, (float64)eps));
         for (int j = 0; j < NQ; ++j) {
             float64 m = NEG;
+#pragma unroll
             for (int i = 0; i < 6; ++i) {
-                if (ON(i)) { SC[i] = REDUCE64(D[4 * i + j], P8, P4, P2, P1) * R[i] * scale; m = v_f32_max_b(m, SC[i]); }
+                const float64 x = REDUCE64(D[4 * i + j], P8, P4, P2, P1) * R[i] * scale;
+                SC[i] = v_f32_mov_b(x, 0, (float64)NEG, ON(i), 0);
+                m = v_f32_max_b(m, SC[i]);
             }
             float64 S = 0.f;
-            for (int i = 0; i < 6; ++i) {
-                if (ON(i)) { SC[i] = EXPD(SC[i] - m); S = S + SC[i]; }
+#pragma unroll
+            for (int i = 0; i < 3; ++i) {
+                float128 d; d.v1 = v_f32_max_b(SC[2 * i] - m, -87.0f); d.v2 = v_f32_max_b(SC[2 * i + 1] - m, -87.0f);
+                d = mg_exp(d);
+                d.v1 = v_f32_mov_b(d.v1, 0, (float64)0.f, ON(2 * i), 0); d.v2 = v_f32_mov_b(d.v2, 0, (float64)0.f, ON(2 * i + 1), 0);
+                SC[2 * i] = d.v1; SC[2 * i + 1] = d.v2;
+                S = S + d.v1; S = S + d.v2;
             }
-            const float64 inv = RECIP(S);
+            const float64 inv = ik_recip(S);
             // the dot products of query j have been used: their places take the sources' coefficients
-            for (int i = 0; i < 6; ++i) D[4 * i + j] = ON(i) ? SC[i] * inv * R[i] : (float64)0.f;
-        }
-#ifdef NORM
-        float64 na = 0.f, nr = 0.f;
-        for (int pass = 0; pass < 2; ++pass)
-#endif
-        for (int b = 0; b < NB; ++b) {
-            for (int j = 0; j < NQ; ++j) { O1[j] = 0.f; O2[j] = 0.f; }
-            if (ns > 0) ACC2(0, LDST(s0, b, t))
-            if (ns > 1) ACC2(1, LDST(s1, b, t))
-            if (ns > 2) ACC2(2, LDST(s2, b, t))
-            if (ns > 3) ACC2(3, LDST(s3, b, t))
-            ACC2(4, LDPART(b, t))
+#pragma unroll
+            for (int i = 0; i < 6; ++i) D[4 * i + j] = SC[i] * inv * R[i];
+            for (int b = 0; b < 2 * NB; ++b) O[b] = 0.f;
+#define LD LD0
+            if (ns > 0) ACC2(0)
+#undef LD
+#define LD LD1
+            if (ns > 1) ACC2(1)
+#undef LD
+#define LD LD2
+            if (ns > 2) ACC2(2)
+#undef LD
+#define LD LD3
+            if (ns > 3) ACC2(3)
+#undef LD
+#define LD LD4
+            ACC2(4)
+#undef LD
 #ifdef PF32
-            if (extra) ACC2(5, LDST(xs, b, t))
+#define LD LD5
+            if (extra) ACC2(5)
+#undef LD
 #endif
-#ifdef NORM
-            if (bypass) { const float128 x = LDPART(b, t); O1[0] = x.v1; O2[0] = x.v2; }
-            if (pass == 0) {
-                na = na + O1[0] * O1[0] + O2[0] * O2[0];
-                if (b == NB - 1) nr = v_rsqrt_f32(REDUCE64(na, P8, P4, P2, P1) * invh + neps);
-            } else {
-                int5 wc = {128 * b, 0, 0, 0, 0};
-                const float128 g = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(wc, w));
-                float128 o; o.v1 = O1[0] * nr * g.v1; o.v2 = O2[0] * nr * g.v2;
-                int5 oc = {128 * b, t, 0, 0, 0};
-                v_bf16_st_tnsr(oc, out, v_convert_f32_to_bf16_all_b(o));
-            }
-#else
-            for (int j = 0; j < NQ; ++j) {
-                int5 oc = {128 * b, t, j, 0, 0};
-                v_f32_st_tnsr(oc, out, O1[j]); oc[0] += 64; v_f32_st_tnsr(oc, out, O2[j]);
-            }
+#ifndef NORM
+#pragma unroll 4
+            for (int b = 0; b < NB; ++b) { float128 o; o.v1 = O[2 * b]; o.v2 = O[2 * b + 1]; STF2(128 * b, t, j, out, o) }
 #endif
         }
+#ifdef NORM
+        if (bypass) for (int b = 0; b < NB; ++b) { const float128 x = LDPART(128 * b, t); O[2 * b] = x.v1; O[2 * b + 1] = x.v2; }
+#define TERM_O(b_, a_) { float128 _x; _x.v1 = O[2 * (b_)]; _x.v2 = O[2 * (b_) + 1]; a_ = MAC2(_x, _x.v1, _x.v2, a_); }
+        SUM_BLOCKS(a0, a1, TERM_O)
+        const float64 nr = ik_rsqrt(MAC1(REDUCE64(SUM4(a0, a1), P8, P4, P2, P1), invh, (float64)neps));
+#pragma unroll 4
+        for (int b = 0; b < NB; ++b) {
+            const float128 g = LDB2(w, 128 * b, 0);
+            float128 o; o.v1 = O[2 * b]; o.v2 = O[2 * b + 1];
+            o = MUL2(MUL2(o, nr, nr), g.v1, g.v2);
+            STB2(128 * b, t, out, o)
+        }
+#endif
     }
 }

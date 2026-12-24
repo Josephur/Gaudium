@@ -58,7 +58,7 @@ const REVIEWED: &[(&str,[u8;48])]=&[
 ("qsa_gather_gaudi2.o",abi::pin("a623d324db52d974fd99809fca86ea24a5b3a727005d6c84a5692d52a00b72ff40cd585b851d7b6047a359dde3e991b4")),
 ("qsa_prep_gaudi2.o",abi::pin("75bcff449f9a8487c5eb6823abefc3ba359e476ec76d7bbb3bcdcd2575148eca3619fb46f2515dfff7a143ff6b0e9e7a")),
 ("qsa_score_gaudi2.o",abi::pin("1696a72d95a419567cabd8a74a42dacde2a4e58bb70769f753f32ee83c077f51ebc223a3221c52974df4ce6abc81b165")),
-("qsa_selectb_gaudi2.o",abi::pin("10f92e20150c98c988c8752c6e6197846af6f52683fda81cd1442825e4f09af3c38ac7aacc83936aa735bfc6c6ed6b4d")),
+("qsa_selectb_gaudi2.o",abi::pin("fd137745826482b5039e29cfc39c5d3b6a928762524f6ed01f86ca6dda639f28aae50c8759fcc0a60df59e44388653f7")),
 ("qsa_sp_out_gaudi2.o",abi::pin("961747b6eb6d55ff62f9098bb49c8e50a119f0ba31251bed086c6005da892ae1244724d7a41694f49ad6b397404cfb5d")),
 ("qsa_sp_softmax_gaudi2.o",abi::pin("3e0f641edc9e3b7618d6474eed70afe5b2ea58ea8add36687aefc22fc8c5f7277f1be290a726361ba370e52475bc30f0")),
 ];
@@ -69,6 +69,9 @@ fn standalone(name: &str) -> bool {
     matches!(
         name,
         group::GROUP
+            | group::GROUP_FROM
+            | rows::PLAN_FROM
+            | rows::PLAN8_FROM
             | group::GROUP_WIDE
             | group::GROUP_TRIM
             | group::COMB_PAD

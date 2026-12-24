@@ -3,7 +3,7 @@
 
 use super::engine;
 use crate::engine::{
-    direct_batch_worker::{self, Reply, WorkerProfile},
+    direct_batch_worker::{self, Environment, Features, Reply, WorkerProfile},
     direct_owner, EngineConfig, GenEngine,
 };
 use std::path::Path;
@@ -15,7 +15,7 @@ const PROFILE: WorkerProfile = WorkerProfile {
     short_name: "Q3",
     dense_conversion: true,
     predicted_position: true,
-    stock_environment: true,
+    environment: Environment::Stock,
 };
 
 pub fn start(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn GenEngine>> {
@@ -27,10 +27,14 @@ pub(crate) fn start_with_grant(
     h6: &Path,
     grant: direct_owner::Grant<'_>,
 ) -> Reply<Box<dyn GenEngine>> {
+    crate::nic::options::untapped_reason(PROFILE.long_name, "its step taps are not wired yet")?;
+    let vision = engine::vision(cfg)?;
+    let images = vision.is_some();
+    let features = Features { vision, lanes_media: true, ..Default::default() };
     // (the worker keeps the positions and has the shelves it is told)
     let cfg = &engine::kept_config(cfg, false)?;
-    direct_batch_worker::start_with_grant(PROFILE, cfg, h6, None, grant, |cfg, _| {
-        let report = engine::serving_plans(cfg, false, Some(false))?.pop().ok_or("missing Direct plan")?;
+    direct_batch_worker::start_featured(PROFILE, cfg, h6, features, grant, |cfg, _| {
+        let report = engine::serving_plans(cfg, false, Some(images))?.pop().ok_or("missing Direct plan")?;
         let total = report.total_bytes();
         // (the weights' format goes to the worker with it)
         Ok((engine::proposals(cfg)?.2, report, total))
@@ -47,5 +51,5 @@ fn batch_wire_qwen3_profile_preserved() {
     assert_eq!(PROFILE.worker_arg, "--q3-direct-batch-worker");
     assert_eq!(PROFILE.long_name, "Qwen3.8 Direct batch");
     assert_eq!(PROFILE.short_name, "Q3");
-    assert!(PROFILE.stock_environment && PROFILE.dense_conversion);
+    assert!(PROFILE.environment == Environment::Stock && PROFILE.dense_conversion);
 }

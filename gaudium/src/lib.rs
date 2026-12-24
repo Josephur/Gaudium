@@ -17,6 +17,7 @@ pub mod verified {
 pub mod audio;
 pub mod base64;
 pub mod cache_ram;
+mod card_meter;
 pub mod circuit_breaker;
 pub mod core;
 pub mod dfusion;

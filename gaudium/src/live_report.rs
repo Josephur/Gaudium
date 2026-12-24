@@ -74,7 +74,9 @@
 //!   runs.
 //! - `profile`: built by the reporter from the launch marks and the engine's byte model
 //!   (`crate::live_profile`) unless the engine supplies its own with `set_profile`. During
-//!   prefill it carries the running `prefill` entry only.
+//!   prefill it carries the running `prefill` entry only. A process that opened its card itself
+//!   ([`LiveReporter::for_active_device`]) has what the card counted (`crate::card_meter`) in place
+//!   of the byte model, and the time split of its engine's marks (`crate::live_profile::part`).
 //!
 //! # In-process readers
 //!
@@ -100,7 +102,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::live_profile::{StepSample as LaunchSample, StepTimeline, Traffic};
+use crate::card_meter::{Meter, Report};
+use crate::live_profile::{self, StepSample as LaunchSample, StepTimeline, Traffic};
 use crate::verified::{live_write_route, LiveWrite};
 
 /// Process-wide: reporters created without a live directory keep their state in memory.
@@ -131,6 +134,15 @@ static PROGRESS_AT_MS: AtomicU64 = AtomicU64::new(0);
 static BUSY: Mutex<BTreeMap<u64, (f64, String)>> = Mutex::new(BTreeMap::new());
 static BUSY_SEQ: AtomicU64 = AtomicU64::new(0);
 static BUSY_ON_CHANGE: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+
+/// The newest profile block of the card this process opened, until its parent took it. Empty: the
+/// request it was about is over.
+static FORWARD: Mutex<Option<String>> = Mutex::new(None);
+
+/// The block a worker sends its parent, if there is a newer one than it sent last.
+pub(crate) fn forward_profile() -> Option<String> {
+    FORWARD.lock().unwrap().take()
+}
 
 fn wall_now_s() -> f64 {
     SystemTime::now()
@@ -411,6 +423,8 @@ struct Shared {
     write_files: bool,
     sink: Mutex<Option<LaunchSink>>,
     model: Mutex<Option<Box<dyn LaunchModel>>>,
+    /// Counts what the card does, where this process opened it. Taken before `state`.
+    meter: Mutex<Option<Meter>>,
     write_lock: Mutex<()>,
     /// The writer thread's mailbox.
     wake: (Mutex<Wake>, Condvar),
@@ -523,6 +537,7 @@ impl LiveReporter {
                 write_files: false,
                 sink: Mutex::new(None),
                 model: Mutex::new(None),
+                meter: Mutex::new(None),
                 write_lock: Mutex::new(()),
                 wake: (Mutex::new(Wake::default()), Condvar::new()),
                 has_writer: AtomicBool::new(false),
@@ -592,11 +607,23 @@ impl LiveReporter {
         Arc::clone(&dev.live)
     }
 
-    /// Direct workers start this after verifying their grant, before opening SCAL.
+    /// Direct workers start this after verifying their grant, before opening SCAL. It counts what
+    /// the card does for its requests, also where nobody reads its records: the server shows it.
     pub(crate) fn for_active_device(model: &Path) -> Self {
-        let live = Self::for_device_open();
+        let mut live = Self::for_device_open();
+        if live.shared.is_none() {
+            live = Self::in_memory("gaudium-rust", env!("CARGO_PKG_VERSION"), "engine");
+        }
         live.preparing(model);
+        live.count_with(Meter::of_this_card());
         live
+    }
+
+    fn count_with(&self, meter: Meter) {
+        if let Some(s) = &self.shared {
+            *s.meter.lock().unwrap() = Some(meter);
+            s.state.lock().unwrap().timeline.counting(None);
+        }
     }
 
     fn device_in(site: &Path, job: Option<PathBuf>, production: bool) -> Self {
@@ -680,6 +707,7 @@ impl LiveReporter {
             write_files: true,
             sink: Mutex::new(None),
             model: Mutex::new(None),
+            meter: Mutex::new(None),
             write_lock: Mutex::new(()),
             wake: (Mutex::new(Wake::default()), Condvar::new()),
             has_writer: AtomicBool::new(false),
@@ -881,10 +909,11 @@ impl LiveReporter {
                     st.notes = n;
                 }
                 st.t_begin_s = st.origin.elapsed().as_secs_f64();
-                st.profile.clear();
+                st.clear_profile();
                 st.samples.clear();
                 st.on_begin_request(has_notes);
             }
+            s.count(Report::Begin);
             request_write(s, true);
         }
     }
@@ -906,7 +935,7 @@ impl LiveReporter {
                     st.prefill_done = 0;
                     st.t_begin_s = st.origin.elapsed().as_secs_f64();
                     st.timeline.reset();
-                    st.profile.clear();
+                    st.clear_profile();
                     st.req_seq += 1;
                 }
                 st.prompt_tokens = Some(st.prompt_tokens.unwrap_or(0) + prompt);
@@ -963,9 +992,22 @@ impl LiveReporter {
         st.gen_tokens += 1;
         st.ttft_ms = Some(ttft_ms);
         st.phase = "decode".into();
+        // the step that made this token is another lane's too, and ends when the engine reports it
+        let step = st.t_prev_tokens.filter(|_| live_profile::marked());
         st.on_first_token(t);
+        st.t_prev_tokens = step.or(Some(t));
         drop(st);
         request_write(s, true);
+    }
+
+    /// What the card ran since the last step decoded nothing: the next step begins here.
+    // TODO(rusty-bends-overhaul): a step's time and its parts begin at the same moment.
+    pub(crate) fn no_step(&self) {
+        let Some(s) = &self.shared else { return };
+        let mut st = s.state.lock().unwrap();
+        live_profile::begin_steps();
+        let t = st.origin.elapsed().as_secs_f64();
+        st.t_prev_tokens = st.t_prev_tokens.map(|_| t);
     }
 
     pub fn set_cached(&self, cached_tokens: u64) {
@@ -984,6 +1026,8 @@ impl LiveReporter {
 
     pub fn first_token(&self, ttft_ms: Option<f64>, tokens: u64) {
         if let Some(s) = &self.shared {
+            s.count(Report::First);
+            live_profile::begin_steps();
             let ev = {
                 let mut st = s.state.lock().unwrap();
                 let t = st.origin.elapsed().as_secs_f64();
@@ -1117,6 +1161,7 @@ impl LiveReporter {
                 None
             }
         };
+        s.count(Report::Step);
         let (due, ev) = {
             let mut st = s.state.lock().unwrap();
             let t = st.origin.elapsed().as_secs_f64();
@@ -1218,11 +1263,7 @@ impl LiveReporter {
     }
 
     pub fn end_request(&self) {
-        if let Some(s) = &self.shared {
-            s.state.lock().unwrap().phase = "idle".to_string();
-            s.state.lock().unwrap().on_end_request("done");
-            request_write(s, true);
-        }
+        self.end_request_with("done");
     }
 
     /// Like `end_request`, recording how the request ended (`"done"`, `"cancelled"`, `"error"`,
@@ -1230,6 +1271,7 @@ impl LiveReporter {
     /// request (normal end, cancellation, error return), after the last launch is synchronised.
     pub fn end_request_with(&self, outcome: &str) {
         if let Some(s) = &self.shared {
+            s.count(Report::End);
             {
                 let mut st = s.state.lock().unwrap();
                 st.phase = "idle".to_string();
@@ -1254,6 +1296,7 @@ impl LiveReporter {
     /// from the call times. Written at most once per second.
     pub fn prefill_progress(&self, done_tokens: u64) {
         let Some(s) = &self.shared else { return };
+        s.count_rows(done_tokens);
         let (first, ev) = {
             let mut st = s.state.lock().unwrap();
             let t = st.origin.elapsed().as_secs_f64();
@@ -1276,6 +1319,7 @@ impl LiveReporter {
     ) {
         let Some(s) = &self.shared else { return };
         let tr = cached_traffic(s, key | PREFILL_KEY_BIT, build);
+        s.count_rows(done_tokens);
         let (first, ev) = {
             let mut st = s.state.lock().unwrap();
             let t = st.origin.elapsed().as_secs_f64();
@@ -1458,6 +1502,34 @@ impl ProfileHandle {
     }
 }
 
+impl Shared {
+    /// Tells the meter what the engine reports, and the profile what the card counted by then.
+    fn count(&self, report: Report) {
+        let mut meter = self.meter.lock().unwrap();
+        let Some(m) = &mut *meter else { return };
+        let done = m.at(report);
+        let tl = &mut self.state.lock().unwrap().timeline;
+        tl.counting(m.refused());
+        if let Some(c) = done {
+            // the prompt's window ends with the first token; one without work is nobody's
+            if c.steps + c.tiles > 0 || report == Report::First {
+                tl.counted(c.steps > 0, c);
+            }
+        }
+    }
+
+    /// [`Self::count`] for prompt rows, if the current lane's cursor moves to `done`.
+    fn count_rows(&self, done: u64) {
+        let at = {
+            let st = self.state.lock().unwrap();
+            st.lanes.as_ref().map_or(st.prefill_done, |l| l.cursors.get(&l.current).copied().unwrap_or(0))
+        };
+        if done > at {
+            self.count(Report::Tile);
+        }
+    }
+}
+
 /// Hands one launch event to the registered sink, outside the state lock.
 fn notify(s: &Shared, ev: &LaunchEvent) {
     if let Some(f) = s.sink.lock().unwrap().as_mut() {
@@ -1592,8 +1664,25 @@ impl State {
         self.t_prev_tokens = None;
         self.cur_traffic = None;
         self.timeline.reset();
-        self.profile_auto = false;
+        self.profile_auto = self.timeline.counts();
         self.launch_log.clear();
+    }
+
+    fn clear_profile(&mut self) {
+        self.profile.clear();
+        if self.timeline.counts() {
+            *FORWARD.lock().unwrap() = Some(String::new());
+        }
+    }
+
+    /// Rebuilds the profile block, if it is due.
+    fn refresh_profile(&mut self, t: f64, phase: &str) {
+        if self.timeline.refresh(t, phase) {
+            self.profile = self.timeline.block_str().to_string();
+            if self.timeline.counts() {
+                *FORWARD.lock().unwrap() = Some(self.profile.clone());
+            }
+        }
     }
 
     /// Returns whether this is the request's first progress report (written at once).
@@ -1634,9 +1723,7 @@ impl State {
         if self.profile_auto {
             // running prefill entry of the profile block: modelled bytes so far / time so far
             self.timeline.prefill_running(run_dt * 1e3);
-            if self.timeline.refresh(t, "prefill") {
-                self.profile = self.timeline.block_str().to_string();
-            }
+            self.refresh_profile(t, "prefill");
         }
         first
     }
@@ -1659,14 +1746,15 @@ impl State {
         if self.profile_auto {
             let ms = if mixed { (t - self.t_begin_s) * 1e3 } else { self.ttft_ms.unwrap_or(0.0) };
             self.timeline.prefill_done(ms);
-            self.timeline.refresh(t, "decode");
-            self.profile = self.timeline.block_str().to_string();
+            self.refresh_profile(t, "decode");
             // the first decode launch replaces the prefill-only block at once
             self.timeline.invalidate();
         }
     }
 
     fn on_step(&mut self, t: f64) {
+        let parts = live_profile::end_step();
+        let traffic = self.cur_traffic.as_ref().map(|c| Arc::clone(&c.1));
         if let Some(tb) = self.t_launch_begin.take() {
             let ts = self.t_launch_submitted.take().unwrap_or(tb);
             let prev = self.t_prev_tokens;
@@ -1684,13 +1772,13 @@ impl State {
                 launch_us: (ts - tb) * 1e6,
                 wait_ms: ((t - wait_start) * 1e3).max(0.0),
                 marked: true,
-                traffic: self.cur_traffic.as_ref().map(|c| Arc::clone(&c.1)),
+                parts,
+                traffic,
             });
-            if self.timeline.refresh(t, "decode") {
-                self.profile = self.timeline.block_str().to_string();
-            }
-        } else if let (Some(prev), Some(cur)) = (self.t_prev_tokens, self.cur_traffic.as_ref()) {
-            // no launch marks: the token inter-arrival time is the only timing of this launch
+            self.refresh_profile(t, "decode");
+        } else if let Some(prev) = self.t_prev_tokens.filter(|_| traffic.is_some() || self.timeline.counts()) {
+            // no launch marks: the token inter-arrival time is the only timing of this launch,
+            // beside the parts its engine marked
             self.timeline.add(LaunchSample {
                 t_s: t,
                 wall_ms: (t - prev) * 1e3,
@@ -1700,16 +1788,20 @@ impl State {
                 launch_us: 0.0,
                 wait_ms: 0.0,
                 marked: false,
-                traffic: Some(Arc::clone(&cur.1)),
+                parts,
+                traffic,
             });
-            if self.timeline.refresh(t, "decode") {
-                self.profile = self.timeline.block_str().to_string();
-            }
+            self.refresh_profile(t, "decode");
         }
         self.t_prev_tokens = Some(t);
     }
 
     fn on_end_request(&mut self, outcome: &str) {
+        if self.timeline.counts() {
+            // from here on the block is about the whole reply, not its last second
+            self.timeline.finish();
+            self.refresh_profile(self.origin.elapsed().as_secs_f64(), "decode");
+        }
         self.outcome = outcome.to_string();
         self.t_launch_begin = None;
         self.t_launch_submitted = None;
@@ -3251,6 +3343,83 @@ mod tests {
             .unwrap();
         assert!((gb - 11.0 / 4.0).abs() < 1e-6, "gb_per_step {gb}");
         assert_eq!(h.request_summary().unwrap().gen_tokens, 8);
+    }
+
+    /// The process's one slot for the block that crosses to its server, empty, for one test at a time.
+    fn slot() -> std::sync::MutexGuard<'static, ()> {
+        static SLOT: Mutex<()> = Mutex::new(());
+        let slot = SLOT.lock().unwrap_or_else(|e| e.into_inner());
+        forward_profile();
+        slot
+    }
+
+    #[test]
+    fn a_reporter_that_opened_its_card_forwards_a_block_with_what_it_measured_or_why_not() {
+        let _slot = slot();
+        let rep = LiveReporter::in_memory("gaudium-rust", "v0.1", "engine");
+        rep.begin_request(5, "drafting", "");
+        rep.first_token(Some(1.0), 1);
+        rep.step(1, 0, 0);
+        rep.end_request();
+        assert_eq!((forward_profile(), rep.profile_snapshot()), (None, None), "this one did not open a card");
+        // (nor did this one, on a test host: its card's place says so)
+        rep.count_with(Meter::of_this_card());
+        for _ in 0..2 {
+            rep.begin_request(5, "drafting", "");
+            assert_eq!(forward_profile().as_deref(), Some(""), "the block of the request before is gone");
+            rep.prefill_progress(5);
+            rep.first_token(Some(1.0), 1);
+            live_profile::part(live_profile::Phase::Verify);
+            std::thread::sleep(Duration::from_millis(2));
+            live_profile::part(live_profile::Phase::Other);
+            rep.step(3, 7, 2);
+            rep.end_request();
+            let block = forward_profile().unwrap();
+            assert_eq!((forward_profile(), rep.profile_snapshot().as_ref()), (None, Some(&block)));
+            let v = json::parse_json(&block).unwrap();
+            assert!(v.get("hbm_why").and_then(|x| x.as_str()).unwrap().contains("one card"));
+            let ms = |k: &str| v.get("split_ms").unwrap().get(k).and_then(|x| x.as_f64()).unwrap();
+            assert!(ms("verify") >= 2.0 && ms("drafts") == 0.0);
+            assert_eq!(v.get("window_steps").and_then(|x| x.as_u64()), Some(1));
+        }
+    }
+
+    #[test]
+    fn a_lane_that_joins_ends_no_step_of_the_others() {
+        use live_profile::{part, Phase};
+        let _slot = slot();
+        let rep = LiveReporter::in_memory("gaudium-rust", "v0.1", "engine");
+        rep.count_with(Meter::of_this_card());
+        let run = |ms| {
+            part(Phase::Verify);
+            thread::sleep(Duration::from_millis(ms));
+            part(Phase::Other);
+        };
+        let steps = || {
+            let v = json::parse_json(&rep.profile_handle().final_snapshot().unwrap()).unwrap();
+            let ms = |v: &json::JsonValue, k: &str| v.get(k).and_then(|x| x.as_f64()).unwrap();
+            (ms(&v, "window_steps"), ms(&v, "step_ms"), ms(v.get("split_ms").unwrap(), "verify"))
+        };
+        rep.begin_lane(0, 8, "draft", true);
+        run(1);
+        rep.prefill_progress(8);
+        rep.lane_first(1.0);
+        rep.no_step();
+        // the second lane's prompt is read, and its first token made, in a step of the first
+        rep.begin_lane(1, 4, "draft", false);
+        run(20);
+        rep.prefill_progress(4);
+        rep.lane_first(20.0);
+        rep.step(1, 0, 0);
+        let (n, step, verify) = steps();
+        assert!(n == 1.0 && verify >= 20.0 && step > 0.99 * verify, "{step} {verify}");
+        // the first lane has ended: the rows of a third one's prompt are no decode step
+        run(200);
+        rep.no_step();
+        run(20);
+        rep.step(1, 0, 0);
+        let (n, step, verify) = steps();
+        assert!(n == 2.0 && step < 100.0 && verify < 100.0 && step > 0.99 * verify, "{step} {verify}");
     }
 
     #[test]

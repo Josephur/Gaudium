@@ -6,6 +6,7 @@
 //! and writes. Nothing here depends on a model name; widths, head counts and expert formats come
 //! from the checkpoint's description.
 
+pub(crate) mod banks;
 pub(crate) mod bind;
 pub mod cli;
 pub(crate) mod fuse;
@@ -14,17 +15,18 @@ pub(crate) mod lower;
 pub(crate) mod plan;
 pub(crate) mod program;
 pub(crate) mod prompt;
+pub(crate) mod reuse;
 pub(crate) mod runtime;
-pub(crate) mod share;
 pub mod worker;
 
 #[cfg(test)]
 mod tests {
     use super::runtime::{self, PromptKey};
-    use super::{bind, kernels, lower, plan, program, share};
+    use super::{bind, kernels, lower, plan, program};
+    use crate::engine::direct_experts::{pieces, routes::{Routes, ROUTE_ARENA}, Step};
     use crate::engine::inkling2::{
         build_embed_graph, build_final_graph, build_head_graph, packer::IkExpertFmt, tests::mini,
-        try_build_app_graph, try_build_step_graph, IkDims, IK_CHUNK, IK_MAX_PREFILL_TILE,
+        try_build_app_graph, try_build_step_graph, IkDims, IK_CHUNK,
     };
     use crate::synapse::graph::GraphBuilder;
     use g2cf_exec::{arena::Arena, packets::dag::Operation, tpc::Operand};
@@ -32,7 +34,7 @@ mod tests {
 
     fn routed(rows: u64) -> IkDims {
         let fmts = (0..24).map(|l| if l % 6 == 5 { IkExpertFmt::W8 } else { IkExpertFmt::W4 }).collect();
-        IkDims::from_spec(&mini(), rows).unwrap().with_routed(true, fmts)
+        IkDims::from_spec(&mini(), rows).unwrap().with_routed(true, fmts).with_pieces()
     }
 
     #[derive(Default, Debug)]
@@ -91,6 +93,14 @@ mod tests {
                         c.tiles += u64::from(tiles);
                     }
                 }
+                lower::Work::Experts(e) => {
+                    let storage = arena.persistent(1 << 20, bind::ALIGN).unwrap();
+                    let steps = e.steps(op, &spans, storage, 0).unwrap();
+                    assert_eq!(steps.len(), e.pass.steps());
+                    c.tpc += steps.iter().filter(|(s, _)| matches!(s, Step::Kernel(..))).count();
+                    c.mme += steps.iter().filter(|(s, _)| matches!(s, Step::Routed(..))).count();
+                    c.tiles += u64::from(e.pass.descriptors());
+                }
             }
         }
         let edges = bind::edges(l, &spans).unwrap();
@@ -101,8 +111,8 @@ mod tests {
 
     #[test]
     fn the_mini_decode_step_lowers_whole() {
-        let d = routed(1);
-        for nch in [1, 4] {
+        for (nch, fp8) in [(1, false), (4, false), (1, true)] {
+            let d = routed(1).with_fp8_banks(fp8);
             let g = try_build_step_graph(&d, nch * IK_CHUNK, nch, 1, &[]).unwrap();
             check(&g);
             let c = check_lowered(&plan::step_lower(&g).unwrap());
@@ -135,14 +145,15 @@ mod tests {
 
     #[test]
     fn the_mini_prompt_graphs_lower_whole() {
-        let t = IK_MAX_PREFILL_TILE;
-        let d = routed(t);
-        for g in [build_embed_graph(&d, t, &[]), build_final_graph(&d, t, &[]), build_head_graph(&d, &[])] {
-            eprintln!("{}: {:?}", g.recipe_name(), check(&g));
-        }
-        for kind in d.kinds() {
-            let g = try_build_app_graph(&d, kind, t, 4 * IK_CHUNK, 4, &[]).unwrap();
-            eprintln!("{}: {:?}", g.recipe_name(), check(&g));
+        for (t, fp8) in [(256, false), (plan::MAX_TILE, false), (plan::MAX_TILE, true)] {
+            let d = routed(t).with_fp8_banks(fp8);
+            for g in [build_embed_graph(&d, t, &[]), build_final_graph(&d, t, &[]), build_head_graph(&d, &[])] {
+                eprintln!("{}: {:?}", g.recipe_name(), check(&g));
+            }
+            for kind in d.kinds() {
+                let g = try_build_app_graph(&d, kind, t, 4 * IK_CHUNK, 4, &[]).unwrap();
+                eprintln!("{}: {:?}", g.recipe_name(), check(&g));
+            }
         }
     }
 
@@ -151,110 +162,144 @@ mod tests {
     /// launches bound as the session binds them.
     #[test]
     fn the_mini_step_programs_pass_the_dag_checks() {
-        use crate::engine::{direct_abi::TableTexts, direct_list};
+        use crate::engine::direct_abi::TableTexts;
         use g2cf_exec::{
-            packets::dag::Dag,
-            tpc::{Cache, KERNEL_BYTES},
+            arena::Span,
+            packets::{
+                dag::{CompactOwner, Dag, Node},
+                SyncPool,
+            },
+            tpc::{Cache, KernelSpec, KERNEL_BYTES},
         };
         let Some(dir) = std::env::var_os("GAUDIUM_KERNELS") else {
             eprintln!("skipped: set GAUDIUM_KERNELS to a directory of built kernel objects");
             return;
         };
-        let texts = TableTexts::load(&kernels::DEFS, std::path::Path::new(&dir)).unwrap();
-        let auth = texts.authenticated().unwrap();
+        let dir = std::path::Path::new(&dir);
+        let read = TableTexts::load(&kernels::DEFS, dir).unwrap();
+        let auth = read.authenticated().unwrap();
+        let passes = pieces::texts(dir).unwrap();
         // A text that reads the H6 tables binds only in a session that installed them: off the
         // card the summing text stands in for it with the same operands (the checks here see
         // only the tensors).
         let sum = &kernels::DEFS[kernels::K::Sum as usize];
-        let sum_text = std::fs::read(std::path::Path::new(&dir).join(sum.file)).unwrap();
-        let stand_in: Vec<_> = kernels::DEFS
+        let sum_text = std::fs::read(dir.join(sum.file)).unwrap();
+        let stand_in = |spec: KernelSpec<'static>| {
+            KernelSpec { text_sha384: sum.pin, ..spec }.authenticate(g2cf_exec::kernel::Kernel::elf(&sum_text, ".text").unwrap()).unwrap()
+        };
+        let table: Vec<_> = kernels::DEFS
             .iter()
-            .zip(&auth)
+            .zip(auth)
             .map(|(def, a)| {
-                a.needs_h6().then(|| {
-                    g2cf_exec::tpc::KernelSpec {
-                        text_sha384: sum.pin,
-                        operands: def.operands,
-                        scalar_words: def.scalars,
-                        validate: def.validate,
-                    }
-                    .authenticate(g2cf_exec::kernel::Kernel::elf(&sum_text, ".text").unwrap())
-                    .unwrap()
-                })
+                let spec = KernelSpec { text_sha384: def.pin, operands: def.operands, scalar_words: def.scalars, validate: def.validate };
+                if a.needs_h6() { stand_in(spec) } else { a }
             })
             .collect();
-        for max_ctx in [1, 4, 16, 256].map(|n| n * IK_CHUNK) {
-            let mut d = routed(1);
+        let experts: Vec<_> = passes
+            .pinned
+            .iter()
+            .map(|&(p, words)| {
+                let a = p.authenticate(&passes.files[p.file], words).unwrap();
+                if a.needs_h6() { stand_in(p.spec) } else { a }
+            })
+            .collect();
+        let texts: Vec<_> = table.iter().chain(&experts).collect();
+        let window = |code: Span, i: usize| code.subspan(i as u64 * KERNEL_BYTES, KERNEL_BYTES).unwrap();
+        // The texts and the command pages, apart from the data as in a session.
+        let code = Arena::hbm(0x1001_60f8_0000_0000, texts.len() as u64 * KERNEL_BYTES).unwrap().backing();
+        let commands = Arena::hbm(0x1001_60fc_5000_0000, 64 << 20).unwrap().backing();
+        // The route words and the run table, in one window beside the data.
+        let mut control = Arena::hbm(0x1001_60f0_0000_0000, 64 << 20).unwrap();
+        let words = control.persistent(ROUTE_ARENA, 4096).unwrap();
+        let owner = CompactOwner { table: control.persistent(512 << 10, 4096).unwrap(), depth: 128, caps: g2cf_proto::mme_indirect::CAP_ALL };
+        // A program without experts is one completion window, whose group is 128 deep; one with
+        // experts reads its route words in the order the session issues its products.
+        let completes = |nodes: &[Node], buffers: &[Span], what: &str| {
+            let staged: Vec<_> = texts.iter().enumerate().map(|(i, &k)| (window(code, i), k)).collect();
+            let pool = SyncPool::new(0x1000_007f_fc10_0000, 512, 8, 640, 24).unwrap();
+            if nodes.iter().any(|n| matches!(n.op, Operation::CompactMme(_))) {
+                let dag = Dag::new_tiled_mixed_routed(nodes, buffers, commands, &staged, &pool, owner).unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert!(dag.window_increments().iter().all(|&n| n < 128), "{what}");
+                return;
+            }
+            let dag = Dag::new_tiled_mixed_pipeline(nodes, buffers, commands, &staged, &pool).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert!(dag.increments() < 128, "{what}: {} completions", dag.increments());
+        };
+        // Builds every launch over `buffers`.
+        let host = |buffers: &[Span], op: &lower::Op, launch: program::Launch<'_>| -> Result<Operation, String> {
+            let (i, t, scalars, space) = match launch {
+                program::Launch::Table(call, t) => (call.kernel as usize, t, call.scalars.clone(), call.space),
+                program::Launch::Expert(Step::Routed(train, _)) => return Ok(Operation::CompactMme(train)),
+                program::Launch::Expert(Step::Kernel(p, t, scalars)) => {
+                    let slot = passes.slot(p, pieces::published(p.file)).ok_or("a program of the pass is not listed")?;
+                    (table.len() + slot, t, scalars, p.space)
+                }
+            };
+            texts[i].launch(buffers, window(code, i), &t, &scalars, space, Cache::Prefetch).map(Operation::Tpc).map_err(|e| format!("{}: {e:?}", op.node))
+        };
+        // Word `n` of the program's table belongs to matrix descriptor `n`, plain ones included.
+        let in_place = |nodes: &[Node]| {
+            let (mut before, mut table) = (0u64, None);
+            for n in nodes {
+                match &n.op {
+                    Operation::CompactMme(t) => {
+                        let first = t.routes().address() - 4 * before;
+                        assert_eq!(*table.get_or_insert(first), first);
+                        before += u64::from(t.slots());
+                    }
+                    o => before += u64::from(lower::tiles(o)),
+                }
+            }
+        };
+        for (max_ctx, fp8) in [(1, false), (4, false), (16, false), (256, false), (4, true)].map(|(n, fp8)| (n * IK_CHUNK, fp8)) {
+            let mut d = routed(1).with_fp8_banks(fp8);
             d.chunk = plan::chunk_rows(&d, max_ctx);
             let nch = plan::chunks(&d, max_ctx);
             let g = try_build_step_graph(&d, max_ctx, nch, 1, &[]).unwrap();
             let l = plan::step_lower(&g).unwrap();
             let mut arena = Arena::hbm(0x1001_6000_0000_0000, 96 << 30).unwrap();
-            let code = arena.persistent(KERNEL_BYTES, KERNEL_BYTES).unwrap();
             let mut persistent = BTreeMap::new();
             for b in l.buffers.iter().filter(|b| b.persistent) {
                 persistent.insert(b.name.clone(), arena.persistent(b.bytes, bind::ALIGN).unwrap());
             }
             let area = arena.persistent(bind::ALIGN, bind::ALIGN).unwrap();
-            let buffers = [arena.backing()];
+            let buffers = [arena.backing(), words];
             let spans = bind::spans(&l, &persistent, area).unwrap();
             let edges = bind::edges(&l, &spans).unwrap();
+            let mut routes = Routes::new(words);
             let ps = program::programs(&l, &spans).unwrap();
             for p in &ps {
-                let nodes = program::nodes(&l, &spans, &edges, p, &mut |op, call, t| {
-                    let k = call.kernel as usize;
-                    stand_in[k]
-                        .as_ref()
-                        .unwrap_or(&auth[k])
-                        .launch(&buffers, code, t, &call.scalars, call.space, Cache::Prefetch)
-                        .map(Operation::Tpc)
-                        .map_err(|e| format!("{}: {e:?}", op.node))
-                })
-                .unwrap();
+                let (_, at) = program::place(&l, &spans, p, &mut routes).unwrap();
+                let nodes = program::nodes(&l, &spans, &edges, p, at, &mut |op, launch| host(&[buffers[0], words, code], op, launch)).unwrap();
+                assert_eq!(nodes.len(), p.nodes);
+                in_place(&nodes);
                 let n = nodes.len();
-                let nodes = Dag::with_tiled_reuse(nodes, &buffers, &p.reuse)
-                    .unwrap_or_else(|e| panic!("step nch={nch} ops {:?} ({n} nodes): {e:?}", p.ops));
-                // The list schedule's order: the constructor finds the same waits in it.
-                let times = program::times(&l, &spans, p).unwrap();
-                let t = std::time::Instant::now();
-                let order = direct_list::choose(&nodes, &times).unwrap().expect("a better order");
-                let took = t.elapsed();
-                let graph: Vec<usize> = (0..n).collect();
-                let est = |o: &[usize]| direct_list::estimate(&nodes, &times, o).unwrap() as f64 / 1e4;
-                eprintln!("step nch={nch} ops {:?}: modelled {:.2} ms in the graph's order, {:.2} listed, chosen in {took:?}", p.ops, est(&graph), est(&order));
-                assert!(est(&order) < est(&graph));
-                let (listed, _) = direct_list::reissue(nodes, &times, &order).unwrap();
-                let waits: Vec<Vec<usize>> = listed.iter().map(|n| n.after.clone()).collect();
-                let checked = Dag::with_tiled_dependencies(listed, &buffers).unwrap();
-                assert!(checked.iter().zip(&waits).all(|(n, w)| {
-                    let mut got = n.after.clone();
-                    got.sort_unstable();
-                    got == *w
-                }));
+                let nodes = Dag::with_tiled_dependencies(nodes, &buffers).unwrap_or_else(|e| panic!("step nch={nch} ops {:?} ({n} nodes): {e:?}", p.ops));
+                completes(&nodes, &buffers, "step");
             }
             eprintln!(
-                "step nch={nch}: {} programs, nodes {:?}, rewrites {:?}",
+                "step nch={nch}: {} programs, nodes {:?}, {} bytes of route words",
                 ps.len(),
                 ps.iter().map(|p| p.nodes).collect::<Vec<_>>(),
-                ps.iter().map(|p| p.reuse.len()).collect::<Vec<_>>()
+                routes.taken()
             );
         }
         // Every prompt graph use, bound as the runtime binds it: the plan's named buffers and the
         // tile's rows.
-        for max_ctx in [4 * IK_CHUNK, 256 * IK_CHUNK] {
-            let mut d = routed(256);
+        for (max_ctx, fp8) in [(4 * IK_CHUNK, false), (256 * IK_CHUNK, false), (4 * IK_CHUNK, true)] {
+            let mut d = routed(plan::MAX_TILE).with_fp8_banks(fp8);
             d.chunk = plan::chunk_rows(&d, max_ctx);
             let widest = plan::chunks(&d, max_ctx);
             let p = plan::fit(&d, max_ctx, u64::MAX).unwrap();
             let mut arena = Arena::hbm(0x1001_6000_0000_0000, 96 << 30).unwrap();
-            let code = arena.persistent(KERNEL_BYTES, KERNEL_BYTES).unwrap();
             let bufs: BTreeMap<String, _> =
                 p.buffers.iter().map(|(n, &b)| (n.clone(), arena.persistent(b, bind::ALIGN).unwrap())).collect();
             let rows = runtime::Rows::carve(&d, p.tile, &mut |b| arena.persistent(b, bind::ALIGN).map_err(|e| e.to_string()))
                 .unwrap();
             let scratch = arena.persistent(p.scratch, bind::ALIGN).unwrap();
-            let buffers = [arena.backing()];
-            let mut keys = vec![PromptKey::Embed(256), PromptKey::Embed(8), PromptKey::Final(256), PromptKey::Head(255)];
+            let mut routes = Routes::new(words);
+            let buffers = [arena.backing(), words];
+            let mut keys = vec![PromptKey::Embed(plan::MAX_TILE), PromptKey::Embed(8), PromptKey::Final(plan::MAX_TILE), PromptKey::Head(255)];
             for a in 0..d.n_apps {
                 for (t, nch) in [(p.tile, 1), (8, widest)] {
                     keys.push(PromptKey::App(a, t, if d.apps[a].sliding { 0 } else { nch }));
@@ -266,34 +311,25 @@ mod tests {
                 keys.push(PromptKey::App(global, t, plan::tile_chunks(&d, t, max_ctx)));
             }
             let mut most = 0;
-            let mut shared = std::collections::BTreeSet::new();
             for key in keys {
                 let (l, what) = runtime::prompt_graph(&d, max_ctx, key).unwrap();
                 let names = runtime::prompt_names(&rows, &bufs, &d, key, &l).unwrap();
                 let spans = bind::spans(&l, &names, scratch).unwrap();
                 let edges = bind::edges(&l, &spans).unwrap();
                 for prog in program::programs(&l, &spans).unwrap() {
-                    let nodes = program::nodes(&l, &spans, &edges, &prog, &mut |op, call, t| {
-                        let k = call.kernel as usize;
-                        stand_in[k]
-                            .as_ref()
-                            .unwrap_or(&auth[k])
-                            .launch(&buffers, code, t, &call.scalars, call.space, Cache::Prefetch)
-                            .map(Operation::Tpc)
-                            .map_err(|e| format!("{}: {e:?}", op.node))
-                    })
-                    .unwrap();
+                    let (_, at) = program::place(&l, &spans, &prog, &mut routes).unwrap();
+                    let nodes = program::nodes(&l, &spans, &edges, &prog, at, &mut |op, launch| host(&[buffers[0], words, code], op, launch)).unwrap();
+                    in_place(&nodes);
                     most = most.max(nodes.len());
-                    if share::is_shared(&l, &prog.ops) {
-                        shared.insert(share::content(&l, &spans, &edges, &prog));
-                    }
-                    Dag::with_tiled_reuse(nodes, &buffers, &prog.reuse).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                    let nodes = Dag::with_tiled_dependencies(nodes, &buffers).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                    completes(&nodes, &buffers, &what);
                 }
             }
-            // The expert products of every application of a tile are one program (the attention of a
-            // wide context is another).
-            eprintln!("prompt graphs at {max_ctx}: at most {most} nodes in a program, {} shared programs", shared.len());
-            assert!(!shared.is_empty());
+            eprintln!(
+                "prompt graphs at {max_ctx}, {}-row tiles: at most {most} nodes in a program, {} bytes of route words",
+                p.tile,
+                routes.taken()
+            );
         }
     }
 }

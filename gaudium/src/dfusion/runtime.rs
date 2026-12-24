@@ -476,10 +476,10 @@ impl Runtime {
         let vocab = u32::try_from(model.vocab).map_err(|_| "DFusion vocabulary too large")?;
         // Bind the effective precision across CLI and server. DSpine's
         // descriptor has already required a matching draft precision.
-        let resolved = match cfg.precision {
-            WeightPrecision::Auto if model.fp8_quantized => WeightPrecision::Fp8,
-            WeightPrecision::Auto => WeightPrecision::Bf16,
-            explicit => explicit,
+        let resolved = match cfg.precision.of_checkpoint(&model) {
+            // (the graph engine runs the rest of an FP8 release of Qwen4 in FP8 too)
+            WeightPrecision::HybridMoeFp8 if !direct && cfg.precision == WeightPrecision::Auto => WeightPrecision::Fp8,
+            format => format,
         };
         // The final field identifies an independent draft readout, if any.
         let readout = if direct && kind != Backend::DSpine {

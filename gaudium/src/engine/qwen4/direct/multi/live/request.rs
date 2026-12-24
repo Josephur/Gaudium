@@ -10,6 +10,7 @@ use super::*;
 use crate::{
     core::budget::SequenceBudget,
     engine::{GenParams, GenReport},
+    live_profile::{during, part, Phase},
 };
 
 mod lookup;
@@ -472,6 +473,9 @@ impl Resident<'_, '_> {
         };
         // From here on the request ends the kept positions' table: finished, stopped or failed.
         let kept = &mut self.kept;
+        // (every launch waits for the card, and a readout beside one reads rows of its own, so nothing
+        // of an earlier request works in the workspace of the steps or is still to be read there)
+        s.room.request();
         // a loaded drafter reads the prompt too, so a later request can take the state behind it
         let primed = flash.is_none() || k > 0;
         let (plan, restored) = kept.begin(s, prompt, &ids, params.cache_prompt, primed)?;
@@ -546,17 +550,17 @@ impl Resident<'_, '_> {
                     })?
                 {
                     if single && hit.meta.match_end + hit.tokens.len() > prompt.len() {
-                        let draft = draft.propose(s, lane, r, n, prime, false, false)?;
+                        let draft = draft.propose(s, lane, r, n, prime, false)?;
                         return Ok(Proposal::Competing(draft, hit));
                     }
                     // Refresh the drafter KV from committed rows. A lookup hit
                     // supplies its own width and never reads the stale scores.
-                    draft.propose(s, lane, r, n, prime, true, false)?;
+                    draft.propose(s, lane, r, n, prime, true)?;
                     return Ok(Proposal::Lookup(hit));
                 }
             }
             Ok(Proposal::Drafter(
-                draft.propose(s, lane, r, n, prime, false, false)?,
+                draft.propose(s, lane, r, n, prime, false)?,
             ))
         };
         while lane.pos < prompt.len() {
@@ -603,7 +607,7 @@ impl Resident<'_, '_> {
                 let whole = eligible && !crate::signals::term_requested();
                 if whole {
                     if let Some(draft) = flash {
-                        draft.propose(s, &lane, &r, n, true, true, false)?;
+                        draft.propose(s, &lane, &r, n, true, true)?;
                     }
                     lane.advance(&input, n, committed_gdn)?;
                     s.settle(&mut lane, input.len(), committed_gdn)?;
@@ -632,7 +636,7 @@ impl Resident<'_, '_> {
                         && !cancelled())))
             {
                 if !last {
-                    draft.propose(s, &lane, &r, n, true, true, false)?;
+                    draft.propose(s, &lane, &r, n, true, true)?;
                 } else {
                     pending_proposal = propose_next(s, &lane, &r, n, true, anchor, committed, budget.remaining() - 1, &mut lookup)?;
                 }
@@ -756,6 +760,7 @@ impl Resident<'_, '_> {
             let mut r = match ready.take() {
                 Some(verified) => verified,
                 None => {
+                    part(Phase::Draft);
                     let (inputs, origin) = prepare(
                         s,
                         &lane,
@@ -765,12 +770,15 @@ impl Resident<'_, '_> {
                     )?;
                     next = inputs;
                     active_origin = origin;
+                    part(Phase::Other);
                     if let Some(host) = remote.filter(|_| next.len() > 1) {
                         host.preview(&next.iter().map(|&id| id as u32).collect::<Vec<_>>())?;
                     }
+                    part(Phase::Verify);
                     s.step(&mut lane, &next)?
                 }
             };
+            part(Phase::Readout);
             let block = next.as_slice();
             let t = block.len();
             let block_shortlists = s.extract_shortlists(reader.remote, t)?;
@@ -789,6 +797,7 @@ impl Resident<'_, '_> {
                 report.stopped_by_eos = eos(params, self.spec, id);
                 Ok(Some((id, report.stopped_by_eos || budget.is_exhausted())))
             })?;
+            part(Phase::Other);
             if n == 0 {
                 break;
             }
@@ -833,17 +842,8 @@ impl Resident<'_, '_> {
                 let next_pos = lane.pos + n;
                 let proposed = if width_for_ctx(k, next_pos, lane.limit) > 1 {
                     let anchor = *report.generated_tokens.last().ok_or("no verified anchor")?;
-                    propose_next(
-                        s,
-                        lane,
-                        &r,
-                        n,
-                        false,
-                        anchor,
-                        next_pos,
-                        budget.remaining(),
-                        lookup,
-                    )?
+                    let left = budget.remaining();
+                    during(Phase::Draft, || propose_next(s, lane, &r, n, false, anchor, next_pos, left, lookup))?
                 } else {
                     Proposal::Empty
                 };
@@ -855,8 +855,8 @@ impl Resident<'_, '_> {
                 let computed =
                     host.while_delivering(pending, ids, drafted, insight, |preview| {
                         let proposal = advance(s, &mut lane, &mut lookup)?;
-                        let (inputs, origin) =
-                            prepare(s, &lane, proposal, &report, budget.remaining())?;
+                        let left = budget.remaining();
+                        let (inputs, origin) = during(Phase::Draft, || prepare(s, &lane, proposal, &report, left))?;
                         if inputs.len() > 1 {
                             // A dropped receiver means the parent stopped.
                             if preview
@@ -866,7 +866,7 @@ impl Resident<'_, '_> {
                                 return Ok(None);
                             }
                         }
-                        let verified = s.step(&mut lane, &inputs)?;
+                        let verified = during(Phase::Verify, || s.step(&mut lane, &inputs))?;
                         Ok(Some((inputs, verified, origin)))
                     })?;
                 let Some((inputs, verified, origin)) = computed.flatten() else {

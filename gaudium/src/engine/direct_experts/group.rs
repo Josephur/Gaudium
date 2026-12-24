@@ -1,6 +1,6 @@
 //! Pack the full prompt pass into expert slots before splitting the physical
 //! descriptor lists. Slot counts and assignment order are shared by both products.
-use super::{rows, Layer, Part, Pass, SlotShape, Step, WIDE_BUILDS};
+use super::{rows, Layer, Part, Pass, SlotShape, Step, ROW_LINE, WIDE_BUILDS};
 use crate::engine::direct_abi::{dense, pin, row_box, split, Pinned as Program, CORES, ONE};
 use g2cf_exec::{
     arena::Span,
@@ -18,9 +18,12 @@ pub(crate) const GROUP: &str = "direct_rows_group_gaudi2.o";
 pub(crate) const GROUP_WIDE: &str = "direct_rows_group_wide_gaudi2.o";
 pub(crate) const GROUP_TRIM: &str = "direct_rows_group_trim_gaudi2.o";
 pub(crate) const COMB_PAD: &str = "direct_mcomb_pad_gaudi2.o";
+/// [`GROUP`] for steps in which a row may take the routes of another ([`super::routes_from`]).
+pub(crate) const GROUP_FROM: &str = "direct_rows_group_from_gaudi2.o";
 pub(crate) const COPY: &str = "direct_rows_copy_gaudi2.o";
-const GROUP_WIDE_TEXT_SHA384: [u8; 48] = pin("4d06a5d5da65f52f4e9d71007e93723f086a6dc18675e40a3ad19b48fae8ad1394a4930fa9828aac70d982221035f4fd");
+const GROUP_WIDE_TEXT_SHA384: [u8; 48] = pin("68531f553ff1f3176b71e2bde9fa25017a3668d1d68184d27ac34b9e1fa75ea9d58a1304508b683de5f36244be596971");
 const GROUP_TRIM_TEXT_SHA384: [u8; 48] = pin("f71a58715e3c5be913e7817423546a770451081a75b7e3aef86fa609c6e617e6d24480248910a700ea6c4faaaf67c0d1");
+const GROUP_FROM_TEXT_SHA384: [u8; 48] = pin("9c97b14f06a77a9bdf65df4012521ef80af5809ecced0635ab8e3bf2ba0e5aa2489d147f00e3aa084d50c619274a5029");
 const COMB_PAD_TEXT_SHA384: [u8; 48] = pin("15bc912dd3935ea4ba1dac6e67ed05f50e1aaeb3009ec3688c6b3da998c51ae31b3aa4810839abc327541ae33a6a433f");
 
 /// Single-user T=64 padded-row route trimming: on whenever the T=64 GDN prefill
@@ -76,9 +79,27 @@ fn validate_group(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Resul
     dense(pos, &[8, t], 4)?;
     // (the wide program takes the rows of a slot as its scalar)
     let pass = pass_of(t, s.first().map_or(8, |&rows| rows)).ok_or(PacketError::Job)?;
-    let slots = (pass.lists() * pass.slots.per_list()) as u32;
+    let all = (pass.lists() * pass.slots.per_list()) as u32;
+    // The wide program fills the lists it gets, for a model with fewer experts, and refuses rows
+    // that need more.
+    let slots = if t > 64 { words.size[0] } else { all };
+    if slots == 0 || slots > all || !slots.is_multiple_of(SLICE.words) {
+        return Err(PacketError::Job);
+    }
     dense(words, &[slots], 4)?;
     dense(count, &[slots], 4)
+}
+/// [`validate_group`] with the step's token lines behind its operands.
+fn validate_group_from(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
+    let Some((from, a)) = a.split_last() else {
+        return Err(PacketError::Job);
+    };
+    let t = a.first().ok_or(PacketError::Job)?.size[1];
+    if t > 64 {
+        return Err(PacketError::Job);
+    }
+    dense(from, &[ROW_LINE, t], 4)?;
+    validate_group(a, s, g)
 }
 /// A pass of `t` rows with slots of `height`, if a program groups it: the base one fills slots of
 /// eight up to 64 rows, the wide one taller slots above.
@@ -250,11 +271,104 @@ fn programs_with_mode(pass: Pass, trim: bool) -> super::Result<[Program; 5]> {
     let swiglu = if t > 64 { swiglu.rebuilt(WIDE_BUILDS) } else { swiglu };
     Ok([
         group_prog,
-        Program {file:COPY,scalars:&[0],space:ONE,
-            spec:KernelSpec{text_sha384:pin("940f85da1049a7e8f8096450054a1d0e43a83e2b8322ac49fab8d89dc7b28ee73d352e60f1bde343b0f217ed9c6175c8"),
-              operands:&[Input(U32),Output(U32)],scalar_words:1,validate:validate_copy}},
+        copier(),
         gather,swiglu,reduce
     ])
+}
+
+/// The grouping program of `t` rows and the program that copies one list of its words.
+pub(super) fn planner(t: u32) -> super::Result<Program> {
+    let [plan, ..] = programs_with_mode(step_experts(t.into(), SlotShape::of_rows(t.into())), false)?;
+    Ok(plan)
+}
+/// The grouping of a wide tile on every core (`direct_rows_share_gaudi2.c`): the routes of each
+/// block of rows counted by expert, the counts added up block by block, and every row placed. An
+/// expert's slots lie side by side, where [`planner`]'s one core opens them as it meets them.
+pub(super) mod share {
+    use super::*;
+    use crate::engine::direct_abi::CORES;
+
+    /// Blocks of rows, one a core.
+    pub(crate) const BLOCKS: u32 = CORES;
+    /// One point a block.
+    const SPACE: IndexSpace = split([BLOCKS, 1], [1, 1]);
+
+    /// Expert ids the tables hold for a model of `count` experts.
+    // TODO(rusty-bends-overhaul): a power of two from 64 to 256, at least `count` for up to 256.
+    pub(crate) const fn ids(count: u32) -> u32 {
+        if count <= 64 { 64 } else if count <= 128 { 128 } else { 256 }
+    }
+    fn table(e: u32) -> std::result::Result<(), PacketError> {
+        if matches!(e, 64 | 128 | 256) { Ok(()) } else { Err(PacketError::Job) }
+    }
+    /// The three programs, in the order they run, for slots of `height` rows.
+    pub(crate) fn programs() -> [Program; 3] {
+        let spec = |sha, operands, scalar_words, validate| KernelSpec { text_sha384: sha, operands, scalar_words, validate };
+        [
+            Program {
+                file: "direct_rows_count_gaudi2.o",
+                scalars: &[],
+                space: SPACE,
+                spec: spec(pin("b7589b2b4acc2209ea2a5a90b1d60c9bae61de0a73b831d6275b1016973d737e1fdb455fa3ee4339b551258552a88594"), &[Input(I32), Output(I32)], 0, |a, s, g| {
+                    let ([id, hist], []) = (a, s) else { return Err(PacketError::Job) };
+                    let (t, e) = (id.size[1], hist.size[0]);
+                    if t <= 64 || *g != SPACE {
+                        return Err(PacketError::Job);
+                    }
+                    (width(t)?, table(e)?);
+                    dense(id, &[8, t], 4)?;
+                    dense(hist, &[e, BLOCKS], 4)
+                }),
+            },
+            Program {
+                file: "direct_rows_sum_gaudi2.o",
+                scalars: &[],
+                space: ONE,
+                spec: spec(pin("b2bb59affeace0ac9fb22853af059b383f8acd3a9b0821ec00b327e6330c061a270942c05a9ef1358c51270d10024cba"), &[Input(I32), Output(I32)], 0, |a, s, g| {
+                    let ([hist, before], []) = (a, s) else { return Err(PacketError::Job) };
+                    let e = hist.size[0];
+                    table(e)?;
+                    if *g != ONE {
+                        return Err(PacketError::Job);
+                    }
+                    dense(hist, &[e, BLOCKS], 4)?;
+                    dense(before, &[e, BLOCKS + 1], 4)
+                }),
+            },
+            Program {
+                file: "direct_rows_place_gaudi2.o",
+                scalars: &[64],
+                space: SPACE,
+                spec: spec(pin("eec5c349afa373be6f2bcc4482c53f8322bd86a7704d50afae3d73b693bed228c0a1218c04f69cefedcd16c3471fd11d"), &[Input(I32), Input(I32), Output(I32), Output(U32), Output(I32)], 1, |a, s, g| {
+                    let ([id, before, pos, words, count], [height]) = (a, s) else { return Err(PacketError::Job) };
+                    let (t, e, slots) = (id.size[1], before.size[0], words.size[0]);
+                    // (rows that need more slots than the lists hold are refused by the program)
+                    if t <= 64 || !matches!(height, 32 | 64) || *g != SPACE || slots == 0 || slots > 1024 || !slots.is_multiple_of(SLICE.words) {
+                        return Err(PacketError::Job);
+                    }
+                    (width(t)?, table(e)?);
+                    dense(id, &[8, t], 4)?;
+                    dense(before, &[e, BLOCKS + 1], 4)?;
+                    dense(pos, &[8, t], 4)?;
+                    dense(words, &[slots], 4)?;
+                    dense(count, &[slots], 4)
+                }),
+            },
+        ]
+    }
+}
+pub(super) fn copier() -> Program {
+    Program {
+        file: COPY,
+        scalars: &[0],
+        space: ONE,
+        spec: KernelSpec {
+            text_sha384: pin("940f85da1049a7e8f8096450054a1d0e43a83e2b8322ac49fab8d89dc7b28ee73d352e60f1bde343b0f217ed9c6175c8"),
+            operands: &[Input(U32), Output(U32)],
+            scalar_words: 1,
+            validate: validate_copy,
+        },
+    }
 }
 
 // One point per 128 hidden values and row. The kernel reads the eight positions, experts and
@@ -337,7 +451,19 @@ fn fp8_programs(pass: Pass) -> super::Result<[Program; 3]> {
 // and W3 of a list see the same 64 words and use exactly the same slot rows.
 pub(super) fn lower(pass: Pass, l: &Layer, storage: Span, offset: u64) -> super::Result<Vec<Step>> {
     let t = u32::try_from(pass.rows)?;
-    let [plan, copy, gather, swiglu, combine] = programs_with_mode(pass, l.real_rows.is_some())?;
+    let [mut plan, copy, gather, swiglu, combine] = programs_with_mode(pass, l.real_rows.is_some())?;
+    if l.rows_from.is_some() {
+        if plan.file != GROUP {
+            return Err(format!("no program lets the rows of {pass:?} share routes").into());
+        }
+        plan.file = GROUP_FROM;
+        plan.spec = KernelSpec {
+            text_sha384: GROUP_FROM_TEXT_SHA384,
+            operands: &[Input(I32), Output(I32), Output(U32), Output(I32), Input(I32)],
+            scalar_words: 0,
+            validate: validate_group_from,
+        };
+    }
     let (gather, swiglu, combine) = match l.scales {
         // (the padded-row trim has no FP8 combine yet)
         Some(_) if l.real_rows.is_some() => return Err("no FP8 expert pass leaves out padded rows".into()),
@@ -368,6 +494,9 @@ pub(super) fn lower(pass: Pass, l: &Layer, storage: Span, offset: u64) -> super:
         grouped.push(v(real, &[1])?);
     }
     grouped.extend([v(pos, &ids)?, v(words, &slots)?, v(cnt, &slots)?]);
+    if let Some(from) = l.rows_from {
+        grouped.push(v(from, &[ROW_LINE, t])?);
+    }
     let mut gathered = vec![v(l.x, &dim)?, v(pos, &ids)?, v(xg, &[2048, pooled])?];
     if let Some((_, _, xs, _)) = scales {
         gathered.push(v(xs, &[1, pooled])?);

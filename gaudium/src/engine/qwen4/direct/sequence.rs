@@ -138,7 +138,7 @@ pub(super) fn contract(guid: &str) -> Option<Program> {
         // selection vectors and one 2048-bit bitmap, read only by gather.
         "gaudium_qsa_select" => program!(
             "qsa_selectb_gaudi2.o",
-            "10f92e20150c98c988c8752c6e6197846af6f52683fda81cd1442825e4f09af3c38ac7aacc83936aa735bfc6c6ed6b4d",
+            "fd137745826482b5039e29cfc39c5d3b6a928762524f6ed01f86ca6dda639f28aae50c8759fcc0a60df59e44388653f7",
             ONE, [0, 0, 512],
             Input(F32) => [1024, 1],
             Input(I32) => [1],

@@ -4,7 +4,7 @@ use super::direct_wire::{bad, Link};
 use super::qwen3::prefix_cache::{pixel_digest, ImageId};
 use super::EngineConfig;
 use crate::vision::{preprocess::checked_direct_image, PreparedImage, VisionReport, VisionSpec};
-use std::io;
+use std::{borrow::Borrow, io};
 
 /// Most values one image may hold.
 const MOST_VALUES: usize = 1 << 28;
@@ -127,7 +127,7 @@ impl Link {
 /// in order; refused unless each run has exactly its image's tokens.
 // TODO(rusty-bends-overhaul): the runs are the prompt's placeholder rows, all of them, in order,
 // and run i has the token count of image i.
-pub(super) fn image_runs(prompt: &[i32], pad: impl Fn(i32) -> bool, images: &[PreparedImage]) -> Result<Vec<(usize, usize)>, String> {
+pub(super) fn image_runs(prompt: &[i32], pad: impl Fn(i32) -> bool, images: &[impl Borrow<PreparedImage>]) -> Result<Vec<(usize, usize)>, String> {
     let mut runs: Vec<(usize, usize)> = Vec::new();
     for (i, _) in prompt.iter().enumerate().filter(|(_, &t)| pad(t)) {
         match runs.last_mut() {
@@ -138,7 +138,7 @@ pub(super) fn image_runs(prompt: &[i32], pad: impl Fn(i32) -> bool, images: &[Pr
     if runs.len() != images.len() {
         return Err(format!("prompt holds {} image placeholder runs for {} encoder inputs", runs.len(), images.len()));
     }
-    for (im, &(start, len)) in images.iter().zip(&runs) {
+    for (im, &(start, len)) in images.iter().map(Borrow::borrow).zip(&runs) {
         if im.n_tokens() != len {
             return Err(format!("the image placeholder run of {len} tokens at row {start} does not match its image of {} tokens", im.n_tokens()));
         }
@@ -147,7 +147,7 @@ pub(super) fn image_runs(prompt: &[i32], pad: impl Fn(i32) -> bool, images: &[Pr
 }
 
 /// The images of a prompt as the table of kept prompts compares them.
-pub(super) fn image_ids(images: &[PreparedImage], runs: &[(usize, usize)]) -> Vec<ImageId> {
+pub(super) fn image_ids(images: &[impl Borrow<PreparedImage>], runs: &[(usize, usize)]) -> Vec<ImageId> {
     let id = |(im, &(start, len)): (&PreparedImage, &(usize, usize))| ImageId {
         start: start as u64,
         len: len as u64,
@@ -155,22 +155,23 @@ pub(super) fn image_ids(images: &[PreparedImage], runs: &[(usize, usize)]) -> Ve
         cols: im.grid_w as u64,
         pixels: pixel_digest(&im.pixels, (im.grid_h, im.grid_w)),
     };
-    images.iter().zip(runs).map(id).collect()
+    images.iter().map(Borrow::borrow).zip(runs).map(id).collect()
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::os::unix::net::UnixStream;
 
-    fn image(vs: &VisionSpec, tokens: (usize, usize), v: u16) -> PreparedImage {
+    /// An image of `tokens` rows and columns whose values are all `v`.
+    pub(crate) fn image(vs: &VisionSpec, tokens: (usize, usize), v: u16) -> PreparedImage {
         let side = (vs.patch * vs.merge) as usize;
         let mut im = PreparedImage::sized((7, 9), tokens.1 * side, tokens.0 * side, vs);
         im.pixels = vec![v; im.n_patches() * vs.patch_row() as usize];
         im
     }
 
-    fn cfg(vs: &VisionSpec, most: u64, tokens: u64) -> EngineConfig {
+    pub(crate) fn cfg(vs: &VisionSpec, most: u64, tokens: u64) -> EngineConfig {
         let mut c = EngineConfig::new("model".into(), "kernels".into());
         c.max_ctx = 64;
         c.vision_max_patches = most * vs.merge * vs.merge;
@@ -218,7 +219,7 @@ mod tests {
         assert_eq!(runs(&[1, 9, 9, 9, 2, 9]).unwrap(), vec![(1, 3), (5, 1)]);
         assert!(runs(&[1, 9, 9, 9, 9]).is_err(), "two images need two runs");
         assert!(runs(&[9, 9, 1, 9]).is_err(), "a run shorter than its image");
-        assert!(image_runs(&[1, 2], |t| t == 9, &[]).unwrap().is_empty());
+        assert!(image_runs(&[1, 2], |t| t == 9, &images[..0]).unwrap().is_empty());
         let ids = image_ids(&images, &[(1, 3), (5, 1)]);
         assert_eq!((ids[0].start, ids[0].len, ids[1].start), (1, 3, 5));
         assert_ne!(ids[0].pixels, ids[1].pixels);

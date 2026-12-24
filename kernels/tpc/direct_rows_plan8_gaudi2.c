@@ -11,8 +11,13 @@
 __local__ int OPEN[256];
 __local__ int CNT[64];
 __local__ int EXP[64];
+#include "direct_rows_from.h"
 
+#if defined(DIRECT_ROWS_FROM)
+void main(tensor rid, tensor pos, tensor compact_words, tensor scnt, tensor from, unsigned offset)
+#else
 void main(tensor rid, tensor pos, tensor compact_words, tensor scnt, unsigned offset)
+#endif
 {
     // The descriptor starts at the preceding 128-byte boundary. Store
     // precisely 8 T words and leave the prefix and every other layer intact.
@@ -24,9 +29,10 @@ void main(tensor rid, tensor pos, tensor compact_words, tensor scnt, unsigned of
     // TODO(rusty-bends-overhaul): Only IDs 0..255 enable a layer. Any other
     // ID publishes no position, no count and one refused word per launch.
     int bad = 0;
+    READ_FROM(T)
     for (int t = 0; t < T; ++t) {
         for (int k = 0; k < 8; ++k) {
-            const int id = s_i32_ld_g(gen_addr(((int5){k, t, 0, 0, 0}), rid));
+            const int id = ROUTE(k, t);
             bad |= (id < 0) | (id > 255);
         }
     }
@@ -41,7 +47,7 @@ void main(tensor rid, tensor pos, tensor compact_words, tensor scnt, unsigned of
             const int5 at = {k, t, 0, 0, 0};
             int p = -1;
             if (!bad) {
-                const int id = s_i32_ld_g(gen_addr(at, rid));
+                const int id = ROUTE(k, t);
                 int s = OPEN[id];
                 if (s < 0 || CNT[s] == T) {
                     s = used++;

@@ -208,6 +208,8 @@ fn every_weight_of_the_slab_has_a_source_of_its_planned_size() {
                 continue;
             }
             let source = c
+                .sources()
+                .unwrap()
                 .source(&spec, name, dv.then_some(full.as_slice()))
                 .unwrap();
             assert_eq!(source.len() as u64, bytes, "{name}");

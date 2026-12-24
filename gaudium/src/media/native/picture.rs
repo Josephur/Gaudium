@@ -13,7 +13,7 @@ pub(super) const MAX_SIDE: u32 = 4096;
 
 /// Coded size and sample depth of a stream's pictures, and the bytes of motion data of one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Shape {
+pub(in crate::media) struct Shape {
     pub width: u32,
     pub height: u32,
     pub depth: u32,
@@ -169,7 +169,7 @@ impl Frames {
 
 /// The part of the coded picture that is shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Window {
+pub(in crate::media) struct Window {
     pub x: u32,
     pub y: u32,
     pub width: u32,

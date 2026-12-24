@@ -29,6 +29,7 @@ use crate::engine::qwen3::park_tier::ParkPlan;
 use crate::engine::qwen4::direct::device::Lease;
 use crate::{
     engine::GenReport,
+    live_profile::{during, part, Phase},
     signals,
     vision::{host_vit::HostVision, kept::KeptImages, VisionReport},
 };
@@ -267,7 +268,8 @@ pub(super) struct Runner<'a> {
     cache: Option<super::reuse::Reuse>,
     // (verified rows, parity) -> full and shortlisted proposal heads.
     readouts: BTreeMap<(u32, bool), DraftHeads>,
-    images: Option<Images>,
+    /// The images of the request under way (of the lane whose tile runs).
+    pub(super) images: Option<Images>,
     /// What the rows of the rotary tables hold (the load writes every slot's own position).
     rope_rows: crate::engine::rope::RopeRows,
     observer: Option<&'a mut Observer>,
@@ -319,11 +321,11 @@ fn place_images(
         .fields
         .get(field)
         .ok_or("missing embedding activation")?;
-    if images.row as u64 != layout.hidden_row() || dst.bytes < layout.hidden_row() * u64::from(rows) || dst.offset < layout.weight_bytes {
+    if images.row_bytes() as u64 != layout.hidden_row() || dst.bytes < layout.hidden_row() * u64::from(rows) || dst.offset < layout.weight_bytes {
         return Err("invalid embedding activation".into());
     }
     for r in images.overlap(pos, rows, layout.context())? {
-        s.upload_range(slab, dst.offset + r.offset, &images.content[0][r.bytes])?;
+        s.upload_range(slab, dst.offset + r.at as u64 * layout.hidden_row(), &images.part(&r, 0)?)?;
     }
     Ok(())
 }
@@ -333,10 +335,9 @@ fn place_images(
 // TODO(rusty-bends-overhaul): every row of the tile is written, so none is left of an earlier tile.
 fn deep_tile(images: &Images, layer: usize, pos: u32, [rows, row]: [usize; 2], limit: u64) -> Result<Vec<u8>> {
     let mut tile = vec![0; rows * row];
-    let part = images.content.get(layer + 1).ok_or("missing DeepStack rows")?;
     for r in images.overlap(pos, u32::try_from(rows)?, limit)? {
-        let from = &part[r.bytes];
-        tile[r.offset as usize..][..from.len()].copy_from_slice(from);
+        let from = images.part(&r, layer + 1)?;
+        tile[r.at * row..][..from.len()].copy_from_slice(&from);
     }
     Ok(tile)
 }
@@ -603,6 +604,22 @@ impl Runner<'_> {
         images: Option<Images>,
         need: u64,
     ) -> Result<u64> {
+        self.images = images;
+        self.install_rows(model, rope, positions, sections, 0, 0..need.min(self.layout.program()) as usize)
+    }
+
+    /// The same for `rows` alone, of the request with number `request` (`RopeRows::update_of`) whose
+    /// images are `self.images`.
+    // TODO(rusty-bends-overhaul): no launch reads a row before it is installed for its request.
+    pub(super) fn install_rows(
+        &mut self,
+        model: &super::ModelSpec,
+        rope: &crate::engine::rope::RopePlan,
+        positions: crate::engine::rope::Positions,
+        sections: Option<[u64; 3]>,
+        request: u64,
+        rows: std::ops::Range<usize>,
+    ) -> Result<u64> {
         let limit = self.layout.program();
         let field = |name: &str| -> Result<u64> {
             let f = self.layout.fields.get(name).ok_or("missing rotary table")?;
@@ -612,13 +629,9 @@ impl Runner<'_> {
             Ok(f.offset)
         };
         let tables = Tables { buffer: self.slab, at: [field("rope_c")?, field("rope_s")?], limit };
-        let first = images.as_ref().and_then(|v| v.layout.first_image_slot());
-        let (s, lease) = (&mut *self.s, self.lease);
-        let rows = self.rope_rows.update(positions, first, need.min(limit) as usize, |r| {
-            tables.write(s, lease, model, rope.rope(positions), sections, images.as_ref(), r)
-        })?;
-        self.images = images;
-        Ok(rows)
+        let (s, lease, images) = (&mut *self.s, self.lease, self.images.as_ref());
+        let first = images.and_then(|v| v.layout.first_image_slot());
+        Ok(self.rope_rows.update_of(request, positions, first, rows, |r| tables.write(s, lease, model, rope.rope(positions), sections, images, r))?)
     }
     /// Other rows are in the caches than the last tile left there: the next tile makes the FP8 copies
     /// of their values again.
@@ -1237,11 +1250,11 @@ pub(super) fn prompt_width(remaining: usize) -> usize {
 /// The on-card vision encoder of this load, unless images are encoded on the host or not taken.
 /// Decided the same way where the HBM is planned and where the card is opened, for the
 /// matrix-engine firmware the owner of `model` runs.
-fn vision_tower(cfg: &crate::engine::EngineConfig, model: &super::ModelSpec, vs: Option<&crate::vision::VisionSpec>) -> Result<Option<Tower>> {
+fn vision_tower(cfg: &crate::engine::EngineConfig, vs: Option<&crate::vision::VisionSpec>) -> Result<Option<Tower>> {
     if cfg.vision_max_patches == 0 || cfg.vision_device != crate::verified::VisDevice::VisCard {
         return Ok(None);
     }
-    Ok(vs.map(|vs| qwen_vl::tower(vs, cfg.vision_max_patches, model.is_moe())).transpose()?)
+    Ok(vs.map(|vs| qwen_vl::tower(vs, cfg.vision_max_patches)).transpose()?)
 }
 
 /// HBM of the encoder's weights and its scratch.
@@ -1327,12 +1340,11 @@ fn lane_choice(profile: commands::Profile, groups: u64, plans: Vec<batch::Plan>)
 }
 
 /// What the owner takes for itself beside the command memory and the H6 coefficients: the setup
-/// pages, and one that routes experts another page and the room of its run tables and route words,
-/// twice, so that one of them lies within an ARC window.
+/// pages, and what an owner that routes experts adds.
 // TODO(rusty-bends-overhaul): never less than the SDK allocates for either owner.
 pub(super) fn setup_bytes(l: &Layout, plan: StockCommandPlan) -> u64 {
     let stock = plan.allocation_bytes() - plan.shared_bytes();
-    stock + if l.geom.experts > 0 { 4096 + 2 * ((512 << 10) + step::ROUTE_ARENA) } else { 0 }
+    stock + if l.geom.experts > 0 { crate::engine::direct_experts::routes::SETUP } else { 0 }
 }
 
 // The stock owner reserves two setup pages in addition to the command
@@ -1393,7 +1405,7 @@ fn open_routed(hbm_bytes: u64, offers: &[StockCommandPlan], nic: Option<&std::pa
     let sizes = offers.iter().rev().map(|p| DagConfig { hbm_bytes, shared_bytes: p.shared_bytes() }.into()).collect::<Vec<_>>();
     match nic {
         Some(root) => crate::engine::qwen4::direct::nic_profile::open_choosing(root, &sizes, lease, arcs),
-        None => Ok(DagSession::open_compact_mme_reports_choosing(&sizes)?.0),
+        None => crate::engine::direct_experts::routes::opened(DagSession::open_compact_mme_reports_choosing(&sizes)?.0),
     }
 }
 
@@ -1446,7 +1458,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     let taps = taps_of(cfg, &load.model)?;
     require_profile(taps.is_some(), load.nic.is_some())?;
     let extra = taps.as_ref().map_or(0, DirectPlan::hbm_bytes);
-    let tower = vision_tower(cfg, &load.model, load.vision.as_ref())?;
+    let tower = vision_tower(cfg, load.vision.as_ref())?;
     // a worker parks what its parent planned and admitted (`park_told`)
     let park = park_plan(cfg, &load.model, &load.proposals, load.nic.is_some())?;
     let profile = command_profile(&load.model, &layout, keeps(cfg), load.vision.is_some(), tower.as_ref(), park.as_ref())?;
@@ -1554,14 +1566,8 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
         s.install_h6(&tables)?;
         let mut lib = step::Library::new();
         if routed {
-            // The words of plain descriptors are read too, and stay zero.
-            let words = s.alloc_compact_routes(step::ROUTE_ARENA)?;
             lease.before_program()?;
-            s.upload(words, &vec![0; step::ROUTE_ARENA as usize])?;
-            if s.download(words)?.iter().any(|&b| b != 0) {
-                return Err("route words not cleared".into());
-            }
-            lib.route_into(words.span());
+            lib.route_into(crate::engine::direct_experts::routes::Routes::open(&mut s)?);
         }
         // (a product of an owner that routes experts reads at most 256 rows from SRAM)
         let local = if layout.long() && !routed {
@@ -1974,7 +1980,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             live.set_phase("loading", format!("loading Direct {source} vision tower"));
             let store = crate::safetensors::SafetensorsStore::open(&cfg.model_dir).map_err(|e| e.to_string())?;
             let before = s.free_command_pages();
-            encoder = Some(Encoder::Card(QwenVision::load(&mut s, &cfg.kernels_dir, &store, vs, tower)?));
+            encoder = Some(Encoder::Card(QwenVision::load(&mut s, &cfg.kernels_dir, &store, vs, tower, None)?));
             eprintln!("[gaudium] Direct {source} vision tower: {} command pages, {} left", before - s.free_command_pages(), s.free_command_pages());
         }
         lease.before_program()?;
@@ -2111,7 +2117,10 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
         lease.before_program()?;
         let (started, requests) = match (purpose, lanes) {
             (Work::Lanes { serve, .. }, Some(lanes)) => {
-                let mut server = batch::Server::new(&mut runner, lanes, &load, ledger)?;
+                let inputs = qwen_vl::lane_inputs(&mut encoder, cfg.lanes as usize)?;
+                let card = if let Some(Encoder::Card(card)) = &encoder { Some(card) } else { None };
+                let pictures = load.vision.as_ref().zip(inputs).map(|(spec, inputs)| batch::Pictures::new(cfg, spec, inputs, card));
+                let mut server = batch::Server::new(&mut runner, lanes, &load, pictures, ledger)?;
                 live.set_phase("idle", "ready");
                 serve(&mut server)?;
                 return runner.verify();
@@ -2376,6 +2385,7 @@ impl Runner<'_> {
                 };
                 vision = Some(VisionReport {
                     images: count,
+                    reused_images: im.reused,
                     patches,
                     image_tokens: im.layout.image_tokens() as u64,
                     encode_ms: t0.elapsed().as_secs_f64() * 1000.0,
@@ -2524,7 +2534,7 @@ impl Runner<'_> {
             } else if seeded && next.len() == 1 {
                 1
             } else {
-                choose(self, pos, report.generated_tokens.len(), &policy)?
+                during(Phase::Draft, || choose(self, pos, report.generated_tokens.len(), &policy))?
             };
             if prefill
                 && !cached
@@ -2626,7 +2636,7 @@ impl Runner<'_> {
             } else if let Some(verified) = drained {
                 verified
             } else {
-                self.launch(&ids[..w], pos as u32, odd, previous)?
+                during(Phase::Verify, || self.launch(&ids[..w], pos as u32, odd, previous))?
             };
             drop(previous_keys);
             if prefill {
@@ -2645,6 +2655,7 @@ impl Runner<'_> {
             let first_output = report.generated_tokens.len();
             let mut outputs = Vec::with_capacity(w);
             if !prefill || pos + covered == prompt {
+                part(Phase::Readout);
                 let mut reading = self.measure();
                 let first = if prefill { covered - 1 } else { 0 };
                 if device_sample {
@@ -2739,6 +2750,7 @@ impl Runner<'_> {
                 if let (Some(begin), Some(stats)) = (reading, &mut self.reports) {
                     stats[0].readout += begin.elapsed();
                 }
+                part(Phase::Other);
                 if outputs.is_empty() && report.stopped_by_cancel {
                     break;
                 }
@@ -2937,8 +2949,10 @@ impl Runner<'_> {
                         if cancelled() {
                             return Ok(None);
                         }
+                        part(Phase::Draft);
                         let mut inputs = advance(self)?;
                         let width = choose(self, pos, report.generated_tokens.len(), &policy)?;
+                        part(Phase::Other);
                         if inputs.len() < width {
                             return Err("short Direct proposal".into());
                         }
@@ -2948,7 +2962,7 @@ impl Runner<'_> {
                         }
                         // No socket access, token pick, acceptance or state
                         // publication until the previous block has its ACK.
-                        let votes = self.launch(&inputs, pos as u32, !odd, previous)?;
+                        let votes = during(Phase::Verify, || self.launch(&inputs, pos as u32, !odd, previous))?;
                         Ok(Some(VerifiedBlock {
                             pos,
                             odd: !odd,
@@ -2963,6 +2977,7 @@ impl Runner<'_> {
                     break;
                 }
             } else if seeded {
+                part(Phase::Draft);
                 let rows = r.widths[0] as usize + 1;
                 // T=1 advances the full recurrent state. Once a block leaves
                 // a checkpoint plus accepted rows we must keep replaying.
@@ -2988,8 +3003,9 @@ impl Runner<'_> {
                     // reply started with one or more target-only steps.
                     self.recur(REPLAY, &[pos as u32])?;
                 }
+                part(Phase::Other);
             } else {
-                next = advance(self)?;
+                next = during(Phase::Draft, || advance(self))?;
             }
             odd = !odd;
         }
@@ -3029,6 +3045,21 @@ fn require_profile(planned: bool, profile: bool) -> Result<()> {
     Ok(crate::engine::insight::direct::stock::require_profile(planned, profile)?)
 }
 
+/// The memory of the lanes `cfg` asks for beside the load `one`, which read images with `vs` or text
+/// alone.
+pub(super) fn lanes_plan(
+    cfg: &crate::engine::EngineConfig,
+    model: &super::ModelSpec,
+    one: &Layout,
+    vs: Option<&crate::vision::VisionSpec>,
+) -> Result<crate::engine::mem_report::MemReport> {
+    let cfg = &crate::engine::EngineConfig { vision_max_patches: if vs.is_some() { cfg.vision_max_patches } else { 0 }, ..cfg.clone() };
+    let tower = vision_tower(cfg, vs)?;
+    let profile = command_profile(model, one, false, vs.is_some(), tower.as_ref(), None)?;
+    let (choice, lanes) = lane_choice(profile, one.paged_groups(), batch::Plan::of(cfg, model, one)?)?;
+    plan(one, 0, tower.as_ref(), None, Some(&lanes), choice.plan)
+}
+
 pub(super) fn plans(
     cfg: &crate::engine::EngineConfig,
     model: &super::ModelSpec,
@@ -3047,12 +3078,10 @@ pub(super) fn plans(
     let vs = (cfg.vision_max_patches > 0 && images != Some(false))
         .then(|| crate::vision::VisionSpec::from_model_dir(&cfg.model_dir))
         .transpose()?;
-    let tower = vision_tower(cfg, model, vs.as_ref())?;
     if cfg.lanes > 1 {
-        let profile = command_profile(model, &layout, false, false, None, None)?;
-        let (choice, lanes) = lane_choice(profile, layout.paged_groups(), batch::Plan::of(cfg, model, &layout)?)?;
-        return Ok(vec![plan(&layout, extra, None, None, Some(&lanes), choice.plan)?]);
+        return Ok(vec![lanes_plan(cfg, model, &layout, vs.as_ref())?]);
     }
+    let tower = vision_tower(cfg, vs.as_ref())?;
     let base = |park: Option<&ParkPlan>| -> Result<Vec<crate::engine::mem_report::MemReport>> {
         let mut choices = Vec::new();
         for visual in [false, true] {

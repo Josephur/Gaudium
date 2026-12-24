@@ -74,7 +74,7 @@ pub fn sniff(bytes: &[u8]) -> Result<ImageFormat, String> {
     let video = crate::media::is_video_file(bytes) || at(0, b"RIFF") && at(8, b"AVI ") || at(0, b"OggS");
     if video {
         return Err(
-            "this is a video file, which the server does not decode: send the video as its frames or as an animated GIF / WebP".into(),
+            "this is a video file, not an image: send it as a video part, as its frames or as an animated GIF / WebP".into(),
         );
     }
     if at(4, b"ftyp") {

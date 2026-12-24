@@ -352,7 +352,7 @@ mod tests {
         let text = Arena::hbm(0x1001_60f8_0000_0000, 1024 * KERNEL_BYTES)?.backing();
         let commands = Arena::hbm(0x1001_60fc_5000_0000, 64 << 20)?.backing();
         let mut lib = Library::new();
-        lib.route_into(routes);
+        lib.route_into(experts::Routes::new(routes));
         let mut parts = vec![];
         for (t, g) in &gs {
             if *t <= 16 {

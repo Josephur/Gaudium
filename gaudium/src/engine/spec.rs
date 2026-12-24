@@ -34,6 +34,7 @@
 //! Greedy requests never launch that family; their graphs and fingerprints are untouched.
 
 use super::*;
+use std::collections::{BTreeMap, BTreeSet};
 use crate::tree::{choose_shape, make_shape, TreeCost, TreeShape, TreeStats};
 
 #[path = "spec_dfusion.rs"]
@@ -444,6 +445,130 @@ impl WidthPolicy {
             for (j, age) in age.iter_mut().enumerate().skip(1) {
                 *age = if j <= tested { 0 } else { *age + 1 };
             }
+        }
+    }
+}
+
+/// What one lane may have verified in a step that several take together.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LaneShare {
+    /// The rows it has to have.
+    pub least: usize,
+    /// The tokens it expects of one row, of two, and so on up to the most it may have.
+    pub tokens: Vec<f64>,
+}
+
+impl LaneShare {
+    fn most(&self, rows: usize) -> usize {
+        self.tokens.len().min(rows)
+    }
+}
+
+/// The rows of a step that several lanes take together. The step has as many of each, but a row that
+/// a lane leaves unused costs next to nothing, and one it does use reads experts of its own. So this
+/// picks the step and the rows of every lane in it that give all lanes together the most tokens per
+/// millisecond. What each lane may expect of its drafts the caller knows; the times are measured: one
+/// of each step, and one a row in use that all steps have in common.
+#[derive(Debug, Clone, Default)]
+pub struct SharedWidth {
+    cost: TreeCost,
+    /// Rows a lane and rows in use of the steps timed.
+    taken: BTreeSet<(usize, usize)>,
+    /// Steps by rows a lane whose first launches, which also load them, are still due.
+    loaded: BTreeMap<usize, usize>,
+    row_ms: Option<f64>,
+}
+
+impl SharedWidth {
+    /// Rows in use must differ this much (as a sum of squares) before they say what one costs.
+    const SPREAD: f64 = 18.0;
+    /// The first launches of a step, one on either side of the caches, are not timed.
+    const LOADS: usize = 2;
+
+    fn key(rows: usize, used: usize) -> String {
+        format!("shared{rows}/{used}")
+    }
+
+    /// The timed steps of `rows` rows a lane that are not out of date: rows in use, ms, weight.
+    fn times(&self, rows: usize) -> impl Iterator<Item = (f64, f64, f64)> + '_ {
+        self.taken.range((rows, 0)..(rows + 1, 0)).filter_map(|&(rows, used)| {
+            let key = Self::key(rows, used);
+            let &(ms, n) = self.cost.measured.get(&key).filter(|_| !self.cost.stale(&key))?;
+            Some((used as f64, ms, n.min(8) as f64))
+        })
+    }
+
+    /// Of those steps: launches, and the mean rows in use and ms.
+    fn mean(&self, rows: usize) -> (f64, f64, f64) {
+        let (n, used, ms) = self.times(rows).fold((0., 0., 0.), |(n, u, m), (used, ms, w)| (n + w, u + w * used, m + w * ms));
+        (n, used / n.max(1.), ms / n.max(1.))
+    }
+
+    /// The step to take of `options`, by its rows a lane, and the rows in use of each of `lanes`. A
+    /// step not timed yet, or not for long, is taken to be timed.
+    // TODO(rusty-bends-overhaul): the result is one of the options (`None` only if there is none), and
+    // each lane has between the rows it needs and the most it may have, no more than the step has.
+    pub fn choose(&self, options: &[usize], lanes: &[LaneShare]) -> Option<(usize, Vec<usize>)> {
+        let least = |rows: usize| -> Vec<usize> { lanes.iter().map(|l| l.least.min(l.most(rows)).max(1)).collect() };
+        let most = |rows: usize| -> Vec<usize> { lanes.iter().map(|l| l.most(rows).max(1)).collect() };
+        if let Some(&rows) = options.iter().find(|&&rows| self.mean(rows).0 < WidthPolicy::MIN_TIMED as f64) {
+            return Some((rows, most(rows)));
+        }
+        let row_ms = match self.row_ms {
+            Some(ms) => ms,
+            // what a row costs shows in a step that has fewer, if these lanes can have that many fewer
+            None => {
+                let rows = *options.iter().max()?;
+                let few = least(rows);
+                let timed = self.cost.measured.get(&Self::key(rows, few.iter().sum())).map_or(0, |m| m.1);
+                if timed < WidthPolicy::MIN_TIMED {
+                    return Some((rows, few));
+                }
+                0.
+            }
+        };
+        let expected = |used: &[usize]| -> f64 { lanes.iter().zip(used).map(|(l, &n)| l.tokens.get(n - 1).copied().unwrap_or(1.)).sum() };
+        let of = |&rows: &usize| {
+            let (_, mean_used, mean_ms) = self.mean(rows);
+            let mut used = least(rows);
+            let mut ms = (mean_ms + row_ms * (used.iter().sum::<usize>() as f64 - mean_used)).max(1e-3);
+            let mut tokens = expected(&used);
+            // the row that promises most goes first, as long as it gives more than the step does
+            loop {
+                let gain = |i: usize| (used[i] < lanes[i].most(rows)).then(|| lanes[i].tokens[used[i]] - lanes[i].tokens[used[i] - 1]);
+                let next = (0..lanes.len()).filter_map(|i| Some((i, gain(i)?))).max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)));
+                let Some((i, gain)) = next.filter(|&(_, gain)| gain > 0. && gain * ms > row_ms * tokens) else { break };
+                used[i] += 1;
+                tokens += gain;
+                ms += row_ms;
+            }
+            (rows, used, tokens / ms)
+        };
+        options.iter().map(of).max_by(|a, b| a.2.total_cmp(&b.2)).map(|(rows, used, _)| (rows, used))
+    }
+
+    /// A round of steps of `rows` rows a lane, `used` of all of them in use, its drafts among it, took
+    /// `ms`.
+    pub fn observe(&mut self, rows: usize, used: usize, ms: f64) {
+        let loads = self.loaded.entry(rows).or_default();
+        if *loads < Self::LOADS {
+            *loads += 1;
+            return;
+        }
+        self.cost.observe(&Self::key(rows, used), ms);
+        self.taken.insert((rows, used));
+        // the slope all steps have in common, each around its own mean
+        let widths: BTreeSet<usize> = self.taken.iter().map(|t| t.0).collect();
+        let (mut both, mut spread) = (0., 0.);
+        for rows in widths {
+            let (_, mean_used, mean_ms) = self.mean(rows);
+            for (used, ms, w) in self.times(rows) {
+                both += w * (used - mean_used) * (ms - mean_ms);
+                spread += w * (used - mean_used) * (used - mean_used);
+            }
+        }
+        if spread >= Self::SPREAD {
+            self.row_ms = Some((both / spread).max(0.));
         }
     }
 }
@@ -5104,6 +5229,53 @@ fn check_coupled_walk(eng: &mut Qwen3Engine, base: u32) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lanes_that_share_a_step_take_the_rows_that_pay_for_all_of_them() {
+        let lane = |least, tokens: &[f64]| LaneShare { least, tokens: tokens.to_vec() };
+        let (code, prose) = (lane(1, &[1., 1.95, 2.85, 3.7]), lane(1, &[1., 1.4, 1.45, 1.46]));
+        // a step of 2 or 4 rows a lane: a base, and what each row in use adds
+        let ms = |rows: usize, used: usize| [0., 0., 12., 0., 15.][rows] + 0.8 * used as f64;
+        let mut w = SharedWidth::default();
+        assert_eq!(w.choose(&[], &[code.clone()]), None);
+        // each step is timed first, whatever it promises: with every row it may have in use, and one
+        // with as few as it can
+        let lanes = [code.clone(), code.clone(), prose.clone(), prose.clone()];
+        for (rows, used, times) in [(2, vec![2; 4], 5), (4, vec![4; 4], 5), (4, vec![1; 4], 1)] {
+            for i in 0..times {
+                assert_eq!(w.choose(&[2, 4], &lanes), Some((rows, used.clone())));
+                // (the first two load the step, whatever they take)
+                let load = if used[0] > 1 && i < SharedWidth::LOADS { 90. } else { 0. };
+                w.observe(rows, used.iter().sum(), load + ms(rows, used.iter().sum()));
+            }
+        }
+        assert!((w.row_ms.unwrap() - 0.8).abs() < 1e-9, "{:?}", w.row_ms);
+        // the drafts of the code are worth their rows, those of the prose all but the first are not
+        assert_eq!(w.choose(&[2, 4], &lanes), Some((4, vec![4, 4, 2, 2])));
+        assert_eq!(w.choose(&[2, 4], &[prose.clone(), prose.clone()]), Some((2, vec![2, 2])));
+        // a lane keeps the rows it needs, and one without drafts has a row
+        let fixed = lane(4, &[1., 1., 1., 1.]);
+        assert_eq!(w.choose(&[4], &[fixed, prose.clone(), lane(1, &[1.])]), Some((4, vec![4, 2, 1])));
+        // rows that give nothing are never used, though they cost nothing
+        w.row_ms = Some(0.);
+        assert_eq!(w.choose(&[4], &[lane(1, &[1., 1.9, 1.9, 1.9])]), Some((4, vec![2])));
+        // lanes that cannot tell what a row costs are not kept waiting for it: one lane of two rows at
+        // most, and lanes whose rows in use never come out the same twice
+        let mut few = SharedWidth::default();
+        let short = [lane(1, &[1., 1.9])];
+        let taken: Vec<usize> = (0..20).map(|_| few.choose(&[2], &short).map(|(rows, used)| (few.observe(rows, used[0], 13.), used[0]).1).unwrap()).collect();
+        assert_eq!(taken.iter().filter(|&&used| used == 1).count(), 3, "{taken:?}");
+        let mut mixed = SharedWidth::default();
+        for used in [13, 16, 15, 14, 16, 4] {
+            mixed.observe(4, used, ms(4, used));
+        }
+        assert!((mixed.row_ms.unwrap() - 0.8).abs() < 1e-9);
+        // a step not taken for long is timed again
+        for _ in 0..=TreeCost::STALE {
+            w.observe(2, 8, ms(2, 8));
+        }
+        assert_eq!(w.choose(&[2, 4], &lanes), Some((4, vec![4; 4])));
+    }
 
     #[test]
     fn the_output_norm_calls_take_whole_slots_within_the_limit() {

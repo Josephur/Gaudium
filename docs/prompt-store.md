@@ -26,6 +26,11 @@ gaudium --prompt-store /data/prompts --generate ... --q3-direct <H6>
 They go before the mode and work with `--generate` and `--serve`. With `--prompt-save` a server
 saves every text prompt it reads that allows prompt reuse, so use it for tests, not for service.
 
+A prompt sent with `cache_prompt: false` is written to no file. Builds before this rule wrote some of
+them, with several lanes and `--prompt-save`, and those files stay until newer ones need their room. To
+remove all saved prompts, delete the `.prompt` files: `rm <dir>/*.prompt`. The server may run; it reads
+the prompts again.
+
 ## Where it works
 
 Text prompts of:
@@ -39,6 +44,7 @@ Text prompts of:
   apart.
 - **Direct Qwen4**, one lane, with or without a drafter, at any context. Positions are 64 rows
   apart, or 32 or 8 on a load whose widest prompt tile is that.
+- **Direct Inkling 2**, one lane, at any context. Positions are a widest prompt tile apart.
 
 A file holds the same bytes whatever load wrote it. A prompt saved with one lane comes back into a
 load with several and the other way round, with any context that holds it.

@@ -1687,6 +1687,11 @@ impl G4Widths {
         self.cost.measured.get(&self.keys[i]).map_or(0, |m| m.1)
     }
 
+    /// The largest draft count.
+    pub fn widest(&self) -> u64 {
+        self.shapes[0].spine() as u64
+    }
+
     /// The draft count to make next.
     pub fn choose(&self) -> u64 {
         if self.shapes.len() == 1 {

@@ -49,6 +49,10 @@ width that is not a multiple of 128, or a kernel directory without the steering 
 or audio is refused while steering is on for it (turn it off for that request:
 `"gaudium_steer": {"enabled": false}`).
 
+A request that names its own `gaudium_steer` keeps that setting until it ends; live `POST /gaudium/patch`
+updates affect only requests that did not name one. Any prompt whose dose changes while it is being read is
+not stored in the prefix cache (card, host RAM, or disk).
+
 **Read and reported only, on the other families that have the step taps** (the dense Qwen 3 family, Qwen4-MoE,
 Inkling 2: the same loads and graphs as `--mind-reader`): the readings of generated tokens, the rule, the
 control table, the live control and the Web UI's cards. Their decode graphs have no projection, so **their

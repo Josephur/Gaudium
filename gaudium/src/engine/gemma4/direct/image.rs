@@ -18,6 +18,7 @@ use super::plan::{Embedder, Soft, TILE};
 use super::reuse::INTERVAL;
 use super::runtime::{Resident, Result};
 use crate::engine::direct_audio::Clip;
+use crate::engine::direct_lanes::Refused;
 use crate::engine::direct_vit::rows::par_rows;
 use crate::engine::direct_vit::{Bounds, DirectVit, Form, LayerWeights, Norm, Patches, Projection, SandwichWeights, Tower};
 use crate::engine::gemma4::vision::run::{bf16_of, bf16_vals, layer_bound, layer_tensor, G4vGeo};
@@ -68,13 +69,12 @@ pub(super) fn tower(geo: &G4vGeo) -> std::result::Result<Option<Tower>, String> 
         eps: d.eps,
         gelu_tanh: true,
         clips: d.clipped,
-        slots: Tower::slots_for(patches, 1, false),
+        slots: Tower::slots_for(patches, 1),
         merge: word(d.ppt())?,
         adapter: vec![],
         adapter_tanh: false,
         taps: vec![],
         activations: 0,
-        routed: false,
     }))
 }
 
@@ -183,7 +183,7 @@ impl Encoder {
         // a tower reads patches, the unified sizes the merged patch of a soft token
         let inputs = if self.d.kind == G4vKind::Tower { im.n_patches() } else { rows };
         if rows == 0 || rows > e.size.budget as usize || im.pixels.len() != inputs * self.d.row_len() as usize {
-            return Err(format!("an image of {rows} soft tokens and {} values for an embedder of {}", im.pixels.len(), e.size.budget).into());
+            return Err(Refused(format!("an image of {rows} soft tokens and {} values for an embedder of {}", im.pixels.len(), e.size.budget)).into());
         }
         let input = match &self.share {
             Share::Unified { norms, bias } => {
@@ -211,7 +211,7 @@ impl Encoder {
         let mut patches = Some(self.patches(patch, im)?);
         let front = |_| patches.take().unwrap_or_else(|| unreachable!("one image a run"));
         let pool = |_, rows: &[u16]| pooled(rows, self.d.hid as usize, self.d.ppt() as usize, standard.as_ref());
-        let done = vit.run(session, &[im.n_patches()], front, pool, &|| false)?;
+        let done = vit.run_merged(session, &[im.n_patches()], front, pool, &|| false)?;
         Ok(done.and_then(|mut v| v.pop()).ok_or("the vision tower returned no rows")?)
     }
 
@@ -267,7 +267,7 @@ pub(super) fn encode_clip(r: &mut Resident, e: &Embedder, eps: f32, clip: &Clip,
     let w = e.audio.ok_or("this load's clips go through an audio encoder")?;
     let (width, k, n) = (w.src[1] as usize, w.k as usize, w.n as usize);
     if clip.tokens == 0 || clip.values.len() != clip.tokens * width {
-        return Err(format!("a clip of {} soft tokens and {} values for frames of {width}", clip.tokens, clip.values.len()).into());
+        return Err(Refused(format!("a clip of {} soft tokens and {} values for frames of {width}", clip.tokens, clip.values.len())).into());
     }
     let mut out = Vec::with_capacity(clip.tokens * n);
     for part in clip.values.chunks(e.size.rows() as usize * width) {
@@ -277,9 +277,10 @@ pub(super) fn encode_clip(r: &mut Resident, e: &Embedder, eps: f32, clip: &Clip,
     finite(out)
 }
 
+/// (An input without finite rows is its own request's fault: the card is well.)
 pub(super) fn finite(rows: Vec<u16>) -> Result<Vec<u16>> {
     if rows.iter().any(|v| v & 0x7f80 == 0x7f80) {
-        return Err("the image and audio embedder produced a value that is not finite".into());
+        return Err(Refused("the image and audio embedder produced a value that is not finite".into()).into());
     }
     Ok(rows)
 }
@@ -336,21 +337,6 @@ pub(super) fn cut(at: usize, len: usize, ctx: usize, blocks: &[(usize, usize)]) 
     Cut { start: at.min(ctx.saturating_sub(tile)), end }
 }
 
-/// The row at which a prompt with the image rows `blocks` has the state of the kept position `p`.
-/// No tile ends inside an image, so for a position inside one it is the image's first row: the
-/// rows from there to `p` run again.
-// TODO(rusty-bends-overhaul): a cut of every prompt that holds these blocks ends at this row.
-pub(super) fn stop_row(p: usize, blocks: &[(usize, usize)]) -> usize {
-    blocks.iter().find(|&&(first, n)| first < p && p < first + n).map_or(p, |b| b.0)
-}
-
-/// The kept position whose state a prompt read up to `row` has; `row` itself where it is none.
-// TODO(rusty-bends-overhaul): the inverse of `stop_row` on the multiples of the interval.
-pub(super) fn position_at(row: usize, blocks: &[(usize, usize)]) -> usize {
-    let p = row.next_multiple_of(INTERVAL as usize);
-    if stop_row(p, blocks) == row { p } else { row }
-}
-
 impl Cut {
     /// The tile's tokens. The rows of `spans` hold none of their own: they are `pad`, which is what
     /// the per-layer inputs read for them, like the rows behind the prompt.
@@ -392,6 +378,7 @@ impl Cut {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::direct_prefix::{position_at, stop_row};
 
     fn cuts(from: usize, len: usize, ctx: usize, blocks: &[(usize, usize)]) -> Vec<Cut> {
         let (mut at, mut v) = (from, Vec::new());
@@ -416,7 +403,7 @@ mod tests {
         // frames of 66 rows with 7 rows of text before each
         let blocks: Vec<_> = (0..40).map(|i| (12 + 73 * i, 66)).collect();
         let cold = cuts(0, 2950, 8192, &blocks);
-        let reached: Vec<_> = cold.iter().map(|c| position_at(c.end, &blocks)).filter(|p| p.is_multiple_of(grid)).collect();
+        let reached: Vec<_> = cold.iter().map(|c| position_at(c.end, &blocks, grid)).filter(|p| p.is_multiple_of(grid)).collect();
         assert_eq!(reached, [1024, 2048]);
         for p in reached {
             let row = stop_row(p, &blocks);
@@ -425,7 +412,7 @@ mod tests {
             let rest: Vec<_> = cold.iter().copied().filter(|c| c.end > row).collect();
             assert_eq!(cuts(row, 2950, 8192, &blocks), rest);
         }
-        assert_eq!((stop_row(1024, &[]), position_at(1024, &[]), position_at(1000, &[])), (1024, 1024, 1000));
+        assert_eq!((stop_row(1024, &[]), position_at(1024, &[], grid), position_at(1000, &[], grid)), (1024, 1024, 1000));
         assert_eq!((stop_row(1024, &[(1024, 66)]), stop_row(1024, &[(958, 66)])), (1024, 1024));
     }
 

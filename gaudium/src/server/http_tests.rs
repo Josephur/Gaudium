@@ -3300,6 +3300,29 @@ fn method_off_runs_a_request_without_its_drafter() {
     assert_eq!(status, 400, "{}", v.dump());
 }
 
+/// Drafting Gemma 4 lanes take `gaudium_method: "0"` on Direct, where each lane chooses for itself;
+/// the graph path's shared step refuses it.
+#[test]
+fn direct_gemma4_lanes_take_a_request_without_drafts() {
+    let mut h = harness();
+    let state = Arc::get_mut(&mut h.state).unwrap();
+    state.models[0].spec.family = ModelFamily::Gemma4;
+    state.models[0].lanes = 4;
+    let id = state.models[0].id.clone();
+    let opts = ModelRunOptions { draft_model: Some("test-dflash2".into()), ..Default::default() };
+    state.cfg.per_model = vec![(id.clone(), opts)];
+    let ask = r#","temperature":0,"gaudium_method":"0""#;
+    let (status, v) = h.chat(ask);
+    assert_eq!(status, 400, "{}", v.dump());
+    let worker = direct::Route::Glimmer { h6: "unused".into(), profile: None, bytes: 1 };
+    let state = Arc::get_mut(&mut h.state).unwrap();
+    state.comparison = Some(direct::Comparison::Aliases([(id, worker)].into()));
+    h.script("t\n</think>\n\nplain={plain}");
+    let (status, v) = h.chat(ask);
+    assert_eq!(status, 200, "{}", v.dump());
+    assert_eq!(s(&v, &["choices", "0", "message", "content"]), "plain=true");
+}
+
 /// Every generation of an image request with `n` choices runs with the request's tower inputs.
 #[test]
 fn every_choice_of_an_image_request_gets_its_images() {
@@ -3438,7 +3461,7 @@ fn media_requests_are_refused_with_the_reason() {
         ),
         (
             broken_mp4.to_string(),
-            "video 1: this is a video file, which the server does not decode",
+            "video 1: MP4 truncated 'ftyp' box",
         ),
         (
             r#"{"type":"input_audio","input_audio":{"data":"AA==","format":"wav"}}"#.to_string(),
@@ -3450,7 +3473,7 @@ fn media_requests_are_refused_with_the_reason() {
         assert_eq!(status, 400, "{p}: {text}");
         assert!(text.contains(want), "{p}: expected '{want}' in {text}");
     }
-    // with a decoder installed the same file is opened, and refused for what is wrong with it
+    // a decoder on the card changes nothing for a file that no decoder can open
     h.state.media.lock().unwrap().decoder_stands_in = true;
     let (status, text) = h.post("/v1/chat/completions", &part(broken_mp4));
     assert!(status == 400 && text.contains("video 1: MP4 truncated 'ftyp' box"), "{status} {text}");
@@ -3476,6 +3499,40 @@ fn media_requests_are_refused_with_the_reason() {
     let (status, text) = text_only.post("/v1/chat/completions", &part(&img));
     assert_eq!(status, 400);
     assert!(text.contains("takes no images or videos"), "{text}");
+}
+
+/// An H.264 file is decoded without a card, whatever `--vdec` says, and HEVC when the server allows
+/// it; a file that is damaged costs only its own request.
+#[test]
+fn a_video_file_is_decoded_without_a_card() {
+    let h = vision_harness(1024, 512);
+    let ask = |file: &[u8]| {
+        let body = format!(
+            r#"{{"messages":[{{"role":"user","content":[{{"type":"video_url","video_url":{{"url":"data:video/mp4;base64,{}"}}}},{{"type":"text","text":"What is it?"}}]}}]}}"#,
+            crate::base64::encode(file)
+        );
+        h.post("/v1/chat/completions", &body)
+    };
+    let file = crate::media::soft::small_file([90, 60], false);
+    h.script("grey");
+    let (status, text) = ask(&file);
+    assert!(status == 200 && text.contains("grey"), "{status} {text}");
+    assert_eq!(h.images.lock().unwrap().last().unwrap().len(), 1);
+    let mut bad = file.clone();
+    let at = bad.len() - 800;
+    bad[at..at + 400].fill(0xff);
+    let (status, text) = ask(&bad);
+    assert!(status == 400 && text.contains("video 1: "), "{status} {text}");
+    h.script("still here");
+    let (status, text) = ask(&file);
+    assert!(status == 200 && text.contains("still here"), "{status} {text}");
+    let hevc = crate::media::soft::small_file([90, 60], true);
+    let (status, text) = ask(&hevc);
+    assert!(status == 400 && text.contains("--vdec-cpu-hevc"), "{status} {text}");
+    h.state.media.lock().unwrap().config.cpu_hevc = true;
+    h.script("also grey");
+    let (status, text) = ask(&hevc);
+    assert!(status == 200 && text.contains("also grey"), "{status} {text}");
 }
 
 /// A chat may go on with a model that takes no images or no audio: what its earlier messages hold is

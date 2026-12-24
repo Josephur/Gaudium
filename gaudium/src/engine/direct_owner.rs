@@ -5,7 +5,7 @@ use super::qwen4::direct::device::{Exclusive, Lease};
 use super::{fp8_graph::WeightPrecision, mem_report::MemReport, EngineConfig, LaneView};
 use crate::{live_report::LiveReporter, signals::LoadStop, verified::KvDtype};
 use g2cf_exec::{
-    runtime::dag::{DagConfig, MAX_STOCK_SHARED_BYTES},
+    runtime::dag::{DagConfig, MAX_COMPACT_SHARED_BYTES, MAX_STOCK_SHARED_BYTES},
     tpc::H6_BYTES,
 };
 use std::path::{Path, PathBuf};
@@ -113,6 +113,15 @@ fn stock_dag(bytes: u64) -> Result<DagConfig, String> {
 // everything stock_total charges.
 pub(super) fn stock_config(bytes: u64) -> Result<DagConfig, String> {
     let config = stock_dag(bytes)?;
+    super::direct_hbm::check_free(stock_total(bytes)?)?;
+    Ok(config)
+}
+
+/// As [`stock_config`], for a session that routes experts; `bytes` includes
+/// [`super::direct_experts::routes::SETUP`].
+pub(super) fn routed_config(bytes: u64) -> Result<DagConfig, String> {
+    let config = DagConfig { shared_bytes: MAX_COMPACT_SHARED_BYTES, ..stock_dag(bytes)? };
+    let config = config.validate_compact().map_err(|e| e.to_string())?;
     super::direct_hbm::check_free(stock_total(bytes)?)?;
     Ok(config)
 }
@@ -357,13 +366,14 @@ pub(super) fn acquire(parent: Option<u32>) -> Result<(Exclusive, Lease), String>
 /// What each lane of a batch does, for the live report.
 pub(super) struct LaneViews {
     lanes: Vec<LaneView>,
-    pending: u64,
+    /// Of the running step: the tokens it made, the drafts it tried and those it took.
+    pending: [u64; 3],
     active: bool,
 }
 
 impl LaneViews {
     pub fn new(lanes: u32) -> Self {
-        Self { lanes: vec![LaneView::default(); lanes as usize], pending: 0, active: false }
+        Self { lanes: vec![LaneView::default(); lanes as usize], pending: [0; 3], active: false }
     }
 
     pub fn admit(&mut self, live: &LiveReporter, lane: usize, prompt: usize) {
@@ -384,21 +394,30 @@ impl LaneViews {
         live.set_cached(rows as u64);
     }
 
-    /// Called once per live lane after the collective step completes.
+    /// The running step tries `drafts` of a lane's tokens.
+    pub fn drafted(&mut self, drafts: usize) {
+        self.pending[1] += drafts as u64;
+    }
+
+    /// Called once per live lane after the collective step completes: `pos` rows of it are read.
+    // TODO(rusty-bends-overhaul): from its prompt's last row on, a lane has made a token per row.
     pub fn advanced(&mut self, live: &LiveReporter, lane: usize, pos: usize, elapsed: Duration) {
         let row = &mut self.lanes[lane];
-        if pos as u64 <= row.prompt_tokens {
+        let pos = pos as u64;
+        if pos <= row.prompt_tokens {
             live.select_prefill_lane(lane);
-            live.prefill_progress(pos as u64);
+            live.prefill_progress(pos);
         }
-        if pos as u64 >= row.prompt_tokens {
+        if pos >= row.prompt_tokens {
             row.state = "decode";
-            row.generated += 1;
-            if row.generated == 1 {
+            if row.generated == 0 {
                 live.lane_first(elapsed.as_secs_f64() * 1000.0);
-            } else {
-                self.pending += 1;
+                row.generated = 1;
             }
+            let made = (pos + 1 - row.prompt_tokens).saturating_sub(row.generated);
+            row.generated += made;
+            self.pending[0] += made;
+            self.pending[2] += made.saturating_sub(1);
         }
     }
 
@@ -407,8 +426,11 @@ impl LaneViews {
     }
 
     pub fn completed(&mut self, live: &LiveReporter) {
-        if self.pending > 0 {
-            live.step(std::mem::take(&mut self.pending), 0, 0);
+        let [made, drafted, taken] = std::mem::take(&mut self.pending);
+        if made > 0 {
+            live.step(made, drafted, taken);
+        } else {
+            live.no_step();
         }
         live.lane_view(&self.lanes);
         if self.active && !self.lanes.iter().any(|l| l.busy) {
@@ -470,6 +492,10 @@ impl Owner {
 
     pub fn cached(&self, lane: usize, rows: usize) {
         self.lanes.cached(&self.live, lane, rows);
+    }
+
+    pub fn drafted(&mut self, drafts: usize) {
+        self.lanes.drafted(drafts);
     }
 
     pub fn advanced(&mut self, lane: usize, pos: usize, elapsed: Duration) {
@@ -623,6 +649,31 @@ mod tests {
             overrides[OsStr::new("GAUDI_CARDLOCK_DIR")],
             Some(OsStr::new("/queue"))
         );
+    }
+
+    #[test]
+    fn a_lane_counts_a_token_for_every_row_behind_its_prompt() {
+        let live = LiveReporter::in_memory("gaudium", "test", "engine");
+        let mut views = LaneViews::new(2);
+        // each lane's drafts, and the rows of it that are read when the step is over
+        let step = |views: &mut LaneViews, lanes: &[(usize, usize, usize)]| {
+            for &(lane, drafts, pos) in lanes {
+                views.drafted(drafts);
+                views.advanced(&live, lane, pos, Duration::from_millis(5));
+            }
+            views.completed(&live);
+            let s = live.profile_handle().request_summary().unwrap();
+            (s.gen_tokens, s.launches, s.drafted, s.accepted)
+        };
+        views.admit(&live, 0, 10);
+        assert_eq!(step(&mut views, &[(0, 0, 6)]), (0, 0, 0, 0));
+        // the last row of a prompt makes the first token, which is no decode step
+        assert_eq!(step(&mut views, &[(0, 0, 10)]), (1, 0, 0, 0));
+        assert_eq!(step(&mut views, &[(0, 3, 13)]), (4, 1, 3, 2));
+        views.admit(&live, 1, 4);
+        assert_eq!(step(&mut views, &[(0, 3, 14), (1, 0, 4)]), (6, 2, 6, 2));
+        assert_eq!(step(&mut views, &[(0, 3, 18), (1, 2, 5)]), (11, 3, 11, 5));
+        assert_eq!((views.lanes[0].generated, views.lanes[1].generated), (9, 2));
     }
 
     /// A worker that says when it catches SIGTERM, and answers one with a byte per signal it got.

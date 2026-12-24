@@ -525,7 +525,13 @@ impl HostSide {
                 }
                 None => tier.calibrate(copier)?,
             }
-            sides.push(Self { tier, store: Arc::clone(&store), areas: areas.to_vec(), rows, run: None });
+            sides.push(Self {
+                tier,
+                store: Arc::clone(&store),
+                areas: areas.to_vec(),
+                rows,
+                run: None,
+            });
         }
         let tier = &sides[0].tier;
         let (per_row, per_state) = tier.bytes_per_row_and_state();
@@ -592,6 +598,11 @@ impl HostSide {
         self.tier.rows_replaced(self.rows);
     }
 
+    /// A request came whose prompt has not begun.
+    pub(super) fn not_begun(&mut self) {
+        self.tier.not_begun();
+    }
+
     /// The request reads its prompt from row `resume` on.
     pub(super) fn started(&mut self, resume: u64) {
         self.run = Some(Running { resume, started: Instant::now(), read: None });
@@ -630,10 +641,11 @@ impl HostSide {
         Ok(())
     }
 
-    /// Copies of a mock card count as fast ones, however busy the machine is that runs the test.
+    /// Copies of a mock card count as fast ones and its prompts as slowly read, however busy the machine
+    /// is that runs the test: a prompt it is to lose is always saved, and whole.
     #[cfg(test)]
     pub(super) fn fast_copies(mut self) -> Self {
-        self.tier.set_rates(host_tier::Rates { to_host: 100 << 30, to_device: 100 << 30, ..Default::default() });
+        self.tier.fix_rates(host_tier::Rates { to_host: 100 << 30, to_device: 100 << 30, prefill_rows: 1 });
         self
     }
 

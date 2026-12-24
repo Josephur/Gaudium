@@ -162,7 +162,9 @@ launch.
 While a reply streams, the docked readout above the composer shows the method, precision, temperature and
 seed, then decode rate, time to first token, prefill rate, time per step and steps, from the stream's
 `timings` and the `live` events. Its strip splits each step's time (verify, drafts, readout, other) and
-shows the HBM traffic from the engine's level-0 profile. For a speculative method its chart draws the
+shows the HBM traffic from the engine's level-0 profile (`profiling.md`): counted by the card on a Direct
+engine, else modelled, which the tile's tooltip and foot say. A number the card does not give is replaced by
+the reason. For a speculative method its chart draws the
 tokens of each decode step: while streaming from the chunks' cumulative `launches`, after the reply from
 `gaudium.aseq`. A reply with neither (an engine without a launch feed) shows "per-step record not available"
 in place of the chart, never bars spread from a total. The readout can be folded to one line. After the

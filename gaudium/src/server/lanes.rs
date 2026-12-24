@@ -135,6 +135,7 @@ impl LaneHub {
             hub: self,
             idx,
             shares_decode_rope,
+            media_beside: false,
             ended: false,
             yielded: false,
             on_lanes: None,
@@ -169,6 +170,8 @@ pub(super) struct HubFeed<'a> {
     hub: &'a LaneHub,
     idx: usize,
     shares_decode_rope: bool,
+    /// Requests with images or audio run beside the others: the engine's lanes keep their media.
+    pub media_beside: bool,
     /// The feed ended the session (`FeedHead::End`): from then on it hands out nothing.
     pub ended: bool,
     /// The feed stopped the session to hand the card's turn back (`FeedHead::End` with requests
@@ -214,7 +217,7 @@ impl LaneFeed for HubFeed<'_> {
                 SessionMove::SmWait => FeedHead::Empty,
                 SessionMove::SmAdmit => match m.queue.front() {
                     Some((_, j)) => FeedHead::Job {
-                        exclusive: j.exclusive(self.shares_decode_rope),
+                        exclusive: !self.media_beside && j.exclusive(self.shares_decode_rope),
                     },
                     None => FeedHead::Empty,
                 },
@@ -405,6 +408,9 @@ mod tests {
         assert_eq!(shared.head(false), FeedHead::Job { exclusive: false });
         let _ = shared.take().unwrap();
         assert_eq!(shared.head(false), FeedHead::Job { exclusive: true });
+        // lanes that keep their own media run it beside the others
+        shared.media_beside = true;
+        assert_eq!(shared.head(false), FeedHead::Job { exclusive: false });
         let _ = shared.take().unwrap();
         assert_eq!(shared.head(true), FeedHead::End);
 

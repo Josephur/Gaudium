@@ -314,8 +314,6 @@ fn precision_json(spec: &ModelSpec, facts: &RunFacts, dt: Option<&StepDtypes>) -
     };
     if spec.fp8_quantized && !facts.fp8_weights && !facts.fp8_moe_experts {
         weights.push_str(" (FP8 checkpoint dequantised at load)");
-    } else if spec.fp8_quantized && !facts.fp8_weights && facts.fp8_moe_experts {
-        weights.push_str(" (dense weights dequantised at load)");
     }
     let mut out = format!("{{\"weights\":{}", jq(&weights));
     if let Some(kv) = dt.and_then(|d| d.kv) {
@@ -1031,7 +1029,7 @@ mod tests {
         let vh = json::parse_json(&model_desc_json("q4", "q4", &spec_b, 4096, &hybrid, None)).unwrap();
         assert_eq!(
             vh.get("precision").and_then(|p| p.get("weights")).and_then(|x| x.as_str()),
-            Some("BF16 dense + FP8 routed MoE, FP8 readout (--lm-head fp8) (dense weights dequantised at load)")
+            Some("BF16 dense + FP8 routed MoE, FP8 readout (--lm-head fp8)")
         );
     }
 

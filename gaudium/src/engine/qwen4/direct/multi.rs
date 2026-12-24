@@ -4,7 +4,7 @@ use super::{
     abi,
     device::Lease,
     experts, hc,
-    planner::{RowsBindings, RowsPlan},
+    planner::{in_parallel, RowsBindings, RowsPlan, Widths},
     point, replay,
     resident::Result,
     rows,
@@ -135,9 +135,7 @@ pub(super) fn hbm_limit() -> std::result::Result<u64, String> {
 /// so a wider tile never makes a load fail that fits with narrower ones.
 // TODO(rusty-bends-overhaul): every plan in `taken` shares taken[0]'s layout and catalog, each
 // tier adds at most one width, and a width stays only if `fits` admitted the set holding it.
-pub(super) fn widen(
-    spec: &crate::engine::ModelSpec,
-    ctx: u64,
+pub(super) fn widen(widths: &mut Widths<'_>,
     taken: &mut Vec<RowsPlan>,
     tiers: &[&[u64]],
     mut fits: impl FnMut(&[RowsPlan]) -> Result<bool>,
@@ -145,29 +143,27 @@ pub(super) fn widen(
     let first = taken.first().ok_or("no base plan to widen")?;
     let (layout, banks) = (first.layout.clone(), packed::catalog(first)?);
     for tier in tiers {
-        'tier: for &t in *tier {
-            // A long replay step splits its indexer into row panels of 16 prompt positions or
-            // more. Each must fit one completion window.
-            if !super::planner::indexer_fits(t.min(16), ctx) {
-                continue;
+        // A long replay step splits its indexer into row panels of 16 prompt positions or
+        // more. Each must fit one completion window.
+        let rows = tier.iter().filter(|&&t| super::planner::indexer_fits(t.min(16), widths.max_ctx()));
+        // (a wide tile in less workspace takes a program more a layer, so it comes second)
+        let forms: Vec<_> = rows
+            .flat_map(|&t| [(t, false), (t, true)].into_iter().take(if super::wide_prompt::is_wide_rows(t) { 2 } else { 1 }))
+            .collect();
+        for (i, &form) in forms.iter().enumerate() {
+            if i == 1 {
+                // (the widest does not fit, so the others are asked for)
+                widths.ahead(&forms[1..]);
             }
-            // (a wide tile in less workspace takes a program more a layer, so it comes second)
-            let forms: &[fn(&crate::engine::ModelSpec, u64, u64) -> std::result::Result<RowsPlan, String>] = if super::wide_prompt::is_wide_rows(t) {
-                &[RowsPlan::build_wide_prompt_ctx, RowsPlan::build_wide_prompt_packed]
-            } else {
-                &[RowsPlan::build_replay_ctx]
-            };
-            for form in forms {
-                let p = form(spec, t, ctx)?;
-                if p.layout != layout || !packed::uses_only(&p, &banks)? {
-                    return Err("incompatible Qwen4 Direct prompt and decode layouts".into());
-                }
-                taken.push(p);
-                if routes_fit(taken)? && fits(taken)? {
-                    break 'tier;
-                }
-                taken.pop();
+            let p = widths.plan(form)?;
+            if p.layout != layout || !packed::uses_only(&p, &banks)? {
+                return Err("incompatible Qwen4 Direct prompt and decode layouts".into());
             }
+            taken.push(p);
+            if routes_fit(taken)? && fits(taken)? {
+                break;
+            }
+            taken.pop();
         }
     }
     Ok(())
@@ -742,6 +738,7 @@ impl Bound<'_> {
             w3: bank("EW3")?,
             scales: if fp8 { Some([bank("EW12_scale")?, bank("EW3_scale")?]) } else { None },
             real_rows: if trim { Some(self.t("sp_rp_first")?) } else { None },
+            rows_from: if self.b.paired() || (self.p.batched && !self.p.prompt_only) { Some(self.id_lines.subspan(0, self.p.rows * CACHE_LINE)?) } else { None },
             own: Buffers::find(pass, fp8, |part| match part {
                 Part::Words => self.t(&RowsPlan::fp8_words(l)),
                 _ => t(&format!("mw_{}", super::planner::expert_field(pass, fp8, part))),
@@ -1603,7 +1600,7 @@ mod tests {
                                 use g2cf_exec::tpc::{Element::U32, Operand::Output};
                                 for (a, o) in args.iter().zip(p.spec.operands) {
                                     // A publisher writes only from its word coordinate on.
-                                    let sliced = matches!(p.file, rows::PLAN | rows::PLAN8 | group::COPY);
+                                    let sliced = rows::publishes(p.file) || p.file == group::COPY;
                                     let skip = match (o, scalars.as_slice()) {
                                         (Output(U32), [v]) if sliced => 4 * u64::from(*v),
                                         _ => 0,
@@ -1769,6 +1766,30 @@ mod tests {
         }
         Ok(())
     }
+    /// A width planned from the steps the widths of a load share is the one planned by itself, made
+    /// ahead beside the others or when it is asked for.
+    #[test]
+    fn widths_planned_together_are_those_planned_alone() {
+        let spec = crate::engine::qwen4::tests::spec_35b();
+        let ctx = 262_144;
+        let text = |p: RowsPlan| {
+            route_bytes(&p).unwrap();
+            format!("{p:?}")
+        };
+        let forms = [(1, false), (64, false), (512, true)];
+        let mut widths = Widths::new(&spec, ctx).unwrap();
+        // (the first is made when it is asked for)
+        widths.ahead(&forms[1..]);
+        let alone = crate::engine::qwen4::direct::planner::in_parallel(&forms, |&(rows, packed)| {
+            let plan = if packed { RowsPlan::build_wide_prompt_packed(&spec, rows, ctx) } else { RowsPlan::build_replay_ctx(&spec, rows, ctx) };
+            text(plan.unwrap())
+        });
+        for (form, alone) in forms.into_iter().zip(alone) {
+            // (not `assert_eq`: a plan prints as megabytes)
+            assert!(text(widths.plan(form).unwrap()) == alone, "{form:?}");
+        }
+    }
+
     /// A tier adds the first of its widths the budget admits beside what is taken, and a load
     /// that fits only its fixed widths keeps them: a wide tile never costs the context.
     #[test]
@@ -1777,22 +1798,22 @@ mod tests {
         let base = || vec![RowsPlan::build_replay_ctx(&spec, 1, 8192).unwrap()];
         let rows = |v: &[RowsPlan]| v.iter().map(|p| p.rows).collect::<Vec<_>>();
         let mut all = base();
-        widen(&spec, 8192, &mut all, &[&[8], &[64, 32]], |_| Ok(true)).unwrap();
+        widen(&mut Widths::new(&spec, 8192).unwrap(), &mut all, &[&[8], &[64, 32]], |_| Ok(true)).unwrap();
         assert_eq!(rows(&all), [1, 8, 64]);
         // a budget that admits 32 rows of workspace but not 64
         let cap = RowsPlan::build_replay_ctx(&spec, 32, 8192).unwrap().scratch_bytes;
         let mut some = base();
-        widen(&spec, 8192, &mut some, &[&[8], &[64, 32]], |v| {
+        widen(&mut Widths::new(&spec, 8192).unwrap(), &mut some, &[&[8], &[64, 32]], |v| {
             Ok(v.iter().all(|p| p.scratch_bytes <= cap))
         })
         .unwrap();
         assert_eq!(rows(&some), [1, 8, 32]);
         let mut none = base();
-        widen(&spec, 8192, &mut none, &[&[8], &[64, 32]], |v| Ok(v.len() == 1)).unwrap();
+        widen(&mut Widths::new(&spec, 8192).unwrap(), &mut none, &[&[8], &[64, 32]], |v| Ok(v.len() == 1)).unwrap();
         assert_eq!(rows(&none), [1]);
         // every taken plan shares the base layout
         assert!(all.iter().chain(&some).all(|p| p.layout == all[0].layout));
-        assert!(widen(&spec, 8192, &mut Vec::new(), &[&[8]], |_| Ok(true)).is_err());
+        assert!(widen(&mut Widths::new(&spec, 8192).unwrap(), &mut Vec::new(), &[&[8]], |_| Ok(true)).is_err());
     }
 
     /// The route table of a step is as long as its descriptors, for both parities, and the widths
@@ -1805,7 +1826,7 @@ mod tests {
             scope.spawn(move || {
             let mut plans: Vec<_> =
                 [1, 2, 4, 8].into_iter().map(|t| RowsPlan::build_replay_ctx(spec, t, ctx).unwrap()).collect();
-            widen(spec, ctx, &mut plans, &[&[32], &[64], &[512, 256, 128]], |_| Ok(true)).unwrap();
+            widen(&mut Widths::new(spec, ctx).unwrap(), &mut plans, &[&[32], &[64], &[512, 256, 128]], |_| Ok(true)).unwrap();
             assert_eq!(plans.iter().map(|p| p.rows).collect::<Vec<_>>(), [1, 2, 4, 8, 32, 64, 512], "context {ctx}");
             let mut sum = 0;
             for p in &plans {
@@ -3573,7 +3594,7 @@ mod tests {
                                     assert_eq!(u64::from(k.space.grid[0]) * 4096, ctx);
                                     assert_eq!(k.space.grid[1], 1);
                                 }
-                                "direct_rows_group_gaudi2.o" => {
+                                group::GROUP_FROM => {
                                     routed_groups += 1;
                                     assert_eq!(args[0].size[..2], [8, 16]);
                                     assert_eq!(args[2].size[0], 128);
@@ -3858,7 +3879,7 @@ mod tests {
         assert_eq!(count_file(&w_seq, group::COMB_PAD), 0);
         assert_eq!(count_file(&w_seq, group::GROUP_WIDE), LAYERS - 1);
 
-        // Batched T=64 plan stays on stock GROUP and combine even with prefill_commit=true.
+        // Batched T=64 plan keeps the grouping of all rows, and the stock combine, even with prefill_commit=true.
         let mut batched_t64 = RowsPlan::build(&spec, 64).unwrap();
         batched_t64.batched = true;
         let b_model = arena.subspan(0, batched_t64.layout.bytes()).unwrap();
@@ -3876,7 +3897,7 @@ mod tests {
         .unwrap();
         assert_eq!(count_file(&b_seq, group::GROUP_TRIM), 0);
         assert_eq!(count_file(&b_seq, group::COMB_PAD), 0);
-        assert_eq!(count_file(&b_seq, group::GROUP), LAYERS);
+        assert_eq!(count_file(&b_seq, group::GROUP_FROM), LAYERS);
         assert_eq!(count_file(&b_seq, combine::NAME), LAYERS);
     }
 }

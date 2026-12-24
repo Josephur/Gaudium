@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use crate::core::qwen4::resolve_q4_ple_shard;
 use crate::engine::qwen4::ple_storage;
 use crate::engine::qwen4_ple::{
-    advise, f32_row_to_bf16, read_row_bf16_at, FileAdvice, RowDtype, ShardRef,
+    advise, read_row_bf16_at, FileAdvice, RowDtype, ShardRef,
 };
 use crate::hostmem::{AnonMap, HostMemory};
 
@@ -270,8 +270,10 @@ pub(crate) struct ResidentBacking {
 
 struct ResidentInner {
     chunks: Vec<RwLock<ChunkState>>,
+    dtype: RowDtype,
     chunk_rows: u64,
     total_rows: u64,
+    /// Bytes of a row as it is kept here: BF16, or FP8 codes.
     row_width: usize,
     layer_label: usize,
     loaded_chunks: AtomicU64,
@@ -479,13 +481,14 @@ impl ResidentTable {
         host_override: Option<HostMemory>,
     ) -> Self {
         let total_rows = backing.shard_rows.saturating_mul(backing.split_parts);
-        let row_width = backing.head_dim * 2;
+        let row_width = backing.head_dim * backing.dtype.kept() as usize;
         let chunk_rows = chunk_rows.max(1);
         let num_chunks = total_rows.div_ceil(chunk_rows) as usize;
         let target_chunks = Self::chunks_for_budget(total_rows, row_width, chunk_rows, target_bytes);
         let chunks = (0..num_chunks).map(|_| RwLock::new(ChunkState::Unloaded)).collect();
         let inner = Arc::new(ResidentInner {
             chunks,
+            dtype: backing.dtype,
             chunk_rows,
             total_rows,
             row_width,
@@ -524,7 +527,7 @@ impl ResidentTable {
         }
     }
 
-    /// Attempts to read `row` directly from RAM into `dst`. Returns `true` on RAM hit.
+    /// Attempts to read `row` from RAM into `dst`, as BF16. Returns `true` on RAM hit.
     #[inline]
     pub(crate) fn try_read_row(&self, row: u64, dst: &mut [u8]) -> bool {
         let chunk_idx = (row / self.inner.chunk_rows) as usize;
@@ -538,10 +541,15 @@ impl ResidentTable {
         let in_chunk = (row % self.inner.chunk_rows) as usize;
         let off = in_chunk * self.inner.row_width;
         let end = off + self.inner.row_width;
-        if end > *bytes || dst.len() != self.inner.row_width {
+        let bf16_width = self.inner.row_width / self.inner.dtype.kept() as usize * 2;
+        if end > *bytes || dst.len() != bf16_width {
             return false;
         }
-        dst.copy_from_slice(&map.as_slice()[off..end]);
+        let kept = &map.as_slice()[off..end];
+        match &self.inner.dtype {
+            codes @ RowDtype::Fp8(_) => codes.to_bf16(kept, dst),
+            RowDtype::Bf16 | RowDtype::F32 => dst.copy_from_slice(kept),
+        }
         true
     }
 
@@ -814,16 +822,16 @@ fn load_chunk_worker(
                 io_failed = true;
                 break;
             }
-            let bf16_len = take * row_width;
-            let src_bf16 = if backing.dtype == RowDtype::Bf16 {
-                &raw_buf[..bf16_len]
+            let kept_len = take * row_width;
+            let kept = if backing.dtype == RowDtype::F32 {
+                backing.dtype.to_bf16(&raw_buf[..raw_len], &mut bf16_buf[..kept_len]);
+                &bf16_buf[..kept_len]
             } else {
-                f32_row_to_bf16(&raw_buf[..raw_len], &mut bf16_buf[..bf16_len]);
-                &bf16_buf[..bf16_len]
+                &raw_buf[..raw_len]
             };
-            hasher.update(src_bf16);
-            map.as_mut_slice()[dst_off..dst_off + bf16_len].copy_from_slice(src_bf16);
-            dst_off += bf16_len;
+            hasher.update(kept);
+            map.as_mut_slice()[dst_off..dst_off + kept_len].copy_from_slice(kept);
+            dst_off += kept_len;
             cur_row += take as u64;
         }
 
@@ -998,11 +1006,7 @@ impl DiskJob {
     fn run_worker(&self, slot: usize) {
         let mut indices = Vec::new();
         let mut data = Vec::new();
-        let mut f32_buf = if self.dtype == RowDtype::F32 {
-            vec![0u8; self.row_bytes]
-        } else {
-            Vec::new()
-        };
+        let mut stored = vec![0u8; self.row_bytes];
         let mut err: Option<String> = None;
         loop {
             let idx = self.next.fetch_add(1, Ordering::Relaxed);
@@ -1015,12 +1019,12 @@ impl DiskJob {
             let dst = &mut data[base..base + self.head_bytes];
             let res = read_row_bf16_at(
                 &self.files[file_idx],
-                self.dtype,
+                &self.dtype,
                 at,
                 row,
                 shard,
                 dst,
-                &mut f32_buf,
+                &mut stored,
             );
             match res {
                 Ok(()) => indices.push(idx),
@@ -1120,7 +1124,7 @@ impl PleIoPool {
     pub(crate) fn read_parallel(
         &self,
         files: &Arc<Vec<File>>,
-        dtype: RowDtype,
+        dtype: &RowDtype,
         head_bytes: usize,
         row_bytes: usize,
         items: Vec<(u64, u64, usize, u64)>,
@@ -1136,11 +1140,7 @@ impl PleIoPool {
         let max_workers = worker_limit.clamp(1, self.threads.len() + 1).min(items.len());
         if max_workers == 1 {
             let mut out = vec![0u8; items.len() * head_bytes];
-            let mut f32_buf = if dtype == RowDtype::F32 {
-                vec![0u8; row_bytes]
-            } else {
-                Vec::new()
-            };
+            let mut stored = vec![0u8; row_bytes];
             for (k, &(row, shard, file_idx, at)) in items.iter().enumerate() {
                 let dst = &mut out[k * head_bytes..(k + 1) * head_bytes];
                 read_row_bf16_at(
@@ -1150,7 +1150,7 @@ impl PleIoPool {
                     row,
                     shard,
                     dst,
-                    &mut f32_buf,
+                    &mut stored,
                 )?;
             }
             return Ok(out);
@@ -1161,7 +1161,7 @@ impl PleIoPool {
         let n_items = items.len();
         let job = Arc::new(DiskJob {
             files: Arc::clone(files),
-            dtype,
+            dtype: *dtype,
             head_bytes,
             row_bytes,
             items,

@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 // Digest of the ordered TPC text pins and little-endian worker counts.
 // A new program, worker grid or text requires rechecking the placements.
 const VISITS: [u8; 48] = super::super::abi::pin(
-    "1aa4dd0ac6ad512400aac9c0f27a9ec33c824d45f84f9745348ce46ab020507b468778fd5770b208d204c105be93286e",
+    "eecca986fe9468b7311577ec31b968fec79b78c9191dd8540f726bf198355fffb3fc62b63682677358ae8a00150d0059",
 );
 
 fn visits(g: &Graph<'_>) -> Result<Vec<(&'static str, u32)>> {
@@ -46,8 +46,10 @@ fn visits(g: &Graph<'_>) -> Result<Vec<(&'static str, u32)>> {
         profile.extend_from_slice(&workers.to_le_bytes());
         calls.push((p.file, workers));
     }
-    if g2cf_proto::crypto::sha384(&profile) != VISITS {
-        return Err("unqualified Direct token kernel sequence".into());
+    let found = g2cf_proto::crypto::sha384(&profile);
+    if found != VISITS {
+        let hex: String = found.iter().map(|b| format!("{b:02x}")).collect();
+        return Err(format!("unqualified Direct token kernel sequence {hex}").into());
     }
     Ok(calls)
 }

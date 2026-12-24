@@ -199,17 +199,26 @@ pub(crate) struct Emit<'a> {
     /// The decoder whose layers the pass runs: the target's or the drafter's.
     pub(crate) m: &'a Decoder,
     pub(crate) sight: Sight,
+    /// Optional staged steering kernel (target decoder only; always `None` when `--steer` is off
+    /// or on drafter passes).
+    pub(crate) steer: Option<&'a crate::engine::direct_steer::SteerKernel<'a>>,
 }
 
 impl<'a> Emit<'a> {
     /// The target's passes.
     pub(crate) fn new(k: &'a Kernels<'a>, l: &'a Layout) -> Self {
-        Self { k, l, m: &l.dec, sight: Sight::Causal }
+        Self { k, l, m: &l.dec, sight: Sight::Causal, steer: None }
+    }
+
+    /// Attaches the staged steering kernel for target passes.
+    pub(crate) fn with_steer(mut self, steer: Option<&'a crate::engine::direct_steer::SteerKernel<'a>>) -> Self {
+        self.steer = steer;
+        self
     }
 
     /// The drafter's passes.
     fn drafter(&self, dr: &'a Drafter) -> Self {
-        Self { k: self.k, l: self.l, m: &dr.dec, sight: Sight::Below }
+        Self { k: self.k, l: self.l, m: &dr.dec, sight: Sight::Below, steer: None }
     }
 
     fn hp(&self) -> u32 {
@@ -232,7 +241,7 @@ impl<'a> Emit<'a> {
         let mut v = Vec::new();
         for a in &self.l.tile {
             v.extend(a.flow.x);
-            v.extend([a.h, a.flow.ids]);
+            v.extend([a.h, a.h8, a.flow.ids]);
         }
         v.extend(self.l.glob.scores);
         v.extend(self.l.glob.probs);
@@ -240,12 +249,24 @@ impl<'a> Emit<'a> {
         v
     }
 
-    /// The cast of a dense product's input to FP8, by factor `slot` of `layer`: none for a layer
-    /// with BF16 matrices, and none behind the last layer, whose output the readout reads.
+    /// The cast of a dense product's input to FP8, by factor `slot` of `layer`: none for a BF16
+    /// matrix, and none behind the last layer, whose output the readout reads.
     // TODO(rusty-bends-overhaul): the rows a layer's FP8 matrices multiply are FP8, cast by that
     // layer's own factor, and every other row is bf16.
     fn cast(&self, layer: usize, slot: u32) -> Option<Cast> {
-        self.m.layers.get(layer)?.scales.map(|table| Cast { table, slot })
+        let w = self.m.layers.get(layer)?;
+        let of = match slot {
+            sidx::ATTN_IN => w.q,
+            sidx::AO => w.o,
+            sidx::MLP_IN => w.gate,
+            _ => w.down,
+        };
+        w.scales.filter(|_| of.fp8).map(|table| Cast { table, slot })
+    }
+
+    /// Where a tile on `a` has the normed input of `layer`, or of the readout behind the last one.
+    pub(crate) fn input(&self, layer: usize, a: &Acts) -> Span {
+        if self.cast(layer, sidx::ATTN_IN).is_some() { a.h8 } else { a.h }
     }
 
     /// `n` rows of a hidden-width buffer that kernels write with `cast`.
@@ -304,7 +325,7 @@ impl<'a> Emit<'a> {
     fn first_norm(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, n: u32) -> Result<()> {
         p.mark("first norm");
         let cast = self.cast(layer, sidx::ATTN_IN);
-        let (x0, w, h) = (self.hidden(a.x[0], n)?, self.m.layers[layer].w_in, self.normed(a.h, n, cast)?);
+        let (x0, w, h) = (self.hidden(a.x[0], n)?, self.m.layers[layer].w_in, self.normed(self.input(layer, a), n, cast)?);
         let op = self.k.norm(b, x0, w, h, self.hid(), n, self.hp(), cast)?;
         let mut reads = vec![x0, w];
         reads.extend(cast.map(|c| c.table));
@@ -323,15 +344,16 @@ impl<'a> Emit<'a> {
     pub(crate) fn queries(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, n: u32) -> Result<()> {
         p.mark(format!("layer {layer} projections"));
         let w = &self.m.layers[layer];
-        self.project(p, b, a.h, w.q, a.q, n)?;
+        let h = self.input(layer, a);
+        self.project(p, b, h, w.q, a.q, n)?;
         if self.m.d.is_shared(layer) {
             return Ok(());
         }
         if let Some(wk) = w.k {
-            self.project(p, b, a.h, wk, a.k, n)?;
+            self.project(p, b, h, wk, a.k, n)?;
         }
         if let Some(wv) = w.v {
-            self.project(p, b, a.h, wv, a.v, n)?;
+            self.project(p, b, h, wv, a.v, n)?;
         }
         Ok(())
     }
@@ -620,7 +642,7 @@ impl<'a> Emit<'a> {
         } else {
             self.ring(p, b, layer, a, TILE)?;
         }
-        self.post(p, b, layer, a, a.h, TILE)
+        self.post(p, b, layer, a, self.input(layer + 1, a), TILE)
     }
 
     /// The merge of the first `nch` chunks of global layer `layer`'s attention into `a.core`.
@@ -653,13 +675,13 @@ impl<'a> Emit<'a> {
             Unit::Sliding { .. } => {
                 self.pre(p, b, layer, a, n)?;
                 self.ring(p, b, layer, a, n)?;
-                self.post(p, b, layer, a, a.h, n)
+                self.post(p, b, layer, a, self.input(layer + 1, a), n)
             }
             Unit::Front { .. } => {
                 self.pre(p, b, layer, a, n)?;
                 self.chunk_run(p, b, layer, a, n, 0, 1)
             }
-            Unit::Tail { .. } => self.post(p, b, layer, a, a.h, n),
+            Unit::Tail { .. } => self.post(p, b, layer, a, self.input(layer + 1, a), n),
         }
     }
 
@@ -681,16 +703,17 @@ impl<'a> Emit<'a> {
         let (o, x0, x1, h2) = (self.hidden(a.o, n)?, self.hidden(a.x[0], n)?, self.hidden(a.flow.x[1], n)?, self.normed(a.h2, n, cast)?);
         let op = self.k.resnorm(b, [o, w.w_pa, x0, w.w_post], None, [x1, h2], shape, cast)?;
         let mut reads = vec![o, w.w_pa, x0, w.w_post];
-        reads.extend(w.scales);
+        reads.extend(cast.map(|c| c.table));
         p.push(op, &reads, &[x1, h2]);
         self.project(p, b, a.h2, w.gate, a.gate, n)?;
         self.project(p, b, a.h2, w.up, a.up, n)?;
         let f = w.gate.n;
         let fb = u64::from(n) * u64::from(f) * 2;
         let (g, u, m) = (lead(a.gate, fb)?, lead(a.up, fb)?, lead(a.m, fb / 2 * w.down.el())?);
-        let op = self.k.gelu(b, g, u, m, f, n, w.scales)?;
+        let table = self.cast(layer, sidx::ACT).map(|c| c.table);
+        let op = self.k.gelu(b, g, u, m, f, n, table)?;
         let mut reads = vec![g, u];
-        reads.extend(w.scales);
+        reads.extend(table);
         p.push(op, &reads, &[m]);
         self.project(p, b, a.m, w.down, a.mo, n)?;
         let mo = self.hidden(a.mo, n)?;
@@ -714,6 +737,28 @@ impl<'a> Emit<'a> {
         };
         let w_next = l.layers.get(layer + 1).map_or(l.w_final, |x| x.w_in);
         let cast = self.cast(layer + 1, sidx::ATTN_IN);
+        if let (Some(sk), Some(st)) = (self.steer, self.l.steer.as_ref().filter(|st| st.layer == layer)) {
+            let is_tile = a.x[0] == a.x[1];
+            let (raw_out, unread, steered_out) = if is_tile {
+                let slot = usize::from(a.x[0] == self.l.tile[1].x[0]);
+                (self.hidden(st.tile_x[slot], n)?, self.hidden(st.tile_unread[slot], n)?, self.hidden(a.x[1], n)?)
+            } else {
+                (self.hidden(a.x[1], n)?, self.hidden(st.step_unread, n)?, self.hidden(st.step_out, n)?)
+            };
+            let op = self.k.resnorm(b, [x, wx, res, w_next], Some(w.ls), [raw_out, unread], shape, None)?;
+            p.push(op, &[x, wx, res, w.ls, w_next], &[raw_out, unread]);
+            let dose = st.spans.lane_dose(0)?;
+            if let Bind::Card(db) = b {
+                let op = sk.launch(db, [raw_out, st.spans.r, dose, steered_out], self.hp(), n, 1)?;
+                p.push(op, &[raw_out, st.spans.r, dose], &[steered_out]);
+            }
+            let y = self.normed(next, n, cast)?;
+            let op = self.k.norm(b, steered_out, w_next, y, self.hid(), n, self.hp(), cast)?;
+            let mut reads = vec![steered_out, w_next];
+            reads.extend(cast.map(|c| c.table));
+            p.push(op, &reads, &[y]);
+            return Ok(());
+        }
         let (y, out) = (self.normed(next, n, cast)?, self.hidden(a.x[1], n)?);
         let op = self.k.resnorm(b, [x, wx, res, w_next], Some(w.ls), [out, y], shape, cast)?;
         let mut reads = vec![x, wx, res, w.ls, w_next];
@@ -807,9 +852,16 @@ impl<'a> Emit<'a> {
             let op = self.k.embed(b, l.embed.span, id, out, self.hp(), l.embed.n, 1)?;
             p.push(op, &[l.embed.span, id], &[out]);
         }
-        let (emb, x0) = (self.hidden(a.flow.emb, n)?, self.hidden(a.x[0], n)?);
-        let op = self.k.chscale(b, emb, l.embed_scale, x0, self.hp(), n)?;
-        p.push(op, &[emb, l.embed_scale], &[x0]);
+        // (a launch may wait for 64 others: the rows of many lanes are more gathers than that)
+        // TODO(rusty-bends-overhaul): the blocks hold every row once.
+        const BLOCK: u32 = 32;
+        for first in (0..n).step_by(BLOCK as usize) {
+            let rows = BLOCK.min(n - first);
+            let block = |s: Span| part(s, u64::from(first) * row, u64::from(rows) * row);
+            let (emb, x0) = (block(a.flow.emb)?, block(a.x[0])?);
+            let op = self.k.chscale(b, emb, l.embed_scale, x0, self.hp(), rows)?;
+            p.push(op, &[emb, l.embed_scale], &[x0]);
+        }
         let pitch = (dr.token(0)?.bytes() / 4) as u32;
         self.per_layer(p, b, a, dr.tokens(n)?, pitch, n)?;
         self.first_norm(p, b, 0, a, n)
@@ -839,8 +891,8 @@ impl<'a> Emit<'a> {
         let first = &dr.acts[0];
         let [tok, state] = dr.input(i)?;
         if i == 0 {
-            let (rows, sel) = (self.hidden(l.fin, l.rows)?, lead(dr.sel, 4)?);
-            let op = self.k.embed(b, rows, sel, state, self.hp(), l.rows, 1)?;
+            let (rows, sel) = (self.hidden(dr.states, dr.state_rows)?, lead(dr.sel, 4)?);
+            let op = self.k.embed(b, rows, sel, state, self.hp(), dr.state_rows, 1)?;
             p.push(op, &[rows, sel], &[state]);
             self.draft_token(p, b, dr, 0)?;
         }

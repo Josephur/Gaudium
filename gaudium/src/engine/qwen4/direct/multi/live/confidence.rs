@@ -13,10 +13,18 @@ const TABLE: usize = EDGES * STEPS;
 const COST: [(usize, f64); 3] = [(2, 8820.), (4, 10310.), (8, 13410.)];
 const SCALE: f32 = 1.4;
 
+/// The tokens expected of a step of one row, of two, and so on.
+pub(super) type Expected = [f64; STEPS + 1];
+
 // TODO(rusty-bends-overhaul): the walk starts with the anchor, follows the
 // first maximum at each edge, and only selects an available verify width.
 // The budget clips expected emissions, never the target's acceptance test.
 pub(super) fn choose(bytes: &[u8], left: usize) -> Result<usize> {
+    expect(bytes, left).map(|(width, _)| width)
+}
+
+/// [`choose`], and the tokens a step of any rows is expected to give.
+pub(super) fn expect(bytes: &[u8], left: usize) -> Result<(usize, Expected)> {
     if bytes.len() != TABLE * 4 || left == 0 {
         return Err("invalid DFlash2 score table or remaining budget".into());
     }
@@ -26,6 +34,7 @@ pub(super) fn choose(bytes: &[u8], left: usize) -> Result<usize> {
     let mut survive = 1.;
     let mut tokens = 1.;
     let (mut width, mut best_rate) = (2, 0.);
+    let mut expected = [1.; STEPS + 1];
     for (i, group) in bytes.chunks_exact(EDGES * 4).enumerate() {
         let start = prev * TOP * 4;
         let row = &group[start..start + TOP * 4];
@@ -50,6 +59,7 @@ pub(super) fn choose(bytes: &[u8], left: usize) -> Result<usize> {
         if i + 1 < left {
             tokens += survive;
         }
+        expected[i + 1] = tokens;
         if let Some((t, cost)) = COST.iter().find(|(t, _)| *t == i + 2) {
             let rate = tokens / cost;
             if rate > best_rate {
@@ -58,7 +68,7 @@ pub(super) fn choose(bytes: &[u8], left: usize) -> Result<usize> {
             }
         }
     }
-    Ok(width)
+    Ok((width, expected))
 }
 
 #[cfg(test)]
@@ -83,6 +93,10 @@ mod tests {
         assert_eq!(choose(&data, 4).unwrap(), 4);
         assert_eq!(choose(&data, 2).unwrap(), 2);
         assert_eq!(choose(&data, 1).unwrap(), 2);
+        for left in [99, 4, 1] {
+            let (_, got) = expect(&data, left).unwrap();
+            assert!((1..).zip(got).all(|(rows, e)| (e - f64::from(rows.min(left as u32))).abs() < 1e-3), "{got:?}");
+        }
         assert!(choose(&data, 0).is_err());
         assert!(choose(&data[4..], 99).is_err());
         scores[0] = 30.; // Tie goes left into a flat row, not into the strong branch.

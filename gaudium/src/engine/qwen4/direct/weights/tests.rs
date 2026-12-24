@@ -96,6 +96,25 @@ fn invalid_mappings_and_incomplete_plans_fail_before_writing() {
     assert!(fail(&plan, hbm, sram).contains("plan does not match"));
 }
 
+/// FP8 tensors pass only from a checkpoint that says it has them, and one without stacked experts
+/// leaves them to the shared packer.
+#[test]
+fn an_fp8_checkpoint_is_read_as_what_it_declares() {
+    let name = "model.language_model.layers.0.mlp.experts.0.gate_proj.weight";
+    let head = format!(r#"{{"{name}":{{"dtype":"F8_E4M3","shape":[2,4],"data_offsets":[0,8]}}}}"#);
+    let dir = crate::engine::test_dir::TestDir::new("q4_direct_native");
+    let file = [&(head.len() as u64).to_le_bytes()[..], head.as_bytes(), &[0x38; 8]].concat();
+    std::fs::write(dir.join("model.safetensors"), file).unwrap();
+    let store = SafetensorsStore::open(&*dir).unwrap();
+    let bf16 = spec_35b();
+    let native = ModelSpec { fp8_quantized: true, ..bf16.clone() };
+    let refusal = check_store(&store, &bf16).unwrap_err().to_string();
+    assert!(refusal.contains("unsupported direct checkpoint dtype F8_E4M3"), "{refusal}");
+    check_store(&store, &native).unwrap();
+    assert!(expert_bank(&store, &native, "L0_EW12").unwrap().is_none());
+    assert!(expert_bank(&store, &bf16, "L0_EW12").is_err());
+}
+
 #[test]
 #[ignore = "set MODEL to the BF16 Qwen4-35B-A3B directory to stream the full checkpoint on the host"]
 fn full_checkpoint() -> Result<()> {
@@ -148,7 +167,7 @@ fn full_checkpoint() -> Result<()> {
             _ => {}
         }
         if let Some((_, "EW12" | "EW3")) = split_layer(name) {
-            let source = expert_bank(&store, &spec, name)?;
+            let source = expert_bank(&store, &spec, name)?.ok_or("stacked experts")?;
             let k = if name.ends_with("EW12") { 2048 } else { 512 };
             let n = if name.ends_with("EW12") { 1024 } else { 2048 };
             for (e, data) in data.chunks_exact(2 * n * k).enumerate() {

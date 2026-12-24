@@ -30,6 +30,18 @@ class Rows(unittest.TestCase):
         self.assertEqual((s["differ"], s["ties"], s["above_1"]), (2, 1, 1))
         self.assertAlmostEqual(s["delta_nll"], float(np.log(p[:, 0] / q[:, 0]).mean()))
 
+    def test_the_error_is_that_between_stretches(self):
+        rng = np.random.default_rng(3)
+        d = np.repeat(rng.normal(0, 1, 50), 40)     # 50 stretches whose 40 tokens err alike
+        self.assertAlmostEqual(rows.block_error(d, np.arange(2000) // 40), d[::40].std(ddof=1) / 50 ** .5, places=12)
+        self.assertAlmostEqual(rows.block_error(d, np.arange(2000)), d.std(ddof=1) / 2000 ** .5, places=12)
+        self.assertIsNone(rows.block_error(d, np.zeros(2000)))
+
+    def test_nll_is_that_of_compare(self):
+        a = bits(np.random.default_rng(1).normal(0, 2, (70, 9)))
+        f = np.arange(70) % 9
+        np.testing.assert_array_equal(rows.nll(a, f), rows.compare(a, a, f)["nll_a"])
+
     def test_files_of_other_shapes_are_refused(self):
         a = bits([[0, 1, 2, 3]])
         with self.assertRaises(SystemExit):

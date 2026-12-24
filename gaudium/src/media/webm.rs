@@ -262,6 +262,7 @@ pub fn demux(file: &[u8]) -> Res<Mp4VideoTrack> {
         fps,
         params: t.params,
         samples,
+        orientation: 1,
     })
 }
 

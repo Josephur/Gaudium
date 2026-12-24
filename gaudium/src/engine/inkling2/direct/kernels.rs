@@ -77,6 +77,16 @@ pub(crate) enum K {
     KvPrepS,
     RouteRP,
     MGateFN,
+    /// A layer's packed experts expanded to the banks of the routed pass ([`bank`], at load).
+    BankW4Gu,
+    BankW4Dn,
+    BankW8Gu,
+    BankW8Dn,
+    /// The same as FP8 codes with a scale a column.
+    BankW4GuF,
+    BankW4DnF,
+    BankW8GuF,
+    BankW8DnF,
 }
 
 type Contract = fn(&[Tensor], &[u32], &IndexSpace) -> Result<(), PacketError>;
@@ -91,34 +101,38 @@ const fn def(file: &'static str, pin: [u8; 48], operands: &'static [Operand], sc
 /// value product reduces over at most [`super::lower::MAX_K`] keys. The graph compiler's glue
 /// declares half of it.
 pub(crate) const MAX_CHUNK: u64 = 8192;
+/// Channels of a row the mix and gate kernels hold in local memory (`MAXB` blocks of 128).
+const MAX_WIDTH: u64 = 24 * 128;
+/// Lags of a short convolution whose taps the kernels hold in local memory (two vectors each).
+const MAX_TAPS: u64 = 8;
 
-pub(crate) const DEFS: [TableKernel; 43] = [
-    def("ik_mix_gaudi2.o", pin("168dca44a24db946c6a74d907c565e2ecce75106d5b4ade355dbe6ea940636ab3cb0e169c89fec195e5017474cee3124"),
+pub(crate) const DEFS: [TableKernel; 51] = [
+    def("ik_mix_gaudi2.o", pin("1ef8c384325789a694b4917c5d527cd74c2a233ad83e62db870e6a4d5c4f9b8c4a8bcc0cf978f2bdfba1a3e1a7ca5f2a"),
         &[Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(F32), Input(I32), Output(F32)], 2, structural::<7>),
-    def("ik_mixf_gaudi2.o", pin("afe2889ad40fbdb0dbd5d438b42647bbe4ab2b34dc57faa79f4270275729b6229317c9a7f916232f9b5755af9ab9cb98"),
+    def("ik_mixf_gaudi2.o", pin("8f68752a74c9968e272ef450b9c53d02a0c56b3eb581dbe821d11b701482e04192933adecc7dd3a2ff97b782a7cd2c27"),
         &[Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(F32), Input(F32), Input(I32), Input(Bf16), Output(F32)], 2, structural::<8>),
-    def("ik_gin_gaudi2.o", pin("97a14fd4dc30a38fb89db594637a9a6494bbdc3d14b5aa1b642294e6e214d0b35eec8d6fd7927b4912e38e73f147d81c"),
+    def("ik_gin_gaudi2.o", pin("9ec2a5bc1eb159820fe3fd9e85e10cdbf5ac04114ccf475c6644097515ecbdc017e6647f1e00a9d0c7daa5cc03c1c359"),
         &[Input(F32), Input(F32), Output(Bf16)], 3, structural::<2>),
-    def("ik_mgate_gaudi2.o", pin("d700a86fb442c3b95274666fbc86f2aff10e4384060ebcb7eea325be3cb91a9a79b1acfb09b9bf32d913dff6c8b56887"),
+    def("ik_mgate_gaudi2.o", pin("8bf026c34005a0e31623a916b89993892ccefa52c31dafe742ef6e82edef99af291626459923a7618cddea1f142a4205"),
         &[Input(F32), Input(F32), Input(Bf16), Output(F32)], 2, structural::<3>),
-    def("ik_mgatef_gaudi2.o", pin("51dede0c5df20f409646ac065c04680e30b888b1b601f2c0e3f2e971ed48ca95e3d44b384cf65acc165bff2c1494e065"),
+    def("ik_mgatef_gaudi2.o", pin("200fe5d140b3550c0c2379d9770b42f0642a11aa0e70ef3e4d4f58dab5fcd92ab2dcad08cc3aebb02cc2c6984ce135ba"),
         &[Input(F32), Input(F32), Input(F32), Output(F32)], 2, structural::<3>),
-    def("ik_norm_gaudi2.o", pin("3ca7fddd3a043b4ba6cbaa7832952ac22db3e4ea00a4bdb8722fed84705c219739a06e317d19c7c2e6804b960ac96b43"),
+    def("ik_norm_gaudi2.o", pin("b1af0ab19142d41ed1ee54b47bee187587bbd3db3612ff7e0b58b0d7c7dbc58c4b448591f935c973407da9bd0cab3cbf"),
         &[Input(F32), Input(Bf16), Output(Bf16)], 2, structural::<2>),
     def("ik_save_gaudi2.o", pin("01edd479a95a7423be0343f46c91e0401417cdd82f6ff0f9996d3504a86126c42c7539d189ab3c7973e94a781d5ce9e6"),
         &[Input(Bf16), Input(I32), Output(Bf16)], 1, structural::<2>),
-    def("ik_conva_gaudi2.o", pin("4443f850b57ebc74a9aa94f1a891fe579de860b6fbbf615ac400ed581f3d4efd9d924528b17f6ae0120d44b2d6310934"),
+    def("ik_conva_gaudi2.o", pin("0340f6069076008a890372cb2cbeb2731a82e4f3f7599d15eee345721816655f79b43f0212b58e843da0fdcf601f807c"),
         &[Input(Bf16), Input(F32), Input(Bf16), Input(I32), Input(I32), Output(F32)], 2, structural::<5>),
-    def("ik_convm_gaudi2.o", pin("4a2a620cdec175bffcc7ac1cf7ed58e2cb921ec8d23bce43b8dd32be2be7df1f3dca7a73a609a9a036cef4478719b92f"),
+    def("ik_convm_gaudi2.o", pin("5f7b6011221ec8454787ed8334b6fc396fd01c094f548791484989b7d6929a8cc711c6f5619311478cd23755f4f038c2"),
         &[Input(Bf16), Input(F32), Input(F32), Input(I32), Output(Bf16)], 2, structural::<4>),
-    def("ik_qprep_gaudi2.o", pin("64efde52336280e583faa21c5f12b4d4427ac44154dbaf17784b7b9de7fcf56f60aa1b7b20e4c67e35d68505b0b1c31c"),
+    def("ik_qpreph_gaudi2.o", pin("f6ac5415e05caf83f67a9e83a7bf43b823ebbe10826c94b032bc3314ef460cc9036110c384e622bf7bdd4010bcb85141"),
         &[Input(Bf16), Input(F32), Input(F32), Input(F32), Input(I32), Output(Bf16), Output(Bf16)], 9, structural::<5>),
-    def("ik_kvprep_gaudi2.o", pin("6822f784818c2de4f0e42810baa9d7b6360f8462a450560783df8c24d8d2da320add8d36425cf9ddfdc01e84b565b833"),
+    def("ik_kvpreph_gaudi2.o", pin("f8754928e88bab0e9866100fd376b45e6052535cb73883554d0c59732f1efd228ef28ddaae4acc447229d50ee28db320"),
         &[Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(F32), Input(F32), Input(I32), Output(Bf16), Output(Bf16)], 9, structural::<7>),
-    def("ik_softmax_gaudi2.o", pin("9e212df04314425dd9dba182ee87f458092bf7ba71de0b7bd1963a9df7abfff88893be248748d28978528a1770d9ac34"),
+    def("ik_softmaxh_gaudi2.o", pin("61418c7d411ea09fefc57ee9ad61728323d5c0b683a5abd8119541fb5e9f0e17766fdfbcf2a602fa75b26fd7097bb896"),
         &[Input(F32), Input(F32), Input(I32), Output(Bf16), Output(F32)], 8, structural::<3>),
-    def("ik_combine_gaudi2.o", pin("b5baa718275b50191c137bc493121578e5586c1d98214d393db642f1b3bc6cb20ffb2ae061aae36c9be2c1ebdc155c29"),
-        &[Input(F32), Input(F32), Input(Bf16), Input(Bf16), Output(Bf16)], 4, structural::<4>),
+    def("ik_combineh_gaudi2.o", pin("0a34fa6e791bcf56c98f0c6d4f81394129b14b9ea9da1b8c4ff08d5fe02da6ec9341d10b9d874d99419f373b6ce8eaef"),
+        &[Input(F32), Input(F32), Input(Bf16), Input(Bf16), Output(Bf16)], 5, structural::<4>),
     def("ik_route_gaudi2.o", pin("c34c274cd2a8b47e8a745446d6e5bfa3adf6aa6c981e6589acfbcedb04065cb075cfc610215879a15b30cf53b05f5f9a"),
         &[Input(Bf16), Input(F32), Output(F32)], 2, structural::<2>),
     def("ik_moe_act_gaudi2.o", pin("f3d026f7851ef56694cd706b1cae4ba13b92114b1278e56b5e4307cb729d2c2776f06b07a11eb2c5902abb96805c4f95"),
@@ -165,20 +179,36 @@ pub(crate) const DEFS: [TableKernel; 43] = [
         &[Input(I8), Input(F16), Output(Bf16), Output(Bf16)], 2, structural::<2>),
     def("ik_moe_act_b_gaudi2.o", pin("18ef9bc39a3507cb1e1e0cd2bb23de64978dd302dcc35a1aa58605561ee1f789a5ddebf18b0509d0164309b4aa75b782"),
         &[Input(Bf16), Input(Bf16), Input(F32), Output(Bf16)], 4, structural::<3>),
-    def("ik_mixn_gaudi2.o", pin("4b1525262b14f1d9e0a4462584faaf6b77e8b3377663d67067c58931fab21593821c42ce7880ff5bdacd833b03a690c5"),
+    def("ik_mixn_gaudi2.o", pin("af4e2dea18833166d5b1ea12a2a1b4de71ad48ddb1c6968834bc8985eae31836e297e695ef9c670d7dbb7423b0ff43bf"),
         &[Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(F32), Input(I32), Input(Bf16), Output(Bf16)], 3, structural::<8>),
-    def("ik_mixfn_gaudi2.o", pin("62447795c56dac39d7ce8207bde0f0923bb6af99cc6d455a1fc5dbc8e818d361acc7928d7d3d417c9eabd823c765cfa2"),
+    def("ik_mixfn_gaudi2.o", pin("b6a701d535ebdf4fcc53ed34a1e6239c174c6f5c0643fb7ea1cff91a79b946e38b41a5d25bb8a8ff098b1487e426076a"),
         &[Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(F32), Input(F32), Input(I32), Input(Bf16), Input(Bf16), Output(Bf16)], 3, structural::<9>),
-    def("ik_convas_gaudi2.o", pin("12831d34042b918ef23da3e9d9579d7747acd68f4a07ebf79c9f287b25582128c263804939e2c8528f4a4b105f2755b3"),
+    def("ik_convas_gaudi2.o", pin("6b8b60bdada54813a017e70f40713ddfba5b5a60ea293e6df92f122e1dfc1f2711199cab98fab5ae685eea0ab870a275"),
         &[Input(Bf16), Input(F32), Input(Bf16), Input(I32), Input(I32), Output(Bf16), Output(F32)], 2, structural::<5>),
-    def("ik_convms_gaudi2.o", pin("c7f30d8e39963fcafd165cf525d4529c9a3e0d88637bbbb47d8875a4305992292e7b669ca3e336067eb6b71aeda61ed5"),
-        &[Input(F32), Input(F32), Input(F32), Input(F32), Input(I32), Output(Bf16), Output(Bf16)], 3, structural::<5>),
-    def("ik_kvpreps_gaudi2.o", pin("447d191566ce48ead913c890fab6b4299edfeb0e71d203becea341ceb00ecea54c26bc8377ccf564a638708e1f0ad548"),
+    def("ik_convms_gaudi2.o", pin("2190dba020c17926440504294eb14ca351d2cef716c32a4c67732b5c73bb157e3d0a0b5f59ce9afad0c0c94b612b105b"),
+        &[Input(Bf16), Input(F32), Input(F32), Input(I32), Output(Bf16), Output(Bf16)], 2, structural::<4>),
+    def("ik_kvpreps_gaudi2.o", pin("150fbcd1da7f3d8f1874fb1f3ebb1e5e220511b518a6684833e7ff9c1b6fe672a3947017add32e1ef988699b7bd4e295"),
         &[Input(Bf16), Input(Bf16), Input(F32), Input(F32), Input(I32), Output(Bf16), Output(Bf16), Output(Bf16), Output(Bf16)], 9, structural::<5>),
     def("ik_route_rp_gaudi2.o", pin("fbaeb8fcdcf5f881ac79e562b669e23014a4953ab7dbddf310e3b2777f24ca24c0966a608644f7a6f5835bc5ea3892d3"),
         &[Input(Bf16), Input(F32), Output(I32), Output(F32)], 2, structural::<2>),
-    def("ik_mgatefn_gaudi2.o", pin("44bb2fd7c6d30eb8ec9e0228c9bf601afa2b26fca863967ee2867d6f722c21a1324280d21eada08de515d07b5f3d3e75"),
+    def("ik_mgatefn_gaudi2.o", pin("6d738bef200862296ecf798fc12097d0a09e9d051768b325e85a2ff0bb329bc4f5ddba84bd3d3de5ce062aff12885777"),
         &[Input(F32), Input(F32), Input(F32), Input(Bf16), Output(Bf16)], 3, structural::<4>),
+    def("ik_deq_w4_gu_k_gaudi2.o", pin("9f75bf8835797b0cc00c24029155ee513ea2438d88466df26bf4317d12c052de5cc8ce2641859d4e86c464c0b8165437"),
+        &[Input(U8), Input(F16), Input(I8), Output(Bf16)], 1, structural::<3>),
+    def("ik_deq_w4_dn_k_gaudi2.o", pin("183462019f9e96fa2a6f7e89c4f44bce70b9858437f295d70a59b0e4245534ea3cc5ca38981f406824742046f990bd4d"),
+        &[Input(U8), Input(F16), Input(I8), Output(Bf16)], 1, structural::<3>),
+    def("ik_deq_w8_gu_k_gaudi2.o", pin("6c3b2f3c5b2891002a4e776174e3b809d8c27ed64abccdf161a496e0b6dfd57e7ea04de61d17ba52158bb1f1e72f2a3a"),
+        &[Input(I8), Input(F16), Output(Bf16)], 1, structural::<2>),
+    def("ik_deq_w8_dn_k_gaudi2.o", pin("12ebd8bff766cf63e8d50b2dd26940b5544d07ed6ee7a264cfc97f60da7b67ca9406460312221a07e5aed2ea9cfc40fe"),
+        &[Input(I8), Input(F16), Output(Bf16)], 1, structural::<2>),
+    def("ik_deq_w4_gu_f_gaudi2.o", pin("79cbe428c55176ac38335e11e234f305b660aed8b4903aefac713f7f5735bf567f01e2401dffa274178b2321be5d2fc9"),
+        &[Input(U8), Input(F16), Input(I8), Output(Fp8_143), Output(Bf16)], 1, structural::<3>),
+    def("ik_deq_w4_dn_f_gaudi2.o", pin("2542282ef90b502db7170b01c5281e94adbda2efe9b70a93a3252d180a1a59b293874268185710aa616878b6b1b15c5e"),
+        &[Input(U8), Input(F16), Input(I8), Output(Fp8_143), Output(Bf16)], 1, structural::<3>),
+    def("ik_deq_w8_gu_f_gaudi2.o", pin("a58b0a0b8220a74402812a37716f09b9f3ad1cdf6827e0f96eccf32b3bfa3fd2effbef2e379a96bf284336b76fc75954"),
+        &[Input(I8), Input(F16), Output(Fp8_143), Output(Bf16)], 1, structural::<2>),
+    def("ik_deq_w8_dn_f_gaudi2.o", pin("7b6b3da4219059dade151f223c01cda99c24ff04b6d6c127abc92dd473380aaf4805e75a24dad99e992ba6bbe57aa674"),
+        &[Input(I8), Input(F16), Output(Fp8_143), Output(Bf16)], 1, structural::<2>),
 ];
 
 /// The table's contract for every launch of a text with `INPUTS` inputs: each view is a dense,
@@ -320,7 +350,7 @@ pub(crate) fn lower(guid: &str, ins: &[View], outs: &[View], p: &[u32]) -> Resul
             np(2)?;
             let o = &outs[0];
             let (h, t, nq) = (o.d(0), o.d(1), o.d(2));
-            want(o.rank() == 3 && h > 0 && h % 128 == 0 && (1..=4).contains(&nq), guid, "output")?;
+            want(o.rank() == 3 && h > 0 && h % 128 == 0 && h <= MAX_WIDTH && (1..=4).contains(&nq), guid, "output")?;
             for v in &ins[..5] {
                 want(v.rank() == 2 && v.d(0) == h && v.d(1) == t, guid, "state")?;
             }
@@ -350,14 +380,18 @@ pub(crate) fn lower(guid: &str, ins: &[View], outs: &[View], p: &[u32]) -> Resul
             np(2)?;
             let o = &outs[0];
             let (h, t) = (o.d(0), o.d(1));
-            want(h > 0 && h % 128 == 0 && (o.rank() == 2 || (o.rank() == 3 && o.d(2) == 1)), guid, "output")?;
+            want(h > 0 && h % 128 == 0 && h <= MAX_WIDTH && (o.rank() == 2 || (o.rank() == 3 && o.d(2) == 1)), guid, "output")?;
             want(
                 ins[0].d(0) == h && ins[0].d(1) == t && ins[1].d(0) == h && ins[1].d(1) == t
                     && u64::from(p[0]) < ins[0].d(2) && u64::from(p[1]) < ins[1].d(2)
-                    && ins[2].d(0) == 2 * h && ins[2].d(1) == t,
+                    && ins[2].d(0) % 128 == 0 && ins[2].d(0) * ins[2].d(2) == 2 * h && ins[2].d(1) == t,
                 guid,
                 "inputs",
             )?;
+            // The kernel walks runs of channels that stay inside one block of f and one of g.
+            // TODO(rusty-bends-overhaul): a run divides h, and it is h or divides the block and holds whole pairs of 128 channels.
+            let (w, run) = (ins[2].d(0), if h % ins[2].d(0) == 0 { h.min(ins[2].d(0)) } else { h % ins[2].d(0) });
+            want(run == h || h % run == 0 && w % run == 0 && run % 256 == 0, guid, "blocks of the gates")?;
             call(if f32g { K::MGateF } else { K::MGate }, p[..2].to_vec(), &[h / 128, t])
         }
         "gaudium_ik_norm" => {
@@ -393,7 +427,7 @@ pub(crate) fn lower(guid: &str, ins: &[View], outs: &[View], p: &[u32]) -> Resul
             want(h > 0 && h % 128 == 0, guid, "output")?;
             want(
                 ins[0].d(0) == h && rc.is_power_of_two() && rc + 1 >= t + kw
-                    && ins[1].d(0) == h && (1..=16).contains(&kw)
+                    && ins[1].d(0) == h && (1..=MAX_TAPS).contains(&kw)
                     && ins[2].d(0) == h && ins[2].d(1) == t
                     && (mlp || ins[3].d(0) >= 3),
                 guid,
@@ -432,7 +466,7 @@ pub(crate) fn lower(guid: &str, ins: &[View], outs: &[View], p: &[u32]) -> Resul
                 p[4],
                 p[5],
             ];
-            call(K::QPrep, s, &[nh + nh / 8])
+            call(K::QPrep, s, &[(nh + nh / 8) * t])
         }
         "gaudium_ik_kvprep" => {
             want(outs.first().is_some_and(|o| o.dtype == B), guid, "FP8 caches are not lowered yet")?;
@@ -440,7 +474,7 @@ pub(crate) fn lower(guid: &str, ins: &[View], outs: &[View], p: &[u32]) -> Resul
             np(6)?;
             let (kc, rc, t, kw, c) = (ins[0].d(0), ins[0].d(1), ins[2].d(1), ins[4].d(1), outs[0].d(1));
             let (ring, dynk, doff) = (p[1], p[2], u64::from(p[3]));
-            want(kc > 0 && kc % 128 == 0 && rc.is_power_of_two() && rc + 1 >= t + kw && (1..=16).contains(&kw), guid, "history")?;
+            want(kc > 0 && kc % 128 == 0 && rc.is_power_of_two() && rc + 1 >= t + kw && (1..=MAX_TAPS).contains(&kw), guid, "history")?;
             let nkv = kc / 128;
             for v in &ins[..2] {
                 want(v.d(0) == kc && v.d(1) == rc, guid, "history rings")?;
@@ -458,7 +492,7 @@ pub(crate) fn lower(guid: &str, ins: &[View], outs: &[View], p: &[u32]) -> Resul
                     "caches",
                 )?;
             }
-            want(c % 128 == 0 && (ring == 0 || (outs[0].d(2) == nkv && c.is_power_of_two())), guid, "cache rows")?;
+            want(c % 128 == 0 && c.is_power_of_two() && (ring == 0 || outs[0].d(2) == nkv), guid, "cache rows")?;
             let s = vec![
                 u32of(t, "rows")?,
                 p[0],
@@ -470,7 +504,7 @@ pub(crate) fn lower(guid: &str, ins: &[View], outs: &[View], p: &[u32]) -> Resul
                 p[4],
                 p[5],
             ];
-            call(K::KvPrep, s, &[2 * nkv])
+            call(K::KvPrep, s, &[2 * nkv * t])
         }
         "gaudium_ik_softmax" => {
             want(outs.first().is_some_and(|o| o.dtype == B), guid, "FP8 weights are not lowered yet")?;
@@ -487,18 +521,18 @@ pub(crate) fn lower(guid: &str, ins: &[View], outs: &[View], p: &[u32]) -> Resul
                 u64::from(p[6]),
             );
             want(
-                sc.rank() == 3 && c > 0 && c % 128 == 0 && c <= MAX_CHUNK && t > 0 && gq > 0 && r == gq * t && nch > 0 && b % nch == 0,
+                sc.rank() == 3 && c > 0 && c % 256 == 0 && c <= MAX_CHUNK && t > 0 && gq > 0 && r == gq * t && nch > 0 && b % nch == 0,
                 guid,
                 "scores",
             )?;
             want(
-                ring == 0 || (nch == 1 && c.is_power_of_two() && w > 0 && c + 1 >= w + t && c >= w + 64),
+                ring == 0 || (nch == 1 && c.is_power_of_two() && w > 0 && c + 1 >= w + t && c >= w + 256),
                 guid,
                 "ring window",
             )?;
             let nh = (b / nch) * gq;
             want(
-                nh % 8 == 0 && ins[1].rank() == 2 && ins[1].d(0) == 8 * (boff + 65) && ins[1].d(1) == (nh / 8) * t,
+                nh % 8 == 0 && ins[1].dims == [4 * (boff + 1), (nh / 8) * t, 2],
                 guid,
                 "bias",
             )?;
@@ -511,22 +545,23 @@ pub(crate) fn lower(guid: &str, ins: &[View], outs: &[View], p: &[u32]) -> Resul
             call(K::Softmax, p[..8].to_vec(), &[r * b])
         }
         "gaudium_ik_combine" => {
-            want(p.len() == 2, guid, "FP8 partials are not lowered yet")?;
+            want(p.len() == 3, guid, "FP8 partials are not lowered yet")?;
             types(guid, ins, outs, &[F, F, B, B], &[B])?;
             let a = &ins[0];
-            let (nch, goff) = (u64::from(p[0]), u64::from(p[1]));
-            let (r, b, t, nh) = (a.d(1), a.d(2), outs[0].d(1), ins[3].d(0));
+            let (nch, goff, soff) = (u64::from(p[0]), u64::from(p[1]), u64::from(p[2]));
+            let (r, b, t, nh) = (a.d(1), a.d(2), outs[0].d(1), outs[0].d(0) / 128);
             want(a.rank() == 3 && a.d(0) == 128 && nch > 0 && b % nch == 0 && t > 0 && r % t == 0, guid, "partials")?;
             let (g, gq) = (b / nch, r / t);
             want(
                 nh == g * gq && ins[1].rank() == 4 && ins[1].d(2) == r && ins[1].d(3) == b
-                    && ins[2].d(1) == t && ins[2].d(0) >= goff + 128 * nh && ins[3].d(1) == t,
+                    && ins[2].d(1) == t && ins[2].d(0) >= goff + 128 * nh && ins[3].d(1) == t
+                    && nh <= 32 && soff % 128 == 0 && ins[3].d(0) >= soff + nh,
                 guid,
                 "stats and gates",
             )?;
             want(outs[0].d(0) == 128 * nh, guid, "output")?;
-            let s = vec![u32of(t, "rows")?, p[0], u32of(gq, "group")?, p[1]];
-            call(K::Combine, s, &[nh])
+            let s = vec![u32of(t, "rows")?, p[0], u32of(gq, "group")?, p[1], p[2]];
+            call(K::Combine, s, &[nh * t])
         }
         "gaudium_ik_route" => {
             types(guid, ins, outs, &[B, F], &[F])?;
@@ -702,6 +737,31 @@ pub(crate) fn sum(len: u64, parts: u64) -> Result<Call, String> {
     Ok(Call { kernel: K::Sum, scalars: vec![u32of(parts, "parts")?], space: split(grid(&[len / 128])?)? })
 }
 
+/// The launch that expands the codes and scales of a layer's gate-up (`up`) or down matrices to a
+/// bank of `pieces` column pieces, of BF16 or of FP8 codes with their column scales: `tiles` code
+/// tiles of `ne` experts over `inputs` channels.
+pub(crate) fn bank(w8: bool, up: bool, fp8: bool, [inputs, tiles, ne]: [u64; 3], pieces: u32) -> Result<Call, String> {
+    let blk = if w8 { 32 } else { 16 };
+    want(inputs > 0 && inputs % 128 == 0 && tiles % u64::from(pieces) == 0, "expert bank", "pieces")?;
+    if fp8 {
+        // (a point reads its whole tile: the scale of a column needs all of it)
+        let kernel = match (w8, up) {
+            (false, true) => K::BankW4GuF,
+            (false, false) => K::BankW4DnF,
+            (true, true) => K::BankW8GuF,
+            (true, false) => K::BankW8DnF,
+        };
+        return Ok(Call { kernel, scalars: vec![pieces], space: split(grid(&[1, tiles, ne])?)? });
+    }
+    let kernel = match (w8, up) {
+        (false, true) => K::BankW4Gu,
+        (false, false) => K::BankW4Dn,
+        (true, true) => K::BankW8Gu,
+        (true, false) => K::BankW8Dn,
+    };
+    Ok(Call { kernel, scalars: vec![pieces], space: split(grid(&[inputs / blk, tiles, ne])?)? })
+}
+
 /// The experts of one block of the blocked expert form: the most that divide `ne` and whose
 /// `ef` channels each stay within one full-reduction product (the down product reads one block
 /// per slice of its reduction).
@@ -749,7 +809,8 @@ mod tests {
 
     #[test]
     fn the_table_matches_the_kernel_order() {
-        assert_eq!(DEFS.len(), K::MGateFN as usize + 1);
+        assert_eq!(DEFS.len(), K::BankW8DnF as usize + 1);
+        assert_eq!(DEFS[K::BankW4Gu as usize].file, "ik_deq_w4_gu_k_gaudi2.o");
         assert_eq!(DEFS[K::W4Gu as usize].file, "ik_w4_gu_d_gaudi2.o");
         assert_eq!(DEFS[K::RmsNorm as usize].file, "ga_rmsnorm_gaudi2.o");
         assert_eq!(operands(K::Embed).len(), 3);

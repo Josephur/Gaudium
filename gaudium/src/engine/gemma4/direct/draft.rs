@@ -10,7 +10,7 @@ use super::plan::{Draft, Layout, STEP_ROWS};
 use super::program::{chunks_of, groups, Emit};
 use super::runtime::{kv8_table, put, put_mat, spread, set, submit, Prepare, Resident, Result};
 use crate::engine::direct_load::Pool;
-use crate::engine::direct_spare::ByWidth;
+use crate::engine::direct_spare::{ByWidth, LeftOut};
 use crate::engine::gemma4::spec::{pack_assist_weight, G4Assist, G4Drafter, G4SpecCfg};
 use crate::engine::gemma4::G4Dims;
 use crate::engine::qwen4::direct::device::Lease;
@@ -59,6 +59,59 @@ impl<P> DraftPrograms<P> {
 
     pub(super) fn all(self) -> impl Iterator<Item = P> {
         self.verify.into_iter().flat_map(ByWidth::into_values).chain(self.draft.into_values()).flatten()
+    }
+}
+
+/// The steps of a load that serves one lane, or of one lane of several alone.
+pub(super) struct Steps<P> {
+    /// By chunk count, a plain step's programs in order (the last one ends with the readout).
+    pub(super) plain: ByWidth<Vec<P>>,
+    pub(super) draft: Option<DraftPrograms<P>>,
+}
+
+impl<P> Steps<P> {
+    /// None yet. `ks`: the draft counts of a load with a drafter.
+    pub(super) fn new(ks: Option<&[u32]>) -> Self {
+        Self { plain: ByWidth::default(), draft: ks.map(DraftPrograms::new) }
+    }
+
+    /// Makes every kind of step over `nch` chunks; what a `spare` one had no room for goes to `left`,
+    /// `of` naming whose it is. A plain step runs beside the drafting ones only at the end of the
+    /// context or when a request asks for it.
+    pub(super) fn add<M: Prepare<P = P>>(&mut self, e: &Emit<'_>, nch: u32, m: &mut M, left: &mut LeftOut, spare: bool, of: &str) -> Result<()> {
+        let mut keep = |into: &mut ByWidth<Vec<P>>, v: Option<Vec<P>>, kind: String| match v {
+            Some(v) => into.insert(nch, v),
+            None => left.add(kind, nch.to_string()),
+        };
+        if let Some(dr) = &mut self.draft {
+            keep(&mut dr.draft, draft_programs(e, nch, m, spare)?, format!("draft passes{of} over chunks"));
+            for (&k, have) in dr.ks.iter().zip(&mut dr.verify) {
+                keep(have, step_programs(e, nch, k + STEP_ROWS, m, spare)?, format!("steps of {k} drafts{of} over chunks"));
+            }
+        }
+        keep(&mut self.plain, step_programs(e, nch, STEP_ROWS, m, spare)?, format!("plain steps{of} over chunks"));
+        Ok(())
+    }
+
+    /// The largest draft count that a step at `pos` of `ctx` positions has room and programs for, `k`
+    /// at most.
+    // TODO(rusty-bends-overhaul): a step of the returned count writes positions below the context.
+    pub(super) fn room(&self, ctx: u32, pos: u32, k: u32) -> Option<u32> {
+        let dr = self.draft.as_ref()?;
+        dr.draft.serving(chunks_of(pos))?;
+        let fits = |&(&x, v): &(&u32, &ByWidth<Vec<P>>)| x <= k && pos + x < ctx && v.serving(chunks_of(pos + x)).is_some();
+        dr.ks.iter().zip(&dr.verify).filter(fits).map(|(&x, _)| x).max()
+    }
+
+    /// The draft counts that have programs, in the order they were asked for.
+    // TODO(rusty-bends-overhaul): exactly the counts that `room` returns for some position.
+    pub(super) fn drafts(&self) -> Vec<u64> {
+        let Some(dr) = self.draft.as_ref().filter(|dr| !dr.draft.widths().is_empty()) else { return Vec::new() };
+        dr.ks.iter().zip(&dr.verify).filter(|x| !x.1.widths().is_empty()).map(|x| u64::from(*x.0)).collect()
+    }
+
+    pub(super) fn all(self) -> impl Iterator<Item = P> {
+        self.plain.into_values().flatten().chain(self.draft.into_iter().flat_map(DraftPrograms::all))
     }
 }
 
@@ -137,45 +190,61 @@ pub(super) struct Drafted {
     pub(super) picks: Vec<u32>,
 }
 
+/// The word at byte `at` of what the host read back.
+pub(super) fn word_at(raw: &[u8], at: usize) -> std::result::Result<u32, &'static str> {
+    raw.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes).ok_or("a short draft readback")
+}
+
 impl Resident {
-    /// The largest draft count of the load that a step at `pos` has room for, `k` at most.
-    // TODO(rusty-bends-overhaul): a step of the returned count writes positions below the context.
-    pub(super) fn draft_room(&self, pos: u32, k: u32) -> Option<u32> {
-        let ks = &self.progs.as_ref()?.draft.as_ref()?.ks;
-        ks.iter().copied().filter(|&x| x <= k && pos + x < self.layout.ctx).max()
+    /// The steps of the load, or of `lane` alone.
+    fn steps_of(&self, lane: Option<usize>) -> Option<&Steps<PreparedDag>> {
+        let pr = self.progs.as_ref()?;
+        lane.map_or(Some(&pr.steps), |i| pr.lanes.as_ref()?.lane(i))
     }
 
-    /// Drafts `k` tokens after `token`, which stands at `pos`, and runs the target over all of
-    /// them. `state`: the row of the last step whose choice `token` is.
-    pub(super) fn speculate(&mut self, pos: u32, token: u32, state: u32, k: u32, lease: &Lease) -> Result<Drafted> {
-        if self.draft_room(pos, k) != Some(k) {
+    /// The largest draft count that a step at `pos` has room for, `k` at most.
+    pub(super) fn draft_room(&self, lane: Option<usize>, pos: u32, k: u32) -> Option<u32> {
+        self.steps_of(lane)?.room(self.layout.ctx, pos, k)
+    }
+
+    /// Drafts `k` tokens after `token`, which stands at `pos` of the load's caches or of `lane`'s,
+    /// and runs the target over all of them. `state`: the row whose choice `token` is, among those
+    /// the drafter goes on from.
+    pub(super) fn speculate(&mut self, lane: Option<usize>, pos: u32, token: u32, state: u32, k: u32, lease: &Lease) -> Result<Drafted> {
+        if self.draft_room(lane, pos, k) != Some(k) {
             return Err(format!("{k} drafts behind position {pos} of a {}-position load", self.layout.ctx).into());
         }
         let n = k + STEP_ROWS;
-        let dr = self.layout.draft.as_ref().ok_or("a load without a drafter")?;
-        let (first, sel, all, picks) = (dr.token(0)?, dr.sel, dr.tok, dr.picks(n)?);
-        if state >= self.layout.rows {
-            return Err(format!("row {state} of a step of {} rows", self.layout.rows).into());
+        let own = match lane {
+            Some(i) => &self.lanes.as_ref().and_then(|l| l.1.seats.get(i)).ok_or("a load without this lane")?.own,
+            None => &self.layout,
+        };
+        let dr = own.draft.as_ref().ok_or("a load without a drafter")?;
+        let (first, sel, tokens, picks, cursor) = (dr.token(0)?, dr.sel, dr.tok, dr.picks(n)?, own.step[0].flow.cursor);
+        if state >= dr.state_rows {
+            return Err(format!("state {state} of {}", dr.state_rows).into());
         }
         self.put_words(first, &[token])?;
         self.put_words(sel, &[state])?;
-        self.put_words(self.layout.step[0].flow.cursor, &[pos])?;
+        self.put_words(cursor, &[pos])?;
         lease.before_program()?;
         let Self { session, progs, taps, .. } = &mut *self;
         if let Some(taps) = &taps {
             taps.rewrite();
         }
         let pr = progs.as_ref().ok_or("Gemma 4 Direct programs were released")?;
-        let dp = pr.draft.as_ref().ok_or("a load without a drafter")?;
+        let steps = lane.map_or(Some(&pr.steps), |i| pr.lanes.as_ref()?.lane(i));
+        let dp = steps.and_then(|s| s.draft.as_ref()).ok_or("a load without a drafter")?;
         let missing = "a drafting step past the widest programs";
         let at = dp.ks.iter().position(|&x| x == k).ok_or("a draft count without programs")?;
         let mut seq: Vec<&PreparedDag> = dp.draft.serving(chunks_of(pos)).ok_or(missing)?.1[..k as usize].iter().collect();
         seq.extend(dp.verify[at].serving(chunks_of(pos + k)).ok_or(missing)?.1);
-        submit(session, taps, &seq, "Gemma 4 drafting step")?;
-        let raw = self.read(all, all.bytes())?;
-        let word = |at: usize| raw.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes).ok_or("a short draft readback");
-        let line = (all.bytes() / u64::from(self.layout.rows + 1)) as usize;
-        let from = (picks.address() - all.address()) as usize;
+        submit(session, taps, &seq, k, "Gemma 4 drafting step")?;
+        // (one transfer, whatever lies between the two)
+        let from = (picks.address() - tokens.address()) as usize;
+        let raw = self.read(tokens, from as u64 + picks.bytes())?;
+        let word = |at: usize| word_at(&raw, at);
+        let line = (tokens.bytes() / u64::from(self.layout.rows)) as usize;
         Ok(Drafted {
             drafts: (1..=k as usize).map(|i| word(i * line)).collect::<std::result::Result<_, _>>()?,
             picks: (0..n as usize).map(|i| word(from + i * 4)).collect::<std::result::Result<_, _>>()?,
@@ -237,6 +306,20 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_load_announces_the_draft_counts_it_has_programs_for() {
+        let mut steps = Steps::<u8>::new(Some(&[4, 2]));
+        let dr = steps.draft.as_mut().unwrap();
+        dr.verify[1].insert(2, vec![0]);
+        // no draft pass, so nothing is drafted
+        assert_eq!((steps.drafts(), steps.room(8192, 5, 4)), (vec![], None));
+        steps.draft.as_mut().unwrap().draft.insert(2, vec![0]);
+        assert_eq!((steps.drafts(), steps.room(8192, 5, 4)), (vec![2], Some(2)));
+        steps.draft.as_mut().unwrap().verify[0].insert(1, vec![0]);
+        assert_eq!((steps.drafts(), steps.room(8192, 5, 4)), (vec![4, 2], Some(4)));
+        assert!(Steps::<u8>::new(None).drafts().is_empty());
+    }
+
+    #[test]
     fn the_tokens_and_states_of_a_step_never_overlap() {
         let (d, draft) = load(&[4]).unwrap();
         let l = Layout::plan(&d, 4096, &Extra { draft: Some(draft), ..Default::default() }).unwrap();
@@ -246,9 +329,9 @@ pub(super) mod tests {
         spans.extend((0..dr.k).flat_map(|i| dr.input(i).unwrap()));
         spans.sort_by_key(|s| s.address());
         assert!(spans.windows(2).all(|w| w[0].address() + w[0].bytes() <= w[1].address()));
-        // Token lines and the choices stay inside the buffer the host reads at once.
-        let end = |s: Span| s.address() + s.bytes();
-        assert!(end(dr.picks(l.rows).unwrap()) <= end(dr.tok));
+        // The choices lie right behind the token lines: the host reads both at once.
+        assert_eq!(dr.picks(l.rows).unwrap().address(), dr.tok.address() + dr.tok.bytes());
+        assert_eq!(dr.tok.bytes(), u64::from(l.rows) * dr.token(0).unwrap().bytes());
     }
 
     #[test]

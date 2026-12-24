@@ -21,11 +21,9 @@
 #define MG_SIG_K0 2.1212121212f
 #define MG_SIG_K1 1.4545454545f
 #define MG_SIG_K2 0.3232323232f
-// sigmoid(g): gb is the BF16 vector, gf the same values in F32.
-static inline float128 mg_sigmoid(const bfloat128 gb, const float128 gf)
+// exp(d) for d in [-87, 0].
+static inline float128 mg_exp(const float128 d)
 {
-    const bfloat128 nb = v_bf16_max_b((bfloat128)v_i16_or_b((short128)gb, (short128)(short)0x8000), (bfloat128)-87.0f);
-    const float128 d = v_convert_bf16_to_f32_all_b(nb);                           // -min(|g|, 87)
     const float128 t = v_f32_add_x2_b(v_f32_mul_x2_b(d, 1.44269504088896341f, 1.44269504088896341f), MG_SIG_MAGIC, MG_SIG_MAGIC);
     const int64 s1 = v_i32_shl_b(*(const int64*)&t.v1, 23, 0, 0, 1, 0);
     const int64 s2 = v_i32_shl_b(*(const int64*)&t.v2, 23, 0, 0, 1, 0);
@@ -47,7 +45,13 @@ static inline float128 mg_sigmoid(const bfloat128 gb, const float128 gf)
     const int64 b2 = v_i32_add_b(*(const int64*)&p.v2, s2, 0, 0, 1, 0);
     float128 e;
     e.v1 = *(const float64*)&b1;
-    e.v2 = *(const float64*)&b2;                                                  // exp(-|g|)
+    e.v2 = *(const float64*)&b2;
+    return e;
+}
+// sigmoid(gf), given d = -min(|gf|, 87).
+static inline float128 mg_sigmoid_at(const float128 d, const float128 gf)
+{
+    const float128 e = mg_exp(d);                                                 // exp(-|g|)
     const float128 an = v_f32_add_x2_b(v_f32_mul_x2_b(e, -1.0f, -1.0f), -1.0f, -1.0f);   // -(1 + e)
     float128 y = v_f32_mul_x2_b(an, MG_SIG_K1, MG_SIG_K1);
     y = v_f32_mac_x2_b(v_f32_mul_x2_b(an, an.v1, an.v2), MG_SIG_K2, MG_SIG_K2, y, 0, 1, 0);
@@ -60,6 +64,12 @@ static inline float128 mg_sigmoid(const bfloat128 gb, const float128 gf)
     h.v1 = v_f32_sel_less_f32_b(gf.v1, 0.0f, e.v1, 1.0f, 0, 0, 1, 0);
     h.v2 = v_f32_sel_less_f32_b(gf.v2, 0.0f, e.v2, 1.0f, 0, 0, 1, 0);
     return v_f32_mul_x2_b(h, y.v1, y.v2);
+}
+// sigmoid(g): gb is the BF16 vector, gf the same values in F32.
+static inline float128 mg_sigmoid(const bfloat128 gb, const float128 gf)
+{
+    const bfloat128 nb = v_bf16_max_b((bfloat128)v_i16_or_b((short128)gb, (short128)(short)0x8000), (bfloat128)-87.0f);
+    return mg_sigmoid_at(v_convert_bf16_to_f32_all_b(nb), gf);                    // -min(|g|, 87)
 }
 // The F32 values of x after a rounding to BF16.
 #define MG_RBF(x_) v_convert_bf16_to_f32_all_b(v_convert_f32_to_bf16_all_b(x_))

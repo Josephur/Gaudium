@@ -225,8 +225,8 @@ pub fn fingerprint(cfg: &EngineConfig) -> Result<String, String> {
 
 /// The activation-scale table in a fingerprint: the one the load reads, wherever it is found
 /// (the setting, `GAUDIUM_FP8_ACT`, or the default place beside the model). A BF16 load reads
-/// none. An FP8 load cannot run without one. `auto` takes FP8 only for a quantised checkpoint,
-/// so its table counts when there is one.
+/// none. A load with FP8 dense matrices cannot run without one. FP8 experts alone run without it,
+/// and `auto` takes FP8 only for a quantised checkpoint, so for both it counts when there is one.
 // TODO(rusty-bends-overhaul): every byte of the table an FP8 load reads is in its fingerprint.
 fn act_table(cfg: &EngineConfig, h: &mut Sha256) -> Result<(), String> {
     use crate::engine::fp8_graph::WeightPrecision;
@@ -234,7 +234,7 @@ fn act_table(cfg: &EngineConfig, h: &mut Sha256) -> Result<(), String> {
     match (cfg.precision, std::fs::read(&table)) {
         (WeightPrecision::Bf16, _) => {}
         (_, Ok(bytes)) => h.update(&bytes),
-        (WeightPrecision::Auto, Err(_)) => {}
+        (WeightPrecision::Auto | WeightPrecision::HybridMoeFp8, Err(_)) => {}
         (_, Err(e)) => return Err(format!("read {}: {e}", table.display())),
     }
     Ok(())

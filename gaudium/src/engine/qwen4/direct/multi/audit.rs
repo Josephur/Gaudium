@@ -209,6 +209,37 @@ fn every_read_of_a_step_with_fp8_experts_follows_its_write() {
     steps(&super::super::decode::resolved_fp8_spec(false));
 }
 
+/// A prompt tile, however its attention reads the cache, reads nothing in the scratch that neither
+/// it nor the host wrote for it: pictures are encoded there before it runs
+/// ([`crate::engine::direct_vit::room`]).
+#[test]
+fn a_prompt_tile_reads_nothing_an_earlier_launch_left() {
+    let specs = [crate::engine::qwen4::tests::spec_35b(), super::super::decode::resolved_fp8_spec(true)];
+    let tile = |spec: &ModelSpec, ctx: u64, form| -> Result<()> {
+        let p = Widths::new(spec, ctx)?.plan(form)?;
+        let m = bank(&p)?;
+        let b = p.bind(m.model, m.slab)?;
+        let given = ["L1_ple_emb", "cursor", "zero_slot", "a_in", "ids"].into_iter().filter_map(|n| b.tensor(n, false).ok()).collect::<Vec<_>>();
+        let whole = Reach::whole(&p);
+        for reach in [Some(whole), super::super::wide_prompt::is_wide_rows(p.rows).then_some(Reach { until: ctx.min(32_768), in_place: true })].into_iter().flatten() {
+            let s = Bound { p: &p, b, odd: false, id_lines: m.ids, prefill_commit: !p.prompt_only }.lower_reach(m.routes, reach)?;
+            for (call, at) in audit(&s.ops, &s.pairs, &s.labels, &vec![vec![]; s.ops.len()]).before {
+                assert!(!overlap(at, m.slab) || given.iter().any(|&g| inside(g, at)), "{form:?} {ctx} in place {}: {call} reads {at:x?} of the scratch", reach.in_place);
+            }
+        }
+        Ok(())
+    };
+    std::thread::scope(|scope| {
+        for spec in &specs {
+            for ctx in CONTEXTS {
+                for form in [(32, false), (64, false), (128, false), (128, true), (512, false)] {
+                    scope.spawn(move || tile(spec, ctx, form).unwrap());
+                }
+            }
+        }
+    });
+}
+
 /// The narrow widths share the chip, so a step of one leaves its rows over the embedding rows the
 /// host gave another. `Session::step` uploads them right before every step.
 #[test]

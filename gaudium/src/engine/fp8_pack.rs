@@ -34,7 +34,7 @@
 //! its one scale covers every expert's columns.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -277,6 +277,8 @@ pub struct ExtPacker<'a> {
     stats: RefCell<PackStats>,
     /// Mapped cache files whose bytes were handed out by `pack`: append-only, unmapped on drop.
     maps: RefCell<Vec<crate::safetensors::MappedShard>>,
+    /// The cache directory holds a matrix of other weights: this load adds nothing to it.
+    foreign_cache: Cell<bool>,
     /// The cache files this load took a matrix from, or wrote one into: name, size and
     /// modification time of each, as they were when the load used them.
     cache_used: RefCell<std::collections::BTreeSet<String>>,
@@ -426,6 +428,7 @@ impl<'a> ExtPacker<'a> {
             memo: RefCell::new(None),
             stats: RefCell::new(PackStats::default()),
             maps: RefCell::new(Vec::new()),
+            foreign_cache: Cell::new(false),
             cache_used: RefCell::new(std::collections::BTreeSet::new()),
         }
     }
@@ -1002,6 +1005,20 @@ impl<'a> ExtPacker<'a> {
         Ok((w8, scale))
     }
 
+    /// Whether cached `codes` and `scale` are what this load would make of the planned matrix, by two
+    /// of its rows. The files are named after the tensor alone, so a directory may hold those of
+    /// another checkpoint, whose every matrix looks alike but for the numbers.
+    // TODO(rusty-bends-overhaul): a matrix whose sampled rows differ is never handed out.
+    fn made_here(&self, plan: &MatPlan<'_>, rule: RowScale, codes: &[u8], scale: &[f32]) -> bool {
+        let (mut row, mut want) = (vec![0.0f32; plan.k], vec![0u8; plan.k]);
+        [plan.n / 3, plan.n * 2 / 3].into_iter().all(|n| {
+            let read = plan.row_f32(n, &self.lut, &mut row);
+            let s = rule.of(amax(&row));
+            encode(&row, 1.0 / s, &mut want);
+            read && scale[n].to_bits() == s.to_bits() && codes[n * plan.k..][..plan.k] == want
+        })
+    }
+
     /// A planned matrix as bf16 (a block-FP8 source dequantised, round to nearest even).
     fn dequantise(&self, name: &str, plan: &MatPlan<'_>) -> Result<Vec<u8>, String> {
         let (n, k) = (plan.n, plan.k);
@@ -1132,6 +1149,14 @@ impl<'a> ExtPacker<'a> {
         let name = entry.as_str();
         if let Some(dir) = cache_dir {
             match cache_map_fp8(dir, name, plan.n, plan.k) {
+                Ok(Some((map, scale))) if !self.made_here(plan, rule, map.as_bytes(), &scale) => {
+                    if !self.foreign_cache.replace(true) {
+                        eprintln!(
+                            "[gaudium] {} holds the FP8 weights of another checkpoint ({name} differs): this load converts its own and leaves those files as they are. Give each checkpoint its own --fp8-cache directory",
+                            dir.display()
+                        );
+                    }
+                }
                 Ok(Some((map, scale))) => {
                     let mut st = self.stats.borrow_mut();
                     st.fp8_matrices += 1;
@@ -1151,7 +1176,7 @@ impl<'a> ExtPacker<'a> {
             }
         }
         let (w8, scale) = self.quantise(name, plan, rule)?;
-        if let Some(dir) = cache_dir {
+        if let Some(dir) = cache_dir.filter(|_| !self.foreign_cache.get()) {
             cache_store_fp8(dir, name, &w8, &scale)
                 .map_err(|e| format!("write FP8 cache entry {name} in {}: {e}", dir.display()))?;
             // the files a later load will find: this load and that one are the same engine
@@ -1464,9 +1489,10 @@ impl<'a> ExtPacker<'a> {
             }
         }
 
-        // routed MoE form: stacked experts are FP8 on Qwen4 FP8 loads, BF16 elsewhere
+        // routed MoE form: stacked experts are FP8 on Qwen4 FP8 loads, BF16 elsewhere and in the
+        // layers whose table keeps them so
         if m.is_moe() && matches!(suffix, "EW12" | "EW3") {
-            let res = if is_q4_fp8_routed {
+            let res = if is_q4_fp8_routed && !m.bf16_sites.contains(&format!("L{layer}_me")) {
                 self.plan(layer, suffix, chunked_attn)
                     .and_then(|plan| self.fp8_matrix(name, &plan))
                     .map(|(w8, sc)| {
@@ -2340,6 +2366,46 @@ mod tests {
         assert_eq!(p2.pack("L0_EW3", true).unwrap().unwrap().as_ref(), ew3.as_ref());
         assert_eq!(p2.pack("L0_EW3_scale", true).unwrap().unwrap().as_ref(), s3.as_ref());
         assert_eq!(p2.stats().fp8_from_cache, 2);
+
+        // The FP8 release has the same matrices, an expert each, in blocks with a scale of their own.
+        let mut native = Vec::new();
+        for e in 0..ne {
+            for (j, pj) in ["gate_proj", "up_proj", "down_proj"].iter().enumerate() {
+                let codes = (0..ef * hid).map(|i| ((i * 7 + e * 3 + j) % 0x7F) as u8 | (i as u8 & 1) << 7).collect();
+                native.push((format!("{lp}experts.{e}.{pj}.weight"), "F8_E4M3", vec![128, 128], codes));
+                let scale = (0.0037f32 * (1 + e + j) as f32).to_le_bytes().to_vec();
+                native.push((format!("{lp}experts.{e}.{pj}.weight_scale_inv"), "F32", vec![1, 1], scale));
+            }
+        }
+        let (_native_dir, other) = write_store("q4_native", &native);
+        let mut own = spec.clone();
+        own.fp8_quantized = true;
+        let files = || {
+            let mut all: Vec<_> = fs::read_dir(&cache).unwrap().map(|f| f.unwrap().path()).map(|p| (p.clone(), fs::read(p).unwrap())).collect();
+            all.sort();
+            all
+        };
+        let before = files();
+        let fresh = ExtPacker::new(&other, &own, BTreeMap::new(), None);
+        // A cache of the other release is neither used nor changed.
+        let shared = ExtPacker::new(&other, &own, BTreeMap::new(), Some(cache.clone()));
+        for name in ["L0_EW12", "L0_EW12_scale", "L0_EW3", "L0_EW3_scale"] {
+            let (a, b) = (fresh.pack(name, true).unwrap().unwrap(), shared.pack(name, true).unwrap().unwrap());
+            assert!(a == b && a != p2.pack(name, true).unwrap().unwrap(), "{name}");
+        }
+        assert_eq!((shared.stats().fp8_from_cache, shared.cache_files_id().as_str()), (0, "none"));
+        assert!(files() == before);
+        // A layer the table keeps in BF16 gets its experts dequantised, one after the other.
+        let kept = ModelSpec { bf16_sites: BTreeSet::from(["L0_me".to_string()]), ..own.clone() };
+        let kept = ExtPacker::new(&other, &kept, BTreeMap::new(), None);
+        let bf16 = kept.pack("L0_EW12", true).unwrap().unwrap();
+        assert_eq!(bf16.len(), 2 * ew12.len());
+        // expert 1, row 5 of its up matrix, column 9
+        let at = (3 * ef + 5) * hid + 9;
+        let i = 5 * hid + 9;
+        let code = ((i * 7 + 3 + 1) % 0x7F) as u8 | (i as u8 & 1) << 7;
+        let want = f32_to_bf16_rne(e4m3_to_f32(code) * (0.0037f32 * 3.0));
+        assert_eq!(u16::from_le_bytes([bf16[2 * at], bf16[2 * at + 1]]), want);
         let _ = fs::remove_dir_all(&cache);
     }
 

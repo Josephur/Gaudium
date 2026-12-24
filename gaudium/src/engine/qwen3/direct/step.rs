@@ -5,6 +5,7 @@ pub(super) mod chunk;
 mod experts;
 #[cfg(test)]
 mod host;
+#[cfg(test)]
 pub(super) use experts::ROUTE_ARENA;
 #[cfg(test)]
 mod identity;
@@ -71,9 +72,9 @@ impl Library {
             routes: experts::Routes::default(),
         }
     }
-    /// The memory the experts' route words of every program share.
-    pub(super) fn route_into(&mut self, storage: Span) {
-        self.routes = experts::Routes::new(storage);
+    /// Where the experts' route words of every program lie.
+    pub(super) fn route_into(&mut self, routes: experts::Routes) {
+        self.routes = routes;
     }
     /// Lowers without kernel objects: a program is taken as its contract states it.
     pub(super) fn unread() -> Self {

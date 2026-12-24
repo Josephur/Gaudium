@@ -24,7 +24,7 @@ use crate::core::gemma4::{lane_in_block, natural_channel};
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::safetensors::{SafetensorsStore, TensorMeta};
 use crate::verified::{
-    ik_bias_src, ik_f8_row_ok, ik_f8_row_scales, ik_nib_row_bytes, ik_nib_row_scales, ik_row_admit,
+    ik_f8_row_ok, ik_f8_row_scales, ik_nib_row_bytes, ik_nib_row_scales, ik_row_admit,
     ik_row_at, ik_stacked_bytes, ikf_kv_v_row, ikf_kv_vcw_lane, ikr_dn_tiles, ikr_gu_tiles,
     ikr_scale_bytes, ikr_scale_lane_pos, ikr_scale_vec_off, ikr_src_row, ikr_w4_code_bytes,
     ikr_w4_col_off, ikr_w8_code_bytes, ikr_w8_col_off,
@@ -999,6 +999,18 @@ pub fn v_rows(src: &[u8], row_bytes: usize, kv_fp8: bool) -> Vec<u8> {
     out
 }
 
+/// Rows of `from` bytes stored at `to` bytes each, the rest zero.
+fn wider_rows(rows: Vec<u8>, from: usize, to: usize) -> Vec<u8> {
+    if from == to {
+        return rows;
+    }
+    let mut out = vec![0u8; rows.len() / from * to];
+    for (o, r) in out.chunks_exact_mut(to).zip(rows.chunks_exact(from)) {
+        o[..from].copy_from_slice(r);
+    }
+    out
+}
+
 /// Rows of `row_bytes` bytes in lane order inside each block of 128 rows.
 pub fn lane_rows(src: &[u8], row_bytes: usize) -> Vec<u8> {
     v_rows(src, row_bytes, false)
@@ -1131,7 +1143,8 @@ impl<'a> IkPacker<'a> {
         Ok(f32s_to_bytes(&out))
     }
 
-    /// The block-diagonal, reversed and padded relative-position projection `{128, 8 bw, 1}`.
+    /// The block-diagonal, reversed relative-position projection `{128, 8 bw}`, padded as `d.bw`
+    /// and `d.boff` say.
     fn pack_proj(&self, l: usize) -> Result<Vec<u8>, String> {
         let d = self.d;
         let (ext, bw, dr) = (d.extent as usize, d.bw as usize, d.d_rel as usize);
@@ -1143,10 +1156,8 @@ impl<'a> IkPacker<'a> {
         let mut out = vec![0u8; 8 * bw * 128 * 2];
         for h in 0..8 {
             for x in 0..bw {
-                let dist = ik_bias_src(d.extent, x as u64) as usize;
-                if dist >= ext {
-                    continue;
-                }
+                // (`ik_bias_src` where the windows are padded)
+                let Some(dist) = (d.boff as usize).checked_sub(x).filter(|&k| k < ext) else { continue };
                 let row = (h * bw + x) * 128 * 2;
                 for c in 0..dr {
                     let s = (c * ext + dist) * 2;
@@ -1260,7 +1271,15 @@ impl<'a> IkPacker<'a> {
                 let q = self.raw(&format!("{at}wq_du.weight"), bf, &[128 * nh, hid])?;
                 let g = self.raw(&format!("{at}gate_attn.weight"), bf, &[128 * nh, hid])?;
                 let r = self.raw(&format!("{at}wr_du.weight"), bf, &[d.d_rel * nh, hid])?;
-                Cow::Owned(self.concat_rows(&[&q, &g, &r], d.qw, hid * 2))
+                match d.sink_off {
+                    None => Cow::Owned(self.concat_rows(&[&q, &g, &r], d.qw, hid * 2)),
+                    Some(at_row) => {
+                        let mut out = self.concat_rows(&[&q, &g, &r], at_row, hid * 2);
+                        out.extend_from_slice(&self.raw(&format!("{at}attn_sink_proj.weight"), bf, &[nh, hid])?);
+                        out.resize((d.qw * hid * 2) as usize, 0);
+                        Cow::Owned(out)
+                    }
+                }
             }
             "W_sink" => self.raw(&format!("{at}attn_sink_proj.weight"), bf, &[nh, hid])?,
             "W_kx" | "W_vx" => {
@@ -1360,11 +1379,8 @@ impl<'a> IkPacker<'a> {
                     _ => None,
                 };
                 if let Some(c) = what.strip_prefix("W_gd_").and_then(ctrl) {
-                    self.raw(
-                        &format!("{lp}controllers.{c}.down_weight"),
-                        bf,
-                        &[d.rank, 2 * hid],
-                    )?
+                    let w = self.raw(&format!("{lp}controllers.{c}.down_weight"), bf, &[d.rank, 2 * hid])?;
+                    if d.rank_w == d.rank { w } else { Cow::Owned(self.concat_rows(&[&w], d.rank_w, 4 * hid)) }
                 } else if let Some(c) = what.strip_prefix("W_gf_").and_then(ctrl) {
                     let f = self.raw(&format!("{lp}controllers.{c}.forget_weight"), bf, &[hid, d.rank])?;
                     let g = self.raw(&format!("{lp}controllers.{c}.gain_weight"), bf, &[hid, d.rank])?;
@@ -1373,7 +1389,7 @@ impl<'a> IkPacker<'a> {
                         // an f32 result in the split layout: the rows in lane order
                         let mut out = lane_rows(&f, rb);
                         out.extend(lane_rows(&g, rb));
-                        Cow::Owned(out)
+                        Cow::Owned(wider_rows(out, rb, (d.rank_w * 2) as usize))
                     } else {
                         Cow::Owned(self.concat_rows(&[&f, &g], 2 * hid, d.rank * 2))
                     }

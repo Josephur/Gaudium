@@ -9,19 +9,30 @@
 //! `vdec_check check <file>` reads the CABAC slices of an H.264 file as the check before a core does.
 //! `vdec_check fuzz <file> <rounds> <dir>` does so with damaged copies, and writes those that pass to
 //! the folder. `vdec_check flips <file> <dir>` changes every bit once instead. None needs a card.
+//! `vdec_check soft <stream> <pictures.yuv>` decodes a file on the processor and compares every picture
+//! with those of the file (planar, two bytes a sample above 8 bits). Needs no card.
+//! `vdec_check soft-write <stream> <out.yuv>` writes them instead, with `VDEC_ORDER=stream` in the order
+//! of the stream. Needs no card. A bare stream is HEVC when its name ends in `.265`.
+//! `vdec_check soft-track <file.mp4> <out.rgb>` decodes frames there the way the server does, in
+//! processes of their own (`VDEC_EVERY`). Needs no card.
+//! `vdec_check soft-damage <stream> <rounds>` decodes damaged copies there. Needs no card.
+//! `vdec_check both <file>` decodes a good file on the card and on the processor, and compares the
+//! pictures, 8 bits a sample, in the order they are shown.
 //! `vdec_check features` prints the words that say what a core was built with.
 //! `VDEC_SEED` picks other damage; `VDEC_WARM=<file,file>` are good files that are decoded first.
 //! `VDEC_CORES` is the mask of cores (default 1, or all nine for `track`), `VDEC_EVERY=n` keeps one
 //! frame of n.
 
-use std::io::{BufRead, Write};
+use std::collections::VecDeque;
+use std::io::{BufRead, Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Instant;
 
 use gaudium::media::native::{check_h264, decode_track, loan, NativeDecoder, NativeVdec};
+use gaudium::media::soft::{process, Decoder, Shown};
 use gaudium::media::{
-    demux_video, HvldecApi, HvldecDecoder, HvldecSessionOptions, MediaCodec, MediaDecoder, MediaFrame,
+    demux_video, HvldecApi, HvldecDecoder, HvldecSessionOptions, MediaCodec, MediaDecoder, MediaFrame, MediaRuntime,
 };
 
 fn mask(default: u32) -> u32 {
@@ -103,8 +114,9 @@ fn random() -> impl FnMut(usize) -> usize {
     }
 }
 
-/// A copy with one to four damaged places, and what they are.
-fn damaged(packets: &[Vec<u8>], next: &mut impl FnMut(usize) -> usize) -> (Vec<Vec<u8>>, String) {
+/// A copy with one to four damaged places, and what they are. HEVC also gets marks that end a sequence
+/// or the stream, at its start or its end or in the place of a picture.
+fn damaged(packets: &[Vec<u8>], hevc: bool, next: &mut impl FnMut(usize) -> usize) -> (Vec<Vec<u8>>, String) {
     let mut bad = packets.to_vec();
     let mut what = String::new();
     for _ in 0..1 + next(4) {
@@ -112,6 +124,17 @@ fn damaged(packets: &[Vec<u8>], next: &mut impl FnMut(usize) -> usize) -> (Vec<V
         // Half of the damage goes to the headers.
         let most = if next(2) == 0 { bad[k].len() } else { bad[k].len().min(120) };
         let at = next(most);
+        if hevc && next(3) == 0 {
+            let (unit, place) = ([0x48, 0x4a][next(2)], next(3));
+            let mark = [0, 0, 1, unit, 1];
+            what += &format!(" packet {k}: mark {unit:#x}, {};", ["before", "after", "instead"][place]);
+            match place {
+                0 => drop(bad[k].splice(..0, mark)),
+                1 => bad[k].extend(mark),
+                _ => bad[k] = mark.to_vec(),
+            }
+            continue;
+        }
         let kind = next(4);
         what += &format!(" packet {k} of {} bytes, {} at {at};", packets[k].len(), ["cut", "ff"].get(kind).unwrap_or(&"bit"));
         match kind {
@@ -124,16 +147,209 @@ fn damaged(packets: &[Vec<u8>], next: &mut impl FnMut(usize) -> usize) -> (Vec<V
 }
 
 fn check(file: &str) {
-    let (_, packets) = packets(std::fs::read(file).expect("input file"));
+    let (_, packets) = packets(file);
     let t = Instant::now();
     let r = check_h264(&packets);
     let (s, bytes) = (t.elapsed().as_secs_f64(), packets.iter().map(Vec::len).sum::<usize>());
     println!("{file}: {r:?}, {bytes} bytes in {:.1} ms, {:.0} Mbit/s", s * 1e3, bytes as f64 * 8e-6 / s);
 }
 
+/// Luma, Cb and Cr one after the other, and the bytes of a sample.
+fn planar(f: &Shown) -> (Vec<u8>, usize) {
+    let luma = (f.width * f.height) as usize;
+    let wide = f.samples.len() / (luma * 3 / 2);
+    let mut out = f.samples[..luma * wide].to_vec();
+    for c in 0..2 {
+        out.extend(f.samples[luma * wide..].chunks_exact(2 * wide).flat_map(|p| &p[c * wide..][..wide]));
+    }
+    (out, wide)
+}
+
+fn soft_write(file: &str, out: &str) {
+    let (codec, packets) = packets(file);
+    let mut out = std::io::BufWriter::new(std::fs::File::create(out).expect("output file"));
+    let mut dec = Decoder::new(codec, (16384, 16384)).expect("a format for the processor").full_depth();
+    let as_sent = std::env::var("VDEC_ORDER").is_ok_and(|v| v == "stream");
+    let (mut n, mut spent, mut error) = (0, 0.0, String::new());
+    let mut write = |f: Shown| {
+        out.write_all(&planar(&f).0).expect("write");
+        n += 1;
+    };
+    for (i, p) in packets.iter().enumerate() {
+        let t = Instant::now();
+        let r = if as_sent { dec.picture(p, true) } else { dec.push(p, true).map(|()| None) };
+        spent += t.elapsed().as_secs_f64();
+        match r {
+            Ok(f) => f.into_iter().for_each(&mut write),
+            Err(e) => {
+                error = format!(", packet {i}: {e}");
+                break;
+            }
+        }
+        while let Some(f) = dec.pull() {
+            write(f);
+        }
+    }
+    dec.flush();
+    while let Some(f) = dec.pull() {
+        write(f);
+    }
+    println!("{} {n} pictures{error}, {:.0} pictures/s", if error.is_empty() { "WRITTEN" } else { "REFUSED" }, n as f64 / spent);
+}
+
+fn soft(file: &str, want: &str) {
+    let (codec, packets) = packets(file);
+    let mut want = std::io::BufReader::new(std::fs::File::open(want).expect("pictures"));
+    let mut dec = Decoder::new(codec, (4096, 4096)).expect("a format for the processor").full_depth();
+    let (mut n, mut wrong, mut first) = (0, 0, String::new());
+    let mut compare = |f: Shown| {
+        let luma = (f.width * f.height) as usize;
+        let (ours, wide) = planar(&f);
+        let mut theirs = vec![0; ours.len()];
+        let end = want.read_exact(&mut theirs).is_err();
+        if end || ours != theirs {
+            if wrong == 0 {
+                let at = ours.iter().zip(&theirs).position(|(a, b)| a != b).unwrap_or(0) / wide;
+                let (plane, at, w) = if at < luma { (0, at, f.width as usize) } else { (1 + (at - luma) / (luma / 4), (at - luma) % (luma / 4), f.width as usize / 2) };
+                let bad = ours.iter().zip(&theirs).filter(|(a, b)| a != b).count();
+                first = format!(", first in picture {n}: plane {plane}, x {} y {}, {bad} bytes{}", at % w, at / w, if end { ", no more pictures there" } else { "" });
+            }
+            wrong += 1;
+        }
+        n += 1;
+    };
+    let t = Instant::now();
+    let mut spent = 0.0;
+    let mut error = String::new();
+    for (i, p) in packets.iter().enumerate() {
+        let t = Instant::now();
+        let r = dec.push(p, true);
+        spent += t.elapsed().as_secs_f64();
+        if let Err(e) = r {
+            error = format!(", packet {i}: {e}");
+            break;
+        }
+        while let Some(f) = dec.pull() {
+            compare(f);
+        }
+    }
+    dec.flush();
+    while let Some(f) = dec.pull() {
+        compare(f);
+    }
+    let left = want.fill_buf().map_or(0, |b| b.len());
+    let verdict = if error.is_empty() && wrong == 0 && left == 0 { "SAME" } else if error.is_empty() { "DIFFERENT" } else { "REFUSED" };
+    println!(
+        "{verdict} {}: {n} pictures, {wrong} wrong{first}{error}{}, {:.0} pictures/s ({:.1} s in all)",
+        file.rsplit('/').next().unwrap(),
+        if left > 0 && error.is_empty() { ", more pictures there" } else { "" },
+        n as f64 / spent,
+        t.elapsed().as_secs_f64()
+    );
+}
+
+fn soft_track(file: &str, out: &str) {
+    let bytes = std::fs::read(file).expect("input file");
+    let track = demux_video(&bytes).expect("video track");
+    let every = std::env::var("VDEC_EVERY").map_or(1, |v| v.parse().expect("VDEC_EVERY is a number"));
+    let kept: Vec<usize> = (0..track.samples.len()).step_by(every).collect();
+    let t = Instant::now();
+    let images = MediaRuntime::decode_on_processor(true, &bytes, &kept, &Ok, &|| false).unwrap_or_else(|e| panic!("{e}"));
+    let s = t.elapsed().as_secs_f64();
+    println!("{file}: {} of {} frames in {:.0} ms, {:.0} frames of the file a second", kept.len(), track.samples.len(), s * 1e3, track.samples.len() as f64 / s);
+    let mut f = std::io::BufWriter::new(std::fs::File::create(out).expect("output file"));
+    images.iter().for_each(|i| f.write_all(&i.data).expect("write"));
+}
+
+/// Decodes damaged copies on the processor: each must end with pictures or a reason, never in a panic.
+fn soft_damage(file: &str, rounds: u64) {
+    let (codec, packets) = packets(file);
+    let mut next = random();
+    let (mut panics, mut decoded, mut longest) = (0, 0, 0.0f64);
+    let mut seen = std::collections::BTreeMap::<String, usize>::new();
+    for round in 0..rounds {
+        let (bad, what) = damaged(&packets, codec == MediaCodec::Hevc, &mut next);
+        let t = Instant::now();
+        let r = std::panic::catch_unwind(|| {
+            let mut dec = Decoder::new(codec, (4096, 4096)).expect("a format for the processor");
+            // Every second copy goes through the order of showing.
+            if round % 2 == 0 {
+                return bad.iter().try_for_each(|p| dec.picture(p, true).map(|_| ()));
+            }
+            let r = bad.iter().try_for_each(|p| {
+                dec.push(p, true)?;
+                while dec.pull().is_some() {}
+                Ok(())
+            });
+            dec.flush();
+            while dec.pull().is_some() {}
+            r
+        });
+        longest = longest.max(t.elapsed().as_secs_f64());
+        match r {
+            Ok(Ok(())) => decoded += 1,
+            Ok(Err(e)) => *seen.entry(e.chars().filter(|c| !c.is_ascii_digit()).collect()).or_default() += 1,
+            Err(_) => {
+                panics += 1;
+                println!("PANIC in round {round}:{what}");
+            }
+        }
+    }
+    println!("{file}: {rounds} damaged copies, {panics} panics, {decoded} decoded, longest {:.1} ms, refused: {seen:?}", longest * 1e3);
+}
+
+/// Compares the card's pictures with the processor's. For good files only: it opens the card.
+fn both(file: &str) {
+    let (codec, packets) = packets(file);
+    let mut cpu = Decoder::new(codec, (4096, 4096)).expect("a format for the processor");
+    let dev = Arc::new(NativeVdec::open(mask(1)).expect("card"));
+    let mut card = NativeDecoder::open(dev, codec).expect("native decoder");
+    let (mut ours, mut theirs) = (VecDeque::new(), VecDeque::new());
+    let (mut n, mut wrong, mut most, mut first) = (0, 0, 0, None);
+    let mut sizes = Vec::new();
+    for i in 0..=packets.len() {
+        if let Some(p) = packets.get(i) {
+            card.push_packet(p).expect("card");
+            cpu.push(p, true).expect("processor");
+        } else {
+            card.flush().expect("card");
+            cpu.flush();
+        }
+        while let Some(f) = card.pull_frame().expect("card") {
+            let mut raw = Vec::new();
+            write_frame(&mut raw, &f).expect("memory");
+            theirs.push_back(raw);
+        }
+        while let Some(f) = cpu.pull() {
+            if sizes.last() != Some(&(f.width, f.height)) {
+                sizes.push((f.width, f.height));
+            }
+            ours.push_back(f.samples);
+        }
+        while !ours.is_empty() && !theirs.is_empty() {
+            let (a, b) = (ours.pop_front().unwrap(), theirs.pop_front().unwrap());
+            if a != b {
+                wrong += 1;
+                first.get_or_insert(n);
+                most = a.iter().zip(&b).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0).max(most);
+            }
+            n += 1;
+        }
+    }
+    let same = wrong == 0 && n > 0 && ours.is_empty() && theirs.is_empty();
+    println!(
+        "{} {}: {} packets, {n} pictures compared {sizes:?}, {wrong} differ (first {first:?}, by at most {most}), {} only from the processor, {} only from the card",
+        if same { "SAME" } else { "DIFFERENT" },
+        file.rsplit('/').next().unwrap(),
+        packets.len(),
+        ours.len(),
+        theirs.len()
+    );
+}
+
 /// Every single changed bit of a small file.
 fn flips(file: &str, dir: &str) {
-    let (_, packets) = packets(std::fs::read(file).expect("input file"));
+    let (_, packets) = packets(file);
     let (mut n, mut passed) = (0, 0);
     for k in 0..packets.len() {
         for bit in 0..8 * packets[k].len() {
@@ -151,13 +367,13 @@ fn flips(file: &str, dir: &str) {
 }
 
 fn fuzz(file: &str, rounds: u64, dir: &str) {
-    let (_, packets) = packets(std::fs::read(file).expect("input file"));
+    let (_, packets) = packets(file);
     check_h264(&packets).expect("the good file");
     let mut next = random();
     let (mut passed, mut longest) = (0, 0.0f64);
     let mut seen = std::collections::BTreeMap::<String, usize>::new();
     for round in 0..rounds {
-        let (bad, what) = damaged(&packets, &mut next);
+        let (bad, what) = damaged(&packets, false, &mut next);
         let t = Instant::now();
         let r = check_h264(&bad);
         longest = longest.max(t.elapsed().as_secs_f64());
@@ -174,10 +390,10 @@ fn fuzz(file: &str, rounds: u64, dir: &str) {
 }
 
 fn damage(file: &str, rounds: u64) {
-    let (codec, packets) = packets(std::fs::read(file).expect("input file"));
+    let (codec, packets) = packets(file);
     let dev = Arc::new(NativeVdec::open(mask(1)).expect("card"));
     for f in std::env::var("VDEC_WARM").iter().flat_map(|v| v.split(',')).filter(|f| !f.is_empty()) {
-        let (codec, packets) = self::packets(std::fs::read(f).expect("warm-up file"));
+        let (codec, packets) = self::packets(f);
         let e = attempt(&dev, codec, &packets).1;
         eprintln!("warm-up {f}: {}", e.as_deref().unwrap_or("decoded"));
     }
@@ -186,7 +402,7 @@ fn damage(file: &str, rounds: u64) {
     let mut seen = std::collections::BTreeMap::<String, usize>::new();
     let mut next = random();
     for round in 0..rounds {
-        let (bad, what) = damaged(&packets, &mut next);
+        let (bad, what) = damaged(&packets, codec == MediaCodec::Hevc, &mut next);
         eprintln!("round {round}:{what}");
         let (_, e) = attempt(&dev, codec, &bad);
         let e = e.unwrap_or_else(|| "decoded".into());
@@ -197,9 +413,38 @@ fn damage(file: &str, rounds: u64) {
     eprintln!("{file}: {rounds} damaged copies, the good one the same after each: {seen:?}");
 }
 
-fn packets(bytes: Vec<u8>) -> (MediaCodec, Vec<Vec<u8>>) {
+/// Splits a bare H.264 or HEVC stream into pictures.
+fn pictures(bytes: &[u8], hevc: bool) -> Vec<Vec<u8>> {
+    let starts: Vec<usize> = (0..bytes.len().saturating_sub(3)).filter(|&i| bytes[i..i + 3] == [0, 0, 1]).collect();
+    let mut all = vec![Vec::new()];
+    let mut full = false;
+    for (k, &from) in starts.iter().enumerate() {
+        let u = &bytes[from..starts.get(k + 1).copied().unwrap_or(bytes.len())];
+        let kind = if hevc { u[3] >> 1 & 63 } else { u[3] & 31 };
+        let slice = if hevc { kind < 32 } else { matches!(kind, 1 | 5) };
+        let first = u.get(if hevc { 5 } else { 4 }).is_some_and(|b| b & 0x80 != 0);
+        // (the end of a sequence and what follows the slices of a picture belong to it)
+        let after = hevc && matches!(kind, 36..=38 | 40 | 45..=47 | 56..=63);
+        if full && !after && (!slice || first) {
+            all.push(Vec::new());
+            full = false;
+        }
+        full |= slice;
+        all.last_mut().unwrap().extend([&[0], u].concat());
+    }
+    all
+}
+
+fn packets(file: &str) -> (MediaCodec, Vec<Vec<u8>>) {
+    let bytes = std::fs::read(file).expect("input file");
+    if file.ends_with(".265") {
+        return (MediaCodec::Hevc, pictures(&bytes, true));
+    }
     if bytes.starts_with(&[0xff, 0xd8]) {
         return (MediaCodec::Jpeg, vec![bytes]);
+    }
+    if bytes.starts_with(&[0, 0, 1]) || bytes.starts_with(&[0, 0, 0]) && bytes.get(4) != Some(&b'f') {
+        return (MediaCodec::H264, pictures(&bytes, false));
     }
     let track = demux_video(&bytes).expect("MP4 video track");
     let p = (0..track.samples.len()).map(|i| track.extract_annex_b_sample(i, &bytes, true).unwrap()).collect();
@@ -208,6 +453,9 @@ fn packets(bytes: Vec<u8>) -> (MediaCodec, Vec<Vec<u8>>) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == process::ARGUMENT) {
+        process::serve();
+    }
     let (backend, file, out) = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["hold"] => return hold(),
         ["features"] => {
@@ -215,7 +463,12 @@ fn main() {
             return println!("{:x?}", dev.features().expect("feature words"));
         }
         ["damage", file, rounds] => return damage(file, rounds.parse().expect("a number")),
+        ["both", file] => return both(file),
         ["check", file] => return check(file),
+        ["soft", file, pictures] => return soft(file, pictures),
+        ["soft-write", file, out] => return soft_write(file, out),
+        ["soft-track", file, out] => return soft_track(file, out),
+        ["soft-damage", file, rounds] => return soft_damage(file, rounds.parse().expect("a number")),
         ["flips", file, dir] => return flips(file, dir),
         ["fuzz", file, rounds, dir] => return fuzz(file, rounds.parse().expect("a number"), dir),
         ["track", file, out] => return track(file, out),
@@ -225,9 +478,8 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let bytes = std::fs::read(file).expect("input file");
     let mut out = std::io::BufWriter::new(std::fs::File::create(out).expect("output file"));
-    let (codec, packets) = packets(bytes);
+    let (codec, packets) = packets(file);
     let mut dec: Box<dyn MediaDecoder> = match backend {
         "lib" => {
             let api = HvldecApi::load().map(Arc::new);

@@ -15,7 +15,7 @@ use super::{
     weights,
 };
 use crate::{
-    engine::{direct_calibrate::Calibration, fp8_graph::WeightPrecision, EngineConfig, GenEngine, GenParams, GenReport},
+    engine::{direct_calibrate::Calibration, direct_experts::routes::opened, direct_plans::{made_of, Plans}, fp8_graph::WeightPrecision, EngineConfig, GenEngine, GenParams, GenReport},
     live_report::ProfileHandle,
     model_spec::ModelSpec,
     safetensors::SafetensorsStore,
@@ -129,7 +129,7 @@ pub(super) fn vision_site(cfg: &EngineConfig) -> Reply<Option<(VisionSpec, Site)
     }
     let site = match cfg.vision_device {
         // Qwen4 Direct always runs routed matrix-engine firmware.
-        VisDevice::VisCard => Site::Card(qwen_vl::tower(&vs, cfg.vision_max_patches, true)?),
+        VisDevice::VisCard => Site::Card(qwen_vl::tower(&vs, cfg.vision_max_patches)?),
         VisDevice::VisHost => Site::Host(cfg.vision_host_budget_bytes),
     };
     Ok(Some((vs, site)))
@@ -166,21 +166,20 @@ struct Load {
 
 /// Resolve the requested weight formats before the card opens. FP8 codes
 /// come from the shared converter and run on the block verifier only.
-// TODO(rusty-bends-overhaul): a Direct load runs BF16 or converted FP8 weights,
-// never a native FP8 checkpoint, and FP8 never reaches the resident step. A format setting
-// this load would not use is refused, never dropped.
+// TODO(rusty-bends-overhaul): a Direct load runs BF16 or FP8 weights from a BF16 or an FP8
+// checkpoint, and neither FP8 weights nor an FP8 checkpoint reach the resident step. A format
+// setting this load would not use is refused, never dropped.
 pub(super) fn direct_precision(cfg: &EngineConfig, spec: &mut ModelSpec, diagnostic: Option<&str>) -> Result<super::weights::packed::Fp8Source> {
+    let cfg = &EngineConfig { precision: cfg.precision.of_checkpoint(spec), ..cfg.clone() };
     crate::engine::fp8_graph::require_bf16_or_converted(cfg, "Direct Qwen4")?;
     // Direct runs the routed experts only: the formats and the table's sites are those of that form.
     spec.moe_routed = true;
-    if spec.fp8_quantized {
-        return Err("Direct Qwen4 converts BF16 checkpoints to FP8; it does not read FP8 checkpoints".into());
+    let bf16 = cfg.precision == WeightPrecision::Bf16;
+    if let Some(name) = diagnostic.filter(|_| !bf16 || spec.fp8_quantized) {
+        return Err(format!("{name} runs the diagnostic engine that reads one row a step: BF16 weights of a BF16 checkpoint only. Leave it out for FP8").into());
     }
-    if matches!(cfg.precision, WeightPrecision::Bf16 | WeightPrecision::Auto) {
+    if bf16 {
         return Ok(Default::default());
-    }
-    if let Some(name) = diagnostic {
-        return Err(format!("{name} runs the diagnostic engine that reads one row a step: BF16 weights only. Leave it out for FP8").into());
     }
     let act = super::super::resolve_q4_formats(cfg, spec, true)?;
     if spec.fp8_weights && act.is_empty() {
@@ -204,8 +203,15 @@ fn stored_weights(cfg: &EngineConfig, spec: &ModelSpec) -> String {
     }
 }
 
-/// What a load says about the measured quality of its converted weights.
+/// What a load says about the measured quality of its weights, against the BF16 checkpoint's.
 pub(super) fn quality_note(spec: &ModelSpec) -> Option<&'static str> {
+    if spec.fp8_quantized {
+        return Some(match (spec.fp8_weights, spec.fp8_moe_experts) {
+            (true, _) => "FP8 weights from the FP8 release: another next token than the BF16 checkpoint's at 7 % of the positions scored",
+            (false, true) => "FP8 experts from the FP8 release: another next token than the BF16 checkpoint's at 6 % of the positions scored",
+            (false, false) => "the FP8 release read as BF16: another next token than the BF16 checkpoint's at 6 % of the positions scored",
+        });
+    }
     match (spec.fp8_weights, spec.fp8_moe_experts) {
         (true, _) => Some(
             "FP8 weights: another next token than BF16's at 8 % of the positions scored, no loss on 120 tasks. hybrid-moe-fp8 stays closer, BF16 is the default",
@@ -298,7 +304,7 @@ pub(super) fn load_with_transport(
     let calib = Calibration::of(cfg, !matches!(cfg.precision, WeightPrecision::Bf16 | WeightPrecision::Auto))?;
     let measured;
     let cfg = if calib.is_some() {
-        measured = EngineConfig { fp8_calibrate: false, prefix_slots: 0, ..cfg.clone() };
+        measured = EngineConfig { precision: WeightPrecision::Bf16, fp8_calibrate: false, prefix_slots: 0, ..cfg.clone() };
         &measured
     } else {
         cfg
@@ -618,6 +624,13 @@ fn allocation(
     })
 }
 
+/// A configuration with its kept positions settled, and its plan: the drafter, the memory and the
+/// bytes of one kept position.
+type KeptPlan = (EngineConfig, (Option<PathBuf>, crate::engine::mem_report::MemReport, u64));
+/// What was settled for each configuration planned in this process ([`super::Options::kept_plan`]):
+/// the plan, the kept positions and what parks beside them.
+static PLANS: Plans<((Option<PathBuf>, crate::engine::mem_report::MemReport, u64), u64, Option<(u64, u64)>)> = Plans::new(64);
+
 impl super::Options {
     fn tap_plan(self, spec: &ModelSpec, probes: Option<&Path>, profile: bool, max_ctx: u64) -> Reply<Option<DirectPlan>> {
         let opt = crate::nic::options::get();
@@ -666,13 +679,17 @@ impl super::Options {
     }
 
     /// [`Self::kept_config`] and its plan, as [`speculative::Planner::plan`] gives it.
-    pub(super) fn kept_plan(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<(EngineConfig, (Option<PathBuf>, crate::engine::mem_report::MemReport, u64))> {
-        // (the taps each plan runs, as its load plans them)
-        let taps = self.tap_plan(spec, cfg.probes_file.as_deref(), profile, cfg.max_ctx)?;
-        let planner = speculative::Planner::new(self, spec, taps.as_ref());
-        let cfg = Self::settled(cfg, &planner)?;
-        let plan = planner.plan(&cfg)?;
-        Ok((cfg, plan))
+    pub(super) fn kept_plan(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<KeptPlan> {
+        let (plan, prefix_slots, park_told) = PLANS.get(format!("{self:?} {profile} {spec:?} {}", made_of(cfg, &[])), || {
+            // (the taps each plan runs, as its load plans them)
+            let taps = self.tap_plan(spec, cfg.probes_file.as_deref(), profile, cfg.max_ctx)?;
+            let planner = speculative::Planner::new(self, spec, taps.as_ref());
+            let cfg = Self::settled(cfg, &planner)?;
+            Ok::<_, String>((planner.plan(&cfg)?, cfg.prefix_slots, cfg.park_told))
+        })?;
+        // (the rest is the caller's own: a load has a stop and a teardown slot of its own)
+        // TODO(rusty-bends-overhaul): this is what `settled` makes of `cfg`.
+        Ok((EngineConfig { prefix_slots, park_told, park: None, ..cfg.clone() }, plan))
     }
 
     fn settled(cfg: &EngineConfig, planner: &speculative::Planner<'_>) -> Reply<EngineConfig> {
@@ -834,8 +851,8 @@ impl Reader {
     fn open(self, config: DagConfig) -> Result<DagSession> {
         crate::engine::direct_hbm::check_free(config.hbm_bytes.saturating_add(config.shared_bytes))?;
         Ok(match self {
-            Self::Compact => DagSession::open_compact_mme(config)?,
-            Self::G2r1Parallel | Self::G2r1Reports => DagSession::open_compact_mme_reports(config)?,
+            Self::Compact => opened(DagSession::open_compact_mme(config)?)?,
+            Self::G2r1Parallel | Self::G2r1Reports => opened(DagSession::open_compact_mme_reports(config)?)?,
         })
     }
 
@@ -1506,11 +1523,28 @@ fn fp8_formats_resolve_before_the_card() {
         let (src, runs_dense, experts) = run(&cfg, &base).unwrap();
         assert_eq!((src.act.len(), runs_dense, experts), (160, dense, true));
     }
-    // Native FP8 checkpoints and an FP8 head fail.
-    let mut native = base.clone();
-    native.fp8_quantized = true;
-    assert!(run(&cfg, &native).is_err());
-    cfg.precision = WeightPrecision::Fp8;
+    // The FP8 release of the model runs its experts in FP8 unless told otherwise, and never on the
+    // one-row engine.
+    let native = ModelSpec { fp8_quantized: true, ..base.clone() };
+    for (precision, dense, experts) in [
+        (WeightPrecision::Auto, false, true),
+        (WeightPrecision::HybridMoeFp8, false, true),
+        (WeightPrecision::Fp8, true, true),
+        (WeightPrecision::Bf16, false, false),
+    ] {
+        cfg.precision = precision;
+        cfg.fp8_act = act.clone().filter(|_| dense || experts);
+        let (src, runs_dense, runs_experts) = run(&cfg, &native).unwrap();
+        assert_eq!((src.act.is_empty(), runs_dense, runs_experts), (!experts, dense, experts), "{precision:?}");
+        let refusal = direct_precision(&cfg, &mut native.clone(), Some("--profile-steps")).err().unwrap().to_string();
+        assert!(refusal.contains("BF16 weights of a BF16 checkpoint only"), "{refusal}");
+        // (every form of the release differs from the BF16 checkpoint, and none quotes its numbers)
+        let mut spec = native.clone();
+        direct_precision(&cfg, &mut spec, None).unwrap();
+        assert!(quality_note(&spec).unwrap().contains("the FP8 release"));
+    }
+    // An FP8 head fails.
+    (cfg.precision, cfg.fp8_act) = (WeightPrecision::Fp8, act.clone());
     cfg.lm_head = crate::engine::lm_head::LmHeadPrecision::Fp8;
     assert!(run(&cfg, &base).is_err());
     std::fs::remove_dir_all(&dir).unwrap();

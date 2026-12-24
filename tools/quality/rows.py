@@ -12,6 +12,9 @@ row it reports, reference against candidate:
   KL            KL(reference || candidate) of the full softmax in nats: mean, median, 99th percentile
   delta NLL     candidate minus reference NLL of the forced tokens, and the perplexity ratio exp(delta) (with --forced)
 
+The standard error of the delta is that between stretches of text, not between tokens: a load that misreads one passage
+errs on many of its tokens at once. `--block` tokens (default 800) are one stretch.
+
 `--parts` splits the positions by text, in file order. The result is a Markdown table and, with --json, a file.
 """
 import argparse
@@ -20,6 +23,8 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
+
+BLOCK = 800
 
 
 def rows(path, vocab):
@@ -63,23 +68,48 @@ def compare(ref, cand, forced=None, batch=32):
     return {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
 
 
-def summary(r, tie):
+def nll(ref, forced, batch=32):
+    """NLL of each forced token under one file of rows."""
+    if len(forced) != len(ref):
+        raise SystemExit(f"rows: {len(ref)} rows, {len(forced)} forced tokens")
+
+    def part(i):
+        f = np.asarray(forced[i:i + batch])
+        return -log_softmax(np.asarray(ref[i:i + batch]))[1][np.arange(len(f)), f]
+
+    with ThreadPoolExecutor(min(16, os.cpu_count() or 1)) as pool:
+        return np.concatenate(list(pool.map(part, range(0, len(ref), batch))))
+
+
+def block_error(d, blocks):
+    """Standard error of the mean of `d` whose errors go together within a block; None for a single block."""
+    _, at = np.unique(blocks, return_inverse=True)
+    sums = np.bincount(at, weights=d - d.mean())
+    return float((len(sums) / (len(sums) - 1) * (sums ** 2).sum()) ** .5 / len(d)) if len(sums) > 1 else None
+
+
+def summary(r, tie, blocks=None):
+    """`blocks`: the stretch of text each position belongs to (default: every BLOCK positions are one)."""
     differ = r["a"] != r["b"]
     s = {"positions": len(differ), "same_top": 1 - float(differ.mean()), "differ": int(differ.sum()),
          "ties": int((differ & (r["lead"] <= tie)).sum()), "above_1": int((differ & (r["lead"] > 1)).sum()),
          "kl_mean": float(r["kl"].mean()), "kl_median": float(np.median(r["kl"])), "kl_p99": float(np.percentile(r["kl"], 99))}
     if "nll_a" in r:
         d = r["nll_b"] - r["nll_a"]
+        blocks = np.arange(len(d)) // BLOCK if blocks is None else np.asarray(blocks)
         s |= {"nll_ref": float(r["nll_a"].mean()), "delta_nll": float(d.mean()), "ppl_ratio": float(np.exp(d.mean())),
-              "delta_nll_stderr": float(d.std(ddof=1) / len(d) ** .5) if len(d) > 1 else 0.}
+              "blocks": len(np.unique(blocks)), "delta_nll_stderr": block_error(d, blocks)}
     return s
 
 
 def table(parts):
-    head = ["part", "positions", "same top", "differ", "near ties", "lead > 1", "KL mean", "KL median", "KL p99", "delta NLL (std. error)", "PPL ratio"]
+    head = ["part", "positions", "same top", "differ", "near ties", "lead > 1", "KL mean", "KL median", "KL p99", "reference NLL", "delta NLL (std. error)", "PPL ratio"]
     lines = ["| " + " | ".join(head) + " |", "|---" * len(head) + "|"]
     for name, s in parts.items():
-        nll = [f"{s['delta_nll']:+.4f} ({s['delta_nll_stderr']:.4f})", f"{s['ppl_ratio']:.4f}"] if "delta_nll" in s else ["–", "–"]
+        nll = ["–"] * 3
+        if "delta_nll" in s:
+            error = "one stretch" if s["delta_nll_stderr"] is None else f"{s['delta_nll_stderr']:.4f}"
+            nll = [f"{s['nll_ref']:.3f}", f"{s['delta_nll']:+.4f} ({error})", f"{s['ppl_ratio']:.4f}"]
         lines.append("| " + " | ".join([name, str(s["positions"]), f"{s['same_top']:.1%}", str(s["differ"]), str(s["ties"]), str(s["above_1"]),
                                          f"{s['kl_mean']:.4f}", f"{s['kl_median']:.4f}", f"{s['kl_p99']:.3f}"] + nll) + " |")
     return "\n".join(lines)
@@ -93,6 +123,7 @@ def main():
     p.add_argument("--vocab", type=int, default=248320)
     p.add_argument("--parts", help="name:count,... in file order")
     p.add_argument("--tie", type=float, default=0.25)
+    p.add_argument("--block", type=int, default=BLOCK, help=f"tokens of one stretch of text (default {BLOCK})")
     p.add_argument("--json")
     a = p.parse_args()
     forced = [int(x) for x in open(a.forced, encoding="utf-8").read().replace(",", " ").split()] if a.forced else None
@@ -101,11 +132,11 @@ def main():
     parts, at = {}, 0
     for item in a.parts.split(",") if a.parts else []:
         name, count = item.rsplit(":", 1)
-        parts[name] = summary({k: v[at:at + int(count)] for k, v in r.items()}, a.tie)
+        parts[name] = summary({k: v[at:at + int(count)] for k, v in r.items()}, a.tie, np.arange(int(count)) // a.block)
         at += int(count)
     if a.parts and at != n:
         raise SystemExit(f"rows: --parts name {at} of {n} positions")
-    parts["all"] = summary(r, a.tie)
+    parts["all"] = summary(r, a.tie, np.arange(n) // a.block)
     print(table(parts))
     if a.json:
         with open(a.json, "w", encoding="utf-8") as f:

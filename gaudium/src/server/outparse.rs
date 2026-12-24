@@ -195,7 +195,8 @@ impl OutputFormat {
     pub fn answer_prefix(&self) -> &'static str {
         match self.style {
             CallStyle::MuseGlimmer => muse_glimmer::ANSWER_OPEN,
-            CallStyle::Params | CallStyle::Json | CallStyle::Call | CallStyle::Blocks => "",
+            CallStyle::Blocks => blocks::ANSWER_OPEN,
+            CallStyle::Params | CallStyle::Json | CallStyle::Call => "",
         }
     }
 

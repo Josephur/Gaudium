@@ -26,33 +26,6 @@ pub(crate) fn rows_of(s: Span, width: u32, el: u64, at: u32, rows: u32) -> Resul
     Ok(s.subspan(u64::from(at) * row, u64::from(rows) * row)?)
 }
 
-/// Completion credits one program may take of a completion group's 128, and those one operation
-/// takes at most: one per tile, or a kernel's signal and the barrier in front of it.
-pub(crate) const CREDITS: u32 = 120;
-
-pub(crate) fn credits_of(op: &Operation) -> u32 {
-    match op {
-        Operation::Gemm(g) => g.tile_count(),
-        Operation::Fp32(g) => g.tile_count(),
-        _ => 2,
-    }
-}
-
-fn shared_bytes(a: Span, b: Span) -> u64 {
-    let end = (a.address() + a.bytes()).min(b.address() + b.bytes());
-    end.saturating_sub(a.address().max(b.address()))
-}
-
-/// How a session takes an encoder's programs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Mode {
-    /// Tiled windows: one program for a layer, which writes its score slots again and again.
-    Windows,
-    /// Without tiled windows a program writes every byte once and completes within one group of
-    /// credits, so a graph is cut into several.
-    Cut,
-}
-
 /// Binds the launches of one program.
 pub(crate) enum Bind<'a, 'b> {
     Card(&'a DagBinder<'b>, &'a TableKernels<'a>),
@@ -97,33 +70,6 @@ impl Graph {
         self.seen.extend(writes.iter().map(|&s| (id, s, true)));
     }
 
-    /// The end of the program that starts at node `from`: as many nodes as complete within
-    /// [`CREDITS`], write no byte an earlier one of them reads or writes, and read bytes that
-    /// either all or none of were written in the program.
-    // TODO(rusty-bends-overhaul): consecutive cuts cover every node once, in order; in no program
-    // is an access to a byte followed by a write to it, and no read is written in part.
-    pub(crate) fn cut(&self, from: usize) -> usize {
-        let mut credits = 0;
-        let mut held: Vec<(Span, bool)> = Vec::new();
-        for at in from..self.nodes.len() {
-            credits += credits_of(&self.nodes[at].op);
-            let own: Vec<_> = self.seen.iter().filter(|a| a.0 == at).map(|a| (a.1, a.2)).collect();
-            let clash = own.iter().any(|&(span, write)| {
-                let hits = held.iter().filter(|h| h.0.overlaps(span));
-                if write {
-                    return hits.count() > 0;
-                }
-                let written: u64 = hits.filter(|h| h.1).map(|h| shared_bytes(h.0, span)).sum();
-                written != 0 && written != span.bytes()
-            });
-            if at > from && (credits > CREDITS || clash) {
-                return at;
-            }
-            held.extend(own);
-        }
-        self.nodes.len()
-    }
-
     /// Whether `to` is an ancestor of `from`.
     fn reaches(&self, from: usize, to: usize) -> bool {
         let mut open = vec![from];
@@ -153,43 +99,19 @@ pub(crate) fn copies(from: Span, to: Span) -> Result<Vec<Node>> {
         .collect()
 }
 
-/// The programs that run a graph in order: one, or as many as the session's rules need.
+/// The program that runs a graph, in tiled windows: it may write the bytes of `reuse` again and again.
+/// A session with routed matrix-engine firmware takes it as any other does.
 pub(crate) fn prepare(
     session: &mut DagSession,
     kernels: &TableKernels<'_>,
-    mode: Mode,
     reuse: &[Span],
     build: impl Fn(&Bind<'_, '_>, &mut Graph) -> Result<()>,
-) -> Result<Vec<PreparedDag>> {
+) -> Result<PreparedDag> {
     let graph = |b: &DagBinder<'_>| {
         let mut g = Graph::default();
         build(&Bind::Card(b, kernels), &mut g).map(|()| g).map_err(|e| e.to_string())
     };
-    if mode == Mode::Windows {
-        return Ok(vec![session.prepare_tiled_windows_reusing(reuse, |b| b.with_tiled_reuse(graph(b)?.nodes, reuse))?]);
-    }
-    let mut out = Vec::new();
-    let mut from = 0;
-    loop {
-        let mut left = false;
-        out.push(session.prepare_grouped(|b| {
-            let g = graph(b)?;
-            let end = g.cut(from);
-            left = end < g.nodes.len();
-            let part = g.nodes.into_iter().skip(from).take(end - from).map(|mut n| {
-                // what an earlier program ran is complete
-                n.after.retain(|&a| a >= from);
-                n.after.iter_mut().for_each(|a| *a -= from);
-                n
-            });
-            let part = part.collect();
-            from = end;
-            Ok(part)
-        })?);
-        if !left {
-            return Ok(out);
-        }
-    }
+    Ok(session.prepare_tiled_windows_reusing(reuse, |b| b.with_tiled_reuse(graph(b)?.nodes, reuse))?)
 }
 
 /// An index space over `grid` from its origin, in boxes of `bx`.
@@ -275,21 +197,17 @@ pub(crate) mod tests {
         }
     }
 
-    /// A program as text: its cuts, products, launches and edges.
-    pub(crate) fn told(table: &'static [TableKernel], mode: Mode, what: &str, build: &dyn Fn(&Bind<'_, '_>, &mut Graph) -> Result<()>) -> String {
+    /// A program as text: its products, launches and edges.
+    pub(crate) fn told(table: &'static [TableKernel], what: &str, build: &dyn Fn(&Bind<'_, '_>, &mut Graph) -> Result<()>) -> String {
         let all = Launches { table, all: RefCell::default() };
         let mut g = Graph::default();
         build(&Bind::Host(&all), &mut g).unwrap_or_else(|e| panic!("{what}: {e}"));
-        let mut cuts = vec![0];
-        while mode == Mode::Cut && *cuts.last().unwrap() < g.nodes.len() {
-            cuts.push(g.cut(*cuts.last().unwrap()));
-        }
         let products = g.nodes.iter().map(|n| match &n.op {
             Operation::Gemm(g) => format!("{g:?} {:?}", n.after),
             Operation::Fp32(g) => format!("{g:?} {:?}", n.after),
             _ => format!("launch {:?}", n.after),
         });
-        format!("{what} {cuts:?}\n{}\n{}\n", products.collect::<Vec<_>>().join("\n"), all.all.borrow().join("\n"))
+        format!("{what} [0]\n{}\n{}\n", products.collect::<Vec<_>>().join("\n"), all.all.borrow().join("\n"))
     }
 
     fn line_beside(line: Span) -> Span {

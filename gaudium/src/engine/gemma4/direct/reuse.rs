@@ -12,16 +12,17 @@
 //!   global caches below it ([`disk`]).
 use super::plan::{Decoder, LaneBytes, LaneLayout, Layout, CHUNK, TILE};
 use super::runtime::Resident;
-use crate::core::hbm::check_hbm_fit;
 use crate::engine::direct_host::{LaneRows, SavedRows};
 use crate::engine::direct_files::{self, Contents, Disk};
 use crate::engine::direct_lanes::LaneKeep;
-use crate::engine::direct_prefix::{fit_kept, park_from, Linear, Rows, Snapshots, MAX_SLOTS};
+use crate::engine::direct_prefix::{self, Linear, Rows, Snapshots};
 use crate::engine::qwen3::{park_tier::ParkPlan, prefix_cache::PrefixCache};
 use crate::engine::EngineConfig;
 use crate::prompt_store::{Config, Key, Store, FLAG_DIR};
 
 use g2cf_exec::arena::Span;
+
+const WHAT: &str = "Gemma 4 Direct";
 
 /// Rows between two positions a request can resume at.
 pub(super) const INTERVAL: u64 = 2 * TILE as u64;
@@ -72,30 +73,9 @@ fn host_rows(l: &Decoder, rows: &Rows) -> Result<SavedRows, Box<dyn std::error::
 }
 
 /// What a load of `cfg` keeps, beside `base` bytes of the rest of its plan on a card of `card`
-/// bytes (`None`: what is asked). Kept positions and parking give way to the context, asked for or
-/// not (`direct_prefix::fit_kept`, `park_from`); a load is refused only when the rest of its plan
-/// does not fit.
-// TODO(rusty-bends-overhaul): `base` plus the kept bytes fits the card whenever `base` does, and
-// a worker told its parent's counts plans the same bytes.
+/// bytes (`None`: what is asked): [`direct_prefix::plan_kept`].
 pub(super) fn plan_kept(cfg: &EngineConfig, l: &Layout, base: u64, card: Option<u64>) -> Result<Kept, String> {
-    let each = l.rings.bytes();
-    // (a prompt on disk is a kept position, so the load keeps one where it has room for it)
-    let asked = cfg.prefix_slots.max(cfg.prompt_store.is_some().into()).min(MAX_SLOTS);
-    let usable = || card;
-    let slots = fit_kept("Gemma 4 Direct", asked, usable, |n| Ok(base + n * each))?;
-    let slots_bytes = slots * each;
-    if let Some(card) = card {
-        check_hbm_fit(base, card).map_err(|_| format!("Gemma 4 Direct needs {base} bytes of HBM without kept prompt positions, {card} usable"))?;
-    }
-    let ask = cfg.park.as_ref();
-    let park = if slots > 0 {
-        park_from("Gemma 4 Direct", cfg.park_told, ask, &rows(l), INTERVAL, each, slots, base + slots_bytes, card).map_err(|e| format!("Gemma 4 Direct prefix park: {e}"))?
-    } else {
-        if ask.is_some() {
-            eprintln!("[g4-direct] prefix park: off (it parks the positions prompt reuse keeps, and this load keeps none)");
-        }
-        None
-    };
+    let direct_prefix::Kept { slots, slots_bytes, park } = direct_prefix::plan_kept(WHAT, cfg, &rows(l), INTERVAL, l.rings.bytes(), base, card)?;
     Ok(Kept { slots, slots_bytes, park, lanes: None })
 }
 
@@ -116,7 +96,7 @@ pub(super) fn snapshots(r: &mut Resident, kept: &Kept, guard: &dyn Fn() -> Resul
 // TODO(rusty-bends-overhaul): the rows and the places are the lane's own, and no step of another lane
 // writes them.
 pub(super) fn lane_rows(lanes: &LaneLayout, lane: usize, slots: usize) -> super::runtime::Result<LaneRows> {
-    let l = &lanes.seats.get(lane).ok_or("a lane outside the load")?.dec;
+    let l = &lanes.seats.get(lane).ok_or("a lane outside the load")?.own.dec;
     let kept = lanes.kept.get(lane * slots..(lane + 1) * slots).ok_or("a lane without its kept positions")?;
     Ok(LaneRows { rows: vec![host_rows(l, &rows(l))?], first: vec![], slots: kept.iter().map(|&s| vec![s]).collect() })
 }
@@ -157,6 +137,7 @@ pub(super) fn store_of(store: &Config, of: &Contents, cfg: &EngineConfig, fp8: b
 mod tests {
     use super::super::plan::Extra;
     use super::super::plan::dims;
+    use crate::engine::direct_prefix::MAX_SLOTS;
     use super::*;
     use crate::engine::gemma4::tests::{b12, b31, e2b, e4b};
 
