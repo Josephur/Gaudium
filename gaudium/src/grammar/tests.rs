@@ -27,6 +27,7 @@ fn json_mode() -> Grammar {
         open: "<tool_call>".into(),
         close: "</tool_call>".into(),
         form: CallForm::Params,
+        quotes: Default::default(),
         think: None,
     };
     build::reply(Some(&Answer::JsonObject), &[], &tags).unwrap()
@@ -597,6 +598,7 @@ fn params_tags() -> CallTags {
         open: "<tool_call>".into(),
         close: "</tool_call>".into(),
         form: CallForm::Params,
+        quotes: Default::default(),
         think: None,
     }
 }
@@ -1101,6 +1103,7 @@ fn required_is_checked_in_linear_time_and_charged_first() {
         open: "<tool_call>".into(),
         close: "</tool_call>".into(),
         form: CallForm::Params,
+        quotes: Default::default(),
         think: None,
     };
     // (every parameter required: optional ones in a row have their own limit)
@@ -1175,6 +1178,7 @@ fn a_strict_tools_root_keywords_are_never_ignored() {
             open: "<tool_call>".into(),
             close: "</tool_call>".into(),
             form,
+            quotes: Default::default(),
             think: None,
         };
         for kw in [r#""maxProperties":0"#, r#""minProperties":2"#, r#""patternProperties":{}"#, r#""additionalProperties":{"type":"string"}"#] {
@@ -1488,6 +1492,7 @@ fn a_pattern_string_never_writes_a_tool_tag() {
         open: "<tool_call>".into(),
         close: "</tool_call>".into(),
         form: CallForm::Json,
+        quotes: Default::default(),
         think: None,
     };
     let tool = ToolDef {

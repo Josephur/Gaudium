@@ -3,7 +3,7 @@
 
 use super::qwen4::direct::device::{Exclusive, Lease};
 use super::{fp8_graph::WeightPrecision, mem_report::MemReport, EngineConfig, LaneView};
-use crate::{live_report::LiveReporter, signals::LoadStop};
+use crate::{live_report::LiveReporter, signals::LoadStop, verified::KvDtype};
 use g2cf_exec::{
     runtime::dag::{DagConfig, MAX_STOCK_SHARED_BYTES},
     tpc::H6_BYTES,
@@ -26,10 +26,11 @@ pub(super) trait OwnerLink {
     fn get_path(&mut self) -> io::Result<PathBuf>;
 }
 
-/// The part of a worker's open frame that decides which weights it loads: the precision the parent
-/// planned HBM for, the FP8 table and caches it uses, and the recipe cache. The worker starts
-/// with a cleared environment, so a file the parent's environment names crosses as a setting.
-// TODO(rusty-bends-overhaul): the worker loads exactly the precision its parent planned.
+/// The part of a worker's open frame that decides which weights and K/V format it loads: the precision
+/// and the caches the parent planned HBM for, the FP8 table and caches it uses, and the recipe cache.
+/// The worker starts with a cleared environment, so a file the parent's environment names crosses as
+/// a setting.
+// TODO(rusty-bends-overhaul): the worker loads exactly the weight and K/V formats its parent planned.
 pub(super) fn send_weight_files(
     w: &mut impl OwnerLink,
     cfg: &EngineConfig,
@@ -49,7 +50,9 @@ pub(super) fn send_weight_files(
             w.put_path(p)?
         }
     }
-    w.put_flag(cfg.no_cache)
+    w.put_flag(cfg.no_cache)?;
+    w.put_flag(cfg.kv_dtype == KvDtype::KvFp8)?;
+    w.put_flag(cfg.kv_dtype == KvDtype::KvK8v4)
 }
 
 pub(super) fn recv_weight_files(w: &mut impl OwnerLink, cfg: &mut EngineConfig) -> io::Result<()> {
@@ -63,6 +66,12 @@ pub(super) fn recv_weight_files(w: &mut impl OwnerLink, cfg: &mut EngineConfig) 
         *slot = if w.get_flag()? { Some(w.get_path()?) } else { None };
     }
     cfg.no_cache = w.get_flag()?;
+    cfg.kv_dtype = match (w.get_flag()?, w.get_flag()?) {
+        (false, false) => KvDtype::KvBf16,
+        (true, false) => KvDtype::KvFp8,
+        (false, true) => KvDtype::KvK8v4,
+        (true, true) => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid worker K/V format")),
+    };
     Ok(())
 }
 
@@ -215,6 +224,12 @@ pub(crate) fn stock_environment(cmd: &mut Command) -> Result<(), String> {
 /// SDK checks both files' digests before the worker waits for the card.
 pub(crate) fn routed_environment(cmd: &mut Command) -> Result<(), String> {
     routed_profile(cmd, std::env::var_os(ROUTED_PROFILE).as_deref().map(Path::new))
+}
+
+/// The staged images of the workers that route experts (`GAUDIUM_DIRECT_ROUTED_PROFILE`), if they
+/// are named and hold the NIC image that taps run on.
+pub(crate) fn routed_nic_root() -> Option<PathBuf> {
+    std::env::var_os(ROUTED_PROFILE).map(PathBuf::from).filter(|p| super::qwen4::direct::nic_profile::holds_nic(p))
 }
 
 /// Refuses at the server's start a routed worker that would inherit the image of

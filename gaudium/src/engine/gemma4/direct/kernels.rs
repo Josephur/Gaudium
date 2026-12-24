@@ -8,6 +8,8 @@
 //! read only of bytes written through the same view or through dense ones (the row norm writes
 //! whole padded rows for that: `ga_rmsnorm_pad`).
 use crate::engine::direct_abi::{pin, TableKernel, TableKernels};
+use crate::core::kv_cache::KV8_TABLE_LEN;
+use crate::engine::direct_pages::row_pipe::softmax_f8_contract;
 use crate::engine::fp8_onescale::sidx;
 use g2cf_exec::{
     arena::{Span, CACHE_LINE},
@@ -63,6 +65,30 @@ pub(crate) enum K {
     ResNormS8,
     /// The per-layer inputs of a pass, for every layer at once (the E sizes).
     Ple,
+    /// The global attention kernels with q, K, V and the weights in FP8, by the layer's K/V scale
+    /// table (`core::kv_cache::Kv8Layer`).
+    PrepKv8,
+    PrepKKv8,
+    QPrepKv8,
+    /// The softmax over the bf16 scores of such a layer, and the merges of its partials: a chunk's
+    /// reference counts whole octaves, so the merge weighs by exact powers of two.
+    SoftChunkKv8,
+    Core8Oct,
+    Core8Octx8,
+    /// A chunk of FP8 values in halves of 256 channels, as the matrix engine's row loop reads them
+    /// for a prompt tile, and the merges of partials in such halves.
+    Halves,
+    Core8Half,
+    Core8Halfx8,
+}
+
+/// What the merge of a layer's chunks finds: statistics in natural units, or those of
+/// [`K::SoftChunkKv8`] in whole octaves, with whole partials or halves of 256 channels, each a batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Merge {
+    Plain,
+    Octaves,
+    Halves,
 }
 
 /// The factor a kernel casts its output to FP8 by: a slot ([`sidx`]) of a layer's scale table.
@@ -86,7 +112,7 @@ pub(crate) const GATED_GELU: TableKernel = TableKernel {
     validate: gelu,
 };
 
-pub(crate) static KERNELS: [TableKernel; 24] = [
+pub(crate) static KERNELS: [TableKernel; 33] = [
     TableKernel {
         file: "ga_rmsnorm_pad_gaudi2.o",
         pin: pin("a3499d86549c1ecbaf9136e69ec95641af0abba5af6f2644252d9128a894c1bd403f025125127c14b9204f8d54b15091"),
@@ -272,6 +298,94 @@ pub(crate) static KERNELS: [TableKernel; 24] = [
         scalars: 4,
         validate: ple,
     },
+    TableKernel {
+        file: "ga_prep_kv8_gaudi2.o",
+        pin: pin("50d0ff3d8bb02744e513602e2e4c6ea29fa5ac778af4c3f8fa5eacd021aa6c1fdb9bc130a710492e6f52e4f878360037"),
+        operands: &[
+            Input(Bf16),
+            Input(Bf16),
+            Input(Bf16),
+            Input(F32),
+            Input(F32),
+            Input(F32),
+            Input(F32),
+            Input(I32),
+            Input(F32),
+            Output(Fp8_143),
+            Output(Fp8_143),
+            Output(Fp8_143),
+        ],
+        scalars: 9,
+        validate: prep_kv8,
+    },
+    TableKernel {
+        file: "ga_prepk_kv8_gaudi2.o",
+        pin: pin("176d41bc874a0c4b07d5550437f3f4f43fd2100bfaf267aa7d97098700297171af1c0596346fa745124ed4648395b0b9"),
+        operands: &[
+            Input(Bf16),
+            Input(Bf16),
+            Input(F32),
+            Input(F32),
+            Input(F32),
+            Input(F32),
+            Input(I32),
+            Input(F32),
+            Output(Fp8_143),
+            Output(Fp8_143),
+            Output(Fp8_143),
+        ],
+        scalars: 9,
+        validate: prepk_kv8,
+    },
+    TableKernel {
+        file: "ga_qprep_kv8_gaudi2.o",
+        pin: pin("8572309a6730105af8de3ed93a5fa0675d2283e3488e298a0e2c24553baaa1fab3939e8ac60a60a5e678a9c6b4c1e31c"),
+        operands: &[Input(Bf16), Input(F32), Input(F32), Input(F32), Input(I32), Input(F32), Output(Fp8_143)],
+        scalars: 8,
+        validate: qprep_kv8,
+    },
+    TableKernel {
+        file: "attn_softmax8t_gaudi2.o",
+        pin: pin("a0b6b6cd0593e0bedac110ded1629035954d3d0a8a6f49bf42d8442b097fbd4f680b201c3b2fa69b6a1912d007a9e1f1"),
+        operands: &[Input(Bf16), Input(I32), Input(F32), Output(Fp8_143), Output(F32)],
+        scalars: 4,
+        validate: soft_chunk_kv8,
+    },
+    TableKernel {
+        file: "ga_core8_oct_gaudi2.o",
+        pin: pin("8c69c44c725ba20832358b670a141934b2369ff8bab5fef3996a5e6567ef03490986636da46e656a7adbb9adeef169c6"),
+        operands: &[Input(F32), Input(F32), Output(Bf16)],
+        scalars: 4,
+        validate: core8,
+    },
+    TableKernel {
+        file: "ga_core8_fp8_oct_gaudi2.o",
+        pin: pin("23f6d4d9aa351b2e461013c1982d963a671d44303fedcada4b01e363785053b9481a311cd3e7be6af72003675d0aa12f"),
+        operands: &[Input(F32), Input(F32), Input(F32), Output(Fp8_143)],
+        scalars: 5,
+        validate: core8_8,
+    },
+    TableKernel {
+        file: "ga_halves_gaudi2.o",
+        pin: pin("849bd6c32ed26e4d240935ed1aa1178541bd2f1a85fc7c08aa72a52bc1471c4f8f0719cc2662c0de9c494d031c1ba3a3"),
+        operands: &[Input(Fp8_143), Output(Fp8_143)],
+        scalars: 1,
+        validate: halves,
+    },
+    TableKernel {
+        file: "ga_core8_half_gaudi2.o",
+        pin: pin("523295a3312e6644630ff317c42e05833c9504dfa54eb8b8d69c68b2a06d787e68636d01828a44fe7a243530ac8f3278"),
+        operands: &[Input(F32), Input(F32), Output(Bf16)],
+        scalars: 4,
+        validate: core8_half,
+    },
+    TableKernel {
+        file: "ga_core8_fp8_half_gaudi2.o",
+        pin: pin("1a8eccc4ab2c6277174ba160f6450743957b0fd76e18bacd63a43533352d53a665f287a58f19522f9af6c500a00f0527"),
+        operands: &[Input(F32), Input(F32), Input(F32), Output(Fp8_143)],
+        scalars: 5,
+        validate: core8_8_half,
+    },
 ];
 
 // ---------------------------------------------------------------------------------------------
@@ -398,6 +512,71 @@ fn resnorm8(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(),
 
 fn resnorms8(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
     resnorm_cast(t, s, sp, true)
+}
+
+/// The operands of a kernel with FP8 K/V without the layer's K/V scale table (at `at`), when the
+/// table is whole and no output touches it.
+// TODO(rusty-bends-overhaul): the FP8 kernels read entries below 18 of a table of 32 and write what
+// their bf16 builds write, at one byte an element.
+fn untabled(t: &[Tensor], at: usize) -> std::result::Result<Vec<Tensor>, PacketError> {
+    let table = t.get(at).ok_or(PacketError::Job)?;
+    ok(shaped(table, &[KV8_TABLE_LEN as u32], false) && !t[at + 1..].iter().any(|o| o.buffer.overlaps(table.buffer)))?;
+    Ok(t.iter().enumerate().filter(|&(i, _)| i != at).map(|(_, x)| *x).collect())
+}
+
+/// `t` with operand `at`, whose rows lie in halves of 256 channels (each a batch), as the rows of
+/// `dh` channels it has the bytes of.
+// TODO(rusty-bends-overhaul): half j of batch b is batch dh / 256 b + j, so the halves take the bytes
+// of the whole rows, each once.
+fn joined(mut t: Vec<Tensor>, at: usize, dh: u32) -> std::result::Result<Vec<Tensor>, PacketError> {
+    let [half, rows, batches, ..] = t.get(at).ok_or(PacketError::Job)?.size;
+    let n = dh / 256;
+    ok(heads(dh) && half == 256 && batches.is_multiple_of(n) && shaped(&t[at], &[256, rows, batches], false))?;
+    t[at] = Tensor::dense(t[at].buffer, &[dh, rows, batches / n]).map_err(|_| PacketError::Job)?;
+    Ok(t)
+}
+
+fn prep_kv8(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
+    ok(s.last() == Some(&0))?; // no ring holds FP8
+    prep(&untabled(t, 8)?, s, sp)
+}
+
+fn prepk_kv8(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
+    ok(s.last() == Some(&0))?;
+    prepk(&untabled(t, 7)?, s, sp)
+}
+
+fn qprep_kv8(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
+    qprep(&untabled(t, 5)?, s, sp)
+}
+
+// TODO(rusty-bends-overhaul): ga_halves writes every byte of y once, 64 rows a point.
+/// Whole rows `{256 h, c, b}` and their halves `{256, c, h b}`.
+fn halves(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
+    let ([x, _], [h]) = (t, s) else { return Err(PacketError::Job) };
+    let [dh, c, b, ..] = x.size;
+    ok(c.is_multiple_of(64) && c > 0 && *h == dh / 256 && shaped(x, &[dh, c, b], false) && apart(t, 1) && grid(sp, [c / 64, b]))?;
+    let whole = joined(t.to_vec(), 1, dh)?;
+    ok(whole[1].size == x.size)
+}
+
+/// The merges of partials that come in halves.
+fn core8_half(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
+    core8(&joined(t.to_vec(), 0, 512)?, s, sp)
+}
+
+fn core8_8_half(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
+    core8_8(&joined(t.to_vec(), 0, 512)?, s, sp)
+}
+
+/// The shared FP8 softmax with whole heads in each launch, whole chunks of keys, and an offset that
+/// is 0, or -1 for the one row that does not see its own position.
+// TODO(rusty-bends-overhaul): row r sees the keys below cursor + coff + r % T + 1, and all of them
+// lie in the chunks from pbase on or before it.
+fn soft_chunk_kv8(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
+    let ([c, r, ..], [st, _, coff, pbase]) = (t.first().ok_or(PacketError::Job)?.size, s) else { return Err(PacketError::Job) };
+    ok(*st > 0 && r.is_multiple_of(*st) && c > 0 && pbase.is_multiple_of(c) && (*coff == 0 || (*coff as i32 == -1 && *st == 1)))?;
+    softmax_f8_contract(&untabled(t, 2)?, s, sp)
 }
 
 fn heads(dh: u32) -> bool {
@@ -776,6 +955,8 @@ pub(crate) struct Query {
     pub(crate) nkv: u32,
     pub(crate) rv: u32,
     pub(crate) positions: u32,
+    /// The K/V scale table of a layer whose cache holds FP8.
+    pub(crate) kv8: Option<Span>,
 }
 
 /// A front end's launch: the rows of the pass, the caches, the positions.
@@ -800,6 +981,16 @@ pub(crate) struct Front {
     pub(crate) ring: bool,
     pub(crate) rv: u32,
     pub(crate) positions: u32,
+    /// The K/V scale table of a layer whose cache holds FP8.
+    pub(crate) kv8: Option<Span>,
+}
+
+/// Adds a layer's K/V scale table to a launch's inputs, if its cache holds FP8. Returns the format of
+/// the outputs behind it.
+fn kv8_table(t: &mut Vec<Tensor>, table: Option<Span>) -> Result<Element> {
+    let Some(table) = table else { return Ok(Bf16) };
+    t.push(dense(table, F32, &[KV8_TABLE_LEN as u32])?);
+    Ok(Fp8_143)
 }
 
 impl<'k> Kernels<'k> {
@@ -917,12 +1108,16 @@ impl<'k> Kernels<'k> {
             rope(f.rope.0)?,
             rope(f.rope.1)?,
             dense(f.cursor, I32, &[1])?,
-            dense(f.qb, Bf16, &[f.dh, gq * n, f.nkv])?,
-            dense(f.kc, Bf16, &[f.dh, f.cap, f.batches])?,
-            dense(f.vc, Bf16, &[f.dh, f.cap, f.batches])?,
         ]);
+        let el = kv8_table(&mut t, f.kv8)?;
+        t.extend([dense(f.qb, el, &[f.dh, gq * n, f.nkv])?, dense(f.kc, el, &[f.dh, f.cap, f.batches])?, dense(f.vc, el, &[f.dh, f.cap, f.batches])?]);
         let s = [n, coff as u32, 1, f.cap, f.nkv, gq, f.dh / 128, f.rv, u32::from(f.ring)];
-        let k = if f.v.is_some() { K::Prep } else { K::PrepK };
+        let k = match (f.v.is_some(), f.kv8.is_some()) {
+            (true, false) => K::Prep,
+            (false, false) => K::PrepK,
+            (true, true) => K::PrepKv8,
+            (false, true) => K::PrepKKv8,
+        };
         self.go(b, k, &t, &s, [nh + f.nkv, 1])
     }
 
@@ -931,9 +1126,11 @@ impl<'k> Kernels<'k> {
         let nh = f.q.size[0] / f.dh;
         let gq = nh / f.nkv;
         let rope = |s| dense(s, F32, &[128 * f.rv, f.positions]);
-        let t = [f.q, dense(f.qn, F32, &[f.dh])?, rope(f.rope.0)?, rope(f.rope.1)?, dense(f.cursor, I32, &[1])?, dense(f.qb, Bf16, &[f.dh, gq * n, f.nkv])?];
+        let mut t = vec![f.q, dense(f.qn, F32, &[f.dh])?, rope(f.rope.0)?, rope(f.rope.1)?, dense(f.cursor, I32, &[1])?];
+        let el = kv8_table(&mut t, f.kv8)?;
+        t.push(dense(f.qb, el, &[f.dh, gq * n, f.nkv])?);
         let s = [n, 0, 1, f.nkv, gq, f.dh / 128, f.rv, u32::from(sight == Sight::Below)];
-        self.go(b, K::QPrep, &t, &s, [nh, 1])
+        self.go(b, if f.kv8.is_some() { K::QPrepKv8 } else { K::QPrep }, &t, &s, [nh, 1])
     }
 
     /// Masked softmax of `r` rows per group over a sliding ring of `ring` slots, `window` positions
@@ -951,25 +1148,41 @@ impl<'k> Kernels<'k> {
         self.go(b, k, &t, &[n, 0, window, below], [r * g, 1])
     }
 
-    /// Masked softmax of `r` rows per group over `nch` chunks of `c` positions from `first`.
+    /// Masked softmax of `r` rows per group over `nch` chunks of `c` positions from `first`. With a
+    /// K/V scale table the scores are the bf16 sums of FP8 rows, and the weights and statistics carry
+    /// its multipliers, which cancel in the merge.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn soft_chunk(&self, b: Bind<'_, '_>, [sc, cur, p, st]: [Span; 4], c: u32, r: u32, g: u32, n: u32, first: u32, nch: u32, sight: Sight) -> Result<Operation> {
-        let t = [
-            dense(sc, F32, &[c, r, g * nch])?,
-            dense(cur, I32, &[1])?,
-            dense(p, Bf16, &[c, r, g * nch])?,
-            dense(st, F32, &[64, 2, r, g * nch])?,
-        ];
-        self.go(b, K::SoftChunk, &t, &[n, nch, c, 0, u32::from(sight == Sight::Below), first], [r, g * nch])
+    pub(crate) fn soft_chunk(&self, b: Bind<'_, '_>, [sc, cur, p, st]: [Span; 4], c: u32, r: u32, g: u32, n: u32, first: u32, nch: u32, sight: Sight, kv8: Option<Span>) -> Result<Operation> {
+        let mut t = vec![dense(sc, if kv8.is_some() { Bf16 } else { F32 }, &[c, r, g * nch])?, dense(cur, I32, &[1])?];
+        let el = kv8_table(&mut t, kv8)?;
+        t.extend([dense(p, el, &[c, r, g * nch])?, dense(st, F32, &[64, 2, r, g * nch])?]);
+        let below = u32::from(sight == Sight::Below);
+        if kv8.is_some() {
+            return self.go(b, K::SoftChunkKv8, &t, &[n, nch, below.wrapping_neg(), first], [r, g * nch]);
+        }
+        self.go(b, K::SoftChunk, &t, &[n, nch, c, 0, below, first], [r, g * nch])
+    }
+
+    /// `b` chunks of `c` rows of FP8 values, `dh` channels each, in halves of 256 channels.
+    pub(crate) fn halves(&self, bind: Bind<'_, '_>, v: Span, out: Span, dh: u32, c: u32, b: u32) -> Result<Operation> {
+        let h = dh / 256;
+        self.go(bind, K::Halves, &[dense(v, Fp8_143, &[dh, c, b])?, dense(out, Fp8_143, &[256, c, h * b])?], &[h], [c / 64, b])
     }
 
     /// The merge of `nch` chunk-major partials of `g` groups of `gq n` rows of width `dh` into
-    /// `n` rows of `gq g dh` channels (FP8 with `cast`).
+    /// `n` rows of `gq g dh` channels (FP8 with `cast`). `merge`: what made them.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn core(&self, b: Bind<'_, '_>, part: Span, st: Span, core: Span, dh: u32, gq: u32, n: u32, g: u32, nch: u32, cast: Option<Cast>) -> Result<Operation> {
+    pub(crate) fn core(&self, b: Bind<'_, '_>, part: Span, st: Span, core: Span, dh: u32, gq: u32, n: u32, g: u32, nch: u32, merge: Merge, cast: Option<Cast>) -> Result<Operation> {
         let r = gq * n;
-        let t = [dense(part, F32, &[dh, r, g * nch])?, dense(st, F32, &[64, 2, r, g * nch])?];
-        let k = if dh == 512 { [K::Core8, K::Core8x8] } else { [K::Core4, K::Core4x8] };
+        let halves = if merge == Merge::Halves { dh / 256 } else { 1 };
+        let t = [dense(part, F32, &[dh / halves, r, g * nch * halves])?, dense(st, F32, &[64, 2, r, g * nch])?];
+        let k = match (dh, merge) {
+            (512, Merge::Plain) => [K::Core8, K::Core8x8],
+            (512, Merge::Octaves) => [K::Core8Oct, K::Core8Octx8],
+            (512, Merge::Halves) => [K::Core8Half, K::Core8Halfx8],
+            (_, Merge::Plain) => [K::Core4, K::Core4x8],
+            _ => return Err(format!("no merge of FP8 K/V for heads of {dh} channels").into()),
+        };
         self.cast(b, k, &t, &[], (core, &[dh * gq * g, n]), &[nch, n, gq, g], cast, [r, g])
     }
 
@@ -1188,6 +1401,16 @@ mod tests {
         assert_eq!(check(K::SoftChunk, &t, &[512, 1, c, 0, 0, 8192], [r, g]), Ok(()));
         assert!(check(K::SoftChunk, &t, &[512, 1, 2048, 0, 0, 0], [r, g]).is_err());
         assert!(check(K::SoftChunk, &t, &[512, 1, c, 0, 0, 100], [r, g]).is_err(), "a base inside a chunk");
+        // the same launch over FP8 K/V, and the one row that sees only the positions before its own
+        let n = u64::from(c) * u64::from(r) * u64::from(g);
+        let sum = dense(m.take(n * 2), Bf16, &[c, r, g]).unwrap();
+        let (table, w8) = (dense(m.take(128), F32, &[32]).unwrap(), dense(m.take(n), Fp8_143, &[c, r, g]).unwrap());
+        let t8 = [sum, t[1], table, w8, t[3]];
+        assert_eq!(check(K::SoftChunkKv8, &t8, &[512, 1, 0, 8192], [r, g]), Ok(()));
+        for s in [[512, 1, 0, 100], [512, 1, u32::MAX, 0], [511, 1, 0, 0], [0, 1, 0, 0]] {
+            assert!(check(K::SoftChunkKv8, &t8, &s, [r, g]).is_err(), "{s:?}");
+        }
+        assert_eq!(check(K::SoftChunkKv8, &t8, &[1, 1, u32::MAX, 0], [r, g]), Ok(()));
         let part = m.take(512 * r as u64 * 4 * 64);
         let out = m.take(512 * 16 * 512 * 2);
         let t = [

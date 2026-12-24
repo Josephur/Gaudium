@@ -104,6 +104,10 @@ impl Slice<'_> {
         let row = 4 * tap_bytes(1);
         Ok(tap.subspan(self.row * row, t * row)?)
     }
+    /// Where the step has the tokens these rows predict, if it is one that two lanes share.
+    fn tokens(self, t: u64) -> Option<String> {
+        self.bindings.paired().then(|| format!("s{}_tokens", self.row / t))
+    }
 }
 struct Connected<'a> {
     b: draft::Bindings<'a>,
@@ -159,6 +163,10 @@ fn connect<'a>(
             continue;
         }
         let s = match name.as_str() {
+            "tokens" if wide.is_some_and(|w| w.tokens(t).is_some()) => {
+                let w = wide.ok_or("no shared step")?;
+                w.bindings.tensor(&w.tokens(t).ok_or("no shared step")?, false)?
+            }
             "sp_depth" | "tokens" | "cursor" | "a_out" | "cursor_out" => get(name)?,
             "embed_table" => verify.bank(name)?,
             _ => return Err(format!("unexpected target requirement {name}").into()),

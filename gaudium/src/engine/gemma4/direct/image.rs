@@ -336,6 +336,21 @@ pub(super) fn cut(at: usize, len: usize, ctx: usize, blocks: &[(usize, usize)]) 
     Cut { start: at.min(ctx.saturating_sub(tile)), end }
 }
 
+/// The row at which a prompt with the image rows `blocks` has the state of the kept position `p`.
+/// No tile ends inside an image, so for a position inside one it is the image's first row: the
+/// rows from there to `p` run again.
+// TODO(rusty-bends-overhaul): a cut of every prompt that holds these blocks ends at this row.
+pub(super) fn stop_row(p: usize, blocks: &[(usize, usize)]) -> usize {
+    blocks.iter().find(|&&(first, n)| first < p && p < first + n).map_or(p, |b| b.0)
+}
+
+/// The kept position whose state a prompt read up to `row` has; `row` itself where it is none.
+// TODO(rusty-bends-overhaul): the inverse of `stop_row` on the multiples of the interval.
+pub(super) fn position_at(row: usize, blocks: &[(usize, usize)]) -> usize {
+    let p = row.next_multiple_of(INTERVAL as usize);
+    if stop_row(p, blocks) == row { p } else { row }
+}
+
 impl Cut {
     /// The tile's tokens. The rows of `spans` hold none of their own: they are `pad`, which is what
     /// the per-layer inputs read for them, like the rows behind the prompt.
@@ -393,6 +408,25 @@ mod tests {
     fn a_text_prompt_is_cut_every_tile() {
         let c = cuts(0, 1300, 4096, &[]);
         assert_eq!(c.iter().map(|c| (c.start, c.end)).collect::<Vec<_>>(), vec![(0, 512), (512, 1024), (1024, 1300)]);
+    }
+
+    #[test]
+    fn a_video_prompt_stops_once_for_every_kept_position() {
+        let grid = INTERVAL as usize;
+        // frames of 66 rows with 7 rows of text before each
+        let blocks: Vec<_> = (0..40).map(|i| (12 + 73 * i, 66)).collect();
+        let cold = cuts(0, 2950, 8192, &blocks);
+        let reached: Vec<_> = cold.iter().map(|c| position_at(c.end, &blocks)).filter(|p| p.is_multiple_of(grid)).collect();
+        assert_eq!(reached, [1024, 2048]);
+        for p in reached {
+            let row = stop_row(p, &blocks);
+            assert!(row <= p && p - row < 66);
+            // from there the tiles are those of a cold read
+            let rest: Vec<_> = cold.iter().copied().filter(|c| c.end > row).collect();
+            assert_eq!(cuts(row, 2950, 8192, &blocks), rest);
+        }
+        assert_eq!((stop_row(1024, &[]), position_at(1024, &[]), position_at(1000, &[])), (1024, 1024, 1000));
+        assert_eq!((stop_row(1024, &[(1024, 66)]), stop_row(1024, &[(958, 66)])), (1024, 1024));
     }
 
     #[test]

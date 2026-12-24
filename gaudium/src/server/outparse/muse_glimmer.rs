@@ -182,9 +182,10 @@ fn extract_name_attr(attrs: &str) -> Option<String> {
 }
 
 impl OutputParser {
-    /// A constrained JSON answer starts at the first byte of content.
+    /// The reply starts inside a message to the user: a constrained JSON answer, or the rest of
+    /// the message a prompt left open (`continue_final_message`).
     /// Waiting for a recipient header here would swallow the entire answer.
-    pub(in crate::server) fn begin_json_answer(&mut self) {
+    pub(in crate::server) fn begin_answer(&mut self) {
         if self.f.style == CallStyle::MuseGlimmer {
             self.mg_state = MgState::Content;
         }
@@ -357,7 +358,7 @@ mod tests {
     #[test]
     fn constrained_json_is_content_without_a_recipient_header() {
         let mut parser = OutputParser::new(false, true, None, vec![], muse_glimmer_format());
-        parser.begin_json_answer();
+        parser.begin_answer();
         let mut emitted = String::new();
         for piece in [" ", "{", "}", "\n"] {
             emitted.push_str(&parser.feed(piece).content);
@@ -366,6 +367,11 @@ mod tests {
         assert_eq!(emitted, " {}\n");
         assert_eq!(parser.content(), emitted);
         assert!(parser.reasoning().is_empty());
+        // the rest of a message the prompt left open goes on as content, up to its end
+        let mut parser = OutputParser::new(false, true, None, vec![], muse_glimmer_format());
+        parser.begin_answer();
+        parser.feed(" Paris.<|eot|>");
+        assert_eq!((parser.content(), parser.stopped()), (" Paris.", true));
     }
 
     #[test]

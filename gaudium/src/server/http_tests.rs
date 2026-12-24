@@ -420,6 +420,7 @@ fn harness_with(
             ctx_budget: super::ctx_budget::CtxBudget { total: 16384, slots: 1 },
             gemma_closes_thought: false,
             suppressed: Vec::new(),
+            begin_id: None,
             gen_defaults: SamplerDefaults::FALLBACK,
             vision: None,
             n_ctx_train: None,
@@ -1363,6 +1364,7 @@ fn model_harness_edit(
         ctx_budget: super::ctx_budget::CtxBudget { total: m.max_ctx, slots: 1 },
         gemma_closes_thought: false,
         suppressed: Vec::new(),
+        begin_id: None,
         gen_defaults: m.gen_defaults,
         vision: None,
         n_ctx_train: None,
@@ -1520,6 +1522,7 @@ fn media_harness(max_patches: u64, max_tokens: u64, audio: Option<audio_in::Audi
         ctx_budget: super::ctx_budget::CtxBudget { total: m.max_ctx, slots: 1 },
         gemma_closes_thought: false,
         suppressed: Vec::new(),
+        begin_id: None,
         gen_defaults: m.gen_defaults,
         vision: Some(
             VisionServe::new(vs, max_patches, max_tokens, MediaLimits::default()).unwrap(),
@@ -3245,7 +3248,9 @@ fn planned_q4_dflash_method_follows_the_alias_and_request() {
         ),
         (r#","temperature":0,"response_format":{"type":"json_object"}"#, "df-ap"),
         (r#","temperature":0.7,"presence_penalty":0.5,"gaudium_method":"0""#, "0"),
-        (r#","temperature":0.7,"logprobs":true"#, "0"),
+        // so do log probabilities: each verified row is scored as it is picked
+        (r#","temperature":0.7,"logprobs":true"#, "df-ap"),
+        (r#","temperature":0.7,"logprobs":true,"gaudium_method":"df-ap""#, "df-ap"),
     ] {
         h.script("Hm.\n</think>\n\n{\"city\": \"Oslo\"}");
         let (status, reply) = h.chat(extra);
@@ -3258,8 +3263,6 @@ fn planned_q4_dflash_method_follows_the_alias_and_request() {
         assert_eq!(s(&request, &["method"]), expected, "{extra}");
         assert_eq!(s(&live, &["record", "method"]), expected, "{extra}");
     }
-    let (status, reply) = h.chat(r#","temperature":0.7,"logprobs":true,"gaudium_method":"df-ap""#);
-    assert_eq!(status, 400, "{}", reply.dump());
 }
 
 /// `gaudium_method: "0"` runs a request of a model with a drafter without speculation: the server
@@ -4593,6 +4596,7 @@ fn lane_harness_family(n: usize, family: ModelFamily) -> Harness {
         ctx_budget: super::ctx_budget::CtxBudget { total: m.max_ctx, slots: 1 },
         gemma_closes_thought: false,
         suppressed: Vec::new(),
+        begin_id: None,
         gen_defaults: m.gen_defaults,
         vision: None,
         n_ctx_train: None,
@@ -4989,6 +4993,7 @@ fn failed_eager_prepare_teardown_blocks_subsequent_opens() {
         ctx_budget: super::ctx_budget::CtxBudget { total: m.max_ctx, slots: 1 },
         gemma_closes_thought: false,
         suppressed: Vec::new(),
+        begin_id: None,
         gen_defaults: m.gen_defaults,
         vision: None,
         n_ctx_train: None,
@@ -5120,6 +5125,7 @@ fn failed_engine_drop_with_card_queue_keeps_lock_stuck_without_unlocking() {
         ctx_budget: super::ctx_budget::CtxBudget { total: m.max_ctx, slots: 1 },
         gemma_closes_thought: false,
         suppressed: Vec::new(),
+        begin_id: None,
         gen_defaults: m.gen_defaults,
         vision: None,
         n_ctx_train: None,
@@ -5801,6 +5807,7 @@ fn two_model_harness() -> Harness {
         ctx_budget: super::ctx_budget::CtxBudget { total: m.max_ctx, slots: 1 },
         gemma_closes_thought: false,
         suppressed: Vec::new(),
+        begin_id: None,
         gen_defaults: m.gen_defaults,
         vision: None,
         n_ctx_train: None,
@@ -6580,6 +6587,14 @@ fn chat_reports_the_request_fields_it_does_not_apply() {
     assert_eq!(status, 200, "{}", r.dump());
     assert_eq!(ignored_of(&r), ["a_field_from_a_newer_api (unknown field)"]);
 
+    // so are drafts a load does not show, when asked for
+    h.script("</think>\n\nHi.");
+    let (_, r) = h.chat(",\"gaudium_ghost\":true");
+    assert_eq!(ignored_of(&r), [super::ghost::not_shown(false)]);
+    h.script("</think>\n\nHi.");
+    let (_, r) = h.chat(",\"gaudium_ghost\":false");
+    assert!(ignored_of(&r).is_empty());
+
     // the stream reports them in its last chunk
     h.script("</think>\n\nHi.");
     let (status, body) = h.post(
@@ -6753,6 +6768,7 @@ fn three_model_harness() -> Harness {
         ctx_budget: super::ctx_budget::CtxBudget { total: m.max_ctx, slots: 1 },
         gemma_closes_thought: false,
         suppressed: Vec::new(),
+        begin_id: None,
         gen_defaults: m.gen_defaults,
         vision: None,
         n_ctx_train: None,
@@ -8947,6 +8963,7 @@ fn qwen4_model() -> RegisteredModel {
         ctx_budget: super::ctx_budget::CtxBudget { total: m.max_ctx, slots: 1 },
         gemma_closes_thought: false,
         suppressed: Vec::new(),
+        begin_id: None,
         gen_defaults: m.gen_defaults,
         vision: None,
         n_ctx_train: None,

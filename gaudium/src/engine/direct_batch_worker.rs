@@ -25,7 +25,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub(crate) type Reply<T> = Result<T, String>;
@@ -34,14 +34,15 @@ type Teardown = Arc<Mutex<Option<String>>>;
 // The batch worker link carries prompts, sampler settings, stop ids, draft
 // widths and forced tokens, and the readouts of a `tapped` one-lane request.
 // A load that does not draft (`drafts`) and other host callbacks refuse the
-// request before a header is sent or a lane is occupied.
+// request before a header is sent or a lane is occupied. Draft previews are the
+// one-lane worker's alone.
 // TODO(rusty-bends-overhaul): every admitted batch request decodes K=0 unless
 // the load drafts, and has no steering, ghost draft or insight callback the
 // worker would drop.
 pub(crate) fn untransmitted(p: &GenParams, tapped: bool, drafts: bool) -> Option<&'static str> {
     if !drafts && (p.spec_k.is_some_and(|k| k != 0) || p.force_draft_k.is_some()) {
         Some("speculative decoding (only K=0)")
-    } else if p.steer.is_some() || p.ghost.is_some() || (p.insight.is_some() && !tapped) {
+    } else if p.steer.is_some() || (p.ghost.is_some() && !drafts) || (p.insight.is_some() && !tapped) {
         Some("steering, ghost drafts or insight taps")
     } else {
         None
@@ -70,7 +71,9 @@ pub(crate) fn lane_refusal(
     params: &GenParams,
     widths: &[u64],
 ) -> Option<String> {
-    if let Some(what) = untransmitted(params, false, !widths.is_empty()) {
+    // Only the session of one lane reports a step's drafts to the parent.
+    let preview = || params.ghost.as_ref().map(|_| "ghost drafts");
+    if let Some(what) = untransmitted(params, false, !widths.is_empty()).or_else(preview) {
         Some(format!("batched {short} Direct does not support {what}"))
     } else if let Err(e) = request_widths(widths, params) {
         Some(e)
@@ -159,6 +162,15 @@ pub(crate) trait LaneServer {
     fn vision_report(&mut self) -> Option<VisionReport> {
         None
     }
+    /// How much of the prompt a one-lane request has read, and how much of that it took over from an
+    /// earlier one (`None`: no request, or a family that does not say).
+    fn prompt_rows(&self) -> Option<[u64; 2]> {
+        None
+    }
+    /// The drafts the last step of a one-lane request verified (empty: it drafted none).
+    fn take_drafts(&mut self) -> Vec<i32> {
+        Vec::new()
+    }
     fn clear_all(&mut self);
     /// Work for the time between two requests; it ends soon after `stop` says that one waits.
     fn idle(&mut self, _stop: &mut dyn FnMut() -> bool) -> Reply<()> {
@@ -206,6 +218,7 @@ fn open_serve_close<S: BatchLaneServer>(o: Opening<'_>, serve: Serve<'_>) -> Rep
 
 use super::direct_batch_pick::{Control, HostRows, ROW};
 use super::direct_audio::{AudioInput, Clip};
+use super::direct_feed::{Feed, Launch};
 use super::direct_image::ImageLimits;
 use super::gemma4::audio::paired_runs;
 use super::direct_wire::{bad, Link};
@@ -226,6 +239,10 @@ const RADAR: u8 = 19;
 const PROBES: u8 = 20;
 /// Asks for the soft tokens of the last request's clips; the answer has the same tag.
 const CLIP_ROWS: u8 = 21;
+/// What the last step of a one-lane request did, behind its tokens.
+const LAUNCH: u8 = 22;
+/// The drafts a step verified, ahead of its tokens, for a request that shows them.
+const DRAFTS: u8 = 23;
 const GO: u8 = 0;
 const STOP: u8 = 1;
 /// Steps the worker may run ahead of the parent's answers. A request whose rows the parent picks
@@ -252,6 +269,8 @@ struct Proxy {
     /// The audio input, and the clips of the next request.
     audio: Option<AudioInput>,
     clips: Vec<Clip>,
+    /// The live numbers of a one-lane load. (A lane session reports its lanes itself.)
+    feed: Feed,
     teardown: Teardown,
     broken: bool,
 }
@@ -352,7 +371,20 @@ where
         direct_owner::profile_environment(&mut cmd, root);
     }
     let open = direct_owner::configure(&mut cmd, grant)?;
-    super::direct_host::tell(&mut cmd, cfg.host_cache.as_ref(), 0);
+    let ple_bytes = if spec.family == crate::model_spec::ModelFamily::Qwen4Moe {
+        crate::engine::qwen4_ple::direct_ple_requested_bytes(&cfg.model_dir, cfg.ple_tier)
+    } else {
+        0
+    };
+    let ple_fits = super::direct_host::tell(&mut cmd, cfg.host_cache.as_ref(), ple_bytes);
+    let mut cfg_owned;
+    let cfg = if ple_bytes > 0 && !ple_fits && cfg.ple_tier.unwrap_or_default().is_auto() {
+        cfg_owned = cfg.clone();
+        cfg_owned.ple_tier = "nvme".parse().ok();
+        &cfg_owned
+    } else {
+        cfg
+    };
     if cfg.load_stop.asked() {
         return Err(super::direct_load::STOPPED.into());
     }
@@ -379,6 +411,7 @@ where
         images: Images { limits: ImageLimits::new(profile.short_name, cfg, vision.as_ref()), spec: vision, next: Vec::new(), report: None },
         audio,
         clips: Vec::new(),
+        feed: Feed::new(profile.long_name),
         teardown,
         broken: false,
     };
@@ -411,6 +444,22 @@ where
         proxy.link.send_drafter(checkpoint.as_ref().map(|(dir, ks)| (*dir, ks.as_slice())))?;
         if profile.dense_conversion {
             direct_owner::send_weight_files(&mut proxy.link, cfg, super::fp8_graph::WeightPrecision::resolved(&proxy.spec))?;
+        }
+        match cfg.ple_tier {
+            Some(tier) => {
+                proxy.link.tag(1)?;
+                for word in tier.to_wire_words() {
+                    proxy.link.send_u64(word)?;
+                }
+            }
+            None => proxy.link.tag(0)?,
+        }
+        match cfg.ple_prefix_reserve {
+            Some(bytes) => {
+                proxy.link.tag(1)?;
+                proxy.link.send_u64(bytes)?;
+            }
+            None => proxy.link.tag(0)?,
         }
         proxy.link.flush()?;
         direct_owner::await_start(&mut proxy.child, proxy.link.read.get_ref(), &cfg.load_stop);
@@ -517,6 +566,9 @@ impl GenEngine for Proxy {
     fn is_poisoned(&self) -> bool {
         self.broken
     }
+    fn live_profile(&self) -> Option<crate::live_report::ProfileHandle> {
+        (self.lanes == 1).then(|| self.feed.handle())
+    }
     fn teardown_status(&self) -> Option<Teardown> {
         Some(self.teardown.clone())
     }
@@ -596,6 +648,8 @@ impl GenEngine for Proxy {
         let (of_images, of_clips): (Vec<u64>, Vec<u64>) = (images.iter().map(|i| rows(i.n_tokens())).collect(), clips.iter().map(|c| rows(c.tokens)).collect());
         paired_runs(prompt, &self.images.spec.as_ref().map_or([-1; 2], |s| s.pads()), self.audio.map(|a| a.pad), &of_images, &of_clips)?;
         let mut control = Control::new(p, prompt.len());
+        let drafting = !request_widths(self.drafter.as_ref().map_or(&[], |d| &d.draft_k), p)?.is_empty();
+        self.feed.begin(prompt.len(), self.profile.long_name, if drafting { "drafting" } else { "K=0" });
         let run = (|| -> io::Result<Reply<GenReport>> {
             self.link.tag(if control.is_some() {
                 HOST_GENERATE
@@ -616,6 +670,14 @@ impl GenEngine for Proxy {
                     READOUT => {
                         let tap = p.insight.as_ref().ok_or_else(|| bad("unsolicited worker readout"))?;
                         tap.push(readouts.read(&mut self.link, tap.base(), generated.len())?);
+                    }
+                    LAUNCH => {
+                        let launch = self.link.recv_launch()?;
+                        self.feed.launch(launch, generated.len())?;
+                    }
+                    DRAFTS => {
+                        let drafts = self.link.recv_drafts()?;
+                        Feed::drafts(p, self.spec.vocab as usize, &generated, &drafts)?;
                     }
                     STEPPED => {
                         stopped |= cancel.is_some_and(|c| c.load(Ordering::Relaxed));
@@ -665,6 +727,7 @@ impl GenEngine for Proxy {
                 }
             }
         })();
+        self.feed.end(run.as_ref().ok().and_then(|r| r.as_ref().ok()).map(|r| r.stopped_by_cancel));
         match run {
             Ok(Ok(mut r)) => {
                 if let Some(c) = control {
@@ -999,7 +1062,8 @@ fn send_readouts(link: &mut Link, tap: Option<&InsightTap>) -> io::Result<()> {
 }
 
 /// A request as the worker reads it: the prompt, the sampler settings, whether it may start from
-/// a kept position, whether it wants readouts (behind how many reply tokens), and its images and clips.
+/// a kept position, whether it wants readouts (behind how many reply tokens) and its drafts, and its
+/// images and clips.
 fn send_request(link: &mut Link, prompt: &[i32], p: &GenParams, images: &[PreparedImage], clips: &[Clip]) -> io::Result<()> {
     link.send_u64(prompt.len() as u64)?;
     for &t in prompt {
@@ -1012,6 +1076,7 @@ fn send_request(link: &mut Link, prompt: &[i32], p: &GenParams, images: &[Prepar
     link.tag(u8::from(p.cache_prompt))?;
     link.tag(u8::from(p.insight.is_some()))?;
     link.send_u64(p.insight.as_ref().map_or(0, InsightTap::base))?;
+    link.tag(u8::from(p.ghost.is_some()))?;
     link.send_images(images)?;
     link.send_clips(clips)
 }
@@ -1035,6 +1100,10 @@ fn recv_request(link: &mut Link, lane: usize, srv: &mut dyn LaneServer) -> io::R
         let tap = InsightTap::new();
         tap.set_base(base);
         params.insight = Some(tap);
+    }
+    if flag(link)? {
+        // The parent holds the request's own tap: here it says that the drafts are wanted.
+        params.ghost = Some(crate::ghost::GhostTap::new(|_| ()));
     }
     match srv.image_input() {
         Some((spec, limits)) => {
@@ -1123,6 +1192,22 @@ fn serve_open_in(
         if profile.dense_conversion {
             direct_owner::recv_weight_files(link, &mut cfg)?;
         }
+        cfg.ple_tier = match link.code()? {
+            0 => None,
+            1 => {
+                let words = [link.recv_u64()?, link.recv_u64()?, link.recv_u64()?];
+                Some(
+                    super::qwen4_ple_tier::PleTier::from_wire_words(words)
+                        .map_err(bad)?,
+                )
+            }
+            _ => return Err(bad("invalid batch worker ple_tier flag")),
+        };
+        cfg.ple_prefix_reserve = match link.code()? {
+            0 => None,
+            1 => Some(link.recv_u64()?),
+            _ => return Err(bad("invalid batch worker ple_prefix_reserve flag")),
+        };
         Ok(Ok((cfg, PathBuf::from(H6_PATH), lanes)))
     })();
     let (mut cfg, h6, lanes) = match opened {
@@ -1319,7 +1404,8 @@ fn answers(link: &mut Link, owed: &mut u32, keep: u32) -> Reply<bool> {
 
 fn serve_one(link: &mut Link, srv: &mut dyn LaneServer, host: bool) -> Reply<()> {
     let first = recv_request(link, 0, srv).map_err(|e| e.to_string())?;
-    let tap = first.params.insight.clone();
+    let (tap, shows) = (first.params.insight.clone(), first.params.ghost.is_some());
+    let (started, mut begun, mut read) = (Instant::now(), false, None);
     srv.clear_all();
     let mut admits = vec![first];
     let (mut owed, ahead, mut stop) = (0u32, if host { 0 } else { AHEAD }, false);
@@ -1333,10 +1419,24 @@ fn serve_one(link: &mut Link, srv: &mut dyn LaneServer, host: bool) -> Reply<()>
                 link: Some(link),
             },
         )?;
+        let drafts = srv.take_drafts();
+        if shows && !drafts.is_empty() {
+            link.tag(DRAFTS).and_then(|_| link.send_drafts(&drafts)).map_err(|e| e.to_string())?;
+        }
         for &(_, tok) in &step.tokens {
             link.tag(TOKEN)
                 .and_then(|_| link.send_i32(tok))
                 .map_err(|e| e.to_string())?;
+        }
+        // TODO(rusty-bends-overhaul): every token is behind exactly one launch that counts it.
+        let launch = match (step.tokens.len(), begun) {
+            (0, _) => srv.prompt_rows().filter(|_| !begun).filter(|&r| read.replace(r) != Some(r)).map(|[rows, cached]| Launch::Prompt { rows, cached }),
+            (_, false) => Some(Launch::First { ttft_ms: started.elapsed().as_secs_f64() * 1e3 }),
+            (_, true) => Some(Launch::step(&drafts, &step.tokens)),
+        };
+        begun |= !step.tokens.is_empty();
+        if let Some(launch) = launch {
+            link.tag(LAUNCH).and_then(|_| link.send_launch(launch)).map_err(|e| e.to_string())?;
         }
         send_readouts(link, tap.as_ref()).map_err(|e| format!("Direct worker readouts: {e}"))?;
         if let Some((_, report)) = step.dones.into_iter().next() {
@@ -1393,6 +1493,12 @@ mod tests {
         assert_eq!(refuse(false, 131_071, 131_072), None);
         let spec = GenParams { spec_k: Some(2), ..p.clone() };
         assert!(lane_refusal("MG", false, 10, 4096, &spec, &[]).is_some_and(|e| e.contains("K=0")));
+        // Lanes that draft show no previews either.
+        let shown = GenParams { ghost: Some(crate::ghost::GhostTap::new(|_| ())), ..p.clone() };
+        for widths in [&[][..], &[7]] {
+            assert!(lane_refusal("Qwen4", false, 10, 4096, &shown, widths).is_some_and(|e| e.contains("ghost drafts")));
+            assert_eq!(lane_refusal("Qwen4", false, 10, 4096, &p, widths), None);
+        }
     }
 
     #[test]
@@ -1579,6 +1685,16 @@ mod tests {
             [0; 5]
         }
 
+        fn prompt_rows(&self) -> Option<[u64; 2]> {
+            self.lane.as_ref().map(|l| [l.1.min(self.quiet) as u64, 1])
+        }
+
+        // The first two tokens of a step's drafts are right.
+        fn take_drafts(&mut self) -> Vec<i32> {
+            let out = self.lane.as_ref().map_or(&[][..], |l| &l.2);
+            if out.len() < 2 { vec![] } else { vec![out[out.len() - 1], 2] }
+        }
+
         fn clear_all(&mut self) {
             self.lane = None;
         }
@@ -1637,6 +1753,7 @@ mod tests {
             images: Images { spec: None, limits: ImageLimits::new("TEST", &EngineConfig::new("m".into(), "k".into()), None), next: vec![], report: None },
             audio: None,
             clips: vec![],
+            feed: Feed::new("test"),
             teardown: Teardown::default(),
             broken: false,
         }
@@ -1807,6 +1924,23 @@ mod tests {
         assert_eq!(got, vec![4, 5, 6, 7]);
         let r = proxy.generate_cancellable(&[1, 2], &penal(3), None, &mut |_| {}).unwrap();
         assert_eq!((r.generated_tokens, r.stopped_by_cancel), (vec![1, 1, 1], false));
+        // The parent counts what the worker did, and a request that asks sees each step's drafts first.
+        let (launches, shown) = (Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![])));
+        let (to, show) = (launches.clone(), shown.clone());
+        proxy.live_profile().unwrap().set_launch_sink(Some(Box::new(move |ev| to.lock().unwrap().push(Launch::of(ev)))));
+        let ghost = Some(crate::ghost::GhostTap::new(move |d| show.lock().unwrap().push(d.ids.clone())));
+        proxy.spec.vocab = 8;
+        proxy.drafter = Some(SpecInfo { method: "test", draft_k: vec![2], samples: true, tree: None, drafter_matrix: None });
+        proxy.generate_cancellable(&[1, 2], &GenParams { ghost, ..plain(4) }, None, &mut |_| {}).unwrap();
+        (proxy.drafter, proxy.spec.vocab) = (None, 4);
+        proxy.live_profile().unwrap().set_launch_sink(None);
+        let step = |drafted| Launch::Step { emitted: 1, drafted, accepted: drafted / 2 };
+        let launches = std::mem::take(&mut *launches.lock().unwrap());
+        assert_eq!(launches[..3], [1, 2, 2].map(|rows| Launch::Prompt { rows, cached: 1 }));
+        assert!(matches!(launches[3], Launch::First { .. }));
+        // (the last step has given its lane up)
+        assert_eq!(launches[4..], [step(2), step(2), step(0)]);
+        assert_eq!(*shown.lock().unwrap(), [vec![5, 2], vec![6, 2]]);
         // A request's readouts arrive in its own tap, numbered behind its earlier tokens.
         let tap = InsightTap::new();
         tap.set_base(10);
@@ -1878,6 +2012,8 @@ mod tests {
         assert_eq!(client.code()?, TOKEN);
         let tok = client.recv_i32()?;
         assert_eq!(tok, 10);
+        assert_eq!(client.code()?, LAUNCH);
+        assert!(matches!(client.recv_launch()?, Launch::First { .. }));
         assert_eq!(client.code()?, DONE);
         let mut report = client.recv_base_report(Some(vec![tok]))?;
         client.recv_acceptance(&mut report)?;

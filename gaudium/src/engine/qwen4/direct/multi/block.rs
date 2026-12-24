@@ -781,6 +781,69 @@ mod tests {
         }
     }
 
+    /// A packed tile runs the operations of a plain one on the same values, however its programs cut
+    /// the attention cores, in every form of them.
+    #[test]
+    fn a_packed_tile_computes_what_a_plain_one_computes() {
+        std::thread::scope(|s| {
+            for dense in [None, Some(false), Some(true)] {
+                for (t, ctx) in [(128, 12_288), (256, 1_048_576), (512, 262_144)] {
+                    s.spawn(move || packed_computes_the_same(dense, t, ctx));
+                }
+            }
+        });
+    }
+
+    fn packed_computes_the_same(dense: Option<bool>, t: u64, ctx: u64) {
+        let spec = dense.map_or_else(crate::engine::qwen4::tests::spec_35b, super::super::super::decode::resolved_fp8_spec);
+        let plain = RowsPlan::build_wide_prompt_ctx(&spec, t, ctx).unwrap();
+        let packed = RowsPlan::build_wide_prompt_packed(&spec, t, ctx).unwrap();
+        assert!(!plain.packed && packed.packed && packed.layout == plain.layout);
+        assert!(packed.scratch_bytes < plain.scratch_bytes);
+        let mut arena = Arena::hbm(0x1001_6000_0000_0000, 160 << 30).unwrap();
+        let mut span = |bytes| arena.persistent(bytes, CACHE_LINE).unwrap();
+        let [model, scratch, id_lines, words] = [span(plain.layout.bytes()), span(plain.scratch_bytes), span(line_bytes(t)), span(ROUTE_ARENA)];
+        let range = |s: Span| s.address()..s.address() + s.bytes();
+        let nodes = Nodes::of(&plain).unwrap();
+        let in_place = Reach { until: 2 * crate::engine::qwen4::KV_CHUNK, in_place: true };
+        for reach in [Reach::whole(&plain), in_place] {
+            let left = [&plain, &packed].map(|p| {
+                let b = p.bind(model, scratch.subspan(0, p.scratch_bytes).unwrap()).unwrap();
+                let at = |name: &str| b.tensor(name, false).unwrap();
+                let names = |kind: fn(BufKind) -> bool| nodes.state.keys().copied().filter(move |n| kind(classify(n)));
+                let kv: Vec<Span> = names(|k| matches!(k, BufKind::Kv)).map(at).collect();
+                let mut m = Memory::default();
+                for name in names(|k| matches!(k, BufKind::Pair { side: 0, .. })).chain([CURSOR, EMBEDDING]) {
+                    m.write(range(at(name)), mix(name));
+                }
+                m.write(range(id_lines), mix("ids"));
+                let bound = Bound { p, b: p.bind(model, scratch.subspan(0, p.scratch_bytes).unwrap()).unwrap(), odd: false, id_lines, prefill_commit: false };
+                let seq = bound.lower_reach(words, reach).unwrap();
+                for section in seq.split(p).unwrap() {
+                    let pieces = section.pieces(PIECE_TILES);
+                    if section.core {
+                        assert!(pieces.iter().all(|s| s.rewrites().is_none()));
+                        assert!(pieces.len() > usize::from(p.packed), "a packed core in one program");
+                    }
+                    for piece in &pieces {
+                        let layer_of = |i: usize| piece.labels[i].split_once("_mw_").and_then(|(l, _)| l.strip_prefix('L')?.parse::<usize>().ok());
+                        for group in (0..piece.ops.len()).collect::<Vec<_>>().chunk_by(|&a, &b| layer_of(a) == layer_of(b)) {
+                            let own = group[0]..group[group.len() - 1] + 1;
+                            match layer_of(own.start) {
+                                Some(l) => experts(&mut m, l, ["rid", "rw", "h2", "mo"].map(|f| at(&format!("L{l}_{f}"))), at(&format!("L{l}_mlp_sr"))),
+                                None => run(&mut m, &piece.ops[own.clone()], &piece.labels[own], 0, &kv),
+                            }
+                        }
+                    }
+                }
+                let read: Vec<u64> = names(|k| matches!(k, BufKind::Pair { .. })).chain(Q4_DRAFT_TAPS).map(|n| m.read(range(at(n)))).collect();
+                (read, m.rows)
+            });
+            assert!(!left[0].1.is_empty());
+            assert!(left[0] == left[1], "{dense:?} T{t} {reach:?}");
+        }
+    }
+
     /// The experts of a layer: the rows a part gets back depend on its own rows.
     fn experts(m: &mut Memory, layer: usize, inputs: [Span; 4], out: Span) {
         let range = |s: Span| s.address()..s.address() + s.bytes();
@@ -924,30 +987,32 @@ mod tests {
         }
     }
 
+    /// What the block of `parts` tiles `p` takes, every program of it through the checks of the SDK.
+    fn count(p: &RowsPlan, parts: usize) -> Result<String> {
+        let dir = std::env::var("GAUDIUM_KERNELS")?;
+        let block = Plan::new(p, parts)?;
+        let mut desk = offline::Desk::new(p, block.bytes)?;
+        let (steps, routes) = block.lower(desk.model, desk.scratch, desk.words, desk.routes)?;
+        let mut lib = Library(BTreeMap::new());
+        for s in &steps {
+            if let Step::Program { ops, .. } = s {
+                lib.add(ops, Path::new(&dir))?;
+            }
+        }
+        let sections: Vec<_> = steps.iter().filter_map(Step::section).collect();
+        let taken = desk.count(&sections, &lib, p.rows)?;
+        let sum = |f: fn(&offline::Taken) -> usize| taken.iter().map(f).sum::<usize>();
+        let most = taken.iter().map(|t| t.ops).max();
+        Ok(format!(
+            "{} launches, {} programs, {} pages, {} operations, {} run-table records, at most {most:?} in one; {} kernels; scratch {} MiB for {}, {routes} route bytes",
+            steps.len(), sections.len(), sum(|t| t.pages), sum(|t| t.ops), sum(|t| t.records), lib.0.len(), block.bytes >> 20, p.scratch_bytes >> 20,
+        ))
+    }
+
     #[test]
     #[ignore = "authenticates the release objects in GAUDIUM_KERNELS"]
     fn the_sdk_takes_a_block_of_every_format() -> Result<()> {
-        let dir = std::env::var("GAUDIUM_KERNELS")?;
-        let count = |dense| -> Result<String> {
-            let p = tile(dense);
-            let block = Plan::new(&p, 4)?;
-            let mut desk = offline::Desk::new(&p, block.bytes)?;
-            let (steps, routes) = block.lower(desk.model, desk.scratch, desk.words, desk.routes)?;
-            let mut lib = Library(BTreeMap::new());
-            for s in &steps {
-                if let Step::Program { ops, .. } = s {
-                    lib.add(ops, Path::new(&dir))?;
-                }
-            }
-            let sections: Vec<_> = steps.iter().filter_map(Step::section).collect();
-            let taken = desk.count(&sections, &lib, p.rows)?;
-            let sum = |f: fn(&offline::Taken) -> usize| taken.iter().map(f).sum::<usize>();
-            let most = taken.iter().map(|t| t.ops).max();
-            Ok(format!(
-                "{} launches, {} programs, {} pages, {} operations, at most {most:?} in one; {} kernels; scratch {} MiB for {}, {routes} route bytes",
-                steps.len(), sections.len(), sum(|t| t.pages), sum(|t| t.ops), lib.0.len(), block.bytes >> 20, p.scratch_bytes >> 20,
-            ))
-        };
+        let count = |dense| count(&tile(dense), 4);
         let count = &count;
         let all = std::thread::scope(|s| {
             let runs = [None, Some(false), Some(true)].map(|dense| (dense, s.spawn(move || count(dense).map_err(|e| e.to_string()))));
@@ -957,6 +1022,78 @@ mod tests {
             eprintln!("dense {dense:?}: {line:?}");
         }
         assert!(all.iter().all(|(_, line)| line.is_ok()));
+        Ok(())
+    }
+
+    /// At the longest context, in every format: the wide tiles in both workspaces with every form of
+    /// their attention, and the block of 2,048 rows they make.
+    #[test]
+    #[ignore = "authenticates the release objects in GAUDIUM_KERNELS"]
+    fn the_sdk_takes_the_packed_tiles_of_the_longest_context() -> Result<()> {
+        let pages = |dense: Option<bool>, t: u64, packed: bool| -> Result<String> {
+            let dir = std::env::var("GAUDIUM_KERNELS")?;
+            let spec = dense.map_or_else(crate::engine::qwen4::tests::spec_35b, super::super::super::decode::resolved_fp8_spec);
+            let p = (if packed { RowsPlan::build_wide_prompt_packed } else { RowsPlan::build_wide_prompt_ctx })(&spec, t, 1 << 20)?;
+            let until = in_place::positions([&p].into_iter(), None)?;
+            let mut lib = proof(&p, Path::new(&dir), false)?;
+            in_place::add_kernels(&mut lib, &p, until, Path::new(&dir))?;
+            let mut forms = vec![];
+            for reach in std::iter::once(Reach::whole(&p)).chain(in_place::reaches(&p, until)) {
+                let mut desk = offline::Desk::new(&p, p.scratch_bytes)?;
+                let b = p.bind(desk.model, desk.scratch)?;
+                let seq = Bound { p: &p, b, odd: false, id_lines: desk.id_lines, prefill_commit: false }.lower_reach(desk.routes, reach)?;
+                let taken = desk.count(&seq.split(&p)?, &lib, p.rows)?;
+                let sum = |core| taken.iter().filter(|s| s.core == core).map(|s| s.pages).sum::<usize>();
+                let programs = taken.iter().find(|s| s.core).map_or(0, |s| s.programs);
+                assert_eq!(programs > 1, packed, "{reach:?}");
+                forms.push(format!("to {} {}: {} in {programs}", reach.until, if reach.in_place { "in place" } else { "gathered" }, sum(true)));
+                if forms.len() == 1 {
+                    forms.push(format!("rest {}", sum(false)));
+                }
+            }
+            Ok(format!("scratch {} MiB, pages {}; block {}", p.scratch_bytes >> 20, forms.join(", "), count(&p, 2048 / usize::try_from(t)?)?))
+        };
+        let pages = &pages;
+        std::thread::scope(|s| {
+            let mut runs = vec![];
+            for dense in [None, Some(false), Some(true)] {
+                for (t, packed) in [(512, false), (512, true), (256, true)] {
+                    runs.push(((dense, t, packed), s.spawn(move || pages(dense, t, packed).map_err(|e| e.to_string()))));
+                }
+            }
+            for (of, run) in runs {
+                eprintln!("{of:?}: {}", run.join().unwrap()?);
+            }
+            Ok(())
+        })
+    }
+
+    /// The command pages of the narrow steps for the whole of a long context and for fronts of it.
+    #[test]
+    #[ignore = "authenticates the release objects in GAUDIUM_KERNELS"]
+    fn the_sdk_takes_the_narrow_steps_of_a_front() -> Result<()> {
+        let dir = std::env::var("GAUDIUM_KERNELS")?;
+        for dense in [None, Some(true)] {
+            let spec = dense.map_or_else(crate::engine::qwen4::tests::spec_35b, super::super::super::decode::resolved_fp8_spec);
+            for ctx in [1 << 18, 1 << 20] {
+                for t in [1, 2, 4, 8, 32, 64] {
+                    let p = RowsPlan::build_replay_ctx(&spec, t, ctx)?;
+                    let mut lib = proof(&p, Path::new(&dir), true)?;
+                    let mut line = vec![];
+                    for until in [1 << 14, 1 << 16, 1 << 18, 1 << 20].into_iter().filter(|&n| n <= ctx) {
+                        let mut desk = offline::Desk::new(&p, p.scratch_bytes)?;
+                        let b = p.bind(desk.model, desk.scratch)?;
+                        let seq = Bound { p: &p, b, odd: false, id_lines: desk.id_lines, prefill_commit: true }
+                            .lower_reach(desk.routes, Reach { until, in_place: false })?;
+                        lib.add(&seq.ops, Path::new(&dir))?;
+                        let taken = desk.count(&seq.sections(&p)?, &lib, t)?;
+                        let sum = |f: fn(&offline::Taken) -> usize| taken.iter().map(f).sum::<usize>();
+                        line.push(format!("to {until}: {} pages, {} operations, {} programs, {} records", sum(|s| s.pages), sum(|s| s.ops), sum(|s| s.programs), sum(|s| s.records)));
+                    }
+                    eprintln!("dense {dense:?} T{t} of {ctx} ({} bytes on chip, scratch {} MiB): {}", p.chip_bytes(), p.scratch_bytes >> 20, line.join("; "));
+                }
+            }
+        }
         Ok(())
     }
 }

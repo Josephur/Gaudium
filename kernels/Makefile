@@ -59,9 +59,10 @@ HABANA_TOOLS ?= /usr/lib/habanatools
 $(KDIR)/sim_check: $(ROOT)/sim/sim_check.cpp | $(KDIR)
 	$(CXX) -O1 -std=c++17 -I$(HABANA_TOOLS)/include -I$(HABANA_INC) $< -o $@ -L$(HABANA_TOOLS) -ltpc_tests_core_ext -ldl
 
-# the objects of vit_clip, ga_audio, direct_shortlist and draft_fp8, read by name (sim_check says which one is missing)
+# the objects of vit_clip, ga_audio, direct_shortlist, draft_fp8 and ga_kv8, read by name (sim_check says which one is missing)
 SIM_NAMED_OBJS := $(patsubst %,$(KDIR)/%_gaudi2.o,ga_gelu ga_gelu_clip vit_join_clip vit_join_wide_clip vit_normheads_clip vit_sandwich_clip ga_act ga_act_clip ga_biasnorm ga_lnrelu ga_lnrelu_pad ga_relattn ga_relattn_clip ga_resnorm \
-  ga_resnorm_clip ga_resnorm_bare_clip ga_rmsnorm ga_rmsnorm_clip ga_subsample ga_subsample_taps direct_shortlist1 direct_shortlist2 df_conv dg_ungroup mg_rmsnorm)
+  ga_resnorm_clip ga_resnorm_bare_clip ga_rmsnorm ga_rmsnorm_clip ga_subsample ga_subsample_taps direct_shortlist1 direct_shortlist2 df_conv dg_ungroup mg_rmsnorm \
+  ga_prep ga_prepk ga_qprep ga_prep_kv8 ga_prepk_kv8 ga_qprep_kv8 attn_softmax8t ga_core8 ga_core8_fp8 ga_core8_oct ga_core8_fp8_oct ga_halves ga_core8_half ga_core8_fp8_half)
 sim-run: $(KDIR)/gdn_postd_gaudi2.o $(KDIR)/gdn_postdz_gaudi2.o $(KDIR)/gdn_postdpz_gaudi2.o \
          $(ATTN_COLS_OBJS) $(VIT_OBJS) \
          $(KDIR)/mg_attn_prep_gaudi2.o $(KDIR)/mg_attn_prep_vp_gaudi2.o $(KDIR)/mg_attn_prep_v8_gaudi2.o \

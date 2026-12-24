@@ -4,7 +4,7 @@
 use super::{paged::{QS_PIN, SOFT16_PIN, VN8P_PIN, VN8R_PIN, VN8_PIN}, *};
 use g2cf_exec::{
     packets::PacketError,
-    tpc::{IndexSpace, KernelSpec, Operand, Tensor},
+    tpc::{IndexSpace, KernelSpec, Operand, Tensor, ValidateArgs},
 };
 use crate::engine::{direct_abi::Sig, qwen3::direct::Result};
 use std::{collections::BTreeMap, sync::{Mutex, OnceLock}};
@@ -345,6 +345,8 @@ type Key = (String, Vec<u32>, Vec<Vec<u32>>);
 #[derive(Default)]
 struct Made {
     by_shape: BTreeMap<Key, &'static Entry>,
+    /// The contracts of each kernel text. A text's place here picks its check of [`CHECKS`].
+    by_text: Vec<([u8; 48], Vec<&'static Sig>)>,
 }
 fn table() -> std::sync::MutexGuard<'static, Made> {
     static MADE: OnceLock<Mutex<Made>> = OnceLock::new();
@@ -362,32 +364,56 @@ pub(in super::super) fn made(guid: &str, params: &[u32], args: &[(Operand, &[u32
         return Ok(None);
     }
     let key = (guid.to_owned(), params.to_vec(), dims.iter().map(|d| d.to_vec()).collect::<Vec<_>>());
+    keep(key, shape).map(Some)
+}
+
+/// The contract kept under `key`, made of `shape` the first time.
+fn keep(key: Key, shape: Shape) -> Result<Program> {
     let mut table = table();
     if let Some(e) = table.by_shape.get(&key) {
-        return Ok(Some(e.program));
+        return Ok(e.program);
     }
+    let known = table.by_text.iter().position(|t| t.0 == shape.text);
+    let slot = known.unwrap_or(table.by_text.len());
+    let validate = *CHECKS.as_flattened().get(slot).ok_or("too many kernel texts with contracts of their own")?;
     let fixed: Vec<&'static [u32]> = key.2.iter().map(|d| &*Box::leak(d.clone().into_boxed_slice())).collect();
     let scalars: &'static [u32] = Box::leak(shape.scalars.into_boxed_slice());
     let sig: &'static Sig = Box::leak(Box::new(Sig { ops: shape.ops, dims: Box::leak(fixed.into_boxed_slice()), space: shape.space, scalars }));
     let entry: &'static Entry = Box::leak(Box::new(Entry {
-        guid: Box::leak(guid.to_owned().into_boxed_str()),
-        params: Box::leak(params.to_vec().into_boxed_slice()),
+        guid: Box::leak(key.0.clone().into_boxed_str()),
+        params: Box::leak(key.1.clone().into_boxed_slice()),
         program: Program {
             file: shape.file,
-            spec: KernelSpec { text_sha384: shape.text, operands: sig.ops, scalar_words: scalars.len(), validate: check },
+            spec: KernelSpec { text_sha384: shape.text, operands: sig.ops, scalar_words: scalars.len(), validate },
             sig,
         },
     }));
+    if known.is_none() {
+        table.by_text.push((shape.text, vec![]));
+    }
+    table.by_text[slot].1.push(sig);
     table.by_shape.insert(key, entry);
-    Ok(Some(entry.program))
+    Ok(entry.program)
 }
 
-/// The operands, scalars and index space of a launch are those of a contract made here.
-fn check(x: &[Tensor], p: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
+/// The operands, scalars and index space of a launch are those of a contract of the kernel text at
+/// `A * 16 + B` of the table: the SDK hands a check no kernel, so each text has a check of its own.
+// TODO(rusty-bends-overhaul): a launch passes only by a contract made for its own kernel text.
+fn check<const A: usize, const B: usize>(x: &[Tensor], p: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
     let table = table();
-    let mut found = table.by_shape.values().map(|e| e.program.sig).filter(|s| s.scalars == p && s.space == *g);
+    let own = table.by_text.get(A * 16 + B).map_or(&[][..], |t| &t.1);
+    let mut found = own.iter().filter(|s| s.scalars == p && s.space == *g);
     found.any(|s| s.validate(x, p, g).is_ok()).then_some(()).ok_or(PacketError::Job)
 }
+
+const fn checks<const A: usize>() -> [ValidateArgs; 16] {
+    [
+        check::<A, 0>, check::<A, 1>, check::<A, 2>, check::<A, 3>, check::<A, 4>, check::<A, 5>, check::<A, 6>, check::<A, 7>,
+        check::<A, 8>, check::<A, 9>, check::<A, 10>, check::<A, 11>, check::<A, 12>, check::<A, 13>, check::<A, 14>, check::<A, 15>,
+    ]
+}
+/// The check of each place of [`Made::by_text`].
+static CHECKS: [[ValidateArgs; 16]; 8] = [checks::<0>(), checks::<1>(), checks::<2>(), checks::<3>(), checks::<4>(), checks::<5>(), checks::<6>(), checks::<7>()];
 
 #[cfg(test)]
 mod tests {
@@ -479,6 +505,26 @@ mod tests {
         // (pages of another number of heads, or a slot past the two ranges)
         assert!(rule("gaudium_attn_vnat8r", &[6, 0], &[&cache, &[4], &cache]).is_none());
         assert!(rule("gaudium_attn_vnat8r", &[8, 2], &[&cache, &[4], &cache]).is_none());
+    }
+
+    /// A launch is checked against the contracts of its own kernel text, whatever other kernels have
+    /// registered: here one of the same operands and index space that takes a scalar.
+    #[test]
+    fn a_look_alike_of_another_kernel_opens_nothing() -> Result<()> {
+        use g2cf_exec::arena::Arena;
+        let dims: [&[u32]; 3] = [&[8192]; 3];
+        let of = |guid: &str| (guid.to_owned(), vec![], dims.iter().map(|d| d.to_vec()).collect::<Vec<_>>());
+        let own = rule("add_fwd_bf16", &[], &dims).ok_or("no rule")?;
+        let foreign = keep(of("test_look_alike"), Shape { file: "none.o", text: [7; 48], ops: own.ops, scalars: vec![1], space: own.space })?;
+        let args: Vec<_> = own.ops.iter().copied().zip(dims).collect();
+        let own = made("add_fwd_bf16", &[], &args)?.ok_or("no contract")?;
+        let mut ar = Arena::hbm(0x1001_6000_8000_0000, 1 << 20)?;
+        let views = [0; 3].map(|_| ar.persistent(16_384, 128).unwrap());
+        let x = own.args(&views)?;
+        let holds = |p: Program, scalars: &[u32]| (p.spec.validate)(&x, scalars, &own.sig.space).is_ok();
+        assert_eq!([holds(own, &[]), holds(own, &[1])], [true, false]);
+        assert_eq!([holds(foreign, &[]), holds(foreign, &[1])], [false, true]);
+        Ok(())
     }
 
     /// A contract is made once, holds for its own launch only, and never for shapes that disagree.

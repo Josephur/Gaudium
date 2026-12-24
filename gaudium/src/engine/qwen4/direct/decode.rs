@@ -158,6 +158,8 @@ struct Load {
     profile: Vec<ProfileWindow>,
     options: super::Options,
     fp8: super::weights::packed::Fp8Source,
+    ple_tier: crate::engine::qwen4_ple_tier::PleTier,
+    ple_prefix_reserve: Option<u64>,
 }
 
 /// Resolve the requested weight formats before the card opens. FP8 codes
@@ -165,7 +167,7 @@ struct Load {
 // TODO(rusty-bends-overhaul): a Direct load runs BF16 or converted FP8 weights,
 // never a native FP8 checkpoint, and FP8 never reaches the resident step. A format setting
 // this load would not use is refused, never dropped.
-fn direct_precision(cfg: &EngineConfig, spec: &mut ModelSpec, diagnostic: Option<&str>) -> Result<super::weights::packed::Fp8Source> {
+pub(super) fn direct_precision(cfg: &EngineConfig, spec: &mut ModelSpec, diagnostic: Option<&str>) -> Result<super::weights::packed::Fp8Source> {
     crate::engine::fp8_graph::require_bf16_or_converted(cfg, "Direct Qwen4")?;
     if spec.fp8_quantized {
         return Err("Direct Qwen4 converts BF16 checkpoints to FP8; it does not read FP8 checkpoints".into());
@@ -193,7 +195,7 @@ fn stored_weights(cfg: &EngineConfig, spec: &ModelSpec) -> String {
 }
 
 /// What a load says about the measured quality of its converted weights.
-fn quality_note(spec: &ModelSpec) -> Option<&'static str> {
+pub(super) fn quality_note(spec: &ModelSpec) -> Option<&'static str> {
     match (spec.fp8_weights, spec.fp8_moe_experts) {
         (true, _) => Some(
             "FP8 weights: perplexity is 2.9 % above BF16's. BF16 is the default",
@@ -344,6 +346,8 @@ pub(super) fn load_with_transport(
         }
     }
     let vision = site.as_ref().map(|(vs, _)| vs.clone());
+    let ple_prefix_reserve = super::super::ple_storage::direct_prefix_reserve(cfg);
+    crate::engine::qwen4_ple::plan_direct_ple_dir(&cfg.model_dir, cfg.ple_tier, ple_prefix_reserve)?;
     crate::signals::register_direct()?;
     let (commands, rx) = mpsc::sync_channel(0);
     let (tx, started) = mpsc::sync_channel(1);
@@ -369,6 +373,8 @@ pub(super) fn load_with_transport(
         profile: cfg.step.profile.clone(),
         options,
         fp8,
+        ple_tier: cfg.ple_tier.unwrap_or_default(),
+        ple_prefix_reserve,
     };
     let config = spec.clone();
     let worker = thread::Builder::new()
@@ -1067,7 +1073,11 @@ fn run(
         ready
             .send((mem_report.totals(), live.profile_handle()))
             .map_err(|_| "direct load cancelled")?;
+        if let Err(e) = owner.ple.start_direct_ram(load.ple_tier, load.ple_prefix_reserve) {
+            eprintln!("[gaudium] PLE background RAM loader not started: {e}");
+        }
         for (idx, request) in requests.into_iter().enumerate() {
+            let ple_before = owner.ple.direct_stats();
             let done = owner.generate(
                 &mut session,
                 &request,
@@ -1076,6 +1086,7 @@ fn run(
                 &mut cache,
                 taps.as_mut(),
             );
+            owner.ple.log_direct_request_delta(&ple_before);
             if let Some(observer) = taps.as_mut().and_then(Taps::observer) {
                 observer.finish()?;
             }

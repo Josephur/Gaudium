@@ -319,7 +319,7 @@ fn place_images(
         .fields
         .get(field)
         .ok_or("missing embedding activation")?;
-    if dst.bytes < layout.hidden_row() * u64::from(rows) || dst.offset < layout.weight_bytes {
+    if images.row as u64 != layout.hidden_row() || dst.bytes < layout.hidden_row() * u64::from(rows) || dst.offset < layout.weight_bytes {
         return Err("invalid embedding activation".into());
     }
     for r in images.overlap(pos, rows, layout.context())? {
@@ -632,21 +632,9 @@ impl Runner<'_> {
         self.clear.run(self.s, self.lease)?;
         // Restored or rewritten rows are converted again by the next tile.
         self.rows_replaced();
-        if let Some(width) = self.code.keys().map(|k| k.0).filter(|w| matches!(w, 8 | 16)).max() {
-            // The drafter context pass of the widest prompt tile reads every
-            // depth. A seed has no such pass: only its verify rows read one.
-            let depths = if self.layout.seed {
-                16
-            } else {
-                self.layout.prompt_rows
-            };
-            self.put("sp_depth", &(0..depths).collect::<Vec<_>>())?;
-            self.put(
-                "sp_parent",
-                &(0..width)
-                    .map(|i: u32| i.wrapping_sub(1))
-                    .collect::<Vec<_>>(),
-            )?;
+        if let Some((depths, parents)) = self.layout.chain() {
+            self.put("sp_depth", &depths)?;
+            self.put("sp_parent", &parents)?;
             self.recur(REPLAY, &[0])?;
         }
         Ok(())
@@ -1247,12 +1235,13 @@ pub(super) fn prompt_width(remaining: usize) -> usize {
 }
 
 /// The on-card vision encoder of this load, unless images are encoded on the host or not taken.
-/// Decided the same way where the HBM is planned and where the card is opened.
-fn vision_tower(cfg: &crate::engine::EngineConfig, vs: Option<&crate::vision::VisionSpec>) -> Result<Option<Tower>> {
+/// Decided the same way where the HBM is planned and where the card is opened, for the
+/// matrix-engine firmware the owner of `model` runs.
+fn vision_tower(cfg: &crate::engine::EngineConfig, model: &super::ModelSpec, vs: Option<&crate::vision::VisionSpec>) -> Result<Option<Tower>> {
     if cfg.vision_max_patches == 0 || cfg.vision_device != crate::verified::VisDevice::VisCard {
         return Ok(None);
     }
-    Ok(vs.map(|vs| qwen_vl::tower(vs, cfg.vision_max_patches, false)).transpose()?)
+    Ok(vs.map(|vs| qwen_vl::tower(vs, cfg.vision_max_patches, model.is_moe())).transpose()?)
 }
 
 /// HBM of the encoder's weights and its scratch.
@@ -1396,6 +1385,7 @@ pub(super) fn memory(
 }
 
 /// Opens the owner of a load that routes experts with the largest of `offers` the card has room for.
+/// `nic`: the staged profile of its images, where that holds the NIC image beside the MME one.
 fn open_routed(hbm_bytes: u64, offers: &[StockCommandPlan], nic: Option<&std::path::Path>, lease: &Lease, arcs: &VerifiedArcs) -> Result<DagSession> {
     let sizes = offers.iter().rev().map(|p| DagConfig { hbm_bytes, shared_bytes: p.shared_bytes() }.into()).collect::<Vec<_>>();
     match nic {
@@ -1453,7 +1443,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     let taps = taps_of(cfg, &load.model)?;
     require_profile(taps.is_some(), load.nic.is_some())?;
     let extra = taps.as_ref().map_or(0, DirectPlan::hbm_bytes);
-    let tower = vision_tower(cfg, load.vision.as_ref())?;
+    let tower = vision_tower(cfg, &load.model, load.vision.as_ref())?;
     // a worker parks what its parent planned and admitted (`park_told`)
     let park = park_plan(cfg, &load.model, &load.proposals, load.nic.is_some())?;
     let profile = command_profile(&load.model, &layout, keeps(cfg), load.vision.is_some(), tower.as_ref(), park.as_ref())?;
@@ -1495,8 +1485,9 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
         )?))),
         _ => None,
     };
-    // a routed owner's images may hold the NIC image too, which then only idles
-    let staged = crate::engine::direct_owner::staged_profile().filter(|p| routed && crate::engine::qwen4::direct::nic_profile::holds_nic(p));
+    // a routed owner's images may hold the NIC image too, which only idles without taps
+    let staged = load.nic.clone().or_else(crate::engine::direct_owner::staged_profile)
+        .filter(|p| routed && crate::engine::qwen4::direct::nic_profile::holds_nic(p));
     if routed {
         // The images are checked before the load waits for the card.
         match &staged {
@@ -1520,8 +1511,8 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     crate::engine::direct_hbm::check_free(config.hbm_bytes.saturating_add(config.shared_bytes))?;
     let arcs = VerifiedArcs::default();
     let mut s = match &load.nic {
+        _ if routed => open_routed(config.hbm_bytes, &offers, staged.as_deref(), &lease, &arcs)?,
         Some(path) => nic::open(path, config.hbm_bytes, &offers, &lease, &arcs)?,
-        None if routed => open_routed(config.hbm_bytes, &offers, staged.as_deref(), &lease, &arcs)?,
         None => DagSession::open_stock_sram_planned(config.hbm_bytes, &offers)?,
     };
     live.set_phase("loading", format!("preparing Direct {source} programs"));
@@ -1979,7 +1970,9 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             lease.before_program()?;
             live.set_phase("loading", format!("loading Direct {source} vision tower"));
             let store = crate::safetensors::SafetensorsStore::open(&cfg.model_dir).map_err(|e| e.to_string())?;
+            let before = s.free_command_pages();
             encoder = Some(Encoder::Card(QwenVision::load(&mut s, &cfg.kernels_dir, &store, vs, tower)?));
+            eprintln!("[gaudium] Direct {source} vision tower: {} command pages, {} left", before - s.free_command_pages(), s.free_command_pages());
         }
         lease.before_program()?;
         let clear = super::clear::Reset::build(&mut s, slab, &layout, &lease)?;
@@ -3045,16 +3038,13 @@ pub(super) fn plans(
     let (_, layout) = source.layout(model, cfg.max_ctx, keeps(cfg), tall(cfg))?;
     let taps = taps_of(cfg, model)?;
     require_profile(taps.is_some(), profile)?;
-    if profile && layout.geom.experts > 0 {
-        return Err("the NIC profile (--direct-nic) has no image yet for an owner that routes experts".into());
-    }
     let extra = taps.as_ref().map_or(0, |p| p.hbm_bytes());
     // Before alias selection reserve the maximum across both modes.
     // At worker binding admit only the configured embedding layout.
     let vs = (cfg.vision_max_patches > 0 && images != Some(false))
         .then(|| crate::vision::VisionSpec::from_model_dir(&cfg.model_dir))
         .transpose()?;
-    let tower = vision_tower(cfg, vs.as_ref())?;
+    let tower = vision_tower(cfg, model, vs.as_ref())?;
     if cfg.lanes > 1 {
         let profile = command_profile(model, &layout, false, false, None, None)?;
         let (choice, lanes) = lane_choice(profile, layout.paged_groups(), batch::Plan::of(cfg, model, &layout)?)?;

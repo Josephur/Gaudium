@@ -214,8 +214,11 @@ pub enum Node {
     Num { integer: bool },
     /// Literal alternatives (a trie root): enum values, a const, a tool name.
     Switch(u32),
-    /// An object with known properties, in the schema's order (index into `objs`).
+    /// An object with known properties, in the schema's order (index into `objs`). Its keys are
+    /// quoted (`"key"`, then `:`), or bare in a form that writes them so (`key:`).
     Object(u32),
+    /// A free key written bare: one or more bytes that can not end it ([`build::bare_key_byte`]).
+    BareKey,
     /// An object with free keys (each a `key` string node), every value matching `value`.
     Map { key: NodeId, value: NodeId },
     Array {
@@ -529,6 +532,7 @@ impl Grammar {
             Node::Bounded(range) => range.complete(f),
             Node::Num { .. } => matches!(f.ph, N_ZERO | N_INT | N_FRAC | N_EXP),
             Node::Switch(_) => self.tries[f.x as usize].leaf == FINISH,
+            Node::BareKey => f.x > 0,
             Node::Text { .. } => f.ph == T_TEXT,
             _ => f.ph == DONE,
         }
@@ -883,11 +887,17 @@ impl Grammar {
                     self.enter(p, t.leaf, out, fuel - 1, w);
                 }
             }
+            Node::BareKey => {
+                if build::bare_key_byte(b) {
+                    g.x = 1;
+                    Self::set_top(st, g, out);
+                }
+            }
             Node::Object(oi) => {
                 let o = &self.objs[*oi as usize];
-                // the key's opening quote, at position `pos`
+                // the key's first byte (its opening quote, or a bare key's own), at position `pos`
                 let key_from = |pos: u32| -> Option<Frame> {
-                    let n = self.tries[o.keys as usize].child(b'"')?;
+                    let n = self.tries[o.keys as usize].child(b)?;
                     o.key_alive(n, pos).then(|| Frame {
                         y: pos,
                         ..Frame::new(f.node, O_KEY, n)
@@ -905,12 +915,12 @@ impl Grammar {
                         g.ph = DONE;
                         Self::set_top(st, g, out);
                     }
-                    O_FIRST if b == b'"' => {
+                    O_FIRST => {
                         if let Some(g) = key_from(0) {
                             Self::set_top(st, g, out);
                         }
                     }
-                    O_COMMA if b == b'"' => {
+                    O_COMMA => {
                         if let Some(g) = key_from(f.x) {
                             Self::set_top(st, g, out);
                         }
@@ -922,10 +932,12 @@ impl Grammar {
                         if !o.key_alive(n, f.y) {
                             return;
                         }
-                        // quoted keys are prefix-free: a leaf ends its key
+                        // quoted keys are prefix-free, and so are bare ones with their colon: a
+                        // leaf ends its key
+                        // TODO(rusty-bends-overhaul): no key literal is a prefix of another.
                         let leaf = self.tries[n as usize].leaf;
                         g = if leaf != NO_LEAF && leaf != FINISH {
-                            Frame::new(f.node, O_COLON, leaf)
+                            Frame::new(f.node, if b == b':' { O_PRE } else { O_COLON }, leaf)
                         } else {
                             Frame { y: f.y, ..Frame::new(f.node, O_KEY, n) }
                         };
@@ -970,7 +982,8 @@ impl Grammar {
                     g.ph = DONE;
                     Self::set_top(st, g, out);
                 }
-                M_FIRST | M_COMMA if b == b'"' => {
+                // (a key node takes no other first byte than its own form's)
+                M_FIRST | M_COMMA => {
                     g.ph = M_KEY;
                     g.w = 0;
                     self.enter_feed(st, g, *key, b, out, fuel, w);

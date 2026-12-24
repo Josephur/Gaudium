@@ -68,7 +68,7 @@ impl Server {
     /// One prompt tile or one decode step of the lane, and the token it made, if any.
     fn advance(&mut self, host: &mut HostRows<'_>) -> Reply<(Vec<(usize, i32)>, Option<crate::engine::GenReport>)> {
         let Some(st) = self.lane.as_mut() else { return Ok((Vec::new(), None)) };
-        st.launches += 1;
+        st.stepped();
         let (input, argmax) = if st.pos < st.prompt.len() {
             let (next, token) = self.engine.prefill_tile(&st.prompt, st.pos as u64)?;
             st.pos = next as usize;

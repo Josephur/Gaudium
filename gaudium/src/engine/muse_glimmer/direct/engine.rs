@@ -10,6 +10,7 @@ use super::super::vision::{
     Front, GlimmerVision,
 };
 use super::layout::Drafter;
+use crate::engine::direct_feed::Launch;
 use super::runtime::EmbedRows;
 use super::{
     kernels_dir,
@@ -348,6 +349,10 @@ enum Event {
     /// A full logits row of input position `pos` for the request's own
     /// picker, with the channel of its token.
     Pick(Vec<u16>, u32, SyncSender<i32>),
+    /// What the owner's reporter was told: prompt rows, the first token or a step.
+    Launch(Launch),
+    /// The block the next pass verifies, for a request that shows its drafts.
+    Verifying([i32; BLOCK]),
 }
 
 struct Request {
@@ -363,6 +368,8 @@ struct Request {
     pick: super::sample::Choice,
     /// Receives the readouts of the request's steps, if it asked for any.
     tap: Option<InsightTap>,
+    /// Tell the host the drafts of each pass.
+    shows: bool,
     stop: Arc<AtomicBool>,
     reply: SyncSender<Reply<Event>>,
 }
@@ -417,6 +424,10 @@ pub(super) trait Host {
     fn pick(&mut self, _row: Vec<u16>, _pos: u32) -> Reply<i32> {
         Err("this Muse Glimmer host picks no rows".into())
     }
+    /// The request's progress, behind the tokens it counts.
+    fn launch(&mut self, _launch: Launch) {}
+    /// The next pass verifies this block: the last token, then its drafts.
+    fn verifying(&mut self, _block: &[i32; BLOCK]) {}
     /// The host picks the request's rows although its fields do not say so
     /// (the parent of a worker child holds them).
     fn picks_rows(&self) -> bool {
@@ -739,14 +750,14 @@ fn serve_k0(
                 .map_err(|e| format!("readout step {step}: {e}"))?
         };
         generated.push(next_tok as i32);
+        if req.reply.send(Ok(Event::Token(next_tok as i32))).is_err() {
+            cancelled = true;
+            break;
+        }
         if step == 0 {
             live.first_token(Some(prefill_ms), 1);
         } else {
             live.step(1, 0, 0);
-        }
-        if req.reply.send(Ok(Event::Token(next_tok as i32))).is_err() {
-            cancelled = true;
-            break;
         }
         if stops.hit(next_tok as i32) {
             stopped_by_eos = true;
@@ -779,9 +790,16 @@ fn serve_k0(
 /// request's thread in order with its tokens, and an answer comes back.
 struct Wire<'a> {
     reply: &'a SyncSender<Reply<Event>>,
+    /// The request shows its drafts.
+    shows: bool,
 }
 
 impl fusion::Fusion for Wire<'_> {
+    fn verifying(&mut self, block: &[i32; BLOCK]) {
+        if self.shows {
+            let _ = self.reply.send(Ok(Event::Verifying(*block)));
+        }
+    }
     fn call(&mut self, call: Call) -> Reply<Option<[i32; BLOCK]>> {
         fn gone<E>(_: E) -> String {
             "the DFusion host left the request".to_string()
@@ -886,7 +904,7 @@ fn serve_block(
             pick: &req.pick,
             tapped: &notify,
         },
-        &mut Wire { reply: &req.reply },
+        &mut Wire { reply: &req.reply, shows: req.shows },
         &plan,
         live,
         prefill_ms,
@@ -1131,6 +1149,10 @@ fn owner_loop(
             let _ = req.reply.send(Err(e));
             break;
         }
+        let told = req.reply.clone();
+        live.profile_handle().set_launch_sink(Some(Box::new(move |ev| {
+            let _ = told.send(Ok(Event::Launch(Launch::of(ev))));
+        })));
         let served = match (req.route, load.mode, &draft_host) {
             (Route::K0, _, _) => {
                 serve_k0(&mut resident, (&mut kept, disk.as_mut()), &req, &embeds, &stops, &live, &lease).map_err(Fail::Device)
@@ -1163,6 +1185,7 @@ fn owner_loop(
                 "this Muse Glimmer Direct engine did not load that block verifier".into(),
             )),
         };
+        live.profile_handle().set_launch_sink(None);
         publish(&kept);
         // The request's last records are handed over before it is answered.
         let served = match (served, resident.tap_end()) {
@@ -1468,6 +1491,9 @@ fn pump(
                 }
             }
             Ok(Ok(Event::Tapped(rows))) => host.tapped(rows),
+            Ok(Ok(Event::Launch(l))) if host_err.is_none() => host.launch(l),
+            Ok(Ok(Event::Verifying(block))) if host_err.is_none() => host.verifying(&block),
+            Ok(Ok(Event::Launch(_) | Event::Verifying(_))) => {}
             Ok(Ok(Event::Pick(row, pos, tx))) => {
                 // A refused pick (a grammar with no way on, a lost link) fails
                 // the request, not the engine: the owner gets a stand-in token
@@ -1603,6 +1629,7 @@ impl Engine {
             route,
             pick: super::sample::Choice::new(p, rows.then(|| row_pick(&reply)))?,
             tap: p.insight.clone(),
+            shows: p.ghost.is_some(),
             stop: stop.clone(),
             reply,
         };
@@ -2111,7 +2138,7 @@ mod tests {
         let (reply, events) = mpsc::sync_channel::<Reply<Event>>(1);
         let stop = Arc::new(AtomicBool::new(false));
         let owner = thread::spawn(move || {
-            let mut wire = Wire { reply: &reply };
+            let mut wire = Wire { reply: &reply, shows: false };
             reply.send(Ok(Event::Token(5))).unwrap();
             assert_eq!(wire.call(Call::Anchor), Ok(None));
             let mut ids = [9; BLOCK];
@@ -2190,7 +2217,7 @@ mod tests {
         let (reply, events) = mpsc::sync_channel::<Reply<Event>>(1);
         let stop = AtomicBool::new(false);
         let owner = thread::spawn(move || {
-            let mut wire = Wire { reply: &reply };
+            let mut wire = Wire { reply: &reply, shows: false };
             reply.send(Ok(Event::Token(5))).unwrap();
             assert_eq!(wire.call(Call::SeedChain), Ok(None));
             assert!(wire
@@ -2217,7 +2244,7 @@ mod tests {
         let (reply, events) = mpsc::sync_channel::<Reply<Event>>(1);
         let stop = Arc::new(AtomicBool::new(false));
         let owner = thread::spawn(move || {
-            let mut wire = Wire { reply: &reply };
+            let mut wire = Wire { reply: &reply, shows: false };
             reply.send(Ok(Event::Token(5))).unwrap();
             let err = wire.call(Call::SeedChain).unwrap_err();
             reply.send(Ok(Event::Rejected(err))).unwrap();
@@ -2238,7 +2265,7 @@ mod tests {
             accepted: 0,
         };
         let owner = thread::spawn(move || {
-            let mut wire = Wire { reply: &reply };
+            let mut wire = Wire { reply: &reply, shows: false };
             reply.send(Ok(Event::Token(5))).unwrap();
             assert_eq!(wire.call(notice), Ok(None));
             // A later call is refused without reaching the failed host again.
@@ -2300,13 +2327,13 @@ mod tests {
     fn a_wire_without_a_host_fails_instead_of_blocking() {
         let (reply, events) = mpsc::sync_channel::<Reply<Event>>(1);
         drop(events);
-        let mut wire = Wire { reply: &reply };
+        let mut wire = Wire { reply: &reply, shows: false };
         assert!(wire.call(Call::Anchor).is_err());
         assert!(wire.call(Call::SeedChain).is_err());
         // An answer channel dropped unanswered is an error too.
         let (reply, events) = mpsc::sync_channel::<Reply<Event>>(1);
         let dropper = thread::spawn(move || drop(events.recv().unwrap()));
-        assert!(Wire { reply: &reply }.call(Call::SeedChain).is_err());
+        assert!(Wire { reply: &reply, shows: false }.call(Call::SeedChain).is_err());
         dropper.join().unwrap();
     }
 }

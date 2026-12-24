@@ -322,6 +322,8 @@ pub(super) fn serve_tap(
 /// The owner thread's view of the DFusion head.
 pub(super) trait Fusion {
     fn call(&mut self, call: Call) -> std::result::Result<Option<[i32; BLOCK]>, String>;
+    /// The next pass verifies this block: the last token, then its drafts.
+    fn verifying(&mut self, _block: &[i32; BLOCK]) {}
 }
 
 /// The device side of one block-verified request.
@@ -574,6 +576,7 @@ pub(super) fn decode(
                 t.charge(asked.elapsed());
             }
         }
+        fusion.verifying(&ids);
         let t1 = Instant::now();
         let mut block = [0u32; BLOCK];
         for (dst, &id) in block.iter_mut().zip(&ids) {

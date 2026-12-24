@@ -32,6 +32,9 @@ pub(super) struct Device {
     /// The context programs of a prompt tile wider than the drafter's own widths, one per
     /// [`SLICE`] of its rows.
     wide: Vec<(usize, Vec<ProgramSet>)>,
+    /// The whole drafter behind a step the lane shares with another, by the lane's rows of it, and
+    /// where it reads the tokens they predict.
+    shared: Vec<(usize, ProgramSet, Span)>,
     /// (`None`: the lanes of a load start from a state of zeros they keep)
     reset: Option<reset::Reset>,
     handles: Handles,
@@ -132,7 +135,7 @@ impl Plans {
     /// the weights, the activations and the taps.
     // TODO(rusty-bends-overhaul): no device writes another's own part, and what they share is
     // written by a program before that program reads it.
-    pub(super) fn prepare_lanes(&self, s: &mut Session<'_, '_>, owns: &[Span], pairs: &[Vec<Pair<'_>>]) -> Result<(Device, Vec<Device>)> {
+    pub(super) fn prepare_lanes(&self, s: &mut Session<'_, '_>, owns: &[Span], pairs: &[Vec<Pair<'_>>], shared: &[Pair<'_>]) -> Result<(Device, Vec<Device>)> {
         if owns.len() != pairs.len() + 1 || owns.iter().any(|o| o.bytes() != self.own_bytes()) {
             return Err("draft lanes without their own places".into());
         }
@@ -152,15 +155,25 @@ impl Plans {
             areas: areas.clone(),
             widths: Vec::new(),
             wide: Vec::new(),
+            shared: Vec::new(),
             reset: None,
             handles: Handles::new(),
         };
         let (staging, mut handles) = (device(owns[0]), Handles::new());
         let mut lanes = Vec::new();
-        for (&own, pairs) in owns[1..].iter().zip(pairs) {
+        for (lane, (&own, pairs)) in owns[1..].iter().zip(pairs).enumerate() {
             let mut dev = device(own);
             for p in self.networks.iter().filter(|p| !prompt_only(p.geometry.rows)) {
                 dev.widths.push(self.width(s, pairs, &mut handles, dev.mem, p, Need::Full)?);
+            }
+            for step in shared {
+                let t = step.plan.rows / super::super::super::planner::TWO_SLOT_LANES;
+                let p = self.networks.iter().find(|p| p.geometry.rows == t).ok_or("a shared step without its drafter")?;
+                let own = &pairs.iter().find(|v| v.plan.rows == t).ok_or("width drift")?.bindings;
+                let rows = Some(drafter::Slice { bindings: &step.bindings, row: lane as u64 * t });
+                let program = drafter::prepare(s.s, &self.images, &mut handles, p, own, rows, dev.mem, Mode::Full)
+                    .map_err(|e| format!("draft of lane {lane} behind the shared T{t} step: {e}"))?;
+                dev.shared.push((t as usize, program, step.bindings.tensor(&format!("s{lane}_tokens"), false)?));
             }
             dev.verify(s)?;
             lanes.push(dev);
@@ -199,6 +212,7 @@ impl Plans {
             clear,
             widths,
             wide: Vec::new(),
+            shared: Vec::new(),
             reset: Some(reset),
             handles,
         };
@@ -377,7 +391,7 @@ impl Device {
         for p in self.widths.iter().flat_map(Width::programs) {
             s.s.verify_program(&p.dag)?;
         }
-        for c in self.wide.iter().flat_map(|(_, slices)| slices) {
+        for c in self.wide.iter().flat_map(|(_, slices)| slices).chain(self.shared.iter().map(|(_, p, _)| p)) {
             s.s.verify_program(&c.dag)?;
         }
         Ok(())
@@ -449,6 +463,7 @@ impl Device {
         &self,
         s: &mut Session<'_, '_>,
         v: &Width,
+        tokens: Span,
         l: &Lane,
         r: &Reply,
         n: usize,
@@ -463,7 +478,7 @@ impl Device {
         // drained the verifier, including its greedy accept, before rebinding.
         if r.repicked {
             s.lease.verify()?;
-            s.buf.put(s.s, v.at("tokens")?, &ids(&r.tokens))?;
+            s.buf.put(s.s, tokens, &ids(&r.tokens))?;
         }
         if prime || r.repicked {
             s.buf.put(s.s, v.at("a_out")?, &control(n - 1)?)?;
@@ -490,6 +505,8 @@ impl Device {
         n: usize,
         prime: bool,
         context_only: bool,
+        // the rows are a lane's of a step it shared with another
+        shared: bool,
     ) -> Result<Vec<i32>> {
         let t = r.tokens.len();
         if t > SLICE as usize {
@@ -500,12 +517,17 @@ impl Device {
             return Ok(Vec::new());
         }
         let v = self.width(t)?;
-        self.before(s, v, l, r, n, prime)?;
+        // TODO(rusty-bends-overhaul): a corrected token is written where the program that runs reads it.
+        let behind = self.shared.iter().find(|(rows, ..)| shared && *rows == t);
+        if shared && behind.is_none() {
+            return Err("no drafter behind this shared step".into());
+        }
+        self.before(s, v, behind.map_or(v.at("tokens")?, |(.., at)| *at), l, r, n, prime)?;
         if context_only {
             self.run(s, v.context.as_ref().ok_or("a lane's drafter reads no prompt")?)?;
             return Ok(Vec::new());
         }
-        self.run(s, v.all.as_ref().ok_or("the staging drafts nothing")?)?;
+        self.run(s, behind.map(|(_, p, _)| p).or(v.all.as_ref()).ok_or("the staging drafts nothing")?)?;
         let next = words(&self.get(s, v.at("next_ids")?)?)?;
         let anchor = r.tokens[n - 1];
         if next.len() != 8

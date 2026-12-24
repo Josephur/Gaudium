@@ -473,24 +473,25 @@ impl Q4B2SpecRunner {
             }
 
             let step = plan.step;
-            let w = step.slot_rows() as usize;
             let total_rows = step.total_rows() as usize;
             let staging = self
                 .target_state
                 .stage_step(step, [&plan.input_ids[0], &plan.input_ids[1]])?;
 
             let mut ple_bytes = vec![0u8; 2 * HIDDEN * total_rows];
-            for j in 0..LANES {
-                let ctx = if matches!(plan.roles[j], SlotRole::Idle) {
-                    &idle_ple
-                } else {
-                    &ple_ctxs[j]
-                };
-                let dst = &mut ple_bytes[j * w * 2 * HIDDEN..(j + 1) * w * 2 * HIDDEN];
-                self.ple.tables[0]
-                    .1
-                    .lookup_bf16_bytes(ctx, &plan.input_ids[j], dst)?;
-            }
+            let ple_inputs: Vec<(&PleContext, &[i32])> = (0..LANES)
+                .map(|j| {
+                    let ctx = if matches!(plan.roles[j], SlotRole::Idle) {
+                        &idle_ple
+                    } else {
+                        &ple_ctxs[j]
+                    };
+                    (ctx, plan.input_ids[j].as_slice())
+                })
+                .collect();
+            self.ple.tables[0]
+                .1
+                .lookup_batch_bf16_bytes(&ple_inputs, &mut ple_bytes)?;
             super::super::super::super::finite(&[&ple_bytes])?;
 
             let odd = self.target_state.odd();

@@ -26,6 +26,9 @@
 //  RoPE (x cos + rotate_half(x) sin): channel i of the first half pairs with channel i + 64 NV of the second: vector b with vector
 //  b + NV / 2, lane by lane. The tables hold RV <= NV / 2 vector pairs; pairs beyond RV are not rotated (proportional RoPE of the
 //  global layers: 64 of 256 pairs; a table lane of an unrotated channel inside a rotated vector holds cos 1, sin 0).
+//  -DKV8 builds (FP8 K/V of the global layers): qb, kcache and vcache are fp8_143, a byte an element in the same places, but V rows
+//                follow the FP8 softmax's order (VPAIR8 inside each 256-row block). One more input after the cursor: kv8 f32 {32}, the
+//                layer's scale table, whose q, K and V multipliers the rows take in f32. A row is rounded to bf16, then to FP8.
 //  scalars: T, coff (positions are cursor[0] + coff + t), nch, C, NKV, GQ, NV, RV, ring.   index space: NH + NKV points (q heads, then kv heads)
 #define WRA MkWrA(0b11, 0b11, 0b11, 0b11)
 #define MOVDG_ALL(a, s0, s1, s2, s3, inc) v_f32_mov_dual_group_all_b((a), 0xFFFFFFFF, s0, s1, s2, s3, WRA, (inc))
@@ -36,6 +39,24 @@
 static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsigned char)s; return ((src & 7) | ((src >> 3) << 5)) | 0x80; }
 #define VPERM(j) (((j) & ~127) + ((((j) & 127) < 64) ? 2 * ((j) & 127) : 2 * (((j) & 127) - 64) + 1))
 
+#ifdef KV8
+#ifdef VRAW
+#error "ga_prep -DKV8 has no build without a value norm"
+#endif
+#include "f8_row.h"
+#define VROW(j) VPAIR8(j)
+#define KV8_IN tensor kv8,
+__local__ bfloat128 RB[4];   // one scaled row in bf16, block by block
+// blocks 2 j and 2 j + 1 are one FP8 vector
+#define ROW_ST(b_, x_) RB[b_] = (x_);
+#define ROW_OUT(c_, t_) for (int j = 0; j < HV; ++j) { (c_)[0] = 256 * j; F8_ROW(c_, t_, RB[2 * j], RB[2 * j + 1]) }
+#define SCALED(x_, m_) ((x_) * (m_))
+#else
+#define VROW(j) VPERM(j)
+#define KV8_IN
+#define SCALED(x_, m_) (x_)
+#endif
+
 __local__ float64 XB[8];   // one head row in f32: block b -> XB[2 b] (v1), XB[2 b + 1] (v2); NV <= 4
 __local__ float64 WB[8];   // the head kind's norm weight, same layout
 #if !defined(KEQV) && !defined(VRAW)
@@ -43,10 +64,10 @@ __local__ float64 VB[8];   // the v row
 #endif
 
 #ifdef KEQV
-void main(tensor q, tensor k, tensor qn_w, tensor kn_w, tensor rope_c, tensor rope_s, tensor cursor,
+void main(tensor q, tensor k, tensor qn_w, tensor kn_w, tensor rope_c, tensor rope_s, tensor cursor, KV8_IN
           tensor qb, tensor kcache, tensor vcache, int T, int coff, int nch, int C, int NKV, int GQ, int NV, int RV, int ring)
 #else
-void main(tensor q, tensor k, tensor v, tensor qn_w, tensor kn_w, tensor rope_c, tensor rope_s, tensor cursor,
+void main(tensor q, tensor k, tensor v, tensor qn_w, tensor kn_w, tensor rope_c, tensor rope_s, tensor cursor, KV8_IN
           tensor qb, tensor kcache, tensor vcache, int T, int coff, int nch, int C, int NKV, int GQ, int NV, int RV, int ring)
 #endif
 {
@@ -59,6 +80,9 @@ void main(tensor q, tensor k, tensor v, tensor qn_w, tensor kn_w, tensor rope_c,
     const float eps = 1e-6f, inv_n = 1.0f / (128.0f * (float)NV);
     int5 zc = {0, 0, 0, 0, 0};
     const int cur = s_i32_ld_g(gen_addr(zc, cursor)) + coff;
+#ifdef KV8
+    const float qmul = KV8_AT(KV8_Q, kv8), kmul = KV8_AT(KV8_K, kv8), vmul = KV8_AT(KV8_V, kv8);
+#endif
     for (int i = idx[0]; i < idx[0] + isz[0]; ++i) {
         const int is_q = (i < NH);
         const int h = is_q ? i : i - NH;
@@ -83,12 +107,19 @@ void main(tensor q, tensor k, tensor v, tensor qn_w, tensor kn_w, tensor rope_c,
             if (!is_q) {
                 if (ring) { pin = pos & (C - 1); batch = h; }
                 else { const int chk = pos / C; pin = pos - chk * C; batch = chk * NKV + h; }
-                const int vrow = VPERM(pin);
+                const int vrow = VROW(pin);
 #ifdef KEQV
                 for (int b = 0; b < NV; ++b) {   // V = the unweighted norm of the k row
-                    float128 o; o.v1 = XB[2 * b] * r; o.v2 = XB[2 * b + 1] * r;
+                    float128 o; o.v1 = SCALED(XB[2 * b] * r, vmul); o.v2 = SCALED(XB[2 * b + 1] * r, vmul);
+#ifdef KV8
+                    ROW_ST(b, v_convert_f32_to_bf16_all_b(o))
+#else
                     int5 vo = {128 * b, vrow, batch, 0, 0}; v_bf16_st_tnsr(vo, vcache, v_convert_f32_to_bf16_all_b(o));
+#endif
                 }
+#ifdef KV8
+                int5 vo = {0, vrow, batch, 0, 0}; ROW_OUT(vo, vcache)
+#endif
 #elif defined(VRAW)
                 for (int b = 0; b < NV; ++b) {   // V = the v rows as they are (a layer without a value norm)
                     int5 xc = {128 * (NV * h + b), t, 0, 0, 0};
@@ -104,9 +135,16 @@ void main(tensor q, tensor k, tensor v, tensor qn_w, tensor kn_w, tensor rope_c,
                 }
                 const float64 rv = v_rsqrt_f32(REDUCE64(accv, P8, P4, P2, P1) * inv_n + eps);
                 for (int b = 0; b < NV; ++b) {
-                    float128 o; o.v1 = VB[2 * b] * rv; o.v2 = VB[2 * b + 1] * rv;
+                    float128 o; o.v1 = SCALED(VB[2 * b] * rv, vmul); o.v2 = SCALED(VB[2 * b + 1] * rv, vmul);
+#ifdef KV8
+                    ROW_ST(b, v_convert_f32_to_bf16_all_b(o))
+#else
                     int5 vo = {128 * b, vrow, batch, 0, 0}; v_bf16_st_tnsr(vo, vcache, v_convert_f32_to_bf16_all_b(o));
+#endif
                 }
+#ifdef KV8
+                int5 vo = {0, vrow, batch, 0, 0}; ROW_OUT(vo, vcache)
+#endif
 #endif
             }
             for (int b = 0; b < HV; ++b) {   // vector pair (b, b + HV): weight, rotation, store
@@ -121,9 +159,15 @@ void main(tensor q, tensor k, tensor v, tensor qn_w, tensor kn_w, tensor rope_c,
                     const float64 na2 = a2 * C2 - b2 * S2, nb2 = b2 * C2 + a2 * S2;
                     a1 = na1; b1 = nb1; a2 = na2; b2 = nb2;
                 }
-                float128 oa; oa.v1 = a1; oa.v2 = a2;
-                float128 ob; ob.v1 = b1; ob.v2 = b2;
+#ifdef KV8
+                const float mul = is_q ? qmul : kmul;
+#endif
+                float128 oa; oa.v1 = SCALED(a1, mul); oa.v2 = SCALED(a2, mul);
+                float128 ob; ob.v1 = SCALED(b1, mul); ob.v2 = SCALED(b2, mul);
                 const bfloat128 A = v_convert_f32_to_bf16_all_b(oa), B = v_convert_f32_to_bf16_all_b(ob);
+#ifdef KV8
+                ROW_ST(b, A) ROW_ST(b + HV, B)
+#else
                 if (is_q) {
                     for (int ch = 0; ch < nch; ++ch) {
                         int5 oc = {128 * b, (h % GQ) * T + t, ch * NKV + (h / GQ), 0, 0};
@@ -133,7 +177,13 @@ void main(tensor q, tensor k, tensor v, tensor qn_w, tensor kn_w, tensor rope_c,
                     int5 kc = {128 * b, pin, batch, 0, 0};
                     v_bf16_st_tnsr(kc, kcache, A); kc[0] = 128 * (b + HV); v_bf16_st_tnsr(kc, kcache, B);
                 }
+#endif
             }
+#ifdef KV8
+            if (is_q) {
+                for (int ch = 0; ch < nch; ++ch) { int5 oc = {0, (h % GQ) * T + t, ch * NKV + (h / GQ), 0, 0}; ROW_OUT(oc, qb) }
+            } else { int5 kc = {0, pin, batch, 0, 0}; ROW_OUT(kc, kcache) }
+#endif
         }
     }
 }

@@ -866,7 +866,11 @@ Serve options:
                         planned for the longest clip this allows; it needs the model's
                         image path
   --ple-tier <SPEC>       Qwen4 PLE storage across HBM, RAM and NVMe (default auto).
-  --model-ple-tier <id=SPEC>  PLE storage override for one served model.
+                        On Direct Qwen4 (one lane or batched), loads into host RAM in
+                        the background after ready (respecting cgroup/host memory and
+                        --cache-ram), with parallel disk reads for uncached rows; HBM
+                        tiers are refused before opening the card.
+  --model-ple-tier <id=SPEC>  PLE storage override for one served model (Wave or Direct Qwen4).
   --model-vision <id=N|off|host[:N]>  The vision tower of model <id> instead of the
                         options above: its largest image in patches on the card, off for
                         text only, or host (optional :N patch cap) to run the image path
@@ -879,10 +883,10 @@ Serve options:
   --vision-host-mb <N>  Host RAM budget in MiB for one host-vision image encode (default:
                         0 = automatic against available host/cgroup memory minus reserve;
                         images exceeding the budget are refused with HTTP 400)
-  --vdec <mode>         Hardware media decoder routing: auto (default), cpu, or gaudi2
-                        (Direct models use the card's decoder cores without a library;
-                        other models need libhvldec.so, whose path GAUDIUM_VDEC_LIB
-                        overrides; without either, media is decoded on the CPU)
+  --vdec <mode>         Who decodes media: cpu (default: pictures; MP4 videos are refused),
+                        auto (MP4 videos on the card) or gaudi2 (baseline JPEGs too).
+                        A damaged video can make the card reset. Direct models drive the
+                        decoder cores themselves, others need libhvldec.so (GAUDIUM_VDEC_LIB)
   --vdec-pool <SIZE>    Total split VDEC surface buffer pool across HBM and host RAM
                         (e.g. 512M, 2G, 16G; default: 512M)
   --vdec-split <h,r>    HBM vs host-RAM weight split for the VDEC pool (e.g. 0,1 for
@@ -899,7 +903,8 @@ Serve options:
                         hybrids, K=0, DSpine or DFlash2; its K=0 stream is the reference of its
                         drafter. fp8 uses <model_dir>-gaudium-pc/kv_scales.txt when present
                         or falls back to analytical Cauchy-Schwarz bounds. A Direct
-                        Qwen3.8 owner takes fp8 from 8192 positions, and no table
+                        Qwen3.8 owner takes fp8 from 8192 positions, and no table.
+                        Gemma 4 Direct takes fp8 for its global layers, and no table
   --kv-scales <id=file> K/V calibration of model <id>: path or 'auto' for calibration-free
                         analytical bounds (default: <model_dir>-gaudium-pc/kv_scales.txt
                         if present, else analytical)
@@ -1445,12 +1450,11 @@ Generate options:
                         is read alone, at every --embed-batch; NIC taps do not apply.
                         Images and videos are embedded too where the checkpoint has
                         a vision tower (--no-vision: text only).
-                        Qwen3.6-35B-A3B so far answers text on one lane, without a
+                        Qwen3.6-35B-A3B answers text and images on one lane, without a
                         drafter or with its DFlash2 drafter in BF16 (--spec dflash2
                         --draft-model DIR, seven drafts a step). It runs in BF16 or,
                         with --precision fp8 and such a table, with FP8 weights over
                         BF16 KV: any context that is a multiple of 4096 up to 262144.
-                        A server needs --no-vision or --model-vision <id>=off for it.
                         For Qwen3.8-27B:
                         Use BF16 or FP8 with BF16 KV and head. A single lane
                         supports any context that is a multiple of 4096 up to
@@ -1476,6 +1480,8 @@ Generate options:
   --direct-nic <dir>    Staged Direct NIC profile for radar, mind reader or
                         observatory on every Direct backend that runs the stock
                         compute firmware (--q3-direct, --mg-direct, --g4-direct).
+                        Qwen3.6-35B-A3B takes them from
+                        GAUDIUM_DIRECT_ROUTED_PROFILE instead.
                         With no taps,
                         just verify the profile. Without a profile, use stock NICs.
                         Qwen4 Direct has its own profile (--q4-direct-nic): it
@@ -1511,8 +1517,8 @@ Generate options:
                         guarded reports. The default is reports with the token
                         plan. With another plan or a diagnostic option it is the
                         original Compact image.
-  --q4-direct-model <id> With --serve, select a Direct alias (BF16; one lane
-                        also converts to fp8 or hybrid-moe-fp8). Repeatable.
+  --q4-direct-model <id> With --serve, select a Direct alias (BF16, or
+                        converted to fp8 or hybrid-moe-fp8). Repeatable.
                         BF16 is the default. FP8's perplexity is 2.9 % above
                         BF16's (experts only: 0.7 %).
                         Use reports and token. Supply a staged --q4-direct-nic
@@ -1520,10 +1526,11 @@ Generate options:
                         adaptive DFlash2. With --dfusion-file, one lane and no
                         external drafter the seed uses K=7 by default.
                         Without either every request runs at K=0.
-                        Logprobs use K=0 on one lane. --parallel runs 2 to 64 BF16
+                        Logprobs use K=0 on one lane. --parallel runs 2 to 64
                         lanes of up to the native context. Without a drafter they
-                        share a step of one row each. With one they take turns,
-                        each with its own drafts. They read a prompt in the tiles of
+                        share a step of one row each. With one, each has its own
+                        drafts: two lanes share a step of up to four rows each,
+                        more take turns. They read a prompt in the tiles of
                         one lane, with a decode step of the other lanes after each,
                         and keep up to three prompt positions a lane (--prefix-cache),
                         as the lanes of --q3-direct-model do. A context that does not
@@ -1569,15 +1576,17 @@ Generate options:
                         of its own (0.1 GiB each, multiples of 512 tokens), as the
                         lanes of --q3-direct-model do.
   --g4-direct <H6>      Direct-SCAL for Gemma 4 text checkpoints on Linux x86-64
-                        (--generate first). One lane, BF16 K/V and readout, BF16
-                        weights or, with --precision fp8, FP8 projections and MLP
-                        (needs a table by --fp8-calibrate --g4-direct),
+                        (--generate first). One lane, BF16 readout, BF16 weights or,
+                        with --precision fp8, FP8 projections and MLP (needs a table
+                        by --fp8-calibrate --g4-direct), BF16 K/V or, with --kv-cache
+                        fp8, FP8 K/V in the global layers (the sliding windows stay
+                        BF16; it needs no table),
                         greedy or sampled, alone or with the size's own -assistant
                         drafter (--spec assistant --draft-model <dir>, --draft-k; in
                         --serve --draft-model <id=dir>). --max-ctx is a multiple of 4096 up to
                         the model's max_position_embeddings; a context the card does
                         not hold is refused with the plan's byte counts. Block drafters
-                        and FP8 K/V are refused for now on every size. E2B, E4B and
+                        are refused for now on every size. E2B, E4B and
                         31B take images through their vision tower (0.6 GiB of HBM on
                         E2B and E4B, 1.6 GiB on 31B; --no-vision leaves it out), E2B
                         and E4B audio clips through their audio encoder (0.75 GiB;
@@ -2022,7 +2031,9 @@ Generate options:
                         experts; refused on other families and with --fp8-calibrate).
                         A Gemma 4 model given --fp8-act runs FP8 under auto
   --ple-tier <SPEC>       Qwen4 PLE storage: auto, hbm, ram, nvme or a comma-separated
-                         split such as hbm:20%,ram:50%,nvme or hbm:8g,ram:16g,nvme.
+                        split such as hbm:20%,ram:50%,nvme or ram:16g,nvme. On Direct
+                        Qwen4, auto/ram/nvme load in the background after ready with
+                        parallel disk reads for uncached rows; HBM tiers are refused.
   --lm-head <p>         Readout-matrix (lm_head) precision: bf16 (default), fp8 (opt-in:
                         fp8_143 codes with one power-of-two scale per vocabulary row, read
                         by an FP8 GEMM: half the matrix's HBM and bytes read per step) or
@@ -2044,6 +2055,8 @@ Generate options:
                         reference of its speculation; prefill runs 256-row tiles.
                         A Direct Qwen3.8 owner takes fp8 from 8192 positions, without
                         a table, and keeps its 512-row prompt tiles
+                        Gemma 4 Direct takes fp8 for its global layers, without a table;
+                        its sliding rings stay BF16
   --kv-scales <file>    K/V calibration table path for --kv-cache fp8, or 'auto' to force
                         calibration-free analytical Cauchy-Schwarz V bounds (default:
                         <model_dir>-gaudium-pc/kv_scales.txt if present, else analytical)

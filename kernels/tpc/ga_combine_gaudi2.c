@@ -10,6 +10,8 @@
 //  h = GQ g + hl of row r = hl T + t at channels 64 GA_NV2 h, natural channel order.   scalars: nch, T, GQ, G
 //  -DCORE -DFP8: core is fp8, the output above times the power of two sc[cidx] (sc f32 {64}, the layer's factors, read behind stats),
 //  rounded half to even and clipped.   scalars: nch, T, GQ, G, cidx
+//  -DOCTAVES: m counts whole octaves (attn_softmax8), so w_ch = 2^(m_ch - max m) is exact, and 0 from 127 octaves down.
+//  -DHALVES: the partials come in halves of 256 channels (ga_halves): ao_part f32 {256, GQ T, GA_NV2 / 4 G nch}, channels 256 j.. of batch b in batch GA_NV2 / 4 b + j.
 #ifndef GA_NV2
 #define GA_NV2 4
 #endif
@@ -22,6 +24,20 @@
     _p = v_f32_mac_b(_p, _r, (float64)1.0f, 0, 1, 0); \
     int64 _n = v_i32_shl_b(v_convert_f32_to_i32_b(_z, SW_RHNE, 0, 1, 0), 23, 0, 0, 1, 0); \
     int64 _b = v_i32_add_b(*(int64*)&_p, _n, 0, 0, 1, 0); *(float64*)&_b; })
+#ifdef OCTAVES
+#define WEIGHT(x_) ({ const int64 _n = v_convert_f32_to_i32_b(v_f32_max_b((x_), -127.f), SW_RHNE); (float64)(v_i32_shl_b(_n, 23) + 0x3f800000); })
+#else
+#define WEIGHT(x_) EXPD(x_)
+#endif
+#ifdef HALVES
+#define FIRST_HALF(b_) (2 * (b_))
+#define SECOND_HALF ac[2] += 1;
+#define LO 0
+#else
+#define FIRST_HALF(b_) (b_)
+#define SECOND_HALF
+#define LO 256
+#endif
 
 #ifdef FP8
 #define PAIR(lo_, hi_) ({ float128 _o; _o.v1 = (lo_) * inv; _o.v2 = (hi_) * inv; v_convert_f32_to_bf16_all_b(_o); })
@@ -59,17 +75,17 @@ void main(tensor ao_part, tensor stats, tensor ao, int nch)
                 const int b = ch * G + g;
                 int5 sc = {0, 0, row, b, 0};
                 float64 m = v_f32_ld_tnsr_b(sc, stats); sc[1] = 1; float64 s = v_f32_ld_tnsr_b(sc, stats);
-                float64 w = EXPD(m - M);
+                float64 w = WEIGHT(m - M);
                 S = S + w * s;
-                int5 ac = {0, row, b, 0, 0};
+                int5 ac = {0, row, FIRST_HALF(b), 0, 0};
                 o0 = o0 + w * v_f32_ld_tnsr_b(ac, ao_part); ac[0] = 64;
                 o1 = o1 + w * v_f32_ld_tnsr_b(ac, ao_part); ac[0] = 128;
                 o2 = o2 + w * v_f32_ld_tnsr_b(ac, ao_part); ac[0] = 192;
                 o3 = o3 + w * v_f32_ld_tnsr_b(ac, ao_part);
 #if GA_NV2 == 8
-                ac[0] = 256; o4 = o4 + w * v_f32_ld_tnsr_b(ac, ao_part); ac[0] = 320;
-                o5 = o5 + w * v_f32_ld_tnsr_b(ac, ao_part); ac[0] = 384;
-                o6 = o6 + w * v_f32_ld_tnsr_b(ac, ao_part); ac[0] = 448;
+                SECOND_HALF ac[0] = LO; o4 = o4 + w * v_f32_ld_tnsr_b(ac, ao_part); ac[0] = LO + 64;
+                o5 = o5 + w * v_f32_ld_tnsr_b(ac, ao_part); ac[0] = LO + 128;
+                o6 = o6 + w * v_f32_ld_tnsr_b(ac, ao_part); ac[0] = LO + 192;
                 o7 = o7 + w * v_f32_ld_tnsr_b(ac, ao_part);
 #endif
             }

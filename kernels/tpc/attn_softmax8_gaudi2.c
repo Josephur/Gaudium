@@ -18,6 +18,19 @@
 //  index space 2-D: dim0 = R, dim1 = B.   scalars: T, nch, coff, pbase (key position of the node's first chunk)
 // -DRING: the keys are the slots of a sliding window's ring, C == ring, and the scalars T, coff, window, ring, as attn_softmax16_ring
 //      takes them; row r stands at position cursor + coff + r % T and sees the window that ends there. The arithmetic is the same.
+// -DTABLE: the scores are the sums of FP8 q x FP8 K, and kv8 f32 {32} behind the cursor holds what undoes the multipliers
+//      (core/kv_cache.rs, Kv8Layer::octaves): entry 16 the octaves of a score of 1, entry 17 twice the multiplier of V, for the
+//      statistic [1], so that the merge divides by it. Both are powers of two, so the weights are those of the unscaled scores.
+#ifdef TABLE
+#include "f8_row.h"
+#define UNIT8 unit8
+#define UNIT unit
+#define LOW -1e30f
+#else
+#define UNIT8 0.015625f
+#define UNIT 0.001953125f
+#define LOW -3.0e38f
+#endif
 #define WRA MkWrA(0b11, 0b11, 0b11, 0b11)
 #define F_(x_) ((float64)(x_))
 #define H_(x_) ((bfloat128)(x_))
@@ -42,17 +55,22 @@
 
 // c of rows A, B from their maxima cm, and their references into the statistics; a row that sees no key gets weights 0 and n = -1e30.
 // The reference is read back from c, so the two agree even where BF16 cannot hold every multiple of 8 (past 256 octaves).
-#define OCT(m_) v_f32_mac_b(v_f32_nearbyint_b(v_f32_mac_b((m_), 0.001953125f, (float64)-0.875f), SW_RU), -8.f, (float64)248.f)
+#define OCT(m_) v_f32_mac_b(v_f32_nearbyint_b(v_f32_mac_b((m_), UNIT, (float64)-0.875f), SW_RU), -8.f, (float64)248.f)
 #define REFS(ra_, rb_, SOME_) { bfloat128 _u, _v; float128 _m = v_convert_bf16_to_f32_all_b(cm); \
     _m.v1 = OCT(_m.v1); _m.v2 = OCT(_m.v2); \
     const bfloat128 _c = v_convert_f32_to_bf16_all_b(_m, SW_RD); \
     cA = v_bf16_shuffle_b(_c, PA, 0, _u); cB = v_bf16_shuffle_b(_c, PB, 0, _v); \
     const float128 _k = v_convert_bf16_to_f32_all_b(_c); \
     float64 _s = v_f32_mac_b(_k.v1, -0.125f, (float64)31.f), _t = v_f32_mac_b(_k.v2, -0.125f, (float64)31.f); \
-    if (SOME_ && NV(ra_) <= 0) { cA = -3.0e38f; _s = -1e30f; } \
-    if (SOME_ && NV(rb_) <= 0) { cB = -3.0e38f; _t = -1e30f; } \
+    if (SOME_ && NV(ra_) <= 0) { cA = LOW; _s = -1e30f; } \
+    if (SOME_ && NV(rb_) <= 0) { cB = LOW; _t = -1e30f; } \
     int5 _at = {0, 0, (ra_), b, 0}, _bt = {0, 0, (rb_), b, 0}; v_f32_st_tnsr(_at, stats, _s); v_f32_st_tnsr(_bt, stats, _t); }
-#define PUTSUMS(ra_, rb_) { float64 _u, _v; const float64 _t = ROWSUM(sA, sB); int5 _at = {0, 1, (ra_), b, 0}, _bt = {0, 1, (rb_), b, 0}; \
+#ifdef TABLE
+#define SUMS ROWSUM(sA, sB) * vmul
+#else
+#define SUMS ROWSUM(sA, sB)
+#endif
+#define PUTSUMS(ra_, rb_) { float64 _u, _v; const float64 _t = SUMS; int5 _at = {0, 1, (ra_), b, 0}, _bt = {0, 1, (rb_), b, 0}; \
     v_f32_st_tnsr(_at, stats, GRP(_t, 0, 0, 0, 0, _u)); v_f32_st_tnsr(_bt, stats, GRP(_t, 2, 2, 2, 2, _v)); }
 
 __local__ bfloat128 XS[136];   // two pairs of rows of up to 4096 scores; a pair's last block looks 8 vectors ahead
@@ -65,10 +83,10 @@ __local__ bfloat128 XS[136];   // two pairs of rows of up to 4096 scores; a pair
     p4 = X_[q_ + 32]; p5 = X_[q_ + 33]; p6 = X_[q_ + 34]; p7 = X_[q_ + 35]; }
 #define EXPS(ra_, rb_, j_) \
     bfloat256 z0, z1, z2, z3; \
-    z0.v1 = v_bf16_madd_b(p0, 0.015625f, cA); z0.v2 = v_bf16_madd_b(p1, 0.015625f, cA); \
-    z1.v1 = v_bf16_madd_b(p2, 0.015625f, cA); z1.v2 = v_bf16_madd_b(p3, 0.015625f, cA); \
-    z2.v1 = v_bf16_madd_b(p4, 0.015625f, cB); z2.v2 = v_bf16_madd_b(p5, 0.015625f, cB); \
-    z3.v1 = v_bf16_madd_b(p6, 0.015625f, cB); z3.v2 = v_bf16_madd_b(p7, 0.015625f, cB);
+    z0.v1 = v_bf16_madd_b(p0, UNIT8, cA); z0.v2 = v_bf16_madd_b(p1, UNIT8, cA); \
+    z1.v1 = v_bf16_madd_b(p2, UNIT8, cA); z1.v2 = v_bf16_madd_b(p3, UNIT8, cA); \
+    z2.v1 = v_bf16_madd_b(p4, UNIT8, cB); z2.v2 = v_bf16_madd_b(p5, UNIT8, cB); \
+    z3.v1 = v_bf16_madd_b(p6, UNIT8, cB); z3.v2 = v_bf16_madd_b(p7, UNIT8, cB);
 #define CODES(ra_, rb_, j_) { \
     const uchar256 y0 = v_convert_bf16_to_u8_all_b(z0, SW_RHNE), y1 = v_convert_bf16_to_u8_all_b(z1, SW_RHNE); \
     const uchar256 y2 = v_convert_bf16_to_u8_all_b(z2, SW_RHNE), y3 = v_convert_bf16_to_u8_all_b(z3, SW_RHNE); \
@@ -141,6 +159,8 @@ __local__ bfloat128 XS[136];   // two pairs of rows of up to 4096 scores; a pair
 
 #ifdef RING
 void main(tensor scores, tensor cursor, tensor P, tensor stats, int T, int coff, int window, int ring)
+#elif defined(TABLE)
+void main(tensor scores, tensor cursor, tensor kv8, tensor P, tensor stats, int T, int nch, int coff, int pbase)
 #else
 void main(tensor scores, tensor cursor, tensor P, tensor stats, int T, int nch, int coff, int pbase)
 #endif
@@ -152,13 +172,17 @@ void main(tensor scores, tensor cursor, tensor P, tensor stats, int T, int nch, 
     const uchar256 PE = q16 ^ 1, PO = q16 ^ 129, P8 = q7 ^ 32, P4 = q7 ^ 4, P12 = q7 ^ 36, P2 = q7 ^ 2, P1 = q7 ^ 1, P3 = q7 ^ 3;
     const uchar256 PA = ((lid8 >> 1) & 14) | h32 | 128, PB = PA | 1;
     const short128 lane = (short128)read_lane_id_2b_b();
-    const bfloat128 low = -3.0e38f;
+    const bfloat128 low = LOW;
     const short128 none = (short128)low;
     const minifloat256 hf = (minifloat256)(uchar256)0x30;   // 0.5
     const int C = get_dim_size(scores, 0);
     int5 zc = {0, 0, 0, 0, 0};
     const int cur = s_i32_ld_g(gen_addr(zc, cursor)) + coff;
     const int row1 = idx[0] + isz[0];
+#ifdef TABLE
+    const float unit = KV8_AT(KV8_SCORE, kv8), vmul = KV8_AT(KV8_STATS, kv8);
+    const bfloat128 unit8 = 8.f * unit;
+#endif
 #ifndef RING
     const int G = get_dim_size(scores, 2) / nch;
 #endif

@@ -524,9 +524,38 @@ impl Kv8Layer {
         }
         let ev = kv8_min4(ev[0], ev[1], ev[2], ev[3]);
         let ep = kv8_fit(field_of(1.0)?, FP8_TOP, MARGIN_EXACT, CAP_FIELD);
+        Self::of([eq, ek, ev, ep], 1.0 / root)
+    }
+
+    /// The multipliers of a layer whose q, K and V rows all leave an RMSNorm of `head_dim` channels:
+    /// the norms bound every value (module docs), so nothing is calibrated. `weights` are the
+    /// largest magnitudes of the three norms' weights (1 for a norm without weights), `scale` is the
+    /// attention scale (a power of two), and heads may be two FP8 vectors wide.
+    // TODO(rusty-bends-overhaul): every |x| <= sqrt(head_dim) max|w| times its multiplier is at most
+    // 240, the format's largest value, so no q, K or V of such a layer is clipped.
+    pub fn normed(weights: [f32; 3], head_dim: u64, scale: f32) -> Result<Self, String> {
+        if head_dim != KV8_ROW && head_dim != 2 * KV8_ROW {
+            return Err(format!("FP8 K/V needs heads of {KV8_ROW} or {} channels, not {head_dim}", 2 * KV8_ROW));
+        }
+        let root = (head_dim as f32).sqrt();
+        let fit = |x: f32, margin| Ok::<_, String>(kv8_fit(field_of(x)?, FP8_TOP, margin, CAP_FIELD));
+        let [q, k, v] = weights;
+        Self::of([fit(q * root * scale, MARGIN_BOUND)?, fit(k * root, MARGIN_BOUND)?, fit(v * root, MARGIN_BOUND)?, fit(1.0, MARGIN_EXACT)?], scale)
+    }
+
+    /// The same layer for the softmax that counts its scores in octaves (`attn_softmax8 -DTABLE`): q
+    /// takes the factor `log2 e / 2`, which keeps it inside the format, so an octave stays a power of
+    /// two of a score, and the statistics carry twice the multiplier of V.
+    // TODO(rusty-bends-overhaul): the table's unit and statistic are powers of two, and no q grows.
+    pub fn octaves(self) -> Self {
+        Self { q: self.q * (std::f32::consts::LOG2_E / 2.0), score: 2.0 * self.score, stats: 2.0 * self.v, ..self }
+    }
+
+    /// The table of the exponent fields of q (with the attention scale in it), K, V and P.
+    fn of([eq, ek, ev, ep]: [u64; 4], scale: f32) -> Result<Self, String> {
         let (mq, mk, mv, mp) = (pow2_of(eq)?, pow2_of(ek)?, pow2_of(ev)?, pow2_of(ep)?);
         let l = Self {
-            q: mq / root,
+            q: mq * scale,
             k: mk,
             v: mv,
             p: mp,
@@ -639,6 +668,32 @@ mod tests {
         assert!(check_engine_setting_taken(true, false, KvDtype::KvFp8, "Inkling 2").is_ok());
         assert!(check_engine_setting_taken(true, false, KvDtype::KvK8v4, "Inkling 2").is_err());
         assert!(check_engine_setting_taken(true, true, KvDtype::KvK8v4, "Qwen3.5").is_ok());
+    }
+
+    #[test]
+    fn bounded_rows_never_reach_the_top_of_the_format() {
+        // E and 12B/31B global heads: norms with weights on q and K, one without on V
+        for (weights, dh, scale) in [([0.93f32, 1.7, 1.0], 512u64, 1.0f32), ([0.02, 11.0, 1.0], 256, 1.0), ([1.0, 1.0, 1.0], 256, 0.0625)] {
+            let l = Kv8Layer::normed(weights, dh, scale).unwrap();
+            let root = (dh as f32).sqrt();
+            for (mul, bound) in [(l.q, weights[0] * root), (l.k, weights[1] * root), (l.v, weights[2] * root), (l.p, 1.0)] {
+                assert!(mul * bound <= 240.0 && mul * bound > 30.0, "{mul} x {bound}");
+            }
+            // the softmax's unit undoes the two multipliers and leaves the attention scale
+            assert_eq!(l.score * l.q * l.k, scale);
+            assert_eq!(l.stats, l.p * l.v);
+        }
+        // counted in octaves: exact powers of two, and q no larger than before
+        let (l, scale) = (Kv8Layer::normed([0.93, 1.7, 1.0], 512, 1.0).unwrap(), std::f64::consts::LOG2_E);
+        let o = l.octaves();
+        let octave = |l: Kv8Layer| f64::from(l.score) * f64::from(l.q) * f64::from(l.k);
+        assert!((octave(o) / octave(l) - scale).abs() < 1e-6 && o.q < l.q);
+        assert!([o.score, o.stats].iter().all(|x| x.to_bits().trailing_zeros() >= 23) && (o.k, o.v, o.stats) == (l.k, l.v, 2.0 * l.v));
+        assert!(Kv8Layer::normed([1.0; 3], 128, 1.0).is_err());
+        assert!(Kv8Layer::normed([f32::NAN, 1.0, 1.0], 256, 1.0).is_err());
+        // calibrated V: the same q and K as the bounds give
+        let (a, b) = (Kv8Layer::new(0.9, 1.3, &[5.0; 4], 256).unwrap(), Kv8Layer::normed([0.9, 1.3, 1.0], 256, 0.0625).unwrap());
+        assert_eq!((a.q, a.k, a.p, a.score), (b.q, b.k, b.p, b.score));
     }
 
     #[test]

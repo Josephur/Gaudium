@@ -23,7 +23,7 @@ pub(super) struct Images {
     /// layers (`VisionSpec::deepstack`).
     pub content: Vec<Vec<u8>>,
     /// Bytes of one of those rows.
-    row: usize,
+    pub row: usize,
     /// The images as the prompt reuse table compares them.
     pub ids: Vec<ImageId>,
 }
@@ -60,7 +60,8 @@ impl Images {
     }
     // TODO(rusty-bends-overhaul): the prompt's complete ordered pad runs
     // and patch grids account for the exact rows of the projected images, inside the context of
-    // `limit` positions.
+    // `limit` positions. The tower projects to the language model's rows of `row` bytes, and every
+    // id is inside its `vocab`.
     pub(super) fn plan(
         model: &VisionSpec,
         ids: &[u32],
@@ -355,6 +356,25 @@ mod tests {
                 next += usize::from(inside);
             }
             assert_eq!(next, total);
+        }
+    }
+    #[test]
+    fn the_projected_rows_have_the_language_models_width_and_ids() {
+        // Qwen3.8 27B (5,120 values a row) and Qwen3.6 35B-A3B (2,048).
+        for (hidden, vocab) in [(5120u64, 248_320u64), (2048, 248_320), (2048, 151_936)] {
+            let mut v = crate::vision::test_util::qwen38_vision_spec();
+            // (a pad token inside the smaller vocabulary)
+            (v.out_hidden, v.image_token_id) = (hidden, 151_655);
+            let pad = 151_655;
+            let plan = |ids: &[u32]| Images::plan(&v, ids, &[(4, 6)], [vocab, 4096]);
+            let layout = plan(&[1, 2, pad, pad, pad, pad, pad, pad, 3]).unwrap();
+            assert!(plan(&[1, vocab as u32, pad, pad, pad, pad, pad, pad, 3]).is_err());
+            let row = hidden as usize * 2;
+            assert!(Images::verified(layout.clone(), vec![vec![0; row * 5]], row).is_err());
+            let im = Images::verified(layout, vec![vec![0; row * 6]], row).unwrap();
+            let put = im.overlap(4, 8, 4096).unwrap();
+            assert_eq!(put.len(), 1);
+            assert_eq!((put[0].offset, put[0].bytes.clone()), (0, 2 * row..6 * row));
         }
     }
     #[test]

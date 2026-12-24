@@ -630,6 +630,10 @@ $(foreach k,$(QSA_KERNELS),$(eval $(call QSA_RULE,$(word 1,$(subst :, ,$(k))),$(
 GA_KERNELS := ga_prep:ga_prep_gaudi2.c: ga_prepk:ga_prep_gaudi2.c:-DKEQV ga_softmax_ring:ga_softmax_ring_gaudi2.c: \
   ga_combine4:ga_combine_gaudi2.c:-DGA_NV2=4 ga_combine8:ga_combine_gaudi2.c:-DGA_NV2=8 ga_post:ga_post_gaudi2.c: \
   ga_gelu:ga_gelu_gaudi2.c: ga_softcap:ga_softcap_gaudi2.c: ga_qprep:ga_qprep_gaudi2.c: \
+  ga_prep_kv8:ga_prep_gaudi2.c:-DKV8 ga_prepk_kv8:ga_prep_gaudi2.c:-DKEQV+-DKV8 ga_qprep_kv8:ga_qprep_gaudi2.c:-DKV8 \
+  attn_softmax8t:attn_softmax8_gaudi2.c:-DTABLE \
+  ga_core8_oct:ga_combine_gaudi2.c:-DGA_NV2=8+-DCORE+-DOCTAVES ga_core8_fp8_oct:ga_combine_gaudi2.c:-DGA_NV2=8+-DCORE+-DFP8+-DOCTAVES \
+  ga_halves:ga_halves_gaudi2.c: ga_core8_half:ga_combine_gaudi2.c:-DGA_NV2=8+-DCORE+-DOCTAVES+-DHALVES ga_core8_fp8_half:ga_combine_gaudi2.c:-DGA_NV2=8+-DCORE+-DFP8+-DOCTAVES+-DHALVES \
   ga_prepv:ga_prep_gaudi2.c:-DVRAW ga_kv:ga_kv_gaudi2.c: ga_softmax_ringx:ga_softmax_ring_gaudi2.c:-DEXT ga_copy:ga_copy_gaudi2.c: ga_clamp:ga_clamp_gaudi2.c: \
   ga_relattn:ga_relattn_gaudi2.c: ga_act:ga_act_gaudi2.c: ga_dwconv:ga_dwconv_gaudi2.c: ga_lnrelu:ga_lnrelu_gaudi2.c: ga_argmax:ga_argmax_gaudi2.c: ga_lnorm:ga_lnorm_gaudi2.c: ga_rmsnorm:ga_rmsnorm_gaudi2.c: \
   ga_rmsnorm_pad:ga_rmsnorm_gaudi2.c:-DPADDED ga_core4:ga_combine_gaudi2.c:-DGA_NV2=4+-DCORE ga_core8:ga_combine_gaudi2.c:-DGA_NV2=8+-DCORE \
@@ -642,6 +646,7 @@ GA_KERNELS := ga_prep:ga_prep_gaudi2.c: ga_prepk:ga_prep_gaudi2.c:-DKEQV ga_soft
 $(foreach k,$(GA_KERNELS),$(eval $(call QSA_RULE,$(word 1,$(subst :, ,$(k))),$(word 2,$(subst :, ,$(k))),$(word 3,$(subst :, ,$(k))))))
 $(patsubst %,$(KDIR)/ga_%_gaudi2.o,act act_clip relattn relattn_clip resnorm resnorms resnorm_fp8 resnorms_fp8 resnorm_clip resnorm_bare_clip \
   rmsnorm rmsnorm_pad rmsnorm_fp8 rmsnorm_clip): $(TPC_SRC)/clip_bounds.h
+$(patsubst %,$(KDIR)/ga_%_gaudi2.o,prep_kv8 prepk_kv8 qprep_kv8) $(KDIR)/attn_softmax8t_gaudi2.o: $(TPC_SRC)/f8_row.h
 $(patsubst %,$(KDIR)/ga_%_gaudi2.o,subsample subsample_taps biasnorm): $(TPC_SRC)/vit_common.h $(TPC_SRC)/wh256.h
 # W4L / W8 routed experts (feature/flash-next-moe): no FMA contraction
 W4_DEPS := $(TPC_SRC)/moe_w4_common.h $(TPC_SRC)/moe_w4_mv_body.h

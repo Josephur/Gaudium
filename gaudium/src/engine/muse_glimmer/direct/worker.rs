@@ -68,6 +68,7 @@ use super::fusion::{self, Call, Mode, Pace, BLOCK};
 use super::layout::Drafter;
 use super::VOCAB;
 use crate::engine::direct_batch_pick::Control;
+use crate::engine::direct_feed::{Feed, Launch};
 use crate::engine::direct_image::ImageLimits;
 use crate::{
     engine::insight::direct::link as taps,
@@ -135,7 +136,11 @@ const T_OBSERVATION: u8 = 26;
 const P_ROW: u8 = 27;
 /// Parent to child: the picked token, or -1 and the refusal's text.
 const P_PICK: u8 = 28;
-const VERSION: u64 = u64::from_le_bytes(*b"MGOWNERG");
+/// Child to parent: what the request did, behind the tokens it counts.
+const LAUNCH: u8 = 29;
+/// Child to parent, for a request that shows its drafts: the block the next pass verifies.
+const VERIFYING: u8 = 30;
+const VERSION: u64 = u64::from_le_bytes(*b"MGOWNERH");
 /// Longest error text a DFusion refusal may carry.
 const MAX_FAIL_TEXT: usize = 1024;
 const H6_PATH: &str = "/proc/self/fd/1";
@@ -369,9 +374,14 @@ struct Proxy {
     prefix: Option<PrefixStats>,
     /// Whether the child bound the shared taps (one lane only).
     tapped: bool,
+    /// The live numbers of its requests.
+    feed: Feed,
     teardown: Teardown,
     broken: bool,
 }
+
+/// How this engine names itself in the live numbers.
+const LABEL: &str = "Muse Glimmer Direct-SCAL";
 
 /// Start the worker `cfg` describes. One lane may carry `cfg.spec`: the
 /// DFlash2 assistant drafter (`SpecMethod::DFlash2`) or the block verifier
@@ -459,6 +469,7 @@ pub(crate) fn start_with_grant(
         ledger: [0; 5],
         prefix: None,
         tapped: plan.is_some(),
+        feed: Feed::new(LABEL),
         teardown,
         broken: false,
     };
@@ -602,6 +613,13 @@ impl Readouts {
     }
 }
 
+/// What a request shows of its run: its readouts, and the live numbers with its draft previews.
+#[derive(Default)]
+struct Views<'a> {
+    insight: Option<&'a InsightTap>,
+    feed: Option<(&'a mut Feed, &'a GenParams)>,
+}
+
 /// Parent side of one one-lane request: deliver its tokens, forward a
 /// cancel once, and answer the child's DFusion frames with the request's own
 /// tap. The learned head never leaves this process.
@@ -613,12 +631,13 @@ impl Readouts {
 fn drive(
     link: &mut Link,
     tap: Option<&crate::dfusion::Tap>,
-    insight: Option<&InsightTap>,
+    views: Views<'_>,
     mode: Mode,
     cancel: Option<&AtomicBool>,
     mut picks: Option<(&GenParams, &mut Control)>,
     on_token: &mut dyn FnMut(i32),
 ) -> io::Result<Ended> {
+    let Views { insight, mut feed } = views;
     let mut generated: Vec<i32> = Vec::new();
     let mut readouts = Readouts::default();
     let base = insight.map_or(0, InsightTap::base);
@@ -708,6 +727,20 @@ fn drive(
                 link.flush()?;
             }
             T_OBSERVATION => taps::read_observation(&mut link.read)?,
+            LAUNCH => {
+                let launch = link.recv_launch()?;
+                if let Some((feed, _)) = &mut feed {
+                    feed.launch(launch, generated.len())?;
+                }
+            }
+            VERIFYING => {
+                let block = link.recv_block()?;
+                let (_, p) = feed.as_ref().ok_or_else(|| bad("unsolicited worker drafts"))?;
+                if generated.last() != Some(&block[0]) {
+                    return Err(bad("a worker block behind another token"));
+                }
+                Feed::drafts(p, VOCAB, &generated, &block[1..])?;
+            }
             T_STEP => {
                 if insight.is_none() {
                     return Err(bad("unsolicited worker readout"));
@@ -768,7 +801,10 @@ impl Proxy {
         }
         let pace = p.dfusion.as_ref().map(Pace::of);
         let mode = self.mode;
-        let link = &mut self.link;
+        // TODO(rusty-bends-overhaul): the request drafts exactly when the child routes it to a verifier.
+        let drafts = !matches!(fusion::route(mode, p.non_speculative, p.force_tokens.is_some(), pace), super::fusion::Route::K0);
+        self.feed.begin(prompt.len(), LABEL, if drafts { "drafting" } else { "K=0" });
+        let (link, feed) = (&mut self.link, &mut self.feed);
         let run = (|| -> io::Result<Ended> {
             link.tag(SET_IMAGES)?;
             link.send_images(&images)?;
@@ -782,10 +818,16 @@ impl Proxy {
             link.tag(u8::from(p.insight.is_some()))?;
             link.send_u64(p.insight.as_ref().map_or(0, InsightTap::base))?;
             link.tag(u8::from(rows))?;
+            link.tag(u8::from(p.ghost.is_some()))?;
             link.flush()?;
             let picks = control.as_mut().map(|c| (p, c));
-            drive(link, p.dfusion.as_ref(), p.insight.as_ref(), mode, cancel, picks, on_token)
+            let views = Views { insight: p.insight.as_ref(), feed: Some((&mut *feed, p)) };
+            drive(link, p.dfusion.as_ref(), views, mode, cancel, picks, on_token)
         })();
+        self.feed.end(match &run {
+            Ok(Ended::Done(report, _)) => Some(report.stopped_by_cancel),
+            _ => None,
+        });
         if !matches!(run, Ok(Ended::Done(..))) {
             if let Some(tap) = &p.insight {
                 tap.no_readout("the Direct worker did not finish the request");
@@ -836,6 +878,9 @@ impl GenEngine for Proxy {
     }
     fn is_poisoned(&self) -> bool {
         self.broken
+    }
+    fn live_profile(&self) -> Option<crate::live_report::ProfileHandle> {
+        Some(self.feed.handle())
     }
     fn teardown_status(&self) -> Option<Teardown> {
         Some(self.teardown.clone())
@@ -1095,6 +1140,24 @@ impl Host for LinkHost<'_> {
         }
     }
 
+    fn launch(&mut self, l: Launch) {
+        // A step's numbers may wait for the next frame; a prompt's are the only sign of life.
+        let sent = self.link.tag(LAUNCH).and_then(|()| self.link.send_launch(l)).and_then(|()| match l {
+            Launch::Step { .. } => Ok(()),
+            Launch::Prompt { .. } | Launch::First { .. } => self.link.flush(),
+        });
+        if let Err(e) = sent {
+            self.fail(format!("Muse Glimmer Direct worker progress: {e}"));
+        }
+    }
+
+    fn verifying(&mut self, block: &[i32; BLOCK]) {
+        let sent = self.link.tag(VERIFYING).and_then(|()| self.link.send_block(block)).and_then(|()| self.link.flush());
+        if let Err(e) = sent {
+            self.fail(format!("Muse Glimmer Direct worker drafts: {e}"));
+        }
+    }
+
     fn cancelled(&mut self) -> bool {
         // At most one poll every 2 ms: a burst of block tokens is not delayed.
         if !self.stop && self.polled.elapsed() >= Duration::from_millis(2) {
@@ -1204,6 +1267,12 @@ fn serve_one(link: &mut Link, engine: &mut Engine) -> Reply<()> {
             1 => true,
             _ => return Err(bad("invalid worker flag")),
         };
+        match link.code()? {
+            0 => {}
+            // The parent holds the request's own tap: here it says that the drafts are wanted.
+            1 => params.ghost = Some(crate::ghost::GhostTap::new(|_| ())),
+            _ => return Err(bad("invalid worker flag")),
+        }
         Ok((prompt, params, pace, rows))
     })();
     let (prompt, params, pace, rows) =
@@ -1306,12 +1375,13 @@ mod tests {
 
     #[test]
     fn the_worker_loads_the_precision_the_parent_planned() {
-        use crate::engine::fp8_graph::WeightPrecision;
+        use crate::{engine::fp8_graph::WeightPrecision, verified::KvDtype};
         let (mut w, mut r) = pair();
         let mut cfg = EngineConfig::new(PathBuf::from("model"), PathBuf::from("kernels"));
         cfg.fp8_act = Some(PathBuf::from("elsewhere/scales.txt"));
         cfg.fp8_cache = Some(PathBuf::from("codes"));
         cfg.no_cache = true;
+        cfg.kv_dtype = KvDtype::KvFp8;
         direct_owner::send_weight_files(&mut w, &cfg, WeightPrecision::Fp8).unwrap();
         let plain = EngineConfig::new(PathBuf::from("model"), PathBuf::from("kernels"));
         direct_owner::send_weight_files(&mut w, &plain, WeightPrecision::Bf16).unwrap();
@@ -1321,10 +1391,10 @@ mod tests {
         direct_owner::recv_weight_files(&mut r, &mut got).unwrap();
         assert!(matches!(got.precision, WeightPrecision::Fp8));
         assert_eq!((&got.fp8_act, &got.fp8_cache), (&cfg.fp8_act, &cfg.fp8_cache));
-        assert!(got.no_cache && got.cache_dir.is_none());
+        assert!(got.no_cache && got.cache_dir.is_none() && got.kv_dtype == KvDtype::KvFp8);
         let mut got = child();
         direct_owner::recv_weight_files(&mut r, &mut got).unwrap();
-        assert!(matches!(got.precision, WeightPrecision::Bf16) && got.fp8_act.is_none());
+        assert!(matches!(got.precision, WeightPrecision::Bf16) && got.fp8_act.is_none() && got.kv_dtype == KvDtype::KvBf16);
     }
 
     fn child_host(link: &mut Link) -> LinkHost<'_> {
@@ -1482,7 +1552,7 @@ mod tests {
         });
         let tap = Tap::new(None, None, 1, Default::default());
         let mut seen = Vec::new();
-        let ended = drive(&mut parent, Some(&tap), None, Mode::Assistant, None, None, &mut |t| {
+        let ended = drive(&mut parent, Some(&tap), Views::default(), Mode::Assistant, None, None, &mut |t| {
             seen.push(t)
         })
         .unwrap();
@@ -1527,7 +1597,7 @@ mod tests {
             done(&mut child, &report_of(&[39, 40, 55]));
         });
         let tap = Tap::test_seed(&[(&[39, 40], 42)]);
-        let ended = drive(&mut parent, Some(&tap), None, Mode::Seed, None, None, &mut |_| {}).unwrap();
+        let ended = drive(&mut parent, Some(&tap), Views::default(), Mode::Seed, None, None, &mut |_| {}).unwrap();
         worker.join().unwrap();
         assert!(matches!(ended, Ended::Done(r, _) if r.generated_tokens == [39, 40, 55]));
     }
@@ -1574,7 +1644,7 @@ mod tests {
             child.flush().unwrap();
         });
         let tap = Tap::new(None, None, 1, Default::default());
-        let ended = drive(&mut parent, Some(&tap), None, Mode::Assistant, None, None, &mut |_| {}).unwrap();
+        let ended = drive(&mut parent, Some(&tap), Views::default(), Mode::Assistant, None, None, &mut |_| {}).unwrap();
         worker.join().unwrap();
         assert!(matches!(ended, Ended::Rejected(e) if e.contains("lost alignment")));
         assert_eq!(tap.observed().frames, 0);
@@ -1605,7 +1675,7 @@ mod tests {
             done(&mut child, &r);
         });
         let tap = Tap::new(None, None, 1, Default::default());
-        let ended = drive(&mut parent, Some(&tap), None, Mode::Assistant, None, None, &mut |_| {}).unwrap();
+        let ended = drive(&mut parent, Some(&tap), Views::default(), Mode::Assistant, None, None, &mut |_| {}).unwrap();
         worker.join().unwrap();
         assert!(matches!(ended, Ended::Rejected(e) if e.contains("DFusion")));
     }
@@ -1641,7 +1711,7 @@ mod tests {
             child.send_call(&call).unwrap();
             child.flush().unwrap();
             assert!(
-                drive(&mut parent, tap, None, mode, None, None, &mut |_| {}).is_err(),
+                drive(&mut parent, tap, Views::default(), mode, None, None, &mut |_| {}).is_err(),
                 "{call:?}"
             );
         }
@@ -1654,13 +1724,13 @@ mod tests {
         child.send_call(&Call::Propose { ids, step: 3 }).unwrap();
         child.send_call(&Call::Propose { ids, step: 3 }).unwrap();
         child.flush().unwrap();
-        assert!(drive(&mut parent, Some(&tap), None, Mode::Assistant, None, None, &mut |_| {}).is_err());
+        assert!(drive(&mut parent, Some(&tap), Views::default(), Mode::Assistant, None, None, &mut |_| {}).is_err());
         let (mut parent, mut child) = pair();
         send_token(&mut child, -1).unwrap();
-        assert!(drive(&mut parent, None, None, Mode::Plain, None, None, &mut |_| {}).is_err());
+        assert!(drive(&mut parent, None, Views::default(), Mode::Plain, None, None, &mut |_| {}).is_err());
         let (mut parent, child) = pair();
         drop(child);
-        assert!(drive(&mut parent, None, None, Mode::Plain, None, None, &mut |_| {}).is_err());
+        assert!(drive(&mut parent, None, Views::default(), Mode::Plain, None, None, &mut |_| {}).is_err());
     }
 
     // The owner publishes a step's readouts beside its next program: they
@@ -1691,7 +1761,7 @@ mod tests {
         done(&mut child, &report_of(&[40, 41, 42, 43, 44]));
         let tap = InsightTap::new();
         tap.set_base(base);
-        let ended = drive(&mut parent, None, Some(&tap), Mode::Plain, None, None, &mut |_| {}).unwrap();
+        let ended = drive(&mut parent, None, Views { insight: Some(&tap), ..Default::default() }, Mode::Plain, None, None, &mut |_| {}).unwrap();
         assert!(matches!(ended, Ended::Done(..)));
         let steps: Vec<(u64, u64)> = tap
             .drain()
@@ -1752,7 +1822,7 @@ mod tests {
         let tap = InsightTap::new();
         tap.set_base(base);
         let mut seen = Vec::new();
-        let ended = drive(&mut parent, None, Some(&tap), Mode::Plain, None, None, &mut |t| {
+        let ended = drive(&mut parent, None, Views { insight: Some(&tap), ..Default::default() }, Mode::Plain, None, None, &mut |t| {
             seen.push(t)
         })
         .unwrap();
@@ -1816,7 +1886,7 @@ mod tests {
             done(&mut child, &report_of(&[40]));
             let got = tap();
             assert!(
-                drive(&mut parent, None, Some(&got), Mode::Plain, None, None, &mut |_| {}).is_err(),
+                drive(&mut parent, None, Views { insight: Some(&got), ..Default::default() }, Mode::Plain, None, None, &mut |_| {}).is_err(),
                 "{what}"
             );
         }
@@ -1836,7 +1906,7 @@ mod tests {
         child.tag(T_STEP).unwrap();
         child.send_u64(1).unwrap();
         child.flush().unwrap();
-        assert!(drive(&mut parent, None, None, Mode::Plain, None, None, &mut |_| {}).is_err());
+        assert!(drive(&mut parent, None, Views::default(), Mode::Plain, None, None, &mut |_| {}).is_err());
     }
 
     /// A request whose rows the parent picks: each row crosses the link, the
@@ -1870,7 +1940,7 @@ mod tests {
         });
         let mut control = Control::new(&p, 20).unwrap();
         let mut got = Vec::new();
-        let ended = drive(&mut parent, None, None, Mode::Plain, None, Some((&p, &mut control)), &mut |t| got.push(t))
+        let ended = drive(&mut parent, None, Views::default(), Mode::Plain, None, Some((&p, &mut control)), &mut |t| got.push(t))
             .unwrap();
         worker.join().unwrap();
         assert!(matches!(ended, Ended::Done(..)));
@@ -1894,7 +1964,7 @@ mod tests {
             });
             let mut control = Control::new(&p, 4).unwrap();
             let picks = picks.then_some((&p, &mut control));
-            assert!(drive(&mut parent, None, None, Mode::Plain, None, picks, &mut |_| {}).is_err());
+            assert!(drive(&mut parent, None, Views::default(), Mode::Plain, None, picks, &mut |_| {}).is_err());
             drop(parent);
             let _ = worker.join().unwrap();
         }
@@ -1903,6 +1973,40 @@ mod tests {
         child.send_row(1, &[0u16; 4]).unwrap();
         child.flush().unwrap();
         assert!(parent.recv_row().is_err());
+    }
+
+    #[test]
+    fn the_parent_counts_steps_and_shows_the_drafts_before_their_pass() {
+        let (mut parent, mut child) = pair();
+        let mut block = [9; BLOCK];
+        (block[0], block[1]) = (40, 41);
+        let worker = thread::spawn(move || {
+            let mut host = child_host(&mut child);
+            host.launch(Launch::Prompt { rows: 512, cached: 128 });
+            host.launch(Launch::First { ttft_ms: 2.0 });
+            host.token(40);
+            host.verifying(&block);
+            host.token(41);
+            host.token(50);
+            host.launch(Launch::Step { emitted: 2, drafted: 15, accepted: 1 });
+            assert!(host.broken.is_none());
+            done(&mut child, &report_of(&[40, 41, 50]));
+        });
+        let shown = Arc::new(Mutex::new(Vec::new()));
+        let show = shown.clone();
+        let ghost = Some(crate::ghost::GhostTap::new(move |d| show.lock().unwrap().push(d.ids.clone())));
+        let p = GenParams { max_new: 99, ghost, ..Default::default() };
+        let mut feed = Feed::new(LABEL);
+        feed.begin(600, LABEL, "");
+        let views = Views { feed: Some((&mut feed, &p)), ..Default::default() };
+        let mut seen = Vec::new();
+        let ended = drive(&mut parent, None, views, Mode::Assistant, None, None, &mut |t| seen.push((t, shown.lock().unwrap().len()))).unwrap();
+        worker.join().unwrap();
+        assert!(matches!(ended, Ended::Done(..)));
+        assert_eq!(seen, [(40, 0), (41, 1), (50, 1)]);
+        assert_eq!(*shown.lock().unwrap(), [block[1..].to_vec()]);
+        let sum = feed.handle().request_summary().unwrap();
+        assert_eq!((sum.gen_tokens, sum.launches, sum.drafted, sum.accepted), (3, 1, 15, 1));
     }
 
     #[test]
@@ -1927,7 +2031,7 @@ mod tests {
         });
         let cancel = AtomicBool::new(false);
         let mut seen = 0;
-        let ended = drive(&mut parent, None, None, Mode::Plain, Some(&cancel), None, &mut |_| {
+        let ended = drive(&mut parent, None, Views::default(), Mode::Plain, Some(&cancel), None, &mut |_| {
             seen += 1;
             cancel.store(true, Ordering::Relaxed);
         })

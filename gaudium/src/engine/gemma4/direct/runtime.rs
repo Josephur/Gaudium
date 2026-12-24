@@ -4,7 +4,7 @@
 //! The session belongs to the thread that opened it. Every exit path drains it through
 //! [`Resident::close`].
 use super::kernels::{Bind, Kernels, KERNELS};
-use super::image::{cut, encode_clip, Cut, Encoder, Placed};
+use super::image::{cut, encode_clip, position_at, Cut, Encoder, Placed};
 use super::codes;
 use super::draft::DraftPrograms;
 use super::plan::{self, Acts, Draft, Extra, Layout, Mat, Soft, CHUNK, STEP_ROWS, TILE};
@@ -60,7 +60,7 @@ pub(crate) fn report(l: &Layout, kept: &Kept, taps: u64, encoders: EncoderBytes)
         r.add(CatWeights, "drafter", "assistant weights and token table", b.draft);
     }
     r.add(CatWeights, "RoPE tables", "global and sliding", b.rope);
-    r.add(CatKv, "target KV", "global caches", b.kv_global);
+    r.add(CatKv, "target KV", if l.d.kv8 { "global caches, FP8" } else { "global caches" }, b.kv_global);
     r.add(CatKv, "target KV", "sliding rings", b.kv_ring);
     if kept.slots > 0 {
         r.add(CatKv, "kv-prefix", "sliding rings at kept prompt positions", kept.slots_bytes);
@@ -608,6 +608,18 @@ pub(super) fn spread(scalar: &[u8], width: u32) -> Result<Vec<u8>> {
     Ok([lo, hi].repeat(width as usize))
 }
 
+/// The K/V scale table of a global layer whose cache holds FP8, from the f32 weights of its q norm and
+/// of the K norm of the layer whose cache it attends. The family scales no score by the head width, and
+/// the norm of its V rows has no weights.
+pub(super) fn kv8_table(qn: &[u8], kn: &[u8]) -> Result<Vec<u8>> {
+    let largest = |raw: &[u8]| raw.as_chunks::<4>().0.iter().map(|&x| f32::from_le_bytes(x).abs()).fold(0f32, |a, x| if a.is_nan() || x.is_nan() { f32::NAN } else { a.max(x) });
+    if qn.len() != kn.len() || !qn.len().is_multiple_of(4) {
+        return Err(format!("{} bytes of q norm weights beside {} of the K norm", qn.len(), kn.len()).into());
+    }
+    let layer = crate::core::kv_cache::Kv8Layer::normed([largest(qn), largest(kn), 1.0], qn.len() as u64 / 4, 1.0)?.octaves();
+    Ok(layer.table_bytes())
+}
+
 fn load_weights<'env>(pool: &Pool<'_, 'env>, l: &Layout, pk: &Gemma4Packer<'env>, fp8: Option<&Fp8Files>, live: &LiveReporter) -> Result<()> {
     let w = |name: &str| pk.pack_weight(name).map_err(|e| -> Box<dyn std::error::Error> { e.into() });
     // Padded matrices are read page by page: a checkpoint that is not in the page cache would be
@@ -643,6 +655,10 @@ fn load_weights<'env>(pool: &Pool<'_, 'env>, l: &Layout, pk: &Gemma4Packer<'env>
         put(pool, &name("ls"), lw.ls, spread(&w(&name("ls"))?, l.hp)?)?;
         if let Some(kn) = lw.kn {
             put(pool, &name("kn_w"), kn, w(&name("kn_w"))?)?;
+        }
+        if let Some(table) = lw.kv8 {
+            let source = l.d.kv_source(i);
+            put(pool, &name("kv8"), table, kv8_table(&w(&name("qn_w"))?, &w(&format!("L{source}_kn_w"))?)?)?;
         }
         if let Some((pg, pp, norm)) = lw.ple {
             put_mat(pool, &name("W_pg"), pg, w(&name("W_pg"))?)?;
@@ -836,11 +852,12 @@ impl Resident {
                 }
                 _ => None,
             };
+            let kn = d.src_g.filter(|_| d.kv8 && assist.is_some()).map(|l| pk.pack_weight(&format!("L{l}_kn_w"))).transpose()?;
             Card { session: &mut session, buffers: &[hbm], lease: Some(lease), live }.load(|link| {
                 link.pool(|pool| {
                     load_weights(pool, &layout, &pk, fp8, live)?;
                     match &assist {
-                        Some((a, store)) => super::draft::load(pool, &layout, a, store, live),
+                        Some((a, store)) => super::draft::load(pool, &layout, a, store, kn.as_deref(), live),
                         None => Ok(()),
                     }
                 })
@@ -949,7 +966,7 @@ impl Resident {
         let (mut done, mut row, mut short) = (at, 0, None);
         while done < n && nch.len() < 2 {
             // The state at a position prompt reuse may keep is the card's only before a later tile.
-            if !nch.is_empty() && (!paired || done.is_multiple_of(super::reuse::INTERVAL as usize)) {
+            if !nch.is_empty() && (!paired || position_at(done, &media.blocks).is_multiple_of(super::reuse::INTERVAL as usize)) {
                 break;
             }
             let slot = nch.len();
@@ -1444,14 +1461,14 @@ mod tests {
         }
         let soft = Some(Soft { budget: 280, values: Some(6912), hid: 3840, samples: Some(640) });
         let towered = Some(Soft { budget: 280, values: None, hid: 1152, samples: None });
-        for (spec, ctx, soft, k, fp8) in [(e2b(), 4096, None, 0, false), (e2b(), 12_288, None, 4, false), (e4b(), 40_960, None, 4, false), (e4b(), 131_072, None, 4, false), (b12(), 4096, None, 0, false), (b12(), 12288, soft, 4, false), (b31(), 40_960, None, 4, false), (b31(), 262_144, towered, 4, false), (b12(), 12288, soft, 4, true), (b31(), 8192, None, 0, true), (e2b(), 12_288, None, 4, true), (e4b(), 40_960, None, 4, true)] {
-            let d = G4Dims { fp8, ..plan::dims(&spec).unwrap() };
+        for ((spec, ctx, soft, k, fp8), kv8) in [(e2b(), 4096, None, 0, false), (e2b(), 12_288, None, 4, false), (e4b(), 40_960, None, 4, false), (e4b(), 131_072, None, 4, false), (b12(), 4096, None, 0, false), (b12(), 12288, soft, 4, false), (b31(), 40_960, None, 4, false), (b31(), 262_144, towered, 4, false), (b12(), 12288, soft, 4, true), (b12(), 32_768, None, 0, false), (b31(), 8192, None, 0, true), (e2b(), 12_288, None, 4, true), (e4b(), 40_960, None, 4, true)].into_iter().flat_map(|c| [(c.clone(), false), (c, true)]) {
+            let d = G4Dims { fp8, kv8, ..plan::dims(&spec).unwrap() };
             let draft = (k > 0).then(|| Draft { d: super::super::draft::tests::assist(&d).decoder_dims(&d), k });
             let extra = Extra { soft, draft, suppress: vec![[258_882, 2]] };
             let layers = super::super::check::checked(&d).unwrap();
             let reach = 1 + u32::from(ctx > 4096);
             let own = || super::super::check::probes(&layers).into_iter().chain(super::super::check::whole_tail(&d, reach)).chain(Resident::observers(&d, reach)).collect();
-            let ops = |spare: usize| host_check(&d, ctx, &extra, &files, own(), spare).unwrap_or_else(|e| panic!("{} layers at {ctx} (fp8 {fp8}), {spare} spare: {e}", d.n_layers));
+            let ops = |spare: usize| host_check(&d, ctx, &extra, &files, own(), spare).unwrap_or_else(|e| panic!("{} layers at {ctx} (fp8 {fp8}, FP8 K/V {kv8}), {spare} spare: {e}", d.n_layers));
             if ctx > 65_536 {
                 ops(usize::MAX);
                 continue;
@@ -1482,6 +1499,39 @@ mod tests {
         assert_eq!(got.each_ref().map(|x| x[1].as_str()), ["49aea6aced047c54", "199c3e7467aa9f7c", "8bf471b6f04f381f", "8456b79d5dd9d546"]);
         assert_eq!(got.each_ref().map(|x| x[2].as_str()), ["6bd012d9934337c7", "e8756f98eab96fe6", "9b8bd6b7226f91d2", "6aae3fbabde0dea9"]);
         assert_eq!(got.each_ref().map(|x| x[0].as_str()), ["70f3c43959e055d2", "f28c134ec9d44eae", "a1cbd6667698677f", "96b34f2ac2ec83c1"]);
+    }
+
+    /// FP8 K/V halves the global caches and changes nothing of the sliding layers.
+    #[test]
+    fn fp8_kv_changes_the_global_attention_only() {
+        for spec in [e2b(), e4b(), b12(), b31()] {
+            let bf = plan::dims(&spec).unwrap();
+            let d = G4Dims { kv8: true, ..bf.clone() };
+            let of = |d: &G4Dims| {
+                let draft = Some(Draft { d: super::super::draft::tests::assist(d).decoder_dims(d), k: 4 });
+                let extra = Extra { draft, ..Default::default() };
+                (Layout::plan(d, 12_288, &extra).unwrap(), programs_text(d, 12_288, &extra).unwrap())
+            };
+            let ((a, old), (b, new)) = (of(&bf), of(&d));
+            assert_eq!((2 * b.bytes.kv_global, b.bytes.kv_ring), (a.bytes.kv_global, a.bytes.kv_ring));
+            // one table a global layer: the target's own q with the K and V of the cache it reads
+            for (l, w) in b.layers.iter().enumerate() {
+                assert_eq!(w.kv8.is_some(), d.is_global(l));
+            }
+            let dr = b.draft.as_ref().unwrap();
+            assert!(dr.dec.layers.iter().enumerate().all(|(l, w)| w.kv8.is_some() == dr.dec.d.is_global(l)));
+            assert!(a.layers.iter().all(|w| w.kv8.is_none()));
+            assert_eq!(old.len(), new.len());
+            let count = |all: &[(String, String)], what: &str| all.iter().map(|(_, t)| t.matches(what).count()).sum::<usize>();
+            for (plain, fp8) in [("ga_prep_gaudi2", "ga_prep_kv8"), ("ga_prepk_gaudi2", "ga_prepk_kv8"), ("ga_qprep_gaudi2", "ga_qprep_kv8")] {
+                assert_eq!(count(&old, plain), count(&new, plain) + count(&new, fp8), "{plain}");
+                assert_eq!(count(&old, fp8), 0);
+            }
+            // a tile's weights take one launch a row block of its scores, so there may be more of them
+            assert_eq!((count(&new, "attn_softmax_chunkx_gaudi2"), count(&old, "attn_softmax8t")), (0, 0));
+            assert!(count(&new, "attn_softmax8t") >= count(&old, "attn_softmax_chunkx_gaudi2"));
+            assert_eq!(count(&old, "ga_softmax_ring"), count(&new, "ga_softmax_ring"));
+        }
     }
 
     /// The tiles of a size with shared-key layers stop in front of them, and a step's programs run
@@ -1544,6 +1594,15 @@ mod tests {
         padded_rows(&mut out, &raw, 0, n, 2 * k, 2 * kp);
         assert_eq!((&out[..4], &out[8..12]), (&raw[..4], &raw[4..8]));
         assert!(out[4..8].iter().chain(&out[12..]).all(|&b| b == 0));
+    }
+
+    #[test]
+    fn a_kv_table_follows_the_largest_norm_weights() {
+        let raw = |x: f32, at: usize| (0..512).flat_map(|i| if i == at { x } else { 0.01f32 }.to_le_bytes()).collect::<Vec<u8>>();
+        let table = kv8_table(&raw(-0.9, 3), &raw(1.4, 511)).unwrap();
+        assert_eq!(table, crate::core::kv_cache::Kv8Layer::normed([0.9, 1.4, 1.0], 512, 1.0).unwrap().octaves().table_bytes());
+        assert_eq!(table.len() as u64, 4 * crate::core::kv_cache::KV8_TABLE_LEN);
+        assert!(kv8_table(&raw(f32::NAN, 0), &raw(1.0, 0)).is_err() && kv8_table(&raw(1.0, 0), &[0; 4]).is_err());
     }
 
     #[test]

@@ -58,7 +58,12 @@ impl Objects {
             }
         }
         library.authenticate(rows::Rows::new(8)?)?;
-        let left = plans.iter().try_fold(ROUTE_ARENA, |left, p| Ok::<_, Box<dyn std::error::Error>>(left.saturating_sub(route_bytes(p)?)))?;
+        // (the shortest front of the narrow steps is loaded before the block, too)
+        let front = step_fronts(tile.max_ctx).last().map(|until| Reach { until, in_place: false });
+        let left = plans.iter().try_fold(ROUTE_ARENA, |left, p| {
+            let front = front.filter(|_| !prompt_only(p.rows)).map(|reach| reach_route_bytes(p, reach)).transpose()?;
+            Ok::<_, Box<dyn std::error::Error>>(left.saturating_sub(route_bytes(p)? + front.unwrap_or(0)))
+        })?;
         if routes > left {
             eprintln!("[gaudium] Qwen4 Direct prompt block of {rows} rows: no room for its route words, left out");
             return Ok(None);
@@ -117,7 +122,7 @@ impl Block {
         });
         let layout = window::pack(ops.flatten(), &auth)?;
         let entries = window::entries(&layout, &auth)?;
-        let set = stage(s.s, s.lease, &auth, &entries)?;
+        let set = stage(s.s, &mut s.code, s.lease, &auth, &entries)?;
         let rows = block.shape.rows();
         let mut runs = Vec::new();
         let mut taps = Vec::new();

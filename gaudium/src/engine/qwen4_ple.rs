@@ -28,6 +28,9 @@ use std::os::unix::fs::FileExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 #[repr(i32)]
 pub(crate) enum FileAdvice {
@@ -52,8 +55,14 @@ pub(crate) fn advise(f: &File, offset: u64, len: u64, advice: FileAdvice) {
 pub(crate) fn advise(_f: &File, _offset: u64, _len: u64, _advice: FileAdvice) {}
 
 use super::file_awake::FileAwake;
+use super::qwen4::ple_storage;
+use super::qwen4_ple_ram::{
+    PleActivity, PleIoPool, ResidentBacking, ResidentTable, TableKey, DEFAULT_CHUNK_BYTES,
+};
+pub use super::qwen4_ple_ram::PleLookupStats;
+use super::qwen4_ple_tier::{DirectRamPlan, PleTier};
 use crate::core::qwen4::{resolve_q4_ple_shard, validate_q4_ple, validate_q4_ple_layer_id};
-use crate::hostmem::{Admitted, AnonMap};
+use crate::hostmem::{Admitted, AnonMap, HostMemory};
 use crate::json::JsonValue;
 use crate::safetensors::{SafetensorsStore, TensorMeta};
 
@@ -246,6 +255,93 @@ impl PleConfig {
             .position(|&id| validate_q4_ple_layer_id(id, n_layers) == Ok(layer))
             .map(|i| i as u64)
     }
+
+    /// Canonical BF16 host-RAM bytes for all PLE tables declared by this config, computed
+    /// directly from `config.json` without opening safetensors shards.
+    pub fn resident_bytes_estimate(&self) -> Option<u64> {
+        let heads = self.ngram_heads();
+        if heads == 0 || !self.ple_embed_dim.is_multiple_of(heads) {
+            return None;
+        }
+        let row_width = (self.ple_embed_dim / heads).checked_mul(2)?;
+        let divisor = self.vocab_divisor.max(1);
+        let mut total = 0u64;
+        for idx in 0..self.ple_layer_ids.len() as u64 {
+            let (_, _, rows) = head_layout(self.ngram_vocab_size_base, idx, heads);
+            let padded = rows.div_ceil(divisor).checked_mul(divisor)?;
+            let bytes = padded.checked_mul(row_width)?;
+            let mapped = AnonMap::base_mapped_len(bytes)?;
+            total = total.checked_add(mapped)?;
+        }
+        Some(total)
+    }
+}
+
+/// Host-RAM bytes a Direct Qwen4 load wants for its PLE table (0 for `nvme` or non-PLE models),
+/// passed to `direct_host::tell` so the shared `hostmem::share` rule budgets table and prompt cache together.
+pub(crate) fn direct_ple_requested_bytes(model_dir: &Path, ple_tier: Option<PleTier>) -> u64 {
+    let tier = ple_tier.unwrap_or_default();
+    if tier.requests_hbm() || tier.is_nvme_only() {
+        return 0;
+    }
+    let cfg_path = model_dir.join("config.json");
+    let Some(total_bytes) = std::fs::read_to_string(&cfg_path)
+        .ok()
+        .and_then(|txt| crate::json::parse_json(&txt).ok())
+        .and_then(|root| PleConfig::from_text_config(root.get("text_config").unwrap_or(&root)).ok().flatten())
+        .and_then(|cfg| cfg.resident_bytes_estimate())
+    else {
+        return 0;
+    };
+    tier.direct_requested_bytes(total_bytes)
+}
+
+/// Validates `--ple-tier` for a Direct Qwen4 model directory before opening the card.
+/// Refuses unsupported HBM tiers and any explicit RAM request that exceeds available host/cgroup
+/// memory after prompt-cache and OS headroom reserves. Never fails for `auto` or `nvme`.
+pub(crate) fn plan_direct_ple_dir(
+    model_dir: &Path,
+    ple_tier: Option<PleTier>,
+    prefix_reserve: Option<u64>,
+) -> Result<DirectRamPlan, String> {
+    let tier = ple_tier.unwrap_or_default();
+    if tier.requests_hbm() {
+        return Err(
+            "--ple-tier HBM placement is not supported on Direct Qwen4 (use auto, ram, ram:<size>,nvme or nvme)"
+                .into(),
+        );
+    }
+    if tier.is_nvme_only() {
+        return Ok(DirectRamPlan {
+            target_bytes: 0,
+            strict: false,
+        });
+    }
+    let cfg_path = model_dir.join("config.json");
+    let total_bytes = match std::fs::read_to_string(&cfg_path)
+        .ok()
+        .and_then(|txt| crate::json::parse_json(&txt).ok())
+        .and_then(|root| PleConfig::from_text_config(root.get("text_config").unwrap_or(&root)).ok().flatten())
+        .and_then(|cfg| cfg.resident_bytes_estimate())
+    {
+        Some(b) => b,
+        None => {
+            if tier.is_auto() {
+                return Ok(DirectRamPlan {
+                    target_bytes: 0,
+                    strict: false,
+                });
+            }
+            return Err(format!(
+                "cannot determine Qwen4 PLE table size from {}",
+                cfg_path.display()
+            ));
+        }
+    };
+    let mem = HostMemory::read();
+    let ram_free = ple_storage::direct_ram_available(&mem, prefix_reserve);
+    let reserve = ple_storage::direct_reserved_bytes(&mem, prefix_reserve);
+    tier.direct_plan(total_bytes, ram_free, reserve, &mem.describe())
 }
 
 /// The per-sequence n-gram context: the last `ngram_size - 1` tokens, oldest first.
@@ -298,13 +394,13 @@ impl PleContext {
 
 /// Element type of the stored table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RowDtype {
+pub(crate) enum RowDtype {
     Bf16,
     F32,
 }
 
 impl RowDtype {
-    fn size(self) -> u64 {
+    pub(crate) fn size(self) -> u64 {
         match self {
             Self::Bf16 => 2,
             Self::F32 => 4,
@@ -314,9 +410,9 @@ impl RowDtype {
 
 /// One shard tensor: which open file, where its rows start.
 #[derive(Debug, Clone, Copy)]
-struct ShardRef {
-    file: usize,
-    offset: u64,
+pub(crate) struct ShardRef {
+    pub(crate) file: usize,
+    pub(crate) offset: u64,
 }
 
 /// The n-gram table of one PLE layer, read from the checkpoint files on demand.
@@ -332,10 +428,16 @@ pub struct Qwen4Ple {
     split_parts: u64,
     shard_rows: u64,
     shards: Vec<ShardRef>,
-    files: Vec<File>,
+    files: Arc<Vec<File>>,
+    table_key: TableKey,
     /// Its reads run while rows are looked up in the files.
     awake: FileAwake,
     resident: Option<AnonMap>,
+    /// Background-loaded chunked host-RAM table (Direct Qwen4), shared per checkpoint.
+    chunked: OnceLock<Arc<ResidentTable>>,
+    /// Persistent parallel I/O thread pool for disk misses, created lazily on first miss.
+    io_pool: OnceLock<PleIoPool>,
+    activity: Arc<PleActivity>,
     conv_state_len: u64,
 }
 
@@ -524,6 +626,14 @@ impl Qwen4Ple {
                 offset: m.byte_offset as u64,
             });
         }
+        let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let table_key = TableKey {
+            dir: canon_dir,
+            prefix: prefix.to_string(),
+            ple_layer_index,
+            total_rows: shard_rows * split_parts,
+            row_width: head_dim * 2,
+        };
         Ok(Self {
             cfg: cfg.clone(),
             ple_layer_index,
@@ -535,9 +645,13 @@ impl Qwen4Ple {
             split_parts,
             shard_rows,
             shards,
-            files,
+            files: Arc::new(files),
+            table_key,
             awake: FileAwake::new(paths),
             resident: None,
+            chunked: OnceLock::new(),
+            io_pool: OnceLock::new(),
+            activity: Arc::new(PleActivity::new()),
             conv_state_len,
         })
     }
@@ -656,12 +770,134 @@ impl Qwen4Ple {
     }
 
     pub(super) fn close_backing(&mut self) {
-        self.files.clear();
+        self.files = Arc::new(Vec::new());
         self.awake = FileAwake::default();
     }
 
     pub(super) fn resident_bytes(&self) -> Option<u64> {
         AnonMap::base_mapped_len(self.rows().checked_mul(self.row_width() as u64)?)
+    }
+
+    /// Starts background host-RAM loading for Direct Qwen4 according to `tier` and live host/cgroup
+    /// memory (reserving `prefix_reserve` for prompt cache plus OS headroom). Never blocks "ready".
+    pub(crate) fn start_background_ram(
+        &self,
+        layer_label: usize,
+        tier: PleTier,
+        prefix_reserve: Option<u64>,
+    ) -> Result<(), String> {
+        let total_bytes = self
+            .resident_bytes()
+            .ok_or("PLE resident table size overflow")?;
+        let mem = HostMemory::read();
+        let ram_free = ple_storage::direct_ram_available(&mem, prefix_reserve);
+        let reserve = ple_storage::direct_reserved_bytes(&mem, prefix_reserve);
+        let plan = tier.direct_plan(total_bytes, ram_free, reserve, &mem.describe())?;
+        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+        if plan.target_bytes == 0 {
+            if tier.is_nvme_only() {
+                eprintln!(
+                    "[gaudium] PLE L{layer_label}: NVMe file reads (--ple-tier nvme, parallel disk reads)"
+                );
+            } else {
+                eprintln!(
+                    "[gaudium] PLE L{layer_label}: host RAM short for {:.2} GiB table; using parallel file reads (available for PLE {:.2} GiB, reserved {:.2} GiB; {})",
+                    gib(total_bytes),
+                    gib(ram_free),
+                    gib(reserve),
+                    mem.describe(),
+                );
+            }
+            return Ok(());
+        }
+        let chunk_rows = (DEFAULT_CHUNK_BYTES / self.row_width() as u64).max(1);
+        let target_chunks =
+            ResidentTable::chunks_for_budget(self.rows(), self.row_width(), chunk_rows, plan.target_bytes);
+        if target_chunks == 0 {
+            if plan.strict {
+                return Err(format!(
+                    "--ple-tier needs at least one RAM chunk, and {:.2} GiB are available after reserves ({})",
+                    gib(ram_free),
+                    mem.describe()
+                ));
+            }
+            eprintln!(
+                "[gaudium] PLE L{layer_label}: host RAM short for one chunk; using parallel file reads (available for PLE {:.2} GiB, reserved {:.2} GiB; {})",
+                gib(ram_free),
+                gib(reserve),
+                mem.describe(),
+            );
+            return Ok(());
+        }
+        let backing = ResidentBacking {
+            layer_label,
+            dtype: self.dtype,
+            head_dim: self.head_dim,
+            split_parts: self.split_parts,
+            shard_rows: self.shard_rows,
+            shards: self.shards.clone(),
+            files: Arc::clone(&self.files),
+        };
+        let table = ResidentTable::open_or_start(
+            self.table_key.clone(),
+            backing,
+            Arc::clone(&self.activity),
+            plan.target_bytes,
+            prefix_reserve,
+            chunk_rows,
+        );
+        let total_chunks = table.total_chunks();
+        let _ = self.chunked.set(table);
+        if (target_chunks as u64) < total_chunks {
+            eprintln!(
+                "[gaudium] PLE L{layer_label}: host RAM partial load started in background ({:.2}/{:.2} GiB, {}/{} chunks; available for PLE {:.2} GiB, reserved {:.2} GiB; {})",
+                gib(plan.target_bytes),
+                gib(total_bytes),
+                target_chunks,
+                total_chunks,
+                gib(ram_free),
+                gib(reserve),
+                mem.describe(),
+            );
+        } else {
+            eprintln!(
+                "[gaudium] PLE L{layer_label}: background RAM load started ({:.2} GiB, {} chunks; available for PLE {:.2} GiB, reserved {:.2} GiB; {})",
+                gib(total_bytes),
+                total_chunks,
+                gib(ram_free),
+                gib(reserve),
+                mem.describe(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Snapshot of cumulative PLE lookup counters and RAM residency.
+    pub fn stats(&self) -> PleLookupStats {
+        let total_bytes = self.rows().saturating_mul(self.row_width() as u64);
+        let (loaded_chunks, total_chunks, loaded_bytes, corrupt_chunks) =
+            if let Some(ram) = self.chunked.get() {
+                (
+                    ram.loaded_chunks(),
+                    ram.total_chunks(),
+                    ram.loaded_bytes(),
+                    ram.corrupt_chunks(),
+                )
+            } else if self.resident.is_some() {
+                (1, 1, total_bytes, 0)
+            } else {
+                (0, 0, 0, 0)
+            };
+        PleLookupStats {
+            ram_rows: self.activity.ram_rows.load(Ordering::Relaxed),
+            disk_rows: self.activity.disk_rows.load(Ordering::Relaxed),
+            disk_wait_ns: self.activity.disk_wait_ns.load(Ordering::Relaxed),
+            loaded_chunks,
+            total_chunks,
+            loaded_bytes,
+            total_bytes,
+            corrupt_chunks,
+        }
     }
 
     /// Publish the resident rows only after every read completes successfully.
@@ -721,6 +957,11 @@ impl Qwen4Ple {
         if self.resident.is_some() {
             return;
         }
+        if let Some(ram) = self.chunked.get() {
+            if ram.loaded_chunks() == ram.total_chunks() && ram.corrupt_chunks() == 0 {
+                return;
+            }
+        }
         for (ctx, tokens) in inputs {
             for row in self.ngram_rows(ctx, tokens) {
                 if let Ok(row) = u32::try_from(row) {
@@ -738,7 +979,35 @@ impl Qwen4Ple {
         tokens: &[i32],
         out: &mut [u8],
     ) -> Result<(), String> {
-        self.lookup_with_worker_limit(ctx, tokens, out, 64)
+        self.lookup_with_worker_limit(ctx, tokens, out, 16)
+    }
+
+    /// Looks up multiple `(ctx, tokens)` slices in one call so all disk misses across lanes
+    /// issue in parallel together. `out` receives each slice's BF16 rows concatenated in order.
+    pub fn lookup_batch_bf16_bytes(
+        &self,
+        inputs: &[(&PleContext, &[i32])],
+        out: &mut [u8],
+    ) -> Result<(), String> {
+        let dim = self.cfg.ple_embed_dim as usize;
+        let total_tokens: usize = inputs.iter().map(|(_, t)| t.len()).sum();
+        let want = total_tokens * dim * 2;
+        if out.len() != want {
+            return Err(format!(
+                "PLE byte output holds {} bytes, {} tokens need {want}",
+                out.len(),
+                total_tokens,
+            ));
+        }
+        if total_tokens == 0 {
+            return Ok(());
+        }
+        let heads = self.cfg.ngram_heads() as usize;
+        let mut rows = Vec::with_capacity(total_tokens * heads);
+        for &(ctx, tokens) in inputs {
+            rows.extend(self.ngram_rows(ctx, tokens));
+        }
+        self.lookup_rows_bf16_bytes(&rows, out, 16)
     }
 
     /// Cap the number of workers without changing the read order, row
@@ -760,6 +1029,19 @@ impl Qwen4Ple {
             ));
         }
         let rows = self.ngram_rows(ctx, tokens);
+        self.lookup_rows_bf16_bytes(&rows, out, worker_limit)
+    }
+
+    fn lookup_rows_bf16_bytes(
+        &self,
+        rows: &[u64],
+        out: &mut [u8],
+        worker_limit: usize,
+    ) -> Result<(), String> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        self.activity.note_lookup();
         let head_bytes = self.head_dim * 2;
         let row_bytes = self.head_dim * self.dtype.size() as usize;
         if let Some(table) = &self.resident {
@@ -769,98 +1051,76 @@ impl Qwen4Ple {
                 let at = row as usize * head_bytes;
                 dst.copy_from_slice(&table.as_slice()[at..at + head_bytes]);
             }
-            return Ok(());
-        }
-        self.awake.touch();
-        if tokens.len() <= 8 || rows.len() <= 32 {
-            // Keep short verify blocks on the decode thread. Issue readahead first so the kernel
-            // queues their page reads concurrently, then read each row.
-            let mut locs = Vec::with_capacity(rows.len());
-            for &row in &rows {
-                let (shard, in_shard) =
-                    resolve_q4_ple_shard(row, self.split_parts, self.shard_rows)?;
-                let s = self.shards[shard as usize];
-                let at = s.offset + in_shard * row_bytes as u64;
-                advise(&self.files[s.file], at, row_bytes as u64, FileAdvice::WillNeed);
-                locs.push((row, shard, s.file, at));
-            }
-            let mut f32_buf = if self.dtype == RowDtype::F32 {
-                vec![0u8; row_bytes]
-            } else {
-                Vec::new()
-            };
-            for (k, &(row, shard, file, at)) in locs.iter().enumerate() {
-                let dst = &mut out[k * head_bytes..(k + 1) * head_bytes];
-                self.read_row_bf16(row, shard, file, at, dst, &mut f32_buf)?;
-            }
+            self.activity
+                .ram_rows
+                .fetch_add(rows.len() as u64, Ordering::Relaxed);
             return Ok(());
         }
 
-        // Prefill tile: deduplicate identical rows, sort by `(file, offset)` for NVMe/page-cache
-        // locality, and read unique rows in parallel across worker threads.
-        let mut order: Vec<(u64, usize)> = rows.iter().copied().enumerate().map(|(k, r)| (r, k)).collect();
-        order.sort_unstable_by_key(|&(r, _)| r);
-        let mut uniq: Vec<(u64, u64, usize, u64)> = Vec::with_capacity(order.len());
-        let mut dst_of: Vec<(usize, usize)> = Vec::with_capacity(order.len());
+        // Fast pass over chunked RAM table when active; only missing rows hit disk.
+        let mut misses: Vec<(u64, usize)> = Vec::new();
+        if let Some(ram) = self.chunked.get() {
+            let mut ram_hits = 0u64;
+            for (k, &row) in rows.iter().enumerate() {
+                resolve_q4_ple_shard(row, self.split_parts, self.shard_rows)?;
+                let dst = &mut out[k * head_bytes..(k + 1) * head_bytes];
+                if ram.try_read_row(row, dst) {
+                    ram_hits += 1;
+                } else {
+                    misses.push((row, k));
+                }
+            }
+            if ram_hits > 0 {
+                self.activity.ram_rows.fetch_add(ram_hits, Ordering::Relaxed);
+            }
+            if misses.is_empty() {
+                return Ok(());
+            }
+        } else {
+            misses.reserve(rows.len());
+            for (k, &row) in rows.iter().enumerate() {
+                misses.push((row, k));
+            }
+        }
+
+        // Disk miss path: deduplicate, sort by (file, offset), and read in parallel so a step
+        // waits for ~1 disk read RTT rather than 16 (or 128 for drafted tokens).
+        let t_disk = Instant::now();
+        self.activity.note_disk_miss();
+        self.awake.touch();
+        let miss_count = misses.len() as u64;
+        misses.sort_unstable_by_key(|&(r, _)| r);
+        let mut uniq: Vec<(u64, u64, usize, u64)> = Vec::with_capacity(misses.len());
+        let mut dst_of: Vec<(usize, usize)> = Vec::with_capacity(misses.len());
         let mut prev_row = u64::MAX;
-        for &(row, k) in &order {
+        for &(row, k) in &misses {
             if row != prev_row || uniq.is_empty() {
                 let (shard, in_shard) =
                     resolve_q4_ple_shard(row, self.split_parts, self.shard_rows)?;
                 let s = self.shards[shard as usize];
+                if s.file >= self.files.len() {
+                    return Err(format!("PLE row {row}: backing file is closed"));
+                }
                 let at = s.offset + in_shard * row_bytes as u64;
                 uniq.push((row, shard, s.file, at));
                 prev_row = row;
             }
             dst_of.push((uniq.len() - 1, k));
         }
-        // Re-order unique reads by `(file, at)` while remembering each unique entry's slot.
         let mut read_order: Vec<usize> = (0..uniq.len()).collect();
         read_order.sort_unstable_by_key(|&i| (uniq[i].2, uniq[i].3));
+        let ordered_items: Vec<(u64, u64, usize, u64)> =
+            read_order.iter().map(|&i| uniq[i]).collect();
+        let pool = self.io_pool.get_or_init(PleIoPool::default_pool);
+        let ordered_buf = pool.read_parallel(
+            &self.files,
+            self.dtype,
+            head_bytes,
+            row_bytes,
+            ordered_items,
+            worker_limit,
+        )?;
         let mut uniq_buf = vec![0u8; uniq.len() * head_bytes];
-        let n_threads = worker_limit.clamp(1, 64).min(uniq.len().div_ceil(16).max(1));
-        let chunk_items = uniq.len().div_ceil(n_threads);
-        // Materialize in read_order so each thread writes a disjoint contiguous slice of `ordered_buf`.
-        let mut ordered_buf = vec![0u8; uniq.len() * head_bytes];
-        let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-        std::thread::scope(|s| {
-            let mut rest_buf = ordered_buf.as_mut_slice();
-            let mut rest_idx = read_order.as_slice();
-            while !rest_idx.is_empty() {
-                let take = chunk_items.min(rest_idx.len());
-                let (idx_chunk, idx_next) = rest_idx.split_at(take);
-                let (buf_chunk, buf_next) = rest_buf.split_at_mut(take * head_bytes);
-                rest_idx = idx_next;
-                rest_buf = buf_next;
-                let uniq_ref = &uniq;
-                let err_ref = &first_err;
-                s.spawn(move || {
-                    for &ui in idx_chunk {
-                        let (_, _, file, at) = uniq_ref[ui];
-                        advise(&self.files[file], at, row_bytes as u64, FileAdvice::WillNeed);
-                    }
-                    let mut f32_buf = if self.dtype == RowDtype::F32 {
-                        vec![0u8; row_bytes]
-                    } else {
-                        Vec::new()
-                    };
-                    for (j, &ui) in idx_chunk.iter().enumerate() {
-                        let (row, shard, file, at) = uniq_ref[ui];
-                        let dst = &mut buf_chunk[j * head_bytes..(j + 1) * head_bytes];
-                        if let Err(e) = self.read_row_bf16(row, shard, file, at, dst, &mut f32_buf) {
-                            let mut g = err_ref.lock().unwrap();
-                            if g.is_none() {
-                                *g = Some(e);
-                            }
-                            return;
-                        }
-                    }
-                });
-            }
-        });
-        if let Some(e) = first_err.into_inner().unwrap() {
-            return Err(e);
-        }
         for (j, &ui) in read_order.iter().enumerate() {
             uniq_buf[ui * head_bytes..(ui + 1) * head_bytes]
                 .copy_from_slice(&ordered_buf[j * head_bytes..(j + 1) * head_bytes]);
@@ -869,6 +1129,12 @@ impl Qwen4Ple {
             out[k * head_bytes..(k + 1) * head_bytes]
                 .copy_from_slice(&uniq_buf[ui * head_bytes..(ui + 1) * head_bytes]);
         }
+        self.activity
+            .disk_rows
+            .fetch_add(miss_count, Ordering::Relaxed);
+        self.activity
+            .disk_wait_ns
+            .fetch_add(t_disk.elapsed().as_nanos() as u64, Ordering::Relaxed);
         Ok(())
     }
 
@@ -961,7 +1227,7 @@ impl PleAhead {
     }
 }
 
-fn f32_row_to_bf16(src: &[u8], dst: &mut [u8]) {
+pub(crate) fn f32_row_to_bf16(src: &[u8], dst: &mut [u8]) {
     for (d, c) in dst.chunks_exact_mut(2).zip(src.chunks_exact(4)) {
         d.copy_from_slice(&f32_to_bf16(f32::from_le_bytes(c.try_into().unwrap())).to_le_bytes());
     }
@@ -1690,5 +1956,187 @@ mod tests {
         assert_eq!(f32_to_bf16(f32::from_bits(0x3F80_8000)), 0x3F80); // tie to even
         assert_eq!(f32_to_bf16(f32::from_bits(0x3F81_8000)), 0x3F82);
         assert!(f32_to_bf16(f32::NAN) & 0x7F80 == 0x7F80);
+    }
+
+    #[test]
+    fn chunked_ram_partial_full_batch_and_checksum_fallback_match_disk_bit_for_bit() {
+        use std::time::Duration;
+        let cfg = tiny_cfg();
+        for dtype in [RowDtype::Bf16, RowDtype::F32] {
+            let dir = temp_dir(match dtype {
+                RowDtype::Bf16 => "chunked-bf16",
+                RowDtype::F32 => "chunked-f32",
+            });
+            let store = write_checkpoint(&dir, &cfg, true, dtype);
+            let disk_table = Qwen4Ple::open(&dir, &store, PREFIX, &cfg, 0).unwrap();
+            let seq = stream(48, 19);
+            let ctx0 = PleContext::new(&cfg);
+            let mut ctx1 = PleContext::new(&cfg);
+            ctx1.advance(&seq[..5]);
+
+            let bytes_one = seq.len() * cfg.ple_embed_dim as usize * 2;
+            let mut want_single = vec![0u8; bytes_one];
+            disk_table.lookup_bf16_bytes(&ctx0, &seq, &mut want_single).unwrap();
+
+            // Multi-lane batched lookup matches concatenated single-lane lookups.
+            let mut want_lane1 = vec![0u8; seq.len() * cfg.ple_embed_dim as usize * 2];
+            disk_table.lookup_bf16_bytes(&ctx1, &seq, &mut want_lane1).unwrap();
+            let mut got_batch = vec![0u8; bytes_one * 2];
+            disk_table
+                .lookup_batch_bf16_bytes(&[(&ctx0, &seq), (&ctx1, &seq)], &mut got_batch)
+                .unwrap();
+            assert_eq!(&got_batch[..bytes_one], want_single.as_slice());
+            assert_eq!(&got_batch[bytes_one..], want_lane1.as_slice());
+            assert_eq!(disk_table.stats().ram_rows, 0);
+            assert!(disk_table.stats().disk_rows > 0);
+
+            // Split into 4 small chunks: load only the first 2 chunks (partial RAM).
+            let chunk_rows = disk_table.rows().div_ceil(4);
+            let one_chunk_mapped =
+                AnonMap::base_mapped_len(chunk_rows * disk_table.row_width() as u64).unwrap();
+            assert_eq!(
+                ResidentTable::chunks_for_budget(
+                    disk_table.rows(),
+                    disk_table.row_width(),
+                    chunk_rows,
+                    one_chunk_mapped * 2,
+                ),
+                2
+            );
+            assert_eq!(
+                ResidentTable::chunks_for_budget(
+                    disk_table.rows(),
+                    disk_table.row_width(),
+                    chunk_rows,
+                    one_chunk_mapped - 1,
+                ),
+                0
+            );
+
+            let part_table = Qwen4Ple::open(&dir, &store, PREFIX, &cfg, 0).unwrap();
+            let backing = ResidentBacking {
+                layer_label: 1,
+                dtype: part_table.dtype,
+                head_dim: part_table.head_dim,
+                split_parts: part_table.split_parts,
+                shard_rows: part_table.shard_rows,
+                shards: part_table.shards.clone(),
+                files: Arc::clone(&part_table.files),
+            };
+            let ram = Arc::new(ResidentTable::start(
+                backing,
+                Arc::clone(&part_table.activity),
+                one_chunk_mapped * 2,
+                Some(0),
+                chunk_rows,
+                false,
+            ));
+            assert!(ram.wait_until_loaded(Duration::from_secs(10)));
+            assert_eq!(ram.loaded_chunks(), 2);
+            assert_eq!(ram.total_chunks(), 4);
+            let _ = part_table.chunked.set(Arc::clone(&ram));
+
+            let mut got_part = vec![0u8; bytes_one];
+            part_table.lookup_bf16_bytes(&ctx0, &seq, &mut got_part).unwrap();
+            assert_eq!(got_part, want_single);
+            let st_part = part_table.stats();
+            assert!(st_part.ram_rows > 0 && st_part.disk_rows > 0, "{st_part:?}");
+
+            // Full RAM load + checksum corruption detection and seamless fallback to disk.
+            let full_table = Qwen4Ple::open(&dir, &store, PREFIX, &cfg, 0).unwrap();
+            let backing_full = ResidentBacking {
+                layer_label: 1,
+                dtype: full_table.dtype,
+                head_dim: full_table.head_dim,
+                split_parts: full_table.split_parts,
+                shard_rows: full_table.shard_rows,
+                shards: full_table.shards.clone(),
+                files: Arc::clone(&full_table.files),
+            };
+            let ram_full = Arc::new(ResidentTable::start(
+                backing_full,
+                Arc::clone(&full_table.activity),
+                one_chunk_mapped * 4,
+                Some(0),
+                chunk_rows,
+                false,
+            ));
+            assert!(ram_full.wait_until_loaded(Duration::from_secs(10)));
+            assert_eq!(ram_full.loaded_chunks(), 4);
+            let _ = full_table.chunked.set(Arc::clone(&ram_full));
+
+            let mut got_full = vec![0u8; bytes_one];
+            full_table.lookup_bf16_bytes(&ctx0, &seq, &mut got_full).unwrap();
+            assert_eq!(got_full, want_single);
+            assert_eq!(full_table.stats().disk_rows, 0);
+            assert_eq!(full_table.stats().ram_rows, (seq.len() * 4) as u64);
+
+            // Corrupt 1 bit in chunk 0, verify scrubber catches and drops only chunk 0,
+            // and subsequent lookup still returns exact uncorrupted bytes from disk.
+            assert!(ram_full.verify_chunk(0));
+            assert!(ram_full.corrupt_byte_for_test(0, 0));
+            assert!(!ram_full.verify_chunk(0));
+            assert_eq!(ram_full.corrupt_chunks(), 1);
+            assert_eq!(ram_full.loaded_chunks(), 3);
+            let mut got_after_corrupt = vec![0u8; bytes_one];
+            full_table
+                .lookup_bf16_bytes(&ctx0, &seq, &mut got_after_corrupt)
+                .unwrap();
+            assert_eq!(got_after_corrupt, want_single);
+            assert!(full_table.stats().disk_rows > 0);
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn two_entries_of_one_checkpoint_share_one_ram_copy_and_release_on_drop() {
+        use std::time::Duration;
+        let cfg = tiny_cfg();
+        let dir = temp_dir("shared-copy");
+        let store = write_checkpoint(&dir, &cfg, true, RowDtype::Bf16);
+        let t1 = Qwen4Ple::open(&dir, &store, PREFIX, &cfg, 0).unwrap();
+        let t2 = Qwen4Ple::open(&dir, &store, PREFIX, &cfg, 0).unwrap();
+        t1.start_background_ram(1, "ram".parse().unwrap(), Some(0)).unwrap();
+        t2.start_background_ram(1, "ram".parse().unwrap(), Some(0)).unwrap();
+        let r1 = t1.chunked.get().unwrap();
+        let r2 = t2.chunked.get().unwrap();
+        assert!(Arc::ptr_eq(r1, r2));
+        assert!(r1.wait_until_loaded(Duration::from_secs(10)));
+        let weak = Arc::downgrade(r1);
+        drop(t1);
+        assert!(weak.upgrade().is_some(), "second entry must keep shared copy alive");
+        drop(t2);
+        assert!(weak.upgrade().is_none(), "unloading last entry must release all host memory");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_ram_budget_respects_16gib_headroom_cgroup_and_explicit_cache_ram() {
+        use crate::hostmem::{Group, HostMemory};
+        let g = 1u64 << 30;
+        // 85 GiB container limit, 2 GiB in use -> 83 GiB available; 16 GiB headroom -> 67 GiB for PLE.
+        let host = HostMemory {
+            host_available: 86 * g,
+            groups: vec![Group {
+                limit: Some(85 * g),
+                high: None,
+                in_use: Some(2 * g),
+            }],
+            unread: None,
+        };
+        assert_eq!(ple_storage::direct_ram_available(&host, Some(0)), 67 * g);
+        assert_eq!(ple_storage::direct_ram_available(&host, Some(20 * g)), 47 * g);
+        assert_eq!(ple_storage::direct_ram_available(&host, Some(40 * g)), 27 * g);
+        // Tight host (16 GiB available -> 0 for PLE, never underflows).
+        let tight = HostMemory::of_host(16 * g);
+        assert_eq!(ple_storage::direct_ram_available(&tight, Some(0)), 0);
+        // Unknown cgroup/host limits -> 0 (safe fallback to file reads).
+        let unknown = HostMemory {
+            host_available: 100 * g,
+            groups: vec![],
+            unread: Some("unreadable".into()),
+        };
+        assert_eq!(ple_storage::direct_ram_available(&unknown, Some(0)), 0);
     }
 }

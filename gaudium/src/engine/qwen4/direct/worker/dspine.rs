@@ -111,9 +111,10 @@ fn allocated_plan(plans: &[MemReport], ledger: [u64; 5], total: u64) -> Option<&
         .find(|p| p.total_bytes() == total && p.totals() == ledger)
 }
 
-pub(crate) fn preflight_dspine(h6: &Path, profile: &Path) -> Result<(), String> {
+/// `routed`: the owner routes experts ([`ds::preflight`]).
+pub(crate) fn preflight_dspine(h6: &Path, profile: &Path, routed: bool) -> Result<(), String> {
     coefficients(h6)?;
-    ds::preflight(profile)
+    ds::preflight(profile, routed)
 }
 
 pub(crate) fn start_dspine(
@@ -125,7 +126,7 @@ pub(crate) fn start_dspine(
 ) -> Result<Box<dyn GenEngine>, String> {
     // Without a NIC profile the owner runs on stock engines with no taps.
     match profile {
-        Some(profile) => preflight_dspine(h6, profile)?,
+        Some(profile) => preflight_dspine(h6, profile, crate::engine::model_spec(&cfg.model_dir)?.is_moe())?,
         None => drop(coefficients(h6)?),
     }
     // A DFusion seed names no drafter: the child loads the target alone.
@@ -1259,11 +1260,10 @@ fn dflash_widths_at(
         return Err("unsupported sample check or conflicting Direct DFlash2 widths".into());
     }
     let pin = p.force_draft_k.or(p.spec_k);
-    // A host-picked request (penalties, logit_bias, a grammar) keeps the drafter: the parent
-    // picks each verified row in order with the request's picker, and the block stops at the
-    // first draft that differs from its pick.
-    let plain = p.logprobs.is_some()
-        || p.force_tokens.is_some()
+    // A host-picked request (penalties, logit_bias, a grammar) keeps the drafter, and so does one
+    // that asks for log probabilities: the parent picks and scores each verified row in order
+    // with the request's picker, and the block stops at the first draft that differs from its pick.
+    let plain = p.force_tokens.is_some()
         || p.non_speculative
         || p.k0_plain
         || pin == Some(0);
@@ -1308,7 +1308,7 @@ mod tests {
     }
 
     #[test]
-    fn dflash_admission_verifies_sampling_but_keeps_constraints_on_k0() {
+    fn dflash_admission_keeps_the_drafter_for_every_row_the_parent_picks() {
         let mut p = GenParams::default();
         assert_eq!(dflash_widths(&[3], &p).unwrap().0, [1, 3, 7]);
         for k in [1, 3, 7] {
@@ -1326,6 +1326,12 @@ mod tests {
         assert!(q.host_picked() && q4_needs_row(&q));
         assert_eq!(dflash_widths(&[3], &q).unwrap().0, [7]);
         q.spec_k = None;
+        assert_eq!(dflash_widths(&[3], &q).unwrap().0, [1, 3, 7]);
+        // log probabilities: read off the rows the parent picks
+        q.logprobs = Some(crate::logprobs::LogprobTap::new(3));
+        assert_eq!(dflash_widths(&[3], &q).unwrap().0, [1, 3, 7]);
+        q.penalties = Default::default();
+        assert!(!q.host_picked() && q4_needs_row(&q));
         assert_eq!(dflash_widths(&[3], &q).unwrap().0, [1, 3, 7]);
         q.non_speculative = true;
         assert!(dflash_widths(&[3], &q).unwrap().0.is_empty());

@@ -546,17 +546,17 @@ impl Resident<'_, '_> {
                     })?
                 {
                     if single && hit.meta.match_end + hit.tokens.len() > prompt.len() {
-                        let draft = draft.propose(s, lane, r, n, prime, false)?;
+                        let draft = draft.propose(s, lane, r, n, prime, false, false)?;
                         return Ok(Proposal::Competing(draft, hit));
                     }
                     // Refresh the drafter KV from committed rows. A lookup hit
                     // supplies its own width and never reads the stale scores.
-                    draft.propose(s, lane, r, n, prime, true)?;
+                    draft.propose(s, lane, r, n, prime, true, false)?;
                     return Ok(Proposal::Lookup(hit));
                 }
             }
             Ok(Proposal::Drafter(
-                draft.propose(s, lane, r, n, prime, false)?,
+                draft.propose(s, lane, r, n, prime, false, false)?,
             ))
         };
         while lane.pos < prompt.len() {
@@ -603,7 +603,7 @@ impl Resident<'_, '_> {
                 let whole = eligible && !crate::signals::term_requested();
                 if whole {
                     if let Some(draft) = flash {
-                        draft.propose(s, &lane, &r, n, true, true)?;
+                        draft.propose(s, &lane, &r, n, true, true, false)?;
                     }
                     lane.advance(&input, n, committed_gdn)?;
                     s.settle(&mut lane, input.len(), committed_gdn)?;
@@ -632,7 +632,7 @@ impl Resident<'_, '_> {
                         && !cancelled())))
             {
                 if !last {
-                    draft.propose(s, &lane, &r, n, true, true)?;
+                    draft.propose(s, &lane, &r, n, true, true, false)?;
                 } else {
                     pending_proposal = propose_next(s, &lane, &r, n, true, anchor, committed, budget.remaining() - 1, &mut lookup)?;
                 }

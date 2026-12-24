@@ -57,6 +57,21 @@ pub struct SlotSpecConfig {
     pub ring: u64,
 }
 
+impl SlotSpecConfig {
+    /// Whether the slots are lanes of a one-lane load's layout ([`RowsPlan::build_paired_ctx`]).
+    pub(in super::super) fn paired(&self) -> bool {
+        self.ring == RING
+    }
+}
+
+/// The tensor of a one-lane step that slot tensor `s{j}_<rest>` of a paired step is.
+fn of_one_lane(rest: &str) -> &str {
+    match rest {
+        "rp_first" => "sp_rp_first",
+        rest => rest,
+    }
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 struct Region {
     offset: u64,
@@ -347,6 +362,9 @@ pub struct RowsPlan {
     /// exceed one completion window. Its products bind as row panels, and its
     /// scratch is reused only across drained layer sections.
     pub(in super::super) striped_indexer: bool,
+    /// A wide tile whose buffers share memory from program to program ([`packed_lifetimes`]), not
+    /// only from section to section.
+    pub(in super::super) packed: bool,
     /// The expert pass of a grouped step (`multi::group`).
     pub(in super::super) experts: Pass,
     pub(in super::super) slot_spec: Option<SlotSpecConfig>,
@@ -393,14 +411,14 @@ struct Chip {
 }
 
 /// The blocks of `activations` that go to `limit` bytes of on-chip memory, the smallest first: a
-/// step passes the narrow rows between its layers many times, and a gathered cache once. Nothing
-/// moves unless all but the gathered caches fit. On the card a step with only its small rows there
+/// step passes the narrow rows between its layers many times, and what `large` names once. Nothing
+/// moves unless all but those fit. On the card a step with only its small rows there
 /// was slower than one without (8.92 against 8.78 ms at four rows, 12.12 against 11.77 at eight).
 // TODO(rusty-bends-overhaul): tensors that share bytes of the slab share them on the chip at the
 // same distance, the places are aligned, disjoint and inside `limit`, and no block with a byte of
 // `stay` moves.
-fn on_chip(activations: &BTreeMap<String, Region>, stay: &[Region], limit: u64) -> Vec<Chip> {
-    let mut regions: Vec<(Region, bool)> = activations.iter().filter(|(_, r)| r.bytes > 0).map(|(n, &r)| (r, gather(n))).collect();
+fn on_chip(activations: &BTreeMap<String, Region>, large: impl Fn(&str) -> bool, stay: &[Region], limit: u64) -> Vec<Chip> {
+    let mut regions: Vec<(Region, bool)> = activations.iter().filter(|(_, r)| r.bytes > 0).map(|(n, &r)| (r, large(n))).collect();
     regions.sort_by_key(|(r, _)| r.offset);
     let mut blocks: Vec<(Region, bool)> = vec![];
     for (r, cache) in regions {
@@ -447,7 +465,7 @@ fn step(spec: &ModelSpec, rows: u64, ctx: u64) -> GraphBuilder {
     gb
 }
 
-fn two_slot_step(spec: &ModelSpec, slot_rows: u64, ctx: u64) -> GraphBuilder {
+fn two_slot_step(spec: &ModelSpec, slot_rows: u64, ctx: u64, ring: u64) -> GraphBuilder {
     let mut gb = GraphBuilder::new(format!(
         "direct_q4_replay_B{TWO_SLOT_LANES}_W{slot_rows}_{slot_rows}"
     ));
@@ -457,7 +475,7 @@ fn two_slot_step(spec: &ModelSpec, slot_rows: u64, ctx: u64) -> GraphBuilder {
         ctx,
         ctx / KV_CHUNK,
         &[slot_rows, slot_rows],
-        TWO_SLOT_RING,
+        ring,
         true,
         true,
         true,
@@ -483,6 +501,11 @@ fn fp8_constants(g: &GraphBuilder, weights: &mut BTreeMap<String, u64>) -> Resul
 fn gather(name: &str) -> bool {
     let rest = crate::core::lanes::slot_bound(name).map_or(name, |(_, r)| r);
     split_layer(rest).is_some_and(|(_, field)| matches!(field, "kg" | "vg"))
+}
+
+/// The index scores of one lane's step, a row of all blocks for every query head, and their sums.
+fn scores(name: &str) -> bool {
+    split_layer(name).is_some_and(|(_, field)| matches!(field, "isc" | "iss"))
 }
 
 /// Recurrent, embedding and attention work: its kernels, its fixed-weight
@@ -676,6 +699,61 @@ fn prompt_lifetimes(
     Ok(())
 }
 
+/// Programs of one drained section of a packed tile: what comes before its attention core, the core up
+/// to the choice of blocks, the rest of the core, and what comes behind it.
+const PACKED_PROGRAMS: usize = 4;
+
+/// [`prompt_lifetimes`] by program: the card runs the programs of a tile one after the other, so what
+/// one leaves unread is free for the next. The index scores are the largest buffer of a deep tile, the
+/// gathered rows the next, and no program needs both.
+// TODO(rusty-bends-overhaul): two buffers that one program uses share no byte, a buffer keeps its
+// bytes from its first program to its last, and the lowered programs are those counted here.
+fn packed_lifetimes(nodes: &[NodeIoView<'_>], blocks: &mut [super::Block<'_>]) -> Result<()> {
+    let width = super::LAYERS.div_ceil(DRAINED_SECTIONS);
+    let whole = (0, DRAINED_SECTIONS * PACKED_PROGRAMS - 1);
+    let mut uses = BTreeMap::new();
+    let mut now = 0;
+    for node in nodes {
+        let used = match split_layer(node.name) {
+            Some((l, op)) if l < super::LAYERS => {
+                let step = match op {
+                    "qsa_dot" => 1,
+                    "qsa_gather" => 2,
+                    "attn_post" => 3,
+                    _ => 0,
+                };
+                let at = (l / width * PACKED_PROGRAMS + step).max(now);
+                if at / PACKED_PROGRAMS != l / width || step > 0 && at != l / width * PACKED_PROGRAMS + step {
+                    return Err(format!("{} of a packed prompt step is out of order", node.name));
+                }
+                now = at;
+                (at, at)
+            }
+            Some(_) => return Err("unexpected layer in wide prompt step".into()),
+            None => whole,
+        };
+        for t in node.inputs.iter().chain(&node.outputs) {
+            let (first, last) = uses.entry(t.name).or_insert(used);
+            *first = (*first).min(used.0);
+            *last = (*last).max(used.1);
+            // (a core that reads the cache in place reads the masks where the gather reads its list)
+            if t.name.ends_with("_qsel") && used != whole {
+                *last = (*last).max(used.0 / PACKED_PROGRAMS * PACKED_PROGRAMS + 2);
+            }
+        }
+    }
+    for block in blocks {
+        let of = |&(name, _, _): &(&str, u64, u64)| match split_layer(name) {
+            Some(_) if name != "L1_ple_emb" => uses.get(name).copied().ok_or("missing prompt tensor access"),
+            _ => Ok(whole),
+        };
+        let all = block.members.iter().map(of).collect::<std::result::Result<Vec<_>, _>>()?;
+        block.first = all.iter().map(|u| u.0).min().ok_or("an empty prompt block")?;
+        block.last = all.iter().map(|u| u.1).max().ok_or("an empty prompt block")?;
+    }
+    Ok(())
+}
+
 fn classify_slot_step(name: &str) -> (BufKind, String) {
     if let Some((j, rest)) = crate::core::lanes::slot_bound(name) {
         let pfx = format!("s{j}_");
@@ -730,16 +808,18 @@ impl RowsPlan {
     }
 
     /// How many planes the index scores of the first `positions` positions fill, or `None` where they
-    /// are rows of all blocks: outside the prompt tiles of one lane from 32 rows on, with fewer than
-    /// two planes, which would be the same bytes, with a part of one, and where the products would
-    /// crowd a section's operations ([`INDEX_PRODUCTS`]).
+    /// are rows of all blocks: outside the steps of one lane, with a part of a plane, with fewer than
+    /// two planes, which would be the same bytes, and where the products would crowd a section's
+    /// operations ([`INDEX_PRODUCTS`]). In planes every tile is a product of its own, and the SDK
+    /// puts many of those in one dispatch in any kind of program; a product of several tiles takes a
+    /// dispatch a tile in a program with pairs.
     // TODO(rusty-bends-overhaul): the products and the score sums of a step ask the same question, so
     // both see one layout.
     pub(in crate::engine::qwen4::direct) fn score_planes(&self, positions: u64) -> Option<u32> {
-        let prompt = self.prompt_only || self.rows >= 32 && !self.batched && self.slot_spec.is_none() && !self.striped_indexer;
+        let one_lane = !self.batched && self.slot_spec.is_none();
         let (blocks, plane) = (positions.min(self.max_ctx) / 4, u64::from(super::attention::INDEX_COLUMNS));
-        let fits = blocks / plane * (4 * self.rows).div_ceil(64) <= INDEX_PRODUCTS[usize::from(!self.prompt_only)];
-        (prompt && fits && blocks > plane && blocks.is_multiple_of(plane)).then(|| (blocks / plane) as u32)
+        let fits = blocks / plane * (4 * self.rows).div_ceil(super::attention::INDEX_ROWS.into()) <= INDEX_PRODUCTS[usize::from(!self.prompt_only)];
+        (one_lane && fits && blocks > plane && blocks.is_multiple_of(plane)).then(|| (blocks / plane) as u32)
     }
 
     /// Layers whose experts this step runs, the first ones of the model.
@@ -777,6 +857,16 @@ impl RowsPlan {
         rows: u64,
         max_ctx: u64,
     ) -> Result<Self> {
+        Self::wide_prompt(spec, rows, max_ctx, false)
+    }
+
+    /// [`Self::build_wide_prompt_ctx`] in as little workspace as its programs need: the same
+    /// operations on the same values, each attention core in one more program.
+    pub(in crate::engine::qwen4::direct) fn build_wide_prompt_packed(spec: &ModelSpec, rows: u64, max_ctx: u64) -> Result<Self> {
+        Self::wide_prompt(spec, rows, max_ctx, true)
+    }
+
+    fn wide_prompt(spec: &ModelSpec, rows: u64, max_ctx: u64, packed: bool) -> Result<Self> {
         if !super::super::wide_prompt::is_wide_rows(rows) {
             return Err(format!(
                 "unsupported wide prompt width {rows} (supported: {:?})", super::super::wide_prompt::WIDE_ROWS
@@ -838,16 +928,22 @@ impl RowsPlan {
             kept.push(b);
         }
         grouped_workspace(&mut kept, direct_experts::pass(spec, rows), expert_layers(true), spec.fp8_moe_experts)?;
-        prompt_lifetimes(&nodes, &mut kept, DRAINED_SECTIONS)?;
+        let end = if packed {
+            packed_lifetimes(&nodes, &mut kept)?;
+            DRAINED_SECTIONS * PACKED_PROGRAMS
+        } else {
+            prompt_lifetimes(&nodes, &mut kept, DRAINED_SECTIONS)?;
+            DRAINED_SECTIONS
+        };
         let raws = raw_products(&g, &nodes)?;
         sequence_bytes += stage_raw(&mut kept, &raws)?;
         // The drafter reads its residual taps after the whole step.
         for b in &mut kept {
             if b.members.iter().any(|(name, _, _)| graphs::Q4_DRAFT_TAPS.contains(name)) {
-                b.last = DRAINED_SECTIONS - 1;
+                b.last = end - 1;
             }
         }
-        let scratch_bytes = place(&mut kept, u64::MAX / 2)?;
+        let scratch_bytes = if packed { super::place_tight(&mut kept)? } else { place(&mut kept, u64::MAX / 2)? };
         let own = |&(name, at, bytes): &(&str, u64, u64)| (name.to_owned(), at, bytes);
         let placed = kept.iter().map(|b| Placed { offset: b.offset, bytes: b.bytes, members: b.members.iter().map(own).collect() }).collect();
         let mut activations = BTreeMap::new();
@@ -869,6 +965,7 @@ impl RowsPlan {
             batched: false,
             prompt_only: true,
             striped_indexer: false,
+            packed,
             experts: direct_experts::pass(spec, rows),
             slot_spec: None,
             views,
@@ -1114,6 +1211,7 @@ impl RowsPlan {
             batched: false,
             prompt_only: false,
             striped_indexer,
+            packed: false,
             experts: direct_experts::pass(spec, rows),
             slot_spec: None,
             views,
@@ -1178,7 +1276,9 @@ impl RowsPlan {
                 .chain((0..super::LAYERS).filter(|_| plan.layout.fp8_experts()).map(Self::fp8_words))
                 .filter_map(|name| plan.activations.get(&name).copied())
                 .collect();
-            plan.chip = on_chip(&plan.activations, &stay, SRAM_BYTES);
+            // (at the longest contexts the index scores of one row fill the chip alone)
+            let large = |name: &str| gather(name) || rows == 1 && scores(name);
+            plan.chip = on_chip(&plan.activations, large, &stay, SRAM_BYTES);
         }
         Ok(plan)
     }
@@ -1344,6 +1444,7 @@ impl RowsPlan {
             batched: true,
             prompt_only: false,
             striped_indexer: false,
+            packed: false,
             experts: direct_experts::pass(spec, rows),
             slot_spec: None,
             views,
@@ -1445,9 +1546,28 @@ impl RowsPlan {
                 "unsupported Direct two-slot width {slot_rows} rows/slot (expected 1 or 4)"
             ));
         }
+        Self::two_slots(spec, slot_rows, max_ctx, None)
+    }
+
+    /// One verify step of `slot_rows` rows for each of two lanes of a load whose one-lane layout is
+    /// `one`: the trunk runs once over the packed rows, and each slot has the caches, states and step
+    /// I/O of its own lane, laid out as in `one` ([`Self::bind_lanes`]).
+    // TODO(rusty-bends-overhaul): every slot tensor is a tensor of the one-lane step of `slot_rows`
+    // rows, with its size and at its place, so a lane goes from one step to the other between tokens.
+    pub(in super::super) fn build_paired_ctx(spec: &ModelSpec, slot_rows: u64, max_ctx: u64, one: &Layout) -> Result<Self> {
+        if !matches!(slot_rows, 2 | 4) || !(KV_CHUNK..=MAX_CTX).contains(&max_ctx) || !max_ctx.is_multiple_of(KV_CHUNK) {
+            return Err(format!("no step of two lanes with {slot_rows} rows each at {max_ctx} positions"));
+        }
+        Self::two_slots(spec, slot_rows, max_ctx, Some(one))
+    }
+
+    /// The step of two slots, whose layout is its own or, with `one`, that of two lanes.
+    fn two_slots(spec: &ModelSpec, slot_rows: u64, max_ctx: u64, one: Option<&Layout>) -> Result<Self> {
         let rows = TWO_SLOT_LANES
             .checked_mul(slot_rows)
             .ok_or("two-slot row count overflow")?;
+        let own_widths = [slot_rows];
+        let (ring, widths) = if one.is_some() { (RING, &own_widths[..]) } else { (TWO_SLOT_RING, &TWO_SLOT_WIDTHS[..]) };
         // Validate the measured routed BF16 Qwen4-35B-A3B geometry and pull the
         // full unpacked weight catalog (including separate `ahc_W_dn` / `ahc_W_inj`).
         let plain = DecodePlan::graph(spec)?;
@@ -1466,8 +1586,8 @@ impl RowsPlan {
         };
 
         let mut own = None;
-        for w in TWO_SLOT_WIDTHS {
-            let g = two_slot_step(spec, w, max_ctx);
+        for &w in widths {
+            let g = two_slot_step(spec, w, max_ctx, ring);
             for (name, _, _, bytes) in g.persistent_tensor_specs() {
                 if crate::engine::mme_moe::is_mme_wave_ctrl_tensor(&name) {
                     continue;
@@ -1545,10 +1665,16 @@ impl RowsPlan {
                 let [(name, 0, bytes)] = b.members.as_slice() else {
                     return Err("aliased cache gather in two-slot replay plan".into());
                 };
+                if one.is_some() {
+                    // (as in a one-lane step, whose layout has no place for them)
+                    gather_bytes += *bytes;
+                    kept.push(b);
+                    continue;
+                }
                 if *bytes != b.bytes
                     || !bytes.is_multiple_of(slot_rows)
                     || moved
-                        .insert((*name).to_string(), *bytes / slot_rows * TWO_SLOT_RING)
+                        .insert((*name).to_string(), *bytes / slot_rows * ring)
                         .is_some()
                 {
                     return Err(format!("unexpected two-slot cache gather {name}"));
@@ -1562,7 +1688,7 @@ impl RowsPlan {
                 kept.push(b);
             }
         }
-        let scratch_bytes = place(&mut kept, u64::MAX / 2)?;
+        let mut scratch_bytes = place(&mut kept, u64::MAX / 2)?;
         let mut activations = BTreeMap::new();
         for b in &kept {
             for &(name, off, bytes) in &b.members {
@@ -1575,28 +1701,43 @@ impl RowsPlan {
                 }
             }
         }
+        if one.is_some() {
+            // The tokens a lane's rows predict: an activation of a one-lane step too.
+            // TODO(rusty-bends-overhaul): each lane's predictions have lines no activation has.
+            for j in 0..TWO_SLOT_LANES {
+                let r = Region { offset: scratch_bytes.next_multiple_of(CACHE_LINE), bytes: 4 * slot_rows };
+                scratch_bytes = r.offset + CACHE_LINE;
+                activations.insert(format!("s{j}_tokens"), r);
+            }
+        }
         // Packed PLE rows (`[2048, total_rows]`) live in the width-dependent scratch slab.
         src.scratch.remove("L1_ple_emb");
 
         let mut layout = Layout::default();
-        layout.weights = layout.fixed(src.weights)?;
-        layout.kv = layout.fixed(src.kv)?;
-        let start = layout.bytes;
-        for (name, bytes) in src.pairs {
-            let pair = [layout.reserve(bytes)?, layout.reserve(bytes)?];
-            layout.pairs.insert(name, pair);
+        if let Some(one) = one {
+            // (the second lane's part behind the first's: `bind` alone has it there)
+            layout = one.clone();
+            layout.bytes += one.own_bytes();
+        } else {
+            layout.weights = layout.fixed(src.weights)?;
+            layout.kv = layout.fixed(src.kv)?;
+            let start = layout.bytes;
+            for (name, bytes) in src.pairs {
+                let pair = [layout.reserve(bytes)?, layout.reserve(bytes)?];
+                layout.pairs.insert(name, pair);
+            }
+            layout.fixed(src.ckpts)?;
+            layout.recurrent = layout.bytes - start;
+            layout.step_io = layout.fixed(src.scratch)?;
+            // TODO(rusty-bends-overhaul): every per-slot QSA gather plane lies past `gather_offset`.
+            layout.gather_offset = layout.bytes;
+            layout.step_io += layout.fixed(moved)?;
         }
-        layout.fixed(src.ckpts)?;
-        layout.recurrent = layout.bytes - start;
-        layout.step_io = layout.fixed(src.scratch)?;
-        // TODO(rusty-bends-overhaul): every per-slot QSA gather plane lies past `gather_offset`.
-        layout.gather_offset = layout.bytes;
-        layout.step_io += layout.fixed(moved)?;
 
         let cfg = SlotSpecConfig {
             lanes: TWO_SLOT_LANES,
             slot_rows,
-            ring: TWO_SLOT_RING,
+            ring,
         };
         let mut plan = Self {
             rows,
@@ -1604,6 +1745,7 @@ impl RowsPlan {
             batched: true,
             prompt_only: false,
             striped_indexer: false,
+            packed: false,
             experts: direct_experts::pass(spec, rows),
             slot_spec: Some(cfg),
             views,
@@ -1666,7 +1808,7 @@ impl RowsPlan {
         let expected_pairs = usize::try_from(TWO_SLOT_LANES).unwrap() * (30 * 5 + 1);
         let expected_attn = usize::try_from(TWO_SLOT_LANES).unwrap() * 10 * 3;
         let expected_routed = 40 * 2 * usize::try_from(8 * rows).unwrap();
-        if plan.layout.pairs() != expected_pairs
+        if (one.is_none() && plan.layout.pairs() != expected_pairs)
             || plan.attention.len() != expected_attn
             || plan.routed != expected_routed
         {
@@ -1695,6 +1837,11 @@ impl RowsPlan {
             .map_err(|e| e.to_string())?;
         let bindings = plan.bind(model, scratch)?;
         plan.verify_two_slot_tap_spans(&bindings)?;
+        for name in plan.sizes.keys().filter(|_| one.is_some()) {
+            if !crate::engine::mme_moe::is_mme_wave_ctrl_tensor(name) && crate::engine::mme_moe::mme_wave_sentinel_base(name).is_none() && !name.ends_with("_ahc_W_dn_inj") {
+                bindings.tensor(name, false).map_err(|e| format!("a lane's {name}: {e}"))?;
+            }
+        }
         Ok(plan)
     }
 
@@ -1998,15 +2145,53 @@ impl RowsPlan {
         {
             return Err("invalid replay storage".into());
         }
+        let own = model.subspan(self.layout.weights, self.layout.own_bytes()).map_err(|e| e.to_string())?;
+        let lanes = match self.slot_spec {
+            Some(cfg) if cfg.paired() => {
+                let half = own.bytes() / 2;
+                let part = |j: u64| own.subspan(j * half, half).map(|s| (s, false)).map_err(|e| e.to_string());
+                Some([part(0)?, part(1)?])
+            }
+            _ => None,
+        };
         Ok(RowsBindings {
             plan: self,
             model: model
                 .subspan(0, self.layout.bytes)
                 .map_err(|e| e.to_string())?,
-            own: model.subspan(self.layout.weights, self.layout.own_bytes()).map_err(|e| e.to_string())?,
+            own,
+            lanes,
             scratch: scratch
                 .subspan(0, self.scratch_bytes)
                 .map_err(|e| e.to_string())?,
+            sram: None,
+            moved: None,
+        })
+    }
+
+    /// The bindings of a paired step whose slots are the lanes with these own parts, each a one-lane
+    /// layout's bytes behind its weights, and with the parity each lane's next step has.
+    // TODO(rusty-bends-overhaul): the parts are disjoint, and a slot's tensors lie in its lane's.
+    pub(in super::super) fn bind_lanes(&self, model: Span, owns: [Span; 2], odd: [bool; 2], scratch: Span) -> Result<RowsBindings<'_>> {
+        let bytes = self.layout.own_bytes() / 2;
+        if self.slot_spec.is_none_or(|cfg| !cfg.paired())
+            || owns.iter().any(|o| o.bytes() != bytes || !o.address().is_multiple_of(CACHE_LINE) || o.overlaps(scratch))
+            || owns[0].overlaps(owns[1])
+            || model.overlaps(scratch)
+            || !scratch.address().is_multiple_of(CACHE_LINE)
+        {
+            return Err("invalid storage of two lanes".into());
+        }
+        let weights = model.subspan(0, self.layout.weights).map_err(|e| e.to_string())?;
+        if owns.iter().any(|o| o.overlaps(weights)) {
+            return Err("a lane's part overlaps the weights".into());
+        }
+        Ok(RowsBindings {
+            plan: self,
+            model: weights,
+            own: owns[0],
+            lanes: Some([(owns[0], odd[0]), (owns[1], odd[1])]),
+            scratch: scratch.subspan(0, self.scratch_bytes).map_err(|e| e.to_string())?,
             sram: None,
             moved: None,
         })
@@ -2061,6 +2246,8 @@ pub struct RowsBindings<'a> {
     model: Span,
     /// Everything of the layout behind its weights: what a step writes and keeps.
     own: Span,
+    /// The own part and the parity of each slot's lane in a paired step (`own` is the first's or both).
+    lanes: Option<[(Span, bool); 2]>,
     scratch: Span,
     sram: Option<Span>,
     /// Tensors that lie elsewhere than the plan has them ([`Self::moved`]).
@@ -2075,8 +2262,12 @@ impl<'a> RowsBindings<'a> {
 }
 
 impl RowsBindings<'_> {
+    /// Whether these are of a step that two lanes share.
+    pub(in super::super) fn paired(&self) -> bool {
+        self.lanes.is_some()
+    }
     pub(in crate::engine::qwen4::direct) fn disjoint(&self, s: Span) -> bool {
-        !s.overlaps(self.model) && !s.overlaps(self.own) && !s.overlaps(self.scratch) && self.sram.is_none_or(|c| !s.overlaps(c))
+        !s.overlaps(self.model) && !s.overlaps(self.own) && self.lanes.iter().flatten().all(|l| !s.overlaps(l.0)) && !s.overlaps(self.scratch) && self.sram.is_none_or(|c| !s.overlaps(c))
     }
     /// Two activations of the step that lie one behind the other, as one span.
     // TODO(rusty-bends-overhaul): the span is exactly the bytes of the two.
@@ -2150,6 +2341,15 @@ impl RowsBindings<'_> {
                 BufKind::Pair { pair, side } => self.pair(&pair, side, parity, bytes),
                 _ => self.fixed(name, bytes),
             };
+        }
+        if let (Some(lanes), Some((j, rest))) = (self.lanes, crate::core::lanes::slot_bound(name)) {
+            let &(own, odd) = lanes.get(j).ok_or_else(|| format!("no lane of {name}"))?;
+            let lane = Self { own, lanes: None, ..*self };
+            return match classify_step(of_one_lane(rest)) {
+                (BufKind::Pair { pair, side }, _) => lane.pair(&pair, side, parity ^ odd, bytes),
+                (_, planned) => lane.fixed(&planned, bytes),
+            }
+            .map_err(|e| format!("{name} of {bytes} bytes: {e}"));
         }
         let classified = if p.slot_spec.is_some() {
             classify_slot_replay(name)
@@ -2240,7 +2440,9 @@ impl RowsBindings<'_> {
 // exceeds one descriptor list.
 fn panels(op: &Attention, [a, b, c]: [Span; 3], whole: &Fp32Gemm) -> Result<Vec<Fp32Gemm>> {
     let s = &op.shape;
-    let (m, k, n) = (s.m, s.k, s.n);
+    // (a front product has fewer columns than the planned one)
+    let (m, k, n) = (s.m, s.k, u64::from(whole.dimensions()[2]));
+    let b = b.subspan(0, n * k * 2).map_err(|e| e.to_string())?;
     let blocks = u64::from(whole.row_tile_count());
     let columns = u64::from(whole.tile_count()) / blocks.max(1);
     let fit = u64::from(LIST_TILES) / columns.max(1);

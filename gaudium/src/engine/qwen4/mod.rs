@@ -63,7 +63,7 @@ pub mod insight;
 pub mod lanes;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod direct;
-mod ple_storage;
+pub(crate) mod ple_storage;
 pub mod mtp;
 pub mod packer;
 use super::host_pick as pick;
@@ -1767,6 +1767,69 @@ impl HostPle {
             tiers: Vec::new(),
             verbose: false,
         }))
+    }
+
+    /// Starts background host-RAM loading for each Direct PLE table (called right after "ready").
+    pub(super) fn start_direct_ram(
+        &self,
+        tier: crate::engine::qwen4_ple_tier::PleTier,
+        prefix_reserve: Option<u64>,
+    ) -> Result<(), String> {
+        for (layer, table) in &self.tables {
+            table.start_background_ram(*layer, tier, prefix_reserve)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn direct_stats(&self) -> Vec<(usize, crate::engine::qwen4_ple::PleLookupStats)> {
+        self.tables
+            .iter()
+            .map(|(l, t)| (*l, t.stats()))
+            .collect()
+    }
+
+    pub(super) fn log_direct_stats(&self, tag: &str) {
+        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+        for (layer, table) in &self.tables {
+            let st = table.stats();
+            if st.ram_rows == 0 && st.disk_rows == 0 {
+                continue;
+            }
+            eprintln!(
+                "[gaudium] PLE L{layer} {tag}: ram_rows={} disk_rows={} disk_wait={:.2}ms (ram={:.2}/{:.2} GiB chunks={}/{} corrupt={})",
+                st.ram_rows,
+                st.disk_rows,
+                st.disk_wait_ms(),
+                gib(st.loaded_bytes),
+                gib(st.total_bytes),
+                st.loaded_chunks,
+                st.total_chunks,
+                st.corrupt_chunks,
+            );
+        }
+    }
+
+    pub(super) fn log_direct_request_delta(
+        &self,
+        before: &[(usize, crate::engine::qwen4_ple::PleLookupStats)],
+    ) {
+        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+        for ((layer, table), (_, prev)) in self.tables.iter().zip(before) {
+            let d = table.stats().delta_since(*prev);
+            if d.ram_rows == 0 && d.disk_rows == 0 {
+                continue;
+            }
+            eprintln!(
+                "[gaudium] PLE L{layer} req: ram_rows={} disk_rows={} disk_wait={:.2}ms (ram={:.2}/{:.2} GiB chunks={}/{})",
+                d.ram_rows,
+                d.disk_rows,
+                d.disk_wait_ms(),
+                gib(d.loaded_bytes),
+                gib(d.total_bytes),
+                d.loaded_chunks,
+                d.total_chunks,
+            );
+        }
     }
 }
 

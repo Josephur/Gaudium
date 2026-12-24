@@ -229,7 +229,7 @@ mod tests {
         let p = RowsPlan::build_replay_ctx(spec, t, 4096).unwrap();
         let [model, scratch, id_lines, routes] = storage(&p).unwrap();
         let b = Bound { p: &p, b: p.bind(model, scratch).unwrap(), odd, id_lines, prefill_commit: false };
-        let s = if paired { b.lower_paired(routes) } else { b.lower(routes) }.unwrap();
+        let s = if paired { b.lower_paired(routes, Reach::whole(&p)) } else { b.lower(routes) }.unwrap();
         let sections = s.sections(&p).unwrap();
         let in_sections = sections.iter().map(|x| x.pairs.len()).sum();
         assert_eq!(s.pairs.len(), in_sections);
@@ -276,7 +276,7 @@ mod tests {
         let bf16 = crate::engine::qwen4::tests::spec_35b();
         let fp8 = super::super::super::decode::resolved_fp8_spec(true);
         let chip = Arena::sram(SRAM_BYTES).unwrap().backing();
-        for (spec, t, ctx) in [(&bf16, 1, 4096), (&bf16, 1, 262_144), (&bf16, 2, 32_768), (&fp8, 1, 4096), (&fp8, 2, 4096)] {
+        for (spec, t, ctx) in [(&bf16, 1, 4096), (&bf16, 1, 262_144), (&bf16, 1, 1 << 20), (&bf16, 2, 32_768), (&fp8, 1, 4096), (&fp8, 2, 4096)] {
             let p = RowsPlan::build_replay_ctx(spec, t, ctx).unwrap();
             let [model, scratch, id_lines, routes] = storage(&p).unwrap();
             assert!((1..=SRAM_BYTES).contains(&p.chip_bytes()), "{} bytes", p.chip_bytes());
@@ -300,13 +300,15 @@ mod tests {
             // only gathered caches stay behind, and what the matrix engines need in HBM at FP8
             let stay = |n: &&str| hbm.tensor(n, false).unwrap() == near.tensor(n, false).unwrap();
             if spec.fp8_weights == bf16.fp8_weights {
-                assert!(p.scratch_names().filter(stay).all(|n| n.ends_with("_kg") || n.ends_with("_vg")), "{ctx}");
+                // (and the index scores of the longest context)
+                let large = |n: &str| n.ends_with("_kg") || n.ends_with("_vg") || ctx > 262_144 && (n.ends_with("_isc") || n.ends_with("_iss"));
+                assert!(p.scratch_names().filter(stay).all(large), "{ctx}");
             }
             assert!((0..LAYERS).all(|l| !stay(&format!("L{l}_ahc_xn").as_str())));
             // and every kernel and product takes its operands there
             let b = Bound { p: &p, b: near, odd: false, id_lines, prefill_commit: false };
-            let s = b.lower_paired(routes).unwrap();
-            let plain = Bound { b: hbm, ..b }.lower_paired(routes).unwrap();
+            let s = b.lower_paired(routes, Reach::whole(&p)).unwrap();
+            let plain = Bound { b: hbm, ..b }.lower_paired(routes, Reach::whole(&p)).unwrap();
             assert_eq!((s.ops.len(), s.stock, &s.published, s.pairs.len(), &s.labels), (plain.ops.len(), plain.stock, &plain.published, plain.pairs.len(), &plain.labels));
         }
         // two rows with the scores of a long context do not fit, and wider steps stay in HBM
@@ -328,7 +330,7 @@ mod tests {
             let p = RowsPlan::build_replay_ctx(&spec, t, 4096).unwrap();
             let [model, scratch, id_lines, routes] = storage(&p).unwrap();
             let b = Bound { p: &p, b: p.bind(model, scratch).unwrap(), odd: false, id_lines, prefill_commit: false };
-            let (plain, s) = (b.lower(routes).unwrap(), b.lower_paired(routes).unwrap());
+            let (plain, s) = (b.lower(routes).unwrap(), b.lower_paired(routes, Reach::whole(&p)).unwrap());
             assert!(!plain.beside && s.beside);
             assert_eq!(plain.published.len(), s.published.len());
             if t > 1 {

@@ -9,7 +9,7 @@
 //! picked the way a plain step picks it, so a request reads the same tokens with and without it.
 use super::engine::{admit, card_bytes, Admitted};
 use super::draft::Drafted;
-use super::image::Placed;
+use super::image::{position_at, stop_row, Placed};
 use super::reuse::{disk, snapshots};
 use super::runtime::{report, Beside, Resident, Tapping};
 use crate::engine::direct_batch_pick::{HostRows, Lane, Picks};
@@ -96,6 +96,8 @@ struct Server {
     audio: Option<Audio>,
     /// The draft counts of the load (empty: it has no drafter).
     widths: Vec<u64>,
+    /// The drafts of the last step.
+    drafted: Vec<i32>,
 }
 
 /// The image input of a load.
@@ -225,7 +227,7 @@ impl Server {
 
     /// The soft tokens of a request's images and clips, and the rows they take (`runs`), for a
     /// prompt that starts from the kept row `resume`.
-    fn encode(&mut self, images: Vec<PreparedImage>, clips: Vec<Clip>, runs: &[MediaRun], resume: usize) -> Reply<Placed> {
+    fn encode(&mut self, images: Vec<PreparedImage>, clips: Vec<Clip>, runs: &[MediaRun], both_ways: Vec<(usize, usize)>, resume: usize) -> Reply<Placed> {
         let (r, lease) = (&mut self.resident, &self.owner.lease);
         let blocks = spans(runs, MediaKind::Image);
         let mut of_images = Vec::new();
@@ -250,7 +252,6 @@ impl Server {
                 eprintln!("[g4-direct] audio: {n} clips of {tokens} soft tokens, {reused} reused, {:.1} ms", started.elapsed().as_secs_f64() * 1e3);
             }
         }
-        let both_ways = if self.resident.layout.d.image_blocks { blocks } else { vec![] };
         Ok(Placed { spans: runs.iter().map(|r| (r.start, r.len)).collect(), rows: in_order(runs, of_images, of_clips)?, blocks: both_ways })
     }
 
@@ -259,9 +260,10 @@ impl Server {
         let lane = self.lane.as_mut().ok_or("inactive lane")?;
         let (r, lease) = (&mut self.resident, &self.owner.lease);
         let ran = (|| {
-            let from = lane.pos as u64;
+            let from = lane.pos;
             lane.pos = r.prompt_tiles(&lane.prompt, &lane.auxiliary.placed, lane.pos, true, lease)?;
-            self.kept.drained(&mut r.session, &lane.auxiliary.plan, from, lane.pos as u64, true, &|| lease.verify())?;
+            let at = |row: usize| position_at(row, &lane.auxiliary.placed.blocks) as u64;
+            self.kept.drained(&mut r.session, &lane.auxiliary.plan, at(from), at(lane.pos), true, &|| lease.verify())?;
             save(&mut self.disk, r, lane.pos as u64, lease)
         })();
         if let Err(e) = ran {
@@ -316,6 +318,14 @@ impl LaneServer for Server {
     fn idle(&mut self, stop: &mut dyn FnMut() -> bool) -> Reply<()> {
         let lease = &self.owner.lease;
         self.kept.idle(&mut self.resident.session, true, stop, &|| lease.verify()).map_err(|e| format!("copy a prompt to host memory: {e}"))
+    }
+
+    fn prompt_rows(&self) -> Option<[u64; 2]> {
+        self.lane.as_ref().map(|l| [l.pos.min(l.prompt.len()) as u64, l.auxiliary.plan.resume])
+    }
+
+    fn take_drafts(&mut self) -> Vec<i32> {
+        std::mem::take(&mut self.drafted)
     }
 
     fn clear_all(&mut self) {
@@ -376,12 +386,15 @@ impl LaneServer for Server {
                 }
                 Ok(plan)
             });
-            let plan = begun.map_err(|e| {
+            let mut plan = begun.map_err(|e| {
                 self.kept.failed();
                 format!("start from a kept prompt: {e}")
             })?;
+            // Images that attend both ways: a position inside one goes on from its first row.
+            let blocks = if self.resident.layout.d.image_blocks { spans(&runs, MediaKind::Image) } else { vec![] };
+            plan.resume = stop_row(plan.resume as usize, &blocks) as u64;
             self.owner.live.set_cached(plan.resume);
-            let placed = self.encode(images, clips, &runs, plan.resume as usize)?;
+            let placed = self.encode(images, clips, &runs, blocks, plan.resume as usize)?;
             self.resident.tap_begin(params.insight.clone(), prompt.len()).map_err(|e| format!("Direct taps: {e}"))?;
             let at = plan.resume as usize;
             let mut lane = Lane::new(prompt, params, Reuse { ids: a.prompt, media: ids, plan, placed, drafting });
@@ -392,7 +405,8 @@ impl LaneServer for Server {
             self.owner.completed();
             return Ok(BatchLaneStepResult { tokens: Vec::new(), dones, ..Default::default() });
         };
-        lane.launches += 1;
+        lane.stepped();
+        self.drafted.clear();
         // One submission of prompt tiles per call: a cancellation waits for no more than that.
         let reading = lane.pos < lane.prompt.len();
         if reading {
@@ -408,6 +422,7 @@ impl LaneServer for Server {
         // The input position whose readout picks the next token: a prompt's last row, or a step's first.
         let (at, step) = if reading { (lane.pos - 1, None) } else { (lane.pos, decode(r, lane, &owner.lease)?) };
         let drafts = step.as_ref().map_or(&[][..], |s: &Drafted| &s.drafts);
+        self.drafted.extend(drafts.iter().map(|&d| d as i32));
         let mut tokens = Vec::with_capacity(drafts.len() + 1);
         let (mut eos, mut full, mut rejected, mut on_card) = (false, false, false, false);
         // TODO(rusty-bends-overhaul): row i's token is taken only when the tokens of the rows before
@@ -523,7 +538,7 @@ impl BatchLaneServer for Server {
             report: None,
         });
         let audio = adm.audio.map(|input| Audio { input, encoded: Kept::default(), next: Vec::new(), last: Vec::new() });
-        Ok(Self { resident, owner, eos: adm.eos, ctx, vocab, lane: None, kept, disk, vision, audio, widths: adm.draft.map_or_else(Vec::new, |(own, _)| own.ks) })
+        Ok(Self { resident, owner, eos: adm.eos, ctx, vocab, lane: None, kept, disk, vision, audio, widths: adm.draft.map_or_else(Vec::new, |(own, _)| own.ks), drafted: Vec::new() })
     }
 
     fn close(self) -> Reply<()> {
