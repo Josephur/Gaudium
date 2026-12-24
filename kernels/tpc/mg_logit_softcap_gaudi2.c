@@ -5,10 +5,11 @@
 //   x = bf16( tanh(f32(x)) )
 //   y = bf16( f32(x) * cap )
 // Zero SFU LUTs (Cody-Waite EXPD).
-// in0 x bf16 {V, T}, out0 y bf16 {V, T}. V a multiple of 256 (202240 padded).
+// in0 x bf16 {N, T}: the columns [first, first + N) of the logits, out0 y bf16 {V, T}: the whole rows, of which only
+// those columns are written. N and first multiples of 256 (V = 202240 padded).
 // Columns >= vocab (if vocab > 0) are written as -1000.0 bf16 (finite and strictly below -cap)
 // so on-card top-K kernels cannot select a padding slot.
-// index space {V / 256, T}. scalars: mult_bits, cap_bits, vocab.
+// index space {N / 256, T}. scalars: mult_bits, cap_bits, vocab, first.
 #define RBF(a, b) ({ float128 _p; _p.v1 = (a); _p.v2 = (b); v_convert_bf16_to_f32_all_b(v_convert_f32_to_bf16_all_b(_p)); })
 #define QUOT(x_) ({ float64 _x = (x_); float64 _q = _x * rc; float64 _e = v_f32_mac_b(_q, ncap, _x, 0, 1, 0); v_f32_mac_b(_e, rc, _q, 0, 1, 0); })
 #define EXPD(d_) ({ float64 _d = v_f32_max_b((d_), -87.0f); \
@@ -27,7 +28,7 @@
     float64 _m = v_f32_sel_less_f32_b(_a, 0.015625f, _small, _big, 0, 0, 1, 0); \
     v_f32_sel_less_f32_b(_d, 0.0f, _m * -1.0f, _m, 0, 0, 1, 0); })
 
-void main(tensor x, tensor y, int mult_bits, int cap_bits, int vocab)
+void main(tensor x, tensor y, int mult_bits, int cap_bits, int vocab, int first)
 {
     const int5 idx = get_index_space_offset();
     const int5 isz = get_index_space_size();
@@ -38,8 +39,8 @@ void main(tensor x, tensor y, int mult_bits, int cap_bits, int vocab)
     const int64 lane2 = lane + lane;
     for (int b = idx[0]; b < idx[0] + isz[0]; ++b)
     for (int t = idx[1]; t < idx[1] + isz[1]; ++t) {
-        const int col0 = b * 256;
-        int5 c = {col0, t, 0, 0, 0};
+        const int from = b * 256, col0 = first + from;
+        int5 c = {from, t, 0, 0, 0};
         const float128 x0 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, x)); c[0] += 128;
         const float128 x1 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, x));
         const float128 m0 = RBF(x0.v1 * mult, x0.v2 * mult), m1 = RBF(x1.v1 * mult, x1.v2 * mult);

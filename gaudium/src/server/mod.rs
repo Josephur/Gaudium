@@ -78,6 +78,7 @@ mod completion;
 mod conn;
 mod ctx_budget;
 mod embeddings;
+pub mod fault_exit;
 pub mod file_store;
 mod files;
 mod http_head;
@@ -95,6 +96,7 @@ mod outparse;
 mod turn_prefill;
 mod typed_markers;
 mod penalty_fields;
+mod sampling_fields;
 mod proxy;
 mod recipe_prepare;
 mod fusion;
@@ -192,6 +194,9 @@ pub struct ServerConfig {
     /// Minimum seconds a loaded model remains resident before a request for another model may
     /// swap it out (`--switch-hold`, `0` = off; capped at [`MAX_SWITCH_HOLD_SECS`]).
     pub switch_hold_secs: u64,
+    /// End the process when a fault closes the card for good, and keep the notes of such exits in
+    /// this directory (`--exit-on-card-fault`, `fault_exit.rs`). `None`: the server stays, closed.
+    pub exit_on_card_fault: Option<PathBuf>,
     /// Card-queue settings file (`queue.conf`), re-read on every turn decision; missing = defaults.
     pub queue_config: Option<PathBuf>,
     /// Membership in the card queue (`--card-queue`): the server queues for the card like any
@@ -471,7 +476,7 @@ impl SamplerDefaults {
         let mut d = Self::FALLBACK;
         if let Ok(v) = crate::json::parse_json(text) {
             if let Some(t) = v.get("temperature").and_then(|x| x.as_f64()) {
-                if t.is_finite() && t >= 0.0 {
+                if sampling_fields::temperature_taken(t) {
                     d.temperature = t as f32;
                 }
             }
@@ -687,6 +692,7 @@ struct AppState {
     batches: Option<Arc<batches::BatchStore>>,
     /// The pending and running turn prefill (`--turn-prefill`, `turn_prefill.rs`).
     turn: turn_prefill::TurnPrefill,
+    fault_exit: fault_exit::FaultExit,
     /// Shared Gaudi 2 VDEC / CPU media decode runtime and verified split buffer/slot pool.
     media: Mutex<crate::media::MediaRuntime>,
     /// Per-model dynamic batching queue for `/v1/embeddings` requests.
@@ -1993,8 +1999,7 @@ impl AppState {
     fn finish_failed_load(&self, e: String, td_err: Option<String>, context: &str) -> String {
         eprintln!("[server] {context}: {e}");
         if let Some(td) = td_err {
-            let full = format!("{context} ({e}): {td}");
-            self.record_teardown_failure(&full);
+            let full = self.record_teardown_failure(&format!("{context} ({e}): {td}"));
             crate::hostmem::trim_allocator_heap();
             return full;
         }
@@ -2017,15 +2022,18 @@ impl AppState {
         e
     }
 
-    fn record_teardown_failure(&self, full: &str) {
+    /// Keeps the card closed until the server starts again, and returns what every request is told
+    /// from now on.
+    fn record_teardown_failure(&self, why: &str) -> String {
+        let full = format!("the card is closed after a fault; restart the server ({why})");
         {
             let mut s = self.slot.lock().unwrap();
-            s.teardown_failed = Some(full.to_string());
+            s.teardown_failed = Some(full.clone());
             s.admin_parked = true;
-            s.lifecycle = Lifecycle::Failed(full.to_string());
+            s.lifecycle = Lifecycle::Failed(full.clone());
             s.switching_for = None;
-            s.loads.end(full);
-            s.detail = format!("card teardown failed: {full}");
+            s.loads.end(&full);
+            s.detail = full.clone();
             s.since = Instant::now();
             s.hbm_bytes = None;
             s.facts = None;
@@ -2036,10 +2044,12 @@ impl AppState {
             s.active_requests = 0;
         }
         if let Some(cq) = &self.card {
-            cq.teardown_failed(full);
+            cq.teardown_failed(&full);
         }
+        self.fault_exit.card_closed(&self.cfg, why);
         self.publish_engine_event();
         self.turns.wake();
+        full
     }
 
     /// Drops `eng`, checks any recorded device teardown status (`synStreamSynchronize`,
@@ -2049,9 +2059,8 @@ impl AppState {
         drop(eng);
         let err_opt = td.and_then(|m| m.lock().unwrap().take());
         if let Some(err) = err_opt {
-            let full = format!("{context}: {err}");
-            self.record_teardown_failure(&full);
-            return Err(full);
+            let why = if err.contains(context) { err } else { format!("{context}: {err}") };
+            return Err(self.record_teardown_failure(&why));
         }
         Ok(())
     }
@@ -2217,11 +2226,9 @@ impl AppState {
             s.admin_parked = true;
             s.lifecycle = Lifecycle::Failed(err.clone());
             s.switching_for = None;
-            s.detail = format!("card teardown failed: {err}");
+            s.detail = err.clone();
             s.since = Instant::now();
-            return Err(format!(
-                "card teardown failed earlier; restart server before reusing card ({err})"
-            ));
+            return Err(err);
         }
         if !can_switch_resident_model(s.active_requests, BackendState::BeParked) {
             return Err("cannot release card while a request is active".into());
@@ -2556,8 +2563,8 @@ fn served_lanes_with_opts(
             && (!has_vision || crate::core::vision::drafter_runs_with_vision(drafter_kind, spec.family))
             && crate::verified::g4l_lanes_allowed(false, g4_drafter);
     }
-    // (the server never calibrates)
-    let max_lanes = if matches!(spec.family, ModelFamily::MuseGlimmer | ModelFamily::Qwen35Dense | ModelFamily::Qwen4Moe) {
+    // (the server never calibrates; the route of a Direct alias refuses more lanes than its engine runs)
+    let max_lanes = if own.direct_family.is_some() || matches!(spec.family, ModelFamily::MuseGlimmer | ModelFamily::Qwen35Dense | ModelFamily::Qwen4Moe) {
         crate::engine::MAX_EMBED_LANES
     } else {
         crate::engine::MAX_LANES
@@ -3375,6 +3382,31 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
     run_server_with(cfg, None)
 }
 
+/// Answers each connection on a thread of its own until the server stops or leaves.
+fn accept_requests(state: &Arc<AppState>, listener: &TcpListener) {
+    while !crate::signals::term_requested() && !state.fault_exit.due() {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let st = Arc::clone(state);
+                thread::spawn(move || handle_connection(st, stream));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                // Nothing to accept: wait for a connection, not for a sleep tick (a request is
+                // taken when it arrives). The timeout bounds how long a stop request waits.
+                crate::signals::wait_readable(
+                    std::os::fd::AsRawFd::as_raw_fd(listener),
+                    ACCEPT_WAIT_MS,
+                );
+            }
+            Err(e) => {
+                eprintln!("[server] accept error: {e}");
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
 fn run_server_with(cfg: ServerConfig, comparison: Option<direct::Comparison>) -> Result<(), String> {
     if cfg.models.is_empty() {
         return Err("at least one --model <dir> is required for --serve".into());
@@ -3382,6 +3414,7 @@ fn run_server_with(cfg: ServerConfig, comparison: Option<direct::Comparison>) ->
     check_draft_k_target(&cfg)?;
     check_draft_format(&cfg)?;
     check_bucket_targets(&cfg)?;
+    fault_exit::check(&cfg)?;
     let cache = server_recipe_cache(&cfg);
     validate_recipe_preparation(
         cfg.recipe_preparation,
@@ -3735,6 +3768,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
         files,
         batches,
         turn: turn_prefill::TurnPrefill::default(),
+        fault_exit: Default::default(),
         lanes: lanes::LaneHub::new(n_models),
         recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
         insight_ctx: Mutex::new(insight::Contexts::default()),
@@ -3905,28 +3939,9 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
             .unwrap_or_else(|| "none".into()),
     );
 
-    while !crate::signals::term_requested() {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                let _ = stream.set_nonblocking(false);
-                let st = Arc::clone(&state);
-                thread::spawn(move || handle_connection(st, stream));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                // Nothing to accept: wait for a connection, not for a sleep tick (a request is
-                // taken when it arrives). The timeout bounds how long a stop request waits.
-                crate::signals::wait_readable(
-                    std::os::fd::AsRawFd::as_raw_fd(&listener),
-                    ACCEPT_WAIT_MS,
-                );
-            }
-            Err(e) => {
-                eprintln!("[server] accept error: {e}");
-                thread::sleep(Duration::from_millis(50));
-            }
-        }
-    }
+    accept_requests(&state, &listener);
 
+    state.fault_exit.begin();
     // Graceful shutdown on SIGINT / SIGTERM: close SSE streams and release card + cardlock!
     // A recipe worker may be running turn prefill. Signal its cancellation before joining
     // the worker, which still finishes any recipe compile already in progress.
@@ -4401,6 +4416,8 @@ fn handle_request(state: Arc<AppState>, mut stream: Conn, loopback: bool) {
         }
     };
     let _ = stream.set_read_timeout(None);
+    // (a GET may be an event stream, which has no end of its own)
+    let _answering = (req.method != "GET").then(|| state.fault_exit.answering());
 
     if !crate::core::listener::request_served(
         stream.protocol(),
@@ -4885,19 +4902,6 @@ fn handle_patch_control(state: &Arc<AppState>, req: &HttpRequest, stream: &mut C
     let m = &state.models[idx];
     if val.get("weights").is_some() {
         return weight_control::handle(state, idx, &val, stream);
-    }
-    // Direct aliases in Piece 1 support manual mode only; refuse auto mode with HTTP 400 before card load.
-    if state.comparison.as_ref().is_some_and(|s| s.selects(&m.id)) {
-        if let Some(st) = insight::steering_of(state.insight_off(idx).as_deref(), &m.id) {
-            if let Ok(ask) = crate::steer::Ask::parse_route(&val) {
-                if let Ok(next) = st.control().with(&ask, &st.patch) {
-                    if let Err(e) = crate::engine::direct_steer::manual_dose(&next) {
-                        write_error(stream, 400, "invalid_request_error", &e);
-                        return;
-                    }
-                }
-            }
-        }
     }
     match insight::steer_set(&val, state.insight_off(idx).as_deref(), &m.id, m.spec.family) {
         Ok(steer) => write_json(stream, 200, &format!("{{\"model\":{},\"steer\":{steer}}}", json::quote_json(&m.id))),
@@ -5705,7 +5709,7 @@ fn drive_lanes(state: Arc<AppState>, idx: usize) {
             .set_profile(idx, engine.live_profile().filter(|h| h.is_live()));
         let res = engine.serve_lanes(&mut feed);
         state.lanes.set_profile(idx, None);
-        let (ended, yielded) = (feed.ended, feed.yielded);
+        let (ended, yielded, taken) = (feed.ended, feed.yielded, feed.taken);
         drop(feed);
         let poisoned = engine.is_poisoned();
         if poisoned {
@@ -5719,6 +5723,18 @@ fn drive_lanes(state: Arc<AppState>, idx: usize) {
                 "[server] lane session of '{}' poisoned after failed drain: {full_why}",
                 state.models[idx].id
             );
+            state.publish_engine_event();
+            // The requests that came while the engine closed had no part in it. Where the card is well
+            // the model is loaded again for them, as for one that comes a moment later.
+            // TODO(rusty-bends-overhaul): every load follows a session that ended a request of its own, so
+            // no request is loaded for twice without one more failing.
+            if taken && state.slot.lock().unwrap().teardown_failed.is_none() {
+                state.lanes.engine_gone(idx);
+                if state.lanes.end_if_empty(idx) {
+                    return;
+                }
+                continue;
+            }
             state.lanes.fail_waiting(idx, &full_why);
             state.publish_engine_event();
             return;
@@ -7012,6 +7028,13 @@ fn run_prompt(
     // a later round of a reply with server-side tools writes on the stream its first round began
     let begun = rounds.as_deref().and_then(|r| r.sink.clone());
     let has_media = media.is_some() || device_media || !audio.is_empty();
+    let sampling_fields::Sampling { temperature, top_k, top_p, min_p, seed } = match sampling_fields::parse(val, &m.gen_defaults) {
+        Ok(fields) => fields,
+        Err(e) => {
+            refuse(api, stream, begun.as_ref(), 400, "invalid_request_error", &e);
+            return;
+        }
+    };
     let (dfusion, fusion_request) = match state.fusion_request(idx, val, has_media, fusion_admission) {
         Ok(selected) => selected,
         Err(e) => {
@@ -7028,26 +7051,13 @@ fn run_prompt(
     // its text as generated
     let split_reasoning = !matches!(api, Api::Completion { .. })
         && val.get("reasoning_format").and_then(|v| v.as_str()) != Some("none");
-    let temperature = val
-        .get("temperature")
-        .and_then(|v| v.as_f64())
-        .map_or(m.gen_defaults.temperature, |t| t as f32);
-    let top_p = val
-        .get("top_p")
-        .and_then(|v| v.as_f64())
-        .map_or(m.gen_defaults.top_p, |p| p as f32);
-    let top_k = val
-        .get("top_k")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(m.gen_defaults.top_k);
     // Sampled drafts follow the verify's noise unless the request turns that off.
     let coupled = val.get("coupled").and_then(|v| v.as_bool()).unwrap_or(true);
     let draft_trunc = val
         .get("draft_trunc")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
-    let min_p = val.get("min_p").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-    let seed = val.get("seed").and_then(|v| v.as_u64()).unwrap_or_else(|| {
+    let seed = seed.unwrap_or_else(|| {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(42, |d| d.as_nanos() as u64)
@@ -7122,14 +7132,6 @@ fn run_prompt(
             return;
         }
     };
-    if state.comparison.as_ref().is_some_and(|s| s.selects(&state.models[idx].id)) {
-        if let Some(st) = insight::steering_of(state.insight_off(idx).as_deref(), &state.models[idx].id) {
-            if let Err(e) = crate::engine::direct_steer::effective_manual_dose(&st, steer_ask.as_ref()) {
-                refuse(api, stream, begun.as_ref(), 400, "invalid_request_error", &e);
-                return;
-            }
-        }
-    }
     // Structured output (`response_format`, strict tools): the reply's grammar, applied per
     // position on the same host-picked path.
     let structured_req = match structured::request(val, &prompt) {

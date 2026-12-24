@@ -43,7 +43,7 @@ const GDN_POST_PROMPT_K16R2_PIN: [u8; 48] = pin("8e38654172e869f1f639f4f4de9d4de
 const GDN_POST_FP8_K16R2_PIN: [u8; 48] = pin("6d0c25a68f5ada955c3d1ff055a5789f73d0b7498c123dc6ac2f18c8d8408753d91929689fd908f5a32965f340d8d9d2");
 // the router of eight experts of 256 with a shared one behind a gate, and the shared expert's
 // activation
-const MOE_ROUTE_PIN: [u8; 48] = pin("607c92bfbc5205c66fad3b780253328825f5740cf94c3bda9a91f562d89f210c341ad40cc77c713bf011cd8fd726ec38");
+const MOE_ROUTE_PIN: [u8; 48] = pin("e9bbb7d7af7b4dba802b99ec6197b386a964f11329e4873bc3a8f17090b21032dd06353806d42d9c6e6d30c50b97b129");
 const MOE_ACT_PIN: [u8; 48] = pin("d5196a5458272b725ea8f970d58120f7abc07db47bb7d0e500c936a6afe622b203be848b3c19fd301cc3d87975ee811f");
 
 // a tile of several texts: every row's own position, and the rows it attends to (-DPACKED)

@@ -11,6 +11,9 @@
 //! workspace: they run once a part, and small programs between them put the next part's queries where
 //! a core reads them.
 //!
+//! A recurrence is a program of its own too, for its matrix products go in no program with experts
+//! ([`Section::reuse`]). One program holds that of all parts of a layer, one after the other.
+//!
 //! The recurrent state goes from part to part through scratch, and only the last part writes side 1
 //! of the state pairs. So a block that stops half way has left side 0 as it was: the lane still
 //! stands in front of the block.
@@ -42,8 +45,10 @@ pub(super) fn is_rows(rows: u64) -> bool {
 enum At {
     /// The token gathers, of no layer.
     Embed,
-    /// Everything in front of the experts of a recurrent layer, or in front of [`At::Prep`].
+    /// Everything in front of [`At::Recurrence`] or [`At::Prep`].
     Before,
+    /// The recurrence.
+    Recurrence,
     /// The programs that write the caches and the queries at the places an attention core reads.
     Prep,
     /// The attention core: a program of the tile.
@@ -131,8 +136,11 @@ impl<'p> Nodes<'p> {
             }
             let at = match name {
                 // (the FP8 graph has the shared expert's last product behind the first of the experts')
-                "mo_gemm" if out.cores.contains(&layer) => At::After,
-                "mo_gemm" => At::Before,
+                "mo_gemm" => At::After,
+                "gdn" => {
+                    met.1 = At::After;
+                    At::Recurrence
+                }
                 "attn_prep" | "qsa_prep" => At::Prep,
                 "qsa_dot" => {
                     met.1 = At::Core;
@@ -160,11 +168,12 @@ impl<'p> Nodes<'p> {
         }
     }
 
-    /// The launches of a block of `parts`: as few programs as the cores between them allow.
+    /// The launches of a block of `parts`: as few programs as the cores and recurrences between them
+    /// allow.
     // TODO(rusty-bends-overhaul): every piece of the tile runs once a part, in the order of its
     // layer, parts write the caches and pass the state on in order, no program holds the cache
-    // writes of two parts of a layer, and the experts of a layer follow all parts of it and
-    // precede every part's tail.
+    // writes of two parts of a layer, a recurrence shares its program with those of the other parts
+    // alone, and the experts of a layer follow all parts of it and precede every part's tail.
     fn launches(&self, parts: usize) -> Vec<Launch> {
         let all = |out: &mut Vec<Piece>, layer: usize, at: At| {
             if self.tensors.contains_key(&(layer, at)) {
@@ -177,6 +186,11 @@ impl<'p> Nodes<'p> {
         launches.push(Launch::Program(std::mem::take(&mut open)));
         for layer in 0..LAYERS {
             all(&mut open, layer, At::Before);
+            if self.tensors.contains_key(&(layer, At::Recurrence)) {
+                launches.push(Launch::Program(std::mem::take(&mut open)));
+                all(&mut open, layer, At::Recurrence);
+                launches.push(Launch::Program(std::mem::take(&mut open)));
+            }
             if self.cores.contains(&layer) {
                 let one = |part, at| Piece::Part { layer, part, at };
                 open.push(one(0, At::Prep));
@@ -459,11 +473,17 @@ impl<'p> Plan<'p> {
     // same places.
     pub(super) fn lower(&self, model: Span, scratch: Span, words: Span, routes: Span) -> Result<(Vec<Step>, u64)> {
         let mut parts: BTreeMap<(usize, usize, At), Vec<(String, Work)>> = BTreeMap::new();
+        // by layer and part, what a recurrence writes again
+        let mut again = BTreeMap::new();
         for (part, moved) in self.moved.iter().enumerate() {
             let moved = moved.iter().map(|(name, &(at, bytes))| Ok((name.clone(), scratch.subspan(at, bytes)?))).collect::<Result<BTreeMap<_, _>>>()?;
             let b = self.tile.bind(model, scratch.subspan(0, self.tile.scratch_bytes)?)?.moved(&moved);
             let bound = Bound { p: self.tile, b, odd: false, id_lines: self.token_lines(scratch, part)?, prefill_commit: false };
             let seq = bound.lower_reach(words, Reach::whole(self.tile))?;
+            for (at, bytes) in &seq.recurrences {
+                let (layer, _) = split_layer(&seq.labels[at.start]).ok_or("a recurrence of no layer")?;
+                again.insert((layer as usize, part), *bytes);
+            }
             for (label, op) in seq.labels.into_iter().zip(seq.ops) {
                 if label.contains("_mw_") {
                     continue;
@@ -506,10 +526,13 @@ impl<'p> Plan<'p> {
                     base
                 })
             };
-            let (mut ops, mut labels, mut at) = (vec![], vec![], routed.iter());
+            let (mut ops, mut labels, mut reuse, mut at) = (vec![], vec![], vec![], routed.iter());
             for piece in pieces {
                 match *piece {
                     Piece::Part { layer, part, at } => {
+                        if at == At::Recurrence {
+                            reuse.extend(again.remove(&(layer, part)));
+                        }
                         let own = parts.remove(&(layer, part, at)).ok_or("a piece of a block runs twice or not at all")?;
                         for (label, op) in own {
                             labels.push(label);
@@ -527,10 +550,10 @@ impl<'p> Plan<'p> {
             if ops.len() != labels.len() {
                 return Err("labels of a block".into());
             }
-            out.push(Step::Program { ops, labels, layers: routed.len() as u32 });
+            out.push(Step::Program { ops, labels, layers: routed.len() as u32, reuse });
         }
         // (the cores are the tile's own programs)
-        if parts.keys().any(|(_, _, at)| *at != At::Core) || used > routes.bytes() {
+        if parts.keys().any(|(_, _, at)| *at != At::Core) || !again.is_empty() || used > routes.bytes() {
             return Err("a prompt block left operations out or has no room for its routes".into());
         }
         Ok((out, used))
@@ -565,8 +588,8 @@ impl<'p> Plan<'p> {
 
 /// One launch of a block, ready to prepare.
 pub(super) enum Step {
-    /// A program and the layers whose experts it runs.
-    Program { ops: Vec<Work>, labels: Vec<String>, layers: u32 },
+    /// A program, the layers whose experts it runs and [`Section::reuse`].
+    Program { ops: Vec<Work>, labels: Vec<String>, layers: u32, reuse: Vec<Span> },
     /// The `core`th attention core of the tile, for one part.
     Core { core: usize, part: usize },
 }
@@ -574,8 +597,8 @@ pub(super) enum Step {
 impl Step {
     /// The program as a section of its own.
     pub(super) fn section(&self) -> Option<Section<'_>> {
-        let Self::Program { ops, labels, layers } = self else { return None };
-        Some(Section { ops, labels, pairs: vec![], layers: *layers, beside: false, core: false })
+        let Self::Program { ops, labels, layers, reuse } = self else { return None };
+        Some(Section { ops, labels, pairs: vec![], layers: *layers, beside: false, core: false, reuse: reuse.clone() })
     }
 }
 
@@ -657,7 +680,8 @@ mod tests {
                 let desk = offline::Desk::new(&p, block.bytes).unwrap();
                 let (steps, _) = block.lower(desk.model, desk.scratch, desk.words, desk.routes).unwrap();
                 for (at, step) in steps.iter().enumerate() {
-                    let Step::Program { ops, labels, .. } = step else { continue };
+                    let Step::Program { ops, labels, reuse, .. } = step else { continue };
+                    let again = |b: audit::Bytes| reuse.iter().any(|s| s.address() <= b.0 && b.0 + b.1 <= s.address() + s.bytes());
                     // (a kernel uses its rows and what lies between them, not all of its buffer, and
                     // a publisher of route words those words alone)
                     let uses = |op: &Work| match op {
@@ -681,7 +705,9 @@ mod tests {
                     for (i, op) in ops.iter().enumerate() {
                         let own: Vec<(audit::Bytes, bool)> = uses(op);
                         for &(bytes, _) in own.iter().filter(|(_, write)| *write) {
-                            let old = met.iter().find(|(old, _)| meets(bytes, *old)).map(|&(_, i)| &labels[i]);
+                            // (a recurrence writes its state and its sums again, whole)
+                            let whole = |old: audit::Bytes| again(bytes) && bytes.0 <= old.0 && old.0 + old.1 <= bytes.0 + bytes.1;
+                            let old = met.iter().find(|(old, _)| meets(bytes, *old) && !whole(*old)).map(|&(_, i)| &labels[i]);
                             assert_eq!(old, None, "launch {at} of {dense:?}: {} writes what this call used", labels[i]);
                         }
                         met.extend(own.into_iter().map(|(bytes, _)| (bytes, i)));
@@ -808,7 +834,7 @@ mod tests {
         let [model, scratch, id_lines, words] = [span(plain.layout.bytes()), span(plain.scratch_bytes), span(line_bytes(t)), span(ROUTE_ARENA)];
         let range = |s: Span| s.address()..s.address() + s.bytes();
         let nodes = Nodes::of(&plain).unwrap();
-        let in_place = Reach { until: 2 * crate::engine::qwen4::KV_CHUNK, in_place: true };
+        let in_place = Reach { until: 2 * crate::engine::qwen4::KV_CHUNK, in_place: true, behind: false };
         for reach in [Reach::whole(&plain), in_place] {
             let left = [&plain, &packed].map(|p| {
                 let b = p.bind(model, scratch.subspan(0, p.scratch_bytes).unwrap()).unwrap();
@@ -822,7 +848,7 @@ mod tests {
                 m.write(range(id_lines), mix("ids"));
                 let bound = Bound { p, b: p.bind(model, scratch.subspan(0, p.scratch_bytes).unwrap()).unwrap(), odd: false, id_lines, prefill_commit: false };
                 let seq = bound.lower_reach(words, reach).unwrap();
-                for section in seq.split(p).unwrap() {
+                for section in seq.split(p, true).unwrap() {
                     let pieces = section.pieces(PIECE_TILES);
                     if section.core {
                         assert!(pieces.iter().all(|s| s.rewrites().is_none()));
@@ -909,10 +935,10 @@ mod tests {
             }
             m
         };
-        for reach in [Reach::whole(p), Reach { until: 32_768, in_place: true }] {
+        for reach in [Reach::whole(p), Reach { until: 32_768, in_place: true, behind: false }] {
             let bound = Bound { p, b: p.bind(model, scratch.subspan(0, p.scratch_bytes).unwrap()).unwrap(), odd: false, id_lines, prefill_commit: false };
             let seq = bound.lower_reach(words, reach).unwrap();
-            let sections = seq.split(p).unwrap();
+            let sections = seq.split(p, true).unwrap();
             let layer_of = |label: &str| label.split_once("_mw_").and_then(|(l, _)| l.strip_prefix('L')?.parse::<usize>().ok());
             let own = |l: usize, field: &str| state(&format!("L{l}_{field}"));
             // tile after tile
@@ -1019,17 +1045,89 @@ mod tests {
         ))
     }
 
+    /// The BF16 tile of a load that has the weights by rows too.
+    fn tile_by_rows() -> RowsPlan {
+        let mut p = tile(None);
+        let names = super::super::live::rows_twice(std::slice::from_ref(&p)).unwrap();
+        p.layout.add_rows(names.iter().map(String::as_str)).unwrap();
+        p
+    }
+
+    /// Every region behind the weights moves on by the copies' bytes and nothing else changes, and
+    /// the tile multiplies by each copy in one pass, by the 4,096-input weights as before.
+    #[test]
+    fn a_wide_tile_reads_the_weights_it_has_by_rows_in_one_pass() {
+        let (plain, twice) = (tile(None), tile_by_rows());
+        let names = super::super::live::rows_twice(std::slice::from_ref(&plain)).unwrap();
+        let mixed = super::super::live::rows_twice(&[tile(Some(true))]).unwrap();
+        eprintln!("with FP8 weights: {} of BF16, {:?}", mixed.len(), mixed.iter().take(8).collect::<Vec<_>>());
+        assert!(mixed.is_subset(&names));
+        let (one, two) = (&plain.layout, &twice.layout);
+        let more = two.bytes() - one.bytes();
+        assert_eq!((two.own_bytes(), two.own_weights(), two.gather_offset), (one.own_bytes(), one.weights, one.gather_offset + more));
+        assert_eq!(two.row_caches(), one.row_caches().into_iter().map(|(at, n)| (at + more, n)).collect::<Vec<_>>());
+        let sizes: BTreeMap<_, _> = one.weights_iter().collect();
+        let all: BTreeMap<_, _> = two.weights_iter().collect();
+        assert_eq!(all.len(), sizes.len() + names.len());
+        for (name, bytes) in &all {
+            assert_eq!(sizes[super::super::super::planner::copied(name).unwrap_or(name)], *bytes, "{name}");
+        }
+        let shapes: BTreeSet<_> = plain.dense.iter().filter(|d| names.contains(&d.operands[1])).map(|d| (d.shape.k, d.shape.n)).collect();
+        eprintln!("{} weights, {:.2} GiB: {shapes:?}", names.len(), more as f64 / f64::from(1 << 30));
+        // (every shape here gave the same bits either way on the card)
+        let same = [(256, 8192), (512, 2048), (2048, 128), (2048, 256), (2048, 512), (2048, 640), (2048, 2048), (2048, 8192), (2048, 12_288)];
+        assert!(shapes.iter().all(|s| same.contains(s)), "{shapes:?}");
+        // the products of the two tiles
+        let products = |p: &RowsPlan| {
+            let mut desk = offline::Desk::new(p, p.scratch_bytes).unwrap();
+            let b = p.bind(desk.model, desk.scratch).unwrap();
+            let seq = Bound { p, b, odd: false, id_lines: desk.id_lines, prefill_commit: false }.lower_reach(desk.routes, Reach::whole(p)).unwrap();
+            seq.ops.iter().filter(|op| matches!(op, Work::Matrix(_))).count()
+        };
+        // eight pieces of 64 rows become one product
+        let used = plain.dense.iter().filter(|d| names.contains(d.operands[1].as_str()) || d.operands[1].ends_with("_W_dn_inj")).count();
+        assert_eq!(products(&plain) - products(&twice), 7 * used);
+    }
+
+    /// The weights with 4,096 inputs take two products of all rows and their sum, on scratch that
+    /// nothing else of the program touches.
+    #[test]
+    fn a_wide_tile_takes_the_4096_input_weights_by_halves() {
+        let p = tile(None);
+        let desk = offline::Desk::new(&p, p.scratch_bytes).unwrap();
+        let b = Bound { p: &p, b: p.bind(desk.model, desk.scratch).unwrap(), odd: false, id_lines: desk.id_lines, prefill_commit: false };
+        let ours: Vec<_> = p.dense.iter().filter(|d| (d.shape.k, d.shape.n) == (4096, 2048)).collect();
+        assert!(!ours.is_empty());
+        for d in &ours {
+            let mut ops = vec![];
+            assert!(b.dense_ops(d, &mut ops).unwrap().is_none());
+            let [split, one, two, sum] = &ops[..] else { panic!("{} operations", ops.len()) };
+            assert!(matches!((split, one, two, sum), (Work::Kernel(..), Work::Matrix(Operation::Fp32(_)), Work::Matrix(Operation::Fp32(_)), Work::Kernel(..))));
+            let [raw, out] = [b.t(&RowsPlan::fp8_raw(&d.operands[2])).unwrap(), b.t(&d.operands[2]).unwrap()];
+            assert_eq!((raw.bytes(), out.bytes()), (12 * 512 * 2048, 2 * 512 * 2048));
+            let [parts, inputs] = [(0, 8), (8, 4)].map(|(at, n)| raw.subspan(at * 512 * 2048, n * 512 * 2048).unwrap());
+            let half = |i: u64| inputs.subspan(i * 2 * 512 * 2048, 2 * 512 * 2048).unwrap();
+            let reads = [&one.operands()[0], &two.operands()[0]].map(|r| (r[0].start, r[0].end));
+            assert_eq!(reads, [half(0), half(1)].map(|h| (h.address(), h.address() + h.bytes())));
+            let writes = [&one.operands()[1], &two.operands()[1]].map(|w| (w[0].start, w[0].end));
+            assert_eq!(writes, [(parts.address(), parts.address() + parts.bytes() / 2), (parts.address() + parts.bytes() / 2, parts.address() + parts.bytes())]);
+            assert!(!raw.overlaps(out) && !raw.overlaps(b.t(&d.operands[0]).unwrap()));
+        }
+        eprintln!("{} products by halves", ours.len());
+    }
+
     #[test]
     #[ignore = "authenticates the release objects in GAUDIUM_KERNELS"]
     fn the_sdk_takes_a_block_of_every_format() -> Result<()> {
-        let count = |dense| count(&tile(dense), 4);
+        let count = |dense, rows| count(&if rows { tile_by_rows() } else { tile(dense) }, 4);
         let count = &count;
         let all = std::thread::scope(|s| {
-            let runs = [None, Some(false), Some(true)].map(|dense| (dense, s.spawn(move || count(dense).map_err(|e| e.to_string()))));
-            runs.map(|(dense, run)| (dense, run.join().unwrap()))
+            let runs = [(None, false), (None, true), (Some(false), false), (Some(true), false)]
+                .map(|(dense, rows)| ((dense, rows), s.spawn(move || count(dense, rows).map_err(|e| e.to_string()))));
+            runs.map(|(of, run)| (of, run.join().unwrap()))
         });
-        for (dense, line) in &all {
-            eprintln!("dense {dense:?}: {line:?}");
+        for ((dense, rows), line) in &all {
+            eprintln!("dense {dense:?}, by rows too {rows}: {line:?}");
         }
         assert!(all.iter().all(|(_, line)| line.is_ok()));
         Ok(())
@@ -1044,7 +1142,7 @@ mod tests {
             let dir = std::env::var("GAUDIUM_KERNELS")?;
             let spec = dense.map_or_else(crate::engine::qwen4::tests::spec_35b, super::super::super::decode::resolved_fp8_spec);
             let p = (if packed { RowsPlan::build_wide_prompt_packed } else { RowsPlan::build_wide_prompt_ctx })(&spec, t, 1 << 20)?;
-            let until = in_place::positions([&p].into_iter(), None)?;
+            let until = in_place::positions(p.max_ctx);
             let mut lib = proof(&p, Path::new(&dir), false)?;
             in_place::add_kernels(&mut lib, &p, until, Path::new(&dir))?;
             let mut forms = vec![];
@@ -1052,7 +1150,7 @@ mod tests {
                 let mut desk = offline::Desk::new(&p, p.scratch_bytes)?;
                 let b = p.bind(desk.model, desk.scratch)?;
                 let seq = Bound { p: &p, b, odd: false, id_lines: desk.id_lines, prefill_commit: false }.lower_reach(desk.routes, reach)?;
-                let taken = desk.count(&seq.split(&p)?, &lib, p.rows)?;
+                let taken = desk.count(&seq.split(&p, true)?, &lib, p.rows)?;
                 let sum = |core| taken.iter().filter(|s| s.core == core).map(|s| s.pages).sum::<usize>();
                 let programs = taken.iter().find(|s| s.core).map_or(0, |s| s.programs);
                 assert_eq!(programs > 1, packed, "{reach:?}");
@@ -1094,7 +1192,7 @@ mod tests {
                         let mut desk = offline::Desk::new(&p, p.scratch_bytes)?;
                         let b = p.bind(desk.model, desk.scratch)?;
                         let seq = Bound { p: &p, b, odd: false, id_lines: desk.id_lines, prefill_commit: true }
-                            .lower_reach(desk.routes, Reach { until, in_place: false })?;
+                            .lower_reach(desk.routes, Reach { until, in_place: false, behind: false })?;
                         lib.add(&seq.ops, Path::new(&dir))?;
                         let taken = desk.count(&seq.sections(&p)?, &lib, t)?;
                         let sum = |f: fn(&offline::Taken) -> usize| taken.iter().map(f).sum::<usize>();

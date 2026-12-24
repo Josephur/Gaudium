@@ -345,9 +345,15 @@ const REPLAY_PAIRS: [(&str, &str, &str); 3] = [
     ("rpd_in", "rpd_out", "rpd"),
     ("rpg_in", "rpg_out", "rpg"),
 ];
+/// The state of the recurrence in front of a wide prompt tile and behind it (`gaudium_gdn_chunks`):
+/// slots 0 and 1 of the chunk state `gs`, whatever the parity of the step.
+const CHUNK_PAIR: (&str, &str, &str) = ("gs_in", "gs_out", "gs");
 /// Checkpoint outputs of the state kernels (written only by a speculative verify; a K = 0 pass
 /// still binds one buffer per layer).
 const STATE_CKPTS: [&str; 3] = ["cs_ckpt", "S_ckpt", "ps_ck"];
+/// The chunk state of a recurrent layer (`gaudium_gdn_grid`): the states before the current and the
+/// last chunk of 64 positions, and the keys and the rows of both. Every step updates it in place.
+const CHUNK_STATE: [&str; 3] = ["gs", "gk", "gd"];
 const KV_SUFFIXES: [&str; 4] = ["kcache", "vcache", "ikcache", "ibcache"];
 
 /// Where a per-model buffer lives.
@@ -361,6 +367,8 @@ pub(super) enum BufKind {
     Pair { pair: String, side: usize },
     /// A layer's state checkpoint output.
     Ckpt,
+    /// A part of a layer's chunk state ([`CHUNK_STATE`]): one buffer, updated in place.
+    State,
     /// Activations and step inputs and outputs.
     Scratch,
 }
@@ -391,7 +399,7 @@ pub(super) fn classify(name: &str) -> BufKind {
                 };
             }
         }
-        for (i, o, p) in REPLAY_PAIRS {
+        for (i, o, p) in REPLAY_PAIRS.into_iter().chain([CHUNK_PAIR]) {
             if sfx == i || sfx == o {
                 return BufKind::Pair {
                     pair: format!("L{l}_{p}"),
@@ -407,6 +415,9 @@ pub(super) fn classify(name: &str) -> BufKind {
         }
         if STATE_CKPTS.contains(&sfx) {
             return BufKind::Ckpt;
+        }
+        if CHUNK_STATE.contains(&sfx) {
+            return BufKind::State;
         }
     }
     BufKind::Scratch
@@ -486,6 +497,8 @@ pub(super) struct Q4Plan {
     /// State pairs `L<l>_<pair>`: two buffers each.
     pub pairs: BTreeMap<String, u64>,
     pub ckpts: BTreeMap<String, u64>,
+    /// The chunk states of the recurrent layers ([`BufKind::State`]).
+    pub states: BTreeMap<String, u64>,
     pub scratch: BTreeMap<String, u64>,
     /// Number of routed experts (used to scale Wave MME 2-D weight sentinels back to full 3-D).
     n_experts: u64,
@@ -512,6 +525,7 @@ impl Q4Plan {
             BufKind::Kv => grow(&mut self.kv, name, bytes),
             BufKind::Pair { pair, .. } => grow(&mut self.pairs, &pair, bytes),
             BufKind::Ckpt => grow(&mut self.ckpts, name, bytes),
+            BufKind::State => grow(&mut self.states, name, bytes),
             BufKind::Scratch => grow(&mut self.scratch, name, bytes),
         }
     }
@@ -522,6 +536,7 @@ impl Q4Plan {
             BufKind::Kv => self.kv.contains_key(name),
             BufKind::Pair { pair, .. } => self.pairs.contains_key(&pair),
             BufKind::Ckpt => self.ckpts.contains_key(name),
+            BufKind::State => self.states.contains_key(name),
             BufKind::Scratch => self.scratch.contains_key(name),
         }
     }
@@ -680,7 +695,7 @@ impl Q4Plan {
 
     pub(super) fn state_bytes(&self) -> Result<u64, String> {
         let pairs = sum_planned(self.pairs.values().flat_map(|&b| [b, b]))?;
-        let ckpts = sum_planned(self.ckpts.values().copied())?;
+        let ckpts = sum_planned(self.ckpts.values().chain(self.states.values()).copied())?;
         crate::verified::ikh_bytes_add(pairs, ckpts)
             .ok_or_else(|| "state plan overflows u64".to_owned())
     }
@@ -1916,6 +1931,8 @@ impl Addrs {
                 .get(&pair)
                 .map(|p| p[usize::from(crate::verified::q4_pair_slot(side == 1, parity))]),
             BufKind::Ckpt => self.ckpts.get(name).copied(),
+            // (only graphs that Direct lowers have one)
+            BufKind::State => None,
             BufKind::Scratch => self.scratch.get(name).copied(),
         }
     }

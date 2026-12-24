@@ -52,6 +52,17 @@ pub(super) fn contract(guid: &str) -> Option<super::Program> {
     })
 }
 
+/// The texts of the three programs, which [`super::multi`] pins too.
+pub(super) const NORM_TEXT: [u8; 48] = super::abi::pin(
+    "033227cd6c52b8009de5ad33f548b0a1ececce41a0cb0efee44f4e9a90f07bb25dbdb4d8e6e2355ef3e1bfb2b476faeb",
+);
+pub(super) const COMBINE_TEXT: [u8; 48] = super::abi::pin(
+    "b8b924bc7c9f7449425cbdb21b3e839a5388713efda02fe553c154db20490619b8ec840874918bd66c252c7bc22145bf",
+);
+pub(super) const MIX_TEXT: [u8; 48] = super::abi::pin(
+    "105d4cbd1cfaf50c3e00367a2abc80e921500ab69a8dea0136af14e6a6dfc273489114987f0036d630bec79b8f411f7c",
+);
+
 impl Kind {
     fn for_guid(guid: &str) -> Option<Self> {
         Some(match guid {
@@ -132,23 +143,13 @@ impl Kind {
         let normal = &[Input(Bf16), Input(Bf16), Output(Bf16)];
         match self {
             Self::Norm => KernelSpec {
-                text_sha384: [
-                    0x1e, 0x12, 0xd1, 0x06, 0xdd, 0x23, 0x8d, 0x94, 0xc4, 0x2a, 0xc9, 0xc2, 0xeb,
-                    0x84, 0xbe, 0x1d, 0x89, 0xe7, 0x64, 0x6e, 0x7c, 0xd9, 0x21, 0x0c, 0x51, 0x5b,
-                    0x17, 0x8b, 0x13, 0x9f, 0x2c, 0x65, 0x45, 0x29, 0xbd, 0x34, 0xf0, 0xea, 0x3f,
-                    0x9a, 0x9b, 0x94, 0x14, 0xdf, 0xe2, 0x1b, 0x0b, 0x0d,
-                ],
+                text_sha384: NORM_TEXT,
                 operands: normal,
                 scalar_words: 1,
                 validate: |a, s, g| Kind::Norm.check(a, s, g),
             },
             Self::Combine => KernelSpec {
-                text_sha384: [
-                    0xb8, 0xb9, 0x24, 0xbc, 0x7c, 0x9f, 0x74, 0x49, 0x42, 0x5c, 0xbd, 0xb2, 0x1b,
-                    0x3e, 0x83, 0x9a, 0x53, 0x88, 0x71, 0x3e, 0xfd, 0xa0, 0x2f, 0xe5, 0x53, 0xc1,
-                    0x54, 0xdb, 0x20, 0x49, 0x06, 0x19, 0xb8, 0xec, 0x84, 0x08, 0x74, 0x91, 0x8b,
-                    0xd6, 0x6c, 0x25, 0x2c, 0x7b, 0xc2, 0x21, 0x45, 0xbf,
-                ],
+                text_sha384: COMBINE_TEXT,
                 operands: &[
                     Input(Bf16),
                     Input(Bf16),
@@ -161,12 +162,7 @@ impl Kind {
                 validate: |a, s, g| Kind::Combine.check(a, s, g),
             },
             Self::Mix => KernelSpec {
-                text_sha384: [
-                    0x74, 0xeb, 0x62, 0x91, 0x99, 0x97, 0x72, 0xa2, 0x31, 0x8a, 0x57, 0x44, 0xfd,
-                    0x19, 0x35, 0xeb, 0x6c, 0x9d, 0x22, 0x93, 0xd2, 0x64, 0xa2, 0xd9, 0xa3, 0xcd,
-                    0x36, 0xea, 0x37, 0xc5, 0x3f, 0xd4, 0x3a, 0x7f, 0xd2, 0xa1, 0x9c, 0xa8, 0x2d,
-                    0x7c, 0x03, 0xd7, 0x51, 0x58, 0x2f, 0x9c, 0xd1, 0x50,
-                ],
+                text_sha384: MIX_TEXT,
                 operands: normal,
                 scalar_words: 2,
                 validate: |a, s, g| Kind::Mix.check(a, s, g),

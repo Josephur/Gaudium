@@ -18,7 +18,7 @@ use super::catalog::{
 use super::{image::Images, layout::Layout, runtime::{self, Runner}, step::{contract, Library, Ready}};
 use crate::engine::{
     direct_batch_pick::{HostRows, Lane},
-    direct_batch_worker::{BatchLaneAdmit, BatchLaneStepResult, LaneServer, Reply},
+    direct_batch_worker::{BatchLaneAdmit, LaneServer, Reply, Stepped},
     direct_files::{Contents, Files},
     direct_host::{self, Copies, HostSide, LaneRows, SavedRows},
     direct_image::ImageLimits,
@@ -177,6 +177,12 @@ fn bf16_gemm(m: u32, k: u32, n: u32, a: Span, b: Span, c: Span) -> Result<Operat
     } else {
         Ok(Operation::Gemm(Gemm::bf16(m, k, n, bf(a, k), bf(b, n), bf(c, n))?))
     }
+}
+
+/// The product that makes the logits of `m` rows. That of more than 16 has more tiles than one
+/// publication of a program tells apart, so its program is one of windows.
+fn readout(d: &Dims, m: u32, [rows, weight, logits]: [Span; 3]) -> Result<Operation> {
+    bf16_gemm(m, d.hidden, d.vocab, rows, weight, logits)
 }
 
 /// The FP8 product of `m` rows, before its scales: the walk one lane's row takes, at every width.
@@ -1503,7 +1509,7 @@ impl Plan {
             Ok(sum)
         };
         // the embedding, the readout and the recurrent layers of both parities
-        let ends = 4 * 3 + bf16_gemm(lanes, dims.hidden, dims.vocab, layout.h_buf[0], layout.w_lm, layout.logits_out).map(|op| tiles(&op))?;
+        let ends = 4 * 3 + tiles(&readout(&dims, lanes, [layout.h_buf[0], layout.w_lm, layout.logits_out])?);
         let fixed = ends + layer(false, 0, &paged[0], 0)? + layer(false, 1, &paged[0], 0)?;
         let views: Vec<usize> = counts.iter().zip(&paged).map(|(&pages, slots)| layer(true, 0, slots, pages)).collect::<Result<_>>()?;
         let (whole, shorter) = views.split_last().ok_or("a lane without a page")?;
@@ -1634,8 +1640,8 @@ impl Lanes {
             views.push((pages, d.full.iter().enumerate().map(of).collect::<Result<Vec<_>>>()?));
         }
         let readout = session
-            .prepare(|b| {
-                let head = bf16_gemm(layout.lanes, d.hidden, d.vocab, layout.h_buf[d.layers() & 1], layout.w_lm, layout.logits_out)?;
+            .prepare_tiled_windows(|b| {
+                let head = readout(d, layout.lanes, [layout.h_buf[d.layers() & 1], layout.w_lm, layout.logits_out])?;
                 Ok(vec![Node { op: head, after: vec![] }, launch(b, 5, &[layout.logits_out, layout.argmax_out], vec![0])?])
             })
             .map_err(|e| format!("lane readout: {e}"))?;
@@ -1898,13 +1904,23 @@ impl LaneServer for Server<'_, '_> {
         st.set_next(lane, dose)
     }
 
+    fn set_steer_auto_next(&mut self, lane: usize, reading: Option<usize>, verdict_row: usize) -> Reply<()> {
+        self.engine.check_steer_fault().map_err(|e| e.to_string())?;
+        let Some((_, st)) = &mut self.engine.steer else {
+            return Ok(());
+        };
+        st.set_next_start(lane, crate::engine::direct_steer::SteerStart::Auto { reading, verdict_row })
+    }
+
     fn set_steer_dose_live(&mut self, lane: usize, dose: f32) -> Reply<()> {
         self.engine.check_steer_fault().map_err(|e| e.to_string())?;
         let Some((rt, st)) = &mut self.engine.steer else {
             return Ok(());
         };
-        if rt.update_dose(self.engine.runner.s, lane, dose)? {
-            st.note_live_dose(lane, rt.current_dose(lane));
+        let _ = rt.update_dose(self.engine.runner.s, lane, dose)?;
+        // Always call `note_live_dose` even on 0 -> 0 (e.g. Auto -> Off mid-probe) so any active
+        // Phase-1 auto probe is cancelled cleanly; taint only if the applied dose actually changed.
+        if st.note_live_dose(lane, rt.current_dose(lane)) {
             self.lanes.steer_taint(lane);
         }
         Ok(())
@@ -1915,10 +1931,10 @@ impl LaneServer for Server<'_, '_> {
         self.lanes.idle(&mut self.engine, stop).map_err(|e| e.to_string())
     }
 
-    fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, cancels: &[usize], host: HostRows<'_>) -> Reply<BatchLaneStepResult> {
-        self.engine.check_steer_fault().map_err(|e| e.to_string())?;
-        let res = self.lanes.step(&mut self.engine, admits, cancels, host).map_err(|e| e.to_string())?;
-        self.engine.check_steer_fault().map_err(|e| e.to_string())?;
+    fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, cancels: &[usize], host: HostRows<'_>) -> Stepped {
+        self.engine.check_steer_fault()?;
+        let res = self.lanes.step(&mut self.engine, admits, cancels, host)?;
+        self.engine.check_steer_fault()?;
         Ok(res)
     }
 }
@@ -2060,15 +2076,25 @@ impl LaneEngine for Engine<'_, '_> {
             }
         }
         if let Some((rt, st)) = &mut self.steer {
-            let dose = st.take_next(lane);
             let has_media = self.pictures.as_ref().is_some_and(|p| p.placed[lane].is_some());
-            // TODO(rusty-bends-overhaul): a failed H2D dose upload is a fatal device fault, never
-            // a soft client Refused, so the worker session terminates before admitting more work.
-            let mark = rt.begin_request(self.runner.s, lane, dose, has_media).map_err(|e| {
-                st.record_fault(e.clone());
-                e
-            })?;
-            st.set_started(lane, rt.current_dose(lane), mark);
+            match st.take_next_start(lane) {
+                crate::engine::direct_steer::SteerStart::Fixed(dose) => {
+                    // TODO(rusty-bends-overhaul): a failed H2D dose upload is a fatal device fault, never
+                    // a soft client Refused, so the worker session terminates before admitting more work.
+                    let mark = rt.begin_request(self.runner.s, lane, dose, has_media).map_err(|e| {
+                        st.record_fault(e.clone());
+                        e
+                    })?;
+                    st.set_started(lane, rt.current_dose(lane), mark);
+                }
+                crate::engine::direct_steer::SteerStart::Auto { reading, verdict_row } => {
+                    let _ = rt.begin_request(self.runner.s, lane, 0.0, has_media).map_err(|e| {
+                        st.record_fault(e.clone());
+                        e
+                    })?;
+                    st.set_auto_probe(lane, reading, verdict_row);
+                }
+            }
         }
         Ok(())
     }
@@ -2133,7 +2159,7 @@ impl LaneEngine for Engine<'_, '_> {
         // (nothing is cleared: the state another lane left there goes back to it first, and all that
         // the next tile reads comes in)
         self.runner.lease.before_program()?;
-        self.lanes.stage.resume(self.runner.s, lane, from, rows, slot)?;
+        self.lanes.stage.resume(self.runner.s, lane, from, rows, slot, 0)?;
         self.runner.rows_replaced();
         self.staged = Some(lane);
         self.views.cached(self.runner.live, lane, rows);
@@ -2280,6 +2306,28 @@ impl LaneEngine for Engine<'_, '_> {
 
     fn lane_fault(&self) -> Result<()> {
         self.check_steer_fault().map_err(Into::into)
+    }
+
+    fn auto_probe_row(&self, lane: usize) -> Option<usize> {
+        self.steer.as_ref().and_then(|(_, st)| st.auto_probe_row(lane))
+    }
+
+    fn resolve_auto_verdict(&mut self, lane: usize, _from_tile: Option<(usize, usize)>) -> Result<bool> {
+        let Some((reading, vrow)) = self.steer.as_mut().and_then(|(_, st)| st.take_auto_probe(lane)) else {
+            return Ok(false);
+        };
+        let row = self.runner.read_steer_tile_row(vrow)?;
+        let (rt, st) = self.steer.as_mut().ok_or("Qwen3 batch steering runtime missing")?;
+        let (verdict, mark) = rt.eval_auto_verdict(self.runner.s, lane, reading, &row).map_err(|e| {
+            st.record_fault(e.clone());
+            e
+        })?;
+        if verdict.armed && verdict.dose != 0.0 {
+            st.set_started(lane, rt.current_dose(lane), mark);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     fn lanes_stepped(&mut self) {
@@ -2449,7 +2497,7 @@ fn run_guarded(args: &[String]) -> std::result::Result<(), String> {
                 let admits = first.into_iter()
                     .map(|(prompt, params)| BatchLaneAdmit { lane: 0, prompt, params })
                     .collect();
-                srv.step_lanes(admits, &[], HostRows::default()).map(|s| s.dones)
+                srv.step_lanes(admits, &[], HostRows::default()).map(|s| s.dones).map_err(String::from)
             })?;
         }
         Ok(())
@@ -2464,6 +2512,7 @@ mod tests {
         lane_media::LaneEncoder,
         qwen3::{direct::{engine::{lanes_config, Proposals}, runtime, tests::{model, model_8b}}, tap_model},
     };
+    use g2cf_exec::packets::dag::Dag;
 
     fn config(lanes: u32, ctx: u32) -> EngineConfig {
         let mut cfg = EngineConfig::new("m".into(), "k".into());
@@ -2690,6 +2739,24 @@ mod tests {
         let big = Arena::hbm(PLAN_BASE, 1 << 30).unwrap().backing();
         for m in [1, 16, 17, 64] {
             fp8_gemm(m, 4096, 12_288, big.subspan(0, u64::from(m) * 4096).unwrap(), big.subspan(1 << 20, 4096 * 12_288).unwrap(), big.subspan(1 << 28, u64::from(m) * 24_576).unwrap()).unwrap();
+        }
+    }
+
+    /// The logits of as many lanes as a load takes fit the program that makes them.
+    #[test]
+    fn a_program_holds_the_readout_of_every_number_of_lanes() {
+        let big = Arena::hbm(PLAN_BASE, 8 << 30).unwrap().backing();
+        for (spec, most) in [(model(false).0, 243), (model_8b().0, 149)] {
+            let d = &Dims::of(&spec).unwrap();
+            for m in 1..=64 {
+                let [rows, logits] = [d.hidden, d.vocab].map(|n| u64::from(m) * u64::from(n) * 2);
+                let weight = u64::from(d.hidden) * u64::from(d.vocab) * 2;
+                let at = |from: u64, bytes| big.subspan(from << 30, bytes).unwrap();
+                let op = readout(d, m, [at(0, rows), at(1, weight), at(6, logits)]).unwrap();
+                assert!(if m <= 16 { tiles(&op) < 10 } else { tiles(&op) == most }, "{m} lanes: {} tiles", tiles(&op));
+                let pages = Dag::tiled_window_pages(&[Node { op, after: vec![] }], &[], 128);
+                assert!(pages.as_ref().is_ok_and(|n| *n <= 24), "{m} lanes: {pages:?}");
+            }
         }
     }
 
@@ -3012,6 +3079,11 @@ mod tests {
         assert!(kept(4).unwrap_err().contains("no context fits"));
         let e = lanes_config(&asked, u64::MAX, |c| if c.max_ctx > 8192 { Err("no command pages".into()) } else { plan(c) }).unwrap_err();
         assert!(e.contains("no command pages") && e.contains("8192 positions a lane"), "{e}");
+        // An option no smaller load would cure is refused with its own reason; one of room says so.
+        let of = |why: &str| lanes_config(&asked, u64::MAX, |_| Err(why.into())).unwrap_err();
+        assert_eq!(of("--context-radar needs a profile"), "--context-radar needs a profile");
+        let full = crate::engine::direct_hbm::no_room("no command pages");
+        assert!(of(&full).starts_with("4 lanes of 40960 positions do not fit: no command pages"));
     }
 
     /// Multi-lane Qwen3 steering keeps strict SSA (single writer per span, disjoint outputs),

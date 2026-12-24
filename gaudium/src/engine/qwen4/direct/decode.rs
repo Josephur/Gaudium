@@ -15,7 +15,7 @@ use super::{
     weights,
 };
 use crate::{
-    engine::{direct_calibrate::Calibration, direct_experts::routes::opened, direct_plans::{made_of, Plans}, fp8_graph::WeightPrecision, EngineConfig, GenEngine, GenParams, GenReport},
+    engine::{direct_calibrate::Calibration, direct_close::{self, Failed, Teardown}, direct_experts::routes::opened, direct_plans::{made_of, Plans}, fp8_graph::WeightPrecision, EngineConfig, GenEngine, GenParams, GenReport},
     live_report::ProfileHandle,
     model_spec::ModelSpec,
     safetensors::SafetensorsStore,
@@ -43,38 +43,6 @@ use std::{
 };
 
 type Reply<T> = std::result::Result<T, String>;
-type Teardown = Arc<Mutex<Option<String>>>;
-
-fn failed_close(status: &Teardown, reason: String) -> String {
-    *status.lock().unwrap_or_else(|p| p.into_inner()) = Some(reason.clone());
-    reason
-}
-
-/// The report of a finished step says that the card ran other descriptors than the step has. A launch
-/// waits for its step before it reads the report, so nothing is in flight, and nothing the step
-/// wrote is used.
-#[derive(Debug)]
-pub(super) struct StepRefused(pub(super) String);
-
-impl std::fmt::Display for StepRefused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for StepRefused {}
-
-/// Whether an owner whose request failed with `why` leaves its loop as behind its last request, and
-/// closes by the same checks. The next request then loads the model again.
-// TODO(rusty-bends-overhaul): only the refused report of a finished step ends an owner without an
-// error. Whatever else comes back from the card, and every error without a kind, keeps it closed.
-fn ends_as_usual(why: &(dyn std::error::Error + 'static)) -> bool {
-    let refused = why.is::<StepRefused>();
-    if refused {
-        eprintln!("[gaudium] Direct-SCAL refused a step ({why}): this model closes, the next request loads it again");
-    }
-    refused
-}
 
 /// Only a host picker rejection after a completed row is request-local.
 /// Device, ledger, lease and readback failures must close the owner.
@@ -88,6 +56,25 @@ impl std::fmt::Display for PickRejected {
 }
 
 impl std::error::Error for PickRejected {}
+
+/// The scores of a finished row are not finite. It ends the request alone, as [`PickRejected`] does, but
+/// nothing the request wrote is gone on from.
+#[derive(Debug)]
+pub(super) struct NotFinite;
+
+impl std::fmt::Display for NotFinite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(crate::engine::direct_batch_pick::NOT_FINITE)
+    }
+}
+
+impl std::error::Error for NotFinite {}
+
+/// Whether `e` ends its request alone: it follows a completed row, and nothing is in flight.
+// TODO(rusty-bends-overhaul): an error of the card, the ledger, the lease or a readback is never one.
+pub(super) fn ends_alone(e: &(dyn std::error::Error + 'static)) -> bool {
+    e.is::<PickRejected>() || e.is::<NotFinite>()
+}
 
 type Ledger = [u64; 5];
 const SHARED: u64 = 48 << 20;
@@ -442,7 +429,7 @@ pub(super) fn load_with_transport(
     let Ok((ledger, profile)) = started.recv() else {
         return Err(worker
             .join()
-            .map_err(|_| failed_close(&teardown, "direct owner panicked at load".into()))?
+            .map_err(|_| direct_close::keep_closed(&teardown, "direct owner panicked at load"))?
             .err()
             .unwrap_or_else(|| "direct owner closed before load".to_owned()));
     };
@@ -597,13 +584,7 @@ impl Drop for Engine {
     fn drop(&mut self) {
         self.requests.take();
         if let Some(worker) = self.worker.take() {
-            if let Err(e) = worker
-                .join()
-                .unwrap_or_else(|_| Err("direct owner panicked".into()))
-            {
-                eprintln!("[gaudium] Direct-SCAL shutdown error: {e}");
-                failed_close(&self.teardown, e);
-            }
+            direct_close::owner_ended(worker.join(), "Direct-SCAL", &self.teardown);
         }
     }
 }
@@ -662,10 +643,12 @@ impl super::Options {
         if !opt.any() && !opt.observatory {
             return Ok(None);
         }
-        if !profile || self.schedule != Schedule::Token {
-            return Err("Direct NIC taps require --q4-direct-nic and --q4-direct-plan token".into());
+        if self.schedule != Schedule::Token {
+            return Err("Direct NIC taps require --q4-direct-plan token".into());
         }
-        DirectPlan::new(super::super::insight::tap_model(spec), max_ctx, 1, probes)
+        let plan = DirectPlan::new(super::super::insight::tap_model(spec), max_ctx, 1, probes)?;
+        crate::engine::insight::direct::stock::require_profile(plan.as_ref(), profile, "--q4-direct-nic")?;
+        Ok(plan)
     }
 
     /// The HBM bytes of a block verifier load of `cfg`, with the prompt positions it keeps
@@ -1171,15 +1154,13 @@ fn run(
                 Err(err) => {
                     // TODO(rusty-bends-overhaul): A host-only failure leaves
                     // no pending work. The next request resets all state.
-                    if err.is::<PickRejected>() {
+                    if ends_alone(&*err) {
                         owner.verify_environment(&mut session)?;
                         let _ = request.reply.send(Ok(Event::Rejected(err.to_string())));
                         continue;
                     }
                     let _ = request.reply.send(Err(err.to_string()));
-                    if !ends_as_usual(err.as_ref()) {
-                        return Err(err);
-                    }
+                    Failed::from(err).closed_as_usual()?;
                     break;
                 }
             }
@@ -1191,7 +1172,7 @@ fn run(
     live.set_phase("closing", "releasing Direct-SCAL");
     let outcome = match taps.map(|t| t.close(None)).transpose() {
         Ok(_) => outcome,
-        Err(e) => Err(failed_close(&load.teardown, format!("Direct NIC close: {e}")).into()),
+        Err(e) => Err(direct_close::keep_closed(&load.teardown, format!("Direct NIC close: {e}")).into()),
     };
     if let Err(e) = session.close() {
         // The load can fail before there is an Engine to drop. In either
@@ -1200,7 +1181,7 @@ fn run(
             Ok(()) => format!("Direct-SCAL close: {e}"),
             Err(problem) => format!("{problem}, Direct-SCAL close: {e}"),
         };
-        return Err(failed_close(&load.teardown, reason).into());
+        return Err(direct_close::keep_closed(&load.teardown, reason).into());
     }
     outcome
 }
@@ -1335,7 +1316,7 @@ fn a_host_rejection_keeps_the_owner_but_a_device_failure_retires_it() {
 #[test]
 fn only_a_refused_step_on_a_whole_session_lets_the_model_load_again() {
     type Why = fn() -> Box<dyn std::error::Error>;
-    let refused: Why = || StepRefused("T128 step routing 34/606/76 expected stock=76".into()).into();
+    let refused: Why = || Failed::step_refused("T128 step routing 34/606/76 expected stock=76").into();
     let token: Why = || "invalid direct token -1".into();
     let picker: Why = || PickRejected("no token".into()).into();
     for (why, lost, back) in [(refused, None, true), (refused, Some("DAG session tainted"), false), (token, None, false), (picker, None, false)] {
@@ -1344,9 +1325,7 @@ fn only_a_refused_step_on_a_whole_session_lets_the_model_load_again() {
             let request = rx.recv().unwrap();
             let why = why();
             request.reply.send(Err(why.to_string())).unwrap();
-            if !ends_as_usual(why.as_ref()) {
-                return Err(why.to_string());
-            }
+            Failed::from(why).closed_as_usual()?;
             lost.map_or(Ok(()), |e| Err(e.into()))
         });
         let teardown = Teardown::default();
@@ -1417,7 +1396,7 @@ fn direct_model_memory_matches_the_resident_allocation() {
     let report = memory_plan(&plan, config, cache::Layout::default(), 0, 0).unwrap();
     assert_eq!(
         report.totals(),
-        [70_069_836_416, 96_993_280, 198_475_776, 384, 54_309_888]
+        [70_069_836_416, 96_993_280, 292_847_744, 384, 54_309_760]
     );
     config.hbm_bytes = plan.storage.bytes() - 1;
     assert!(memory_plan(&plan, config, cache::Layout::default(), 0, 0).is_err());

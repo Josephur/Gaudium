@@ -142,9 +142,13 @@ impl Pass {
     }
 
     /// Bytes of the lines a pass publishes its slot words to before they reach the route table
-    /// (none up to four rows).
+    /// (none up to four rows), and above 64 rows of the tables its grouping counts in.
     pub(crate) const fn line_bytes(self) -> u64 {
-        if self.rows < 8 { 0 } else { 512 * self.lists() }
+        match self.rows {
+            0..8 => 0,
+            8..=64 => 512 * self.lists(),
+            _ => 512 * self.lists() + group::share::tables(self.experts),
+        }
     }
 
     /// The tensors the pass keeps for itself and the bytes of each, for BF16 or FP8 banks.
@@ -180,9 +184,17 @@ impl Pass {
     pub(crate) fn labels(self, fp8: bool) -> Vec<String> {
         let mut out: Vec<String> = vec![];
         if self.rows > 8 {
+            if self.rows > 64 {
+                out.extend(["count", "sum"].map(Into::into));
+            }
             out.extend(["group", "gather"].map(Into::into));
-            for n in 0..self.lists() {
-                out.extend(["pa", "pb", "W12", "swiglu", "W3"].map(|s| format!("{n}_{s}")));
+            for turn in 0..=self.lists() {
+                if turn < self.lists() {
+                    out.extend(["pa", "W12"].map(|s| format!("{turn}_{s}")));
+                }
+                if let Some(n) = turn.checked_sub(1) {
+                    out.extend(["swiglu", "pb", "W3"].map(|s| format!("{n}_{s}")));
+                }
             }
             out.push("combine".into());
         } else {
@@ -197,6 +209,42 @@ impl Pass {
         }
         out
     }
+
+    /// The places of the two products of list `n` among all products of the pass as it issues them:
+    /// the first of a list goes before the second of the list before it, so that the matrix engines
+    /// work while the vector cores run that list's activation.
+    // TODO(rusty-bends-overhaul): over all lists these are 0..2 * lists, each once.
+    pub(crate) const fn products(self, n: u64) -> [u64; 2] {
+        [(2 * n).saturating_sub(1), if n + 1 < self.lists() { 2 * n + 2 } else { 2 * n + 1 }]
+    }
+}
+
+/// The steps of a pass that each of them follows, by their places in its `labels`
+/// ([`Pass::labels`]); the first follows what is before the pass. `None` for a pass of up to eight
+/// rows, whose steps run one after another.
+// TODO(rusty-bends-overhaul): a step follows every step whose result it reads, and a product the
+// publication of its words; the last step follows all others.
+pub(crate) fn waits(labels: &[&str]) -> Option<Vec<Vec<usize>>> {
+    if !matches!(labels.first(), Some(&"group" | &"count")) {
+        return None;
+    }
+    let at = |name: &str| labels.iter().position(|l| *l == name);
+    let copy = |l: &&str| l.ends_with("_pa") || l.ends_with("_pb");
+    let of = |(i, label): (usize, &&str)| {
+        let names = match label.split_once('_') {
+            // Two copies may share a cache line, so each follows the one whose words lie before its own.
+            Some(_) if copy(label) => vec![labels[..i].iter().rev().find(|l| copy(l)).unwrap_or(&"group").to_string()],
+            Some((n, "W12")) => vec!["gather".into(), format!("{n}_pa")],
+            Some((n, "swiglu")) => vec![format!("{n}_W12")],
+            Some((n, "W3")) => vec![format!("{n}_swiglu"), format!("{n}_pb")],
+            _ if *label == "combine" => labels.iter().filter(|l| l.ends_with("_W3")).map(|l| l.to_string()).collect(),
+            _ if i == 0 => vec![],
+            _ if matches!(*label, "sum" | "group") => vec![labels[i - 1].to_string()],
+            _ => vec!["group".to_string()],
+        };
+        names.iter().map(|n| at(n)).collect()
+    };
+    labels.iter().enumerate().map(of).collect()
 }
 
 /// Channels of a row, and inside an expert, that the programs are written for.
@@ -343,7 +391,7 @@ pub(crate) const WIDE_BUILDS: &[Build] = &[
     (
         rows::COMB_FP8,
         "moe_wave_combp_fp8_gaudi2.o",
-        pin("ffb0819abfb7de19aeb86647c7546ec7ba948b28fb2b8ea195b0b99a0e45c40ddb615043dc85e4c8c0783d12d322c56e"),
+        pin("59d674fe9f7f6a3a5d46bf00544d91b00e364c2ebc093bc90a11bd3d5af8f05d24836cd68d4869d37c45f43e076a1af1"),
     ),
     (
         rows::SWIGLU,
@@ -355,8 +403,7 @@ const WIDE_SWIGLU_FP8: &str = "direct_swiglup_fp8_gaudi2.o";
 
 /// Whether the scalar of a program is the coordinate of a slot word.
 fn addresses_words(file: &str) -> bool {
-    rows::publishes(file)
-        || matches!(file, pieces::PLAN_FILE | group::COPY | rows::SWIGLU_FP8 | WIDE_SWIGLU_FP8)
+    rows::publishes(file) || pieces::published(file).is_some() || matches!(file, rows::SWIGLU_FP8 | WIDE_SWIGLU_FP8)
 }
 
 /// The slot words that a publishing program writes in a step whose rows, or the first eight of
@@ -493,6 +540,45 @@ mod tests {
         assert_eq!(of(512, 64).scratch(true), rows * (2048 + 4 + 4096 + 2048 + 512 + 4) + 4 * 8 * 512 + 4 * 64 * 5);
     }
 
+    /// Every step reaches, through the steps it follows, each earlier one that wrote what it reads
+    /// or writes or read what it writes, a copy of words each earlier copy, and the last step all.
+    fn follows_what_it_reads(steps: &[Step], after: &[Vec<usize>]) {
+        let views = |s: &Step| -> Vec<(Span, bool)> {
+            match s {
+                Step::Routed(t, _) => vec![(t.a(), false), (t.b(), false), (t.routes(), false), (t.c(), true)],
+                // (a copy's view starts at the cache line of its first word)
+                Step::Kernel(k, args, at) if k.file == group::COPY => vec![(args[0].buffer, false), (args[1].buffer.subspan(4 * u64::from(at[0]), 256).unwrap(), true)],
+                Step::Kernel(k, args, _) => args.iter().zip(k.spec.operands).map(|(a, o)| (a.buffer, matches!(o, Operand::Output(_)))).collect(),
+            }
+        };
+        let mut reach: Vec<std::collections::BTreeSet<usize>> = vec![];
+        for (i, before) in after.iter().enumerate() {
+            assert!(before.iter().all(|&j| j < i));
+            let mine = before.iter().flat_map(|&j| reach[j].iter().copied().chain([j])).collect::<std::collections::BTreeSet<_>>();
+            for j in 0..i {
+                let meet = views(&steps[i]).iter().any(|(a, w)| views(&steps[j]).iter().any(|(b, v)| (*w || *v) && a.overlaps(*b)));
+                let copies = [i, j].iter().all(|&s| matches!(&steps[s], Step::Kernel(k, ..) if k.file == group::COPY));
+                assert!(!(meet || copies) || mine.contains(&j), "step {i} does not follow {j}");
+            }
+            reach.push(mine);
+        }
+        assert_eq!(reach.last().unwrap().len(), steps.len() - 1);
+    }
+
+    /// The matrix engines have the next list's first product while a list's activation runs.
+    #[test]
+    fn a_list_starts_before_the_one_before_it_ends() {
+        for t in [16, 64, 128, 512, 2048] {
+            let p = Pass { rows: t, routes: 8, experts: 256, slots: SlotShape::of_rows(t) };
+            let products: Vec<_> = p.labels(true).into_iter().filter(|l| l.ends_with("W12") || l.ends_with("W3")).collect();
+            for n in 0..p.lists() {
+                let [first, second] = p.products(n).map(|at| products[at as usize].clone());
+                assert_eq!([first, second], [format!("{n}_W12"), format!("{n}_W3")]);
+                assert_eq!(p.products(n)[1] - p.products(n)[0], if p.lists() == 1 { 1 } else if n == 0 || n + 1 == p.lists() { 2 } else { 3 });
+            }
+        }
+    }
+
     /// A pass lowers from one scratch at every width it serves, in either precision: its steps are
     /// the named ones, issue one descriptor a route word, write nothing but the scratch, the lines,
     /// the words and the result, and no two operands of the layer may be the same memory.
@@ -520,7 +606,13 @@ mod tests {
                     lines: (p.line_bytes() > 0).then(|| take(p.line_bytes())),
                 };
                 let steps = lower(p, &layer, storage, 76).unwrap_or_else(|e| panic!("T{t} fp8={fp8}: {e}"));
-                assert_eq!(steps.len(), p.labels(fp8).len(), "T{t} fp8={fp8}");
+                let labels = p.labels(fp8);
+                assert_eq!(steps.len(), labels.len(), "T{t} fp8={fp8}");
+                let after = waits(&labels.iter().map(String::as_str).collect::<Vec<_>>());
+                assert_eq!(after.is_some(), t > 8);
+                if let Some(after) = after {
+                    follows_what_it_reads(&steps, &after);
+                }
                 let mut routed = storage.address() + 76;
                 let written = |s: Span| [Some(scratch), Some(storage), Some(layer.out), layer.lines].iter().flatten().any(|o| o.contains(s));
                 for (step, label) in steps.iter().zip(p.labels(fp8)) {

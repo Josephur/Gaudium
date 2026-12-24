@@ -552,8 +552,7 @@ GDN_SIG_KERNELS := gdn_post:gdn_post_gaudi2.c:-DGATE_SIGMOID gdn_postd:gdn_post_
 $(foreach sh,$(GDN_SIG_SHAPES),$(foreach k,$(GDN_SIG_KERNELS),$(eval $(call SHAPE_VARIANT_RULE,$(word 1,$(subst :, ,$(k))),$(word 2,$(subst :, ,$(k))),$(word 3,$(subst :, ,$(k))),$(word 1,$(subst :, ,$(sh))),-DGDN_HK=$(word 2,$(subst :, ,$(sh))) -DGDN_REP=$(word 3,$(subst :, ,$(sh)))))))
 # The Direct prompts of the 32-value-head models visit two 32-row panels per value head.
 $(eval $(call SHAPE_VARIANT_RULE,gdn_postdp,gdn_post_gaudi2.c,-DDECODE+-DGATE_SIGMOID+-DGDN_PROMPT+-DWIDE_ROWS,k16r2s,-DGDN_HK=16 -DGDN_REP=2))
-# Their conv prep and gate for steps above 64 rows, four rows at a time.
-$(eval $(call SHAPE_VARIANT_RULE,gdn_prepsdp,gdn_prep_dec_gaudi2.c,-DSLOT+-DWIDE_ROWS,k16r2,-DGDN_HK=16 -DGDN_REP=2))
+# Their output gate for FP8 steps above 64 rows, four rows at a time.
 $(eval $(call SHAPE_VARIANT_RULE,gdn_postdp_fp8,gdn_post_gaudi2.c,-DDECODE+-DGATE_SIGMOID+-DFP8_OUT+-DWIDE_ROWS,k16r2s,-DGDN_HK=16 -DGDN_REP=2))
 $(eval $(call SHAPE_VARIANT_RULE,gdn_postdp,gdn_post_gaudi2.c,-DDECODE+-DGDN_PROMPT,k16r2,-DGDN_HK=16 -DGDN_REP=2))
 $(foreach sh,$(ATT_SHAPES),$(foreach k,$(ATT_VARIANT_KERNELS),$(eval $(call SHAPE_VARIANT_RULE,$(word 1,$(subst :, ,$(k))),$(word 2,$(subst :, ,$(k))),$(word 3,$(subst :, ,$(k))),$(word 1,$(subst :, ,$(sh))),-DATT_NKV=$(word 2,$(subst :, ,$(sh))) -DATT_GQ=$(word 3,$(subst :, ,$(sh)))))))
@@ -572,11 +571,11 @@ $(KDIR)/attn128_combine_pair_gaudi2.o: $(TPC_SRC)/attn_combine_gaudi2.c $(TPC_SR
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DATT_DH=128 -DUNROLL -DROW_PAIR -x c++ -c $(notdir $<) -o $@
 $(KDIR)/attn128_combine_vp_gaudi2.o: $(TPC_SRC)/attn_combine_gaudi2.c $(TPC_SRC)/attn_shape.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DATT_DH=128 -DUNROLL -DROW_PAIR -DVPAIR -x c++ -c $(notdir $<) -o $@
-$(KDIR)/attn128_combine_vp_acc_gaudi2.o: $(TPC_SRC)/attn_combine_gaudi2.c $(TPC_SRC)/attn_shape.h | $(KDIR)
-	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DATT_DH=128 -DUNROLL -DROW_PAIR -DVPAIR -DACCUM -x c++ -c $(notdir $<) -o $@
-# the pages of attn_softmax8, whose references are whole octaves
-$(KDIR)/attn128_combine_vp_oct_gaudi2.o: $(TPC_SRC)/attn_combine_gaudi2.c $(TPC_SRC)/attn_shape.h | $(KDIR)
-	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DATT_DH=128 -DUNROLL -DROW_PAIR -DVPAIR -DACCUM -DOCTAVES -x c++ -c $(notdir $<) -o $@
+# pages into running sums (row_pipe.rs); _oct: those of attn_softmax8, whose references are whole octaves
+$(KDIR)/attn128_combine_vp_acc_gaudi2.o: $(TPC_SRC)/attn_merge_gaudi2.c $(TPC_SRC)/attn_shape.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DATT_DH=128 -DVPAIR -x c++ -c $(notdir $<) -o $@
+$(KDIR)/attn128_combine_vp_oct_gaudi2.o: $(TPC_SRC)/attn_merge_gaudi2.c $(TPC_SRC)/attn_shape.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DATT_DH=128 -DVPAIR -DOCTAVES -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/attn128_combine_vp_oct_gaudi2.o
 KERNEL_OBJS += $(KDIR)/attn128_combine_gaudi2.o $(KDIR)/attn128_combinex_gaudi2.o $(KDIR)/attn128_combine_pair_gaudi2.o $(KDIR)/attn128_combine_vp_gaudi2.o $(KDIR)/attn128_combine_vp_acc_gaudi2.o
 KERNEL_ASMS += $(KDIR)/attn128_combine_gaudi2.asm $(KDIR)/attn128_combinex_gaudi2.asm $(KDIR)/attn128_combine_pair_gaudi2.asm $(KDIR)/attn128_combine_vp_gaudi2.asm $(KDIR)/attn128_combine_vp_acc_gaudi2.asm
@@ -607,16 +606,24 @@ KERNEL_OBJS += $$(KDIR)/$(1)_gaudi2.o
 KERNEL_ASMS += $$(KDIR)/$(1)_gaudi2.asm
 endef
 $(foreach k,$(Q4X_KERNELS),$(eval $(call Q4X_RULE,$(k))))
+# Only for the simulator: the formula of hc_mix as it is written, which the kernel must match bit by bit.
+$(KDIR)/hc_mixref_gaudi2.o: $(TPC_SRC)/hc_mix_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DREFERENCE -x c++ -c $(notdir $<) -o $@
 # ---- QSA (Qwen3.8-Flash-Next sparse attention) ----
 # -fno-reroll-loops: tpc-clang re-rolls hand-unrolled loops by default (qsa_select: 4 count chains back into one latency-bound chain)
 QSA_KERNELS := qsa_prep:qsa_prep_gaudi2.c: qsa_prepf:qsa_prep_gaudi2.c:-DFRESH qsa_commit:qsa_prep_gaudi2.c:-DCOMMIT \
   qsa_score:qsa_score_gaudi2.c:-fno-reroll-loops qsa_scorep:qsa_score_gaudi2.c:-fno-reroll-loops+-DPLANES \
   qsa_select:qsa_select_gaudi2.c:-fno-reroll-loops \
   attn_softmax_chunkq:attn_softmax_chunk_gaudi2.c:-DQSA attn_softmax_chunkxq:attn_softmax_chunk_gaudi2.c:-DFASTEXP+-DSTAGE+-DQSA \
-  attn_softmax_chunkxqp:attn_softmax_chunk_gaudi2.c:-DFASTEXP+-DSTAGE+-DQSA+-DQPIPE \
   attn_softmax_chunkx4q:attn_softmax_chunk_gaudi2.c:-DFASTEXP+-DSTAGE+-DUSE_EXP4+-DQSA \
   attn_softmax_chunk8q:attn_softmax_chunk_gaudi2.c:-DKV8+-DQSA attn_softmax_chunkx8q:attn_softmax_chunk_gaudi2.c:-DKV8+-DFASTEXP+-DQSA \
-  qsa_selectb:qsa_select_gaudi2.c:-fno-reroll-loops+-DBITMAP qsa_gather:qsa_gather_gaudi2.c: qsa_sp_softmax:qsa_sp_softmax_gaudi2.c: \
+  qsa_selectb:qsa_select_gaudi2.c:-fno-reroll-loops+-DBITMAP qsa_gather:qsa_gather_gaudi2.c: qsa_gatherp:qsa_gather_gaudi2.c:-DWIDE_ROWS qsa_sp_softmax:qsa_sp_softmax_gaudi2.c: \
+  qsa_sp_softmaxp:qsa_sp_softmax_gaudi2.c:-DWIDE_ROWS \
+  qsa_gatherg:qsa_gather_gaudi2.c:-DGROUPS+-DWIDE_ROWS qsa_sp_softmaxg:qsa_sp_softmax_gaudi2.c:-DGROUPS+-DWIDE_ROWS \
+  qsa_selectr:qsa_select_gaudi2.c:-fno-reroll-loops+-DBITMAP+-DRANKS qsa_selectrs:qsa_select_gaudi2.c:-fno-reroll-loops+-DBITMAP+-DRANKS+-DSHORT qsa_near:qsa_near_gaudi2.c: \
+  qsa_sp_softmaxn:qsa_sp_softmax_gaudi2.c:-DNEAR+-DWIDE_ROWS \
+  qsa_sp_outp:qsa_sp_out_gaudi2.c:-DWIDE_ROWS \
+  qsa_flat_softmax:qsa_flat_softmax_gaudi2.c: qsa_flat_values:qsa_flat_values_gaudi2.c: \
   qsa_sp_out:qsa_sp_out_gaudi2.c: qsa_sp_outd:qsa_sp_out_gaudi2.c:-DDENSE0
 define QSA_RULE
 $$(KDIR)/$(1)_gaudi2.o: $$(TPC_SRC)/$(2) | $$(KDIR)
@@ -648,6 +655,13 @@ $(patsubst %,$(KDIR)/ga_%_gaudi2.o,act act_clip relattn relattn_clip resnorm res
   rmsnorm rmsnorm_pad rmsnorm_fp8 rmsnorm_clip): $(TPC_SRC)/clip_bounds.h
 $(patsubst %,$(KDIR)/ga_%_gaudi2.o,prep_kv8 prepk_kv8 qprep_kv8) $(KDIR)/attn_softmax8t_gaudi2.o: $(TPC_SRC)/f8_row.h
 $(patsubst %,$(KDIR)/ga_%_gaudi2.o,subsample subsample_taps biasnorm): $(TPC_SRC)/vit_common.h $(TPC_SRC)/wh256.h
+# A drafted block whose rows need not stand one behind the other (-DTREE): the softmax over pages and rings with FP8 and BF16 weights, and
+# Glimmer's rotation of the block's queries and keys.
+TREE_KERNELS := attn_softmax8_tree:attn_softmax8_gaudi2.c:-DTREE attn_softmax8_ring_tree:attn_softmax8_gaudi2.c:-DRING+-DTREE \
+  attn_softmax16_tree:attn_softmax16_ring_gaudi2.c:-DTREE+-DPAGE attn_softmax16_ring_tree:attn_softmax16_ring_gaudi2.c:-DTREE \
+  mg_attn_prep_vp_tree:mg_attn_prep_gaudi2.c:-DVPAIR+-DTREE mg_attn_prep_v8_tree:mg_attn_prep_gaudi2.c:-DVPAIR+-DV8+-DTREE
+$(foreach k,$(TREE_KERNELS),$(eval $(call QSA_RULE,$(word 1,$(subst :, ,$(k))),$(word 2,$(subst :, ,$(k))),$(word 3,$(subst :, ,$(k))))))
+$(patsubst %,$(KDIR)/attn_softmax16_%_gaudi2.o,tree ring_tree): $(TPC_SRC)/attn_softmax16_coeffs.h
 # W4L / W8 routed experts (feature/flash-next-moe): no FMA contraction
 W4_DEPS := $(TPC_SRC)/moe_w4_common.h $(TPC_SRC)/moe_w4_mv_body.h
 $(KDIR)/moe_w4_plan_gaudi2.o: $(TPC_SRC)/moe_w4_plan_gaudi2.c | $(KDIR)
@@ -863,8 +877,10 @@ $(KDIR)/df_attn_prep_g2q8_gaudi2.o: $(TPC_SRC)/df_attn_prep_gaudi2.c | $(KDIR)
 $(KDIR)/df_post_g2q8_gaudi2.o: $(TPC_SRC)/df_post_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDF_GQ=8 -x c++ -c $(notdir $<) -o $@
 # Row kernels of the Direct prompt steps above 64 rows: more rows or vectors in flight, bit-identical to the plain builds.
-KERNEL_OBJS += $(KDIR)/gdn_gatep_gaudi2.o $(KDIR)/moe_wave_swiglup_gaudi2.o $(KDIR)/direct_swiglup_fp8_gaudi2.o \
+KERNEL_OBJS += $(KDIR)/gdn_gatep_gaudi2.o $(KDIR)/direct_silup_gaudi2.o $(KDIR)/moe_wave_swiglup_gaudi2.o $(KDIR)/direct_swiglup_fp8_gaudi2.o \
   $(KDIR)/moe_wave_combp_fp8_gaudi2.o $(KDIR)/hc_comb_normp_gaudi2.o $(KDIR)/hc_comb_normp_fp8_gaudi2.o
+$(KDIR)/direct_silup_gaudi2.o: $(TPC_SRC)/direct_silu_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DWIDE_ROWS -x c++ -c $(notdir $<) -o $@
 # ---- Fused hyper-connection combine + per-stream RMSNorm (Qwen4-MoE)
 $(KDIR)/hc_comb_normp_gaudi2.o: $(TPC_SRC)/hc_comb_norm_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DWIDE_ROWS -x c++ -c $(notdir $<) -o $@
@@ -948,8 +964,17 @@ KERNEL_OBJS += $(KDIR)/moe_wave_plan_gaudi2.o $(KDIR)/moe_wave_swiglu_gaudi2.o \
 $(KDIR)/libgaudium_mme.so: $(GLUE_SRC)/mme_glue.cpp $(GLUE_SRC)/elf_cache.inc $(GLUE_SRC)/elf_record.inc | $(KDIR)
 	$(CXX) -O2 -std=c++17 -fPIC -shared -I$(HABANA_INC) $< -o $@
 # Direct-SCAL target, DSpine and drafter programs (no graph compiler glue).
-$(foreach k,direct_embed direct_silu direct_wave_plan direct_df_add direct_df_embed direct_df_mul direct_ds_taps direct_chscale direct_swiglu,$(eval $(call Q4X_RULE,$(k))))
-$(foreach k,direct_q4_taps direct_rows_plan direct_rows_plan8 direct_rows_group direct_rows_copy direct_rows_observe direct_df_cast direct_df_dvmap direct_df_fold_sum direct_f32_sum,$(eval $(call Q4X_RULE,$(k))))
+$(foreach k,direct_embed direct_silu direct_row_cat direct_ids8 direct_wave_plan direct_df_add direct_df_embed direct_df_mul direct_ds_taps direct_chscale direct_swiglu,$(eval $(call Q4X_RULE,$(k))))
+$(foreach k,direct_q4_taps direct_rows_plan direct_rows_plan8 direct_rows_group direct_rows_copy direct_rows_observe direct_df_cast direct_df_dvmap direct_df_fold_sum direct_f32_sum direct_columns_halves,$(eval $(call Q4X_RULE,$(k))))
+$(KDIR)/direct_rows_plan_two_gaudi2.o: $(TPC_SRC)/direct_rows_plan_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DLISTED=2 -DPROJECTIONS=3 -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/direct_rows_plan_two_gaudi2.o
+$(KDIR)/direct_rows_plan_four_gaudi2.o: $(TPC_SRC)/direct_rows_plan_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DLISTED=4 -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/direct_rows_plan_four_gaudi2.o
+$(KDIR)/direct_rows_copy48_gaudi2.o: $(TPC_SRC)/direct_rows_copy_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DWORDS=48 -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/direct_rows_copy48_gaudi2.o
 $(KDIR)/direct_ds_taps4096_gaudi2.o: $(TPC_SRC)/direct_ds_taps_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DTAP_W=4096 -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/direct_ds_taps4096_gaudi2.o
@@ -958,10 +983,6 @@ $(KDIR)/direct_ds_taps8x2048_gaudi2.o: $(TPC_SRC)/direct_ds_taps_gaudi2.c | $(KD
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DTAPS8 -DTAP_W=2048 -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/direct_ds_taps8x2048_gaudi2.o
 KERNEL_ASMS += $(KDIR)/direct_ds_taps8x2048_gaudi2.asm
-$(KDIR)/direct_rows_group_wide_gaudi2.o: $(TPC_SRC)/direct_rows_group_gaudi2.c | $(KDIR)
-	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDIRECT_GROUP_WIDE -x c++ -c $(notdir $<) -o $@
-KERNEL_OBJS += $(KDIR)/direct_rows_group_wide_gaudi2.o
-KERNEL_ASMS += $(KDIR)/direct_rows_group_wide_gaudi2.asm
 $(KDIR)/direct_rows_count_gaudi2.o: $(TPC_SRC)/direct_rows_share_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DCOUNT -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/direct_rows_count_gaudi2.o
@@ -1007,6 +1028,11 @@ $(KDIR)/direct_shortlist2_gaudi2.o: $(TPC_SRC)/direct_shortlist_gaudi2.c | $(KDI
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -fno-reroll-loops -DSTAGE2 -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/direct_shortlist1_gaudi2.o $(KDIR)/direct_shortlist2_gaudi2.o
 KERNEL_ASMS += $(KDIR)/direct_shortlist1_gaudi2.asm $(KDIR)/direct_shortlist2_gaudi2.asm
+# the best scores of each lane of a logits row, for tokens the host draws
+$(KDIR)/direct_row_list_gaudi2.o: $(TPC_SRC)/direct_row_list_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/direct_row_list_gaudi2.o
+KERNEL_ASMS += $(KDIR)/direct_row_list_gaudi2.asm
 # the soft cap of a Direct load whose checkpoint names tokens it never emits
 $(KDIR)/ga_softcap_ban_gaudi2.o: $(TPC_SRC)/ga_softcap_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DBAN -x c++ -c $(notdir $<) -o $@
@@ -1059,6 +1085,7 @@ $(VIT_OBJS) $(VIT_CLIP_OBJS): $(TPC_SRC)/clip_bounds.h
 KERNEL_OBJS += $(VIT_OBJS) $(VIT_CLIP_OBJS)
 
 # ---- Muse Glimmer 1.5 Direct-SCAL TPC kernels (Direct-SCAL only, no Synapse glue)
+MG_HEADS := -DATT_DH=128 -DATT_GATED=1 -DATT_NKV=2 -DATT_GQ=16
 $(KDIR)/mg_embed_gaudi2.o: $(TPC_SRC)/mg_embed_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/mg_rmsnorm_gaudi2.o: $(TPC_SRC)/mg_rmsnorm_gaudi2.c $(TPC_SRC)/mg_norm.h | $(KDIR)
@@ -1081,14 +1108,16 @@ $(KDIR)/mg_kv_stage_gaudi2.o: $(TPC_SRC)/mg_kv_stage_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/mg_swa_stage_gaudi2.o: $(TPC_SRC)/mg_swa_stage_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
-$(KDIR)/mg_argmax_gaudi2.o: $(TPC_SRC)/mg_argmax_gaudi2.c | $(KDIR)
+$(KDIR)/mg_attn_gate_f32_gaudi2.o: $(TPC_SRC)/mg_attn_gate_f32_gaudi2.c $(TPC_SRC)/sigmoid_lut.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
-$(KDIR)/mg_attn_gate_f32_gaudi2.o: $(TPC_SRC)/mg_attn_gate_f32_gaudi2.c $(TPC_SRC)/mg_sigmoid.h | $(KDIR)
+$(KDIR)/mg_attn_gate_gaudi2.o: $(TPC_SRC)/mg_attn_gate_gaudi2.c $(TPC_SRC)/sigmoid_lut.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
-$(KDIR)/mg_attn_gate_gaudi2.o: $(TPC_SRC)/mg_attn_gate_gaudi2.c $(TPC_SRC)/mg_sigmoid.h | $(KDIR)
-	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
-$(KDIR)/mg_swiglu_bf16_gaudi2.o: $(TPC_SRC)/mg_swiglu_bf16_gaudi2.c $(TPC_SRC)/mg_sigmoid.h | $(KDIR)
-	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/mg_swiglu_bf16_gaudi2.o: $(TPC_SRC)/mg_swiglu_gaudi2.c $(TPC_SRC)/sigmoid_lut.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DBF16 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/mg_attn_out_gaudi2.o: $(TPC_SRC)/attn_out_gaudi2.c $(TPC_SRC)/attn_shape.h $(TPC_SRC)/sigmoid_lut.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 $(MG_HEADS) -DBF16 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/mg_resnorm_gaudi2.o: $(TPC_SRC)/resnorm_gaudi2.c $(TPC_SRC)/mg_norm.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DCENTERED -DBF16 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/mg_logit_softcap_gaudi2.o: $(TPC_SRC)/mg_logit_softcap_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/mg_pv_reduce_gaudi2.o: $(TPC_SRC)/mg_pv_reduce_gaudi2.c | $(KDIR)
@@ -1108,7 +1137,7 @@ $(KDIR)/dg_add_gaudi2.o: $(TPC_SRC)/dg_add_gaudi2.c | $(KDIR)
 $(KDIR)/mg_repack_a_gaudi2.o: $(TPC_SRC)/mg_repack_a_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 # Muse Glimmer Direct-SCAL kernels of the batched programs (catalog.rs, batch.rs)
-$(KDIR)/mg_attn_gate_batch_gaudi2.o: $(TPC_SRC)/mg_attn_gate_batch_gaudi2.c $(TPC_SRC)/mg_sigmoid.h | $(KDIR)
+$(KDIR)/mg_attn_gate_batch_gaudi2.o: $(TPC_SRC)/mg_attn_gate_batch_gaudi2.c $(TPC_SRC)/sigmoid_lut.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/mg_attn_prep_batch_gaudi2.o: $(TPC_SRC)/mg_attn_prep_batch_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
@@ -1117,14 +1146,18 @@ $(KDIR)/mg_softmax_batch_gaudi2.o: $(TPC_SRC)/mg_softmax_batch_gaudi2.c | $(KDIR
 # Muse Glimmer Direct-SCAL FP8 dense projections: FP8-143 producers for the FP8 MME inputs
 $(KDIR)/mg_rmsnorm_fp8_gaudi2.o: $(TPC_SRC)/mg_rmsnorm_fp8_gaudi2.c $(TPC_SRC)/mg_norm.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
-$(KDIR)/mg_attn_gate_fp8_gaudi2.o: $(TPC_SRC)/mg_attn_gate_fp8_gaudi2.c $(TPC_SRC)/mg_sigmoid.h | $(KDIR)
+$(KDIR)/mg_attn_gate_fp8_gaudi2.o: $(TPC_SRC)/mg_attn_gate_fp8_gaudi2.c $(TPC_SRC)/sigmoid_lut.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
-$(KDIR)/mg_attn_gate_f32_fp8_gaudi2.o: $(TPC_SRC)/mg_attn_gate_fp8_gaudi2.c $(TPC_SRC)/mg_sigmoid.h | $(KDIR)
+$(KDIR)/mg_attn_gate_f32_fp8_gaudi2.o: $(TPC_SRC)/mg_attn_gate_fp8_gaudi2.c $(TPC_SRC)/sigmoid_lut.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DAO_F32 -x c++ -c $(notdir $<) -o $@
-$(KDIR)/mg_attn_gate_batch_fp8_gaudi2.o: $(TPC_SRC)/mg_attn_gate_fp8_gaudi2.c $(TPC_SRC)/mg_sigmoid.h | $(KDIR)
+$(KDIR)/mg_attn_gate_batch_fp8_gaudi2.o: $(TPC_SRC)/mg_attn_gate_fp8_gaudi2.c $(TPC_SRC)/sigmoid_lut.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DAO_BATCH -x c++ -c $(notdir $<) -o $@
-$(KDIR)/mg_swiglu_fp8_gaudi2.o: $(TPC_SRC)/mg_swiglu_fp8_gaudi2.c $(TPC_SRC)/mg_sigmoid.h | $(KDIR)
+$(KDIR)/mg_swiglu_fp8_gaudi2.o: $(TPC_SRC)/mg_swiglu_gaudi2.c $(TPC_SRC)/sigmoid_lut.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/mg_attn_out_fp8_gaudi2.o: $(TPC_SRC)/attn_out_gaudi2.c $(TPC_SRC)/attn_shape.h $(TPC_SRC)/sigmoid_lut.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 $(MG_HEADS) -x c++ -c $(notdir $<) -o $@
+$(KDIR)/mg_resnorm_fp8_gaudi2.o: $(TPC_SRC)/resnorm_gaudi2.c $(TPC_SRC)/mg_norm.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DCENTERED -x c++ -c $(notdir $<) -o $@
 $(KDIR)/mg_rmsnorm_both_gaudi2.o: $(TPC_SRC)/mg_rmsnorm_gaudi2.c $(TPC_SRC)/mg_norm.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DWRITE_FP8 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/df_conv_fp8_gaudi2.o: $(TPC_SRC)/df_conv_gaudi2.c | $(KDIR)
@@ -1133,10 +1166,52 @@ $(KDIR)/dg_ungroup_fp8_gaudi2.o: $(TPC_SRC)/dg_ungroup_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DFP8 -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/mg_embed_gaudi2.o $(KDIR)/mg_rmsnorm_gaudi2.o $(KDIR)/mg_rmsnorm_both_gaudi2.o $(KDIR)/mg_post_norm_add_gaudi2.o \
   $(KDIR)/mg_attn_prep_gaudi2.o $(KDIR)/mg_attn_prep_vp_gaudi2.o $(KDIR)/mg_attn_prep_v8_gaudi2.o $(KDIR)/mg_softmax_gaudi2.o $(KDIR)/mg_online_softmax_gaudi2.o $(KDIR)/mg_online_accum_gaudi2.o $(KDIR)/mg_attn_gate_gaudi2.o $(KDIR)/mg_attn_gate_f32_gaudi2.o \
+  $(KDIR)/mg_attn_out_gaudi2.o $(KDIR)/mg_attn_out_fp8_gaudi2.o $(KDIR)/mg_resnorm_gaudi2.o $(KDIR)/mg_resnorm_fp8_gaudi2.o \
   $(KDIR)/mg_swiglu_bf16_gaudi2.o $(KDIR)/mg_logit_softcap_gaudi2.o $(KDIR)/mg_pv_reduce_gaudi2.o \
   $(KDIR)/mg_repack_a_gaudi2.o $(KDIR)/mg_copy_gaudi2.o $(KDIR)/dg_embed_gaudi2.o \
   $(KDIR)/dg_attn_prep_gaudi2.o $(KDIR)/dg_ctx_prep_gaudi2.o $(KDIR)/dg_ungroup_gaudi2.o $(KDIR)/dg_ungroup_fp8_gaudi2.o $(KDIR)/df_conv_fp8_gaudi2.o \
   $(KDIR)/mg_rmsnorm_fp8_gaudi2.o $(KDIR)/mg_attn_gate_fp8_gaudi2.o $(KDIR)/mg_attn_gate_f32_fp8_gaudi2.o $(KDIR)/mg_attn_gate_batch_fp8_gaudi2.o $(KDIR)/mg_swiglu_fp8_gaudi2.o \
-  $(KDIR)/mg_kv_stage_gaudi2.o $(KDIR)/mg_swa_stage_gaudi2.o $(KDIR)/mg_argmax_gaudi2.o \
+  $(KDIR)/mg_kv_stage_gaudi2.o $(KDIR)/mg_swa_stage_gaudi2.o \
   $(KDIR)/mg_attn_gate_batch_gaudi2.o $(KDIR)/mg_attn_prep_batch_gaudi2.o $(KDIR)/mg_softmax_batch_gaudi2.o \
   $(KDIR)/dg_add_gaudi2.o
+# gdn_grid: the recurrence on chunks of 64 absolute positions, the same bits for any number of rows (gdn_grid.h). Steps of up to 16 rows
+# and prompt tiles (-DTILE), for 48 and 32 value heads.
+GDN_GRID_SRC := $(TPC_SRC)/gdn_grid_gaudi2.c $(TPC_SRC)/gdn_grid.h $(TPC_SRC)/gdn_shape.h
+$(KDIR)/gdn_grid_gaudi2.o: $(GDN_GRID_SRC) | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/gdn_grid_k16r2_gaudi2.o: $(GDN_GRID_SRC) | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DGDN_REP=2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/gdn_grid_tile_gaudi2.o: $(GDN_GRID_SRC) | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DTILE -x c++ -c $(notdir $<) -o $@
+$(KDIR)/gdn_grid_tile_k16r2_gaudi2.o: $(GDN_GRID_SRC) | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DTILE -DGDN_REP=2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/gdn_grid_wide_gaudi2.o: $(GDN_GRID_SRC) | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DTILE -DWIDE -x c++ -c $(notdir $<) -o $@
+$(KDIR)/gdn_grid_wide_k16r2_gaudi2.o: $(GDN_GRID_SRC) | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DTILE -DWIDE -DGDN_REP=2 -x c++ -c $(notdir $<) -o $@
+GDN_GRID_OBJS := $(KDIR)/gdn_grid_gaudi2.o $(KDIR)/gdn_grid_k16r2_gaudi2.o $(KDIR)/gdn_grid_tile_gaudi2.o $(KDIR)/gdn_grid_tile_k16r2_gaudi2.o \
+	$(KDIR)/gdn_grid_wide_gaudi2.o $(KDIR)/gdn_grid_wide_k16r2_gaudi2.o
+KERNEL_OBJS += $(GDN_GRID_OBJS)
+# gdn_chunks: the vector cores' part of the same recurrence where the matrix engines form its products: prompt tiles of whole chunks.
+GDN_CHUNKS_SRC := $(TPC_SRC)/gdn_chunks_gaudi2.c $(TPC_SRC)/gdn_grid.h $(TPC_SRC)/gdn_shape.h
+define GDN_CHUNKS_RULE
+$(KDIR)/gdn_$(1)_gaudi2.o: $(GDN_CHUNKS_SRC) | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 $(2) -x c++ -c gdn_chunks_gaudi2.c -o $$@
+GDN_CHUNKS_OBJS += $(KDIR)/gdn_$(1)_gaudi2.o
+endef
+$(eval $(call GDN_CHUNKS_RULE,coef,-DCOEF))
+$(eval $(call GDN_CHUNKS_RULE,coef_k16r2,-DCOEF -DGDN_REP=2))
+$(eval $(call GDN_CHUNKS_RULE,rows,-DROWS))
+$(eval $(call GDN_CHUNKS_RULE,next,-DNEXT))
+$(eval $(call GDN_CHUNKS_RULE,out,-DOUT))
+# The operands of both from the conv prep: gdn_prepg by rows for gdn_grid, gdn_prepj by chunks for the products.
+define GDN_OPERANDS_RULE
+$(KDIR)/gdn_prep$(1)_gaudi2.o: $(TPC_SRC)/gdn_prep_dec_gaudi2.c $(TPC_SRC)/gdn_grid.h $(TPC_SRC)/gdn_shape.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DSLOT $(2) -x c++ -c gdn_prep_dec_gaudi2.c -o $$@
+GDN_CHUNKS_OBJS += $(KDIR)/gdn_prep$(1)_gaudi2.o
+endef
+$(eval $(call GDN_OPERANDS_RULE,g,-DGDN_GRID))
+$(eval $(call GDN_OPERANDS_RULE,g_k16r2,-DGDN_GRID -DGDN_REP=2))
+$(eval $(call GDN_OPERANDS_RULE,j,-DGDN_JOINT))
+$(eval $(call GDN_OPERANDS_RULE,j_k16r2,-DGDN_JOINT -DGDN_REP=2))
+KERNEL_OBJS += $(GDN_CHUNKS_OBJS)

@@ -22,6 +22,8 @@ pub struct Storage {
     pub kv: u64,
     pub recurrent: u64,
     pub step_io: u64,
+    /// Where the state pairs start. The chunk states lie between the K/V and them.
+    pairs_at: u64,
     bytes: u64,
 }
 
@@ -75,16 +77,14 @@ impl Storage {
         self.state.len()
     }
 
-    /// Cache all K/V and indexer rows, then the two parities of each
+    /// Cache all K/V and indexer rows, the chunk states, then the two parities of each
     /// recurrent state. No weights, transient checkpoints or step I/O.
     // TODO(rusty-bends-overhaul): The complete persistent state is one
     // aligned interval from the end of the weights to the last pair.
     pub(in super::super) fn prefix_bytes(&self) -> Result<u64> {
-        let mut end = self
-            .weights
-            .checked_add(self.kv)
-            .ok_or("cache size overflow")?;
-        if self.kv == 0 || self.state.is_empty() || !self.weights.is_multiple_of(CACHE_LINE) {
+        let mut end = self.pairs_at;
+        let kv_end = self.weights.checked_add(self.kv).ok_or("cache size overflow")?;
+        if end < kv_end || self.kv == 0 || self.state.is_empty() || !self.weights.is_multiple_of(CACHE_LINE) {
             return Err("missing Direct prefix state".into());
         }
         for pair in self.state.values() {
@@ -188,6 +188,8 @@ impl Storage {
         out.weights = out.fixed(src.weights)?;
         out.kv = out.fixed(src.kv)?;
         let start = out.bytes;
+        out.fixed(src.states)?;
+        out.pairs_at = out.bytes;
         for (name, bytes) in src.pairs {
             let pair = [out.reserve(bytes)?, out.reserve(bytes)?];
             out.state.insert(name, pair);

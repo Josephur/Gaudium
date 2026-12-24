@@ -83,16 +83,16 @@ struct Copied {
     _lease: Arc<()>,
 }
 
-/// The program that copies the rows of a step, and how many it takes of a lane.
+/// The programs that copy the rows of a step, run in order, and how many rows they take of a lane.
 struct Copy<P> {
-    program: P,
+    programs: Vec<P>,
     each: u64,
 }
 
 /// The copies of the steps' lines, and the place they share.
 struct Copies<P> {
-    programs: Vec<Copy<P>>,
-    /// The program of each kind of step (of a step one lane takes alone, by lane).
+    kinds: Vec<Copy<P>>,
+    /// The copy of each kind of step (of a step one lane takes alone, by lane).
     of: BTreeMap<(StepPlanes, usize), usize>,
     /// The address of the place.
     place: u64,
@@ -105,20 +105,21 @@ struct Copies<P> {
 impl<P> Copies<P> {
     /// The lines of lane `lane`'s rows of the last program, a step `of`, which `run` copies. The lanes of
     /// one program share a copy. `None`: the reader still takes what lies there.
-    // TODO(rusty-bends-overhaul): no line is written over while the reader may still take it.
-    fn copied(&mut self, of: StepPlanes, lane: usize, run: impl FnOnce(&P) -> Result<(), String>) -> Result<Option<Copied>, String> {
+    // TODO(rusty-bends-overhaul): no line is written over while the reader may still take it, and none is
+    // told of before all programs of its copy ran.
+    fn copied(&mut self, of: StepPlanes, lane: usize, run: impl FnMut(&P) -> Result<(), String>) -> Result<Option<Copied>, String> {
         let (at, first, width) = match of {
             StepPlanes::Shared(each) => (self.of.get(&(of, 0)), lane as u64, each),
             // (a source whose planes do not depend on the parity binds them once, under `false`)
             StepPlanes::Own { width, .. } => (self.of.get(&(of, lane)).or_else(|| self.of.get(&(StepPlanes::Own { width, odd: false }, lane))), 0, width),
         };
-        let copy = at.and_then(|&i| self.programs.get(i)).ok_or_else(|| format!("no rows are watched of {of:?} of lane {lane}"))?;
+        let copy = at.and_then(|&i| self.kinds.get(i)).ok_or_else(|| format!("no rows are watched of {of:?} of lane {lane}"))?;
         let held = match self.held {
             Some(held) => held,
             None => {
                 let free = Arc::get_mut(&mut self.lease).is_some();
                 if free {
-                    run(&copy.program)?;
+                    copy.programs.iter().try_for_each(run)?;
                 }
                 *self.held.insert(free)
             }
@@ -167,13 +168,13 @@ impl Copies<PreparedDag> {
             kinds.push((buffer, spans, n, rows));
         }
         let (held_in, place) = place;
-        let mut programs = Vec::with_capacity(kinds.len());
+        let mut copies = Vec::with_capacity(kinds.len());
         for (buffer, spans, each, rows) in kinds {
             let moves = lines(&spans, model.stride, &rows, place)?;
-            let program = one_way(session, &moves, [buffer.span(), held_in.span()]).map_err(|e| format!("the observatory's copy of a step: {e}"))?;
-            programs.push(Copy { program, each });
+            let programs = one_way(session, &moves, [buffer.span(), held_in.span()]).map_err(|e| format!("the observatory's copy of a step: {e}"))?;
+            copies.push(Copy { programs, each });
         }
-        Ok(Self { programs, of, place: place.address(), lease: Arc::new(()), held: None })
+        Ok(Self { kinds: copies, of, place: place.address(), lease: Arc::new(()), held: None })
     }
 }
 
@@ -372,7 +373,7 @@ impl LaneObserver {
             model.name,
             model.precision,
             model.layers,
-            copies.programs.len(),
+            copies.kinds.len(),
             before - session.free_command_pages(),
         );
         let records = Records::start(lanes, move |rx| work(rx, &model, link, told, output))?;
@@ -503,7 +504,8 @@ mod tests {
     fn a_step_is_copied_once_and_not_while_the_reader_has_the_last() {
         let own = |width, odd| StepPlanes::Own { width, odd };
         let mut copies = Copies {
-            programs: vec![Copy { program: 'a', each: 1 }, Copy { program: 'b', each: 5 }],
+            // (the lines of the wide step are more than one program copies)
+            kinds: vec![Copy { programs: vec!['a'], each: 1 }, Copy { programs: vec!['b', 'c'], each: 5 }],
             of: BTreeMap::from([((StepPlanes::Shared(1), 0), 0), ((StepPlanes::Shared(5), 0), 1), ((own(5, false), 2), 1), ((own(1, false), 2), 1)]),
             place: HBM,
             lease: Arc::new(()),
@@ -533,9 +535,12 @@ mod tests {
         }
         copies.held = None;
         assert!(step(&mut copies, own(5, false), 1).is_err(), "a lane whose steps are not watched");
-        assert_eq!(ran, ['b', 'a', 'b', 'b', 'b']);
-        // (a copy that failed is not held)
-        assert!(copies.copied(StepPlanes::Shared(1), 0, |_| Err("no card".into())).is_err() && copies.held.is_none());
+        assert_eq!(ran, ['b', 'c', 'a', 'b', 'c', 'b', 'c', 'b', 'c']);
+        // (a copy that failed is not held, nor one that stopped half way)
+        for bad in ['b', 'c'] {
+            let run = |&p: &char| if p == bad { Err("no card".into()) } else { Ok(()) };
+            assert!(copies.copied(StepPlanes::Shared(5), 0, run).is_err() && copies.held.is_none());
+        }
     }
 
     #[test]
@@ -583,7 +588,8 @@ mod tests {
             for message in told {
                 match message {
                     Told::Step(s, _) => seen.push((s.run, s.lane.unwrap(), s.step, s.position, s.rows, s.committed, s.dropped)),
-                    Told::Flush(done) => done.send(Ok(())).unwrap(),
+                    // (the asker waits for a moment only)
+                    Told::Flush(done) => drop(done.send(Ok(()))),
                     Told::Close => break,
                 }
             }
@@ -635,7 +641,8 @@ mod tests {
             for message in told {
                 match message {
                     Told::Step(s, _) => seen.push((s.lane.unwrap()[0], s.step, [s.target, s.draft].map(|r| r.increments))),
-                    Told::Flush(done) => done.send(Ok(())).unwrap(),
+                    // (the asker waits for a moment only)
+                    Told::Flush(done) => drop(done.send(Ok(()))),
                     Told::Close => break,
                 }
             }
@@ -643,7 +650,7 @@ mod tests {
             Ok(())
         };
         let copies = Copies {
-            programs: vec![Copy { program: 'a', each: EACH.into() }],
+            kinds: vec![Copy { programs: vec!['a'], each: EACH.into() }],
             of: BTreeMap::from([((StepPlanes::Shared(EACH), 0), 0)]),
             place: HBM,
             lease: Arc::new(()),
@@ -669,7 +676,7 @@ mod tests {
         let begins = |lane| LaneEvent::Begins { lane, tap: None, kept: 0, prompt: 9, reused: 0 };
         let wrote = |lane, rows| Stepped { lane, pos: 9, rows, reply: true };
         // a prompt: its pictures, a tile that ends with the drafter's own pass, and the last row's readout
-        let mut prompt = |say: &mut dyn FnMut(LaneEvent<'_>) -> Result<(), String>, lane, count| {
+        let prompt = |say: &mut dyn FnMut(LaneEvent<'_>) -> Result<(), String>, lane, count| {
             ran(false, 9_000_000);
             say(LaneEvent::Runs).unwrap();
             say(LaneEvent::Stages { lane: Some(lane) }).unwrap();
@@ -732,6 +739,18 @@ mod tests {
         // (the drafts of its single step wait for its next one, the round after)
         assert_eq!(of(1), [(0, [22, 2]), (1, [100, 0]), (2, [200, 1_000]), (0, [40, 0]), (1, [400, 0]), (2, [700, 20_000])]);
         assert_eq!(of(2), [(0, [33, 3]), (1, [200, 0]), (2, [500, 2_000]), (0, [600, 5])]);
+    }
+
+    #[test]
+    fn the_records_of_an_ended_request_follow_when_nobody_read_them_in_time() {
+        let (mut r, gate, seen) = records(1, false);
+        r.begins(0, 3, 0);
+        r.read(0);
+        r.stepped(Stepped { lane: 0, pos: 3, rows: 1, reply: true }, 1, <[Reports; 2]>::default(), None);
+        r.ends(0).unwrap();
+        gate.send(()).unwrap();
+        r.close().unwrap();
+        assert_eq!(seen.recv().unwrap().iter().map(|s| (s.2, s.6)).collect::<Vec<_>>(), [(0, 0), (1, 0)]);
     }
 
     #[test]

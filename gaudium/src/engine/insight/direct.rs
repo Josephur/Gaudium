@@ -316,6 +316,15 @@ impl DirectPlan {
         self.observe
     }
 
+    /// The options that asked for what this plan reads.
+    fn asked(&self) -> Vec<&'static str> {
+        let probes = self.probes.is_some() || self.calibration.is_some();
+        [(self.radar.is_some(), "--context-radar"), (probes, "--mind-reader"), (self.observe, "--observatory")]
+            .into_iter()
+            .filter_map(|(on, option)| on.then_some(option))
+            .collect()
+    }
+
     /// Whether the observatory reads the steps of several lanes: it copies a row of every layer at once.
     pub(crate) fn observes_lanes(&self) -> bool {
         self.layout.lines.is_some()

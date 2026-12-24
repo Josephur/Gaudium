@@ -255,6 +255,7 @@ fn numbers(session: &mut DagSession, dir: &std::path::Path) -> Result<(), Error>
                             partial: part.subspan(g * pu, pu)?,
                             stats: stats.subspan(g * su, su)?,
                             mask,
+                            block: None,
                         }, None, None)?;
                     }
                     pipe.finish(&mut nodes);

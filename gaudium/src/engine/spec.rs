@@ -289,6 +289,11 @@ impl WidthPolicy {
         p
     }
 
+    /// The widths it chooses between, widest first.
+    pub fn widths(&self) -> impl Iterator<Item = u64> + '_ {
+        self.shapes.iter().map(|s| s.spine() as u64)
+    }
+
     /// The launch times measured so far, for the next request's policy.
     pub fn into_cost(self) -> TreeCost {
         self.cost

@@ -1,4 +1,4 @@
-// Sigmoid of a BF16 vector in F32, shared by the Muse Glimmer activation and attention-gate kernels.
+// Sigmoid of a BF16 vector in F32, shared by the Inkling 2 gate, merge and activation kernels.
 // Zero SFU LUTs: no table lookup, so the kernels keep the large local memory.
 //
 //   e = exp(-|g|) (|g| clamped to 87), sigmoid = 1 / (1 + e) for g >= 0 and e / (1 + e) for g < 0.
@@ -12,9 +12,6 @@
 //     power by power, degree 6, onto u;
 //   * 1 / a for a = 1 + e in (1, 2] starts from the quadratic of least relative error (1.02 %) and
 //     takes two Newton steps y <- 2y - a y^2 (error to the fourth power, below F32 resolution).
-// TODO(rusty-bends-overhaul): for every BF16 g the BF16 rounding of sigmoid(g) and of g * sigmoid(g)
-// is a fixed table (the simulator case pins a digest of both over all 65536 encodings and bounds the
-// distance from the correctly rounded value).
 #ifndef MG_SIGMOID_H
 #define MG_SIGMOID_H
 #define MG_SIG_MAGIC 12582912.0f          // 1.5 * 2^23: one unit in the last place is 1.0
@@ -70,18 +67,5 @@ static inline float128 mg_sigmoid(const bfloat128 gb, const float128 gf)
 {
     const bfloat128 nb = v_bf16_max_b((bfloat128)v_i16_or_b((short128)gb, (short128)(short)0x8000), (bfloat128)-87.0f);
     return mg_sigmoid_at(v_convert_bf16_to_f32_all_b(nb), gf);                    // -min(|g|, 87)
-}
-// The F32 values of x after a rounding to BF16.
-#define MG_RBF(x_) v_convert_bf16_to_f32_all_b(v_convert_f32_to_bf16_all_b(x_))
-// bf16(sigmoid(g)) and bf16(g * sigmoid(g)), as F32 values.
-static inline float128 mg_gate(const bfloat128 gb)
-{
-    return MG_RBF(mg_sigmoid(gb, v_convert_bf16_to_f32_all_b(gb)));
-}
-static inline float128 mg_silu(const bfloat128 gb)
-{
-    const float128 gf = v_convert_bf16_to_f32_all_b(gb);
-    const float128 s = mg_sigmoid(gb, gf);
-    return MG_RBF(v_f32_mul_x2_b(gf, s.v1, s.v2));
 }
 #endif

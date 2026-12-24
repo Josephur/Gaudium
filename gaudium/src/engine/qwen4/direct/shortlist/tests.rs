@@ -1,4 +1,5 @@
 use super::*;
+use crate::sampler::SampleResult;
 use crate::{
     fp8::f32_to_bf16_rne,
     logprobs::LogprobTap,

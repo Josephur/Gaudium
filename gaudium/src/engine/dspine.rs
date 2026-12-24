@@ -753,17 +753,17 @@ fn fp8_through_cache(
     n: usize,
     k: usize,
     heads: Option<&ChunkHeads>,
-) -> (Fp8Codes, Vec<f32>, bool) {
+) -> Result<(Fp8Codes, Vec<f32>, bool), String> {
     let key = fp8_cache_key(name, src, n, k, heads);
     if let Some(dir) = dir {
         // cached codes are mapped, not read: their only copy is the one into the upload's
         // staging memory (and the kernel is told the whole file is about to be read)
         if let Ok(Some((map, sc))) = crate::fp8::cache_map_fp8(dir, &key, n, k) {
             crate::safetensors::advise_willneed(map.as_bytes());
-            return (Fp8Codes::Mapped(map), sc, true);
+            return Ok((Fp8Codes::Mapped(map), sc, true));
         }
         if let Ok(Some((w8, sc))) = crate::fp8::cache_load_fp8(dir, &key, n, k) {
-            return (Fp8Codes::Built(w8), sc, true);
+            return Ok((Fp8Codes::Built(w8), sc, true));
         }
     }
     let w: Vec<u16> = src
@@ -773,12 +773,13 @@ fn fp8_through_cache(
         .map(|&c| u16::from_le_bytes(c))
         .collect();
     let threads = std::thread::available_parallelism().map_or(4, |t| t.get().min(16));
-    let (w8, sc, _) = crate::fp8::quantize_rows_bf16(&w, n, k, threads);
+    let (w8, sc, _) = crate::fp8::quantize_rows_bf16(&w, n, k, threads)
+        .map_err(|e| format!("drafter weight '{name}': {e}"))?;
     if let Some(dir) = dir {
         // best effort: a read-only model directory only costs the quantisation at each load
         let _ = crate::fp8::cache_store_fp8(dir, &key, &w8, &sc);
     }
-    (Fp8Codes::Built(w8), sc, false)
+    Ok((Fp8Codes::Built(w8), sc, false))
 }
 
 /// The rows `ids` of the matrix `full` (rows of `row` bytes), in that order: `full` itself, not
@@ -2657,7 +2658,7 @@ impl DSpine {
                                 self.cfg.nvd as usize,
                                 spec.hidden as usize,
                                 lm_heads,
-                            );
+                            )?;
                             if hit {
                                 f8_hit += 1;
                             } else {
@@ -2805,7 +2806,7 @@ impl DSpine {
             "W_down" => (hid, inter),
             _ => return Err(format!("dspine: '{name}' is not an FP8 matrix")),
         };
-        Ok(self.fp8_quantise(name, &src, n as usize, k as usize, None))
+        self.fp8_quantise(name, &src, n as usize, k as usize, None)
     }
 
     /// [`fp8_through_cache`] with this drafter's cache directory.
@@ -2816,7 +2817,7 @@ impl DSpine {
         n: usize,
         k: usize,
         heads: Option<&ChunkHeads>,
-    ) -> (Fp8Codes, Vec<f32>, bool) {
+    ) -> Result<(Fp8Codes, Vec<f32>, bool), String> {
         fp8_through_cache(self.f8_dir.as_deref(), name, src, n, k, heads)
     }
 
@@ -3526,15 +3527,15 @@ pub(crate) mod tests {
             .flat_map(|i| f32_to_bf16_rne(((i * 37 % 199) as f32 - 99.0) / 64.0).to_le_bytes())
             .collect();
         // no cache directory: built at every load
-        let (plain, plain_sc, hit) = fp8_through_cache(None, "D0_W_up", &src, n, k, None);
+        let (plain, plain_sc, hit) = fp8_through_cache(None, "D0_W_up", &src, n, k, None).unwrap();
         assert!(!hit && matches!(plain, Fp8Codes::Built(_)) && plain.as_bytes().len() == n * k);
         // first load: built and stored; later loads: the stored file, mapped
-        let (built, built_sc, hit) = fp8_through_cache(Some(&dir), "D0_W_up", &src, n, k, None);
+        let (built, built_sc, hit) = fp8_through_cache(Some(&dir), "D0_W_up", &src, n, k, None).unwrap();
         assert!(!hit && matches!(built, Fp8Codes::Built(_)));
         assert_eq!((built.as_bytes(), &built_sc), (plain.as_bytes(), &plain_sc));
         let heads = heads_as_uploaded(&src, 1000);
         for h in [None, Some(&heads)] {
-            let (codes, sc, hit) = fp8_through_cache(Some(&dir), "D0_W_up", &src, n, k, h);
+            let (codes, sc, hit) = fp8_through_cache(Some(&dir), "D0_W_up", &src, n, k, h).unwrap();
             assert!(hit && matches!(codes, Fp8Codes::Mapped(_)));
             assert_eq!((codes.as_bytes(), &sc), (plain.as_bytes(), &plain_sc));
         }
@@ -3545,15 +3546,15 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         // another matrix under the same name has its own entry
         let mut other = src.clone();
-        other[1] ^= 0x40;
-        let (_, _, hit) = fp8_through_cache(Some(&dir), "D0_W_up", &other, n, k, None);
+        other[1] ^= 0x80;
+        let (_, _, hit) = fp8_through_cache(Some(&dir), "D0_W_up", &other, n, k, None).unwrap();
         assert!(!hit);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
         // a file too small to map is still read
         let tiny: Vec<u8> = [1.0f32, -2.0, 0.5].iter().flat_map(|&x| f32_to_bf16_rne(x).to_le_bytes()).collect();
-        let (t0, t0_sc, hit) = fp8_through_cache(Some(&dir), "tiny", &tiny, 1, 3, None);
+        let (t0, t0_sc, hit) = fp8_through_cache(Some(&dir), "tiny", &tiny, 1, 3, None).unwrap();
         assert!(!hit);
-        let (t1, t1_sc, hit) = fp8_through_cache(Some(&dir), "tiny", &tiny, 1, 3, None);
+        let (t1, t1_sc, hit) = fp8_through_cache(Some(&dir), "tiny", &tiny, 1, 3, None).unwrap();
         assert!(hit && matches!(t1, Fp8Codes::Built(_)));
         assert_eq!((t1.as_bytes(), &t1_sc), (t0.as_bytes(), &t0_sc));
         let _ = std::fs::remove_dir_all(&dir);

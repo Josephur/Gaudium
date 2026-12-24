@@ -779,6 +779,7 @@ pub fn qwen4_ckpt_part(name: &str) -> Option<&'static str> {
     }
     match layer_suffix(name) {
         Some("S_ckpt" | "cs_ckpt" | "ps_ck") => Some("checkpoints"),
+        Some("gs" | "gk" | "gd") => Some("rings"),
         _ => None,
     }
 }

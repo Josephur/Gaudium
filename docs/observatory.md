@@ -22,9 +22,8 @@ Live collection is built into `gaudium` and **off by default**. Pass
 `--observatory` before `--serve` to enable it with a supported Direct
 profile. With collection off, the viewer can still open traces and
 replays. The agent endpoint returns `enabled: false` and no records.
-A model whose engine has no observatory (several lanes of Qwen4, Inkling 2,
-embeddings) runs without it: after its first load `options_off` in `/props`
-names the reason.
+A model whose engine has no observatory (Inkling 2, embeddings) runs
+without it: after its first load `options_off` in `/props` names the reason.
 
 The viewer opens the bundled card captures and checks for a live stream
 on that server. The source menu lets you switch back to the replays.
@@ -137,7 +136,9 @@ direct_profile "$DS_PROFILE" gaudium --observatory --serve \
 ```
 
 `--direct-nic` gives the staged profile to every stock-firmware Direct
-alias of the server. Every target supports both modes. For [mixed servers](g2cfirm.md), give
+alias of the server. Every target supports both modes. A server that is
+asked for the radar, the mind reader or the observatory without the
+profile does not start, and names the option to add. For [mixed servers](g2cfirm.md), give
 each Direct alias its matching staged profile and use `--observatory` before
 `--serve`. Only Direct workers publish these frames. The parent serves
 the stream while workers forward completed observations over their existing
@@ -359,19 +360,21 @@ with the number that does not fit, never by name and never silently.
   that row, where the 27B's write two rows in turn, so more of their
   samples can be `late`. Lifting it needs the stride in the observer's
   configuration word, which is a firmware change. With several lanes
-  every model has all its rows read, up to 16 of a lane: there the card
-  copies the first cache line of each row to a place whose rows lie as far
-  apart as the core expects.
-* *Lanes*: with `--parallel` above 1 Gemma 4, Muse Glimmer 1.5, Qwen3.8
-  and Qwen3-8B run all three for every lane (`LaneTaps`).
+  every model has all its rows read, up to 16 of a lane and 64 of a step
+  (one of each of 64 lanes): there the card copies the first cache line of
+  each row to a place whose rows lie as far apart as the core expects.
+* *Lanes*: with `--parallel` above 1 Gemma 4, Muse Glimmer 1.5, Qwen3.8,
+  Qwen3-8B and Qwen4 run all three for every lane (`LaneTaps`).
   There the engine also names the rows of a step the lanes take together
   (`shared`, `hidden_of_all`, `query_of_all`), and passes on what the
   lane loop says of its lanes (`LaneEngine::tell`). The lanes never wait
   for the observatory: while its core reads the lines of one step, those
   of the next are not copied, and the records of that step say `busy`.
-  The other batched Direct workers do not implement the interface yet:
-  such a load is served with those taps off and `/props` says why. This is
-  unfinished work, not a hardware limit.
+  Of several Qwen4 lanes the records have the rows of every layer, not the
+  experts: the kernel that shows those knows the first row of a step alone.
+  Inkling 2 does not implement the interface yet: it is served with those
+  taps off and `/props` says why. This is unfinished work, not a hardware
+  limit.
 
 ### What each tap costs
 
@@ -417,6 +420,7 @@ a server without it and six on one with it.
 | Qwen3-8B, `K=0` | 12.23 | 12.29 | 12.29 | 12.34 |
 | Muse Glimmer 1.5 30B, `K=0` | 29.87 | 29.88 | 29.73 | 29.91 |
 | Qwen3.8-27B, `K=0` | 28.93 | 29.02 | 28.95 | 29.40 |
+| Qwen4-35B-A3B, DFlash2 | 12.76 | 12.84 | 12.72 | 12.91 |
 
 * Every reply is the one of a server without them, and the one its request
   gets alone. The readouts are the values of one lane.
@@ -424,7 +428,7 @@ a server without it and six on one with it.
   two differences means anything. Of Qwen3.8's six rounds with the
   Observatory the first three took 29.7 ms and the last three 29.0.
 * On several lanes the readers run beside the steps, so their own time
-  (about 0.1 ms a lane and step for the observatory) does not add to a
+  (0.1 to 0.15 ms a lane and step for the observatory) does not add to a
   step. What does is the copy of the rows they read.
 * The plan of a load has the memory for this: up to 18 MiB for Radar and
   Mind Reader, 0.1 to 0.4 MiB for the Observatory, and for it also the

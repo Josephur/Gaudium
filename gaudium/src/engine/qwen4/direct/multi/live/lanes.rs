@@ -6,8 +6,9 @@
 //! and the lanes' own caches and states behind it ([`RowsPlan::beside`]).
 //!
 //! - **State.** A prompt tile leaves the staging's state on side 0 at slot 0 (`settle`), whatever
-//!   its rows. From there it goes to the side of the lane's pair the next step reads, or, when
-//!   another lane's prompt comes first, to a place of the lane's own that no step writes.
+//!   its rows, and the state of the chunk of the next row in the slot of that chunk ([`chunk`]). From
+//!   there it goes to the side of the lane's pair the next step reads, or, when another lane's prompt
+//!   comes first, to a place of the lane's own that no step writes.
 //! - **Kept positions** are that same state in one of the lane's slots, every 64 rows as on one
 //!   lane, and a prompt starts from a slot of zeros.
 //! - **Idle lanes** write a row behind the ones they keep (`parked`).
@@ -16,14 +17,18 @@
 //! ([`Apart`]). Lanes that write together share a verify step of the same number of rows each; one
 //! that writes alone takes a one-lane load's steps, bound to its copy, as far as the command pages
 //! hold them for every lane.
+mod readouts;
+
+pub(crate) use readouts::plan as readers;
 use super::*;
 use crate::engine::{
     direct_batch_pick::{HostRows, Lane as ServerLane},
     direct_files::{Contents, Files},
     direct_host::{self, Copies, HostSide, LaneRows},
-    direct_batch_worker::{request_widths, BatchLaneAdmit, BatchLaneStepResult, LaneServer, Reply as Answered, Serve},
+    direct_batch_worker::{request_widths, BatchLaneAdmit, LaneServer, Reply as Answered, Serve, Stepped},
     direct_lanes::{self, Ask, LaneEngine, LaneLoop, LaneStage, Refused, StagePairs, Stride, Verified},
     direct_owner::{self, LaneViews},
+    insight::direct::{lanes::{LaneEvent, LaneTaps, StepPlanes}, VerifiedArcs},
     lane_reuse::Kept,
     qwen3::prefix_cache::PrefixStats,
     qwen4::KV_CHUNK,
@@ -101,7 +106,7 @@ impl LanePlan {
 
     fn of(decode: Decode, one: &Layout, lanes: usize, slots: u64) -> Result<Self> {
         let mut plan = Self { decode, lanes, slots, state: 0 };
-        plan.state = plan.lane_state(one, 0)?.iter().map(|s| s.2.next_multiple_of(CACHE_LINE)).sum();
+        plan.state = plan.lane_state(one, 0, false, 0)?.iter().map(|s| s.2.next_multiple_of(CACHE_LINE)).sum();
         Ok(plan)
     }
 
@@ -116,6 +121,13 @@ impl LanePlan {
     /// Every step but those of the one-lane widths.
     pub(super) fn steps(&self) -> impl Iterator<Item = &RowsPlan> {
         self.step().into_iter().chain(self.apart().into_iter().flat_map(|a| &a.shared))
+    }
+
+    pub(super) fn steps_mut(&mut self) -> &mut [RowsPlan] {
+        match &mut self.decode {
+            Decode::Together(step) => std::slice::from_mut(step),
+            Decode::Apart(apart) => &mut apart.shared,
+        }
     }
 
     fn apart(&self) -> Option<&Apart> {
@@ -154,16 +166,35 @@ impl LanePlan {
     }
 
     /// The state of the staging, and where a step of either parity of lane `lane` reads it
-    /// ([`Layout::lane_state`]).
-    fn lane_state(&self, one: &Layout, lane: usize) -> Result<Vec<(u64, [u64; 2], u64)>> {
+    /// ([`Layout::lane_state`]). `pending`: with the rows of the chunk that the next row lies in;
+    /// `side`: that of the chunk ([`chunk`]).
+    fn lane_state(&self, one: &Layout, lane: usize, pending: bool, side: usize) -> Result<Vec<(u64, [u64; 2], u64)>> {
         Ok(match &self.decode {
-            Decode::Together(step) => step.layout.lane_state(one, lane)?,
+            Decode::Together(step) => step.layout.lane_state(one, lane, pending, side)?,
             Decode::Apart(apart) => {
                 let part = apart.at(one, lane);
-                let own = one.committed_state().into_iter().map(|(at, n)| (at[0], at.map(|at| part + at - one.weights), n));
+                let own = one.committed_state(pending, side).into_iter().map(|(at, n)| (at[0], at.map(|at| part + at - one.weights), n));
                 own.chain([(one.bytes(), [part + one.own_bytes(); 2], apart.drafter[1])]).collect()
             }
         })
+    }
+
+    /// All that lane `lane` alone holds between two steps: its caches, its state for steps of either parity
+    /// and what its drafter knows.
+    // TODO(rusty-bends-overhaul): no byte of another lane, of the staging or of a kept position.
+    fn own(&self, one: &Layout, model: Span, lane: usize) -> Result<Vec<Span>> {
+        let mut all: BTreeMap<u64, u64> = self.lane_caches(one, lane)?.into_iter().map(|(_, at, n)| (at, n)).collect();
+        // (the state of a chunk has a place for each side)
+        for side in [0, 1] {
+            all.extend(self.lane_state(one, lane, true, side)?.into_iter().flat_map(|(_, at, n)| at.map(|at| (at, n))));
+        }
+        all.into_iter().map(|(at, n)| Ok(model.subspan(at, n.next_multiple_of(CACHE_LINE))?)).collect()
+    }
+
+    /// The rows of the staging and what its drafter knows. (Its state is another one with every prompt.)
+    fn staged(&self, one: &Layout, model: Span) -> Result<Vec<Span>> {
+        let rows = model.subspan(one.weights, one.kv)?;
+        Ok([rows].into_iter().chain(self.apart().map(|a| a.staging(one, model)).transpose()?).collect())
     }
 
     /// Places for a state: one a lane whose prompt is paused, its kept positions, and the zeros.
@@ -209,13 +240,15 @@ impl LanePlan {
         (self.max_ctx() / KV_CHUNK).div_ceil(CHUNKS) * KV_CHUNK
     }
 
-    /// The staging's state and its place number `n`.
-    fn place(&self, one: &Layout, model: Span, n: u64) -> Result<Vec<(Span, Span)>> {
+    /// The staging's state, with that of a chunk on side `side`, and its place number `n`. Prompts are
+    /// paused and kept on multiples of 64 rows only, where no row of a chunk is pending.
+    // TODO(rusty-bends-overhaul): no state goes to a place behind another row.
+    fn place(&self, one: &Layout, model: Span, n: u64, side: usize) -> Result<Vec<(Span, Span)>> {
         if n >= self.places() {
             return Err("no such place for a state".into());
         }
         let mut at = self.layout_bytes(one) + n * self.state;
-        self.lane_state(one, 0)?
+        self.lane_state(one, 0, false, side)?
             .into_iter()
             .map(|(from, _, bytes)| {
                 let to = model.subspan(at, bytes)?;
@@ -225,13 +258,14 @@ impl LanePlan {
             .collect()
     }
 
-    /// The places of the kept positions, lane by lane, then the zeros.
+    /// The places of the kept positions, lane by lane, then the zeros: each from both sides of the
+    /// chunks ([`kept_form`]).
     fn kept(&self, one: &Layout, model: Span) -> Result<Vec<Vec<(Span, Span)>>> {
-        (self.lanes as u64..self.places()).map(|n| self.place(one, model, n)).collect()
+        (self.lanes as u64..self.places()).flat_map(|n| [0, 1].map(|side| self.place(one, model, n, side))).collect()
     }
 
     /// Where lane `lane`'s kept prompts lie, for host memory: its own caches, and the state of each of
-    /// its positions.
+    /// its positions (whose bytes are the same from either side of the chunks).
     // TODO(rusty-bends-overhaul): a slot's spans are its place, all of it and nothing else.
     fn saved(&self, one: &Layout, model: Span, lane: usize, heads: u64) -> Result<LaneRows> {
         let caches: BTreeMap<u64, (u64, u64)> = self.lane_caches(one, lane)?.into_iter().map(|(from, to, n)| (from, (to, n))).collect();
@@ -241,7 +275,7 @@ impl LanePlan {
         };
         let rows = super::kept::saved_rows_at(place, one, heads, self.max_ctx())?;
         let first = self.lanes as u64 + lane as u64 * self.slots;
-        let slot = |n: u64| Ok(self.place(one, model, n)?.into_iter().map(|p| p.1).collect());
+        let slot = |n: u64| Ok(self.place(one, model, n, 0)?.into_iter().map(|p| p.1).collect());
         Ok(LaneRows { rows, first: vec![], slots: (first..first + self.slots).map(slot).collect::<Result<_>>()? })
     }
 
@@ -259,13 +293,12 @@ impl LanePlan {
         self.lanes * self.slots as usize
     }
 
-    /// What moves between the staging and lane `lane`. The state's first form is the lane's place,
-    /// the others the sides of its pairs ([`landing`]).
+    /// What moves between the staging and lane `lane`. The state's first forms are the lane's place
+    /// from both sides of the chunks, the others the sides of its pairs ([`landing`]).
     fn pairs(&self, one: &Layout, model: Span, lane: usize) -> Result<StagePairs> {
         let at = |(a, b, bytes): (u64, u64, u64)| -> Result<(Span, Span)> { Ok((model.subspan(a, bytes)?, model.subspan(b, bytes)?)) };
-        let state = self.lane_state(one, lane)?;
-        let side = |i: usize| state.iter().map(|&(a, to, n)| at((a, to[i], n))).collect::<Result<Vec<_>>>();
-        let spare = self.place(one, model, lane as u64)?;
+        let landings = |i: usize, side: usize| -> Result<Vec<_>> { self.lane_state(one, lane, true, side)?.into_iter().map(|(a, to, n)| at((a, to[i], n))).collect() };
+        let load = [0, 1].map(|side| self.place(one, model, lane as u64, side)).into_iter().collect::<Result<Vec<_>>>()?;
         let caches = self.lane_caches(one, lane)?;
         let (all, rows) = (self.max_ctx(), self.chunk_rows());
         let chunk = |from: u64| {
@@ -276,8 +309,8 @@ impl LanePlan {
             return Err("a cache without whole rows".into());
         }
         Ok(StagePairs {
-            save: vec![spare.clone(), side(0)?, side(1)?],
-            load: vec![spare],
+            save: load.iter().cloned().map(Ok).chain([(0, 0), (0, 1), (1, 0), (1, 1)].map(|(i, side)| landings(i, side))).collect::<Result<_>>()?,
+            load,
             chunks: (0..all).step_by(rows as usize).map(chunk).collect::<Result<_>>()?,
             spared: vec![],
             within: Some([model; 2]),
@@ -285,17 +318,29 @@ impl LanePlan {
     }
 }
 
-/// The form of [`LanePlan::pairs`] that puts a state where a step of parity `odd` reads it.
-// TODO(rusty-bends-overhaul): the side is the one the step's `S_in` binds.
-fn landing(odd: bool) -> usize {
-    1 + usize::from(q4_pair_slot(false, odd))
+/// The side of the staging that has the state of the chunk of row `row`: chunks take turns.
+fn chunk(row: usize) -> usize {
+    row / RING as usize % 2
+}
+
+/// The form of [`LanePlan::pairs`] that puts the state behind `rows` rows where a step of parity `odd`
+/// reads it.
+// TODO(rusty-bends-overhaul): the side is the one the step's `cs_in` binds, and the chunk's the one the
+// staging's last tile wrote.
+fn landing(odd: bool, rows: usize) -> usize {
+    2 + 2 * usize::from(q4_pair_slot(false, odd)) + chunk(rows)
+}
+
+/// The number in [`LanePlan::kept`] of the place `slot` for a state on side `side` of the chunks.
+fn kept_form(slot: usize, side: usize) -> usize {
+    2 * slot + side
 }
 
 /// The plans of `lanes` lanes of `ctx` positions without their kernels: the prompt widths, the step
 /// and the memory, which may be more than the card has. `wide`: with a prompt tile above 64 rows, or not
 /// at all. `drafter`: the bytes of one ([`speculate::Plans::memory`]), with which the lanes decode
-/// apart.
-fn plans(spec: &ModelSpec, lanes: u64, ctx: u64, wide: bool, slots: u64, drafter: Option<[u64; 3]>) -> Result<(Vec<RowsPlan>, LanePlan, Memory)> {
+/// apart. `taps`: the readers of the lanes ([`readers`]).
+fn plans(spec: &ModelSpec, lanes: u64, ctx: u64, wide: bool, slots: u64, drafter: Option<[u64; 3]>, taps: Option<&DirectPlan>) -> Result<(Vec<RowsPlan>, LanePlan, Memory)> {
     let width = super::super::batch::step_width_for_lanes(u32::try_from(lanes)?)?;
     if lanes < 2 {
         return Err("the lanes of a load are at least two".into());
@@ -305,7 +350,7 @@ fn plans(spec: &ModelSpec, lanes: u64, ctx: u64, wide: bool, slots: u64, drafter
     let (own, tiles): (&[u64], &[u64]) = (if drafter.is_some() { &VERIFY } else { &[] }, if wide { &[32, 512] } else { &[32] });
     widths.ahead(&[RING].iter().chain(own).chain(tiles).map(|&t| (t, false)).collect::<Vec<_>>());
     let mut plans = vec![widths.plan((RING, false))?];
-    let plan = match drafter {
+    let mut plan = match drafter {
         None => LanePlan::new(RowsPlan::build_batched_ctx(spec, width, ctx)?, &plans[0].layout, lanes as usize, slots)?,
         Some(drafter) => {
             for t in VERIFY {
@@ -316,7 +361,10 @@ fn plans(spec: &ModelSpec, lanes: u64, ctx: u64, wide: bool, slots: u64, drafter
             LanePlan::of(Decode::Apart(Apart { max_ctx: ctx, slots: width as usize, drafter, shared }), &plans[0].layout, lanes as usize, slots)?
         }
     };
-    let memory = |plans: &[RowsPlan], arena| Memory::of(spec, Path::new(""), None, plans, None, None, 0, Default::default(), arena, Some(&plan), 0);
+    // The steps of the lanes add in the order of the prompt tiles only where their groups fit.
+    let grouped = groups::room(&mut plan.steps_mut().iter_mut().chain(plans.iter_mut().filter(|p| !prompt_only(p.rows))).collect::<Vec<_>>())?;
+    let with = |plans: &[RowsPlan], arena, scratch| Memory::of(spec, Path::new(""), None, plans, taps, None, 0, Default::default(), arena, Some(&plan), scratch);
+    let memory = |plans: &[RowsPlan], arena| with(plans, arena, 0);
     let least = memory(&plans, ARENAS[1])?;
     if least.planned() > limit {
         // (counting the routes of a step lowers all of it; the caller refuses this plan by its size)
@@ -337,7 +385,9 @@ fn plans(spec: &ModelSpec, lanes: u64, ctx: u64, wide: bool, slots: u64, drafter
         }
     }
     let arena = command_arena(true, limit, |arena| Ok(memory(&plans, arena)?.planned()))?;
-    let memory = memory(&plans, arena)?;
+    // TODO(rusty-bends-overhaul): room for the groups never takes a load past the limit.
+    let roomy = with(&plans, arena, grouped)?;
+    let memory = if roomy.planned() <= limit { roomy } else { memory(&plans, arena)? };
     Ok((plans, plan, memory))
 }
 
@@ -351,9 +401,10 @@ fn model_spec(cfg: &EngineConfig) -> Answered<(ModelSpec, packed::Fp8Source)> {
 
 /// Rows of the steps of a lane that drafts, and the drafts they verify.
 const VERIFY: [u64; 4] = [1, 2, 4, 8];
-/// The same steps, the first the last to go when the command pages do not hold all: the widest takes
-/// any drafts at little more time than a narrower one.
-const OWN: [u64; 4] = [8, 1, 2, 4];
+/// The same steps in the order they are loaded while the command pages last ([`order`]). Beside eight
+/// lanes one or two fit: 4 rows, which write more tokens a second than 8 for a lane alone that drafts, and
+/// for one that does not where the 1 row it needs finds no room.
+pub(super) const OWN: [u64; 4] = [4, 1, 8, 2];
 /// Rows of each lane in the steps the lanes share. A lane at K=0, and one at the end of its context,
 /// has a row in the first.
 const SHARED: [u64; 3] = [1, 2, 4];
@@ -478,12 +529,13 @@ fn drafter_dir(cfg: &EngineConfig) -> Option<&Path> {
 }
 
 /// `cfg` with what its lanes have room for beside their context ([`direct_lanes::lanes_config`]),
-/// and the memory plan with it.
-fn planned(cfg: &EngineConfig, spec: &ModelSpec) -> Answered<(EngineConfig, Memory)> {
+/// and the memory plan with it. `profile`: whether the load has a staged NIC profile.
+fn planned(cfg: &EngineConfig, spec: &ModelSpec, profile: bool) -> Answered<(EngineConfig, Memory)> {
     // (a shorter context needs no larger drafter)
     let drafter = drafter_bytes(cfg, spec).map_err(|e| e.to_string())?;
+    let taps = readers(cfg, spec, profile)?;
     let of = |c: &EngineConfig| {
-        plans(spec, c.lanes, c.max_ctx, c.direct_tall == Some(true), c.prefix_slots, drafter).map(|(_, _, m)| m).map_err(|e| e.to_string())
+        plans(spec, c.lanes, c.max_ctx, c.direct_tall == Some(true), c.prefix_slots, drafter, taps.as_ref()).map(|(_, _, m)| m).map_err(|e| e.to_string())
     };
     let kept = super::super::super::decode::prefix_slots(cfg);
     let wide = super::super::super::wide_prompt::reads_wide(spec);
@@ -492,19 +544,20 @@ fn planned(cfg: &EngineConfig, spec: &ModelSpec) -> Answered<(EngineConfig, Memo
     Ok((cfg, memory))
 }
 
-/// The memory plan of the lanes of `cfg` and its total.
-pub(crate) fn plan_report(cfg: &EngineConfig, spec: &ModelSpec) -> Answered<(MemReport, u64)> {
-    let (_, memory) = planned(cfg, spec)?;
+/// The memory plan of the lanes of `cfg` and its total. `profile`: whether the load has a staged NIC
+/// profile.
+pub(crate) fn plan_report(cfg: &EngineConfig, spec: &ModelSpec, profile: bool) -> Answered<(MemReport, u64)> {
+    let (_, memory) = planned(cfg, spec, profile)?;
     Ok((memory.report.clone(), memory.planned()))
 }
 
 impl Setup {
     /// The load of [`plans`], with its kernels from `pins`. Its prompt tiles always commit their
     /// state: a step of one row a lane has nothing to replay.
-    fn lanes(spec: &ModelSpec, pins: &Path, cfg: &EngineConfig) -> Result<Self> {
-        let (plans, plan, Memory { scratch, config, report, .. }) =
-            plans(spec, cfg.lanes, cfg.max_ctx, cfg.direct_tall == Some(true), cfg.prefix_slots, drafter_bytes(cfg, spec)?)?;
-        let (in_place, libraries) = kernels(&plans, pins, true)?;
+    fn lanes(spec: &ModelSpec, pins: &Path, cfg: &EngineConfig, taps: Option<&DirectPlan>) -> Result<Self> {
+        let (mut plans, mut plan, Memory { scratch, config, report, .. }) =
+            plans(spec, cfg.lanes, cfg.max_ctx, cfg.direct_tall == Some(true), cfg.prefix_slots, drafter_bytes(cfg, spec)?, taps)?;
+        let (in_place, libraries) = kernels(&mut plans, Some(&mut plan), pins, true, scratch)?;
         let steps = plan.steps().map(|step| proof(step, pins, false)).collect::<Result<_>>()?;
         let draft = drafter_dir(cfg).map(|dir| speculate::Plans::create(dir, pins, spec, &plans)).transpose()?;
         let bytes = |a: &Apart| draft.as_ref().map(|d| d.memory_of_lanes(a.slots as u64, &shared_rows(a.slots as u64)));
@@ -519,6 +572,7 @@ impl Setup {
             scratch,
             prefill_commit: true,
             in_place,
+            room: 0,
             kept: [0; 2],
             parked: Default::default(),
             // (a block of several wide tiles is one lane's: never measured with more)
@@ -614,6 +668,16 @@ struct Lanes<'a, 'b> {
     /// Where each lane's prompt stands in the staging, and later its embedding context.
     at: Vec<Lane>,
     out: Row,
+    /// The card's own picks behind the last step the lanes shared at a row each.
+    picks: Vec<i32>,
+    /// The zeros that the load cleared from.
+    zero: Span,
+    /// The lanes that got a row whose scores are not finite since the loop asked, and whether a lane may
+    /// still hold a value that is not.
+    spoiled: Vec<usize>,
+    unsound: Vec<bool>,
+    /// The rows of the last step or tile whose scores are not finite: the lane, and the row of its own.
+    unread: Vec<(usize, usize)>,
     /// The last step or tile, while its rows are picked from and its drafters read it: until the end
     /// of the lanes' step, however that ends.
     running: Option<Running>,
@@ -623,13 +687,18 @@ struct Lanes<'a, 'b> {
     round: Option<(usize, usize, Instant)>,
     /// The drafts the loaded steps verify ([`drafts_of`]).
     drafted: Vec<u64>,
+    /// What shows the steps to those who asked, and where the last one left its rows.
+    readers: Option<LaneTaps>,
+    planes: StepPlanes,
 }
 
 impl<'a, 'b> Lanes<'a, 'b> {
-    fn prepare(mut model: Resident<'a, 'b>, setup: &'b Setup, store: &SafetensorsStore) -> Result<Self> {
+    /// `taps`: the readers to start, the checkpoint they name, and the NIC cores that were verified.
+    fn prepare(mut model: Resident<'a, 'b>, setup: &'b Setup, store: &SafetensorsStore, taps: Option<(DirectPlan, &Path, &VerifiedArcs)>) -> Result<Self> {
         let (plan, libs) = setup.lanes.as_ref().ok_or("a load of one lane")?;
         let one = &setup.plans[0].layout;
         let pages = model.session.s.free_command_pages();
+        let Proposer::Lanes(zero) = model.draft else { return Err("the lanes of a load of one".into()) };
         let decoder = match (&plan.decode, &libs[..]) {
             (Decode::Together(step), [lib]) => {
                 let s = &mut model.session;
@@ -645,15 +714,24 @@ impl<'a, 'b> Lanes<'a, 'b> {
         // Before the optional prompt widths: without these copies there are no lanes.
         let stage = LaneStage::prepare(s.s, plan.lanes, 0, plan.chunk_rows() as usize, |lane| plan.pairs(one, span, lane), &plan.kept(one, span)?)?;
         let staged = s.s.free_command_pages();
-        let loaded = model.add_prompt_widths(setup)?;
-        if !loaded.contains(&RING) {
-            return Err(format!("no room for the {RING}-row prompt programs beside {} lanes{}", plan.lanes, direct_lanes::pool_note(model.session.s)).into());
-        }
-        let mut decoder = decoder;
-        let own = match (&plan.decode, &mut decoder) {
-            (Decode::Apart(apart), Decoder::Apart(turns, _)) => Self::own_steps(&mut model, setup, apart, turns)?,
-            _ => vec![],
-        };
+        let (mut decoder, mut own, mut taps, mut readers) = (decoder, vec![], taps, None);
+        let wanted: &[u64] = if matches!(decoder, Decoder::Apart(..)) { &OWN } else { &[] };
+        let loaded = model.add_parts(setup, Some(wanted), &mut |model, loaded, part| {
+            // TODO(rusty-bends-overhaul): a position's row adds its values in the same order in a prompt tile
+            // and in a reply step ([`Resident::add_width`]), or nothing is loaded.
+            if !loaded.contains(&RING) {
+                return Err(format!("no room for the {RING}-row prompt programs beside {} lanes{}", plan.lanes, direct_lanes::pool_note(model.session.s)).into());
+            }
+            match (part, &plan.decode, &mut decoder) {
+                (order::Part::Readers, ..) => {
+                    let bind = |(taps, checkpoint, verified)| readouts::bind(taps, &mut model.session, setup, checkpoint, verified);
+                    readers = taps.take().map(bind).transpose()?;
+                }
+                (order::Part::Own(t), Decode::Apart(apart), Decoder::Apart(turns, _)) => own.extend(Self::own_step(model, setup, apart, turns, t)?.then_some(t)),
+                _ => return Err(format!("lanes that write together have no {part:?}").into()),
+            }
+            Ok(())
+        })?;
         let widest = loaded.iter().copied().max().unwrap_or(RING);
         // (host memory takes rows in whole blocks of the V permutation)
         let tile = super::kept::grid(loaded.iter().copied(), direct_host::asked());
@@ -683,6 +761,8 @@ impl<'a, 'b> Lanes<'a, 'b> {
         let fresh = Lane::with_limit(&model.session.ple.cfg, plan.max_ctx() as usize);
         Ok(Self {
             drafted,
+            readers,
+            planes: StepPlanes::Shared(1),
             eos: model.spec.eos_token_ids.iter().filter_map(|&x| u32::try_from(x).ok()).collect(),
             views: LaneViews::new(u32::try_from(plan.lanes)?),
             widths: loaded.into_iter().map(|t| t as usize).collect(),
@@ -691,6 +771,11 @@ impl<'a, 'b> Lanes<'a, 'b> {
             pace: SharedWidth::default(),
             round: None,
             out: Row::Step(false),
+            picks: Vec::new(),
+            zero,
+            spoiled: Vec::new(),
+            unread: Vec::new(),
+            unsound: vec![false; plan.lanes],
             running: None,
             model,
             plan,
@@ -714,7 +799,7 @@ impl<'a, 'b> Lanes<'a, 'b> {
             let free = s.s.free_command_pages();
             let auth = lib.authenticate(rows::Rows::new(p.rows.min(8).try_into()?)?)?;
             let bound = p.bind_lanes(span, apart.parts(one, span)?, s.buf.scratch.span())?;
-            let made = Pair::of_bindings(s.s, &mut s.code, s.lease, s.buf, p, &auth, false, false, &[false, true], false, &[bound])
+            let made = Pair::of_bindings(s.s, &mut s.code, s.lease, s.buf, p, &auth, false, false, &[false, true], Cores::Inside, &[bound])
                 .map_err(|e| format!("Direct lanes shared T{}: {e}", p.rows))?;
             shared.extend(made);
             eprintln!("[gaudium] Qwen4 Direct step of {} x {} rows takes {} command pages", apart.slots, p.rows / apart.slots as u64, free - s.s.free_command_pages());
@@ -732,46 +817,84 @@ impl<'a, 'b> Lanes<'a, 'b> {
         Ok(Decoder::Apart(devices.into_iter().take(plan.lanes).map(turn).collect(), Shared { steps: shared, drafts }))
     }
 
-    /// The verify steps of a lane that writes alone, with their drafter: each width for every lane or
-    /// for none, as far as the command pages go. Returns the widths.
+    /// Adds the verify steps of `t` rows of a lane that writes alone, with their drafter, for every lane or
+    /// for none: `false` where the command pages do not hold them.
     // TODO(rusty-bends-overhaul): a width that is left out leaves no program behind.
-    fn own_steps(model: &mut Resident<'a, 'b>, setup: &'b Setup, apart: &Apart, turns: &mut [Turn<'b>]) -> Result<Vec<u64>> {
+    fn own_step(model: &mut Resident<'a, 'b>, setup: &'b Setup, apart: &Apart, turns: &mut [Turn<'b>], t: u64) -> Result<bool> {
         let (one, drafter) = (&setup.plans[0].layout, setup.draft.as_ref().ok_or("lanes that draft without a drafter")?);
         let Resident { session: s, draft: Proposer::Flash(staging), .. } = model else { return Err("lanes that draft without a drafter".into()) };
         let span = s.buf.model.span();
         let targets = (0..turns.len()).map(|lane| Ok(apart.lane(one, span, lane)?[0])).collect::<Result<Vec<_>>>()?;
-        let mut loaded = Vec::new();
-        for t in OWN {
-            let (p, lib) = setup.plans.iter().zip(&setup.libraries).find(|(p, _)| p.rows == t).ok_or("missing verify width")?;
-            let auth = lib.authenticate(rows::Rows::new(t.try_into()?)?)?;
-            let free = s.s.free_command_pages();
-            let made = Pair::of_lanes(s.s, &mut s.code, s.lease, s.buf, p, &auth, false, setup.prefill_commit, &[false, true], false, &targets).and_then(|pairs| {
-                match drafter.add_own(s, staging, turns.iter_mut().map(|t| &mut t.drafter).zip(&pairs)) {
-                    Ok(()) => Ok(pairs),
-                    Err(e) => super::super::cleanup::finish(Err(e), "release a lane's own steps", super::super::cleanup::release_all(pairs, |p| p.release(s.s))),
-                }
-            });
-            match made {
-                Ok(pairs) => {
-                    turns.iter_mut().zip(pairs).for_each(|(turn, pair)| turn.pairs.push(pair));
-                    loaded.push(t);
-                    eprintln!("[gaudium] Qwen4 Direct T{t} steps of {} lanes alone take {} command pages", targets.len(), free - s.s.free_command_pages());
-                }
-                Err(e) if short_of_pages(&e.to_string()) => {
-                    eprintln!("[gaudium] Qwen4 Direct T{t} steps of {} lanes alone: no room in the command pages ({} free), left out", targets.len(), s.s.free_command_pages());
-                }
-                Err(e) => return Err(format!("Direct lanes T{t}: {e}").into()),
+        let (p, lib) = setup.plans.iter().zip(&setup.libraries).find(|(p, _)| p.rows == t).ok_or("missing verify width")?;
+        let auth = lib.authenticate(rows::Rows::new(t.try_into()?)?)?;
+        let free = s.s.free_command_pages();
+        let made = Pair::of_lanes(s.s, &mut s.code, s.lease, s.buf, p, &auth, false, setup.prefill_commit, &[false, true], Cores::Inside, &targets).and_then(|pairs| {
+            match drafter.add_own(s, staging, turns.iter_mut().map(|t| &mut t.drafter).zip(&pairs)) {
+                Ok(()) => Ok(pairs),
+                Err(e) => super::super::cleanup::finish(Err(e), "release a lane's own steps", super::super::cleanup::release_all(pairs, |p| p.release(s.s))),
             }
+        });
+        match made {
+            Ok(pairs) => {
+                turns.iter_mut().zip(pairs).for_each(|(turn, pair)| turn.pairs.push(pair));
+                eprintln!("[gaudium] Qwen4 Direct T{t} steps of {} lanes alone take {} command pages", targets.len(), free - s.s.free_command_pages());
+                Ok(true)
+            }
+            Err(e) if short_of_pages(&e.to_string()) => {
+                eprintln!("[gaudium] Qwen4 Direct T{t} steps of {} lanes alone: no room in the command pages ({} free), left out", targets.len(), s.s.free_command_pages());
+                Ok(false)
+            }
+            Err(e) => Err(format!("Direct lanes T{t}: {e}").into()),
         }
-        Ok(loaded)
     }
 
     /// The lane at the start of a prompt whose first `rows` rows are read.
     fn lane_at(&self, read: &[i32]) -> Lane {
         let mut lane = Lane::with_limit(&self.model.session.ple.cfg, self.plan.max_ctx() as usize);
-        (lane.pos, lane.rp_first) = (read.len(), read.len());
+        lane.pos = read.len();
         lane.ctx.advance(read);
         lane
+    }
+
+    /// Before the staging takes the rows of another prompt: it has no row that is not finite behind them,
+    /// where the tiles read whole chunks ([`super::old_rows`]).
+    // TODO(rusty-bends-overhaul): behind a tile whose scores are not finite, no prompt of another lane
+    // is read before the rows are cleared.
+    fn sound_staging(&mut self) -> Result<()> {
+        if !self.model.session.old_rows.bad() {
+            return Ok(());
+        }
+        self.stage.leave(self.model.session.s)?;
+        let spans = self.plan.staged(self.one, self.model.session.buf.model.span())?;
+        self.clear(&spans, "the area where prompts are read")?;
+        self.model.session.old_rows.cleared();
+        Ok(())
+    }
+
+    fn clear(&mut self, spans: &[Span], what: &str) -> Result<()> {
+        let (s, began) = (&mut self.model.session, Instant::now());
+        let pages = s.s.free_command_pages();
+        super::reset::once(s, self.zero, spans)?;
+        eprintln!(
+            "[gaudium] Qwen4 Direct lanes: scores that are not finite, so {what} is cleared: {:.2} GiB in {:.1} ms, {pages} command pages free",
+            spans.iter().map(|s| s.bytes()).sum::<u64>() as f64 / (1u64 << 30) as f64,
+            began.elapsed().as_secs_f64() * 1e3,
+        );
+        Ok(())
+    }
+
+    /// The rows of the last step or tile whose scores are not finite are those of these lanes. (A shared
+    /// step may have more slots than there are lanes.)
+    // TODO(rusty-bends-overhaul): a lane is sound only while every row written to it since it was cleared
+    // had finite scores, or none.
+    fn spoil(&mut self, rows: Vec<(usize, usize)>) {
+        self.unread = rows;
+        for lane in self.unread.iter().map(|row| row.0).filter(|&lane| lane < self.plan.lanes) {
+            self.unsound[lane] = true;
+            if !self.spoiled.contains(&lane) {
+                self.spoiled.push(lane);
+            }
+        }
     }
 
     /// The step the lanes take together.
@@ -806,7 +929,7 @@ impl<'a, 'b> Lanes<'a, 'b> {
         let of = || self.plan.contents(self.one, self.model.session.buf.model.span(), self.model.spec.n_kv_heads);
         Files::open(cfg.prompt_store.as_ref(), hosts, of, SAVED_GRID, |store, of| {
             let weights = super::super::super::decode::stored_weights(cfg, spec);
-            let key = store_key("Qwen4 Direct lanes 1", [&cfg.kernels_dir, &cfg.model_dir], drafter_dir(cfg), &weights, self.one.weights, self.model.saved_tiles(), of)?;
+            let key = store_key("Qwen4 Direct lanes 2", [&cfg.kernels_dir, &cfg.model_dir], drafter_dir(cfg), &weights, self.one.weights, self.model.saved_tiles(), of)?;
             Ok(vec![Store::new(store, Key(key))])
         })
     }
@@ -894,6 +1017,8 @@ impl LaneEngine for Lanes<'_, '_> {
             inputs.push(input);
         }
         self.round = alone.is_none().then(|| (t, used.iter().sum(), Instant::now()));
+        // (a step leaves its rows in the same place on either side of the states)
+        self.planes = if alone.is_some() { StepPlanes::Own { width: t as u32, odd: false } } else { StepPlanes::Shared(t as u32) };
         let greedy = if alone.is_some() {
             let (turn, at) = (&mut turns[asks[0].lane], &mut self.at[asks[0].lane]);
             let ahead = s.ahead.take();
@@ -916,6 +1041,10 @@ impl LaneEngine for Lanes<'_, '_> {
             self.running = Some(running);
             asks.iter().map(|ask| std::mem::take(&mut all[ask.lane])).collect()
         };
+        // (its own step has the rows of one lane, a shared one those of a slot after the other)
+        let bad = s.not_finite.iter().map(|&row| if alone.is_some() { (asks[0].lane, row) } else { (row / t, row % t) }).collect();
+        self.spoil(bad);
+        let Decoder::Apart(turns, _) = &mut self.decoder else { return Err("lanes without verify steps".into()) };
         let mut out = Vec::new();
         for (((ask, input), greedy), used) in asks.iter().zip(inputs).zip(greedy).zip(used) {
             out.push(Verified { input: input[..used].to_vec(), greedy: greedy[..used].to_vec() });
@@ -958,7 +1087,7 @@ impl LaneEngine for Lanes<'_, '_> {
             let joint = shared.then_some((drafts.as_slice(), lane));
             turn.behind = Some((turn.drafter.behind(s, joint, at, &reply, n, left)?, shared));
         }
-        at.advance(&input, n, false)
+        at.advance(&input, n)
     }
 
     // The drafters read the step's activations, which the next step or prompt tile of any lane writes
@@ -998,11 +1127,14 @@ impl LaneEngine for Lanes<'_, '_> {
     fn prompt_tile(&mut self, lane: usize, prompt: &[u32], base: usize, _stride: Stride, keep: Option<usize>) -> Result<usize> {
         let prompt: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
         self.model.session.lease.before_program()?;
+        if base == 0 || !self.stage.holds(lane) {
+            self.sound_staging()?;
+        }
         if base == 0 {
-            self.stage.resume(self.model.session.s, lane, lane, 0, self.plan.zeros())?;
+            self.stage.resume(self.model.session.s, lane, lane, 0, kept_form(self.plan.zeros(), 0), 0)?;
             self.at[lane] = self.lane_at(&[]);
         } else {
-            self.stage.stage(self.model.session.s, lane, base, 0)?;
+            self.stage.stage(self.model.session.s, lane, base, chunk(base))?;
             if self.at[lane].pos != base {
                 self.at[lane] = self.lane_at(&prompt[..base]);
             }
@@ -1018,17 +1150,19 @@ impl LaneEngine for Lanes<'_, '_> {
         at.edge = edge;
         // (another lane's tile may have written the control word)
         at.device_rp_first = None;
-        let (reply, committed) = s.step_with(&mut at, &input, None, Some(n), next)?;
-        if !committed {
-            return Err("a lane's prompt tile committed no state".into());
+        let reply = s.step_with(&mut at, &input, None, Some(n), next)?;
+        let bad = s.not_finite.clone();
+        if self.unsound[lane] {
+            // (its own rows were staged, and one that is not finite need not show in every tile)
+            s.old_rows.failed();
         }
         if let Proposer::Flash(drafter) = &self.model.draft {
             // (its proposal behind the prompt's last row is the lane's first step's)
             drafter.propose(s, &at, &reply, n, true, true)?;
         }
-        at.advance(&input, n, true)?;
+        at.advance(&input, n)?;
         if n == input.len() {
-            s.settle(&mut at, n, true)?;
+            s.settle(&mut at, n)?;
         } else {
             let settle = s.settle.as_ref().ok_or("prompt tiles without their state copies")?;
             settle.short(s.s, s.buf.model, &s.pairs[0].plan.layout, &mut at)?;
@@ -1039,13 +1173,15 @@ impl LaneEngine for Lanes<'_, '_> {
         self.at[lane] = at;
         self.out = Row::Prompt { lane, t: input.len(), row: n - 1, token: reply.tokens[n - 1] };
         self.running = Some(reply.running);
-        self.stage.read(lane, end, 0)?;
+        self.stage.read(lane, end, chunk(end))?;
+        // (its request reads the row behind the tile's last row of the prompt alone)
+        self.spoil(bad.into_iter().map(|row| (lane, if row == n - 1 { 0 } else { 1 + row })).collect());
         Ok(end)
     }
 
     fn prompt_done(&mut self, lane: usize, rows: usize) -> Result<()> {
         self.model.session.lease.before_program()?;
-        self.stage.done(self.model.session.s, lane, rows, landing(self.odd))?;
+        self.stage.done(self.model.session.s, lane, rows, landing(self.odd, rows))?;
         if let Decoder::Apart(turns, _) = &mut self.decoder {
             // (the control word of its own steps is another lane's prompt's or older)
             self.at[lane].device_rp_first = None;
@@ -1070,7 +1206,8 @@ impl LaneEngine for Lanes<'_, '_> {
 
     fn resume(&mut self, lane: usize, from: usize, rows: usize, slot: usize) -> Result<()> {
         self.model.session.lease.before_program()?;
-        self.stage.resume(self.model.session.s, lane, from, rows, slot)?;
+        self.sound_staging()?;
+        self.stage.resume(self.model.session.s, lane, from, rows, kept_form(slot, chunk(rows)), chunk(rows))?;
         // (the next tile reads the prompt up to there)
         self.at[lane].pos = 0;
         self.views.cached(self.model.session.live, lane, rows);
@@ -1079,7 +1216,7 @@ impl LaneEngine for Lanes<'_, '_> {
 
     fn keep(&mut self, slot: usize) -> Result<()> {
         self.model.session.lease.before_program()?;
-        self.stage.keep(self.model.session.s, slot)
+        self.stage.keep(self.model.session.s, kept_form(slot, self.stage.form()))
     }
 
     fn copies(&mut self, work: Copies) -> Result<()> {
@@ -1099,7 +1236,7 @@ impl LaneEngine for Lanes<'_, '_> {
         let s = &mut self.model.session;
         s.lease.before_program()?;
         if crate::signals::term_requested() {
-            return Err("stop requested between steps".into());
+            return Err(STOPPED_BETWEEN_PROGRAMS.into());
         }
         self.running = Some(s.room.step());
         let t = step.plan.rows as usize;
@@ -1145,19 +1282,27 @@ impl LaneEngine for Lanes<'_, '_> {
         for (lane, row) in at.iter().enumerate() {
             put(s, &format!("s{lane}_cursor"), &row.to_le_bytes())?;
         }
+        if let Some(values) = &mut s.values {
+            values.before(s.s, step.plan, s.room.loans())?;
+        }
         for part in &step.programs[usize::from(odd)] {
             s.lease.before_program()?;
             let r = s.s.run(&part.program)?;
             if r.mme_passthrough != part.stock || !experts_ran(step.plan.rows, part.batches, (part.trimmed, step.plan.rows as usize), &r) {
-                return Err(format!(
+                return Err(Failed::step_refused(format!(
                     "lanes step routing {}/{}/{} expected stock={}",
                     r.mme_patched, r.mme_skipped, r.mme_passthrough, part.stock
-                )
+                ))
                 .into());
             }
+            direct_trace::tally(&mut s.counters, &r, false);
         }
+        self.picks = words(&s.buf.read(s.s, step.bindings.tensor("tokens", odd)?)?)?;
+        let bad = s.not_finite(&self.picks, step.bindings.tensor("logits", odd)?, |_| true)?;
+        self.spoil(bad.into_iter().map(|lane| (lane, 0)).collect());
         self.odd = !odd;
         self.out = Row::Step(odd);
+        self.planes = StepPlanes::Shared(1);
         Ok(())
     }
 
@@ -1165,7 +1310,7 @@ impl LaneEngine for Lanes<'_, '_> {
     fn argmax_batch(&mut self) -> Result<Vec<u32>> {
         let b = self.plan.lanes;
         let tokens = match self.out {
-            Row::Step(odd) => words(&self.read(self.step()?.bindings.tensor("tokens", odd)?)?)?,
+            Row::Step(_) => self.picks.clone(),
             Row::Prompt { lane, token, .. } => (0..b).map(|l| if l == lane { token } else { 0 }).collect(),
         };
         let own = tokens.get(..b).ok_or("a short row of tokens")?;
@@ -1210,8 +1355,34 @@ impl LaneEngine for Lanes<'_, '_> {
         self.views.clear(self.model.session.live);
     }
 
-    fn lane_starts(&mut self, _lane: usize, request: &mut ServerLane<u32>) -> Result<()> {
-        Ok(admitted(&request.prompt, &request.params, self.max_ctx())?)
+    // TODO(rusty-bends-overhaul): a request starts in a sound lane, before any row comes back into it.
+    fn lane_starts(&mut self, lane: usize, request: &mut ServerLane<u32>) -> Result<()> {
+        admitted(&request.prompt, &request.params, self.max_ctx())?;
+        self.clear_lane(lane)
+    }
+
+    fn spoiled(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.spoiled)
+    }
+
+    fn unread(&self, lane: usize, row: usize) -> bool {
+        self.unread.contains(&(lane, row))
+    }
+
+    fn clear_lane(&mut self, lane: usize) -> Result<()> {
+        if !self.unsound[lane] {
+            return Ok(());
+        }
+        let spans = self.plan.own(self.one, self.model.session.buf.model.span(), lane)?;
+        self.clear(&spans, &format!("lane {lane}"))?;
+        self.unsound[lane] = false;
+        Ok(())
+    }
+
+    fn tell(&mut self, event: LaneEvent<'_>) {
+        if let Some(readers) = &mut self.readers {
+            readers.told(self.model.session.s, event, self.planes);
+        }
     }
 }
 
@@ -1247,7 +1418,7 @@ impl LaneServer for Server<'_, '_> {
         self.lanes.idle(&mut self.engine, stop).map_err(|e| e.to_string())
     }
 
-    fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, cancels: &[usize], host: HostRows<'_>) -> Answered<BatchLaneStepResult> {
+    fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, cancels: &[usize], host: HostRows<'_>) -> Stepped {
         let done = self.lanes.step(&mut self.engine, admits, cancels, host);
         // TODO(rusty-bends-overhaul): behind a step of the lanes, a failed or cancelled one too, nobody
         // reads its workspace.
@@ -1255,7 +1426,7 @@ impl LaneServer for Server<'_, '_> {
         if done.is_err() {
             self.engine.views.ended(self.engine.model.session.live, "error");
         }
-        done.map_err(|e| e.to_string())
+        Ok(done?)
     }
 }
 
@@ -1266,8 +1437,10 @@ pub(crate) fn serve(cfg: &EngineConfig, h6: &Path, parent: Option<u32>, serve: S
     let (spec, fp8) = model_spec(cfg)?;
     let ple_prefix_reserve = crate::engine::qwen4::ple_storage::direct_prefix_reserve(cfg);
     crate::engine::qwen4_ple::plan_direct_ple_dir(&cfg.model_dir, cfg.ple_tier, ple_prefix_reserve)?;
-    let (cfg, _) = planned(cfg, &spec)?;
-    let setup = Setup::lanes(&spec, &cfg.kernels_dir, &cfg).map_err(|e| e.to_string())?;
+    let profile = direct_owner::staged_profile().is_some();
+    let (cfg, _) = planned(cfg, &spec, profile)?;
+    let taps = readers(&cfg, &spec, profile)?;
+    let setup = Setup::lanes(&spec, &cfg.kernels_dir, &cfg, taps.as_ref()).map_err(|e| e.to_string())?;
     let store = SafetensorsStore::open(&cfg.model_dir).map_err(|e| format!("open safetensors: {e}"))?;
     let ple = open_ple(&cfg.model_dir, &store, &spec)?;
     let h6 = load_h6(h6)?;
@@ -1279,11 +1452,12 @@ pub(crate) fn serve(cfg: &EngineConfig, h6: &Path, parent: Option<u32>, serve: S
     let live = LiveReporter::for_active_device(&cfg.model_dir);
     live.set_phase("loading", "opening Direct-SCAL lanes");
     setup.report.publish_live(&live);
-    let mut session = open_compact_session(firmware, setup.config, &lease)?;
+    let verified = VerifiedArcs::default();
+    let mut session = open_compact_session(firmware, setup.config, &lease, &verified)?;
     let served = (|| -> Result<()> {
         session.install_h6(&coefficients)?;
         let model = setup.load(&mut session, &lease, &live, &ple, &store, &spec, &fp8, None, &cfg.kernels_dir)?;
-        let mut engine = Lanes::prepare(model, &setup, &store)?;
+        let mut engine = Lanes::prepare(model, &setup, &store, taps.map(|plan| (plan, cfg.model_dir.as_path(), &verified)))?;
         let hosts = engine.host_sides()?;
         let files = engine.files(&cfg, &spec, hosts.as_deref())?;
         lease.before_program()?;
@@ -1292,7 +1466,10 @@ pub(crate) fn serve(cfg: &EngineConfig, h6: &Path, parent: Option<u32>, serve: S
             eprintln!("[gaudium] PLE background RAM loader not started: {e}");
         }
         let mut server = Server { lanes: LaneLoop::new(&engine).with_host(hosts).with_files(files), engine, ledger: setup.report.totals() };
-        serve(&mut server)?;
+        let served = serve(&mut server);
+        // (their cores let go of the card's memory before it goes)
+        let readers = server.engine.readers.take().map_or(Ok(()), LaneTaps::close);
+        served.and(readers)?;
         server.engine.model.session.verify()
     })();
     ple.log_direct_stats("total");
@@ -1302,9 +1479,9 @@ pub(crate) fn serve(cfg: &EngineConfig, h6: &Path, parent: Option<u32>, serve: S
 }
 
 /// The plan for [`plan_report`] of a model directory.
-pub(crate) fn report(cfg: &EngineConfig) -> Answered<(ModelSpec, MemReport, u64)> {
+pub(crate) fn report(cfg: &EngineConfig, profile: bool) -> Answered<(ModelSpec, MemReport, u64)> {
     let (spec, _) = model_spec(cfg)?;
-    let (report, total) = plan_report(cfg, &spec)?;
+    let (report, total) = plan_report(cfg, &spec, profile)?;
     Ok((spec, report, total))
 }
 
@@ -1313,17 +1490,43 @@ mod tests {
     use super::*;
     use g2cf_exec::arena::Arena;
 
-    fn spec() -> ModelSpec {
+    pub(super) fn spec() -> ModelSpec {
         let mut spec = crate::engine::qwen4::tests::spec_35b();
         spec.moe_routed = true;
         spec
     }
 
+    /// The targets of copies, those that several of them write once.
+    fn targets<'a>(lists: impl IntoIterator<Item = &'a Vec<(Span, Span)>>) -> Vec<Span> {
+        let all = lists.into_iter().flatten().map(|(_, to)| ((to.address(), to.bytes()), *to));
+        all.collect::<BTreeMap<_, _>>().into_values().collect()
+    }
+
     /// The checkpoint as `--precision fp8` (`dense`) or `hybrid-moe-fp8` loads it.
-    fn fp8(dense: bool) -> ModelSpec {
+    pub(super) fn fp8(dense: bool) -> ModelSpec {
         let spec = super::super::super::super::decode::resolved_fp8_spec(dense);
         assert!(spec.moe_routed && spec.fp8_moe_experts && spec.fp8_weights == dense);
         spec
+    }
+
+    /// What is cleared of a lane is all that its prompts bring, and of the staging all that its tiles read
+    /// behind their prompt: nothing of another lane, of a kept position or of the weights.
+    fn cleared_as_they_lie(plan: &LanePlan, one: &Layout, model: Span) {
+        let mut taken = plan.staged(one, model).unwrap();
+        for lane in 0..plan.lanes {
+            let (own, pairs) = (plan.own(one, model, lane).unwrap(), plan.pairs(one, model, lane).unwrap());
+            for to in targets(pairs.save[2..].iter().chain(&pairs.chunks)) {
+                assert!(own.iter().any(|s| s.contains(to)), "lane {lane} keeps {to:?}");
+            }
+            for (from, _) in pairs.chunks.iter().flatten() {
+                assert!(taken[0].contains(*from), "the staging keeps {from:?}");
+            }
+            taken.extend(own);
+        }
+        taken.extend(targets(&plan.kept(one, model).unwrap()));
+        assert!(taken.iter().all(|s| s.address() >= model.address() + one.weights && s.address().is_multiple_of(CACHE_LINE) && s.bytes().is_multiple_of(CACHE_LINE)));
+        taken.sort_by_key(|s| s.address());
+        assert!(taken.windows(2).all(|w| !w[0].overlaps(w[1])), "a clear reaches past its lane");
     }
 
     /// Host memory takes of a lane the caches its prompts are copied to, and the places its positions
@@ -1340,7 +1543,7 @@ mod tests {
             assert_eq!(caches.iter().map(|s| s.bytes()).sum::<u64>(), one.kv);
             assert_eq!(saved.slots.len() as u64, plan.slots);
             for (n, slot) in saved.slots.iter().enumerate() {
-                let place: Vec<Span> = kept[lane * plan.slots as usize + n].iter().map(|p| p.1).collect();
+                let place: Vec<Span> = kept[kept_form(lane * plan.slots as usize + n, 0)].iter().map(|p| p.1).collect();
                 assert_eq!(*slot, place);
             }
             layouts.push(saved.layout(128).unwrap().fingerprint());
@@ -1353,7 +1556,7 @@ mod tests {
     #[test]
     fn a_file_of_a_lane_fits_any_load_with_the_same_state() {
         let layout = |lanes, ctx, slots, drafter| {
-            let (widths, plan, _) = plans(&spec(), lanes, ctx, false, slots, drafter).unwrap();
+            let (widths, plan, _) = plans(&spec(), lanes, ctx, false, slots, drafter, None).unwrap();
             let one = &widths[0].layout;
             let mut arena = Arena::hbm(0x1001_6000_0000_0000, 200 << 30).unwrap();
             let model = arena.persistent(plan.model_bytes(one), CACHE_LINE).unwrap();
@@ -1384,11 +1587,11 @@ mod tests {
                 assert_eq!((shared(lanes), drafts_of(&shared(lanes), own)), (vec![1], vec![]));
             }
             assert_eq!(drafts_of(&shared(lanes), &OWN), DRAFTS);
-            assert_eq!(drafts_of(&shared(lanes), &OWN[..1]), [7]);
+            assert_eq!(drafts_of(&shared(lanes), &OWN[..1]), [3]);
         }
         assert_eq!(drafting(&[]), None);
         // pages that end before the narrower steps of one lane leave a hole
-        assert_eq!(drafts_of(&shared(32), &OWN[..2]), [1, 7]);
+        assert_eq!(drafts_of(&shared(32), &[8, 1]), [1, 7]);
         assert_eq!([2, 16, 32].map(|lanes| drafts_of(&shared(lanes), &[])), [vec![1, 3], vec![1, 3], vec![1]]);
         // every set that can come out has a name of its own, which says just these widths
         for set in 1..8u32 {
@@ -1403,7 +1606,7 @@ mod tests {
     #[test]
     fn the_lanes_share_the_weights_and_own_everything_they_write() {
         for (spec, lanes, ctx, slots) in [(spec(), 3, 8192, 3), (fp8(true), 2, 262_144, 0)] {
-            let (widths, plan, memory) = plans(&spec, lanes, ctx, true, slots, None).unwrap();
+            let (widths, plan, memory) = plans(&spec, lanes, ctx, true, slots, None, None).unwrap();
             let one = &widths[0].layout;
             let mut arena = Arena::hbm(0x1001_6000_0000_0000, 200 << 30).unwrap();
             let model = arena.persistent(plan.model_bytes(one), CACHE_LINE).unwrap();
@@ -1420,31 +1623,47 @@ mod tests {
             let mut taken: Vec<Span> = Vec::new();
             for lane in 0..lanes as usize {
                 let p = plan.pairs(one, model, lane).unwrap();
-                assert!(p.chunks.len() as u64 <= CHUNKS && p.save.len() == 3);
+                assert!(p.chunks.len() as u64 <= CHUNKS && (p.save.len(), p.load.len()) == (6, 2));
                 assert_eq!(p.chunks.iter().flatten().map(|c| c.0.bytes()).sum::<u64>(), one.kv);
-                // the state goes where the next step of either parity reads it
-                for odd in [false, true] {
+                // the state goes where the next step of either parity reads it, from the side of the
+                // staging that has the chunk of the next row
+                for (odd, rows) in [(false, 4096), (false, 100), (true, 40), (true, 192)] {
+                    let mut states = 0;
                     for l in 0..LAYERS {
-                        for (kind, input) in [("S", "S_in"), ("cs", "cs_in"), ("ps", "ps_in")] {
+                        for input in ["gs", "gk", "gd", "cs_in", "ps_in"] {
                             let Ok(to) = step.tensor(&format!("s{lane}_L{l}_{input}"), odd) else { continue };
-                            let from = tile.tensor(&format!("L{l}_{input}"), false).unwrap().subspan(0, to.bytes()).unwrap();
-                            assert!(p.save[landing(odd)].contains(&(from, to)), "lane {lane} L{l} {kind} {odd}");
+                            let from = tile.tensor(&format!("L{l}_{input}"), false).unwrap();
+                            // (two slots of a chunk state in the staging, one in the lane)
+                            let at = if input.starts_with('g') { (rows / 64) as u64 % 2 * (from.bytes() / 2) } else { 0 };
+                            assert!(!input.starts_with('g') || from.bytes() == 2 * to.bytes());
+                            let from = from.subspan(at, to.bytes()).unwrap();
+                            assert!(p.save[landing(odd, rows)].contains(&(from, to)), "lane {lane} L{l} {input} {odd} {rows}");
+                            states += 1;
                         }
                     }
+                    assert_eq!((states, p.save[landing(odd, rows)].len()), (30 * 4 + 1, 30 * 4 + 1));
                 }
+                // a place takes no pending rows: a prompt is paused and kept on multiples of 64
+                assert_eq!((p.save[0].len(), &p.save[..2]), (30 * 2 + 1, &p.load[..]));
                 for (a, b) in p.chunks.iter().chain(&p.save).flatten() {
                     assert!(staging.contains(*a) && own.contains(*b));
-                    taken.push(*b);
                 }
+                taken.extend(targets(p.chunks.iter().chain(&p.save)));
             }
-            for (a, b) in plan.kept(one, model).unwrap().iter().flatten() {
+            let kept = plan.kept(one, model).unwrap();
+            for (a, b) in kept.iter().flatten() {
                 assert!(staging.contains(*a) && own.contains(*b));
-                taken.push(*b);
+            }
+            for (slot, sides) in kept.chunks(2).enumerate() {
+                assert_eq!(kept[kept_form(slot, 1)], sides[1]);
+                assert_eq!(targets(&sides[..1]), targets(&sides[1..]), "a place takes either side of the chunks");
+                taken.extend(targets(sides));
             }
             taken.sort_by_key(|s| s.address());
             assert!(taken.windows(2).all(|w| !w[0].overlaps(w[1])), "two places of the lanes overlap");
-            assert_eq!(plan.kept(one, model).unwrap().len(), plan.zeros() + 1);
+            assert_eq!(kept.len(), kept_form(plan.zeros(), 1) + 1);
             saved_as_they_lie(&plan, one, model, &spec);
+            cleared_as_they_lie(&plan, one, model);
             // both parities issue one step, inside the arena the widths share
             assert!(widths.iter().chain([plan.step().unwrap()]).map(|p| route_bytes(p).unwrap()).sum::<u64>() <= ROUTE_ARENA);
             assert!(memory.report.matches_plan(memory.planned()) && memory.report.unclassified().is_empty());
@@ -1457,7 +1676,7 @@ mod tests {
     fn lanes_that_draft_share_the_weights_alone() {
         let drafter = [1200 << 20, 12 << 20, 21 << 20];
         for (spec, lanes, ctx, slots) in [(fp8(true), 2, 131_072, 3), (fp8(false), 4, 8192, 1), (spec(), 7, 8192, 0)] {
-            let (widths, plan, memory) = plans(&spec, lanes, ctx, true, slots, Some(drafter)).unwrap();
+            let (widths, plan, memory) = plans(&spec, lanes, ctx, true, slots, Some(drafter), None).unwrap();
             assert_eq!(widths.iter().map(|p| p.rows).collect::<Vec<_>>(), [64, 1, 2, 4, 8, 32, 512]);
             assert!(plan.step().is_none() && memory.planned() <= hbm_limit().unwrap());
             assert!(memory.report.matches_plan(memory.planned()) && memory.report.unclassified().is_empty());
@@ -1484,36 +1703,113 @@ mod tests {
                 assert_eq!(parts.get(lane).unwrap(), own[0]);
                 taken.extend(own);
                 let p = plan.pairs(one, model, lane).unwrap();
-                for (a, b) in p.chunks.iter().chain(&p.save[1..]).flatten() {
+                for (a, b) in p.chunks.iter().chain(&p.save[2..]).flatten() {
                     assert!(staging.iter().any(|s| s.contains(*a)) && own.iter().any(|s| s.contains(*b)));
                 }
-                assert!(p.save[0].iter().all(|(_, to)| !own.iter().any(|s| s.overlaps(*to))));
-                assert!(p.save[1..].iter().all(|side| side.contains(&(staging[1], own[1]))), "the drafter's part moves with the state");
+                assert!(p.save[..2].iter().flatten().all(|(_, to)| !own.iter().any(|s| s.overlaps(*to))));
+                assert!(p.save[2..].iter().all(|to| to.contains(&(staging[1], own[1]))), "the drafter's part moves with the state");
                 for t in widths.iter().filter(|p| VERIFY.contains(&p.rows)) {
                     let step = t.bind_lane(model, own[0], scratch, None).unwrap();
                     assert_eq!(step.bank("embed_tokens").ok(), tile.bank("embed_tokens").ok());
                     for l in 0..LAYERS {
-                        for input in ["S_in", "cs_in", "ps_in"] {
+                        for input in ["gs", "gk", "gd", "cs_in", "ps_in"] {
                             let name = format!("L{l}_{input}");
-                            for odd in [false, true] {
+                            for (odd, rows) in [(false, 128), (false, 70), (true, 128), (true, 70)] {
                                 let (Ok(from), Ok(to)) = (tile.tensor(&name, false), step.tensor(&name, odd)) else { continue };
-                                let side = &p.save[landing(odd)];
-                                let bytes = side.iter().find(|(a, _)| a.address() == from.address()).map(|(a, _)| a.bytes()).unwrap();
-                                let copy = (from.subspan(0, bytes).unwrap(), to.subspan(0, bytes).unwrap());
-                                assert!(side.contains(&copy), "lane {lane} T{} {name} {odd}", t.rows);
+                                // (each chunk state has a slot for the even and one for the odd chunks)
+                                let bytes = if input.starts_with('g') { from.bytes() / 2 } else { from.bytes() / RING };
+                                let at = if input.starts_with('g') { rows as u64 / 64 % 2 * bytes } else { 0 };
+                                let copy = (from.subspan(at, bytes).unwrap(), to.subspan(at, bytes).unwrap());
+                                assert!(p.save[landing(odd, rows)].contains(&copy), "lane {lane} T{} {name} {odd} {rows}", t.rows);
                             }
                         }
                     }
                 }
             }
             saved_as_they_lie(&plan, one, model, &spec);
-            for (a, b) in plan.kept(one, model).unwrap().iter().flatten() {
-                assert!(staging.iter().any(|s| s.contains(*a)));
-                taken.push(*b);
+            cleared_as_they_lie(&plan, one, model);
+            for sides in plan.kept(one, model).unwrap().chunks(2) {
+                assert!(sides.iter().flatten().all(|(a, _)| staging.iter().any(|s| s.contains(*a))));
+                taken.extend(targets(sides));
             }
             taken.sort_by_key(|s| s.address());
             assert!(taken.windows(2).all(|w| !w[0].overlaps(w[1])), "two places of the lanes overlap");
         }
+    }
+
+    /// The drafter behind a step of 16 lanes is two programs: an operation of one that drafts for all
+    /// would wait for more others than the runtime takes. Each lane drafts from its own rows, and only
+    /// lanes of different programs have their scores in one place.
+    #[test]
+    fn the_drafts_of_many_lanes_take_several_programs() {
+        use super::super::super::super::draft::{DraftPlan, Geometry, Layout, Seat};
+        use super::super::super::drafter::{self, Carve, Mode};
+        use super::super::speculate::{seats, shares};
+        let (ctx, lanes, mut cfg) = (4096, 16, crate::engine::qwen4::tests::drafter_cfg());
+        cfg.nvd = 98_304;
+        cfg.plan_context(ctx, 64, true);
+        let (widths, plan, memory) = plans(&fp8(true), lanes, ctx, true, 0, Some([1200 << 20, 12 << 20, 21 << 20]), None).unwrap();
+        let (one, apart) = (&widths[0].layout, plan.apart().unwrap());
+        for step in apart.shared.iter().filter(|p| p.rows > lanes) {
+            let t = step.rows / lanes;
+            let net = DraftPlan::build(&fp8(true), &cfg, Geometry { rows: t, lmax: ctx }).unwrap();
+            let mut arena = Arena::hbm(0x1001_6000_0000_0000, 200 << 30).unwrap();
+            let mut span = |bytes| arena.persistent(bytes, CACHE_LINE).unwrap();
+            let (model, scratch) = (span(plan.model_bytes(one)), span(memory.scratch));
+            let [weights, whole, taps] = [net.storage.weights, lanes * net.scratch_bytes(Layout::Whole), lanes * 5 * 4096 * t].map(&mut span);
+            let shared = step.bind_lanes(model, apart.parts(one, model).unwrap(), scratch).unwrap();
+            let target = widths.iter().find(|p| p.rows == t).unwrap();
+            let own: Vec<_> = (0..lanes as usize).map(|lane| {
+                let mem = Carve { weights, own: span(net.storage.own()), whole, taps, seat: Seat::ALONE };
+                (target.bind_lane(model, apart.lane(one, model, lane).unwrap()[0], scratch, None).unwrap(), mem)
+            }).collect();
+            let programs = shares(lanes, |n| drafter::holds(&net, &seats(&shared, t, &own, 0..n), Mode::Full)).unwrap();
+            assert_eq!(programs, [0..8, 8..16], "{t} rows of each");
+            let mut taken: Vec<Span> = vec![];
+            for program in programs {
+                let io: Vec<_> = seats(&shared, t, &own, program.clone()).iter().map(|&(own, rows, mem)| drafter::buffers(&net, own, rows, mem).unwrap()).collect();
+                for (i, (lane, a)) in program.zip(&io).enumerate() {
+                    assert_eq!(a["tokens"], shared.tensor(&format!("s{lane}_tokens"), false).unwrap());
+                    assert!(whole.contains(a["blk_scores"]) && !whole.overlaps(a["next_ids"]));
+                    assert!(io[..i].iter().all(|b| !b["blk_scores"].overlaps(a["blk_scores"])), "two lanes of a program write their scores to one place");
+                    assert!(taken.iter().all(|b| !b.overlaps(a["next_ids"])), "two lanes write their drafts to one place");
+                    taken.push(a["next_ids"]);
+                }
+            }
+            assert_eq!(taken.len(), lanes as usize);
+        }
+        // any number of lanes: each is in one program, and none has more than it holds
+        for (lanes, most) in [(1, 8), (7, 8), (12, 8), (32, 8), (33, 8), (64, 8), (5, 1)] {
+            let all = shares(lanes, |n| Ok(n <= most)).unwrap();
+            assert!(all.iter().all(|r| r.end - r.start <= most));
+            assert_eq!(all.into_iter().flatten().collect::<Vec<_>>(), (0..lanes).collect::<Vec<_>>());
+        }
+        assert!(shares(4, |_| Ok(false)).is_err());
+    }
+
+    /// The groups of every step of a load fit the workspace its prompt tiles have anyway, and its
+    /// route words the arena all widths share.
+    #[test]
+    fn the_groups_of_the_lanes_fit_the_workspace_of_the_load() {
+        let drafter = [1200 << 20, 12 << 20, 21 << 20];
+        std::thread::scope(|scope| {
+            for (spec, lanes, ctx, drafter) in [(spec(), 2, 262_144, Some(drafter)), (spec(), 4, 65_536, Some(drafter)), (spec(), 8, 32_768, Some(drafter)), (fp8(true), 16, 32_768, Some(drafter)), (fp8(true), 64, 16_384, None)] {
+                scope.spawn(move || {
+                    let (mut widths, mut plan, memory) = plans(&spec, lanes, ctx, true, 1, drafter, None).unwrap();
+                    let plain: Vec<_> = plan.steps().map(|p| p.scratch_bytes).collect();
+                    let mut steps: Vec<_> = widths.iter_mut().filter(|p| !prompt_only(p.rows)).chain(plan.steps_mut()).collect();
+                    let grouped = groups::take(&mut steps, 8192).unwrap();
+                    assert!(grouped <= memory.scratch, "{lanes} x {ctx}: {} MiB of {}", grouped >> 20, memory.scratch >> 20);
+                    let routes = widths.iter().chain(plan.steps()).map(|p| route_bytes(p).unwrap()).sum::<u64>();
+                    assert!(routes <= ROUTE_ARENA);
+                    // (and a load without room for them goes back to the steps it was planned with)
+                    for (p, plain) in plan.steps_mut().iter_mut().zip(plain) {
+                        p.ungroup(plain);
+                        assert_eq!((p.groups_until(), p.scratch_bytes), (0, plain));
+                    }
+                });
+            }
+        });
     }
 
     #[test]
@@ -1609,19 +1905,19 @@ mod tests {
         let spec = spec();
         let cfg = |lanes, max_ctx, prefix_slots| EngineConfig { lanes, max_ctx, prefix_slots, ..EngineConfig::new("m".into(), "k".into()) };
         // (64 lanes of 4096 positions fit without either: `grouped_lanes_only_bind_…`)
-        let (c, memory) = planned(&cfg(16, 32_768, 3), &spec).unwrap();
+        let (c, memory) = planned(&cfg(16, 32_768, 3), &spec, false).unwrap();
         assert_eq!((c.max_ctx, c.direct_tall, c.prefix_slots), (32_768, Some(true), 3));
         assert!(memory.planned() <= hbm_limit().unwrap());
-        let e = planned(&cfg(64, 8192, 3), &spec).err().unwrap();
+        let e = planned(&cfg(64, 8192, 3), &spec, false).err().unwrap();
         assert!(e.contains("64 lanes of 8192 positions do not fit") && e.contains("the largest context that fits is 4096"), "{e}");
-        assert!(plans(&spec, 1, 4096, false, 0, None).is_err() && plans(&spec, 65, 4096, false, 0, None).is_err() && plans(&spec, 2, 4095, false, 0, None).is_err());
+        assert!(plans(&spec, 1, 4096, false, 0, None, None).is_err() && plans(&spec, 65, 4096, false, 0, None, None).is_err() && plans(&spec, 2, 4095, false, 0, None, None).is_err());
     }
 
     #[test]
     fn grouped_lanes_only_bind_the_lists_used_by_the_publisher() {
         let spec = spec();
         for (lanes, lists) in [(32u64, 4), (64, 5)] {
-            let (_, plan, memory) = plans(&spec, lanes, KV_CHUNK, false, 0, None).unwrap();
+            let (_, plan, memory) = plans(&spec, lanes, KV_CHUNK, false, 0, None, None).unwrap();
             let p = plan.step().unwrap();
             assert_eq!(p.rows, lanes);
             assert_eq!(route_batches(p.rows), lists);

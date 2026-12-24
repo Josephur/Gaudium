@@ -12,6 +12,7 @@ use super::{
 };
 use super::{Ask, Event, Load, Prepared, Request};
 use crate::engine::direct_batch_worker::Serve;
+use crate::engine::direct_close::{keep_closed, Failed};
 use crate::engine::direct_load::check_stop;
 use crate::engine::direct_host;
 use crate::engine::direct_lanes::Stride;
@@ -35,7 +36,7 @@ use crate::{
     vision::{host_vit::HostVision, kept::KeptImages, VisionReport},
 };
 use g2cf_exec::{
-    runtime::dag::{DagConfig, DagSession, ResidentBuffer, RunReport, StockCommandPlan},
+    runtime::dag::{DagConfig, DagSession, ResidentBuffer, StockCommandPlan},
     tpc::{Coefficients, H6_BYTES, H6_VERSION},
 };
 use std::sync::mpsc::{Receiver, SyncSender};
@@ -291,6 +292,9 @@ pub(super) struct Runner<'a> {
     steer: Option<crate::engine::direct_steer::SteerRuntime>,
     /// Number of decode steps verified under `GAUDIUM_STEER_VERIFY=1`.
     steer_verified_steps: u64,
+    /// Prompt row ranges `[a_start..a_end)` and optional late tile `[b_start..b_end)` of the most
+    /// recent prompt tile launch (used by `Mode::Auto` verdict readback in 1-lane and multi-lane).
+    last_prompt_tiles: (usize, usize, Option<(usize, usize)>),
 }
 // TODO(rusty-bends-overhaul): a complete group of four 64-row solves
 // consumes the live state of the preceding tile, including after an image.
@@ -654,6 +658,52 @@ impl Runner<'_> {
         Ok(())
     }
 
+    /// Reads the single unsteered BF16 residual row at `vrow` from the most recent prompt tile
+    /// execution (`#steer_out` for tile A, `#late.#steer_out` for tile B; at `dose == 0.0`,
+    /// `gaudium_steer` writes the bit-exact unsteered residual across the full prompt tile width,
+    /// whereas `L{sl}_out` is only decode-width).
+    pub(super) fn read_steer_tile_row(&mut self, vrow: usize) -> Result<Vec<u8>> {
+        let _sl = self
+            .layout
+            .steer_layer
+            .ok_or("Qwen3 Direct steering layer missing")?;
+        let row_bytes = self.layout.hidden_row();
+        let (a_start, a_end, late) = self.last_prompt_tiles;
+        let (field_name, rel) = if let Some((bs, be)) = late {
+            if bs <= vrow && vrow < be {
+                (format!("#late.{}", super::layout::STEER_OUT), vrow - bs)
+            } else if a_start <= vrow && vrow < a_end {
+                (super::layout::STEER_OUT.to_string(), vrow - a_start)
+            } else {
+                return Err(format!(
+                    "Qwen3 auto steering row {vrow} not in last paired tiles ({a_start}..{a_end}, {bs}..{be})"
+                )
+                .into());
+            }
+        } else if a_start <= vrow && vrow < a_end {
+            (super::layout::STEER_OUT.to_string(), vrow - a_start)
+        } else {
+            return Err(format!(
+                "Qwen3 auto steering row {vrow} not in last prompt tile ({a_start}..{a_end})"
+            )
+            .into());
+        };
+        self.s.audit_sobs()?;
+        let base = self.checked(&field_name, (rel as u64 + 1) * row_bytes)?;
+        Ok(self.s.download_range(self.slab, base + (rel as u64) * row_bytes, row_bytes)?)
+    }
+
+    /// Evaluates the `Mode::Auto` prompt-boundary verdict on `vrow` for 1-lane Qwen3.
+    fn steer_eval_auto_1l(
+        &mut self,
+        reading: Option<usize>,
+        vrow: usize,
+    ) -> Result<(crate::engine::direct_steer::AutoVerdict, Option<crate::engine::qwen3::prefix_cache::ImageId>)> {
+        let row = self.read_steer_tile_row(vrow)?;
+        let rt = self.steer.as_mut().ok_or("Qwen3 Direct steering runtime missing")?;
+        Ok(rt.eval_auto_verdict(self.s, 0, reading, &row)?)
+    }
+
     /// Whether the active 1-lane request had its steering dose changed mid-request.
     fn steer_is_dirty(&self) -> bool {
         self.steer.as_ref().is_some_and(|rt| rt.is_dirty(0))
@@ -771,6 +821,7 @@ impl Runner<'_> {
             tally(&mut self.reports, &r, index >= target);
             p.check(&r)?;
         }
+        self.last_prompt_tiles = (pos, pos + ROWS, Some((pos + ROWS, pos + ids.len())));
         Ok(())
     }
 
@@ -890,6 +941,7 @@ impl Runner<'_> {
         if images.is_some() && tiles.next().is_some() {
             return Err("paired 512-row tiles without both embedding gathers".into());
         }
+        self.last_prompt_tiles = (pos, pos + T, Some((pos + T, pos + 2 * T)));
         Ok(())
     }
 
@@ -1093,7 +1145,9 @@ impl Runner<'_> {
         self.put("cursor", &[pos])?;
         self.recur(TILE_ROWS, &[0, rows as u32])?;
         let batched = self.batched.contains_key(&w) && batch_prompt(pos, odd, w, rows);
-        self.part(w, odd, RunPart::Prompt { spine, batched }, pos)
+        self.part(w, odd, RunPart::Prompt { spine, batched }, pos)?;
+        self.last_prompt_tiles = (pos as usize, pos as usize + rows, None);
+        Ok(())
     }
     /// Reads one tile of a calibration prompt with the ordinary programs. The tiles are narrow
     /// enough that every layer keeps its inputs in HBM.
@@ -1267,9 +1321,10 @@ impl Runner<'_> {
 }
 
 impl Runner<'_> {
+    /// Row `index` of the last launch of `w` rows. `None`: its scores are not finite.
     // TODO(rusty-bends-overhaul): the row index and byte extent must be
     // inside this launch, even when the backing arena holds more rows.
-    fn logits(&mut self, w: u32, index: usize) -> Result<Vec<u16>> {
+    fn logits(&mut self, w: u32, index: usize) -> Result<Option<Vec<u16>>> {
         if !matches!(w, 1 | 8 | 16) || index >= w as usize {
             return Err("invalid logit row".into());
         }
@@ -1283,10 +1338,10 @@ impl Runner<'_> {
             .iter()
             .map(|&x| u16::from_le_bytes(x))
             .collect();
-        if row.len() as u64 != self.layout.geom.vocab || !crate::logit_row::finite(&row) {
+        if row.len() as u64 != self.layout.geom.vocab {
             return Err("invalid Direct logit row".into());
         }
-        Ok(row)
+        Ok(crate::logit_row::finite(&row).then_some(row))
     }
 }
 
@@ -1465,16 +1520,6 @@ pub(super) fn memory(
     Ok((cfg, ledger))
 }
 
-/// Opens the owner of a load that routes experts with the largest of `offers` the card has room for.
-/// `nic`: the staged profile of its images, where that holds the NIC image beside the MME one.
-fn open_routed(hbm_bytes: u64, offers: &[StockCommandPlan], nic: Option<&std::path::Path>, lease: &Lease, arcs: &VerifiedArcs) -> Result<DagSession> {
-    let sizes = offers.iter().rev().map(|p| DagConfig { hbm_bytes, shared_bytes: p.shared_bytes() }.into()).collect::<Vec<_>>();
-    match nic {
-        Some(root) => crate::engine::qwen4::direct::nic_profile::open_choosing(root, &sizes, lease, arcs),
-        None => crate::engine::direct_experts::routes::opened(DagSession::open_compact_mme_reports_choosing(&sizes)?.0),
-    }
-}
-
 /// What a load is for.
 pub(super) enum Work<'a> {
     /// One request after another.
@@ -1533,7 +1578,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
         eprintln!("[gaudium] Direct {source}: {line}");
     }
     let taps = taps_of(cfg, &load.model)?;
-    require_profile(taps.is_some(), load.nic.is_some())?;
+    require_profile(taps.as_ref(), load.nic.is_some())?;
     let extra = taps.as_ref().map_or(0, DirectPlan::hbm_bytes);
     let tower = vision_tower(cfg, load.vision.as_ref())?;
     // a worker parks what its parent planned and admitted (`park_told`)
@@ -1578,17 +1623,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
         )?))),
         _ => None,
     };
-    // a routed owner's images may hold the NIC image too, which only idles without taps
-    let staged = load.nic.clone().or_else(crate::engine::direct_owner::staged_profile)
-        .filter(|p| routed && crate::engine::qwen4::direct::nic_profile::holds_nic(p));
-    if routed {
-        // The images are checked before the load waits for the card.
-        match &staged {
-            Some(root) => crate::engine::qwen4::direct::nic_profile::check_reports(root).map_err(|e| e.to_string()),
-            None => g2cf_exec::runtime::dag_report_preflight().map_err(|e| e.to_string()),
-        }
-        .map_err(|e| format!("a Direct model with routed experts runs the G2R1 Reports MME image (docs/g2cfirm.md): {e}"))?;
-    }
+    let images = if routed { Some(crate::engine::direct_experts::routes::Images::checked(load.nic.clone())?) } else { None };
     let mut kept = KeptImages::default();
     let (_guard, lease) = match &purpose {
         Work::Lanes { parent, .. } => crate::engine::direct_owner::acquire(*parent)?,
@@ -1603,10 +1638,14 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     live.set_phase("loading", format!("opening Direct {source}"));
     crate::engine::direct_hbm::check_free(config.hbm_bytes.saturating_add(config.shared_bytes))?;
     let arcs = VerifiedArcs::default();
-    let mut s = match &load.nic {
-        _ if routed => open_routed(config.hbm_bytes, &offers, staged.as_deref(), &lease, &arcs)?,
-        Some(path) => nic::open(path, config.hbm_bytes, &offers, &lease, &arcs)?,
-        None => DagSession::open_stock_sram_planned(config.hbm_bytes, &offers)?,
+    let mut s = match (&images, &load.nic) {
+        (Some(images), _) => {
+            // the largest command area the card has room for
+            let sizes = offers.iter().rev().map(|p| DagConfig { hbm_bytes: config.hbm_bytes, shared_bytes: p.shared_bytes() }.into()).collect::<Vec<_>>();
+            images.open(&sizes, &lease, &arcs)?
+        }
+        (None, Some(path)) => nic::open(path, config.hbm_bytes, &offers, &lease, &arcs)?,
+        (None, None) => DagSession::open_stock_sram_planned(config.hbm_bytes, &offers)?,
     };
     live.set_phase("loading", format!("preparing Direct {source} programs"));
     let mut hooks = None;
@@ -2181,6 +2220,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             first_special: crate::tokenizer::tiktoken::first_added_token(&cfg.model_dir).unwrap_or(layout.vocab()),
             steer: None,
             steer_verified_steps: 0,
+            last_prompt_tiles: (0, 0, None),
         };
         runner.verify()?;
         let act = fp8_pack::act_path_of(cfg);
@@ -2253,7 +2293,10 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             let request = match ask {
                 Ask::Generate(request) => *request,
                 Ask::Embed(texts) => {
-                    runner.answer(&load, encoder.as_mut().map(|e| (e, &mut kept)), texts)?;
+                    if let Err(e) = runner.answer(&load, encoder.as_mut().map(|e| (e, &mut kept)), texts) {
+                        Failed::from(e).closed_as_usual()?;
+                        break;
+                    }
                     continue;
                 }
             };
@@ -2291,7 +2334,8 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
                 }
                 Err(e) => {
                     let _ = reply.send(Err(e.to_string()));
-                    return Err(e);
+                    Failed::from(e).closed_as_usual()?;
+                    break;
                 }
             }
         }
@@ -2315,8 +2359,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
         let why = format!(
             "Direct {source} teardown failed, NIC {retired:?}, owner {close:?}, request {work:?}"
         );
-        super::engine::record_failure(&load.teardown, &why);
-        return Err(why.into());
+        return Err(keep_closed(&load.teardown, why).into());
     }
     work
 }
@@ -2522,17 +2565,30 @@ impl Runner<'_> {
         } else {
             self.install_positions(&load.model, &load.rope, r.positions, None, None, need)?;
         }
-        let (dose_cell, init_dose, steer_mark) = match load.remote.as_deref() {
-            Some(c) if self.steer.is_some() => {
-                let cell = c.steer_dose_cell();
-                let snap = crate::engine::direct_steer::InitialDose::snapshot(
-                    cell,
-                    self.steer.as_ref().map(|rt| &rt.plan),
-                );
-                (Some(cell), snap.dose, snap.mark)
+        let mut auto_probe = match load.remote.as_deref() {
+            Some(c) if self.steer.is_some() => c.take_steer_auto(),
+            Some(_) => None,
+            None => r.steer_auto,
+        };
+        let (dose_cell, init_dose, steer_mark) = if auto_probe.is_some() {
+            let cell = match load.remote.as_deref() {
+                Some(c) => Some(c.steer_dose_cell()),
+                None => r.steer_dose.as_deref(),
+            };
+            (cell, 0.0, None)
+        } else {
+            match load.remote.as_deref() {
+                Some(c) if self.steer.is_some() => {
+                    let cell = c.steer_dose_cell();
+                    let snap = crate::engine::direct_steer::InitialDose::snapshot(
+                        cell,
+                        self.steer.as_ref().map(|rt| &rt.plan),
+                    );
+                    (Some(cell), snap.dose, snap.mark)
+                }
+                Some(_) => (None, 0.0, None),
+                None => (r.steer_dose.as_deref(), r.init_steer_dose, r.steer_mark),
             }
-            Some(_) => (None, 0.0, None),
-            None => (r.steer_dose.as_deref(), r.init_steer_dose, r.steer_mark),
         };
         if let Some(rt) = &mut self.steer {
             self.lease.before_program()?;
@@ -2577,15 +2633,24 @@ impl Runner<'_> {
         let mut odd = false;
         if let Some(cache) = self.cache.as_mut() {
             let found = cache.begin(self.s, self.lease, &r.prompt, p.cache_prompt, spine, self.layout.seed, &marks)?;
-            report.prefix_common = found.common as u64;
-            report.reused_tokens = found.rows as u64;
-            if found.rows > 0 {
-                pos = found.rows.min(prompt - 1);
-                odd = found.odd;
-            }
-            if let Some(row) = cache.save_row(prompt, &marks).filter(|_| p.cache_prompt) {
-                // a state saved below the prompt's end needs the drafter's rows before it
-                self.draft_skip = self.draft_skip.min(row.saturating_sub(self.draft_ring as usize));
+            // Under a Phase-1 Mode::Auto probe, `verdict_row` MUST execute fresh in a prompt tile
+            // (never skipped by prefix reuse or exact-end restore).
+            if auto_probe.is_some_and(|(_, vrow)| found.rows > vrow) {
+                cache.taint();
+                self.reset()?;
+                report.prefix_common = 0;
+                report.reused_tokens = 0;
+            } else {
+                report.prefix_common = found.common as u64;
+                report.reused_tokens = found.rows as u64;
+                if found.rows > 0 {
+                    pos = found.rows.min(prompt - 1);
+                    odd = found.odd;
+                }
+                if let Some(row) = cache.save_row(prompt, &marks).filter(|_| p.cache_prompt) {
+                    // a state saved below the prompt's end needs the drafter's rows before it
+                    self.draft_skip = self.draft_skip.min(row.saturating_sub(self.draft_ring as usize));
+                }
             }
         }
         if let Some(t) = readouts.as_mut() {
@@ -2689,6 +2754,11 @@ impl Runner<'_> {
                 report.stopped_by_cancel = true;
                 break;
             }
+            if auto_probe.is_some()
+                && (self.steer_is_dirty() || remote.is_some_and(|c| c.steer_live_overridden()))
+            {
+                auto_probe = None;
+            }
             let pair = match tile {
                 Some(NextTile::Pair(rows)) => Some(rows),
                 _ => None,
@@ -2704,6 +2774,7 @@ impl Runner<'_> {
             } else {
                 None
             };
+            let prefill_start = pos;
             if let Some(rows) = pair {
                 overlap_radar(previous_keys.take(), || {
                     self.paired_prompt(pos, &r.prompt[pos..pos + rows], spine)
@@ -2763,6 +2834,76 @@ impl Runner<'_> {
                         )
                     })?
                 };
+                if let Some((reading_idx, vrow)) = auto_probe {
+                    if prefill_start <= vrow && vrow < pos + covered {
+                        auto_probe = None;
+                        let (verdict, mark) = self.steer_eval_auto_1l(reading_idx, vrow)?;
+                        if let Some(c) = remote {
+                            c.steer_verdict(verdict.armed)?;
+                        } else {
+                            let _ = r.reply.send(Ok(Event::SteerVerdict(verdict.armed)));
+                        }
+                        if verdict.armed && verdict.dose != 0.0 {
+                            // Armed: mirror dose into live cell, drop unsteered probe state, and
+                            // restart prompt from row 0 at verdict.dose + fixed_dose_mark.
+                            if let Some(cell) = dose_cell {
+                                cell.store(verdict.dose.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                            }
+                            if let Some(cache) = self.cache.as_mut() {
+                                cache.taint();
+                            }
+                            let steered_marks = super::reuse::Marks::new(
+                                r.positions,
+                                mark,
+                                self.images.as_ref().map_or(&[], |v| v.ids.as_slice()),
+                            );
+                            if let Some(cache) = self.cache.as_mut() {
+                                cache.before_reset(self.s, self.lease, &r.prompt, p.cache_prompt, &steered_marks)?;
+                                report.park = cache.park_last();
+                            }
+                            self.reset()?;
+                            pos = 0;
+                            odd = false;
+                            report.prefix_common = 0;
+                            report.reused_tokens = 0;
+                            self.draft_skip = match self.draft_ring {
+                                0 => 0,
+                                _ if !draft_skip() => 0,
+                                ring => prompt.saturating_sub(ring as usize),
+                            };
+                            if let Some(cache) = self.cache.as_mut() {
+                                let found = cache.begin(
+                                    self.s,
+                                    self.lease,
+                                    &r.prompt,
+                                    p.cache_prompt,
+                                    spine,
+                                    self.layout.seed,
+                                    &steered_marks,
+                                )?;
+                                report.prefix_common = found.common as u64;
+                                report.reused_tokens = found.rows as u64;
+                                if found.rows > 0 {
+                                    pos = found.rows.min(prompt - 1);
+                                    odd = found.odd;
+                                }
+                                if let Some(row) = cache.save_row(prompt, &steered_marks).filter(|_| p.cache_prompt) {
+                                    self.draft_skip = self.draft_skip.min(row.saturating_sub(self.draft_ring as usize));
+                                }
+                            }
+                            drop(previous_keys);
+                            if let Some(t) = readouts.as_mut() {
+                                let retained = if self.layout.long() {
+                                    report.reused_tokens
+                                } else {
+                                    0
+                                };
+                                t.begin(0, p.insight.clone(), retained)?;
+                            }
+                            continue;
+                        }
+                    }
+                }
                 let may_store = crate::engine::direct_steer::prompt_may_store(self.steer_is_dirty());
                 if let Some(cache) = self.cache.as_mut() {
                     if may_store {
@@ -2843,11 +2984,12 @@ impl Runner<'_> {
                         break;
                     }
                     let mut logits = if needs_logits {
-                        if prefill {
-                            self.logits(1, 0)?
-                        } else {
-                            self.logits(t, i)?
-                        }
+                        let row = if prefill { self.logits(1, 0)? } else { self.logits(t, i)? };
+                        // The step is over: only this request ends, and the prompts kept of it go.
+                        let Some(row) = row else {
+                            return Ok(Event::Rejected(crate::engine::direct_batch_pick::NOT_FINITE.into()));
+                        };
+                        row
                     } else {
                         vec![]
                     };
@@ -3192,8 +3334,8 @@ fn observed(cfg: &crate::engine::EngineConfig) -> bool {
     cfg.lanes <= 1 && crate::nic::options::get().observatory
 }
 
-fn require_profile(planned: bool, profile: bool) -> Result<()> {
-    Ok(crate::engine::insight::direct::stock::require_profile(planned, profile)?)
+fn require_profile(taps: Option<&DirectPlan>, profile: bool) -> Result<()> {
+    Ok(crate::engine::insight::direct::stock::require_profile(taps, profile, "--direct-nic")?)
 }
 
 /// The memory of the lanes `cfg` asks for beside the load `one`, which read images with `vs` or text
@@ -3225,7 +3367,7 @@ pub(super) fn plans(
         .map(|p| p.layer);
     let (_, layout) = source.layout_observed_steered(model, cfg.max_ctx, keeps(cfg), tall(cfg), observed(cfg), steer_layer)?;
     let taps = taps_of(cfg, model)?;
-    require_profile(taps.is_some(), profile)?;
+    require_profile(taps.as_ref(), profile)?;
     let extra = taps.as_ref().map_or(0, |p| p.hbm_bytes());
     // Before alias selection reserve the maximum across both modes.
     // At worker binding admit only the configured embedding layout.

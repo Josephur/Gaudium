@@ -9,6 +9,7 @@ use super::{
 use crate::engine::qwen3::spec::dspine::DSpineCfg;
 use crate::{
     engine::direct_calibrate::Calibration,
+    engine::direct_close::{keep_closed, owner_ended, Teardown},
     engine::direct_plans::{made_of, Plans},
     engine::mem_report::MemReport,
     engine::qwen3::{prefix_cache::PrefixStats, KV_CHUNK},
@@ -36,7 +37,6 @@ use std::{
 };
 
 pub(super) type Reply<T> = std::result::Result<T, String>;
-type Teardown = Arc<Mutex<Option<String>>>;
 
 /// Where a verify step's chain comes from.
 pub(super) enum Proposals {
@@ -205,6 +205,7 @@ pub(super) struct Prepared {
 pub(super) enum Event {
     Token(i32),
     Preview(Vec<i32>, u64),
+    SteerVerdict(bool),
     /// The reply, its vision report and the load's prompt reuse counters after it.
     Done(Box<GenReport>, Option<VisionReport>, Option<PrefixStats>),
     Rejected(String),
@@ -225,6 +226,8 @@ pub(super) struct Request {
     /// Single-read initial steering dose + cache mark (used when `remote` is `None`).
     pub init_steer_dose: f32,
     pub steer_mark: Option<crate::engine::qwen3::prefix_cache::ImageId>,
+    /// Optional Phase-1 `Mode::Auto` probe `(reading, verdict_row)` (local 1-lane).
+    pub steer_auto: Option<(Option<usize>, usize)>,
 }
 
 /// What the owner of a load is asked.
@@ -256,13 +259,6 @@ struct Engine {
     is_remote: bool,
     steer: Option<Arc<crate::steer::Steering>>,
     steer_plan: Option<crate::engine::direct_steer::SteerPlan>,
-}
-
-pub(super) fn record_failure(teardown: &Teardown, why: &str) {
-    let mut slot = teardown.lock().unwrap_or_else(|e| e.into_inner());
-    if slot.is_none() {
-        *slot = Some(why.to_string());
-    }
 }
 
 // TODO(rusty-bends-overhaul): only the qualified dense model and matching
@@ -944,8 +940,7 @@ pub(crate) fn load_with_transport(
             Ok(Err(e)) => e,
             Ok(Ok(())) => "Direct owner exited before loading".into(),
             Err(_) => {
-                record_failure(&teardown, "Direct owner panicked at load");
-                "Direct owner panicked at load".into()
+                keep_closed(&teardown, "Direct owner panicked at load")
             }
         });
     };
@@ -1008,11 +1003,7 @@ impl Drop for Engine {
     fn drop(&mut self) {
         self.tx.take();
         if let Some(h) = self.owner.take() {
-            match h.join() {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => eprintln!("[gaudium] Direct Qwen3.8: {e}"),
-                Err(_) => record_failure(&self.teardown, "Direct Qwen3.8 owner panicked"),
-            }
+            owner_ended(h.join(), "Direct Qwen3.8", &self.teardown);
         }
     }
 }
@@ -1230,23 +1221,32 @@ impl GenEngine for Engine {
                 return Err("the Direct NIC profile has no active taps".into());
             }
         }
-        let (steer_dose, steer_snap) = if self.is_remote {
-            (None, crate::engine::direct_steer::InitialDose { dose: 0.0, mark: None })
+        let (steer_dose, steer_snap, steer_auto) = if self.is_remote {
+            (None, crate::engine::direct_steer::InitialDose { dose: 0.0, mark: None }, None)
         } else {
             match &self.steer {
-                Some(st) => {
-                    let local_dose = crate::engine::direct_steer::effective_manual_dose_for(st, p.steer.as_ref())?;
-                    let cell = Arc::new(std::sync::atomic::AtomicU32::new(local_dose.to_bits()));
-                    let snap = crate::engine::direct_steer::InitialDose::snapshot(
-                        &cell,
-                        self.steer_plan.as_ref(),
-                    );
-                    (Some(cell), snap)
-                }
+                Some(st) => match crate::engine::direct_steer::resolve_start(st, p.steer.as_ref(), prompt)?.start {
+                    crate::engine::direct_steer::SteerStart::Fixed(local_dose) => {
+                        let cell = Arc::new(std::sync::atomic::AtomicU32::new(local_dose.to_bits()));
+                        let snap = crate::engine::direct_steer::InitialDose::snapshot(
+                            &cell,
+                            self.steer_plan.as_ref(),
+                        );
+                        (Some(cell), snap, None)
+                    }
+                    crate::engine::direct_steer::SteerStart::Auto { reading, verdict_row } => {
+                        let cell = Arc::new(std::sync::atomic::AtomicU32::new(0.0f32.to_bits()));
+                        (
+                            Some(cell),
+                            crate::engine::direct_steer::InitialDose { dose: 0.0, mark: None },
+                            Some((reading, verdict_row)),
+                        )
+                    }
+                },
                 None if p.steer.is_some() => {
                     return Err("gaudium_steer: this Qwen3 Direct engine was started without --steer".into());
                 }
-                None => (None, crate::engine::direct_steer::InitialDose { dose: 0.0, mark: None }),
+                None => (None, crate::engine::direct_steer::InitialDose { dose: 0.0, mark: None }, None),
             }
         };
         crate::engine::qwen4::direct::validate_sampler(p)?;
@@ -1273,6 +1273,7 @@ impl GenEngine for Engine {
             steer_dose,
             init_steer_dose: steer_snap.dose,
             steer_mark: steer_snap.mark,
+            steer_auto,
         };
         if self
             .tx
@@ -1293,6 +1294,11 @@ impl GenEngine for Engine {
                 Ok(Ok(Event::Preview(inputs, room))) => {
                     if let Some(tap) = &p.ghost {
                         tap.preview_inputs(&inputs, room)
+                    }
+                }
+                Ok(Ok(Event::SteerVerdict(armed))) => {
+                    if let Some(req) = &p.steer {
+                        req.set_verdict(armed);
                     }
                 }
                 Ok(Ok(Event::Done(report, vs, prefix))) => {

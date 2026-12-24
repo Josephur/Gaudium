@@ -37,6 +37,7 @@ use super::{
 /// The paired drafter is pinned to one 4096-position KV chunk.
 const LMAX: u64 = DIRECT_LMAX;
 use super::super::*;
+use crate::engine::{direct_close::Failed, qwen4::direct::device::STOPPED_BETWEEN_PROGRAMS};
 use crate::engine::qwen3::spec::dflash2;
 use crate::engine::ModelSpec;
 use crate::safetensors::SafetensorsStore;
@@ -1832,14 +1833,14 @@ impl BatchedDrafter {
     fn run_program(&self, session: &mut DagSession, lease: &Lease, p: &ProgramSet) -> Result<()> {
         lease.verify()?;
         if crate::signals::term_requested() {
-            return Err("stop requested before batched drafter launch".into());
+            return Err(STOPPED_BETWEEN_PROGRAMS.into());
         }
         let r = session.run(&p.dag)?;
         if (r.mme_passthrough, r.mme_patched, r.mme_skipped) != (p.stock, 0, 0) {
-            return Err(format!(
+            return Err(Failed::step_refused(format!(
                 "batched draft dispatch reports {}/{}/{} expected {}",
                 r.mme_passthrough, r.mme_patched, r.mme_skipped, p.stock
-            )
+            ))
             .into());
         }
         Ok(())

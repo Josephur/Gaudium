@@ -774,6 +774,9 @@ pub(crate) struct Resident {
     hearing: Option<DirectAudio>,
     /// Whether a tile's `ext` table holds anything but zeros.
     ext_set: [bool; 2],
+    /// Token row spans `[start, end)` covered by each tile slot in the most recent `prompt_tiles`
+    /// call, plus the prompt length `n` of that call (for `Mode::Auto` verdict readback).
+    last_prompt_tiles: ([(usize, usize); 2], usize),
     /// Whether the rest of a prompt may run on a tile of fewer rows.
     pub(super) short_tiles: bool,
     /// Command pages after preparation, and those left free.
@@ -976,7 +979,7 @@ impl Resident {
             Ok((hbm, layout, lanes, stage, progs, pages, taps, steer_rt, vit, hearing))
         })();
         match opened {
-            Ok((hbm, layout, lanes, stage, progs, pages, (taps, lane_taps), steer, vit, hearing)) => Ok(Self { session, hbm, layout, lanes, stage, progs: Some(progs), taps, lane_taps, steer, encoder, vit, hearing, ext_set: [false; 2], short_tiles: true, pages }),
+            Ok((hbm, layout, lanes, stage, progs, pages, (taps, lane_taps), steer, vit, hearing)) => Ok(Self { session, hbm, layout, lanes, stage, progs: Some(progs), taps, lane_taps, steer, encoder, vit, hearing, ext_set: [false; 2], last_prompt_tiles: ([(0, 0); 2], 0), short_tiles: true, pages }),
             Err(e) => {
                 if let Err(c) = session.close() {
                     return Err(format!("{e} (close: {c})").into());
@@ -1057,6 +1060,95 @@ impl Resident {
         };
         let _ = rt.update_dose(&mut self.session, 0, dose)?;
         Ok(())
+    }
+
+    /// Validates that `vrow` of a prompt of length `prompt_len` can be read for `Mode::Auto` on
+    /// this Gemma 4 load before any device work begins (shared-KV tail layers only execute the
+    /// final prompt row during `finish()`, so `back > 0` on a tail layer must be refused cleanly
+    /// per request without affecting sibling lanes).
+    // TODO(rusty-bends-overhaul): a shared-KV tail layer rejects `vrow + 1 != prompt_len` before
+    // any device work so one invalid request never faults a multi-lane session.
+    pub(super) fn check_auto_verdict_row_for(
+        layer: usize,
+        prompt_layers: usize,
+        prompt_len: usize,
+        vrow: usize,
+    ) -> std::result::Result<(), String> {
+        if layer >= prompt_layers && vrow + 1 != prompt_len {
+            return Err(format!(
+                "Gemma 4 auto steering reading at row {vrow} of {prompt_len} on shared-KV tail layer {layer} (prompt tiles stop at layer {prompt_layers}) is unsupported"
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_auto_verdict_row(&self, prompt_len: usize, vrow: usize) -> std::result::Result<(), String> {
+        if let Some(st) = self.layout.steer {
+            Self::check_auto_verdict_row_for(st.layer, plan::prompt_layers(&self.layout.d), prompt_len, vrow)?;
+        }
+        Ok(())
+    }
+
+    /// Reads the single unsteered BF16 residual row at `vrow` from the most recent `prompt_tiles`
+    /// execution. For layers below `prompt_layers` reads `tile_x[slot]`; for shared-KV tail layers
+    /// reads row 0 of `step[layer].x[1]` (which runs for the final prompt row during `finish()`).
+    pub(super) fn steer_read_prompt_row(&mut self, vrow: usize) -> std::result::Result<Vec<u8>, String> {
+        let st = self.layout.steer.ok_or("Gemma 4 steering layout missing")?;
+        let hp = self.layout.dec.hp as usize;
+        let row_bytes = (hp * 2) as u64;
+        let pl = plan::prompt_layers(&self.layout.d);
+        if st.layer < pl {
+            let (tiles, _) = self.last_prompt_tiles;
+            for (slot, &(start, end)) in tiles.iter().enumerate() {
+                if start < end && start <= vrow && vrow < end {
+                    let off = ((vrow - start) as u64) * row_bytes;
+                    let span = st.tile_x[slot].subspan(off, row_bytes).map_err(|e| e.to_string())?;
+                    return self.read(span, row_bytes).map_err(|e| e.to_string());
+                }
+            }
+            return Err(format!(
+                "Gemma 4 auto steering row {vrow} not in last prompt tiles {tiles:?}"
+            ));
+        }
+        let (_, prompt_len) = self.last_prompt_tiles;
+        Self::check_auto_verdict_row_for(st.layer, pl, prompt_len, vrow)?;
+        let span = self.layout.step[st.layer].x[1].subspan(0, row_bytes).map_err(|e| e.to_string())?;
+        self.read(span, row_bytes).map_err(|e| e.to_string())
+    }
+
+    /// Evaluates the `Mode::Auto` prompt-boundary verdict on `vrow` for 1-lane Gemma 4.
+    /// If armed with a non-zero dose, writes `verdict.dose` to lane 0's dose cell and returns
+    /// `(verdict, fixed_dose_mark)`.
+    pub(super) fn steer_eval_auto_1l(
+        &mut self,
+        reading: Option<usize>,
+        vrow: usize,
+    ) -> std::result::Result<(crate::engine::direct_steer::AutoVerdict, Option<crate::engine::qwen3::prefix_cache::ImageId>), String> {
+        let row = self.steer_read_prompt_row(vrow)?;
+        let rt = self.steer.as_mut().ok_or("Gemma 4 steering runtime missing")?;
+        rt.eval_auto_verdict(&mut self.session, 0, reading, &row)
+    }
+
+    /// Evaluates the `Mode::Auto` prompt-boundary verdict on `vrow` for multi-lane Gemma 4.
+    /// If armed with a non-zero dose, writes `verdict.dose` to `lane`'s plain+drafted cells and
+    /// returns `(verdict, clean_dose, fixed_dose_mark)`.
+    pub(super) fn steer_eval_auto_lane(
+        &mut self,
+        lane: usize,
+        reading: Option<usize>,
+        vrow: usize,
+    ) -> std::result::Result<(crate::engine::direct_steer::AutoVerdict, f32, Option<crate::engine::qwen3::prefix_cache::ImageId>), String> {
+        let row = self.steer_read_prompt_row(vrow)?;
+        let verdict = {
+            let rt = self.steer.as_ref().ok_or("Gemma 4 steering runtime missing")?;
+            crate::engine::direct_steer::eval_prompt_verdict(&rt.plan.steering.patch, reading, &row)?
+        };
+        if verdict.armed && verdict.dose != 0.0 {
+            let (clean, mark) = self.steer_set_lane(lane, verdict.dose)?;
+            Ok((verdict, clean, mark))
+        } else {
+            Ok((verdict, 0.0, None))
+        }
     }
 
     /// Diagnostic check (`GAUDIUM_STEER_VERIFY=1`) for a multi-lane `plain` or `drafted` round.
@@ -1211,6 +1303,7 @@ impl Resident {
         }
         let mut nch = Vec::with_capacity(2);
         let mut rows = [vec![], vec![]];
+        let mut tile_ranges = [(0usize, 0usize); 2];
         let (mut done, mut row, mut short) = (at, 0, None);
         while done < n && nch.len() < 2 {
             // The state at a position prompt reuse may keep is the card's only before a later tile.
@@ -1225,6 +1318,7 @@ impl Resident {
                 break;
             }
             short = fits;
+            tile_ranges[slot] = (c.start, c.end);
             let flow = self.layout.tile[slot].flow;
             self.put_words(flow.ids, &c.words(ids, &media.spans, self.layout.d.pad))?;
             self.put_words(flow.cursor, &[c.start as u32])?;
@@ -1264,6 +1358,7 @@ impl Resident {
             seq.extend(pr.finish(nch.len() - 1, short, last as u32)?);
         }
         crate::engine::direct_trace::run_marked(session, &seq, true, "Gemma 4 prompt")?;
+        self.last_prompt_tiles = (tile_ranges, n);
         Ok(done)
     }
 

@@ -68,18 +68,18 @@ impl Comparison {
     }
 
     // A one-lane worker hands over the drafts of each step: ahead of the pass that verifies them, or
-    // on Gemma 4, whose drafts and pass are one submission, ahead of its tokens. Several lanes have
+    // on Gemma 4 and Inkling 2, whose drafts and pass are one submission, ahead of its tokens. Several lanes have
     // no link for them (`direct_batch_worker::lane_refusal`), whether they draft or not.
     pub(super) fn preview_worker(&self, id: &str) -> bool {
         self.dspine_worker(id)
             || self.q4_worker(id)
-            || matches!(self, Self::Aliases(r) if matches!(r.get(id), Some(aliases::Route::Glimmer { .. } | aliases::Route::Gemma4 { .. })))
+            || matches!(self, Self::Aliases(r) if matches!(r.get(id), Some(aliases::Route::Glimmer { .. } | aliases::Route::Gemma4 { .. } | aliases::Route::Inkling2 { .. })))
     }
 
     // A Direct lane verifies a drafted block against the actual target picks, row by row and
     // in order: the request's own picker applies its penalties, bias and grammar to each row
     // and records the row's log probabilities. So such a request keeps the drafter.
-    // (of the batched lanes only Qwen4's take one, and Inkling 2 has none)
+    // (of the batched lanes only Qwen4's take one)
     // TODO(rusty-bends-overhaul): a route is listed only when a block stops at the first pick
     // that differs from its draft, so a host-picked stream equals its K=0 stream.
     pub(super) fn verifies_host_picks(&self, id: &str) -> bool {
@@ -87,8 +87,8 @@ impl Comparison {
         match self {
             Self::DSpine { .. } | Self::Direct(_) => true,
             Self::Aliases(routes) => routes.get(id).is_some_and(|route| match route {
-                Route::Qwen4 { .. } | Route::Q4Batch { .. } | Route::DSpine { .. } | Route::Glimmer { .. } | Route::Gemma4 { .. } => true,
-                Route::Q3Batch { .. } | Route::Inkling2 { .. } | Route::Refused(_) => false,
+                Route::Qwen4 { .. } | Route::Q4Batch { .. } | Route::DSpine { .. } | Route::Glimmer { .. } | Route::Gemma4 { .. } | Route::Inkling2 { .. } => true,
+                Route::Q3Batch { .. } | Route::Refused(_) => false,
             }),
             Self::WaveSteps => false,
         }
@@ -155,6 +155,7 @@ fn shared(flag: &str) -> bool {
             | "--lazy"
             | "--verbose"
             | "--idle-park"
+            | "--exit-on-card-fault"
             | "--api-key"
             | "--loop-guard"
             | "--response-store"

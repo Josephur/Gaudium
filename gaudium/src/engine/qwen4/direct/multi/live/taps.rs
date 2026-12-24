@@ -16,7 +16,10 @@ const FILE: &str = "direct_rows_observe_gaudi2.o";
 const PLANES: u64 = LAYERS as u64 * CACHE_LINE;
 const OFFSETS: u64 = 256;
 const WIDTHS: [u64; 4] = [1, 2, 4, 8];
-pub(super) const BYTES: u64 = PLANES + WIDTHS.len() as u64 * OFFSETS;
+/// The most programs a width has: the one of the whole context, a front for every end of
+/// [`step_fronts`] and one that reads in place.
+const FORMS: u64 = 4;
+pub(super) const BYTES: u64 = PLANES + WIDTHS.len() as u64 * FORMS * OFFSETS;
 
 // TODO(rusty-bends-overhaul): the table is the whole route table of its width, and `offset_table`
 // keeps every offset inside it. The kernel reads no entry from 32,768 on.
@@ -74,70 +77,71 @@ fn offset_table(t: u64, offsets: &[u32], routes: u64) -> Result<[u8; OFFSETS as 
     Ok(bytes)
 }
 
-struct Projection {
-    programs: Vec<PreparedDag>,
+/// The kernel that takes the experts of a step's rows out of the route words its program published. Every program
+/// of a narrow width has words of its own, so each has its own launch: [`Pair::observer`].
+pub(super) struct Observation {
+    text: Vec<u8>,
+    handle: StagedKernel,
+    /// The experts of every layer, then an offset table for every program.
+    allocation: ResidentBuffer,
 }
-impl Projection {
-    fn bind(s: &mut Session<'_, '_>, dir: &Path, checkpoint: &Path) -> Result<(Self, Source)> {
+impl Observation {
+    fn bind(s: &mut Session<'_, '_>, dir: &Path) -> Result<Self> {
         let text = experts::object(dir, FILE)?;
-        let handle =
-            s.s.stage_kernel(&experts::checked(&text, FILE, kernel(1)?.spec)?)?;
+        let handle = s.s.stage_kernel(&experts::checked(&text, FILE, kernel(1)?.spec)?)?;
         let allocation = s.s.alloc_hbm(BYTES)?;
-        let planes = allocation.span().subspan(0, PLANES)?;
-        let mut programs = Vec::new();
-        for (i, t) in WIDTHS.into_iter().enumerate() {
-            s.lease.verify()?;
-            let pair = s
-                .pairs
-                .iter()
-                .find(|p| p.plan.rows == t)
-                .ok_or("missing observation plan")?;
-            let table = offset_table(t, &pair.published, pair.storage.bytes())?;
-            let off = PLANES + OFFSETS * i as u64;
-            s.s.upload_range(allocation, off, &table)?;
-            if s.s.download_range(allocation, off, OFFSETS)? != table {
-                return Err("observation offset mismatch".into());
-            }
-            let args = [
-                Tensor::dense(pair.storage.span(), &[u32::try_from(pair.storage.bytes() / 4)?])?,
-                Tensor::dense(allocation.span().subspan(off, 4 * LAYERS as u64)?, &[40])?,
-                Tensor::dense(planes, &[32, 40])?,
-            ];
-            let p = kernel(t)?;
-            let auth = experts::checked(&text, FILE, p.spec)?;
-            let dag = s.s.prepare_tiled_mixed_pipeline(|binder| {
-                let launch =
-                    binder.tpc_launch(handle, &auth, &args, p.scalars, p.space, Cache::Prefetch)?;
-                Ok(vec![Node {
-                    op: Operation::Tpc(launch),
-                    after: vec![],
-                }])
-            })?;
-            if dag.uses_compact_mme() || dag.increments() != 1 {
-                return Err("unexpected observer activation".into());
-            }
-            s.s.verify_program(&dag)?;
-            programs.push(dag);
+        Ok(Self { text, handle, allocation })
+    }
+
+    /// The launch for program `form` of the width of `t` rows (0: the one of [`Pair::programs`], then its
+    /// fronts), which publishes at the offsets `published` of `words`.
+    // TODO(rusty-bends-overhaul): no two programs of a load share an offset table.
+    pub(super) fn program(&self, s: &mut DagSession, t: u64, form: usize, words: ResidentBuffer, published: &[u32]) -> Result<PreparedDag> {
+        let off = table_at(t, form)?;
+        let table = offset_table(t, published, words.bytes())?;
+        s.upload_range(self.allocation, off, &table)?;
+        if s.download_range(self.allocation, off, OFFSETS)? != table {
+            return Err("observation offset mismatch".into());
         }
+        let args = [
+            Tensor::dense(words.span(), &[u32::try_from(words.bytes() / 4)?])?,
+            Tensor::dense(self.allocation.span().subspan(off, 4 * LAYERS as u64)?, &[40])?,
+            Tensor::dense(self.allocation.span().subspan(0, PLANES)?, &[32, 40])?,
+        ];
+        let p = kernel(t)?;
+        let auth = experts::checked(&self.text, FILE, p.spec)?;
+        let dag = s.prepare_tiled_mixed_pipeline(|binder| {
+            let launch = binder.tpc_launch(self.handle, &auth, &args, p.scalars, p.space, Cache::Prefetch)?;
+            Ok(vec![Node { op: Operation::Tpc(launch), after: vec![] }])
+        })?;
+        if dag.uses_compact_mme() || dag.increments() != 1 {
+            return Err("unexpected observer activation".into());
+        }
+        s.verify_program(&dag)?;
+        Ok(dag)
+    }
+
+    fn source(&self, s: &Session<'_, '_>, checkpoint: &Path) -> Result<Source> {
         let format = s.pairs.first().ok_or("missing observation plan")?.plan.weight_format();
         let planes = (0..LAYERS)
-            .map(|l| planes.subspan(l as u64 * CACHE_LINE, 64))
+            .map(|l| self.allocation.span().subspan(l as u64 * CACHE_LINE, 64))
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok((
-            Self { programs },
-            Source {
-                model: Observed::routed(checkpoint, format, LAYERS),
-                allocation,
-                planes,
-                max_rows: 1,
-            },
-        ))
+        Ok(Source { model: Observed::routed(checkpoint, format, LAYERS), allocation: self.allocation, planes, max_rows: 1 })
     }
+}
+
+/// Where the offset table of program `form` of the width of `t` rows lies.
+fn table_at(t: u64, form: usize) -> Result<u64> {
+    let width = WIDTHS.iter().position(|&w| w == t).ok_or("unobserved DFlash2 width")?;
+    if form as u64 >= FORMS {
+        return Err(format!("a step of {t} rows has more than {FORMS} programs to observe").into());
+    }
+    Ok(PLANES + OFFSETS * (width as u64 * FORMS + form as u64))
 }
 
 // TODO(rusty-bends-overhaul): the target keeps every activation until
 // the next step. Readouts name whole planes, never a parity-swapped state.
-fn stable(b: &RowsBindings<'_>, name: &str) -> Result<Span> {
+pub(super) fn stable(b: &RowsBindings<'_>, name: &str) -> Result<Span> {
     let a = b.tensor(name, false)?;
     if a != b.tensor(name, true)? {
         return Err(format!("unstable DFlash2 tap {name}").into());
@@ -194,7 +198,6 @@ impl TapSource for Rows<'_, '_> {
 
 pub(in crate::engine::qwen4::direct) struct Taps {
     active: Shared,
-    projections: Option<Projection>,
 }
 
 impl Resident<'_, '_> {
@@ -208,11 +211,18 @@ impl Resident<'_, '_> {
         let s = &mut self.session;
         let model = plan.model().clone();
         s.lease.verify()?;
-        let (projections, source) = if plan.observes() {
-            let (p, src) = Projection::bind(s, dir, checkpoint)?;
-            (Some(p), Some(src))
+        let source = if plan.observes() {
+            let watch = Observation::bind(s, dir)?;
+            for t in WIDTHS {
+                s.lease.verify()?;
+                let pair = s.pairs.iter_mut().find(|p| p.plan.rows == t).ok_or("missing observation plan")?;
+                pair.observer = Some(watch.program(s.s, t, 0, pair.storage, &pair.published)?);
+            }
+            let source = watch.source(s, checkpoint)?;
+            s.watch = Some(watch);
+            Some(source)
         } else {
-            (None, None)
+            None
         };
         let rows = Rows {
             pairs: &s.pairs,
@@ -220,10 +230,7 @@ impl Resident<'_, '_> {
             model: &model,
         };
         let active = Shared::bind(plan, &rows, s.s, verified, source)?;
-        Ok(Taps {
-            active,
-            projections,
-        })
+        Ok(Taps { active })
     }
 }
 
@@ -255,10 +262,7 @@ impl Taps {
         start: Instant,
         overlap: bool,
     ) -> Result<Option<Delivery<'_>>> {
-        let i = WIDTHS
-            .iter()
-            .position(|&width| width == t as u64)
-            .ok_or("unsupported DFlash2 readout width")?;
+        let pair = s.pairs.iter().find(|p| p.plan.rows == t as u64 && WIDTHS.contains(&p.plan.rows)).ok_or("unsupported DFlash2 readout width")?;
         if pos.checked_add(t).is_none_or(|x| x > s.pairs[0].plan.max_ctx as usize) {
             return Err("bad DFlash2 readout prefix".into());
         }
@@ -277,11 +281,12 @@ impl Taps {
         if !defer {
             delivery.settle()?;
         }
-        if let Some(projection) = &self.projections {
+        if s.watch.is_some() {
+            let program = pair.observer(pos).ok_or("a reply step without its observation program")?;
             let observer = delivery.observer().ok_or("missing route observer")?;
             s.lease.verify()?;
             observer.invalidate(None);
-            let r = s.s.run(&projection.programs[i])?;
+            let r = s.s.run(program)?;
             if r.compute_increments != 1
                 || (r.mme_passthrough, r.mme_patched, r.mme_skipped) != (0, 0, 0)
             {
@@ -314,7 +319,7 @@ impl Taps {
         n: usize,
     ) -> Result<()> {
         if let Some(obs) = observer {
-            let (target, draft) = std::mem::take(
+            let [target, draft] = std::mem::take(
                 s.counters
                     .as_mut()
                     .ok_or("missing DFlash2 observation counters")?,
@@ -385,6 +390,18 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    /// Every program of a narrow width has an offset table of its own inside the allocation.
+    #[test]
+    fn every_program_of_a_width_has_its_own_offsets() {
+        for ctx in [8192, 32_768, 262_144, 1 << 20] {
+            assert!(1 + step_fronts(ctx).count() + 1 <= FORMS as usize, "{ctx}");
+        }
+        let mut at: Vec<u64> = WIDTHS.into_iter().flat_map(|t| (0..FORMS as usize).map(move |form| table_at(t, form).unwrap())).collect();
+        at.sort_unstable();
+        assert!(at[0] == PLANES && at.windows(2).all(|w| w[1] - w[0] == OFFSETS) && at.last().unwrap() + OFFSETS == BYTES);
+        assert!(table_at(1, FORMS as usize).is_err() && table_at(64, 0).is_err());
     }
 
     #[test]

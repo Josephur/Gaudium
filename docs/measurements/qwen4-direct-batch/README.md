@@ -123,7 +123,7 @@ Physical engine utilization and HBM transaction counters were unavailable.
 ## Optional 128-row prompt steps
 
 Use `--q4-direct-batch --lanes 1 --q4-prompt-128` and the matching
-`direct_rows_group_wide_gaudi2.o` object. This is a greedy BF16 target
+`direct_rows_place_gaudi2.o` object. This is a greedy BF16 target
 path for Qwen4-35B-A3B. It runs 128 consecutive real positions, commits
 the FP32 GDN and convolution state at the exact final position, then
 uses eight-row and single-row replay steps for the tail. It never adds
@@ -356,6 +356,9 @@ cache), scratch 5.56, other 0.19. 95.25 GiB were free before the load. The
 device process peaked at 3.3 GiB of host memory. HBM traffic was not measured.
 
 ### Block recurrence
+
+(This form is gone. Its result depended on the size of the steps. The recurrence of
+`docs/qwen4-direct-prefill-gdn.md` replaced it, and `GAUDIUM_Q4_DIRECT_BLOCK_GDN` with it.)
 
 The prompt numbers above were taken with the row form of the
 DeltaNet recurrence. A load whose 32- and 64-row steps commit their state

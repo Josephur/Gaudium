@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 // Digest of the ordered TPC text pins and little-endian worker counts.
 // A new program, worker grid or text requires rechecking the placements.
 const VISITS: [u8; 48] = super::super::abi::pin(
-    "eecca986fe9468b7311577ec31b968fec79b78c9191dd8540f726bf198355fffb3fc62b63682677358ae8a00150d0059",
+    "fe4fd415ac518a5c4ed65423718535ec7c4bb7b2b0c22e44eac029c614a72c4a8bb73522b8b4053b8b3de6591e7187b4",
 );
 
 fn visits(g: &Graph<'_>) -> Result<Vec<(&'static str, u32)>> {

@@ -100,6 +100,11 @@ impl LaneHub {
         true
     }
 
+    /// The lanes of model `idx` are gone with their engine; its line stays, and so does its session.
+    pub fn engine_gone(&self, idx: usize) {
+        self.mu.lock().unwrap()[idx].view.iter_mut().for_each(|v| *v = LaneView::free());
+    }
+
     /// Sets (or clears, `None`) the profile reader of model `idx`'s running session.
     pub fn set_profile(&self, idx: usize, profile: Option<crate::live_report::ProfileHandle>) {
         self.mu.lock().unwrap()[idx].profile = profile;
@@ -139,6 +144,7 @@ impl LaneHub {
             shown: None,
             ended: false,
             yielded: false,
+            taken: false,
             on_lanes: None,
             blocks: None,
             on_admit: None,
@@ -180,6 +186,8 @@ pub(super) struct HubFeed<'a> {
     /// The feed stopped the session to hand the card's turn back (`FeedHead::End` with requests
     /// still queued): the session's driver waits for its next turn and serves them then.
     pub yielded: bool,
+    /// The session took a request.
+    pub taken: bool,
     /// Called after the lanes changed, outside the queue's lock: the busy lanes.
     pub on_lanes: Option<Box<dyn FnMut(u64) + 'a>>,
     /// Would admitting a request that arrived then pass over a waiter for the card whose turn is
@@ -239,6 +247,7 @@ impl LaneFeed for HubFeed<'_> {
         let shown = self.shown.take();
         let same = |j: &LaneJob| shown.as_ref().is_none_or(|s| Arc::ptr_eq(s, &j.cancel));
         let (since, job) = self.hub.mu.lock().unwrap()[self.idx].queue.pop_front_if(|(_, j)| same(j))?;
+        self.taken = true;
         if let Some(f) = self.on_admit.as_mut() {
             f(since);
         }

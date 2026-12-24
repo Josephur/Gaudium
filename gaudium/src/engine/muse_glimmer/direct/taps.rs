@@ -68,7 +68,7 @@ pub(super) fn plan(
     profile: bool,
 ) -> Result<Option<DirectPlan>, String> {
     let plan = DirectPlan::new(model(), max_ctx, 1, probes)?;
-    shared::direct::stock::require_profile(plan.is_some(), profile)?;
+    shared::direct::stock::require_profile(plan.as_ref(), profile, "--direct-nic")?;
     Ok(plan)
 }
 
@@ -83,7 +83,7 @@ pub(super) fn plan_lanes(
 ) -> Result<Option<DirectPlan>, String> {
     let model = TapModel { kv_chunk: key_rows, ..model() };
     let plan = DirectPlan::for_lanes(model, max_ctx, Lanes { count: lanes, rows: lanes }, probes)?;
-    shared::direct::stock::require_profile(plan.is_some(), profile)?;
+    shared::direct::stock::require_profile(plan.as_ref(), profile, "--direct-nic")?;
     Ok(plan)
 }
 

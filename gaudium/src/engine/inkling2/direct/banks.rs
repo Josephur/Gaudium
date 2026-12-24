@@ -35,7 +35,7 @@ pub(crate) fn graph(d: &IkDims, layer: usize) -> Result<Lowered, String> {
             l.buffers.push(Buffer { name, bytes, persistent: true });
             l.buffers.len() - 1
         });
-        Ok(Operand { buffer, dims, bytes, dtype })
+        Ok(Operand { buffer, offset: 0, dims, bytes, dtype })
     };
     let p = u64::from(PIECES);
     let mut ops = vec![];

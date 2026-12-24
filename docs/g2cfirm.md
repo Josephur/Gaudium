@@ -150,6 +150,19 @@ observatory need the Gaudium NIC image in that directory as well (a
 `--q4-direct-nic` profile has both), beside `--direct-nic` for the server.
 Without the NIC image this model runs without them.
 
+Inkling 2 Mini (`--ik2-direct`) needs the same profile, and runs with or
+without the NIC image in it. With several lanes it prepares steps for each lane
+and for all of them, which takes more than the 128 MiB of commands of that
+configuration. The server then gives its worker 224 MiB, at the cost of 96 MiB
+of HBM. For a profile with the NIC image it makes a private copy in the
+directory for temporary files, with the same checked images and the larger
+command area. The worker checks the copy like any other profile, and the server
+removes it when the worker has ended (a server that is killed leaves it, as
+`gaudium-wide-*`). For a profile without the NIC image, put
+the SDK's configuration with the larger area beside it as `config-wide.json`.
+Without that file such a load prepares its programs again more often and is
+slower.
+
 Past the first 3,072 positions a step of this model (one row, or the eight
 rows that verify a DFlash2 block) is two programs:
 the whole step with its attention over the first groups of 16,384 positions,
@@ -188,14 +201,16 @@ there is no listener.
 ### Isolating prefill from decode
 
 Use `--q4-save-prefill` with greedy BF16 text generation on Wave MME or
-Direct. Use `--q4-resume-prefill` in a new process on either backend.
+Direct. Use `--q4-resume-prefill` in a new process on the same backend.
+Wave and Direct keep the recurrent state in different forms, so neither
+finds an archive of the other.
 Both need Qwen4-35B-A3B, K = 0, a single lane and context 4,096. Keep the
 checkpoint, prompt IDs and sampling parameters fixed. Save each distinct
 prompt once per directory. Use a separate directory per source backend.
 
-For example, append `--q4-save-prefill "$STATE"` to the Direct command
-above. After it releases its lease, rerun the same prompt on Wave with a
-fresh lease and its usual runtime environment.
+For example, append `--q4-save-prefill "$STATE"` to the Wave command.
+After it releases its lease, restore the same prompt with a fresh lease
+and its usual runtime environment.
 
 ```sh
 gaudium --mme-firmware "$MME" --mme-buckets-v2 --generate \
@@ -548,6 +563,11 @@ before selecting the maximum.
   full row otherwise. A mismatch ends the block, as for sampling.
 * Forced tokens and log probabilities use K=0.
   Set `gaudium_method` to `"0"` to disable speculation explicitly.
+  With several lanes, leave drafting on for chats and mixed traffic: it writes more tokens in total
+  while the lanes stay busy. Turn it off for a job that fills every lane at once with replies of
+  equal length and then waits for all of them. Drafted lanes finish at different times, so the last
+  replies share a step that is half empty: eight replies of 400 tokens on eight lanes were done 6 to
+  8 % sooner without drafts in BF16, and about 10 % in FP8. The tokens are the same either way.
   The prompt is read [in blocks](measurements/qwen4-direct-prompt/README.md)
   at K=0 too. The available prompt widths depend on the context plan.
 * Radar and probes are optional. A probe file for this ID overrides the

@@ -56,10 +56,11 @@ impl Resident<'_, '_> {
             let mut pass = || -> Result<()> {
                 while lane.pos < end {
                     let (input, n) = tile(&widths, &prompt[lane.pos..end])?;
-                    let (reply, committed) = s.step_with(&mut lane, &input, None, Some(n), None)?;
+                    let reply = s.step_with(&mut lane, &input, None, Some(n), None)?;
                     measure(cal, s, sites.get(&input.len()).ok_or("a calibration tile without sites")?, n, &reply.running)?;
-                    lane.advance(&input, n, committed)?;
-                    s.settle(&mut lane, input.len(), committed)?;
+                    s.soil();
+                    lane.advance(&input, n)?;
+                    s.settle(&mut lane, input.len())?;
                 }
                 s.live.prefill_progress(end as u64);
                 Ok(())

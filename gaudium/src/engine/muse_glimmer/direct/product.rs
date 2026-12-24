@@ -1,7 +1,7 @@
 //! Strict MME GEMM planner for Muse Glimmer 1.5 30B (BF16 weights in [N, K] checkpoint layout).
 //! Only accepts Muse Glimmer's verified dense and attention matrix shapes.
 use super::{
-    Error, Result, HEAD_DIM, HIDDEN, INTER, KV_CHUNK, N_KV_HEADS, PF_SWA_M_ATTN, PREFILL_ROWS,
+    head_columns, Error, Result, HEAD_BLOCK, HEAD_BLOCKS, HEAD_DIM, HIDDEN, INTER, KV_CHUNK, N_KV_HEADS, PF_MLP_BLOCK, PF_SWA_M_ATTN, PREFILL_ROWS,
     PV_CHUNK, Q_DIM, SWA_RING, VOCAB_PAD,
 };
 use g2cf_exec::{
@@ -36,6 +36,9 @@ pub(super) struct Dense {
     pub(super) n: u32,
     pub(super) batches: u32,
 }
+
+/// The columns of the last block of a readout.
+const HEAD_LAST: u32 = head_columns(HEAD_BLOCKS - 1);
 
 fn size(x: u32, y: u32, elem: u32) -> Result<u64> {
     u64::from(x)
@@ -155,9 +158,9 @@ impl Dense {
                     (HIDDEN, Q_DIM)          // q_proj, gate_proj: [4096, 6656]
                         | (HIDDEN, 512)      // kv_proj (packed k+v): [512, 6656]
                         | (Q_DIM, HIDDEN)    // o_proj: [6656, 4096]
-                        | (HIDDEN, INTER)    // mlp.gate_proj, mlp.up_proj: [19968, 6656]
+                        | (HIDDEN, INTER | PF_MLP_BLOCK) // mlp.gate_proj, mlp.up_proj: [19968, 6656] and a block of its columns
                         | (INTER, HIDDEN)    // mlp.down_proj: [6656, 19968]
-                        | (HIDDEN, VOCAB_PAD) // lm_head (padded 202048 -> 202240): [202240, 6656]
+                        | (HIDDEN, VOCAB_PAD | HEAD_BLOCK | HEAD_LAST) // lm_head (padded 202048 -> 202240): [202240, 6656], and a block of its columns
                 );
                 if !ok {
                     return Err(
@@ -167,13 +170,14 @@ impl Dense {
             }
             Format::Fp8Nk => {
                 // TODO(rusty-bends-overhaul): FP8 projections cover exactly the target's
-                // dense matrices (never the BF16 readout) at 1..=64 or PREFILL_ROWS rows.
+                // dense matrices (never the BF16 readout) at 1..=64 or PREFILL_ROWS rows, and blocks of
+                // PF_MLP_BLOCK columns of the MLP's.
                 if self.batches != 1 || (!(1..=64).contains(&self.m) && self.m != PREFILL_ROWS) {
                     return Err(format!("unsupported Muse Glimmer Fp8Nk shape {self:?}").into());
                 }
                 let ok = matches!(
                     (self.k, self.n),
-                    (HIDDEN, Q_DIM) | (HIDDEN, 512) | (Q_DIM, HIDDEN) | (HIDDEN, INTER) | (INTER, HIDDEN)
+                    (HIDDEN, Q_DIM) | (HIDDEN, 512) | (Q_DIM, HIDDEN) | (HIDDEN, INTER | PF_MLP_BLOCK) | (INTER, HIDDEN)
                 );
                 if !ok {
                     return Err(format!("unqualified Muse Glimmer FP8 matrix shape {self:?}").into());
@@ -192,7 +196,7 @@ impl Dense {
                         | (HIDDEN, INTER)             // mlp.gate/up: [19968, 6656]
                         | (INTER, HIDDEN)             // mlp.down: [6656, 19968]
                         | (HIDDEN, super::DG_KP)      // conv kernel_projection: [1664, 6656]
-                        | (HIDDEN, VOCAB_PAD)         // shared lm_head readout
+                        | (HIDDEN, HEAD_BLOCK | HEAD_LAST) // a block of the shared lm_head's columns
                 );
                 if !ok {
                     return Err(format!("unqualified DFlash2 draft matrix shape {self:?}").into());
@@ -209,7 +213,7 @@ impl Dense {
                     (super::DG_Q_DIM, HIDDEN)
                         | (HIDDEN, INTER)
                         | (INTER, HIDDEN)
-                        | (HIDDEN, VOCAB_PAD)
+                        | (HIDDEN, HEAD_BLOCK | HEAD_LAST)
                 );
                 if !ok {
                     return Err(format!("unqualified DFlash2 FP8 draft shape {self:?}").into());
@@ -463,6 +467,20 @@ mod tests {
         assert!(Dense::fp8_nk(65, HIDDEN, Q_DIM).bytes().is_err());
     }
 
+    /// The blocks of a readout are the tiles that one product of the whole vocabulary has at 16 rows or fewer.
+    #[test]
+    fn the_head_blocks_take_no_more_tiles_than_one_product() {
+        let tiles = |d: Dense| match d.products(reserve(d)).unwrap()[..] {
+            [Operation::Gemm(g)] => g.tile_count(),
+            _ => panic!("expected one product of {d:?}"),
+        };
+        for m in [1, 16] {
+            let blocks: u32 = (0..HEAD_BLOCKS).map(|j| tiles(Dense::bf16_nk(m, HIDDEN, head_columns(j)))).sum();
+            assert_eq!(blocks, tiles(Dense::bf16_nk(m, HIDDEN, VOCAB_PAD)), "{m} rows");
+        }
+        assert_eq!(tiles(Dense::draft_nk(16, HIDDEN, HEAD_BLOCK)), 1);
+    }
+
     #[test]
     fn block_and_draft_shapes_build_valid_mme_descriptors() {
         for (k, n) in [
@@ -501,7 +519,8 @@ mod tests {
             (super::super::DG_Q_DIM, HIDDEN),
             (HIDDEN, INTER),
             (INTER, HIDDEN),
-            (HIDDEN, VOCAB_PAD),
+            (HIDDEN, HEAD_BLOCK),
+            (HIDDEN, HEAD_LAST),
         ] {
             let d = Dense::draft_fp8_nk(16, k, n);
             let ops = d.products(reserve(d)).unwrap_or_else(|e| panic!("{d:?}: {e}"));

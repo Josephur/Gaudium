@@ -28,6 +28,10 @@
 //  (tail and blocks >= nb excluded) as a block bitmap a scalar loop can scan in ascending block order: for the 2048-block group s,
 //  lane i (0..31) of vector {., s, t} holds blocks 2048 s + 64 i + k (bit k, k < 32) and lane 32 + i blocks 2048 s + 64 i + 32 + k.
 //  Written for the computed rows only (mode 0 rows with nb > K), vectors s < ceil(nwr * 512 / 2048); qsel is unchanged.
+//  -DRANKS build (with -DBITMAP): + out2 ranks int32 {64, NBW, T}, beside every word of qbm what the words before it (in block order) hold:
+//  the selected blocks in the low half, in the high half the GROUPS, the pairs of blocks (b, b + 16) of a word with one or both selected.
+//  -DSHORT build: for rows of at most BPB blocks, without the search of longer ones. A kernel of more than 32 KiB takes twice as long to
+//  fetch, at every launch.
 #define WRA MkWrA(0b11, 0b11, 0b11, 0b11)
 #define MOVDG_ALL(a, s0, s1, s2, s3, inc) v_f32_mov_dual_group_all_b((a), 0xFFFFFFFF, s0, s1, s2, s3, WRA, (inc))
 #define MOVDG_ALLI(a, s0, s1, s2, s3) v_i32_mov_dual_group_all_b((a), 0xFFFFFFFF, s0, s1, s2, s3, WRA, (a))
@@ -131,7 +135,11 @@ __local__ short128 KV[NVV];
 #define TSTEP(x_, y_, s_, m_) { const int64 _y = (y_); const int64 _up = v_i32_shl_b(_y & (m_), s_), _dn = v_i32_shr_b(_y, s_) & (m_); \
         const int64 _bt = lane & (s_); x_ = v_i32_sel_eq_i32_b(_bt, 0, (x_ & (m_)) | _up, (x_ & ~(m_)) | _dn); }
 
-#ifdef BITMAP
+// lane l takes lane l - s_ of its eight, the first s_ lanes nothing
+#define LATER(x_, s_) v_i32_shuffle_b((x_), back##s_, 0, 0)
+#ifdef RANKS
+void main(tensor iss, tensor cursor, tensor cursor_big, tensor qsel, tensor qbm, tensor ranks, int coff, int mode, int nblk)
+#elif defined(BITMAP)
 void main(tensor iss, tensor cursor, tensor cursor_big, tensor qsel, tensor qbm, int coff, int mode, int nblk)
 #else
 void main(tensor iss, tensor cursor, tensor cursor_big, tensor qsel, int coff, int mode, int nblk)
@@ -148,6 +156,15 @@ void main(tensor iss, tensor cursor, tensor cursor_big, tensor qsel, int coff, i
     const uchar256 e8 = (lid8 >> 2) & 15, d8 = (lid8 >> 6) & 3, q8 = (d8 << 2) + (e8 >> 2);
     const uchar256 WPAT = ((q8 & 7) | ((q8 >> 3) << 5)) | 0x80;
     const int64 lsh = lane >> 4;
+#ifdef RANKS
+// lane l of eight takes lane l - s_ of the same eight. (A lane obeys the group bit of its neighbour l ^ 1: every pattern
+// here names one source group for all lanes of a group, the lanes that take nothing included.)
+// (all four bytes of a lane carry its pattern: the upper half of a lane follows the bytes above the first)
+#define BACK(s_) ({ const int64 _w = (lane & 7) - (s_); int64 _p = v_i32_shl_b(lane & 8, 2) | v_i32_sel_geq_i32_b(_w, 0, _w | 0x80, 0); \
+        _p = _p | v_i32_shl_b(_p, 8); _p = _p | v_i32_shl_b(_p, 16); *(const uchar256*)&_p; })
+    const uchar256 back1 = BACK(1), back2 = BACK(2), back4 = BACK(4);
+    const uchar256 mid = 0x87, top = 0xA7;   // lanes 7 and 15 of the 16
+#endif
     const short128 one16 = 1, zero16 = 0;
     const int64 one32 = 1, lane64 = 64 - lane;
     int5 zc = {0, 0, 0, 0, 0};
@@ -245,6 +262,7 @@ void main(tensor iss, tensor cursor, tensor cursor_big, tensor qsel, int coff, i
                 }
                 upto = at; ties = CAND;
             } else {
+#ifndef SHORT
             // VLM vectors in use, a multiple of 4 (the count loop's unroll; lanes past nb hold the sentinel)
             const int nvv = ((((nb + 127) >> 7) + 3) & ~3) < NVV ? ((((nb + 127) >> 7) + 3) & ~3) : NVV, nbv = nvv << 7;
             const int nbf = nb & ~63;                            // blocks in whole 64-block vectors
@@ -285,10 +303,16 @@ void main(tensor iss, tensor cursor, tensor cursor_big, tensor qsel, int coff, i
               for (int it = 0; it < nit3; ++it) { int64 _mid = _lo + ((_hi - _lo + 1) >> 1); float64 _cnt = TIECNT(0, (nb - 1) - _mid);
                   _lo = v_i32_sel_geq_f32_b(_cnt, kf3, _mid, _lo); _hi = v_i32_sel_geq_f32_b(_cnt, kf3, _hi, _mid - 1); }
               upto = (nb - 1) - _lo; ties = 0; }
+#else
+              tau = 0x7FFFFFFF; upto = -1;   // (never: the glue takes this build for at most BPB blocks)
+#endif
             }
         }
         const int nwr = ((hlim + 2047) >> 11) < NW ? ((hlim + 2047) >> 11) : NW;
         const int64 last = nb - 1;
+#ifdef RANKS
+        int64 before = 0;   // of the groups of words before g, every lane equal
+#endif
         for (int g = 0; 4 * g < nwr; ++g) {
             // the group's selected blocks, lane l bit j = block 2048 g + 64 j + l
             const int g0 = 2048 * g, jl = (nb - g0 + 63) >> 6, je = jl < 32 ? jl : 32;
@@ -310,6 +334,21 @@ void main(tensor iss, tensor cursor, tensor cursor_big, tensor qsel, int coff, i
                 TSTEP(x, v_i32_shuffle_b(x, P2, 0, x), 2, 0x33333333)
                 TSTEP(x, v_i32_shuffle_b(x, P1, 0, x), 1, 0x55555555)
                 int5 bc = {0, g, t, 0, 0}; v_i32_st_tnsr(bc, qbm, x);
+#ifdef RANKS
+                // y = the word's own two counts. Words 2 i and 2 i + 1 are lanes i and 32 + i: sum the pairs, then a running sum over i.
+                const int64 xp = (x | v_i32_shr_b(x, 16)) & 0xFFFF;
+                const uchar256 cb = v_i32_popcnt_b(x, SW_COUNT_ONES), cg = v_i32_popcnt_b(xp, SW_COUNT_ONES);
+                const int64 y = (*(const int64*)&cb & 0xFF) + v_i32_shl_b(*(const int64*)&cg & 0xFF, 16);
+                const int64 pair = y + MOVDG_ALLI(y, 2, 3, 0, 1);
+                int64 u = pair;
+                u = u + LATER(u, 1); u = u + LATER(u, 2); u = u + LATER(u, 4);
+                u = v_i32_sel_eq_i32_b(lane & 8, 0, u, u + v_i32_shuffle_b(u, mid, 0, u));
+                const int64 whole = v_i32_shuffle_b(u, top, 0, u);            // the sums of the 16 lanes: 0..15 and 16..31
+                const int64 other = MOVDG_ALLI(whole, 1, 0, 3, 2);
+                u = v_i32_sel_eq_i32_b(lane & 16, 0, u, u + other) - pair;
+                v_i32_st_tnsr(bc, ranks, before + v_i32_sel_less_i32_b(lane, 32, u, u + MOVDG_ALLI(y, 2, 3, 0, 1)));
+                before = before + (whole + other);
+#endif
             }
 #endif
             // its 4 mask words: block 512 w + 16 k + q is bit k of the lanes 4 q .. 4 q + 3, and here bit k / 4 of byte w & 3 of lane

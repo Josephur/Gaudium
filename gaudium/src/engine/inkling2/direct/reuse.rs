@@ -10,15 +10,15 @@
 //!
 //! Which buffers those are, and how large, is the load's own plan's: no count, width or tile is
 //! stated here.
-use super::plan::{Plan, MIN_TILE};
+use super::plan::{self, class, Class, Place, Plan, MIN_TILE};
 use crate::engine::direct_files::{self, Contents, Disk};
-use crate::engine::direct_host::SavedRows;
+use crate::engine::direct_host::{LaneRows, SavedRows};
 use crate::engine::direct_prefix::{self, Compact, Kept, Rows, Snapshots};
-use crate::engine::inkling2::{is_hist_name, is_kv_name, IkDims};
+use crate::engine::inkling2::IkDims;
 use crate::engine::qwen3::park_tier::ParkReport;
 use crate::engine::qwen3::prefix_cache::{Plan as Reused, PrefixCache, PrefixStats};
 use crate::engine::EngineConfig;
-use crate::prompt_store::{Key, Store, FLAG_DIR};
+use crate::prompt_store::{Config, Key, Store, FLAG_DIR};
 use g2cf_exec::arena::{Arena, Span};
 use g2cf_exec::runtime::dag::{DagSession, ResidentBuffer};
 use std::collections::BTreeMap;
@@ -54,22 +54,29 @@ pub(super) struct State {
     block: u64,
     interval: u64,
     fp8_experts: bool,
+    drafter: bool,
 }
 
 impl State {
-    /// The state of the load `plan` describes, whose buffers lie at `at`.
+    /// The state of the load `plan` describes, whose buffers lie at `at`: that of `place`, or of the
+    /// buffers the prompts are read on.
     // TODO(rusty-bends-overhaul): the live spans and the append-only caches are every K/V and
     // history buffer of the plan, each in exactly one of the two.
-    pub(super) fn of(d: &IkDims, plan: &Plan, at: &BTreeMap<String, Span>) -> Result<Self> {
+    pub(super) fn of(d: &IkDims, plan: &Plan, at: &BTreeMap<String, Span>, place: Option<Place>) -> Result<Self> {
         let (mut live, mut caches) = (vec![], vec![]);
-        for name in plan.buffers.keys().filter(|n| is_kv_name(n) || is_hist_name(n)) {
-            let span = *at.get(name).ok_or_else(|| format!("{WHAT}: {name} has no place"))?;
-            if is_kv_name(name) && !name.ends_with("ring") { &mut caches } else { &mut live }.push(span);
+        for name in plan.buffers.keys().filter(|n| plan::of(n).0 == place) {
+            let to = match class(d, name) {
+                Class::Cache | Class::Park => &mut caches,
+                Class::Ring => &mut live,
+                Class::Weight | Class::Act | Class::Kept => continue,
+            };
+            to.push(*at.get(name).ok_or_else(|| format!("{WHAT}: {name} has no place"))?);
         }
         let named = live.clone();
         live.sort_by_key(|s| s.address());
-        let rows = Rows { caches, chunks: super::plan::chunks(d, plan.max_ctx), chunk_rows: d.chunk, compact: None };
-        Ok(Self { live, named, group: interval(d, MIN_TILE), rows, heads: d.nkv, block: block(d), interval: interval(d, plan.tile), fp8_experts: d.fp8_banks })
+        let held = if let Some(Place::Shelf(_)) = place { plan.keep.rows } else { plan.max_ctx };
+        let rows = Rows { caches, chunks: plan::chunks(d, held), chunk_rows: d.chunk, compact: None };
+        Ok(Self { live, named, group: interval(d, MIN_TILE), rows, heads: d.nkv, block: block(d), interval: interval(d, plan.tile), fp8_experts: d.fp8_banks, drafter: d.drafter.is_some() })
     }
 
     /// The state before the card is opened: the sizes are the load's, the addresses are not.
@@ -79,7 +86,29 @@ impl State {
         let at = plan.buffers.iter().map(|(name, &bytes)| {
             Ok((name.clone(), arena.persistent(super::bind::up(bytes)?, super::bind::ALIGN).map_err(|e| e.to_string())?))
         });
-        Self::of(d, plan, &at.collect::<Result<_>>()?)
+        Self::of(d, plan, &at.collect::<Result<_>>()?, None)
+    }
+
+    /// The rows it appends to, and the rings and histories in the order of their names.
+    pub(super) fn parts(&self) -> (&Rows, &[Span]) {
+        (&self.rows, &self.named)
+    }
+
+    pub(super) fn interval(&self) -> u64 {
+        self.interval
+    }
+
+    /// Where a copy of the rings and histories that starts at `to` has each of them.
+    // TODO(rusty-bends-overhaul): the parts lie in `to` one behind the other, each as far from its start as
+    // the live one from the first.
+    pub(super) fn copied(&self, to: Span) -> Result<Vec<Span>> {
+        let first = self.live.first().ok_or("a model without state")?.address();
+        self.named.iter().map(|s| to.subspan(s.address() - first, s.bytes()).map_err(|e| e.to_string())).collect()
+    }
+
+    /// What host memory saves of a lane with this state, whose kept positions are `slots`.
+    pub(super) fn lane_rows(&self, slots: &[Span]) -> Result<LaneRows> {
+        Ok(LaneRows { rows: vec![self.saved()?], first: vec![], slots: slots.iter().map(|&s| self.copied(s)).collect::<Result<_>>()? })
     }
 
     /// Bytes of one kept position.
@@ -119,7 +148,7 @@ impl State {
     /// them.
     // TODO(rusty-bends-overhaul): loads of one checkpoint and tile write the same bytes for a prompt,
     // whatever their contexts.
-    fn contents(&self) -> Result<Contents> {
+    pub(super) fn contents(&self) -> Result<Contents> {
         Ok(Contents { rows: vec![self.saved()?], group: self.group, state: self.named.clone(), drafter: Vec::new() })
     }
 
@@ -135,16 +164,22 @@ impl State {
         }
         let made = || -> std::result::Result<Disk, Box<dyn std::error::Error>> {
             let of = self.contents()?;
-            let mut key = direct_files::identity("Inkling 2 Direct 1", &cfg.kernels_dir, &["GAUDIUM_DIRECT_", "GAUDIUM_IK_"], &cfg.model_dir)?;
-            key.extend([
-                ("prompt tiles", format!("{} rows, positions {} apart", plan.tile, self.interval)),
-                ("weights", if self.fp8_experts { "BF16, FP8 experts" } else { "as the checkpoint stores them" }.into()),
-                ("K/V", if self.block == 256 { "FP8" } else { "BF16" }.into()),
-                ("layout", of.layout()),
-            ]);
-            Disk::new(store, vec![Store::new(store, Key(key))], vec![hbm], of)
+            Disk::new(store, vec![self.store(store, &of, cfg, plan)?], vec![hbm], of)
         };
         made().map(Some).map_err(|e| format!("{WHAT} saved prompts: {e}"))
+    }
+
+    /// The files of a load with one lane or several, which write the same bytes for a prompt.
+    pub(super) fn store(&self, store: &Config, of: &Contents, cfg: &EngineConfig, plan: &Plan) -> std::result::Result<Store, Box<dyn std::error::Error>> {
+        let mut key = direct_files::identity("Inkling 2 Direct 1", &cfg.kernels_dir, &["GAUDIUM_DIRECT_", "GAUDIUM_IK_"], &cfg.model_dir)?;
+        key.extend([
+            ("prompt tiles", format!("{} rows, positions {} apart", plan.tile, self.interval)),
+            ("weights", if self.fp8_experts { "BF16, FP8 experts" } else { "as the checkpoint stores them" }.into()),
+            ("K/V", if self.block == 256 { "FP8" } else { "BF16" }.into()),
+            ("drafter", if self.drafter { "the checkpoint's" } else { "none" }.into()),
+            ("layout", of.layout()),
+        ]);
+        Ok(Store::new(store, Key(key)))
     }
 }
 
@@ -170,9 +205,7 @@ impl Prompts {
     /// result, where its first tile starts. `wanted`: it may start from an earlier prompt.
     pub(super) fn admit(&mut self, session: &mut DagSession, prompt: &[i32], wanted: bool, guard: Guard) -> Result<Reused> {
         // (a request that ended without a word may have left half a state)
-        if self.reading.is_some() {
-            self.failed();
-        }
+        self.dropped();
         let plan = self.kept.begin(session, prompt, &[], wanted, guard).map_err(|e| {
             self.kept.failed();
             format!("{WHAT}: start from a kept prompt: {e}")
@@ -190,10 +223,17 @@ impl Prompts {
             self.failed();
             return Err(format!("{WHAT}: keep the prompt up to row {to}: {e}"));
         }
-        if let Some((prompt, _)) = self.reading.take_if(|_| done) {
-            self.kept.finished(&prompt, &[], to);
+        if done {
+            self.whole(to);
         }
         Ok(())
+    }
+
+    /// The prompt is read to its last row, `rows`.
+    fn whole(&mut self, rows: u64) {
+        if let Some((prompt, _)) = self.reading.take() {
+            self.kept.finished(&prompt, &[], rows);
+        }
     }
 
     /// The request was cancelled, its tiles drained up to row `rows`: keeps them for the request
@@ -208,10 +248,18 @@ impl Prompts {
         })
     }
 
-    /// The request failed while its prompt was read: nothing of it is kept.
+    /// The request failed, while its prompt was read or behind it: nothing the lane holds is kept.
+    // TODO(rusty-bends-overhaul): the next request starts at row 0, wherever this one failed.
     pub(super) fn failed(&mut self) {
-        if self.reading.take().is_some() {
-            self.kept.failed();
+        self.reading = None;
+        self.kept.failed();
+    }
+
+    /// The lane is cleared, as it is before every request: a prompt that was not read to its end goes, and
+    /// one that was stays.
+    pub(super) fn dropped(&mut self) {
+        if self.reading.is_some() {
+            self.failed();
         }
     }
 
@@ -268,8 +316,8 @@ mod tests {
     #[test]
     fn a_file_is_the_same_for_every_context() {
         let of = |ctx| {
-            let (_, p, s) = load(ctx, MAX_TILE);
-            let names: Vec<String> = p.buffers.keys().filter(|n| is_hist_name(n) || is_kv_name(n) && n.ends_with("ring")).cloned().collect();
+            let (d, p, s) = load(ctx, MAX_TILE);
+            let names: Vec<String> = p.buffers.keys().filter(|n| class(&d, n) == Class::Ring).cloned().collect();
             let sizes: Vec<u64> = s.named.iter().map(|s| s.bytes()).collect();
             assert_eq!(sizes.len(), names.len());
             assert_eq!(s.interval % s.group, 0);
@@ -319,6 +367,31 @@ mod tests {
         cfg.park = Some(crate::prefix_park::Config { bytes: 8 << 30, rows: 5000, copy: Default::default() });
         let park = s.plan_kept(&cfg, base, None).unwrap().park.unwrap();
         assert_eq!((park.slot_rows() % s.rows.chunk_rows, park.state_bytes), (0, s.each()));
+    }
+
+    /// A request that fails behind its prompt, as one with scores that are not finite does, leaves nothing
+    /// to go on from. Clearing the lane between two requests keeps a prompt that was read.
+    #[test]
+    fn a_request_that_fails_behind_its_prompt_keeps_none_of_it() {
+        let prompt: Vec<i32> = (0..1000).collect();
+        let half = || {
+            let mut kept = Snapshots::of_table(PrefixCache::new(256, 2, 64, true, 0));
+            assert_eq!(kept.table().plan(&prompt, &[], true, false).resume, 0);
+            Prompts { kept, interval: 256, reading: Some((prompt.clone(), Reused::default())) }
+        };
+        // the row a later request with this prompt starts at, behind what `ends` the first one
+        let starts = |whole: bool, ends: fn(&mut Prompts)| {
+            let mut p = half();
+            if whole {
+                p.whole(1000);
+            }
+            ends(&mut p);
+            assert!(p.reading.is_none());
+            p.kept.table().peek(&prompt, &[], true, false).resume
+        };
+        assert_eq!(starts(true, Prompts::dropped), 768);
+        assert_eq!(starts(true, Prompts::failed), 0);
+        assert_eq!([starts(false, Prompts::dropped), starts(false, Prompts::failed)], [0; 2]);
     }
 
     /// The copies of a kept position take few enough commands to prepare for several positions.

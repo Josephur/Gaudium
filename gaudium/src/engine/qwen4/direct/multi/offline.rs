@@ -63,9 +63,7 @@ impl Desk {
         let mut auth = lib.authenticate(rows::Rows::new(rows.min(8) as u32)?)?;
         let used = |name: &str| sections.iter().flat_map(|s| s.ops).any(|op| matches!(op, Work::Kernel(k, ..) if k.file == name));
         auth.retain(|&name, _| used(name));
-        for s in sections {
-            window::pack(s.ops, &auth)?;
-        }
+        window::pack(sections.iter().flat_map(|s| s.ops), &auth)?;
         let mut code = BTreeMap::new();
         for name in auth.keys() {
             code.insert(*name, self.programs.persistent(KERNEL_BYTES, KERNEL_BYTES)?);
@@ -101,6 +99,11 @@ impl Desk {
                 let n = all.len();
                 if n == 0 {
                     return Ok((0, 0, 0));
+                }
+                if !section.reuse.is_empty() {
+                    let ready = Dag::with_tiled_reuse(all, &buffers, &section.reuse).map_err(|e| format!("dependencies of {}: {e}", section.labels[0]))?;
+                    let pages = Dag::tiled_window_pages(&ready, &section.reuse, 128).map_err(|e| format!("windows of {}: {e}", section.labels[0]))?;
+                    return Ok((pages, n, 0));
                 }
                 let ready = Dag::with_tiled_dependencies(all, &buffers)
                     .map_err(|e| format!("dependencies of {} to {}: {e}", section.labels[0], section.labels[n - 1]))?;

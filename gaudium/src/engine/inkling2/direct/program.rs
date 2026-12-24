@@ -171,34 +171,53 @@ pub(crate) fn plain(l: &Lowered, spans: &[Span]) -> Result<Vec<Program>, String>
     cut(l, spans, PLAIN_COMPLETIONS, |op, size| size.completions(op) as usize)
 }
 
-/// The operations of `l` in order, in as few programs as hold at most `limit` of `cost` each (an
-/// operation that alone has more is one), cut before an operation that writes a buffer the program
-/// touched before.
+/// Whether a program may begin at each operation of `l`: not among the operations that write the
+/// parts of an intermediate a later one reads as a whole. The DAG constructor takes such a read
+/// only with all of its writers in the program or none.
+fn whole(l: &Lowered) -> Vec<bool> {
+    let mut writers: Vec<Vec<(usize, &lower::Operand)>> = vec![Vec::new(); l.buffers.len()];
+    let mut may = vec![true; l.ops.len()];
+    for (i, op) in l.ops.iter().enumerate() {
+        for v in op.inputs.iter().filter(|v| !l.buffers[v.buffer].persistent) {
+            let mut parts = writers[v.buffer].iter().filter(|(_, o)| o.meets(v)).map(|w| w.0);
+            if let Some(first) = parts.next() {
+                may[first + 1..=parts.last().unwrap_or(first)].fill(false);
+            }
+        }
+        op.outputs.iter().for_each(|v| writers[v.buffer].push((i, v)));
+    }
+    may
+}
+
+/// The operations of `l` in order, in few programs of at most `limit` of `cost` each (an operation
+/// that alone has more is one), cut before an operation that writes bytes the program touched
+/// before, and where [`whole`] allows it.
 // TODO(rusty-bends-overhaul): the ranges partition 0..l.ops.len() in order, and no operation of a
 // program writes a byte an earlier operation of the program read or wrote.
 fn cut(l: &Lowered, spans: &[Span], limit: usize, cost: impl Fn(&Op, Size) -> usize) -> Result<Vec<Program>, String> {
+    let sizes = l.ops.iter().map(|op| Size::of(op, spans)).collect::<Result<Vec<_>, _>>()?;
+    if let Some((op, size)) = l.ops.iter().zip(&sizes).find(|(_, size)| size.nodes > MAX_NODES) {
+        return Err(format!("{}: {} products exceed one program", op.node, size.nodes));
+    }
+    let may = whole(l);
     let mut out: Vec<Program> = Vec::new();
-    let mut spent = 0;
-    let mut touched = vec![false; l.buffers.len()];
-    for (i, op) in l.ops.iter().enumerate() {
-        let size = Size::of(op, spans)?;
-        if size.nodes > MAX_NODES {
-            return Err(format!("{}: {} products exceed one program", op.node, size.nodes));
-        }
-        let c = cost(op, size);
-        let rewrites = op.outputs.iter().any(|v| touched[v.buffer]);
-        match out.last_mut() {
-            Some(p) if spent + c <= limit && !rewrites => {
-                *p = Program { ops: p.ops.start..i + 1, nodes: p.nodes + size.nodes };
-                spent += c;
+    let mut touched: Vec<Vec<&lower::Operand>> = vec![Vec::new(); l.buffers.len()];
+    let mut start = 0;
+    while start < l.ops.len() {
+        touched.iter_mut().for_each(Vec::clear);
+        let (mut end, mut spent) = (start, 0);
+        while let Some(op) = l.ops.get(end) {
+            spent += cost(op, sizes[end]);
+            let rewrites = op.outputs.iter().any(|v| touched[v.buffer].iter().any(|o| o.meets(v)));
+            if end > start && (spent > limit || rewrites) {
+                end = (start + 1..=end).rev().find(|&at| may[at]).unwrap_or(end);
+                break;
             }
-            _ => {
-                out.push(Program { ops: i..i + 1, nodes: size.nodes });
-                spent = c;
-                touched.fill(false);
-            }
+            op.inputs.iter().chain(&op.outputs).for_each(|v| touched[v.buffer].push(v));
+            end += 1;
         }
-        op.inputs.iter().chain(&op.outputs).for_each(|v| touched[v.buffer] = true);
+        out.push(Program { ops: start..end, nodes: sizes[start..end].iter().map(|s| s.nodes).sum() });
+        start = end;
     }
     Ok(out)
 }
@@ -208,7 +227,7 @@ fn cut(l: &Lowered, spans: &[Span], limit: usize, cost: impl Fn(&Op, Size) -> us
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Words {
     storage: Span,
-    table: u64,
+    pub table: u64,
 }
 
 /// The matrix descriptors of program `p` and the place of its route words, if it routes experts.
@@ -294,7 +313,7 @@ mod tests {
     use g2cf_exec::arena::Arena;
 
     fn operand(buffer: usize, bytes: u64) -> Operand {
-        Operand { buffer, dims: vec![bytes / 2], bytes, dtype: SynDataType::Bf16 }
+        Operand { buffer, offset: 0, dims: vec![bytes / 2], bytes, dtype: SynDataType::Bf16 }
     }
 
     fn product(x: usize, w: usize, y: usize, m: u32) -> Op {
@@ -346,6 +365,28 @@ mod tests {
         for ps in [programs(&l, &spans).unwrap(), plain(&l, &spans).unwrap()] {
             assert_eq!(ps.iter().map(|p| p.ops.clone()).collect::<Vec<_>>(), [0..2, 2..4]);
         }
+    }
+
+    /// The parts of an intermediate that is read as a whole are written in one program.
+    #[test]
+    fn a_program_does_not_end_between_the_writers_of_one_tensor() {
+        let buf = |n: &str, bytes, persistent| Buffer { name: n.into(), bytes, persistent };
+        let half = 2 * 64 * 4;
+        let part = |i: u64| {
+            let mut op = product(0, 1, 2, 4);
+            op.outputs[0].offset = i * half;
+            op
+        };
+        let mut l = Lowered {
+            buffers: vec![buf("x", half, true), buf("w", 2 * 64 * 64, true), buf("y", 2 * half, false), buf("z", 2 * half, true), buf("v", half, true)],
+            ops: vec![product(0, 1, 4, 4), part(0), part(1), product(2, 1, 3, 8)],
+            ..Default::default()
+        };
+        let spans = bound(&l);
+        let ranges = |l: &Lowered| cut(l, &spans, 2, |_, size| size.nodes).unwrap().iter().map(|p| p.ops.clone()).collect::<Vec<_>>();
+        assert_eq!(ranges(&l), [0..1, 1..3, 3..4]);
+        l.buffers[2].persistent = true;
+        assert_eq!(ranges(&l), [0..2, 2..4]);
     }
 
     /// A run is complete with the program's plain products and nothing routed or skipped beside.

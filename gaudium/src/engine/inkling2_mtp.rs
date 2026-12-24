@@ -278,7 +278,12 @@ pub struct MtpGeom {
     /// Rows of the widest context pass (a prefill tile or a verify pass).
     pub ctx_rows: u64,
     pub max_ctx: u64,
+    /// Rows of one chunk of the global layers' caches, as the main model's.
+    pub chunk: u64,
     pub max_chunks: u64,
+    /// The block ends with the ids of the pass that checks it, `ids {block}`: the anchor and the
+    /// drafts, instead of `mt_drafts {1, block - 1}`.
+    pub checks: bool,
     /// Rows of the coarse rotary table.
     pub rope_hi: u64,
     pub vocab_in: u64,
@@ -308,7 +313,9 @@ impl MtpGeom {
             ring,
             ctx_rows,
             max_ctx,
-            max_chunks: max_ctx / IK_CHUNK,
+            chunk: d.chunk,
+            max_chunks: max_ctx.div_ceil(d.chunk),
+            checks: false,
             rope_hi: max_pos / ROPE_LO + 2,
             vocab_in: d.vocab_in,
             vocab_out: d.vocab_out,
@@ -365,17 +372,17 @@ pub(super) fn rope(gb: &mut GraphBuilder, g: &MtpGeom) -> (TensorId, TensorId) {
     )
 }
 
-/// A layer's context keys / values: a ring of `ring` slots, or the cache's first `nch` chunks.
-fn state(gb: &mut GraphBuilder, g: &MtpGeom, l: usize, nch: u64) -> (TensorId, TensorId, u64, u64) {
+/// A layer's context keys / values (of the stream `place`): a ring of `ring` slots, or the cache's first `nch` chunks.
+fn state(gb: &mut GraphBuilder, g: &MtpGeom, l: usize, nch: u64, place: &str) -> (TensorId, TensorId, u64, u64) {
     let (c, b, nx) = if g.c.local[l] {
         (g.ring, g.c.nkv, 1)
     } else {
-        (IK_CHUNK, g.c.nkv * nch, nch)
+        (g.chunk, g.c.nkv * nch, nch)
     };
     let dims = [DH, c, b];
     (
-        gb.get_or_add_persistent_tensor(format!("mts_L{l}_k"), SynDataType::Bf16, &dims),
-        gb.get_or_add_persistent_tensor(format!("mts_L{l}_v"), SynDataType::Bf16, &dims),
+        gb.get_or_add_persistent_tensor(format!("{place}mts_L{l}_k"), SynDataType::Bf16, &dims),
+        gb.get_or_add_persistent_tensor(format!("{place}mts_L{l}_v"), SynDataType::Bf16, &dims),
         c,
         nx,
     )
@@ -526,7 +533,7 @@ pub fn build_ctx_graph(g: &MtpGeom, t: u64, elf_hashes: &[(String, String)]) -> 
             &format!("mt_ckv{l}"),
         );
         let kn = gb.get_or_add_persistent_tensor(format!("mtw_L{l}_knc"), bf, &[DH]);
-        let (ks, vs, _, _) = state(&mut gb, g, l, g.max_chunks);
+        let (ks, vs, _, _) = state(&mut gb, g, l, g.max_chunks, "");
         gb.add_node(
             "gaudium_ik_dkv",
             format!("mt_kv{l}"),
@@ -538,48 +545,16 @@ pub fn build_ctx_graph(g: &MtpGeom, t: u64, elf_hashes: &[(String, String)]) -> 
     gb
 }
 
-/// One drafter layer over the block rows at positions `ctl[0] + row`.
-fn append_layer(
-    gb: &mut GraphBuilder,
-    g: &MtpGeom,
-    x: TensorId,
-    l: usize,
-    nch: u64,
-    ctl: TensorId,
-) -> TensorId {
+/// The attention of lane `j` of `lanes`: the `block` rows of its queries `q` and keys and values `kv`
+/// over its context and themselves -> `{heads, block}`.
+#[allow(clippy::too_many_arguments)]
+fn append_attention(gb: &mut GraphBuilder, g: &MtpGeom, q: TensorId, kv: TensorId, l: usize, nch: u64, ctl: TensorId, lanes: usize, j: usize) -> TensorId {
     let c = &g.c;
     let (bf, f32t) = (SynDataType::Bf16, SynDataType::Float);
     let t = c.block;
-    let p = format!("mt_L{l}_");
+    let p = ik_lane_pfx(lanes, j, &format!("mt_L{l}_"));
     let (hi, lo) = rope(gb, g);
-    let a = rms(
-        gb,
-        x,
-        &format!("mtw_L{l}_win"),
-        &format!("{p}a"),
-        c.hid,
-        t,
-        c.eps,
-    );
-    let q = layer_linear(
-        gb,
-        g,
-        a,
-        &format!("mtw_L{l}_Wq"),
-        MtpW::MtpWq,
-        t,
-        &format!("{p}q"),
-    );
-    let kv = layer_linear(
-        gb,
-        g,
-        a,
-        &format!("mtw_L{l}_Wkv"),
-        MtpW::MtpWkv,
-        t,
-        &format!("{p}kv"),
-    );
-    let (ks, vs, cs, nx) = state(gb, g, l, nch);
+    let (ks, vs, cs, nx) = state(gb, g, l, nch, &ik_lane_pfx(lanes, j, ""));
     let r = g.gq() * t;
     let qn = gb.get_or_add_persistent_tensor(format!("mtw_L{l}_qn"), bf, &[DH]);
     let kn = gb.get_or_add_persistent_tensor(format!("mtw_L{l}_kn"), bf, &[DH]);
@@ -618,7 +593,7 @@ fn append_layer(
     gb.op_batch_gemm(format!("{p}pv_ctx"), pc, vs, aoc, false, false);
     let aob = gb.add_persistent_tensor(format!("{p}aob"), f32t, &[DH, r, c.nkv]);
     gb.op_batch_gemm(format!("{p}pv_blk"), pb, vb, aob, false, false);
-    let core = gb.add_persistent_tensor(format!("{p}core"), bf, &[g.w_shape(MtpW::MtpWo).1, t]);
+    let core = ik_lane_part(gb, lanes, &format!("{p}core"), bf, &[g.w_shape(MtpW::MtpWo).1, t]);
     gb.add_node(
         "gaudium_ik_dcomb",
         format!("{p}comb"),
@@ -626,6 +601,56 @@ fn append_layer(
         &[core],
         &u32_params(&[t as u32]),
     );
+    core
+}
+
+/// One drafter layer over the block rows at positions `ctl[0] + row`.
+fn append_layer(
+    gb: &mut GraphBuilder,
+    g: &MtpGeom,
+    x: TensorId,
+    l: usize,
+    nch: u64,
+    ctls: &[TensorId],
+) -> TensorId {
+    let c = &g.c;
+    let bf = SynDataType::Bf16;
+    let lanes = ctls.len();
+    // the rows of a block, and of all lanes
+    let (own, t) = (c.block, c.block * lanes as u64);
+    let p = format!("mt_L{l}_");
+    let a = rms(
+        gb,
+        x,
+        &format!("mtw_L{l}_win"),
+        &format!("{p}a"),
+        c.hid,
+        t,
+        c.eps,
+    );
+    let q = layer_linear(
+        gb,
+        g,
+        a,
+        &format!("mtw_L{l}_Wq"),
+        MtpW::MtpWq,
+        t,
+        &format!("{p}q"),
+    );
+    let kv = layer_linear(
+        gb,
+        g,
+        a,
+        &format!("mtw_L{l}_Wkv"),
+        MtpW::MtpWkv,
+        t,
+        &format!("{p}kv"),
+    );
+    let (heads, kvw) = (g.w_shape(MtpW::MtpWo).1, g.w_shape(MtpW::MtpWkv).0);
+    let qs = ik_lane_rows(gb, q, bf, heads, own, lanes, &format!("{p}q"));
+    let kvs = ik_lane_rows(gb, kv, bf, kvw, own, lanes, &format!("{p}kv"));
+    let cores: Vec<TensorId> = (0..lanes).map(|j| append_attention(gb, g, qs[j], kvs[j], l, nch, ctls[j], lanes, j)).collect();
+    let core = ik_lanes_joined(gb, &cores, bf, heads, t, &format!("{p}core"));
     let o = layer_linear(
         gb,
         g,
@@ -686,7 +711,16 @@ fn append_layer(
 /// (global) and `mt_ctl[2]` (windowed) (the global layer reads `nch` chunks of its cache), the
 /// Markov context from column `mt_fidx` of `mt_c3` -> `mt_drafts {1, block - 1}`.
 pub fn build_block_graph(g: &MtpGeom, nch: u64, elf_hashes: &[(String, String)]) -> GraphBuilder {
-    build_block_graph_inner(g, nch, elf_hashes, false)
+    build_block_graph_inner(g, nch, elf_hashes, false, g.c.block - 1, 1)
+}
+
+/// [`build_block_graph`] up to its first `drafts` drafts: each takes a pass of the Markov head, and a
+/// step that checks fewer needs no more. The drafts there are stay the same. Of `lanes` streams each has
+/// its own words, states and drafts, named with its place (`s0_ids`); the rows of the other tensors are
+/// the streams' behind one another, so the matrix products read their weights once for all.
+// TODO(rusty-bends-overhaul): 1 <= drafts < block, and draft i depends on none behind it.
+pub fn build_short_block_graph(g: &MtpGeom, nch: u64, drafts: u64, lanes: usize) -> GraphBuilder {
+    build_block_graph_inner(g, nch, &[], false, drafts, lanes)
 }
 
 /// Coupled sampled variant `g_ikd_sblk_B{block}_...`: adds the head bias and softcap on card and
@@ -697,7 +731,7 @@ pub fn build_block_graph_samp(
     nch: u64,
     elf_hashes: &[(String, String)],
 ) -> GraphBuilder {
-    build_block_graph_inner(g, nch, elf_hashes, true)
+    build_block_graph_inner(g, nch, elf_hashes, true, g.c.block - 1, 1)
 }
 
 fn build_block_graph_inner(
@@ -705,13 +739,18 @@ fn build_block_graph_inner(
     nch: u64,
     elf_hashes: &[(String, String)],
     sampled: bool,
+    drafts_made: u64,
+    lanes: usize,
 ) -> GraphBuilder {
     let c = &g.c;
     let (bf, i32t) = (SynDataType::Bf16, SynDataType::Int32);
     let b = c.block;
+    // the rows of all lanes
+    let all = b * lanes as u64;
+    let pfx = |j: usize, name: &str| ik_lane_pfx(lanes, j, name);
     let mut gb = ik_graph(
         format!(
-            "g_ikd_{}{}_B{b}_C{nch}_R{}_X{}",
+            "g_ikd_{}{}_B{b}_C{nch}_R{}_X{}{}",
             if sampled { "sblk" } else { "blk" },
             match (g.fp8_layers, g.fp8_head) {
                 (true, true) => "_F8LH",
@@ -719,28 +758,51 @@ fn build_block_graph_inner(
                 _ => "",
             },
             g.ring,
-            g.ctx_rows
+            g.ctx_rows,
+            if lanes > 1 { format!("_S{lanes}") } else { String::new() }
         ),
         elf_hashes,
     );
     let any_fp8 = g.fp8_layers || g.fp8_head;
     gb.set_fp8_weights(any_fp8);
     gb.set_noreuse(any_fp8);
-    let anchor = gb.add_persistent_tensor("mt_anchor", i32t, &[1]);
-    let fidx = gb.add_persistent_tensor("mt_fidx", i32t, &[b]);
-    let ctl = gb.add_persistent_tensor("mt_ctl", i32t, &[8]);
+    // The rows of each stream the drafts come from: `used` from row `skip` on. (A whole block of one
+    // stream scores the anchor's row too.)
+    let made = drafts_made.min(b - 1);
+    let (skip, used) = if lanes == 1 && made == b - 1 { (0, b) } else { (1, made) };
+    let host = |gb: &mut GraphBuilder, name: &str, n: u64| -> Vec<TensorId> { (0..lanes).map(|j| gb.add_persistent_tensor(pfx(j, name), i32t, &[n])).collect() };
+    let anchors = host(&mut gb, "mt_anchor", 1);
+    let fidx = host(&mut gb, "mt_fidx", used);
+    let ctls = host(&mut gb, "mt_ctl", 8);
     // the anchor's normed embedding, then the mask rows
     let table = gb.get_or_add_persistent_tensor("embed", bf, &[c.hid, g.vocab_in]);
-    let e0 = gb.add_persistent_tensor("mt_e0", bf, &[c.hid, 1]);
-    gb.op_gather_bf16("mt_embed", table, anchor, e0, 1);
-    let x0 = rms(&mut gb, e0, "w_embed", "mt_x0", c.hid, 1, c.eps);
     let mask = gb.get_or_add_persistent_tensor("mtw_mask", bf, &[c.hid, b - 1]);
-    let mut x = gb.add_persistent_tensor("mt_x", bf, &[c.hid, b]);
-    gb.op_concat("mt_block_in", &[x0, mask], x, 1);
-    for l in 0..c.local.len() {
-        x = append_layer(&mut gb, g, x, l, nch, ctl);
+    let mut xs = Vec::with_capacity(lanes);
+    for (j, &anchor) in anchors.iter().enumerate() {
+        let e0 = gb.add_persistent_tensor(pfx(j, "mt_e0"), bf, &[c.hid, 1]);
+        gb.op_gather_bf16(pfx(j, "mt_embed"), table, anchor, e0, 1);
+        let x0 = rms(&mut gb, e0, "w_embed", &pfx(j, "mt_x0"), c.hid, 1, c.eps);
+        let x = ik_lane_part(&mut gb, lanes, &pfx(j, "mt_x"), bf, &[c.hid, b]);
+        gb.op_concat(pfx(j, "mt_block_in"), &[x0, mask], x, 1);
+        xs.push(x);
     }
-    let z = rms(&mut gb, x, "mtw_norm", "mt_z", c.hid, b, c.eps);
+    let mut x = ik_lanes_joined(&mut gb, &xs, bf, c.hid, all, "mt_x");
+    for l in 0..c.local.len() {
+        x = append_layer(&mut gb, g, x, l, nch, &ctls);
+    }
+    let scored = used * lanes as u64;
+    let z = if used == b {
+        rms(&mut gb, x, "mtw_norm", "mt_z", c.hid, b, c.eps)
+    } else {
+        let mut zs = Vec::with_capacity(lanes);
+        for (j, own) in ik_lane_rows(&mut gb, x, bf, c.hid, b, lanes, "mt_x_last").into_iter().enumerate() {
+            let at = pfx(j, "mt_x_used");
+            let parts: Vec<TensorId> = [skip, used, b - skip - used].iter().enumerate().filter(|p| *p.1 > 0).map(|(i, &n)| gb.add_intermediate(format!("{at}{i}"), bf, &[c.hid, n])).collect();
+            gb.op_split(format!("{at}_split"), own, &parts, 1);
+            zs.push(rms_as(&mut gb, parts[1], "mtw_norm", &pfx(j, "mt_z"), c.hid, used, c.eps, lanes == 1));
+        }
+        ik_lanes_joined(&mut gb, &zs, bf, c.hid, scored, "mt_z")
+    };
     let logits = mtp_linear(
         &mut gb,
         g.fp8_head,
@@ -748,96 +810,105 @@ fn build_block_graph_inner(
         if g.fp8_head { "mtw_W_head" } else { "W_head" },
         c.hid,
         g.vocab_pad,
-        b,
+        scored,
         "mt_logits",
     );
     // the Markov head's context row, beside every block row
-    let c3 = gb.get_or_add_persistent_tensor("mt_c3", bf, &[c.hid, g.ctx_rows]);
-    let fb = gb.add_persistent_tensor("mt_fb", bf, &[c.hid, b]);
-    gb.op_gather_bf16("mt_frnn", c3, fidx, fb, 1);
-    let zf = gb.add_persistent_tensor("mt_zf", bf, &[2 * c.hid, b]);
+    let mut fbs = Vec::with_capacity(lanes);
+    for (j, &fidx) in fidx.iter().enumerate() {
+        let c3 = gb.get_or_add_persistent_tensor(pfx(j, "mt_c3"), bf, &[c.hid, g.ctx_rows]);
+        let fb = ik_lane_part(&mut gb, lanes, &pfx(j, "mt_fb"), bf, &[c.hid, used]);
+        gb.op_gather_bf16(pfx(j, "mt_frnn"), c3, fidx, fb, 1);
+        fbs.push(fb);
+    }
+    let fb = ik_lanes_joined(&mut gb, &fbs, bf, c.hid, scored, "mt_fb");
+    let zf = gb.add_persistent_tensor("mt_zf", bf, &[2 * c.hid, scored]);
     gb.op_concat("mt_zf_cat", &[z, fb], zf, 0);
     let rk = c.rank;
-    let ctxp = ik_linear_f32(&mut gb, zf, "mtw_Wzf", 2 * c.hid, 3 * rk, b, "mt_ctxp");
+    let ctxp = ik_linear_f32(&mut gb, zf, "mtw_Wzf", 2 * c.hid, 3 * rk, scored, "mt_ctxp");
     let rb = gb.get_or_add_persistent_tensor("mtw_rnnb", SynDataType::Float, &[3 * rk]);
     let w1 = gb.get_or_add_persistent_tensor("mtw_w1", bf, &[rk, g.vocab_in]);
     let bfold = gb.get_or_add_persistent_tensor("mtw_bf", bf, &[g.vocab_pad]);
-    let mut s = gb.get_or_add_persistent_tensor("mtw_zero", bf, &[rk, 1]);
-    let mut prev = anchor;
-    let mut drafts = Vec::new();
-    for i in 1..b {
-        let w1p = gb.add_persistent_tensor(format!("mt_w1p{i}"), bf, &[rk, 1]);
-        gb.op_gather_bf16(format!("mt_w1g{i}"), w1, prev, w1p, 1);
-        let sw = gb.add_persistent_tensor(format!("mt_sw{i}"), bf, &[2 * rk, 1]);
-        gb.op_concat(format!("mt_sw_cat{i}"), &[s, w1p], sw, 0);
-        let swp = ik_linear_f32(
-            &mut gb,
-            sw,
-            "mtw_Wsw",
-            2 * rk,
-            3 * rk,
-            1,
-            &format!("mt_swp{i}"),
-        );
-        let sn = gb.add_persistent_tensor(format!("mt_s{i}"), bf, &[rk, 1]);
-        let lat = gb.add_persistent_tensor(format!("mt_lat{i}"), bf, &[rk, 1]);
-        gb.add_node(
-            "gaudium_ik_mstep",
-            format!("mt_step{i}"),
-            &[ctxp, swp, rb, s],
-            &[sn, lat],
-            &u32_params(&[i as u32]),
-        );
-        let bias = ik_linear(
-            &mut gb,
-            lat,
-            "mtw_fold",
-            rk,
-            g.vocab_pad,
-            1,
-            &format!("mt_bias{i}"),
-        );
-        let di = gb.add_persistent_tensor(format!("mt_d{i}"), i32t, &[1, 1]);
-        if sampled {
-            let cap_l = gb.add_intermediate(format!("mt_cap{i}"), bf, &[g.vocab_pad, 1]);
-            gb.add_node(
-                "gaudium_ik_mcap",
-                format!("mt_mcap{i}"),
-                &[logits, bias, bfold],
-                &[cap_l],
-                &u32_params(&[i as u32, g.vocab_out as u32, f32_bits(g.logit_softcap)]),
-            );
-            let at = crate::engine::sampler::SamplerAt {
-                base: ctl,
-                off: (i - 1) as u32,
-                role: 1,
-            };
-            let _ = crate::engine::sampler::append_sampler_as(
-                &mut gb,
-                cap_l,
-                g.vocab_pad,
-                1,
-                &at,
-                &format!("mt_ds{i}"),
-                crate::engine::sampler::SAMP_F,
-                crate::engine::sampler::SAMP_I,
-                Some(di),
-            );
-        } else {
-            gb.add_node(
-                "gaudium_ik_margmax",
-                format!("mt_argmax{i}"),
-                &[logits, bias, bfold],
-                &[di],
-                &u32_params(&[i as u32, g.vocab_out as u32]),
-            );
+    let zero = gb.get_or_add_persistent_tensor("mtw_zero", bf, &[rk, 1]);
+    let (mut s, mut prev) = (vec![zero; lanes], anchors.clone());
+    let mut drafts = vec![Vec::new(); lanes];
+    let n = lanes as u64;
+    for i in 1..=made {
+        let mut sws = Vec::with_capacity(lanes);
+        for j in 0..lanes {
+            let w1p = gb.add_persistent_tensor(pfx(j, &format!("mt_w1p{i}")), bf, &[rk, 1]);
+            gb.op_gather_bf16(pfx(j, &format!("mt_w1g{i}")), w1, prev[j], w1p, 1);
+            let sw = ik_lane_part(&mut gb, lanes, &pfx(j, &format!("mt_sw{i}")), bf, &[2 * rk, 1]);
+            gb.op_concat(pfx(j, &format!("mt_sw_cat{i}")), &[s[j], w1p], sw, 0);
+            sws.push(sw);
         }
-        prev = ik_view(&mut gb, di, &format!("mt_dv{i}"), i32t, &[1]);
-        s = sn;
-        drafts.push(di);
+        let sw = ik_lanes_joined(&mut gb, &sws, bf, 2 * rk, n, &format!("mt_sw{i}"));
+        let swp = ik_linear_f32(&mut gb, sw, "mtw_Wsw", 2 * rk, 3 * rk, n, &format!("mt_swp{i}"));
+        let swps = ik_lane_rows(&mut gb, swp, SynDataType::Float, 3 * rk, 1, lanes, &format!("mt_swp{i}"));
+        let mut lats = Vec::with_capacity(lanes);
+        for j in 0..lanes {
+            let sn = gb.add_persistent_tensor(pfx(j, &format!("mt_s{i}")), bf, &[rk, 1]);
+            let lat = ik_lane_part(&mut gb, lanes, &pfx(j, &format!("mt_lat{i}")), bf, &[rk, 1]);
+            let row = j as u64 * used + i - skip;
+            gb.add_node("gaudium_ik_mstep", pfx(j, &format!("mt_step{i}")), &[ctxp, swps[j], rb, s[j]], &[sn, lat], &u32_params(&[row as u32]));
+            s[j] = sn;
+            lats.push(lat);
+        }
+        let lat = ik_lanes_joined(&mut gb, &lats, bf, rk, n, &format!("mt_lat{i}"));
+        let bias = ik_linear(&mut gb, lat, "mtw_fold", rk, g.vocab_pad, n, &format!("mt_bias{i}"));
+        let biases = ik_lane_rows(&mut gb, bias, bf, g.vocab_pad, 1, lanes, &format!("mt_bias{i}"));
+        for j in 0..lanes {
+            let di = gb.add_persistent_tensor(pfx(j, &format!("mt_d{i}")), i32t, &[1, 1]);
+            let row = (j as u64 * used + i - skip) as u32;
+            if sampled {
+                let cap_l = gb.add_intermediate(format!("mt_cap{i}"), bf, &[g.vocab_pad, 1]);
+                gb.add_node(
+                    "gaudium_ik_mcap",
+                    format!("mt_mcap{i}"),
+                    &[logits, biases[j], bfold],
+                    &[cap_l],
+                    &u32_params(&[row, g.vocab_out as u32, f32_bits(g.logit_softcap)]),
+                );
+                let at = crate::engine::sampler::SamplerAt {
+                    base: ctls[j],
+                    off: (i - 1) as u32,
+                    role: 1,
+                };
+                let _ = crate::engine::sampler::append_sampler_as(
+                    &mut gb,
+                    cap_l,
+                    g.vocab_pad,
+                    1,
+                    &at,
+                    &format!("mt_ds{i}"),
+                    crate::engine::sampler::SAMP_F,
+                    crate::engine::sampler::SAMP_I,
+                    Some(di),
+                );
+            } else {
+                gb.add_node(
+                    "gaudium_ik_margmax",
+                    pfx(j, &format!("mt_argmax{i}")),
+                    &[logits, biases[j], bfold],
+                    &[di],
+                    &u32_params(&[row, g.vocab_out as u32]),
+                );
+            }
+            prev[j] = ik_view(&mut gb, di, &pfx(j, &format!("mt_dv{i}")), i32t, &[1]);
+            drafts[j].push(di);
+        }
+    }
+    if g.checks {
+        for (j, mut made) in drafts.into_iter().enumerate() {
+            // (the kernel joins a whole block: the last draft stands for those not made)
+            made.resize(b as usize - 1, prev[j]);
+            let ids = gb.add_persistent_tensor(pfx(j, "ids"), i32t, &[b]);
+            gb.op_concat(pfx(j, "mt_ids_cat"), &[&[anchors[j]][..], &made].concat(), ids, 1);
+        }
+        return gb;
     }
     let out = gb.add_persistent_tensor("mt_drafts", i32t, &[1, b - 1]);
-    gb.op_concat("mt_drafts_cat", &drafts, out, 1);
+    gb.op_concat("mt_drafts_cat", &drafts[0], out, 1);
     gb
 }
 
@@ -1248,7 +1319,8 @@ impl<'a> MtpPacker<'a> {
             .map(|&c| u16::from_le_bytes(c))
             .collect();
         drop(bf);
-        let (w8, scale, _) = quantize_rows_bf16(&vals, n, k, self.threads);
+        let (w8, scale, _) = quantize_rows_bf16(&vals, n, k, self.threads)
+            .map_err(|e| format!("drafter weight '{ckey}': {e}"))?;
         if let Some(dir) = &self.cache_dir {
             cache_store_fp8(dir, ckey, &w8, &scale)
                 .map_err(|e| format!("write drafter FP8 cache {}: {e}", dir.display()))?;
@@ -2078,10 +2150,10 @@ impl Inkling2Engine {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    const MTP_JSON: &str = r#"{"mtp_config": {"hidden_size": 2304, "num_hidden_layers": 3,
+    pub(in crate::engine::inkling2) const MTP_JSON: &str = r#"{"mtp_config": {"hidden_size": 2304, "num_hidden_layers": 3,
         "num_attention_heads": 24, "num_key_value_heads": 8, "head_dim": 128,
         "intermediate_size": 9216, "q_bias": false, "o_bias": false, "rms_norm_eps": 1e-06,
         "rope_theta": 1000000.0, "local_layer_ids": [0, 2], "sliding_window_size": 1024,

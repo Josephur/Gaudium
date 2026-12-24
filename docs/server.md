@@ -237,6 +237,11 @@ no token limit may generate to the end of the served context. The tokens that fi
 Gemma 4 masks them on the card, the others ban them in the request's pick, with the same tokens at
 K = 0 and with a drafter. The graph engines do not read the list.
 
+A sampler field no engine can sample with is a 400 that names the field and its range, for every model,
+before the request takes a lane: `temperature` is 0 (greedy) or above, `top_p` and `min_p` are from 0 to 1.
+`null`, and a negative `top_k` or `seed`, count as left out: the model's own `top_k`, a random `seed`.
+`top_k` 0 keeps every token.
+
 Extensions:
 
 | Field | Meaning |
@@ -332,7 +337,7 @@ Cumulative, in every streamed chunk and the final body:
 | `prompt_ms`, `prompt_per_second` | the engine's prefill time (its own clock, to the first token) |
 | `predicted_n`, `predicted_ms`, `predicted_per_second` | tokens generated so far (the first included), first token to the newest launch |
 | `launches`, `draft_n`, `draft_n_accepted` | decode launches, drafted and accepted tokens (absent for an engine without a launch feed) |
-| `shortlist_rows`, `full_rows` | Qwen4 Direct, final timings only: rows the host sampled from the card's top-64 shortlist, and rows it read in full because the request or the row is outside what the shortlist decides exactly (absent when the host sampled no row) |
+| `shortlist_rows`, `full_rows` | Direct Qwen4, Direct Muse Glimmer and Direct loads of several lanes, final timings only: rows whose token came from the best scores the card lists (Qwen4: the top 64 of a sampled row; Glimmer: the best six of each 128th of the row, for greedy rows too), and rows the host read in full because the card makes no list, or the request or the row is outside what the list decides exactly (absent when neither happened) |
 
 ### 7.2 `gaudium`
 

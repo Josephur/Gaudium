@@ -359,18 +359,33 @@ pub(super) struct ProgramSet {
     pub stock: u32,
 }
 pub(super) type Handles = BTreeMap<&'static str, StagedKernel>;
+/// A lane that drafts in a program: its own buffers, its rows of a wider step, its memory.
+pub(super) type Drafting<'a> = (&'a RowsBindings<'a>, Option<Slice<'a>>, Carve);
+/// The most operations one of a program waits for: the runtime keeps a gate for each in the page
+/// with the operation's commands, and refuses a program with more ([`PacketError::Length`]).
+///
+/// [`PacketError::Length`]: g2cf_exec::packets::PacketError::Length
+const WAITS: usize = 64;
+fn step(p: &DraftPlan, lanes: &[Drafting<'_>], mode: Mode) -> Result<Step> {
+    let taps = lanes.first().ok_or("a drafter of no lane")?.2.taps;
+    let lanes = lanes.iter().map(|&(verify, wide, mem)| connect(p, verify, wide, mem)).collect::<Result<_>>()?;
+    Step::lower(p, lanes, taps, mode)
+}
+/// Whether one program holds the drafters of `lanes`. Each of its operations waits for all of the
+/// level before it, so with every lane it waits for more.
+// TODO(rusty-bends-overhaul): no operation of a drafter that is prepared waits for more than WAITS.
+pub(super) fn holds(p: &DraftPlan, lanes: &[Drafting<'_>], mode: Mode) -> Result<bool> {
+    Ok(step(p, lanes, mode)?.ops.iter().all(|(_, after)| after.len() <= WAITS))
+}
 pub(super) fn prepare(
     s: &mut DagSession,
     images: &Images,
     handles: &mut Handles,
     p: &DraftPlan,
-    // of each lane that drafts in the program: its own buffers, its rows of a wider step, its memory
-    lanes: &[(&RowsBindings<'_>, Option<Slice<'_>>, Carve)],
+    lanes: &[Drafting<'_>],
     mode: Mode,
 ) -> Result<ProgramSet> {
-    let taps = lanes.first().ok_or("a drafter of no lane")?.2.taps;
-    let lanes = lanes.iter().map(|&(verify, wide, mem)| connect(p, verify, wide, mem)).collect::<Result<_>>()?;
-    let step = Step::lower(p, lanes, taps, mode)?;
+    let step = step(p, lanes, mode)?;
     let stock = step.stock;
     for (op, _) in &step.ops {
         if let Work::Kernel(p, _, _) = op {
@@ -434,6 +449,23 @@ pub(super) fn buffers(
         out.insert(name.clone(), v.tensor(&name, false)?);
     }
     Ok(out)
+}
+/// The runtime takes an operation that waits for [`WAITS`] others, and none that waits for one more.
+#[cfg(test)]
+#[test]
+fn an_operation_waits_for_as_many_others_as_the_runtime_takes() {
+    use g2cf_exec::{packets::{dag::{Dag, EdmaTransfer}, PacketError, SyncPool}, tpc::Element::U32};
+    let commands = Arena::hbm(0x1001_6000_5000_0000, 8 << 20).unwrap().backing();
+    let sync = SyncPool::new(0x1000_007f_fc50_0000, 512, 8, 640, 24).unwrap();
+    let mut arena = Arena::hbm(0x1001_6001_0000_0000, 1 << 20).unwrap();
+    let [from, to] = [(); 2].map(|_| arena.persistent(128 * CACHE_LINE, CACHE_LINE).unwrap());
+    let made = |waits: usize| {
+        let line = |of: Span, i: usize| of.subspan(i as u64 * CACHE_LINE, CACHE_LINE).unwrap();
+        let copy = |i| Operation::Edma(EdmaTransfer::linear(line(from, i), line(to, i), CACHE_LINE as u32, U32).unwrap());
+        let nodes: Vec<_> = (0..=waits).map(|i| Node { op: copy(i), after: (0..if i == waits { waits } else { 0 }).collect() }).collect();
+        Dag::new(&nodes, &[from, to], commands, &[], &sync).map(|_| ())
+    };
+    assert_eq!((made(WAITS), made(WAITS + 1)), (Ok(()), Err(PacketError::Length)));
 }
 #[cfg(test)]
 #[test]

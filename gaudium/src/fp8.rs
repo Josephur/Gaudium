@@ -93,6 +93,27 @@ pub fn pow2_floor(s: f32) -> f32 {
     2.0f32.powi(s.log2().floor() as i32)
 }
 
+/// The smallest scale a row (or a matrix) of weights gets, 2^-60: its reciprocal, and its product
+/// with activation scales down to 2^-66, are normal numbers.
+pub const MIN_WEIGHT_SCALE: f32 = f32::from_bits((127 - 60) << 23);
+
+/// `amax / 240`, from which the scale of weights with the largest magnitude `amax` is made; `None`
+/// when they are all zero or too small to count (below 240 * 2^-60, 2e-16). Those keep scale 1,
+/// and their codes are zeros.
+// TODO(rusty-bends-overhaul): every scale of a conversion is a normal number >= MIN_WEIGHT_SCALE.
+#[inline]
+pub fn weight_scale_quotient(amax: f32) -> Option<f32> {
+    let q = amax / FP8_MAX;
+    (q >= MIN_WEIGHT_SCALE && q.is_finite()).then_some(q)
+}
+
+/// Whether `scale` can be what a conversion saved: a file of an earlier version may hold rows with
+/// scale 0, infinity or a tiny number, which no load can use.
+// TODO(rusty-bends-overhaul): an entry with one unusable scale counts as absent for every reader.
+fn usable_scales(scale: &[f32]) -> bool {
+    scale.iter().all(|s| s.is_finite() && *s >= MIN_WEIGHT_SCALE)
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct RowStats {
     pub amax_min: f32,
@@ -103,17 +124,19 @@ pub struct RowStats {
 
 /// Per-output-channel symmetric power-of-two quantization of a BF16 `[n, k]` weight matrix.
 /// Returns `(w8 [n*k], scale [n], stats)` where `scale[row]` is the power-of-two dequant multiplier.
+/// A weight that is infinite or not a number is an error naming its row.
+// TODO(rusty-bends-overhaul): no code of a returned matrix stands for a NaN or an infinity.
 pub fn quantize_rows_bf16(
     weights_bf16: &[u16],
     n: usize,
     k: usize,
     nthreads: usize,
-) -> (Vec<u8>, Vec<f32>, RowStats) {
+) -> Result<(Vec<u8>, Vec<f32>, RowStats), String> {
     assert_eq!(weights_bf16.len(), n * k);
     let mut w8 = vec![0u8; n * k];
     let mut scale = vec![1.0f32; n];
     if n == 0 || k == 0 {
-        return (w8, scale, RowStats::default());
+        return Ok((w8, scale, RowStats::default()));
     }
     let threads = nthreads.clamp(1, n);
     let mut amaxv = vec![0.0f32; n];
@@ -143,15 +166,9 @@ pub fn quantize_rows_bf16(
                 let mut nsub = 0usize;
                 for r in 0..chunk_rows {
                     let row = &src_chunk[r * k..(r + 1) * k];
-                    let mut amax = 0.0f32;
-                    for &b in row {
-                        amax = amax.max(bf16_to_f32(b).abs());
-                    }
-                    let sc = if amax > 0.0 {
-                        pow2_ceil(amax / FP8_MAX)
-                    } else {
-                        1.0
-                    };
+                    // (by the bits: magnitudes order like their bits, infinity and NaN on top)
+                    let amax = bf16_to_f32(row.iter().fold(0, |m, &b| m.max(b & 0x7FFF)));
+                    let sc = weight_scale_quotient(amax).map_or(1.0, pow2_ceil);
                     sc_chunk[r] = sc;
                     am_chunk[r] = amax;
                     let inv = 1.0 / sc;
@@ -169,6 +186,10 @@ pub fn quantize_rows_bf16(
         }
     });
 
+    if let Some(row) = amaxv.iter().position(|a| !a.is_finite()) {
+        return Err(format!("row {row} of {n} holds an infinite or NaN weight"));
+    }
+
     let mut amax_min = f32::INFINITY;
     let mut amax_max = 0.0f32;
     let mut log2_sum = 0.0f64;
@@ -185,7 +206,7 @@ pub fn quantize_rows_bf16(
         log2_mean: log2_sum / (n as f64),
         n_subnormal: sub_counts.into_iter().sum(),
     };
-    (w8, scale, stats)
+    Ok((w8, scale, stats))
 }
 
 /// Static per-site activation scale entry (`<site> <k> <amax> <rms>`, `cs = 2^k`).
@@ -364,6 +385,9 @@ pub fn cache_store_fp8(dir: &Path, name: &str, w8: &[u8], scale: &[f32]) -> io::
     write_atomic(&dir.join(format!("{name}.scale")), &sbytes)
 }
 
+/// The codes and scales stored under `name`; `None` when there are none, they have another shape, or
+/// a scale is unusable ([`usable_scales`]): the caller converts the matrix again and stores it over
+/// them.
 pub fn cache_load_fp8(
     dir: &Path,
     name: &str,
@@ -384,7 +408,7 @@ pub fn cache_load_fp8(
     for c in sc_bytes.as_chunks::<4>().0 {
         scale.push(f32::from_le_bytes(*c));
     }
-    Ok(Some((w8, scale)))
+    Ok(usable_scales(&scale).then_some((w8, scale)))
 }
 
 /// Like [`cache_load_fp8`], with the codes left in the page cache: the `.w8` file is mapped, not
@@ -407,6 +431,9 @@ pub fn cache_map_fp8(
     let mut scale = Vec::with_capacity(n);
     for c in sc_bytes.as_chunks::<4>().0 {
         scale.push(f32::from_le_bytes(*c));
+    }
+    if !usable_scales(&scale) {
+        return Ok(None);
     }
     let map = crate::safetensors::MappedShard::open(&p_w8)
         .map_err(|e| io::Error::other(e.to_string()))?;
@@ -497,7 +524,7 @@ mod tests {
     fn row_quantization_uses_exact_pow2_scales() {
         let vals = [0.5f32, -1.0, 2.0, -3.5, 0.0, 0.0, 0.0, 0.0];
         let bf16: Vec<u16> = vals.iter().map(|&v| f32_to_bf16_rne(v)).collect();
-        let (w8, scales, stats) = quantize_rows_bf16(&bf16, 2, 4, 2);
+        let (w8, scales, stats) = quantize_rows_bf16(&bf16, 2, 4, 2).unwrap();
         // Row 0 amax = 3.5 -> ceil_pow2(3.5 / 240) = 2^-6 = 1/64
         assert_eq!(scales[0], 2.0f32.powi(-6));
         // Row 1 all zero -> scale = 1.0
@@ -512,5 +539,65 @@ mod tests {
             );
         }
         assert!(w8[4..8].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn only_rows_too_small_to_count_lose_their_scale() {
+        // every BF16 magnitude as the largest of a row: from 240 * 2^-60 on the power of two is the
+        // one the quotient always gave; below it the scale is 1 and the codes are zeros
+        let all: Vec<u16> = (0..0x7F80).collect();
+        let (w8, scales, _) = quantize_rows_bf16(&all, all.len(), 1, 4).unwrap();
+        for ((&b, &c), &s) in all.iter().zip(&w8).zip(&scales) {
+            let v = bf16_to_f32(b);
+            if v >= FP8_MAX * MIN_WEIGHT_SCALE {
+                assert_eq!(s.to_bits(), pow2_ceil(v / FP8_MAX).to_bits(), "{v:e}");
+                assert_eq!(c, f32_to_e4m3(v * (1.0 / s)), "{v:e}");
+            } else {
+                assert_eq!((s, c), (1.0, 0), "{v:e}");
+            }
+            // with every activation scale 2^-60 to 2^60 the product stays a normal number
+            for sa in [MIN_WEIGHT_SCALE, 1.0 / MIN_WEIGHT_SCALE] {
+                assert!(s.is_normal() && (1.0 / s).is_normal() && (s > 1e18 || (sa * s).is_normal()), "{v:e}");
+            }
+        }
+        assert!(usable_scales(&scales));
+        assert_eq!(MIN_WEIGHT_SCALE, 2.0f32.powi(-60));
+        assert_eq!(weight_scale_quotient(FP8_MAX * MIN_WEIGHT_SCALE), Some(MIN_WEIGHT_SCALE));
+        for none in [0.0, 1.175e-37, 1e-20, f32::INFINITY, f32::NAN] {
+            assert_eq!(weight_scale_quotient(none), None, "{none:e}");
+        }
+    }
+
+    #[test]
+    fn an_infinite_or_nan_weight_is_refused_by_its_row() {
+        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            let mut w = vec![f32_to_bf16_rne(0.5); 7 * 3];
+            w[4 * 3 + 1] = (bad.to_bits() >> 16) as u16;
+            w[6 * 3] = 0x7F80;
+            for threads in [1, 3] {
+                let e = quantize_rows_bf16(&w, 7, 3, threads).unwrap_err();
+                assert_eq!(e, "row 4 of 7 holds an infinite or NaN weight");
+            }
+        }
+    }
+
+    #[test]
+    fn a_saved_conversion_with_an_unusable_scale_counts_as_absent() {
+        let dir = std::env::temp_dir().join(format!("gaudium-fp8-scales-{}", std::process::id()));
+        let codes: Vec<u8> = (0..32).collect();
+        let good = [1.0, MIN_WEIGHT_SCALE, 0.37 / 240.0, 2.0f32.powi(100)];
+        for bad in [0.0, -1.0, f32::INFINITY, f32::NAN, 1e-40, 2.0f32.powi(-61)] {
+            let mut scales = good;
+            scales[2] = bad;
+            cache_store_fp8(&dir, "L0_W_up", &codes, &scales).unwrap();
+            assert!(cache_load_fp8(&dir, "L0_W_up", 4, 8).unwrap().is_none(), "{bad:e}");
+            assert!(cache_map_fp8(&dir, "L0_W_up", 4, 8).unwrap().is_none(), "{bad:e}");
+        }
+        // (stored over it, the entry is there again)
+        cache_store_fp8(&dir, "L0_W_up", &codes, &good).unwrap();
+        assert_eq!(cache_load_fp8(&dir, "L0_W_up", 4, 8).unwrap().unwrap(), (codes.clone(), good.to_vec()));
+        let (map, scales) = cache_map_fp8(&dir, "L0_W_up", 4, 8).unwrap().unwrap();
+        assert_eq!((map.as_bytes(), &scales[..]), (&codes[..], &good[..]));
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

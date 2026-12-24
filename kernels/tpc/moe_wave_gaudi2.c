@@ -792,6 +792,30 @@ void main(tensor yb, tensor s3, tensor a_scale, tensor pos, tensor rid, tensor r
     const int NE = get_dim_size(s3, 1);
 
     for (int t = off[1]; t < off[1] + sz[1]; ++t) {
+#ifdef WIDE_ROWS
+        // A word from global memory takes far longer than the arithmetic of a row, so eight experts' words are asked for
+        // together: a row waits for two answers, not for one after every word.
+        if (K == 8) {
+            int p[8], e[8];
+            float w[8], as[8];
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) p[k] = s_i32_ld_g(gen_addr(((int5){k, t, 0, 0, 0}), pos));
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) e[k] = s_i32_ld_g(gen_addr(((int5){k, t, 0, 0, 0}), rid));
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) w[k] = s_f32_ld_g(gen_addr(((int5){k, t, 0, 0, 0}), rw));
+            if (p[0] < 0) continue;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) as[k] = s_f32_ld_g(gen_addr(((int5){0, p[k], 0, 0, 0}), a_scale));
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                PK[k] = p[k];
+                EK[k] = (e[k] < 0 || e[k] >= NE) ? 0 : e[k];
+                WK[k] = (w[k] == 0.0f) ? 0.0f : (w[k] * as[k]);
+            }
+        } else
+#endif
+        {
         for (int k = 0; k < K; ++k) PK[k] = s_i32_ld_g(gen_addr(((int5){k, t, 0, 0, 0}), pos));
         if (PK[0] < 0) continue;
         for (int k = 0; k < K; ++k) {
@@ -801,6 +825,7 @@ void main(tensor yb, tensor s3, tensor a_scale, tensor pos, tensor rid, tensor r
             const float w = s_f32_ld_g(gen_addr(((int5){k, t, 0, 0, 0}), rw));
             const float as = s_f32_ld_g(gen_addr(((int5){0, PK[k], 0, 0, 0}), a_scale));
             WK[k] = (w == 0.0f) ? 0.0f : (w * as);
+        }
         }
 #ifdef WIDE_ROWS
         // No weight is zero in almost every row, so nothing has to be skipped: all eight experts of two chunks in

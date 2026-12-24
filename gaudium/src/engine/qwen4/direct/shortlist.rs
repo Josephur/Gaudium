@@ -27,14 +27,15 @@ use super::{
 };
 use crate::{
     core::budget::bounded_top_k,
-    engine::{qwen4::sample_settings, GenParams},
-    fp8::bf16_to_f32,
-    logit_row::Near,
-    sampler::{
-        bits_of_key, draw, key_ceil, key_of_bits, search_step, totals, val_of_key, DevSampleParams,
-        SampleResult, SearchState, DELTA, F_GREEDY, F_MINP, F_TOPP, NEG, NIT, PINF,
+    engine::{
+        direct_row_list::{sample_entries, supported},
+        qwen4::sample_settings,
+        GenParams,
     },
+    fp8::bf16_to_f32,
+    sampler::{bits_of_key, key_of_bits, DevSampleParams, DELTA},
 };
+pub use crate::engine::direct_row_list::{FallbackReason, ShortlistOutcome};
 use g2cf_exec::{
     arena::{Span, CACHE_LINE},
     packets::{
@@ -146,38 +147,6 @@ impl D2hFootprint {
     pub fn ipc_reduction_ratio(self) -> f64 {
         self.full_ipc_bytes as f64 / self.shortlist_ipc_bytes.max(1) as f64
     }
-}
-
-/// Why `sample_shortlist` declined to emit a token and required exact full-row fallback.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FallbackReason {
-    /// Parameters are outside the proven exact subset (`greedy`, `top_k == 0`,
-    /// `top_k > 64`, or non-finite `temperature` / `DELTA * T`).
-    UnsupportedParams,
-    /// Shortlist metadata or ordering violated a structural invariant.
-    MalformedRow,
-    /// Shortlist had zero valid entries or `max_logit <= NEG` (`-1e30`).
-    EmptyOrUnderflowMax,
-    /// Unused search lanes use a finite sentinel. A zero maximum may
-    /// also depend on the exact order in which signs of zero were seen.
-    AmbiguousMaximum,
-    /// Support threshold `thr_A <= tail_max`: ties or truncation may cross the
-    /// 64-entry boundary (including `-0.0` / `+0.0` cross-boundary ties).
-    TiedOrTruncatedSupport,
-    /// Defensive guard: no candidate survived `>= thr` with finite score `> NEG`.
-    EmptySupport,
-}
-
-/// Exact outcome of host sampling from a compact 64-entry BF16 shortlist.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum ShortlistOutcome {
-    /// Mathematically proven bit-for-bit identical to
-    /// `crate::sampler::sample_row(full_row, dev, 0, seq_pos, true)`.
-    Exact(SampleResult),
-    /// At least one BF16 element in `0..vocab` was NaN or ±Inf (`(bits & 0x7F80) == 0x7F80`).
-    NonFinite,
-    /// Cannot prove exactness from the shortlist alone; caller MUST read the full BF16 row.
-    Fallback(FallbackReason),
 }
 
 /// Decoded Stage-2 shortlist for one logit row (`768` bytes on device, `<= 396` bytes over IPC).
@@ -701,108 +670,7 @@ pub fn sample_shortlist(
 
 /// The device sampling settings are in the proven subset: sampled, `1 <= top_k <= 64`, finite.
 fn dev_supported(dev: &DevSampleParams) -> bool {
-    let top_k = dev.i[0];
-    let inv_t = dev.f[0];
-    let delta_t = dev.f[1];
-    let top_p = dev.f[2];
-    let min_p_cut = dev.f[3];
-    (dev.i[3] & F_GREEDY) == 0
-        && top_k > 0
-        && top_k as usize <= SHORTLIST_K
-        && inv_t.is_finite()
-        && inv_t > 0.0
-        && delta_t.is_finite()
-        && delta_t >= 0.0
-        && (dev.i[3] & F_TOPP == 0 || (top_p > 0.0 && top_p <= 1.0))
-        && (dev.i[3] & F_MINP == 0 || (min_p_cut.is_finite() && min_p_cut <= 0.0))
-}
-
-/// [`sample_shortlist`] after its checks: `ids` / `bits` hold every token of the row whose
-/// logit may be above `tail_max` (`tail_bits` its BF16), and each entry is either at least
-/// `tail_max` or (in [`pick_adjusted`]) counted only above it.
-// TODO(rusty-bends-overhaul): Never emit a token unless thr_A > tail_max strictly and every entry at or above thr_A is listed.
-fn sample_entries(
-    ids: &[i32],
-    bits: &[u16],
-    tail_max: f32,
-    tail_bits: u16,
-    vocab: usize,
-    dev: &DevSampleParams,
-    seq_pos: u32,
-) -> ShortlistOutcome {
-    let n = ids.len();
-    if n == 0 {
-        return ShortlistOutcome::Fallback(FallbackReason::EmptyOrUnderflowMax);
-    }
-    let inv_t = dev.f[0];
-    let min_p_cut = dev.f[3];
-
-    // Exact row maximum `m` (matches `sampler::row_support`, including `-0.0` vs `+0.0`).
-    let mut m = NEG;
-    for &b in bits {
-        m = m.max(bf16_to_f32(b));
-    }
-    if !m.is_finite() || m <= NEG {
-        return ShortlistOutcome::Fallback(FallbackReason::EmptyOrUnderflowMax);
-    }
-
-    // Phase A (rounds 0..NIT): exact 16-ary threshold search for top_k.
-    // TODO(rusty-bends-overhaul): unused threshold lanes must be strictly
-    // above every logit. The full sampler also fixes the sign of a zero
-    // maximum by its block and token order, which the shortlist reorders.
-    if m >= PINF
-        || (m == 0.0
-            && bits.contains(&0)
-            && (bits.contains(&0x8000) || tail_bits == 0x8000))
-    {
-        return ShortlistOutcome::Fallback(FallbackReason::AmbiguousMaximum);
-    }
-    let mut st = SearchState {
-        max_logit: m,
-        ..SearchState::default()
-    };
-    let listed = Near { ids: Vec::new(), logits: bits.iter().map(|&b| bf16_to_f32(b)).collect() };
-    for round in 0..NIT {
-        st = search_step(round, st, dev, true, |tv, phase_b| totals(vocab, &listed, m, inv_t, tv, phase_b));
-    }
-    let k_a = st.lo;
-    let thr_a = val_of_key(k_a);
-    // Strict IEEE-754 `>`: rejects ties at the cutoff (including `+0.0` vs `-0.0`).
-    if !thr_a.is_finite() || thr_a <= tail_max || thr_a > m {
-        return ShortlistOutcome::Fallback(FallbackReason::TiedOrTruncatedSupport);
-    }
-
-    // All tokens in `0..vocab` with `l >= thr_a` are inside `row[..n]`, by ascending ID as in a
-    // whole row.
-    let mut active: Vec<(u32, f32)> = ids.iter().map(|&id| id as u32).zip(listed.logits).filter(|e| e.1 >= thr_a).collect();
-    active.sort_unstable_by_key(|e| e.0);
-    let (ids, logits) = active.into_iter().unzip();
-    let mut near = Near { ids, logits };
-
-    // Phase B (rounds NIT..2*NIT): the whole row's top_p search, whose other tokens add nothing.
-    for round in NIT..2 * NIT {
-        st = search_step(round, st, dev, true, |tv, phase_b| totals(vocab, &near, m, inv_t, tv, phase_b));
-    }
-
-    let mut tau = st.lo;
-    if (dev.i[3] & F_MINP) != 0 {
-        let km = key_ceil(m + min_p_cut);
-        if km > tau {
-            tau = km;
-        }
-    }
-    let thr = val_of_key(tau);
-
-    // Position-keyed Gumbel-max draw in strictly ascending token ID order.
-    if !thr.is_finite() || thr < thr_a || thr > m {
-        return ShortlistOutcome::Fallback(FallbackReason::EmptySupport);
-    }
-    near.raise(thr);
-    let result = draw(&near, dev, seq_pos, true, st, tau);
-    if !result.z_best.is_finite() || result.z_best <= NEG {
-        return ShortlistOutcome::Fallback(FallbackReason::EmptySupport);
-    }
-    ShortlistOutcome::Exact(result)
+    supported(dev) && (1..=SHORTLIST_K as i32).contains(&dev.i[0])
 }
 
 /// Request-level shortlist pick matching `qwen4::pick::Picker::pick` position and settings rules.

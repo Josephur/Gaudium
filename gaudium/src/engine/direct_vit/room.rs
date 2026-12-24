@@ -17,6 +17,8 @@ use std::{marker::PhantomData, sync::Arc};
 pub(crate) struct Room {
     /// A step of the request has run.
     stepped: bool,
+    /// Loans given so far.
+    loans: u64,
     /// One more holder for every step that still works or is still to be read.
     running: Arc<()>,
 }
@@ -58,7 +60,14 @@ impl Room {
         if self.stepped {
             return Err("the workspace of the steps holds what a step of this request left there".into());
         }
+        self.loans += 1;
         Ok(Loan(PhantomData))
+    }
+
+    /// The loans given so far. Whoever keeps something in the workspace from step to step compares it
+    /// with the number of its last step: after another loan nothing there is as it was.
+    pub(crate) fn loans(&self) -> u64 {
+        self.loans
     }
 }
 
@@ -79,10 +88,12 @@ mod tests {
     fn the_steps_lend_their_workspace_only_before_the_first_of_a_request() {
         let mut room = Room::default();
         assert!(room.lend().is_ok() && room.lend().is_ok());
+        assert_eq!(room.loans(), 2);
         drop(room.step());
         assert!(room.lend().is_err());
         // (a refused loan changes nothing)
         assert!(room.lend().is_err());
+        assert_eq!(room.loans(), 2);
         room.request().unwrap();
         assert!(room.lend().is_ok());
         // an encoder there runs under a loan alone, one with a workspace of its own always

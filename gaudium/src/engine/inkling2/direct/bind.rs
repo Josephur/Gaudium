@@ -99,7 +99,7 @@ pub(crate) fn spans(l: &Lowered, persistent: &BTreeMap<String, Span>, area: Span
 
 /// The bytes of one operand.
 pub(crate) fn view(spans: &[Span], v: &Operand) -> Result<Span, String> {
-    spans[v.buffer].subspan(0, v.bytes).map_err(|e| e.to_string())
+    spans[v.buffer].subspan(v.offset, v.bytes).map_err(|e| e.to_string())
 }
 
 /// What each operation reads and writes.
@@ -144,7 +144,7 @@ mod tests {
     use super::*;
 
     fn op(ins: &[usize], outs: &[usize]) -> Op {
-        let v = |&b: &usize| Operand { buffer: b, dims: vec![64], bytes: 128, dtype: crate::synapse::ffi::SynDataType::Bf16 };
+        let v = |&b: &usize| Operand { buffer: b, offset: 0, dims: vec![64], bytes: 128, dtype: crate::synapse::ffi::SynDataType::Bf16 };
         Op {
             node: String::new(),
             work: Work::Matrix(super::super::lower::Matrix {

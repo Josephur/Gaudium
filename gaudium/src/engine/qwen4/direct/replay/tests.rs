@@ -73,7 +73,7 @@ fn cases(plan: &RowsPlan) -> BTreeMap<String, (Program, Vec<Tensor>)> {
     let mut cases = BTreeMap::new();
     let mut count = 0;
     for node in graph.node_io_views() {
-        let Some(p) = contract_ctx(node.guid, plan.rows, plan.max_ctx, false) else {
+        let Some(p) = contract_ctx(node.guid, plan.rows, plan.max_ctx) else {
             assert!(!sequence(node.guid), "missing {}", node.guid);
             continue;
         };
@@ -102,7 +102,7 @@ fn cases(plan: &RowsPlan) -> BTreeMap<String, (Program, Vec<Tensor>)> {
         assert!(operands.len() <= 16, "{}", node.name);
         // The glue augments graph parameters with sizes and derived constants.
         let params = match node.guid {
-            "gaudium_gdn_prep" | "gaudium_gdn_f32r" | "gaudium_gdn_post" | "gaudium_ple_conv" => {
+            "gaudium_gdn_prep" | "gaudium_gdn_grid" | "gaudium_gdn_post" | "gaudium_ple_conv" => {
                 &p.scalars[1..]
             }
             "gaudium_gdn_gate"
@@ -230,7 +230,7 @@ fn the_score_grid_covers_each_chunk_and_row_once() {
         let pinned = contract("gaudium_qsa_score", rows.into()).unwrap();
         assert_eq!(score_space(1, rows), pinned.space);
         for chunks in 1..=MAX_CHUNKS {
-            let p = contract_ctx("gaudium_qsa_score", rows.into(), u64::from(chunks) * 4096, false);
+            let p = contract_ctx("gaudium_qsa_score", rows.into(), u64::from(chunks) * 4096);
             let space = p.unwrap().space;
             assert_eq!(space, score_space(chunks, rows));
             let mut seen = points(&space);
@@ -242,14 +242,14 @@ fn the_score_grid_covers_each_chunk_and_row_once() {
         }
     }
     assert!(RowsPlan::build_ctx(&spec_35b(), 16, 8192).is_err());
-    for guid in ["gaudium_qsa_score", "gaudium_attn_prep", "gaudium_gdn_f32r"] {
+    for guid in ["gaudium_qsa_score", "gaudium_attn_prep", "gaudium_gdn_grid"] {
         for ctx in [0, 1, 4095, 4097, 6144, 257 * 4096, u64::MAX] {
-            assert!(contract_ctx(guid, 8, ctx, false).is_none());
+            assert!(contract_ctx(guid, 8, ctx).is_none());
         }
-        assert!(contract_ctx(guid, 3, 8192, false).is_none());
-        assert!(contract_ctx(guid, 15, 8192, false).is_none());
-        assert!(contract_ctx(guid, 16, 8192, false).is_some());
-        assert!(contract_ctx(guid, 17, 8192, false).is_none());
+        assert!(contract_ctx(guid, 3, 8192).is_none());
+        assert!(contract_ctx(guid, 15, 8192).is_none());
+        assert!(contract_ctx(guid, 16, 8192).is_some());
+        assert!(contract_ctx(guid, 17, 8192).is_none());
     }
 }
 
@@ -325,10 +325,9 @@ fn long_contexts_keep_the_pinned_objects_and_bind_every_chunk() {
 
 #[test]
 fn replay_contracts_match_the_graph_at_every_width_and_parity() {
-    assert!(contract("gaudium_gdn_f32r", 3).is_none());
-    assert!(contract("gaudium_gdn_f32r", 15).is_none());
-    assert!(contract("gaudium_gdn_f32r", 17).is_none());
-    assert!(contract("gaudium_gdn_f32v", 2).is_none());
+    for rows in [0, 3, 15, 17, 128] {
+        assert!(contract("gaudium_gdn_grid", rows).is_none());
+    }
     for plan in plans() {
         let rows = plan.rows as u32;
         let cases = cases(&plan);
@@ -345,7 +344,7 @@ fn replay_contracts_match_the_graph_at_every_width_and_parity() {
         );
         assert_eq!(cases["gaudium_attn_prep"].0.scalars, [rows, 0, 1, 4096]);
         assert_eq!(cases["gaudium_gdn_prep"].0.scalars, [rows, 18]);
-        assert_eq!(cases["gaudium_gdn_f32r"].0.scalars, [rows, 0]);
+        assert_eq!(cases["gaudium_gdn_grid"].0.scalars, [rows]);
         assert_eq!(cases["gaudium_ple_conv"].0.scalars, [rows, 1]);
         assert!(cases["gaudium_accept_t"].0.scalars.is_empty());
         for (guid, (p, args)) in cases {
@@ -354,7 +353,8 @@ fn replay_contracts_match_the_graph_at_every_width_and_parity() {
             // Independently check the index geometry returned by the glue.
             let (grid, boxes) = match guid.as_str() {
                 "gaudium_gdn_prep" | "gaudium_ple_conv" => ([64, 1], 16),
-                "gaudium_gdn_f32r" | "gaudium_gdn_post" => ([32, 1], 16),
+                "gaudium_gdn_grid" => ([16, 1], 16),
+                "gaudium_gdn_post" => ([32, 1], 16),
                 "gaudium_ple_gate" => ([4, rows], (4 * rows).min(16)),
                 "gaudium_attn_prep" => ([18, 1], 18),
                 "gaudium_qsa_prep" | "gaudium_qsa_select" => ([rows, 1], rows.min(16)),
@@ -415,7 +415,6 @@ fn every_width_reads_the_state_the_previous_step_wrote() {
                 // (input slot of the reader, node and output slot of the writer)
                 let links: &[(usize, usize)] = match r.guid {
                     "gaudium_gdn_prep" => &[(2, 4)],
-                    "gaudium_gdn_f32r" => &[(0, 1), (7, 2)],
                     "gaudium_ple_conv" => &[(3, 1)],
                     _ => &[],
                 };
@@ -424,31 +423,13 @@ fn every_width_reads_the_state_the_previous_step_wrote() {
                         let read = span(&rb, r, false, i, parity);
                         let wrote = span(&wb, w, true, o, !parity);
                         assert_eq!(read.address(), wrote.address(), "{}", r.name);
-                        let whole = r.guid == "gaudium_gdn_f32r" && i == 0;
-                        let part = if whole {
-                            read.bytes()
-                        } else {
-                            read.bytes() / RING * rows
-                        };
-                        assert_eq!(wrote.bytes(), part, "{}", r.name);
+                        assert_eq!(wrote.bytes(), read.bytes() / RING * rows, "{}", r.name);
                         assert!(!read.overlaps(span(&rb, r, true, o, parity)));
                         pairs += 1;
                     }
-                    if r.guid == "gaudium_gdn_f32r" {
-                        // The key and decay rings are written by the layer's
-                        // prep and gate, which the recurrence also reads live.
-                        for (ring, live) in [(6, 2), (8, 4)] {
-                            let read = span(&rb, r, false, ring, parity);
-                            let wrote = wb.tensor(w.inputs[live].name, !parity).unwrap();
-                            assert_eq!(read.address(), wrote.address());
-                            assert_eq!(wrote.bytes(), read.bytes() / RING * rows);
-                            assert!(!read.overlaps(span(&rb, r, false, live, parity)));
-                            pairs += 1;
-                        }
-                    }
                 }
             }
-            assert_eq!(pairs, 2 * (30 * 5 + 1));
+            assert_eq!(pairs, 2 * (30 + 1));
             // Controls and caches do not move with the parity or the width.
             for name in ["cursor", "a_in", "sp_rp_first", "a_out", "cursor_out"] {
                 let at = rb.tensor(name, false).unwrap();
@@ -456,9 +437,10 @@ fn every_width_reads_the_state_the_previous_step_wrote() {
                 assert_eq!(at, wb.tensor(name, true).unwrap());
                 assert_eq!(at.bytes(), 4);
             }
-            for l in (3..40).step_by(4) {
-                for cache in ["kcache", "vcache", "ikcache", "ibcache"] {
-                    let name = format!("L{l}_{cache}");
+            for l in 0..40 {
+                let own: &[&str] = if l % 4 == 3 { &["kcache", "vcache", "ikcache", "ibcache"] } else { &["gs", "gk", "gd"] };
+                for kind in own {
+                    let name = format!("L{l}_{kind}");
                     let at = rb.tensor(&name, false).unwrap();
                     assert_eq!(at, wb.tensor(&name, true).unwrap());
                     assert_eq!(at, rb.plain(&name, true).unwrap());
@@ -469,7 +451,6 @@ fn every_width_reads_the_state_the_previous_step_wrote() {
         for node in reader.graph.node_io_views() {
             let i = match node.guid {
                 "gaudium_gdn_prep" => 2,
-                "gaudium_gdn_f32r" => 0,
                 "gaudium_ple_conv" => 3,
                 _ => continue,
             };
@@ -479,8 +460,7 @@ fn every_width_reads_the_state_the_previous_step_wrote() {
                 let read = rb.tensor(name, parity).unwrap();
                 let plain = rb.plain(&out, !parity).unwrap();
                 assert_eq!(read.address(), plain.address(), "{name}");
-                let rows = if i == 0 { 1 } else { RING };
-                assert_eq!(read.bytes(), plain.bytes() * rows, "{name}");
+                assert_eq!(read.bytes(), plain.bytes() * RING, "{name}");
             }
         }
     }
@@ -517,6 +497,44 @@ fn read(m: &Memory, at: Span, row: u64) -> u64 {
         .unwrap_or(&mix(at.address(), row ^ 0xdead))
 }
 
+/// The recurrence of one step over its bound operands, chunk by chunk: the state in front of a
+/// chunk, then the rows of the chunk before the cursor, then the step's.
+pub(in crate::engine::qwen4::direct) fn recurrence(m: &mut Memory, input: &[Span], output: &[Span], h: &mut [u64]) {
+    const CHUNK: u64 = GDN_CHUNK as u64;
+    let [_, keys, _, gates, _, cursor, word] = input else { panic!("operands") };
+    let [gs, gk, gd, _] = output else { panic!("operands") };
+    let cursor = read(m, *cursor, 0);
+    let real = match decode_rp_control(read(m, *word, 0) as i32, h.len()) {
+        0 => h.len() as u64,
+        valid => valid as u64,
+    };
+    // (padding comes out as zeros)
+    let mut out = vec![0; h.len()];
+    let mut s = 0;
+    for p in cursor / CHUNK * CHUNK..cursor + real {
+        let (side, at) = (p / CHUNK % 2, p % (2 * CHUNK));
+        if p % CHUNK == 0 {
+            s = read(m, *gs, side);
+        }
+        if p >= cursor {
+            let t = p - cursor;
+            let (k, x) = (read(m, *keys, t), h[t as usize]);
+            m.insert((gk.address(), at), k);
+            m.insert((gd.address(), 2 * at), delta(s, k, x));
+            m.insert((gd.address(), 2 * at + 1), read(m, *gates, t));
+        }
+        s = update(s, read(m, *gk, at), read(m, *gd, 2 * at), read(m, *gd, 2 * at + 1));
+        if p >= cursor {
+            let t = (p - cursor) as usize;
+            out[t] = mix(s, h[t]);
+        }
+        if p % CHUNK == CHUNK - 1 {
+            m.insert((gs.address(), 1 - side), s);
+        }
+    }
+    h.copy_from_slice(&out);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Stage {
     Ple,
@@ -535,7 +553,7 @@ fn stages(plan: &RowsPlan) -> Vec<(Stage, NodeIoView<'_>)> {
                 "gaudium_ple_conv" => Stage::Ple,
                 "gaudium_gdn_prep" => Stage::Prep,
                 "gaudium_gdn_gate" => Stage::Gate,
-                "gaudium_gdn_f32r" => Stage::Recurrence,
+                "gaudium_gdn_grid" => Stage::Recurrence,
                 "gaudium_attn_prep" => Stage::Attention,
                 _ => return None,
             };
@@ -550,8 +568,6 @@ struct Reference {
     state: Vec<u64>,
     caches: Vec<Vec<u64>>,
     sums: Vec<u64>,
-    /// First recurrent state before each position.
-    base: Vec<u64>,
     out: Vec<u64>,
 }
 
@@ -562,7 +578,6 @@ impl Reference {
             caches: vec![vec![]; order.len()],
             sums: vec![5; order.len()],
             order: order.to_vec(),
-            base: vec![],
             out: vec![],
         }
     }
@@ -570,8 +585,6 @@ impl Reference {
     fn token(&mut self, x: u64) {
         let pos = self.out.len() as u64;
         let (mut h, mut k, mut g) = (x, 0, 0);
-        let first = self.order.iter().position(|&s| s == Stage::Recurrence);
-        self.base.push(self.state[first.unwrap()]);
         for (i, &stage) in self.order.iter().enumerate() {
             let s = &mut self.state[i];
             match stage {
@@ -633,21 +646,9 @@ impl Step {
 
     /// The reference arithmetic over the bound operands of one packed step.
     fn launch(&self, parity: bool, m: &mut Memory, ids: &[u64]) -> Vec<u64> {
-        self.launch_with_commit(parity, m, ids, false).0
-    }
-
-    // Also report the number of replayed rows and delta stores per layer.
-    fn launch_with_commit(
-        &self,
-        parity: bool,
-        m: &mut Memory,
-        ids: &[u64],
-        commit_capable: bool,
-    ) -> (Vec<u64>, u64, u64) {
         let rows = self.rows;
         assert_eq!(ids.len() as u64, rows);
         let mut h = ids.to_vec();
-        let mut first_gdn_stats = None;
         for (stage, at) in &self.nodes {
             let (input, output) = &at[usize::from(parity)];
             match stage {
@@ -676,52 +677,7 @@ impl Step {
                         m.insert((output[0].address(), t as u64), decay(h));
                     }
                 }
-                Stage::Recurrence => {
-                    let slot = read(m, input[9], 0);
-                    let cur = read(m, input[10], 0) as i32;
-                    let raw_first = read(m, input[11], 0) as i32;
-                    let (first, commit_n) = if commit_capable {
-                        decode_rp_control(raw_first, rows as usize)
-                    } else {
-                        (raw_first, 0)
-                    };
-                    let replayed = if cur == first { 0 } else { slot + 1 };
-                    assert!(replayed <= RING);
-                    let mut s = read(m, input[0], 0);
-                    for r in 0..replayed {
-                        let (k, d, g) = (
-                            read(m, input[6], r),
-                            read(m, input[7], r),
-                            read(m, input[8], r),
-                        );
-                        s = update(s, k, d, g);
-                    }
-                    let write_dr = commit_n == 0;
-                    let mut dr_writes = 0u64;
-                    if commit_n == 0 {
-                        m.insert((output[1].address(), 0), s);
-                    }
-                    for (t, h) in h.iter_mut().enumerate() {
-                        let (k, g) = (read(m, input[2], t as u64), read(m, input[4], t as u64));
-                        let d = delta(s, k, *h);
-                        s = update(s, k, d, g);
-                        if write_dr {
-                            m.insert((output[2].address(), t as u64), d);
-                            dr_writes += 1;
-                        } else {
-                            // Poison unwritten deltas to detect stale replays.
-                            m.insert(
-                                (output[2].address(), t as u64),
-                                mix(0xbad0_d00d, output[2].address() ^ t as u64),
-                            );
-                        }
-                        if commit_n > 0 && t + 1 == commit_n {
-                            m.insert((output[1].address(), 0), s);
-                        }
-                        *h = mix(s, *h);
-                    }
-                    first_gdn_stats.get_or_insert((replayed, dr_writes));
-                }
+                Stage::Recurrence => recurrence(m, input, output, &mut h),
                 Stage::Attention => {
                     let cursor = read(m, input[7], 0);
                     assert!(cursor + rows <= 4096);
@@ -738,27 +694,21 @@ impl Step {
                 }
             }
         }
-        let (replayed, dr_writes) = first_gdn_stats.unwrap();
-        (h, replayed, dr_writes)
+        h
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Host {
-    /// Alternate the parity per step, pass the accepted row, keep the first cursor.
+    /// Alternate the parity per step and pass the accepted row.
     Correct,
     /// Take the parity from the token position, as the one-row path does.
     PositionParity,
     /// Always resume from row 0.
     StaleSlot,
-    /// Move the first cursor with every step, so nothing is replayed.
-    NoReplay,
 }
 
-const PROMPT: u64 = 9;
-const TOKENS: u64 = 160;
-// The last plain row wrote its state at the parity of its position.
-const PLAIN: bool = (PROMPT - 1) % 2 == 1;
+const TOKENS: u64 = 280;
 
 fn lcg(seed: &mut u64) -> u64 {
     *seed = seed
@@ -770,7 +720,7 @@ fn lcg(seed: &mut u64) -> u64 {
 struct Bench {
     steps: Vec<Step>,
     order: Vec<Stage>,
-    /// Where the last plain row left each state, or the cache of the stage.
+    /// Where the first step reads the state of each stage.
     seeds: Vec<Option<u64>>,
     cursor: u64,
     slot: u64,
@@ -789,16 +739,11 @@ impl Bench {
         let seeds = stages(&plans[0])
             .iter()
             .map(|(stage, node)| {
-                let state = |slot: usize| {
-                    let name = node.inputs[slot].name.strip_suffix("_in").unwrap();
-                    Some(b.plain(&format!("{name}_out"), PLAIN).unwrap().address())
-                };
                 match stage {
-                    Stage::Ple => state(3),
-                    Stage::Prep => state(2),
-                    Stage::Recurrence => state(0),
-                    Stage::Attention => Some(span(&b, node, true, 1, false).address()),
-                    Stage::Gate => None,
+                    Stage::Ple => Some(span(&b, node, false, 3, false).address()),
+                    Stage::Prep => Some(span(&b, node, false, 2, false).address()),
+                    Stage::Recurrence => Some(span(&b, node, true, 0, false).address()),
+                    Stage::Attention | Stage::Gate => None,
                 }
             })
             .collect();
@@ -813,68 +758,61 @@ impl Bench {
         }
     }
 
+    /// The memory of a request in front of its first row.
+    fn fresh(&self, reference: &Reference) -> Memory {
+        let mut m = Memory::new();
+        for (i, at) in self.seeds.iter().enumerate() {
+            if let Some(at) = at {
+                m.insert((*at, 0), reference.state[i]);
+            }
+        }
+        m
+    }
+
+    /// The controls of a step: `valid` of its rows are the prompt's (0: a verify step).
+    fn control(&self, m: &mut Memory, cursor: usize, slot: usize, valid: usize, rows: usize) {
+        chunk_step(cursor, rows, valid).unwrap();
+        m.insert((self.cursor, 0), cursor as u64);
+        m.insert((self.slot, 0), slot as u64);
+        m.insert((self.first, 0), encode_rp_control(valid, rows).unwrap() as u64);
+    }
+
     /// Decode with random widths and accepted counts. Returns the first
     /// position whose accepted row differs from the one-token reference.
     fn decode(&self, widths: &[usize], host: Host, mut seed: u64) -> Option<u64> {
         let ids: Vec<u64> = (0..TOKENS).map(|i| mix(i, 11)).collect();
         let mut reference = Reference::new(&self.order);
-        let mut m = Memory::new();
-        for &x in &ids[..PROMPT as usize] {
+        let mut m = self.fresh(&reference);
+        for &x in &ids {
             reference.token(x);
         }
-        for (i, at) in self.seeds.iter().enumerate() {
-            match (self.order[i], at) {
-                (Stage::Attention, Some(cache)) => {
-                    for (pos, &v) in reference.caches[i].iter().enumerate() {
-                        m.insert((*cache, pos as u64), v);
-                    }
-                }
-                (_, Some(state)) => {
-                    m.insert((*state, 0), reference.state[i]);
-                }
-                _ => {}
-            }
-        }
-        for &x in &ids[PROMPT as usize..] {
-            reference.token(x);
-        }
-        let recurrence = self.order.iter().position(|&s| s == Stage::Recurrence)?;
-
-        m.insert((self.first, 0), PROMPT);
-        let (mut cursor, mut slot, mut parity) = (PROMPT, 0, !PLAIN);
+        let (mut cursor, mut slot, mut parity) = (0, 0, false);
         while cursor + RING < TOKENS {
             let step = &self.steps[widths[lcg(&mut seed) as usize % widths.len()]];
-            let accepted = lcg(&mut seed) % step.rows;
+            // A tile of more than 16 rows holds rows of one chunk alone.
+            let tile = step.rows > 16;
+            let most = if tile { step.rows.min(64 - cursor % 64) } else { step.rows };
+            let accepted = lcg(&mut seed) % most;
             // Row 0 is the last emitted token. Drafts are right up to the accepted row.
             let rows: Vec<u64> = (0..step.rows)
                 .map(|t| ids[(cursor + t) as usize] ^ u64::from(t > accepted))
                 .collect();
-            m.insert((self.cursor, 0), cursor);
-            m.insert(
-                (self.slot, 0),
-                if host == Host::StaleSlot { 0 } else { slot },
-            );
-            if host == Host::NoReplay {
-                m.insert((self.first, 0), cursor);
-            }
+            let valid = if tile { accepted as usize + 1 } else { 0 };
+            self.control(&mut m, cursor as usize, if host == Host::StaleSlot { 0 } else { slot }, valid, rows.len());
             if host == Host::PositionParity {
                 parity = cursor % 2 == 1;
             }
             let out = step.launch(parity, &mut m, &rows);
+            // A step may run again: it reads nothing that it wrote.
+            if lcg(&mut seed) % 4 == 0 {
+                assert_eq!(step.launch(parity, &mut m, &rows), out);
+            }
             for t in 0..=accepted {
                 if out[t as usize] != reference.out[(cursor + t) as usize] {
                     return Some(cursor + t);
                 }
             }
-            // The stored base state is the state before this step's rows: a
-            // plain row cannot continue from it once a row was accepted.
-            if host == Host::Correct {
-                let base = step.nodes[recurrence].1[usize::from(parity)].1[1];
-                let stored = read(&m, base, 0);
-                assert_eq!(stored, reference.base[cursor as usize]);
-                assert_ne!(stored, reference.base[(cursor + accepted + 1) as usize]);
-            }
-            (cursor, slot, parity) = (cursor + accepted + 1, accepted, !parity);
+            (cursor, slot, parity) = (cursor + accepted + 1, accepted as usize, !parity);
         }
         None
     }
@@ -901,9 +839,9 @@ fn accepted_rows_match_one_token_decode_at_random_widths_and_accepts() {
 }
 
 #[test]
-fn a_wrong_parity_slot_or_first_cursor_changes_accepted_rows() {
+fn a_wrong_parity_or_slot_changes_accepted_rows() {
     let bench = Bench::new();
-    for host in [Host::PositionParity, Host::StaleSlot, Host::NoReplay] {
+    for host in [Host::PositionParity, Host::StaleSlot] {
         for seed in 0..16 {
             assert!(
                 bench.decode(&[0, 1, 2, 3], host, seed).is_some(),
@@ -913,10 +851,9 @@ fn a_wrong_parity_slot_or_first_cursor_changes_accepted_rows() {
         }
     }
     // One row per step never accepts a draft. Its position parity is the
-    // step parity and its slot is always 0, but its row must still be replayed.
+    // step parity and its slot is always 0.
     assert_eq!(bench.decode(&[0], Host::StaleSlot, 1), None);
     assert_eq!(bench.decode(&[0], Host::PositionParity, 1), None);
-    assert!(bench.decode(&[0], Host::NoReplay, 1).is_some());
 }
 
 #[test]
@@ -933,28 +870,11 @@ fn release_objects_authenticate_and_require_the_expected_vlm_mode() {
         .map(|(rows, chunks)| RowsPlan::build_ctx(&spec_35b(), rows, chunks * 4096).unwrap());
     for plan in plans().into_iter().chain(long) {
         for (guid, (p, args)) in cases(&plan) {
-            if guid == "gaudium_gdn_f32r" && prefill_commit_width(plan.rows) {
-                let commit = contract_with_mode(&guid, plan.rows, true).unwrap();
-                let elf = experts::object(&dir, commit.file).unwrap();
-                let k = experts::checked(&elf, commit.file, commit.spec).unwrap();
-                assert!(!k.needs_h6() && !k.small_vlm());
-                assert!(!k
-                    .launch(
-                        &owned,
-                        code,
-                        &args,
-                        commit.scalars,
-                        commit.space,
-                        Cache::Prefetch
-                    )
-                    .unwrap()
-                    .small_vlm());
-            }
             let data = experts::object(&dir, p.file).unwrap();
             let program = experts::checked(&data, p.file, p.spec).unwrap();
             let h6 = !matches!(
                 guid.as_str(),
-                "gaudium_gdn_f32r"
+                "gaudium_gdn_grid"
                     | "gaudium_qsa_score"
                     | "gaudium_qsa_select"
                     | "gaudium_qsa_gather"
@@ -999,7 +919,7 @@ fn sixteen_row_replay_contracts_fit_24_cores_and_keep_widths_unchanged() {
     let guids = [
         ("gaudium_gdn_prep", [64, 1], [4, 1], 16u32),
         ("gaudium_gdn_gate", [1, 1], [1, 1], 1),
-        ("gaudium_gdn_f32r", [32, 1], [2, 1], 16),
+        ("gaudium_gdn_grid", [16, 1], [1, 1], 16),
         ("gaudium_gdn_post", [32, 1], [2, 1], 16),
         ("gaudium_ple_gate", [4, 16], [4, 1], 16),
         ("gaudium_ple_conv", [64, 1], [4, 1], 16),
@@ -1059,7 +979,7 @@ fn sixteen_row_release_objects_authenticate_and_match_vlm_mode() {
     let guids = [
         "gaudium_gdn_prep",
         "gaudium_gdn_gate",
-        "gaudium_gdn_f32r",
+        "gaudium_gdn_grid",
         "gaudium_gdn_post",
         "gaudium_ple_gate",
         "gaudium_ple_conv",
@@ -1079,7 +999,7 @@ fn sixteen_row_release_objects_authenticate_and_match_vlm_mode() {
         let program = experts::checked(&data, p.file, p.spec).unwrap();
         let h6 = !matches!(
             guid,
-            "gaudium_gdn_f32r"
+            "gaudium_gdn_grid"
                 | "gaudium_qsa_score"
                 | "gaudium_qsa_select"
                 | "gaudium_qsa_gather"
@@ -1094,10 +1014,10 @@ fn sixteen_row_release_objects_authenticate_and_match_vlm_mode() {
 #[test]
 fn ring_four_replay_contracts_guard_two_slot_widths_and_ring_extents() {
     for bad_ring in [0, 1, 2, 3, 5, 8, 16, 32, 128] {
-        assert!(super::contract_ring("gaudium_gdn_f32r", 4, bad_ring).is_none());
+        assert!(super::contract_ring("gaudium_gdn_grid", 4, bad_ring).is_none());
     }
     for bad_rows in [0, 2, 3, 5, 8, 32, 64] {
-        assert!(super::contract_ring("gaudium_gdn_f32r", bad_rows, 4).is_none());
+        assert!(super::contract_ring("gaudium_gdn_grid", bad_rows, 4).is_none());
     }
     let spec = spec_35b();
     for slot_rows in [1u64, 4u64] {
@@ -1136,7 +1056,7 @@ fn ring_four_replay_contracts_guard_two_slot_widths_and_ring_extents() {
                 // A ring-64 contract must refuse ring-4 buffers on ring-indexed kernels.
                 if matches!(
                     node.guid,
-                    "gaudium_gdn_prep" | "gaudium_gdn_f32r" | "gaudium_ple_conv"
+                    "gaudium_gdn_prep" | "gaudium_ple_conv"
                 ) {
                     let ring64 = super::contract(node.guid, slot_rows).unwrap();
                     assert!((ring64.spec.validate)(&args, ring64.scalars, &ring64.space).is_err());

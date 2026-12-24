@@ -5,6 +5,8 @@
 //   compact_words  u32 {offset + 16 T}    W12 words, then the same W3 words
 //   scnt           i32 {8 T}              live rows of each slot
 // -DPROJECTIONS=n (n > 2, products stored in pieces) publishes the words n times: 8 T n <= 64.
+// -DLISTED=T plans exactly T rows and also writes the published words, without the offset, to
+//   words          i32 {8 T PROJECTIONS}  for the launches that publish the other projections
 // Index space {1}. Scalar: the word offset of the publication (< 32).
 // Only scalar global loads and stores, as in the Wave planner. No special
 // function, so no lookup table and no small-VLM launch.
@@ -18,6 +20,8 @@ __local__ int EXP[32];
 
 #if defined(DIRECT_ROWS_FROM)
 void main(tensor rid, tensor pos, tensor compact_words, tensor scnt, tensor from, unsigned offset)
+#elif defined(LISTED)
+void main(tensor rid, tensor pos, tensor compact_words, tensor scnt, tensor words, unsigned offset)
 #else
 void main(tensor rid, tensor pos, tensor compact_words, tensor scnt, unsigned offset)
 #endif
@@ -27,7 +31,9 @@ void main(tensor rid, tensor pos, tensor compact_words, tensor scnt, unsigned of
     if (offset >= 32u) return;
     const int T = get_dim_size(rid, 1);
     const int S = 8 * T;
-#if PROJECTIONS > 2
+#if defined(LISTED)
+    if (T != LISTED || S * PROJECTIONS > 64) return;
+#elif PROJECTIONS > 2
     if (T < 1 || S * PROJECTIONS > 64) return;
 #else
     if (T < 1 || T > 4) return;
@@ -74,6 +80,9 @@ void main(tensor rid, tensor pos, tensor compact_words, tensor scnt, unsigned of
         if (bad && s == 0) word = 0x0001ffffu;
         s_i32_st_g(gen_addr(((int5){s, 0, 0, 0, 0}), scnt), CNT[s]);
         s_i32_st_g(gen_addr(((int5){(int)offset + s, 0, 0, 0, 0}), compact_words), (int)word);
+#ifdef LISTED
+        for (int p = 0; p < PROJECTIONS; ++p) s_i32_st_g(gen_addr(((int5){p * S + s, 0, 0, 0, 0}), words), (int)word);
+#endif
 #if PROJECTIONS > 2
         for (int p = 1; p < PROJECTIONS; ++p) s_i32_st_g(gen_addr(((int5){(int)offset + p * S + s, 0, 0, 0, 0}), compact_words), (int)word);
 #else

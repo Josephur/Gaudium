@@ -38,10 +38,11 @@ impl Uses {
 
     /// The one launch of kernel `k` that writes all of what operand `v` reads.
     fn maker<'a>(&self, l: &'a Lowered, v: &Operand, k: &[K]) -> Option<(usize, &'a Op, &'a Call)> {
-        let [i] = self.writers[v.buffer][..] else { return None };
+        let mut writers = self.writers[v.buffer].iter().copied().filter(|&i| l.ops[i].outputs.iter().any(|o| o.meets(v)));
+        let (Some(i), None) = (writers.next(), writers.next()) else { return None };
         let op = &l.ops[i];
         match &op.work {
-            Work::Tpc(c) if k.contains(&c.kernel) && op.outputs.iter().any(|o| o.buffer == v.buffer && o.bytes == v.bytes) => Some((i, op, c)),
+            Work::Tpc(c) if k.contains(&c.kernel) && op.outputs.iter().any(|o| (o.buffer, o.offset, o.bytes) == (v.buffer, v.offset, v.bytes)) => Some((i, op, c)),
             _ => None,
         }
     }
@@ -104,7 +105,7 @@ fn merge(l: &Lowered, u: &Uses, private: &dyn Fn(&str) -> bool, j: usize) -> Opt
             let (n, v, vring) = save(vraw, cursor, call.scalars[1])?;
             // The rows it takes its own coefficients from are the rows it saves. (The merged build works
             // row by row: on a tile it costs more than the launches it saves.)
-            if kx.dims.get(1) != Some(&1) || (k.buffer, v.buffer) != (kx.buffer, vx.buffer) || k.dims != kx.dims || v.dims != vx.dims {
+            if kx.dims.get(1) != Some(&1) || (k.buffer, k.offset, v.buffer, v.offset) != (kx.buffer, kx.offset, vx.buffer, vx.offset) || k.dims != kx.dims || v.dims != vx.dims {
                 return None;
             }
             let inputs = vec![k, v, kcw.clone(), vcw.clone(), cursor.clone()];
@@ -130,7 +131,7 @@ fn movable(l: &Lowered, from: &[usize], j: usize) -> bool {
         i < j
             && (i + 1..j).filter(|k| !from.contains(k)).all(|k| {
                 let (a, b) = (&l.ops[i], &l.ops[k]);
-                let meets = |x: &[Operand], y: &[Operand]| x.iter().any(|v| y.iter().any(|w| v.buffer == w.buffer));
+                let meets = |x: &[Operand], y: &[Operand]| x.iter().any(|v| y.iter().any(|w| v.meets(w)));
                 !meets(&a.outputs, &b.inputs) && !meets(&a.outputs, &b.outputs) && !meets(&a.inputs, &b.outputs) && !l.control.contains(&(i, k))
             })
     })

@@ -60,7 +60,7 @@ pub(crate) fn cosines(got: &[u16], want: &[u16], width: usize) -> [f64; 2] {
 }
 
 /// Prints the time one more copy of a program sequence takes: `run(i)` gives `i` copies.
-fn time<'p>(session: &mut DagSession, name: &str, streamed: bool, run: &dyn Fn(usize) -> Vec<&'p PreparedDag>) {
+pub(crate) fn time<'p>(session: &mut DagSession, name: &str, streamed: bool, run: &dyn Fn(usize) -> Vec<&'p PreparedDag>) {
     let us = [8, 40].map(|copies| {
         let dags = run(copies);
         let one = |_| {

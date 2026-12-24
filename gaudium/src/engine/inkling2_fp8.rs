@@ -192,7 +192,8 @@ impl<'a, 'p> IkFp8Packer<'a, 'p> {
             .map(|&c| u16::from_le_bytes(c))
             .collect();
         drop(bf);
-        let (w8, scale, _) = quantize_rows_bf16(&vals, n, k, self.threads);
+        let (w8, scale, _) = quantize_rows_bf16(&vals, n, k, self.threads)
+            .map_err(|e| format!("weight '{name}': {e}"))?;
         if let Some(dir) = &self.cache_dir {
             cache_store_fp8(dir, &ckey, &w8, &scale)
                 .map_err(|e| format!("write FP8 cache {}: {e}", dir.display()))?;

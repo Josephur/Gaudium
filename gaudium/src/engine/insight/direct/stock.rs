@@ -1,6 +1,9 @@
 //! A guarded NIC image beside stock compute firmware: the profile every
 //! Direct owner on the stock MME opens for its taps. No model is named here.
-use super::profile::{Release, VerifiedArcs, NAME};
+use super::{
+    profile::{Release, VerifiedArcs, NAME},
+    DirectPlan,
+};
 use crate::{
     engine::qwen4::direct::device::Lease,
     nic::{layout as fw, start::check_image},
@@ -95,19 +98,26 @@ pub(crate) fn open(
     Ok(session)
 }
 
-/// Planned taps need the staged profile. A profile without planned taps stays
-/// idle: a same-firmware control run, or a model beside others whose features
-/// were all declined (no probes named for it, or its calibration gave none),
-/// each with its recorded reason. One profile serves every model of a server,
-/// so such a model must not stop the others from starting.
-pub(crate) fn require_profile(planned: bool, profile: bool) -> std::result::Result<(), String> {
-    if planned && !profile {
-        return Err(
-            "enable Radar, Mind Reader or Observatory together with a staged Direct NIC profile"
-                .into(),
-        );
-    }
-    Ok(())
+/// The readers of `plan` need the staged profile, which `flag` gives. A profile
+/// without planned readers stays idle: a same-firmware control run, or a model
+/// beside others whose features were all declined (no probes named for it, or
+/// its calibration gave none), each with its recorded reason. One profile serves
+/// every model of a server, so such a model must not stop the others from starting.
+pub(crate) fn require_profile(plan: Option<&DirectPlan>, profile: bool, flag: &str) -> std::result::Result<(), String> {
+    needs_profile(&plan.map_or_else(Vec::new, DirectPlan::asked), profile, flag)
+}
+
+/// `asked`: the options that asked for the readers.
+// TODO(rusty-bends-overhaul): no load that plans a reader starts without a
+// profile, and the refusal names every option it is for and the one to add.
+fn needs_profile(asked: &[&str], profile: bool, flag: &str) -> std::result::Result<(), String> {
+    let (options, need, them) = match asked {
+        _ if profile => return Ok(()),
+        [] => return Ok(()),
+        [one] => (one.to_string(), "needs", "it"),
+        [rest @ .., last] => (format!("{} and {last}", rest.join(", ")), "need", "them"),
+    };
+    Err(format!("{options} {need} a staged NIC profile: add {flag} <dir>, or leave {them} out"))
 }
 
 pub(crate) fn preflight(root: &Path) -> std::result::Result<(), String> {
@@ -139,10 +149,18 @@ mod tests {
 
     #[test]
     fn a_profile_may_stay_idle_but_planned_taps_never_run_without_one() {
-        assert!(require_profile(true, false).unwrap_err().contains("staged Direct NIC profile"));
-        assert_eq!(require_profile(true, true), Ok(()));
-        assert_eq!(require_profile(false, true), Ok(()));
-        assert_eq!(require_profile(false, false), Ok(()));
+        let of = |asked: &[&str], profile| needs_profile(asked, profile, "--direct-nic");
+        let all = ["--context-radar", "--mind-reader", "--observatory"];
+        for (asked, names, them) in [
+            (&all[..1], "--context-radar needs", "it"),
+            (&all[..2], "--context-radar and --mind-reader need", "them"),
+            (&all, "--context-radar, --mind-reader and --observatory need", "them"),
+        ] {
+            let refusal = format!("{names} a staged NIC profile: add --direct-nic <dir>, or leave {them} out");
+            assert_eq!((of(asked, false), of(asked, true)), (Err(refusal), Ok(())));
+        }
+        assert_eq!((of(&[], true), of(&[], false)), (Ok(()), Ok(())));
+        assert_eq!((require_profile(None, true, ""), require_profile(None, false, "")), (Ok(()), Ok(())));
     }
 
     #[test]

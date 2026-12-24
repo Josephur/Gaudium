@@ -3390,10 +3390,13 @@ mod tests {
         let _slot = slot();
         let rep = LiveReporter::in_memory("gaudium-rust", "v0.1", "engine");
         rep.count_with(Meter::of_this_card());
+        // (a busy machine sleeps longer than it is told to)
         let run = |ms| {
+            let began = Instant::now();
             part(Phase::Verify);
             thread::sleep(Duration::from_millis(ms));
             part(Phase::Other);
+            began.elapsed().as_secs_f64() * 1e3
         };
         let steps = || {
             let v = json::parse_json(&rep.profile_handle().final_snapshot().unwrap()).unwrap();
@@ -3407,19 +3410,20 @@ mod tests {
         rep.no_step();
         // the second lane's prompt is read, and its first token made, in a step of the first
         rep.begin_lane(1, 4, "draft", false);
-        run(20);
+        let first = run(20);
         rep.prefill_progress(4);
         rep.lane_first(20.0);
         rep.step(1, 0, 0);
         let (n, step, verify) = steps();
         assert!(n == 1.0 && verify >= 20.0 && step > 0.99 * verify, "{step} {verify}");
         // the first lane has ended: the rows of a third one's prompt are no decode step
-        run(200);
+        let prompt = run(200);
         rep.no_step();
-        run(20);
+        let second = run(20);
         rep.step(1, 0, 0);
         let (n, step, verify) = steps();
-        assert!(n == 2.0 && step < 100.0 && verify < 100.0 && step > 0.99 * verify, "{step} {verify}");
+        let most = (first + second + 0.75 * prompt) / 2.0;
+        assert!(n == 2.0 && step < most && verify < most && step > 0.99 * verify, "{step} {verify}: runs of {first}, {prompt}, {second}");
     }
 
     #[test]

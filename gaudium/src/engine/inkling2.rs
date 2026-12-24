@@ -335,6 +335,8 @@ pub struct IkDims {
     pub n_apps: usize,
     /// Sources a prefill tile keeps in their buffers until it ends (the drafter's taps).
     pub keep_srcs: Vec<usize>,
+    /// The block drafter a Direct load runs beside the model.
+    pub drafter: Option<mtp::MtpConfig>,
     /// The step taps this load asks for (`engine/insight/`): their tensors are given slot
     /// buffers, and the batched step keeps them persistent. `None`: every feature is off.
     pub insight: Option<crate::engine::insight::Want>,
@@ -406,6 +408,7 @@ impl IkDims {
             kv_p_mul: 1.0,
             n_apps,
             keep_srcs: Vec::new(),
+            drafter: None,
             insight: None,
         })
     }
@@ -791,7 +794,8 @@ struct IkIo<'a> {
     /// Message sources (the previous pass's block states, then its last output) and their
     /// control words; `None` for an application without messages.
     msg: Option<([TensorId; 4], TensorId, TensorId)>,
-    cursor: TensorId,
+    /// The position of the first row of every lane; the rows are the lanes' in equal parts.
+    cursors: &'a [TensorId],
     tau: TensorId,
     /// A routed application runs its experts in the dense form (`ik_dense_prefill`).
     dense_experts: bool,
@@ -844,6 +848,190 @@ fn append_ik_gate(
         &u32_params(&[jh, jm]),
     );
     out
+}
+
+/// The prefix of what lane `j` of `lanes` alone has: its caches, rings and histories, and its attention.
+fn ik_lane_pfx(lanes: usize, j: usize, apfx: &str) -> String {
+    if lanes == 1 { apfx.into() } else { format!("s{j}_{apfx}") }
+}
+
+/// The `own` rows of every lane of `x`, `width` values each.
+fn ik_lane_rows(gb: &mut GraphBuilder, x: TensorId, dt: SynDataType, width: u64, own: u64, lanes: usize, name: &str) -> Vec<TensorId> {
+    if lanes == 1 {
+        return vec![x];
+    }
+    let parts: Vec<TensorId> = (0..lanes).map(|j| gb.add_intermediate(format!("{name}_s{j}"), dt, &[width, own])).collect();
+    gb.op_split(format!("{name}_split"), x, &parts, 1);
+    parts
+}
+
+/// What a lane makes of rows that [`ik_lanes_joined`] puts together.
+fn ik_lane_part(gb: &mut GraphBuilder, lanes: usize, name: &str, dt: SynDataType, dims: &[u64]) -> TensorId {
+    if lanes == 1 { gb.add_persistent_tensor(name, dt, dims) } else { gb.add_intermediate(name, dt, dims) }
+}
+
+/// The lanes' rows behind one another as `name`, `rows` in all.
+fn ik_lanes_joined(gb: &mut GraphBuilder, parts: &[TensorId], dt: SynDataType, width: u64, rows: u64, name: &str) -> TensorId {
+    if let [one] = parts {
+        return *one;
+    }
+    let out = gb.add_persistent_tensor(name, dt, &[width, rows]);
+    gb.op_concat(format!("{name}_join"), parts, out, 1);
+    out
+}
+
+/// The attention of `t` rows of one stream behind its projected queries, output gates, keys and
+/// values: `core {heads, t}`. `a` is the prefix of its caches and of what it computes, `l` that of the
+/// layer's weights.
+#[allow(clippy::too_many_arguments)]
+fn append_ik_attention(
+    gb: &mut GraphBuilder,
+    d: &IkDims,
+    l: &str,
+    a: &str,
+    [qx, sink, kx, vx]: [TensorId; 4],
+    cursor: TensorId,
+    tau: TensorId,
+    sliding: bool,
+    t: u64,
+    nch: u64,
+    lanes: usize,
+) -> Result<TensorId, String> {
+    let (f32t, bf) = (SynDataType::Float, SynDataType::Bf16);
+    // the projected rows by position, for the short convolutions
+    let kvw = 128 * d.nkv;
+    let kraw = gb.get_or_add_persistent_tensor(format!("{a}kraw"), bf, &[kvw, d.hist]);
+    let vraw = gb.get_or_add_persistent_tensor(format!("{a}vraw"), bf, &[kvw, d.hist]);
+    gb.add_node("gaudium_ik_save", format!("{a}save_k"), &[kx, cursor], &[kraw], &u32_params(&[0]));
+    gb.add_node("gaudium_ik_save", format!("{a}save_v"), &[vx, cursor], &[vraw], &u32_params(&[0]));
+
+    // queries and relative states
+    let kv_dt = if d.kv_fp8 { SynDataType::Fp8_143 } else { bf };
+    let (c, nchx) = if sliding { (d.ring, 1) } else { (d.chunk, nch) };
+    let b = d.nkv * nchx;
+    let r = d.gq * t;
+    let ng = d.nh / 8;
+    let qsc = gb.get_or_add_persistent_tensor(format!("{l}qsc"), f32t, &[128, d.nh]);
+    let rsc = gb.get_or_add_persistent_tensor(format!("{l}rsc"), f32t, &[128, ng]);
+    // (a Direct product takes the same queries for every chunk of keys)
+    let qb = gb.add_persistent_tensor(format!("{a}qb"), kv_dt, &[128, r, if d.pieced { d.nkv } else { b }]);
+    let rs = gb.add_persistent_tensor(format!("{a}rs"), bf, &[128, ng * t]);
+    let mut qprep_params = vec![
+        0,
+        d.nkv as u32,
+        ik_rel_off(d.nh) as u32,
+        u32::from(!sliding),
+        f32_bits(d.qk_clip),
+        f32_bits(d.rel_clip),
+    ];
+    if d.kv_fp8 {
+        qprep_params.push(f32_bits(if sliding { d.kv_q_mul_s } else { d.kv_q_mul_g }));
+    }
+    gb.add_node(
+        "gaudium_ik_qprep",
+        format!("{a}qprep"),
+        &[qx, qsc, rsc, tau, cursor],
+        &[qb, rs],
+        &u32_params(&qprep_params),
+    );
+
+    // keys and values into the ring / cache
+    let (kk, vk) = if sliding { ("kring", "vring") } else { ("kcache", "vcache") };
+    let kc = gb.get_or_add_persistent_tensor(format!("{a}{kk}"), kv_dt, &[128, c, b]);
+    let vc = gb.get_or_add_persistent_tensor(format!("{a}{vk}"), kv_dt, &[128, c, b]);
+    let kcw = gb.get_or_add_persistent_tensor(format!("{l}kcw"), f32t, &[kvw, d.taps]);
+    let vcw = gb.get_or_add_persistent_tensor(format!("{l}vcw"), f32t, &[kvw, d.taps]);
+    let isd_kv = if sliding {
+        ((d.taps + 1) as f32).powf(-0.5)
+    } else {
+        ((2 * d.taps + 1) as f32).powf(-0.5)
+    };
+    let mut kvprep_params = vec![
+        0,
+        u32::from(sliding),
+        u32::from(!sliding),
+        kvw as u32,
+        f32_bits(isd_kv),
+        f32_bits(d.qk_clip),
+    ];
+    if d.kv_fp8 {
+        kvprep_params.push(f32_bits(d.kv_k_mul));
+        kvprep_params.push(f32_bits(d.kv_v_mul));
+    }
+    gb.add_node(
+        "gaudium_ik_kvprep",
+        format!("{a}kvprep"),
+        &[kraw, vraw, kx, vx, kcw, vcw, cursor],
+        &[kc, vc],
+        &u32_params(&kvprep_params),
+    );
+    // the node writes some rows of the ring or cache: kept from the compiler's persistent-output
+    // reuse, in BF16 as in FP8
+    gb.mark_kept(kc);
+    gb.mark_kept(vc);
+
+    // relative-position bias of every head against the backward distance (reversed, padded)
+    let rs3 = ik_view(gb, rs, &format!("{a}rs3"), bf, &[128, ng * t, 1]);
+    let bias = if d.pieced {
+        // one product per four heads
+        let proj = gb.get_or_add_persistent_tensor(format!("{l}PROJ"), bf, &[128, 4 * d.bw, 2]);
+        let bias = gb.add_persistent_tensor(format!("{a}bias3"), f32t, &[4 * d.bw, ng * t, 2]);
+        gb.op_batch_gemm(format!("{a}bias_gemm"), rs3, proj, bias, false, true);
+        bias
+    } else {
+        let proj = gb.get_or_add_persistent_tensor(format!("{l}PROJ"), bf, &[128, 8 * d.bw, 1]);
+        let bias3 = gb.add_persistent_tensor(format!("{a}bias3"), f32t, &[8 * d.bw, ng * t, 1]);
+        gb.op_batch_gemm(format!("{a}bias_gemm"), rs3, proj, bias3, false, true);
+        ik_view(gb, bias3, &format!("{a}bias"), f32t, &[8 * d.bw, ng * t])
+    };
+
+    // scores, softmax numerator, values
+    let scores = gb.add_persistent_tensor(format!("{a}scores"), f32t, &[c, r, b]);
+    gb.op_batch_gemm(format!("{a}qk"), qb, kc, scores, false, true);
+    let pm = gb.add_persistent_tensor(format!("{a}P"), kv_dt, &[c, r, b]);
+    let stats = gb.add_persistent_tensor(format!("{a}stats"), f32t, &[64, 2, r, b]);
+    let score_scale = if d.kv_fp8 {
+        let qmul = if sliding { d.kv_q_mul_s } else { d.kv_q_mul_g };
+        128f32.powf(-0.5) / (qmul * d.kv_k_mul)
+    } else {
+        128f32.powf(-0.5)
+    };
+    let mut soft_params = vec![
+        t as u32,
+        0,
+        if sliding { d.window as u32 } else { 0 },
+        u32::from(sliding),
+        nchx as u32,
+        d.gq as u32,
+        d.boff as u32,
+        f32_bits(score_scale),
+    ];
+    if d.kv_fp8 {
+        soft_params.push(f32_bits(d.kv_p_mul));
+    }
+    gb.add_node(
+        "gaudium_ik_softmax",
+        format!("{a}softmax"),
+        &[scores, bias, cursor],
+        &[pm, stats],
+        &u32_params(&soft_params),
+    );
+    let ao_part = gb.add_persistent_tensor(format!("{a}ao_part"), f32t, &[128, r, b]);
+    gb.op_batch_gemm(format!("{a}pv"), pm, vc, ao_part, false, false);
+    let core = ik_lane_part(gb, lanes, &format!("{a}core"), bf, &[ik_heads_width(d.nh), t]);
+    let mut comb_params = vec![nchx as u32, ik_gate_off(d.nh) as u32];
+    comb_params.extend(d.sink_off.map(|o| o as u32));
+    if d.kv_fp8 {
+        comb_params.push(f32_bits(1.0 / (d.kv_p_mul * d.kv_v_mul)));
+    }
+    gb.add_node(
+        "gaudium_ik_combine",
+        format!("{a}combine"),
+        &[ao_part, stats, qx, sink],
+        &[core],
+        &u32_params(&comb_params),
+    );
+    Ok(core)
 }
 
 /// Appends one layer application over `t` rows at positions `cursor + row`:
@@ -940,154 +1128,49 @@ fn append_ik_app(
     let kx = ik_attn_linear(gb, xin[1], &format!("{l}W_kx"), hid, kxw, t, &format!("{a}kx"));
     let vx = ik_attn_linear(gb, xin[2], &format!("{l}W_vx"), hid, kxw, t, &format!("{a}vx"));
 
-    // the projected rows by position, for the short convolutions
-    let kvw = 128 * d.nkv;
-    let kraw = gb.get_or_add_persistent_tensor(format!("{a}kraw"), bf, &[kvw, d.hist]);
-    let vraw = gb.get_or_add_persistent_tensor(format!("{a}vraw"), bf, &[kvw, d.hist]);
-    gb.add_node("gaudium_ik_save", format!("{a}save_k"), &[kx, io.cursor], &[kraw], &u32_params(&[0]));
-    gb.add_node("gaudium_ik_save", format!("{a}save_v"), &[vx, io.cursor], &[vraw], &u32_params(&[0]));
-
-    // queries and relative states
-    let kv_dt = if d.kv_fp8 { SynDataType::Fp8_143 } else { bf };
-    let (c, nchx) = if sliding { (d.ring, 1) } else { (d.chunk, nch) };
-    let b = d.nkv * nchx;
-    let r = d.gq * t;
-    let ng = d.nh / 8;
-    let qsc = gb.get_or_add_persistent_tensor(format!("{l}qsc"), f32t, &[128, d.nh]);
-    let rsc = gb.get_or_add_persistent_tensor(format!("{l}rsc"), f32t, &[128, ng]);
-    // (a Direct product takes the same queries for every chunk of keys)
-    let qb = gb.add_persistent_tensor(format!("{a}qb"), kv_dt, &[128, r, if d.pieced { d.nkv } else { b }]);
-    let rs = gb.add_persistent_tensor(format!("{a}rs"), bf, &[128, ng * t]);
-    let mut qprep_params = vec![
-        0,
-        d.nkv as u32,
-        ik_rel_off(d.nh) as u32,
-        u32::from(!sliding),
-        f32_bits(d.qk_clip),
-        f32_bits(d.rel_clip),
-    ];
-    if d.kv_fp8 {
-        qprep_params.push(f32_bits(if sliding { d.kv_q_mul_s } else { d.kv_q_mul_g }));
+    // The rows of the lanes: each has caches, rings and histories of its own. The products of the
+    // weights take the rows of all of them.
+    let lanes = io.cursors.len();
+    let own = t / lanes as u64;
+    if lanes == 0 || own * lanes as u64 != t {
+        return Err(format!("{t} rows are no equal parts of {lanes} lanes"));
     }
-    gb.add_node(
-        "gaudium_ik_qprep",
-        format!("{a}qprep"),
-        &[qx, qsc, rsc, io.tau, io.cursor],
-        &[qb, rs],
-        &u32_params(&qprep_params),
-    );
-
-    // keys and values into the ring / cache
-    let (kk, vk) = if sliding { ("kring", "vring") } else { ("kcache", "vcache") };
-    let kc = gb.get_or_add_persistent_tensor(format!("{a}{kk}"), kv_dt, &[128, c, b]);
-    let vc = gb.get_or_add_persistent_tensor(format!("{a}{vk}"), kv_dt, &[128, c, b]);
-    let kcw = gb.get_or_add_persistent_tensor(format!("{l}kcw"), f32t, &[kvw, d.taps]);
-    let vcw = gb.get_or_add_persistent_tensor(format!("{l}vcw"), f32t, &[kvw, d.taps]);
-    let isd_kv = if sliding {
-        ((d.taps + 1) as f32).powf(-0.5)
-    } else {
-        ((2 * d.taps + 1) as f32).powf(-0.5)
+    let [qx_s, kx_s, vx_s] = [(qx, d.qw, "qx"), (kx, kxw, "kx"), (vx, kxw, "vx")]
+        .map(|(x, w, n)| ik_lane_rows(gb, x, bf, w, own, lanes, &format!("{a}{n}")));
+    // (the sink may be a part of the queries' product)
+    let sink_s = match d.sink_off {
+        Some(_) => qx_s.clone(),
+        None => ik_lane_rows(gb, sink, bf, d.nh, own, lanes, &format!("{a}sink")),
     };
-    let mut kvprep_params = vec![
-        0,
-        u32::from(sliding),
-        u32::from(!sliding),
-        kvw as u32,
-        f32_bits(isd_kv),
-        f32_bits(d.qk_clip),
-    ];
-    if d.kv_fp8 {
-        kvprep_params.push(f32_bits(d.kv_k_mul));
-        kvprep_params.push(f32_bits(d.kv_v_mul));
+    let mut cores = Vec::with_capacity(lanes);
+    for (j, &cursor) in io.cursors.iter().enumerate() {
+        let a = &ik_lane_pfx(lanes, j, io.apfx);
+        cores.push(append_ik_attention(gb, d, l, a, [qx_s[j], sink_s[j], kx_s[j], vx_s[j]], cursor, io.tau, sliding, own, nch, lanes)?);
     }
-    gb.add_node(
-        "gaudium_ik_kvprep",
-        format!("{a}kvprep"),
-        &[kraw, vraw, kx, vx, kcw, vcw, io.cursor],
-        &[kc, vc],
-        &u32_params(&kvprep_params),
-    );
-    // the node writes some rows of the ring or cache: kept from the compiler's persistent-output
-    // reuse, in BF16 as in FP8
-    gb.mark_kept(kc);
-    gb.mark_kept(vc);
-
-    // relative-position bias of every head against the backward distance (reversed, padded)
-    let rs3 = ik_view(gb, rs, &format!("{a}rs3"), bf, &[128, ng * t, 1]);
-    let bias = if d.pieced {
-        // one product per four heads
-        let proj = gb.get_or_add_persistent_tensor(format!("{l}PROJ"), bf, &[128, 4 * d.bw, 2]);
-        let bias = gb.add_persistent_tensor(format!("{a}bias3"), f32t, &[4 * d.bw, ng * t, 2]);
-        gb.op_batch_gemm(format!("{a}bias_gemm"), rs3, proj, bias, false, true);
-        bias
-    } else {
-        let proj = gb.get_or_add_persistent_tensor(format!("{l}PROJ"), bf, &[128, 8 * d.bw, 1]);
-        let bias3 = gb.add_persistent_tensor(format!("{a}bias3"), f32t, &[8 * d.bw, ng * t, 1]);
-        gb.op_batch_gemm(format!("{a}bias_gemm"), rs3, proj, bias3, false, true);
-        ik_view(gb, bias3, &format!("{a}bias"), f32t, &[8 * d.bw, ng * t])
-    };
-
-    // scores, softmax numerator, values
-    let scores = gb.add_persistent_tensor(format!("{a}scores"), f32t, &[c, r, b]);
-    gb.op_batch_gemm(format!("{a}qk"), qb, kc, scores, false, true);
-    let pm = gb.add_persistent_tensor(format!("{a}P"), kv_dt, &[c, r, b]);
-    let stats = gb.add_persistent_tensor(format!("{a}stats"), f32t, &[64, 2, r, b]);
-    let score_scale = if d.kv_fp8 {
-        let qmul = if sliding { d.kv_q_mul_s } else { d.kv_q_mul_g };
-        128f32.powf(-0.5) / (qmul * d.kv_k_mul)
-    } else {
-        128f32.powf(-0.5)
-    };
-    let mut soft_params = vec![
-        t as u32,
-        0,
-        if sliding { d.window as u32 } else { 0 },
-        u32::from(sliding),
-        nchx as u32,
-        d.gq as u32,
-        d.boff as u32,
-        f32_bits(score_scale),
-    ];
-    if d.kv_fp8 {
-        soft_params.push(f32_bits(d.kv_p_mul));
-    }
-    gb.add_node(
-        "gaudium_ik_softmax",
-        format!("{a}softmax"),
-        &[scores, bias, io.cursor],
-        &[pm, stats],
-        &u32_params(&soft_params),
-    );
-    let ao_part = gb.add_persistent_tensor(format!("{a}ao_part"), f32t, &[128, r, b]);
-    gb.op_batch_gemm(format!("{a}pv"), pm, vc, ao_part, false, false);
-    let core = gb.add_persistent_tensor(format!("{a}core"), bf, &[ik_heads_width(d.nh), t]);
-    let mut comb_params = vec![nchx as u32, ik_gate_off(d.nh) as u32];
-    comb_params.extend(d.sink_off.map(|o| o as u32));
-    if d.kv_fp8 {
-        comb_params.push(f32_bits(1.0 / (d.kv_p_mul * d.kv_v_mul)));
-    }
-    gb.add_node(
-        "gaudium_ik_combine",
-        format!("{a}combine"),
-        &[ao_part, stats, qx, sink],
-        &[core],
-        &u32_params(&comb_params),
-    );
+    let core = ik_lanes_joined(gb, &cores, bf, ik_heads_width(d.nh), t, &format!("{a}core"));
     let attn = ik_attn_linear(gb, core, &format!("{l}W_o"), ik_heads_width(d.nh), hid, t, &format!("{a}attn"));
 
     // convolution over the attention output, and the f32 residual stream
     let isd = ((d.taps + 1) as f32).powf(-0.5);
-    let araw = gb.get_or_add_persistent_tensor(format!("{a}araw"), bf, &[hid, d.hist]);
-    gb.add_node("gaudium_ik_save", format!("{a}save_a"), &[attn, io.cursor], &[araw], &u32_params(&[0]));
-    let acw = gb.get_or_add_persistent_tensor(format!("{l}acw"), f32t, &[hid, d.taps]);
-    let resid = gb.add_persistent_tensor(format!("{a}resid"), f32t, &[hid, t]);
-    gb.add_node(
-        "gaudium_ik_conv",
-        format!("{a}conv_a"),
-        &[araw, acw, io.x_in, ctl, io.cursor],
-        &[resid],
-        &u32_params(&[0, f32_bits(isd)]),
-    );
+    let attn_s = ik_lane_rows(gb, attn, bf, hid, own, lanes, &format!("{a}attn"));
+    let x_in_s = ik_lane_rows(gb, io.x_in, bf, hid, own, lanes, &format!("{a}x_in"));
+    let mut parts = Vec::with_capacity(lanes);
+    for (j, &cursor) in io.cursors.iter().enumerate() {
+        let a = ik_lane_pfx(lanes, j, io.apfx);
+        let araw = gb.get_or_add_persistent_tensor(format!("{a}araw"), bf, &[hid, d.hist]);
+        gb.add_node("gaudium_ik_save", format!("{a}save_a"), &[attn_s[j], cursor], &[araw], &u32_params(&[0]));
+        let acw = gb.get_or_add_persistent_tensor(format!("{l}acw"), f32t, &[hid, d.taps]);
+        let resid = ik_lane_part(gb, lanes, &format!("{a}resid"), f32t, &[hid, own]);
+        gb.add_node(
+            "gaudium_ik_conv",
+            format!("{a}conv_a"),
+            &[araw, acw, x_in_s[j], ctl, cursor],
+            &[resid],
+            &u32_params(&[0, f32_bits(isd)]),
+        );
+        parts.push(resid);
+    }
+    let resid = ik_lanes_joined(gb, &parts, f32t, hid, t, &format!("{a}resid"));
 
     // MLP input
     let q_mlp = gb.get_or_add_persistent_tensor(format!("{l}q_mlp"), f32t, &[hid, 1]);
@@ -1267,18 +1350,24 @@ fn append_ik_app(
     };
 
     // convolution over the expert output and the layer's output
-    let mraw = gb.get_or_add_persistent_tensor(format!("{a}mraw"), bf, &[hid, d.hist]);
-    gb.add_node("gaudium_ik_save", format!("{a}save_m"), &[mo, io.cursor], &[mraw], &u32_params(&[0]));
-    let mcw = gb.get_or_add_persistent_tensor(format!("{l}mcw"), f32t, &[hid, d.taps]);
-    let out = gb.add_persistent_tensor(format!("{a}out"), bf, &[hid, t]);
-    gb.add_node(
-        "gaudium_ik_conv",
-        format!("{a}conv_m"),
-        &[mraw, mcw, resid, io.cursor],
-        &[out],
-        &u32_params(&[0, f32_bits(isd)]),
-    );
-    Ok(out)
+    let mo_s = ik_lane_rows(gb, mo, bf, hid, own, lanes, &format!("{a}mo"));
+    let mut outs = Vec::with_capacity(lanes);
+    for (j, &cursor) in io.cursors.iter().enumerate() {
+        let a = ik_lane_pfx(lanes, j, io.apfx);
+        let mraw = gb.get_or_add_persistent_tensor(format!("{a}mraw"), bf, &[hid, d.hist]);
+        gb.add_node("gaudium_ik_save", format!("{a}save_m"), &[mo_s[j], cursor], &[mraw], &u32_params(&[0]));
+        let mcw = gb.get_or_add_persistent_tensor(format!("{l}mcw"), f32t, &[hid, d.taps]);
+        let out = ik_lane_part(gb, lanes, &format!("{a}out"), bf, &[hid, own]);
+        gb.add_node(
+            "gaudium_ik_conv",
+            format!("{a}conv_m"),
+            &[mraw, mcw, parts[j], cursor],
+            &[out],
+            &u32_params(&[0, f32_bits(isd)]),
+        );
+        outs.push(out);
+    }
+    Ok(ik_lanes_joined(gb, &outs, bf, hid, t, &format!("{a}out")))
 }
 
 /// The experts as one node: the pass of `direct_experts::pieces` over the layer's expanded banks.
@@ -1415,13 +1504,17 @@ impl IkDims {
 }
 
 /// Appends the normed embedding gather: `x0 = norm(table[id])`.
-fn append_ik_embed(gb: &mut GraphBuilder, d: &IkDims, ids: TensorId, t: u64) -> TensorId {
+fn append_ik_embed(gb: &mut GraphBuilder, d: &IkDims, ids: &[TensorId], t: u64) -> TensorId {
     let bf = SynDataType::Bf16;
     let table = gb.get_or_add_persistent_tensor("embed", bf, &[d.hid, d.vocab_in]);
     let w = gb.get_or_add_persistent_tensor("w_embed", bf, &[d.hid]);
-    let e = gb.add_persistent_tensor("x0g", bf, &[d.hid, t]);
+    let lanes = ids.len();
+    let parts: Vec<TensorId> = (0..lanes).map(|j| ik_lane_part(gb, lanes, &ik_lane_pfx(lanes, j, "x0g"), bf, &[d.hid, t / lanes as u64])).collect();
     let x0 = gb.add_persistent_tensor("x0", bf, &[d.hid, t]);
-    gb.op_gather_bf16("embed_gather", table, ids, e, 1);
+    for (j, (&ids, &part)) in ids.iter().zip(&parts).enumerate() {
+        gb.op_gather_bf16(if j == 0 { "embed_gather".into() } else { format!("embed_gather_s{j}") }, table, ids, part, 1);
+    }
+    let e = ik_lanes_joined(gb, &parts, bf, d.hid, t, "x0g");
     gb.add_node(
         "gaudium_ga_rmsnorm",
         "embed_norm",
@@ -1521,7 +1614,14 @@ pub fn try_build_step_graph(
     t: u64,
     elf_hashes: &[(String, String)],
 ) -> Result<GraphBuilder, String> {
-    try_build_step_graph_inner(d, lmax, nch, t, elf_hashes, false)
+    try_build_step_graph_inner(d, lmax, nch, t, elf_hashes, false, 1)
+}
+
+/// The step of `lanes` streams with `t` rows each. What a stream alone has is named with its place
+/// (`s0_A7_kring`, `s0_ids`, `s0_cursor`); the rows of the other tensors are the streams' behind one
+/// another. The nodes over them are those of one stream's step, so its rows get the same bits.
+pub(crate) fn try_build_lanes_step_graph(d: &IkDims, lmax: u64, nch: u64, t: u64, lanes: usize) -> Result<GraphBuilder, String> {
+    try_build_step_graph_inner(d, lmax, nch, t, &[], false, lanes)
 }
 
 /// Fallible coupled on-card sampled variant (`try_*`).
@@ -1532,7 +1632,7 @@ pub fn try_build_step_graph_samp(
     t: u64,
     elf_hashes: &[(String, String)],
 ) -> Result<GraphBuilder, String> {
-    try_build_step_graph_inner(d, lmax, nch, t, elf_hashes, true)
+    try_build_step_graph_inner(d, lmax, nch, t, elf_hashes, true, 1)
 }
 
 /// Monolithic decode step `g_ik_step_T{t}_C{nch}`: embedding, every layer application, the final
@@ -1567,21 +1667,33 @@ fn try_build_step_graph_inner(
     t: u64,
     elf_hashes: &[(String, String)],
     sampled: bool,
+    lanes: usize,
 ) -> Result<GraphBuilder, String> {
+    if lanes == 0 || (sampled && lanes > 1) {
+        return Err("a step of no lanes, or one that samples for several".into());
+    }
     let mut gb = ik_graph_for(
         d,
         format!(
-            "g_ik_{}{}_T{t}_C{nch}_A{}",
+            "g_ik_{}{}{}_T{t}_C{nch}_A{}",
             if sampled { "sstep" } else { "step" },
             d.step_tag(),
+            if lanes > 1 { format!("_B{lanes}") } else { String::new() },
             d.n_apps
         ),
         elf_hashes,
     );
-    let ids = gb.add_persistent_tensor("ids", SynDataType::Int32, &[t]);
-    let cursor = gb.add_persistent_tensor("cursor", SynDataType::Int32, &[1]);
+    let mut ids = Vec::with_capacity(lanes);
+    let mut cursors = Vec::with_capacity(lanes);
+    for j in 0..lanes {
+        ids.push(gb.add_persistent_tensor(ik_lane_pfx(lanes, j, "ids"), SynDataType::Int32, &[t]));
+        cursors.push(gb.add_persistent_tensor(ik_lane_pfx(lanes, j, "cursor"), SynDataType::Int32, &[1]));
+    }
+    let cursor = cursors[0];
+    // (from here on the rows of all lanes)
+    let t = t * lanes as u64;
     let tau = gb.get_or_add_persistent_tensor("tau", SynDataType::Float, &[lmax]);
-    let x0 = append_ik_embed(&mut gb, d, ids, t);
+    let x0 = append_ik_embed(&mut gb, d, &ids, t);
     let mut src = vec![x0];
     let ctl_msg = d
         .run_apps()
@@ -1611,7 +1723,7 @@ fn try_build_step_graph_inner(
             x_in,
             states: four(&st, x_in),
             msg,
-            cursor,
+            cursors: &cursors,
             tau,
             // a step (decode, verify) runs few rows: the routed kernels
             dense_experts: false,
@@ -1639,7 +1751,7 @@ fn try_build_step_graph_inner(
 pub fn build_embed_graph(d: &IkDims, t: u64, elf_hashes: &[(String, String)]) -> GraphBuilder {
     let mut gb = ik_graph(format!("g_ik_embed_T{t}"), elf_hashes);
     let ids = gb.add_persistent_tensor("ids", SynDataType::Int32, &[t]);
-    let _ = append_ik_embed(&mut gb, d, ids, t);
+    let _ = append_ik_embed(&mut gb, d, &[ids], t);
     gb
 }
 
@@ -1691,7 +1803,7 @@ pub fn try_build_app_graph(
         x_in,
         states,
         msg,
-        cursor,
+        cursors: &[cursor],
         tau,
         dense_experts,
     };

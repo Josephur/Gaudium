@@ -460,23 +460,92 @@ pub(crate) fn op_prof() -> bool {
     std::env::var_os("GAUDIUM_DIRECT_OP_PROF").is_some()
 }
 
-/// The device time of every operation of `nodes` run alone, beside
-/// the time `est` gives it in the schedule of its program. The operations write their own outputs
-/// only, so any resident memory serves as input.
-pub(crate) fn solo(session: &mut DagSession, what: &str, nodes: &[Node], est: &[u32]) -> Result<(), Error> {
+/// What `run` makes of a program the session `built`. The inner error: the session refused to build it, nothing
+/// ran, and another program may be tried. The outer one: it failed while it ran or was released, and the session
+/// is of no use any more.
+// TODO(rusty-bends-overhaul): an error after a program was built is never reported as a refusal.
+fn ran<D, T>(built: Result<D, Error>, run: impl FnOnce(D) -> Result<T, Error>) -> Result<Result<T, Error>, Error> {
+    match built {
+        Ok(program) => run(program).map(Ok),
+        Err(refused) => Ok(Err(refused)),
+    }
+}
+
+/// What every operation of `nodes` costs: each launch after the first, and the first with what a program
+/// costs around it, beside the time `est` gives the operation in the schedule of its program and the
+/// operations it waits for. `buffers` are the buffers `nodes` work in. The copies of an operation write
+/// the same bytes again and again, so the contents mean nothing afterwards.
+pub(crate) fn solo(session: &mut DagSession, what: &str, nodes: &[Node], est: &[u32], buffers: &[Span]) -> Result<(), Error> {
     for (i, node) in nodes.iter().enumerate() {
-        let (op, class) = match &node.op {
-            op @ Operation::Tpc(_) => (op, "tpc"),
-            op @ Operation::Edma(_) => (op, "edma"),
-            op => (op, "mme"),
+        let class = match &node.op {
+            Operation::Tpc(_) => "tpc",
+            Operation::Edma(_) => "edma",
+            _ => "mme",
         };
-        let dag = session.prepare(|_| Ok(vec![Node { op: op.clone(), after: vec![] }]))?;
-        let seq = session.run_sequence_traced(&[&dag, &dag, &dag])?;
-        let us = seq.runs.iter().filter_map(|r| r.device.as_ref()).map(|d| d.span_ticks as f64 / TICKS_PER_US);
-        eprintln!("[op-prof] {what} {i} {class} {:.1} us (est {})", us.fold(f64::INFINITY, f64::min), est.get(i).copied().unwrap_or(0));
-        session.release(dag)?;
+        let line = each(session, [4, 20], buffers, |_, n| {
+            Ok((0..n).map(|k| Node { op: node.op.clone(), after: k.checked_sub(1).into_iter().collect() }).collect())
+        })?;
+        let planned = f64::from(est.get(i).copied().unwrap_or(0)) / 10.0;
+        eprintln!("[op-prof] {what} {i} {class} {line} (planned {planned:.1}) after {:?}", node.after);
     }
     Ok(())
+}
+
+/// What the operations of `nodes`, whose edges count from the first of them, cost together: a program repeats them, each time
+/// behind the time before. The sum of [`solo`] less this is what runs side by side.
+pub(crate) fn group(session: &mut DagSession, what: &str, nodes: Vec<Node>, buffers: &[Span]) -> Result<(), Error> {
+    let count = nodes.len();
+    let line = each(session, [2, 10], buffers, |b, n| Ok(repeated(&edges(b, nodes.clone(), buffers, &[], what)?, n)))?;
+    eprintln!("[op-prof] {what}, {count} operations together: {line}");
+    Ok(())
+}
+
+/// `n` copies of a program: the operations of a copy that wait for nothing wait for the last ones of the copy before it.
+fn repeated(one: &[Node], n: usize) -> Vec<Node> {
+    let last: Vec<usize> = (0..one.len()).filter(|i| !one.iter().any(|x| x.after.contains(i))).collect();
+    let copy = |k: usize| {
+        let (first, last) = (k * one.len(), &last);
+        one.iter().map(move |x| Node {
+            op: x.op.clone(),
+            after: match &x.after[..] {
+                [] if k > 0 => last.iter().map(|l| first - one.len() + l).collect(),
+                after => after.iter().map(|a| first + a).collect(),
+            },
+        })
+    };
+    (0..n).flat_map(copy).collect()
+}
+
+/// The time of one more copy in the program `copies` makes of so many, from the two counts `counts`, or that the
+/// session refused such a program.
+fn each(
+    session: &mut DagSession,
+    counts: [usize; 2],
+    buffers: &[Span],
+    copies: impl Fn(&DagBinder<'_>, usize) -> Result<Vec<Node>, Error>,
+) -> Result<String, Error> {
+    let mut wall = |n: usize| {
+        let built = session.prepare_tiled_windows_reusing(buffers, |b| copies(b, n));
+        ran(built, |dag| {
+            let mut us = f64::INFINITY;
+            for _ in 0..5 {
+                let t = std::time::Instant::now();
+                session.run_streamed(&dag)?;
+                us = us.min(t.elapsed().as_secs_f64() * 1e6);
+            }
+            session.release(dag)?;
+            Ok(us)
+        })
+    };
+    let [few, many] = counts;
+    let cost = match wall(few)? {
+        Ok(a) => wall(many)?.map(|b| (a, (b - a) / (many - few) as f64)),
+        Err(e) => Err(e),
+    };
+    Ok(match cost {
+        Ok((a, each)) => format!("{each:.1} us, the first {:.1}", a - each * (few - 1) as f64),
+        Err(e) => format!("refused: {e}"),
+    })
 }
 
 /// The rows one prompt program may take from position `pos` on, as `GAUDIUM_DIRECT_PROMPT_ROWS`
@@ -609,6 +678,15 @@ mod tests {
                 assert_eq!((own, lanes), if one { (Some(there), nothing.clone()) } else { (None, there) });
             }
         }
+    }
+
+    #[test]
+    fn only_a_program_that_was_never_built_is_refused() {
+        let e = |s: &str| -> Error { s.into() };
+        assert_eq!(ran(Ok(2), |n| Ok(n * 3)).unwrap().unwrap(), 6);
+        let refused = ran(Err::<i32, _>(e("no window")), |_| -> Result<i32, Error> { unreachable!("a refused program ran") });
+        assert_eq!(refused.unwrap().unwrap_err().to_string(), "no window");
+        assert_eq!(ran(Ok(()), |()| Err::<i32, _>(e("wait timed out"))).unwrap_err().to_string(), "wait timed out");
     }
 
     #[test]

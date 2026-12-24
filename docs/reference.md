@@ -583,6 +583,15 @@ Serve options:
                         If eager preparation stops early, missing recipes remain
                         on demand. See docs/reference.md.
   --idle-park <secs>    Auto-release Gaudi 2 after N seconds idle (0=off, default: 300)
+  --exit-on-card-fault <dir>
+                        When a fault closes the card for good, answer the waiting
+                        requests with the reason, shut down (at most 60 s) and exit
+                        with code 75, so that a service manager starts the server
+                        again. <dir> (existing, absolute) keeps the times of these
+                        exits: a third fault within 30 minutes does not exit, the
+                        server then stays, closed, with its message. An ordinary
+                        stop is unchanged. Off by default: the card stays closed
+                        until the server is restarted
   --switch-hold <secs|id=secs>
                         Minimum seconds a loaded model stays resident before a request for
                         another model may swap it out (default: 0, off; up to 86400; or
@@ -615,7 +624,8 @@ Serve options:
                         count, given or default, shrinks to what fits beside the
                         context, down to 0 (logged with the numbers)
   --parallel <N|id=N>   Requests a model runs at once (default: 1; at most 16 for
-                        generation, up to 64 for embedding models; pass <id>=<N> for a
+                        generation, up to 64 for embedding models and on the Direct
+                        engine, there 32 for Gemma 4; pass <id>=<N> for a
                         single model on mixed servers): each in a
                         lane of its own (its own K/V rows, recurrent state and prefix
                         reuse), the decoding lanes in each compatible group
@@ -1193,9 +1203,13 @@ Engine environment variables:
   GAUDIUM_DIRECT_ROUTED_PROFILE  Absolute directory with the config.json and
                         images/ of the G2R1 Reports MME image, alone or beside
                         the NIC image (a --q4-direct-nic profile), for the server
-                        workers of --q3-direct models that route experts. Unset:
+                        workers of Direct models that route experts. Unset:
                         they inherit SCAL_CFG_OVERRIDE_PATH and
                         HABANA_SCAL_BIN_PATH. Needed beside --mme-buckets-v2.
+                        An --ik2-direct model with several lanes has 224 MiB for
+                        commands instead of 128: the server makes it a private
+                        copy of a profile with the NIC image. One without that
+                        image needs a config-wide.json.
   GAUDIUM_LANE_STORES   0 = several lanes of Direct Qwen3.8, Qwen4, Muse Glimmer
                         and Gemma 4 keep their prompts in the lanes alone, not on the
                         card beside them (--prefix-park-gb), in host memory
@@ -1210,7 +1224,8 @@ Engine environment variables:
   GAUDIUM_MG_DRAFT_DEBUG Set (any value) = log per-cycle Muse Glimmer DFlash2
                         draft/target token comparisons to stderr.
   GAUDIUM_MG_PF_PROF   Tile starts, e.g. 7680,32256 = after a Muse Glimmer load, print the
-                        host and device time split of single and paired prefill tiles there.
+                        host and device time split of single and paired prefill tiles there,
+                        and of a one-row step and a drafted block.
   GAUDIUM_MG_PF_PAIR   0 = disable two-tile staggered MME/TPC paired prefill on Muse Glimmer
                         Direct and run single 512-row prompt tiles.
   GAUDIUM_MG_LANE_PAGES  1 or 0 = batched Muse Glimmer Direct lanes of 8192 tokens
@@ -1223,9 +1238,11 @@ Engine environment variables:
                         matrix-engine operations or without the kernel launches. The
                         output is meaningless; a Muse Glimmer load uploads no weights
                         and ends after GAUDIUM_MG_PF_PROF.
-  GAUDIUM_DIRECT_OP_PROF  1 = at the load of a Muse Glimmer Direct model print the
-                        device time of each operation of its prompt programs run
-                        alone, beside the time the program order counts for it.
+  GAUDIUM_DIRECT_OP_PROF  1 = at the load of a Muse Glimmer Direct model print what
+                        each operation of its prompt, step and drafter programs costs
+                        run alone, a launch and the first one, beside the time the
+                        program order counts for it and the operations it waits for,
+                        and what some of them cost together.
   GAUDIUM_DIRECT_PROMPT_ROWS  <rows>[@<position>] = test run: at most this many prompt
                         rows in one program of Muse Glimmer Direct from the position
                         on (1, 16, 512, 1024). The reply must not depend on it.
@@ -1239,6 +1256,9 @@ Engine environment variables:
                         are not counted). On a --q4-direct-model: the same of the
                         steps that write, with the time of each kind of operation.
                         Several windows: first,count;first,count.
+                        Set at all (0,0), an --ik2-direct model also prints each
+                        program it prepares and, at its end, its steps by shape
+                        with their mean time.
   GAUDIUM_PAGES_BENCH  Parts mme,tpc,unit,shapes,rows,dense,trace,overlap,numbers = before a Muse Glimmer Direct
                         load, time the building blocks of paged prompt attention on
                         scratch memory, print them and stop without loading a model.
@@ -1394,40 +1414,25 @@ Qwen prefill environment variables:
                         prompt tile with its own first score product. Default on:
                         the previous program of the tile computes it while its last
                         softmax runs (token-identical).
-  GAUDIUM_Q4_DIRECT_PREFILL_COMMIT  Set to 1 for Qwen4 Direct only.
-                        Commit the FP32 state through the final real row of each
-                        32- or 64-row prompt tile. Shorter tiles and speculative
-                        steps keep replay. Long prompts then read in tiles of
-                        512 rows (256 or 128 where 512 do not fit). The default
-                        is 0.
+  GAUDIUM_Q4_DIRECT_PREFILL_COMMIT  1 (default) or 0, for Qwen4 Direct only. 1 =
+                        one program per prompt width instead of two, and long
+                        prompts read in tiles of 512 rows (256 or 128 where 512
+                        do not fit). 0 is for comparisons: the same replies, but
+                        the first 32,768 positions are read in steps of 8 rows,
+                        which is slower. Setting 1 without --q4-direct is an
+                        error.
                         On a routed server it applies to every Qwen4 Direct alias
                         and no other, with or without a drafter, at any context.
-                        The lanes of --parallel always read prompts this way; there
-                        it only selects the block recurrence below.
+                        The lanes of --parallel always read prompts this way.
   GAUDIUM_DIRECT_BLOCK_GDN  0 = run the DeltaNet recurrence of Direct Qwen3.6 prompt
                         tiles one row at a time, as replies do. 1 (default) =
                         four rows at a time, which is faster and rounds
                         differently.
-  GAUDIUM_Q4_DIRECT_BLOCK_GDN  0 = run the DeltaNet recurrence of Qwen4 Direct
-                        prompt steps of 32 rows and more one row at a time.
-                        1 = four rows at a time, which is faster and rounds
-                        differently. It needs GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=1
-                        and is the default with it.
-  GAUDIUM_Q4_DIRECT_IN_PLACE  Positions at the front of the context whose K/V rows
-                        the prompt tiles of one-lane Qwen4 Direct (32 rows and
-                        more) read in the cache itself. From there on every query
-                        row gathers its own copy of the rows it picked. The same
-                        rows count either way, added up in another order. Unset =
-                        as far as that is the cheaper way, the same in every load
-                        of a configuration and printed at load. 0 = gather
-                        everywhere. Otherwise a multiple of 4096 that fits. A
-                        load whose command pages do not hold these programs
-                        gathers everywhere and says so.
   GAUDIUM_Q4_DIRECT_PROMPT_BLOCK  Rows of a prompt that one-lane Qwen4 Direct reads
                         in one pass: several 512-row tiles whose routed experts
                         see the rows of all of them at once. 1024 or 2048
                         (default), 0 = single tiles. Same tokens either way. It
-                        needs GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=1. A load without
+                        is off with GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=0. A load without
                         room for it reads single tiles and says so.
 
 Gemma 4 environment variables:
@@ -1686,7 +1691,7 @@ Generate options:
                         On Qwen4 with --lanes 1, add --q4-prompt-128 to process
                         128 real prompt rows at a time, or --q4-prompt-256 for
                         256 real prompt rows at a time (up to 49,152 context).
-                        Requires the pinned direct_rows_group_wide_gaudi2.o kernel and a
+                        Requires the pinned direct_rows_place_gaudi2.o kernel and a
                         larger workspace.
                         Short tails use the regular panels. Off by default.
                         Qwen4 weights: --precision bf16 (default), fp8 or
@@ -1706,16 +1711,22 @@ Generate options:
   --ik2-direct <H6>     Direct-SCAL for Inkling 2 on Linux x86-64 (--generate first).
                         One lane, BF16 weights or, with --precision
                         hybrid-moe-fp8, experts converted to FP8 at load (about
-                        half the memory, no calibration), BF16 K/V and readout, K=0, greedy or sampled. --max-ctx is a multiple of
+                        half the memory, no calibration), BF16 K/V and readout,
+                        greedy or sampled. --spec mtp (--draft-k 1 to 7, default 7)
+                        drafts with the checkpoint's own block drafter; the reply is
+                        the same with and without it. --max-ctx is a multiple of
                         4096 up to the model's limit; a context the card does not
                         hold is refused with its bytes. A follow-up turn resumes at
                         the last kept multiple of the prompt tile, 1024 tokens where
                         it fits (--prefix-cache positions, as many as fit behind the
-                        context). MTP drafts, images, FP8 dense weights and the NIC taps
-                        are refused so far. The MME image is the one that routes
+                        context). Images, FP8 dense weights and the NIC taps are
+                        refused so far. The MME image is the one that routes
                         experts (docs/g2cfirm.md, GAUDIUM_DIRECT_ROUTED_PROFILE).
                         With --serve, --ik2-direct-model <id> selects an Inkling 2
-                        alias it serves (repeatable).
+                        alias it serves (repeatable); with --draft-model
+                        <id>=mtp it drafts with the checkpoint's own drafter, and
+                        with --parallel its lanes share steps where that makes
+                        more tokens a second than steps of their own.
   --ik2-direct-batch    Run standalone Inkling 2 Direct-SCAL generation, one lane,
                         greedy, with --model <dir>, --kernels <dir>, --h6 <file> and
                         --prompts <file> (JSONL, prompt_ids or prompt). --out <file>
@@ -1733,6 +1744,12 @@ Generate options:
                         position (its result is meaningless, its work is not).
                         --score-last <n> scores the last n tokens of every prompt as
                         its forced continuation and prints their mean NLL.
+                        --draft writes with the checkpoint's block drafter
+                        (mtp.safetensors), --draft-check every request without it
+                        and then with it, and fails unless both write the same
+                        tokens. --draft-k <list> names the draft counts a step
+                        chooses between by acceptance and time (1 to 7, default
+                        7,3,1; one count is fixed).
                         --precision hybrid-moe-fp8 runs the experts in FP8 (default
                         BF16).
                         --plan-only prints the memory plan and packs every weight
@@ -1752,8 +1769,9 @@ Generate options:
                         --serve accepts one text lane without prefix reuse. Both use
                         --mme-buckets-v2 and are slower than ordinary tiled prefill.
   --q4-resume-prefill <dir>  Restore matching BF16 text state on Wave MME or Direct-SCAL,
-                        K=0, context 4096. Use only trusted local files. Both paths
-                        rerun the prediction head. Exclude restores from prefill rates.
+                        K=0, context 4096. Each engine restores what it saved: they keep
+                        the recurrence in different forms. Use only trusted local files.
+                        Both paths rerun the prediction head. Exclude restores from prefill rates.
   --max-new <N>         Maximum tokens to generate (default: 64)
   --max-ctx <N>         Context capacity, multiple of 4096 (default: 4096)
   --temperature <F>     Sampling temperature; 0 = greedy (default: 0.0)
@@ -1768,8 +1786,9 @@ Generate options:
                         setting (repeatable; T = 0 is greedy): every request runs once
                         per listed setting, in place of --temperature / --top-k / --top-p /
                         --min-p / --seed / --coupled / --sample-check
-  --coupled <0|1>       Sampled speculative requests: DSpine drafts are drawn with the
-                        verify's position noise on the drafter's own candidate scores
+  --coupled <0|1>       Sampled speculative requests: DSpine drafts, and the DFlash2
+                        drafts of Direct Muse Glimmer, are drawn with the verify's
+                        position noise on the drafter's own candidate scores
                         (default 1). Tokens never change, only draft acceptance
   --draft-trunc <0|1>   Coupled drafts also apply top-k / top-p / min-p to the drafter's
                         candidates (default 1; 0 = temperature and noise only)

@@ -247,7 +247,7 @@ fn stream(plan: &DecodePlan, token: bool, store: &SafetensorsStore, spec: &Model
                 if size != bank.bytes() {
                     return Err(format!("{name}: packed {size} bytes, planned {}", bank.bytes()).into());
                 }
-                place(pool, name, bank, data)?;
+                place(pool, name, bank, data, name == "embed_table")?;
             } else {
                 matrices(&packer, pool, name, bank, tiles, data).map_err(|e| format!("packing {name}: {e}"))?;
             }
@@ -267,9 +267,9 @@ fn vocabulary<'env>(name: &str, data: Cow<'env, [u8]>) -> Result<Source<'env>> {
     }
 }
 
-/// A weight no matrix engine reads, as it is. The embedding rows are checked like the matrices.
-fn place<'env>(pool: &Pool<'_, 'env>, name: &str, dst: Span, data: Source<'env>) -> Result<()> {
-    if name != "embed_table" {
+/// A weight as it is; `finite`: checked like the matrices (the embedding rows and copies of those).
+fn place<'env>(pool: &Pool<'_, 'env>, name: &str, dst: Span, data: Source<'env>, finite: bool) -> Result<()> {
+    if !finite {
         return pool.copy(name, dst, data);
     }
     pool.pack(name, dst, 2, move |at, out| {

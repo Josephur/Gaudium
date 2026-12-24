@@ -37,6 +37,7 @@ mod direct_calibrate;
 /// The kernels of a block drafter at the shapes of its own graph.
 mod direct_dflash2;
 mod direct_experts;
+mod direct_gdn;
 mod graph_shared;
 mod host_pick;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -44,20 +45,27 @@ pub mod direct_load;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_order;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) mod direct_close;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod direct_owner;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_pages;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod direct_host;
 mod direct_files;
+mod restore_or_read;
 mod direct_prefix;
 pub(crate) use direct_prefix::quietly;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_vit;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod direct_row_list;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_sampling;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_select;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod draft_rows;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod direct_steer;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

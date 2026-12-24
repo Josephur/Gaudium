@@ -39,17 +39,34 @@ void main(tensor x, tensor w, tensor y, int HID)
                 WG[4 * b + 3] = g1.v2 + one;
             }
             for (int t = idx[1]; t < idx[1] + isz[1]; ++t) {
-                float64 sq0 = 0.f, sq1 = 0.f, sq2 = 0.f, sq3 = 0.f;
+                // 256 values of x make two vectors. The FP32 accumulator adds the squares, which are exact, in the lanes of the conversion;
+                // all loads of a row come before its stores, so that no vector waits for the one before.
+                float128 sq0 = {0}, sq1 = {0};
+                #pragma unroll 4
                 for (int b = 0; b < NB; ++b) {
                     int5 xc = {base + b * 256, t, 0, 0, 0};
-                    bfloat128 xb0 = v_bf16_ld_tnsr_b(xc, x); xc[0] += 128; bfloat128 xb1 = v_bf16_ld_tnsr_b(xc, x);
+                    const bfloat128 xb0 = v_bf16_ld_tnsr_b(xc, x); xc[0] += 128; const bfloat128 xb1 = v_bf16_ld_tnsr_b(xc, x);
                     XB[2 * b] = xb0; XB[2 * b + 1] = xb1;
-                    float128 f0 = v_convert_bf16_to_f32_all_b(xb0), f1 = v_convert_bf16_to_f32_all_b(xb1);
-                    sq0 = sq0 + f0.v1 * f0.v1; sq1 = sq1 + f0.v2 * f0.v2; sq2 = sq2 + f1.v1 * f1.v1; sq3 = sq3 + f1.v2 * f1.v2;
+                    sq0 = v_bf16_mac_acc32_b(xb0, xb0, sq0); sq1 = v_bf16_mac_acc32_b(xb1, xb1, sq1);
                 }
-                const float64 ss = REDUCE64((sq0 + sq1) + (sq2 + sq3), P8, P4, P2, P1);
+                const float64 ss = REDUCE64((sq0.v1 + sq0.v2) + (sq1.v1 + sq1.v2), P8, P4, P2, P1);
                 const float64 inv = v_rsqrt_f32(ss * inv_n + eps);
-                for (int b = 0; b < NB; ++b) {
+                int b = 0;
+                for (; b + 4 <= NB; b += 4) {
+                    float128 f[8];
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) f[i] = v_convert_bf16_to_f32_all_b(XB[2 * b + i]);
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) { f[i].v1 = f[i].v1 * inv; f[i].v2 = f[i].v2 * inv; }
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) { f[i].v1 = f[i].v1 * WG[4 * b + 2 * i]; f[i].v2 = f[i].v2 * WG[4 * b + 2 * i + 1]; }
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        int5 oc = {base + b * 256 + i * 128, t, 0, 0, 0};
+                        v_bf16_st_tnsr(oc, y, v_convert_f32_to_bf16_all_b(f[i]));
+                    }
+                }
+                for (; b < NB; ++b) {
                     float128 f0 = v_convert_bf16_to_f32_all_b(XB[2 * b]);
                     float128 f1 = v_convert_bf16_to_f32_all_b(XB[2 * b + 1]);
                     float128 o0; o0.v1 = (f0.v1 * inv) * WG[4 * b];     o0.v2 = (f0.v2 * inv) * WG[4 * b + 1];

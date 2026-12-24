@@ -14,7 +14,7 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use super::batch::BatchLaneServer;
-use crate::engine::direct_batch_worker::{self, BatchLaneAdmit, BatchLaneStepResult, Environment, Features, WorkerProfile};
+use crate::engine::direct_batch_worker::{self, BatchLaneAdmit, Stepped, Environment, Features, WorkerProfile};
 
 const BATCH: WorkerProfile = WorkerProfile {
     version: u64::from_le_bytes(*b"MGBDRAW1"),
@@ -71,6 +71,10 @@ impl direct_batch_worker::LaneServer for BatchLaneServer {
         self.set_steer_dose_next(lane, dose)
     }
 
+    fn set_steer_auto_next(&mut self, lane: usize, reading: Option<usize>, verdict_row: usize) -> Reply<()> {
+        self.set_steer_auto_next(lane, reading, verdict_row)
+    }
+
     fn set_steer_dose_live(&mut self, lane: usize, dose: f32) -> Reply<()> {
         self.set_steer_dose_live(lane, dose)
     }
@@ -80,8 +84,8 @@ impl direct_batch_worker::LaneServer for BatchLaneServer {
     }
 
     fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, cancels: &[usize],
-        host: crate::engine::direct_batch_pick::HostRows<'_>) -> Reply<BatchLaneStepResult> {
-        self.step_with_host(admits, cancels, host).map_err(|e| e.to_string())
+        host: crate::engine::direct_batch_pick::HostRows<'_>) -> Stepped {
+        Ok(self.step_with_host(admits, cancels, host)?)
     }
 }
 
@@ -100,6 +104,7 @@ use super::fusion::{self, Call, Mode, Pace, BLOCK};
 use super::layout::Drafter;
 use super::VOCAB;
 use crate::engine::direct_batch_pick::Control;
+use crate::engine::direct_close::{Repeats, Teardown};
 use crate::engine::direct_feed::{Feed, Launch};
 use crate::engine::direct_image::ImageLimits;
 use crate::{
@@ -123,14 +128,13 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
 };
 
 type Reply<T> = Result<T, String>;
-type Teardown = Arc<Mutex<Option<String>>>;
 
 use crate::engine::direct_owner;
 const READY: u8 = 2;
@@ -175,6 +179,8 @@ const VERIFYING: u8 = 30;
 /// Parent to child: manual activation steering dose (`f32` bits), sent before `GENERATE` or live
 /// during a request when `POST /gaudium/patch` updates the dose.
 const STEER_DOSE: u8 = 31;
+const STEER_AUTO: u8 = 32;
+const STEER_VERDICT: u8 = 33;
 const VERSION: u64 = u64::from_le_bytes(*b"MGOWNERI");
 /// Longest error text a DFusion refusal may carry.
 const MAX_FAIL_TEXT: usize = 1024;
@@ -412,6 +418,7 @@ struct Proxy {
     feed: Feed,
     teardown: Teardown,
     broken: bool,
+    repeats: Repeats,
 }
 
 /// How this engine names itself in the live numbers.
@@ -513,6 +520,7 @@ pub(crate) fn start_with_grant(
         feed: Feed::new(LABEL),
         teardown,
         broken: false,
+        repeats: Repeats::of(&cfg.model_dir),
     };
     let init = (|| -> io::Result<Reply<()>> {
         proxy.link.tag(open)?;
@@ -602,7 +610,7 @@ impl Drop for Proxy {
         let _ = self.link.tag(CANCEL);
         let _ = self.link.tag(CLOSE);
         let _ = self.link.flush();
-        direct_owner::finish_child(&mut self.child, self.link.read.get_ref(), &self.teardown);
+        direct_owner::finish_child(&mut self.child, self.link.read.get_ref(), &self.teardown, &mut self.repeats);
     }
 }
 
@@ -691,7 +699,7 @@ fn drive(
     picks: Option<(&GenParams, &mut Control)>,
     on_token: &mut dyn FnMut(i32),
 ) -> io::Result<Ended> {
-    drive_with(link, tap, views, mode, cancel, picks, None, on_token)
+    drive_with(link, tap, views, mode, cancel, picks, None, None, on_token)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -702,7 +710,8 @@ fn drive_with(
     mode: Mode,
     cancel: Option<&AtomicBool>,
     mut picks: Option<(&GenParams, &mut Control)>,
-    mut live_steer: Option<(&crate::steer::Steering, u64)>,
+    mut live_steer: Option<(&crate::steer::Steering, u64, Option<bool>)>,
+    steer_req: Option<&crate::steer::Request>,
     on_token: &mut dyn FnMut(i32),
 ) -> io::Result<Ended> {
     let Views { insight, mut feed } = views;
@@ -715,20 +724,14 @@ fn drive_with(
     let mut last_pick: Option<u32> = None;
     link.stay_awake(picks.is_some());
     loop {
-        if let Some((st, ver)) = &mut live_steer {
+        if let Some((st, ver, armed)) = &mut live_steer {
             let now = st.version();
             if now != *ver {
                 *ver = now;
-                match crate::engine::direct_steer::manual_dose(&st.control()) {
-                    Ok(dose) => {
-                        link.tag(STEER_DOSE)?;
-                        link.send_u32(dose.to_bits())?;
-                        link.flush()?;
-                    }
-                    Err(e) => {
-                        host_err.get_or_insert(e);
-                    }
-                }
+                let dose = crate::engine::direct_steer::resolve_live_dose(st, *armed);
+                link.tag(STEER_DOSE)?;
+                link.send_u32(dose.to_bits())?;
+                link.flush()?;
             }
         }
         if !cancel_sent && (host_err.is_some() || cancel.is_some_and(|c| c.load(Ordering::Relaxed)))
@@ -748,6 +751,15 @@ fn drive_with(
                 }
                 generated.push(id);
                 on_token(id);
+            }
+            STEER_VERDICT => {
+                let armed = link.code()? != 0;
+                if let Some(req) = steer_req {
+                    req.set_verdict(armed);
+                }
+                if let Some((_, _, armed_slot)) = &mut live_steer {
+                    *armed_slot = Some(armed);
+                }
             }
             F_ANCHOR | F_PROPOSE | F_COMMITTED | F_SEED_CHAIN | F_SEED_PROGRESS => {
                 let call = link.recv_call(code)?;
@@ -824,12 +836,12 @@ fn drive_with(
                 }
             }
             VERIFYING => {
-                let block = link.recv_block()?;
+                let block = link.recv_drafts()?;
                 let (_, p) = feed.as_ref().ok_or_else(|| bad("unsolicited worker drafts"))?;
-                if generated.last() != Some(&block[0]) {
-                    return Err(bad("a worker block behind another token"));
+                match block.split_first() {
+                    Some((last, drafts)) if generated.last() == Some(last) => Feed::drafts(p, VOCAB, &generated, drafts)?,
+                    _ => return Err(bad("a worker block behind another token")),
                 }
-                Feed::drafts(p, VOCAB, &generated, &block[1..])?;
             }
             T_STEP => {
                 if insight.is_none() {
@@ -892,8 +904,8 @@ impl Proxy {
         let steer_init = match &self.steer {
             Some(st) => {
                 let ver = st.version();
-                let dose = crate::engine::direct_steer::effective_manual_dose_for(st, p.steer.as_ref())?;
-                Some((Arc::clone(st), ver, dose))
+                let res = crate::engine::direct_steer::resolve_start(st, p.steer.as_ref(), prompt)?;
+                Some((Arc::clone(st), ver, res.start, res.prior_verdict))
             }
             None if p.steer.is_some() => {
                 return Err("gaudium_steer: this Muse Glimmer Direct worker was started without --steer".into());
@@ -915,9 +927,17 @@ impl Proxy {
         let run = (|| -> io::Result<Ended> {
             link.tag(SET_IMAGES)?;
             link.send_images(&images)?;
-            if let Some((_, _, dose)) = &steer_init {
-                link.tag(STEER_DOSE)?;
-                link.send_u32(dose.to_bits())?;
+            if let Some((_, _, start, _)) = &steer_init {
+                match *start {
+                    crate::engine::direct_steer::SteerStart::Fixed(dose) => {
+                        link.tag(STEER_DOSE)?;
+                        link.send_u32(dose.to_bits())?;
+                    }
+                    crate::engine::direct_steer::SteerStart::Auto { reading, verdict_row } => {
+                        link.tag(STEER_AUTO)?;
+                        crate::engine::direct_steer::write_steer_auto(link, reading, verdict_row, |l, v| l.send_u64(v))?;
+                    }
+                }
             }
             link.tag(GENERATE)?;
             link.send_u64(prompt.len() as u64)?;
@@ -940,8 +960,8 @@ impl Proxy {
                         p.steer.as_ref().and_then(|r| r.ask.as_ref()),
                     )
                 })
-                .map(|(st, ver, _)| (st.as_ref(), *ver));
-            drive_with(link, p.dfusion.as_ref(), views, mode, cancel, picks, live_steer, on_token)
+                .map(|(st, ver, _, prior_verdict)| (st.as_ref(), *ver, *prior_verdict));
+            drive_with(link, p.dfusion.as_ref(), views, mode, cancel, picks, live_steer, p.steer.as_ref(), on_token)
         })();
         self.feed.end(match &run {
             Ok(Ended::Done(report, ..)) => Some(report.stopped_by_cancel),
@@ -953,18 +973,27 @@ impl Proxy {
             }
         }
         match run {
-            Ok(Ended::Done(report, prefix, vision)) => {
+            Ok(Ended::Done(mut report, prefix, vision)) => {
                 (self.prefix, self.vision) = (prefix, vision);
+                if !report.stopped_by_cancel {
+                    self.repeats.whole();
+                }
+                if let Some(control) = control {
+                    report.forks = control.forks;
+                }
                 Ok(*report)
             }
             Ok(Ended::Rejected(e)) => Err(e),
             Ok(Ended::Failed(e)) => {
                 self.broken = true;
+                self.repeats.ended(&e);
                 Err(e)
             }
             Err(e) => {
                 self.broken = true;
-                Err(format!("Muse Glimmer Direct worker link: {e}"))
+                let e = format!("Muse Glimmer Direct worker link: {e}");
+                self.repeats.ended(&e);
+                Err(e)
             }
         }
     }
@@ -1152,7 +1181,7 @@ fn serve(link: &mut Link) -> Reply<()> {
     if let Err(e) = ready {
         return Err(format!("Muse Glimmer Direct worker ready: {e}"));
     }
-    let mut next_steer_dose = 0.0f32;
+    let mut next_steer = crate::engine::direct_steer::SteerStart::Fixed(0.0);
     loop {
         link.stay_awake(false);
         let code = match link.code() {
@@ -1164,7 +1193,13 @@ fn serve(link: &mut Link) -> Reply<()> {
             // A cancel that arrived after its request had already ended.
             CANCEL => continue,
             STEER_DOSE => match link.recv_u32() {
-                Ok(bits) => next_steer_dose = f32::from_bits(bits),
+                Ok(bits) => next_steer = crate::engine::direct_steer::SteerStart::Fixed(f32::from_bits(bits)),
+                Err(_) => break,
+            },
+            STEER_AUTO => match crate::engine::direct_steer::read_steer_auto(link, |l| l.recv_u64()) {
+                Ok((reading, verdict_row)) => {
+                    next_steer = crate::engine::direct_steer::SteerStart::Auto { reading, verdict_row };
+                }
                 Err(_) => break,
             },
             SET_IMAGES => {
@@ -1176,7 +1211,11 @@ fn serve(link: &mut Link) -> Reply<()> {
                 }
             }
             GENERATE => {
-                if let Err(e) = serve_one(link, &mut engine, next_steer_dose) {
+                let start = std::mem::replace(
+                    &mut next_steer,
+                    crate::engine::direct_steer::SteerStart::Fixed(0.0),
+                );
+                if let Err(e) = serve_one(link, &mut engine, start) {
                     let _ = link.tag(ERROR);
                     let _ = link.send_text(&e);
                     let _ = link.flush();
@@ -1218,8 +1257,9 @@ struct LinkHost<'a> {
     early: Vec<crate::nic::insight::Item>,
     /// The parent picks this request's tokens from its rows.
     rows: bool,
-    /// Live manual steering dose cell shared with the owner thread.
-    steer_dose: Arc<AtomicU32>,
+    /// Live steering dose cell shared with the owner thread (`low 32 = f32 bits`,
+    /// bit 32 = `STEER_LIVE_OVERRIDE` set atomically on any live `STEER_DOSE`, even `0.0 -> 0.0`).
+    steer_dose: Option<Arc<AtomicU64>>,
 }
 
 impl LinkHost<'_> {
@@ -1288,8 +1328,8 @@ impl Host for LinkHost<'_> {
         }
     }
 
-    fn verifying(&mut self, block: &[i32; BLOCK]) {
-        let sent = self.link.tag(VERIFYING).and_then(|()| self.link.send_block(block)).and_then(|()| self.link.flush());
+    fn verifying(&mut self, block: &[i32]) {
+        let sent = self.link.tag(VERIFYING).and_then(|()| self.link.send_drafts(block)).and_then(|()| self.link.flush());
         if let Err(e) = sent {
             self.fail(format!("Muse Glimmer Direct worker drafts: {e}"));
         }
@@ -1310,7 +1350,14 @@ impl Host for LinkHost<'_> {
                     Ok(Some(STEER_DOSE)) => {
                         self.link.read.consume(1);
                         match self.link.recv_u32() {
-                            Ok(bits) => self.steer_dose.store(bits, Ordering::Relaxed),
+                            Ok(bits) => {
+                                if let Some(cell) = &self.steer_dose {
+                                    cell.store(
+                                        super::engine::STEER_LIVE_OVERRIDE | u64::from(bits),
+                                        Ordering::Release,
+                                    );
+                                }
+                            }
                             Err(e) => {
                                 self.fail(format!("Muse Glimmer Direct worker steer dose: {e}"));
                                 break;
@@ -1335,6 +1382,17 @@ impl Host for LinkHost<'_> {
         self.rows
     }
 
+    fn steer_verdict(&mut self, armed: bool) {
+        if let Err(e) = self
+            .link
+            .tag(STEER_VERDICT)
+            .and_then(|_| self.link.tag(u8::from(armed)))
+            .and_then(|_| self.link.flush())
+        {
+            self.fail(format!("Muse Glimmer Direct steer verdict link: {e}"));
+        }
+    }
+
     fn pick(&mut self, row: Vec<u16>, pos: u32) -> Reply<i32> {
         if !self.rows {
             return Err("this worker request picks no rows".into());
@@ -1348,7 +1406,12 @@ impl Host for LinkHost<'_> {
                     CANCEL => self.stop = true,
                     STEER_DOSE => {
                         let bits = self.link.recv_u32()?;
-                        self.steer_dose.store(bits, Ordering::Relaxed);
+                        if let Some(cell) = &self.steer_dose {
+                            cell.store(
+                                super::engine::STEER_LIVE_OVERRIDE | u64::from(bits),
+                                Ordering::Release,
+                            );
+                        }
                     }
                     P_PICK => {
                         return Ok(match self.link.recv_i32()? {
@@ -1382,7 +1445,12 @@ impl Host for LinkHost<'_> {
                     CANCEL => self.stop = true,
                     STEER_DOSE => {
                         let bits = self.link.recv_u32()?;
-                        self.steer_dose.store(bits, Ordering::Relaxed);
+                        if let Some(cell) = &self.steer_dose {
+                            cell.store(
+                                super::engine::STEER_LIVE_OVERRIDE | u64::from(bits),
+                                Ordering::Release,
+                            );
+                        }
                     }
                     F_BLOCK => return Ok(Ok(Some(self.link.recv_block()?))),
                     F_PLAIN if call == Call::SeedChain => return Ok(Ok(None)),
@@ -1402,7 +1470,7 @@ impl Host for LinkHost<'_> {
     }
 }
 
-fn serve_one(link: &mut Link, engine: &mut Engine, initial_steer_dose: f32) -> Reply<()> {
+fn serve_one(link: &mut Link, engine: &mut Engine, steer_start: crate::engine::direct_steer::SteerStart) -> Reply<()> {
     link.stay_awake(true);
     let frame = (|| -> io::Result<_> {
         let n = link.recv_u64()? as usize;
@@ -1443,7 +1511,14 @@ fn serve_one(link: &mut Link, engine: &mut Engine, initial_steer_dose: f32) -> R
     if params.insight.is_some() && !engine.tapped() {
         return Err("a readout was requested from a worker without taps".into());
     }
-    let steer_dose = Arc::new(AtomicU32::new(initial_steer_dose.to_bits()));
+    let (init_dose, steer_auto) = match steer_start {
+        crate::engine::direct_steer::SteerStart::Fixed(d) => (d, None),
+        crate::engine::direct_steer::SteerStart::Auto { reading, verdict_row } => (0.0, Some((reading, verdict_row))),
+    };
+    let steer_dose = engine
+        .steer_digest()
+        .is_some()
+        .then(|| Arc::new(AtomicU64::new(u64::from(init_dose.to_bits()))));
     let mut host = LinkHost {
         link: &mut *link,
         stop: false,
@@ -1453,9 +1528,9 @@ fn serve_one(link: &mut Link, engine: &mut Engine, initial_steer_dose: f32) -> R
         steps: 0,
         early: Vec::new(),
         rows,
-        steer_dose: Arc::clone(&steer_dose),
+        steer_dose: steer_dose.as_ref().map(Arc::clone),
     };
-    let result = engine.generate_with(&prompt, &params, pace, Some(steer_dose), &mut host);
+    let result = engine.generate_with(&prompt, &params, pace, steer_dose, steer_auto, &mut host);
     // The last step's readouts were published when the request ended.
     if let Err(e) = host.send_due() {
         host.fail(format!("Muse Glimmer Direct worker readout: {e}"));
@@ -1573,7 +1648,7 @@ mod tests {
             steps: 0,
             early: Vec::new(),
             rows: false,
-            steer_dose: Arc::new(AtomicU32::new(0.0f32.to_bits())),
+            steer_dose: None,
         }
     }
 
@@ -1606,6 +1681,7 @@ mod tests {
         r.drafted = 30;
         r.draft_accepted = 17;
         r.accept_per_pos = vec![1.0, 0.5, 0.25];
+        (r.shortlist_rows, r.full_rows) = (18, 1);
         r.method = "Direct-SCAL BF16 greedy + DFusion seed (block 16)".into();
         r.stopped_by_cancel = true;
         a.send_report(&r, true).unwrap();
@@ -1615,6 +1691,7 @@ mod tests {
         assert_eq!((got.prompt_tokens, got.launches), (9, 2));
         assert_eq!((got.drafted, got.draft_accepted), (30, 17));
         assert_eq!(got.accept_per_pos, [1.0, 0.5, 0.25]);
+        assert_eq!((got.shortlist_rows, got.full_rows), (18, 1));
         assert_eq!(got.method, r.method);
         assert!(got.stopped_by_cancel && !got.stopped_by_eos);
         // More accepted than drafted, or an oversized list, is refused.
@@ -2118,6 +2195,29 @@ mod tests {
         worker.join().unwrap();
         assert!(matches!(ended, Ended::Done(..)));
         assert_eq!(got, [7]);
+
+        // A token the request forces is the parent's answer to its row too, with its score; the next one is the row's own.
+        let tap = crate::logprobs::LogprobTap::new(0);
+        let q = GenParams { force_tokens: Some(vec![5]), logprobs: Some(tap.clone()), ..Default::default() };
+        assert!(super::super::sample::reads_rows(&q));
+        let (mut parent, mut child) = pair();
+        let worker = thread::spawn(move || {
+            let mut host = child_host(&mut child);
+            host.rows = true;
+            let mut row = vec![0u16; VOCAB];
+            row[7] = 0x4000;
+            for (pos, token) in [(19, 5), (20, 7)] {
+                assert_eq!(host.pick(row.clone(), pos), Ok(token));
+                host.token(token);
+            }
+            done(&mut child, &report_of(&[5, 7]));
+        });
+        let mut control = Control::new(&q, 20).unwrap();
+        let ended = drive(&mut parent, None, Views::default(), Mode::Plain, None, Some((&q, &mut control)), &mut |_| {}).unwrap();
+        worker.join().unwrap();
+        assert!(matches!(ended, Ended::Done(..)));
+        assert_eq!([tap.pop(), tap.pop(), tap.pop()].map(|t| t.map(|t| t.token)), [Some(5), Some(7), None]);
+        assert_eq!(control.forks.iter().map(|f| (f.pos, f.engine_token, f.forced_token)).collect::<Vec<_>>(), [(0, 7, 5)]);
 
         // Without a picker, or out of order, a row breaks the link.
         for (picks, positions) in [(false, vec![3u32]), (true, vec![3, 3])] {

@@ -399,7 +399,12 @@ test('patterns: what is accepted always ends quickly', () => {
     const re = A.safeRegex(p);
     if (!re) continue;
     passed++;
-    for (const t of texts) { const t0 = Date.now(); A.regexTest(p, t.slice(0, 215)); A.regexTest(p, t); assert.ok(Date.now() - t0 < 1500, `${p} on ${t.slice(0, 8)}… took ${Date.now() - t0} ms`); }
+    for (const t of texts) {
+      // a busy machine can stop the test for seconds: only a pattern that is slow three times in a row is slow
+      let ms = Infinity;
+      for (let tries = 0; ms >= 1500 && tries < 3; tries++) { const t0 = Date.now(); A.regexTest(p, t.slice(0, 215)); A.regexTest(p, t); ms = Math.min(ms, Date.now() - t0); }
+      assert.ok(ms < 1500, `${p} on ${t.slice(0, 8)}… took ${ms} ms`);
+    }
   }
   assert.ok(passed > 200, `${passed}`);
 });

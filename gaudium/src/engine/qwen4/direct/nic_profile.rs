@@ -18,7 +18,12 @@ use g2cf_exec::{
     tpc::{Coefficients, H6_BYTES, H6_VERSION},
 };
 use g2cf_proto::crypto::sha256;
-use std::{cell::Cell, fs::File, io::Read, path::Path};
+use std::{
+    cell::Cell,
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+};
 
 /// The check of one NIC core while a session opens.
 type Confirm<'a> = dyn Fn(NicBinding<'_>) -> Result<()> + 'a;
@@ -68,14 +73,16 @@ struct Profile {
 }
 
 impl Profile {
-    fn verify(mme_path: &Path, nic_path: &Path) -> Result<Self> {
+    /// `wide`: with 224 MiB for commands instead of 128 ([`Wide`]).
+    fn verify(mme_path: &Path, nic_path: &Path, wide: bool) -> Result<Self> {
         let mme_bytes = read(mme_path, mme_file()?.size())?;
         let mme = identify(mme_path, &mme_bytes)?;
         let nic_bytes = read(nic_path, fw::IMAGE_BYTES as usize)?;
         check_image(&nic_bytes)?;
         let nic = Release::identify(sha256(&nic_bytes))?;
         nic.check_requested()?;
-        let selection = nic.select(mme)?;
+        let mut selection = nic.select(mme)?;
+        selection.set_wide_shared(wide);
         let plan = selection.verify(|role, name| match role {
             Role::NicScaleUp => Ok(nic_bytes.clone()),
             Role::Mme => Ok(mme_bytes.clone()),
@@ -87,9 +94,28 @@ impl Profile {
         Ok(Self { mme, nic, plan })
     }
 
-    fn from_dir(root: &Path) -> Result<Self> {
+    fn of_images(root: &Path, wide: bool) -> Result<Self> {
         let images = root.join("images");
-        Self::verify(&images.join(mme_file()?.filename()), &images.join(NAME))
+        Self::verify(&images.join(mme_file()?.filename()), &images.join(NAME), wide)
+    }
+
+    /// The profile staged at `root`: the wide one if its patch is that one's, else the common one,
+    /// which every later check compares with the whole directory.
+    // TODO(rusty-bends-overhaul): a profile is wide exactly if the patch the session opens on is.
+    fn from_dir(root: &Path) -> Result<Self> {
+        let common = Self::of_images(root, false)?;
+        let patch = std::fs::read(root.join("config.json")).unwrap_or_default();
+        if patch == common.plan.patch_json().as_bytes() {
+            return Ok(common);
+        }
+        let wide = Self::of_images(root, true)?;
+        Ok(if patch == wide.plan.patch_json().as_bytes() { wide } else { common })
+    }
+
+    fn check_reports(&self, root: &Path) -> Result<()> {
+        check_reader(Reader::G2r1Reports, self.mme)?;
+        self.plan.check_deployment(root, Path::new(STOCK_DIR))?;
+        Ok(())
     }
 
     fn active<'a>(&'a self, root: &Path) -> Result<g2cf_exec::firmware::Deployment<'a>> {
@@ -160,12 +186,53 @@ fn check_reader(reader: Reader, mme: MmeImage) -> Result<()> {
 }
 
 /// Whether the profile at `root` holds the Reports MME image and a pinned NIC image, for an owner
-/// that routes experts.
+/// that routes experts. Its commands have the common room: only [`Wide`] makes the other kind, and
+/// the plans count it for no other folder.
+// TODO(rusty-bends-overhaul): a folder the operator names never opens with more commands than planned.
 pub(crate) fn check_reports(root: &Path) -> Result<()> {
-    let profile = Profile::from_dir(root)?;
-    check_reader(Reader::G2r1Reports, profile.mme)?;
-    profile.plan.check_deployment(root, Path::new(STOCK_DIR))?;
-    Ok(())
+    Profile::of_images(root, false)?.check_reports(root)
+}
+
+/// [`check_reports`] of a worker's own profile, which may be the server's [`Wide`] copy.
+pub(crate) fn check_worker_reports(root: &Path) -> Result<()> {
+    Profile::from_dir(root)?.check_reports(root)
+}
+
+/// A private copy of a staged profile whose sessions have 224 MiB for commands instead of 128, for one
+/// worker. It lies in the directory for temporary files and goes when this value does, which must be
+/// after the worker's session.
+// TODO(rusty-bends-overhaul): the copy outlives the session that opened on it, and its removal takes
+// links, never the stock images they name.
+pub(crate) struct Wide(PathBuf);
+
+impl Wide {
+    /// The copy of the profile at `root`, whose images are checked first. The worker checks the copy
+    /// again before it opens the card.
+    pub(crate) fn of(root: &Path) -> Result<Self> {
+        check_reports(root)?;
+        let profile = Profile::of_images(root, true)?;
+        let dir = std::fs::canonicalize(std::env::temp_dir())?;
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let to = dir.join(format!("gaudium-wide-{}-{n}-{:x}", std::process::id(), std::time::UNIX_EPOCH.elapsed()?.as_nanos()));
+        // (the copy is new, so nothing of another process is removed if this fails)
+        if to.symlink_metadata().is_ok() {
+            return Err(format!("{} is there already", to.display()).into());
+        }
+        let copy = Self(to);
+        profile.plan.stage(&copy.0, Path::new(STOCK_DIR))?;
+        Ok(copy)
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Wide {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// Whether the profile at `root` holds a NIC image beside its MME image.
@@ -269,7 +336,7 @@ pub fn nic_profile(args: &[String]) -> std::result::Result<(), String> {
     fn run(args: &[String]) -> Result<()> {
         match args {
             [op, mme, nic, dest] if op == "stage" => {
-                let p = Profile::verify(Path::new(mme), Path::new(nic))?;
+                let p = Profile::verify(Path::new(mme), Path::new(nic), false)?;
                 p.plan.stage(Path::new(dest), Path::new(STOCK_DIR))?;
                 eprintln!(
                     "[gaudium] staged private {:?} MME and {:?} NIC profile",
@@ -299,6 +366,21 @@ mod tests {
     use super::*;
     use crate::engine::insight::direct::profile::WORDS;
     use g2cf_exec::firmware::{Layout, NicDiscovery, Source};
+
+    #[test]
+    fn a_dropped_copy_takes_its_links_and_not_what_they_name() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("gaudium-wide-test-{}", std::process::id()));
+        let (stock, copy) = (dir.join("stock"), dir.join("copy"));
+        std::fs::create_dir_all(&stock)?;
+        std::fs::create_dir_all(copy.join("images"))?;
+        std::fs::write(stock.join("a.bin"), "stock")?;
+        std::os::unix::fs::symlink(stock.join("a.bin"), copy.join("images/a.bin"))?;
+        std::os::unix::fs::symlink(&stock, copy.join("images/all"))?;
+        drop(Wide(copy.clone()));
+        assert!(copy.symlink_metadata().is_err());
+        assert_eq!(std::fs::read_to_string(stock.join("a.bin"))?, "stock");
+        Ok(std::fs::remove_dir_all(&dir)?)
+    }
 
     #[test]
     fn release_pins_constrain_the_cluster_and_each_discovery_field() -> Result<()> {

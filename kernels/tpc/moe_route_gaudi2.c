@@ -35,6 +35,108 @@ static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsi
 #define MAXV 8    // f32 vectors of one row's logits: E <= 512
 #define MAXK 12
 
+// Routed-only rows of 256 experts and K = 8, up to ROWS a pass: the same values as the loop in main, in another order of work.
+//   - The tables of exp, reciprocal and sigmoid do not fit the table cache together, so every pass takes one function for all of its rows.
+//   - Finding a maximum is a chain of dependent steps, so ROWS_TOGETHER rows go through it side by side.
+#ifdef SG
+#define ROWS 16
+#define ROWS_TOGETHER 4
+__local__ int64 WIN[ROWS];      // lane k: key of the k-th winner
+__local__ float64 VAL[ROWS];    // lane k: exponent, then exp
+__local__ float64 SUM[ROWS];
+__local__ int64 WI[MAXK];
+#define LANE(k) ((unsigned char)(((k) & 7) | (((k) >> 3) << 5) | 0x80))
+#define BCAST_F(a, k) v_f32_shuffle_b((a), (uchar256)LANE(k), 0, (a))    // `a` holds one dual group four times
+#define BCAST_I(a, k) v_i32_shuffle_b((a), (uchar256)LANE(k), 0, (a))
+
+template <int R>
+static inline void winners(tensor logits, int t, int r0, int64 lane, uchar256 P8, uchar256 P4, uchar256 P2, uchar256 P1)
+{
+    int64 pk[R][4], top[R];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        top[r] = 0;
+        #pragma unroll
+        for (int b = 0; b < 2; ++b) {
+            int5 xc = {128 * b, t + r, 0, 0, 0};
+            const float128 x = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(xc, logits));
+            const int64 b0 = __builtin_astype(x.v1 + 0.0f, int64), b1 = __builtin_astype(x.v2 + 0.0f, int64), id = lane * 2 + 128 * b;
+            pk[r][2 * b] = v_i32_sel_less_i32_b(b0, 0, b0 ^ 0x7FFF0000, b0) | (0xFFFF - id);
+            pk[r][2 * b + 1] = v_i32_sel_less_i32_b(b1, 0, b1 ^ 0x7FFF0000, b1) | (0xFFFF - (id + 1));
+        }
+    }
+    #pragma clang loop unroll(disable)
+    for (int k = 0; k < 8; ++k) {
+        int64 a[R], o[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) a[r] = v_i32_max_b(v_i32_max_b(pk[r][0], pk[r][1]), v_i32_max_b(pk[r][2], pk[r][3]));
+        #pragma unroll
+        for (int r = 0; r < R; ++r) { o[r] = MOVDG_I(a[r], 1, 2, 3, 0, a[r]); a[r] = v_i32_max_b(a[r], o[r]); }
+        #pragma unroll
+        for (int r = 0; r < R; ++r) { o[r] = MOVDG_I(a[r], 2, 3, 0, 1, a[r]); a[r] = v_i32_max_b(a[r], o[r]); }
+        #pragma unroll
+        for (int r = 0; r < R; ++r) a[r] = v_i32_max_b(a[r], v_i32_shuffle_b(a[r], P8, 0, a[r]));
+        #pragma unroll
+        for (int r = 0; r < R; ++r) a[r] = v_i32_max_b(a[r], v_i32_shuffle_b(a[r], P4, 0, a[r]));
+        #pragma unroll
+        for (int r = 0; r < R; ++r) a[r] = v_i32_max_b(a[r], v_i32_shuffle_b(a[r], P2, 0, a[r]));
+        #pragma unroll
+        for (int r = 0; r < R; ++r) a[r] = v_i32_max_b(a[r], v_i32_shuffle_b(a[r], P1, 0, a[r]));
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            #pragma unroll
+            for (int v = 0; v < 4; ++v) pk[r][v] = v_i32_sel_eq_i32_b(pk[r][v], a[r], NEG_KEY, pk[r][v]);
+            top[r] = v_i32_sel_eq_i32_b(lane, k, a[r], top[r]);
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < R; ++r) WIN[r0 + r] = MOVDG_I(top[r], 0, 0, 0, 0, top[r]);
+}
+
+static inline void routed_rows(tensor logits, tensor sgl, tensor ids, tensor w, tensor wd2, tensor wb, int first, int rows, int64 lane,
+                               uchar256 P8, uchar256 P4, uchar256 P2, uchar256 P1)
+{
+    for (int r = 0; r < rows; ++r) {
+        int5 sc = {0, first + r, 0, 0, 0}, o2 = {128, 0, first + r, 0, 0};
+        const float128 sx = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(sc, sgl));
+        v_f32_st_tnsr(o2, wd2, v_sigmoid_f32(sx.v1)); o2[1] = 1; const float64 z0 = 0.f; v_f32_st_tnsr(o2, wd2, z0);
+    }
+    int r = 0;
+    for (; r + ROWS_TOGETHER <= rows; r += ROWS_TOGETHER) winners<ROWS_TOGETHER>(logits, first + r, r, lane, P8, P4, P2, P1);
+    for (; r < rows; ++r) winners<1>(logits, first + r, r, lane, P8, P4, P2, P1);
+    for (r = 0; r < rows; ++r) {
+        const int64 hi = WIN[r] & (int)0xFFFF0000;
+        const float64 m = __builtin_astype(v_i32_sel_less_i32_b(hi, 0, hi ^ 0x7FFF0000, hi), float64);
+        const float64 p = v_exp_f32(m - BCAST_F(m, 0));
+        float64 sum = 0.f;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) sum = sum + BCAST_F(p, k);
+        VAL[r] = p; SUM[r] = sum;
+    }
+    for (r = 0; r < rows; ++r) {
+        float128 q; q.v1 = VAL[r] * v_reciprocal_f32(SUM[r]); q.v2 = q.v1;
+        const float64 weight = v_convert_bf16_to_f32_all_b(v_convert_f32_to_bf16_all_b(q)).v1;
+        const int64 id = 0xFFFF - (WIN[r] & 0xFFFF);
+        // lane k: how many winners have a lower id than winner k, its place in the output
+        int64 place = 0, id_out = 0;
+        float64 w_out = 0.f;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) place = place + v_i32_sel_grt_i32_b(id, BCAST_I(id, k), 1, 0);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int64 at = BCAST_I(place, k);
+            id_out = v_i32_sel_eq_i32_b(lane, at, BCAST_I(id, k), id_out);
+            w_out = v_f32_sel_eq_i32_b(lane, at, BCAST_F(weight, k), w_out);
+        }
+        int5 oc = {0, first + r, 0, 0, 0};
+        v_i32_st_tnsr(oc, ids, id_out);
+        v_f32_st_tnsr(oc, w, w_out);
+        float128 wp; wp.v1 = w_out; wp.v2 = w_out;
+        v_bf16_st_tnsr(oc, wb, v_convert_f32_to_bf16_all_b(wp, SW_LINEAR | SW_RHNE));
+    }
+}
+#endif
+
 #ifdef SG
 void main(tensor logits, tensor sgl, tensor ids, tensor w, tensor wd, tensor wd2, tensor wb, int K, int flags)
 #else
@@ -48,7 +150,18 @@ void main(tensor logits, tensor ids, tensor w, tensor wd, tensor wd2, tensor wb,
     const uchar256 P8 = xor_pat(l16, 8), P4 = xor_pat(l16, 4), P2 = xor_pat(l16, 2), P1 = xor_pat(l16, 1);
     const int64 lane = (int64)read_lane_id_4b_b();
     const int NB = get_dim_size(logits, 0) / 128;       // bf16 vectors per row; each converts to two f32 vectors (even / odd channels)
+#ifdef SG
+    if (K == 8 && NB == 2 && (flags & 1) != 0) {
+        const int end = idx[0] + isz[0];
+        for (int t = idx[0]; t < end; t += ROWS) routed_rows(logits, sgl, ids, w, wd2, wb, t, s_i32_min(ROWS, end - t), lane, P8, P4, P2, P1);
+        return;
+    }
+#endif
+#ifdef SG    // the two ways never run in one call: together their arrays would not fit the 64 vectors of VLM
+    __local__ int64 *PK = WIN, *ID = WIN + MAXV; __local__ float64 *WV = VAL;
+#else
     int64 PK[MAXV]; int64 ID[MAXV]; float64 WV[MAXK]; int64 WI[MAXK];
+#endif
     for (int t = idx[0]; t < idx[0] + isz[0]; ++t) {
         for (int b = 0; b < NB; ++b) {
             int5 xc = {128 * b, t, 0, 0, 0};

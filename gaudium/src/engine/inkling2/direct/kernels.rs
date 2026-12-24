@@ -87,6 +87,18 @@ pub(crate) enum K {
     BankW4DnF,
     BankW8GuF,
     BankW8DnF,
+    /// The block drafter's ([`super::draft`]).
+    Dmix,
+    Dkv,
+    Dqprep,
+    Dsoft,
+    Dcomb,
+    Dswiglu,
+    Mstep,
+    Margmax,
+    Add,
+    Cat,
+    Ids,
 }
 
 type Contract = fn(&[Tensor], &[u32], &IndexSpace) -> Result<(), PacketError>;
@@ -106,7 +118,7 @@ const MAX_WIDTH: u64 = 24 * 128;
 /// Lags of a short convolution whose taps the kernels hold in local memory (two vectors each).
 const MAX_TAPS: u64 = 8;
 
-pub(crate) const DEFS: [TableKernel; 51] = [
+pub(crate) const DEFS: [TableKernel; 62] = [
     def("ik_mix_gaudi2.o", pin("1ef8c384325789a694b4917c5d527cd74c2a233ad83e62db870e6a4d5c4f9b8c4a8bcc0cf978f2bdfba1a3e1a7ca5f2a"),
         &[Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(F32), Input(I32), Output(F32)], 2, structural::<7>),
     def("ik_mixf_gaudi2.o", pin("8f68752a74c9968e272ef450b9c53d02a0c56b3eb581dbe821d11b701482e04192933adecc7dd3a2ff97b782a7cd2c27"),
@@ -209,6 +221,28 @@ pub(crate) const DEFS: [TableKernel; 51] = [
         &[Input(I8), Input(F16), Output(Fp8_143), Output(Bf16)], 1, structural::<2>),
     def("ik_deq_w8_dn_f_gaudi2.o", pin("7b6b3da4219059dade151f223c01cda99c24ff04b6d6c127abc92dd473380aaf4805e75a24dad99e992ba6bbe57aa674"),
         &[Input(I8), Input(F16), Output(Fp8_143), Output(Bf16)], 1, structural::<2>),
+    def("ik_dmix_gaudi2.o", pin("f457784f62a303a5f6be0baf23ed144cdea12e29d5fe1c81aad6b7eca4530e7dca8685e8d9ba7e4af99923cf9939468b"),
+        &[Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(F32), Output(Bf16), Output(Bf16), Output(Bf16), Output(Bf16)], 1, structural::<6>),
+    def("ik_dkv_gaudi2.o", pin("91f0b81a9303184aa07b6b78bee909c1e54670216f688e81ae61cd79d8dd091c15c7ec6872b358110920eed39424375a"),
+        &[Input(Bf16), Input(Bf16), Input(F32), Input(F32), Input(I32), Output(Bf16), Output(Bf16)], 3, structural::<5>),
+    def("ik_dqprep_gaudi2.o", pin("e936f8966f61541edfeb02077b148285bdf7f19e0dfe7b2f6a1ad9ce22aa25f08b894dc9ed178854c424ac367cc42e7b"),
+        &[Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(F32), Input(F32), Input(I32), Output(Bf16), Output(Bf16), Output(Bf16), Output(Bf16)], 3, structural::<7>),
+    def("ik_dsoft_gaudi2.o", pin("2316b0faaaad41c29daf93f74fbc0788bf9924cf9df0dccb71707acbc43845eeae46397d0a05f976786e351a2f99b3cd"),
+        &[Input(F32), Input(F32), Input(I32), Output(Bf16), Output(Bf16), Output(F32)], 4, structural::<3>),
+    def("ik_dcomb_gaudi2.o", pin("d8f6d41230df281f400059b2c6ba04a028b3f423bc805f73db5cafe810c4203c524eca91dcc362958bdb2f333639fbf7"),
+        &[Input(F32), Input(F32), Input(F32), Output(Bf16)], 2, structural::<3>),
+    def("ik_dswiglu_gaudi2.o", pin("7fdb987c48d3e84f6cc537b723d6ba9de38844c7ff7c7d4e2193ba8fadcfa0131f660a5fda2880bd48592d183863987b"),
+        &[Input(Bf16), Output(Bf16)], 0, structural::<1>),
+    def("ik_mstep_gaudi2.o", pin("c49a672e0c263594a4e8ff8b0a3450ec71ed6feec86b5689316057d2d2d47bd38f841769a2abbaff409cc391e5e43c4d"),
+        &[Input(F32), Input(F32), Input(F32), Input(Bf16), Output(Bf16), Output(Bf16)], 1, structural::<4>),
+    def("ik_margmax_gaudi2.o", pin("0b35c4bf7212fe0019b695b1f00fce7db0f68a93123e17695142fc70395fd7e2cb020ba6bae0e012c41711a4459496e7"),
+        &[Input(Bf16), Input(Bf16), Input(Bf16), Output(I32)], 2, structural::<3>),
+    def("direct_df_add_gaudi2.o", pin("16d49ab0209ccb98965f7732fd15980c4c6d3b50bc68238f47372f47f5327671f83681b64b889e0bd1d24d9a91d90d3d"),
+        &[Input(Bf16), Input(Bf16), Output(Bf16)], 0, structural::<2>),
+    def("direct_row_cat_gaudi2.o", pin("47cbeb04a53d7b38a8a5e356abbeec20678f2e9c714ef74d58103b773a00efb2269ce5a08137423201e22ccbd7c90662"),
+        &[Input(Bf16), Input(Bf16), Output(Bf16)], 0, structural::<2>),
+    def("direct_ids8_gaudi2.o", pin("40c1c080300c014d2d2f82804dd59c2d249738261eccb8dbde8ee99cb75c254936c78b413e4f73a82492e999c5b6eb07"),
+        &[Input(I32), Input(I32), Input(I32), Input(I32), Input(I32), Input(I32), Input(I32), Input(I32), Output(I32)], 0, structural::<8>),
 ];
 
 /// The table's contract for every launch of a text with `INPUTS` inputs: each view is a dense,
@@ -327,6 +361,17 @@ fn types(guid: &str, ins: &[View], outs: &[View], want_in: &[Ty], want_out: &[Ty
         want(v.dtype == *t, guid, "operand type")?;
     }
     Ok(())
+}
+
+/// The two rotary tables of the block drafter (`ik_mtp.h`).
+fn rope(hi: &View, lo: &View) -> bool {
+    hi.rank() == 3 && hi.dims[..2] == [128, 2] && lo.dims == [128, 2, 256]
+}
+
+/// Whether the text of a node takes each of its tensors as one row: a sum, and tensors joined along
+/// a dimension above the first. `p`: the node's parameters.
+pub(crate) fn flat(guid: &str, p: &[u32]) -> bool {
+    guid == "add_fwd_bf16" || guid == "concat" && p.first().is_some_and(|&axis| axis != 0)
 }
 
 /// The launch the glue makes of a graph node `guid` with these tensors and node parameters (the
@@ -725,6 +770,92 @@ pub(crate) fn lower(guid: &str, ins: &[View], outs: &[View], p: &[u32]) -> Resul
             )?;
             call(K::Embed, vec![], &[rows])
         }
+        "add_fwd_bf16" => {
+            types(guid, ins, outs, &[B, B], &[B])?;
+            let n = outs[0].d(0);
+            want(n > 0 && n % 128 == 0 && ins.iter().chain(outs).all(|v| v.dims == [n]), guid, "terms")?;
+            call(K::Add, vec![], &[n / 128])
+        }
+        "concat" if outs.first().is_some_and(|o| o.dtype == I) => {
+            types(guid, ins, outs, &[I; 8], &[I])?;
+            want(ins.iter().all(|v| v.dims == [1]) && outs[0].dims == [8], guid, "tokens")?;
+            call(K::Ids, vec![], &[1])
+        }
+        "concat" => {
+            types(guid, ins, outs, &[B, B], &[B])?;
+            let (a, b, t) = (ins[0].d(0), ins[1].d(0), outs[0].d(1));
+            want(a > 0 && b > 0 && a % 128 == 0 && b % 128 == 0 && ins.iter().all(|v| v.d(1) == t) && outs[0].d(0) == a + b, guid, "parts")?;
+            call(K::Cat, vec![], &[(a + b) / 128, t])
+        }
+        "gaudium_ik_dmix" => {
+            types(guid, ins, outs, &[B, B, B, B, B, F], &[B; 4])?;
+            np(1)?;
+            let (h, t) = (outs[0].d(0), outs[0].d(1));
+            want(h > 0 && h % 128 == 0 && ins[..4].iter().chain(outs).all(|v| v.dims == [h, t]), guid, "rows")?;
+            want(ins[4].dims == [h, 4] && ins[5].d(0) == 16, guid, "weights")?;
+            call(K::Dmix, vec![p[0]], &[t])
+        }
+        "gaudium_ik_dkv" => {
+            types(guid, ins, outs, &[B, B, F, F, I], &[B, B])?;
+            np(2)?;
+            let (w, t, c, b, ring) = (ins[0].d(0), ins[0].d(1), outs[0].d(1), outs[0].d(2), p[0] != 0);
+            let nkv = w / 256;
+            want(nkv > 0 && w % 256 == 0 && ins[1].dims == [128] && rope(&ins[2], &ins[3]), guid, "projection or tables")?;
+            want(outs.iter().all(|v| v.dims == [128, c, b]) && c > 0 && c % 128 == 0 && b > 0 && b % nkv == 0, guid, "caches")?;
+            want(!ring || (b == nkv && c.is_power_of_two() && c >= t), guid, "ring")?;
+            call(K::Dkv, vec![u32of(t, "rows")?, ring.into(), p[1]], &[nkv])
+        }
+        "gaudium_ik_dqprep" => {
+            types(guid, ins, outs, &[B, B, B, B, F, F, I], &[B; 4])?;
+            np(1)?;
+            let (nh, nkv, t) = (ins[0].d(0) / 128, ins[1].d(0) / 256, ins[0].d(1));
+            want(nkv > 0 && nh > 0 && nh % nkv == 0 && ins[0].dims == [128 * nh, t] && ins[1].dims == [256 * nkv, t] && (1..=128).contains(&t), guid, "projections")?;
+            want(ins[2].dims == [128] && ins[3].dims == [128] && rope(&ins[4], &ins[5]), guid, "tables")?;
+            let (gq, b) = (nh / nkv, outs[0].d(2));
+            want(outs[0].dims == [128, gq * t, b] && b > 0 && b % nkv == 0 && outs[1].dims == [128, gq * t, nkv], guid, "queries")?;
+            want(outs[2..].iter().all(|v| v.dims == [128, 128, nkv]), guid, "keys and values")?;
+            call(K::Dqprep, vec![u32of(t, "rows")?, u32of(gq, "group")?, p[0]], &[nh + nkv])
+        }
+        "gaudium_ik_dsoft" => {
+            types(guid, ins, outs, &[F, F, I], &[B, B, F])?;
+            np(4)?;
+            let ([c, r, b], [_, _, g]) = ([0, 1, 2].map(|i| ins[0].d(i)), [0, 1, 2].map(|i| ins[1].d(i)));
+            let (t, ring) = (u64::from(p[0]), p[2] != 0);
+            want(c > 0 && c % 128 == 0 && c <= MAX_CHUNK && g > 0 && b > 0 && b % g == 0 && ins[1].dims == [128, r, g], guid, "scores")?;
+            want((1..=128).contains(&t) && r % t == 0 && (!ring || (b == g && c.is_power_of_two())) && ins[2].d(0) >= 2 + u64::from(p[1]), guid, "rows")?;
+            want(outs[0].dims == ins[0].dims && outs[1].dims == ins[1].dims && outs[2].dims == [64, 2, r, b + g], guid, "weights")?;
+            call(K::Dsoft, p[..4].to_vec(), &[r * (b + g)])
+        }
+        "gaudium_ik_dcomb" => {
+            types(guid, ins, outs, &[F, F, F], &[B])?;
+            np(1)?;
+            let (r, b, g, t, nh) = (ins[0].d(1), ins[0].d(2), ins[1].d(2), u64::from(p[0]), outs[0].d(0) / 128);
+            want(t > 0 && r % t == 0 && g > 0 && b > 0 && b % g == 0 && ins[0].dims == [128, r, b] && ins[1].dims == [128, r, g], guid, "partials")?;
+            want(ins[2].dims == [64, 2, r, b + g] && outs[0].dims == [128 * nh, t] && nh == g * (r / t), guid, "stats and output")?;
+            call(K::Dcomb, vec![p[0], u32of(r / t, "group")?], &[nh])
+        }
+        "gaudium_ik_dswiglu" => {
+            types(guid, ins, outs, &[B], &[B])?;
+            let (f, t) = (outs[0].d(0), outs[0].d(1));
+            want(f > 0 && f % 128 == 0 && ins[0].dims == [2 * f, t], guid, "gates")?;
+            call(K::Dswiglu, vec![], &[f / 128, t])
+        }
+        "gaudium_ik_mstep" => {
+            types(guid, ins, outs, &[F, F, F, B], &[B, B])?;
+            np(1)?;
+            let rk = ins[3].d(0);
+            want(rk > 0 && rk % 128 == 0 && ins[..3].iter().all(|v| v.d(0) == 3 * rk) && u64::from(p[0]) < ins[0].d(1), guid, "projections")?;
+            want(outs.iter().all(|v| v.dims == [rk, 1]), guid, "states")?;
+            call(K::Mstep, vec![p[0]], &[rk / 128])
+        }
+        "gaudium_ik_margmax" => {
+            types(guid, ins, outs, &[B, B, B], &[I])?;
+            np(2)?;
+            let v = ins[0].d(0);
+            want(v > 0 && v % 128 == 0 && v < 1 << 24 && u64::from(p[0]) < ins[0].d(1) && u64::from(p[1]) <= v, guid, "logits")?;
+            want(ins[1].d(0) == v && ins[2].d(0) == v && outs[0].dims == [1, 1], guid, "bias or token")?;
+            call(K::Margmax, p[..2].to_vec(), &[1])
+        }
         other => Err(format!("no Direct lowering for graph node kind '{other}'")),
     }
 }
@@ -809,11 +940,13 @@ mod tests {
 
     #[test]
     fn the_table_matches_the_kernel_order() {
-        assert_eq!(DEFS.len(), K::BankW8DnF as usize + 1);
+        assert_eq!(DEFS.len(), K::Ids as usize + 1);
         assert_eq!(DEFS[K::BankW4Gu as usize].file, "ik_deq_w4_gu_k_gaudi2.o");
         assert_eq!(DEFS[K::W4Gu as usize].file, "ik_w4_gu_d_gaudi2.o");
         assert_eq!(DEFS[K::RmsNorm as usize].file, "ga_rmsnorm_gaudi2.o");
         assert_eq!(operands(K::Embed).len(), 3);
         assert_eq!(DEFS[K::MixN as usize].file, "ik_mixn_gaudi2.o");
+        assert_eq!(DEFS[K::Dmix as usize].file, "ik_dmix_gaudi2.o");
+        assert_eq!(DEFS[K::Margmax as usize].file, "ik_margmax_gaudi2.o");
     }
 }

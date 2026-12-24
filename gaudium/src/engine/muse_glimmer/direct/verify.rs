@@ -4,9 +4,9 @@ use super::{
     abi::Texts,
     catalog::Slots,
     product::Dense,
-    runtime::{bf16_bits_to_f32, load_h6, rope_rows, ResidentModel},
-    Result, HEAD_DIM, HIDDEN, INTER, KV_CHUNK, KV_DIM, MAX_CTX, N_KV_HEADS, PV_CHUNK,
-    Q_DIM, VOCAB, VOCAB_PAD,
+    runtime::{append_head_nodes, bf16_bits_to_f32, load_h6, rope_rows, ResidentModel},
+    Result, HEAD_DIM, HIDDEN, INTER, KV_CHUNK, KV_DIM, MAX_CTX, N_KV_HEADS, OUT_MULT, PV_CHUNK,
+    Q_DIM, SOFTCAP, VOCAB, VOCAB_PAD,
 };
 use crate::engine::direct_load;
 use crate::safetensors::SafetensorsStore;
@@ -491,17 +491,11 @@ fn run_step3_unit_checks(
         session.upload_range(hbm, off + lm_src.len() as u64, &vec![0u8; pad])?;
 
         upload(&mut session, s_x, &read_bf16_row(&ref_dir.join("final_norm_out.bf16"), 3, HIDDEN as usize)?)?;
-        let dag = session.prepare(|b| {
-            let n0 = Node {
-                op: Dense::bf16_nk(1, HIDDEN, VOCAB_PAD).products([s_x, s_vocab_w, s_lraw])?.pop().unwrap(),
-                after: vec![],
-            };
-            let sc_args = texts.programs[slots.logit_softcap].args(&[s_lraw, s_lout])?;
-            let n1 = Node {
-                op: Operation::Tpc(bound.launch(b, slots.logit_softcap, &sc_args)?),
-                after: vec![0],
-            };
-            Ok(vec![n0, n1])
+        let dag = session.prepare_tiled_windows_reusing(&[s_lout], |b| {
+            let mut nodes = Vec::new();
+            let spans = [s_x, s_vocab_w, s_lraw, s_lout];
+            append_head_nodes(&mut nodes, bound.binder(b), &slots.head_cap[0], |n| Dense::bf16_nk(1, HIDDEN, n), spans, [OUT_MULT, SOFTCAP])?;
+            Ok(crate::engine::direct_trace::edges(b, nodes, &[s_lout], &[], "readout")?)
         })?;
         session.run(&dag)?;
         let got_raw = &download(&mut session, s_lraw)?[..VOCAB * 2];

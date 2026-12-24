@@ -14,14 +14,11 @@ use g2cf_exec::{
 };
 
 pub(crate) const GROUP: &str = "direct_rows_group_gaudi2.o";
-/// The grouping program of every wide prompt tile: it reads the width from its tensors.
-pub(crate) const GROUP_WIDE: &str = "direct_rows_group_wide_gaudi2.o";
 pub(crate) const GROUP_TRIM: &str = "direct_rows_group_trim_gaudi2.o";
 pub(crate) const COMB_PAD: &str = "direct_mcomb_pad_gaudi2.o";
 /// [`GROUP`] for steps in which a row may take the routes of another ([`super::routes_from`]).
 pub(crate) const GROUP_FROM: &str = "direct_rows_group_from_gaudi2.o";
 pub(crate) const COPY: &str = "direct_rows_copy_gaudi2.o";
-const GROUP_WIDE_TEXT_SHA384: [u8; 48] = pin("68531f553ff1f3176b71e2bde9fa25017a3668d1d68184d27ac34b9e1fa75ea9d58a1304508b683de5f36244be596971");
 const GROUP_TRIM_TEXT_SHA384: [u8; 48] = pin("f71a58715e3c5be913e7817423546a770451081a75b7e3aef86fa609c6e617e6d24480248910a700ea6c4faaaf67c0d1");
 const GROUP_FROM_TEXT_SHA384: [u8; 48] = pin("9c97b14f06a77a9bdf65df4012521ef80af5809ecced0635ab8e3bf2ba0e5aa2489d147f00e3aa084d50c619274a5029");
 const COMB_PAD_TEXT_SHA384: [u8; 48] = pin("15bc912dd3935ea4ba1dac6e67ed05f50e1aaeb3009ec3688c6b3da998c51ae31b3aa4810839abc327541ae33a6a433f");
@@ -53,7 +50,7 @@ pub(super) const SLICE: U32Slice = U32Slice {
 pub(crate) const WIDE_ROWS: [u32; 5] = [128, 256, 512, 1024, 2048];
 
 // TODO(rusty-bends-overhaul): bind 16, 32 and 64 to the base publisher and
-// every wide width to the authenticated wide object.
+// every wide width to the three programs of [`share`].
 fn width(t: u32) -> std::result::Result<(), PacketError> {
     if !matches!(t, 16 | 32 | 64) && !WIDE_ROWS.contains(&t) {
         return Err(PacketError::Job);
@@ -72,20 +69,13 @@ fn validate_group(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Resul
     };
     let t = id.size[1];
     width(t)?;
-    if s.len() != usize::from(t > 64) || *g != ONE {
+    if t > 64 || !s.is_empty() || *g != ONE {
         return Err(PacketError::Job);
     }
     dense(id, &[8, t], 4)?;
     dense(pos, &[8, t], 4)?;
-    // (the wide program takes the rows of a slot as its scalar)
-    let pass = pass_of(t, s.first().map_or(8, |&rows| rows)).ok_or(PacketError::Job)?;
-    let all = (pass.lists() * pass.slots.per_list()) as u32;
-    // The wide program fills the lists it gets, for a model with fewer experts, and refuses rows
-    // that need more.
-    let slots = if t > 64 { words.size[0] } else { all };
-    if slots == 0 || slots > all || !slots.is_multiple_of(SLICE.words) {
-        return Err(PacketError::Job);
-    }
+    let pass = pass_of(t, 8).ok_or(PacketError::Job)?;
+    let slots = (pass.lists() * pass.slots.per_list()) as u32;
     dense(words, &[slots], 4)?;
     dense(count, &[slots], 4)
 }
@@ -234,7 +224,10 @@ fn programs_with_mode(pass: Pass, trim: bool) -> super::Result<[Program; 5]> {
     } else {
         reduce.spec.validate = |a, s, g| check(a, s, g, true);
     }
-    let group_prog = if trim {
+    let group_prog = if t > 64 {
+        let [_, _, place] = share::programs(slots.rows() as u32);
+        place
+    } else if trim {
         Program {
             file: GROUP_TRIM,
             scalars: &[],
@@ -247,23 +240,14 @@ fn programs_with_mode(pass: Pass, trim: bool) -> super::Result<[Program; 5]> {
             },
         }
     } else {
-        let (group_file, group_sha, scalars): (_, _, &[u32]) = match (t, slots.rows()) {
-            (65.., 64) => (GROUP_WIDE, GROUP_WIDE_TEXT_SHA384, &[64]),
-            (65.., _) => (GROUP_WIDE, GROUP_WIDE_TEXT_SHA384, &[32]),
-            _ => (
-                GROUP,
-                pin("0a7eb4b5788b4bb6a2a093107782b8c2034672c80ecef505cfd20defa7c0b1ef01f64ce26fbadf8e16b65a80383516bd"),
-                &[],
-            ),
-        };
         Program {
-            file: group_file,
-            scalars,
+            file: GROUP,
+            scalars: &[],
             space: ONE,
             spec: KernelSpec {
-                text_sha384: group_sha,
+                text_sha384: pin("0a7eb4b5788b4bb6a2a093107782b8c2034672c80ecef505cfd20defa7c0b1ef01f64ce26fbadf8e16b65a80383516bd"),
                 operands: &[Input(I32), Output(I32), Output(U32), Output(I32)],
-                scalar_words: scalars.len(),
+                scalar_words: 0,
                 validate: validate_group,
             },
         }
@@ -284,9 +268,14 @@ pub(super) fn planner(t: u32) -> super::Result<Program> {
 /// The grouping of a wide tile on every core (`direct_rows_share_gaudi2.c`): the routes of each
 /// block of rows counted by expert, the counts added up block by block, and every row placed. An
 /// expert's slots lie side by side, where [`planner`]'s one core opens them as it meets them.
-pub(super) mod share {
+pub(crate) mod share {
     use super::*;
     use crate::engine::direct_abi::CORES;
+
+    /// The program that places the rows and writes the slot words.
+    pub(crate) const PLACE: &str = "direct_rows_place_gaudi2.o";
+    /// All three.
+    pub(crate) const FILES: [&str; 3] = ["direct_rows_count_gaudi2.o", "direct_rows_sum_gaudi2.o", PLACE];
 
     /// Blocks of rows, one a core.
     pub(crate) const BLOCKS: u32 = CORES;
@@ -298,15 +287,19 @@ pub(super) mod share {
     pub(crate) const fn ids(count: u32) -> u32 {
         if count <= 64 { 64 } else if count <= 128 { 128 } else { 256 }
     }
+    /// Bytes of the two tables between the programs.
+    pub(crate) const fn tables(count: u64) -> u64 {
+        4 * ids(count as u32) as u64 * (2 * BLOCKS as u64 + 1)
+    }
     fn table(e: u32) -> std::result::Result<(), PacketError> {
         if matches!(e, 64 | 128 | 256) { Ok(()) } else { Err(PacketError::Job) }
     }
-    /// The three programs, in the order they run, for slots of `height` rows.
-    pub(crate) fn programs() -> [Program; 3] {
+    /// The three programs, in the order they run, for slots of `height` rows (32 or 64).
+    pub(crate) fn programs(height: u32) -> [Program; 3] {
         let spec = |sha, operands, scalar_words, validate| KernelSpec { text_sha384: sha, operands, scalar_words, validate };
         [
             Program {
-                file: "direct_rows_count_gaudi2.o",
+                file: FILES[0],
                 scalars: &[],
                 space: SPACE,
                 spec: spec(pin("b7589b2b4acc2209ea2a5a90b1d60c9bae61de0a73b831d6275b1016973d737e1fdb455fa3ee4339b551258552a88594"), &[Input(I32), Output(I32)], 0, |a, s, g| {
@@ -321,7 +314,7 @@ pub(super) mod share {
                 }),
             },
             Program {
-                file: "direct_rows_sum_gaudi2.o",
+                file: FILES[1],
                 scalars: &[],
                 space: ONE,
                 spec: spec(pin("b2bb59affeace0ac9fb22853af059b383f8acd3a9b0821ec00b327e6330c061a270942c05a9ef1358c51270d10024cba"), &[Input(I32), Output(I32)], 0, |a, s, g| {
@@ -336,17 +329,18 @@ pub(super) mod share {
                 }),
             },
             Program {
-                file: "direct_rows_place_gaudi2.o",
-                scalars: &[64],
+                file: PLACE,
+                scalars: if height == 64 { &[64] } else { &[32] },
                 space: SPACE,
                 spec: spec(pin("eec5c349afa373be6f2bcc4482c53f8322bd86a7704d50afae3d73b693bed228c0a1218c04f69cefedcd16c3471fd11d"), &[Input(I32), Input(I32), Output(I32), Output(U32), Output(I32)], 1, |a, s, g| {
                     let ([id, before, pos, words, count], [height]) = (a, s) else { return Err(PacketError::Job) };
                     let (t, e, slots) = (id.size[1], before.size[0], words.size[0]);
                     // (rows that need more slots than the lists hold are refused by the program)
-                    if t <= 64 || !matches!(height, 32 | 64) || *g != SPACE || slots == 0 || slots > 1024 || !slots.is_multiple_of(SLICE.words) {
+                    (width(t)?, table(e)?);
+                    let most = pass_of(t, *height).ok_or(PacketError::Job)?.lists() * u64::from(SLICE.words);
+                    if t <= 64 || !matches!(height, 32 | 64) || *g != SPACE || slots == 0 || u64::from(slots) > most || !slots.is_multiple_of(SLICE.words) {
                         return Err(PacketError::Job);
                     }
-                    (width(t)?, table(e)?);
                     dense(id, &[8, t], 4)?;
                     dense(before, &[e, BLOCKS + 1], 4)?;
                     dense(pos, &[8, t], 4)?;
@@ -484,7 +478,7 @@ pub(super) fn lower(pass: Pass, l: &Layer, storage: Span, offset: u64) -> super:
         None => None,
     };
     let words = l.lines.ok_or("no lines for the expert words")?.subspan(0, 256 * lists)?;
-    if storage.overlaps(words) || l.own.0.iter().any(|p| p.1.overlaps(words)) {
+    if l.lines.is_some_and(|all| storage.overlaps(all) || l.own.0.iter().any(|p| p.1.overlaps(all))) {
         return Err("overlapping expert words".into());
     }
     let routes = storage.subspan(offset, 512 * lists)?;
@@ -501,7 +495,23 @@ pub(super) fn lower(pass: Pass, l: &Layer, storage: Span, offset: u64) -> super:
     if let Some((_, _, xs, _)) = scales {
         gathered.push(v(xs, &[1, pooled])?);
     }
-    let mut steps = vec![Step::kernel(plan, grouped, None)?, Step::kernel(gather, gathered, None)?];
+    let mut steps = vec![];
+    if pass.rows > 64 {
+        // Every core counts and places its share of the rows.
+        let ids_of = share::ids(u32::try_from(pass.experts)?);
+        let bytes = 4 * u64::from(ids_of) * u64::from(share::BLOCKS);
+        let tables = l.lines.ok_or("no lines for the expert words")?.subspan(512 * lists, share::tables(pass.experts))?;
+        let counted = v(tables.subspan(0, bytes)?, &[ids_of, share::BLOCKS])?;
+        let before = v(tables.subspan(bytes, tables.bytes() - bytes)?, &[ids_of, share::BLOCKS + 1])?;
+        let [count, sum, _] = share::programs(height);
+        let [rid, places @ ..] = &grouped[..] else { return Err("operands of the grouping".into()) };
+        steps.push(Step::kernel(count, vec![*rid, counted], None)?);
+        steps.push(Step::kernel(sum, vec![counted, before], None)?);
+        steps.push(Step::kernel(plan, [&[*rid, before], places].concat(), None)?);
+    } else {
+        steps.push(Step::kernel(plan, grouped, None)?);
+    }
+    steps.push(Step::kernel(gather, gathered, None)?);
     // (bytes of one input value, which the banks share)
     let (input, code) = match scales {
         Some(_) => {
@@ -510,32 +520,39 @@ pub(super) fn lower(pass: Pass, l: &Layer, storage: Span, offset: u64) -> super:
         }
         None => (g2cf_mme_desc::Input::Bf16, 2),
     };
-    for n in 0..lists {
-        let route = routes.subspan(n * 512, 512)?;
-        let w = words.subspan(n * 256, 256)?;
-        let at = |i| route.subspan(i * 256u64, 256);
-        for i in 0u64..2 {
-            let (out, word) = SLICE.descriptor(storage, at(i)?)?;
-            steps.push(Step::kernel(copy, vec![v(w, &[64])?, out], Some(word))?);
+    let (first, second) = (|n| pass.products(n)[0], |n| pass.products(n)[1]);
+    let rows = |s: Span, n: u64, bytes: u64| s.subspan(n * list * bytes, list * bytes);
+    let live = |n: u64| words.subspan(n * 256, 256);
+    let publish = |steps: &mut Vec<Step>, n: u64, product: u64| -> super::Result<Span> {
+        let at = routes.subspan(product * 256, 256)?;
+        let (out, word) = SLICE.descriptor(storage, at)?;
+        steps.push(Step::kernel(copy, vec![v(live(n)?, &[64])?, out], Some(word))?);
+        Ok(at)
+    };
+    let train = |k: u32, n: u32, a, b, c, at| -> super::Result<Step> {
+        Ok(Step::Routed(CompactTrain::new(k, n, height, 64, &[(64, input)], a, b, 256, code * k * n, c, at)?, 64))
+    };
+    for turn in 0..=lists {
+        if turn < lists {
+            let n = turn;
+            let at = publish(&mut steps, n, first(n))?;
+            steps.push(train(2048, 1024, rows(xg, n, 2048 * u64::from(code))?, l.w12, own(Part::GateUp(n))?, at)?);
         }
-        let rows = |s: Span, bytes: u64| s.subspan(n * list * bytes, list * bytes);
-        let train = |k: u32, n: u32, a, b, c, i| -> super::Result<Step> {
-            let train = CompactTrain::new(k, n, height, 64, &[(64, input)], a, b, 256, code * k * n, c, at(i)?)?;
-            Ok(Step::Routed(train, 64))
-        };
-        let (gu, act) = (own(Part::GateUp(n))?, own(Part::Activation(n))?);
-        steps.push(train(2048, 1024, rows(xg, 2048 * u64::from(code))?, l.w12, gu, 0)?);
-        let (gate_up, activation) = (v(gu, &[1024, height, 64])?, v(act, &[512, height, 64])?);
-        let count = v(cnt.subspan(n * 256, 256)?, &[64])?;
-        steps.push(match scales {
-            Some((s12, _, xs, scale)) => {
-                let row = |s| -> super::Result<Tensor> { Ok(v(rows(s, 4)?, &[1, height, 64])?) };
-                let args = vec![gate_up, v(s12, &[1024, 256])?, row(xs)?, count, v(w, &[64])?, activation, row(scale)?];
-                Step::kernel(swiglu, args, Some(0))?
-            }
-            None => Step::kernel(swiglu, vec![gate_up, count, activation], None)?,
-        });
-        steps.push(train(512, 2048, act, l.w3, rows(yb, 4096)?, 1)?);
+        if let Some(n) = turn.checked_sub(1) {
+            let (gu, act) = (own(Part::GateUp(n))?, own(Part::Activation(n))?);
+            let (gate_up, activation) = (v(gu, &[1024, height, 64])?, v(act, &[512, height, 64])?);
+            let count = v(cnt.subspan(n * 256, 256)?, &[64])?;
+            steps.push(match scales {
+                Some((s12, _, xs, scale)) => {
+                    let row = |s| -> super::Result<Tensor> { Ok(v(rows(s, n, 4)?, &[1, height, 64])?) };
+                    let args = vec![gate_up, v(s12, &[1024, 256])?, row(xs)?, count, v(live(n)?, &[64])?, activation, row(scale)?];
+                    Step::kernel(swiglu, args, Some(0))?
+                }
+                None => Step::kernel(swiglu, vec![gate_up, count, activation], None)?,
+            });
+            let at = publish(&mut steps, n, second(n))?;
+            steps.push(train(512, 2048, act, l.w3, rows(yb, n, 4096)?, at)?);
+        }
     }
     let mut summed = vec![v(yb, &[2048, pooled])?];
     if let Some((_, s3, _, scale)) = scales {
@@ -606,7 +623,7 @@ mod tests {
             assert_eq!((pass.lists(), most.div_ceil(64)), (lists.into(), lists.into()));
             let words = 64 * lists;
             let p = programs_with_mode(pass, false).unwrap();
-            assert_eq!((p[0].file, p[0].scalars), (GROUP_WIDE, &[height][..]));
+            assert_eq!((p[0].file, p[0].scalars), (share::PLACE, &[height][..]));
             for i in [2, 4] {
                 assert_eq!(p[i].space, row_grid(t));
                 assert_eq!(p[i].space.grid, [t, 1, 1, 1, 1]);
@@ -616,23 +633,27 @@ mod tests {
             let a = Arena::hbm(0x1001_6000_0000_0000, 1 << 20).unwrap().backing();
             let view =
                 |at, bytes, dim: &[u32]| Tensor::dense(a.subspan(at, bytes).unwrap(), dim).unwrap();
-            let slot_words = |n: u32| view(128 << 10, 4 * u64::from(n), &[n]);
+            let slot_words = |at, n: u32| view(at, 4 * u64::from(n), &[n]);
             let mut args = [
                 view(0, 32 * rows, &[8, t]),
+                view(256 << 10, 4 * 256 * 25, &[256, 25]),
                 view(64 << 10, 32 * rows, &[8, t]),
-                slot_words(words),
-                view(192 << 10, 4 * u64::from(words), &[words]),
+                slot_words(128 << 10, words),
+                slot_words(192 << 10, words),
             ];
-            validate_group(&args, &[height], &ONE).unwrap();
-            for slots in [256, peak as u32, words - 64, words - 1, words + 1, words + 64] {
-                args[2] = slot_words(slots);
-                assert!(validate_group(&args, &[height], &ONE).is_err(), "{slots}");
+            let valid = p[0].spec.validate;
+            valid(&args, &[height], &p[0].space).unwrap();
+            for slots in [0, 256, peak as u32, words - 64, words - 1, words + 1, words + 64] {
+                if slots > 0 { args[3] = slot_words(128 << 10, slots); }
+                assert_eq!(valid(&args, &[height], &p[0].space).is_ok(), slots == 0, "{slots}");
             }
-            args[2] = slot_words(words);
+            args[3] = slot_words(128 << 10, words);
             for scalars in [&[][..], &[0], &[8], &[48], &[128], &[height, 0]] {
-                assert!(validate_group(&args, scalars, &ONE).is_err(), "{scalars:?}");
+                assert!(valid(&args, scalars, &p[0].space).is_err(), "{scalars:?}");
             }
-            assert!(validate_group(&args, &[height], &row_grid(t)).is_err());
+            for space in [ONE, row_grid(t)] {
+                assert!(valid(&args, &[height], &space).is_err());
+            }
         }
     }
 
@@ -674,8 +695,7 @@ mod tests {
 
 
     /// Reference host model matching `kernels/tpc/direct_rows_group_gaudi2.c`
-    /// (`-DDIRECT_GROUP_WIDE`) output for output, for adversarial
-    /// skew, boundary, and fail-closed testing.
+    /// output for output, for adversarial skew, boundary, and fail-closed testing.
     struct GroupSim {
         pos: Vec<i32>,
         words: Vec<u32>,
@@ -719,6 +739,31 @@ mod tests {
             scnt[s] = (word[s] >> 16) as i32;
             words[s] = w;
         }
+        GroupSim { pos, words, scnt }
+    }
+
+    /// Reference host model of the three programs of [`share`]: the slots of an expert side by
+    /// side, the experts in ascending order.
+    fn simulate_share<const T: usize, const C: usize>(ids: &[i32]) -> GroupSim {
+        let slots = pass::<T, C>().lists() as usize * 64;
+        assert_eq!(ids.len(), 8 * T);
+        let (mut words, mut scnt) = (vec![0u32; slots], vec![0i32; slots]);
+        if ids.iter().any(|&id| !(0..256).contains(&id)) {
+            words[0] = 0x0001_ffff;
+            return GroupSim { pos: vec![-1; 8 * T], words, scnt };
+        }
+        let mut next = [0usize; 256]; // the slot row the next route of each expert takes
+        let mut used = 0;
+        for (e, at) in next.iter_mut().enumerate() {
+            let rows = ids.iter().filter(|&&id| id as usize == e).count();
+            *at = used * C;
+            for s in 0..rows.div_ceil(C) {
+                let n = (rows - s * C).min(C);
+                (words[used], scnt[used]) = ((n << 16 | e) as u32, n as i32);
+                used += 1;
+            }
+        }
+        let pos = ids.iter().map(|&id| { let at = &mut next[id as usize]; *at += 1; *at as i32 - 1 }).collect();
         GroupSim { pos, words, scnt }
     }
 
@@ -793,7 +838,7 @@ mod tests {
         let n = 8 * T;
         let used = |ids: &[i32]| {
             assert_eq!(ids.len(), n);
-            let sim = simulate_group::<T, C>(ids);
+            let sim = simulate_share::<T, C>(ids);
             (verify_valid_group::<T, C>(ids, &sim), sim)
         };
         // Worst case: 255 experts once, the last expert takes every other assignment.
@@ -833,7 +878,7 @@ mod tests {
             for at in [0, n / 2 - 1, n - 1] {
                 let mut ids = vec![7i32; n];
                 ids[at] = bad;
-                let sim = simulate_group::<T, C>(&ids);
+                let sim = simulate_share::<T, C>(&ids);
                 assert!(sim.pos.iter().all(|&p| p == -1));
                 assert!(sim.scnt.iter().all(|&c| c == 0));
                 assert_eq!(sim.words[0], rows::REFUSED);

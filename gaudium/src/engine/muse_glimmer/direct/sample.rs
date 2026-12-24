@@ -1,17 +1,18 @@
 //! Target draws shared by plain decode and the block verifier.
 //!
-//! A plain request is stateless: greedy rows stay on the card (its argmax), sampled rows are drawn
-//! here by position. A request with penalties, `logit_bias`, a grammar or log probabilities has
+//! A plain request is stateless: its tokens, the largest or those drawn by position, come from the
+//! list the card makes of each row's best scores ([`direct_row_list`]), or from the row itself where
+//! the list does not decide. A request with penalties, `logit_bias`, a grammar or log probabilities has
 //! state (its token counts, its grammar, its log-probability sink) that lives with the request,
 //! not with the owner: each of its rows is handed, in order, to the request's own picker
 //! ([`RowPick`]), which is the shared `engine::host_pick::Picker` in this process or the parent's
 //! across a worker link.
 use super::{Result, VOCAB};
 use crate::{
-    engine::GenParams,
+    engine::{direct_batch_pick::NOT_FINITE, direct_row_list, GenParams},
     sampler::{sample_row, DevSampleParams, SampleParams},
 };
-use std::sync::Arc;
+use std::{cell::Cell, sync::Arc};
 
 /// The request's picker: the token after the full logits row of input position `pos`, with the
 /// request's penalties, bias, grammar and log probabilities. Called once per emitted token, in
@@ -22,14 +23,16 @@ pub(super) type RowPick = Arc<dyn Fn(Vec<u16>, u32) -> std::result::Result<i32, 
 pub(super) struct Choice {
     device: Option<DevSampleParams>,
     host: Option<RowPick>,
+    /// Whether a row of the request had scores that are not finite.
+    unreadable: Cell<bool>,
 }
 
-/// Whether a request's rows go to its picker: penalties, bias, a grammar or log probabilities,
-/// unless teacher forcing scores the request itself.
+/// Whether a request's rows go to its picker: penalties, bias, a grammar or log probabilities. The picker
+/// answers with the tokens the request forces too, and scores them as it scores its own.
 // TODO(rusty-bends-overhaul): a request reads rows on the host exactly when it is host-picked
-// or asks for log probabilities, and is not teacher-forced.
+// or asks for log probabilities.
 pub(super) fn reads_rows(p: &GenParams) -> bool {
-    (p.host_picked() || p.logprobs.is_some()) && p.force_tokens.is_none()
+    p.host_picked() || p.logprobs.is_some()
 }
 
 impl Choice {
@@ -54,6 +57,7 @@ impl Choice {
                 .to_dev(VOCAB as u64)
             }),
             host,
+            unreadable: Cell::new(false),
         })
     }
 
@@ -61,10 +65,45 @@ impl Choice {
         self.device.is_some()
     }
 
-    /// Every row is read to the host (sampled, or picked by the request's picker); otherwise
-    /// the card's argmax is the pick.
-    pub(super) fn reads_rows(&self) -> bool {
-        self.device.is_some() || self.host.is_some()
+    /// No picker of the request keeps state, so a row may be read that its reply does not go through.
+    pub(super) fn stateless(&self) -> bool {
+        self.host.is_none()
+    }
+
+    /// How the drafter guesses for this request: with the draws of its sampler, or None for the
+    /// likeliest tokens.
+    pub(super) fn guesses(&self) -> Option<&DevSampleParams> {
+        self.device.as_ref().filter(|p| p.i[3] & crate::sampler::F_COUPLED != 0)
+    }
+
+    /// The tokens of this request can come from the lists of their rows' best scores.
+    pub(super) fn lists(&self) -> bool {
+        self.host.is_none() && direct_row_list::serves(self.device.as_ref())
+    }
+
+    /// The token after the row at input position `pos` from the list of the row's best scores: what
+    /// [`Self::draw`] gives for the row, or None where the list does not decide it.
+    // TODO(rusty-bends-overhaul): a request whose picker keeps state never takes a token from a list.
+    pub(super) fn listed(&self, list: &[u8], pos: u32) -> Result<Option<u32>> {
+        if !self.lists() {
+            return Ok(None);
+        }
+        Ok(direct_row_list::pick(list, VOCAB, self.device.as_ref(), pos)?)
+    }
+
+    /// Whether the error of the request's serving is that a finished row had scores that are not finite:
+    /// the card is well, and only the request ends.
+    // TODO(rusty-bends-overhaul): nothing runs for the request behind such a row.
+    pub(super) fn unreadable(&self) -> bool {
+        self.unreadable.get()
+    }
+
+    /// The token `force` puts at output index `step` where the engine itself takes it, and scores it: a
+    /// request with a picker gets it from there.
+    // TODO(rusty-bends-overhaul): each forced token is scored once, by the request's picker where it has
+    // one and else by the engine.
+    pub(super) fn forced(&self, force: Option<&[i32]>, step: usize) -> Option<i32> {
+        force.filter(|_| self.host.is_none())?.get(step).copied()
     }
 
     // TODO(rusty-bends-overhaul): draw only from unpadded vocabulary
@@ -81,7 +120,8 @@ impl Choice {
             .map(u16::from_le_bytes)
             .collect::<Vec<_>>();
         if !crate::logit_row::finite(&logits) {
-            return Err("non-finite Muse Glimmer target logits".into());
+            self.unreadable.set(true);
+            return Err(NOT_FINITE.into());
         }
         if let Some(host) = &self.host {
             let id = host(logits, pos)?;
@@ -90,8 +130,10 @@ impl Choice {
                 .filter(|&t| (t as usize) < VOCAB)
                 .ok_or_else(|| "Muse Glimmer host pick outside the vocabulary".into());
         }
-        let params = self.device.ok_or("unexpected Muse Glimmer sample")?;
-        Ok(sample_row(&logits, &params, 0, pos, true).token as u32)
+        Ok(match &self.device {
+            Some(params) => sample_row(&logits, params, 0, pos, true).token as u32,
+            None => crate::logit_row::largest(&logits),
+        })
     }
 }
 
@@ -103,11 +145,9 @@ pub(super) fn check(p: &GenParams) -> std::result::Result<(), String> {
         || (p.temperature > 0. && !p.temperature.recip().is_finite())
         || !(0.0..=1.0).contains(&p.top_p)
         || !(0.0..=1.0).contains(&p.min_p)
-        // a greedy teacher-forced run is scored by the engine itself (`serve_k0`)
-        || (p.force_tokens.is_some() && (p.host_picked() || (p.logprobs.is_some() && p.temperature > 0.)))
         || p.sample_check
     {
-        return Err("Direct Muse Glimmer needs valid sampling settings, and teacher forcing without grammar, penalties or sampled log probabilities".into());
+        return Err("Direct Muse Glimmer needs valid sampling settings, and has no sample check".into());
     }
     Ok(())
 }
@@ -132,9 +172,16 @@ mod tests {
         assert_eq!(sampler.draw(&row, 11).unwrap(), t);
         assert!(sampler.draw(&row[..row.len() - 2], 11).is_err());
         row[0..2].copy_from_slice(&0x7fc0u16.to_le_bytes());
-        assert!(sampler.draw(&row, 11).is_err());
+        assert!(!sampler.unreadable() && sampler.draw(&row, 11).is_err() && sampler.unreadable());
         p.temperature = 0.;
-        assert!(!Choice::new(&p, None).unwrap().reads_rows());
+        let greedy = Choice::new(&p, None).unwrap();
+        assert!(!greedy.sampled() && greedy.lists());
+        // the first of the largest scores
+        row[0..2].copy_from_slice(&0u16.to_le_bytes());
+        for at in [900, 77] {
+            row[2 * at..][..2].copy_from_slice(&0x4000u16.to_le_bytes());
+            assert_eq!(greedy.draw(&row, 11).unwrap(), at as u32);
+        }
         p.min_p = f32::NAN;
         assert!(Choice::new(&p, None).is_err());
     }
@@ -160,7 +207,8 @@ mod tests {
             Ok(7)
         });
         let c = Choice::new(&p, Some(Arc::clone(&pick))).unwrap();
-        assert!(c.reads_rows() && !c.sampled());
+        assert!(!c.lists() && !c.sampled());
+        assert_eq!(c.listed(&[], 40).unwrap(), None);
         let row = vec![0u8; VOCAB * 2];
         assert_eq!(c.draw(&row, 40).unwrap(), 7);
         assert_eq!(c.draw(&row, 41).unwrap(), 7);
@@ -168,16 +216,20 @@ mod tests {
         // an answer outside the vocabulary is refused
         let bad: RowPick = Arc::new(|_, _| Ok(VOCAB as i32));
         assert!(Choice::new(&p, Some(bad)).unwrap().draw(&row, 1).is_err());
-        // teacher forcing scores the request itself: no picker, and penalties are refused
+        // a forced token comes from the picker of a request that has one, and else from the engine
         p.force_tokens = Some(vec![1]);
-        assert!(!reads_rows(&p));
-        assert!(Choice::new(&p, None).is_err());
-        // log probabilities alone read rows too
-        let q = GenParams {
-            logprobs: Some(crate::logprobs::LogprobTap::new(2)),
-            ..Default::default()
-        };
-        assert!(reads_rows(&q) && Choice::new(&q, Some(pick)).is_ok());
+        let c = Choice::new(&p, Some(Arc::clone(&pick))).unwrap();
+        assert!(reads_rows(&p) && Choice::new(&p, None).is_err());
+        assert_eq!((0..2).map(|i| c.forced(p.force_tokens.as_deref(), i)).collect::<Vec<_>>(), [None, None]);
+        let plain = GenParams { force_tokens: Some(vec![1]), ..Default::default() };
+        let c = Choice::new(&plain, None).unwrap();
+        assert!(!reads_rows(&plain) && c.forced(None, 0).is_none());
+        assert_eq!((0..2).map(|i| c.forced(plain.force_tokens.as_deref(), i)).collect::<Vec<_>>(), [Some(1), None]);
+        // log probabilities alone read rows too, of forced tokens as of others
+        for force_tokens in [None, Some(vec![1])] {
+            let q = GenParams { logprobs: Some(crate::logprobs::LogprobTap::new(2)), force_tokens, ..Default::default() };
+            assert!(reads_rows(&q) && Choice::new(&q, Some(Arc::clone(&pick))).is_ok());
+        }
         assert!(!reads_rows(&GenParams::default()));
     }
 }

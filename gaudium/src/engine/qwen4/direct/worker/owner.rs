@@ -17,6 +17,8 @@ pub(crate) struct Remote {
     pub(super) shortlist: AtomicBool,
     pub(super) previews: AtomicBool,
     pub(super) steer_dose: AtomicU32,
+    pub(super) steer_live_override: AtomicBool,
+    pub(super) steer_auto: Mutex<Option<(Option<usize>, usize)>>,
     pub(crate) queue_member: Option<u32>,
 }
 
@@ -44,6 +46,18 @@ impl Remote {
     }
     pub(crate) fn steer_dose_cell(&self) -> &AtomicU32 {
         &self.steer_dose
+    }
+    pub(crate) fn steer_live_overridden(&self) -> bool {
+        self.steer_live_override.load(Ordering::Acquire)
+    }
+    pub(crate) fn take_steer_auto(&self) -> Option<(Option<usize>, usize)> {
+        self.steer_auto.lock().unwrap_or_else(|p| p.into_inner()).take()
+    }
+    pub(crate) fn steer_verdict(&self, armed: bool) -> io::Result<()> {
+        let mut w = self.link()?;
+        w.tag(dspine::STEER_VERDICT)?;
+        w.tag(u8::from(armed))?;
+        w.flush()
     }
     pub(crate) fn pick(&self, predicted: i32, row: &[u16]) -> io::Result<Option<i32>> {
         let mut w = self.link()?;
@@ -97,6 +111,8 @@ fn run(ds: bool) -> io::Result<()> {
         shortlist: AtomicBool::new(false),
         previews: AtomicBool::new(false),
         steer_dose: AtomicU32::new(0.0f32.to_bits()),
+        steer_live_override: AtomicBool::new(false),
+        steer_auto: Mutex::new(None),
         queue_member,
     });
     let teardown = Teardown::default();

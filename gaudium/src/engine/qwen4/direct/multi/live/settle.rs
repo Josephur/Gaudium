@@ -1,19 +1,19 @@
-//! Prompt tiles in one state parity. A prompt tile that commits its state leaves it on side 1 of
-//! the state pairs. Copied back onto side 0 (about 66 MB, eDMA), every prompt width needs only
-//! its even program: half the command pages, which is what decides the widths a load holds.
+//! Prompt tiles in one state parity. A prompt tile leaves the convolution states on side 1 of the
+//! state pairs. With the rows behind the tile copied back onto side 0 (about 3 MB, eDMA), every
+//! prompt width needs only its even program: half the command pages, which is what decides the
+//! widths a load holds. The recurrence updates its chunk state in place and has no sides, but a tile
+//! above 64 rows writes the state behind it to slot 1, and the copy (60 MB) puts it into slot 0.
 //!
-//! After the copy the lane is where a reset lane is, apart from its cursor: even, at slot 0, with
-//! nothing to replay. That is also the only state a committed tile above 64 rows starts from.
+//! After the copy the lane is where a reset lane is, apart from its cursor: even, at slot 0. That
+//! is also the only state a tile above 64 rows starts from.
 use super::*;
-use super::super::super::planner::Layout;
+use super::super::super::planner::{Layout, RING};
 use g2cf_exec::{packets::dag::EdmaTransfer, tpc::Element};
 
 pub(super) struct Settle {
-    /// The recurrent state: the same bytes behind every width.
-    state: Vec<PreparedDag>,
-    /// The convolution rows a full tile of each width leaves.
+    /// The states a full tile of each width leaves.
     rows: Vec<(usize, Vec<PreparedDag>)>,
-    /// All of side 1 onto side 0, for a lane that is odd with rows still to replay.
+    /// All of side 1 onto side 0, for an odd lane that did not settle.
     whole: Vec<PreparedDag>,
 }
 
@@ -22,7 +22,7 @@ fn last_slot(t: u64) -> u64 {
     if super::super::super::wide_prompt::is_wide_rows(t) { 0 } else { t - 1 }
 }
 
-fn transfers(model: Span, copies: &[Commit]) -> Result<Vec<EdmaTransfer>> {
+pub(in super::super) fn transfers(model: Span, copies: &[Commit]) -> Result<Vec<EdmaTransfer>> {
     copies
         .iter()
         .map(|c| {
@@ -40,57 +40,88 @@ fn transfers(model: Span, copies: &[Commit]) -> Result<Vec<EdmaTransfer>> {
         .collect()
 }
 
+/// All that a full prompt tile of `t` rows leaves where the next step does not read it.
+fn behind(layout: &Layout, t: u64) -> Result<Vec<Commit>> {
+    let mut out = layout.commits(last_slot(t))?;
+    if super::super::super::wide_prompt::is_wide_rows(t) {
+        out.extend(layout.chunk_commits()?);
+    }
+    Ok(out)
+}
+
 impl Settle {
-    /// The copies behind prompt tiles of `widths` rows: all of them, or none stays prepared.
-    pub(super) fn prepare(s: &mut Session<'_, '_>, widths: &[u64]) -> Result<Self> {
+    /// The copies behind prompt tiles of `t` rows, for a session that may have those of other widths: all
+    /// of them, or nothing changes.
+    // TODO(rusty-bends-overhaul): the copy of a whole side is there with the first width.
+    pub(super) fn add(s: &mut Session<'_, '_>, t: u64) -> Result<()> {
         use crate::engine::direct_prefix::{copy_programs, each, release};
         let model = s.buf.model.span();
         let layout = &s.pairs[0].plan.layout;
         let [even, odd] = layout.sides().ok_or("state pairs without separate sides")?;
-        let whole = Commit { from: odd.0, to: even.0, rows: 1, bytes: odd.1, pitch: odd.1 };
-        let mut copies = vec![transfers(model, &[whole])?, transfers(model, &split(layout.commits(0)?).0)?];
-        for &t in widths {
-            copies.push(transfers(model, &split(layout.commits(last_slot(t))?).1)?);
+        let mut copies = vec![transfers(model, &behind(layout, t)?)?];
+        if s.settle.is_none() {
+            copies.push(transfers(model, &[Commit { from: odd.0, to: even.0, rows: 1, bytes: odd.1, pitch: odd.1 }])?);
         }
         let mut made = each(s.s, copies, |s, c| copy_programs(s, &c), |s, p| release(s, p))?.into_iter();
-        let mut next = || made.next().ok_or("missing state copy");
-        let (whole, state) = (next()?, next()?);
-        let rows = widths.iter().map(|&t| Ok((usize::try_from(t)?, next()?))).collect::<Result<_>>()?;
-        Ok(Self { state, rows, whole })
+        let rows = (usize::try_from(t)?, made.next().ok_or("missing state copy")?);
+        match (&mut s.settle, made.next()) {
+            (Some(all), None) => all.rows.push(rows),
+            (none @ None, Some(whole)) => *none = Some(Self { rows: vec![rows], whole }),
+            _ => return Err("the copy of a whole side drifted".into()),
+        }
+        Ok(())
+    }
+
+    /// Takes back [`Self::add`] for tiles of `t` rows, if it was called.
+    pub(super) fn drop_width(s: &mut Session<'_, '_>, t: u64) -> Result<()> {
+        use crate::engine::direct_prefix::release;
+        let Some(all) = &mut s.settle else { return Ok(()) };
+        for (_, programs) in all.rows.extract_if(.., |r| r.0 as u64 == t).collect::<Vec<_>>() {
+            release(s.s, programs)?;
+        }
+        if all.rows.is_empty() {
+            if let Some(all) = s.settle.take() {
+                release(s.s, all.whole)?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn verify(&self, s: &mut DagSession) -> Result<()> {
-        for p in self.state.iter().chain(&self.whole).chain(self.rows.iter().flat_map(|(_, p)| p)) {
+        for p in self.whole.iter().chain(self.rows.iter().flat_map(|(_, p)| p)) {
             s.verify_program(p)?;
         }
         Ok(())
     }
 
-    /// A full prompt tile of `t` rows committed its state: go on from it as an even lane at slot 0.
+    /// Whether a full prompt tile of `t` rows settles.
+    pub(super) fn covers(&self, t: usize) -> bool {
+        self.rows.iter().any(|&(w, _)| w == t)
+    }
+
+    /// Behind a full prompt tile of `t` rows: go on from it as an even lane at slot 0.
     /// `last` is the width whose tile wrote it: `t`, or the part a block of `t` rows is made of.
-    // TODO(rusty-bends-overhaul): afterwards side 0 holds the state at the lane's cursor, the lane
-    // reads slot 0, and it has no row to replay.
+    // TODO(rusty-bends-overhaul): afterwards side 0 holds the state at the lane's cursor, and the lane
+    // reads slot 0.
     pub(super) fn tile(&self, s: &mut DagSession, lane: &mut Lane, t: usize, last: usize) -> Result<()> {
         let (_, rows) = self.rows.iter().find(|(w, _)| *w == last).ok_or("no state copy for this prompt tile")?;
-        if !lane.odd || lane.prev != t || lane.slot + 1 != t || lane.rp_first != lane.pos {
-            return Err("only a full, committed even tile settles".into());
+        if !lane.odd || lane.prev != t || lane.slot + 1 != t {
+            return Err("only a full, even tile settles".into());
         }
-        run(s, &self.state)?;
         run(s, rows)?;
         (lane.odd, lane.slot) = (false, 0);
         Ok(())
     }
 
-    /// The last tile of a prompt committed the state behind `lane.slot + 1` of its rows: go on from it
-    /// as [`Self::tile`] does. A slot of its own has no program: its few rows go through the host.
+    /// The last tile of a prompt has `lane.slot + 1` rows of it: go on from there as [`Self::tile`]
+    /// does. A slot of its own has no program: its few rows go through the host.
     // TODO(rusty-bends-overhaul): afterwards side 0 holds the state at the lane's cursor, as behind
     // a full tile.
     pub(super) fn short(&self, s: &mut DagSession, model: ResidentBuffer, layout: &Layout, lane: &mut Lane) -> Result<()> {
-        if !lane.odd || lane.slot >= lane.prev || lane.rp_first != lane.pos {
-            return Err("only a committed even tile settles".into());
+        if !lane.odd || lane.slot >= lane.prev || lane.prev as u64 > RING {
+            return Err("only an even tile of up to 64 rows settles behind a part of its rows".into());
         }
-        run(s, &self.state)?;
-        for c in split(layout.commits(lane.slot as u64)?).1 {
+        for c in layout.commits(lane.slot as u64)? {
             for row in (0..c.rows).map(|r| r * c.pitch) {
                 let bytes = s.download_range(model, c.from + row, c.bytes)?;
                 s.upload_range(model, c.to + row, &bytes)?;
@@ -100,7 +131,7 @@ impl Settle {
         Ok(())
     }
 
-    /// Turns an odd lane even, its replay rows and slots as they are.
+    /// Turns an odd lane even, its slots as they are.
     // TODO(rusty-bends-overhaul): only the parity changes: side 0 becomes the side 1 the lane read.
     pub(super) fn turn(&self, s: &mut DagSession, lane: &mut Lane) -> Result<()> {
         if lane.odd {
@@ -112,13 +143,7 @@ impl Settle {
     }
 }
 
-/// The recurrent state's copies, then the convolution rows'.
-fn split(copies: Vec<Commit>) -> (Vec<Commit>, Vec<Commit>) {
-    let conv = |c: &Commit| c.bytes == 3 * 8192 * 4 || c.bytes == 9 * 8192 * 4;
-    copies.into_iter().partition(|c| !conv(c))
-}
-
-pub(super) fn run(s: &mut DagSession, programs: &[PreparedDag]) -> Result<()> {
+pub(in super::super) fn run(s: &mut DagSession, programs: &[PreparedDag]) -> Result<()> {
     for p in programs {
         let r = s.run(p)?;
         if r.compute_increments != p.increments() || (r.mme_passthrough, r.mme_patched, r.mme_skipped) != (0, 0, 0) {
@@ -152,8 +177,8 @@ mod tests {
             assert_eq!(&p.layout, layout);
             let b = p.bind(model, scratch).unwrap();
             let slot = last_slot(p.rows);
-            let copies = layout.commits(slot).unwrap();
-            assert!(copies.len() <= 3, "{copies:?}");
+            let copies = behind(layout, p.rows).unwrap();
+            assert!(copies.len() <= if p.prompt_only { 33 } else { 3 }, "{copies:?}");
             transfers(model, &copies).unwrap();
             let mut moved: Vec<(u64, u64, u64)> = copies
                 .iter()
@@ -163,7 +188,6 @@ mod tests {
             for l in 0..40 {
                 let ple = l == 1;
                 let kinds: &[(&str, &str, &str, u64)] = &[
-                    ("S_in", "S_base", "S_out", 0),
                     ("cs_in", "cs_ckpt", "cs_out", 3 * 8192 * 4),
                     ("ps_in", "ps_ck", "ps_out", 9 * 8192 * 4),
                 ];
@@ -173,24 +197,35 @@ mod tests {
                     }
                     let out = b.tensor(&format!("L{l}_{}", if p.prompt_only { wide } else { replay }), false).unwrap();
                     let read = next.tensor(&format!("L{l}_{input}"), false).unwrap();
-                    let bytes = if row == 0 { out.bytes() } else { row };
-                    let want = (at(out) + row * slot, at(read), bytes);
+                    let want = (at(out) + row * slot, at(read), row);
                     let i = moved.iter().position(|m| *m == want).unwrap_or_else(|| panic!("L{l} {input} T{}: {want:?}", p.rows));
                     moved.swap_remove(i);
                 }
             }
+            for l in (0..40).filter(|l| p.prompt_only && l % 4 != 3) {
+                let [from, out] = ["gs_in", "gs_out"].map(|side| b.tensor(&format!("L{l}_{side}"), false).unwrap());
+                let state = next.tensor(&format!("L{l}_gs"), false).unwrap();
+                assert_eq!((from.address(), out.address()), (state.address(), state.address() + state.bytes() / 2));
+                assert_eq!((from.bytes(), out.bytes()), (state.bytes() / 2, state.bytes() / 2));
+                let i = moved.iter().position(|m| *m == (at(out), at(from), out.bytes())).unwrap();
+                moved.swap_remove(i);
+            }
             assert!(moved.is_empty(), "{moved:?}");
-            let (state, conv) = split(copies);
-            assert_eq!((state.len(), conv.len()), (1, 2));
+            // Up to 64 rows the recurrence reads and writes one place, whatever the parity.
+            for l in (0..40).filter(|l| !p.prompt_only && l % 4 != 3) {
+                for kind in ["gs", "gk", "gd"] {
+                    let name = format!("L{l}_{kind}");
+                    let own = b.tensor(&name, false).unwrap();
+                    assert_eq!((b.tensor(&name, true).unwrap(), next.tensor(&name, false).unwrap()), (own, own));
+                }
+            }
         }
-        // The whole-side copy: every pair of the replay form, side 1 onto side 0.
+        // The whole-side copy: every pair, side 1 onto side 0.
         let [even, odd] = layout.sides().unwrap();
         assert!(even.0 + even.1 <= odd.0 && even.1 == odd.1);
-        for l in [0, 1, 38] {
-            for kind in ["S", "cs", "rpk", "rpd", "rpg"] {
-                let (a, b) = (next.tensor(&format!("L{l}_{kind}_in"), false).unwrap(), next.tensor(&format!("L{l}_{kind}_in"), true).unwrap());
-                assert_eq!(b.address() - a.address(), odd.0 - even.0, "L{l}_{kind}");
-            }
+        for name in ["L0_cs_in", "L1_cs_in", "L1_ps_in", "L38_cs_in"] {
+            let (a, b) = (next.tensor(name, false).unwrap(), next.tensor(name, true).unwrap());
+            assert_eq!(b.address() - a.address(), odd.0 - even.0, "{name}");
         }
         assert!(layout.commits(RING).is_err());
     }

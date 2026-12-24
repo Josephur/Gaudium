@@ -9,8 +9,8 @@ use super::super::vision::card::CardVision;
 use super::{
     abi::{space, Program, Sig, Texts},
     catalog::{
-        Fp8Slots, Slots, MG_ARGMAX_PIN, MG_ATTN_GATE_BATCH_FP8_PIN,
-        MG_ATTN_GATE_BATCH_PIN, MG_ATTN_PREP_BATCH_PIN, MG_EMBED_PIN,
+        Fp8Slots, Slots, MG_ATTN_GATE_BATCH_FP8_PIN, MG_ATTN_GATE_BATCH_PIN,
+        MG_ATTN_PREP_BATCH_PIN, MG_EMBED_PIN,
         MG_LOGIT_SOFTCAP_PIN, MG_POST_NORM_ADD_PIN, MG_RMSNORM_FP8_PIN, MG_RMSNORM_PIN,
         MG_SOFTMAX_BATCH_PIN, MG_SWIGLU_FP8_PIN, MG_SWIGLU_PIN,
     },
@@ -39,6 +39,7 @@ use crate::{
         direct_pages::row_pipe::{self, RowMask, RowPageKernels, RowPageTexts, RowPipeline, RowUnit},
         direct_load::{check_stop, Card},
         direct_prefix::slot_bytes,
+        direct_row_list,
         direct_steer::{self, SteerKernel, SteerPlan, SteerRuntime, SteerSpans, SteerText, DOSE_CELL_BYTES},
         direct_trace::{self, run_one},
         direct_vit::{DirectVit, Tower},
@@ -399,7 +400,7 @@ fn batch_fp8_programs(lanes: u32) -> [Program; 4] {
         dyn_prog(
             "mg_swiglu_fp8_gaudi2.o", MG_SWIGLU_FP8_PIN,
             space([INTER / 256, lanes, 1, 1, 1], grid2d_box(INTER / 256, lanes)),
-            vec![sidx::MLP_GATE, sidx::ACT],
+            vec![sidx::MLP_GATE, sidx::ACT, 0],
             vec![
                 (Input(Bf16), vec![INTER, lanes]),
                 (Input(Bf16), vec![INTER, lanes]),
@@ -413,6 +414,7 @@ fn batch_fp8_programs(lanes: u32) -> [Program; 4] {
 fn batch_programs(lanes: u32, max_ctx: u32) -> [Program; 12] {
     let sb = step_for(lanes);
     let ssm = step_for(32 * lanes);
+    let (list_operands, list_scalars) = direct_row_list::operands(VOCAB_PAD, lanes);
     [
         dyn_prog(
             "mg_embed_gaudi2.o", MG_EMBED_PIN,
@@ -500,21 +502,21 @@ fn batch_programs(lanes: u32, max_ctx: u32) -> [Program; 12] {
         ),
         dyn_prog(
             "mg_swiglu_bf16_gaudi2.o", MG_SWIGLU_PIN,
-            space([INTER / 128, lanes, 1, 1, 1], [INTER / 128, sb, 1, 1, 1]),
-            vec![],
+            space([INTER / 256, lanes, 1, 1, 1], [INTER / 256, sb, 1, 1, 1]),
+            vec![0],
             vec![(Input(Bf16), vec![INTER, lanes]), (Input(Bf16), vec![INTER, lanes]), (Output(Bf16), vec![INTER, lanes])],
         ),
         dyn_prog(
             "mg_logit_softcap_gaudi2.o", MG_LOGIT_SOFTCAP_PIN,
             space([VOCAB_PAD / 256, lanes, 1, 1, 1], [VOCAB_PAD / 256, sb, 1, 1, 1]),
-            vec![OUT_MULT_BITS, SOFTCAP_BITS, VOCAB as u32],
+            vec![OUT_MULT_BITS, SOFTCAP_BITS, VOCAB as u32, 0],
             vec![(Input(Bf16), vec![VOCAB_PAD, lanes]), (Output(Bf16), vec![VOCAB_PAD, lanes])],
         ),
         dyn_prog(
-            "mg_argmax_gaudi2.o", MG_ARGMAX_PIN,
+            direct_row_list::FILE, direct_row_list::ROW_LIST_PIN,
             space([lanes, 1, 1, 1, 1], [sb, 1, 1, 1, 1]),
-            vec![VOCAB as u32],
-            vec![(Input(Bf16), vec![VOCAB_PAD, lanes]), (Output(I32), vec![1, lanes])],
+            list_scalars,
+            list_operands,
         ),
     ]
 }
@@ -725,7 +727,8 @@ pub(super) struct BatchLayout {
     mlp_down: Span,
     logits_raw: Span,
     logits_out: Span,
-    argmax_out: Span,
+    /// The list of the best scores of each lane's row.
+    lists: Span,
     fp8: Option<BatchFp8Scratch>,
     /// Optional activation steering (`(trigger_layer, spans, batch_steer_out)`).
     steer: Option<(usize, SteerSpans, Span)>,
@@ -1051,7 +1054,7 @@ impl BatchLayout {
         let mlp_down = al.take(b * h * 2)?;
         let logits_raw = al.take(b * vpad * 2)?;
         let logits_out = al.take(b * vpad * 2)?;
-        let argmax_out = al.take(b * 4)?;
+        let lists = al.take(b * direct_row_list::LIST_BYTES)?;
         let fp8_scratch = if fp8 {
             Some(BatchFp8Scratch {
                 nrm_a: al.take(b * h)?,
@@ -1148,7 +1151,7 @@ impl BatchLayout {
             mlp_down,
             logits_raw,
             logits_out,
-            argmax_out,
+            lists,
             fp8: fp8_scratch,
             steer,
             steer_weight_bytes,
@@ -1523,7 +1526,7 @@ impl Build<'_, '_> {
                 Operation::Tpc(self.bound.launch(b, slot, &args)?)
             } else {
                 self.tpc(b, single.attn_prep_vp_rope_t1, &attn_prep_vp_rope_views(
-                    model.values8, [q_col, kv_col, line, layout.rope_cos, layout.rope_sin], model.layers[l].scale, [q_out, k, v],
+                    model.values8, [q_col, kv_col, line, layout.rope_cos, layout.rope_sin], model.layers[l].scale, None, [q_out, k, v],
                 ))?
             };
             push(nodes, op, vec![n_q, n_kv]);
@@ -1592,6 +1595,7 @@ impl Build<'_, '_> {
                         window: SLIDING_WINDOW,
                         ring: SWA_RING,
                     },
+                    block: None,
                 }, None, None)?;
             }
         }
@@ -1640,6 +1644,7 @@ impl Build<'_, '_> {
                             coff: 0,
                             pbase: chunk * KV_CHUNK + page * PF_PAGE,
                         },
+                        block: None,
                     }, None, None)?;
                 }
             }
@@ -1933,15 +1938,15 @@ impl BatchEngine {
                 )?),
                 after: vec![1],
             };
-            let n_arg = Node {
+            let n_list = Node {
                 op: Operation::Tpc(bound.launch(
                     b,
                     slots[11],
-                    &checked_args(texts.programs[slots[11]], &[layout.logits_out, layout.argmax_out])?,
+                    &checked_args(texts.programs[slots[11]], &[layout.logits_out, layout.lists])?,
                 )?),
                 after: vec![2],
             };
-            Ok(vec![n_fn, n_lm, n_cap, n_arg])
+            Ok(vec![n_fn, n_lm, n_cap, n_list])
         }).map_err(|e| format!("batch readout prep: {e}{}", pool_note(&session)))?;
 
         // A paged engine reads prompts with the one-lane prompt programs on the staging caches.
@@ -2141,26 +2146,6 @@ impl BatchEngine {
         Ok(())
     }
 
-    pub fn argmax_batch(&mut self) -> Result<Vec<u32>> {
-        self.session.audit_sobs()?;
-        let b = self.layout.lanes as usize;
-        let bytes = self.session.download_range(
-            self.hbm,
-            self.layout.offset(self.layout.argmax_out),
-            (b * 4) as u64,
-        )?;
-        let mut out = Vec::with_capacity(b);
-        for i in 0..b {
-            out.push(i32::from_le_bytes([
-                bytes[i * 4],
-                bytes[i * 4 + 1],
-                bytes[i * 4 + 2],
-                bytes[i * 4 + 3],
-            ]) as u32);
-        }
-        Ok(out)
-    }
-
     pub fn sample_batch(
         &mut self,
         lanes_to_sample: &[(usize, u64)],
@@ -2243,16 +2228,28 @@ impl BatchEngine {
         st.set_next(lane, dose)
     }
 
+    fn set_steer_auto_next(
+        &mut self,
+        lane: usize,
+        reading: Option<usize>,
+        verdict_row: usize,
+    ) -> std::result::Result<(), String> {
+        self.check_steer_fault().map_err(|e| e.to_string())?;
+        let Some((_, st)) = &mut self.steer else {
+            return Ok(());
+        };
+        st.set_next_start(lane, direct_steer::SteerStart::Auto { reading, verdict_row })
+    }
+
     fn set_steer_dose_live(&mut self, lane: usize, dose: f32) -> std::result::Result<bool, String> {
         self.check_steer_fault().map_err(|e| e.to_string())?;
         let Some((rt, st)) = &mut self.steer else {
             return Ok(false);
         };
-        let changed = rt.update_dose(&mut self.session, lane, dose)?;
-        if changed {
-            st.note_live_dose(lane, rt.current_dose(lane));
-        }
-        Ok(changed)
+        let _ = rt.update_dose(&mut self.session, lane, dose)?;
+        // Always call `note_live_dose` even on 0 -> 0 (e.g. Auto -> Off mid-probe) so any active
+        // Phase-1 auto probe is cancelled cleanly; returns true only when active dose changed.
+        Ok(st.note_live_dose(lane, rt.current_dose(lane)))
     }
 
     /// Lane `lane`'s prompt rows `0..rows` are all read: copy them into its own caches.
@@ -2273,7 +2270,7 @@ impl BatchEngine {
     fn resume(&mut self, lane: usize, from: usize, rows: usize, slot: usize) -> Result<()> {
         self.owner.lease.before_program()?;
         let p = self.prompts.as_mut().ok_or("a single-shot engine keeps no rows")?;
-        p.stage.resume(&mut self.session, lane, from, rows, slot)?;
+        p.stage.resume(&mut self.session, lane, from, rows, slot, 0)?;
         self.owner.cached(lane, rows);
         Ok(())
     }
@@ -2515,9 +2512,16 @@ impl LaneEngine for BatchEngine {
             return Err(Refused(e).into());
         }
         if let Some((rt, st)) = &mut self.steer {
-            let dose = st.take_next(lane);
-            let mark = rt.begin_request(&mut self.session, lane, dose, false)?;
-            st.set_started(lane, rt.current_dose(lane), mark);
+            match st.take_next_start(lane) {
+                direct_steer::SteerStart::Fixed(dose) => {
+                    let mark = rt.begin_request(&mut self.session, lane, dose, false)?;
+                    st.set_started(lane, rt.current_dose(lane), mark);
+                }
+                direct_steer::SteerStart::Auto { reading, verdict_row } => {
+                    let _ = rt.begin_request(&mut self.session, lane, 0.0, false)?;
+                    st.set_auto_probe(lane, reading, verdict_row);
+                }
+            }
         }
         Ok(())
     }
@@ -2576,8 +2580,10 @@ impl LaneEngine for BatchEngine {
     fn step_parked(&mut self, tok_ids: &[u32], cursors: &[i32], parked: &[u32], need_logits: bool) -> Result<()> {
         BatchEngine::step_parked(self, tok_ids, cursors, parked, need_logits)
     }
-    fn argmax_batch(&mut self) -> Result<Vec<u32>> {
-        BatchEngine::argmax_batch(self)
+    fn row_lists(&mut self) -> Result<Option<Vec<u8>>> {
+        self.session.audit_sobs()?;
+        let lists = self.layout.lists;
+        Ok(Some(self.session.download_range(self.hbm, self.layout.offset(lists), lists.bytes())?))
     }
     fn logit_rows(&mut self) -> Result<Vec<u8>> {
         BatchEngine::logit_rows(self)
@@ -2611,6 +2617,44 @@ impl LaneEngine for BatchEngine {
     }
     fn lane_fault(&self) -> Result<()> {
         self.check_steer_fault().map_err(Into::into)
+    }
+    fn auto_probe_row(&self, lane: usize) -> Option<usize> {
+        self.steer.as_ref().and_then(|(_, st)| st.auto_probe_row(lane))
+    }
+    fn resolve_auto_verdict(&mut self, lane: usize, from_tile: Option<(usize, usize)>) -> Result<bool> {
+        let Some((reading, vrow)) = self.steer.as_mut().and_then(|(_, st)| st.take_auto_probe(lane)) else {
+            return Ok(false);
+        };
+        let row_bytes = u64::from(HIDDEN) * 2;
+        let off = match from_tile {
+            Some((base, _)) => {
+                let pf_out = self
+                    .layout
+                    .model
+                    .as_ref()
+                    .and_then(|m| m.prefill.steer)
+                    .ok_or("Muse Glimmer batch prefill steer buffer missing")?
+                    .1;
+                self.layout.offset(pf_out) + ((vrow - base) as u64) * row_bytes
+            }
+            None => {
+                let (_, _, steer_out) = self
+                    .layout
+                    .steer
+                    .ok_or("Muse Glimmer batch steer output buffer missing")?;
+                self.layout.offset(steer_out) + (lane as u64) * row_bytes
+            }
+        };
+        self.session.audit_sobs()?;
+        let raw = self.session.download_range(self.hbm, off, row_bytes)?;
+        let (rt, st) = self.steer.as_mut().ok_or("Muse Glimmer batch steering runtime missing")?;
+        let (verdict, mark) = rt.eval_auto_verdict(&mut self.session, lane, reading, &raw)?;
+        if verdict.armed && verdict.dose != 0.0 {
+            st.set_started(lane, rt.current_dose(lane), mark);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
     fn lanes_stepped(&mut self) {
         self.owner.completed();
@@ -2766,6 +2810,15 @@ impl BatchLaneServer {
 
     pub(crate) fn set_steer_dose_next(&mut self, lane: usize, dose: f32) -> std::result::Result<(), String> {
         self.engine.set_steer_dose_next(lane, dose)
+    }
+
+    pub(crate) fn set_steer_auto_next(
+        &mut self,
+        lane: usize,
+        reading: Option<usize>,
+        verdict_row: usize,
+    ) -> std::result::Result<(), String> {
+        self.engine.set_steer_auto_next(lane, reading, verdict_row)
     }
 
     pub(crate) fn set_steer_dose_live(&mut self, lane: usize, dose: f32) -> std::result::Result<(), String> {
@@ -3066,14 +3119,14 @@ mod tests {
             let (query_row, hidden_row) = plan.row_bytes();
 
             // the planes come behind every other span but the kept prompts', and each layer has its own
-            assert_eq!((bare.res, bare.q_grouped, bare.argmax_out, bare.layers[51].k_cache), (l.res, l.q_grouped, l.argmax_out, l.layers[51].k_cache));
+            assert_eq!((bare.res, bare.q_grouped, bare.lists, bare.layers[51].k_cache), (l.res, l.q_grouped, l.lists, l.layers[51].k_cache));
             assert_eq!((l.total_bytes - bare.total_bytes, bare.plane_bytes), (l.plane_bytes, 0));
             let mut planes: Vec<Span> = (0..N_LAYERS).map(|i| l.kept_rows(i).unwrap()).chain([l.queries(radar)]).collect();
             assert!(planes[..N_LAYERS].iter().all(|p| p.bytes() == n * hidden_row));
             planes.extend(&l.kept);
             planes.sort_by_key(|p| p.address());
             assert!(planes.windows(2).all(|w| w[0].address() + w[0].bytes() <= w[1].address()));
-            assert!(planes[0].address() >= l.argmax_out.address() + l.argmax_out.bytes());
+            assert!(planes[0].address() >= l.lists.address() + l.lists.bytes());
             assert!(bare.kept_rows(probe).is_none() && bare.kept_queries(radar).unwrap().is_none());
 
             // a layer reads the rows the one before it left, or what steering made of them
@@ -3217,7 +3270,7 @@ mod tests {
                 checked_args(progs[2], &[layout.final_residual(), layout.final_norm, layout.nrm_a]).unwrap();
                 dense_nk_op(false, lanes, HIDDEN, VOCAB_PAD, layout.nrm_a, layout.lm_head, layout.logits_raw).unwrap();
                 checked_args(progs[10], &[layout.logits_raw, layout.logits_out]).unwrap();
-                checked_args(progs[11], &[layout.logits_out, layout.argmax_out]).unwrap();
+                checked_args(progs[11], &[layout.logits_out, layout.lists]).unwrap();
 
                 // Check one SWA layer (0) and one full-attention layer (3)
                 for l in [0usize, 3] {
@@ -3464,7 +3517,7 @@ mod tests {
                             .unwrap_or_else(|e| panic!("nope prep {lanes}x{ctx} lane {lane}: {e}"));
                         } else {
                             checked_args(attn_prep_vp_rope_t1(fp8), &attn_prep_vp_rope_views(
-                                m.values8, [q, kv, line, layout.rope_cos, layout.rope_sin], m.layers[l].scale, [q_out, k, v],
+                                m.values8, [q, kv, line, layout.rope_cos, layout.rope_sin], m.layers[l].scale, None, [q_out, k, v],
                             ))
                                 .unwrap_or_else(|e| panic!("rope prep {lanes}x{ctx} lane {lane}: {e}"));
                             // A ring's two K heads split the lane's ring K.
@@ -3556,7 +3609,7 @@ mod tests {
             .layers
             .iter()
             .flat_map(|ls| [ls.k_cache, ls.v_cache])
-            .chain([layout.tok_ids, layout.cursors, layout.q_buf, layout.kv_buf, layout.logits_out, layout.argmax_out]);
+            .chain([layout.tok_ids, layout.cursors, layout.q_buf, layout.kv_buf, layout.logits_out, layout.lists]);
         for s in batch_spans {
             assert!(s.address() >= model_end, "a batch span inside the one-lane layout");
         }

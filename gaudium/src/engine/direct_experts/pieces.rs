@@ -49,7 +49,7 @@ pub(crate) const PIECES: u32 = 3;
 /// Expert ids the grouping programs know.
 const IDS: u64 = 256;
 /// The widths a pass runs at.
-pub(crate) const WIDTHS: [u64; 9] = [1, 8, 16, 32, 64, 128, 256, 512, 1024];
+pub(crate) const WIDTHS: [u64; 11] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024];
 
 /// The size of the experts: channels of a row and inside an expert, and matrices of a bank; and
 /// whether the banks hold FP8 codes.
@@ -136,15 +136,27 @@ impl Pieced {
     // the bank's experts.
     fn shape(self) -> [u64; 3] {
         match self.rows {
-            1 => [ROUTES.into(), 1, 1],
-            // (one list of eight-row slots, as the eight-row planner packs them)
-            8 => [64, 8, 1],
+            // One list with a slot for every route, all of which may hold every row.
+            rows @ 1..=8 => [u64::from(ROUTES) * rows, rows, 1],
             rows => {
                 // (the program of up to 64 rows fills lists for all of its ids)
                 let experts = if rows > 64 { self.experts.count.into() } else { IDS };
                 let p = Pass { rows, routes: ROUTES.into(), experts, slots: SlotShape::of_rows(rows) };
                 [p.slots.per_list(), p.slots.rows(), p.lists()]
             }
+        }
+    }
+
+    /// Pieces a launch publishes the words of at once: the planners of few rows write those of the
+    /// first ones themselves, and one launch does the next ones. `None` where every piece has a
+    /// copy of its own, or the planner writes them all.
+    // TODO(rusty-bends-overhaul): a publisher writes at most 64 words, and the publishers of a pass
+    // write the words of its products once.
+    fn together(self) -> Option<u64> {
+        match self.rows {
+            2 => Some(3),
+            4 => Some(2),
+            _ => None,
         }
     }
 
@@ -172,6 +184,9 @@ impl Pieced {
     pub(crate) fn steps(self) -> usize {
         let products = 2 * PIECES as usize;
         let plan = if self.rows > 64 { 3 } else { 1 };
+        if let Some(c) = self.together() {
+            return products + 4 + products / c as usize - 1;
+        }
         if self.rows == 1 { products + 4 } else { plan + 2 + self.shape()[2] as usize * (2 * products + 1) }
     }
 
@@ -189,7 +204,7 @@ impl Pieced {
             out.extend([(Part::InputScale, 4 * list * lists), (Part::ActivationScale, 4 * list * lists)]);
         }
         if self.rows > 1 {
-            out.push((Part::Words, 4 * slots * lists));
+            out.push((Part::Words, 4 * slots * lists * self.together().unwrap_or(1)));
         }
         if self.rows > 64 {
             let ids = 4 * u64::from(share::ids(e.count));
@@ -243,15 +258,22 @@ impl Pieced {
             let ids_of = share::ids(e.count);
             let (counted, before) = (v(counted, &[ids_of, share::BLOCKS])?, v(before, &[ids_of, share::BLOCKS + 1])?);
             let rid = v(l.rid, &ids)?;
-            let [count_up, sum, place] = share::programs();
+            let [count_up, sum, place] = share::programs(h);
             steps.push((Step::kernel(count_up, vec![rid, counted], None)?, vec![]));
             steps.push((Step::kernel(sum, vec![counted, before], None)?, vec![0]));
             let args = vec![rid, before, v(pos, &ids)?, v(own(Part::Words)?, &all)?, v(count, &all)?];
             steps.push((Step::kernel(place, args, None)?, vec![1]));
         } else {
             let words = own(Part::Words)?;
-            let args = vec![v(l.rid, &ids)?, v(pos, &ids)?, v(words, &all)?, v(count, &all)?];
-            let (plan, word) = if t == 8 { (rows::plan8(), Some(0)) } else { (group::planner(t)?, None) };
+            let mut args = vec![v(l.rid, &ids)?, v(pos, &ids)?];
+            let (plan, word) = if let Some((plan, slice, _)) = few(t) {
+                let (out, word) = slice.descriptor(storage, routes.subspan(0, words.bytes())?)?;
+                args.extend([out, v(count, &all)?, v(words, &[slice.words])?]);
+                (plan, Some(word))
+            } else {
+                args.extend([v(words, &all)?, v(count, &all)?]);
+                if t == 8 { (rows::plan8(), Some(0)) } else { (group::planner(t)?, None) }
+            };
             steps.push((Step::kernel(plan, args, word)?, vec![]));
         }
         let (planned, gathered) = (steps.len() - 1, steps.len());
@@ -276,34 +298,42 @@ impl Pieced {
         // before it, so the matrix engines work while the vector cores run that list's activation.
         let (first, second) = (|n: u64| (2 * n).saturating_sub(1), |n: u64| if n + 1 < lists { 2 * n + 2 } else { 2 * n + 1 });
         let route = |product: u64, q: u64| routes.subspan(4 * slots * (product * p + q), 4 * slots);
-        // The words a product of list `n` waits for: the plan's own, or a copy for each piece. The
-        // session joins a copy with the product behind it, so the copies stand right before theirs.
-        let copies = |steps: &mut Vec<(Step, Vec<usize>)>, n: u64, product: u64| -> Result<Vec<usize>> {
-            if t == 1 {
-                return Ok(vec![planned; p as usize]);
-            }
-            let list = own(Part::Words)?.subspan(4 * slots * n, 4 * slots)?;
-            (0..p)
-                .map(|q| {
-                    let (out, word) = group::SLICE.descriptor(storage, route(product, q)?)?;
-                    steps.push((Step::kernel(group::copier(), vec![v(list, &[64])?, out], Some(word))?, vec![planned]));
-                    Ok(steps.len() - 1)
-                })
-                .collect()
+        // The step that writes the words of piece `q` of a product of list `n`: the plan, or a copy for
+        // the pieces it does not write. The session issues a copy together with the first product that
+        // reads it, so it stands right before that one.
+        let mut publishers = vec![planned];
+        let mut publisher = |steps: &mut Vec<(Step, Vec<usize>)>, n: u64, product: u64, q: u64| -> Result<usize> {
+            let (list, out, copy, slice) = match (self.together(), few(t)) {
+                _ if t == 1 => return Ok(planned),
+                (Some(c), Some((_, slice, copy))) => {
+                    let by = (product * p + q) / c;
+                    if let Some(&step) = publishers.get(by as usize) {
+                        return Ok(step);
+                    }
+                    let list = own(Part::Words)?;
+                    (list, routes.subspan(by * list.bytes(), list.bytes())?, copy, slice)
+                }
+                _ => (own(Part::Words)?.subspan(4 * slots * n, 4 * slots)?, route(product, q)?, group::copier(), group::SLICE),
+            };
+            let (out, word) = published(copy.file).ok_or("a copy that publishes nothing")?.descriptor(storage, out)?;
+            steps.push((Step::kernel(copy, vec![v(list, &[slice.words])?, out], Some(word))?, vec![planned]));
+            publishers.push(steps.len() - 1);
+            Ok(steps.len() - 1)
         };
         let of_list = |s: Span, n: u64, row: u64| s.subspan(n * list * row, list * row);
-        let (mut last, mut ups) = (vec![], vec![]);
+        let (mut last, mut ups): (Vec<usize>, Vec<Vec<usize>>) = (vec![], vec![]);
         for turn in 0..=lists {
             if turn < lists {
                 let n = turn;
                 let gu = own(Part::GateUp(n))?;
                 let a = of_list(xg, n, u64::from(e.code() * e.hidden))?;
-                let words = copies(&mut steps, n, first(n))?;
-                ups.push(steps.len());
+                ups.push(vec![]);
                 for q in 0..p {
                     let c = gu.subspan(q * (gu.bytes() / p), gu.bytes() / p)?;
                     let train = piece(e.hidden, 2 * e.inter / PIECES, a, l.w12, c, route(first(n), q)?, q)?;
-                    steps.push((train, vec![gathered, words[q as usize]]));
+                    let words = publisher(&mut steps, n, first(n), q)?;
+                    ups[n as usize].push(steps.len());
+                    steps.push((train, vec![gathered, words]));
                 }
             }
             if let Some(n) = turn.checked_sub(1) {
@@ -318,18 +348,17 @@ impl Pieced {
                 } else {
                     args.push(v(act, &[e.inter, h, s])?);
                 }
-                let (from, active) = (ups[n as usize], steps.len());
-                let after = (from..from + p as usize).collect();
+                let (after, active) = (ups[n as usize].clone(), steps.len());
                 let kind = e.fp8.then_some(if t > 1 { U32 } else { I32 });
                 steps.push((Step::scaled(activation(kind), args, l.caps.map(f32::to_bits).to_vec())?, after));
-                let words = copies(&mut steps, n, second(n))?;
                 // The lists lie one behind the other inside each piece of the result.
                 for q in 0..p {
                     let whole = yb.bytes() / p;
                     let c = yb.subspan(q * whole + n * (whole / lists), whole / lists)?;
-                    last.push(steps.len());
                     let train = piece(e.inter, e.hidden / PIECES, act, l.w3, c, route(second(n), q)?, q)?;
-                    steps.push((train, vec![active, words[q as usize]]));
+                    let words = publisher(&mut steps, n, second(n), q)?;
+                    last.push(steps.len());
+                    steps.push((train, vec![active, words]));
                 }
             }
         }
@@ -370,6 +399,9 @@ pub(crate) fn published(file: &str) -> Option<U32Slice> {
         PLAN_FILE => Some(PLAN_SLICE),
         group::COPY => Some(group::SLICE),
         rows::PLAN8 => Some(rows::PLAN8_SLICE),
+        PLAN_TWO_FILE => Some(SLICE_TWO),
+        PLAN_FOUR_FILE => Some(SLICE_FOUR),
+        COPY48_FILE => Some(COPY48_SLICE),
         _ => None,
     }
 }
@@ -385,6 +417,84 @@ const PLAN: Pinned = Pinned {
     scalars: &[0],
     space: ONE,
 };
+
+pub(super) const PLAN_TWO_FILE: &str = "direct_rows_plan_two_gaudi2.o";
+pub(super) const PLAN_FOUR_FILE: &str = "direct_rows_plan_four_gaudi2.o";
+pub(super) const COPY48_FILE: &str = "direct_rows_copy48_gaudi2.o";
+/// The words of three pieces at two rows, and where a copy of them goes.
+const SLICE_TWO: U32Slice = U32Slice { output: 2, offset_scalar: 0, words: 48 };
+const COPY48_SLICE: U32Slice = U32Slice { output: 1, ..SLICE_TWO };
+/// Those of two pieces at four rows.
+const SLICE_FOUR: U32Slice = U32Slice { output: 2, offset_scalar: 0, words: 64 };
+
+const LISTED: &[Operand] = &[Input(I32), Output(I32), Output(U32), Output(I32), Output(U32)];
+
+/// The planner of two rows. It writes the words of the first pieces to their places and, once more,
+/// to a list the launches behind it copy.
+const PLAN_TWO: Pinned = Pinned {
+    file: PLAN_TWO_FILE,
+    spec: KernelSpec {
+        text_sha384: pin("52b8a63e9e9b3d614c34f2d40c84388ac8adf6391d593e274cfa5ce55bc578ff5bffda08e5bc7ba7c2723e4b24b7967c"),
+        operands: LISTED,
+        scalar_words: 1,
+        validate: |a, s, g| validate_listed(a, s, g, 2, SLICE_TWO.words),
+    },
+    scalars: &[0],
+    space: ONE,
+};
+
+/// The planner of four rows.
+const PLAN_FOUR: Pinned = Pinned {
+    file: PLAN_FOUR_FILE,
+    spec: KernelSpec {
+        text_sha384: pin("ed875876aa3c32f23c3eaad8ed53a35379f7285db35d99cb4561c088d3bfbd3c64d6be5a5c08acd84ba25c3abf0e6fdd"),
+        operands: LISTED,
+        scalar_words: 1,
+        validate: |a, s, g| validate_listed(a, s, g, 4, SLICE_FOUR.words),
+    },
+    scalars: &[0],
+    space: ONE,
+};
+
+const COPY48: Pinned = Pinned {
+    file: COPY48_FILE,
+    spec: KernelSpec {
+        text_sha384: pin("440ed3fed559fa17c57c86fcaa89c7434d06fbe0d632d4b77448556a20576dbb0f774b74f33964565f20ad522dfd7020"),
+        operands: &[Input(U32), Output(U32)],
+        scalar_words: 1,
+        validate: |a, s, g| {
+            let ([words, out], [offset]) = (a, s) else { return Err(PacketError::Job) };
+            if *offset >= 32 || *g != ONE {
+                return Err(PacketError::Job);
+            }
+            dense(words, &[COPY48_SLICE.words], 4)?;
+            dense(out, &[offset + COPY48_SLICE.words], 4)
+        },
+    },
+    scalars: &[0],
+    space: ONE,
+};
+
+/// The planner of two or four rows, the words it and every launch behind it publish, and that launch.
+fn few(rows: u32) -> Option<(Pinned, U32Slice, Pinned)> {
+    match rows {
+        2 => Some((PLAN_TWO, SLICE_TWO, COPY48)),
+        4 => Some((PLAN_FOUR, SLICE_FOUR, group::copier())),
+        _ => None,
+    }
+}
+
+fn validate_listed(a: &[Tensor], s: &[u32], g: &IndexSpace, t: u32, n: u32) -> Checked {
+    let ([rid, pos, words, count, list], [offset]) = (a, s) else { return Err(PacketError::Job) };
+    if *offset >= 32 || *g != ONE {
+        return Err(PacketError::Job);
+    }
+    dense(rid, &[ROUTES, t], 4)?;
+    dense(pos, &[ROUTES, t], 4)?;
+    dense(words, &[offset + n], 4)?;
+    dense(count, &[ROUTES * t], 4)?;
+    dense(list, &[n], 4)
+}
 
 fn validate_plan(a: &[Tensor], s: &[u32], g: &IndexSpace) -> Checked {
     let ([rid, pos, words, count], [offset]) = (a, s) else { return Err(PacketError::Job) };
@@ -560,7 +670,7 @@ fn combine(t: u32, fp8: bool) -> Pinned {
 
 /// Every program a pass of any width launches, with the words it publishes: what a session stages.
 pub(crate) fn programs() -> Result<Vec<(Pinned, Option<U32Slice>)>> {
-    let mut out = vec![PLAN, rows::plan8(), group::copier()];
+    let mut out = vec![PLAN, PLAN_TWO, PLAN_FOUR, COPY48, rows::plan8(), group::copier()];
     for t in WIDTHS {
         let t = t as u32;
         for fp8 in [false, true] {
@@ -570,7 +680,7 @@ pub(crate) fn programs() -> Result<Vec<(Pinned, Option<U32Slice>)>> {
             out.push(group::planner(t)?);
         }
     }
-    out.extend(share::programs());
+    out.extend(share::programs(64));
     out.extend([None, Some(I32), Some(U32)].map(activation));
     Ok(out.into_iter().map(|p| (p, published(p.file))).collect())
 }
@@ -638,7 +748,7 @@ mod tests {
         for (h, f, n) in [(2304, 1152, 0), (2304, 1152, 257), (2048, 512, 256), (3840, 1152, 128), (2304, 1728, 128), (2304, 1100, 8)] {
             assert_eq!(Experts::new(h, f, n), None, "{h} {f} {n}");
         }
-        assert!(Experts::new(MINI.0, MINI.1, MINI.2).unwrap().pass(4).is_err());
+        assert!(Experts::new(MINI.0, MINI.1, MINI.2).unwrap().pass(3).is_err());
     }
 
     /// At every width: one route word a routed descriptor in issue order, each written by a step

@@ -18,6 +18,10 @@
 //  index space 2-D: dim0 = R, dim1 = B.   scalars: T, nch, coff, pbase (key position of the node's first chunk)
 // -DRING: the keys are the slots of a sliding window's ring, C == ring, and the scalars T, coff, window, ring, as attn_softmax16_ring
 //      takes them; row r stands at position cursor + coff + r % T and sees the window that ends there. The arithmetic is the same.
+// -DTREE, with or without -DRING: the rows of a drafted block, which need not stand one behind the other. One more input behind the cursor,
+//      rows int32 {32}: rows[t] is the number of places between row t and the first one, and bit s of rows[16 + t] says whether row t sees
+//      the key of row s. That key stands at cursor + s whatever its row's place is. A row sees the keys before the block as ever, and of
+//      the block's own keys those of its bits. T <= 16, C <= 4096. With rows[t] = t and the bits 0 .. t a row gets the plain build's bytes.
 // -DTABLE: the scores are the sums of FP8 q x FP8 K, and kv8 f32 {32} behind the cursor holds what undoes the multipliers
 //      (core/kv_cache.rs, Kv8Layer::octaves): entry 16 the octaves of a score of 1, entry 17 twice the multiplier of V, for the
 //      statistic [1], so that the merge divides by it. Both are powers of two, so the weights are those of the unscaled scores.
@@ -101,8 +105,23 @@ __local__ bfloat128 XS[136];   // two pairs of rows of up to 4096 scores; a pair
 #define ALL(y_, j_, n_) (y_)
 #define SEEN(y_, j_, n_) ((bfloat128)v_i16_sel_less_i16_b(lane, (short)(v##n_ - (j_)), (short128)(y_), none))
 // slot s of the window ring holds the key d = s - lo (mod ring) places after the row's first visible one
-#define RINGS(y_, j_, n_) ({ const short128 _d = lane + (short)((j_) - lo##n_); \
-    (bfloat128)v_i16_sel_less_i16_b(v_i16_sel_less_i16_b(_d, (short)0, _d + (short)ring, _d), (short)v##n_, (short128)(y_), none); })
+#define RINGS(y_, j_, n_) RINGS_(y_, j_, n_, none)
+#define RINGS_(y_, j_, n_, else_) ({ const short128 _d = lane + (short)((j_) - lo##n_); \
+    (bfloat128)v_i16_sel_less_i16_b(v_i16_sel_less_i16_b(_d, (short)0, _d + (short)ring, _d), (short)v##n_, (short128)(y_), else_); })
+#ifdef TREE
+// A drafted block: the keys before it are seen as above (v counts those alone), and its own keys by the row's bits m.
+// E: the bit of each key of the block, 0 for every other key.
+__local__ short128 E[32];
+#define ROWAT(i_) s_i32_ld_g((__global__ int*)gen_addr(((int5){(i_), 0, 0, 0, 0}), rows))
+#define SEES(r_) ROWAT(16 + (r_) % T)
+#define OWN(y_, j_, n_) v_i16_sel_neq_i16_b(v_i16_and_b(E[(j_) >> 7], (short)m##n_), (short)0, (short128)(y_), none)
+#define TREES(y_, j_, n_) ({ const bfloat128 _y = (y_); (bfloat128)v_i16_sel_less_i16_b(lane, (short)(old - (j_)), (short128)_y, OWN(_y, j_, n_)); })
+#define TREERINGS(y_, j_, n_) ({ const bfloat128 _y = (y_); RINGS_(_y, j_, n_, OWN(_y, j_, n_)); })
+// (a shift by a place outside the block would wrap around, so its lane is cleared)
+#define BITS(at_, wrap_) for (int j = 0; j < C; j += 128) { short128 _d = lane + (short)(j - (at_)); \
+    if (wrap_) _d = v_i16_sel_less_i16_b(_d, (short)0, _d + (short)(wrap_), _d); \
+    const short128 _in = v_i16_and_b(_d, (short)15); E[j >> 7] = v_i16_sel_eq_i16_b(_in, _d, v_i16_shl_b((short128)1, _in), (short128)0); }
+#endif
 // ... and the same block of the next pair on its way from the scores to the staging X_ and the row maxima
 #define READ(j_, M_) int5 ia_ = {(j_), iA, b, 0, 0}, ib_ = {(j_), iB, b, 0, 0}; \
     const bfloat128 x0 = M_(v_bf16_ld_tnsr_b(ia_, scores), (j_), A), x4 = M_(v_bf16_ld_tnsr_b(ib_, scores), (j_), B); ia_[0] = (j_) + 128; ib_[0] = (j_) + 128; \
@@ -115,7 +134,14 @@ __local__ bfloat128 XS[136];   // two pairs of rows of up to 4096 scores; a pair
     nA0 = v_bf16_max_b(nA0, x2); nA1 = v_bf16_max_b(nA1, x3); nB0 = v_bf16_max_b(nB0, x6); nB1 = v_bf16_max_b(nB1, x7); }
 
 // Rows row, row + 1 leave XE while rows next, next + 1 enter XL. A row's visible keys: nv(r).
-#ifdef RING
+#if defined(RING) && defined(TREE)
+#define NV(r_) 1
+#define VISIBLE const int hA_ = s_i32_max(cur + ROWAT(iA % T) - window + 1, 0), hB_ = s_i32_max(cur + ROWAT(iB % T) - window + 1, 0); \
+    const int loA = hA_ % ring, loB = hB_ % ring, vA = cur - hA_, vB = cur - hB_, mA = SEES(iA), mB = SEES(iB);
+#elif defined(TREE)
+#define NV(r_) (old + ((SEES(r_) & here) != 0))
+#define VISIBLE const int mA = SEES(iA), mB = SEES(iB);
+#elif defined(RING)
 #define NV(r_) 1
 #define VISIBLE const int qA_ = cur + (iA % T), qB_ = cur + (iB % T); \
     const int hA_ = s_i32_max(qA_ - window + 1, 0), hB_ = s_i32_max(qB_ - window + 1, 0); \
@@ -127,6 +153,8 @@ __local__ bfloat128 XS[136];   // two pairs of rows of up to 4096 scores; a pair
 #define ALL_SOME 0
 #define SEEN_SOME 1
 #define RINGS_SOME 0
+#define TREES_SOME 1
+#define TREERINGS_SOME 0
 #define FRESH nA0 = low; nA1 = low; nB0 = low; nB1 = low; ZERO4(sA) ZERO4(sB)
 // The last block of a pair shares its code with the reductions, the next pair's references and that pair's first staged block.
 #define PAIR(XE, XL, M_) { \
@@ -146,6 +174,20 @@ __local__ bfloat128 XS[136];   // two pairs of rows of up to 4096 scores; a pair
     for (int j = 0; j < C; j += 512) { EXPS(row, rb, j) CODES(row, rb, j) TAKE(XE, j + 512) } \
     PUTSUMS(row, rb) }
 // An odd last row is its own partner: both write the same weights and statistics.
+#ifdef TREE
+// (its code once, so that the two sweeps stay below 64 KiB)
+#define SWEEP(M_) { int odd; \
+    for (;;) { \
+        FIRST(M_) odd = 0; \
+        for (;;) { \
+            if (row + 3 >= row1) break; \
+            PAIR(XA, XB, M_) \
+            if (row + 3 >= row1) { odd = 1; break; } \
+            PAIR(XB, XA, M_) } \
+        if (odd) { LAST(XB) } else { LAST(XA) } \
+        if (row + 2 >= row1) break; \
+        row += 2; } }
+#else
 #define SWEEP(M_) { FIRST(M_) int odd = 0; \
     for (;;) { \
         if (row + 3 >= row1) break; \
@@ -156,8 +198,13 @@ __local__ bfloat128 XS[136];   // two pairs of rows of up to 4096 scores; a pair
         if (odd) { LAST(XB) } else { LAST(XA) } \
         row += 2; odd = 0; FIRST(M_) } \
     if (odd) { LAST(XB) } else { LAST(XA) } }
+#endif
 
-#ifdef RING
+#if defined(RING) && defined(TREE)
+void main(tensor scores, tensor cursor, tensor rows, tensor P, tensor stats, int T, int coff, int window, int ring)
+#elif defined(TREE)
+void main(tensor scores, tensor cursor, tensor rows, tensor P, tensor stats, int T, int nch, int coff, int pbase)
+#elif defined(RING)
 void main(tensor scores, tensor cursor, tensor P, tensor stats, int T, int coff, int window, int ring)
 #elif defined(TABLE)
 void main(tensor scores, tensor cursor, tensor kv8, tensor P, tensor stats, int T, int nch, int coff, int pbase)
@@ -191,7 +238,15 @@ void main(tensor scores, tensor cursor, tensor P, tensor stats, int T, int nch, 
         int row = idx[0];
         bfloat128 nA0, nA1, nB0, nB1, cm, cA, cB, p0, p1, p2, p3, p4, p5, p6, p7;
         float256 sA, sB;
-#ifdef RING
+#if defined(RING) && defined(TREE)
+        BITS(cur % ring, ring)
+        SWEEP(TREERINGS)
+#elif defined(TREE)
+        // at: the column of the block's first key, old: the page's keys before the block, here: the block's keys that lie in the page
+        const int base = pbase + (b / G) * C, at = s_i32_max(s_i32_min(cur - base, C), -16), old = s_i32_max(at, 0);
+        const int from = s_i32_max(-at, 0), to = s_i32_max(s_i32_min(C - at, 16), 0), here = (1 << to) - (1 << s_i32_min(from, to));
+        if (old >= C) SWEEP(ALL) else { BITS(at, 0) SWEEP(TREES) }
+#elif defined(RING)
         SWEEP(RINGS)
 #else
         const int base = pbase + (b / G) * C;

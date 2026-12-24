@@ -5,7 +5,7 @@
 use g2cf_exec::{
     arena::{Span, CACHE_LINE},
     kernel::Kernel,
-    packets::PacketError,
+    packets::{dag::Operation, PacketError},
     runtime::dag::{DagBinder, DagSession, StagedKernel},
     tpc::{
         Authenticated, Cache, Element, IndexSpace, KernelSpec, KernelWindow, Launch, Operand,
@@ -635,6 +635,14 @@ impl Texts {
 }
 
 impl Bound<'_> {
+    /// Binds a kernel, by its slot, to views and scalars that its contract accepts.
+    pub(crate) fn binder<'a>(&'a self, b: &'a DagBinder<'a>) -> impl Fn(Slot, &[Span], &[u32]) -> Result<Operation> + 'a {
+        move |slot, views, scalars| {
+            let p = self.programs.get(slot).ok_or("missing program")?;
+            Ok(Operation::Tpc(self.launch_with_scalars(b, slot, &p.args_with_scalars(views, scalars)?, scalars)?))
+        }
+    }
+
     pub(crate) fn launch(&self, b: &DagBinder<'_>, i: Slot, args: &[Tensor]) -> Result<Launch> {
         let p = self
             .programs

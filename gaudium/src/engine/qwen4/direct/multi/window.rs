@@ -36,20 +36,19 @@ const REVIEWED: &[(&str,[u8;48])]=&[
 ("ds_softr_gaudi2.o",abi::pin("179969571b8e7e8b37cdb24c75c6bf9640278c038ca106d58b8a8e1c7cdd8e28192a3796492a1f1fbf04180ae33b8bcc")),
 ("ga_argmax_gaudi2.o",abi::pin("4239fad17da1f63faa088212d7c8e70e0821a12220f489f53ea5de0197f3f788383791373426793d715f7f9e71870ac7")),
 ("ga_rmsnorm_gaudi2.o",abi::pin("e7cdcda1e4e4f4e10512235a939cd204a83e28a9dbcd7a79ac88aa8305476d0ac884fbb3af7c0db25e74b8e9477c1161")),
-("gdn_f32r_gaudi2.o",abi::pin("8a82c40d7f92b99648dff28d657efe46e450a4b1091159017d6cb8c57ba182087481f647eec859729fbc28343befd19b")),
 ("gdn_gate_gaudi2.o",abi::pin("6f544cadf9be6c74a00dc1f56e7a7f19dcf5aa6d22d6f870acbb21b85f6a60dd0b7733c17b90a00ec2816d4e3c758c03")),
 ("gdn_postd_fp8_k16r2s_gaudi2.o",abi::pin("2fe01932c9249a8f578cc662f2445ca33b3a105594376d07fe2090f985e3b6eb671d09581572d264a0371b2db4aa4a8f")),
 ("gdn_postd_k16r2s_gaudi2.o",abi::pin("69f218cdde89803062c96b190494495d834f1bf3d51359956d730e72117da8acb4891d32fcf505c6788812d4fc166bcb")),
-("gdn_prepsd_k16r2_gaudi2.o",abi::pin("07d477acb8b40fd1c7e128605ab4accf178b8d0455fc7e0edc413b3de7eb948cf1d65d917476def7255609bcb71de7e4")),
+("gdn_prepg_k16r2_gaudi2.o",abi::pin("a8cfdcaafcb5eeaa7152eb3389a6419b36934aec77b0f5e001ac3496c3453b2b8145777b4ed482e1ceebcdbb469bbcf5")),
 ("hc_comb_norm_fp8_gaudi2.o",abi::pin("be1f97a64b656f7daa899a5c0ba59e6baf4e9e31bb49fee380aa6b6dc545cdb0afd65f771b59077366330a91895cbbc9")),
-("hc_comb_norm_gaudi2.o",abi::pin("b8b924bc7c9f7449425cbdb21b3e839a5388713efda02fe553c154db20490619b8ec840874918bd66c252c7bc22145bf")),
-("hc_mix_gaudi2.o",abi::pin("74eb6291999772a2318a5744fd1935eb6c9d2293d264a2d9a3cd36ea37c53fd43a7fd2a19ca82d7c03d751582f9cd150")),
-("hc_norm_gaudi2.o",abi::pin("1e12d106dd238d94c42ac9c2eb84be1d89e7646e7cd9210c515b178b139f2c654529bd34f0ea3f9a9b9414dfe21b0b0d")),
+("hc_comb_norm_gaudi2.o",super::super::hc::COMBINE_TEXT),
+("hc_mix_gaudi2.o",super::super::hc::MIX_TEXT),
+("hc_norm_gaudi2.o",super::super::hc::NORM_TEXT),
 ("moe_act_fp8_gaudi2.o",abi::pin("e906d2f4256c21e94d248353b0c5cd557f0143a99445ba1106a6ace4a773aeca947cd88e9a7892b4b3c0c274e4bcae1a")),
 ("moe_act_gaudi2.o",abi::pin("d5196a5458272b725ea8f970d58120f7abc07db47bb7d0e500c936a6afe622b203be848b3c19fd301cc3d87975ee811f")),
 ("moe_mcomb_gaudi2.o",abi::pin("82720268f6f68894b58c7081af2c11ebfbf282be413f8ab9408ed7e20bd8d9b593ee2b08b0f8c4612844058f306fd465")),
 ("moe_mgather_gaudi2.o",abi::pin("f895ad1cad77fb941a6c286c30519f5096d8e808caa7a57f134403d49b4a393ac10c44e1be6d7b23144b941920684d45")),
-("moe_routesg_gaudi2.o",abi::pin("607c92bfbc5205c66fad3b780253328825f5740cf94c3bda9a91f562d89f210c341ad40cc77c713bf011cd8fd726ec38")),
+("moe_routesg_gaudi2.o",abi::pin("e9bbb7d7af7b4dba802b99ec6197b386a964f11329e4873bc3a8f17090b21032dd06353806d42d9c6e6d30c50b97b129")),
 ("moe_wave_comb_fp8_gaudi2.o",abi::pin("bcdf808447996e667a2bc8812c33f990a34b22890a857b1277c9d0593c826add35860bf1ee3e04ddb245bc1e2fa56db3")),
 ("moe_wave_gather_fp8_gaudi2.o",abi::pin("5cfef12de06168c810546f66aa12030e8906a64b505cbb8c76eb8d097065a069f053c5dbac4df6dead95cc84a8f38915")),
 ("moe_wave_swiglu_gaudi2.o",abi::pin("f490163041f267ea3cd9bb6826a28a72ca685c5a0f9c2d1a2a2cfff47f06a1a12ca0bbb0857efbd8c36b23b710ee0486")),
@@ -72,19 +71,25 @@ fn standalone(name: &str) -> bool {
             | group::GROUP_FROM
             | rows::PLAN_FROM
             | rows::PLAN8_FROM
-            | group::GROUP_WIDE
             | group::GROUP_TRIM
             | group::COMB_PAD
-            | replay::GDN_F32RC_FILE
-            | replay::GDN_F32BC_FILE
+            | replay::GDN_STEP_FILE
+            | replay::GDN_TILE_FILE
             | group::COPY
             | "gdn_postdp_k16r2s_gaudi2.o"
-            | "gdn_f32v_gaudi2.o"
-            | "gdn_f32b_gaudi2.o"
     ) || super::super::fp8::cast_lanes(name).is_some()
+        || group::share::FILES.contains(&name)
         || super::super::wide_prompt::is_wide_build(name)
+        || direct_gdn::is_kernel(name)
         || in_place::is_kernel(name)
+        || groups::is_kernel(name)
+        || sum::is_kernel(name)
         || name == replay::SCORE_PLANES
+}
+
+/// Whether `p` launches a text that shares windows with others as it was reviewed.
+fn reviewed(p: &Program) -> bool {
+    REVIEWED.contains(&(p.file, p.spec.text_sha384))
 }
 
 pub(super) struct Placement {
@@ -111,7 +116,7 @@ pub(super) fn pack<'w>(ops: impl IntoIterator<Item = &'w Work>, auth: &Auth<'_>)
             let idx = names
                 .binary_search(&p.file)
                 .map_err(|_| "missing program")?;
-            if !REVIEWED.contains(&(p.file, p.spec.text_sha384)) {
+            if !reviewed(p) {
                 return Err(format!("unreviewed text {}", p.file).into());
             }
             let n = p
@@ -161,6 +166,29 @@ pub(super) fn entries<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A step of any width launches texts that are staged by themselves or reviewed: a load refuses
+    /// the others.
+    #[test]
+    fn every_width_launches_known_texts() {
+        let resolved = super::super::super::decode::resolved_fp8_spec;
+        for spec in [crate::engine::qwen4::tests::spec_35b(), resolved(false), resolved(true)] {
+            let steps = [1, 2, 4, 8, 32, 64].map(|t| RowsPlan::build_replay_ctx(&spec, t, 8192));
+            let tiles = [128, 256, 512].map(|t| RowsPlan::build_wide_prompt_ctx(&spec, t, 8192));
+            let lanes = (!spec.fp8_weights && !spec.fp8_moe_experts).then(|| RowsPlan::build_batched_ctx(&spec, 2, 8192));
+            for p in steps.into_iter().chain(tiles).chain(lanes) {
+                let p = &p.unwrap();
+                let [model, scratch, id_lines, routes] = storage(p).unwrap();
+                let bound = Bound { p, b: p.bind(model, scratch).unwrap(), odd: false, id_lines, prefill_commit: p.rows >= 32 };
+                for op in &bound.lower(routes).unwrap().ops {
+                    if let Work::Kernel(k, ..) = op {
+                        assert!(standalone(k.file) || reviewed(k), "T{}: {}", p.rows, k.file);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     #[ignore = "authenticates the release objects in GAUDIUM_KERNELS"]
     fn packed_entry_accepts_the_measured_step_on_both_parities() {

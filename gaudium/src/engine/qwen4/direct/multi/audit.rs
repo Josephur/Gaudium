@@ -24,6 +24,7 @@ pub(super) fn uses(w: &Work) -> Vec<(Bytes, bool)> {
         }
         Work::Matrix(Operation::Gemm(g)) => product(g.matrix_spans()),
         Work::Matrix(Operation::Fp32(g)) => product(g.matrix_spans()),
+        Work::Matrix(Operation::DenseF32(g)) => product(g.matrix_spans()),
         Work::Matrix(Operation::Reduction(g)) => product(g.matrix_spans()),
         // (a bank is a weight, and no call writes one)
         Work::Routed(t, _) => [(t.a(), false), (t.b(), false), (t.routes(), false), (t.c(), true)].map(|(s, w)| (span(s), w)).to_vec(),
@@ -51,9 +52,12 @@ fn holes(at: Bytes, mut by: Vec<Bytes>) -> Vec<Bytes> {
 struct Audit {
     /// Reads of bytes no earlier call of the step wrote.
     before: Vec<(String, Bytes)>,
-    /// Two calls that touch the same bytes or the same cache line, one of them writing, with no
-    /// wait between them.
+    /// Two calls that touch the same bytes, one of them writing, or that write into the same cache
+    /// line, with no wait between them.
     races: Vec<(String, String)>,
+    /// Two calls with no wait between them of which one reads a cache line and the other writes other
+    /// bytes of it: a store changes only the bytes it writes.
+    lines: Vec<(String, String)>,
     writes: Vec<Bytes>,
     /// Calls that have no wait between them, neighbours in the list.
     beside: usize,
@@ -108,6 +112,9 @@ fn audit(ops: &[Work], pairs: &[ParallelGemm], labels: &[String], controls: &[Ve
     }
     let waited = |first: usize, last: usize| known[last][first / 64] >> (first % 64) & 1 == 1;
     let label = |i: usize| labels[all[i].call].clone();
+    let open_pairs = |found: &mut dyn Iterator<Item = &(usize, usize)>| -> Vec<(String, String)> {
+        found.filter(|&&(a, b)| !waited(all[a].call, all[b].call)).map(|&(a, b)| (label(a), label(b))).collect()
+    };
     Audit {
         before: all
             .iter()
@@ -116,7 +123,8 @@ fn audit(ops: &[Work], pairs: &[ParallelGemm], labels: &[String], controls: &[Ve
             .flat_map(|(i, u)| holes(u.at, written.remove(&i).unwrap_or_default()).into_iter().map(move |h| (i, h)))
             .map(|(i, h)| (label(i), h))
             .collect(),
-        races: meets.iter().chain(&shares).filter(|&&(a, b)| !waited(all[a].call, all[b].call)).map(|&(a, b)| (label(a), label(b))).collect(),
+        races: open_pairs(&mut meets.iter().chain(shares.iter().filter(|&&(a, b)| all[a].write && all[b].write))),
+        lines: open_pairs(&mut shares.iter().filter(|&&(a, b)| all[a].write != all[b].write)),
         writes: all.iter().filter(|u| u.write).map(|u| u.at).collect(),
         beside: (1..n).filter(|&i| !waited(i - 1, i)).count(),
     }
@@ -155,7 +163,7 @@ fn check(spec: &ModelSpec, ctx: u64, t: u64) -> Result<()> {
         let [x] = sections.as_slice() else { return Err(format!("{what}: more than one program").into()) };
         let a = audit(x.ops, &x.pairs, x.labels, &x.controls());
         assert!(a.beside > 500, "{what}: {} calls beside another", a.beside);
-        assert_eq!(a.races, vec![], "{what}");
+        assert_eq!((a.races, a.lines), (vec![], vec![]), "{what}");
         // The step finds in its scratch what the host has just put there, nothing else.
         let input = b.tensor("L1_ple_emb", odd)?;
         let tokens = m.ids.subspan(0, t * CACHE_LINE)?;
@@ -209,6 +217,57 @@ fn every_read_of_a_step_with_fp8_experts_follows_its_write() {
     steps(&super::super::decode::resolved_fp8_spec(false));
 }
 
+/// The reply steps of a lane alone and those lanes share, with groups in their attention, and the steps of
+/// a lane alone that read their first positions in place: no two calls of a program meet without a wait,
+/// and what a program reads of the scratch, a call before it wrote.
+// TODO(rusty-bends-overhaul): so does every step that takes groups, whatever lanes it serves.
+fn a_grouped_step(spec: &ModelSpec, lanes: u64, rows: Option<u64>) -> Result<()> {
+    const CTX: u64 = 98_304;
+    let one = RowsPlan::build_replay_ctx(spec, 64, CTX)?.layout;
+    let mut p = match rows {
+        Some(rows) if lanes == 1 => RowsPlan::build_replay_ctx(spec, rows, CTX)?,
+        Some(rows) => RowsPlan::build_shared_ctx(spec, lanes, rows, CTX, &one)?,
+        None => RowsPlan::build_batched_ctx(spec, lanes, CTX)?,
+    };
+    super::groups::take(&mut [&mut p], 32_768)?;
+    let m = bank(&p)?;
+    let (values, end) = (p.values_at(), p.scratch_bytes);
+    let front = (lanes == 1).then(|| super::in_place::front_of(&p, 32_768)).transpose()?;
+    for (odd, reach) in [Some(Reach::whole(&p)), front].into_iter().flatten().flat_map(|reach| [(false, reach), (true, reach)]) {
+        let what = format!("{lanes} lanes, {rows:?} rows, odd {odd}, {reach:?}");
+        let b = p.bind(m.model, m.slab)?;
+        let s = Bound { p: &p, b, odd, id_lines: m.ids, prefill_commit: false }.lower_paired(m.routes, reach)?;
+        let mut written: Vec<Bytes> = vec![];
+        for x in s.sections(&p)? {
+            let a = audit(x.ops, &x.pairs, x.labels, &x.controls());
+            assert_eq!((a.races, a.lines), (vec![], vec![]), "{what}");
+            for (call, at) in a.before.iter().filter(|(_, at)| overlap(*at, m.slab)) {
+                for (from, bytes) in holes(*at, written.clone()) {
+                    // (the place of the values holds zeros or older values, see groups::Values)
+                    let cleared = from >= m.slab.address() + values && from + bytes <= m.slab.address() + end;
+                    // (and the host puts the embedding rows there)
+                    let given = b.tensor("L1_ple_emb", odd).is_ok_and(|g| inside(g, (from, bytes)));
+                    assert!(cleared || given, "{what}: {call} reads {bytes} bytes at {:#x} of the scratch before the step writes them", from - m.slab.address());
+                }
+            }
+            written.extend(a.writes);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn every_read_of_a_grouped_step_follows_its_write() {
+    let specs = [crate::engine::qwen4::tests::spec_35b(), super::super::decode::resolved_fp8_spec(true)];
+    std::thread::scope(|scope| {
+        for spec in &specs {
+            for (lanes, rows) in [(1, Some(1)), (1, Some(2)), (1, Some(4)), (1, Some(8)), (2, Some(4)), (4, Some(1)), (4, Some(2)), (2, None), (4, None), (8, None)] {
+                scope.spawn(move || a_grouped_step(spec, lanes, rows).unwrap());
+            }
+        }
+    });
+}
+
 /// A prompt tile, however its attention reads the cache, reads nothing in the scratch that neither
 /// it nor the host wrote for it: pictures are encoded there before it runs
 /// ([`crate::engine::direct_vit::room`]).
@@ -221,10 +280,24 @@ fn a_prompt_tile_reads_nothing_an_earlier_launch_left() {
         let b = p.bind(m.model, m.slab)?;
         let given = ["L1_ple_emb", "cursor", "zero_slot", "a_in", "ids"].into_iter().filter_map(|n| b.tensor(n, false).ok()).collect::<Vec<_>>();
         let whole = Reach::whole(&p);
-        for reach in [Some(whole), super::super::wide_prompt::is_wide_rows(p.rows).then_some(Reach { until: ctx.min(32_768), in_place: true })].into_iter().flatten() {
+        for reach in [whole, Reach { until: ctx.min(32_768), in_place: true, behind: false }] {
             let s = Bound { p: &p, b, odd: false, id_lines: m.ids, prefill_commit: !p.prompt_only }.lower_reach(m.routes, reach)?;
             for (call, at) in audit(&s.ops, &s.pairs, &s.labels, &vec![vec![]; s.ops.len()]).before {
                 assert!(!overlap(at, m.slab) || given.iter().any(|&g| inside(g, at)), "{form:?} {ctx} in place {}: {call} reads {at:x?} of the scratch", reach.in_place);
+            }
+            // (as the load builds it: a context read in place to its end takes this as one program, and an
+            // attention core of a wide tile ends its program where it uses a place again)
+            for x in s.split(&p, p.prompt_only)?.iter().flat_map(|x| x.pieces(PIECE_TILES)) {
+                let a = audit(x.ops, &x.pairs, x.labels, &x.controls());
+                // (the view of a copy of route words starts at the cache line of its first word, where the
+                // words of the product before it end: `direct_experts` checks the words themselves)
+                let list = |l: &str| l.rsplit_once('_').map(|(list, step)| (list.to_owned(), step.to_owned()));
+                let words = |(a, b): &(String, String)| {
+                    let (Some((a, first)), Some((b, copy))) = (list(a), list(b)) else { return false };
+                    a.contains("_mw_") && a != b && matches!(&*first, "W12" | "W3") && matches!(&*copy, "pa" | "pb")
+                };
+                let found: Vec<_> = a.races.iter().chain(&a.lines).filter(|&pair| !words(pair)).collect();
+                assert!(found.is_empty(), "{form:?} {ctx} in place {}: {found:?}", reach.in_place);
             }
         }
         Ok(())
@@ -260,9 +333,9 @@ fn a_block_reads_nothing_left(dense: Option<bool>) -> Result<()> {
         given.extend([block.tensor(scratch, part, "cursor")?, block.tensor(scratch, part, "L1_ple_emb")?, block.token_lines(scratch, part)?.subspan(0, p.rows * CACHE_LINE)?]);
     }
     let (steps, _) = block.lower(model, scratch, words, routes)?;
-    for reach in [Reach::whole(&p), Reach { until: 32_768, in_place: true }] {
+    for reach in [Reach::whole(&p), Reach { until: 32_768, in_place: true, behind: false }] {
         let tile = Bound { p: &p, b, odd: false, id_lines: ids, prefill_commit: false }.lower_reach(words, reach)?;
-        let sections = tile.split(&p)?;
+        let sections = tile.split(&p, true)?;
         let cores: Vec<_> = sections.iter().filter(|s| s.core).collect();
         // start and end of every written stretch, none touching the next
         let write = |(at, n): Bytes, written: &mut BTreeMap<u64, u64>| {

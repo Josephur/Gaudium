@@ -1,11 +1,10 @@
 // gaudium_mg_attn_gate_batch: Per-lane batched Muse Glimmer attention output un-grouping + sigmoid gating.
 // Exact modeling_muse_glimmer.py:
 //   out[b, h*128 + d] = bf16( f32(ao[b, g, hl, d]) * f32(bf16(sigmoid(f32(gate[b, h*128 + d])))) )
-// Zero SFU LUTs (see mg_sigmoid.h).
 // in0 ao bf16 {128, 16, 2, B}, in1 gate bf16 {4096, B}, out0 out bf16 {4096, B}.
 // index space {32, B}.
-// Heads are taken four at a time so that their sigmoid chains overlap (see mg_sigmoid.h).
-#include "mg_sigmoid.h"
+// Heads are taken four at a time so that their sigmoid chains overlap (see sigmoid_lut.h).
+#include "sigmoid_lut.h"
 #define GATE_LD(i_) const int5 c##i_ = {(h + i_) * 128, t, 0, 0, 0}; \
     const int5 e##i_ = {0, (h + i_) & 15, (h + i_) >> 4, t, 0}; \
     const bfloat128 r##i_ = v_bf16_ld_tnsr_b(e##i_, ao); \

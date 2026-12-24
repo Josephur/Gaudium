@@ -407,10 +407,7 @@ fn simulate_generate(
                 pending_proposal = Proposal::Drafter(drafted);
             }
         }
-        let was_committed = lane.rp_first;
-        let commit = enable_lookup && replay::prefill_commit_width(input.len() as u64);
-        lane.advance(&input, n, commit)?;
-        assert_eq!(lane.rp_first, if commit { lane.pos } else { was_committed });
+        lane.advance(&input, n)?;
         if last && !budget.is_exhausted() {
             generated.push(anchor);
             stopped_by_eos = is_eos(anchor);
@@ -545,7 +542,7 @@ fn simulate_generate(
             } else {
                 Proposal::Empty
             };
-            lane.advance(block, n, false)?;
+            lane.advance(block, n)?;
             let (inputs, origin) = prepare_step(
                 k,
                 adaptive,
@@ -616,7 +613,7 @@ fn simulate_generate(
             } else {
                 Proposal::Empty
             };
-            lane.advance(block, n, false)?;
+            lane.advance(block, n)?;
         }
     }
     assert_eq!(

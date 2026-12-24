@@ -1042,6 +1042,8 @@ fn append_q4_gdn_slots_cal_mode(
     let sigmoid = spec.qwen4.as_ref().is_some_and(|q| q.output_gate_sigmoid);
     let t: u64 = slots.iter().map(|s| s.t).sum();
     let replay = q4_step_replays(slots);
+    let chunk_slots = gb.chunk_slots();
+    let chunk_state = chunk_slots > 0;
 
     let qkvz = add_linear_bf16_interm(
         gb,
@@ -1089,6 +1091,7 @@ fn append_q4_gdn_slots_cal_mode(
     );
 
     let core_in = if !direct_prompt
+        && !chunk_state
         && slots.len() == 1
         && !replay
         && crate::verified::q4_gdn_chunked_ok(t, Q4_GDN_CHUNK, write_ckpt)
@@ -1203,6 +1206,19 @@ fn append_q4_gdn_slots_cal_mode(
                 gb.add_persistent_tensor(format!("{ssp}cs_in"), SynDataType::Float, &[qkv, 3, ns]);
             let cs_out =
                 gb.add_persistent_tensor(format!("{ssp}cs_out"), SynDataType::Float, &[qkv, 3]);
+            let ba_in = [bas[j], a_log, dt_bias];
+            if chunk_state && direct_prompt {
+                // (the rows of a chunk and head side by side, as the matrix engines take them)
+                let f32t = SynDataType::Float;
+                let mut rows = |name: &str, rows: u64, heads: u64| gb.add_intermediate(format!("{ssp}{name}"), f32t, &[dl, rows, heads, st / 64]);
+                let rows = [rows("kq", 128, hv), rows("kq_key", 128, hk), rows("k_key", 64, hk), rows("v", 64, hv)];
+                let prep = [&rows[..], &[cs_out]].concat();
+                gb.add_node("gaudium_gdn_prep", format!("{ssp}gdn_prep"), &[qkvzs[j], conv_w, cs_in, conv_b, sl.slot], &prep, &u32_params(&[0u32]));
+                let [eg, beta] = ["eg", "beta"].map(|name| gb.add_intermediate(format!("{ssp}{name}"), f32t, &[hvp, st]));
+                gb.add_node("gaudium_gdn_gate", format!("{ssp}gdn_gate"), &ba_in, &[eg, beta], &[]);
+                preps.push([&rows[..], &[eg, beta]].concat());
+                continue;
+            }
             let ck_slots = if write_ckpt || replay { st } else { 1 };
             let cs_ckpt = gb.add_persistent_tensor(
                 format!("{ssp}cs_ckpt"),
@@ -1211,7 +1227,7 @@ fn append_q4_gdn_slots_cal_mode(
             );
 
             let q = gb.add_intermediate(format!("{ssp}q"), SynDataType::Float, &[dl, hv, st]);
-            let k = if replay {
+            let k = if replay && !chunk_state {
                 gb.add_persistent_tensor(format!("{ssp}rpk_out"), SynDataType::Float, &[dl, hv, st])
             } else {
                 gb.add_intermediate(format!("{ssp}k"), SynDataType::Float, &[dl, hv, st])
@@ -1234,7 +1250,7 @@ fn append_q4_gdn_slots_cal_mode(
                 &prep_flag,
             );
 
-            let eg = if replay {
+            let eg = if replay && !chunk_state {
                 gb.add_persistent_tensor(format!("{ssp}rpg_out"), SynDataType::Float, &[hvp, st])
             } else {
                 gb.add_intermediate(format!("{ssp}eg"), SynDataType::Float, &[hvp, st])
@@ -1243,23 +1259,53 @@ fn append_q4_gdn_slots_cal_mode(
             gb.add_node(
                 "gaudium_gdn_gate",
                 format!("{ssp}gdn_gate"),
-                &[bas[j], a_log, dt_bias],
+                &ba_in,
                 &[eg, beta],
                 &[],
             );
-            preps.push((q, k, v, eg, beta));
+            preps.push(vec![q, k, v, eg, beta]);
         }
 
-        // 2. Every slot's GDN recurrence (`gaudium_gdn_f32r` for replay, `f32v`/`f32` otherwise)
+        // 2. Every slot's GDN recurrence (`gaudium_gdn_f32r` for replay, `f32v`/`f32` otherwise, or
+        // `gaudium_gdn_grid` in every step of a graph with a chunk state)
         let mut os = Vec::with_capacity(slots.len());
         for (j, sl) in slots.iter().enumerate() {
             let (replay, write_ckpt) = q4_slot_state_form(replay, write_ckpt, sl);
             let ssp = format!("{}{spfx}", sl.pfx);
             let st = sl.t;
             let ns = sl.ns;
-            let (q, k, v, eg, beta) = preps[j];
             let o = gb.add_intermediate(format!("{ssp}o"), SynDataType::Float, &[dl, hv, st]);
-            if replay {
+            if chunk_state && direct_prompt {
+                // (whole chunks from an even one: they leave no rows, and hand the state on)
+                let f32t = SynDataType::Float;
+                let state = ["gs_in", "gs_out"].map(|side| gb.add_persistent_tensor(format!("{ssp}{side}"), f32t, &[dl, spec.gdn_k_dim, hv]));
+                let tile = crate::engine::direct_gdn::Tile::new(hk as u32, (hv / hk) as u32, st as u32).expect("a wide tile holds whole chunks");
+                let work = gb.add_intermediate(format!("{ssp}gw"), f32t, &[dl, tile.work_bytes() / (4 * dl)]);
+                gb.add_node("gaudium_gdn_chunks", format!("{ssp}gdn"), &[&preps[j][..], &[state[0]]].concat(), &[state[1], o, work], &[]);
+                os.push(o);
+                continue;
+            }
+            let &[q, k, v, eg, beta] = &preps[j][..] else { unreachable!("the rows of a step") };
+            if chunk_state {
+                let word = match sl.rp_first {
+                    Some(word) => word,
+                    None => {
+                        let name = if sl.pfx.is_empty() { "sp_rp_first".into() } else { format!("{}rp_first", sl.pfx) };
+                        gb.get_or_add_persistent_tensor(name, SynDataType::Int32, &[1])
+                    }
+                };
+                let f32t = SynDataType::Float;
+                let state = gb.add_persistent_tensor(format!("{ssp}gs"), f32t, &[dl, spec.gdn_k_dim, hv, chunk_slots]);
+                let keys = gb.add_persistent_tensor(format!("{ssp}gk"), f32t, &[64, 256, hk, chunk_slots]);
+                let rows = gb.add_persistent_tensor(format!("{ssp}gd"), f32t, &[64, 192, hv, chunk_slots]);
+                gb.add_node(
+                    "gaudium_gdn_grid",
+                    format!("{ssp}gdn"),
+                    &[q, k, v, eg, beta, sl.cursor, word],
+                    &[state, keys, rows, o],
+                    &[],
+                );
+            } else if replay {
                 let rp_first = sl.rp_first.expect("replay slot requires rp_first");
                 let s_in =
                     gb.add_persistent_tensor(format!("{ssp}S_in"), SynDataType::Float, &[64, 256, hv]);
@@ -1326,7 +1372,7 @@ fn append_q4_gdn_slots_cal_mode(
                     &[64, 256, hv, ck_slots],
                 );
                 let ck_flag = u32_params(&[if write_ckpt { 1u32 } else { 0u32 }]);
-                let gdn_op = if gdn_fast && (st <= 32 || direct_prompt) {
+                let gdn_op = if gdn_fast && st <= 32 {
                     "gaudium_gdn_f32v"
                 } else {
                     "gaudium_gdn_f32"
@@ -3148,7 +3194,7 @@ pub(crate) const Q4_DRAFT_TAPS: [&str; 5] = ["L19_R_out", "L23_R_out", "L27_R_ou
 
 /// Committed prompt-only Direct-SCAL Qwen4-35B-A3B step in the checkpoint's formats, BF16 or
 /// FP8 (`rows` in `{128, 256, 512}`):
-/// runs exact FP32 GDN recurrence (`gaudium_gdn_f32v`, `flags = 0`, zero replay),
+/// runs the FP32 GDN recurrence on a chunk state (`gaudium_gdn_grid`),
 /// committed `gaudium_gdn_prep` (`flags = 0`) and `gaudium_ple_conv` (`flags = 0`)
 /// writing directly to slot 0 of the opposite parity, fused `gaudium_hc_comb_norm`,
 /// exact gathered Top-512 QSA, and grouped routed MoE (`C = 32`: `5` lists / `S = 320`).
@@ -3173,6 +3219,7 @@ pub(crate) fn build_q4_direct_prompt_step_graph(
 
     let mut gb = GraphBuilder::new(format!("direct_q4_prompt_T{rows}_C{nch}"));
     gb.set_fp8_weights(spec.fp8_weights);
+    gb.set_chunk_slots(2);
     gb.set_mme_wave(true);
 
     let i32s = SynDataType::Int32;
@@ -3226,6 +3273,23 @@ pub fn build_q4_decode_step_graph_mode(
     mme_wave: bool,
     elf_hashes: &[(String, String)],
 ) -> GraphBuilder {
+    q4_decode_step_graph(spec, lmax, nch, gdn_fast, mme_wave, 0, elf_hashes)
+}
+
+/// The one-row step that Direct lowers: its recurrent layers keep a chunk state.
+pub(crate) fn build_q4_direct_decode_step_graph(spec: &ModelSpec, lmax: u64, nch: u64) -> GraphBuilder {
+    q4_decode_step_graph(spec, lmax, nch, true, true, 2, &[])
+}
+
+fn q4_decode_step_graph(
+    spec: &ModelSpec,
+    lmax: u64,
+    nch: u64,
+    gdn_fast: bool,
+    mme_wave: bool,
+    chunk_slots: u64,
+    elf_hashes: &[(String, String)],
+) -> GraphBuilder {
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
     let hid = spec.hidden;
     let hc = q4.hc_count;
@@ -3236,6 +3300,7 @@ pub fn build_q4_decode_step_graph_mode(
     let wave_tag = if mme_wave { "_mmew" } else { "" };
     let mut gb = GraphBuilder::new(format!("g_q4_step_T1_C{nch}{prec_tag}{lm_tag}{wave_tag}"));
     gb.set_fp8_weights(spec.fp8_weights);
+    gb.set_chunk_slots(chunk_slots);
     gb.set_mme_wave(mme_wave);
     for (k, h) in elf_hashes {
         gb.record_kernel_elf_hash(k, h);
@@ -3302,6 +3367,27 @@ pub fn build_q4_batched_decode_step_graph_mode(
     mme_wave: bool,
     elf_hashes: &[(String, String)],
 ) -> GraphBuilder {
+    q4_batched_decode_step_graph(spec, lmax, nch, b, gdn_fast, sampled, mme_wave, 0, elf_hashes)
+}
+
+/// The greedy one-row step of `b` lanes that Direct lowers. Its recurrent layers keep a chunk state,
+/// in one slot: the step never takes a row back.
+pub(crate) fn build_q4_direct_batched_decode_step_graph(spec: &ModelSpec, lmax: u64, nch: u64, b: u64) -> GraphBuilder {
+    q4_batched_decode_step_graph(spec, lmax, nch, b, true, false, true, 1, &[])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn q4_batched_decode_step_graph(
+    spec: &ModelSpec,
+    lmax: u64,
+    nch: u64,
+    b: u64,
+    gdn_fast: bool,
+    sampled: bool,
+    mme_wave: bool,
+    chunk_slots: u64,
+    elf_hashes: &[(String, String)],
+) -> GraphBuilder {
     assert!(b >= 1, "batched decode step requires b >= 1");
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
     let hid = spec.hidden;
@@ -3319,6 +3405,7 @@ pub fn build_q4_batched_decode_step_graph_mode(
     ));
     gb.set_fp8_weights(spec.fp8_weights);
     gb.set_mme_wave(mme_wave);
+    gb.set_chunk_slots(chunk_slots);
     for (k, h) in elf_hashes {
         gb.record_kernel_elf_hash(k, h);
     }

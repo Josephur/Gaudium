@@ -111,7 +111,7 @@ mod tests {
     fn snapshots_exclude_weights_scratch_and_transient_checkpoints() {
         let plan = plan();
         let layout = Layout::new(&plan, 16).unwrap();
-        let expected = 96_993_280 + 2 * (30 * (2_097_152 + 98_304) + 294_912);
+        let expected = 96_993_280 + 2 * (30 * 98_304 + 294_912) + 30 * (4_194_304 + 2_097_152 + 3_145_728);
         assert_eq!(layout.bytes, expected);
         assert_eq!(layout.total, 16 * expected);
         let size = plan.storage.bytes();

@@ -368,7 +368,7 @@ fn one_slab_covers_model_storage_and_exchanges_every_pair() {
     let p = real();
     let hbm = model_hbm();
     let bytes = p.storage.bytes();
-    assert_eq!(bytes, 70_340_165_120);
+    assert_eq!(bytes, 70_434_537_088);
     assert_eq!(
         (
             p.storage.weights,
@@ -376,14 +376,14 @@ fn one_slab_covers_model_storage_and_exchanges_every_pair() {
             p.storage.recurrent,
             p.storage.step_io
         ),
-        (70_044_695_680, 96_993_280, 198_475_776, 384)
+        (70_044_695_680, 96_993_280, 292_847_744, 384)
     );
     assert!(p.bind_storage(hbm.subspan(0, bytes - 1).unwrap()).is_err());
     assert!(p.bind_storage(hbm.subspan(1, bytes).unwrap()).is_err());
     assert!(p.bind_storage(p.hot["L0_W_router"]).is_err());
     let data = hbm.subspan(0, bytes).unwrap();
     let alloc = p.bind_storage(data).unwrap();
-    let g = graphs::build_q4_decode_step_graph_mode(&spec_35b(), KV_CHUNK, 1, true, true, &[]);
+    let g = graphs::build_q4_direct_decode_step_graph(&spec_35b(), KV_CHUNK, 1);
     let mut pairs = BTreeSet::new();
     let mut used = Vec::new();
     for (name, _, _, n) in g.persistent_tensor_specs() {
@@ -401,7 +401,7 @@ fn one_slab_covers_model_storage_and_exchanges_every_pair() {
                 assert!(!x.overlaps(y));
                 (x, Some(y))
             }
-            BufKind::Kv | BufKind::Ckpt => {
+            BufKind::Kv | BufKind::Ckpt | BufKind::State => {
                 let span = alloc.tensor(&name, false).unwrap();
                 assert_eq!(span, alloc.tensor(&name, true).unwrap());
                 (span, None)
@@ -416,8 +416,8 @@ fn one_slab_covers_model_storage_and_exchanges_every_pair() {
             used.push(span);
         }
     }
-    assert_eq!(p.storage.state_pairs(), 61);
-    assert_eq!(pairs.len(), 61);
+    assert_eq!(p.storage.state_pairs(), 31);
+    assert_eq!(pairs.len(), 31);
     for name in ["L1_ple_emb", "logits"] {
         assert_eq!(alloc.tensor(name, false).unwrap(), p.activations[name].span);
     }

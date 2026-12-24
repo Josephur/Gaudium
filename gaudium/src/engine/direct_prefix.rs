@@ -297,13 +297,26 @@ pub(super) fn pages(transfers: &[Transfer]) -> usize {
     2 * transfers.len()
 }
 
-/// One program of all `moves`, from the first span of each to the second, for spans that nothing else
-/// of the program writes. (Rows of buffers that lie between one another are read together here, which
-/// [`programs`] keeps apart.)
+/// Programs of all `moves`, from the first span of each to the second, for spans that nothing else of
+/// them writes: one, or as many as [`counted`] asks for. (Rows of buffers that lie between one another
+/// are read together here, which [`programs`] keeps apart.)
 // TODO(rusty-bends-overhaul): no two moves write one byte, and none writes a byte another one reads.
-pub(super) fn one_way(session: &mut DagSession, moves: &[(Span, Span)], within: [Span; 2]) -> Result<PreparedDag> {
-    let copy = |t: &Transfer| Ok(Node { op: Operation::Edma(t.edma(true)?), after: vec![] });
-    let nodes = transfers(moves, within)?.iter().map(copy).collect::<Result<Vec<_>>>()?;
+pub(super) fn one_way(session: &mut DagSession, moves: &[(Span, Span)], within: [Span; 2]) -> Result<Vec<PreparedDag>> {
+    let (all, depth) = (transfers(moves, within)?, session.completion_depth());
+    each(session, counted(&all, depth), |s, part| program(s, part, true), |s, p| release(s, [p]))
+}
+
+/// The transfers in parts of one program each. The card counts what a program has done in a group of
+/// `depth`, and one that would reach it is refused.
+// TODO(rusty-bends-overhaul): every transfer is in one part, in order, and each part has fewer than `depth`.
+fn counted(transfers: &[Transfer], depth: u32) -> std::slice::Chunks<'_, Transfer> {
+    transfers.chunks((depth as usize).saturating_sub(1).max(1))
+}
+
+/// One program of `transfers`, live to kept (`save`) or back.
+fn program(session: &mut DagSession, transfers: &[Transfer], save: bool) -> Result<PreparedDag> {
+    let copy = |t: &Transfer| Ok(Node { op: Operation::Edma(t.edma(save)?), after: vec![] });
+    let nodes = transfers.iter().map(copy).collect::<Result<Vec<_>>>()?;
     let program = session.prepare(|_| Ok(nodes))?;
     session.verify_program(&program)?;
     Ok(program)
@@ -315,15 +328,7 @@ pub(super) fn programs(session: &mut DagSession, transfers: &[Transfer], save: b
     each(
         session,
         starts.iter().zip(ends),
-        |session, (&first, end)| {
-            let nodes = transfers[first..end]
-                .iter()
-                .map(|t| Ok(Node { op: Operation::Edma(t.edma(save)?), after: vec![] }))
-                .collect::<Result<Vec<_>>>()?;
-            let program = session.prepare(|_| Ok(nodes))?;
-            session.verify_program(&program)?;
-            Ok(program)
-        },
+        |session, (&first, end)| program(session, &transfers[first..end], save),
         |s, p| release(s, [p]),
     )
 }
@@ -345,6 +350,8 @@ pub(super) struct Snapshots {
     share: Share,
     /// When the last step began.
     stepped: Option<Instant>,
+    /// The request reads its prompt from this row on, since then.
+    reading: Option<(u64, Instant)>,
 }
 
 /// Rows an engine only ever appends (full-attention K/V). Each cache is `chunks` chunks of one
@@ -1095,7 +1102,7 @@ fn chunk_sizes(rows: &Rows) -> Result<Vec<u64>> {
 impl Snapshots {
     /// No reuse.
     pub(super) fn off() -> Self {
-        Self { table: PrefixCache::off(), slots: Vec::new(), places: Vec::new(), pool: None, live: Vec::new(), park: None, host: None, disk: None, reach: 0, share: Share::default(), stepped: None }
+        Self { table: PrefixCache::off(), slots: Vec::new(), places: Vec::new(), pool: None, live: Vec::new(), park: None, host: None, disk: None, reach: 0, share: Share::default(), stepped: None, reading: None }
     }
 
     #[cfg(test)]
@@ -1146,7 +1153,7 @@ impl Snapshots {
             table.keep_first(slots.len() as u64);
         }
         let places = (0..slots.len() as u64).map(|i| pool.subspan(i * bytes, bytes)).collect::<std::result::Result<_, _>>()?;
-        Ok(Self { table, slots, places, pool: None, live: live.spans().to_vec(), park: None, host: None, disk: None, reach: 0, share: Share::default(), stepped: None })
+        Ok(Self { table, slots, places, pool: None, live: live.spans().to_vec(), park: None, host: None, disk: None, reach: 0, share: Share::default(), stepped: None, reading: None })
     }
 
     /// Add host memory behind the kept positions, within the budget the server gave this worker
@@ -1198,10 +1205,14 @@ impl Snapshots {
     /// For an engine that plans its requests itself ([`Self::table_mut`]): the request reads its
     /// prompt from row `resume` on, has read it up to `rows`, and has ended.
     pub(super) fn host_started(&mut self, resume: u64) {
+        self.reading = Some((resume, Instant::now()));
         self.host.iter_mut().for_each(|h| h.started(resume));
     }
 
     pub(super) fn host_read(&mut self, rows: u64) {
+        if let (Some((from, began)), Some(disk)) = (self.reading.take(), &self.disk) {
+            disk.read(from, rows, began.elapsed());
+        }
         self.host.iter_mut().for_each(|h| h.read(rows));
     }
 
@@ -1379,8 +1390,10 @@ impl Snapshots {
 
     /// Before the plan: a saved prompt this one starts like comes back from the disk when it covers
     /// more than the `own` rows the card holds of it. Returns what [`PrefixCache::plan_from`] takes
-    /// after a restore. The live state is scratch here. After a file that turned out to be damaged the table is
-    /// empty and the prompt is read as a whole.
+    /// after a restore. The live state is scratch here. A file that turned out to be damaged, or whose rest
+    /// takes longer than reading its rows, costs nothing the card holds: what came of it are true rows of
+    /// this prompt, each behind its checksum, so the `own` rows stay what they are and the prompt is read
+    /// from there.
     // TODO(rusty-bends-overhaul): the table holds a restored position only behind the last
     // block's checksum and the copy into its slot.
     pub(super) fn restore_saved(
@@ -1392,38 +1405,37 @@ impl Snapshots {
         guard: Guard,
     ) -> Result<Option<(u64, u64)>> {
         let tile = self.table.tile();
-        let Some(file) = self.disk.as_ref().and_then(|d| d.find(prompt, images, own, tile)) else {
+        let Some(file) = self.disk.as_ref().and_then(|d| d.offer(prompt, images, own, tile)) else {
             return Ok(None);
         };
         let (rows, other_build) = (file.rows, file.other_build);
         self.host.iter_mut().for_each(HostSide::rows_replaced);
-        let slot = self.table.adopt_restored(&prompt[..rows as usize], images, rows / tile, 0);
+        self.table.rows_of(prompt, images);
         let disk = self.disk.as_ref().ok_or("a file without its store")?;
         let copied = disk.restore(session, file, guard).and_then(|line| {
-            if let Some(slot) = slot {
+            // (only now: until the last block the card's own rows are the ones to go on from)
+            if let Some(slot) = self.table.adopt_restored(&prompt[..rows as usize], images, rows / tile, 0) {
                 self.run(session, slot, true, guard).map_err(|e| Fault::Card(e.to_string()))?;
             }
             Ok(line)
         });
+        // (also of a file that ends early: some of its rows lie below the kept row)
+        if other_build {
+            direct_files::warn_other_build();
+        }
         match copied {
             Ok(line) => {
                 self.table.restore_done(rows / tile);
                 eprintln!("[gaudium] saved prompts: {line}");
-                if other_build {
-                    direct_files::warn_other_build();
-                }
                 Ok(Some((rows + 1, rows + 1)))
             }
-            Err(e) => {
-                self.table.restore_done(0);
+            Err(Fault::File(why) | Fault::Slow(why)) => {
+                eprintln!("[gaudium] saved prompts: {rows} rows not restored, the prompt is read from row {own}: {why}");
+                Ok(None)
+            }
+            Err(Fault::Card(why)) => {
                 self.table.clear();
-                match e {
-                    Fault::File(why) => {
-                        eprintln!("[gaudium] saved prompts: not restored, the whole prompt is read: {why}");
-                        Ok(None)
-                    }
-                    Fault::Card(why) => Err(why.into()),
-                }
+                Err(why.into())
             }
         }
     }
@@ -1734,6 +1746,42 @@ mod tests {
         assert_eq!(pages(&t), 2 * t.len());
         // a move that changes size is refused
         assert!(transfers(&[(moves[0].0, moves[1].1.subspan(0, MIB).unwrap())], [within, place]).is_err());
+    }
+
+    // The observatory copies the first line of 64 rows of every layer. Where the layers lie in two evenly
+    // spaced groups that is two transfers a row: more than the card counts of one program.
+    #[test]
+    fn no_copy_program_has_more_transfers_than_the_card_counts() {
+        use g2cf_exec::packets::{dag::Dag, SyncPool};
+        const DEPTH: u32 = 128;
+        let (layers, stride) = (40, 8192);
+        let commands = Arena::hbm(0x1001_6000_5000_0000, 8 << 20).unwrap().backing();
+        let sync = SyncPool::new(0x1000_007f_fc50_0000, 512, 8, 640, 24).unwrap();
+        let mut arena = Arena::hbm(0x1001_6001_0000_0000, 1 << 30).unwrap();
+        let from = arena.persistent(256 << 20, CACHE_LINE).unwrap();
+        let place = arena.persistent(64 * 10_240, CACHE_LINE).unwrap();
+        for (rows, groups, programs) in [(64, 1, 1), (63, 2, 1), (64, 2, 2)] {
+            let group = layers / groups;
+            let line = |row: u64, layer: u64| {
+                let plane = layer % group * (1 << 20) + layer / group * (100 << 20);
+                (from.subspan(plane + row * stride, CACHE_LINE).unwrap(), place.subspan(row * 10_240 + layer * CACHE_LINE, CACHE_LINE).unwrap())
+            };
+            let moves: Vec<_> = (0..rows).flat_map(|row| (0..layers).map(move |layer| (row, layer))).map(|(row, layer)| line(row, layer)).collect();
+            let all = transfers(&moves, [from, place]).unwrap();
+            assert_eq!(all.len() as u64, rows * groups);
+            let parts: Vec<_> = counted(&all, DEPTH).collect();
+            assert_eq!(parts.len(), programs, "{rows} rows in {groups} groups");
+            let want: Vec<_> = moves.iter().map(|(a, b)| (a.address(), b.address(), CACHE_LINE)).collect();
+            assert_eq!(parts.iter().flat_map(|part| runs(part)).collect::<Vec<_>>(), want, "every line once, in order");
+            let count = |part: &[Transfer]| {
+                let nodes: Vec<_> = part.iter().map(|t| Node { op: Operation::Edma(t.edma(true).unwrap()), after: vec![] }).collect();
+                Dag::new(&nodes, &[from, place], commands, &[], &sync).unwrap().increments()
+            };
+            assert!(parts.iter().all(|part| count(part) < DEPTH));
+            assert_eq!(count(&all) < DEPTH, programs == 1, "one program would do");
+        }
+        // (a depth that leaves no room for a transfer is the card's to refuse)
+        assert_eq!(counted(&transfers(&[(from.subspan(0, 128).unwrap(), place.subspan(0, 128).unwrap())], [from, place]).unwrap(), 0).count(), 1);
     }
 
     // ---- parking ----

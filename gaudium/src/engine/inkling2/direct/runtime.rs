@@ -8,27 +8,32 @@
 //! drained sequence and reads the arg-max token back.
 
 use super::{
-    banks, bind, kernels,
+    banks, bind, draft, kernels,
     lower::{self, Lowered},
-    plan::{self, Plan},
+    plan::{self, Place, Plan},
     program,
 };
 use crate::engine::fp8_graph::WeightPrecision;
 use crate::engine::direct_abi::{TableKernels, TableTexts, Texts};
-use crate::engine::direct_experts::{pieces::{self, Staged}, routes::{self, Routes}};
+use crate::engine::direct_experts::{pieces::{self, Staged}, routes::{self, Routes, NO_WORDS}};
 use crate::engine::direct_load::{Bank, check_stop, load_h6, zero_spans, Card, ZERO_TILE};
 use crate::engine::direct_trace;
+use super::pace::Pace;
 use super::prompt::{self, Slot};
 use super::reuse::{Prompts, State};
+use crate::engine::insight::direct::VerifiedArcs;
 use crate::engine::inkling2::{
     build_embed_graph, build_final_graph, build_head_graph, ik_tile_last_row, inkling2_routed_ok,
-    is_weight_name, packer::{self, IkSource}, read_model_limits, source_buffers_keep, step_bucket, try_build_app_graph,
+    mtp::MtpGeom, packer::{self, IkSource}, read_model_limits, source_buffers_keep, step_bucket, try_build_app_graph,
     try_build_step_graph, IkDims, CURSOR_BYTES, IK_CHUNK,
 };
-use crate::engine::direct_owner::Owner;
+use crate::engine::direct_lanes::LaneKeep;
+use crate::engine::{direct_close::Failed, direct_owner::Owner};
 use crate::engine::direct_prefix::Kept;
 use crate::engine::qwen4::direct::device::Lease;
+use crate::engine::qwen3::spec::WidthPolicy;
 use crate::model_spec::{ModelFamily, ModelSpec};
+use crate::verified::mtp_ctx_seen;
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE},
     packets::dag::Operation,
@@ -59,6 +64,11 @@ pub(crate) struct Options {
     pub max_ctx: u64,
     /// Device bytes the load may reserve (arena, the SDK's pools and headroom).
     pub hbm_budget: u64,
+    /// Whether the load brings the checkpoint's block drafter.
+    pub draft: bool,
+    /// The lanes of the load, and what they keep of their prompts.
+    pub lanes: usize,
+    pub keep: LaneKeep,
     pub verbose: bool,
     /// The queue ticket of the parent a served worker opens for (none: the process's own lease).
     pub parent: Option<u32>,
@@ -79,12 +89,25 @@ pub(crate) struct Model {
     pub spec: ModelSpec,
     pub d: IkDims,
     pub plan: Plan,
+    /// The drafter's geometry in this load.
+    pub drafter: Option<MtpGeom>,
     pub eos: Vec<i32>,
 }
 
 /// Reads the checkpoint's description and plans the load; every refusal happens here, before the
 /// card: a model Direct does not run yet, a context the model or the card cannot hold.
 pub(crate) fn describe(o: &Options) -> Result<Model> {
+    describe_tiled(o, false)
+}
+
+/// Rows of a chunk of the caches of a load of `o`.
+pub(super) fn chunk_of(o: &Options) -> Result<u64> {
+    let spec = ModelSpec::from_config_file(o.model_dir.join("config.json")).map_err(|e| format!("load config.json: {e}"))?;
+    Ok(plan::chunk_rows(&IkDims::from_spec(&spec, plan::MAX_TILE)?, o.max_ctx))
+}
+
+/// The same; `widest`: with the widest prompt tiles or not at all.
+pub(super) fn describe_tiled(o: &Options, widest: bool) -> Result<Model> {
     if crate::gguf::looks_like_gguf(&o.model_dir) {
         return Err("Inkling 2 Direct: GGUF checkpoints are not supported yet (#425)".into());
     }
@@ -118,8 +141,13 @@ pub(crate) fn describe(o: &Options) -> Result<Model> {
         d.n_apps = n.clamp(1, d.apps.len());
     }
     d.chunk = plan::chunk_rows(&d, o.max_ctx);
-    let plan = plan::fit(&d, o.max_ctx, o.hbm_budget)?;
-    Ok(Model { spec, d, plan, eos })
+    if o.draft {
+        let c = draft::of_checkpoint(&o.model_dir, &d)?;
+        d = draft::with(d, c)?;
+    }
+    let plan = plan::fit_lanes(&d, o.max_ctx, o.hbm_budget, o.lanes, o.keep, if widest { plan::MAX_TILE } else { plan::MIN_TILE })?;
+    let drafter = draft::geom(&d, o.max_ctx, plan.tile)?;
+    Ok(Model { spec, d, plan, drafter, eos })
 }
 
 /// What [`weights`] went through.
@@ -143,6 +171,7 @@ pub(crate) fn checkpoint(model_dir: &Path) -> Result<SafetensorsStore> {
 /// product reads as `[K, N]`: `put` transposes it. The banks of the experts are not among them
 /// ([`experts`]). No device: `--plan-only` runs it alone.
 pub(crate) fn weights<'a>(
+    model_dir: &Path,
     source: &'a packer::StSource<'a>,
     m: &'a Model,
     put: &mut dyn FnMut(&str, Cow<'a, [u8]>, Option<[u64; 2]>) -> Result<()>,
@@ -161,14 +190,23 @@ pub(crate) fn weights<'a>(
     }
     let packer = packer::IkPacker::new(source, &m.d, p.max_ctx);
     let mut w = Weights { count: 0, bytes: 0, transposed: lw.transposed.len(), dtypes };
-    for (name, &want) in p.buffers.iter().filter(|(n, _)| is_weight_name(n) && !banks::is_bank(n)) {
-        let data = packer.pack(name)?;
+    let mut put = |name: &str, data: Cow<'a, [u8]>, want: u64| -> Result<()> {
         if data.len() as u64 != want {
             return Err(format!("weight {name}: packed {} bytes, the graph's tensor has {want}", data.len()));
         }
         put(name, data, lw.transposed.get(name).copied())?;
         w.count += 1;
         w.bytes += want;
+        Ok(())
+    };
+    let named = p.buffers.iter().filter(|(n, _)| plan::class(&m.d, n) == plan::Class::Weight);
+    let (own, drafter): (Vec<_>, Vec<_>) = named.partition(|(n, _)| !n.starts_with("mtw_"));
+    for (name, &want) in own.into_iter().filter(|(n, _)| !banks::is_bank(n)) {
+        put(name, packer.pack(name)?, want)?;
+    }
+    if let Some(g) = &m.drafter {
+        let names: Vec<&str> = drafter.iter().map(|(n, _)| n.as_str()).collect();
+        draft::weights(model_dir, g, &names, &packer.pack("W_head")?, &mut |name, data| put(name, Cow::Owned(data), p.buffers[name]))?;
     }
     Ok(w)
 }
@@ -196,21 +234,104 @@ struct Ready {
 }
 
 /// Runs `seq` in order and checks what the matrix engine reports of each.
-fn run(session: &mut DagSession, seq: &[&Ready], what: &str) -> Result<()> {
+fn run(session: &mut DagSession, seq: &[&Ready], what: &str) -> std::result::Result<(), Failed> {
     let dags: Vec<&PreparedDag> = seq.iter().map(|r| &r.dag).collect();
     let reports = direct_trace::run_reported(session, &dags, false, what).map_err(s)?;
     if reports.len() != seq.len() {
-        return Err(format!("{} reports of {} programs", reports.len(), seq.len()));
+        return Err(format!("{} reports of {} programs", reports.len(), seq.len()).into());
     }
     seq.iter().zip(&reports).enumerate().try_for_each(|(i, (p, r))| {
-        p.census.check(r.mme_patched, r.mme_skipped, r.mme_passthrough).map_err(|e| format!("program {i}: {e}"))
+        p.census.check(r.mme_patched, r.mme_skipped, r.mme_passthrough).map_err(|e| Failed::step_refused(format!("program {i}: {e}")))
     })
 }
 
-/// The step at one context bucket: its lowered graph, bound, and its programs.
+/// One use of a graph of the decode steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum StepKey {
+    /// The step of one row over this many context chunks.
+    One(u64),
+    /// The step of this many rows: the last token's and one for every draft it checks.
+    Check(u64, u64),
+    /// The drafter's block over this many context chunks, for a step of this many rows.
+    Block(u64, u64),
+    /// The blocks of the lanes of this set in one, for a step of this many rows of each.
+    Blocks(u64, u64, u64),
+    /// The drafter's context of the rows a step of this many left.
+    Context(u64),
+    /// The step the lanes of this set share, over this many context chunks and rows of each.
+    Lanes(u64, u64, u64),
+    /// The context of this many rows a shared step left, from this one of all its rows on.
+    Taps(u64, u64),
+}
+
+/// Command pages of the largest step, and more.
+const LARGEST_STEP: usize = 4096;
+/// Command pages of the programs a long prompt runs.
+const PROMPT_PAGES: usize = 22_000;
+
+/// A graph use, and the lane whose buffers it runs on.
+type StepUse = (Option<Place>, StepKey);
+
+impl StepKey {
+    /// The key of the same step on other lanes: its programs are as large.
+    fn shape(self) -> Self {
+        match self {
+            Self::Lanes(nch, rows, set) => Self::Lanes(nch, rows, (1 << set.count_ones()) - 1),
+            Self::Blocks(nch, rows, set) => Self::Blocks(nch, rows, (1 << set.count_ones()) - 1),
+            k => k,
+        }
+    }
+
+    /// The context chunks it reads, how many lanes it serves and the rows of each, as
+    /// [`plan::wanted_steps`] names them (`None`: a graph of the drafter).
+    fn wanted(self) -> Option<(u64, usize, u64)> {
+        match self {
+            Self::One(nch) => Some((nch, 1, 1)),
+            Self::Check(nch, rows) => Some((nch, 1, rows)),
+            Self::Lanes(nch, rows, set) => Some((nch, set.count_ones() as usize, rows)),
+            Self::Block(..) | Self::Blocks(..) | Self::Context(_) | Self::Taps(..) => None,
+        }
+    }
+}
+
+/// When programs that ran last at `used` count as run where they are kept for others to go first.
+const KEPT: u64 = 1 << 62;
+
+/// What holds command pages: the step of a use, or a prompt graph's.
+#[derive(Clone, Copy, Debug)]
+enum Held {
+    Step(StepUse),
+    Prompt(PromptKey),
+}
+
+/// One lane's part in a shared step.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Turn {
+    pub lane: usize,
+    /// Its last token, whose row is at position `pos`.
+    pub tok: i32,
+    pub pos: u64,
+    /// Whether the drafter's block fills the rows behind it.
+    pub drafts: bool,
+    /// Whether the drafter's context follows, for a block to come.
+    pub follow: bool,
+    /// The row of the lane's last pass whose context the block starts from.
+    pub markov: u64,
+}
+
+/// The lanes of a set, in order.
+fn members(set: u64) -> impl Iterator<Item = usize> {
+    (0..64).filter(move |j| set >> j & 1 == 1)
+}
+
+/// The programs of one use of a step graph.
 struct Step {
     programs: Vec<Ready>,
+    /// The route words of its programs, by their first byte.
+    words: Vec<u64>,
     nodes: usize,
+    /// When it ran last, by the count of the steps run.
+    used: u64,
     /// Where the graph leaves its logits (an intermediate keeps its own bytes until the next run).
     logits: Option<Span>,
 }
@@ -224,6 +345,8 @@ pub(super) enum PromptKey {
     Final(u64),
     /// The head over one row of the final rows.
     Head(u64),
+    /// The drafter's context of the tile's rows.
+    Context(u64),
 }
 
 /// A prompt tile's row buffers.
@@ -289,7 +412,7 @@ impl Rows {
 }
 
 /// The graph of one prompt graph use, lowered.
-pub(super) fn prompt_graph(d: &IkDims, max_ctx: u64, key: PromptKey) -> Result<(Lowered, String)> {
+pub(super) fn prompt_graph(d: &IkDims, drafter: Option<&MtpGeom>, max_ctx: u64, key: PromptKey) -> Result<(Lowered, String)> {
     let (g, what) = match key {
         PromptKey::Embed(t) => (build_embed_graph(d, t, &[]), format!("embed T={t}")),
         PromptKey::App(a, t, nch) => {
@@ -300,6 +423,7 @@ pub(super) fn prompt_graph(d: &IkDims, max_ctx: u64, key: PromptKey) -> Result<(
         }
         PromptKey::Final(t) => (build_final_graph(d, t, &[]), format!("final mix T={t}")),
         PromptKey::Head(_) => (build_head_graph(d, &[]), "head".to_string()),
+        PromptKey::Context(t) => return Ok((draft::context(drafter.ok_or("a load without a drafter")?, t)?, format!("drafter context T={t}"))),
     };
     Ok((plan::prompt_lower(&g)?, what))
 }
@@ -309,10 +433,15 @@ pub(super) fn prompt_names(
     rows: &Rows,
     bufs: &BTreeMap<String, Span>,
     d: &IkDims,
+    drafter: Option<&MtpGeom>,
     key: PromptKey,
     l: &Lowered,
 ) -> Result<BTreeMap<String, Span>> {
     match key {
+        PromptKey::Context(_) => {
+            let g = drafter.ok_or("a load without a drafter")?;
+            rows.names(l, bufs, &|n| Ok(draft::tile_slot(g, d, n)))
+        }
         PromptKey::Embed(_) => rows.names(l, bufs, &|n| Ok(prompt::embed_slot(n))),
         PromptKey::App(a, ..) => rows.names(l, bufs, &|n| prompt::slot(d, a, n)),
         PromptKey::Final(_) => rows.names(l, bufs, &|n| Ok(prompt::final_slot(d, n))),
@@ -327,8 +456,9 @@ impl Step {
     }
 
     /// Releases its programs.
-    fn release(self, session: &mut DagSession) -> Result<()> {
-        self.programs.into_iter().fold(Ok(()), |done, p| done.and(session.release(p.dag).map_err(s)))
+    fn release(self, session: &mut DagSession, routes: &mut Routes) -> Result<()> {
+        let gone = self.programs.into_iter().fold(Ok(()), |done, p| done.and(session.release(p.dag).map_err(s)));
+        self.words.into_iter().fold(gone, |done, at| done.and(routes.release(session, at).map_err(s)))
     }
 }
 
@@ -369,21 +499,30 @@ fn prepare(
     let spans = bind::spans(l, names, scratch)?;
     let edges = bind::edges(l, &spans)?;
     let logits = l.buffers.iter().position(|b| b.name == "logits").map(|i| spans[i]);
-    let mut step = Step { programs: Vec::new(), nodes: 0, logits };
+    let mut step = Step { programs: Vec::new(), words: Vec::new(), nodes: 0, used: 0, logits };
     for (i, p) in program::programs(l, &spans)?.into_iter().enumerate() {
         check_stop()?;
         let what = format!("{what} program {i}");
         step.nodes += p.nodes;
-        let (census, words) = program::place(l, &spans, &p, routes)?;
+        let (census, words) = match program::place(l, &spans, &p, routes) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = step.release(session, routes);
+                return Err(format!("{what}: {e}"));
+            }
+        };
+        step.words.extend(words.map(|w| w.table));
+        // TODO(rusty-bends-overhaul): every read waits for its writers. The edges of the lowering say so
+        // (inferring them again costs more than the rest of the preparation), and the constructor refuses
+        // a program where one is missing.
         let built = session.prepare_tiled_mixed_pipeline(|b| {
             let nodes = program::nodes(l, &spans, &edges, &p, words, &mut launcher(kernels, b))?;
-            let nodes = direct_trace::edges(b, nodes, &[], &[], &what)?;
             Ok(direct_trace::thin(nodes, direct_trace::skip()?))
         });
         let dag = match built {
             Ok(dag) => dag,
             Err(e) => {
-                let _ = step.release(session);
+                let _ = step.release(session, routes);
                 return Err(format!("{what}: {e}"));
             }
         };
@@ -399,7 +538,7 @@ fn prepare(
         });
         if let Err(e) = checked {
             let _ = session.release(dag);
-            let _ = step.release(session);
+            let _ = step.release(session, routes);
             return Err(format!("{what}: {e}"));
         }
         step.programs.push(Ready { dag, census });
@@ -412,7 +551,7 @@ fn prepare(
 /// A graph that is itself refused for its length reads the same, so the caller keeps the text and
 /// reports it once nothing is left to release.
 fn no_room(e: &str) -> bool {
-    e.contains("insufficient free shared HBM command pages") || e.contains("invalid packet length or count") || e.contains("Compact MME table pages")
+    e.contains("insufficient free shared HBM command pages") || e.contains("invalid packet length or count") || e.contains("Compact MME table pages") || e.contains(NO_WORDS)
 }
 
 /// A loaded Direct Inkling 2 model on the card.
@@ -428,7 +567,13 @@ pub(crate) struct Engine {
     scratch: Span,
     /// Every step buffer with its element type in step order, for the dump's manifest.
     dtypes: Vec<(String, String)>,
-    steps: BTreeMap<u64, Step>,
+    /// The lane whose buffers a step runs on (`None`: the load has one lane, or reads a prompt).
+    pub(super) lane: Option<Place>,
+    /// The prepared steps of every lane, and the count of the steps run.
+    steps: BTreeMap<StepUse, Step>,
+    /// Command pages of the steps prepared so far, by their shape.
+    sizes: BTreeMap<StepKey, usize>,
+    ran: u64,
     /// Prepared prompt graph uses.
     prompt: BTreeMap<PromptKey, Step>,
     /// The graph uses of the last prompt tile.
@@ -445,10 +590,18 @@ pub(crate) struct Engine {
     last_logits: Option<Span>,
     /// The last prompt tile's last valid row.
     last_row: u64,
+    /// The row of the last pass whose context the next block starts from.
+    pub(super) markov: u64,
+    /// Whether steps of one row keep the drafter's context: a request that may draft again.
+    pub follow: bool,
+    /// What the last step took, without preparing its programs.
+    pub step_ms: f64,
+    /// The same of every step by its shape, for the choice of the next ones.
+    pub(super) pace: Pace,
     /// The card lease, the live record and the lanes' progress; declared after the session so
     /// the grant outlives the last drain.
     pub(in crate::engine) owner: Owner,
-    verbose: bool,
+    pub(super) verbose: bool,
 }
 
 /// NaNs, infinities, zeros and the largest finite magnitude of little-endian BF16 values.
@@ -486,16 +639,16 @@ impl Engine {
         // The kernel texts live as long as the process: the staged handles borrow them.
         let texts: &'static TableTexts = Box::leak(Box::new(TableTexts::load(&kernels::DEFS, &o.kernels_dir).map_err(s)?));
         let passes: &'static Texts = Box::leak(Box::new(pieces::texts(&o.kernels_dir).map_err(s)?));
-        g2cf_exec::runtime::dag_report_preflight()
-            .map_err(|e| format!("Inkling 2 Direct routes its experts on the G2R1 Reports MME image (docs/g2cfirm.md): {e}"))?;
+        let images = routes::Images::checked(None).map_err(s)?;
         let total = model.plan.total()?;
-        let (report, _) = model.plan.mem_report(kept)?;
-        let owner = Owner::open(&o.model_dir, 1, &report, o.parent)?;
+        let (report, _) = model.plan.mem_report(&model.d, kept)?;
+        let owner = Owner::open(&o.model_dir, u32::try_from(o.lanes).map_err(s)?, &report, o.parent)?;
         owner.live.set_phase("loading", "opening Direct Inkling 2");
         let lease = &owner.lease;
         // (reads the card's free memory, so only once this process owns the card)
-        let config = crate::engine::direct_owner::routed_config(total + kept.bytes())?;
-        let mut session = DagSession::open_compact_mme_reports(config).and_then(routes::opened).map_err(|e| format!("open Direct SCAL: {e}"))?;
+        let wide = crate::engine::direct_owner::wide_commands(o.lanes);
+        let config = crate::engine::direct_owner::routed_config(total + kept.bytes() - wide, wide)?;
+        let mut session = images.open(&[config.into()], lease, &VerifiedArcs::default()).map_err(|e| format!("open Direct SCAL: {e}"))?;
         let loaded = (|| -> Result<(Kernels, Routes, ResidentBuffer)> {
             lease.verify().map_err(s)?;
             if std::fs::read_to_string("/proc/self/maps").map_err(s)?.contains("libSynapse.so") {
@@ -529,7 +682,10 @@ impl Engine {
             bufs: BTreeMap::new(),
             scratch: hbm.span(),
             dtypes: Vec::new(),
+            lane: None,
             steps: BTreeMap::new(),
+            sizes: BTreeMap::new(),
+            ran: 0,
             prompt: BTreeMap::new(),
             pages: BTreeMap::new(),
             prepares: 0,
@@ -546,6 +702,10 @@ impl Engine {
             },
             last_logits: None,
             last_row: 0,
+            markov: 0,
+            follow: false,
+            step_ms: 0.0,
+            pace: Pace::default(),
             owner,
             verbose: o.verbose,
         };
@@ -559,9 +719,24 @@ impl Engine {
 
     /// Prompt reuse of the load, in the room [`Self::open`] left for `kept`.
     pub(super) fn prompts(&mut self, cfg: &crate::engine::EngineConfig, kept: &Kept) -> Result<Prompts> {
-        let state = State::of(&self.model.d, &self.model.plan, &self.bufs)?;
+        let state = State::of(&self.model.d, &self.model.plan, &self.bufs, None)?;
         let (session, lease) = (self.session.as_mut().expect("an open engine has a session"), &self.owner.lease);
         Prompts::open(&state, session, self.hbm, cfg, &self.model.plan, kept, &|| lease.before_program().map_err(s))
+    }
+
+    /// What place `place` holds of a prompt (`None`: the buffers the prompts are read on).
+    pub(super) fn state(&self, place: Option<Place>) -> Result<State> {
+        State::of(&self.model.d, &self.model.plan, &self.bufs, place)
+    }
+
+    /// Every persistent buffer of the plan by name.
+    pub(super) fn buffers(&self) -> &BTreeMap<String, Span> {
+        &self.bufs
+    }
+
+    /// The allocation all of them lie in.
+    pub(super) fn area(&self) -> ResidentBuffer {
+        self.hbm
     }
 
     /// The session and the grant to ask before each use of it, for [`Prompts`].
@@ -583,9 +758,9 @@ impl Engine {
         Ok(ms[ms.len() / 2])
     }
 
-    /// Runs the programs of the step at position `pos` and of the last prompt tile once each with
-    /// queue markers and writes every dispatch (program, engine, start and end in microseconds,
-    /// nodes, operations) to `dir/step.tsv` and `dir/prompt.tsv`, and [`Self::chain`] to `dir/chain.tsv`. The caches keep what the runs
+    /// Runs the programs of the step at position `pos`, of a drafting step there and of the last prompt
+    /// tile once each with queue markers and writes every dispatch (program, engine, start and end in
+    /// microseconds, nodes, operations) to `dir/step.tsv`, `dir/draft.tsv` and `dir/prompt.tsv`, and [`Self::chain`] to `dir/chain.tsv`. The caches keep what the runs
     /// write: for the end of a measurement.
     pub(crate) fn profile(&mut self, pos: u64, dir: &Path) -> Result<()> {
         std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
@@ -595,12 +770,18 @@ impl Engine {
             self.evict(&[], 0, 0)?;
         }
         let max_ctx = self.model.plan.max_ctx;
-        let step = plan::step_lower(&try_build_step_graph(&self.model.d, max_ctx, bucket, 1, &[])?)?;
-        let mut parts = vec![("step", format!("step at {bucket} chunks"), step, self.bufs.clone(), true)];
+        let mut parts = Vec::new();
+        let drafting = self.model.drafter.as_ref().map(|g| Self::drafting(bucket, g.c.block));
+        for key in drafting.into_iter().flatten().chain([StepKey::One(bucket)]) {
+            let (l, what) = self.step_graph(key)?;
+            let names = self.step_names((None, key), &l)?;
+            parts.push((if key == StepKey::One(bucket) { "step" } else { "draft" }, what, l, names, true));
+        }
         let typical = [Some(self.model.d.n_apps / 2), self.model.d.apps.iter().rposition(|a| !a.sliding)];
         for key in self.last_keys.clone() {
-            let (l, what) = prompt_graph(&self.model.d, max_ctx, key)?;
-            let names = prompt_names(&self.rows, &self.bufs, &self.model.d, key, &l)?;
+            let (d, g) = (&self.model.d, self.model.drafter.as_ref());
+            let (l, what) = prompt_graph(d, g, max_ctx, key)?;
+            let names = prompt_names(&self.rows, &self.bufs, d, g, key, &l)?;
             let timed = match key {
                 PromptKey::App(a, ..) => typical.contains(&Some(a)),
                 _ => true,
@@ -754,8 +935,8 @@ impl Engine {
         // Whole cache lines each, as the plan counts them, so a buffer is cleared by whole lines.
         let mut arena = Arena::hbm(self.hbm.address(), self.hbm.bytes()).map_err(s)?;
         let mut take = |bytes: u64| arena.persistent(bind::up(bytes)?, bind::ALIGN).map_err(s);
-        for (name, &bytes) in &p.buffers {
-            self.bufs.insert(name.clone(), take(bytes)?);
+        for (name, bytes) in plan::placed(&self.model.d, &p.buffers) {
+            self.bufs.insert(name.into(), take(bytes)?);
         }
         // The prompt tile's rows (the plan counts them with the activations).
         self.rows = Rows::carve(&self.model.d, p.tile, &mut take)?;
@@ -775,7 +956,7 @@ impl Engine {
         let mut w = Card { session: &mut *session, buffers: &buffers, lease: Some(&owner.lease), live: &owner.live }
             .load(|link| {
                 link.pool(|pool| {
-                    Ok(weights(&source, model, &mut |name, data, layout| {
+                    Ok(weights(&o.model_dir, &source, model, &mut |name, data, layout| {
                         let dst = bufs[name].subspan(0, data.len() as u64).map_err(s)?;
                         match layout {
                             None => pool.copy(name, dst, data).map_err(s),
@@ -802,7 +983,21 @@ impl Engine {
             sent.map_err(s)?;
             let made = prepare(session, &self.kernels, &mut self.routes, &l, &names, scratch, "expert banks")?;
             let ran = run(session, &made.programs.iter().collect::<Vec<_>>(), "expert banks");
-            ran.and(made.release(session))?;
+            ran.and(made.release(session, &mut self.routes).map_err(Into::into))?;
+        }
+        if let Some(g) = &model.drafter {
+            let run_rows = |session: &mut DagSession, routes: &mut Routes, rows: std::ops::Range<u64>| -> Result<()> {
+                let l = draft::fold(g, rows.end - rows.start)?;
+                let mut names = bufs.clone();
+                for (name, width) in [("W_head", 2 * g.c.hid), ("mtw_fold", 2 * g.c.rank)] {
+                    names.insert(name.into(), bufs[name].subspan(rows.start * width, (rows.end - rows.start) * width).map_err(s)?);
+                }
+                let made = prepare(session, &self.kernels, routes, &l, &names, scratch, "drafter fold")?;
+                owner.lease.before_program().map_err(s)?;
+                let ran = run(session, &made.programs.iter().collect::<Vec<_>>(), "drafter fold");
+                Ok(ran.and(made.release(session, routes).map_err(Into::into))?)
+            };
+            draft::windows(g.vocab_pad).try_for_each(|rows| run_rows(session, &mut self.routes, rows))?;
         }
         self.dtypes = w.dtypes;
         if self.verbose {
@@ -821,7 +1016,7 @@ impl Engine {
         let zero: Vec<Span> = p
             .buffers
             .keys()
-            .filter(|n| !is_weight_name(n))
+            .filter(|n| plan::class(&self.model.d, n) != plan::Class::Weight)
             .map(|n| self.bufs[n])
             .chain(r.all())
             .collect();
@@ -839,7 +1034,17 @@ impl Engine {
             );
         }
         self.owner.live.set_phase("loading", "preparing Inkling 2 Direct programs");
-        self.ensure(1)?;
+        let lanes = self.model.plan.lanes;
+        if lanes > 1 {
+            self.prepare_lanes(plan::CORE_STEPS, &mut || false)?;
+        } else {
+            self.ensure(&[StepKey::One(1)])?;
+            if self.model.drafter.is_some() {
+                // (a request times every draft count before it chooses)
+                self.ensure(&[StepKey::Context(1)])?;
+                draft::COUNTS.iter().try_for_each(|&n| self.ensure(&Self::drafting(1, n + 1)))?;
+            }
+        }
         self.owner.live.set_phase("idle", "");
         Ok(())
     }
@@ -849,52 +1054,159 @@ impl Engine {
         step_bucket((pos + 1).div_ceil(self.model.d.chunk), self.max_chunks)
     }
 
-    /// Prepares the step's programs for `bucket` context chunks (once).
-    fn ensure(&mut self, bucket: u64) -> Result<()> {
-        if self.steps.contains_key(&bucket) {
-            return Ok(());
-        }
-        let t = Instant::now();
-        let g = try_build_step_graph(&self.model.d, self.model.plan.max_ctx, bucket, 1, &[])?;
-        let l: Lowered = plan::step_lower(&g)?;
-        let what = format!("Inkling 2 step ({bucket} chunks)");
-        // Each failed attempt lowers the whole step again, so the room made doubles every time.
-        let mut release = 1;
-        let step = loop {
-            let session = self.session.as_mut().expect("an open engine has a session");
-            match prepare(session, &self.kernels, &mut self.routes, &l, &self.bufs, self.scratch, &what) {
-                Ok(step) => break step,
-                // Prompt programs make room for a step: the prompt is over when one is needed.
-                Err(e) if no_room(&e) && !self.prompt.is_empty() => {
-                    for _ in 0..release {
-                        self.evict(&[], 0, 0)?;
-                    }
-                    release *= 2;
-                }
-                // Then the step programs of other buckets: a longer context leaves them behind.
-                Err(e) if no_room(&e) && !self.steps.is_empty() => {
-                    let session = self.session.as_mut().expect("an open engine has a session");
-                    for (_, old) in std::mem::take(&mut self.steps) {
-                        old.release(session)?;
-                    }
-                }
-                Err(e) => return Err(e),
+    /// The same of a step that decodes: a load with several lanes has fewer lengths of them.
+    fn step_chunks(&self, pos: u64) -> u64 {
+        if self.model.plan.lanes > 1 { plan::lanes_chunks((pos + 1).div_ceil(self.model.d.chunk), self.max_chunks) } else { self.bucket(pos) }
+    }
+
+    /// The graph uses of a drafting step over `nch` context chunks that checks `rows` rows, in the
+    /// order they run.
+    fn drafting(nch: u64, rows: u64) -> [StepKey; 3] {
+        [StepKey::Block(nch, rows), StepKey::Check(nch, rows), StepKey::Context(rows)]
+    }
+
+    /// The graph of one use, lowered.
+    fn step_graph(&self, key: StepKey) -> Result<(Lowered, String)> {
+        let (d, max_ctx) = (&self.model.d, self.model.plan.max_ctx);
+        let g = || self.model.drafter.as_ref().ok_or("a load without a drafter");
+        Ok(match key {
+            StepKey::One(nch) => (plan::step_lower(&try_build_step_graph(d, max_ctx, nch, 1, &[])?)?, format!("step ({nch} chunks)")),
+            StepKey::Check(nch, rows) => {
+                (plan::step_lower(&try_build_step_graph(d, max_ctx, nch, rows, &[])?)?, format!("step of {rows} rows ({nch} chunks)"))
             }
-        };
-        let session = self.session.as_ref().expect("an open engine has a session");
-        if self.verbose {
-            eprintln!(
-                "[ik2-direct] step at {bucket} chunks: {} operations, {} nodes in {} programs, prepared in {:.0} ms ({} command pages free)",
-                l.ops.len(),
-                step.nodes,
-                step.programs.len(),
-                t.elapsed().as_secs_f64() * 1e3,
-                session.free_command_pages()
-            );
+            StepKey::Block(nch, rows) => (draft::block(g()?, nch, rows, 1)?, format!("drafter block for {rows} rows ({nch} chunks)")),
+            StepKey::Blocks(nch, rows, set) => {
+                let n = set.count_ones() as usize;
+                (draft::block(g()?, nch, rows, n)?, format!("drafter block for {rows} rows of each of {n} lanes ({nch} chunks)"))
+            }
+            StepKey::Context(rows) | StepKey::Taps(rows, _) => (draft::context(g()?, rows)?, format!("drafter context T={rows}")),
+            StepKey::Lanes(nch, rows, set) => {
+                let n = set.count_ones() as usize;
+                (plan::lanes_lower(d, max_ctx, nch, rows, n)?, format!("step of {rows} rows of each of {n} lanes ({nch} chunks)"))
+            }
+        })
+    }
+
+    /// The spans of its persistent tensors.
+    fn step_names(&self, (lane, key): StepUse, l: &Lowered) -> Result<BTreeMap<String, Span>> {
+        if let StepKey::Lanes(.., set) | StepKey::Blocks(.., set) = key {
+            let of: Vec<Place> = members(set).map(Place::Lane).collect();
+            let name = |n: &str| match plan::of(n) {
+                (Some(Place::Lane(i)), own) => of.get(i).map(|p| p.name(own)),
+                _ => Some(n.to_string()),
+            };
+            return l.buffers.iter().filter(|b| b.persistent).map(|b| Ok((b.name.clone(), self.span(&name(&b.name).ok_or("a lane outside the step")?)?))).collect();
         }
-        self.steps.insert(bucket, step);
-        self.prepare_time += t.elapsed();
+        let mut bufs = self.bufs.clone();
+        if let Some(lane) = lane {
+            for (name, span) in bufs.iter_mut().filter(|(n, _)| plan::of_lane(&self.model.d, n)) {
+                *span = self.bufs.get(&lane.name(name)).copied().unwrap_or(*span);
+            }
+        }
+        match (key, &self.model.drafter) {
+            (StepKey::Taps(_, row), Some(g)) => draft::step_names(g, &self.model.d, l, &bufs, row),
+            (StepKey::Block(..) | StepKey::Context(_), Some(g)) => draft::step_names(g, &self.model.d, l, &bufs, 0),
+            _ => Ok(bufs),
+        }
+    }
+
+    /// [`Self::ensure_uses`] of the lane's graph uses `keys`.
+    fn ensure(&mut self, keys: &[StepKey]) -> Result<()> {
+        self.ensure_uses(&keys.iter().map(|&k| (self.lane, k)).collect::<Vec<_>>())
+    }
+
+    /// Prepares the programs of the step graph uses `uses` (once each); they run together, so none makes
+    /// room for another.
+    // TODO(rusty-bends-overhaul): Ok(()) => every one of uses is prepared.
+    fn ensure_uses(&mut self, uses: &[StepUse]) -> Result<()> {
+        for &at in uses {
+            let (lane, key) = at;
+            if self.steps.contains_key(&at) {
+                continue;
+            }
+            let t = Instant::now();
+            let (l, what) = self.step_graph(key)?;
+            let names = self.step_names(at, &l)?;
+            let lowered = t.elapsed();
+            // Its commands lie in one piece for each program. Each failed attempt builds the programs
+            // again, so the room made doubles every time.
+            let mut need = self.sizes.get(&key.shape()).copied().unwrap_or(l.ops.len() * 4 / 3);
+            if self.session().free_command_pages() < need {
+                self.make_room(uses, need)?;
+            }
+            let step = loop {
+                let session = self.session.as_mut().expect("an open engine has a session");
+                match prepare(session, &self.kernels, &mut self.routes, &l, &names, self.scratch, &format!("Inkling 2 {what}")) {
+                    Ok(step) => break step,
+                    Err(e) if no_room(&e) => {
+                        if !self.make_room(uses, need)? {
+                            return Err(e);
+                        }
+                        need *= 2;
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            self.sizes.insert(key.shape(), step.pages());
+            let step = Step { used: self.ran, ..step };
+            let session = self.session.as_ref().expect("an open engine has a session");
+            if self.verbose {
+                eprintln!(
+                    "[ik2-direct] {what}{}: {} operations, {} nodes in {} programs, lowered in {:.0} ms, prepared in {:.0} ms ({} command pages free)",
+                    match lane { Some(Place::Lane(j)) => format!(" of lane {j}"), _ => String::new() },
+                    l.ops.len(),
+                    step.nodes,
+                    step.programs.len(),
+                    lowered.as_secs_f64() * 1e3,
+                    t.elapsed().as_secs_f64() * 1e3,
+                    session.free_command_pages()
+                );
+            }
+            self.steps.insert(at, step);
+            self.prepare_time += t.elapsed();
+        }
         Ok(())
+    }
+
+    /// The steps of a load with several lanes, each with when it counts as run last: those that always
+    /// serve ([`plan::KEPT_STEPS`]), and the drafter's small ones, behind all the others.
+    fn ages(&self) -> Vec<(u64, StepUse)> {
+        let kept: Vec<_> = plan::wanted_steps(self.model.plan.lanes, self.most_rows(), self.max_chunks).into_iter().take(plan::KEPT_STEPS).collect();
+        let stays = |k: StepKey| self.model.plan.lanes > 1 && k.wanted().is_none_or(|w| kept.contains(&w));
+        self.steps.iter().map(|(&at, x)| (x.used | if stays(at.1) { KEPT } else { 0 }, at)).collect()
+    }
+
+    /// The most rows of a lane in a step.
+    fn most_rows(&self) -> u64 {
+        self.model.drafter.as_ref().map_or(1, |g| g.c.block)
+    }
+
+    /// Releases programs for `pages` command pages in one piece, or for as many as there are: those of
+    /// the prompt tiles and of the steps but `uses`, the ones that ran longest ago first. `false`: none
+    /// is left.
+    // TODO(rusty-bends-overhaul): no program of uses is released.
+    fn make_room(&mut self, uses: &[StepUse], pages: usize) -> Result<bool> {
+        let ends = |p: &Ready| p.dag.command_span().address()..p.dag.command_span().address() + p.dag.command_span().bytes();
+        let (stay, go): (Vec<_>, Vec<_>) = self.ages().into_iter().partition(|(_, k)| uses.contains(k));
+        let mut held: Vec<(Held, u64, std::ops::Range<u64>)> = vec![];
+        let prompt = self.prompt.iter().map(|(&k, x)| (Held::Prompt(k), x.used, x));
+        for (k, used, x) in prompt.chain(go.into_iter().map(|(used, k)| (Held::Step(k), used, &self.steps[&k]))) {
+            held.extend(x.programs.iter().map(|p| (k, used, ends(p))));
+        }
+        let fixed: Vec<_> = stay.iter().flat_map(|(_, k)| &self.steps[k].programs).map(ends).collect();
+        let old = prompt::neighbours(&held, &fixed, pages as u64 * 4096).unwrap_or_else(|| held.iter().map(|h| h.0).collect());
+        let mut any = false;
+        for k in old {
+            let step = match k {
+                Held::Prompt(k) => self.prompt.remove(&k),
+                Held::Step(k) => self.steps.remove(&k),
+            };
+            if let Some(step) = step {
+                any = true;
+                step.release(self.session.as_mut().expect("an open engine has a session"), &mut self.routes)?;
+            }
+        }
+        Ok(any)
     }
 
     /// Prepares the programs of one prompt graph use (once; a key names the graph and its
@@ -910,14 +1222,15 @@ impl Engine {
             return Ok(Some(format!("it takes {n} command pages, {free} are free")));
         }
         let t = Instant::now();
-        let d = &self.model.d;
-        let (l, what) = prompt_graph(d, self.model.plan.max_ctx, key)?;
-        let names = prompt_names(&self.rows, &self.bufs, d, key, &l)?;
+        let (d, g) = (&self.model.d, self.model.drafter.as_ref());
+        let (l, what) = prompt_graph(d, g, self.model.plan.max_ctx, key)?;
+        let names = prompt_names(&self.rows, &self.bufs, d, g, key, &l)?;
         let what = format!("Inkling 2 prompt {what}");
         let made = prepare(session, &self.kernels, &mut self.routes, &l, &names, self.scratch, &what);
         self.prepare_time += t.elapsed();
         match made {
             Ok(step) => {
+                let step = Step { used: self.ran, ..step };
                 self.prepares += 1;
                 self.pages.insert(key, step.pages());
                 self.prompt.insert(key, step);
@@ -931,12 +1244,20 @@ impl Engine {
     /// Releases one prepared prompt graph use to make room for `keys[next]` ([`prompt::victim`]);
     /// `false` when only programs that must run first are left.
     fn evict(&mut self, keys: &[PromptKey], ran: usize, next: usize) -> Result<bool> {
+        let stale = self.prompt.iter().filter(|(k, _)| !keys.contains(k)).map(|(_, x)| x.used).min();
+        let step = self.ages().into_iter().min();
+        // (a step that ran before every tile that is over, or beside tiles that all go on)
+        let step = step.filter(|s| self.model.plan.lanes > 1 && stale.is_none_or(|used| s.0 < used));
+        if let Some(old) = step.and_then(|s| self.steps.remove(&s.1)) {
+            old.release(self.session.as_mut().expect("an open engine has a session"), &mut self.routes)?;
+            return Ok(true);
+        }
         let Some(key) = prompt::victim(&self.prompt.keys().copied().collect::<Vec<_>>(), keys, ran, next) else {
             return Ok(false);
         };
         let old = self.prompt.remove(&key).expect("a victim is prepared");
         let session = self.session.as_mut().expect("an open engine has a session");
-        old.release(session)?;
+        old.release(session, &mut self.routes)?;
         Ok(true)
     }
 
@@ -944,7 +1265,7 @@ impl Engine {
     /// runs in parts: a part that is done makes room for the next.
     // TODO(rusty-bends-overhaul): every key runs exactly once, in order, and none is released
     // between its preparation and its run.
-    fn run_prompt(&mut self, keys: &[PromptKey], what: &str) -> Result<()> {
+    fn run_prompt(&mut self, keys: &[PromptKey], what: &str) -> std::result::Result<(), Failed> {
         let mut ran = 0;
         for i in 0..keys.len() {
             while let Some(why) = self.ensure_prompt(keys[i])? {
@@ -952,7 +1273,7 @@ impl Engine {
                     continue;
                 }
                 if ran == i {
-                    return Err(format!("{what}: {:?} alone does not fit the command arena: {why}", keys[i]));
+                    return Err(format!("{what}: {:?} alone does not fit the command arena: {why}", keys[i]).into());
                 }
                 self.run_part(&keys[ran..i], what)?;
                 ran = i;
@@ -961,14 +1282,20 @@ impl Engine {
         self.run_part(&keys[ran..], what)
     }
 
-    fn run_part(&mut self, keys: &[PromptKey], what: &str) -> Result<()> {
+    fn run_part(&mut self, keys: &[PromptKey], what: &str) -> std::result::Result<(), Failed> {
         self.owner.lease.before_program().map_err(s)?;
+        self.ran += 1;
+        for k in keys {
+            if let Some(x) = self.prompt.get_mut(k) {
+                x.used = self.ran;
+            }
+        }
         let session = self.session.as_mut().expect("an open engine has a session");
         let mut seq: Vec<&Ready> = Vec::new();
         for k in keys {
             seq.extend(&self.prompt.get(k).ok_or_else(|| format!("{what}: {k:?} is not prepared"))?.programs);
         }
-        run(session, &seq, "ik2 prompt tile").map_err(|e| format!("{what}: {e}"))
+        run(session, &seq, "ik2 prompt tile").map_err(|e| e.at(what))
     }
 
     /// Reads `ids` from position 0 in prompt tiles and returns the arg-max after the last one,
@@ -989,32 +1316,45 @@ impl Engine {
     /// returns the position after it and, after the last tile, the arg-max of the last row.
     // TODO(rusty-bends-overhaul): pos < next <= ids.len() <= max_ctx, and the token is returned
     // iff next == ids.len().
-    pub(crate) fn prefill_tile(&mut self, ids: &[i32], pos: u64) -> Result<(u64, Option<i32>)> {
+    pub(crate) fn prefill_tile(&mut self, ids: &[i32], pos: u64) -> std::result::Result<(u64, Option<i32>), Failed> {
         let len = ids.len() as u64;
-        if len == 0 || len > self.model.plan.max_ctx || pos >= len {
+        self.tile(pos, len, len, false, &|row| ids[row as usize])
+    }
+
+    /// Reads the prompt tile at `pos` of a prompt of `whole` tokens, no row at or past `len`; `half`: at
+    /// most half as wide as the widest. `id`: the token of a row.
+    pub(super) fn tile(&mut self, pos: u64, len: u64, whole: u64, half: bool, id: &dyn Fn(u64) -> i32) -> std::result::Result<(u64, Option<i32>), Failed> {
+        if len == 0 || len > whole || len > self.model.plan.max_ctx || pos >= len {
             return Err(format!(
                 "a prompt of {len} tokens from position {pos} does not fit the context of {}",
                 self.model.plan.max_ctx
-            ));
+            )
+            .into());
         }
-        let (tile, n_apps) = (self.model.plan.tile, self.model.d.n_apps);
+        let (tile, n_apps) = ((self.model.plan.tile >> u32::from(half)).max(plan::MIN_TILE), self.model.d.n_apps);
         let max_ctx = self.model.plan.max_ctx;
         let widest = plan::tile_rows(&self.model.d, tile, max_ctx, pos, &|end| self.bucket(end - 1));
         let (tv, t) = plan::tile_at(len - pos, widest, max_ctx - pos);
         let nch = self.bucket(pos + t - 1);
-        let last = pos + tv >= len;
+        let last = pos + tv >= whole;
         let mut keys = vec![PromptKey::Embed(t)];
         for a in 0..n_apps {
             let nkey = if self.model.d.apps[a].sliding { 0 } else { nch };
             keys.push(PromptKey::App(a, t, nkey));
         }
-        if last {
+        let drafter = self.model.drafter.is_some();
+        if last || drafter {
             keys.push(PromptKey::Final(t));
+        }
+        if drafter {
+            keys.push(PromptKey::Context(t));
+        }
+        if last {
             keys.push(PromptKey::Head(ik_tile_last_row(tv)));
         }
         let mut tile_ids = vec![0u8; 4 * t as usize];
-        for (k, id) in ids[pos as usize..(pos + tv) as usize].iter().enumerate() {
-            tile_ids[4 * k..4 * k + 4].copy_from_slice(&id.to_le_bytes());
+        for (to, row) in tile_ids.as_chunks_mut::<4>().0.iter_mut().zip(pos..pos + tv) {
+            *to = id(row).to_le_bytes();
         }
         let (hbm, base) = (self.hbm, self.hbm.address());
         let (ids_at, cursor_at) = (self.rows.ids.address() - base, self.rows.cursor.address() - base);
@@ -1026,6 +1366,7 @@ impl Engine {
         self.last_logits = None;
         self.run_prompt(&keys, &format!("prompt tile at {pos}"))?;
         self.last_keys.clone_from(&keys);
+        self.markov = tv - 1;
         if !last {
             return Ok((pos + tv, None));
         }
@@ -1037,31 +1378,69 @@ impl Engine {
 
     /// The logits row the last step or last prompt tile left, soft-capped as the sampled readout
     /// sees it with the card's arg-max still its top, one entry per vocabulary token: the tokens the model cannot emit hold the most
-    /// negative finite BF16, as the card's sampler masks them. A row with a NaN or an infinity is
-    /// refused.
+    /// negative finite BF16, as the card's sampler masks them. `None`: it has a NaN or an infinity.
     // TODO(rusty-bends-overhaul): the row has exactly spec.vocab entries and no token at or past
     // vocab_out can win a pick.
-    pub(crate) fn logits_row(&mut self) -> Result<Vec<u16>> {
-        let span = self.last_logits.ok_or("no logits row to read")?;
-        let bytes = 2 * self.model.d.vocab_out;
+    pub(crate) fn logits_of(&mut self, row: usize) -> Result<Vec<u16>> {
+        let all = self.last_logits.ok_or("no logits row to read")?;
+        let (bytes, at) = (2 * self.model.d.vocab_out, row as u64 * 2 * self.model.d.vocab_pad);
+        let span = all.subspan(at, all.bytes().saturating_sub(at)).map_err(s)?;
         if span.bytes() < bytes {
             return Err(format!("logits of {} bytes hold no row of {bytes}", span.bytes()));
         }
         let (hbm, off) = (self.hbm, span.address() - self.hbm.address());
         let raw = self.session().download_range(hbm, off, bytes).map_err(|e| format!("read logits: {e}"))?;
         let mut row: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|&b| u16::from_le_bytes(b)).collect();
-        if !crate::logit_row::finite(&row) {
-            return Err("nonfinite logit row".into());
+        if crate::logit_row::finite(&row) {
+            crate::engine::graph_shared::softcap_bf16_keeping_top(&mut row, self.model.d.logit_softcap);
         }
-        crate::engine::graph_shared::softcap_bf16_keeping_top(&mut row, self.model.d.logit_softcap);
         row.resize(row.len().max(self.model.spec.vocab as usize), MASKED);
         Ok(row)
     }
 
-    fn upload(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
-        let span = *self.bufs.get(name).ok_or_else(|| format!("no step buffer {name}"))?;
-        let (hbm, off) = (self.hbm, span.address() - self.hbm.address());
-        self.session().upload_range(hbm, off, bytes).map_err(|e| format!("write {name}: {e}"))
+    /// [`Self::logits_of`] the only row, of a run that has no use for one that is not finite.
+    pub(crate) fn logits_row(&mut self) -> Result<Vec<u16>> {
+        let row = self.logits_of(0)?;
+        if crate::logit_row::finite(&row) { Ok(row) } else { Err("nonfinite logit row".into()) }
+    }
+
+    fn span(&self, name: &str) -> Result<Span> {
+        self.bufs.get(name).copied().ok_or_else(|| format!("no step buffer {name}"))
+    }
+
+    /// The buffer of `lane` that stands for `name`.
+    fn own(&self, lane: Option<Place>, name: &str) -> Result<Span> {
+        match lane {
+            Some(lane) => self.span(&lane.name(name)),
+            None => self.span(name),
+        }
+    }
+
+    /// Writes the input words of a step, some of [`plan::HOST_WORDS`] in their order, in one transfer. What
+    /// lies between them is cleared.
+    // TODO(rusty-bends-overhaul): the transfer starts and ends in inputs of the step, and between
+    // those lie only other inputs of it.
+    fn upload(&mut self, inputs: &[(&str, &[u64])]) -> Result<()> {
+        let lane = self.lane;
+        self.upload_of(inputs.iter().map(|&(name, words)| (lane, name, words)))
+    }
+
+    /// The same for several lanes, in their order.
+    fn upload_of<'a>(&mut self, inputs: impl Iterator<Item = (Option<Place>, &'a str, &'a [u64])>) -> Result<()> {
+        let (mut from, mut raw) = (None, vec![]);
+        for (lane, name, words) in inputs {
+            let span = self.own(lane, name)?;
+            let at = (span.address() - *from.get_or_insert(span.address())) as usize;
+            if at < raw.len() || 4 * words.len() as u64 > span.bytes() {
+                return Err(format!("write {name}: out of order or too long"));
+            }
+            raw.resize(at, 0);
+            for &w in words {
+                raw.extend(i32::try_from(w).map_err(s)?.to_le_bytes());
+            }
+        }
+        let (hbm, off) = (self.hbm, from.ok_or("a step without inputs")? - self.hbm.address());
+        self.session().upload_range(hbm, off, &raw).map_err(|e| format!("write the inputs of a step: {e}"))
     }
 
     fn download(&mut self, name: &str, bytes: u64) -> Result<Vec<u8>> {
@@ -1071,24 +1450,228 @@ impl Engine {
         Ok(out)
     }
 
-    /// One decode step: `tok` at position `pos`; returns the arg-max of the next position.
-    pub(crate) fn step(&mut self, tok: i32, pos: u64) -> Result<i32> {
-        if pos >= self.model.plan.max_ctx {
-            return Err(format!("position {pos} is past the context of {}", self.model.plan.max_ctx));
-        }
-        let bucket = self.bucket(pos);
-        self.ensure(bucket)?;
-        self.upload("ids", &tok.to_le_bytes())?;
-        self.upload("cursor", &i32::try_from(pos).map_err(s)?.to_le_bytes())?;
+    /// Runs the graph uses `keys` as one submission.
+    fn run_steps(&mut self, keys: &[StepKey], what: &str) -> std::result::Result<(), Failed> {
+        self.run_uses(&keys.iter().map(|&k| (self.lane, k)).collect::<Vec<_>>(), what)
+    }
+
+    fn run_uses(&mut self, uses: &[StepUse], what: &str) -> std::result::Result<(), Failed> {
         self.owner.lease.before_program().map_err(s)?;
-        let session = self.session.as_mut().expect("an open engine has a session");
-        let step = &self.steps[&bucket];
-        let seq: Vec<&Ready> = step.programs.iter().collect();
         self.last_logits = None;
-        run(session, &seq, "ik2 step").map_err(|e| format!("step at {pos}: {e}"))?;
-        self.last_logits = step.logits;
-        let out = self.download(plan::READOUT, 4)?;
-        Ok(i32::from_le_bytes(out[..4].try_into().map_err(s)?))
+        self.ran += 1;
+        for k in uses {
+            self.steps.get_mut(k).ok_or("a step that is not prepared")?.used = self.ran;
+        }
+        let session = self.session.as_mut().expect("an open engine has a session");
+        let seq: Vec<&Ready> = uses.iter().flat_map(|k| &self.steps[k].programs).collect();
+        run(session, &seq, what).map_err(|e| e.at(what))
+    }
+
+    /// The first `n` picks of the last step, and the first `ids` tokens it read.
+    fn tokens(&mut self, n: usize, ids: usize) -> Result<(Vec<i32>, Vec<i32>)> {
+        let (picks, drafts) = (self.span(plan::READOUT)?, self.own(self.lane, "ids")?);
+        let gap = (drafts.address() - picks.address()) as usize;
+        if n * 4 > gap || 4 * ids as u64 > drafts.bytes() {
+            return Err(format!("no {n} picks behind {ids} tokens"));
+        }
+        let (hbm, off) = (self.hbm, picks.address() - self.hbm.address());
+        let bytes = if ids > 0 { gap + 4 * ids } else { 4 * n };
+        let raw = self.session().download_range(hbm, off, bytes as u64).map_err(|e| format!("read the tokens of a step: {e}"))?;
+        let words = |b: &[u8]| b.as_chunks::<4>().0.iter().map(|&b| i32::from_le_bytes(b)).collect();
+        Ok((words(&raw[..4 * n]), if ids > 0 { words(&raw[gap..]) } else { vec![] }))
+    }
+
+    /// One decode step: `tok` at position `pos`; returns the arg-max of the next position.
+    pub(crate) fn step(&mut self, tok: i32, pos: u64) -> std::result::Result<i32, Failed> {
+        if pos >= self.model.plan.max_ctx {
+            return Err(format!("position {pos} is past the context of {}", self.model.plan.max_ctx).into());
+        }
+        let nch = self.step_chunks(pos);
+        let one = StepKey::One(nch);
+        let mut keys = vec![one];
+        if self.follow && self.model.drafter.is_some() {
+            keys.push(StepKey::Context(1));
+        }
+        self.ensure(&keys)?;
+        let t = Instant::now();
+        self.upload(&[("ids", &[u64::try_from(tok).map_err(s)?]), ("cursor", &[pos])])?;
+        self.run_steps(&keys, "ik2 step").map_err(|e| e.at(format_args!("step at {pos}")))?;
+        (self.last_logits, self.markov) = (self.steps[&(self.lane, one)].logits, 0);
+        let tok = self.tokens(1, 0)?.0.first().copied();
+        self.took(1, nch, 1, t);
+        tok.ok_or_else(|| "a step without its token".into())
+    }
+
+    /// The drafts a step at position `pos` can check: none without a drafter or where the block
+    /// would leave the context.
+    // TODO(rusty-bends-overhaul): room(pos) > 0 => pos + room(pos) + 1 <= max_ctx.
+    pub(crate) fn drafts_at(&self, pos: u64) -> usize {
+        let block = self.model.drafter.as_ref().map_or(0, |g| g.c.block);
+        if block > 0 && pos + block <= self.model.plan.max_ctx { block as usize - 1 } else { 0 }
+    }
+
+    /// One drafting step: the drafter's block behind `tok` at position `pos`, the check of its first
+    /// `n` drafts and their context. The drafts, and the arg-max behind `tok` and every draft: row `i`'s
+    /// holds where the drafts before it were the picks of the rows before them. The caller says how
+    /// many rows it kept ([`Self::kept`]).
+    pub(crate) fn draft_step(&mut self, tok: i32, pos: u64, n: u64) -> std::result::Result<(Vec<i32>, Vec<i32>), Failed> {
+        let fits = (1..=self.drafts_at(pos) as u64).contains(&n);
+        let g = self.model.drafter.as_ref().filter(|_| fits).ok_or_else(|| format!("no {n} drafts at position {pos}"))?;
+        let words = Self::drafting_words(g, tok, pos, self.markov)?;
+        // (the experts have no pass of every width)
+        let rows = pieces::WIDTHS.into_iter().find(|&w| w > n).ok_or("no step that wide")?;
+        let nch = self.step_chunks(pos + rows - 1);
+        let keys = Self::drafting(nch, rows);
+        self.ensure(&keys)?;
+        let t = Instant::now();
+        self.upload(&words.each_ref().map(|(n, w)| (*n, w.as_slice())))?;
+        self.run_steps(&keys, "ik2 drafting step").map_err(|e| e.at(format_args!("drafting step at {pos}")))?;
+        self.last_logits = self.steps[&(self.lane, StepKey::Check(nch, rows))].logits;
+        let (picks, mut drafts) = self.tokens(n as usize + 1, n as usize + 1)?;
+        drafts.remove(0);
+        if let Some(t) = drafts.iter().find(|&&t| t < 0 || t as u64 >= self.model.d.vocab_out) {
+            return Err(format!("drafting step at {pos}: draft {t} outside the vocabulary").into());
+        }
+        self.markov = 0;
+        self.took(1, nch, rows, t);
+        Ok((drafts, picks))
+    }
+
+    /// A step of `rows` rows of each of `n` lanes over `nch` context chunks ran since `t`.
+    fn took(&mut self, n: usize, nch: u64, rows: u64, t: Instant) {
+        self.step_ms = t.elapsed().as_secs_f64() * 1e3;
+        self.pace.took(n, nch, rows, self.step_ms);
+    }
+
+    /// The drafts of a step at `pos` that the lane (`at`; `None`: the only one) takes alone, `room` at
+    /// most ([`Pace::drafts`]).
+    pub(super) fn choose(&self, at: Option<Place>, seen: Option<&WidthPolicy>, pos: u64, room: usize, left: usize) -> u64 {
+        self.pace.drafts(seen, room as u64, left, &|n| self.own_ready(at, pos, n))
+    }
+
+    /// The words the host writes for a drafting step at position `pos` behind `tok`, by name.
+    fn drafting_words(g: &MtpGeom, tok: i32, pos: u64, markov: u64) -> Result<[(&'static str, Vec<u64>); 4]> {
+        let seen = |windowed| mtp_ctx_seen(pos, g.c.window, windowed);
+        Ok([
+            ("cursor", vec![pos]),
+            ("mt_anchor", vec![u64::try_from(tok).map_err(s)?]),
+            ("mt_ctl", vec![pos, seen(false), seen(true), 0, 0, 0, 0, 0]),
+            ("mt_fidx", vec![markov; g.c.block as usize]),
+        ])
+    }
+
+    fn turn_uses(&self, turns: &[Turn], rows: u64) -> Vec<StepUse> {
+        let nch = turns.iter().map(|t| self.step_chunks(t.pos + rows - 1)).max().unwrap_or(1);
+        let set = turns.iter().fold(0, |set, t| set | 1 << t.lane);
+        let lane = |t: &Turn| Some(Place::Lane(t.lane));
+        let mut uses: Vec<StepUse> = turns.iter().filter(|t| t.drafts).map(|t| (lane(t), StepKey::Block(self.step_chunks(t.pos + rows - 1), rows))).collect();
+        if uses.len() > 1 {
+            uses = vec![(None, StepKey::Blocks(nch, rows, set))];
+        }
+        uses.push((None, StepKey::Lanes(nch, rows, set)));
+        uses.extend(turns.iter().zip((0..).step_by(rows as usize)).filter(|(t, _)| t.follow).map(|(t, at)| (lane(t), StepKey::Taps(rows, at))));
+        uses
+    }
+
+    /// Prepares the first `count` of the steps the lanes want ([`plan::wanted_steps`]) while there is room
+    /// for them and for the prompts' programs, until `stop` says that a request has come.
+    pub(super) fn prepare_lanes(&mut self, count: usize, stop: &mut dyn FnMut() -> bool) -> Result<()> {
+        // (one more of the largest has room beside it: requests bring steps of their own)
+        let prompts = if count > plan::CORE_STEPS { PROMPT_PAGES.saturating_sub(self.prompt.values().map(Step::pages).sum()) } else { 0 };
+        let room = 2 * LARGEST_STEP + prompts;
+        let (lanes, most) = (self.model.plan.lanes, self.most_rows());
+        for (nch, n, rows) in plan::wanted_steps(lanes, most, self.max_chunks).into_iter().take(count) {
+            for set in plan::sets(n, lanes) {
+                let own = (Some(Place::Lane(set.trailing_zeros() as usize)), if rows == 1 { StepKey::One(nch) } else { StepKey::Check(nch, rows) });
+                let at = if n == 1 { own } else { (None, StepKey::Lanes(nch, rows, set)) };
+                if self.steps.contains_key(&at) || self.session().free_command_pages() < room {
+                    continue;
+                }
+                if stop() {
+                    return Ok(());
+                }
+                self.ensure_uses(&[at])?;
+                if n > 1 && rows > 1 {
+                    self.ensure_uses(&[(None, StepKey::Blocks(nch, rows, set))])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the step of `rows` rows of each of `turns` is prepared, and the context chunks it reads.
+    pub(super) fn shared_ready(&self, turns: &[Turn], rows: u64) -> (bool, u64) {
+        let uses = self.turn_uses(turns, rows);
+        let step = uses.iter().find(|u| matches!(u.1, StepKey::Lanes(..)));
+        let nch = step.map_or(0, |u| if let StepKey::Lanes(nch, ..) = u.1 { nch } else { 0 });
+        (step.is_some_and(|u| self.steps.contains_key(u)), nch)
+    }
+
+    /// The same of a step at `pos` with `n` drafts that the lane takes alone.
+    pub(super) fn own_ready(&self, lane: Option<Place>, pos: u64, n: u64) -> (bool, u64) {
+        let rows = pieces::WIDTHS.into_iter().find(|&w| w > n).unwrap_or(1);
+        let nch = self.step_chunks(pos + rows - 1);
+        let key = if n == 0 { StepKey::One(nch) } else { StepKey::Check(nch, rows) };
+        (self.steps.contains_key(&(lane, key)), nch)
+    }
+
+    /// One step of `rows` rows of each of `turns`, in the order of their lanes: what each lane's rows
+    /// read behind its last token, and the picks behind all of them. Row `r` of lane `turns[i]` is row
+    /// `i * rows + r` of the step ([`Self::logits_of`]).
+    // TODO(rusty-bends-overhaul): every row lies inside the context, and the lanes rise.
+    pub(super) fn lanes_step(&mut self, turns: &[Turn], rows: u64) -> std::result::Result<Vec<(Vec<i32>, Vec<i32>)>, Failed> {
+        if turns.windows(2).any(|w| w[0].lane >= w[1].lane) || turns.iter().any(|t| t.pos + rows > self.model.plan.max_ctx || (t.drafts && self.drafts_at(t.pos) == 0)) {
+            return Err(format!("no shared step of {rows} rows for {turns:?}").into());
+        }
+        let uses = self.turn_uses(turns, rows);
+        self.ensure_uses(&uses)?;
+        let t0 = Instant::now();
+        let mut words: Vec<(Option<Place>, &str, Vec<u64>)> = vec![];
+        let joined = uses.iter().any(|u| matches!(u.1, StepKey::Blocks(..)));
+        for t in turns {
+            let lane = Some(Place::Lane(t.lane));
+            if t.drafts || joined {
+                let g = self.model.drafter.as_ref().ok_or("a load without a drafter")?;
+                // (a lane that drafts none has a part in the block all the same: its token, at a place
+                // every context has)
+                let (pos, markov) = if t.drafts { (t.pos, t.markov) } else { (1, 0) };
+                words.extend(Self::drafting_words(g, t.tok, pos, markov)?.map(|(n, w)| (lane, n, if n == "cursor" { vec![t.pos] } else { w })));
+            } else {
+                let mut ids = vec![0; rows as usize];
+                ids[0] = u64::try_from(t.tok).map_err(s)?;
+                words.extend([(lane, "ids", ids), (lane, "cursor", vec![t.pos])]);
+            }
+        }
+        self.upload_of(words.iter().map(|(lane, n, w)| (*lane, *n, w.as_slice())))?;
+        self.run_uses(&uses, "ik2 lanes step").map_err(|e| e.at(format_args!("shared step of {rows} rows")))?;
+        self.last_logits = uses.iter().find(|u| matches!(u.1, StepKey::Lanes(..))).and_then(|u| self.steps[u].logits);
+        // The picks and every lane's rows, in one transfer.
+        let picks = self.span(plan::READOUT)?;
+        let ids = turns.iter().map(|t| Ok((self.own(Some(Place::Lane(t.lane)), "ids")?.address() - picks.address()) as usize)).collect::<Result<Vec<_>>>()?;
+        let end = ids.last().ok_or("a step of no lanes")? + 4 * rows as usize;
+        let (hbm, off) = (self.hbm, picks.address() - self.hbm.address());
+        let raw = self.session().download_range(hbm, off, end as u64).map_err(|e| format!("read the tokens of a step: {e}"))?;
+        let read = |at: usize| -> Vec<i32> { raw[at..][..4 * rows as usize].as_chunks::<4>().0.iter().map(|&b| i32::from_le_bytes(b)).collect() };
+        let vocab = self.model.d.vocab_out;
+        let out = turns.iter().zip(ids).enumerate().map(|(i, (t, at))| {
+            let drafts = if t.drafts { read(at).split_off(1) } else { vec![] };
+            if let Some(x) = drafts.iter().find(|&&x| x < 0 || x as u64 >= vocab) {
+                return Err(format!("lane {} drafts {x}, outside the vocabulary", t.lane));
+            }
+            Ok((drafts, read(4 * i * rows as usize)))
+        });
+        let out = out.collect::<Result<Vec<_>>>()?;
+        if let Some(StepKey::Lanes(nch, ..)) = uses.iter().map(|u| u.1).find(|k| matches!(k, StepKey::Lanes(..))) {
+            self.took(turns.len(), nch, rows, t0);
+        }
+        Ok(out)
+    }
+
+    /// Of the last drafting step `rows` rows are part of the reply: the next block starts from the
+    /// last of them.
+    // TODO(rusty-bends-overhaul): the row is one the last pass wrote: 0 <= markov < its rows.
+    pub(crate) fn kept(&mut self, rows: usize) {
+        self.markov = (rows as u64).saturating_sub(1);
     }
 
     /// After a prompt, row `row` of every prompt row buffer and the head's logits, summarised
@@ -1131,10 +1714,10 @@ impl Engine {
         let names: Vec<(String, String, u64)> = self
             .dtypes
             .iter()
-            .filter(|(n, _)| !is_weight_name(n))
+            .filter(|(n, _)| plan::class(&self.model.d, n) != plan::Class::Weight)
             .map(|(n, t)| {
                 let b = self.model.plan.buffers.get(n).copied().unwrap_or(0);
-                let state = crate::engine::inkling2::is_kv_name(n) || crate::engine::inkling2::is_hist_name(n);
+                let state = matches!(plan::class(&self.model.d, n), plan::Class::Cache | plan::Class::Ring);
                 (n.clone(), t.clone(), if state { b.min(64 << 20) } else { b })
             })
             .collect();
@@ -1151,9 +1734,13 @@ impl Engine {
     /// Releases every program, drains and closes the session.
     pub(crate) fn close(&mut self) -> Result<()> {
         let Some(mut session) = self.session.take() else { return Ok(()) };
+        if self.verbose {
+            self.pace.steps().for_each(|line| eprintln!("[ik2-direct] {line}"));
+            eprintln!("[ik2-direct] {:.1} s of preparation", self.prepare_time.as_secs_f64());
+        }
         let mut first = None;
-        for (_, step) in std::mem::take(&mut self.steps).into_iter().chain(std::mem::take(&mut self.prompt).into_iter().map(|(_, v)| (0, v))) {
-            if let Err(e) = step.release(&mut session) {
+        for step in std::mem::take(&mut self.steps).into_values().chain(std::mem::take(&mut self.prompt).into_values()) {
+            if let Err(e) = step.release(&mut session, &mut self.routes) {
                 first.get_or_insert(e);
             }
         }
@@ -1172,4 +1759,3 @@ impl Drop for Engine {
         }
     }
 }
-

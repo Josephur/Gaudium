@@ -35,6 +35,16 @@ pub(super) const N_LAYERS: usize = 52;
 pub(super) const VOCAB: usize = 202_048;
 /// Padded to a multiple of 512 (395 * 512) for `Gemm::bf16_long_nk` and 256-lane softcap.
 pub(super) const VOCAB_PAD: u32 = 202_240;
+/// Columns of the vocabulary in one product of a readout. The walk of 16 rows or fewer takes as many in one go, so the
+/// products of the blocks read the weights as one product does, and the cap of a block runs beside the product of the next.
+pub(super) const HEAD_BLOCK: u32 = 32_768;
+pub(super) const HEAD_BLOCKS: usize = VOCAB_PAD.div_ceil(HEAD_BLOCK) as usize;
+/// The columns of block `j`.
+// TODO(rusty-bends-overhaul): the blocks cover the padded vocabulary once, each a multiple of 512 columns.
+pub(super) const fn head_columns(j: usize) -> u32 {
+    let left = VOCAB_PAD - j as u32 * HEAD_BLOCK;
+    if left < HEAD_BLOCK { left } else { HEAD_BLOCK }
+}
 pub(super) const SLIDING_WINDOW: u32 = 2048;
 /// Physical ring size for all sliding-window KV caches (39 target SWA layers +
 /// 5 DFlash2 drafter layers). Must be a multiple of 128 and >= SLIDING_WINDOW +
@@ -78,6 +88,10 @@ pub(super) const PF_M_ATTN: u32 = 16 * PF_SUB;
 pub(super) const PF_SWA_SUB: u32 = 64;
 pub(super) const PF_SWA_SUBS: usize = (PREFILL_ROWS / PF_SWA_SUB) as usize;
 pub(super) const PF_SWA_M_ATTN: u32 = 16 * PF_SWA_SUB;
+/// Blocks of columns the gate, up and activation of a prompt tile's MLP run in: the activation of one runs beside the products
+/// of the next, so that only the last one's holds up the down projection.
+pub(super) const PF_MLP_BLOCKS: usize = 3;
+pub(super) const PF_MLP_BLOCK: u32 = INTER / PF_MLP_BLOCKS as u32;
 /// Number of drafted tokens per 16-row DFlash2 block (row 0 = anchor, rows 1..16 = drafts).
 pub(super) const DRAFT_K: usize = (ROWS - 1) as usize;
 /// Target layers whose residual-stream outputs feed the DFlash2 drafter

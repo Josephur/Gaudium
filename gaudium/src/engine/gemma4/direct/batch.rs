@@ -28,7 +28,7 @@ use super::reuse::{self, rows, INTERVAL};
 use super::runtime::{set, Prepare, Resident, Result};
 use super::worker::{check_prompt, open_resident, METHODS};
 use crate::engine::direct_batch_pick::{HostRows, Lane};
-use crate::engine::direct_batch_worker::{request_widths, BatchLaneAdmit, BatchLaneServer, BatchLaneStepResult, LaneServer, Reply};
+use crate::engine::direct_batch_worker::{request_widths, BatchLaneAdmit, BatchLaneServer, LaneServer, Reply, Stepped};
 use crate::engine::direct_files::Files;
 use crate::engine::direct_host::{self, Copies, HostSide};
 use crate::engine::direct_lanes::{Ask, LaneEngine, LaneLoop, LanePace, LaneStage, Refused, StagePairs, Stride, Verified, Way};
@@ -567,9 +567,20 @@ impl LaneEngine for Engine {
         self.pace.begins(lane);
         request.params.max_new = request.params.max_new.min((ctx - prompt.len()) as u64);
         if let Some(st) = &mut self.steer {
-            let dose = st.take_next(lane);
-            let (clean, mark) = self.resident.steer_set_lane(lane, dose)?;
-            st.set_started(lane, clean, mark);
+            match st.take_next_start(lane) {
+                crate::engine::direct_steer::SteerStart::Fixed(dose) => {
+                    let (clean, mark) = self.resident.steer_set_lane(lane, dose)?;
+                    st.set_started(lane, clean, mark);
+                }
+                crate::engine::direct_steer::SteerStart::Auto { reading, verdict_row } => {
+                    if let Err(why) = self.resident.check_auto_verdict_row(prompt.len(), verdict_row) {
+                        st.clear_pending(lane);
+                        return Err(Refused(why).into());
+                    }
+                    let _ = self.resident.steer_set_lane(lane, 0.0)?;
+                    st.set_auto_probe(lane, reading, verdict_row);
+                }
+            }
         }
         Ok(())
     }
@@ -713,7 +724,7 @@ impl LaneEngine for Engine {
     }
 
     fn resume(&mut self, lane: usize, from: usize, rows: usize, slot: usize) -> Result<()> {
-        self.staged(|s, r| s.resume(&mut r.session, lane, from, rows, slot))?;
+        self.staged(|s, r| s.resume(&mut r.session, lane, from, rows, slot, 0))?;
         self.owner.cached(lane, rows);
         Ok(())
     }
@@ -838,6 +849,25 @@ impl LaneEngine for Engine {
         self.check_steer_fault()
     }
 
+    fn auto_probe_row(&self, lane: usize) -> Option<usize> {
+        self.steer.as_ref().and_then(|st| st.auto_probe_row(lane))
+    }
+
+    fn resolve_auto_verdict(&mut self, lane: usize, _from_tile: Option<(usize, usize)>) -> Result<bool> {
+        let Some((reading, vrow)) = self.steer.as_mut().and_then(|st| st.take_auto_probe(lane)) else {
+            return Ok(false);
+        };
+        let (verdict, clean, mark) = self.resident.steer_eval_auto_lane(lane, reading, vrow)?;
+        if verdict.armed && verdict.dose != 0.0 {
+            if let Some(st) = &mut self.steer {
+                st.set_started(lane, clean, mark);
+            }
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     fn lanes_stepped(&mut self) {
         self.owner.completed();
     }
@@ -949,6 +979,14 @@ impl LaneServer for Server {
         st.set_next(lane, dose)
     }
 
+    fn set_steer_auto_next(&mut self, lane: usize, reading: Option<usize>, verdict_row: usize) -> Reply<()> {
+        self.engine.check_steer_fault().map_err(|e| e.to_string())?;
+        let Some(st) = &mut self.engine.steer else {
+            return Ok(());
+        };
+        st.set_next_start(lane, crate::engine::direct_steer::SteerStart::Auto { reading, verdict_row })
+    }
+
     fn set_steer_dose_live(&mut self, lane: usize, dose: f32) -> Reply<()> {
         self.engine.check_steer_fault().map_err(|e| e.to_string())?;
         let Some(st) = &mut self.engine.steer else {
@@ -978,8 +1016,8 @@ impl LaneServer for Server {
         self.lanes.clear(&mut self.engine);
     }
 
-    fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, cancels: &[usize], host: HostRows<'_>) -> Reply<BatchLaneStepResult> {
-        self.lanes.step(&mut self.engine, admits, cancels, host).map_err(|e| e.to_string())
+    fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, cancels: &[usize], host: HostRows<'_>) -> Stepped {
+        Ok(self.lanes.step(&mut self.engine, admits, cancels, host)?)
     }
 }
 
@@ -1486,5 +1524,16 @@ mod tests {
                 assert_eq!(sst.spans.doses.address(), ls.plain_doses.address() + i as u64 * DOSE_CELL_BYTES);
             }
         }
+    }
+
+    #[test]
+    fn tail_layer_back_gt_zero_refuses_only_that_lane_before_device_work() {
+        // Shared-KV tail layer 17 >= prompt_layers 15: back == 0 (vrow == len - 1) is accepted;
+        // back == 1 (vrow == len - 2) is rejected before any device work.
+        assert!(Resident::check_auto_verdict_row_for(17, 15, 64, 63).is_ok());
+        let err = Resident::check_auto_verdict_row_for(17, 15, 64, 62).unwrap_err();
+        assert!(err.contains("shared-KV tail layer 17"), "unexpected error: {err}");
+        // Pre-tail layer 10 < prompt_layers 15 allows back > 0.
+        assert!(Resident::check_auto_verdict_row_for(10, 15, 64, 62).is_ok());
     }
 }

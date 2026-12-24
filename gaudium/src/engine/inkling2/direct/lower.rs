@@ -9,7 +9,7 @@
 //! | `gemm`, BF16 result | the shared packed walk over the weight as the checkpoint has it ([`crate::engine::direct_dense`]); a weight of a size it does not take is uploaded once as `[K, N]` and read by one `Gemm::bf16` per row block |
 //! | `batch_gemm`, F32 result | `Fp32Gemm`s of up to 512 rows per batch member, B as `[N, K]` or `[K, N]` as the node reads it |
 //! | `gaudium_ik_experts` | the shared routed pass ([`crate::engine::direct_experts::pieces`]) |
-//! | `gaudium_ik_*`, `gaudium_ga_rmsnorm`, `gather_fwd_bf16` | the pinned TPC text the glue would pick ([`super::kernels::lower`]) |
+//! | `gaudium_ik_*`, `gaudium_ga_rmsnorm`, `gather_fwd_bf16`, `add_fwd_bf16`, `concat` | the pinned TPC text the glue would pick ([`super::kernels::lower`]) |
 //!
 //! Anything else is refused by name, so a graph change that Direct cannot run fails here, on the
 //! host, before any device work.
@@ -148,15 +148,73 @@ impl Experts {
     }
 }
 
-/// One operand of an operation: the first `bytes` of a buffer, with the node's dims (a reshaped
-/// view keeps its own dims and its buffer's address; a persistent buffer may be larger than one
-/// graph's view of it).
+/// One operand of an operation: `bytes` of a buffer from `offset` on, with the node's dims (a reshaped
+/// view keeps its own dims and its buffer's address; a part of a tensor lies inside it; a persistent
+/// buffer may be larger than one graph's view of it).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Operand {
     pub buffer: usize,
+    pub offset: u64,
     pub dims: Vec<u64>,
     pub bytes: u64,
     pub dtype: Ty,
+}
+
+impl Operand {
+    /// Whether the two share a byte.
+    pub(crate) fn meets(&self, o: &Self) -> bool {
+        self.buffer == o.buffer && self.offset < o.offset + o.bytes && o.offset < self.offset + self.bytes
+    }
+}
+
+/// Where every tensor of a graph lies: in the buffer of another one from a byte on, or in its own.
+#[derive(Default)]
+struct Views {
+    /// A tensor's holder and its byte there.
+    inside: BTreeMap<usize, (usize, u64)>,
+    /// Name, bytes, and whether another graph knows it.
+    info: BTreeMap<usize, (String, u64, bool)>,
+}
+
+impl Views {
+    fn find(&self, x: usize) -> (usize, u64) {
+        let (mut at, mut offset) = (x, 0);
+        while let Some(&(holder, o)) = self.inside.get(&at) {
+            (at, offset) = (holder, offset + o);
+        }
+        (at, offset)
+    }
+
+    /// Tensor `part` is the bytes of `whole` from `offset` on.
+    // TODO(rusty-bends-overhaul): a tensor another graph knows is never moved, and every view lies
+    // inside its buffer.
+    fn put(&mut self, node: &str, whole: usize, part: usize, offset: u64) -> Result<(), String> {
+        let ((w, at), (p, inner)) = (self.find(whole), self.find(part));
+        let at = at + offset;
+        if w == p {
+            return if at == inner { Ok(()) } else { Err(format!("{node}: a view of its own buffer at another place")) };
+        }
+        let free = |x: usize| !self.info[&x].2;
+        let bytes = |x: usize| self.info[&x].1;
+        if inner == 0 && free(p) && at + bytes(p) <= bytes(w) {
+            self.inside.insert(p, (w, at));
+        } else if at == 0 && free(w) && inner + bytes(w) <= bytes(p) {
+            self.inside.insert(w, (p, inner));
+        } else {
+            return Err(format!("{node}: a view between two persistent tensors, or past its buffer"));
+        }
+        Ok(())
+    }
+}
+
+/// Whether a node only names other parts of a buffer. Rows put together from tensors another graph
+/// knows are copied.
+fn is_view(n: &crate::synapse::graph::NodeIoView<'_>) -> bool {
+    match n.guid {
+        "reshape" | "split" => true,
+        "concat" => n.inputs.iter().all(|v| !v.persistent),
+        _ => false,
+    }
 }
 
 /// One Direct operation: its work and its operands, inputs first.
@@ -226,14 +284,16 @@ fn matrix(n: &NodeIoView<'_>, attrs: &[u8]) -> Result<(Matrix, bool), String> {
         Ty::Bf16 => false,
         t => return Err(format!("{}: product result {t:?}", n.name)),
     };
-    let parts = slices(k).ok_or_else(|| format!("{}: reduction {k} has no MME split", n.name))?;
+    // The packed walks reduce over more than one product's longest K themselves.
+    let packed = batches == 1 && direct_dense::fits(u32of(k, "reduction")?, u32of(wn, "columns")?);
+    let whole = packed && !f32_out && tb;
+    let parts = if whole { 1 } else { slices(k).ok_or_else(|| format!("{}: reduction {k} has no MME split", n.name))? };
     if parts > 1 && (f32_out || batches != 1 || (m * wn) % 128 != 0) {
         return Err(format!("{}: a split reduction needs one BF16 result of whole 128-element blocks", n.name));
     }
     let mut layout = if tb { BLayout::Nk } else { BLayout::Kn };
     // A BF16 result takes `[N, K]` where the packed walks do; a weight of other sizes is stored
     // `[K, N]` instead.
-    let packed = batches == 1 && direct_dense::fits(u32of(k, "reduction")?, u32of(wn, "columns")?);
     let transpose = !f32_out && tb && parts == 1 && !packed;
     if transpose {
         if !w.persistent || batches != 1 {
@@ -264,57 +324,54 @@ pub(crate) fn lower(g: &GraphBuilder) -> Result<Lowered, String> {
 pub(crate) fn lower_with(g: &GraphBuilder, transient: &dyn Fn(&str) -> bool) -> Result<Lowered, String> {
     let nodes = g.node_io_views();
     let deps = g.direct_dependencies()?;
-    // Union reshaped views into their buffer; a persistent tensor names the buffer.
-    let mut parent: BTreeMap<usize, usize> = BTreeMap::new();
-    fn find(p: &BTreeMap<usize, usize>, mut x: usize) -> usize {
-        while let Some(&q) = p.get(&x) {
-            x = q;
-        }
-        x
-    }
-    let mut info: BTreeMap<usize, (String, u64, bool)> = BTreeMap::new();
+    // Reshaped tensors, and the rows a tensor is split into or put together from, lie in one buffer;
+    // a persistent tensor names it.
+    let mut views = Views::default();
     for n in &nodes {
         for v in n.inputs.iter().chain(&n.outputs) {
-            info.entry(v.id).or_insert_with(|| (v.name.to_string(), v.bytes, v.persistent && !transient(v.name)));
+            views.info.entry(v.id).or_insert_with(|| (v.name.to_string(), v.bytes, v.persistent && !transient(v.name)));
         }
     }
-    for n in nodes.iter().filter(|n| n.guid == "reshape") {
-        let ([x], [y]) = (n.inputs.as_slice(), n.outputs.as_slice()) else {
-            return Err(format!("{}: reshape arity", n.name));
+    for (j, n) in nodes.iter().enumerate().filter(|(_, n)| is_view(n)) {
+        let (whole, parts) = match (n.guid, n.inputs.as_slice(), n.outputs.as_slice()) {
+            ("concat", parts, [y]) => (y, parts),
+            ("reshape" | "split", [x], parts) => (x, parts),
+            _ => return Err(format!("{}: {} arity", n.name, n.guid)),
         };
-        if x.bytes != y.bytes {
-            return Err(format!("{}: reshape changes the bytes", n.name));
+        // (rows that follow one another are whole parts of the last dim)
+        let axis = words(g.node_attributes(NodeId(j))).first().copied().unwrap_or(0) as usize;
+        if n.guid != "reshape" && whole.dims.iter().skip(axis + 1).any(|&d| d != 1) {
+            return Err(format!("{}: parts that are not contiguous", n.name));
         }
-        let (rx, ry) = (find(&parent, x.id), find(&parent, y.id));
-        if rx == ry {
-            continue;
+        if parts.iter().map(|p| p.bytes).sum::<u64>() != whole.bytes {
+            return Err(format!("{}: {} changes the bytes", n.name, n.guid));
         }
-        let (px, py) = (info[&rx].2, info[&ry].2);
-        if px && py {
-            return Err(format!("{}: reshape between two persistent tensors", n.name));
-        }
-        if py {
-            parent.insert(rx, ry);
-        } else {
-            parent.insert(ry, rx);
+        let mut at = 0;
+        for p in parts {
+            views.put(n.name, whole.id, p.id, at)?;
+            at += p.bytes;
         }
     }
     let mut index: BTreeMap<usize, usize> = BTreeMap::new();
     let mut out = Lowered::default();
-    let mut buffer = |id: usize, out: &mut Lowered| -> usize {
-        let r = find(&parent, id);
-        *index.entry(r).or_insert_with(|| {
-            let (name, bytes, persistent) = info[&r].clone();
+    let mut buffer = |id: usize, out: &mut Lowered| -> (usize, u64) {
+        let (r, offset) = views.find(id);
+        let at = *index.entry(r).or_insert_with(|| {
+            let (name, bytes, persistent) = views.info[&r].clone();
             out.buffers.push(Buffer { name, bytes, persistent });
             out.buffers.len() - 1
-        })
+        });
+        (at, offset)
     };
     let mut op_of = vec![None; nodes.len()];
     for (j, n) in nodes.iter().enumerate() {
-        if n.guid == "reshape" {
+        if is_view(n) {
             continue;
         }
         let attrs = g.node_attributes(NodeId(j));
+        // Some texts take their tensors as one row each, whatever the dims.
+        let flat = kernels::flat(n.guid, &words(attrs));
+        let dims = |v: &crate::synapse::graph::TensorView<'_>| if flat { vec![v.dims.iter().product()] } else { v.dims.to_vec() };
         let work = match n.guid {
             "gemm" | "batch_gemm" => {
                 let (m, transpose) = matrix(n, attrs)?;
@@ -325,17 +382,15 @@ pub(crate) fn lower_with(g: &GraphBuilder, transient: &dyn Fn(&str) -> bool) -> 
             }
             crate::engine::inkling2::IK_EXPERTS => Work::Experts(Experts::of(n, &words(attrs))?),
             guid => {
-                let view = |v: &crate::synapse::graph::TensorView<'_>| View { dims: v.dims.to_vec(), dtype: v.dtype };
+                let view = |v: &crate::synapse::graph::TensorView<'_>| View { dims: dims(v), dtype: v.dtype };
                 let ins: Vec<View> = n.inputs.iter().map(view).collect();
                 let outs: Vec<View> = n.outputs.iter().map(view).collect();
                 Work::Tpc(kernels::lower(guid, &ins, &outs, &words(attrs)).map_err(|e| format!("{}: {e}", n.name))?)
             }
         };
-        let mut operand = |v: &crate::synapse::graph::TensorView<'_>| Operand {
-            buffer: buffer(v.id, &mut out),
-            dims: v.dims.to_vec(),
-            bytes: v.bytes,
-            dtype: v.dtype,
+        let mut operand = |v: &crate::synapse::graph::TensorView<'_>| {
+            let (buffer, offset) = buffer(v.id, &mut out);
+            Operand { buffer, offset, dims: dims(v), bytes: v.bytes, dtype: v.dtype }
         };
         let inputs: Vec<Operand> = n.inputs.iter().map(&mut operand).collect();
         let outputs: Vec<Operand> = n.outputs.iter().map(&mut operand).collect();
@@ -359,6 +414,7 @@ pub(crate) fn lower_with(g: &GraphBuilder, transient: &dyn Fn(&str) -> bool) -> 
                 let len = u64::from(m.m) * u64::from(m.n);
                 let parts = Operand {
                     buffer: out.buffers.len(),
+                    offset: 0,
                     dims: vec![len, u64::from(m.slices)],
                     bytes: 4 * len * u64::from(m.slices),
                     dtype: Ty::Float,
@@ -379,7 +435,7 @@ pub(crate) fn lower_with(g: &GraphBuilder, transient: &dyn Fn(&str) -> bool) -> 
     for &(a, b) in deps {
         match (op_of[a.0], op_of[b.0]) {
             (Some(x), Some(y)) => out.control.push((x, y)),
-            _ => return Err("a control edge names a reshape".into()),
+            _ => return Err("a control edge names a view".into()),
         }
     }
     let both: BTreeSet<_> = out
@@ -432,8 +488,11 @@ pub(crate) fn products(p: Matrix, a: Span, b: Span, c: Span) -> Result<Vec<Opera
                 continue;
             }
         } else if parts == 1 && p.b == BLayout::Nk {
-            let g = direct_dense::bf16_nk_by(direct_dense::ROUTED_COLUMNS, p.m, p.k, p.n, [xa, wb, yc]);
-            ops.push(Operation::Gemm(g.map_err(e)?));
+            for (first, rows) in direct_dense::row_blocks(p.m) {
+                let part = |s: Span, row: u64| sub(s, u64::from(first) * row, u64::from(rows) * row);
+                let g = direct_dense::bf16_nk_by(direct_dense::ROUTED_COLUMNS, rows, p.k, p.n, [part(xa, 2 * k)?, wb, part(yc, 2 * n)?]);
+                ops.push(Operation::Gemm(g.map_err(e)?));
+            }
             continue;
         }
         for part in 0..parts {

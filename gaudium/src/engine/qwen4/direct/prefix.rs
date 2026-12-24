@@ -18,12 +18,18 @@ use std::{
 };
 
 const MAGIC: &[u8; 8] = b"GQ4PF01\0";
+/// The mark of a file with the chunk states of Direct. Wave keeps the recurrence in another form,
+/// so neither engine finds a file of the other.
+const CHUNK_MAGIC: &[u8; 8] = b"GQ4PF02\0";
 pub(in super::super) const RESIDUAL: &str = "L39_R_out";
 const LAST_BYTES: usize = 4 * 2048 * 2;
 
 #[derive(Clone, Copy)]
 enum Kind {
+    /// A state with two sides, of which a step reads one and writes the other.
     State,
+    /// The chunk state of the recurrence, updated in place: all of it.
+    Chunk,
     Last,
     K,
     V,
@@ -48,7 +54,7 @@ impl Field {
     /// Number of heads, per-head allocation, live rows and row width in bytes.
     fn geometry(&self, prompt: usize) -> (usize, usize, usize, usize) {
         let (heads, rows, width) = match self.kind {
-            Kind::State | Kind::Last => (1, 1, self.bytes),
+            Kind::State | Kind::Chunk | Kind::Last => (1, 1, self.bytes),
             Kind::K | Kind::V => (2, prompt, 512),
             Kind::Index => (1, prompt, 256),
             Kind::Block => (1, prompt / 4, 256),
@@ -109,7 +115,7 @@ impl Field {
     }
 
     fn validate(&self, raw: &[u8]) -> Result<()> {
-        if matches!(self.kind, Kind::State) {
+        if matches!(self.kind, Kind::State | Kind::Chunk) {
             if raw
                 .as_chunks::<4>()
                 .0
@@ -169,6 +175,7 @@ fn identity(dir: &Path) -> Result<Sha256> {
 pub(in super::super) struct Archive {
     dir: PathBuf,
     checkpoint: Sha256,
+    magic: &'static [u8; 8],
     fields: Vec<Field>,
 }
 
@@ -242,6 +249,7 @@ impl Archive {
                 Kind::State => {
                     f.name.strip_suffix("_in").and_then(|k| plan.pairs.get(k)) == Some(&bytes)
                 }
+                Kind::Chunk => plan.states.get(&f.name) == Some(&bytes),
                 _ => plan.kv.get(&f.name) == Some(&bytes),
             };
             if !fits {
@@ -351,9 +359,11 @@ impl Archive {
     ) -> Result<Self> {
         let mut p = Q4Plan::default();
         p.add_model_graph(graph);
-        if p.pairs.len() != 61 || p.kv.len() != 40 {
-            return Err("unexpected prefill state layout".into());
-        }
+        let magic = match (p.pairs.len(), p.states.len(), p.kv.len()) {
+            (61, 0, 40) => MAGIC,
+            (31, 90, 40) => CHUNK_MAGIC,
+            _ => return Err("unexpected prefill state layout".into()),
+        };
         let mut fields = vec![Field {
             name: RESIDUAL.into(),
             kind: Kind::Last,
@@ -374,6 +384,18 @@ impl Archive {
                 kind: Kind::State,
                 bytes: bytes as usize,
             });
+        }
+        for (name, bytes) in p.states {
+            let expected = match name.rsplit('_').next() {
+                Some("gs") => 4_194_304,
+                Some("gk") => 2_097_152,
+                Some("gd") => 3_145_728,
+                _ => return Err(format!("unsupported state {name}").into()),
+            };
+            if bytes != expected {
+                return Err(format!("unexpected state extent {name}").into());
+            }
+            fields.push(Field { name, kind: Kind::Chunk, bytes: bytes as usize });
         }
         for (name, bytes) in p.kv {
             let (kind, expected) = match name.rsplit('_').next() {
@@ -401,6 +423,7 @@ impl Archive {
         Ok(Self {
             dir: dir.to_owned(),
             checkpoint,
+            magic,
             fields,
         })
     }
@@ -416,7 +439,7 @@ impl Archive {
         for id in prompt {
             key.update(&id.to_le_bytes());
         }
-        let mut header = MAGIC.to_vec();
+        let mut header = self.magic.to_vec();
         header.extend_from_slice(&key.finalize());
         let path = self.dir.join(sha256_hex(&header));
         let size = self
@@ -470,7 +493,7 @@ impl Archive {
             })?;
             f.validate(&data[start..])?;
         }
-        if data.len() != MAGIC.len() + 32 + size {
+        if data.len() != self.magic.len() + 32 + size {
             return Err("incomplete prefill export".into());
         }
         let mut digest = Sha256::new();
@@ -499,7 +522,7 @@ impl Archive {
         let (path, header, size) = self.layout(prompt)?;
         let expected = header.len() + size + 32;
         let file = File::open(path)
-            .map_err(|e| format!("open prefill for this checkpoint and prompt: {e}"))?;
+            .map_err(|e| format!("open prefill of this engine for this checkpoint and prompt: {e}"))?;
         let md = file.metadata()?;
         if !md.is_file() || md.len() != expected as u64 {
             return Err("wrong prefill archive extent".into());

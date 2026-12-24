@@ -13,6 +13,13 @@
 //  out4 cs_ckpt f32 {10240, 3, T}: the conv state after each row (for rollback to an accepted prefix)
 //  scalar: T, flags (bit0: add conv bias, bit1: write cs_ckpt, bit4: skip the cs_out store, bit7: k and q into out0 as kq {128, 2T, HV, 1})
 //  Built twice: plain, and -DSLOT with cs_in {10240, 3, NS} + int32 `slot` input (conv state read from slot slot[0]).
+// The operands of the recurrence of gdn_grid.h: -DGDN_JOINT below, and -DGDN_GRID for the row-major steps. Its k and q lie on that grid.
+#if defined(GDN_JOINT) || defined(GDN_GRID)
+#include "gdn_grid.h"
+#define UNIT(y, r) grid_product(y, r)
+#else
+#define UNIT(y, r) ((y) * (r))
+#endif
 #define WRA MkWrA(0b11, 0b11, 0b11, 0b11)
 #define MOVDG_ALL(a, s0, s1, s2, s3, inc) v_f32_mov_dual_group_all_b((a), 0xFFFFFFFF, s0, s1, s2, s3, WRA, (inc))
 
@@ -30,7 +37,7 @@ static inline float64 silu(float64 x) { return x * v_sigmoid_f32(x); }
 
 // Direct prompt products consume [chunk, head, 64, 128] in row-major order.
 // Every other consumer retains the existing [time, head, 128] layout.
-#ifdef GDN_BATCHED
+#if defined(GDN_BATCHED) || defined(GDN_JOINT)
 #define PREP_COORD(h, t) {0, (t) & 63, (h), (t) >> 6, 0}
 #define PREP_HEAD 2
 #else
@@ -71,7 +78,7 @@ __local__ float64 YV[32];   // 16 rows: a kernel that uses special functions has
             float64 ss = REDUCE64(ya * ya + yb * yb, P8, P4, P2, P1); \
             float64 r = v_rsqrt_f32(ss + eps); \
             if (kind == 0) r = r * qscale; \
-            ya = ya * r; yb = yb * r; \
+            ya = UNIT(ya, r); yb = UNIT(yb, r); \
             if (flags & 128) {   /* feature/verify-mme: q is kq {128, 2T, HV, 1}, row T_ = k, row T + T_ = q (the MME operand layout); k is not written */ \
                 int5 oc = {0, (kind == 0) ? T + (T_) : (T_), GDN_REP * head, 0, 0}; \
                 for (int rep = 0; rep < GDN_REP; ++rep) { oc[2] = GDN_REP * head + rep; oc[0] = 0; v_f32_st_tnsr(oc, q, ya); oc[0] = 64; v_f32_st_tnsr(oc, q, yb); } \
@@ -84,10 +91,11 @@ __local__ float64 YV[32];   // 16 rows: a kernel that uses special functions has
                 } \
             } \
         } while (0)
-#ifdef WIDE_ROWS
-// PREP_NORM of four rows: every norm first, then every store. KIND 0 = q, 1 = k. Same operations per element, bit-identical.
+#ifdef GDN_JOINT
+// PREP_NORM of four rows of the joint operands: every norm first, then every store. KIND 0 = q, 1 = k. Same operations per element, bit-identical.
+#define NORM_PUT(out, h, rows) { int5 oc = {0, (rows) + ((t + i) & 63), (h), (t + i) >> 6, 0}; v_f32_st_tnsr(oc, out, a[i]); oc[0] = 64; v_f32_st_tnsr(oc, out, b[i]); }
 template <int KIND>
-static inline void prep_norm4(tensor out, int head, int t, uchar256 P8, uchar256 P4, uchar256 P2, uchar256 P1)
+static inline void prep_norm4(tensor kq, tensor kqh, tensor kh, int head, int t, uchar256 P8, uchar256 P4, uchar256 P2, uchar256 P1)
 {
     float64 a[4], b[4];
     #pragma unroll
@@ -96,18 +104,15 @@ static inline void prep_norm4(tensor out, int head, int t, uchar256 P8, uchar256
         const float64 ss = REDUCE64(ya * ya + yb * yb, P8, P4, P2, P1);
         float64 r = v_rsqrt_f32(ss + 1e-6f);
         if (KIND == 0) r = r * 0.08838834764831845f;
-        a[i] = ya * r;
-        b[i] = yb * r;
+        a[i] = UNIT(ya, r);
+        b[i] = UNIT(yb, r);
     }
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         #pragma unroll
-        for (int rep = 0; rep < GDN_REP; ++rep) {
-            int5 oc = PREP_COORD(GDN_REP * head, t + i);
-            oc[PREP_HEAD] = GDN_REP * head + rep;
-            v_f32_st_tnsr(oc, out, a[i]); oc[0] = 64;
-            v_f32_st_tnsr(oc, out, b[i]);
-        }
+        for (int rep = 0; rep < GDN_REP; ++rep) NORM_PUT(kq, GDN_REP * head + rep, KIND == 0 ? 64 : 0)
+        NORM_PUT(kqh, head, KIND == 0 ? 64 : 0)
+        if (KIND == 1) NORM_PUT(kh, head, 0)
     }
 }
 #endif
@@ -118,6 +123,10 @@ static inline void prep_norm4(tensor out, int head, int t, uchar256 P8, uchar256
 // vector store is not coherent on the TPC; an earlier reload from cs_ckpt[.., p] gave timing-dependent leaf rows).
 __local__ int PAR[32];
 void main(tensor qkvz, tensor conv_w, tensor cs_in, tensor conv_b, tensor slot, tensor parent, tensor q, tensor k, tensor v, tensor cs_out, tensor cs_ckpt, int T, int flags)
+#elif defined(GDN_JOINT)
+// -DGDN_JOINT (with SLOT): the operands of gdn_chunks_gaudi2.c, for a tile of n whole chunks, every row of it valid. kq {128, 128, HV, n} has the 64 k
+// rows of a chunk, then its q rows; kqh {128, 128, HK, n} the same per key head, kh {128, 64, HK, n} its k rows alone. v {128, 64, HV, n}.
+void main(tensor qkvz, tensor conv_w, tensor cs_in, tensor conv_b, tensor slot, tensor kq, tensor kqh, tensor kh, tensor v, tensor cs_out, int T, int flags)
 #elif defined(SLOT)
 void main(tensor qkvz, tensor conv_w, tensor cs_in, tensor conv_b, tensor slot, tensor q, tensor k, tensor v, tensor cs_out, tensor cs_ckpt, int T, int flags)
 #else
@@ -125,6 +134,9 @@ void main(tensor qkvz, tensor conv_w, tensor cs_in, tensor conv_b, tensor q, ten
 #endif
 {
     const int5 idx = get_index_space_offset();
+#ifdef GDN_JOINT
+    const tensor cs_ckpt = cs_out;                  // (PREP_ROWS writes no checkpoint)
+#endif
 #if defined(SLOT) || defined(TREE)
     const int5 zc = {0, 0, 0, 0, 0};
     const int slot_in = s_i32_ld_g(gen_addr(zc, slot));
@@ -197,9 +209,9 @@ void main(tensor qkvz, tensor conv_w, tensor cs_in, tensor conv_b, tensor q, ten
 #pragma nounroll
         for (int u = u0; u < u1 && kind != 2; ++u) PREP_NORM(u);
         }
-#elif defined(WIDE_ROWS)
+#elif defined(GDN_JOINT)
         // One loop per kind of block, without the checkpoint and kq paths (no wide step takes them), so that the rows of a loop
-        // interleave. `kind` and `flags` of PREP_ROW and PREP_NORM are constants here.
+        // interleave. `kind` and `flags` of PREP_ROW are constants here.
 #define PREP_ROWS(KIND_) do { \
             const int kind = KIND_, flags = 0; \
             for (int t0 = 0; t0 < Te; t0 += 16) { const int t1 = t0 + 16 < Te ? t0 + 16 : Te; \
@@ -209,9 +221,7 @@ void main(tensor qkvz, tensor conv_w, tensor cs_in, tensor conv_b, tensor q, ten
                     x3a = x2a; x3b = x2b; x2a = x1a; x2b = x1b; x1a = xf.v1; x1b = xf.v2; \
                 } \
                 if (kind != 2) { \
-                    int t = t0; \
-                    for (; t + 4 <= t1; t += 4) prep_norm4<KIND_>((KIND_) == 0 ? q : k, head, t, P8, P4, P2, P1); \
-                    for (; t < t1; ++t) PREP_NORM(t); \
+                    for (int t = t0; t < t1; t += 4) prep_norm4<KIND_>(kq, kqh, kh, head, t, P8, P4, P2, P1); \
                 } \
             } \
         } while (0)

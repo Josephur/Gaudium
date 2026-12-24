@@ -39,6 +39,19 @@ const fn repeats(m: u32, k: u32, n: u32, el: u32) -> bool {
 /// Most rows of the panel walk.
 const PANEL_ROWS: u32 = 1024;
 
+/// `m` rows as blocks `(first, rows)` the packed walks take: whole panels of at most
+/// [`PANEL_ROWS`] rows, then the rows past the last one.
+// TODO(rusty-bends-overhaul): the blocks partition 0..m in order.
+pub(crate) fn row_blocks(m: u32) -> impl Iterator<Item = (u32, u32)> {
+    let mut first = 0;
+    std::iter::from_fn(move || {
+        let left = m - first;
+        let rows = if left < 256 { left } else { (left / 256 * 256).min(PANEL_ROWS) };
+        first += rows;
+        (rows > 0).then_some((first - rows, rows))
+    })
+}
+
 /// Whether `m` rows take the panel walk.
 pub(crate) const fn panel(m: u32) -> bool {
     m >= 256 && m <= PANEL_ROWS && m.is_multiple_of(256)
@@ -121,13 +134,10 @@ pub(crate) fn fp8_scores(m: u32, k: u32, n: u32, [a, b, c]: [Span; 3]) -> Result
             return Ok(vec![g]);
         }
     }
-    let (mut out, mut first) = (Vec::new(), 0);
-    while first < m {
-        let left = m - first;
-        let rows = if left < 256 { left } else { (left / 256 * 256).min(PANEL_ROWS) };
+    let mut out = Vec::new();
+    for (first, rows) in row_blocks(m) {
         let part = |s: Span, row: u64| s.subspan(u64::from(first) * row, u64::from(rows) * row).map_err(|_| LayoutError::Capacity);
         out.push(fp8_nk(rows, k, n, [part(a, row_a)?, b, part(c, row_c)?])?);
-        first += rows;
     }
     Ok(out)
 }

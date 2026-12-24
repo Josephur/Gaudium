@@ -1,7 +1,10 @@
 //! `--ik2-direct-batch`: standalone Direct Inkling 2 generation from JSONL requests, one lane,
 //! greedy. The prompt is read in prompt tiles; `--step-prompt` runs it through the decode step one
-//! position at a time instead (a check of the step against a reference).
+//! position at a time instead (a check of the step against a reference). `--draft` writes with the
+//! checkpoint's block drafter, `--draft-check` every request without it and then with it, and fails
+//! unless both write the same tokens; `--draft-k` names the draft counts a step may take.
 
+use super::draft;
 use super::runtime::{checkpoint, describe, experts, weights, Engine, Options};
 use crate::engine::fp8_graph::WeightPrecision;
 use crate::engine::direct_owner::command::{prompt, Replies};
@@ -19,7 +22,8 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
 fn run(args: &[String]) -> Result<(), String> {
     let (mut model, mut kernels, mut h6, mut prompts, mut out) = (None, None, None, None, None);
     let (mut max_new, mut max_ctx, mut hbm_gib, mut verbose, mut plan_only) = (64u64, 4096u64, None, false, false);
-    let mut step_prompt = false;
+    let (mut step_prompt, mut drafting, mut draft_check) = (false, false, false);
+    let mut counts = draft::COUNTS.to_vec();
     let mut precision = WeightPrecision::Auto;
     let mut score_last = 0u64;
     let (mut profile, mut profile_at) = (None, None);
@@ -51,6 +55,9 @@ fn run(args: &[String]) -> Result<(), String> {
             "--verbose" | "-v" => verbose = true,
             "--plan-only" => plan_only = true,
             "--step-prompt" => step_prompt = true,
+            "--draft" => drafting = true,
+            "--draft-k" => counts = value()?.split(',').map(|v| number(v.into())).collect::<Result<_, _>>()?,
+            "--draft-check" => (drafting, draft_check) = (true, true),
             "--score-last" => score_last = number(value()?)?,
             _ => return Err(format!("unknown --ik2-direct-batch option: {flag}")),
         }
@@ -66,6 +73,9 @@ fn run(args: &[String]) -> Result<(), String> {
             Some(n) => n.checked_mul(1 << 30).ok_or("--hbm-gib overflows")?,
             None => crate::engine::direct_hbm::limit().map_err(|e| format!("{e}; --hbm-gib <n> plans without it"))?,
         },
+        draft: drafting,
+        lanes: 1,
+        keep: Default::default(),
         verbose,
         parent: None,
     };
@@ -82,7 +92,7 @@ fn run(args: &[String]) -> Result<(), String> {
         let t = Instant::now();
         let store = checkpoint(&o.model_dir)?;
         let source = crate::engine::inkling2::packer::StSource::new(&store);
-        let mut w = weights(&source, &m, &mut |_, _, _| Ok(()))?;
+        let mut w = weights(&o.model_dir, &source, &m, &mut |_, _, _| Ok(()))?;
         for layer in 0..m.d.n_layers {
             w.expert(&experts(&source, &m, layer)?.1);
         }
@@ -143,15 +153,30 @@ fn run(args: &[String]) -> Result<(), String> {
     );
     let mut e = Engine::open(&o, m, &Default::default())?;
     let mut replies = Replies::new(1, None, out.as_deref())?;
+    // Every request with the way it is written: with `--draft-check` both.
+    let ways: &[bool] = if draft_check { &[false, true] } else { &[drafting] };
+    let (mut undrafted, mut differ): (Vec<i32>, Vec<String>) = (Vec::new(), Vec::new());
+    let runs = reqs.into_iter().zip(forced).flat_map(|((id, ids, n), forced)| {
+        ways.iter().map(move |&drafted| {
+            let id = if draft_check && drafted { format!("{id}+draft") } else { id.clone() };
+            (id, ids.clone(), n, forced.clone(), drafted)
+        })
+    });
     let mut end = 0;
     let (mut prompt_total, mut gen_total, mut prompt_s, mut gen_s) = (0u64, 0u64, 0f64, 0f64);
     let greedy = dev_params(&crate::engine::GenParams::default(), e.model.spec.vocab);
-    for ((id, ids, n), forced) in reqs.into_iter().zip(forced) {
+    for (id, ids, n, forced, drafted) in runs {
         if crate::signals::term_requested() {
             return Err("stop requested during the Direct Inkling 2 batch".into());
         }
         replies.assign(0, id.clone(), &ids)?;
-        e.owner.live.begin_request(ids.len() as u64, "direct", "");
+        e.owner.live.begin_request(ids.len() as u64, "direct", if drafted { "mtp" } else { "" });
+        e.follow = drafted;
+        let mut drafts = crate::engine::direct_batch_pick::Drafts::default();
+        let mut policy = drafted.then(|| draft::policy(&counts)).flatten();
+        // The steps of this request and their time, by draft count.
+        let mut ran: std::collections::BTreeMap<u64, (usize, f64)> = Default::default();
+        let mut cycles = 0usize;
         let prep = e.prepare_time;
         let t = Instant::now();
         let mut next = 0;
@@ -198,14 +223,43 @@ fn run(args: &[String]) -> Result<(), String> {
             if report.generated_tokens.len() as u64 >= n {
                 break;
             }
-            next = during(Phase::Verify, || e.step(next, pos))?;
-            e.owner.live.step(1, 0, 0);
-            pos += 1;
+            cycles += 1;
+            let room = if drafted && forced.is_empty() { e.drafts_at(pos) } else { 0 };
+            let room = e.choose(None, policy.as_ref(), pos, room, n as usize - report.generated_tokens.len()) as usize;
+            if room == 0 {
+                next = during(Phase::Verify, || e.step(next, pos))?;
+                if let Some(p) = &mut policy {
+                    p.observe_acceptance(0, 0);
+                    let of = ran.entry(0).or_default();
+                    *of = (of.0 + 1, of.1 + e.step_ms);
+                }
+                e.owner.live.step(1, 0, 0);
+                pos += 1;
+                continue;
+            }
+            let (tried, picks) = during(Phase::Verify, || e.draft_step(next, pos, room as u64))?;
+            // The rows whose draft was the pick before it; the last pick opens the next round.
+            let mut row = 0;
+            while row < room && tried[row] == picks[row] && !e.model.eos.contains(&picks[row]) && report.generated_tokens.len() as u64 + 1 < n {
+                report.generated_tokens.push(picks[row]);
+                row += 1;
+            }
+            next = picks[row];
+            e.kept(row + 1);
+            drafts.step(room, row);
+            if let Some(p) = &mut policy {
+                p.observe_acceptance(room as u64, row);
+            }
+            let of = ran.entry(room as u64).or_default();
+            *of = (of.0 + 1, of.1 + e.step_ms);
+            e.owner.live.step(row as u64 + 1, room as u64, row as u64);
+            pos += row as u64 + 1;
         }
         end = pos;
         let decode = t.elapsed().as_secs_f64();
         e.owner.live.end_request();
-        let steps = report.generated_tokens.len().saturating_sub(1).max(1);
+        let steps = cycles.max(1);
+        let made = report.generated_tokens.len().saturating_sub(1).max(1);
         // Rates count the work of the request; first-use preparation is printed beside them.
         let step_prep = (e.prepare_time - prep).as_secs_f64();
         let (prompt_run, step_run) = ((first - prompt_prep).max(1e-9), (decode - step_prep).max(1e-9));
@@ -220,9 +274,23 @@ fn run(args: &[String]) -> Result<(), String> {
             step_run * 1e3,
             step_prep * 1e3,
             step_run * 1e3 / steps as f64,
-            steps as f64 / step_run,
+            made as f64 / step_run,
             if report.stopped_by_eos { ", stopped at EOS" } else { "" }
         );
+        if drafted && forced.is_empty() {
+            let kept: Vec<String> = drafts.rates().iter().map(|r| format!("{:.0}%", 100.0 * r)).collect();
+            eprintln!("[ik2-direct] {id}: {:.2} tokens a step, drafts kept by place: {}", made as f64 / steps as f64, kept.join(" "));
+            let ran: Vec<String> = ran.iter().map(|(k, (n, ms))| format!("{n} of {k} at {:.2} ms", ms / *n as f64)).collect();
+            eprintln!("[ik2-direct] {id}: steps by draft count: {}", ran.join(", "));
+        }
+        if draft_check && drafted && report.generated_tokens != undrafted {
+            let at = report.generated_tokens.iter().zip(&undrafted).take_while(|(a, b)| a == b).count();
+            eprintln!("[ik2-direct] {id}: DIFFERS from the undrafted reply at token {at}");
+            differ.push(id.clone());
+        } else if draft_check && drafted {
+            eprintln!("[ik2-direct] {id}: same {} tokens as undrafted", undrafted.len());
+        }
+        undrafted.clone_from(&report.generated_tokens);
         if !forced.is_empty() {
             let mean = nll / forced.len() as f64;
             eprintln!(
@@ -259,5 +327,6 @@ fn run(args: &[String]) -> Result<(), String> {
             eprintln!("[ik2-direct] profile: {why}");
         }
     }
-    e.close()
+    e.close()?;
+    if differ.is_empty() { Ok(()) } else { Err(format!("drafted replies differ from the undrafted ones: {}", differ.join(", "))) }
 }
