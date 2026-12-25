@@ -112,6 +112,18 @@ impl Mask {
         }
     }
 
+    /// The lanes (id modulo 128, lane 0 the lowest bit) in which an id is admitted that is none of `listed`.
+    // TODO(rusty-bends-overhaul): a lane's bit is clear only if every admitted id of the lane is listed.
+    pub(crate) fn lanes_without(&self, listed: impl Iterator<Item = u32>) -> u128 {
+        let mut bits = self.bits.clone();
+        for id in listed {
+            if let Some(w) = bits.get_mut((id >> 6) as usize) {
+                *w &= !(1 << (id & 63));
+            }
+        }
+        bits.chunks(2).fold(0, |lanes, w| lanes | u128::from(w[0]) | u128::from(w.get(1).copied().unwrap_or(0)) << 64)
+    }
+
     /// A mask of `len` ids admitting `ids` (tests of mask consumers).
     #[cfg(test)]
     pub(crate) fn of(len: usize, ids: impl IntoIterator<Item = u32>) -> Self {
@@ -154,6 +166,12 @@ pub struct Stats {
     pub cache_clears: u64,
     /// The most frame operations one mask took.
     pub mask_work_max: u64,
+}
+
+/// The questions about single tokens of one position ([`Constraint::admits`]) and their work.
+pub struct Probe {
+    accepting: bool,
+    work: Work,
 }
 
 /// A request's constraint while it decodes.
@@ -276,6 +294,52 @@ impl Constraint {
         }
         self.cache_bytes = verified::gram_cache_held(act, self.cache_bytes, add);
         Ok(m)
+    }
+
+    /// The mask of the next position where it is built already: it takes no work.
+    pub fn kept_mask(&mut self) -> Option<Arc<Mask>> {
+        let m = self.cache.get(&self.key()).cloned();
+        self.stats.cache_hits += u64::from(m.is_some());
+        m
+    }
+
+    /// Begins to ask about single tokens of the next position ([`Self::admits`]).
+    pub fn probe(&self) -> Result<Probe, String> {
+        let mut work = self.work();
+        let accepting = self.accepting(&mut work)?;
+        Ok(Probe { accepting, work })
+    }
+
+    /// Charges the work of the questions of a position to the request, whatever their answers led to.
+    pub fn probed(&mut self, probe: &Probe) -> Result<(), String> {
+        self.charge(&probe.work)
+    }
+
+    /// Whether the mask of the next position holds `id`, without the mask; None where only the mask can tell.
+    /// All questions of a position have the work of one token together.
+    // TODO(rusty-bends-overhaul): an answer is the mask's own for every id of the vocabulary.
+    pub fn admits(&self, probe: &mut Probe, id: u32) -> Option<bool> {
+        let v = &*self.plan.vocab;
+        if id as usize >= v.len() {
+            return None;
+        }
+        let Probe { accepting, work: w } = probe;
+        let accepting = *accepting;
+        let ok = match (v.kind(id), self.phase) {
+            (Kind::End, _) => verified::gram_admit(true, accepting, false),
+            (Kind::Control, _) => verified::gram_admit(false, accepting, verified::gram_control_free(self.phase)),
+            // (a token without bytes stands in no branch of the vocabulary's tree)
+            (Kind::Text, _) if v.bytes(id).is_empty() => return None,
+            (Kind::Text, GramPhase::GpThink) => {
+                let close = self.plan.think_close.as_ref()?;
+                verified::gram_admit(false, accepting, self.think_steps(close, id, w))
+            }
+            (Kind::Text, GramPhase::GpAnswer) => {
+                let next = self.plan.grammar.step_bytes_in(&self.cursor, v.bytes(id), w);
+                verified::gram_admit(false, accepting, next.is_some())
+            }
+        };
+        (!w.exhausted()).then_some(ok)
     }
 
     /// In the reasoning every text and control token is free, except one whose bytes close the

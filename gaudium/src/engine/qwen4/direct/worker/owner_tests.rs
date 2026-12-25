@@ -336,11 +336,11 @@ fn a_refused_step_gives_the_card_back_with_the_receipt_of_its_close() {
 
 /// An error that stays would load the model for every request.
 #[test]
-fn a_second_refused_step_without_a_whole_reply_in_between_keeps_the_card_closed() {
+fn a_third_refused_step_within_half_an_hour_keeps_the_card_closed() {
     let repeats = Repeats::alone();
-    // (a cancelled reply shows nothing)
+    // (whole and cancelled replies in between change nothing)
     let cancelled = AtomicBool::new(true);
-    for (reply, back) in [(None, true), (Some(false), true), (Some(true), false), (Some(false), true), (None, false)] {
+    for (reply, back) in [(None, true), (Some(false), true), (Some(true), false), (Some(false), false)] {
         let mut engine = test_worker("normal");
         engine.repeats = repeats.next();
         let p = GenParams { max_new: 2, ..Default::default() };

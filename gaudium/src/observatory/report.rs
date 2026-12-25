@@ -240,7 +240,7 @@ impl Run {
         if text(v, "schema")? != SCHEMA
             || text(v, "backend")? != "direct"
             || number(v, "arc")? != 49
-            || !matches!(precision, "FP8" | "HYBRID-MOE-FP8" | "BF16")
+            || !matches!(precision, "FP8" | "HYBRID-MOE-FP8" | "BF16" | "LBF16")
             || model.is_empty()
             || !(1..=64).contains(&layers)
             || layer.is_some_and(|n| n >= layers as usize)
@@ -916,6 +916,11 @@ mod tests {
         assert_eq!(number(a, "uncommitted_samples"), Ok(0));
         assert!(run(&frame, Some("51")).is_ok());
         assert!(run(&frame, Some("52")).is_err());
+
+        let lbf16 = frame.replace(r#""precision":"BF16""#, r#""precision":"LBF16""#);
+        let v = run(&lbf16, None).unwrap();
+        let r = &v.get("runs").unwrap().as_array().unwrap()[0];
+        assert_eq!(text(r, "precision"), Ok("LBF16"));
     }
 
     #[test]

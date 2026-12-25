@@ -475,6 +475,8 @@ struct Running {
     started: Instant,
     /// Rows of its prompt that were read, and in how long.
     read: Option<(u64, f64)>,
+    /// They are for a turn that may never come.
+    ahead: bool,
 }
 
 /// The host side of one lane's kept prompts. The lanes of a load share one store.
@@ -639,9 +641,9 @@ impl HostSide {
         self.tier.not_begun();
     }
 
-    /// The request reads its prompt from row `resume` on.
-    pub(super) fn started(&mut self, resume: u64) {
-        self.run = Some(Running { resume, started: Instant::now(), read: None });
+    /// The request reads its prompt from row `resume` on; `ahead`: for a turn that may never come.
+    pub(super) fn started(&mut self, resume: u64, ahead: bool) {
+        self.run = Some(Running { resume, started: Instant::now(), read: None, ahead });
     }
 
     /// The request's prompt is read up to `rows`: what follows is no prompt time.
@@ -664,6 +666,9 @@ impl HostSide {
     // TODO(rusty-bends-overhaul): every row from the resume position on counts as written, so no
     // entry is taken to equal rows a prompt or an answer wrote over.
     pub(super) fn ended(&mut self, ok: bool) {
+        if let Some(r) = self.run.take_if(|r| r.ahead) {
+            return self.tier.end_ahead(ok, r.resume, self.rows);
+        }
         let (resume, (rows, s)) = self.run.take().map_or((0, (0, 0.0)), |r| (r.resume, r.read.unwrap_or_default()));
         self.tier.end_request(ok, resume, self.rows, rows, s);
     }

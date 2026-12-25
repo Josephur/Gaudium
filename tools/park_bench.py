@@ -89,7 +89,8 @@ def generate(base, model, messages, cache, max_tokens):
         seed=4242,
         cache_prompt=cache,
         gaudium_return_tokens=True,
-        chat_template_kwargs={"enable_thinking": False},
+        # a fixed day: a template that writes the date (Muse Glimmer's) then gives the same prompt on every day
+        chat_template_kwargs={"enable_thinking": False, "current_date": "2026-12-24"},
     )
     req = Request(
         base + "/v1/chat/completions",

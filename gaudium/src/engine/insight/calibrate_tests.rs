@@ -20,6 +20,16 @@ fn checkpoint(tag: &str) -> (PathBuf, EngineConfig) {
 #[test]
 fn the_fingerprint_holds_the_table_an_fp8_load_reads_wherever_it_is() {
     use crate::engine::fp8_graph::WeightPrecision;
+    // Exercise default resolution without changing the environment of concurrent tests or
+    // writing to a caller's table. The child must actually run this test.
+    if std::env::var_os("GAUDIUM_FP8_ACT").is_some() {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .env_remove("GAUDIUM_FP8_ACT")
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .output().unwrap();
+        assert!(child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed"), "{child:?}");
+        return;
+    }
     let (dir, mut cfg) = checkpoint("act");
     let digest = |cfg: &EngineConfig| {
         let mut h = Sha256::new();
@@ -27,12 +37,7 @@ fn the_fingerprint_holds_the_table_an_fp8_load_reads_wherever_it_is() {
     };
     let none = Sha256::new().finalize_hex();
     let table = crate::engine::fp8_pack::act_path_of(&cfg);
-    if !table.starts_with(&dir) {
-        // the environment of this test run names a table of its own: the default place,
-        // which this test is about, is not read
-        eprintln!("skipped: the environment names an activation table ({})", table.display());
-        return;
-    }
+    assert!(table.starts_with(&dir), "unexpected table {}", table.display());
     // no table: an FP8 load has nothing to run with, the others read none
     cfg.precision = WeightPrecision::Fp8;
     assert!(digest(&cfg).unwrap_err().contains("act_scales"));

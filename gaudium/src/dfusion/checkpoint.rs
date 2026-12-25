@@ -55,30 +55,32 @@ impl Binding {
     }
 }
 
+/// The files in `dir` that say how a target's text becomes tokens.
+pub(super) fn tokenizer_files(dir: &Path) -> std::io::Result<Vec<String>> {
+    use crate::tokenizer::{tiktoken, tokenizer_file_of_dir, TokenizerFile};
+    // Keep the v1 digest unchanged for ordinary tokenizer.json models.
+    // A rank table also depends on its selected special-token dictionary.
+    match tokenizer_file_of_dir(dir) {
+        Some(TokenizerFile::Json(path)) => Ok(vec![path
+            .strip_prefix(dir)
+            .map_err(std::io::Error::other)?
+            .to_string_lossy()
+            .into_owned()]),
+        Some(TokenizerFile::Tiktoken(_)) => {
+            let dictionary = tiktoken::config_of_dir(dir).map(|(name, _)| name.into());
+            Ok(std::iter::once(tiktoken::TIKTOKEN_FILE.into()).chain(dictionary).collect())
+        }
+        None => Err(std::io::Error::other("no tokenizer for the target model")),
+    }
+}
+
 // A portable, bounded identity check. Read configs and tokenizer in full, the
 // shard manifest and representative ranges of every shard. Not an integrity
 // proof for the model files themselves. Moving a model leaves its ID intact.
 pub(super) fn fingerprint(dir: &Path, h: &mut Sha256, target: bool) -> std::io::Result<()> {
     let mut files = vec!["config.json".to_owned()];
     if target {
-        use crate::tokenizer::{tiktoken, tokenizer_file_of_dir, TokenizerFile};
-        // Keep the v1 digest unchanged for ordinary tokenizer.json models.
-        // A rank table also depends on its selected special-token dictionary.
-        match tokenizer_file_of_dir(dir) {
-            Some(TokenizerFile::Json(path)) => files.push(
-                path.strip_prefix(dir)
-                    .map_err(std::io::Error::other)?
-                    .to_string_lossy()
-                    .into_owned(),
-            ),
-            Some(TokenizerFile::Tiktoken(_)) => {
-                files.push(tiktoken::TIKTOKEN_FILE.into());
-                if let Some((name, _)) = tiktoken::config_of_dir(dir) {
-                    files.push(name.into());
-                }
-            }
-            None => return Err(std::io::Error::other("no tokenizer for the target model")),
-        }
+        files.extend(tokenizer_files(dir)?);
     }
     let mut shards = Vec::new();
     for entry in fs::read_dir(dir)? {

@@ -512,17 +512,16 @@ impl ParkTier {
         let peek = table.peek(prompt, images, wanted, rows_zeroed);
         let mut park_tiles = 0u64;
         let mut park_slot = None;
-        for &(t, s) in &table.held_slots() {
+        // (rows that were only read ahead are not worth a slot)
+        let (asked, asked_images, asked_slots) = table.asked();
+        for &(t, s) in &asked_slots {
             if pk_park_pick(t, self.layout.plan.cap_tiles, park_tiles) {
                 park_tiles = t;
                 park_slot = Some(s);
             }
         }
         let park_rows = pc_boundary(park_tiles, tile);
-        let (held, held_images) = {
-            let (h, im) = table.held();
-            (h.to_vec(), im.to_vec())
-        };
+        let (held, held_images) = (asked.to_vec(), asked_images.to_vec());
         let parked = self.entries.iter().any(|e| {
             pk_may_read(e.life)
                 && e.tiles == park_tiles

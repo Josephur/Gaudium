@@ -278,33 +278,33 @@ struct Kernel {
 
 const COEF: Kernel = Kernel {
     file: "gdn_coef_gaudi2.o",
-    pin: pin("c1bc54e28fb3f724b4c70583784a3fd39971f0ac14f981cd5caa19105955f003c9037a501bd5f8ff0abcdab122c76829"),
+    pin: pin("d5f84cf89ed67bf935895d2735929c4c889aa816962b2441b9cae95acbd94d4679319c50cfd81cac5c728b2699d7a0b4"),
     operands: &[Input(F32), Input(F32), Input(F32), Input(F32), Output(F32), Output(F32), Output(F32), Output(F32)],
     validate: |t, s, sp| coef(3, t, s, sp),
 };
 /// [`COEF`] for two value heads a key head.
 const COEF_PAIRS: Kernel = Kernel {
     file: "gdn_coef_k16r2_gaudi2.o",
-    pin: pin("38d89176907678d5865b925c131c85f8300ad2be7f773829497602052aa1985bb5b8d0740a4c46fc4d42aedca16608ef"),
+    pin: pin("fb29df6fbc4c699caf6c589a4f8cf84579beff1dee446b8d104fe36126b4add0efb0149f47e5140541ffe8a720bc2f30"),
     validate: |t, s, sp| coef(2, t, s, sp),
     ..COEF
 };
 const ROWS: Kernel = Kernel {
     file: "gdn_rows_gaudi2.o",
-    pin: pin("b6550fd2b97ec15893139f5aa17e6d6ffc6a24555d943959c90ec6317861e323a503b9e41bce6c9ee569313c25ed028d"),
+    pin: pin("207f093aeea923fcf6e80e6de64739bc60e235c994b33bfe734025168dc86c25a2b955b5cbe8e2cb67f22c2a58e01bdc"),
     operands: &[Input(F32), Input(F32), Input(F32), Input(F32), Output(F32)],
     validate: rows,
 };
 const NEXT: Kernel = Kernel {
     file: "gdn_next_gaudi2.o",
-    pin: pin("807a67b56a5d4ed1af266cc05c8d82e620bebf8f2d07cf15de352b68d4346f9036667e6fb37e963c8da1503525ff6ebe"),
+    pin: pin("dc989c2d874456ef6758779009f594c8158454693956b34419c88dea7c646c47ee920f0ff276f1c84f0e82510af16745"),
     operands: &[Input(F32), Input(F32), Input(F32), Output(F32)],
     validate: next,
 };
 /// [`NEXT`] of a tile's last chunk where the prompt may end in any of them.
 const LAST: Kernel = Kernel {
     file: "gdn_last_gaudi2.o",
-    pin: pin("ebefaa8b6a2dcaf1e7035079d3173484751ccb4c6e69b70f4c4f7a0bf369c73af12cde22c549f356134386b390ad05f7"),
+    pin: pin("cd344722167f0fafb8ea9a3e72e68af6b2c3124d42082b39d1bb0b2da5c72cf38a07343a87e6a54bc39862256853fa27"),
     operands: &[
         Input(F32), Input(F32), Input(F32), Input(F32), Input(F32), Input(F32), Input(F32), Input(I32), Output(F32), Output(F32), Output(F32),
     ],
@@ -312,7 +312,7 @@ const LAST: Kernel = Kernel {
 };
 const OUT: Kernel = Kernel {
     file: "gdn_out_gaudi2.o",
-    pin: pin("bae98107fef84ac3e6f521a7a6cf0fb2954c8307e03f24116facbd0fc2c3019bfaf82053df5f415a2efa0ffb78f8e84f"),
+    pin: pin("adda3bb251e4734c58d65abc14de83902fef42680ce14d992c1f472864a6fa179142b66179c7f48ed31920ea450b3cb8"),
     operands: &[Input(F32), Input(F32), Input(F32), Output(F32)],
     validate: out,
 };
@@ -535,13 +535,13 @@ mod tests {
     fn vector_form(repeat: u32, rows: u32, s: &[Span; 8]) -> Step {
         const WIDE: Kernel = Kernel {
             file: "gdn_grid_wide_gaudi2.o",
-            pin: pin("2994fa16afc8efcf81a2fad547fb43e8b223bf37602ef0da19727d62b428a2bad5d98beb242f2f30fe9107e781411cc2"),
+            pin: pin("a2a48365c844bce0d0f5b32be1f8abb89c2556395b9d362bdfe5d6dbf6a65a50f0dda654fbbc02f87fd5f468ef396812"),
             operands: &[Input(F32), Input(F32), Input(F32), Input(F32), Input(F32), Input(F32), Output(F32), Output(F32)],
             validate: |_, _, _| Ok(()),
         };
         const WIDE_PAIRS: Kernel = Kernel {
             file: "gdn_grid_wide_k16r2_gaudi2.o",
-            pin: pin("aef73216eda58cbcf55404869b6696cb9992e2f7e3a6ed3fe2a3eb3e16c0001344c9545053bd8101b6af237844c97da3"),
+            pin: pin("14823d7f61b4e74858a43de5986d7199948e34eab10cdcc26303643ec1b1898522468760d4c543a6f7d535ca565f7102"),
             ..WIDE
         };
         let values = 16 * repeat;
@@ -557,23 +557,23 @@ mod tests {
     fn decode_form(repeat: u32, rows: u32, per_step: u32, s: &[Span; 8], kept: [Span; 3], cursors: Span) -> Vec<Step> {
         const ONE: Kernel = Kernel {
             file: "gdn_grid_k16r2_gaudi2.o",
-            pin: pin("971c6de2b6b561564e679dc9b4e9ae593ee2313fd0a68b546dd873c2ecba78d4af7eb0e0ab77dc841e7ecd8b2dc856f5"),
+            pin: pin("a13fa9aac542d18a5e6e0989cf6054104176b252a00fe7661927fd097e35124c43d81d4e2ca2d4dd8c8f6a45612a9aa3"),
             operands: &[Input(F32), Input(F32), Input(F32), Input(F32), Input(F32), Input(I32), Input(I32), Output(F32), Output(F32), Output(F32), Output(F32)],
             validate: |_, _, _| Ok(()),
         };
         const TILE: Kernel = Kernel {
             file: "gdn_grid_tile_k16r2_gaudi2.o",
-            pin: pin("e412c142e4a75f8267c617898c46a80be7710f65e35017a2538d110ff840f47a92728b519c81e290aee4b1d441d785c0"),
+            pin: pin("2e6c9f0b9c7965338b6f7796eaa5a49a7e76151c9d72c564e8e7d839ded2452f55f87c06451225759cbd94c0098907ca"),
             ..ONE
         };
         const ONE_OF_ANY: Kernel = Kernel {
             file: "gdn_grid_gaudi2.o",
-            pin: pin("965128eee38207fc12fcdf152fa005d554ad064345d0f93081c2e2d25c8aba6d18708647063c21a49572d155b3a227d6"),
+            pin: pin("8b4407ff93374a534e2d474f78454f5e85845545ee2bef08735a9947e95894dbf9ffa5794f8469e0c44cacb9476f5513"),
             ..ONE
         };
         const TILE_OF_ANY: Kernel = Kernel {
             file: "gdn_grid_tile_gaudi2.o",
-            pin: pin("280fed7be531dfb001942a4e72339a6f865ec7474a3518a57998d0bb7e30419815cbb46de504bdff5e90fbceb232859f"),
+            pin: pin("db7132192b71a06cc5cad6e0f4697225446889755f4c499f5e8ce16709f56438ac00061ab78e8434fff74d7b25733ed7"),
             ..ONE
         };
         let [one, tile] = if repeat == 2 { [&ONE, &TILE] } else { [&ONE_OF_ANY, &TILE_OF_ANY] };

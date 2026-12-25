@@ -487,10 +487,10 @@ fn print_usage() {
          \x20 --prompt-store <dir>  For tests of long contexts, opt-in (default: off): a request\n\
          \x20                       whose prompt starts like one saved in <dir> (absolute; made\n\
          \x20                       for its user only) copies that part from disk and reads only\n\
-         \x20                       the rest, in any later process. Direct Qwen3.8 with a context\n\
-         \x20                       above 4,096, Direct Muse Glimmer and Direct Gemma 4, with\n\
-         \x20                       one or several lanes, and one lane of Direct Qwen4 or\n\
-         \x20                       Direct Inkling 2.\n\
+         \x20                       the rest, in any later process. Direct Qwen3/3.6/3.8 with a\n\
+         \x20                       context above 4,096, Direct Muse Glimmer, Direct Gemma 4,\n\
+         \x20                       Direct Inkling 2 and block-verifier Direct Qwen4, with one\n\
+         \x20                       or several lanes.\n\
          \x20                       Several lanes save and restore through host memory\n\
          \x20                       (--cache-ram) while the others reply. A file is taken only\n\
          \x20                       by a load of the same build, checkpoint, drafter, kernels,\n\
@@ -580,11 +580,22 @@ fn print_usage() {
          \x20                       When a fault closes the card for good, answer the waiting\n\
          \x20                       requests with the reason, shut down (at most 60 s) and exit\n\
          \x20                       with code 75, so that a service manager starts the server\n\
-         \x20                       again. <dir> (existing, absolute) keeps the times of these\n\
-         \x20                       exits: a third fault within 30 minutes does not exit, the\n\
-         \x20                       server then stays, closed, with its message. An ordinary\n\
+         \x20                       again. It leaves only once the model's worker has left\n\
+         \x20                       the card. <dir> (existing, absolute) keeps the times of these\n\
+         \x20                       exits, and of each time a Direct model is loaded again\n\
+         \x20                       behind a request that failed on the card. Both count\n\
+         \x20                       together: behind two within 30 minutes there is no other,\n\
+         \x20                       the server then stays, closed, with its message. An ordinary\n\
          \x20                       stop is unchanged. Off by default: the card stays closed\n\
-         \x20                       until the server is restarted\n\
+         \x20                       until the server is restarted, and two loads within 30\n\
+         \x20                       minutes count for this process only\n\
+         \x20 --stop-limit <secs>   How long the server, asked to stop, waits at most for its\n\
+         \x20                       model's worker process to close the card (default: 320; 5 to\n\
+         \x20                       86400). GET /health says meanwhile what it waits for. The\n\
+         \x20                       stop limit of your service manager must be at least 30 s\n\
+         \x20                       longer: many kill the worker once the server has ended, and\n\
+         \x20                       a kill with work under way can reset the card. A second stop\n\
+         \x20                       signal does not shorten the wait\n\
          \x20 --switch-hold <secs|id=secs>\n\
          \x20                       Minimum seconds a loaded model stays resident before a request for\n\
          \x20                       another model may swap it out (default: 0, off; up to 86400; or\n\
@@ -665,14 +676,21 @@ fn print_usage() {
          \x20                       the position the lane kept. usage counts the prompt once.\n\
          \x20                       n > 1 with thinking_budget_tokens is refused (400), and the\n\
          \x20                       completion endpoints take n = 1 only\n\
-         \x20 --turn-prefill        After a reply, prefill the opening of the conversation's next\n\
-         \x20                       turn (the conversation with the reply, up to where the next\n\
-         \x20                       message starts) while the card is idle, so the next request\n\
-         \x20                       resumes after the previous reply instead of prefilling it\n\
-         \x20                       again. A request that arrives stops it at the next prefill\n\
-         \x20                       tile. The next request's output is that of a whole prefill.\n\
-         \x20                       Engines with prefix reuse, one lane, conversations without\n\
-         \x20                       images; default: off\n\
+         \x20 --turn-prefill        After a reply, read the opening of the conversation's next\n\
+         \x20                       turn ahead (the conversation with the reply, up to where the\n\
+         \x20                       next message starts), so the next request resumes after the\n\
+         \x20                       previous reply instead of prefilling it again. It starts once\n\
+         \x20                       no request has come for half a second, in the lane that holds\n\
+         \x20                       the conversation, and a request that arrives stops it behind\n\
+         \x20                       the prompt block at work (512 tokens at most on Direct\n\
+         \x20                       engines). It takes no memory and no other conversation's\n\
+         \x20                       rows, and the next request's output is that of a whole\n\
+         \x20                       prefill. Not read ahead: turns with images, videos or audio,\n\
+         \x20                       requests with \"cache_prompt\": false, chats whose last\n\
+         \x20                       request was steered. A change of the steering throws away\n\
+         \x20                       what was read. The turn_prefill object of /props counts the tokens\n\
+         \x20                       read, used and thrown away. Engines with prefix reuse;\n\
+         \x20                       default: off\n\
          \x20 --cache-ram <GB>      Host memory for prefix reuse when the card no longer holds a\n\
          \x20                       conversation: after another conversation, another model, or\n\
          \x20                       the idle release (--idle-park). What a request could resume\n\
@@ -937,11 +955,16 @@ fn print_usage() {
          \x20 --vdec-split <h,r>    HBM vs host-RAM weight split for the VDEC pool (e.g. 0,1 for\n\
          \x20                       0% HBM / 100% HMMU host RAM, 0.5,0.5 for 50/50, 1,0 for 100%\n\
          \x20                       HBM within remaining margin; default: 0,1)\n\
-         \x20 --draft-fp8 <id=0|1>  Model <id>'s drafter layers in FP8 (1) or BF16 (0): DSpine, the\n\
-         \x20                       Inkling 2 MTP head, one-lane Muse Glimmer Direct (default: its\n\
-         \x20                       target's format). The output is unchanged\n\
+         \x20 --draft-fp8 <id=0|1>  Model <id>'s drafter layers in FP8 (1) or BF16 (0): DSpine of a\n\
+         \x20                       graph model, the Inkling 2 MTP head, Muse Glimmer Direct\n\
+         \x20                       (default: its target's format). The output is unchanged. A Direct\n\
+         \x20                       DSpine drafter takes its format from the model: the option is\n\
+         \x20                       refused there. GAUDIUM_DRAFT_FP8 sets it for every model of the\n\
+         \x20                       server but the Direct Qwen3 ones, which ignore the variable\n\
          \x20 --fp8-act <id=file>   FP8 activation-scale table for FP8 model <id> (repeatable)\n\
          \x20 --fp8-cache <id=dir>  Cache directory for model <id>'s quantised FP8 matrices\n\
+         \x20                       Direct Muse Glimmer and Gemma 4 keep those of each\n\
+         \x20                       checkpoint in a folder of its own there\n\
          \x20 --kv-cache <id=d>     K/V cache of model <id>: bf16 (default), fp8 (half the bytes per\n\
          \x20                       position), or k8v4 (opt-in calibration-free FP8-K + Walsh-Hadamard\n\
          \x20                       INT4-V, 392 B/pos/head vs 512 fp8 / 1024 bf16). Dense Qwen3.5 / 3.8\n\
@@ -953,7 +976,11 @@ fn print_usage() {
          \x20                       default is bf16-fp8: BF16 keys and FP8 values, which take a\n\
          \x20                       quarter less memory and read long prompts faster than\n\
          \x20                       bf16, which is closer to the BF16 model. With\n\
-         \x20                       --embeddings the default stays bf16\n\
+         \x20                       --embeddings the default stays bf16, and on Qwen3.6 with\n\
+         \x20                       experts: it takes bf16-fp8 (long prompts and chats are\n\
+         \x20                       faster, the steps of short chats slower), but no fp8\n\
+         \x20                       Muse Glimmer Direct keeps BF16 keys and takes bf16 or, with\n\
+         \x20                       FP8 weights, bf16-fp8, its default there\n\
          \x20                       Gemma 4 Direct takes fp8 for its global layers, and no table\n\
          \x20 --kv-scales <id=file> K/V calibration of model <id>: path or 'auto' for calibration-free\n\
          \x20                       analytical bounds (default: <model_dir>-gaudium-pc/kv_scales.txt\n\
@@ -961,7 +988,9 @@ fn print_usage() {
          \x20 --rope-scaling <id=s>  Positions of model <id> past the context it was trained on:\n\
          \x20                       auto (default), off, yarn or yarn:FACTOR, as for --generate\n\
          \x20 --api-key <key>       Optional Bearer / X-Api-Key auth token (or GAUDIUM_API_KEY)\n\
-         \x20                       Only the Web UI's files, GET /health and OPTIONS go without it\n\
+         \x20                       Only the Web UI's files, GET /health and OPTIONS go without it.\n\
+         \x20                       GET /health answers 503 with \"reason\":\"card_closed\" once\n\
+         \x20                       the card stays closed after a fault, otherwise 200\n\
          \x20 --a2ui                Offer A2UI 1.0 interfaces (or GAUDIUM_A2UI=1): a chat request that\n\
          \x20                       declares its renderer in the field gaudium_a2ui (true, or an\n\
          \x20                       object with supportedCatalogIds) gets the instructions that teach\n\
@@ -1112,11 +1141,11 @@ fn print_usage() {
          \x20                       when one is set\n\
          \x20 --files-dir <dir>     Serve the Files API (/v1/files: upload, list, get, content,\n\
          \x20                       delete) with its files kept in <dir>, also across restarts, and\n\
-         \x20                       take file_id sources in chat, Messages and Responses (input_file)\n\
-         \x20                       requests. A request with an anthropic-version or anthropic-beta\n\
-         \x20                       header gets the Messages-API shape, any other the OpenAI shape.\n\
-         \x20                       With --api-key a file belongs to the key that uploaded it. Off by\n\
-         \x20                       default: the paths answer 404\n\
+         \x20                       take file_id sources in chat, Messages and Responses\n\
+         \x20                       (input_file, input_image) requests. A request with an\n\
+         \x20                       anthropic-version or anthropic-beta header gets the Messages-API\n\
+         \x20                       shape, any other the OpenAI shape. With --api-key a file belongs\n\
+         \x20                       to the key that uploaded it. Off by default: the paths answer 404\n\
          \x20 --files-quota-gb <N>  With --files-dir: GiB all files may hold together (decimals\n\
          \x20                       allowed; default: 16), uploads in progress included. An upload\n\
          \x20                       that does not fit is refused; a start whose files already hold\n\
@@ -1368,12 +1397,16 @@ fn print_usage() {
          \x20                       counters it signals, and all eight every N programs and\n\
          \x20                       before any result is read back. Default 64; 0 = read all\n\
          \x20                       eight after every program (token-identical).\n\
+         \x20 GAUDIUM_DIRECT_MME_REPORTS  0 = the host reads the matrix engines' counters after\n\
+         \x20                       each Direct program of Qwen3.6 and Inkling 2 itself.\n\
+         \x20                       Otherwise their firmware sends them (token-identical).\n\
          \x20 GAUDIUM_DIRECT_PROMPT_LOOKUP  0 = disable lossless host suffix prompt lookup\n\
          \x20                       in Direct speculative decoding. Default 5 (minimum suffix\n\
          \x20                       match length; 4..=32 = custom minimum; token-identical).\n\
          \x20 GAUDIUM_DIRECT_FP8_VALUES  0 = Muse Glimmer with FP8 weights keeps BF16 attention\n\
          \x20                       probabilities and V caches. Default on: both are FP8 for prompt\n\
          \x20                       tiles, single tokens, drafted blocks and long-context lanes.\n\
+         \x20                       --kv-cache bf16 or bf16-fp8 wins over it.\n\
          \x20 GAUDIUM_DIRECT_CSTAT  0 = store one maximum and one sum vector per row in the\n\
          \x20                       softmax statistics of 512-row prompt attention. Default on:\n\
          \x20                       three vectors per 64-row block, which the folds read instead\n\
@@ -1473,13 +1506,14 @@ fn print_usage() {
          \x20                       is read alone, at every --embed-batch; NIC taps do not apply.\n\
          \x20                       Images and videos are embedded too where the checkpoint has\n\
          \x20                       a vision tower (--no-vision: text only).\n\
-         \x20                       Qwen3.6-35B-A3B answers text and images on one lane, without a\n\
-         \x20                       drafter or with its DFlash2 drafter in BF16 (--spec dflash2\n\
-         \x20                       --draft-model DIR, seven drafts a step), or on 2, 3, 4 or 8\n\
-         \x20                       lanes (--parallel) without one, where a lone user waits\n\
-         \x20                       2 to 7 % longer for a token. It runs in BF16 or,\n\
+         \x20                       Qwen3.6-35B-A3B answers text and images on one lane or on 2, 3,\n\
+         \x20                       4 or 8 (--parallel), without a drafter or with its DFlash2\n\
+         \x20                       drafter in BF16 (--spec dflash2 --draft-model DIR, seven drafts\n\
+         \x20                       a step, not on 3 lanes). On several lanes a lone user waits\n\
+         \x20                       up to 12 % longer for a token. It runs in BF16 or,\n\
          \x20                       with --precision fp8 and such a table, with FP8 weights over\n\
          \x20                       BF16 KV: any context that is a multiple of 4096 up to 262144.\n\
+         \x20                       FP8 weights run on 1, 2, 4 or 8 lanes, not on 3 yet.\n\
          \x20                       For Qwen3.8-27B:\n\
          \x20                       Use BF16 or FP8 weights with a BF16 head. A single lane\n\
          \x20                       supports any context that is a multiple of 4096 up to\n\
@@ -1564,9 +1598,12 @@ fn print_usage() {
          \x20                       share a step of one row each. With one, each has its own\n\
          \x20                       drafts: the lanes share a step of up to four rows each, and\n\
          \x20                       one that writes alone takes its own of up to eight. The\n\
-         \x20                       log names the steps loaded. They read a prompt in the tiles of\n\
-         \x20                       one lane, with a decode step of the other lanes after each,\n\
-         \x20                       and keep up to three prompt positions a lane (--prefix-cache),\n\
+         \x20                       log names the steps loaded. Where drafts give fewer\n\
+         \x20                       tokens a second than steps without them, as measured, the\n\
+         \x20                       lanes stop drafting and try again now and then. They read\n\
+         \x20                       a prompt in the tiles of one lane, with a decode step of the\n\
+         \x20                       other lanes after each, and keep up to three prompt\n\
+         \x20                       positions a lane (--prefix-cache),\n\
          \x20                       as the lanes of --q3-direct-model do. A context that does not\n\
          \x20                       fit is refused with the largest one that does.\n\
          \x20                       --q4-direct-worker is an internal socket entry point.\n\
@@ -1672,7 +1709,8 @@ fn print_usage() {
          \x20                       Use --lanes <n> for concurrency, --prompts <file> for JSONL\n\
          \x20                       requests and --out <file> for JSONL results. Qwen3 needs at\n\
          \x20                       least 2 lanes (one runs with --q3-direct), and takes\n\
-         \x20                       --precision, --fp8-act and --fp8-cache. Qwen4 also\n\
+         \x20                       --precision, --fp8-act and --fp8-cache.\n\
+         \x20                       It takes --kv-cache bf16, bf16-fp8 or fp8. Qwen4 also\n\
          \x20                       accepts --input and --output as aliases. With --lanes 1, Qwen4\n\
          \x20                       processes up to 64 prompt tokens per step, then one token\n\
          \x20                       per decode step. More lanes run as with --q4-direct-model.\n\
@@ -1695,6 +1733,7 @@ fn print_usage() {
          \x20                       --repeat-prompts <n> sets the request count (default: --lanes).\n\
          \x20                       Use --out-jsonl <file> to save results. For FP8 supply\n\
          \x20                       --precision fp8 and --fp8-act <file> from one-lane calibration.\n\
+         \x20                       Its values are then FP8 too; --kv-cache bf16 keeps them in BF16.\n\
          \x20                       --max-ctx is per lane, as for --mg-direct with --parallel.\n\
          \x20 --ik2-direct <H6>     Direct-SCAL for Inkling 2 on Linux x86-64 (--generate first).\n\
          \x20                       One lane, BF16 weights or, with --precision\n\
@@ -1719,14 +1758,27 @@ fn print_usage() {
          \x20                       takes images on every lane, with and without the drafter,\n\
          \x20                       encoded on the card (--vision-max-patches up to 8188, or\n\
          \x20                       --model-vision <id>=card:<patches>), and no video.\n\
-         \x20 --ik2-direct-batch    Run standalone Inkling 2 Direct-SCAL generation, one lane,\n\
-         \x20                       greedy, with --model <dir>, --kernels <dir>, --h6 <file> and\n\
-         \x20                       --prompts <file> (JSONL, prompt_ids or prompt). --out <file>\n\
-         \x20                       saves JSONL results; --max-new <n> (64), --max-ctx <n> (4096,\n\
-         \x20                       a multiple of 4096) and --hbm-gib <n> (default the card's\n\
-         \x20                       HBM less SCAL's pools: the HBM the load\n\
-         \x20                       may reserve; a context that does not fit is refused with its\n\
-         \x20                       bytes). The prompt is read in prompt tiles; --step-prompt\n\
+         \x20 --g4-direct-batch     Run standalone Gemma 4 Direct-SCAL generation.\n\
+         \x20 --ik2-direct-batch    Run standalone Inkling 2 Direct-SCAL generation.\n\
+         \x20                       Both require --model <dir>, --kernels <dir>, --h6 <file>\n\
+         \x20                       and --prompts <file>. Each JSONL row takes prompt_ids (a\n\
+         \x20                       token array) or prompt (text), optional string id and\n\
+         \x20                       optional max_new. --out <file> records id, prompt_tokens,\n\
+         \x20                       generated_ids and stopped_by_eos in completion order.\n\
+         \x20                       --lanes <n> or --parallel <n> (default 1) refills free\n\
+         \x20                       lanes. --max-ctx <n> (4096 per lane) must hold each prompt\n\
+         \x20                       and its reply. --max-new <n> defaults to 64.\n\
+         \x20                       Use --temperature (0), --top-k (0), --top-p (1), --seed\n\
+         \x20                       (42), --no-eos. Request i (from 0) uses seed XOR (i << 16).\n\
+         \x20                       Gemma accepts --precision bf16 or fp8, --fp8-act <file>,\n\
+         \x20                       --fp8-cache <dir> and --draft-model <assistant directory>\n\
+         \x20                       with --draft-k <list> (4). Inkling accepts --draft with\n\
+         \x20                       --draft-k <list> and --precision bf16 or hybrid-moe-fp8.\n\
+         \x20                       Inkling needs --max-ctx in multiples of 4096. Its diagnostics\n\
+         \x20                       use one greedy lane. --verbose prints token IDs and text.\n\
+         \x20                       --hbm-gib <n> limits the load to n GiB (default is the\n\
+         \x20                       card's HBM less SCAL's pools). If a context does not fit,\n\
+         \x20                       the error includes the bytes it needs. --step-prompt\n\
          \x20                       runs it through the decode step one token at a time\n\
          \x20                       instead. --dump <dir> (or GAUDIUM_IK_DUMP) writes every step\n\
          \x20                       tensor after each prompt; GAUDIUM_IK_APPS cuts the layers.\n\
@@ -2132,6 +2184,8 @@ fn print_usage() {
          \x20 --fp8-act <file>      FP8 activation-scale table (or GAUDIUM_FP8_ACT; default:\n\
          \x20                       <model_dir>-gaudium-pc/act_scales_lc.txt)\n\
          \x20 --fp8-cache <dir>     Cache directory for the quantised FP8 matrices (or GAUDIUM_FP8_CACHE)\n\
+         \x20                       Direct Muse Glimmer and Gemma 4 keep those of each\n\
+         \x20                       checkpoint in a folder of its own there\n\
          \x20 --kv-cache <d>        K/V cache: bf16 (default), fp8 (FP8 q / K / V / P, half the K/V\n\
          \x20                       bytes), or k8v4 (opt-in calibration-free FP8-K + Walsh-Hadamard\n\
          \x20                       packed INT4-V with per-64-group BF16 scales, 392 B/pos/head). Dense\n\
@@ -2139,9 +2193,13 @@ fn print_usage() {
          \x20                       reference of its speculation; prefill runs 256-row tiles.\n\
          \x20                       A Direct Qwen3 or Qwen3.8 owner takes fp8 from 8192 positions,\n\
          \x20                       without a table, and keeps its 512-row prompt tiles. With\n\
-         \x20                       FP8 weights its default is bf16-fp8: BF16 keys and FP8 values\n\
+         \x20                       FP8 weights its default is bf16-fp8: BF16 keys and FP8 values.\n\
+         \x20                       Qwen3.6 with experts takes bf16-fp8 where it is given, and\n\
+         \x20                       no fp8\n\
          \x20                       Gemma 4 Direct takes fp8 for its global layers, without a table;\n\
          \x20                       its sliding rings stay BF16\n\
+         \x20                       Muse Glimmer Direct keeps BF16 keys and takes bf16 or, with\n\
+         \x20                       FP8 weights, bf16-fp8, its default there\n\
          \x20 --kv-scales <file>    K/V calibration table path for --kv-cache fp8, or 'auto' to force\n\
          \x20                       calibration-free analytical Cauchy-Schwarz V bounds (default:\n\
          \x20                       <model_dir>-gaudium-pc/kv_scales.txt if present, else analytical)\n\
@@ -2796,6 +2854,32 @@ fn write_prompt_ids(
         writeln!(out, "AFTER_PROMPT_IDS: {ids:?}")?;
     }
     Ok(())
+}
+
+/// Which standalone Direct engine `--generate` is loading, if any.
+fn direct_cli_engine(
+    ik2: bool,
+    g4: bool,
+    g4_check: bool,
+    mg: bool,
+    q3: bool,
+    embed_mode: bool,
+    q4: bool,
+) -> Option<gaudium::engine::option_support::DirectEngine> {
+    use gaudium::engine::option_support::DirectEngine;
+    if ik2 {
+        Some(DirectEngine::Inkling2)
+    } else if g4 {
+        Some(if g4_check { DirectEngine::Gemma4Check } else { DirectEngine::Gemma4 })
+    } else if mg {
+        Some(DirectEngine::MuseGlimmer)
+    } else if q3 {
+        Some(if embed_mode { DirectEngine::Qwen3Embed } else { DirectEngine::Qwen3 })
+    } else if q4 {
+        Some(DirectEngine::Qwen4)
+    } else {
+        None
+    }
 }
 
 fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
@@ -3946,7 +4030,8 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         cfg.step.mtp_gate = true;
     }
     if draft_vocab_set
-        && (matches!(spec_method.as_deref(), Some("dspine" | "dflash2"))
+        && (direct_generation
+            || matches!(spec_method.as_deref(), Some("dspine" | "dflash2"))
             || (spec_method.as_deref() == Some("mtp") && is_qwen4))
     {
         // the block drafters' and Qwen4 MTP's readout rows (other MTP heads take their own below)
@@ -3956,7 +4041,7 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     if !profile_windows.is_empty() {
         // The profiler template must be in the environment before the device opens, and node
         // names reach the trace only from recipes compiled in this process.
-        if direct_h6.is_none() {
+        if !direct_generation {
             gaudium::synapse::profiler::setup_env();
             cfg.no_cache = true;
         }
@@ -3967,12 +4052,11 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     if df_options.is_some() && ((!direct_generation && !with_images.is_empty()) || !audio_clips.is_empty()) {
         return Err("DFusion supports text generation and Direct host images".into());
     }
+    cfg.vision_gelu_bf16 = vision_gelu_bf16;
     if !with_images.is_empty() {
         gaudium::vision::cli::configure_requests(&with_images, &mut cfg, vision_max_patches);
-        cfg.vision_gelu_bf16 = vision_gelu_bf16;
     } else if vision_max_patches > 0 {
         cfg.vision_max_patches = vision_max_patches;
-        cfg.vision_gelu_bf16 = vision_gelu_bf16;
     }
     if vision_host {
         cfg.vision_device = gaudium::verified::VisDevice::VisHost;
@@ -4170,12 +4254,20 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         "they are calibrated by `gaudium --serve` when it loads the model",
     )
     .probes_file;
+    if let Some(direct) = direct_cli_engine(
+        ik2_h6.is_some(),
+        g4_h6.is_some(),
+        g4_check,
+        mg_h6.is_some(),
+        q3_h6.is_some(),
+        cfg.embed_mode,
+        direct_h6.is_some(),
+    ) {
+        gaudium::engine::option_support::check_direct_load(&cfg, direct)?;
+    }
     let dfusion = df_options.map(|opts| {
         gaudium::dfusion::Runtime::open(opts, &cfg, direct_generation, tok.clone())
     }).transpose()?;
-    if g4_h6.is_some() {
-        gaudium::engine::option_support::check_direct(&cfg, "this Direct engine")?;
-    }
     // Stop requests (SIGINT/SIGTERM) end generation between synced launches, never mid-launch.
     gaudium::signals::install();
     if let (Some(h6), true) = (g4_h6.as_deref(), g4_check) {
@@ -6045,6 +6137,13 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
                 idle_park_given = true;
             }
             "--exit-on-card-fault" => exit_on_card_fault = Some(PathBuf::from(next_val(&mut i, "--exit-on-card-fault")?)),
+            "--stop-limit" => {
+                use gaudium::engine::direct_left::{set_stop_limit, STOP_RANGE};
+                let raw = next_val(&mut i, "--stop-limit")?;
+                let secs = raw.parse().ok().filter(|s| STOP_RANGE.contains(s));
+                let secs = secs.ok_or_else(|| format!("--stop-limit expects {} to {} seconds, got '{raw}'", STOP_RANGE.start(), STOP_RANGE.end()))?;
+                set_stop_limit(std::time::Duration::from_secs(secs));
+            }
             "--switch-hold" => {
                 let raw = next_val(&mut i, "--switch-hold")?;
                 let max = gaudium::server::MAX_SWITCH_HOLD_SECS;
@@ -6830,6 +6929,12 @@ fn run_embed(args: &[String]) -> Result<(), String> {
     if q3_h6.is_some() && (build_cache || mock_engine) {
         return Err("--q3-direct has no recipes to build and no mock engine".into());
     }
+    if q3_h6.is_some() {
+        gaudium::engine::option_support::check_direct_load(
+            &cfg,
+            gaudium::engine::option_support::DirectEngine::Qwen3Embed,
+        )?;
+    }
     if q3_h6.is_none() && (precision == WeightPrecision::Fp8 || fp8_act.is_some() || fp8_cache.is_some()) {
         return Err("FP8 weights of an embedding model need --q3-direct".into());
     }
@@ -6917,6 +7022,7 @@ fn main() {
             else if args[1]=="--ik2-direct-worker"{gaudium::engine::inkling2::direct::worker::serve_worker}
             else {gaudium::engine::qwen4::direct::serve_worker};
         if let Err(e) = entry() {
+            gaudium::engine::direct_left::tell_fault();
             eprintln!("Direct worker: {e}");
             process::exit(2);
         }
@@ -6965,49 +7071,25 @@ fn main() {
         }
         return;
     }
-    if args.get(1).map(String::as_str) == Some("--q3-direct-batch") {
+    if let Some(command @ ("--q3-direct-batch" | "--q4-direct-batch" | "--g4-direct-batch" | "--ik2-direct-batch" | "--mg-direct-batch")) = args.get(1).map(String::as_str) {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let result = gaudium::engine::qwen3::direct::batch::run_cli(&args[2..]);
+        let result = {
+            use gaudium::engine::{gemma4, inkling2, muse_glimmer, qwen3, qwen4};
+            let options = &args[2..];
+            match command {
+                "--q3-direct-batch" => qwen3::direct::batch::run_cli(options),
+                "--q4-direct-batch" => qwen4::direct::multi::batch::run_cli(options),
+                "--g4-direct-batch" => gemma4::direct::run_cli(options),
+                "--ik2-direct-batch" => inkling2::direct::cli::run_cli(options),
+                _ => gaudium::signals::run_direct_command(|| {
+                    muse_glimmer::direct::batch::run_cli(options).map_err(|e| e.to_string())
+                }),
+            }
+        };
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        let result: Result<(), String> = Err("--q3-direct-batch requires Linux x86-64".into());
+        let result: Result<(), String> = Err(format!("{command} requires Linux x86-64"));
         if let Err(e) = result {
-            eprintln!("Q3 DIRECT BATCH FAIL: {e}");
-            std::process::exit(1);
-        }
-        return;
-    }
-    if args.get(1).map(String::as_str) == Some("--q4-direct-batch") {
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let result = gaudium::engine::qwen4::direct::multi::batch::run_cli(&args[2..]);
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        let result: Result<(), String> = Err("--q4-direct-batch requires Linux x86-64".into());
-        if let Err(e) = result {
-            eprintln!("Q4 DIRECT BATCH FAIL: {e}");
-            std::process::exit(1);
-        }
-        return;
-    }
-    if args.get(1).map(String::as_str) == Some("--ik2-direct-batch") {
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let result = gaudium::engine::inkling2::direct::cli::run_cli(&args[2..]);
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        let result: Result<(), String> = Err("--ik2-direct-batch requires Linux x86-64".into());
-        if let Err(e) = result {
-            eprintln!("IK2 DIRECT BATCH FAIL: {e}");
-            process::exit(1);
-        }
-        return;
-    }
-    if args.get(1).map(String::as_str) == Some("--mg-direct-batch") {
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let result = gaudium::signals::run_direct_command(|| {
-            gaudium::engine::muse_glimmer::direct::batch::run_cli(&args[2..])
-                .map_err(|e| e.to_string())
-        });
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        let result: Result<(), String> = Err("--mg-direct-batch requires Linux x86-64".into());
-        if let Err(e) = result {
-            eprintln!("FAIL: {e}");
+            eprintln!("{command} failed: {e}");
             process::exit(1);
         }
         return;
@@ -7583,14 +7665,14 @@ fn main() {
         return;
     }
     if args.iter().any(|a| a == "--serve") {
-        if let Err(e) = run_serve(&args[1..], direct_front) {
-            eprintln!("SERVE FAIL: {e}");
-            process::exit(gaudium::server::fault_exit::exit_code().unwrap_or(1));
+        let served = run_serve(&args[1..], direct_front);
+        if let Err(e) = &served {
+            gaudium::engine::direct_left::tell(format_args!("SERVE FAIL: {e}"));
         }
-        if let Some(code) = gaudium::server::fault_exit::exit_code() {
-            process::exit(code);
+        match gaudium::server::fault_exit::end_code(served.is_err()) {
+            0 => return,
+            code => process::exit(code),
         }
-        return;
     }
 
     // Smoke-check Slice 1 + Slice 2 verified core
@@ -7914,5 +7996,18 @@ mod tests {
         assert!(parse_force_tokens("1,-2,3").unwrap_err().contains("'-2'"));
         assert!(parse_force_tokens("2147483648").is_err());
         assert!(parse_force_tokens("1,x").unwrap_err().contains("'x'"));
+    }
+
+    #[test]
+    fn direct_cli_engine_maps_every_standalone_flag() {
+        use gaudium::engine::option_support::DirectEngine;
+        assert_eq!(super::direct_cli_engine(false, false, false, false, false, false, false), None);
+        assert_eq!(super::direct_cli_engine(true, false, false, false, false, false, false), Some(DirectEngine::Inkling2));
+        assert_eq!(super::direct_cli_engine(false, true, false, false, false, false, false), Some(DirectEngine::Gemma4));
+        assert_eq!(super::direct_cli_engine(false, true, true, false, false, false, false), Some(DirectEngine::Gemma4Check));
+        assert_eq!(super::direct_cli_engine(false, false, false, true, false, false, false), Some(DirectEngine::MuseGlimmer));
+        assert_eq!(super::direct_cli_engine(false, false, false, false, true, false, false), Some(DirectEngine::Qwen3));
+        assert_eq!(super::direct_cli_engine(false, false, false, false, true, true, false), Some(DirectEngine::Qwen3Embed));
+        assert_eq!(super::direct_cli_engine(false, false, false, false, false, false, true), Some(DirectEngine::Qwen4));
     }
 }

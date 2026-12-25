@@ -14,16 +14,32 @@ use crate::{
 };
 use std::{cell::Cell, sync::Arc};
 
-/// The request's picker: the token after the full logits row of input position `pos`, with the
-/// request's penalties, bias, grammar and log probabilities. Called once per emitted token, in
-/// order, and never for a row past the first draft the pick rejects.
-pub(super) type RowPick = Arc<dyn Fn(Vec<u16>, u32) -> std::result::Result<i32, String> + Send + Sync>;
+/// What a request's picker gets of a logits row.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Scores {
+    /// The card's list of its best scores ([`direct_row_list`]).
+    List(Vec<u8>),
+    Row(Vec<u16>),
+}
+
+/// The request's picker: the token after the logits row of input position `pos`, with the
+/// request's penalties, bias, grammar and log probabilities, or None where the row's list does not
+/// decide it. Gives one token per emitted token, in order, and is never called for a row past the
+/// first draft the pick rejects.
+pub(super) type RowPick = Arc<dyn Fn(Scores, u32) -> std::result::Result<Option<i32>, String> + Send + Sync>;
+
+/// A request's picker, and whether it takes lists.
+#[derive(Clone)]
+pub(super) struct Picker {
+    pub pick: RowPick,
+    pub lists: bool,
+}
 
 #[derive(Clone)]
 pub(super) struct Choice {
     device: Option<DevSampleParams>,
-    host: Option<RowPick>,
-    /// Whether a row of the request had scores that are not finite.
+    host: Option<Picker>,
+    /// Whether a row of the request had scores that are not finite, or one beside the chain gave no guess.
     unreadable: Cell<bool>,
 }
 
@@ -58,7 +74,7 @@ pub(super) fn guesses(p: &DevSampleParams) -> bool {
 
 impl Choice {
     /// The request's draws, with `host` its picker, which [`reads_rows`] requires.
-    pub(super) fn new(p: &GenParams, host: Option<RowPick>) -> std::result::Result<Self, String> {
+    pub(super) fn new(p: &GenParams, host: Option<Picker>) -> std::result::Result<Self, String> {
         check(p)?;
         // A worker child's picker answers for fields its parent kept.
         if reads_rows(p) && host.is_none() {
@@ -80,6 +96,21 @@ impl Choice {
         self.host.is_none()
     }
 
+    /// Whether rows beside a chain of drafts can tell this request what may come next.
+    pub(super) fn hints(&self) -> bool {
+        self.stateless() || self.lists() && direct_row_list::serves(self.device.as_ref())
+    }
+
+    /// A guess at the token after a row beside the chain, for a request whose picker keeps state: the one a
+    /// request without that state takes from the row's list. A row whose list does not decide it is passed over
+    /// ([`Self::passed_over`]).
+    // TODO(rusty-bends-overhaul): the picker never hears of such a row, and the guess is only ever a draft.
+    pub(super) fn hint(&self, list: &[u8], pos: u32) -> Result<u32> {
+        let token = direct_row_list::pick(list, VOCAB, self.device.as_ref(), pos)?;
+        self.unreadable.set(token.is_none());
+        token.ok_or_else(|| "a list without a guess".into())
+    }
+
     /// How the drafter guesses for this request: with the draws of its sampler, or None for the
     /// likeliest tokens.
     pub(super) fn guesses(&self) -> Option<&DevSampleParams> {
@@ -88,15 +119,18 @@ impl Choice {
 
     /// The tokens of this request can come from the lists of their rows' best scores.
     pub(super) fn lists(&self) -> bool {
-        self.host.is_none() && direct_row_list::serves(self.device.as_ref())
+        self.host.as_ref().map_or_else(|| direct_row_list::serves(self.device.as_ref()), |h| h.lists)
     }
 
     /// The token after the row at input position `pos` from the list of the row's best scores: what
     /// [`Self::draw`] gives for the row, or None where the list does not decide it.
-    // TODO(rusty-bends-overhaul): a request whose picker keeps state never takes a token from a list.
+    // TODO(rusty-bends-overhaul): a request whose picker keeps state takes a token from a list only through that picker.
     pub(super) fn listed(&self, list: &[u8], pos: u32) -> Result<Option<u32>> {
         if !self.lists() {
             return Ok(None);
+        }
+        if let Some(host) = &self.host {
+            return (host.pick)(Scores::List(list.to_vec()), pos)?.map(known).transpose();
         }
         Ok(direct_row_list::pick(list, VOCAB, self.device.as_ref(), pos)?)
     }
@@ -139,17 +173,19 @@ impl Choice {
             return Err(NOT_FINITE.into());
         }
         if let Some(host) = &self.host {
-            let id = host(logits, pos)?;
-            return u32::try_from(id)
-                .ok()
-                .filter(|&t| (t as usize) < VOCAB)
-                .ok_or_else(|| "Muse Glimmer host pick outside the vocabulary".into());
+            return known((host.pick)(Scores::Row(logits), pos)?.ok_or("a whole row did not decide its token")?);
         }
         Ok(match &self.device {
             Some(params) => sample_row(&logits, params, 0, pos, true).token as u32,
             None => crate::logit_row::largest(&logits),
         })
     }
+}
+
+/// A picker's token as one of the vocabulary.
+fn known(id: i32) -> Result<u32> {
+    let token = u32::try_from(id).ok().filter(|&t| (t as usize) < VOCAB);
+    token.ok_or_else(|| "Muse Glimmer host pick outside the vocabulary".into())
 }
 
 /// The request fields the Direct paths can not serve, refused before the request reaches the
@@ -219,23 +255,42 @@ mod tests {
         assert!(Choice::new(&p, None).is_err());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
-        let pick: RowPick = Arc::new(move |row: Vec<u16>, pos| {
-            log.lock().unwrap().push((row.len(), pos));
-            Ok(7)
+        let pick: RowPick = Arc::new(move |scores, pos| {
+            let (len, token) = match scores {
+                Scores::Row(row) => (row.len(), Some(7)),
+                // the list decides every other position
+                Scores::List(list) => (list.len(), (pos % 2 == 0).then_some(5)),
+            };
+            log.lock().unwrap().push((len, pos));
+            Ok(token)
         });
-        let c = Choice::new(&p, Some(Arc::clone(&pick))).unwrap();
+        let by = |lists| Some(Picker { pick: Arc::clone(&pick), lists });
+        let c = Choice::new(&p, by(false)).unwrap();
         assert!(!c.lists() && !c.sampled());
         assert_eq!(c.listed(&[], 40).unwrap(), None);
         let row = vec![0u8; VOCAB * 2];
         assert_eq!(c.draw(&row, 40).unwrap(), 7);
         assert_eq!(c.draw(&row, 41).unwrap(), 7);
-        assert_eq!(*seen.lock().unwrap(), vec![(VOCAB, 40), (VOCAB, 41)]);
+        assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), vec![(VOCAB, 40), (VOCAB, 41)]);
+        // one whose picker takes lists asks it with the list first
+        let c = Choice::new(&p, by(true)).unwrap();
+        assert!(c.lists() && !c.stateless());
+        assert_eq!([c.listed(&[1; 4], 40).unwrap(), c.listed(&[1; 4], 41).unwrap()], [Some(5), None]);
+        assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), vec![(4, 40), (4, 41)]);
+        // rows beside a chain are guessed at behind the picker's back, and one without a guess is passed over
+        assert!(c.hints() && !Choice::new(&p, by(false)).unwrap().hints());
+        let mut scores = vec![0u16; VOCAB.next_multiple_of(128)];
+        scores[77] = 0x4000;
+        assert_eq!(c.hint(&direct_row_list::list_of(&scores), 40).unwrap(), 77);
+        assert!(!c.passed_over() && seen.lock().unwrap().is_empty());
+        scores[78] = 0x7fc0;
+        assert!(c.hint(&direct_row_list::list_of(&scores), 40).is_err() && c.passed_over() && !c.unreadable());
         // an answer outside the vocabulary is refused
-        let bad: RowPick = Arc::new(|_, _| Ok(VOCAB as i32));
-        assert!(Choice::new(&p, Some(bad)).unwrap().draw(&row, 1).is_err());
+        let bad = Choice::new(&p, Some(Picker { pick: Arc::new(|_, _| Ok(Some(VOCAB as i32))), lists: true })).unwrap();
+        assert!(bad.draw(&row, 1).is_err() && bad.listed(&[], 1).is_err());
         // a forced token comes from the picker of a request that has one, and else from the engine
         p.force_tokens = Some(vec![1]);
-        let c = Choice::new(&p, Some(Arc::clone(&pick))).unwrap();
+        let c = Choice::new(&p, by(false)).unwrap();
         assert!(reads_rows(&p) && Choice::new(&p, None).is_err());
         assert_eq!((0..2).map(|i| c.forced(p.force_tokens.as_deref(), i)).collect::<Vec<_>>(), [None, None]);
         let plain = GenParams { force_tokens: Some(vec![1]), ..Default::default() };
@@ -245,7 +300,7 @@ mod tests {
         // log probabilities alone read rows too, of forced tokens as of others
         for force_tokens in [None, Some(vec![1])] {
             let q = GenParams { logprobs: Some(crate::logprobs::LogprobTap::new(2)), force_tokens, ..Default::default() };
-            assert!(reads_rows(&q) && Choice::new(&q, Some(Arc::clone(&pick))).is_ok());
+            assert!(reads_rows(&q) && Choice::new(&q, by(false)).is_ok());
         }
         assert!(!reads_rows(&GenParams::default()));
     }

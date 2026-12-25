@@ -270,7 +270,13 @@ pub(super) fn audit(
                     assert_eq!(args.len(), prog.sig.ops.len());
                     if i == 4 || i == post {
                         let (file, which, dim) = if i == 4 {
-                            (if u64::from(t) >= direct_gdn::WIDE { "direct_prompt_prepa_gaudi2.o" } else { "gdn_prepg_gaudi2.o" }, 0, QKV)
+                            // (a whole step has both sides of the kept rows in one operand)
+                            let file = match args.len() {
+                                _ if u64::from(t) >= direct_gdn::WIDE => "direct_prompt_prepa_gaudi2.o",
+                                7 => "gdn_prepgs_gaudi2.o",
+                                _ => "gdn_prepg_gaudi2.o",
+                            };
+                            (file, 0, QKV)
                         } else {
                             (
                                 if t >= 64 {

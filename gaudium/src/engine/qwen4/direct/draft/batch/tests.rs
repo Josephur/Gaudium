@@ -85,10 +85,11 @@ fn b2_shared_weights_and_lane_storage_match_every_single_lane_prompt_width() {
         assert!(!b2.weights.contains("df_nofix"));
         let want_weight_count = if nvd > 0 { 95 } else { 93 };
         assert_eq!(b2.weights.regions().count(), want_weight_count);
+        // (one lane keeps the bound of its rings in its state, that of linear caches in its weights)
         assert_eq!(
-            b2.weights.bytes() + CACHE_LINE,
+            b2.weights.bytes() + if ring { 0 } else { CACHE_LINE },
             single_ref.storage.weights,
-            "shared weights equal single-lane weights minus one 128B df_nofix slot"
+            "shared weights equal single-lane weights but for a 128B df_nofix slot"
         );
 
         // Per-lane storage is identical across B=2 and every single-lane prompt width.

@@ -18,6 +18,7 @@ pub mod audio;
 pub mod base64;
 pub mod cache_ram;
 mod card_meter;
+pub(crate) mod checkpoint_id;
 pub mod circuit_breaker;
 pub mod core;
 pub mod dfusion;

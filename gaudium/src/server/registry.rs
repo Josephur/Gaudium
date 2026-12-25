@@ -266,39 +266,102 @@ pub(super) fn restore_from(cfg: &mut ServerConfig, base: &Path) -> Result<bool, 
     } else {
         accepted.clone()
     };
-    // (a context is checked with the drafter its model ends up with)
-    let (sizes, entries): (Vec<_>, Vec<_>) = lines.lines().partition(|l| context_entry(l).is_some());
-    for line in entries.into_iter().chain(sizes) {
+    // (the context and the formats of a model are checked together, with the drafter it ends up with)
+    let (loads, entries): (Vec<_>, Vec<_>) = lines.lines().partition(|l| load_entry(l).is_some());
+    let old = |line: &str| !trial || accepted.lines().any(|l| l == line);
+    for line in entries {
         // a refused entry may have changed the configuration before it was refused
         let mut next = cfg.clone();
         match apply(&mut next, base, line) {
             Ok(()) => *cfg = next,
-            Err(e) if !trial || accepted.lines().any(|l| l == line) => {
+            Err(e) if old(line) => {
                 eprintln!("[server] WARNING: skipped a model registry entry: {e} ({line})");
             }
             Err(e) => return Err(format!("model registry: {e}")),
         }
     }
+    // (of each kind the last line counts, with whether it is new)
+    type Kept<T> = Option<(T, bool)>;
+    let mut models = Vec::<(String, Kept<u64>, Kept<JsonValue>)>::new();
+    for (line, (id, load)) in loads.iter().filter_map(|l| Some((l, load_entry(l)?))) {
+        let i = models.iter().position(|(own, ..)| *own == id).unwrap_or_else(|| {
+            models.push((id, None, None));
+            models.len() - 1
+        });
+        match load {
+            Load::Context(ctx) => models[i].1 = Some((ctx, !old(line))),
+            Load::Formats(v) => models[i].2 = Some((v, !old(line))),
+        }
+    }
+    for (id, ctx, choice) in models {
+        let (new_ctx, new_choice) = (ctx.is_some_and(|c| c.1), choice.as_ref().is_some_and(|c| c.1));
+        let (ctx, choice) = (ctx.map(|c| c.0), choice.map(|c| c.0));
+        let e = match with_load(cfg, &id, ctx, choice.as_ref()) {
+            Ok(next) => {
+                *cfg = next;
+                continue;
+            }
+            Err(e) => e,
+        };
+        // One of the two may go, when it is an accepted one. Beside a new one it goes only when it no longer
+        // loads by itself: what the owner has just chosen is loaded as chosen or not at all.
+        let alone = |ctx, choice| with_load(cfg, &id, ctx, choice).ok();
+        let context_only = || alone(ctx, None).filter(|_| choice.is_some() && !new_choice && (!new_ctx || formats::apply(cfg, &id, choice.as_ref().unwrap()).is_err()));
+        let formats_only = || alone(None, choice.as_ref()).filter(|_| ctx.is_some() && choice.is_some() && !new_ctx && (!new_choice || context::with(cfg, &id, ctx.unwrap()).is_err()));
+        let (kept, lost) = match context_only() {
+            Some(next) => (Some(next), true),
+            None => (formats_only(), false),
+        };
+        if kept.is_none() && (new_ctx || new_choice) {
+            return Err(format!("model registry: {e}"));
+        }
+        eprintln!("[server] WARNING: skipped what the registry keeps for model {id}: {e}");
+        // the model screen says that formats are not loaded
+        let none = kept.is_none();
+        if let Some(next) = kept {
+            *cfg = next;
+        }
+        if choice.is_some() && (lost || none) {
+            formats::lost(cfg, &id, e);
+        }
+    }
     Ok(trial)
 }
 
-/// The model and context of an entry that changes only the context of a served model.
-fn context_entry(line: &str) -> Option<(String, u64)> {
+/// `cfg` with the context and the formats that the registry keeps for model `id`, after the checks of a start.
+fn with_load(cfg: &ServerConfig, id: &str, ctx: Option<u64>, choice: Option<&JsonValue>) -> Result<ServerConfig, String> {
+    let mut next = match ctx {
+        Some(ctx) => context::with(cfg, id, ctx)?.0,
+        None => cfg.clone(),
+    };
+    if let Some(choice) = choice {
+        next = formats::apply(&next, id, choice)?;
+    }
+    // (the start itself says what it leaves out)
+    context::check(&next, id)?;
+    Ok(next)
+}
+
+/// What an entry changes of the load of a served model.
+enum Load {
+    Context(u64),
+    Formats(JsonValue),
+}
+
+/// The model of an entry that changes only how a served model is loaded, and the change.
+fn load_entry(line: &str) -> Option<(String, Load)> {
     let v = json::parse_json(line).ok()?;
     if v.get("path").is_some() || v.get("head").is_some() {
         return None;
     }
-    Some((field(&v, "id").to_string(), v.get("context")?.as_u64()?))
+    let load = match v.get("formats") {
+        Some(choice) => Load::Formats(choice.clone()),
+        None => Load::Context(v.get("context")?.as_u64()?),
+    };
+    Some((field(&v, "id").to_string(), load))
 }
 
 fn apply(cfg: &mut ServerConfig, base: &Path, line: &str) -> Result<(), String> {
-    if let Some((id, ctx)) = context_entry(line) {
-        let (next, _) = context::with(cfg, &id, ctx)?;
-        // (the start itself says what it leaves out)
-        context::check(&next, &id)?;
-        *cfg = next;
-        return Ok(());
-    }
     let v = json::parse_json(line).map_err(|_| "Invalid server registry")?;
     if v.get("head").is_none() {
         return add(cfg, base, &v).map(|_| ());
@@ -444,12 +507,20 @@ pub(super) fn handle(
             && matches!(slot.lifecycle, Lifecycle::Ready(_) | Lifecycle::Parked | Lifecycle::Failed(_))
     };
     let served = served(state);
-    if action == "context_limits" {
+    let roots: Vec<PathBuf> = fs::read_to_string(base.join("roots")).unwrap_or_default().lines().filter(|l| l.starts_with('/')).map(PathBuf::from).collect();
+    let choice = v.get("formats").filter(|f| !matches!(f, JsonValue::Null));
+    if matches!(action, "context_limits" | "load_options") {
         // (the checks note which features a model can take, as its load does)
         if !settled() {
             return write_error(stream, 409, "invalid_request_error", "Wait for the model to load.");
         }
-        return match context::describe(state, served, field(v, "id")) {
+        let id = field(v, "id");
+        let described = || match choice {
+            _ if action == "load_options" => formats::describe(served, id, v, context::capacity(served), &roots),
+            Some(choice) => context::describe(state, &formats::with(served, id, &formats::asked(served, id, choice, &roots)?)?, id),
+            None => context::describe(state, served, id),
+        };
+        return match described() {
             Ok(data) => write_json(stream, 200, &data),
             Err(msg) => write_error(stream, 400, "invalid_request_error", &msg),
         };
@@ -493,7 +564,7 @@ pub(super) fn handle(
                 return Err("Registry is full.".into());
             }
             add(&mut state.cfg.clone(), &base, v)?
-        } else if action == "set_context" {
+        } else if matches!(action, "set_context" | "set_formats") {
             String::new()
         } else {
             let (dir, rows) = heads(state, id)?;
@@ -517,22 +588,37 @@ pub(super) fn handle(
         if !record.is_empty() {
             lines = format!("{lines}{record}\n");
         }
-        // a head and a context change together in one restart
-        if action != "register" && (action == "set_context" || v.get("context").is_some()) {
-            let asked = v.get("context").and_then(JsonValue::as_u64).ok_or("Enter a context length in tokens.")?;
+        // a head, a context and the formats change together in one restart
+        let sized = action == "set_context" || v.get("context").is_some();
+        if action == "set_formats" && choice.is_none() {
+            return Err("Choose the formats to load.".into());
+        }
+        if action != "register" && (sized || choice.is_some()) {
             let id = &state.models[state.model_named(id).ok_or("Unknown model")?].id;
             let mut next = served.clone();
             if !record.is_empty() {
                 apply(&mut next, &base, &record)?;
             }
-            let (next, ctx) = context::with(&next, id, asked)?;
+            let mut kept = Vec::new();
+            if sized {
+                let asked = v.get("context").and_then(JsonValue::as_u64).ok_or("Enter a context length in tokens.")?;
+                let (sized, ctx) = context::with(&next, id, asked)?;
+                next = sized;
+                kept.push(format!(r#"{{"context":{ctx},"id":{}}}"#, jq(id)));
+            }
+            if let Some(choice) = choice {
+                let (line, chosen) = formats::record(&next, id, &formats::asked(&next, id, choice, &roots)?)?;
+                next = chosen;
+                kept.extend(line);
+            }
             notice = context::check(&next, id)?;
-            lines = lines
-                .lines()
-                .filter(|l| context_entry(l).is_none_or(|(own, _)| &own != id))
-                .map(|l| format!("{l}\n"))
-                .collect();
-            lines += &format!("{{\"context\":{ctx},\"id\":{}}}\n", jq(id));
+            // TODO(rusty-bends-overhaul): an edit replaces only this model's lines of the kinds it brings, and
+            // formats that no longer load: the new context was not checked with them.
+            let replaced = |l: &str| load_entry(l).is_some_and(|(own, load)| own == *id && match load {
+                Load::Context(_) => sized,
+                Load::Formats(_) => choice.is_some() || formats::are_lost(served, id),
+            });
+            lines = lines.lines().filter(|l| !replaced(l)).map(str::to_string).chain(kept).map(|l| l + "\n").collect();
         }
         // (held until the trial is written, so no request starts in between)
         let _slot = idle().inspect_err(|_| refused = 409)?;

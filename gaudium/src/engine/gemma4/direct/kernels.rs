@@ -195,14 +195,14 @@ pub(crate) static KERNELS: [TableKernel; 33] = [
     GATED_GELU,
     TableKernel {
         file: "ga_softcap_gaudi2.o",
-        pin: pin("3f9bf5a7c3af81636e2568fcf8c9eed92928ba5478ee9b88fee14a4b92c98256a04fb0b5d5001d9ce8d3f08f8c590991"),
+        pin: pin("d437610156470915b0ab6d8834a02167cdc176823d1caca578f8cccdc201b68aa9dcac52d875603be436553cc5d43d47"),
         operands: &[Input(Bf16), Output(Bf16)],
         scalars: 1,
         validate: softcap,
     },
     TableKernel {
         file: "ga_argmax_gaudi2.o",
-        pin: pin("4239fad17da1f63faa088212d7c8e70e0821a12220f489f53ea5de0197f3f788383791373426793d715f7f9e71870ac7"),
+        pin: pin("b3513d245953dc9f0cc2bb95b6315a408ab0c4a724cd52ea53d9295c932aab7266f474def25090d02089f81498380c4f"),
         operands: &[Input(Bf16), Output(I32)],
         scalars: 0,
         validate: argmax,
@@ -244,7 +244,7 @@ pub(crate) static KERNELS: [TableKernel; 33] = [
     },
     TableKernel {
         file: "ga_softcap_ban_gaudi2.o",
-        pin: pin("1a63081df5744704e5124e6bc61c0ac2af44d4c3c21b3404d720f0f840fe9a3995bfc00369d9853b4c8980c0d288f8a7"),
+        pin: pin("f8cf7e5e0a5500f145519a1426ee27363221cb1925f1894b37f29ece020df23296dc566bb57e092825cf42c8925458f9"),
         operands: &[Input(Bf16), Output(Bf16)],
         scalars: 1 + 2 * BAN_RUNS,
         validate: softcap_ban,
@@ -843,7 +843,7 @@ fn softcap_ban(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<
 }
 
 // TODO(rusty-bends-overhaul): ga_argmax scans column t < T of x {V, T}, V < 2^24, and writes
-// idx[t].
+// idx[t] (the lowest index achieving the finite maximum, or 0 if any element in 0..V is non-finite).
 fn argmax(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
     let [v, n, ..] = t.first().ok_or(PacketError::Job)?.size;
     ok(t.len() == 2
@@ -999,30 +999,10 @@ impl<'k> Kernels<'k> {
         Self { table: Table::Card(table) }
     }
 
-    /// The table bound on the host, to check programs without a card: `files` holds the kernel
-    /// files in table order, `data` the buffers launches may touch and `text` a stand-in kernel
-    /// window apart from them. Each launch passes its kernel's contract and the SDK's binding.
-    /// Only a session binds a kernel that looks up the H6 tables, so such a kernel's launches bind
-    /// the text of one that does not, under its own operands and contract: the views, and so the
-    /// dataflow, are the same.
+    /// Bind the real launch contracts to the planned buffers and a separate kernel window.
     #[cfg(test)]
-    pub(crate) fn host(files: &'k [Vec<u8>], data: &[Span], text: Span) -> Result<Self> {
-        use g2cf_exec::{kernel::Kernel, tpc::KernelSpec};
-        if files.len() != KERNELS.len() {
-            return Err(format!("{} kernel files for a table of {}", files.len(), KERNELS.len()).into());
-        }
-        let spec = |def: &TableKernel, pin| KernelSpec { text_sha384: pin, operands: def.operands, scalar_words: def.scalars, validate: def.validate };
-        let mut own = Vec::with_capacity(files.len());
-        for (def, file) in KERNELS.iter().zip(files) {
-            own.push(spec(def, def.pin).authenticate(Kernel::elf(file, ".text")?).map_err(|e| format!("authenticate {}: {e}", def.file))?);
-        }
-        let plain = own.iter().position(|k| !k.needs_h6()).ok_or("no kernel of the table binds without the H6 tables")?;
-        let stand_in = Kernel::elf(&files[plain], ".text")?;
-        let stand_pin = g2cf_proto::crypto::sha384(stand_in.text());
-        let mut code = Vec::with_capacity(files.len());
-        for (def, k) in KERNELS.iter().zip(own) {
-            code.push(if k.needs_h6() { spec(def, stand_pin).authenticate(Kernel::elf(&files[plain], ".text")?)? } else { k });
-        }
+    pub(crate) fn host(files: Option<&'k crate::engine::direct_abi::TableTexts>, data: &[Span], text: Span) -> Result<Self> {
+        let code = crate::engine::direct_abi::host_table(&KERNELS, files)?;
         let mut owned = data.to_vec();
         owned.push(text);
         Ok(Self { table: Table::Host { code, owned, text } })

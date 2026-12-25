@@ -281,6 +281,9 @@ pub struct MtpGeom {
     /// Rows of one chunk of the global layers' caches, as the main model's.
     pub chunk: u64,
     pub max_chunks: u64,
+    /// The values are kept as the Direct backend's model keeps its own ([`value_rows`]), but for
+    /// those of a longer ring ([`Self::heads_in_a_row`]).
+    pub wide: bool,
     /// The block ends with the ids of the pass that checks it, `ids {block}`: the anchor and the
     /// drafts, instead of `mt_drafts {1, block - 1}`.
     pub checks: bool,
@@ -297,6 +300,13 @@ pub struct MtpGeom {
 }
 
 impl MtpGeom {
+    /// Whether a row of a state of `slots` values holds every head. A product that heads share sums over
+    /// one page of keys at most, and a ring is one product: the heads of a longer one keep their own rows.
+    // TODO(rusty-bends-overhaul): the values of a layer are written and read in the same one of the two orders.
+    fn heads_in_a_row(&self, slots: u64) -> bool {
+        self.wide && slots <= PAGE
+    }
+
     pub fn new(c: MtpConfig, d: &IkDims, max_ctx: u64, ctx_rows: u64) -> Result<Self, String> {
         // `None`: the window (read from the drafter's file) and the pass overflow u64 together
         let ring = mtp_ring_slots(c.window, ctx_rows)
@@ -315,6 +325,7 @@ impl MtpGeom {
             max_ctx,
             chunk: d.chunk,
             max_chunks: max_ctx.div_ceil(d.chunk),
+            wide: d.pieced,
             checks: false,
             rope_hi: max_pos / ROPE_LO + 2,
             vocab_in: d.vocab_in,
@@ -380,9 +391,10 @@ fn state(gb: &mut GraphBuilder, g: &MtpGeom, l: usize, nch: u64, place: &str) ->
         (g.chunk, g.c.nkv * nch, nch)
     };
     let dims = [DH, c, b];
+    let values = if g.heads_in_a_row(c) { [DH * g.c.nkv, c, nx] } else { dims };
     (
         gb.get_or_add_persistent_tensor(format!("{place}mts_L{l}_k"), SynDataType::Bf16, &dims),
-        gb.get_or_add_persistent_tensor(format!("{place}mts_L{l}_v"), SynDataType::Bf16, &dims),
+        gb.get_or_add_persistent_tensor(format!("{place}mts_L{l}_v"), SynDataType::Bf16, &values),
         c,
         nx,
     )
@@ -589,8 +601,14 @@ fn append_attention(gb: &mut GraphBuilder, g: &MtpGeom, q: TensorId, kv: TensorI
             f32_bits((DH as f32).powf(-0.5)),
         ]),
     );
-    let aoc = gb.add_persistent_tensor(format!("{p}aoc"), f32t, &[DH, r, c.nkv * nx]);
-    gb.op_batch_gemm(format!("{p}pv_ctx"), pc, vs, aoc, false, false);
+    let aoc = if g.heads_in_a_row(cs) {
+        let of = value_rows(c.nkv, g.gq());
+        append_ik_values(gb, of, [&format!("{p}pv_ctx"), &format!("{p}aoc")], [pc, vs], t, c.nkv * nx).expect("a block of a few rows")
+    } else {
+        let aoc = gb.add_persistent_tensor(format!("{p}aoc"), f32t, &[DH, r, c.nkv * nx]);
+        gb.op_batch_gemm(format!("{p}pv_ctx"), pc, vs, aoc, false, false);
+        aoc
+    };
     let aob = gb.add_persistent_tensor(format!("{p}aob"), f32t, &[DH, r, c.nkv]);
     gb.op_batch_gemm(format!("{p}pv_blk"), pb, vb, aob, false, false);
     let core = ik_lane_part(gb, lanes, &format!("{p}core"), bf, &[g.w_shape(MtpW::MtpWo).1, t]);
@@ -2255,13 +2273,9 @@ pub(super) mod tests {
     }
 
     #[test]
+    #[ignore = "needs GAUDIUM_INKLING2_DIR with config.json and mtp.safetensors"]
     fn every_planned_weight_packs_to_its_size() {
-        // needs the checkpoint: GAUDIUM_INKLING2_DIR=<dir with config.json and mtp.safetensors>
-        let Some(dir) = std::env::var_os("GAUDIUM_INKLING2_DIR").map(std::path::PathBuf::from)
-        else {
-            eprintln!("skipped: needs GAUDIUM_INKLING2_DIR");
-            return;
-        };
+        let dir = std::path::PathBuf::from(std::env::var_os("GAUDIUM_INKLING2_DIR").expect("set GAUDIUM_INKLING2_DIR"));
         let c =
             MtpConfig::from_config_json(&std::fs::read_to_string(dir.join("config.json")).unwrap())
                 .unwrap();

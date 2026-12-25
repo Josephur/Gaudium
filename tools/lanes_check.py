@@ -148,10 +148,12 @@ def chat(base, model, prompt, mode, seed, max_tokens, api_key, timeout, history=
         "max_tokens": max_tokens,
         "stream": False,
         "gaudium_return_tokens": True,
+        # a fixed day: a template that writes the date (Muse Glimmer's) then gives the same prompt on every day
+        "chat_template_kwargs": {"current_date": "2026-12-24"},
     }
     if prompt in SUITE_IMAGES:
         # as the vision suite asks them: a short answer, no thinking
-        body["chat_template_kwargs"] = {"enable_thinking": False}
+        body["chat_template_kwargs"]["enable_thinking"] = False
     if mode == "greedy":
         body["temperature"] = 0.0
     else:

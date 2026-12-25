@@ -9,19 +9,6 @@ use std::sync::atomic::Ordering;
 pub(super) const ENABLE_FIELD: &str = "gaudium_dfusion";
 pub(super) const CATEGORY_FIELD: &str = "gaudium_dfusion_category";
 
-/// Preserve the caller's opt-out and category on every round. Even an
-/// invalid value must reach the same check as a native chat request.
-pub(super) fn forward_controls(
-    body: &json::JsonValue,
-    chat: &mut Vec<(&str, json::JsonValue)>,
-) {
-    for name in [ENABLE_FIELD, CATEGORY_FIELD] {
-        if let Some(value) = body.get(name) {
-            chat.push((name, value.clone()));
-        }
-    }
-}
-
 pub(super) fn selected(cfg: &ServerConfig, id: &str) -> bool {
     cfg.dfusion.as_ref().is_some_and(|o| {
         o.model
@@ -135,7 +122,7 @@ impl AppState {
                     .ok_or("unknown DFusion category for this model or request")?,
             ),
         };
-        Ok((runtime, crate::dfusion::Request { category, media, admission }))
+        Ok((runtime, crate::dfusion::Request { admission, ..crate::dfusion::Request::new(category, media) }))
     }
     pub(super) fn interrupt_fusion(&self) {
         if let Some((_, f)) = &self.dfusion {
@@ -160,7 +147,7 @@ impl AppState {
                 && slot.engine.is_some()
                 && !slot.admin_parked;
             let waiting = slot.waiting.iter().sum();
-            let turn = self.turn.job.lock().unwrap().is_some();
+            let turn = self.turn.pending();
             // TODO(rusty-bends-overhaul): an idle lesson borrows exactly one
             // ready slot only while no foreground ticket or card waiter exists.
             if !crate::verified::recipe_idle_starts(

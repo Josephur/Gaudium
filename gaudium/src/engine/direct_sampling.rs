@@ -44,6 +44,11 @@ impl Draw {
         Self { lane, position: 0, params: None }
     }
 
+    /// Whether a list can decide this draw at all ([`direct_row_list::serves`]): the card need not make one else.
+    pub(super) fn takes_lists(&self) -> bool {
+        direct_row_list::serves(self.params.as_ref().map(|p| p.to_dev(u32::MAX.into())).as_ref())
+    }
+
     /// The token from the list of the best scores of the lane's row ([`direct_row_list`]): what
     /// [`Row::pick`] gives for the row, or None where the list does not decide it.
     pub(super) fn listed(&self, list: &[u8], vocab: usize) -> Result<Option<u32>, String> {

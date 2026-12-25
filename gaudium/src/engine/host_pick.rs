@@ -2,7 +2,9 @@
 //! Its grammar and generated-token counts move with the request.
 
 use super::{qwen3::samp_rt::dev_params, GenParams};
-use crate::grammar::constraint::{Constraint, Mask};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use super::listed_pick::Gate;
+use crate::grammar::constraint::Constraint;
 use crate::sampler_penalty::{pick_masked_at, PenaltyState};
 
 pub(super) struct Picker {
@@ -57,18 +59,19 @@ impl Picker {
     }
 
     /// A host-picked request's pick proven without its whole row: `prove` gets the ledger
-    /// and the position's grammar mask and returns the token the whole row's pick would take,
+    /// and the position's grammar and returns the token the whole row's pick would take,
     /// or `None` (nothing is committed: read the row and [`Picker::pick_at`] it).
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(super) fn pick_proven(
         &mut self,
         params: &GenParams,
-        prove: impl FnOnce(&PenaltyState, Option<&Mask>) -> Result<Option<i32>, String>,
+        prove: impl FnOnce(&PenaltyState, Gate<'_>) -> Result<Option<i32>, String>,
     ) -> Result<Option<i32>, String> {
         if !params.host_picked() {
             return Err("internal: a proven pick of a request the host does not pick".into());
         }
-        let mask = self.grammar.as_mut().map(Constraint::mask).transpose()?;
-        let Some(predicted) = prove(&self.counts, mask.as_deref())? else {
+        let gate = self.grammar.as_mut().map_or(Gate::Open, Gate::Grammar);
+        let Some(predicted) = prove(&self.counts, gate)? else {
             return Ok(None);
         };
         self.commit(params, predicted)?;

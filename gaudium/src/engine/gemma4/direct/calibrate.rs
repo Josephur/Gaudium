@@ -34,6 +34,7 @@ pub fn calibrate(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn MeasuresScales>
     let mut cfg = cfg.clone();
     (cfg.precision, cfg.fp8_calibrate, cfg.prefix_slots) = (WeightPrecision::Bf16, false, 0);
     let adm = admit(&cfg, card_bytes(), false)?;
+    adm.check_host([])?;
     crate::signals::register_direct()?;
     let owner = Owner::open(&cfg.model_dir, 1, &adm.report, None)?;
     let beside = Beside { bytes: adm.beside_bytes(), ..Default::default() };

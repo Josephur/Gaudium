@@ -17,6 +17,7 @@ use g2cf_exec::{
 
 pub(crate) mod group;
 pub(crate) mod pieces;
+pub(crate) mod reports;
 pub(crate) mod routes;
 pub(crate) mod rows;
 

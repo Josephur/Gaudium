@@ -289,6 +289,10 @@ fn word(n: u64) -> std::result::Result<u32, String> {
 }
 
 impl AudioTower {
+    pub(super) fn layers(&self) -> u64 {
+        self.d.layers
+    }
+
     /// The encoder of `d` for clips of up to `clip` soft tokens in front of a decoder whose rows are
     /// `out` values wide.
     // TODO(rusty-bends-overhaul): an admitted encoder's rows hold the longest clip, and its products

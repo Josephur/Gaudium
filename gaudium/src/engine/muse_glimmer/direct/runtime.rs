@@ -4,8 +4,8 @@ use super::{
     abi::{Bound, Slot, Texts},
     catalog::{Ends, Fp8Slots, Rows, Slots},
     layout::{
-        Drafter,
-        Fp8Acts, Fp8Layout, Kept, ModelLayout, PagesScratch, PfSlots, PrefillScratch, WeightMode,
+        Drafter, Formats,
+        Fp8Acts, Fp8Layout, Kept, ModelLayout, PagesScratch, PfSlots, PrefillScratch,
         BLOCK_Q_ROWS, LBF16_BANK_BYTES, LBF16_TILE_GATE, LBF16_TILE_KV, LBF16_TILE_MLP_DOWN,
         LBF16_TILE_MLP_GU, LBF16_TILE_O, LBF16_TILE_Q, PF_PAGE, PF_PAGES, PF_SLOTS, PF_SLOTS8,
         PF_SWA_FUSED, PF_UNITS, T1_Q_ROWS,
@@ -20,6 +20,7 @@ use crate::engine::direct_pages::{
     grid::PageGrid,
     row_pipe::{self, RowMask, RowPageKernels, RowPageTexts, RowPipeline, RowUnit},
 };
+use crate::engine::direct_prefix::each;
 use crate::engine::direct_row_list;
 use crate::engine::direct_select::SelectTexts;
 use crate::engine::direct_steer::{self, SteerKernel, SteerPlan, SteerRuntime, SteerSpans, SteerText};
@@ -164,6 +165,33 @@ pub(super) fn require_bf16<'a>(store: &'a SafetensorsStore, key: &str, expected_
     Ok(bytes)
 }
 
+/// The matrices of one layer that a load converts to FP8, as `(name, rows, columns)`.
+const DENSE: [(&str, u32, u32); 8] = [
+    ("self_attn.q_proj", Q_DIM, HIDDEN), ("self_attn.k_proj", KV_DIM, HIDDEN), ("self_attn.v_proj", KV_DIM, HIDDEN),
+    ("self_attn.gate_proj", Q_DIM, HIDDEN), ("self_attn.o_proj", HIDDEN, Q_DIM), ("mlp.gate_proj", INTER, HIDDEN),
+    ("mlp.up_proj", INTER, HIDDEN), ("mlp.down_proj", HIDDEN, INTER),
+];
+/// The cache entry of the target's readout in FP8, which the drafter reads.
+const DRAFT_HEAD: &str = "draft_lm_head";
+
+/// The steps of a load's weight upload, for the host memory they take ([`crate::hostmem::Stage`]). What is
+/// copied from the checkpoint or the cache as it is lies in mapped files. `fp8`: the files of a load with FP8
+/// weights; `threads`: [`load_threads`](crate::engine::direct_load::packing::load_threads).
+// TODO(rusty-bends-overhaul): every copy of a weight matrix that a load makes in memory is part of a step.
+pub(super) fn host_steps(fp8: Option<&Fp8Files>, drafter: Drafter, threads: usize) -> Vec<crate::hostmem::Stage> {
+    let step = |what, scratch| crate::hostmem::Stage { what, keeps: 0, scratch };
+    let head = drafter.fp8().then(|| (DRAFT_HEAD.into(), VOCAB as u64, u64::from(HIDDEN)));
+    let layers = (0..N_LAYERS).flat_map(|l| DENSE.map(|(name, n, k)| (format!("L{l}_{name}").into(), n.into(), k.into())));
+    let all = head.into_iter().chain(layers.filter(|_| fp8.is_some()));
+    let cache = fp8.and_then(|f| f.cache.as_deref());
+    let mut steps = vec![step("converting and sending weights", fp8_onescale::conversion(cache, all, threads))];
+    if drafter.present() {
+        // (its own matrices are smaller, and converted one at a time; the buffers of the step before are gone)
+        steps.push(step("rearranging the drafter's fc.weight", u64::from(HIDDEN) * u64::from(super::DG_FC_IN) * 2));
+    }
+    steps
+}
+
 pub(super) fn load_fp8_files(
     cfg: &crate::engine::EngineConfig,
     spec: &ModelSpec,
@@ -304,6 +332,7 @@ pub(super) fn upload_all_weights(
     if fp8.is_some() != layout.fp8.is_some() {
         return Err("FP8 weight upload needs the FP8 layout and its activation table".into());
     }
+    fp8.inspect(|files| files.label());
     let p = &spec.text_prefix;
     card.load(|link| {
         link.pool(|pool| {
@@ -314,12 +343,12 @@ pub(super) fn upload_all_weights(
                 let lm = require_bf16(store, "lm_head.weight", &[VOCAB as u64, u64::from(HIDDEN)])?;
                 let (w8, kb) = fp8_onescale::load_matrix(
                     fp8.and_then(|f| f.cache.as_deref()),
-                    "draft_lm_head",
+                    DRAFT_HEAD,
                     VOCAB,
                     HIDDEN as usize,
                     || Ok(lm.into()),
                 )?;
-                let (name, dst, raw) = ("draft_lm_head", layout.draft.lm_head_fp8, w8.as_bytes().len() as u64);
+                let (name, dst, raw) = (DRAFT_HEAD, layout.draft.lm_head_fp8, w8.as_bytes().len() as u64);
                 pool.copy(name, dst.subspan(0, raw)?, w8)?;
                 if dst.bytes() > raw {
                     pool.zeros(name, dst.subspan(raw, dst.bytes() - raw)?)?;
@@ -2484,69 +2513,87 @@ fn prepare_decode_plan_with(
     };
     let lbf16_arg = lbf16_plan.as_ref().map(|(ctx, banks, outs)| (*ctx, banks, *outs));
 
-    let embed = session.prepare(|b| {
-        if block {
-            build_block_embed_nodes(b, bound, rk, slots, texts, layout, std::slice::from_ref(layout))
-        } else {
-            build_embed_nodes(b, bound, rk, slots, texts, layout)
+    // (one list, in the order they are prepared, so that a program that fails gives back all before it)
+    #[derive(Clone, Copy)]
+    enum Part {
+        Embed,
+        Group(usize),
+        /// Of LBF16 weights, whose groups are programs of half a layer: what follows a layer's attention, and
+        /// the layer up to there.
+        Post(usize),
+        Pre(usize),
+        Tail,
+        Readout,
+        First(usize, usize),
+        Quad(usize, usize),
+        Single(usize, usize),
+        Staged(usize),
+    }
+    let full = |g: usize| 4 * g + PF_SWA_FUSED;
+    let group = |g: usize| -> Vec<Part> {
+        if lbf16_arg.is_none() {
+            return vec![Part::Group(g)];
         }
-    })?;
-
-    let mut groups = Vec::with_capacity(n_groups);
+        let before = (g > 0).then(|| Part::Post(4 * g - 1));
+        before.into_iter().chain((4 * g..full(g)).flat_map(|l| [Part::Pre(l), Part::Post(l)])).chain([Part::Pre(full(g))]).collect()
+    };
+    let n_quads = inplace / DECODE_QUAD_CHUNKS;
+    let staged = layout.kv_chunks as usize > INPLACE_CHUNKS;
+    let mut parts = vec![Part::Embed];
+    parts.extend((0..n_groups).flat_map(group));
+    parts.extend([Part::Tail, Part::Readout]);
     for g in 0..n_groups {
-        check_stop()?;
-        if let Some(lb) = lbf16_arg {
-            let base_l = 4 * g;
-            let full_l = base_l + PF_SWA_FUSED;
-            let mut grp_dags = Vec::with_capacity(8);
-            if g > 0 {
-                let prev_full = base_l - 1;
-                let what = format!("decode_lbf16_full_post(t={},l={})", v.t, prev_full);
-                grp_dags.push(session.prepare_tiled_windows_reusing(&reuse, |b| {
-                    let mut nodes = Vec::with_capacity(112);
-                    append_decode_post_nodes(&mut nodes, b, bound, &views, texts, steer, prev_full, None, Some(base_l), Some(lb))?;
-                    Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what)?, skip))
-                }).map_err(|e| format!("{what} prep: {e}"))?);
-            }
-            for l in base_l..full_l {
-                let what_pre = format!("decode_lbf16_swa_pre(t={},l={})", v.t, l);
-                grp_dags.push(session.prepare_tiled_windows_reusing(&reuse, |b| {
-                    let mut nodes = Vec::with_capacity(48);
-                    append_decode_pre_nodes(&mut nodes, b, bound, &views, texts, l, l > 0 && ends_with_next_norm(steer, l - 1), Some(lb))?;
-                    append_decode_swa_nodes(&mut nodes, b, rk, &views, l, 0)?;
-                    Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what_pre)?, skip))
-                }).map_err(|e| format!("{what_pre} prep: {e}"))?);
-                let what_post = format!("decode_lbf16_swa_post(t={},l={})", v.t, l);
-                grp_dags.push(session.prepare_tiled_windows_reusing(&reuse, |b| {
-                    let mut nodes = Vec::with_capacity(112);
-                    append_decode_post_nodes(&mut nodes, b, bound, &views, texts, steer, l, Some(0), Some(l + 1), Some(lb))?;
-                    Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what_post)?, skip))
-                }).map_err(|e| format!("{what_post} prep: {e}"))?);
-            }
-            let what_fp = format!("decode_lbf16_full_pre(t={},l={})", v.t, full_l);
-            grp_dags.push(session.prepare_tiled_windows_reusing(&reuse, |b| {
-                let mut nodes = Vec::with_capacity(32);
-                append_decode_pre_nodes(&mut nodes, b, bound, &views, texts, full_l, ends_with_next_norm(steer, full_l - 1), Some(lb))?;
-                Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what_fp)?, skip))
-            }).map_err(|e| format!("{what_fp} prep: {e}"))?);
-            groups.push(grp_dags);
-        } else {
-            groups.push(vec![prepare_decode_group(session, bound, rk, &views, texts, steer, &reuse, g)?]);
-        }
+        parts.extend((1..=PF_PAGES).map(|pages| Part::First(g, pages)));
+        parts.extend((0..n_quads).map(|q| Part::Quad(g, q)));
+        parts.extend((1..inplace).map(|c| Part::Single(g, c)));
+    }
+    if staged {
+        parts.extend((1..=PF_PAGES).map(Part::Staged));
     }
 
     let last_l = N_LAYERS - 1;
-    let tail_no_readout = session.prepare_tiled_windows_reusing(&reuse, |b| {
-        let mut nodes = Vec::with_capacity(if lbf16_arg.is_some() { 112 } else { 24 });
-        append_decode_post_nodes(&mut nodes, b, bound, &views, texts, steer, last_l, None, None, lbf16_arg)?;
-        let what = format!("decode_tail(t={})", v.t);
-        Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what)?, skip))
-    })?;
-
-    let tail_readout = if block && lbf16_arg.is_none() {
-        prepare_decode_end(session, bound, slots, &views, texts, steer, &reuse)?
-    } else {
-        session.prepare_tiled_windows_reusing(&reuse, |b| {
+    let made = each(session, parts, |session, part| Ok(match part {
+        Part::Embed => session.prepare(|b| {
+            if block {
+                build_block_embed_nodes(b, bound, rk, slots, texts, layout, std::slice::from_ref(layout))
+            } else {
+                build_embed_nodes(b, bound, rk, slots, texts, layout)
+            }
+        })?,
+        Part::Group(g) => {
+            check_stop()?;
+            prepare_decode_group(session, bound, rk, &views, texts, steer, &reuse, g)?
+        }
+        Part::Post(l) => {
+            check_stop()?;
+            let is_full = is_full_layer(l);
+            let what = format!("decode_lbf16_{}_post(t={},l={l})", if is_full { "full" } else { "swa" }, v.t);
+            session.prepare_tiled_windows_reusing(&reuse, |b| {
+                let mut nodes = Vec::with_capacity(112);
+                append_decode_post_nodes(&mut nodes, b, bound, &views, texts, steer, l, (!is_full).then_some(0), Some(l + 1), lbf16_arg)?;
+                Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what)?, skip))
+            }).map_err(|e| format!("{what} prep: {e}"))?
+        }
+        Part::Pre(l) => {
+            let is_full = is_full_layer(l);
+            let what = format!("decode_lbf16_{}_pre(t={},l={l})", if is_full { "full" } else { "swa" }, v.t);
+            session.prepare_tiled_windows_reusing(&reuse, |b| {
+                let mut nodes = Vec::with_capacity(48);
+                append_decode_pre_nodes(&mut nodes, b, bound, &views, texts, l, l > 0 && ends_with_next_norm(steer, l - 1), lbf16_arg)?;
+                if !is_full {
+                    append_decode_swa_nodes(&mut nodes, b, rk, &views, l, 0)?;
+                }
+                Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what)?, skip))
+            }).map_err(|e| format!("{what} prep: {e}"))?
+        }
+        Part::Tail => session.prepare_tiled_windows_reusing(&reuse, |b| {
+            let mut nodes = Vec::with_capacity(if lbf16_arg.is_some() { 112 } else { 24 });
+            append_decode_post_nodes(&mut nodes, b, bound, &views, texts, steer, last_l, None, None, lbf16_arg)?;
+            let what = format!("decode_tail(t={})", v.t);
+            Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what)?, skip))
+        })?,
+        Part::Readout if block && lbf16_arg.is_none() => prepare_decode_end(session, bound, slots, &views, texts, steer, &reuse)?,
+        Part::Readout => session.prepare_tiled_windows_reusing(&reuse, |b| {
             let mut nodes = Vec::with_capacity(if lbf16_arg.is_some() { 120 } else { 32 });
             append_decode_post_nodes(&mut nodes, b, bound, &views, texts, steer, last_l, None, None, lbf16_arg)?;
             let r_start = nodes.len();
@@ -2558,45 +2605,31 @@ fn prepare_decode_plan_with(
             nodes[r_start].after.push(r_start - 1);
             let what = format!("decode_tail_readout(t={})", v.t);
             Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what)?, skip))
-        })?
-    };
-
-    let mut chunk0 = Vec::with_capacity(n_groups);
-    let n_quads = inplace / DECODE_QUAD_CHUNKS;
-    let mut quad_chunks = Vec::with_capacity(n_groups);
-    let mut single_chunks = Vec::with_capacity(n_groups);
-    for g in 0..n_groups {
-        check_stop()?;
-        let full_l = 4 * g + PF_SWA_FUSED;
-        let mut c0_vec = Vec::with_capacity(PF_PAGES);
-        for pages in 1..=PF_PAGES {
-            c0_vec.push(prepare_decode_chunk_dag(session, rk, &views, Some((full_l, 0)), pages, true)?);
+        })?,
+        Part::First(g, pages) => {
+            check_stop()?;
+            prepare_decode_chunk_dag(session, rk, &views, Some((full(g), 0)), pages, true)?
         }
-        chunk0.push(c0_vec.try_into().map_err(|_| "chunk0 count mismatch")?);
+        Part::Quad(g, q) => prepare_decode_quad_dag(session, rk, v, layout, full(g), q * DECODE_QUAD_CHUNKS)?,
+        Part::Single(g, c) => prepare_decode_chunk_dag(session, rk, &views, Some((full(g), c)), PF_PAGES, false)?,
+        Part::Staged(pages) => prepare_decode_chunk_dag(session, rk, &views, None, pages, false)?,
+    }), |session, dag| Ok(session.release(dag)?))?;
 
-        let mut layer_quads = Vec::with_capacity(n_quads);
-        for q in 0..n_quads {
-            let c0 = q * DECODE_QUAD_CHUNKS;
-            layer_quads.push(prepare_decode_quad_dag(session, rk, v, layout, full_l, c0)?);
-        }
-        quad_chunks.push(layer_quads);
-
-        let mut layer_singles = Vec::with_capacity(inplace.saturating_sub(1));
-        for c in 1..inplace {
-            layer_singles.push(prepare_decode_chunk_dag(session, rk, &views, Some((full_l, c)), PF_PAGES, false)?);
-        }
-        single_chunks.push(layer_singles);
+    let mut made = made.into_iter();
+    fn pages_of(made: &mut impl Iterator<Item = PreparedDag>) -> Result<[PreparedDag; PF_PAGES]> {
+        made.take(PF_PAGES).collect::<Vec<_>>().try_into().map_err(|_| "a chunk of other pages".into())
     }
-
-    let staged_pages = if layout.kv_chunks as usize > INPLACE_CHUNKS {
-        let mut sp = Vec::with_capacity(PF_PAGES);
-        for pages in 1..=PF_PAGES {
-            sp.push(prepare_decode_chunk_dag(session, rk, &views, None, pages, false)?);
-        }
-        Some(sp.try_into().map_err(|_| "staged_pages count mismatch")?)
-    } else {
-        None
-    };
+    const LACKS: &str = "a decode plan without a program";
+    let embed = made.next().ok_or(LACKS)?;
+    let groups: Vec<Vec<_>> = (0..n_groups).map(|g| made.by_ref().take(group(g).len()).collect()).collect();
+    let (tail_no_readout, tail_readout) = (made.next().ok_or(LACKS)?, made.next().ok_or(LACKS)?);
+    let (mut chunk0, mut quad_chunks, mut single_chunks) = (Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..n_groups {
+        chunk0.push(pages_of(&mut made)?);
+        quad_chunks.push(made.by_ref().take(n_quads).collect());
+        single_chunks.push(made.by_ref().take(inplace.saturating_sub(1)).collect());
+    }
+    let staged_pages = if staged { Some(pages_of(&mut made)?) } else { None };
 
     Ok(DecodePlan {
         embed,
@@ -4368,25 +4401,19 @@ impl ResidentModel {
         if tapping.plan.is_some() && tapping.profile.is_none() {
             return Err("Direct taps need a staged NIC profile".into());
         }
-        let fp8 = fp8_files.is_some();
-        if fp8 && lbf16 {
-            return Err("Muse Glimmer Direct cannot combine FP8 and LBF16 dense weights".into());
+        let formats = Formats::of(spec);
+        let fp8 = formats.fp8();
+        if (fp8, formats.weights.is_lbf16()) != (fp8_files.is_some(), lbf16) {
+            return Err("the load was planned for another weight format".into());
         }
         if lbf16 && for_calibrate {
             return Err("FP8 calibration requires BF16 dense weights, not LBF16".into());
         }
-        let wmode = if fp8 {
-            WeightMode::Fp8
-        } else if lbf16 {
-            WeightMode::Lbf16
-        } else {
-            WeightMode::Bf16
-        };
         let h6_bytes = load_h6(h6_path)?;
         let coeffs = Coefficients::verify(H6_VERSION, &h6_bytes)?;
 
         let mut texts = Texts::new();
-        let mut slots = Slots::load_all(&mut texts, kernels_dir, super::layout::values8(fp8))?;
+        let mut slots = Slots::load_all(&mut texts, kernels_dir, formats.values8)?;
         let row_texts = RowPageTexts::load(kernels_dir)?;
         let select_texts = if with_draft {
             Some(SelectTexts::load(kernels_dir)?)
@@ -4429,7 +4456,7 @@ impl ResidentModel {
             .map(super::taps::retain)
             .or_else(|| retain_for_verify.then_some(super::layout::Retain { query: None }));
         let steer_layer = steer.map(|s| s.layer);
-        let req_hbm = ModelLayout::required_hbm_bytes_for_ctx_steer(drafter, wmode, retain, max_ctx, steer_layer);
+        let req_hbm = ModelLayout::required_hbm_bytes_for_ctx_steer(drafter, formats, retain, max_ctx, steer_layer);
         let tap_bytes = super::taps::workspace_bytes(tapping.plan.as_ref())?;
         let config = crate::engine::direct_owner::stock_config(req_hbm + tap_bytes + beside)?;
         let arcs = VerifiedArcs::default();
@@ -4455,7 +4482,7 @@ impl ResidentModel {
 
         let hbm = session.alloc_hbm_aligned(req_hbm, 4096)?;
         let mut layout =
-            ModelLayout::build_for_ctx_steer(hbm.address(), hbm.bytes(), drafter, wmode, retain, max_ctx, steer_layer)?;
+            ModelLayout::build_for_ctx_steer(hbm.address(), hbm.bytes(), drafter, formats, retain, max_ctx, steer_layer)?;
         // Save Tile A's HBM dense A-operands before repointing single-tile prefill into SRAM, so
         // two-tile paired prefill can give both tiles 20 MiB + 20 MiB = 40 MiB of SWA SRAM.
         let pf_a_hbm = layout.prefill;
@@ -4729,7 +4756,7 @@ impl ResidentModel {
     /// A request starts: `tap` receives its readouts, if it asked for any.
     pub(super) fn tap_begin(&mut self, tap: Option<InsightTap>, prompt: usize) -> Result<()> {
         if let Some(taps) = &mut self.taps {
-            taps.begin(0, tap, 0)?;
+            taps.begin(0, tap, Default::default())?;
             taps.run(prompt);
         }
         Ok(())
@@ -5513,6 +5540,64 @@ mod exact_tests {
         assert!(e.has_any_in(512, 1024));
         assert!(e.has_any_in(1000, 1024));
         assert!(!e.has_any_in(1024, 2048));
+    }
+
+    /// What a load converts and rearranges in host memory is asked for before the card is opened: all of it
+    /// without a cache, the drafter's `fc.weight` alone with a warm one.
+    #[test]
+    fn a_host_without_room_for_the_conversions_is_refused_before_the_card() {
+        use crate::engine::direct_load::packing::sending;
+        use crate::hostmem::{peak, HostMemory};
+        const MIB: u64 = 1 << 20;
+        let dir = std::env::temp_dir().join(format!("gaudium-mg-host-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = |cache| Fp8Files { act: Default::default(), cache, about: String::new() };
+        let threads = 32;
+        // (every load has the buffers it sends the target's weights through, also one that converts nothing)
+        let send = sending(threads);
+        let of = |fp8: Option<&Fp8Files>, drafter| peak(&host_steps(fp8, drafter, threads)).0;
+        let (head, fc) = (VOCAB as u64 * u64::from(HIDDEN), u64::from(HIDDEN) * u64::from(HIDDEN) * 10);
+        assert_eq!((head * 2 / MIB, fc * 2 / MIB), (2565, 845)); // 1,282.5 and 422.5 MiB
+        // BF16 weights go to the card from the mapped checkpoint
+        assert_eq!([of(None, Drafter::Absent), of(None, Drafter::Bf16), of(None, Drafter::Fp8)], [send, send, head + send]);
+        // the drafter's own step comes behind them, and is the larger one with few threads
+        assert!(fc < send && fc > sending(1));
+        assert_eq!([Drafter::Absent, Drafter::Bf16].map(|d| peak(&host_steps(None, d, 1)).0), [sending(1), fc]);
+        let cold = files(Some(dir.clone()));
+        // (two matrices at a time beside the pieces under way: there is one readout)
+        let under_way = (threads as u64 + 4) * crate::engine::direct_load::UPLOAD_CHUNK as u64;
+        let dense = DENSE.iter().map(|&(_, n, k)| u64::from(n) * u64::from(k)).max().unwrap();
+        assert_eq!([of(Some(&cold), Drafter::Fp8), of(Some(&cold), Drafter::Absent)], [head + dense + under_way + send, 2 * dense + under_way + send]);
+        assert_eq!(of(Some(&cold), Drafter::Fp8), of(Some(&files(None)), Drafter::Fp8));
+        // the matrices are those the layout has room for
+        let l = ModelLayout::build_mode(0x1001_6000_8000_0000, 256 << 30, true, true).unwrap();
+        let ls = &l.layers[0];
+        let layer: u64 = [ls.q_proj, ls.kv_proj, ls.gate_proj, ls.o_proj, ls.mlp_gate, ls.mlp_up, ls.mlp_down].iter().map(|s| s.bytes()).sum();
+        assert_eq!(layer, DENSE.iter().map(|&(_, n, k)| u64::from(n) * u64::from(k)).sum());
+        // a warm cache: sparse files of the right length
+        let entry = |name: &str, n: u64, bytes: u64| {
+            std::fs::File::create(dir.join(format!("{name}_onescale.w8"))).unwrap().set_len(bytes).unwrap();
+            std::fs::write(dir.join(format!("{name}_onescale.scale")), 1f32.to_le_bytes().repeat(n as usize)).unwrap();
+        };
+        entry(DRAFT_HEAD, VOCAB as u64, head);
+        for (l, (name, n, k)) in (0..N_LAYERS).flat_map(|l| DENSE.map(|d| (l, d))) {
+            entry(&format!("L{l}_{name}"), n.into(), u64::from(n) * u64::from(k));
+        }
+        assert_eq!([of(Some(&cold), Drafter::Fp8), of(Some(&cold), Drafter::Absent)], [send, send]);
+        assert_eq!(peak(&host_steps(Some(&cold), Drafter::Fp8, 1)).0, fc);
+        // codes of another length, or without their scales, are converted again
+        entry(DRAFT_HEAD, VOCAB as u64, head - 1);
+        assert_eq!(of(Some(&cold), Drafter::Fp8), head + send);
+        entry(DRAFT_HEAD, VOCAB as u64, head);
+        std::fs::remove_file(dir.join(format!("{DRAFT_HEAD}_onescale.scale"))).unwrap();
+        let steps = host_steps(Some(&cold), Drafter::Fp8, threads);
+        let need = head + send;
+        assert_eq!(peak(&steps).0, need);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(HostMemory::of_host(need).admit_load(&steps), Ok(()));
+        let e = HostMemory::of_host(need - 1).admit_load(&steps).unwrap_err();
+        assert!(e.contains("converting and sending weights"), "{e}");
     }
 
     #[test]

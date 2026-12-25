@@ -86,9 +86,9 @@ pub(super) fn contract(guid: &str) -> Option<Program> {
         // is unused. Keep the full ABI, including the shared FP32 slot.
         "gaudium_moe_route" => program!(
             "moe_routesg_gaudi2.o",
-            "e9bbb7d7af7b4dba802b99ec6197b386a964f11329e4873bc3a8f17090b21032dd06353806d42d9c6e6d30c50b97b129",
+            "ed6e7b9fea82745a6b42d389a9ee83af4ac7eeb0d4428aa814d728fd5dcc13e34fc99aeae6ed2657cab566e204bfe742",
             ONE, [8, 1],
-            Input(Bf16) => [256, 1],
+            Input(F32) => [256, 1],
             Input(Bf16) => [1, 1],
             Output(I32) => [8, 1],
             Output(F32) => [8, 1],
@@ -158,7 +158,7 @@ pub(super) fn contract(guid: &str) -> Option<Program> {
         // The complete BF16 column, with lowest token ID winning ties.
         "argmax_fwd_bf16" => program!(
             "ga_argmax_gaudi2.o",
-            "4239fad17da1f63faa088212d7c8e70e0821a12220f489f53ea5de0197f3f788383791373426793d715f7f9e71870ac7",
+            "b3513d245953dc9f0cc2bb95b6315a408ab0c4a724cd52ea53d9295c932aab7266f474def25090d02089f81498380c4f",
             ONE, [],
             Input(Bf16) => [248320, 1],
             Output(I32) => [1, 1],

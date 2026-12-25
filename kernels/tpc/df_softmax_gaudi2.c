@@ -4,6 +4,7 @@
 //  in0 sc f32 {Lmax, R, 8}  in1 sb f32 {128, R, 8}  in2 cur int32 {1}  in3 fix int32 {2}
 //  out0 Pc bf16 {Lmax, R, 8}  out1 Pb bf16 {128, R, 8} (interleaved pairs, matched by the V row permutation)
 //  index space: R*8.  scalars: T, Lmax, W
+#include "exp_decay.h"
 #define WRA MkWrA(0b11, 0b11, 0b11, 0b11)
 #define MOVDG_ALL(a, s0, s1, s2, s3, inc) v_f32_mov_dual_group_all_b((a), 0xFFFFFFFF, s0, s1, s2, s3, WRA, (inc))
 #define REDUCE_MAX64(a, P8, P4, P2, P1) ({ float64 _a = (a); float64 _r; \
@@ -59,9 +60,9 @@ void main(tensor sc, tensor sb, tensor cursor, tensor fix, tensor Pc, tensor Pb,
         float64 m = xb;
         for (int j = jlo; j < jend; j += 64) { c[0] = j; m = v_f32_max_b(m, cmask(v_f32_ld_tnsr_b(c, sc), lane + j, lo, cur, fsrc, fdst, NEG)); }
         m = REDUCE_MAX64(m, P8, P4, P2, P1);
-        float64 eb = v_f32_sel_less_i32_b(lane, nb, v_exp_f32(xb - m), 0.f);
+        float64 eb = v_f32_sel_less_i32_b(lane, nb, DEXP_NAN(xb - m), 0.f);
         float64 s = eb;
-        for (int j = jlo; j < jend; j += 64) { c[0] = j; s = s + cmask(v_exp_f32(v_f32_ld_tnsr_b(c, sc) - m), lane + j, lo, cur, fsrc, fdst, 0.f); }
+        for (int j = jlo; j < jend; j += 64) { c[0] = j; s = s + cmask(DEXP_NAN(v_f32_ld_tnsr_b(c, sc) - m), lane + j, lo, cur, fsrc, fdst, 0.f); }
         s = REDUCE64(s, P8, P4, P2, P1);
         float64 inv = v_reciprocal_f32(s);
         { float128 pr; pr.v1 = eb * inv; pr.v2 = 0.f; int5 oc = {0, row, g, 0, 0}; v_bf16_st_tnsr(oc, Pb, v_convert_f32_to_bf16_all_b(pr)); }
@@ -71,8 +72,8 @@ void main(tensor sc, tensor sb, tensor cursor, tensor fix, tensor Pc, tensor Pb,
             float128 pr;
             c[0] = j;      float64 x0 = v_f32_ld_tnsr_b(c, sc);
             c[0] = j + 64; float64 x1 = v_f32_ld_tnsr_b(c, sc);
-            pr.v1 = cmask(v_exp_f32(x0 - m) * inv, lane + j, lo, cur, fsrc, fdst, 0.f);
-            pr.v2 = cmask(v_exp_f32(x1 - m) * inv, lane + (j + 64), lo, cur, fsrc, fdst, 0.f);
+            pr.v1 = cmask(DEXP_NAN(x0 - m) * inv, lane + j, lo, cur, fsrc, fdst, 0.f);
+            pr.v2 = cmask(DEXP_NAN(x1 - m) * inv, lane + (j + 64), lo, cur, fsrc, fdst, 0.f);
             int5 oc = {j, row, g, 0, 0};
             v_bf16_st_tnsr(oc, Pc, v_convert_f32_to_bf16_all_b(pr));
         }

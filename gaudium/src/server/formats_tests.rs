@@ -1,0 +1,419 @@
+//! The table of formats against the checks of a server start, and a choice on its way from the model
+//! screen to the next start.
+use super::embed_http_tests::build_embed_harness;
+use super::*;
+use crate::engine::load_formats::{self as table, Cache, Kind, Support, Weights};
+use crate::json::JsonValue;
+use crate::server::formats::{self, Choice, Drafter};
+use crate::server::registry::{publish, restore_from};
+use std::fs;
+use std::sync::OnceLock;
+
+struct Model {
+    id: String,
+    family: ModelFamily,
+    drafters: Vec<(Kind, Drafter)>,
+}
+
+struct Site {
+    dir: PathBuf,
+    cfg: ServerConfig,
+    models: Vec<Model>,
+}
+
+fn block_drafter(hidden: u64, inter: u64, layers: u64, taps: &str) -> String {
+    format!(
+        r#"{{"architectures": ["DFlash2DraftModel"], "is_causal": false, "hidden_size": {hidden}, "vocab_size": VOCAB, "num_hidden_layers": {layers},
+        "intermediate_size": {inter}, "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128, "rms_norm_eps": 1e-06,
+        "rope_theta": 10000000, "sliding_window": 2048, "use_sliding_window": true,
+        "dflash_config": {{"block_size": 8, "conv_group_size": 16, "conv_kernel_size": 2, "mask_token_id": 248070, "selector_rank": 256,
+        "selector_top_k": 16, "target_layer_ids": {taps}}}}}"#
+    )
+}
+
+/// The drafter made for the 31B Gemma 4, as its `config.json` describes it.
+const GEMMA_ASSISTANT: &str = r#"{"architectures": ["Gemma4AssistantForCausalLM"], "backbone_hidden_size": 5376, "centroid_intermediate_top_k": 32,
+"model_type": "gemma4_assistant", "num_centroids": 2048, "tie_word_embeddings": true, "use_ordered_embeddings": false,
+"text_config": {"_name_or_path": "", "architectures": null, "attention_bias": false, "attention_k_eq_v": true,
+"chunk_size_feed_forward": 0, "enable_moe_block": false, "final_logit_softcapping": null, "global_head_dim": 512, "head_dim":
+256, "hidden_activation": "gelu_pytorch_tanh", "hidden_size": 1024, "hidden_size_per_layer_input": 0, "intermediate_size":
+8192, "is_encoder_decoder": false, "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention",
+"full_attention"], "model_type": "gemma4_text", "moe_intermediate_size": null, "num_attention_heads": 32, "num_experts": null,
+"num_global_key_value_heads": 4, "num_hidden_layers": 4, "num_key_value_heads": 16, "num_kv_shared_layers": 4,
+"output_attentions": false, "output_hidden_states": false, "problem_type": null, "return_dict": true, "rms_norm_eps": 1e-06,
+"rope_parameters": {"full_attention": {"partial_rotary_factor": 0.25, "rope_theta": 1000000.0, "rope_type": "proportional"},
+"sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"}}, "sliding_window": 1024, "tie_word_embeddings": true,
+"top_k_experts": null, "use_bidirectional_attention": null, "use_double_wide_mlp": false, "vocab_size": 262144,
+"vocab_size_per_layer_input": 0}}"#;
+
+/// One checkpoint description of every family with a Direct engine, its drafters and a table of scales for
+/// every matrix, each served with one slot and with four. No weights: the checks of a start read none.
+fn site() -> &'static Site {
+    static SITE: OnceLock<Site> = OnceLock::new();
+    SITE.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("gaudium-formats-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let put = |name: &str, config: &str| {
+            fs::create_dir_all(dir.join(name)).unwrap();
+            fs::write(dir.join(name).join("config.json"), config).unwrap();
+            dir.join(name)
+        };
+        let h6 = dir.join("h6");
+        put("q38", crate::vision::test_util::QWEN38_27B_CONFIG);
+        put("q3", r#"{"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3", "attention_bias": false, "hidden_size": 4096,
+            "intermediate_size": 12288, "num_hidden_layers": 36, "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128,
+            "vocab_size": 151936, "max_position_embeddings": 40960, "rms_norm_eps": 1e-6, "rope_scaling": null, "rope_theta": 1000000,
+            "sliding_window": null, "tie_word_embeddings": false, "eos_token_id": 151645, "bos_token_id": 151643}"#);
+        fs::write(&h6, b"h6").unwrap();
+        let routed = crate::engine::moe::tests::QWEN36_MOE_CONFIG.replacen(r#""quantization_config": {"quant_method": "fp8", "fmt": "e4m3", "weight_block_size": [128, 128]},"#, "", 1);
+        put("q36", &routed);
+        crate::engine::qwen4::direct::fp8_request(&dir.join("q4"));
+        put("glimmer", &crate::engine::muse_glimmer::tests::glimmer_15_config());
+        put("gemma", &crate::engine::gemma4::tests::b31_config().replacen(r#""vocab_size""#, r#""max_position_embeddings": 262144, "vocab_size""#, 1));
+        put("inkling", crate::engine::inkling2::vision::tests::CONFIG);
+        let vocab = |s: String| s.replace("VOCAB", "248320");
+        let spine = Drafter::File(put("q38-dspine", crate::engine::qwen3::spec::readout::tests::DSPINE_27B));
+        let q38_flash = Drafter::File(put("q38-dflash2", &vocab(block_drafter(5120, 17408, 5, "[5, 19, 33, 47, 61]"))));
+        let q3_spine = Drafter::File(put("q3-dspine", crate::engine::qwen3::spec::dspine::tests::CFG_8B));
+        let q3_flash = block_drafter(4096, 12288, 5, "[1, 9, 17, 25, 33]").replace("VOCAB", "151936").replace("248070", "151669");
+        let q3_flash = Drafter::File(put("q3-dflash2", &q3_flash));
+        let q36_flash = Drafter::File(put("q36-dflash2", &vocab(block_drafter(2048, 6144, 6, "[1, 6, 11, 16, 22, 27, 32, 37]"))));
+        let q4_flash = vocab(block_drafter(2048, 6144, 5, "[19, 23, 27, 31, 35]")).replace(r#""is_causal": false"#, r#""is_causal": true"#)
+            .replace(r#""num_attention_heads": 32, "num_key_value_heads": 8"#, r#""num_attention_heads": 16, "num_key_value_heads": 2"#).replace("248070", "248077");
+        let q4_flash = Drafter::File(put("q4-dflash2", &q4_flash));
+        let assistant = put("glimmer-dflash2", r#"{"architectures": ["DFlash2DraftModel"], "model_type": "qwen3", "hidden_size": 6656, "intermediate_size": 19968,
+            "num_hidden_layers": 5, "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128, "rms_norm_eps": 1e-05, "vocab_size": 202048,
+            "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"}, "is_causal": false, "sliding_window": 2048, "use_sliding_window": true,
+            "dflash_config": {"block_size": 16, "mask_token_id": 201818, "target_layer_ids": [1, 13, 25, 37, 49], "conv_kernel_size": 2,
+            "conv_group_size": 16, "selector_rank": 256, "selector_top_k": 16}}"#);
+        crate::engine::muse_glimmer::direct::draft_headers(&assistant);
+        let glimmer_flash = Drafter::File(assistant);
+        let gemma_draft = Drafter::File(put("gemma-assistant", GEMMA_ASSISTANT));
+        let families = [
+            ("q3", ModelFamily::Qwen3, vec![(Kind::DFlash2, q3_flash), (Kind::DSpine, q3_spine), (Kind::Mtp, Drafter::Own)]),
+            ("q38", ModelFamily::Qwen35Dense, vec![(Kind::DFlash2, q38_flash.clone()), (Kind::DSpine, spine.clone()), (Kind::Mtp, Drafter::Own)]),
+            ("q36", ModelFamily::Qwen35Moe, vec![(Kind::DFlash2, q36_flash), (Kind::DSpine, spine.clone()), (Kind::Mtp, Drafter::Own)]),
+            ("q4", ModelFamily::Qwen4Moe, vec![(Kind::DFlash2, q4_flash), (Kind::DSpine, spine.clone()), (Kind::Mtp, Drafter::Own)]),
+            ("glimmer", ModelFamily::MuseGlimmer, vec![(Kind::DFlash2, glimmer_flash), (Kind::DSpine, spine.clone()), (Kind::Mtp, Drafter::Own)]),
+            ("gemma", ModelFamily::Gemma4, vec![(Kind::DFlash2, q38_flash.clone()), (Kind::DSpine, spine.clone()), (Kind::Mtp, gemma_draft)]),
+            ("inkling", ModelFamily::Inkling2, vec![(Kind::DFlash2, q38_flash), (Kind::DSpine, spine), (Kind::Mtp, Drafter::Own)]),
+        ];
+        for name in ["q3-dspine", "q3-dflash2", "q38-dspine", "q38-dflash2", "q36-dflash2", "q4-dflash2"] {
+            // (weights a reader can open; none is there)
+            fs::write(dir.join(name).join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
+        }
+        let e = build_embed_harness(&[("first", true, Some("last"))], 4096, 64, 1, Vec::new(), None);
+        let mut cfg = e.h.state.cfg.clone();
+        cfg.mock_engine = None;
+        if let Some(kernels) = std::env::var_os("GAUDIUM_KERNELS") {
+            cfg.kernels_dir = kernels.into();
+        }
+        (cfg.models, cfg.per_model, cfg.vision, cfg.prefix_slots) = (Vec::new(), Vec::new(), false, 0);
+        let mut models = Vec::new();
+        for (name, family, drafters) in families {
+            let scales = dir.join(format!("{name}.scales"));
+            let layers = crate::engine::model_spec(&dir.join(name)).unwrap().n_layers;
+            let sites = ["h", "core", "h2", "m", "ms", "me"];
+            let text: String = (0..layers).flat_map(|l| sites.map(|s| format!("L{l}_{s} 2 30.0 1.0\n"))).collect();
+            fs::write(&scales, text).unwrap();
+            // (the experts of Qwen3.6 share a launch by the count of slots)
+            let counts: &[u64] = if name == "q36" { &[1, 3, 4] } else { &[1, 4] };
+            for &lanes in counts {
+                let id = format!("formats-{name}-{lanes}");
+                cfg.models.push(ModelSpecEntry { id: id.clone(), dir: dir.join(name) });
+                let own = ModelRunOptions {
+                    parallel: Some(lanes),
+                    max_ctx: Some(lanes * 8192),
+                    precision: Some(crate::engine::fp8_graph::WeightPrecision::Bf16),
+                    fp8_act: None,
+                    ..Default::default()
+                };
+                cfg.per_model.push((id.clone(), own));
+                models.push(Model { id, family, drafters: drafters.clone() });
+            }
+            // a name of the same files that brings the scales, as a server with an FP8 name has one (Glimmer needs
+            // no table, Inkling 2 takes none)
+            let (precision, scales) = match name {
+                "glimmer" | "inkling" => (crate::engine::fp8_graph::WeightPrecision::Bf16, None),
+                _ => (crate::engine::fp8_graph::WeightPrecision::Fp8, Some(scales)),
+            };
+            let id = format!("formats-{name}-scales");
+            cfg.models.push(ModelSpecEntry { id: id.clone(), dir: dir.join(name) });
+            // (one slot of Qwen4 is planned with the kernel files at hand, several without)
+            let lanes = if name == "q4" { 4 } else { 1 };
+            let own = ModelRunOptions { max_ctx: Some(lanes * 8192), parallel: Some(lanes), precision: Some(precision), fp8_act: scales, ..Default::default() };
+            cfg.per_model.push((id, own));
+        }
+        let of = |place: usize| cfg.models.iter().map(|m| m.id.clone()).filter(|id| {
+            let name = id.split('-').nth(1).unwrap();
+            place == match name { "q4" => 1, "glimmer" => 2, "gemma" => 3, "inkling" => 4, _ => 0 }
+        }).collect::<Vec<_>>();
+        direct::select_for_tests(std::array::from_fn(of), h6);
+        Site { dir, cfg, models }
+    })
+}
+
+/// A family that learns a format, or loses one, without the table fails here, and so does a line of the
+/// table without an engine behind it.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn the_table_of_formats_is_what_a_server_start_takes() {
+    let site = site();
+    let mut asked = Vec::new();
+    for m in &site.models {
+        for weights in Weights::ALL.into_iter().filter(|w| w.precision().is_some()) {
+            for cache in Cache::ALL {
+                asked.push((m, None, Choice { weights, cache, drafter: Drafter::None, draft_fp8: None }));
+                // (a drafter meets each format of the weights and of the cache once, not every pair)
+                let pairs = [(Weights::Bf16, Cache::Bf16), (Weights::Fp8, Cache::Bf16), (Weights::Fp8, Cache::Bf16Fp8), (Weights::Fp8Experts, Cache::Bf16)];
+                for (kind, drafter) in m.drafters.iter().filter(|_| pairs.contains(&(weights, cache))) {
+                    for fp8 in [false, true] {
+                        asked.push((m, Some(*kind), Choice { weights, cache, drafter: drafter.clone(), draft_fp8: Some(fp8) }));
+                    }
+                }
+            }
+        }
+    }
+    let wrong = formats::each(&asked, |(m, kind, c)| {
+        let (_, shape) = formats::shape_of(&site.cfg, &m.id).unwrap();
+        assert_eq!(shape.family, m.family);
+        let own = m.drafters.iter().any(|(k, d)| *k == Kind::Mtp && *d == Drafter::Own);
+        let mut parts = vec![table::weights(&shape, c.weights), table::cache(&shape, c.cache, c.weights)];
+        parts.extend(kind.map(|k| table::drafter(&shape, k, own)));
+        parts.extend(kind.zip(c.draft_fp8).and_then(|(k, fp8)| table::draft_format(&shape, k, fp8)));
+        let built = parts.iter().all(|p| *p == Support::Built);
+        let start = std::panic::catch_unwind(|| formats::admit(&site.cfg, &m.id, c, None))
+            .unwrap_or_else(|_| Err(direct::Refusal::Other("a panic, see above".into())));
+        // A start of Inkling 2, or of one slot of Qwen4, reads weights or kernel files, which these checkpoints
+        // do not have, before or behind the check of its formats: that check is then asked by itself. Of the
+        // drafters of Qwen4 it says nothing.
+        let takes = match &start {
+            Ok(_) | Err(direct::Refusal::Room(_)) => true,
+            Err(direct::Refusal::Other(e)) if e.contains("No such file") && !e.contains("activation-scale table") => {
+                let silent = m.family == ModelFamily::Qwen4Moe && kind.is_some();
+                let judged = || formats::judged(&formats::with(&site.cfg, &m.id, c).ok()?, &m.id).ok();
+                if silent { built } else { judged().is_some_and(|(got, _)| got == *c) }
+            }
+            Err(direct::Refusal::Other(_)) => false,
+        };
+        // the check that plans nothing never says other formats than the plan
+        if let (Ok(a), Ok((got, _))) = (&start, formats::with(&site.cfg, &m.id, c).and_then(|cfg| formats::judged(&cfg, &m.id))) {
+            assert_eq!(a.choice, got, "{}", m.id);
+        }
+        (built != takes).then(|| format!("{} {}: the table {parts:?}, a start {:?}", m.id, formats::label(c, *kind), start.err()))
+    });
+    let wrong: Vec<_> = wrong.into_iter().flatten().collect();
+    assert!(wrong.is_empty(), "{} of {} choices:\n{}", wrong.len(), asked.len(), wrong.join("\n"));
+}
+
+#[test]
+fn only_so_many_plans_are_made_at_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let (gate, now, most) = (formats::Gate(Mutex::new(0), std::sync::Condvar::new()), AtomicUsize::new(0), AtomicUsize::new(0));
+    formats::each(&[(); 40], |()| {
+        let _place = gate.enter(3);
+        most.fetch_max(now.fetch_add(1, SeqCst) + 1, SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        now.fetch_sub(1, SeqCst);
+    });
+    assert!((1..=3).contains(&most.load(SeqCst)));
+    assert_eq!(*gate.0.lock().unwrap(), 0);
+}
+
+fn text<'a>(v: &'a JsonValue, path: &[&str]) -> &'a str {
+    at(v, path).as_str().unwrap_or_else(|| panic!("no text at {path:?}"))
+}
+
+fn at<'a>(v: &'a JsonValue, path: &[&str]) -> &'a JsonValue {
+    path.iter().fold(v, |v, k| match k.parse::<usize>() {
+        Ok(i) => &v.as_array().unwrap()[i],
+        Err(_) => v.get(k).unwrap_or_else(|| panic!("no field {k}")),
+    })
+}
+
+/// The options of one part of a described screen: value and state, and the whole option of `want`.
+fn options<'a>(screen: &'a JsonValue, part: &str) -> Vec<&'a JsonValue> {
+    let parts = at(screen, &["parts"]).as_array().unwrap();
+    let part = parts.iter().find(|p| text(p, &["key"]) == part).unwrap();
+    at(part, &["options"]).as_array().unwrap().iter().collect()
+}
+
+fn option<'a>(screen: &'a JsonValue, part: &str, value: &str) -> &'a JsonValue {
+    options(screen, part).into_iter().find(|o| text(o, &["value"]) == value).unwrap_or_else(|| panic!("{part} has no {value}"))
+}
+
+fn screen(cfg: &ServerConfig, id: &str, asked: &str) -> JsonValue {
+    let v = json::parse_json(asked).unwrap();
+    let card = Some(crate::engine::direct_hbm::TEST_CARD_BYTES);
+    json::parse_json(&formats::describe(cfg, id, &v, card, &[]).unwrap()).unwrap()
+}
+
+/// The same parts and formats are on the screen of every model; what differs is the state of each, always
+/// with a reason, and with a choice that a start takes where it can be picked.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn every_format_is_on_every_screen_with_a_choice_or_a_reason() {
+    let site = site();
+    // (Inkling 2 is planned from the headers of its weights, which no test has)
+    let models: Vec<_> = site.models.iter().filter(|m| m.id.ends_with("-1") && m.family != ModelFamily::Inkling2).collect();
+    let seen: std::collections::BTreeSet<String> = formats::each(&models, |m| {
+        let id = m.id.replace("-1", "-scales");
+        let s = screen(&site.cfg, &id, "{}");
+        let fixed: Vec<Vec<&str>> = ["weights", "keys", "values", "draft", "head"].map(|p| options(&s, p).iter().map(|o| text(o, &["value"])).collect()).to_vec();
+        for kind in Kind::ALL {
+            assert!(options(&s, "drafter").iter().any(|o| text(o, &["label"]) == kind.label()), "{id} {}", kind.label());
+        }
+        for part in ["weights", "keys", "values", "drafter", "draft", "head"] {
+            for o in options(&s, part) {
+                match text(o, &["state"]) {
+                    "ok" => {
+                        let choice = formats::parse(at(o, &["formats"])).unwrap();
+                        // (the screen planned it already)
+                        let entry = text(o, &["entry"]);
+                        assert_eq!(formats::judged(&formats::with(&site.cfg, entry, &choice).unwrap(), entry).unwrap().0, choice, "{id} {part}");
+                    }
+                    "later" | "never" => assert!(text(o, &["why"]).len() > 10, "{id} {part}: {}", text(o, &["value"])),
+                    other => panic!("{other}"),
+                }
+            }
+        }
+        assert!(at(&s, &["plan", "bytes"]).as_u64().is_some_and(|n| n > 1 << 30), "{id}");
+        format!("{fixed:?}")
+    }).into_iter().collect();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+}
+
+/// The owner's case: Muse Glimmer with FP8 weights. Its keys are BF16 and FP8 is told as open work, its
+/// values are chosen, its drafter goes or stays and has a format of its own.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn glimmer_offers_values_drafter_and_the_drafters_format() {
+    let site = site();
+    let id = "formats-glimmer-scales";
+    let fp8 = option(&screen(&site.cfg, id, "{}"), "weights", "fp8").clone();
+    let ask = |formats: &JsonValue| screen(&site.cfg, id, &format!(r#"{{"formats":{}}}"#, formats::json_of(&formats::parse(formats).unwrap())));
+    let s = ask(at(&fp8, &["formats"]));
+    // (FP8 values come with FP8 weights unasked, as at a start)
+    assert_eq!(["keys", "values", "drafter"].map(|k| text(&s, &["formats", k])), ["bf16", "fp8", "none"]);
+    let state = |s: &JsonValue, part: &str, value: &str| text(option(s, part, value), &["state"]).to_string();
+    assert_eq!(["bf16", "fp8"].map(|v| state(&s, "keys", v)), ["ok", "later"]);
+    assert_eq!(["bf16", "fp8", "int4"].map(|v| state(&s, "values", v)), ["ok", "ok", "later"]);
+    assert_eq!(["bf16", "fp8"].map(|v| state(&s, "draft", v)), ["never", "never"], "no drafter yet");
+    assert_eq!(at(option(&s, "keys", "fp8"), &["issue"]).as_u64(), Some(447));
+    let flash = options(&s, "drafter").into_iter().find(|o| text(o, &["label"]) == "DFlash2").unwrap();
+    // (no name on this server drafts with it: it is found beside the checkpoint)
+    assert!(text(flash, &["value"]).ends_with("glimmer-dflash2") && text(flash, &["state"]) == "ok");
+    let s = ask(at(flash, &["formats"]));
+    assert_eq!(["bf16", "fp8"].map(|v| state(&s, "draft", v)), ["ok", "ok"]);
+    assert_eq!(text(&s, &["formats", "draft"]), "fp8", "it follows the model until it is chosen");
+    let s = ask(at(option(&s, "draft", "bf16"), &["formats"]));
+    assert_eq!((text(&s, &["formats", "draft"]), text(&s, &["formats", "weights"])), ("bf16", "fp8"));
+    assert_eq!(text(&s, &["label"]), "FP8 weights, BF16 keys and FP8 values, DFlash2 in BF16");
+    // a drafter from elsewhere is refused, also one that exists
+    let other = site.dir.join("q38-dflash2");
+    let v = json::parse_json(&format!(r#"{{"formats":{{"weights":"fp8","keys":"bf16","values":"fp8","drafter":"{}","draft":"bf16"}}}}"#, other.display())).unwrap();
+    assert!(formats::describe(&site.cfg, id, &v, None, &[]).unwrap_err().contains("not one of this model's"));
+}
+
+/// A choice is written as one line, applied at the next start to the options of the start and gone when the
+/// start's own formats are chosen again. One that no longer loads is told and never swapped for another.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn a_choice_reaches_the_next_start_whole_or_not_at_all() {
+    let site = site();
+    let id = "formats-glimmer-scales";
+    let base = site.dir.join("registry");
+    fs::create_dir_all(&base).unwrap();
+    fs::write(base.join("roots"), "").unwrap();
+    let flash = Drafter::File(site.dir.join("glimmer-dflash2"));
+    let choice = Choice { weights: Weights::Fp8, cache: Cache::Bf16, drafter: flash, draft_fp8: Some(false) };
+    let (line, next) = formats::record(&site.cfg, id, &choice).unwrap();
+    let line = line.unwrap();
+    assert_eq!(formats::current(&next, id).unwrap().0, choice);
+    let own = |cfg: &ServerConfig| format!("{:?}", cfg.per_model.iter().find(|(k, _)| k == id).unwrap().1);
+    // trial and accepted alike, beside a context of the same model
+    let lines = format!("{{\"context\":16384,\"id\":\"{id}\"}}\n{line}\n");
+    for file in ["pending", "active"] {
+        publish(&base, file, &lines).unwrap();
+        let mut cfg = site.cfg.clone();
+        assert_eq!(restore_from(&mut cfg, &base), Ok(file == "pending"));
+        assert_eq!(formats::current(&cfg, id).unwrap().0, choice);
+        assert!(formats::changed(&cfg, id) && own(&cfg).contains("max_ctx: Some(16384)"));
+        // a later choice replaces it, and the start's own formats leave the start's own options
+        let first = formats::current(&site.cfg, id).unwrap().0;
+        let (line, back) = formats::record(&cfg, id, &first).unwrap();
+        assert_eq!((line, own(&back)), (None, own(&site.cfg).replace("max_ctx: Some(8192)", "max_ctx: Some(16384)")));
+    }
+    // what a family does not run, or a drafter this server did not find, is refused with the reason
+    let refused = |c: Choice| formats::record(&site.cfg, id, &c).map(|_| ()).unwrap_err();
+    assert!(!refused(Choice { cache: Cache::Fp8, ..choice.clone() }).is_empty());
+    let asked = |c: &Choice| formats::asked(&site.cfg, id, &json::parse_json(&formats::json_of(c)).unwrap(), &[]);
+    assert_eq!(asked(&choice).unwrap(), choice);
+    assert!(asked(&Choice { drafter: Drafter::File("/elsewhere".into()), ..choice.clone() }).unwrap_err().contains("drafters shown"));
+    // the files of an accepted choice went away: the server starts, keeps the context and says so
+    let gone = lines.replace("glimmer-dflash2", "glimmer-gone");
+    publish(&base, "active", &gone).unwrap();
+    let mut cfg = site.cfg.clone();
+    assert_eq!(restore_from(&mut cfg, &base), Ok(false));
+    assert!(own(&cfg).contains("max_ctx: Some(16384)") && !formats::changed(&cfg, id));
+    assert!(formats::catalog(&cfg, id).contains(r#""formatsLost":""#));
+    // as a trial it ends the start, and the accepted lines come back at the next one
+    publish(&base, "active", &lines).unwrap();
+    publish(&base, "pending", &gone).unwrap();
+    assert!(restore_from(&mut site.cfg.clone(), &base).is_err());
+    let mut cfg = site.cfg.clone();
+    assert_eq!(restore_from(&mut cfg, &base), Ok(false));
+    assert_eq!(formats::current(&cfg, id).unwrap().0, choice);
+}
+
+/// What is new in the registry is loaded as chosen or ends the trial; what was accepted before and no longer
+/// loads never stands in its way.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn an_accepted_line_that_no_longer_loads_does_not_end_a_trial() {
+    let site = site();
+    let id = "formats-glimmer-scales";
+    let base = site.dir.join("registry-stale");
+    fs::create_dir_all(&base).unwrap();
+    fs::write(base.join("roots"), "").unwrap();
+    let choice = Choice { weights: Weights::Fp8, cache: Cache::Bf16, drafter: Drafter::None, draft_fp8: None };
+    let good = formats::record(&site.cfg, id, &choice).unwrap().0.unwrap() + "\n";
+    let gone = format!("{{\"formats\":{},\"id\":\"{id}\"}}\n", formats::json_of(&Choice { drafter: Drafter::File("/gone".into()), draft_fp8: Some(true), ..choice.clone() }));
+    let context = |id: &str, n: u64| format!("{{\"context\":{n},\"id\":\"{id}\"}}\n");
+    let start = |accepted: &str, new: &str| {
+        publish(&base, "active", accepted).unwrap();
+        publish(&base, "pending", &format!("{accepted}{new}")).unwrap();
+        let mut cfg = site.cfg.clone();
+        restore_from(&mut cfg, &base).map(|trial| {
+            assert!(trial);
+            (formats::current(&cfg, id).unwrap().0, crate::server::ctx_budget::CtxBudget::of(&cfg, id).per_slot().ok(), formats::are_lost(&cfg, id))
+        })
+    };
+    let own = formats::current(&site.cfg, id).unwrap().0;
+    // another model that left the command line, with a context and with formats
+    for left in [context("left", 16_384), good.replace(id, "left")] {
+        assert_eq!(start(&left, &good), Ok((choice.clone(), Some(8192), false)), "{left}");
+    }
+    // the same model: its drafter went away, and a new context comes
+    assert_eq!(start(&gone, &context(id, 16_384)), Ok((own, Some(16_384), true)));
+    // its accepted context is none any more, and new formats come
+    assert_eq!(start(&context(id, 0), &good), Ok((choice, Some(8192), false)));
+    // what is new and does not load ends the trial, whatever was accepted
+    for (accepted, new) in [(String::new(), &gone), (context(id, 16_384), &gone), (good.clone(), &context(id, 0)), (gone.clone(), &context(id, 0))] {
+        assert!(start(&accepted, new).is_err(), "{accepted}{new}");
+    }
+}
+
+/// A name whose own formats were changed still lends the scales it was started with.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn the_scales_of_a_name_that_runs_bf16_now_are_still_found() {
+    let site = site();
+    let plain = Choice { weights: Weights::Bf16, cache: Cache::Bf16, drafter: Drafter::None, draft_fp8: None };
+    let (line, cfg) = formats::record(&site.cfg, "formats-q38-scales", &plain).unwrap();
+    assert!(line.is_some());
+    for id in ["formats-q38-1", "formats-q38-4"] {
+        let next = formats::with(&cfg, id, &Choice { weights: Weights::Fp8, ..plain.clone() }).unwrap();
+        assert_eq!(formats::judged(&next, id).unwrap().0.weights, Weights::Fp8, "{id}");
+    }
+}

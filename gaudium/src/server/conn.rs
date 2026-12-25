@@ -42,6 +42,8 @@ pub(super) struct Conn {
     written: Arc<Mutex<Written>>,
     /// The client speaks HTTP/1.1, so it accepts an interim response.
     interim: bool,
+    /// The response asks the client not to send the request again by itself.
+    no_retry: bool,
 }
 
 enum Io {
@@ -68,6 +70,7 @@ impl From<TcpStream> for Conn {
             hsts: Arc::from(""),
             written: Arc::new(Mutex::new(Written::Nothing)),
             interim: false,
+            no_retry: false,
         }
     }
 }
@@ -83,6 +86,7 @@ impl Conn {
             hsts: Arc::from(""),
             written: Arc::new(Mutex::new(Written::Nothing)),
             interim: false,
+            no_retry: false,
         }
     }
 
@@ -121,6 +125,7 @@ impl Conn {
             hsts,
             written: Arc::new(Mutex::new(Written::Nothing)),
             interim: false,
+            no_retry: false,
         })
     }
 
@@ -133,6 +138,17 @@ impl Conn {
     /// connection carries, or `""`.
     pub fn hsts_line(&self) -> &str {
         &self.hsts
+    }
+
+    /// The response that follows is one the same request would get again.
+    pub fn no_retry(&mut self, yes: bool) {
+        self.no_retry = yes;
+    }
+
+    /// The header line (with its CRLF) by which common client libraries leave out the repetitions they
+    /// make behind a 5xx, or `""`.
+    pub fn retry_line(&self) -> &'static str {
+        if self.no_retry { "X-Should-Retry: false\r\n" } else { "" }
     }
 
     /// A second handle on the same connection.
@@ -149,6 +165,7 @@ impl Conn {
             hsts: Arc::clone(&self.hsts),
             written: Arc::clone(&self.written),
             interim: self.interim,
+            no_retry: self.no_retry,
         })
     }
 

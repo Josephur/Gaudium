@@ -166,6 +166,11 @@ impl Pieced {
         2 * PIECES * (slots * lists) as u32
     }
 
+    /// Routed products of the pass, a record of a program's run table each.
+    pub(crate) fn trains(self) -> u32 {
+        2 * PIECES * self.shape()[2] as u32
+    }
+
     /// Whether `patched` descriptors that took a word and `skipped` ones that an empty slot left
     /// out are those of `passes` passes.
     // TODO(rusty-bends-overhaul): the six products of a pass use the same slots, at least one a

@@ -108,7 +108,7 @@ process that holds the device.
 | `launches`, `tok_per_launch`, `ms_per_launch` | decode launches, and tokens and time per launch |
 | `drafted`, `accepted`, `acceptance`, `accept_per_pos`, `accept_sequence` | what the drafts did (speculative methods) |
 | `agreement` | `{reference, is_reference}` on the reference run; else `{reference, identical, first_divergence}` |
-| `tokens_sha256` (and `tokens` with `--keep-tokens`) | the generated stream, to compare across days |
+| `tokens_sha256` (and `tokens` with `--keep-tokens`) | the generated stream, to compare across days (every request names the same day, `chat_template_kwargs.current_date`, for a model whose template writes the date into the prompt) |
 | `host_load` | the 1-minute load average at the start and the end |
 | `recipe_ms_in_prefill` | generate mode: recipe loading or compiling inside the first request's prefill |
 | `error` | the request failed; no numbers |

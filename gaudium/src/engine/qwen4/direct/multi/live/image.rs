@@ -3,12 +3,14 @@
 use super::*;
 use crate::engine::qwen4::direct::decode::PickRejected;
 use crate::engine::{
-    direct_vit::qwen_vl::{lane_inputs, Encoder, Fault, QwenVision, Site},
+    direct_vit::{
+        qwen_vl::{lane_inputs, Early, Encoder, Fault, QwenVision},
+        Hold, Workspace,
+    },
     qwen3::direct::image::{Images, Pictures},
     EngineConfig,
 };
 use crate::vision::{
-    host_vit::HostVision,
     kept::KeptImages,
     mrope::layout_prompt,
     PreparedImage, VisionReport, VisionSpec,
@@ -30,17 +32,12 @@ impl Tower {
         kernels: &Path,
         store: &SafetensorsStore,
         spec: VisionSpec,
-        site: Site,
+        early: Early,
         // The workspace of the steps, where the encoder's layers work too.
         work: ResidentBuffer,
     ) -> Result<Self> {
-        let encoder = match site {
-            Site::Card(tower) => Encoder::Card(
-                QwenVision::load(s, kernels, store, &spec, tower, Some(work))
-                    .map_err(|e| format!("Direct vision encoder: {e}"))?,
-            ),
-            Site::Host(budget) => Encoder::Host(Box::new(HostVision::load(store, &spec, budget)?)),
-        };
+        let work = Workspace { buffer: work, span: work.span(), hold: Hold::Own };
+        let encoder = early.finish(s, kernels, store, &spec, Some(work)).map_err(|e| format!("Direct vision encoder: {e}"))?;
         Ok(Self { spec, encoder, kept: KeptImages::default(), report: None })
     }
 

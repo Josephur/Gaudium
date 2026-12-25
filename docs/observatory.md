@@ -30,15 +30,17 @@ downloads run **only while `/gaudium/observatory` is actively watched**
 (polled or exported within the last ~10 seconds, or always when
 `--observatory-trace` writes to a file). When nobody is polling, decode
 steps skip those copy programs so ordinary requests pay no copy or D2H
-cost; the first poll enables collection for the very next step. On
-multi-lane servers unwatched steps skip both row copies and NIC line reads
-(`sample: "idle"`); on single-lane dense models the NIC core still reads
-activation peaks asynchronously (`sample: "ok"`, without `cells`) while
-skipping cell gathers. Command pages for the copy programs are counted
-upfront in the Direct command plan (which may trade optional short views on
-tight Qwen3 loads), and tap binding runs after the vision tower and prefix
-cache so tight loads plan smaller or fall back to activation peaks rather
-than failing mid-load.
+cost, and the server removes its own watch marker once the 10-second window
+expires and on shutdown so a restart never starts with copies switched on;
+the first poll recreates the marker and enables collection for the very next
+step. On multi-lane servers unwatched steps skip both row copies and NIC
+line reads (`sample: "idle"`); on single-lane dense models the NIC core
+still reads activation peaks asynchronously (`sample: "ok"`, without
+`cells`) while skipping cell gathers. Command pages for the copy programs
+are counted upfront in the Direct command plan (which may trade optional
+short views on tight Qwen3 loads), and tap binding runs after the vision
+tower and prefix cache so tight loads plan smaller or fall back to
+activation peaks rather than failing mid-load.
 
 The viewer opens the bundled card captures and checks for a live stream
 on that server. The source menu lets you switch back to the replays.
@@ -94,9 +96,9 @@ rows and `moe-spikes` shows three long steps. All three ran on one Gaudi 2.
 
 ## Capture on one card
 
-Every Direct-SCAL target with one lane can capture, and Gemma 4, Muse
-Glimmer 1.5, Qwen3.8 and Qwen3-8B with several (see [the tap
-interface](#the-tap-interface)). Qwen4 uses 4,096 positions. Qwen3.8
+Every Direct-SCAL target with one lane can capture, and Gemma 4, Inkling 2,
+Muse Glimmer 1.5, Qwen3.6, Qwen3.8, Qwen3-8B and Qwen4 with several (see
+[the tap interface](#the-tap-interface)). Qwen4 uses 4,096 positions. Qwen3.8
 DSpine supports any multiple of 4,096 positions up to 262,144. Muse Glimmer 1.5 serves any
 context it loads. Use the [Direct setup and lease rules](g2cfirm.md). The
 observatory requires the observer release of the
@@ -391,7 +393,7 @@ with the number that does not fit, never by name and never silently.
   (one of each of 64 lanes): there the card copies the first cache line of
   each row to a place whose rows lie as far apart as the core expects.
 * *Lanes*: with `--parallel` above 1 Gemma 4, Inkling 2, Muse Glimmer 1.5,
-  Qwen3.8, Qwen3-8B and Qwen4 run all three for every lane (`LaneTaps`).
+  Qwen3.6, Qwen3.8, Qwen3-8B and Qwen4 run all three for every lane (`LaneTaps`).
   There the engine also names the rows of a step the lanes take together
   (`shared`, `hidden_of_all`, `query_of_all`), and passes on what the
   lane loop says of its lanes (`LaneEngine::tell`). An engine whose steps
@@ -399,9 +401,9 @@ with the number that does not fit, never by name and never silently.
   (`sets`, `hidden_of_set`, `query_of_set`). The lanes never wait
   for the observatory: while its core reads the lines of one step, those
   of the next are not copied, and the records of that step say `busy`.
-  Of several Qwen4 lanes the records carry both each lane's own routed
-  expert IDs (gathered from `L{l}_rid` in one shared eDMA transfer per
-  layer) and the layer output activation peaks (`bf16_peaks`).
+  Of several Qwen3.6 and Qwen4 lanes the records carry both each lane's
+  own routed expert IDs (gathered from per-layer router IDs in one shared
+  eDMA transfer per layer) and the layer output activation peaks (`bf16_peaks`).
   Inkling 2 runs its 24 blocks twice, and its records have a layer for each
   of the 48 applications, with its rows and its experts. Its drafter runs
   inside the step's own program, so its records have no programs of a

@@ -51,6 +51,112 @@ pub(super) struct Joint {
     lanes: Vec<BTreeMap<String, Span>>,
 }
 
+/// The rows of a lane that its drafter has still to read: from position `first` on, `rows` of them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Waits {
+    first: usize,
+    rows: usize,
+}
+
+impl Waits {
+    /// The lane kept the row at position `at`: where that waits, among the lane's places.
+    // TODO(rusty-bends-overhaul): the rows that wait are of positions that follow each other, and no more
+    // than one pass of the drafter reads.
+    fn keep(&mut self, at: usize) -> Result<usize> {
+        if self.rows == 0 {
+            self.first = at;
+        }
+        if self.full() || self.first + self.rows != at {
+            return Err(format!("row {at} for a drafter that waits for row {} of {self:?}", self.first + self.rows).into());
+        }
+        self.rows += 1;
+        Ok(self.rows - 1)
+    }
+
+    fn full(&self) -> bool {
+        self.rows == drafter::KEPT as usize
+    }
+}
+
+/// What brings the rows of the steps without drafts to the drafters. Such a step leaves only the taps of
+/// its rows behind, and a lane's drafter reads them [`drafter::KEPT`] at a time, or before it drafts again:
+/// its rings then hold the same rows as if it had drafted all the time.
+pub(super) struct Fed {
+    /// The slots of the step that the lanes share.
+    words: usize,
+    waits: Vec<Waits>,
+    places: ResidentBuffer,
+    /// Behind the step of one row that the lanes share, and behind that of each lane alone.
+    shared: ProgramSet,
+    own: Vec<ProgramSet>,
+    /// What reads the rows of each lane, from the position in `cursor` on.
+    reads: Vec<ProgramSet>,
+    cursor: Span,
+}
+
+/// The words that name the places of the rows of `lanes` lanes, and behind them each lane's places.
+// TODO(rusty-bends-overhaul): the words and the places of the lanes are disjoint.
+fn places(all: Span, lanes: u64) -> Result<(Span, Vec<Span>)> {
+    let words = (4 * lanes).next_multiple_of(CACHE_LINE);
+    let of = (0..lanes).map(|lane| Ok(all.subspan(words + lane * drafter::KEPT_BYTES, drafter::KEPT_BYTES)?));
+    Ok((all.subspan(0, 4 * lanes)?, of.collect::<Result<_>>()?))
+}
+
+/// Bytes of [`places`].
+pub(super) fn places_bytes(lanes: u64) -> u64 {
+    (4 * lanes).next_multiple_of(CACHE_LINE) + lanes * drafter::KEPT_BYTES
+}
+
+impl Fed {
+    /// The lanes `rows` (each with its position) kept the row of the last step, which was one they shared or
+    /// that of one alone.
+    // TODO(rusty-bends-overhaul): a row goes to a place of its own lane, and none that waits is written over.
+    pub(super) fn keep(&mut self, s: &mut Session<'_, '_>, by: &Device, rows: &[(usize, usize)], shared: bool) -> Result<()> {
+        let mut at = vec![-1; if shared { self.words } else { 1 }];
+        for &(lane, pos) in rows {
+            let place = self.waits.get_mut(lane).ok_or("no such lane")?.keep(pos)?;
+            let (word, before) = if shared { (lane, lane * 5 * drafter::KEPT as usize) } else { (0, 0) };
+            at[word] = i32::try_from(before + place)?;
+        }
+        s.lease.before_program()?;
+        s.s.upload_range(self.places, 0, &ids(&at))?;
+        match rows {
+            [] => return Ok(()),
+            _ if shared => by.run(s, &self.shared)?,
+            &[(lane, _)] => by.run(s, self.own.get(lane).ok_or("a lane without a step of its own")?)?,
+            _ => return Err("several lanes in the step of one".into()),
+        }
+        for &(lane, _) in rows {
+            if self.waits[lane].full() {
+                self.read(s, by, lane)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The drafter of lane `lane` reads what waits for it. (The pass has more rows than may wait: those behind
+    /// are of positions the lane has not reached, and it writes them again before a drafter looks at them.)
+    pub(super) fn read(&mut self, s: &mut Session<'_, '_>, by: &Device, lane: usize) -> Result<()> {
+        let Waits { first, rows } = std::mem::take(self.waits.get_mut(lane).ok_or("no such lane")?);
+        if rows == 0 {
+            return Ok(());
+        }
+        s.lease.before_program()?;
+        s.buf.put(s.s, self.cursor, &control(first)?)?;
+        by.run(s, &self.reads[lane])
+    }
+
+    /// Lane `lane` starts another request: nothing waits for its drafter.
+    pub(super) fn begins(&mut self, lane: usize) {
+        self.waits[lane] = Waits::default();
+    }
+
+    /// Whether a lane that writes alone has its rows kept.
+    pub(super) fn alone(&self) -> bool {
+        !self.own.is_empty()
+    }
+}
+
 /// The lanes of each program when one holds as many of `lanes` lanes as `holds` says.
 // TODO(rusty-bends-overhaul): every lane is in one program, and no program has more than it holds.
 pub(super) fn shares(lanes: u64, holds: impl Fn(u64) -> Result<bool>) -> Result<Vec<Range<u64>>> {
@@ -136,6 +242,7 @@ impl Plans {
             images.audit(&p, target, None, Mode::Context, pins)?;
             networks.push(p);
         }
+        images.keeper(pins)?;
         // A wider prompt tile is read in slices by the 64-row network.
         for wide in targets.iter().filter(|v| v.prompt_only) {
             let own = targets.iter().find(|v| v.rows == SLICE).ok_or("a wide prompt tile without the 64-row width")?;
@@ -176,29 +283,35 @@ impl Plans {
         let weights = self.networks[0].storage.weights;
         [weights, self.slab - weights, self.tmp + self.taps]
     }
-    /// The bytes of the activations and of the taps when `slots` lanes draft together behind steps of
+    /// The bytes of the activations and of the taps when `lanes` lanes draft together behind steps of
     /// `shared` rows each, and one alone behind any.
-    fn wide(&self, slots: u64, shared: &[u64]) -> [u64; 2] {
+    fn wide(&self, lanes: u64, shared: &[u64]) -> [u64; 2] {
         let joint = self.networks.iter().filter(|p| shared.contains(&p.geometry.rows));
         joint.fold([self.tmp, self.taps], |[tmp, taps], p| {
-            [tmp.max(slots * p.scratch_bytes(Layout::Whole)), taps.max(slots * 5 * 4096 * p.geometry.rows)]
+            [tmp.max(lanes * p.scratch_bytes(Layout::Whole)), taps.max(lanes * 5 * 4096 * p.geometry.rows)]
         })
     }
     /// [`Self::memory`] of a load of several lanes.
-    pub(super) fn memory_of_lanes(&self, slots: u64, shared: &[u64]) -> [u64; 3] {
+    pub(super) fn memory_of_lanes(&self, lanes: u64, shared: &[u64]) -> [u64; 3] {
         let [weights, own, _] = self.memory();
-        [weights, own, self.wide(slots, shared).iter().sum()]
+        [weights, own, self.wide(lanes, shared).iter().sum()]
     }
     /// Bytes of a lane's own part, its context rings and block state.
     pub(super) fn own_bytes(&self) -> u64 {
         self.networks[0].storage.own()
     }
 
+    /// Representative drafter plan for host-memory accounting of its shared weights.
+    pub(super) fn base_plan(&self) -> &DraftPlan {
+        &self.networks[0]
+    }
+
     /// The drafter of a load of several lanes: the staging's device, whose context programs join
     /// with the prompt widths, one of each lane, whose own steps join later ([`Self::add_own`]), and
     /// that behind each of the steps the lanes share, of `slots` slots. `owns`: the places of their own parts in the
     /// model buffer, the staging's first; `bind`: a target width's bindings of a lane. The programs run
-    /// one at a time and share the weights, the activations and the taps.
+    /// one at a time and share the weights, the activations and the taps. `waiting`: with the places of
+    /// [`Self::add_fed`].
     // TODO(rusty-bends-overhaul): no device writes another's own part, and what they share is
     // written by a program before that program reads it.
     pub(super) fn prepare_lanes<'p>(
@@ -208,23 +321,24 @@ impl Plans {
         targets: &'p [RowsPlan],
         bind: impl Fn(usize, &'p RowsPlan) -> Result<RowsBindings<'p>>,
         shared: &[Pair<'_>],
-        slots: u64,
+        (slots, rows): (u64, &[u64]),
+        waiting: bool,
     ) -> Result<(Device, Vec<Device>, Vec<Joint>)> {
-        if owns.len() < 2 || owns.len() as u64 != slots + 1 || owns.iter().any(|o| o.bytes() != self.own_bytes()) {
+        if owns.len() < 2 || owns.len() as u64 > slots + 1 || owns.iter().any(|o| o.bytes() != self.own_bytes()) {
             return Err("draft lanes without their own places".into());
         }
         let weights = s.s.alloc_hbm(self.networks[0].storage.weights)?;
-        let of_lanes: Vec<u64> = shared.iter().map(|step| step.plan.rows / slots).collect();
-        let [whole, taps] = self.wide(slots, &of_lanes);
+        let [whole, taps] = self.wide(owns.len() as u64 - 1, rows);
         let (whole, taps) = (s.s.alloc_hbm(whole)?, s.s.alloc_hbm(taps)?);
-        for b in [whole, taps] {
+        let waiting = if waiting { Some(s.s.alloc_hbm(places_bytes(slots))?) } else { None };
+        for b in [whole, taps].into_iter().chain(waiting) {
             s.lease.before_program()?;
             let zeros = vec![0; b.bytes().min(8 << 20) as usize];
             for at in (0..b.bytes()).step_by(8 << 20) {
                 s.s.upload_range(b, at, &zeros[..(b.bytes() - at).min(8 << 20) as usize])?;
             }
         }
-        let areas = vec![weights, whole, taps];
+        let areas: Vec<_> = [weights, whole, taps].into_iter().chain(waiting).collect();
         let device = |own: Span| Device {
             mem: Carve { weights: weights.span(), own, whole: whole.span(), taps: taps.span(), seat: Seat::ALONE },
             clear: own,
@@ -246,31 +360,88 @@ impl Plans {
             }
             lanes.push(dev);
         }
+        let mems: Vec<Carve> = lanes.iter().map(|dev| dev.mem).collect();
         let mut joint = Vec::new();
         for step in shared {
-            let t = step.plan.rows / slots;
-            // (a step of one row a lane has no drafter)
-            let Some(p) = self.networks.iter().find(|p| p.geometry.rows == t) else { continue };
-            let target = targets.iter().find(|v| v.rows == t).ok_or("width drift")?;
-            let own = lanes.iter().enumerate().map(|(lane, dev)| Ok((bind(lane, target)?, dev.mem))).collect::<Result<Vec<_>>>()?;
-            let seats = |of| seats(&step.bindings, t, &own, of);
-            let why = |e| format!("drafts of {slots} lanes behind their T{t} step: {e}");
-            let shares = shares(slots, |n| drafter::holds(p, &seats(0..n), Mode::Full)).map_err(why)?;
-            if let [first, _, ..] = &shares[..] {
-                eprintln!("[gaudium] Qwen4 Direct drafts behind the step of {slots} x {t} rows: {} programs of up to {} lanes", shares.len(), first.end);
-            }
-            let (mut programs, mut io) = (Vec::new(), Vec::new());
-            for of in shares {
-                let seats = seats(of.clone());
-                let program = drafter::prepare(s.s, &self.images, &mut handles, p, &seats, Mode::Full).map_err(why)?;
-                programs.push((of.start as usize..of.end as usize, program));
-                for (own, rows, mem) in seats {
-                    io.push(drafter::buffers(p, own, rows, mem)?);
-                }
-            }
-            joint.push(Joint { rows: t as usize, programs, lanes: io });
+            joint.extend(self.joint(s, &mut handles, &mems, targets, &bind, step)?);
         }
         Ok((Device { handles, ..staging }, lanes, joint))
+    }
+
+    /// The whole drafter of every lane behind the step `step` they share (`None`: one of a row a lane has
+    /// none). `mems`: the memory of each lane; `bind`: as for [`Self::prepare_lanes`].
+    // TODO(rusty-bends-overhaul): a step whose drafter finds no room leaves no program behind.
+    fn joint<'p>(&self, s: &mut Session<'_, '_>, handles: &mut Handles, mems: &[Carve], targets: &'p [RowsPlan], bind: &impl Fn(usize, &'p RowsPlan) -> Result<RowsBindings<'p>>, step: &Pair<'_>) -> Result<Option<Joint>> {
+        // (a slot of the step without a lane has no drafter)
+        let (lanes, t) = (mems.len() as u64, step.plan.attention_rows());
+        let Some(p) = self.networks.iter().find(|p| p.geometry.rows == t) else { return Ok(None) };
+        let target = targets.iter().find(|v| v.rows == t).ok_or("width drift")?;
+        let own = mems.iter().enumerate().map(|(lane, &mem)| Ok((bind(lane, target)?, mem))).collect::<Result<Vec<_>>>()?;
+        let seats = |of| seats(&step.bindings, t, &own, of);
+        let free = s.s.free_command_pages();
+        let why = |e| format!("drafts of {lanes} lanes behind their T{t} step ({free} pages available): {e}");
+        let shares = shares(lanes, |n| drafter::holds(p, &seats(0..n), Mode::Full)).map_err(why)?;
+        if let [first, _, ..] = &shares[..] {
+            eprintln!("[gaudium] Qwen4 Direct drafts of {lanes} lanes behind their step of {t} rows: {} programs of up to {} lanes", shares.len(), first.end);
+        }
+        let (mut programs, mut io) = (Vec::new(), Vec::new());
+        for of in shares {
+            let seats = seats(of.clone());
+            match drafter::prepare(s.s, &self.images, handles, p, &seats, Mode::Full) {
+                Ok(program) => programs.push((of.start as usize..of.end as usize, program)),
+                Err(e) => {
+                    let cleanup = super::super::cleanup::release_all(programs, |(_, program): (_, ProgramSet)| s.s.release(program.dag));
+                    return super::super::cleanup::finish(Err(why(e).into()), "release draft programs", cleanup);
+                }
+            }
+            for (own, rows, mem) in seats {
+                io.push(drafter::buffers(p, own, rows, mem)?);
+            }
+        }
+        Ok(Some(Joint { rows: t as usize, programs, lanes: io }))
+    }
+
+    /// The drafter behind a step the lanes share that loads after the others. `staging`: the device that
+    /// holds the lanes' kernels; `owns`: the drafter's part of each lane.
+    pub(super) fn add_shared<'p>(&self, s: &mut Session<'_, '_>, staging: &mut Device, owns: &[Span], targets: &'p [RowsPlan], bind: impl Fn(usize, &'p RowsPlan) -> Result<RowsBindings<'p>>, step: &Pair<'_>) -> Result<Option<Joint>> {
+        let mems: Vec<Carve> = owns.iter().map(|&own| Carve { own, ..staging.mem }).collect();
+        self.joint(s, &mut staging.handles, &mems, targets, &bind, step)
+    }
+
+    /// What brings the rows of the lanes' steps of one row to their drafters: `step` is the one they share,
+    /// `alone` those of each (none: no lane has one). `staging`, `owns`: as for [`Self::add_shared`]. All of it
+    /// or nothing is loaded.
+    // TODO(rusty-bends-overhaul): a drafter reads the places of its own lane, and writes its own rings.
+    pub(super) fn add_fed(&self, s: &mut Session<'_, '_>, staging: &mut Device, owns: &[Span], step: &Pair<'_>, alone: &[&Pair<'_>]) -> Result<Fed> {
+        let (slots, waiting) = (step.plan.rows, *staging.areas.get(3).ok_or("lanes without places for their rows")?);
+        let p = self.networks.iter().find(|p| p.geometry.rows == drafter::KEPT).ok_or("missing 64-row drafter")?;
+        let (words, lanes) = places(waiting.span(), slots)?;
+        let all = waiting.span().subspan(lanes[0].address() - waiting.span().address(), slots * drafter::KEPT_BYTES)?;
+        let free = s.s.free_command_pages();
+        let pairs = std::mem::take(&mut s.pairs);
+        let mut made = Vec::new();
+        let done = (|| -> Result<Span> {
+            let tile = &pairs.iter().find(|v| v.plan.rows == drafter::KEPT).ok_or("width drift")?.bindings;
+            made.push(drafter::prepare_keeper(s.s, &self.images, &mut staging.handles, &step.bindings, words, all)?);
+            for (pair, &place) in alone.iter().zip(&lanes) {
+                made.push(drafter::prepare_keeper(s.s, &self.images, &mut staging.handles, &pair.bindings, words.subspan(0, 4)?, place)?);
+            }
+            for (&own, &taps) in owns.iter().zip(&lanes) {
+                let mem = Carve { own, taps, ..staging.mem };
+                made.push(drafter::prepare(s.s, &self.images, &mut staging.handles, p, &[(tile, None, mem)], Mode::Kept)?);
+            }
+            Ok(tile.tensor("cursor", false)?)
+        })();
+        s.pairs = pairs;
+        match done {
+            Ok(cursor) => {
+                let reads = made.split_off(1 + alone.len());
+                let own = made.split_off(1);
+                let shared = made.pop().ok_or("no program behind the shared step")?;
+                Ok(Fed { words: slots as usize, waits: vec![Waits::default(); owns.len()], places: waiting, shared, own, reads, cursor })
+            }
+            Err(e) => super::super::cleanup::finish(Err(format!("rows for the drafters ({free} pages available): {e}").into()), "release what feeds the drafters", super::super::cleanup::release_all(made, |p| s.s.release(p.dag))),
+        }
     }
 
     /// Adds the whole drafter behind each lane's own step of one width, for all lanes or none (a step
@@ -469,11 +640,8 @@ impl Plans {
                 write().map_err(|e| format!("DFlash load {name}: {e}"))
             },
         )?;
-        if loaded.tensors != 96 || loaded.bytes == 0 || loaded.tensors != plan.weights().count() {
+        if loaded.tensors != 95 || loaded.bytes == 0 || loaded.tensors != plan.weights().count() {
             return Err("drafter weights incomplete".into());
-        }
-        if dev.get(s, dev.width(4)?.at("df_nofix")?)? != self.checkpoint.bound(0)? {
-            return Err("bad request bound".into());
         }
         let vocab = words(&dev.get(s, dev.width(4)?.at("df_dv_ids")?)?)?;
         if vocab != self.checkpoint.draft_vocab(spec)
@@ -650,6 +818,15 @@ impl Device {
         block_behind(&self.get(s, v.at("next_ids")?)?, r.tokens[n - 1])
     }
 
+    /// The drafter reads no context row before position `first` of the lane's request (one that starts
+    /// has 0: its state is of zeros but for the rows of its prompt).
+    // TODO(rusty-bends-overhaul): a drafter reads no row of a position that it was not given.
+    pub(super) fn starts_at(&self, s: &mut Session<'_, '_>, first: usize) -> Result<()> {
+        let at = self.widths.first().ok_or("a lane without a drafter")?.at("df_nofix")?;
+        s.lease.before_program()?;
+        s.buf.put(s.s, at, &ids(&[i32::try_from(first)?, -1]))
+    }
+
     /// The lane keeps `n` rows of a step and takes at most `left` more tokens: its drafter may run
     /// ([`propose_all`]), behind one the lanes shared if it is given.
     // TODO(rusty-bends-overhaul): a corrected token is written where the program that runs reads it.
@@ -719,4 +896,43 @@ pub(super) fn propose_all(s: &mut Session<'_, '_>, joint: Option<&[Joint]>, lane
         return Err("a lane without a drafter".into());
     }
     Ok(drafts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Any row that goes on from the last one waits behind it, and after a pass of the drafter the first
+    /// place is free again.
+    #[test]
+    fn rows_wait_in_order_until_a_pass_is_full() {
+        let mut lane = Waits::default();
+        for at in 100..100 + drafter::KEPT as usize {
+            assert!(!lane.full());
+            assert_eq!(lane.keep(at).unwrap(), at - 100);
+        }
+        assert!(lane.full() && lane.keep(164).is_err());
+        assert_eq!(std::mem::take(&mut lane), Waits { first: 100, rows: 64 });
+        assert_eq!(lane.keep(164).unwrap(), 0);
+        // (a row between that the drafter was given in another way, or not at all)
+        assert!(lane.keep(166).is_err() && lane.keep(164).is_err());
+        assert_eq!(lane.keep(165).unwrap(), 1);
+    }
+
+    #[test]
+    fn every_lane_has_places_of_its_own() {
+        use g2cf_exec::arena::Arena;
+        for lanes in [2, 4, 8, 16, 32] {
+            let mut arena = Arena::hbm(0x1001_6000_0000_0000, 1 << 30).unwrap();
+            let all = arena.persistent(places_bytes(lanes), CACHE_LINE).unwrap();
+            let (words, of) = places(all, lanes).unwrap();
+            assert_eq!((words.bytes(), of.len() as u64), (4 * lanes, lanes));
+            for (i, a) in of.iter().enumerate() {
+                assert!(a.bytes() == drafter::KEPT_BYTES && a.address().is_multiple_of(CACHE_LINE) && !a.overlaps(words));
+                assert!(of[..i].iter().all(|b| !a.overlaps(*b)));
+                // where the kernel of the shared step puts the lane's first row
+                assert_eq!(a.address() - of[0].address(), i as u64 * 5 * drafter::KEPT * 4096);
+            }
+        }
+    }
 }

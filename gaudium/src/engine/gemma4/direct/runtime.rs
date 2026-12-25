@@ -13,20 +13,22 @@ use super::reuse::{Kept, INTERVAL};
 use super::program::{chunk_runs, coarse, groups, units, widths, chunks_of, Emit, Prog, Unit, RUN};
 use crate::engine::direct_abi::TableTexts;
 use crate::engine::direct_calibrate::{Calibration, Site};
+use crate::engine::direct_row_list::Lister;
 use super::audio::{AudioTower, DirectAudio};
 use crate::engine::direct_spare::{ByWidth, LeftOut};
 use crate::engine::direct_vit::{DirectVit, Tower};
 use crate::engine::direct_lanes::{LaneKeep, LaneStage};
 use crate::engine::direct_prefix::position_at;
-use crate::engine::direct_load::{check_stop, load_h6, zero_spans, Card, Pool, Source, ZERO_TILE};
+use crate::engine::direct_load::{check_stop, load_h6, packing::in_memory, zero_spans, Card, Pool, Source, ZERO_TILE};
 use crate::engine::gemma4::spec::{G4Drafter, G4SpecCfg};
 use crate::engine::gemma4::{vision::G4vDims, G4Dims};
-use crate::engine::fp8_onescale::Fp8Files;
+use crate::engine::fp8_onescale::{cached, Fp8Files};
 use crate::engine::gemma4_packer::Gemma4Packer;
 use crate::engine::mem_report::MemReport;
 use crate::engine::qwen4::direct::device::Lease;
 use crate::engine::insight::direct::lanes::LaneTaps;
 use crate::engine::insight::direct::{stock, DirectPlan, Step, Taps, VerifiedArcs};
+use crate::hostmem::Stage;
 use crate::live_report::LiveReporter;
 use crate::model_spec::ModelSpec;
 use crate::nic::insight::InsightTap;
@@ -663,6 +665,53 @@ pub(super) fn kv8_table(qn: &[u8], kn: &[u8]) -> Result<Vec<u8>> {
     Ok(layer.table_bytes())
 }
 
+/// The weights [`load_weights`] and the drafter's [`load`](super::draft::load) make in host memory, for
+/// [`in_memory`]. What goes to the card as the checkpoint or the cache has it lies in mapped files; norms
+/// and scale tables are small. `cache`: the FP8 matrices of earlier loads.
+// TODO(rusty-bends-overhaul): every matrix and table a load copies in host memory is one of these.
+pub(super) fn made_on_host(l: &Layout, cache: Option<&Path>) -> Vec<[u64; 2]> {
+    let elements = |m: &Mat| u64::from(m.src[0]) * u64::from(m.src[1]);
+    let mut all = vec![];
+    for (i, lw) in l.layers.iter().enumerate() {
+        // (the projections of the heads are put in the order of the lanes)
+        let heads = [(Some(&lw.q), "W_qg", true), (lw.k.as_ref(), "W_k", true), (lw.v.as_ref(), "W_v", true)];
+        let rest = [(&lw.o, "W_o"), (&lw.gate, "W_gate"), (&lw.up, "W_up"), (&lw.down, "W_down")].map(|(m, x)| (Some(m), x, false));
+        for (m, x, ordered) in heads.into_iter().chain(rest) {
+            let Some(m) = m else { continue };
+            let n = elements(m);
+            match (m.fp8, ordered) {
+                (true, _) if cached(cache, &format!("L{i}_{x}"), m.src[0].into(), m.src[1].into()) => {}
+                (true, _) => all.push([n, if ordered { 2 * n } else { 0 }]),
+                (false, true) => all.push([2 * n, 0]),
+                (false, false) => {}
+            }
+        }
+    }
+    // (cosines and sines, made as floats first)
+    all.extend([l.rope_g, l.rope_s].map(|(c, s)| [c.bytes() + s.bytes(); 2]));
+    if let Some(dr) = &l.draft {
+        let layers = dr.dec.layers.iter().flat_map(|lw| [&lw.q, &lw.o, &lw.gate, &lw.up, &lw.down]);
+        all.extend([&dr.table, &dr.pre, &dr.post].into_iter().chain(layers).map(|m| [2 * elements(m), 0]));
+    }
+    all
+}
+
+/// The steps of a load that take host memory ([`Stage`]). `images`: the image input; `encoders`: the
+/// weights of the vision tower and of the audio encoder on the card, and their layers; `threads`:
+/// [`load_threads`](crate::engine::direct_load::packing::load_threads).
+pub(super) fn host_steps(l: &Layout, fp8: Option<&Fp8Files>, images: Option<&G4vDims>, encoders: [(u64, u64); 2], threads: usize) -> Vec<Stage> {
+    let made = in_memory(made_on_host(l, fp8.and_then(|f| f.cache.as_deref())), threads);
+    let mut steps: Vec<_> = images.map(Encoder::stage).into_iter().collect();
+    steps.push(Stage { what: "making and sending the weights and RoPE tables", keeps: 0, scratch: made });
+    // (a layer at a time: as it is in the checkpoint, and as the card takes it)
+    for (what, (bytes, layers)) in ["uploading the vision tower", "uploading the audio encoder"].into_iter().zip(encoders) {
+        if bytes > 0 {
+            steps.push(Stage { what, keeps: 0, scratch: 2 * bytes.div_ceil(layers.max(1)) });
+        }
+    }
+    steps
+}
+
 fn load_weights<'env>(pool: &Pool<'_, 'env>, l: &Layout, pk: &Gemma4Packer<'env>, fp8: Option<&Fp8Files>, live: &LiveReporter) -> Result<()> {
     let w = |name: &str| pk.pack_weight(name).map_err(|e| -> Box<dyn std::error::Error> { e.into() });
     // Padded matrices are read page by page: a checkpoint that is not in the page cache would be
@@ -761,6 +810,8 @@ pub(crate) struct Resident {
     /// Their copies, until the lanes' engine takes them.
     pub(super) stage: Option<LaneStage>,
     pub(super) progs: Option<Programs>,
+    /// What lists the rows of a step: the load's own, one row a lane, and those of a drafted step of all lanes.
+    pub(super) lister: Lister,
     pub(super) taps: Option<Taps>,
     /// The readers of a load with several lanes.
     pub(super) lane_taps: Option<LaneTaps>,
@@ -846,7 +897,7 @@ impl Resident {
             Some(t) => stock::open(t.profile, config.hbm_bytes, &[stock::whole_arena()?], lease, &arcs)?,
             None => DagSession::open_stock_sram(config)?,
         };
-        let opened = (|| -> Result<(ResidentBuffer, Layout, Option<(ResidentBuffer, LaneLayout)>, Option<LaneStage>, Programs, (usize, usize), (Option<Taps>, Option<LaneTaps>), Option<crate::engine::direct_steer::SteerRuntime>, Option<DirectVit>, Option<DirectAudio>)> {
+        let opened = (|| -> Result<(ResidentBuffer, Layout, Option<(ResidentBuffer, LaneLayout)>, Option<LaneStage>, (Programs, Lister), (usize, usize), (Option<Taps>, Option<LaneTaps>), Option<crate::engine::direct_steer::SteerRuntime>, Option<DirectVit>, Option<DirectAudio>)> {
             lease.verify()?;
             if std::thread::available_parallelism().map_or(false, |n| n.get() >= 3) {
                 let _ = session.set_completion_spin_limit(std::time::Duration::from_millis(10));
@@ -893,6 +944,11 @@ impl Resident {
             let staged = texts.stage(&mut session)?;
             let steer_kernel = steer_text.as_ref().map(|t| t.stage(&mut session)).transpose()?;
             let kernels = Kernels::card(staged);
+            // (before the load's spare programs too)
+            let own = std::iter::once((hbm, &layout));
+            let rounds = lanes.iter().flat_map(|(own, l)| std::iter::once(&l.plain).chain(&l.drafted).map(|r| (*own, &r.step)));
+            let launches: Vec<_> = own.chain(rounds).map(|(hbm, l)| (hbm, l.capped, l.lists)).collect();
+            let lister = Lister::build(&mut session, kernels_dir, u32::try_from(layout.d.vocab)?, &launches)?;
             let emit = Emit::new(&kernels, &layout).with_steer(steer_kernel.as_ref());
             let t1 = Instant::now();
             let phase = |what: &str| live.set_phase("loading", what);
@@ -936,6 +992,7 @@ impl Resident {
                 _ => None,
             };
             let kn = d.src_g.filter(|_| d.kv8 && assist.is_some()).map(|l| pk.pack_weight(&format!("L{l}_kn_w"))).transpose()?;
+            fp8.inspect(|files| files.label());
             Card { session: &mut session, buffers: &[hbm], lease: Some(lease), live }.load(|link| {
                 link.pool(|pool| {
                     load_weights(pool, &layout, &pk, fp8, live)?;
@@ -976,10 +1033,10 @@ impl Resident {
                 state.bytes(),
                 t0.elapsed().as_secs_f64()
             );
-            Ok((hbm, layout, lanes, stage, progs, pages, taps, steer_rt, vit, hearing))
+            Ok((hbm, layout, lanes, stage, (progs, lister), pages, taps, steer_rt, vit, hearing))
         })();
         match opened {
-            Ok((hbm, layout, lanes, stage, progs, pages, (taps, lane_taps), steer, vit, hearing)) => Ok(Self { session, hbm, layout, lanes, stage, progs: Some(progs), taps, lane_taps, steer, encoder, vit, hearing, ext_set: [false; 2], last_prompt_tiles: ([(0, 0); 2], 0), short_tiles: true, pages }),
+            Ok((hbm, layout, lanes, stage, (progs, lister), pages, (taps, lane_taps), steer, vit, hearing)) => Ok(Self { session, hbm, layout, lanes, stage, progs: Some(progs), lister, taps, lane_taps, steer, encoder, vit, hearing, ext_set: [false; 2], last_prompt_tiles: ([(0, 0); 2], 0), short_tiles: true, pages }),
             Err(e) => {
                 if let Err(c) = session.close() {
                     return Err(format!("{e} (close: {c})").into());
@@ -1539,7 +1596,7 @@ impl Resident {
     pub(crate) fn tap_begin(&mut self, tap: Option<InsightTap>, prompt: usize) -> Result<()> {
         if let Some(taps) = &mut self.taps {
             // The key summaries are made anew: kept rows may have come back from a parking slot.
-            taps.begin(0, tap, 0)?;
+            taps.begin(0, tap, Default::default())?;
             taps.run(prompt);
         }
         Ok(())
@@ -1669,13 +1726,20 @@ impl Prepare for OnHost<'_, '_> {
     }
 }
 
+/// Exercise launch contracts even on a host without compiled objects. An explicitly requested
+/// directory must contain the complete, authenticated table.
+#[cfg(test)]
+pub(super) fn kernel_files() -> Option<TableTexts> {
+    std::env::var_os("GAUDIUM_KERNELS").map(|dir| TableTexts::load(&KERNELS, std::path::Path::new(&dir)).unwrap())
+}
+
 /// Builds every program of a `ctx`-position load on the host, at a stand-in device address, as a
 /// session would before preparing it: each launch passes its kernel's contract and the SDK's
-/// binding, and each program the SDK's dataflow check. `files` are the table's kernel files, in
-/// table order; `extra` are more programs to build the same way, and `spare` is how many spare
+/// binding, and each program the SDK's dataflow check. `files` are the table's kernel files if supplied.
+/// `extra` are more programs to build the same way, and `spare` is how many spare
 /// programs there is room for. Returns the operations of all.
 #[cfg(test)]
-pub(crate) fn host_check(d: &G4Dims, ctx: u32, beside: &Extra, lanes: Option<(u32, LaneKeep)>, files: &[Vec<u8>], extra: Vec<(String, Builder<'_>)>, spare: usize) -> Result<usize> {
+pub(crate) fn host_check(d: &G4Dims, ctx: u32, beside: &Extra, lanes: Option<(u32, LaneKeep)>, files: Option<&TableTexts>, extra: Vec<(String, Builder<'_>)>, spare: usize) -> Result<usize> {
     const BASE: u64 = 0x1001_6000_0000_0000;
     let window = g2cf_exec::tpc::KERNEL_BYTES;
     let arena = Layout::plan(d, ctx, beside)?.total().next_multiple_of(4096);
@@ -1804,19 +1868,65 @@ mod tests {
     use super::*;
     use crate::engine::gemma4::tests::{b12, b31, e2b, e4b};
 
-    /// The kernel files of `GAUDIUM_KERNELS`; `None`, with a line that says so, when they are not
-    /// there (kernels are built on the SDK host).
-    fn kernel_files() -> Option<Vec<Vec<u8>>> {
-        let Some(dir) = std::env::var_os("GAUDIUM_KERNELS").map(std::path::PathBuf::from) else {
-            eprintln!("skipped: GAUDIUM_KERNELS names no kernel directory");
-            return None;
-        };
-        let files: Vec<Vec<u8>> = KERNELS.iter().map(|k| std::fs::read(dir.join(k.file)).unwrap_or_default()).collect();
-        if files.iter().any(Vec::is_empty) {
-            eprintln!("skipped: {} lacks a kernel of the table", dir.display());
-            return None;
+    /// What a load makes in host memory is asked for before the card is opened: matrices it converts, those it
+    /// puts in the order of the lanes, position tables and the drafter.
+    #[test]
+    fn a_host_without_room_for_the_weights_is_refused_before_the_card() {
+        use crate::engine::direct_load::packing::sending;
+        use crate::hostmem::{peak, HostMemory};
+        let dir = std::env::temp_dir().join(format!("gaudium-g4-host-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bf = plan::dims(&b31()).unwrap();
+        let fp = G4Dims { fp8: true, ..bf.clone() };
+        let of = |d: &G4Dims, ctx, draft| Layout::plan(d, ctx, &Extra { draft, ..Extra::default() }).unwrap();
+        let bytes = |m: &Mat| u64::from(m.src[0]) * u64::from(m.src[1]);
+        let l = of(&fp, 8192, None);
+        let up = bytes(&l.layers[0].up);
+        // every matrix is converted without a cache; those of the heads are put in order first
+        let cold = made_on_host(&l, None);
+        assert_eq!(cold.iter().filter(|m| **m == [up, 0]).count(), 3 * fp.n_layers);
+        assert!(cold.contains(&[bytes(&l.layers[0].q), 2 * bytes(&l.layers[0].q)]));
+        // BF16: the heads' alone, whole
+        let plain = made_on_host(&of(&bf, 8192, None), None);
+        assert!(plain.contains(&[2 * bytes(&l.layers[0].q), 0]) && plain.len() == cold.len() - 4 * fp.n_layers);
+        // a warm cache, sparse files of the right length: the position tables stay
+        for (i, lw) in l.layers.iter().enumerate() {
+            for (m, x) in [(Some(lw.q), "W_qg"), (lw.k, "W_k"), (lw.v, "W_v"), (Some(lw.o), "W_o"), (Some(lw.gate), "W_gate"), (Some(lw.up), "W_up"), (Some(lw.down), "W_down")] {
+                if let Some(m) = m {
+                    std::fs::File::create(dir.join(format!("L{i}_{x}_onescale.w8"))).unwrap().set_len(bytes(&m)).unwrap();
+                    std::fs::write(dir.join(format!("L{i}_{x}_onescale.scale")), 1f32.to_le_bytes().repeat(m.src[0] as usize)).unwrap();
+                }
+            }
         }
-        Some(files)
+        let ropes = |l: &Layout| [l.rope_g, l.rope_s].map(|(c, s)| [c.bytes() + s.bytes(); 2]);
+        assert_eq!(made_on_host(&l, Some(&dir)), ropes(&l));
+        // codes whose scales are missing are converted again
+        let scales = dir.join("L0_W_up_onescale.scale");
+        let kept = std::fs::read(&scales).unwrap();
+        std::fs::remove_file(&scales).unwrap();
+        assert_eq!(made_on_host(&l, Some(&dir))[..1], [[up, 0]]);
+        std::fs::write(&scales, kept).unwrap();
+        let files = Fp8Files { act: Default::default(), cache: Some(dir.clone()), about: String::new() };
+        let long = of(&fp, 262_144, None);
+        let tables: u64 = ropes(&long).iter().map(|r| r[0]).sum();
+        // both kinds of tables, the larger pair once more as floats, and what the load sends them through
+        for threads in [1, 32, 256] {
+            let floats = ropes(&long).iter().map(|r| r[1]).max().unwrap();
+            assert_eq!(peak(&host_steps(&long, Some(&files), None, [(0, 0); 2], threads)).0, tables + floats + sending(threads));
+        }
+        // the drafter adds its matrices, a tower one layer twice
+        let draft = Draft { d: super::super::draft::tests::assist(&fp).decoder_dims(&fp), k: 4 };
+        assert_eq!(made_on_host(&of(&fp, 8192, Some(draft.clone())), Some(&dir)).len(), 2 + 3 + 5 * draft.d.n_layers);
+        let steps = host_steps(&l, Some(&files), None, [(27 << 40, 27), (0, 0)], 32);
+        assert_eq!(peak(&steps), (2 << 40, "uploading the vision tower"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        let steps = host_steps(&l, Some(&files), None, [(0, 0); 2], 32);
+        let need = peak(&steps).0;
+        assert!(need >= 2 * up);
+        assert_eq!(HostMemory::of_host(need).admit_load(&steps), Ok(()));
+        let e = HostMemory::of_host(need - 1).admit_load(&steps).unwrap_err();
+        assert!(e.contains("making and sending the weights and RoPE tables"), "{e}");
     }
 
     /// A load of several lanes makes what they cannot do without, their copies included, before any
@@ -1858,7 +1968,7 @@ mod tests {
     /// Every program binds and passes the dataflow check.
     #[test]
     fn every_program_of_a_load_binds_and_passes_the_dataflow_check() {
-        let Some(files) = kernel_files() else { return };
+        let files = kernel_files();
         let soft = Some(Soft { budget: 280, values: Some(6912), hid: 3840, samples: Some(640) });
         let towered = Some(Soft { budget: 280, values: None, hid: 1152, samples: None });
         for ((spec, ctx, soft, k, fp8), kv8) in [(e2b(), 4096, None, 0, false), (e2b(), 12_288, None, 4, false), (e4b(), 40_960, None, 4, false), (e4b(), 131_072, None, 4, false), (b12(), 4096, None, 0, false), (b12(), 12288, soft, 4, false), (b31(), 40_960, None, 4, false), (b31(), 262_144, towered, 4, false), (b12(), 12288, soft, 4, true), (b12(), 32_768, None, 0, false), (b31(), 8192, None, 0, true), (e2b(), 12_288, None, 4, true), (e4b(), 40_960, None, 4, true)].into_iter().flat_map(|c| [(c.clone(), false), (c, true)]) {
@@ -1868,7 +1978,7 @@ mod tests {
             let layers = super::super::check::checked(&d).unwrap();
             let reach = 1 + u32::from(ctx > 4096);
             let own = || super::super::check::probes(&layers).into_iter().chain(super::super::check::whole_tail(&d, reach)).chain(Resident::observers(&d, reach)).collect();
-            let ops = |spare: usize| host_check(&d, ctx, &extra, None, &files, own(), spare).unwrap_or_else(|e| panic!("{} layers at {ctx} (fp8 {fp8}, FP8 K/V {kv8}), {spare} spare: {e}", d.n_layers));
+            let ops = |spare: usize| host_check(&d, ctx, &extra, None, files.as_ref(), own(), spare).unwrap_or_else(|e| panic!("{} layers at {ctx} (fp8 {fp8}, FP8 K/V {kv8}), {spare} spare: {e}", d.n_layers));
             if ctx > 65_536 {
                 ops(usize::MAX);
                 continue;
@@ -1882,7 +1992,7 @@ mod tests {
     /// A load that keeps some matrices in BF16 binds and passes too, whichever they are.
     #[test]
     fn every_program_of_a_mixed_load_binds_and_passes_the_dataflow_check() {
-        let Some(files) = kernel_files() else { return };
+        let files = kernel_files();
         for (spec, k, kv8, kept) in [
             (b31(), 4, false, vec!["L0_h", "L3_h2", "L7_core", "L59_h2"]),
             (b31(), 0, true, vec!["L5_core"]),
@@ -1894,7 +2004,7 @@ mod tests {
             codes::keep_whole_merges(&mut d);
             let draft = (k > 0).then(|| Draft { d: super::super::draft::tests::assist(&d).decoder_dims(&d), k });
             let extra = Extra { draft, ..Default::default() };
-            host_check(&d, 8192, &extra, None, &files, Vec::new(), 0).unwrap_or_else(|e| panic!("{} layers, {kept:?}: {e}", d.n_layers));
+            host_check(&d, 8192, &extra, None, files.as_ref(), Vec::new(), 0).unwrap_or_else(|e| panic!("{} layers, {kept:?}: {e}", d.n_layers));
         }
     }
 

@@ -18,9 +18,10 @@
 use super::direct_host::{covered, extents, named, sum_block, with_copies, HostSide, SavedRows};
 use super::qwen3::host_tier::{idle_long_enough, in_pieces, range_pieces, RowSet};
 use super::qwen3::prefix_cache::{shared_rows, FileStats, ImageId, PrefixCache};
-use super::restore_or_read::{Drive, Offer, ReadSpeed};
+use super::restore_or_read::{end_of, Drive, Offer, ReadSpeed, END};
 use super::rope::{positions_id, Positions};
 use crate::cache_ram::{digest128, EngineId, SavedPrompt, SharedCache};
+use crate::checkpoint_id::hash_checkpoint;
 use crate::prompt_store::{kernels_id, switches, Body, Card, Config, Fault, SaveAt, Store, FLAG_DIR, FLAG_SAVE};
 use crate::synapse::recipe_cache::{sha256_hex, Sha256};
 use crate::synapse::xfer::Piece;
@@ -144,11 +145,24 @@ impl Contents {
     }
 }
 
-/// What a checkpoint is, for a key: its files (`target`: a target's, or a drafter's).
+/// What a checkpoint is, for a key: every file its weights may come from and when that was last
+/// written ([`hash_checkpoint`]), and a target's tokenizer (`target`; a drafter has none).
+// TODO(rusty-bends-overhaul): weights written after a prompt was saved never meet its rows: their
+// file time is in the key.
 pub(super) fn fingerprint(dir: &Path, target: bool) -> Result<String> {
-    let mut h = Sha256::new();
-    crate::dfusion::checkpoint_fingerprint(dir, &mut h, target).map_err(|e| format!("{FLAG_DIR}: {}: {e}", dir.display()))?;
-    Ok(h.finalize_hex())
+    let digest = || {
+        let mut h = Sha256::new();
+        h.update_str("Direct checkpoint 2");
+        hash_checkpoint(&mut h, dir)?;
+        for name in if target { crate::dfusion::tokenizer_files(dir)? } else { vec![] } {
+            h.update_str(&name);
+            let text = std::fs::read(dir.join(&name))?;
+            h.update_u64(text.len() as u64);
+            h.update(&text);
+        }
+        Ok::<_, std::io::Error>(h.finalize_hex())
+    };
+    Ok(digest().map_err(|e| format!("{FLAG_DIR}: {}: {e}", dir.display()))?)
 }
 
 /// The part of a store's key every engine states: the format of its state (`engine`: raise its
@@ -382,19 +396,23 @@ enum Passed {
     GaveWay,
     /// The writer has given up.
     Refused,
+    /// The drive has taken no part for as long as it may.
+    Hung,
 }
 
-/// Passes the first `parts` parts of `from` to `to`, until `stop` says that a request waits. The drive may
-/// take as long as it likes: this only ever waits between two tests of `stop`.
+/// Passes the first `parts` parts of `from` to `to`, until `stop` says that a request waits, or no part has
+/// been taken for `most`. Without `most` the drive may take as long as it likes: this only ever waits between
+/// two tests of `stop`.
 // TODO(rusty-bends-overhaul): a part is copied only after `stop` said no, and at most one part after the
-// last such answer.
-fn pass_on(from: &mut impl Windows, parts: usize, to: &SyncSender<Vec<u8>>, stop: &mut dyn FnMut() -> bool) -> std::result::Result<Passed, String> {
+// last such answer; with `most`, no wait for the writer is longer.
+fn pass_on(from: &mut impl Windows, parts: usize, to: &SyncSender<Vec<u8>>, most: Option<Duration>, stop: &mut dyn FnMut() -> bool) -> std::result::Result<Passed, String> {
     for i in 0..parts {
         if stop() {
             return Ok(Passed::GaveWay);
         }
         let mut part = vec![0; from.bytes(i)];
         from.load(i, &mut part)?;
+        let began = Instant::now();
         loop {
             match to.try_send(part) {
                 Ok(()) => break,
@@ -403,6 +421,9 @@ fn pass_on(from: &mut impl Windows, parts: usize, to: &SyncSender<Vec<u8>>, stop
             }
             if stop() {
                 return Ok(Passed::GaveWay);
+            }
+            if most.is_some_and(|most| began.elapsed() >= most) {
+                return Ok(Passed::Hung);
             }
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -426,9 +447,9 @@ struct Held {
 // TODO(rusty-bends-overhaul): its state is one the table lets a request resume from, and its ids are
 // those of the rows below it and one more.
 fn held(table: &PrefixCache, stores: &[Store], group: u64) -> Option<Held> {
-    let (tokens, images) = table.held();
+    let (tokens, images, slots) = table.asked();
     let form = form(images, stores.len())?;
-    let (tile, slots) = (table.tile(), table.held_slots());
+    let tile = table.tile();
     let states: Vec<u64> = slots.iter().map(|s| s.0).collect();
     let tiles = save_tiles(stores[form].save_at()?, &states, tokens.len() as u64, tile, group.max(tile))?;
     let slot = slots.iter().find(|s| s.0 == tiles)?.1;
@@ -462,12 +483,14 @@ struct Saver {
     ends: bool,
     done: Settled,
     writer: Option<JoinHandle<()>>,
+    /// Longest wait for the writer where no request can end it.
+    most: Duration,
     tally: Arc<Tally>,
 }
 
 impl Saver {
     fn new(cfg: &Config, stores: Vec<Store>) -> Self {
-        Self { drive: Drive::new(stores), saves: cfg.save.is_some(), ends: cfg.ends, done: Arc::default(), writer: None, tally: Arc::default() }
+        Self { drive: Drive::new(stores), saves: cfg.save.is_some(), ends: cfg.ends, done: Arc::default(), writer: None, most: END, tally: Arc::default() }
     }
 
     fn settled(&self, held: &Held) -> bool {
@@ -495,11 +518,13 @@ impl Saver {
 
     /// Writes `held` from the first `parts` parts of `from`, on a thread of its own, and gives way once
     /// `stop` says that a request waits. It is not written when it is there already or has no room, which
-    /// settles it. Only that thread asks the drive, which may hang.
+    /// settles it. Only that thread asks the drive, which may hang: a program that ends behind its reply has
+    /// no request to give way to, and gives the file up once the drive has taken nothing of it for `most`.
     // TODO(rusty-bends-overhaul): the parts are read only before this returns, and a file that lacks one
     // of them never gets its name.
     fn write(&mut self, held: Held, body: Body, from: &mut impl Windows, parts: usize, stop: &mut dyn FnMut() -> bool) -> Result<Passed> {
         let (tx, rx) = sync_channel(1);
+        let (rows, key) = (held.rows, name(held.form, &held.ids));
         let (drive, done, tally) = (self.drive.clone(), Arc::clone(&self.done), Arc::clone(&self.tally));
         let writer = std::thread::Builder::new().name("prompt-write".into()).spawn(move || {
             let (t0, Held { form, rows, ids, .. }) = (Instant::now(), held);
@@ -525,20 +550,35 @@ impl Saver {
                 Err(Fault::Card(_)) => {}
             }
         })?;
-        let passed = pass_on(from, parts, &tx, stop);
+        let passed = pass_on(from, parts, &tx, self.ends.then_some(self.most), stop);
         drop(tx);
+        if passed == Ok(Passed::Hung) {
+            // (the thread is left alone: it holds copies only, and its file never gets its name)
+            self.done.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+            self.tally.skip(rows, &format!("the drive has taken nothing of it for {:.0} s", self.most.as_secs_f64()));
+            return Ok(Passed::Hung);
+        }
         self.writer = Some(writer);
         if self.ends {
-            self.finished(&mut || false);
+            self.end();
         }
         Ok(passed?)
+    }
+}
+
+impl Saver {
+    /// The writer, which has all its parts, finishes its file, unless the drive hangs.
+    fn end(&mut self) {
+        if self.writer.take().is_some_and(|w| !end_of(w, self.most)) {
+            self.tally.skipped.fetch_add(1, Relaxed);
+        }
     }
 }
 
 impl Drop for Saver {
     /// A file that has all its parts is finished.
     fn drop(&mut self) {
-        self.finished(&mut || false);
+        self.end();
     }
 }
 
@@ -1000,6 +1040,8 @@ fn name(form: usize, ids: &[i32]) -> [u64; 2] {
 pub(super) struct Files {
     shelf: Arc<Shelf>,
     saver: Option<JoinHandle<()>>,
+    /// Longest wait for that thread at the end.
+    most: Duration,
 }
 
 /// Counts a request that waits for a file, however its thread ends.
@@ -1065,7 +1107,7 @@ impl Files {
             }
             false => None,
         };
-        Ok(Self { shelf, saver })
+        Ok(Self { shelf, saver, most: END })
     }
 
     /// Looks for a file of a prompt that `prompt` starts like, longer than the `above` rows a request
@@ -1113,6 +1155,13 @@ impl Files {
         *self.shelf.drive.stores[0].stall.lock().unwrap() = stall;
     }
 
+    /// How the drive of a test takes the files, and how long the end of these waits for it.
+    #[cfg(test)]
+    pub(super) fn stall_saves(&mut self, most: Duration) -> Arc<Mutex<crate::prompt_store::Stall>> {
+        self.most = most;
+        Arc::clone(&self.shelf.drive.stores[0].stall_rest)
+    }
+
     /// No file comes in before this is dropped.
     #[cfg(test)]
     pub(super) fn hold(&self) -> std::sync::mpsc::Sender<()> {
@@ -1130,8 +1179,9 @@ impl Files {
 impl Drop for Files {
     fn drop(&mut self) {
         self.shelf.stop.store(true, Relaxed);
+        // (it saves from host memory, which it keeps as long as it runs, and never asks the card)
         if let Some(saver) = self.saver.take() {
-            let _ = saver.join();
+            end_of(saver, self.most);
         }
     }
 }
@@ -1447,6 +1497,119 @@ mod tests {
         }
     }
 
+    /// The drive hangs while a prompt is written: the end of the load, or of a program that ends behind its
+    /// reply, waits a moment and leaves the thread alone, which finishes the file when the drive goes on.
+    #[test]
+    fn a_drive_that_hangs_does_not_hold_up_the_end_of_a_load() {
+        use crate::prompt_store::{at_once, Stall};
+        for ends in [false, true] {
+            let d = dir(if ends { "hang-ends" } else { "hang" });
+            let (cfg, store) = crate::prompt_store::of_test(&d, Some(SaveAt::Last));
+            let stall = Arc::clone(&store.stall_rest);
+            let mut saver = Saver::new(&Config { ends, ..cfg }, vec![store]);
+            // (a busy machine starts the thread and its file well within that; the drive hangs behind the last part)
+            saver.most = Duration::from_secs(2);
+            *stall.lock().unwrap() = Stall { from: 0, each: Stall::HANGS };
+            let tally = at_once(move || {
+                let prompt: Vec<i32> = (0..5_000).collect();
+                let held = held(&table_of(&prompt, &[], 0), &saver.drive.stores, 1024).unwrap();
+                assert_eq!(saver.write(held, [700, 0], &mut Numbered(0), 7, &mut || false).unwrap(), Passed::All);
+                Arc::clone(&saver.tally)
+            });
+            assert_eq!((tally.stats(), files_in(&d)), (FileStats { skipped: 1, ..FileStats::default() }, 0), "ends: {ends}");
+            *stall.lock().unwrap() = Stall::default();
+            while files_in(&d) == 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    /// Parts of a block of the store each.
+    struct Blocks;
+
+    impl Windows for Blocks {
+        fn bytes(&self, _: usize) -> usize {
+            crate::prompt_store::BLOCK
+        }
+        fn load(&mut self, _: usize, out: &mut [u8]) -> std::result::Result<(), String> {
+            out.fill(7);
+            Ok(())
+        }
+        fn store(&mut self, _: usize, _: &[u8]) -> std::result::Result<(), String> {
+            unreachable!()
+        }
+    }
+
+    /// The drive hangs with most of a prompt still on the card, and no request will come to end the wait.
+    #[test]
+    fn a_program_that_ends_gives_up_a_prompt_the_drive_does_not_take() {
+        use crate::prompt_store::{at_once, Stall, BLOCK};
+        let d = dir("hang-parts");
+        let (cfg, store) = crate::prompt_store::of_test(&d, Some(SaveAt::Last));
+        let stall = Arc::clone(&store.stall_rest);
+        let mut saver = Saver::new(&Config { ends: true, ..cfg }, vec![store]);
+        saver.most = Duration::from_millis(50);
+        *stall.lock().unwrap() = Stall { from: 1, each: Stall::HANGS };
+        let (parts, body) = (20, [20 * BLOCK as u64, 0]);
+        let tally = at_once(move || {
+            let prompt: Vec<i32> = (0..5_000).collect();
+            let now = |saver: &Saver| held(&table_of(&prompt, &[], 0), &saver.drive.stores, 1024).unwrap();
+            assert_eq!(saver.write(now(&saver), body, &mut Blocks, parts, &mut || false).unwrap(), Passed::Hung);
+            // nothing is left to wait for, and the prompt is not tried again
+            assert!(!saver.busy() && saver.settled(&now(&saver)));
+            Arc::clone(&saver.tally)
+        });
+        assert_eq!(tally.stats(), FileStats { skipped: 1, ..FileStats::default() });
+        // the drive goes on: the thread finds that parts are missing, and leaves no file
+        *stall.lock().unwrap() = Stall::default();
+        while Arc::strong_count(&tally) > 1 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!((files_in(&d), tally.stats().skipped), (0, 1));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn files_in(d: &Path) -> usize {
+        std::fs::read_dir(d).unwrap().flatten().filter(|f| f.path().extension().is_some_and(|e| e == "prompt")).count()
+    }
+
+    #[test]
+    fn a_saved_prompt_does_not_come_back_under_weights_changed_in_place() {
+        use crate::prompt_store::Key;
+        let d = dir("weights");
+        let model = d.join("model");
+        std::fs::create_dir_all(model.join("shards")).unwrap();
+        std::fs::write(model.join("config.json"), "{}").unwrap();
+        std::fs::write(model.join("tokenizer.json"), "{}").unwrap();
+        std::fs::write(model.join("model.safetensors.index.json"), r#"{"weight_map":{"a":"shards/one.safetensors"}}"#).unwrap();
+        let shard = model.join("shards/one.safetensors");
+        std::fs::write(&shard, vec![0; 1 << 20]).unwrap();
+        let (cfg, _) = crate::prompt_store::of_test(&d.join("store"), Some(SaveAt::Last));
+        // a start of the engine: it takes the key anew
+        let start = || Store::new(&cfg, Key(vec![("target", fingerprint(&model, true).unwrap())])).in_any_room();
+        let prompt: Vec<i32> = (0..40).collect();
+        struct Bytes;
+        impl Card for Bytes {
+            fn read(&mut self, n: usize) -> std::result::Result<Vec<u8>, String> {
+                Ok(vec![5; n])
+            }
+            fn write(&mut self, _: &[u8]) -> std::result::Result<(), String> {
+                Ok(())
+            }
+        }
+        start().write(&prompt[..33], [4096, 0], &mut Bytes).unwrap();
+        assert!(start().find(&prompt, 0, 4).is_some(), "the unchanged folder after a restart");
+        // other weights of the same size, outside every sample
+        let mut weights = std::fs::read(&shard).unwrap();
+        weights[200 << 10] = 1;
+        let before = std::fs::metadata(&shard).unwrap().modified().unwrap();
+        std::fs::write(&shard, weights).unwrap();
+        std::fs::File::options().write(true).open(&shard).unwrap().set_modified(before + Duration::from_millis(1)).unwrap();
+        assert!(start().find(&prompt, 0, 4).is_none());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn a_write_gives_way_at_once_and_leaves_no_file_then_ends_whole() {
         let d = dir("way");
@@ -1502,11 +1665,11 @@ mod tests {
         let (mut from, t0) = (Numbered(0), Instant::now());
         // nobody takes a part: the request comes 20 ms later
         let mut stop = || t0.elapsed() > Duration::from_millis(20);
-        assert_eq!(pass_on(&mut from, 100, &tx, &mut stop), Ok(Passed::GaveWay));
+        assert_eq!(pass_on(&mut from, 100, &tx, None, &mut stop), Ok(Passed::GaveWay));
         assert_eq!(from.0, 2);
         // the writer has given up
         drop(rx);
-        assert_eq!(pass_on(&mut Numbered(0), 100, &tx, &mut || false), Ok(Passed::Refused));
+        assert_eq!(pass_on(&mut Numbered(0), 100, &tx, None, &mut || false), Ok(Passed::Refused));
     }
 
     #[test]

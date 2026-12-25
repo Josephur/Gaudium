@@ -72,7 +72,7 @@ pub(super) struct RunFacts {
     pub moe_slots: MoeSlots,
     /// [kv8] The K/V cache setting of the load (`--kv-cache`): the trunk's caches follow it.
     pub kv_dtype: crate::verified::KvDtype,
-    /// The keys are BF16 and the values FP8 (Direct Qwen3 with FP8 weights).
+    /// The keys are BF16 and the values FP8 (Direct Qwen3 and Muse Glimmer with FP8 weights).
     pub fp8_values: bool,
     pub drafter: Option<DrafterFacts>,
     /// The engine was loaded with image input.
@@ -338,8 +338,11 @@ fn precision_json(spec: &ModelSpec, facts: &RunFacts, dt: Option<&StepDtypes>) -
         weights.push_str(" (FP8 checkpoint dequantised at load)");
     }
     let mut out = format!("{{\"weights\":{}", jq(&weights));
-    if let Some(kv) = dt.and_then(|d| d.kv) {
-        // StepDtypes samples the key tensor. With k8v4 the values are packed separately.
+    // StepDtypes samples the key tensor (none: no full attention). A family whose graphs are not described
+    // here runs what its load settled on.
+    let own = if crate::verified::kv_is_fp8(facts.kv_dtype) { SynDataType::Fp8_143 } else { SynDataType::Bf16 };
+    if let Some(kv) = dt.map_or(Some(own), |d| d.kv) {
+        // With k8v4 the values are packed separately.
         let label = if crate::verified::kv_is_k8v4(facts.kv_dtype) {
             "FP8 K / INT4 V"
         } else if facts.fp8_values {

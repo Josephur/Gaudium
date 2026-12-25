@@ -269,6 +269,15 @@ impl Kept {
 }
 
 impl BlockScratch {
+    /// Leaves the rows of a step in the planes `kept` too, those of a steered layer before its steering.
+    // TODO(rusty-bends-overhaul): every layer writes its output rows to the plane its readers take.
+    pub(super) fn keep(&mut self, kept: Option<Kept>) {
+        self.kept = kept;
+        if let (Some((layer, raw, _)), Some(plane)) = (&mut self.steer, kept) {
+            *raw = plane.outputs[*layer];
+        }
+    }
+
     pub(super) fn residual(&self, idx: usize) -> Span {
         Kept::residual(&self.kept, idx, [self.res_a, self.res_b, self.res_c])
     }
@@ -825,11 +834,59 @@ pub(super) struct ModelLayout {
     pub(super) steer_scratch_bytes: u64,
 }
 
-/// Whether a load attends with FP8 probabilities and values: one with FP8 weights
-/// (GAUDIUM_DIRECT_FP8_VALUES=0 opts out). BF16 loads keep the arithmetic of their weights.
-pub(super) fn values8(fp8: bool) -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    fp8 && crate::engine::direct_pages::grid::opt_out(&ON, "GAUDIUM_DIRECT_FP8_VALUES")
+/// The formats of the target's dense weights and of what its attention works on. The keys are BF16.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Formats {
+    /// The dense projections.
+    pub(crate) weights: WeightMode,
+    /// The probabilities and the V caches are FP8.
+    pub(crate) values8: bool,
+}
+
+impl Formats {
+    pub(crate) const BF16: Self = Self { weights: WeightMode::Bf16, values8: false };
+
+    /// `asked`: the values `--kv-cache` names (`core::kv_cache::parse_kv_cache`). Without it FP8 weights
+    /// go with FP8 values (GAUDIUM_DIRECT_FP8_VALUES=0 opts out), and BF16 or LBF16 weights keep BF16 ones.
+    // TODO(rusty-bends-overhaul): the values asked for win over the environment; FP8 ones need FP8 weights.
+    pub(super) fn resolve(weights: WeightMode, asked: Option<bool>) -> Self {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        Self::of_words(weights, asked, || crate::engine::direct_pages::grid::opt_out(&ON, "GAUDIUM_DIRECT_FP8_VALUES"))
+    }
+
+    /// The formats of the load that `spec` describes ([`super::descriptor`]).
+    // TODO(rusty-bends-overhaul): a load plans, runs and shows the formats of its one description.
+    pub(crate) fn of(spec: &crate::model_spec::ModelSpec) -> Self {
+        let weights = match (spec.fp8_weights, spec.lbf16_weights) {
+            (true, _) => WeightMode::Fp8,
+            (_, true) => WeightMode::Lbf16,
+            _ => WeightMode::Bf16,
+        };
+        Self { weights, values8: crate::engine::fp8_values(spec) }
+    }
+
+    fn of_words(weights: WeightMode, asked: Option<bool>, unasked: impl FnOnce() -> bool) -> Self {
+        Self { weights, values8: weights.is_fp8() && asked.unwrap_or_else(unasked) }
+    }
+
+    pub(crate) fn fp8(self) -> bool {
+        self.weights.is_fp8()
+    }
+}
+
+/// A plan of a test with these weights and the values they have unasked.
+#[cfg(test)]
+impl From<bool> for Formats {
+    fn from(fp8: bool) -> Self {
+        if fp8 { WeightMode::Fp8 } else { WeightMode::Bf16 }.into()
+    }
+}
+
+#[cfg(test)]
+impl From<WeightMode> for Formats {
+    fn from(weights: WeightMode) -> Self {
+        Self::resolve(weights, None)
+    }
 }
 
 fn bf16_bytes(elems: u64) -> u64 {
@@ -914,6 +971,16 @@ impl ModelLayout {
         out
     }
 
+    pub(super) fn precision(&self) -> &'static str {
+        if self.fp8.is_some() {
+            "FP8"
+        } else if self.lbf16.is_some() {
+            "LBF16"
+        } else {
+            "BF16"
+        }
+    }
+
     pub(super) fn max_kv_tokens(&self) -> u32 {
         self.kv_chunks * KV_CHUNK
     }
@@ -926,21 +993,21 @@ impl ModelLayout {
 
     pub(super) fn required_hbm_bytes_for_ctx(
         draft: Drafter,
-        mode: WeightMode,
+        formats: impl Into<Formats>,
         retain: Option<Retain>,
         max_ctx: u32,
     ) -> u64 {
-        Self::required_hbm_bytes_for_ctx_steer(draft, mode, retain, max_ctx, None)
+        Self::required_hbm_bytes_for_ctx_steer(draft, formats, retain, max_ctx, None)
     }
 
     pub(super) fn required_hbm_bytes_for_ctx_steer(
         draft: Drafter,
-        mode: WeightMode,
+        formats: impl Into<Formats>,
         retain: Option<Retain>,
         max_ctx: u32,
         steer_layer: Option<usize>,
     ) -> u64 {
-        let dummy = Self::build_for_ctx_steer(0x1001_6000_8000_0000, 256 << 30, draft, mode, retain, max_ctx, steer_layer)
+        let dummy = Self::build_for_ctx_steer(0x1001_6000_8000_0000, 256 << 30, draft, formats, retain, max_ctx, steer_layer)
             .expect("dummy layout");
         dummy.total_bytes.next_multiple_of(4096)
     }
@@ -972,8 +1039,9 @@ impl ModelLayout {
         Self::build_for_ctx(base, capacity, Drafter::resolve(draft, fp8, None), mode, retain, MAX_CTX)
     }
 
-    /// `mode`: `Bf16`, `Fp8` (1 byte/weight + per-layer scale table + FP8 activation buffers),
-    /// or `Lbf16` (deterministic compressed LBF16-4E v7 weight slabs + ping-pong / tile-join scratch).
+    /// `formats`: with FP8 weights the seven dense projections of every layer are FP8-143 (1 byte per weight) with a
+    /// per-layer scale table, and the FP8 activation buffers are allocated. LBF16 ones are compressed slabs
+    /// (LBF16-4E v7) with the banks and tiles they are unpacked to.
     /// `retain`: also lay out the planes the taps read, after everything
     /// else, so every other span is where an untapped layout has it.
     /// `max_ctx`: sizes full-attention KV caches to `ceil(max_ctx / KV_CHUNK)` chunks (1..=64).
@@ -984,24 +1052,24 @@ impl ModelLayout {
         base: u64,
         capacity: u64,
         draft: Drafter,
-        mode: WeightMode,
+        formats: impl Into<Formats>,
         retain: Option<Retain>,
         max_ctx: u32,
     ) -> Result<Self> {
-        Self::build_for_ctx_steer(base, capacity, draft, mode, retain, max_ctx, None)
+        Self::build_for_ctx_steer(base, capacity, draft, formats, retain, max_ctx, None)
     }
 
     pub(super) fn build_for_ctx_steer(
         base: u64,
         capacity: u64,
         draft: Drafter,
-        mode: WeightMode,
+        formats: impl Into<Formats>,
         retain: Option<Retain>,
         max_ctx: u32,
         steer_layer: Option<usize>,
     ) -> Result<Self> {
-        let fp8 = mode.is_fp8();
-        let lbf16 = mode.is_lbf16();
+        let Formats { weights: mode, values8 } = formats.into();
+        let (fp8, lbf16) = (mode.is_fp8(), mode.is_lbf16());
         let mut a = Allocator {
             ar: Arena::hbm(base, capacity)?,
             base,
@@ -1072,7 +1140,6 @@ impl ModelLayout {
         let sliding = (0..N_LAYERS).filter(|&l| !is_full_layer(l)).count() as u64;
         // TODO(rusty-bends-overhaul): FP8 values take one byte an element, BF16 values two; every
         // V span of the layout (rings, chunks, staging) has the format `values8` names.
-        let values8 = values8(fp8);
         let v_of = |k: u64| if values8 { k / 2 } else { k };
         let mut rings = vec![a.alloc(sliding * (ring_bytes + v_of(ring_bytes)))?];
         let mut ring_at = 0;
@@ -1572,9 +1639,10 @@ impl ModelLayout {
                 steer_weight_bytes = a.used - sw0;
                 let ss0 = a.used;
                 let doses = a.alloc(crate::engine::direct_steer::DOSE_CELL_BYTES)?;
-                let t1_raw = a.alloc(bf16_bytes(h))?;
+                // (the rows before steering lie in the layer's own plane, where the displays read them)
+                let t1_raw = kept_t1.and_then(|k| k.output(sl)).map_or_else(|| a.alloc(bf16_bytes(h)), Ok)?;
                 let t1_out = a.alloc(bf16_bytes(h))?;
-                let block_raw = a.alloc(bf16_bytes(h * r))?;
+                let block_raw = kept_block.and_then(|k| k.output(sl)).map_or_else(|| a.alloc(bf16_bytes(h * r)), Ok)?;
                 let block_out = a.alloc(bf16_bytes(h * r))?;
                 let pf_out = a.alloc(bf16_bytes(h * pr))?;
                 let pf_b_out = a.alloc(bf16_bytes(h * pr))?;
@@ -1724,6 +1792,17 @@ mod tests {
             l.kv_bytes
         );
         assert!(!l.draft.present && l.draft_bytes == 0);
+    }
+
+    #[test]
+    fn the_values_asked_for_win_over_the_environment() {
+        for on in [false, true] {
+            let of = |fp8, asked| Formats::of_words(fp8, asked, || on).values8;
+            assert_eq!([None, Some(false), Some(true)].map(|asked| of(WeightMode::Fp8, asked)), [on, false, true]);
+            for weights in [WeightMode::Bf16, WeightMode::Lbf16] {
+                assert_eq!([None, Some(false), Some(true)].map(|asked| of(weights, asked)), [false; 3]);
+            }
+        }
     }
 
     #[test]

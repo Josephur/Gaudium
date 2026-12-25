@@ -89,7 +89,7 @@ Exit status 0 means the selected checks passed, 1 means a failed quality or iden
 
 ## Compare K=0 lane counts
 
-Use [lanes.py](lanes.py) on saved single-panel Qwen4 Direct batch runs
+Use [lanes.py](lanes.py) on saved Qwen4 Direct batch runs
 with 2–64 lanes and a 4,096-position context. Use the same BF16 model,
 kernel bundle, generation options and input bytes in all runs. Each
 JSONL request needs a unique string `id`, an array of `prompt_ids` and
@@ -109,11 +109,11 @@ For each run, capture the following in one log.
    and `--out`. Preserve any `--h6 <path>`, `--top-k`, `--top-p` or
    `--no-eos` setting.
    Keep credentials and device grants out of the log.
-3. Capture the layout, program, upload, lane and completion lines from
-   the engine (stderr, prefix `[q4-batch]`) and the exit status from GNU
-   time in verbose mode. The engine prints one `lane=` timing record per
-   completed request, in completion order. Save the actual
-   output JSONL in its original completion order.
+3. Save full stderr and the exit status from GNU time in verbose mode.
+   Keep the output JSONL in its original completion order. Each current
+   log has a `[q4-batch] live` header with the device memory breakdown
+   in bytes (weights, KV, state, scratch and other), a `lane=` timing
+   and `reply` record per answer, and a final `DONE` line.
 
 ```bash
 python3 -B "$src/test_lanes.py"
@@ -122,9 +122,10 @@ python3 -B "$src/lanes.py" --prompts "$prompts" \
     --run "$small_log" "$small_answers" --run "$large_log" "$large_answers"
 ```
 
-The checker reconstructs admissions from real prompt and output lengths.
-It checks refill order, EOS location, caps, total steps, timing and every
-output ID. In greedy runs it also requires repeated prompts with the
+The checker follows the scheduler step and lane recorded for each
+completed ID. It checks refill order, EOS location, caps, total steps,
+timing and every output ID. Live runs can use several widths within one
+request, so the single panel width and mean active lane count are null. In greedy runs it also requires repeated prompts with the
 same limit to give the same output. Sampled duplicates use different
 seeds and are not compared. Wall rate
 includes all prompt and generation steps. The first-token percentiles
@@ -135,9 +136,9 @@ paths alone cannot authenticate those files. The digest and sampler
 arguments check consistency within the supplied logs. They cannot
 prove what a binary read or how it used the seed. Keep the digest,
 verification, argument line, batch messages and exit in execution
-order. Use the uniform one-panel runner and retain every batch message.
+order. Retain every batch message.
 
-Add `--queue-clock` to bound the median and 95th percentile time to
+For archived single-panel logs only, add `--queue-clock` to bound the median and 95th percentile time to
 the first prediction since the whole batch started. This applies to
 the closed FIFO runner with one input per active lane per step.
 The batch clock begins after model loading and prompt parsing. A
@@ -163,8 +164,11 @@ See [measured lane counts](../../../docs/measurements/qwen4-direct-token/batches
 the lane comparison above. Keep the same model, prompt bytes, context,
 seed and stopping rules. Record a `--max-ctx` in whole 4,096-token chunks,
 up to 1,048,576. Supply `--temperature 0` and include the actual
-`--q4-prompt-128` or `--q4-prompt-256` switch if used. Save the program
-inventory, weight upload time, per-request timings and batch totals.
+`--q4-prompt-128` or `--q4-prompt-256` switch if used. Save the
+`[gaudium] Qwen4 Direct prompt widths` line as well as the batch records.
+Allow 128 positions beyond the prompt and requested reply. A refusal
+identifies the row and the command exits with an error after processing
+the other valid rows. Use a successful run for comparison.
 
 ```bash
 python3 -B "$src/test_prefill.py"
@@ -177,17 +181,20 @@ directories. The report includes both paths. Verify the checkpoint, build
 and kernel digests separately. Paths and logs alone cannot prove which
 bytes the device executed.
 
-The checker reconstructs the launch count by taking the widest complete
+Live runs report loaded prompt widths and count decode launches after
+the first output. Prompt steps are null because the owner can pad and
+combine tiles. Loaded widths alone do not show which tiles ran.
+
+For archived logs the checker reconstructs launch counts from the widest complete
 prompt panel at each position. The last prompt position predicts the
 first output. Each later output takes a single-row step. It checks all
 output IDs, EOS decisions, repeated prompts, rates and the total step
 count. The reconstruction relies on the recorded program inventory and
 the greedy panel selection rule. It cannot prove individual dispatches.
 
-The [format test](test_main_format.py) renders every record from the
-format strings in the engine source and checks both tools against them,
-so a change to the printed records fails it. Both tools refuse the same
-log given twice and a device plan whose parts exceed its total.
+The [format test](test_main_format.py) requires `rustc`. It compiles the
+engine log formatters and JSONL writer and replays their output with
+the lane, prefill and paired checkers. The test needs no card or weights.
 
 For the extended 256-row build, retain the reset program's free page
 count before the upload record. Up to 303,104 allocated positions, that

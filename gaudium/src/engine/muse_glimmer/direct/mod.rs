@@ -15,12 +15,15 @@ mod prompt;
 mod runtime;
 mod sample;
 mod spec;
+#[cfg(test)]
+pub(crate) use spec::draft_headers;
 mod taps;
 mod verify;
 pub mod worker;
 
 #[allow(unused_imports)]
-pub(crate) use engine::serving_lanes;
+pub(crate) use engine::{drafter_fp8, formats_of, serving_lanes};
+#[allow(unused_imports)]
 pub use engine::{descriptor, load, load_spec, serving_bytes, serving_bytes_for};
 pub use verify::verify_stage3_and_4;
 

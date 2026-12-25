@@ -217,16 +217,27 @@ fn every_read_of_a_step_with_fp8_experts_follows_its_write() {
     steps(&super::super::decode::resolved_fp8_spec(false));
 }
 
+/// Whether a product and a copy of route words behind it meet in a view alone: that of the copy starts at the
+/// cache line of its first word, where the words of the product may end. (`direct_experts` checks the words
+/// themselves.)
+fn words((product, copy): &(String, String)) -> bool {
+    let (Some((a, product)), Some((b, copy))) = (product.rsplit_once('_'), copy.rsplit_once('_')) else { return false };
+    a.contains("_mw_") && a != b && matches!(product, "W12" | "W3") && matches!(copy, "pa" | "pb")
+}
+
 /// The reply steps of a lane alone and those lanes share, with groups in their attention, and the steps of
 /// a lane alone that read their first positions in place: no two calls of a program meet without a wait,
 /// and what a program reads of the scratch, a call before it wrote.
+/// A step for `used` lanes is without the calls of the slots behind them, which leaves no two others
+/// without a wait.
 // TODO(rusty-bends-overhaul): so does every step that takes groups, whatever lanes it serves.
-fn a_grouped_step(spec: &ModelSpec, lanes: u64, rows: Option<u64>) -> Result<()> {
+fn a_grouped_step(spec: &ModelSpec, [lanes, used]: [u64; 2], rows: Option<u64>) -> Result<()> {
     const CTX: u64 = 98_304;
     let one = RowsPlan::build_replay_ctx(spec, 64, CTX)?.layout;
     let mut p = match rows {
         Some(rows) if lanes == 1 => RowsPlan::build_replay_ctx(spec, rows, CTX)?,
-        Some(rows) => RowsPlan::build_shared_ctx(spec, lanes, rows, CTX, &one)?,
+        Some(rows) => RowsPlan::build_shared_ctx(spec, [lanes, used], rows, CTX, &one)?,
+        None if used < lanes => RowsPlan::build_batched_ctx(spec, lanes, CTX)?.beside(&one, used)?,
         None => RowsPlan::build_batched_ctx(spec, lanes, CTX)?,
     };
     super::groups::take(&mut [&mut p], 32_768)?;
@@ -234,13 +245,14 @@ fn a_grouped_step(spec: &ModelSpec, lanes: u64, rows: Option<u64>) -> Result<()>
     let (values, end) = (p.values_at(), p.scratch_bytes);
     let front = (lanes == 1).then(|| super::in_place::front_of(&p, 32_768)).transpose()?;
     for (odd, reach) in [Some(Reach::whole(&p)), front].into_iter().flatten().flat_map(|reach| [(false, reach), (true, reach)]) {
-        let what = format!("{lanes} lanes, {rows:?} rows, odd {odd}, {reach:?}");
+        let what = format!("{used} lanes in {lanes} slots, {rows:?} rows, odd {odd}, {reach:?}");
         let b = p.bind(m.model, m.slab)?;
         let s = Bound { p: &p, b, odd, id_lines: m.ids, prefill_commit: false }.lower_paired(m.routes, reach)?;
         let mut written: Vec<Bytes> = vec![];
         for x in s.sections(&p)? {
             let a = audit(x.ops, &x.pairs, x.labels, &x.controls());
-            assert_eq!((a.races, a.lines), (vec![], vec![]), "{what}");
+            let found: Vec<_> = a.races.iter().chain(&a.lines).filter(|&pair| !words(pair)).collect();
+            assert!(found.is_empty(), "{what}: {found:?}");
             for (call, at) in a.before.iter().filter(|(_, at)| overlap(*at, m.slab)) {
                 for (from, bytes) in holes(*at, written.clone()) {
                     // (the place of the values holds zeros or older values, see groups::Values)
@@ -262,6 +274,9 @@ fn every_read_of_a_grouped_step_follows_its_write() {
     std::thread::scope(|scope| {
         for spec in &specs {
             for (lanes, rows) in [(1, Some(1)), (1, Some(2)), (1, Some(4)), (1, Some(8)), (2, Some(4)), (4, Some(1)), (4, Some(2)), (2, None), (4, None), (8, None)] {
+                scope.spawn(move || a_grouped_step(spec, [lanes; 2], rows).unwrap());
+            }
+            for (lanes, rows) in [([4, 3], Some(1)), ([4, 3], Some(4)), ([8, 5], Some(2)), ([8, 5], None), ([16, 10], None)] {
                 scope.spawn(move || a_grouped_step(spec, lanes, rows).unwrap());
             }
         }
@@ -289,13 +304,6 @@ fn a_prompt_tile_reads_nothing_an_earlier_launch_left() {
             // attention core of a wide tile ends its program where it uses a place again)
             for x in s.split(&p, p.prompt_only)?.iter().flat_map(|x| x.pieces(PIECE_TILES)) {
                 let a = audit(x.ops, &x.pairs, x.labels, &x.controls());
-                // (the view of a copy of route words starts at the cache line of its first word, where the
-                // words of the product before it end: `direct_experts` checks the words themselves)
-                let list = |l: &str| l.rsplit_once('_').map(|(list, step)| (list.to_owned(), step.to_owned()));
-                let words = |(a, b): &(String, String)| {
-                    let (Some((a, first)), Some((b, copy))) = (list(a), list(b)) else { return false };
-                    a.contains("_mw_") && a != b && matches!(&*first, "W12" | "W3") && matches!(&*copy, "pa" | "pb")
-                };
                 let found: Vec<_> = a.races.iter().chain(&a.lines).filter(|&pair| !words(pair)).collect();
                 assert!(found.is_empty(), "{form:?} {ctx} in place {}: {found:?}", reach.in_place);
             }

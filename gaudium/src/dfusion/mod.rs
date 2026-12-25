@@ -27,6 +27,11 @@ pub(crate) fn checkpoint_fingerprint(
 ) -> std::io::Result<()> {
     checkpoint::fingerprint(dir, h, target)
 }
+
+/// The files in a target's folder that say how its text becomes tokens.
+pub(crate) fn tokenizer_files(dir: &std::path::Path) -> std::io::Result<Vec<String>> {
+    checkpoint::tokenizer_files(dir)
+}
 pub use config::{Arguments, Modes, Options};
 pub use model::Backend;
 
@@ -39,6 +44,7 @@ pub struct Request<'a> {
     // HTTP admits before tokenization or queueing. Direct callers enter
     // generation immediately and use the current controls.
     pub(crate) admission: Option<u64>,
+    pub(crate) training: bool,
 }
 
 impl<'a> Request<'a> {
@@ -51,13 +57,21 @@ impl<'a> Request<'a> {
             category,
             media,
             admission: None,
+            training: true,
         }
+    }
+
+    // TODO(rusty-bends-overhaul): a request allowed past EOS cannot
+    // supply labels, observations or replays to either generation path.
+    pub(crate) fn for_turn(mut self, stop_on_eos: bool) -> Self {
+        self.training &= stop_on_eos;
+        self
     }
 
     // TODO(rusty-bends-overhaul): a later control change may revoke an
     // admission but can never enroll an older request in a new session.
     fn current(self, version: u64) -> bool {
-        self.admission.is_none_or(|v| v == version)
+        self.training && self.admission.is_none_or(|v| v == version)
     }
 }
 

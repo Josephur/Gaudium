@@ -8,7 +8,7 @@ use std::cell::RefCell;
 /// Every size of a tower with its buffers.
 fn sizes(t: &Tower) -> Vec<(Tower, Layout)> {
     let arena = Arena::hbm(0x1001_6000_8000_0000, DirectVit::hbm_bytes(t).unwrap()).unwrap();
-    t.sizes().into_iter().zip(Layout::build(arena.backing(), None, t).unwrap()).collect()
+    t.sizes().into_iter().zip(Layout::build(arena.backing(), None, t, Hold::Own).unwrap()).collect()
 }
 
 /// The buffers of its largest size.
@@ -100,6 +100,16 @@ fn qualified_towers_keep_their_programs() {
     assert_eq!([a, b, clipped].map(digest), ["c637e35e80635a7a", "b3b855f5fa628168", "8eaecbc186d7a862"]);
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     assert_eq!([4096, 8188].map(|n| digest(crate::engine::inkling2::direct::image::tests::inkling(n))), ["a770dc06093d6024", "5c661e2a294619e4"]);
+    // the same tower with its largest buffers in the workspace it borrows
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let t = crate::engine::inkling2::direct::image::tests::inkling(4096);
+        let [weights, inputs, work] = DirectVit::hbm_parts(&t, Hold::Lent).unwrap();
+        let at = |base, bytes| Arena::hbm(base, bytes).unwrap().backing();
+        let lent = Layout::build(at(0x1001_6000_8000_0000, weights + inputs), Some(at(0x1001_6004_8000_0000, work)), &t, Hold::Lent).unwrap();
+        let all: String = t.sizes().iter().zip(&lent).map(|(t, l)| programs_of(t, l)).collect();
+        assert_eq!(sha256_hex(all.as_bytes())[..16], *"4e23ed88dd52bebb");
+    }
 }
 
 /// Two towers of different shape: windows and exact GELU, and neither.
@@ -293,25 +303,101 @@ fn accesses_to_one_buffer_run_in_order() {
     assert_eq!(after, [vec![], vec![0], vec![], vec![2], vec![1], vec![4], vec![3], vec![6]]);
 }
 
+/// Bytes that were written, as ranges of addresses.
+#[derive(Default)]
+struct Written(Vec<(u64, u64)>);
+
+impl Written {
+    fn add(&mut self, s: Span) {
+        self.0.push((s.address(), s.address() + s.bytes()));
+    }
+
+    fn holds(&self, s: Span) -> bool {
+        let (mut at, end) = (s.address(), s.address() + s.bytes());
+        while at < end {
+            let Some(next) = self.0.iter().filter(|w| w.0 <= at && at < w.1).map(|w| w.1).max() else { return false };
+            at = next;
+        }
+        true
+    }
+}
+
 /// An encoder that works in the workspace of a model's steps keeps there only what it writes itself in
-/// every run. Its weights, and all the host writes for it, stay where no step writes.
+/// every run, and before a program reads it. Its weights stay where no step writes.
 #[test]
 fn a_borrowed_workspace_holds_only_what_every_run_writes() {
-    for t in towers().into_iter().chain([1024, 4096].map(with_slots)) {
-        let [weights, inputs, work] = DirectVit::hbm_parts(&t).unwrap();
+    let mut all = towers().to_vec();
+    all.extend([1024, 4096].map(with_slots));
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    all.extend([4096, 8188].map(crate::engine::inkling2::direct::image::tests::inkling));
+    for (t, hold) in all.into_iter().flat_map(|t| [(t.clone(), Hold::Own), (t, Hold::Lent)]) {
+        let [weights, inputs, work] = DirectVit::hbm_parts(&t, hold).unwrap();
         // the same bytes in another place, page rounding aside
         assert!((weights + inputs + work).abs_diff(DirectVit::hbm_bytes(&t).unwrap()) <= 4096);
         let own = Arena::hbm(0x1001_6000_8000_0000, weights + inputs).unwrap().backing();
         let room = Arena::hbm(0x1001_6004_8000_0000, work).unwrap().backing();
-        for l in Layout::build(own, Some(room), &t).unwrap() {
-            assert!(l.layers.iter().all(|w| own.contains(w.block)) && own.contains(l.live.block) && own.contains(l.whole));
-            assert!(l.adapter.iter().all(|a| own.contains(a.weight)));
+        for (t, l) in t.sizes().iter().zip(Layout::build(own, Some(room), &t, hold).unwrap()) {
+            assert!(l.layers.iter().all(|w| own.contains(w.block)) && [l.turn, l.no_turn, l.ranges, l.whole, l.windows, l.zero_bias].iter().all(|&s| own.contains(s)));
+            assert!(l.adapter.iter().all(|a| own.contains(a.weight)) && l.merged.is_none_or(|m| own.contains(m)));
+            assert!([l.live.block, l.input].iter().all(|&s| if hold == Hold::Lent { room.contains(s) } else { own.contains(s) }));
             for s in [l.rows.h, l.rows.flat[0], l.rows.joined, l.rows.up, l.rows.active, l.scores[0], l.weights[0], l.mixed] {
                 assert!(room.contains(s));
             }
+            // a run from a workspace that holds nothing of use
+            let slots = t.slots as usize;
+            for sizes in [vec![1], vec![slots], vec![300, 200, 129], vec![slots - 1]] {
+                let mut ready = Written::default();
+                if hold == Hold::Lent {
+                    let places = places(&sizes);
+                    for rows in places.iter().cloned().chain(gaps(&places, slots)) {
+                        ready.add(rows_of(l.input, t.width, 4, rows.start as u32, rows.len() as u32).unwrap());
+                    }
+                }
+                let all = Launches { table: kernels::table(t), all: RefCell::default() };
+                let mut program = |part: &dyn Fn(&Bind<'_, '_>, &mut Graph) -> Result<()>| {
+                    let mut g = Graph::default();
+                    part(&Bind::Host(&all), &mut g).unwrap();
+                    for (node, s, wrote) in g.seen {
+                        if wrote {
+                            ready.add(s);
+                        } else {
+                            assert!(!room.overlaps(s) || ready.holds(s), "{hold:?}, {slots} slots: node {node} reads what no run wrote");
+                        }
+                    }
+                };
+                program(&|b, g| first_rows(b, g, t, &l));
+                for _ in 0..2 {
+                    program(&|_, g| {
+                        g.seen.push((0, l.live.block, true));
+                        Ok(())
+                    });
+                    program(&|b, g| project_rows(b, g, t, &l));
+                    program(&|b, g| attention(b, g, t, &l));
+                    program(&|b, g| finish_rows(b, g, t, &l));
+                }
+                if let Some(merged) = l.merged {
+                    program(&|b, g| adapter(b, g, t, &l, merged));
+                }
+            }
+            // and nothing of a layer writes on its weights
+            let scratch = [l.stream, l.rows.stream[1], l.h, l.rows.h2, l.mixed, l.rows.joined, l.rows.attended, l.rows.up, l.rows.active, l.rows.down];
+            let scratch = scratch.into_iter().chain(l.scores).chain(l.weights).chain(l.heads).chain(l.rows.flat).chain(l.rows.gate).chain(l.adapter.iter().flat_map(|a| [a.out, a.active]));
+            assert!(scratch.into_iter().all(|s| !s.overlaps(l.live.block) && !s.overlaps(l.input)) && !l.live.block.overlaps(l.input));
         }
-        assert!(Layout::build(own, Some(own), &t).is_err());
-        assert!(Layout::build(own, Some(room.subspan(0, work - 4096).unwrap()), &t).is_err());
+        assert!(Layout::build(own, Some(own), &t, hold).is_err());
+        assert!(Layout::build(own, Some(room.subspan(0, work - 4096).unwrap()), &t, hold).is_err());
+    }
+}
+
+/// The rows of a run are its images' and the gaps between and behind them, each once.
+#[test]
+fn the_images_of_a_run_and_its_gaps_are_all_of_its_slots() {
+    assert_eq!(gaps(&places(&[60, 128, 1, 300]), 1024), [60..128, 257..384, 684..1024]);
+    for sizes in [vec![1024], vec![1], vec![1023], vec![128, 128], vec![500, 500], vec![]] {
+        let at = places(&sizes);
+        let mut all: Vec<usize> = at.iter().cloned().chain(gaps(&at, 1024)).flatten().collect();
+        all.sort_unstable();
+        assert_eq!(all, (0..1024).collect::<Vec<_>>(), "{sizes:?}");
     }
 }
 
@@ -324,7 +410,7 @@ fn every_tower_has_a_layout_and_admissible_products() {
         let [weights, scratch] = DirectVit::hbm_split(&t).unwrap();
         assert_eq!(weights + scratch, bytes);
         let arena = Arena::hbm(0x1001_6000_8000_0000, bytes).unwrap();
-        let l = Layout::build(arena.backing(), None, &t).unwrap().pop().unwrap();
+        let l = Layout::build(arena.backing(), None, &t, Hold::Own).unwrap().pop().unwrap();
         // every layer's weights are copied whole to where the layer program reads them
         for layer in &l.layers {
             let nodes = copies(layer.block, l.live.block).unwrap();

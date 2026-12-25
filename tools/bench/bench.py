@@ -376,13 +376,15 @@ def request_body(args, prompt, method, sampling):
         "max_tokens": args.max_tokens,
         "cache_prompt": False,
         "gaudium_return_tokens": True,
+        # a fixed day: a template that writes the date (Muse Glimmer's) then gives the same prompt on every day
+        "chat_template_kwargs": {"current_date": "2026-12-24"},
     }
     if args.model:
         body["model"] = args.model
     if method:
         body["gaudium_method"] = method
     if args.no_think:
-        body["chat_template_kwargs"] = {"enable_thinking": False}
+        body["chat_template_kwargs"]["enable_thinking"] = False
     if sampling == "greedy":
         body["temperature"] = 0.0
     else:

@@ -534,9 +534,10 @@ impl Profile {
             (true, false) => (15310, 34),
             (true, true) => (15314, 34),
             // BF16 windows include the row-parallel prompt prep, the paired page fold and the
-            // sum of the reply's heads, which FP8 counts in its 10 below.
-            (false, false) => (16409, 34),
-            (false, true) => (16415, 34),
+            // sum of the reply's heads, which FP8 counts in its 10 below, and the convolution of the
+            // whole steps, which has a build of its own.
+            (false, false) => (16409, 35),
+            (false, true) => (16415, 35),
         };
         if self.tall && !self.fp8 {
             commands += BF16_TILE.0;

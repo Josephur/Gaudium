@@ -15,9 +15,10 @@ pub(super) mod settle;
 mod speculate;
 mod taps;
 use super::super::planner::{Commit, RING, WIDTHS};
+use super::batch::WidePrompt;
 use super::*;
-use crate::engine::{direct_close::Failed, qwen4::direct::device::STOPPED_BETWEEN_PROGRAMS};
-use crate::engine::{direct_trace, direct_vit::{qwen_vl::Site, room::{Room, Running}}};
+use crate::engine::{direct_close::Failed, direct_experts::reports, qwen4::direct::device::STOPPED_BETWEEN_PROGRAMS};
+use crate::engine::{direct_trace, direct_vit::{qwen_vl::{Early, Site}, room::{Room, Running}}};
 use crate::engine::insight::direct::{observer::Reports, DirectPlan};
 use crate::{
     engine::{
@@ -63,11 +64,6 @@ impl Planned {
     pub(super) fn of(rows: u64, section: &Section<'_>) -> Self {
         let stock = section.ops.iter().map(Work::stock).sum();
         Self { pass: step_experts(rows, SlotShape::of_rows(rows)), passes: section.layers, trimmed: section.trimmed(), stock }
-    }
-
-    /// Copies, which run no matrix engine.
-    pub(super) fn copies() -> Self {
-        Self { pass: step_experts(1, SlotShape::SMALL), passes: 0, trimmed: 0, stock: 0 }
     }
 
     /// Refuses the report of a part that ran other descriptors than its plan has. `used`: the rows of the
@@ -207,17 +203,6 @@ impl Cores {
 }
 
 impl<'a> Pair<'a> {
-    pub(super) fn build(
-        s: &mut DagSession,
-        lease: &Lease,
-        buf: Buffers,
-        p: &'a RowsPlan,
-        auth: &Auth<'_>,
-        prefill_commit: bool,
-    ) -> Result<Self> {
-        Self::prepare(s, &mut Code::default(), lease, buf, p, auth, prefill_commit, &[false, true], Cores::Inside, None)
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn prepare(
         s: &mut DagSession,
@@ -234,11 +219,14 @@ impl<'a> Pair<'a> {
         steer: Option<SteerBind>,
     ) -> Result<Self> {
         let own = own_span(buf, p)?;
-        Self::of_lanes(s, code, lease, buf, p, auth, prefill_commit, parities, cores, &[own], steer)?.pop().ok_or_else(|| "no programs".into())
+        let steers = steer.as_ref().map_or(&[][..], std::slice::from_ref);
+        Self::of_lanes(s, code, lease, buf, p, auth, prefill_commit, parities, cores, &[own], steers)?.pop().ok_or_else(|| "no programs".into())
     }
 
     /// One pair for each of `owns`, the places of a lane's caches, states and step I/O. The lanes'
     /// steps run one at a time, so the pairs share the kernels, the routes and the scratch.
+    /// `steers` is empty when steering is off, length 1 for a single shared binding, or `owns.len()`
+    /// for per-lane bindings.
     // TODO(rusty-bends-overhaul): all pairs are prepared or none stays, and a pair writes nothing of
     // another lane's.
     #[allow(clippy::too_many_arguments)]
@@ -253,14 +241,16 @@ impl<'a> Pair<'a> {
         parities: &[bool],
         cores: Cores,
         owns: &[Span],
-        steer: Option<SteerBind>,
+        steers: &[SteerBind],
     ) -> Result<Vec<Self>> {
         let bind = |&own: &Span| p.bind_lane(buf.model.span(), own, buf.scratch.span(), buf.sram.map(|b| b.span()));
         let binds = owns.iter().map(bind).collect::<std::result::Result<Vec<_>, _>>()?;
-        Self::of_bindings(s, code, lease, buf, p, auth, prefill_commit, parities, cores, &binds, steer)
+        Self::of_bindings(s, code, lease, buf, p, auth, prefill_commit, parities, cores, &binds, steers)
     }
 
     /// One pair for each of `binds`, which are bindings of `p`.
+    /// `steers` is empty when steering is off, length 1 for a binding shared across every entry of
+    /// `binds`, or `binds.len()` for one binding per entry.
     #[allow(clippy::too_many_arguments)]
     fn of_bindings(
         s: &mut DagSession,
@@ -273,8 +263,18 @@ impl<'a> Pair<'a> {
         parities: &[bool],
         cores: Cores,
         binds: &[RowsBindings<'a>],
-        steer: Option<SteerBind>,
+        steers: &[SteerBind],
     ) -> Result<Vec<Self>> {
+        if !steers.is_empty() && steers.len() != 1 && steers.len() != binds.len() {
+            return Err("mismatched per-lane steering bindings".into());
+        }
+        let steer_at = |i: usize| -> Option<SteerBind> {
+            match steers {
+                [] => None,
+                [one] => Some(*one),
+                many => Some(many[i]),
+            }
+        };
         let t = p.rows;
         let storage = s.alloc_compact_routes(route_bytes(p)?)?;
         let seq = Bound {
@@ -284,7 +284,7 @@ impl<'a> Pair<'a> {
             id_lines: buf.ids.span().subspan(0, line_bytes(t))?,
             prefill_commit,
         }
-        .lower_paired_steered(storage.span(), cores.reach(p), steer)?;
+        .lower_paired_steered(storage.span(), cores.reach(p), steer_at(0))?;
         let layout = window::pack(&seq.ops, auth)?;
         let entries = window::entries(&layout, auth)?;
         let mut set = Active::new();
@@ -292,8 +292,8 @@ impl<'a> Pair<'a> {
         let used = |name: &str| seq.ops.iter().any(|op| matches!(op, Work::Kernel(k, ..) if k.file == name));
         stage_into(&mut set, s, code, lease, auth.iter().filter(|(name, _)| used(name)), &entries)?;
         let mut lanes: Vec<Self> = Vec::new();
-        for &b in binds {
-            match Self::of_lane(s, lease, buf, p, &set, prefill_commit, parities, cores, storage, b, steer) {
+        for (i, &b) in binds.iter().enumerate() {
+            match Self::of_lane(s, lease, buf, p, &set, prefill_commit, parities, cores, storage, b, steer_at(i)) {
                 Ok(pair) => lanes.push(pair),
                 Err(e) => {
                     let cleanup = super::cleanup::release_all(lanes, |pair| pair.release(s));
@@ -576,7 +576,13 @@ impl<'a> Pair<'a> {
 
     /// The front that serves the step from `pos`: the shortest one it ends inside.
     fn front(&self, pos: usize) -> Option<&Front> {
-        self.fronts.iter().filter(|f| serves(f.reach.until, pos, self.plan.rows as usize)).min_by_key(|f| f.reach.until)
+        let own = |r: &Reach| serves(r.until, pos, self.plan.rows as usize) && (!r.behind || pos as u64 >= self.plan.groups_until());
+        self.fronts.iter().filter(|f| own(&f.reach)).min_by_key(|f| f.reach.until)
+    }
+
+    /// The front up to `until` that this width gets next to those it has.
+    fn front_to(&self, until: u64) -> Reach {
+        front_to(until, self.plan.groups_until(), self.plan.rows, self.fronts.iter().map(|f| f.reach))
     }
 
     /// The program that shows the observatory the experts of the step from `pos`.
@@ -767,12 +773,13 @@ fn check_plan(dag: &PreparedDag, experts: bool) -> Result<()> {
     Ok(())
 }
 
-/// Device state for single-lane activation steering on Qwen4 Direct.
+/// Device state for activation steering on Qwen4 Direct (1-lane and multi-lane).
 pub(super) struct SteerDevice {
     pub(super) plan: crate::engine::direct_steer::SteerPlan,
     pub(super) buf: ResidentBuffer,
     pub(super) arena: SteerArena,
-    pub(super) cached_dose: f32,
+    pub(super) cached_doses: Vec<f32>,
+    pub(super) cached_prefill: f32,
     pub(super) verify: bool,
     pub(super) verify_steps: u64,
     pub(super) verify_rows: u64,
@@ -780,26 +787,45 @@ pub(super) struct SteerDevice {
 }
 
 impl SteerDevice {
-    fn open(s: &mut DagSession, lease: &Lease, plan: &crate::engine::direct_steer::SteerPlan, max_rows: u64) -> Result<Self> {
+    fn open_for(
+        s: &mut DagSession,
+        lease: &Lease,
+        plan: &crate::engine::direct_steer::SteerPlan,
+        max_rows: u64,
+        slots: u32,
+    ) -> Result<Self> {
         lease.verify()?;
-        let total = SteerArena::total_bytes(max_rows)?;
+        let total = SteerArena::total_bytes_for(max_rows, slots)?;
         let buf = s.alloc_hbm(total)?;
-        let arena = SteerArena::cut(plan.layer, buf.span(), max_rows)?;
+        let arena = SteerArena::cut_for(plan.layer, buf.span(), max_rows, slots)?;
         let trigger = &plan.steering.patch.layers[plan.steering.patch.trigger];
         let dir_bytes = crate::engine::direct_steer::direction_bytes(&trigger.dir.direction, STEER_HIDDEN)?;
         s.upload_range(buf, arena.dir.address() - buf.address(), &dir_bytes)?;
         let zero = crate::engine::direct_steer::dose_cell_bytes(0.0);
-        s.upload_range(buf, arena.dose.address() - buf.address(), &zero)?;
-        if s.download_range(buf, arena.dir.address() - buf.address(), STEER_DIR_BYTES)? != dir_bytes
-            || s.download_range(buf, arena.dose.address() - buf.address(), crate::engine::direct_steer::DOSE_CELL_BYTES)? != zero
-        {
-            return Err("Qwen4 Direct steering upload readback mismatch".into());
+        for slot in 0..slots as usize {
+            let cell = arena.lane_dose(slot)?;
+            let off = cell.address() - buf.address();
+            s.upload_range(buf, off, &zero)?;
+            if s.download_range(buf, off, crate::engine::direct_steer::DOSE_CELL_BYTES)? != zero {
+                return Err("Qwen4 Direct steering dose readback mismatch".into());
+            }
+        }
+        if slots > 1 {
+            let off = arena.prefill_dose.address() - buf.address();
+            s.upload_range(buf, off, &zero)?;
+            if s.download_range(buf, off, crate::engine::direct_steer::DOSE_CELL_BYTES)? != zero {
+                return Err("Qwen4 Direct steering prefill dose readback mismatch".into());
+            }
+        }
+        if s.download_range(buf, arena.dir.address() - buf.address(), STEER_DIR_BYTES)? != dir_bytes {
+            return Err("Qwen4 Direct steering direction readback mismatch".into());
         }
         Ok(Self {
             plan: plan.clone(),
             buf,
             arena,
-            cached_dose: 0.0,
+            cached_doses: vec![0.0; slots as usize],
+            cached_prefill: 0.0,
             verify: crate::engine::direct_steer::verify_enabled(),
             verify_steps: 0,
             verify_rows: 0,
@@ -808,16 +834,44 @@ impl SteerDevice {
     }
 
     pub(super) fn set_dose(&mut self, s: &mut DagSession, lease: &Lease, dose: f32) -> Result<()> {
-        if self.cached_dose.to_bits() == dose.to_bits() {
+        self.set_lane_dose(s, lease, 0, dose)?;
+        self.cached_prefill = dose;
+        Ok(())
+    }
+
+    pub(super) fn set_lane_dose(&mut self, s: &mut DagSession, lease: &Lease, lane: usize, dose: f32) -> Result<()> {
+        let slot = self.cached_doses.get_mut(lane).ok_or_else(|| format!("steering lane {lane} out of range"))?;
+        if slot.to_bits() == dose.to_bits() {
             return Ok(());
         }
         // Invalidate before upload so a failed H2D never leaves a stale cached value.
-        self.cached_dose = f32::NAN;
+        *slot = f32::NAN;
+        lease.verify()?;
+        let cell = self.arena.lane_dose(lane)?;
+        let bytes = crate::engine::direct_steer::dose_cell_bytes(dose);
+        let off = cell.address() - self.buf.address();
+        s.upload_range(self.buf, off, &bytes)?;
+        self.cached_doses[lane] = dose;
+        if self.arena.slots == 1 {
+            self.cached_prefill = dose;
+        }
+        Ok(())
+    }
+
+    pub(super) fn set_prefill_dose(&mut self, s: &mut DagSession, lease: &Lease, dose: f32) -> Result<()> {
+        if self.arena.slots == 1 {
+            return self.set_lane_dose(s, lease, 0, dose);
+        }
+        if self.cached_prefill.to_bits() == dose.to_bits() {
+            return Ok(());
+        }
+        // Invalidate before upload so a failed H2D never leaves a stale cached value.
+        self.cached_prefill = f32::NAN;
         lease.verify()?;
         let bytes = crate::engine::direct_steer::dose_cell_bytes(dose);
-        let off = self.arena.dose.address() - self.buf.address();
+        let off = self.arena.prefill_dose.address() - self.buf.address();
         s.upload_range(self.buf, off, &bytes)?;
-        self.cached_dose = dose;
+        self.cached_prefill = dose;
         Ok(())
     }
 
@@ -839,17 +893,16 @@ impl SteerDevice {
         )?)
     }
 
-    fn verify_step(&mut self, s: &mut DagSession, lease: &Lease, buf: Buffers, r_out: Span, rows: usize) -> Result<()> {
-        if !self.verify || rows == 0 {
+    pub(super) fn verify_rows(&mut self, s: &mut DagSession, lease: &Lease, buf: Buffers, r_out: Span, doses: &[f32]) -> Result<()> {
+        if !self.verify || doses.is_empty() {
             return Ok(());
         }
         lease.verify()?;
-        let len = (rows as u64) * STEER_ROW_BYTES;
+        let len = (doses.len() as u64) * STEER_ROW_BYTES;
         let x_off = self.arena.input.address() - self.buf.address();
         let x = s.download_range(self.buf, x_off, len)?;
         let y = buf.read(s, r_out.subspan(0, len)?)?;
         let trigger = &self.plan.steering.patch.layers[self.plan.steering.patch.trigger];
-        let doses = vec![self.cached_dose; rows];
         let label = format!("Qwen4 Direct layer {}", self.arena.layer);
         match crate::engine::direct_steer::verify_rows_exact(
             &label,
@@ -857,20 +910,28 @@ impl SteerDevice {
             &y,
             STEER_HIDDEN as usize,
             &trigger.dir.direction,
-            &doses,
+            doses,
         ) {
             Ok(()) => {
                 self.verify_steps += 1;
-                self.verify_rows += rows as u64;
+                self.verify_rows += doses.len() as u64;
                 Ok(())
             }
             Err(e) => {
                 self.verify_steps += 1;
-                self.verify_rows += rows as u64;
+                self.verify_rows += doses.len() as u64;
                 self.verify_mismatches += 1;
                 Err(e.into())
             }
         }
+    }
+
+    fn verify_step(&mut self, s: &mut DagSession, lease: &Lease, buf: Buffers, r_out: Span, rows: usize) -> Result<()> {
+        if !self.verify || rows == 0 {
+            return Ok(());
+        }
+        let doses = vec![self.cached_prefill; rows];
+        self.verify_rows(s, lease, buf, r_out, &doses)
     }
 }
 
@@ -1039,6 +1100,50 @@ fn serves(until: u64, pos: usize, t: usize) -> bool {
     pos.checked_add(t).is_some_and(|end| end as u64 <= until)
 }
 
+/// Build the per-row `live` mask for a shared multi-lane step of width `t` per seat:
+/// `used` active rows (`0..used`) per active lane are `true`; parked seats (`used == 0`) and
+/// trailing unused rows (`used..t`) are `false`.
+pub(super) fn shared_live_mask(used_per_seat: impl IntoIterator<Item = usize>, t: usize) -> Vec<bool> {
+    used_per_seat
+        .into_iter()
+        .flat_map(|used| (0..t).map(move |row| row < used))
+        .collect()
+}
+
+/// Inspect every `pick == 0` row matching `of` and return the indices of rows with non-finite
+/// logits (NaN or +/-Inf). Rows where `full_row(row)` holds are read across their full `2 * VOCAB`
+/// BF16 span; other rows (parked/idle slots and trailing unused rows) are read across only their
+/// first `CACHE_LINE` bytes.
+// TODO(rusty-bends-overhaul): when on-card argmax returns 0 (`NO_PICK`), every row matching `of`
+// is inspected — full `2 * VOCAB` bytes when `full_row(row)` holds (catching partial non-finite
+// rows on active requests) and the first `CACHE_LINE` bytes otherwise (catching non-finite values
+// copied into `Values` by parked/idle/unused rows without a 500 KiB read per healthy idle slot).
+pub(super) fn scan_not_finite_rows(
+    tokens: &[i32],
+    logits: Span,
+    of: impl Fn(usize) -> bool,
+    full_row: impl Fn(usize) -> bool,
+    mut read: impl FnMut(Span) -> Result<Vec<u8>>,
+) -> Result<Vec<usize>> {
+    let bytes = 2 * VOCAB as u64;
+    if logits.bytes() != bytes * tokens.len() as u64 {
+        return Err("scores of other rows".into());
+    }
+    let mut rows = Vec::new();
+    for row in old_rows::asked(tokens).filter(|&row| of(row)) {
+        // Active rows read the full `2 * VOCAB` span so a partially non-finite row (finite first
+        // cache line, NaN/Inf later) is always detected. Parked/idle/unused rows only need the
+        // first `CACHE_LINE` because a non-finite K/V value copied into `Values` makes every score
+        // of its row non-finite.
+        let len = if full_row(row) { bytes } else { CACHE_LINE };
+        let sample = read(logits.subspan(row as u64 * bytes, len)?)?;
+        if super::super::finite(&[&sample]).is_err() {
+            rows.push(row);
+        }
+    }
+    Ok(rows)
+}
+
 impl Session<'_, '_> {
     fn verify(&mut self) -> Result<()> {
         self.lease.verify()?;
@@ -1080,21 +1185,20 @@ impl Session<'_, '_> {
     }
     /// The rows for which `of` holds and whose scores are not finite, of a step that is over. `tokens`: what
     /// the card picked behind each of its rows. `logits`: their scores, one row behind the other.
-    // TODO(rusty-bends-overhaul): every row is looked at whose copies the next step may find in the place of
-    // the values: of a step of up to 8 rows a lane all, whoever asked for them.
-    fn not_finite(&mut self, tokens: &[i32], logits: Span, of: impl Fn(usize) -> bool) -> Result<Vec<usize>> {
-        let bytes = 2 * VOCAB as u64;
-        if logits.bytes() != bytes * tokens.len() as u64 {
-            return Err("scores of other rows".into());
-        }
-        let mut rows = Vec::new();
-        for row in old_rows::asked(tokens).filter(|&row| of(row)) {
-            // (the first scores: a row with one that is not finite has none that is)
-            let first = self.buf.read(self.s, logits.subspan(row as u64 * bytes, CACHE_LINE)?)?;
-            if super::super::finite(&[&first]).is_err() {
-                rows.push(row);
-            }
-        }
+    /// Rows where `full_row` holds are read across all `VOCAB` logits; other rows are checked via
+    /// their first `CACHE_LINE` bytes.
+    // TODO(rusty-bends-overhaul): every row is looked at whose copies the next step may find in the
+    // place of the values: of a step of up to 8 rows a lane all, whoever asked for them (full
+    // `2 * VOCAB` for `live` active-request rows; first `CACHE_LINE` for parked/idle/unused rows).
+    fn not_finite(
+        &mut self,
+        tokens: &[i32],
+        logits: Span,
+        of: impl Fn(usize) -> bool,
+        full_row: impl Fn(usize) -> bool,
+    ) -> Result<Vec<usize>> {
+        let (buf, s) = (&mut self.buf, &mut *self.s);
+        let rows = scan_not_finite_rows(tokens, logits, of, full_row, |span| buf.read(s, span))?;
         if let Some(values) = &mut self.values {
             values.read(rows.is_empty());
         }
@@ -1210,7 +1314,7 @@ impl Session<'_, '_> {
         });
         done?;
         self.ahead = ahead;
-        if let Some(st) = self.steer.as_mut().filter(|st| st.verify) {
+        if let Some(st) = self.steer.as_mut().filter(|st| st.verify && (valid.is_some() || st.arena.slots == 1)) {
             let layer_name = format!("L{}_R_out", st.arena.layer);
             let preserved = (!pair.plan.prompt_only && !pair.plan.striped_indexer)
                 || crate::engine::qwen4::graphs::Q4_DRAFT_TAPS.contains(&layer_name.as_str());
@@ -1230,7 +1334,7 @@ impl Session<'_, '_> {
         if !wide {
             // (behind the prompt only the last row is asked: a state that is not finite reaches it)
             let read = |row: usize| t <= 8 || row + 1 == t || valid.is_none_or(|n| row < n);
-            self.not_finite = self.not_finite(&tokens, span("logits")?, read)?;
+            self.not_finite = self.not_finite(&tokens, span("logits")?, read, |_| true)?;
             self.old_rows.read(self.not_finite.is_empty());
         }
         let count = 1 + tokens
@@ -1298,13 +1402,18 @@ impl Session<'_, '_> {
         let mut tokens = Vec::with_capacity(seats.len() * t);
         let mut placed = placed::Placed::default();
         let (mut looked_up, mut ways) = (Vec::with_capacity(seats.len() * t), Vec::with_capacity(seats.len()));
-        let mut live = Vec::with_capacity(seats.len() * t);
+        let live = shared_live_mask(
+            seats.iter().map(|seat| match seat {
+                Seat::Lane(_, _, used) => *used,
+                Seat::Parked(_) => 0,
+            }),
+            t,
+        );
         for (seat, rows) in seats.iter().zip(ple.chunks_exact_mut(4096 * t)) {
             let Seat::Lane(l, input, used) = seat else {
                 tokens.resize(tokens.len() + t, 0);
                 looked_up.resize(tokens.len(), 0);
                 ways.push(0);
-                live.resize(tokens.len(), false);
                 continue;
             };
             if input.len() != t
@@ -1323,14 +1432,14 @@ impl Session<'_, '_> {
             let (rows, way) = placed.tile(l.pictures.as_deref(), pair.plan.max_ctx, l.pos, input)?;
             looked_up.extend_from_slice(&rows);
             ways.push(way);
-            live.extend((0..t).map(|row| row < *used));
         }
         super::super::finite(&[&ple])?;
         let span = |name: &str| pair.bindings.tensor(name, odd);
         self.buf.put(self.s, span("L1_ple_emb")?, &ple)?;
         placed.write(self.s, self.buf, &pair.bindings, pair.plan.max_ctx)?;
         self.s.upload_range(self.buf.ids, 0, &shared_lines(&looked_up, &live))?;
-        for (j, seat) in seats.iter_mut().enumerate() {
+        // (a slot that no lane has is no part of the step)
+        for (j, seat) in seats.iter_mut().enumerate().take(pair.plan.lanes() as usize) {
             let own = |name: &str| span(&format!("s{j}_{name}"));
             // TODO(rusty-bends-overhaul): a parked slot's rows end inside the context, before the last
             // 64 of which a request may go on, and it replays nothing.
@@ -1358,13 +1467,36 @@ impl Session<'_, '_> {
             launch(self.s, self.lease, &mut self.counters, part, seats.len() * t, &mut marked)?;
         }
         marked.into_iter().for_each(|m| m.finish(&format!("a step of {} lanes of {t} rows", seats.len())));
+        if let Some(st) = self.steer.as_mut().filter(|st| st.verify) {
+            let layer_name = format!("L{}_R_out", st.arena.layer);
+            let preserved = !pair.plan.striped_indexer
+                || crate::engine::qwen4::graphs::Q4_DRAFT_TAPS.contains(&layer_name.as_str());
+            if preserved {
+                let r_out = pair.bindings.tensor(&layer_name, odd)?;
+                let doses: Vec<f32> = (0..seats.len())
+                    .flat_map(|j| std::iter::repeat_n(st.cached_doses.get(j).copied().unwrap_or(0.0), t))
+                    .collect();
+                st.verify_rows(self.s, self.lease, self.buf, r_out, &doses)?;
+            }
+        }
         let lines = words(&self.buf.read(self.s, pair.bindings.lane_tokens()?)?)?;
         let all: Vec<i32> = lines.chunks_exact(CACHE_LINE as usize / 4).flat_map(|line| &line[..t.min(line.len())]).copied().collect();
-        if all.len() != seats.len() * t || all.iter().any(|x| !(0..VOCAB as i32).contains(x)) {
+        // TODO(rusty-bends-overhaul): what a slot without a lane has among the tokens and scores is of no
+        // step, and nothing looks at it.
+        let used = pair.plan.lanes() as usize * t;
+        if all.len() != seats.len() * t || all[..used].iter().any(|x| !(0..VOCAB as i32).contains(x)) {
             return Err(format!("invalid row readout {all:?}").into());
         }
-        // (a parked slot, and the rows of a lane behind those it wants, copy values too)
-        self.not_finite = self.not_finite(&all, span("logits")?, |_| true)?;
+        // (a slot without a lane has no scores)
+        // Check every `pick == 0` row so a non-finite copy into `Values` on a parked slot or
+        // trailing unused row still soils `Values` and spoils its lane: read the full `2 * VOCAB`
+        // row for `live` active-request rows and only the first `CACHE_LINE` (128 B) for
+        // parked/unused rows.
+        // TODO(rusty-bends-overhaul): every row of `step_shared` is checked on `pick == 0` so
+        // `Values` stays finite, with full-row reads restricted to `live` active-request rows.
+        self.not_finite = self.not_finite(&all, span("logits")?, |row| row < used, |row| {
+            live.get(row).copied().unwrap_or(false)
+        })?;
         let picks = seats.iter().zip(all.chunks_exact(t)).map(|(seat, own)| if matches!(seat, Seat::Parked(_)) { vec![] } else { own.to_vec() });
         Ok((picks.collect(), running))
     }
@@ -1391,15 +1523,24 @@ struct Chosen {
 impl Chosen {
     /// `planned`: what a load with these widths, this arena and at least this workspace takes of the
     /// card, of which `limit` may be planned. `commit`: whether prompt tiles may commit their rows.
-    fn of(spec: &ModelSpec, max_ctx: u64, commit: bool, limit: u64, planned: impl Fn(&[RowsPlan], u64, u64) -> Result<u64>) -> Result<Self> {
+    fn of(spec: &ModelSpec, max_ctx: u64, commit: bool, batch: Option<WidePrompt>, limit: u64, planned: impl Fn(&[RowsPlan], u64, u64) -> Result<u64>) -> Result<Self> {
         // Every context reads its prompt on the single-lane prompt layout: K and V gathers in
         // the step's own workspace, the indexer striped where a product would overflow one
         // completion window. The verify widths always load; the 32-row prompt width joins them
         // where its plan still fits, then the 64-row one.
         let mut widths = Widths::new(spec, max_ctx)?;
-        let wide = commit && super::super::wide_prompt::reads_wide(spec);
+        // JSONL keeps its documented tile limit. It uses the same order and
+        // scratch decision as a server, irrespective of its prompt widths.
+        let wide = commit && super::super::wide_prompt::reads_wide(spec) && batch != Some(WidePrompt::Off);
+        let requested = batch.and_then(WidePrompt::rows);
         // (what a load with room for everything asks for, side by side)
-        let likely = [1, 2, 4, 8, 32, 64].into_iter().chain(wide.then_some([512, 128]).into_iter().flatten());
+        let extra: &[u64] = match (wide, batch) {
+            (false, _) => &[],
+            (true, Some(WidePrompt::Rows128)) => &[128],
+            (true, Some(WidePrompt::Rows256)) => &[256, 128],
+            _ => &[512, 128],
+        };
+        let likely = [1, 2, 4, 8, 32, 64].into_iter().chain(extra.iter().copied());
         widths.ahead(&likely.map(|t| (t, false)).collect::<Vec<_>>());
         let mut plans = [1, 2, 4, 8].into_iter().map(|t| widths.plan((t, false))).collect::<std::result::Result<Vec<_>, _>>()?;
         // The order in which rows are added decides the last bits of a reply, a prompt tile only how fast
@@ -1428,7 +1569,7 @@ impl Chosen {
         if prefill_commit && widest == 64 && wide {
             // A wider committed tile, where its workspace fits beside everything else and the
             // command arena its programs need.
-            asked.push(&[512, 256, 128]);
+            asked.push(requested.as_ref().map_or(&[512, 256, 128][..], std::slice::from_ref));
             widen(&mut widths, &mut plans, &asked[2..], fits(ARENAS[0]))?;
             // Behind the last wide tile up to seven of 64 rows remain, whose recurrence walks row by
             // row. Tiles of 128 rows take most of them with the matrix products of the wide ones.
@@ -1436,6 +1577,11 @@ impl Chosen {
             if plans.iter().any(|p| p.rows > 128) {
                 asked.push(&[128]);
                 widen(&mut widths, &mut plans, &asked[3..], fits(ARENAS[0]))?;
+            }
+        }
+        if let Some(t) = requested {
+            if !plans.iter().any(|p| p.rows == t) {
+                return Err(format!("requested Qwen4 prompt tile of {t} rows requires committed prefill and room for its workspace").into());
             }
         }
         for line in left_out(&asked, &plans, &refused.borrow(), max_ctx, limit) {
@@ -1467,8 +1613,9 @@ pub(in crate::engine::qwen4::direct) struct Setup {
     parked: kept::Parked,
     /// Several lanes, with the kernels of each of their steps ([`lanes::LanePlan::steps`]; `None`: one lane).
     lanes: Option<(lanes::LanePlan, Vec<Library>)>,
-    /// Max rows allocated for single-lane steering (`0` when `--steer` is off).
+    /// Max rows and dose slots allocated for steering (`(0, 0)` when `--steer` is off).
     steer_rows: u64,
+    steer_slots: u32,
     pub(in crate::engine::qwen4::direct) config: DagConfig,
     pub(in crate::engine::qwen4::direct) report: MemReport,
 }
@@ -1484,9 +1631,11 @@ impl Setup {
         slots: u64,
         parked: kept::Parked,
         steer: Option<&crate::engine::direct_steer::SteerPlan>,
+        batch: Option<WidePrompt>,
     ) -> Result<Self> {
         let limit = hbm_limit()?;
         let steer_layer = steer.map(|s| s.layer);
+        let steer_slots = u32::from(steer.is_some());
         let steer_max = |plans: &[RowsPlan], blk: Option<&block::Objects>| -> u64 {
             if steer.is_none() {
                 0
@@ -1499,9 +1648,11 @@ impl Setup {
         };
         // One kept prompt position counts here: further ones never cost a prompt width, the
         // default count shrinks to what is left (`direct_prefix::fit_kept`).
-        let memory = |plans: &[RowsPlan], slots, arena, room, srows| Memory::of(spec, pins, dir, plans, taps, site, slots, Default::default(), arena, None, room, srows);
+        let memory = |plans: &[RowsPlan], slots, arena, room, srows| {
+            Memory::of(spec, pins, dir, plans, taps, site, slots, Default::default(), arena, None, room, (srows, steer_slots))
+        };
         let Chosen { mut plans, prefill_commit, arena, room: ordered } =
-            Chosen::of(spec, max_ctx, replay::prefill_commit_env()?, limit, |plans, arena, room| {
+            Chosen::of(spec, max_ctx, replay::prefill_commit_env()?, batch, limit, |plans, arena, room| {
                 let srows = steer_max(plans, None);
                 Ok(memory(plans, slots.min(1), arena, room, srows)?.planned())
             })?;
@@ -1533,7 +1684,7 @@ impl Setup {
                 eprintln!("[gaudium] Qwen4 Direct wide prompt tiles: no room for BF16 weights by rows ({gib:.2} GiB), they read them by columns");
             }
         }
-        let Memory { draft, scratch, slot, config, report, .. } = Memory::of(spec, pins, dir, &plans, taps, site, slots, parked, arena, None, room, steer_rows)?;
+        let Memory { draft, scratch, slot, config, report, .. } = Memory::of(spec, pins, dir, &plans, taps, site, slots, parked, arena, None, room, (steer_rows, steer_slots))?;
         let (in_place, libraries) = kernels(&mut plans, None, pins, prefill_commit, scratch, steer_layer)?;
         let shortlist = super::super::shortlist::Objects::load_if_present(pins)?;
         Ok(Self {
@@ -1550,8 +1701,31 @@ impl Setup {
             parked,
             lanes: None,
             steer_rows,
+            steer_slots,
             config,
             report,
+        })
+    }
+
+    /// Refuses this load if host or cgroup memory cannot satisfy its weight/drafter/vision stages
+    /// plus any `lane_media` shelf, before loading host vision or opening the card.
+    // TODO(rusty-bends-overhaul): every `Setup`-based Direct Qwen4 load calls `check_host` once
+    // through `direct_load::host::check` before host vision load or device acquisition.
+    pub(in crate::engine::qwen4::direct) fn check_host(
+        &self,
+        spec: &ModelSpec,
+        fp8_cache: Option<&Path>,
+        vision: Option<(&crate::vision::VisionSpec, &Site)>,
+        lane_media: Option<crate::hostmem::Stage>,
+    ) -> std::result::Result<(), String> {
+        super::super::host::check_host(&super::super::host::HostLoad {
+            spec,
+            plan: &self.plans[0],
+            fp8_cache,
+            draft: self.draft.as_ref().map(speculate::Plans::base_plan),
+            vision,
+            lane_media,
+            threads: crate::engine::direct_load::packing::load_threads(),
         })
     }
 
@@ -1574,7 +1748,7 @@ impl Setup {
             return Err("a plan of another shape".into());
         }
         let Memory { draft, scratch, slot, config, report, .. } =
-            Memory::of(spec, pins, dir, &self.plans, taps, site, slots, parked, self.config.shared_bytes, None, self.room, self.steer_rows)?;
+            Memory::of(spec, pins, dir, &self.plans, taps, site, slots, parked, self.config.shared_bytes, None, self.room, (self.steer_rows, self.steer_slots))?;
         (self.draft, self.scratch, self.config, self.report) = (draft, scratch, config, report);
         (self.kept, self.parked) = ([slots, slot], parked);
         Ok(())
@@ -1599,7 +1773,7 @@ impl Setup {
         store: &SafetensorsStore,
         spec: &'a ModelSpec,
         fp8: &packed::Fp8Source,
-        vision: Option<(crate::vision::VisionSpec, Site)>,
+        vision: Option<(crate::vision::VisionSpec, Early)>,
         kernels: &Path,
         steer_plan: Option<&crate::engine::direct_steer::SteerPlan>,
     ) -> Result<Resident<'a, 'b>> {
@@ -1624,10 +1798,10 @@ impl Setup {
         };
         let steer = match steer_plan {
             Some(plan) => {
-                if self.steer_rows == 0 {
+                if self.steer_rows == 0 || self.steer_slots == 0 {
                     return Err("Qwen4 Direct steering was not planned".into());
                 }
-                Some(SteerDevice::open(s, lease, plan, self.steer_rows)?)
+                Some(SteerDevice::open_for(s, lease, plan, self.steer_rows, self.steer_slots)?)
             }
             None => None,
         };
@@ -1730,9 +1904,9 @@ impl Setup {
             plans.load(&mut session, device, spec, store)?;
         }
         let vision = vision
-            .map(|(vs, site)| {
+            .map(|(vs, early)| {
                 live.set_notes("loading the vision encoder");
-                image::Tower::load(session.s, kernels, store, vs, site, buf.scratch)
+                image::Tower::load(session.s, kernels, store, vs, early, buf.scratch)
             })
             .transpose()?;
         let model = Resident {
@@ -1814,7 +1988,7 @@ pub(super) fn rows_twice(plans: &[RowsPlan]) -> Result<BTreeSet<String>> {
             Some(prefix) => (format!("{prefix}_W_dn"), 256),
             None => (w.clone(), d.shape.n),
         };
-        if d.shape.operands == "bf16" && d.shape.k != 4096 && fits(d.shape.k.try_into()?, n.try_into()?) {
+        if (d.shape.operands, d.shape.output) == ("bf16", "bf16") && d.shape.k != 4096 && fits(d.shape.k.try_into()?, n.try_into()?) {
             out.insert(name);
         }
     }
@@ -1873,8 +2047,8 @@ impl Memory {
         lanes: Option<&lanes::LanePlan>,
         // The least workspace, for a prompt block or the groups of the narrow steps (0: none).
         room: u64,
-        // Max rows for single-lane activation steering (0: steering off).
-        steer_rows: u64,
+        // (max rows, dose slots) for activation steering ((0, 0): steering off).
+        steer: (u64, u32),
     ) -> Result<Self> {
         use super::super::decode::{COMPACT, SETUP};
         use crate::verified::HbmCat::*;
@@ -1885,7 +2059,7 @@ impl Memory {
                 return Err("incompatible target layouts".into());
             }
         }
-        let shortlist_bytes = if lanes.is_some() { 0 } else { super::super::shortlist::reserved_bytes(8) };
+        let shortlist_bytes = lanes.map_or_else(|| super::super::shortlist::reserved_bytes(8), lanes::LanePlan::list_bytes);
         let draft = dir.map(|dir| speculate::Plans::create(dir, pins, spec, plans)).transpose()?;
         let [weights, state, temp] = match (&draft, lanes) {
             (Some(draft), _) => draft.memory(),
@@ -1917,8 +2091,8 @@ impl Memory {
         } else {
             0
         };
-        let (steer_dir, steer_work) = if steer_rows > 0 {
-            SteerArena::part_bytes(steer_rows)?
+        let (steer_dir, steer_work) = if steer.0 > 0 && steer.1 > 0 {
+            SteerArena::part_bytes_for(steer.0, steer.1)?
         } else {
             (0, 0)
         };
@@ -2067,6 +2241,15 @@ pub(super) fn behind(p: &RowsPlan) -> Option<Reach> {
     let front = step_fronts(p.max_ctx).last().filter(|_| p.groups_until() > 0 && !p.is_whole())?;
     (front >= p.groups_until() + p.rows).then_some(Reach { behind: true, ..Reach::whole(p) })
 }
+/// The front up to `until` of a step of `rows` rows whose rows take groups before position `groups`,
+/// beside the fronts it has. Where a shorter one serves every step that may hold such a row, this one
+/// serves the steps behind it alone and takes none, as the program of the whole context does
+/// ([`behind`]): on the card that is 2 % of a step.
+// TODO(rusty-bends-overhaul): every step that starts before `groups` is served by a front with groups.
+fn front_to(until: u64, groups: u64, rows: u64, mut has: impl Iterator<Item = Reach>) -> Reach {
+    let behind = groups > 0 && has.any(|r| !r.behind && !r.in_place && r.until < until && r.until >= groups + rows);
+    Reach { until, in_place: false, behind }
+}
 /// A width only prompt tiles use. The verify widths (1, 2, 4, 8) are part of every load.
 fn prompt_only(rows: u64) -> bool {
     rows > 8
@@ -2074,16 +2257,11 @@ fn prompt_only(rows: u64) -> bool {
 
 /// How the session says that no run of command pages is free.
 const NO_PAGES: &str = "insufficient free shared HBM command pages";
-/// Whether a program failed only for want of shared command pages: no free run of pages at
-/// all, or a fused program that did not compile into the largest free run the session offered
-/// (the SDK plans into a smaller run and reports the overflow as a packet length; planning
-/// changes no session state).
+/// Whether a program failed only for want of shared command pages
+/// (`direct_prefix::short_of_pages`), and all behind it was released.
 // TODO(rusty-bends-overhaul): a load never goes on behind programs that could not be released.
 fn short_of_pages(e: &str) -> bool {
-    !e.contains(super::cleanup::ALSO)
-        && (e.contains(NO_PAGES)
-            || e.contains("insufficient contiguous Compact MME table pages")
-            || (e.contains("pages available)") && e.contains("invalid packet length or count")))
+    !e.contains(super::cleanup::ALSO) && crate::engine::direct_prefix::short_of_pages(e)
 }
 
 impl<'a, 'b> Resident<'a, 'b> {
@@ -2099,17 +2277,17 @@ impl<'a, 'b> Resident<'a, 'b> {
     /// the prompt widths loaded so far. Returns all of them.
     // TODO(rusty-bends-overhaul): a part is loaded only if every program of it prepared, and leaves none
     // behind otherwise; every loaded width settles its lane or none.
-    fn add_parts(&mut self, setup: &'b Setup, own: Option<&[u64]>, of_lanes: &mut dyn FnMut(&mut Self, &[u64], order::Part) -> Result<()>) -> Result<Vec<u64>> {
+    fn add_parts(&mut self, setup: &'b Setup, lanes: Option<[&[u64]; 2]>, of_lanes: &mut dyn FnMut(&mut Self, &[u64], order::Part) -> Result<()>) -> Result<Vec<u64>> {
         let widths: Vec<u64> = setup.plans.iter().map(|p| p.rows).filter(|&t| prompt_only(t)).collect();
         // (the steps of lanes serve the whole context)
-        let fronts: Vec<u64> = if own.is_some() { vec![] } else { step_fronts(setup.plans[0].max_ctx).collect() };
+        let fronts: Vec<u64> = if lanes.is_some() { vec![] } else { step_fronts(setup.plans[0].max_ctx).collect() };
         let behind = self.session.pairs.iter().any(|p| p.from > 0);
         if behind && fronts.is_empty() {
             return Err("steps that need a front without one".into());
         }
-        let to = |until| move |_: &RowsPlan| Ok(Reach { until, in_place: false, behind: false });
+        let to = |until| move |pair: &Pair<'_>| Ok(pair.front_to(until));
         let (mut loaded, mut last) = (Vec::new(), widths.len());
-        for part in order::order(&widths, own, &fronts, behind) {
+        for part in order::order(&widths, lanes, &fronts, behind) {
             self.session.lease.verify()?;
             match part {
                 order::Part::Width(t) => {
@@ -2123,7 +2301,7 @@ impl<'a, 'b> Resident<'a, 'b> {
                         self.note_widths(setup, &loaded);
                     }
                 }
-                order::Part::Own(_) | order::Part::Readers => of_lanes(self, &loaded, part)?,
+                order::Part::Own(_) | order::Part::Shared(_) | order::Part::Readers | order::Part::Fed => of_lanes(self, &loaded, part)?,
                 order::Part::Kept => self.keep_positions(setup, &loaded)?,
                 order::Part::Block => self.add_block(setup, &loaded)?,
                 order::Part::Front(until) => {
@@ -2138,7 +2316,7 @@ impl<'a, 'b> Resident<'a, 'b> {
                     }
                 }
                 order::Part::InPlace if setup.in_place > 0 => {
-                    self.add_front(setup, |p| in_place::front_of(p, setup.in_place))?;
+                    self.add_front(setup, |pair| in_place::front_of(pair.plan, setup.in_place))?;
                 }
                 order::Part::InPlace => {}
                 order::Part::Short => self.add_short_forms(setup)?,
@@ -2234,7 +2412,7 @@ impl<'a, 'b> Resident<'a, 'b> {
     /// so that a drafted step costs what a plain one does.
     // TODO(rusty-bends-overhaul): afterwards every narrow width has the front `reach` gives it, or
     // none has and their programs are released.
-    fn add_front(&mut self, setup: &Setup, reach: impl Fn(&RowsPlan) -> Result<Reach>) -> Result<bool> {
+    fn add_front(&mut self, setup: &Setup, reach: impl Fn(&Pair<'_>) -> Result<Reach>) -> Result<bool> {
         let s = &mut self.session;
         let before = s.s.free_command_pages();
         let (mut all, mut made) = (true, vec![]);
@@ -2245,7 +2423,7 @@ impl<'a, 'b> Resident<'a, 'b> {
         let steer_arena = s.steer.as_ref().map(|st| st.arena);
         for pair in narrow {
             let at = setup.plans.iter().position(|p| p.rows == pair.plan.rows).ok_or("a narrow width without a plan")?;
-            let reach = reach(pair.plan)?;
+            let reach = reach(pair)?;
             let sb = steer_arena.map(|a| a.bind_slice(0, pair.plan.rows)).transpose()?;
             made.push((pair.plan.rows, reach));
             all = pair.add_front(s.s, &mut s.code, s.lease, s.buf, &setup.libraries[at], reach, s.watch.as_ref(), sb)?;
@@ -2260,7 +2438,7 @@ impl<'a, 'b> Resident<'a, 'b> {
             }
         }
         let free = s.s.free_command_pages();
-        let list: Vec<_> = made.iter().map(|(rows, r)| format!("T{rows} to {}{}", r.until, if r.in_place { " in place" } else { "" })).collect();
+        let list: Vec<_> = made.iter().map(|(rows, r)| format!("T{rows} to {}{}", r.until, if r.in_place { " in place" } else if r.behind { " without groups" } else { "" })).collect();
         let list = list.join(", ");
         if all {
             eprintln!("[gaudium] Qwen4 Direct reply steps once more for the first positions ({list}): {} command pages, {free} free", before.saturating_sub(free));
@@ -2390,6 +2568,11 @@ impl Resident<'_, '_> {
         self.kept.idle(&mut self.session, stop)
     }
 
+    /// Before a request, with nothing in flight ([`reports::Counters::before_step`]).
+    pub(in crate::engine::qwen4::direct) fn before_request(&mut self, on: &mut reports::Counters) -> Result<()> {
+        on.before_step(&mut *self.session.s)
+    }
+
     /// The prefix cache's counters (`None`: this load keeps no prompt position).
     pub(in crate::engine::qwen4::direct) fn prefix_stats(&self) -> Option<crate::engine::qwen3::prefix_cache::PrefixStats> {
         self.kept.stats()
@@ -2421,6 +2604,29 @@ impl Resident<'_, '_> {
 #[cfg(test)]
 mod setup_tests {
     use super::*;
+
+    #[test]
+    fn jsonl_tiles_keep_the_server_order_budget_and_count_every_reservation() -> Result<()> {
+        use super::super::super::decode::resolved_fp8_spec;
+        for spec in [crate::engine::qwen4::tests::spec_35b(), resolved_fp8_spec(true), resolved_fp8_spec(false)] {
+            let memory = |plans: &[RowsPlan], arena, room| {
+                Memory::of(&spec, Path::new("."), None, plans, None, None, 0, Default::default(), arena, None, room, (0, 0))
+            };
+            let planned = |plans: &[RowsPlan], arena, room| Ok(memory(plans, arena, room)?.planned());
+            let limit = hbm_limit()?;
+            let server = Chosen::of(&spec, KV_CHUNK, true, None, limit, planned)?;
+            for mode in [WidePrompt::Off, WidePrompt::Rows128, WidePrompt::Rows256] {
+                let c = Chosen::of(&spec, KV_CHUNK, true, Some(mode), limit, planned)?;
+                assert_eq!(c.plans.iter().map(|p| p.rows).max(), Some(mode.rows().unwrap_or(64)));
+                assert_eq!(c.room, server.room);
+                let m = memory(&c.plans, c.arena, c.room)?;
+                assert!(m.report.matches_plan(m.planned()) && m.planned() <= limit);
+                assert!(m.report.totals().iter().all(|&n| n > 0));
+            }
+            assert!(Chosen::of(&spec, KV_CHUNK, false, Some(WidePrompt::Rows128), limit, planned).is_err());
+        }
+        Ok(())
+    }
 
     /// A block goes with the tile it was planned for: over a narrower one, which a load may have alone, it
     /// would have another number of rows.
@@ -2526,6 +2732,28 @@ mod setup_tests {
         }
     }
 
+    /// Only a front that a shorter one with groups stands before leaves the groups out, and then every
+    /// step finds a program that adds its rows in their order.
+    #[test]
+    fn a_front_behind_the_groups_needs_a_shorter_one_before_them() {
+        let reach = |until, behind| Reach { until, in_place: false, behind };
+        let (long, short, groups) = (1 << 18, 1 << 16, 1 << 15);
+        for rows in [1, 2, 4, 8] {
+            let next = |until, has: &[Reach]| front_to(until, groups, rows, has.iter().copied());
+            assert_eq!(next(short, &[]), reach(short, false));
+            assert_eq!(next(long, &[reach(short, false)]), reach(long, true));
+            // (the shorter one found no room, or serves no step up to the groups' end)
+            assert_eq!(next(long, &[]), reach(long, false));
+            assert_eq!(next(long, &[reach(groups, false)]), reach(long, false));
+            assert_eq!(next(long, &[reach(short, true)]), reach(long, false));
+            assert_eq!(next(long, &[Reach { in_place: true, ..reach(short, false) }]), reach(long, false));
+            assert_eq!(next(short, &[reach(long, false)]), reach(short, false));
+            assert_eq!(front_to(long, 0, rows, [reach(short, false)].into_iter()), reach(long, false), "no row takes groups");
+            // every step before the end of the groups is served by the shorter front
+            assert!((0..groups).step_by(97).all(|pos| serves(short, pos as usize, rows as usize)));
+        }
+    }
+
     #[test]
     fn only_a_shortage_of_command_pages_leaves_a_prompt_width_out() {
         let sdk = "insufficient free shared HBM command pages";
@@ -2566,9 +2794,9 @@ mod setup_tests {
                     let nets: Vec<_> = draft::WIDTHS.iter().map(|&rows| draft::DraftPlan::build(spec, &cfg, draft::Geometry { rows, lmax: ctx }).unwrap()).collect();
                     let drafter = nets[0].storage.bytes() + nets.iter().map(|p| p.scratch_bytes(draft::Layout::Whole)).max().unwrap() + 5 * 4096 * 64;
                     let planned = |plans: &[RowsPlan], arena, room| {
-                        Ok(Memory::of(spec, Path::new("."), None, plans, None, Some(site), 0, Default::default(), arena, None, room, 0)?.planned() + nic + drafter)
+                        Ok(Memory::of(spec, Path::new("."), None, plans, None, Some(site), 0, Default::default(), arena, None, room, (0, 0))?.planned() + nic + drafter)
                     };
-                    let c = Chosen::of(spec, ctx, true, limit, planned).unwrap();
+                    let c = Chosen::of(spec, ctx, true, None, limit, planned).unwrap();
                     let widths: Vec<u64> = c.plans.iter().map(|p| p.rows).collect();
                     eprintln!("{name}: {widths:?}, drafter {drafter}, NIC {nic}, {:.2} of {:.2} GiB", planned(&c.plans, c.arena, c.room).unwrap() as f64 / (1u64 << 30) as f64, limit as f64 / (1u64 << 30) as f64);
                     assert!(c.prefill_commit && widths.iter().any(|&t| t >= 128), "{name}: {widths:?}");
@@ -2632,6 +2860,168 @@ mod setup_tests {
         assert!(command_arena(true, 0, |_| Err("no plan".into())).is_err());
     }
 
+    /// A partially non-finite row whose first cache line is finite (e.g. NaN or +/-Inf past
+    /// `CACHE_LINE` bytes) must still be flagged by `scan_not_finite_rows` so single-lane greedy
+    /// refuses token 0 and marks `old_rows::OldRows` spoiled.
+    #[test]
+    fn scan_not_finite_rows_detects_partial_nonfinite_after_first_cache_line_for_single_lane() {
+        let row_bytes = 2 * VOCAB;
+        let base = 0x1001_6000_0000_0000u64;
+        let mut arena = Arena::hbm(base, 4 * row_bytes as u64).unwrap();
+        let logits = arena.persistent(2 * row_bytes as u64, CACHE_LINE).unwrap();
+        let finite_bf16 = 0x3f80u16.to_le_bytes(); // +1.0
+
+        for &(bad_bits, bad_index, label) in &[
+            (0x7fc0u16, (CACHE_LINE as usize / 2) + 7, "qNaN past first cache line"),
+            (0x7f80u16, VOCAB - 1, "+Inf at last vocab entry"),
+            (0xff80u16, VOCAB - 1, "-Inf at last vocab entry"),
+        ] {
+            let mut backing = vec![0u8; 2 * row_bytes];
+            for chunk in backing.chunks_exact_mut(2) {
+                chunk.copy_from_slice(&finite_bf16);
+            }
+            // Row 0 has a finite first cache line and a single non-finite entry later in the row.
+            backing[bad_index * 2..bad_index * 2 + 2].copy_from_slice(&bad_bits.to_le_bytes());
+            // Confirm the first cache line itself looks completely finite (what the old bug read).
+            assert!(crate::engine::qwen4::direct::finite(&[&backing[..CACHE_LINE as usize]]).is_ok(), "{label}");
+
+            let mut read_spans = Vec::new();
+            let tokens = [0i32, 0i32]; // row 0: partial non-finite (NO_PICK); row 1: genuine finite token 0
+            let bad = scan_not_finite_rows(&tokens, logits, |_| true, |_| true, |span| {
+                read_spans.push(span);
+                let off = (span.address() - logits.address()) as usize;
+                let len = span.bytes() as usize;
+                Ok(backing[off..off + len].to_vec())
+            })
+            .unwrap();
+
+            assert_eq!(bad, vec![0], "{label}: only row 0 should be flagged non-finite");
+            assert_eq!(
+                read_spans.iter().map(|s| s.bytes()).collect::<Vec<_>>(),
+                vec![row_bytes as u64, row_bytes as u64],
+                "{label}: every asked pick==0 row must be read across all 2*VOCAB bytes"
+            );
+
+            // Single-lane path: `old_rows.read(not_finite.is_empty())` marks old rows bad, and
+            // `bad.contains(&0)` refuses to emit token 0.
+            let mut old = old_rows::OldRows::default();
+            old.step();
+            old.read(bad.is_empty());
+            assert!(old.bad() && old.unsure(), "{label}: single-lane old_rows must be spoiled");
+        }
+    }
+
+    /// In `step_shared` with 1 active lane of 4 (`t = 4`, `used = 2`, 3 parked lanes), using the
+    /// production `shared_live_mask`:
+    /// - Idle/parked/unused rows with `pick == 0` trigger ONLY `CACHE_LINE` (128 B) reads (never
+    ///   full `2 * VOCAB` reads), and `pick != 0` triggers zero reads.
+    /// - Only `live` active rows with `pick == 0` trigger full `2 * VOCAB` reads (catching partial
+    ///   NaN/Inf past the first cache line).
+    #[test]
+    fn step_shared_reads_cache_line_for_parked_and_full_row_for_live() {
+        let (lanes, t, active_lane, used) = (4usize, 4usize, 1usize, 2usize);
+        let total_rows = lanes * t;
+        let row_bytes = 2 * VOCAB;
+        let mut arena = Arena::hbm(0x1001_6000_0000_0000, (total_rows as u64 + 1) * row_bytes as u64).unwrap();
+        let logits = arena.persistent(total_rows as u64 * row_bytes as u64, CACHE_LINE).unwrap();
+        let live = shared_live_mask((0..lanes).map(|seat| if seat == active_lane { used } else { 0 }), t);
+        assert_eq!(live.iter().filter(|&&v| v).count(), used);
+
+        let finite_bf16 = 0x3f80u16.to_le_bytes();
+        let make_slice = |len: usize, poison_at: Option<(usize, u16)>| {
+            let mut buf = vec![0u8; len];
+            for chunk in buf.chunks_exact_mut(2) {
+                chunk.copy_from_slice(&finite_bf16);
+            }
+            if let Some((idx, bits)) = poison_at {
+                if idx * 2 + 2 <= len {
+                    buf[idx * 2..idx * 2 + 2].copy_from_slice(&bits.to_le_bytes());
+                }
+            }
+            buf
+        };
+        let active_row0 = active_lane * t;
+        let active_row1 = active_lane * t + 1;
+
+        // Case A: active rows pick != 0, 14 parked/unused rows pick == 0 (finite) -> 0 full-row reads,
+        // only 128-byte CACHE_LINE checks on the 14 parked/unused rows.
+        {
+            let mut picks = vec![0i32; total_rows];
+            picks[active_row0] = 42;
+            picks[active_row1] = 99;
+            let mut reads = Vec::new();
+            let bad = scan_not_finite_rows(
+                &picks,
+                logits,
+                |_| true,
+                |r| live.get(r).copied().unwrap_or(false),
+                |span| {
+                    reads.push(span);
+                    Ok(make_slice(span.bytes() as usize, None))
+                },
+            )
+            .unwrap();
+            assert_eq!(reads.len(), 14);
+            assert!(reads.iter().all(|s| s.bytes() == CACHE_LINE), "idle/parked/unused must read only CACHE_LINE");
+            assert!(bad.is_empty());
+        }
+
+        // Case B: active row 0 has genuine finite pick == 0, 1 parked row picks == 0, other idle pick != 0
+        // -> active row 0 reads full 2*VOCAB, parked row reads CACHE_LINE, non-zero picks read nothing.
+        {
+            let mut picks = vec![7i32; total_rows];
+            picks[active_row0] = 0;
+            picks[active_row1] = 99;
+            picks[0] = 0; // parked lane 0 row 0
+            let mut reads = Vec::new();
+            let bad = scan_not_finite_rows(
+                &picks,
+                logits,
+                |_| true,
+                |r| live.get(r).copied().unwrap_or(false),
+                |span| {
+                    reads.push(span);
+                    Ok(make_slice(span.bytes() as usize, None))
+                },
+            )
+            .unwrap();
+            assert_eq!(reads.len(), 2);
+            assert_eq!((reads[0].address(), reads[0].bytes()), (logits.address(), CACHE_LINE));
+            assert_eq!(
+                (reads[1].address(), reads[1].bytes()),
+                (logits.address() + active_row0 as u64 * row_bytes as u64, row_bytes as u64)
+            );
+            assert!(bad.is_empty());
+        }
+
+        // Case C: active row 1 has finite first cache line + qNaN past CACHE_LINE (pick == 0) ->
+        // read across full 2*VOCAB bytes and flagged; parked rows at pick == 0 read only CACHE_LINE.
+        {
+            let mut picks = vec![0i32; total_rows];
+            picks[active_row0] = 42;
+            picks[active_row1] = 0;
+            let mut reads = Vec::new();
+            let bad = scan_not_finite_rows(
+                &picks,
+                logits,
+                |_| true,
+                |r| live.get(r).copied().unwrap_or(false),
+                |span| {
+                    reads.push(span);
+                    let row = ((span.address() - logits.address()) / row_bytes as u64) as usize;
+                    let poison = (row == active_row1).then_some(((CACHE_LINE as usize / 2) + 5, 0x7fc0u16));
+                    Ok(make_slice(span.bytes() as usize, poison))
+                },
+            )
+            .unwrap();
+            let full_reads: Vec<_> = reads.iter().filter(|s| s.bytes() == row_bytes as u64).collect();
+            assert_eq!(full_reads.len(), 1, "only the 1 live active pick==0 row may read 2*VOCAB");
+            assert_eq!(full_reads[0].address(), logits.address() + active_row1 as u64 * row_bytes as u64);
+            assert!(reads.iter().filter(|s| s.bytes() != row_bytes as u64).all(|s| s.bytes() == CACHE_LINE));
+            assert_eq!(bad, vec![active_row1]);
+        }
+    }
+
     /// A DFlash2 verifier reads prompts in 64-row tiles wherever they fit beside the verify
     /// widths, on the release objects (`GAUDIUM_KERNELS`) and the checkpoints
     /// (`GAUDIUM_QWEN4_DIR`, `GAUDIUM_DFLASH2_DIR`).
@@ -2645,7 +3035,7 @@ mod setup_tests {
         spec.moe_routed = true;
         for ctx in [4096u64, 131_072, 262_144, 524_288, 1_048_576] {
             let t = Instant::now();
-            match Setup::build(&spec, &pins, Some(&drafter), ctx, None, None, 1, Default::default(), None) {
+            match Setup::build(&spec, &pins, Some(&drafter), ctx, None, None, 1, Default::default(), None, None) {
                 Ok(s) => {
                     let widths: Vec<u64> = s.plans.iter().map(|p| p.rows).collect();
                     assert_eq!(&widths[..4], &[1, 2, 4, 8]);
@@ -2671,11 +3061,11 @@ mod setup_tests {
         for (ctx, slots) in [(262_144, 8), (1_048_576, 0)] {
             let taps =
                 DirectPlan::planned(crate::engine::qwen4::insight::tap_model(&spec), ctx, true, true, true).unwrap();
-            let s = Setup::build(&spec, &pins, Some(&drafter), ctx, Some(&taps), Some(&site), slots, Default::default(), None).unwrap();
+            let s = Setup::build(&spec, &pins, Some(&drafter), ctx, Some(&taps), Some(&site), slots, Default::default(), None, None).unwrap();
             let widths: Vec<u64> = s.plans.iter().map(|p| p.rows).collect();
             let planned = s.report.total_bytes();
             let narrow = Memory::of(
-                &spec, &pins, Some(&drafter), &s.plans[..WIDTHS.len()], Some(&taps), Some(&site), slots, Default::default(), ARENAS[1], None, 0, 0,
+                &spec, &pins, Some(&drafter), &s.plans[..WIDTHS.len()], Some(&taps), Some(&site), slots, Default::default(), ARENAS[1], None, 0, (0, 0),
             )
             .unwrap();
             eprintln!(
@@ -2691,7 +3081,7 @@ mod setup_tests {
             // More positions than the card holds take neither a width nor the arena: their count
             // gives way (`direct_prefix::fit_kept`).
             if slots > 0 {
-                let many = Setup::build(&spec, &pins, Some(&drafter), ctx, Some(&taps), Some(&site), 64, Default::default(), None).unwrap();
+                let many = Setup::build(&spec, &pins, Some(&drafter), ctx, Some(&taps), Some(&site), 64, Default::default(), None, None).unwrap();
                 assert!(many.report.total_bytes() > hbm_limit().unwrap());
                 assert_eq!(many.plans.iter().map(|p| p.rows).collect::<Vec<_>>(), widths);
                 assert_eq!(many.config.shared_bytes, s.config.shared_bytes);
@@ -2699,7 +3089,7 @@ mod setup_tests {
                 let parked = kept::Parked { slots: 2, rows: 4096 };
                 let mut again = many;
                 again.recount(&spec, &pins, Some(&drafter), Some(&taps), Some(&site), slots, parked).unwrap();
-                let built = Setup::build(&spec, &pins, Some(&drafter), ctx, Some(&taps), Some(&site), slots, parked, None).unwrap();
+                let built = Setup::build(&spec, &pins, Some(&drafter), ctx, Some(&taps), Some(&site), slots, parked, None, None).unwrap();
                 let read = |s: &Setup| (s.report.totals(), s.report.total_bytes(), s.scratch, s.kept, format!("{:?}", s.config), s.block.as_ref().map(|b| b.scratch));
                 assert_eq!(read(&again), read(&built));
                 assert!(again.recount(&spec, &pins, Some(&drafter), Some(&taps), Some(&site), 0, Default::default()).is_err());

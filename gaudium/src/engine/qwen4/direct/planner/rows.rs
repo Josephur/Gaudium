@@ -319,13 +319,14 @@ impl Layout {
     }
 
     /// This layout of a batched step on top of `one`, that of a one-lane load: what both have under
-    /// one name and size (the weights above all) lies where `one` has it, and the rest behind it.
+    /// one name and size (the weights above all) lies where `one` has it, and the rest behind it. Only the
+    /// first `lanes` slots of the step have a lane, and the others no place.
     // TODO(rusty-bends-overhaul): every weight of the step is one of the one-lane load's, and the
     // regions of the lanes lie behind all of that load's.
-    fn beside(&self, one: &Layout) -> Result<Layout> {
+    fn beside(&self, one: &Layout, lanes: u64) -> Result<Layout> {
         let mut all = Layout { fixed: BTreeMap::new(), pairs: BTreeMap::new(), ..one.clone() };
         let ends = [self.weights, self.weights + self.kv, self.weights + self.kv + self.recurrent];
-        let mut fixed: Vec<_> = self.fixed.iter().collect();
+        let mut fixed: Vec<_> = self.fixed.iter().filter(|(name, _)| !of_slot_behind(name, lanes)).collect();
         fixed.sort_by_key(|(_, r)| r.offset);
         for (name, r) in fixed {
             let shared = one.fixed.get(name).filter(|o| o.bytes == r.bytes);
@@ -336,7 +337,7 @@ impl Layout {
             };
             all.fixed.insert(name.clone(), at);
         }
-        for (name, sides) in &self.pairs {
+        for (name, sides) in self.pairs.iter().filter(|(name, _)| !of_slot_behind(name, lanes)) {
             let shared = one.pairs.get(name).filter(|o| o[0].bytes == sides[0].bytes);
             let at = match shared {
                 Some(&o) => o,
@@ -346,7 +347,7 @@ impl Layout {
         }
         let own = |bytes: &mut u64, from: u64, to: u64| {
             for (name, r) in self.fixed.iter().filter(|(_, r)| r.offset >= from && r.offset < to) {
-                if all.fixed[name].offset >= one.bytes {
+                if all.fixed.get(name).is_some_and(|at| at.offset >= one.bytes) {
                     *bytes += r.bytes.next_multiple_of(CACHE_LINE);
                 }
             }
@@ -524,6 +525,9 @@ pub struct RowsPlan {
     /// The expert pass of a grouped step (`multi::group`).
     pub(in super::super) experts: Pass,
     pub(in super::super) slot_spec: Option<SlotSpecConfig>,
+    /// The slots of a step of several lanes that a lane has, from the first on (`None`: all of them). The
+    /// others have no memory, and nothing of them runs ([`Self::idle`]).
+    used: Option<u64>,
     pub(in super::super) graph: GraphBuilder,
     pub(in super::super) views: BTreeSet<usize>,
     activations: BTreeMap<String, Region>,
@@ -789,6 +793,11 @@ fn derived_weights(g: &GraphBuilder, weights: &mut BTreeMap<String, u64>) -> Res
         }
     }
     Ok(())
+}
+
+/// Whether a node or a tensor of a step of several slots belongs to one behind the first `lanes`.
+fn of_slot_behind(name: &str, lanes: u64) -> bool {
+    crate::core::lanes::slot_bound(name).is_some_and(|(slot, _)| slot as u64 >= lanes)
 }
 
 fn gather(name: &str) -> bool {
@@ -1325,6 +1334,7 @@ impl RowsPlan {
             groups: vec![],
             turns: vec![],
             values: 0,
+            used: None,
             placed,
             graph: g.clone(),
         };
@@ -1369,7 +1379,7 @@ impl RowsPlan {
                 continue;
             }
             let [a, b, c] = [&node.inputs[0], &node.inputs[1], &node.outputs[0]];
-            if (shape.m, shape.batch, shape.transpose_b, shape.output) == (rows, 1, true, "bf16")
+            if ((shape.m, shape.batch, shape.transpose_b, shape.output) == (rows, 1, true, "bf16") || super::is_router(b.name, &shape, rows))
                 && b.persistent
                 && (is_q4_weight_or_table(b.name) || b.name.ends_with("_ahc_W_dn_inj"))
                 && (!a.persistent || a.name == "L1_ple_emb")
@@ -1551,6 +1561,7 @@ impl RowsPlan {
             groups: vec![],
             turns: vec![],
             values: 0,
+            used: None,
             placed: vec![],
             graph: g.clone(),
         };
@@ -1568,7 +1579,7 @@ impl RowsPlan {
                 continue;
             }
             let [a, b, c] = [&node.inputs[0], &node.inputs[1], &node.outputs[0]];
-            if (shape.m, shape.batch, shape.transpose_b, shape.output) == (rows, 1, true, "bf16")
+            if ((shape.m, shape.batch, shape.transpose_b, shape.output) == (rows, 1, true, "bf16") || super::is_router(b.name, &shape, rows))
                 && b.persistent
                 && (is_q4_weight_or_table(b.name) || b.name.ends_with("_ahc_W_dn_inj"))
                 && (!a.persistent || a.name == "L1_ple_emb")
@@ -1782,6 +1793,7 @@ impl RowsPlan {
             groups: vec![],
             turns: vec![],
             values: 0,
+            used: None,
             placed: vec![],
             graph: g.clone(),
         };
@@ -1807,7 +1819,7 @@ impl RowsPlan {
                 continue;
             }
             let [a, b_t, c] = [&node.inputs[0], &node.inputs[1], &node.outputs[0]];
-            if (shape.m, shape.batch, shape.transpose_b, shape.output) == (rows, 1, true, "bf16")
+            if ((shape.m, shape.batch, shape.transpose_b, shape.output) == (rows, 1, true, "bf16") || super::is_router(b_t.name, &shape, rows))
                 && b_t.persistent
                 && (is_q4_weight_or_table(b_t.name) || b_t.name.ends_with("_ahc_W_dn_inj"))
                 && (!a.persistent || a.name == "L1_ple_emb")
@@ -1827,13 +1839,41 @@ impl RowsPlan {
         Ok(plan)
     }
 
-    /// This batched step beside a one-lane load whose model is laid out as `one`: [`Layout::beside`].
-    pub(in super::super) fn beside(mut self, one: &Layout) -> Result<Self> {
+    /// This batched step for `lanes` lanes beside a one-lane load whose model is laid out as `one`:
+    /// [`Layout::beside`].
+    pub(in super::super) fn beside(mut self, one: &Layout, lanes: u64) -> Result<Self> {
         if !self.batched {
             return Err("only a batched step stands beside a one-lane load".into());
         }
-        self.layout = self.layout.beside(one)?;
+        if !(1..=self.rows).contains(&lanes) {
+            return Err(format!("no step of {} rows for {lanes} lanes", self.rows));
+        }
+        self.layout = self.layout.beside(one, lanes)?;
+        self.leave_out(lanes);
         Ok(self)
+    }
+
+    /// Leaves out the slots behind the first `lanes`.
+    // TODO(rusty-bends-overhaul): no operation of the step reads or writes a slot without a lane, and the
+    // rows such a slot has among those of all lanes, zeros, reach no row of a lane: a product takes each row
+    // for itself, and a row nobody reads follows the experts of one that is read
+    // ([`direct_experts::routes_from`]).
+    fn leave_out(&mut self, lanes: u64) {
+        self.used = Some(lanes);
+        let mut attention = std::mem::take(&mut self.attention);
+        attention.retain(|name, _| !self.idle(name));
+        self.attention = attention;
+        self.routes = OnceLock::new();
+    }
+
+    /// Whether a node or a tensor belongs to a slot of the step that no lane has.
+    pub(in super::super) fn idle(&self, name: &str) -> bool {
+        self.used.is_some_and(|lanes| of_slot_behind(name, lanes))
+    }
+
+    /// Lanes of a step of several: of its slots, those with work.
+    pub(in super::super) fn lanes(&self) -> u64 {
+        self.used.unwrap_or(self.slot_spec.map_or(if self.batched { self.rows } else { 1 }, |cfg| cfg.lanes))
     }
 
     /// Plan a two-slot (`B = 2`) replay-form Direct BF16 Qwen4 step at 4096 context.
@@ -1869,17 +1909,20 @@ impl RowsPlan {
         Self::slots(spec, TWO_SLOT_LANES, slot_rows, max_ctx, None)
     }
 
-    /// One verify step of `slot_rows` rows for each of `lanes` lanes of a load whose one-lane layout is
-    /// `one`: the trunk runs once over the packed rows, and each slot has the caches, states and step
-    /// I/O of its own lane, laid out as in `one` ([`Self::bind_lanes`]).
+    /// One verify step of `slot_rows` rows for each of `used` lanes of a load whose one-lane layout is
+    /// `one`: the trunk runs once over the packed rows of `lanes` slots, a power of two, and each slot of a
+    /// lane has the caches, states and step I/O of that lane, laid out as in `one` ([`Self::bind_lanes`]).
     // TODO(rusty-bends-overhaul): every slot tensor is a tensor of the one-lane step of `slot_rows`
     // rows, with its size and at its place, so a lane goes from one step to the other between tokens.
-    pub(in super::super) fn build_shared_ctx(spec: &ModelSpec, lanes: u64, slot_rows: u64, max_ctx: u64, one: &Layout) -> Result<Self> {
+    pub(in super::super) fn build_shared_ctx(spec: &ModelSpec, [lanes, used]: [u64; 2], slot_rows: u64, max_ctx: u64, one: &Layout) -> Result<Self> {
         let packed = lanes.checked_mul(slot_rows).filter(|r| lanes > 1 && lanes.is_power_of_two() && *r <= 64);
-        if packed.is_none() || !matches!(slot_rows, 1 | 2 | 4) || !(KV_CHUNK..=MAX_CTX).contains(&max_ctx) || !max_ctx.is_multiple_of(KV_CHUNK) {
+        if packed.is_none() || !(1..=lanes).contains(&used) || !matches!(slot_rows, 1 | 2 | 4) || !(KV_CHUNK..=MAX_CTX).contains(&max_ctx) || !max_ctx.is_multiple_of(KV_CHUNK) {
             return Err(format!("no step of {lanes} lanes with {slot_rows} rows each at {max_ctx} positions"));
         }
-        Self::slots(spec, lanes, slot_rows, max_ctx, Some(one))
+        let mut step = Self::slots(spec, lanes, slot_rows, max_ctx, Some(one))?;
+        step.layout.bytes -= (lanes - used) * one.own_bytes();
+        step.leave_out(used);
+        Ok(step)
     }
 
     /// The step of several slots, whose layout is its own or, with `one`, that of as many lanes.
@@ -2092,6 +2135,7 @@ impl RowsPlan {
             groups: vec![],
             turns: vec![],
             values: 0,
+            used: None,
             placed: vec![],
             graph: g.clone(),
         };
@@ -2117,7 +2161,7 @@ impl RowsPlan {
                 continue;
             }
             let [a, b_t, c] = [&node.inputs[0], &node.inputs[1], &node.outputs[0]];
-            if (shape.m, shape.batch, shape.transpose_b, shape.output) == (rows, 1, true, "bf16")
+            if ((shape.m, shape.batch, shape.transpose_b, shape.output) == (rows, 1, true, "bf16") || super::is_router(b_t.name, &shape, rows))
                 && b_t.persistent
                 && (is_q4_weight_or_table(b_t.name) || b_t.name.ends_with("_ahc_W_dn_inj"))
                 && (!a.persistent || a.name == "L1_ple_emb")
@@ -2472,7 +2516,7 @@ impl RowsPlan {
         }
         let own = model.subspan(self.layout.weights, self.layout.own_bytes()).map_err(|e| e.to_string())?;
         let lanes = match self.slot_spec {
-            Some(cfg) if cfg.paired() => Some(Parts::new(own, cfg.lanes, own.bytes() / cfg.lanes)?),
+            Some(cfg) if cfg.paired() => Some(Parts::new(own, self.lanes(), own.bytes() / self.lanes())?),
             _ => None,
         };
         Ok(RowsBindings {
@@ -2495,7 +2539,7 @@ impl RowsPlan {
     // TODO(rusty-bends-overhaul): the parts are disjoint, and a slot's tensors lie in its lane's.
     pub(in super::super) fn bind_lanes(&self, model: Span, lanes: Parts, scratch: Span) -> Result<RowsBindings<'_>> {
         let weights = model.subspan(0, self.layout.weights).map_err(|e| e.to_string())?;
-        if self.slot_spec.is_none_or(|cfg| !cfg.paired() || cfg.lanes != lanes.len() || lanes.bytes != self.layout.own_bytes() / cfg.lanes)
+        if self.slot_spec.is_none_or(|cfg| !cfg.paired() || self.lanes() != lanes.len() || lanes.bytes != self.layout.own_bytes() / self.lanes())
             || lanes.all.overlaps(scratch)
             || lanes.all.overlaps(weights)
             || model.overlaps(scratch)
@@ -2536,9 +2580,9 @@ impl RowsPlan {
         self.activations.keys().map(String::as_str)
     }
 
-    /// The layers whose attention gathers (one for each lane), in the order of the step.
+    /// The layers whose attention gathers (one for each lane that has a slot), in the order of the step.
     pub(in super::super) fn gathering(&self) -> Vec<String> {
-        self.graph.node_names().filter_map(|n| n.strip_suffix("_qsa_gather")).map(str::to_owned).collect()
+        self.graph.node_names().filter_map(|n| n.strip_suffix("_qsa_gather")).filter(|n| !self.idle(&format!("{n}_"))).map(str::to_owned).collect()
     }
 
     /// The rows of one attention: a step of several lanes has one for each, with its own caches and
@@ -2985,6 +3029,7 @@ impl Tile {
     ) -> Result<Gemm> {
         let row = 2 * u64::from(self.k);
         if self.routed_slot.is_some()
+            || self.f32
             || !WIDTHS.contains(&rows)
             || bank.bytes() != self.bank_bytes
             || input.bytes() != rows * row

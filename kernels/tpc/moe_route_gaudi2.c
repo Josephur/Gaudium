@@ -1,6 +1,7 @@
 // gaudium_moe_route: the MoE router's top-K selection and weights for T rows (issue #8). One index-space point = one row.
 //
-//  in0  logits bf16 {E, T}   the router GEMM output in the model dtype (E = 128 * NB experts, NB <= 4)
+//  in0  logits f32 {E, T}    the router GEMM's 32-bit sums, not rounded (E = 128 * NB experts, NB <= 4). Rounded to BF16, many scores near the
+//                            K-th place are equal and other experts win than in the 32-bit model, which costs more than all other roundings
 //  out0 ids    i32  {K, T}   the K selected experts of each row in ASCENDING expert id (the reference accumulates the expert
 //                            outputs of a row in that order)
 //  out1 w      f32  {K, T}   their weights (values exactly representable in bf16), aligned with ids
@@ -13,36 +14,47 @@
 //
 // Semantics. The reference (HF Qwen3_5MoeTopKRouter / Qwen4Exp router) is: p = softmax_f32(logits) over all E, top-K of p, renormalise
 // by the sum of the K, cast to the model dtype. Here:
-//   selection  the K largest logits, a tie goes to the lower expert id. Softmax is monotonic, so this is the top-K of p, decided on the
-//              bf16 logits themselves (no exp rounding can reorder two experts).
+//   selection  the K largest logits, compared in all 32 bits; a tie (zeros of both signs tie) goes to the lower expert id. Softmax is
+//              monotonic, so this is the top-K of p without the roundings of exp. The choice is a function of the row alone: no other row
+//              of the call takes part in it. A NaN of either sign is above every number: its row gets the weights NaN, never a usable
+//              route that leaves the NaN out.
 //   weights    p_k = exp(l_k - l_max) in f32 for the K selected (k = 0 is the largest), S = p_0 + p_1 + ... + p_{K-1} summed in that
 //              order, w_k = bf16(p_k * (1 / S)), round to nearest even. The softmax normaliser over all E cancels in the
 //              renormalisation and is not computed. A weight can differ from the reference's by one bf16 ulp (different exp and
-//              division rounding in f32); the selection cannot, except between exactly equal logits.
+//              division rounding in f32); the selection cannot, except between logits so close that exp gives equal p.
 // The weights are computed HERE for every consumer: device experts, host (CPU) experts and the combine kernel all read this table,
 // so where an expert runs never changes its weight.
+#include "exp_decay.h"
 #define WRA MkWrA(0b11, 0b11, 0b11, 0b11)
 #define MOVDG_F(a, s0, s1, s2, s3, inc) v_f32_mov_dual_group_all_b((a), 0xFFFFFFFF, s0, s1, s2, s3, WRA, (inc))
 #define MOVDG_I(a, s0, s1, s2, s3, inc) v_i32_mov_dual_group_all_b((a), 0xFFFFFFFF, s0, s1, s2, s3, WRA, (inc))
 // max / min over all 64 lanes, broadcast to every lane (xor-butterfly shuffles inside each 16-lane dual group)
-#define REDUCE_MAX_I(a, P8, P4, P2, P1) ({ int64 _a = (a); int64 _r; \
-    _r = MOVDG_I(_a, 1, 2, 3, 0, _a); _a = v_i32_max_b(_a, _r); _r = MOVDG_I(_a, 2, 3, 0, 1, _a); _a = v_i32_max_b(_a, _r); \
-    _a = v_i32_max_b(_a, v_i32_shuffle_b(_a, P8, 0, _a)); _a = v_i32_max_b(_a, v_i32_shuffle_b(_a, P4, 0, _a)); \
-    _a = v_i32_max_b(_a, v_i32_shuffle_b(_a, P2, 0, _a)); _a = v_i32_max_b(_a, v_i32_shuffle_b(_a, P1, 0, _a)); _a; })
+#define REDUCE_I(op, a, P8, P4, P2, P1) ({ int64 _a = (a); int64 _r; \
+    _r = MOVDG_I(_a, 1, 2, 3, 0, _a); _a = op(_a, _r); _r = MOVDG_I(_a, 2, 3, 0, 1, _a); _a = op(_a, _r); \
+    _a = op(_a, v_i32_shuffle_b(_a, P8, 0, _a)); _a = op(_a, v_i32_shuffle_b(_a, P4, 0, _a)); \
+    _a = op(_a, v_i32_shuffle_b(_a, P2, 0, _a)); _a = op(_a, v_i32_shuffle_b(_a, P1, 0, _a)); _a; })
+#define REDUCE_MAX_I(a, P8, P4, P2, P1) REDUCE_I(v_i32_max_b, a, P8, P4, P2, P1)
+#define REDUCE_MIN_I(a, P8, P4, P2, P1) REDUCE_I(v_i32_min_b, a, P8, P4, P2, P1)
 static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsigned char)s; return ((src & 7) | ((src >> 3) << 5)) | 0x80; }
-#define NEG_KEY ((int)0x80000000)
+#define NEG_KEY ((int)0x80000000)     // below the key of every number: a lane that has won already
+// An int whose order is the order of the values: the bits of a number, turned round below zero. All 32 bits count.
+#define KEY(x) ({ const int64 _b = __builtin_astype((x) + 0.0f, int64); const int64 _o = v_i32_sel_less_i32_b(_b, 0, _b ^ 0x7FFFFFFF, _b); \
+    v_i32_sel_grt_i32_b(_b & 0x7FFFFFFF, 0x7F800000, 0x7FFFFFFF, _o); })
+#define VALUE(k) ({ const int64 _k = (k); __builtin_astype(v_i32_sel_less_i32_b(_k, 0, _k ^ 0x7FFFFFFF, _k), float64); })
+// exp of a score less the best one: nothing below -87, and a NaN stays one
+#define SHARE(x) ({ const float64 _x = (x); v_f32_sel_neq_f32_b(_x, _x, _x, v_f32_sel_less_f32_b(_x, -87.0f, 0.0f, DEXP(_x))); })
 #define BIG 0x7fffffff
 #define MAXV 8    // f32 vectors of one row's logits: E <= 512
 #define MAXK 12
 
 // Routed-only rows of 256 experts and K = 8, up to ROWS a pass: the same values as the loop in main, in another order of work.
-//   - The tables of exp, reciprocal and sigmoid do not fit the table cache together, so every pass takes one function for all of its rows.
+//   - Every pass takes one function for all of its rows: tables that do not fit the table cache together would push each other out.
 //   - Finding a maximum is a chain of dependent steps, so ROWS_TOGETHER rows go through it side by side.
 #ifdef SG
-#define ROWS 16
+#define ROWS 12       // three times four: the arrays below and what the compiler puts beside them stay inside 64 vectors
 #define ROWS_TOGETHER 4
-__local__ int64 WIN[ROWS];      // lane k: key of the k-th winner
-__local__ float64 VAL[ROWS];    // lane k: exponent, then exp
+__local__ int64 WIN[ROWS];      // lane k: expert of the k-th winner
+__local__ float64 VAL[ROWS];    // lane k: its logit, then exp
 __local__ float64 SUM[ROWS];
 __local__ int64 WI[MAXK];
 #define LANE(k) ((unsigned char)(((k) & 7) | (((k) >> 3) << 5) | 0x80))
@@ -52,45 +64,46 @@ __local__ int64 WI[MAXK];
 template <int R>
 static inline void winners(tensor logits, int t, int r0, int64 lane, uchar256 P8, uchar256 P4, uchar256 P2, uchar256 P1)
 {
-    int64 pk[R][4], top[R];
+    int64 pk[R][4], top[R], who[R];
     #pragma unroll
     for (int r = 0; r < R; ++r) {
-        top[r] = 0;
+        top[r] = 0; who[r] = 0;
         #pragma unroll
-        for (int b = 0; b < 2; ++b) {
-            int5 xc = {128 * b, t + r, 0, 0, 0};
-            const float128 x = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(xc, logits));
-            const int64 b0 = __builtin_astype(x.v1 + 0.0f, int64), b1 = __builtin_astype(x.v2 + 0.0f, int64), id = lane * 2 + 128 * b;
-            pk[r][2 * b] = v_i32_sel_less_i32_b(b0, 0, b0 ^ 0x7FFF0000, b0) | (0xFFFF - id);
-            pk[r][2 * b + 1] = v_i32_sel_less_i32_b(b1, 0, b1 ^ 0x7FFF0000, b1) | (0xFFFF - (id + 1));
-        }
+        for (int v = 0; v < 4; ++v) pk[r][v] = KEY(v_f32_ld_tnsr_b(((int5){64 * v, t + r, 0, 0, 0}), logits));
     }
+#define EACH for (int r = 0; r < R; ++r)
+#define FOLD(op, a, o) \
+    _Pragma("unroll") EACH { o[r] = MOVDG_I(a[r], 1, 2, 3, 0, a[r]); a[r] = op(a[r], o[r]); } \
+    _Pragma("unroll") EACH { o[r] = MOVDG_I(a[r], 2, 3, 0, 1, a[r]); a[r] = op(a[r], o[r]); } \
+    _Pragma("unroll") EACH a[r] = op(a[r], v_i32_shuffle_b(a[r], P8, 0, a[r])); \
+    _Pragma("unroll") EACH a[r] = op(a[r], v_i32_shuffle_b(a[r], P4, 0, a[r])); \
+    _Pragma("unroll") EACH a[r] = op(a[r], v_i32_shuffle_b(a[r], P2, 0, a[r])); \
+    _Pragma("unroll") EACH a[r] = op(a[r], v_i32_shuffle_b(a[r], P1, 0, a[r]));
     #pragma clang loop unroll(disable)
     for (int k = 0; k < 8; ++k) {
-        int64 a[R], o[R];
+        int64 a[R], o[R], id[R];
         #pragma unroll
-        for (int r = 0; r < R; ++r) a[r] = v_i32_max_b(v_i32_max_b(pk[r][0], pk[r][1]), v_i32_max_b(pk[r][2], pk[r][3]));
+        EACH a[r] = v_i32_max_b(v_i32_max_b(pk[r][0], pk[r][1]), v_i32_max_b(pk[r][2], pk[r][3]));
+        FOLD(v_i32_max_b, a, o)
         #pragma unroll
-        for (int r = 0; r < R; ++r) { o[r] = MOVDG_I(a[r], 1, 2, 3, 0, a[r]); a[r] = v_i32_max_b(a[r], o[r]); }
-        #pragma unroll
-        for (int r = 0; r < R; ++r) { o[r] = MOVDG_I(a[r], 2, 3, 0, 1, a[r]); a[r] = v_i32_max_b(a[r], o[r]); }
-        #pragma unroll
-        for (int r = 0; r < R; ++r) a[r] = v_i32_max_b(a[r], v_i32_shuffle_b(a[r], P8, 0, a[r]));
-        #pragma unroll
-        for (int r = 0; r < R; ++r) a[r] = v_i32_max_b(a[r], v_i32_shuffle_b(a[r], P4, 0, a[r]));
-        #pragma unroll
-        for (int r = 0; r < R; ++r) a[r] = v_i32_max_b(a[r], v_i32_shuffle_b(a[r], P2, 0, a[r]));
-        #pragma unroll
-        for (int r = 0; r < R; ++r) a[r] = v_i32_max_b(a[r], v_i32_shuffle_b(a[r], P1, 0, a[r]));
-        #pragma unroll
-        for (int r = 0; r < R; ++r) {
+        EACH {      // the lowest expert that has this key
+            id[r] = v_i32_sel_eq_i32_b(pk[r][0], a[r], lane, BIG);
             #pragma unroll
-            for (int v = 0; v < 4; ++v) pk[r][v] = v_i32_sel_eq_i32_b(pk[r][v], a[r], NEG_KEY, pk[r][v]);
+            for (int v = 1; v < 4; ++v) id[r] = v_i32_min_b(id[r], v_i32_sel_eq_i32_b(pk[r][v], a[r], lane + 64 * v, BIG));
+        }
+        FOLD(v_i32_min_b, id, o)
+        #pragma unroll
+        EACH {
+            #pragma unroll
+            for (int v = 0; v < 4; ++v) pk[r][v] = v_i32_sel_eq_i32_b(lane + 64 * v, id[r], NEG_KEY, pk[r][v]);
             top[r] = v_i32_sel_eq_i32_b(lane, k, a[r], top[r]);
+            who[r] = v_i32_sel_eq_i32_b(lane, k, id[r], who[r]);
         }
     }
     #pragma unroll
-    for (int r = 0; r < R; ++r) WIN[r0 + r] = MOVDG_I(top[r], 0, 0, 0, 0, top[r]);
+    EACH { VAL[r0 + r] = VALUE(MOVDG_I(top[r], 0, 0, 0, 0, top[r])); WIN[r0 + r] = MOVDG_I(who[r], 0, 0, 0, 0, who[r]); }
+#undef FOLD
+#undef EACH
 }
 
 static inline void routed_rows(tensor logits, tensor sgl, tensor ids, tensor w, tensor wd2, tensor wb, int first, int rows, int64 lane,
@@ -103,11 +116,12 @@ static inline void routed_rows(tensor logits, tensor sgl, tensor ids, tensor w, 
     }
     int r = 0;
     for (; r + ROWS_TOGETHER <= rows; r += ROWS_TOGETHER) winners<ROWS_TOGETHER>(logits, first + r, r, lane, P8, P4, P2, P1);
-    for (; r < rows; ++r) winners<1>(logits, first + r, r, lane, P8, P4, P2, P1);
+    if (rows - r == 3) winners<3>(logits, first + r, r, lane, P8, P4, P2, P1);
+    if (rows - r == 2) winners<2>(logits, first + r, r, lane, P8, P4, P2, P1);
+    if (rows - r == 1) winners<1>(logits, first + r, r, lane, P8, P4, P2, P1);
     for (r = 0; r < rows; ++r) {
-        const int64 hi = WIN[r] & (int)0xFFFF0000;
-        const float64 m = __builtin_astype(v_i32_sel_less_i32_b(hi, 0, hi ^ 0x7FFF0000, hi), float64);
-        const float64 p = v_exp_f32(m - BCAST_F(m, 0));
+        const float64 m = VAL[r];
+        const float64 p = SHARE(m - BCAST_F(m, 0));
         float64 sum = 0.f;
         #pragma unroll
         for (int k = 0; k < 8; ++k) sum = sum + BCAST_F(p, k);
@@ -116,7 +130,7 @@ static inline void routed_rows(tensor logits, tensor sgl, tensor ids, tensor w, 
     for (r = 0; r < rows; ++r) {
         float128 q; q.v1 = VAL[r] * v_reciprocal_f32(SUM[r]); q.v2 = q.v1;
         const float64 weight = v_convert_bf16_to_f32_all_b(v_convert_f32_to_bf16_all_b(q)).v1;
-        const int64 id = 0xFFFF - (WIN[r] & 0xFFFF);
+        const int64 id = WIN[r];
         // lane k: how many winners have a lower id than winner k, its place in the output
         int64 place = 0, id_out = 0;
         float64 w_out = 0.f;
@@ -149,7 +163,7 @@ void main(tensor logits, tensor ids, tensor w, tensor wd, tensor wd2, tensor wb,
     const uchar256 l16 = (lid8 >> 2) & 15;
     const uchar256 P8 = xor_pat(l16, 8), P4 = xor_pat(l16, 4), P2 = xor_pat(l16, 2), P1 = xor_pat(l16, 1);
     const int64 lane = (int64)read_lane_id_4b_b();
-    const int NB = get_dim_size(logits, 0) / 128;       // bf16 vectors per row; each converts to two f32 vectors (even / odd channels)
+    const int NB = get_dim_size(logits, 0) / 128;       // 128 experts: two vectors of logits, one of the dense table
 #ifdef SG
     if (K == 8 && NB == 2 && (flags & 1) != 0) {
         const int end = idx[0] + isz[0];
@@ -158,41 +172,29 @@ void main(tensor logits, tensor ids, tensor w, tensor wd, tensor wd2, tensor wb,
     }
 #endif
 #ifdef SG    // the two ways never run in one call: together their arrays would not fit the 64 vectors of VLM
-    __local__ int64 *PK = WIN, *ID = WIN + MAXV; __local__ float64 *WV = VAL;
+    __local__ int64 *PK = WIN; __local__ float64 *WV = VAL;
 #else
-    int64 PK[MAXV]; int64 ID[MAXV]; float64 WV[MAXK]; int64 WI[MAXK];
+    int64 PK[MAXV]; float64 WV[MAXK]; int64 WI[MAXK];
 #endif
     for (int t = idx[0]; t < idx[0] + isz[0]; ++t) {
-        for (int b = 0; b < NB; ++b) {
-            int5 xc = {128 * b, t, 0, 0, 0};
-            float128 x = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(xc, logits));
-            ID[2 * b] = lane * 2 + 128 * b; ID[2 * b + 1] = ID[2 * b] + 1;        // expert id of each lane
-            // Pack (order-preserving bf16 upper 16 bits, 0xFFFF - expert_id) into signed i32 so one
-            // REDUCE_MAX_I picks the largest logit and breaks exact ties to the lowest expert id.
-            int64 b0 = __builtin_astype(x.v1 + 0.0f, int64);
-            int64 b1 = __builtin_astype(x.v2 + 0.0f, int64);
-            int64 o0 = v_i32_sel_less_i32_b(b0, 0, b0 ^ 0x7FFF0000, b0);
-            int64 o1 = v_i32_sel_less_i32_b(b1, 0, b1 ^ 0x7FFF0000, b1);
-            PK[2 * b]     = o0 | (0xFFFF - ID[2 * b]);
-            PK[2 * b + 1] = o1 | (0xFFFF - ID[2 * b + 1]);
-        }
+        for (int v = 0; v < 2 * NB; ++v) PK[v] = KEY(v_f32_ld_tnsr_b(((int5){64 * v, t, 0, 0, 0}), logits));
         // the K largest, in descending order; ties to the lower id
         float64 M0 = 0.f, m_vec = 0.f;
         for (int k = 0; k < K; ++k) {
             int64 mx = PK[0];
             for (int v = 1; v < 2 * NB; ++v) mx = v_i32_max_b(mx, PK[v]);
             const int64 win = REDUCE_MAX_I(mx, P8, P4, P2, P1);
-            for (int v = 0; v < 2 * NB; ++v) PK[v] = v_i32_sel_eq_i32_b(PK[v], win, NEG_KEY, PK[v]);
-            const int64 wi = 0xFFFF - (win & 0xFFFF);
-            const int64 hi = win & (int)0xFFFF0000;
-            const int64 raw = v_i32_sel_less_i32_b(hi, 0, hi ^ 0x7FFF0000, hi);
-            const float64 m = __builtin_astype(raw, float64);
+            int64 at = BIG;         // the lowest expert that has this key
+            for (int v = 0; v < 2 * NB; ++v) at = v_i32_min_b(at, v_i32_sel_eq_i32_b(PK[v], win, lane + 64 * v, BIG));
+            const int64 wi = REDUCE_MIN_I(at, P8, P4, P2, P1);
+            for (int v = 0; v < 2 * NB; ++v) PK[v] = v_i32_sel_eq_i32_b(lane + 64 * v, wi, NEG_KEY, PK[v]);
+            const float64 m = VALUE(win);
             if (k == 0) M0 = m;
             m_vec = v_f32_sel_eq_i32_b(lane, k, m, m_vec);
             WI[k] = wi;
         }
         // One vectorized exp + bf16 round for all K winners (summed in descending order 0..K-1).
-        const float64 p_vec = v_exp_f32(m_vec - M0);
+        const float64 p_vec = SHARE(m_vec - M0);
         const float64 p_dg0 = MOVDG_F(p_vec, 0, 0, 0, 0, p_vec);
         float64 S = 0.f;
         for (int k = 0; k < K; ++k) {
@@ -211,7 +213,8 @@ void main(tensor logits, tensor ids, tensor w, tensor wd, tensor wd2, tensor wb,
         if ((flags & 1) == 0) {
             for (int b = 0; b < NB; ++b) {
                 float128 d; d.v1 = 0.f; d.v2 = 0.f;
-                for (int k = 0; k < K; ++k) { d.v1 = v_f32_sel_eq_i32_b(ID[2 * b], WI[k], WV[k], d.v1); d.v2 = v_f32_sel_eq_i32_b(ID[2 * b + 1], WI[k], WV[k], d.v2); }
+                const int64 even = lane * 2 + 128 * b;             // experts of the lanes of d.v1, d.v2 has the ones behind them
+                for (int k = 0; k < K; ++k) { d.v1 = v_f32_sel_eq_i32_b(even, WI[k], WV[k], d.v1); d.v2 = v_f32_sel_eq_i32_b(even + 1, WI[k], WV[k], d.v2); }
                 int5 oc = {128 * b, t, 0, 0, 0};
                 v_bf16_st_tnsr(oc, wd, v_convert_f32_to_bf16_all_b(d));
                 int5 o2 = {64 * b, 0, t, 0, 0};                    // lane j of d.v1 is expert 128 b + 2 j: slot [64 b + j, 0]; d.v2: the odd experts, [.., 1]

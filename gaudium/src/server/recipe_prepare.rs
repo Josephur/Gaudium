@@ -140,11 +140,11 @@ impl AppState {
             let ready = matches!(s.lifecycle, Lifecycle::Ready(_)) && s.engine.is_some();
             let turn_pending = self
                 .turn
-                .job
+                .chats
                 .lock()
                 .unwrap()
-                .as_ref()
-                .is_some_and(|j| Some(j.idx) == s.resident_idx);
+                .iter()
+                .any(|c| c.pending && Some(c.idx) == s.resident_idx);
             let elapsed = s
                 .last_activity
                 .elapsed()

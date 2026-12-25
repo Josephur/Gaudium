@@ -1944,9 +1944,7 @@ fn a_page_that_stops_reading_ends_the_exchange() {
 
 #[test]
 fn a_page_that_stops_reading_over_https_ends_the_exchange() {
-    let Some(tc) = test_cert(&["DNS:localhost"]) else {
-        return;
-    };
+    let tc = test_cert(&["DNS:localhost"]);
     let server = TlsServer::new(&tc.cert, &tc.key).unwrap();
     let client = crate::tls::TlsClient::new(Some(&tc.cert)).unwrap();
     a_page_that_stops_reading(Some((server, client)));
@@ -1958,9 +1956,7 @@ fn a_page_that_stops_reading_over_https_ends_the_exchange() {
 
 #[test]
 fn https_targets_are_verified_by_name_while_the_socket_goes_to_the_checked_address() {
-    let Some(tc) = test_cert(&["DNS:mcp.example.com"]) else {
-        return;
-    };
+    let tc = test_cert(&["DNS:mcp.example.com"]);
     let t = target(
         Some(TlsServer::new(&tc.cert, &tc.key).unwrap()),
         |req, s| {

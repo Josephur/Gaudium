@@ -38,13 +38,6 @@ const FIXED_HEADER_BYTES: usize = 80;
 /// Trailing SHA-256 integrity digest byte length.
 const DIGEST_BYTES: usize = 32;
 
-/// Maximum safetensors JSON header bytes hashed per shard when fingerprinting a checkpoint.
-const MAX_SAFETENSORS_HEADER_HASH: u64 = 64 << 20;
-
-/// Sample window size (64 KiB) read at head/mid/tail of each safetensors shard payload
-/// so same-length fine-tunes invalidate cached weights cleanly without scanning tens of GiB.
-const SHARD_SAMPLE_BYTES: usize = 64 << 10;
-
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Cache lookup and validation key stored in every `*.lbf16` header.
@@ -207,227 +200,15 @@ pub fn cache_file_path(cache_dir: &Path, key: &CacheKey) -> PathBuf {
     cache_dir.join(format!("{safe}_{}_{hex}.{CACHE_EXT}", key.layout.suffix()))
 }
 
-fn hash_mtime_ns(h: &mut Sha256, meta: &fs::Metadata, path: &Path) -> Result<(), CacheError> {
-    let mtime = meta
-        .modified()
-        .map_err(|e| CacheError::Io(format!("mtime {}: {e}", path.display())))?;
-    match mtime.duration_since(std::time::UNIX_EPOCH) {
-        Ok(d) => {
-            h.update_u64(1);
-            h.update_u64(d.as_secs());
-            h.update_u64(u64::from(d.subsec_nanos()));
-        }
-        Err(err) => {
-            let d = err.duration();
-            h.update_u64(0);
-            h.update_u64(d.as_secs());
-            h.update_u64(u64::from(d.subsec_nanos()));
-        }
-    }
-    Ok(())
-}
-
-fn hash_file_contents(h: &mut Sha256, path: &Path, max_bytes: u64) -> Result<(), CacheError> {
-    let mut f =
-        File::open(path).map_err(|e| CacheError::Io(format!("open {}: {e}", path.display())))?;
-    let meta = f
-        .metadata()
-        .map_err(|e| CacheError::Io(format!("stat {}: {e}", path.display())))?;
-    let len = meta.len();
-    if len > max_bytes {
-        return Err(CacheError::Corrupt(format!(
-            "{} exceeds fingerprint size cap ({len} B > {max_bytes} B)",
-            path.display()
-        )));
-    }
-    let mut data = Vec::with_capacity(len as usize);
-    f.read_to_end(&mut data)
-        .map_err(|e| CacheError::Io(format!("read {}: {e}", path.display())))?;
-    hash_mtime_ns(h, &meta, path)?;
-    h.update_u64(data.len() as u64);
-    h.update(&data);
-    Ok(())
-}
-
-fn hash_safetensors_shard(
-    h: &mut Sha256,
-    f: &mut File,
-    path: &Path,
-    len: u64,
-) -> Result<(), CacheError> {
-    let mut buf = vec![0u8; SHARD_SAMPLE_BYTES];
-
-    // If the file looks like a safetensors shard (8-byte LE header len + JSON header), hash
-    // the full JSON header first (captures tensor names, dtypes, shapes, and byte offsets).
-    let mut payload_start = 0u64;
-    if len >= 8 {
-        let mut hdr_len_bytes = [0u8; 8];
-        f.read_exact(&mut hdr_len_bytes)
-            .map_err(|e| CacheError::Io(format!("read header len {}: {e}", path.display())))?;
-        h.update(&hdr_len_bytes);
-        let hdr_len = u64::from_le_bytes(hdr_len_bytes);
-        if hdr_len > 0
-            && hdr_len <= MAX_SAFETENSORS_HEADER_HASH
-            && 8u64.saturating_add(hdr_len) <= len
-        {
-            let mut rem = hdr_len;
-            while rem > 0 {
-                let take = (rem as usize).min(buf.len());
-                f.read_exact(&mut buf[..take])
-                    .map_err(|e| CacheError::Io(format!("read header {}: {e}", path.display())))?;
-                h.update(&buf[..take]);
-                rem -= take as u64;
-            }
-            payload_start = 8 + hdr_len;
-        }
-    }
-
-    // Hash payload content windows (head, middle, tail up to 64 KiB each; full payload if small)
-    // so replacing weights with a same-size fine-tune invalidates stale cache files.
-    let payload_len = len.saturating_sub(payload_start);
-    if payload_len == 0 {
-        return Ok(());
-    }
-    if payload_len <= (SHARD_SAMPLE_BYTES as u64) * 3 {
-        f.seek(SeekFrom::Start(payload_start))
-            .map_err(|e| CacheError::Io(format!("seek {}: {e}", path.display())))?;
-        let mut rem = payload_len;
-        while rem > 0 {
-            let take = (rem as usize).min(buf.len());
-            f.read_exact(&mut buf[..take])
-                .map_err(|e| CacheError::Io(format!("read payload {}: {e}", path.display())))?;
-            h.update(&buf[..take]);
-            rem -= take as u64;
-        }
-    } else {
-        let offsets = [
-            payload_start,
-            payload_start + (payload_len - SHARD_SAMPLE_BYTES as u64) / 2,
-            len - SHARD_SAMPLE_BYTES as u64,
-        ];
-        for off in offsets {
-            f.seek(SeekFrom::Start(off))
-                .map_err(|e| CacheError::Io(format!("seek {}: {e}", path.display())))?;
-            f.read_exact(&mut buf)
-                .map_err(|e| CacheError::Io(format!("read sample {}: {e}", path.display())))?;
-            h.update_u64(off);
-            h.update(&buf);
-        }
-    }
-    Ok(())
-}
-
-/// Compute a deterministic content-aware SHA-256 checkpoint fingerprint from `config.json`,
-/// `model.safetensors.index.json` (when present), and sorted `*.safetensors` shard headers,
-/// lengths, nanosecond modification times (links followed via open file descriptors), and
-/// head/mid/tail payload samples.
-///
-/// Changed bytes between the samples with an unchanged file time are not noticed, the same as
-/// for the FP8 weight caches.
+/// The SHA-256 fingerprint of the checkpoint in `model_dir`, by the rule that every file made from a
+/// checkpoint's weights follows ([`crate::checkpoint_id::hash_checkpoint`]): saved prompts, FP8 codes
+/// and this cache notice the same changes.
+// TODO(rusty-bends-overhaul): two folders with equal fingerprints open equal weight files.
 pub fn checkpoint_fingerprint(model_dir: &Path) -> Result<[u8; 32], CacheError> {
     let mut h = Sha256::new();
     h.update(b"gaudium-lbf16-checkpoint-v4");
-
-    hash_file_contents(
-        &mut h,
-        &model_dir.join("config.json"),
-        MAX_SAFETENSORS_HEADER_HASH,
-    )?;
-
-    let index_path = model_dir.join("model.safetensors.index.json");
-    let mut index_shards: Option<Vec<(String, PathBuf)>> = None;
-    match File::open(&index_path) {
-        Ok(mut f) => {
-            let meta = f
-                .metadata()
-                .map_err(|e| CacheError::Io(format!("stat {}: {e}", index_path.display())))?;
-            let len = meta.len();
-            if len > MAX_SAFETENSORS_HEADER_HASH {
-                return Err(CacheError::Corrupt(format!(
-                    "{} exceeds fingerprint size cap ({len} B > {MAX_SAFETENSORS_HEADER_HASH} B)",
-                    index_path.display()
-                )));
-            }
-            let mut data = Vec::with_capacity(len as usize);
-            f.read_to_end(&mut data)
-                .map_err(|e| CacheError::Io(format!("read {}: {e}", index_path.display())))?;
-            h.update_u64(1);
-            hash_mtime_ns(&mut h, &meta, &index_path)?;
-            h.update_u64(data.len() as u64);
-            h.update(&data);
-            // Match SafetensorsStore::open: when an index is present, enumerate every unique
-            // weight_map target path (including subdirectories such as `shards/part.safetensors`).
-            let parsed = crate::json::parse_json_bytes(&data).map_err(|e| {
-                CacheError::Corrupt(format!("parse {}: {e}", index_path.display()))
-            })?;
-            let wm = parsed
-                .get("weight_map")
-                .and_then(crate::json::JsonValue::as_object)
-                .ok_or_else(|| {
-                    CacheError::Corrupt(format!(
-                        "{} has no weight_map object",
-                        index_path.display()
-                    ))
-                })?;
-            let mut seen = std::collections::BTreeSet::new();
-            for (_, v) in wm {
-                let s = v.as_str().ok_or_else(|| {
-                    CacheError::Corrupt(format!(
-                        "{} weight_map entry is not a string",
-                        index_path.display()
-                    ))
-                })?;
-                seen.insert(s.to_owned());
-            }
-            index_shards = Some(
-                seen.into_iter()
-                    .map(|rel| {
-                        let p = model_dir.join(&rel);
-                        (rel, p)
-                    })
-                    .collect(),
-            );
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            h.update_u64(0);
-        }
-        Err(e) => {
-            return Err(CacheError::Io(format!(
-                "open {}: {e}",
-                index_path.display()
-            )));
-        }
-    }
-
-    let mut shards: Vec<(String, PathBuf)> = if let Some(list) = index_shards {
-        list
-    } else {
-        let mut found = Vec::new();
-        let entries = fs::read_dir(model_dir)
-            .map_err(|e| CacheError::Io(format!("read_dir {}: {e}", model_dir.display())))?;
-        for entry in entries {
-            let entry = entry.map_err(|e| CacheError::Io(e.to_string()))?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.ends_with(".safetensors") {
-                found.push((name, entry.path()));
-            }
-        }
-        found
-    };
-    shards.sort_by(|a, b| a.0.cmp(&b.0));
-    h.update_u64(shards.len() as u64);
-    for (name, path) in shards {
-        let mut f = File::open(&path)
-            .map_err(|e| CacheError::Io(format!("open {}: {e}", path.display())))?;
-        let meta = f
-            .metadata()
-            .map_err(|e| CacheError::Io(format!("stat {}: {e}", path.display())))?;
-        let len = meta.len();
-        h.update_str(&name);
-        h.update_u64(len);
-        hash_mtime_ns(&mut h, &meta, &path)?;
-        hash_safetensors_shard(&mut h, &mut f, &path, len)?;
-    }
+    crate::checkpoint_id::hash_checkpoint(&mut h, model_dir)
+        .map_err(|e| CacheError::Io(format!("fingerprint of {}: {e}", model_dir.display())))?;
     Ok(h.finalize())
 }
 
@@ -1759,6 +1540,28 @@ mod tests {
             let _ = fs::remove_dir_all(&ext_dir);
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The fingerprint covers what a load may open: a drafter's file beside the index too, and nothing
+    /// is fingerprinted without weights.
+    #[test]
+    fn a_weight_file_beside_the_index_changes_the_fingerprint() {
+        let dir = temp_dir("beside_index");
+        fs::write(dir.join("config.json"), b"{}").unwrap();
+        assert!(matches!(checkpoint_fingerprint(&dir), Err(CacheError::Io(_))));
+        fs::write(dir.join("model-1.safetensors"), b"12345678abcdefgh").unwrap();
+        fs::write(
+            dir.join("model.safetensors.index.json"),
+            br#"{"weight_map":{"w":"model-1.safetensors"}}"#,
+        )
+        .unwrap();
+        let alone = checkpoint_fingerprint(&dir).unwrap();
+        fs::write(dir.join("dflash.safetensors"), b"12345678abcdefgh").unwrap();
+        let with = checkpoint_fingerprint(&dir).unwrap();
+        assert_ne!(alone, with);
+        fs::write(dir.join("dflash.safetensors"), b"12345678abcdefgX").unwrap();
+        assert_ne!(checkpoint_fingerprint(&dir).unwrap(), with);
         let _ = fs::remove_dir_all(&dir);
     }
 

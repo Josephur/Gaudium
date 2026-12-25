@@ -30,14 +30,20 @@ const HEADS: u64 = 4;
 const WIDE: Heads = Heads { kv: HEADS, queries: 6, width: 256 };
 /// The other heads of the attention over FP8 values: eight of 128 channels with four query heads each.
 const NARROW: Heads = Heads { kv: 8, queries: 4, width: 128 };
+/// Those of the models with routed experts: two of 256 channels with eight query heads each.
+const FEW: Heads = Heads { kv: 2, queries: 8, width: 256 };
 /// Whether the attention over FP8 values has kernels for heads of these sizes.
 pub(in super::super) fn halved(heads: Heads) -> bool {
-    [WIDE, NARROW].contains(&heads)
+    [WIDE, NARROW, FEW].contains(&heads)
 }
-/// Whether the attention of `m` takes FP8 K/V: its prompt tiles do as over FP8 values.
+/// Whether the attention of `m` takes FP8 values: its heads have the kernels ([`halved`]).
+pub(in super::super) fn takes_values8(m: &crate::model_spec::ModelSpec) -> bool {
+    m.n_kv_heads > 0 && halved(Heads { kv: m.n_kv_heads.into(), queries: (m.n_heads / m.n_kv_heads).into(), width: m.head_dim.into() })
+}
+/// Whether it takes FP8 keys too, which no model with routed experts has run.
 // TODO(rusty-bends-overhaul): no model is admitted with K/V its prompt tiles have no kernels for.
 pub(in super::super) fn takes_kv8(m: &crate::model_spec::ModelSpec) -> bool {
-    m.n_kv_heads > 0 && halved(Heads { kv: m.n_kv_heads.into(), queries: (m.n_heads / m.n_kv_heads).into(), width: m.head_dim.into() })
+    !m.is_moe() && takes_values8(m)
 }
 /// Whether two 512-row tiles over heads of these sizes run one layer apart, with the compact
 /// statistics and the staged diagonal page, whose kernels are built for them.
@@ -518,7 +524,8 @@ impl Scratch {
             return Err("invalid attention page count".into());
         }
         let a = self.attend;
-        if a.numbers != Numbers::Bf16 && shrinks(t) {
+        // (nor does it take a program that writes the same scores' place again)
+        if a.numbers != Numbers::Bf16 && shrinks(t) && !a.single {
             return self.split(t, pages, lib, dir);
         }
         let Heads { kv, queries, .. } = a.heads;

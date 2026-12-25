@@ -6,6 +6,8 @@
 //  in0 x bf16 {V, T}   out0 y bf16 {V, T}.   V a multiple of 256.   scalar: cap_bits (the f32 bits of cap).   index space {V / 256, T}
 // -DBAN: four more pairs of scalars (first, count): the capped logits of those token ids become the lowest finite bf16 value, so no pick
 // (arg-max, sampler, host) takes them, and a reader that refuses a row with an infinity accepts it. count 0: none; count <= 32768.
+// Non-finite inputs (NaN or +/-Inf) in 0..V always output quiet NaN (0x7FC0), even on banned slots, because EXPD's v_f32_max_b(-87)
+// would otherwise turn NaN/Inf into finite +cap.
 #define RBF(a, b) ({ float128 _p; _p.v1 = (a); _p.v2 = (b); v_convert_bf16_to_f32_all_b(v_convert_f32_to_bf16_all_b(_p)); })
 #define QUOT(x_) ({ float64 _x = (x_); float64 _q = _x * rc; float64 _e = v_f32_mac_b(_q, ncap, _x, 0, 1, 0); v_f32_mac_b(_e, rc, _q, 0, 1, 0); })
 // e^d for d <= 0: the Cody-Waite + degree-6 polynomial of gaudium_attn_softmax_chunk (max 1 ulp on [-87, 0])
@@ -54,13 +56,19 @@ void main(tensor x, tensor y, int cap_bits)
         int5 c = {b * 256, t, 0, 0, 0};
         bfloat128 xb0 = v_bf16_ld_tnsr_b(c, x); c[0] += 128;
         bfloat128 xb1 = v_bf16_ld_tnsr_b(c, x);
+        const bool128 nf0 = v_i16_cmp_eq_b(v_i16_and_b(*(const short128*)&xb0, (short)0x7F80), (short)0x7F80);
+        const bool128 nf1 = v_i16_cmp_eq_b(v_i16_and_b(*(const short128*)&xb1, (short)0x7F80), (short)0x7F80);
         float128 x0 = v_convert_bf16_to_f32_all_b(xb0), x1 = v_convert_bf16_to_f32_all_b(xb1);
         float128 d0 = RBF(QUOT(x0.v1), QUOT(x0.v2)), d1 = RBF(QUOT(x1.v1), QUOT(x1.v2));
         float128 h0 = RBF(TANH(d0.v1), TANH(d0.v2)), h1 = RBF(TANH(d1.v1), TANH(d1.v2));
         float128 o0; o0.v1 = h0.v1 * cap; o0.v2 = h0.v2 * cap;
         float128 o1; o1.v1 = h1.v1 * cap; o1.v2 = h1.v2 * cap;
         int5 oc = {b * 256, t, 0, 0, 0};
-        v_bf16_st_tnsr(oc, y, MASK(v_convert_f32_to_bf16_all_b(o0), oc[0])); oc[0] += 128;
-        v_bf16_st_tnsr(oc, y, MASK(v_convert_f32_to_bf16_all_b(o1), oc[0]));
+        bfloat128 y0 = MASK(v_convert_f32_to_bf16_all_b(o0), oc[0]);
+        short128 r0 = v_i16_mov_vb((short)0x7FC0, 0, *(const short128*)&y0, nf0);
+        v_bf16_st_tnsr(oc, y, *(const bfloat128*)&r0); oc[0] += 128;
+        bfloat128 y1 = MASK(v_convert_f32_to_bf16_all_b(o1), oc[0]);
+        short128 r1 = v_i16_mov_vb((short)0x7FC0, 0, *(const short128*)&y1, nf1);
+        v_bf16_st_tnsr(oc, y, *(const bfloat128*)&r1);
     }
 }

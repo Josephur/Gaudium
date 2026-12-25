@@ -22,7 +22,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from quality import TOKENS_RE, tokenize, write_ids  # noqa: E402
+from quality import DAY, TOKENS_RE, tokenize, write_ids  # noqa: E402
 
 CODE = [   # (request, name, asserts)
     ("returns the length of the longest strictly increasing contiguous run in a list of integers", "longest_run",
@@ -208,7 +208,7 @@ def passed(kind, want, text):
 
 # ------------------------------------------------------------------------------------------ commands
 def render(gaudium, model, ask, tools):
-    body = {"messages": [{"role": "user", "content": ask}], "chat_template_kwargs": {"enable_thinking": False}} | ({"tools": tools} if tools else {})
+    body = {"messages": [{"role": "user", "content": ask}], "chat_template_kwargs": {"enable_thinking": False, "current_date": DAY}} | ({"tools": tools} if tools else {})
     p = subprocess.run([gaudium, "--apply-template", model, "-"], input=json.dumps(body), capture_output=True, text=True, timeout=120)
     if p.returncode != 0:
         raise SystemExit(f"tasks: --apply-template exit {p.returncode}: {p.stderr[-400:]}")

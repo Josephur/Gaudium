@@ -48,6 +48,10 @@ pub mod direct_load;
 mod direct_order;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod direct_close;
+#[doc(hidden)]
+pub mod direct_left;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) mod direct_restarts;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod direct_owner;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -62,6 +66,8 @@ pub(crate) use direct_prefix::{note, quietly};
 mod direct_vit;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_row_list;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod listed_pick;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_sampling;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -90,6 +96,7 @@ pub mod gemma4_packer;
 pub mod inkling2;
 pub mod insight;
 pub mod lbf16;
+pub mod load_formats;
 pub mod lm_head;
 pub(crate) mod lane_slices;
 pub(crate) mod prefill_shapes;
@@ -275,6 +282,13 @@ impl LaneSteps {
 /// has a launch feed ([`generate_in_lane`]).
 pub fn lane_feed_steps(eng: &(impl GenEngine + ?Sized)) -> bool {
     eng.live_profile().is_some_and(|h| h.is_live())
+}
+
+/// Runs the prompt `ids` for its rows alone, which a later request may go on from
+/// ([`GenEngine::read_ahead`]): nobody gets its one token.
+pub(crate) fn read_rows_ahead<E: GenEngine + ?Sized>(eng: &mut E, ids: &[i32], steer: Option<crate::steer::Request>, cancel: &AtomicBool) -> Result<GenReport, String> {
+    let params = GenParams { max_new: 1, read_ahead: true, steer, ..GenParams::default() };
+    eng.generate_cancellable(ids, &params, Some(cancel), &mut |_| {})
 }
 
 /// Runs one lane request on the engine's single-request path (`gen`, which calls
@@ -464,6 +478,20 @@ pub trait GenEngine: Send {
         cancel: Option<&AtomicBool>,
         on_token: &mut dyn FnMut(i32),
     ) -> Result<GenReport, String>;
+
+    /// Reads the prompt `ids` ahead, the start of the next turn of the chat whose last prompt was `last`,
+    /// for a request that may never come ([`qwen3::prefix_cache::Reuse::Ahead`]). It gives way behind the
+    /// next prompt block once `cancel` is set, and what it read until then stays. `None`: nothing was
+    /// read, because the card does not hold that chat any more. `steer`: on a model served with steering
+    /// the control that switches it off for this prompt, whatever the server's is. An engine of several lanes
+    /// has to find the chat's own; this one knows of none.
+    fn read_ahead(&mut self, _last: &[i32], ids: &[i32], steer: Option<crate::steer::Request>, cancel: &AtomicBool) -> Result<Option<GenReport>, String> {
+        // TODO(rusty-bends-overhaul): an engine of several lanes that does not look for the chat's reads nothing.
+        if self.lanes() > 1 {
+            return Ok(None);
+        }
+        read_rows_ahead(self, ids, steer, cancel).map(Some)
+    }
 
     /// Reader of the engine's measured live `profile` block (`None`: the engine reports none).
     fn live_profile(&self) -> Option<crate::live_report::ProfileHandle> {
@@ -1075,6 +1103,40 @@ pub fn applies_penalties(family: ModelFamily, lanes: usize) -> bool {
 /// engine applies on the host, the same way at `K = 0` and with a drafter.
 pub fn direct_masks_suppressed(family: ModelFamily) -> bool {
     matches!(family, ModelFamily::Gemma4)
+}
+
+/// Whether a Direct load keeps FP8 values beside BF16 keys. `m`: the load's own description, which its
+/// admission returned: its worker is told what this says ([`kv_word`]), and the server shows it.
+// TODO(rusty-bends-overhaul): true exactly when the load's layout has FP8 values beside BF16 keys.
+pub(crate) fn fp8_values(m: &ModelSpec) -> bool {
+    match m.family {
+        ModelFamily::MuseGlimmer => m.fp8_weights && !m.bf16_values,
+        _ => qwen3::direct::fp8_values(m),
+    }
+}
+
+/// Puts the values of a Direct load into its model's description, where more than the model and its own
+/// formats decides them. `cfg`, the load, is made from the checkpoint's files: the server asks once, when it
+/// registers the model. A choice the admission refuses has no FP8 values.
+pub(crate) fn settle_values(m: &mut ModelSpec, cfg: impl FnOnce() -> EngineConfig) {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if m.family == ModelFamily::MuseGlimmer {
+        m.bf16_values = !muse_glimmer::direct::formats_of(&cfg()).is_ok_and(|f| f.values8);
+    }
+}
+
+/// [`fp8_values`] of a load that has not been admitted yet, `asked` as `--kv-cache` names the values.
+/// `m`: the registered model ([`settle_values`]) with the formats of its load. Reads no file.
+pub(crate) fn planned_fp8_values(m: ModelSpec, asked: Option<bool>) -> bool {
+    match m.family {
+        ModelFamily::MuseGlimmer => fp8_values(&m),
+        _ => qwen3::direct::with_values(m, asked).is_ok_and(|m| fp8_values(&m)),
+    }
+}
+
+/// The K/V format of the load that `m` describes, as its worker is told it.
+pub(crate) fn kv_word(m: &ModelSpec) -> u8 {
+    crate::core::kv_cache::word(m.kv_dtype, Some(fp8_values(m)))
 }
 
 /// The model description of a checkpoint directory (`config.json`) or a GGUF model (built from

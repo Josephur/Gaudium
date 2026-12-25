@@ -26,7 +26,7 @@ use g2cf_exec::{
 pub(crate) const PREFILL_COMMIT_ENV: &str = "GAUDIUM_Q4_DIRECT_PREFILL_COMMIT";
 /// The recurrence in steps of up to 16 rows, which may cross into the next chunk.
 pub(super) const GDN_STEP_FILE: &str = "gdn_grid_k16r2_gaudi2.o";
-const GDN_STEP_PIN: &str = "971c6de2b6b561564e679dc9b4e9ae593ee2313fd0a68b546dd873c2ecba78d4af7eb0e0ab77dc841e7ecd8b2dc856f5";
+const GDN_STEP_PIN: &str = "a13fa9aac542d18a5e6e0989cf6054104176b252a00fe7661927fd097e35124c43d81d4e2ca2d4dd8c8f6a45612a9aa3";
 /// The recurrence of a lane in a step of one row a lane, which takes no row back: its state has one
 /// slot, and the row that ends a chunk writes the next state over the last.
 // TODO(rusty-bends-overhaul): one row a launch, and all three parts of the state have one slot.
@@ -200,7 +200,7 @@ macro_rules! width {
                 // a padded prompt step are the prompt's.
                 "gaudium_gdn_grid" if $rows > 16 => program!(
                     GDN_TILE_FILE,
-                    "e412c142e4a75f8267c617898c46a80be7710f65e35017a2538d110ff840f47a92728b519c81e290aee4b1d441d785c0",
+                    "2e6c9f0b9c7965338b6f7796eaa5a49a7e76151c9d72c564e8e7d839ded2452f55f87c06451225759cbd94c0098907ca",
                     boxes([16, 1], [1, 1]), [$rows],
                     Input(F32) => [128, 32, $rows],
                     Input(F32) => [128, 32, $rows],
@@ -325,7 +325,7 @@ macro_rules! width {
                 ),
                 "gaudium_qsa_score" => program!(
                     "qsa_score_gaudi2.o",
-                    "1696a72d95a419567cabd8a74a42dacde2a4e58bb70769f753f32ee83c077f51ebc223a3221c52974df4ce6abc81b165",
+                    "5168b19b96bb4a4c4c813c1a402b17f8ef99d5bd90e3fb1968a69d32ba0c8cbc35fce8746d06d06952a44f9f07f565eb",
                     split([1, $rows], [1, row_box($rows)]), [0, 0, 512],
                     Input(F32) => [1024, 4 * $rows],
                     Input(I32) => [1],
@@ -503,7 +503,7 @@ pub(super) fn score_space(chunks: u32, rows: u32) -> IndexSpace {
 
 /// The score sums on products that lie in planes ([`super::planner::RowsPlan::score_planes`]).
 pub(super) const SCORE_PLANES: &str = "qsa_scorep_gaudi2.o";
-const SCORE_PLANES_TEXT: [u8; 48] = super::abi::pin("d146905dc63e81d61f70152da90e3030ddd57e5a63be413b924c801b8e44b4f91c3ffecbdb9589f7f0201b5fb5ccb41c");
+const SCORE_PLANES_TEXT: [u8; 48] = super::abi::pin("3f811edbaeb3c6369c2b5314c54ee8c28503cb6972b87c259de3bf43e2a40fff2d96aa59afa6747f53e50c012d21eb50");
 
 /// The score program `p` of a step, reading planes.
 pub(super) fn score_planes(p: Program) -> Program {

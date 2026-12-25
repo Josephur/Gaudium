@@ -45,6 +45,70 @@ export function steerUnavailable(props) {
   return s && s.enabled === false && typeof s.unavailable === 'string' && s.unavailable ? s.unavailable : null;
 }
 
+// /props if it belongs to the currently active model (guards against stale props mid-switch).
+export function activeSteerProps(props, hello) {
+  if (!props) return null;
+  if (hello && hello.model && props.model_alias && props.model_alias !== hello.model) return null;
+  return props;
+}
+
+// Resolve a chat's stored steering setting (`conv.steer`: null/undefined, legacy boolean, or
+// `{ enabled?, mode?, alpha? }`) against the active model's `/props` patch (`info`).
+// Starts from the server's mode and alpha, with `enabled: false` by default, and always clamps
+// `alpha` to the active model's `alpha_range` so a chat saved on another model is never refused.
+export function resolveChatSteer(info, chatSteer) {
+  if (!info) return null;
+  const c = info.control;
+  const raw = typeof chatSteer === 'boolean' ? { enabled: chatSteer } : (chatSteer && typeof chatSteer === 'object' ? chatSteer : {});
+  const enabled = raw.enabled === true;
+  const mode = raw.mode === 'manual' || raw.mode === 'auto' ? raw.mode : (c.mode === 'manual' ? 'manual' : 'auto');
+  const rawAlpha = Number.isFinite(+raw.alpha) ? +raw.alpha : c.alpha;
+  const alpha = Math.round(clampDose(rawAlpha, info.range) * 1000) / 1000;
+  return { enabled, mode, alpha };
+}
+
+// Apply a partial change (`{ enabled?, mode?, alpha? }`) to a chat's steering state, clamped to `info.range`.
+export function updateChatSteer(info, chatSteer, change) {
+  const cur = resolveChatSteer(info, chatSteer);
+  if (!cur) return null;
+  const next = { ...cur };
+  if (typeof change.enabled === 'boolean') next.enabled = change.enabled;
+  if (change.mode === 'auto' || change.mode === 'manual') next.mode = change.mode;
+  if (change.alpha != null && Number.isFinite(+change.alpha)) {
+    next.alpha = Math.round(clampDose(+change.alpha, info.range) * 1000) / 1000;
+  }
+  return next;
+}
+
+// State of the per-chat "Steering" switch in the composer for this model's /props and this chat's choice.
+// - Server without --steer: hidden (`shown: false`, no dead button).
+// - Model without a patch or on a read-only engine: disabled with the server's own reason.
+// - Model with steering wired: enabled switch, reflecting this chat's `{ enabled, mode, alpha }` (OFF by default).
+export function steerChipState(props, chatSteer) {
+  const info = steerOffered(props);
+  if (info) {
+    if (info.apply.wired) {
+      const ctl = resolveChatSteer(info, chatSteer);
+      return { shown: true, canToggle: true, on: ctl.enabled, disabled: false, reason: '', info, control: ctl };
+    }
+    return { shown: true, canToggle: false, on: false, disabled: true, reason: info.apply.why || 'Steering is not applied on this engine.', info, control: null };
+  }
+  const why = steerUnavailable(props);
+  if (why) return { shown: true, canToggle: false, on: false, disabled: true, reason: why, info: null, control: null };
+  return { shown: false, canToggle: false, on: false, disabled: true, reason: '', info: null, control: null };
+}
+
+// Per-request `gaudium_steer` payload for a chat turn, or null to omit completely.
+// Omitted whenever the active model does not apply steering (never sent to a model that refuses it,
+// including after switching models mid-chat). When the model applies steering, always pins this chat's
+// `{ enabled, mode, alpha }` (clamped to the active model's range) so no request leaks to or from
+// server-wide control or another chat.
+export function steerRequest(props, chatSteer) {
+  const info = steerOffered(props);
+  if (!info || !info.apply.wired) return null;
+  return resolveChatSteer(info, chatSteer);
+}
+
 // "L14–L28" for a run of layers one after another, else the list.
 export function layersLabel(layers) {
   const n = layers.map((l) => l.layer);

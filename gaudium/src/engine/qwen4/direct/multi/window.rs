@@ -32,9 +32,9 @@ const REVIEWED: &[(&str,[u8;48])]=&[
 ("direct_swiglu_fp8_gaudi2.o",abi::pin("dd25607c0ac673e627f9937c557e85648e1a7858a79224c2289e6175d7c5988d31a157d1fe658cd221a1e1abcaa3ac0e")),
 ("direct_wave_plan_gaudi2.o",abi::pin("95845a76afcba4641e4c2082e1824a3662bc0476002765ab42548c2cee2a0d69c914b6430d3e25a193da962ce749061f")),
 ("ds_ctxr_gaudi2.o",abi::pin("67a4d8a838ad407ac1c6741f30ed712dac0c872aa554ae45701c56dc01faeda1ff76d4125ef914afba369c7da4c7420b")),
-("ds_softmax_gaudi2.o",abi::pin("97320d1ce18e2045de693cd0a7d6bc267f5a1fd855979c1074ca901fd8ee4bed0f356af5ac3c58a4bc304b33f678ed86")),
-("ds_softr_gaudi2.o",abi::pin("179969571b8e7e8b37cdb24c75c6bf9640278c038ca106d58b8a8e1c7cdd8e28192a3796492a1f1fbf04180ae33b8bcc")),
-("ga_argmax_gaudi2.o",abi::pin("4239fad17da1f63faa088212d7c8e70e0821a12220f489f53ea5de0197f3f788383791373426793d715f7f9e71870ac7")),
+("ds_softmax_gaudi2.o",abi::pin("4041bf0aba283b3352613da0c90b9cd4b8338f7fec1be0d2647e511450b0a7e655980075989354cc4810069cbc765a82")),
+("ds_softr_gaudi2.o",abi::pin("0d0483d7c39f52c1a84963993e2b0c2391fb6231c198842147371471fc4e2b48bcfc1bba6c1a5eea17990daf90a42cfe")),
+("ga_argmax_gaudi2.o",abi::pin("b3513d245953dc9f0cc2bb95b6315a408ab0c4a724cd52ea53d9295c932aab7266f474def25090d02089f81498380c4f")),
 ("ga_rmsnorm_gaudi2.o",abi::pin("e7cdcda1e4e4f4e10512235a939cd204a83e28a9dbcd7a79ac88aa8305476d0ac884fbb3af7c0db25e74b8e9477c1161")),
 ("gdn_gate_gaudi2.o",abi::pin("6f544cadf9be6c74a00dc1f56e7a7f19dcf5aa6d22d6f870acbb21b85f6a60dd0b7733c17b90a00ec2816d4e3c758c03")),
 ("gdn_postd_fp8_k16r2s_gaudi2.o",abi::pin("2fe01932c9249a8f578cc662f2445ca33b3a105594376d07fe2090f985e3b6eb671d09581572d264a0371b2db4aa4a8f")),
@@ -48,7 +48,7 @@ const REVIEWED: &[(&str,[u8;48])]=&[
 ("moe_act_gaudi2.o",abi::pin("d5196a5458272b725ea8f970d58120f7abc07db47bb7d0e500c936a6afe622b203be848b3c19fd301cc3d87975ee811f")),
 ("moe_mcomb_gaudi2.o",abi::pin("82720268f6f68894b58c7081af2c11ebfbf282be413f8ab9408ed7e20bd8d9b593ee2b08b0f8c4612844058f306fd465")),
 ("moe_mgather_gaudi2.o",abi::pin("f895ad1cad77fb941a6c286c30519f5096d8e808caa7a57f134403d49b4a393ac10c44e1be6d7b23144b941920684d45")),
-("moe_routesg_gaudi2.o",abi::pin("e9bbb7d7af7b4dba802b99ec6197b386a964f11329e4873bc3a8f17090b21032dd06353806d42d9c6e6d30c50b97b129")),
+("moe_routesg_gaudi2.o",abi::pin("ed6e7b9fea82745a6b42d389a9ee83af4ac7eeb0d4428aa814d728fd5dcc13e34fc99aeae6ed2657cab566e204bfe742")),
 ("moe_wave_comb_fp8_gaudi2.o",abi::pin("bcdf808447996e667a2bc8812c33f990a34b22890a857b1277c9d0593c826add35860bf1ee3e04ddb245bc1e2fa56db3")),
 ("moe_wave_gather_fp8_gaudi2.o",abi::pin("5cfef12de06168c810546f66aa12030e8906a64b505cbb8c76eb8d097065a069f053c5dbac4df6dead95cc84a8f38915")),
 ("moe_wave_swiglu_gaudi2.o",abi::pin("f490163041f267ea3cd9bb6826a28a72ca685c5a0f9c2d1a2a2cfff47f06a1a12ca0bbb0857efbd8c36b23b710ee0486")),
@@ -56,7 +56,7 @@ const REVIEWED: &[(&str,[u8;48])]=&[
 ("ple_gate_gaudi2.o",abi::pin("eff13bcb965110e7ebd0db86b5760dff9e6f047466e8baac1a5a26f2f952043011c1bf4cef5854624a1d68520b0130f6")),
 ("qsa_gather_gaudi2.o",abi::pin("a623d324db52d974fd99809fca86ea24a5b3a727005d6c84a5692d52a00b72ff40cd585b851d7b6047a359dde3e991b4")),
 ("qsa_prepo_gaudi2.o",abi::pin("6ba074f4bcf70cbfa3301709b6ff607fb6da184e99320933560d88d1496adde7f4eb67f12fe02574d98c237b7c157a70")),
-("qsa_score_gaudi2.o",abi::pin("1696a72d95a419567cabd8a74a42dacde2a4e58bb70769f753f32ee83c077f51ebc223a3221c52974df4ce6abc81b165")),
+("qsa_score_gaudi2.o",abi::pin("5168b19b96bb4a4c4c813c1a402b17f8ef99d5bd90e3fb1968a69d32ba0c8cbc35fce8746d06d06952a44f9f07f565eb")),
 ("qsa_selectb_gaudi2.o",abi::pin("fd137745826482b5039e29cfc39c5d3b6a928762524f6ed01f86ca6dda639f28aae50c8759fcc0a60df59e44388653f7")),
 ("qsa_sp_out_gaudi2.o",abi::pin("961747b6eb6d55ff62f9098bb49c8e50a119f0ba31251bed086c6005da892ae1244724d7a41694f49ad6b397404cfb5d")),
 ("qsa_sp_softmax_gaudi2.o",abi::pin("3e0f641edc9e3b7618d6474eed70afe5b2ea58ea8add36687aefc22fc8c5f7277f1be290a726361ba370e52475bc30f0")),
@@ -84,6 +84,7 @@ pub(super) fn standalone(name: &str) -> bool {
         || in_place::is_kernel(name)
         || groups::is_kernel(name)
         || sum::is_kernel(name)
+        || idle::FILES.contains(&name)
         || name == replay::SCORE_PLANES
         || name == crate::engine::direct_steer::STEER_KERNEL.file
 }

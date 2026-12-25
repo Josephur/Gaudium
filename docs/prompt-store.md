@@ -44,7 +44,7 @@ Text prompts of:
   apart.
 - **Direct Qwen4**, one or several lanes, with or without a drafter, at any context. Positions are
   64 rows apart, or 32 or 8 on a load whose widest prompt tile is that, and 128 with several lanes.
-- **Direct Inkling 2**, one lane, at any context. Positions are a widest prompt tile apart.
+- **Direct Inkling 2**, one or several lanes, at any context. Positions are a widest prompt tile apart.
 
 A file holds the same bytes whatever load wrote it. A prompt saved with one lane comes back into a
 load with several and the other way round, with any context that holds it. Qwen4 is the exception:
@@ -85,9 +85,17 @@ measures how fast it reads prompts, and how fast the drive gives the file at tha
 - A load that has not read a prompt yet cannot compare, and reads the first one. The measured speeds are
   kept beside the files (`.speed-*`), so this happens once for each directory and kind of load.
 
-Two things are not covered. A drive that hangs while the server starts holds up the start. And the
-program takes what it reads for the drive's speed, also where the file system has a cache of its own
-below the system's page cache, as ZFS has.
+- A drive that hangs does not hold the card. A load waits up to 2 seconds for the names of the files and goes
+  on without them until they come. A load that ends waits up to 30 seconds for a file it is still writing.
+  A program that ends behind its reply (`--prompt`) gives a prompt up once the drive has taken nothing of it for
+  30 seconds, says so in the log, and closes the card.
+
+- The directory is checked before the card is opened. A drive that does not answer for 30 seconds then refuses the
+  load, with a message that names the directory.
+
+Two things are not covered. The system cannot end a process while a drive hangs inside a read or a write: it
+stays until the drive answers. And the program takes what it reads for the drive's speed, also where the
+file system has a cache of its own below the system's page cache, as ZFS has.
 
 ## Several lanes
 
@@ -111,8 +119,9 @@ usual.
 
 - **The same tokens.** The prompt starts with every token of the file. The longest such file wins,
   if it covers more than the card already holds.
-- **The same load.** The file states the checkpoint, the weight format
-  (with FP8 its activation table), the K/V format, the form of positions (`--rope-scaling`), the
+- **The same load.** The file states the checkpoint (its configuration, tokenizer and every weight file,
+  with name, size and time of the last change: a copy of a checkpoint that does not keep the times is
+  another one), the weight format (with FP8 its activation table), the K/V format, the form of positions (`--rope-scaling`), the
   layout of the state, the prompt tiles, the kernel files, the `GAUDIUM_DIRECT_*` switches that are
   set (for Qwen4 also `GAUDIUM_Q4_DIRECT_*`, and which prompt widths commit their state), the
   version of gaudium and a number for the format of the state. A difference is named in the log.

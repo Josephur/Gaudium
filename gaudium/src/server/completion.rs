@@ -50,6 +50,7 @@ const APPLIED: &[&str] = &[
     "min_p",
     "seed",
     "cache_prompt",
+    "ignore_eos",
     "timings_per_token",
     "return_progress",
     "coupled",

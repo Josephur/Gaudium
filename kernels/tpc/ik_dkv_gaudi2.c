@@ -3,7 +3,7 @@
 //   value product lands in the split layout)                    per head of 128 channels; row t is at position pos = cursor + t
 //  in0 kv bf16 {256 NKV, T}: the key heads, then the value heads   in1 w bf16 {128} (the context key norm)
 //  in2 rope_hi f32 {128, 2, NHI}   in3 rope_lo f32 {128, 2, 256} (ik_mtp.h)   in4 cursor i32 {1}
-//  out0 kst bf16 {128, C, B}   out1 vst bf16 {128, C, B}
+//  out0 kst bf16 {128, C, B}   out1 vst bf16 {128, C, B}, or {128 NKV, C, B / NKV}: a chunk's rows hold every value head
 //     ring == 1: B = NKV, slot = pos & (C - 1)          ring == 0: chunk-major cache, pos -> {pos % C, (pos / C) NKV + g}
 //     a value row goes to VPERM(slot) (the softmax's P pairs the keys so); a row whose chunk is beyond B is not written
 //  index space {NKV}: one member writes every row of one head.   scalars: T, ring, eps (f32 bits)
@@ -18,6 +18,7 @@ void main(tensor kv, tensor w, tensor rope_hi, tensor rope_lo, tensor cursor, te
     const int64 lane = (int64)read_lane_id_4b_b();
     const float eps = *(float*)&eps_bits;
     const int C = get_dim_size(kst, 1), B = get_dim_size(kst, 2), NKV = get_dim_size(kv, 0) / 256;
+    const int wide = get_dim_size(vst, 0) > 128;
     int5 zc = {0, 0, 0, 0, 0};
     const int cur = s_i32_ld_g(gen_addr(zc, cursor));
     for (int g = idx[0]; g < idx[0] + isz[0]; ++g) {
@@ -30,7 +31,7 @@ void main(tensor kv, tensor w, tensor rope_hi, tensor rope_lo, tensor cursor, te
             const float128 k = IK_HEADNORM(IK_LDH(kv, 128 * g, t, 0), w, eps);
             const float128 kr = IK_ROPE(k, rope_hi, rope_lo, pos, lane);
             IK_STH(kst, 0, slot, b, kr)
-            int5 vc = {128 * (NKV + g), t, 0, 0, 0}, oc = {0, VPERM(slot), b, 0, 0};
+            int5 vc = {128 * (NKV + g), t, 0, 0, 0}, oc = {wide ? 128 * g : 0, VPERM(slot), wide ? (b - g) / NKV : b, 0, 0};
             v_bf16_st_tnsr(oc, vst, v_bf16_ld_tnsr_b(vc, kv));
         }
     }

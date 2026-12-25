@@ -3,11 +3,11 @@
 //!
 //! The model always closes, and the next request loads it again where the card is known to be well.
 //! That is so only behind the few failures this module names. Behind any other the card stays closed
-//! until the server starts again, and so it does where a failure comes back at once ([`Repeats`]).
+//! until the server starts again, and so it does where failures keep coming ([`Repeats`]).
+use super::direct_restarts::Restarts;
 use super::qwen4::direct::device::STOPPED_BETWEEN_PROGRAMS;
-use std::collections::BTreeMap;
+use g2cf_exec::runtime::dag::RouteRefusal;
 use std::fmt::{self, Display};
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// Why a card must not be used again, where the last owner left one.
@@ -27,11 +27,33 @@ pub(crate) fn keep_closed(teardown: &Mutex<Option<String>>, why: impl Into<Strin
     why
 }
 
-/// Why a request failed, and whether the card is known to be well behind it.
+/// What the last request leaves of the session an owner closes as usual.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub(crate) enum Left {
+    /// All of it: its programs can be read back and released.
+    Whole,
+    /// The card refused a route word. Everything drained and every counter was exact, but the session
+    /// takes no more work, not even a release: it can only be closed.
+    Refused,
+}
+
+impl Left {
+    /// The owner's last look at its programs, where the session still allows one.
+    // TODO(rusty-bends-overhaul): the last look is left out only behind a refused route word.
+    pub(crate) fn verified<E>(self, verify: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+        match self {
+            Self::Whole => verify(),
+            Self::Refused => Ok(()),
+        }
+    }
+}
+
+/// Why a request failed, and what it leaves where the card is known to be well behind it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Failed {
     why: String,
-    well: bool,
+    well: Option<Left>,
 }
 
 impl Failed {
@@ -39,12 +61,23 @@ impl Failed {
     /// launch waits for its step before it reads the report, so nothing is in flight, and nothing the
     /// step wrote is used.
     pub(crate) fn step_refused(why: impl Into<String>) -> Self {
-        Self { why: why.into(), well: true }
+        Self { why: format!("{}; {LOADS_AGAIN}", why.into()), well: Some(Left::Whole) }
+    }
+
+    /// The card refused a route word of a step (`e`), as it does behind expert scores that are not
+    /// finite. The SDK says so by a type of its own, only where nothing else went wrong and everything
+    /// submitted has drained. Nothing the step wrote is used.
+    fn route_refused(e: impl Display) -> Self {
+        eprintln!("[gaudium] Direct-SCAL: a refused route word: {e}");
+        // (behind its first words the report is a dump of the engines' control blocks)
+        let e = e.to_string();
+        let short = e.split([':', '\n']).next().unwrap_or_default();
+        Self { why: format!("{REFUSED_ROUTE}, as it does when its scores are not finite, and the card refused it ({short})"), well: Some(Left::Refused) }
     }
 
     /// The link between the server and its worker failed between two steps, where nothing is in flight.
     pub(crate) fn link(e: impl Display) -> Self {
-        Self { why: e.to_string(), well: true }
+        Self { why: e.to_string(), well: Some(Left::Whole) }
     }
 
     /// The same failure with the place it arose in.
@@ -52,22 +85,29 @@ impl Failed {
         Self { why: format!("{place}: {}", self.why), ..self }
     }
 
+    /// The same failure of a step that read a prompt up to position `rows`. Told of a refused route word
+    /// only, once.
+    pub(crate) fn reading(self, rows: usize) -> Self {
+        let told = self.well != Some(Left::Refused) || self.why.contains(READING);
+        if told { self } else { Self { why: format!("{}{READING}{rows} positions of the prompt", self.why), ..self } }
+    }
+
     /// Whether the owner leaves its loop as behind its last request, and closes by the same checks.
     /// Otherwise it ends with this error.
-    // TODO(rusty-bends-overhaul): only a refused report of a finished step, a link lost between two
-    // steps and a stop that was asked for end an owner without an error. Whatever else comes back from
-    // the card, and every error without a kind, keeps it closed.
-    pub(crate) fn closed_as_usual(self) -> Result<(), Self> {
+    // TODO(rusty-bends-overhaul): only a refused report of a finished step, a refused route word, a link
+    // lost between two steps and a stop that was asked for end an owner without an error. Whatever else
+    // comes back from the card, and every error without a kind, keeps it closed.
+    pub(crate) fn closed_as_usual(self) -> Result<Left, Self> {
         self.closed_when(crate::signals::term_requested())
     }
 
     /// The same, where `asked` says whether a stop was asked for.
-    pub(super) fn closed_when(self, asked: bool) -> Result<(), Self> {
-        if !self.well && !stopped(asked, &self.why) {
+    pub(super) fn closed_when(self, asked: bool) -> Result<Left, Self> {
+        let Some(left) = self.well.or_else(|| stopped(asked, &self.why).then_some(Left::Whole)) else {
             return Err(self);
-        }
+        };
         eprintln!("[gaudium] Direct-SCAL: {self}: this model closes, the next request loads it again");
-        Ok(())
+        Ok(left)
     }
 }
 
@@ -94,7 +134,7 @@ impl std::error::Error for Failed {}
 
 impl From<String> for Failed {
     fn from(why: String) -> Self {
-        Self { why, well: false }
+        Self { why, well: None }
     }
 }
 
@@ -106,7 +146,17 @@ impl From<&str> for Failed {
 
 impl From<Boxed> for Failed {
     fn from(e: Boxed) -> Self {
-        e.downcast::<Failed>().map_or_else(|e| e.to_string().into(), |f| *f)
+        sorted::<RouteRefusal>(e)
+    }
+}
+
+/// The failure `e` is. `Refusal`: the type by which a session names a refused route word.
+// TODO(rusty-bends-overhaul): a failure counts as a refused route word by its type, never by its text.
+fn sorted<Refusal: std::error::Error + 'static>(e: Boxed) -> Failed {
+    match e.downcast::<Failed>() {
+        Ok(f) => *f,
+        Err(e) if e.is::<Refusal>() => Failed::route_refused(e),
+        Err(e) => e.to_string().into(),
     }
 }
 
@@ -121,6 +171,11 @@ pub(crate) fn located(place: impl Display, e: Boxed) -> Boxed {
     Failed::from(e).at(place).into()
 }
 
+/// The error `e` of a step that read a prompt up to position `rows` ([`Failed::reading`]).
+pub(crate) fn reading(rows: usize, e: Boxed) -> Boxed {
+    Failed::from(e).reading(rows).into()
+}
+
 /// What an owner thread that has ended leaves: an error of its own keeps the card closed, except the stop
 /// that was asked for.
 pub(crate) fn owner_ended(ended: std::thread::Result<Result<(), String>>, what: &str, teardown: &Teardown) {
@@ -133,26 +188,56 @@ pub(crate) fn owner_ended(ended: std::thread::Result<Result<(), String>>, what: 
     end_owner(teardown, why);
 }
 
-/// Whether a request ended the last worker of a model, with no whole reply since.
-type Failing = Arc<Mutex<bool>>;
+const REFUSED_ROUTE: &str = "a step named no expert of the model";
+const READING: &str = " while it read the first ";
+const PROMPT_TILE: &str = " prompt tile at ";
+const OF_ANOTHER: &str = " while it read the prompt of another request";
+const LOADS_AGAIN: &str = "nothing of that step is used, and the model loads again";
+const NOT_AGAIN: &str = "it is not loaded again";
+
+/// Whether the text of a request's error says that the card refused a route word of one of its steps. Only
+/// for what clients are told: what happens to the card never follows from a text.
+pub(crate) fn tells_refused_route(why: &str) -> bool {
+    // (a card that stays closed tells every later request why)
+    why.contains(REFUSED_ROUTE) && !why.contains(NOT_AGAIN)
+}
+
+/// The error `why` of all lanes as the request on `lane` is told it. A refused tile of a prompt is only the
+/// failure of the request whose prompt it is.
+// TODO(rusty-bends-overhaul): of all lanes only the one whose prompt tile was refused is told its rows.
+pub(crate) fn told_to(lane: usize, why: &str) -> String {
+    let whose = why.split_once(PROMPT_TILE).and_then(|(place, _)| place.rsplit(' ').next()?.parse::<usize>().ok());
+    match (why.split_once(READING), whose) {
+        (Some((step, _)), Some(of)) if of != lane => format!("{step}{OF_ANOTHER}"),
+        _ => why.to_string(),
+    }
+}
+
+/// Whether the refused step read the prompt of another request alone ([`told_to`]).
+pub(crate) fn tells_of_another(why: &str) -> bool {
+    why.contains(OF_ANOTHER)
+}
+
+/// Whether the same request sent again at once may cost one more load of the few a server allows.
+pub(crate) fn costs_a_load(why: &str) -> bool {
+    (tells_refused_route(why) && !tells_of_another(why)) || why.contains(LOADS_AGAIN) && !why.contains(NOT_AGAIN)
+}
+
+/// How many positions of the prompt were read behind the refused step, where the text of the error has it.
+pub(crate) fn refused_rows(why: &str) -> Option<usize> {
+    why.split_once(READING)?.1.split(' ').next()?.parse().ok()
+}
 
 /// The server's side of a worker: what ended it, where a request did. A worker that closed cleanly
 /// lets the next request load the model again, but not over and over for an error that stays.
 pub(crate) struct Repeats {
     failed: Option<String>,
-    failing: Failing,
+    restarts: Arc<Restarts>,
 }
 
 impl Repeats {
-    pub(crate) fn of(model: &Path) -> Self {
-        static ALL: Mutex<BTreeMap<PathBuf, Failing>> = Mutex::new(BTreeMap::new());
-        let failing = ALL.lock().unwrap_or_else(|p| p.into_inner()).entry(model.to_path_buf()).or_default().clone();
-        Self { failed: None, failing }
-    }
-
-    /// A request got its whole reply.
-    pub(crate) fn whole(&self) {
-        *self.failing.lock().unwrap_or_else(|p| p.into_inner()) = false;
+    pub(crate) fn of_server() -> Self {
+        Self { failed: None, restarts: Restarts::of_server() }
     }
 
     /// A request ended the worker.
@@ -160,34 +245,53 @@ impl Repeats {
         self.failed.get_or_insert_with(|| why.to_string());
     }
 
-    /// The worker has closed cleanly. Why the card stays closed all the same: a second request in a
-    /// row ended the model.
-    // TODO(rusty-bends-overhaul): between two loads that follow a failed request lies a whole reply.
+    /// The worker has closed cleanly. Why the card stays closed all the same: requests ended a model
+    /// too often.
+    // TODO(rusty-bends-overhaul): a model is loaded again behind a failed request only where the server's
+    // count of reloads and restarts allows one more.
     pub(crate) fn closed(&mut self) -> Option<String> {
         let why = self.failed.take()?;
-        let again = std::mem::replace(&mut *self.failing.lock().unwrap_or_else(|p| p.into_inner()), true);
-        again.then(|| {
-            let closed = format!("a second request in a row ended the model ({why}), with no whole reply in between: it is not loaded again");
-            eprintln!("[gaudium] Direct worker: {closed}");
-            closed
-        })
+        let stays = self.restarts.note().err()?;
+        let why = why.replace(&format!("; {LOADS_AGAIN}"), "");
+        let closed = format!("a request ended the model because {why}; {stays}, so {NOT_AGAIN}");
+        eprintln!("[gaudium] Direct worker: {closed}");
+        Some(closed)
     }
 
-    /// Of a model of its own, and another worker of the same model.
+    /// Of a server of its own, and another worker of the same server.
     #[cfg(test)]
     pub(crate) fn alone() -> Self {
-        Self { failed: None, failing: Failing::default() }
+        Self { failed: None, restarts: Restarts::of_process().into() }
     }
 
     #[cfg(test)]
     pub(crate) fn next(&self) -> Self {
-        Self { failed: None, failing: self.failing.clone() }
+        Self { failed: None, restarts: self.restarts.clone() }
     }
+}
+
+/// Of the choices of a request that `failed`, the error it ends with: one that would cost another load,
+/// where any does, so that neither the list of refused prompts nor the client misses it.
+// TODO(rusty-bends-overhaul): a request ends with an error that costs a load whenever one of its choices does.
+pub(crate) fn telling<'a>(failed: &[&'a String]) -> Option<&'a String> {
+    failed.iter().find(|e| costs_a_load(e)).or(failed.first()).copied()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_ends_with_the_choice_that_costs_a_load() {
+        let refused = format!("lane 1 prompt tile at 512: {REFUSED_ROUTE}{READING}700 positions of the prompt");
+        let beside = told_to(0, &refused);
+        assert!(costs_a_load(&refused) && !costs_a_load(&beside));
+        assert_eq!(telling(&[&beside, &refused]), Some(&refused));
+        assert_eq!(telling(&[&refused, &beside]), Some(&refused));
+        let plain = "cancelled".to_string();
+        assert_eq!(telling(&[&beside, &plain]), Some(&beside));
+        assert_eq!(telling(&[]), None);
+    }
 
     #[test]
     fn only_a_named_failure_closes_as_usual() {
@@ -211,6 +315,60 @@ mod tests {
             let placed = Failed::from(located("lane 2 verify step at 7", failed.clone().into()));
             assert_eq!((placed.to_string(), placed.closed_as_usual().is_ok()), (told, usual));
         }
+    }
+
+    /// A session names a refused route word by a type, which gives the card back, but not the session.
+    #[test]
+    fn a_refused_route_word_closes_as_usual_by_its_type_alone() {
+        #[derive(Debug)]
+        struct Refusal;
+        impl Display for Refusal {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("MME negotiation fault 4: [\n    core 0")
+            }
+        }
+        impl std::error::Error for Refusal {}
+        let failed = sorted::<Refusal>(Refusal.into());
+        assert!(failed.to_string().contains("not finite") && failed.to_string().ends_with("(MME negotiation fault 4)"));
+        assert!(tells_refused_route(&format!("lane 2: {failed}")) && !tells_refused_route(&Refusal.to_string()));
+        // (however often its place is added)
+        let placed = Failed::from(located("lane 2", located("step at 7", failed.clone().into())));
+        assert_eq!(placed.to_string(), format!("lane 2: step at 7: {failed}"));
+        let read = failed.clone().reading(512).at("lane 2").reading(1024);
+        assert_eq!((refused_rows(&read.to_string()), refused_rows(&placed.to_string())), (Some(512), None));
+        for f in [failed, placed, read] {
+            assert_eq!(f.closed_as_usual(), Ok(Left::Refused));
+        }
+        assert_eq!(Failed::from("completion timeout").reading(512).to_string(), "completion timeout");
+        // the same text without the type, and another type
+        for e in [Boxed::from(Refusal.to_string()), fmt::Error.into()] {
+            assert!(sorted::<Refusal>(e).closed_as_usual().is_err());
+        }
+        assert!(Failed::from(Boxed::from(Refusal)).closed_as_usual().is_err());
+        assert_eq!(Failed::step_refused("routing").closed_as_usual(), Ok(Left::Whole));
+
+        let look = |left: Left| left.verified(|| Err("DAG session tainted"));
+        assert_eq!((look(Left::Refused), look(Left::Whole)), (Ok(()), Err("DAG session tainted")));
+    }
+
+    #[test]
+    fn only_the_lane_whose_prompt_was_refused_is_told_its_rows() {
+        let step = format!("{REFUSED_ROUTE}, and the card refused it (fault 4)");
+        let why = format!("Direct batch: lane 13 prompt tile at 512: {step}{READING}700 positions of the prompt");
+        assert_eq!(told_to(13, &why), why);
+        assert!(refused_rows(&why) == Some(700) && costs_a_load(&why) && !tells_of_another(&why));
+        for lane in [0, 1, 3] {
+            let told = told_to(lane, &why);
+            assert!(tells_refused_route(&told) && tells_of_another(&told) && !costs_a_load(&told));
+            assert_eq!(refused_rows(&told), None);
+        }
+        // a step that lanes share, and any other failure
+        for why in [format!("lane 1 verify step at 7: {step}"), "lane 1 prompt tile at 7: completion timeout".into()] {
+            assert_eq!(told_to(0, &why), why);
+            assert_eq!(costs_a_load(&why), why.contains(REFUSED_ROUTE));
+        }
+        let report = Failed::step_refused("routing").to_string();
+        assert!(costs_a_load(&report) && !costs_a_load(&format!("{report}; {NOT_AGAIN}")) && !tells_refused_route(&report));
     }
 
     #[test]
@@ -240,23 +398,18 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_that_comes_back_before_a_whole_reply_keeps_the_card_closed() {
+    fn a_third_failure_within_half_an_hour_keeps_the_card_closed() {
         let first = Repeats::alone();
         // (a worker no request ended counts as nothing)
-        for (whole, failed, back) in [(false, true, true), (true, true, true), (false, false, true), (false, true, false), (true, true, true)] {
+        for (failed, back) in [(true, true), (false, true), (true, true), (false, true), (true, false), (false, true), (true, false)] {
             let mut worker = first.next();
-            if whole {
-                worker.whole();
-            }
             if failed {
-                worker.ended("step refused");
+                worker.ended(&format!("{REFUSED_ROUTE}; {LOADS_AGAIN}"));
                 worker.ended("closed worker");
             }
             let closed = worker.closed();
             assert_eq!(closed.is_none(), back, "{closed:?}");
-            assert!(closed.is_none_or(|why| why.contains("step refused") && why.contains("not loaded again")));
+            assert!(closed.is_none_or(|why| why.contains(REFUSED_ROUTE) && why.contains("not loaded again") && !tells_refused_route(&why) && !why.contains(LOADS_AGAIN)));
         }
-        let of = |model: &str| Repeats::of(Path::new(model)).failing;
-        assert!(Arc::ptr_eq(&of("/a"), &of("/a")) && !Arc::ptr_eq(&of("/a"), &of("/b")));
     }
 }

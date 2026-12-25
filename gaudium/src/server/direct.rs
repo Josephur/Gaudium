@@ -7,7 +7,9 @@ use std::path::PathBuf;
 mod aliases;
 #[cfg(test)]
 pub(super) use aliases::Route;
-pub(super) use aliases::{admit, family_of, lanes_widths};
+pub(super) use aliases::{admit, family_of, lanes_widths, plan, settings, Refusal};
+#[cfg(test)]
+pub(super) use aliases::select_for_tests;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 pub(super) use aliases::{leave_out_images, planned_routes, prepare, routes_of};
 pub use aliases::{run_alias_server, run_routed_server, DirectAliases};
@@ -151,6 +153,7 @@ fn shared(flag: &str) -> bool {
             | "--verbose"
             | "--idle-park"
             | "--exit-on-card-fault"
+            | "--stop-limit"
             | "--api-key"
             | "--loop-guard"
             | "--response-store"
@@ -466,7 +469,7 @@ pub fn run_dspine_server(
         "--q3-direct" | "--q3-direct-nic" | "--prefix-cache" | "--draft-model" | "--draft-k" | "--draft-fp8"
         | "--fp8-act" | "--fp8-cache" | "--cache-dir" | "--vision-host" | "--vision-host-mb"
         | "--model-vision" | "--vision-max-patches" | "--vision-max-tokens"
-        | "--embeddings" | "--embed-batch" | "--pooling"
+        | "--embeddings" | "--embed-batch" | "--pooling" | "--turn-prefill"
     )){
         return Err(format!("--serve --q3-direct does not support {flag}"))
     }
@@ -474,7 +477,7 @@ pub fn run_dspine_server(
         return Err("--serve --q3-direct needs one Qwen3, Qwen3.6 or Qwen3.8 model".into())
     };
     if !crate::engine::qwen3::direct_context_supported(cfg.max_ctx) || cfg.parallel!=1 || cfg.card_queue.is_some()||cfg.mock_engine.is_some()||
-        cfg.turn_prefill||cfg.ghost_drafts||cfg.per_model.iter().any(|(key,o)|{
+        cfg.ghost_drafts||cfg.per_model.iter().any(|(key,o)|{
             key!=&model.id||o.own_mtp||o.parallel.is_some_and(|v|v!=1)||o.max_ctx.is_some_and(|v|v!=cfg.max_ctx)
         }){
         return Err("--serve --q3-direct requires an external lease, a context that is a multiple of 4096 up to 262144, and one lane".into())

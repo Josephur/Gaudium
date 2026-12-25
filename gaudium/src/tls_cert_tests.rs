@@ -1,7 +1,6 @@
 //! Tests of `gaudium --make-cert` (`tls_cert.rs`): the files, their modes and names, the refusals
 //! to overwrite, the authority's limits, and TLS with the certificate it makes. Each test works in
-//! its own directory under the system temp directory and needs the system's OpenSSL 3; without it
-//! the test says so and passes.
+//! its own directory under the system temp directory and needs the system's OpenSSL 3.
 
 use super::*;
 use crate::tls::{TlsClient, TlsServer};
@@ -29,14 +28,8 @@ fn temp_dir() -> TempDir {
     )))
 }
 
-fn available() -> bool {
-    match crypto() {
-        Ok(_) => true,
-        Err(e) => {
-            eprintln!("skipped: {e}");
-            false
-        }
-    }
+fn require_crypto() {
+    crypto().unwrap_or_else(|e| panic!("Certificate tests require OpenSSL 3 (libcrypto.so.3): {e}"));
 }
 
 fn opts(dir: &Path, names: &str) -> MakeCertOptions {
@@ -60,17 +53,9 @@ fn bytes(dir: &Path) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// `openssl x509 -noout -text` of a certificate file, when the `openssl` command is here: a
-/// second reading of the certificate, by another program.
-fn openssl_text(path: &Path) -> Option<String> {
-    let out = Command::new("openssl")
-        .args(["x509", "-noout", "-text", "-in"])
-        .arg(path)
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+/// Read the certificate independently with the openssl command.
+fn openssl_text(path: &Path) -> String {
+    crate::tls::test_util::openssl(Command::new("openssl").args(["x509", "-noout", "-text", "-in"]).arg(path))
 }
 
 fn server_covers(dir: &Path, name: &str) -> bool {
@@ -151,9 +136,7 @@ fn name_constraints_cover_the_names_and_the_local_ranges() {
 
 #[test]
 fn a_first_run_makes_the_authority_and_the_server_files() {
-    if !available() {
-        return;
-    }
+    require_crypto();
     let t = temp_dir();
     let r = make_cert(&opts(&t.0, "gaudium.example.lan,192.168.7.20,fd00::7")).unwrap();
     assert!(r.made_ca && !r.replaced_server);
@@ -209,29 +192,22 @@ fn a_first_run_makes_the_authority_and_the_server_files() {
         "{}",
         r.ca.subject
     );
-    // read again by the openssl command, when there is one
-    if let Some(text) = openssl_text(&t.0.join(SERVER_CERT)) {
-        assert!(text.contains("DNS:localhost"), "{text}");
-        assert!(text.contains("DNS:gaudium.example.lan"), "{text}");
-        assert!(text.contains("IP Address:127.0.0.1"), "{text}");
-        assert!(text.contains("IP Address:192.168.7.20"), "{text}");
-        assert!(text.contains("TLS Web Server Authentication"), "{text}");
-        assert!(text.contains("CA:FALSE"), "{text}");
-    } else {
-        eprintln!("the openssl command is not here: second reading skipped");
-    }
-    if let Some(text) = openssl_text(&t.0.join(CA_CERT)) {
-        assert!(text.contains("CA:TRUE"), "{text}");
-        assert!(text.contains("Name Constraints: critical"), "{text}");
-        assert!(text.contains("DNS:gaudium.example.lan"), "{text}");
-    }
+    let text = openssl_text(&t.0.join(SERVER_CERT));
+    assert!(text.contains("DNS:localhost"), "{text}");
+    assert!(text.contains("DNS:gaudium.example.lan"), "{text}");
+    assert!(text.contains("IP Address:127.0.0.1"), "{text}");
+    assert!(text.contains("IP Address:192.168.7.20"), "{text}");
+    assert!(text.contains("TLS Web Server Authentication"), "{text}");
+    assert!(text.contains("CA:FALSE"), "{text}");
+    let text = openssl_text(&t.0.join(CA_CERT));
+    assert!(text.contains("CA:TRUE"), "{text}");
+    assert!(text.contains("Name Constraints: critical"), "{text}");
+    assert!(text.contains("DNS:gaudium.example.lan"), "{text}");
 }
 
 #[test]
 fn existing_files_are_never_overwritten_without_the_flag() {
-    if !available() {
-        return;
-    }
+    require_crypto();
     let t = temp_dir();
     make_cert(&opts(&t.0, "gaudium.example.lan")).unwrap();
     let before = bytes(&t.0);
@@ -262,9 +238,7 @@ fn existing_files_are_never_overwritten_without_the_flag() {
 
 #[test]
 fn half_an_authority_is_refused() {
-    if !available() {
-        return;
-    }
+    require_crypto();
     let t = temp_dir();
     make_cert(&opts(&t.0, "gaudium.example.lan")).unwrap();
     for f in [CA_KEY, SERVER_CERT, SERVER_KEY] {
@@ -280,9 +254,7 @@ fn half_an_authority_is_refused() {
 
 #[test]
 fn a_reused_authority_signs_only_inside_its_constraints() {
-    if !available() {
-        return;
-    }
+    require_crypto();
     let t = temp_dir();
     make_cert(&opts(&t.0, "gaudium.example.lan")).unwrap();
     let before = bytes(&t.0);
@@ -304,9 +276,7 @@ fn a_reused_authority_signs_only_inside_its_constraints() {
 
 #[test]
 fn the_server_certificate_never_outlives_its_authority() {
-    if !available() {
-        return;
-    }
+    require_crypto();
     let t = temp_dir();
     let mut o = opts(&t.0, "gaudium.example.lan");
     o.ca_days = 10;
@@ -397,9 +367,7 @@ fn echo(
 
 #[test]
 fn clients_that_trust_the_authority_accept_the_server() {
-    if !available() {
-        return;
-    }
+    require_crypto();
     let t = temp_dir();
     make_cert(&opts(&t.0, "gaudium.example.lan")).unwrap();
     let server = || TlsServer::new(&t.0.join(SERVER_CERT), &t.0.join(SERVER_KEY)).unwrap();
@@ -427,9 +395,7 @@ fn clients_that_trust_the_authority_accept_the_server() {
 
 #[test]
 fn a_run_that_fails_while_putting_files_in_place_leaves_the_directory_as_it_was() {
-    if !available() {
-        return;
-    }
+    require_crypto();
     let fail_at = |p: Option<PathBuf>| FAIL_COMMIT.with(|f| *f.borrow_mut() = p);
     let names_in = |dir: &Path| {
         let mut v: Vec<String> = fs::read_dir(dir)

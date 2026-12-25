@@ -141,7 +141,7 @@ impl Worker {
         });
         let (reply, next) = result.map_err(|e| format!("Direct embedding protocol: {e}"))?;
         self.state = next;
-        let (batches, embeddings) = reply.inspect(|_| self.repeats.whole())?;
+        let (batches, embeddings) = reply?;
         Ok(EmbedReport { embeddings, prompt_tokens: tokens, elapsed_ms: begin.elapsed().as_secs_f64() * 1e3, batches })
     }
 }

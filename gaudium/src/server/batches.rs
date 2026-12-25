@@ -908,6 +908,11 @@ struct Hook {
 }
 
 impl Hook {
+    /// The stop of the server cut its reply: the next start of the server runs it again.
+    fn ended_by_stop(&self) -> bool {
+        self.entry.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|e| e.ended_by_stop())
+    }
+
     fn stop(&self) {
         let e = self.entry.lock().unwrap_or_else(|e| e.into_inner());
         self.stopped.store(true, Ordering::SeqCst);
@@ -1108,7 +1113,9 @@ fn run_job(state: &Arc<AppState>, store: &BatchStore, job: &Job) -> JobEnd {
     match (answer, stop) {
         (_, Some(Stop::Cancel)) => JobEnd::Canceled,
         (_, Some(Stop::Preempt)) => JobEnd::GiveBack,
-        _ if hook.deferred.load(Ordering::SeqCst) => JobEnd::GiveBack,
+        _ if hook.deferred.load(Ordering::SeqCst) || hook.ended_by_stop() => JobEnd::GiveBack,
+        // (refused before it had a reply: the next start of the server runs it)
+        (Ok((503 | 529, _)), None) if state.fault_exit.stopping().is_some() => JobEnd::GiveBack,
         (Ok((status, body)), None) => JobEnd::Answered { status, body },
         (Err(_), None) => JobEnd::Answered { status: 500, body: jq("the request's handler panicked").into_bytes() },
     }

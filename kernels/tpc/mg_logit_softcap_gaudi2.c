@@ -9,6 +9,8 @@
 // those columns are written. N and first multiples of 256 (V = 202240 padded).
 // Columns >= vocab (if vocab > 0) are written as -1000.0 bf16 (finite and strictly below -cap)
 // so on-card top-K kernels cannot select a padding slot.
+// Non-finite values (NaN or +/-Inf) in valid columns < vocab always output quiet NaN (0x7FC0) so
+// direct_row_list / host readers catch them instead of EXPD's v_f32_max_b(-87) turning them into +cap.
 // index space {N / 256, T}. scalars: mult_bits, cap_bits, vocab, first.
 #define RBF(a, b) ({ float128 _p; _p.v1 = (a); _p.v2 = (b); v_convert_bf16_to_f32_all_b(v_convert_f32_to_bf16_all_b(_p)); })
 #define QUOT(x_) ({ float64 _x = (x_); float64 _q = _x * rc; float64 _e = v_f32_mac_b(_q, ncap, _x, 0, 1, 0); v_f32_mac_b(_e, rc, _q, 0, 1, 0); })
@@ -35,28 +37,38 @@ void main(tensor x, tensor y, int mult_bits, int cap_bits, int vocab, int first)
     const float mult = *(float*)&mult_bits;
     const float cap = *(float*)&cap_bits;
     const float64 rc = 1.0f / cap, ncap = -cap;
-    const int64 lane = (int64)read_lane_id_4b_b();
-    const int64 lane2 = lane + lane;
     for (int b = idx[0]; b < idx[0] + isz[0]; ++b)
     for (int t = idx[1]; t < idx[1] + isz[1]; ++t) {
         const int from = b * 256, col0 = first + from;
         int5 c = {from, t, 0, 0, 0};
         const float128 x0 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, x)); c[0] += 128;
         const float128 x1 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, x));
-        const float128 m0 = RBF(x0.v1 * mult, x0.v2 * mult), m1 = RBF(x1.v1 * mult, x1.v2 * mult);
+        float128 p0; p0.v1 = x0.v1 * mult; p0.v2 = x0.v2 * mult;
+        float128 p1; p1.v1 = x1.v1 * mult; p1.v2 = x1.v2 * mult;
+        const bfloat128 mb0 = v_convert_f32_to_bf16_all_b(p0), mb1 = v_convert_f32_to_bf16_all_b(p1);
+        const bool128 nf0 = v_i16_cmp_eq_b(v_i16_and_b(*(const short128*)&mb0, (short)0x7F80), (short)0x7F80);
+        const bool128 nf1 = v_i16_cmp_eq_b(v_i16_and_b(*(const short128*)&mb1, (short)0x7F80), (short)0x7F80);
+        const float128 m0 = v_convert_bf16_to_f32_all_b(mb0), m1 = v_convert_bf16_to_f32_all_b(mb1);
         const float128 d0 = RBF(QUOT(m0.v1), QUOT(m0.v2)), d1 = RBF(QUOT(m1.v1), QUOT(m1.v2));
         const float128 h0 = RBF(TANH(d0.v1), TANH(d0.v2)), h1 = RBF(TANH(d1.v1), TANH(d1.v2));
         float128 o0; o0.v1 = h0.v1 * cap; o0.v2 = h0.v2 * cap;
         float128 o1; o1.v1 = h1.v1 * cap; o1.v2 = h1.v2 * cap;
+        bfloat128 raw0 = v_convert_f32_to_bf16_all_b(o0), raw1 = v_convert_f32_to_bf16_all_b(o1);
+        short128 r0 = v_i16_mov_vb((short)0x7FC0, 0, *(const short128*)&raw0, nf0);
+        short128 r1 = v_i16_mov_vb((short)0x7FC0, 0, *(const short128*)&raw1, nf1);
+        bfloat128 y0 = *(const bfloat128*)&r0, y1 = *(const bfloat128*)&r1;
         if (vocab > 0 && col0 + 256 > vocab) {
-            const int64 c0e = lane2 + col0;
-            o0.v1 = v_f32_sel_less_i32_b(c0e, vocab, o0.v1, -1000.0f);
-            o0.v2 = v_f32_sel_less_i32_b(c0e + 1, vocab, o0.v2, -1000.0f);
-            o1.v1 = v_f32_sel_less_i32_b(c0e + 128, vocab, o1.v1, -1000.0f);
-            o1.v2 = v_f32_sel_less_i32_b(c0e + 129, vocab, o1.v2, -1000.0f);
+            const ushort128 lane16 = read_lane_id_2b_b();
+            const short128 pad_b = (short)0xC47A; // -1000.0 bf16
+            const bfloat128 pad = *(const bfloat128*)&pad_b;
+            const int rem0 = vocab - col0;
+            const int n0 = rem0 < 0 ? 0 : (rem0 > 128 ? 128 : rem0);
+            const int n1 = rem0 < 128 ? 0 : (rem0 > 256 ? 128 : rem0 - 128);
+            y0 = v_bf16_sel_less_u16_b(lane16, (unsigned short)n0, y0, pad);
+            y1 = v_bf16_sel_less_u16_b(lane16, (unsigned short)n1, y1, pad);
         }
         int5 oc = {col0, t, 0, 0, 0};
-        v_bf16_st_tnsr(oc, y, v_convert_f32_to_bf16_all_b(o0)); oc[0] += 128;
-        v_bf16_st_tnsr(oc, y, v_convert_f32_to_bf16_all_b(o1));
+        v_bf16_st_tnsr(oc, y, y0); oc[0] += 128;
+        v_bf16_st_tnsr(oc, y, y1);
     }
 }

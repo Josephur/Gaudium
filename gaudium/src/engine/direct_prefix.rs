@@ -28,9 +28,10 @@
 //! only prepares the copies (at load: nothing is prepared or allocated per request) and runs them.
 use super::direct_files::{self, Disk};
 use super::direct_host::{SavedRows, HostSide};
+use super::insight::direct::InPlace;
 use super::qwen3::host_tier::Share;
 use super::qwen3::park_tier::{self, HbmCopyStats, ParkPlan, ParkReport, ParkSite, ParkTier, SlotLayout};
-use super::qwen3::prefix_cache::{ImageId, Plan, PrefixCache, PrefixStats};
+use super::qwen3::prefix_cache::{ImageId, Plan, PrefixCache, PrefixStats, Reuse};
 use g2cf_exec::{
     arena::{Span, CACHE_LINE},
     packets::{
@@ -143,6 +144,16 @@ pub(super) fn as_many<S, T>(
         }
     }
     Ok((out, None))
+}
+
+/// Whether a program failed only for want of shared command pages, by the text of its error: no free run
+/// of pages at all, or a fused program that did not compile into the largest free run the session offered
+/// (the SDK plans into a smaller run and reports the overflow as a packet length; planning changes no
+/// session state). The caller says before such an error how many `pages available)` there were.
+pub(super) fn short_of_pages(e: &str) -> bool {
+    e.contains(&PacketError::CommandSpace.to_string())
+        || e.contains("insufficient contiguous Compact MME table pages")
+        || (e.contains("pages available)") && e.contains("invalid packet length or count"))
 }
 
 pub(super) fn release(session: &mut DagSession, programs: impl IntoIterator<Item = PreparedDag>) -> Result<()> {
@@ -352,6 +363,8 @@ pub(super) struct Snapshots {
     stepped: Option<Instant>,
     /// The request reads its prompt from this row on, since then.
     reading: Option<(u64, Instant)>,
+    /// Rows of the request's prompt came from host memory, a parking slot or the disk.
+    came: bool,
 }
 
 /// Rows an engine only ever appends (full-attention K/V). Each cache is `chunks` chunks of one
@@ -1064,10 +1077,11 @@ pub(super) fn block_captures(plan: &Plan, tile: u64, from: u64, to: u64, eligibl
 }
 
 /// The next position behind row `pos` that `plan` keeps in tiles of `tile` rows: a prompt block
-/// that ends past it loses it ([`block_captures`]).
-// TODO(rusty-bends-overhaul): no position of the plan lies strictly between `pos` and the result.
+/// that ends past it loses it ([`block_captures`]). A plan with [`Plan::stops`] ends one there too.
+// TODO(rusty-bends-overhaul): no position and no stop of the plan lies strictly between `pos` and the
+// result.
 pub(super) fn next_capture(plan: &Plan, tile: u64, pos: u64) -> Option<u64> {
-    plan.captures.iter().filter_map(|&(k, _)| k.checked_mul(tile.max(1))).filter(|&at| at > pos).min()
+    plan.captures.iter().filter_map(|&(k, _)| k.checked_mul(tile.max(1))).filter(|&at| at > pos).chain((plan.stops > 0).then(|| (pos + 1).next_multiple_of(plan.stops))).min()
 }
 
 /// The row at which a prompt has the state of the kept position `p`, where no prompt tile ends inside
@@ -1102,7 +1116,7 @@ fn chunk_sizes(rows: &Rows) -> Result<Vec<u64>> {
 impl Snapshots {
     /// No reuse.
     pub(super) fn off() -> Self {
-        Self { table: PrefixCache::off(), slots: Vec::new(), places: Vec::new(), pool: None, live: Vec::new(), park: None, host: None, disk: None, reach: 0, share: Share::default(), stepped: None, reading: None }
+        Self { table: PrefixCache::off(), slots: Vec::new(), places: Vec::new(), pool: None, live: Vec::new(), park: None, host: None, disk: None, reach: 0, share: Share::default(), stepped: None, reading: None, came: false }
     }
 
     #[cfg(test)]
@@ -1153,7 +1167,7 @@ impl Snapshots {
             table.keep_first(slots.len() as u64);
         }
         let places = (0..slots.len() as u64).map(|i| pool.subspan(i * bytes, bytes)).collect::<std::result::Result<_, _>>()?;
-        Ok(Self { table, slots, places, pool: None, live: live.spans().to_vec(), park: None, host: None, disk: None, reach: 0, share: Share::default(), stepped: None, reading: None })
+        Ok(Self { table, slots, places, pool: None, live: live.spans().to_vec(), park: None, host: None, disk: None, reach: 0, share: Share::default(), stepped: None, reading: None, came: false })
     }
 
     /// Add host memory behind the kept positions, within the budget the server gave this worker
@@ -1206,11 +1220,13 @@ impl Snapshots {
     /// prompt from row `resume` on, has read it up to `rows`, and has ended.
     pub(super) fn host_started(&mut self, resume: u64) {
         self.reading = Some((resume, Instant::now()));
-        self.host.iter_mut().for_each(|h| h.started(resume));
+        let ahead = self.table.reads_ahead();
+        self.host.iter_mut().for_each(|h| h.started(resume, ahead));
     }
 
     pub(super) fn host_read(&mut self, rows: u64) {
-        if let (Some((from, began)), Some(disk)) = (self.reading.take(), &self.disk) {
+        // (the speed is that of the blocks requests are read in)
+        if let (Some((from, began)), Some(disk), false) = (self.reading.take(), &self.disk, self.table.reads_ahead()) {
             disk.read(from, rows, began.elapsed());
         }
         self.host.iter_mut().for_each(|h| h.read(rows));
@@ -1336,12 +1352,16 @@ impl Snapshots {
         session: &mut DagSession,
         prompt: &[i32],
         images: &[ImageId],
-        wanted: bool,
+        reuse: Reuse,
         may_park: bool,
         guard: Guard,
     ) -> Result<Option<(u64, u64)>> {
-        let leaving = self.disk.as_ref().filter(|_| may_park).and_then(|d| d.leaving(&self.table, prompt, images));
-        let brought = self.unpark_to(session, prompt, images, wanted, may_park, guard)?;
+        if reuse == Reuse::Asked {
+            self.table.drop_ahead();
+        }
+        let leaving = self.disk.as_ref().filter(|_| may_park && reuse != Reuse::Ahead).and_then(|d| d.leaving(&self.table, prompt, images));
+        let brought = self.unpark_to(session, prompt, images, reuse, may_park, guard)?;
+        self.came = brought.is_some();
         if let Some(disk) = &self.disk {
             disk.left(leaving);
         }
@@ -1353,14 +1373,17 @@ impl Snapshots {
         session: &mut DagSession,
         prompt: &[i32],
         images: &[ImageId],
-        wanted: bool,
+        reuse: Reuse,
         may_park: bool,
         guard: Guard,
     ) -> Result<Option<(u64, u64)>> {
+        // TODO(rusty-bends-overhaul): a prompt that is read ahead takes no parking slot, and goes on from
+        // nothing but what is on the card.
+        let (ahead, wanted) = (reuse == Reuse::Ahead, reuse.keeps());
         let Self { table, slots, park, host, reach, .. } = self;
         let mut offer = 0;
         if let Some(p) = park.as_mut() {
-            if may_park {
+            if may_park && !ahead {
                 let (tier, mut site) = p.site(session, table, slots, None, guard);
                 offer = tier.begin_request(&mut site, prompt, images, wanted, false)?;
             } else {
@@ -1426,6 +1449,7 @@ impl Snapshots {
         match copied {
             Ok(line) => {
                 self.table.restore_done(rows / tile);
+                self.came = true;
                 eprintln!("[gaudium] saved prompts: {line}");
                 Ok(Some((rows + 1, rows + 1)))
             }
@@ -1449,21 +1473,22 @@ impl Snapshots {
         session: &mut DagSession,
         prompt: &[i32],
         images: &[ImageId],
-        wanted: bool,
+        reuse: impl Into<Reuse>,
         guard: Guard,
     ) -> Result<Plan> {
+        let reuse = reuse.into();
         if self.slots.is_empty() {
             return Ok(Plan::default());
         }
-        let mut restored = self.unpark(session, prompt, images, wanted, true, guard)?;
-        if wanted && self.disk.is_some() {
+        let mut restored = self.unpark(session, prompt, images, reuse, true, guard)?;
+        if reuse.keeps() && self.disk.is_some() {
             let own = match restored {
                 Some(_) => self.table.kept_rows(),
                 None => self.table.peek(prompt, images, true, false).resume,
             };
             restored = self.restore_saved(session, prompt, images, own, guard)?.or(restored);
         }
-        self.begin_from(session, prompt, images, wanted, restored, guard)
+        self.begin_from(session, prompt, images, reuse, restored, guard)
     }
 
     /// [`Self::begin`] after what came back from a parking slot or the disk (`restored`).
@@ -1472,14 +1497,15 @@ impl Snapshots {
         session: &mut DagSession,
         prompt: &[i32],
         images: &[ImageId],
-        wanted: bool,
+        reuse: impl Into<Reuse>,
         restored: Option<(u64, u64)>,
         guard: Guard,
     ) -> Result<Plan> {
-        let mut plan = self.table.plan_from(prompt, images, wanted, false, restored);
+        let reuse = reuse.into();
+        let mut plan = self.table.plan_from(prompt, images, reuse, false, restored);
         if plan.resume >= prompt.len() as u64
             || (plan.resume > 0) != plan.resume_slot.is_some()
-            || plan.resume > 0 && (!wanted || plan.resume >= plan.lcp)
+            || plan.resume > 0 && (!reuse.wanted() || plan.resume >= plan.lcp)
         {
             return Err("invalid Direct prefix match".into());
         }
@@ -1491,6 +1517,11 @@ impl Snapshots {
         self.host_started(plan.resume);
         self.stepped = None;
         Ok(plan)
+    }
+
+    /// How many of the `rows` rows the request goes on from lay in the caches before it.
+    pub(super) fn in_place(&self, rows: u64) -> InPlace {
+        InPlace::of(rows, self.came)
     }
 
     /// The prompt is drained up to `rows`: keep the state there if the plan asks for it.
@@ -1594,6 +1625,23 @@ mod tests {
         let broken = |_: &mut Pages, i| if i == 2 { Err("the card is lost".into()) } else { Ok(()) };
         assert!(as_many(&mut Pages(9), 4, broken).is_err());
         assert!(as_many(&mut Pages(9), 2, broken).is_ok());
+    }
+
+    #[test]
+    fn a_want_of_command_pages_is_told_from_other_failures() {
+        let full = PacketError::CommandSpace;
+        assert!(short_of_pages(&format!("a lane's own context prep: {full}")));
+        assert!(short_of_pages("(812 pages available): invalid packet length or count"));
+        assert!(!short_of_pages("invalid packet length or count") && !short_of_pages("the card is lost"));
+    }
+
+    #[test]
+    fn a_plan_with_stops_ends_a_block_at_each_of_them() {
+        let mut plan = Plan { captures: vec![(6, 0), (9, 1)], ..Plan::default() };
+        let next = |plan: &Plan, pos| next_capture(plan, 256, pos);
+        assert_eq!([0, 1535, 1536, 2304].map(|pos| next(&plan, pos)), [Some(1536), Some(1536), Some(2304), None]);
+        plan.stops = 512;
+        assert_eq!([0, 100, 512, 1535, 1536, 2048, 2304].map(|pos| next(&plan, pos)), [512, 512, 1024, 1536, 2048, 2304, 2560].map(Some));
     }
 
     // The count, asked or default, gives way to the context, down to none; a plan that
@@ -1940,6 +1988,10 @@ mod tests {
         tier: ParkTier,
         dev: Dev,
         seed: u64,
+        /// The rows of the last prompt as the context radar summed them up, by address.
+        summed: Vec<u64>,
+        /// How many of these served a later request.
+        served: usize,
     }
 
     impl Engine {
@@ -1985,6 +2037,8 @@ mod tests {
                     copies: 0,
                 },
                 seed: 0x9e37_79b9_7f4a_7c15,
+                summed: Vec::new(),
+                served: 0,
             }
         }
 
@@ -2012,6 +2066,7 @@ mod tests {
                 Err(_) => {
                     // `Snapshots::failed`
                     self.table.request_end(false, 0);
+                    self.summed.clear();
                     return None;
                 }
             };
@@ -2023,7 +2078,13 @@ mod tests {
             if let Some(s) = plan.resume_slot {
                 self.dev.take(s);
             }
+            // the summaries that stay are those of the rows there are now
+            self.summed.truncate(InPlace::of(plan.resume, restored.is_some()).rows() as usize);
+            assert_eq!(self.summed, self.dev.rows[..self.summed.len()], "summaries behind a resume at {resume}");
+            self.served += self.summed.len();
+            self.summed.extend((self.summed.len()..cancel_at.map_or(n, |c| c.clamp(resume, n))).map(|p| row(prompt, p)));
             if self.dev.shape.block > 0 {
+                self.summed.clear();
                 return Some(self.blocks(prompt, &plan, gen, cancel_at));
             }
             // what the request takes over is what a prefill from scratch writes
@@ -2293,6 +2354,7 @@ mod tests {
                 assert!(s.entries <= parked && s.evictions <= s.parks && s.restores <= s.parks + s.restores);
             }
             assert!(hits > 100 && (parked == 0 || restores > 10), "{hits} hits, {restores} restores");
+            assert!(shape.block > 0 || e.served > 0, "no request kept a summary");
         }
     }
 

@@ -55,8 +55,9 @@ last is the first to go, whole, with one line at load. No part that is left out 
 
 1. The 64-row prompt tile, then the widest tile, each with its attention in place, the copies of its
    state and the drafter behind it.
-2. With several lanes: the steps of 4 rows and of 1 row for a lane that writes alone. Then the 32-row
-   tile (one lane: 128 or 32 rows) and the lanes' own steps of 8 and 2 rows.
+2. With several lanes: the step of 4 rows for a lane that writes alone, then the shared step of 2 rows a
+   lane where one of 4 rows is loaded too, then the step of 1 row for a lane that writes alone. Then the
+   32-row tile (one lane: 128 or 32 rows) and the lanes' own steps of 8 and 2 rows.
 3. With one lane: the kept positions, the reply steps for the first 65,536 positions, the prompt block,
    the reply steps for longer fronts of the context, then those that read the first positions in place.
 4. The shorter forms of the widest tile's attention.
@@ -68,7 +69,7 @@ A sum with a value that is not finite is not finite, even where that value has t
 - The attention of a reply step copies the values its rows picked, and leaves the rest of its place as it is. In a step that lanes share, attentions of different lanes never have the same place. After every reply step the host looks at the scores of each row whose greedy token is 0, padding rows and idle lanes included. If they are not finite, it clears the places before the next step. A step without token 0 costs nothing.
 - Prompt tiles read whole chunks of the K/V rows. After a tile with scores that are not finite, or a step of a lane that writes alone, the rows are cleared before the next prompt. With several lanes, that is the area where prompts are read, with what the drafter keeps there.
 - With several lanes, a lane that got such a row is offered to nobody: no other request, shelf, host memory or file takes its rows or kept positions, and another prompt that starts the same is read anew. Its rows, state and drafter are cleared at once if it has no request, or else before its next one starts.
-- The scores are the only check. The expert routing does not look for such values. A NaN before it was seen to stop the step with a fault of the card: the model then closes for every lane. Other bit patterns may pass. A key that is not finite gets the weight 0 in a reply step, which leaves no trace in the scores.
+- The scores are the only check. The expert routing does not look for such values. Behind a NaN it names no expert of the model, and the card refuses that route word. The requests of that step then end with an error, on every lane, and nothing of the step is used: no token, no saved prompt. The model closes, and the next request loads it again, at most twice within 30 minutes. After that the card stays closed until the server starts again. This holds for every model with routed experts. Other bit patterns may pass. A key that is not finite gets the weight 0 in a reply step, which leaves no trace in the scores.
 - A request whose row has such scores ends alone with an error, with one lane and with several. The other lanes are not affected.
 
 ## Measurements of the option before the chunked recurrence

@@ -20,7 +20,8 @@ Checks, in one browser session:
 1. the page loads and the composer names the model;
 2. the **Engine & Model** dialog keeps unavailable options visible, refuses an unknown model path, and
    asks before discarding an edit;
-3. the built-in `get_datetime` call waits for approval, runs on **Run**, and the mock's next reply quotes its result;
+3. the built-in `get_datetime` call waits for approval (three days by the page's clock), runs on **Run**, and
+   the mock's next reply quotes its result;
 4. after turning the built-in tool off and reloading, **New chat** opens an empty chat;
 5. a message is answered: the reply's Markdown is rendered (heading, list, code block) and its reasoning
    block, closed once the reply ends, shows the reasoning when opened;
@@ -30,20 +31,27 @@ Checks, in one browser session:
 9. after a reload both chats are listed and open with their messages;
 10. the **Engine & Model** dialog switches to the second model (`<model>-alt`, a second alias of the same
     checkpoint): the server's engine holds it, the composer names it, and a new chat with it is answered;
-11. the Direct observatory replays its recorded hardware captures without a card;
-12. no script error or `console.error` on the page.
+11. every chat request the page sent, the one with the tool's result too, names the local day on which its chat
+    began (`gaudium_date`);
+12. with the page's clock moved on, a chat keeps that day over midnight and a reload and takes a new one after
+    12 hours without a message, the same for a message, a regenerated reply, an edit, a summary and every count;
+13. the Direct observatory replays its recorded hardware captures without a card;
+14. no script error or `console.error` on the page.
 
 A failed check saves a screenshot; the scratch directory (server log, screenshots) is kept when a check
 fails or with `--keep`. Exit status 0 when every check passed.
 
 ## The model screen (no binary, no model, no card)
 
-`node ui/e2e/setup.mjs` runs the page against a small stand-in server of its own, in about 15 s. It can load
-slowly, start loads of somebody else and go away behind a 502. It checks, for an address that may change
+`node ui/e2e/setup.mjs` runs the page against a small stand-in server of its own, in about 30 s. It can load
+slowly, start loads of somebody else, go away behind a 502 and restart as the real one does: first every request
+gets 503 "the server is stopping", then the port is closed, then the next server answers. It checks, for an address that may change
 the server and for one that may not: no choice in **Engine & Model** posts anything but reads or changes the
 engine; the set context and the model's maximum are two numbers; the screen closes during a load and the
-header follows it; a load started elsewhere is named as such; the button offers no second load of what runs;
-an outage keeps the choice and ends by itself. `--shots <folder>` keeps pictures of the states.
+header follows it; every format is on the screen, a grey one says why and is never chosen, and a choice restarts
+the server once; a load started elsewhere is named as such; the button offers no second load of what runs;
+an outage keeps the choice and ends by itself; a stop of about five minutes (with the pauses of the page sped up)
+is waited for, and the screen says what the server waits for. `--shots <folder>` keeps pictures of the states.
 
 ## The microphone recorder (needs an audio model on the card)
 

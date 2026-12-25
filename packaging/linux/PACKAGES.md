@@ -41,7 +41,7 @@ After an SDK upgrade, run `gaudium-build-kernels` again and clear the recipe cac
 Only one process may open the card at a time: stop the service cleanly (`systemctl stop gaudium`)
 before running anything else on it. Never `kill -9` (`SIGKILL`) or `docker rm -f` an active
 card-holding process: interrupting `habanalabs` teardown can wedge a task in uninterruptible `D`
-state holding `/dev/accel/accel*` until reboot (`gaudium.service` sets `TimeoutStopSec=300` for
+state holding `/dev/accel/accel*` until reboot (`gaudium.service` sets `TimeoutStopSec=360` for
 clean drainage, and `gaudium --doctor` / startup preflight detects wedged `D`-state holders).
 
 ## Host prerequisites & tuning

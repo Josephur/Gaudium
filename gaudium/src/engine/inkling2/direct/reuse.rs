@@ -16,7 +16,7 @@ use crate::engine::direct_host::{LaneRows, SavedRows};
 use crate::engine::direct_prefix::{self, Compact, Kept, Rows, Snapshots};
 use crate::engine::inkling2::IkDims;
 use crate::engine::qwen3::park_tier::ParkReport;
-use crate::engine::qwen3::prefix_cache::{ImageId, Plan as Reused, PrefixCache, PrefixStats};
+use crate::engine::qwen3::prefix_cache::{ImageId, Plan as Reused, PrefixCache, PrefixStats, Reuse};
 use crate::engine::EngineConfig;
 use crate::prompt_store::{Config, Key, Store, FLAG_DIR};
 use g2cf_exec::arena::{Arena, Span};
@@ -50,6 +50,8 @@ pub(super) struct State {
     /// Rows of a group of a file: part of every load's interval.
     group: u64,
     rows: Rows,
+    /// The caches of `rows` whose rows hold every head of a position ([`plan::heads_in_a_row`]).
+    wide: Vec<Span>,
     heads: u64,
     block: u64,
     interval: u64,
@@ -63,20 +65,24 @@ impl State {
     // TODO(rusty-bends-overhaul): the live spans and the append-only caches are every K/V and
     // history buffer of the plan, each in exactly one of the two.
     pub(super) fn of(d: &IkDims, plan: &Plan, at: &BTreeMap<String, Span>, place: Option<Place>) -> Result<Self> {
-        let (mut live, mut caches) = (vec![], vec![]);
+        let (mut live, mut caches, mut wide) = (vec![], vec![], vec![]);
         for name in plan.buffers.keys().filter(|n| plan::of(n).0 == place) {
             let to = match class(d, name) {
                 Class::Cache | Class::Park => &mut caches,
                 Class::Ring => &mut live,
                 Class::Weight | Class::Act | Class::Kept => continue,
             };
-            to.push(*at.get(name).ok_or_else(|| format!("{WHAT}: {name} has no place"))?);
+            let span = *at.get(name).ok_or_else(|| format!("{WHAT}: {name} has no place"))?;
+            to.push(span);
+            if plan::heads_in_a_row(name) {
+                wide.push(span);
+            }
         }
         let named = live.clone();
         live.sort_by_key(|s| s.address());
         let held = if let Some(Place::Shelf(_)) = place { plan.keep.rows } else { plan.max_ctx };
         let rows = Rows { caches, chunks: plan::chunks(d, held), chunk_rows: d.chunk, compact: None };
-        Ok(Self { live, named, group: interval(d, MIN_TILE), rows, heads: d.nkv, block: block(d), interval: interval(d, plan.tile), fp8_experts: d.fp8_banks, drafter: d.drafter.is_some() })
+        Ok(Self { live, named, group: interval(d, MIN_TILE), rows, wide, heads: d.nkv, block: block(d), interval: interval(d, plan.tile), fp8_experts: d.fp8_banks, drafter: d.drafter.is_some() })
     }
 
     /// The state before the card is opened: the sizes are the load's, the addresses are not.
@@ -108,7 +114,7 @@ impl State {
 
     /// What host memory saves of a lane with this state, whose kept positions are `slots`.
     pub(super) fn lane_rows(&self, slots: &[Span]) -> Result<LaneRows> {
-        Ok(LaneRows { rows: vec![self.saved()?], first: vec![], slots: slots.iter().map(|&s| self.copied(s)).collect::<Result<_>>()? })
+        Ok(LaneRows { rows: self.saved()?.into(), first: vec![], slots: slots.iter().map(|&s| self.copied(s)).collect::<Result<_>>()? })
     }
 
     /// Bytes of one kept position.
@@ -122,11 +128,14 @@ impl State {
         direct_prefix::plan_kept(WHAT, cfg, &self.rows, self.interval, self.each(), base, card)
     }
 
-    /// The append-only rows as host memory holds them.
-    fn saved(&self) -> Result<SavedRows> {
+    /// The append-only rows as host memory holds them: those of the caches that keep each head's by
+    /// themselves, and those of the others.
+    // TODO(rusty-bends-overhaul): the two hold every append-only cache once.
+    fn saved(&self) -> Result<[SavedRows; 2]> {
         let (chunk, _) = self.rows.chunk_bytes().map_err(|e| e.to_string())?;
-        let rows = self.heads * self.rows.chunk_rows;
-        Ok(SavedRows { caches: self.rows.caches.clone(), chunk_rows: self.rows.chunk_rows, heads: self.heads, row_bytes: chunk / rows, block: self.block })
+        let (wide, own): (Vec<Span>, Vec<Span>) = self.rows.caches.iter().partition(|c| self.wide.contains(c));
+        let part = |caches, heads| SavedRows { caches, chunk_rows: self.rows.chunk_rows, heads, row_bytes: chunk / (heads * self.rows.chunk_rows), block: self.block };
+        Ok([part(own, self.heads), part(wide, 1)])
     }
 
     /// The table of kept positions and the copies behind it, prepared at load. `hbm`: the load's
@@ -139,7 +148,7 @@ impl State {
             if let Some(plan) = kept.park {
                 s = s.with_parking(session, self.rows.clone(), &live, plan, guard)?;
             }
-            Ok(s.with_host(session, &[self.saved()?], &[hbm], guard)?.saving_behind(self.interval))
+            Ok(s.with_host(session, &self.saved()?, &[hbm], guard)?.saving_behind(self.interval))
         };
         made().map_err(|e| format!("{WHAT} prompt reuse: {e}"))
     }
@@ -149,7 +158,7 @@ impl State {
     // TODO(rusty-bends-overhaul): loads of one checkpoint and tile write the same bytes for a prompt,
     // whatever their contexts.
     pub(super) fn contents(&self) -> Result<Contents> {
-        Ok(Contents { rows: vec![self.saved()?], group: self.group, state: self.named.clone(), drafter: Vec::new() })
+        Ok(Contents { rows: self.saved()?.into(), group: self.group, state: self.named.clone(), drafter: Vec::new() })
     }
 
     /// [`Self::contents`] of a lane that host memory saves as `lane`.
@@ -176,7 +185,7 @@ impl State {
 
     /// The files of a load with one lane or several, which write the same bytes for a prompt.
     pub(super) fn store(&self, store: &Config, of: &Contents, cfg: &EngineConfig, plan: &Plan) -> std::result::Result<Store, Box<dyn std::error::Error>> {
-        let mut key = direct_files::identity("Inkling 2 Direct 1", &cfg.kernels_dir, &["GAUDIUM_DIRECT_", "GAUDIUM_IK_"], &cfg.model_dir)?;
+        let mut key = direct_files::identity("Inkling 2 Direct 2", &cfg.kernels_dir, &["GAUDIUM_DIRECT_", "GAUDIUM_IK_"], &cfg.model_dir)?;
         key.extend([
             ("prompt tiles", format!("{} rows, positions {} apart", plan.tile, self.interval)),
             ("weights", if self.fp8_experts { "BF16, FP8 experts" } else { "as the checkpoint stores them" }.into()),
@@ -185,6 +194,13 @@ impl State {
             ("layout", of.layout()),
         ]);
         Ok(Store::new(store, Key(key)))
+    }
+}
+
+fn tile_end(plan: &Reused, interval: u64, from: u64, len: u64) -> u64 {
+    match direct_prefix::next_capture(plan, interval, from) {
+        Some(at) if plan.stops > 0 => at.min(len),
+        _ => len,
     }
 }
 
@@ -208,16 +224,27 @@ impl Prompts {
 
     /// A request with this prompt starts: its state is on the card up to row `resume` of the
     /// result, where its first tile starts. `marks`: what its rows hold beside the tokens, the mark of the
-    /// dose first, then the pictures'. `wanted`: it may start from an earlier prompt.
-    pub(super) fn admit(&mut self, session: &mut DagSession, prompt: &[i32], marks: Vec<ImageId>, wanted: bool, guard: Guard) -> Result<Reused> {
+    /// dose first, then the pictures'. `reuse`: whether it may start from an earlier prompt.
+    pub(super) fn admit(&mut self, session: &mut DagSession, prompt: &[i32], marks: Vec<ImageId>, reuse: Reuse, guard: Guard) -> Result<Reused> {
         // (a request that ended without a word may have left half a state)
         self.dropped();
-        let plan = self.kept.begin(session, prompt, &marks, wanted, guard).map_err(|e| {
+        let plan = self.kept.begin(session, prompt, &marks, reuse, guard).map_err(|e| {
             self.kept.failed();
             format!("{WHAT}: start from a kept prompt: {e}")
         })?;
         self.reading = Some((prompt.to_vec(), marks, plan.clone()));
         Ok(plan)
+    }
+
+    /// Where the tile that starts at row `from` ends at the latest: at the prompt's end, or, for one that is
+    /// read ahead, at the next row a request may stop it at.
+    // TODO(rusty-bends-overhaul): no tile of a prompt that is read ahead has more than `AHEAD_BLOCK` rows,
+    // and every other prompt is read in the tiles it always was.
+    pub(super) fn tile_end(&self, from: u64, len: u64) -> u64 {
+        match &self.reading {
+            Some((_, _, plan)) => tile_end(plan, self.interval, from, len),
+            None => len,
+        }
     }
 
     /// The tile of the rows `from .. to` is drained: keeps the state behind it where that is due.
@@ -302,8 +329,7 @@ mod tests {
 
     fn load(max_ctx: u64, tile: u64) -> (IkDims, Plan, State) {
         let fmts = (0..24).map(|l| if l % 6 == 5 { IkExpertFmt::W8 } else { IkExpertFmt::W4 }).collect();
-        let mut d = IkDims::from_spec(&mini(), MAX_TILE).unwrap().with_routed(true, fmts).with_pieces();
-        d.chunk = plan::chunk_rows(&d, max_ctx);
+        let d = IkDims::from_spec(&mini(), MAX_TILE).unwrap().with_routed(true, fmts).with_pieces();
         let p = plan::build(&d, max_ctx, tile).unwrap();
         let s = State::planned(&d, &p).unwrap();
         (d, p, s)
@@ -316,10 +342,12 @@ mod tests {
             assert_eq!(s.each(), p.rings);
             assert_eq!(s.rows.caches.iter().map(|c| c.bytes()).sum::<u64>(), p.kv);
             assert!(s.live.iter().enumerate().all(|(i, a)| s.live[i + 1..].iter().chain(&s.rows.caches).all(|b| !a.overlaps(*b))));
-            // a row of a cache is one of each K/V head, 128 BF16 channels wide
-            let rows = s.saved().unwrap();
-            assert_eq!((rows.heads, rows.row_bytes, rows.block), (d.nkv, 256, 128));
-            rows.layout(s.interval).unwrap();
+            // a row of a key cache is one of each K/V head, 128 BF16 channels wide, and one of a value
+            // cache holds all of them
+            let [keys, values] = s.saved().unwrap();
+            assert_eq!((keys.heads, keys.row_bytes, keys.block), (d.nkv, 256, 128));
+            assert_eq!((values.heads, values.row_bytes, values.block), (1, 256 * d.nkv, 128));
+            assert_eq!([keys, values].map(|p| (p.caches.len(), p.layout(s.interval).unwrap())).map(|p| p.0), [s.rows.caches.len() / 2; 2]);
         }
     }
 
@@ -336,6 +364,33 @@ mod tests {
             (names, sizes, s.contents().unwrap().layout())
         };
         assert_eq!(of(4 * IK_CHUNK), of(256 * IK_CHUNK));
+    }
+
+    /// A prompt that is read ahead gives way behind 512 rows at most, in the tiles of a load that reads 1,024
+    /// at once too, and its tiles end at the positions it keeps. Every other prompt is read as ever.
+    #[test]
+    fn a_prompt_read_ahead_stops_every_512_rows() {
+        for (max_ctx, tile) in [(4 * IK_CHUNK, MAX_TILE), (4 * IK_CHUNK, MIN_TILE), (256 * IK_CHUNK, MAX_TILE)] {
+            let (d, p, s) = load(max_ctx, tile);
+            let bucket = |end: u64| crate::engine::inkling2::step_bucket(end.div_ceil(d.chunk), plan::chunks(&d, max_ctx));
+            for len in [300u64, 1_024, 1_025, 5_000, 7_777] {
+                for reuse in [Reuse::Ahead, Reuse::Keep, Reuse::Asked] {
+                    let prompt: Vec<i32> = (0..len as i32).collect();
+                    let plan = PrefixCache::new(s.interval, 3, 0, true, max_ctx).plan(&prompt, &[], reuse, false);
+                    let (mut pos, mut ends, mut widest_read) = (0, Vec::new(), 0);
+                    while pos < len {
+                        let widest = plan::tile_rows(&d, p.tile, max_ctx, pos, &bucket);
+                        let end = tile_end(&plan, s.interval, pos, len);
+                        let rows = plan::tile_at(end - pos, widest, max_ctx - pos).0;
+                        (pos, widest_read) = (pos + rows, widest_read.max(rows));
+                        ends.push(pos);
+                    }
+                    assert!(plan.captures.iter().all(|c| ends.contains(&(c.0 * s.interval))), "{ends:?} without {:?}", plan.captures);
+                    let most = if reuse == Reuse::Ahead { p.tile.min(512) } else { p.tile };
+                    assert_eq!(widest_read, most.min(len), "{reuse:?}, {len} rows in tiles of {}", p.tile);
+                }
+            }
+        }
     }
 
     /// Every kept position is the end of a tile of a cold read of any prompt that goes past it, and

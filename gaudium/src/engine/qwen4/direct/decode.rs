@@ -15,14 +15,14 @@ use super::{
     weights,
 };
 use crate::{
-    engine::{direct_calibrate::Calibration, direct_close::{self, Failed, Teardown}, direct_experts::routes::opened, direct_plans::{made_of, Plans}, fp8_graph::WeightPrecision, EngineConfig, GenEngine, GenParams, GenReport},
+    engine::{direct_calibrate::Calibration, direct_close::{self, Failed, Left, Teardown}, direct_experts::{reports::{self, Counters}, routes::opened}, direct_plans::{made_of, Plans}, fp8_graph::WeightPrecision, EngineConfig, GenEngine, GenParams, GenReport},
     live_report::ProfileHandle,
     model_spec::ModelSpec,
     safetensors::SafetensorsStore,
     synapse::profiler::ProfileWindow,
     vision::{PreparedImage, VisionSpec, VisionReport},
 };
-use crate::engine::direct_vit::qwen_vl::{self, Site};
+use crate::engine::direct_vit::qwen_vl::{self, Early, Site};
 use crate::verified::VisDevice;
 use g2cf_exec::{
     arena::{Arena, SRAM_BYTES},
@@ -149,6 +149,11 @@ pub(super) fn vision_site(cfg: &EngineConfig, spec: &ModelSpec) -> Reply<Option<
     Ok(Some((vs, site)))
 }
 
+/// The encoder of [`vision_site`], as far as it is loaded before the card is opened.
+pub(super) fn early_vision(site: Option<(VisionSpec, Site)>, store: &SafetensorsStore) -> Reply<Option<(VisionSpec, Early)>> {
+    Ok(site.map(|(vs, site)| site.early(store, &vs).map(|early| (vs, early))).transpose()?)
+}
+
 /// Validates `--steer` for single-lane Qwen4 Direct before opening the card.
 pub(super) fn validate_steer(
     cfg: &EngineConfig,
@@ -156,12 +161,13 @@ pub(super) fn validate_steer(
     calibrating: bool,
 ) -> Reply<Option<crate::engine::direct_steer::SteerPlan>> {
     let rw = super::super::graphs::hc_stream_width(spec);
+    let lanes = u32::try_from(cfg.lanes.max(1)).map_err(|_| "invalid steering lane count")?;
     crate::engine::direct_steer::SteerPlan::validate(
         cfg.steer_file.as_ref(),
         rw,
         rw,
         spec.n_layers as usize,
-        1,
+        lanes,
         1,
         &cfg.kernels_dir,
         calibrating,
@@ -169,6 +175,8 @@ pub(super) fn validate_steer(
 }
 
 struct Load {
+    /// Standalone JSONL uses the live verifier with a requested prompt tile size.
+    batch: Option<super::multi::batch::WidePrompt>,
     vision: Option<(VisionSpec, Site)>,
     remote: Option<Arc<super::worker::Remote>>,
     taps: Option<DirectPlan>,
@@ -323,7 +331,15 @@ pub fn load_with_profile(
     readout: Option<&Path>,
     nic: Option<&Path>,
 ) -> Reply<Box<dyn GenEngine>> {
-    load_with_transport(cfg, h6, resume, options, readout, nic, None)
+    load_with_transport(cfg, h6, resume, options, readout, nic, Client::Local)
+}
+
+/// A JSONL command is local, but it selects firmware like a load of several
+/// lanes. Its staged profile does not request the diagnostic one-row engine.
+pub(super) enum Client {
+    Local,
+    Worker(Arc<super::worker::Remote>),
+    Batch(super::multi::batch::WidePrompt),
 }
 
 pub(super) fn load_with_transport(
@@ -333,8 +349,13 @@ pub(super) fn load_with_transport(
     options: super::Options,
     readout: Option<&Path>,
     nic: Option<&Path>,
-    remote: Option<Arc<super::worker::Remote>>,
+    client: Client,
 ) -> Reply<Box<dyn GenEngine>> {
+    let (remote, batch) = match client {
+        Client::Local => (None, None),
+        Client::Worker(remote) => (Some(remote), None),
+        Client::Batch(width) => (None, Some(width)),
+    };
     let synchronous = remote.is_some();
     // TODO(rusty-bends-overhaul): a calibration measures an ordinary BF16 load that keeps no prompt.
     let calib = Calibration::of(cfg, !matches!(cfg.precision, WeightPrecision::Bf16 | WeightPrecision::Auto))?;
@@ -419,7 +440,19 @@ pub(super) fn load_with_transport(
     let (tx, started) = mpsc::sync_channel(1);
     let teardown = cfg.teardown_err.clone().unwrap_or_default();
     let stats = cache::Stats::default();
+    let mut options = options;
+    use super::multi::batch::{firmware, Firmware};
+    let nic = match batch.map(|_| firmware()).transpose()? {
+        Some(Firmware::Staged(path)) => Some(path),
+        Some(Firmware::Compact) => {
+            options.reader = Reader::Compact;
+            None
+        }
+        Some(Firmware::Reports) => None,
+        None => nic.map(Path::to_owned),
+    };
     let load = Load {
+        batch,
         vision: site,
         remote,
         taps,
@@ -429,7 +462,7 @@ pub(super) fn load_with_transport(
         stats: stats.clone(),
         teardown: teardown.clone(),
         model: cfg.model_dir.clone(),
-        nic: nic.map(Path::to_owned),
+        nic,
         readout: readout.map(Path::to_owned),
         kernels: cfg.kernels_dir.clone(),
         verbose: cfg.verbose,
@@ -898,7 +931,7 @@ impl Reader {
 
     // TODO(rusty-bends-overhaul): Only one reader can own each drained
     // snapshot. Explicit G2R1 modes never retry or fall back on failure.
-    pub(super) fn configure(self, session: &mut DagSession, verbose: bool) -> Result<()> {
+    pub(super) fn configure(self, session: &mut DagSession, lease: &Lease, verbose: bool) -> Result<Counters> {
         match self {
             Self::Compact => {
                 configure_readback(|enable| session.set_parallel_mme_readback(enable), verbose)?
@@ -909,10 +942,10 @@ impl Reader {
             }
             Self::G2r1Reports => {
                 session.set_parallel_mme_readback(false)?;
-                session.set_mme_completion_reports(true)?;
+                return Counters::start(session, || Ok(lease.before_program()?));
             }
         }
-        Ok(())
+        Ok(Counters::default())
     }
 }
 
@@ -1009,6 +1042,7 @@ fn run(
         .take(H6_BYTES + 1)
         .read_to_end(&mut bytes)?;
     let coefficients = Coefficients::verify(H6_VERSION, &bytes)?;
+    super::host::check_resident_host(&plan, &spec, crate::engine::direct_load::packing::load_threads())?;
     let (_exclusive, lease) = Lease::acquire_for(None)?;
     let layout = cache::Layout::new(&plan, load.prefix_slots)?;
     let nic_bytes = load.taps.as_ref().map_or(0, DirectPlan::hbm_bytes);
@@ -1028,7 +1062,7 @@ fn run(
     let mut taps = None;
     let outcome = (|| -> Result<()> {
         lease.verify()?;
-        load.options.reader.configure(&mut session, load.verbose)?;
+        let mut on = load.options.reader.configure(&mut session, &lease, load.verbose)?;
         if token {
             configure_token(&mut session, load.verbose)?;
         }
@@ -1157,7 +1191,12 @@ fn run(
         if let Err(e) = owner.ple.start_direct_ram(load.ple_tier, load.ple_prefix_reserve) {
             eprintln!("[gaudium] PLE background RAM loader not started: {e}");
         }
+        let mut left = Left::Whole;
         for (idx, request) in requests.into_iter().enumerate() {
+            // (a schedule that streams its programs needs the reports)
+            if !load.options.streamed() {
+                on.before_step(&mut session)?;
+            }
             let ple_before = owner.ple.direct_stats();
             let done = owner.generate(
                 &mut session,
@@ -1192,22 +1231,26 @@ fn run(
                         let _ = request.reply.send(Ok(Event::Rejected(err.to_string())));
                         continue;
                     }
-                    let _ = request.reply.send(Err(err.to_string()));
-                    Failed::from(err).closed_as_usual()?;
+                    let failed = Failed::from(err);
+                    let _ = request.reply.send(Err(failed.to_string()));
+                    left = failed.closed_as_usual()?;
                     break;
                 }
             }
         }
-        owner.verify_environment(&mut session)?;
-        cache.verify(&mut session)?;
-        owner.programs.verify(&mut session)
+        left.verified(|| {
+            owner.verify_environment(&mut session)?;
+            cache.verify(&mut session)?;
+            owner.programs.verify(&mut session)
+        })
     })();
     live.set_phase("closing", "releasing Direct-SCAL");
+    let looked = reports::last_look(&mut session);
     let outcome = match taps.map(|t| t.close(None)).transpose() {
         Ok(_) => outcome,
         Err(e) => Err(direct_close::keep_closed(&load.teardown, format!("Direct NIC close: {e}")).into()),
     };
-    if let Err(e) = session.close() {
+    if let Err(e) = reports::end(session, looked) {
         // The load can fail before there is an Engine to drop. In either
         // case the server must suppress further card acquisition on failure.
         let reason = match outcome {
@@ -1432,7 +1475,7 @@ fn direct_model_memory_matches_the_resident_allocation() {
     let report = memory_plan(&plan, config, cache::Layout::default(), 0, 0).unwrap();
     assert_eq!(
         report.totals(),
-        [70_069_836_416, 96_993_280, 292_847_744, 384, 54_309_760]
+        [70_069_846_656, 96_993_280, 292_847_744, 384, 54_311_808]
     );
     config.hbm_bytes = plan.storage.bytes() - 1;
     assert!(memory_plan(&plan, config, cache::Layout::default(), 0, 0).is_err());

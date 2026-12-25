@@ -6,7 +6,7 @@
 //! request and [`Taps::stage`] per drained step, and closes before its
 //! session. Which unit is read, the NIC workspace, staging, scoring and frame
 //! delivery are decided here from the description and the process options.
-use super::{lanes::Shape, observer, Delivery, DirectPlan, DirectStep, DirectTaps, VerifiedArcs, View};
+use super::{lanes::Shape, observer, Delivery, DirectPlan, DirectStep, DirectTaps, InPlace, VerifiedArcs, View};
 use crate::core::kv_cache;
 use crate::engine::direct_trace::take_reports;
 use crate::engine::insight::TapModel;
@@ -337,13 +337,12 @@ impl Taps {
         self.active.observer.take()
     }
 
-    /// A request starts on `lane`. `retained` rows of its KV prefix were kept
-    /// in place by the owner, so their key summaries stay valid.
+    /// A request starts on `lane`. The key summaries of the rows `retained` in place stay valid.
     pub(crate) fn begin(
         &mut self,
         lane: usize,
         tap: Option<InsightTap>,
-        retained: u64,
+        retained: InPlace,
     ) -> Result<(), String> {
         self.active.begin_with_keys(lane, tap, retained)
     }
@@ -418,7 +417,7 @@ impl OneLane {
     // come back from another place.
     pub(crate) fn begin(&mut self, tap: Option<InsightTap>, prompt: usize) -> Result<(), String> {
         let Some(taps) = &mut self.0 else { return Ok(()) };
-        taps.begin(0, tap, 0)?;
+        taps.begin(0, tap, InPlace::default())?;
         taps.run(prompt);
         Ok(())
     }

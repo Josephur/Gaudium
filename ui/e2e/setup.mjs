@@ -23,13 +23,32 @@ if (!arg('address')) {
   const codes = await Promise.all([run('local'), run('public')]);
   process.exit(codes.some(Boolean) ? 1 : 0);
 }
-const READS = ['setup', 'management', 'heads', 'context_limits'];
+const READS = ['setup', 'management', 'heads', 'context_limits', 'load_options'];
 const profile = (id, more) => ({ id, path: `/models/${id}`, drafter: 'dflash2', draftPath: `/models/${id}-draft`, direct: true, embedding: false, fusion: false,
-  taps: 7, disabled: 0, context: 262144, contextMax: 262144, modelMax: 262144, slots: 1, ...more });
+  taps: 7, disabled: 0, context: 262144, contextMax: 262144, modelMax: 262144, slots: 1, formats: { weights: id.includes('FP8') ? 'fp8' : 'bf16', values: 'bf16' },
+  formatsLabel: 'BF16 cache', formatsChanged: false, formatsLost: null, ...more });
 const profiles = [profile('Alpha-12B-Direct'), profile('Glimmer-30B', { contextMax: 1048576, modelMax: 1048576 }),
-  profile('Glimmer-30B-FP8', { contextMax: 1048576, modelMax: 1048576 }), profile('Glimmer-30B-Long', { direct: false, drafter: '' })];
+  profile('Glimmer-30B-FP8', { contextMax: 1048576, modelMax: 1048576 }), profile('Glimmer-30B-Long', { direct: false, drafter: '', formats: null, formatsLabel: null })];
+// What a model can be loaded in, as the server describes it: weights that belong to two served names, values that can be FP8 only
+// beside FP8 weights, one format that is not built and one that is not possible.
+function describe(p, asked) {
+  const now = asked || p.formats, twin = profiles.some((x) => x.id === p.id.replace('-FP8', '') + '-FP8');
+  const to = (weights, values) => ({ state: 'ok', why: null, also: values === now.values ? [] : ['values ' + values.toUpperCase()], formats: { weights, values },
+    entry: twin ? p.id.replace('-FP8', '') + (weights === 'fp8' ? '-FP8' : '') : p.id });
+  const grey = (state, why, issue) => ({ state, why, issue });
+  const bytes = (now.weights === 'fp8' ? 40 : 70) * 2 ** 30;
+  return { id: p.id, formats: now, set: p.formats, changed: false, label: `${now.weights.toUpperCase()} weights, ${now.values.toUpperCase()} values`, limit: 95 * 2 ** 30,
+    plan: { bytes, refused: null, images: null }, untested: now.values === 'fp8' ? 'No card run of this combination is on record for this model family.' : null,
+    parts: [{ key: 'weights', label: 'Weights', note: 'The matrices of the layers.', value: now.weights, options: [
+      { value: 'bf16', label: 'BF16', detail: '', ...to('bf16', 'bf16') },
+      { value: 'fp8', label: 'FP8', detail: '', ...(twin ? to('fp8', now.values) : grey('never', 'FP8 needs a table of scales, and it is not on this machine.')) },
+      { value: 'low', label: 'Low-bit file', detail: '', ...grey('later', 'It runs on the old engine only.', 447) }] },
+    { key: 'values', label: 'Cache: values', value: now.values, options: [
+      { value: 'bf16', label: 'BF16', detail: '', ...to(now.weights, 'bf16') },
+      { value: 'fp8', label: 'FP8', detail: '', ...(now.weights === 'fp8' ? { ...to('fp8', 'fp8'), also: [] } : grey('later', 'FP8 values need FP8 weights so far.', 447)) }] }] };
+}
 
-const s = { trusted: true, away: false, state: 'ready', resident: profiles[0].id, target: '', load: null, posts: [], timer: null, streams: new Set() };
+const s = { trusted: true, instance: 1, away: false, state: 'ready', resident: profiles[0].id, target: '', load: null, posts: [], timer: null, streams: new Set(), stops: null, asked: 0, long: 0 };
 const engine = () => ({ type: 'engine', available: true, mock: true, state: s.state, resident: s.resident, switching_to: s.target || null, state_for_s: 1,
   load: s.load && { ...s.load, at: undefined, for_s: Math.round((Date.now() - s.load.at) / 1000) },
   models: profiles.map((p) => ({ id: p.id, state: 'parked', resident: s.state === 'ready' && p.id === s.resident, precision: p.id.includes('FP8') ? 'fp8' : 'bf16', n_ctx: p.context })) });
@@ -44,10 +63,28 @@ function begin(model, by, client, ms) {
 let loadMs = 2500;
 function goAway(on) { s.away = on; if (on) { for (const r of s.streams) r.destroy(); s.streams.clear(); } }
 
+// A restart as the server does it: it says that it stops, for a while or until it was asked `s.long` times; then the port is closed; then
+// the next one is there.
+async function restart(change) {
+  s.asked = 0; s.stops = { at: Date.now(), asks: s.long }; s.long = 0;
+  for (let i = 0; s.stops.asks ? s.asked < s.stops.asks : i < 12; i++) await sleep(100);
+  const { port } = server.address();
+  s.stops = null; s.streams.clear(); server.closeAllConnections(); await new Promise((ok) => { server.close(ok); server.closeAllConnections(); });
+  await sleep(1200);
+  change(); s.instance++; s.state = 'parked'; await new Promise((ok) => server.listen(port, '127.0.0.1', ok));
+}
+
 const server = createServer(async (req, res) => {
   const path = new URL(req.url, 'http://x').pathname;
   const json = (body, code = 200) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
   const file = path === '/' ? 'index.html' : path.startsWith('/ui/') ? path.slice(4) || 'index.html' : '';
+  if (s.stops) {   // as the server stops (server/mod.rs): it still answers, /health says what it waits for, everything else is refused
+    if (path === '/gaudium/engine') s.asked++;
+    const waited = s.stops.asks ? Math.round(s.asked * 1.5) : Math.round((Date.now() - s.stops.at) / 1000);
+    return json(path === '/health' ? { status: 'stopping', reason: 'card_closing', waited_s: waited, limit_s: 320, error: { message: 'the server was asked to stop and waits until its worker has closed the card', type: 'server_error', code: 503 } }
+      : { error: { message: 'the server is stopping', type: 'server_error', code: 503 } }, 503);
+  }
+  if (path === '/health') return json({ status: 'ok' });
   if (s.away) { res.writeHead(502, { 'Content-Type': 'text/html' }); res.end('<html>502 Bad gateway</html>'); return; }
   if (file) {
     try {
@@ -66,10 +103,16 @@ const server = createServer(async (req, res) => {
   if (path === '/tokenize' || path === '/gaudium/count_tokens') return json({ tokens: [], n_prompt_tokens: 1 });
   s.posts.push([path, body.action || '', body.model || '']);
   if (path !== '/gaudium/engine') return json({ error: { message: 'unexpected' } }, 400);
-  if (body.action === 'setup') return json({ profiles, spareNic: 7, management: true, storage: true, instance: 1 });
+  if (body.action === 'setup') return json({ profiles, spareNic: 7, management: true, storage: true, instance: s.instance });
   if (READS.includes(body.action) && !s.trusted) return json({ error: { message: 'Not allowed from this address.' } }, 403);
   if (body.action === 'management') return json({ ok: true, folders: ['/models/new'] });
   if (body.action === 'heads') return json({ heads: [{ name: 'one.dfusion', current: false, steps: 3, active: true, readonly: false }] });
+  if (body.action === 'load_options') return json(describe(profiles.find((x) => x.id === body.id), body.formats));
+  if (body.action === 'set_formats') { // the server restarts with the choice
+    json({ restarting: true, notice: null });
+    restart(() => { if (s.refuse) s.refuse = false; else profiles.find((x) => x.id === body.id).formats = body.formats; });   // (`refuse`: once it cannot start with it)
+    return;
+  }
   if (body.action === 'context_limits') { const p = profiles.find((x) => x.id === body.id); return json({ id: p.id, step: 4096, model: p.contextMax, stops: [65536, 262144, p.contextMax], fits: 262144, planned: true, reason: 'more needs 120 GiB of 95 GiB' }); }
   if (body.action === 'load') {
     if (s.load && s.load.active) return json({ error: { message: 'Engine busy.' } }, 409);
@@ -98,6 +141,7 @@ try {
   const shut = async () => { await page.eval(`document.querySelector('.dlg-close').click()`); await page.until(`!document.querySelector('.setup')`, 'the screen to close', 2000); };
   const change = (sel, value) => page.eval(`{ const x = ${sel}; x.value = ${JSON.stringify(value)}; x.dispatchEvent(new Event('change', { bubbles:true })); }`);
   const NAME = `document.querySelector('.setup-grid select')`;
+  const FORMAT = (part, label) => `[...(document.querySelector('[aria-labelledby=format-${part}]')?.querySelectorAll('button') || [])].find((b) => b.querySelector('b').textContent === '${label}')`;
   const visit = async () => {
     await page.send('Page.navigate', { url: base + '/' });
     try { await page.until(`${PILL}.includes('card ready')`, 'the page'); } catch (e) { throw new Error([e.message, ...errors].join('\n')); }
@@ -113,8 +157,14 @@ try {
       ok(await page.eval(`${BUTTON}.disabled && ${BUTTON}.textContent === 'Running now'`), 'nothing to load at first');
       await change(NAME, 'Glimmer-30B');
       await page.until(`${BUTTON}.textContent.includes('Load Glimmer')`, 'the load button');
-      for (const [i, v] of [[1, 'FP8'], [1, 'BF16'], [2, 'Wave'], [2, 'Direct']]) await change(`document.querySelectorAll('.setup-grid select')[${i}]`, v);
-      await change(`document.querySelector('.setup-draft select')`, 'None'); await change(`document.querySelector('.setup-draft select')`, 'DFlash2');
+      if (lan) {
+        await page.until(`!!${FORMAT('weights', 'FP8')} && !document.querySelector('.formats[aria-busy=true]')`, 'the formats');
+        await page.eval(`${FORMAT('weights', 'FP8')}.click()`);
+        await page.until(`${FORMAT('weights', 'FP8')}.getAttribute('aria-checked') === 'true' && !document.querySelector('.formats[aria-busy=true]')`, 'the FP8 name of the model');
+        await page.eval(`${FORMAT('weights', 'BF16')}.click()`);
+        await page.until(`${FORMAT('weights', 'BF16')}.getAttribute('aria-checked') === 'true'`, 'back to BF16');
+      } else for (const v of ['FP8', 'BF16']) await change(`document.querySelectorAll('.setup-grid select')[2]`, v);
+      for (const v of ['Wave', 'Direct']) await change(`document.querySelectorAll('.setup-grid select')[1]`, v);
       await change(`document.querySelector('#path')`, '/models/Glimmer-30B-FP8');
       await page.eval(`document.querySelectorAll('.setup nav button')[1].click()`);
       await page.until(`!!document.querySelector('.setup-check input')`, 'the features');
@@ -156,12 +206,63 @@ try {
       begin(profiles[0].id, 'request', '', 2500);
       await page.until(`${T}.includes('Loading Alpha-12B-Direct') && ${T}.includes('not by this screen')`, 'who started it');
       await change(NAME, 'Glimmer-30B');
-      await page.until(`${BUTTON}.textContent === 'Load Glimmer next' && !${BUTTON}.disabled`, 'the offer to load next');
+      await page.until(`${BUTTON}.textContent === 'Load Glimmer-30B next' && !${BUTTON}.disabled`, 'the offer to load next');
       await shot(`${lan ? 'lan' : 'public'}-elsewhere`);
       await page.eval(`${BUTTON}.click()`);
       await page.until(`${T}.includes('The engine is busy with another load')`, 'the wait');
       await page.until(`${BUTTON}.textContent === 'Running now'`, 'the load after the wait');
       ok(s.resident === 'Glimmer-30B', s.resident);
+    });
+
+    if (lan) await check(`${where}: a context change says that formats which were not loaded are dropped`, async () => {
+      profiles[0].formatsLost = 'The drafter is gone.'; await visit(); await open(); await change(NAME, 'Alpha-12B');
+      await page.until(`${T}.includes('were not loaded: The drafter is gone.') && !document.querySelector('#setup-context').disabled`, 'the reason');
+      ok(!(await page.eval(T)).includes('are dropped with this change'), 'nothing is dropped yet');
+      await page.eval(`{ const x = document.querySelector('.setup-context input[type=range]'); x.value = x.min; x.dispatchEvent(new Event('input', { bubbles:true })); x.dispatchEvent(new Event('change', { bubbles:true })); }`);
+      await page.until(`${T}.includes('The formats chosen earlier are dropped with this change.')`, 'the warning');
+      profiles[0].formatsLost = null; await visit(); await open();
+    });
+
+    if (lan) await check(`${where}: every format is on the screen, grey ones say why, and a choice restarts the server once`, async () => {
+      const settled = `!document.querySelector('.formats[aria-busy=true]')`;
+      await change(NAME, 'Glimmer-30B'); await page.until(`!!${FORMAT('values', 'FP8')} && ${settled}`, 'the formats');
+      ok(await page.eval(`${FORMAT('values', 'FP8')}.textContent.includes('Not built yet') && ${FORMAT('values', 'FP8')}.textContent.includes('#447')`), 'open work is named with its issue');
+      await page.eval(`${FORMAT('values', 'FP8')}.click()`);
+      await page.until(`${T}.includes('FP8 values need FP8 weights so far. (issue #447)')`, 'the reason after a tap');
+      ok(await page.eval(`${FORMAT('values', 'FP8')}.getAttribute('aria-checked') === 'false' && ${BUTTON}.disabled`), 'a grey one is never chosen');
+      await page.eval(`${FORMAT('weights', 'FP8')}.click()`); await page.until(`${FORMAT('weights', 'FP8')}.getAttribute('aria-checked') === 'true' && ${settled}`, 'FP8 weights');
+      await page.eval(`${FORMAT('values', 'FP8')}.click()`); await page.until(`${FORMAT('values', 'FP8')}.getAttribute('aria-checked') === 'true' && ${settled}`, 'FP8 values');
+      const said = await page.eval(T);
+      ok(said.includes('Needs 40.0 GiB of card memory of the 95.0 GiB') && said.includes('No card run of this') && said.includes('New formats restart'), said.slice(0, 900));
+      await shot('lan-formats');
+      s.posts = [];
+      await page.until(`${BUTTON}.textContent === 'Restart and load' && !${BUTTON}.disabled`, 'the button'); await page.eval(`${BUTTON}.click()`);
+      await page.until(`${BUTTON}.textContent === 'Running now'`, 'the load after the restart');
+      ok(JSON.stringify(s.posts.filter(([, a]) => !READS.includes(a)).map(([, a, m]) => [a, m])) === '[["set_formats",""],["load","Glimmer-30B-FP8"]]', JSON.stringify(s.posts));
+      ok(profiles[2].formats.values === 'fp8', 'the choice arrived');
+      await page.until(settled, 'the formats after the restart'); await sleep(200); await page.until(settled, 'the formats after the restart');
+      await page.eval(`${FORMAT('values', 'BF16')}.click()`);
+      s.refuse = true; await page.until(`${BUTTON}.textContent === 'Restart and load' && !${BUTTON}.disabled`, 'the button again'); await page.eval(`${BUTTON}.click()`);
+      await page.until(`(document.querySelector('.setup-say')?.textContent || '').includes('could not start with these formats')`, 'that it failed');
+      ok(await page.eval(`(() => { const a = document.querySelector('.setup-say').getBoundingClientRect(), b = document.querySelector('.setup').closest('dialog,.dlg,.dlg-body')?.getBoundingClientRect() || { top: 0, bottom: innerHeight };
+        const x = document.elementFromPoint(a.left + 8, a.top + 8); return a.height > 0 && a.top >= b.top && a.bottom <= b.bottom + 1 && !!x?.closest('.setup-say'); })()`), 'the reason is in sight without scrolling');
+      await shot('lan-refused');
+    });
+    if (lan) await check(`${where}: a server that takes minutes to stop is waited for, and the screen says what it waits for`, async () => {
+      // (the pauses of the page run 50 times as fast from here on, and are added up: this is about five minutes of its time)
+      await page.eval(`{ const t = window.setTimeout; window.slept = 0; window.setTimeout = (f, ms, ...a) => t(f, ms >= 1000 ? (window.slept += ms, ms / 50) : ms, ...a); }`);
+      s.long = 200; s.posts = [];
+      await page.until(`${BUTTON}.textContent === 'Restart and load' && !${BUTTON}.disabled`, 'the button'); await page.eval(`${BUTTON}.click()`);
+      await page.until(`/The server was asked to stop and waits until its worker has closed the card\\. Glimmer-30B\\S* loads as soon as the next one is up\\.\\s*[1-9]\\d\\d s so far, at most 320 s/.test(document.querySelector('.setup-say')?.textContent || '')`, 'what the server waits for, after more than 100 s', 60000);
+      ok(await page.eval(`${BUTTON}.textContent === 'Waiting…' && !${T}.includes('It is restarting or down')`), 'the button waits, and nothing says that the server is down'); await shot('lan-stopping');
+      await page.until(`${BUTTON}.textContent === 'Running now'`, 'the load after the long stop', 60000);
+      ok(await page.eval('window.slept') > 240000, 'minutes: ' + await page.eval('window.slept'));
+      ok(!(await page.eval(T)).includes('was asked to stop'), 'the wait is over on the screen too');
+      ok(s.posts.filter(([, a]) => a === 'load').length === 1, JSON.stringify(s.posts)); ok(profiles[2].formats.values === 'bf16', 'the choice arrived');
+    });
+    else await check(`${where}: without the right to change it, the screen says what is loaded and why it is fixed`, async () => {
+      const said = await page.eval(T);
+      ok(said.includes('Loads BF16 cache.') && said.includes('formats cannot be changed over this address') && !(await page.eval(`!!document.querySelector('.formats')`)), said.slice(0, 600));
     });
 
     await check(`${where}: a 502 keeps the choice, is said in plain words and ends by itself`, async () => {

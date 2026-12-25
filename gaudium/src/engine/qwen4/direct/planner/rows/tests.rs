@@ -89,21 +89,21 @@ fn one_model_layout_serves_the_plain_row_and_every_width() {
     assert_eq!(
         sizes(|p| p.scratch_bytes),
         [
-            15_502_080,
-            38_217_984,
-            105_225_472,
-            325_768_448,
-            4_070_601_984,
-            9_986_661_760
+            15_522_560,
+            38_258_944,
+            105_307_392,
+            325_932_288,
+            4_071_257_344,
+            9_987_972_480
         ]
     );
     assert_eq!(
         sizes(|p| p.peak_bytes),
         [
             4_657_792,
-            9_307_648,
-            18_614_784,
-            37_229_312,
+            9_300_224,
+            18_600_192,
+            37_200_128,
             149_045_504,
             298_091_008
         ]
@@ -494,7 +494,7 @@ fn a_narrow_owner_reserves_narrow_gather_planes() {
     assert_eq!(wide.layout.gather_offset, eight.layout.gather_offset);
     assert_eq!(
         (wide.layout.bytes(), eight.layout.bytes(), eight.scratch_bytes),
-        (99_560_164_224, 97_064_553_344, 756_606_208)
+        (99_560_164_224, 97_064_553_344, 756_770_048)
     );
     // The eight-row slab and the model fit the card with 3.7 GiB to spare.
     assert!(eight.layout.bytes() + eight.scratch_bytes < (95 << 30) - (3 << 30));
@@ -516,7 +516,7 @@ fn rows_of_pictures_follow_their_tables_and_every_cursor_has_two_words() {
     let spec = spec_35b();
     let one = RowsPlan::build_ctx(&spec, 8, 8192).unwrap();
     let wide = RowsPlan::build_wide_prompt_ctx(&spec, 512, 8192).unwrap();
-    let lanes = RowsPlan::build_batched_ctx(&spec, 4, 8192).unwrap().beside(&one.layout).unwrap();
+    let lanes = RowsPlan::build_batched_ctx(&spec, 4, 8192).unwrap().beside(&one.layout, 4).unwrap();
     for (p, cursors) in [(&one, &["cursor"][..]), (&wide, &["cursor"]), (&lanes, &["s0_cursor", "s3_cursor"])] {
         let b = bind(p);
         for (name, own, more) in [("embed_table", 248_320 * TOKEN_ROW, PLACED_ROWS * TOKEN_ROW), ("rope_c", 8192 * ROPE_ROW, PLACED_SLOTS * ROPE_ROW), ("rope_s", 8192 * ROPE_ROW, PLACED_SLOTS * ROPE_ROW)] {
@@ -677,36 +677,50 @@ fn a_shared_step_binds_each_slot_to_its_lane() {
     let ctx = 2 * KV_CHUNK;
     let one = RowsPlan::build_replay_ctx(&spec, 64, ctx).unwrap().layout;
     for bad in [(2, 3), (3, 2), (1, 4), (32, 4), (128, 1)] {
-        assert!(RowsPlan::build_shared_ctx(&spec, bad.0, bad.1, ctx, &one).is_err(), "{bad:?}");
+        assert!(RowsPlan::build_shared_ctx(&spec, [bad.0; 2], bad.1, ctx, &one).is_err(), "{bad:?}");
+    }
+    for bad in [[4, 0], [4, 5]] {
+        assert!(RowsPlan::build_shared_ctx(&spec, bad, 1, ctx, &one).is_err(), "{bad:?}");
     }
     let own = one.own_bytes();
-    for (lanes, rows) in [(2, 1), (2, 4), (4, 1), (4, 2), (4, 4), (8, 4), (16, 4)] {
-        let shared = RowsPlan::build_shared_ctx(&spec, lanes, rows, ctx, &one).unwrap();
+    // (addresses alone: 64 lanes need more than a card has)
+    let all = Arena::hbm(MODEL, 1 << 40).unwrap().backing();
+    for (slots, lanes, rows) in [(2, 2, 1), (2, 2, 4), (4, 4, 1), (4, 4, 2), (4, 3, 4), (8, 8, 4), (8, 5, 2), (16, 16, 4), (16, 9, 4), (64, 33, 1), (64, 40, 1)] {
+        let shared = RowsPlan::build_shared_ctx(&spec, [slots, lanes], rows, ctx, &one).unwrap();
+        // (a slot without a lane has no memory)
+        assert_eq!((shared.rows, shared.lanes(), shared.layout.bytes()), (slots * rows, lanes, one.bytes() + (lanes - 1) * own));
+        assert_eq!(shared.gathering().len() as u64, 10 * lanes);
         // (its kernels, products and routes are those of a step the engine can lower)
         assert!(crate::engine::qwen4::direct::multi::route_bytes(&shared).unwrap() > 0);
         // the parts of the lanes, with other bytes between them
         let stride = own + 4 * CACHE_LINE;
-        let model = hbm().subspan(0, one.bytes() + lanes * stride).unwrap();
+        let model = all.subspan(0, one.bytes() + lanes * stride).unwrap();
         let parts = Parts::new(model.subspan(one.bytes(), (lanes - 1) * stride + own).unwrap(), lanes, own).unwrap();
         assert_eq!(parts.len(), lanes);
         let alone = RowsPlan::build_replay_ctx(&spec, rows, ctx).unwrap();
-        let scratch = hbm().subspan(SLAB, shared.scratch_bytes.max(alone.scratch_bytes)).unwrap();
-        let all = shared.bind_lanes(model, parts, scratch).unwrap();
+        let scratch = all.subspan(1 << 39, shared.scratch_bytes.max(alone.scratch_bytes)).unwrap();
+        let bound = shared.bind_lanes(model, parts, scratch).unwrap();
         let mut seen = vec![0; lanes as usize];
         for name in shared.sizes.keys() {
             let Some((j, rest)) = crate::core::lanes::slot_bound(name) else { continue };
+            if shared.idle(name) {
+                assert!(j as u64 >= lanes);
+                // (its scratch, which nothing uses, but no place among the caches)
+                assert!(bound.tensor(name, false).map_or(true, |at| !model.overlaps(at)), "{name}");
+                continue;
+            }
             let part = model.subspan(one.bytes() + j as u64 * stride, own).unwrap();
             assert_eq!(parts.get(j).unwrap(), part);
             if rest == "tokens" {
                 // (scratch in either step)
-                let at = all.tensor(name, false).unwrap();
+                let at = bound.tensor(name, false).unwrap();
                 assert!(at.bytes() == 4 * rows && at.overlaps(scratch) && !model.overlaps(at), "{name}");
-                assert!(shared.activations.iter().all(|(n, _)| n == name || !all.tensor(n, false).unwrap().overlaps(at)), "{name}");
+                assert!(shared.activations.iter().all(|(n, _)| n == name || !bound.tensor(n, false).unwrap().overlaps(at)), "{name}");
                 continue;
             }
             let lane = alone.bind_lane(model, part, scratch, None).unwrap();
             for odd in [false, true] {
-                assert_eq!(all.tensor(name, odd).unwrap(), lane.tensor(of_one_lane(rest), odd).unwrap(), "{name} {odd}");
+                assert_eq!(bound.tensor(name, odd).unwrap(), lane.tensor(of_one_lane(rest), odd).unwrap(), "{name} {odd}");
             }
             seen[j] += 1;
         }

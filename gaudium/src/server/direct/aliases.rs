@@ -380,7 +380,7 @@ fn validate_q4_batch(cfg: &Qwen3Config) -> Result<(), String> {
     if !drafter {
         return Err("the Qwen4 Direct batch drafts with DFlash2 only".into());
     }
-    validate_batch_common(&Qwen3Config { spec: None, vision_max_patches: 0, ..cfg.clone() }, true, false)?;
+    validate_batch_common(&Qwen3Config { spec: None, vision_max_patches: 0, ..cfg.clone() }, true, true)?;
     if matches!(cfg.rope_scaling, crate::engine::rope::RopeScaling::Yarn(_)) {
         return Err("the Qwen4 Direct batch has no YaRN for every request".into());
     }
@@ -683,38 +683,92 @@ struct Selection {
 }
 static SELECTION: std::sync::OnceLock<Selection> = std::sync::OnceLock::new();
 
+/// Serves `ids` from the Direct owners of their families, for the tests of the model screen.
+#[cfg(test)]
+pub(in crate::server) fn select_for_tests(ids: PerFamily<Vec<String>>, h6: PathBuf) {
+    let families = ids.map(|ids| (!ids.is_empty()).then(|| (ids, h6.clone(), None)));
+    assert!(SELECTION.set(Selection { families, reader: None, schedule: None }).is_ok(), "one test selects");
+}
+
 /// The family whose Direct owner serves `id`; `None` when no Direct owner serves it.
 pub(in crate::server) fn family_of(id: &str) -> Option<ModelFamily> {
     let named = |f: &Option<(Vec<String>, PathBuf, Option<PathBuf>)>| f.as_ref().is_some_and(|(ids, ..)| ids.iter().any(|own| own == id));
     SELECTION.get()?.families.iter().position(named).map(|f| FAMILIES[f].1)
 }
 
+/// Why a start does not take a model: it needs more of the card than a load may use, or anything else.
+#[derive(Debug, Clone)]
+pub(in crate::server) enum Refusal {
+    Room(String),
+    Other(String),
+}
+
+impl Refusal {
+    pub(in crate::server) fn text(self) -> String {
+        match self {
+            Self::Room(why) | Self::Other(why) => why,
+        }
+    }
+}
+
+/// A load that passed the checks of a start: the card memory of its plan, and the configuration its worker gets.
+pub(in crate::server) struct Plan {
+    pub bytes: u64,
+    pub engine: Qwen3Config,
+}
+
 /// Whether the Direct owner of `id` takes `cfg`, by the checks of a server start; `None` when no
 /// Direct owner serves `id`. `cfg` gets the owner's settings, as at a start.
 // TODO(rusty-bends-overhaul): an admitted context passes the same checks at the next start.
 pub(in crate::server) fn admit(cfg: &mut ServerConfig, id: &str, capacity: Option<u64>) -> Option<Result<(), String>> {
-    let sel = SELECTION.get()?;
+    plan(cfg, id, capacity).map(|r| r.map(drop).map_err(Refusal::text))
+}
+
+/// The owner of model `id` alone; `None`: it runs on the old engine.
+fn owner_of<'a>(sel: &'a Selection, id: &str) -> Option<PerFamily<Option<DirectAliases<'a>>>> {
     let one = sel.families.each_ref().map(|family| {
         let (ids, h6, profile) = family.as_ref()?;
         let i = ids.iter().position(|own| own == id)?;
         Some(DirectAliases { ids: &ids[i..=i], h6: h6.clone(), profile: profile.clone() })
     });
-    if one.iter().all(Option::is_none) {
-        return None;
-    }
+    one.iter().any(Option::is_some).then_some(one)
+}
+
+/// The settings of a load of model `id` before its memory is planned: enough for the family's own check of
+/// the formats, and quick. `None`: it runs on the old engine.
+pub(in crate::server) fn settings(cfg: &mut ServerConfig, id: &str) -> Option<Result<Qwen3Config, String>> {
+    let one = owner_of(SELECTION.get()?, id)?;
+    Some((|| {
+        prepare(cfg, one.each_ref().map(Option::as_ref))?;
+        super::super::check_draft_format(cfg)?;
+        let dir = cfg.models.iter().find(|m| m.id == id).ok_or("Unknown model")?.dir.clone();
+        Ok(engine_config_of(cfg, id, &dir, served_max_ctx(cfg, id, &dir)).0)
+    })())
+}
+
+/// [`admit`] with what the checks found.
+pub(in crate::server) fn plan(cfg: &mut ServerConfig, id: &str, capacity: Option<u64>) -> Option<Result<Plan, Refusal>> {
+    let sel = SELECTION.get()?;
+    let one = owner_of(sel, id)?;
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     {
         let _ = (cfg, capacity, &sel.reader, &sel.schedule);
-        Some(Err("Direct workers require Linux x86-64".into()))
+        Some(Err(Refusal::Other("Direct workers require Linux x86-64".into())))
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    Some((|| {
-        prepare(cfg, one.each_ref().map(Option::as_ref))?;
+    Some(crate::nic::options::planned_apart(|| {
+        prepare(cfg, one.each_ref().map(Option::as_ref)).map_err(Refusal::Other)?;
+        super::super::check_draft_format(cfg).map_err(Refusal::Other)?;
         let q4 = one[1].is_some();
         let (reader, schedule) = (sel.reader.as_deref(), sel.schedule.as_deref());
-        let routes = planned_routes(cfg, one, [reader.filter(|_| q4), schedule.filter(|_| q4)], None, capacity)?;
-        routes.get(id).map_or(Ok(()), |r| r.fits(id, capacity).map(|_| ()))
-    })())
+        let routes = planned_routes(cfg, one, [reader.filter(|_| q4), schedule.filter(|_| q4)], None, capacity).map_err(Refusal::Other)?;
+        let route = routes.get(id).ok_or_else(|| Refusal::Other(format!("{id} has no owner")))?;
+        let bytes = route.fits(id, capacity).map_err(Refusal::Room)?;
+        let dir = cfg.models.iter().find(|m| m.id == id).ok_or_else(|| Refusal::Other("Unknown model".into()))?.dir.clone();
+        let (mut engine, _) = engine_config_of(cfg, id, &dir, served_max_ctx(cfg, id, &dir));
+        route.configure(&mut engine);
+        Ok(Plan { bytes, engine })
+    }))
 }
 
 /// Whether a one-lane alias may name no drafter: with a DFusion seed, or on Direct Qwen3 and
@@ -964,10 +1018,6 @@ pub(in crate::server) fn routes_of(
                 let routed = crate::engine::model_spec(&entry.dir)?.is_moe();
                 profiles.extend(profile.clone().map(|p| (p, routed)));
                 if routed {
-                    // TODO(rusty-bends-overhaul): lanes that route experts never get a drafter.
-                    if plan.spec.is_some() {
-                        return Err(format!("Direct alias {id}: several lanes that route experts run without a drafter"));
-                    }
                     crate::engine::direct_owner::check_routed_images().map_err(|e| format!("Direct alias {id}: {e}"))?;
                 }
                 let plan = crate::engine::qwen3::direct::serving_lanes(&plan, profile.is_some());
@@ -1198,6 +1248,9 @@ pub fn run_routed_server(
         reader: reader.map(str::to_string),
         schedule: schedule.map(str::to_string),
     });
+    if cfg.mock_engine.is_some() {
+        crate::engine::direct_hbm::assume(crate::engine::direct_hbm::TEST_CARD_BYTES);
+    }
     super::super::registry::restore(&mut cfg)?;
     select_families(
         cfg.models.iter().map(|m| m.id.as_str()),
@@ -1213,10 +1266,8 @@ pub fn run_routed_server(
             "Direct routing requires a named card owner and absolute queue directory".into(),
         );
     }
-    if cfg.mock_engine.is_some() || !cfg.profile.is_empty() || cfg.turn_prefill {
-        return Err(
-            "Direct routing cannot use mock engines, profile windows or turn prefill".into(),
-        );
+    if !cfg.profile.is_empty() {
+        return Err("Direct routing cannot use profile windows".into());
     }
     let options = crate::nic::options::get();
     if options.watchdog || options.recorder || options.capture_dir.is_some()
@@ -1233,7 +1284,11 @@ pub fn run_routed_server(
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
         log_prefill_commit(owners[1].as_ref().map_or(&[], |a| a.ids))?;
-        let routes = planned_routes(&mut cfg, owners, [reader, schedule], Some(&crate::engine::qwen4::direct::worker::preflight_lanes), super::super::context::card_hbm())?;
+        super::super::formats::note_served(&cfg);
+        // (the mock engine plans as a card would and runs nothing, so it asks for no firmware)
+        let (mock, capacity) = (cfg.mock_engine.is_some(), super::super::context::capacity(&cfg));
+        let lanes_ready: &dyn Fn() -> Result<(), String> = &crate::engine::qwen4::direct::worker::preflight_lanes;
+        let routes = planned_routes(&mut cfg, owners, [reader, schedule], (!mock).then_some(lanes_ready), capacity)?;
         // Only a model on the graph runtime can use the vendor's decoder library.
         cfg.vdec.library &= cfg.models.iter().any(|m| !routes.contains_key(&m.id));
         super::super::run_server_with(cfg, Some(super::Comparison::Aliases(routes)))
@@ -1528,12 +1583,15 @@ mod tests {
             fp8.spec = None;
             validate_options(&fp8).unwrap();
         }
-        // Single-lane Qwen4 Direct accepts --steer; multi-lane Qwen4 batch still refuses it.
+        // Both single-lane and multi-lane Qwen4 Direct accept --steer (and still refuse --embed-mode).
         let mut steered = c.clone();
         steered.steer_file = Some(crate::steer::Source { path: "patch.json".into(), model: None });
         validate_options(&steered).unwrap();
         steered.lanes = 2;
-        assert!(validate_q4_batch(&steered).is_err());
+        validate_q4_batch(&steered).unwrap();
+        let mut embed = steered.clone();
+        embed.embed_mode = true;
+        assert!(validate_q4_batch(&embed).is_err());
         q4.configure(&mut c);
         assert_eq!(c.prefix_slots, 3, "a block verifier keeps --prefix-cache positions on the card");
         assert_eq!(c.prefix_ram_reservation, Some(0));

@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::engine::qwen3::prefix_cache::pixel_digest;
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
-use crate::hostmem::{AnonMap, HostMemory, HUGE_PAGE};
+use crate::hostmem::{AnonMap, HostMemory, Stage, HUGE_PAGE};
 use crate::safetensors::SafetensorsStore;
 use crate::verified::{
     vis_host_admit, vis_host_budget, vis_host_slab_layout, vis_host_slab_mapped,
@@ -295,6 +295,11 @@ impl PackedLinear {
     fn host_bytes(&self) -> u64 {
         (self.w_packed.len() * 2 + self.bias.len() * 4) as u64
     }
+
+    /// [`Self::host_bytes`] of a matrix `[out_dim, in_dim]`, before it is read.
+    pub(crate) fn bytes_of(out_dim: u64, in_dim: u64) -> u64 {
+        out_dim.next_multiple_of(NR as u64) * in_dim * 2 + out_dim * 4
+    }
 }
 
 #[derive(Clone)]
@@ -323,6 +328,11 @@ impl LayerNormWeights {
 
     fn host_bytes(&self) -> u64 {
         ((self.w.len() + self.b.len()) * 4) as u64
+    }
+
+    /// [`Self::host_bytes`] of a norm over `dim` values, before it is read.
+    pub(crate) fn bytes_of(dim: u64) -> u64 {
+        dim * 8
     }
 }
 
@@ -520,13 +530,37 @@ pub struct HostVision {
 }
 
 impl HostVision {
+    /// The host memory [`Self::load`] takes for the tower `vs`: the packed weights stay, and beside them
+    /// it needs the copies it packs a block or a merger from.
+    // TODO(rusty-bends-overhaul): `keeps` is `weights_bytes` of the loaded tower.
+    pub(crate) fn stage(vs: &VisionSpec) -> Stage {
+        let (h, inter, mw, out) = (vs.hidden, vs.intermediate, vs.merged_width(), vs.out_hidden);
+        let (linear, norm) = (PackedLinear::bytes_of, LayerNormWeights::bytes_of);
+        let block = 2 * norm(h) + linear(3 * h, h) + linear(h, h) + linear(inter, h) + linear(h, inter);
+        let merger = |normed: u64| norm(normed) + linear(mw, mw) + linear(out, mw);
+        let front = linear(h, vs.patch_row()) + vs.n_pos * h * 2;
+        // the joined Q, K and V, and one tensor that had to be converted
+        let largest = [h * vs.patch_row(), h * h, inter * h, mw * mw, out * mw, vs.n_pos * h].into_iter().max().unwrap_or(0);
+        Stage {
+            what: "the vision encoder on the host",
+            keeps: front + vs.depth * block + merger(h) + vs.deepstack.len() as u64 * merger(mw),
+            scratch: 3 * h * (h + 1) * 2 + largest * 2,
+        }
+    }
+
     /// Loads and packs the vision tower weights into host RAM (compact BF16). Nothing is
-    /// allocated on the card and no per-image working buffers are reserved here.
+    /// allocated on the card and no per-image working buffers are reserved here. A tower the host has no
+    /// room for is refused before any of it is read; an engine loads it before it opens the card.
     pub fn load(
         store: &SafetensorsStore,
         vs: &VisionSpec,
         budget_bytes: u64,
     ) -> Result<Self, String> {
+        Self::load_on(&HostMemory::read(), store, vs, budget_bytes)
+    }
+
+    fn load_on(mem: &HostMemory, store: &SafetensorsStore, vs: &VisionSpec, budget_bytes: u64) -> Result<Self, String> {
+        mem.admit_load(&[Self::stage(vs)])?;
         let packer = VisionPacker::new(store, vs);
         let h = vs.hidden as usize;
         let inter = vs.intermediate as usize;
@@ -2297,6 +2331,64 @@ mod tests {
         let nb: f64 = want.iter().map(|&b| (b as f64).powi(2)).sum::<f64>().sqrt();
         let cos = dot / (na * nb);
         assert!(cos > 0.99999, "cosine similarity too low: {cos}");
+    }
+
+    /// A checkpoint in `dir` with a tower `vs` of zeros.
+    fn blank_tower(dir: &std::path::Path, vs: &VisionSpec) -> SafetensorsStore {
+        let (h, inter, mw, out) = (vs.hidden, vs.intermediate, vs.merged_width(), vs.out_hidden);
+        let mut tensors = vec![("patch_embed.proj".to_owned(), vec![h, vs.patch_row()]), ("pos_embed".into(), vec![vs.n_pos, h])];
+        for l in 0..vs.depth {
+            for (leaf, shape) in [
+                ("norm1", vec![h]),
+                ("norm2", vec![h]),
+                ("attn.qkv", vec![3 * h, h]),
+                ("attn.proj", vec![h, h]),
+                ("mlp.linear_fc1", vec![inter, h]),
+                ("mlp.linear_fc2", vec![h, inter]),
+            ] {
+                tensors.push((format!("blocks.{l}.{leaf}"), shape));
+            }
+        }
+        let deep = (0..vs.deepstack.len()).map(|k| (format!("deepstack_merger_list.{k}"), mw));
+        for (merger, normed) in std::iter::once(("merger".to_owned(), h)).chain(deep) {
+            tensors.push((format!("{merger}.norm"), vec![normed]));
+            tensors.push((format!("{merger}.linear_fc1"), vec![mw, mw]));
+            tensors.push((format!("{merger}.linear_fc2"), vec![out, mw]));
+        }
+        let (mut header, mut at) = (Vec::new(), 0u64);
+        for (name, shape) in tensors {
+            for (leaf, shape) in [("weight", shape.clone()), ("bias", vec![shape[0]])] {
+                let end = at + shape.iter().product::<u64>() * 2;
+                header.push(format!(r#""{}{name}.{leaf}":{{"dtype":"BF16","shape":{shape:?},"data_offsets":[{at},{end}]}}"#, crate::vision::packer::VISION_PREFIX));
+                at = end;
+            }
+        }
+        let header = format!("{{{}}}", header.join(","));
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(header.as_bytes());
+        file.resize(file.len() + at as usize, 0);
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("model.safetensors"), file).unwrap();
+        SafetensorsStore::open(dir).unwrap()
+    }
+
+    #[test]
+    fn a_tower_takes_the_host_memory_its_geometry_says() {
+        let dir = std::env::temp_dir().join(format!("gaudium-blank-tower-{}", std::process::id()));
+        // (widths off the packing grid of 16 count as whole panels)
+        let small = VisionSpec { depth: 3, hidden: 24, n_heads: 2, intermediate: 40, out_hidden: 56, n_pos: 16, ..qwen38_vision_spec() };
+        for vs in [small.clone(), VisionSpec { deepstack: vec![0, 2], ..small }] {
+            let store = blank_tower(&dir, &vs);
+            let stage = HostVision::stage(&vs);
+            let room = HostMemory::of_host(stage.keeps + stage.scratch);
+            assert_eq!(HostVision::load_on(&room, &store, &vs, 0).unwrap().weights_bytes(), stage.keeps);
+            let tight = HostMemory::of_host(stage.keeps + stage.scratch - 1);
+            let e = HostVision::load_on(&tight, &store, &vs, 0).err().unwrap();
+            assert!(e.contains("the vision encoder on the host") && e.contains("of host memory"), "{e}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        // a real tower: its blocks and merger alone are above 800 MiB
+        assert!((800 << 20..1000 << 20).contains(&HostVision::stage(&qwen38_vision_spec()).keeps));
     }
 
     #[test]

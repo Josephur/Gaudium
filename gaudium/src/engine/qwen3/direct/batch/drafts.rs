@@ -119,6 +119,15 @@ impl Seats {
     }
 }
 
+/// A drafter is lowered twice, to find its kernels and to run, and neither has the route words of the session.
+// TODO(rusty-bends-overhaul): no program of a drafter names a route word.
+pub(super) fn names_no_routes<'a>(mut programs: impl Iterator<Item = &'a Section>) -> Result<()> {
+    if programs.any(|p| p.routed() > 0) {
+        return Err("a drafter with routed experts does not run beside several lanes: its route words have no place".into());
+    }
+    Ok(())
+}
+
 /// The programs of the drafter for lane `lane`: the context pass and the block, and the head over the
 /// whole vocabulary and over its usual part.
 pub(super) fn lower(g: &GraphBuilder, one: &Layout, slab: Span, wide: &Q3BatchLayout, seats: &Seats, taps: &[usize], lane: usize, lib: &mut Library, dir: &Path) -> Result<(Vec<Section>, [Section; 2])> {
@@ -135,6 +144,7 @@ pub(super) fn lower(g: &GraphBuilder, one: &Layout, slab: Span, wide: &Q3BatchLa
     if same.len() != parts.len() || !same.iter().zip(&parts).all(|(a, b)| a.identical(b)) || short.tiles() >= full.tiles() {
         return Err("the two heads of a drafter differ in more".into());
     }
+    names_no_routes(parts.iter().chain([&full, &short]))?;
     Ok((parts, [full, short]))
 }
 

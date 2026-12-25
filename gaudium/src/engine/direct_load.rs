@@ -14,6 +14,7 @@ use g2cf_exec::{
 };
 use std::path::Path;
 
+pub(crate) mod host;
 mod kn;
 pub mod packing;
 pub(crate) use kn::Bank;

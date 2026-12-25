@@ -22,7 +22,9 @@
 //!   rotation tables of `lmax + 256` rows.
 //! - `a_out < rows`: the anchor is `tokens[0, a_out]`.
 //! - `df_nofix` holds `{-1, -1}` (linear: no slot move) or `{floor, -1}`
-//!   (rings). A zeroed pair would admit slot 0 as a context key.
+//!   (rings, where a floor of 0 or below means every position below the
+//!   cursor, so a zeroed pair is one without a bound). To linear caches a
+//!   zeroed pair would admit slot 0 as a context key.
 //! - `D*_kcache`, `D*_vcache`, `D*_kblk` and `D*_vblk` hold finite values
 //!   from load on. The kernels store only the rows they own, and a zero
 //!   probability times a stale non-finite value is not zero.

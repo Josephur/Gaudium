@@ -14,6 +14,7 @@
 //! control group above the process had left at that moment (the verified `hm_admit`).
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Size every mapping is rounded up to (the transparent huge page of x86-64 and of aarch64 with
 /// 4 KiB base pages).
@@ -51,6 +52,68 @@ pub fn share(free: u64, table: u64, prompts: u64, named: bool) -> (bool, u64) {
         Some(n) if table > 0 => (true, if named { prompts } else { prompts.min(n) }),
         _ => (false, prompts),
     }
+}
+
+/// One step of a model load, for the host memory it takes. The steps of a load are listed in the order
+/// they run in. Pages of a mapped file (a checkpoint, an entry of a cache) are not counted: the system
+/// drops them when memory is short.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stage {
+    pub what: &'static str,
+    /// Bytes that stay taken once the step is done.
+    pub keeps: u64,
+    /// Bytes it takes beside them only while it runs.
+    pub scratch: u64,
+}
+
+/// The most host memory the steps `stages` hold at one moment, and the step that is.
+// TODO(rusty-bends-overhaul): the peak is the largest, over the steps, of what all steps up to it keep
+// plus its own scratch; it never falls when a step is added or grows.
+pub fn peak(stages: &[Stage]) -> (u64, &'static str) {
+    let mut kept = 0u64;
+    stages.iter().fold((0, ""), |most, s| {
+        kept = kept.saturating_add(s.keeps);
+        let now = kept.saturating_add(s.scratch);
+        if now > most.0 { (now, s.what) } else { most }
+    })
+}
+
+/// Refuses a load whose steps `stages` need more host memory than this process can take now, with the
+/// numbers. Asked before the card is opened: a worker that runs out later is stopped by the kernel with
+/// the card in its hands.
+pub fn check_load(stages: &[Stage]) -> Result<(), String> {
+    HostMemory::read().admit_load(stages)
+}
+
+static MEDIA: AtomicU64 = AtomicU64::new(0);
+
+/// What this process holds for the pictures and clips of its requests, for the live record's list of the
+/// parts of its host memory ([`media_held`]).
+#[derive(Debug, Default)]
+pub struct MediaHeld(u64);
+
+impl MediaHeld {
+    /// It holds `bytes` now.
+    // TODO(rusty-bends-overhaul): the process total is the sum over the holders that live.
+    pub fn set(&mut self, bytes: u64) {
+        MEDIA.fetch_add(bytes.wrapping_sub(self.0), Ordering::Relaxed);
+        self.0 = bytes;
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.0
+    }
+}
+
+impl Drop for MediaHeld {
+    fn drop(&mut self) {
+        self.set(0);
+    }
+}
+
+/// The bytes of all [`MediaHeld`] of this process.
+pub fn media_held() -> u64 {
+    MEDIA.load(Ordering::Relaxed)
 }
 
 /// Leave to take host memory now: so many bytes, asked for against what was available at that
@@ -364,6 +427,19 @@ impl HostMemory {
                 gib(available),
                 self.describe()
             )
+        })
+    }
+
+    /// [`check_load`] against this reading.
+    pub fn admit_load(&self, stages: &[Stage]) -> Result<(), String> {
+        let (need, what) = peak(stages);
+        self.admit(&format!("this load ({what})"), need).map(|_| ()).map_err(|e| {
+            let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
+            let steps: Vec<_> = stages
+                .iter()
+                .map(|s| format!("{} keeps {:.1} MiB and takes {:.1} MiB while it runs", s.what, mib(s.keeps), mib(s.scratch)))
+                .collect();
+            format!("{e}. Its steps: {}", steps.join("; "))
         })
     }
 
@@ -716,6 +792,35 @@ pub fn trim_allocator_heap() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_load_needs_what_its_steps_kept_so_far_and_the_scratch_of_the_running_one() {
+        let (m, step) = (1u64 << 20, |what, keeps, scratch| Stage { what, keeps, scratch });
+        assert_eq!(peak(&[]), (0, ""));
+        let tower = step("the tower", 3_500 * m, 40 * m);
+        assert_eq!(peak(&[tower]), (3_540 * m, "the tower"));
+        // a later step runs beside what the tower keeps, not beside its scratch
+        let head = step("the head", 0, 1_283 * m);
+        assert_eq!(peak(&[tower, head, step("a layer", 0, 422 * m)]), (4_783 * m, "the head"));
+        // the order counts: before the tower, the head's scratch is gone again
+        assert_eq!(peak(&[head, tower]), (3_540 * m, "the tower"));
+        assert_eq!(peak(&[step("a", u64::MAX, 1), step("b", 1, 1)]).0, u64::MAX);
+    }
+
+    #[test]
+    fn a_load_that_does_not_fit_is_refused_with_its_numbers() {
+        let m = 1u64 << 20;
+        let steps = [Stage { what: "the tower", keeps: 1024 * m, scratch: 0 }, Stage { what: "the head", keeps: 0, scratch: 512 * m }];
+        assert_eq!(HostMemory::of_host(1536 * m).admit_load(&steps), Ok(()));
+        let e = HostMemory::of_host(1536 * m - 1).admit_load(&steps).unwrap_err();
+        for part in ["this load (the head) needs 1.50 GiB", "available now", "the tower keeps 1024.0 MiB", "takes 512.0 MiB while it runs"] {
+            assert!(e.contains(part), "{part}: {e}");
+        }
+        // the limit of a control group counts as the host's own memory does
+        let mut tight = HostMemory::of_host(64 << 30);
+        tight.groups = vec![Group { limit: Some(2048 * m), in_use: Some(1024 * m), ..Group::default() }];
+        assert!(tight.admit_load(&steps).unwrap_err().contains("control group limit 2.00 GiB with 1.00 GiB in use"));
+    }
 
     #[test]
     fn trim_allocator_heap_is_safe_after_threaded_allocations() {

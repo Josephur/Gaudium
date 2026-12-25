@@ -1,15 +1,18 @@
 // gaudium_ik_dcomb: the back end of a block-drafter layer's attention: merge the context chunks' partials and the block's, normalise.
 //   M = max m;   S = sum exp(m - M) s;   core = bf16( sum exp(m - M) ao / S )
 //  in0 aoc f32 {128, R, B} (B = G nch, chunk-major)   in1 aob f32 {128, R, G}   in2 stats f32 {64, 2, R, B + G} (gaudium_ik_dsoft)
+//      or aoc the blocks that products of several heads stored (ik_parts.h)
 //      the partial outputs are in the split layout (the loader orders the value projection's channels so)
 //  out0 core bf16 {128 NH, T}, the checkpoint's channel order.   index space {NH}.   scalars: T, GQ
 #include "ik_common.h"
+#include "ik_parts.h"
 
 void main(tensor aoc, tensor aob, tensor stats, tensor core, int T, int GQ)
 {
     const int5 idx = get_index_space_offset();
     const int5 isz = get_index_space_size();
-    const int B = get_dim_size(aoc, 2), G = get_dim_size(aob, 2), nch = B / G;
+    const int G = get_dim_size(aob, 2), B = get_dim_size(stats, 3) - G, nch = B / G;
+    PART_FORM(aoc)
     for (int h = idx[0]; h < idx[0] + isz[0]; ++h) {
         const int g = h / GQ, hl = h - g * GQ;
         for (int t = 0; t < T; ++t) {
@@ -26,9 +29,8 @@ void main(tensor aoc, tensor aob, tensor stats, tensor core, int T, int GQ)
                 const float64 s = v_f32_ld_tnsr_b(sc, stats);
                 const float64 w = EXPD(m - M);
                 S = S + w * s;
-                int5 ac = {0, row, blk ? g : b, 0, 0};
-                if (blk) { o0 = o0 + w * v_f32_ld_tnsr_b(ac, aob); ac[0] = 64; o1 = o1 + w * v_f32_ld_tnsr_b(ac, aob); }
-                else     { o0 = o0 + w * v_f32_ld_tnsr_b(ac, aoc); ac[0] = 64; o1 = o1 + w * v_f32_ld_tnsr_b(ac, aoc); }
+                if (blk) { int5 ac = {0, row, g, 0, 0}; o0 = o0 + w * v_f32_ld_tnsr_b(ac, aob); ac[0] = 64; o1 = o1 + w * v_f32_ld_tnsr_b(ac, aob); }
+                else     { const float128 part = LDPART(aoc, row, b); o0 = o0 + w * part.v1; o1 = o1 + w * part.v2; }
             }
             const float64 inv = RECIP(S);
             float128 o; o.v1 = o0 * inv; o.v2 = o1 * inv;

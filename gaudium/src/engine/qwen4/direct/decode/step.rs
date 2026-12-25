@@ -368,7 +368,7 @@ impl Model<'_> {
             if let Some(observer) = taps.observer() {
                 observer.begin(r.prompt.len());
             }
-            taps.begin(0, r.params.insight.clone(), 0)?;
+            taps.begin(0, r.params.insight.clone(), Default::default())?;
         }
         let mut capture = self.readout.map(|_| head::Capture::default());
         if capture.is_some()
@@ -451,7 +451,7 @@ impl Model<'_> {
                     &mut prefill,
                     None,
                 )
-                .map_err(|e| direct_close::located(format_args!("direct prefill {position}"), e))?;
+                .map_err(|e| direct_close::located(format_args!("direct prefill {position}"), direct_close::reading(position + 1, e)))?;
                 cache.capture(session, &reuse, position as u64 + 1, self.lease)?;
                 self.live.prefill_progress(position as u64 + 1);
             }
@@ -651,7 +651,7 @@ mod tests {
     fn a_report_of_other_descriptors_refuses_the_step() {
         let mut timing = Timing { token: true, ..Default::default() };
         let why = timing.add(&[RunReport { sobs: [0; 8], compute_increments: 0, doorbell: Duration::ZERO, submit_to_drain: Duration::ZERO, mme_patched: 1, mme_skipped: 0, mme_passthrough: 0 }], Duration::ZERO, true).unwrap_err();
-        assert_eq!(why.to_string(), "invalid direct routing at program 0: 1 patched, 0 skipped, 0 stock");
+        assert_eq!(why.to_string(), "invalid direct routing at program 0: 1 patched, 0 skipped, 0 stock; nothing of that step is used, and the model loads again");
         assert!(Failed::from(why).closed_as_usual().is_ok());
     }
 
@@ -678,8 +678,8 @@ mod tests {
             token: true,
             ..Timing::default()
         };
-        for (stock, predict) in [(653, false), (717, true)] {
-            whole.mme_passthrough = stock + 120;
+        for (stock, predict) in [(693, false), (757, true)] {
+            whole.mme_passthrough = stock + 80;
             assert!(token.add(&[whole], Duration::ZERO, predict).is_err());
             whole.mme_passthrough = stock;
             assert!(token.add(&[whole], Duration::ZERO, predict).is_ok());

@@ -136,6 +136,9 @@ class Client:
         b = {"model": self.model, "messages": messages, "temperature": 0, "max_tokens": 48, "gaudium_return_tokens": True,
              "chat_template_kwargs": {"enable_thinking": False}}
         b.update(fields)
+        if b["chat_template_kwargs"]:
+            # a fixed day: a template that writes the date (Muse Glimmer's) then gives the same prompt on every day
+            b["chat_template_kwargs"] = {"current_date": "2026-12-24", **b["chat_template_kwargs"]}
         return {k: v for k, v in b.items() if v is not None}
 
     def note(self, o, body):
@@ -469,6 +472,37 @@ def choices(c):
     c.chat(ANIMAL, n=2, seed=2, response_format=FORMAT, temperature=1.0, max_tokens=200, presence_penalty=0.2)
 
 
+@check("ignore_eos")
+def ignore_eos(c):
+    # A short greedy reply supplies a real end token even on a model with
+    # several chat terminators. The longer run must keep that exact prefix.
+    ask = "Reply with just the word OK."
+    settings = dict(max_tokens=96, cache_prompt=False, gaudium_loop_guard=False)
+    plain = c.chat(ask, **settings)
+    need(plain.finish == "stop" and 0 < len(plain.ids) < 96, "control did not reach a model end token")
+    c.chat(ask, **settings, ignore_eos=False).same(plain, "implicit EOS handling")
+    body = c.body(ask, settings)
+    body["ignore_eos"] = None
+    unset = Reply(c.call("/v1/chat/completions", body))
+    unset.same(plain, "the reply with ignore_eos omitted")
+    need(unset.finish == plain.finish, "null changed the finish reason")
+    settings["ignore_eos"] = True
+    continued = c.chat(ask, **settings)
+    need(continued.ids[:len(plain.ids)] == plain.ids, "the run changed before the end token")
+    continued.same(c.k0(ask, **settings), "the run without drafts")
+    stream = c.chat(ask, **settings, stream=True)
+    stream.same(continued, "the non-streamed reply")
+    for r in (continued, stream):
+        need(r.finish == "length" and len(r.ids) == r.usage["completion_tokens"] == 96,
+             f"expected 96 tokens, got {len(r.ids)} with finish reason {r.finish}")
+    for bad in ("yes", 1):
+        body = c.body(ask, {})
+        body["ignore_eos"] = bad
+        status, error = c.raw("/v1/chat/completions", body)
+        need(status == 400 and "ignore_eos" in str(error), f"invalid ignore_eos {bad!r} returned {status}")
+    return f"continued past token {len(plain.ids)} to 96, {continued.timings.get('draft_n', 0)} proposals"
+
+
 @check("stop strings")
 def stop(c):
     plain = c.chat(COUNT, max_tokens=80)
@@ -786,8 +820,21 @@ def mind(c):
     insight(c, "probes", "probes")
 
 
+def silent_layers(c, stream, since):
+    """The layers nobody wrote in the observatory's records behind `since`: at 0 in one, or alike in more than 8."""
+    peaks = []
+    while True:
+        p = c.call(f"/gaudium/observatory?stream={stream}&since={since}&limit=1024")
+        peaks += [f["bf16_peaks"] for f in p["frames"] if f.get("bf16_peaks")]
+        since = p["next"]
+        if since >= p["latest"]:
+            layers = ([v for f in peaks for v in f[i]] for i in range(len(peaks[0]) if peaks else 0))
+            return [i for i, seen in enumerate(layers) if 0 in seen or len(peaks) > 8 and len(set(seen)) < 2]
+
+
 @check("observatory")
 def observatory(c):
+    _, at = c.raw("/gaudium/observatory?limit=1")
     r = c.chat(STORY)
     for _ in range(30):         # the last records of a reply may follow it
         status, o = c.raw("/gaudium/observatory?view=report&run=latest&limit=256")
@@ -804,6 +851,8 @@ def observatory(c):
         raise Missing(off[0]) if off else Broken("it is on, records nothing and /props gives no reason")
     need(run.get("decode_steps") and run["prompt"] == r.usage["prompt_tokens"],
          f"no record of this request ({r.usage['prompt_tokens']} prompt tokens): {str(run)[:200]}")
+    silent = silent_layers(c, at["stream"], at["latest"])
+    need(not silent, f"it shows nothing of layers {silent}")
 
 
 @check("activation steering")
@@ -852,7 +901,8 @@ def ghosts(c):
     if not any("draft" in g for g in seen):
         raise Missing("no chunk carries drafts" + ("" if c.drafter else " (no drafter loaded)"))
     kept, right = sum(g["settle"]["solid"] for g in seen if "settle" in g), r.timings["draft_n_accepted"]
-    need(0 < kept <= right, f"{kept} of the drafts shown became text, the model took {right}")
+    # (one more where a reply ends on a draft: engines count a step's tokens less the model's own)
+    need(0 < kept <= right + 1, f"{kept} of the drafts shown became text, the model took {right}")
     need(r.ids == c.chat(STORY, stream=True).ids, "another reply than without the drafts shown")
 
 

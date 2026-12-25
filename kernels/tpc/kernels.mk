@@ -840,7 +840,7 @@ IK_KERNELS := ik_mix:ik_mix_gaudi2.c: ik_mixf:ik_mix_gaudi2.c:-DPF32 ik_gin:ik_g
   ik_kvpreps:ik_kvprep_gaudi2.c:-DSAVE+-DHEADS ik_mgatefn:ik_mgate_gaudi2.c:-DFG_F32+-DNORM
 # $(1) object stem, $(2) source, $(3) variant flags joined by +
 define IK_RULE
-$$(KDIR)/$(1)_gaudi2.o: $$(TPC_SRC)/$(2) $$(TPC_SRC)/ik_common.h $$(TPC_SRC)/mg_sigmoid.h $$(TPC_SRC)/attn_softmax16_coeffs.h $$(TPC_SRC)/ik_comb.h | $$(KDIR)
+$$(KDIR)/$(1)_gaudi2.o: $$(TPC_SRC)/$(2) $$(TPC_SRC)/ik_common.h $$(TPC_SRC)/ik_parts.h $$(TPC_SRC)/mg_sigmoid.h $$(TPC_SRC)/attn_softmax16_coeffs.h $$(TPC_SRC)/ik_comb.h | $$(KDIR)
 	cd $$(TPC_SRC) && $$(TPC_CC) -march=gaudi2 -O2 $(subst +, ,$(3)) -x c++ -c $(2) -o $$@
 KERNEL_OBJS += $$(KDIR)/$(1)_gaudi2.o
 endef
@@ -850,7 +850,7 @@ $(foreach k,$(IK_KERNELS),$(eval $(call IK_RULE,$(word 1,$(subst :, ,$(k))),$(wo
 IKD_KERNELS := ik_dmix:ik_dmix_gaudi2.c: ik_dkv:ik_dkv_gaudi2.c: ik_dqprep:ik_dqprep_gaudi2.c: ik_dsoft:ik_dsoft_gaudi2.c: \
   ik_dcomb:ik_dcomb_gaudi2.c: ik_dswiglu:ik_dswiglu_gaudi2.c: ik_mstep:ik_mstep_gaudi2.c: ik_margmax:ik_margmax_gaudi2.c:
 define IKD_RULE
-$$(KDIR)/$(1)_gaudi2.o: $$(TPC_SRC)/$(2) $$(TPC_SRC)/ik_common.h $$(TPC_SRC)/ik_mtp.h | $$(KDIR)
+$$(KDIR)/$(1)_gaudi2.o: $$(TPC_SRC)/$(2) $$(TPC_SRC)/ik_common.h $$(TPC_SRC)/ik_parts.h $$(TPC_SRC)/ik_mtp.h | $$(KDIR)
 	cd $$(TPC_SRC) && $$(TPC_CC) -march=gaudi2 -O2 $(3) -x c++ -c $(2) -o $$@
 KERNEL_OBJS += $$(KDIR)/$(1)_gaudi2.o
 endef
@@ -1000,7 +1000,7 @@ $(KDIR)/libgaudium_mme.so: $(GLUE_SRC)/mme_glue.cpp $(GLUE_SRC)/elf_cache.inc $(
 	$(CXX) -O2 -std=c++17 -fPIC -shared -I$(HABANA_INC) $< -o $@
 # Direct-SCAL target, DSpine and drafter programs (no graph compiler glue).
 $(foreach k,direct_embed direct_silu direct_row_cat direct_ids8 direct_wave_plan direct_df_add direct_df_embed direct_df_mul direct_ds_taps direct_chscale direct_swiglu,$(eval $(call Q4X_RULE,$(k))))
-$(foreach k,direct_q4_taps direct_rows_plan direct_rows_plan8 direct_rows_group direct_rows_copy direct_rows_observe direct_df_cast direct_df_dvmap direct_df_fold_sum direct_f32_sum direct_columns_halves,$(eval $(call Q4X_RULE,$(k))))
+$(foreach k,direct_q4_taps direct_q4_taps_keep direct_rows_zero direct_rows_plan direct_rows_plan8 direct_rows_group direct_rows_copy direct_rows_observe direct_df_cast direct_df_dvmap direct_df_fold_sum direct_f32_sum direct_columns_halves,$(eval $(call Q4X_RULE,$(k))))
 $(KDIR)/direct_rows_plan_two_gaudi2.o: $(TPC_SRC)/direct_rows_plan_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DLISTED=2 -DPROJECTIONS=3 -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/direct_rows_plan_two_gaudi2.o
@@ -1010,6 +1010,12 @@ KERNEL_OBJS += $(KDIR)/direct_rows_plan_four_gaudi2.o
 $(KDIR)/direct_rows_copy48_gaudi2.o: $(TPC_SRC)/direct_rows_copy_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DWORDS=48 -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/direct_rows_copy48_gaudi2.o
+$(KDIR)/direct_rows_zero_fp8_gaudi2.o: $(TPC_SRC)/direct_rows_zero_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DFP8 -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/direct_rows_zero_fp8_gaudi2.o
+$(KDIR)/direct_rows_zero_f32_gaudi2.o: $(TPC_SRC)/direct_rows_zero_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DF32 -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/direct_rows_zero_f32_gaudi2.o
 $(KDIR)/direct_embedp_gaudi2.o: $(TPC_SRC)/direct_embed_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DPLACED -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/direct_embedp_gaudi2.o
@@ -1244,7 +1250,7 @@ $(eval $(call GDN_CHUNKS_RULE,rows,-DROWS))
 $(eval $(call GDN_CHUNKS_RULE,next,-DNEXT))
 $(eval $(call GDN_CHUNKS_RULE,last,-DLAST_CHUNK))
 $(eval $(call GDN_CHUNKS_RULE,out,-DOUT))
-# The operands of both from the conv prep: gdn_prepg by rows for gdn_grid, gdn_prepj by chunks for the products.
+# The operands of both from the conv prep: gdn_prepg by rows for gdn_grid (gdn_prepgs: with both sides of the conv state), gdn_prepj by chunks for the products.
 define GDN_OPERANDS_RULE
 $(KDIR)/gdn_prep$(1)_gaudi2.o: $(TPC_SRC)/gdn_prep_dec_gaudi2.c $(TPC_SRC)/gdn_grid.h $(TPC_SRC)/gdn_shape.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DSLOT $(2) -x c++ -c gdn_prep_dec_gaudi2.c -o $$@
@@ -1252,6 +1258,8 @@ GDN_CHUNKS_OBJS += $(KDIR)/gdn_prep$(1)_gaudi2.o
 endef
 $(eval $(call GDN_OPERANDS_RULE,g,-DGDN_GRID))
 $(eval $(call GDN_OPERANDS_RULE,g_k16r2,-DGDN_GRID -DGDN_REP=2))
+$(eval $(call GDN_OPERANDS_RULE,gs,-DGDN_GRID -DGDN_SIDES))
+$(eval $(call GDN_OPERANDS_RULE,gs_k16r2,-DGDN_GRID -DGDN_SIDES -DGDN_REP=2))
 $(eval $(call GDN_OPERANDS_RULE,j_k16r2,-DGDN_JOINT -DGDN_REP=2))
 # The same operands of a prompt tile in two steps: the convolution, whose rows the cores share evenly, then the norm of q and k.
 $(KDIR)/gdn_unitj_gaudi2.o: $(TPC_SRC)/gdn_prepb_gaudi2.c $(TPC_SRC)/gdn_grid.h $(TPC_SRC)/gdn_shape.h | $(KDIR)
@@ -1267,3 +1275,6 @@ $(KDIR)/lbf16_4e_asm_pf_gaudi2.o: $(TPC_SRC)/lbf16_4e_asm_pf_gaudi2.s | $(KDIR)
 $(KDIR)/lbf16_tile_join_gaudi2.o: $(TPC_SRC)/lbf16_tile_join_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/lbf16_4e_asm_pf_gaudi2.o $(KDIR)/lbf16_tile_join_gaudi2.o
+
+# The exponential these kernels share (last in this file, so that every object is in the list).
+$(filter $(foreach k,attn_combine attn128_combine attn_softmax_chunk attn_softmax_fresh attn_softmax_pack moe_route ds_softmax ds_softr df_softmax df_softr,$(KDIR)/$(k)%),$(KERNEL_OBJS) $(KDIR)/attn_softmax_chunkxs_gaudi2.o): $(TPC_SRC)/exp_decay.h

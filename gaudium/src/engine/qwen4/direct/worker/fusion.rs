@@ -21,7 +21,7 @@ pub(super) fn open(w: &mut Link, cfg: &EngineConfig) -> io::Result<()> {
     w.send(slots)?;
     w.send(rows)?;
     send_vision(w, cfg)?;
-    direct_owner::send_weight_files(w, cfg, cfg.precision)?;
+    direct_owner::send_weight_files(w, cfg, cfg.precision, crate::core::kv_cache::word(cfg.kv_dtype, cfg.kv_fp8_values))?;
     send_store(w, cfg)?;
     send_ple_tier(w, cfg)?;
     send_steer(w, cfg)?;

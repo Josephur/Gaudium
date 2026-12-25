@@ -94,9 +94,11 @@ pub fn parse_kv_dtype(s: &str) -> Option<KvDtype> {
 const FP8_VALUES_UNASKED: bool = true;
 
 /// [`FP8_VALUES_UNASKED`] of a load, `embeds`: one that serves embeddings. Such a load keeps BF16
-/// values: its vectors stay closer to those of BF16 weights, and most texts are short.
-pub const fn fp8_values_unasked(embeds: bool) -> bool {
-    FP8_VALUES_UNASKED && !embeds
+/// values: its vectors stay closer to those of BF16 weights, and most texts are short. `experts`: one of
+/// a model that routes experts. It keeps them too: over FP8 values its programs leave the fast one-row
+/// step of a short chat no room.
+pub const fn fp8_values_unasked(embeds: bool, experts: bool) -> bool {
+    FP8_VALUES_UNASKED && !embeds && !experts
 }
 
 /// Parses a `--kv-cache` value of a load that may keep its values in another format than its keys: the
@@ -112,13 +114,13 @@ pub fn parse_kv_cache(s: &str) -> Option<(KvDtype, Option<bool>)> {
 /// Refuses `--kv-cache bf16-fp8` on an engine without that pair of formats.
 pub fn check_values(fp8_values: Option<bool>, engine: &str) -> Result<(), String> {
     match fp8_values {
-        Some(true) => Err(format!("--kv-cache bf16-fp8 is for dense Qwen3 and Qwen3.8 models on the Direct engine, not for {engine}")),
+        Some(true) => Err(format!("--kv-cache bf16-fp8 is for Qwen3, Qwen3.6, Qwen3.8 and Muse Glimmer models on the Direct engine, not for {engine}")),
         _ => Ok(()),
     }
 }
 
-/// The K/V format of a load as its worker is told it. `fp8_values`: what was asked of the values of a
-/// BF16 cache ([`parse_kv_cache`]).
+/// The K/V format of a load as its worker is told it. `fp8_values`: what the values of a BF16 cache are,
+/// or what was asked of them ([`parse_kv_cache`]).
 // TODO(rusty-bends-overhaul): `of_word(word(d, asked)) == (d, asked)` for every load a worker takes.
 pub(crate) fn word(d: KvDtype, fp8_values: Option<bool>) -> u8 {
     match (d, fp8_values) {

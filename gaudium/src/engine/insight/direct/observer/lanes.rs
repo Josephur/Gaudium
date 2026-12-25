@@ -15,7 +15,7 @@ use super::{
     fw,
     gather::{
         align_copy_span, extract_lane_routes, prepare_gather, prepare_shared_routes, reduce_cells,
-        release_dags, FlightGuard,
+        release_dags, run_dags, run_dags_chained, FlightGuard,
     },
     wire, Did, DirectLink, Gathered, Kind, Model, Output, Reports, ResidentBuffer, Run, Sample,
     Span, Step, TIMEOUT,
@@ -63,8 +63,47 @@ fn line_at(row: u64, layer: u64) -> u64 {
     row * u64::from(fw::OBS_STRIDE) + layer * CACHE_LINE
 }
 
+/// Splits `views` (one `(buffer, span)` per layer) into per-buffer `(buffer, [(src, dst)])` copy
+/// groups for rows `rows`, keeping each layer's destination at `line_at(to, layer)` in `place`.
+/// When all layers share one buffer (the unsteered case), returns a single group (zero extra DAGs).
+// TODO(rusty-bends-overhaul): every `(row, layer)` appears once in exactly one group, inside its
+// source buffer and inside `place`, so every layer lands at `line_at(to, layer)`.
+fn lines_by_buffer<B: Copy + PartialEq>(
+    views: &[(B, Span)],
+    contains: impl Fn(B, Span) -> bool,
+    stride: u64,
+    rows: &[u64],
+    place: Span,
+) -> Result<Vec<(B, Vec<(Span, Span)>)>, String> {
+    if views.is_empty() {
+        return Err("the observatory watches a model without layers".into());
+    }
+    if views.len() as u64 * CACHE_LINE > u64::from(fw::OBS_STRIDE) {
+        return Err(format!("the lines of {} layers are longer than a row of the observatory", views.len()));
+    }
+    for &(buf, span) in views {
+        if !contains(buf, span) {
+            return Err("a layer's rows lie outside their buffer".into());
+        }
+    }
+    let of = |span: Span, at: u64| span.subspan(at, CACHE_LINE).map_err(|e| format!("a row the observatory reads: {e}"));
+    let mut groups: Vec<(B, Vec<(Span, Span)>)> = Vec::new();
+    for (to, row) in (0..).zip(rows) {
+        for (layer, &(buf, plane)) in (0..).zip(views) {
+            let pair = (of(plane, row * stride)?, of(place, line_at(to, layer))?);
+            if let Some((_, moves)) = groups.iter_mut().find(|(b, _)| *b == buf) {
+                moves.push(pair);
+            } else {
+                groups.push((buf, vec![pair]));
+            }
+        }
+    }
+    Ok(groups)
+}
+
 /// The first line of rows `rows` of every plane, `stride` bytes a row, and where each goes in `place`.
 // TODO(rusty-bends-overhaul): the line of every layer and row comes once, to a place of its own.
+#[cfg(test)]
 fn lines(planes: &[Span], stride: u64, rows: &[u64], place: Span) -> Result<Vec<(Span, Span)>, String> {
     if planes.len() as u64 * CACHE_LINE > u64::from(fw::OBS_STRIDE) {
         return Err(format!("the lines of {} layers are longer than a row of the observatory", planes.len()));
@@ -138,53 +177,77 @@ impl<P> Copies<P> {
         let rows = taken(each.into(), n.into());
         Ok(held.then(|| Copied { address: self.place + line_at(place * rows, 0), rows: rows as u32, _lease: Arc::clone(&self.lease) }))
     }
+
+    /// Returns this step's copy programs when the place is free and no copy has run yet for the
+    /// current step, allowing `LaneObserver::told` to chain `Copies` and `LaneGather` into one
+    /// streamed submission.
+    fn ready_programs(&mut self, of: StepPlanes, lane: usize) -> Option<&[P]> {
+        if self.held.is_some() || Arc::get_mut(&mut self.lease).is_none() {
+            return None;
+        }
+        let (shape, _) = of.part(self.lanes, lane)?;
+        let at = match of {
+            StepPlanes::Shared(_) | StepPlanes::Set { .. } => self.sets.get(&shape),
+            StepPlanes::Own { width, .. } => self
+                .own
+                .get(&(of, lane))
+                .or_else(|| self.own.get(&(StepPlanes::Own { width, odd: false }, lane))),
+        };
+        at.and_then(|&i| self.kinds.get(i)).map(Vec::as_slice)
+    }
 }
 
 impl Copies<PreparedDag> {
     /// Makes the copies of every kind of step `source` names, for `lanes` lanes of a model whose rows are
     /// `stride` bytes apart. `place`: where the lines go, and its buffer.
     fn prepare(model: &Model, source: &dyn TapSource, lanes: usize, place: View, session: &mut DagSession) -> Result<Self, String> {
-        let planes = |of: &dyn Fn(u64) -> Result<View, String>| -> Result<(ResidentBuffer, Vec<Span>), String> {
+        let planes = |of: &dyn Fn(u64) -> Result<View, String>| -> Result<Vec<View>, String> {
             let views = (0..model.layers as u64).map(of).collect::<Result<Vec<_>, _>>()?;
-            let (buffer, _) = *views.first().ok_or("the observatory watches a model without layers")?;
-            if views.iter().any(|(b, s)| *b != buffer || !b.span().contains(*s)) {
-                return Err("the layers' rows of a step lie in several buffers".into());
+            if views.is_empty() {
+                return Err("the observatory watches a model without layers".into());
             }
-            Ok((buffer, views.into_iter().map(|v| v.1).collect()))
+            if views.iter().any(|(b, s)| !b.span().contains(*s)) {
+                return Err("a layer's rows lie outside their buffer".into());
+            }
+            Ok(views)
         };
         // Where the rows of a copy lie, and which of them it takes.
-        let (mut kinds, mut own, mut sets): (Vec<(ResidentBuffer, Vec<Span>, Vec<u64>)>, _, _) = (Vec::new(), BTreeMap::new(), BTreeMap::new());
-        let begins = |spans: &[Span]| spans.iter().map(|s| s.address()).collect::<Vec<_>>();
+        let (mut kinds, mut own, mut sets): (Vec<(Vec<View>, Vec<u64>)>, _, _) = (Vec::new(), BTreeMap::new(), BTreeMap::new());
+        let begins = |views: &[View]| views.iter().map(|(_, s)| s.address()).collect::<Vec<_>>();
         for (lane, width) in (0..lanes).flat_map(|lane| source.widths().into_iter().map(move |width| (lane, width))) {
             for &odd in source.parities() {
-                let (buffer, spans) = planes(&|unit| source.hidden(unit, lane, width, odd))?;
+                let views = planes(&|unit| source.hidden(unit, lane, width, odd))?;
                 let rows: Vec<u64> = (0..taken(width.into(), 1)).collect();
                 // (a narrow step writes the first rows of the widest one's planes)
-                let i = kinds.iter().position(|k| begins(&k.1) == begins(&spans)).unwrap_or(kinds.len());
+                let i = kinds.iter().position(|k| begins(&k.0) == begins(&views)).unwrap_or(kinds.len());
                 if i == kinds.len() {
-                    kinds.push((buffer, spans, rows));
-                } else if kinds[i].2.len() < rows.len() {
-                    kinds[i] = (buffer, spans, rows);
+                    kinds.push((views, rows));
+                } else if kinds[i].1.len() < rows.len() {
+                    kinds[i] = (views, rows);
                 }
                 own.insert((StepPlanes::Own { width, odd }, lane), i);
             }
         }
         for shape @ (n, each) in source.sets(lanes as u32) {
-            let (buffer, spans) = planes(&|unit| source.hidden_of_set(unit, shape))?;
+            let views = planes(&|unit| source.hidden_of_set(unit, shape))?;
             let took = taken(each.into(), n.into());
             let rows: Vec<u64> = (0..u64::from(n)).flat_map(|place| (0..took).map(move |row| place * u64::from(each) + row)).collect();
             // (steps of several shapes may leave their rows in the same places)
-            let i = kinds.iter().position(|k| k.2 == rows && begins(&k.1) == begins(&spans)).unwrap_or(kinds.len());
+            let i = kinds.iter().position(|k| k.1 == rows && begins(&k.0) == begins(&views)).unwrap_or(kinds.len());
             if i == kinds.len() {
-                kinds.push((buffer, spans, rows));
+                kinds.push((views, rows));
             }
             sets.insert(shape, i);
         }
         let (held_in, place) = place;
         let mut copies = Vec::with_capacity(kinds.len());
-        for (buffer, spans, rows) in kinds {
-            let moves = lines(&spans, model.stride, &rows, place)?;
-            copies.push(one_way(session, &moves, [buffer.span(), held_in.span()]).map_err(|e| format!("the observatory's copy of a step: {e}"))?);
+        for (views, rows) in kinds {
+            let groups = lines_by_buffer(&views, |b: ResidentBuffer, s| b.span().contains(s), model.stride, &rows, place)?;
+            let mut dags = Vec::new();
+            for (buffer, moves) in groups {
+                dags.extend(one_way(session, &moves, [buffer.span(), held_in.span()]).map_err(|e| format!("the observatory's copy of a step: {e}"))?);
+            }
+            copies.push(dags);
         }
         Ok(Self { kinds: copies, own, sets, lanes, place: place.address(), lease: Arc::new(()), held: None })
     }
@@ -348,6 +411,7 @@ enum LaneGatherKind {
         own_programs: Vec<Vec<PreparedDag>>,
         own_of: BTreeMap<(StepPlanes, usize), usize>,
         cached_shared: Option<(Shape, usize, Vec<u8>, Arc<FlightGuard>)>,
+        cached_own: Option<((StepPlanes, usize), Vec<u8>, Arc<FlightGuard>)>,
         row_bytes: usize,
         own_copy: usize,
         layers: usize,
@@ -512,6 +576,7 @@ impl LaneGather {
                 own_programs,
                 own_of,
                 cached_shared: None,
+                cached_own: None,
                 row_bytes: row_bytes as usize,
                 own_copy: own_copy as usize,
                 layers: model.layers,
@@ -620,8 +685,104 @@ impl LaneGather {
     }
 
     fn reset_step(&mut self) {
-        if let LaneGatherKind::Routes { cached_shared, .. } = &mut self.kind {
+        if let LaneGatherKind::Routes { cached_shared, cached_own, .. } = &mut self.kind {
             *cached_shared = None;
+            *cached_own = None;
+        }
+    }
+
+    /// Chains `Copies` (`prefix`) and this step's route gather into a single streamed submission
+    /// (`run_sequence_streamed`), caching the downloaded routes for `capture`. Returns `Ok(true)`
+    /// when `prefix` ran (so the caller marks `copies.held = Some(true)`).
+    fn run_prefixed(
+        &mut self,
+        session: &mut DagSession,
+        prefix: &[PreparedDag],
+        of: StepPlanes,
+        lane: usize,
+        generation: &u64,
+    ) -> Result<bool, String> {
+        if self.stopped {
+            return Ok(false);
+        }
+        let gen_before = *generation;
+        let LaneGatherKind::Routes {
+            shared,
+            own_programs,
+            own_of,
+            cached_shared,
+            cached_own,
+            own_copy,
+            layers,
+            ..
+        } = &mut self.kind
+        else {
+            return Ok(false);
+        };
+        match of {
+            StepPlanes::Shared(_) | StepPlanes::Set { .. } => {
+                let Some((shape, _)) = of.part(self.lanes, lane) else {
+                    return Ok(false);
+                };
+                if cached_shared.as_ref().is_some_and(|(s, ..)| *s == shape) {
+                    return Ok(false);
+                }
+                let Some((programs, layer_stride)) = shared.get(&shape) else {
+                    return Ok(false);
+                };
+                let Some(guard) = FlightGuard::try_acquire(&self.in_flight, self.limit) else {
+                    return Ok(false);
+                };
+                if let Err(why) = run_dags_chained(session, prefix, programs) {
+                    self.stopped = true;
+                    eprintln!("[gaudium] Direct lane route gather stopped: {why}");
+                    return Err(why);
+                }
+                let bytes = (*layers * *layer_stride) as u64;
+                let all = match session.download_range(self.staging, 0, bytes) {
+                    Ok(b) => b,
+                    Err(why) => {
+                        self.stopped = true;
+                        eprintln!("[gaudium] Direct lane route download stopped: {why}");
+                        return Ok(true);
+                    }
+                };
+                if *generation == gen_before {
+                    *cached_shared = Some((shape, *layer_stride, all, Arc::new(guard)));
+                }
+                Ok(true)
+            }
+            StepPlanes::Own { width, odd } => {
+                let key = (StepPlanes::Own { width, odd }, lane);
+                if cached_own.as_ref().is_some_and(|(k, ..)| *k == key) {
+                    return Ok(false);
+                }
+                let fallback = (StepPlanes::Own { width, odd: false }, lane);
+                let Some(&idx) = own_of.get(&key).or_else(|| own_of.get(&fallback)) else {
+                    return Ok(false);
+                };
+                let Some(guard) = FlightGuard::try_acquire(&self.in_flight, self.limit) else {
+                    return Ok(false);
+                };
+                if let Err(why) = run_dags_chained(session, prefix, &own_programs[idx]) {
+                    self.stopped = true;
+                    eprintln!("[gaudium] Direct lane route gather stopped: {why}");
+                    return Err(why);
+                }
+                let bytes = (*layers * *own_copy) as u64;
+                let data = match session.download_range(self.staging, 0, bytes) {
+                    Ok(b) => b,
+                    Err(why) => {
+                        self.stopped = true;
+                        eprintln!("[gaudium] Direct lane route download stopped: {why}");
+                        return Ok(true);
+                    }
+                };
+                if *generation == gen_before {
+                    *cached_own = Some((key, data, Arc::new(guard)));
+                }
+                Ok(true)
+            }
         }
     }
 
@@ -647,6 +808,7 @@ impl LaneGather {
                 own_programs,
                 own_of,
                 cached_shared,
+                cached_own,
                 row_bytes,
                 own_copy,
                 layers,
@@ -660,12 +822,10 @@ impl LaneGather {
                             let Some((programs, layer_stride)) = shared.get(&shape) else {
                                 return Gathered::Missing("busy");
                             };
-                            for p in programs {
-                                if let Err(why) = session.run_streamed(p) {
-                                    self.stopped = true;
-                                    eprintln!("[gaudium] Direct lane route gather stopped: {why}");
-                                    return Gathered::Missing("fault");
-                                }
+                            if let Err(why) = run_dags(session, programs) {
+                                self.stopped = true;
+                                eprintln!("[gaudium] Direct lane route gather stopped: {why}");
+                                return Gathered::Missing("fault");
                             }
                             let bytes = (*layers * *layer_stride) as u64;
                             let all = match session.download_range(self.staging, 0, bytes) {
@@ -688,31 +848,33 @@ impl LaneGather {
                         )
                     }
                     StepPlanes::Own { width, odd } => {
-                        let Some(guard) = FlightGuard::try_acquire(&self.in_flight, self.limit) else {
-                            return Gathered::Missing("busy");
-                        };
                         let key = (StepPlanes::Own { width, odd }, lane);
-                        let fallback = (StepPlanes::Own { width, odd: false }, lane);
-                        let Some(&idx) = own_of.get(&key).or_else(|| own_of.get(&fallback)) else {
-                            return Gathered::Missing("busy");
-                        };
-                        for p in &own_programs[idx] {
-                            if let Err(why) = session.run_streamed(p) {
+                        if let Some((_, data, guard)) = cached_own.take().filter(|(k, ..)| *k == key) {
+                            (Some(data), *own_copy, guard)
+                        } else {
+                            let Some(guard) = FlightGuard::try_acquire(&self.in_flight, self.limit) else {
+                                return Gathered::Missing("busy");
+                            };
+                            let fallback = (StepPlanes::Own { width, odd: false }, lane);
+                            let Some(&idx) = own_of.get(&key).or_else(|| own_of.get(&fallback)) else {
+                                return Gathered::Missing("busy");
+                            };
+                            if let Err(why) = run_dags(session, &own_programs[idx]) {
                                 self.stopped = true;
                                 eprintln!("[gaudium] Direct lane route gather stopped: {why}");
                                 return Gathered::Missing("fault");
                             }
+                            let bytes = (*layers * *own_copy) as u64;
+                            let data = match session.download_range(self.staging, 0, bytes) {
+                                Ok(b) => Some(b),
+                                Err(why) => {
+                                    self.stopped = true;
+                                    eprintln!("[gaudium] Direct lane route download stopped: {why}");
+                                    return Gathered::Missing("fault");
+                                }
+                            };
+                            (data, *own_copy, Arc::new(guard))
                         }
-                        let bytes = (*layers * *own_copy) as u64;
-                        let data = match session.download_range(self.staging, 0, bytes) {
-                            Ok(b) => Some(b),
-                            Err(why) => {
-                                self.stopped = true;
-                                eprintln!("[gaudium] Direct lane route download stopped: {why}");
-                                return Gathered::Missing("fault");
-                            }
-                        };
-                        (data, *own_copy, Arc::new(guard))
                     }
                 };
                 if *generation != gen_before {
@@ -740,12 +902,10 @@ impl LaneGather {
                 let Some(programs) = programs else {
                     return Gathered::Missing("busy");
                 };
-                for p in programs {
-                    if let Err(why) = session.run_streamed(p) {
-                        self.stopped = true;
-                        eprintln!("[gaudium] Direct lane cell gather stopped: {why}");
-                        return Gathered::Missing("fault");
-                    }
+                if let Err(why) = run_dags(session, programs) {
+                    self.stopped = true;
+                    eprintln!("[gaudium] Direct lane cell gather stopped: {why}");
+                    return Gathered::Missing("fault");
                 }
                 let bytes = (*layers * *row_bytes) as u64;
                 let data = match session.download_range(self.staging, 0, bytes) {
@@ -881,8 +1041,21 @@ impl LaneObserver {
 
     /// What the lane loop says. `of`: where the last program left its rows ([`LaneEvent::Wrote`]).
     pub(crate) fn told(&mut self, session: &mut DagSession, event: LaneEvent<'_>, of: StepPlanes) -> Result<(), String> {
-        let mut gather_session = Some(session);
         let watched = crate::observatory::is_watched();
+        if watched {
+            if let LaneEvent::Wrote(rows) = event {
+                if let Some(first) = rows.iter().find(|r| r.rows > 0 && r.reply) {
+                    if let (Some(copy_dags), Some(g)) =
+                        (self.copies.ready_programs(of, first.lane), self.gather.as_mut())
+                    {
+                        if g.run_prefixed(session, copy_dags, of, first.lane, &self.generation)? {
+                            self.copies.held = Some(true);
+                        }
+                    }
+                }
+            }
+        }
+        let mut gather_session = Some(session);
         self.hears_with_watch(event, of, watched, &mut gather_session, |session, program| {
             session.as_mut().unwrap().run_streamed(program).map(drop).map_err(|e| e.to_string())
         })
@@ -1394,5 +1567,41 @@ mod tests {
             (4, true, false),  // watched
             (5, false, true),  // unwatched again
         ]);
+    }
+
+    #[test]
+    fn observatory_lines_support_steered_layer_in_separate_buffer() {
+        use g2cf_exec::arena::Arena;
+        let mut a = Arena::hbm(HBM, 64 << 20).unwrap();
+        let scratch = a.persistent(16 << 20, CACHE_LINE).unwrap();
+        let steer_buf = a.persistent(4 << 20, CACHE_LINE).unwrap();
+        let place = a.persistent(place_bytes(Lanes { count: 2, rows: 4 }), CACHE_LINE).unwrap();
+        let stride = 16_384u64;
+        let rows = [0u64, 1, 2, 3];
+        // Unsteered: all 4 layers in one buffer -> 1 group, identical to `lines`.
+        let plain: Vec<(Span, Span)> = (0..4)
+            .map(|l| (scratch, scratch.subspan(l * 4 * stride, 4 * stride).unwrap()))
+            .collect();
+        let g1 = lines_by_buffer(&plain, |b, s| b.contains(s), stride, &rows, place).unwrap();
+        assert_eq!(g1.len(), 1);
+        assert_eq!(g1[0].1, lines(&plain.iter().map(|v| v.1).collect::<Vec<_>>(), stride, &rows, place).unwrap());
+
+        // Steered: layer 2 lives in `steer_buf` (unsteered `steer_in`) -> 2 groups covering exact
+        // same destination lines as `lines`, with every pair inside its own source buffer.
+        let mut mixed = plain.clone();
+        mixed[2] = (steer_buf, steer_buf.subspan(0, 4 * stride).unwrap());
+        let g2 = lines_by_buffer(&mixed, |b, s| b.contains(s), stride, &rows, place).unwrap();
+        assert_eq!(g2.len(), 2);
+        assert_eq!((g2[0].0, g2[0].1.len()), (scratch, 3 * rows.len()));
+        assert_eq!((g2[1].0, g2[1].1.len()), (steer_buf, rows.len()));
+        let mut got: Vec<_> = g2.iter().flat_map(|(_, m)| m.iter().copied()).collect();
+        let mut want = lines(&mixed.iter().map(|v| v.1).collect::<Vec<_>>(), stride, &rows, place).unwrap();
+        got.sort_by_key(|(_, dst)| dst.address());
+        want.sort_by_key(|(_, dst)| dst.address());
+        assert_eq!(got, want);
+        // Out-of-buffer span fails closed.
+        let mut bad = mixed;
+        bad[1] = (steer_buf, scratch.subspan(0, 4 * stride).unwrap());
+        assert!(lines_by_buffer(&bad, |b, s| b.contains(s), stride, &rows, place).is_err());
     }
 }

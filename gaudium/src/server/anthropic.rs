@@ -1128,6 +1128,8 @@ pub fn translate_with(body: &JsonValue, known: &[JsonValue]) -> R<Translated> {
         "model",
         "seed",
         "min_p",
+        // the day a template that writes the date is told
+        "gaudium_date",
         "gaudium_method",
         "gaudium_a2ui",
         // the generated token ids in the reply's details (exactness checks between runs)
@@ -1146,7 +1148,7 @@ pub fn translate_with(body: &JsonValue, known: &[JsonValue]) -> R<Translated> {
             }
         }
     }
-    super::fusion::forward_controls(body, &mut chat);
+    super::forward_controls(body, &mut chat);
     Ok(Translated {
         chat: obj(chat),
         show_thinking,
@@ -1851,9 +1853,10 @@ mod tests {
         // from host memory): a Messages client must be able to ask for it too
         let t = translate_str(
             r#"{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"hi"}],
-                "cache_prompt":false,"seed":7,"min_p":0.05,"coupled":false}"#,
+                "cache_prompt":false,"seed":7,"min_p":0.05,"coupled":false,"gaudium_date":"2026-12-24"}"#,
         )
         .unwrap();
+        assert_eq!(t.chat.get("gaudium_date").and_then(JsonValue::as_str), Some("2026-12-24"));
         assert_eq!(t.chat.get("cache_prompt").and_then(JsonValue::as_bool), Some(false));
         assert_eq!(t.chat.get("seed").and_then(JsonValue::as_u64), Some(7));
         assert_eq!(t.chat.get("coupled").and_then(JsonValue::as_bool), Some(false));

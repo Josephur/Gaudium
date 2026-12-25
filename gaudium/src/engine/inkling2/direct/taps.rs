@@ -1,8 +1,7 @@
 //! What Inkling 2 Direct tells the shared taps (`engine/insight/direct`): the family's description at the
-//! chunk of this load's caches, and where a step's rows are. A step of one lane keeps the output rows and
-//! the routed experts of every application, and the queries of every global one, until the next step, so
-//! the taps add nothing to its programs. One that several lanes share keeps those the readers take
-//! ([`plan::TapRows`]), and the rest is its scratch. A prompt tile has rows of its own and writes none of
+//! chunk of this load's caches, and where a step's rows are. A step keeps the rows the readers take
+//! ([`plan::TapRows`]) until the next one, and the rest is its scratch, so the taps add nothing to its
+//! programs. A prompt tile has rows of its own and writes none of
 //! them, but for the steered application's. Of that one the taps see the rows before the steering, as in
 //! every other family.
 use crate::engine::direct_experts::pieces::WIDTHS;
@@ -65,7 +64,7 @@ pub(super) fn plan(d: &IkDims, ctx: u64, lanes: usize, probes: Option<&Path>, ni
 fn kept(plan: Option<&DirectPlan>) -> Result<TapRows, String> {
     let Some(p) = plan else { return Ok(TapRows::default()) };
     let app = |unit: Option<u64>| unit.map(usize::try_from).transpose().map_err(|e| e.to_string());
-    Ok(TapRows { bytes: workspace_bytes(plan)?, radar: app(p.radar_unit())?, probed: app(p.probe_unit())?, all: p.observes() })
+    Ok(TapRows { bytes: workspace_bytes(plan)?, radar: app(p.radar_unit())?, probed: app(p.probe_unit())?, all: p.observes(), every: false })
 }
 
 /// What a step writes of buffer `name`, which has room for the widest one.
@@ -253,7 +252,7 @@ mod tests {
         }
         options::configure(options::Options { radar: true, observatory: true, ..Default::default() });
         let ctx = 16 * IK_CHUNK;
-        let d = draft::tests::drafting(ctx, true);
+        let d = draft::tests::drafting(true);
         let why = "--context-radar and --observatory need a staged NIC profile: add --direct-nic <dir> and name a folder";
         for lanes in [1, 4] {
             let (read, rows) = plan_of(&d, ctx, lanes, true).unwrap();
@@ -286,19 +285,19 @@ mod tests {
     #[test]
     fn every_step_leaves_its_rows_where_the_readers_look() {
         for (ctx, fp8) in [(IK_CHUNK, false), (16 * IK_CHUNK, true), (256 * IK_CHUNK, true)] {
-            let d = draft::tests::drafting(ctx, fp8);
+            let d = draft::tests::drafting(fp8);
             let plan = DirectPlan::planned(model(&d), ctx, true, true, true).unwrap();
             let (query_row, hidden_row) = plan.row_bytes();
             let (radar, probed) = (plan.radar_unit().unwrap(), plan.probe_unit().unwrap());
             assert!(plan.reads(blocks(&d)).is_ok());
-            let (p, bufs) = carved(&d, ctx, None);
+            let (p, bufs) = carved_lanes(&d, ctx, 1, kept(Some(&plan)).unwrap(), None);
             plan.check_keys(&[keys(&d, &bufs, radar, None).unwrap()]).unwrap();
             assert!(keys(&d, &bufs, radar - 1, None).is_err(), "a sliding application has no such keys");
             assert_eq!(widths(&d), [1, 2, 4, 8]);
             let chunks = ctx / d.chunk;
             for rows in widths(&d) {
                 let n = u64::from(rows);
-                let l = plan::step_lower(&try_build_step_graph(&d, ctx, chunks, n, &[]).unwrap()).unwrap();
+                let l = plan::lane_lower(&d, &p, chunks, n).unwrap();
                 for unit in 0..d.n_apps as u64 {
                     let all = hidden(&d, &p, &bufs, unit, rows).unwrap();
                     assert_eq!((all.bytes(), written(&l, &format!("A{unit}_out")).0), (n * hidden_row, n * hidden_row), "application {unit}, {rows} rows");
@@ -320,12 +319,13 @@ mod tests {
     /// and every other application where it always is.
     #[test]
     fn the_readers_see_the_rows_before_the_steering() {
-        let d = draft::tests::drafting(IK_CHUNK, true);
+        let d = draft::tests::drafting(true);
         let steered = d.n_apps / 2;
-        let (p, bufs) = carved(&d, IK_CHUNK, Some(steered));
-        let (plain, _) = carved(&d, IK_CHUNK, None);
+        let taps = DirectPlan::planned(model(&d), IK_CHUNK, true, true, true).unwrap();
+        let of = |app| carved_lanes(&d, IK_CHUNK, 1, kept(Some(&taps)).unwrap(), app);
+        let ((p, bufs), (plain, _)) = (of(Some(steered)), of(None));
         for rows in widths(&d) {
-            let l = plan::step_lower_steered(&try_build_step_graph(&d, IK_CHUNK, 1, u64::from(rows), &[]).unwrap(), Some(steered), d.hid).unwrap();
+            let l = plan::lane_lower(&d, &p, 1, u64::from(rows)).unwrap();
             for app in 0..d.n_apps {
                 let name = if app == steered { "steer_in".to_string() } else { format!("A{app}_out") };
                 let seen = hidden(&d, &p, &bufs, app as u64, rows).unwrap();
@@ -343,6 +343,49 @@ mod tests {
         assert!(hidden(&d, &p, &bufs, d.n_apps as u64, 1).is_err());
     }
 
+    /// Whatever is read behind a step a lane takes alone has a buffer in it, whichever readers a load has,
+    /// steered or not, alone or beside other lanes; the rest is scratch, but for a dump.
+    // TODO(rusty-bends-overhaul): a tensor read behind the step that writes it is no scratch of the step.
+    #[test]
+    fn what_is_read_behind_a_step_outlives_it() {
+        let ctx = 4 * IK_CHUNK;
+        let d = draft::tests::drafting(true);
+        let names = |l: &Lowered| l.buffers.iter().filter(|b| b.persistent).map(|b| b.name.clone()).collect::<std::collections::BTreeSet<_>>();
+        for lanes in [1, 4] {
+            for (radar, probes, observe) in (0..8).map(|i| (i & 1 > 0, i & 2 > 0, i & 4 > 0)) {
+                let plan = (radar || probes || observe).then(|| DirectPlan::planned_lanes(model(&d), ctx, lanes_of(&d, lanes), radar, probes, observe).unwrap());
+                for steered in [None, Some(d.n_apps / 2)] {
+                    let (p, bufs) = carved_lanes(&d, ctx, lanes, kept(plan.as_ref()).unwrap(), steered);
+                    let mut read: Vec<String> = [plan::READOUT, "logits"].map(String::from).into();
+                    read.extend(draft::step_taps(&d));
+                    read.extend(steered.into_iter().flat_map(|a| ["steer_in".to_string(), "steer_dir".into(), "steer_dose".into(), format!("A{a}_out")]));
+                    if let Some(plan) = &plan {
+                        read.extend(plan.radar_unit().map(|u| global(&d, u, |m| m.query_name).unwrap()));
+                        read.extend(plan.probe_unit().map(|u| p.step_residual_name(u as usize)));
+                        read.extend((0..d.n_apps).filter(|_| plan.observes()).flat_map(|a| [p.step_residual_name(a), format!("A{a}_rids")]));
+                    }
+                    for rows in widths(&d).into_iter().map(u64::from) {
+                        let all = plan::step_lower_steered(&try_build_step_graph(&d, ctx, 2, rows, &[]).unwrap(), steered, d.hid).unwrap();
+                        // (a lane's own state and words, and the weights)
+                        let own = |n: &String| plan::of_lane(&d, n) || plan::class(&d, n) == plan::Class::Weight;
+                        let want: std::collections::BTreeSet<String> = names(&all).into_iter().filter(own).chain(read.iter().cloned()).collect();
+                        let l = plan::lane_lower(&d, &p, 2, rows).unwrap();
+                        assert_eq!(names(&l), want, "{lanes} lanes, {rows} rows, radar {radar}, probes {probes}, all {observe}, steered {steered:?}");
+                        assert!(l.buffers.iter().filter(|b| b.persistent).all(|b| bufs.get(&b.name).is_some_and(|s| s.bytes() >= b.bytes)));
+                        // (whatever another graph of the load has a buffer of is no scratch, and the binder says so)
+                        let no_buffer = |l: &Lowered| l.buffers.iter().filter(|b| !b.persistent).all(|b| !bufs.contains_key(&b.name));
+                        assert!(no_buffer(&l));
+                        for (n, t) in plan::shared_shapes(lanes, block(&d)).filter(|&(_, t)| lanes > 1 && t == rows) {
+                            assert!(no_buffer(&plan::lanes_lower(&d, &p, 2, t, n).unwrap()), "{n} lanes of {t} rows");
+                        }
+                        let dump = Plan { taps: TapRows { every: true, ..p.taps }, ..p.clone() };
+                        assert_eq!(names(&plan::lane_lower(&d, &dump, 2, rows).unwrap()), names(&all));
+                    }
+                }
+            }
+        }
+    }
+
     /// Every step that several lanes share leaves for the readers, and only with them, the rows and the
     /// experts of its lanes one behind another, and the queries of each where the plan has a buffer for the
     /// lane at that place. A lane's own steps leave theirs where those of a load of one lane do.
@@ -350,7 +393,7 @@ mod tests {
     fn a_shared_step_leaves_the_rows_of_its_lanes_where_the_readers_look() {
         let ctx = 4 * IK_CHUNK;
         for (lanes, drafts, app) in [(2, true, None), (4, false, None), (4, true, Some(5)), (16, true, None)] {
-            let d = draft::tests::drafting(ctx, true);
+            let d = draft::tests::drafting(true);
             let d = if drafts { d } else { IkDims { drafter: None, ..d } };
             let of = lanes_of(&d, lanes);
             assert_eq!((of.count, of.rows), (lanes as u64, if drafts { 16 } else { 4 }));
@@ -395,7 +438,7 @@ mod tests {
     #[test]
     fn a_shared_step_keeps_what_was_asked_for() {
         let ctx = 4 * IK_CHUNK;
-        let d = draft::tests::drafting(ctx, true);
+        let d = draft::tests::drafting(true);
         for (radar, probes) in [(true, false), (false, true)] {
             let taps = DirectPlan::planned_lanes(model(&d), ctx, lanes_of(&d, 4), radar, probes, false).unwrap();
             let (p, _) = carved_lanes(&d, ctx, 4, kept(Some(&taps)).unwrap(), None);
@@ -413,7 +456,7 @@ mod tests {
     /// A load without the drafter runs steps of one row alone, and no reader takes no memory.
     #[test]
     fn a_plain_load_reads_one_row() {
-        let d = IkDims { drafter: None, ..draft::tests::drafting(IK_CHUNK, false) };
+        let d = IkDims { drafter: None, ..draft::tests::drafting(false) };
         assert_eq!(widths(&d), [1]);
         assert_eq!(workspace_bytes(None), Ok(0));
         for (radar, probes, observe) in [(true, false, false), (false, true, true), (true, true, true)] {

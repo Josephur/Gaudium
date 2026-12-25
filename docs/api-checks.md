@@ -77,6 +77,11 @@ and too long requests, simultaneous requests, prompt reuse, the readouts on the 
 Each check proves an effect: a field that is dropped silently fails. Where a model has a drafter, the reply
 must equal the same request with `gaudium_method: "0"`.
 
+Use `--only ignore_eos` to check that a greedy reply continues through its original
+end token to 96 tokens. The check compares token IDs and usage for streamed and
+ordinary replies, checks that false and null match the default, and rejects
+invalid types. It needs a model that finishes the short control reply within 95 tokens.
+
 One line per check: `works`, `refused` (a 400 with its reason), `missing` (the server says it does not offer
 it), `inapplicable` (the model itself has no such thing: the script reads that from its `config.json` when the
 server runs on the same machine) or `broken`. A `~` before the method says that the request ran without the loaded drafter. The exit code

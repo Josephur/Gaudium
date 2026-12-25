@@ -211,8 +211,10 @@ fn reject_missing_cycles_partial_results_and_nonfinite_products() {
 fn only_acknowledged_whole_key_chunks_survive_resume() {
     for done in 0..=8 {
         for prefix in [0, 1, 63, 64, 65, 127, 128, 511, 512] {
-            let keep = retained_chunks(done, prefix, 64, 8).unwrap();
+            let keep = retained_chunks(done, InPlace::of(prefix, false).rows(), 64, 8).unwrap();
             assert_eq!(keep, done.min(prefix / 64));
+            // (rows that came from elsewhere lie where another prompt's were summed up)
+            assert_eq!(retained_chunks(done, InPlace::of(prefix, true).rows(), 64, 8).unwrap(), 0);
             assert_eq!(
                 completed_range(keep, prefix, 64, 8).unwrap(),
                 keep..prefix / 64

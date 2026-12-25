@@ -2324,7 +2324,10 @@ fn flush(shared: &Shared, force: bool, heartbeat: bool) {
                 json_opt_f64(hr[3], 3),
                 json_opt_f64(hr[4], 3),
             ));
-            for (idx, (k, &(gb, file_backed))) in st.host_parts.iter().enumerate() {
+            let media = crate::hostmem::media_held();
+            let media = (media > 0).then(|| ("pictures and clips of the requests", media as f64 / 1e9, false));
+            let parts = st.host_parts.iter().map(|(k, &(gb, file_backed))| (k.as_str(), gb, file_backed));
+            for (idx, (k, gb, file_backed)) in parts.chain(media).enumerate() {
                 if idx > 0 {
                     j.push(',');
                 }
@@ -2521,6 +2524,25 @@ mod tests {
         assert!(path.is_file());
         drop(dev);
         assert!(!path.exists());
+        fs::remove_dir(dir).unwrap();
+    }
+
+    /// (other tests of this process may hold some too)
+    #[test]
+    fn the_record_names_what_pictures_take_of_the_hosts_memory() {
+        let dir = env::temp_dir().join(format!("gaudium_media_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let live = LiveReporter::in_dir(&dir, "gaudium-rust", "test", "engine", false);
+        let mut held = crate::hostmem::MediaHeld::default();
+        held.set(1 << 20);
+        held.set(3_000_000_000);
+        assert!(crate::hostmem::media_held() >= 3_000_000_000);
+        live.set_phase("loading", "a picture");
+        flush(live.shared.as_ref().unwrap(), true, false);
+        let r = read_record(live.path().unwrap());
+        let part = r.get("host_ram").unwrap().get("parts").unwrap().get("pictures and clips of the requests").unwrap();
+        assert!(part.get("gb").unwrap().as_f64().unwrap() >= 3.0);
+        drop((held, live));
         fs::remove_dir(dir).unwrap();
     }
 

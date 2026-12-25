@@ -3,7 +3,7 @@
 use super::{
     experts::{checked, object, ONE},
     hot::{Field, Replay, Rows},
-    planner::{DecodePlan, Tile},
+    planner::{DecodePlan, Product, Tile},
     POISON,
 };
 use crate::synapse::{
@@ -480,7 +480,10 @@ pub(super) fn run(
                         let mut t = (*t).clone();
                         t.input = l.spans[&t.source];
                         t.output = l.spans[&t.destination];
-                        Operation::Gemm(t.bind(l.spans[&t.weight], None)?)
+                        match t.bind(l.spans[&t.weight], None)? {
+                            Product::Bf16(g) => Operation::Gemm(g),
+                            Product::Fp32(g) => Operation::Fp32(g),
+                        }
                     }
                     Step::Kernel(n) => {
                         let k = n.kind as usize;

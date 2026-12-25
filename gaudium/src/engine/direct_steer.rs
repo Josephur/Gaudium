@@ -375,11 +375,23 @@ pub(crate) struct ResolvedStart {
 // TODO(rusty-bends-overhaul): `req.begin_run()` is called on every run regardless of initial mode
 // so at most Run 1 probes `Mode::Auto`; disabled control yields `Fixed(0.0)`; resumed runs carry
 // `prior_verdict` from Run 1.
+/// - Tells the request when it does not begin unsteered: it then goes on from no row that was only read
+///   ahead for an unsteered one ([`Reuse::Asked`](crate::engine::qwen3::prefix_cache::Reuse::Asked)).
+// TODO(rusty-bends-overhaul): a request whose start is anything but `Fixed(0.0)` is marked as steered
+// before it is handed to a card.
 pub(crate) fn resolve_start(
     st: &Steering,
     req: Option<&steer::Request>,
     prompt: &[i32],
 ) -> std::result::Result<ResolvedStart, String> {
+    let start = resolve_plan(st, req, prompt)?;
+    if let Some(r) = req.filter(|_| start.start != SteerStart::Fixed(0.0)) {
+        r.set_steered();
+    }
+    Ok(start)
+}
+
+fn resolve_plan(st: &Steering, req: Option<&steer::Request>, prompt: &[i32]) -> std::result::Result<ResolvedStart, String> {
     let ctl = match req {
         Some(r) => r.resolve_control(st)?,
         None => st.control(),

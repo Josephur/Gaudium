@@ -115,6 +115,8 @@ test('any dense model is shown by the kind its frames name, with the rows its re
   const f = {...rest, model:'Qwen3-8B', kind:'dense', layers:36, rows:16, committed:3,
     sampled_rows:1, bf16_peaks:Array(36).fill([0x3f80])};
   assert.deepEqual(frame(f), f);
+  const lbf16 = {...f, model:'Muse-Glimmer-1.5-30B', precision:'LBF16'};
+  assert.deepEqual(frame(lbf16), lbf16);
   assert.deepEqual([routed(f), sampledRows(f)], [false, 1]);
   assert.equal(sampledRows(dense.frames[0]), dense.frames[0].rows);
   assert.ok(routed(moe.frames[0]) && !routed(dense.frames[0]), 'captures without a kind');

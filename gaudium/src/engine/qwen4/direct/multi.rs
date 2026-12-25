@@ -188,7 +188,7 @@ fn route(t: u64) -> Option<Program> {
         ($n:literal) => {{
             const ABI: abi::Signature = abi::Signature::new(
                 &[
-                    Input(Bf16),
+                    Input(F32),
                     Input(Bf16),
                     Output(I32),
                     Output(F32),
@@ -634,7 +634,9 @@ impl Bound<'_> {
             return Ok(None);
         }
         let [a, b, c] = &d.operands;
-        if let Some(prefix) = b.strip_suffix("_W_dn_inj") {
+        if d.shape.output == "f32" {
+            ops.extend(self.scores(d)?);
+        } else if let Some(prefix) = b.strip_suffix("_W_dn_inj") {
             if d.shape.n != 260
                 || d.shape.k != 8192
                 || !prefix.ends_with("_ahc")
@@ -697,6 +699,17 @@ impl Bound<'_> {
             ops.push(self.project(a, b, c, d.shape.k, d.shape.n)?);
         }
         Ok(split)
+    }
+
+    /// The router's scores, in f32 (`direct_dense::router_scores`).
+    fn scores(&self, d: &super::planner::Dense) -> Result<Vec<Work>> {
+        let [a, w, c] = &d.operands;
+        if !super::planner::is_router(w, &d.shape, self.p.rows) {
+            return Err(format!("{} has an f32 result and is no router", d.node).into());
+        }
+        let [t, k, n] = [self.p.rows, d.shape.k, d.shape.n].map(|v| v as u32);
+        let ops = direct_dense::router_scores(t, k, n, [self.t(a)?, self.b.bank(w)?, self.t(c)?]).map_err(|e| format!("{}: {e:?}", d.node))?;
+        Ok(ops.into_iter().map(Work::Matrix).collect())
     }
 
     /// The two narrow products of a hyper-connection in a wide tile. Sixty-four rows a time they
@@ -1083,6 +1096,9 @@ impl Bound<'_> {
                     continue;
                 }
             }
+            if self.p.idle(n.name) {
+                continue;
+            }
             if active.is_some() {
                 if hoisted.contains(n.name) && n.guid == "fp8_gemm_bf16" {
                     continue;
@@ -1164,6 +1180,7 @@ impl Bound<'_> {
                     return Err(format!("non-view {} ({}) in multi-slot replay", n.name, n.guid).into());
                 }
                 // Zero-copy view aliased by planner::connect()
+                ops.extend(self.idle_rows(n)?);
             } else if n.guid == "convert_to_fp8_bf16" {
                 ops.push(self.cast(n).map_err(|e| format!("{}: {e}", n.name))?);
             } else if n.guid == "gaudium_gdn_chunks" {
@@ -1264,13 +1281,17 @@ impl Bound<'_> {
         let steer_in = Tensor::dense(st.input, &[STEER_HIDDEN as u32, rows])?;
         let steer_discard = Tensor::dense(st.discard, &[STEER_HIDDEN as u32, rows])?;
         let steer_dir = Tensor::dense(st.dir, &[STEER_HIDDEN as u32])?;
-        let steer_dose = Tensor::dense(st.dose, &[crate::engine::direct_steer::DOSE_ELEMS as u32, 1])?;
+        if st.slots == 0 || !rows.is_multiple_of(st.slots) {
+            return Err(format!("steering rows {rows} not divisible by slots {}", st.slots).into());
+        }
+        let rows_per_slot = rows / st.slots;
+        let steer_dose = Tensor::dense(st.dose, &[crate::engine::direct_steer::DOSE_ELEMS as u32, st.slots])?;
         // 1) Run the layer's combine into persistent unsteered `steer_in` and throwaway `steer_discard`.
         comb_args[out0] = steer_in;
         comb_args[out1] = steer_discard;
         ops.push(Work::kernel(comb_prog, comb_args)?);
         // 2) Apply `y = bf16(x - dose * (x . r) * r)` into `L{sl}_R_out` (single writer!).
-        let steer_prog = steer_program(rows, 1)?;
+        let steer_prog = steer_program(rows_per_slot, st.slots)?;
         ops.push(Work::kernel(steer_prog, vec![steer_in, steer_dir, steer_dose, r_out])?);
         // 3) Re-normalize the steered residual into `next_xn` with the exact same `hc_norm` kernel.
         let norm_prog = if self.p.prompt_only {
@@ -1299,6 +1320,9 @@ pub(super) struct SteerBind {
     pub(super) discard: Span,
     pub(super) dir: Span,
     pub(super) dose: Span,
+    /// Number of per-lane dose slots in `dose` (`1` for 1-lane, prompt tiles, and own steps;
+    /// `width` for shared multi-lane steps where `rows == slots * rows_per_slot`).
+    pub(super) slots: u32,
 }
 
 impl SteerBind {
@@ -1306,10 +1330,15 @@ impl SteerBind {
     // disjoint, and disjoint from the step's model, scratch, IDs and route storage.
     fn check(self, rows: u64, b: &RowsBindings<'_>, storage: Span, id_lines: Span) -> Result<()> {
         let row_bytes = STEER_ROW_BYTES.checked_mul(rows).ok_or("steering rows overflow")?;
-        if self.input.bytes() != row_bytes
+        let dose_bytes = crate::engine::direct_steer::DOSE_CELL_BYTES
+            .checked_mul(u64::from(self.slots))
+            .ok_or("steering dose overflow")?;
+        if self.slots == 0
+            || !rows.is_multiple_of(u64::from(self.slots))
+            || self.input.bytes() != row_bytes
             || self.discard.bytes() != row_bytes
             || self.dir.bytes() != STEER_DIR_BYTES
-            || self.dose.bytes() != crate::engine::direct_steer::DOSE_CELL_BYTES
+            || self.dose.bytes() != dose_bytes
         {
             return Err("invalid Qwen4 Direct steering buffer sizes".into());
         }
@@ -1332,49 +1361,99 @@ impl SteerBind {
     }
 }
 
-/// Contiguous HBM layout for Qwen4 Direct single-lane activation steering.
+/// Contiguous HBM layout for Qwen4 Direct activation steering (1-lane and multi-lane).
+///
+/// Layout: `dir` (`32 KiB`), `doses` (`slots * 256 B`), optional dedicated `prefill_dose`
+/// (`256 B` when `slots > 1`; aliases `doses` when `slots == 1`), `input` (`max_rows * 16 KiB`,
+/// persistent unsteered residual for Auto verdict & NIC displays), `discard` (`max_rows * 16 KiB`).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SteerArena {
     pub(super) layer: usize,
     pub(super) max_rows: u64,
+    pub(super) slots: u32,
     pub(super) dir: Span,
-    pub(super) dose: Span,
+    /// Per-lane dose cells (`f32 {64, slots}`).
+    pub(super) doses: Span,
+    /// Single-slot dose cell (`f32 {64, 1}`) used by prompt tiles (aliases `doses` when `slots == 1`).
+    pub(super) prefill_dose: Span,
     pub(super) input: Span,
     pub(super) discard: Span,
 }
 
 impl SteerArena {
-    /// `(direction_bytes, workspace_bytes)` for a steering buffer covering up to `max_rows` rows.
-    pub(super) fn part_bytes(max_rows: u64) -> Result<(u64, u64)> {
+    /// Total dose cells stored in the arena (`1` for 1-lane, `slots + 1` for multi-lane so prompt
+    /// tiles mirror the staging lane's dose without touching sibling lanes' cells).
+    fn dose_cells(slots: u32) -> Result<u64> {
+        if slots == 0 {
+            return Err("steering arena requires at least one slot".into());
+        }
+        Ok(if slots == 1 { 1 } else { u64::from(slots) + 1 })
+    }
+
+    /// `(direction_bytes, workspace_bytes)` for a steering buffer covering up to `max_rows` rows
+    /// and `slots` dose slots.
+    pub(super) fn part_bytes_for(max_rows: u64, slots: u32) -> Result<(u64, u64)> {
         let rows_bytes = STEER_ROW_BYTES.checked_mul(max_rows).ok_or("steering rows overflow")?;
-        let work = crate::engine::direct_steer::DOSE_CELL_BYTES
+        let dose_bytes = crate::engine::direct_steer::DOSE_CELL_BYTES
+            .checked_mul(Self::dose_cells(slots)?)
+            .ok_or("steering dose overflow")?;
+        let work = dose_bytes
             .checked_add(rows_bytes)
             .and_then(|n| n.checked_add(rows_bytes))
             .ok_or("steering workspace overflow")?;
         Ok((STEER_DIR_BYTES, work))
     }
 
-    pub(super) fn total_bytes(max_rows: u64) -> Result<u64> {
-        let (dir, work) = Self::part_bytes(max_rows)?;
+    #[cfg(test)]
+    pub(super) fn part_bytes(max_rows: u64) -> Result<(u64, u64)> {
+        Self::part_bytes_for(max_rows, 1)
+    }
+
+    pub(super) fn total_bytes_for(max_rows: u64, slots: u32) -> Result<u64> {
+        let (dir, work) = Self::part_bytes_for(max_rows, slots)?;
         dir.checked_add(work).ok_or_else(|| "steering total overflow".into())
     }
 
-    // TODO(rusty-bends-overhaul): `dir`, `dose`, `input`, and `discard` partition `span` without
-    // overlap, all cache-line aligned, and exact-sized for `max_rows`.
-    pub(super) fn cut(layer: usize, span: Span, max_rows: u64) -> Result<Self> {
-        let total = Self::total_bytes(max_rows)?;
-        if max_rows == 0 || span.bytes() != total || !span.address().is_multiple_of(CACHE_LINE) {
-            return Err("invalid Qwen4 Direct steering arena".into());
-        }
-        let rows_bytes = STEER_ROW_BYTES * max_rows;
-        let dose_bytes = crate::engine::direct_steer::DOSE_CELL_BYTES;
-        let dir = span.subspan(0, STEER_DIR_BYTES)?;
-        let dose = span.subspan(STEER_DIR_BYTES, dose_bytes)?;
-        let input = span.subspan(STEER_DIR_BYTES + dose_bytes, rows_bytes)?;
-        let discard = span.subspan(STEER_DIR_BYTES + dose_bytes + rows_bytes, rows_bytes)?;
-        Ok(Self { layer, max_rows, dir, dose, input, discard })
+    pub(super) fn total_bytes(max_rows: u64) -> Result<u64> {
+        Self::total_bytes_for(max_rows, 1)
     }
 
+    // TODO(rusty-bends-overhaul): `dir`, `doses`, `prefill_dose` (when slots > 1), `input`, and
+    // `discard` partition `span` without overlap, all cache-line aligned, and exact-sized.
+    pub(super) fn cut_for(layer: usize, span: Span, max_rows: u64, slots: u32) -> Result<Self> {
+        let total = Self::total_bytes_for(max_rows, slots)?;
+        if max_rows == 0 || slots == 0 || span.bytes() != total || !span.address().is_multiple_of(CACHE_LINE) {
+            return Err("invalid Qwen4 Direct steering arena".into());
+        }
+        let cell = crate::engine::direct_steer::DOSE_CELL_BYTES;
+        let rows_bytes = STEER_ROW_BYTES * max_rows;
+        let doses_bytes = cell * u64::from(slots);
+        let all_doses_bytes = cell * Self::dose_cells(slots)?;
+        let dir = span.subspan(0, STEER_DIR_BYTES)?;
+        let doses = span.subspan(STEER_DIR_BYTES, doses_bytes)?;
+        let prefill_dose = if slots == 1 {
+            doses
+        } else {
+            span.subspan(STEER_DIR_BYTES + doses_bytes, cell)?
+        };
+        let input = span.subspan(STEER_DIR_BYTES + all_doses_bytes, rows_bytes)?;
+        let discard = span.subspan(STEER_DIR_BYTES + all_doses_bytes + rows_bytes, rows_bytes)?;
+        Ok(Self { layer, max_rows, slots, dir, doses, prefill_dose, input, discard })
+    }
+
+    pub(super) fn cut(layer: usize, span: Span, max_rows: u64) -> Result<Self> {
+        Self::cut_for(layer, span, max_rows, 1)
+    }
+
+    /// The 256-byte dose cell (`f32 {64, 1}`) of `lane`.
+    pub(super) fn lane_dose(self, lane: usize) -> Result<Span> {
+        if lane >= self.slots as usize {
+            return Err(format!("steering lane {lane} out of range ({})", self.slots).into());
+        }
+        Ok(self.doses.subspan(lane as u64 * crate::engine::direct_steer::DOSE_CELL_BYTES, crate::engine::direct_steer::DOSE_CELL_BYTES)?)
+    }
+
+    /// Binding for a 1-lane step or prompt tile (`slots = 1`, reads `prefill_dose`).
     pub(super) fn bind_slice(self, start_row: u64, rows: u64) -> Result<SteerBind> {
         if rows == 0 || start_row.checked_add(rows).is_none_or(|end| end > self.max_rows) {
             return Err(format!("steering slice {start_row}..+{rows} exceeds {}", self.max_rows).into());
@@ -1386,7 +1465,40 @@ impl SteerArena {
             input: self.input.subspan(off, len)?,
             discard: self.discard.subspan(off, len)?,
             dir: self.dir,
-            dose: self.dose,
+            dose: self.prefill_dose,
+            slots: 1,
+        })
+    }
+
+    /// Binding for a single lane's own verify step (`slots = 1`, reads `lane`'s own dose cell).
+    pub(super) fn bind_lane(self, lane: usize, rows: u64) -> Result<SteerBind> {
+        if rows == 0 || rows > self.max_rows {
+            return Err(format!("steering lane rows {rows} exceeds {}", self.max_rows).into());
+        }
+        let len = rows * STEER_ROW_BYTES;
+        Ok(SteerBind {
+            layer: self.layer,
+            input: self.input.subspan(0, len)?,
+            discard: self.discard.subspan(0, len)?,
+            dir: self.dir,
+            dose: self.lane_dose(lane)?,
+            slots: 1,
+        })
+    }
+
+    /// Binding for a shared multi-lane step (`slots = self.slots`, `rows = slots * rows_per_slot`).
+    pub(super) fn bind_shared(self, rows: u64) -> Result<SteerBind> {
+        if rows == 0 || rows > self.max_rows || !rows.is_multiple_of(u64::from(self.slots)) {
+            return Err(format!("steering shared rows {rows} invalid for slots={} max={}", self.slots, self.max_rows).into());
+        }
+        let len = rows * STEER_ROW_BYTES;
+        Ok(SteerBind {
+            layer: self.layer,
+            input: self.input.subspan(0, len)?,
+            discard: self.discard.subspan(0, len)?,
+            dir: self.dir,
+            dose: self.doses,
+            slots: self.slots,
         })
     }
 
@@ -1826,7 +1938,11 @@ fn proof(p: &RowsPlan, dir: &Path, prefill_commit: bool) -> Result<Library> {
 }
 
 fn proof_steered(p: &RowsPlan, dir: &Path, prefill_commit: bool, steer_layer: Option<usize>) -> Result<Library> {
-    proof_with_taps_and_steer(p, dir, prefill_commit, false, steer_layer)
+    proof_with_taps_and_steer(p, dir, prefill_commit, false, steer_layer.map(|l| (l, 1)))
+}
+
+fn proof_steered_slots(p: &RowsPlan, dir: &Path, prefill_commit: bool, steer_layer: Option<usize>, slots: u32) -> Result<Library> {
+    proof_with_taps_and_steer(p, dir, prefill_commit, false, steer_layer.map(|l| (l, slots)))
 }
 
 fn proof_with_taps(
@@ -1843,7 +1959,7 @@ fn proof_with_taps_and_steer(
     dir: &Path,
     prefill_commit: bool,
     with_taps: bool,
-    steer_layer: Option<usize>,
+    steer_cfg: Option<(usize, u32)>,
 ) -> Result<Library> {
     let mut a = Arena::hbm(0x1001_6000_0000_0000, 160 << 30)?;
     let model = a.persistent(p.layout.bytes(), CACHE_LINE)?;
@@ -1855,10 +1971,11 @@ fn proof_with_taps_and_steer(
     } else {
         None
     };
-    let steer = match steer_layer {
-        Some(layer) => {
-            let span = a.persistent(SteerArena::total_bytes(p.rows)?, CACHE_LINE)?;
-            Some(SteerArena::cut(layer, span, p.rows)?.bind_slice(0, p.rows)?)
+    let steer = match steer_cfg {
+        Some((layer, slots)) => {
+            let span = a.persistent(SteerArena::total_bytes_for(p.rows, slots)?, CACHE_LINE)?;
+            let arena = SteerArena::cut_for(layer, span, p.rows, slots)?;
+            Some(if slots == 1 { arena.bind_slice(0, p.rows)? } else { arena.bind_shared(p.rows)? })
         }
         None => None,
     };
@@ -3685,9 +3802,9 @@ mod tests {
                     total_windows,
                     total_windows * 16,
                 );
-                // (the wide product's two halves and the recurrence's own kernels are among them)
+                // (33 kernels: seven share two windows, 26 stand alone)
                 assert!(
-                    total_windows <= 21,
+                    total_windows <= 28,
                     "T256 ctx={ctx} odd={odd} unexpected kernel windows={total_windows}"
                 );
             }
@@ -3741,8 +3858,6 @@ mod tests {
         let storage = a.persistent(route_bytes(&plan)?, CACHE_LINE)?;
         let bindings = plan.bind(model, scratch)?;
         let r0 = bindings.tensor("R0", false)?;
-        let l3_scores = bindings.tensor("L3_scores", false)?;
-        let l3_ao_part = bindings.tensor("L3_ao_part", false)?;
         let seq = Bound {
             p: &plan,
             b: bindings,
@@ -3793,17 +3908,17 @@ mod tests {
             assert_eq!(ready.last().unwrap().after.len(), 32);
         }
 
-        // 2. All 512 QK and 512 PV Fp32Gemm planes -> full-tensor F32 reader (unbounded fails > 64; chained = 32).
-        for (prefix, span) in [("L3_qk_", l3_scores), ("L3_pv_", l3_ao_part)] {
+        // 2. All 512 QK and 256 PV Fp32Gemm planes (one PV product a row serves both K/V heads) -> a reader of all they write (unbounded fails > 64; chained = 32).
+        for (prefix, planes) in [("L3_qk_", 512), ("L3_pv_", 256)] {
             let indices: Vec<usize> = section
                 .labels
                 .iter()
                 .enumerate()
                 .filter_map(|(i, l)| l.starts_with(prefix).then_some(i))
                 .collect();
-            assert_eq!(indices.len(), 512, "{prefix}");
+            assert_eq!(indices.len(), planes, "{prefix}");
             let base = indices[0];
-            let mut nodes = Vec::with_capacity(513);
+            let mut nodes = Vec::with_capacity(planes + 1);
             for &idx in &indices {
                 let Work::Matrix(op) = &section.ops[idx] else {
                     panic!("expected Fp32Gemm at {prefix}");
@@ -3814,6 +3929,11 @@ mod tests {
                     .collect();
                 nodes.push(Node { op: op.clone(), after });
             }
+            // (the products of a step that takes groups write behind the step's own tensors)
+            let sums: Vec<_> = indices.iter().flat_map(|&i| section.ops[i].operands()[1].clone()).collect();
+            let (from, to) = (sums.iter().map(|s| s.start).min().unwrap(), sums.iter().map(|s| s.end).max().unwrap());
+            assert_eq!(to - from, sums.iter().map(|s| s.end - s.start).sum::<u64>(), "{prefix}");
+            let span = buffers[0].subspan(from - buffers[0].address(), to - from)?;
             let out = a.persistent(span.bytes(), CACHE_LINE)?;
             let op = Operation::Edma(g2cf_exec::packets::dag::EdmaTransfer::linear(
                 span,
@@ -3860,7 +3980,7 @@ mod tests {
             assert_eq!(ready[18].after, vec![17]); // qsa_gather depends on qsa_select
         }
 
-        // 4. Real authenticated L0 grouped MoE (`direct_rows_place` -> `gather`, 10 `copy`, 5 `W12`, 5 `W3` -> `combine`).
+        // 4. Real authenticated L0 grouped MoE (`count` -> `sum` -> `direct_rows_place` -> `gather`, 10 `copy`, 5 `W12`, 5 `W3` -> `combine`).
         {
             let mut nodes = Vec::new();
             for (work, label) in section.ops.iter().zip(section.labels) {
@@ -3878,8 +3998,8 @@ mod tests {
                 };
                 nodes.push(Node { op, after: vec![] });
             }
-            // groups(1) + gather(1) + 5 * (pa + pb + W12 + W3) + combine(1) = 23 ops.
-            assert_eq!(nodes.len(), 23);
+            // count + sum + group + gather + 5 * (pa + pb + W12 + W3) + combine = 25 ops.
+            assert_eq!(nodes.len(), 25);
             let ready = Dag::with_tiled_dependencies(nodes, &buffers)
                 .map_err(|e| format!("moe dag: {e}"))?;
             // combine waits on all 5 W3 trains (groups -> pb -> W3 transitively covers pos).
@@ -4327,9 +4447,9 @@ mod tests {
 
         let span = Arena::hbm(0x1001_6000_0000_0000, total).unwrap().backing();
         let arena = SteerArena::cut(19, span, 64).unwrap();
-        assert!(!arena.dir.overlaps(arena.dose));
+        assert!(!arena.dir.overlaps(arena.doses));
         assert!(!arena.dir.overlaps(arena.input));
-        assert!(!arena.dose.overlaps(arena.input));
+        assert!(!arena.doses.overlaps(arena.input));
         assert!(!arena.input.overlaps(arena.discard));
 
         let s0 = arena.bind_slice(0, 32).unwrap();
@@ -4457,9 +4577,12 @@ mod drafter;
 mod pairs;
 pub(super) mod in_place;
 pub(super) mod groups;
+mod idle;
 pub(super) mod live;
 #[cfg(test)]
 mod offline;
+#[cfg(test)]
+mod router_card;
 pub(in crate::engine::qwen4::direct) mod two_slot;
 mod sum;
 mod window;

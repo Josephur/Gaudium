@@ -1236,18 +1236,17 @@ impl<'a> Qwen4RefTwin<'a> {
                 let h = self.spec.hidden as usize;
                 let ne = self.spec.n_experts as usize;
                 let ef = self.spec.moe_intermediate as usize;
-                // the router logits are a BF16 tensor of the BF16 model: the top-K is taken on
-                // the rounded values (an expert can tie with another only after rounding)
-                let mut logits = router.matvec(x);
-                self.r(&mut logits);
+                // (the router's scores are not rounded in the BF16 model either: the engine picks the
+                // experts from f32 sums, equal ones by the lower number)
+                let logits = router.matvec(x);
                 let mx = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                 let ex: Vec<f64> = logits.iter().map(|&l| ((l - mx) as f64).exp()).collect();
                 let den: f64 = ex.iter().sum();
                 let probs: Vec<f32> = ex.iter().map(|&e| (e / den) as f32).collect();
                 let mut order: Vec<usize> = (0..ne).collect();
                 order.sort_by(|&a, &b| {
-                    probs[b]
-                        .partial_cmp(&probs[a])
+                    logits[b]
+                        .partial_cmp(&logits[a])
                         .unwrap_or(std::cmp::Ordering::Equal)
                         .then(a.cmp(&b))
                 });

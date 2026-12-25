@@ -106,7 +106,7 @@ impl Options {
             return Some(named.clone());
         }
         let shared = self.probes_file.as_ref()?;
-        let own = id.is_some_and(|id| own_probes().contains(id));
+        let own = id.is_some_and(makes_own_probes);
         Some(if own { PathBuf::from(PROBES_AUTO) } else { shared.clone() })
     }
 }
@@ -117,10 +117,36 @@ fn own_probes() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<Str
     OWN_PROBES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+thread_local! {
+    /// What [`set_own_probes`] said inside [`planned_apart`] on this thread.
+    static APART: std::cell::RefCell<Option<std::collections::BTreeMap<String, bool>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `plan` with what it says about probes kept to itself: a plan that nobody loads, for the model
+/// screen, leaves the models of the running server as they are.
+// TODO(rusty-bends-overhaul): behind it, also behind a panic, every model has the probes it had before.
+pub(crate) fn planned_apart<T>(plan: impl FnOnce() -> T) -> T {
+    struct Back(Option<std::collections::BTreeMap<String, bool>>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            APART.set(self.0.take());
+        }
+    }
+    let _back = Back(APART.replace(Some(Default::default())));
+    plan()
+}
+
+fn makes_own_probes(id: &str) -> bool {
+    APART.with_borrow(|a| a.as_ref().and_then(|a| a.get(id).copied())).unwrap_or_else(|| own_probes().contains(id))
+}
+
 /// Says whether model `id` makes its own probes where one file is named for every model: the
 /// server decides it from the checkpoint before it plans the model's memory. Returns whether
-/// this changed.
+/// this changed for the server.
 pub(crate) fn set_own_probes(id: &str, own: bool) -> bool {
+    if APART.with_borrow_mut(|a| a.as_mut().map(|a| a.insert(id.to_string(), own)).is_some()) {
+        return false;
+    }
     let mut ids = own_probes();
     if own { ids.insert(id.to_string()) } else { ids.remove(id) }
 }
@@ -646,6 +672,15 @@ mod tests {
             assert!(set_own_probes(id, false));
         }
         assert!(!auto("own-other"));
+        // a plan for the model screen reads what it said, and the server keeps what it had
+        planned_apart(|| {
+            assert!(!set_own_probes("own-other", true) && auto("own-other"));
+            planned_apart(|| assert!(!auto("own-other")));
+            assert!(auto("own-other"));
+        });
+        assert!(!auto("own-other"));
+        let _ = std::panic::catch_unwind(|| planned_apart(|| { set_own_probes("own-other", true); panic!("a plan that ends") }));
+        assert!(!auto("own-other") && set_own_probes("own-other", true) && set_own_probes("own-other", false));
     }
 
     #[test]

@@ -1118,7 +1118,10 @@ impl Runtime {
         let elapsed = started.elapsed();
         if capture && version == sh.version.load(Ordering::Acquire) {
             if seed || (sh.backend == Backend::DFlash2 && r.drafted == 0) {
-                tap.seed_labels(&r.generated_tokens)
+                // (a reply that was cut is no example)
+                if !r.stopped_by_cancel {
+                    tap.seed_labels(&r.generated_tokens)
+                }
             } else if sh.backend == Backend::DSpine && skip && collect && !r.stopped_by_cancel {
                 // A slow category bypasses the verifier in the foreground.
                 // Without a lattice it would stop getting any assistant-only
@@ -1764,6 +1767,47 @@ mod tests {
     }
 
     #[test]
+    fn ignore_eos_excludes_the_whole_turn_from_single_and_lane_training() {
+        let prompt = [3, 4, 5];
+        for lanes in [false, true] {
+            let lab = Lab::new();
+            let mut o = lab.options("idle");
+            o.source = super::super::config::Source::Both;
+            let rt = lab.owner(o, lanes);
+            let mut engine = Teacher::default();
+            for stop_on_eos in [false, true] {
+                let request = Request {
+                    admission: Some(rt.admission_version()),
+                    ..Request::text(Some("all"))
+                }
+                .for_turn(stop_on_eos);
+                let params = GenParams {
+                    max_new: 12,
+                    stop_on_eos,
+                    ..Default::default()
+                };
+                if lanes {
+                    let capture = rt.lane_capture(&prompt, request);
+                    assert_eq!(capture.is_some(), stop_on_eos);
+                    if let Some(capture) = capture {
+                        capture.finish(&prompt, &[engine.generate_cancellable(
+                            &prompt, &params, None, &mut |_| {},
+                        )]);
+                    }
+                } else {
+                    let report = rt.generate_request(
+                        &mut engine, &prompt, &params, request, None, &mut |_| {},
+                    ).unwrap();
+                    assert_eq!(report.generated_tokens.len(), 12);
+                }
+                // Two prompt labels and eleven reply labels only for the control.
+                assert_eq!(rt.shared.ring.len(), if stop_on_eos { 13 } else { 0 });
+                assert!(rt.shared.replays.lock().unwrap().is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn lane_capture_is_per_choice_revocable_and_deferred_until_real_verification() {
         use super::super::config::Source;
         let lab = Lab::new();
@@ -1798,6 +1842,10 @@ mod tests {
             .unwrap()
             .finish(&ids, &reports);
         // One prompt and two independent replies. Never join their histories.
+        assert_eq!(rt.shared.ring.len(), 6);
+        // A reply that was cut, by its client or by a stop of the server, is no example.
+        let cut = Ok(GenReport { generated_tokens: vec![12, 13, 14], stopped_by_cancel: true, ..Default::default() });
+        rt.lane_capture(&ids, Request::text(None)).unwrap().finish(&ids, &[cut]);
         assert_eq!(rt.shared.ring.len(), 6);
         rt.lane_capture(&[-1; 3], Request::new(None, true))
             .unwrap()

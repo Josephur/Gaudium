@@ -4,10 +4,9 @@
 //! routed experts. Programs lowered without kernel objects (`Library::unread`) bind a stand-in text
 //! under their own operands and contracts, which leaves the SDK the same views to check.
 use super::*;
+use crate::engine::direct_abi::host_kernel;
 use g2cf_exec::{packets::{SyncPool, dag::{CompactOwner, Dag}}, tpc::{KERNEL_BYTES, KernelSpec}};
 use g2cf_proto::mme_indirect::{CAP_ALL, CAP_COMPACT_PITCHES, CAP_COMPACT_SRAM_B};
-
-type Error = Box<dyn std::error::Error>;
 
 /// The calls of `parts` over a session's buffers `data`, and the command pages the SDK takes for them.
 pub(in super::super) fn exact(lib: &Library, parts: &[Section], data: &[Span]) -> Result<[usize; 2]> {
@@ -24,9 +23,6 @@ pub(in super::super) fn exact(lib: &Library, parts: &[Section], data: &[Span]) -
     Ok(out)
 }
 
-/// The text of a kernel that was not read.
-static NO_TEXT: [u8; 32] = [0; 32];
-
 pub(in super::super) struct Host<'k> {
     code: Vec<Authenticated<'k>>,
     pinned: Vec<Authenticated<'k>>,
@@ -41,37 +37,20 @@ pub(in super::super) struct Host<'k> {
 
 impl<'k> Host<'k> {
     /// `data`: the buffers of a session, and `text` and `commands` apart from them. Only a session
-    /// binds a kernel that looks up the H6 tables, so such a one's calls bind the text of another
-    /// kernel under its own operands and contract: the views, and so the edges, are the same.
+    /// installs the H6 tables. Host checks keep the contract and views of every H6 launch.
     pub(in super::super) fn new(lib: &'k Library, data: &[Span], text: Span, commands: Span) -> Result<Self> {
         let texts = &lib.texts;
-        let elf = |file: &str| Kernel::elf(&texts.files[file], ".text").map_err(Error::from);
-        let plain = |file: &str, spec: KernelSpec<'k>| Ok::<_, Error>(!spec.authenticate(elf(file)?)?.needs_h6());
-        let mut other = None;
-        for p in &texts.programs {
-            if !texts.unread && plain(p.file, p.spec)? {
-                other = Some(p.file);
-                break;
-            }
-        }
-        if !texts.unread && other.is_none() {
-            return Err("no kernel binds without the H6 tables".into());
-        }
-        let stand_in = || other.map_or_else(|| Kernel::binary(&NO_TEXT).map_err(Error::from), &elf);
-        let pin = g2cf_proto::crypto::sha384(stand_in()?.text());
-        let own = |file: &str, spec: KernelSpec<'k>| -> Result<Authenticated<'k>> {
-            if !texts.unread {
-                let k = spec.authenticate(elf(file)?)?;
-                if !k.needs_h6() {
-                    return Ok(k);
-                }
-            }
-            Ok(KernelSpec { text_sha384: pin, ..spec }.authenticate(stand_in()?)?)
+        let own = |file: &str, spec: KernelSpec<'k>| {
+            let real = if texts.unread {
+                None
+            } else {
+                Some(spec.authenticate(Kernel::elf(&texts.files[file], ".text")?)?)
+            };
+            host_kernel(spec, None, real)
         };
-        let pinned = texts.pinned.iter().map(|(p, words)| match words {
-            Some(w) if texts.unread => Ok(KernelSpec { text_sha384: pin, ..p.spec }.authenticate_u32_slice(stand_in()?, *w)?),
-            Some(w) => Ok(p.spec.authenticate_u32_slice(elf(p.file)?, *w)?),
-            None => own(p.file, p.spec),
+        let pinned = texts.pinned.iter().map(|&(p, words)| {
+            let real = if texts.unread { None } else { Some(p.authenticate(&texts.files[p.file], words)?) };
+            host_kernel(p.spec, words, real)
         });
         let mut owned = data.to_vec();
         owned.push(text);

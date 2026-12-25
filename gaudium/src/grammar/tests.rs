@@ -704,6 +704,15 @@ fn plan(g: Grammar, think: bool) -> Arc<Plan> {
     Arc::new(Plan::new(g, toy_table(), think.then(|| Pat::new(b"</think>")), start, "test".into()))
 }
 
+/// Asked token by token, a position answers as its mask does.
+fn asked(c: &Constraint, m: &super::constraint::Mask) {
+    let mut p = c.probe().unwrap();
+    for id in 0..toy_table().len() as u32 {
+        assert_eq!(c.admits(&mut p, id), Some(m.has(id)), "token {id} in {c:?}");
+    }
+    assert_eq!(c.admits(&mut p, 1 << 20), None);
+}
+
 /// Every admitted token, decoded one at a time, agrees with the grammar on the whole text.
 #[test]
 fn the_mask_admits_exactly_the_tokens_that_step() {
@@ -713,6 +722,7 @@ fn the_mask_admits_exactly_the_tokens_that_step() {
     let mut text = Vec::new();
     for piece in ["{\"", "name", "\":", " ", "true", "}"] {
         let m = c.mask().unwrap();
+        asked(&c, &m);
         for id in 0..v.len() as u32 {
             let want = match v.kind(id) {
                 Kind::End => {
@@ -735,7 +745,9 @@ fn the_mask_admits_exactly_the_tokens_that_step() {
         text.extend_from_slice(piece.as_bytes());
     }
     assert!(c.complete());
-    assert!(c.mask().unwrap().has(END));
+    let m = c.mask().unwrap();
+    assert!(m.has(END));
+    asked(&c, &m);
     assert!(c.commit(b'x' as i32).is_err());
 }
 
@@ -743,17 +755,22 @@ fn the_mask_admits_exactly_the_tokens_that_step() {
 fn reasoning_is_free_and_the_answer_follows_it() {
     let mut c = Constraint::begin(plan(json_mode(), true));
     let m = c.mask().unwrap();
+    asked(&c, &m);
     // free text and control tokens, but no end before the answer
     assert!(m.has(b'x' as u32) && m.has(b'[' as u32) && m.has(CTL));
     assert!(!m.has(END));
-    for b in b"thinking [not json" {
+    for b in b"thinking [not json</thin" {
         c.commit(*b as i32).unwrap();
+        let m = c.mask().unwrap();
+        asked(&c, &m);
     }
+    c.commit(b'g' as i32).unwrap();
     assert!(c.commit(END as i32).is_err());
     let close = (0..200).find(|&i| toy_table().bytes(i) == b"</think>").unwrap();
     c.commit(close as i32).unwrap();
     assert_eq!(c.phase(), crate::verified::GramPhase::GpAnswer);
     let m = c.mask().unwrap();
+    asked(&c, &m);
     assert!(!m.has(b'x' as u32) && !m.has(CTL) && m.has(b'{' as u32) && m.has(b'\n' as u32));
     let obj = (0..200).find(|&i| toy_table().bytes(i) == b" {\"a\": 1}").unwrap();
     c.commit(obj as i32).unwrap();
@@ -772,6 +789,8 @@ fn a_closing_tag_followed_by_refused_bytes_is_not_admitted() {
     let p = Arc::new(Plan::new(g, v, Some(Pat::new(b"</think>")), start, "t".into()));
     let mut c = Constraint::begin(p);
     assert!(!c.mask().unwrap().has(128));
+    let mut p = c.probe().unwrap();
+    assert_eq!([128, 65].map(|id| c.admits(&mut p, id)), [Some(false), Some(true)]);
     assert!(c.commit(128).is_err());
 }
 
@@ -1011,6 +1030,38 @@ fn a_mask_past_its_work_cap_is_an_error() {
     assert!(c.stats.mask_work_max < MAX_WORK);
 }
 
+/// Questions about single tokens are held to the work of one token a position, and to the request's in all.
+#[test]
+fn questions_about_tokens_are_charged_like_masks() {
+    let s = schema(r#"{"type":"array","items":{"type":"integer"}}"#);
+    let make = |work: u64, request: u64| {
+        let g = build::schema_doc(&s).unwrap();
+        let start = g.start().unwrap();
+        let mut p = Plan::new(g, toy_table(), None, start, "t".into());
+        (p.work_cap, p.request_work_cap) = (work, request);
+        Constraint::begin(Arc::new(p))
+    };
+    let (open, wrong) = (b'[' as u32, b'x' as u32);
+    // what one commit takes: a request with no more than that has nothing left for a question
+    let least = (1..10_000).find(|&n| make(10_000, n).commit(open as i32).is_ok()).unwrap();
+    let mut c = make(10_000, least);
+    let mut p = c.probe().unwrap();
+    assert_eq!(c.admits(&mut p, open), Some(true));
+    let e = c.probed(&p).and_then(|()| c.commit(open as i32)).unwrap_err();
+    assert!(e.contains("in all"), "{e}");
+    // a mask that is built already takes none
+    let mut c = make(10_000, 1_000_000);
+    assert!(c.kept_mask().is_none());
+    let m = c.mask().unwrap();
+    assert_eq!(c.kept_mask(), Some(m));
+    // the questions of one position share a cap, and a refused one has no answer
+    let c = make(200, 1_000_000);
+    let mut p = c.probe().unwrap();
+    let asked = (0..1_000).take_while(|_| c.admits(&mut p, wrong).is_some()).count();
+    assert!((1..1_000).contains(&asked), "{asked}");
+    assert_eq!(c.admits(&mut p, open), None);
+}
+
 #[test]
 fn many_optional_parameters_are_a_clear_refusal() {
     let tool = |n: usize| {
@@ -1248,6 +1299,7 @@ fn logprobs_of_a_constrained_pick_report_only_admitted_tokens() {
                 break;
             }
             let m = c.mask().unwrap();
+            asked(&c, &m);
             // a row whose highest logits are mostly tokens the grammar refuses
             let mut row: Vec<u16> = (0..vocab)
                 .map(|i| f32_to_bf16_rne(((i * 37 + n as usize * 11) % 101) as f32 / 10.0 - 5.0))
@@ -1743,6 +1795,7 @@ fn a_length_bound_far_away_reuses_masks_and_a_near_one_still_binds() {
                 fresh.commit(t).unwrap();
             }
             assert_eq!(*got, *fresh.mask().unwrap(), "after {n} characters");
+            asked(&cached, &got);
         }
         assert_eq!(got.has(b'"' as u32), n >= 2, "after {n} characters");
         assert_eq!(got.has(b'a' as u32), n < 400, "after {n} characters");

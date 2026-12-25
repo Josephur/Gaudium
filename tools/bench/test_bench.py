@@ -213,7 +213,7 @@ class ServerMode(unittest.TestCase):
         self.assertEqual(bench.parse_sampling("0.7"), {"temperature": 0.7, "top_k": 0, "top_p": 1.0, "min_p": 0.0, "seed": 0})
         with FakeServer() as base:
             run(["server", "--base", base, "--only", "code", "--repeats", "1", "--warmup", "0", "--no-think"])
-        self.assertEqual(Handler.seen[-1]["chat_template_kwargs"], {"enable_thinking": False})
+        self.assertEqual(Handler.seen[-1]["chat_template_kwargs"], {"enable_thinking": False, "current_date": "2026-12-24"})
         self.assertNotIn("gaudium_method", Handler.seen[-1], "no method named: the model's default")
 
 

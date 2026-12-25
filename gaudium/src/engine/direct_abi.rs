@@ -93,7 +93,7 @@ pub(crate) const HALVES: u32 = 1 << 30 | 2;
 /// products with diagonal halves (see [`HALVES`]).
 // TODO(rusty-bends-overhaul): a tensor addresses no element outside its span, and the blocks of
 // halves are exactly the elements that `Fp32Gemm::with_diagonal_halves` stores.
-fn tensor(dims: &[u32], el: Element, span: Span) -> Option<Tensor> {
+pub(crate) fn tensor(dims: &[u32], el: Element, span: Span) -> Option<Tensor> {
     let &[half, rows, heads, HALVES, products] = dims else {
         let dims = resolve(dims, el, span.bytes())?;
         let bytes = dims.iter().try_fold(el.bytes(), |p, &s| p.checked_mul(u64::from(s)))?;
@@ -234,6 +234,27 @@ impl Program {
             .authenticate(Kernel::elf(blob, ".text")?)
             .map_err(|e| format!("authenticate {}: {e}", self.file).into())
     }
+}
+
+/// Bind host-only launches against the real operands, scalar count, word slices and validator.
+/// Only a session installs the H6 tables. Where those are needed or no objects were supplied,
+/// use one empty instruction bundle. This cannot check instructions or code size.
+#[cfg(test)]
+pub(crate) fn host_kernel<'a>(
+    spec: KernelSpec<'a>,
+    words: Option<U32Slice>,
+    real: Option<Authenticated<'a>>,
+) -> Result<Authenticated<'a>> {
+    if let Some(k) = real.filter(|k| !k.needs_h6()) {
+        return Ok(k);
+    }
+    static NO_TEXT: [u8; 32] = [0; 32];
+    let spec = KernelSpec { text_sha384: g2cf_proto::crypto::sha384(&NO_TEXT), ..spec };
+    let kernel = Kernel::binary(&NO_TEXT)?;
+    Ok(match words {
+        Some(words) => spec.authenticate_u32_slice(kernel, words)?,
+        None => spec.authenticate(kernel)?,
+    })
 }
 
 /// The index space of one point.
@@ -722,15 +743,19 @@ pub(crate) struct TableKernel {
 }
 
 impl TableKernel {
-    fn authenticate<'a>(&self, blob: &'a [u8]) -> Result<Authenticated<'a>> {
+    fn spec(&self) -> KernelSpec<'static> {
         KernelSpec {
             text_sha384: self.pin,
             operands: self.operands,
             scalar_words: self.scalars,
             validate: self.validate,
         }
-        .authenticate(Kernel::elf(blob, ".text")?)
-        .map_err(|e| format!("authenticate {}: {e}", self.file).into())
+    }
+
+    fn authenticate<'a>(&self, blob: &'a [u8]) -> Result<Authenticated<'a>> {
+        self.spec()
+            .authenticate(Kernel::elf(blob, ".text")?)
+            .map_err(|e| format!("authenticate {}: {e}", self.file).into())
     }
 }
 
@@ -755,12 +780,6 @@ impl TableTexts {
         Ok(Self { defs, files })
     }
 
-    /// Every kernel authenticated, to build launches off the card (host checks of a program).
-    #[cfg(test)]
-    pub(crate) fn authenticated(&self) -> Result<Vec<Authenticated<'_>>> {
-        self.defs.iter().zip(&self.files).map(|(def, file)| def.authenticate(file)).collect()
-    }
-
     /// Upload the kernels to the card.
     pub(crate) fn stage(&self, session: &mut DagSession) -> Result<TableKernels<'_>> {
         let mut code = Vec::with_capacity(self.defs.len());
@@ -772,6 +791,21 @@ impl TableTexts {
         }
         Ok(TableKernels { defs: self.defs, code, handles })
     }
+}
+
+/// When objects were requested, check every pin before substituting any H6 text.
+#[cfg(test)]
+pub(crate) fn host_table<'a>(
+    defs: &'static [TableKernel],
+    read: Option<&'a TableTexts>,
+) -> Result<Vec<Authenticated<'a>>> {
+    if read.is_some_and(|r| r.files.len() != defs.len()) {
+        return Err("wrong number of kernel files for this table".into());
+    }
+    defs.iter().enumerate().map(|(i, def)| {
+        let real = read.map(|r| def.authenticate(&r.files[i])).transpose()?;
+        host_kernel(def.spec(), None, real)
+    }).collect()
 }
 
 /// The staged kernels of a table in one session.

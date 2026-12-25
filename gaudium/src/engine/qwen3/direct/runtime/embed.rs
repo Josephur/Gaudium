@@ -113,8 +113,9 @@ impl Runner<'_> {
                 Ok(())
             }
             Err(e) => {
-                let _ = job.reply.send(Err(e.to_string()));
-                Err(e)
+                let failed = Failed::from(e);
+                let _ = job.reply.send(Err(failed.to_string()));
+                Err(failed.into())
             }
         }
     }

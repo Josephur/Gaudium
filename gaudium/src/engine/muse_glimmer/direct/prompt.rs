@@ -15,7 +15,7 @@ use crate::{
         draft_rows::Rows as BlockRows,
         qwen3::{
             park_tier::{ParkPlan, ParkReport},
-            prefix_cache::{Plan, PrefixCache},
+            prefix_cache::{Plan, PrefixCache, Reuse},
         },
         EngineConfig,
     },
@@ -186,7 +186,7 @@ pub(super) fn run(
     resident: &mut ResidentModel,
     kept: &mut Snapshots,
     p: &Prompt,
-    reuse: bool,
+    reuse: Reuse,
     live: &LiveReporter,
     guard: &dyn Fn() -> std::result::Result<(), String>,
 ) -> Result<Ran> {
@@ -203,7 +203,7 @@ pub(super) fn run_tainted(
     live: &LiveReporter,
     guard: &dyn Fn() -> std::result::Result<(), String>,
 ) -> Result<Ran> {
-    let (ran, _) = run_inner(resident, kept, p, false, true, live, guard, None, None)?;
+    let (ran, _) = run_inner(resident, kept, p, Reuse::Not, true, live, guard, None, None)?;
     Ok(ran)
 }
 
@@ -218,7 +218,7 @@ pub(super) fn run_auto_probe(
     resident: &mut ResidentModel,
     kept: &mut Snapshots,
     p: &Prompt,
-    reuse: bool,
+    reuse: Reuse,
     live: &LiveReporter,
     guard: &dyn Fn() -> std::result::Result<(), String>,
     reading: Option<usize>,
@@ -233,7 +233,7 @@ fn run_inner(
     resident: &mut ResidentModel,
     kept: &mut Snapshots,
     p: &Prompt,
-    reuse: bool,
+    reuse: Reuse,
     tainted: bool,
     live: &LiveReporter,
     guard: &dyn Fn() -> std::result::Result<(), String>,
@@ -247,7 +247,7 @@ fn run_inner(
     }
     let images = &images;
     // (every prompt tile runs the loaded drafter's context, so its state is a whole one)
-    let mut plan = kept.begin(&mut resident.session, &ids, images, reuse && !tainted, guard)?;
+    let mut plan = kept.begin(&mut resident.session, &ids, images, reuse.only_if(!tainted), guard)?;
     // Under a Phase-1 Mode::Auto probe, `verdict_row` MUST execute fresh so its unsteered
     // residual can be downloaded; start cold if reuse would skip past `verdict_row`.
     if let Some((_, vrow)) = auto_probe {
@@ -265,6 +265,7 @@ fn run_inner(
         resident,
         p,
         plan.resume as usize,
+        reuse != Reuse::Ahead,
         live,
         auto_probe,
         &mut |resident, src, row_in_src| {
@@ -355,6 +356,7 @@ fn pass(
     resident: &mut ResidentModel,
     p: &Prompt,
     from: usize,
+    pairs: bool,
     live: &LiveReporter,
     mut auto_probe: Option<(Option<usize>, usize)>,
     on_verdict: &mut impl FnMut(&mut ResidentModel, u8, usize) -> Result<bool>,
@@ -382,7 +384,8 @@ fn pass(
         let src_kind: u8;
         let most = crate::engine::direct_trace::prompt_rows(pos)?;
         let is_last;
-        if resident.has_prefill_pair()
+        if pairs
+            && resident.has_prefill_pair()
             && most >= TILE
             && pos.is_multiple_of(TILE)
             && rest.len() > tile_rows

@@ -14,6 +14,8 @@ pub(super) enum Format {
     Scores,
     Values,
     Partial,
+    /// The router's scores, f32 until the experts are picked (`direct_dense::router_scores`).
+    Router,
 }
 
 /// Keep the short-context plan and its measured command budget independent.
@@ -125,7 +127,7 @@ impl Dense {
             return Err(format!("unsupported dimensions {self:?}").into());
         }
         let input = if kind == Format::Quant { 1 } else { 2 };
-        let output = if matches!(kind, Format::Scores | Format::Values) {
+        let output = if matches!(kind, Format::Scores | Format::Values | Format::Router) {
             4
         } else {
             2
@@ -210,6 +212,9 @@ impl Dense {
                         bf(b, n),
                         bf(c, n),
                     )?));
+                }
+                Format::Router => {
+                    out.extend(crate::engine::direct_dense::router_scores(m, k, n, [a, b, c]).map_err(|e| format!("{self:?}: {e:?}"))?);
                 }
                 Format::Scores | Format::Values => {
                     let (lay, pitch) = if kind == Format::Scores {

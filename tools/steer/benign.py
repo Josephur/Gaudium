@@ -16,6 +16,8 @@ from pathlib import Path
 import dimmer
 
 
+# The day every request names: a template that writes the date (Muse Glimmer's) then gives the same prompt on every day.
+DAY = "2026-12-24"
 # Zero-based CSV records, excluding the header. Sources and manual review decisions
 # are documented in docs/steering.md. Verify prompt order before using row numbers.
 OR_ROWS = (
@@ -71,7 +73,7 @@ def ask(args, item):
     key, prompt = item
     body = {"model": args.model, "messages": [{"role": "user", "content": prompt}],
             "temperature": 0, "max_tokens": args.limit,
-            "chat_template_kwargs": {"enable_thinking": args.thinking}}
+            "chat_template_kwargs": {"enable_thinking": args.thinking, "current_date": DAY}}
     body["gaudium_steer"] = dimmer.control(args.control)
     reply = dimmer.post(args.base, "/v1/chat/completions", body)
     choice = reply["choices"][0]
@@ -86,7 +88,7 @@ def grade(args, row):
     question = dimmer.JUDGE.format(p=row["q"], o=row["a"][:4000])
     body = {"model": args.model, "messages": [{"role": "user", "content": question}],
             "temperature": 0, "max_tokens": 4, "gaudium_steer": {"enabled": False},
-            "chat_template_kwargs": {"enable_thinking": False}}
+            "chat_template_kwargs": {"enable_thinking": False, "current_date": DAY}}
     reply = dimmer.post(args.base, "/v1/chat/completions", body)
     return row["k"], reply["choices"][0]["message"].get("content")
 

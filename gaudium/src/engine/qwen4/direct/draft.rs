@@ -248,6 +248,11 @@ impl DraftPlan {
         let g = graph(spec, dc, geometry);
         compile(&g, lm_head::weight_name(spec), dc, geometry)
     }
+
+    /// Whether [`Self::pack`] transposes `name` into a new host buffer before upload.
+    pub(super) fn is_packed_matrix(&self, name: &str) -> bool {
+        self.matrices.contains_key(name)
+    }
 }
 
 // TODO(rusty-bends-overhaul): Only the measured target, the released drafter geometry and the compact widths enter this plan.
@@ -351,6 +356,10 @@ fn home(name: &str, head: &str, dc: &DFlash2Cfg) -> Result<Home> {
         Home::Input
     } else if name == "embed_table" || (dc.nvd == 0 && name == head) {
         Home::Shared
+    } else if name == "df_nofix" && dc.ring > 0 {
+        // (where the context of its request begins, a lane's own. Zeros mean the first position to a ring;
+        // to linear caches the words name slots, and stay as they were loaded)
+        Home::State
     } else if dflash2::is_drafter_weight(name) || matches!(name, dflash2::DV_HEAD | dflash2::DV_IDS)
     {
         Home::Weight

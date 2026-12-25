@@ -12,7 +12,7 @@ mod link;
 pub(crate) use dspine::{preflight_dspine, start_dspine};
 mod owner;
 use super::{decode, Options};
-use crate::engine::insight::direct::link::Ask;
+use crate::engine::{direct_left, insight::direct::link::Ask};
 use crate::{
     engine::{
         direct_close::{keep_closed, Repeats, Teardown},
@@ -70,6 +70,8 @@ fn command(profile: Option<&Path>) -> Command {
         // Step breakdown of the Direct engines (off by default).
         crate::engine::direct_load::packing::ENV,
         "GAUDIUM_DIRECT_STEP_PROF",
+        // The matrix engines' counters are read by the host itself (0).
+        crate::engine::direct_experts::reports::ENV,
         // Opt-out of the Qwen3 Direct 512-row prompt row split.
         "GAUDIUM_DIRECT_ROW_SPLIT",
         // Opt-out of Qwen3 Direct 512-row prompt tiles in the first 4K.
@@ -281,6 +283,7 @@ fn spawn(
         return Err(crate::engine::direct_load::STOPPED.into());
     }
     let child = cmd.spawn().map_err(|e| e.to_string())?;
+    direct_left::started(child.id());
     // Drop the parent's copies of the child descriptors before waiting.
     drop(cmd);
     let mut worker = Worker {
@@ -292,7 +295,7 @@ fn spawn(
         live: LiveReporter::in_memory("gaudium", env!("CARGO_PKG_VERSION"), label),
         ds,
         state: State::Busy,
-        repeats: Repeats::of(&cfg.model_dir),
+        repeats: Repeats::of_server(),
     };
     let init = (|| -> io::Result<Result<(), String>> {
         {
@@ -390,16 +393,19 @@ impl Drop for Worker {
     // Never return the grant while the process can still touch the device.
     fn drop(&mut self) {
         crate::media::native::loan::withdraw(self.child.id());
+        // (the last word is a part of the close)
+        let _closing = direct_left::closes_now();
         let requested = match self.state {
             State::Idle => self.link.respond(CLOSE).is_ok(),
             State::Closing => true,
             State::Busy => false,
         };
-        let quiet = requested && self.link.code().is_ok_and(|c| c == CLOSED);
+        let asked = Instant::now();
+        let quiet = requested && self.link.last_word(&mut self.child, asked).is_ok_and(|c| c == CLOSED);
         self.link.shutdown();
-        let result = self.child.wait();
-        let closed = if !quiet || !result.as_ref().is_ok_and(|s| s.success()) {
-            Some(format!("Direct worker teardown unconfirmed (receipt={quiet}, exit={result:?})"))
+        let left = direct_left::wait(&mut self.child, asked);
+        let closed = if !quiet || left.is_err() {
+            Some(format!("Direct worker teardown unconfirmed (receipt={quiet}, {})", left.err().unwrap_or_default()))
         } else {
             self.repeats.closed()
         };
@@ -481,11 +487,20 @@ impl GenEngine for Worker {
             cancel,
             on_token,
         );
-        match &done {
-            Ok(r) if !r.stopped_by_cancel => self.repeats.whole(),
-            Err(why) if self.state == State::Closing => self.repeats.ended(why),
-            _ => {}
+        if let (Err(why), State::Closing) = (&done, &self.state) {
+            self.repeats.ended(why);
         }
         done
     }
+}
+
+/// A setting that stays behind would compare a switched-off run with itself.
+#[cfg(test)]
+#[test]
+fn the_switch_of_the_reports_reaches_the_worker() {
+    use crate::engine::direct_experts::reports::ENV;
+    assert_eq!(ENV, "GAUDIUM_DIRECT_MME_REPORTS");
+    // (what a server without the setting does as well)
+    std::env::set_var(ENV, "1");
+    assert!(command(None).get_envs().any(|(key, value)| key == ENV && value.is_some_and(|v| v == "1")));
 }

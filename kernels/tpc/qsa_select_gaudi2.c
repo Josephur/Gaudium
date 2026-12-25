@@ -17,8 +17,8 @@
 //        bitmap only: NVV * 2048 = 622592 blocks (2490368 positions); the glue refuses a larger NB.
 //  L1 / L2: VLM holds the keys of the first NVV * 128 blocks (38912 = context 155648). Blocks beyond are counted straight from iss, two
 //  operations per 64 blocks and no key: k1 >= mid is |s| bits >= (mid + 32768) << 15, and a k2 count is the count of
-//  |s| bits >= (bucket << 15) + mid less the count above the bucket (taken once per row). The score is a sum of relu terms, so its
-//  sign bit is set on a zero only (never counted: every threshold is >= 1) and the raw bits compare as the |s| bits do.
+//  |s| bits >= (bucket << 15) + mid less the count above the bucket (taken once per row). A score has no sign,
+//  not even where it is a NaN (gaudium_qsa_score takes it off), so the raw bits compare as the |s| bits do and a row takes exactly K blocks.
 //  The VLM count loop runs 4 VLM vectors per iteration into 4 int16 accumulators (VPU-bound: 2 ops per 128 keys per bisection step).
 //  Counts are summed in int16 lanes (<= NVV per lane) / int32 lanes and reduced in f32 (exact below 2^24).
 //  Output: selected(b) = |s| > tau, or a tie at a block <= upto; b >= nb (the tail, or beyond the row) is set in qsel. One more pass over
@@ -45,7 +45,7 @@ static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsi
 // alike, the compiler re-rolled them into one loop with one latency-bound accumulator chain (~8 cycles per VLM vector instead of 2).
 __local__ short128 KV[NVV];
 
-// the raw bits: against a threshold >= 0 they compare as |s| does, as the sign stands on a zero only
+// the raw bits: against a threshold >= 0 they compare as |s| does, as no score but a zero has a sign
 #define SBITS(s_) ({ float64 _s = (s_); *(int64*)&_s; })
 #define UBITS(s_) ({ float64 _s = (s_); int64 _u = *(int64*)&_s; _u & 0x7FFFFFFF; })
 // level keys of 64 blocks bb with |s| bits u (int64 lanes)

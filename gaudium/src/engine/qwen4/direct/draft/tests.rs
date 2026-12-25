@@ -183,7 +183,7 @@ fn footprint_of_one_lane_at_4096_positions() {
             assert_eq!(forms["dense"], (57, 95));
             assert_eq!((p.levels.len(), p.kernels.len(), p.views), (130, 96, 2));
             assert_eq!(programs.len(), 19);
-            assert_eq!(own, (1_197_986_944, 12_451_840, 656_128));
+            assert_eq!(own, (1_197_986_816, 12_451_840, 656_256));
             assert_eq!(read, 962_068_480);
         }
         assert!(p.storage.tensors().map(|(_, bytes)| bytes).sum::<u64>() <= p.storage.bytes());
@@ -436,7 +436,7 @@ fn weights_are_packed_for_the_products_that_read_them() {
     let reordered: Vec<&str> = p.matrices().collect();
     assert_eq!(reordered.len(), 2 + 5 * 9);
     for (name, bytes) in p.storage.tensors() {
-        let weight = dflash2::is_drafter_weight(name);
+        let weight = p.weights().any(|(w, ..)| w == name);
         assert_eq!(p.pack(name, &vec![0; bytes as usize]).is_ok(), weight);
         if weight && !reordered.contains(&name) {
             let source = vec![1; bytes as usize];

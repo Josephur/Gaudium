@@ -2,9 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { choose, contextLine, contextStops, features, losesImages, nearestStop, parseContext, profiles, slotContext, contextFacts, loadInfo } from '../js/lib/setup.js';
-import { setupJobs } from '../js/lib/setupjob.js';
-import { HttpError, UNREACHABLE, isUnreachable, persist, requestJson } from '../js/lib/net.js';
-import { ENGINE_READS, readEngine } from '../js/lib/api.js';
+import { setupJobs, stopLine, stopTime } from '../js/lib/setupjob.js';
+import { HttpError, STOPPING, UNREACHABLE, isUnreachable, persist, requestJson } from '../js/lib/net.js';
+import { ENGINE_READS, readEngine, stopping } from '../js/lib/api.js';
 
 const ids = ['Base', 'Base-DFlash2', 'Base-Long', 'Base-FP8', 'Other'];
 const rows = profiles(ids.map((id,i) => ({ id, precision:i === 3 ? 'fp8' : 'bf16' })),
@@ -94,6 +94,12 @@ test('an away server is said in plain words everywhere, and only its own message
   const own = await requestJson('/x', {}, reply(503, '{"error":{"message":"engine is parked"}}')).catch(e => e);
   assert.equal(own.message, 'engine is parked'); assert.ok(!isUnreachable(own));
   for (const status of [400, 404, 418, 500, 502, 503, 504, 599]) assert.doesNotMatch(new HttpError(status, null).message, /HTTP/);
+  // a stopping server still answers, and each request with these words: the next server is the one to ask
+  for (const body of [{ error:{ message:STOPPING, type:'server_error' } }, { type:'error', error:{ message:STOPPING } }]) {
+    const stops = await requestJson('/x', {}, reply(503, JSON.stringify(body))).catch(e => e);
+    assert.equal(stops.message, UNREACHABLE); assert.ok(isUnreachable(stops));
+  }
+  assert.ok(readFileSync(new URL('../../gaudium/src/server/fault_exit.rs', import.meta.url), 'utf8').includes(`STOPS: &str = "${STOPPING}"`), 'the server has other words now');
   const aborted = await requestJson('/x', {}, async () => { throw Object.assign(new Error('x'), { name:'AbortError' }); }).catch(e => e);
   assert.ok(!isUnreachable(aborted), 'a stop by the user is no outage');
 });
@@ -107,22 +113,23 @@ test('the screen itself can only read: every change goes through the job of its 
   assert.match(screen, /import \{ UNREACHABLE, getDFusion, readEngine \} from '\.\.\/lib\/api\.js'/);
   assert.doesNotMatch(screen, /fetch\(|loadModel|changeEngine|engineAction|setDFusion/);
   assert.equal(screen.match(/jobs\.start\(/g).length, 1);
-  assert.deepEqual(ENGINE_READS, ['setup', 'management', 'heads', 'context_limits']);
-  for (const action of ['load', 'start', 'park', 'set_context', 'select_head', 'register']) await assert.rejects(readEngine(action), /not a read/);
+  assert.deepEqual(ENGINE_READS, ['setup', 'management', 'heads', 'context_limits', 'load_options']);
+  for (const action of ['load', 'start', 'park', 'set_context', 'set_formats', 'select_head', 'register']) await assert.rejects(readEngine(action), /not a read/);
 });
 
 // ---------------------------------------------------------------------------------------------- the button's job
-// A server in a few lines: `down` answers 502, a load takes `slow` reads of the engine record, a change restarts it.
+// A server in a few lines: `down` answers 502, a load takes `slow` reads of the engine record, a change restarts it. While it stops
+// for that, it refuses `stops` requests in its own words.
 function server(over = {}) {
-  const s = { instance:1, resident:'A', state:'ready', load:null, left:0, down:0, slow:2, busy:0, context:{ A:4096, B:8192 }, refuse:() => '', posts:[], loseAnswer:false, ...over };
-  const gate = () => { if (s.down > 0) { s.down--; throw new HttpError(502, null); } };
+  const s = { instance:1, resident:'A', state:'ready', load:null, left:0, down:0, slow:2, busy:0, stops:0, ending:0, context:{ A:4096, B:8192 }, refuse:() => '', posts:[], loseAnswer:false, ...over };
+  const gate = () => { if (s.ending > 0) { s.ending--; no(503, STOPPING); } if (s.down > 0) { s.down--; throw new HttpError(502, null); } };
   const no = (status, message) => { throw new HttpError(status, { error:{ message } }); };
   const setup = () => ({ instance:s.instance, profiles:Object.entries(s.context).map(([id, context]) => ({ id, context })) });
   const record = () => ({ state:s.state, resident:s.resident, load:s.load && { ...s.load } });
   s.api = {
     read:async action => { gate(); return action === 'setup' ? setup() : { heads:[] }; },
     change:async (action, data) => { gate(); s.posts.push([action, data]); if (s.busy > 0) { s.busy--; no(409, 'busy'); }
-      s.context[data.id] = data.context; s.instance++; s.down = 2; s.state = 'parked';
+      s.context[data.id] = data.context; s.instance++; s.ending = s.stops; s.down = 2; s.state = 'parked';
       if (s.loseAnswer) { s.loseAnswer = false; throw new HttpError(502, null); } return { restarting:true }; },
     load:async (model, disabled) => { gate(); s.posts.push(['load', model, disabled]); if (s.busy > 0) { s.busy--; no(409, 'busy'); }
       if (!(s.resident === model && s.state === 'ready')) { s.load = { model, active:true, error:'' }; s.left = s.slow; }
@@ -172,6 +179,42 @@ test('a context change is sent once even when its answer is lost in the restart'
   assert.equal(s.jobs.get().ended, 'ok', s.jobs.get().error);
   assert.deepEqual(s.posts.map(p => p[0]), ['set_context', 'load']);
   assert.equal(s.context.B, 16384);
+});
+test('a change waits for a server that says it is stopping, also when that server refused the change itself', async () => {
+  let s = server({ stops:4 });
+  await s.jobs.start({ ...planB, context:16384, before:8192 });
+  assert.equal(s.jobs.get().ended, 'ok', s.jobs.get().error); assert.ok(s.seen.includes('server'));
+  assert.deepEqual(s.posts.map(p => p[0]), ['set_context', 'load']); assert.equal(s.context.B, 16384);
+
+  // the button is pressed while somebody else's restart is under way
+  s = server({ ending:3, down:2 });
+  await s.jobs.start({ ...planB, context:16384, before:8192 });
+  assert.equal(s.jobs.get().ended, 'ok', s.jobs.get().error);
+  assert.deepEqual(s.posts.map(p => p[0]), ['set_context', 'load']); assert.equal(s.context.B, 16384);
+});
+test('a long stop: the wait has no end of its own and says what the server waits for', async () => {
+  const words = 'the server was asked to stop and waits until its worker has closed the card';
+  const s = server({ stops:300 }), said = new Set();
+  s.api.stopping = async () => s.ending > 0 ? { status:'stopping', reason:'card_closing', waited_s:300 - s.ending, limit_s:320, error:{ message:words } } : null;
+  s.tick = async () => { await null; said.add(s.jobs.get().stops + ' ' + s.jobs.get().since); };
+  await s.jobs.start({ ...planB, context:16384, before:8192 });
+  assert.equal(s.jobs.get().ended, 'ok', s.jobs.get().error);
+  assert.ok(said.has('The server was asked to stop and waits until its worker has closed the card. 200 s so far, at most 320 s'), [...said].slice(0, 3).join());
+  assert.equal(s.jobs.get().stops + s.jobs.get().since, '', 'nothing of it is left at the end');
+  assert.equal(stopLine(null) + stopTime(null) + stopTime({}), ''); assert.equal(stopLine({ status:'stopping' }), '');
+  // /health answers 503 while it says this; a server that is well, gone or behind a proxy says nothing
+  const says = (status, body) => stopping(async () => ({ ok:status === 200, status, json:async () => JSON.parse(body) }));
+  assert.equal((await says(503, JSON.stringify({ status:'stopping', error:{ message:words } }))).error.message, words);
+  assert.deepEqual([await says(200, '{"status":"ok"}'), await says(502, '<html>'), await says(503, '{"status":"error"}'), await stopping(async () => { throw new TypeError('x'); })], [null, null, null, null]);
+});
+test('the words of a stop that come after the job has gone change nothing', async () => {
+  const s = server({ down:1 }); let answer;
+  s.api.stopping = () => new Promise(ok => { answer = ok; });
+  await s.jobs.start({ ...planB, context:0, before:0 });
+  assert.equal(s.jobs.get().ended, 'ok', s.jobs.get().error); s.jobs.clear(); assert.equal(s.jobs.get(), null);
+  const lost = []; const note = e => lost.push(e.message); process.on('unhandledRejection', note);
+  answer({ status:'stopping', error:{ message:'x' } }); await new Promise(ok => setTimeout(ok, 20)); process.off('unhandledRejection', note);
+  assert.deepEqual(lost, []); assert.equal(s.jobs.get(), null);
 });
 test('a context that does not fit shows the engine\'s numbers and goes back to the old size', async () => {
   const why = 'needs 120.00 GiB of 95.25 GiB of card memory';

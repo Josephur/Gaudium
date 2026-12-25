@@ -4,7 +4,10 @@ use super::{
     abi::{pin, signature, space},
     catalog::Entry,
 };
-use crate::synapse::{ffi::SynDataType, graph::GraphBuilder};
+use crate::{
+    engine::direct_row_list,
+    synapse::{ffi::SynDataType, graph::GraphBuilder},
+};
 use g2cf_exec::tpc::{
     Element::*,
     Operand::{Input, Output},
@@ -28,6 +31,22 @@ pub(super) fn graph(rows: u32, vocab: u64) -> GraphBuilder {
         "tokens",
     );
     g
+}
+/// The lists of the best scores of `rows` rows ([`direct_row_list`]), for a request whose tokens the parent picks.
+pub(super) fn lists(rows: u32, vocab: u64) -> GraphBuilder {
+    let mut g = GraphBuilder::new(&format!("g_direct_row_lists_T{rows}"));
+    let logits = g.add_persistent_tensor("logits", SynDataType::Bf16, &[vocab, rows as u64]);
+    let plane = direct_row_list::LANES as u64;
+    let lists = g.add_persistent_tensor(LISTS, SynDataType::Bf16, &[plane, direct_row_list::LIST_BYTES / (2 * plane), rows as u64]);
+    g.add_node(ROW_LIST, "row_lists", &[logits], &[lists], &[]);
+    g
+}
+/// The lists of a step's rows, as many as the widest reply step has.
+pub(super) const LISTS: &str = "row_lists";
+const ROW_LIST: &str = "gaudium_row_list";
+/// Whether a program that begins with this node reads what a step left, and is no step itself.
+pub(super) fn reads_out(guid: &str) -> bool {
+    matches!(guid, "gaudium_samp_bmax" | ROW_LIST)
 }
 pub(crate) fn supported(p: &crate::engine::GenParams) -> bool {
     p.temperature > 0.
@@ -124,6 +143,16 @@ static READOUTS: &[&[Entry]] = &[
 // TODO(rusty-bends-overhaul): the blocks of a contract made here cover the whole vocabulary, the
 // last one stopping at its end.
 pub(super) fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<super::catalog::made::Shape> {
+    if guid == ROW_LIST {
+        let &[scores, rows] = *dims.first()? else { return None };
+        if !params.is_empty() || !matches!(rows, 1..=24) || !direct_row_list::lists(scores) {
+            return None;
+        }
+        let (own, scalars) = direct_row_list::operands(scores, rows);
+        return own.iter().map(|o| &o.1[..]).eq(dims.iter().copied()).then(|| super::catalog::made::Shape {
+            file: direct_row_list::FILE, text: direct_row_list::ROW_LIST_PIN, ops: direct_row_list::OPS, scalars, space: direct_row_list::steps(rows),
+        });
+    }
     let listed = READOUTS[0].iter().find(|e| e.guid == guid && e.params == params)?.program;
     // the vocabulary and the rows, from the first operand that has them
     let (blocks, rows) = match (guid, dims) {

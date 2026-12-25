@@ -19,6 +19,7 @@ use crate::engine::{
     direct_lanes::{Ask, LanePace, Verified, Way},
     direct_load::check_stop,
     direct_pages::row_pipe::{RowPageKernels, BLOCK_TABLE},
+    direct_prefix,
     direct_row_list,
     direct_select::SelectKernels,
     direct_steer::{SteerKernel, SteerSpans},
@@ -188,7 +189,7 @@ impl JointLayout {
         let tables = take(count * each)?;
         if let Some(retain) = retain {
             let bytes = [HIDDEN, N_KV_HEADS * 16 * HEAD_DIM].map(|row| count * u64::from(ROWS * row) * 2);
-            all.block.kept = Some(Kept::take(retain, bytes, &mut take)?);
+            all.block.keep(Some(Kept::take(retain, bytes, &mut take)?));
         }
         for (i, lane) in lanes.iter_mut().enumerate() {
             let i = i as u64;
@@ -202,7 +203,7 @@ impl JointLayout {
             }
             let (block, ring) = (one.rings[1], rings[i as usize]);
             for lane in std::iter::once(lane).chain(alone.get_mut(i as usize)) {
-                lane.block.kept = all.block.kept.map(|k| k.part(i, count)).transpose()?;
+                lane.block.keep(all.block.kept.map(|k| k.part(i, count)).transpose()?);
                 for (l, s) in lane.layers.iter_mut().enumerate() {
                     (s.k_cache, s.v_cache) = caches(l, i as u32)?;
                 }
@@ -354,8 +355,7 @@ impl JointPlan {
             kernels: m.wide.step,
         })?;
         let draft = prepare_block(session, bound, m.select, texts, &DraftViews::joint(slots, &l.all, &l.lanes), head)?;
-        let own = OwnPlan::all(session, m, l, head)?;
-        Ok(Self { embed, groups, first, chunks, end, context, step_context, draft, own })
+        Ok(Self { embed, groups, first, chunks, end, context, step_context, draft, own: Vec::new() })
     }
 
     /// The programs of a step whose farthest lane that writes ends at row `end`, with the drafter's
@@ -391,37 +391,69 @@ struct OwnPlan {
     draft: PreparedDag,
 }
 
+/// Whether the own steps of `lanes` more lanes, of `each` command pages, fit in `free`.
+fn own_steps_fit(free: usize, each: usize, lanes: usize) -> bool {
+    each.checked_mul(lanes).is_some_and(|pages| pages <= free)
+}
+
 impl OwnPlan {
+    /// A program that fails gives back all that was prepared before it.
     fn prepare(session: &mut DagSession, m: &Making<'_, '_>, own: &ModelLayout, head: DraftHead) -> Result<Self> {
         let (slots, bound, texts) = (m.one, m.bound, m.texts);
         let step = prepare_decode_plan(session, bound, m.rows, slots, texts, own, None, true)?;
-        let context = prepare_context(session, bound, texts, own, &Context {
-            what: "a lane's own context",
-            each: ROWS,
-            taps: own.block.taps_cat,
-            lanes: vec![(own.block.cursor, own)],
-            kernels: [slots.dg_add, slots.rmsnorm_plain_rows, slots.dg_ctx_prep],
-        })?;
-        let draft = prepare_block(session, bound, m.select, texts, &DraftViews::one(slots, own), head)?.pop().ok_or("no program that drafts")?;
-        Ok(Self { step, context, draft })
+        let made = direct_prefix::each(session, [true, false], |session, context| {
+            if !context {
+                return prepare_block(session, bound, m.select, texts, &DraftViews::one(slots, own), head)?.pop().ok_or("no program that drafts".into());
+            }
+            prepare_context(session, bound, texts, own, &Context {
+                what: "a lane's own context",
+                each: ROWS,
+                taps: own.block.taps_cat,
+                lanes: vec![(own.block.cursor, own)],
+                kernels: [slots.dg_add, slots.rmsnorm_plain_rows, slots.dg_ctx_prep],
+            })
+        }, |session, dag| Ok(session.release(dag)?));
+        match made.and_then(|made| <[_; 2]>::try_from(made).map_err(|_| "a lane's own steps lack a program".into())) {
+            Ok([context, draft]) => Ok(Self { step, context, draft }),
+            Err(e) => {
+                step.release(session);
+                Err(e)
+            }
+        }
     }
 
-    /// Those of every lane, or none: a steered step takes a dose for each lane, and what is loaded behind them has to find command pages.
-    // TODO(rusty-bends-overhaul): behind them a quarter of the command pages is free.
-    fn all(session: &mut DagSession, m: &Making<'_, '_>, l: &JointLayout, head: DraftHead) -> Result<Vec<Self>> {
-        if m.steer.is_some() || l.own.is_empty() {
-            return Ok(Vec::new());
-        }
-        let (before, spare) = (session.free_command_pages(), session.total_command_pages() / 4);
+    /// Those of every lane, or none: a steered step takes a dose for each lane, and without them few busy
+    /// lanes take the step of all, whose programs took `shared` command pages. They are loaded behind
+    /// everything else of the load, in what that left.
+    // TODO(rusty-bends-overhaul): nothing of a load is prepared behind them, so they take no page that
+    // an encoder or a reader needs; and a want of command pages never fails the load.
+    fn all(session: &mut DagSession, m: &Making<'_, '_>, l: &JointLayout, head: DraftHead, shared: usize) -> Result<Vec<Self>> {
         let mut out = Vec::with_capacity(l.own.len());
-        for own in &l.own {
+        if m.steer.is_some() {
+            return Ok(out);
+        }
+        let before = session.free_command_pages();
+        // (a guess for the first lane, which only spares a try that cannot end well; then what they took)
+        let mut each = shared;
+        for (i, own) in l.own.iter().enumerate() {
             check_stop()?;
-            out.push(Self::prepare(session, m, own, head)?);
             let free = session.free_command_pages();
-            let each = before.saturating_sub(free).div_ceil(out.len());
-            if free < spare + each * (l.own.len() - out.len()) {
-                eprintln!("[mg-batch] few busy lanes draft in the steps of all lanes: {each} command pages each for its own, {free} free");
-                out.drain(..).for_each(|x| x.release(session));
+            let lacks = if own_steps_fit(free, each, if i == 0 { 1 } else { l.own.len() - i }) {
+                match Self::prepare(session, m, own, head).map_err(|e| format!("({free} pages available): {e}")) {
+                    Ok(made) => {
+                        out.push(made);
+                        each = before.saturating_sub(session.free_command_pages()).div_ceil(i + 1);
+                        None
+                    }
+                    Err(e) if direct_prefix::short_of_pages(&e) => Some(e),
+                    Err(e) => return Err(format!("lane {i} {e}").into()),
+                }
+            } else {
+                Some(format!("{each} command pages each for its own, {free} free"))
+            };
+            if let Some(why) = lacks {
+                out.drain(..).for_each(|x: Self| x.release(session));
+                eprintln!("[mg-batch] few busy lanes draft in the steps of all lanes: {why}");
                 break;
             }
         }
@@ -506,6 +538,12 @@ impl Drafts {
     pub(super) fn new(plan: JointPlan, prompt: PreparedDag, lanes: usize) -> Self {
         let drafting = (0..lanes).map(|_| Drafting::default()).collect();
         Self { plan, prompt, lanes: drafting, pace: LanePace::new(lanes), way: Way::Round, read: None, rows: (0..lanes).map(|_| None).collect(), unread: Vec::new() }
+    }
+
+    /// Loads the steps the lanes take alone, behind everything else of the load (see [`OwnPlan::all`]).
+    pub(super) fn open_own(&mut self, session: &mut DagSession, m: &Making<'_, '_>, l: &JointLayout, head: DraftHead, shared: usize) -> Result<()> {
+        self.plan.own = OwnPlan::all(session, m, l, head, shared)?;
+        Ok(())
     }
 
     /// Lane `lane` takes a request that drafts with `widths`.
@@ -600,8 +638,8 @@ impl Drafts {
             };
             for ask in asks.iter().filter(|a| self.lanes[a.lane].shared(a.left).is_some()) {
                 let sampled = sample::device(ask.params);
-                // rows beside the chain are of use to a request whose picker keeps no state
-                let side = !sample::reads_rows(ask.params) && ask.params.force_tokens.is_none() && direct_row_list::serves(sampled.as_ref());
+                // (rows beside the chain only guess: what a request's own picker says of them comes with the next step)
+                let side = ask.params.force_tokens.is_none() && direct_row_list::serves(sampled.as_ref());
                 let sure = if side { self.sure(ask.lane, (last[ask.lane], at[ask.lane]), sampled.as_ref())? } else { Vec::new() };
                 let sc = &l.lanes[ask.lane].draft.select_sc;
                 let guesses = sampled.as_ref().filter(|p| sample::guesses(p));
@@ -772,6 +810,13 @@ pub(super) fn widths(params: &GenParams) -> std::result::Result<Vec<u64>, String
 mod tests {
     use super::*;
     use super::super::catalog::Fp8Slots;
+
+    /// The own steps of the lanes left take no more command pages than are free.
+    #[test]
+    fn own_steps_need_pages_for_every_lane_left() {
+        assert!(own_steps_fit(8775, 585, 15) && !own_steps_fit(8774, 585, 15));
+        assert!(own_steps_fit(0, 585, 0) && !own_steps_fit(usize::MAX, usize::MAX, 2));
+    }
 
     /// A lane's own step holds that lane's rows alone.
     #[test]

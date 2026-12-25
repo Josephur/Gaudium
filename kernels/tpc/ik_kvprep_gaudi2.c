@@ -9,7 +9,7 @@
 //  in2 kx bf16 {KW_, T}, in3 vx bf16 {KW_, T}: channels [doff, doff + KW NKV) hold the row's taps d (head g, lag l at doff + KW g + l);
 //      read only when dyn is set
 //  in4 kcw f32 {128 NKV, KW} split layout   in5 vcw f32 {128 NKV, KW} split layout (column = lag)   in6 cursor i32 {1}
-//  out0 kcache bf16 {128, C, NKV nch}   out1 vcache bf16 {128, C, NKV nch}
+//  out0 kcache bf16 {128, C, NKV nch}   out1 vcache bf16 {128, C, NKV nch}, or {128 NKV, C, nch}: a chunk's rows hold every value head
 //      ring == 0: nch chunks of C positions, chunk-major batch b = ch NKV + g, position pos -> {pos % C, (pos / C) NKV + g}
 //      ring == 1: one chunk of C slots (a power of two), position pos -> slot pos & (C - 1)
 //      The value rows are stored in the interleaved row order VPERM inside each block of 128 rows (the softmax kernel's P pairs them so).
@@ -61,7 +61,7 @@
 #define ROW(CONV_, K_, DYN_, x_, raw_, cache_, t_) { KEEP(x_, raw_, t_) \
     const float128 _o = NORMED(K_, CONV_(DYN_, x_, raw_, t_)); \
     const int _p = cur + (t_), _pin = _p & (C - 1); \
-    const int5 _oc = {0, ROW_AT(K_, _pin), ring ? g : (_p >> log) * NKV + g, 0, 0}; PUT(K_, cache_, _oc, _o) }
+    const int5 _oc = {(K_) ? 0 : vc0, ROW_AT(K_, _pin), ring ? ((K_) ? g : vg) : (_p >> log) * ((K_) ? NKV : vn) + ((K_) ? g : vg), 0, 0}; PUT(K_, cache_, _oc, _o) }
 // Rows t0 .. t1 - 1 of head g, four at a time where there are four and every lag exists. The -DSAVE build serves a step of one row:
 // one at a time.
 #ifdef SAVE
@@ -94,13 +94,14 @@ void main(tensor kraw, tensor vraw, tensor kx, tensor vx, tensor kcw, tensor vcw
     int5 zc = {0, 0, 0, 0, 0};
     const int cur = s_i32_ld_g(gen_addr(zc, cursor)) + coff;
     const int log = s_u32_find_first((unsigned)C, SW_FIND_ONE | SW_LSB);
+    const int wide = get_dim_size(vcache, 0) > 128, vn = wide ? 1 : NKV;   // value heads side by side
     const int four = KW == 4 && (doff & 127) == 0 && KW * NKV <= 32;
     float64 W[16];   // the head's taps, at most 8 lags
     IK_RUNS(i, t0, left, T)
     for (; left > 0; ++i, t0 = 0) {
         const int t1 = s_i32_min(T, t0 + left);
         left -= t1 - t0;
-        const int is_k = i < NKV, g = is_k ? i : i - NKV, c0 = 128 * g;
+        const int is_k = i < NKV, g = is_k ? i : i - NKV, c0 = 128 * g, vc0 = wide ? c0 : 0, vg = wide ? 0 : g;
         for (int l = 0; l < KW; ++l) { const float128 w = is_k ? LDF2(kcw, c0, l, 0) : LDF2(vcw, c0, l, 0); W[2 * l] = w.v1; W[2 * l + 1] = w.v2; }
 #define TAPS(l_) float128 w##l_; w##l_.v1 = W[2 * l_]; w##l_.v2 = W[2 * l_ + 1];
         TAPS(0) TAPS(1) TAPS(2) TAPS(3)

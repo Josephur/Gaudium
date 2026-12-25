@@ -45,7 +45,7 @@ const MG_ATTN_OUT_PIN: [u8; 48] = pin("be997181f7feb93456be4e361da482e0c107c51cb
 const MG_ATTN_OUT_FP8_PIN: [u8; 48] = pin("122092aefae36bd2a660e486a9f4da11fd28b67ea081b413d261b463324a69fed07794ae0a3de8e9b600b4f36927589e");
 const MG_RESNORM_PIN: [u8; 48] = pin("92faf48cb94ab0fd6f5fd9abf129d75521da577d2306be1818f64fada96ea9e9dc859cd104028f9c7c6a455aebaaee12");
 const MG_RESNORM_FP8_PIN: [u8; 48] = pin("22b81ab8433fc968db94fcce1833374632c91c3daabf607c1de41dfea1e576a014ebfb07aefd4252e52360a944e50573");
-pub(super) const MG_LOGIT_SOFTCAP_PIN: [u8; 48] = pin("73f23baea59e02443a381c527a4a9aacd49d7fb7fc0a08b8443997ba81962ff443df3d009b407364493a72613d4d2316");
+pub(super) const MG_LOGIT_SOFTCAP_PIN: [u8; 48] = pin("42f7a20fe813cf3a9b342e6f1b86b8db29dab8844241e343fc30d9cd947247e3f7fdfc7f7a58f933b166894fa47b4f35");
 const MG_COPY_PIN: [u8; 48] = pin("c89d29a6aff9331b8cf212c82d618f77f9e5fc96c54e01ca4e4bc72631d23721640572bcdd456980b587699f35bdffdb");
 const DG_EMBED_PIN: [u8; 48] = pin("1e409221e8733036deb5be173367fc6fb948f678596b0282fe2b5b0fb0b228375427aaf66d811cec6b0c2fbf9ab223a2");
 const DG_ATTN_PREP_PIN: [u8; 48] = pin("ab7e6d357a17d4ac3afdb08673fdbe88e6882f5938e7de13623e58a39e39a032c617618e8b530dbbad00536c514bbcac");
@@ -1585,14 +1585,11 @@ mod tests {
     use super::{super::abi::Texts, head_space, valid_fp8_pow2_scale, Fp8Slots, Slots, ROW_BOX};
     use crate::engine::muse_glimmer::direct::{head_columns, HEAD_BLOCK, HEAD_BLOCKS, ROWS, VOCAB, VOCAB_PAD};
 
-    /// Every kernel of a load in either weight format has the pinned text, with the kernel files
-    /// of `GAUDIUM_KERNELS` (skipped when they are not there: kernels are built on the SDK host).
+    /// Every kernel of a load in either weight format has the pinned text.
     #[test]
+    #[ignore = "needs GAUDIUM_KERNELS with built TPC objects"]
     fn every_kernel_of_a_load_has_its_pinned_text() {
-        let Some(dir) = std::env::var_os("GAUDIUM_KERNELS").map(std::path::PathBuf::from) else {
-            eprintln!("skipped: GAUDIUM_KERNELS names no kernel directory");
-            return;
-        };
+        let dir = std::path::PathBuf::from(std::env::var_os("GAUDIUM_KERNELS").expect("set GAUDIUM_KERNELS"));
         for values8 in [false, true] {
             Slots::load_all(&mut Texts::new(), &dir, values8).unwrap();
         }

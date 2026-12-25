@@ -1,10 +1,9 @@
 //! K=0 model storage, independent of the command rings and firmware tables.
 //! Reuse the model loader's naming, sentinel expansion and parity convention.
 //! HBM locations stay relative until the owner supplies its data allocation.
-use super::{DecodePlan, GraphBuilder, Result, Span, CACHE_LINE};
+use super::{DecodePlan, GraphBuilder, Product, Result, Span, CACHE_LINE};
 use crate::engine::qwen4::{classify, split_layer, BufKind, Q4Plan};
 use g2cf_exec::arena::Arena;
-use g2cf_mme_desc::Gemm;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -115,6 +114,13 @@ impl Storage {
         self.fixed
             .iter()
             .filter_map(|(name, r)| (r.offset < self.weights).then_some(name.as_str()))
+    }
+
+    /// Physical HBM weights with their unaligned byte sizes.
+    pub(in super::super) fn weight_entries(&self) -> impl Iterator<Item = (&str, u64)> {
+        self.fixed
+            .iter()
+            .filter_map(|(name, r)| (r.offset < self.weights).then_some((name.as_str(), r.bytes)))
     }
 
     // TODO(rusty-bends-overhaul): All model allocations have a unique nonempty, cache-line aligned interval.
@@ -261,7 +267,7 @@ impl Bindings<'_> {
     /// Rehearse all supported MME bindings in plan order using one immutable
     /// route snapshot per layer. The live dispatcher still needs producer waits.
     // TODO(rusty-bends-overhaul): W12 and W3 consume the same checked layer and slot with their own expert strides.
-    pub fn matrices(&self, routes: &[[u32; 8]; 40]) -> Result<Vec<Gemm>> {
+    pub fn matrices(&self, routes: &[[u32; 8]; 40]) -> Result<Vec<Product>> {
         self.plan
             .tiles
             .iter()

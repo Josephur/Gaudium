@@ -1,6 +1,6 @@
 //! The Qwen-VL towers (Qwen3.5 / 3.8, Qwen4) on the card.
 use super::room::Loan;
-use super::{rows, AdapterWeights, DirectVit, Form, LayerWeights, Norm, Patches, Projection, Tower};
+use super::{rows, AdapterWeights, DirectVit, Form, Hold, LayerWeights, Norm, Patches, Projection, Tower, Workspace};
 pub(crate) use crate::engine::lane_media::Fault;
 use crate::engine::lane_media::{EncoderThread, LaneEncoder, LaneInputs};
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
@@ -10,7 +10,7 @@ use crate::vision::{
     packer::VisionPacker,
     PreparedImage, VisionSpec,
 };
-use g2cf_exec::runtime::dag::{DagSession, ResidentBuffer};
+use g2cf_exec::runtime::dag::DagSession;
 use std::{path::Path, sync::Arc};
 
 /// The tower of `vs` for images of up to `max_patches`.
@@ -67,7 +67,7 @@ impl QwenVision {
         store: &SafetensorsStore,
         vs: &VisionSpec,
         tower: Tower,
-        work: Option<ResidentBuffer>,
+        work: Option<Workspace>,
     ) -> super::Result<Self> {
         let packer = VisionPacker::new(store, vs);
         let norm = |name: &str| -> Result<Norm, String> {
@@ -94,7 +94,7 @@ impl QwenVision {
             let bias = fc2.bias.clone();
             Ok(([fc1, fc2].map(|projection| AdapterWeights { projection }), bias))
         };
-        let vit = DirectVit::open_in(session, kernels_dir, tower, work.map(|b| (b, b.span())))?;
+        let vit = DirectVit::open_in(session, kernels_dir, tower, work)?;
         let (adapter, bias) = merger("V_m")?;
         vit.load(session, layer, Some(&norm("V_m_n")?), &adapter)?;
         let (mut biases, mut norms) = (vec![bias], vec![]);
@@ -211,9 +211,41 @@ impl Site {
     /// HBM of the encoder's weights and inputs, and what its layers work in.
     pub(crate) fn hbm_parts(&self) -> super::Result<[u64; 3]> {
         match self {
-            Site::Card(tower) => DirectVit::hbm_parts(tower),
+            Site::Card(tower) => DirectVit::hbm_parts(tower, Hold::Own),
             Site::Host(_) => Ok([0; 3]),
         }
+    }
+
+    /// Loads the encoder on the host. Called before the card is opened, so that a host without room for
+    /// it leaves the card to the other models.
+    pub(crate) fn early(self, store: &SafetensorsStore, vs: &VisionSpec) -> Result<Early, String> {
+        Ok(match self {
+            Site::Card(tower) => Early::Card(tower),
+            Site::Host(budget) => Early::Host(Box::new(HostVision::load(store, vs, budget)?)),
+        })
+    }
+}
+
+/// A load's encoder as the card is opened: the one on the host is loaded, the one on the card is not.
+pub(crate) enum Early {
+    Card(Tower),
+    Host(Box<HostVision>),
+}
+
+impl Early {
+    /// The encoder, once the card is open. Its layers on the card work in `work`.
+    pub(crate) fn finish(
+        self,
+        session: &mut DagSession,
+        kernels: &Path,
+        store: &SafetensorsStore,
+        vs: &VisionSpec,
+        work: Option<Workspace>,
+    ) -> super::Result<Encoder> {
+        Ok(match self {
+            Early::Card(tower) => Encoder::Card(QwenVision::load(session, kernels, store, vs, tower, work)?),
+            Early::Host(host) => Encoder::Host(host),
+        })
     }
 }
 
@@ -406,31 +438,35 @@ mod tests {
         let model = path("GAUDIUM_VIT_MODEL");
         let (vs, store) = (VisionSpec::from_model_dir(&model).unwrap(), SafetensorsStore::open(&model).unwrap());
         let (tower, records) = (tower(&vs, 8192).unwrap(), records(&vs));
-        let [weights, inputs, work] = DirectVit::hbm_parts(&tower).unwrap();
-        let bytes = DirectVit::hbm_bytes(&tower).unwrap() + weights + inputs + work + (1 << 20);
+        let ways = [Hold::Own, Hold::Lent].map(|hold| (hold, DirectVit::hbm_parts(&tower, hold).unwrap()));
+        let work = ways.iter().map(|w| w.1[2]).max().unwrap();
+        let bytes = DirectVit::hbm_bytes(&tower).unwrap() + work + ways.iter().map(|(_, [weights, inputs, _])| weights + inputs + (1 << 20)).sum::<u64>();
         let routed = crate::engine::model_spec(&model).is_ok_and(|m| m.is_moe());
         with_room(&model, bytes, routed, |session, live| {
             live.set_phase("prefill", "encoding images");
             let room = session.alloc_hbm(work).unwrap();
-            let [own, guest] = [None, Some(room)].map(|w| QwenVision::load(session, &path("GAUDIUM_KERNELS"), &store, &vs, tower.clone(), w).unwrap());
+            let mut load = |w| QwenVision::load(session, &path("GAUDIUM_KERNELS"), &store, &vs, tower.clone(), w).unwrap();
+            let own = load(None);
+            let guests = ways.map(|(hold, _)| load(Some(Workspace { buffer: room, span: room.span(), hold })));
             let left = vec![0xffu8; 8 << 20];
             let mut slots = std::collections::BTreeSet::new();
             for (name, img, _) in &records {
                 let want = own.encode(session, None, &[img], &|| false).unwrap();
-                for at in (0..work).step_by(left.len()) {
-                    session.upload_range(room, at, &left[..left.len().min((work - at) as usize)]).unwrap();
+                let size = own.vit.size(img.n_patches()).unwrap().tower.slots;
+                for (guest, (hold, _)) in guests.iter().zip(&ways) {
+                    for at in (0..work).step_by(left.len()) {
+                        session.upload_range(room, at, &left[..left.len().min((work - at) as usize)]).unwrap();
+                    }
+                    let got = guest.encode(session, Some(&Room::default().lend().unwrap()), &[img], &|| false).unwrap();
+                    eprintln!("{name}: {} patches in {size} slots, {hold:?}, same bits {}", img.n_patches(), got == want);
+                    assert!(want.is_some() && got == want, "{name}");
                 }
-                let got = guest.encode(session, Some(&Room::default().lend().unwrap()), &[img], &|| false).unwrap();
-                let size = guest.vit.size(img.n_patches()).unwrap().tower.slots;
-                eprintln!("{name}: {} patches in {size} slots, same bits {}", img.n_patches(), got == want);
-                assert!(want.is_some() && got == want, "{name}");
                 slots.insert(size);
             }
-            assert!(guest.encode(session, None, &[&records[0].1], &|| false).is_err());
+            assert!(guests.iter().all(|g| g.encode(session, None, &[&records[0].1], &|| false).is_err()));
             eprintln!("programs of {slots:?} slots");
-            assert_eq!(slots.len(), guest.vit.sizes.len());
-            own.release(session);
-            guest.release(session);
+            assert_eq!(slots.len(), own.vit.sizes.len());
+            guests.into_iter().chain([own]).for_each(|vit| vit.release(session));
         });
     }
 

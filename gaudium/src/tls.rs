@@ -631,23 +631,29 @@ pub(crate) mod test_util {
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
-    /// A certificate valid for the DNS names and addresses in `names` (`DNS:localhost`,
-    /// `IP:127.0.0.1`, ...). `None` when the test cannot run here (no TLS library or no
-    /// `openssl` command), with the reason on stderr.
-    pub fn test_cert(names: &[&str]) -> Option<TestCert> {
-        if let Err(e) = super::availability() {
-            eprintln!("skipped: {e}");
-            return None;
-        }
+    pub fn require_tls() {
+        super::availability().unwrap_or_else(|e| panic!("TLS tests require OpenSSL 3 (libssl.so.3): {e}"));
+    }
+
+    pub fn openssl(cmd: &mut Command) -> String {
+        let out = cmd.output().expect("TLS tests require the openssl command on PATH");
+        assert!(out.status.success(), "openssl failed: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// A certificate valid for the DNS names and addresses in `names`.
+    pub fn test_cert(names: &[&str]) -> TestCert {
+        require_tls();
         let dir = std::env::temp_dir().join(format!(
             "gaudium-tls-test-{}-{}",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir_all(&dir).ok()?;
+        std::fs::create_dir_all(&dir).unwrap();
         let cert = dir.join("cert.pem");
         let key = dir.join("key.pem");
-        let made = Command::new("openssl")
+        let tc = TestCert { dir, cert, key };
+        openssl(Command::new("openssl")
             .args(["req", "-x509", "-newkey", "ec", "-pkeyopt"])
             .arg("ec_paramgen_curve:prime256v1")
             .args([
@@ -658,28 +664,12 @@ pub(crate) mod test_util {
                 "/CN=gaudium test",
                 "-keyout",
             ])
-            .arg(&key)
+            .arg(&tc.key)
             .arg("-out")
-            .arg(&cert)
+            .arg(&tc.cert)
             .arg("-addext")
-            .arg(format!("subjectAltName={}", names.join(",")))
-            .output();
-        match made {
-            Ok(out) if out.status.success() => Some(TestCert { dir, cert, key }),
-            Ok(out) => {
-                let _ = std::fs::remove_dir_all(&dir);
-                eprintln!(
-                    "skipped: the openssl command could not make a test certificate: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                None
-            }
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&dir);
-                eprintln!("skipped: the openssl command is not available ({e})");
-                None
-            }
-        }
+            .arg(format!("subjectAltName={}", names.join(","))));
+        tc
     }
 }
 
@@ -721,9 +711,7 @@ mod tests {
 
     #[test]
     fn client_and_server_talk_and_the_name_is_checked() {
-        let Some(tc) = test_cert(&["DNS:mcp.example.com", "IP:127.0.0.1"]) else {
-            return;
-        };
+        let tc = test_cert(&["DNS:mcp.example.com", "IP:127.0.0.1"]);
         // by name: the socket goes to 127.0.0.1, the certificate is checked for the name
         let client = TlsClient::new(Some(&tc.cert)).unwrap();
         let (addr, t) = echo_server(TlsServer::new(&tc.cert, &tc.key).unwrap());
@@ -769,12 +757,8 @@ mod tests {
 
     #[test]
     fn server_files_are_checked_and_errors_hold_no_key_material() {
-        let Some(a) = test_cert(&["DNS:localhost"]) else {
-            return;
-        };
-        let Some(b) = test_cert(&["DNS:localhost"]) else {
-            return;
-        };
+        let a = test_cert(&["DNS:localhost"]);
+        let b = test_cert(&["DNS:localhost"]);
         let key_text = std::fs::read_to_string(&a.key).unwrap();
         let key_line = key_text.lines().nth(1).unwrap();
 
@@ -795,9 +779,7 @@ mod tests {
 
     #[test]
     fn a_read_past_the_socket_timeout_is_would_block() {
-        let Some(tc) = test_cert(&["DNS:localhost"]) else {
-            return;
-        };
+        let tc = test_cert(&["DNS:localhost"]);
         let server = TlsServer::new(&tc.cert, &tc.key).unwrap();
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();

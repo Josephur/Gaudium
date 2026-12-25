@@ -164,7 +164,7 @@ macro_rules! base_contracts {
                     let one = point::contract("gaudium_moe_route")?;
                     const ABI: Signature = Signature::new(
                         &[
-                            Input(Bf16),
+                            Input(F32),
                             Input(Bf16),
                             Output(I32),
                             Output(F32),

@@ -3,6 +3,8 @@
 //! reads and writes (its DAG edges) and its TPC tensors.
 
 use super::lower::{Lowered, Op, Operand, Work};
+use super::program::{self, Life};
+use crate::engine::direct_abi::{self, HALVES};
 use crate::engine::direct_order::{predecessors, Access};
 use g2cf_exec::{
     arena::{Span, CACHE_LINE},
@@ -19,40 +21,23 @@ pub(crate) fn up(n: u64) -> Result<u64, String> {
     n.checked_next_multiple_of(ALIGN).ok_or_else(|| "buffer size overflows".to_string())
 }
 
-/// Whether intermediates whose lifetimes do not meet may share bytes. The DAG constructor admits a
-/// rewrite of bytes an earlier operation touched only when every earlier view lies inside the new
-/// write, which lifetime packing of differently sized buffers does not guarantee: each
-/// intermediate keeps its own bytes until the packing places only such rewrites.
-pub(crate) const SHARE_SCRATCH: bool = false;
-
-/// Offsets of the intermediates of `l` inside one scratch area, and its size. With `share`, two
-/// intermediates share bytes only if no operation that touches one runs between the first and
-/// last operation that touch the other: the hazard edges then order the second after the first's
-/// last reader.
-// TODO(rusty-bends-overhaul): two intermediates whose operation intervals intersect (any two
-// without `share`) get disjoint byte ranges, and every range lies inside the returned size.
-pub(crate) fn scratch_with(l: &Lowered, share: bool) -> Result<(Vec<Option<u64>>, u64), String> {
-    let mut life: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
-    for (i, op) in l.ops.iter().enumerate() {
-        for v in op.inputs.iter().chain(&op.outputs) {
-            if !l.buffers[v.buffer].persistent {
-                let e = life.entry(v.buffer).or_insert((i, i));
-                e.1 = i;
-            }
-        }
-    }
-    let mut order: Vec<usize> = life.keys().copied().collect();
-    order.sort_by_key(|&b| (std::cmp::Reverse(l.buffers[b].bytes), b));
-    let mut placed: Vec<(u64, u64, usize, usize)> = Vec::new();
+/// Offsets of the intermediates of `l` inside one scratch area, and its size, by the programs that touch
+/// each.
+// TODO(rusty-bends-overhaul): two intermediates that live in one program at the same time, or on both sides
+// of one, get disjoint byte ranges, and every range lies inside the returned size.
+fn packed(l: &Lowered, lives: &[Option<Life>]) -> Result<(Vec<Option<u64>>, u64), String> {
+    let meet = |a: &Life, b: &Life| a.iter().zip(b).any(|(a, b)| a.0 <= b.1 && b.0 <= a.1);
+    let mut order: Vec<(usize, Life)> = lives.iter().enumerate().filter_map(|(b, life)| Some((b, (*life)?))).collect();
+    order.sort_by_key(|&(b, _)| (std::cmp::Reverse(l.buffers[b].bytes), b));
+    let mut placed: Vec<(u64, u64, Life)> = Vec::new();
     let mut offsets = vec![None; l.buffers.len()];
     let mut total = 0u64;
-    for b in order {
+    for (b, life) in order {
         let size = up(l.buffers[b].bytes.max(1))?;
-        let (first, last) = life[&b];
         let mut busy: Vec<(u64, u64)> = placed
             .iter()
-            .filter(|&&(_, _, f, z)| !share || (f <= last && first <= z))
-            .map(|&(o, s, _, _)| (o, o + s))
+            .filter(|(_, _, other)| meet(&life, other))
+            .map(|&(o, s, _)| (o, o + s))
             .collect();
         busy.sort_unstable();
         let mut at = 0u64;
@@ -62,20 +47,52 @@ pub(crate) fn scratch_with(l: &Lowered, share: bool) -> Result<(Vec<Option<u64>>
             }
             at = at.max(hi);
         }
-        placed.push((at, size, first, last));
+        placed.push((at, size, life));
         offsets[b] = Some(at);
         total = total.max(at.checked_add(size).ok_or("scratch overflows")?);
     }
     Ok((offsets, total))
 }
 
-/// [`scratch_with`] as the runtime places intermediates ([`SHARE_SCRATCH`]).
+/// Where the intermediates of `l` lie. The DAG constructor admits a rewrite of bytes an earlier operation of
+/// the program touched only when every earlier view lies inside the new write, which buffers of different
+/// sizes do not guarantee: only intermediates no program has both of share bytes. A program begins when the
+/// one before it is done.
 pub(crate) fn scratch(l: &Lowered) -> Result<(Vec<Option<u64>>, u64), String> {
-    scratch_with(l, SHARE_SCRATCH)
+    stored_first(l)?;
+    packed(l, &program::lives(l)?)
+}
+
+/// Refuses a graph that reads bytes of an intermediate no operation before stored: what the host or another
+/// graph writes has to be persistent, or the read finds whatever the scratch held.
+// TODO(rusty-bends-overhaul): every byte an operation reads of an intermediate was written by an earlier one.
+fn stored_first(l: &Lowered) -> Result<(), String> {
+    let mut stored: BTreeMap<usize, Vec<(u64, u64)>> = BTreeMap::new();
+    for op in &l.ops {
+        for v in op.inputs.iter().filter(|v| !l.buffers[v.buffer].persistent) {
+            let (mut at, end) = (v.offset, v.offset + v.bytes);
+            for &(lo, hi) in stored.get(&v.buffer).into_iter().flatten() {
+                if lo <= at {
+                    at = at.max(hi);
+                }
+            }
+            if at < end {
+                return Err(format!("{} reads byte {at} of {}, which nothing stored", op.node, l.buffers[v.buffer].name));
+            }
+        }
+        for v in op.outputs.iter().filter(|v| !l.buffers[v.buffer].persistent) {
+            let parts = stored.entry(v.buffer).or_default();
+            parts.push((v.offset, v.offset + v.bytes));
+            parts.sort_unstable();
+        }
+    }
+    Ok(())
 }
 
 /// The span of every buffer of `l`: a persistent one from `persistent` by name (at least as large
-/// as the graph's buffer), an intermediate inside `area` at its [`scratch`] offset.
+/// as the graph's buffer), an intermediate inside `area` at its [`scratch`] offset. An intermediate with
+/// the name of one of `persistent` is refused: whoever reads that buffer would find an older step's.
+// TODO(rusty-bends-overhaul): what a graph writes of a tensor the load has a buffer of lies in that buffer.
 pub(crate) fn spans(l: &Lowered, persistent: &BTreeMap<String, Span>, area: Span) -> Result<Vec<Span>, String> {
     let (offsets, total) = scratch(l)?;
     if total > area.bytes() {
@@ -85,6 +102,7 @@ pub(crate) fn spans(l: &Lowered, persistent: &BTreeMap<String, Span>, area: Span
         .iter()
         .zip(offsets)
         .map(|(b, off)| match off {
+            Some(_) if persistent.contains_key(&b.name) => Err(format!("{} has a buffer and is scratch here", b.name)),
             Some(o) => area.subspan(o, b.bytes).map_err(|e| e.to_string()),
             None => {
                 let s = persistent.get(&b.name).ok_or_else(|| format!("no buffer for {}", b.name))?;
@@ -133,7 +151,11 @@ pub(crate) fn tensors(op: &Op, spans: &[Span]) -> Result<Vec<Tensor>, String> {
                 .iter()
                 .map(|&d| u32::try_from(d).map_err(|_| format!("{}: dim {d} exceeds 32 bits", op.node)))
                 .collect::<Result<Vec<u32>, String>>()?;
-            Tensor::dense(view(spans, v)?, &dims).map_err(|e| format!("{}: {e}", op.node))
+            let (el, span) = (super::kernels::element(v.dtype)?, view(spans, v)?);
+            if dims.contains(&HALVES) {
+                return direct_abi::tensor(&dims, el, span).ok_or_else(|| format!("{}: parts {dims:?} of {} bytes", op.node, v.bytes));
+            }
+            Tensor::dense(span, &dims).map_err(|e| format!("{}: {e}", op.node))
         })
         .collect()
 }
@@ -162,6 +184,24 @@ mod tests {
         }
     }
 
+    /// The position of the second half of a tile was such a buffer once.
+    #[test]
+    fn an_intermediate_nothing_stored_is_refused() {
+        let buf = |n: &str, bytes, persistent| Buffer { name: n.into(), bytes, persistent };
+        let with = |ops, persistent| Lowered { buffers: vec![buf("x", 128, true), buf("a", 256, persistent)], ops, ..Default::default() };
+        let part = |mut op: Op, offset| {
+            op.inputs.iter_mut().chain(&mut op.outputs).filter(|v| v.buffer == 1).for_each(|v| v.offset = offset);
+            op
+        };
+        let (store, read) = (|at| part(op(&[0], &[1]), at), |at| part(op(&[1], &[0]), at));
+        assert!(stored_first(&with(vec![store(128), store(0), read(128), read(0)], false)).is_ok());
+        for ops in [vec![read(0)], vec![read(0), store(0)], vec![store(0), read(128)], vec![store(0), read(64)]] {
+            assert!(stored_first(&with(ops.clone(), false)).is_err());
+            assert!(scratch(&with(ops.clone(), false)).is_err());
+            assert!(stored_first(&with(ops, true)).is_ok());
+        }
+    }
+
     #[test]
     fn scratch_reuses_only_dead_buffers() {
         let buf = |n: &str, bytes, persistent| Buffer { name: n.into(), bytes, persistent };
@@ -170,9 +210,10 @@ mod tests {
             ops: vec![op(&[0], &[1]), op(&[1], &[2]), op(&[2], &[3]), op(&[3], &[0])],
             ..Default::default()
         };
-        let (_, total) = scratch_with(&l, false).unwrap();
-        assert_eq!(total, 384 + 128 + 128);
-        let (off, total) = scratch_with(&l, true).unwrap();
+        let life = |first, last| Some([(first, last), (first, last)]);
+        let (_, total) = packed(&l, &[None, life(0, 1), life(1, 2), Some([(2, 3), (1, 3)])]).unwrap();
+        assert_eq!(total, 384 + 128 + 128, "the other way to cut has a and c in one program");
+        let (off, total) = packed(&l, &[None, life(0, 1), life(1, 2), life(2, 3)]).unwrap();
         assert_eq!(off[0], None);
         // a lives over ops 0..=1, b over 1..=2, c over 2..=3: a and c may share, b may not.
         let (a, b, c) = (off[1].unwrap(), off[2].unwrap(), off[3].unwrap());

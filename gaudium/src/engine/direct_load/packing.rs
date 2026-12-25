@@ -76,6 +76,8 @@ const MAX_THREADS: usize = 32;
 const SPARE: usize = 4;
 /// Bytes of a pinned buffer. The card reads three at a time.
 const PINNED: usize = 2 << 20;
+/// What a file is read by past the page cache.
+const BLOCK: usize = 4096;
 
 /// Takes `--load-threads <n>` from the front of `args` into the environment.
 pub fn take_flag(args: &mut Vec<String>) -> std::result::Result<bool, String> {
@@ -92,6 +94,37 @@ pub fn take_flag(args: &mut Vec<String>) -> std::result::Result<bool, String> {
 fn parse(what: &str, value: &str) -> std::result::Result<usize, String> {
     let n = value.trim().parse().ok().filter(|n| (1..=256).contains(n));
     n.ok_or_else(|| format!("{what} expects 1 to 256 threads, got '{value}'"))
+}
+
+/// Threads that make the weights of a load, for [`in_memory`]: a load refuses a number it cannot read.
+pub(crate) fn load_threads() -> usize {
+    threads().unwrap_or(MAX_THREADS)
+}
+
+/// The most bytes of weights that are named to a [`Pool`] of `threads` threads and not on the card yet.
+fn under_way(threads: usize) -> u64 {
+    ((threads + SPARE) * UPLOAD_CHUNK) as u64
+}
+
+/// The most host memory a load takes to send weights, however few they are and whatever they are made
+/// from: its ordinary buffers ([`heap`]; the pinned ones it has instead where it can are fewer bytes),
+/// and in each thread, the producer's included, the blocks of a file that is not in memory ([`read`]).
+// TODO(rusty-bends-overhaul): never below the buffers and blocks that are alive at one moment.
+pub(crate) fn sending(threads: usize) -> u64 {
+    under_way(threads) + ((threads + 1) * (UPLOAD_CHUNK + BLOCK)) as u64
+}
+
+/// The host memory of a load that makes the weights `all` one behind the other and hands them to a
+/// [`Pool`] of `threads` threads, each as `[bytes it has until its last piece is on the card, bytes it
+/// takes beside them while it is made]`; with the memory it sends them through ([`sending`]).
+// TODO(rusty-bends-overhaul): never below the bytes of the weights that are alive at one moment.
+pub(crate) fn in_memory(all: impl IntoIterator<Item = [u64; 2]>, threads: usize) -> u64 {
+    let [mut total, mut largest, mut second, mut making] = [0u64; 4];
+    for [bytes, beside] in all {
+        (total, largest, second, making) = (total + bytes, largest.max(bytes), second.max(bytes.min(largest)), making.max(beside));
+    }
+    // (the one being made, and one of which only the last piece is under way)
+    total.min(largest + second + under_way(threads)) + making + sending(threads)
 }
 
 /// Threads that make weights: the number asked for, else one less than the cores this process may
@@ -167,7 +200,6 @@ impl From<Codes> for Source<'_> {
 /// Copies `src` to `out`. The whole blocks of a file that is not in memory are read past the page
 /// cache, which takes them from the drive at about twice the rate of page faults.
 pub(crate) fn read(src: &[u8], out: &mut [u8]) {
-    const BLOCK: usize = 4096;
     let cold = cold_mapping(src).and_then(|(file, at)| {
         let lead = at.next_multiple_of(BLOCK as u64) - at;
         let len = src.len().checked_sub(lead as usize)? / BLOCK * BLOCK;
@@ -692,6 +724,22 @@ mod tests {
         assert_eq!(pinned(32, 118 << 20), 44);
         assert_eq!(pinned(1, 118 << 20), 6);
         assert_eq!([pinned(17, 12 << 20), pinned(17, 0)], [0, 0]);
+    }
+
+    /// The memory weights are sent through is asked for beside them, also where there are few or none.
+    #[test]
+    fn a_load_counts_its_buffers_beside_its_weights() {
+        for threads in [1, 17, 32, 256] {
+            let ordinary: u64 = heap(threads).iter().map(|b| b.bytes().len() as u64).sum();
+            let blocks = (threads as u64 + 1) * (UPLOAD_CHUNK + BLOCK) as u64;
+            assert_eq!(sending(threads), ordinary + blocks);
+            assert!((pinned(threads, u64::MAX) * PINNED) as u64 <= ordinary);
+            assert_eq!([in_memory([], threads), in_memory([[5, 3], [7, 0]], threads)], [ordinary + blocks, 15 + ordinary + blocks]);
+            // of many weights two whole ones and the pieces under way
+            let many = in_memory([[1 << 40, 1]; 9], threads);
+            assert_eq!(many, (2 << 40) + 1 + 2 * ordinary + blocks);
+        }
+        assert_eq!(under_way(256), 4160 << 20);
     }
 
     #[test]

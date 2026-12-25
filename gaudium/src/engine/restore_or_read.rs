@@ -14,6 +14,7 @@ use std::{
         mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender},
         Arc, Mutex,
     },
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -26,6 +27,28 @@ const MOMENT: u32 = 8;
 const FIRST: usize = 4;
 /// Blocks the thread is ahead by.
 const AHEAD: usize = 2;
+/// Longest wait of a load for the names of the files. A drive that answers has done so long before.
+const START: Duration = Duration::from_secs(2);
+/// Longest wait of a load's end for a thread that writes a file: it has at most two parts of
+/// [`super::direct_files`] left to write, 128 MiB.
+pub(super) const END: Duration = Duration::from_secs(30);
+
+/// Waits for `thread`, which only asks the drive and has memory of its own, but no longer than `most`. One
+/// that hangs is left alone; whether it ended.
+// TODO(rusty-bends-overhaul): a thread left alone holds neither the card nor memory that a copy of the
+// card uses.
+pub(super) fn end_of(thread: JoinHandle<()>, most: Duration) -> bool {
+    let began = Instant::now();
+    while !thread.is_finished() {
+        if began.elapsed() >= most {
+            eprintln!("[gaudium] saved prompts: the drive has not answered for {:.0} s; nobody waits for the file it was to take", most.as_secs_f64());
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let _ = thread.join();
+    true
+}
 
 /// How fast a load reads prompts, as it measured it: the rows read, from where to where, and the time.
 #[derive(Debug, Default)]
@@ -36,14 +59,28 @@ pub(super) struct ReadSpeed {
 }
 
 impl ReadSpeed {
-    /// What a load like this one measured before.
-    fn of(text: &str) -> Self {
+    /// Adds what a load like this one measured before (`text`), older than all that is there.
+    // TODO(rusty-bends-overhaul): never more than [`SEEN`], and none measured since goes for one.
+    fn recall(&self, text: &str) {
         let line = |l: &str| {
             let mut n = l.split(' ').map(|n| n.parse::<u64>().ok());
             let (from, to, us) = (n.next()??, n.next()??, n.next()??);
             (from < to && us > 0).then(|| (from, to, Duration::from_micros(us)))
         };
-        Self { seen: Mutex::new(text.lines().filter_map(line).take(SEEN).collect()), ..Self::default() }
+        let before: Vec<_> = text.lines().filter_map(line).take(SEEN).collect();
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        for one in before.into_iter().rev() {
+            if seen.len() < SEEN {
+                seen.push_front(one);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn of(text: &str) -> Self {
+        let speed = Self::default();
+        speed.recall(text);
+        speed
     }
 
     fn text(&self) -> String {
@@ -285,9 +322,27 @@ fn not_looked_for<T>(why: &str) -> Option<T> {
 
 impl Drive {
     pub(super) fn new(stores: Vec<Store>) -> Self {
-        let speed = ReadSpeed::of(&stores.first().map(Store::speeds).unwrap_or_default());
-        stores.iter().for_each(|s| drop(s.list()));
-        Self { stores: Arc::new(stores), speed: Arc::new(speed), hanging: Arc::default(), owed: Arc::default(), aside: Arc::default() }
+        Self::within(stores, START)
+    }
+
+    /// A thread of its own asks the drive for the names of the files and the speeds measured before: the
+    /// caller has the card open. After `most` it goes on without them; they count from when they come.
+    // TODO(rusty-bends-overhaul): it returns after `most`, whatever the drive does.
+    fn within(stores: Vec<Store>, most: Duration) -> Self {
+        let own = Self { stores: Arc::new(stores), speed: Arc::default(), hanging: Arc::default(), owed: Arc::default(), aside: Arc::default() };
+        own.aside(|own| {
+            own.stores.iter().for_each(|s| drop(s.list()));
+            own.speed.recall(&own.stores.first().map(Store::speeds).unwrap_or_default());
+        });
+        let began = Instant::now();
+        while own.aside.load(Relaxed) {
+            if began.elapsed() >= most {
+                eprintln!("[gaudium] saved prompts: the drive has not answered for {:.0} s; the load goes on, and no file is used before it does", most.as_secs_f64());
+                break;
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        own
     }
 
     /// Keeps the measured speeds beside the files, for the first request of the next load, where that is
@@ -557,6 +612,27 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
         assert!(slow > 0, "no copy began before the drive hung");
+    }
+
+    /// A drive that hangs at the load holds it up for a moment. The files and speeds it names later serve
+    /// the requests behind, together with what was measured meanwhile.
+    #[test]
+    fn a_drive_that_hangs_at_the_load_does_not_hold_it_up() {
+        let (dir, first, ids, state) = on_disk("load");
+        reads_in(&first, MS(60_000));
+        first.keep_speeds();
+        let store = of_test(&dir, None).1;
+        let stall = Arc::clone(&store.stall_rest);
+        *stall.lock().unwrap() = Stall { from: 0, each: Stall::HANGS };
+        let next = crate::prompt_store::at_once(move || Drive::within(vec![store], MS(50)));
+        assert!(!next.may_have(0, &ids, 0, 512) && next.speed.expect(0, 1000).is_none());
+        next.speed.note(0, 100_000, MS(50_000));
+        *stall.lock().unwrap() = Stall::default();
+        until(|| next.may_have(0, &ids, 0, 512) && next.speed.expect(0, 1000) == Some(MS(60_000)));
+        assert_eq!(next.speed.expect(0, 100_000), Some(MS(50_000)));
+        let (got, end) = all(&next, &ids, None);
+        assert!(got == state && matches!(end, Some(Ok(()))), "{end:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Whoever takes the blocks stops for longer than a moment: the drive is not taken for one that hangs or

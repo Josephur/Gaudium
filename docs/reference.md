@@ -18,6 +18,26 @@ To add a flag or a variable: write its line in `print_usage` (`gaudium/src/main.
 `GAUDIUM_UPDATE_REFERENCE=1 cargo test --test reference_docs` to refresh the copy below, and
 commit both.
 
+## Continuing past end tokens
+
+Set `"ignore_eos": true` in a Chat Completions, Completions, native
+`/completion`, Messages or Responses request to continue past model and
+chat end tokens. Omitting the field or sending null means false. Values
+other than a boolean or null return HTTP 400. JSON output grammars and enabled
+tools require a turn boundary, so combining either with `true` returns
+HTTP 400. Tools disabled with `tool_choice: "none"` do not impose this
+restriction. The mock engine also refuses true because it has only a fixed reply.
+With `ignore_eos` enabled, DFusion can still use its current drafter but
+excludes the entire request and reply from training.
+
+End tokens count toward usage and appear in `gaudium.tokens` when
+`gaudium_return_tokens` is true. Special tokens can be invisible in the
+rendered text. Stop strings, cancellation, context and output limits,
+thinking budgets and the repetition guard still apply. A reply that
+reaches its output limit reports `length` in Chat Completions, including
+when streamed. For a fixed-length benchmark, request a token limit that
+fits the remaining context and set `"gaudium_loop_guard": false`.
+
 ## Qwen4 per-layer embedding storage
 
 `--ple-tier` applies to generation and serving. A server can override it for a registered model with `--model-ple-tier id=SPEC`. The table size comes from the validated checkpoint shards. Qwen4-35B-A3B has 160,003,584 padded rows of 128 BF16 values each, or 38.148 GiB. Placement changes where the engine reads a row. All paths return the same BF16 bytes. The model's FP8 release stores these rows in FP8 with one scale. A Direct engine keeps them so in host RAM, in 19.074 GiB, and turns a row into BF16 when it looks it up.
@@ -494,10 +514,10 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
   --prompt-store <dir>  For tests of long contexts, opt-in (default: off): a request
                         whose prompt starts like one saved in <dir> (absolute; made
                         for its user only) copies that part from disk and reads only
-                        the rest, in any later process. Direct Qwen3.8 with a context
-                        above 4,096, Direct Muse Glimmer and Direct Gemma 4, with
-                        one or several lanes, and one lane of Direct Qwen4 or
-                        Direct Inkling 2.
+                        the rest, in any later process. Direct Qwen3/3.6/3.8 with a
+                        context above 4,096, Direct Muse Glimmer, Direct Gemma 4,
+                        Direct Inkling 2 and block-verifier Direct Qwen4, with one
+                        or several lanes.
                         Several lanes save and restore through host memory
                         (--cache-ram) while the others reply. A file is taken only
                         by a load of the same build, checkpoint, drafter, kernels,
@@ -587,11 +607,22 @@ Serve options:
                         When a fault closes the card for good, answer the waiting
                         requests with the reason, shut down (at most 60 s) and exit
                         with code 75, so that a service manager starts the server
-                        again. <dir> (existing, absolute) keeps the times of these
-                        exits: a third fault within 30 minutes does not exit, the
-                        server then stays, closed, with its message. An ordinary
+                        again. It leaves only once the model's worker has left
+                        the card. <dir> (existing, absolute) keeps the times of these
+                        exits, and of each time a Direct model is loaded again
+                        behind a request that failed on the card. Both count
+                        together: behind two within 30 minutes there is no other,
+                        the server then stays, closed, with its message. An ordinary
                         stop is unchanged. Off by default: the card stays closed
-                        until the server is restarted
+                        until the server is restarted, and two loads within 30
+                        minutes count for this process only
+  --stop-limit <secs>   How long the server, asked to stop, waits at most for its
+                        model's worker process to close the card (default: 320; 5 to
+                        86400). GET /health says meanwhile what it waits for. The
+                        stop limit of your service manager must be at least 30 s
+                        longer: many kill the worker once the server has ended, and
+                        a kill with work under way can reset the card. A second stop
+                        signal does not shorten the wait
   --switch-hold <secs|id=secs>
                         Minimum seconds a loaded model stays resident before a request for
                         another model may swap it out (default: 0, off; up to 86400; or
@@ -672,14 +703,21 @@ Serve options:
                         the position the lane kept. usage counts the prompt once.
                         n > 1 with thinking_budget_tokens is refused (400), and the
                         completion endpoints take n = 1 only
-  --turn-prefill        After a reply, prefill the opening of the conversation's next
-                        turn (the conversation with the reply, up to where the next
-                        message starts) while the card is idle, so the next request
-                        resumes after the previous reply instead of prefilling it
-                        again. A request that arrives stops it at the next prefill
-                        tile. The next request's output is that of a whole prefill.
-                        Engines with prefix reuse, one lane, conversations without
-                        images; default: off
+  --turn-prefill        After a reply, read the opening of the conversation's next
+                        turn ahead (the conversation with the reply, up to where the
+                        next message starts), so the next request resumes after the
+                        previous reply instead of prefilling it again. It starts once
+                        no request has come for half a second, in the lane that holds
+                        the conversation, and a request that arrives stops it behind
+                        the prompt block at work (512 tokens at most on Direct
+                        engines). It takes no memory and no other conversation's
+                        rows, and the next request's output is that of a whole
+                        prefill. Not read ahead: turns with images, videos or audio,
+                        requests with "cache_prompt": false, chats whose last
+                        request was steered. A change of the steering throws away
+                        what was read. The turn_prefill object of /props counts the tokens
+                        read, used and thrown away. Engines with prefix reuse;
+                        default: off
   --cache-ram <GB>      Host memory for prefix reuse when the card no longer holds a
                         conversation: after another conversation, another model, or
                         the idle release (--idle-park). What a request could resume
@@ -944,11 +982,16 @@ Serve options:
   --vdec-split <h,r>    HBM vs host-RAM weight split for the VDEC pool (e.g. 0,1 for
                         0% HBM / 100% HMMU host RAM, 0.5,0.5 for 50/50, 1,0 for 100%
                         HBM within remaining margin; default: 0,1)
-  --draft-fp8 <id=0|1>  Model <id>'s drafter layers in FP8 (1) or BF16 (0): DSpine, the
-                        Inkling 2 MTP head, one-lane Muse Glimmer Direct (default: its
-                        target's format). The output is unchanged
+  --draft-fp8 <id=0|1>  Model <id>'s drafter layers in FP8 (1) or BF16 (0): DSpine of a
+                        graph model, the Inkling 2 MTP head, Muse Glimmer Direct
+                        (default: its target's format). The output is unchanged. A Direct
+                        DSpine drafter takes its format from the model: the option is
+                        refused there. GAUDIUM_DRAFT_FP8 sets it for every model of the
+                        server but the Direct Qwen3 ones, which ignore the variable
   --fp8-act <id=file>   FP8 activation-scale table for FP8 model <id> (repeatable)
   --fp8-cache <id=dir>  Cache directory for model <id>'s quantised FP8 matrices
+                        Direct Muse Glimmer and Gemma 4 keep those of each
+                        checkpoint in a folder of its own there
   --kv-cache <id=d>     K/V cache of model <id>: bf16 (default), fp8 (half the bytes per
                         position), or k8v4 (opt-in calibration-free FP8-K + Walsh-Hadamard
                         INT4-V, 392 B/pos/head vs 512 fp8 / 1024 bf16). Dense Qwen3.5 / 3.8
@@ -960,7 +1003,11 @@ Serve options:
                         default is bf16-fp8: BF16 keys and FP8 values, which take a
                         quarter less memory and read long prompts faster than
                         bf16, which is closer to the BF16 model. With
-                        --embeddings the default stays bf16
+                        --embeddings the default stays bf16, and on Qwen3.6 with
+                        experts: it takes bf16-fp8 (long prompts and chats are
+                        faster, the steps of short chats slower), but no fp8
+                        Muse Glimmer Direct keeps BF16 keys and takes bf16 or, with
+                        FP8 weights, bf16-fp8, its default there
                         Gemma 4 Direct takes fp8 for its global layers, and no table
   --kv-scales <id=file> K/V calibration of model <id>: path or 'auto' for calibration-free
                         analytical bounds (default: <model_dir>-gaudium-pc/kv_scales.txt
@@ -968,7 +1015,9 @@ Serve options:
   --rope-scaling <id=s>  Positions of model <id> past the context it was trained on:
                         auto (default), off, yarn or yarn:FACTOR, as for --generate
   --api-key <key>       Optional Bearer / X-Api-Key auth token (or GAUDIUM_API_KEY)
-                        Only the Web UI's files, GET /health and OPTIONS go without it
+                        Only the Web UI's files, GET /health and OPTIONS go without it.
+                        GET /health answers 503 with "reason":"card_closed" once
+                        the card stays closed after a fault, otherwise 200
   --a2ui                Offer A2UI 1.0 interfaces (or GAUDIUM_A2UI=1): a chat request that
                         declares its renderer in the field gaudium_a2ui (true, or an
                         object with supportedCatalogIds) gets the instructions that teach
@@ -1119,11 +1168,11 @@ Serve options:
                         when one is set
   --files-dir <dir>     Serve the Files API (/v1/files: upload, list, get, content,
                         delete) with its files kept in <dir>, also across restarts, and
-                        take file_id sources in chat, Messages and Responses (input_file)
-                        requests. A request with an anthropic-version or anthropic-beta
-                        header gets the Messages-API shape, any other the OpenAI shape.
-                        With --api-key a file belongs to the key that uploaded it. Off by
-                        default: the paths answer 404
+                        take file_id sources in chat, Messages and Responses
+                        (input_file, input_image) requests. A request with an
+                        anthropic-version or anthropic-beta header gets the Messages-API
+                        shape, any other the OpenAI shape. With --api-key a file belongs
+                        to the key that uploaded it. Off by default: the paths answer 404
   --files-quota-gb <N>  With --files-dir: GiB all files may hold together (decimals
                         allowed; default: 16), uploads in progress included. An upload
                         that does not fit is refused; a start whose files already hold
@@ -1375,12 +1424,16 @@ Qwen prefill environment variables:
                         counters it signals, and all eight every N programs and
                         before any result is read back. Default 64; 0 = read all
                         eight after every program (token-identical).
+  GAUDIUM_DIRECT_MME_REPORTS  0 = the host reads the matrix engines' counters after
+                        each Direct program of Qwen3.6 and Inkling 2 itself.
+                        Otherwise their firmware sends them (token-identical).
   GAUDIUM_DIRECT_PROMPT_LOOKUP  0 = disable lossless host suffix prompt lookup
                         in Direct speculative decoding. Default 5 (minimum suffix
                         match length; 4..=32 = custom minimum; token-identical).
   GAUDIUM_DIRECT_FP8_VALUES  0 = Muse Glimmer with FP8 weights keeps BF16 attention
                         probabilities and V caches. Default on: both are FP8 for prompt
                         tiles, single tokens, drafted blocks and long-context lanes.
+                        --kv-cache bf16 or bf16-fp8 wins over it.
   GAUDIUM_DIRECT_CSTAT  0 = store one maximum and one sum vector per row in the
                         softmax statistics of 512-row prompt attention. Default on:
                         three vectors per 64-row block, which the folds read instead
@@ -1480,13 +1533,14 @@ Generate options:
                         is read alone, at every --embed-batch; NIC taps do not apply.
                         Images and videos are embedded too where the checkpoint has
                         a vision tower (--no-vision: text only).
-                        Qwen3.6-35B-A3B answers text and images on one lane, without a
-                        drafter or with its DFlash2 drafter in BF16 (--spec dflash2
-                        --draft-model DIR, seven drafts a step), or on 2, 3, 4 or 8
-                        lanes (--parallel) without one, where a lone user waits
-                        2 to 7 % longer for a token. It runs in BF16 or,
+                        Qwen3.6-35B-A3B answers text and images on one lane or on 2, 3,
+                        4 or 8 (--parallel), without a drafter or with its DFlash2
+                        drafter in BF16 (--spec dflash2 --draft-model DIR, seven drafts
+                        a step, not on 3 lanes). On several lanes a lone user waits
+                        up to 12 % longer for a token. It runs in BF16 or,
                         with --precision fp8 and such a table, with FP8 weights over
                         BF16 KV: any context that is a multiple of 4096 up to 262144.
+                        FP8 weights run on 1, 2, 4 or 8 lanes, not on 3 yet.
                         For Qwen3.8-27B:
                         Use BF16 or FP8 weights with a BF16 head. A single lane
                         supports any context that is a multiple of 4096 up to
@@ -1571,9 +1625,12 @@ Generate options:
                         share a step of one row each. With one, each has its own
                         drafts: the lanes share a step of up to four rows each, and
                         one that writes alone takes its own of up to eight. The
-                        log names the steps loaded. They read a prompt in the tiles of
-                        one lane, with a decode step of the other lanes after each,
-                        and keep up to three prompt positions a lane (--prefix-cache),
+                        log names the steps loaded. Where drafts give fewer
+                        tokens a second than steps without them, as measured, the
+                        lanes stop drafting and try again now and then. They read
+                        a prompt in the tiles of one lane, with a decode step of the
+                        other lanes after each, and keep up to three prompt
+                        positions a lane (--prefix-cache),
                         as the lanes of --q3-direct-model do. A context that does not
                         fit is refused with the largest one that does.
                         --q4-direct-worker is an internal socket entry point.
@@ -1679,7 +1736,8 @@ Generate options:
                         Use --lanes <n> for concurrency, --prompts <file> for JSONL
                         requests and --out <file> for JSONL results. Qwen3 needs at
                         least 2 lanes (one runs with --q3-direct), and takes
-                        --precision, --fp8-act and --fp8-cache. Qwen4 also
+                        --precision, --fp8-act and --fp8-cache.
+                        It takes --kv-cache bf16, bf16-fp8 or fp8. Qwen4 also
                         accepts --input and --output as aliases. With --lanes 1, Qwen4
                         processes up to 64 prompt tokens per step, then one token
                         per decode step. More lanes run as with --q4-direct-model.
@@ -1702,6 +1760,7 @@ Generate options:
                         --repeat-prompts <n> sets the request count (default: --lanes).
                         Use --out-jsonl <file> to save results. For FP8 supply
                         --precision fp8 and --fp8-act <file> from one-lane calibration.
+                        Its values are then FP8 too; --kv-cache bf16 keeps them in BF16.
                         --max-ctx is per lane, as for --mg-direct with --parallel.
   --ik2-direct <H6>     Direct-SCAL for Inkling 2 on Linux x86-64 (--generate first).
                         One lane, BF16 weights or, with --precision
@@ -1726,14 +1785,27 @@ Generate options:
                         takes images on every lane, with and without the drafter,
                         encoded on the card (--vision-max-patches up to 8188, or
                         --model-vision <id>=card:<patches>), and no video.
-  --ik2-direct-batch    Run standalone Inkling 2 Direct-SCAL generation, one lane,
-                        greedy, with --model <dir>, --kernels <dir>, --h6 <file> and
-                        --prompts <file> (JSONL, prompt_ids or prompt). --out <file>
-                        saves JSONL results; --max-new <n> (64), --max-ctx <n> (4096,
-                        a multiple of 4096) and --hbm-gib <n> (default the card's
-                        HBM less SCAL's pools: the HBM the load
-                        may reserve; a context that does not fit is refused with its
-                        bytes). The prompt is read in prompt tiles; --step-prompt
+  --g4-direct-batch     Run standalone Gemma 4 Direct-SCAL generation.
+  --ik2-direct-batch    Run standalone Inkling 2 Direct-SCAL generation.
+                        Both require --model <dir>, --kernels <dir>, --h6 <file>
+                        and --prompts <file>. Each JSONL row takes prompt_ids (a
+                        token array) or prompt (text), optional string id and
+                        optional max_new. --out <file> records id, prompt_tokens,
+                        generated_ids and stopped_by_eos in completion order.
+                        --lanes <n> or --parallel <n> (default 1) refills free
+                        lanes. --max-ctx <n> (4096 per lane) must hold each prompt
+                        and its reply. --max-new <n> defaults to 64.
+                        Use --temperature (0), --top-k (0), --top-p (1), --seed
+                        (42), --no-eos. Request i (from 0) uses seed XOR (i << 16).
+                        Gemma accepts --precision bf16 or fp8, --fp8-act <file>,
+                        --fp8-cache <dir> and --draft-model <assistant directory>
+                        with --draft-k <list> (4). Inkling accepts --draft with
+                        --draft-k <list> and --precision bf16 or hybrid-moe-fp8.
+                        Inkling needs --max-ctx in multiples of 4096. Its diagnostics
+                        use one greedy lane. --verbose prints token IDs and text.
+                        --hbm-gib <n> limits the load to n GiB (default is the
+                        card's HBM less SCAL's pools). If a context does not fit,
+                        the error includes the bytes it needs. --step-prompt
                         runs it through the decode step one token at a time
                         instead. --dump <dir> (or GAUDIUM_IK_DUMP) writes every step
                         tensor after each prompt; GAUDIUM_IK_APPS cuts the layers.
@@ -2139,6 +2211,8 @@ Generate options:
   --fp8-act <file>      FP8 activation-scale table (or GAUDIUM_FP8_ACT; default:
                         <model_dir>-gaudium-pc/act_scales_lc.txt)
   --fp8-cache <dir>     Cache directory for the quantised FP8 matrices (or GAUDIUM_FP8_CACHE)
+                        Direct Muse Glimmer and Gemma 4 keep those of each
+                        checkpoint in a folder of its own there
   --kv-cache <d>        K/V cache: bf16 (default), fp8 (FP8 q / K / V / P, half the K/V
                         bytes), or k8v4 (opt-in calibration-free FP8-K + Walsh-Hadamard
                         packed INT4-V with per-64-group BF16 scales, 392 B/pos/head). Dense
@@ -2146,9 +2220,13 @@ Generate options:
                         reference of its speculation; prefill runs 256-row tiles.
                         A Direct Qwen3 or Qwen3.8 owner takes fp8 from 8192 positions,
                         without a table, and keeps its 512-row prompt tiles. With
-                        FP8 weights its default is bf16-fp8: BF16 keys and FP8 values
+                        FP8 weights its default is bf16-fp8: BF16 keys and FP8 values.
+                        Qwen3.6 with experts takes bf16-fp8 where it is given, and
+                        no fp8
                         Gemma 4 Direct takes fp8 for its global layers, without a table;
                         its sliding rings stay BF16
+                        Muse Glimmer Direct keeps BF16 keys and takes bf16 or, with
+                        FP8 weights, bf16-fp8, its default there
   --kv-scales <file>    K/V calibration table path for --kv-cache fp8, or 'auto' to force
                         calibration-free analytical Cauchy-Schwarz V bounds (default:
                         <model_dir>-gaudium-pc/kv_scales.txt if present, else analytical)

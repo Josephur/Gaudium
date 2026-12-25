@@ -100,22 +100,69 @@ pub const FAMILIES: [ModelFamily; 9] = [
     ModelFamily::MuseGlimmer,
 ];
 
-const NO_STORE: &str = "only Direct Qwen3.8, Direct Muse Glimmer, Direct Gemma 4, and one lane of Direct Inkling 2 or of Direct Qwen4 with a drafter or DFusion keep prompts on disk";
+const NO_STORE: &str = "only Direct generation engines (Qwen3/3.6/3.8, Gemma 4, Inkling 2, Muse Glimmer, and block-verifier Qwen4, without GAUDIUM_LANE_STORES=0) keep prompts on disk";
+const NO_REUSE: &str = "this engine keeps no prompt prefix between requests";
+const NO_PREFILL_LEVERS: &str = "this engine's prefill has none of the --prefill levers";
+const NO_DIRECT_PREFILL: &str = "Direct engines use fixed prompt-tile programs and take no --prefill options";
+const NO_TRACE: &str = "this engine records no device traces of its decode launches";
+const NO_KV8: &str = "this engine has no FP8 K/V, so it reads no K/V scales";
+const NO_KV_CAL: &str = "this engine's FP8 K/V needs no calibration";
+const NO_DRAFT_OPTS: &str = "this engine's drafters take neither the vocabulary cut nor the ring option";
+const NO_GATE: &str = "the MTP gate is a Wave Qwen4 DFlash2 drafter's option";
+const NO_MOE_CACHE: &str = "this engine has no routed-expert cache";
+const NO_HOST_EXPERTS: &str = "this engine keeps no experts in host memory";
+const NO_GHOSTS: &str = "this engine's speculative steps report no drafts";
+const NO_GELU: &str = "this engine's vision tower has no BF16 GELU form";
+
+/// A Direct-SCAL engine whose load options are validated before opening the card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectEngine {
+    /// `--q3-direct`: Qwen3 / Qwen3.6 / Qwen3.8 Direct text generation.
+    Qwen3,
+    /// `--q3-direct` in embedding mode (`--embed` or `--embed-mode`).
+    Qwen3Embed,
+    /// `--g4-direct`: Gemma 4 Direct generation.
+    Gemma4,
+    /// `--g4-direct --g4-direct-check`: Gemma 4 Direct layer and greedy self-check.
+    Gemma4Check,
+    /// `--ik2-direct`: Inkling 2 Direct generation.
+    Inkling2,
+    /// `--mg-direct`: Muse Glimmer Direct generation.
+    MuseGlimmer,
+    /// `--q4-direct`: Qwen4 Direct generation.
+    Qwen4,
+}
+
+impl DirectEngine {
+    /// Human-readable engine label used in refusal diagnostics.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Qwen3 => "Direct Qwen3",
+            Self::Qwen3Embed => "Direct Qwen3 embeddings",
+            Self::Gemma4 => "Direct Gemma 4",
+            Self::Gemma4Check => "Direct Gemma 4 check (--g4-direct-check)",
+            Self::Inkling2 => "Direct Inkling 2",
+            Self::MuseGlimmer => "Direct Muse Glimmer",
+            Self::Qwen4 => "Direct Qwen4",
+        }
+    }
+}
+
+/// Every Direct engine, for the contract test and callers that enumerate them.
+pub const DIRECT_ENGINES: [DirectEngine; 7] = [
+    DirectEngine::Qwen3,
+    DirectEngine::Qwen3Embed,
+    DirectEngine::Gemma4,
+    DirectEngine::Gemma4Check,
+    DirectEngine::Inkling2,
+    DirectEngine::MuseGlimmer,
+    DirectEngine::Qwen4,
+];
 
 /// Whether the graph-path engine of `family` honours `opt`: `Ok(())`, or `Err(why)` naming
 /// what is missing. Exhaustive over families and options: a new family or option must answer.
 pub fn honours(family: ModelFamily, opt: LoadOption) -> Result<(), &'static str> {
     use LoadOption as O;
-    const NO_REUSE: &str = "this engine keeps no prompt prefix between requests";
-    const NO_PREFILL_LEVERS: &str = "this engine's prefill has none of the --prefill levers";
-    const NO_TRACE: &str = "this engine records no device traces of its decode launches";
-    const NO_KV8: &str = "this engine has no FP8 K/V, so it reads no K/V scales";
-    const NO_DRAFT_OPTS: &str = "this engine's drafters take neither the vocabulary cut nor the ring option";
-    const NO_GATE: &str = "the MTP gate is a Qwen4 DFlash2 drafter's option";
-    const NO_MOE_CACHE: &str = "this engine has no routed-expert cache";
-    const NO_HOST_EXPERTS: &str = "this engine keeps no experts in host memory";
-    const NO_GHOSTS: &str = "this engine's speculative steps report no drafts";
-    const NO_GELU: &str = "this engine's vision tower has no BF16 GELU form";
     match family {
         // the Qwen3 / Qwen3.5 / Qwen3.8 engine (and Qwen3 MoE, which loads it)
         ModelFamily::Qwen3 | ModelFamily::Qwen3Moe | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe => {
@@ -171,7 +218,7 @@ pub fn honours(family: ModelFamily, opt: LoadOption) -> Result<(), &'static str>
             O::PromptStore => Err(NO_STORE),
             O::CacheRam | O::PrefixPark => Err("this engine keeps its prompt prefixes on the card only"),
             O::PrefillTile | O::PrefillLevers => Err(NO_PREFILL_LEVERS),
-            O::KvScales => Err("this engine's FP8 K/V needs no calibration"),
+            O::KvScales => Err(NO_KV_CAL),
             O::DraftVocab | O::DraftRing => Err(NO_DRAFT_OPTS),
             O::VisionGeluBf16 => Err(NO_GELU),
             O::MtpGate => Err(NO_GATE),
@@ -184,6 +231,78 @@ pub fn honours(family: ModelFamily, opt: LoadOption) -> Result<(), &'static str>
         ModelFamily::Gemma4Assistant | ModelFamily::MuseGlimmer => {
             Err("no graph-path engine loads this model family")
         }
+    }
+}
+
+/// Whether Direct engine `engine` honours `opt`: `Ok(())`, or `Err(why)` naming what is missing.
+/// Exhaustive over Direct engines and options: a new Direct engine or option must answer.
+pub fn direct_honours(engine: DirectEngine, opt: LoadOption) -> Result<(), &'static str> {
+    use DirectEngine as D;
+    use LoadOption as O;
+    const NO_Q3_KV_SCALES: &str =
+        "Direct Qwen3 computes FP8 K/V scales analytically and reads no K/V scale table";
+    match engine {
+        D::Qwen3 => match opt {
+            O::PrefixCache | O::CacheRam | O::PrefixPark | O::PromptStore | O::GhostDrafts => Ok(()),
+            O::PrefillTile | O::PrefillLevers => Err(NO_DIRECT_PREFILL),
+            O::ProfileSteps => Err(NO_TRACE),
+            O::KvScales => Err(NO_Q3_KV_SCALES),
+            O::DraftVocab | O::DraftRing => Err(NO_DRAFT_OPTS),
+            O::VisionGeluBf16 => Err(NO_GELU),
+            O::MtpGate => Err(NO_GATE),
+            O::MoeCache => Err(NO_MOE_CACHE),
+            O::MoeCacheHost => Err(NO_HOST_EXPERTS),
+        },
+        D::Gemma4 | D::Inkling2 => match opt {
+            O::PrefixCache | O::CacheRam | O::PrefixPark | O::PromptStore | O::GhostDrafts => Ok(()),
+            O::PrefillTile | O::PrefillLevers => Err(NO_DIRECT_PREFILL),
+            O::ProfileSteps => Err(NO_TRACE),
+            O::KvScales => Err(NO_KV_CAL),
+            O::DraftVocab | O::DraftRing => Err(NO_DRAFT_OPTS),
+            O::VisionGeluBf16 => Err(NO_GELU),
+            O::MtpGate => Err(NO_GATE),
+            O::MoeCache => Err(NO_MOE_CACHE),
+            O::MoeCacheHost => Err(NO_HOST_EXPERTS),
+        },
+        D::MuseGlimmer => match opt {
+            O::PrefixCache | O::CacheRam | O::PrefixPark | O::PromptStore | O::GhostDrafts => Ok(()),
+            O::PrefillTile | O::PrefillLevers => Err(NO_DIRECT_PREFILL),
+            O::ProfileSteps => Err(NO_TRACE),
+            O::KvScales => Err(NO_KV_CAL),
+            O::DraftVocab | O::DraftRing => Err(NO_DRAFT_OPTS),
+            O::VisionGeluBf16 => Err(NO_GELU),
+            O::MtpGate => Err(NO_GATE),
+            O::MoeCache => Err(NO_MOE_CACHE),
+            O::MoeCacheHost => Err(NO_HOST_EXPERTS),
+        },
+        D::Qwen4 => match opt {
+            O::PrefixCache
+            | O::CacheRam
+            | O::PrefixPark
+            | O::PromptStore
+            | O::ProfileSteps
+            | O::GhostDrafts => Ok(()),
+            O::PrefillTile | O::PrefillLevers => Err(NO_DIRECT_PREFILL),
+            O::KvScales => Err(NO_KV8),
+            O::DraftVocab | O::DraftRing => Err(NO_DRAFT_OPTS),
+            O::VisionGeluBf16 => Err(NO_GELU),
+            O::MtpGate => Err(NO_GATE),
+            O::MoeCache => Err(NO_MOE_CACHE),
+            O::MoeCacheHost => Err(NO_HOST_EXPERTS),
+        },
+        D::Qwen3Embed | D::Gemma4Check => match opt {
+            O::PrefixCache | O::CacheRam | O::PrefixPark => Err(NO_REUSE),
+            O::PromptStore => Err(NO_STORE),
+            O::PrefillTile | O::PrefillLevers => Err(NO_DIRECT_PREFILL),
+            O::ProfileSteps => Err(NO_TRACE),
+            O::KvScales => Err(if matches!(engine, D::Gemma4Check) { NO_KV_CAL } else { NO_KV8 }),
+            O::DraftVocab | O::DraftRing => Err(NO_DRAFT_OPTS),
+            O::VisionGeluBf16 => Err(NO_GELU),
+            O::MtpGate => Err(NO_GATE),
+            O::MoeCache => Err(NO_MOE_CACHE),
+            O::MoeCacheHost => Err(NO_HOST_EXPERTS),
+            O::GhostDrafts => Err(NO_GHOSTS),
+        },
     }
 }
 
@@ -250,8 +369,8 @@ pub fn check_load(cfg: &EngineConfig, family: ModelFamily) -> Result<(), String>
     Ok(())
 }
 
-/// The same for a load of a Direct engine that keeps no prompt on disk yet: `check_load` never
-/// sees those.
+/// The same for a Direct mode that keeps no prompts on disk (such as one-row diagnostic Direct
+/// Qwen4 or multi-lane loads with `GAUDIUM_LANE_STORES=0`): `check_load` never sees those.
 pub fn check_direct(cfg: &EngineConfig, name: &str) -> Result<(), String> {
     if cfg.prompt_store.is_none() {
         return Ok(());
@@ -261,6 +380,45 @@ pub fn check_direct(cfg: &EngineConfig, name: &str) -> Result<(), String> {
         return Err(format!("{flag} is not honoured for {name}: {why}"));
     }
     crate::nic::options::note_off(flag, why.into());
+    Ok(())
+}
+
+/// What a Direct load of `engine` does with the options asked of it: `Ok(off)` lists the options
+/// the model is served without (beside other models, `several`), `Err` refuses the load (a process
+/// that serves this model alone).
+// TODO(rusty-bends-overhaul): every LoadOption asked of a Direct load is either honoured by
+// `direct_honours` (or `--kv-scales auto` on Direct Qwen3) or refused before the card is opened.
+fn decide_direct(
+    engine: DirectEngine,
+    cfg: &EngineConfig,
+    asked: &[LoadOption],
+    several: bool,
+) -> Result<Vec<(LoadOption, &'static str)>, String> {
+    let kv_auto = engine == DirectEngine::Qwen3
+        && cfg.kv_scales.as_deref().is_some_and(|p| p.as_os_str() == "auto");
+    let off: Vec<(LoadOption, &'static str)> = asked
+        .iter()
+        .filter(|&&o| !(o == LoadOption::KvScales && kv_auto))
+        .filter_map(|&o| direct_honours(engine, o).err().map(|why| (o, why)))
+        .collect();
+    if !several {
+        if let Some(&(o, why)) = off.first() {
+            return Err(format!("{} is not honoured for {}: {why}", o.flag(), engine.label()));
+        }
+    }
+    Ok(off)
+}
+
+/// Pre-card load-option check for a standalone Direct engine (`--*-direct` CLI loads): refuses
+/// unsupported Wave/graph-only options upfront before acquiring the card, or records them off when
+/// serving several models.
+// TODO(rusty-bends-overhaul): standalone Direct CLI loads never open the card with an unsupported
+// LoadOption silently ignored.
+pub fn check_direct_load(cfg: &EngineConfig, engine: DirectEngine) -> Result<(), String> {
+    let asked = asked(cfg)?;
+    for (o, why) in decide_direct(engine, cfg, &asked, crate::nic::options::several_models())? {
+        crate::nic::options::note_off(o.flag(), why.to_string());
+    }
     Ok(())
 }
 
@@ -469,5 +627,190 @@ mod tests {
         }
         let forced = GenParams { force_tokens: Some(vec![1]), ..GenParams::default() };
         assert!(lane_refusal(&forced).unwrap().contains("teacher forcing"));
+    }
+
+    #[test]
+    fn every_direct_engine_answers_every_option() {
+        for e in DIRECT_ENGINES {
+            for o in LoadOption::ALL {
+                if let Err(why) = direct_honours(e, o) {
+                    assert!(!why.is_empty(), "{e:?} {o:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn direct_engines_are_complete() {
+        for e in DIRECT_ENGINES {
+            match e {
+                DirectEngine::Qwen3
+                | DirectEngine::Qwen3Embed
+                | DirectEngine::Gemma4
+                | DirectEngine::Gemma4Check
+                | DirectEngine::Inkling2
+                | DirectEngine::MuseGlimmer
+                | DirectEngine::Qwen4 => {}
+            }
+        }
+        let labels: std::collections::HashSet<&str> =
+            DIRECT_ENGINES.iter().map(|e| e.label()).collect();
+        assert_eq!(labels.len(), DIRECT_ENGINES.len());
+    }
+
+    #[test]
+    fn direct_cli_prompt_store_and_reuse_support_matches_backends() {
+        let mut cfg = EngineConfig::new("/nonexistent".into(), "/nonexistent".into());
+        cfg.prompt_store = crate::prompt_store::from_frame(("/prompts".into(), u64::MAX, 1 << 30, 2));
+        cfg.prefix_slots = 1;
+        cfg.prefix_cache_asked = true;
+        cfg.park = Some(crate::prefix_park::Config {
+            bytes: 1 << 30,
+            rows: 4096,
+            copy: Default::default(),
+        });
+        let asked_opts = [
+            LoadOption::PromptStore,
+            LoadOption::PrefixCache,
+            LoadOption::CacheRam,
+            LoadOption::PrefixPark,
+        ];
+        // Every Direct generation engine honours prompt-store and prefix reuse
+        for e in [
+            DirectEngine::Qwen3,
+            DirectEngine::Gemma4,
+            DirectEngine::Inkling2,
+            DirectEngine::MuseGlimmer,
+            DirectEngine::Qwen4,
+        ] {
+            assert!(
+                decide_direct(e, &cfg, &asked_opts, false).unwrap().is_empty(),
+                "{e:?} should honour prompt store and prefix reuse"
+            );
+        }
+        // Self-check and embedding modes keep no prompts on card or disk
+        for e in [DirectEngine::Gemma4Check, DirectEngine::Qwen3Embed] {
+            for o in asked_opts {
+                let err = decide_direct(e, &cfg, &[o], false).unwrap_err();
+                assert!(err.contains(o.flag()) && err.contains(e.label()), "{e:?} {o:?}: {err}");
+            }
+            let off = decide_direct(e, &cfg, &asked_opts, true).unwrap();
+            assert_eq!(off.len(), asked_opts.len(), "{e:?}");
+        }
+        // NO_STORE accurately names Direct Gemma 4, Inkling 2, Muse Glimmer, Qwen3, and Qwen4
+        for needle in ["Gemma 4", "Inkling 2", "Muse Glimmer", "Qwen3", "Qwen4"] {
+            assert!(NO_STORE.contains(needle), "NO_STORE missing {needle}: {NO_STORE}");
+        }
+    }
+
+    #[test]
+    fn direct_cli_refuses_wave_only_options_and_handles_engine_specific_ones() {
+        let base = EngineConfig::new("/nonexistent".into(), "/nonexistent".into());
+        let wave_only = [
+            LoadOption::PrefillTile,
+            LoadOption::PrefillLevers,
+            LoadOption::DraftVocab,
+            LoadOption::DraftRing,
+            LoadOption::VisionGeluBf16,
+            LoadOption::MtpGate,
+            LoadOption::MoeCache,
+            LoadOption::MoeCacheHost,
+        ];
+        for e in DIRECT_ENGINES {
+            // Default (no options asked) passes every Direct engine
+            assert!(decide_direct(e, &base, &[], false).unwrap().is_empty(), "{e:?}");
+            // Every Wave/graph-only option is refused upfront when alone, and noted off beside others
+            for o in wave_only {
+                let err = decide_direct(e, &base, &[o], false).unwrap_err();
+                assert!(err.contains(o.flag()) && err.contains(e.label()), "{e:?} {o:?}: {err}");
+                let off = decide_direct(e, &base, &[o], true).unwrap();
+                assert_eq!(off.len(), 1);
+                assert_eq!(off[0].0, o);
+            }
+            // --profile-steps is honoured only on Direct Qwen4 (diagnostic one-row path)
+            let prof = decide_direct(e, &base, &[LoadOption::ProfileSteps], false);
+            if e == DirectEngine::Qwen4 {
+                assert!(prof.unwrap().is_empty());
+            } else {
+                let err = prof.unwrap_err();
+                assert!(err.contains("--profile-steps") && err.contains(e.label()), "{e:?}: {err}");
+            }
+            // --kv-scales <file> is refused on every Direct engine
+            let mut with_table = base.clone();
+            with_table.kv_scales = Some("/tmp/kv_scales.txt".into());
+            let err = decide_direct(e, &with_table, &[LoadOption::KvScales], false).unwrap_err();
+            assert!(err.contains("--kv-scales") && err.contains(e.label()), "{e:?}: {err}");
+            if e == DirectEngine::MuseGlimmer {
+                assert_eq!(direct_honours(e, LoadOption::KvScales), Err(NO_KV_CAL));
+                assert!(err.contains(NO_KV_CAL), "{err}");
+            }
+            // --kv-scales auto is allowed only on Direct Qwen3 (analytical norm-based scales)
+            let mut with_auto = base.clone();
+            with_auto.kv_scales = Some("auto".into());
+            let auto_res = decide_direct(e, &with_auto, &[LoadOption::KvScales], false);
+            if e == DirectEngine::Qwen3 {
+                assert!(auto_res.unwrap().is_empty());
+            } else {
+                let err = auto_res.unwrap_err();
+                assert!(err.contains("--kv-scales") && err.contains(e.label()), "{e:?}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn check_direct_load_extracts_asked_options_from_engine_config() {
+        let mut cfg = EngineConfig::new("/nonexistent".into(), "/nonexistent".into());
+        // Clear any ambient env vars in step so test is deterministic
+        cfg.step.draft_vocab = None;
+        cfg.step.draft_ring = None;
+        cfg.step.mtp_gate = false;
+        cfg.park = None;
+        cfg.prompt_store = None;
+        cfg.prefill = Some(String::new());
+
+        // Clean config passes (when GAUDIUM_PREFILL is not forced; we set cfg.prefill = Some("") -> default)
+        cfg.prefill = None;
+        if std::env::var_os("GAUDIUM_PREFILL").is_none() {
+            for e in DIRECT_ENGINES {
+                assert!(check_direct_load(&cfg, e).is_ok(), "{e:?}");
+            }
+        }
+
+        // --prompt-store passes on Direct Gemma 4, fails on --g4-direct-check and Direct Qwen3 embeddings
+        let mut ps = cfg.clone();
+        ps.prompt_store = crate::prompt_store::from_frame(("/tmp/ps".into(), u64::MAX, 1 << 30, 2));
+        if std::env::var_os("GAUDIUM_PREFILL").is_none() {
+            assert!(check_direct_load(&ps, DirectEngine::Gemma4).is_ok());
+            assert!(check_direct_load(&ps, DirectEngine::Gemma4Check).unwrap_err().contains("--prompt-store"));
+            assert!(check_direct_load(&ps, DirectEngine::Qwen3Embed).unwrap_err().contains("--prompt-store"));
+        }
+
+        // Individual unsupported options set directly on EngineConfig are rejected before the card
+        let cases: Vec<(&str, fn(&mut EngineConfig))> = vec![
+            ("--prefill tile=", |c| c.prefill = Some("tile=512".into())),
+            ("--prefill", |c| c.prefill = Some("mme=0".into())),
+            ("--moe-cache-mb", |c| c.moe_cache_mb = 1024),
+            ("--moe-cache-host-mb", |c| c.moe_cache_host_mb = 2048),
+            ("--moe-cache-host-mb", |c| c.moe_cache_tier = crate::engine::qwen3::MoeCacheTier::Slots),
+            ("--vision-gelu-bf16", |c| c.vision_gelu_bf16 = true),
+            ("--mtp-gate", |c| c.step.mtp_gate = true),
+            ("--draft-vocab", |c| c.step.draft_vocab = Some(8192)),
+            ("--draft-ring", |c| c.step.draft_ring = Some(true)),
+            ("--kv-scales", |c| c.kv_scales = Some("/tmp/kv.txt".into())),
+        ];
+        for (flag, mutate) in cases {
+            let mut c = cfg.clone();
+            mutate(&mut c);
+            for e in [
+                DirectEngine::Qwen3,
+                DirectEngine::Gemma4,
+                DirectEngine::Inkling2,
+                DirectEngine::MuseGlimmer,
+                DirectEngine::Qwen4,
+            ] {
+                let err = check_direct_load(&c, e).unwrap_err();
+                assert!(err.contains(flag) && err.contains(e.label()), "{e:?} {flag}: {err}");
+            }
+        }
     }
 }

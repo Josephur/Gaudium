@@ -9,8 +9,9 @@
 //! like) live in the shared scratch area ([`super::plan::prompt_scratch`]).
 
 use super::runtime::PromptKey;
-use crate::engine::inkling2::{IkDims, IkKind, IK_MAX_STATES, PF_DUMMIES};
+use crate::engine::inkling2::{IkDims, IkKind, IK_MAX_STATES, PF_DUMMIES, SECOND_HALF};
 use std::ops::Range;
+use std::time::Duration;
 
 /// Where one graph tensor of a prompt tile lives.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,6 +31,8 @@ pub(crate) enum Slot {
     Ids,
     /// The tile's first position.
     Cursor,
+    /// The first position of its second half.
+    SecondHalf,
 }
 
 fn index(name: &str, prefix: char) -> Option<usize> {
@@ -53,6 +56,7 @@ pub(crate) fn slot(d: &IkDims, a: usize, name: &str) -> Result<Slot, String> {
         "x_in" => Slot::Src(w.x_in),
         "A_out" => Slot::Src(a + 1),
         "cursor" => Slot::Cursor,
+        SECOND_HALF => Slot::SecondHalf,
         "ph" => Slot::Src(w.msg_prev.ok_or_else(|| format!("application {a} has no previous pass"))?),
         n if index(n, 'S').is_some_and(|i| i < states) => {
             let i = index(n, 'S').unwrap_or(0);
@@ -98,15 +102,17 @@ pub(crate) fn head_slot(name: &str, row: u64) -> Slot {
     }
 }
 
-/// Which of the `cached` uses to release so that `keys[next]` can be prepared, when `keys[..ran]`
-/// ran and `keys[ran..next]` are prepared and wait to run: one this tile does not use, else the
+/// Which of the `cached` uses (each with when it ran last) to release so that `keys[next]` can be
+/// prepared, when `keys[..ran]` ran and `keys[ran..next]` are prepared and wait to run: of those this
+/// tile does not use the one that ran longest ago (the tile before it is of the same prompt, and a short
+/// prompt has the widths of the last one again), else the
 /// latest one that ran (every tile runs the same order, so it is needed last), else, with nothing
 /// waiting, the last one of the tile. None: what waits has to run first.
 // TODO(rusty-bends-overhaul): the victim is cached and is not in keys[ran..=next].
-pub(super) fn victim(cached: &[PromptKey], keys: &[PromptKey], ran: usize, next: usize) -> Option<PromptKey> {
-    let held = |k: &&PromptKey| cached.contains(*k);
+pub(super) fn victim(cached: &[(PromptKey, u64)], keys: &[PromptKey], ran: usize, next: usize) -> Option<PromptKey> {
+    let held = |k: &&PromptKey| cached.iter().any(|c| c.0 == **k);
     let later = keys.get(next + 1..).filter(|_| ran == next).unwrap_or_default();
-    let stale = cached.iter().find(|&c| !keys.contains(c));
+    let stale = cached.iter().filter(|c| !keys.contains(&c.0)).min_by_key(|c| (c.1, c.0)).map(|c| &c.0);
     stale.or_else(|| keys[..ran].iter().rev().find(held)).or_else(|| later.iter().rev().find(held)).copied()
 }
 
@@ -126,6 +132,39 @@ pub(super) fn neighbours<K: Copy>(held: &[(K, u64, Range<u64>)], fixed: &[Range<
     });
     let of = |run: &[(&Range<u64>, Option<(K, u64)>)]| run.iter().filter_map(|a| a.1).collect::<Vec<_>>();
     runs.min_by_key(|run| (of(run).iter().map(|a| a.1).max(), run.len())).map(|run| of(run).into_iter().map(|a| a.0).collect())
+}
+
+/// What a load, or a part of a request, prepared and released.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Programs {
+    /// Graph uses prepared.
+    pub made: u64,
+    /// Those of them that had been prepared before.
+    pub again: u64,
+    /// Graph uses released to make room.
+    pub gone: u64,
+    pub spent: Duration,
+}
+
+impl Programs {
+    // TODO(rusty-bends-overhaul): again <= made, and the counts of the parts of a load sum up to its own.
+    pub fn add(&mut self, more: Self) {
+        self.made += more.made;
+        self.again += more.again;
+        self.gone += more.gone;
+        self.spent += more.spent;
+    }
+
+    /// What came since `before`, an earlier count of the same load.
+    pub fn since(self, before: Self) -> Self {
+        Self { made: self.made - before.made, again: self.again - before.again, gone: self.gone - before.gone, spent: self.spent - before.spent }
+    }
+}
+
+impl std::fmt::Display for Programs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} prepared ({} of them again), {} released, {:.0} ms", self.made, self.again, self.gone, self.spent.as_secs_f64() * 1e3)
+    }
 }
 
 /// Stand-in rows a tile keeps (attention and message states).
@@ -156,6 +195,7 @@ mod tests {
     fn eviction_never_takes_a_program_that_still_has_to_run() {
         let keys: Vec<_> = (0..5).map(|a| PromptKey::App(a, 256, 1)).collect();
         let old = PromptKey::App(9, 256, 1);
+        let victim = |cached: &[PromptKey], keys: &[PromptKey], ran, next| super::victim(&cached.iter().map(|&k| (k, 0)).collect::<Vec<_>>(), keys, ran, next);
         assert_eq!(victim(&[keys[0], keys[1], old], &keys, 1, 2), Some(old));
         // The latest that ran goes first; what waits to run stays.
         assert_eq!(victim(&[keys[0], keys[1], keys[2], keys[4]], &keys, 2, 3), Some(keys[1]));
@@ -164,6 +204,58 @@ mod tests {
         assert_eq!(victim(&[keys[3], keys[4]], &keys, 2, 2), Some(keys[4]));
         assert_eq!(victim(&[], &keys, 2, 2), None);
         assert_eq!(victim(&[old], &[], 0, 0), Some(old));
+    }
+
+    /// Short prompts of two tile widths behind a long chat: they take the room of the chat's programs, not
+    /// each other's.
+    // TODO(rusty-bends-overhaul): uses that fit together with nothing else are prepared once while only
+    // they run.
+    #[test]
+    fn a_prompt_of_two_widths_is_prepared_once() {
+        let tile = |t, nch| -> Vec<_> { (0..12).map(|a| PromptKey::App(a, t, if a % 6 == 5 { nch } else { 0 })).collect() };
+        let (wide, tail) = (tile(128, 1), tile(64, 1));
+        // (as the runtime does it, one page a use)
+        let run = |held: &mut Vec<(PromptKey, u64)>, count: &mut Programs, keys: &[PromptKey], now: u64, room: usize| {
+            for i in 0..keys.len() {
+                if held.iter().all(|h| h.0 != keys[i]) {
+                    if held.len() == room {
+                        let old = super::victim(held, keys, 0, i).unwrap();
+                        held.retain(|h| h.0 != old);
+                        count.gone += 1;
+                    }
+                    held.push((keys[i], now - 1));
+                    count.made += 1;
+                }
+            }
+            held.iter_mut().filter(|h| keys.contains(&h.0)).for_each(|h| h.1 = now);
+        };
+        let (mut held, mut now) = (vec![], 0);
+        let mut request = |tiles: &[&[PromptKey]], room| {
+            let mut count = Programs::default();
+            for keys in tiles {
+                now += 1;
+                run(&mut held, &mut count, keys, now, room);
+            }
+            (count.made, count.gone)
+        };
+        let chat: Vec<_> = [1, 2, 4, 8].map(|nch| tile(128, nch)).into();
+        let chat: Vec<&[PromptKey]> = chat.iter().map(|k| k.as_slice()).collect();
+        assert_eq!(request(&chat, 24), (18, 0));
+        // (the chat's four longer contexts make room, two of its first one's have to come back)
+        let short = [wide.as_slice(), tail.as_slice()];
+        assert_eq!(request(&short, 24), (12, 6));
+        for _ in 0..3 {
+            assert_eq!(request(&short, 24), (0, 0));
+        }
+    }
+
+    #[test]
+    fn the_programs_of_a_part_are_the_difference() {
+        let (mut a, b) = (Programs { made: 5, again: 1, gone: 2, spent: Duration::from_millis(30) }, Programs { made: 2, again: 2, gone: 0, spent: Duration::from_millis(12) });
+        let before = a;
+        a.add(b);
+        assert_eq!((a.since(before), a.since(a)), (b, Programs::default()));
+        assert_eq!(a.to_string(), "7 prepared (3 of them again), 2 released, 42 ms");
     }
     use crate::engine::inkling2::direct::{lower, plan};
     use crate::engine::inkling2::{
@@ -192,7 +284,7 @@ mod tests {
                     Slot::Src(_) | Slot::Dummy(_) | Slot::Final => assert!(b.bytes <= row, "{}", b.name),
                     Slot::FinalRow(_) => assert_eq!(b.bytes, 2 * d.hid, "{}", b.name),
                     Slot::Ids => assert!(b.bytes <= 4 * plan::MAX_TILE),
-                    Slot::Cursor => assert_eq!(b.bytes, 4),
+                    Slot::Cursor | Slot::SecondHalf => assert_eq!(b.bytes, 4),
                 }
             }
             for op in &l.ops {

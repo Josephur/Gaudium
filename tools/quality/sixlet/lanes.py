@@ -146,40 +146,48 @@ def measure(raw, log, text, *, queue_clock=False):
                     f"{q['id']}: identical greedy prompt yielded different results")
     records = [line[len(BATCH):] for line in lines if line.startswith(BATCH)]
     require(records, "no batch records")
-    plan = device_plan(records[0])
-    panel = PANEL.fullmatch(records[1]) if len(records) > 1 else None
-    require(plan["max_ctx"] == 4096 and panel,
-            "expected a uniform 4K layout and one K=0 panel")
-    i = 3 if len(records) > 2 and re.fullmatch(r"weights uploaded in [0-9]+\.[0-9]+s", records[2]) else 2
-    require(len(records) == i + len(order) + 1 and records[-1].startswith("DONE:") and
-            all(v.startswith("lane=") for v in records[i:-1]), "unexpected or out-of-order batch records")
-    b, w, gib = plan["lanes"], plan["width"], plan["hbm_gib"]
-    require(b == lanes and lanes <= w and w in (2, 4, 8, 16, 32, 64) and
-            int(panel[1]) == w, "unexpected batch shape or footprint")
-    totals = [b2.parse(b2.K0_DONE, v) for v in records if v.startswith("DONE:")]
-    timings = [b2.parse(ROW, v) for v in records if v.startswith("lane=")]
-    require(len(totals) == 1 and len(timings) == len(order), "missing or extra timing rows")
-    chain = [0.0] * lanes
-    for (_, slot, key), row, observed in zip(order, timings, answers, strict=True):
-        require(slot == row["lane"] and key == observed, f"{key}: incorrect completion order or lane")
-        b2.lane(row, answers[key], False)
-        chain[slot] += row["ttft_ms"] + row["decode_ms"]
-    done = totals[0]
+    live = any(line.startswith(b2.LIVE) for line in lines)
+    if live:
+        require(not queue_clock, "the historical one-row queue clock cannot model live prompt tiles")
+        report = b2.live_timing(log, requests, answers, lanes, 4096, 0)
+        done, timings, gib = report["reported"], report["lanes"], report["hbm_gib"]
+        w = None  # The live scheduler can use several widths in one run.
+    else:
+        plan = device_plan(records[0])
+        panel = PANEL.fullmatch(records[1]) if len(records) > 1 else None
+        require(plan["max_ctx"] == 4096 and panel,
+                "expected a uniform 4K layout and one K=0 panel")
+        i = 3 if len(records) > 2 and re.fullmatch(r"weights uploaded in [0-9]+\.[0-9]+s", records[2]) else 2
+        require(len(records) == i + len(order) + 1 and records[-1].startswith("DONE:") and
+                all(v.startswith("lane=") for v in records[i:-1]), "unexpected or out-of-order batch records")
+        b, w, gib = plan["lanes"], plan["width"], plan["hbm_gib"]
+        require(b == lanes and lanes <= w and w in (2, 4, 8, 16, 32, 64) and
+                int(panel[1]) == w, "unexpected batch shape or footprint")
+        totals = [b2.parse(b2.K0_DONE, v) for v in records if v.startswith("DONE:")]
+        timings = [b2.parse(ROW, v) for v in records if v.startswith("lane=")]
+        require(len(totals) == 1 and len(timings) == len(order), "missing or extra timing rows")
+        chain = [0.0] * lanes
+        for (_, slot, key), row, observed in zip(order, timings, answers, strict=True):
+            require(slot == row["lane"] and key == observed, f"{key}: incorrect completion order or lane")
+            b2.lane(row, answers[key], False)
+            chain[slot] += row["ttft_ms"] + row["decode_ms"]
+        done = totals[0]
     wall, steps = done["wall_ms"], done["steps"]
     n = len(order)
     prompt = sum(r["prompt"] for r in timings)
     generated = sum(r["generated"] for r in timings)
-    require((n, prompt, generated, order[-1][0]) ==
+    if not live:
+        require((n, prompt, generated, order[-1][0]) ==
             (done["completed"], done["prompt"], done["generated"], steps), "wrong aggregate counts")
-    require(wall > 0 and max(chain) <= wall + .051 + .001 * n and
+        require(wall > 0 and max(chain) <= wall + .051 + .001 * n and
             abs(steps * done["ms_per_step"] - wall) <= .0051 * steps + .051, "inconsistent timing")
-    b2.rate(generated, wall, done["gen_tps"], .051, .051)
-    b2.rate(prompt + generated, wall, done["total_tps"], .051, .051)
+        b2.rate(generated, wall, done["gen_tps"], .051, .051)
+        b2.rate(prompt + generated, wall, done["total_tps"], .051, .051)
     ttft = sorted(r["ttft_ms"] for r in timings)
     dec = sum(r["decode_ms"] for r in timings)
     stats = dict(lanes=lanes, width=w, hbm_gib=gib, requests=n, refills=max(0, n-lanes),
                  eos=sum(a["stopped_by_eos"] for a in answers.values()), prompt=prompt, generated=generated,
-                 steps=steps, mean_active_lanes=(prompt+generated-n)/steps, ms_per_step=wall/steps,
+                 steps=steps, mean_active_lanes=None if live else (prompt+generated-n)/steps, ms_per_step=wall/steps,
                  wall_ms=wall, output_tps=1000*generated/wall,
                  admitted_p50_ms=statistics.median(ttft), admitted_p95_ms=ttft[math.ceil(.95*n)-1],
                  lane_decode_tps=1000*(generated-n)/dec if generated > n else None)

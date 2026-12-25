@@ -14,7 +14,10 @@
 //!   base64 source of the file's media type (which the document path takes or refuses as it does
 //!   inline data);
 //! - a chat `{"type":"file","file":{"file_id"}}` part becomes an image part for an image, a text
-//!   part for a text file, and else a `file_data` part (the path inline file data takes).
+//!   part for a text file, and else a `file_data` part (the path inline file data takes);
+//! - a Responses `input_image` part with `file_id` becomes an `input_image` with its `image_url`
+//!   data URL (refusing non-image files), and a Responses `input_file` part with `file_id` becomes
+//!   an `input_image` for an image or an `input_file` with `file_data` otherwise.
 
 use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
@@ -121,7 +124,7 @@ fn store<'a>(state: &'a AppState, shape: Shape, stream: &mut Conn) -> Option<&'a
 }
 
 /// Unix seconds as RFC 3339 (`2025-04-15T18:37:24Z`).
-pub(super) fn rfc3339(secs: u64) -> String {
+pub(crate) fn rfc3339(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
     // civil date from days since 1970-01-01 (proleptic Gregorian)
@@ -769,6 +772,52 @@ impl Resolver<'_> {
         Ok(())
     }
 
+    /// A Responses `input_image` part that names an uploaded file (`file_id`), rewritten into an
+    /// `input_image` carrying its `image_url` data URL (keeping any other non-null fields such as
+    /// `detail`). Refuses non-image files and parts that set both `image_url` and `file_id`.
+    // TODO(rusty-bends-overhaul): every Responses input_image file_id is read through Resolver::read
+    // under the shared request byte budget and accepted only when its recorded MIME type is image/*.
+    fn responses_image_part(&self, part: &mut JsonValue, path: &str) -> Result<(), String> {
+        let Some(fid) = part.get("file_id").filter(|v| !matches!(v, JsonValue::Null)) else {
+            return Ok(());
+        };
+        if part
+            .get("image_url")
+            .is_some_and(|v| !matches!(v, JsonValue::Null))
+        {
+            return Err(format!(
+                "{path}: an input_image part cannot set both image_url and file_id"
+            ));
+        }
+        let id = fid
+            .as_str()
+            .ok_or_else(|| format!("{path}.file_id: Field required (a string)"))?
+            .to_string();
+        let (meta, bytes) = self.read(&id, path)?;
+        if !meta.mime_type.starts_with("image/") {
+            return Err(format!(
+                "{path}: file '{id}' is {}, not an image",
+                meta.mime_type
+            ));
+        }
+        let url = format!("data:{};base64,{}", meta.mime_type, base64::encode(&bytes));
+        let mut out = vec![
+            ("type".to_string(), s("input_image")),
+            ("image_url".to_string(), JsonValue::Str(url)),
+        ];
+        if let Some(fields) = part.as_object() {
+            for (k, v) in fields {
+                if !matches!(k.as_str(), "type" | "image_url" | "file_id")
+                    && !matches!(v, JsonValue::Null)
+                {
+                    out.push((k.clone(), v.clone()));
+                }
+            }
+        }
+        *part = JsonValue::Object(out);
+        Ok(())
+    }
+
     /// A Responses `input_file` part that names an uploaded file, in the shape of a part that
     /// carries it: an image as `input_image`, anything else (a PDF, a text file) as `input_file`
     /// with its `file_data` (`documents.rs` reads it, a text file without its filename).
@@ -861,24 +910,35 @@ pub(super) fn resolve_chat(
     Ok(told)
 }
 
-/// A Responses request body with its `input_file` parts that name uploaded files resolved.
+/// A Responses request body with its `input_file` and `input_image` parts that name uploaded
+/// files resolved.
 pub(super) fn resolve_responses(
     state: &AppState,
     req: &HttpRequest,
     body: &mut JsonValue,
 ) -> Result<Vec<String>, String> {
-    let r = resolver(state, req);
+    resolve_responses_with(&resolver(state, req), body)
+}
+
+fn resolve_responses_with(r: &Resolver<'_>, body: &mut JsonValue) -> Result<Vec<String>, String> {
     let mut told = Vec::new();
     let Some(JsonValue::Array(items)) = get_mut(body, "input") else {
         return Ok(told);
     };
     for (i, current) in newest_first(items.len(), last_user(items)) {
-        if let Some(JsonValue::Array(parts)) = get_mut(&mut items[i], "content") {
+        let is_tool_output =
+            items[i].get("type").and_then(JsonValue::as_str) == Some("function_call_output");
+        let field = if is_tool_output { "output" } else { "content" };
+        if let Some(JsonValue::Array(parts)) = get_mut(&mut items[i], field) {
             for (j, p) in parts.iter_mut().enumerate() {
-                if p.get("type").and_then(JsonValue::as_str) == Some("input_file") {
-                    if let Err(e) = r.responses_part(p, &format!("input[{i}].content[{j}]")) {
-                        unread(p, current, "input_text", e, &mut told)?;
-                    }
+                let path = format!("input[{i}].{field}[{j}]");
+                let res = match p.get("type").and_then(JsonValue::as_str) {
+                    Some("input_file") if !is_tool_output => r.responses_part(p, &path),
+                    Some("input_image") => r.responses_image_part(p, &path),
+                    _ => continue,
+                };
+                if let Err(e) = res {
+                    unread(p, current, "input_text", e, &mut told)?;
                 }
             }
         }
@@ -914,6 +974,121 @@ mod tests {
         // the same file named again does not fit the 5 bytes left
         let e = r.read(&f.id, "b").unwrap_err();
         assert!(e.contains("together"), "{e}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn responses_input_image_and_input_file_share_one_budget_and_keep_detail() {
+        let d = std::env::temp_dir().join(format!(
+            "gaudium-files-responses-budget-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        let store = FileStore::open(&d, 4096, 1024, crate::server::file_store::DEFAULT_MAX_FILES)
+            .unwrap();
+        let img = store
+            .create(
+                &Owner::everyone(),
+                "a.png",
+                Some("image/png"),
+                "vision",
+                false,
+                b"\x89PNG\r\n\x1a\n12",
+            )
+            .unwrap();
+        let txt = store
+            .create(
+                &Owner::everyone(),
+                "b.txt",
+                Some("text/plain"),
+                "user_data",
+                false,
+                b"0123456789",
+            )
+            .unwrap();
+        assert_eq!((img.bytes, txt.bytes), (10, 10));
+
+        // input_image with file_id preserves detail and drops null image_url
+        let mut body = crate::json::parse_json(&format!(
+            r#"{{"input":[{{"role":"user","content":[{{"type":"input_image","file_id":"{}","image_url":null,"detail":"high"}}]}}]}}"#,
+            img.id
+        ))
+        .unwrap();
+        let r = Resolver {
+            store: Some(&store),
+            owner: Some(Owner::everyone()),
+            left: std::cell::Cell::new(15),
+        };
+        let told = resolve_responses_with(&r, &mut body).unwrap();
+        assert!(told.is_empty(), "{told:?}");
+        fn part_at(b: &JsonValue, i: usize, j: usize) -> &JsonValue {
+            &b.get("input").unwrap().as_array().unwrap()[i]
+                .get("content")
+                .unwrap()
+                .as_array()
+                .unwrap()[j]
+        }
+        let part = part_at(&body, 0, 0);
+        assert_eq!(part.get("type").and_then(JsonValue::as_str), Some("input_image"));
+        assert!(
+            part.get("image_url")
+                .and_then(JsonValue::as_str)
+                .is_some_and(|u| u.starts_with("data:image/png;base64,")),
+            "{}",
+            part.dump()
+        );
+        assert_eq!(part.get("detail").and_then(JsonValue::as_str), Some("high"));
+        assert!(part.get("file_id").is_none());
+
+        // input_image + input_file in the same current turn share one budget (10 + 10 > 15)
+        for first_image in [true, false] {
+            let p_img = format!(r#"{{"type":"input_image","file_id":"{}"}}"#, img.id);
+            let p_txt = format!(r#"{{"type":"input_file","file_id":"{}"}}"#, txt.id);
+            let parts = if first_image {
+                format!("{p_img},{p_txt}")
+            } else {
+                format!("{p_txt},{p_img}")
+            };
+            let mut body = crate::json::parse_json(&format!(
+                r#"{{"input":[{{"role":"user","content":[{parts}]}}]}}"#
+            ))
+            .unwrap();
+            let r = Resolver {
+                store: Some(&store),
+                owner: Some(Owner::everyone()),
+                left: std::cell::Cell::new(15),
+            };
+            let e = resolve_responses_with(&r, &mut body).unwrap_err();
+            assert!(e.contains("together"), "{e}");
+        }
+
+        // in multi-turn history, the current user turn takes budget first; an older turn's
+        // over-budget input_image becomes an unread note instead of blocking the request
+        let mut body = crate::json::parse_json(&format!(
+            r#"{{"input":[
+                {{"role":"user","content":[{{"type":"input_image","file_id":"{}"}}]}},
+                {{"role":"assistant","content":"ok"}},
+                {{"role":"user","content":[{{"type":"input_image","file_id":"{}"}}]}}
+            ]}}"#,
+            img.id, img.id
+        ))
+        .unwrap();
+        let r = Resolver {
+            store: Some(&store),
+            owner: Some(Owner::everyone()),
+            left: std::cell::Cell::new(15),
+        };
+        let told = resolve_responses_with(&r, &mut body).unwrap();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("together"), "{told:?}");
+        assert_eq!(
+            part_at(&body, 0, 0).get("type").and_then(JsonValue::as_str),
+            Some("input_text")
+        );
+        assert_eq!(
+            part_at(&body, 2, 0).get("type").and_then(JsonValue::as_str),
+            Some("input_image")
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -25,7 +25,7 @@ const LAYERS: usize = 40;
 const WIDTH: usize = 256;
 pub(super) type Rows<'a> = BTreeMap<&'a str, &'a [u8]>;
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Field {
     pub ty: SynDataType,
     pub dims: Vec<u64>,
@@ -41,6 +41,10 @@ impl Field {
             bytes: n,
             kv: false,
         }
+    }
+    /// The router's scores of a row, which are f32.
+    fn scores() -> Self {
+        Self { ty: SynDataType::Float, dims: vec![WIDTH as u64, 1], bytes: 4 * WIDTH as u64, kv: false }
     }
 }
 
@@ -92,10 +96,11 @@ impl Schema {
             {
                 return Err(format!("invalid hot projection {}", t.node));
             }
-            for (name, s) in [(&t.source, t.input), (&t.destination, t.output)] {
+            let result = if t.f32 { Field::scores() } else { Field::bf16(t.output.bytes()) };
+            for (name, field) in [(&t.source, Field::bf16(t.input.bytes())), (&t.destination, result)] {
                 if fields
-                    .insert(name.clone(), Field::bf16(s.bytes()))
-                    .is_some_and(|v| v != Field::bf16(s.bytes()))
+                    .insert(name.clone(), field.clone())
+                    .is_some_and(|v| v != field)
                 {
                     return Err(format!("ambiguous projection row {name}"));
                 }
@@ -103,7 +108,7 @@ impl Schema {
             tiles.push(t);
         }
         for l in 0..LAYERS {
-            if fields.get(&format!("L{l}_rlogit")) != Some(&Field::bf16((2 * WIDTH) as u64)) {
+            if fields.get(&format!("L{l}_rlogit")) != Some(&Field::scores()) {
                 return Err(format!("missing layer {l} router"));
             }
             fields.insert(
@@ -213,17 +218,17 @@ impl Schema {
 
 // A host oracle for selection only. The production TPC kernel also computes
 // route weights, which require coefficient tables and are not emulated here.
-// TODO(rusty-bends-overhaul): Finite BF16 logits sort descending, signed zeros tie and lower IDs win.
+// TODO(rusty-bends-overhaul): Finite f32 logits sort descending, signed zeros tie and lower IDs win.
 pub(super) fn selected(logits: &[u8]) -> Result<[u32; EXPERTS]> {
-    if logits.len() != WIDTH * 2 {
+    let scores: Vec<f32> = logits.as_chunks::<4>().0.iter().map(|w| f32::from_le_bytes(*w)).collect();
+    if logits.len() != WIDTH * 4 {
         return Err("incorrect router width".into());
     }
-    finite(&[logits])?;
+    if scores.iter().any(|v| !v.is_finite()) {
+        return Err("nonfinite router scores".into());
+    }
     let mut ids: [u32; WIDTH] = std::array::from_fn(|i| i as u32);
-    let score = |id: u32| {
-        let i = id as usize * 2;
-        crate::fp8::bf16_to_f32(u16::from_le_bytes([logits[i], logits[i + 1]]))
-    };
+    let score = |id: u32| scores[id as usize];
     ids.sort_unstable_by(|&a, &b| score(b).partial_cmp(&score(a)).unwrap().then(a.cmp(&b)));
     let mut top: [u32; EXPERTS] = ids[..EXPERTS].try_into().unwrap();
     top.sort_unstable();
@@ -395,18 +400,20 @@ fn replay(path: &Path, model: &Path, hc: Option<(&Path, &Path)>) -> Result<()> {
 mod tests {
     use super::*;
     use crate::engine::qwen4::tests::spec_35b;
-    use crate::fp8::f32_to_bf16_rne;
 
     #[test]
     fn router_ties_and_signed_zero_choose_the_same_lower_ids_as_wave() {
-        let mut scores = vec![0; WIDTH * 2];
-        scores[..2].copy_from_slice(&0x8000u16.to_le_bytes());
+        let mut scores = vec![0; WIDTH * 4];
+        scores[..4].copy_from_slice(&(-0.0f32).to_le_bytes());
         assert_eq!(selected(&scores).unwrap(), [0, 1, 2, 3, 4, 5, 6, 7]);
-        scores[510..].copy_from_slice(&f32_to_bf16_rne(1.).to_le_bytes());
-        scores[6..8].copy_from_slice(&f32_to_bf16_rne(-1.).to_le_bytes());
+        scores[1020..].copy_from_slice(&1f32.to_le_bytes());
+        scores[12..16].copy_from_slice(&(-1f32).to_le_bytes());
         assert_eq!(selected(&scores).unwrap(), [0, 1, 2, 4, 5, 6, 7, 255]);
-        assert!(selected(&scores[..510]).is_err());
-        scores[10..12].copy_from_slice(&0x7fc1u16.to_le_bytes());
+        // (scores that BF16 makes equal differ)
+        scores[80..84].copy_from_slice(&f32::from_bits(1).to_le_bytes());
+        assert_eq!(selected(&scores).unwrap(), [0, 1, 2, 4, 5, 6, 20, 255]);
+        assert!(selected(&scores[..1020]).is_err());
+        scores[20..24].copy_from_slice(&f32::NAN.to_le_bytes());
         assert!(selected(&scores).is_err());
     }
 
@@ -432,11 +439,11 @@ mod tests {
         assert!(schema.validate(&bytes[1..]).is_err());
         assert_eq!(
             Schema::for_version(&spec_35b(), LEGACY).unwrap().bytes() + HEADER,
-            1_627_672
+            1_648_152
         );
         assert_eq!(
             Schema::for_version(&spec_35b(), ATTENTION).unwrap().bytes() + HEADER,
-            51_322_392
+            51_342_872
         );
         assert!(Schema::for_version(&spec_35b(), b"unknown!").is_err());
         let i = fp32.unwrap();
@@ -447,7 +454,7 @@ mod tests {
         assert!(schema.validate(&bytes).is_err());
         let mut values = 0;
         for t in &schema.tiles {
-            values += t.output.bytes() / 2;
+            values += t.output.bytes() / if t.f32 { 4 } else { 2 };
             if let Some(span) = t.resident {
                 let g = t.bind(span, None).unwrap();
                 assert_eq!(g.matrix_spans()[1], (span.address(), span.bytes()));

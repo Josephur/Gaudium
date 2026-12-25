@@ -233,7 +233,7 @@ fn interleave(b: &DagBinder<'_>, parts: [&Section; 2], lib: &Ready<'_>) -> Resul
     Ok(checked)
 }
 impl Stage {
-    // Only QK and PV use Operation::Fp32 in the paired target. The other
+    // Only QK and PV use Operation::Fp32 in the paired target, which routes no experts. The other
     // stages, including both embeddings and the two draft context updates,
     // can use the same full-length program at every position.
     pub(in super::super) fn has_attention(&self) -> bool {

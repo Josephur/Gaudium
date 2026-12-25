@@ -886,6 +886,14 @@ impl Layout {
             let bytes = super::step::pages::workspace(a.prompt_rows, a.step_rows, kv_rows, &geom, a.attend());
             reserve(&mut a.fields, &mut a.bytes, "#attention", bytes)?;
         }
+        if a.step_rows > 0 {
+            let bytes = u64::from(a.step_rows) * crate::engine::direct_row_list::LIST_BYTES;
+            reserve(&mut a.fields, &mut a.bytes, super::sampler::LISTS, bytes)?;
+        }
+        // (the steps of a long context read either side of the convolution rows in one program)
+        if long && a.step_rows > 0 && geom.recurs() {
+            reserve(&mut a.fields, &mut a.bytes, super::sides::KEPT_ROW, 4)?;
+        }
         if cache {
             let bytes = super::reuse::size(&a)?;
             if a.fields

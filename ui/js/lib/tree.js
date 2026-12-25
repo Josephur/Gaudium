@@ -1,5 +1,5 @@
 // The conversation tree: every edit or regenerate adds a sibling branch; `active` on a node picks the child shown.
-// Pure (no DOM), unit-tested. A conversation is {id, title, root, ...}; messages are a map id -> node:
+// Pure (no DOM), unit-tested. A conversation is {id, title, root, day (chatDay), ...}; messages are a map id -> node:
 //   {id, parent, children: [ids], active: childId|null, role: 'root'|'user'|'assistant', created, ...payload}
 
 import { videoPart } from './media.js';
@@ -50,6 +50,18 @@ export function pathTo(messages, id) {
   const seen = new Set();
   while (n && !seen.has(n.id)) { seen.add(n.id); if (n.role !== 'root') out.unshift(n); n = n.parent ? messages[n.parent] : null; }
   return out;
+}
+
+// The day a chat's next request names ("2026-12-24"). The server tells it to a model whose chat template writes the date into
+// the prompt (docs/server.md, gaudium_date). The chat keeps its day (conv.day): with another one in front, the engine would
+// read all of it again. Only after 12 hours without a message, when the engine has long let go of the chat, is it the day it
+// is then by this browser's clock.
+const REST = 12 * 3600 * 1000;
+export function chatDay(conv, messages, now = Date.now()) {
+  const inUse = Object.values(messages).some((m) => Math.abs(now - m.created) < REST);   // (an imported message can hold a time that is none)
+  if (conv.day && inUse) return conv.day;
+  const d = new Date(now);
+  return [d.getFullYear(), d.getMonth() + 1, d.getDate()].map((n) => String(n).padStart(2, '0')).join('-');
 }
 
 export function siblings(messages, id) {

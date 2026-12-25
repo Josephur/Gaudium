@@ -1,9 +1,9 @@
 //! The device memory of a Direct Inkling 2 load, from the graphs it runs, before any allocation.
 //!
 //! The persistent buffers are the decode step's at the widest context bucket (weights, global
-//! K/V caches, sliding rings and convolution histories, the step's named activations); a prompt
-//! tile adds its row buffers and the largest scratch area any of its application graphs needs
-//! (intermediates packed by lifetime, [`super::bind::scratch`]). Nothing is keyed on a model
+//! K/V caches, sliding rings and convolution histories, and what another graph or a reader takes from a
+//! step); a prompt tile adds its row buffers. All graphs share one scratch area, the largest any of them
+//! needs (intermediates packed by lifetime, [`super::bind::scratch`]). Nothing is keyed on a model
 //! name or a fixed context list: every byte comes from the checkpoint's description, the context
 //! and the tile.
 
@@ -20,6 +20,7 @@ use crate::engine::direct_experts::{pieces, routes};
 use crate::engine::direct_lanes::LaneKeep;
 use crate::engine::direct_owner;
 use crate::engine::direct_prefix::Kept;
+use crate::engine::direct_row_list::LIST_BYTES;
 use crate::engine::mem_report::MemReport;
 use crate::synapse::graph::GraphBuilder;
 use crate::verified::HbmCat;
@@ -42,19 +43,20 @@ pub(crate) struct TapRows {
     pub probed: Option<usize>,
     /// Whether the observatory reads the rows and the experts of all of them.
     pub all: bool,
+    /// Whether every tensor of a lane's own step is read (`--dump`).
+    pub every: bool,
 }
 
 impl TapRows {
-    /// Whether they read tensor `name` of a step several lanes share. (A step of one lane keeps all of
-    /// these anyway.)
-    // TODO(rusty-bends-overhaul): every plane the readers of a shared step are given is one this names.
+    /// Whether they read tensor `name` of a step: the queries lie by themselves for each lane of a shared one.
+    // TODO(rusty-bends-overhaul): every plane the readers of a step are given is one this names.
     fn reads(&self, name: &str) -> bool {
         let (place, own) = of(name);
         let Some(('A', Some(app), what)) = split_name(own) else { return false };
         match (place, what) {
             (None, "out") => self.all || self.probed == Some(app),
             (None, "rids") => self.all,
-            (Some(Place::Lane(_)), "qb") => self.radar == Some(app),
+            (None | Some(Place::Lane(_)), "qb") => self.radar == Some(app),
             _ => false,
         }
     }
@@ -71,17 +73,21 @@ pub(crate) fn tap_name(place: usize, name: &str) -> String {
 pub(crate) struct Plan {
     pub max_ctx: u64,
     pub tile: u64,
+    /// What a prompt tile's global attention computes at once ([`IkDims::attend`]).
+    pub attend: u64,
     /// Weights and tables (expert codes as packed, dense matrices in the layout the products read).
     pub weights: u64,
     /// Global layers' K/V caches, which grow with the context.
     pub kv: u64,
     /// Sliding K/V rings and short-convolution histories (bounded).
     pub rings: u64,
-    /// The step's named activations and the prompt tile's row buffers.
+    /// What a step keeps for another graph or a reader, and the prompt tile's row buffers.
     pub acts: u64,
-    /// The largest lifetime-packed scratch of a prompt graph.
+    /// The largest lifetime-packed scratch of a graph.
     pub scratch: u64,
-    /// One instruction window per kernel text, and the route words and run tables.
+    /// That of the decode steps ([`steps_scratch`]), which no prompt tile changes.
+    pub steps: u64,
+    /// One instruction window per kernel text (the row lists' too), and the route words and run tables.
     pub code: u64,
     /// The lanes of a load of several, and what they keep of their prompts.
     pub lanes: usize,
@@ -100,22 +106,12 @@ pub(crate) struct Plan {
     pub buffers: BTreeMap<String, u64>,
 }
 
-/// The most matrix launches the K/V products of one global application aim for: past this the
-/// step's dispatch, not its HBM traffic, sets the decode rate.
-pub(crate) const APP_LAUNCHES: u64 = 2048;
+/// The positions a prompt tile starts at, its own and its second half's, a line each.
+pub(crate) const CURSORS: u64 = bind::ALIGN + CURSOR_BYTES;
 
-/// Rows of one K/V chunk at `max_ctx` positions: the graph's own chunk, doubled while the two
-/// products per K/V head and chunk exceed [`APP_LAUNCHES`] and the chunk stays within what one
-/// product reduces over and one launch of the softmax holds.
-// TODO(rusty-bends-overhaul): the result is IK_CHUNK * 2^k <= super::kernels::MAX_CHUNK, and
-// either its products fit APP_LAUNCHES or twice it exceeds MAX_CHUNK.
-pub(crate) fn chunk_rows(d: &IkDims, max_ctx: u64) -> u64 {
-    let mut c = IK_CHUNK;
-    while 2 * d.nkv * max_ctx.div_ceil(c) > APP_LAUNCHES && 2 * c <= super::kernels::MAX_CHUNK {
-        c *= 2;
-    }
-    c
-}
+/// The widest tile that is tried with its attention in halves before half its rows. A tile reads most of an
+/// expert bank whatever its width: the wider ones share that among rows enough to give way as they always did.
+const HALVED: u64 = 256;
 
 /// K/V chunks that hold `max_ctx` positions.
 // TODO(rusty-bends-overhaul): chunks(d, n) * d.chunk >= n and (chunks(d, n) - 1) * d.chunk < n.
@@ -179,6 +175,9 @@ pub(crate) fn kept_name(i: u64) -> String {
     format!("kept{i}")
 }
 
+/// The lists of the best scores of a step's rows ([`crate::engine::direct_row_list`]).
+pub(crate) const ROW_LISTS: &str = "row_lists";
+
 /// What the drafter's next block starts from, which a pass of the model leaves.
 pub(crate) const CARRY: &str = "mt_c3";
 
@@ -212,6 +211,14 @@ pub(crate) fn class(d: &IkDims, name: &str) -> Class {
     } else {
         Class::Act
     }
+}
+
+/// Whether a row of the append-only cache `name`, of any place, holds every K/V head of a position. The others
+/// keep the rows of a head one behind another.
+// TODO(rusty-bends-overhaul): exactly the caches whose tensors are `[heads x channels, rows, chunks]`.
+pub(crate) fn heads_in_a_row(name: &str) -> bool {
+    let name = of(name).1;
+    name.ends_with("_vcache") || name.starts_with("mts_L") && name.ends_with("_v")
 }
 
 fn add(a: u64, b: u64) -> Result<u64, String> {
@@ -338,22 +345,40 @@ pub(crate) fn tile_at(left: u64, widest: u64, room: u64) -> (u64, u64) {
     (left.min(t), t)
 }
 
-/// The prompt graphs of a tile: embedding, every application kind at the widest context the tile
-/// reads, the final mix and the head; then the applications of the narrower tiles that read the
-/// rest of the context.
-fn prompt_graphs(d: &IkDims, tile: u64, max_ctx: u64) -> Result<Vec<GraphBuilder>, String> {
-    let mut g = vec![build_embed_graph(d, tile, &[]), build_final_graph(d, tile, &[]), build_head_graph(d, &[])];
-    let mut t = tile;
+/// The context lengths, in chunks, of what a lane of `most` chunks runs alone: prompt tiles and steps.
+fn lane_lengths(most: u64) -> std::collections::BTreeSet<u64> {
+    (1..=most).map(|need| crate::engine::inkling2::step_bucket(need, most)).collect()
+}
+
+/// The applications a load with tiles of `tile` rows is planned by, as rows and K/V chunks: the tile over
+/// every context length it reads, then the narrower tiles that read the rest of the context. The longest
+/// alone does not do: it may attend in halves where a shorter one attends whole, and its programs are cut
+/// elsewhere.
+// TODO(rusty-bends-overhaul): no application of a width up to `tile` over any context the load reads needs
+// more scratch than the largest of these.
+fn prompt_shapes(d: &IkDims, tile: u64, max_ctx: u64) -> Vec<(u64, u64)> {
+    let (mut of, mut t, lengths) = (vec![], tile, lane_lengths(chunks(d, max_ctx)));
     loop {
         let nch = tile_chunks(d, t, max_ctx);
-        for kind in d.kinds() {
-            g.push(try_build_app_graph(d, kind, t, max_ctx, nch.max(1), &[])?);
-        }
+        of.push((t, nch.max(1)));
+        of.extend(lengths.range(..nch).map(|&n| (t, n)));
         if t == 1 || nch >= chunks(d, max_ctx) {
-            return Ok(g);
+            return of;
         }
         t /= 2;
     }
+}
+
+/// The prompt graphs of a tile: embedding, the final mix, the head and every application kind of
+/// [`prompt_shapes`].
+fn prompt_graphs(d: &IkDims, tile: u64, max_ctx: u64) -> Result<Vec<GraphBuilder>, String> {
+    let mut g = vec![build_embed_graph(d, tile, &[]), build_final_graph(d, tile, &[]), build_head_graph(d, &[])];
+    for (t, nch) in prompt_shapes(d, tile, max_ctx) {
+        for kind in d.kinds() {
+            g.push(try_build_app_graph(d, kind, t, max_ctx, nch, &[])?);
+        }
+    }
+    Ok(g)
 }
 
 /// A named tensor of a prompt graph that no other graph reads: the application's attention
@@ -372,8 +397,9 @@ pub(crate) fn prompt_lower(g: &GraphBuilder) -> Result<lower::Lowered, String> {
     Ok(l)
 }
 
-/// The step graph as Direct runs it: its small kernel launches merged ([`super::fuse`]). No other
-/// graph reads what a merge drops: the prompt graphs name those tensors as their scratch.
+/// The step graph with a buffer for every tensor it names, its small kernel launches merged
+/// ([`super::fuse`]): what `--dump` runs. No other graph reads what a merge drops: the prompt graphs name
+/// those tensors as their scratch.
 pub(crate) fn step_lower(g: &GraphBuilder) -> Result<lower::Lowered, String> {
     step_lower_steered(g, None, 0)
 }
@@ -455,26 +481,91 @@ pub(crate) fn wanted_steps(lanes: usize, most: u64, chunks: u64) -> Vec<(u64, us
     out
 }
 
-/// The step of `t` rows of each of `n` lanes of load `p` over `nch` chunks of their contexts. What another
-/// graph, the host or a reader of the step taps reads of it has buffers: the lanes' own, the picks, the
-/// logits, the rows the drafter's contexts read and [`TapRows::reads`]. The rest is scratch. A load that
-/// steers has one `gaudium_steer` projection across the `n` slots behind its application, whose rows on
-/// both sides have buffers too.
-// TODO(rusty-bends-overhaul): a tensor in scratch is written by the step before it is read.
-pub(crate) fn lanes_lower(d: &IkDims, p: &Plan, nch: u64, t: u64, n: usize) -> Result<lower::Lowered, String> {
+/// The tensors of a step of load `p` that are scratch. What another graph, the host or a reader of the step
+/// taps reads of it has buffers: a lane's own, the picks, the logits, the rows the drafter's contexts read,
+/// those on both sides of the steering and [`TapRows::reads`].
+// TODO(rusty-bends-overhaul): a tensor in scratch is written by the step before it is read, and nothing but
+// the step reads it.
+fn step_private<'a>(d: &'a IkDims, p: &'a Plan) -> impl Fn(&str) -> bool + 'a {
     let taps = draft::step_taps(d);
     let steer_out = p.steer_app.map(|a| format!("A{a}_out"));
-    let private = |name: &str| match of(name) {
+    move |name| match of(name) {
         _ if p.taps.reads(name) => false,
         (Some(_), own) => !of_lane(d, own),
         (None, own) => {
-            class(d, own) != Class::Weight
+            !of_lane(d, own)
+                && class(d, own) != Class::Weight
                 && own != READOUT
                 && own != "logits"
                 && !taps.iter().any(|t| t == own)
                 && steer_out.as_deref() != Some(own)
         }
+    }
+}
+
+/// The step of `t` rows that a lane of load `p` takes alone over `nch` chunks of its context. A load that
+/// steers has its `gaudium_steer` projection behind the application.
+pub(crate) fn lane_lower(d: &IkDims, p: &Plan, nch: u64, t: u64) -> Result<lower::Lowered, String> {
+    let g = try_build_step_graph(d, p.max_ctx, nch, t, &[])?;
+    if p.taps.every {
+        return step_lower_steered(&g, p.steer_app, d.hid);
+    }
+    let private = step_private(d, p);
+    let mut l = lower::lower_with(&g, &private)?;
+    super::fuse::fuse(&mut l, &private)?;
+    if let Some(app) = p.steer_app {
+        lower::inject_steer(&mut l, app, d.hid, 1)?;
+    }
+    Ok(l)
+}
+
+/// The rows of the steps a lane takes alone: one, and with the drafter each width up to its block.
+pub(crate) fn lane_rows(d: &IkDims) -> impl Iterator<Item = u64> {
+    let block = d.drafter.as_ref().map_or(1, |c| c.block);
+    pieces::WIDTHS.into_iter().filter(move |&w| w <= block)
+}
+
+/// The context lengths, in chunks, of the steps of a load of `lanes` lanes of `most` chunks: those a lane
+/// takes alone, and those several share.
+// TODO(rusty-bends-overhaul): every length the runtime asks a step for is one of them.
+fn step_lengths(lanes: usize, most: u64) -> [std::collections::BTreeSet<u64>; 2] {
+    let shared = if lanes > 1 { (1..=most).map(|n| lanes_chunks(n, most)).collect() } else { Default::default() };
+    [&lane_lengths(most) | &shared, shared]
+}
+
+/// The scratch the decode steps of load `p` need: the most of any of them. A program is cut elsewhere in a
+/// step of fewer rows or over a shorter context, and one of its programs may then need more than any of the
+/// largest step's.
+// TODO(rusty-bends-overhaul): every step the runtime prepares needs at most this.
+pub(crate) fn steps_scratch(d: &IkDims, p: &Plan) -> Result<u64, String> {
+    let [own, shared] = step_lengths(p.lanes, chunks(d, p.max_ctx));
+    let block = d.drafter.as_ref().map_or(1, |c| c.block);
+    let mut steps: Vec<(u64, usize, u64)> = own.iter().flat_map(|&nch| lane_rows(d).map(move |t| (nch, 1, t))).collect();
+    steps.extend(shared.iter().flat_map(|&nch| shared_shapes(p.lanes, block).map(move |(n, t)| (nch, n, t))));
+    let need = |&(nch, n, t): &(u64, usize, u64)| -> Result<u64, String> {
+        let l = if n == 1 { lane_lower(d, p, nch, t)? } else { lanes_lower(d, p, nch, t, n)? };
+        Ok(bind::scratch(&l)?.1)
     };
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16).min(steps.len());
+    let work = || {
+        let mut most = 0;
+        while let Some(step) = steps.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+            most = most.max(need(step)?);
+        }
+        Ok::<u64, String>(most)
+    };
+    std::thread::scope(|s| {
+        let all: Vec<_> = (0..threads).map(|_| s.spawn(&work)).collect();
+        all.into_iter().try_fold(0, |most, t| Ok(most.max(t.join().map_err(|_| "a step could not be planned".to_string())??)))
+    })
+}
+
+/// The step of `t` rows of each of `n` lanes of load `p` over `nch` chunks of their contexts, whose other
+/// tensors are scratch ([`step_private`]). A load that steers has one `gaudium_steer` projection across the
+/// `n` slots behind its application.
+pub(crate) fn lanes_lower(d: &IkDims, p: &Plan, nch: u64, t: u64, n: usize) -> Result<lower::Lowered, String> {
+    let private = step_private(d, p);
     let mut l = lower::lower_with(&try_build_lanes_step_graph(d, p.max_ctx, nch, t, n)?, &private)?;
     super::fuse::fuse(&mut l, &private)?;
     if let Some(app) = p.steer_app {
@@ -540,13 +631,14 @@ pub(crate) fn build_lanes_steered(
     keep: LaneKeep,
     steer_app: Option<usize>,
 ) -> Result<Plan, String> {
-    build_load(d, Plan { max_ctx, tile, lanes, keep, steer_app, ..Default::default() })
+    build_load(d, Plan { max_ctx, tile, attend: u64::MAX, lanes, keep, steer_app, ..Default::default() })
 }
 
 /// The plan of the load `p` describes: its context, prompt tile and lanes, what they keep, the application
 /// it steers and what its step taps read. The rest of `p` is empty.
 fn build_load(d: &IkDims, mut p: Plan) -> Result<Plan, String> {
-    let Plan { max_ctx, tile, lanes, keep, steer_app, .. } = p;
+    let Plan { max_ctx, tile, attend, lanes, keep, steer_app, .. } = p;
+    let d = &IkDims { attend, ..d.clone() };
     if max_ctx == 0 || max_ctx % IK_CHUNK != 0 || tile == 0 {
         return Err(format!("context {max_ctx} must be a positive multiple of {IK_CHUNK}, tile {tile} positive"));
     }
@@ -557,13 +649,15 @@ fn build_load(d: &IkDims, mut p: Plan) -> Result<Plan, String> {
     }
     let nch = chunks(d, max_ctx);
     let geom = draft::geom(d, max_ctx, tile)?;
-    let ls = step_lower_steered(&try_build_step_graph(d, max_ctx, nch, 1, &[])?, steer_app, d.hid)?;
-    let mut graphs = vec![(ls, false)];
-    if let Some(g) = &geom {
-        let check = step_lower_steered(&try_build_step_graph(d, max_ctx, nch, g.c.block, &[])?, steer_app, d.hid)?;
-        graphs.extend([(check, false), (draft::block(g, nch, g.c.block, 1)?, true), (draft::context(g, g.ctx_rows)?, true), (draft::fold(g, draft::FOLD_ROWS)?, true)]);
+    if p.steps == 0 {
+        p.steps = steps_scratch(d, &p)?;
     }
-    for (l, drafter) in &graphs {
+    p.scratch = p.steps;
+    let mut graphs = vec![lane_lower(d, &p, nch, 1)?];
+    if let Some(g) = &geom {
+        graphs.extend([lane_lower(d, &p, nch, g.c.block)?, draft::block(g, nch, g.c.block, 1)?, draft::context(g, g.ctx_rows)?, draft::fold(g, draft::FOLD_ROWS)?]);
+    }
+    for l in &graphs {
         // (what a drafter graph calls by another name is a buffer of the step or a row of the tile)
         for b in l.buffers.iter().filter(|b| b.persistent && !b.name.starts_with("mti_")) {
             // the fold runs in windows of its result and of the unembedding
@@ -574,9 +668,7 @@ fn build_load(d: &IkDims, mut p: Plan) -> Result<Plan, String> {
             let e = p.buffers.entry(b.name.clone()).or_insert(0);
             *e = (*e).max(bytes);
         }
-        if *drafter {
-            p.scratch = p.scratch.max(bind::scratch(l)?.1);
-        }
+        p.scratch = p.scratch.max(bind::scratch(l)?.1);
     }
     // (of the shapes with the most rows: the others have less of everything)
     let block = d.drafter.as_ref().map_or(1, |c| c.block);
@@ -587,9 +679,10 @@ fn build_load(d: &IkDims, mut p: Plan) -> Result<Plan, String> {
         }
     }
     let most = shapes.iter().map(|&(n, t)| n as u64 * t).max();
+    // (a step of one lane has the rows of the drafter's block at most)
+    p.buffers.insert(ROW_LISTS.into(), LIST_BYTES * most.unwrap_or(1).max(block));
     for (n, t) in shapes.into_iter().filter(|&(n, t)| Some(n as u64 * t) == most) {
         let l = lanes_lower(d, &p, nch, t, n)?;
-        p.scratch = p.scratch.max(bind::scratch(&l)?.1);
         for b in l.buffers.iter().filter(|b| b.persistent && of(&b.name).0.is_none()) {
             let e = p.buffers.entry(b.name.clone()).or_insert(0);
             *e = (*e).max(b.bytes);
@@ -645,12 +738,13 @@ fn build_load(d: &IkDims, mut p: Plan) -> Result<Plan, String> {
     let n_rows = u64::try_from(rows + PF_DUMMIES + 1).map_err(|e| e.to_string())?;
     p.acts = add(p.acts, row.checked_mul(n_rows).ok_or("row buffers overflow")?)?;
     p.acts = add(p.acts, up(4 * tile)?)?;
-    p.acts = add(p.acts, up(CURSOR_BYTES)?)?;
+    p.acts = add(p.acts, up(CURSORS)?)?;
     p.scratch = p.scratch.max(super::banks::area(d)?);
     // Every text of the table is staged, and the pass's; then what routing adds to the session.
     let windows = super::kernels::DEFS.len() as u64
         + pieces::windows().map_err(|e| e.to_string())?
-        + u64::from(steer_app.is_some());
+        + u64::from(steer_app.is_some())
+        + 1;
     p.code = KERNEL_BYTES * windows + routes::SETUP + direct_owner::wide_commands(lanes);
     Ok(p)
 }
@@ -674,6 +768,9 @@ pub(crate) fn fit_lanes(d: &IkDims, max_ctx: u64, budget: u64, lanes: usize, kee
 }
 
 /// As [`fit_lanes`], optionally accounting for `--steer` at application `steer_app`.
+/// A tile of [`HALVED`] rows or fewer that does not fit is tried with its largest attention in halves
+/// before a narrower one: that computes the same with half the scratch, where half a tile reads the experts
+/// twice.
 // TODO(rusty-bends-overhaul): the scratch holds the widest prompt program and the encoder's workspace.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fit_lanes_steered(
@@ -687,13 +784,33 @@ pub(crate) fn fit_lanes_steered(
     least: u64,
     steer_app: Option<usize>,
 ) -> Result<Plan, String> {
-    let (mut tile, work) = (MAX_TILE, up(work)?);
-    loop {
-        let mut p = build_load(d, Plan { max_ctx, tile, lanes, keep, taps, vision: [held, inputs], steer_app, ..Default::default() })?;
+    let work = up(work)?;
+    let load = Plan { max_ctx, lanes, keep, taps, vision: [held, inputs], steer_app, ..Default::default() };
+    let steps = steps_scratch(d, &load)?;
+    let planned = |tile, attend| -> Result<(Plan, u64), String> {
+        let mut p = build_load(d, Plan { tile, attend, steps, ..load.clone() })?;
         p.scratch = p.scratch.max(work);
         let need = p.serving_bytes()?;
+        Ok((p, need))
+    };
+    let mut tile = MAX_TILE;
+    loop {
+        let (mut p, mut need) = planned(tile, u64::MAX)?;
         if need <= budget {
             return Ok(p);
+        }
+        // (a load takes a while to plan: where the narrowest tile does not fit, nothing between does)
+        if tile == MAX_TILE && least < tile {
+            let narrowest = planned(least, u64::MAX)?;
+            if narrowest.1 > budget {
+                (tile, (p, need)) = (least, narrowest);
+            }
+        }
+        if (least + 1..=HALVED).contains(&tile) {
+            let (halved, need) = planned(tile, tile * tile_chunks(d, tile, max_ctx) / 2)?;
+            if need <= budget {
+                return Ok(halved);
+            }
         }
         if tile <= least {
             return Err(crate::engine::direct_hbm::no_room(format!(
@@ -710,6 +827,57 @@ pub(crate) fn fit_lanes_steered(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The planned scratch holds every prompt program a load can run: tiles of every width, over every
+    /// length they read, for every context up to the longest, whole and in halves.
+    // TODO(rusty-bends-overhaul): see [`prompt_shapes`].
+    #[test]
+    fn the_scratch_holds_every_tile_over_every_context() {
+        let widths: Vec<u64> = pieces::WIDTHS.into_iter().filter(|&w| w == 1 || (MIN_TILE..=MAX_TILE).contains(&w)).collect();
+        let longest = 1u64 << 20;
+        let of = |g: &GraphBuilder| bind::scratch(&prompt_lower(g).unwrap()).unwrap().1;
+        // What the applications of `t` rows over 1, 2, .. chunks need, whole or in halves.
+        let needs = |fp8: bool, t: u64, halves: bool| -> Vec<u64> {
+            let d = IkDims { attend: if halves { 0 } else { u64::MAX }, ..draft::tests::drafting(fp8) };
+            let need = |nch| d.kinds().into_iter().map(|k| of(&try_build_app_graph(&d, k, t, longest, nch, &[]).unwrap())).max().unwrap();
+            (1..=tile_chunks(&d, t, longest)).map(need).collect()
+        };
+        let mut all = std::collections::BTreeMap::new();
+        std::thread::scope(|s| {
+            let of = |fp8| widths.iter().flat_map(move |&t| [(fp8, t, false), (fp8, t, true)]);
+            let asks = [false, true].into_iter().flat_map(of).filter(|&(_, t, h)| !h || (2..=HALVED).contains(&t));
+            let runs: Vec<_> = asks.map(|k| (k, s.spawn(move || needs(k.0, k.1, k.2)))).collect();
+            all.extend(runs.into_iter().map(|(k, r)| (k, r.join().unwrap())));
+        });
+        let (mut loads, mut bad) = (0, vec![]);
+        for fp8 in [false, true] {
+            let d = draft::tests::drafting(fp8);
+            for max_ctx in (1..=longest / IK_CHUNK).map(|n| n * IK_CHUNK) {
+                let lengths = lane_lengths(chunks(&d, max_ctx));
+                for &tile in widths.iter().filter(|&&w| w >= MIN_TILE) {
+                    let half = (tile > MIN_TILE && tile <= HALVED).then(|| tile * tile_chunks(&d, tile, max_ctx) / 2);
+                    for attend in [Some(u64::MAX), half].into_iter().flatten() {
+                        let d = IkDims { attend, ..d.clone() };
+                        let need = |t, nch: u64| all[&(fp8, t, d.halved(t, nch))][nch as usize - 1];
+                        let planned = prompt_shapes(&d, tile, max_ctx).into_iter().map(|(t, nch)| need(t, nch)).max().unwrap();
+                        let runs = widths.iter().filter(|&&t| t <= tile).flat_map(|&t| lengths.range(..=tile_chunks(&d, t, max_ctx)).map(move |&nch| (t, nch)));
+                        let (most, t, nch) = runs.map(|(t, nch)| (need(t, nch), t, nch)).max().unwrap();
+                        if most > planned {
+                            bad.push(format!("FP8 {fp8}, {max_ctx} positions, tiles of {tile}, halves {}: {t} rows over {nch} chunks need {most}, {planned} planned", attend != u64::MAX));
+                        }
+                        // (the plan's own graphs, over its own context, need the same)
+                        if [49_152, 262_144].contains(&max_ctx) && tile == HALVED {
+                            let own = prompt_graphs(&d, tile, max_ctx).unwrap().iter().map(of).max().unwrap();
+                            assert_eq!(own, planned, "FP8 {fp8}, {max_ctx} positions");
+                        }
+                        loads += 1;
+                    }
+                }
+            }
+        }
+        eprintln!("{loads} plans, {} too small", bad.len());
+        assert!(loads > 2000 && bad.is_empty(), "{} of {loads} plans:\n{}", bad.len(), bad[..bad.len().min(20)].join("\n"));
+    }
 
     /// Any two lanes share a step, more of them inside a fixed group, and every step a load prepares ahead
     /// exists.
@@ -836,6 +1004,46 @@ mod tests {
         assert_eq!(of(94 << 30, [1, 1, work], MIN_TILE).unwrap().scratch, up(work).unwrap());
     }
 
+    /// Whichever step, block or context of the drafter a load runs, wherever a request stands, its
+    /// intermediates fit the scratch, with the narrowest prompt tiles too.
+    #[test]
+    fn every_step_fits_the_scratch_of_its_load() {
+        use crate::engine::inkling2::direct::draft::{self, tests::drafting};
+        for (fp8, max_ctx, lanes) in [(true, 262_144, 1), (false, 1_048_576, 1), (true, 262_144, 4), (true, 65_536, 16), (false, 16_384, 2)] {
+            let d = drafting(fp8);
+            let p = build_lanes(&d, max_ctx, MIN_TILE, lanes, LaneKeep::default()).unwrap();
+            let g = draft::geom(&d, max_ctx, MIN_TILE).unwrap().unwrap();
+            let most = chunks(&d, max_ctx);
+            let fits = |l: lower::Lowered, what: &dyn Fn() -> String| {
+                let need = bind::scratch(&l).unwrap().1;
+                assert!(need <= p.scratch, "fp8 {fp8}, {lanes} x {max_ctx}: {} needs {need} of {}", what(), p.scratch);
+                need
+            };
+            let (mut own, mut shared, mut first) = (0, 0, 0);
+            let lengths: std::collections::BTreeSet<u64> = (1..=most).flat_map(|n| [crate::engine::inkling2::step_bucket(n, most), if lanes > 1 { lanes_chunks(n, most) } else { 1 }]).collect();
+            for &nch in &lengths {
+                for t in lane_rows(&d) {
+                    let need = fits(lane_lower(&d, &p, nch, t).unwrap(), &|| format!("a step of {t} rows over {nch} chunks"));
+                    (own, first) = (own.max(need), if (nch, t) == (most, 8) { need } else { first });
+                    if t > 1 {
+                        fits(draft::block(&g, nch, t, 1).unwrap(), &|| format!("a block for {t} rows over {nch} chunks"));
+                    }
+                }
+                for (n, t) in shared_shapes(lanes, 8).filter(|_| lanes > 1 && lanes_chunks(nch, most) == nch) {
+                    shared = shared.max(fits(lanes_lower(&d, &p, nch, t, n).unwrap(), &|| format!("a step of {n} x {t} rows over {nch} chunks")));
+                    if t > 1 {
+                        fits(draft::block(&g, nch, t, n).unwrap(), &|| format!("a block for {n} x {t} rows over {nch} chunks"));
+                    }
+                }
+            }
+            for t in lane_rows(&d) {
+                fits(draft::context(&g, t).unwrap(), &|| format!("a context of {t} rows"));
+            }
+            assert_eq!(p.steps, own.max(shared));
+            eprintln!("fp8 {fp8}, {lanes} x {max_ctx}: a lane's steps need {own} (the largest one {first}), shared ones {shared}, plan {}", p.scratch);
+        }
+    }
+
     /// The head's arg-max lands in the buffer the host reads, not in the graph's scratch.
     #[test]
     fn the_prompt_head_writes_the_readout() {
@@ -844,6 +1052,20 @@ mod tests {
         let b = l.buffers.iter().find(|b| b.name == READOUT).expect("the head names its readout");
         assert!(b.persistent);
         assert!(l.buffers.iter().any(|b| b.name == "logits" && !b.persistent));
+    }
+
+    /// A tensor another graph of the load reads from its buffer is no scratch of the one that writes it.
+    #[test]
+    fn scratch_with_the_name_of_a_buffer_is_refused() {
+        let l = lower::lower_with(&build_head_graph(&mini_routed(MAX_TILE), &[]), &prompt_scratch).unwrap();
+        let mut arena = g2cf_exec::arena::Arena::hbm(0x1001_6000_0000_0000, 8 << 30).unwrap();
+        let mut span = |bytes: u64| arena.persistent(up(bytes).unwrap(), bind::ALIGN).unwrap();
+        let area = span(bind::scratch(&l).unwrap().1);
+        let mut names: std::collections::BTreeMap<_, _> = l.buffers.iter().filter(|b| b.persistent).map(|b| (b.name.clone(), span(b.bytes))).collect();
+        assert_eq!(bind::spans(&l, &names, area).unwrap().len(), l.buffers.len());
+        let logits = l.buffers.iter().find(|b| b.name == "logits").unwrap();
+        names.insert("logits".into(), span(logits.bytes));
+        assert!(bind::spans(&l, &names, area).unwrap_err().contains("logits has a buffer"));
     }
 
     /// FP8 experts halve the banks and add one BF16 scale a column; the K/V and rings stay as they are.
@@ -856,9 +1078,10 @@ mod tests {
         let bytes = |e: crate::engine::direct_experts::pieces::Experts| e.banks().iter().sum::<u64>() + e.bank_scales().map_or(0, |s| s.iter().sum());
         assert_eq!(whole.banks(), half.banks().map(|b| 2 * b));
         assert_eq!(bf.weights - fp.weights, 24 * (bytes(whole) - bytes(half)));
-        // (the step keeps its pass's scratch among its tensors, and that holds codes too)
-        assert!((bf.kv, bf.rings) == (fp.kv, fp.rings) && fp.acts < bf.acts && fp.scratch <= bf.scratch);
-        eprintln!("weights {} -> {}", bf.weights, fp.weights);
+        eprintln!("weights {} -> {}, acts {} -> {}, steps {} -> {}, scratch {} -> {}", bf.weights, fp.weights, bf.acts, fp.acts, bf.steps, fp.steps, bf.scratch, fp.scratch);
+        // (what a step keeps between its graphs has no codes in it; its scratch does)
+        assert_eq!((bf.kv, bf.rings, bf.acts), (fp.kv, fp.rings, fp.acts));
+        assert!(fp.steps <= bf.steps && fp.scratch <= bf.scratch);
     }
 
     /// Every position of a context reads its prompt in tiles whose scores a kernel can address and
@@ -866,8 +1089,7 @@ mod tests {
     #[test]
     fn prompt_tiles_narrow_only_where_the_scores_would_not_be_addressable() {
         for max_ctx in [IK_CHUNK, 64 * IK_CHUNK, 256 * IK_CHUNK] {
-            let mut d = mini_routed(MAX_TILE);
-            d.chunk = chunk_rows(&d, max_ctx);
+            let d = mini_routed(MAX_TILE);
             let bucket = |end: u64| crate::engine::inkling2::step_bucket(end.div_ceil(d.chunk), chunks(&d, max_ctx));
             let mut last = MAX_TILE;
             for pos in (0..max_ctx).step_by(1024) {

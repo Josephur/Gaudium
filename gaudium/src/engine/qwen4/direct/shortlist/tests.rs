@@ -981,7 +981,7 @@ fn an_adjusted_pick_is_the_whole_rows_pick_or_needs_the_row() {
         let dev = sample_settings(v as u64, &params);
         let mut full = row.clone();
         let want = pick_masked_at(&penalties, &st, &mut full, &dev, seq, seq - 1, mask.as_ref());
-        match pick_adjusted(&params, v, &sl, &st, mask.as_ref(), seq, seq - 1) {
+        match pick_adjusted(&params, v, &sl, &st, mask.as_ref(), seq, seq - 1).unwrap() {
             Proof::Token(t) => {
                 assert_eq!(Ok(t), want, "trial {trial}");
                 proven += 1;
@@ -1019,29 +1019,29 @@ fn an_adjusted_pick_proves_only_what_the_bound_allows() {
     let greedy = |penalties: Penalties| GenParams { temperature: 0.0, penalties, ..GenParams::default() };
     // a presence penalty on the top token: the second is above everything outside
     let p = greedy(Penalties { presence: 1.0, ..Penalties::for_vocab(v as u64) });
-    assert_eq!(pick_adjusted(&p, v, &sl, &st(&[11], &p.penalties), None, 5, 4), Proof::Token(22));
+    assert_eq!(pick_adjusted(&p, v, &sl, &st(&[11], &p.penalties), None, 5, 4), Ok(Proof::Token(22)));
     // a bias that lifts an unlisted token over the list: only the row knows its logit
     let p = greedy(Penalties {
         bias: TokenMask::new(vec![(100_000, Bias::Add(20.0))]),
         ..Penalties::for_vocab(v as u64)
     });
-    assert_eq!(pick_adjusted(&p, v, &sl, &st(&[], &p.penalties), None, 4, 3), Proof::NeedRow);
+    assert_eq!(pick_adjusted(&p, v, &sl, &st(&[], &p.penalties), None, 4, 3), Ok(Proof::NeedRow));
     // the same bias on a token the grammar refuses: proven
     let mask = Mask::of(v, [11, 22, 33, 7]);
-    assert_eq!(pick_adjusted(&p, v, &sl, &st(&[], &p.penalties), Some(&mask), 4, 3), Proof::Token(11));
+    assert_eq!(pick_adjusted(&p, v, &sl, &st(&[], &p.penalties), Some(&mask), 4, 3), Ok(Proof::Token(11)));
     // a grammar that admits only listed tokens proves its pick even below the tail
     let p = greedy(Penalties { bias: TokenMask::new(vec![(33, Bias::Add(-20.0))]), ..Penalties::for_vocab(v as u64) });
     let only = Mask::of(v, [33]);
-    assert_eq!(pick_adjusted(&p, v, &sl, &st(&[], &p.penalties), Some(&only), 4, 3), Proof::Token(33));
+    assert_eq!(pick_adjusted(&p, v, &sl, &st(&[], &p.penalties), Some(&only), 4, 3), Ok(Proof::Token(33)));
     // ... but not when it admits an unlisted token too
     let more = Mask::of(v, [33, 100_000]);
-    assert_eq!(pick_adjusted(&p, v, &sl, &st(&[], &p.penalties), Some(&more), 4, 3), Proof::NeedRow);
+    assert_eq!(pick_adjusted(&p, v, &sl, &st(&[], &p.penalties), Some(&more), 4, 3), Ok(Proof::NeedRow));
     // a grammar that admits nothing, a ledger that does not match, a non-finite row
-    assert_eq!(pick_adjusted(&p, v, &sl, &st(&[], &p.penalties), Some(&Mask::of(v, [])), 4, 3), Proof::NeedRow);
-    assert_eq!(pick_adjusted(&p, v, &sl, &st(&[], &p.penalties), None, 9, 8), Proof::NeedRow);
+    assert_eq!(pick_adjusted(&p, v, &sl, &st(&[], &p.penalties), Some(&Mask::of(v, [])), 4, 3), Ok(Proof::NeedRow));
+    assert_eq!(pick_adjusted(&p, v, &sl, &st(&[], &p.penalties), None, 9, 8), Ok(Proof::NeedRow));
     let mut bad = sl.clone();
     bad.nonfinite = true;
-    assert_eq!(pick_adjusted(&p, v, &bad, &st(&[], &p.penalties), None, 4, 3), Proof::NonFinite);
+    assert_eq!(pick_adjusted(&p, v, &bad, &st(&[], &p.penalties), None, 4, 3), Ok(Proof::NonFinite));
     // eligibility: host-picked, no forced tokens, logprobs or checks, monotone penalties
     let mut q = greedy(Penalties { presence: 1.0, ..Penalties::for_vocab(v as u64) });
     assert!(eligible_adjusted(&q, v as u64) && proves(&q, v as u64) && !eligible(&q, v as u64));
@@ -1151,7 +1151,7 @@ fn interleaved_host_picked_requests_keep_their_own_k0_streams() {
             let sl = extract_shortlist_cpu(&row, 1);
             let id = match pickers[lane]
                 .pick_proven(p, |counts, mask| {
-                    Ok(match pick_adjusted(p, V, &sl, counts, mask, pos + 1, pos) {
+                    Ok(match pick_adjusted(p, V, &sl, counts, mask, pos + 1, pos)? {
                         Proof::Token(t) => Some(t),
                         _ => None,
                     })

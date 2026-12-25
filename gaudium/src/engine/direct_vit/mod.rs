@@ -25,7 +25,7 @@ pub(crate) mod room;
 pub(crate) mod rows;
 
 pub(crate) use load::{AdapterWeights, Bounds, LayerWeights, Norm, Projection, SandwichWeights};
-pub(crate) use plan::{Form, Tower};
+pub(crate) use plan::{Form, Hold, Tower};
 
 use crate::engine::direct_abi::TableTexts;
 use crate::engine::direct_dense;
@@ -80,6 +80,14 @@ fn places(sizes: &[usize]) -> Vec<std::ops::Range<usize>> {
         at..end
     };
     sizes.iter().map(&mut place).collect()
+}
+
+/// The slots of a run on programs for `slots` that no image of `places` fills.
+// TODO(rusty-bends-overhaul): they and the images' slots are 0..slots, each slot once.
+fn gaps(places: &[std::ops::Range<usize>], slots: usize) -> Vec<std::ops::Range<usize>> {
+    let ends = std::iter::once(0).chain(places.iter().map(|p| p.end));
+    let starts = places.iter().map(|p| p.start).chain([slots]);
+    ends.zip(starts).filter(|(from, to)| from < to).map(|(from, to)| from..to).collect()
 }
 
 /// The slots of a run up to the last patch of its last image.
@@ -139,15 +147,22 @@ struct Size {
     adapter: Option<PreparedDag>,
 }
 
+/// The workspace of a model's steps, lent to an encoder ([`room`]): a buffer or a part of one.
+#[derive(Clone, Copy)]
+pub(crate) struct Workspace {
+    pub(crate) buffer: ResidentBuffer,
+    pub(crate) span: Span,
+    pub(crate) hold: Hold,
+}
+
 /// An encoder resident on the card.
 pub(crate) struct DirectVit {
     tower: Tower,
     /// For every one of [`Tower::sizes`].
     sizes: Vec<Size>,
     buffer: ResidentBuffer,
-    /// The workspace of the model's steps, where the layers work in it ([`room`]), and the buffer it is
-    /// a part of.
-    borrowed: Option<(ResidentBuffer, Span)>,
+    /// The workspace of the model's steps, where the layers work in it.
+    borrowed: Option<Workspace>,
     /// Brings layer `i`'s weights and key ranges to the layer programs of every size.
     fetch: Vec<PreparedDag>,
     /// Brings set `i` of the adapter's weights to its programs, where a tower has several.
@@ -168,8 +183,8 @@ impl DirectVit {
 
     /// [`Self::hbm_split`] of an encoder that borrows its workspace: what it holds itself, and what it
     /// works in.
-    pub(crate) fn hbm_parts(tower: &Tower) -> Result<[u64; 3]> {
-        let [weights, inputs, work] = Layout::parts(tower)?;
+    pub(crate) fn hbm_parts(tower: &Tower, hold: Hold) -> Result<[u64; 3]> {
+        let [weights, inputs, work] = Layout::parts(tower, hold)?;
         Ok([weights, (weights + inputs).next_multiple_of(4096) - weights, work])
     }
 
@@ -179,18 +194,19 @@ impl DirectVit {
         Self::open_in(session, kernels_dir, tower, None)
     }
 
-    /// [`Self::open`] of an encoder whose layers work in `borrowed`, the workspace of the model's steps in
-    /// a buffer of its own or a part of one.
-    // TODO(rusty-bends-overhaul): no weight and nothing the host writes before a run lies in `borrowed`.
-    pub(crate) fn open_in(session: &mut DagSession, kernels_dir: &Path, tower: Tower, borrowed: Option<(ResidentBuffer, Span)>) -> Result<Self> {
-        if borrowed.is_some_and(|(buffer, work)| !buffer.span().contains(work)) {
+    /// [`Self::open`] of an encoder whose layers work in `borrowed`, the workspace of the model's steps.
+    // TODO(rusty-bends-overhaul): no weight lies in `borrowed`, and whatever a run reads there was written
+    // in that run, under the same loan.
+    pub(crate) fn open_in(session: &mut DagSession, kernels_dir: &Path, tower: Tower, borrowed: Option<Workspace>) -> Result<Self> {
+        if borrowed.is_some_and(|w| !w.buffer.span().contains(w.span)) {
             return Err("the workspace lent to a vision encoder lies outside its buffer".into());
         }
         let texts = TableTexts::load(kernels::table(&tower), kernels_dir)?;
-        let [weights, inputs, _] = Self::hbm_parts(&tower)?;
+        let hold = borrowed.map_or(Hold::Own, |w| w.hold);
+        let [weights, inputs, _] = Self::hbm_parts(&tower, hold)?;
         let bytes = if borrowed.is_some() { weights + inputs } else { Self::hbm_bytes(&tower)? };
         let buffer = session.alloc_hbm_aligned(bytes, 4096)?;
-        let layouts = Layout::build(buffer.span(), borrowed.map(|b| b.1), &tower)?;
+        let layouts = Layout::build(buffer.span(), borrowed.map(|w| w.span), &tower, hold)?;
         let kernels = texts.stage(session)?;
         let whole = layouts.last().ok_or("a vision tower without a size")?;
         let mut fetch = Vec::with_capacity(tower.layers());
@@ -235,15 +251,26 @@ impl DirectVit {
         self.sizes.iter().find(|s| patches <= s.tower.slots as usize).ok_or_else(|| "vision run holds more patches than its slots".into())
     }
 
+    /// Whether `s` lies in the workspace the encoder borrows.
+    fn lent(&self, s: Span) -> bool {
+        self.borrowed.is_some_and(|w| w.span.contains(s))
+    }
+
+    /// The buffer `s` is a part of.
+    fn buffer_of(&self, s: Span) -> ResidentBuffer {
+        self.borrowed.filter(|_| self.lent(s)).map_or(self.buffer, |w| w.buffer)
+    }
+
     fn put(&self, session: &mut DagSession, to: Span, bytes: &[u8]) -> Result<()> {
         if bytes.len() as u64 > to.bytes() {
             return Err("vision upload is larger than its buffer".into());
         }
-        direct_load::upload(session, self.buffer, to.address() - self.buffer.address(), bytes)
+        let buffer = self.buffer_of(to);
+        direct_load::upload(session, buffer, to.address() - buffer.address(), bytes)
     }
 
     fn get(&self, session: &mut DagSession, from: Span) -> Result<Vec<u16>> {
-        let buffer = self.borrowed.filter(|b| b.1.contains(from)).map_or(self.buffer, |b| b.0);
+        let buffer = self.buffer_of(from);
         let raw = session.download_range(buffer, from.address() - buffer.address(), from.bytes())?;
         Ok(raw.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect())
     }
@@ -317,7 +344,9 @@ impl DirectVit {
             None => return Err("this vision tower ends with a norm".into()),
         }
         self.put_adapter(session, layout.adapter_sets.first().unwrap_or(&layout.adapter_live), adapter)?;
-        for zero in [layout.zero_bias, layout.input].into_iter().chain(layout.merged) {
+        // (rows in a borrowed workspace are cleared for every run: [`Self::enter`])
+        let input = Some(layout.input).filter(|&s| !self.lent(s));
+        for zero in [layout.zero_bias].into_iter().chain(input).chain(layout.merged) {
             self.put(session, zero, &vec![0u8; zero.bytes() as usize])?;
         }
         // Values are not rotated: cosine 1, sine 0.
@@ -517,6 +546,14 @@ impl DirectVit {
                 to.as_chunks_mut::<4>().0.iter_mut().zip(row).for_each(|(to, v)| *to = v.to_le_bytes());
             });
             self.put(session, turn?, &pairs_of)?;
+        }
+        // What a step left in the other rows of a borrowed workspace would reach the pictures: a weight of
+        // zero times a value that is not finite is none.
+        if self.lent(layout.input) {
+            for gap in gaps(&places, t.slots as usize) {
+                let to = rows_of(layout.input, t.width, 4, gap.start as u32, gap.len() as u32)?;
+                self.put(session, to, &vec![0u8; to.bytes() as usize])?;
+            }
         }
         self.put(session, layout.whole, &whole)?;
         self.put(session, layout.windows, &windows)?;

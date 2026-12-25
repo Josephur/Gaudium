@@ -11,6 +11,7 @@ pub(crate) mod device;
 mod experts;
 mod fp8;
 mod hc;
+mod host;
 mod hot;
 pub(crate) mod nic_profile;
 mod options;
@@ -274,10 +275,14 @@ fn command(memory: Memory, index: usize, signals: u32) -> Result<(Job, Vec<u8>),
 }
 
 fn mme_page(page: Span, gemm: &Gemm, signals: u32) -> Result<(Job, Vec<u8>), String> {
-    if gemm.tile_count() != 1 {
-        return Err("expected a single BF16 activation".into());
+    tile_page(page, &planner::Product::Bf16(*gemm), signals)
+}
+
+fn tile_page(page: Span, tile: &planner::Product, signals: u32) -> Result<(Job, Vec<u8>), String> {
+    if tile.tile_count() != 1 {
+        return Err("expected a single activation".into());
     }
-    mme_activation(page, signals, |engine| gemm.descriptor(0, engine, 0))
+    mme_activation(page, signals, |engine| tile.descriptor(0, engine, 0))
 }
 
 fn mme_activation(

@@ -110,7 +110,7 @@ pub(super) fn contract(guid: &str) -> Option<Program> {
         ),
         "gaudium_qsa_score" => program!(
             "qsa_score_gaudi2.o",
-            "1696a72d95a419567cabd8a74a42dacde2a4e58bb70769f753f32ee83c077f51ebc223a3221c52974df4ce6abc81b165",
+            "5168b19b96bb4a4c4c813c1a402b17f8ef99d5bd90e3fb1968a69d32ba0c8cbc35fce8746d06d06952a44f9f07f565eb",
             ONE, [0, 0, 512],
             Input(F32) => [1024, 4],
             Input(I32) => [1],

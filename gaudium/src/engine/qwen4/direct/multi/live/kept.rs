@@ -31,8 +31,9 @@ use crate::engine::{
     direct_host::{self, SavedRows},
     direct_files::{self, Contents, Disk},
     direct_prefix::{self, Linear, Rows, Snapshots},
+    insight::direct::InPlace,
     qwen4::{direct::planner::{Layout, RING}, KV_CHUNK},
-    qwen3::{park_tier::{ParkPlan, ParkReport}, prefix_cache::{ImageId, Plan, PrefixCache, PrefixStats}},
+    qwen3::{park_tier::{ParkPlan, ParkReport}, prefix_cache::{ImageId, Plan, PrefixCache, PrefixStats, Reuse}},
 };
 
 /// Bytes of one kept position of a load whose target state is laid out as `layout`, with
@@ -366,17 +367,22 @@ impl Kept {
         s: &mut Session<'_, '_>,
         prompt: &[i32],
         images: &[ImageId],
-        wanted: bool,
+        reuse: impl Into<Reuse>,
     ) -> Result<(Plan, Option<Lane>)> {
         let lease = s.lease;
         self.open = true;
-        let plan = self.snaps.begin(s.s, prompt, images, wanted, &|| lease.verify())?;
+        let plan = self.snaps.begin(s.s, prompt, images, reuse, &|| lease.verify())?;
         if plan.resume_slot.is_none() {
             return Ok((plan, None));
         }
         let at = self.lane.ok_or("a kept position without its lane")?;
         let lane = recorded(&s.s.download_range(at, 0, RECORD as u64)?, &prompt[..plan.resume as usize], Lane::new(s))?;
         Ok((plan, Some(lane)))
+    }
+
+    /// How many of the `rows` rows the request goes on from lay in the caches before it.
+    pub(super) fn in_place(&self, rows: u64) -> InPlace {
+        self.snaps.in_place(rows)
     }
 
     /// A prompt block drained the rows from `from` to the lane's cursor: keep the state there if

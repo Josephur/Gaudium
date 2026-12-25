@@ -4,13 +4,15 @@ export const UNREACHABLE = 'The server is not reachable. It is restarting or dow
 
 // Answers of a proxy or tunnel whose server is away. The server itself uses 503 too, with a message of its own.
 const AWAY = [502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 530];
+// What a server says to every request while it stops (server/mod.rs): it is as good as away, the next one is to be asked.
+export const STOPPING = 'the server is stopping';
 const ownMessage = (body) => (body && body.error && typeof body.error.message === 'string' && body.error.message) || '';
-export const isAway = (status, body) => AWAY.includes(status) && !ownMessage(body);
+export const isAway = (status, body) => AWAY.includes(status) && ['', STOPPING].includes(ownMessage(body));
 
 export class HttpError extends Error {
   constructor(status, body) {
     const away = isAway(status, body);
-    super(ownMessage(body) || (away ? UNREACHABLE : `The server did not accept this request (code ${status}).`));
+    super(away ? UNREACHABLE : ownMessage(body) || `The server did not accept this request (code ${status}).`);
     this.status = status; this.type = (body && body.error && body.error.type) || ''; this.body = body; this.unreachable = away;
   }
 }

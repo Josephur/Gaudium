@@ -1770,9 +1770,9 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         out->kernel.paramsNr = 1; out->kernel.scalarParams[0] = S;
         return put_elf(out, "GAUDIUM_MOEHOT_ELF");
     }
-    if (g == "gaudium_moe_route") {   // logits bf16 {E, T} [, sgl bf16 {1, T}] -> ids i32 {K, T} (ascending), w f32 {K, T}, wd bf16 {E, T}, wd2 f32 {E/2 + 64, 2, T}, wb bf16 {K, T}; param: K
+    if (g == "gaudium_moe_route") {   // logits f32 {E, T} [, sgl bf16 {1, T}] -> ids i32 {K, T} (ascending), w f32 {K, T}, wd bf16 {E, T}, wd2 f32 {E/2 + 64, 2, T}, wb bf16 {K, T}; param: K
         const bool sg = p->inputTensorNr == 2;
-        const TensorDataType in[2] = {DATA_BF16, DATA_BF16}, ot[5] = {DATA_I32, DATA_F32, DATA_BF16, DATA_F32, DATA_BF16};
+        const TensorDataType in[2] = {DATA_F32, DATA_BF16}, ot[5] = {DATA_I32, DATA_F32, DATA_BF16, DATA_F32, DATA_BF16};
         if (p->inputTensorNr != 1 && p->inputTensorNr != 2) { p->inputTensorNr = 1; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
         if (p->outputTensorNr != 5) { p->outputTensorNr = 5; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
         const uint64_t E = p->inputTensors[0].geometry.maxSizes[0], T = p->inputTensors[0].geometry.maxSizes[1], K = p->outputTensors[0].geometry.maxSizes[0];

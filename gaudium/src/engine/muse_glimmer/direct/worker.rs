@@ -94,7 +94,7 @@ impl direct_batch_worker::BatchLaneServer for BatchLaneServer {
         BatchLaneServer::load_with_parent(cfg, h6, lanes, parent)
     }
 
-    fn close(self) -> Reply<()> {
+    fn close(self, _: Left) -> Reply<()> {
         self.close().map_err(|e| e.to_string())
     }
 }
@@ -102,9 +102,11 @@ impl direct_batch_worker::BatchLaneServer for BatchLaneServer {
 use super::engine::{Engine, Host};
 use super::fusion::{self, Call, Mode, Pace, BLOCK};
 use super::layout::Drafter;
+use super::sample::Scores;
 use super::VOCAB;
 use crate::engine::direct_batch_pick::Control;
-use crate::engine::direct_close::{Repeats, Teardown};
+use crate::engine::direct_close::{Left, Repeats, Teardown};
+use crate::engine::{direct_row_list, listed_pick};
 use crate::engine::direct_feed::{Feed, Launch};
 use crate::engine::direct_image::ImageLimits;
 use crate::{
@@ -123,7 +125,7 @@ use crate::{
 };
 use std::{
     fs::File,
-    io::{self, BufRead},
+    io::{self, BufRead, Read, Write},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -170,8 +172,13 @@ const T_OBSERVATION: u8 = 26;
 /// Child to parent, one-lane request whose rows the parent picks: the input
 /// position, then the full logits row.
 const P_ROW: u8 = 27;
-/// Parent to child: the picked token, or -1 and the refusal's text.
+/// The same with the list of the row's best scores.
+const P_LIST: u8 = 43;
+/// Parent to child: the picked token, [`REFUSED`] and the refusal's text, or [`UNDECIDED`] where
+/// the list does not decide it: the row comes next.
 const P_PICK: u8 = 28;
+const REFUSED: i32 = -1;
+const UNDECIDED: i32 = -2;
 /// Child to parent: what the request did, behind the tokens it counts.
 const LAUNCH: u8 = 29;
 /// Child to parent, for a request that shows its drafts: the block the next pass verifies.
@@ -242,6 +249,30 @@ impl Link {
     }
 
     /// One full logits row of input position `pos`.
+    fn send_scores(&mut self, pos: u32, scores: &Scores) -> io::Result<()> {
+        match scores {
+            Scores::List(list) => {
+                self.tag(P_LIST)?;
+                self.send_u32(pos)?;
+                self.write.write_all(list)
+            }
+            Scores::Row(row) => {
+                self.tag(P_ROW)?;
+                self.send_row(pos, row)
+            }
+        }
+    }
+
+    fn recv_scores(&mut self, code: u8) -> io::Result<(u32, Scores)> {
+        if code != P_LIST {
+            return self.recv_row().map(|(pos, row)| (pos, Scores::Row(row)));
+        }
+        let pos = self.recv_u32()?;
+        let mut list = vec![0; direct_row_list::LIST_BYTES as usize];
+        self.read.read_exact(&mut list)?;
+        Ok((pos, Scores::List(list)))
+    }
+
     fn send_row(&mut self, pos: u32, row: &[u16]) -> io::Result<()> {
         self.send_u32(pos)?;
         self.send_u64(row.len() as u64)?;
@@ -338,7 +369,7 @@ impl Link {
     /// parameters: the `K = 0` opt-out, the width pins and the tap's pacing.
     fn send_controls(&mut self, p: &GenParams, pace: Option<Pace>) -> io::Result<()> {
         self.tag(u8::from(p.non_speculative))?;
-        self.tag(u8::from(p.cache_prompt))?;
+        self.tag(p.reuse().word())?;
         self.send_width(p.spec_k)?;
         self.send_width(p.force_draft_k)?;
         match pace {
@@ -359,7 +390,7 @@ impl Link {
             _ => Err(bad("invalid worker flag")),
         };
         p.non_speculative = flag(self.code()?)?;
-        p.cache_prompt = flag(self.code()?)?;
+        p.set_reuse(self.code()?)?;
         p.spec_k = self.recv_width()?;
         p.force_draft_k = self.recv_width()?;
         if !flag(self.code()?)? {
@@ -463,17 +494,10 @@ pub(crate) fn start_with_grant(
     let park = super::engine::park_for(cfg, nic.is_some())?;
     let steer_plan = super::engine::steer_plan_of(cfg)?;
     let steer = steer_plan.as_ref().map(|s| Arc::clone(&s.steering));
-    let wmode = if spec.fp8_weights {
-        super::layout::WeightMode::Fp8
-    } else if spec.lbf16_weights {
-        super::layout::WeightMode::Lbf16
-    } else {
-        super::layout::WeightMode::Bf16
-    };
     let (mem_report, planned_total): (crate::engine::mem_report::MemReport, u64) =
         super::engine::plan_report_for_steer(
             drafter,
-            wmode,
+            super::layout::Formats::of(&spec),
             plan.as_ref(),
             super::engine::vision_tower(cfg)?.as_ref(),
             super::prompt::slots(cfg),
@@ -508,6 +532,7 @@ pub(crate) fn start_with_grant(
         .stdout(Stdio::from(h6_file))
         .spawn()
         .map_err(|e| format!("spawn Muse Glimmer Direct worker: {e}"))?;
+    crate::engine::direct_left::started(child.id());
     drop(cmd);
     let teardown: Teardown = cfg.teardown_err.clone().unwrap_or_default();
     let vision_spec = super::engine::image_spec(cfg, &spec);
@@ -529,7 +554,7 @@ pub(crate) fn start_with_grant(
         feed: Feed::new(LABEL),
         teardown,
         broken: false,
-        repeats: Repeats::of(&cfg.model_dir),
+        repeats: Repeats::of_server(),
     };
     let init = (|| -> io::Result<Reply<()>> {
         proxy.link.tag(open)?;
@@ -560,7 +585,7 @@ pub(crate) fn start_with_grant(
             None => proxy.link.send_text("")?,
         }
         ask.write(&mut proxy.link.write)?;
-        direct_owner::send_weight_files(&mut proxy.link, cfg, crate::engine::fp8_graph::WeightPrecision::resolved(&spec))?;
+        direct_owner::send_weight_files(&mut proxy.link, cfg, crate::engine::fp8_graph::WeightPrecision::resolved(&spec), crate::engine::kv_word(&spec))?;
         crate::engine::direct_steer::write_worker_source(&mut proxy.link, cfg.steer_file.as_ref(), |l, s| l.send_text(s))?;
         proxy.link.flush()?;
         direct_owner::await_start(&mut proxy.child, proxy.link.read.get_ref(), &cfg.load_stop);
@@ -813,20 +838,26 @@ fn drive_with(
                     host_err.get_or_insert(e);
                 }
             }
-            P_ROW => {
+            P_ROW | P_LIST => {
                 let (p, control) = picks
                     .as_mut()
                     .ok_or_else(|| bad("unsolicited worker logits row"))?;
-                let (pos, mut row) = link.recv_row()?;
+                let (pos, scores) = link.recv_scores(code)?;
                 if last_pick.is_some_and(|last| pos <= last) {
                     return Err(bad("worker logits rows out of order"));
                 }
-                last_pick = Some(pos);
+                let picked = match scores {
+                    Scores::List(list) => control.pick_list(p, &list, VOCAB, pos + 1, pos),
+                    Scores::Row(mut row) => control.pick_row(p, &mut row, pos + 1, pos).map(Some),
+                };
+                if !matches!(picked, Ok(None)) {
+                    last_pick = Some(pos);
+                }
                 link.tag(P_PICK)?;
-                match control.pick_row(p, &mut row, pos + 1, pos) {
-                    Ok(token) => link.send_i32(token)?,
+                match picked {
+                    Ok(token) => link.send_i32(token.unwrap_or(UNDECIDED))?,
                     Err(e) => {
-                        link.send_i32(-1)?;
+                        link.send_i32(REFUSED)?;
                         link.send_text(clip(&e, MAX_FAIL_TEXT))?;
                     }
                 }
@@ -957,7 +988,7 @@ impl Proxy {
             link.send_controls(p, pace)?;
             link.tag(u8::from(p_insight.is_some()))?;
             link.send_u64(p_insight.map_or(0, InsightTap::base))?;
-            link.tag(u8::from(rows))?;
+            link.tag(u8::from(rows) + u8::from(rows && listed_pick::serves(p, VOCAB as u64)))?;
             link.tag(u8::from(p.ghost.is_some()))?;
             link.flush()?;
             let picks = control.as_mut().map(|c| (p, c));
@@ -984,9 +1015,6 @@ impl Proxy {
         match run {
             Ok(Ended::Done(mut report, prefix, vision)) => {
                 (self.prefix, self.vision) = (prefix, vision);
-                if !report.stopped_by_cancel {
-                    self.repeats.whole();
-                }
                 if let Some(control) = control {
                     report.forks = control.forks;
                 }
@@ -1266,6 +1294,8 @@ struct LinkHost<'a> {
     early: Vec<crate::nic::insight::Item>,
     /// The parent picks this request's tokens from its rows.
     rows: bool,
+    /// And from the lists of their best scores.
+    lists: bool,
     /// Live steering dose cell shared with the owner thread (`low 32 = f32 bits`,
     /// bit 32 = `STEER_LIVE_OVERRIDE` set atomically on any live `STEER_DOSE`, even `0.0 -> 0.0`).
     steer_dose: Option<Arc<AtomicU64>>,
@@ -1391,6 +1421,10 @@ impl Host for LinkHost<'_> {
         self.rows
     }
 
+    fn picks_lists(&self) -> bool {
+        self.lists
+    }
+
     fn steer_verdict(&mut self, armed: bool) {
         if let Err(e) = self
             .link
@@ -1402,13 +1436,12 @@ impl Host for LinkHost<'_> {
         }
     }
 
-    fn pick(&mut self, row: Vec<u16>, pos: u32) -> Reply<i32> {
+    fn pick(&mut self, scores: Scores, pos: u32) -> Reply<Option<i32>> {
         if !self.rows {
             return Err("this worker request picks no rows".into());
         }
-        let asked = (|| -> io::Result<Reply<i32>> {
-            self.link.tag(P_ROW)?;
-            self.link.send_row(pos, &row)?;
+        let asked = (|| -> io::Result<Reply<Option<i32>>> {
+            self.link.send_scores(pos, &scores)?;
             self.link.flush()?;
             loop {
                 match self.link.code()? {
@@ -1424,8 +1457,9 @@ impl Host for LinkHost<'_> {
                     }
                     P_PICK => {
                         return Ok(match self.link.recv_i32()? {
-                            -1 => Err(self.link.recv_text()?),
-                            id if fusion::token_ok(id) => Ok(id),
+                            REFUSED => Err(self.link.recv_text()?),
+                            UNDECIDED if matches!(scores, Scores::List(_)) => Ok(None),
+                            id if fusion::token_ok(id) => Ok(Some(id)),
                             _ => return Err(bad("picked token outside the vocabulary")),
                         })
                     }
@@ -1502,9 +1536,10 @@ fn serve_one(link: &mut Link, engine: &mut Engine, steer_start: crate::engine::d
             tap.set_base(base);
         }
         params.insight = insight;
-        let rows = match link.code()? {
-            0 => false,
-            1 => true,
+        let (rows, lists) = match link.code()? {
+            0 => (false, false),
+            1 => (true, false),
+            2 => (true, true),
             _ => return Err(bad("invalid worker flag")),
         };
         match link.code()? {
@@ -1513,9 +1548,9 @@ fn serve_one(link: &mut Link, engine: &mut Engine, steer_start: crate::engine::d
             1 => params.ghost = Some(crate::ghost::GhostTap::new(|_| ())),
             _ => return Err(bad("invalid worker flag")),
         }
-        Ok((prompt, params, pace, rows))
+        Ok((prompt, params, pace, (rows, lists)))
     })();
-    let (prompt, params, pace, rows) =
+    let (prompt, params, pace, (rows, lists)) =
         frame.map_err(|e| format!("Muse Glimmer Direct worker request: {e}"))?;
     if params.insight.is_some() && !engine.tapped() {
         return Err("a readout was requested from a worker without taps".into());
@@ -1537,6 +1572,7 @@ fn serve_one(link: &mut Link, engine: &mut Engine, steer_start: crate::engine::d
         steps: 0,
         early: Vec::new(),
         rows,
+        lists,
         steer_dose: steer_dose.as_ref().map(Arc::clone),
     };
     let result = engine.generate_with(&prompt, &params, pace, steer_dose, steer_auto, &mut host);
@@ -1625,30 +1661,35 @@ mod tests {
 
     #[test]
     fn the_worker_loads_the_precision_the_parent_planned() {
-        use crate::{engine::fp8_graph::WeightPrecision, verified::KvDtype};
+        use crate::{core::kv_cache::word, engine::fp8_graph::WeightPrecision, verified::KvDtype};
         let (mut w, mut r) = pair();
         let mut cfg = EngineConfig::new(PathBuf::from("model"), PathBuf::from("kernels"));
         cfg.fp8_act = Some(PathBuf::from("elsewhere/scales.txt"));
         cfg.fp8_cache = Some(PathBuf::from("codes"));
         cfg.no_cache = true;
-        cfg.kv_dtype = KvDtype::KvFp8;
-        direct_owner::send_weight_files(&mut w, &cfg, WeightPrecision::Fp8).unwrap();
+        direct_owner::send_weight_files(&mut w, &cfg, WeightPrecision::Fp8, word(KvDtype::KvBf16, Some(false))).unwrap();
         let plain = EngineConfig::new(PathBuf::from("model"), PathBuf::from("kernels"));
-        direct_owner::send_weight_files(&mut w, &plain, WeightPrecision::Bf16).unwrap();
-        direct_owner::send_weight_files(&mut w, &plain, WeightPrecision::Lbf16).unwrap();
+        direct_owner::send_weight_files(&mut w, &plain, WeightPrecision::Bf16, word(KvDtype::KvFp8, None)).unwrap();
         w.flush().unwrap();
         let child = || EngineConfig::new(PathBuf::from("model"), PathBuf::from("kernels"));
         let mut got = child();
         direct_owner::recv_weight_files(&mut r, &mut got).unwrap();
         assert!(matches!(got.precision, WeightPrecision::Fp8));
         assert_eq!((&got.fp8_act, &got.fp8_cache), (&cfg.fp8_act, &cfg.fp8_cache));
-        assert!(got.no_cache && got.cache_dir.is_none() && got.kv_dtype == KvDtype::KvFp8);
+        assert!(got.no_cache && got.cache_dir.is_none() && (got.kv_dtype, got.kv_fp8_values) == (KvDtype::KvBf16, Some(false)));
         let mut got = child();
         direct_owner::recv_weight_files(&mut r, &mut got).unwrap();
-        assert!(matches!(got.precision, WeightPrecision::Bf16) && got.fp8_act.is_none() && got.kv_dtype == KvDtype::KvBf16);
-        let mut got = child();
-        direct_owner::recv_weight_files(&mut r, &mut got).unwrap();
-        assert!(matches!(got.precision, WeightPrecision::Lbf16) && got.fp8_act.is_none() && got.kv_dtype == KvDtype::KvBf16);
+        assert!(matches!(got.precision, WeightPrecision::Bf16) && got.fp8_act.is_none() && got.kv_dtype == KvDtype::KvFp8);
+        // the format of the weights and that of the values cross apart from each other
+        for precision in [WeightPrecision::Bf16, WeightPrecision::Fp8, WeightPrecision::Lbf16] {
+            for kv in [(KvDtype::KvBf16, None), (KvDtype::KvBf16, Some(false)), (KvDtype::KvBf16, Some(true)), (KvDtype::KvFp8, None)] {
+                direct_owner::send_weight_files(&mut w, &plain, precision, word(kv.0, kv.1)).unwrap();
+                w.flush().unwrap();
+                let mut got = child();
+                direct_owner::recv_weight_files(&mut r, &mut got).unwrap();
+                assert_eq!((got.precision, (got.kv_dtype, got.kv_fp8_values)), (precision, kv));
+            }
+        }
     }
 
     fn child_host(link: &mut Link) -> LinkHost<'_> {
@@ -1661,6 +1702,7 @@ mod tests {
             steps: 0,
             early: Vec::new(),
             rows: false,
+            lists: false,
             steer_dose: None,
         }
     }
@@ -2194,10 +2236,10 @@ mod tests {
             let mut row = vec![0u16; VOCAB];
             row[3] = 0x4080;
             row[7] = 0x4000;
-            assert_eq!(host.pick(row.clone(), 19), Ok(7));
+            assert_eq!(host.pick(Scores::Row(row.clone()), 19), Ok(Some(7)));
             host.token(7);
             row[5] = 0x7f80; // +inf
-            assert!(host.pick(row, 20).unwrap_err().contains("nonfinite"));
+            assert!(host.pick(Scores::Row(row), 20).unwrap_err().contains("nonfinite"));
             assert!(host.broken.is_none());
             done(&mut child, &report_of(&[7]));
         });
@@ -2220,7 +2262,7 @@ mod tests {
             let mut row = vec![0u16; VOCAB];
             row[7] = 0x4000;
             for (pos, token) in [(19, 5), (20, 7)] {
-                assert_eq!(host.pick(row.clone(), pos), Ok(token));
+                assert_eq!(host.pick(Scores::Row(row.clone()), pos), Ok(Some(token)));
                 host.token(token);
             }
             done(&mut child, &report_of(&[5, 7]));

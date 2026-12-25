@@ -17,6 +17,8 @@ mod completion_http_tests;
 /// The `/v1/embeddings` and `/embeddings` endpoints over real sockets.
 #[path = "embed_http_tests.rs"]
 mod embed_http_tests;
+#[path = "formats_tests.rs"]
+mod formats_tests;
 #[path = "registry_tests.rs"]
 mod registry_tests;
 
@@ -77,6 +79,8 @@ struct ScriptedTier {
     /// Tokens per launch: a cancel is seen only between launches (0 or 1: between tokens).
     launch: usize,
     poisoned: bool,
+    /// The error of the next request: at once where no reply is scripted, else behind it.
+    fail: Option<String>,
     drop_teardown_err: Option<String>,
     /// Tells the test that the engine closes, and waits for it.
     drop_gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
@@ -221,12 +225,9 @@ impl GenEngine for ScriptedEngine {
             .lock()
             .unwrap()
             .push(std::mem::take(&mut self.pending_images));
-        let reply = self
-            .replies
-            .lock()
-            .unwrap()
-            .pop_front()
-            .ok_or("no scripted reply")?;
+        let fail = self.tier.lock().unwrap().fail.take();
+        let reply = self.replies.lock().unwrap().pop_front();
+        let reply = reply.ok_or_else(|| fail.clone().unwrap_or("no scripted reply".into()))?;
         // (a reply may show the seed and the presence penalty its generation ran with)
         let reply = reply
             .replace("{seed}", &params.seed.to_string())
@@ -274,6 +275,14 @@ impl GenEngine for ScriptedEngine {
             .grammar
             .clone()
             .map(crate::grammar::constraint::Constraint::begin);
+        // (held in front of its first token, as while it reads its prompt)
+        if self.tier.lock().unwrap().hold_after == Some(0) {
+            self.tier.lock().unwrap().paused = true;
+            while self.tier.lock().unwrap().hold_after == Some(0) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            self.tier.lock().unwrap().paused = false;
+        }
         for id in ids {
             if let Some(g) = gram.as_mut() {
                 if !g.mask()?.has(id as u32) {
@@ -327,7 +336,7 @@ impl GenEngine for ScriptedEngine {
             return Err(format!("scripted reply ends incomplete for {}", g.label()));
         }
         rep.stopped_by_eos = true;
-        Ok(rep)
+        fail.map_or(Ok(rep), Err)
     }
 }
 
@@ -582,6 +591,7 @@ fn harness_with(
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
         turn: super::turn_prefill::TurnPrefill::default(),
         fault_exit: Default::default(),
+        refused_prompts: Default::default(),
         files: None,
         batches: None,
     });
@@ -1076,7 +1086,7 @@ pid=999
 ").unwrap();
         assert_eq!(h.state.recipe_card_facts(), (true, true));
         if prefill {
-            *h.state.turn.job.lock().unwrap() = Some(turn_prefill::TurnJob { idx: 0, ids: vec![1] });
+            h.state.turn.chats.lock().unwrap().push(turn_prefill::Ahead::new(0, vec![], vec![1], Default::default()));
             h.script("Prefix.");
         } else {
             h.state.slot.lock().unwrap().idle_due = true;
@@ -1089,7 +1099,7 @@ pid=999
             h.state.idle_work();
         }
         if prefill {
-            assert!(h.state.turn.job.lock().unwrap().is_none());
+            assert!(!h.state.turn.pending());
             assert_eq!(h.prompts.lock().unwrap().len(), 1);
         } else {
             assert!(!h.state.slot.lock().unwrap().idle_due);
@@ -1246,20 +1256,20 @@ fn worker_retries_pending_idle_work_after_a_connection_misses_the_lock() {
         assert!(!state.prepare_idle_recipe(true, false, false));
         assert!(h.tier.lock().unwrap().recipe_attempts.is_empty());
         state.slot.lock().unwrap().idle_due = false;
-        *state.turn.job.lock().unwrap() = Some(turn_prefill::TurnJob { idx: 0, ids: vec![1] });
+        state.turn.chats.lock().unwrap().push(turn_prefill::Ahead::new(0, vec![], vec![1], Default::default()));
         h.script("Prefix.");
         assert!(!state.prepare_idle_recipe(true, false, false));
         assert!(h.tier.lock().unwrap().recipe_attempts.is_empty());
         state.slot.lock().unwrap().idle_due = true;
         state.idle_work();
         assert!(state.slot.lock().unwrap().idle_due);
-        assert!(state.turn.job.lock().unwrap().is_some());
+        assert!(state.turn.pending());
         assert!(h.tier.lock().unwrap().recipe_attempts.is_empty());
     }
     assert!(h.tier.lock().unwrap().idle_waiting.is_empty());
     state.idle_recipe_tick(&|| false);
     assert!(!state.slot.lock().unwrap().idle_due);
-    assert!(state.turn.job.lock().unwrap().is_none());
+    assert!(!state.turn.pending());
     assert_eq!(h.prompts.lock().unwrap().len(), 1);
     let tier = h.tier.lock().unwrap();
     assert_eq!(tier.idle_waiting, [0]);
@@ -1447,6 +1457,7 @@ fn model_harness_edit(
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
         turn: super::turn_prefill::TurnPrefill::default(),
         fault_exit: Default::default(),
+        refused_prompts: Default::default(),
         files: None,
         batches: None,
     });
@@ -1608,6 +1619,7 @@ fn media_harness(max_patches: u64, max_tokens: u64, audio: Option<audio_in::Audi
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
         turn: super::turn_prefill::TurnPrefill::default(),
         fault_exit: Default::default(),
+        refused_prompts: Default::default(),
         files: None,
         batches: None,
     });
@@ -1687,6 +1699,12 @@ impl Harness {
         headers: &H,
         body: &str,
     ) -> (u16, String) {
+        let (status, body, _) = self.exchange_whole(method, path, headers, body);
+        (status, body)
+    }
+
+    /// The same with the head of the response.
+    fn exchange_whole<H: HeaderLines + ?Sized>(&self, method: &str, path: &str, headers: &H, body: &str) -> (u16, String, String) {
         let headers = headers.lines();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1714,7 +1732,7 @@ impl Harness {
         let status: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
         let mut rest = &raw[split + 4..];
         if !head.contains("Transfer-Encoding: chunked") {
-            return (status, String::from_utf8_lossy(rest).into_owned());
+            return (status, String::from_utf8_lossy(rest).into_owned(), head);
         }
         let mut out = Vec::new();
         loop {
@@ -1730,7 +1748,7 @@ impl Harness {
             out.extend_from_slice(&rest[eol + 2..eol + 2 + n]);
             rest = &rest[eol + 2 + n + 2..];
         }
-        (status, String::from_utf8(out).unwrap())
+        (status, String::from_utf8(out).unwrap(), head)
     }
 
     fn chat(&self, extra: &str) -> (u16, JsonValue) {
@@ -2219,10 +2237,11 @@ fn messages_endpoint_returns_content_blocks() {
     );
 }
 
-/// Sends a request on a fresh connection to the server and returns the connection.
+/// Sends a request on a fresh connection to the server and returns the connection. A read waits long
+/// enough for a machine that runs several suites at once.
 fn send_raw(state: &Arc<AppState>, path: &str, body: &str) -> TcpStream {
     let mut c = TcpStream::connect(serve(state, 1)).unwrap();
-    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
     write!(
         c,
         "POST {path} HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
@@ -2902,7 +2921,16 @@ fn a_drafter_format_needs_a_drafter_that_has_the_choice() {
             ..Default::default()
         };
         cfg.per_model = vec![("m".into(), own)];
-        assert_eq!(check_draft_format(&cfg).is_ok(), ok, "{family:?} {draft:?}");
+        let checked = check_draft_format(&cfg);
+        assert_eq!(checked.is_ok(), ok, "{family:?} {draft:?}");
+        // (it is refused at the start, before any card is asked for, and never dropped)
+        if (family, draft) == (Some(Qwen35Dense), Some("M-DSpine")) {
+            for asked in [false, true] {
+                cfg.per_model[0].1.draft_fp8 = Some(asked);
+                let why = check_draft_format(&cfg).unwrap_err();
+                assert!(why.contains("--draft-fp8 m") && why.contains("takes its format from the model"), "{why}");
+            }
+        }
         cfg.per_model[0].1.draft_fp8 = None;
         assert!(check_draft_format(&cfg).is_ok());
     }
@@ -3789,6 +3817,63 @@ fn several_direct_qwen3_lanes_draft_without_a_width_from_the_user() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The checks of a server start take the lanes and the drafters that the engine takes, and no other:
+/// both are asked for the same loads. (The server once refused what the engine had learned.)
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn a_server_starts_with_the_lanes_and_drafters_its_engines_take() {
+    use crate::engine::{gemma4::direct as g4, moe::tests::QWEN36_MOE_CONFIG, qwen3::direct as q3};
+    use direct::DirectAliases;
+    let dir = std::env::temp_dir().join(format!("gaudium-start-{}", std::process::id()));
+    let (h6, flash) = (dir.join("h6"), dir.join("T-DFlash2"));
+    fs::create_dir_all(&flash).unwrap();
+    fs::write(&h6, b"h6").unwrap();
+    fs::write(flash.join("config.json"), r#"{
+      "architectures": ["DFlash2DraftModel"], "is_causal": false,
+      "hidden_size": 2048, "vocab_size": 248320, "num_hidden_layers": 6, "intermediate_size": 6144,
+      "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128, "rms_norm_eps": 1e-06,
+      "rope_theta": 10000000, "sliding_window": 2048, "use_sliding_window": true,
+      "dflash_config": {"block_size": 8, "conv_group_size": 16, "conv_kernel_size": 2, "mask_token_id": 248077,
+        "selector_rank": 256, "selector_top_k": 16, "target_layer_ids": [1, 6, 11, 16, 22, 27, 32, 37]}
+    }"#).unwrap();
+    let gemma = crate::engine::gemma4::tests::b31_config().replacen(r#""vocab_size""#, r#""max_position_embeddings": 262144, "vocab_size""#, 1);
+    // (the BF16 checkpoint, which needs no table of scales)
+    let routed = QWEN36_MOE_CONFIG.replacen(r#""quantization_config": {"quant_method": "fp8", "fmt": "e4m3", "weight_block_size": [128, 128]},"#, "", 1);
+    assert!(!routed.contains("quantization"));
+    let ids = ["a".to_string()];
+    // (the family's place among the owners, its checkpoint, a drafter, and the lanes it takes of these)
+    let asked = [1, 2, 3, 4, 8, 9, 16];
+    // (a start keeps the refusal of a load without room beside its model)
+    let refused = |route| match route { direct::Route::Refused(why) => Err(why), _ => Ok(()) };
+    let loads = [
+        ("Qwen3.6 with DFlash2", 0, routed.as_str(), Some(&flash), &[1, 2, 4, 8][..]),
+        ("Qwen3.6", 0, routed.as_str(), None, &[1, 2, 3, 4, 8]),
+        ("Qwen3.8", 0, crate::vision::test_util::QWEN38_27B_CONFIG, None, &asked[..]),
+        ("Gemma 4", 3, gemma.as_str(), None, &asked[..]),
+    ];
+    for (name, place, config, drafter, takes) in loads {
+        fs::write(dir.join("config.json"), config).unwrap();
+        // (16 lanes of the 31B in BF16 have no room for more)
+        let each = if place == 3 { 4096 } else { 8192 };
+        for lanes in asked {
+            let mut cfg = harness().state.cfg.clone();
+            cfg.models = vec![ModelSpecEntry { id: "a".into(), dir: dir.clone() }];
+            cfg.per_model = vec![("a".into(), ModelRunOptions { precision: Some(crate::engine::fp8_graph::WeightPrecision::Bf16), draft_model: drafter.cloned(), parallel: Some(lanes), max_ctx: Some(lanes * each), ..Default::default() })];
+            let owners = std::array::from_fn(|i| (i == place).then(|| DirectAliases { ids: &ids, h6: h6.clone(), profile: None }));
+            let start = direct::prepare(&mut cfg, owners.each_ref().map(Option::as_ref)).and_then(|()| direct::routes_of(&cfg, owners, None, None, false)).and_then(|mut routes| routes.remove("a").ok_or_else(|| "a start without a route".to_string()).and_then(refused));
+            let (plan, _) = engine_config_of(&cfg, "a", &dir, each);
+            let engine = match (place, lanes) {
+                (0, 1) => q3::serving_bytes(&plan, false).map(|_| ()),
+                (0, _) => q3::serving_lanes(&plan, false).map(|_| ()),
+                (_, 1) => g4::serving_bytes(&plan, false).map(|_| ()),
+                _ => g4::serving_lanes(&plan, false).map(|_| ()),
+            };
+            assert_eq!((start.is_ok(), engine.is_ok()), (takes.contains(&lanes), takes.contains(&lanes)), "{name}, {lanes} lanes: the server {start:?}, the engine {engine:?}");
+        }
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Which served models get a vision tower, and what a load of them is configured with.
 #[test]
 fn vision_tower_follows_the_checkpoint_the_drafter_and_the_options() {
@@ -4542,11 +4627,7 @@ fn tls_exchange(
 
 #[test]
 fn http_and_https_share_the_port() {
-    let Some(tc) =
-        crate::tls::test_util::test_cert(&["DNS:localhost", "DNS:gaudium.example.com", "IP:127.0.0.1"])
-    else {
-        return;
-    };
+    let tc = crate::tls::test_util::test_cert(&["DNS:localhost", "DNS:gaudium.example.com", "IP:127.0.0.1"]);
     let server = crate::tls::TlsServer::new(&tc.cert, &tc.key).unwrap();
     let h = net_harness(loopback_proxy(false), Some(server), None);
     let client = crate::tls::TlsClient::new(Some(&tc.cert)).unwrap();
@@ -4636,10 +4717,7 @@ fn http_and_https_share_the_port() {
 #[test]
 fn a_certificate_from_make_cert_serves_the_web_ui_over_https() {
     use crate::tls_cert::{self, MakeCertOptions, CA_CERT, SERVER_CERT, SERVER_KEY};
-    if let Err(e) = crate::tls::availability() {
-        eprintln!("skipped: {e}");
-        return;
-    }
+    crate::tls::test_util::require_tls();
     let dir = std::env::temp_dir().join(format!("gaudium-make-cert-serve-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     tls_cert::make_cert(&MakeCertOptions {
@@ -4687,9 +4765,7 @@ fn a_certificate_from_make_cert_serves_the_web_ui_over_https() {
 
 #[test]
 fn a_tls_client_gets_no_http_answer_from_a_server_without_a_certificate() {
-    let Some(tc) = crate::tls::test_util::test_cert(&["DNS:localhost"]) else {
-        return;
-    };
+    let tc = crate::tls::test_util::test_cert(&["DNS:localhost"]);
     let h = harness();
     let addr = serve(&h.state, 2);
     let client = crate::tls::TlsClient::new(Some(&tc.cert)).unwrap();
@@ -4720,9 +4796,7 @@ fn the_https_listener_starts_only_with_both_files_and_says_why_not() {
     }
     let e = start_tls(&cfg).err().unwrap();
     assert!(e.contains("HTTPS listener") && e.contains("/nonexistent/cert.pem"), "{e}");
-    let Some(tc) = crate::tls::test_util::test_cert(&["DNS:localhost"]) else {
-        return;
-    };
+    let tc = crate::tls::test_util::test_cert(&["DNS:localhost"]);
     cfg.tls_cert = Some(tc.cert.clone());
     cfg.tls_key = Some(tc.key.clone());
     assert!(start_tls(&cfg).unwrap().is_some());
@@ -4831,6 +4905,7 @@ fn lane_harness_family(n: usize, family: ModelFamily) -> Harness {
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
         turn: super::turn_prefill::TurnPrefill::default(),
         fault_exit: Default::default(),
+        refused_prompts: Default::default(),
         files: None,
         batches: None,
     });
@@ -4870,6 +4945,29 @@ fn slots_and_description_distinguish_kv_cache_with_identical_weights() {
             assert_eq!(s(lane, &["precision"]), "fp8");
             assert_eq!(s(lane, &["kv_cache"]), flag);
         }
+    }
+}
+
+/// A Direct Glimmer that is not loaded shows the values its registration settled on, in the slots and in the
+/// description, and its status reads no file: the folder of this one is gone.
+#[test]
+fn a_model_that_waits_shows_its_values_without_its_files() {
+    let mut h = harness();
+    let state = Arc::get_mut(&mut h.state).unwrap();
+    let id = state.models[0].id.clone();
+    let worker = direct::Route::Glimmer { h6: "unused".into(), profile: None, bytes: 1, beside: None };
+    state.comparison = Some(direct::Comparison::Aliases([(id.clone(), worker)].into()));
+    let opts = ModelRunOptions { precision: Some(crate::engine::fp8_graph::WeightPrecision::Fp8), ..Default::default() };
+    state.cfg.per_model = vec![(id, opts)];
+    state.models[0].spec.family = ModelFamily::MuseGlimmer;
+    for (bf16_values, flag, label) in [(false, "bf16-fp8", "BF16 keys, FP8 values"), (true, "bf16", "BF16")] {
+        let state = Arc::get_mut(&mut h.state).unwrap();
+        state.models[0].spec.bf16_values = bf16_values;
+        assert!(!state.models[0].dir.exists());
+        let slots = json::parse_json(&state.slots_json()).unwrap();
+        assert_eq!((s(&slots, &["0", "precision"]), s(&slots, &["0", "kv_cache"])), ("fp8", flag));
+        let props = json::parse_json(&state.props_json(0, true)).unwrap();
+        assert_eq!(s(&props, &["model_desc", "precision", "kv"]), label);
     }
 }
 
@@ -5008,6 +5106,7 @@ fn a_request_beside_a_failed_one_waits_for_the_next_load() {
         let ask = || thread::spawn({ let h = Arc::clone(&h); move || h.chat("") });
         let failed = ask();
         closing.recv_timeout(Duration::from_secs(10)).unwrap();
+        well(&h, true);
         let beside = ask();
         let t0 = Instant::now();
         while h.state.lanes.oldest(0).is_none() {
@@ -5018,6 +5117,33 @@ fn a_request_beside_a_failed_one_waits_for_the_next_load() {
         assert_ne!(failed.join().unwrap().0, 200);
         let (status, reply) = beside.join().unwrap();
         assert!(status == 503 && reply.dump().contains(&told), "{status} {}", reply.dump());
+        // (a model that did not load again is no closed card)
+        well(&h, !told.contains("injected"));
+    }
+}
+
+/// `GET /health` calls the server well, or tells in one word that its card is closed for good.
+fn well(h: &Harness, yes: bool) {
+    for path in ["/health", "/v1/health"] {
+        let (status, body) = h.get(path);
+        let v = json::parse_json(&body).unwrap();
+        if yes {
+            assert_eq!((status, body.as_str()), (200, r#"{"status":"ok"}"#), "{path}");
+        } else {
+            assert_eq!((status, s(&v, &["status"]), s(&v, &["reason"])), (503, "error", "card_closed"), "{path}");
+            assert!(!body.contains("injected"), "{path} tells the fault: {body}");
+        }
+    }
+}
+
+/// A client that waits for a server to start, or to load a model again, never takes it for one that has
+/// to be started again.
+#[test]
+fn a_server_that_loads_is_well() {
+    let h = harness();
+    for state in [Lifecycle::Parked, Lifecycle::Loading(0), Lifecycle::Ready(0), Lifecycle::Failed("load failed: no config.json".into()), Lifecycle::Loading(0)] {
+        h.state.slot.lock().unwrap().lifecycle = state;
+        well(&h, true);
     }
 }
 
@@ -5055,6 +5181,7 @@ fn failed_teardown_blocks_subsequent_card_reuse() {
     let state = json::parse_json(&h.get("/gaudium/engine").1).unwrap();
     assert_eq!(self::s(&state, &["state"]), "failed");
     assert!(self::s(&state, &["last_error"]).starts_with(said), "{}", state.dump());
+    well(&h, false);
 
     let err = h
         .state
@@ -5081,15 +5208,80 @@ fn only_a_server_told_so_leaves_behind_a_card_fault_and_not_a_third_time() {
     std::fs::create_dir_all(&dir).unwrap();
     for (told, leaves) in [(false, false), (true, true), (true, true), (true, false)] {
         let h = faulty(told.then_some(&dir));
-        assert!(!h.state.fault_exit.due());
+        assert!(!h.state.fault_exit.due_beside(false));
         assert_ne!(h.chat("").0, 200);
-        assert_eq!(h.state.fault_exit.due(), leaves);
+        assert_eq!(h.state.fault_exit.due_beside(false), leaves);
+        assert!(!h.state.fault_exit.due_beside(true), "it left while its worker may hold the card");
         // Until it is gone, and where it stays, it tells the reason.
         let (status, reply) = h.chat("");
         let said = "the card is closed after a fault; restart the server (";
         assert!(status == 503 && reply.dump().contains(said), "{status} {}", reply.dump());
     }
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A request whose step named no expert would end the model again each time it comes.
+#[test]
+fn a_request_the_card_refused_is_refused_before_it_reaches_the_card_again() {
+    let h = harness();
+    let refused = "step at 7: a step named no expert of the model, as it does when its scores are not finite, and the card refused it (fault 4)";
+    let ask = |path: &str, content: &str, extra: &str| {
+        let body = format!("{{\"max_tokens\":9,\"messages\":[{{\"role\":\"user\",\"content\":\"{content}\"}}]{extra}}}");
+        let (status, body, head) = h.exchange_whole("POST", path, "", &body);
+        (status, body, head.to_ascii_lowercase().contains("x-should-retry: false"))
+    };
+    let (chat, messages) = ("/v1/chat/completions", "/v1/messages");
+    let ran = || h.prompts.lock().unwrap().len();
+    // The first time the client gets the reason, and is asked not to send it again by itself.
+    h.tier.lock().unwrap().fail = Some(refused.into());
+    let (status, body, asked) = ask(chat, "Hot?", "");
+    assert!(status == 500 && body.contains("named no expert") && asked, "{status} {body}");
+    // The second time it doesn't reach the engine, whatever the settings of its reply and the API.
+    for (path, extra) in [(chat, ""), (chat, ",\"temperature\":0.7,\"seed\":3"), (messages, "")] {
+        let (status, body, asked) = ask(path, "Hot?", extra);
+        assert!(status == 422 && body.contains("invalid_request_error") && body.contains("refused this same request") && asked, "{status} {body}");
+        assert!(!body.contains("Hot?"));
+    }
+    // Nor does the chat that goes on from it.
+    let on = r#"{"messages":[{"role":"user","content":"Hot?"},{"role":"user","content":"Try again"}]}"#;
+    assert_eq!(h.post(chat, on).0, 422);
+    let (status, body, _) = ask(chat, "Hot?", ",\"stream\":true");
+    assert!(status == 200 && body.contains("refused this same request"), "{status} {body}");
+    assert_eq!(ran(), 1);
+    // A longer message that begins the same runs, as another prompt does. Refused while it wrote, only the whole request is known.
+    for other in ["Hot? Or cold?", "Cold?"] {
+        h.script("Yes");
+        assert!(matches!(ask(chat, other, ""), (200, _, false)));
+    }
+    h.script("Yes");
+    h.tier.lock().unwrap().fail = Some(refused.into());
+    let seeded = ",\"temperature\":0.7,\"seed\":3";
+    assert!(matches!(ask(chat, "Warm?", seeded), (500, _, true)));
+    assert_eq!(ask(chat, "Warm?", seeded).0, 422);
+    h.script("Yes");
+    assert!(matches!(ask(chat, "Warm?", ",\"temperature\":0.7,\"seed\":4"), (200, _, false)));
+    // Any other failure is told as before, and the request may come again.
+    h.tier.lock().unwrap().fail = Some("completion timeout".into());
+    assert!(matches!(ask(chat, "Why?", ""), (500, _, false)));
+    h.script("Yes");
+    assert_eq!(ask(chat, "Why?", "").0, 200);
+}
+
+/// What the card refused while the server read ahead is not read ahead again: that would cost a load.
+#[test]
+fn a_refused_opening_is_not_read_ahead_again() {
+    let h = harness_with_cache(Some(Arc::new(crate::cache_ram::SharedCache::new(8 << 30, 256 << 20, false, false))));
+    let ran_after = |ids: &[i32]| {
+        h.state.turn.chats.lock().unwrap().push(turn_prefill::Ahead::new(0, vec![], ids.to_vec(), Default::default()));
+        h.state.idle_work();
+        assert!(h.state.slot.lock().unwrap().engine.is_some());
+        h.prompts.lock().unwrap().len()
+    };
+    let refused = "a step named no expert of the model, as it does when its scores are not finite, and the card refused it (fault 4)";
+    h.tier.lock().unwrap().fail = Some(refused.into());
+    assert_eq!((ran_after(&[1, 2, 3]), ran_after(&[1, 2, 3])), (1, 1));
+    h.script("Yes");
+    assert_eq!(ran_after(&[1, 2, 4]), 2);
 }
 
 /// The server of the test below, in a process of its own: its shutdown ends the process.
@@ -5111,10 +5303,10 @@ fn leaving_server_peer() {
     super::accept_requests(&h.state, &listener);
     let reply = client.join().unwrap();
     assert!(reply.contains("no scripted reply"), "{reply}");
-    assert_eq!(super::fault_exit::exit_code(), None);
+    assert_eq!(super::fault_exit::end_code(false), 0);
     h.state.fault_exit.begin();
     assert!(crate::signals::term_requested());
-    std::process::exit(super::fault_exit::exit_code().unwrap());
+    std::process::exit(super::fault_exit::end_code(false));
 }
 
 #[test]
@@ -5127,8 +5319,357 @@ fn a_server_that_leaves_answers_first_and_ends_with_its_own_code() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(super::fault_exit::EXIT_CODE), "{out:?}");
-    assert!(String::from_utf8_lossy(&out.stderr).contains("exit 1 of at most 2"), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("restart 1 of at most 2"), "{out:?}");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The server of the test below, in a process of its own, asked to stop by a signal. Its worker is a shell
+/// that holds no card and lasts until the test writes a file.
+#[test]
+fn stopping_server_peer() {
+    let Ok(what) = std::env::var("STOP_TEST") else { return };
+    let [kind, limit, until] = what.splitn(3, ' ').collect::<Vec<_>>()[..] else { panic!("{what}") };
+    crate::engine::direct_left::set_stop_limit(Duration::from_secs(limit.parse().unwrap()));
+    crate::signals::install();
+    let fault = matches!(kind, "fault" | "panic" | "exits");
+    let dir = PathBuf::from(format!("{until}.d"));
+    if kind == "exits" {
+        std::fs::create_dir_all(&dir).unwrap();
+    }
+    let mut h = if fault { faulty((kind == "exits").then_some(&dir)) } else { harness() };
+    // (as every Direct server, whose failed close is an error of the server)
+    Arc::get_mut(&mut h.state).unwrap().comparison = Some(direct::Comparison::WaveSteps);
+    let mut worker = std::process::Command::new("bash")
+        .args(["-c", &format!("{}; while [ ! -e '{until}' ]; do sleep 0.05; done; :", if fault { "printf gaudium-fault > /proc/$$/comm" } else { ":" })])
+        // (its own output: the test takes the end of the server's for the end of the server)
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = worker.id();
+    crate::engine::direct_left::started(pid);
+    let state = Arc::clone(&h.state);
+    let (ready, is) = std::sync::mpsc::channel();
+    let hangs = move |with: fn(&mut super::EngineSlot)| {
+        thread::spawn(move || {
+            let _op = state.card_op.lock().unwrap();
+            with(&mut state.slot.lock().unwrap());
+            ready.send(()).unwrap();
+            loop {
+                thread::park();
+            }
+        });
+        is.recv().unwrap();
+    };
+    match kind {
+        // the worker of a request told a fault; behind it a request ended with a panic, or the server is one
+        // that exits to be started again
+        "fault" | "panic" | "exits" => {
+            assert_ne!(h.chat("").0, 200);
+            crate::engine::direct_left::fault_for_test(&mut worker);
+            if kind == "panic" {
+                let state = Arc::clone(&h.state);
+                let dies = thread::spawn(move || {
+                    let _op = state.card_op.lock().unwrap();
+                    let _slot = state.slot.lock().unwrap();
+                    let _stop = state.turn.load_stop.lock().unwrap();
+                    panic!("a panic of the test");
+                });
+                assert!(dies.join().is_err() && h.state.card_op.is_poisoned() && h.state.slot.is_poisoned());
+            }
+        }
+        // a request, or a load, whose worker neither answers nor ends
+        "request" => hangs(|s| (s.engine, s.active_requests) = (None, 1)),
+        "load" => hangs(|s| (s.engine, s.lifecycle) = (None, Lifecycle::Loading(0))),
+        // a request failed and its worker, which told no fault, is still closing the card
+        "failed" => {
+            let mut s = h.state.slot.lock().unwrap();
+            (s.engine, s.lifecycle) = (None, Lifecycle::Failed("a request failed".into()));
+            thread::spawn(move || crate::engine::direct_left::wait_for_test(&mut worker).unwrap());
+            while !crate::engine::direct_left::closing() {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        _ => panic!("{kind}"),
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    eprintln!("PEER {} {pid}", listener.local_addr().unwrap().port());
+    super::accept_requests(&h.state, &listener);
+    let served = super::shut_down(&h.state, &listener, None);
+    std::process::exit(super::fault_exit::end_code(served.is_err()));
+}
+
+/// Whoever stops it, and whatever that does to the processes a server leaves behind: while its worker may
+/// hold the card the server is there up to its limit, says what it waits for, takes no request, and never
+/// ends the worker. That holds behind a panic too, and where a request or a load hangs with the card.
+#[test]
+fn a_server_asked_to_stop_outlives_a_worker_that_holds_the_card() {
+    use std::io::BufRead;
+    let get = |port: u16, line: &str| {
+        let mut c = TcpStream::connect(("127.0.0.1", port)).ok()?;
+        write!(c, "{line} HTTP/1.1\r\nHost: test\r\nContent-Length: 2\r\n\r\n{{}}").ok()?;
+        let mut reply = String::new();
+        c.read_to_string(&mut reply).ok()?;
+        (!reply.is_empty()).then_some(reply)
+    };
+    let there = |pid: &str| std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z "));
+    // (what holds the card, the limit of the stop, the stop signals, whether the worker leaves, `/health`
+    // before the stop and during it)
+    let run = |what: &str, limit: &str, signals: usize, leaves: bool, before: &str, reason: &str| {
+        let (kind, unread) = what.strip_suffix(" unread").map_or((what, false), |kind| (kind, true));
+        let until = std::env::temp_dir().join(format!("gaudium-stop-{}-{kind}-{signals}-{leaves}-{unread}", std::process::id()));
+        let _ = std::fs::remove_file(&until);
+        let mut peer = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture", concat!(module_path!(), "::stopping_server_peer").strip_prefix("gaudium::").unwrap()])
+            .env("STOP_TEST", format!("{kind} {limit} {}", until.display()))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut log = Some(std::io::BufReader::new(peer.stderr.take().unwrap()));
+        let mut said = String::new();
+        // (the harness of the test may have begun the line)
+        let read_to = |log: &mut Option<std::io::BufReader<_>>, said: &mut String, word: &str| loop {
+            let at = said.len();
+            assert_ne!(log.as_mut().unwrap().read_line(said).unwrap(), 0, "{word}: {said}");
+            if let Some((_, l)) = said[at..].split_once(word) {
+                return l.trim().to_string();
+            }
+        };
+        let line = read_to(&mut log, &mut said, "PEER ");
+        if unread {
+            log = None;
+        }
+        let (port, worker) = line.split_once(' ').unwrap();
+        let port = port.parse::<u16>().unwrap();
+        assert!(get(port, "GET /health").unwrap().contains(before), "before the stop");
+        let asked = Instant::now();
+        for _ in 0..signals {
+            assert!(crate::signals::stop_child(&peer));
+            // it is there, and says why
+            let waits = loop {
+                let v = get(port, "GET /health").unwrap_or_default();
+                if v.contains(reason) || asked.elapsed() > Duration::from_secs(10) {
+                    break v;
+                }
+                thread::sleep(Duration::from_millis(20));
+            };
+            let (head, body) = waits.split_once("\r\n\r\n").unwrap_or_else(|| panic!("{kind}: no answer"));
+            let v = json::parse_json(body).unwrap();
+            assert!(head.contains(" 503 ") && (s(&v, &["status"]), s(&v, &["reason"])) == ("stopping", reason), "{waits}");
+            assert!(body.contains(&format!(r#""limit_s":{limit},"#)) && !body.contains(worker), "{body}");
+            let refused = get(port, "POST /v1/chat/completions").unwrap();
+            assert!(refused.contains(" 503 ") && refused.contains("the server is stopping"), "{refused}");
+        }
+        if unread {
+            // (a message with no reader ends nothing: the server is there after its first words)
+            thread::sleep(Duration::from_secs(1));
+            assert!(get(port, "GET /health").unwrap().contains(reason) && there(worker));
+        } else if leaves {
+            read_to(&mut log, &mut said, if signals > 1 { "asked to stop again" } else { "the server stops once" });
+            assert!(there(worker) && matches!(peer.try_wait(), Ok(None)), "{said}");
+        }
+        if leaves {
+            std::fs::write(&until, "").unwrap();
+        }
+        if let Some(log) = &mut log {
+            log.read_to_string(&mut said).unwrap();
+        }
+        let (code, took, left) = (peer.wait().unwrap().code(), asked.elapsed(), !there(worker));
+        let _ = std::process::Command::new("kill").args(["-KILL", worker]).stderr(std::process::Stdio::null()).status();
+        let _ = (std::fs::remove_file(&until), std::fs::remove_dir_all(format!("{}.d", until.display())));
+        // (beside a worker always 0; else the card fault is an error, or asks for a new server)
+        let ends_with = match kind {
+            "exits" if leaves => super::fault_exit::EXIT_CODE,
+            "fault" | "panic" if leaves => 1,
+            _ => 0,
+        };
+        assert_eq!((code, left), (Some(ends_with), leaves), "{what}: {said}");
+        assert!(leaves || took >= Duration::from_secs(limit.parse().unwrap()), "{what}: {took:?}");
+        if unread {
+            return said;
+        }
+        assert!(leaves || said.contains(&format!("worker {worker} (state ")), "{kind}: {said}");
+        assert_eq!(said.contains("the worker has left after"), leaves, "{kind}: {said}");
+        said
+    };
+    let (closed, well) = (r#""reason":"card_closed""#, r#""status":"ok""#);
+    thread::scope(|s| {
+        for (kind, signals, before) in [("fault", 1, closed), ("fault", 2, closed), ("panic", 1, closed), ("exits", 1, closed), ("failed", 1, well), ("fault unread", 1, closed), ("failed unread", 1, well)] {
+            s.spawn(move || run(kind, "60", signals, true, before, "card_closing"));
+        }
+        for (kind, before, reason, word) in [
+            ("fault", closed, "card_closing", "at the end of the longest stop"),
+            ("request", well, "request_ending", "ended the work under way"),
+            ("load", well, "load_ending", "ended the load of a model"),
+            ("exits", closed, "card_closing", "at the end of the longest stop"),
+            ("request unread", well, "request_ending", ""),
+        ] {
+            s.spawn(move || {
+                let said = run(kind, "15", 1, false, before, reason);
+                assert!(said.contains(word), "{said}");
+            });
+        }
+    });
+}
+
+#[test]
+fn a_server_that_stops_says_what_it_waits_for() {
+    use super::fault_exit::Waits;
+    let reason = |closed, waits: Option<Waits>| {
+        let (status, body) = super::health(closed, waits.map(|w| (Instant::now(), w)));
+        let v = json::parse_json(&body).unwrap();
+        (status, s(&v, &["status"]).to_string(), v.get("reason").map(|_| s(&v, &["reason"]).to_string()))
+    };
+    let is = |code, status: &str, reason: &str| (code, status.to_string(), Some(reason.to_string()));
+    assert_eq!(reason(false, None), (200, "ok".into(), None));
+    assert_eq!(reason(true, None), is(503, "error", "card_closed"));
+    for closed in [false, true] {
+        for (waits, name) in [(Waits::Close, "card_closing"), (Waits::Load, "load_ending"), (Waits::Request, "request_ending"), (Waits::Rest, "stopping")] {
+            assert_eq!(reason(closed, Some(waits)), is(503, "stopping", name));
+        }
+    }
+}
+
+/// Before a stop, what a panic left behind stays closed: no request runs on it.
+#[test]
+fn a_lock_behind_a_panic_opens_only_for_a_stop() {
+    let h = harness();
+    let state = Arc::clone(&h.state);
+    let dies = || {
+        let state = Arc::clone(&state);
+        assert!(thread::spawn(move || { let _op = state.card_op.lock().unwrap(); panic!("a panic of the test") }).join().is_err());
+    };
+    dies();
+    let tries = || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(state.held(&state.card_op)))).is_ok();
+    assert!(!tries() && state.card_op.is_poisoned());
+    state.fault_exit.stopped_for_test();
+    assert!(tries() && !state.card_op.is_poisoned());
+}
+
+/// The replies of a server that was asked to stop `ago`, while `during` runs.
+fn stops_replies<T>(h: &Harness, ago: u64, during: impl FnOnce() -> T) -> T {
+    let ends = AtomicBool::new(false);
+    thread::scope(|s| {
+        s.spawn(|| super::fault_exit::end_replies(&h.state, Instant::now() - Duration::from_secs(ago), &ends));
+        // (also behind a failed check, which would else wait for that thread for good)
+        struct Ends<'a>(&'a AtomicBool);
+        impl Drop for Ends<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let _ends = Ends(&ends);
+        during()
+    })
+}
+
+/// While it reads its prompt or writes, with and without drafts, alone and in a lane: it goes on for a
+/// while, and one that ends by itself then is whole; behind that it ends at its next step and says so.
+#[test]
+fn a_stop_lets_a_running_reply_finish_for_a_while_and_then_ends_it() {
+    let ended = |h: &Harness| h.state.cancels.lock().unwrap().values().any(|e| e.ended_by_stop());
+    for (lanes, launch) in [(1, 1), (1, 4), (2, 1), (2, 4)] {
+        let mut h = harness();
+        Arc::get_mut(&mut h.state).unwrap().models[0].lanes = lanes;
+        for (held, ago) in [(0, 0), (4, 0), (0, 16), (4, 16)] {
+            let what = format!("lanes {lanes}, launch {launch}, held after {held}, stopped {ago} s ago");
+            h.script("</think>\n\nabcdefghijklmnopqrstuvwxyz");
+            h.tier.lock().unwrap().launch = launch;
+            h.hold_after(held);
+            let (status, r) = thread::scope(|s| {
+                let run = s.spawn(|| h.chat(""));
+                h.held_request();
+                await_recipe_case("the reply runs", || h.state.cancels.lock().unwrap().values().any(|e| e.runs.load(Ordering::SeqCst)));
+                stops_replies(&h, ago, || {
+                    if ago > 0 {
+                        await_recipe_case(&what, || ended(&h));
+                    } else {
+                        thread::sleep(Duration::from_millis(100));
+                        assert!(!ended(&h), "{what}");
+                    }
+                    h.release();
+                    run.join().unwrap()
+                })
+            });
+            let (text, reason) = (s(&r, &["choices", "0", "message", "content"]), s(&r, &["choices", "0", "finish_reason"]));
+            assert_eq!(status, 200, "{what}: {}", r.dump());
+            if ago == 0 {
+                assert_eq!((text, reason), ("abcdefghijklmnopqrstuvwxyz", "stop"), "{what}");
+            } else {
+                assert_eq!(reason, "cancelled", "{what}: {}", r.dump());
+                assert!(!text.contains('z'), "{what}: {text}");
+            }
+            assert!(h.state.cancels.lock().unwrap().is_empty());
+        }
+    }
+}
+
+/// A real reply of an engine that writes 20 tokens a second, on every endpoint, streamed or not; the
+/// request behind it, which has not begun, is refused at once.
+#[test]
+fn a_stop_refuses_what_waits_and_every_endpoint_tells_a_cut_reply() {
+    let dir = std::env::temp_dir().join(format!("gaudium-stop-replies-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.json"), HARNESS_CONFIG).unwrap();
+    std::fs::write(dir.join("tokenizer.json"), crate::tokenizer::test_tokenizer_json(HARNESS_TOKENS)).unwrap();
+    let mut h = harness_with(None, Some((dir.clone(), 20.0)));
+    let turn = r#""messages":[{"role":"user","content":"hi"}]"#;
+    let said = |mut c: TcpStream| {
+        let mut raw = String::new();
+        c.read_to_string(&mut raw).unwrap();
+        raw
+    };
+    let entries = |h: &Harness| h.state.cancels.lock().unwrap().len();
+    for lanes in [1, 2] {
+        await_recipe_case("the last request ended", || Arc::strong_count(&h.state) == 1);
+        Arc::get_mut(&mut h.state).unwrap().models[0].lanes = lanes;
+        for (path, ask, cut) in [
+            ("/v1/chat/completions", turn, r#""finish_reason":"cancelled""#),
+            ("/v1/completions", r#""prompt":"hi""#, r#""finish_reason":"cancelled""#),
+            ("/completion", r#""prompt":"hi""#, r#""stop_type":"none""#),
+            ("/v1/responses", r#""input":"hi""#, r#""status":"cancelled""#),
+            // (its protocol has no word for it)
+            ("/v1/messages", turn, r#""stop_reason":"end_turn""#),
+        ] {
+            let limit = if path == "/v1/responses" { "max_output_tokens" } else { "max_tokens" };
+            for stream in [false, true] {
+                let what = format!("{path}, stream {stream}, lanes {lanes}");
+                let body = format!(r#"{{{ask},"{limit}":400,"stream":{stream}}}"#);
+                // the card is taken: the request waits, and is refused although the stop has just begun. In
+                // the line of the lanes it is so while the card stays taken, and also when it gets a lane in
+                // that moment.
+                for frees in [true, false] {
+                    if !frees && lanes == 1 {
+                        continue;
+                    }
+                    let what = format!("{what}, the card gets free {frees}");
+                    let op = h.state.card_op.lock().unwrap();
+                    let waits = send_raw(&h.state, path, &body);
+                    await_recipe_case(&what, || entries(&h) == 1 && (lanes == 1 || h.state.lanes.oldest(0).is_some()));
+                    stops_replies(&h, 0, || await_recipe_case(&what, || h.state.cancels.lock().unwrap().values().all(|e| e.ended_by_stop())));
+                    let mut op = Some(op);
+                    if frees {
+                        op.take();
+                    }
+                    let raw = said(waits);
+                    drop(op);
+                    assert!(raw.contains("the server is stopping") && !raw.contains("cancelled"), "{what}: {raw}");
+                    assert!(stream || raw.contains("HTTP/1.1 503") || raw.contains("HTTP/1.1 529"), "{what}: {raw}");
+                    await_recipe_case(&what, || entries(&h) == 0);
+                }
+                // the same request runs
+                let runs = send_raw(&h.state, path, &body);
+                await_recipe_case(&what, || h.state.cancels.lock().unwrap().values().any(|e| e.runs.load(Ordering::SeqCst)));
+                thread::sleep(Duration::from_millis(150));
+                let raw = stops_replies(&h, 16, || said(runs));
+                let flat = raw.replace("\": ", "\":");
+                assert!(raw.contains("HTTP/1.1 200") && flat.contains(cut) && !raw.contains("the server is stopping"), "{what}: {raw}");
+                await_recipe_case(&what, || entries(&h) == 0);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -5211,10 +5752,7 @@ fn poisoned_turn_prefill_engine_is_disposed_without_reuse() {
         t.poisoned = true;
         t.drop_teardown_err = Some("injected turn_prefill synDeviceRelease failure".into());
     }
-    *h.state.turn.job.lock().unwrap() = Some(super::turn_prefill::TurnJob {
-        idx: 0,
-        ids: vec![1, 2, 3],
-    });
+    h.state.turn.chats.lock().unwrap().push(super::turn_prefill::Ahead::new(0, vec![], vec![1, 2, 3], Default::default()));
     h.state.idle_work();
     let s = h.state.slot.lock().unwrap();
     assert!(s.engine.is_none(), "poisoned engine must not return to slot");
@@ -5367,6 +5905,7 @@ fn failed_eager_prepare_teardown_blocks_subsequent_opens() {
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
         turn: super::turn_prefill::TurnPrefill::default(),
         fault_exit: Default::default(),
+        refused_prompts: Default::default(),
         files: None,
         batches: None,
     });
@@ -5502,6 +6041,7 @@ fn failed_engine_drop_with_card_queue_keeps_lock_stuck_without_unlocking() {
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
         turn: super::turn_prefill::TurnPrefill::default(),
         fault_exit: Default::default(),
+        refused_prompts: Default::default(),
         files: None,
         batches: None,
     });
@@ -5952,9 +6492,7 @@ fn plain_at(addr: std::net::SocketAddr, head: &str, body: &str) -> (u16, String,
 #[test]
 fn plain_http_is_sent_to_https_and_https_answers_carry_hsts() {
     use crate::core::listener::PlainHttpMode::*;
-    let Some(tc) = crate::tls::test_util::test_cert(&["DNS:localhost", "IP:127.0.0.1"]) else {
-        return;
-    };
+    let tc = crate::tls::test_util::test_cert(&["DNS:localhost", "IP:127.0.0.1"]);
     let client = crate::tls::TlsClient::new(Some(&tc.cert)).unwrap();
 
     // strict: the test's client is on the loopback interface, and is redirected all the same
@@ -9195,7 +9733,7 @@ fn turn_prefill_runs_the_next_turns_opening() {
     let opening = prompts[1].clone();
     assert!(opening.starts_with(&prompts[0][..prompts[0].find("Hi").unwrap()]), "{opening:?}");
     assert!(opening.contains("Hello there, this is the first reply."), "{opening:?}");
-    assert!(h.state.turn.job.lock().unwrap().is_none(), "the job was taken");
+    assert!(!h.state.turn.pending(), "the job was taken");
     // the next request's prompt starts with the opening, and it resumes from the opening's rows
     let second = r#"{"model":"tags","messages":[{"role":"user","content":"Hi"},
         {"role":"assistant","content":"Hello there, this is the first reply."},
@@ -9211,6 +9749,121 @@ fn turn_prefill_runs_the_next_turns_opening() {
     assert!(reused > n_first, "reused {reused}: no more than the first prompt's {n_first}");
 }
 
+/// The next turn is read ahead once no request has come for the pause, by the thread that waits for it; a
+/// request in the meantime finds nothing read. `/props` counts what was used and what was not.
+#[test]
+fn a_turn_is_read_ahead_after_a_pause_only() {
+    const PAUSE: Duration = Duration::from_millis(400);
+    let mut h = model_harness_with("tags", chat::TEST_TEMPLATE, None, None, |c| c.turn_prefill = true);
+    Arc::get_mut(&mut h.state).unwrap().turn.pause = PAUSE;
+    let ask = |messages: &str, more: &str| {
+        let (status, body) = h.post("/v1/chat/completions", &format!(r#"{{"model":"tags","messages":[{messages}],"temperature":0{more}}}"#));
+        assert_eq!(status, 200, "{body}");
+    };
+    let ran = || h.prompts.lock().unwrap().len();
+    let turn = |i: u32| format!(r#"{{"role":"user","content":"Hi"}},{{"role":"assistant","content":"Hello there, this is reply {i}."}},{{"role":"user","content":"More"}}"#);
+    for i in 0..3 {
+        h.script(&format!("A thought.\n</think>\n\nHello there, this is reply {i}."));
+    }
+    // nothing of a request that allows no reuse
+    ask(r#"{"role":"user","content":"Hi"}"#, r#","cache_prompt":false"#);
+    assert!(!h.state.turn.pending());
+    ask(r#"{"role":"user","content":"Hi"}"#, "");
+    assert!(h.state.turn.pending());
+    // (no request, no thread: the pause alone starts nothing, and it is not over)
+    h.state.idle_work();
+    ask(&turn(1), "");
+    assert_eq!(ran(), 3, "requests only");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopping = Arc::clone(&stop);
+    let waker = super::turn_prefill::spawn(Arc::clone(&h.state), move || stopping.load(Ordering::SeqCst)).unwrap();
+    h.script("x");
+    let quiet = h.state.slot.lock().unwrap().last_activity;
+    await_recipe_case("the next turn is read", || ran() == 4 && !h.state.turn.pending());
+    assert!(quiet.elapsed() >= PAUSE);
+    // (the engine is back)
+    await_recipe_case("the card is free", || h.state.slot.lock().unwrap().engine.is_some());
+    let counts = || {
+        let (_, props) = h.get("/props");
+        let p = json::parse_json(&props).unwrap();
+        ["openings", "read_tokens", "used_tokens", "unused_tokens", "waiting_tokens"].map(|k| at(&p, &["turn_prefill", k]).as_u64().unwrap())
+    };
+    let [openings, read, used, unused, waiting] = counts();
+    assert!(openings == 1 && read > 0 && (used, unused, waiting) == (0, 0, read));
+    // another chat takes the only lane
+    h.script("Else.");
+    ask(r#"{"role":"user","content":"Something else"}"#, r#","cache_prompt":false"#);
+    assert_eq!(counts(), [1, read, 0, read, 0]);
+    stop.store(true, Ordering::SeqCst);
+    waker.join().unwrap();
+}
+
+/// A request that arrives while the next turn is read ahead stops that at once, runs, and gets its reply.
+#[test]
+fn a_request_stops_what_is_read_ahead() {
+    const PAUSE: Duration = Duration::from_millis(500);
+    let mut h = model_harness_with("tags", chat::TEST_TEMPLATE, None, None, |c| c.turn_prefill = true);
+    Arc::get_mut(&mut h.state).unwrap().turn.pause = PAUSE;
+    let ask = |messages: &str, more: &str| h.post("/v1/chat/completions", &format!(r#"{{"model":"tags","messages":[{messages}],"temperature":0{more}}}"#));
+    // (the engine sees a stop between the tokens of the second one, as a real one does between prompt blocks)
+    h.replies.lock().unwrap().extend(["A thought.\n</think>\n\nHello there.", "Hello there, this is the first reply.", "Yes."].map(String::from));
+    assert_eq!(ask(r#"{"role":"user","content":"Hi"}"#, "").0, 200);
+    assert!(h.state.turn.pending());
+    let ran = || h.prompts.lock().unwrap().len();
+    h.hold_after(1);
+    thread::sleep(PAUSE);
+    thread::scope(|s| {
+        s.spawn(|| h.state.idle_work());
+        await_recipe_case("the read is held", || ran() == 2 && h.tier.lock().unwrap().paused);
+        assert!(!h.state.turn.cancel.load(Ordering::SeqCst));
+        let next = s.spawn(|| ask(r#"{"role":"user","content":"Hi"},{"role":"assistant","content":"Hello there."},{"role":"user","content":"More"}"#, r#","cache_prompt":false"#));
+        await_recipe_case("the request stops it", || h.state.turn.cancel.load(Ordering::SeqCst));
+        assert_eq!(ran(), 2);
+        h.release();
+        let (status, body) = next.join().unwrap();
+        assert!(status == 200 && body.contains("Yes."), "{body}");
+    });
+    assert_eq!(ran(), 3, "the read, once, and two requests");
+    assert!(!h.state.turn.pending());
+}
+
+/// A chat that would be steered now is not read ahead: the server's control went on since its last reply.
+/// One that names its own setting is, and so is any chat once the control is off again.
+#[test]
+fn a_turn_is_not_read_ahead_for_a_chat_that_is_steered_by_now() {
+    use crate::steer::{Ask, Mode};
+    let h = harness();
+    let st = Arc::new(crate::steer::Steering::new(crate::steer::SteerPatch::parse(&crate::steer::tests::file(64, &[4], "")).unwrap()));
+    let set = |on| st.set(&Ask { enabled: Some(on), mode: Some(Mode::Auto), alpha: None }).unwrap();
+    let mut ran = 0;
+    for (own, on, reads) in [(None, true, false), (Some(false), true, true), (None, false, true)] {
+        set(false);
+        let steer = turn_prefill::Steer::new(Some(Arc::clone(&st)), own.map(|on| Ask { enabled: Some(on), ..Ask::default() }));
+        h.state.turn.chats.lock().unwrap().push(turn_prefill::Ahead::new(0, vec![], vec![1, 2, 3], steer));
+        set(on);
+        h.script("x");
+        h.state.idle_work();
+        ran += usize::from(reads);
+        assert_eq!((h.prompts.lock().unwrap().len(), h.state.turn.pending()), (ran, false), "{own:?} {on}");
+        h.replies.lock().unwrap().clear();
+        h.state.turn.clear();
+    }
+}
+
+/// A graph engine with several lanes does not look for the lane that holds a chat, so nothing is read ahead
+/// there; with one lane it is.
+#[test]
+fn a_graph_engine_with_several_lanes_reads_nothing_ahead() {
+    for lanes in [2, 1] {
+        let mut h = lane_harness(lanes);
+        let state = Arc::get_mut(&mut h.state).unwrap();
+        (state.cfg.turn_prefill, state.turn.pause) = (true, Duration::from_secs(60));
+        h.script("Hello there.");
+        let (status, body) = h.post("/v1/chat/completions", r#"{"messages":[{"role":"user","content":"Hi"}],"temperature":0}"#);
+        assert_eq!((status, h.state.turn.pending()), (200, lanes == 1), "{lanes} lanes: {body}");
+    }
+}
+
 /// Without `--turn-prefill` nothing runs after a reply.
 #[test]
 fn turn_prefill_is_off_by_default() {
@@ -9222,7 +9875,7 @@ fn turn_prefill_is_off_by_default() {
     );
     assert_eq!(status, 200, "{body}");
     assert_eq!(h.prompts.lock().unwrap().len(), 1);
-    assert!(h.state.turn.job.lock().unwrap().is_none());
+    assert!(!h.state.turn.pending());
 }
 
 /// After a reply that calls a tool, the opening ends where the tool's result starts.
@@ -9491,7 +10144,7 @@ fn a_member_of_the_card_queue_waits_says_so_and_serves_after_the_grant() {
     let until = |what: &str, f: &dyn Fn() -> bool| {
         let t0 = Instant::now();
         while !f() {
-            assert!(t0.elapsed() < Duration::from_secs(10), "{what}");
+            assert!(t0.elapsed() < Duration::from_secs(30), "{what}");
             thread::sleep(Duration::from_millis(20));
         }
     };

@@ -1,14 +1,35 @@
 // What the button of the model screen starts: it changes the configuration if that is asked, loads the model and follows it to
 // its end. It lives outside the screen, so the screen can be closed while it runs (no DOM; tested in ui/test/setup.test.mjs).
 import { isUnreachable, persist, pauseFor } from './net.js';
+import { sameFormats } from './formats.js';
 import { tokens } from './setup.js';
 
-// `api`: read(action, data) and change(action, data) of /gaudium/engine, load(model, disabled), engine(), fusion(), setFusion(mode).
-// `onChange(job)` after every step, `onEngine(status)` with every engine record read. `job`: { plan, step, waiting, ended, error }.
+// `api`: read(action, data) and change(action, data) of /gaudium/engine, load(model, disabled), engine(), fusion(), setFusion(mode),
+// stopping() (what a server that stops waits for, or null).
+// `onChange(job)` after every step, `onEngine(status)` with every engine record read. `job`: { plan, step, waiting, stops, since, ended, error }.
+// The server's own words, as a sentence: "The server was asked to stop and waits until its worker has closed the card."
+export function stopLine(now) {
+  const words = now?.error?.message;
+  if (!words) return '';
+  return words[0].toUpperCase() + words.slice(1) + '.';
+}
+// How long it has waited: apart from the sentence, which would else be read out again with every second.
+export const stopTime = (now) => now?.waited_s >= 0 && now.limit_s ? `${now.waited_s} s so far, at most ${now.limit_s} s` : '';
+
 export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause = pauseFor }) {
   let job = null, stop = false;
   const tell = (change) => { job = { ...job, ...change }; onChange(job); };
-  const waiting = (why) => { if (job.waiting !== why) tell({ waiting: why }); };
+  // A server can take minutes to stop, because its worker closes the card first. It says so in /health, asked at every try.
+  const waiting = (why) => {
+    if (job.waiting !== why) tell({ waiting: why, stops: '', since: '' });
+    if (why !== 'server' || !api.stopping) return;
+    const { plan } = job;
+    api.stopping().then((now) => {
+      const stops = stopLine(now), since = stopTime(now);
+      // (the job may have ended and gone before this answer came)
+      if (job?.plan === plan && job.waiting === 'server' && (job.stops !== stops || job.since !== since)) tell({ stops, since });
+    });
+  };
   const hold = (attempt, busy = false) => persist(attempt, { waiting, stopped: () => stop, busy, pause });
   const setup = () => hold(() => api.read('setup'));
 
@@ -17,6 +38,7 @@ export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause
     const row = now.profiles.find((r) => r.id === plan.target);
     if (!row) return 'The server refused this model and kept its earlier configuration.';
     if (plan.context && row.context !== plan.context) return 'The server could not start with this context. It kept its earlier configuration.';
+    if (plan.formats && !sameFormats(row.formats, plan.formats)) return `The server could not start with these formats. It kept its earlier configuration.${row.formatsLost ? ' ' + row.formatsLost : ''}`;
     if (plan.head && !(await hold(() => api.read('heads', { id: plan.target }))).heads.some((h) => h.name === plan.head && h.current)) {
       return 'The server could not use this DFusion draft. It kept its earlier configuration.';
     }
@@ -28,8 +50,8 @@ export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause
   async function configure(plan) {
     let base = plan.instance, lost = false, sent = 0;
     const change = () => (plan.register ? api.change('register', plan.register)
-      : api.change(plan.head ? 'select_head' : 'set_context', { id: plan.target,
-        ...(plan.head && { head: plan.head, create: !!plan.create }), ...(plan.context && { context: plan.context }) }));
+      : api.change(plan.head ? 'select_head' : plan.formats ? 'set_formats' : 'set_context', { id: plan.target,
+        ...(plan.head && { head: plan.head, create: !!plan.create }), ...(plan.context && { context: plan.context }), ...(plan.formats && { formats: plan.formats }) }));
     tell({ step: 'Checking the configuration…' });
     await hold(async () => {
       if (lost) {
@@ -86,7 +108,7 @@ export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause
   async function run(plan) {
     let resized = false;
     try {
-      if (plan.register || plan.head || plan.context) { plan.instance = await configure(plan); resized = !!plan.before; }
+      if (plan.register || plan.head || plan.context || plan.formats) { plan.instance = await configure(plan); resized = !!(plan.before || plan.formatsBefore); }
       await load(plan);
       resized = false;
       if (plan.mode) {
@@ -97,13 +119,14 @@ export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause
       tell({ ended: 'ok', step: '', waiting: '' });
     } catch (e) {
       let error = e.message;
-      if (resized && !stop) {   // the new size passed the server's checks and then did not load: back to the old one
-        tell({ step: `This size did not load. Going back to ${tokens(plan.before)} tokens…` });
+      if (resized && !stop) {   // what was chosen passed the server's checks and then did not load: back to what ran before
+        const [what, was] = plan.formatsBefore ? ['choice', 'its earlier formats' + (plan.before ? ` and ${tokens(plan.before)} tokens` : '')] : ['size', `${tokens(plan.before)} tokens`];
+        tell({ step: `This ${what} did not load. Going back to ${was}…` });
         try {
-          const old = { ...plan, head: '', register: null, context: plan.before };
+          const old = { ...plan, head: '', register: null, context: plan.before, formats: plan.formatsBefore };
           await configure(old); await load(old);
-          error += ` The model is back at ${tokens(plan.before)} tokens.`;
-        } catch (again) { error += ` The old size could not be restored: ${again.message}`; }
+          error += ` The model is back at ${was}.`;
+        } catch (again) { error += ` The old ${what} could not be restored: ${again.message}`; }
       }
       tell({ ended: stop ? 'stopped' : 'error', error: stop ? '' : error, step: '', waiting: '' });
     }
@@ -115,7 +138,7 @@ export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause
     // Resolves when the job has ended; a second start while one runs is refused.
     start(plan) {
       if (job && !job.ended) return null;
-      stop = false; job = { plan, step: '', waiting: '', ended: '', error: '' };
+      stop = false; job = { plan, step: '', waiting: '', stops: '', since: '', ended: '', error: '' };
       return run(plan);
     },
     // Ends a wait. A load the server has started goes on.

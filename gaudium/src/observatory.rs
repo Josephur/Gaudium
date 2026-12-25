@@ -10,7 +10,7 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::PathBuf,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -30,6 +30,7 @@ const WATCH_WRITE_INTERVAL_MS: u64 = 500;
 static LOCAL_WATCH_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_WATCH_WRITE_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_WATCH_READ_MS: AtomicU64 = AtomicU64::new(0);
+static OWNS_WATCH_FILE: AtomicBool = AtomicBool::new(false);
 
 fn watch_slot() -> &'static Mutex<Option<PathBuf>> {
     static SLOT: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
@@ -46,8 +47,12 @@ fn now_ms() -> u64 {
 fn write_watch_file(path: &PathBuf, ts: u64, create_new: bool) -> bool {
     let mut opts = OpenOptions::new();
     opts.write(true).mode(0o600);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    opts.custom_flags(0o400_000); // O_NOFOLLOW
     if create_new {
         opts.create_new(true);
+    } else {
+        opts.create(true);
     }
     match opts.open(path) {
         Ok(mut file) => {
@@ -68,9 +73,11 @@ fn read_watch_file(path: &PathBuf) -> Option<u64> {
     Some(u64::from_le_bytes(buf))
 }
 
-/// Returns (creating lazily) the private 8-byte watch-timestamp file shared between
+/// Returns (creating lazily) the private 8-byte watch-timestamp file path shared between
 /// the HTTP parent and isolated Direct workers so workers skip card-side copies unless
 /// `/gaudium/observatory` was polled recently (or `--observatory-trace` is recording).
+/// When nobody is watching yet (`initial == 0`), the marker file is removed immediately
+/// after verifying writability and only recreated once `/gaudium/observatory` is polled.
 pub(crate) fn watch_path() -> Option<PathBuf> {
     let mut guard = watch_slot().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(path) = guard.as_ref() {
@@ -91,13 +98,69 @@ pub(crate) fn watch_path() -> Option<PathBuf> {
     if !write_watch_file(&path, initial, true) {
         return None;
     }
+    if initial == 0 {
+        let _ = std::fs::remove_file(&path);
+    }
+    OWNS_WATCH_FILE.store(true, Ordering::Release);
     *guard = Some(path.clone());
     Some(path)
 }
 
 /// Configures the watch-timestamp file path inside an isolated Direct worker.
+/// Workers never delete the parent's watch marker on exit.
 pub(crate) fn set_watch_path(path: Option<PathBuf>) {
+    OWNS_WATCH_FILE.store(false, Ordering::Release);
     *watch_slot().lock().unwrap_or_else(|e| e.into_inner()) = path;
+    LAST_WATCH_READ_MS.store(0, Ordering::Release);
+}
+
+/// Removes the server's watch marker file once nobody has polled `/gaudium/observatory`
+/// for the watch window (`WATCH_WINDOW_MS`), keeping the path in memory so a later poll
+/// recreates it for running workers. Never removes a `--observatory-trace` (`u64::MAX`) marker.
+pub(crate) fn prune_idle_watch() {
+    prune_idle_watch_at(now_ms());
+}
+
+fn prune_idle_watch_at(now: u64) {
+    if !OWNS_WATCH_FILE.load(Ordering::Acquire) {
+        return;
+    }
+    let local = LOCAL_WATCH_MS.load(Ordering::Acquire);
+    if local == 0 || local == u64::MAX || watched_at(now, local) {
+        return;
+    }
+    let guard = watch_slot().lock().unwrap_or_else(|e| e.into_inner());
+    // Re-check under the lock and atomically claim zeroing via CAS so a concurrent poll
+    // that refreshed LOCAL_WATCH_MS is never clobbered or unlinked.
+    let cur = LOCAL_WATCH_MS.load(Ordering::Acquire);
+    if cur == 0 || cur == u64::MAX || watched_at(now, cur) {
+        return;
+    }
+    if LOCAL_WATCH_MS
+        .compare_exchange(cur, 0, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    if let Some(path) = guard.as_ref() {
+        let _ = std::fs::remove_file(path);
+    }
+    LAST_WATCH_WRITE_MS.store(0, Ordering::Release);
+}
+
+/// Removes the server's watch marker file unconditionally on server shutdown and clears
+/// local watch state so a restarted server never inherits an active marker.
+pub(crate) fn cleanup_watch_file() {
+    let mut guard = watch_slot().lock().unwrap_or_else(|e| e.into_inner());
+    if OWNS_WATCH_FILE.swap(false, Ordering::AcqRel) {
+        if let Some(path) = guard.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    } else {
+        *guard = None;
+    }
+    LOCAL_WATCH_MS.store(0, Ordering::Release);
+    LAST_WATCH_WRITE_MS.store(0, Ordering::Release);
     LAST_WATCH_READ_MS.store(0, Ordering::Release);
 }
 
@@ -114,9 +177,9 @@ pub(crate) fn mark_watched() {
     LOCAL_WATCH_MS.store(now, Ordering::Release);
     let last_w = LAST_WATCH_WRITE_MS.load(Ordering::Relaxed);
     if last_w == 0 || now.saturating_sub(last_w) >= WATCH_WRITE_INTERVAL_MS {
-        let path = watch_slot().lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Some(path) = path {
-            if write_watch_file(&path, now, false) {
+        let guard = watch_slot().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(path) = guard.as_ref() {
+            if write_watch_file(path, now, false) {
                 LAST_WATCH_WRITE_MS.store(now, Ordering::Relaxed);
             }
         }
@@ -138,6 +201,10 @@ pub(crate) fn is_watched() -> bool {
     let local = LOCAL_WATCH_MS.load(Ordering::Acquire);
     if watched_at(now, local) {
         return true;
+    }
+    if OWNS_WATCH_FILE.load(Ordering::Acquire) {
+        prune_idle_watch_at(now);
+        return false;
     }
     let last_r = LAST_WATCH_READ_MS.load(Ordering::Relaxed);
     if last_r == 0 || now.saturating_sub(last_r) >= WATCH_READ_INTERVAL_MS {
@@ -438,12 +505,40 @@ mod tests {
         assert!(write_watch_file(&path, u64::MAX, false));
         assert_eq!(read_watch_file(&path), Some(u64::MAX));
         let prev_local = LOCAL_WATCH_MS.swap(u64::MAX, Ordering::AcqRel);
+        let prev_owns = OWNS_WATCH_FILE.swap(true, Ordering::AcqRel);
         let prev_path = watch_slot().lock().unwrap().replace(path.clone());
         mark_watched();
         assert_eq!(read_watch_file(&path), Some(u64::MAX));
         assert_eq!(LOCAL_WATCH_MS.load(Ordering::Acquire), u64::MAX);
-        *watch_slot().lock().unwrap() = prev_path;
-        LOCAL_WATCH_MS.store(prev_local, Ordering::Release);
+        // Idle pruning never removes a --observatory-trace (u64::MAX) marker.
+        prune_idle_watch_at(u64::MAX - 1);
+        assert!(path.exists());
+        // Normal watch marker is pruned after the 10 s window expires, then recreated on re-poll.
+        let poll_ts = now_ms().max(1);
+        LOCAL_WATCH_MS.store(poll_ts, Ordering::Release);
+        LAST_WATCH_WRITE_MS.store(0, Ordering::Release);
+        assert!(write_watch_file(&path, poll_ts, false));
+        prune_idle_watch_at(poll_ts + WATCH_WINDOW_MS - 1);
+        assert!(path.exists(), "still within 10 s watch window");
+        prune_idle_watch_at(poll_ts + WATCH_WINDOW_MS);
+        assert!(!path.exists(), "watch marker must be removed once idle");
+        assert_eq!(LOCAL_WATCH_MS.load(Ordering::Acquire), 0);
+        // A new poll recreates the watch file for live workers.
+        mark_watched();
+        assert!(path.exists(), "re-poll must recreate the watch marker");
+        assert!(read_watch_file(&path).is_some_and(|ts| ts > 0));
+        // Shutdown cleanup removes the owned watch file unconditionally and clears local state.
+        cleanup_watch_file();
+        assert!(!path.exists(), "cleanup_watch_file must remove owned marker");
+        assert_eq!(LOCAL_WATCH_MS.load(Ordering::Acquire), 0);
+        // A worker (set_watch_path) never deletes the parent's watch marker on cleanup.
+        assert!(write_watch_file(&path, 555_555, true));
+        set_watch_path(Some(path.clone()));
+        cleanup_watch_file();
+        assert!(path.exists(), "worker cleanup must not unlink parent marker");
         let _ = std::fs::remove_file(&path);
+        *watch_slot().lock().unwrap() = prev_path;
+        OWNS_WATCH_FILE.store(prev_owns, Ordering::Release);
+        LOCAL_WATCH_MS.store(prev_local, Ordering::Release);
     }
 }

@@ -4,7 +4,7 @@
 use super::direct_close::{keep_closed, Repeats, Teardown};
 use super::qwen4::direct::device::{Exclusive, Lease};
 use super::{fp8_graph::WeightPrecision, mem_report::MemReport, EngineConfig, LaneView};
-use crate::{live_report::LiveReporter, signals::LoadStop, verified::KvDtype};
+use crate::{live_report::LiveReporter, signals::LoadStop};
 use g2cf_exec::{
     runtime::dag::{DagConfig, MAX_COMPACT_SHARED_BYTES, MAX_COMPACT_WIDE_SHARED_BYTES, MAX_STOCK_SHARED_BYTES},
     tpc::H6_BYTES,
@@ -29,13 +29,14 @@ pub(super) trait OwnerLink {
 
 /// The part of a worker's open frame that decides which weights and K/V format it loads: the precision
 /// and the caches the parent planned HBM for, the FP8 table and caches it uses, and the recipe cache.
-/// The worker starts with a cleared environment, so a file the parent's environment names crosses as
+/// `kv`: the K/V format of the load ([`super::kv_word`]). The worker starts with a cleared environment, so a file the parent's environment names crosses as
 /// a setting.
 // TODO(rusty-bends-overhaul): the worker loads exactly the weight and K/V formats its parent planned.
 pub(super) fn send_weight_files(
     w: &mut impl OwnerLink,
     cfg: &EngineConfig,
     format: WeightPrecision,
+    kv: u8,
 ) -> io::Result<()> {
     let (f0, f1) = match format {
         WeightPrecision::Auto | WeightPrecision::Bf16 => (false, false),
@@ -57,8 +58,8 @@ pub(super) fn send_weight_files(
         }
     }
     w.put_flag(cfg.no_cache)?;
-    w.put_flag(cfg.kv_dtype == KvDtype::KvFp8)?;
-    w.put_flag(cfg.kv_dtype == KvDtype::KvK8v4)
+    w.put_flag(kv & 1 != 0)?;
+    w.put_flag(kv & 2 != 0)
 }
 
 pub(super) fn recv_weight_files(w: &mut impl OwnerLink, cfg: &mut EngineConfig) -> io::Result<()> {
@@ -72,12 +73,9 @@ pub(super) fn recv_weight_files(w: &mut impl OwnerLink, cfg: &mut EngineConfig) 
         *slot = if w.get_flag()? { Some(w.get_path()?) } else { None };
     }
     cfg.no_cache = w.get_flag()?;
-    cfg.kv_dtype = match (w.get_flag()?, w.get_flag()?) {
-        (false, false) => KvDtype::KvBf16,
-        (true, false) => KvDtype::KvFp8,
-        (false, true) => KvDtype::KvK8v4,
-        (true, true) => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid worker K/V format")),
-    };
+    let kv = u64::from(w.get_flag()?) + 2 * u64::from(w.get_flag()?);
+    (cfg.kv_dtype, cfg.kv_fp8_values) = crate::core::kv_cache::of_word(kv)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid worker K/V format"))?;
     Ok(())
 }
 
@@ -181,10 +179,9 @@ pub(super) fn finish_child(
     // Unblock a peer waiting for a frame or a reader. Its own thread
     // closes the session at a synchronous boundary before it exits.
     let _ = socket.shutdown(std::net::Shutdown::Both);
-    let result = child.wait();
-    let closed = match &result {
-        Ok(status) if status.success() => repeats.closed(),
-        _ => Some(format!("Direct worker teardown unconfirmed (exit={result:?})")),
+    let closed = match super::direct_left::wait(child, std::time::Instant::now()) {
+        Ok(()) => repeats.closed(),
+        Err(why) => Some(format!("Direct worker teardown unconfirmed ({why})")),
     };
     if let Some(why) = closed {
         keep_closed(teardown, why);
@@ -766,6 +763,19 @@ mod tests {
             await_start(&mut child, &socket, &LoadStop::default());
             child.wait().unwrap();
         }
+    }
+
+    /// The server notes that the card stays closed while the worker that told the error still lives.
+    #[test]
+    fn a_worker_that_stays_behind_its_error_closes_the_card_at_once() {
+        let (mut child, socket) = loading("printf gaudium-fault > /proc/$$/comm; sleep 60; :");
+        let (teardown, start) = (Teardown::default(), std::time::Instant::now());
+        finish_child(&mut child, &socket, &teardown, &mut Repeats::alone());
+        assert!(start.elapsed() < std::time::Duration::from_secs(20));
+        assert!(teardown.lock().unwrap().as_ref().is_some_and(|w| w.contains("ended with an error")));
+        assert!(matches!(child.try_wait(), Ok(None)), "the worker was ended");
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     #[test]

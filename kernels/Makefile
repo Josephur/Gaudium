@@ -60,10 +60,10 @@ $(KDIR)/sim_check: $(ROOT)/sim/sim_check.cpp | $(KDIR)
 	$(CXX) -O1 -std=c++17 -I$(HABANA_TOOLS)/include -I$(HABANA_INC) $< -o $@ -L$(HABANA_TOOLS) -ltpc_tests_core_ext -ldl
 
 # the objects of vit_clip, ga_audio, direct_shortlist, direct_row_list, draft_fp8 and ga_kv8, read by name (sim_check says which one is missing)
-SIM_NAMED_OBJS := $(patsubst %,$(KDIR)/%_gaudi2.o,ga_gelu vit_join_clip vit_gated_gelu_clip vit_normheads_clip vit_sandwich_clip ga_act ga_act_clip ga_biasnorm ga_lnrelu ga_lnrelu_pad ga_relattn ga_relattn_clip ga_resnorm \
-  ga_resnorm_clip ga_resnorm_bare_clip ga_rmsnorm ga_rmsnorm_clip ga_subsample ga_subsample_taps direct_row_cat direct_ids8 direct_ik_act direct_ik_act_fp8 direct_mcomb_pieces_fp8 ik_deq_w4_gu_k ik_deq_w4_dn_k ik_deq_w8_gu_k ik_deq_w8_dn_k ik_deq_w4_gu_f ik_deq_w4_dn_f ik_deq_w8_gu_f ik_deq_w8_dn_f ik_softmaxh ik_qpreph ik_kvpreph ik_combineh direct_shortlist1 direct_shortlist2 direct_row_list df_conv dg_ungroup mg_rmsnorm \
+SIM_NAMED_OBJS := $(patsubst %,$(KDIR)/%_gaudi2.o,ga_argmax ik_argmax ik_margmax ik_softcap ik_mcap ga_gelu vit_join_clip vit_gated_gelu_clip vit_normheads_clip vit_sandwich_clip ga_act ga_act_clip ga_biasnorm ga_lnrelu ga_lnrelu_pad ga_relattn ga_relattn_clip ga_resnorm \
+  ga_resnorm_clip ga_resnorm_bare_clip ga_rmsnorm ga_rmsnorm_clip ga_subsample ga_subsample_taps direct_row_cat direct_ids8 direct_ik_act direct_ik_act_fp8 direct_mcomb_pieces_fp8 ik_deq_w4_gu_k ik_deq_w4_dn_k ik_deq_w8_gu_k ik_deq_w8_dn_k ik_deq_w4_gu_f ik_deq_w4_dn_f ik_deq_w8_gu_f ik_deq_w8_dn_f ik_softmaxh ik_qpreph ik_kvpreph ik_combineh ik_gin ik_mgate ik_softmax ik_dkv ik_dcomb direct_shortlist1 direct_shortlist2 direct_row_list df_conv dg_ungroup mg_rmsnorm \
   ga_prep ga_prepk ga_qprep ga_prep_kv8 ga_prepk_kv8 ga_qprep_kv8 attn_softmax8t ga_core8 ga_core8_fp8 ga_core8_oct ga_core8_fp8_oct ga_halves ga_core8_half ga_core8_fp8_half \
-  attn_softmax8_tree attn_softmax8_ring_tree attn_softmax16_tree attn_softmax16_ring_tree mg_attn_prep_vp_tree mg_attn_prep_v8_tree)
+  attn_softmax8_tree attn_softmax8_ring_tree attn_softmax16_tree attn_softmax16_ring_tree mg_attn_prep_vp_tree mg_attn_prep_v8_tree ds_softmax df_softmax ds_softr df_softr)
 # the head counts and norms of the other families in attn_out and resnorm, <object>:<source>:<flags, joined by +>: built for the simulator only
 SIM_SHAPES := attn_out_g4q6:attn_out_gaudi2.c:-DATT_GATE_AT=ATT_GATE+-DBF16 attn_out_g2q8_fp8:attn_out_gaudi2.c:-DATT_GATE_AT=ATT_GATE+-DATT_NKV=2+-DATT_GQ=8 \
   attn_out_d128_g8q4:attn_out_gaudi2.c:-DATT_DH=128+-DATT_NKV=8+-DATT_GQ=4+-DBF16 attn_out_d128_g8q4_fp8:attn_out_gaudi2.c:-DATT_DH=128+-DATT_NKV=8+-DATT_GQ=4 \
@@ -92,11 +92,11 @@ sim-run: $(KDIR)/gdn_gate_gaudi2.o $(KDIR)/gdn_gate_rows_gaudi2.o $(KDIR)/gdn_po
   $(KDIR)/qsa_select_gaudi2.o $(KDIR)/qsa_selectb_gaudi2.o $(KDIR)/qsa_pack_gaudi2.o $(KDIR)/qsa_flat_softmax_gaudi2.o $(KDIR)/qsa_flat_softmaxp_gaudi2.o $(KDIR)/attn_v4dq_gaudi2.o $(KDIR)/attn_prep_k8v4_gaudi2.o $(KDIR)/attn_softmax_chunk_k8v4_gaudi2.o $(KDIR)/attn_softmax_chunkx_k8v4_gaudi2.o $(KDIR)/attn_combine_k8v4_gaudi2.o $(KDIR)/attn_combinex_k8v4_gaudi2.o $(KDIR)/attn_combine_pair_k8v4_gaudi2.o \
   $(KDIR)/moe_ar2_expand_gaudi2.o $(KDIR)/moe_ar3_expand_gaudi2.o $(KDIR)/moe_ar4_expand_gaudi2.o $(KDIR)/moe_ar2_expandd_gaudi2.o $(KDIR)/moe_ar3_expandd_gaudi2.o $(KDIR)/moe_ar4_expandd_gaudi2.o \
   $(KDIR)/moe_act_gaudi2.o $(KDIR)/moe_act_fp8_gaudi2.o $(KDIR)/hc_combine_gaudi2.o $(KDIR)/hc_combine_fp8_gaudi2.o $(KDIR)/hc_comb_norm_gaudi2.o $(KDIR)/hc_comb_norm_fp8_gaudi2.o \
-  $(KDIR)/attn_post_f32_g2q8_gaudi2.o $(KDIR)/attn_post_f32_fp8_g2q8_gaudi2.o $(KDIR)/gdn_postd_k16r2s_gaudi2.o $(KDIR)/gdn_postd_fp8_k16r2s_gaudi2.o \
-  $(KDIR)/moe_idx_gu_gaudi2.o $(KDIR)/moe_idx_gu_fp8_gaudi2.o $(KDIR)/moe_routesg_gaudi2.o $(KDIR)/hc_norm_gaudi2.o \
+  $(KDIR)/attn_post_f32_g2q8_gaudi2.o $(KDIR)/attn_post_f32_fp8_g2q8_gaudi2.o $(KDIR)/gdn_postd_k16r2s_gaudi2.o $(KDIR)/gdn_postd_fp8_k16r2_gaudi2.o $(KDIR)/gdn_postd_fp8_k16r2s_gaudi2.o \
+  $(KDIR)/moe_idx_gu_gaudi2.o $(KDIR)/moe_idx_gu_fp8_gaudi2.o $(KDIR)/moe_route_gaudi2.o $(KDIR)/moe_routesg_gaudi2.o $(KDIR)/hc_norm_gaudi2.o \
   $(KDIR)/moe_idx_dn_gaudi2.o $(KDIR)/moe_idx_dn_fp8_gaudi2.o $(KDIR)/moe_idx_sum_gaudi2.o $(KDIR)/hc_comb_normp_gaudi2.o $(KDIR)/hc_comb_normp_fp8_gaudi2.o $(KDIR)/hc_mix_gaudi2.o $(KDIR)/hc_mixref_gaudi2.o $(KDIR)/qsa_gather_gaudi2.o $(KDIR)/qsa_gatherp_gaudi2.o \
   $(KDIR)/qsa_sp_softmax_gaudi2.o $(KDIR)/qsa_sp_softmaxp_gaudi2.o $(KDIR)/qsa_sp_out_gaudi2.o $(KDIR)/qsa_sp_outp_gaudi2.o \
-  $(foreach k,qsa_selectr qsa_selectrs qsa_near qsa_sp_softmaxn qsa_sp_softmaxg,$(KDIR)/$(k)_gaudi2.o) \
+  $(foreach k,qsa_score qsa_selectr qsa_selectrs qsa_near qsa_sp_softmaxn qsa_sp_softmaxg,$(KDIR)/$(k)_gaudi2.o) \
   $(KDIR)/moe_wave_comb_fp8_gaudi2.o $(KDIR)/moe_wave_combp_fp8_gaudi2.o \
   $(KDIR)/steer_gaudi2.o $(KDIR)/libgaudium_tpc.so $(KDIR)/libgaudium_st.so $(KDIR)/libgaudium_sr.so \
   $(foreach k,mix mixf norm mixn mixfn mgatef mgatefn save conva convas convm convms w4_comb kvprep kvpreps route_r route_rp w4_plan,$(KDIR)/ik_$(k)_gaudi2.o) \

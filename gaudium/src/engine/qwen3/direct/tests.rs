@@ -769,10 +769,10 @@ fn full_context_preserves_draft_window_and_prefix() -> Result<()> {
         // three kept positions and the exact end at 1,584.5 MiB: the layout of a 262,144-position
         // load, 77.77 GiB (BF16, 1.6 of them for its 512-row tile) and 51.21 GiB (FP8)
         assert_eq!(l.fields[reuse::BACKUP].bytes, 1_661_478_912);
-        assert_eq!(l.bytes, if fp8 { 54_989_062_144 } else { 83_507_662_848 });
+        assert_eq!(l.bytes, if fp8 { 54_989_119_488 } else { 83_507_720_192 });
         if !fp8 {
             let narrow: Vec<_> = graphs(&s, &d).into_iter().filter(|(t, _)| *t != 512).collect();
-            assert_eq!(layout::Layout::plan(&narrow, true)?.bytes, 81_461_149_696);
+            assert_eq!(layout::Layout::plan(&narrow, true)?.bytes, 81_461_207_040);
         }
         assert_eq!((l.fields["L63_kcache"].bytes, l.fields["L63_vcache"].bytes), (512 << 20, if fp8 { 256 << 20 } else { 512 << 20 }));
         assert_eq!(l.fields["rope_c"].bytes, LONG * 128 * 4);
@@ -1164,6 +1164,19 @@ fn seed_admission_takes_one_fixed_width_and_no_drafter_option() {
     assert!(engine::qualify(moe, &seed_config(KV_CHUNK, &[7]), "seed").is_err());
 }
 
+/// Whether the server shows `m`, which `cfg` makes of `target`, with `values8`, and the worker is told to load
+/// the same.
+fn shown_and_told(target: ModelSpec, cfg: &EngineConfig, m: &ModelSpec, values8: bool, what: &str) -> std::result::Result<(), String> {
+    assert_eq!(crate::engine::fp8_values(m), values8, "{what}");
+    let shown = crate::engine::planned_fp8_values(ModelSpec { bf16_values: false, ..m.clone() }, cfg.kv_fp8_values);
+    assert_eq!(shown, values8, "{what}");
+    let mut told = cfg.clone();
+    (told.kv_dtype, told.kv_fp8_values) = crate::core::kv_cache::of_word(crate::engine::kv_word(m).into()).ok_or("no such word")?;
+    let told = engine::qualify(target, &told, "test")?;
+    assert_eq!((told.kv_dtype, told.bf16_values), (m.kv_dtype, m.bf16_values), "{what}");
+    Ok(())
+}
+
 /// The K/V each word of `--kv-cache` gives, from the options of a load to its layout: both dense
 /// models, both weight formats, one page, 32K and the longest context, without and with a drafter.
 /// The 27B with FP8 weights over BF16 values has its programs counted, with one tile at a time; over
@@ -1174,7 +1187,7 @@ fn every_kv_option_plans_every_context() -> Result<()> {
     use crate::{core::kv_cache, engine::direct_pages::joint::Numbers, engine::fp8_graph::WeightPrecision};
     let plans = |target: fn() -> ModelSpec, drafts: fn(bool) -> (ModelSpec, DSpineCfg), longest: u64, fp8: bool| -> std::result::Result<usize, String> {
         let mut planned = 0;
-        let unasked = if fp8 && kv_cache::fp8_values_unasked(false) { Numbers::Values8 } else { Numbers::Bf16 };
+        let unasked = if fp8 && kv_cache::fp8_values_unasked(false, false) { Numbers::Values8 } else { Numbers::Bf16 };
         for (word, want) in [(None, unasked), (Some("bf16"), Numbers::Bf16), (Some("bf16-fp8"), Numbers::Values8), (Some("fp8"), Numbers::Fp8)] {
             for ctx in [KV_CHUNK, 32_768, longest] {
                 let mut cfg = seed_config(ctx, &[7]);
@@ -1192,6 +1205,7 @@ fn every_kv_option_plans_every_context() -> Result<()> {
                 // (one page holds no FP8 K/V: such a load is refused, never planned as another one)
                 let paged = ctx > KV_CHUNK;
                 assert_eq!(m.bf16_values, fp8 && want == Numbers::Bf16, "{what}");
+                shown_and_told(target(), &cfg, &m, want == Numbers::Values8, &what)?;
                 let mut d = drafts(fp8).1;
                 plan_context(&mut d, ctx).map_err(|e| e.to_string())?;
                 for source in [Proposals::Plain, Proposals::Drafter { draft: "draft".into(), block: Drafter::DSpine(d) }] {
@@ -1218,6 +1232,50 @@ fn every_kv_option_plans_every_context() -> Result<()> {
     })?;
     // (two models by two sources: 8 contexts over BF16 weights and 11 over FP8 ones)
     assert_eq!(planned, 4 * (8 + 11));
+    Ok(())
+}
+
+/// The same of the mixture, which has no FP8 keys and keeps BF16 values unless it is asked for others:
+/// every context has a plan with the numbers it was asked for.
+#[test]
+fn every_kv_option_of_the_35b_plans_every_context() -> Result<()> {
+    use super::engine::Proposals;
+    use crate::{core::kv_cache, engine::direct_pages::joint::Numbers, engine::fp8_graph::WeightPrecision};
+    let mut bytes = std::collections::BTreeMap::new();
+    for (fp8, word, want) in [
+        (true, None, Ok(Numbers::Bf16)), (true, Some("bf16"), Ok(Numbers::Bf16)), (true, Some("bf16-fp8"), Ok(Numbers::Values8)), (true, Some("fp8"), Err("FP8 K/V")),
+        (false, None, Ok(Numbers::Bf16)), (false, Some("bf16-fp8"), Err("needs FP8 weights")),
+    ] {
+        for ctx in [KV_CHUNK, 32_768, 262_144] {
+            let mut cfg = seed_config(ctx, &[]);
+            (cfg.spec, cfg.precision) = (None, if fp8 { WeightPrecision::Fp8 } else { WeightPrecision::Bf16 });
+            if let Some(word) = word {
+                (cfg.kv_dtype, cfg.kv_fp8_values) = kv_cache::parse_kv_cache(word).ok_or("no such option")?;
+            }
+            let (what, m) = (format!("FP8 weights {fp8}, {word:?}, {ctx}"), engine::qualify(model_35b(false), &cfg, "test"));
+            let want = match want {
+                Ok(want) => want,
+                Err(why) => {
+                    assert!(m.unwrap_err().contains(why), "{what}");
+                    continue;
+                }
+            };
+            let m = m?;
+            shown_and_told(model_35b(false), &cfg, &m, want == Numbers::Values8, &what)?;
+            for source in [Proposals::Plain, Proposals::Drafter { draft: "draft".into(), block: dflash2_35b(ctx) }] {
+                let l = source.layout_observed(&m, ctx, true, true, false, None).map_err(|e| format!("{what}: {e}"))?.1;
+                assert_eq!((l.numbers(), l.paired(), l.bill.is_some()), (want, false, true), "{what}");
+                if ctx == 262_144 && matches!(source, Proposals::Plain) {
+                    bytes.insert((fp8, want == Numbers::Values8), l.bytes);
+                }
+            }
+        }
+    }
+    // (ten layers of 2 x 256 values a position)
+    if let (Some(plain), Some(eight)) = (bytes.get(&(true, false)), bytes.get(&(true, true))) {
+        let less = plain - eight;
+        assert!(less >= 10 * 512 * 262_144 * 9 / 10, "{less} bytes less");
+    }
     Ok(())
 }
 
@@ -1285,8 +1343,17 @@ fn the_35b_is_admitted_for_text_without_a_drafter() {
     for lanes in [2, 3, 4, 8] {
         assert_eq!(asked(&|c| c.lanes = lanes), Ok(false));
     }
-    let refused: [(&dyn Fn(&mut EngineConfig), &str); 10] = [
-        (&|c| (c.lanes, c.spec) = (2, seed_config(KV_CHUNK, &[7]).spec), "a drafter on several lanes"),
+    // (one pass verifies the drafts of all lanes)
+    let drafts = |c: &mut EngineConfig, lanes| {
+        (c.lanes, c.spec) = (lanes, seed_config(KV_CHUNK, &[7]).spec);
+        c.spec.as_mut().unwrap().method = spec::SpecMethod::DFlash2 { draft_model: "d".into() };
+    };
+    for lanes in [1, 2, 4, 8] {
+        assert_eq!(asked(&|c| drafts(c, lanes)), Ok(false));
+    }
+    let refused: [(&dyn Fn(&mut EngineConfig), &str); 11] = [
+        (&|c| drafts(c, 3), "drafts on 1, 2, 4 or 8 lanes, not 3"),
+        (&|c| (c.lanes, c.spec) = (2, seed_config(KV_CHUNK, &[7]).spec), "a drafter but DFlash2"),
         (&|c| c.precision = WeightPrecision::HybridMoeFp8, "BF16 and FP8 weights"),
         (&|c| c.kv_dtype = crate::verified::KvDtype::KvFp8, "FP8 K/V"),
         (&|c| c.lanes = 5, "runs 1 to 4 lanes or 8, not 5"),

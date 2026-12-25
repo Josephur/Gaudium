@@ -99,7 +99,7 @@ export async function importConversations(data) {
 
 function fromOurs(it, version) {
   if (!it || !it.conv || !it.messages) return null;
-  const { ctx, ...conv } = it.conv;   // ctx is keyed by the old id: counted again
+  const { ctx, day, ...conv } = it.conv;   // ctx is keyed by the old id: counted again. day: the next message settles it (chatDay)
   return { conv: { ...conv, id: uid('c') }, messages: migrateTree(it.messages, version) };
 }
 
