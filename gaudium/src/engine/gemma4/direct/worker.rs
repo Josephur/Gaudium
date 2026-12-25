@@ -21,6 +21,7 @@ use crate::engine::direct_image::{image_ids, ImageLimits};
 use crate::engine::direct_close::Left;
 use crate::engine::lane_media::LaneImages;
 use crate::engine::direct_owner::{self, Owner};
+use crate::engine::direct_refusal::settled;
 use crate::engine::direct_prefix::{position_at, stop_row, Snapshots};
 use crate::engine::qwen4::direct::device::Lease;
 use crate::engine::qwen3::prefix_cache::{ImageId, Plan, PrefixStats};
@@ -683,7 +684,7 @@ impl BatchLaneServer for Server {
         let kept = match snapshots(&mut resident, &adm.kept, &|| owner.lease.before_program()) {
             Ok(kept) => kept,
             Err(e) => {
-                let why = direct_owner::load_failed(format!("Gemma 4 Direct prompt reuse: {e}"), resident.close());
+                let why = direct_owner::load_failed(settled(format!("Gemma 4 Direct prompt reuse: {e}"), &mut resident.session), resident.close());
                 owner.live.set_phase("idle", "Gemma 4 Direct load failed");
                 return Err(why);
             }
@@ -691,7 +692,7 @@ impl BatchLaneServer for Server {
         let kept = match disk(&resident, cfg, adm.spec.fp8_weights, &adm.kept).and_then(|disk| kept.with_disk(disk)) {
             Ok(kept) => kept,
             Err(e) => {
-                let why = direct_owner::load_failed(format!("Gemma 4 Direct saved prompts: {e}"), resident.close());
+                let why = direct_owner::load_failed(settled(format!("Gemma 4 Direct saved prompts: {e}"), &mut resident.session), resident.close());
                 owner.live.set_phase("idle", "Gemma 4 Direct load failed");
                 return Err(why);
             }

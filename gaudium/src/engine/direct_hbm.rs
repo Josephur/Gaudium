@@ -89,6 +89,43 @@ const LOOK: std::time::Duration = std::time::Duration::from_millis(50);
 /// reference goes, which can be after the owner's close returned, so a shortage is waited out
 /// for up to [`WAIT`] (a stop request ends the wait).
 pub(crate) fn check_free(planned: u64) -> Result<(), String> {
+    CHECKS.note(room_for(planned))
+}
+
+/// What [`check_free`] answered in this process.
+struct Checks {
+    passed: std::sync::atomic::AtomicBool,
+    refused: std::sync::atomic::AtomicBool,
+}
+
+static CHECKS: Checks = Checks::new();
+
+impl Checks {
+    const fn new() -> Self {
+        use std::sync::atomic::AtomicBool;
+        Self { passed: AtomicBool::new(false), refused: AtomicBool::new(false) }
+    }
+
+    fn note(&self, answer: Result<(), String>) -> Result<(), String> {
+        let said = if answer.is_ok() { &self.passed } else { &self.refused };
+        said.store(true, std::sync::atomic::Ordering::Release);
+        answer
+    }
+
+    fn never_opened(&self) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        self.refused.load(Acquire) && !self.passed.load(Acquire)
+    }
+}
+
+/// Whether this process was refused the memory of its session before it opened the card, and never got
+/// further. Each check comes right before an open, so behind one that passed the card may be open.
+// TODO(rusty-bends-overhaul): a process that opened a card, or may have, never counts as refused here.
+pub(crate) fn refused_before_open() -> bool {
+    CHECKS.never_opened()
+}
+
+fn room_for(planned: u64) -> Result<(), String> {
     if let Ok(limit) = limit() {
         if planned > limit {
             return Err(format!(
@@ -208,6 +245,20 @@ mod tests {
         let (r, waits) = run(&[Some(0)], 5, 2);
         assert!(r.unwrap_err().contains("stop requested") && waits == 2);
         assert!(run(&[Some(card)], 5, 0).0.is_ok());
+    }
+
+    #[test]
+    fn only_a_process_that_never_passed_the_check_was_refused_before_the_open() {
+        let run = |answers: &[bool]| {
+            let c = Checks::new();
+            for &ok in answers {
+                assert_eq!(c.note(if ok { Ok(()) } else { Err("short".into()) }).is_ok(), ok);
+            }
+            c.never_opened()
+        };
+        assert!(!run(&[]), "an open that nobody checked counts as one");
+        assert!(run(&[false]) && run(&[false, false]));
+        assert!(!run(&[true]) && !run(&[true, false]) && !run(&[false, true]));
     }
 
     #[test]

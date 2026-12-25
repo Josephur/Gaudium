@@ -47,6 +47,11 @@ impl Drafting {
         self.last = (k, ms);
     }
 
+    /// `ms` more went to that step: the drafts behind it, where the drafter runs last.
+    pub(super) fn took(&mut self, ms: f64) {
+        self.last.1 += ms;
+    }
+
     /// Lane `lane` keeps the first `picked` rows of that step, which was one of all lanes (`round`) or its
     /// own. Returns the drafts it accepted: the row of the step that chose its last token.
     pub(super) fn done(&mut self, lane: usize, picked: usize, round: bool, pace: &mut LanePace) -> Told<usize> {

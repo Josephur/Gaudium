@@ -33,6 +33,8 @@
 //! turns control-token strings in message data into control tokens.
 
 pub mod qwen4_chat;
+mod shared_tokenizers;
+pub use shared_tokenizers::SharedTokenizers;
 
 pub use qwen4_chat::{
     encode_qwen4_chat, encode_qwen4_one_turn, encode_qwen4_one_turn_with_images,
@@ -217,23 +219,27 @@ impl ModelText {
         Ok(tok)
     }
 
-    /// The tokenizer: the directory's tokenizer file (`tokenizer.json`, `tiktoken.model` or
-    /// `tokenizer-compat/tokenizer.json`, [`tokenizer_file_of_dir`]), or a GGUF file's
-    /// `tokenizer.ggml.*` metadata.
-    pub fn tokenizer(&self) -> Result<Tokenizer, String> {
+    /// Where [`Self::tokenizer`] comes from.
+    fn tokenizer_source(&self) -> MtSource {
         let in_file = self
             .gguf
             .as_deref()
             .is_some_and(|g| g.kv("tokenizer.ggml.model").is_some());
-        let dir_file = tokenizer_file_of_dir(&self.dir);
-        match self.source(in_file, dir_file.is_some()) {
+        self.source(in_file, tokenizer_file_of_dir(&self.dir).is_some())
+    }
+
+    /// The tokenizer: the directory's tokenizer file (`tokenizer.json`, `tiktoken.model` or
+    /// `tokenizer-compat/tokenizer.json`, [`tokenizer_file_of_dir`]), or a GGUF file's
+    /// `tokenizer.ggml.*` metadata.
+    pub fn tokenizer(&self) -> Result<Tokenizer, String> {
+        match self.tokenizer_source() {
             MtSource::MtFromFile => {
                 let g = self.gguf.as_deref().expect("source is the GGUF file");
                 Tokenizer::from_gguf(g)
                     .map_err(|e| format!("tokenizer of {}: {e}", self.path.display()))
             }
             MtSource::MtFromDir => Tokenizer::from_model_dir(&self.dir).map_err(|e| {
-                let path = match dir_file {
+                let path = match tokenizer_file_of_dir(&self.dir) {
                     Some(crate::tokenizer::TokenizerFile::Json(p))
                     | Some(crate::tokenizer::TokenizerFile::Tiktoken(p)) => p,
                     None => self.dir.join("tokenizer.json"),

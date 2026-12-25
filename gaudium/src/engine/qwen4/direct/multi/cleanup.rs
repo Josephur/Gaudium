@@ -1,8 +1,7 @@
 //! Preserve the first error and still attempt every remaining release.
 use super::Result;
 
-/// In the text of an error behind which something was not released either.
-pub(super) const ALSO: &str = "also failed, ";
+pub(super) use crate::engine::direct_refusal::ALSO;
 
 pub(super) fn finish<T>(result: Result<T>, stage: &str, cleanup: Result<()>) -> Result<T> {
     match (result, cleanup) {

@@ -264,6 +264,7 @@ pub(super) fn run(
     }?;
     // Retire observers before closing the SDK on all return and unwind paths.
     let mut taps = None;
+    let mut serving = false;
     let outcome = (|| -> Result<()> {
         lease.verify()?;
         let mut on = load.options.reader.configure(&mut session, &lease, load.verbose)?;
@@ -292,6 +293,7 @@ pub(super) fn run(
         owner.verify()?;
         lease.before_program()?;
         live.set_phase("idle", "Direct block verifier ready");
+        serving = true;
         ready
             .send((setup.report.totals(), live.profile_handle()))
             .map_err(|_| "Direct load cancelled")?;
@@ -370,6 +372,7 @@ pub(super) fn run(
     ple.log_direct_stats("total");
     live.set_phase("closing", "releasing Direct-SCAL block verifier");
     let looked = reports::last_look(&mut session);
+    let outcome = outcome.map_err(|e| if serving { e } else { crate::engine::direct_refusal::settled_or_noted(e.to_string(), &mut session, &load.teardown).into() });
     let outcome = match taps.map(Taps::close).transpose() {
         Ok(_) => outcome,
         Err(e) => Err(direct_close::keep_closed(&load.teardown, format!("Direct NIC close: {e}")).into()),

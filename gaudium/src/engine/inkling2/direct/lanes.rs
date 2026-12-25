@@ -652,7 +652,7 @@ impl Server {
         })();
         let (stage, kept) = match made {
             Ok(v) => v,
-            Err(e) => return Err(direct_owner::load_failed(format!("Inkling 2 Direct lanes: {e}"), card.close(Left::Whole))),
+            Err(e) => return Err(card.ends(format!("Inkling 2 Direct lanes: {e}"))),
         };
         let eos = card.model.eos.iter().filter_map(|&x| u32::try_from(x).ok()).collect();
         let n_lanes = card.model.plan.lanes;
@@ -661,7 +661,7 @@ impl Server {
         let mut engine = Engine { card, stage: Some(stage), kept, pictures, counts, eos, seats, apart: 0, first: (0, 0), steer, planes: StepPlanes::Own { width: 1, odd: false } };
         let (hosts, files) = match engine.saved(cfg) {
             Ok(both) => both,
-            Err(e) => return Err(direct_owner::load_failed(format!("Inkling 2 Direct lanes: {e}"), engine.close(Left::Whole))),
+            Err(e) => return Err(engine.ends(format!("Inkling 2 Direct lanes: {e}"))),
         };
         engine.card.owner.live.set_phase("idle", "ready");
         let lanes = LaneLoop::new(&engine).with_host(hosts).with_files(files);
@@ -685,6 +685,14 @@ impl Engine {
             s.release(self.card.card().0);
         }
         self.card.close(left)
+    }
+
+    /// The error of a load that ends with `why`, whose card is closed.
+    fn ends(&mut self, why: String) -> String {
+        if let Some(s) = self.stage.take() {
+            s.release(self.card.card().0);
+        }
+        self.card.ends(why)
     }
 }
 

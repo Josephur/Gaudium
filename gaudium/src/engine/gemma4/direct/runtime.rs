@@ -1038,10 +1038,8 @@ impl Resident {
         match opened {
             Ok((hbm, layout, lanes, stage, (progs, lister), pages, (taps, lane_taps), steer, vit, hearing)) => Ok(Self { session, hbm, layout, lanes, stage, progs: Some(progs), lister, taps, lane_taps, steer, encoder, vit, hearing, ext_set: [false; 2], last_prompt_tiles: ([(0, 0); 2], 0), short_tiles: true, pages }),
             Err(e) => {
-                if let Err(c) = session.close() {
-                    return Err(format!("{e} (close: {c})").into());
-                }
-                Err(e)
+                let why = crate::engine::direct_refusal::settled(e.to_string(), &mut session);
+                Err(crate::engine::direct_owner::load_failed(why, session.close()).into())
             }
         }
     }

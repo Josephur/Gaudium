@@ -3533,6 +3533,7 @@ fn run_server_with(cfg: ServerConfig, comparison: Option<direct::Comparison>) ->
     };
 
     let mut models = Vec::with_capacity(cfg.models.len());
+    let mut tokenizers = crate::model_text::SharedTokenizers::default();
     for entry in &cfg.models {
         // a checkpoint directory or a GGUF file: its text resources from one place
         let text = ModelText::open(&entry.dir).map_err(|e| format!("model '{}': {e}", entry.id))?;
@@ -3541,8 +3542,8 @@ fn run_server_with(cfg: ServerConfig, comparison: Option<direct::Comparison>) ->
             .map_err(|e| format!("model description of '{}': {e}", entry.id))?;
         spec.validate()
             .map_err(|e| format!("invalid ModelSpec for '{}': {e}", entry.id))?;
-        let tok = text
-            .tokenizer_for(&spec)
+        let tok = tokenizers
+            .of(&text, spec.vocab)
             .map_err(|e| format!("load tokenizer for '{}': {e}", entry.id))?;
         let mut extra_eos_ids = Vec::new();
         // `<|tool_response>`: where a Gemma 4 reply hands over to the tool results of its calls
@@ -3704,7 +3705,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
             qwen4_protocol,
             format,
             begin_id: text.begin_id(&tok),
-            tokenizer: Arc::new(tok),
+            tokenizer: tok,
             extra_eos_ids,
             max_ctx,
             ctx_budget: budget,
@@ -3752,6 +3753,10 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
         }
     }
 
+    // The plans and the tokenizers' files took several hundred MiB that are free again. The next
+    // trim comes with the first load, which on a `--lazy` server may be hours away and on any needs
+    // the memory itself; the size of the prompt cache below goes by what the host has free.
+    crate::hostmem::trim_allocator_heap();
     let host_cache = host_cache_of(&cfg)?;
     let files = match &cfg.files.dir {
         Some(dir) => {
