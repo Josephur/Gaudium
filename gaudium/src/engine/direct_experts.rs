@@ -150,8 +150,9 @@ impl Pass {
     /// (none up to four rows), and above 64 rows of the tables its grouping counts in.
     pub(crate) const fn line_bytes(self) -> u64 {
         match self.rows {
-            0..8 => 0,
-            8..=64 => 512 * self.lists(),
+            0..=4 => 0,
+            5..=8 => rows::MIRROR_BYTES,
+            9..=64 => 512 * self.lists(),
             _ => 512 * self.lists() + group::share::tables(self.experts),
         }
     }
@@ -204,7 +205,7 @@ impl Pass {
             out.push("combine".into());
         } else {
             out.push("0_plan".into());
-            if self.rows == 8 {
+            if self.line_bytes() > 0 {
                 out.push("0_duplicate".into());
             }
             if fp8 {
@@ -417,9 +418,7 @@ pub(crate) fn published(file: &str, width: rows::Rows) -> Result<Option<U32Slice
     Ok(match file {
         group::COPY => Some(group::SLICE),
         _ if !rows::publishes(file) => None,
-        _ if matches!(file, rows::PLAN8 | rows::PLAN8_FROM) != (width.get() == rows::MAX_ROWS) => {
-            return Err("wrong publisher width".into())
-        }
+        _ if !rows::publishes_for(file, width) => return Err("wrong publisher width".into()),
         _ => Some(width.slice()),
     })
 }
@@ -524,7 +523,7 @@ mod tests {
     #[test]
     fn a_pass_parts_its_whole_scratch() {
         let arena = Arena::hbm(0x1001_6000_0000_0000, 1 << 30).unwrap().backing();
-        for t in [1, 2, 3, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048] {
+        for t in [1, 2, 3, 4, 5, 6, 7, 8, 16, 24, 32, 40, 48, 56, 64, 128, 256, 512, 1024, 2048] {
             for fp8 in [false, true] {
                 let p = Pass { rows: t, routes: 8, experts: 256, slots: SlotShape::of_rows(t) };
                 let bytes = p.scratch(fp8);
@@ -589,7 +588,9 @@ mod tests {
     /// the words and the result, and no two operands of the layer may be the same memory.
     #[test]
     fn a_pass_lowers_from_one_scratch_at_every_width() {
-        for t in [1u64, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048] {
+        for t in [1u64, 2, 3, 4, 5, 6, 7, 8, 16, 24, 32, 40, 48, 56, 64, 128, 256, 512, 1024, 2048] {
+            // (these are the rows of lanes, whose programs all read whose routes a row takes)
+            let lanes = matches!(t, 5..=7 | 24 | 40 | 48 | 56);
             for fp8 in [false, true] {
                 let p = Pass { rows: t, routes: 8, experts: 256, slots: SlotShape::of_rows(t) };
                 let mut arena = Arena::hbm(0x1001_6000_0000_0000, 4 << 30).unwrap();
@@ -610,6 +611,9 @@ mod tests {
                     own: Buffers::cut(p, fp8, scratch).unwrap(),
                     lines: (p.line_bytes() > 0).then(|| take(p.line_bytes())),
                 };
+                let from = lanes.then(|| take(CACHE_LINE * t));
+                assert_eq!(lower(p, &layer, storage, 76).is_err(), lanes, "T{t} fp8={fp8}");
+                layer.rows_from = from;
                 let steps = lower(p, &layer, storage, 76).unwrap_or_else(|e| panic!("T{t} fp8={fp8}: {e}"));
                 let labels = p.labels(fp8);
                 assert_eq!(steps.len(), labels.len(), "T{t} fp8={fp8}");
@@ -642,12 +646,12 @@ mod tests {
                 match lower(p, &layer, storage, 76) {
                     Ok(from) => {
                         assert!(t <= 64 && from.len() == steps.len(), "T{t} fp8={fp8}");
-                        let reads = |s: &Step| matches!(s, Step::Kernel(k, args, _) if (rows::publishes(k.file) || k.file == group::GROUP_FROM) && args.last().unwrap().buffer == layer.rows_from.unwrap());
-                        assert_eq!(from.iter().filter(|s| reads(s)).count(), match t { 9.. => 1, 8 => 2, _ => 1 } + usize::from(fp8 && t <= 8));
+                        let reads = |s: &Step| matches!(s, Step::Kernel(k, args, _) if (rows::publishes(k.file) || matches!(k.file, group::GROUP_FROM | group::GROUP56_FROM)) && args.last().unwrap().buffer == layer.rows_from.unwrap());
+                        assert_eq!(from.iter().filter(|s| reads(s)).count(), match t { 5..=8 => 2, _ => 1 } + usize::from(fp8 && t <= 8));
                     }
                     Err(e) => assert!(t > 64, "T{t} fp8={fp8}: {e}"),
                 }
-                layer.rows_from = None;
+                layer.rows_from = from;
                 // the other precision's tensors, lines of another width and other routes are refused
                 let mut other = p;
                 other.routes = 4;

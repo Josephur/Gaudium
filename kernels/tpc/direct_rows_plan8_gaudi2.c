@@ -1,4 +1,4 @@
-// Qwen4 BF16 T=8. One invocation emits one 64-word train. The owner
+// T=8, and with -DROWS_BELOW_8 T=5..7. One invocation emits one train of 8 T words. The owner
 // issues two identical launches at disjoint destinations and owns two
 // pairs of position and count vectors.
 //   rid            i32 {8, T}             router IDs, ascending per row
@@ -24,7 +24,11 @@ void main(tensor rid, tensor pos, tensor compact_words, tensor scnt, unsigned of
     if (offset >= 32u) return;
     const int T = get_dim_size(rid, 1);
     const int S = 8 * T;
+#if defined(ROWS_BELOW_8)
+    if (T < 5 || T > 7) return;
+#else
     if (T != 8) return;
+#endif
 
     // TODO(rusty-bends-overhaul): Only IDs 0..255 enable a layer. Any other
     // ID publishes no position, no count and one refused word per launch.

@@ -56,12 +56,14 @@ fn one_row(w: Span, x: Span, out: Span, columns: u32) -> [Bf16Matrix; 3] {
     [Bf16Matrix::new(x.address(), x.bytes(), HIDDEN), Bf16Matrix::new(w.address(), w.bytes(), columns), Bf16Matrix::new(out.address(), out.bytes(), columns)]
 }
 
-/// The eight best experts of a row by its whole scores, the lowest number first among equals.
+/// The eight best experts of a row by its whole scores, the lowest number first among equals, in the
+/// order the kernel writes them: by their numbers.
 fn best(scores: &[u32]) -> Vec<u32> {
     let mut ids: Vec<u32> = (0..BANK).collect();
     let score = |i: u32| f32::from_bits(scores[i as usize]);
     ids.sort_by(|&a, &b| score(b).partial_cmp(&score(a)).unwrap().then(a.cmp(&b)));
     ids.truncate(8);
+    ids.sort_unstable();
     ids
 }
 
@@ -153,15 +155,21 @@ fn card_router_scores_and_picks_are_the_same_in_every_block() {
             }
         }
         put(session, out, &scores.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
-        let shared = all.take(1, ROWS, 2).unwrap();
-        put(session, shared, &draw.bf16(ROWS));
+        // (a launch takes buffers that begin on a cache line, as the engine's do, so blocks of small rows
+        // lie a line apart; `held` is how many rows a buffer needs for that)
+        let line = |width: u32, row: u64| (u64::from(width) * row).next_multiple_of(128);
+        let held = |row: u32| ROWS.max((NARROW * 128).div_ceil(row));
+        let shared = all.take(1, held(2), 2).unwrap();
+        let gate = draw.bf16(ROWS);
         // (numbers of a row and the bytes of one: the experts, their weights and the other forms of them)
         let forms = [(8, 4), (8, 4), (BANK, 2), (192 * 2, 4), (8, 2)];
-        let results = forms.map(|(n, el)| all.take(n, ROWS, el).unwrap());
+        let results = forms.map(|(n, el)| all.take(n, held(n * el as u32), el).unwrap());
         let mut first: Option<Vec<Vec<u32>>> = None;
         let mut widths = Vec::new();
         for width in [1u32, 2, 4, 8, 16, 32, 64, 128, 256, 512] {
-            let Some(p) = contract("gaudium_moe_route", width.into(), 4096, false) else { continue };
+            // (a step has up to 64 rows, wider blocks are the tiles of a prompt)
+            let p = if width <= 64 { contract("gaudium_moe_route", width.into(), 4096, false) } else { super::super::wide_prompt::contract("gaudium_moe_route", width.into(), 4096) };
+            let Some(p) = p else { continue };
             widths.push(width);
             let bytes = std::fs::read(dir.join(p.file)).unwrap();
             let text = p.authenticate(&bytes, None).unwrap();
@@ -169,12 +177,17 @@ fn card_router_scores_and_picks_are_the_same_in_every_block() {
             for r in results {
                 put(session, r, &vec![0; r.bytes() as usize]);
             }
+            let mut laid = vec![0; shared.bytes() as usize];
             let rows = if width < 16 { NARROW } else { ROWS };
+            for (to, from) in laid.chunks_mut(line(width, 2) as usize).zip(gate[..rows as usize * 2].chunks_exact(width as usize * 2)) {
+                to[..from.len()].copy_from_slice(from);
+            }
+            put(session, shared, &laid);
             for part in (0..rows / width).collect::<Vec<_>>().chunks(64) {
                 let dag = session
                     .prepare_tiled_windows(|b| {
                         let nodes = part.iter().map(|&i| {
-                            let cut = |s: Span, dims: &[u32], row: u64| Tensor::dense(rows_of(s, i * width, width, row), dims);
+                            let cut = |s: Span, dims: &[u32], row: u64| Tensor::dense(s.subspan(u64::from(i) * line(width, row), u64::from(width) * row).unwrap(), dims);
                             let mut args = vec![cut(out, &[BANK, width], 1024)?, cut(shared, &[1, width], 2)?];
                             for ((n, el), r) in forms.into_iter().zip(results) {
                                 let row = u64::from(n) * el;
@@ -188,7 +201,11 @@ fn card_router_scores_and_picks_are_the_same_in_every_block() {
                 session.run(&dag).unwrap();
                 session.release(dag).unwrap();
             }
-            let got: Vec<Vec<u32>> = forms.iter().zip(results).map(|(&(n, el), r)| words(session, buffer, rows_of(r, 0, rows, u64::from(n) * el))).collect();
+            let got: Vec<Vec<u32>> = forms.iter().zip(results).map(|(&(n, el), r)| {
+                let row = u64::from(n) * el;
+                let raw = words(session, buffer, r.subspan(0, u64::from(rows / width) * line(width, row)).unwrap());
+                raw.chunks_exact(line(width, row) as usize / 4).flat_map(|b| &b[..(u64::from(width) * row) as usize / 4]).copied().collect()
+            }).collect();
             let lost = got[0].chunks_exact(8).zip(scores.chunks_exact(BANK as usize)).filter(|(ids, row)| **ids != best(row)[..]).count();
             let want = first.get_or_insert_with(|| got.clone());
             // (a narrow block ran fewer rows)

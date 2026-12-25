@@ -1511,14 +1511,13 @@ fn print_usage() {
          \x20                       is read alone, at every --embed-batch; NIC taps do not apply.\n\
          \x20                       Images and videos are embedded too where the checkpoint has\n\
          \x20                       a vision tower (--no-vision: text only).\n\
-         \x20                       Qwen3.6-35B-A3B answers text and images on one lane or on 2, 3,\n\
-         \x20                       4 or 8 (--parallel), without a drafter or with its DFlash2\n\
-         \x20                       drafter in BF16 (--spec dflash2 --draft-model DIR, seven drafts\n\
-         \x20                       a step, not on 3 lanes). On several lanes a lone user waits\n\
+         \x20                       Qwen3.6-35B-A3B answers text and images on 1 to 8 lanes\n\
+         \x20                       (--parallel), without a drafter or with its DFlash2\n\
+         \x20                       drafter in BF16 (--spec dflash2 --draft-model DIR, seven\n\
+         \x20                       drafts a step). On several lanes a lone user waits\n\
          \x20                       up to 12 % longer for a token. It runs in BF16 or,\n\
          \x20                       with --precision fp8 and such a table, with FP8 weights over\n\
          \x20                       BF16 KV: any context that is a multiple of 4096 up to 262144.\n\
-         \x20                       FP8 weights run on 1, 2, 4 or 8 lanes, not on 3 yet.\n\
          \x20                       For Qwen3.8-27B:\n\
          \x20                       Use BF16 or FP8 weights with a BF16 head. A single lane\n\
          \x20                       supports any context that is a multiple of 4096 up to\n\

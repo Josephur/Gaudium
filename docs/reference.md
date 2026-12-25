@@ -1538,14 +1538,13 @@ Generate options:
                         is read alone, at every --embed-batch; NIC taps do not apply.
                         Images and videos are embedded too where the checkpoint has
                         a vision tower (--no-vision: text only).
-                        Qwen3.6-35B-A3B answers text and images on one lane or on 2, 3,
-                        4 or 8 (--parallel), without a drafter or with its DFlash2
-                        drafter in BF16 (--spec dflash2 --draft-model DIR, seven drafts
-                        a step, not on 3 lanes). On several lanes a lone user waits
+                        Qwen3.6-35B-A3B answers text and images on 1 to 8 lanes
+                        (--parallel), without a drafter or with its DFlash2
+                        drafter in BF16 (--spec dflash2 --draft-model DIR, seven
+                        drafts a step). On several lanes a lone user waits
                         up to 12 % longer for a token. It runs in BF16 or,
                         with --precision fp8 and such a table, with FP8 weights over
                         BF16 KV: any context that is a multiple of 4096 up to 262144.
-                        FP8 weights run on 1, 2, 4 or 8 lanes, not on 3 yet.
                         For Qwen3.8-27B:
                         Use BF16 or FP8 weights with a BF16 head. A single lane
                         supports any context that is a multiple of 4096 up to

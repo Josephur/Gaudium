@@ -1340,23 +1340,31 @@ fn the_35b_is_admitted_for_text_without_a_drafter() {
     };
     assert_eq!(asked(&|_| ()), Ok(false));
     assert_eq!(asked(&|c| (c.precision, c.moe_form) = (WeightPrecision::Fp8, IkMoeRouted)), Ok(true));
-    for lanes in [2, 3, 4, 8] {
-        assert_eq!(asked(&|c| c.lanes = lanes), Ok(false));
-    }
-    // (one pass verifies the drafts of all lanes)
     let drafts = |c: &mut EngineConfig, lanes| {
         (c.lanes, c.spec) = (lanes, seed_config(KV_CHUNK, &[7]).spec);
         c.spec.as_mut().unwrap().method = spec::SpecMethod::DFlash2 { draft_model: "d".into() };
     };
-    for lanes in [1, 2, 4, 8] {
-        assert_eq!(asked(&|c| drafts(c, lanes)), Ok(false));
+    // (every number of lanes up to the limit, in both formats, with a drafter and without)
+    for lanes in 1..=8 {
+        for precision in [WeightPrecision::Bf16, WeightPrecision::Fp8] {
+            let fp8 = precision == WeightPrecision::Fp8;
+            assert_eq!(asked(&|c| (c.lanes, c.precision) = (lanes, precision)), Ok(fp8));
+            assert_eq!(asked(&|c| { drafts(c, lanes); c.precision = precision }), Ok(fp8));
+        }
+    }
+    // (the page offers the formats exactly there)
+    for lanes in 1..=16 {
+        use crate::engine::load_formats::{self as table, Kind, Shape, Support::Built, Weights};
+        let shape = Shape::of(&model_35b(false), lanes, false);
+        let told = [table::weights(&shape, Weights::Bf16), table::weights(&shape, Weights::Fp8), table::drafter(&shape, Kind::DFlash2, false)].map(|s| s == Built);
+        assert_eq!(told, [asked(&|c| c.lanes = lanes).is_ok(), asked(&|c| (c.lanes, c.precision) = (lanes, WeightPrecision::Fp8)).is_ok(), asked(&|c| drafts(c, lanes)).is_ok()], "{lanes} lanes");
     }
     let refused: [(&dyn Fn(&mut EngineConfig), &str); 11] = [
-        (&|c| drafts(c, 3), "drafts on 1, 2, 4 or 8 lanes, not 3"),
+        (&|c| drafts(c, 9), "runs 1 to 8 lanes, not 9"),
         (&|c| (c.lanes, c.spec) = (2, seed_config(KV_CHUNK, &[7]).spec), "a drafter but DFlash2"),
         (&|c| c.precision = WeightPrecision::HybridMoeFp8, "BF16 and FP8 weights"),
         (&|c| c.kv_dtype = crate::verified::KvDtype::KvFp8, "FP8 K/V"),
-        (&|c| c.lanes = 5, "runs 1 to 4 lanes or 8, not 5"),
+        (&|c| c.lanes = 9, "runs 1 to 8 lanes, not 9"),
         (&|c| c.vision_max_patches = 4096, "--no-vision"),
         (&|c| c.embed_mode = true, "embeddings"),
         (&|c| c.spec = seed_config(KV_CHUNK, &[7]).spec, "a drafter but DFlash2"),

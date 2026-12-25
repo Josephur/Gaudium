@@ -3842,12 +3842,12 @@ fn a_server_starts_with_the_lanes_and_drafters_its_engines_take() {
     assert!(!routed.contains("quantization"));
     let ids = ["a".to_string()];
     // (the family's place among the owners, its checkpoint, a drafter, and the lanes it takes of these)
-    let asked = [1, 2, 3, 4, 8, 9, 16];
+    let asked = [1, 2, 3, 4, 5, 6, 7, 8, 9, 16];
     // (a start keeps the refusal of a load without room beside its model)
     let refused = |route| match route { direct::Route::Refused(why) => Err(why), _ => Ok(()) };
     let loads = [
-        ("Qwen3.6 with DFlash2", 0, routed.as_str(), Some(&flash), &[1, 2, 4, 8][..]),
-        ("Qwen3.6", 0, routed.as_str(), None, &[1, 2, 3, 4, 8]),
+        ("Qwen3.6 with DFlash2", 0, routed.as_str(), Some(&flash), &asked[..8]),
+        ("Qwen3.6", 0, routed.as_str(), None, &asked[..8]),
         ("Qwen3.8", 0, crate::vision::test_util::QWEN38_27B_CONFIG, None, &asked[..]),
         ("Gemma 4", 3, gemma.as_str(), None, &asked[..]),
     ];
@@ -5431,7 +5431,8 @@ fn a_server_asked_to_stop_outlives_a_worker_that_holds_the_card() {
         c.read_to_string(&mut reply).ok()?;
         (!reply.is_empty()).then_some(reply)
     };
-    let there = |pid: &str| std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z "));
+    // (`X`: it has ended and is being removed, as the server sees it too)
+    let there = |pid: &str| std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z ") && !s.contains(") X "));
     // (what holds the card, the limit of the stop, the stop signals, whether the worker leaves, `/health`
     // before the stop and during it)
     let run = |what: &str, limit: &str, signals: usize, leaves: bool, before: &str, reason: &str| {

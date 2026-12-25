@@ -10,7 +10,7 @@
 //!   combine    yb {H, 8T * T}, pos, w {8, T}, add {H, T} -> out {H, T}
 //! Slot s holds one expert and owns positions s * T .. s * T + count[s].
 //! Nothing returns to the host between the publisher and the combine.
-use crate::engine::direct_abi::{boxes, dense, grid, pin, Pinned as Program, ONE};
+use crate::engine::direct_abi::{dense, grid, pin, split, Pinned as Program, CORES, ONE};
 use super::{Part, Pass};
 use g2cf_exec::{
     arena::{Span, CACHE_LINE},
@@ -30,7 +30,7 @@ const TOP: u32 = 8;
 const BANK: u32 = 256;
 const H: u32 = 2048;
 const EF: u32 = 512;
-/// Each publisher writes at most 64 words. Eight rows use a separate
+/// Each publisher writes at most 64 words. More than four rows use a separate
 /// point per projection.
 pub(super) const MAX_ROWS: u32 = 8;
 /// One row of an expert outside every bank. The firmware latches its table
@@ -43,6 +43,9 @@ pub(crate) const PLAN: &str = "direct_rows_plan_gaudi2.o";
 /// ([`super::routes_from`]).
 pub(crate) const PLAN8_FROM: &str = "direct_rows_plan8_from_gaudi2.o";
 pub(crate) const PLAN_FROM: &str = "direct_rows_plan_from_gaudi2.o";
+/// [`PLAN8_FROM`] for steps of five to seven rows.
+pub(crate) const PLAN7_FROM: &str = "direct_rows_plan7_from_gaudi2.o";
+const PLAN7_FROM_TEXT: &str = "ba7230abeacf1966187438d49ca06ad3db3e560a0c685ab98e311c28825e8fddae349abbc1b706c83745f5808903e733";
 const PLAN8_FROM_TEXT: &str = "b7ca9812988acd9a43b770d4ca45302394b7a742a5c9777455a6604ab0e41788f601d29ff883ba69c50872eca5262706";
 const PLAN_FROM_TEXT: &str = "d18ae486d0d038bbc8c1da8d73d42b68452fbb6e67b3f22164a65c2abf456f9610d9f0eae06c98a74ce81be0ae9cc105";
 const PLAN8_TEXT: &str = "f9b28c31f41a5d339889c05352f9e6e6c4039baee34aeeefb330a4c77647d67f5d4698f16700f1f4d8e2027c0a3b3eae";
@@ -61,9 +64,9 @@ pub(crate) struct Rows(u32);
 impl Rows {
     // TODO(rusty-bends-overhaul): At most two disjoint 64-word slices cover each layer.
     pub(crate) fn new(rows: u32) -> Result<Self, String> {
-        if !matches!(rows, 1..=4 | MAX_ROWS) {
+        if !matches!(rows, 1..=MAX_ROWS) {
             return Err(format!(
-                "grouped Direct-SCAL experts take 1..=4 or {MAX_ROWS} rows, not {rows}: \
+                "a small expert pass takes 1 to {MAX_ROWS} rows, not {rows}: \
                  one publisher point writes at most 64 route words"
             ));
         }
@@ -95,8 +98,14 @@ impl Rows {
         U32Slice {
             output: 2,
             offset_scalar: 0,
-            words: if self.0 == 8 { 64 } else { self.words() },
+            words: if self.twice() { self.slots() } else { self.words() },
         }
+    }
+
+    /// Whether the words of each projection have a launch of their own, as those of both are more
+    /// than one point writes.
+    pub(super) const fn twice(self) -> bool {
+        self.words() > 64
     }
 
     /// The xg, GU, ACT and yb rows of every position of one layer.
@@ -109,9 +118,12 @@ impl Rows {
         grid([self.0, 1], 1)
     }
 
-    // One point per slot. A box of two keeps 32 slots within 24 workers.
+    // One point per slot. (Sixteen boxes do not divide the slots of five to seven rows, so those take
+    // as many as there are cores for.)
+    // TODO(rusty-bends-overhaul): every slot of every number of rows is in one of at most 24 boxes.
     fn slot_space(self) -> IndexSpace {
-        grid([self.slots(), 1], self.slots().div_ceil(16))
+        let boxes = if matches!(self.0, 5..=7) { CORES } else { 16 };
+        split([self.slots(), 1], [self.slots().div_ceil(boxes), 1])
     }
 }
 
@@ -348,33 +360,46 @@ fn validate_combine(
 
 /// Whether `file` is a program that writes the slot words of a pass of up to eight rows.
 pub(crate) fn publishes(file: &str) -> bool {
-    matches!(file, PLAN | PLAN8 | PLAN_FROM | PLAN8_FROM)
+    matches!(file, PLAN | PLAN8 | PLAN_FROM | PLAN7_FROM | PLAN8_FROM)
+}
+
+/// Whether the publisher `file` is one for `rows`.
+// TODO(rusty-bends-overhaul): every number of rows has one publisher for each form of its operands, or none.
+pub(super) fn publishes_for(file: &str, rows: Rows) -> bool {
+    match rows.0 {
+        8 => matches!(file, PLAN8 | PLAN8_FROM),
+        5..=7 => file == PLAN7_FROM,
+        _ => matches!(file, PLAN | PLAN_FROM),
+    }
 }
 
 /// The publisher of the slot words. Its word coordinate is bound per launch.
-fn publisher(rows: Rows, from: bool) -> Program {
-    let (file, text) = match (rows.get() == MAX_ROWS, from) {
-        (true, false) => (PLAN8, PLAN8_TEXT),
-        (false, false) => (PLAN, PLAN_TEXT),
-        (true, true) => (PLAN8_FROM, PLAN8_FROM_TEXT),
-        (false, true) => (PLAN_FROM, PLAN_FROM_TEXT),
+/// Five to seven rows are always lanes of a batch, which may take the routes of one another.
+fn publisher(rows: Rows, from: bool) -> Result<Program, PacketError> {
+    let (file, text) = match (rows.get(), from) {
+        (MAX_ROWS, false) => (PLAN8, PLAN8_TEXT),
+        (MAX_ROWS, true) => (PLAN8_FROM, PLAN8_FROM_TEXT),
+        (5..=7, true) => (PLAN7_FROM, PLAN7_FROM_TEXT),
+        (5..=7, false) => return Err(PacketError::Job),
+        (_, false) => (PLAN, PLAN_TEXT),
+        (_, true) => (PLAN_FROM, PLAN_FROM_TEXT),
     };
     let (operands, validate): (&'static [_], _) = if from {
         (&[In(I32), Out(I32), Out(U32), Out(I32), In(I32)], validate_plan_from as _)
     } else {
         (&[In(I32), Out(I32), Out(U32), Out(I32)], validate_plan as _)
     };
-    Program {
+    Ok(Program {
         file,
         spec: KernelSpec { text_sha384: pin(text), operands, scalar_words: 1, validate },
         scalars: &[0],
         space: ONE,
-    }
+    })
 }
 
 /// The planner of eight rows and the words it writes.
 pub(super) fn plan8() -> Program {
-    publisher(Rows(MAX_ROWS), false)
+    publisher(Rows(MAX_ROWS), false).expect("eight rows have one")
 }
 pub(super) const PLAN8_SLICE: U32Slice = Rows(MAX_ROWS).slice();
 
@@ -423,9 +448,13 @@ pub(crate) const SWIGLU_FP8: &str = "direct_swiglu_fp8_gaudi2.o";
 pub(crate) const COMB_FP8: &str = "moe_wave_comb_fp8_gaudi2.o";
 
 impl Rows {
-    // One point per 128 hidden values and row: sixteen boxes of every row.
+    // One point per 128 hidden values and row: sixteen boxes in all where the rows divide them, else
+    // boxes of one row, as many as there are cores for. A box writes whole cache lines of its own.
+    // TODO(rusty-bends-overhaul): every value of every number of rows is in one point of at most 24 boxes.
     fn hidden_space(self) -> IndexSpace {
-        boxes([H / 128, self.0], [self.0, 1])
+        const WIDE: u32 = H / 128;
+        let wide = if WIDE.is_multiple_of(self.0) { self.0 } else { WIDE.div_ceil(CORES / self.0) };
+        split([WIDE, self.0], [wide, 1])
     }
 }
 
@@ -591,6 +620,9 @@ struct Fp8 {
     pub words: Span,
 }
 
+/// Positions and slot counts of the second publisher, 256 B each: [`Pass::line_bytes`].
+pub(super) const MIRROR_BYTES: u64 = 2 * 256;
+
 /// Positions, slot words and slot counts of the private publisher, 256 B each.
 pub(super) const WORDS_BYTES: u64 = 3 * 256;
 
@@ -650,7 +682,7 @@ fn lower_with_mirror(
     cursor: u64,
     mirror: Option<Span>,
 ) -> Result<Vec<Step>, PacketError> {
-    if (rows.get() == 8) != mirror.is_some() {
+    if rows.twice() != mirror.is_some() {
         return Err(PacketError::Job);
     }
     let (t, slots, half) = (rows.get(), rows.slots(), rows.route_bytes() / 2);
@@ -658,7 +690,7 @@ fn lower_with_mirror(
     let routes = storage
         .subspan(cursor, rows.route_bytes())
         .map_err(address)?;
-    let first = if t == 8 {
+    let first = if rows.twice() {
         routes.subspan(0, half).map_err(address)?
     } else {
         routes
@@ -670,7 +702,7 @@ fn lower_with_mirror(
         if let Some(from) = l.from {
             args.push(view(from, &[super::ROW_LINE, t])?);
         }
-        let p = publisher(rows, l.from.is_some());
+        let p = publisher(rows, l.from.is_some())?;
         (p.spec.validate)(&args, &[offset], &ONE)?;
         Ok::<_, PacketError>(Step::Publish(p, args, offset))
     };
@@ -699,7 +731,7 @@ fn lower_with_mirror(
     };
     let mut steps = vec![publish(plan, offset)?];
     if let Some(m) = mirror {
-        if m.bytes() != 2 * half
+        if m.bytes() != MIRROR_BYTES
             || !m.address().is_multiple_of(CACHE_LINE)
             || [
                 l.rid, l.rw, l.x, l.add, l.out, l.pos, l.count, l.xg, l.gu, l.act, l.yb, l.w12,
@@ -718,7 +750,7 @@ fn lower_with_mirror(
             view(l.rid, &routed)?,
             view(m.subspan(0, half).map_err(address)?, &routed)?,
             w2,
-            view(m.subspan(half, half).map_err(address)?, &[slots])?,
+            view(m.subspan(MIRROR_BYTES / 2, half).map_err(address)?, &[slots])?,
         ];
         steps.push(publish(p2, off2)?);
     }
