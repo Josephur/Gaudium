@@ -13,24 +13,13 @@ pub(super) const BANK: u32 = 256;
 pub(super) const ROUTES: u32 = 8;
 const INTER: u32 = 512;
 
-/// The numbers of lanes that a pass has programs for: it groups the rows of a step whose slot words one
-/// program writes. In `fp8` the rows of three lanes do not divide the boxes of a row's hidden values.
-// TODO(rusty-bends-overhaul): a pass of the lanes is never wider than the words one program publishes, and
-// every program of an admitted pass has whole boxes.
-pub(in super::super) fn lanes(n: u64, fp8: bool) -> std::result::Result<(), String> {
+/// The numbers of lanes that a pass has programs for, with drafts to verify or without: it groups the rows
+/// of a step whose slot words one program writes.
+// TODO(rusty-bends-overhaul): every admitted number of lanes has a pass for exactly its rows and for exactly
+// the rows of its drafts, and each of their programs has whole boxes.
+pub(in super::super) fn lanes(n: u64) -> std::result::Result<(), String> {
     let fits = u32::try_from(n).is_ok_and(|n| Width::new(n).is_ok());
-    match (fits, fp8 && n == 3) {
-        (false, _) => Err(format!("Direct Qwen3.6 with routed experts runs 1 to 4 lanes or 8, not {n}")),
-        (_, true) => Err("Direct Qwen3.6 with routed experts in FP8 runs 1, 2, 4 or 8 lanes, not 3 yet".into()),
-        _ => Ok(()),
-    }
-}
-
-/// The numbers of lanes whose drafts one pass verifies: rows of its programs, which more than eight
-/// share the lists of.
-// TODO(rusty-bends-overhaul): a step that verifies drafts has a pass for exactly its rows.
-pub(in super::super) fn drafting(n: u64) -> std::result::Result<(), String> {
-    if matches!(n, 2 | 4 | 8) { Ok(()) } else { Err(format!("Direct Qwen3.6 with routed experts drafts on 1, 2, 4 or 8 lanes, not {n}")) }
+    if fits { Ok(()) } else { Err(format!("Direct Qwen3.6 with routed experts runs 1 to 8 lanes, not {n}")) }
 }
 
 /// The pass of a step of `rows` rows, those of all its lanes.

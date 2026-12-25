@@ -18,9 +18,12 @@ pub(crate) const GROUP_TRIM: &str = "direct_rows_group_trim_gaudi2.o";
 pub(crate) const COMB_PAD: &str = "direct_mcomb_pad_gaudi2.o";
 /// [`GROUP`] for steps in which a row may take the routes of another ([`super::routes_from`]).
 pub(crate) const GROUP_FROM: &str = "direct_rows_group_from_gaudi2.o";
+/// [`GROUP_FROM`] for the multiples of eight rows below 64 that [`GROUP`] does not take.
+pub(crate) const GROUP56_FROM: &str = "direct_rows_group56_from_gaudi2.o";
 pub(crate) const COPY: &str = "direct_rows_copy_gaudi2.o";
 const GROUP_TRIM_TEXT_SHA384: [u8; 48] = pin("f71a58715e3c5be913e7817423546a770451081a75b7e3aef86fa609c6e617e6d24480248910a700ea6c4faaaf67c0d1");
 const GROUP_FROM_TEXT_SHA384: [u8; 48] = pin("9c97b14f06a77a9bdf65df4012521ef80af5809ecced0635ab8e3bf2ba0e5aa2489d147f00e3aa084d50c619274a5029");
+const GROUP56_FROM_TEXT_SHA384: [u8; 48] = pin("cceedfbd2c8fb03afafaea31f22156bf49d3dfe20e778bcf9f00f05224c798f7d0f24cf882ca66eb59d77820c26bff08");
 const COMB_PAD_TEXT_SHA384: [u8; 48] = pin("15bc912dd3935ea4ba1dac6e67ed05f50e1aaeb3009ec3688c6b3da998c51ae31b3aa4810839abc327541ae33a6a433f");
 
 /// Single-user T=64 padded-row route trimming: on whenever the T=64 GDN prefill
@@ -49,10 +52,15 @@ pub(super) const SLICE: U32Slice = U32Slice {
 // grouping program, with slots of 32 or 64 rows.
 pub(crate) const WIDE_ROWS: [u32; 5] = [128, 256, 512, 1024, 2048];
 
-// TODO(rusty-bends-overhaul): bind 16, 32 and 64 to the base publisher and
-// every wide width to the three programs of [`share`].
+/// Rows whose drafts several lanes verify together where the lanes are not 2, 4 or 8.
+const fn between(t: u32) -> bool {
+    matches!(t, 24 | 40 | 48 | 56)
+}
+
+// TODO(rusty-bends-overhaul): bind 16, 32 and 64 to the base publisher, those [`between`] them to its
+// other build and every wide width to the three programs of [`share`].
 fn width(t: u32) -> std::result::Result<(), PacketError> {
-    if !matches!(t, 16 | 32 | 64) && !WIDE_ROWS.contains(&t) {
+    if !matches!(t, 16 | 32 | 64) && !between(t) && !WIDE_ROWS.contains(&t) {
         return Err(PacketError::Job);
     }
     Ok(())
@@ -63,7 +71,14 @@ const fn step_experts(t: u64, slots: SlotShape) -> Pass {
     Pass { rows: t, routes: 8, experts: 256, slots }
 }
 
+// TODO(rusty-bends-overhaul): each build of the grouping kernel is launched only at the widths it takes.
 fn validate_group(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
+    if !a.first().is_some_and(|id| matches!(id.size[1], 16 | 32 | 64)) {
+        return Err(PacketError::Job);
+    }
+    validate_lists(a, s, g)
+}
+fn validate_lists(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
     let [id, pos, words, count] = a else {
         return Err(PacketError::Job);
     };
@@ -81,15 +96,22 @@ fn validate_group(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Resul
 }
 /// [`validate_group`] with the step's token lines behind its operands.
 fn validate_group_from(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
-    let Some((from, a)) = a.split_last() else {
-        return Err(PacketError::Job);
-    };
-    let t = a.first().ok_or(PacketError::Job)?.size[1];
-    if t > 64 {
+    let own = without_lines(a)?;
+    validate_group(own, s, g)
+}
+/// [`validate_group_from`] of the rows [`between`].
+fn validate_group56_from(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
+    let own = without_lines(a)?;
+    if !between(own[0].size[1]) {
         return Err(PacketError::Job);
     }
-    dense(from, &[ROW_LINE, t], 4)?;
-    validate_group(a, s, g)
+    validate_lists(own, s, g)
+}
+/// The operands before the token lines, which have a line a row (at least one operand).
+fn without_lines(a: &[Tensor]) -> std::result::Result<&[Tensor], PacketError> {
+    let (from, own) = a.split_last().ok_or(PacketError::Job)?;
+    dense(from, &[ROW_LINE, own.first().ok_or(PacketError::Job)?.size[1]], 4)?;
+    Ok(own)
 }
 /// A pass of `t` rows with slots of `height`, if a program groups it: the base one fills slots of
 /// eight up to 64 rows, the wide one taller slots above.
@@ -262,6 +284,9 @@ fn programs_with_mode(pass: Pass, trim: bool) -> super::Result<[Program; 5]> {
 
 /// The grouping program of `t` rows and the program that copies one list of its words.
 pub(super) fn planner(t: u32) -> super::Result<Program> {
+    if between(t) {
+        return Err(format!("no program groups {t} rows that share no routes").into());
+    }
     let [plan, ..] = programs_with_mode(step_experts(t.into(), SlotShape::of_rows(t.into())), false)?;
     Ok(plan)
 }
@@ -450,13 +475,16 @@ pub(super) fn lower(pass: Pass, l: &Layer, storage: Span, offset: u64) -> super:
         if plan.file != GROUP {
             return Err(format!("no program lets the rows of {pass:?} share routes").into());
         }
-        plan.file = GROUP_FROM;
+        let between = between(t);
+        plan.file = if between { GROUP56_FROM } else { GROUP_FROM };
         plan.spec = KernelSpec {
-            text_sha384: GROUP_FROM_TEXT_SHA384,
+            text_sha384: if between { GROUP56_FROM_TEXT_SHA384 } else { GROUP_FROM_TEXT_SHA384 },
             operands: &[Input(I32), Output(I32), Output(U32), Output(I32), Input(I32)],
             scalar_words: 0,
-            validate: validate_group_from,
+            validate: if between { validate_group56_from } else { validate_group_from },
         };
+    } else if between(t) {
+        return Err(format!("no program groups {pass:?} whose rows share no routes").into());
     }
     let (gather, swiglu, combine) = match l.scales {
         // (the padded-row trim has no FP8 combine yet)
@@ -594,11 +622,26 @@ mod tests {
         for t in [0, 1, 4, 8, 15, 17, 31, 33, 63, 65, 127, 129, 255, 257, 768, 4096] {
             assert!(programs(t).is_err());
         }
-        programs(16).unwrap();
-        programs(32).unwrap();
-        programs(64).unwrap();
+        for t in [16, 24, 32, 40, 48, 56, 64] {
+            programs(t).unwrap();
+            // the grouping program's own number of slots, and at most a box a core
+            let slots = 64 * step_experts(t.into(), SlotShape::SMALL).lists();
+            assert_eq!(slots, u64::from(8 * t).min(320), "{t} rows");
+            let s = comb_space(t);
+            assert!((s.grid[0], s.grid[1]) == (16, t) && 16u32.div_ceil(s.box_size[0]) * t.div_ceil(s.box_size[1]) == 16, "{s:?}");
+        }
         for t in WIDE_ROWS {
             programs(t).unwrap();
+        }
+        // each build of the grouping kernel takes its own numbers of rows and no other's
+        for t in [16u32, 24, 32, 40, 48, 56, 64] {
+            let mut arena = Arena::hbm(0x1001_6000_0000_0000, 1 << 24).unwrap();
+            let slots = (8 * t).min(320);
+            let mut take = |dims: &[u32]| Tensor::dense(arena.persistent(4 * dims.iter().map(|&n| u64::from(n)).product::<u64>(), 128).unwrap(), dims).unwrap();
+            let io = [take(&[8, t]), take(&[8, t]), take(&[slots]), take(&[slots]), take(&[ROW_LINE, t])];
+            let ok = [validate_group(&io[..4], &[], &ONE), validate_group_from(&io, &[], &ONE), validate_group56_from(&io, &[], &ONE)].map(|r| r.is_ok());
+            assert_eq!(ok, [!between(t), !between(t), between(t)], "{t} rows");
+            assert_eq!(planner(t).is_ok(), !between(t), "{t} rows");
         }
     }
 

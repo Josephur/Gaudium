@@ -292,8 +292,8 @@ pub(crate) const CORES: u32 = 24;
 /// Boxes whose last one per axis may be smaller, so a count that 24 does not divide still uses
 /// (nearly) every core.
 // TODO(rusty-bends-overhaul): the boxes cover every point once, at most one box per core. Only
-// for kernels whose points depend on no other point of their box and whose boxes write no
-// cache line in common.
+// for kernels whose points depend on no other point of their box. Where boxes write into a cache line in
+// common, as those that give a few bytes a slot do, each writes only its own bytes of it.
 pub(crate) const fn split([x, y]: [u32; 2], [w, h]: [u32; 2]) -> IndexSpace {
     assert!(w > 0 && h > 0 && w <= x && h <= y);
     assert!(x.div_ceil(w) * y.div_ceil(h) <= CORES);

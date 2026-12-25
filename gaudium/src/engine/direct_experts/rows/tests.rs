@@ -64,7 +64,7 @@ fn run(rows: Rows) -> G2cfMmeCompactRun {
 
 #[test]
 fn geometry_follows_the_publisher_and_worker_limits() {
-    for refused in [0, 5, 6, 7, 9, 16] {
+    for refused in [0, 9, 16] {
         assert!(Rows::new(refused).is_err());
     }
     let shape = |t| {
@@ -81,19 +81,23 @@ fn geometry_follows_the_publisher_and_worker_limits() {
     assert_eq!(shape(2), (16, 32, 32, 128, 360_448));
     assert_eq!(shape(4), (32, 128, 64, 256, 1_441_792));
     assert_eq!(shape(8), (64, 512, 128, 512, 5_767_168));
-    for t in [1, 2, 3, 4, 8] {
+    for t in 1..=8 {
         let rows = Rows::new(t).unwrap();
-        let space = rows.slot_space();
         assert!(rows.slice().words <= 64);
-        assert_eq!(
-            rows.slice().words * if t == 8 { 2 } else { 1 },
-            rows.words()
-        );
-        assert_eq!(space.grid[0], rows.slots());
-        assert!(space.grid[0].is_multiple_of(space.box_size[0]));
-        assert!(space.grid[0] / space.box_size[0] <= 24);
-        assert_eq!(rows.row_space().grid[0], t);
+        assert_eq!(rows.slice().words * if t > 4 { 2 } else { 1 }, rows.words());
+        assert_eq!(rows.twice(), t > 4);
+        assert_eq!((rows.slot_space().grid[0], rows.row_space().grid[0], rows.hidden_space().grid), (rows.slots(), t, [16, t, 1, 1, 1]));
+        // at most a box a core, and most cores have one
+        let boxes = |s: IndexSpace| s.grid.iter().zip(s.box_size).map(|(g, b)| g.div_ceil(b)).product::<u32>();
+        assert!(boxes(rows.slot_space()) <= CORES && boxes(rows.row_space()) <= CORES);
+        assert!((16..=CORES).contains(&boxes(rows.hidden_space())), "{t} rows: {:?}", rows.hidden_space());
     }
+    // the numbers of rows that had programs before the others keep theirs
+    for (t, slots, hidden) in [(1, 1, 1), (2, 1, 2), (4, 2, 4), (8, 4, 8)] {
+        let rows = Rows::new(t).unwrap();
+        assert_eq!((rows.slot_space(), rows.hidden_space()), (grid([8 * t, 1], slots), split([16, t], [hidden, 1])));
+    }
+    assert_eq!(Rows::new(3).unwrap().slot_space(), grid([24, 1], 2));
     assert_eq!(Rows::new(1).unwrap().slot_space(), grid([8, 1], 1));
     assert_eq!(Rows::new(1).unwrap().row_space(), ONE);
 }
@@ -101,7 +105,7 @@ fn geometry_follows_the_publisher_and_worker_limits() {
 #[test]
 fn every_assignment_owns_one_position_of_one_expert_slot() -> Result<()> {
     let mut rng = Rng(1);
-    for t in [1, 2, 3, 4, 8] {
+    for t in 1..=8 {
         let rows = Rows::new(t)?;
         for pool in [8, 9, 16, 64, 256] {
             for _ in 0..200 {
@@ -478,7 +482,7 @@ fn layer(rows: Rows, case: &Case, fill: u16) -> std::result::Result<Vec<Vec<u16>
 fn grouped_rows_equal_independent_rows_bit_for_bit() -> Result<()> {
     let mut rng = Rng(3);
     let single = Rows::new(1)?;
-    for t in [2usize, 3, 4, 8] {
+    for t in 2usize..=8 {
         let rows = Rows::new(t as u32)?;
         for pool in [8, 9, 16, 64, 256] {
             for _ in 0..40 {
@@ -589,40 +593,48 @@ fn uniform_routing_bounds_the_expected_expert_reads() -> Result<()> {
 }
 
 #[test]
-fn every_eight_row_slice_ends_where_the_next_consumer_begins() -> Result<()> {
-    let rows = Rows::new(8)?;
-    let site = site(rows, 1)?;
-    let layer = &site.layers[0];
-    let mirror = Arena::hbm(0x1001_6015_0000_0000, 8192)?.persistent(512, CACHE_LINE)?;
-    for off in 0u32..32 {
-        let start = 4 * u64::from(off);
-        let steps = lower_with_mirror(rows, layer, site.storage, start, Some(mirror))?;
-        let [Step::Publish(_, a, x), Step::Publish(_, b, y), Step::Tpc(_, _), Step::Compact(first), Step::Tpc(_, _), Step::Compact(last), Step::Tpc(_, _)] =
-            steps.as_slice()
-        else {
-            panic!("wrong paired publication count")
-        };
-        assert_eq!((*x, *y), (off, off));
-        assert_eq!(a[0], b[0]);
-        for (p, c) in [(a, first), (b, last)] {
-            assert_eq!(c.slots(), 64);
-            assert_eq!(c.rows(), 8);
-            assert_eq!(c.routes().bytes(), 256);
-            assert_eq!(p[2].size[0], 64 + off);
-            assert_eq!(p[2].buffer.address() + start, c.routes().address());
-            assert_eq!(p[2].buffer.bytes(), start + 256);
-        }
-        assert_eq!(last.routes().address(), first.routes().address() + 256);
-        assert!(!a[1].buffer.overlaps(b[1].buffer) && !a[3].buffer.overlaps(b[3].buffer));
-        assert!(mirror.contains(b[1].buffer) && mirror.contains(b[3].buffer));
-        assert!(!b[1].buffer.overlaps(b[3].buffer));
-        assert!(lower(rows, layer, site.storage, start).is_err());
-        for bad in [
-            mirror.subspan(0, 256)?,
-            layer.x.subspan(0, 512)?,
-            site.storage.subspan(0, 512)?,
-        ] {
-            assert!(lower_with_mirror(rows, layer, site.storage, start, Some(bad)).is_err());
+fn every_slice_of_more_than_four_rows_ends_where_the_next_consumer_begins() -> Result<()> {
+    for t in 5..=8 {
+        let rows = Rows::new(t)?;
+        let half = rows.slots();
+        let site = site(rows, 1)?;
+        let mut more = Arena::hbm(0x1001_6015_0000_0000, 8192)?;
+        let mirror = more.persistent(MIRROR_BYTES, CACHE_LINE)?;
+        let from = more.persistent(CACHE_LINE * u64::from(t), CACHE_LINE)?;
+        let layer = &Layer { from: Some(from), ..site.layers[0] };
+        for off in 0u32..32 {
+            let start = 4 * u64::from(off);
+            let steps = lower_with_mirror(rows, layer, site.storage, start, Some(mirror))?;
+            let [Step::Publish(_, a, x), Step::Publish(_, b, y), Step::Tpc(_, _), Step::Compact(first), Step::Tpc(_, _), Step::Compact(last), Step::Tpc(_, _)] =
+                steps.as_slice()
+            else {
+                panic!("wrong paired publication count")
+            };
+            // (the second one starts behind the words of the first, which eight rows alone end on a whole cache line)
+            assert_eq!((*x, *y), (off, (off + half) % 32));
+            assert_eq!(a[0], b[0]);
+            for (p, c, off) in [(a, first, *x), (b, last, *y)] {
+                assert_eq!((c.slots(), c.rows()), (half, t));
+                assert_eq!(c.routes().bytes(), 4 * u64::from(half));
+                assert_eq!(p[2].size[0], half + off);
+                assert_eq!(p[2].buffer.address() + 4 * u64::from(off), c.routes().address());
+                assert_eq!(p[2].buffer.bytes(), 4 * u64::from(off + half));
+            }
+            assert_eq!(last.routes().address(), first.routes().address() + 4 * u64::from(half));
+            assert!(!a[1].buffer.overlaps(b[1].buffer) && !a[3].buffer.overlaps(b[3].buffer));
+            assert!(mirror.contains(b[1].buffer) && mirror.contains(b[3].buffer));
+            assert!(!b[1].buffer.overlaps(b[3].buffer));
+            assert!(lower(rows, layer, site.storage, start).is_err());
+            // five to seven rows are lanes, which may take the routes of one another
+            let apart = Layer { from: None, ..*layer };
+            assert_eq!(lower_with_mirror(rows, &apart, site.storage, start, Some(mirror)).is_ok(), t == 8);
+            for bad in [
+                mirror.subspan(0, 256)?,
+                layer.x.subspan(0, 512)?,
+                site.storage.subspan(0, 512)?,
+            ] {
+                assert!(lower_with_mirror(rows, layer, site.storage, start, Some(bad)).is_err());
+            }
         }
     }
     Ok(())
@@ -632,7 +644,7 @@ fn every_eight_row_slice_ends_where_the_next_consumer_begins() -> Result<()> {
 // passes every pinned FP8 validator at each admitted width.
 #[test]
 fn fp8_layers_bind_codes_scales_and_route_words() -> Result<()> {
-    for t in [1, 2, 4, 8] {
+    for t in 1..=8 {
         let rows = Rows::new(t)?;
         let site = site(rows, 1)?;
         let mut data = Arena::hbm(0x1001_6010_0000_0000, 1 << 30)?;
@@ -652,12 +664,12 @@ fn fp8_layers_bind_codes_scales_and_route_words() -> Result<()> {
             w12: base.w12.subspan(0, 256 * (2 << 20))?,
             w3: base.w3.subspan(0, 256 * (1 << 20))?,
             fp8: Some(f),
-            from: None,
+            from: if matches!(t, 5..=7) { Some(take(CACHE_LINE * u64::from(t))?) } else { None },
             ..base
         };
-        let mirror = (t == 8).then(|| take(rows.route_bytes()).unwrap());
+        let mirror = (t > 4).then(|| take(MIRROR_BYTES).unwrap());
         let steps = lower_with_mirror(rows, &layer, site.storage, 4 * 19, mirror)?;
-        let tail = &steps[if t == 8 { 2 } else { 1 }..];
+        let tail = &steps[if t > 4 { 2 } else { 1 }..];
         let [Step::Publish(_, own, 0), Step::Tpc(g, _), Step::Compact(_), Step::Words(sw, args, word0), Step::Compact(_), Step::Tpc(c, _)] =
             tail
         else {

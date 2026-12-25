@@ -452,10 +452,7 @@ pub(crate) fn qualify(mut model: ModelSpec, cfg: &EngineConfig, what: &str) -> R
         if let Some((_, what)) = missing.iter().find(|(on, _)| *on) {
             return Err(format!("Direct Qwen3.6 with routed experts does not support {what} yet"));
         }
-        if cfg.lanes > 1 && cfg.spec.is_some() {
-            super::batch::passes_drafting(cfg.lanes)?;
-        }
-        super::batch::passes(cfg.lanes, fp8)?;
+        super::batch::passes(cfg.lanes)?;
     }
     if embeds {
         let missing = [

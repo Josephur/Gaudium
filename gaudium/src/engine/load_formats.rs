@@ -25,6 +25,9 @@ use Support::{Built, Never, NotYet};
 const ALL_FORMATS: u32 = 447;
 const INKLING: u32 = 425;
 const GEMMA: u32 = 424;
+/// The most lanes of a Qwen3.6 that routes experts.
+// TODO(rusty-bends-overhaul): the limit of its engine's admission.
+pub(crate) const ROUTED_LANES: u64 = 8;
 
 /// What the answers depend on besides the family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,9 +210,9 @@ pub fn weights(shape: &Shape, format: Weights) -> Support {
         (_, Qwen3Moe | Gemma4Assistant) => no_direct(),
         (Weights::LowBit, Inkling2) => Never("This model's file is read as it is: its experts are low-bit already."),
         (Weights::LowBit, _) => NotYet(0, "Files in 2 to 8 bits (GGUF, AutoRound) run on the old engine only."),
+        (Weights::Bf16 | Weights::Fp8, Qwen35Moe) if shape.lanes > ROUTED_LANES => NotYet(ALL_FORMATS, "This model runs on 1 to 8 slots only so far."),
         (Weights::Bf16, _) => Built,
         (Weights::Fp8, Inkling2) => NotYet(INKLING, "Only the experts can be FP8 so far, not the other matrices."),
-        (Weights::Fp8, Qwen35Moe) if !matches!(shape.lanes, 0 | 1 | 2 | 4 | 8) => NotYet(ALL_FORMATS, "FP8 weights run on 1, 2, 4 or 8 slots only here so far."),
         (Weights::Fp8, Qwen3 | Qwen35Dense | Qwen35Moe | Qwen4Moe | MuseGlimmer | Gemma4) => Built,
         (Weights::Fp8WoBf16, Qwen4Moe) => Built,
         (Weights::Fp8WoBf16, _) => NotYet(ALL_FORMATS, "Keeping the attention output in BF16 is a choice of Qwen4 only so far."),
@@ -256,9 +259,8 @@ pub fn drafter(shape: &Shape, kind: Kind, own: bool) -> Support {
         return Never("An embedding model writes no text, so there is nothing to draft.");
     }
     match (kind, shape.family) {
-        (Kind::DFlash2, Qwen3 | Qwen35Dense | Qwen4Moe | MuseGlimmer) => Built,
-        (Kind::DFlash2, Qwen35Moe) if matches!(shape.lanes, 0 | 1 | 2 | 4 | 8) => Built,
-        (Kind::DFlash2, Qwen35Moe) => NotYet(ALL_FORMATS, "This model drafts on 1, 2, 4 or 8 slots only so far."),
+        (Kind::DFlash2, Qwen35Moe) if shape.lanes > ROUTED_LANES => NotYet(ALL_FORMATS, "This model drafts on 1 to 8 slots only so far."),
+        (Kind::DFlash2, Qwen3 | Qwen35Dense | Qwen35Moe | Qwen4Moe | MuseGlimmer) => Built,
         (Kind::DFlash2, Gemma4) => NotYet(GEMMA, "Gemma 4 drafts with the drafter made for its size only so far."),
         (Kind::DSpine, Qwen3 | Qwen35Dense) => Built,
         (Kind::Mtp, Gemma4 | Inkling2) => Built,

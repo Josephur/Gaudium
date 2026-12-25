@@ -44,7 +44,7 @@ use crate::synapse::graph::GraphBuilder;
 use crate::vision::{PreparedImage, VisionReport, VisionSpec};
 mod drafts;
 mod experts;
-pub(super) use experts::{drafting as passes_drafting, lanes as passes};
+pub(super) use experts::lanes as passes;
 use drafts::{Drafts, Ends, Go, EACH};
 /// The most lanes that draft together.
 pub(super) const MOST_DRAFTING: u64 = drafts::MOST;
@@ -2072,7 +2072,7 @@ impl Plan {
         let ends = graph.map(|g| Ends::of(g, one)).transpose()?;
         let dims = Dims::of(model)?;
         if dims.experts && ends.is_some() {
-            experts::drafting(cfg.lanes)?;
+            experts::lanes(cfg.lanes)?;
         }
         let split = Self::with(cfg, model, Dims { whole: false, ..dims.clone() }, one, graph, ends.clone(), tapped)?;
         // (programs of whole steps hold the recurrences once for every number of pages)
@@ -4823,8 +4823,7 @@ mod tests {
         // what command pages are left go to the missing ones first, then to those between two others
         assert_eq!([0, 1, 3, 4].map(|i| long[i].more.clone()), [&[48, 24, 12][..], &[8, 48, 24, 12], &[8, 16, 32, 48, 24, 12], &[]].map(|n| n.iter().map(|&n| [1, n]).collect::<Vec<_>>()));
         assert!(short[3].left_out(&[])[0].starts_with("all lanes over 8 pages (16385 to 32768 positions"));
-        assert!([1, 2, 3, 4, 8].iter().all(|&n| passes(n, false).is_ok()) && [1, 2, 4, 8].iter().all(|&n| passes(n, true).is_ok()));
-        assert!([0, 5, 7, 9, 16, 64].iter().all(|&n| passes(n, false).is_err() && passes(n, true).is_err()) && passes(3, true).unwrap_err().contains("not 3 yet"));
+        assert!((0..=65).all(|n| passes(n).is_ok() == (1..=8).contains(&n)) && passes(9).unwrap_err().ends_with("runs 1 to 8 lanes, not 9"));
         let lines = experts::lines(&[true, false, false, true]);
         let word = |lane: usize, i: usize| u32::from_le_bytes(lines[128 * lane + 4 * i..][..4].try_into().unwrap());
         assert_eq!((lines.len(), [0, 1, 2, 3].map(|l| word(l, 1)), word(1, 0)), (512, [0, 1, 4, 0], 0));
@@ -4897,7 +4896,7 @@ mod tests {
     /// and to the memory that nothing outlives a step in.
     #[test]
     fn whole_steps_of_routed_lanes_write_what_is_theirs() {
-        for (fp8, lanes, ctx) in [(false, 2, 4096), (true, 4, 16_384), (true, 4, 262_144), (false, 8, 8192)] {
+        for (fp8, lanes, ctx) in [(false, 2, 4096), (true, 4, 16_384), (true, 4, 262_144), (false, 8, 8192), (true, 3, 8192), (true, 5, 8192), (false, 7, 4096)] {
             let spec = model_35b(fp8);
             let (one, slab) = shared(&spec, ctx);
             let readers = readers(&spec, lanes, ctx);
@@ -5035,17 +5034,65 @@ mod tests {
         }); });
     }
 
+    /// Every number of lanes from one to the limit has programs for its shared steps, for its drafts and for
+    /// each lane alone, in both weight formats; any other is refused with the limit. None panics.
+    #[test]
+    fn every_number_of_routed_lanes_has_programs_or_is_refused() {
+        let ctx = 4096;
+        std::thread::scope(|s| for fp8 in [false, true] { s.spawn(move || {
+            let (spec, source) = (model_35b(fp8), drafting_35b(ctx));
+            let (gs, one, _) = shared_by(&source, &spec, ctx);
+            let bare = shared(&spec, ctx).0;
+            for lanes in 0..=9 {
+                let what = format!("fp8={fp8}, {lanes} lanes");
+                if !(1..=8).contains(&lanes) {
+                    assert!(passes(lanes).unwrap_err().ends_with(&format!("runs 1 to 8 lanes, not {lanes}")), "{what}");
+                    continue;
+                }
+                let lanes = lanes as u32;
+                let (with, without) = (Plan::of(&config(lanes, ctx), &spec, &one, &gs, Tapped::default()), Plan::of(&config(lanes, ctx), &spec, &bare, &[], Tapped::default()));
+                let (with, without) = (with.unwrap(), without.unwrap());
+                assert!(lanes == 1 || with[0].lone() && without[0].lone(), "{what}: a lane alone has steps of its own");
+                for (plan, one, drafts) in with.iter().map(|p| (p, &one, true)).chain(without.iter().map(|p| (p, &bare, false))) {
+                    let mut lib = Library::unread();
+                    route_into(&mut lib);
+                    let g = drafts.then(|| drafting_step(&gs).unwrap());
+                    let Loaded { plain, wide, words, alone } = plan.kernels(&mut lib, Path::new(""), g, one).unwrap_or_else(|e| panic!("{what}, drafts {drafts}: {e}"));
+                    let staged = &mut Staged(&lib.texts.programs, &words);
+                    let mut routed = |layout: &Q3BatchLayout, slots: &Slots| -> u32 {
+                        let of_layer = |l| layer_calls(layout, staged, l, 0, slots, 1).unwrap_or_else(|e| panic!("{what}, layer {l}: {e}"));
+                        (0..plan.dims.layers()).flat_map(of_layer).map(|p| p.routed()).sum()
+                    };
+                    let words_of = |rows: u32| 40 * experts::pass(rows).route_words() as u32;
+                    if plan.dims.whole {
+                        assert_eq!(step_calls(&plan.drawn, &mut Staged(&lib.texts.programs, &words), 1, &plain, 1).unwrap().iter().map(Section::routed).sum::<u32>(), words_of(lanes), "{what}");
+                    } else {
+                        assert_eq!(routed(&plan.drawn, &plain), words_of(lanes), "{what}");
+                    }
+                    if let Some(wide) = &wide {
+                        assert_eq!(routed(&plan.drawn.drafting.as_ref().unwrap().wide, wide), words_of(EACH * lanes), "{what}, their drafts");
+                    }
+                    for (form, layout) in plan.drawn.forms().enumerate().filter(|_| plan.dims.whole && plan.lone()) {
+                        let own = layout.alone(lanes as usize - 1).unwrap();
+                        let steps = step_calls(&own, &mut Staged(&lib.texts.programs, &words), 0, &alone[form], 1).unwrap();
+                        assert_eq!(steps.iter().map(Section::routed).sum::<u32>(), words_of(layout.each), "{what}, the last one alone");
+                    }
+                }
+            }
+        }); });
+    }
+
     /// Steps that verify the drafts of routed lanes route each of their rows in every layer, by a line of its
     /// own, and their plan has every view for them. A lane alone has whole steps of one row and of its drafts,
     /// which go on behind the row it kept and write to what is its own and to the memory that nothing outlives
     /// a step in.
     #[test]
     fn routed_lanes_verify_their_drafts_in_one_pass() {
-        for (fp8, lanes, ctx) in [(true, 2, 262_144), (true, 4, 16_384), (false, 8, 8192)] {
+        for (fp8, lanes, ctx) in [(true, 2, 262_144), (true, 4, 16_384), (false, 8, 8192), (true, 3, 8192), (true, 6, 8192), (false, 7, 4096)] {
             let (spec, source) = (model_35b(fp8), drafting_35b(ctx));
             let (gs, one, _) = shared_by(&source, &spec, ctx);
             let plans = |lanes| Plan::of(&config(lanes, ctx), &spec, &one, &gs, Tapped::default());
-            assert!(plans(3).err().unwrap().to_string().contains("not 3"));
+            assert!(plans(9).err().unwrap().to_string().contains("9 lanes with a drafter: up to 8"));
             let offers = plans(lanes).unwrap();
             let split = offers.iter().position(|p| !p.dims.whole).unwrap();
             assert!(offers[split..].iter().all(|p| !p.dims.whole && p.alone.is_empty() && p.drafts.as_ref().unwrap().views.last() == Some(&(ctx / KV_CHUNK))));
@@ -5172,7 +5219,7 @@ mod tests {
         let dir = Path::new(&dir);
         std::thread::scope(|s| {
             // (FP8 weights with FP8 values, and with BF16 ones; without and with rows for the readers)
-            for (fp8, bf16, shown, lanes, ctx) in [(true, false, false, 2, 262_144), (true, true, true, 2, 262_144), (true, false, true, 4, 262_144), (true, true, true, 4, 65_536), (true, false, false, 8, 131_072), (true, true, true, 8, 65_536), (true, true, true, 8, 8192), (false, true, true, 4, 65_536)] {
+            for (fp8, bf16, shown, lanes, ctx) in [(true, false, false, 2, 262_144), (true, true, true, 2, 262_144), (true, false, true, 4, 262_144), (true, true, true, 4, 65_536), (true, false, false, 8, 131_072), (true, true, true, 8, 65_536), (true, true, true, 8, 8192), (false, true, true, 4, 65_536), (true, false, true, 3, 65_536), (true, true, true, 5, 16_384), (false, true, false, 6, 16_384), (true, false, false, 7, 32_768)] {
                 s.spawn(move || {
                     let (spec, source) = (ModelSpec { bf16_values: bf16, ..model_35b(fp8) }, drafting_35b(ctx));
                     let (gs, one, slab) = shared_by(&source, &spec, ctx);
@@ -5256,7 +5303,7 @@ mod tests {
     fn the_sdk_takes_the_steps_of_routed_lanes() {
         use super::super::step::host::Host;
         let dir = std::env::var("GAUDIUM_KERNELS").unwrap();
-        let loads = [(true, false, 2, 262_144), (true, true, 2, 262_144), (true, false, 4, 262_144), (false, true, 4, 65_536), (false, true, 2, 262_144), (true, false, 8, 16_384), (true, true, 8, 16_384)];
+        let loads = [(true, false, 2, 262_144), (true, true, 2, 262_144), (true, false, 4, 262_144), (false, true, 4, 65_536), (false, true, 2, 262_144), (true, false, 8, 16_384), (true, true, 8, 16_384), (true, true, 3, 65_536), (false, true, 3, 16_384), (true, false, 5, 16_384), (false, true, 6, 16_384), (true, true, 7, 16_384)];
         std::thread::scope(|s| {
             for (fp8, bf16, lanes, ctx) in loads {
                 let dir = Path::new(&dir);

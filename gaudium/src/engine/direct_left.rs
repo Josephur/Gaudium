@@ -352,7 +352,7 @@ mod tests {
     /// A stop waits for a healthy worker too, which nobody has given up yet.
     #[test]
     fn a_worker_is_listed_from_its_start_until_it_has_left() {
-        let mut w = worker("read; :");
+        let mut w = worker("sleep 60; :");
         let id = w.id();
         started(id);
         assert!(here().contains(&id) && who_is_here().unwrap().contains(&format!("worker {id} (state ")));

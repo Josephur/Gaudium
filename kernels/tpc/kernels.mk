@@ -1052,6 +1052,13 @@ KERNEL_OBJS += $$(KDIR)/$(1)_from_gaudi2.o
 KERNEL_ASMS += $$(KDIR)/$(1)_from_gaudi2.asm
 endef
 $(foreach k,direct_rows_plan direct_rows_plan8 direct_rows_group,$(eval $(call ROWS_FROM_RULE,$(k))))
+# The same for the numbers of rows between those of the objects above.
+$(KDIR)/direct_rows_plan7_from_gaudi2.o: $(TPC_SRC)/direct_rows_plan8_gaudi2.c $(TPC_SRC)/direct_rows_from.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDIRECT_ROWS_FROM -DROWS_BELOW_8 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/direct_rows_group56_from_gaudi2.o: $(TPC_SRC)/direct_rows_group_gaudi2.c $(TPC_SRC)/direct_rows_from.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDIRECT_ROWS_FROM -DROWS_BY_8 -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/direct_rows_plan7_from_gaudi2.o $(KDIR)/direct_rows_group56_from_gaudi2.o
+KERNEL_ASMS += $(KDIR)/direct_rows_plan7_from_gaudi2.asm $(KDIR)/direct_rows_group56_from_gaudi2.asm
 $(KDIR)/direct_mcomb_pieces_gaudi2.o: $(TPC_SRC)/moe_mme_gc_gaudi2.c $(MME_DEPS) | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DPIECES -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/direct_mcomb_pieces_gaudi2.o

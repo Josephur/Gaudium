@@ -4989,6 +4989,53 @@ static std::string case_direct_rows_share(Glue& g) {
     return "";
 }
 
+// The grouping of the rows of lanes by expert, at every number of rows a step may have, against a plain model of it: a row joins
+// the open slot of its expert or opens the next one. A row may take the routes of another, and words outside a launch stay.
+static std::string case_direct_rows_lanes(Glue& g) {
+    auto ints = [](Buf& b) { return reinterpret_cast<int32_t*>(b.bytes.data()); };
+    std::mt19937 rng(43);
+    for (uint32_t T : {5u, 6u, 7u, 8u, 16u, 24u, 32u, 40u, 48u, 56u, 64u}) {
+        const bool small = T <= 8;
+        const char* name = small ? T == 8 ? "direct_rows_plan8_from" : "direct_rows_plan7_from" : T == 16 || T == 32 || T == 64 ? "direct_rows_group_from" : "direct_rows_group56_from";
+        const uint32_t cap = small ? T : 8, S = small ? 8 * T : T == 24 ? 192 : std::min(8 * T, 320u);
+        // apart, alike, as many experts as there are, a bad ID, one row for all
+        for (int form = 0; form < 5; ++form) {
+            const uint32_t offset = small ? rng() % 32 : 0;
+            Buf ids(DATA_I32, {8, T}), from(DATA_I32, {32, T}), pos(DATA_I32, {8, T}), words(DATA_I32, {offset + S}), counts(DATA_I32, {S});
+            for (uint32_t t = 0; t < T; ++t) {
+                const uint32_t first = form == 2 ? 8 * t : rng();
+                for (uint32_t k = 0; k < 8; ++k) ints(ids)[8 * t + k] = form == 1 ? 3 * k : (first + k * (form == 2 ? 1 : 31)) % 256;
+                ints(from)[32 * t + 1] = form == 4 ? T : t % 3 == 2 ? t : t % 5 == 4 ? 1000 : 0;
+            }
+            if (form == 3) ints(ids)[0] = T % 2 ? 256 : -1;
+            for (Buf* b : {&pos, &words, &counts}) std::fill(b->bytes.begin(), b->bytes.end(), 0xa5);
+            std::string e = simulate(g, name, {&ids}, {&pos, &words, &counts, &from}, small ? std::vector<uint32_t>{offset} : std::vector<uint32_t>{}, nullptr, false, 1);
+            if (!e.empty()) return e;
+            const std::string where = " at " + std::to_string(T) + " rows, form " + std::to_string(form);
+            std::vector<int32_t> at(8 * T, -1), count(S, 0), word(offset + S, 0), open(256, -1);
+            std::fill(word.begin(), word.begin() + offset, int32_t(0xa5a5a5a5));
+            uint32_t used = 0;
+            if (form == 3) word[offset] = 0x1ffff;
+            else for (uint32_t t = 0; t < T; ++t) {
+                const int32_t f = ints(from)[32 * t + 1] - 1;
+                const uint32_t row = f >= 0 && f < int32_t(T) ? f : t;
+                for (uint32_t k = 0; k < 8; ++k) {
+                    const int32_t x = ints(ids)[8 * row + k];
+                    if (open[x] < 0 || count[open[x]] == int32_t(cap)) open[x] = used++;
+                    if (used > S) return "more slots than the lists hold" + where;
+                    const int32_t s = open[x];
+                    at[8 * t + k] = s * cap + count[s];
+                    word[offset + s] = x | ++count[s] << 16;
+                }
+            }
+            if (memcmp(at.data(), ints(pos), 32 * T)) return "wrong position" + where;
+            if (memcmp(count.data(), ints(counts), 4 * S)) return "wrong count" + where;
+            if (memcmp(word.data(), ints(words), 4 * (offset + S))) return "wrong word" + where;
+        }
+    }
+    return "";
+}
+
 // The activation of routed slots: every live row of every slot, whichever core's share it falls in, against the formula in double
 // precision; rows behind a slot's count stay as they are.
 static std::string case_direct_ik_act(Glue& g) {
@@ -6003,6 +6050,7 @@ static const Case CASES[] = {
     {"direct_gdn_block", case_direct_gdn_block},
     {"direct_gdn_block_replay", case_direct_gdn_block_replay},
     {"direct_rows_share", case_direct_rows_share},
+    {"direct_rows_lanes", case_direct_rows_lanes},
     {"direct_ik_act", case_direct_ik_act},
     {"direct_row_cat", case_direct_row_cat},
     {"direct_ids8", case_direct_ids8},

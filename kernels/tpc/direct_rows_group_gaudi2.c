@@ -4,6 +4,7 @@
 // Wider prompt tiles are grouped on every core (direct_rows_share_gaudi2.c).
 // -DDIRECT_GROUP_TRIM builds a T=64-only variant that reads packed `sp_rp_first`
 // (`cur0`) to skip routing padded tail rows [active_T..64) (writing pos = -1).
+// -DROWS_BY_8 takes the other multiples of eight rows below 64: 24, 40, 48 and 56.
 #define SLOT_ROWS 8
 #define MAX_SLOTS 320
 __local__ int OPEN[256];
@@ -29,11 +30,19 @@ void main(tensor rid, tensor pos, tensor compact_words, tensor scnt)
     const int raw_commit = valid_pack ? (int)(((unsigned int)first_raw >> 24) & 0x7Fu) : 0;
     const int active_T = (raw_commit > 0 && raw_commit <= T) ? raw_commit : T;
 #else
+#if defined(ROWS_BY_8)
+    if (T < 24 || T > 56 || T % 8 != 0 || T == 32) return;
+#else
     if (T != 16 && T != 32 && T != 64) return;
+#endif
     // TODO(rusty-bends-overhaul): the first slot for each of D experts
     // costs one assignment, each additional slot costs eight more.
     // D + floor((512-D)/8) <= 288. Round up to five 64-slot lists.
+#if defined(ROWS_BY_8)
+    const int S = T == 24 ? 192 : 320;
+#else
     const int S = T == 64 ? 320 : 8 * T;
+#endif
 #endif
 
     // TODO(rusty-bends-overhaul): Only IDs 0..255 enable a layer. Any other
