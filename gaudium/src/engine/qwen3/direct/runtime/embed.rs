@@ -3,7 +3,7 @@
 //! normed last layer of every row, and the host pools, cuts and normalizes the rows it needs.
 use super::*;
 use crate::{
-    engine::{direct_trace::host_part, embed as pack, EmbedOpts, EmbedReport},
+    engine::{direct_close::NOT_FINITE, direct_trace::host_part, embed as pack, EmbedOpts, EmbedReport},
     model_spec::PoolingType,
     vision::PreparedImage,
 };
@@ -58,6 +58,10 @@ impl Pool {
             }
             self.seen += 1;
         }
+    }
+    /// Whether every sum is a number.
+    fn finite(&self) -> bool {
+        self.sum.iter().all(|x| x.is_finite())
     }
     fn finish(mut self, opts: &EmbedOpts) -> Reply<Vec<f32>> {
         if self.seen != self.rows.len() || self.seen == 0 {
@@ -170,6 +174,10 @@ impl Runner<'_> {
             for ((&(at, _), mut pool), &i) in spans.iter().zip(pools.drain(..)).zip(&bin) {
                 let r = at + pool.rows.start - from..at + pool.rows.end - from;
                 pool.add(&rows[r.start * one..r.end * one]);
+                // (packed texts write no cache of a layer: nothing of them reaches another request)
+                if !pool.finite() {
+                    return Ok(Err(NOT_FINITE.into()));
+                }
                 match pool.finish(&job.opts) {
                     Ok(v) => vectors[i] = v,
                     Err(e) => return Ok(Err(e)),
@@ -206,6 +214,8 @@ impl Runner<'_> {
             host_part("reset", clock);
             let mut pool = Pool::new(kind, ids.len(), hidden);
             let mut odd = false;
+            // (a text that is cancelled leaves rows nobody looked at)
+            let doubt = std::mem::replace(&mut self.doubt, true);
             for (pos, n, w, pair) in tiles(ids.len(), self.layout.tall(), shown) {
                 if self.stopping(job, done)? {
                     return Ok(Err(pack::CANCELLED.into()));
@@ -232,6 +242,11 @@ impl Runner<'_> {
                 }
                 batches += if pair { 2 } else { 1 };
                 done += n;
+            }
+            self.doubt = doubt;
+            // (this one lies in the caches)
+            if !pool.finite() {
+                return Err(self.not_finite().into());
             }
             match pool.finish(&job.opts) {
                 Ok(v) => vectors[i] = v,

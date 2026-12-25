@@ -26,6 +26,8 @@ struct StepEngine {
     /// and a prefill time of `ttft_ms`, reporting both on the launch feed and the final report.
     cached_sim: Option<(u64, f64)>,
     live: LiveReporter,
+    /// Between a request leaving the line and its `Started`, in a batched engine.
+    taken: Option<Box<dyn Fn() + Send>>,
 }
 
 #[path = "ignore_eos_tests.rs"]
@@ -180,6 +182,9 @@ impl GenEngine for StepEngine {
                     FeedHead::Job { .. } => {}
                 }
                 let Some(mut job) = feed.take() else { break };
+                if let Some(f) = &self.taken {
+                    f();
+                }
                 (job.out)(LaneOut::Started {
                     lane: lanes.len(),
                     steps: true,
@@ -328,6 +333,16 @@ fn step_harness_with_cache(
 }
 
 fn install_step_engine(h: Harness, mode: Mode, k: u64, cached_sim: Option<(u64, f64)>) -> Harness {
+    install_step_engine_with(h, mode, k, cached_sim, None)
+}
+
+fn install_step_engine_with(
+    h: Harness,
+    mode: Mode,
+    k: u64,
+    cached_sim: Option<(u64, f64)>,
+    taken: Option<Box<dyn Fn() + Send>>,
+) -> Harness {
     let m = &h.state.models[0];
     let engine = StepEngine {
         spec: m.spec.clone(),
@@ -337,6 +352,7 @@ fn install_step_engine(h: Harness, mode: Mode, k: u64, cached_sim: Option<(u64, 
         batched: mode == Mode::LanesBatched,
         cached_sim,
         live: LiveReporter::in_memory("step-engine", "test", "test"),
+        taken,
     };
     h.state.slot.lock().unwrap().engine = Some(Box::new(engine));
     h
@@ -414,6 +430,43 @@ fn check_reply(label: &str, body: &str, k: u64) {
         aseq.chars().all(|c| c <= widest),
         "{label}: aseq {aseq:?} has a step wider than {k}"
     );
+}
+
+/// The stop of the server ends a waiting request in the very moment it gets its lane: it is refused, as if it
+/// had never left the line, also where the engine, which has not looked at its cancel, already writes. One
+/// that got its lane just before the stop is left alone, and is whole. With one choice and with two.
+#[test]
+fn a_stop_in_the_moment_a_request_gets_its_lane_refuses_it() {
+    for (stops, stream, n) in [(true, false, 1), (true, true, 1), (true, false, 2), (true, true, 2), (false, false, 1), (false, true, 2)] {
+        let h = lane_harness_family(2, ModelFamily::Qwen3);
+        let state = Arc::downgrade(&h.state);
+        let ended = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&ended);
+        let taken = move || {
+            let state = state.upgrade().unwrap();
+            let all: Vec<_> = state.cancels.lock().unwrap().values().cloned().collect();
+            assert_eq!(all.len(), 1);
+            assert!(stops || all[0].begins());
+            seen.lock().unwrap().push(all[0].end_by_stop(false));
+        };
+        let h = install_step_engine_with(h, Mode::LanesBatched, 1, None, Some(Box::new(taken)));
+        (0..n).for_each(|_| h.script(REPLY));
+        let ask = format!(r#"{{"stream":{stream},"max_tokens":400,"temperature":1,"n":{n},"messages":[{{"role":"user","content":"Hi"}}]}}"#);
+        let (status, raw) = h.post("/v1/chat/completions", &ask);
+        let what = format!("stops {stops}, stream {stream}, n {n}, {status}: {raw}");
+        // (every choice is a job of its own; the first one's stop ends them all, and the other may leave the
+        // line before it gets a lane)
+        let ended = ended.lock().unwrap();
+        assert_eq!(ended[0], stops.then_some(false), "{what}");
+        assert!(ended[1..].iter().all(Option::is_none) && (stops || ended.len() == n), "{what}");
+        assert_eq!(raw.contains(crate::server::fault_exit::STOPS), stops, "{what}");
+        // (with several choices the details repeat each one's reason)
+        let whole = raw.matches(r#""finish_reason":"stop""#).count();
+        assert_eq!(whole, if stops { 0 } else { n * n }, "{what}");
+        assert!(!raw.contains("cancelled"), "{what}");
+        assert_eq!(status, if stops && !stream { 503 } else { 200 }, "{what}");
+        assert!(h.state.cancels.lock().unwrap().is_empty() && h.state.lanes.oldest(0).is_none(), "{what}");
+    }
 }
 
 const CHAT: &str =

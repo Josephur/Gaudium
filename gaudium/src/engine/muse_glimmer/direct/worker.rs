@@ -1681,7 +1681,7 @@ mod tests {
         direct_owner::recv_weight_files(&mut r, &mut got).unwrap();
         assert!(matches!(got.precision, WeightPrecision::Bf16) && got.fp8_act.is_none() && got.kv_dtype == KvDtype::KvFp8);
         // the format of the weights and that of the values cross apart from each other
-        for precision in [WeightPrecision::Bf16, WeightPrecision::Fp8, WeightPrecision::Lbf16] {
+        for precision in [WeightPrecision::Bf16, WeightPrecision::Fp8, WeightPrecision::HybridMoeFp8, WeightPrecision::Fp8WoBf16, WeightPrecision::Lbf16] {
             for kv in [(KvDtype::KvBf16, None), (KvDtype::KvBf16, Some(false)), (KvDtype::KvBf16, Some(true)), (KvDtype::KvFp8, None)] {
                 direct_owner::send_weight_files(&mut w, &plain, precision, word(kv.0, kv.1)).unwrap();
                 w.flush().unwrap();

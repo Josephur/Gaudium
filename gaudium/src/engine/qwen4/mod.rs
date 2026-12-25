@@ -2569,7 +2569,7 @@ pub(in crate::engine::qwen4) fn resolve_q4_formats(
     let req = match cfg.precision {
         WeightPrecision::Auto => Q4PrecReq::Q4PrecAuto,
         WeightPrecision::Bf16 => Q4PrecReq::Q4PrecBf16,
-        WeightPrecision::Fp8 => Q4PrecReq::Q4PrecFp8,
+        WeightPrecision::Fp8 | WeightPrecision::Fp8WoBf16 => Q4PrecReq::Q4PrecFp8,
         WeightPrecision::HybridMoeFp8 => unreachable!("handled above"),
         WeightPrecision::Lbf16 => {
             return Err(
@@ -2627,9 +2627,13 @@ pub(in crate::engine::qwen4) fn resolve_q4_formats(
         }
         return Ok(BTreeMap::new());
     }
-    let (act, kept) = table_res
+    let (act, mut kept) = table_res
         .expect("q4_fp8_never_without_table guarantees table_res is Some(Ok)")
         .expect("q4_fp8_never_without_table guarantees table_res is Ok");
+    // TODO(rusty-bends-overhaul): beside what the table keeps, exactly the output matrix of every layer.
+    if cfg.precision == WeightPrecision::Fp8WoBf16 {
+        kept.extend(crate::engine::fp8_graph::output_sites(spec));
+    }
     spec.bf16_sites = kept;
     if cfg.verbose {
         eprintln!(
@@ -2890,6 +2894,9 @@ impl Qwen4Engine {
             return Err("Qwen4 prefill comparisons require Linux x86-64".into());
         }
         let (mut spec, cfg_text) = load_spec(cfg)?;
+        if cfg.precision == WeightPrecision::Fp8WoBf16 {
+            return Err("--precision fp8-wo-bf16 runs on Direct Qwen4 only (--q4-direct); use auto, bf16, fp8 or hybrid-moe-fp8 here".into());
+        }
         let fp8_act_table = resolve_q4_precision(cfg, &mut spec)?;
         // TODO(rusty-bends-overhaul): only an engine whose graphs keep the same sites in BF16 loads such a table.
         if let Some(site) = spec.bf16_sites.first() {

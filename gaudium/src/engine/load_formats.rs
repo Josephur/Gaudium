@@ -49,12 +49,14 @@ pub enum Weights {
     Bf16,
     Fp8,
     Fp8Experts,
+    /// FP8 with the attention output matrix in BF16.
+    Fp8WoBf16,
     Lbf16,
     LowBit,
 }
 
 impl Weights {
-    pub const ALL: [Self; 5] = [Self::Bf16, Self::Fp8, Self::Fp8Experts, Self::Lbf16, Self::LowBit];
+    pub const ALL: [Self; 6] = [Self::Bf16, Self::Fp8, Self::Fp8WoBf16, Self::Fp8Experts, Self::Lbf16, Self::LowBit];
 
     /// The format a load of `precision` runs; `None`: the checkpoint decides.
     pub fn of(precision: WeightPrecision) -> Option<Self> {
@@ -63,6 +65,7 @@ impl Weights {
             WeightPrecision::Bf16 => Some(Self::Bf16),
             WeightPrecision::Fp8 => Some(Self::Fp8),
             WeightPrecision::HybridMoeFp8 => Some(Self::Fp8Experts),
+            WeightPrecision::Fp8WoBf16 => Some(Self::Fp8WoBf16),
             WeightPrecision::Lbf16 => Some(Self::Lbf16),
         }
     }
@@ -73,6 +76,7 @@ impl Weights {
             Self::Bf16 => Some(WeightPrecision::Bf16),
             Self::Fp8 => Some(WeightPrecision::Fp8),
             Self::Fp8Experts => Some(WeightPrecision::HybridMoeFp8),
+            Self::Fp8WoBf16 => Some(WeightPrecision::Fp8WoBf16),
             Self::Lbf16 => Some(WeightPrecision::Lbf16),
             Self::LowBit => None,
         }
@@ -87,6 +91,7 @@ impl Weights {
             Self::Bf16 => "BF16",
             Self::Fp8 => "FP8",
             Self::Fp8Experts => "FP8 experts",
+            Self::Fp8WoBf16 => "FP8, attention output BF16",
             Self::Lbf16 => "LBF16",
             Self::LowBit => "Low-bit file",
         }
@@ -101,6 +106,7 @@ impl Weights {
             Self::Fp8 if shape.experts => "the matrices of the layers and the experts in FP8; embedding, output layer and norms stay BF16",
             Self::Fp8 => "the matrices of the layers in FP8; embedding, output layer and norms stay BF16",
             Self::Fp8Experts => "only the experts in FP8, everything else in BF16",
+            Self::Fp8WoBf16 => "as FP8, but the output matrix of the attention stays BF16",
             Self::Lbf16 => "BF16 packed without loss, about a quarter smaller",
             Self::LowBit => "2 to 8 bits, as a GGUF or AutoRound file has them",
         }
@@ -205,6 +211,8 @@ pub fn weights(shape: &Shape, format: Weights) -> Support {
         (Weights::Fp8, Inkling2) => NotYet(INKLING, "Only the experts can be FP8 so far, not the other matrices."),
         (Weights::Fp8, Qwen35Moe) if !matches!(shape.lanes, 0 | 1 | 2 | 4 | 8) => NotYet(ALL_FORMATS, "FP8 weights run on 1, 2, 4 or 8 slots only here so far."),
         (Weights::Fp8, Qwen3 | Qwen35Dense | Qwen35Moe | Qwen4Moe | MuseGlimmer | Gemma4) => Built,
+        (Weights::Fp8WoBf16, Qwen4Moe) => Built,
+        (Weights::Fp8WoBf16, _) => NotYet(ALL_FORMATS, "Keeping the attention output in BF16 is a choice of Qwen4 only so far."),
         (Weights::Fp8Experts, _) if !shape.experts => Never("This model has no experts."),
         (Weights::Fp8Experts, Qwen4Moe | Inkling2) => Built,
         (Weights::Fp8Experts, _) => NotYet(ALL_FORMATS, "Here the experts are FP8 only together with the other matrices."),

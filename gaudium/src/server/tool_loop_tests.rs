@@ -1068,13 +1068,45 @@ fn the_reply_id_cancels_the_loop_in_a_later_round() {
     // no third round, no further call; the reply ends where it was cancelled
     assert_eq!(h.prompts.lock().unwrap().len() - before, 2, "{body}");
     assert_eq!(tools_calls(&mcp).len(), 2);
-    assert!(body.contains(r#""stop_reason":"end_turn""#), "{body}");
+    assert!(body.contains(r#""stop_reason":"end_turn""#) && body.contains(r#""cut":"cancel""#), "{body}");
     // the reply's entry is gone once it ends
     let (_, ok) = h.post(
         "/v1/chat/completions/control",
         &format!(r#"{{"id":"{id}"}}"#),
     );
     assert_eq!(ok, r#"{"ok":false}"#);
+}
+
+/// Cut while the server's own calls run. Where only the client's call is left to do then, a stop of the server
+/// leaves the reply whole. Else it is cut, by hand always: nobody shall run the client's call.
+#[test]
+fn a_stop_between_the_calls_keeps_a_reply_that_is_whole() {
+    for (stop, two) in [(true, false), (false, false), (true, true), (false, true)] {
+        let mcp = McpServer::start();
+        let h = harness_with_proxy("127.0.0.1");
+        let one = |zone: &str| call_round(zone).split_once("Checking.").unwrap().1.to_string();
+        let client = "\n<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>";
+        h.script(&format!("{}{}{client}", call_round("VERYSLOW"), if two { one("UTC") } else { String::new() }));
+        let body = format!(r#"{{"max_tokens":4096,{},{MESSAGES_TOOLS},"messages":[{{"role":"user","content":"Time?"}}]}}"#, servers(&mcp.url()));
+        let (status, text) = thread::scope(|sc| {
+            let run = sc.spawn(|| h.post("/v1/messages", &body));
+            await_recipe_case("the slow call is out", || tools_calls(&mcp).len() == 1);
+            let entry = h.state.cancels.lock().unwrap().values().next().cloned().unwrap();
+            if stop {
+                assert_eq!(entry.end_by_stop(true), Some(true));
+            } else {
+                entry.cancel();
+            }
+            run.join().unwrap()
+        });
+        let what = format!("by a stop {stop}, two server calls {two}, {status}: {text}");
+        let r = json::parse_json(&text).unwrap();
+        assert_eq!(tools_calls(&mcp).len(), 1, "{what}");
+        let is_cut = two || !stop;
+        assert_eq!(s(&r, &["stop_reason"]), if is_cut { "max_tokens" } else { "tool_use" }, "{what}");
+        let cut = at(&r, &["gaudium"]).get("cut").and_then(JsonValue::as_str);
+        assert_eq!(cut, is_cut.then_some(if stop { "stop" } else { "cancel" }), "{what}");
+    }
 }
 
 #[test]
@@ -1290,6 +1322,28 @@ fn admission_refusals_of_a_streamed_request_stay_statuses() {
 fn a_client_gone_while_the_tools_are_listed_stops_the_discovery() {
     for stream in [true, false] {
         a_client_gone_while_listing(stream);
+    }
+}
+
+/// The server stops while the first page of the tool list is slow: the client is told so, as every other
+/// request that has not begun, and can try again.
+#[test]
+fn a_stop_while_the_tools_are_listed_is_no_fault_of_the_request() {
+    for stream in [true, false] {
+        let mcp = McpServer::start();
+        let h = harness_with_proxy("127.0.0.1");
+        let before = h.prompts.lock().unwrap().len();
+        let body = format!(
+            r#"{{"stream":{stream},"max_tokens":256,{},"messages":[{{"role":"user","content":"Time?"}}]}}"#,
+            servers(&mcp.url().replace("/mcp", "/slow-list"))
+        );
+        let mut c = send_raw(&h.state, "/v1/messages", &body);
+        await_recipe_case("the tools are listed", || tools_lists(&mcp) == 1);
+        let mut raw = String::new();
+        stops_replies(&h, 0, || c.read_to_string(&mut raw).unwrap());
+        assert!(raw.contains("the server is stopping") && !raw.contains("invalid_request_error"), "{raw}");
+        assert!(stream || raw.starts_with("HTTP/1.1 503") || raw.starts_with("HTTP/1.1 529"), "{raw}");
+        assert_eq!(h.prompts.lock().unwrap().len(), before, "a round ran for a request that was refused");
     }
 }
 

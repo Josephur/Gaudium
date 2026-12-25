@@ -5239,14 +5239,14 @@ fn a_request_the_card_refused_is_refused_before_it_reaches_the_card_again() {
     // The second time it doesn't reach the engine, whatever the settings of its reply and the API.
     for (path, extra) in [(chat, ""), (chat, ",\"temperature\":0.7,\"seed\":3"), (messages, "")] {
         let (status, body, asked) = ask(path, "Hot?", extra);
-        assert!(status == 422 && body.contains("invalid_request_error") && body.contains("refused this same request") && asked, "{status} {body}");
+        assert!(status == 422 && body.contains("invalid_request_error") && body.contains("because of this same request") && asked, "{status} {body}");
         assert!(!body.contains("Hot?"));
     }
     // Nor does the chat that goes on from it.
     let on = r#"{"messages":[{"role":"user","content":"Hot?"},{"role":"user","content":"Try again"}]}"#;
     assert_eq!(h.post(chat, on).0, 422);
     let (status, body, _) = ask(chat, "Hot?", ",\"stream\":true");
-    assert!(status == 200 && body.contains("refused this same request"), "{status} {body}");
+    assert!(status == 200 && body.contains("because of this same request"), "{status} {body}");
     assert_eq!(ran(), 1);
     // A longer message that begins the same runs, as another prompt does. Refused while it wrote, only the whole request is known.
     for other in ["Hot? Or cold?", "Cold?"] {
@@ -5265,6 +5265,25 @@ fn a_request_the_card_refused_is_refused_before_it_reaches_the_card_again() {
     assert!(matches!(ask(chat, "Why?", ""), (500, _, false)));
     h.script("Yes");
     assert_eq!(ask(chat, "Why?", "").0, 200);
+}
+
+/// The same where the engine saw the scores itself. One that a cancelled request may have broken comes once more.
+#[test]
+fn a_request_with_broken_scores_is_told_so_and_not_run_again() {
+    use crate::engine::direct_close::Failed;
+    let h = harness();
+    let ask = |content: &str| {
+        let body = format!("{{\"max_tokens\":9,\"messages\":[{{\"role\":\"user\",\"content\":\"{content}\"}}]}}");
+        let (status, body, head) = h.exchange_whole("POST", "/v1/chat/completions", "", &body);
+        (status, body, head.to_ascii_lowercase().contains("x-should-retry: false"))
+    };
+    for (content, doubt, then) in [("Hot?", false, 422), ("Cold?", true, 200)] {
+        h.tier.lock().unwrap().fail = Some(Failed::not_finite(doubt).to_string());
+        let (status, body, asked) = ask(content);
+        assert!(status == 500 && body.contains("the model's scores for this request are not finite") && asked, "{status} {body}");
+        h.script("Yes");
+        assert_eq!(ask(content).0, then);
+    }
 }
 
 /// What the card refused while the server read ahead is not read ahead again: that would cost a load.
@@ -5629,8 +5648,8 @@ fn a_stop_refuses_what_waits_and_every_endpoint_tells_a_cut_reply() {
             ("/v1/completions", r#""prompt":"hi""#, r#""finish_reason":"cancelled""#),
             ("/completion", r#""prompt":"hi""#, r#""stop_type":"none""#),
             ("/v1/responses", r#""input":"hi""#, r#""status":"cancelled""#),
-            // (its protocol has no word for it)
-            ("/v1/messages", turn, r#""stop_reason":"end_turn""#),
+            // (its protocol has no word for it: as a reply that ran out of tokens)
+            ("/v1/messages", turn, r#""stop_reason":"max_tokens""#),
         ] {
             let limit = if path == "/v1/responses" { "max_output_tokens" } else { "max_tokens" };
             for stream in [false, true] {
@@ -5664,7 +5683,7 @@ fn a_stop_refuses_what_waits_and_every_endpoint_tells_a_cut_reply() {
                 thread::sleep(Duration::from_millis(150));
                 let raw = stops_replies(&h, 16, || said(runs));
                 let flat = raw.replace("\": ", "\":");
-                assert!(raw.contains("HTTP/1.1 200") && flat.contains(cut) && !raw.contains("the server is stopping"), "{what}: {raw}");
+                assert!(raw.contains("HTTP/1.1 200") && flat.contains(cut) && flat.contains(r#""cut":"stop""#) && !raw.contains("the server is stopping"), "{what}: {raw}");
                 await_recipe_case(&what, || entries(&h) == 0);
             }
         }
@@ -8606,7 +8625,51 @@ fn a_cancel_stops_every_choice() {
             );
         }
         assert_eq!(s(&r, &["choices", "1", "message", "content"]), "", "the second never ran a token");
+        assert_eq!(s(&r, &["gaudium", "cut"]), "cancel", "{}", r.dump());
     });
+    h.script("</think>\n\nwhole");
+    assert!(at(&h.chat("").1, &["gaudium"]).get("cut").is_none(), "a whole reply is not cut");
+}
+
+/// The Messages API has no word for a cut reply: one that a stop of the server cut is unfinished, one that was
+/// cancelled by hand is over, unless it holds calls, which nobody shall run then. On one lane and two.
+#[test]
+fn a_cut_messages_reply_says_what_its_client_should_do() {
+    let call = "</think>\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>";
+    for (stop, calls, says) in [(true, false, "max_tokens"), (true, true, "max_tokens"), (false, true, "max_tokens"), (false, false, "end_turn")] {
+        for lanes in [1, 2] {
+            let what = format!("by a stop {stop}, with calls {calls}, lanes {lanes}");
+            let mut h = harness();
+            Arc::get_mut(&mut h.state).unwrap().models[0].lanes = lanes;
+            let begins = if calls { call } else { "</think>\n\nabc" };
+            h.script(&format!("{begins}\ndefghijklmnopqrstuvwxyz"));
+            h.hold_after(h.state.models[0].tokenizer.encode(begins, true).len() + 3);
+            let body = format!(r#"{{"max_tokens":256,{MESSAGES_TOOLS},"messages":[{{"role":"user","content":"Hi"}}]}}"#);
+            let (status, text) = thread::scope(|sc| {
+                let run = sc.spawn(|| h.post("/v1/messages", &body));
+                let id = h.held_request();
+                // (with lanes the engine may write before the request has noted that it runs: a stop refuses it then)
+                await_recipe_case("the reply runs", || h.state.cancels.lock().unwrap().values().any(|e| e.runs.load(Ordering::SeqCst)));
+                if stop {
+                    stops_replies(&h, 16, || {
+                        await_recipe_case(&what, || h.state.cancels.lock().unwrap().values().any(|e| e.ended_by_stop()));
+                        h.release();
+                        run.join().unwrap()
+                    })
+                } else {
+                    let (_, ok) = h.post("/v1/chat/completions/control", &format!(r#"{{"id":{}}}"#, jq(&id)));
+                    assert!(ok.contains("true"), "{what}: {ok}");
+                    h.release();
+                    run.join().unwrap()
+                }
+            });
+            assert_eq!(status, 200, "{what}: {text}");
+            let r = json::parse_json(&text).unwrap();
+            assert_eq!(text.contains(r#""tool_use""#), calls, "{what}: {text}");
+            assert_eq!(s(&r, &["stop_reason"]), says, "{what}: {text}");
+            assert_eq!(s(&r, &["gaudium", "cut"]), if stop { "stop" } else { "cancel" }, "{what}: {text}");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -13,7 +13,7 @@ use super::{
     Result,
 };
 use super::{Ask, Event, Load, Prepared, Request};
-use crate::engine::direct_batch_pick::{NOT_FINITE, NO_PICK};
+use crate::engine::direct_batch_pick::NO_PICK;
 use crate::engine::direct_batch_worker::Serve;
 use crate::engine::direct_row_list;
 use crate::engine::direct_close::{keep_closed, Failed, Left};
@@ -206,6 +206,9 @@ pub(super) struct Runner<'a> {
     /// The word last written to [`VALID_ROWS`], if it is known.
     valid: Option<u32>,
     cache: Option<super::reuse::Reuse>,
+    /// A request since the load ended without its last step's scores having been looked at, as one that was
+    /// cancelled may.
+    doubt: bool,
     // (verified rows, parity) -> full and shortlisted proposal heads.
     readouts: BTreeMap<(u32, bool), DraftHeads>,
     /// The images of the request under way (of the lane whose tile runs).
@@ -1319,6 +1322,12 @@ impl Runner<'_> {
         Ok(())
     }
 
+    /// The step is over, and its scores are not finite. The long K/V caches stay as they are between two
+    /// requests, and the steps read them in whole chunks: the model closes.
+    pub(super) fn not_finite(&self) -> Failed {
+        Failed::not_finite(self.doubt)
+    }
+
     /// Row `index` of the last launch of `w` rows. `None`: its scores are not finite.
     // TODO(rusty-bends-overhaul): the row index and byte extent must be
     // inside this launch, even when the backing arena holds more rows.
@@ -2268,6 +2277,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             halves,
             valid: None,
             cache,
+            doubt: false,
             images: None,
             rope_rows: crate::engine::rope::RopeRows::loaded(layout.program()),
             observer,
@@ -2372,11 +2382,15 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
                 },
             );
             let mut result = runner.request(&load, encoder.as_mut().map(|e| (e, &mut kept)), request, taps.as_deref_mut());
+            runner.doubt |= !matches!(&result, Ok(Event::Done(r, ..)) if !r.stopped_by_cancel);
             let steer_dirty = runner.steer_is_dirty();
             if let Some(cache) = runner.cache.as_mut() {
                 // a cancelled pass keeps its drained rows unless steering changed mid-request
                 let keep = matches!(result, Ok(Event::Done(..))) && !steer_dirty;
                 cache.close(keep);
+                if matches!(&result, Ok(Event::Done(r, ..)) if r.stopped_by_cancel && r.generated_tokens.is_empty()) {
+                    cache.unscored();
+                }
                 if let Ok(Event::Done(_, _, prefix)) = &mut result {
                     *prefix = cache.stats();
                 }
@@ -3066,6 +3080,11 @@ impl Runner<'_> {
                 } else {
                     vec![]
                 };
+                // TODO(rusty-bends-overhaul): no request ends as done or cancelled behind a step in which the host
+                // found such a row, also one behind a proposal that was turned down.
+                if !unfounded.is_empty() {
+                    return Err(self.not_finite().into());
+                }
                 for i in first..covered {
                     if cancelled() {
                         report.stopped_by_cancel = true;
@@ -3073,9 +3092,6 @@ impl Runner<'_> {
                     }
                     if i > first && votes[i - 1] != ids[i] {
                         break;
-                    }
-                    if unfounded.contains(&i) {
-                        return Ok(Event::Rejected(NOT_FINITE.into()));
                     }
                     // (a row without a finite score is refused below)
                     let chosen = match listed.filter(|_| votes[i] as i32 != NO_PICK) {
@@ -3088,9 +3104,8 @@ impl Runner<'_> {
                     };
                     let mut logits = if needs_logits && chosen.is_none() {
                         let row = if prefill { self.logits(1, 0)? } else { self.logits(t, i)? };
-                        // The step is over: only this request ends, and the prompts kept of it go.
                         let Some(row) = row else {
-                            return Ok(Event::Rejected(NOT_FINITE.into()));
+                            return Err(self.not_finite().into());
                         };
                         row
                     } else {

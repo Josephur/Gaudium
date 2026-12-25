@@ -62,6 +62,8 @@ pub(super) struct RunFacts {
     pub fp8_weights: bool,
     /// Routed MoE experts run as FP8 (set for both `--precision fp8` and `--precision hybrid-moe-fp8`).
     pub fp8_moe_experts: bool,
+    /// With FP8 weights: the attention output matrix stays BF16 (`--precision fp8-wo-bf16`).
+    pub wo_bf16: bool,
     /// Dense projection / MLP matrices run in lossless compressed BF16 (`--precision lbf16`).
     pub lbf16_weights: bool,
     /// The readout matrix's precision (`--lm-head`; BF16 unless asked for).
@@ -94,6 +96,9 @@ pub(super) fn run_spec(spec: &ModelSpec, facts: &RunFacts) -> ModelSpec {
     let mut s = spec.clone();
     s.fp8_weights = facts.fp8_weights;
     s.fp8_moe_experts = facts.fp8_moe_experts;
+    if facts.wo_bf16 {
+        s.bf16_sites = crate::engine::fp8_graph::output_sites(spec).collect();
+    }
     s.lbf16_weights = facts.lbf16_weights;
     s.lm_head = facts.lm_head;
     s.moe_routed = facts.moe_routed;
@@ -260,9 +265,11 @@ pub(super) fn dtype_label(d: SynDataType) -> &'static str {
     }
 }
 
-/// The engine's run precision as one lower-case token (`fp8`, `hybrid-moe-fp8`, `lbf16`, `bf16`).
+/// The engine's run precision as one lower-case token (`fp8`, `fp8-wo-bf16`, `hybrid-moe-fp8`, `lbf16`, `bf16`).
 pub(super) fn precision_word(facts: &RunFacts) -> &'static str {
-    if facts.fp8_weights {
+    if facts.wo_bf16 {
+        "fp8-wo-bf16"
+    } else if facts.fp8_weights {
         "fp8"
     } else if facts.fp8_moe_experts {
         "hybrid-moe-fp8"
@@ -336,6 +343,9 @@ fn precision_json(spec: &ModelSpec, facts: &RunFacts, dt: Option<&StepDtypes>) -
     };
     if spec.fp8_quantized && !facts.fp8_weights && !facts.fp8_moe_experts && !facts.lbf16_weights {
         weights.push_str(" (FP8 checkpoint dequantised at load)");
+    }
+    if facts.wo_bf16 {
+        weights.push_str(", BF16 attention output");
     }
     let mut out = format!("{{\"weights\":{}", jq(&weights));
     // StepDtypes samples the key tensor (none: no full attention). A family whose graphs are not described
@@ -921,6 +931,7 @@ mod tests {
             from_engine: true,
             fp8_weights: true,
             fp8_moe_experts: false,
+            wo_bf16: false,
             lbf16_weights: false,
             lm_head: Default::default(),
             moe_routed: false,
@@ -978,6 +989,7 @@ mod tests {
             from_engine: false,
             fp8_weights: false,
             fp8_moe_experts: false,
+            wo_bf16: false,
             lbf16_weights: false,
             lm_head: Default::default(),
             moe_routed: false,
@@ -1050,6 +1062,7 @@ mod tests {
             from_engine: true,
             fp8_weights: false,
             fp8_moe_experts: true,
+            wo_bf16: false,
             lbf16_weights: false,
             lm_head: crate::engine::lm_head::LmHeadPrecision::Fp8,
             moe_routed: true,
@@ -1061,6 +1074,9 @@ mod tests {
             hbm_bytes: None,
         };
         assert_eq!(precision_word(&hybrid), "hybrid-moe-fp8");
+        let kept = RunFacts { fp8_weights: true, wo_bf16: true, ..hybrid.clone() };
+        assert_eq!(precision_word(&kept), "fp8-wo-bf16");
+        assert!(precision_json(&spec, &kept, None).contains(", BF16 attention output"));
         let vh = json::parse_json(&model_desc_json("q4", "q4", &spec_b, 4096, &hybrid, None)).unwrap();
         assert_eq!(
             vh.get("precision").and_then(|p| p.get("weights")).and_then(|x| x.as_str()),
@@ -1072,6 +1088,7 @@ mod tests {
             from_engine: true,
             fp8_weights: false,
             fp8_moe_experts: false,
+            wo_bf16: false,
             lbf16_weights: true,
             lm_head: Default::default(),
             moe_routed: false,

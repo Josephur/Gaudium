@@ -117,7 +117,9 @@ pub(super) struct RoundEnd {
     /// never finished it.
     pub repaired: bool,
     /// The round's `timings` and `gaudium` fields (`,"key":value` text).
-    pub extra: String,
+    pub timings: String,
+    /// The `gaudium` object, not empty.
+    pub details: String,
     /// Writing the stream to the client failed.
     pub write_failed: bool,
 }
@@ -359,6 +361,8 @@ pub(super) fn run_messages(
         Ok(c) => c,
         Err(e) => {
             let sink = rounds.sink.as_ref();
+            // (a client tries a 503 again, a 400 not)
+            let e = if cancel.ended_by_stop() { Refused { status: 503, kind: "server_error", message: super::fault_exit::STOPS.into() } } else { e };
             super::refuse(api, stream, sink, e.status, e.kind, &e.message);
             return;
         }
@@ -461,7 +465,7 @@ fn run_loop(
             rounds.fusion_admission,
             Some(&mut rounds),
         );
-        let Some(end) = rounds.end.take() else {
+        let Some(mut end) = rounds.end.take() else {
             return; // the round answered the request itself (an error)
         };
         done += 1;
@@ -494,7 +498,7 @@ fn run_loop(
         let mut stop_sequence = String::new();
         let stop = if !sv_runs(next) {
             stop_sequence = end.stop_sequence.clone();
-            stop_reason_name(end.end, !end.calls.is_empty())
+            stop_reason_name(end.end, !end.calls.is_empty(), cancel.ended_by_stop())
         } else {
             // a call the parser closed at the end of generation never runs, and does not count
             // against the request's calls
@@ -502,6 +506,7 @@ fn run_loop(
             let take = sv_calls_take(calls_run, whole as u64, BOUNDS.calls);
             calls_run += take;
             let (mut calls, mut results) = (Vec::new(), Vec::new());
+            let mut left_out = false; // (a call did not run because the reply was cut)
             for (i, &(k, c)) in server.iter().enumerate() {
                 if write_failed {
                     return; // the client is gone: no further call is sent anywhere
@@ -520,6 +525,7 @@ fn run_loop(
                         "not run: the end of generation cut the call off before it was complete",
                     ),
                     (_, false) if cancelled => {
+                        left_out = true;
                         ToolOutput::error("not run: the request was cancelled")
                     }
                     (_, false) => ToolOutput::error(format!(
@@ -564,9 +570,12 @@ fn run_loop(
                 }
                 continue;
             }
-            if cancelled {
+            // (a stop of the server leaves a reply whole where only the client's calls are left to do; a cancel
+            // by hand holds there too)
+            if cancelled && (left_out || !sv_waits_client(next) || !cancel.ended_by_stop()) {
                 // cancelled between the round's calls or after them: the reply ends here
-                stop_reason_name(GenEnd::GeCancelled, !client_calls.is_empty())
+                end.details.insert_str(1, &format!("\"cut\":\"{}\",", cancel.cut_by()));
+                stop_reason_name(GenEnd::GeCancelled, !client_calls.is_empty(), cancel.ended_by_stop())
             } else if sv_budget_spent(next, limit.is_some(), left) {
                 "max_tokens" // the request's output limit is spent over the rounds
             } else if sv_waits_client(next) {
@@ -577,8 +586,8 @@ fn run_loop(
         };
         let usage = anthropic::usage_json_parts(input, cached, output);
         let extra = format!(
-            "{},\"gaudium_tool_loop\":{{\"rounds\":{done},\"server_calls\":{calls_run}}}",
-            end.extra
+            ",\"timings\":{},\"gaudium\":{},\"gaudium_tool_loop\":{{\"rounds\":{done},\"server_calls\":{calls_run}}}",
+            end.timings, end.details
         );
         if let Some(s) = &sink {
             if !write_failed {

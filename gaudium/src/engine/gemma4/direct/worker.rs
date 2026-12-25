@@ -12,7 +12,7 @@ use super::draft::Drafted;
 use super::image::Placed;
 use super::reuse::{disk, snapshots, INTERVAL};
 use super::runtime::{report, Beside, Resident, Tapping};
-use crate::engine::direct_batch_pick::{take_rows, Block, HostRows, Lane, StepRows, Stopped, Taken};
+use crate::engine::direct_batch_pick::{take_rows, Block, HostRows, Lane, StepRows, Taken};
 use crate::engine::direct_batch_worker::{
     self, request_widths, BatchLaneAdmit, BatchLaneServer, BatchLaneStepResult, Environment, Features, LaneServer, Reply, Stepped, WorkerProfile,
 };
@@ -434,6 +434,7 @@ impl LaneServer for Server {
         if cancels.contains(&0) {
             self.steer_auto_probe = None;
             if let Some(lane) = self.lane.take() {
+                self.kept.cancelled();
                 if lane.pos < lane.prompt.len() {
                     if crate::engine::direct_steer::prompt_may_store(self.resident.steer_is_dirty()) {
                         // Keep what was read for the request that asks again.
@@ -607,7 +608,7 @@ impl LaneServer for Server {
         let first = lane.first_tok_at.is_none();
         let block = Block { at, drafts: &drafts, vocab: self.vocab, limit: self.ctx, eos: &self.eos };
         r.lister.stale();
-        let taken = take_rows(0, lane, block, &mut Readout { r: &mut *r, lease: &owner.lease, step: step.as_ref() }, &mut host).map_err(|e| e.at("Gemma 4 Direct"))?;
+        let taken = take_rows(0, lane, block, &mut Readout { r: &mut *r, lease: &owner.lease, step: step.as_ref() }, &mut host).and_then(|t| t.sound(self.kept.doubt())).map_err(|e| e.at("Gemma 4 Direct"))?;
         if first && !taken.tokens.is_empty() {
             r.tap_prefilled(lane.prompt.len(), lane.auxiliary.plan.resume);
         }
@@ -633,14 +634,7 @@ impl LaneServer for Server {
         if eos || full || stopped.is_some() {
             let lane = self.lane.take().ok_or("inactive lane")?;
             let report = self.finish(lane, eos, stopped.is_some())?;
-            match stopped {
-                Some(Stopped::Refused(why)) => {
-                    // Nothing of the request is gone on from.
-                    self.kept.failed();
-                    refused.push((0, why.into()));
-                }
-                _ => dones.push((0, report)),
-            }
+            dones.push((0, report));
         }
         self.owner.completed();
         Ok(BatchLaneStepResult { tokens, dones, refused, steer_verdicts, ..Default::default() })

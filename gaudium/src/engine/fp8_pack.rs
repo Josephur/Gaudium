@@ -1612,6 +1612,10 @@ pub(crate) fn resolve_precision(
                 "--precision lbf16 is currently only wired for Direct Muse Glimmer (not {:?}); use auto, bf16, or fp8",
                 spec.family
             ),
+            crate::engine::fp8_graph::WeightPrecision::Fp8WoBf16 => format!(
+                "--precision fp8-wo-bf16 runs on Direct Qwen4 only (not {:?}); use auto, bf16, or fp8",
+                spec.family
+            ),
             _ => format!(
                 "--precision hybrid-moe-fp8 is currently only wired for Qwen4-MoE (not {:?}); use auto, bf16, or fp8",
                 spec.family
@@ -2599,25 +2603,30 @@ mod tests {
     }
 
     #[test]
-    fn resolve_precision_refuses_hybrid_moe_fp8_on_all_unwired_families() {
+    fn resolve_precision_refuses_the_formats_of_qwen4_on_all_unwired_families() {
         use crate::model_spec::ModelFamily;
         let mut cfg = Qwen3Config::new(PathBuf::new(), PathBuf::new());
-        cfg.precision = crate::engine::fp8_graph::WeightPrecision::HybridMoeFp8;
-        for family in [
-            ModelFamily::Qwen3,
-            ModelFamily::Qwen3Moe,
-            ModelFamily::Qwen35Dense,
-            ModelFamily::Qwen35Moe,
-            ModelFamily::Gemma4,
-            ModelFamily::Gemma4Assistant,
+        for (precision, word) in [
+            (crate::engine::fp8_graph::WeightPrecision::HybridMoeFp8, "hybrid-moe-fp8"),
+            (crate::engine::fp8_graph::WeightPrecision::Fp8WoBf16, "fp8-wo-bf16"),
         ] {
-            let mut spec = tiny_moe_spec();
-            spec.family = family;
-            let err = resolve_precision(&cfg, &mut spec).unwrap_err();
-            assert!(
-                err.contains("hybrid-moe-fp8") && err.contains(&format!("{family:?}")),
-                "{family:?}: {err}"
-            );
+            cfg.precision = precision;
+            for family in [
+                ModelFamily::Qwen3,
+                ModelFamily::Qwen3Moe,
+                ModelFamily::Qwen35Dense,
+                ModelFamily::Qwen35Moe,
+                ModelFamily::Gemma4,
+                ModelFamily::Gemma4Assistant,
+            ] {
+                let mut spec = tiny_moe_spec();
+                spec.family = family;
+                let err = resolve_precision(&cfg, &mut spec).unwrap_err();
+                assert!(
+                    err.contains(word) && err.contains(&format!("{family:?}")),
+                    "{family:?}: {err}"
+                );
+            }
         }
     }
 

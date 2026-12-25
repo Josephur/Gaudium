@@ -339,9 +339,9 @@ impl<T, A> Lane<T, A> {
     }
 }
 
-/// The scores of a finished row are not finite. The step is over and the card at rest, so only the request
-/// ends, and nothing it wrote is gone on from.
-pub(super) const NOT_FINITE: &str = "the model's scores for this request are not finite";
+/// The scores of a finished row are not finite. The step is over and the card at rest: the request ends, and
+/// an engine that cannot clear what it wrote closes ([`Failed::not_finite`]).
+pub(super) use super::direct_close::NOT_FINITE;
 
 /// What the card's arg-max names when any score of a row is not finite. It is a token too, so a row it is
 /// named for is read.
@@ -612,6 +612,15 @@ pub(super) struct Taken {
     pub own: bool,
 }
 
+impl Taken {
+    /// Of an engine that does not clear its caches between two requests: scores that are not finite close the
+    /// model. `doubt`: [`Failed::not_finite`]'s.
+    // TODO(rusty-bends-overhaul): what comes back never stands for such scores.
+    pub(super) fn sound(self, doubt: bool) -> Result<Self, Failed> {
+        if matches!(self.stopped, Some(Stopped::Refused(_))) { Err(Failed::not_finite(doubt)) } else { Ok(self) }
+    }
+}
+
 /// Takes the tokens of a step for lane `i`, row by row: each is the pick a plain step makes at that
 /// position, and the next row counts only where the pick is the draft it embeds.
 // TODO(rusty-bends-overhaul): row i's token is taken only when the tokens of the rows before it are
@@ -791,6 +800,9 @@ mod tests {
             let step = Block { at: 4, drafts: &[1, 2], vocab: 6, limit: 100, eos: &[] };
             let t = take_rows(0, &mut l, step, &mut Card(bad), &mut HostRows::default()).unwrap();
             assert_eq!(t.tokens, [1, 2, 3][..bad.min(3)]);
+            let sound = Taken { stopped: t.stopped, ..Taken::default() }.sound(false);
+            assert_eq!((sound.is_ok(), sound.err().map(|e| e.closed_as_usual().is_ok())), (bad >= 3, (bad < 3).then_some(true)));
+            let t = Taken { stopped: (bad < 3).then_some(Stopped::Refused(NOT_FINITE)), ..t };
             assert_eq!((t.stopped, l.generated), ((bad < 3).then_some(Stopped::Refused(NOT_FINITE)), t.tokens));
         }
     }

@@ -707,6 +707,8 @@ pub(super) fn handle_embeddings(state: &Arc<AppState>, req: &HttpRequest, stream
             write_json(stream, 200, &body);
         }
         Ok(Err(why)) => {
+            // (the same text again may cost one more load of the few a server allows)
+            stream.no_retry(crate::engine::direct_close::costs_a_load(&why));
             write_error(stream, 500, "server_error", &why);
         }
         Err(_) => {

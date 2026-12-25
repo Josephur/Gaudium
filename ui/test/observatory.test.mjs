@@ -134,6 +134,7 @@ test('any dense model is shown by the kind its frames name, with the rows its re
 test('a routed step of several drafted rows is a frame, at either precision of its experts', () => {
   const f = {...moe.frames[0], kind:'routed', model:'Qwen4-35B-A3B-FP8', rows:8, committed:5, precision:'HYBRID-MOE-FP8'};
   assert.deepEqual(frame(f), f);
+  assert.equal(frame({...f, precision:'FP8-WO-BF16'}).precision, 'FP8-WO-BF16');
   assert.equal(layerCounts([frame(f)], 0).sampled, 1);
   assert.throws(() => frame({...f, sampled_rows:1}));
 });

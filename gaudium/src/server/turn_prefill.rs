@@ -489,11 +489,10 @@ pub(super) fn run(state: &AppState) {
             Ok(None) => {}
             Err(e) => {
                 eprintln!("[turn-prefill] {id}: {e}");
-                if crate::engine::direct_close::tells_refused_route(&e) {
-                    // (nothing else was at work)
+                if crate::engine::direct_close::tells_broken_scores(&e) && !crate::engine::direct_close::tells_of_another(&e) {
                     let list = &state.refused_prompts;
                     let last = ids.len().saturating_sub(1)..ids.len();
-                    list.note(&list.begin(u64::MAX, chat.idx, false), &known, refused_prompts::How { last, step: crate::engine::direct_close::refused_rows(&e), replied: false, fixed: true });
+                    list.note(&list.begin(u64::MAX, chat.idx, false), &known, refused_prompts::How { last, step: crate::engine::direct_close::refused_rows(&e), replied: false, fixed: true, own: crate::engine::direct_close::tells_own_scores(&e), doubt: crate::engine::direct_close::tells_of_doubt(&e) });
                 }
                 gen_err = Some(e);
             }

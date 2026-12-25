@@ -10,7 +10,7 @@ use super::super::vision::{
     Front, GlimmerVision,
 };
 use super::layout::{Drafter, Formats, WeightMode};
-use crate::engine::direct_close::{end_owner, keep_closed, owner_ended, Teardown};
+use crate::engine::direct_close::{end_owner, keep_closed, owner_ended, Failed, Teardown};
 use crate::engine::direct_feed::Launch;
 use crate::engine::direct_load::packing::load_threads;
 use super::runtime::EmbedRows;
@@ -1550,15 +1550,19 @@ fn owner_loop(
         // The request's last records are handed over before it is answered.
         let served = match (served, resident.tap_end()) {
             (Ok(_), Err(e)) => Err(Fail::Device(format!("Direct taps: {e}"))),
-            // (its launch is over: the request ends, and nothing it wrote is gone on from)
-            (Err(Fail::Device(e)), Ok(_)) if req.pick.unreadable() => {
-                kept.failed();
-                Err(Fail::Refused(e))
-            }
+            // (its launch is over)
+            (Err(Fail::Device(e)), Ok(_)) if req.pick.unreadable() => Err(Fail::Refused(e)),
             (served, _) => served,
         };
         match served {
             Ok(mut report) => {
+                if report.stopped_by_cancel {
+                    // (a reply may end behind a step whose scores nobody read)
+                    kept.cancelled();
+                    if report.generated_tokens.is_empty() {
+                        kept.unscored();
+                    }
+                }
                 if load.fp8.is_some() {
                     report.method = report.method.replace("BF16", "FP8-dense");
                 } else if load.lbf16 {
@@ -1572,12 +1576,18 @@ fn owner_loop(
                 let _ = req.reply.send(Ok(Event::Done(Box::new(report))));
             }
             Err(Fail::Refused(e)) => {
+                // The caches stay as they are between two requests, and blocks read them in whole chunks.
+                eprintln!("[gaudium] Muse Glimmer Direct: {e}");
                 live.end_request_with("error");
-                let _ = req.reply.send(Ok(Event::Rejected(e)));
+                let failed = Failed::not_finite(kept.doubt());
+                let _ = req.reply.send(Err(failed.to_string()));
+                end_owner(&load.teardown, failed);
+                break;
             }
             Err(Fail::Host(e)) => {
                 // Every launch is synchronous: nothing is in flight and the
                 // next request prefills from position 0. The engine stays up.
+                kept.cancelled();
                 live.end_request_with("error");
                 let _ = req
                     .reply

@@ -240,7 +240,7 @@ impl Run {
         if text(v, "schema")? != SCHEMA
             || text(v, "backend")? != "direct"
             || number(v, "arc")? != 49
-            || !matches!(precision, "FP8" | "HYBRID-MOE-FP8" | "BF16" | "LBF16")
+            || !matches!(precision, "FP8" | "FP8-WO-BF16" | "HYBRID-MOE-FP8" | "BF16" | "LBF16")
             || model.is_empty()
             || !(1..=64).contains(&layers)
             || layer.is_some_and(|n| n >= layers as usize)
@@ -876,6 +876,8 @@ mod tests {
             let r = &v.get("runs").unwrap().as_array().unwrap()[0];
             assert_eq!((number(r, "rows"), number(r, "committed")), (Ok(rows as u64), Ok(2)));
         }
+        assert!(run(&of(ok, &[("precision", name("FP8-WO-BF16"))], &[]), None).is_ok());
+        assert!(run(&of(ok, &[("precision", name("FP8-WO"))], &[]), None).is_err());
         assert!(run(&of(ok, &[("rows", Value::Int(65))], &[]), None).is_err());
         assert!(run(&of(ok, &[kind("dense")], &[]), None).is_err(), "routes in a dense frame");
         assert!(run(&of(ok, &[kind("other")], &[]), None).is_err());

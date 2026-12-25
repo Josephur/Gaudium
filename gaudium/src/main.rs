@@ -856,7 +856,12 @@ fn print_usage() {
          \x20                       BF16 checkpoint is quantised at load per output channel; give\n\
          \x20                       its activation-scale table with --fp8-act), hybrid-moe-fp8\n\
          \x20                       (alias moe-fp8; Qwen4-MoE only: BF16 dense projections and\n\
-         \x20                       shared MLP with FP8 routed experts; refused on other families)\n\
+         \x20                       shared MLP with FP8 routed experts; refused on other families),\n\
+         \x20                       fp8-wo-bf16 (Direct Qwen4 only: fp8 with the attention output\n\
+         \x20                       matrix of every layer in BF16. On one lane closer to the\n\
+         \x20                       32-bit model than fp8, KL -13.4 % on 118 texts, but not on\n\
+         \x20                       tables; steps 1.5 % and prompts of 32,600 tokens 2.4 %\n\
+         \x20                       slower, 0.32 GiB more; limits in docs/quality.md)\n\
          \x20                       or lbf16 (opt-in lossless BF16 compression, 1-lane Direct\n\
          \x20                       Muse Glimmer only: ~10.9 GiB less card memory, bit-exact\n\
          \x20                       tokens, 0.73-0.77x decode and 0.71-0.83x prefill speed of\n\
@@ -2160,7 +2165,12 @@ fn print_usage() {
          \x20                       FP8 is a precision of its own: its K=0 stream is not the BF16 one),\n\
          \x20                       hybrid-moe-fp8 (alias moe-fp8; Qwen4-MoE only: BF16 dense\n\
          \x20                       projections, hyper-connections, PLE and shared MLP with FP8 routed\n\
-         \x20                       experts; refused on other families and with --fp8-calibrate), or\n\
+         \x20                       experts; refused on other families and with --fp8-calibrate),\n\
+         \x20                       fp8-wo-bf16 (Direct Qwen4 only: fp8 with the attention output\n\
+         \x20                       matrix of every layer in BF16. On one lane closer to the\n\
+         \x20                       32-bit model than fp8, KL -13.4 % on 118 texts, but not on\n\
+         \x20                       tables; steps 1.5 % and prompts of 32,600 tokens 2.4 %\n\
+         \x20                       slower, 0.32 GiB more; limits in docs/quality.md), or\n\
          \x20                       lbf16 (opt-in lossless BF16 weight compression, 1-lane Direct\n\
          \x20                       Muse Glimmer only: ~10.9 GiB less card memory, bit-exact BF16\n\
          \x20                       tokens, 0.73-0.77x decode and 0.71-0.83x prefill speed of raw\n\
@@ -2748,7 +2758,7 @@ fn check_direct_options(
             | "--q4-save-readout" | "--profile-steps")
     });
     let images = ["--image", "--image-raw", "--vision-max-patches"];
-    let fp8 = matches!(precision, WeightPrecision::Fp8 | WeightPrecision::HybridMoeFp8);
+    let fp8 = precision.converts();
     if let Some(name) = diagnostic.filter(|_| fp8 || ctx != KV_CHUNK || flags.iter().any(|f| images.contains(f))) {
         return Err(format!("{name} runs the diagnostic engine that reads one row a step: BF16 text at context {KV_CHUNK} only. Leave it out for FP8, a longer context or images"));
     }
@@ -3462,7 +3472,7 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
             "--precision" => {
                 let s = next_val(&mut i, "--precision")?;
                 precision = WeightPrecision::parse(&s).ok_or_else(|| {
-                    format!("invalid --precision '{s}' (auto, bf16, fp8, hybrid-moe-fp8, lbf16)")
+                    format!("invalid --precision '{s}' (auto, bf16, fp8, hybrid-moe-fp8, fp8-wo-bf16, lbf16)")
                 })?;
             }
             "--ple-tier" => ple_tier = Some(next_val(&mut i, "--ple-tier")?.parse()?),
@@ -5127,7 +5137,7 @@ fn run_kv_calibrate(args: &[String]) -> Result<(), String> {
             "--precision" => {
                 let s = next_val(&mut i, "--precision")?;
                 precision = WeightPrecision::parse(&s).ok_or_else(|| {
-                    format!("invalid --precision '{s}' (auto, bf16, fp8, hybrid-moe-fp8, lbf16)")
+                    format!("invalid --precision '{s}' (auto, bf16, fp8, hybrid-moe-fp8, fp8-wo-bf16, lbf16)")
                 })?;
             }
             "--fp8-act" => fp8_act = Some(PathBuf::from(next_val(&mut i, "--fp8-act")?)),
@@ -5850,7 +5860,7 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
                 opts.precision =
                     Some(p.to_str().and_then(WeightPrecision::parse).ok_or_else(|| {
                         format!(
-                            "--precision expects <model id>=auto|bf16|fp8|hybrid-moe-fp8|lbf16, got '{raw}'"
+                            "--precision expects <model id>=auto|bf16|fp8|hybrid-moe-fp8|fp8-wo-bf16|lbf16, got '{raw}'"
                         )
                     })?);
             }
@@ -6935,7 +6945,7 @@ fn run_embed(args: &[String]) -> Result<(), String> {
             gaudium::engine::option_support::DirectEngine::Qwen3Embed,
         )?;
     }
-    if q3_h6.is_none() && (precision == WeightPrecision::Fp8 || fp8_act.is_some() || fp8_cache.is_some()) {
+    if q3_h6.is_none() && (precision.converts() || fp8_act.is_some() || fp8_cache.is_some()) {
         return Err("FP8 weights of an embedding model need --q3-direct".into());
     }
     if precision == WeightPrecision::Lbf16 {
@@ -7793,7 +7803,7 @@ mod tests {
         // Converted FP8 runs on the block verifier, with or without a drafter.
         let mut fp8 = verify.to_vec();
         fp8.extend(["--fp8-act", "--fp8-cache"]);
-        for p in [Fp8, WeightPrecision::HybridMoeFp8] {
+        for p in [Fp8, WeightPrecision::HybridMoeFp8, WeightPrecision::Fp8WoBf16] {
             assert!(check(&fp8, 0., p, 8192).is_ok());
             assert!(check(&[direct, "--fp8-act", "--fp8-cache"], 0., p, 1048576).is_ok());
             assert!(check(&[direct, "--profile-steps"], 0., p, 4096).unwrap_err().starts_with("--profile-steps"));

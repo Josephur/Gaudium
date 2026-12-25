@@ -313,6 +313,13 @@ pub struct PrefixCache {
     asked: u64,
     /// The running request reads ahead.
     ahead: bool,
+    /// Rows from here on were left by a request that ended before anyone had seen scores behind them
+    /// ([`Self::unscored`]): a value among them may not be finite.
+    scored: u64,
+    /// What [`Self::scored`] is if the running request ends that way too.
+    vouched: u64,
+    /// A request has ended that way, or in its reply, since the load.
+    doubt: bool,
     seq: u64,
     /// The engine can resume a prefill (model family, drafter, reset mode).
     supported: bool,
@@ -408,6 +415,9 @@ impl PrefixCache {
             open: 0,
             asked: u64::MAX,
             ahead: false,
+            scored: u64::MAX,
+            vouched: 0,
+            doubt: false,
             seq: 0,
             supported: supported && n > 0,
             ctx_rows,
@@ -509,6 +519,8 @@ impl PrefixCache {
         self.open = 0;
         self.asked = u64::MAX;
         self.ahead = false;
+        self.scored = u64::MAX;
+        self.vouched = 0;
         self.ring_from = 0;
         self.cur_resume = 0;
     }
@@ -629,6 +641,7 @@ impl PrefixCache {
         self.open = if wanted { p } else { self.open.min(cap) };
         // TODO(rusty-bends-overhaul): no row, state or token that was only read ahead is one
         // [`Self::open`] gives, until a request brings its prompt.
+        let vouched = self.scored.min(self.asked);
         match reuse {
             Reuse::Keep | Reuse::Asked => self.asked = u64::MAX,
             Reuse::Ahead => self.asked = self.asked.min(cap),
@@ -642,6 +655,9 @@ impl PrefixCache {
         let states: Vec<PcSlot> = self.slots.iter().map(|s| s.state).collect();
         let (resume, resume_slot) = self.best_resume(&states, cap, p, wanted, rows_zeroed);
         let resume_tiles = resume / tile.max(1);
+        // (a position counts with one token behind it, whose own row nothing copies)
+        self.vouched = vouched.min(if resume == 0 { 0 } else { resume + 1 });
+        self.scored = u64::MAX;
 
         // the positions this request keeps: the ladder behind its anchor, each into the slot
         // the verified order picks
@@ -950,20 +966,52 @@ impl PrefixCache {
         (&self.held, &self.held_images)
     }
 
+    /// The running request has ended, or ends now, before anyone saw scores behind the rows it read (it was
+    /// cancelled in its prompt). They stay on the card for the request that asks again, whose scores tell of
+    /// them, and go nowhere else: a value among them that is not finite would come back with them after the
+    /// model has loaded again.
+    // TODO(rusty-bends-overhaul): no row leaves the card, for host memory, a file or a parking slot, before a
+    // request that read it or went on from it had finite scores.
+    pub(crate) fn unscored(&mut self) {
+        self.cancelled();
+        self.scored = self.scored.min(self.vouched);
+    }
+
+    /// A request was cancelled, in its prompt or its reply: nobody may have seen the scores of its last step.
+    pub(crate) fn cancelled(&mut self) {
+        self.doubt = true;
+    }
+
+    /// The running request goes on from rows of another place, where scores vouch for the first `rows` of them.
+    pub(crate) fn vouch_at_most(&mut self, rows: u64) {
+        self.vouched = self.vouched.min(rows);
+    }
+
+    /// First row of the held prompt that no scores vouch for (`u64::MAX`: there is none). `fresh`: the scores
+    /// of the last request are still to come.
+    pub(crate) fn scored_rows(&self, fresh: bool) -> u64 {
+        if fresh { self.vouched } else { self.scored }
+    }
+
+    /// Whether some request since the load was cancelled: it may have left what a later one stumbles over.
+    pub(crate) fn doubt(&self) -> bool {
+        self.doubt
+    }
+
     /// The part of the held prompt that may be copied off the card, to host memory or a file, and its
     /// kept positions ([`Self::held_slots`]): nothing that only requests with `cache_prompt: false` read,
-    /// or that was only read ahead.
+    /// that was only read ahead, or behind which nobody saw scores ([`Self::unscored`]).
     // TODO(rusty-bends-overhaul): each of its tokens is one of a request that allowed reuse, at the same
     // place behind the same tokens and images, and each position lies before the last of them.
     pub fn open(&self) -> (&[i32], &[ImageId], Vec<(u64, usize)>) {
-        self.up_to(self.open.min(self.asked))
+        self.up_to(self.open.min(self.asked).min(self.scored))
     }
 
     /// The part of the held prompt some request brought, as [`Self::open`] gives it: what was only read
-    /// ahead is not worth another prompt's place off the card.
-    // TODO(rusty-bends-overhaul): without a prompt read ahead it is the whole held prompt.
+    /// ahead is not worth another prompt's place off the card, and what no scores vouch for has none.
+    // TODO(rusty-bends-overhaul): without a prompt read ahead or cancelled it is the whole held prompt.
     pub fn asked(&self) -> (&[i32], &[ImageId], Vec<(u64, usize)>) {
-        match self.asked {
+        match self.asked.min(self.scored) {
             u64::MAX => (&self.held, &self.held_images, self.held_slots()),
             rows => self.up_to(rows),
         }
@@ -1056,6 +1104,10 @@ impl PrefixCache {
         let (_, cap) = shared_rows(tokens, images, &self.held, &self.held_images);
         self.open = self.open.min(cap);
         self.asked = u64::MAX;
+        // (what came is sound; the rows both prompts share may still be those that lay there)
+        if self.scored >= cap {
+            self.scored = u64::MAX;
+        }
         for s in &mut self.slots {
             s.state = pc_retain(s.state, cap, self.tile);
         }
@@ -1104,6 +1156,10 @@ impl PrefixCache {
         let (_, cap) = shared_rows(tokens, images, &self.held, &self.held_images);
         self.open = self.open.min(cap);
         self.asked = u64::MAX;
+        // (what came is sound; the rows both prompts share may still be those that lay there)
+        if self.scored >= cap {
+            self.scored = u64::MAX;
+        }
         for s in &mut self.slots {
             s.state = pc_retain(s.state, cap, self.tile);
         }
@@ -1574,6 +1630,56 @@ mod tests {
         c.prefill_end(&p, &[], 3 * T + 8);
         assert_eq!(c.keep_stop(&p, &[]), None);
         assert_eq!(PrefixCache::off().keep_stop(&p, &[]), None);
+    }
+
+    /// The rows of a cancelled prompt stay for the next request and leave the card only behind one that had
+    /// scores: the ones before them that some request had vouched for may go at any time.
+    #[test]
+    fn rows_nobody_saw_scores_of_do_not_leave_the_card() {
+        let (p, longer) = (prompt(20 * 512, 0), prompt(400 * 512 + 100, 0));
+        let gone = |c: &PrefixCache| (c.open().0.len() as u64, c.asked().0.len() as u64);
+        let mut c = cache(6);
+        cancel(&mut c, &longer, 200, true);
+        assert!(!c.doubt() && c.open().0.len() as u64 > 199 * T);
+        c.unscored();
+        assert!(c.doubt() && gone(&c) == (0, 0) && c.open().2.is_empty());
+        assert_eq!(c.peek(&longer, &[], true, false).resume, 200 * T);
+        // cancelled again further on, and read to its end by a request that had a token
+        cancel(&mut c, &longer, 300, true);
+        c.unscored();
+        assert_eq!(gone(&c), (0, 0));
+        run(&mut c, &longer, &[], true);
+        assert_eq!(gone(&c), (longer.len() as u64, longer.len() as u64));
+        // behind rows a request had scores of, only those stay sound
+        let mut c = cache(6);
+        run(&mut c, &p, &[], true);
+        cancel(&mut c, &longer, 100, true);
+        c.unscored();
+        assert_eq!(gone(&c), (19 * T + 1, 19 * T + 1));
+        assert_eq!(c.open().2.iter().map(|s| s.0).max(), Some(19));
+        // the rows of another place vouch for nothing
+        let mut c = cache(6);
+        run(&mut c, &p, &[], true);
+        c.plan(&longer, &[], true, false);
+        c.vouch_at_most(0);
+        c.unscored();
+        assert_eq!(gone(&c), (0, 0));
+        // a saved prompt comes back sound, but for rows of the card it is not copied over
+        for (unsound, left) in [(true, 0), (false, 20 * T)] {
+            let mut c = cache(6);
+            run(&mut c, &p, &[], true);
+            if unsound {
+                c.plan(&p, &[], false, false);
+                c.tiles_done(&p, &[], 10);
+                c.prefill_end(&p, &[], 10 * T);
+                c.request_end(true, 10 * T);
+                c.unscored();
+                assert!(c.held().0.len() as u64 == 10 * T && gone(&c) == (0, 0));
+            }
+            c.adopt_restored(&p, &[], 19, 0);
+            c.restore_done(19);
+            assert_eq!(c.asked().0.len() as u64, left);
+        }
     }
 
     /// A request that goes on from a kept position and is cancelled before its first tile ends

@@ -104,6 +104,7 @@ pub(super) fn fp8_experts(precision: WeightPrecision) -> Result<bool> {
         WeightPrecision::Auto | WeightPrecision::Bf16 => Ok(false),
         WeightPrecision::HybridMoeFp8 => Ok(true),
         WeightPrecision::Fp8 => Err("Inkling 2 Direct has no FP8 dense weights yet (#425): --precision hybrid-moe-fp8 runs the experts, which are most of the model, in FP8".into()),
+        WeightPrecision::Fp8WoBf16 => Err("Inkling 2 Direct does not support --precision fp8-wo-bf16".into()),
         WeightPrecision::Lbf16 => Err("Inkling 2 Direct does not support --precision lbf16".into()),
     }
 }

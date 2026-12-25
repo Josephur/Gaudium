@@ -20,7 +20,7 @@ use super::image::{Images, Pictures};
 use super::plan;
 use super::reuse::{Prompts, State};
 use super::runtime::{check_host, describe, describe_tiled, Engine, Model, Options};
-use crate::engine::direct_batch_pick::{take_rows, Block, HostRows, Lane, StepRows, Stopped, Taken};
+use crate::engine::direct_batch_pick::{take_rows, Block, HostRows, Lane, StepRows, Taken};
 use crate::engine::direct_batch_worker::{self, BatchLaneAdmit, BatchLaneServer, BatchLaneStepResult, Environment, Features, LaneServer, Reply, Stepped, WorkerProfile};
 use crate::engine::direct_experts::pieces;
 use crate::engine::direct_image::ImageLimits;
@@ -448,30 +448,6 @@ impl Server {
         }
     }
 
-    /// The request ends without its next token: what the step gives of it.
-    // TODO(rusty-bends-overhaul): behind scores that are not finite no later prompt goes on from a row of
-    // this one.
-    fn stop(&mut self, why: Stopped, tokens: Vec<(usize, i32)>, steer_verdicts: Vec<(usize, bool)>) -> Reply<BatchLaneStepResult> {
-        let report = self.finish(false, true)?;
-        Ok(match why {
-            Stopped::ByParent => BatchLaneStepResult {
-                tokens,
-                dones: report.map(|r| (0, r)).into_iter().collect(),
-                steer_verdicts,
-                ..Default::default()
-            },
-            Stopped::Refused(why) => {
-                self.prompts.failed();
-                BatchLaneStepResult {
-                    tokens,
-                    refused: vec![(0, why.into())],
-                    steer_verdicts,
-                    ..Default::default()
-                }
-            }
-        })
-    }
-
     /// One prompt tile or one decode step of the lane, and the tokens it made.
     fn advance(&mut self, host: &mut HostRows<'_>) -> Result<BatchLaneStepResult, Failed> {
         self.check_steer_fault()?;
@@ -547,7 +523,7 @@ impl Server {
         let (vocab, limit) = (self.engine.model.spec.vocab as usize, self.engine.model.plan.max_ctx as usize + 1);
         let ends = self.engine.model.eos.clone();
         let block = Block { at, drafts: &drafts, vocab, limit, eos: &ends };
-        let taken = take_rows(0, st, block, &mut Readout { engine: &mut self.engine, picks: &picks }, host).map_err(|e| e.at("Inkling 2 Direct"))?;
+        let taken = take_rows(0, st, block, &mut Readout { engine: &mut self.engine, picks: &picks }, host).and_then(|t| t.sound(self.prompts.doubt())).map_err(|e| e.at("Inkling 2 Direct"))?;
         part(Phase::Other);
         let Taken { tokens, eos, full, stopped, .. } = taken;
         match (reading, tokens.len()) {
@@ -567,10 +543,8 @@ impl Server {
         st.pos = at + tokens.len().max(1);
         self.engine.owner.advanced(0, st.pos, st.started.elapsed());
         let tokens = tokens.into_iter().map(|t| (0, t)).collect();
-        if let Some(why) = stopped {
-            return Ok(self.stop(why, tokens, steer_verdicts)?);
-        }
-        let done = if eos || full { self.finish(eos, false)? } else { None };
+        // (a pick the parent refused ends the request too: it knows why)
+        let done = if eos || full || stopped.is_some() { self.finish(eos, stopped.is_some())? } else { None };
         Ok(BatchLaneStepResult {
             tokens,
             dones: done.map(|r| (0, r)).into_iter().collect(),
@@ -679,6 +653,7 @@ impl LaneServer for Server {
         let mut dones = Vec::new();
         if cancels.contains(&0) {
             if let Some(st) = &self.lane {
+                self.prompts.cancelled();
                 if direct_steer::prompt_may_store(self.steer_dirty) {
                     // Keep what was read for the request that asks again.
                     let (session, lease) = self.engine.card();

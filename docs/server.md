@@ -111,11 +111,15 @@ container whose first process is the server), others after a time of their own (
 `TimeoutStopSec`). A worker killed with work under way can reset the card, or leave it unusable until
 it is reset by hand.
 
-Requests that wait for the card when the stop comes get the same 503 as new ones. Replies that run have
+Requests for a reply that wait for the card when the stop comes get the same 503 as new ones; embedding
+requests that wait still get their turn. Replies that run have
 15 s to finish (a third of `--stop-limit` where that is less); then they end at their next step, also
 while they still read their prompt, as if they had been cancelled. The client sees `"finish_reason":
 "cancelled"` with the text so far (Responses API: status `cancelled`; `/completion`: `"stop_type": "none"`).
-The Messages API has no such reason and says `end_turn`. A batch request that was cut runs again at the
+The Messages API has no word for a cut reply. One that the stop cut says `"stop_reason": "max_tokens"`, so that
+the client knows that it is not finished. One that was cancelled by its id says `end_turn`, so that an agent
+stops there; where it holds tool calls it says `max_tokens`, because the last call may be half. On every route
+`gaudium.cut` tells them apart (section 7.2). The log names the replies that the stop cut. A batch request that was cut runs again at the
 next start.
 
 Where the worker is still there at the end, the exit code is 0 whatever happened before, so that a service
@@ -387,6 +391,9 @@ or the repetition guard, counts its launches and their tokens up to its last kep
 the end),
 `tool_calls`, `ignored` (section 1) and `sampling` (`greedy`, `temperature`, `top_k`, `top_p`, `min_p`,
 `seed`; `seed` is `null` for a greedy request). Further sections appear when they apply: 7.5 to 7.9.
+
+`cut` appears where the reply is not whole: `"stop"` if a stop of the server ended it, `"cancel"` if it was
+cancelled by its id. With several choices at least one is not whole, and each one's `finish_reason` says which.
 
 When a thinking budget forces a close, the stream carries the launch and draft totals over
 to the answer. The reply token count includes the forced marker and the first token of the

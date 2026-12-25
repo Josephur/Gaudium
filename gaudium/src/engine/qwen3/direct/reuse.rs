@@ -1014,6 +1014,11 @@ impl Reuse {
         self.kept.host_ended(ok);
     }
 
+    /// The request that was closed ended before its first token ([`PrefixCache::unscored`]).
+    pub(super) fn unscored(&mut self) {
+        self.kept.table_mut().unscored();
+    }
+
     /// Prompt reuse since the load.
     pub(super) fn stats(&self) -> Option<PrefixStats> {
         self.kept.stats().map(|table| self.counts.over(table))

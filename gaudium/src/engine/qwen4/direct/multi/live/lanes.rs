@@ -1124,7 +1124,7 @@ impl<'a, 'b> Lanes<'a, 'b> {
         let (scratch, sram) = (s.buf.scratch.span(), s.buf.sram.map(|b| b.span()));
         let bind = |lane: usize, p: &'b RowsPlan| Ok(p.bind_lane(span, owns[lane][0], scratch, sram)?);
         let parts: Vec<Span> = owns.iter().map(|o| o[1]).collect();
-        let made = Self::shared_pair(s, one, apart, p, lib).and_then(|pair| match drafter.add_shared(s, staging, &parts, &setup.plans, bind, &pair) {
+        let made = Self::shared_pair(s, one, apart, p, lib).and_then(|pair| match drafter.add_shared(s, staging, &parts, &setup.plans, bind, &pair, &shared.drafts) {
             Ok(joint) => Ok((pair, joint)),
             Err(e) => super::super::cleanup::finish(Err(e), "release a shared step", pair.release(s.s)),
         });
@@ -1926,6 +1926,10 @@ impl LaneEngine for Lanes<'_, '_> {
         self.spoil.unread(lane, row)
     }
 
+    fn clears(&self) -> bool {
+        true
+    }
+
     fn clear_lane(&mut self, lane: usize) -> Result<()> {
         let (plan, one, model, zero, spoil) = (self.plan, self.one, &mut self.model, self.zero, &mut self.spoil);
         spoil.clear_lane(lane, || {
@@ -2162,8 +2166,12 @@ pub(crate) fn report(cfg: &EngineConfig, profile: bool) -> Answered<(ModelSpec, 
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::super::draft::{DraftPlan, Geometry, Layout::Whole, Seat};
+    use super::super::super::drafter::{self, Carve};
+    use super::super::speculate::{seats, shares};
     use super::*;
     use g2cf_exec::arena::Arena;
+    use std::ops::Range;
 
     pub(super) fn spec() -> ModelSpec {
         let mut spec = crate::engine::qwen4::tests::spec_35b();
@@ -2466,54 +2474,117 @@ mod tests {
         }
     }
 
-    /// The drafter behind a step of 16 lanes is two programs: an operation of one that drafts for all
-    /// would wait for more others than the runtime takes. Each lane drafts from its own rows, and only
-    /// lanes of different programs have their scores in one place.
-    #[test]
-    fn the_drafts_of_many_lanes_take_several_programs() {
-        use super::super::super::super::draft::{DraftPlan, Geometry, Layout, Seat};
-        use super::super::super::drafter::{self, Carve, Mode};
-        use super::super::speculate::{seats, shares};
-        let (ctx, lanes, mut cfg) = (4096, 16, crate::engine::qwen4::tests::drafter_cfg());
+    /// Hands `check` the drafter behind each shared step of `lanes` lanes that may draft: its plan, the step and
+    /// its rows of a lane, the own buffers and the memory of each lane, and a span that holds all of them.
+    fn drafters_of(spec: &ModelSpec, lanes: u64, mut check: impl FnMut(&DraftPlan, &RowsBindings<'_>, u64, &[(RowsBindings<'_>, Carve)], Span)) {
+        let (ctx, mut cfg) = (4096, crate::engine::qwen4::tests::drafter_cfg());
         cfg.nvd = 98_304;
         cfg.plan_context(ctx, 64, true);
-        let (widths, plan, memory) = plans(&fp8(true), lanes, ctx, true, 0, Some([1200 << 20, 12 << 20, 21 << 20]), None, None, false).unwrap();
+        // (addresses alone: some of these loads need more than a card has)
+        let (widths, plan, memory) = plans_within(400 << 30, spec, lanes, ctx, true, 0, Some([1200 << 20, 12 << 20, 21 << 20]), None, None, false).unwrap();
         let (one, apart) = (&widths[0].layout, plan.apart().unwrap());
-        for step in apart.shared.iter().filter(|p| p.rows > lanes) {
-            let t = step.rows / lanes;
-            let net = DraftPlan::build(&fp8(true), &cfg, Geometry { rows: t, lmax: ctx }).unwrap();
-            let mut arena = Arena::hbm(0x1001_6000_0000_0000, 200 << 30).unwrap();
+        for step in apart.shared.iter().filter(|p| p.rows > apart.slots as u64) {
+            let t = step.rows / apart.slots as u64;
+            let net = DraftPlan::build(spec, &cfg, Geometry { rows: t, lmax: ctx }).unwrap();
+            let mut arena = Arena::hbm(0x1001_6001_0000_0000, 400 << 30).unwrap();
             let mut span = |bytes| arena.persistent(bytes, CACHE_LINE).unwrap();
             let (model, scratch) = (span(plan.model_bytes(one)), span(memory.scratch));
-            let [weights, whole, taps] = [net.storage.weights, lanes * net.scratch_bytes(Layout::Whole), lanes * 5 * 4096 * t].map(&mut span);
+            let [weights, whole, taps] = [net.storage.weights, lanes * net.scratch_bytes(Whole), lanes * 5 * 4096 * t].map(&mut span);
             let shared = step.bind_lanes(model, apart.parts(one, model).unwrap(), scratch).unwrap();
             let target = widths.iter().find(|p| p.rows == t).unwrap();
             let own: Vec<_> = (0..lanes as usize).map(|lane| {
                 let mem = Carve { weights, own: span(net.storage.own()), whole, taps, seat: Seat::ALONE };
                 (target.bind_lane(model, apart.lane(one, model, lane).unwrap()[0], scratch, None).unwrap(), mem)
             }).collect();
-            let programs = shares(lanes, |n| drafter::holds(&net, &seats(&shared, t, &own, 0..n), Mode::Full)).unwrap();
-            assert_eq!(programs, [0..8, 8..16], "{t} rows of each");
-            let mut taken: Vec<Span> = vec![];
-            for program in programs {
-                let io: Vec<_> = seats(&shared, t, &own, program.clone()).iter().map(|&(own, rows, mem)| drafter::buffers(&net, own, rows, mem).unwrap()).collect();
-                for (i, (lane, a)) in program.zip(&io).enumerate() {
-                    assert_eq!(a["tokens"], shared.tensor(&format!("s{lane}_tokens"), false).unwrap());
-                    assert!(whole.contains(a["blk_scores"]) && !whole.overlaps(a["next_ids"]));
-                    assert!(io[..i].iter().all(|b| !b["blk_scores"].overlaps(a["blk_scores"])), "two lanes of a program write their scores to one place");
-                    assert!(taken.iter().all(|b| !b.overlaps(a["next_ids"])), "two lanes write their drafts to one place");
-                    taken.push(a["next_ids"]);
+            check(&net, &shared, t, &own, arena.backing());
+        }
+    }
+
+    /// More lanes than one program drafts for take several. Each lane drafts from its own rows, and only
+    /// lanes of different programs have their scores in one place.
+    #[test]
+    fn the_drafts_of_many_lanes_take_several_programs() {
+        for (lanes, most) in [(16, 8), (10, 5)] {
+            drafters_of(&fp8(true), lanes, |net, shared, t, own, _| {
+                let whole = own[0].1.whole;
+                let mut taken: Vec<Span> = vec![];
+                for (program, ()) in fewest(lanes, lanes, |of| Ok((of.end - of.start <= most).then_some(()))).unwrap() {
+                    let io: Vec<_> = seats(shared, t, own, program.clone()).iter().map(|&(own, rows, mem)| drafter::buffers(net, own, rows, mem).unwrap()).collect();
+                    for (i, (lane, a)) in program.zip(&io).enumerate() {
+                        assert_eq!(a["tokens"], shared.tensor(&format!("s{lane}_tokens"), false).unwrap());
+                        assert!(whole.contains(a["blk_scores"]) && !whole.overlaps(a["next_ids"]));
+                        assert!(io[..i].iter().all(|b| !b["blk_scores"].overlaps(a["blk_scores"])), "two lanes of a program write their scores to one place");
+                        assert!(taken.iter().all(|b| !b.overlaps(a["next_ids"])), "two lanes write their drafts to one place");
+                        taken.push(a["next_ids"]);
+                    }
+                }
+                assert_eq!(taken.len(), lanes as usize);
+            });
+        }
+    }
+
+    /// The programs that [`shares`] makes with `make`, of which none in vain is left.
+    fn fewest<T>(lanes: u64, most: u64, mut make: impl FnMut(&Range<u64>) -> Result<Option<T>>) -> Result<Vec<(Range<u64>, T)>> {
+        let mut alive = 0usize;
+        let made = shares(
+            &mut alive,
+            lanes,
+            most,
+            |alive, of| make(&of).inspect(|made| *alive += usize::from(made.is_some())),
+            |alive, made| {
+                *alive -= made.len();
+                Ok(())
+            },
+        );
+        assert_eq!(alive, made.as_ref().map_or(0, Vec::len));
+        made
+    }
+
+    /// Any number of lanes: each is in one program, none has more than it holds, and there is no program more
+    /// than that takes.
+    #[test]
+    fn as_few_programs_draft_as_hold_the_lanes() {
+        for lanes in 1..=64u64 {
+            for holds in [1, 5, 8, 64] {
+                for most in [1, 6, lanes] {
+                    let all = fewest(lanes, most, |of| Ok((of.end - of.start <= holds).then_some(()))).unwrap();
+                    assert_eq!(all.len() as u64, lanes.div_ceil(holds.min(most)), "{lanes} lanes, {holds} in one, {most} at most");
+                    assert_eq!(all.into_iter().flat_map(|(of, ())| of).collect::<Vec<_>>(), (0..lanes).collect::<Vec<_>>());
                 }
             }
-            assert_eq!(taken.len(), lanes as usize);
         }
-        // any number of lanes: each is in one program, and none has more than it holds
-        for (lanes, most) in [(1, 8), (7, 8), (12, 8), (32, 8), (33, 8), (64, 8), (5, 1)] {
-            let all = shares(lanes, |n| Ok(n <= most)).unwrap();
-            assert!(all.iter().all(|r| r.end - r.start <= most));
-            assert_eq!(all.into_iter().flatten().collect::<Vec<_>>(), (0..lanes).collect::<Vec<_>>());
-        }
-        assert!(shares(4, |_| Ok(false)).is_err());
+        // a program that fails for another reason, behind two that were made, and lanes that nothing holds
+        assert!(fewest(9, 3, |of| if of.start < 6 { Ok(Some(())) } else { Err("no room".into()) }).is_err_and(|e| e.to_string() == "no room"));
+        assert!(fewest(4, 4, |_| Ok(None::<()>)).is_err());
+    }
+
+    /// The SDK takes the drafters of any number of lanes, as a card would load them, and as many programs as
+    /// it takes for the lanes it lets one have.
+    #[test]
+    #[ignore = "authenticates the release objects in GAUDIUM_KERNELS"]
+    fn the_sdk_takes_the_drafts_of_any_number_of_lanes() {
+        let dir = std::env::var("GAUDIUM_KERNELS").unwrap();
+        let cases: Vec<_> = [true, false].into_iter().flat_map(|eight| [5, 8, 9, 10, 17, 20, 32].map(|lanes| (eight, lanes))).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                scope.spawn(|| {
+                    while let Some(&(eight, lanes)) = cases.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        drafters_of(&if eight { fp8(true) } else { spec() }, lanes, |net, shared, t, own, data| {
+                            let what = format!("{lanes} lanes, {t} rows of each, FP8 {eight}");
+                            let count = |of: Range<u64>| drafter::completions(net, &seats(shared, t, own, of), Path::new(&dir), data).unwrap();
+                            let all = fewest(lanes, lanes, |of| Ok(count(of.clone()))).unwrap();
+                            assert!(all.iter().all(|&(_, n)| n < 128), "{what}: {all:?}");
+                            assert_eq!(all.len() as u64, lanes.div_ceil(8), "{what}: {all:?}");
+                            // (as a card counted: it took 8 lanes in one program and refused 10)
+                            if lanes == 10 {
+                                assert_eq!([count(0..8).is_some(), count(0..9).is_some(), count(0..10).is_some()], [true, false, false], "{what}");
+                            }
+                        });
+                    }
+                });
+            }
+        });
     }
 
     /// The groups of every step of a load fit the workspace its prompt tiles have anyway, and its

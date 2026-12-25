@@ -417,11 +417,29 @@ fn step(p: &DraftPlan, lanes: &[Drafting<'_>], mode: Mode) -> Result<Step> {
     let lanes = lanes.iter().map(|&(verify, wide, mem)| connect(p, verify, wide, mem, mode)).collect::<Result<_>>()?;
     Step::lower(p, lanes, taps, mode)
 }
-/// Whether one program holds the drafters of `lanes`. Each of its operations waits for all of the
-/// level before it, so with every lane it waits for more.
+/// Whether an operation of a program that drafts for `lanes` waits for more than it may. Each waits for all of
+/// the level before it, so with every lane it waits for more.
 // TODO(rusty-bends-overhaul): no operation of a drafter that is prepared waits for more than WAITS.
-pub(super) fn holds(p: &DraftPlan, lanes: &[Drafting<'_>], mode: Mode) -> Result<bool> {
-    Ok(step(p, lanes, mode)?.ops.iter().all(|(_, after)| after.len() <= WAITS))
+fn waits_too_long(step: &Step) -> bool {
+    step.ops.iter().any(|(_, after)| after.len() > WAITS)
+}
+/// The program that drafts for `lanes` ([`prepare`]), or `None` if one does not hold them: an operation of it
+/// would wait for too many others, or the SDK counts more completions than it takes at once. (The rows of all
+/// lanes go through the head as one product, and the SDK lists its tiles only while the rows are few.)
+// TODO(rusty-bends-overhaul): a program the SDK refuses for its length takes no command pages.
+pub(super) fn prepare_held(s: &mut DagSession, images: &Images, handles: &mut Handles, p: &DraftPlan, lanes: &[Drafting<'_>], mode: Mode) -> Result<Option<ProgramSet>> {
+    let step = step(p, lanes, mode)?;
+    if waits_too_long(&step) {
+        return Ok(None);
+    }
+    held(load(s, images, handles, step))
+}
+/// The same answer from what the SDK made of a program.
+fn held<T>(made: Result<T>) -> Result<Option<T>> {
+    match made {
+        Err(e) if too_long(&e.to_string()) => Ok(None),
+        made => made.map(Some),
+    }
 }
 pub(super) fn prepare(
     s: &mut DagSession,
@@ -516,6 +534,61 @@ pub(super) fn buffers(
         out.insert(name.clone(), v.tensor(&name, false)?);
     }
     Ok(out)
+}
+/// The completions of the program that [`prepare_held`] makes, as the SDK builds it for a card: `data` holds
+/// all that the program reads and writes. A kernel with special functions, whose tables a session owns, is
+/// launched by its own contract on a code of its own that does nothing: the SDK packs neighbours by whether
+/// they are one kernel.
+#[cfg(test)]
+pub(super) fn completions(p: &DraftPlan, lanes: &[Drafting<'_>], pins: &Path, data: Span) -> Result<Option<u32>> {
+    use g2cf_exec::{packets::{dag::{CompactOwner, Dag}, SyncPool}, tpc::{KernelSpec, KERNEL_BYTES}};
+    use g2cf_proto::mme_indirect::{CAP_ALL, CAP_COMPACT_PITCHES, CAP_COMPACT_SRAM_B};
+    let step = step(p, lanes, Mode::Full)?;
+    if waits_too_long(&step) {
+        return Ok(None);
+    }
+    let ops = step.ops;
+    let mut images = BTreeMap::new();
+    for (op, _) in &ops {
+        if let Work::Kernel(k, ..) = op {
+            if !images.contains_key(k.file) {
+                let nothing = vec![0u8; 32 * (images.len() + 1)];
+                images.insert(k.file, (experts::object(pins, k.file)?, k.spec, nothing));
+            }
+        }
+    }
+    let mut programs = Arena::hbm(0x1001_6000_5000_0000, 1 << 28)?;
+    let commands = programs.persistent(64 << 20, 1 << 21)?;
+    let table = programs.persistent(512 << 10, 4096)?;
+    let bound = |file: &'static str, spec: KernelSpec<'static>| -> Result<Authenticated<'_>> {
+        let (bytes, _, nothing) = &images[file];
+        let k = experts::checked(bytes, file, spec)?;
+        if !k.needs_h6() {
+            return Ok(k);
+        }
+        let contract = KernelSpec { text_sha384: g2cf_proto::crypto::sha384(nothing), ..spec };
+        Ok(contract.authenticate(Kernel::binary(nothing)?).map_err(|e| format!("the contract of {file}: {e}"))?)
+    };
+    let mut code = BTreeMap::new();
+    for (&file, &(_, spec, _)) in &images {
+        code.insert(file, (programs.persistent(KERNEL_BYTES, KERNEL_BYTES)?, bound(file, spec)?));
+    }
+    let owned = [data, programs.backing()];
+    let nodes = ops.into_iter().map(|(w, after)| {
+        let op = match w {
+            Work::Matrix(op) => op,
+            Work::Kernel(k, args, params) => Operation::Tpc(
+                bound(k.file, k.spec)?.launch(&owned, code[k.file].0, &args, &params, k.space, Cache::Prefetch).map_err(|e| format!("{}: {e}", k.file))?,
+            ),
+            Work::Routed(..) => return Err("unexpected routed drafter work".into()),
+        };
+        Ok(Node { op, after })
+    }).collect::<Result<Vec<_>>>()?;
+    let kernels: Vec<_> = code.values().map(|(at, k)| (*at, k)).collect();
+    // (the pool of a session on a card)
+    let pool = SyncPool::new(0x1000_007f_fc50_0000, 512, 8, 640, 24)?;
+    let owner = CompactOwner { table, depth: 128, caps: CAP_ALL | CAP_COMPACT_SRAM_B | CAP_COMPACT_PITCHES };
+    held(Dag::new_tiled_mixed_routed(&nodes, &[data], commands, &kernels, &pool, owner).map(|dag| dag.increments()).map_err(Into::into))
 }
 /// The runtime takes an operation that waits for [`WAITS`] others, and none that waits for one more.
 #[cfg(test)]
