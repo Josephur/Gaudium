@@ -932,6 +932,7 @@ impl AppState {
             from_engine: false,
             fp8_weights,
             fp8_moe_experts,
+            wo_bf16: resolved_precision == crate::engine::fp8_graph::WeightPrecision::Fp8WoBf16,
             lbf16_weights,
             lm_head,
             moe_routed: planned_moe_routed(
@@ -999,8 +1000,8 @@ impl AppState {
             facts.moe_routed,
             facts.kv_name(),
             format!(
-                "{:?} {:?} {} {}",
-                facts.moe_slots, facts.lm_head, facts.fp8_moe_experts, facts.lbf16_weights
+                "{:?} {:?} {} {} {}",
+                facts.moe_slots, facts.lm_head, facts.fp8_moe_experts, facts.lbf16_weights, facts.wo_bf16
             ),
         );
         if let Some(v) = self.dtypes.lock().unwrap().get(&key) {
@@ -1997,6 +1998,7 @@ impl AppState {
             from_engine: true,
             fp8_weights: eng.spec().fp8_weights,
             fp8_moe_experts: eng.spec().fp8_moe_experts,
+            wo_bf16: crate::engine::fp8_graph::WeightPrecision::resolved(eng.spec()) == crate::engine::fp8_graph::WeightPrecision::Fp8WoBf16,
             lbf16_weights: eng.spec().lbf16_weights,
             lm_head: eng.spec().lm_head,
             moe_routed: eng.spec().moe_routed,
@@ -6061,11 +6063,11 @@ impl CancelEntry {
 
     /// Ends the reply for a server that stops, as a cancel does: at its next step. One that still waits for
     /// the card is refused instead, as a request that comes during the stop. One that runs is left alone
-    /// unless it is `late`. Whether it ran, if this ended it.
+    /// unless it is `late`, and one that was cancelled before stays so. Whether it ran, if this ended it.
     pub(super) fn end_by_stop(&self, late: bool) -> Option<bool> {
         let e = self.engine.lock().unwrap_or_else(|e| e.into_inner());
         let runs = self.runs.load(Ordering::SeqCst);
-        if self.ended_by_stop() || runs && !late {
+        if self.cancelled() || runs && !late {
             return None;
         }
         self.by_stop.store(true, Ordering::SeqCst);
@@ -6078,6 +6080,11 @@ impl CancelEntry {
 
     pub(super) fn ended_by_stop(&self) -> bool {
         self.by_stop.load(Ordering::SeqCst)
+    }
+
+    /// Who cut a reply that was cut, for its details.
+    pub(super) fn cut_by(&self) -> &'static str {
+        if self.ended_by_stop() { "stop" } else { "cancel" }
     }
 
     /// Cancels the reply and every generation it runs. Idempotent.
@@ -7710,6 +7717,7 @@ fn run_prompt(
         }
     };
     batches::note_cancel(&entry);
+    let fusion_request = fusion_request.cut_by(&entry.reply);
     let cancel: Arc<dyn stream_out::Cancel> = entry.clone();
     let _cancel_slot = own_cancel.then(|| CancelSlot {
         cancels: &state.cancels,
@@ -8947,12 +8955,14 @@ fn run_prompt(
     if !crate::verified::ch_end_ok(crate::verified::ch_end(failed.len() as u64)) {
         use crate::engine::direct_close;
         let e = direct_close::telling(&failed).cloned().unwrap_or_default();
-        if direct_close::tells_refused_route(&e) && !direct_close::tells_of_another(&e) {
+        if direct_close::tells_broken_scores(&e) && !direct_close::tells_of_another(&e) {
             let how = refused_prompts::How {
                 last: refused_prompts::own_rows(&prompt_ids, val, |ids| m.tokenizer.decode(ids, false)),
                 step: direct_close::refused_rows(&e),
                 replied: first_token_ms.is_some(),
                 fixed: is_greedy || seed_named,
+                own: direct_close::tells_own_scores(&e),
+                doubt: direct_close::tells_of_doubt(&e),
             };
             state.refused_prompts.note(&work, &known, how);
         }
@@ -9216,6 +9226,10 @@ fn run_prompt(
             )
         ));
     }
+    // the reply is not whole (with several choices: at least one is not), and who cut it
+    if ends.iter().any(|e| e.0 == GenEnd::GeCancelled) {
+        details.push_str(&format!(",\"cut\":\"{}\"", entry.cut_by()));
+    }
     // the repetition guard cut the reply: where, and at which period
     if let Some(cut) = loop_cut(0) {
         details.push_str(&format!(",\"loop_guard\":{}", cut.json()));
@@ -9355,13 +9369,14 @@ fn run_prompt(
                 prompt_tokens: rep.prompt_tokens as u64,
                 reused: rep.reused_tokens,
                 output_tokens: n_gen,
-                extra: format!(",\"timings\":{timings_json},\"gaudium\":{details}"),
+                timings: timings_json,
+                details,
                 repaired: parser.repaired(),
                 write_failed: out.write_failed,
             });
             return;
         }
-        let stop = stop_reason_name(end, has_calls);
+        let stop = stop_reason_name(end, has_calls, entry.ended_by_stop());
         let usage = anthropic::usage_json_cached(rep.prompt_tokens as u64, rep.reused_tokens, n_gen);
         let extra = format!(",\"timings\":{timings_json},\"gaudium\":{details}");
         let events = out.take_held() + &b.feed(&pending);

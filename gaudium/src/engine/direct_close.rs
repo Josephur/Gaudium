@@ -75,6 +75,23 @@ impl Failed {
         Self { why: format!("{REFUSED_ROUTE}, as it does when its scores are not finite, and the card refused it ({short})"), well: Some(Left::Refused) }
     }
 
+    /// The scores a reply needs are not finite, in a step that is over. The value may lie in any row or
+    /// state that step or an earlier one wrote, and a later request may read it there: attention gives the
+    /// rows behind its cursor the weight 0, and 0 times NaN is NaN. So the model closes and loads again,
+    /// whether or not the card refused anything. `doubt`: rows of another request, an earlier one or one that
+    /// is read beside it, have no scores that anyone saw, so the value may be from there.
+    // TODO(rusty-bends-overhaul): behind scores that are not finite no request runs on a load that did not
+    // clear every row and state of the request they are of.
+    pub(crate) fn not_finite(doubt: bool) -> Self {
+        let doubt = if doubt { MAYBE_EARLIER } else { "" };
+        Self { why: format!("{NOT_FINITE}{doubt}; {LOADS_AGAIN}"), well: Some(Left::Whole) }
+    }
+
+    /// The same of a step or tile that lanes share the card for: `lane` got the scores.
+    pub(crate) fn not_finite_on(lane: usize, doubt: bool) -> Self {
+        Self::not_finite(doubt).at(format_args!("{ON_LANE}{lane}"))
+    }
+
     /// The link between the server and its worker failed between two steps, where nothing is in flight.
     pub(crate) fn link(e: impl Display) -> Self {
         Self { why: e.to_string(), well: Some(Left::Whole) }
@@ -94,7 +111,8 @@ impl Failed {
 
     /// Whether the owner leaves its loop as behind its last request, and closes by the same checks.
     /// Otherwise it ends with this error.
-    // TODO(rusty-bends-overhaul): only a refused report of a finished step, a refused route word, a link
+    // TODO(rusty-bends-overhaul): only a refused report of a finished step, a refused route word, scores of
+    // a finished step that are not finite, a link
     // lost between two steps and a stop that was asked for end an owner without an error. Whatever else
     // comes back from the card, and every error without a kind, keeps it closed.
     pub(crate) fn closed_as_usual(self) -> Result<Left, Self> {
@@ -194,18 +212,39 @@ const PROMPT_TILE: &str = " prompt tile at ";
 const OF_ANOTHER: &str = " while it read the prompt of another request";
 const LOADS_AGAIN: &str = "nothing of that step is used, and the model loads again";
 const NOT_AGAIN: &str = "it is not loaded again";
+/// What a request is told whose own scores are not finite.
+pub(crate) const NOT_FINITE: &str = "the model's scores for this request are not finite";
+const OF_ANOTHERS: &str = "the model's scores for another request are not finite";
+const MAYBE_EARLIER: &str = ", which a request that was cancelled earlier or one read beside it may have caused";
+const ON_LANE: &str = "scores on lane ";
 
-/// Whether the text of a request's error says that the card refused a route word of one of its steps. Only
-/// for what clients are told: what happens to the card never follows from a text.
-pub(crate) fn tells_refused_route(why: &str) -> bool {
+/// Whether the text of a request's error says that the model has to load again because of scores that are
+/// not finite: the card refused a route word of one of its steps, or the engine found them. Only for what
+/// clients are told: what happens to the card never follows from a text.
+pub(crate) fn tells_broken_scores(why: &str) -> bool {
     // (a card that stays closed tells every later request why)
-    why.contains(REFUSED_ROUTE) && !why.contains(NOT_AGAIN)
+    (why.contains(REFUSED_ROUTE) || [NOT_FINITE, OF_ANOTHERS].iter().any(|t| why.contains(t)) && why.contains(LOADS_AGAIN)) && !why.contains(NOT_AGAIN)
+}
+
+/// Whether the engine saw scores of this very request that are not finite.
+pub(crate) fn tells_own_scores(why: &str) -> bool {
+    why.contains(NOT_FINITE)
+}
+
+/// Whether rows of another request may be the cause ([`Failed::not_finite`]).
+pub(crate) fn tells_of_doubt(why: &str) -> bool {
+    why.contains(MAYBE_EARLIER)
 }
 
 /// The error `why` of all lanes as the request on `lane` is told it. A refused tile of a prompt is only the
-/// failure of the request whose prompt it is.
-// TODO(rusty-bends-overhaul): of all lanes only the one whose prompt tile was refused is told its rows.
+/// failure of the request whose prompt it is, and so are scores that are not finite.
+// TODO(rusty-bends-overhaul): of all lanes only the one whose prompt tile was refused is told its rows, and
+// only the one whose scores are not finite that they are its own.
 pub(crate) fn told_to(lane: usize, why: &str) -> String {
+    let first = |text: &str| text.split(|c: char| !c.is_ascii_digit()).next()?.parse::<usize>().ok();
+    if let Some(of) = why.split_once(ON_LANE).filter(|_| why.contains(NOT_FINITE)).and_then(|(_, rest)| first(rest)) {
+        return if of == lane { why.to_string() } else { why.replace(NOT_FINITE, OF_ANOTHERS).replace(MAYBE_EARLIER, "") };
+    }
     let whose = why.split_once(PROMPT_TILE).and_then(|(place, _)| place.rsplit(' ').next()?.parse::<usize>().ok());
     match (why.split_once(READING), whose) {
         (Some((step, _)), Some(of)) if of != lane => format!("{step}{OF_ANOTHER}"),
@@ -213,14 +252,14 @@ pub(crate) fn told_to(lane: usize, why: &str) -> String {
     }
 }
 
-/// Whether the refused step read the prompt of another request alone ([`told_to`]).
+/// Whether the failure is that of another request alone ([`told_to`]).
 pub(crate) fn tells_of_another(why: &str) -> bool {
-    why.contains(OF_ANOTHER)
+    why.contains(OF_ANOTHER) || why.contains(OF_ANOTHERS)
 }
 
 /// Whether the same request sent again at once may cost one more load of the few a server allows.
 pub(crate) fn costs_a_load(why: &str) -> bool {
-    (tells_refused_route(why) && !tells_of_another(why)) || why.contains(LOADS_AGAIN) && !why.contains(NOT_AGAIN)
+    !tells_of_another(why) && (tells_broken_scores(why) || why.contains(LOADS_AGAIN) && !why.contains(NOT_AGAIN))
 }
 
 /// How many positions of the prompt were read behind the refused step, where the text of the error has it.
@@ -317,6 +356,31 @@ mod tests {
         }
     }
 
+    /// Scores that are not finite close the model whether or not the card refused a route word, and only the
+    /// request they are of is told that they are its own.
+    #[test]
+    fn broken_scores_load_the_model_again_and_only_their_request_is_the_cause() {
+        for doubt in [false, true] {
+            let one = Failed::not_finite(doubt);
+            assert_eq!(one.clone().closed_as_usual(), Ok(Left::Whole));
+            // (the text alone closes nothing)
+            assert!(Failed::from(one.to_string()).closed_as_usual().is_err());
+            let why = Failed::from(located("Direct batch", Failed::not_finite_on(12, doubt).into())).to_string();
+            for own in [one.to_string(), told_to(12, &why)] {
+                assert!(tells_broken_scores(&own) && tells_own_scores(&own) && costs_a_load(&own) && !tells_of_another(&own), "{own}");
+                assert_eq!(tells_of_doubt(&own), doubt);
+            }
+            for lane in [0, 1, 2, 13] {
+                let told = told_to(lane, &why);
+                assert!(tells_broken_scores(&told) && tells_of_another(&told), "{told}");
+                assert!(!tells_own_scores(&told) && !costs_a_load(&told) && !tells_of_doubt(&told), "{told}");
+            }
+            assert!(!tells_broken_scores(&format!("{why}; {NOT_AGAIN}")));
+        }
+        // (an engine that clears its rows ends the request alone)
+        assert!(!tells_broken_scores(NOT_FINITE) && !costs_a_load(NOT_FINITE));
+    }
+
     /// A session names a refused route word by a type, which gives the card back, but not the session.
     #[test]
     fn a_refused_route_word_closes_as_usual_by_its_type_alone() {
@@ -330,7 +394,7 @@ mod tests {
         impl std::error::Error for Refusal {}
         let failed = sorted::<Refusal>(Refusal.into());
         assert!(failed.to_string().contains("not finite") && failed.to_string().ends_with("(MME negotiation fault 4)"));
-        assert!(tells_refused_route(&format!("lane 2: {failed}")) && !tells_refused_route(&Refusal.to_string()));
+        assert!(tells_broken_scores(&format!("lane 2: {failed}")) && !tells_broken_scores(&Refusal.to_string()));
         // (however often its place is added)
         let placed = Failed::from(located("lane 2", located("step at 7", failed.clone().into())));
         assert_eq!(placed.to_string(), format!("lane 2: step at 7: {failed}"));
@@ -359,7 +423,7 @@ mod tests {
         assert!(refused_rows(&why) == Some(700) && costs_a_load(&why) && !tells_of_another(&why));
         for lane in [0, 1, 3] {
             let told = told_to(lane, &why);
-            assert!(tells_refused_route(&told) && tells_of_another(&told) && !costs_a_load(&told));
+            assert!(tells_broken_scores(&told) && tells_of_another(&told) && !costs_a_load(&told));
             assert_eq!(refused_rows(&told), None);
         }
         // a step that lanes share, and any other failure
@@ -368,7 +432,7 @@ mod tests {
             assert_eq!(costs_a_load(&why), why.contains(REFUSED_ROUTE));
         }
         let report = Failed::step_refused("routing").to_string();
-        assert!(costs_a_load(&report) && !costs_a_load(&format!("{report}; {NOT_AGAIN}")) && !tells_refused_route(&report));
+        assert!(costs_a_load(&report) && !costs_a_load(&format!("{report}; {NOT_AGAIN}")) && !tells_broken_scores(&report));
     }
 
     #[test]
@@ -409,7 +473,7 @@ mod tests {
             }
             let closed = worker.closed();
             assert_eq!(closed.is_none(), back, "{closed:?}");
-            assert!(closed.is_none_or(|why| why.contains(REFUSED_ROUTE) && why.contains("not loaded again") && !tells_refused_route(&why) && !why.contains(LOADS_AGAIN)));
+            assert!(closed.is_none_or(|why| why.contains(REFUSED_ROUTE) && why.contains("not loaded again") && !tells_broken_scores(&why) && !why.contains(LOADS_AGAIN)));
         }
     }
 }

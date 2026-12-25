@@ -109,6 +109,8 @@ pub(super) struct LaneReuse {
     uses: u64,
     tables: Vec<PrefixCache>,
     runs: Vec<Option<Run>>,
+    /// The places whose prompt is read to its end, and whose first token is still to come.
+    fresh: Vec<bool>,
     /// The lane whose request was planned last.
     last: usize,
     /// Each lane's side of the host memory behind the lanes (empty: there is none).
@@ -133,6 +135,7 @@ impl LaneReuse {
             uses: 0,
             tables: (0..lanes).map(|_| PrefixCache::new(kept.tile, kept.slots, kept.state, true, 0).wide_blocks(kept.wide)).collect(),
             runs: (0..lanes).map(|_| None).collect(),
+            fresh: vec![false; lanes],
             last: 0,
             hosts: Vec::new(),
             brought: None,
@@ -146,6 +149,7 @@ impl LaneReuse {
         self.tables.truncate(self.lanes);
         self.tables.extend((0..shelves.count).map(|_| PrefixCache::new(kept.tile, 1, kept.state, true, 0).wide_blocks(kept.wide)));
         self.runs.resize_with(self.tables.len(), || None);
+        self.fresh.resize(self.tables.len(), false);
         self.used = vec![0; shelves.count];
         self.shelves = shelves;
         self
@@ -473,6 +477,11 @@ impl LaneReuse {
             self.tables[lane].clear();
             return Err(format!("lane {lane} would go on at row {} of {}, not at {rows}", plan.resume, prompt.len()));
         }
+        if from != lane {
+            let vouched = self.tables[from].scored_rows(self.fresh[from]);
+            self.tables[lane].vouch_at_most(vouched);
+        }
+        self.fresh[lane] = false;
         if let Some(host) = self.hosts.get_mut(lane) {
             // (a position costs the first token the save of what its slot holds)
             host.spare(&mut self.tables[lane], &mut plan, prompt.len() as u64 - rows);
@@ -537,11 +546,26 @@ impl LaneReuse {
             table.tiles_done(&run.prompt, &run.marks, rows / tile);
         }
         table.request_end(true, held);
+        if stopped {
+            table.unscored();
+        }
+        self.fresh[lane] = !stopped;
         // (its answer is written behind these rows: everything from its first row on counts as new)
         if let Some(host) = self.hosts.get_mut(lane) {
             host.ended(true);
         }
         slot.map(|s| self.slot(lane, s))
+    }
+
+    /// The request of lane `lane` has its first token: its scores were finite.
+    pub(super) fn scored(&mut self, lane: usize) {
+        self.fresh[lane] = false;
+    }
+
+    /// The request of lane `lane` ended behind its prompt, before its first token.
+    pub(super) fn unscored(&mut self, lane: usize) {
+        self.fresh[lane] = false;
+        self.tables[lane].unscored();
     }
 
     /// Whether lane `lane` currently has an active tracked prompt run (`begin` called, not yet
@@ -555,6 +579,7 @@ impl LaneReuse {
     // pending brought mark, and unsaved host state; every other lane and every shelf stay intact.
     pub(super) fn forget(&mut self, lane: usize) {
         self.runs[lane] = None;
+        self.fresh[lane] = false;
         self.tables[lane].clear();
         if self.brought.is_some_and(|b| b.0 == lane) {
             self.brought = None;

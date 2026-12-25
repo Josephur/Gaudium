@@ -473,6 +473,7 @@ static std::string case_direct_gdn_sides(Glue& g, unsigned rep) {
 }
 
 // The gate and the output norm of the rows of several lanes in one launch, against a launch for each row: the same bits.
+// And the output norm that gives FP8 itself against the BF16 one and a cast.
 static std::string case_direct_gdn_lanes(Glue& g, unsigned HV) {
     constexpr unsigned N = 128;
     // a row out of the projection: q, k and v, then the output gate; and the rows out of the norm
@@ -480,8 +481,10 @@ static std::string case_direct_gdn_lanes(Glue& g, unsigned HV) {
     const std::string shape = HV == 32 ? "_k16r2" : "", norm_of = "gdn_postd" + shape, norm8_of = "gdn_postd_fp8" + shape;
     std::mt19937 rng(1524);
     std::string note;
+    Glue vendor;
+    if (!vendor.open("libtpc_kernels.so")) return "cannot load the SDK's cast kernels";
     auto draw = [&](float mid, float span) { return mid + span * float(int(rng() % 2000001) - 1000000) * 1e-6f; };
-    for (unsigned rows : {2u, 3u, 4u, 8u, 17u, 32u}) {
+    for (unsigned rows : {1u, 2u, 3u, 4u, 8u, 17u, 32u}) {
         Buf ba(DATA_BF16, {N, rows}), a_log(DATA_F32, {64}), dt(DATA_F32, {64}), y(DATA_F32, {N, HV, rows}), qkvz(DATA_BF16, {IN, rows}), norm(DATA_F32, {N}), scale(DATA_F32, {1});
         // every eighth row is large, tiny or zero, as a parked lane's leftovers can be
         auto size = [&](unsigned t) { return t % 8 == 5 ? 60.f : t % 8 == 6 ? 1e-20f : t % 8 == 7 ? 0.f : 1.f; };
@@ -504,6 +507,12 @@ static std::string case_direct_gdn_lanes(Glue& g, unsigned HV) {
         std::string e = simulate(g, "gdn_gate", {&ba, &a_log, &dt}, {&eg, &beta}, {rows}, nullptr, false, 1); joint[0] = g_cycles;
         if (e.empty()) { e = simulate(g, norm_of.c_str(), {&y, &qkvz, &norm}, {&core}, {rows, 0}, nullptr, false, HV); joint[1] = g_cycles; }
         if (e.empty()) { e = simulate(g, norm8_of.c_str(), {&y, &qkvz, &norm, &scale}, {&core8}, {rows, 0}, nullptr, false, HV / 2); joint[2] = g_cycles; }
+        // the FP8 rows are those of the BF16 form behind the graph's cast by the same scale
+        Buf unit(DATA_BF16, {1}), plain = core, scaled(DATA_BF16, core.sizes), cast(DATA_F8_143, core.sizes);   // (the product may write over its input)
+        if (e.empty()) e = simulate(vendor, "cast_f32_to_bf16", {&scale}, {&unit}, {0});
+        if (e.empty()) e = simulate(vendor, "mult_bf16", {&plain, &unit}, {&scaled});
+        if (e.empty()) e = simulate(vendor, "cast_bf16_to_hf8", {&scaled}, {&cast}, {0, 0, 1, 0});
+        if (e.empty() && core8.bytes != cast.bytes) e = std::to_string(rows) + " rows: the FP8 form has other bits than the BF16 form and a cast";
         for (unsigned t = 0; e.empty() && t < rows; ++t) {
             Buf ba1 = row(ba, t), y1 = row(y, t), z1 = row(qkvz, t), eg1 = row(eg, t), beta1 = row(beta, t), core1 = row(core, t), core81 = row(core8, t);
             const Buf want[4] = {eg1, beta1, core1, core81};

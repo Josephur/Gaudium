@@ -288,6 +288,16 @@ impl Prompts {
         self.kept.failed();
     }
 
+    /// The request is cancelled, in its prompt or its reply.
+    pub(super) fn cancelled(&mut self) {
+        self.kept.cancelled();
+    }
+
+    /// Whether an earlier request was.
+    pub(super) fn doubt(&self) -> bool {
+        self.kept.doubt()
+    }
+
     /// The lane is cleared, as it is before every request: a prompt that was not read to its end goes, and
     /// one that was stays.
     pub(super) fn dropped(&mut self) {

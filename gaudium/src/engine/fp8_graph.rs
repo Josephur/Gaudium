@@ -54,6 +54,8 @@ pub enum WeightPrecision {
     /// Hybrid precision (Qwen4-MoE): dense projections, HC, PLE and shared MLP stay BF16 while
     /// routed MoE experts run as per-output-channel FP8 (Wave MME or `moe_hf8` prefill fallback).
     HybridMoeFp8,
+    /// [`Fp8`](Self::Fp8) with the attention output matrix `W_o` of every layer in BF16 (Direct Qwen4).
+    Fp8WoBf16,
     /// Lossless BF16 (`LBF16-4E` v7): dense projections are stored bit-exact compressed in HBM
     /// (~25% smaller) and decompressed on the TPCs into ping-pong SRAM/HBM banks (Direct Muse Glimmer).
     Lbf16,
@@ -69,7 +71,7 @@ pub(crate) fn require_bf16(cfg: &super::EngineConfig, route: &str) -> Result<(),
 /// [`require_bf16`] for a loader that also converts weights to FP8. The KV and the
 /// prediction head stay BF16, and calibration stays with the graphs.
 pub(crate) fn require_bf16_or_converted(cfg: &super::EngineConfig, route: &str) -> Result<(), String> {
-    require_formats(cfg, route, matches!(cfg.precision, WeightPrecision::Fp8 | WeightPrecision::HybridMoeFp8))
+    require_formats(cfg, route, cfg.precision.converts())
 }
 
 fn require_formats(cfg: &super::EngineConfig, route: &str, converted: bool) -> Result<(), String> {
@@ -102,6 +104,7 @@ fn fixed_precision_loaders_refuse_each_unconsumed_setting() {
     for change in [
         (|c: &mut super::EngineConfig| c.precision = WeightPrecision::Fp8) as fn(&mut super::EngineConfig),
         |c| c.precision = WeightPrecision::HybridMoeFp8,
+        |c| c.precision = WeightPrecision::Fp8WoBf16,
         |c| c.precision = WeightPrecision::Lbf16,
         |c| c.fp8_act = Some("table".into()),
         |c| c.fp8_cache = Some("cache".into()),
@@ -121,7 +124,7 @@ fn fixed_precision_loaders_refuse_each_unconsumed_setting() {
 
 #[test]
 fn converting_loaders_take_fp8_weights_and_refuse_every_other_format() {
-    for precision in [WeightPrecision::Fp8, WeightPrecision::HybridMoeFp8] {
+    for precision in [WeightPrecision::Fp8, WeightPrecision::HybridMoeFp8, WeightPrecision::Fp8WoBf16] {
         let cfg = || {
             let mut c = super::EngineConfig::new("model".into(), "kernels".into());
             c.precision = precision;
@@ -147,6 +150,11 @@ fn converting_loaders_take_fp8_weights_and_refuse_every_other_format() {
     }
 }
 
+/// The sites of the attention output matrices `W_o` (`ModelSpec::bf16_sites`), one a layer.
+pub(crate) fn output_sites(spec: &super::ModelSpec) -> impl Iterator<Item = String> + '_ {
+    (0..spec.n_layers).map(|l| format!("L{l}_core"))
+}
+
 impl WeightPrecision {
     /// The format a Direct load of `spec` runs: the one asked for, else the one its checkpoint is
     /// in. The FP8 release of Qwen4 keeps every matrix outside the routed experts in BF16.
@@ -164,14 +172,23 @@ impl WeightPrecision {
     pub fn runs(self, family: crate::model_spec::ModelFamily) -> (bool, bool) {
         let experts = family == crate::model_spec::ModelFamily::Qwen4Moe;
         match self {
-            Self::Fp8 => (true, experts),
+            Self::Fp8 | Self::Fp8WoBf16 => (true, experts),
             Self::HybridMoeFp8 => (false, experts),
             Self::Bf16 | Self::Lbf16 | Self::Auto => (false, false),
         }
     }
 
+    /// Whether a load of this format reads FP8 scales and codes made from a BF16 checkpoint.
+    pub fn converts(self) -> bool {
+        matches!(self, Self::Fp8 | Self::HybridMoeFp8 | Self::Fp8WoBf16)
+    }
+
     /// The weight format `spec` was resolved to.
+    // TODO(rusty-bends-overhaul): a worker given this format and the same table resolves the same matrices.
     pub fn resolved(spec: &super::ModelSpec) -> Self {
+        if spec.fp8_weights && spec.family == crate::model_spec::ModelFamily::Qwen4Moe && output_sites(spec).all(|s| spec.bf16_sites.contains(&s)) {
+            return Self::Fp8WoBf16;
+        }
         match (spec.fp8_weights, spec.fp8_moe_experts, spec.lbf16_weights) {
             (true, _, _) => Self::Fp8,
             (false, true, _) => Self::HybridMoeFp8,
@@ -186,6 +203,7 @@ impl WeightPrecision {
             "bf16" => Some(Self::Bf16),
             "fp8" => Some(Self::Fp8),
             "hybrid-moe-fp8" | "moe-fp8" => Some(Self::HybridMoeFp8),
+            "fp8-wo-bf16" => Some(Self::Fp8WoBf16),
             "lbf16" => Some(Self::Lbf16),
             _ => None,
         }
@@ -198,6 +216,7 @@ impl WeightPrecision {
             Self::Bf16 => "bf16",
             Self::Fp8 => "fp8",
             Self::HybridMoeFp8 => "hybrid-moe-fp8",
+            Self::Fp8WoBf16 => "fp8-wo-bf16",
             Self::Lbf16 => "lbf16",
         }
     }
@@ -209,7 +228,7 @@ impl WeightPrecision {
             Self::Auto => Some(quantized),
             Self::Bf16 => Some(false),
             Self::Fp8 => Some(true),
-            Self::HybridMoeFp8 | Self::Lbf16 => None,
+            Self::HybridMoeFp8 | Self::Fp8WoBf16 | Self::Lbf16 => None,
         }
     }
 }
@@ -1110,6 +1129,10 @@ mod tests {
             Some(WeightPrecision::HybridMoeFp8)
         );
         assert_eq!(WeightPrecision::parse("lbf16"), Some(WeightPrecision::Lbf16));
+        for p in [WeightPrecision::Bf16, WeightPrecision::Fp8, WeightPrecision::HybridMoeFp8, WeightPrecision::Fp8WoBf16, WeightPrecision::Lbf16] {
+            assert_eq!(WeightPrecision::parse(p.flag_name()), Some(p));
+        }
+        assert_eq!(WeightPrecision::Fp8WoBf16.dense_fp8(true), None);
         assert_eq!(WeightPrecision::Lbf16.dense_fp8(false), None);
         assert_eq!(WeightPrecision::Lbf16.dense_fp8(true), None);
         assert_eq!(WeightPrecision::parse("int4"), None);

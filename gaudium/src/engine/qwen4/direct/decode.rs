@@ -242,20 +242,27 @@ pub(super) fn stored_weights(cfg: &EngineConfig, spec: &ModelSpec) -> String {
     match (spec.fp8_weights, spec.fp8_moe_experts) {
         (false, true) if kept.is_empty() => format!("{dense} with FP8 experts"),
         (false, true) => format!("{dense} with FP8 experts except {}", kept.join(" ")),
+        (true, _) if !kept.is_empty() => format!("{dense} except {}", kept.join(" ")),
         _ => dense,
     }
 }
 
 /// What a load says about the measured quality of its weights, against the BF16 checkpoint's.
 pub(super) fn quality_note(spec: &ModelSpec) -> Option<&'static str> {
+    use crate::engine::fp8_graph::WeightPrecision;
+    let wo_bf16 = WeightPrecision::resolved(spec) == WeightPrecision::Fp8WoBf16;
     if spec.fp8_quantized {
         return Some(match (spec.fp8_weights, spec.fp8_moe_experts) {
+            (true, _) if wo_bf16 => "FP8 weights from the FP8 release with the attention output matrix in BF16: not scored in this form. With that matrix in FP8 it is another next token than the BF16 checkpoint's at 7 % of the positions",
             (true, _) => "FP8 weights from the FP8 release: another next token than the BF16 checkpoint's at 7 % of the positions scored",
             (false, true) => "FP8 experts from the FP8 release: another next token than the BF16 checkpoint's at 6 % of the positions scored",
             (false, false) => "the FP8 release read as BF16: another next token than the BF16 checkpoint's at 6 % of the positions scored",
         });
     }
     match (spec.fp8_weights, spec.fp8_moe_experts) {
+        (true, _) if wo_bf16 => Some(
+            "FP8 weights with the attention output matrix in BF16: another next token than BF16's at 6.5 % of the positions scored. Against full FP8 it is closer to the 32-bit model (KL -13.4 % on 118 texts, not shown for tables), with steps 1.5 % and long prompts 2.4 % slower, measured on one lane. hybrid-moe-fp8 stays closer, BF16 is the default",
+        ),
         (true, _) => Some(
             "FP8 weights: another next token than BF16's at 8 % of the positions scored, no loss on 120 tasks. hybrid-moe-fp8 stays closer, BF16 is the default",
         ),
@@ -1686,6 +1693,43 @@ fn fp8_formats_resolve_before_the_card() {
         let mut spec = native.clone();
         direct_precision(&cfg, &mut spec, None).unwrap();
         assert!(quality_note(&spec).unwrap().contains("the FP8 release"));
+    }
+    // FP8 with the attention output in BF16: of the same table it keeps the output matrix of every
+    // layer, whatever else the table keeps, and is a load of its own.
+    let load = |precision, table: &str| {
+        std::fs::write(dir.join("act.txt"), table).unwrap();
+        let mut cfg = cfg.clone();
+        (cfg.precision, cfg.fp8_act) = (precision, act.clone());
+        let mut spec = base.clone();
+        let src = direct_precision(&cfg, &mut spec, None).unwrap();
+        let key = stored_weights(&cfg, &spec);
+        (src.act.len(), key, spec)
+    };
+    let by_hand: String = whole.lines().map(|l| if l.contains("_core ") { l.replace(" 2 30.0", " bf16 30.0") } else { l.into() } + "\n").collect();
+    let (sites, full, dense) = load(WeightPrecision::Fp8, &whole);
+    let (_, named, kept) = load(WeightPrecision::Fp8WoBf16, &whole);
+    let (_, marked, same) = load(WeightPrecision::Fp8, &by_hand);
+    let (_, more, mixed) = load(WeightPrecision::Fp8WoBf16, &whole.replace("L7_me 2 30.0", "L7_me bf16 30.0"));
+    assert_eq!((sites, dense.bf16_sites.len(), kept.bf16_sites.len(), mixed.bf16_sites.len()), (200, 0, 40, 41));
+    assert!(kept.fp8_weights && kept.fp8_moe_experts && kept.bf16_sites == same.bf16_sites);
+    assert!(kept.bf16_sites.iter().all(|s| s.ends_with("_core")));
+    let keys: std::collections::BTreeSet<_> = [&full, &named, &marked, &more].into();
+    assert_eq!(keys.len(), 4);
+    assert_eq!(full, fp8);
+    let formats = [&dense, &kept, &same, &mixed].map(WeightPrecision::resolved);
+    assert_eq!(formats, [WeightPrecision::Fp8, WeightPrecision::Fp8WoBf16, WeightPrecision::Fp8WoBf16, WeightPrecision::Fp8WoBf16]);
+    assert!(["6.5 %", "-13.4 %", "1.5 %", "one lane"].iter().all(|x| quality_note(&kept).unwrap().contains(x)));
+    let release = |spec: &ModelSpec| quality_note(&ModelSpec { fp8_quantized: true, ..spec.clone() }).unwrap();
+    assert!(release(&kept).contains("not scored") && release(&dense).contains("at 7 %"));
+    // The memory plan counts the wider matrices, on one lane and on several.
+    for lanes in [1, 4] {
+        let plan = |spec: &ModelSpec| super::planner::RowsPlan::build_ctx_capped(spec, lanes, 8192, 8).unwrap();
+        let bytes = |spec: &ModelSpec| plan(spec).layout.bytes();
+        // (what the captures of a running load call it)
+        assert_eq!([&dense, &kept, &same].map(|s| plan(s).weight_format()), ["FP8", "FP8-WO-BF16", "FP8-WO-BF16"]);
+        let gib = (bytes(&kept) - bytes(&dense)) as f64 / (1u64 << 30) as f64;
+        assert!((0.28..0.36).contains(&gib), "{gib}");
+        assert_eq!(bytes(&kept), bytes(&same));
     }
     // An FP8 head fails.
     (cfg.precision, cfg.fp8_act) = (WeightPrecision::Fp8, act.clone());

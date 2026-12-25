@@ -40,7 +40,7 @@ pub(super) struct Device {
 }
 
 /// The whole drafter of every lane behind a step they share. A program reads the weights once for all
-/// lanes it drafts for; more lanes than one holds ([`drafter::holds`]) take several, which use the
+/// lanes it drafts for; more lanes than one holds ([`drafter::prepare_held`]) take several, which use the
 /// same activations in turn.
 pub(super) struct Joint {
     /// Rows of each lane in the step.
@@ -157,17 +157,43 @@ impl Fed {
     }
 }
 
-/// The lanes of each program when one holds as many of `lanes` lanes as `holds` says.
-// TODO(rusty-bends-overhaul): every lane is in one program, and no program has more than it holds.
-pub(super) fn shares(lanes: u64, holds: impl Fn(u64) -> Result<bool>) -> Result<Vec<Range<u64>>> {
-    let mut each = lanes.max(1);
-    while !holds(each)? {
-        if each == 1 {
-            return Err("no program holds a lane's drafter".into());
+/// The fewest programs that hold `lanes` lanes between them, at most `most` lanes each, and those of each.
+/// `make` makes the one of some lanes (`None`: one program does not hold them), and `undo` takes back those
+/// made in vain.
+// TODO(rusty-bends-overhaul): every lane is in one program, `make` made each of them, and only the programs
+// of one whole pass over the lanes are returned.
+pub(super) fn shares<C, T>(
+    cx: &mut C,
+    lanes: u64,
+    most: u64,
+    mut make: impl FnMut(&mut C, Range<u64>) -> Result<Option<T>>,
+    undo: impl Fn(&mut C, Vec<(Range<u64>, T)>) -> Result<()>,
+) -> Result<Vec<(Range<u64>, T)>> {
+    let mut before = None;
+    for programs in lanes.div_ceil(most.max(1)).max(1)..=lanes {
+        let each = lanes.div_ceil(programs);
+        if before.replace(each) == Some(each) {
+            continue;
         }
-        each = each.div_ceil(2);
+        let mut made = Vec::new();
+        let stopped = (0..lanes).step_by(each as usize).find_map(|first| {
+            let of = first..lanes.min(first + each);
+            match make(cx, of.clone()) {
+                Ok(Some(program)) => {
+                    made.push((of, program));
+                    None
+                }
+                Ok(None) => Some(Ok(())),
+                Err(e) => Some(Err(e)),
+            }
+        });
+        match stopped {
+            None => return Ok(made),
+            Some(Ok(())) => undo(cx, made)?,
+            Some(Err(e)) => return super::super::cleanup::finish(Err(e), "release draft programs", undo(cx, made)),
+        }
     }
-    Ok((0..lanes).step_by(each as usize).map(|first| first..lanes.min(first + each)).collect())
+    Err("no program holds a lane's drafter".into())
 }
 
 /// The lanes `of` as one program drafts for them behind `step`, which has `t` rows of every lane.
@@ -363,49 +389,52 @@ impl Plans {
         let mems: Vec<Carve> = lanes.iter().map(|dev| dev.mem).collect();
         let mut joint = Vec::new();
         for step in shared {
-            joint.extend(self.joint(s, &mut handles, &mems, targets, &bind, step)?);
+            let more = self.joint(s, &mut handles, &mems, targets, &bind, step, &joint)?;
+            joint.extend(more);
         }
         Ok((Device { handles, ..staging }, lanes, joint))
     }
 
     /// The whole drafter of every lane behind the step `step` they share (`None`: one of a row a lane has
-    /// none). `mems`: the memory of each lane; `bind`: as for [`Self::prepare_lanes`].
+    /// none). `mems`: the memory of each lane; `bind`: as for [`Self::prepare_lanes`]; `before`: the drafters behind
+    /// other steps of the same lanes, whose programs show how many lanes one holds.
     // TODO(rusty-bends-overhaul): a step whose drafter finds no room leaves no program behind.
-    fn joint<'p>(&self, s: &mut Session<'_, '_>, handles: &mut Handles, mems: &[Carve], targets: &'p [RowsPlan], bind: &impl Fn(usize, &'p RowsPlan) -> Result<RowsBindings<'p>>, step: &Pair<'_>) -> Result<Option<Joint>> {
+    fn joint<'p>(&self, s: &mut Session<'_, '_>, handles: &mut Handles, mems: &[Carve], targets: &'p [RowsPlan], bind: &impl Fn(usize, &'p RowsPlan) -> Result<RowsBindings<'p>>, step: &Pair<'_>, before: &[Joint]) -> Result<Option<Joint>> {
         // (a slot of the step without a lane has no drafter)
         let (lanes, t) = (mems.len() as u64, step.plan.attention_rows());
         let Some(p) = self.networks.iter().find(|p| p.geometry.rows == t) else { return Ok(None) };
         let target = targets.iter().find(|v| v.rows == t).ok_or("width drift")?;
         let own = mems.iter().enumerate().map(|(lane, &mem)| Ok((bind(lane, target)?, mem))).collect::<Result<Vec<_>>>()?;
         let seats = |of| seats(&step.bindings, t, &own, of);
+        let most = before.iter().flat_map(|j| &j.programs).map(|(of, _)| of.len() as u64).max().unwrap_or(lanes);
         let free = s.s.free_command_pages();
         let why = |e| format!("drafts of {lanes} lanes behind their T{t} step ({free} pages available): {e}");
-        let shares = shares(lanes, |n| drafter::holds(p, &seats(0..n), Mode::Full)).map_err(why)?;
-        if let [first, _, ..] = &shares[..] {
-            eprintln!("[gaudium] Qwen4 Direct drafts of {lanes} lanes behind their step of {t} rows: {} programs of up to {} lanes", shares.len(), first.end);
+        let made = shares(
+            &mut (&mut *s, handles),
+            lanes,
+            most,
+            |(s, handles), of| drafter::prepare_held(s.s, &self.images, handles, p, &seats(of), Mode::Full),
+            |(s, _), made| super::super::cleanup::release_all(made, |(_, program): (_, ProgramSet)| s.s.release(program.dag)),
+        );
+        let made = made.map_err(why)?;
+        if let [(first, _), _, ..] = &made[..] {
+            eprintln!("[gaudium] Qwen4 Direct drafts of {lanes} lanes behind their step of {t} rows: {} programs of up to {} lanes", made.len(), first.end);
         }
         let (mut programs, mut io) = (Vec::new(), Vec::new());
-        for of in shares {
-            let seats = seats(of.clone());
-            match drafter::prepare(s.s, &self.images, handles, p, &seats, Mode::Full) {
-                Ok(program) => programs.push((of.start as usize..of.end as usize, program)),
-                Err(e) => {
-                    let cleanup = super::super::cleanup::release_all(programs, |(_, program): (_, ProgramSet)| s.s.release(program.dag));
-                    return super::super::cleanup::finish(Err(why(e).into()), "release draft programs", cleanup);
-                }
-            }
-            for (own, rows, mem) in seats {
+        for (of, program) in made {
+            for (own, rows, mem) in seats(of.clone()) {
                 io.push(drafter::buffers(p, own, rows, mem)?);
             }
+            programs.push((of.start as usize..of.end as usize, program));
         }
         Ok(Some(Joint { rows: t as usize, programs, lanes: io }))
     }
 
     /// The drafter behind a step the lanes share that loads after the others. `staging`: the device that
     /// holds the lanes' kernels; `owns`: the drafter's part of each lane.
-    pub(super) fn add_shared<'p>(&self, s: &mut Session<'_, '_>, staging: &mut Device, owns: &[Span], targets: &'p [RowsPlan], bind: impl Fn(usize, &'p RowsPlan) -> Result<RowsBindings<'p>>, step: &Pair<'_>) -> Result<Option<Joint>> {
+    pub(super) fn add_shared<'p>(&self, s: &mut Session<'_, '_>, staging: &mut Device, owns: &[Span], targets: &'p [RowsPlan], bind: impl Fn(usize, &'p RowsPlan) -> Result<RowsBindings<'p>>, step: &Pair<'_>, before: &[Joint]) -> Result<Option<Joint>> {
         let mems: Vec<Carve> = owns.iter().map(|&own| Carve { own, ..staging.mem }).collect();
-        self.joint(s, &mut staging.handles, &mems, targets, &bind, step)
+        self.joint(s, &mut staging.handles, &mems, targets, &bind, step, before)
     }
 
     /// What brings the rows of the lanes' steps of one row to their drafters: `step` is the one they share,

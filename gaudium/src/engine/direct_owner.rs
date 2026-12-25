@@ -38,15 +38,17 @@ pub(super) fn send_weight_files(
     format: WeightPrecision,
     kv: u8,
 ) -> io::Result<()> {
-    let (f0, f1) = match format {
-        WeightPrecision::Auto | WeightPrecision::Bf16 => (false, false),
-        WeightPrecision::Fp8 => (true, false),
-        WeightPrecision::HybridMoeFp8 => (false, true),
-        WeightPrecision::Lbf16 => (true, true),
+    let flags = match format {
+        WeightPrecision::Auto | WeightPrecision::Bf16 => [false, false, false],
+        WeightPrecision::Fp8 => [true, false, false],
+        WeightPrecision::HybridMoeFp8 => [false, true, false],
+        WeightPrecision::Lbf16 => [true, true, false],
+        WeightPrecision::Fp8WoBf16 => [true, false, true],
     };
-    w.put_flag(f0)?;
-    w.put_flag(f1)?;
-    let (act, cache) = if matches!(format, WeightPrecision::Fp8 | WeightPrecision::HybridMoeFp8) {
+    for f in flags {
+        w.put_flag(f)?;
+    }
+    let (act, cache) = if format.converts() {
         (super::fp8_pack::configured_act(cfg), super::fp8_pack::cache_dir_of(cfg))
     } else {
         (cfg.fp8_act.clone(), cfg.fp8_cache.clone())
@@ -63,11 +65,13 @@ pub(super) fn send_weight_files(
 }
 
 pub(super) fn recv_weight_files(w: &mut impl OwnerLink, cfg: &mut EngineConfig) -> io::Result<()> {
-    cfg.precision = match (w.get_flag()?, w.get_flag()?) {
-        (false, false) => WeightPrecision::Bf16,
-        (true, false) => WeightPrecision::Fp8,
-        (false, true) => WeightPrecision::HybridMoeFp8,
-        (true, true) => WeightPrecision::Lbf16,
+    cfg.precision = match [w.get_flag()?, w.get_flag()?, w.get_flag()?] {
+        [false, false, false] => WeightPrecision::Bf16,
+        [true, false, false] => WeightPrecision::Fp8,
+        [false, true, false] => WeightPrecision::HybridMoeFp8,
+        [true, true, false] => WeightPrecision::Lbf16,
+        [true, false, true] => WeightPrecision::Fp8WoBf16,
+        [_, _, true] => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid worker weight format")),
     };
     for slot in [&mut cfg.fp8_act, &mut cfg.fp8_cache, &mut cfg.cache_dir] {
         *slot = if w.get_flag()? { Some(w.get_path()?) } else { None };

@@ -1677,7 +1677,7 @@ pub(super) fn lower(
         // TODO(rusty-bends-overhaul): the only read of the BF16 output
         // is the immediately following cast, using this layer's scalar.
         if n.guid == "gaudium_gdn_post"
-            && matches!(v.t, 8 | 16)
+            && matches!(v.t, 1 | 8 | 16)
             && nodes
                 .get(j + 1)
                 .is_some_and(|c| c.guid == "convert_to_fp8_bf16")

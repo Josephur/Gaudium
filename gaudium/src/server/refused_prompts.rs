@@ -1,6 +1,6 @@
-//! The last requests a step of which the card refused (`direct_close::tells_refused_route`). A request
-//! that names no expert once does so every time, and each time costs the model a new load, of which a
-//! server allows few. So the same request, and a chat that goes on from it, is refused here before it
+//! The last requests whose scores were not finite (`direct_close::tells_broken_scores`): the card refused a
+//! step of them, or the engine saw the scores. Such a request gives them every time, and each time costs the
+//! model a new load, of which a server allows few. So the same request, and a chat that goes on from it, is refused here before it
 //! reaches the card.
 //!
 //! Only hashes with a key of this process are kept, never a text, and only in memory.
@@ -16,13 +16,13 @@ const LIST: usize = 16;
 const APART: Duration = Duration::from_secs(1);
 
 /// What a client is told whose request had the refused step for itself.
-const TOLD: &str = "the card refused this same request, or the chat it goes on from, a short time ago, because a step of it named \
-no expert of the model. It would do so again, so it is not run for 30 minutes after that. Change the request or start a new chat";
-const TOLD_BESIDE: &str = "this same request, or the chat it goes on from, was in two steps that the card refused a short time ago, \
-because one of the requests in them named no expert of the model. It may be the cause, so it is not run for 30 minutes after that. \
+const TOLD: &str = "the model had to load again because of this same request, or the chat it goes on from, a short time ago: its \
+scores were not finite. They would be again, so it is not run for 30 minutes after that. Change the request or start a new chat";
+const TOLD_BESIDE: &str = "this same request, or the chat it goes on from, was at work both times the model had to load again a short time \
+ago, because the scores of a request were not finite. It may be the cause, so it is not run for 30 minutes after that. \
 Change the request or start a new chat";
-const TOLD_START: &str = "the card refused this start of the prompt twice a short time ago, because a step of it named no expert of the \
-model. What begins with it is not run for 30 minutes after that. Change the start of the prompt, such as the system prompt";
+const TOLD_START: &str = "the model had to load again twice a short time ago because of this start of the prompt: its scores were not \
+finite. What begins with it is not run for 30 minutes after that. Change the start of the prompt, such as the system prompt";
 
 #[derive(Default)]
 pub(super) struct RefusedPrompts {
@@ -80,6 +80,10 @@ pub(super) struct How {
     pub(super) replied: bool,
     /// The same request gets the same reply: it is greedy or names its seed.
     pub(super) fixed: bool,
+    /// The engine saw that the scores which are not finite are its own, whoever was at work beside it.
+    pub(super) own: bool,
+    /// What an earlier request left on the card may be the cause: the next load does not have it.
+    pub(super) doubt: bool,
 }
 
 /// The positions of the last message of the request `body` in its prompt `ids`, with the one the template
@@ -155,14 +159,15 @@ impl RefusedPrompts {
     // TODO(rusty-bends-overhaul): one refusal in front of the last message keeps back no request that has
     // another last message.
     fn note_at(&self, work: &AtWork<'_>, known: &Known<'_>, how: How, now: Instant) {
-        let alone = how.step.is_some() || self.at_work.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|w| w.0 == work.1 && w.2);
+        // TODO(rusty-bends-overhaul): a request that an earlier one may have broken runs once more.
+        let alone = !how.doubt && (how.own || how.step.is_some() || self.at_work.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|w| w.0 == work.1 && w.2));
         if how.replied {
             // (a reply is known by the whole request)
             return self.enter(known, known.ids.len(), Some(self.request(known)), alone && how.fixed, Cause::Likely, now);
         }
         match how.step {
             Some(step) if step <= how.last.start => {
-                self.enter(known, how.last.end, None, true, Cause::Sure, now);
+                self.enter(known, how.last.end, None, alone, Cause::Likely, now);
                 self.enter(known, step, None, false, Cause::Start, now);
             }
             step => self.enter(known, step.unwrap_or(usize::MAX).min(how.last.end), None, alone, Cause::Likely, now),
@@ -219,7 +224,7 @@ mod tests {
     }
 
     fn read(rows: usize) -> How {
-        How { last: 0..rows, step: None, replied: false, fixed: true }
+        How { last: 0..rows, step: None, replied: false, fixed: true, own: false, doubt: false }
     }
 
     #[test]
@@ -320,6 +325,23 @@ mod tests {
             list.note_at(&alone, &d, How { replied: true, fixed: false, ..read(1) }, at);
             assert_eq!(list.knows_at(&d, at), told);
         }
+    }
+
+    /// The engine knows whose scores are not finite, unless an earlier request may have left the value.
+    #[test]
+    fn a_request_whose_own_scores_were_broken_is_refused_at_once() {
+        let (list, t0, body) = (RefusedPrompts::default(), Instant::now(), JsonValue::Null);
+        let (one, _two) = (list.begin(1, 0, true), list.begin(2, 0, true));
+        for (id, own, doubt, told) in [(1, true, false, Some(TOLD)), (2, false, false, None), (3, true, true, None)] {
+            let ids = [id];
+            list.note_at(&one, &known(&ids, &body), How { own, doubt, ..read(1) }, t0);
+            assert_eq!(list.knows_at(&known(&ids, &body), t0), told);
+        }
+        list.note_at(&one, &known(&[3], &body), How { own: true, doubt: true, ..read(1) }, t0 + APART);
+        assert_eq!(list.knows_at(&known(&[3], &body), t0 + APART), Some(TOLD_BESIDE));
+        let start = |doubt| How { last: 3..5, step: Some(2), doubt, ..read(0) };
+        list.note_at(&one, &known(&[6, 6, 6, 5, 0, 9], &body), start(true), t0);
+        assert_eq!(list.knows_at(&known(&[6, 6, 6, 5, 0, 9], &body), t0), None);
     }
 
     #[test]

@@ -452,7 +452,7 @@ fn run_timed(s: &mut DagSession, seq: &[&PreparedDag], streamed: bool, what: &st
     let t = std::time::Instant::now();
     let profile = s.run_sequence_traced(seq).map_err(|e| located(format!("marked {what}"), e))?;
     let outer = t.elapsed();
-    let (mut span, mut gap, mut host) = (0u64, 0u64, std::time::Duration::ZERO);
+    let (mut span, mut gap, mut host) = (0u64, 0u64, [("", std::time::Duration::ZERO); 10]);
     let mut each = String::new();
     for run in &profile.runs {
         if let Some(m) = run.device {
@@ -461,8 +461,11 @@ fn run_timed(s: &mut DagSession, seq: &[&PreparedDag], streamed: bool, what: &st
             each += &format!(" {:.0}", m.span_ticks as f64 / TICKS_PER_US);
         }
         let h = &run.host;
-        host += h.validation + h.mme_setup + h.mme_apply + h.mme_reset + h.encoding + h.submission
-            + h.counters + h.clear_readback + h.mme_check + h.mme_readback;
+        let phases = [
+            ("validation", h.validation), ("mme_setup", h.mme_setup), ("mme_apply", h.mme_apply), ("mme_reset", h.mme_reset), ("encoding", h.encoding),
+            ("submission", h.submission), ("counters", h.counters), ("clear_readback", h.clear_readback), ("mme_check", h.mme_check), ("mme_readback", h.mme_readback),
+        ];
+        host.iter_mut().zip(phases).for_each(|(sum, (name, took))| *sum = (name, sum.1 + took));
     }
     eprintln!(
         "[direct-step] call={call} {what}: programs={} wall_ms={:.3} with_trace_ms={:.3} device_ms={:.3} gap_ms={:.3} host_ms={:.3}",
@@ -471,8 +474,10 @@ fn run_timed(s: &mut DagSession, seq: &[&PreparedDag], streamed: bool, what: &st
         outer.as_secs_f64() * 1e3,
         span as f64 / TICKS_PER_US / 1e3,
         gap as f64 / TICKS_PER_US / 1e3,
-        host.as_secs_f64() * 1e3,
+        host.iter().map(|h| h.1).sum::<std::time::Duration>().as_secs_f64() * 1e3,
     );
+    let told: String = host.iter().map(|(name, took)| format!(" {name} {:.0}", took.as_secs_f64() * 1e6)).collect();
+    eprintln!("[direct-step] call={call} host microseconds:{told}");
     if seq.len() > 1 {
         eprintln!("[direct-step] call={call} device microseconds of each program:{each}");
     }

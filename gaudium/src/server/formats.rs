@@ -196,7 +196,7 @@ pub(super) fn with(cfg: &ServerConfig, id: &str, choice: &Choice) -> Result<Serv
     if from.weights != choice.weights {
         o.precision = Some(choice.weights.precision().ok_or("Low-bit files are models of their own.")?);
     }
-    let fp8 = matches!(choice.weights, Weights::Fp8 | Weights::Fp8Experts);
+    let fp8 = choice.weights.precision().is_some_and(|p| p.converts());
     if (fp8 || choice.draft_fp8 == Some(true)) && o.fp8_act.is_none() && o.fp8_cache.is_none() {
         (o.fp8_act, o.fp8_cache) = lender.unwrap_or_default();
     }
@@ -608,7 +608,7 @@ impl Screen<'_> {
         if *d == Drafter::None {
             return vec![with(None)];
         }
-        let target = self.choice.weights == Weights::Fp8;
+        let target = matches!(self.choice.weights, Weights::Fp8 | Weights::Fp8WoBf16);
         let mut all = vec![with(Some(self.choice.draft_fp8.unwrap_or(target))), with(Some(target)), with(Some(!target))];
         all.dedup();
         // (a drafter with one format has it unasked)

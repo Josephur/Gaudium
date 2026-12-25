@@ -2438,8 +2438,10 @@ impl RowsPlan {
 
     /// The weight format of the products this plan runs, for reports.
     pub(in super::super) fn weight_format(&self) -> &'static str {
-        if self.dense.iter().any(|d| d.shape.operands != "bf16") {
-            "FP8"
+        let mut fp8 = self.dense.iter().filter(|d| d.shape.operands != "bf16").map(|d| d.operands[1].as_str()).peekable();
+        if fp8.peek().is_some() {
+            // (`W_o`: the output of the attention, of every layer or of none)
+            if fp8.any(|weight| weight.ends_with("_W_o")) { "FP8" } else { "FP8-WO-BF16" }
         } else if (0..super::LAYERS).any(|l| self.layout.fp8_experts(l)) {
             "HYBRID-MOE-FP8"
         } else {

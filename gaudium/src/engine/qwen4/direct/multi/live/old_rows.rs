@@ -41,8 +41,9 @@ impl OldRows {
     /// The step is over. `finite`: whether the scores of its rows are, of a prompt tile those of the last.
     // TODO(rusty-bends-overhaul): behind a step whose last row has scores that are not finite, and behind one
     // whose scores nobody read, `unsure` holds until the rows are cleared.
-    // (A wide prompt tile has no scores. It ends in expert routing, where NaN is an error of the card, and
-    // hands its recurrent state to the tiles behind it.)
+    // (A wide prompt tile has no scores, and the card says nothing: the router gives a row that is NaN real
+    // experts with the weights NaN. Its recurrent state goes to the tiles behind it, and so to the prompt's
+    // last row, which has scores.)
     pub(super) fn read(&mut self, finite: bool) {
         self.bad |= !finite;
         self.unread = false;

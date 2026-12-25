@@ -1567,7 +1567,7 @@ mod tests {
             draft_k: vec![],
         });
         validate_options(&c).unwrap();
-        for precision in [WeightPrecision::Fp8, WeightPrecision::HybridMoeFp8] {
+        for precision in [WeightPrecision::Fp8, WeightPrecision::HybridMoeFp8, WeightPrecision::Fp8WoBf16] {
             let mut fp8 = c.clone();
             fp8.precision = precision;
             fp8.fp8_act = Some("scales".into());

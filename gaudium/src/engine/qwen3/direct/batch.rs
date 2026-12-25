@@ -235,8 +235,9 @@ impl Dims {
     fn scaled(&self) -> [Option<u32>; 4] {
         [Some(self.qg()), Some(self.kv()), Some(self.hidden), self.full.contains(&false).then_some(self.recurrence.qkvz)]
     }
-    /// Whether the kernels behind the norms and at the ends of an attention of 256 channels a head and
-    /// of a recurrence give FP8 codes themselves, as they do on one lane of a model without experts.
+    /// Whether the kernels behind the norms and at the end of an attention of 256 channels a head give FP8
+    /// codes themselves, as they do on one lane of a model without experts. (That at the end of a recurrence
+    /// does with experts too.)
     fn fused(&self) -> bool {
         !self.experts
     }
@@ -403,8 +404,15 @@ fn layer_calls(layout: &Q3BatchLayout, kernels: &mut dyn Kernels, l: usize, pari
     Ok(parts)
 }
 
-/// The programs of a whole step but its readout: one, or as few as take its calls with every layer in one
-/// of them.
+/// Whether the steps of `layout` make the scores of their rows in the program of their last layer: whole ones
+/// that verify drafts, whose scores are always read. (One of more than 16 rows is a program of windows.)
+// TODO(rusty-bends-overhaul): a step whose scores are read makes them once, behind its last layer.
+fn scores_inside(layout: &Q3BatchLayout) -> bool {
+    layout.dims.whole && layout.each > 1 && layout.rows() <= 16
+}
+
+/// The programs of a whole step, but for its readout if that is [a program of its own](scores_inside): one, or
+/// as few as take its calls with every layer in one of them.
 // TODO(rusty-bends-overhaul): no program has more calls than the SDK takes, and together they hold every
 // call of the step once, in order.
 fn step_calls(layout: &Q3BatchLayout, kernels: &mut dyn Kernels, parity: usize, slots: &Slots, pages: u32) -> Result<Vec<Section>> {
@@ -419,6 +427,15 @@ fn step_calls(layout: &Q3BatchLayout, kernels: &mut dyn Kernels, parity: usize, 
         let at = out.len() - 1;
         passes.extend(of_layer.into_iter().map(|p| p.moved(at, out[at].len())));
         out[at].append(layer);
+    }
+    if scores_inside(layout) {
+        let end = ending(layout, kernels, slots)?;
+        if out[out.len() - 1].len() + end.len() > MAX_CALLS {
+            out.push(end);
+        } else {
+            let at = out.len() - 1;
+            out[at].append(end);
+        }
     }
     place(passes, &mut out, &mut *kernels.words()?)?;
     Ok(out)
@@ -707,7 +724,7 @@ fn fp8_programs(d: &Dims, lanes: u32, each: u32) -> Result<Vec<Option<Program>>>
         (Input(F32), &[d.head, d.queries * each, d.kv_heads]), (Input(Bf16), &[d.qg(), each]), (Input(F32), &[1]), (Output(Fp8_143), &[d.core(), each]),
     ])).transpose()?);
     let (g, joint) = (d.recurrence, at_once(lanes, each) * each);
-    out.push((d.full.contains(&false) && d.fused()).then(|| contract("gaudium_gdn_post_fp8", &[0], &[
+    out.push(d.full.contains(&false).then(|| contract("gaudium_gdn_post_fp8", &[0], &[
         (Input(F32), &[GDN_DL, g.heads, joint]), (Input(Bf16), &[g.qkvz, joint]), (Input(F32), &[GDN_DL]), (Input(F32), &[1]), (Output(Fp8_143), &[g.out, joint]),
     ])).transpose()?);
     Ok(out)
@@ -2079,7 +2096,8 @@ impl Plan {
             let slots = load_kernels(&mut lib.texts, &dims, layout.lanes, (layout.each, ends.is_some()), steers, Path::new(""))?;
             let kernels = &mut Loads(&mut lib, Path::new(""), &mut taken);
             // the embedding, the readout and the lists of its rows
-            let ends = 3 * 4 + tiles(&readout(&dims, layout.rows(), [layout.last(), layout.w_lm, layout.logits_out])?);
+            let apart = |op: Operation| if scores_inside(layout) { 0 } else { 4 + tiles(&op) };
+            let ends = 2 * 4 + apart(readout(&dims, layout.rows(), [layout.last(), layout.w_lm, layout.logits_out])?);
             if layout.dims.whole {
                 let mut of = |parity: usize, pages: u32| Ok::<_, Error>(step_calls(layout, kernels, parity, &slots, pages)?.iter().map(command_pages).sum::<usize>());
                 return Ok((ends, counts.iter().map(|&pages| Ok(of(0, pages)? + of(1, pages)?)).collect::<Result<_>>()?));
@@ -2331,13 +2349,14 @@ fn tiles(op: &Operation) -> usize {
 
 /// The programs of one kind of step: of all lanes, or of one alone.
 struct Steps {
-    /// Those of the steps, but for the readout.
+    /// Those of the steps, but for a readout of its own.
     parts: Vec<Compiled>,
     /// By the pages of every lane its attention has in view, ascending: the programs of a step, in order,
     /// for either bank of the recurrences.
     // TODO(rusty-bends-overhaul): the programs of a step hold the embedding and every layer once, in order.
     steps: Vec<(u32, [Vec<usize>; 2])>,
-    readout: Compiled,
+    /// The readout, unless [the steps hold it](scores_inside).
+    readout: Option<Compiled>,
 }
 
 impl Steps {
@@ -2379,8 +2398,8 @@ impl Steps {
                 steps.push((pages, both));
             }
         }
-        let end = ending(layout, kernels, slots)?;
-        let readout = end.build(session, ready).map_err(|e| format!("lane readout: {e}"))?;
+        let end = (!scores_inside(layout)).then(|| ending(layout, kernels, slots)).transpose()?;
+        let readout = end.map(|end| end.build(session, ready)).transpose().map_err(|e| format!("lane readout: {e}"))?;
         Ok(Self { parts, steps, readout })
     }
 
@@ -2426,7 +2445,7 @@ impl Steps {
     fn run(&self, s: &mut DagSession, parity: usize, last: &[i32], wanted: bool) -> Result<()> {
         let view = view_of(self.steps.iter().map(|v| v.0), last).ok_or("a lane past its context")?;
         let step = self.steps[view].1[parity].iter().map(|&at| &self.parts[at]);
-        run(s, &step.chain(wanted.then_some(&self.readout)).collect::<Vec<_>>())
+        run(s, &step.chain(self.readout.as_ref().filter(|_| wanted)).collect::<Vec<_>>())
     }
 }
 
@@ -3514,7 +3533,7 @@ impl LaneEngine for Engine<'_, '_> {
             d.rings.read(lane, rows, marks);
         }
         (self.read, self.first) = (vec![lane], None);
-        run(self.runner.s, &[&self.lanes.steps.readout])
+        run(self.runner.s, &[self.lanes.steps.readout.as_ref().ok_or("the lanes' steps hold their readout")?])
     }
 
     fn prompt_dropped(&mut self, lane: usize) {
@@ -4699,6 +4718,17 @@ mod tests {
         words
     }
 
+    /// A call as a lane's step and that of one lane both have it, whose rotary tables go to the model's full
+    /// context and whose caches lie as its layout has them.
+    fn beside_one_lane(s: &String) -> String {
+        match s.split_once(" [[") {
+            _ if s.starts_with("direct_rows_plan") => "the slot words".into(),
+            _ if s.starts_with("gdn_prepg") => "the convolution".into(),
+            Some((launch, _)) if s.starts_with("attn_rows") => launch.into(),
+            _ => s.clone(),
+        }
+    }
+
     /// A step of one lane of the model that routes experts is, call for call, the step its one-lane
     /// programs run: the same kernels over the same sizes and the same walks of the products. The
     /// differences are the publisher of the slot words, which reads whose routes a lane takes, and the
@@ -4722,16 +4752,9 @@ mod tests {
             let slots = load_kernels(&mut lib.texts, &layout.dims, 1, (1, false), false, Path::new("")).unwrap();
             let steps = step_calls(&layout, &mut Loads(&mut lib, Path::new(""), &mut Taken::default()), 0, &slots, 1).unwrap();
             let got: Vec<String> = steps.iter().flat_map(|p| p.told(&lib)).collect();
-            // (its rotary tables go to the model's full context, and its caches lie as its layout has them)
-            let plain = |s: &String| match s.split_once(" [[") {
-                _ if s.starts_with("direct_rows_plan") => "the slot words".into(),
-                _ if s.starts_with("gdn_prepg") => "the convolution".into(),
-                Some((launch, _)) if s.starts_with("attn_rows") => launch.into(),
-                _ => s.clone(),
-            };
             // (the first program of one lane also reads the scores, and the last calls are the readout's)
-            let want: Vec<String> = want.iter().map(plain).take(got.len()).collect();
-            let got: Vec<String> = got.iter().map(plain).collect();
+            let want: Vec<String> = want.iter().map(beside_one_lane).take(got.len()).collect();
+            let got: Vec<String> = got.iter().map(beside_one_lane).collect();
             let other = want.iter().zip(&got).enumerate().find(|(_, (a, b))| a != b);
             assert!(other.is_none(), "fp8={fp8}: {other:?}");
             assert!(got.len() > 40 * 20);
@@ -4877,7 +4900,10 @@ mod tests {
                         let staged = &mut Staged(&lib.texts.programs, &words);
                         let mut steps = step_calls(&own, staged, parity, &alone[form], pages).unwrap();
                         assert_eq!(steps.iter().filter(|p| p.routed() > 0).count(), steps.len());
-                        steps.push(ending(&own, staged, &alone[form]).unwrap());
+                        if !scores_inside(&own) {
+                            steps.push(ending(&own, staged, &alone[form]).unwrap());
+                        }
+                        assert_eq!(steps.iter().flat_map(|p| p.parts().0).flat_map(|c| ends(&lib.texts, c)[1].clone()).filter(|w| *w == range(own.argmax_out)).count(), 1, "the best tokens once");
                         for w in steps.iter().flat_map(|p| p.parts().0).flat_map(|c| ends(&lib.texts, c)[1].clone()) {
                             assert!(mine.iter().any(|m| inside(w, m)), "lane {lane} alone, {} rows, writes past its own memory", layout.each);
                         }
@@ -4914,6 +4940,34 @@ mod tests {
             }
         }
         assert!(plan.drawn.routes_alone(3).is_err());
+    }
+
+    /// The step that verifies the drafts of a lane alone is, call for call, the one of one lane, its scores in
+    /// the same program. That one also counts the accepted drafts on the card.
+    #[test]
+    fn a_lone_lane_verifies_its_drafts_with_the_calls_of_one_lane() {
+        use crate::engine::qwen3::direct::{layout::Views, step};
+        let ctx = 16_384;
+        for fp8 in [false, true] {
+            let (spec, source) = (model_35b(fp8), drafting_35b(ctx));
+            let (gs, one, slab) = shared_by(&source, &spec, ctx);
+            let g = drafting_step(&gs).unwrap();
+            let mut lib = Library::unread();
+            let view = Views { whole: Some(step::pages::Reach::pages(4).unwrap()), ..one.bind(slab, EACH, false).unwrap() };
+            let mut want = step::lower(g, view, &mut lib, Path::new(""), false).unwrap()[0].told(&lib);
+            assert!(want.pop().unwrap().starts_with("accept_t"));
+            let plan = &Plan::of(&config(2, ctx), &spec, &one, &gs, Tapped::default()).unwrap()[0];
+            let mut lib = Library::unread();
+            route_into(&mut lib);
+            let Loaded { alone, words, .. } = plan.kernels(&mut lib, Path::new(""), Some(g), &one).unwrap();
+            let own = plan.drawn.of_rows(EACH).unwrap().alone(1).unwrap();
+            let steps = step_calls(&own, &mut Staged(&lib.texts.programs, &words), 0, &alone[1], 4).unwrap();
+            assert!(steps.len() == 1 && scores_inside(&own) && !scores_inside(&plan.drawn.alone(1).unwrap()));
+            let got: Vec<String> = steps[0].told(&lib).iter().map(beside_one_lane).collect();
+            let want: Vec<String> = want.iter().map(beside_one_lane).collect();
+            let other = want.iter().zip(&got).enumerate().find(|(_, (a, b))| a != b);
+            assert!(other.is_none() && want.len() == got.len(), "fp8={fp8}: {other:?}, {} and {} calls", want.len(), got.len());
+        }
     }
 
     /// The SDK takes every program of the routed lanes that draft, for both kinds of step, within the bill.

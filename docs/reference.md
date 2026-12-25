@@ -883,7 +883,12 @@ Serve options:
                         BF16 checkpoint is quantised at load per output channel; give
                         its activation-scale table with --fp8-act), hybrid-moe-fp8
                         (alias moe-fp8; Qwen4-MoE only: BF16 dense projections and
-                        shared MLP with FP8 routed experts; refused on other families)
+                        shared MLP with FP8 routed experts; refused on other families),
+                        fp8-wo-bf16 (Direct Qwen4 only: fp8 with the attention output
+                        matrix of every layer in BF16. On one lane closer to the
+                        32-bit model than fp8, KL -13.4 % on 118 texts, but not on
+                        tables; steps 1.5 % and prompts of 32,600 tokens 2.4 %
+                        slower, 0.32 GiB more; limits in docs/quality.md)
                         or lbf16 (opt-in lossless BF16 compression, 1-lane Direct
                         Muse Glimmer only: ~10.9 GiB less card memory, bit-exact
                         tokens, 0.73-0.77x decode and 0.71-0.83x prefill speed of
@@ -2187,7 +2192,12 @@ Generate options:
                         FP8 is a precision of its own: its K=0 stream is not the BF16 one),
                         hybrid-moe-fp8 (alias moe-fp8; Qwen4-MoE only: BF16 dense
                         projections, hyper-connections, PLE and shared MLP with FP8 routed
-                        experts; refused on other families and with --fp8-calibrate), or
+                        experts; refused on other families and with --fp8-calibrate),
+                        fp8-wo-bf16 (Direct Qwen4 only: fp8 with the attention output
+                        matrix of every layer in BF16. On one lane closer to the
+                        32-bit model than fp8, KL -13.4 % on 118 texts, but not on
+                        tables; steps 1.5 % and prompts of 32,600 tokens 2.4 %
+                        slower, 0.32 GiB more; limits in docs/quality.md), or
                         lbf16 (opt-in lossless BF16 weight compression, 1-lane Direct
                         Muse Glimmer only: ~10.9 GiB less card memory, bit-exact BF16
                         tokens, 0.73-0.77x decode and 0.71-0.83x prefill speed of raw

@@ -10,10 +10,11 @@ pub(crate) struct Capture<'a> {
     explicit: Option<u8>,
     prompts: bool,
     responses: bool,
+    request: Request<'a>,
 }
 
 impl Runtime {
-    pub(crate) fn lane_capture(&self, prompt: &[i32], request: Request<'_>) -> Option<Capture<'_>> {
+    pub(crate) fn lane_capture<'a>(&'a self, prompt: &[i32], request: Request<'a>) -> Option<Capture<'a>> {
         let sh = &self.shared;
         let version = self.admission_version();
         let modes = sh.modes();
@@ -36,6 +37,7 @@ impl Runtime {
             explicit,
             prompts,
             responses,
+            request,
         })
     }
 }
@@ -45,11 +47,11 @@ impl Capture<'_> {
     // the prompt counts once, and a revoked permission cannot be restored
     // for an old request by a concurrent pause/resume.
     pub(crate) fn finish(self, prompt: &[i32], reports: &[Result<GenReport, String>]) {
+        let request = self.request;
         let replies = reports
             .iter()
             .flatten()
-            // (a reply that was cut is no example)
-            .filter(|r| r.drafted == 0 && !r.stopped_by_cancel)
+            .filter(|r| r.drafted == 0 && !request.cuts(r))
             .map(|r| r.generated_tokens.as_slice());
         self.replies(prompt, replies)
     }

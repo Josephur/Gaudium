@@ -1118,8 +1118,7 @@ impl Runtime {
         let elapsed = started.elapsed();
         if capture && version == sh.version.load(Ordering::Acquire) {
             if seed || (sh.backend == Backend::DFlash2 && r.drafted == 0) {
-                // (a reply that was cut is no example)
-                if !r.stopped_by_cancel {
+                if !request.cuts(&r) {
                     tap.seed_labels(&r.generated_tokens)
                 }
             } else if sh.backend == Backend::DSpine && skip && collect && !r.stopped_by_cancel {
@@ -1843,21 +1842,28 @@ mod tests {
             .finish(&ids, &reports);
         // One prompt and two independent replies. Never join their histories.
         assert_eq!(rt.shared.ring.len(), 6);
-        // A reply that was cut, by its client or by a stop of the server, is no example.
-        let cut = Ok(GenReport { generated_tokens: vec![12, 13, 14], stopped_by_cancel: true, ..Default::default() });
-        rt.lane_capture(&ids, Request::text(None)).unwrap().finish(&ids, &[cut]);
+        // A reply that was cut, by its client or by a stop of the server, is no example. One that the server
+        // ended at a stop string is: the engine reports both alike. A choice that was whole before the cut is.
+        let early = Ok(GenReport { generated_tokens: vec![12, 13, 14], stopped_by_cancel: true, ..Default::default() });
+        let flag = AtomicBool::new(true);
+        rt.lane_capture(&ids, Request::text(None).cut_by(&flag)).unwrap().finish(&ids, std::slice::from_ref(&early));
         assert_eq!(rt.shared.ring.len(), 6);
+        rt.lane_capture(&[-1; 3], Request::new(None, true).cut_by(&flag)).unwrap().finish(&[-1; 3], &[early.clone(), reports[0].clone()]);
+        assert_eq!(rt.shared.ring.len(), 8);
+        flag.store(false, Ordering::Relaxed);
+        rt.lane_capture(&[-1; 3], Request::new(None, true).cut_by(&flag)).unwrap().finish(&[-1; 3], &[early]);
+        assert_eq!(rt.shared.ring.len(), 10);
         rt.lane_capture(&[-1; 3], Request::new(None, true))
             .unwrap()
             .finish(&[-1; 3], &reports);
-        assert_eq!(rt.shared.ring.len(), 10);
+        assert_eq!(rt.shared.ring.len(), 14);
         assert!(!rt.uses_drafter(&ids, Request::text(None)));
         let mut eng = Teacher::default();
         rt.finish_cli(&mut eng).unwrap();
         assert_eq!(eng.counter, 0);
         {
             let progress = rt.shared.progress.lock().unwrap();
-            assert_eq!(progress.state.steps, 10);
+            assert_eq!(progress.state.steps, 14);
             assert_eq!(progress.state.evaluated, 0);
             assert_eq!(progress.state.trials, 0);
             assert!(progress.state.active.is_none());

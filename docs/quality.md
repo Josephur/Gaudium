@@ -38,8 +38,18 @@ Qwen4-35B-A3B runs on its Direct-SCAL block verifier: pass
 `--q4-direct-plan token --q4-direct-g2r1 reports --q4-direct <H6>` to `--generate` commands. Its
 `fp8` variant converts the dense projections and the routed experts and needs the activation table
 that `gaudium --fp8-calibrate ... --q4-direct <H6>` writes, `hybrid-moe-fp8` the experts only, without a
-table. K/V, recurrent state, the prediction head and the drafter stay BF16. Each variant loads once and
-is scored on the framed texts below too.
+table. `fp8-wo-bf16` is `fp8` with the output matrix of the attention in BF16. K/V, recurrent state,
+the prediction head and the drafter stay BF16. Each variant loads once and is scored on the framed
+texts below too.
+
+`fp8-wo-bf16` is a choice, not the default. It is closer to the 32-bit model than `fp8` and slower:
+the KL divergence is 13.4 % lower on 118 texts (95 % range 17.2 to 9.4 % lower). A step takes 1.5 %
+longer without drafts and 1.6 % with them at equal drafted width, a prompt is read 1.4 % slower at
+2,000 tokens and 2.4 % at 32,600, and the weights take 0.32 GiB more. Tables are not shown to be
+better (15 texts, 10 % farther away, range 3.7 % closer to 22.3 % farther), and perplexity shows no
+measurable difference. All of it was measured on one lane, with one load of each format. Several lanes and
+prompts above 32,600 tokens have not been run on a card in this format
+([measurements](measurements/qwen4-direct-token/precision.md#the-attention-output-in-bf16)).
 
 Qwen3.8-27B on its Direct-SCAL engine: pass `--config tools/quality/variants.qwen3.8-direct.json`
 and a wrapper that appends `--spec dfusion --dfusion-file <new file> --q3-direct <H6>` to

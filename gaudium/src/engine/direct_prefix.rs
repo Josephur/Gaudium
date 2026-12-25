@@ -1579,8 +1579,24 @@ impl Snapshots {
             self.table.tiles_done(prompt, images, tiles);
         }
         self.table.request_end(true, rows);
+        self.table.unscored();
         self.host_ended(true);
         Ok(kept)
+    }
+
+    /// The request ended before anyone saw scores behind the rows it read ([`PrefixCache::unscored`]).
+    pub(super) fn unscored(&mut self) {
+        self.table.unscored();
+    }
+
+    /// The request was cancelled, wherever it was ([`PrefixCache::cancelled`]).
+    pub(super) fn cancelled(&mut self) {
+        self.table.cancelled();
+    }
+
+    /// Whether an earlier request was ([`PrefixCache::doubt`]).
+    pub(super) fn doubt(&self) -> bool {
+        self.table.doubt()
     }
 
     /// The request ran its whole prompt and wrote no row at or past `written`.

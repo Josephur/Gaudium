@@ -573,6 +573,24 @@ fn concurrent_requests_coalesce_in_embed_hub_with_identical_outputs() {
     assert_eq!(outputs, reference);
 }
 
+/// Only a text the model had to close for is one its client is told not to send again by itself.
+#[test]
+fn a_text_that_costs_a_load_is_not_to_be_sent_again() {
+    use crate::engine::direct_close::{Failed, NOT_FINITE};
+    let eh = build_embed_harness(&[("emb", true, Some("last"))], 1024, 512, 1, Vec::new(), None);
+    for (why, last) in [(Failed::not_finite(false).to_string(), true), (NOT_FINITE.to_string(), false)] {
+        let op = eh.h.state.card_op.lock().unwrap();
+        let mut c = send_raw(&eh.h.state, "/v1/embeddings", r#"{"model":"emb","input":"hello"}"#);
+        await_recipe_case("request is queued", || eh.h.state.embeds.oldest(0).is_some());
+        eh.h.state.embeds.fail_waiting(0, &why);
+        let mut raw = String::new();
+        c.read_to_string(&mut raw).unwrap();
+        assert!(raw.contains("HTTP/1.1 500") && raw.contains(NOT_FINITE), "{raw}");
+        assert_eq!(raw.to_ascii_lowercase().contains("x-should-retry: false"), last, "{raw}");
+        drop(op);
+    }
+}
+
 /// A request whose client left is dropped before the card runs it; one whose client closed only
 /// its sending side is answered.
 #[test]

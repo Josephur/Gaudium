@@ -135,8 +135,16 @@ pub fn finish_reason_name(end: GenEnd, has_calls: bool) -> &'static str {
     }
 }
 
-/// `stop_reason` of a block-structured message.
-pub fn stop_reason_name(end: GenEnd, has_calls: bool) -> &'static str {
+/// `stop_reason` of a block-structured message, which has no word for a reply that was cut. One that a stop of
+/// the server cut (`by_stop`) says "max_tokens", as every other that is not finished. One that was cancelled by
+/// hand says "end_turn", so that an agent stops there; with tool calls "max_tokens", since the last one may be
+/// half.
+// TODO(rusty-bends-overhaul): a cut reply never asks for its calls to be run, and one that the server cut
+// never says that the turn is over.
+pub fn stop_reason_name(end: GenEnd, has_calls: bool, by_stop: bool) -> &'static str {
+    if end == GenEnd::GeCancelled && (by_stop || has_calls) {
+        return "max_tokens";
+    }
     match stop_reason(end, has_calls) {
         StopReason::SrEndTurn => "end_turn",
         StopReason::SrMaxTokens => "max_tokens",
@@ -245,15 +253,18 @@ mod tests {
         let end = generation_end(false, false, true, false, false, true);
         assert_eq!(finish_reason_name(end, true), "tool_calls");
         assert_eq!(
-            stop_reason_name(generation_end(false, true, true, false, false, true), false),
+            stop_reason_name(generation_end(false, true, true, false, false, true), false, false),
             "stop_sequence"
         );
         assert_eq!(
             finish_reason_name(generation_end(false, false, false, false, false, true), true),
             "cancelled"
         );
+        for (calls, by_stop, says) in [(false, true, "max_tokens"), (true, true, "max_tokens"), (true, false, "max_tokens"), (false, false, "end_turn")] {
+            assert_eq!(stop_reason_name(GenEnd::GeCancelled, calls, by_stop), says);
+        }
         assert_eq!(
-            stop_reason_name(generation_end(false, false, false, false, false, false), true),
+            stop_reason_name(generation_end(false, false, false, false, false, false), true, false),
             "max_tokens"
         );
         // a call the parser closed at the end does not reach the call limit: the generation ends
@@ -278,7 +289,7 @@ mod tests {
             let end = generation_end(true, false, false, false, eos, cancelled);
             assert_eq!(end, GenEnd::GeLength);
             assert_eq!(finish_reason_name(end, false), "length");
-            assert_eq!(stop_reason_name(end, false), "max_tokens");
+            assert_eq!(stop_reason_name(end, false, false), "max_tokens");
         }
 
         // arithmetic

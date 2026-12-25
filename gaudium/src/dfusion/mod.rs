@@ -45,6 +45,8 @@ pub struct Request<'a> {
     // generation immediately and use the current controls.
     pub(crate) admission: Option<u64>,
     pub(crate) training: bool,
+    /// Set once the client or a stop of the server ends the reply early.
+    pub(crate) cut: Option<&'a std::sync::atomic::AtomicBool>,
 }
 
 impl<'a> Request<'a> {
@@ -58,7 +60,20 @@ impl<'a> Request<'a> {
             media,
             admission: None,
             training: true,
+            cut: None,
         }
+    }
+
+    pub(crate) fn cut_by(mut self, flag: &'a std::sync::atomic::AtomicBool) -> Self {
+        self.cut = Some(flag);
+        self
+    }
+
+    /// Whether `report` is of a reply that was cut, and so no example. The engine reports the same for one
+    /// that is complete: at a stop string, the call limit or the repetition guard the server ends it.
+    /// Without a flag nobody but the user ends a reply early.
+    fn cuts(self, report: &crate::engine::GenReport) -> bool {
+        report.stopped_by_cancel && self.cut.is_none_or(|f| f.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     // TODO(rusty-bends-overhaul): a request allowed past EOS cannot

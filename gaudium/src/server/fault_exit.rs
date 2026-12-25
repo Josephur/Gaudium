@@ -242,18 +242,18 @@ pub(super) fn end_replies(state: &AppState, stopped: Instant, ends: &AtomicBool)
     while !ends.load(Ordering::Acquire) {
         let late = stopped.elapsed() >= grace;
         // (asked again and again: a request may have come in just before the stop)
-        let all: Vec<_> = state.cancels.lock().unwrap_or_else(|p| p.into_inner()).values().cloned().collect();
-        let (mut waited, mut ran) = (0, 0);
-        for e in all.iter() {
+        let all: Vec<_> = state.cancels.lock().unwrap_or_else(|p| p.into_inner()).iter().map(|(id, e)| (id.clone(), Arc::clone(e))).collect();
+        let (mut waited, mut ran) = (0, Vec::new());
+        for (id, e) in &all {
             match e.end_by_stop(late) {
-                Some(true) => ran += 1,
+                Some(true) => ran.push(id.as_str()),
                 Some(false) => waited += 1,
                 None => {}
             }
         }
-        if waited + ran > 0 {
+        if waited + ran.len() > 0 {
             state.turns.wake();
-            tell(format_args!("[server] the server stops: {waited} waiting requests are refused, {ran} running replies end now, {:.0} s after the stop", stopped.elapsed().as_secs_f64()));
+            tell(format_args!("[server] the server stops: {waited} waiting requests are refused, {} running replies are cut now, {:.0} s after the stop: [{}]", ran.len(), stopped.elapsed().as_secs_f64(), ran.join(", ")));
         }
         thread::sleep(Duration::from_millis(20));
     }

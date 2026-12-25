@@ -164,6 +164,41 @@ coarser, 7 one step finer, and one differs by more. Full FP8 with them has the
 same top token at 92.7 % of the positions, a KL of 0.0504 and an NLL change of
 +0.0202 (0.0037). The old table clips nothing on these texts either.
 
+### The attention output in BF16
+
+`--precision fp8-wo-bf16` keeps `W_o` of every layer in BF16 without a
+hand-made table. HL-225, 2026-12-25, one lane, K/V in BF16. Speeds: 262,144
+positions, one load of each format, DFlash2 or no drafter. Distances: 8,192
+positions, against the original checkpoint calculated in 32-bit on a
+processor, 118 texts of 340 places, 40,120 places in all.
+
+| | `fp8` | `fp8-wo-bf16` | Difference |
+|---|---:|---:|---:|
+| KL to the 32-bit model | 0.05421 | 0.04696 | -13.4 % (95 % range -17.2 to -9.4) |
+| Perplexity ratio to the 32-bit model | 1.0029 (0.0023) | 1.0022 (0.0025) | none measurable |
+| Same first choice | 94.11 % | 94.86 % | +0.75 points |
+| Step, K=0 | 6.639 ms | 6.739 ms | +1.5 % |
+| Step, DFlash2, at equal drafted width | | | +1.6 % |
+| Time a token, DFlash2 (the replies differ) | 3.96 ms | 4.10 ms | +3.5 % |
+| Prompt of 2,000 tokens | 4,684 tok/s | 4,616 tok/s | -1.4 % |
+| Prompt of 32,600 tokens | 7,432 tok/s | 7,250 tok/s | -2.4 % |
+| HBM plan | 54.42 GiB | 54.74 GiB | +0.32 GiB |
+
+The range comes from drawing whole texts again and again. 92 texts got closer
+and 26 farther. By kind:
+
+| Texts | Number | KL | 95 % range |
+|---|---:|---:|---:|
+| Code | 34 | -14.3 % | -21.8 to -5.0 |
+| Other languages | 34 | -14.8 % | -19.0 to -10.4 |
+| Prose | 35 | -18.8 % | -24.2 to -13.0 |
+| Tables | 15 | +10.1 % | -3.7 to +22.3 |
+
+So tables are not shown to be better. Replies were the same in every block
+size, with drafts and after a resume. Several lanes and prompts above 32,600
+tokens were not run on a card in this format. Achieved HBM bandwidth was not
+recorded. It is a choice, and `fp8` stays what it was.
+
 ### Speed
 
 One rented HL-225 on PCIe x8, 2026-12-24, one lane at 131,072 positions, K/V

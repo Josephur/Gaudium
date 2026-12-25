@@ -3492,7 +3492,7 @@ mod tests {
                 Err(self.0.clone())
             }
         }
-        for failed in [Failed::step_refused(WHY), WHY.into()] {
+        for failed in [Failed::step_refused(WHY), Failed::not_finite(false), WHY.into()] {
             let (a, b) = UnixStream::pair()?;
             let mut srv = Refusing(failed.clone());
             let handle = std::thread::spawn(move || serve_on_link(PROFILE, &mut Link::new(b).unwrap(), &mut srv));
