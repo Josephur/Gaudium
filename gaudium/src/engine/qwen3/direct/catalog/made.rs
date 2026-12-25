@@ -6,7 +6,7 @@ use g2cf_exec::{
     packets::PacketError,
     tpc::{IndexSpace, KernelSpec, Operand, Tensor, ValidateArgs},
 };
-use crate::engine::{direct_abi::{Sig, HALVES}, qwen3::direct::Result};
+use crate::engine::{direct_abi::{Sig, HALVES, ONE}, qwen3::direct::Result};
 use std::{collections::BTreeMap, sync::RwLock};
 
 pub(in super::super) const ADD_NORMP_PIN: [u8; 48] = pin("a976bc2f96fcb6fedb03efb6c4efcd1b14974fc30bc57122f7a11926ef9a8819ca26525936d7663250fae7075bb83499");
@@ -31,17 +31,24 @@ const GDN_BUILDS: [[(&str, [u8; 48]); 5]; 2] = [
     [
         ("gdn_prepg_k16r2_gaudi2.o", pin("a8cfdcaafcb5eeaa7152eb3389a6419b36934aec77b0f5e001ac3496c3453b2b8145777b4ed482e1ceebcdbb469bbcf5")),
         ("direct_prompt_prepa_gaudi2.o", pin("22b642824d491a7a08c03ee5b0dd2899e589ea829d831108db7a6ea06fdbb9c29e95d4168fa02b618bf671f8befac2f9")),
-        ("gdn_grid_k16r2_gaudi2.o", pin("971c6de2b6b561564e679dc9b4e9ae593ee2313fd0a68b546dd873c2ecba78d4af7eb0e0ab77dc841e7ecd8b2dc856f5")),
-        ("gdn_grid_tile_k16r2_gaudi2.o", pin("e412c142e4a75f8267c617898c46a80be7710f65e35017a2538d110ff840f47a92728b519c81e290aee4b1d441d785c0")),
+        ("gdn_grid_k16r2_gaudi2.o", pin("a13fa9aac542d18a5e6e0989cf6054104176b252a00fe7661927fd097e35124c43d81d4e2ca2d4dd8c8f6a45612a9aa3")),
+        ("gdn_grid_tile_k16r2_gaudi2.o", pin("2e6c9f0b9c7965338b6f7796eaa5a49a7e76151c9d72c564e8e7d839ded2452f55f87c06451225759cbd94c0098907ca")),
         ("gdn_unitj_k16r2_gaudi2.o", pin("fd002abde545a944b31838ce7df4d87e0144eb943385e4825102f105f1170307a3adfd47f21c7a5d355384cb028786e1")),
     ],
     [
         ("gdn_prepg_gaudi2.o", pin("4ac1fff6421a5b11056512d072f37fe963a45ed2ec61ee0bdbd2ddde97be1d841c586961774773a9fb6608367269975a")),
         ("direct_prompt_prepa_gaudi2.o", pin("22b642824d491a7a08c03ee5b0dd2899e589ea829d831108db7a6ea06fdbb9c29e95d4168fa02b618bf671f8befac2f9")),
-        ("gdn_grid_gaudi2.o", pin("965128eee38207fc12fcdf152fa005d554ad064345d0f93081c2e2d25c8aba6d18708647063c21a49572d155b3a227d6")),
-        ("gdn_grid_tile_gaudi2.o", pin("280fed7be531dfb001942a4e72339a6f865ec7474a3518a57998d0bb7e30419815cbb46de504bdff5e90fbceb232859f")),
+        ("gdn_grid_gaudi2.o", pin("8b4407ff93374a534e2d474f78454f5e85845545ee2bef08735a9947e95894dbf9ffa5794f8469e0c44cacb9476f5513")),
+        ("gdn_grid_tile_gaudi2.o", pin("db7132192b71a06cc5cad6e0f4697225446889755f4c499f5e8ce16709f56438ac00061ab78e8434fff74d7b25733ed7")),
         ("gdn_unitj_gaudi2.o", pin("0640bc1e27b1447045de4a2318f9392ff7f8fff4703037e155e97d1266d0cad8f9312877a2dd98496508cb037f41a755")),
     ],
+];
+
+/// The conv prep of a whole step with both sides of its kept rows in one operand (`-DGDN_SIDES`), for
+/// two and for three value heads.
+const GDN_SIDES: [(&str, [u8; 48]); 2] = [
+    ("gdn_prepgs_k16r2_gaudi2.o", pin("02b2635976f0b9f045dfd3321101dadd4a2a41495f03718c4b526f6a54969559c92752942a34f94595f0bf031cd81399")),
+    ("gdn_prepgs_gaudi2.o", pin("e6c2d07bdf66083fbdacd589ccda2635f93b303c7508a35d32a64ebae4e59608e7bcc16a64e613c5323157eef54e0958")),
 ];
 
 /// The builds for `values` value heads.
@@ -62,7 +69,7 @@ const GDN_POST_PROMPT_PIN: [u8; 48] = pin("f8b68ae6a516c523a3962143d00ca9eff8776
 const GDN_POST_FP8_K16R2_PIN: [u8; 48] = pin("6d0c25a68f5ada955c3d1ff055a5789f73d0b7498c123dc6ac2f18c8d8408753d91929689fd908f5a32965f340d8d9d2");
 // the router of eight experts of 256 with a shared one behind a gate, and the shared expert's
 // activation
-const MOE_ROUTE_PIN: [u8; 48] = pin("e9bbb7d7af7b4dba802b99ec6197b386a964f11329e4873bc3a8f17090b21032dd06353806d42d9c6e6d30c50b97b129");
+const MOE_ROUTE_PIN: [u8; 48] = pin("ed6e7b9fea82745a6b42d389a9ee83af4ac7eeb0d4428aa814d728fd5dcc13e34fc99aeae6ed2657cab566e204bfe742");
 const MOE_ACT_PIN: [u8; 48] = pin("d5196a5458272b725ea8f970d58120f7abc07db47bb7d0e500c936a6afe622b203be848b3c19fd301cc3d87975ee811f");
 
 // a tile of several texts: every row's own position, and the rows it attends to (-DPACKED)
@@ -371,6 +378,16 @@ fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<Shape> {
             // (a box is four neighbouring blocks of 128 channels: they share the loads of a head)
             shape(file, text, ops![B, F, F, F, I, OF, OF, OF, OF, OF], &[t, *flags], Some(space([32 + hv, 1, 1, 1, 1], [4, 1, 1, 1, 1])))
         }
+        // the same of a whole step, which reads the row a word names on one side and writes to the other
+        // TODO(rusty-bends-overhaul): the operand holds two sides of at least the step's rows. The engine
+        // checks the word before every launch (`sides`).
+        ("gaudium_gdn_prep_sides", [], [&[z, t], &[c, 4], &[1], q @ &[128, hv, _], k, v, &[kept, 3, rows]])
+            if matches!(t, 1..=16) && c == 128 * (32 + hv) && [c, c + 128 * hv].contains(&z) && kept == c
+                && [q, k, v].iter().all(|d| **d == [128, hv, t]) && rows.is_multiple_of(2) && t <= rows / 2 =>
+        {
+            let (file, text) = match hv { 32 => GDN_SIDES[0], 48 => GDN_SIDES[1], _ => return None };
+            shape(file, text, ops![B, F, I, OF, OF, OF, OF], &[t], Some(space([32 + hv, 1, 1, 1, 1], [4, 1, 1, 1, 1])))
+        }
         // the same of a tile of whole chunks: q and k by row for the norm below, v by chunk
         ("gaudium_gdn_prep", [0], [&[_, t], &[_, 4], &[c, 3, 1], &[_], &[slot], y, &[128, 64, hv, n], last, none])
             if t == 64 * n && n > 1 && matches!(slot, 1 | 2) && c == 128 * (32 + hv) && gdn_rows(dims, c, hv)
@@ -397,7 +414,18 @@ fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<Shape> {
             let (file, text) = gdn_builds(hv)?[if t > 16 { 3 } else { 2 }];
             shape(file, text, ops![F, F, F, F, F, I, I, OF, OF, OF, OF], &[t], line(16))
         }
-        // a prompt tile's output norm and gate for 48 value heads, behind the whole projection
+        // the gates of a few rows, of one lane or of several, on one core
+        ("gaudium_gdn_gate", [], [&[128, t], &[64], &[64], &[64, a], &[64, b]]) if [a, b] == [t; 2] && (1..=32).contains(&t) => {
+            shape("gdn_gate_gaudi2.o", GDN_GATE_PIN, ops![B, F, F, OF, OF], &[t], Some(ONE))
+        }
+        // the output norm and gate of as few for 48 value heads, behind the whole projection
+        ("gaudium_gdn_post", [0], [&[128, 48, t], &[16384, a], &[128], &[6144, b]]) if [a, b] == [t; 2] && (1..=32).contains(&t) => {
+            shape("gdn_postd_gaudi2.o", GDN_POSTD_PIN, ops![F, B, F, OB], &[t, 0], line(48))
+        }
+        ("gaudium_gdn_post_fp8", [0], [&[128, 48, t], &[16384, a], &[128], &[1], &[6144, b]]) if [a, b] == [t; 2] && (1..=32).contains(&t) => {
+            shape("gdn_postd_fp8_gaudi2.o", GDN_POSTD_FP8_PIN, ops![F, B, F, F, O8], &[t, 0], line(24))
+        }
+        // a prompt tile's
         ("gaudium_gdn_post", [0], [&[128, 48, t], &[16384, a], &[128], &[6144, b]]) if [a, b] == [t; 2] && t > 32 && t.is_multiple_of(32) => {
             shape("gdn_post_wide_gaudi2.o", GDN_POST_PROMPT_PIN, ops![F, B, F, OB], &[t, 0], line(24))
         }
@@ -410,7 +438,7 @@ fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<Shape> {
         }
         // the eight best of 256 experts of every row with their weights, and the shared expert's
         ("gaudium_moe_route", [1], [&[256, t], &[1, a], &[8, b], &[8, c], &[256, d], &[192, 2, e], &[8, f]]) if [a, b, c, d, e, f] == [t; 6] => {
-            shape("moe_routesg_gaudi2.o", MOE_ROUTE_PIN, ops![B, B, OI, OF, OB, OF, OB], &[8, 1], line(t))
+            shape("moe_routesg_gaudi2.o", MOE_ROUTE_PIN, ops![F, B, OI, OF, OB, OF, OB], &[8, 1], line(t))
         }
         ("gaudium_moe_act", [512, 256], [&[512, t], &[512, a], &[192, 2, b], &[512, c]]) if t > 0 && [a, b, c] == [t; 3] => {
             shape("moe_act_gaudi2.o", MOE_ACT_PIN, ops![B, B, F, OB], &[512, 256], Some(space([1, t, 1, 1, 1], [1, t.div_ceil(24), 1, 1, 1])))
@@ -556,7 +584,7 @@ mod tests {
         }
         let want = "add_fwd_bf16 argmax_fwd_bf16 concat direct_scaled_swiglu gather_fwd_bf16 gaudium_attn_softmax16 gaudium_attn_softmax_chunk gaudium_df_attn_prep gaudium_df_ctx gaudium_df_ids gaudium_df_next gaudium_df_post gaudium_df_topk1 gaudium_df_topk2 gaudium_df_walk \
             gaudium_ds_base gaudium_ds_codes gaudium_ds_finish gaudium_ds_read gaudium_ds_score gaudium_ds_softmax gaudium_ds_softr gaudium_fused_add_norm \
-            gaudium_fused_add_norm_fp8 gaudium_samp_bmax gaudium_samp_final gaudium_samp_gumbel gaudium_samp_init gaudium_samp_part gaudium_samp_red \
+            gaudium_fused_add_norm_fp8 gaudium_gdn_gate gaudium_gdn_post gaudium_gdn_post_fp8 gaudium_samp_bmax gaudium_samp_final gaudium_samp_gumbel gaudium_samp_init gaudium_samp_part gaudium_samp_red \
             mult_fwd_bf16 rms_norm_fwd_bf16 scale silu_fwd_bf16";
         assert_eq!(seen.into_iter().collect::<Vec<_>>(), want.split_whitespace().collect::<Vec<_>>());
     }
@@ -589,6 +617,13 @@ mod tests {
                 let conv = [vec![12288, t], vec![8192, 4], vec![8192, 3, 1], vec![8192], vec![2]];
                 runs.push(("gaudium_gdn_prep", vec![0], conv.into_iter().chain(made).collect(), "direct_prompt_prepa_gaudi2.o", 64 * n));
                 runs.push(("gaudium_gdn_unit", vec![], vec![vec![128, t, 32], vec![128, 128, 32, n], vec![128, 128, 16, n], vec![128, 64, 16, n]], "gdn_unitj_k16r2_gaudi2.o", 2 * t));
+            }
+            if t <= 16 {
+                // a whole step has both sides of the kept rows in one operand
+                let sides = |side: u32| vec![vec![12288, t], vec![8192, 4], vec![1], qkv.to_vec(), qkv.to_vec(), qkv.to_vec(), vec![8192, 3, 2 * side]];
+                runs.push(("gaudium_gdn_prep_sides", vec![], sides(16), "gdn_prepgs_k16r2_gaudi2.o", 64));
+                let made = |dims: &[Vec<u32>]| rule("gaudium_gdn_prep_sides", &[], &dims.iter().map(|d| &d[..]).collect::<Vec<_>>());
+                assert!(made(&sides(t)).is_some() && (t == 1 || made(&sides(t - 1)).is_none()), "sides of fewer rows than the step's");
             }
             for (guid, params, mut dims, file, steps) in runs {
                 let views = |d: &[Vec<u32>]| rule(guid, &params, &d.iter().map(|d| &d[..]).collect::<Vec<_>>());

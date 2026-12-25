@@ -21,11 +21,10 @@
 //! these regions at load and on each request. No row from a previous
 //! request, including a partially written block, is reused.
 //!
-//! **Context bound.** `df_nofix` is the one tensor of the weights that may
-//! change with a request ([`Checkpoint::bound`]). Its load value means that
-//! every position below the cursor has a row. A request whose context passes
-//! start above position 0 writes its first position there before its first
-//! step. Only rings have such a bound.
+//! **Context bound.** `df_nofix` belongs to the state of a request
+//! ([`Checkpoint::bound`]). Zeros mean that every position below the cursor
+//! has a row. A drafter that was not given the rows below some position gets
+//! that position there before it runs again. Only rings have such a bound.
 //!
 //! **Inputs of a step** ([`DraftPlan::inputs`], all written by the step):
 //! - `df_tap_{i}`, BF16 `{hidden, rows}`: for target layer

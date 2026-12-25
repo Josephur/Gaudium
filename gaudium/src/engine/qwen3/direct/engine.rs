@@ -404,11 +404,11 @@ fn target(cfg: &EngineConfig, what: &str) -> Reply<ModelSpec> {
 /// [`fp8_values_unasked`] with FP8 weights.
 // TODO(rusty-bends-overhaul): a load has FP8 values exactly where `fp8_values` of its model says so, and
 // never where BF16 ones were asked for; with FP8 K/V `bf16_values` is never set.
-fn with_values(model: ModelSpec, asked: Option<bool>) -> Reply<ModelSpec> {
-    let bf16 = model.fp8_weights && model.kv_dtype == KvDtype::KvBf16 && !asked.unwrap_or(fp8_values_unasked(model.is_embedding));
+pub(crate) fn with_values(model: ModelSpec, asked: Option<bool>) -> Reply<ModelSpec> {
+    let bf16 = model.fp8_weights && model.kv_dtype == KvDtype::KvBf16 && !asked.unwrap_or(fp8_values_unasked(model.is_embedding, model.is_moe()));
     let model = ModelSpec { bf16_values: bf16, ..model };
     if asked == Some(true) && !super::fp8_values(&model) {
-        return Err("--kv-cache bf16-fp8 needs FP8 weights, and a dense model whose heads have kernels for FP8 values".into());
+        return Err("--kv-cache bf16-fp8 needs FP8 weights, and a model whose heads have kernels for FP8 values".into());
     }
     Ok(model)
 }
@@ -445,7 +445,6 @@ pub(crate) fn qualify(mut model: ModelSpec, cfg: &EngineConfig, what: &str) -> R
     if model.is_moe() {
         let missing = [
             (embeds, "embeddings"),
-            (cfg.lanes != 1 && cfg.spec.is_some(), "a drafter on several lanes"),
             (cfg.spec.as_ref().is_some_and(|s| !matches!(s.method, SpecMethod::DFlash2 { .. })), "a drafter but DFlash2"),
             (cfg.moe_form == crate::verified::IkMoeForm::IkMoeDense, "the dense form of the experts (--moe-form dense)"),
             (cfg.moe_cache_mb + cfg.moe_cache_host_mb > 0, "an expert cache"),
@@ -453,7 +452,10 @@ pub(crate) fn qualify(mut model: ModelSpec, cfg: &EngineConfig, what: &str) -> R
         if let Some((_, what)) = missing.iter().find(|(on, _)| *on) {
             return Err(format!("Direct Qwen3.6 with routed experts does not support {what} yet"));
         }
-        super::batch::passes(cfg.lanes)?;
+        if cfg.lanes > 1 && cfg.spec.is_some() {
+            super::batch::passes_drafting(cfg.lanes)?;
+        }
+        super::batch::passes(cfg.lanes, fp8)?;
     }
     if embeds {
         let missing = [
@@ -594,6 +596,15 @@ pub(crate) fn descriptor(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>, ModelSpe
     block.check_target(&model)?;
     Ok((draft, widths, model, block))
 }
+
+/// The model a load of `cfg` runs, with its formats, and whether its drafter runs FP8 weights.
+pub(crate) fn admitted_formats(cfg: &EngineConfig) -> Reply<(ModelSpec, bool)> {
+    match proposals(cfg)? {
+        (Proposals::Drafter { block: Drafter::DSpine(dc), .. }, _, model) => Ok((model, dc.fp8)),
+        (_, _, model) => Ok((model, false)),
+    }
+}
+
 // TODO(rusty-bends-overhaul): classify each physical field once, independent
 // of the number of logical views. The full plan includes page and line gaps.
 pub(super) fn report(

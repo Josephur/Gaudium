@@ -5,8 +5,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 /// Gaudi 2 `fp8_143` maximum finite representable magnitude (`S.1110.111` = 240.0).
@@ -369,10 +370,26 @@ pub fn keep_sites_in_bf16(text: &str, keep: &str) -> Result<(String, usize), Str
     }
 }
 
+/// Writes `path` whole or not at all, through a new file beside it that no other writer has: two loads may
+/// convert the same matrix at the same time, each its codes and its scales.
+// TODO(rusty-bends-overhaul): a file gets the name `path` only with all of `bytes` in it and nothing else.
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path)
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?.to_string_lossy();
+    let (mut file, tmp) = loop {
+        let tmp = path.with_file_name(format!("{name}.{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        match fs::File::create_new(&tmp) {
+            Ok(file) => break (file, tmp),
+            // (a program with this number left it when it was stopped)
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    };
+    let done = file.write_all(bytes).and_then(|()| fs::rename(&tmp, path));
+    if done.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    done
 }
 
 pub fn cache_store_fp8(dir: &Path, name: &str, w8: &[u8], scale: &[f32]) -> io::Result<()> {
@@ -411,6 +428,20 @@ pub fn cache_load_fp8(
     Ok(usable_scales(&scale).then_some((w8, scale)))
 }
 
+/// The scales stored under `name`; `None` when a load converts the matrix, as for [`cache_load_fp8`].
+// TODO(rusty-bends-overhaul): scales are returned only beside codes of the shape asked for.
+pub(crate) fn cache_scales(dir: &Path, name: &str, n: usize, k: usize) -> io::Result<Option<Vec<f32>>> {
+    let p_sc = dir.join(format!("{name}.scale"));
+    let (Ok(m_w8), Ok(m_sc)) = (fs::metadata(dir.join(format!("{name}.w8"))), fs::metadata(&p_sc)) else {
+        return Ok(None);
+    };
+    if m_w8.len() != (n * k) as u64 || m_sc.len() != (n * 4) as u64 || n * k < 8 {
+        return Ok(None);
+    }
+    let scale: Vec<f32> = fs::read(&p_sc)?.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+    Ok(usable_scales(&scale).then_some(scale))
+}
+
 /// Like [`cache_load_fp8`], with the codes left in the page cache: the `.w8` file is mapped, not
 /// read, so the only copy of a cached matrix is the one into the upload staging memory.
 pub fn cache_map_fp8(
@@ -419,23 +450,8 @@ pub fn cache_map_fp8(
     n: usize,
     k: usize,
 ) -> io::Result<Option<(crate::safetensors::MappedShard, Vec<f32>)>> {
-    let p_w8 = dir.join(format!("{name}.w8"));
-    let p_sc = dir.join(format!("{name}.scale"));
-    let (Ok(m_w8), Ok(m_sc)) = (fs::metadata(&p_w8), fs::metadata(&p_sc)) else {
-        return Ok(None);
-    };
-    if m_w8.len() != (n * k) as u64 || m_sc.len() != (n * 4) as u64 || n * k < 8 {
-        return Ok(None);
-    }
-    let sc_bytes = fs::read(&p_sc)?;
-    let mut scale = Vec::with_capacity(n);
-    for c in sc_bytes.as_chunks::<4>().0 {
-        scale.push(f32::from_le_bytes(*c));
-    }
-    if !usable_scales(&scale) {
-        return Ok(None);
-    }
-    let map = crate::safetensors::MappedShard::open(&p_w8)
+    let Some(scale) = cache_scales(dir, name, n, k)? else { return Ok(None) };
+    let map = crate::safetensors::MappedShard::open(&dir.join(format!("{name}.w8")))
         .map_err(|e| io::Error::other(e.to_string()))?;
     if map.as_bytes().len() != n * k {
         return Ok(None);
@@ -579,6 +595,32 @@ mod tests {
                 assert_eq!(e, "row 4 of 7 holds an infinite or NaN weight");
             }
         }
+    }
+
+    #[test]
+    fn writers_of_one_entry_never_share_a_temporary_file() {
+        let dir = std::env::temp_dir().join(format!("gaudium-fp8-writers-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        // (where a shared one was: its name leads to a file that is not ours)
+        fs::write(dir.join("other"), "kept").unwrap();
+        std::os::unix::fs::symlink(dir.join("other"), dir.join("L0_W_up.tmp")).unwrap();
+        let (codes, scales): (Vec<u8>, _) = ((0..4096).map(|i| i as u8).collect(), [0.5f32; 512]);
+        thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| (0..50).for_each(|_| cache_store_fp8(&dir, "L0_W_up", &codes, &scales).unwrap()));
+            }
+            for _ in 0..200 {
+                // what another load finds meanwhile is absent or whole
+                if let Some(found) = cache_load_fp8(&dir, "L0_W_up", 512, 8).unwrap() {
+                    assert!(found == (codes.clone(), scales.to_vec()));
+                }
+            }
+        });
+        assert_eq!(fs::read_to_string(dir.join("other")).unwrap(), "kept");
+        let mut names: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        assert_eq!(names, ["L0_W_up.scale", "L0_W_up.tmp", "L0_W_up.w8", "other"]);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -60,6 +60,11 @@ fn model_cap(positions: u64) -> u64 {
     (positions / KV_CHUNK).max(1) * KV_CHUNK
 }
 
+/// The memory of the card a load of `cfg` gets. The mock engine has one of the usual size.
+pub(super) fn capacity(cfg: &ServerConfig) -> Option<u64> {
+    if cfg.mock_engine.is_some() { Some(crate::engine::direct_hbm::TEST_CARD_BYTES) } else { card_hbm() }
+}
+
 pub(super) fn card_hbm() -> Option<u64> {
     crate::media::probe::probe_hw_media().map(|p| p.dram_size_bytes).filter(|&n| n > 0)
 }
@@ -67,7 +72,7 @@ pub(super) fn card_hbm() -> Option<u64> {
 /// Runs the checks of a server start for model `id` as `cfg` has it. Gives why the model would be served
 /// without the images it has by default, if so.
 pub(super) fn check(cfg: &ServerConfig, id: &str) -> Result<Option<String>, String> {
-    check_on(cfg, id, card_hbm()).map(|c| c.images_left_out)
+    check_on(cfg, id, capacity(cfg)).map(|c| c.images_left_out)
 }
 
 /// What a passed check knows of the load.
@@ -156,7 +161,7 @@ fn limits(cap: u64, admit: impl Fn(u64) -> Result<(), String> + Sync) -> Limits 
 pub(super) fn describe(state: &AppState, base: &ServerConfig, id: &str) -> Result<String, String> {
     let idx = state.model_named(id).ok_or("Unknown model")?;
     let m = &state.models[idx];
-    let hbm = card_hbm();
+    let hbm = capacity(base);
     let cap = cap_of(base, &m.id, offered(base, &m.id, &m.dir));
     let planned = AtomicBool::new(true);
     // (what each size it tries would leave out is no news: no load has that size)

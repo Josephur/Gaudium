@@ -1390,8 +1390,16 @@ fn append_moe_sublayer_inner(
         )
     };
 
-    // Router and shared-expert gate logits, in the model dtype, from the unquantised rows.
-    let rl = lin(gb, h2, &format!("{wpfx}W_router"), hid, ne, &format!("{lpfx}rlogit"));
+    // Router and shared-expert gate logits from the unquantised rows. The router's stay in f32 until
+    // the experts are picked: rounded to the model dtype, scores that differ become equal, and the
+    // choice between them falls to the lower number.
+    // TODO(rusty-bends-overhaul): no rounding stands between the router's sums and the choice.
+    let rl = {
+        let w = gb.get_or_add_persistent_tensor(format!("{wpfx}W_router"), SynDataType::Bf16, &[hid, ne]);
+        let y = buf(gb, format!("{lpfx}rlogit"), SynDataType::Float, &[ne, t]);
+        gb.op_gemm(format!("{lpfx}rlogit_gemm"), h2, w, y, false, true);
+        y
+    };
     let sgl = lin(gb, h2, &format!("{wpfx}W_sgate"), hid, 1, &format!("{lpfx}sgl"));
     let rid = buf(gb, format!("{lpfx}rid"), SynDataType::Int32, &[ek, t]);
     let rw = buf(gb, format!("{lpfx}rw"), SynDataType::Float, &[ek, t]);

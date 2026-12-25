@@ -236,10 +236,6 @@ impl Reset {
     pub(super) fn rows(&self, s: &mut Session<'_, '_>) -> Result<()> {
         self.clear(s.s, s.lease, self.regular..self.regular + self.rows)
     }
-    /// Both.
-    pub(in super::super) fn whole(&self, session: &mut DagSession, lease: &Lease) -> Result<()> {
-        self.clear(session, lease, 0..self.regular + self.rows)
-    }
     pub(in super::super) fn release(self, session: &mut DagSession) -> Result<()> {
         super::super::cleanup::release_all(self.dags, |dag| session.release(dag))
     }

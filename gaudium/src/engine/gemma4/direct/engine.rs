@@ -5,10 +5,11 @@ use super::codes::CALIBRATE;
 use super::image::{sizes, tower};
 use super::plan::{check_context, dims, padded_hidden, prompt_layers, session_bytes, Draft, Extra, LaneBytes, LaneLayout, Layout, Soft, CHUNK};
 use super::reuse::{plan_kept, Kept};
-use super::runtime::{plan_for, report, EncoderBytes};
+use super::runtime::{host_steps, plan_for, report, EncoderBytes};
 use super::taps;
 use crate::engine::direct_audio::AudioInput;
 use crate::engine::direct_lanes::{lanes_config, LaneKeep};
+use crate::engine::direct_load::packing::load_threads;
 use crate::engine::direct_prefix::MAX_SLOTS;
 use crate::engine::direct_vit::{DirectVit, Tower};
 use crate::engine::fp8_onescale::Fp8Files;
@@ -17,6 +18,7 @@ use crate::engine::gemma4::{spec::G4SpecCfg, vision::run::G4vGeo, G4Dims};
 use crate::engine::insight::direct::DirectPlan;
 use crate::engine::mem_report::MemReport;
 use crate::engine::EngineConfig;
+use crate::hostmem::Stage;
 use crate::model_spec::{ModelFamily, ModelSpec};
 
 type Reply<T> = std::result::Result<T, String>;
@@ -50,6 +52,7 @@ pub(crate) struct Admitted {
     pub(crate) suppress: Vec<[u32; 2]>,
     /// Validated activation steering plan when `--steer` is configured.
     pub(crate) steer: Option<crate::engine::direct_steer::SteerPlan>,
+    pub(crate) layout: Layout,
     pub(crate) report: MemReport,
     pub(crate) total: u64,
 }
@@ -156,7 +159,7 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
             eos.push(id);
         }
     }
-    Ok(Admitted { spec, d, ctx, eos, kept, taps, tap_bytes, images, tower, encoder_bytes, audio, hearing, draft, fp8, suppress, steer, report, total })
+    Ok(Admitted { spec, d, ctx, eos, kept, taps, tap_bytes, images, tower, encoder_bytes, audio, hearing, draft, fp8, suppress, steer, layout, report, total })
 }
 
 /// What a load of several lanes holds beside its one-lane layout, the readers of its `taps` and its
@@ -188,6 +191,19 @@ fn check_shape(d: &G4Dims) -> Reply<()> {
 }
 
 impl Admitted {
+    /// Refuses a load this host has no memory for, before the card is asked for. `requests`: what its
+    /// requests may keep beside it.
+    // TODO(rusty-bends-overhaul): whatever a load takes of the host is weighed at once.
+    pub(super) fn check_host(&self, requests: impl IntoIterator<Item = Stage>) -> Reply<()> {
+        crate::engine::direct_load::host::check(&self.host_steps(), requests)
+    }
+
+    fn host_steps(&self) -> Vec<Stage> {
+        let [[seen, _], [heard, _]] = self.encoder_bytes;
+        let layers = [self.images.as_ref().map_or(0, |(geo, _)| geo.d.layers), self.hearing.as_ref().map_or(0, AudioTower::layers)];
+        host_steps(&self.layout, self.fp8.as_ref(), self.images.as_ref().map(|(geo, _)| &geo.d), [(seen, layers[0]), (heard, layers[1])], load_threads())
+    }
+
     /// The HBM a load takes from its session behind the layout.
     pub(super) fn beside_bytes(&self) -> u64 {
         self.kept.bytes() + self.tap_bytes + self.encoder_bytes.as_flattened().iter().sum::<u64>()
@@ -222,6 +238,11 @@ pub(crate) fn serving_lanes(cfg: &EngineConfig, profile: bool) -> Reply<(u64, cr
     let load = admit(cfg, card_bytes(), profile)?;
     let got = EngineConfig { prefix_slots: load.kept.slots, ..cfg.clone() };
     Ok((load.total, crate::engine::direct_beside::Beside::of(cfg, &got, false, &[], &load.report)))
+}
+
+/// The model a load of `cfg` runs, with its formats.
+pub(crate) fn admitted_spec(cfg: &EngineConfig) -> Reply<ModelSpec> {
+    Ok(admit(cfg, None, false)?.spec)
 }
 
 /// The HBM a load of `cfg` reserves: the plan the owner allocates.

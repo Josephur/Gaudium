@@ -765,6 +765,76 @@ fn the_files_api_is_off_without_a_directory() {
         text.contains("file_id sources need the Files API"),
         "{text}"
     );
+    let msg_img = r#"{"model":"m","max_tokens":8,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"file","file_id":"file-000000000000000000000000"}}]}]}"#;
+    let (status, text) = h.post("/v1/messages", msg_img);
+    assert_eq!(status, 400, "{text}");
+    assert!(
+        text.contains("file_id sources need the Files API") && text.contains("--files-dir"),
+        "{text}"
+    );
+    let resp_img = r#"{"input":[{"role":"user","content":[{"type":"input_image","file_id":"file-000000000000000000000000"}]}]}"#;
+    let (status, text) = h.post("/v1/responses", resp_img);
+    assert_eq!(status, 400, "{text}");
+    assert!(
+        text.contains("file_id sources need the Files API")
+            && text.contains("--files-dir")
+            && !text.contains("keeps no files"),
+        "{text}"
+    );
+}
+
+/// A minimal valid RGB PNG of `w` x `h` pixels with solid colour `rgb` (uncompressed zlib stored
+/// blocks), so uploads exercise real PNG sniffing and decoding.
+fn png_bytes(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(crc & 1));
+            }
+        }
+        !crc
+    }
+    fn chunk(out: &mut Vec<u8>, tag: &[u8; 4], body: &[u8]) {
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(tag);
+        out.extend_from_slice(body);
+        let crc = crc32(&out[start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+    let mut raw = Vec::with_capacity(h as usize * (1 + w as usize * 3));
+    for _ in 0..h {
+        raw.push(0); // filter type None
+        for _ in 0..w {
+            raw.extend_from_slice(&rgb);
+        }
+    }
+    let mut zlib = vec![0x78, 0x01];
+    let mut blocks = raw.chunks(65535).peekable();
+    while let Some(block) = blocks.next() {
+        zlib.push(u8::from(blocks.peek().is_none()));
+        let len = block.len() as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(block);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in &raw {
+        a = (a + u32::from(byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB, no interlace
+    let mut out = Vec::from(b"\x89PNG\r\n\x1a\n".as_slice());
+    chunk(&mut out, b"IHDR", &ihdr);
+    chunk(&mut out, b"IDAT", &zlib);
+    chunk(&mut out, b"IEND", &[]);
+    out
 }
 
 /// The bytes of the synthetic image `image_url` makes.
@@ -1140,6 +1210,7 @@ fn an_earlier_file_that_cannot_be_read_does_not_block_the_conversation() {
         (messages, format!(r#"{{"type":"image","source":{{"type":"file","file_id":"{gone}"}}}}"#), false),
         (responses, format!(r#"{{"type":"input_file","filename":"a.pdf","file_data":"{broken}"}}"#), true),
         (responses, format!(r#"{{"type":"input_file","file_id":"{gone}"}}"#), false),
+        (responses, format!(r#"{{"type":"input_image","file_id":"{gone}"}}"#), false),
         (responses, r#"{"type":"input_file","filename":"a.pdf","file_url":"https://example.com/a.pdf"}"#.into(), true),
         (responses, r#"{"type":"input_file","filename":"a.pdf"}"#.into(), true),
     ] {
@@ -1376,4 +1447,258 @@ fn an_upload_past_the_uploads_in_progress_is_refused_with_429() {
     drop(busy);
     assert_eq!(upload(st, "", &part).0, 200);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn responses_input_image_file_id_resolves_and_validates() {
+    let dir = tmp_dir("responses-input-image");
+    let h = with_files(vision_harness(4096, 4096), &dir, 1 << 22, 1 << 21, Some("k1"));
+    let st = &h.state;
+    let auth = "Authorization: Bearer k1";
+    let png = png_bytes(256, 256, [220, 40, 40]);
+
+    // upload a real PNG without an explicit Content-Type so magic-byte sniffing records image/png
+    let (status, f) = upload(
+        st,
+        auth,
+        &[
+            ("purpose", None, None, b"vision"),
+            ("file", Some("red.png"), None, &png),
+        ],
+    );
+    assert_eq!(status, 200, "{}", f.dump());
+    let png_id = s(&f, &["id"]).to_string();
+
+    // upload non-image files (text and PDF) and a file belonging to a different API key
+    let (_, f) = upload(
+        st,
+        auth,
+        &[
+            ("purpose", None, None, b"user_data"),
+            ("file", Some("notes.txt"), Some("text/plain"), b"Not an image."),
+        ],
+    );
+    let txt_id = s(&f, &["id"]).to_string();
+    let pdf = small_pdf("Not an image");
+    let (_, f) = upload(
+        st,
+        auth,
+        &[
+            ("purpose", None, None, b"user_data"),
+            ("file", Some("doc.pdf"), Some("application/pdf"), &pdf),
+        ],
+    );
+    let pdf_id = s(&f, &["id"]).to_string();
+    let other_owner = st
+        .files
+        .as_ref()
+        .unwrap()
+        .create(
+            &file_store::Owner::of_key("k2"),
+            "secret.png",
+            Some("image/png"),
+            "vision",
+            false,
+            &png,
+        )
+        .unwrap();
+
+    // baseline inline image_url tower input
+    h.script("Red square.");
+    let inline_body = format!(
+        r#"{{"model":"vl","input":[{{"role":"user","content":[{{"type":"input_image","image_url":"data:image/png;base64,{}"}},{{"type":"input_text","text":"Describe it."}}]}}]}}"#,
+        b64(&png)
+    );
+    let (status, _, text) = send(st, "POST", "/v1/responses", auth, inline_body.as_bytes());
+    assert_eq!(status, 200, "{text}");
+    let expected_tower = h.images.lock().unwrap().last().unwrap().clone();
+    assert_eq!(expected_tower, vec![(16, 16, 256 * 1536)]);
+
+    // input_image with file_id (plus detail and null image_url) reaches the vision path identically
+    h.script("Red square.");
+    let by_id_body = format!(
+        r#"{{"model":"vl","input":[{{"role":"user","content":[{{"type":"input_image","file_id":"{png_id}","image_url":null,"detail":"high"}},{{"type":"input_text","text":"Describe it."}}]}}]}}"#
+    );
+    let (status, _, text) = send(st, "POST", "/v1/responses", auth, by_id_body.as_bytes());
+    assert_eq!(status, 200, "{text}");
+    let prompt = h.last_prompt();
+    assert_eq!(prompt.matches("<|image_pad|>").count(), 64, "{prompt}");
+    assert!(prompt.contains("Describe it."), "{prompt}");
+    assert_eq!(
+        h.images.lock().unwrap().last().unwrap(),
+        &expected_tower
+    );
+    let first_resp_id = s(&json::parse_json(&text).unwrap(), &["id"]).to_string();
+
+    // /v1/responses/input_tokens resolves input_image file_id too
+    let (status, _, text) = send(
+        st,
+        "POST",
+        "/v1/responses/input_tokens",
+        auth,
+        by_id_body.as_bytes(),
+    );
+    assert_eq!(status, 200, "{text}");
+
+    // function_call_output with input_image file_id reaches vision
+    h.script("Tool image seen.");
+    let tool_body = format!(
+        r#"{{"model":"vl","input":[{{"type":"function_call_output","call_id":"call_1","output":[{{"type":"input_image","file_id":"{png_id}"}},{{"type":"input_text","text":"Screenshot."}}]}}]}}"#
+    );
+    let (status, _, text) = send(st, "POST", "/v1/responses", auth, tool_body.as_bytes());
+    assert_eq!(status, 200, "{text}");
+    assert_eq!(
+        h.images.lock().unwrap().last().unwrap(),
+        &expected_tower
+    );
+
+    // non-image files (text and PDF) are refused with 400 and never silently become text
+    for (bad_id, mime) in [(&txt_id, "text/plain"), (&pdf_id, "application/pdf")] {
+        let body = format!(
+            r#"{{"model":"vl","input":[{{"role":"user","content":[{{"type":"input_image","file_id":"{bad_id}"}}]}}]}}"#
+        );
+        let (status, _, text) = send(st, "POST", "/v1/responses", auth, body.as_bytes());
+        assert_eq!(status, 400, "{bad_id}: {text}");
+        assert!(
+            text.contains(&format!("is {mime}, not an image")),
+            "{bad_id}: {text}"
+        );
+    }
+
+    // setting both non-null image_url and file_id is refused cleanly
+    let conflict = format!(
+        r#"{{"model":"vl","input":[{{"role":"user","content":[{{"type":"input_image","image_url":"data:image/png;base64,{}","file_id":"{png_id}"}}]}}]}}"#,
+        b64(&png)
+    );
+    let (status, _, text) = send(st, "POST", "/v1/responses", auth, conflict.as_bytes());
+    assert_eq!(status, 400, "{text}");
+    assert!(
+        text.contains("cannot set both image_url and file_id"),
+        "{text}"
+    );
+
+    // non-string file_id is refused
+    let bad_type = r#"{"model":"vl","input":[{"role":"user","content":[{"type":"input_image","file_id":123}]}]}"#;
+    let (status, _, text) = send(st, "POST", "/v1/responses", auth, bad_type.as_bytes());
+    assert_eq!(status, 400, "{text}");
+    assert!(text.contains("file_id"), "{text}");
+
+    // unknown file_id and another owner's file_id are refused with 400 not found
+    for missing_id in ["file-0000000fffff000000000000", other_owner.id.as_str()] {
+        let body = format!(
+            r#"{{"model":"vl","input":[{{"role":"user","content":[{{"type":"input_image","file_id":"{missing_id}"}}]}}]}}"#
+        );
+        let (status, _, text) = send(st, "POST", "/v1/responses", auth, body.as_bytes());
+        assert_eq!(status, 400, "{missing_id}: {text}");
+        assert!(text.contains("not found"), "{missing_id}: {text}");
+    }
+
+    // delete the uploaded PNG: current turn refuses it, earlier turn becomes an unread note,
+    // and previous_response_id chaining still works because the stored turn kept the data URL
+    let (status, _) = get_json(st, "DELETE", &format!("/v1/files/{png_id}"), auth);
+    assert_eq!(status, 200);
+    let (status, _, text) = send(st, "POST", "/v1/responses", auth, by_id_body.as_bytes());
+    assert_eq!(status, 400, "{text}");
+    assert!(text.contains("not found"), "{text}");
+
+    h.script("Still works.");
+    let chained = format!(
+        r#"{{"model":"vl","previous_response_id":"{first_resp_id}","input":"What colour was it?"}}"#
+    );
+    let (status, _, text) = send(st, "POST", "/v1/responses", auth, chained.as_bytes());
+    assert_eq!(status, 200, "{text}");
+    assert_eq!(
+        h.images.lock().unwrap().last().unwrap(),
+        &expected_tower
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn messages_image_file_source_png_parity() {
+    let dir = tmp_dir("messages-image-png");
+    let h = with_files(vision_harness(4096, 4096), &dir, 1 << 22, 1 << 21, Some("k1"));
+    let st = &h.state;
+    let auth = "x-api-key: k1\r\nanthropic-version: 2023-06-01";
+    let png = png_bytes(256, 256, [30, 180, 70]);
+
+    let (status, f) = upload(
+        st,
+        auth,
+        &[("file", Some("green.png"), None, &png)],
+    );
+    assert_eq!(status, 200, "{}", f.dump());
+    assert_eq!(s(&f, &["mime_type"]), "image/png");
+    let png_id = s(&f, &["id"]).to_string();
+
+    let pdf = small_pdf("Not an image");
+    let (_, f) = upload(
+        st,
+        auth,
+        &[("file", Some("doc.pdf"), Some("application/pdf"), &pdf)],
+    );
+    let pdf_id = s(&f, &["id"]).to_string();
+    let other_owner = st
+        .files
+        .as_ref()
+        .unwrap()
+        .create(
+            &file_store::Owner::of_key("k2"),
+            "other.png",
+            Some("image/png"),
+            "user_data",
+            false,
+            &png,
+        )
+        .unwrap();
+
+    // PNG via file_id reaches vision tower identically to inline base64 PNG
+    h.script("Green square.");
+    let body = format!(
+        r#"{{"model":"vl","max_tokens":32,"messages":[{{"role":"user","content":[{{"type":"image","source":{{"type":"file","file_id":"{png_id}"}}}},{{"type":"text","text":"What color?"}}]}}]}}"#
+    );
+    let (status, _, text) = send(st, "POST", "/v1/messages", auth, body.as_bytes());
+    assert_eq!(status, 200, "{text}");
+    assert_eq!(h.last_prompt().matches("<|image_pad|>").count(), 64);
+    assert_eq!(
+        h.images.lock().unwrap().last().unwrap(),
+        &vec![(16, 16, 256 * 1536)]
+    );
+
+    // tool_result image with file_id reaches vision too
+    h.script("Tool green square.");
+    let tool_body = format!(
+        r#"{{"model":"vl","max_tokens":32,"messages":[{{"role":"user","content":"Check."}},{{"role":"assistant","content":[{{"type":"tool_use","id":"tu_1","name":"snap","input":{{}}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"tu_1","content":[{{"type":"image","source":{{"type":"file","file_id":"{png_id}"}}}}]}}]}}]}}"#
+    );
+    let (status, _, text) = send(st, "POST", "/v1/messages", auth, tool_body.as_bytes());
+    assert_eq!(status, 200, "{text}");
+    assert_eq!(
+        h.images.lock().unwrap().last().unwrap(),
+        &vec![(16, 16, 256 * 1536)]
+    );
+
+    // PDF refused as image, other owner's file refused as not found, deleted file refused as not found
+    let pdf_img = format!(
+        r#"{{"model":"vl","max_tokens":8,"messages":[{{"role":"user","content":[{{"type":"image","source":{{"type":"file","file_id":"{pdf_id}"}}}}]}}]}}"#
+    );
+    let (status, _, text) = send(st, "POST", "/v1/messages", auth, pdf_img.as_bytes());
+    assert_eq!(status, 400, "{text}");
+    assert!(text.contains("is application/pdf, not an image"), "{text}");
+
+    let other_img = format!(
+        r#"{{"model":"vl","max_tokens":8,"messages":[{{"role":"user","content":[{{"type":"image","source":{{"type":"file","file_id":"{}"}}}}]}}]}}"#,
+        other_owner.id
+    );
+    let (status, _, text) = send(st, "POST", "/v1/messages", auth, other_img.as_bytes());
+    assert_eq!(status, 400, "{text}");
+    assert!(text.contains("not found"), "{text}");
+
+    let (status, _) = get_json(st, "DELETE", &format!("/v1/files/{png_id}"), auth);
+    assert_eq!(status, 200);
+    let (status, _, text) = send(st, "POST", "/v1/messages", auth, body.as_bytes());
+    assert_eq!(status, 400, "{text}");
+    assert!(text.contains("not found"), "{text}");
+
+    let _ = fs::remove_dir_all(&dir);
 }

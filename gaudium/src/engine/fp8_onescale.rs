@@ -15,23 +15,32 @@
 //! Activation scales come from the model's table (`L<l>_{h, core, h2, m}`,
 //! [`super::fp8_graph::ActCalibrator`]); [`layer_table`] writes the factors into the `[64] f32`
 //! table (slots [`sidx`]) that the FP8 producer kernels read.
+use super::direct_load::packing::in_memory;
 use super::fp8_pack::{amax_bf16, encode_bf16};
-use crate::fp8::{cache_map_fp8, cache_store_fp8, e4m3_to_f32, weight_scale_quotient, FP8_MAX};
+use crate::fp8::{cache_map_fp8, cache_scales, cache_store_fp8, e4m3_to_f32, weight_scale_quotient, FP8_MAX};
+use crate::checkpoint_id::{describe, hash_checkpoint};
 use crate::engine::{fp8_pack, EngineConfig};
 use crate::fp8::ActScale;
 use crate::model_spec::ModelSpec;
 use crate::safetensors::MappedShard;
+use crate::synapse::recipe_cache::Sha256;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 /// What an FP8 weight upload needs beyond the checkpoint.
 pub(crate) struct Fp8Files {
     /// The model's activation-scale table (`L<l>_{h, core, h2, m}`).
     pub(crate) act: BTreeMap<String, ActScale>,
-    /// Optional directory of quantised matrices (`--fp8-cache`).
+    /// Optional directory of quantised matrices: this checkpoint's own ([`cache_of`]) below `--fp8-cache`.
     pub(crate) cache: Option<PathBuf>,
+    /// Which checkpoint that is, for a person ([`Self::label`]).
+    pub(crate) about: String,
 }
+
+/// The file in a checkpoint's folder that says which one it is. No load reads it.
+const ABOUT: &str = "checkpoint.txt";
 
 impl Fp8Files {
     /// The files of a load of `spec`, none when it runs BF16 weights. `calibrate` is the command
@@ -61,8 +70,90 @@ impl Fp8Files {
                 path.display()
             );
         }
-        Ok(Some((Self { act, cache: fp8_pack::cache_dir_of(cfg) }, kept)))
+        let cache = fp8_pack::cache_dir_of(cfg).and_then(|dir| cache_of(&dir, &cfg.model_dir));
+        let about = cache.as_ref().map_or(String::new(), |_| about(&cfg.model_dir));
+        Ok(Some((Self { act, cache, about }, kept)))
     }
+
+    /// Before a load stores its first matrix: makes the checkpoint's folder, and writes into a new one which
+    /// checkpoint it is for, as its name does not tell. One that was there stays as it is.
+    // TODO(rusty-bends-overhaul): the file is written only by the load that made the folder, and once.
+    pub(crate) fn label(&self) {
+        let Some(own) = &self.cache else { return };
+        let _ = own.parent().map(std::fs::create_dir_all);
+        if std::fs::create_dir(own).is_ok() {
+            let done = std::fs::File::create_new(own.join(ABOUT)).and_then(|mut f| f.write_all(self.about.as_bytes()));
+            if let Err(e) = done {
+                eprintln!("[gaudium] FP8 cache {}: {ABOUT}, a note for people, was not written: {e}", own.display());
+            }
+        }
+    }
+}
+
+/// What a person reads in the folder of the checkpoint in `model`.
+fn about(model: &Path) -> String {
+    let path = std::fs::canonicalize(model).unwrap_or_else(|_| model.into());
+    let files = describe(model).unwrap_or_else(|e| format!("not known ({e})\n"));
+    format!(
+        "The engine converted the matrices in this folder to FP8 from the checkpoint at\n{}\nas its files were then (bytes, time of the last change, name):\n{files}\nThis file is for people; the engine never reads it. When the checkpoint's files change, their times\nincluded, the engine makes a new folder and leaves this one.\n",
+        path.display()
+    )
+}
+
+/// The folder below `dir` that holds the matrices of the checkpoint in `model` and of no other. Its name
+/// comes from the files of the checkpoint and from this form of its codes, so weights that were replaced
+/// are converted again. Nothing outside it is read or changed, also not the matrices that older programs
+/// left in `dir` itself, which name no checkpoint. `None`, with a line in the log, when the checkpoint
+/// cannot be told from another one: the load converts its weights and keeps nothing.
+// TODO(rusty-bends-overhaul): two checkpoints with different digests never share an entry.
+fn cache_of(dir: &Path, model: &Path) -> Option<PathBuf> {
+    let mut h = Sha256::new();
+    h.update_str("gaudium-fp8-onescale-1");
+    if let Err(e) = hash_checkpoint(&mut h, model) {
+        eprintln!("[gaudium] FP8 cache {}: not used, the checkpoint cannot be told from another one ({e})", dir.display());
+        return None;
+    }
+    let own = match unlinked(&dir.join(format!("checkpoint-{}", &h.finalize_hex()[..16]))) {
+        Ok(own) => own,
+        Err(why) => {
+            eprintln!("[gaudium] FP8 cache {}: not used, this load converts its weights and keeps nothing: {why}", dir.display());
+            return None;
+        }
+    };
+    if !own.exists() && dir.exists() {
+        eprintln!("[gaudium] FP8 cache {}: nothing of this checkpoint yet, so this load converts its weights once and keeps them in {}", dir.display(), own.display());
+    }
+    Some(own)
+}
+
+/// The folder `own` of a checkpoint, which may be a link to a folder of the same name, moved to another
+/// drive: then that one. An error for a link to anything else, for matrices that are links, as they could be
+/// those of another checkpoint or files outside the cache, and for whatever cannot be looked at.
+// TODO(rusty-bends-overhaul): there is no folder yet, or the real one has the checkpoint's name, and every
+// name in it was seen and is no matrix behind a link.
+fn unlinked(own: &Path) -> Result<PathBuf, String> {
+    let at = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
+    let mut real = own.to_path_buf();
+    match std::fs::symlink_metadata(own) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(real),
+        Err(e) => return Err(at(own, e)),
+        Ok(m) if m.is_symlink() => {
+            real = std::fs::canonicalize(own).map_err(|e| format!("{} is a link that leads nowhere ({e})", own.display()))?;
+            if real.file_name() != own.file_name() {
+                return Err(format!("{} is a link to {}, which is not a folder of this checkpoint", own.display(), real.display()));
+            }
+        }
+        Ok(_) => {}
+    }
+    for f in std::fs::read_dir(&real).map_err(|e| at(&real, e))? {
+        let f = f.map_err(|e| at(&real, e))?;
+        let name = f.file_name();
+        let matrix = [".w8", ".scale"].iter().any(|end| name.as_encoded_bytes().ends_with(end.as_bytes()));
+        if matrix && f.file_type().map_err(|e| at(&f.path(), e))?.is_symlink() {
+            return Err(format!("{} is a link", f.path().display()));
+        }
+    }
+    Ok(real)
 }
 
 /// Scale-table slots of one layer (`[64] f32`).
@@ -145,7 +236,7 @@ impl Codes {
 /// [`quantize_pow2`] of an `[n, k]` BF16 matrix through the optional FP8 cache directory
 /// (`--fp8-cache`): entry `<name>_onescale`, in the house format with the one scale repeated per
 /// row, so it cannot be taken for a per-row entry of the same matrix. `src` is read only when the
-/// directory does not hold the matrix.
+/// directory does not hold the matrix. A directory that takes no file costs the conversion at every load.
 // TODO(rusty-bends-overhaul): a cache entry is used only when all n scales are one power of two.
 pub(crate) fn load_matrix<'a>(
     cache: Option<&Path>,
@@ -173,10 +264,24 @@ pub(crate) fn load_matrix<'a>(
         format!("{name}: {e}{}", row.map_or(String::new(), |r| format!(" (row {r} of {n})")))
     })?;
     if let Some(dir) = cache {
-        cache_store_fp8(dir, &entry, &w8, &vec![2f32.powi(-kb); n])
-            .map_err(|e| format!("write FP8 cache entry {entry} in {}: {e}", dir.display()))?;
+        if let Err(e) = cache_store_fp8(dir, &entry, &w8, &vec![2f32.powi(-kb); n]) {
+            eprintln!("[gaudium] FP8 cache entry {entry} was not kept in {}: {e}", dir.display());
+        }
     }
     Ok((Codes::Owned(w8), kb))
+}
+
+/// Whether [`load_matrix`] takes the matrix `name` `[n, k]` from `cache`.
+// TODO(rusty-bends-overhaul): a matrix that counts as cached is one a load does not convert.
+pub(crate) fn cached(cache: Option<&Path>, name: &str, n: u64, k: u64) -> bool {
+    cache.is_some_and(|dir| matches!(cache_scales(dir, &format!("{name}_onescale"), n as usize, k as usize), Ok(Some(_))))
+}
+
+/// The host memory a load takes while it converts the matrices `all`, `(name, n, k)`, that `cache` does not
+/// hold and sends them with `threads` threads ([`in_memory`]). One from the cache is a mapped file.
+// TODO(rusty-bends-overhaul): never below the codes that are alive at one moment.
+pub(crate) fn conversion<'a>(cache: Option<&Path>, all: impl Iterator<Item = (Cow<'a, str>, u64, u64)>, threads: usize) -> u64 {
+    in_memory(all.filter(|(name, n, k)| !cached(cache, name, *n, *k)).map(|(_, n, k)| [n * k, 0]), threads)
 }
 
 /// `kb` when every dequantising scale is the same normal `2^-kb`.
@@ -381,6 +486,132 @@ mod tests {
         assert!(layer_table(3, [0, -20, 0, 0], kb).is_err());
     }
 
+    /// Two checkpoints with one cache, and one whose weights were replaced in place: each gets the codes of
+    /// its own weights, and what an older program left in the directory is neither used nor touched.
+    #[test]
+    fn a_cached_matrix_belongs_to_its_checkpoint() {
+        let root = std::env::temp_dir().join(format!("gaudium-onescale-own-{}", std::process::id()));
+        let cache = root.join("cache");
+        let checkpoint = |name: &str, step: f32| {
+            let (dir, src) = (root.join(name), bf16_bytes(&(0..64).map(|i| i as f32 * step).collect::<Vec<_>>()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("config.json"), "{}").unwrap();
+            let header = r#"{"w":{"dtype":"BF16","shape":[4,16],"data_offsets":[0,128]}}"#;
+            let file = [&(header.len() as u64).to_le_bytes()[..], header.as_bytes(), &src].concat();
+            std::fs::write(dir.join("model.safetensors"), file).unwrap();
+            (dir, src)
+        };
+        let load = |(dir, src): &(PathBuf, Vec<u8>)| {
+            let own = cache_of(&cache, dir).unwrap();
+            let (codes, kb) = load_matrix(Some(&own), "L0_q", 4, 16, || Ok(src.as_slice().into())).unwrap();
+            let (want, exp) = quantize_pow2(src).unwrap();
+            assert_eq!((codes.as_bytes(), kb), (&want[..], exp));
+            matches!(codes, Codes::Mapped(_))
+        };
+        let (a, b) = (checkpoint("a", 0.01), checkpoint("b", -0.01));
+        let (old, scale) = quantize_pow2(&bf16_bytes(&[0.25; 64])).unwrap();
+        cache_store_fp8(&cache, "L0_q_onescale", &old, &[2f32.powi(-scale); 4]).unwrap();
+        assert_eq!([load(&a), load(&b), load(&a), load(&b)], [false, false, true, true]);
+        let a = checkpoint("a", 0.02);
+        assert_eq!([load(&a), load(&b), load(&a)], [false, true, true]);
+        assert_eq!(std::fs::read(cache.join("L0_q_onescale.w8")).unwrap(), old);
+        // no checkpoint, no cache
+        assert!(cache_of(&cache, &root).is_none());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A new folder says which checkpoint it is for. What was there before is never written to.
+    #[test]
+    fn a_new_folder_says_whose_it_is() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("gaudium-onescale-about-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let model = root.join("model");
+        fs::create_dir_all(&model).unwrap();
+        fs::write(model.join("config.json"), "{}").unwrap();
+        fs::write(model.join("model.safetensors"), [1; 64]).unwrap();
+        let files = |about: String| Fp8Files { act: Default::default(), cache: cache_of(&root.join("cache"), &model), about };
+        let first = files(about(&model));
+        let note = first.cache.as_ref().unwrap().join(ABOUT);
+        first.label();
+        let text = fs::read_to_string(&note).unwrap();
+        let place = fs::canonicalize(&model).unwrap();
+        assert!(text.contains(&format!("\n{}\n", place.display())) && text.contains("  model.safetensors\n") && text.contains(" 64  "), "{text}");
+        // written once, and not into a folder that was there without it
+        files("later".into()).label();
+        assert_eq!(fs::read_to_string(&note).unwrap(), text);
+        fs::remove_file(&note).unwrap();
+        first.label();
+        assert!(!note.exists() && first.cache.unwrap().is_dir());
+        // no cache, or none that can be made: the load goes on
+        Fp8Files { act: Default::default(), cache: None, about: String::new() }.label();
+        Fp8Files { act: Default::default(), cache: Some(model.join("config.json/checkpoint")), about: String::new() }.label();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A checkpoint's folder may have moved behind a link, and so may the whole cache. A link to anything else
+    /// is not used: it could give a load the weights of another checkpoint.
+    #[test]
+    fn a_link_leads_only_to_the_folder_of_the_same_checkpoint() {
+        use std::{fs, os::unix::fs::{symlink, PermissionsExt}};
+        let root = std::env::temp_dir().join(format!("gaudium-onescale-links-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let checkpoint = |name: &str, byte: u8| {
+            let dir = root.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("config.json"), "{}").unwrap();
+            fs::write(dir.join("model.safetensors"), [byte; 64]).unwrap();
+            dir
+        };
+        let (a, b) = (checkpoint("a", 1), checkpoint("b", 2));
+        let (cache, away) = (root.join("cache"), fs::canonicalize(&root).unwrap().join("away"));
+        fs::create_dir(&away).unwrap();
+        let [own, other] = [&a, &b].map(|m| cache_of(&cache, m).unwrap());
+        for dir in [&own, &other] {
+            cache_store_fp8(dir, "L0_q_onescale", &[7; 64], &[0.5; 4]).unwrap();
+        }
+        // moved, with a link in its place
+        let moved = away.join(own.file_name().unwrap());
+        fs::rename(&own, &moved).unwrap();
+        symlink(&moved, &own).unwrap();
+        let used = cache_of(&cache, &a).unwrap();
+        assert!(used == moved && cached(Some(&used), "L0_q", 4, 16));
+        // the whole cache behind a link, as ever
+        let link = root.join("link");
+        symlink(&cache, &link).unwrap();
+        assert_eq!([cache_of(&link, &a), cache_of(&link, &b)], [Some(moved.clone()), Some(link.join(other.file_name().unwrap()))]);
+        // the folder of another checkpoint, one with a name of its own, a file, and nothing
+        fs::write(away.join("file"), "mine").unwrap();
+        for to in [&other, &away, &away.join("file"), &away.join("gone")] {
+            fs::remove_file(&own).unwrap();
+            symlink(to, &own).unwrap();
+            assert_eq!(cache_of(&cache, &a), None, "{}", to.display());
+        }
+        // a matrix that is a link, in the folder itself and behind a link
+        fs::remove_file(&own).unwrap();
+        symlink(&moved, &own).unwrap();
+        for file in ["L0_q_onescale.w8", "L0_q_onescale.scale"] {
+            for (dir, model) in [(&moved, &a), (&other, &b)] {
+                let (file, kept) = (dir.join(file), away.join("kept"));
+                fs::rename(&file, &kept).unwrap();
+                symlink(&kept, &file).unwrap();
+                assert_eq!(cache_of(&cache, model), None);
+                // (also when the folder does not show it; a test run by root sees it all the same)
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o111)).unwrap();
+                assert_eq!(cache_of(&cache, model), None);
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+                fs::rename(&kept, &file).unwrap();
+                assert!(cache_of(&cache, model).is_some());
+            }
+        }
+        // what is no folder cannot be looked through; where there is nothing yet, a load makes one
+        fs::remove_dir_all(&other).unwrap();
+        assert_eq!(cache_of(&cache, &b), Some(other.clone()));
+        fs::write(&other, "mine").unwrap();
+        assert_eq!(cache_of(&cache, &b), None);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn a_cached_matrix_is_the_quantised_one() {
         let dir = std::env::temp_dir().join(format!("gaudium-onescale-{}", std::process::id()));
@@ -392,6 +623,9 @@ mod tests {
             assert_eq!(matches!(codes, Codes::Mapped(_)), hit);
             assert_eq!((codes.as_bytes(), k), (&want[..], kb));
         }
+        // a directory that takes no file costs nothing but the conversion
+        let none = dir.join("L0_q_onescale.w8");
+        assert!(matches!(load_matrix(Some(&none), "L0_q", 4, 16, || Ok(src.as_slice().into())), Ok((Codes::Owned(c), _)) if c == want));
         // Another shape, or per-row scales under the entry's name, is never used as one scale.
         assert!(load_matrix(None, "L0_q", 4, 15, || Ok(src.as_slice().into())).is_err());
         cache_store_fp8(&dir, "L1_q_onescale", &want, &[0.5, 0.5, 0.25, 0.5]).unwrap();

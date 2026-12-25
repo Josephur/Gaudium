@@ -324,7 +324,8 @@ fn output_tiles_form_a_complete_ordered_partition_including_the_head_tail() {
         let (col, address) = ends.entry(&t.node).or_insert((0, t.output.address()));
         assert_eq!(t.column, *col);
         assert_eq!(t.output.address(), *address);
-        assert_eq!(t.output.bytes(), u64::from(t.n) * 2);
+        assert_eq!(t.output.bytes(), u64::from(t.n) * if t.f32 { 4 } else { 2 });
+        assert_eq!(t.f32, t.weight.ends_with("_W_router"));
         *address += t.output.bytes();
         *col += u64::from(t.n);
         if t.routed_slot.is_some() {

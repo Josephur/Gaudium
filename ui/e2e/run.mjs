@@ -15,7 +15,8 @@
 // reasoning; Stop ends a streaming reply early and the next message is answered; an attached image
 // reaches the engine; an interface (A2UI) in a scripted reply is drawn, filled in and sent back, and a faulty one
 // leaves the chat whole (--shots saves pictures of both, wide and narrow, light and dark); both chats are still listed after a reload and open with their messages; the Engine &
-// Model dialog switches to a second alias of the checkpoint, which then answers. Exit status 0 when every check passed.
+// Model dialog switches to a second alias of the checkpoint, which then answers; every request named the local day
+// on which its chat began, and a chat changes that day only after 12 hours without a message. Exit status 0 when every check passed.
 
 import { spawn } from 'node:child_process';
 import { attach, findChrome, launch, sleep } from './browser.mjs';
@@ -103,14 +104,27 @@ async function main() {
     browser = launch(chrome, join(work, 'profile'), a.webgl ? [] : ['--disable-gpu']);
     const { cdp, sessionId, page } = await attach(browser);
     const errors = [];
+    const sent = [], counted = [];   // the bodies of the page's chat requests, and of its requests to count a prompt
     cdp.on((m) => {
       if (m.sessionId !== sessionId) return;
+      if (m.method === 'Network.requestWillBeSent') {
+        const { url, postData } = m.params.request;
+        const list = url.endsWith('/v1/chat/completions') ? sent : url.endsWith('/gaudium/count_tokens') ? counted : null;
+        if (list) list.push(JSON.parse(postData));
+      }
       if (m.method === 'Runtime.exceptionThrown') errors.push(m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text);
       if (m.method === 'Runtime.consoleAPICalled' && m.params.type === 'error') errors.push(m.params.args.map((x) => x.value ?? x.description).join(' '));
     });
     await page.send('Runtime.enable');
     await page.send('Page.enable');
     await page.send('DOM.enable');
+    await page.send('Network.enable');
+    // the browser runs on this machine: its local day is this one (the run may pass midnight)
+    const today = (at = Date.now()) => { const d = new Date(at); return [d.getFullYear(), d.getMonth() + 1, d.getDate()].map((x) => String(x).padStart(2, '0')).join('-'); };
+    const firstDay = today();
+    // moves the page's clock from this machine's to `at`, until the page is loaded anew
+    const clock = (at) => page.eval(`{ const real = Date.real ??= Date.now, on = ${+at} - real(); Date.now = () => real() + on; }`);
+    const HOUR = 3600e3;
 
     let n = 0;
     const check = async (what, fn) => {
@@ -163,6 +177,7 @@ async function main() {
       await page.send_message('What time is it?');
       await page.until(`[...document.querySelectorAll('.msg.assistant button')].some((b) => b.textContent.trim() === 'Run')`, 'the approval of the built-in tool call');
       ok(await page.eval(`${lastAssistant}.textContent.includes('get_datetime')`), 'the call names get_datetime');
+      await clock(Date.now() + 72 * HOUR);   // (days later the reply still goes on with the day it began with, see below)
       await page.eval(`[...document.querySelectorAll('.msg.assistant button')].find((b) => b.textContent.trim() === 'Run').click()`);
       await page.until(`[...document.querySelectorAll('.msg.assistant')].some((m) => m.textContent.includes('The tool answered'))`, 'the answer from the tool result');
       await page.idle();
@@ -265,6 +280,45 @@ async function main() {
       await page.send_message('Who answers now?');
       await page.until(`document.querySelectorAll('.msg.assistant').length === 1 && ${lastAssistant}.textContent.includes('Every request with this prompt')`, 'the reply of the second model');
       await page.idle();
+    });
+
+    await check('every chat request names the local day on which its chat began', async () => {
+      ok(sent.length >= 8, `only ${sent.length} chat requests seen`);
+      const other = sent.filter((b) => ![firstDay, today()].includes(b.gaudium_date)).map((b) => b.gaudium_date);
+      ok(other.length === 0, `other days than ${today()}: ${JSON.stringify(other)}`);
+    });
+
+    await check('a chat keeps its day over midnight and a reload, and takes a new one after 12 hours without a message', async () => {
+      const began = sent.at(-1).gaudium_date;
+      const late = new Date(); late.setDate(late.getDate() + 2); late.setHours(23, 0, 0, 0);
+      const press = (last, title) => page.eval(`[...document.querySelectorAll('.msg.${last}')].pop().querySelector('${title}').click()`);
+      // what the page sends for `act`, and what it counts beside it, name `day`
+      const names = async (day, what, act) => {
+        const seen = async (list, n, kind) => {
+          for (let t = 0; t < 100 && list.length <= n; t++) await sleep(100);
+          ok(list.length > n, `no ${kind} for ${what}`);
+          eq(list.at(-1).gaudium_date, day, `the day of the ${kind} for ${what}`);
+        };
+        const n = sent.length, c = counted.length;
+        await act();
+        await seen(sent, n, 'request');
+        await seen(counted, c, 'count');
+        await page.idle();
+      };
+      await clock(Date.now() + 11.9 * HOUR);
+      await names(began, 'a message 11.9 hours later', () => page.send_message('Still there?'));
+      await clock(late);
+      await names(today(late), 'a reply regenerated after days', () => press('assistant', 'button[title^="Regenerate"]'));
+      // an hour past the next midnight, in a page loaded anew: the day comes from the stored chat
+      await page.eval(`new Promise((r) => setTimeout(r, 600))`);   // (the page saves a chat 0.4 s after its last change)
+      await page.send('Page.reload');
+      await page.until(`document.querySelectorAll('.msg.assistant').length === 2`, 'the chat after the reload');
+      await clock(+late + 2 * HOUR);
+      await names(today(late), 'a message after midnight', () => page.send_message('And now?'));
+      const edit = async (who) => { await press(who, 'button[title^="Edit"]'); await page.until(`!!document.querySelector('.msg.${who} .composer textarea')`, 'the editor'); await press(who, '.composer .btn.primary'); };
+      await names(today(late), 'an edited message', () => edit('user'));
+      await edit('assistant');
+      await names(today(late), 'a summary', () => page.send_message('/compact'));
     });
 
     await check('the Direct observatory replays both hardware captures without a card', async () => {

@@ -4,6 +4,7 @@
 //   core = bf16( a sigmoid(gate) )
 // The sink is one more logit of the row's softmax whose value is zero: it only takes probability mass.
 //  in0 ao_part f32 {128, R, B}   unnormalised partial outputs, B = G nch chunk-major, R = GQ T, channels in the value rows' order
+//              or the blocks that products of several heads stored (ik_parts.h)
 //              (the loader stores the value projection's rows so that this f32 block is in the split layout)
 //  in1 stats   f32 {64, 2, R, B}
 //  in2 qx      bf16 {QW, T}: channels [goff, goff + 128 NH) the gate projection, the checkpoint's order
@@ -12,6 +13,7 @@
 //  index space {NH};  -DHEADS (Direct): {NH T}, the heads' rows.   scalars: T, nch, GQ, goff
 #include "ik_common.h"
 #include "mg_sigmoid.h"
+#include "ik_parts.h"
 // The sink of head h on every lane: from the row's vector (up to 32 heads), or alone.
 #define SINKV(t_) ({ const float128 _k = LDB2(sink, soff, t_); LANE((h & 1) ? _k.v2 : _k.v1, hpat); })
 #define SINK(t_) const int5 _kc = {soff + h, (t_), 0, 0, 0}; const float64 sk = s_convert_bf16_to_f32(s_bf16_ld_g(gen_addr(_kc, sink)));
@@ -40,7 +42,8 @@ void main(tensor ao_part, tensor stats, tensor qx, tensor sink, tensor core, int
 #endif
     const int5 idx = get_index_space_offset();
     const int5 isz = get_index_space_size();
-    const int G = get_dim_size(ao_part, 2) / nch;
+    const int G = get_dim_size(stats, 3) / nch;
+    PART_FORM(ao_part)
 #ifdef KV8
     const float64 spv = *(float*)&spv_bits;
 #endif
@@ -58,7 +61,7 @@ void main(tensor ao_part, tensor stats, tensor qx, tensor sink, tensor core, int
                     const float128 st = LDSTATS(row0 + t + k, g);
                     const float64 m = v_f32_max_b(sk, st.v1);
                     MERGE(st, m)
-                    OUT(MUL2(LDF2(ao_part, 0, row0 + t + k, g), e.v2, e.v2), MAC1(e.v2, st.v2, e.v1), t + k)
+                    OUT(MUL2(LDPART(ao_part, row0 + t + k, g), e.v2, e.v2), MAC1(e.v2, st.v2, e.v1), t + k)
                 }
             }
         }
@@ -74,7 +77,7 @@ void main(tensor ao_part, tensor stats, tensor qx, tensor sink, tensor core, int
                 const float128 st = LDSTATS(row0 + t, ch * G + g);
                 MERGE(st, m)
                 S = MAC1(e.v2, st.v2, ch ? S : e.v1);
-                const float128 part = LDF2(ao_part, 0, row0 + t, ch * G + g);
+                const float128 part = LDPART(ao_part, row0 + t, ch * G + g);
                 if (ch) o = MAC2(part, e.v2, e.v2, o); else o = MUL2(part, e.v2, e.v2);
             }
             OUT(o, S, t)

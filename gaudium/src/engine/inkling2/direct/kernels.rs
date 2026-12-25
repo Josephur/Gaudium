@@ -13,7 +13,7 @@
 //! views with outputs disjoint from every other operand, with the text's scalar count, on at most
 //! 24 cores.
 
-use crate::engine::direct_abi::{pin, TableKernel};
+use crate::engine::direct_abi::{pin, tensor, TableKernel, HALVES};
 use crate::synapse::ffi::SynDataType as Ty;
 use g2cf_exec::{
     arena::CACHE_LINE,
@@ -139,17 +139,17 @@ pub(crate) const DEFS: [TableKernel; 62] = [
         &[Input(Bf16), Input(F32), Input(F32), Input(I32), Output(Bf16)], 2, structural::<4>),
     def("ik_qpreph_gaudi2.o", pin("f6ac5415e05caf83f67a9e83a7bf43b823ebbe10826c94b032bc3314ef460cc9036110c384e622bf7bdd4010bcb85141"),
         &[Input(Bf16), Input(F32), Input(F32), Input(F32), Input(I32), Output(Bf16), Output(Bf16)], 9, structural::<5>),
-    def("ik_kvpreph_gaudi2.o", pin("f8754928e88bab0e9866100fd376b45e6052535cb73883554d0c59732f1efd228ef28ddaae4acc447229d50ee28db320"),
+    def("ik_kvpreph_gaudi2.o", pin("f54338fd0fc870c0dd52cfa11673a4239ad434cbfe540436732de1afec69b4b8b4adc7006a62f86d2ede5c8cd5f7707a"),
         &[Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(F32), Input(F32), Input(I32), Output(Bf16), Output(Bf16)], 9, structural::<7>),
     def("ik_softmaxh_gaudi2.o", pin("61418c7d411ea09fefc57ee9ad61728323d5c0b683a5abd8119541fb5e9f0e17766fdfbcf2a602fa75b26fd7097bb896"),
         &[Input(F32), Input(F32), Input(I32), Output(Bf16), Output(F32)], 8, structural::<3>),
-    def("ik_combineh_gaudi2.o", pin("0a34fa6e791bcf56c98f0c6d4f81394129b14b9ea9da1b8c4ff08d5fe02da6ec9341d10b9d874d99419f373b6ce8eaef"),
+    def("ik_combineh_gaudi2.o", pin("75545abd8caaf2f8eb9d9c258f6e601f5eb1fb4bb5bbfb7be5ea14908a2fa46382f563f034681d526dbd105d142ace21"),
         &[Input(F32), Input(F32), Input(Bf16), Input(Bf16), Output(Bf16)], 5, structural::<4>),
     def("ik_route_gaudi2.o", pin("c34c274cd2a8b47e8a745446d6e5bfa3adf6aa6c981e6589acfbcedb04065cb075cfc610215879a15b30cf53b05f5f9a"),
         &[Input(Bf16), Input(F32), Output(F32)], 2, structural::<2>),
     def("ik_moe_act_gaudi2.o", pin("f3d026f7851ef56694cd706b1cae4ba13b92114b1278e56b5e4307cb729d2c2776f06b07a11eb2c5902abb96805c4f95"),
         &[Input(Bf16), Input(Bf16), Input(F32), Output(Bf16)], 3, structural::<3>),
-    def("ik_argmax_gaudi2.o", pin("b09ffd40a707a025dc3002a87817440e93bacd2f92c282386f7fe93d3c0ec0d7628a450d1a8c306956f03ea86f56e964"),
+    def("ik_argmax_gaudi2.o", pin("1c9e64e490b11da7341bddb70c3be50fdbc4bd7707982614b3f6b26b141e4da700892c9977677d504230a7d138e0e94b"),
         &[Input(Bf16), Output(I32)], 1, structural::<1>),
     def("ik_route_r_gaudi2.o", pin("30e49aa450ba40b0bdf3df06ca6088eb91d93f499070b282b6e3af46e36f520544f66747b910fad598e650c66dba1ecc"),
         &[Input(Bf16), Input(F32), Output(I32), Output(F32)], 2, structural::<2>),
@@ -169,7 +169,7 @@ pub(crate) const DEFS: [TableKernel; 62] = [
         &[Input(I8), Input(F32), Input(I32), Input(I8), Input(F16), Output(F32)], 3, structural::<5>),
     def("ik_w4_comb_gaudi2.o", pin("21cd42f0c3290ee2b3bcdc85eeeb4c3b23042dcaef04a71b4a224454e2eed374da3b49827e40d263a789a49230904a4f"),
         &[Input(F32), Input(F32), Output(Bf16)], 1, structural::<2>),
-    def("ik_softcap_gaudi2.o", pin("42227b532320d5df1ed44ad90fa63996c5ac253f88344bb9ec155b4d2e26fd50cfa4b9c7b202e2af0f3ff50fc980dc07"),
+    def("ik_softcap_gaudi2.o", pin("5213dc07ce3ce02e820d2c1c50cc63e34693d579c1c96fd3e6e970c2fc9f7b79921f7e7b1e6967939035c2c2d15da15a"),
         &[Input(Bf16), Output(Bf16)], 2, structural::<1>),
     def("ik_deq_w4_gu_gaudi2.o", pin("74e6c97ea5b6069ebee03c52dcf2f0d00cdda7f0eb01205443bc16d0303c6cd84b31a68e68148cd03f2135dfcd713ce1"),
         &[Input(U8), Input(F16), Input(I8), Output(Bf16), Output(Bf16)], 1, structural::<3>),
@@ -199,7 +199,7 @@ pub(crate) const DEFS: [TableKernel; 62] = [
         &[Input(Bf16), Input(F32), Input(Bf16), Input(I32), Input(I32), Output(Bf16), Output(F32)], 2, structural::<5>),
     def("ik_convms_gaudi2.o", pin("2190dba020c17926440504294eb14ca351d2cef716c32a4c67732b5c73bb157e3d0a0b5f59ce9afad0c0c94b612b105b"),
         &[Input(Bf16), Input(F32), Input(F32), Input(I32), Output(Bf16), Output(Bf16)], 2, structural::<4>),
-    def("ik_kvpreps_gaudi2.o", pin("150fbcd1da7f3d8f1874fb1f3ebb1e5e220511b518a6684833e7ff9c1b6fe672a3947017add32e1ef988699b7bd4e295"),
+    def("ik_kvpreps_gaudi2.o", pin("6d70a14549b74681caaea466206a527da79dfdaa7a5d6f24a6c53df000650d058f7a1de77f102a5894bf661097db7ba3"),
         &[Input(Bf16), Input(Bf16), Input(F32), Input(F32), Input(I32), Output(Bf16), Output(Bf16), Output(Bf16), Output(Bf16)], 9, structural::<5>),
     def("ik_route_rp_gaudi2.o", pin("fbaeb8fcdcf5f881ac79e562b669e23014a4953ab7dbddf310e3b2777f24ca24c0966a608644f7a6f5835bc5ea3892d3"),
         &[Input(Bf16), Input(F32), Output(I32), Output(F32)], 2, structural::<2>),
@@ -223,19 +223,19 @@ pub(crate) const DEFS: [TableKernel; 62] = [
         &[Input(I8), Input(F16), Output(Fp8_143), Output(Bf16)], 1, structural::<2>),
     def("ik_dmix_gaudi2.o", pin("f457784f62a303a5f6be0baf23ed144cdea12e29d5fe1c81aad6b7eca4530e7dca8685e8d9ba7e4af99923cf9939468b"),
         &[Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(F32), Output(Bf16), Output(Bf16), Output(Bf16), Output(Bf16)], 1, structural::<6>),
-    def("ik_dkv_gaudi2.o", pin("91f0b81a9303184aa07b6b78bee909c1e54670216f688e81ae61cd79d8dd091c15c7ec6872b358110920eed39424375a"),
+    def("ik_dkv_gaudi2.o", pin("197f71a7fa58de5f85c9ad93b5f19561093aa17dcea8eb63b40ca10efe76dd498e0a01d005183bc387ff4866f9d9ee31"),
         &[Input(Bf16), Input(Bf16), Input(F32), Input(F32), Input(I32), Output(Bf16), Output(Bf16)], 3, structural::<5>),
     def("ik_dqprep_gaudi2.o", pin("e936f8966f61541edfeb02077b148285bdf7f19e0dfe7b2f6a1ad9ce22aa25f08b894dc9ed178854c424ac367cc42e7b"),
         &[Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(F32), Input(F32), Input(I32), Output(Bf16), Output(Bf16), Output(Bf16), Output(Bf16)], 3, structural::<7>),
     def("ik_dsoft_gaudi2.o", pin("2316b0faaaad41c29daf93f74fbc0788bf9924cf9df0dccb71707acbc43845eeae46397d0a05f976786e351a2f99b3cd"),
         &[Input(F32), Input(F32), Input(I32), Output(Bf16), Output(Bf16), Output(F32)], 4, structural::<3>),
-    def("ik_dcomb_gaudi2.o", pin("d8f6d41230df281f400059b2c6ba04a028b3f423bc805f73db5cafe810c4203c524eca91dcc362958bdb2f333639fbf7"),
+    def("ik_dcomb_gaudi2.o", pin("53099a8ea7d0917d8b076ca89d78de3ee1e1e77e1b51790fb5d314642259be11bd222e610115d9cc9cfbb7be07e569c0"),
         &[Input(F32), Input(F32), Input(F32), Output(Bf16)], 2, structural::<3>),
     def("ik_dswiglu_gaudi2.o", pin("7fdb987c48d3e84f6cc537b723d6ba9de38844c7ff7c7d4e2193ba8fadcfa0131f660a5fda2880bd48592d183863987b"),
         &[Input(Bf16), Output(Bf16)], 0, structural::<1>),
     def("ik_mstep_gaudi2.o", pin("c49a672e0c263594a4e8ff8b0a3450ec71ed6feec86b5689316057d2d2d47bd38f841769a2abbaff409cc391e5e43c4d"),
         &[Input(F32), Input(F32), Input(F32), Input(Bf16), Output(Bf16), Output(Bf16)], 1, structural::<4>),
-    def("ik_margmax_gaudi2.o", pin("0b35c4bf7212fe0019b695b1f00fce7db0f68a93123e17695142fc70395fd7e2cb020ba6bae0e012c41711a4459496e7"),
+    def("ik_margmax_gaudi2.o", pin("2cb748c4298a6fc4f3efc6b01b625fd2ceab44f1da36da85a6b2ff6b4b5dbe17e4b666c81b59c1d4a79592eed320b003"),
         &[Input(Bf16), Input(Bf16), Input(Bf16), Output(I32)], 2, structural::<3>),
     def("direct_df_add_gaudi2.o", pin("16d49ab0209ccb98965f7732fd15980c4c6d3b50bc68238f47372f47f5327671f83681b64b889e0bd1d24d9a91d90d3d"),
         &[Input(Bf16), Input(Bf16), Output(Bf16)], 0, structural::<2>),
@@ -253,9 +253,14 @@ pub(crate) const DEFS: [TableKernel; 62] = [
 // TODO(rusty-bends-overhaul): every byte a launch admitted here touches lies inside one of its
 // views, and no output view overlaps another operand.
 fn structural<const INPUTS: usize>(t: &[Tensor], _scalars: &[u32], space: &IndexSpace) -> Result<(), PacketError> {
-    let ok = t.iter().all(|v| {
+    // (an input may be the blocks that products of several heads stored)
+    let blocks = |i: usize, v: &Tensor| {
+        let [half, rows, heads, _, products] = v.size;
+        i < INPUTS && tensor(&[half, rows, heads, HALVES, products], F32, v.buffer) == Some(*v)
+    };
+    let ok = t.iter().enumerate().all(|(i, v)| {
         v.buffer.address().is_multiple_of(CACHE_LINE)
-            && Tensor::dense(v.buffer, &v.size).ok() == Some(*v)
+            && (Tensor::dense(v.buffer, &v.size).ok() == Some(*v) || blocks(i, v))
     }) && t.iter().enumerate().skip(INPUTS).all(|(i, o)| {
         t.iter().enumerate().all(|(j, v)| i == j || !o.buffer.overlaps(v.buffer))
     }) && space.base == [0; 5]
@@ -290,6 +295,15 @@ pub(crate) struct Call {
     pub kernel: K,
     pub scalars: Vec<u32>,
     pub space: IndexSpace,
+}
+
+/// The dims a merge of parts `[channels of a product, rows of a head, heads and pages]` reads them with: those
+/// of the blocks alone that products of several heads store.
+// TODO(rusty-bends-overhaul): the view names every element such a product stores once, and no other.
+pub(crate) fn parts(dims: &[u64]) -> Vec<u64> {
+    let &[wide, rows, all] = dims else { return dims.to_vec() };
+    let joint = wide / 128;
+    if joint < 2 { dims.to_vec() } else { vec![wide / 2, rows, joint / 2, HALVES.into(), all / joint] }
 }
 
 /// The element kind of a graph tensor type.
@@ -530,13 +544,10 @@ pub(crate) fn lower(guid: &str, ins: &[View], outs: &[View], p: &[u32]) -> Resul
             for v in &ins[4..6] {
                 want(v.d(0) == kc && v.d(1) == kw, guid, "taps")?;
             }
-            for v in outs {
-                want(
-                    v.rank() == 3 && v.d(0) == 128 && v.d(1) == c && v.d(2) > 0 && v.d(2) % nkv == 0 && v.d(2) == outs[0].d(2),
-                    guid,
-                    "caches",
-                )?;
-            }
+            let chunks = outs[0].d(2) / nkv;
+            want(chunks > 0 && outs[0].dims == [128, c, nkv * chunks], guid, "key cache")?;
+            // a chunk of values holds the heads side by side, or one behind the other
+            want(outs[1].dims == [kc, c, chunks] || outs[1].dims == outs[0].dims, guid, "value cache")?;
             want(c % 128 == 0 && c.is_power_of_two() && (ring == 0 || outs[0].d(2) == nkv), guid, "cache rows")?;
             let s = vec![
                 u32of(t, "rows")?,
@@ -595,10 +606,11 @@ pub(crate) fn lower(guid: &str, ins: &[View], outs: &[View], p: &[u32]) -> Resul
             let a = &ins[0];
             let (nch, goff, soff) = (u64::from(p[0]), u64::from(p[1]), u64::from(p[2]));
             let (r, b, t, nh) = (a.d(1), a.d(2), outs[0].d(1), outs[0].d(0) / 128);
-            want(a.rank() == 3 && a.d(0) == 128 && nch > 0 && b % nch == 0 && t > 0 && r % t == 0, guid, "partials")?;
+            let joint = a.d(0) / 128;
+            want(a.rank() == 3 && a.d(0) == 128 * joint && joint.is_power_of_two() && nch > 0 && b % nch == 0 && t > 0 && r % t == 0, guid, "partials")?;
             let (g, gq) = (b / nch, r / t);
             want(
-                nh == g * gq && ins[1].rank() == 4 && ins[1].d(2) == r && ins[1].d(3) == b
+                nh == g * gq && g % joint == 0 && ins[1].rank() == 4 && ins[1].d(2) == r && ins[1].d(3) == b
                     && ins[2].d(1) == t && ins[2].d(0) >= goff + 128 * nh && ins[3].d(1) == t
                     && nh <= 32 && soff % 128 == 0 && ins[3].d(0) >= soff + nh,
                 guid,
@@ -801,7 +813,9 @@ pub(crate) fn lower(guid: &str, ins: &[View], outs: &[View], p: &[u32]) -> Resul
             let (w, t, c, b, ring) = (ins[0].d(0), ins[0].d(1), outs[0].d(1), outs[0].d(2), p[0] != 0);
             let nkv = w / 256;
             want(nkv > 0 && w % 256 == 0 && ins[1].dims == [128] && rope(&ins[2], &ins[3]), guid, "projection or tables")?;
-            want(outs.iter().all(|v| v.dims == [128, c, b]) && c > 0 && c % 128 == 0 && b > 0 && b % nkv == 0, guid, "caches")?;
+            // a chunk of values holds the heads side by side, or one behind the other
+            want(outs[1].dims == [128 * nkv, c, b / nkv] || outs[1].dims == outs[0].dims, guid, "values")?;
+            want(outs[0].dims == [128, c, b] && c > 0 && c % 128 == 0 && b > 0 && b % nkv == 0, guid, "caches")?;
             want(!ring || (b == nkv && c.is_power_of_two() && c >= t), guid, "ring")?;
             call(K::Dkv, vec![u32of(t, "rows")?, ring.into(), p[1]], &[nkv])
         }
@@ -830,7 +844,9 @@ pub(crate) fn lower(guid: &str, ins: &[View], outs: &[View], p: &[u32]) -> Resul
             types(guid, ins, outs, &[F, F, F], &[B])?;
             np(1)?;
             let (r, b, g, t, nh) = (ins[0].d(1), ins[0].d(2), ins[1].d(2), u64::from(p[0]), outs[0].d(0) / 128);
-            want(t > 0 && r % t == 0 && g > 0 && b > 0 && b % g == 0 && ins[0].dims == [128, r, b] && ins[1].dims == [128, r, g], guid, "partials")?;
+            let joint = ins[0].d(0) / 128;
+            want(joint.is_power_of_two() && g % joint == 0, guid, "heads of a product")?;
+            want(t > 0 && r % t == 0 && g > 0 && b > 0 && b % g == 0 && ins[0].dims == [128 * joint, r, b] && ins[1].dims == [128, r, g], guid, "partials")?;
             want(ins[2].dims == [64, 2, r, b + g] && outs[0].dims == [128 * nh, t] && nh == g * (r / t), guid, "stats and output")?;
             call(K::Dcomb, vec![p[0], u32of(r / t, "group")?], &[nh])
         }

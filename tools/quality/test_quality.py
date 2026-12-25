@@ -31,7 +31,7 @@ if a[:1] == ["--tokenize"]:
 if a[:1] == ["--apply-template"]:
     import json
     r = json.load(sys.stdin)
-    assert r["chat_template_kwargs"] == {"enable_thinking": False}
+    assert r["chat_template_kwargs"] == {"enable_thinking": False, "current_date": "2026-12-24"}
     print("U:" + r["messages"][0]["content"] + "\nA:"); sys.exit(0)
 if os.environ.get("FAKE_HANG"):
     import signal, time

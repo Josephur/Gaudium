@@ -42,8 +42,10 @@ pub(crate) fn start_with_grant(
         spec.draft_k = lanes::DRAFTS.to_vec();
         SpecInfo { method: "dflash2", draft_k: spec.draft_k.clone(), samples: true, tree: None, drafter_matrix: Some(crate::synapse::ffi::SynDataType::Bf16) }
     });
-    let taps = lanes::readers(&cfg, &crate::engine::model_spec(&cfg.model_dir)?, profile.is_some())?;
+    let spec = crate::engine::model_spec(&cfg.model_dir)?;
+    let taps = lanes::readers(&cfg, &spec, profile.is_some())?;
     let taps = taps.as_ref().map(|plan| Ask::selected(Some(plan), cfg.probes_file.as_deref())).transpose().map_err(|e| e.to_string())?;
+    let _ = super::decode::validate_steer(&cfg, &spec, false)?;
     let features = Features { staged: profile, taps, lanes_taps: true, drafter, lanes_draft: true, vision: lanes::image_input(&cfg)?, lanes_media: true, ..Default::default() };
     direct_batch_worker::start_featured(PROFILE, &cfg, h6, features, grant, |cfg, lanes| {
         let report = lanes::report(&EngineConfig { lanes, ..cfg.clone() }, profile.is_some())?;

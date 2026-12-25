@@ -106,7 +106,7 @@ def check(request, control, candidate, no_eos):
                 first_difference=diff, passed=ok0 and ok3 and control == candidate)
 
 
-# The K=0 CLI reports completion order without request IDs. Paired logs include
+# Archived K=0 logs report completion order without request IDs. Paired logs include
 # the input pair number and lane. Earlier versions also printed the output IDs.
 LANE = (r"prompt=(?P<prompt>\d+) generated=(?P<generated>\d+) ttft_ms=(?P<ttft_ms>[\d.]+) "
         r"prefill_tok_s=(?P<prefill_tps>[\d.]+) decode_ms=(?P<decode_ms>[\d.]+) "
@@ -240,7 +240,84 @@ def read_log(log, requests, results, spec):
     return rows, done
 
 
+LIVE = "[q4-batch] live "
+LIVE_HEADER = re.compile(r"live lanes=(\d+) max_ctx=(\d+) draft_k=(\d+) hbm_bytes=(\[.*\])")
+LIVE_ROW = re.compile(r"lane=(?P<lane>\d+) " + LANE)
+LIVE_REPLY = re.compile(r"reply lane=(\d+) launches=(\d+) draft_acc=(\d+)/(\d+) step=(\d+) eos=(true|false) id=(.+)")
+
+
+def live_timing(log, requests, results, count, ctx, k):
+    """Replay the live scheduler from completion IDs. A scheduler step may read a whole tile."""
+    records = [s.removeprefix("[q4-batch] ") for s in log.splitlines()
+               if s.startswith(("[q4-batch] ", "[q4-batch-spec] "))]
+    n = len(requests)
+    require(len(records) == 2*n + 2 and len(results) == n > 0, "missing or extra live batch records")
+    head = LIVE_HEADER.fullmatch(records[0])
+    require(head and tuple(map(int, head.groups()[:3])) == (count, ctx, k), "wrong live batch configuration")
+    hbm = json.loads(head[4])
+    require(isinstance(hbm, list) and len(hbm) == 5 and all(type(v) is int and v >= 0 for v in hbm)
+            and hbm[0] > 0 and hbm[1] > 0 and sum(hbm) <= 96 * (1 << 30), "invalid live HBM ledger")
+    done = parse(K0_DONE, records[-1])
+    rows, busy = [], [0.] * count
+    pending = iter(q["id"] for q in requests)
+    active = [next(pending, None) for _ in range(count)]
+    previous = 0
+    for i, (key, answer) in enumerate(results.items()):
+        row = parse(LIVE_ROW, records[1 + 2*i])
+        detail = LIVE_REPLY.fullmatch(records[2 + 2*i])
+        require(detail and json.loads(detail[7]) == key, "wrong completion ID or order")
+        slot, launches, accepted, drafted, step = map(int, detail.groups()[:5])
+        require(row["lane"] == slot < count and (detail[6] == "true") == answer["stopped_by_eos"],
+                "inconsistent live lane or EOS")
+        if count == 1:
+            require(step == previous + launches and requests[i]["id"] == key, "wrong serial completion")
+        else:
+            require(step >= previous and step > 0, "out-of-order completions")
+            if k:
+                require(count == 2 and n % 2 == 0, "wrong pair geometry")
+            # At each boundary the engine refills vacant slots in lane order.
+            # Paired mode waits for both slots to finish first.
+            if step > previous and (not k or not any(active)):
+                for j, name in enumerate(active):
+                    if name is None:
+                        active[j] = next(pending, None)
+            require(active[slot] == key, "wrong completion or refill lane")
+            active[slot] = None
+        previous = step
+        lane(row, answer, False)
+        require(row["generated"]-1 == launches+accepted and accepted <= drafted <= k*launches,
+                "invalid live launch or proposal count")
+        row.update(id=key, step=step, launches=launches, accepted=accepted, drafted=drafted, eos=answer["stopped_by_eos"])
+        rows.append(row)
+        busy[slot] += row["ttft_ms"] + row["decode_ms"]
+    def total(field):
+        return sum(r[field] for r in rows)
+
+    require((n, total("prompt"), total("generated")) == (done["completed"], done["prompt"], done["generated"]),
+            "wrong live token totals")
+    wall, steps = done["wall_ms"], done["steps"]
+    require(wall > 0 and max(busy) <= wall + .051 + n*.0011, "lane times exceed wall clock")
+    require(steps == previous, "wrong final step count")
+    require((steps == 0 and done["ms_per_step"] == 0) or
+            (steps and abs(steps*done["ms_per_step"] - wall) <= .0051*steps + .051), "incorrect live step clock")
+    for field, tokens in (("gen_tps", total("generated")), ("total_tps", total("prompt")+total("generated"))):
+        if done[field] == 0:
+            require(1000*tokens <= .05*(wall+.05), "incorrect rounded zero rate")
+        else:
+            rate(tokens, wall, done[field], .051, .051)
+    decoded = total("generated") - n
+    report = dict(reported=done, lanes=rows, hbm_bytes=hbm, hbm_gib=sum(hbm)/(1 << 30),
+                mean_ttft_ms=total("ttft_ms")/n, decode_tokens=decoded,
+                wall_gen_tps=1000*total("generated")/wall,
+                lane_decode_tps=1000*decoded/total("decode_ms") if decoded else None,
+                lane_cycles=total("launches"), accepted=total("accepted"), drafted=total("drafted"),
+                al=decoded/total("launches") if total("launches") else 0)
+    return pair_times(report, .051) if k else report
+
+
 def timing(log, requests, results, spec):
+    if any(s.startswith(LIVE) for s in log.splitlines()):
+        return live_timing(log, requests, results, 2, CTX, 3 if spec else 0)
     rows, done = read_log(log, requests, results, spec)
 
     def total(key):
@@ -280,7 +357,14 @@ def timing(log, requests, results, spec):
     require(all(abs(done[k]-v) <= .00101 for k, v in (("avg_ttft_ms", sum(ttft)/n),
                 ("min_ttft_ms", min(ttft)), ("max_ttft_ms", max(ttft)))), "TTFT totals disagree")
 
-    # Each pair shares a start clock. The later finish includes the earlier lane's work.
+    report.update(lane_cycles=lane_cycles, al=al)
+    return pair_times(report, .0051)
+
+
+def pair_times(report, wall_error):
+    rows, done = report["lanes"], report["reported"]
+    n, wall = len(rows), done["wall_ms"]
+    # The two lanes enter together. Use the later lane finish as an estimate.
     pairs = []
     for i in range(0, n, 2):
         group = sorted(rows[i:i+2], key=lambda r: r["lane"])
@@ -289,8 +373,8 @@ def timing(log, requests, results, spec):
                           finish_gap_ms=max(finish)-min(finish)))
     active = sum(p["active_ms"] for p in pairs)
     outside = wall-active
-    require(outside >= -(.0051 + .00101*len(pairs)), "pair completion times exceed batch wall")
-    report.update(pairs=pairs, lane_cycles=lane_cycles, al=al, pair_active_ms=active,
+    require(outside >= -(wall_error + .00101*len(pairs)), "pair completion times exceed batch wall")
+    report.update(pairs=pairs, pair_active_ms=active,
                   outside_pairs_ms=outside, outside_pairs_pct=100*outside/wall,
                   outside_per_transition_ms=outside/(len(pairs)-1) if len(pairs)>1 else None,
                   active_gen_tps=1000*done["generated"]/active)

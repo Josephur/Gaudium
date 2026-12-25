@@ -72,7 +72,7 @@ Only one process may open `/dev/accel/accel0` at a time. When stopping Gaudium, 
   in-flight launches, or RDMA completion queues can leave a kernel thread or task stuck
   uninterruptibly in `D` state holding `/dev/accel/accel*` until driver teardown completes or the
   host is rebooted.
-- The packaged systemd unit (`packaging/linux/gaudium.service`) sets `TimeoutStopSec=300` so
+- The packaged systemd unit (`packaging/linux/gaudium.service`) sets `TimeoutStopSec=360` so
   Gaudium can drain streams and release the device cleanly before systemd escalates.
 - Before calling `synInitialize` or `synDeviceAcquireByDeviceType`, Gaudium scans
   `/proc/<pid>/fd/*` and `/proc/<pid>/stat` for any other process holding `/dev/accel/accel<N>`

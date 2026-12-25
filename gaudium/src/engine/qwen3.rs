@@ -460,6 +460,11 @@ pub struct Qwen3GenParams {
     /// The request may resume its prefill from state the engine holds for a prefix of its prompt
     /// (`false`: a cold prefill from position 0, the reference a resumed one is identical to).
     pub cache_prompt: bool,
+    /// The server reads the start of a chat's next turn ahead ([`prefix_cache::Reuse::Ahead`]).
+    pub read_ahead: bool,
+    /// It goes on from no row that was only read ahead ([`prefix_cache::Reuse::Asked`]): a card owner's
+    /// copy of what [`steer::Request::steered`](crate::steer::Request::steered) says.
+    pub asked_only: bool,
     /// Presence / frequency / repetition penalties and the logit bias (`sampler_penalty`). An
     /// active set runs the request on the host-picked `K = 0` path (`pen_path_allowed`).
     pub penalties: crate::sampler_penalty::Penalties,
@@ -501,6 +506,26 @@ impl Qwen3GenParams {
         self.steer.as_ref().and_then(|s| s.ask)
     }
 
+    /// What the request may take over, and what becomes of the rows it reads.
+    pub fn reuse(&self) -> prefix_cache::Reuse {
+        use prefix_cache::Reuse;
+        let asked_only = self.asked_only || self.steer.as_ref().is_some_and(crate::steer::Request::steered);
+        match (self.read_ahead, asked_only) {
+            (true, _) => Reuse::Ahead,
+            (false, true) => Reuse::Asked,
+            (false, false) => Reuse::Keep,
+        }
+        .only_if(self.cache_prompt)
+    }
+
+    /// Sets that again from a card owner's copy ([`prefix_cache::Reuse::word`]).
+    pub(crate) fn set_reuse(&mut self, word: u8) -> std::io::Result<()> {
+        use prefix_cache::Reuse;
+        let reuse = Reuse::of_word(word).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid prompt reuse"))?;
+        (self.cache_prompt, self.read_ahead, self.asked_only) = (reuse.wanted(), reuse == Reuse::Ahead, reuse == Reuse::Asked);
+        Ok(())
+    }
+
     /// The request's tokens are picked on the host, where its penalties and its grammar apply.
     pub fn host_picked(&self) -> bool {
         crate::verified::gram_host_pick(self.penalties.active(), self.grammar.is_some())
@@ -534,6 +559,8 @@ impl Default for Qwen3GenParams {
             force_draft_k: None,
             k0_plain: false,
             cache_prompt: true,
+            read_ahead: false,
+            asked_only: false,
             penalties: crate::sampler_penalty::Penalties::default(),
             pen_carried: Vec::new(),
             grammar: None,
@@ -5413,6 +5440,7 @@ impl Qwen3Engine {
         if let Some((images, layout)) = vis_prepared.as_ref() {
             self.prefix_images.extend(prefix_cache::image_ids(images, layout));
         }
+        let reuse = params.reuse();
         let reuse_wanted = params.cache_prompt
             && self.calib.is_none()
             && !self.pf.opts.profile
@@ -5442,7 +5470,7 @@ impl Qwen3Engine {
         self.prefix_plan = self.prefix.plan_from(
             prompt_ids,
             &self.prefix_images,
-            reuse_wanted,
+            reuse.only_if(reuse_wanted),
             plan_zeroed,
             restored,
         );

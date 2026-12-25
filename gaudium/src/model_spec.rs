@@ -331,8 +331,8 @@ pub struct ModelSpec {
     /// checkpoint property): FP8 caches go with the `-DKV8` attention kernels and a scale table
     /// (`core/kv_cache.rs`, `engine/kv8.rs`).
     pub kv_dtype: crate::verified::KvDtype,
-    /// The load keeps BF16 values (`--kv-cache bf16`) where Direct Qwen3 may keep FP8 ones with
-    /// FP8 weights.
+    /// The load keeps BF16 values (`--kv-cache bf16`) where Direct Qwen3 and Muse Glimmer may keep
+    /// FP8 ones with FP8 weights.
     pub bf16_values: bool,
     pub gemma4: Option<Gemma4Spec>,
     pub inkling2: Option<Inkling2Spec>,

@@ -28,8 +28,11 @@ struct StepEngine {
     live: LiveReporter,
 }
 
+#[path = "ignore_eos_tests.rs"]
+mod ignore_eos_tests;
+
 impl StepEngine {
-    fn reply(&self, max_new: u64) -> Result<Vec<i32>, String> {
+    fn reply(&self, params: &GenParams) -> Result<(Vec<i32>, bool), String> {
         let reply = self
             .replies
             .lock()
@@ -37,11 +40,20 @@ impl StepEngine {
             .pop_front()
             .ok_or("no scripted reply")?;
         let mut ids = self.tok.encode(&reply, true);
-        ids.truncate(max_new as usize);
+        ids.truncate(params.max_new as usize);
+        // Model IDs obey the flag. The independent extra IDs model the strictest
+        // worker, so leaving a chat terminator behind fails the HTTP test.
+        let end = ids.iter().position(|id| {
+            (params.stop_on_eos && self.spec.eos_token_ids.contains(id)) || params.extra_eos_ids.contains(id)
+        });
+        if let Some(i) = end {
+            ids.truncate(i + 1);
+        }
         if ids.is_empty() {
             return Err("empty scripted reply".into());
         }
-        Ok(ids)
+        let stopped = end.is_some() || (params.stop_on_eos && ids.len() < params.max_new as usize);
+        Ok((ids, stopped))
     }
 
     fn method(&self) -> String {
@@ -57,6 +69,7 @@ impl StepEngine {
 struct Lane {
     out: Box<dyn FnMut(LaneOut) + Send>,
     toks: Vec<i32>,
+    stopped_by_eos: bool,
     sent: usize,
     launches: u64,
     drafted: u64,
@@ -93,7 +106,7 @@ impl GenEngine for StepEngine {
         _cancel: Option<&AtomicBool>,
         on_token: &mut dyn FnMut(i32),
     ) -> Result<GenReport, String> {
-        let ids = self.reply(params.max_new)?;
+        let (ids, stopped_by_eos) = self.reply(params)?;
         let (reused, ttft_ms) = match self.cached_sim {
             Some((r, ms)) => {
                 if ms > 0.0 {
@@ -114,7 +127,7 @@ impl GenEngine for StepEngine {
             reused_tokens: reused,
             ttft_ms: ttft_ms.unwrap_or(0.0),
             method: self.method(),
-            stopped_by_eos: true,
+            stopped_by_eos,
             ..GenReport::default()
         };
         // the prefill's token
@@ -189,12 +202,13 @@ impl GenEngine for StepEngine {
                 } else {
                     0.0
                 };
-                match self.reply(job.params.max_new) {
-                    Ok(toks) => {
+                match self.reply(&job.params) {
+                    Ok((toks, stopped_by_eos)) => {
                         (job.out)(LaneOut::Token(toks[0]));
                         lanes.push(Lane {
                             out: job.out,
                             toks,
+                            stopped_by_eos,
                             sent: 1,
                             launches: 0,
                             drafted: 0,
@@ -248,7 +262,7 @@ impl GenEngine for StepEngine {
                     launches: l.launches,
                     drafted: l.drafted,
                     draft_accepted: l.accepted,
-                    stopped_by_eos: true,
+                    stopped_by_eos: l.stopped_by_eos,
                     method: method.clone(),
                     ..GenReport::default()
                 };
@@ -310,6 +324,10 @@ fn step_harness_with_cache(
     cached_sim: Option<(u64, f64)>,
 ) -> Harness {
     let h = lane_harness_family(if mode == Mode::Single { 1 } else { 2 }, family);
+    install_step_engine(h, mode, k, cached_sim)
+}
+
+fn install_step_engine(h: Harness, mode: Mode, k: u64, cached_sim: Option<(u64, f64)>) -> Harness {
     let m = &h.state.models[0];
     let engine = StepEngine {
         spec: m.spec.clone(),

@@ -10,7 +10,7 @@ use g2cf_exec::{
     runtime::dag::{DagBinder, DagSession, PreparedDag, RunReport, SequenceProfile},
     trace::{Engine, Interval},
 };
-use crate::engine::{direct_close::Failed, insight::direct::observer::Reports};
+use crate::engine::{direct_close::{located, Failed}, insight::direct::observer::Reports};
 use crate::live_profile::{self, Phase};
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -258,7 +258,7 @@ fn kind_of(name: &str) -> String {
 impl Marked {
     /// Runs `dag`, which leaves the same results as an ordinary run, and adds its times.
     pub(crate) fn run(&mut self, s: &mut DagSession, name: &str, dag: &PreparedDag) -> Result<(), Error> {
-        let (split, _) = capture(s, dag).map_err(|e| format!("marked {name}: {e}"))?;
+        let (split, _) = capture(s, dag).map_err(|e| located(format!("marked {name}"), e))?;
         self.add(name, &split);
         Ok(())
     }
@@ -266,7 +266,7 @@ impl Marked {
     /// [`Self::run`] of a program whose operations are `ops`: [`Self::finish`] prints their times too.
     /// The report is the caller's to check, as that of an ordinary run.
     pub(crate) fn run_ops(&mut self, s: &mut DagSession, name: &str, ops: &[String], dag: &PreparedDag) -> Result<RunReport, Error> {
-        let (split, steps, report) = captured(s, dag).map_err(|e| format!("marked {name}: {e}"))?;
+        let (split, steps, report) = captured(s, dag).map_err(|e| located(format!("marked {name}"), e))?;
         self.add(name, &split);
         for (kind, t) in op_times(&steps, ops) {
             let sum = self.ops.entry(kind).or_default();
@@ -450,7 +450,7 @@ fn run_timed(s: &mut DagSession, seq: &[&PreparedDag], streamed: bool, what: &st
         });
     }
     let t = std::time::Instant::now();
-    let profile = s.run_sequence_traced(seq).map_err(|e| format!("marked {what}: {e}"))?;
+    let profile = s.run_sequence_traced(seq).map_err(|e| located(format!("marked {what}"), e))?;
     let outer = t.elapsed();
     let (mut span, mut gap, mut host) = (0u64, 0u64, std::time::Duration::ZERO);
     let mut each = String::new();

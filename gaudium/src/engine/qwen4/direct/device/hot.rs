@@ -2,7 +2,7 @@
 //! in graph order. Each captured row is staged only after the preceding drain.
 use super::super::{
     hot::{selected, Replay},
-    mme_activation, mme_page,
+    mme_activation, tile_page,
 };
 use super::*;
 use g2cf_exec::arena::CACHE_LINE;
@@ -75,14 +75,14 @@ pub(in super::super) fn run(mut replay: Replay<'_>) -> Result<()> {
         for (j, b) in std::iter::once(bank).chain(t.resident).enumerate() {
             let page = memory.pages.subspan(j as u64 * PAGE, PAGE).map_err(error)?;
             let gemm = t.bind(b, None)?;
-            let (job, image) = mme_page(page, &gemm, dev.mme_signals())?;
+            let (job, image) = tile_page(page, &gemm, dev.mme_signals())?;
             super::chain::verified(&mut dev, page, &image)?;
             commands.push((page, job, image));
         }
         // Only compare the projections with two distinct placements.
         let paired = commands.len() == 2;
         counts[usize::from(paired)] += 1;
-        values += sample.expected.len() / 2;
+        values += sample.expected.len() / if t.f32 { 4 } else { 2 };
         routes += usize::from(sample.ids.is_some()) * super::super::EXPERTS;
         for trial in 0..=if paired { TRIALS } else { 0 } {
             for offset in 0..commands.len() {
@@ -129,7 +129,7 @@ pub(in super::super) fn run(mut replay: Replay<'_>) -> Result<()> {
         return Err("projection replay changed weights or guards".into());
     }
     dev.close()?;
-    println!("PASS {} resident and {} HBM-only projections, {values} exact BF16 results and {routes} expert IDs, SRAM and HBM intact",counts[1],counts[0]);
+    println!("PASS {} resident and {} HBM-only projections, {values} exact results and {routes} expert IDs, SRAM and HBM intact",counts[1],counts[0]);
     if !replay.attention.is_empty() {
         let (products, tiles, words) = fp32;
         println!("PASS {} attention nodes, {products} products, {tiles} paired MME activations, {words} exact FP32 words", replay.attention.len());

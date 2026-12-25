@@ -310,6 +310,18 @@ impl Attend {
     pub(crate) fn values(self, t: u32, p: Span, page: Span, keys: u32, out: Span) -> Result<Vec<Operation>> {
         self.tiles(t).map(|(h, n, i, m)| self.value([h, 1], m, part(p, n, i)?, page, keys, part(out, n, i)?)).collect()
     }
+    /// The sums of one page of values for the probabilities `p` of all query rows of `t` tokens, by the
+    /// products a step or tile of that many shares ([`Self::joint`]). `p` and `out` hold what they read
+    /// and write one behind the other.
+    // TODO(rusty-bends-overhaul): the products of a page cover every query row of each head once.
+    pub(crate) fn sums(self, t: u32, p: Span, page: Span, keys: u32, out: Span) -> Result<Vec<Operation>> {
+        let (j, n) = (self.joint(t), self.products(t));
+        if j == 1 {
+            return self.values(t, p, page, keys, out);
+        }
+        let m = u32::try_from(self.rows(t) / n)?;
+        (0..n).map(|i| self.value([i * j, j], m, part(p, n, i)?, page, keys, part(out, n, i)?)).collect()
+    }
     /// The products of every head by itself: its K/V head, how many there are, the place among them, and the rows.
     fn tiles(self, t: u32) -> impl Iterator<Item = (u64, u64, u64, u32)> {
         let rows = self.heads.queries as u32 * t;

@@ -1264,9 +1264,16 @@ impl Template {
 
     /// Renders with `context` as the template's variables.
     pub fn render(&self, context: Vec<(String, Value)>) -> Result<String, Error> {
+        self.render_on(context, None)
+    }
+
+    /// [`Self::render`] for a template that is told `now` ([`day_start`]) where it asks for the time;
+    /// `None`: the current time in UTC.
+    pub fn render_on(&self, context: Vec<(String, Value)>, now: Option<i64>) -> Result<String, Error> {
         let mut it = Interp {
             scopes: vec![context],
             depth: 0,
+            now,
         };
         let mut out = String::new();
         it.exec(&self.nodes, &mut out)?;
@@ -1294,6 +1301,8 @@ const MAX_DEPTH: usize = 96;
 struct Interp {
     scopes: Vec<Pairs>,
     depth: usize,
+    /// What `strftime_now` tells, in seconds since 1970 (`None`: the current time).
+    now: Option<i64>,
 }
 
 struct Args {
@@ -1685,8 +1694,9 @@ impl Interp {
             Value::Global("raise_exception") => {
                 Err(Error::Raised(a.text(0, "message").unwrap_or_default()))
             }
-            Value::Global("strftime_now") => Ok(Value::str(strftime_now(
+            Value::Global("strftime_now") => Ok(Value::str(strftime_utc(
                 &a.text(0, "format").unwrap_or_default(),
+                self.now.unwrap_or_else(now_utc),
             ))),
             other => rt(format!("'{}' object is not callable", other.type_name())),
         }
@@ -2401,14 +2411,31 @@ fn call_method(o: &Value, method: &str, a: &Args) -> R<Value> {
     })
 }
 
-/// `strftime` of the current time in UTC for the directives chat templates use.
-fn strftime_now(format: &str) -> String {
-    let secs = std::time::SystemTime::now()
+fn now_utc() -> i64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
-    strftime_utc(format, secs)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
+/// The start of the day `YYYY-MM-DD` in seconds since 1970, `None` for anything else.
+// TODO(rusty-bends-overhaul): `strftime_utc("%Y-%m-%d", day_start(day))` is `day` for every day it takes.
+pub fn day_start(day: &str) -> Option<i64> {
+    let mut parts = day.split('-');
+    let mut number = |digits: usize| {
+        let part = parts.next().filter(|p| p.len() == digits && p.bytes().all(|b| b.is_ascii_digit()))?;
+        part.parse::<i64>().ok()
+    };
+    let (year, month, date) = (number(4)?, number(2)?, number(2)?);
+    // the day count of a civil date (the inverse of the one below)
+    let (year, month) = if month > 2 { (year, month - 3) } else { (year - 1, month + 9) };
+    let (era, yoe) = (year.div_euclid(400), year.rem_euclid(400));
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + (153 * month + 2) / 5 + date - 1;
+    let secs = (era * 146_097 + doe - 719_468) * 86_400;
+    // (February 30 or a month 13 comes back as another day)
+    (strftime_utc("%Y-%m-%d", secs) == day).then_some(secs)
+}
+
+/// `strftime` of a time in UTC for the directives chat templates use.
 fn strftime_utc(format: &str, secs: i64) -> String {
     const MONTHS: [&str; 12] = [
         "January",
@@ -2696,5 +2723,31 @@ mod tests {
             strftime_utc("%Y-%m-%d %H:%M:%S %A %d %b %B %y %%", 1_795_352_709),
             "2026-11-22 13:05:09 Sunday 22 Nov November 26 %"
         );
+    }
+
+    #[test]
+    fn a_day_is_read_as_it_is_written() {
+        // every day of 1970 to 2100, each a day behind the one before
+        for (n, secs) in (0..=47_846 * 86_400).step_by(86_400).enumerate() {
+            let day = strftime_utc("%Y-%m-%d", secs);
+            assert_eq!(day_start(&day), Some(n as i64 * 86_400), "{day}");
+        }
+        assert_eq!(day_start("2026-12-24"), Some(1_798_070_400));
+        for no in [
+            "", "2026", "2026-12", "2026-12-24-1", "2026-2-3", "2026-02-29", "2026-04-31", "2026-13-01", "2026-00-10", "2026-01-00", "26-12-24", "+026-12-24",
+            "24.12.2026", "2026-12-24T19:00", " 2026-12-24", "2026-12-24 ", "today",
+        ] {
+            assert_eq!(day_start(no), None, "{no:?}");
+        }
+    }
+
+    #[test]
+    fn a_template_is_told_the_day_it_is_rendered_for() {
+        let t = Template::parse("{{ strftime_now('%A, %d %B %Y %H:%M') }}").unwrap();
+        assert_eq!(t.render_on(Vec::new(), day_start("2026-12-24")).unwrap(), "Thursday, 24 December 2026 00:00");
+        // without one it is the clock's (which may pass midnight between the two)
+        let today = || strftime_utc("%Y-%m-%d", now_utc());
+        let (before, said, after) = (today(), render("{{ strftime_now('%Y-%m-%d') }}", "{}"), today());
+        assert!(said == before || said == after, "{said}");
     }
 }

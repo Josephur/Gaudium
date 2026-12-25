@@ -56,6 +56,11 @@ impl AudioInput {
         Ok(Clip { tokens: c.tokens, values })
     }
 
+    /// Host memory for the clips of a load whose decoder reads rows of `width` values.
+    pub(super) fn room(&self, width: u64) -> super::lane_media::Room {
+        super::lane_media::Room::of(self.tokens, self.dims.row_values(), width)
+    }
+
     /// The values of a clip of `tokens` rows, which come off `left`.
     // TODO(rusty-bends-overhaul): a clip's rows and the sum over a request are inside the plan and
     // the context before their values are read.

@@ -83,9 +83,11 @@ const FIELDS: &[Field] = &[
     applied("min_p"),
     applied("reasoning_format"),
     applied("chat_template_kwargs"),
+    applied("gaudium_date"),
     applied("continue_final_message"),
     applied("add_generation_prompt"),
     applied("cache_prompt"),
+    applied("ignore_eos"),
     applied("timings_per_token"),
     applied("return_progress"),
     applied("coupled"),
@@ -275,7 +277,7 @@ mod tests {
             r#"{"messages":[],"model":"m","stream":true,"temperature":0.7,"top_p":0.9,
             "top_k":20,"min_p":0.05,"seed":3,"max_tokens":10,"stop":["x"],"tools":[],
             "tool_choice":"auto","parallel_tool_calls":false,"reasoning_effort":"low",
-            "chat_template_kwargs":{},"cache_prompt":true,"gaudium_method":"default",
+            "chat_template_kwargs":{},"gaudium_date":"2026-12-24","cache_prompt":true,"gaudium_method":"default",
             "thinking_budget_tokens":256,"n":3}"#,
         );
         assert_eq!(r, Ok(Vec::new()));

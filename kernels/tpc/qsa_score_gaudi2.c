@@ -7,8 +7,8 @@
 //  scalars: coff, mode, nblk.   Index space {ceil(NB / 1024), T}: 1024 blocks of one row per point.
 //  -DPLANES: in0 is {4096, 4T, NB / 4096}, one plane of whole rows for each 4096 blocks, so that every tile of the
 //  product writes a dense matrix. Same scores, same sums.
-//  The relu-sum order is fixed; a zero's sign may differ from the host's, which never
-//  matters: the selection compares |s| bit patterns.
+//  The relu-sum order is fixed. The score is stored without its sign, which only a zero or a NaN can have: the selection compares bits,
+//  and one that it finds by |s| but loses by the sign would leave a row with fewer blocks than its budget, and with slots of another row.
 #ifdef PLANES
 #define AT(b, col) {(b) & 4095, col, (b) >> 12, 0, 0}
 #else
@@ -38,7 +38,7 @@ void main(tensor isc, tensor cursor, tensor cursor_big, tensor iss, int coff, in
                 float64 x3 = v_f32_ld_tnsr_b(c, isc);                   float64 y3 = v_f32_ld_tnsr_b(d, isc);
                 float64 s = ((v_f32_max_b(x0, z) + v_f32_max_b(x1, z)) + v_f32_max_b(x2, z)) + v_f32_max_b(x3, z);
                 float64 r = ((v_f32_max_b(y0, z) + v_f32_max_b(y1, z)) + v_f32_max_b(y2, z)) + v_f32_max_b(y3, z);
-                int5 o = {b0, t, 0, 0, 0}; v_f32_st_tnsr(o, iss, s); o[0] = b0 + 64; v_f32_st_tnsr(o, iss, r);
+                int5 o = {b0, t, 0, 0, 0}; v_f32_st_tnsr(o, iss, v_f32_abs_b(s)); o[0] = b0 + 64; v_f32_st_tnsr(o, iss, v_f32_abs_b(r));
             }
         }
     }

@@ -36,8 +36,32 @@ pub(crate) mod worker;
 pub use calibrate::calibrate;
 pub use check::check;
 pub use engine::serving_bytes;
-pub(crate) use engine::serving_lanes;
+pub(crate) use engine::{admitted_spec, serving_lanes};
 pub use worker::{load, serve_worker};
+
+/// Standalone text batches use the same one-lane and multi-lane owners as the worker.
+pub fn run_cli(args: &[String]) -> Result<(), String> {
+    use crate::engine::{direct_owner::command::batch::Batch, qwen3::spec::{SpecConfig, SpecMethod}};
+    crate::signals::run_direct_command(|| {
+        let (mut assistant, mut widths) = (None, None);
+        let batch = Batch::new("g4", 1, 64).parse(args, |b, flag, value| {
+            match flag {
+                "--draft-model" => assistant = Some(value()?.into()),
+                "--draft-k" => widths = Some(Batch::widths(&value()?)?),
+                _ => return Err(b.unknown(flag)),
+            }
+            Ok(())
+        })?;
+        if widths.is_some() && assistant.is_none() {
+            return Err("--g4-direct-batch --draft-k requires --draft-model".into());
+        }
+        let spec = assistant.map(|draft_model| SpecConfig {
+            method: SpecMethod::Assistant { draft_model },
+            draft_k: widths.unwrap_or_else(|| vec![4]),
+        });
+        batch.text(spec, |cfg, h6| load(cfg, h6, None))
+    })
+}
 
 #[cfg(test)]
 mod tests {

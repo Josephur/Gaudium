@@ -25,12 +25,22 @@ const UNUSED: &str = "qsa_select_gaudi2.o";
 
 /// The object names and the text digests in the Direct engines' sources.
 fn literals(dir: &Path, objects: &mut BTreeSet<String>, pins: &mut BTreeSet<String>) {
+    literals_in(dir, dir, objects, pins);
+}
+
+fn literals_in(
+    root: &Path,
+    dir: &Path,
+    objects: &mut BTreeSet<String>,
+    pins: &mut BTreeSet<String>,
+) {
     for path in fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()) {
         if path.is_dir() {
-            literals(&path, objects, pins);
+            literals_in(root, &path, objects, pins);
         } else if path.extension().is_some_and(|e| e == "rs") {
             let text = fs::read_to_string(&path).unwrap();
-            let direct = path.to_string_lossy().contains("direct");
+            let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy();
+            let direct = rel.contains("direct") || rel.contains("lbf16");
             for s in text.split('"') {
                 let name = |b: u8| b.is_ascii_alphanumeric() || b"_.".contains(&b);
                 if direct && s.ends_with("_gaudi2.o") && s.bytes().all(name) {
@@ -44,7 +54,7 @@ fn literals(dir: &Path, objects: &mut BTreeSet<String>, pins: &mut BTreeSet<Stri
 }
 
 /// A named section of a 32-bit little-endian TPC object.
-fn section<'a>(object: &'a [u8], name: &str) -> &'a [u8] {
+fn section<'a>(object: &'a [u8], name: &str, label: &str) -> &'a [u8] {
     let word = |at: usize| u32::from_le_bytes(object[at..at + 4].try_into().unwrap()) as usize;
     let half = |at: usize| u16::from_le_bytes(object[at..at + 2].try_into().unwrap()) as usize;
     let (table, entry, count, strings) = (word(32), half(46), half(48), half(50));
@@ -54,7 +64,7 @@ fn section<'a>(object: &'a [u8], name: &str) -> &'a [u8] {
     };
     let want = [name.as_bytes(), &[0]].concat();
     let found = (1..count).find(|i| body(strings)[word(table + i * entry)..].starts_with(&want));
-    body(found.unwrap_or_else(|| panic!("no section {name}")))
+    body(found.unwrap_or_else(|| panic!("{label}: no section {name}")))
 }
 
 /// Where the load or the store unit takes S0 in the instruction right behind a move into S0 by the
@@ -128,7 +138,7 @@ fn checked(
     let sources: BTreeMap<Vec<u8>, String> = fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap())
-        .filter(|e| e.path().extension().is_some_and(|x| x == "c"))
+        .filter(|e| e.path().extension().is_some_and(|x| x == "c" || x == "s"))
         .map(|e| {
             let name = e.file_name().into_string().unwrap();
             (fs::read(e.path()).unwrap(), name)
@@ -138,12 +148,12 @@ fn checked(
     let mut out = BTreeMap::new();
     for object in objects {
         let data = fs::read(kernels.join(object)).unwrap_or_else(|e| panic!("{object}: {e}"));
-        if let Some(at) = stale_s0(section(&data, ".text")) {
+        if let Some(at) = stale_s0(section(&data, ".text", object)) {
             stale.push(format!("{object}: {at:#x} reads S0 right behind a move into it"));
         }
-        let text = sha384(section(&data, ".text"));
+        let text = sha384(section(&data, ".text", object));
         let text: String = text.iter().map(|b| format!("{b:02x}")).collect();
-        match sources.get(section(&data, ".source")) {
+        match sources.get(section(&data, ".source", object)) {
             None => stale.push(format!("{object}: not built from the current source")),
             Some(_) if !pins.contains(&text) => stale.push(format!("{object}: text {text}")),
             Some(source) => _ = out.insert(object.clone(), source.clone()),
@@ -194,4 +204,72 @@ fn direct_pins_were_checked_against_these_kernel_sources() {
          run the `--ignored` tests that take GAUDIUM_KERNELS, then rerun this test with \
          GAUDIUM_KERNELS=<dir> {UPDATE_VAR}=1"
     );
+}
+
+#[test]
+fn lbf16_c_and_assembly_kernels_are_covered_by_direct_sources() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let (mut objects, mut pins) = (BTreeSet::new(), BTreeSet::new());
+    literals(&root.join("src/engine"), &mut objects, &mut pins);
+    assert!(objects.contains("lbf16_4e_asm_pf_gaudi2.o"));
+    assert!(objects.contains("lbf16_tile_join_gaudi2.o"));
+}
+
+#[test]
+fn checkout_directory_named_direct_does_not_pull_in_non_direct_kernels() {
+    let base = std::env::temp_dir().join(format!(
+        "gaudium-direct-jsonl-lanes-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let engine = base.join("src/engine");
+    fs::create_dir_all(engine.join("qwen3/direct")).unwrap();
+    fs::create_dir_all(engine.join("lbf16")).unwrap();
+    fs::write(engine.join("synapse_only.rs"), r#"const K: &str = "synapse_only_gaudi2.o";"#).unwrap();
+    fs::write(engine.join("qwen3/direct/k.rs"), r#"const K: &str = "direct_only_gaudi2.o";"#).unwrap();
+    fs::write(engine.join("lbf16/k.rs"), r#"const K: &str = "lbf16_only_gaudi2.o";"#).unwrap();
+
+    let (mut objects, mut pins) = (BTreeSet::new(), BTreeSet::new());
+    literals(&engine, &mut objects, &mut pins);
+    let _ = fs::remove_dir_all(&base);
+
+    assert_eq!(
+        objects,
+        BTreeSet::from(["direct_only_gaudi2.o".to_string(), "lbf16_only_gaudi2.o".to_string()])
+    );
+}
+
+#[test]
+#[ignore = "requires GAUDIUM_KERNELS pointing to built TPC objects"]
+fn built_direct_objects_match_sources_and_pins() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let dir = root.join("../kernels/tpc");
+    let kernels = std::env::var_os("GAUDIUM_KERNELS").expect("GAUDIUM_KERNELS");
+    let (mut objects, mut pins) = (BTreeSet::new(), BTreeSet::new());
+    literals(&root.join("src/engine"), &mut objects, &mut pins);
+    assert!(objects.remove(UNUSED));
+    let built = checked(Path::new(&kernels), &dir, &objects, &pins);
+    assert_eq!(
+        built.get("lbf16_4e_asm_pf_gaudi2.o").map(String::as_str),
+        Some("lbf16_4e_asm_pf_gaudi2.s"),
+    );
+    assert_eq!(
+        built.get("lbf16_tile_join_gaudi2.o").map(String::as_str),
+        Some("lbf16_tile_join_gaudi2.c"),
+    );
+    let recorded: BTreeSet<String> = fs::read_to_string(dir.join("direct_sources.txt"))
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    for line in built
+        .iter()
+        .map(|(o, s)| format!("object {o} {s}"))
+        .chain(digests(&dir, built.values()))
+    {
+        assert!(
+            recorded.contains(&line),
+            "direct_sources.txt is missing `{line}`"
+        );
+    }
 }

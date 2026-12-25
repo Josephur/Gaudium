@@ -46,20 +46,20 @@ pub(crate) const CTX_RING: Object = (
 /// A block row attends to the block rows up to its own.
 pub(crate) const SOFTMAX: Object = (
     "ds_softmax_gaudi2.o",
-    pin("97320d1ce18e2045de693cd0a7d6bc267f5a1fd855979c1074ca901fd8ee4bed0f356af5ac3c58a4bc304b33f678ed86"),
+    pin("4041bf0aba283b3352613da0c90b9cd4b8338f7fec1be0d2647e511450b0a7e655980075989354cc4810069cbc765a82"),
 );
 pub(crate) const SOFTMAX_RING: Object = (
     "ds_softr_gaudi2.o",
-    pin("179969571b8e7e8b37cdb24c75c6bf9640278c038ca106d58b8a8e1c7cdd8e28192a3796492a1f1fbf04180ae33b8bcc"),
+    pin("0d0483d7c39f52c1a84963993e2b0c2391fb6231c198842147371471fc4e2b48bcfc1bba6c1a5eea17990daf90a42cfe"),
 );
 /// A block row attends to the whole block.
 pub(crate) const SOFTMAX_BOTH: Object = (
     "df_softmax_gaudi2.o",
-    pin("0188dfb3fcc646d5ed282cc6c353edbf2077c0940eb945bda7a768e7e2ce752b7f89f1ddd872b4c798639e9e5673d843"),
+    pin("4632ea541f3fd04ff9e48847b02645a00771acc704ddf2d95101cac7bef0ec7adad8f65a056440c0af84e37f74cd6aad"),
 );
 pub(crate) const SOFTMAX_BOTH_RING: Object = (
     "df_softr_gaudi2.o",
-    pin("6bb8b2be78c279e3056aa0d2c2c045c7b313422c67c241a042715e9f4f22e70c2158b256c262618eba30e7e4af467bff"),
+    pin("edfb3b3824270049ef3e448af70f899d7dedfbb3167ffe0ee83ee846fb879774b71b43d143663aa4c04563eb23ba0089"),
 );
 /// 32 query heads over 8 of keys and values.
 pub(crate) const POST: Object = (

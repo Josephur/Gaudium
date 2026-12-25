@@ -48,7 +48,8 @@ impl Capture<'_> {
         let replies = reports
             .iter()
             .flatten()
-            .filter(|r| r.drafted == 0)
+            // (a reply that was cut is no example)
+            .filter(|r| r.drafted == 0 && !r.stopped_by_cancel)
             .map(|r| r.generated_tokens.as_slice());
         self.replies(prompt, replies)
     }

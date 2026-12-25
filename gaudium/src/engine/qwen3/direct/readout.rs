@@ -2,6 +2,7 @@
 //! the same sequence index, seed, history and token masks as a T=1 request.
 use crate::{
     engine::{
+        listed_pick::{self, Gate},
         qwen3::{samp_rt, ForkRecord},
         GenParams, GenReport,
     },
@@ -50,6 +51,17 @@ impl<'a> Readout<'a> {
         let p = self.params;
         p.temperature > 0.0 || p.host_picked() || p.force_tokens.is_some() || p.logprobs.is_some()
     }
+    /// The token for output `position` from the card's list of the row's best scores, or None: read the row.
+    // TODO(rusty-bends-overhaul): the ledger and the grammar advance once a position, by the token given.
+    pub fn pick_list(&mut self, position: u32, vocab: usize, list: &[u8]) -> Result<Option<i32>, String> {
+        let gate = self.grammar.as_mut().map_or(Gate::Open, Gate::Grammar);
+        let token = listed_pick::of_list(self.params, vocab, list, &self.history, gate, position, position)?;
+        token.map(|t| self.commit(t).map(|()| t)).transpose()
+    }
+    fn commit(&mut self, token: i32) -> Result<(), String> {
+        self.history.commit(&self.params.penalties, token)?;
+        self.grammar.as_mut().map_or(Ok(()), |g| g.commit(token))
+    }
     // TODO(rusty-bends-overhaul): the row at input cursor i predicts
     // position i+1. Never advance penalties or grammar for rejected drafts.
     pub fn pick(
@@ -86,10 +98,7 @@ impl<'a> Readout<'a> {
             report.forks.push(ForkRecord::of(index, predicted, token, row)?);
         }
         if p.host_picked() {
-            self.history.commit(&p.penalties, token)?;
-            if let Some(g) = self.grammar.as_mut() {
-                g.commit(token)?
-            }
+            self.commit(token)?;
         }
         let probabilities = p
             .logprobs

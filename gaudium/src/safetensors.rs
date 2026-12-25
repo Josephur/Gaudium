@@ -245,6 +245,25 @@ pub struct SafetensorsStore {
     tensors: BTreeMap<String, TensorMeta>,
 }
 
+/// The weight files that the text of a checkpoint's index names, each once.
+pub(crate) fn indexed_shards(index: &[u8]) -> Result<Vec<String>, SafetensorsError> {
+    let parsed = parse_json_bytes(index)?;
+    let wm = parsed
+        .get("weight_map")
+        .and_then(JsonValue::as_object)
+        .ok_or_else(|| SafetensorsError::Malformed("index has no weight_map object".into()))?;
+    let mut shard_names = Vec::new();
+    for (_, v) in wm {
+        let s = v.as_str().ok_or_else(|| {
+            SafetensorsError::Malformed("weight_map entry is not a string".into())
+        })?;
+        if !shard_names.iter().any(|x| x == s) {
+            shard_names.push(s.to_owned());
+        }
+    }
+    Ok(shard_names)
+}
+
 impl SafetensorsStore {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, SafetensorsError> {
         let dir = dir.as_ref().to_path_buf();
@@ -256,22 +275,7 @@ impl SafetensorsStore {
         let index_path = dir.join("model.safetensors.index.json");
         if index_path.is_file() {
             let raw = fs::read(&index_path)?;
-            let parsed = parse_json_bytes(&raw)?;
-            let wm = parsed
-                .get("weight_map")
-                .and_then(JsonValue::as_object)
-                .ok_or_else(|| {
-                    SafetensorsError::Malformed("index has no weight_map object".into())
-                })?;
-            let mut shard_names = Vec::new();
-            for (_, v) in wm {
-                let s = v.as_str().ok_or_else(|| {
-                    SafetensorsError::Malformed("weight_map entry is not a string".into())
-                })?;
-                if !shard_names.iter().any(|x| x == s) {
-                    shard_names.push(s.to_owned());
-                }
-            }
+            let shard_names = indexed_shards(&raw)?;
             for s in shard_names {
                 store.load_shard(&s)?;
             }

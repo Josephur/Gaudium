@@ -187,7 +187,7 @@ pub(in crate::engine) struct Pictures {
 impl Pictures {
     /// `name`: the engine's, for what a request is told.
     pub(in crate::engine) fn new(name: &'static str, cfg: &EngineConfig, spec: &VisionSpec, inputs: LaneInputs<PreparedImage>) -> Self {
-        let images = LaneImages { spec: spec.clone(), limits: ImageLimits::new(name, cfg, Some(spec)), inputs };
+        let images = LaneImages::new(spec.clone(), ImageLimits::new(name, cfg, Some(spec)), inputs);
         Self { images, placed: (0..cfg.lanes).map(|_| None).collect() }
     }
 
@@ -197,7 +197,7 @@ impl Pictures {
     pub(in crate::engine) fn begin(&mut self, lane: usize, prompt: &[u32], limits: [u64; 2]) -> Result<()> {
         self.placed[lane] = None;
         let (spec, mut placed) = (&self.images.spec, None);
-        self.images.inputs.begin(lane, |images| -> Result<_> {
+        self.images.inputs.begin(lane, prompt, |images| -> Result<_> {
             if images.is_empty() {
                 return Ok(vec![]);
             }
@@ -234,6 +234,19 @@ impl Pictures {
             rows.map_or(Ok(()), |rows| all.fill(i, rows)).map_err(|e| Refused(e.to_string()))?;
         }
         Ok(())
+    }
+
+    /// Lane `lane`'s request ended: its images keep their places, not their rows.
+    pub(in crate::engine) fn ended(&mut self, lane: usize) {
+        if let Some(all) = self.placed.get_mut(lane).and_then(Option::as_mut) {
+            all.rows.fill(None);
+        }
+        self.images.inputs.forget(lane);
+    }
+
+    /// Every lane's request ended.
+    pub(in crate::engine) fn cleared(&mut self) {
+        (0..self.placed.len()).for_each(|lane| self.ended(lane));
     }
 
     pub(in crate::engine) fn report(&self, lane: usize) -> Option<VisionReport> {

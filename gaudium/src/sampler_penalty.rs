@@ -308,6 +308,18 @@ pub fn monotone(p: &Penalties) -> bool {
         })
 }
 
+/// No adjustment is above the raw logit: penalties that only lower, and no bias above zero.
+// TODO(rusty-bends-overhaul): with these settings `adjusted(.., x)` is at most `x` for every id, ledger and finite `x`.
+pub fn never_raises(p: &Penalties) -> bool {
+    p.repetition >= 1.0
+        && p.presence >= 0.0
+        && p.frequency >= 0.0
+        && p.bias.entries().iter().all(|e| match e.1 {
+            Bias::Add(b) => b <= 0.0,
+            Bias::Ban => true,
+        })
+}
+
 /// Applies `p` to one BF16 logits row in place (the row of the position whose ledger is `st`).
 /// Only the tokens generated so far and the mask's tokens change; each is rounded once.
 pub fn apply(p: &Penalties, st: &PenaltyState, logits: &mut [u16]) {
@@ -766,6 +778,32 @@ mod tests {
                 let rawlp = row_logprobs_u16(&raw, &dev, tok, 5);
                 assert_ne!(rawlp.top[0].0, pen.top[0].0, "n={n}");
                 st.commit(&p, tok).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn penalties_that_only_lower_never_raise_a_score() {
+        let base = || Penalties::for_vocab(8);
+        let bias = |b| Penalties { bias: TokenMask::new(vec![(1, b)]), ..base() };
+        for (p, lowers) in [
+            (base(), true),
+            (Penalties { presence: 0.5, frequency: 0.25, repetition: 1.5, ..base() }, true),
+            (bias(Bias::Ban), true),
+            (bias(Bias::Add(-2.0)), true),
+            (bias(Bias::Add(0.5)), false),
+            (Penalties { presence: -0.5, ..base() }, false),
+            (Penalties { frequency: -0.5, ..base() }, false),
+            (Penalties { repetition: 0.5, ..base() }, false),
+            (Penalties { presence: f32::NAN, ..base() }, false),
+        ] {
+            assert_eq!(never_raises(&p), lowers, "{p:?}");
+            let mut st = PenaltyState::begin(0);
+            if lowers {
+                [2, 2, 3].iter().for_each(|&t| st.commit(&p, t).unwrap());
+                for x in (0..=0x7F7Fu16).step_by(37).flat_map(|b| [b, b | 0x8000]) {
+                    assert!((0..4).all(|id| bf16_to_f32(adjusted(&p, &st, id, x)) <= bf16_to_f32(x)), "{x:#x} {p:?}");
+                }
             }
         }
     }

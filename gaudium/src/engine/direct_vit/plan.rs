@@ -364,25 +364,49 @@ impl Held {
     }
 }
 
+/// Where an encoder keeps the rows its first layer reads and the copy of the weights of the layer at
+/// work, the two largest things it holds beside its weights.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Hold {
+    /// Beside its weights.
+    #[default]
+    Own,
+    /// In front of its scratch, in the workspace it borrows. The rows no picture fills are written again
+    /// for every run, so this costs time and is for loads that need the bytes.
+    Lent,
+}
+
 /// What the host writes for a run and what every layer's weights are copied to, for the programs of
 /// every size.
 struct Shared {
     slots: u32,
-    /// `input`, `turn`, `no_turn`, `ranges`, `whole` and `windows` of [`Layout`].
-    rows: [Span; 6],
+    input: Span,
+    /// `turn`, `no_turn`, `ranges`, `whole` and `windows` of [`Layout`].
+    rows: [Span; 5],
     merged: Option<Span>,
     live: LayerSpans,
 }
 
 impl Shared {
-    fn take(p: &mut Take, t: &Tower) -> Result<Self> {
-        let (c, n) = (t.width, t.slots);
-        Ok(Self {
-            slots: n,
-            rows: [p.take(c, n, 4)?, p.take(LANES, n, 4)?, p.take(LANES, n, 4)?, p.take(2, n, 4)?, p.take(2, n, 4)?, p.take(2, n, 4)?],
-            merged: t.adapter.first().map(|&k| p.take(k, t.tokens(), 2)).transpose()?,
-            live: LayerSpans::take(p, t)?,
-        })
+    /// Takes them from `p`, what `hold` lends from `work` (`None`: from what follows in `p`). Returns them
+    /// with the bytes beside the weights, and where the scratch goes on.
+    // TODO(rusty-bends-overhaul): only `input` and `live` ever lie in `work`: every run writes the first
+    // whole before a program reads it, and the card writes the second before each layer.
+    fn take(mut p: Take, work: Option<Span>, t: &Tower, hold: Hold) -> Result<(Self, u64, Take, u64)> {
+        let (c, n, at) = (t.width, t.slots, p.used);
+        let input = |p: &mut Take| p.take(c, n, 4);
+        let own = if hold == Hold::Own { Some(input(&mut p)?) } else { None };
+        let rows = [p.take(LANES, n, 4)?, p.take(LANES, n, 4)?, p.take(2, n, 4)?, p.take(2, n, 4)?, p.take(2, n, 4)?];
+        let merged = t.adapter.first().map(|&k| p.take(k, t.tokens(), 2)).transpose()?;
+        let own = own.map(|input| Ok::<_, Error>((input, LayerSpans::take(&mut p, t)?))).transpose()?;
+        let bytes = p.used - at;
+        let mut p = work.map_or(p, |from| Take { from, used: 0 });
+        let from = p.used;
+        let (input, live) = match own {
+            Some(own) => own,
+            None => (input(&mut p)?, LayerSpans::take(&mut p, t)?),
+        };
+        Ok((Self { slots: n, input, rows, merged, live }, bytes, p, from))
     }
 }
 
@@ -390,23 +414,24 @@ impl Layout {
     /// The bytes of the weights, and of everything.
     pub(super) fn bytes(t: &Tower) -> Result<(u64, u64)> {
         let arena = Arena::hbm(PLAN_BASE, 64 << 30)?;
-        let (_, [weights, inputs, work]) = Self::place(arena.backing(), None, t)?;
+        let (_, [weights, inputs, work]) = Self::place(arena.backing(), None, t, Hold::Own)?;
         Ok((weights, (weights + inputs + work).next_multiple_of(4096)))
     }
 
-    /// The bytes of the weights, of what the sizes share, and of the largest scratch.
-    pub(super) fn parts(t: &Tower) -> Result<[u64; 3]> {
-        Ok(Self::place(Arena::hbm(PLAN_BASE, 64 << 30)?.backing(), None, t)?.1)
+    /// The bytes of the weights, of what the sizes share beside them, and of the largest scratch with what
+    /// `hold` puts in front of it.
+    pub(super) fn parts(t: &Tower, hold: Hold) -> Result<[u64; 3]> {
+        Ok(Self::place(Arena::hbm(PLAN_BASE, 64 << 30)?.backing(), None, t, hold)?.1)
     }
 
     /// The buffers of every one of [`Tower::sizes`]. They share the weights and all the host
     /// writes to, and take their scratch from the same bytes: one of them runs at a time. The scratch lies
     /// in `work`, or behind the rest.
-    pub(super) fn build(from: Span, work: Option<Span>, t: &Tower) -> Result<Vec<Self>> {
+    pub(super) fn build(from: Span, work: Option<Span>, t: &Tower, hold: Hold) -> Result<Vec<Self>> {
         if work.is_some_and(|w| w.overlaps(from)) {
             return Err("a vision encoder that works on its own weights".into());
         }
-        Ok(Self::place(from, work, t)?.0)
+        Ok(Self::place(from, work, t, hold)?.0)
     }
 
     /// The buffers the attention's program writes more than once.
@@ -414,20 +439,18 @@ impl Layout {
         self.scores.iter().chain(&self.weights).copied().collect()
     }
 
-    fn place(from: Span, work: Option<Span>, t: &Tower) -> Result<(Vec<Self>, [u64; 3])> {
+    fn place(from: Span, work: Option<Span>, t: &Tower, hold: Hold) -> Result<(Vec<Self>, [u64; 3])> {
         t.check()?;
         let mut p = Take { from, used: 0 };
         let held = Held::take(&mut p, t)?;
         let weights = p.used;
-        let shared = Shared::take(&mut p, t)?;
-        let inputs = p.used - weights;
-        let mut p = work.map_or(p, |from| Take { from, used: 0 });
+        let (shared, inputs, mut p, start) = Shared::take(p, work, t, hold)?;
         let (from, mut used) = (p.used, 0);
         let mut sizes = Vec::new();
         for t in &t.sizes() {
             p.used = from;
             sizes.push(Self::loops(&mut p, t, &held, &shared)?);
-            used = used.max(p.used - from);
+            used = used.max(p.used - start);
         }
         Ok((sizes, [weights, inputs, used]))
     }
@@ -439,7 +462,7 @@ impl Layout {
     fn loops(p: &mut Take, t: &Tower, held: &Held, shared: &Shared) -> Result<Self> {
         let (c, n, wide, inner) = (t.width, t.slots, t.heads * LANES, t.inner());
         let first = |s: Span| -> Result<Span> { Ok(s.subspan(0, s.bytes() / u64::from(shared.slots) * u64::from(n))?) };
-        let [input, turn, no_turn, ranges, whole, windows] = shared.rows;
+        let [turn, no_turn, ranges, whole, windows] = shared.rows;
         let (turn, no_turn) = (first(turn)?, first(no_turn)?);
         let (stream, h, mixed) = (p.take(c, n, 4)?, p.take(c, 2 * n, 2)?, p.take(wide, n, 4)?);
         let scratch = p.used;
@@ -489,7 +512,7 @@ impl Layout {
             adapter_sets: held.sets.clone(),
             zero_bias: held.zero_bias,
             no_turn,
-            input: first(input)?,
+            input: first(shared.input)?,
             stream,
             turn,
             live: shared.live.clone(),

@@ -1488,6 +1488,16 @@ impl HostTier {
         }
     }
 
+    /// [`Self::end_request`] of a prompt that was read ahead: it leaves nothing new to save, and says
+    /// nothing of how a request reads.
+    // TODO(rusty-bends-overhaul): what is to be saved behind it was to be saved before it.
+    pub(crate) fn end_ahead(&mut self, ok: bool, resume: u64, written_end: u64) {
+        let (unsaved, last_reused) = (self.unsaved, self.last_reused);
+        self.end_request(ok, resume, written_end, 0, 0.0);
+        self.last_reused = last_reused;
+        self.unsaved = ok && unsaved;
+    }
+
     /// Copies what the device holds for its prompt and host memory lacks: the rows of the tiles
     /// up to the last kept position, the state at every kept position, the drafter rings.
     /// `stop` is asked between pieces; a save it cuts short has committed what finished and
@@ -2308,6 +2318,10 @@ pub(super) fn end_request(
         )
     });
     let cancelled = res.as_ref().is_ok_and(|r| r.stopped_by_cancel);
+    if eng.prefix.reads_ahead() {
+        tier.end_ahead(res.is_ok(), reused, written_end);
+        return Some(tier.last());
+    }
     tier.end_request(
         res.is_ok(),
         reused,

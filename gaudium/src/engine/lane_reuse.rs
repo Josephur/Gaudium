@@ -25,7 +25,7 @@ use crate::engine::{
     restore_or_read::ReadSpeed,
     qwen3::host_tier::{idle_long_enough, Copier, Goal},
     qwen3::park_tier::images_upto,
-    qwen3::prefix_cache::{shared_rows, ImageId, Plan, PrefixCache, PrefixStats},
+    qwen3::prefix_cache::{shared_rows, ImageId, Plan, PrefixCache, PrefixStats, Reuse},
 };
 use std::{sync::Arc, time::Duration};
 
@@ -120,6 +120,9 @@ pub(super) struct LaneReuse {
     speed: Option<Arc<ReadSpeed>>,
 }
 
+/// Tokens at the end of a prompt that the chat's next turn may have in another form (the start of the reply).
+const TURN_END: u64 = 9;
+
 impl LaneReuse {
     pub(super) fn new(lanes: usize, kept: Kept) -> Option<Self> {
         (kept.slots > 0).then(|| Self {
@@ -175,13 +178,14 @@ impl LaneReuse {
             return None;
         }
         let tile = self.kept.tile;
-        let (tokens, images) = self.tables[lane].held();
+        // (rows that were only read ahead are not worth a shelf)
+        let (tokens, images, slots) = self.tables[lane].asked();
         // (without a state a prompt goes on from any whole tile in front of the last row held)
         let cap = (tokens.len() as u64).min(self.shelves.rows);
         let (mut tiles, mut slot) = (cap.saturating_sub(1) / tile, None);
         if self.kept.state > 0 {
             tiles = 0;
-            for (t, s) in self.tables[lane].held_slots() {
+            for (t, s) in slots {
                 if pk_park_pick(t, self.shelves.rows / tile, tiles) {
                     (tiles, slot) = (t, Some(s));
                 }
@@ -198,10 +202,13 @@ impl LaneReuse {
         };
         // (what a lane that reads now holds is about to change)
         let shares = |p: usize| if self.runs[p].is_some() { 0 } else { let (t, i) = self.tables[p].held(); shared_rows(&held, &images, t, i).1 };
-        let has = |p: usize| shares(p) >= rows && (slot.is_none() || self.tables[p].held_slots().iter().any(|s| s.0 == tiles));
-        let there = (0..self.tables.len()).any(|p| p != lane && has(p));
+        let there = (0..self.tables.len()).find(|&p| p != lane && self.has(p, &held, &images, rows));
         let shared = if wanted { self.tables[lane].peek(prompt, marks, true, false).cap } else { 0 };
-        if !pk_must_park(false, shared, rows, there) {
+        if !pk_must_park(false, shared, rows, there.is_some()) {
+            // (a shelf with a later turn is the chat's place from now on, as if this one had gone there)
+            if let Some(p) = there.filter(|&p| self.has_read_ahead() && shared < rows && self.tables[p].kept_rows() > rows) {
+                self.touch(p);
+            }
             return None;
         }
         let goes_on = self.best(lane, prompt, marks, wanted).0;
@@ -232,15 +239,31 @@ impl LaneReuse {
         if self.kept.state > 0 { self.tables[p].kept_rows() } else { self.tables[p].held().0.len() as u64 }
     }
 
+    /// Place `p` keeps the first `rows` rows of the prompt `tokens` (`images`), whose last kept position is
+    /// there, or a later turn of its chat. Rows that were only read ahead are no such copy: they go to no
+    /// shelf. The later turn counts once something was read ahead: a chat that went on from there
+    /// no longer has the positions it would have stopped at.
+    // TODO(rusty-bends-overhaul): a place that counts gives a request that goes on with the prompt at least
+    // `rows` rows, and still has them to give when its lane gets another prompt.
+    fn has(&self, p: usize, tokens: &[i32], images: &[ImageId], rows: u64) -> bool {
+        if self.runs[p].is_some() {
+            return false;
+        }
+        let (other, marks, slots) = self.tables[p].asked();
+        let shared = shared_rows(tokens, images, other, marks).1;
+        let later = shared + TURN_END >= tokens.len() as u64 && self.has_read_ahead();
+        shared >= rows && (self.kept.state == 0 || slots.iter().map(|s| s.0 * self.kept.tile).any(|at| at == rows || later && at > rows))
+    }
+
+    /// Something was read ahead since the start: without it the places are chosen as they always were.
+    fn has_read_ahead(&self) -> bool {
+        self.tables.iter().any(|t| t.stats().ahead_rows > 0)
+    }
+
     /// Another place holds all that a request could take from place `p`.
     fn is_double(&self, p: usize) -> bool {
         let (tokens, images) = self.tables[p].held();
-        let rows = self.rows_of(p);
-        let has = |t: &PrefixCache| {
-            let (other, marks) = t.held();
-            shared_rows(tokens, images, other, marks).1 >= rows && (self.kept.state == 0 || t.held_slots().iter().any(|s| s.0 * self.kept.tile == rows))
-        };
-        (0..self.tables.len()).any(|o| o != p && self.runs[o].is_none() && has(&self.tables[o]))
+        (0..self.tables.len()).any(|o| o != p && self.has(o, tokens, images, self.rows_of(p)))
     }
 
     /// Place `p` was used now.
@@ -392,6 +415,18 @@ impl LaneReuse {
         self.best(lane, prompt, marks, wanted).1.max(saved) as usize
     }
 
+    /// Forgets the rows that were only read ahead for the chat of `prompt`, whatever they were read with:
+    /// its request may not go on from them ([`Reuse::Asked`]).
+    // TODO(rusty-bends-overhaul): no lane that has a request, and no other chat, loses a row.
+    pub(super) fn drop_ahead(&mut self, prompt: &[i32]) {
+        for (table, _) in self.tables.iter_mut().zip(&self.runs).filter(|(_, run)| run.is_none()) {
+            let same = table.held().0.iter().zip(prompt).take_while(|(a, b)| a == b).count() as u64;
+            if same > table.asked_rows() {
+                table.drop_ahead();
+            }
+        }
+    }
+
     /// Lane `lane` gets a request. It may end before its prompt begins here.
     // TODO(rusty-bends-overhaul): one that never begins reports no reuse, and not that of the lane's
     // request before it.
@@ -402,11 +437,13 @@ impl LaneReuse {
         }
     }
 
-    /// Lane `lane` starts to read `prompt` (`marks`: what its rows hold besides its tokens). `wanted`:
-    /// it may go on from kept rows.
+    /// Lane `lane` starts to read `prompt` (`marks`: what its rows hold besides its tokens). `reuse`:
+    /// it may go on from kept rows, and what becomes of those it reads.
     // TODO(rusty-bends-overhaul): the rows a request goes on from are rows of the same tokens and
     // marks, all in the caches of the lane they are taken from, and the last row is read again.
-    pub(super) fn begin(&mut self, lane: usize, prompt: &[i32], marks: &[ImageId], wanted: bool) -> Result<Start, String> {
+    pub(super) fn begin(&mut self, lane: usize, prompt: &[i32], marks: &[ImageId], reuse: impl Into<Reuse>) -> Result<Start, String> {
+        let reuse = reuse.into();
+        let wanted = reuse.wanted();
         let mut restored = self.brought.take().filter(|b| b.0 == lane).map(|b| b.1);
         let (from, rows) = match restored {
             // (its table ends at the position that came back)
@@ -422,14 +459,16 @@ impl LaneReuse {
                 start.slot = self.slot(from, held.iter().find(|s| s.0 == tiles).ok_or("a lane lost a kept position")?.1);
             }
             let (tokens, images) = self.tables[from].held();
+            let asked = self.tables[from].asked_rows();
             restored = Some(shared_rows(prompt, marks, tokens, images));
             let own = &mut self.tables[lane];
             // (`None`: a slot of this lane holds that very position)
             let to = own.adopt_restored(&prompt[..rows as usize], marks, tiles, 0);
             own.restore_done(tiles);
+            own.asked_up_to(asked);
             start.copy = to.filter(|_| !stateless).map(|to| self.slot(lane, to));
         }
-        let mut plan = self.tables[lane].plan_from(prompt, marks, wanted, false, restored);
+        let mut plan = self.tables[lane].plan_from(prompt, marks, reuse, false, restored);
         if plan.resume != rows || rows >= prompt.len() as u64 || (rows > 0) != plan.resume_slot.is_some() {
             self.tables[lane].clear();
             return Err(format!("lane {lane} would go on at row {} of {}, not at {rows}", plan.resume, prompt.len()));
@@ -442,7 +481,7 @@ impl LaneReuse {
             if from != lane {
                 host.rows_replaced();
             }
-            host.started(rows);
+            host.started(rows, reuse == Reuse::Ahead);
         }
         if from == lane {
             start.slot = self.slot(lane, plan.resume_slot.unwrap_or(0));
@@ -486,7 +525,7 @@ impl LaneReuse {
         let run = self.runs[lane].take()?;
         let (table, tile, rows) = (&mut self.tables[lane], self.kept.tile, rows as u64);
         let whole = rows > 0 && rows.is_multiple_of(tile);
-        if let Some(speed) = self.speed.as_ref().filter(|_| !stopped) {
+        if let Some(speed) = self.speed.as_ref().filter(|_| !stopped && !table.reads_ahead()) {
             speed.note(run.plan.resume, rows, run.took);
         }
         // (a position at the very end that this run did not write is not this run's)
@@ -546,12 +585,13 @@ impl LaneReuse {
     // TODO(rusty-bends-overhaul): a request that ends reports its own reuse, whatever began since.
     pub(super) fn stats_of(&self, lane: usize) -> PrefixStats {
         let last = self.tables[lane].stats();
-        let mut all = PrefixStats { slots: 0, held_positions: 0, held_rows: 0, requests: 0, hits: 0, reused_rows: 0, ..last };
+        let mut all = PrefixStats { slots: 0, held_positions: 0, held_rows: 0, requests: 0, hits: 0, reused_rows: 0, ahead_rows: 0, ..last };
         for s in self.tables.iter().map(PrefixCache::stats) {
             all.slots += s.slots;
             all.held_positions += s.held_positions;
             all.held_rows += s.held_rows;
             all.requests += s.requests;
+            all.ahead_rows += s.ahead_rows;
             all.hits += s.hits;
             all.reused_rows += s.reused_rows;
         }
@@ -580,6 +620,11 @@ impl LaneHomes {
             let (shared, _) = shared_rows(prompt, &[], held, &[]);
             (l, Offer { resume: shared, shared, loss: held.len() as u64 - shared }, *at)
         }))
+    }
+
+    /// The lane whose last prompt was `prompt`.
+    pub(super) fn holding(&self, prompt: &[i32]) -> Option<usize> {
+        self.lanes.iter().position(|l| !prompt.is_empty() && l.0 == prompt)
     }
 
     pub(super) fn give(&mut self, lane: usize, prompt: &[i32]) {
@@ -691,6 +736,120 @@ mod tests {
         assert_eq!(r.with_shelves(shelves(0, 0)).park(0, &a, &[], true), None);
     }
 
+    /// A lane that read a chat's next turn ahead gives a shelf no more than the chat had, and another lane
+    /// that goes on from it knows which rows no request has brought yet.
+    #[test]
+    fn rows_read_ahead_go_to_no_shelf() {
+        for state in [0, 1 << 20] {
+            let mut r = LaneReuse::new(2, Kept::of(512, 3, state, 512)).unwrap().with_shelves(Shelves { count: 2, rows: 16_384, row_bytes: 1 });
+            let (chat, other) = (ids(5000, 0), ids(9000, 1));
+            read(&mut r, 1, &other, &[]);
+            read(&mut r, 0, &chat, &[]);
+            let whole = r.park(0, &other, &[], false).unwrap();
+            let mut r = LaneReuse::new(2, Kept::of(512, 3, state, 512)).unwrap().with_shelves(Shelves { count: 2, rows: 16_384, row_bytes: 1 });
+            read(&mut r, 1, &other, &[]);
+            read(&mut r, 0, &chat, &[]);
+            let (opening, held, requests) = ([&chat[..], &ids(4000, 5)].concat(), r.held(1), r.stats().requests);
+            let start = r.begin(0, &opening, &[], Reuse::Ahead).unwrap();
+            assert_eq!((start.from, start.rows), (0, 9 * 512));
+            let mut at = start.rows;
+            while at < opening.len() {
+                let to = (at + 512).min(opening.len());
+                assert!(r.next(0, at).is_some_and(|k| k <= at + 512), "a block behind row {at}");
+                r.read(0, at, to, true);
+                at = to;
+            }
+            r.end(0, opening.len(), false, false);
+            assert_eq!((r.stats().requests, r.stats().ahead_rows, r.held(1)), (requests, 9000 - 9 * 512, held));
+            assert_eq!(r.park(0, &other, &[], false).map(|p| p.rows), Some(whole.rows));
+            // the other lane takes the rows over, and they are still no request's
+            let start = r.begin(1, &opening, &[], Reuse::Ahead).unwrap();
+            assert!(start.from == 0 && start.rows > 5000);
+            assert!(r.tables[1].asked().0.len() <= 5000);
+        }
+    }
+
+    /// A request that may not go on from rows read ahead finds none of its chat in any lane, and all that
+    /// requests brought. Another chat keeps what was read ahead for it.
+    #[test]
+    fn rows_read_ahead_go_for_the_chat_that_may_not_use_them() {
+        for state in [0, 1 << 20] {
+            let mut r = LaneReuse::new(3, Kept::of(512, 3, state, 512)).unwrap();
+            let chats = [ids(5000, 0), ids(6000, 1)];
+            let openings = [0, 1].map(|c| [&chats[c][..], &ids(4000, 5 + c as i32)].concat());
+            for c in [0, 1] {
+                read(&mut r, c, &chats[c], &[]);
+            }
+            let had = [0, 1].map(|c| r.expected(2, &openings[c], &[], true));
+            for c in [0, 1] {
+                let from = r.begin(c, &openings[c], &[], Reuse::Ahead).unwrap().rows;
+                (from..openings[c].len()).step_by(512).for_each(|at| drop(r.read(c, at, (at + 512).min(openings[c].len()), true)));
+                r.end(c, openings[c].len(), false, false);
+            }
+            let next = [&openings[0][..], &ids(300, 8)].concat();
+            let other = r.expected(2, &openings[1], &[], true);
+            assert!(r.expected(2, &next, &[], true) >= 8 * 1024 && other > had[1]);
+            r.drop_ahead(&next);
+            r.drop_ahead(&ids(3000, 9));
+            assert_eq!([&next, &openings[1]].map(|p| r.expected(2, p, &[], true)), [had[0], other]);
+            // (it begins as an ordinary request then, and its rows are a request's)
+            assert_eq!(r.begin(0, &next, &[], Reuse::Asked).unwrap().rows, had[0]);
+        }
+    }
+
+    /// A chat's rows go to a shelf where the only other place that has them has only read them ahead, and to
+    /// none where another lane has a later turn of the chat: the shelf is another chat's.
+    #[test]
+    fn a_shelf_takes_what_no_request_brought_elsewhere_and_no_old_turn() {
+        for ahead in [false, true] {
+            let mut r = LaneReuse::new(3, Kept::of(512, 2, 1 << 20, 512)).unwrap().with_shelves(Shelves { count: 1, rows: 16_384, row_bytes: 1 });
+            let (chat, other) = (ids(5000, 0), ids(9000, 1));
+            let (opening, second) = ([&chat[..], &ids(1500, 5)].concat(), [&chat[..], &ids(1500, 5), &ids(100, 6)].concat());
+            read(&mut r, 0, &chat, &[]);
+            // lane 0 reads the next turn ahead, or not, and lane 1 gets it
+            if ahead {
+                let from = r.begin(0, &opening, &[], Reuse::Ahead).unwrap().rows;
+                (from..opening.len()).step_by(512).for_each(|at| drop(r.read(0, at, (at + 512).min(opening.len()), true)));
+                r.end(0, opening.len(), false, false);
+            }
+            read(&mut r, 1, &second, &[]);
+            assert_eq!(r.tables[1].held_slots().last().unwrap().0, 12);
+            // lane 1 goes to another chat: lane 0 has nothing of its last turn that a request brought
+            assert_eq!(r.park(1, &other, &[], true).map(|p| p.rows), Some(12 * 512), "{ahead}");
+            read(&mut r, 1, &other, &[]);
+            // lane 0 goes to another chat: the shelf has a later turn of its own
+            assert_eq!(r.park(0, &ids(3000, 3), &[], true).is_some(), !ahead);
+        }
+    }
+
+    /// A shelf with a later turn of a chat counts as used when the chat's old turn leaves its lane, but only
+    /// once something was read ahead: without that the shelf used longest ago goes first, as ever.
+    #[test]
+    fn a_shelf_is_newer_for_an_old_turn_only_where_something_was_read_ahead() {
+        for (ahead, goes) in [(false, 2), (true, 3)] {
+            let mut r = LaneReuse::new(2, Kept::of(512, 1, 0, 512)).unwrap().with_shelves(Shelves { count: 2, rows: 16_384, row_bytes: 1 });
+            let chat = ids(3000, 0);
+            read(&mut r, 0, &chat, &[]);
+            let turns = [[&chat[..], &ids(3000, 5)].concat(), ids(5000, 1), ids(5000, 2)];
+            for (i, t) in turns.iter().enumerate() {
+                read(&mut r, 1, t, &[]);
+                if let Some(next) = turns.get(i + 1) {
+                    assert_eq!(r.park(1, next, &[], true).unwrap().shelf, 2 + i);
+                }
+            }
+            if ahead {
+                let opening = [&turns[2][..], &ids(1500, 6)].concat();
+                let from = r.begin(1, &opening, &[], Reuse::Ahead).unwrap().rows;
+                (from..opening.len()).step_by(512).for_each(|at| drop(r.read(1, at, (at + 512).min(opening.len()), true)));
+                r.end(1, opening.len(), false, false);
+            }
+            let (third, fourth) = (ids(5000, 3), ids(5000, 4));
+            assert_eq!(r.park(0, &third, &[], true), None, "a shelf has a later turn");
+            read(&mut r, 0, &third, &[]);
+            assert_eq!(r.park(0, &fourth, &[], true).unwrap().shelf, goes, "{ahead}");
+        }
+    }
+
     #[test]
     fn rows_without_a_state_are_parked_to_their_end() {
         let mut r = LaneReuse::new(2, Kept::of(512, 1, 0, 512)).unwrap().with_shelves(Shelves { count: 1, rows: 8192, row_bytes: 1 });
@@ -715,6 +874,7 @@ mod tests {
         h.give(1, &b);
         let next = |p: &[i32]| [&p[..p.len() - 5], &ids(50, 7)].concat();
         assert_eq!((h.choose(&next(&a), |_| true), h.choose(&next(&b), |_| true)), (Some(0), Some(1)));
+        assert_eq!([&a, &b, &next(&a), &vec![]].map(|p| h.holding(p)), [Some(0), Some(1), None, None]);
         // its lane is busy, or it shares only a short start
         assert_eq!(h.choose(&next(&a), |l| l != 0), Some(2));
         h.give(2, &ids(10, 3));

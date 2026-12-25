@@ -7,6 +7,7 @@ use super::{
     halves::{self, Halves},
     layout::Layout,
     nic,
+    sides::{Sides, KEPT_ROW},
     step::{self, stagger, Compiled},
     stream::Weights,
     Result,
@@ -14,7 +15,9 @@ use super::{
 use super::{Ask, Event, Load, Prepared, Request};
 use crate::engine::direct_batch_pick::{NOT_FINITE, NO_PICK};
 use crate::engine::direct_batch_worker::Serve;
-use crate::engine::direct_close::{keep_closed, Failed};
+use crate::engine::direct_row_list;
+use crate::engine::direct_close::{keep_closed, Failed, Left};
+use crate::engine::direct_experts::reports::{self, Counters};
 use crate::engine::direct_load::check_stop;
 use crate::engine::direct_host;
 use crate::engine::direct_lanes::Stride;
@@ -22,7 +25,7 @@ use crate::engine::direct_spare::{fill, ByWidth};
 use crate::engine::direct_trace::tally;
 use crate::engine::insight::direct::{
     observer::{Observer, Reports},
-    DirectPlan, Step, Taps, VerifiedArcs,
+    DirectPlan, InPlace, Step, Taps, VerifiedArcs,
 };
 use crate::engine::direct_calibrate::{Calibration, Site};
 use crate::engine::direct_vit::{
@@ -30,7 +33,7 @@ use crate::engine::direct_vit::{
     DirectVit, Tower,
 };
 use crate::engine::qwen3::park_tier::ParkPlan;
-use crate::engine::qwen4::direct::device::Lease;
+use crate::engine::qwen4::direct::{device::Lease, worker::PickReply};
 use crate::{
     engine::GenReport,
     live_profile::{during, part, Phase},
@@ -172,6 +175,7 @@ struct DraftHeads {
 
 pub(super) struct Runner<'a> {
     pub s: &'a mut DagSession,
+    pub counters: Counters,
     pub live: &'a crate::live_report::LiveReporter,
     remote: Option<&'a crate::engine::qwen4::direct::worker::Remote>,
     pub slab: ResidentBuffer,
@@ -182,10 +186,11 @@ pub(super) struct Runner<'a> {
     /// The tiles of packed texts of a load that embeds, by width.
     packed: BTreeMap<u32, Vec<Part>>,
     code: BTreeMap<(u32, bool, Attention), Vec<Part>>,
-    /// The whole steps of a long context, by their rows and by the pages they attend over, for the
-    /// two banks of the recurrent state. They run every position past the short views that one of
+    /// The whole steps of a long context. They run every position past the short views that one of
     /// them holds.
-    whole: BTreeMap<u32, ByWidth<[Vec<Part>; 2]>>,
+    whole: WholeSteps,
+    /// The convolution rows a whole step goes on behind (none in a load without the steps' word).
+    sides: Option<Sides>,
     pages: Option<step::pages::Bank<Compiled>>,
     // Two 512-row prompt tiles, one layer apart (step/tall.rs).
     tall: Option<Vec<step::tall::Step>>,
@@ -193,6 +198,8 @@ pub(super) struct Runner<'a> {
     glue: bool,
     cost: crate::tree::TreeCost,
     sampled: BTreeMap<u32, Compiled>,
+    /// The programs that list the best scores of a step's rows ([`super::sampler::lists`]).
+    lists: BTreeMap<u32, Compiled>,
     clear: super::clear::Reset,
     /// Where the recurrent state lies between two tiles (`None` without one).
     halves: Option<Halves>,
@@ -224,6 +231,8 @@ pub(super) struct Runner<'a> {
     /// Prompt row ranges `[a_start..a_end)` and optional late tile `[b_start..b_end)` of the most
     /// recent prompt tile launch (used by `Mode::Auto` verdict readback in 1-lane and multi-lane).
     last_prompt_tiles: (usize, usize, Option<(usize, usize)>),
+    /// Up to which position the step at work of a request alone reads its prompt.
+    reading: Option<usize>,
 }
 // Two full 512-row FP8 prompt tiles run one layer apart. Both tiles use
 // the list-scheduled, row-split lowering.
@@ -452,6 +461,19 @@ fn whole_steps<'p>(
     Ok(Some(lists))
 }
 
+/// The whole steps of a load, by their rows and by the pages they attend over, for the two banks of
+/// the recurrent state.
+type WholeSteps = BTreeMap<u32, ByWidth<[Vec<Part>; 2]>>;
+
+/// The one of `w` rows at `pos` that attends over `view`, if there is one.
+// TODO(rusty-bends-overhaul): a whole step holds the pages its rows reach.
+fn whole_step<'a>(whole: &'a WholeSteps, pages: Option<&step::pages::Bank<Compiled>>, w: u32, pos: u32, view: Attention) -> Result<Option<&'a [Vec<Part>; 2]>> {
+    match (pages, whole.get(&w)) {
+        (Some(pages), Some(steps)) if view == Attention::Full => Ok(steps.serving(pages.reached(pos, w)?).map(|x| x.1)),
+        _ => Ok(None),
+    }
+}
+
 impl Runner<'_> {
     /// Whether a pair of 256-row tiles from `pos` would hold rows of this request's images.
     fn image_within(&self, pos: usize) -> bool {
@@ -632,6 +654,12 @@ impl Runner<'_> {
         let row = self.read_steer_tile_row(vrow)?;
         let rt = self.steer.as_mut().ok_or("Qwen3 Direct steering runtime missing")?;
         Ok(rt.eval_auto_verdict(self.s, 0, reading, &row)?)
+    }
+
+    /// How many of the `rows` rows the request goes on from lay in the caches before it, for the readouts.
+    /// (Only a paged cache keeps rows at their addresses.)
+    fn in_place(&self, rows: u64) -> InPlace {
+        self.cache.as_ref().filter(|_| self.layout.long()).map_or_else(InPlace::default, |c| c.in_place(rows))
     }
 
     /// Whether the active 1-lane request had its steering dose changed mid-request.
@@ -915,6 +943,13 @@ impl Runner<'_> {
             .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
             .collect())
     }
+    /// The view of the K/V caches a tile of `w` rows at `pos` attends over.
+    fn view(&self, w: u32, odd: bool, pos: u32) -> Result<Attention> {
+        if u64::from(pos) + u64::from(w) > super::KV_CHUNK || w == 512 || self.layout.kv8() {
+            return Ok(Attention::Full);
+        }
+        Attention::select(pos, w, |v| self.code.contains_key(&(w, odd, v)))
+    }
     fn part(&mut self, w: u32, odd: bool, which: RunPart, pos: u32) -> Result<()> {
         // TODO(rusty-bends-overhaul): the entire submitted tile fits the
         // selected capacity, including rejected and padded suffix rows.
@@ -937,21 +972,10 @@ impl Runner<'_> {
         {
             return Err(format!("invalid 512-row prompt tile at {pos}").into());
         }
-        let view = if whole {
-            Attention::Full
-        } else {
-            Attention::select(pos, w, |v| self.code.contains_key(&(w, odd, v)))?
-        };
-        // TODO(rusty-bends-overhaul): a whole step holds the pages its rows reach.
-        let step = match &self.pages {
-            Some(pages) if view == Attention::Full => match self.whole.get(&w) {
-                Some(steps) => steps.serving(pages.reached(pos, w)?),
-                None => None,
-            },
-            _ => None,
-        };
+        let view = self.view(w, odd, pos)?;
+        let step = whole_step(&self.whole, self.pages.as_ref(), w, pos, view)?;
         let paged = paged && step.is_none();
-        let program = if let Some((_, both)) = step {
+        let program = if let Some(both) = step {
             Some(&both[usize::from(odd)])
         } else {
             self.code.get(&(w, odd, view))
@@ -1165,6 +1189,13 @@ impl Runner<'_> {
         if w > 1 {
             self.recur(REPLAYED, &[previous])?;
         }
+        // TODO(rusty-bends-overhaul): no whole step runs with the word of another, nor with one that is
+        // not of its own side and rows.
+        let whole = whole_step(&self.whole, self.pages.as_ref(), w, pos, self.view(w, odd, pos)?)?;
+        if let Some(sides) = self.sides.as_ref().filter(|_| whole.is_some()) {
+            let word = sides.word(w, odd, previous)?;
+            self.put(KEPT_ROW, &[word])?;
+        }
         if let (Some(start), Some(stats)) = (uploading, &mut self.reports) {
             stats[0].upload += start.elapsed();
         }
@@ -1248,7 +1279,7 @@ impl Runner<'_> {
             self.lease.before_program()?;
             self.s.verify_program(&p.program)?;
         }
-        for p in self.sampled.values() {
+        for p in self.sampled.values().chain(self.lists.values()) {
             self.lease.verify()?;
             self.s.verify_program(&p.program)?;
         }
@@ -1271,6 +1302,23 @@ impl Runner<'_> {
 }
 
 impl Runner<'_> {
+    /// Runs the card's sampler over the rows of the last launch of `width` rows, or lists their best scores.
+    /// `reading` is when the readout before it began.
+    fn read_out(&mut self, width: u32, list: bool, reading: &mut Option<Instant>) -> Result<()> {
+        let program = if list { &self.lists } else { &self.sampled }.get(&width).ok_or("missing readout program")?;
+        self.lease.before_program()?;
+        if let (Some(begin), Some(stats)) = (*reading, &mut self.reports) {
+            stats[0].prepare += begin.elapsed();
+        }
+        let rr = self.s.run(&program.program)?;
+        tally(&mut self.reports, &rr, false);
+        *reading = self.measure();
+        if (rr.mme_patched, rr.mme_skipped, rr.mme_passthrough) != (0, 0, 0) {
+            return Err("sampler counts".into());
+        }
+        Ok(())
+    }
+
     /// Row `index` of the last launch of `w` rows. `None`: its scores are not finite.
     // TODO(rusty-bends-overhaul): the row index and byte extent must be
     // inside this launch, even when the backing arena holds more rows.
@@ -1499,6 +1547,26 @@ pub(super) enum Work<'a> {
     Lanes { parent: Option<u32>, serve: Serve<'a> },
 }
 
+/// The host-memory steps of a Direct Qwen3 / Qwen3.8 / Qwen3.6 load in execution order
+/// ([`crate::hostmem::Stage`]), evaluated before opening the card.
+// TODO(rusty-bends-overhaul): every host-memory stage of a Direct Qwen3 load (vision encoder,
+// target and drafter weights, RoPE tables) is weighed before opening `/dev/accel/accel0`.
+pub(super) fn host_steps(
+    spec: &super::ModelSpec,
+    layout: &Layout,
+    drafter: Option<&super::Drafter>,
+    vision: Option<(&crate::vision::VisionSpec, &qwen_vl::Site)>,
+    caches: super::stream::HostCaches<'_>,
+    threads: usize,
+) -> Vec<crate::hostmem::Stage> {
+    let mut steps = Vec::new();
+    if let Some((vs, site)) = vision {
+        steps.push(crate::engine::direct_load::host::qwen_vl_vision_stage(vs, site));
+    }
+    steps.extend(super::stream::weight_steps(layout, spec, drafter, caches, threads));
+    steps
+}
+
 pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     use crate::engine::fp8_pack;
     let cfg = &load.cfg;
@@ -1586,6 +1654,35 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     config.hbm_bytes += lanes.as_ref().map_or(0, batch::Plan::total);
     let routed = layout.geom.experts > 0;
     let config = if routed { config.validate_compact_wide()? } else { config.validate()? };
+    let quant = fp8_pack::cache_dir_of(cfg);
+    let host_caches = super::stream::HostCaches {
+        quant: quant.as_deref(),
+        recipe: cfg.cache_dir.as_deref().filter(|_| !cfg.no_cache),
+        draft_dir: match &load.proposals {
+            super::engine::Proposals::Drafter { draft, .. } => Some(draft.as_path()),
+            _ => None,
+        },
+        draft_act: cfg.step.draft_fp8_act.as_deref(),
+    };
+    let vision_site = load.vision.as_ref().map(|vs| {
+        let site = match &tower {
+            Some(tower) => qwen_vl::Site::Card(tower.clone()),
+            None => qwen_vl::Site::Host(cfg.vision_host_budget_bytes),
+        };
+        (vs, site)
+    });
+    let steps = host_steps(
+        &load.model,
+        &layout,
+        load.proposals.drafter(),
+        vision_site.as_ref().map(|(vs, site)| (*vs, site)),
+        host_caches,
+        crate::engine::direct_load::packing::load_threads(),
+    );
+    let lane_media = (cfg.lanes > 1)
+        .then(|| load.vision.as_ref().map(|vs| crate::engine::lane_media::LaneImages::stage(cfg, vs)))
+        .flatten();
+    crate::engine::direct_load::host::check(&steps, lane_media)?;
     let mut encoder = match (&load.vision, &tower) {
         (Some(vs), None) => Some(Encoder::Host(Box::new(HostVision::load(
             &crate::safetensors::SafetensorsStore::open(&cfg.model_dir).map_err(|e| e.to_string())?,
@@ -1623,7 +1720,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     let mut hooks = None;
     // (what reads the steps of several lanes)
     let mut readers = None;
-    let work = (|| -> Result<()> {
+    let work = (|| -> Result<Left> {
         lease.verify()?;
         if s.has_compact_mme() != routed || fs::read_to_string("/proc/self/maps")?.contains("libSynapse.so") {
             return Err(format!("Direct {source} needs an isolated {} MME owner", if routed { "Compact" } else { "stock" }).into());
@@ -1643,6 +1740,8 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
         super::engine::publish(&report, &live);
         s.set_completion_spin_limit(Duration::from_millis(10))?;
         crate::engine::direct_trace::configure_sob_audit(&mut s)?;
+        // (here, so that the one close below also ends a session whose first report is missing)
+        let counters = if routed { Counters::begin(&mut s, &lease)? } else { Counters::default() };
         let slab = s.alloc_hbm(layout.bytes)?;
         lease.before_program()?;
         s.install_h6(&tables)?;
@@ -1670,8 +1769,9 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
         } else {
             None
         };
-        // Score slots of the 512-row attention pipeline over FP8 values.
-        let score_sram = if layout.long() && layout.tall() && layout.half_attention() {
+        // Score slots of the 512-row attention pipeline over FP8 values. An owner that routes experts
+        // refuses a program that writes them in turn, and keeps its scores in HBM.
+        let score_sram = if layout.long() && layout.tall() && layout.half_attention() && !routed {
             let bytes = step::pages::score_sram(layout.geom.heads());
             if s.sram_remaining() < bytes + super::clear::LONG_TILE {
                 return Err("Direct attention scores and zero tile exceed SRAM".into());
@@ -1691,6 +1791,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
         let mut sites = Sites::new();
         let mut readout_parts = vec![];
         let mut samples = vec![];
+        let mut listings = vec![];
         let prompt_stages_each = stagger::stages(&layout);
         // Over FP8 K/V every position runs the paged attention: the one-page programs of the
         // first 4,096 positions, their paired and batched prompt tiles and their short views read
@@ -1783,6 +1884,9 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
                     return Err("sample graph changed".into());
                 }
                 samples.push((w, parts.pop().unwrap()));
+                let parts = step::lower(&super::sampler::lists(w, layout.geom.vocab), layout.bind(slab.span(), w, false)?, &mut lib, &cfg.kernels_dir, false)?;
+                let [list] = <[_; 1]>::try_from(parts).map_err(|_| "row list graph changed")?;
+                listings.push((w, list));
             }
             for odd in [false, true] {
                 for view in [
@@ -1922,9 +2026,12 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             return Err("missing drafter readout".into());
         }
         let mut sampled = BTreeMap::new();
-        for (w, part) in samples {
-            lease.before_program()?;
-            sampled.insert(w, part.build(&mut s, &kernels)?);
+        let mut lists = BTreeMap::new();
+        for (parts, built) in [(samples, &mut sampled), (listings, &mut lists)] {
+            for (w, part) in parts {
+                lease.before_program()?;
+                built.insert(w, part.build(&mut s, &kernels)?);
+            }
         }
         let mut packed = BTreeMap::new();
         let mut bank: Vec<(&step::Section, Rc<Compiled>)> = Vec::new();
@@ -2043,11 +2150,12 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             cache => cache,
         };
         let cache = cache.map(|c| c.with_disk(disk)).transpose()?;
-        let lanes = match lanes.as_ref().zip(lane_slots.as_ref()) {
+        let lanes_plan = lanes;
+        let mut lanes = match lanes_plan.as_ref().zip(lane_slots.as_ref()) {
             Some((p, slots)) => {
                 lease.before_program()?;
                 let sram = score_sram.or(local.map(super::layout::Local::area));
-                let lanes = batch::Lanes::prepare(p, &mut s, &kernels, slots, lanes_draft.as_ref(), &layout, slab.span(), sram, &clear)?;
+                let lanes = batch::Lanes::prepare(p, &mut s, &kernels, slots, lanes_draft.as_ref(), &layout, slab.span(), sram, &clear, &cfg.kernels_dir)?;
                 if let Some(plan) = of_lanes {
                     readers = Some(lanes.readers(plan, (slab, &layout), &cfg.model_dir, &mut s, &arcs)?);
                 }
@@ -2070,8 +2178,12 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             )?);
         }
         // Whatever else the load needs is prepared by now, and the plan has room for `alone`.
-        let mut whole: BTreeMap<u32, ByWidth<[Vec<Part>; 2]>> = BTreeMap::new();
+        let mut whole = WholeSteps::new();
         let mut whole_pages = 0;
+        if let Some(((lanes, plan), loaded)) = lanes.as_mut().zip(lanes_plan.as_ref()).zip(lane_slots.as_ref()) {
+            lease.before_program()?;
+            whole_pages += lanes.fill(plan, &mut s, &kernels, loaded)?;
+        }
         let mark_pages = crate::engine::direct_trace::mark_pages();
         if let Some(steps) = &mut steps {
             let order: Vec<u32> = steps.forms.iter().map(|f| f.pages).collect();
@@ -2136,6 +2248,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             live: &live,
             remote: load.remote.as_deref(),
             s: &mut s,
+            counters,
             lease: &lease,
             slab,
             layout: &layout,
@@ -2144,10 +2257,12 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             glue,
             code,
             whole,
+            sides: Sides::new(&layout)?,
             paired,
             packed,
             cost: Default::default(),
             sampled,
+            lists,
             readouts,
             clear,
             halves,
@@ -2165,10 +2280,10 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             steer: None,
             steer_verified_steps: 0,
             last_prompt_tiles: (0, 0, None),
+            reading: None,
         };
         runner.verify()?;
         let act = fp8_pack::act_path_of(cfg);
-        let quant = fp8_pack::cache_dir_of(cfg);
         live.set_phase("loading", format!("uploading Direct {source} weights"));
         Weights {
             live: &live,
@@ -2215,9 +2330,9 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
                 let pictures = load.vision.as_ref().zip(inputs).map(|(spec, inputs)| super::image::Pictures::new("Qwen3", cfg, spec, inputs));
                 let mut server = batch::Server::new(&mut runner, lanes, &load, pictures, card, readers.as_mut(), ledger)?;
                 live.set_phase("idle", "ready");
-                serve(&mut server)?;
+                let left = serve(&mut server)?;
                 drop(server);
-                return runner.verify();
+                return left.verified(|| runner.verify()).map(|()| left);
             }
             (Work::Requests { started, requests }, None) => (started, requests),
             _ => return Err("a load of several lanes needs a server of them".into()),
@@ -2230,15 +2345,17 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
                 tapped: taps.is_some(),
             })
             .map_err(|_| "Direct load cancelled")?;
+        let mut left = Left::Whole;
         while let Some(ask) = direct_host::next_request(&requests, |stop| match runner.cache.as_mut() {
             Some(cache) => cache.idle(runner.s, &lease, stop),
             None => Ok(()),
         })? {
+            runner.counters.before_step(runner.s)?;
             let request = match ask {
                 Ask::Generate(request) => *request,
                 Ask::Embed(texts) => {
                     if let Err(e) = runner.answer(&load, encoder.as_mut().map(|e| (e, &mut kept)), texts) {
-                        Failed::from(e).closed_as_usual()?;
+                        left = Failed::from(e).closed_as_usual()?;
                         break;
                     }
                     continue;
@@ -2277,8 +2394,10 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
                     let _ = reply.send(Ok(event));
                 }
                 Err(e) => {
-                    let _ = reply.send(Err(e.to_string()));
-                    Failed::from(e).closed_as_usual()?;
+                    let failed = Failed::from(e);
+                    let failed = runner.reading.map_or(failed.clone(), |rows| failed.reading(rows));
+                    let _ = reply.send(Err(failed.to_string()));
+                    left = failed.closed_as_usual()?;
                     break;
                 }
             }
@@ -2289,23 +2408,46 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
                 runner.steer_verified_steps
             );
         }
-        runner.verify()
+        left.verified(|| runner.verify()).map(|()| left)
     })();
+    let looked = reports::last_look(&mut s);
     // No command or readout may outlive any of its tensor bindings.
     live.set_phase("closing", format!("retiring Direct {source} hooks"));
     let retired = hooks.map(nic::Hooks::close).transpose().and(readers.map(|r| Ok(r.close()?)).transpose());
     live.set_phase("closing", format!("releasing Direct {source}"));
-    if let Some(encoder) = encoder {
+    if let Some(encoder) = encoder.filter(|_| !matches!(work, Ok(Left::Refused))) {
         encoder.release(&mut s);
     }
-    let close = s.close();
+    ended(source, retired, reports::end(s, looked), work, &load.teardown)
+}
+
+/// How an owner ends: where its readers or its session did not close, the card stays closed, whatever
+/// its `work` came to.
+// TODO(rusty-bends-overhaul): no session is left unclosed without a note that keeps the card closed.
+fn ended(source: &str, retired: Result<impl std::fmt::Debug>, close: Result<()>, work: Result<Left>, teardown: &crate::engine::direct_close::Teardown) -> Result<()> {
     if retired.is_err() || close.is_err() {
         let why = format!(
             "Direct {source} teardown failed, NIC {retired:?}, owner {close:?}, request {work:?}"
         );
-        return Err(keep_closed(&load.teardown, why).into());
+        return Err(keep_closed(teardown, why).into());
     }
-    work
+    work.map(drop)
+}
+
+/// A load whose first report never comes leaves a note, so that the worker does not end as a clean one.
+#[cfg(test)]
+#[test]
+fn a_missing_first_report_keeps_the_card_closed() {
+    use crate::engine::direct_experts::reports::tests::Fake;
+    for (missing, note) in [(false, false), (true, true)] {
+        let mut s = if missing { Fake::silent() } else { Fake::default() };
+        let work = Counters::start(&mut s, || Ok(())).map(|_| Left::Whole);
+        assert_eq!(work.is_err(), missing);
+        let looked = reports::look_within(&mut s, Duration::from_millis(5));
+        let teardown = crate::engine::direct_close::Teardown::default();
+        let run = ended("Qwen3", Ok(()), reports::end(s, looked), work, &teardown);
+        assert_eq!((run.is_err(), teardown.lock().unwrap().is_some()), (missing, note));
+    }
 }
 
 // A linear verify step commits a contiguous prefix. Its last row supplies
@@ -2545,7 +2687,7 @@ impl Runner<'_> {
         );
         if let Some(cache) = self.cache.as_mut() {
             // parking copies go through the live state, which the reset clears next
-            cache.before_reset(self.s, self.lease, &r.prompt, p.cache_prompt, &marks)?;
+            cache.before_reset(self.s, self.lease, &r.prompt, p.reuse(), &marks)?;
             report.park = cache.park_last();
         }
         self.reset()?;
@@ -2574,7 +2716,7 @@ impl Runner<'_> {
         let mut pos = 0usize;
         let mut odd = false;
         if let Some(cache) = self.cache.as_mut() {
-            let found = cache.begin(self.s, self.lease, &r.prompt, p.cache_prompt, spine, self.layout.seed, &marks)?;
+            let found = cache.begin(self.s, self.lease, &r.prompt, p.reuse(), spine, self.layout.seed, &marks)?;
             // Under a Phase-1 Mode::Auto probe, `verdict_row` MUST execute fresh in a prompt tile
             // (never skipped by prefix reuse or exact-end restore).
             if auto_probe.is_some_and(|(_, vrow)| found.rows > vrow) {
@@ -2596,14 +2738,7 @@ impl Runner<'_> {
             }
         }
         if let Some(t) = readouts.as_mut() {
-            // The paged cache retains exactly this prefix at its old
-            // addresses. Other caches can rebind the same storage.
-            let retained = if self.layout.long() {
-                report.reused_tokens
-            } else {
-                0
-            };
-            t.begin(0, p.insight.clone(), retained)?;
+            t.begin(0, p.insight.clone(), self.in_place(report.reused_tokens))?;
         }
         if report.reused_tokens != 0 {
             self.live.set_cached(report.reused_tokens);
@@ -2667,7 +2802,18 @@ impl Runner<'_> {
             } else {
                 None
             };
-            let tile = (prefill && !cached).then(|| self.next_tile(pos, prompt, odd));
+            let tile = (prefill && !cached).then(|| match self.next_tile(pos, prompt, odd) {
+                // (a prompt that is read ahead gives way behind every tile)
+                NextTile::Tall if p.read_ahead => NextTile::One(512, 512),
+                tile => tile,
+            });
+            self.reading = tile.map(|tile| {
+                let rows = match tile {
+                    NextTile::One(_, n) | NextTile::Pair(n) => n,
+                    NextTile::Tall => 1024,
+                };
+                prompt.min(pos + rows)
+            });
             let w = if cached {
                 1
             } else if let Some(tile) = tile {
@@ -2804,7 +2950,7 @@ impl Runner<'_> {
                                 self.images.as_ref().map_or(&[], |v| v.ids.as_slice()),
                             );
                             if let Some(cache) = self.cache.as_mut() {
-                                cache.before_reset(self.s, self.lease, &r.prompt, p.cache_prompt, &steered_marks)?;
+                                cache.before_reset(self.s, self.lease, &r.prompt, p.reuse(), &steered_marks)?;
                                 report.park = cache.park_last();
                             }
                             self.reset()?;
@@ -2818,7 +2964,7 @@ impl Runner<'_> {
                                     self.s,
                                     self.lease,
                                     &r.prompt,
-                                    p.cache_prompt,
+                                    p.reuse(),
                                     spine,
                                     self.layout.seed,
                                     &steered_marks,
@@ -2835,12 +2981,7 @@ impl Runner<'_> {
                             }
                             drop(previous_keys);
                             if let Some(t) = readouts.as_mut() {
-                                let retained = if self.layout.long() {
-                                    report.reused_tokens
-                                } else {
-                                    0
-                                };
-                                t.begin(0, p.insight.clone(), retained)?;
+                                t.begin(0, p.insight.clone(), self.in_place(report.reused_tokens))?;
                             }
                             continue;
                         }
@@ -2909,23 +3050,22 @@ impl Runner<'_> {
                         return Err("sample cursor".into());
                     }
                     self.put("samp_pos0", &[base as u32])?;
-                    let program = self.sampled.get(&width).ok_or("missing sampler graph")?;
-                    self.lease.before_program()?;
-                    if let (Some(begin), Some(stats)) = (reading, &mut self.reports) {
-                        stats[0].prepare += begin.elapsed();
-                    }
-                    let rr = self.s.run(&program.program)?;
-                    tally(&mut self.reports, &rr, false);
-                    reading = self.measure();
-                    if (rr.mme_patched, rr.mme_skipped, rr.mme_passthrough) != (0, 0, 0) {
-                        return Err("sampler counts".into());
-                    }
+                    self.read_out(width, false, &mut reading)?;
                     let ids = self.get("tokens", width)?;
                     if ids.iter().any(|&i| i >= self.layout.vocab()) {
                         return Err("invalid sampling result".into());
                     }
                     votes[first..covered].copy_from_slice(&ids);
                 }
+                // The parent takes most tokens from the lists, and asks for a row where its list does not decide.
+                let listed = remote.filter(|c| needs_logits && c.wants_shortlist());
+                let lists = if listed.is_some() {
+                    let width = if prefill { 1 } else { t };
+                    self.read_out(width, true, &mut reading)?;
+                    self.read(super::sampler::LISTS, u64::from(width) * direct_row_list::LIST_BYTES)?
+                } else {
+                    vec![]
+                };
                 for i in first..covered {
                     if cancelled() {
                         report.stopped_by_cancel = true;
@@ -2937,7 +3077,16 @@ impl Runner<'_> {
                     if unfounded.contains(&i) {
                         return Ok(Event::Rejected(NOT_FINITE.into()));
                     }
-                    let mut logits = if needs_logits {
+                    // (a row without a finite score is refused below)
+                    let chosen = match listed.filter(|_| votes[i] as i32 != NO_PICK) {
+                        Some(c) => match c.pick_list(votes[i] as i32, direct_row_list::of_row(&lists, if prefill { 0 } else { i })?)? {
+                            PickReply::Token(token) => Some(token),
+                            PickReply::NeedRow => None,
+                            PickReply::Rejected => return Ok(Event::Rejected("Direct host selection refused".into())),
+                        },
+                        None => None,
+                    };
+                    let mut logits = if needs_logits && chosen.is_none() {
                         let row = if prefill { self.logits(1, 0)? } else { self.logits(t, i)? };
                         // The step is over: only this request ends, and the prompts kept of it go.
                         let Some(row) = row else {
@@ -2948,9 +3097,10 @@ impl Runner<'_> {
                         vec![]
                     };
                     let index = report.generated_tokens.len() + outputs.len();
-                    let choice = if device_sample {
+                    let own = device_sample.then_some(votes[i] as i32);
+                    let choice = if let Some(token) = chosen.or(own) {
                         super::readout::Choice {
-                            token: votes[i] as i32,
+                            token,
                             probabilities: None,
                         }
                     } else if let Some(c) = remote.filter(|_| needs_logits) {
@@ -3592,5 +3742,479 @@ mod rope_need_tests {
         assert_eq!(rope_need(1000, 4000, &[]), 1000 + 4000 + 1 + m);
         // no reply limit wraps around
         assert_eq!(rope_need(1000, u64::MAX, &[16]), u64::MAX);
+    }
+}
+
+#[cfg(test)]
+mod host_memory_tests {
+    use super::super::{
+        drafter::Drafter,
+        engine::Proposals,
+        graphs, graphs_at, plan_context, program_context, seed_graphs,
+        stream::HostCaches,
+        tests::{dflash2_27b, dflash2_35b, forms_8b, model, model_35b, model_8b_in},
+        KV_CHUNK, LONG,
+    };
+    use super::*;
+    use crate::engine::{
+        direct_load::{host::fp8_entry_name, packing::sending},
+        fp8_graph::{kept_in_bf16, split_layer_name, FP8_MATRIX_SUFFIXES},
+        lane_media::LaneImages,
+        EngineConfig,
+    };
+    use crate::hostmem::{peak, Group, HostMemory};
+    use crate::model_spec::ModelSpec;
+    use std::path::{Path, PathBuf};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "gaudium-q3-hostmem-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_fp8_entry(dir: &Path, name: &str, n: u64, k: u64) {
+        std::fs::File::create(dir.join(format!("{name}.w8")))
+            .unwrap()
+            .set_len(n * k)
+            .unwrap();
+        std::fs::write(
+            dir.join(format!("{name}.scale")),
+            1.0f32.to_le_bytes().repeat(n as usize),
+        )
+        .unwrap();
+    }
+
+    /// Populate sparse `.w8` + valid `.scale` entries for every dense FP8 matrix of `spec` in `layout`.
+    fn warm_target_fp8_cache(dir: &Path, spec: &ModelSpec, layout: &Layout) -> usize {
+        let emitted = super::super::emitted(spec);
+        let mut count = 0;
+        for (name, feed) in &layout.constants {
+            if !matches!(feed, super::super::layout::Feed::Plain) {
+                continue;
+            }
+            let Some((Some(layer), suffix)) = split_layer_name(name) else {
+                continue;
+            };
+            if !FP8_MATRIX_SUFFIXES.contains(&suffix) || kept_in_bf16(&emitted.bf16_sites, name) {
+                continue;
+            }
+            let entry = fp8_entry_name(&emitted, name);
+            let hid = emitted.hidden;
+            let attn = emitted.is_full_attention_layer(layer);
+            let mlp_inter = if emitted.is_moe() {
+                emitted.shared_expert_intermediate
+            } else {
+                emitted.intermediate
+            };
+            let (n, k) = match suffix {
+                "W_gate" | "W_up" => (mlp_inter, hid),
+                "W_down" => (hid, mlp_inter),
+                "W_qg" if attn => (emitted.qg_dim(), hid),
+                "W_k" | "W_v" if attn => (emitted.kv_dim(), hid),
+                "W_o" if attn => (hid, emitted.n_heads * emitted.head_dim),
+                "W_qkvz" if !attn => (emitted.gdn_qkvz_dim(), hid),
+                "W_o" if !attn => (hid, emitted.gdn_v_heads * emitted.gdn_v_dim),
+                _ => continue,
+            };
+            assert_eq!(n * k, layout.fields[name].bytes, "{name} shape mismatch");
+            write_fp8_entry(dir, &entry, n, k);
+            count += 1;
+        }
+        count
+    }
+
+    fn plain_layout(spec: &ModelSpec, ctx: u64) -> Layout {
+        let gs = seed_graphs(spec, program_context(ctx));
+        Layout::plan_seed_ctx(&gs, true, ctx, false).unwrap()
+    }
+
+    fn cfg_for(lanes: u64, ctx: u64) -> EngineConfig {
+        let mut cfg = EngineConfig::new("m".into(), "k".into());
+        cfg.lanes = lanes;
+        cfg.max_ctx = ctx;
+        cfg
+    }
+
+    fn all_steps(
+        cfg: &EngineConfig,
+        spec: &ModelSpec,
+        layout: &Layout,
+        drafter: Option<&Drafter>,
+        vision: Option<(&crate::vision::VisionSpec, &qwen_vl::Site)>,
+        caches: HostCaches<'_>,
+        threads: usize,
+    ) -> Vec<crate::hostmem::Stage> {
+        let mut steps = host_steps(spec, layout, drafter, vision, caches, threads);
+        if cfg.lanes > 1 {
+            if let Some((vs, _)) = vision {
+                steps.push(LaneImages::stage(cfg, vs));
+            }
+        }
+        steps
+    }
+
+    /// Qwen3-8B and Qwen3.8-27B: cold FP8 > cached FP8, corrupt/missing cache entries fall back to
+    /// cold conversion, and native block-FP8 checkpoints dequantised to BF16 exceed BF16 checkpoints.
+    #[test]
+    fn dense_models_account_for_bf16_fp8_cache_and_native_fp8() {
+        let threads = 16;
+        let cfg = cfg_for(1, KV_CHUNK);
+        for (tag, bf16_spec, fp8_spec) in [
+            ("8b", model_8b_in(false).0, model_8b_in(true).0),
+            ("27b", model(false).0, model(true).0),
+        ] {
+            let dir = temp_dir(tag);
+            let l_bf16 = plain_layout(&bf16_spec, KV_CHUNK);
+            let l_fp8 = plain_layout(&fp8_spec, KV_CHUNK);
+
+            let bf16_steps = all_steps(&cfg, &bf16_spec, &l_bf16, None, None, HostCaches::default(), threads);
+            let cold_none = all_steps(&cfg, &fp8_spec, &l_fp8, None, None, HostCaches::default(), threads);
+            let cold_empty = all_steps(
+                &cfg,
+                &fp8_spec,
+                &l_fp8,
+                None,
+                None,
+                HostCaches { quant: Some(&dir), ..HostCaches::default() },
+                threads,
+            );
+            assert_eq!(peak(&cold_none), peak(&cold_empty), "{tag}: empty cache == no cache");
+            assert!(peak(&cold_none).0 > sending(threads), "{tag}: cold FP8 must exceed sending buffers");
+
+            let warmed = warm_target_fp8_cache(&dir, &fp8_spec, &l_fp8);
+            assert!(warmed > 0, "{tag}: expected FP8 matrices");
+            let cached = all_steps(
+                &cfg,
+                &fp8_spec,
+                &l_fp8,
+                None,
+                None,
+                HostCaches { quant: Some(&dir), ..HostCaches::default() },
+                threads,
+            );
+            assert!(
+                peak(&cold_none).0 > peak(&cached).0,
+                "{tag}: cold FP8 ({}) must exceed cached FP8 ({})",
+                peak(&cold_none).0,
+                peak(&cached).0
+            );
+
+            let sc = dir.join("L0_W_up.scale");
+            let saved = std::fs::read(&sc).unwrap();
+            std::fs::remove_file(&sc).unwrap();
+            let partial = all_steps(
+                &cfg,
+                &fp8_spec,
+                &l_fp8,
+                None,
+                None,
+                HostCaches { quant: Some(&dir), ..HostCaches::default() },
+                threads,
+            );
+            assert!(peak(&partial).0 > peak(&cached).0, "{tag}: missing scale must trigger conversion");
+            std::fs::write(&sc, saved).unwrap();
+
+            let native_as_bf16 = ModelSpec { fp8_quantized: true, ..bf16_spec.clone() };
+            let native_bf16_steps = all_steps(&cfg, &native_as_bf16, &l_bf16, None, None, HostCaches::default(), threads);
+            assert!(
+                peak(&native_bf16_steps).0 > peak(&bf16_steps).0,
+                "{tag}: native FP8 run in BF16 ({}) must exceed BF16 checkpoint ({})",
+                peak(&native_bf16_steps).0,
+                peak(&bf16_steps).0
+            );
+            let native_as_fp8 = ModelSpec { fp8_quantized: true, ..fp8_spec.clone() };
+            let native_fp8_cold = all_steps(&cfg, &native_as_fp8, &l_fp8, None, None, HostCaches::default(), threads);
+            let native_fp8_warm = all_steps(
+                &cfg,
+                &native_as_fp8,
+                &l_fp8,
+                None,
+                None,
+                HostCaches { quant: Some(&dir), ..HostCaches::default() },
+                threads,
+            );
+            assert_eq!(peak(&native_fp8_cold), peak(&cold_none), "{tag}: native FP8 cold");
+            assert_eq!(peak(&native_fp8_warm), peak(&cached), "{tag}: native FP8 warm");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        let [_, (_, fp8_s, _), (_, mixed_s, _)] = forms_8b();
+        let l_mixed = plain_layout(&mixed_s, KV_CHUNK);
+        let dir = temp_dir("8b-mixed");
+        warm_target_fp8_cache(&dir, &mixed_s, &l_mixed);
+        let mixed_cold = all_steps(&cfg, &mixed_s, &l_mixed, None, None, HostCaches::default(), threads);
+        let mixed_warm = all_steps(
+            &cfg,
+            &mixed_s,
+            &l_mixed,
+            None,
+            None,
+            HostCaches { quant: Some(&dir), ..HostCaches::default() },
+            threads,
+        );
+        assert!(peak(&mixed_cold).0 > peak(&mixed_warm).0);
+        let mixed_native = ModelSpec { fp8_quantized: true, ..mixed_s };
+        let mixed_native_warm = all_steps(
+            &cfg,
+            &mixed_native,
+            &l_mixed,
+            None,
+            None,
+            HostCaches { quant: Some(&dir), ..HostCaches::default() },
+            threads,
+        );
+        assert!(peak(&mixed_native_warm).0 > peak(&mixed_warm).0);
+        assert!(
+            peak(&mixed_cold).0
+                <= peak(&all_steps(
+                    &cfg,
+                    &fp8_s,
+                    &plain_layout(&fp8_s, KV_CHUNK),
+                    None,
+                    None,
+                    HostCaches::default(),
+                    threads,
+                ))
+                .0
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Qwen3.6-35B-A3B (MoE): routed experts (`EW12`/`EW3`) are never cached in `--fp8-cache`,
+    /// BF16 expert packing (1 GiB/EW12) exceeds FP8 expert conversion (512 MiB/EW12), and DFlash2
+    /// adds drafter RoPE scratch on top.
+    #[test]
+    fn moe_35b_accounts_for_uncached_experts_bf16_fp8_and_dflash2() {
+        let threads = 16;
+        let cfg = cfg_for(1, KV_CHUNK);
+        let bf16 = model_35b(false);
+        let fp8 = model_35b(true);
+        let native_fp8 = ModelSpec { fp8_quantized: true, ..fp8.clone() };
+        let l_bf16 = plain_layout(&bf16, KV_CHUNK);
+        let l_fp8 = plain_layout(&fp8, KV_CHUNK);
+
+        let dir = temp_dir("35b");
+        warm_target_fp8_cache(&dir, &fp8, &l_fp8);
+        write_fp8_entry(&dir, "L0_EW12", 2 * fp8.n_experts * fp8.moe_intermediate, fp8.hidden);
+
+        let p_bf16 = peak(&all_steps(&cfg, &bf16, &l_bf16, None, None, HostCaches::default(), threads)).0;
+        let p_fp8_cold = peak(&all_steps(&cfg, &fp8, &l_fp8, None, None, HostCaches::default(), threads)).0;
+        let p_fp8_warm = peak(&all_steps(
+            &cfg,
+            &fp8,
+            &l_fp8,
+            None,
+            None,
+            HostCaches { quant: Some(&dir), ..HostCaches::default() },
+            threads,
+        ))
+        .0;
+        let p_native_fp8 = peak(&all_steps(&cfg, &native_fp8, &l_fp8, None, None, HostCaches::default(), threads)).0;
+        let ew12_fp8 = 2 * fp8.n_experts * fp8.moe_intermediate * fp8.hidden;
+        assert_eq!(ew12_fp8, 512 << 20);
+        assert!(p_fp8_warm >= 2 * ew12_fp8 + sending(threads));
+        assert_eq!(p_fp8_cold, p_fp8_warm);
+        assert_eq!(p_native_fp8, p_fp8_cold);
+        assert!(p_bf16 > p_fp8_cold);
+        assert!(p_bf16 >= 4 * ew12_fp8 + sending(threads));
+
+        for ctx in [KV_CHUNK, LONG] {
+            let cfg_ctx = cfg_for(1, ctx);
+            let l_plain = plain_layout(&fp8, ctx);
+            let df = dflash2_35b(ctx);
+            let gs_df = super::super::drafter_graphs(&fp8, &df, program_context(ctx));
+            let l_df = Layout::plan_ctx(&gs_df, true, ctx, false).unwrap();
+            let plain_peak = peak(&all_steps(&cfg_ctx, &fp8, &l_plain, None, None, HostCaches::default(), threads)).0;
+            let df_peak = peak(&all_steps(&cfg_ctx, &fp8, &l_df, Some(&df), None, HostCaches::default(), threads)).0;
+            assert!(df_peak > plain_peak, "35B ctx={ctx}: DFlash2 ({df_peak}) must exceed plain ({plain_peak})");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// DSpine and DFlash2 drafters on 8B and 27B: drafter tables & cold FP8 readout raise the peak,
+    /// warm drafter caches reduce it, and tight HostMemory refuses before card open with exact text.
+    #[test]
+    fn drafters_vision_and_lanes_are_reflected_and_enforced() {
+        let threads = 16;
+        let cfg = cfg_for(1, KV_CHUNK);
+
+        for (tag, (s_bf16, d_bf16), (s_fp8, d_fp8)) in [
+            ("8b", model_8b_in(false), model_8b_in(true)),
+            ("27b", model(false), model(true)),
+        ] {
+            let drafter_bf = Drafter::DSpine(d_bf16.clone());
+            let l_plain_bf = plain_layout(&s_bf16, KV_CHUNK);
+            let l_ds_bf = Layout::plan(&graphs(&s_bf16, &d_bf16), true).unwrap();
+            let p_plain_bf = peak(&all_steps(&cfg, &s_bf16, &l_plain_bf, None, None, HostCaches::default(), threads)).0;
+            let p_ds_bf = peak(&all_steps(&cfg, &s_bf16, &l_ds_bf, Some(&drafter_bf), None, HostCaches::default(), threads)).0;
+            assert!(p_ds_bf > p_plain_bf, "{tag} BF16: DSpine ({p_ds_bf}) must exceed plain ({p_plain_bf})");
+
+            let drafter_fp8 = Drafter::DSpine(d_fp8.clone());
+            let l_plain_fp8 = plain_layout(&s_fp8, KV_CHUNK);
+            let l_ds_fp8 = Layout::plan(&graphs(&s_fp8, &d_fp8), true).unwrap();
+            let p_plain_fp8 = peak(&all_steps(&cfg, &s_fp8, &l_plain_fp8, None, None, HostCaches::default(), threads)).0;
+            let ds_fp8_cold = all_steps(&cfg, &s_fp8, &l_ds_fp8, Some(&drafter_fp8), None, HostCaches::default(), threads);
+            let (p_ds_fp8_cold, who) = peak(&ds_fp8_cold);
+            assert!(p_ds_fp8_cold > p_plain_fp8, "{tag} FP8: cold DSpine ({p_ds_fp8_cold}) must exceed plain ({p_plain_fp8})");
+            assert_eq!(who, "preparing and sending the DSpine drafter weights");
+
+            let dir = temp_dir(&format!("ds-{tag}"));
+            let tables_bytes = d_fp8.vocab * d_fp8.rank * 6;
+            std::fs::File::create(dir.join("dspine-tables-0123456789abcdef01234567.bin"))
+                .unwrap()
+                .set_len(tables_bytes)
+                .unwrap();
+            write_fp8_entry(&dir, "ds_W_lmd-0123456789abcdef", d_fp8.nvd, s_fp8.hidden);
+            let mut ds_f8_count = 0;
+            for (name, feed) in &l_ds_fp8.constants {
+                if matches!(feed, super::super::layout::Feed::Plain)
+                    && name.ends_with("_f8")
+                    && name != "ds_W_lmd_f8"
+                {
+                    let field = &l_ds_fp8.fields[name];
+                    let base = &name[..name.len() - 3];
+                    let rows = l_ds_fp8.fields[&format!("{name}s")].bytes / 4;
+                    write_fp8_entry(&dir, &format!("{base}-0123456789abcdef"), rows, field.bytes / rows);
+                    ds_f8_count += 1;
+                }
+            }
+            assert!(ds_f8_count > 0, "{tag}: expected DSpine layer FP8 matrices");
+            let ds_fp8_warm = all_steps(
+                &cfg,
+                &s_fp8,
+                &l_ds_fp8,
+                Some(&drafter_fp8),
+                None,
+                HostCaches {
+                    recipe: Some(&dir),
+                    draft_dir: Some(&dir),
+                    ..HostCaches::default()
+                },
+                threads,
+            );
+            assert!(
+                p_ds_fp8_cold > peak(&ds_fp8_warm).0,
+                "{tag} FP8: cold DSpine ({p_ds_fp8_cold}) must exceed warm DSpine ({})",
+                peak(&ds_fp8_warm).0
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        let (s27, _) = model(true);
+        let df27 = dflash2_27b(LONG);
+        let cfg_long = cfg_for(1, LONG);
+        let l27_plain = plain_layout(&s27, LONG);
+        let gs27_df = super::super::drafter_graphs(&s27, &df27, program_context(LONG));
+        let l27_df = Layout::plan_ctx(&gs27_df, true, LONG, false).unwrap();
+        let p27_plain = peak(&all_steps(&cfg_long, &s27, &l27_plain, None, None, HostCaches::default(), threads)).0;
+        let p27_df = peak(&all_steps(&cfg_long, &s27, &l27_df, Some(&df27), None, HostCaches::default(), threads)).0;
+        assert!(p27_df > p27_plain, "27B 262K: DFlash2 ({p27_df}) must exceed plain ({p27_plain})");
+
+        let vs = crate::vision::test_util::qwen38_vision_spec();
+        let card_site = qwen_vl::Site::Card(qwen_vl::tower(&vs, 4096).unwrap());
+        let host_site = qwen_vl::Site::Host(0);
+        let l27 = plain_layout(&s27, KV_CHUNK);
+        let dir = temp_dir("27b-vis");
+        warm_target_fp8_cache(&dir, &s27, &l27);
+        let warm = HostCaches { quant: Some(&dir), ..HostCaches::default() };
+
+        let p_none = peak(&all_steps(&cfg, &s27, &l27, None, None, warm, 1)).0;
+        let p_card = peak(&all_steps(&cfg, &s27, &l27, None, Some((&vs, &card_site)), warm, 1)).0;
+        let p_host = peak(&all_steps(&cfg, &s27, &l27, None, Some((&vs, &host_site)), warm, 1)).0;
+        assert!(
+            p_host > p_card && p_card > p_none,
+            "vision peak ordering failed: host={p_host}, card={p_card}, none={p_none}"
+        );
+
+        let l27_64k = plain_layout(&s27, 65_536);
+        let mut cfg_1l = cfg_for(1, 65_536);
+        cfg_1l.vision_max_patches = 65_536;
+        cfg_1l.vision_max_tokens = 65_536;
+        let mut cfg_4l = cfg_1l.clone();
+        cfg_4l.lanes = 4;
+        let steps_1l = all_steps(&cfg_1l, &s27, &l27_64k, None, Some((&vs, &host_site)), warm, 1);
+        let steps_4l = all_steps(&cfg_4l, &s27, &l27_64k, None, Some((&vs, &host_site)), warm, 1);
+        assert!(!steps_1l.iter().any(|s| s.what == "pictures and clips kept for the next turns"));
+        assert!(steps_4l.iter().any(|s| s.what == "pictures and clips kept for the next turns" && s.keeps > 0));
+        assert!(peak(&steps_4l).0 > peak(&steps_1l).0);
+
+        let (s8_fp8, _) = model_8b_in(true);
+        let (_, l_embed) = Proposals::Embed { deep: 0 }
+            .layout_observed(&s8_fp8, KV_CHUNK, false, false, false, None)
+            .unwrap();
+        let embed_cold = all_steps(&cfg, &s8_fp8, &l_embed, None, None, HostCaches::default(), threads);
+        let embed_dir = temp_dir("embed-8b");
+        warm_target_fp8_cache(&embed_dir, &s8_fp8, &l_embed);
+        let embed_warm = all_steps(
+            &cfg,
+            &s8_fp8,
+            &l_embed,
+            None,
+            None,
+            HostCaches { quant: Some(&embed_dir), ..HostCaches::default() },
+            threads,
+        );
+        assert!(peak(&embed_cold).0 > peak(&embed_warm).0);
+        let _ = std::fs::remove_dir_all(&embed_dir);
+
+        let (need, peak_what) = peak(&steps_4l);
+        assert_eq!(HostMemory::of_host(need).admit_load(&steps_4l), Ok(()));
+        let err = HostMemory::of_host(need - 1).admit_load(&steps_4l).unwrap_err();
+        assert!(err.contains(peak_what), "missing peak stage name: {err}");
+        assert!(err.contains("GiB of host memory"), "missing GiB report: {err}");
+        assert!(err.contains("Its steps:"), "missing stage breakdown: {err}");
+        assert!(
+            err.contains("the vision encoder on the host")
+                && err.contains("converting and sending weights and RoPE tables")
+                && err.contains("pictures and clips kept for the next turns"),
+            "missing expected step labels: {err}"
+        );
+
+        let used = 4u64 << 30;
+        let cg_ok = HostMemory {
+            host_available: 512u64 << 30,
+            groups: vec![Group { limit: Some(used + need), high: None, in_use: Some(used) }],
+            unread: None,
+        };
+        assert_eq!(cg_ok.admit_load(&steps_4l), Ok(()));
+        let cg_tight = HostMemory {
+            host_available: 512u64 << 30,
+            groups: vec![Group { limit: Some(used + need - 1), high: None, in_use: Some(used) }],
+            unread: None,
+        };
+        let cg_err = cg_tight.admit_load(&steps_4l).unwrap_err();
+        assert!(cg_err.contains("control group limit") && cg_err.contains(peak_what), "{cg_err}");
+
+        let (s27_bf, mut d27_long) = model(false);
+        plan_context(&mut d27_long, LONG).unwrap();
+        let l27_long_ds = Layout::plan(&graphs_at(&s27_bf, &d27_long, LONG), true).unwrap();
+        let p_long_ds = peak(&all_steps(
+            &cfg_long,
+            &s27_bf,
+            &l27_long_ds,
+            Some(&Drafter::DSpine(d27_long)),
+            None,
+            HostCaches::default(),
+            threads,
+        ))
+        .0;
+        assert!(
+            p_long_ds
+                > peak(&all_steps(
+                    &cfg,
+                    &s27_bf,
+                    &plain_layout(&s27_bf, KV_CHUNK),
+                    None,
+                    None,
+                    HostCaches::default(),
+                    threads,
+                ))
+                .0
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

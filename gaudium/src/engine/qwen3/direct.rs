@@ -43,11 +43,11 @@ const LOOK_BACK: u64 = 8192;
 // TODO(rusty-bends-overhaul): true exactly when the layout of the load has `Numbers::Values8`.
 pub(crate) fn fp8_values(m: &ModelSpec) -> bool {
     use crate::{model_spec::ModelFamily, verified::KvDtype};
-    matches!(m.family, ModelFamily::Qwen3 | ModelFamily::Qwen35Dense)
+    matches!(m.family, ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe)
         && m.fp8_weights
         && !m.bf16_values
         && m.kv_dtype == KvDtype::KvBf16
-        && step::pages::takes_kv8(m)
+        && step::pages::takes_values8(m)
 }
 
 /// The positions the programs of a served context `n` are built for: one K/V page at 4,096,
@@ -207,9 +207,10 @@ mod engine;
 mod geometry;
 mod halves;
 mod runtime;
+mod sides;
 pub(crate) use engine::serving_lanes;
 pub use engine::{load, seed_width, serving_bytes};
-pub(crate) use engine::qualify as qualify_target;
+pub(crate) use engine::{admitted_formats, qualify as qualify_target, with_values};
 use engine::{Ask, Event, Load, Prepared, Request};
 mod readout;
 pub(crate) use engine::{

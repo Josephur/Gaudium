@@ -33,9 +33,10 @@ use crate::engine::{
     direct_host::SavedRows,
     direct_files::{self, Contents, Disk},
     direct_prefix::{self, park_from, Compact, LiveState, Rows, Snapshots},
+    insight::direct::InPlace,
     qwen3::{
         park_tier::{ParkPlan, ParkReport},
-        prefix_cache::{image_limit, ImageId, Plan, PrefixCache, PrefixStats},
+        prefix_cache::{image_limit, ImageId, Plan, PrefixCache, PrefixStats, Reuse as Kind},
     },
     qwen4::direct::device::Lease,
     rope::{positions_id, Positions},
@@ -547,20 +548,24 @@ impl Book {
         &mut self,
         table: &mut PrefixCache,
         prompt: &[u32],
-        wanted: bool,
+        kind: impl Into<Kind>,
         spine: bool,
         seed: bool,
         marks: &Marks,
     ) -> Result<Start> {
+        let kind = kind.into();
         self.run = None;
         let restored = self.restored.take();
-        if !wanted {
+        if kind == Kind::Not {
             table.clear();
             self.held_full = true;
             if self.long {
                 self.end = None;
             }
             return Ok(Start { rows: 0, odd: false, common: 0, from: From::Cold });
+        }
+        if kind == Kind::Asked {
+            self.end_asked(table.asked_rows());
         }
         let ids: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
         let end = self.end_rows(table, prompt, spine, marks);
@@ -569,7 +574,7 @@ impl Book {
             table.clear();
             self.held_full = true;
         }
-        let plan = table.plan_from(&ids, &marks.ids, true, false, restored);
+        let plan = table.plan_from(&ids, &marks.ids, kind, false, restored);
         if plan.resume >= ids.len() as u64 || (plan.resume > 0) != plan.resume_slot.is_some() || plan.resume > 0 && plan.resume >= plan.lcp {
             table.clear();
             return Err("invalid Direct prefix match".into());
@@ -644,6 +649,12 @@ impl Book {
     /// The end is about to be overwritten.
     pub(super) fn end_lost(&mut self) {
         self.end = None;
+    }
+
+    /// Only the first `rows` rows were brought by a request: an end behind them was read ahead, and goes.
+    // TODO(rusty-bends-overhaul): no request that may not go on from rows read ahead starts at such an end.
+    fn end_asked(&mut self, rows: u64) {
+        self.end.take_if(|e| e.ids.len() as u64 > rows);
     }
 
     /// The whole prompt ran into bank `odd`, and its end is copied out.
@@ -787,8 +798,8 @@ impl Counts {
 
     /// `table`: the slots and what they hold now.
     fn over(&self, table: PrefixStats) -> PrefixStats {
-        let PrefixStats { slots, slot_bytes, held_positions, held_rows, host, files, .. } = table;
-        PrefixStats { slots, slot_bytes, held_positions, held_rows, host, files, ..self.0 }
+        let PrefixStats { slots, slot_bytes, held_positions, held_rows, tile, ahead_rows, host, files, .. } = table;
+        PrefixStats { slots, slot_bytes, held_positions, held_rows, tile, ahead_rows, host, files, ..self.0 }
     }
 }
 
@@ -879,12 +890,15 @@ impl Reuse {
 
     /// Before the request's reset: park the held prompt if this one drops it, and bring back a
     /// parked one it starts like. The live state is scratch here (the reset clears it next).
-    pub(super) fn before_reset(&mut self, s: &mut DagSession, lease: &Lease, prompt: &[u32], wanted: bool, marks: &Marks) -> Result<()> {
+    pub(super) fn before_reset(&mut self, s: &mut DagSession, lease: &Lease, prompt: &[u32], kind: Kind, marks: &Marks) -> Result<()> {
         let ids: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
         let may_park = self.book.may_park();
         let images = &marks.ids;
-        let restored = self.kept.unpark(s, &ids, images, wanted, may_park, &guard(lease)).and_then(|parked| {
-            if !wanted {
+        if kind == Kind::Asked {
+            self.book.end_asked(self.kept.table_mut().asked_rows());
+        }
+        let restored = self.kept.unpark(s, &ids, images, kind, may_park, &guard(lease)).and_then(|parked| {
+            if kind == Kind::Not {
                 return Ok(parked);
             }
             // what the card can start this prompt from now
@@ -896,7 +910,11 @@ impl Reuse {
             } else {
                 0
             };
-            let saved = self.kept.restore_saved(s, &ids, images, own, &guard(lease))?;
+            // (a prompt that is read ahead goes on from what is on the card)
+            let saved = match kind {
+                Kind::Keep | Kind::Asked => self.kept.restore_saved(s, &ids, images, own, &guard(lease))?,
+                Kind::Ahead | Kind::Not => None,
+            };
             if saved.is_some() || self.kept.table_mut().held().0.is_empty() {
                 // (the rows below the exact end may be another prompt's now)
                 self.book.end_lost();
@@ -922,12 +940,12 @@ impl Reuse {
         s: &mut DagSession,
         lease: &Lease,
         prompt: &[u32],
-        wanted: bool,
+        kind: Kind,
         spine: bool,
         seed: bool,
         marks: &Marks,
     ) -> Result<Start> {
-        let start = self.book.begin(self.kept.table_mut(), prompt, wanted, spine, seed, marks)?;
+        let start = self.book.begin(self.kept.table_mut(), prompt, kind, spine, seed, marks)?;
         if let Some(run) = &mut self.book.run {
             self.kept.spare(&mut run.plan, (prompt.len() - start.rows) as u64);
         }
@@ -940,9 +958,17 @@ impl Reuse {
             self.book.close(self.kept.table_mut(), false);
             return Err(e);
         }
-        self.counts.add(prompt.len(), &start);
+        // (the counters are those of requests)
+        if kind != Kind::Ahead {
+            self.counts.add(prompt.len(), &start);
+        }
         self.kept.host_started(start.rows as u64);
         Ok(start)
+    }
+
+    /// How many of the `rows` rows the request goes on from lay in the caches before it.
+    pub(super) fn in_place(&self, rows: u64) -> InPlace {
+        self.kept.in_place(rows)
     }
 
     /// Forget the current request's kept state after a mid-request steering dose change so
@@ -1874,6 +1900,37 @@ mod tests {
                 let (mut b, mut table) = saved_by(saved);
                 assert_eq!(b.begin(&mut table, &p, true, true, false, &Marks::new(saved, None, &[])).unwrap().rows, p.len(), "{at}");
             }
+        }
+    }
+
+    // The exact end of a prompt that was only read ahead goes to an ordinary request, and to none that may
+    // not go on from such rows.
+    #[test]
+    fn an_end_that_was_read_ahead_is_none_for_a_steered_request() {
+        for long in [false, true] {
+            let tile = kept_rows(long);
+            let p: Vec<u32> = (0..3 * tile as u32 + 100).map(|t| t % 900 + 1).collect();
+            let opening: Vec<u32> = p.iter().copied().chain((0..tile as u32 + 50).map(|t| t % 700 + 2)).collect();
+            // (the same prompt again: at the longest contexts no other goes on from an exact end)
+            let next = opening.clone();
+            let rows = |kind: Kind| {
+                let mut b = Book::new(long, long, false);
+                let mut table = PrefixCache::new(tile as u64, slots(long), 1, true, 0);
+                for (prompt, kind) in [(&p, Kind::Keep), (&opening, Kind::Ahead)] {
+                    let mut to = b.begin(&mut table, prompt, kind, true, false, &native()).unwrap().rows;
+                    while to < prompt.len() {
+                        to = ((to / tile + 1) * tile).min(prompt.len());
+                        if b.part_done(&mut table, to, to.is_multiple_of(tile), true).is_some() {
+                            b.captured(&mut table, to);
+                        }
+                    }
+                    b.end_saved(prompt, true);
+                    b.close(&mut table, true);
+                }
+                b.begin(&mut table, &next, kind, true, false, &native()).unwrap().rows
+            };
+            assert_eq!(rows(Kind::Keep), opening.len(), "long {long}");
+            assert!(rows(Kind::Asked) <= p.len(), "long {long}: {} rows", rows(Kind::Asked));
         }
     }
 

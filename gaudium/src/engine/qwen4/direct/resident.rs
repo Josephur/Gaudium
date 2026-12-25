@@ -6,7 +6,7 @@ use super::{
     device::Lease,
     experts, hc,
     options::Schedule,
-    planner::{Bindings, DecodePlan, Tile},
+    planner::{Bindings, DecodePlan, Product, Tile},
     point, sequence, Program, EXPERTS,
 };
 use crate::synapse::graph::{GraphBuilder, NodeIoView, TensorView};
@@ -31,8 +31,9 @@ pub(super) const GROUPS: usize = LAYERS / WIDTH;
 // Includes the second WD of each paired reduction and excludes routed WDs.
 pub(super) const STOCK_WDS: [u32; GROUPS + 1] = [388, 385, 64];
 // Each token layer shares the two HC projections with their injection
-// scalars and the router projection with its gate. Each pair costs one WD.
-const PAIRS_PER_LAYER: u32 = 3;
+// scalars. Each pair costs one WD. (The router's gate runs alone: the SDK
+// pairs no product with f32 results.)
+const PAIRS_PER_LAYER: u32 = 2;
 pub(super) const TOKEN_WDS: [u32; GROUPS + 1] = [
     STOCK_WDS[0] - WIDTH as u32 * PAIRS_PER_LAYER,
     STOCK_WDS[1] - WIDTH as u32 * PAIRS_PER_LAYER,
@@ -115,7 +116,7 @@ impl Objects {
 enum Work {
     Dense(Gemm),
     Parallel(Gemm, Gemm),
-    Attention(Fp32Gemm),
+    Fp32(Fp32Gemm),
     Tpc(Program, Vec<Tensor>, Vec<u32>),
     Compact {
         k: u32,
@@ -155,7 +156,7 @@ impl Work {
     fn bind(&self, binder: &DagBinder<'_>, ready: &Ready<'_>) -> Result<Operation> {
         Ok(match self {
             Self::Dense(g) | Self::Parallel(g, _) => dense(*g)?,
-            Self::Attention(g) => Operation::Fp32(*g),
+            Self::Fp32(g) => Operation::Fp32(*g),
             Self::Tpc(p, tensors, scalars) => {
                 let &(staged, kernel) = ready.get(p.file).ok_or("missing staged kernel")?;
                 Operation::Tpc(binder.tpc_launch(
@@ -417,7 +418,14 @@ impl<'a> Graph<'a> {
                         slots += 1;
                         cursor += 4;
                     } else {
-                        let gemm = t.bind(self.bindings.tensor(&t.weight, false)?, None)?;
+                        let gemm = match t.bind(self.bindings.tensor(&t.weight, false)?, None)? {
+                            Product::Bf16(g) => g,
+                            Product::Fp32(g) => {
+                                cursor += 4 * u64::from(g.tile_count());
+                                ops.push(Work::Fp32(g));
+                                continue;
+                            }
+                        };
                         if token && token::join(&mut ops, gemm)? {
                             joined += 1;
                             continue;
@@ -429,7 +437,7 @@ impl<'a> Graph<'a> {
             } else if self.plan.attention.contains_key(n.name) {
                 for gemm in self.bindings.attention(n.name)? {
                     cursor += 4 * u64::from(gemm.tile_count());
-                    ops.push(Work::Attention(gemm));
+                    ops.push(Work::Fp32(gemm));
                 }
             } else if n.name == "hc_expand" {
                 // Emitted by direct_embed.
@@ -492,7 +500,7 @@ fn route_bytes(group: usize, end: usize) -> u64 {
 /// TODO(rusty-bends-overhaul): Each contiguous matrix group has disjoint
 /// writes and no internal data dependencies, including through reshapes.
 fn dependencies(ops: &[Work]) -> Vec<Vec<usize>> {
-    let matrix = |op: &Work| matches!(op, Work::Dense(_) | Work::Parallel(..) | Work::Attention(_));
+    let matrix = |op: &Work| matches!(op, Work::Dense(_) | Work::Parallel(..) | Work::Fp32(_));
     let mut edges = Vec::with_capacity(ops.len());
     let mut previous = 0..0;
     for group in ops.chunk_by(|a, b| matrix(a) && matrix(b)) {

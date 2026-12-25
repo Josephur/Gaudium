@@ -22,7 +22,7 @@ pub use rows::{
 };
 pub(super) use rows::{in_parallel, is_cursor, Widths, CURSOR_WORDS, PLACED_ROWS, PLACED_SLOTS, ROPE_ROW, TOKEN_ROW};
 use g2cf_exec::arena::{Arena, Span, CACHE_LINE, SRAM_BYTES};
-use g2cf_mme_desc::{Bf16Matrix, Gemm, K, N};
+use g2cf_mme_desc::{BLayout, Bf16Matrix, Descriptor, Fp32Gemm, Fp32Matrix, Gemm, K, N};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 pub use storage::{Bindings, Storage};
 
@@ -73,6 +73,58 @@ pub struct Tile {
     k: u32,
     n: u32,
     pub routed_slot: Option<usize>,
+    /// The results are f32 sums, not rounded to BF16: the router's scores.
+    pub(super) f32: bool,
+}
+
+/// A tile with its weight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Product {
+    Bf16(Gemm),
+    Fp32(Fp32Gemm),
+}
+
+impl Product {
+    pub fn tile_count(&self) -> u32 {
+        match self {
+            Self::Bf16(g) => g.tile_count(),
+            Self::Fp32(g) => g.tile_count(),
+        }
+    }
+    pub fn dimensions(&self) -> [u32; 3] {
+        match self {
+            Self::Bf16(g) => g.dimensions(),
+            Self::Fp32(g) => g.dimensions(),
+        }
+    }
+    pub fn row_strides(&self) -> [u32; 3] {
+        match self {
+            Self::Bf16(g) => g.row_strides(),
+            Self::Fp32(g) => g.row_strides(),
+        }
+    }
+    pub fn matrix_spans(&self) -> [(u64, u64); 3] {
+        match self {
+            Self::Bf16(g) => g.matrix_spans(),
+            Self::Fp32(g) => g.matrix_spans(),
+        }
+    }
+    pub fn descriptor(&self, tile: u32, engine: u32, sob: u32) -> std::result::Result<Descriptor, g2cf_mme_desc::Error> {
+        match self {
+            Self::Bf16(g) => g.descriptor(tile, engine, sob),
+            Self::Fp32(g) => g.descriptor(tile, engine, sob),
+        }
+    }
+}
+
+/// Whether products of `rows` rows and this shape are the router's: the scores of the experts, which
+/// stay in f32 until the experts are picked.
+// TODO(rusty-bends-overhaul): a fixed weight has an f32 result exactly where the kernel behind it
+// reads f32.
+pub(super) fn is_router(weight: &str, shape: &Shape, rows: u64) -> bool {
+    weight.ends_with("_W_router")
+        && (shape.m, shape.batch, shape.k, shape.n, shape.transpose_b, shape.operands, shape.output)
+            == (rows, 1, 2048, 256, true, "bf16", "f32")
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -813,9 +865,10 @@ impl DecodePlan {
         } else {
             shape.n
         };
+        let f32 = is_router(b.name, shape, 1);
         // FP8 products stay unsupported here until their descriptors exist.
-        if (shape.m, shape.batch, shape.transpose_b, shape.operands, shape.output)
-            != (1, 1, true, "bf16", "bf16")
+        if ((shape.m, shape.batch, shape.transpose_b, shape.operands, shape.output)
+            != (1, 1, true, "bf16", "bf16") && !f32)
             || !(64..=8192).contains(&shape.k)
             || !shape.k.is_multiple_of(64)
             || (a.persistent && a.name != "L1_ple_emb")
@@ -857,7 +910,8 @@ impl DecodePlan {
             second = Some((other.name.to_owned(), other.inputs[1].name.to_owned()));
         }
         if input.bytes() != 2 * shape.k
-            || output.bytes() != 2 * width
+            || output.bytes() != if f32 { 4 } else { 2 } * width
+            || f32 && right.is_some()
             || b.bytes != 2 * shape.n * shape.k
         {
             return Err(format!(
@@ -884,9 +938,9 @@ impl DecodePlan {
                 destination: c.name.to_owned(),
                 resident: self.hot.get(weight).copied(),
                 input,
-                output: output
+                output: if f32 { output } else { output
                     .subspan(column * 2, 2 * u64::from(n))
-                    .map_err(|e| e.to_string())?,
+                    .map_err(|e| e.to_string())? },
                 weight: weight.to_owned(),
                 second: second.clone(),
                 column,
@@ -894,6 +948,7 @@ impl DecodePlan {
                 bank_bytes,
                 k: shape.k as u32,
                 n,
+                f32,
             });
         }
         Ok(true)
@@ -936,7 +991,7 @@ impl Tile {
     /// Each output slice has a separately transposed K-by-N weight block.
     /// A live route selects one complete expert from a verified HBM bank.
     // TODO(rusty-bends-overhaul): A routed binding requires eight distinct in-range IDs and a complete bank.
-    pub fn bind(&self, bank: Span, route: Option<&[u32; super::EXPERTS]>) -> Result<Gemm> {
+    pub fn bind(&self, bank: Span, route: Option<&[u32; super::EXPERTS]>) -> Result<Product> {
         // TODO(rusty-bends-overhaul): SRAM weight spans must match the immutable reservation for this tile.
         if Some(bank) != self.resident {
             Arena::hbm(bank.address(), bank.bytes()).map_err(|e| e.to_string())?;
@@ -965,10 +1020,19 @@ impl Tile {
             _ => return Err("missing or inconsistent weight binding".into()),
         };
         let b = bank.subspan(offset, size).map_err(|e| e.to_string())?;
-        if self.input.bytes() != row || self.output.bytes() != 2 * u64::from(self.n) {
+        if self.input.bytes() != row || self.output.bytes() != if self.f32 { 4 } else { 2 } * u64::from(self.n) {
             return Err("invalid tile buffers".into());
         }
         let matrix = |s: Span, n| Bf16Matrix::new(s.address(), s.bytes(), n);
+        if self.f32 {
+            let c = Fp32Matrix::new(self.output.address(), self.output.bytes(), self.n);
+            let g = Fp32Gemm::new(1, self.k, self.n, BLayout::Kn, matrix(self.input, self.k), matrix(b, self.n), c)
+                .map_err(|e| e.to_string())?;
+            if g.tile_count() != 1 || self.routed_slot.is_some() || self.second.is_some() {
+                return Err("unexpected direct MME tile geometry".into());
+            }
+            return Ok(Product::Fp32(g));
+        }
         let gemm = Gemm::bf16(
             1,
             self.k,
@@ -985,7 +1049,7 @@ impl Tile {
         {
             return Err("unexpected direct MME tile geometry".into());
         }
-        Ok(gemm)
+        Ok(Product::Bf16(gemm))
     }
 }
 

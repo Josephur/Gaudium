@@ -14,7 +14,7 @@ use crate::{
 };
 
 mod lookup;
-use crate::engine::qwen4::KV_CHUNK;
+use crate::engine::{direct_close::reading, qwen4::KV_CHUNK};
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Proposal {
     Empty,
@@ -583,7 +583,7 @@ impl Resident<'_, '_> {
             };
             // Allow prefix reuse up to `vrow` even when `back > 0` (`probe_prefix_only`): passing
             // `&prompt[..=vrow]` guarantees `plan.resume <= vrow`, so reuse never skips `vrow`.
-            let begin_wanted = params.cache_prompt && !steer_tainted;
+            let begin_wanted = params.reuse().only_if(!steer_tainted);
             // TODO(rusty-bends-overhaul): no prompt starts from its first row while the rows are `unsure`, and
             // none is cleared that is still to go to host memory.
             s.old_rows.begin();
@@ -613,7 +613,7 @@ impl Resident<'_, '_> {
                 s.live.set_cached(plan.resume);
             }
             if let Some(tap) = taps.as_deref_mut() {
-                tap.begin(s, prompt.len(), params, resume)?;
+                tap.begin(s, prompt.len(), params, kept.in_place(plan.resume))?;
             }
             let progress = |n: usize| -> Result<bool> {
                 Ok(if let Some(r) = remote {
@@ -687,7 +687,7 @@ impl Resident<'_, '_> {
                 // The tile this one leads to when it settles the lane. Another one reads its own rows.
                 let next = if last { None } else { block(from + n, true).ok().map(|(tile, _)| tile) };
                 let mut r = if s.block.as_ref().is_some_and(|b| b.rows == input.len()) {
-                    match s.read_block(&lane, &input, next, &cancelled)? {
+                    match s.read_block(&lane, &input, next, &cancelled).map_err(|e| reading(from + n, e))? {
                         Some(r) => r,
                         None => {
                             if steer_tainted {
@@ -700,7 +700,7 @@ impl Resident<'_, '_> {
                         }
                     }
                 } else {
-                    s.step_with(&mut lane, &input, Some(n), next)?
+                    s.step_with(&mut lane, &input, Some(n), next).map_err(|e| reading(from + n, e))?
                 };
                 let committed = lane.pos + n;
                 s.live.prefill_progress(committed as u64);

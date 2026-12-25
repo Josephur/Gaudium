@@ -97,7 +97,7 @@ fn both_parities_cover_every_decode_operation_and_route() -> Result<()> {
                         }
                         wds += g.tile_count();
                     }
-                    Work::Attention(g) => {
+                    Work::Fp32(g) => {
                         ops[1] += 1;
                         wds += g.tile_count();
                     }
@@ -129,7 +129,7 @@ fn both_parities_cover_every_decode_operation_and_route() -> Result<()> {
                 assert!(start + 4 * u64::from(wds) <= route.address() + ROUTE_SPACE);
             }
         }
-        assert_eq!(ops, [707, 50, 690, 80, 40]);
+        assert_eq!(ops, [667, 90, 690, 80, 40]);
     }
     Ok(())
 }
@@ -169,7 +169,7 @@ fn token_program_joins_both_bodies_and_the_head_in_order() -> Result<()> {
     let kind = |w: &Work| match w {
         Work::Parallel(..) => panic!("unexpected parallel projection in control"),
         Work::Dense(_) => 0,
-        Work::Attention(_) => 1,
+        Work::Fp32(_) => 1,
         Work::Tpc(..) => 2,
         Work::Compact { .. } => 3,
     };
@@ -194,7 +194,7 @@ fn token_program_joins_both_bodies_and_the_head_in_order() -> Result<()> {
             match w {
                 Work::Parallel(..) => panic!("unexpected parallel projection in control"),
                 Work::Dense(g) => wds += g.tile_count(),
-                Work::Attention(g) => wds += g.tile_count(),
+                Work::Fp32(g) => wds += g.tile_count(),
                 Work::Tpc(..) => {}
                 Work::Compact { routes, .. } => {
                     assert_eq!(routes.address(), route.address() + 4 * u64::from(wds));

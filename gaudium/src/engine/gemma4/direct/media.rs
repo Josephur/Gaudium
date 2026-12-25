@@ -12,7 +12,7 @@ use crate::engine::direct_batch_worker::Reply;
 use crate::engine::direct_image::{image_ids, ImageLimits};
 use crate::engine::direct_lanes::Refused;
 use crate::engine::gemma4::audio::{paired_runs, MediaKind, MediaRun};
-use crate::engine::lane_media::{Fault, LaneEncoder, LaneImages, LaneInputs, LaneMedia, Rows};
+use crate::engine::lane_media::{admit, Fault, Input, LaneEncoder, LaneImages, LaneInputs, LaneMedia, Rows, Waiting};
 use crate::engine::qwen3::prefix_cache::ImageId;
 use crate::engine::qwen4::direct::device::Lease;
 use crate::engine::EngineConfig;
@@ -39,9 +39,10 @@ struct Held {
 impl Media {
     pub(super) fn new(cfg: &EngineConfig, lanes: usize, spec: VisionSpec, audio: Option<AudioInput>, both_ways: bool) -> Self {
         let limits = ImageLimits::new("Gemma 4", cfg, Some(&spec));
+        let width = spec.token_row();
         Self {
-            images: LaneImages { spec, limits, inputs: LaneInputs::new(lanes, LaneEncoder::Card) },
-            audio: audio.map(|input| (input, LaneInputs::new(lanes, LaneEncoder::Card))),
+            images: LaneImages::new(spec, limits, LaneInputs::new(lanes, LaneEncoder::Card)),
+            audio: audio.map(|input| (input, LaneInputs::new(lanes, LaneEncoder::Card).within(input.room(width)))),
             both_ways,
             lanes: (0..lanes).map(|_| Held::default()).collect(),
         }
@@ -60,9 +61,16 @@ impl Media {
         let at = |kind| runs.as_ref().map(|r| spans(r, kind)).map_err(String::clone);
         // (both begin whatever the runs are: what the lane was brought is this request's alone)
         let (mut seen, mut heard) = (Vec::new(), Vec::new());
-        let looks = images.inputs.begin(lane, |x| at(MediaKind::Image).inspect(|at| seen = image_ids(x, at)));
-        let listens = audio.as_mut().map_or(Ok(()), |a| a.1.begin(lane, |x| at(MediaKind::Audio).inspect(|at| heard = clip_ids(x, at))));
+        // (what is kept of an image or a clip is found again behind equal ones of both kinds)
+        let sounds = audio.as_ref().zip(at(MediaKind::Audio).ok()).map_or(vec![], |(a, at)| clip_ids(a.1.brought(lane), &at));
+        let sights = at(MediaKind::Image).map_or(vec![], |at| image_ids(images.inputs.brought(lane), &at));
+        let looks = images.inputs.place(lane, (prompt, &sounds), |x| at(MediaKind::Image).inspect(|at| seen = image_ids(x, at)));
+        let listens = audio.as_mut().map_or(Ok(()), |a| a.1.place(lane, (prompt, &sights), |x| at(MediaKind::Audio).inspect(|at| heard = clip_ids(x, at))));
         looks.and(listens)?;
+        // (pictures and clips take the room of the same host)
+        let mut all: Vec<&mut dyn Waiting> = vec![&mut images.inputs];
+        all.extend(audio.as_mut().map(|a| &mut a.1 as &mut dyn Waiting));
+        admit(lane, &mut all)?;
         let runs = runs?;
         let marks = in_order(&runs, seen, heard)?;
         let blocks = if *both_ways { spans(&runs, MediaKind::Image) } else { vec![] };
@@ -108,6 +116,16 @@ impl Media {
         Ok(false)
     }
 
+    /// Lane `lane`'s request ended: what it held keeps its places, not its rows.
+    pub(super) fn ended(&mut self, lane: usize) {
+        let Some(own) = self.lanes.get_mut(lane) else { return };
+        own.placed.rows.fill(None);
+        self.images.inputs.forget(lane);
+        if let Some((_, clips)) = &mut self.audio {
+            clips.forget(lane);
+        }
+    }
+
     /// Where lane `lane`'s images and clips are in its prompt, with the soft tokens there are.
     pub(super) fn placed(&self, lane: usize) -> &Placed {
         &self.lanes[lane].placed
@@ -139,7 +157,7 @@ fn tiles_at(from: usize, ctx: usize) -> Range<usize> {
 }
 
 /// The soft tokens of a request's images, or of its clips, those that have some.
-fn soft<T: PartialEq>(of: &LaneMedia<T>) -> Vec<Option<Rows>> {
+fn soft<T: Input>(of: &LaneMedia<T>) -> Vec<Option<Rows>> {
     of.placed().map(|(.., rows)| rows.cloned()).collect()
 }
 

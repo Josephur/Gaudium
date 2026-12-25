@@ -170,14 +170,14 @@ fn run_options_are_planned_as_the_engines_plan_them() {
     assert_eq!(vocab(248320), Ok(0));
     assert!(vocab(1000).is_err());
 
-    // The footprint a served engine reports for this drafter: 96 weights
+    // The footprint a served engine reports for this drafter: 95 weights
     // and tables with the draft readout the largest, ten rings.
     let c = bare(served).unwrap();
     let p = c.plan(&spec, 4).unwrap();
-    assert_eq!(p.weights().count(), 96);
+    assert_eq!(p.weights().count(), 95);
     let largest = p.weights().max_by_key(|&(_, _, bytes)| bytes).unwrap();
     assert_eq!((largest.0, largest.2), (dflash2::DV_HEAD, 384 << 20));
-    assert_eq!(p.storage.weights, 1_202_181_248);
+    assert_eq!(p.storage.weights, 1_202_181_120);
     assert_eq!(p.storage.caches, 10 * 2 * 128 * 2 * 4352);
     assert_eq!(c.draft_vocab(&spec).len() as u64, DV);
     let linear = bare(served.full_linear()).unwrap();
@@ -189,9 +189,9 @@ fn every_weight_of_the_slab_has_a_source_of_its_planned_size() {
     let spec = spec_35b();
     let full = vec![0u8; 2 * VOCAB * HIDDEN];
     for (options, count) in [
-        (Options::direct(), 96),
+        (Options::direct(), 95),
         (Options::direct().full_linear(), 94),
-        (Options::served(4096, 2048), 96),
+        (Options::served(4096, 2048), 95),
     ] {
         let c = plain(options);
         // One slab for every width.
@@ -222,9 +222,11 @@ fn every_weight_of_the_slab_has_a_source_of_its_planned_size() {
         );
         let reordered: BTreeSet<&str> = p.matrices().collect();
         assert!(reordered.is_subset(&names));
-        for name in ["df_nofix", "rope128_c", "rope128_s", "df_pred", "df_succ"] {
+        for name in ["rope128_c", "rope128_s", "df_pred", "df_succ"] {
             assert!(names.contains(name) && !reordered.contains(name));
         }
+        // where a context begins is a lane's own, and a slot of linear caches is not
+        assert_eq!(names.contains("df_nofix"), c.config().ring == 0);
     }
 }
 
@@ -341,7 +343,8 @@ fn weights_are_the_recipes_tensors_in_the_layouts_their_readers_use() {
     let (cos, sin) = tables::rope128_tables(c.config().rope_theta, 4096 + 256);
     assert_eq!(weight("rope128_c").as_ref(), tables::f32_bytes(&cos));
     assert_eq!(weight("rope128_s").as_ref(), tables::f32_bytes(&sin));
-    assert_eq!(weight("df_nofix").as_ref(), c.bound(0).unwrap());
+    // (the bound of a ring is a lane's own, and its zeros mean the first position)
+    assert!(c.config().ring > 0 && !p.weights().any(|(name, ..)| name == "df_nofix"));
 }
 
 #[test]
@@ -541,7 +544,7 @@ fn the_released_checkpoint_fills_the_slab() {
     );
 
     for (label, options, count) in [
-        ("direct", Options::direct(), 96),
+        ("direct", Options::direct(), 95),
         (
             "full vocabulary, linear caches",
             Options::direct().full_linear(),

@@ -75,6 +75,15 @@ impl Remote {
     ) -> io::Result<PickReply> {
         let mut w = self.link()?;
         w.shortlist(predicted, row)?;
+        Self::compact_answer(&mut w)
+    }
+    /// The parent's token from the card's list of a row's best scores ([`direct_row_list`](crate::engine::direct_row_list)).
+    pub(crate) fn pick_list(&self, predicted: i32, list: &[u8]) -> io::Result<PickReply> {
+        let mut w = self.link()?;
+        w.list(predicted, list)?;
+        Self::compact_answer(&mut w)
+    }
+    fn compact_answer(w: &mut Link) -> io::Result<PickReply> {
         match w.code()? {
             TOKEN => Ok(PickReply::Token(w.id()?)),
             NEED_ROW => Ok(PickReply::NeedRow),
@@ -143,7 +152,7 @@ fn run(ds: bool) -> io::Result<()> {
             Options::TOKEN,
             None,
             profile.as_deref(),
-            Some(remote.clone()),
+            decode::Client::Worker(remote.clone()),
         )
     };
     let outcome = match loaded {

@@ -1,17 +1,17 @@
-//! `--ik2-direct-batch`: standalone Direct Inkling 2 generation from JSONL requests, one lane,
-//! greedy. The prompt is read in prompt tiles; `--step-prompt` runs it through the decode step one
+//! `--ik2-direct-batch`: standalone Direct Inkling 2 generation from JSONL requests.
+//! Diagnostics use one greedy lane. The prompt is read in prompt tiles; `--step-prompt` runs it through the decode step one
 //! position at a time instead (a check of the step against a reference). `--draft` writes with the
 //! checkpoint's block drafter, `--draft-check` every request without it and then with it, and fails
 //! unless both write the same tokens; `--draft-k` names the draft counts a step may take.
 
 use super::draft;
-use super::runtime::{checkpoint, describe, experts, weights, Engine, Options};
-use crate::engine::fp8_graph::WeightPrecision;
-use crate::engine::direct_owner::command::{prompt, Replies};
+use super::runtime::{check_host, checkpoint, describe, experts, weights, Engine, Options};
+use crate::engine::direct_close::Left;
+use crate::engine::direct_owner::command::{batch::{Batch, check_room}, Replies};
+use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
 use crate::engine::{qwen3::samp_rt::dev_params, GenReport};
 use crate::live_profile::{during, Phase};
 use crate::logprobs::row_logprobs_u16;
-use std::io::BufRead;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -20,34 +20,18 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
 }
 
 fn run(args: &[String]) -> Result<(), String> {
-    let (mut model, mut kernels, mut h6, mut prompts, mut out) = (None, None, None, None, None);
-    let (mut max_new, mut max_ctx, mut hbm_gib, mut verbose, mut plan_only) = (64u64, 4096u64, None, false, false);
+    let (mut hbm_gib, mut verbose, mut plan_only) = (None, false, false);
     let (mut step_prompt, mut drafting, mut draft_check) = (false, false, false);
-    let mut counts = draft::COUNTS.to_vec();
-    let mut precision = WeightPrecision::Auto;
+    let mut widths = None;
     let mut score_last = 0u64;
     let (mut profile, mut profile_at) = (None, None);
     let mut dump = crate::engine::inkling2::dump_dir_from_env();
-    let mut i = 0;
-    while i < args.len() {
-        let flag = args[i].as_str();
-        let mut value = || {
-            i += 1;
-            args.get(i).cloned().ok_or_else(|| format!("missing value for {flag}"))
-        };
+    let mut diagnostic = dump.is_some();
+    let batch = Batch::new("ik2", 1, 64).parse(args, |b, flag, value| {
         let number = |v: String| v.parse::<u64>().map_err(|e| format!("{flag}: {e}"));
         match flag {
-            "--model" => model = Some(PathBuf::from(value()?)),
-            "--kernels" => kernels = Some(PathBuf::from(value()?)),
-            "--h6" => h6 = Some(PathBuf::from(value()?)),
-            "--prompts" => prompts = Some(PathBuf::from(value()?)),
-            "--out" => out = Some(PathBuf::from(value()?)),
-            "--precision" => {
-                let v = value()?;
-                precision = WeightPrecision::parse(&v).ok_or_else(|| format!("invalid --precision '{v}' (auto, bf16, hybrid-moe-fp8)"))?;
-            }
-            "--max-new" => max_new = number(value()?)?,
-            "--max-ctx" => max_ctx = number(value()?)?,
+            "--draft" => { drafting = true; return Ok(()); }
+            "--draft-k" => { widths = Some(Batch::widths(&value()?)?); return Ok(()); }
             "--hbm-gib" => hbm_gib = Some(number(value()?)?),
             "--dump" => dump = Some(PathBuf::from(value()?)),
             "--profile" => profile = Some(PathBuf::from(value()?)),
@@ -55,19 +39,38 @@ fn run(args: &[String]) -> Result<(), String> {
             "--verbose" | "-v" => verbose = true,
             "--plan-only" => plan_only = true,
             "--step-prompt" => step_prompt = true,
-            "--draft" => drafting = true,
-            "--draft-k" => counts = value()?.split(',').map(|v| number(v.into())).collect::<Result<_, _>>()?,
             "--draft-check" => (drafting, draft_check) = (true, true),
             "--score-last" => score_last = number(value()?)?,
-            _ => return Err(format!("unknown --ik2-direct-batch option: {flag}")),
+            _ => return Err(b.unknown(flag)),
         }
-        i += 1;
+        diagnostic = true;
+        Ok(())
+    })?;
+    if batch.fp8_act.is_some() || batch.fp8_cache.is_some() || batch.dfusion.is_some() {
+        return Err("Inkling 2 Direct does not take --fp8-act, --fp8-cache or --dfusion-*".into());
     }
+    if widths.is_some() && !drafting {
+        return Err("Inkling 2 --draft-k requires --draft or --draft-check".into());
+    }
+    let counts = widths.unwrap_or_else(|| draft::COUNTS.to_vec());
+    if !diagnostic {
+        let spec = drafting.then_some(SpecConfig {
+            method: SpecMethod::Mtp { tree: None, reference: Vec::new(), draft_vocab: 0 },
+            draft_k: counts,
+        });
+        return batch.text(spec, |cfg, h6| super::worker::load(cfg, h6, None));
+    }
+    let sampler = &batch.params;
+    if batch.lanes != 1 || sampler.temperature != 0. || sampler.top_p != 1. || sampler.top_k != 0 || batch.seed_set || !sampler.stop_on_eos {
+        return Err("Inkling 2 diagnostics require one greedy lane without sampling options or --no-eos".into());
+    }
+    let max_ctx = batch.max_ctx;
+    let (cfg, h6) = batch.config()?;
     let o = Options {
-        model_dir: model.ok_or("--ik2-direct-batch requires --model <dir>")?,
-        kernels_dir: kernels.ok_or("--ik2-direct-batch requires --kernels <dir>")?,
-        h6: h6.ok_or("--ik2-direct-batch requires --h6 <file>")?,
-        precision,
+        model_dir: cfg.model_dir,
+        kernels_dir: cfg.kernels_dir,
+        h6: h6.into(),
+        precision: batch.precision,
         max_ctx,
         hbm_budget: match hbm_gib {
             Some(n) => n.checked_mul(1 << 30).ok_or("--hbm-gib overflows")?,
@@ -80,6 +83,7 @@ fn run(args: &[String]) -> Result<(), String> {
         nic: false,
         images: None,
         verbose,
+        dump: dump.is_some(),
         parent: None,
         steer: None,
     };
@@ -112,19 +116,7 @@ fn run(args: &[String]) -> Result<(), String> {
     if let Some(pos) = profile_at.filter(|&p| p >= max_ctx) {
         return Err(format!("--profile-at {pos} is past the context of {max_ctx}"));
     }
-    let mut reqs = Vec::new();
-    match &prompts {
-        Some(p) => {
-            let f = std::fs::File::open(p).map_err(|e| format!("open {}: {e}", p.display()))?;
-            for (idx, line) in std::io::BufReader::new(f).lines().enumerate() {
-                let line = line.map_err(|e| e.to_string())?;
-                if !line.trim().is_empty() {
-                    reqs.push(prompt(&line, idx, max_new, m.spec.vocab, max_ctx, tokenizer.as_ref())?);
-                }
-            }
-        }
-        None => return Err("--ik2-direct-batch requires --prompts <file> (JSONL with prompt_ids or prompt)".into()),
-    }
+    let mut reqs = batch.read(m.spec.vocab, tokenizer.as_ref())?;
     let mut forced: Vec<Vec<i32>> = Vec::new();
     for (id, ids, n) in &mut reqs {
         // Scoring moves the end of the prompt into the reply, token for token.
@@ -137,9 +129,7 @@ fn run(args: &[String]) -> Result<(), String> {
         if score_last > 0 {
             *n = score_last;
         }
-        if ids.len() as u64 + *n > max_ctx {
-            return Err(format!("{id}: {} prompt tokens and {n} new exceed the context of {max_ctx}", ids.len()));
-        }
+        check_room(id, ids.len(), *n, max_ctx)?;
     }
     let p = &m.plan;
     eprintln!(
@@ -155,8 +145,9 @@ fn run(args: &[String]) -> Result<(), String> {
         p.tile,
         p.code
     );
+    check_host(&m, o.images.as_ref(), [])?;
     let mut e = Engine::open(&o, m, &Default::default())?;
-    let mut replies = Replies::new(1, None, out.as_deref())?;
+    let mut replies = Replies::new(1, None, batch.out.as_deref())?;
     // Every request with the way it is written: with `--draft-check` both.
     let ways: &[bool] = if draft_check { &[false, true] } else { &[drafting] };
     let (mut undrafted, mut differ): (Vec<i32>, Vec<String>) = (Vec::new(), Vec::new());
@@ -181,7 +172,7 @@ fn run(args: &[String]) -> Result<(), String> {
         // The steps of this request and their time, by draft count.
         let mut ran: std::collections::BTreeMap<u64, (usize, f64)> = Default::default();
         let mut cycles = 0usize;
-        let prep = e.prepare_time;
+        let prep = e.programs.spent;
         let t = Instant::now();
         let mut next = 0;
         if step_prompt {
@@ -198,7 +189,7 @@ fn run(args: &[String]) -> Result<(), String> {
             }
         }
         let first = t.elapsed().as_secs_f64();
-        let prompt_prep = (e.prepare_time - prep).as_secs_f64();
+        let prompt_prep = (e.programs.spent - prep).as_secs_f64();
         if verbose {
             let top = row_logprobs_u16(&e.logits_row()?, &greedy, next, 5).top;
             let top: Vec<String> = top.iter().map(|(t, lp)| format!("{t} {lp:.3}")).collect();
@@ -209,7 +200,7 @@ fn run(args: &[String]) -> Result<(), String> {
             e.dump(&dir.join(&id))?;
         }
         let mut report = GenReport { prompt_tokens: ids.len(), ..GenReport::default() };
-        let prep = e.prepare_time;
+        let prep = e.programs.spent;
         let t = Instant::now();
         let mut pos = ids.len() as u64;
         let (mut nll, mut agree) = (0f64, 0usize);
@@ -265,7 +256,7 @@ fn run(args: &[String]) -> Result<(), String> {
         let steps = cycles.max(1);
         let made = report.generated_tokens.len().saturating_sub(1).max(1);
         // Rates count the work of the request; first-use preparation is printed beside them.
-        let step_prep = (e.prepare_time - prep).as_secs_f64();
+        let step_prep = (e.programs.spent - prep).as_secs_f64();
         let (prompt_run, step_run) = ((first - prompt_prep).max(1e-9), (decode - step_prep).max(1e-9));
         eprintln!(
             "[ik2-direct] {id}: prompt {} tok in {:.1} ms + {:.1} ms preparation ({:.1} tok/s {}), {} new in {:.1} ms + {:.1} ms preparation ({:.2} ms/step, {:.1} tok/s){}",
@@ -331,6 +322,6 @@ fn run(args: &[String]) -> Result<(), String> {
             eprintln!("[ik2-direct] profile: {why}");
         }
     }
-    e.close()?;
+    e.close(Left::Whole)?;
     if differ.is_empty() { Ok(()) } else { Err(format!("drafted replies differ from the undrafted ones: {}", differ.join(", "))) }
 }

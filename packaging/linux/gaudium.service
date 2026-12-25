@@ -31,7 +31,8 @@ ExecStart=/usr/bin/gaudium --serve $GAUDIUM_SERVE_ARGS
 # the engine pins host memory for its transfers to the card
 LimitMEMLOCK=infinity
 LimitNOFILE=65536
-TimeoutStopSec=300
+# above the 320 s the server waits for its worker (--stop-limit), or systemd could kill one that is still closing the card
+TimeoutStopSec=360
 Restart=on-failure
 RestartSec=10
 

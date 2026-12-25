@@ -2,7 +2,7 @@
 // verdict, the layer-by-token map and the token strip. The numbers come from lib/steer.js.
 import { html, cx } from './h.js';
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { layersLabel, cell, cellHeat, VIEWS, mapWindow, topMoved, mapGrid, mapAt, verdict, tension, coreUsPerToken, clampDose, doseLabel, doseOf, doseMark, statusWord, MAP_TOKENS } from '../lib/steer.js';
+import { layersLabel, cell, cellHeat, VIEWS, mapWindow, topMoved, mapGrid, mapAt, verdict, tension, coreUsPerToken, clampDose, doseLabel, doseOf, doseMark, statusWord, resolveChatSteer, MAP_TOKENS } from '../lib/steer.js';
 import { tokenLabel } from '../lib/insight.js';
 import { fmtInt } from '../lib/stats.js';
 
@@ -11,35 +11,39 @@ const pct = (x) => `${Math.round(x * 100)} %`;
 const sig = (z) => `${z >= 0 ? '+' : '−'}${Math.abs(z).toFixed(1)} σ`;
 const num2 = (x) => (Math.round(x * 100) / 100).toFixed(2);
 
-// The control: on or off, who sets the dose, the dose, and what the core reports of the reply.
-// `info`: the server's patch with its live control; `st`: the reply's readings; `onSet(change)`: asks the server for a
-// change of the control; `busy`: a change is on its way; `error`: why the last one was refused.
-export function DimmerCard({ info, st, live, onSet, busy, error }) {
-  const c = info.control;
-  // while the slider is held its own value is shown; the server is asked when it is let go
+// The control: on or off, mode, and dose (per chat when the engine applies steering, synced with the composer switch,
+// with zero POST /gaudium/patch calls). On read-only engines (`!info.apply.wired`), `onSet` edits the server's control.
+// `info`: the server's patch with its defaults; `st`: the reply's readings; `chatSteer`: this chat's `{enabled,mode,alpha}`;
+// `onChatSteer(change)`: updates this chat's copy; `running`: a reply is currently streaming in this chat.
+export function DimmerCard({ info, st, live, running, onSet, chatSteer, onChatSteer, busy, error }) {
+  const perChat = info.apply.wired && typeof onChatSteer === 'function';
+  const c = perChat ? resolveChatSteer(info, chatSteer) : info.control;
+  const applyChange = (change) => (perChat ? onChatSteer(change) : onSet(change));
+  // while the slider is held its own value is shown; the change applies when it is let go
   const [drag, setDrag] = useState(null);
   const dose = drag != null ? drag : c.mode === 'manual' ? c.alpha : info.rule.alpha;
   const us = coreUsPerToken(st);
-  const can = !!onSet && !busy;
+  const can = perChat ? true : (!!onSet && !busy);
   const trig = info.layers[info.trigger];
   return html`<section class=${cx('insight-card steer-card', !c.enabled && 'steer-bypass')}>
     <h3>${info.title}${live ? html`<span class="live-dot" title="following the reply"></span>` : null}
       <button class=${cx('steer-switch', c.enabled && 'on')} role="switch" aria-checked=${c.enabled} aria-label=${`${info.title}: on or off`} disabled=${!can}
-        onClick=${() => onSet({ enabled: !c.enabled })}><span>${c.enabled ? 'ON' : 'OFF'}</span><i></i></button></h3>
+        onClick=${() => applyChange({ enabled: !c.enabled })}><span>${c.enabled ? 'ON' : 'OFF'}</span><i></i></button></h3>
     <div class="insight-sub">patch <code>${info.name}</code>${info.what ? html` · ${info.what}` : null}</div>
     <div class="steer-row"><span class="steer-lbl">Control mode</span>
       <div class="seg-ctl steer-mode" role="radiogroup" aria-label="Who sets the dose">
-        <button role="radio" aria-checked=${c.mode === 'auto'} class=${cx(c.mode === 'auto' && 'on')} disabled=${!can} title="The rule on the NIC core sets the dose from the trigger layer's reading" onClick=${() => onSet({ mode: 'auto' })}>Auto (NIC logic)</button>
-        <button role="radio" aria-checked=${c.mode === 'manual'} class=${cx(c.mode === 'manual' && 'on')} disabled=${!can} title="The dose is the slider's" onClick=${() => onSet({ mode: 'manual', alpha: clampDose(dose, info.range) })}>Manual</button>
+        <button role="radio" aria-checked=${c.mode === 'auto'} class=${cx(c.mode === 'auto' && 'on')} disabled=${!can} title="The rule on the NIC core sets the dose from the trigger layer's reading" onClick=${() => applyChange({ mode: 'auto' })}>Auto (NIC logic)</button>
+        <button role="radio" aria-checked=${c.mode === 'manual'} class=${cx(c.mode === 'manual' && 'on')} disabled=${!can} title="The dose is the slider's" onClick=${() => applyChange({ mode: 'manual', alpha: clampDose(dose, info.range) })}>Manual</button>
       </div></div>
     <div class="steer-row"><label class="steer-lbl" for="steer-dose">Dimmer strength</label><span class="steer-dose">α = ${doseLabel(dose)}</span></div>
     <input id="steer-dose" class="steer-slider" type="range" min=${info.range[0]} max=${info.range[1]} step="0.05" value=${dose} disabled=${!can}
       aria-valuetext=${`alpha ${doseLabel(dose)}`}
       onInput=${(e) => setDrag(+e.target.value)}
-      onChange=${(e) => { const a = clampDose(+e.target.value, info.range); setDrag(null); onSet({ mode: 'manual', alpha: a }); }} />
+      onChange=${(e) => { const a = clampDose(+e.target.value, info.range); setDrag(null); applyChange({ mode: 'manual', alpha: a }); }} />
     <div class="steer-scale"><span>${doseLabel(info.range[0])}</span><span>${c.mode === 'auto' ? `the rule doses ${doseLabel(info.rule.alpha)} when the prompt reads above ${[trig, ...info.prompt].map((r) => num2(r.threshold) + (r.name ? ` (${r.name})` : '')).join(' or ')} at L${trig.layer}; moving the slider switches to Manual` : '0 leaves the row as it is, 1 takes the direction out'}</span><span>${doseLabel(info.range[1])}</span></div>
     <div class=${cx('steer-status', info.apply.wired ? 'ok' : 'warn')}>
       <b>${statusWord(c, st)}</b> · rule on NIC core ${info.core} → ${info.apply.wired ? `projected out of L${trig.layer}’s output, prompt and reply` : 'not applied to this model yet'}</div>
+    ${perChat ? html`<div class="insight-note steer-scope">Applies to this chat only.${running || live ? ' Changes take effect from the next message.' : ''}</div>` : null}
     ${info.apply.wired ? null : html`<div class="insight-note">${info.apply.why || 'This model’s decode step does not apply the dose.'} The readings, the rule and the doses below are real; the “after” numbers are what the dose would leave.</div>`}
     ${error ? html`<div class="err">${error}</div>` : null}
     <div class="steer-tiles">
@@ -169,9 +173,9 @@ export function TensionCard({ info, st, live }) {
 
 // The steering cards, in the order of the column. `offered`: the server's patch with its live control (null on a server
 // that no longer runs it: a saved reply's readings are still shown); `info`: the patch the readings are of.
-export function SteerCards({ offered, info, st, live, onSet, busy, error, view, onView, themeKey }) {
+export function SteerCards({ offered, info, st, live, running, onSet, chatSteer, onChatSteer, busy, error, view, onView, themeKey }) {
   return html`
-    ${offered ? html`<${DimmerCard} info=${offered} st=${st} live=${live} onSet=${onSet} busy=${busy} error=${error} />` : null}
+    ${offered ? html`<${DimmerCard} info=${offered} st=${st} live=${live} running=${running} onSet=${onSet} chatSteer=${chatSteer} onChatSteer=${onChatSteer} busy=${busy} error=${error} />` : null}
     <${VerdictCard} info=${info} st=${st} live=${live} />
     <${MapCard} info=${info} st=${st} live=${live} view=${view} onView=${onView} themeKey=${themeKey} />
     <${TensionCard} info=${info} st=${st} live=${live} />`;

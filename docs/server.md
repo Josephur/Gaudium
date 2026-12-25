@@ -57,7 +57,7 @@ models, drafters, media and active NIC services.
 
 | Method, path | Key needed | What it does |
 |---|---|---|
-| `GET /health` | never | `{"status":"ok"}` while the process serves |
+| `GET /health` | never | `{"status":"ok"}`, also while a model loads or loads again after a failed request. 503 with `"status":"error"` and `"reason":"card_closed"` once the card stays closed after a fault: the server has to be started again. 503 with `"status":"stopping"` while the server stops, with `"waited_s"`, `"limit_s"` and what it waits for: `"reason":"request_ending"` (a request or other work on the card), `"load_ending"` (the load of a model), `"card_closing"` (its worker closes the card) or `"stopping"` (the rest). Every other route then answers 503 |
 | `GET /v1/health` | with a key set | the same, under the API prefix |
 | `POST /v1/chat/completions`, `/chat/completions` | yes | chat completions (section 3) |
 | `POST /v1/chat/completions/control` | yes | `{"id": "<reply id>"}` stops that running reply (also one waiting for the card); `{"ok": true}` when it was running |
@@ -95,6 +95,38 @@ models, drafters, media and active NIC services.
 A request names its model with `model` (a served id). An unknown or missing name means the resident
 model, else the first one served. Only one model holds the card at a time: a request for another one
 waits in the card's turn queue while the server parks the resident model and loads the asked one.
+
+After a fault the worker process of a Direct model may stay and still hold the card. The server then
+logs its process id and state (`worker <pid> is still there`), never ends it, and starts no other one.
+With `--exit-on-card-fault` it also leaves only once that worker has.
+The log says `worker <pid> has left` once it has, however late.
+
+**Stopping the server.** Asked to stop (SIGTERM or SIGINT), the server ends only once its worker has
+closed the card and left, or after `--stop-limit` seconds (default 320). The log and `GET /health` say
+what it waits for. The limit counts from the signal and covers the whole wait, also for a request or a
+load that hangs. At its end the log names the worker process that is still there; the server leaves it
+alone and ends, at most 20 s later. A second signal does not shorten the wait. This matters because a
+service manager kills what is left: some as soon as the server itself has ended (systemd with `KillMode=mixed`; a
+container whose first process is the server), others after a time of their own (systemd by default,
+`TimeoutStopSec`). A worker killed with work under way can reset the card, or leave it unusable until
+it is reset by hand.
+
+Requests that wait for the card when the stop comes get the same 503 as new ones. Replies that run have
+15 s to finish (a third of `--stop-limit` where that is less); then they end at their next step, also
+while they still read their prompt, as if they had been cancelled. The client sees `"finish_reason":
+"cancelled"` with the text so far (Responses API: status `cancelled`; `/completion`: `"stop_type": "none"`).
+The Messages API has no such reason and says `end_turn`. A batch request that was cut runs again at the
+next start.
+
+Where the worker is still there at the end, the exit code is 0 whatever happened before, so that a service
+manager that restarts a failed server starts no second one beside it. Code 0 is therefore no proof that the card is free: look for
+"may still hold the card" or "still holds the card" in the log.
+
+Whatever starts the server, its own stop limit must be at least 30 s longer than `--stop-limit`. The
+packaged unit sets `TimeoutStopSec=360`. Where the limit cannot be raised, lower `--stop-limit` instead;
+a worker that needs longer is then killed. If the log says that the worker still holds the card at the
+end, look at that process before you start the server again: until it has left, a new one cannot open the
+card.
 
 ## 3. Chat completions
 
@@ -250,6 +282,7 @@ Extensions:
 | `reasoning_format` | `"none"` leaves the reasoning in `content`; otherwise it goes to `reasoning_content` |
 | `thinking_budget_tokens` | cap on the reasoning span; when it is reached the end of thinking is forced and the answer follows (also with `reasoning_format: "none"`, where the reasoning and the marker stay in the content). Sampling penalties count the kept reasoning and the marker in the answer as well; a `logit_bias` that bans a token of the marker, structured output and `n > 1` are refused with a budget (400) |
 | `chat_template_kwargs` | extra variables for the chat template (e.g. `{"enable_thinking": false}`) |
+| `gaudium_date` | the day, `"YYYY-MM-DD"`, that a chat template is told where it writes the date into the prompt (Muse Glimmer's does). Without it the template is told the current day in UTC, anew for each request, so a chat that goes on past midnight UTC is read again from its first tokens. A client that sends the same day for a whole chat keeps the reuse of its prompt; the Web UI does that with the browser's local day and takes a new one after 12 hours without a message. Anything that is no day is a 400. A template without a date takes nothing from it |
 | `gaudium_dfusion` | Set to `false` to skip both learning and the trained head for this request. An existing base drafter can still run. |
 | `gaudium_dfusion_category` | A configured [DFusion](dfusion.md) label, such as `code.rust`. Does not grant permission to use the prompt. |
 | `continue_final_message`, `add_generation_prompt` | continue the last assistant message instead of opening a new turn |
@@ -259,6 +292,7 @@ Extensions:
 | `gaudium_method` | the speculative method label the request expects (section 7.4); a 400 when the loaded engine runs another one for this request. `"0"` runs the request without speculation (the plain K = 0 decode) on a model with a drafter, where `selectable` lists it. `"default"` or empty: whatever it runs |
 | `coupled`, `draft_trunc` | sampled speculative decoding: drafts follow the verify's noise (default `true`); drafts truncated to the sampler's support (default `true`) |
 | `gaudium_return_tokens` | the reply's `gaudium.tokens` lists the generated token ids (exactness checks between runs) |
+| `ignore_eos` | [continue past end tokens](reference.md#continuing-past-end-tokens) when true. Defaults to false. Null means unset. Incompatible with structured output and enabled tools. |
 | `gaudium_loop_guard` | the repetition guard of this request (section 7.9): `false` turns it off, `true` turns it on, `{"repeats": R, "tokens": T}` sets its thresholds |
 | `gaudium_ghost` | streamed chunks carry the drafts of each speculative step (`ghost-drafts.md`) |
 | `gaudium_insight` | streamed chunks carry the NIC-core readouts of this request only, or the reason a step gives none (`unavailable`; `context-radar.md`, `mind-reader.md`, `steering.md`) |
@@ -337,7 +371,7 @@ Cumulative, in every streamed chunk and the final body:
 | `prompt_ms`, `prompt_per_second` | the engine's prefill time (its own clock, to the first token) |
 | `predicted_n`, `predicted_ms`, `predicted_per_second` | tokens generated so far (the first included), first token to the newest launch |
 | `launches`, `draft_n`, `draft_n_accepted` | decode launches, drafted and accepted tokens (absent for an engine without a launch feed) |
-| `shortlist_rows`, `full_rows` | Direct Qwen4, Direct Muse Glimmer and Direct loads of several lanes, final timings only: rows whose token came from the best scores the card lists (Qwen4: the top 64 of a sampled row; Glimmer: the best six of each 128th of the row, for greedy rows too), and rows the host read in full because the card makes no list, or the request or the row is outside what the list decides exactly (absent when neither happened) |
+| `shortlist_rows`, `full_rows` | The Direct engines, final timings only: rows whose token came from the best scores the card lists (Qwen4 on one lane: the top 64 of a row; all others: the best six of each 128th of the row), and rows the host read in full because the card makes no list, or the request or the row is outside what the list decides exactly (absent when neither happened) |
 
 ### 7.2 `gaudium`
 
@@ -373,11 +407,19 @@ or the position's sample), stops the step at the first draft that differs from i
 the next step from its own token. The stream equals the request's K = 0 stream. `gaudium_method: "0"`
 still runs it at K = 0. Qwen4 Direct with DFlash2 (one lane in process, or one or more lanes of a worker whose parent
 picks) keeps its drafter the same way: the request's picker picks each verified row in order and the
-block stops at the first draft that differs. A row is picked from the card's top-64 shortlist when
-the shortlist proves the whole row's pick and read in full otherwise (`shortlist_rows`, `full_rows`).
-The proof holds for greedy requests, and for sampled ones whose `top_k` is 64 at most, when the best
-admitted entries beat every token outside the shortlist after that token's largest possible penalty
-or bias. When the grammar admits no token outside the shortlist, nothing outside it is compared.
+block stops at the first draft that differs.
+
+The Direct engines pick such a token from a list of the row's best scores that the card makes, when
+the list proves the whole row's pick, and read the row in full otherwise (`shortlist_rows`,
+`full_rows`). The list also says how large a score it leaves out can be. Penalties and biases are
+applied to the listed tokens, and to that bound for a token they raise. A greedy pick is proven when
+the best admitted token beats the bound, a draw when the bound ends below everything the sampler
+weighs. A grammar is asked about the best tokens one by one; its mask over the whole vocabulary is
+built only where that does not decide. Requests for log probabilities read every row, and so do
+several Qwen4 lanes and Inkling 2 where the command pages have no room left for the program that
+makes the lists (Qwen4 says so when it loads). Several lanes of these two also read the one row
+behind a prompt in full.
+
 Direct Gemma 4 and Direct Muse Glimmer keep their drafters too, on one lane or several: they read the verify
 rows in order, hand each to the request's own picker (the server's, across a worker process's
 socket) and stop the block at the first draft that differs. A request on one Direct lane that asks
@@ -581,12 +623,30 @@ separate, opt-in engine feature: it ends a request with an error, and can nudge 
   `client`, or `/models/load`; `request`: a chat or another request that needed the model; `start`: the
   server's own start). The server log has the same in a line `loading model '...', asked by ...`.
 - `{"action": "setup"}` is the model screen's catalog. It is read from files and the configuration and, like the
-  other reads (`management`, `heads`, `context_limits`), never loads, stops or changes a model. Each
+  other reads (`management`, `heads`, `context_limits`, `load_options`), never loads, stops or changes a model. Each
   profile has `context` (what the entry is set to), `contextMax` (the largest total that can be asked for)
   and `modelMax` (the checkpoint's own limit for one conversation, null when it states none).
   `context_limits` also has `images`: the largest context up to which the model keeps its images, null
   where the largest one keeps them, and `images_reason`. The answer to `set_context` has a `notice` when
   the new size serves the model without the images it has now.
+- `{"action": "load_options", "id", "formats"?, "context"?}` describes what a Direct model can be loaded in, for the
+  choice given (default: what the entry loads now). `parts` lists the weights, the cache's keys and values, the
+  drafter, the drafter's format and the output layer; every format that some engine of Gaudium runs is always
+  among the `options`, and `note` says what the chosen weights cover. An option's `state` is `ok` (with `formats`, the whole choice it leads to, `entry`, the served
+  model that choice belongs to, and `also`, the other parts it changes), `later` (this family does not run it yet:
+  `why` and the `issue`) or `never` (it does not apply to this model, its file is not on this machine, or it does not fit:
+  `why`, with the numbers). An `ok` option has passed the checks of a server start. One with a `why` fits only
+  with a smaller context. `plan` has the `bytes` of card memory, or why the choice is `refused`; `limit` is what a
+  load may use. `untested` says that no card run of this combination is on record for the model's family. The table behind it is
+  `gaudium/src/engine/load_formats.rs`, and a host test holds it to those checks.
+- `{"action": "set_formats", "id", "formats", "context"?}` checks the choice, saves it in the model registry and
+  restarts the server with it, as `set_context` does (`set_context` and `select_head` take `formats` too, so all of it is
+  one restart). The choice replaces `--precision`, `--kv-cache`, `--draft-model` and `--draft-fp8` of that model before
+  anything is planned from them, so admission, the memory plan, the worker, `/props` and the names of kept
+  prompts follow it. A choice equal to the start's own options is not kept. A kept choice that can no longer be
+  loaded (a file is gone) is not swapped silently: the model starts with the options of the command line and its profile in
+  `setup` has the reason in `formatsLost`. A later change of only the context drops such a choice, because the
+  new context was not checked with it; the screen says so before the restart. Both actions need the rights of `set_context`.
 
 ### 8.1 Sharing the card with other jobs (`--card-queue`)
 

@@ -8,7 +8,7 @@
 //!
 //! A list takes 3.5 KB, a row of 200,000 scores 400 KB. A row runs on one core, 24 at a time.
 use crate::{
-    engine::direct_abi::{pin, space, Program, Sig},
+    engine::{graph_shared::softcap_bf16_keeping_top, direct_abi::{dense, pin, space, Program, Sig, TableKernel, TableKernels, TableTexts}, qwen4::direct::device::Lease},
     fp8::bf16_to_f32,
     logit_row::Near,
     sampler::{
@@ -16,17 +16,24 @@ use crate::{
         F_GREEDY, F_MINP, F_TOPP, NEG, NIT, PINF,
     },
 };
-use g2cf_exec::tpc::{
-    Element::Bf16,
-    IndexSpace, KernelSpec,
-    Operand::{self, Input, Output},
+use g2cf_exec::{
+    arena::Span,
+    packets::{dag::{Node, Operation}, PacketError},
+    runtime::dag::{DagSession, PreparedDag, ResidentBuffer},
+    tpc::{
+        Element::Bf16,
+        IndexSpace, KernelSpec,
+        Operand::{self, Input, Output},
+        Tensor,
+    },
 };
+use std::path::Path;
 
 pub(crate) const FILE: &str = "direct_row_list_gaudi2.o";
 pub(crate) const ROW_LIST_PIN: [u8; 48] = pin("338a10aadb4af5fb90d027481eef2210ec5ae24716c4a28079a162ef38ffe9e8b7a34d43f3ad05214d9e5b775a6beae0");
 /// The scores kept of each lane.
 const KEPT: usize = 6;
-const LANES: usize = 128;
+pub(crate) const LANES: usize = 128;
 /// The keys, their vectors, the largest key left out and the smallest key, 128 lanes each.
 const PLANES: usize = 2 * KEPT + 2;
 /// Bytes of a row's list on the card.
@@ -36,17 +43,29 @@ const FINITE: std::ops::RangeInclusive<i16> = -0x7F80..=0x7F7F;
 /// A list says little about a wider top-k: some lane then holds more than [`KEPT`] of its tokens.
 const WIDEST: i32 = 128;
 
+pub(crate) const OPS: &[Operand] = &[Input(Bf16), Output(Bf16)];
+
+/// Whether the kernel lists rows of `scores` scores.
+pub(crate) const fn lists(scores: u32) -> bool {
+    scores > 0 && scores.is_multiple_of(LANES as u32) && scores / (LANES as u32) <= i16::MAX as u32
+}
+
+/// The steps of a launch of `rows` rows.
+pub(crate) const fn steps(rows: u32) -> IndexSpace {
+    space([rows, 1, 1, 1, 1], [rows.div_ceil(24), 1, 1, 1, 1])
+}
+
 /// The launch for `T` rows of `V` scores.
 struct Shape<const V: u32, const T: u32>;
 
 impl<const V: u32, const T: u32> Shape<V, T> {
     // TODO(rusty-bends-overhaul): one point a row, whole vectors, and every row's list is a range of its own.
     const SPACE: IndexSpace = {
-        assert!(V > 0 && V.is_multiple_of(LANES as u32) && V / (LANES as u32) <= i16::MAX as u32);
-        space([T, 1, 1, 1, 1], [T.div_ceil(24), 1, 1, 1, 1])
+        assert!(lists(V));
+        steps(T)
     };
     const SIG: Sig = Sig {
-        ops: &[Input(Bf16), Output(Bf16)],
+        ops: OPS,
         dims: &[&[V, T], &[LANES as u32, PLANES as u32, T]],
         space: Self::SPACE,
         scalars: &[V / LANES as u32],
@@ -70,8 +89,147 @@ pub(crate) fn program<const V: u32, const T: u32>() -> Program {
 
 /// The operands of the launch for a number of rows known at run time: their kinds and shapes, and its scalars.
 pub(crate) fn operands(scores: u32, rows: u32) -> (Vec<(Operand, Vec<u32>)>, Vec<u32>) {
-    assert!(scores > 0 && scores.is_multiple_of(LANES as u32) && scores / (LANES as u32) <= i16::MAX as u32);
-    (vec![(Input(Bf16), vec![scores, rows]), (Output(Bf16), vec![LANES as u32, PLANES as u32, rows])], vec![scores / LANES as u32])
+    assert!(lists(scores));
+    (OPS.iter().copied().zip(shapes(scores, rows)).collect(), vec![scores / LANES as u32])
+}
+
+/// The kernel for engines whose other programs do not hold it.
+static KERNEL: [TableKernel; 1] = [TableKernel { file: FILE, pin: ROW_LIST_PIN, operands: OPS, scalars: 1, validate: checked }];
+
+// TODO(rusty-bends-overhaul): a launch reads whole rows of one size and writes the list of each to a range of its own.
+fn checked(args: &[Tensor], scalars: &[u32], space: &IndexSpace) -> Result<(), PacketError> {
+    let [rows, out] = args else { return Err(PacketError::Job) };
+    let (scores, count) = (rows.size[0], rows.size[1]);
+    if !lists(scores) || count == 0 || scalars != [scores / LANES as u32] || *space != steps(count) || rows.buffer.overlaps(out.buffer) {
+        return Err(PacketError::Job);
+    }
+    dense(rows, &[scores, count], 2)?;
+    dense(out, &[LANES as u32, PLANES as u32, count], 2)
+}
+
+/// Lists the rows a step left on the card when a request asks for them: a program of its own beside the steps,
+/// so that a step whose tokens the card names itself costs what it did.
+pub(crate) struct Lister {
+    launches: Vec<Listing>,
+    /// The launch that listed the rows of the last step, and the lists read of it with the row of the first one.
+    now: Option<(usize, usize, Vec<u8>)>,
+}
+
+/// The text of [`KERNEL`], for an engine that prepares its launches itself ([`prepared`]).
+pub(crate) fn texts(kernels: &Path) -> Result<TableTexts, Box<dyn std::error::Error>> {
+    TableTexts::load(&KERNEL, kernels)
+}
+
+/// The program that writes the lists of `rows` (of `scores` scores each, as [`Lister::build`] says) to `lists`.
+// TODO(rusty-bends-overhaul): it reads whole rows of `rows` alone and writes the first of `lists`, one list a row.
+pub(crate) fn prepared(session: &mut DagSession, table: &TableKernels<'_>, scores: u32, rows: Span, lists: Span) -> Result<PreparedDag, Box<dyn std::error::Error>> {
+    let count = u32::try_from(rows.bytes() / (2 * u64::from(scores)))?;
+    let ([own, out], words) = (shapes(scores, count), [scores / LANES as u32]);
+    let lists = lists.subspan(0, u64::from(count) * LIST_BYTES)?;
+    let program = session.prepare(|b| {
+        let launch = table.launch(b, 0, &[(rows, &own), (lists, &out)], &words, steps(count))?;
+        Ok(vec![Node { op: Operation::Tpc(launch), after: vec![] }])
+    })?;
+    if let Err(e) = session.verify_program(&program) {
+        session.release(program)?;
+        return Err(e.into());
+    }
+    Ok(program)
+}
+
+/// A program that lists the rows of one buffer, and where in `hbm` it leaves the lists.
+struct Listing {
+    program: PreparedDag,
+    hbm: ResidentBuffer,
+    lists: Span,
+}
+
+impl Lister {
+    /// `launches`: the allocation of the lists, the rows of `scores` scores each (whole vectors, what lies behind the
+    /// vocabulary finite), and where in that allocation their lists go ([`LIST_BYTES`] a row).
+    pub(crate) fn build(session: &mut DagSession, kernels: &Path, scores: u32, launches: &[(ResidentBuffer, Span, Span)]) -> Result<Self, Box<dyn std::error::Error>> {
+        if !lists(scores) {
+            return Err(format!("no lists of rows of {scores} scores").into());
+        }
+        let texts = texts(kernels)?;
+        let table = texts.stage(session)?;
+        let mut made = Vec::with_capacity(launches.len());
+        for &(hbm, rows, lists) in launches {
+            match prepared(session, &table, scores, rows, lists) {
+                Ok(program) => made.push(Listing { program, hbm, lists }),
+                Err(e) => {
+                    // TODO(rusty-bends-overhaul): a list of launches that is not whole leaves no program behind.
+                    made.into_iter().try_for_each(|l| session.release(l.program))?;
+                    return Err(e);
+                }
+            }
+        }
+        Ok(Self { launches: made, now: None })
+    }
+
+    /// None: every row is read.
+    pub(crate) fn none() -> Self {
+        Self { launches: vec![], now: None }
+    }
+
+    /// The launch that lists the rows from address `at` on, `count` at least, among launches made for `rows`.
+    pub(crate) fn of(rows: &[Span], at: Span) -> Option<usize> {
+        rows.iter().position(|r| r.address() == at.address() && r.bytes() >= at.bytes())
+    }
+
+    /// The buffers of `rows` that need a launch: each address once, with the most rows it has.
+    // TODO(rusty-bends-overhaul): every buffer of `rows` starts where one of these does and is no longer.
+    pub(crate) fn distinct(rows: impl IntoIterator<Item = Span>) -> Vec<Span> {
+        let mut all: Vec<Span> = Vec::new();
+        for r in rows {
+            match all.iter_mut().find(|a| a.address() == r.address()) {
+                Some(a) if a.bytes() < r.bytes() => *a = r,
+                Some(_) => {}
+                None => all.push(r),
+            }
+        }
+        all
+    }
+
+    /// A step wrote new rows: no list made before is one of theirs.
+    pub(crate) fn stale(&mut self) {
+        self.now = None;
+    }
+
+    /// The list of row `row` of launch `i`, whose rows a step wrote after the last [`Self::stale`]. They are listed
+    /// once, and read `together` at a time. `lease`: the card's grant, looked at before a program runs.
+    // TODO(rusty-bends-overhaul): a list is one of the rows the last step wrote, and no program runs without the grant.
+    pub(crate) fn row(&mut self, session: &mut DagSession, lease: &Lease, i: usize, row: usize, together: usize) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let at = self.launches.get(i).ok_or("no program lists these rows")?;
+        if self.now.as_ref().is_none_or(|n| n.0 != i) {
+            lease.before_program()?;
+            session.run(&at.program)?;
+            self.now = Some((i, 0, vec![]));
+        }
+        let (_, first, read) = self.now.as_mut().ok_or("no lists")?;
+        if !(*first..*first + read.len() / LIST_BYTES as usize).contains(&row) {
+            *first = row / together.max(1) * together.max(1);
+            let part = at.lists.subspan(*first as u64 * LIST_BYTES, together.max(1) as u64 * LIST_BYTES)?;
+            session.audit_sobs()?;
+            *read = session.download_range(at.hbm, part.address() - at.hbm.address(), part.bytes())?;
+        }
+        Ok(of_row(read, row - *first)?.to_vec())
+    }
+
+    /// The lists of all rows of launch `i` as they are now.
+    pub(crate) fn all(&mut self, session: &mut DagSession, lease: &Lease, i: usize) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        self.stale();
+        let at = self.launches.get(i).ok_or("no program lists these rows")?;
+        lease.before_program()?;
+        session.run(&at.program)?;
+        session.audit_sobs()?;
+        Ok(session.download_range(at.hbm, at.lists.address() - at.hbm.address(), at.lists.bytes())?)
+    }
+}
+
+/// The shapes of a launch's rows and lists.
+fn shapes(scores: u32, rows: u32) -> [Vec<u32>; 2] {
+    [vec![scores, rows], vec![LANES as u32, PLANES as u32, rows]]
 }
 
 /// The list of row `row` among the lists of one launch.
@@ -89,13 +247,9 @@ pub(crate) fn serves(sampled: Option<&DevSampleParams>) -> bool {
 /// `Ok(None)`: the list does not decide it, or the row holds a score that is no finite number.
 // TODO(rusty-bends-overhaul): a token only where the whole row gives the same one: it, and every token its draw weighs, lie above the largest score left out.
 pub(crate) fn pick(list: &[u8], vocab: usize, sampled: Option<&DevSampleParams>, seq_pos: u32) -> Result<Option<u32>, String> {
-    let words = list.as_chunks::<2>().0.as_chunks::<LANES>().0;
-    let words: &[[[u8; 2]; LANES]; PLANES] = words.try_into().map_err(|_| format!("a list of {} bytes", list.len()))?;
-    if list.len() as u64 != LIST_BYTES {
-        return Err(format!("a list of {} bytes", list.len()));
-    }
+    let words = planes(list)?;
     let plane = |p: usize| words[p].map(i16::from_le_bytes);
-    if plane(0).iter().any(|k| k > FINITE.end()) || plane(PLANES - 1).iter().any(|k| k < FINITE.start()) {
+    if !finite(words) {
         return Ok(None);
     }
     let bound = plane(PLANES - 2).into_iter().fold(i16::MIN, i16::max);
@@ -104,7 +258,7 @@ pub(crate) fn pick(list: &[u8], vocab: usize, sampled: Option<&DevSampleParams>,
         let at = plane(KEPT + k);
         let above = plane(k).into_iter().enumerate().filter(|e| e.1 > bound);
         let before = near.len();
-        near.extend(above.map(|(lane, key)| (key, i32::from(at[lane]) * LANES as i32 + lane as i32)));
+        near.extend(above.map(|(lane, key)| (key, token(at[lane], lane))));
         // a lane's keys fall from place to place
         if near.len() == before {
             break;
@@ -112,12 +266,107 @@ pub(crate) fn pick(list: &[u8], vocab: usize, sampled: Option<&DevSampleParams>,
     }
     near.retain(|e| (e.1 as usize) < vocab);
     let Some(dev) = sampled else {
-        // the first token of the largest score
-        return Ok(near.into_iter().max_by_key(|e| (e.0, -e.1)).map(|e| e.1 as u32));
+        // the first token of the largest score, whatever the sign of a zero
+        let first = near.into_iter().reduce(|a, b| if score(b.0) > score(a.0) || score(b.0) == score(a.0) && b.1 < a.1 { b } else { a });
+        return Ok(first.filter(|e| score(e.0) > score(bound)).map(|e| e.1 as u32));
     };
-    let Some(largest) = near.iter().map(|e| e.0).max().filter(|_| supported(dev)) else {
+    Ok(drawn(near, bound, vocab, dev, seq_pos).map(|t| t as u32))
+}
+
+/// The planes of a list ([`PLANES`]).
+fn planes(list: &[u8]) -> Result<&[[[u8; 2]; LANES]; PLANES], String> {
+    let words = list.as_chunks::<2>().0.as_chunks::<LANES>().0;
+    let words = words.try_into().ok().filter(|_| list.len() as u64 == LIST_BYTES);
+    words.ok_or_else(|| format!("a list of {} bytes", list.len()))
+}
+
+/// Whether every score of the row is a finite number.
+fn finite(words: &[[[u8; 2]; LANES]; PLANES]) -> bool {
+    let plane = |p: usize| words[p].map(i16::from_le_bytes);
+    plane(0).iter().all(|k| k <= FINITE.end()) && plane(PLANES - 1).iter().all(|k| k >= FINITE.start())
+}
+
+fn token(vector: i16, lane: usize) -> i32 {
+    i32::from(vector) * LANES as i32 + lane as i32
+}
+
+/// All a list says of its row: the listed tokens, their scores, and the key of the largest score each lane
+/// leaves out (`i16::MIN`: none). None: the row holds a score that is no finite number.
+// TODO(rusty-bends-overhaul): every token of the vocabulary is listed with its score or has at most its lane's bound.
+pub(crate) fn part(list: &[u8], vocab: usize) -> Result<Option<(Vec<i32>, Vec<u16>, [i16; LANES])>, String> {
+    let words = planes(list)?;
+    if !finite(words) {
         return Ok(None);
-    };
+    }
+    let (mut ids, mut bits) = (Vec::with_capacity(LANES * KEPT), Vec::with_capacity(LANES * KEPT));
+    for (keys, at) in words[..KEPT].iter().zip(&words[KEPT..]) {
+        for (lane, (&key, &at)) in keys.iter().zip(at).enumerate() {
+            let (key, id) = (i16::from_le_bytes(key), token(i16::from_le_bytes(at), lane));
+            // (a lane of few tokens leaves places empty)
+            if key != i16::MIN && (id as usize) < vocab {
+                ids.push(id);
+                bits.push(bits_of(key));
+            }
+        }
+    }
+    Ok(Some((ids, bits, words[PLANES - 2].map(i16::from_le_bytes))))
+}
+
+/// The list of a row as the host reads it where the model caps its scores behind the card's list of them
+/// ([`softcap_bf16_keeping_top`]) and has scores for the first `scored` tokens alone. None: a score that is no
+/// finite number, or a list that does not hold the largest one.
+///
+/// Neither the cap nor the step below the capped top lets a smaller score pass a larger one, so what a lane
+/// leaves out is still below what it lists, and at most its capped bound.
+// TODO(rusty-bends-overhaul): every token below `scored` is listed with its score of the capped row, or that is at most its lane's bound.
+pub(crate) fn capped(list: &[u8], scored: usize, cap: f32) -> Result<Option<Vec<u8>>, String> {
+    let words = planes(list)?;
+    if !finite(words) {
+        return Ok(None);
+    }
+    let mut out = words.map(|p| p.map(i16::from_le_bytes));
+    for lane in 0..LANES {
+        let mut kept = 0;
+        for k in 0..KEPT {
+            let (key, at) = (out[k][lane], out[KEPT + k][lane]);
+            (out[k][lane], out[KEPT + k][lane]) = (i16::MIN, 0);
+            if key != i16::MIN && (token(at, lane) as usize) < scored {
+                (out[kept][lane], out[KEPT + kept][lane]) = (key, at);
+                kept += 1;
+            }
+        }
+        // (what is not scored has the lowest score there is)
+        out[PLANES - 2][lane] = out[PLANES - 2][lane].max(*FINITE.start());
+    }
+    let largest = |planes: &[[i16; LANES]]| planes.iter().flatten().copied().fold(i16::MIN, i16::max);
+    let (top, left) = (largest(&out[..1]), largest(&out[PLANES - 2..PLANES - 1]));
+    if top == i16::MIN || score(left) > score(top) {
+        return Ok(None);
+    }
+    let mut keys: Vec<u16> = vec![bits_of(top)];
+    keys.extend(out[..KEPT].iter().chain([&out[PLANES - 2]]).flatten().map(|&k| bits_of(k.max(*FINITE.start()))));
+    softcap_bf16_keeping_top(&mut keys, cap);
+    let mut keys = keys.into_iter().skip(1).map(key_of);
+    for (p, plane) in out.iter_mut().enumerate().filter(|e| e.0 < KEPT || e.0 == PLANES - 2) {
+        for key in plane {
+            let new = keys.next().ok_or("a list without its keys")?;
+            // (an empty place stays one)
+            if p == PLANES - 2 || *key != i16::MIN {
+                *key = new;
+            }
+        }
+    }
+    Ok(Some(out.iter().flatten().flat_map(|w| w.to_le_bytes()).collect()))
+}
+
+/// The score below which the sampler weighs nothing, behind the largest key of its row.
+pub(crate) fn window(largest: i16, dev: &DevSampleParams) -> f32 {
+    val_of_key(key_ceil(score(largest) - dev.f[1]))
+}
+
+/// The draw at `seq_pos` from `near`, every token whose key is above `bound`, where these decide it.
+pub(crate) fn drawn(mut near: Vec<(i16, i32)>, bound: i16, vocab: usize, dev: &DevSampleParams, seq_pos: u32) -> Option<i32> {
+    let largest = near.iter().map(|e| e.0).max().filter(|_| supported(dev))?;
     let mut tail = bound;
     let top_k = dev.i[0] as usize;
     if (1..=near.len()).contains(&top_k) {
@@ -126,24 +375,29 @@ pub(crate) fn pick(list: &[u8], vocab: usize, sampled: Option<&DevSampleParams>,
         let last = near[top_k - 1].0;
         tail = near[top_k..].iter().map(|e| e.0).filter(|&k| k < last).fold(bound, i16::max);
         near.retain(|e| e.0 >= last);
-    } else if val_of_key(key_ceil(score(largest) - dev.f[1])) <= score(bound) {
+    } else if window(largest, dev) <= score(bound) {
         // the sampler's window reaches below the bound, and fewer than top-k tokens lie above it
-        return Ok(None);
+        return None;
     }
     let (bits, ids): (Vec<u16>, Vec<i32>) = near.into_iter().map(|(k, id)| (bits_of(k), id)).unzip();
-    Ok(match sample_entries(&ids, &bits, score(tail), bits_of(tail), vocab, dev, seq_pos) {
-        ShortlistOutcome::Exact(drawn) => Some(drawn.token as u32),
+    match sample_entries(&ids, &bits, score(tail), bits_of(tail), vocab, dev, seq_pos) {
+        ShortlistOutcome::Exact(drawn) => Some(drawn.token as i32),
         ShortlistOutcome::NonFinite | ShortlistOutcome::Fallback(_) => None,
-    })
+    }
 }
 
 /// The BF16 bits of a key of the kernel: the bits as an integer, whose low 15 are turned when the sign is set.
-fn bits_of(key: i16) -> u16 {
+pub(crate) fn bits_of(key: i16) -> u16 {
     (if key < 0 { key ^ i16::MAX } else { key }) as u16
 }
 
+/// The key of a score, given by its BF16 bits ([`bits_of`]).
+pub(crate) fn key_of(bits: u16) -> i16 {
+    (if bits >> 15 == 1 { bits ^ 0x7FFF } else { bits }) as i16
+}
+
 /// The score of a key; an empty place is below every score.
-fn score(key: i16) -> f32 {
+pub(crate) fn score(key: i16) -> f32 {
     if key == i16::MIN {
         f32::NEG_INFINITY
     } else {
@@ -290,7 +544,7 @@ pub(crate) fn list_of(row: &[u16]) -> Vec<u8> {
     assert!(row.len().is_multiple_of(LANES));
     let mut words = vec![0i16; LANES * PLANES];
     for lane in 0..LANES {
-        let mut keys: Vec<(i16, i16)> = row.iter().skip(lane).step_by(LANES).enumerate().map(|(v, &b)| (if b >> 15 == 1 { b ^ 0x7FFF } else { b } as i16, v as i16)).collect();
+        let mut keys: Vec<(i16, i16)> = row.iter().skip(lane).step_by(LANES).enumerate().map(|(v, &b)| (key_of(b), v as i16)).collect();
         words[(PLANES - 1) * LANES + lane] = keys.iter().map(|k| k.0).min().unwrap();
         // among equal scores any may be the one left out: here the later one stays
         keys.sort_by_key(|&(k, v)| std::cmp::Reverse((k, v)));
@@ -333,6 +587,57 @@ mod tests {
     fn padded(mut row: Vec<u16>) -> Vec<u16> {
         row.resize(row.len().next_multiple_of(LANES), f32_to_bf16_rne(-1000.0));
         row
+    }
+
+    /// A row whose scores the host caps gives the same tokens from its list, changed as the row is.
+    #[test]
+    fn the_list_of_a_capped_row_is_the_row_capped() {
+        let (mut decided, mut tried, mut unlisted) = (0, 0, 0);
+        // (narrow rows: the cap makes ties; the last ones of a row are not scored, some of them its largest)
+        for (seed, spread, cap) in [(1, 12.0, 30.0), (2, 60.0, 10.0), (3, 200.0, 5.0), (4, 30.0, 0.0), (5, 0.001, 30.0)] {
+            let (scored, vocab) = (20_011, 20_100);
+            let mut raw = padded(row(seed, vocab, spread));
+            for (i, x) in raw.iter_mut().enumerate().skip(scored) {
+                *x = f32_to_bf16_rne(if i % 3 == 0 { 90.0 } else { -3.0 });
+            }
+            let mut whole = raw[..scored].to_vec();
+            softcap_bf16_keeping_top(&mut whole, cap);
+            whole.resize(vocab, 0xff7f);
+            let Some(list) = capped(&list_of(&raw), scored, cap).unwrap() else {
+                unlisted += 1;
+                continue;
+            };
+            let (ids, bits, left) = part(&list, vocab).unwrap().unwrap();
+            assert!(ids.iter().zip(&bits).all(|(&id, &b)| whole[id as usize] == b));
+            for (id, &b) in whole.iter().enumerate().filter(|e| !ids.contains(&(e.0 as i32))) {
+                assert!(key_of(b) <= left[id % LANES], "token {id}");
+            }
+            let best = pick(&list, vocab, None, 0).unwrap();
+            let top = whole.iter().map(|&b| bf16_to_f32(b)).fold(f32::MIN, f32::max);
+            assert!(best.is_none_or(|t| t as usize == whole.iter().position(|&b| bf16_to_f32(b) == top).unwrap()));
+            for (i, dev) in settings(seed, vocab).iter().enumerate() {
+                tried += 1;
+                if let Some(t) = pick(&list, vocab, Some(dev), i as u32).unwrap() {
+                    decided += 1;
+                    assert_eq!(t as usize, sample_row(&whole, dev, 0, i as u32, true).token, "{seed} {dev:?}");
+                }
+            }
+        }
+        assert!(decided * 3 > tried && unlisted < 2, "{decided} of {tried}, {unlisted} rows without");
+        // zeros of both signs are one score, and the first of them is the row's
+        for signs in [[0x8000, 0x0000], [0x0000, 0x8000]] {
+            let mut zeros = vec![f32_to_bf16_rne(-1.0); 20 * LANES];
+            zeros[..2].copy_from_slice(&signs);
+            let list = capped(&list_of(&zeros), zeros.len(), 30.0).unwrap().unwrap();
+            assert_eq!([&list_of(&zeros), &list].map(|l| pick(l, zeros.len(), None, 0).unwrap()), [Some(0); 2]);
+            // one lane full of zeros leaves some out: the first may be among them
+            (0..20).for_each(|v| zeros[v * LANES] = 0x8000);
+            zeros[LANES] = 0;
+            assert_eq!(pick(&list_of(&zeros), zeros.len(), None, 0), Ok(None));
+        }
+        let mut bad = padded(row(9, 5_000, 10.0));
+        bad[77] = 0x7fc0;
+        assert_eq!(capped(&list_of(&bad), 5_000, 30.0), Ok(None));
     }
 
     fn check(row: &[u16], dev: &DevSampleParams, pos: u32) -> bool {

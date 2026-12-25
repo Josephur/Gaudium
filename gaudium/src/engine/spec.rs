@@ -35,6 +35,7 @@
 
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
+use crate::engine::direct_lanes::LanePace;
 use crate::tree::{choose_shape, make_shape, TreeCost, TreeShape, TreeStats};
 
 #[path = "spec_dfusion.rs"]
@@ -482,9 +483,58 @@ pub struct SharedWidth {
     /// Steps by rows a lane whose first launches, which also load them, are still due.
     loaded: BTreeMap<usize, usize>,
     row_ms: Option<f64>,
+    /// Milliseconds of all steps so far.
+    clock: f64,
+    /// Whether drafts pay, for a lane that writes alone and for several.
+    pays: [Pays; 2],
+}
+
+/// Whether the drafts of some lanes give more tokens a millisecond than steps of one row of each. The
+/// clock and the tokens the lanes kept decide; the tokens are the same either way.
+#[derive(Debug, Clone, Default)]
+struct Pays {
+    /// Rounds with drafts since they were taken up, [`SharedWidth::WINDOW`] at most, and what one of them
+    /// was worth in steps of one row: the mean, and how far one is from it (squared).
+    rounds: u32,
+    gain: f64,
+    spread: f64,
+    /// Milliseconds of such a round.
+    ms: f64,
+    /// The next wait for a trial, in longest ones (0: the first, [`SharedWidth::FIRST`]).
+    wait: f64,
+    paused: Option<Pause>,
+}
+
+/// Lanes that may draft and do not.
+#[derive(Debug, Clone)]
+struct Pause {
+    /// When the drafts stopped, and how long until they are tried again: for the same requests, and when
+    /// all of those are gone.
+    since: f64,
+    wait: f64,
+    others: f64,
+    /// The lanes that wrote then and have the same request still.
+    of: BTreeSet<usize>,
+}
+
+impl Pays {
+    /// The most a round may be worth by what was seen.
+    fn most(&self) -> f64 {
+        self.gain + 2. * (self.spread / f64::from(self.rounds.max(1))).sqrt()
+    }
 }
 
 impl SharedWidth {
+    /// The step of one row that a lane which writes alone has to itself: its rows in [`Self::observe`].
+    pub const OWN_ROW: usize = 0;
+    /// Rounds with drafts that say what one is worth now.
+    const WINDOW: u32 = 32;
+    /// How much more a round has to be worth than a step of one row for that one's time to be believed
+    /// when it is out of date.
+    const CLEAR: f64 = 1.25;
+    /// The first wait, in longest ones. Each trial in a row that finds the same makes the next twice as long.
+    /// The first tokens of a reply say little about the others, and one request little about the next.
+    const FIRST: f64 = 0.25;
     /// Rows in use must differ this much (as a sum of squares) before they say what one costs.
     const SPREAD: f64 = 18.0;
     /// The first launches of a step, one on either side of the caches, are not timed.
@@ -507,6 +557,81 @@ impl SharedWidth {
     fn mean(&self, rows: usize) -> (f64, f64, f64) {
         let (n, used, ms) = self.times(rows).fold((0., 0., 0.), |(n, u, m), (used, ms, w)| (n + w, u + w * used, m + w * ms));
         (n, used / n.max(1.), ms / n.max(1.))
+    }
+
+    /// What a step of `plain` rows ([`Self::OWN_ROW`] or 1) takes `lanes` lanes, and whether that is out
+    /// of date. `None`: it was not timed yet.
+    fn plain_ms(&self, plain: usize, lanes: usize) -> Option<(f64, bool)> {
+        let (n, used, ms) = self.mean(plain);
+        let fresh = n >= WidthPolicy::MIN_TIMED as f64;
+        let (n, used, ms) = if fresh {
+            (n, used, ms)
+        } else {
+            let all = self.taken.range((plain, 0)..(plain + 1, 0)).filter_map(|&(rows, used)| Some((used as f64, self.cost.measured.get(&Self::key(rows, used))?)));
+            let (n, used, ms) = all.fold((0., 0., 0.), |(n, u, m), (used, &(ms, k))| (n + k as f64, u + k as f64 * used, m + k as f64 * ms));
+            (n, used / n.max(1.), ms / n.max(1.))
+        };
+        (n >= WidthPolicy::MIN_TIMED as f64).then(|| ((ms + self.row_ms.unwrap_or(0.) * (lanes as f64 - used)).max(1e-3), !fresh))
+    }
+
+    /// Lane `lane` starts to write for another request.
+    pub fn begins(&mut self, lane: usize) {
+        self.pays.iter_mut().filter_map(|p| p.paused.as_mut()).for_each(|p| {
+            p.of.remove(&lane);
+        });
+    }
+
+    /// Whether `lanes` that may draft do so in their next step; else each has one row, in a step of
+    /// `plain` rows. Drafts stop where they are clearly worth less than those steps by the time and the
+    /// tokens of the last rounds, and are tried again: soon at first and for other requests, in the end as
+    /// often as [`LanePace`] tries a slower way.
+    // TODO(rusty-bends-overhaul): drafts that stopped are tried again after a bounded time, and once they
+    // are taken up they stay for `LanePace::TRIAL` rounds at least.
+    pub fn drafts(&mut self, plain: usize, lanes: &[usize]) -> bool {
+        let Some((_, old)) = self.plain_ms(plain, lanes.len()) else { return false };
+        let way = &mut self.pays[usize::from(lanes.len() > 1)];
+        if let Some(pause) = &way.paused {
+            let same = lanes.iter().any(|lane| pause.of.contains(lane));
+            if self.clock - pause.since < if same { pause.wait } else { pause.others } {
+                return false;
+            }
+            *way = Pays { wait: if same { way.wait } else { 0. }, ..Pays::default() };
+            return true;
+        }
+        if way.rounds < LanePace::TRIAL {
+            return true;
+        }
+        if old && way.gain < Self::CLEAR {
+            return false;
+        }
+        if way.most() >= 1. {
+            return true;
+        }
+        // (a trial loses what its rounds are worth less, and a round without drafts, behind which the
+        // drafters start again)
+        let lost = way.ms * (1. + (1. - way.gain) * f64::from(LanePace::TRIAL));
+        // (drafts that paid for long are no trial that failed)
+        let wait = if way.rounds < Self::WINDOW { way.wait.max(Self::FIRST) } else { Self::FIRST };
+        way.wait = (2. * wait).min(1.);
+        let longest = lost * LanePace::PAYS;
+        way.paused = Some(Pause { since: self.clock, wait: wait * longest, others: Self::FIRST * longest, of: lanes.iter().copied().collect() });
+        false
+    }
+
+    /// `lanes` lanes took a round of `rows` rows with drafts, which gave `tokens` tokens a lane in `ms`
+    /// milliseconds. `plain`: as for [`Self::drafts`]. (Before [`Self::observe`] of the same round.)
+    pub fn drafted(&mut self, (plain, lanes): (usize, usize), rows: usize, tokens: f64, ms: f64) {
+        let Some((one, _)) = self.plain_ms(plain, lanes) else { return };
+        if self.loaded.get(&rows).is_none_or(|&n| n < Self::LOADS) || ms <= 0. {
+            return;
+        }
+        let way = &mut self.pays[usize::from(lanes > 1)];
+        way.rounds = (way.rounds + 1).min(Self::WINDOW);
+        let part = 1. / f64::from(way.rounds);
+        let off = tokens * one / ms - way.gain;
+        way.gain += part * off;
+        way.spread = (1. - part) * (way.spread + part * off * off);
+        way.ms += part * (ms - way.ms);
     }
 
     /// The step to take of `options`, by its rows a lane, and the rows in use of each of `lanes`. A
@@ -555,6 +680,7 @@ impl SharedWidth {
     /// A round of steps of `rows` rows a lane, `used` of all of them in use, its drafts among it, took
     /// `ms`.
     pub fn observe(&mut self, rows: usize, used: usize, ms: f64) {
+        self.clock += ms;
         let loads = self.loaded.entry(rows).or_default();
         if *loads < Self::LOADS {
             *loads += 1;
@@ -5280,6 +5406,77 @@ mod tests {
             w.observe(2, 8, ms(2, 8));
         }
         assert_eq!(w.choose(&[2, 4], &lanes), Some((4, vec![4; 4])));
+    }
+
+    /// Drafts stop where they give less than steps of one row, and come back where they give more.
+    #[test]
+    fn lanes_draft_while_that_gives_more_tokens_a_millisecond() {
+        // a step of one row, and a round of two rows with its drafters, by the lanes that write
+        let ms = |rows: usize, lanes: usize| if rows == 2 { 25. + 2. * lanes as f64 } else { 25. + lanes as f64 };
+        // tokens a lane of a round: more or less than what makes both ways equal
+        let equal = |lanes| ms(2, lanes) / ms(1, lanes);
+        let run = |w: &mut SharedWidth, (plain, lanes): (usize, usize), worth: f64, steps: usize| -> (usize, f64) {
+            let (mut rounds, mut lost) = (0, 0.);
+            let mut before = true;
+            for i in 0..steps {
+                let drafts = w.drafts(plain, &(0..lanes).collect::<Vec<_>>());
+                let (rows, took) = if drafts { (2, ms(2, lanes)) } else { (plain, ms(1, lanes)) };
+                if drafts {
+                    // (the round behind a step without drafts has none to verify)
+                    let tokens = if before { equal(lanes) * worth * [0.8, 1.2][i % 2] } else { 1. };
+                    if before {
+                        w.drafted((plain, lanes), rows, tokens, took);
+                    }
+                    lost += took * (1. - tokens / equal(lanes));
+                    rounds += 1;
+                }
+                w.observe(rows, if drafts { 2 * lanes } else { lanes }, took);
+                before = drafts;
+            }
+            (rounds, lost / (steps as f64 * ms(1, lanes)))
+        };
+        for at in [(1, 32), (1, 8), (1, 1), (SharedWidth::OWN_ROW, 1)] {
+            let mut w = SharedWidth::default();
+            // code: only the steps that time the plain one
+            let timed = SharedWidth::LOADS + WidthPolicy::MIN_TIMED;
+            assert_eq!(run(&mut w, at, 1.3, 2000).0, 2000 - timed, "{at:?}");
+            // prose: a trial now and then, which costs a fiftieth
+            run(&mut w, at, 0.8, 200);
+            let (rounds, lost) = run(&mut w, at, 0.8, 20_000);
+            assert!((LanePace::TRIAL as usize..2000).contains(&rounds) && lost < 0.025, "{at:?}: {rounds} rounds, {lost}");
+            // code again: the next trial finds it
+            assert!(w.pays[usize::from(at.1 > 1)].paused.is_some() || run(&mut w, at, 0.8, 60).0 < 60);
+            run(&mut w, at, 1.3, 1000);
+            assert_eq!(run(&mut w, at, 1.3, 1000).0, 1000, "{at:?}");
+        }
+        // what is worth the same stays as it is, but for the plain step's time, which is taken again
+        // now and then
+        let mut w = SharedWidth::default();
+        run(&mut w, (1, 8), 1.02, 100);
+        let (rounds, _) = run(&mut w, (1, 8), 1.02, 5000);
+        assert!((4900..5000).contains(&rounds), "{rounds}");
+        // other requests end a pause early, as soon as none of those it was made for writes
+        let mut w = SharedWidth::default();
+        let all: Vec<usize> = (0..8).collect();
+        run(&mut w, (1, 8), 0.5, 100);
+        w.clock += 1e9;
+        run(&mut w, (1, 8), 0.5, 20);
+        w.clock += 1e9;
+        run(&mut w, (1, 8), 0.5, 20);
+        // (three trials in a row that failed: the longest wait)
+        let Some(Pause { since, wait, others, .. }) = w.pays[1].paused.clone() else { panic!("drafts that are worth half go on") };
+        assert!((others / wait - SharedWidth::FIRST).abs() < 1e-9);
+        w.clock = since + 1.2 * others;
+        (0..7).for_each(|lane| w.begins(lane));
+        assert!(!w.drafts(1, &all) && w.clone().drafts(1, &all[..7]));
+        w.begins(7);
+        assert!(w.clone().drafts(1, &all));
+        w.clock = since + 0.8 * others;
+        assert!(!w.drafts(1, &all));
+        // a lane alone and several are weighed apart
+        run(&mut w, (1, 8), 0.5, 100);
+        run(&mut w, (1, 1), 1.3, 100);
+        assert!(w.pays[1].paused.is_some() && w.pays[0].paused.is_none());
     }
 
     #[test]

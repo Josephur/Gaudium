@@ -212,10 +212,44 @@ pub(crate) fn f32_tiles(m: u32, k: u32, n: u32, layout: BLayout, tile: [u32; 2],
     Ok(out)
 }
 
+/// The router's scores of `m` rows in f32, which stay so until the experts are picked: A `[m][k]`,
+/// the weight B `[k][n]`, C `[m][n]`, dense. A tile takes 512 rows, which read the weight once.
+// TODO(rusty-bends-overhaul): each row is one reduction over the whole K and one store, and does not
+// depend on the rows beside it: every lane, step and prompt tile picks the same experts.
+pub(crate) fn router_scores(m: u32, k: u32, n: u32, spans: [Span; 3]) -> Result<Vec<Operation>, LayoutError> {
+    let bytes = |rows: u32, columns: u32, size: u64| u64::from(rows) * u64::from(columns) * size;
+    if spans.map(|s| s.bytes()) != [bytes(m, k, 2), bytes(k, n, 2), bytes(m, n, 4)] {
+        return Err(LayoutError::Capacity);
+    }
+    Ok(f32_tiles(m, k, n, BLayout::Kn, [512, n], spans)?.into_iter().map(Operation::Fp32).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use g2cf_exec::arena::Arena;
+    use g2cf_mme_desc::Input;
+
+    /// The scores of every width of a step, a lane and a prompt tile: one f32 result per row and expert,
+    /// each row once, by tiles of up to 512 rows.
+    #[test]
+    fn the_routers_scores_cover_every_row_once() {
+        for m in [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048] {
+            let [a, b, c] = f32_spans(m, 2048, 256);
+            let ops = router_scores(m, 2048, 256, [a, b, c]).unwrap_or_else(|e| panic!("{m} rows: {e:?}"));
+            assert_eq!(ops.len() as u32, m.div_ceil(512));
+            let mut row = 0;
+            for op in &ops {
+                let Operation::Fp32(g) = op else { panic!("{m} rows: not f32") };
+                let [rows, k, n] = g.dimensions();
+                assert_eq!((g.tile_count(), k, n, g.input()), (1, 2048, 256, Input::Bf16));
+                assert_eq!(g.matrix_spans().map(|s| s.0), [a.address() + row * 4096, b.address(), c.address() + row * 1024]);
+                row += u64::from(rows);
+            }
+            assert_eq!(row, u64::from(m));
+            assert!(router_scores(m, 2048, 256, [a, b, c.subspan(0, c.bytes() / 2).unwrap()]).is_err(), "BF16 scores");
+        }
+    }
 
     /// One tile each, in order, every row and column once and without a hole.
     #[test]

@@ -39,7 +39,7 @@ shape.
 
 ## What works today, and what does not
 
-**Applied on Gemma 4 (Direct and stock), Muse Glimmer (Direct), Qwen 3 / 3.5 / 3.6 (Direct), Qwen 4 MoE (Direct, one lane), and Inkling 2 (Direct)** (`insight.steer.apply.wired: true` in `/props`): the projection runs on the output rows
+**Applied on Gemma 4 (Direct and stock), Muse Glimmer (Direct), Qwen 3 / 3.5 / 3.6 (Direct), Qwen 4 MoE (Direct), and Inkling 2 (Direct)** (`insight.steer.apply.wired: true` in `/props`): the projection runs on the output rows
 of the patch's trigger layer (on Inkling 2, the trigger application `0..n_apps` of the looped trunk; on Qwen 4 MoE, the 4-stream `8,192`-wide hyper-connection residual `L<l>_R_out`), in the prefill and in every decode step, with a fixed dose (mode `manual`) or the
 dose the rule sets from the prompt's end (mode `auto`: its last token, or the one a prompt reading names). Every lane (`--parallel N`, where supported) has a dose of its
 own, so concurrent requests with different controls each get the tokens they get alone, and a drafter
@@ -438,16 +438,33 @@ prompt boundary before them.
 The reply's token texts come in `gaudium_insight.tokens` as for the mind reader. With steering off the frames
 still come (mode `off`, dose 0): the readings are the baseline.
 
+On Direct engines, per-token steering readout frames are not emitted over the NIC patcher core (the
+projection itself runs on the card). When a request asks for `"gaudium_insight": true` on a Direct load
+without other NIC readouts (`--context-radar`, `--mind-reader`, or `--observatory`), the stream sends
+`"unavailable"` with the reason; when any of those other readouts are active, the stream carries their
+readings and omits per-token steering records.
+
 `--generate` prints a summary per request (the prompt's reading and the dose the reply begins with, then the
 reply's readings), and with `GAUDIUM_RADAR_DUMP=1` one `STEER-ROW` line per token.
 
 ## What the Web UI shows, and how each number is made
 
-The cards are in the insights column (Settings: "Enable model insights"), from `ui/js/lib/steer.js`.
+A per-chat **Steering** on/off switch appears in the chat composer beside **Thinking** whenever the server
+runs `--steer`, without needing the insights column open. For models whose `/props` reports
+`insight.steer.enabled` and `apply.wired`, the chat keeps its own `{ enabled, mode, alpha }` — starting
+from the server's mode and strength with steering **off by default**, clamped to the active model's
+`alpha_range` — and sends it on each request as `gaudium_steer`. Neither the composer switch nor the
+Dimmer card calls `POST /gaudium/patch` on a wired model, so no admin key is needed and other chats and
+API clients stay untouched; changes made while a reply streams take effect from the next message. On a
+model without a patch or on a read-only engine the switch is shown disabled with the server's reason and
+`gaudium_steer` is omitted (including after a mid-chat model switch); on a server without `--steer` the
+switch is hidden.
+
+The Dimmer and readout cards are in the insights column (Settings: "Enable model insights"), from `ui/js/lib/steer.js`.
 
 | Shown | Made from |
 |---|---|
-| On / off, Auto (NIC logic) / Manual, the dose slider | `insight.steer.control`; a change is a `POST /gaudium/patch`, and moving the slider selects Manual. The slider's ends are `alpha_range` |
+| On / off, Auto (NIC logic) / Manual, the dose slider | Per chat (`conv.steer`, sent via `gaudium_steer`, synced with the composer switch) when `apply.wired` is true; on read-only engines (`apply.wired: false`), edits `insight.steer.control` via `POST /gaudium/patch`. Moving the slider selects Manual; its ends are `alpha_range` |
 | Patch name, patch layers | `name`, `layers` |
 | NIC time per token | the sum of `core_us` over the reply's frames by the tokens they cover |
 | Rules fired | `fired_all` / `rows_all` of the newest frame |
@@ -468,8 +485,11 @@ shown with those.
 
 ## Limits
 
-- **Gemma 4, text prompts.** A prompt with images or audio is refused while steering is on for it; the other
-  families read and report without applying.
+- **Stock Gemma 4, text prompts.** On the stock Gemma 4 engine, a prompt with images or audio is refused
+  while steering is on for it, and the other stock families read and report without applying. On Direct
+  engines (Gemma 4, Muse Glimmer, Qwen 3 / 3.5 / 3.6, Qwen 4 MoE, and Inkling 2), multimodal prompts
+  (images and audio where the model supports them) are steered and answered normally, with prefix-cache
+  entries keyed by both the steering dose and media marks.
 - **One layer is projected.** A patch of several layers has all of them read, and the trigger layer projected.
 - **Mode `auto` decides once, at the prompt's end.** The per-token rule on the core (ramp, hold,
   release, a rule that arms in the middle of a reply) is computed and shown and does not change the dose: the
@@ -918,7 +938,7 @@ refusal and judge rates, which still count every reply that has text.
 
 ## What remains
 
-1. The other engine families (`steer::apply_status_for`) and multi-lane Qwen 4 Direct.
-2. Prompts with images or audio.
+1. Applying the projection on the remaining stock graph families (`steer::apply_status_for`).
+2. Prompts with images or audio on the stock Gemma 4 engine (Direct engines already steer them).
 3. A dose that follows the reply token by token (the rule's ramp, hold and release), as a fixed function of
    the request.

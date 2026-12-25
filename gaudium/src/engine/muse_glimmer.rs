@@ -242,10 +242,11 @@ pub fn required_text_weights(spec: &ModelSpec) -> Result<Vec<String>, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn glimmer_15_spec() -> ModelSpec {
+    /// The `config.json` of the checkpoint.
+    pub(crate) fn glimmer_15_config() -> String {
         let mut layer_types = Vec::new();
         let mut rope_thetas = Vec::new();
         for l in 0..52 {
@@ -257,7 +258,7 @@ mod tests {
                 rope_thetas.push("500000.0");
             }
         }
-        let json = format!(
+        format!(
             r#"{{
                 "architectures": ["MuseGlimmerForConditionalGeneration"],
                 "dtype": "bfloat16",
@@ -313,8 +314,11 @@ mod tests {
             }}"#,
             rope_thetas.join(","),
             layer_types.join(","),
-        );
-        ModelSpec::from_config_json(&json).unwrap()
+        )
+    }
+
+    fn glimmer_15_spec() -> ModelSpec {
+        ModelSpec::from_config_json(&glimmer_15_config()).unwrap()
     }
 
     #[test]

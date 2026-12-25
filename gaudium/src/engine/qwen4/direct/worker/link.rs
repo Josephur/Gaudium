@@ -1,6 +1,6 @@
 //! Private, same-build Unix socket protocol. No listener or disk payloads.
 //! No native layout, addresses or handles cross the process boundary.
-use crate::engine::direct_wait::Wait;
+use crate::engine::{direct_row_list, direct_wait::Wait};
 use crate::engine::insight::direct::link as shared;
 use crate::engine::qwen3::{park_tier::ParkReport, prefix_cache::PrefixStats};
 use crate::nic::insight::{InsightTap, Item};
@@ -34,6 +34,8 @@ pub(super) const OPEN_QUEUED: u8 = 16;
 pub(super) const OBSERVATION: u8 = 20;
 pub(super) const SHORTLIST: u8 = 21;
 pub(super) const NEED_ROW: u8 = 22;
+/// The card's list of a row's best scores ([`direct_row_list`]) in place of the row.
+pub(super) const LIST: u8 = 33;
 const MAX_TEXT: usize = 16 * 1024;
 pub(super) const VOCAB: usize = 248_320;
 pub(super) fn bad(why: &str) -> io::Error {
@@ -97,6 +99,19 @@ impl Link {
     }
     pub(super) fn shutdown(&self) {
         let _ = self.read.get_ref().shutdown(Shutdown::Both);
+    }
+    /// The next code of the worker `child`, which was `asked` to close or closes. Ends without one as soon as it
+    /// has left or told an error, or after the longest wait.
+    pub(super) fn last_word(&mut self, child: &mut std::process::Child, asked: std::time::Instant) -> io::Result<u8> {
+        use crate::engine::direct_left::{closes, left_or_told};
+        let fd = std::os::fd::AsRawFd::as_raw_fd(self.read.get_ref());
+        while self.read.buffer().is_empty() && !crate::signals::wait_readable(fd, 20) {
+            // (what it wrote before it left is still read)
+            if left_or_told(child) && !crate::signals::wait_readable(fd, 0) || asked.elapsed() >= closes(asked) {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+        }
+        self.code()
     }
     pub(super) fn flush(&mut self) -> io::Result<()> {
         self.write.flush()
@@ -321,8 +336,8 @@ impl Link {
             // the request's own picker: penalties, bias and grammar, committed only on a proof
             let input = u32::try_from(pos).map_err(|_| bad("invalid Direct shortlist position"))?;
             let mut nonfinite = false;
-            let proven = picker.pick_proven(p, |counts, mask| {
-                Ok(match pick_adjusted(p, vocab, &row, counts, mask, input + 1, input) {
+            let proven = picker.pick_proven(p, |counts, gate| {
+                Ok(match pick_adjusted(p, vocab, &row, counts, gate, input + 1, input)? {
                     Proof::Token(id) => Some(id),
                     Proof::NeedRow => None,
                     Proof::NonFinite => {
@@ -385,6 +400,18 @@ impl Link {
         self.send(predicted as u64)?;
         row.write_wire(&mut self.write)?;
         self.flush()
+    }
+    pub(super) fn list(&mut self, predicted: i32, list: &[u8]) -> io::Result<()> {
+        if list.len() as u64 != direct_row_list::LIST_BYTES {
+            return Err(bad("short Direct row list"));
+        }
+        self.tag(LIST)?;
+        self.send(predicted as u64)?;
+        self.write.write_all(list)?;
+        self.flush()
+    }
+    pub(super) fn recv_list(&mut self) -> io::Result<[u8; direct_row_list::LIST_BYTES as usize]> {
+        self.word()
     }
     pub(super) fn recv_shortlist(
         &mut self,

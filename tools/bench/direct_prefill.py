@@ -14,7 +14,7 @@ import time
 from bisect import bisect_left
 from pathlib import Path
 
-from needle import digest, post, read_json
+from needle import DAY, digest, post, read_json
 
 
 SIZES = (8192, 32768, 131072, 262144)
@@ -167,7 +167,7 @@ def measure(stream, n, screen):
 
 def run(base, model, n, insight, previous, slack):
     def message(text):
-        return dict(model=model, max_tokens=REPLY, chat_template_kwargs={"enable_thinking": False},
+        return dict(model=model, max_tokens=REPLY, chat_template_kwargs={"enable_thinking": False, "current_date": DAY},
                     messages=[dict(role="user", content=text)])
 
     def count(text):

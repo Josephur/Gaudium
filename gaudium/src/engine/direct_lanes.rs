@@ -14,7 +14,7 @@ use crate::{
     engine::{
         direct_batch_pick::{pick_alone, HostRows, Lane, Picks, Stopped, NOT_FINITE, NO_PICK},
         direct_batch_worker::{BatchLaneAdmit, BatchLaneStepResult},
-        direct_close::{located, Failed},
+        direct_close::{located, reading, Failed},
         direct_files::{Fetch, Files},
         direct_hbm::{is_no_room, no_room},
         direct_host::{Copies, HostSide},
@@ -22,7 +22,7 @@ use crate::{
         insight::direct::lanes::{LaneEvent, Stepped},
         lane_reuse::{Kept, LaneReuse, Shelves},
         lane_slices::{micros_since, Slice, SliceDriver, SlicedLanes, Turn},
-        qwen3::{host_tier::Share, park_tier::ParkReport, prefix_cache::{ImageId, PrefixStats}, KV_CHUNK},
+        qwen3::{host_tier::Share, park_tier::ParkReport, prefix_cache::{ImageId, PrefixStats, Reuse}, KV_CHUNK},
         EngineConfig, GenParams,
     },
     live_profile::{part, Phase},
@@ -125,7 +125,15 @@ pub(super) fn lanes_config(
         let mid = (low + high) / 2;
         if fits(mid * KV_CHUNK, false, 0) { low = mid } else { high = mid }
     }
-    let least = if low == 0 { "no context fits that many lanes".into() } else {
+    let least = if low == 0 {
+        // TODO(rusty-bends-overhaul): the smallest context is one that does not fit, and what is missing is
+        // what its plan takes beyond the card.
+        let missing = match plan(&with(KV_CHUNK, false, 0)) {
+            Ok(n) => format!("they need {:.2} GiB, {:.2} more than a load may take", gib(n), gib(n.saturating_sub(card))),
+            Err(e) => e,
+        };
+        format!("no context fits that many lanes: at the smallest, {KV_CHUNK} positions, {missing}")
+    } else {
         let ctx = low * KV_CHUNK;
         format!("the largest context that fits is {ctx} positions a lane ({} in total)", ctx * cfg.lanes)
     };
@@ -728,8 +736,8 @@ pub(super) struct LanePace {
 
 impl LanePace {
     /// Steps of a trial, and how many times what it is to lose must have been spent before it.
-    const TRIAL: u32 = 8;
-    const PAYS: f64 = 50.0;
+    pub(super) const TRIAL: u32 = 8;
+    pub(super) const PAYS: f64 = 50.0;
     /// The longest wait for a trial of a way whose time stays the same, in first waits.
     const PATIENCE: f64 = 8.0;
     /// Steps the usual time of a lane's own step is taken over.
@@ -1036,8 +1044,12 @@ pub(super) trait LaneEngine {
     fn argmax_batch(&mut self) -> Result<Vec<u32>> {
         Err("this engine names no largest tokens".into())
     }
-    /// The lists of the best scores of those rows, one a lane ([`direct_row_list`]), for the largest
-    /// tokens and the draws. `None`: the card makes none, and [`Self::argmax_batch`] has the largest tokens.
+    /// Whether [`Self::argmax_batch`] has the largest tokens; else they come from the lists.
+    fn names_largest(&self) -> bool {
+        true
+    }
+    /// The lists of the best scores of those rows, one a lane ([`direct_row_list`]), for the draws and the
+    /// parent's picks, and for the largest tokens where the card does not name them. `None`: the card makes none.
     fn row_lists(&mut self) -> Result<Option<Vec<u8>>> {
         Ok(None)
     }
@@ -1190,17 +1202,22 @@ impl<E: LaneEngine> LaneCard<'_, E> {
         // (never skipped by prefix reuse) so we can read its unsteered residual row.
         // Gate `wanted` BEFORE `bring`/`begin` so a cached prefix past `vrow` (e.g. `back > 0`)
         // never triggers a wasted host restore or stale reuse stats.
-        let wanted = pre.lane.params.cache_prompt
-            && self
-                .engine
+        let kind = pre.lane.params.reuse().only_if(
+            self.engine
                 .auto_probe_row(lane)
-                .is_none_or(|vrow| reuse.expected(lane, &prompt, &marks, true) <= vrow);
-        shelve(self.engine, reuse, lane, &prompt, &marks, wanted, &mut pre.lane.park)?;
+                .is_none_or(|vrow| reuse.expected(lane, &prompt, &marks, true) <= vrow),
+        );
+        // TODO(rusty-bends-overhaul): a prompt that is read ahead moves no lane's prompt to a shelf, and
+        // goes on from nothing but what a lane or a shelf holds.
+        let wanted = kind.keeps();
+        if kind != Reuse::Ahead {
+            shelve(self.engine, reuse, lane, &prompt, &marks, wanted, &mut pre.lane.park)?;
+        }
         if reuse.has_host() {
             self.engine.copies(&mut |copier| reuse.bring(lane, &prompt, &marks, wanted, copier))?;
         }
         let brought = reuse.has_brought(lane);
-        let start = reuse.begin(lane, &prompt, &marks, wanted)?;
+        let start = reuse.begin(lane, &prompt, &marks, kind)?;
         if self.engine.auto_probe_row(lane).is_some_and(|vrow| start.rows > vrow) {
             reuse.forget(lane);
             self.engine.tell(begins(lane, &pre.lane, 0, 0));
@@ -1269,7 +1286,8 @@ impl<E: LaneEngine> SlicedLanes for LaneCard<'_, E> {
         let base = pre.done;
         self.engine.tell(LaneEvent::Runs);
         self.engine.tell(LaneEvent::Stages { lane: Some(lane) });
-        let stride = self.pace.stride(base, !self.table.batch().is_empty());
+        // (a prompt that is read ahead gives way behind every tile)
+        let stride = self.pace.stride(base, pre.lane.params.read_ahead || !self.table.batch().is_empty());
         let reach = base + TILES_AT_ONCE * pre.tile;
         self.before(lane, reach, None).map_err(|e| self.told(format_args!("lane {lane} old prompt"), e))?;
         let from = self.position(lane, base);
@@ -1278,7 +1296,7 @@ impl<E: LaneEngine> SlicedLanes for LaneCard<'_, E> {
         pre.done = self
             .engine
             .prompt_tile(lane, &pre.lane.prompt[..pre.rows], base, stride, keep)
-            .map_err(|e| self.told(format_args!("lane {lane} prompt tile at {base}"), e))?;
+            .map_err(|e| self.told(format_args!("lane {lane} prompt tile at {base}"), reading(pre.rows.min(reach), e)))?;
         if pre.done <= base || pre.done > pre.rows.min(reach) {
             return Err(format!("lane {lane} read a tile from row {base} to {} of {}", pre.done, pre.rows));
         }
@@ -1547,7 +1565,7 @@ impl LaneLoop {
     fn fetch(&self, engine: &impl LaneEngine, lane: usize, st: &ServerLane) -> Option<Fetch> {
         let (files, reuse) = (self.files.as_ref()?, self.tiles.as_ref()?.reuse.as_ref()?);
         let rows = engine.tiled_rows(st.prompt.len());
-        if rows == 0 || !st.params.cache_prompt {
+        if rows == 0 || !st.params.reuse().keeps() {
             return None;
         }
         let (prompt, marks) = (ids(&st.prompt[..rows]), engine.marks(lane));
@@ -1571,7 +1589,7 @@ impl LaneLoop {
             return Ok(false);
         }
         let (prompt, marks, bytes) = (ids(&st.prompt[..rows]), engine.marks(lane), self.slice);
-        let wanted = st.params.cache_prompt
+        let wanted = st.params.reuse().keeps()
             && engine
                 .auto_probe_row(lane)
                 .is_none_or(|vrow| reuse.expected(lane, &prompt, &marks, true) <= vrow);
@@ -1736,6 +1754,11 @@ impl LaneLoop {
                 engine.lane_fault()?;
                 refused.push((admit.lane, why));
                 continue;
+            }
+            if st.params.reuse() == Reuse::Asked {
+                if let Some(r) = self.tiles.as_mut().and_then(|t| t.reuse.as_mut()) {
+                    r.drop_ahead(&ids(&st.prompt));
+                }
             }
             let fetch = self.fetch(engine, admit.lane, &st);
             self.waiting.push((admit.lane, st, fetch));
@@ -2009,9 +2032,8 @@ impl LaneLoop {
                     stopped = Some(Stopped::Refused(NOT_FINITE));
                     break;
                 }
-                let vocab = engine.vocab();
-                let list = engine.verified_list(lane, row)?;
-                let token = match pick_alone(lane, st, at, greedy, vocab, host, list.as_deref(), || engine.verified_row(lane, row).map_err(|e| e.to_string()))? {
+                let (vocab, card) = (engine.vocab(), std::cell::RefCell::new(&mut *engine));
+                let token = match pick_alone(lane, st, at, greedy, vocab, host, || card.borrow_mut().verified_list(lane, row).map_err(|e| e.to_string()), || card.borrow_mut().verified_row(lane, row).map_err(|e| e.to_string()))? {
                     Ok(token) => token,
                     Err(why) => {
                         stopped = Some(why);
@@ -2109,14 +2131,18 @@ impl LaneLoop {
         let max_ctx = engine.max_ctx();
         let [stride, vocab] = engine.vocab();
         let mut picked = vec![0i32; self.slots.len()];
-        let lists = if picks.lists() { engine.row_lists()? } else { None };
-        let decided = lists.map(|lists| picks.listed(&lists, vocab, &mut picked)).transpose()?;
+        let named = engine.names_largest();
+        let lists = if picks.lists(named) { engine.row_lists()? } else { None };
+        let from_lists = lists.map(|lists| picks.listed(&lists, vocab, named, host, &mut picked)).transpose()?.unwrap_or_default();
         // TODO(rusty-bends-overhaul): every token the host takes from a row is counted once, by how it came.
-        let listed = decided.into_iter().flatten().map(|lane| (lane, 0));
+        let listed = from_lists.decided.into_iter().map(|lane| (lane, 0));
         for (lane, way) in listed.chain(picks.rows().map(|lane| (lane, 1))) {
             if let Some(st) = &mut self.slots[lane] {
                 st.rows[way] += 1;
             }
+        }
+        for (lane, why) in from_lists.stopped {
+            self.stop_lane(engine, lane, why, dones, refused)?;
         }
         if !picks.greedy.is_empty() {
             let argmax = engine.argmax_batch()?;
@@ -2868,6 +2894,9 @@ mod tests {
             }
             let n = self.scores;
             Ok(if n == 0 || self.blind { (0..self.lanes).map(|lane| self.own(lane, self.readers.rows[lane].len(), self.picks[lane])).collect() } else { self.score_rows().map(|row| crate::logit_row::largest(&row[..n])).collect() })
+        }
+        fn names_largest(&self) -> bool {
+            !self.lists
         }
         fn row_lists(&mut self) -> Result<Option<Vec<u8>>> {
             Ok(self.lists.then(|| self.score_rows().flat_map(|row| crate::engine::direct_row_list::list_of(&row)).collect()))
@@ -3772,6 +3801,38 @@ mod tests {
         assert_eq!(lanes.busy(), 0);
     }
 
+    /// The same end ID in two requests sharing a step only stops the one that opted in.
+    #[test]
+    fn ignore_eos_is_per_lane_even_inside_a_verified_block() {
+        let prompt = admit(0, 41, 2, 24).prompt;
+        let want = alone(1, &prompt, 24);
+        for end in [0, 2] {
+            let stop = want[end];
+            let first = want.iter().position(|&t| t == stop).unwrap();
+            for drafts in [0, 3] {
+                let mut card = MockCard { drafts, whole: true, together: 2, ..MockCard::new(2, 4096, true) };
+                let mut lanes = LaneLoop::new(&card);
+                lanes.eos_ids = vec![stop as u32];
+                let mut long = ask(0, &prompt, 24, false);
+                long.params.stop_on_eos = false;
+                let short = ask(1, &prompt, 24, false);
+                let mut reports = lanes.step(&mut card, vec![long, short], &[], Default::default()).unwrap().dones;
+                for _ in 0..64 {
+                    if reports.len() == 2 {
+                        break;
+                    }
+                    reports.extend(lanes.step(&mut card, vec![], &[], Default::default()).unwrap().dones);
+                }
+                reports.sort_by_key(|r| r.0);
+                let [(0, a), (1, b)] = &reports[..] else { panic!("two completed lanes") };
+                assert_eq!(a.generated_tokens, want);
+                assert_eq!(b.generated_tokens, want[..=first]);
+                assert!(!a.stopped_by_eos && b.stopped_by_eos);
+                assert_eq!(a.draft_accepted > 0, drafts > 0);
+            }
+        }
+    }
+
     /// A step's drafts are shown once to a request that asks: when the engine says so, or else behind the
     /// step. An engine that has none yet keeps the loop from showing what the step read instead.
     #[test]
@@ -3808,7 +3869,7 @@ mod tests {
         lanes.step(&mut card, vec![admit(0, 40, 2, 60), asking], &[], Default::default()).unwrap();
         let (mut done, mut right) = (false, 0);
         while !done {
-            let r = lanes.step(&mut card, vec![], &[], HostRows { mask: 0, link: Some(&mut child) }).unwrap();
+            let r = lanes.step(&mut card, vec![], &[], HostRows { link: Some(&mut child), ..HostRows::default() }).unwrap();
             let tokens: Vec<i32> = r.tokens.iter().filter(|t| t.0 == 1).map(|t| t.1).collect();
             if let Some(&(_, n)) = r.drafted.iter().find(|&&(lane, n)| lane == 1 && n > 0) {
                 assert_eq!((parent.code().unwrap(), parent.recv_u64().unwrap()), (LANE_DRAFTS, 1));
@@ -4305,6 +4366,110 @@ mod tests {
         }
     }
 
+    /// Turns of several chats in one order, each once as they are and once with every next turn read ahead,
+    /// to its end or until a request comes: the replies are those of a lone cold request both times. A read
+    /// leaves every other chat the rows it had to go on from, and its own no fewer; and where no chat is
+    /// edited (one that went on from more rows has more to lose then) no turn goes on from fewer. A turn that
+    /// may not go on from rows read ahead, as one that is steered now, goes on from nothing no request brought.
+    #[test]
+    fn a_turn_read_ahead_changes_no_reply_and_costs_no_chat_its_rows() {
+        const LANES: usize = 2;
+        const CHATS: usize = 5;
+        let ids = |len, salt| prompt_of(len, salt).into_iter().map(|t| t as i32).collect::<Vec<i32>>();
+        let turns = |seed: u64, read_ahead: bool, edited: bool, steered: bool, host: bool, shelves| {
+            let mut card = MockCard { kept: 3, whole: true, shelves, ..MockCard::new(LANES, 40_960, true) };
+            let hosts = if host { card.hosts(1 << 30) } else { None };
+            card.pace = Duration::from_millis(2);
+            let mut lanes = LaneLoop::new(&card).with_host(hosts);
+            let mut dice = seed;
+            let mut roll = |n: u64| {
+                dice = dice.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(0x1405_7B7E_F767_814F);
+                (dice >> 33) % n
+            };
+            let mut openings: Vec<Vec<i32>> = (0..CHATS).map(|c| ids(3_000 + 1_300 * c, c as u32 + 1)).collect();
+            let (mut said, mut blocks): (Vec<(u64, Vec<i32>, Vec<i32>)>, _) = (Vec::new(), 0);
+            for turn in 0..70u32 {
+                let [c, lane] = [CHATS, LANES].map(|n| roll(n as u64) as usize);
+                let [edits, back, more, n, reply, stop, saves] = [8, 3_000, 400, 6, 1_500, 12, 3].map(&mut roll);
+                let mut prompt = openings[c].clone();
+                if edited && edits == 0 {
+                    prompt.truncate(prompt.len().saturating_sub(back as usize).max(1));
+                }
+                prompt.extend(ids(20 + more as usize, 100 + turn));
+                // (a short one may end in the call that brings it)
+                let mut a = ask(lane, &prompt, 1 + n, true);
+                a.params.asked_only = steered && more % 4 == 0;
+                let asked_only = a.params.asked_only;
+                let ended = lanes.step(&mut card, vec![a], &[], Default::default()).unwrap().dones.pop();
+                let got = ended.map_or_else(|| finish(&mut lanes, &mut card, lane), |d| d.1);
+                if asked_only {
+                    let brought = said.iter().map(|(_, _, p)| p.iter().zip(&prompt).take_while(|(a, b)| a == b).count() as u64).max();
+                    assert!(got.reused_tokens <= brought.unwrap_or(0), "turn {turn}: {} rows, and requests brought {brought:?}", got.reused_tokens);
+                }
+                said.push((got.reused_tokens, got.generated_tokens.clone(), prompt.clone()));
+                // (once for each lane, so that nothing is left to save)
+                for _ in 0..if saves > 0 { LANES } else { 0 } {
+                    lanes.idle(&mut card, &mut || false).unwrap();
+                }
+                // (the template sends the end of the prompt back in another form)
+                prompt.truncate(prompt.len() - 7);
+                prompt.extend(ids(60 + reply as usize, 300 + turn));
+                prompt.truncate(30_000);
+                if read_ahead {
+                    let facts = |lanes: &LaneLoop| {
+                        let s = lanes.prefix_stats().unwrap();
+                        (s.requests, s.hits, s.host.map(|h| { let c = h.get().0; (c.entries, c.held_bytes, c.saves, c.restores, c.evictions) }))
+                    };
+                    openings[c] = prompt.clone();
+                    // (rows each chat's next turn has in either lane)
+                    let offers = |lanes: &LaneLoop| {
+                        let reuse = lanes.tiles.as_ref().unwrap().reuse.as_ref().unwrap();
+                        openings.iter().map(|o| [0, 1].map(|lane| reuse.expected(lane, o, &[], true))).collect::<Vec<_>>()
+                    };
+                    let (before, had) = (facts(&lanes), offers(&lanes));
+                    let mut a = ask(lane, &prompt, 1, true);
+                    a.params.read_ahead = true;
+                    let (mut admits, mut at) = (vec![a], 0);
+                    for step in 0.. {
+                        let cancels = [lane];
+                        let r = lanes.step(&mut card, std::mem::take(&mut admits), if step == stop { &cancels } else { &[] }, Default::default()).unwrap();
+                        if let Some((_, [rows, reused])) = r.read {
+                            assert!(rows - at.max(reused) <= 512, "a block of {} rows", rows - at.max(reused));
+                            (at, blocks) = (rows, blocks + 1);
+                        }
+                        if !r.dones.is_empty() {
+                            break;
+                        }
+                    }
+                    if saves > 1 {
+                        lanes.idle(&mut card, &mut || false).unwrap();
+                    }
+                    // (more, where a save of another chat came to its end meanwhile)
+                    for (chat, (has, had)) in offers(&lanes).into_iter().zip(had).enumerate() {
+                        assert!(has[0] >= had[0] && has[1] >= had[1] && (has == had || host || chat == c), "turn {turn}: chat {chat} has {has:?} rows, not {had:?}, behind a read for {c}");
+                    }
+                    if saves > 0 {
+                        assert_eq!(facts(&lanes), before, "turn {turn}");
+                    }
+                }
+                openings[c] = prompt;
+            }
+            (said, blocks)
+        };
+        // (the last two orders once lost a chat to the shelf an old turn of another one took)
+        for (seed, i) in (0..8).map(|i| (5, i)).chain([(11, 2), (13, 2), (5, 8), (7, 11), (9, 15)]) {
+            let (host, shelves, edited, steered) = (i & 1 > 0, if i & 2 > 0 { (2, 32_768) } else { (0, 0) }, i & 4 > 0, i & 8 > 0);
+            let ((plain, _), (ahead, blocks)) = (turns(seed, false, edited, steered, host, shelves), turns(seed, true, edited, steered, host, shelves));
+            let mut more = 0;
+            for (i, (p, a)) in plain.iter().zip(&ahead).enumerate() {
+                assert!(p.2 == a.2 && p.1 == a.1 && p.1 == alone(1, &p.2, p.1.len() as u64), "turn {i}");
+                assert!(a.0 >= p.0 || edited || steered, "seed {seed}, turn {i}: {} rows instead of {} (host memory: {host}, {shelves:?})", a.0, p.0);
+                more += a.0.saturating_sub(p.0);
+            }
+            assert!(blocks > 60 && more > 8_000, "{blocks} blocks read ahead, {more} rows more to go on from");
+        }
+    }
+
     /// A request waits only for what it writes over of the chat its lane held: the first chunk of rows. One
     /// position the chat can do without makes room for the request's own. The rest is saved behind its first token, between the steps of the lanes, and the chat
     /// comes back whole, with a step of the others between two slices.
@@ -4739,6 +4904,40 @@ mod tests {
         }
     }
 
+    /// The drive hangs while a chat is saved from host memory: the end of the lanes waits a moment for it.
+    #[test]
+    fn a_drive_that_hangs_does_not_hold_up_the_end_of_the_lanes() {
+        use crate::prompt_store::{at_once, Stall};
+        for n in [1, 3] {
+            let dir = std::env::temp_dir().join(format!("gaudium-lane-end-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let there = |saving: bool| std::fs::read_dir(&dir).unwrap().flatten().any(|f| {
+                let name = f.file_name().into_string().unwrap();
+                if saving { name.starts_with(".saving") && !name.ends_with("speed") && f.metadata().is_ok_and(|m| m.len() > 0) } else { name.ends_with(".prompt") }
+            });
+            let (mut card, mut lanes) = on_disk(n, &dir);
+            let stall = lanes.files.as_mut().unwrap().stall_saves(Duration::from_millis(50));
+            *stall.lock().unwrap() = Stall { from: 1, each: Stall::HANGS };
+            let chat: Vec<i32> = prompt_of(12_345, 2).into_iter().map(|t| t as i32).collect();
+            lanes.step(&mut card, vec![ask(0, &chat, 2, true)], &[], Default::default()).unwrap();
+            finish(&mut lanes, &mut card, 0);
+            lanes.idle(&mut card, &mut || false).unwrap();
+            while !there(true) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let files = lanes.files.take();
+            at_once(move || drop(files));
+            assert!(!there(false), "{n} lanes");
+            // (the thread ends when the drive goes on, with a whole file or none)
+            *stall.lock().unwrap() = Stall::default();
+            while there(true) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            drop(lanes);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// A lane's chat is saved in slices while the file of another comes in, and both start alike: each
     /// goes on as one that reads everything.
     #[test]
@@ -4966,6 +5165,164 @@ mod tests {
         assert_eq!(finish(&mut lanes, &mut card, 0).reused_tokens, 0);
         lanes.step(&mut card, vec![ask(1, &long_b, 2, true)], &[], Default::default()).unwrap();
         assert!(finish(&mut lanes, &mut card, 1).reused_tokens > 0);
+    }
+
+    /// On drafting lanes with kept states (where target KV and drafter state share each kept slot),
+    /// shelves, and host RAM:
+    /// 1) A live dose change mid-prompt (including changing away and back to dose 0 so no mark
+    ///    remains) must never publish any prompt or drafter state to the lane table, shelves, or
+    ///    host RAM — whether the prompt finishes normally or is cancelled — while sibling lanes
+    ///    keep their own states intact.
+    /// 2) A live dose change mid-decode clears the tainted lane's published prompt & drafter state
+    ///    while preserving sibling lanes.
+    /// 3) Prompts saved under different dose marks never reuse each other across lanes, shelves,
+    ///    or host RAM, while identical marks reuse cleanly.
+    #[test]
+    fn drafting_lanes_never_publish_or_reuse_mixed_or_mismatched_dose_states() {
+        use crate::engine::direct_steer::LaneSteerState;
+
+        struct DoseDraftCard {
+            inner: MockCard,
+            steer: LaneSteerState,
+        }
+        impl DoseDraftCard {
+            fn start_fixed(&mut self, lane: usize, dose: f32, mark: Option<ImageId>) {
+                self.steer.set_started(lane, dose, mark);
+            }
+            fn live_dose(&mut self, lanes: &mut LaneLoop, lane: usize, dose: f32) -> bool {
+                let changed = self.steer.note_live_dose(lane, dose);
+                if changed {
+                    lanes.steer_taint(lane);
+                }
+                changed
+            }
+        }
+        impl LaneEngine for DoseDraftCard {
+            fn lanes(&self) -> usize { self.inner.lanes() }
+            fn max_ctx(&self) -> usize { self.inner.max_ctx() }
+            fn eos_ids(&self) -> &[u32] { self.inner.eos_ids() }
+            fn method(&self) -> &'static str { self.inner.method() }
+            fn drafts(&self) -> bool { self.inner.drafts() }
+            fn verify(&mut self, asks: &[Ask<'_>], parked: &[u32]) -> Result<Vec<Verified>> { self.inner.verify(asks, parked) }
+            fn verified_row(&mut self, lane: usize, row: usize) -> Result<Vec<u8>> { self.inner.verified_row(lane, row) }
+            fn verify_done(&mut self, lane: usize, picked: &[i32], left: usize, params: &GenParams) -> Result<()> { self.inner.verify_done(lane, picked, left, params) }
+            fn round_done(&mut self) -> Result<()> { self.inner.round_done() }
+            fn tile_rows(&self) -> Option<usize> { self.inner.tile_rows() }
+            fn tiled_rows(&self, len: usize) -> usize { self.inner.tiled_rows(len) }
+            fn kept(&self) -> Option<Kept> { self.inner.kept() }
+            fn shelves(&self) -> Shelves { self.inner.shelves() }
+            fn park(&mut self, lane: usize, shelf: usize, rows: usize, state: Option<[usize; 2]>) -> Result<()> { self.inner.park(lane, shelf, rows, state) }
+            fn copies(&mut self, work: Copies) -> Result<()> { self.inner.copies(work) }
+            fn marks(&self, lane: usize) -> Vec<ImageId> { self.steer.mark(lane).into_iter().collect() }
+            fn prompt_tile(&mut self, lane: usize, prompt: &[u32], base: usize, stride: Stride, keep: Option<usize>) -> Result<usize> { self.inner.prompt_tile(lane, prompt, base, stride, keep) }
+            fn prompt_done(&mut self, lane: usize, rows: usize) -> Result<()> { self.inner.prompt_done(lane, rows) }
+            fn prompt_dropped(&mut self, lane: usize) { self.inner.prompt_dropped(lane); }
+            fn prompt_stopped(&mut self, lane: usize) -> Result<bool> { self.inner.prompt_stopped(lane) }
+            fn keep(&mut self, slot: usize) -> Result<()> { self.inner.keep(slot) }
+            fn resume(&mut self, lane: usize, from: usize, rows: usize, slot: usize) -> Result<()> { self.inner.resume(lane, from, rows, slot) }
+            fn step_parked(&mut self, tok_ids: &[u32], cursors: &[i32], parked: &[u32], need_logits: bool) -> Result<()> { self.inner.step_parked(tok_ids, cursors, parked, need_logits) }
+            fn argmax_batch(&mut self) -> Result<Vec<u32>> { self.inner.argmax_batch() }
+            fn logit_rows(&mut self) -> Result<Vec<u8>> { self.inner.logit_rows() }
+            fn vocab(&self) -> [usize; 2] { self.inner.vocab() }
+            fn lane_admitted(&mut self, lane: usize, prompt_len: usize) { self.inner.lane_admitted(lane, prompt_len); }
+            fn lane_drafted(&mut self, drafts: usize) { self.inner.lane_drafted(drafts); }
+            fn lane_advanced(&mut self, lane: usize, pos: usize, elapsed: Duration) { self.inner.lane_advanced(lane, pos, elapsed); }
+            fn lanes_stepped(&mut self) { self.inner.lanes_stepped(); }
+            fn lanes_cleared(&mut self) { self.steer.reset_all(|_| Ok(())); self.inner.lanes_cleared(); }
+            fn lane_starts(&mut self, lane: usize, request: &mut ServerLane) -> Result<()> { self.inner.lane_starts(lane, request) }
+            fn lane_retired(&mut self, lane: usize) { self.steer.retire_lane(lane, || Ok(())); self.inner.lane_retired(lane); }
+            fn tell(&mut self, event: LaneEvent<'_>) { self.inner.tell(event); }
+        }
+
+        let ids = |len, salt| prompt_of(len, salt).into_iter().map(|t| t as i32).collect::<Vec<i32>>();
+        let long_a = ids(10_000, 11);
+        let long_b = ids(8_000, 22);
+        let dose_35 = ImageId { start: 0, len: 1, rows: 1, cols: 1, pixels: [0x35, 1] };
+        let dose_m2 = ImageId { start: 0, len: 1, rows: 1, cols: 1, pixels: [0x20, 2] };
+
+        // 3 drafting lanes (whole=true, like Qwen4 Direct multi-lane) with kept state slots, 1 shelf, and host RAM.
+        let mut inner = MockCard { kept: 3, apart: 2, whole: true, drafts: 3, shelves: (1, 16_384), ..MockCard::new(3, 40_960, true) };
+        let hosts = inner.hosts(64 << 20);
+        let mut card = DoseDraftCard { inner, steer: LaneSteerState::new(3) };
+        let mut lanes = LaneLoop::new(&card).with_host(hosts);
+
+        let finish_any = |lanes: &mut LaneLoop, card: &mut DoseDraftCard, lane: usize| -> crate::engine::GenReport {
+            for _ in 0..4000 {
+                let r = lanes.step(card, vec![], &[], Default::default()).unwrap();
+                if let Some((_, rep)) = r.dones.into_iter().find(|(l, _)| *l == lane) {
+                    return rep;
+                }
+            }
+            panic!("lane {lane} did not finish");
+        };
+
+        // Lane 1 finishes long_b cleanly at dose_35 -> stored in lane 1's table + host RAM.
+        card.start_fixed(1, 3.5, Some(dose_35));
+        lanes.step(&mut card, vec![ask(1, &long_b, 2, true)], &[], Default::default()).unwrap();
+        assert_eq!(finish_any(&mut lanes, &mut card, 1).reused_tokens, 0);
+
+        // (a) Mid-prompt dose flip on lane 0 through real `LaneSteerState::note_live_dose`:
+        // 0 -> 3.5 -> back to 0 (unmarked!), finishing normally.
+        // Neither lane 0 nor lane 2 (nor host/shelves) may reuse any row of that mixed-dose prompt.
+        card.start_fixed(0, 0.0, None);
+        lanes.step(&mut card, vec![ask(0, &long_a, 4, true)], &[], Default::default()).unwrap();
+        while card.inner.tiles_of[0] < 4 {
+            lanes.step(&mut card, vec![], &[], Default::default()).unwrap();
+        }
+        // Flip away to 3.5 via note_live_dose (taints lane 0 and clears its mark), then flip back to 0.
+        assert!(card.live_dose(&mut lanes, 0, 3.5));
+        assert_eq!((card.steer.active_dose(0), card.steer.mark(0)), (3.5, None));
+        assert!(!card.live_dose(&mut lanes, 0, 3.5), "same dose must be a no-op");
+        assert!(card.live_dose(&mut lanes, 0, 0.0));
+        assert_eq!((card.steer.active_dose(0), card.steer.mark(0)), (0.0, None));
+        finish_any(&mut lanes, &mut card, 0);
+        for check_lane in [0usize, 2usize] {
+            for (d, mark) in [(0.0, None), (3.5, Some(dose_35))] {
+                card.start_fixed(check_lane, d, mark);
+                lanes.step(&mut card, vec![ask(check_lane, &long_a, 2, true)], &[], Default::default()).unwrap();
+                assert_eq!(
+                    finish_any(&mut lanes, &mut card, check_lane).reused_tokens,
+                    0,
+                    "mixed-dose prompt leaked into lane {check_lane} with mark {mark:?}"
+                );
+                // Clear newly published clean long_a from check_lane before the next probe.
+                lanes.steer_taint(check_lane);
+            }
+        }
+
+        // Verify note_live_dose cancels a pending Phase-1 Auto probe even on a 0 -> 0 live disable.
+        card.steer.set_auto_probe(0, None, 100);
+        assert_eq!(card.steer.auto_probe_row(0), Some(100));
+        assert!(!card.live_dose(&mut lanes, 0, 0.0));
+        assert_eq!(card.steer.auto_probe_row(0), None);
+
+        // (b) Sibling lane 1's clean dose_35 state survived lane 0's taint and is reused ONLY under dose_35!
+        card.start_fixed(2, 0.0, None);
+        lanes.step(&mut card, vec![ask(2, &long_b, 2, true)], &[], Default::default()).unwrap();
+        assert_eq!(finish_any(&mut lanes, &mut card, 2).reused_tokens, 0, "unsteered lane 2 reused dose_35 state");
+        card.start_fixed(2, -2.0, Some(dose_m2));
+        lanes.step(&mut card, vec![ask(2, &long_b, 2, true)], &[], Default::default()).unwrap();
+        assert_eq!(finish_any(&mut lanes, &mut card, 2).reused_tokens, 0, "dose_m2 lane 2 reused dose_35 state");
+        card.start_fixed(2, 3.5, Some(dose_35));
+        lanes.step(&mut card, vec![ask(2, &long_b, 2, true)], &[], Default::default()).unwrap();
+        assert!(finish_any(&mut lanes, &mut card, 2).reused_tokens > 0, "matching dose_35 must reuse kept target+drafter state");
+
+        // (c) Mid-decode live dose flip on lane 0 via note_live_dose drops lane 0's published state so
+        // a later request on lane 0 (or lane 2) cannot reuse it, while lane 1's dose_35 state remains intact.
+        let long_c = ids(9_000, 33);
+        card.start_fixed(0, 0.0, None);
+        lanes.step(&mut card, vec![ask(0, &long_c, 6, true)], &[], Default::default()).unwrap();
+        while lanes.slots[0].is_none() {
+            lanes.step(&mut card, vec![], &[], Default::default()).unwrap();
+        }
+        assert!(card.live_dose(&mut lanes, 0, 3.5));
+        finish_any(&mut lanes, &mut card, 0);
+        card.start_fixed(0, 0.0, None);
+        lanes.step(&mut card, vec![ask(0, &long_c, 2, true)], &[], Default::default()).unwrap();
+        assert_eq!(finish_any(&mut lanes, &mut card, 0).reused_tokens, 0, "mid-decode tainted state leaked");
+        card.start_fixed(1, 3.5, Some(dose_35));
+        lanes.step(&mut card, vec![ask(1, &long_b, 2, true)], &[], Default::default()).unwrap();
+        assert!(finish_any(&mut lanes, &mut card, 1).reused_tokens > 0, "sibling lane 1 state lost after lane 0 decode taint");
     }
 
     /// No request goes on from a lane with a row that is not finite, wherever that row came from: a tile of its

@@ -8,7 +8,7 @@ Keep the installed images in place.
 | Entry point | Execution and firmware | Coverage |
 | --- | --- | --- |
 | Ordinary `--serve` and `--generate` | Wave MME or MME passthrough, with the existing scheduler and optional Gaudium NIC firmware | Normal model loading, drafting, concurrent requests and server features |
-| `--generate --q3-direct` and `--serve --q3-direct` | Direct-SCAL with the stock compute profile and optional Gaudium NIC firmware | Qwen3.8-27B, BF16 or FP8 (and Qwen3-8B, BF16 or FP8, and Qwen3.6-35B-A3B, BF16 or FP8 with BF16 K/V, text and images on one lane at K=0 or with DFlash2, or on 2, 3, 4 or 8 lanes at K=0), K=0, DSpine, DFlash2 or a DFusion seed, a context that is a multiple of 4096 up to 262144 and on-card or host vision on one lane. `--serve` also runs several lanes (`--parallel`), up to 64 at K=0 and up to 8 with DSpine or DFlash2, on Qwen3.8-27B and Qwen3.6-35B-A3B with images and videos (the latter without a drafter) |
+| `--generate --q3-direct` and `--serve --q3-direct` | Direct-SCAL with the stock compute profile and optional Gaudium NIC firmware | Qwen3.8-27B, BF16 or FP8 (and Qwen3-8B, BF16 or FP8, and Qwen3.6-35B-A3B, BF16 or FP8 with BF16 K/V, or FP8 values with `--kv-cache bf16-fp8`, text and images on 1, 2, 3 (BF16 weights only), 4 or 8 lanes at K=0, or on 1, 2, 4 or 8 with DFlash2), K=0, DSpine, DFlash2 or a DFusion seed, a context that is a multiple of 4096 up to 262144 and on-card or host vision on one lane. `--serve` also runs several lanes (`--parallel`), up to 64 at K=0 and up to 8 with DSpine or DFlash2, on Qwen3.8-27B and Qwen3.6-35B-A3B with images and videos (the latter drafts with DFlash2 alone, on 2, 4 or 8 lanes) |
 | `--generate --q4-direct` and `--serve --q4-direct` | Direct-SCAL with Compact MME or G2R1. Block verification uses Reports and the token plan. | Qwen4-35B-A3B in BF16, or converted with `--precision fp8` or `hybrid-moe-fp8`, or its FP8 release, with DFlash2, a DFusion seed or no drafter (K=0), up to 1048576 positions on one lane. `--serve` also runs 2 to 64 lanes in the same formats (`--parallel`), with DFlash2 or without a drafter. One lane and several take text, images and videos (on-card or host vision). Captures and other plans read one row a step in BF16 at 4096 text positions. |
 | `--generate --mg-direct` and `--serve --mg-direct` | Direct-SCAL with the stock compute profile | BF16 (or `--precision fp8` dense-weight) Muse-Glimmer-1.5-30B, K=0, matching assistant or DFusion seed, up to 1048576 positions and on-card or host vision on one lane. `--serve` also runs 2 to 64 lanes (`--parallel`) of text, images and videos at K=0, and up to 16 with the assistant |
 | `--q4-v5-experts` and `--q4-v5-readout` | V5 owner with a separate scheduler, MME, TPC and eDMA image set | Numerical qualification of the eight-expert group and full output head from private captures |
@@ -172,11 +172,13 @@ configuration. The server then gives its worker 224 MiB, at the cost of 96 MiB
 of HBM. For a profile with the NIC image it makes a private copy in the
 directory for temporary files, with the same checked images and the larger
 command area. The worker checks the copy like any other profile, and the server
-removes it when the worker has ended (a server that is killed leaves it, as
-`gaudium-wide-*`). For a profile without the NIC image, put
-the SDK's configuration with the larger area beside it as `config-wide.json`.
-Without that file such a load prepares its programs again more often and is
-slower.
+removes it when the worker has ended. A server that is killed leaves it, as
+`gaudium-wide-*`. The next load that makes such a copy removes it, if the
+process that made it is gone and nobody holds its lock (a folder of an older
+version, which has no lock, after seven days). For a profile without the NIC
+image, put the SDK's configuration with the larger area beside it as
+`config-wide.json`. Without that file such a load prepares its programs again
+more often and is slower.
 
 Past the first 3,072 positions a step of this model (one row, or the eight
 rows that verify a DFlash2 block) is two programs:
@@ -575,7 +577,7 @@ before selecting the maximum.
 * Penalties, `logit_bias` and grammars keep the drafter: the parent
   picks each verified row with the request's picker, from the row's
   top-64 shortlist when that proves the whole row's pick and from the
-  full row otherwise. A mismatch ends the block, as for sampling.
+  full row otherwise ([how](server.md)). A mismatch ends the block, as for sampling.
 * Forced tokens and log probabilities use K=0.
   Set `gaudium_method` to `"0"` to disable speculation explicitly.
   With several lanes, leave drafting on for chats and mixed traffic: it writes more tokens in total
@@ -623,12 +625,14 @@ The BF16 target uses a BF16 drafter. Both paths can verify 7 or 15 drafts.
 An FP8 Qwen3-8B runs its drafter in FP8 when the drafter has an activation
 table, else in BF16. The load log says so. The layers its own table marks
 `bf16` keep their feed-forward block in BF16. With `--parallel` Qwen3-8B runs
-its lanes in BF16 without a drafter, each up to 131,072 positions as one
-lane does.
+its lanes in either format, up to 8 of them with a drafter, each up to 131,072
+positions as one lane does.
 With FP8 weights either Qwen3 model keeps its keys in BF16 and its values in
 FP8, on one lane and on several. `--kv-cache <id>=bf16` keeps the values in BF16
-too, and `--kv-cache <id>=fp8` both in FP8. The load log, `GET /slots` and the
-model description name the format. A prompt saved in one is not read in another.
+too, and `--kv-cache <id>=fp8` both in FP8. Muse Glimmer takes `bf16` and
+`bf16-fp8` alike; more than 16 lanes of up to 8,192 positions, which attend in
+one shot, keep BF16 values. The load log, `GET /slots` and the model description
+name the format. A prompt saved in one is not read in another.
 The lanes of either Qwen3 model read a prompt in the tiles one lane reads it
 in, up to 512 tokens each, with a decode step of the other lanes after every
 tile. The tiles run on caches of their own, one lane's K/V beside those of

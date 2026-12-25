@@ -44,7 +44,8 @@ SAMPLED = {"temperature": 0.8, "top_k": 40, "top_p": 0.95}
 def body(model, messages, mode, seed, limit, think=None, cache=False):
     b = {"model": model, "messages": messages, "stream": True, "max_tokens": limit,
          "cache_prompt": cache, "gaudium_return_tokens": True, "seed": seed,
-         "chat_template_kwargs": {"enable_thinking": think is not None}}
+         # a fixed day: a template that writes the date (Muse Glimmer's) then gives the same prompt on every day
+         "chat_template_kwargs": {"enable_thinking": think is not None, "current_date": "2026-12-24"}}
     if think is not None:
         b["thinking_budget_tokens"] = think
     b.update({"temperature": 0} if mode == "greedy" else SAMPLED)

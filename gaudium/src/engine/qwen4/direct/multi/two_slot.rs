@@ -65,7 +65,7 @@ pub const VOCAB: usize = 248_320;
 pub const HIDDEN: usize = 2048;
 /// Four-stream residual tap layers captured for optional DFlash2 target handoff.
 pub const TAP_LAYERS: [usize; 5] = [19, 23, 27, 31, 35];
-/// Device reserve matching `multi::batch::panels`.
+/// Device reserve for the offline two-slot plan.
 pub const RESERVE_BYTES: u64 = 160 << 20;
 
 const TAPS_FILE: &str = "direct_q4_taps_gaudi2.o";
@@ -682,8 +682,7 @@ impl<'a> TwoSlotBindings<'a> {
     }
 }
 
-/// Prepared executable Direct-SCAL panel for one [`TwoSlotStep`] (both state parities),
-/// mirroring `multi::batch::panels::Panel` so `multi::batch` can launch it directly.
+/// Prepared Direct-SCAL panel for both state parities of one [`TwoSlotStep`].
 pub struct TwoSlotPanel {
     pub step: TwoSlotStep,
     pub plan: RowsPlan,

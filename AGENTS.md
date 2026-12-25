@@ -66,7 +66,7 @@ Check ordinary requests for added allocations, copies, dispatch and transfers. A
 
 ## 4. Host checks
 
-Run from the repository root before opening a PR.
+Host tests require OpenSSL 3 (`libssl.so.3`, `libcrypto.so.3` and the `openssl` command on `PATH`). Run from the repository root before opening a PR.
 
 ```bash
 (cd gaudium && cargo check --locked && cargo test --locked)
@@ -75,6 +75,30 @@ tools/hygiene.sh
 ```
 
 The Rust suite includes the engine duplication check. It detects large exact cross-file copies. Smaller or renamed copies still need review.
+
+### Host tests with built kernels or a checkpoint
+
+Run each group in `gaudium/` when its files are available. Use only the named ignored tests here. Other ignored tests can open a card.
+
+With `GAUDIUM_KERNELS` set to the directory of rebuilt objects, check source digests and pins, then bind the single, mixed and multi-lane Gemma 4 programs and the Inkling 2 Mini step. Without objects, the ordinary suite still checks tensor views, launch contracts and dataflow using empty kernel text. It cannot check instructions or code size.
+
+```bash
+cargo test --locked --test direct_kernel_sources -- --ignored --exact built_direct_objects_match_sources_and_pins
+cargo test --locked --lib -- --ignored --exact engine::muse_glimmer::direct::catalog::tests::every_kernel_of_a_load_has_its_pinned_text
+cargo test --locked --lib -- --exact \
+  engine::gemma4::direct::runtime::tests::every_program_of_a_load_binds_and_passes_the_dataflow_check \
+  engine::gemma4::direct::runtime::tests::every_program_of_a_mixed_load_binds_and_passes_the_dataflow_check \
+  engine::gemma4::direct::batch::tests::every_program_of_the_lanes_binds_and_passes_the_dataflow_check \
+  engine::inkling2::direct::tests::the_mini_step_programs_pass_the_dag_checks
+```
+
+With `GAUDIUM_INKLING2_DIR` set to an Inkling 2 Mini checkpoint containing `config.json` and `mtp.safetensors`, check the packed weight sizes and row order.
+
+```bash
+cargo test --locked --lib -- --ignored --exact engine::inkling2::mtp::tests::every_planned_weight_packs_to_its_size
+```
+
+Expect 1, 1, 4 and 1 passing tests respectively. A filter matching zero tests gives no evidence.
 
 ## 5. Correctness and measurement
 

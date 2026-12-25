@@ -24,6 +24,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <random>
 #include <string>
 #include <sys/wait.h>
@@ -426,6 +427,101 @@ struct Head {   // one value head: the state before the current chunk and the ch
 // Any split of the same rows into steps leaves the plain reference's bits: one row per step, drafted steps of 2 to 16 rows with a random
 // number accepted, padded prompt tiles of 32 and 64 rows from any position, and mixtures that hand over to one another inside a chunk.
 // `slots`: 1 for steps that take no row back, whose state moves within its one slot.
+// The conv prep whose program serves both sides of the conv state (-DGDN_SIDES), against the one with a program for each: the same bits of q, k, v and of the
+// state, in the side the step did not go on from; the other side and the rows behind the step's own stay as they were. The cycles of the whole launch and of
+// one box of four blocks are within 1 % of the other form's.
+static std::string case_direct_gdn_sides(Glue& g, unsigned rep) {
+    const uint64_t N = 128, HK = 16, HV = HK * rep, blocks = 2 * HK + HV, W = N * blocks;
+    const std::string shape = rep == 2 ? "_k16r2" : "";
+    std::mt19937 rng(1536 + rep);
+    auto draw = [&](Buf& b, float span) { for (size_t i = 0; i < b.count(); ++i) b.f32()[i] = float(int(rng() % 20001) - 10000) * 1e-4f * span; };
+    std::string note;
+    for (auto [T, R] : {std::pair<uint64_t, uint64_t>{1, 1}, {1, 8}, {1, 16}, {8, 8}, {8, 16}, {16, 16}, {5, 16}}) {
+        size_t cycles[4] = {};
+        for (uint64_t word : {uint64_t{0}, R - 1, R, R + (rng() % R), 2 * R - 1}) {
+            const uint64_t side = word / R, kept = word % R, step = W * 3;
+            Buf qkvz(DATA_BF16, {W + N * HV, T}), conv_w(DATA_F32, {W, 4}), conv_b(DATA_F32, {W}), cs(DATA_F32, {W, 3, 2 * R}), cs_in(DATA_F32, {W, 3, R}), slot(DATA_I32, {1}), both = slot;
+            for (size_t i = 0; i < qkvz.count(); ++i) qkvz.bf16()[i] = f32_to_bf16(float(int(rng() % 20001) - 10000) * (i / (W + N * HV) % 4 == 3 ? 3e-2f : 3e-4f));
+            draw(conv_w, 1.f); draw(conv_b, 1.f); draw(cs, 2.f);
+            memcpy(cs_in.f32(), cs.f32() + side * R * step, cs_in.bytes.size());
+            const uint32_t a = uint32_t(kept), b = uint32_t(word);
+            memcpy(slot.bytes.data(), &a, 4); memcpy(both.bytes.data(), &b, 4);
+            Buf q(DATA_F32, {N, HV, T}), k = q, v = q, q2 = q, k2 = q, v2 = q, last(DATA_F32, {W, 3}), rows(DATA_F32, {W, 3, T}), want = cs;
+            for (Buf* x : {&q2, &k2, &v2}) memset(x->bytes.data(), 0x55, x->bytes.size());
+            // (the form of today: a step of one row keeps the last rows, any other those behind every row)
+            const uint32_t flags = T == 1 ? 0 : 18;
+            for (unsigned points : {4u, unsigned(blocks)}) {
+                const std::string where = std::to_string(T) + " rows, side of " + std::to_string(R) + ", word " + std::to_string(word) + ": ";
+                std::string e = simulate(g, ("gdn_prepg" + shape).c_str(), {&qkvz, &conv_w, &cs_in, &conv_b, &slot}, {&q, &k, &v, &last, &rows}, {uint32_t(T), flags}, nullptr, false, points);
+                if (!e.empty()) return where + e;
+                cycles[points == 4 ? 0 : 2] = std::max(cycles[points == 4 ? 0 : 2], size_t(g_cycles));
+                Buf now = cs;
+                e = simulate(g, ("gdn_prepgs" + shape).c_str(), {&qkvz, &conv_w, &both}, {&q2, &k2, &v2, &now}, {uint32_t(T)}, nullptr, false, points);
+                if (!e.empty()) return where + e;
+                cycles[points == 4 ? 1 : 3] = std::max(cycles[points == 4 ? 1 : 3], size_t(g_cycles));
+                if (points == 4) continue;
+                if (q.bytes != q2.bytes || k.bytes != k2.bytes || v.bytes != v2.bytes) return where + "another q, k or v";
+                memcpy(want.f32() + (1 - side) * R * step, T == 1 ? last.f32() : rows.f32(), 4 * T * step);
+                if (now.bytes != want.bytes) return where + "another conv state";
+            }
+        }
+        note += std::to_string(T) + "/" + std::to_string(R) + ": box " + std::to_string(cycles[0]) + " -> " + std::to_string(cycles[1]) + ", all " + std::to_string(cycles[2]) + " -> " + std::to_string(cycles[3]) + "; ";
+        g_note = note;
+        if (cycles[1] * 100 > cycles[0] * 101 || cycles[3] * 100 > cycles[2] * 101) return "more than 1 % slower: " + note;
+    }
+    return "";
+}
+
+// The gate and the output norm of the rows of several lanes in one launch, against a launch for each row: the same bits.
+static std::string case_direct_gdn_lanes(Glue& g, unsigned HV) {
+    constexpr unsigned N = 128;
+    // a row out of the projection: q, k and v, then the output gate; and the rows out of the norm
+    const unsigned IN = N * (32 + HV) + N * HV, OUT = N * HV;
+    const std::string shape = HV == 32 ? "_k16r2" : "", norm_of = "gdn_postd" + shape, norm8_of = "gdn_postd_fp8" + shape;
+    std::mt19937 rng(1524);
+    std::string note;
+    auto draw = [&](float mid, float span) { return mid + span * float(int(rng() % 2000001) - 1000000) * 1e-6f; };
+    for (unsigned rows : {2u, 3u, 4u, 8u, 17u, 32u}) {
+        Buf ba(DATA_BF16, {N, rows}), a_log(DATA_F32, {64}), dt(DATA_F32, {64}), y(DATA_F32, {N, HV, rows}), qkvz(DATA_BF16, {IN, rows}), norm(DATA_F32, {N}), scale(DATA_F32, {1});
+        // every eighth row is large, tiny or zero, as a parked lane's leftovers can be
+        auto size = [&](unsigned t) { return t % 8 == 5 ? 60.f : t % 8 == 6 ? 1e-20f : t % 8 == 7 ? 0.f : 1.f; };
+        for (size_t i = 0; i < ba.count(); ++i) ba.bf16()[i] = f32_to_bf16(draw(0.f, 6.f) * size(i / N));
+        for (size_t i = 0; i < y.count(); ++i) y.f32()[i] = draw(0.f, 1.5f) * size(i / (N * HV));
+        for (size_t i = 0; i < qkvz.count(); ++i) qkvz.bf16()[i] = f32_to_bf16(draw(0.f, 5.f) * size(i / IN));
+        for (unsigned i = 0; i < 64; ++i) { a_log.f32()[i] = draw(0.f, 4.5f); dt.f32()[i] = draw(-2.f, 3.f); }
+        for (unsigned i = 0; i < N; ++i) norm.f32()[i] = draw(1.f, 0.5f);
+        scale.f32()[0] = 7.25f;
+        auto row = [&](const Buf& all, unsigned t) {
+            std::vector<uint64_t> sizes = all.sizes;
+            sizes.back() = 1;
+            Buf one(all.dt, sizes);
+            memcpy(one.bytes.data(), all.bytes.data() + t * one.bytes.size(), one.bytes.size());
+            return one;
+        };
+        Buf eg(DATA_F32, {64, rows}), beta = eg, core(DATA_BF16, {OUT, rows}), core8(DATA_F8_143, {OUT, rows});
+        for (Buf* b : {&eg, &beta, &core, &core8}) memset(b->bytes.data(), 0x7f, b->bytes.size());
+        size_t joint[3], alone[3] = {};
+        std::string e = simulate(g, "gdn_gate", {&ba, &a_log, &dt}, {&eg, &beta}, {rows}, nullptr, false, 1); joint[0] = g_cycles;
+        if (e.empty()) { e = simulate(g, norm_of.c_str(), {&y, &qkvz, &norm}, {&core}, {rows, 0}, nullptr, false, HV); joint[1] = g_cycles; }
+        if (e.empty()) { e = simulate(g, norm8_of.c_str(), {&y, &qkvz, &norm, &scale}, {&core8}, {rows, 0}, nullptr, false, HV / 2); joint[2] = g_cycles; }
+        for (unsigned t = 0; e.empty() && t < rows; ++t) {
+            Buf ba1 = row(ba, t), y1 = row(y, t), z1 = row(qkvz, t), eg1 = row(eg, t), beta1 = row(beta, t), core1 = row(core, t), core81 = row(core8, t);
+            const Buf want[4] = {eg1, beta1, core1, core81};
+            for (Buf* b : {&eg1, &beta1, &core1, &core81}) memset(b->bytes.data(), 0x55, b->bytes.size());
+            e = simulate(g, "gdn_gate", {&ba1, &a_log, &dt}, {&eg1, &beta1}, {1}, nullptr, false, 1); alone[0] += g_cycles;
+            if (e.empty()) { e = simulate(g, norm_of.c_str(), {&y1, &z1, &norm}, {&core1}, {1, 0}, nullptr, false, HV); alone[1] += g_cycles; }
+            if (e.empty()) { e = simulate(g, norm8_of.c_str(), {&y1, &z1, &norm, &scale}, {&core81}, {1, 0}, nullptr, false, HV / 2); alone[2] += g_cycles; }
+            const Buf* got[4] = {&eg1, &beta1, &core1, &core81};
+            for (int i = 0; e.empty() && i < 4; ++i)
+                if (got[i]->bytes != want[i].bytes) e = "row " + std::to_string(t) + " of " + std::to_string(rows) + ": result " + std::to_string(i) + " has other bits than alone";
+        }
+        if (!e.empty()) return e;
+        note += std::to_string(rows) + " rows: gate " + std::to_string(joint[0]) + " cycles for " + std::to_string(alone[0]) + ", norm " + std::to_string(joint[1]) + " for " + std::to_string(alone[1]) + ", FP8 " + std::to_string(joint[2]) + " for " + std::to_string(alone[2]) + "; ";
+    }
+    g_note = note;
+    return "";
+}
+
 static std::string case_direct_gdn_grid(Glue& g, unsigned rep, std::vector<unsigned> schedule, unsigned slots = 2) {
     using grid::N;
     constexpr unsigned HK = 2, BASE = 640;
@@ -2062,9 +2158,8 @@ static std::string case_ik_rows(Glue& g) {
         }
         if (!err.empty()) return err;
         const uint32_t C = global ? 2048 : 2048;
-        Buf kraw(DATA_BF16, {128 * NKV, RC}), vraw = kraw, kx(DATA_BF16, {128 * NKV + 128, T}), vx = kx, kcw(DATA_F32, {128 * NKV, KW}), vcw = kcw, kc(DATA_BF16, {128, C, NKV * nch}), vc = kc;
-        for (Buf* b : {&kraw, &vraw, &kx, &vx, &kcw, &vcw, &kc}) fill(*b, 1.0f);
-        vc = kc;
+        Buf kraw(DATA_BF16, {128 * NKV, RC}), vraw = kraw, kx(DATA_BF16, {128 * NKV + 128, T}), vx = kx, kcw(DATA_F32, {128 * NKV, KW}), vcw = kcw, kc(DATA_BF16, {128, C, NKV * nch}), vc(DATA_BF16, {128 * NKV, C, nch});
+        for (Buf* b : {&kraw, &vraw, &kx, &vx, &kcw, &vcw, &kc, &vc}) fill(*b, 1.0f);
         Buf k1 = kc, v1 = vc;
         const float s = global ? 1.0f / 3.0f : isd;
         auto kp = [&](uint32_t t) { return std::vector<uint32_t>{t, 0, C, NKV, uint32_t(!global), uint32_t(global), 128 * NKV, word(s), word(thrq)}; };
@@ -2082,25 +2177,27 @@ static std::string case_ik_rows(Glue& g) {
                     y[c] = round_bf16(float(y[c] * s)); n += y[c] * y[c];
                 }
                 const double f = k ? std::min(1.0, thrq / std::sqrt(n)) : 1 / std::sqrt(n / 128 + 1e-6);
-                for (uint32_t c = 0; c < 128; ++c) near("ik_kvpreph", at(k ? k1 : v1, size_t(chunk * NKV + i) * C + (k ? pin : vpin), c), y[c] * f, 0, true);
+                for (uint32_t c = 0; c < 128; ++c) near("ik_kvpreph", k ? at(k1, size_t(chunk * NKV + i) * C + pin, c) : at(v1, size_t(chunk) * C + vpin, i * 128 + c), y[c] * f, 0, true);
             }
         }
         if (kc.bytes != k1.bytes || vc.bytes != v1.bytes) return "ik_kvpreph: rows alone differ";
         if (!err.empty()) return err;
     }
     // the partial outputs' merge
-    for (uint32_t nch : {1u, 3u}) {
+    for (uint32_t nch : {1u, 3u}) for (uint32_t J : {1u, 4u, 8u}) {
+        const uint32_t HW = std::max(1u, J / 2);
         // (the sinks sit in the same rows as the gates, behind them)
         const uint32_t goff = 128 * 27, soff = goff + 128 * NH;
-        Buf ao(DATA_F32, {128, GQ * T, NKV * nch}), stats(DATA_F32, {64, 2, GQ * T, NKV * nch}), qx(DATA_BF16, {soff + 128, T}), core(DATA_BF16, {128 * NH, T});
+        const auto parts = [&](uint32_t rows) { return J == 1 ? Buf(DATA_F32, {128, rows, NKV * nch}) : Buf(DATA_F32, {64 * J, rows, J / 2, 2, NKV * nch / J}); };
+        Buf ao = parts(GQ * T), stats(DATA_F32, {64, 2, GQ * T, NKV * nch}), qx(DATA_BF16, {soff + 128, T}), core(DATA_BF16, {128 * NH, T});
         fill(ao, 20.0f); fill(qx, 4.0f);
         for (size_t i = 0; i < stats.count(); i += 128) { const float m = i % 640 == 0 && nch > 1 ? -1.0e30f : dist(rng) * 4, s = m < -1e29f ? 0.0f : 1.0f + std::abs(dist(rng)) * 30; for (size_t l = 0; l < 64; ++l) { stats.f32()[i + l] = m; stats.f32()[i + 64 + l] = s; } }
         std::string e = simulate(g, "ik_combineh", {&ao, &stats, &qx, &qx}, {&core}, {T, nch, GQ, goff, soff}, nullptr, false, NH * T); if (!e.empty()) return e;
-        cycles("ik_combineh", T);
+        cycles(J == 1 ? "ik_combineh" : "ik_combineh of shared products", T);
         for (uint32_t t = 0; t < T; ++t) {
-            Buf a(DATA_F32, {128, GQ, NKV * nch}), st(DATA_F32, {64, 2, GQ, NKV * nch}), x = row_of(qx, t, 1), o(DATA_BF16, {128 * NH, 1});
+            Buf a = parts(GQ), st(DATA_F32, {64, 2, GQ, NKV * nch}), x = row_of(qx, t, 1), o(DATA_BF16, {128 * NH, 1});
             for (uint32_t b = 0; b < NKV * nch; ++b) for (uint32_t r = 0; r < GQ; ++r) {
-                memcpy(a.bytes.data() + (size_t(b) * GQ + r) * 512, ao.bytes.data() + (size_t(b) * GQ * T + r * T + t) * 512, 512);
+                memcpy(a.bytes.data() + (size_t(b) * GQ + r) * HW * 512, ao.bytes.data() + (size_t(b) * GQ * T + r * T + t) * HW * 512, HW * 512);
                 memcpy(st.bytes.data() + (size_t(b) * GQ + r) * 512, stats.bytes.data() + (size_t(b) * GQ * T + r * T + t) * 512, 512);
             }
             e = simulate(g, "ik_combineh", {&a, &st, &x, &x}, {&o}, {1, nch, GQ, goff, soff}, nullptr, false, NH); if (!e.empty()) return e;
@@ -2111,7 +2208,7 @@ static std::string case_ik_rows(Glue& g) {
                 for (uint32_t ch = 0; ch < nch; ++ch) m = std::max(m, double(st.f32()[cell(ch) * 128]));
                 double S = std::exp(sk - m); for (uint32_t ch = 0; ch < nch; ++ch) S += std::exp(st.f32()[cell(ch) * 128] - m) * st.f32()[cell(ch) * 128 + 64];
                 for (uint32_t c = 0; c < 128; ++c) {
-                    double y = 0, big = 0; for (uint32_t ch = 0; ch < nch; ++ch) { const double v = std::exp(st.f32()[cell(ch) * 128] - m) * a.f32()[cell(ch) * 128 + split(c)]; y += v; big += std::abs(v); }
+                    double y = 0, big = 0; for (uint32_t ch = 0; ch < nch; ++ch) { const double v = std::exp(st.f32()[cell(ch) * 128] - m) * a.f32()[(cell(ch) * HW + h / GQ % HW) * 128 + split(c)]; y += v; big += std::abs(v); }
                     const double q = 1 / (1 + std::exp(-at(x, 0, goff + 128 * h + c))) / S;
                     if (std::abs(at(o, 0, 128 * h + c) - y * q) > std::abs(y * q) * 0.0118 + 1e-5 * big * q && err.empty()) err = "ik_combineh: " + std::to_string(at(o, 0, 128 * h + c)) + " for " + std::to_string(y * q);
                 }
@@ -2144,6 +2241,36 @@ static std::string case_ik_merged(Glue& g) {
         return e.empty() ? e : std::string(guid) + ": " + e;
     };
     auto same = [](const Buf& a, const Buf& b) { return a.bytes == b.bytes; };
+    // the drafter's context values with all heads of a row side by side, and the parts of products several heads share: the
+    // same bytes as with the rows and the products of a head by itself
+    for (uint64_t pages : {1u, 3u}) {
+        const uint64_t T = 5, GQ = 3, R = GQ * T;
+        const uint32_t eps = word(1e-6f);
+        Buf kv(DATA_BF16, {256 * NKV, T}), w(DATA_BF16, {128}), hi(DATA_F32, {128, 2, 8}), lo(DATA_F32, {128, 2, 256}), at(DATA_I32, {1});
+        Buf k1(DATA_BF16, {128, C, NKV * pages}), v1 = k1, k2 = k1, v2(DATA_BF16, {128 * NKV, C, pages});
+        for (Buf* b : {&kv, &w, &hi, &lo}) fill(*b, 1.0f);
+        reinterpret_cast<int32_t*>(at.bytes.data())[0] = int32_t(C * pages - T);
+        std::string e = run(before, "ik_dkv", {&kv, &w, &hi, &lo, &at}, {&k1, &v1}, {uint32_t(T), uint32_t(pages == 1), eps}, NKV, 0);
+        if (e.empty()) e = run(after, "ik_dkv", {&kv, &w, &hi, &lo, &at}, {&k2, &v2}, {uint32_t(T), uint32_t(pages == 1), eps}, NKV, 0);
+        if (!e.empty()) return e;
+        Buf side = v2;
+        for (uint64_t ch = 0; ch < pages; ++ch) for (uint64_t g = 0; g < NKV; ++g) for (uint64_t c = 0; c < C; ++c)
+            memcpy(side.bytes.data() + ((ch * C + c) * NKV + g) * 256, v1.bytes.data() + ((ch * NKV + g) * C + c) * 256, 256);
+        if (!same(k1, k2) || !same(side, v2)) return "the drafter's rows with all heads differ";
+        Buf p1(DATA_F32, {128, R, NKV * pages}), block(DATA_F32, {128, R, NKV}), stats(DATA_F32, {64, 2, R, NKV * (pages + 1)}), y(DATA_BF16, {128 * NKV * GQ, T});
+        for (Buf* b : {&p1, &block, &stats}) fill(*b, 2.0f);
+        for (size_t i = 0; i < stats.count(); ++i) if (i / 64 % 2) stats.f32()[i] = 1.0f + std::abs(stats.f32()[i]);
+        e = run(before, "ik_dcomb", {&p1, &block, &stats}, {&y}, {uint32_t(T), uint32_t(GQ)}, NKV * GQ, 0);
+        if (!e.empty()) return e;
+        for (uint64_t J : {4u, 8u}) {
+            Buf p2(DATA_F32, {64 * J, R, J / 2, 2, NKV * pages / J}), z(DATA_BF16, {128 * NKV * GQ, T});
+            for (uint64_t b = 0; b < NKV * pages; ++b) for (uint64_t r = 0; r < R; ++r)
+                memcpy(p2.bytes.data() + ((b * R + r) * (J / 2) + b % (J / 2)) * 512, p1.bytes.data() + (b * R + r) * 512, 512);
+            e = run(after, "ik_dcomb", {&p2, &block, &stats}, {&z}, {uint32_t(T), uint32_t(GQ)}, NKV * GQ, 0);
+            if (!e.empty()) return e;
+            if (!same(y, z)) return "the parts of shared products differ";
+        }
+    }
     for (unsigned T : {1u, 3u, 9u}) {
         for (int32_t at : {0, 2, 255, 5000}) {
             const std::string where = " at position " + std::to_string(at) + ", " + std::to_string(T) + " rows";
@@ -2216,15 +2343,24 @@ static std::string case_ik_merged(Glue& g) {
                 Buf kx(DATA_BF16, {width, T}), vx = kx, kcw(DATA_F32, {128 * NKV, KW}), vcw = kcw;
                 Buf kr(DATA_BF16, {128 * NKV, RC}), vr = kr, kc(DATA_BF16, {128, C, NKV * nch}), vc = kc;
                 for (Buf* b : {&kx, &vx, &kcw, &vcw, &kr, &vr, &kc, &vc}) fill(*b, 1.0f);
-                Buf kr2 = kr, vr2 = vr, kc2 = kc, vc2 = vc;
+                // (the launch of a step may also write value rows that hold every head)
+                auto side = [&](const Buf& b) {
+                    Buf w(DATA_BF16, {128 * NKV, C, nch});
+                    for (uint64_t ch = 0; ch < nch; ++ch) for (uint64_t g = 0; g < NKV; ++g) for (uint64_t c = 0; c < C; ++c)
+                        memcpy(w.bytes.data() + ((ch * C + c) * NKV + g) * 256, b.bytes.data() + ((ch * NKV + g) * C + c) * 256, 256);
+                    return w;
+                };
+                Buf kr2 = kr, vr2 = vr, kc2 = kc, vc2 = vc, kr3 = kr, vr3 = vr, kc3 = kc, vc3 = side(vc);
                 const std::vector<uint32_t> p{T, 0, uint32_t(C), uint32_t(NKV), uint32_t(!global), uint32_t(global), uint32_t(128 * NKV), isd, word(3.0f)};
                 std::string e = run(before, "ik_save", {&kx, &cur}, {&kr}, {0}, NKV, T);
                 if (e.empty()) e = run(before, "ik_save", {&vx, &cur}, {&vr}, {0}, NKV, T);
                 if (e.empty()) e = run(before, "ik_kvprep", {&kr, &vr, &kx, &vx, &kcw, &vcw, &cur}, {&kc, &vc}, p, 2 * NKV, 0);
                 if (e.empty()) e = run(after, "ik_kvpreps", {&kx, &vx, &kcw, &vcw, &cur}, {&kr2, &vr2, &kc2, &vc2}, p, 2 * NKV * T, 0);
+                if (e.empty()) e = run(after, "ik_kvpreps", {&kx, &vx, &kcw, &vcw, &cur}, {&kr3, &vr3, &kc3, &vc3}, p, 2 * NKV * T, 0);
                 if (!e.empty()) return e;
                 if (!same(kr, kr2) || !same(vr, vr2)) return "the history rings differ" + where;
                 if (!same(kc, kc2) || !same(vc, vc2)) return "the K/V rows differ" + where;
+                if (!same(kr, kr3) || !same(vr, vr3) || !same(kc, kc3) || !same(side(vc), vc3)) return "the value rows with all heads differ" + where;
             }
             // selection + dispatch plan, one row
             for (int tie = 0; tie < 2 && T == 1; ++tie) {
@@ -2829,46 +2965,131 @@ static std::string case_qsa_near(Glue& g) {
     return "";
 }
 
-// The routed-only rows of the router (flags = 1) against its general loop (flags = 0): the same bits in every output both write, for boxes
-// of one row, of a full pass and of more, with ties, zeros of both signs and rows of equal logits.
+// The K winners of one row by a plain sort of its 32-bit logits: descending, equal ones (zeros of both signs too) by the lower expert, then
+// in ascending expert order with their weights.
+static std::vector<std::pair<int, float>> plain_route(const float* logits, uint64_t E, uint64_t K) {
+    std::vector<int> id(E);
+    std::iota(id.begin(), id.end(), 0);
+    std::stable_sort(id.begin(), id.end(), [&](int a, int b) { return logits[a] > logits[b]; });
+    std::vector<std::pair<int, float>> out;
+    float sum = 0.f;
+    for (uint64_t k = 0; k < K; ++k) { out.push_back({id[k], std::exp(logits[id[k]] - logits[id[0]])}); sum += out[k].second; }
+    for (auto& w : out) w.second = round_bf16(w.second * (1.f / sum));
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+// The router's three ways (without a shared gate, and with one the general loop and the routed-only rows) against a plain sort of the 32-bit
+// logits: the same experts in every row, weights within one BF16 step, the same bits in every output two ways both write, and a row's bits
+// whatever rows are beside it. Rows with exact ties, neighbours one step of FP32 apart (equal in BF16 and in the upper 24 bits), zeros of
+// both signs, negative and equal logits, infinities below, and NaNs of both signs, whose rows must get nothing but NaN weights.
 static std::string case_moe_routed(Glue& g) {
-    const uint64_t E = 256, K = 8;
+    const uint64_t E = 256, K = 8, KINDS = 9, MOST = 64, SLOTS = E / 2 + 64;
     std::mt19937 rng(20261224);
     std::normal_distribution<float> n01;
-    std::string note;
-    for (uint64_t T : {1, 22, 24}) {
-        Buf logits(DATA_BF16, {E, T}), sgl(DATA_BF16, {1, T});
-        for (uint64_t t = 0; t < T; ++t) {
-            for (uint64_t e = 0; e < E; ++e) {
-                float v = (t % 6 == 4 ? 40.0f : 2.0f) * n01(rng);
-                if (t % 6 == 1) v = float(int(rng() % 5)) - 2.0f;                                  // many ties
-                if (t % 6 == 2) v = e % 3 ? -std::fabs(v) - 0.5f : (rng() % 2 ? 0.0f : -0.0f);     // zeros win
-                if (t % 6 == 3) v = 1.0f;
-                if (t % 6 == 5) v = -std::fabs(v) - 0.5f;
-                logits.bf16()[t * E + e] = f32_to_bf16(v);
+    std::vector<float> rows(E * MOST), gate(MOST);
+    for (uint64_t t = 0; t < MOST; ++t) {
+        gate[t] = bf16_to_f32(f32_to_bf16(3.0f * n01(rng)));
+        for (uint64_t e = 0; e < E; ++e) {
+            float v = 2.0f * n01(rng);
+            switch (t % KINDS) {
+                case 1: v = float(int(rng() % 5)) - 2.0f; break;                                                 // many exact ties
+                case 2: v = e % 3 ? -std::fabs(v) - 0.5f : (rng() % 2 ? 0.0f : -0.0f); break;                    // zeros win
+                case 3: v = 1.0f; break;
+                case 4: v *= 20.0f; break;
+                case 5: v = -std::fabs(v) - 0.5f; break;
+                case 6: v = std::nextafterf(3.0f, 4.0f); for (uint32_t i = rng() % 6; i; --i) v = std::nextafterf(v, 4.0f); break;   // near ties
+                case 7: v = -3.0f; for (uint32_t i = rng() % 6; i; --i) v = std::nextafterf(v, -4.0f); if (e % 50 == 7) v = -INFINITY; break;
+                case 8: if (e == 11 * (t / KINDS) + 3) v = std::copysign(NAN, t / KINDS % 2 ? -1.0f : 1.0f); break;
             }
-            sgl.bf16()[t] = f32_to_bf16(3.0f * n01(rng));
+            rows[t * E + e] = v;
         }
-        std::vector<Buf> o;
-        for (int i = 0; i < 2; ++i) {
-            o.emplace_back(DATA_I32, std::vector<uint64_t>{K, T}); o.emplace_back(DATA_F32, std::vector<uint64_t>{K, T});
-            o.emplace_back(DATA_BF16, std::vector<uint64_t>{E, T}); o.emplace_back(DATA_F32, std::vector<uint64_t>{E / 2 + 64, 2, T});
-            o.emplace_back(DATA_BF16, std::vector<uint64_t>{K, T});
-        }
-        std::string e = simulate(g, "moe_routesg", {&logits, &sgl}, {&o[0], &o[1], &o[2], &o[3], &o[4]}, {uint32_t(K), 0u}, nullptr, false, T, 1);
-        const uint64_t before = g_cycles;
-        if (e.empty()) e = simulate(g, "moe_routesg", {&logits, &sgl}, {&o[5], &o[6], &o[7], &o[8], &o[9]}, {uint32_t(K), 1u}, nullptr, false, T, 1);
-        if (!e.empty()) return e;
-        const std::string at = " differ at " + std::to_string(T) + " rows";
-        if (o[0].bytes != o[5].bytes) return "the experts" + at;
-        if (o[1].bytes != o[6].bytes) return "the FP32 weights" + at;
-        if (o[4].bytes != o[9].bytes) return "the BF16 weights" + at;
-        for (uint64_t t = 0; t < T; ++t)
-            for (uint64_t j = 0; j < 2 * (E / 2 + 64); ++j)
-                if (j % (E / 2 + 64) >= E / 2 && o[3].f32()[t * 2 * (E / 2 + 64) + j] != o[8].f32()[t * 2 * (E / 2 + 64) + j]) return "the shared expert's weights" + at;
-        note += (note.empty() ? "" : ", ") + std::to_string(T) + " rows " + std::to_string(before) + " -> " + std::to_string(g_cycles);
     }
-    g_note = "cycles, general loop -> routed rows: " + note;
+    struct Out { Buf ids, w, wd, wd2, wb; };
+    auto run = [&](const char* elf, uint32_t flags, uint64_t first, uint64_t T, Out& o) {
+        Buf logits(DATA_F32, {E, T}), sgl(DATA_BF16, {1, T});
+        std::copy_n(rows.begin() + first * E, T * E, logits.f32());
+        for (uint64_t t = 0; t < T; ++t) sgl.bf16()[t] = f32_to_bf16(gate[first + t]);
+        o = {Buf(DATA_I32, {K, T}), Buf(DATA_F32, {K, T}), Buf(DATA_BF16, {E, T}), Buf(DATA_F32, {SLOTS, 2, T}), Buf(DATA_BF16, {K, T})};
+        std::vector<Buf*> in = {&logits};
+        if (std::string(elf) == "moe_routesg") in.push_back(&sgl);
+        return simulate(g, elf, in, {&o.ids, &o.w, &o.wd, &o.wd2, &o.wb}, {uint32_t(K), flags}, nullptr, false, T, 1);
+    };
+    auto same = [&](const Buf& a, uint64_t at, const Buf& b, uint64_t bt, uint64_t T) {      // rows at.. of a are rows bt.. of b
+        const size_t stride = a.bytes.size() / a.sizes.back();
+        return std::memcmp(a.bytes.data() + at * stride, b.bytes.data() + bt * stride, T * stride) == 0;
+    };
+    Out all{Buf(DATA_I32, {K, MOST}), Buf(DATA_F32, {K, MOST}), Buf(DATA_BF16, {E, MOST}), Buf(DATA_F32, {SLOTS, 2, MOST}), Buf(DATA_BF16, {K, MOST})}, one = all, bare = all, dense = all;
+    std::string e = run("moe_routesg", 1, 0, MOST, all);
+    if (e.empty()) e = run("moe_routesg", 0, 0, MOST, dense);
+    if (e.empty()) e = run("moe_route", 0, 0, MOST, bare);
+    if (!e.empty()) return e;
+    const auto* ids = reinterpret_cast<const int32_t*>(all.ids.bytes.data());
+    for (uint64_t t = 0; t < MOST; ++t) {
+        const std::string at = " in row " + std::to_string(t) + " (kind " + std::to_string(t % KINDS) + ")";
+        if (t % KINDS == 8) {
+            for (uint64_t k = 0; k < K; ++k) {
+                if (!std::isnan(all.w.f32()[t * K + k]) || !std::isnan(bf16_to_f32(all.wb.bf16()[t * K + k]))) return "a NaN gave a usable weight" + at;
+                if (ids[t * K + k] < 0 || ids[t * K + k] >= int(E)) return "a NaN gave an expert that is none" + at;
+            }
+            continue;
+        }
+        const auto want = plain_route(&rows[t * E], E, K);
+        for (uint64_t k = 0; k < K; ++k) {
+            if (ids[t * K + k] != want[k].first) return "expert " + std::to_string(ids[t * K + k]) + ", a plain sort gives " + std::to_string(want[k].first) + at;
+            if (bf16_ulps(all.wb.bf16()[t * K + k], f32_to_bf16(want[k].second)) > 1) return "a weight is off" + at;
+            if (dense.wd.bf16()[t * E + want[k].first] != all.wb.bf16()[t * K + k]) return "the dense table is off" + at;
+        }
+    }
+    for (const Out* o : {&dense, &bare}) {
+        if (o->ids.bytes != all.ids.bytes || o->w.bytes != all.w.bytes || o->wb.bytes != all.wb.bytes) return "the general loop differs from the routed rows";
+        if (o->wd.bytes != dense.wd.bytes) return "the dense table depends on the shared gate";
+    }
+    for (uint64_t t = 0; t < MOST; ++t)
+        for (uint64_t j = 0; j < 2 * SLOTS; ++j)
+            if (j % SLOTS >= E / 2 && dense.wd2.f32()[t * 2 * SLOTS + j] != all.wd2.f32()[t * 2 * SLOTS + j]) return "the shared expert's weights differ";
+    std::string note;
+    for (uint64_t T : {1, 2, 3, 4, 8, 16, 22, 24, 64}) {
+        const uint32_t most = T == 1 ? MOST : 3;
+        for (uint32_t i = 0; i < most; ++i) {
+            const uint64_t first = T == 1 ? i : (MOST - T) * i / 2;
+            e = run("moe_routesg", 1, first, T, one);
+            if (!e.empty()) return e;
+            if (!same(one.ids, 0, all.ids, first, T) || !same(one.w, 0, all.w, first, T) || !same(one.wb, 0, all.wb, first, T)) return "a row depends on the rows beside it, " + std::to_string(T) + " rows";
+        }
+        note += (note.empty() ? "" : ", ") + std::to_string(T) + " rows " + std::to_string(g_cycles);
+    }
+    // Scores as far below the best one as makes e^d a power of two, and up to 8 steps of FP32 on both sides of it: the vendor's v_exp_f32 is off
+    // by a factor of 2 at 42 of these. Seven of them a row, behind a best score of 0.
+    std::vector<float> deep;
+    for (int k = 1; k <= 122; ++k) {      // (a few further on a weight is below the normal numbers)
+        float d = float(-k * 0.69314718055994530942);
+        for (int i = 0; i < 8; ++i) d = std::nextafterf(d, 0.0f);
+        for (int i = 0; i < 17; ++i, d = std::nextafterf(d, -INFINITY)) deep.push_back(d);
+    }
+    const uint64_t DEEP = (deep.size() + K - 2) / (K - 1);
+    rows.assign(E * DEEP, -INFINITY);
+    gate.assign(DEEP, 0.0f);
+    for (uint64_t t = 0; t < DEEP; ++t) rows[t * E + 200] = 0.0f;
+    for (size_t i = 0; i < DEEP * (K - 1); ++i) rows[i / (K - 1) * E + 17 * (i % (K - 1) + 1)] = deep[i % deep.size()];
+    for (uint32_t flags : {1u, 0u}) {
+        e = run("moe_routesg", flags, 0, DEEP, one);
+        if (!e.empty()) return e;
+        std::string off;
+        size_t count = 0;
+        for (uint64_t t = 0; t < DEEP; ++t) {
+            const auto want = plain_route(&rows[t * E], E, K);
+            for (uint64_t k = 0; k < K; ++k) {
+                if (reinterpret_cast<const int32_t*>(one.ids.bytes.data())[t * K + k] != want[k].first) return "another expert in deep row " + std::to_string(t);
+                if (bf16_ulps(one.wb.bf16()[t * K + k], f32_to_bf16(want[k].second)) <= 1) continue;
+                char text[64];
+                std::snprintf(text, sizeof text, " %.9g", rows[t * E + want[k].first]);
+                if (++count <= 60) off += text;
+            }
+        }
+        if (count) return std::to_string(count) + " weights are off, of the scores" + off;
+    }
+    g_note = "cycles of the routed rows: " + note;
     return "";
 }
 
@@ -2934,6 +3155,126 @@ static std::string case_hc_mix(Glue& g) {
         note += (note.empty() ? "" : ", ") + std::to_string(T) + " rows " + std::to_string(before) + " -> " + std::to_string(g_cycles);
     }
     g_note = "cycles, formula -> kernel: " + note;
+    return "";
+}
+
+// What a damaged index key can do behind the products of the block scores, whose bits it can make anything: NaN of both
+// signs, infinity, huge values, any word at all. The scores have no sign, and the selection (with ranks, both builds) must take exactly its budget, all of it blocks the row has, the words nobody writes
+// stay, and the copies behind it must stay inside their slots and read only positions the row sees.
+static std::string case_qsa_bad_key(Glue& g) {
+    const uint32_t K = 512, FILLW = 0x5a5a5a5au;
+    std::mt19937 rng(20261224);
+    const char* kinds[] = {"NaN", "negative NaN", "infinity", "minus infinity", "3e38", "NaN of both signs", "any word"};
+    auto damage = [&](int kind) -> uint32_t {
+        switch (kind) { case 0: return 0x7fc00000u | (rng() & 0x3fffffu); case 1: return 0xffc00000u | (rng() & 0x3fffffu); case 2: return 0x7f800000u;
+                        case 3: return 0xff800000u; case 4: return 0x7f61b1e6u; case 5: return 0x7fc00000u | (rng() & 0x803fffffu); default: return uint32_t(rng()); } };
+    uint64_t rows = 0, copies = 0;
+    auto run_select = [&](const char* elf, uint64_t T, int32_t cursor, Buf& iss, Buf& bits, Buf& ranks, const std::string& at) -> std::string {
+        const uint64_t NB = iss.count() / T, NBW = bits.count() / 64 / T;
+        Buf cur(DATA_I32, {1}), qsel(DATA_I32, {64, 4 * NBW, T});
+        *reinterpret_cast<int32_t*>(cur.bytes.data()) = cursor;
+        for (Buf* b : {&qsel, &bits, &ranks}) std::fill(b->bytes.begin(), b->bytes.end(), 0x5a);
+        std::string e = simulate(g, elf, {&iss, &cur, &cur}, {&qsel, &bits, &ranks}, {0u, 0u, K}, nullptr, false, unsigned(T));
+        if (!e.empty()) return e;
+        const auto* b32 = reinterpret_cast<const uint32_t*>(bits.bytes.data());
+        const auto* r32 = reinterpret_cast<const uint32_t*>(ranks.bytes.data());
+        for (uint64_t t = 0; t < T; ++t) {
+            const int64_t p = cursor + int64_t(t), nb = (p + 1) / 4;
+            const uint32_t* u = reinterpret_cast<const uint32_t*>(iss.f32() + t * NB);
+            std::vector<uint64_t> key(static_cast<size_t>(nb));
+            for (int64_t b = 0; b < nb; ++b) key[size_t(b)] = (uint64_t(u[b] & 0x7fffffffu) << 32) | uint64_t(nb - 1 - b);
+            std::vector<uint64_t> sorted = key;
+            std::nth_element(sorted.begin(), sorted.begin() + (K - 1), sorted.end(), std::greater<uint64_t>());
+            const uint64_t kth = sorted[K - 1];
+            uint64_t n = 0; uint32_t sum = 0;
+            const uint64_t nwr = std::min<uint64_t>(uint64_t(p + 1 + 2047) / 2048, 4 * NBW), nbv = (nwr + 3) / 4;
+            for (uint64_t o = 0; o < 64 * NBW; ++o) {   // word o: blocks 32 o .. 32 o + 31
+                const size_t i = (t * NBW + o / 64) * 64 + (o % 64) / 2 + 32 * (o % 2);
+                if (o / 64 >= nbv) { if (b32[i] != FILLW || r32[i] != FILLW) return "a word behind the row was written" + at; continue; }
+                const uint32_t w = b32[i];
+                if (32 * int64_t(o) < nb && r32[i] != sum) return "a rank differs" + at;
+                for (int k = 0; k < 32; ++k) {
+                    const int64_t b = 32 * int64_t(o) + k; const bool is = w >> k & 1;
+                    if (is && b >= nb) return "block " + std::to_string(b) + " of " + std::to_string(nb) + " is named" + at;
+                    if (b < nb && is != (key[size_t(b)] >= kth)) return "block " + std::to_string(b) + " differs" + at;
+                    n += is;
+                }
+                const uint32_t pairs = (w | w >> 16) & 0xffff;
+                sum += uint32_t(__builtin_popcount(w)) + (uint32_t(__builtin_popcount(pairs)) << 16);
+            }
+            if (n != K) return std::to_string(n) + " blocks are named" + at;
+            ++rows;
+        }
+        return "";
+    };
+    // the scores of four products a block, some of them damaged, by the kernel that adds them
+    uint64_t strange = 0;
+    auto scores = [&](Buf& iss, uint64_t T, int32_t cursor, int kind, double share) -> std::string {
+        const uint64_t NB = iss.count() / T;
+        Buf isc(DATA_F32, {NB, 4 * T}), cur(DATA_I32, {1});
+        *reinterpret_cast<int32_t*>(cur.bytes.data()) = cursor;
+        for (size_t i = 0; i < isc.count(); ++i) isc.f32()[i] = float(int(rng() % 100000) - 30000) * 0.01f;
+        for (size_t i = 0; i < isc.count(); ++i) if (share >= 1.0 || rng() % 10000 < share * 10000) reinterpret_cast<uint32_t*>(isc.bytes.data())[i] = damage(kind);
+        for (size_t i = 0; i < iss.count(); ++i) reinterpret_cast<uint32_t*>(iss.bytes.data())[i] = 0xffffffffu;
+        std::string e = simulate(g, "qsa_score", {&isc, &cur, &cur}, {&iss}, {0u, 0u, K}, nullptr, false, unsigned((NB + 1023) / 1024), unsigned(T));
+        if (!e.empty()) return e;
+        for (uint64_t t = 0; t < T; ++t) for (uint64_t b = 0; b < (cursor + t + 1) / 4; ++b) {
+            const uint32_t u = reinterpret_cast<const uint32_t*>(iss.bytes.data())[t * NB + b];
+            if (u >> 31) return "a score has a sign";
+            strange += u >= 0x7f800000u;
+        }
+        return "";
+    };
+    for (int64_t blocks : {513, 8191, 65537}) for (int kind : {1, 2, 5, 6}) for (double share : {0.004, 1.0}) {
+        const bool wide = blocks + 1 > 65536;
+        const uint64_t T = wide ? 1 : 3, NBW = uint64_t(blocks + 1 + 2047) / 2048 + 1, NB = 2048 * NBW;
+        const int32_t cursor = int32_t(4 * blocks + 1);
+        const std::string at = " at " + std::to_string(blocks) + " blocks, " + kinds[kind] + ", share " + std::to_string(share);
+        Buf iss(DATA_F32, {NB, T}), bits(DATA_I32, {64, NBW, T}), ranks(DATA_I32, {64, NBW, T});
+        std::string e = scores(iss, T, cursor, kind, share);
+        if (e.empty()) e = run_select("qsa_selectr", T, cursor, iss, bits, ranks, at);
+        if (e.empty() && !wide) e = run_select("qsa_selectrs", T, cursor, iss, bits, ranks, at);
+        if (!e.empty()) return e;
+    }
+    // the two copies: rows of the caches carry their head and position, and one more row than the step has lies behind every output
+    const uint64_t G = 2176, GP = 4224, CH = 4096, NCH = 10, NB = 10240, NBW = 5, T = 3;
+    Buf kc(DATA_BF16, {256, CH, 2 * NCH}), vc(DATA_BF16, {256, CH, 2 * NCH});
+    for (Buf* b : {&kc, &vc}) for (uint64_t r = 0; r < 2 * NCH * CH; ++r) for (uint64_t i = 0; i < 256; ++i) {
+        const uint64_t h = r / CH % 2; uint64_t q = r % CH;
+        if (b == &vc) { const uint64_t l = q & 127; q = (q & ~uint64_t(127)) + (l & 1 ? 64 + l / 2 : l / 2); }   // (the V order)
+        q += r / CH / 2 * CH;
+        b->bf16()[r * 256 + i] = i % 128 == 0 ? uint16_t(h) : i % 128 == 1 ? uint16_t(q & 0xff) : i % 128 == 2 ? uint16_t(q >> 8) : uint16_t(0x1111);
+    }
+    for (int32_t cursor : {12533, 32766}) for (int kind : {1, 6}) for (double share : {0.004}) for (bool near : {true, false}) {
+        const std::string at = std::string(near ? " in the reply step's copy" : " in the prompt's copy") + " at " + std::to_string(cursor) + ", " + kinds[kind] + ", share " + std::to_string(share);
+        Buf iss(DATA_F32, {NB, T}), bits(DATA_I32, {64, NBW, T}), ranks(DATA_I32, {64, NBW, T}), cur(DATA_I32, {1});
+        *reinterpret_cast<int32_t*>(cur.bytes.data()) = cursor;
+        std::string e = scores(iss, T, cursor, kind, share);
+        if (e.empty()) e = run_select("qsa_selectrs", T, cursor, iss, bits, ranks, at);
+        if (!e.empty()) return e;
+        const uint64_t V = near ? GP : G, NS = near ? 24 : 3;
+        Buf qb(DATA_BF16, {256, 8 * T, 2}), q2(DATA_BF16, {256, 8, 2 * (T + 1)}), kg(DATA_BF16, {256, G, 2 * (T + 1)}), vg(DATA_BF16, {512, V, T + 1}), map(DATA_I32, {64, 10, T + 1});
+        for (Buf* b : {&q2, &kg, &vg, &map}) std::fill(b->bytes.begin(), b->bytes.end(), 0x5a);
+        const std::vector<uint32_t> words{uint32_t(T), 0u, K, uint32_t(NS), 12u};
+        std::vector<uint32_t> nw = words; nw.push_back(32768u);
+        e = near ? simulate(g, "qsa_near", {&qb, &kc, &vc, &bits, &ranks, &cur}, {&q2, &kg, &vg, &map}, nw, nullptr, false, T, NS)
+                 : simulate(g, "qsa_gatherp", {&qb, &kc, &vc, &bits, &cur}, {&q2, &kg, &vg}, words, nullptr, false, T, NS);
+        if (!e.empty()) return e;
+        for (uint64_t t = 0; t <= T; ++t) for (uint64_t h = 0; h < 2; ++h) {
+            const int64_t p = cursor + int64_t(t);
+            for (int which = 0; which < 2; ++which) for (uint64_t j = 0; j < (which ? V : G); ++j) {
+                const uint16_t* r = which ? vg.bf16() + ((t * V + j) * 2 + h) * 256 : kg.bf16() + ((2 * t + h) * G + j) * 256;
+                if (r[0] == 0x5a5a) { if (t < T && !which && j < 4 * K) return "a slot keeps what an earlier row left there" + at; continue; }
+                if (t == T) return "a slot behind the last row was written" + at;
+                if (r[3] != 0x1111) continue;   // zeros, or no position
+                if (r[0] != h) return "a slot of the other head was written" + at;
+                if (int64_t(r[1]) + 256 * int64_t(r[2]) > p) return "a position behind the row was read" + at;
+            }
+        }
+        for (uint64_t i = 640 * T; i < map.count(); ++i) if (reinterpret_cast<uint32_t*>(map.bytes.data())[i] != FILLW) return "the map behind the last row was written" + at;
+        ++copies;
+    }
+    g_note = std::to_string(rows) + " rows, " + std::to_string(strange) + " scores of infinity or NaN, " + std::to_string(copies) + " copies";
     return "";
 }
 
@@ -3636,6 +3977,82 @@ static std::string case_draft_tree(Glue& g) {
     return "";
 }
 
+// The attention softmax of the block drafters over the context and the block, in its four builds (a context ring or a flat cache; a block row
+// that sees the rows before it or the whole block), against a plain softmax: every weight within 2 BF16 steps, 0 wherever a row must not look,
+// windows that wrap, a block with little context and one with none. The scores behind the best one hold every power of two of e^d and 8 steps
+// of FP32 on both sides of it, where the vendor's v_exp_f32 is off by a factor of 2 at 42 numbers. A NaN a row sees makes its weights NaN;
+// one it does not see changes nothing.
+static std::string case_block_softmax(Glue& g) {
+    std::vector<float> deep;
+    for (int k = 1; k <= 122; ++k) {
+        float d = float(-k * 0.69314718055994530942);
+        for (int i = 0; i < 8; ++i) d = std::nextafterf(d, 0.0f);
+        for (int i = 0; i < 17; ++i, d = std::nextafterf(d, -INFINITY)) deep.push_back(d);
+    }
+    struct Build { const char* name; bool ring, causal; };
+    const Build builds[] = {{"ds_softmax", false, true}, {"df_softmax", false, false}, {"ds_softr", true, true}, {"df_softr", true, false}};
+    const auto inputs = [](Buf& cursor, Buf& lim, int at, int from) {
+        *reinterpret_cast<int32_t*>(cursor.bytes.data()) = at;
+        reinterpret_cast<int32_t*>(lim.bytes.data())[0] = from;
+        reinterpret_cast<int32_t*>(lim.bytes.data())[1] = -1;
+    };
+    // the cycles of one core at the sizes of the engine's drafters, with a full window
+    std::string note;
+    for (const Build& b : builds)
+        for (auto [T, W, N, cur] : {std::array<uint32_t, 4>{16, 8192, 10496, 9000}, {8, 2048, 2432, 2200}}) {
+            Buf sc(DATA_F32, {N, 2 * T, 1}), sb(DATA_F32, {128, 2 * T, 1}), c(DATA_I32, {1}), lim(DATA_I32, {2}), pc(DATA_BF16, sc.sizes), pb(DATA_BF16, sb.sizes);
+            inputs(c, lim, int(cur), -1);
+            const std::string e = simulate(g, b.name, {&sc, &sb, &c, &lim}, {&pc, &pb}, {T, N, W}, nullptr, false, 2 * T);
+            if (!e.empty()) return e;
+            note += (note.empty() ? "cycles: " : ", ") + std::string(b.name) + " " + std::to_string(2 * T) + " rows of " + std::to_string(W) + " " + std::to_string(g_cycles);
+        }
+    constexpr uint32_t T = 8, W = 600, N = 1024, R = 2 * T, G = 2, B = 128;
+    std::mt19937 rng(5);
+    std::normal_distribution<float> normal(0.f, 6.f);
+    for (const Build& b : builds)
+        for (int cur : {0, 5, 599, 1000, 1024, 3333})
+            for (int kind : {0, 1, 2}) {      // plain scores, deep ones, a NaN in every third row
+                if (!b.ring && cur > int(N)) continue;
+                const int from = b.ring && cur == 1000 ? 700 : -1;      // the first position the ring holds
+                Buf sc(DATA_F32, {N, R, G}), sb(DATA_F32, {B, R, G}), c(DATA_I32, {1}), lim(DATA_I32, {2}), pc(DATA_BF16, sc.sizes), pb(DATA_BF16, sb.sizes);
+                inputs(c, lim, cur, from);
+                std::fill_n(pc.bf16(), pc.count(), uint16_t(0x4000));
+                std::fill_n(pb.bf16(), pb.count(), uint16_t(0x4000));
+                for (size_t i = 0; i < sc.count(); ++i) sc.f32()[i] = kind == 1 ? deep[(i + i / N * 601) % deep.size()] : normal(rng);
+                for (size_t i = 0; i < sb.count(); ++i) sb.f32()[i] = kind == 1 ? (i % B == 0 ? 0.f : deep[i * 7 % deep.size()]) : normal(rng);
+                for (size_t p = 0; kind == 2 && p < R * G; p += 3) sc.f32()[p * N + 3] = sb.f32()[p * B + 5] = NAN;
+                const std::string e = simulate(g, b.name, {&sc, &sb, &c, &lim}, {&pc, &pb}, {T, N, W}, nullptr, false, R * G);
+                if (!e.empty()) return e;
+                std::string first;
+                size_t off = 0;
+                for (size_t p = 0; p < R * G; ++p) {
+                    const int t = int(p % T), low = std::max(cur + t - int(W - 1), std::max(from, 0));
+                    std::vector<std::pair<size_t, double>> seen;
+                    for (int q = low; q < cur; ++q) seen.push_back({size_t(q) % N, sc.f32()[p * N + size_t(q) % N]});
+                    for (int q = 0; q < (b.causal ? t + 1 : int(T)); ++q) seen.push_back({N + size_t(q), sb.f32()[p * B + size_t(q)]});
+                    double most = -INFINITY, sum = 0;
+                    bool nan = false;
+                    for (const auto& s : seen) { nan |= std::isnan(s.second); most = std::max(most, s.second); }
+                    std::vector<double> want(N + B, 0.0);
+                    for (const auto& s : seen) sum += std::exp(s.second - most);
+                    for (const auto& s : seen) want[s.first] = nan ? NAN : std::exp(s.second - most) / sum;
+                    for (size_t i = 0; i < N + B; ++i) {      // (the two halves of 128 weights lie in turns)
+                        const uint16_t got = i < N ? pc.bf16()[p * N + i] : pb.bf16()[p * B + i - N];
+                        const double w = want[i / 128 * 128 + (i & 1) * 64 + i % 128 / 2];
+                        const float have = bf16_to_f32(got);
+                        // (the kernels' e^d ends at d = -87)
+                        if (std::isnan(w) ? std::isnan(have) : w == 0 ? got == 0 || (nan && std::isnan(have)) : w < 2e-38 ? have >= 0 && have < 2e-38 : !std::isnan(have) && bf16_ulps(got, f32_to_bf16(float(w))) <= 2) continue;
+                        char text[160];
+                        std::snprintf(text, sizeof text, "%s, position %d, scores %d, row %zu, place %zu: %.6g for %.6g", b.name, cur, kind, p, i, have, w);
+                        if (!off++) first = text;
+                    }
+                }
+                if (off) return first + ", " + std::to_string(off) + " weights in all; " + note;
+            }
+    g_note = note;
+    return "";
+}
+
 // An independent partial sort checks both the retained candidates and the
 // maximum omitted value. Work in integer keys to preserve both signs of zero.
 static std::string case_direct_shortlist(Glue& g) {
@@ -3975,6 +4392,351 @@ static std::string case_direct_swiglu(Glue& g) {
     return "";
 }
 
+// Reference greedy argmax on BF16 logits: lowest index among equal maxima; 0 (NO_PICK) if any element in 0..n is NaN or +/-Inf.
+static int32_t ref_argmax_bf16(const uint16_t* row, unsigned n) {
+    for (unsigned i = 0; i < n; ++i)
+        if ((row[i] & 0x7F80u) == 0x7F80u) return 0;
+    float best = -3.4e38f;
+    int32_t best_i = 0;
+    for (unsigned i = 0; i < n; ++i) {
+        const float v = bf16_to_f32(row[i]);
+        if (v > best) { best = v; best_i = static_cast<int32_t>(i); }
+    }
+    return best_i;
+}
+
+static const uint16_t kArgmaxNonFinite[] = {0x7FC0u, 0xFFC0u, 0x7F81u, 0xFFFFu, 0x7F80u, 0xFF80u};
+
+static std::string case_ga_argmax(Glue& g) {
+    std::mt19937 rng(637);
+    auto run_check = [&](unsigned V, unsigned stride, unsigned T, const std::vector<uint16_t>& data, const char* label) -> std::string {
+        Buf x(DATA_BF16, {stride, T}), idx(DATA_I32, {1, T});
+        memcpy(x.bf16(), data.data(), data.size() * sizeof(uint16_t));
+        if (stride != V) { x.sizes[0] = V; x.strides = {1, stride}; }
+        std::string e = simulate(g, "ga_argmax", {&x}, {&idx}, {}, nullptr, false, T);
+        if (!e.empty()) return std::string(label) + ": " + e;
+        const auto* got = reinterpret_cast<const int32_t*>(idx.bytes.data());
+        for (unsigned t = 0; t < T; ++t) {
+            const int32_t want = ref_argmax_bf16(&data[t * stride], V);
+            if (got[t] != want)
+                return std::string(label) + " (V=" + std::to_string(V) + ", col=" + std::to_string(t) + "): got " + std::to_string(got[t]) + ", want " + std::to_string(want);
+        }
+        return "";
+    };
+    for (unsigned V : {1u, 63u, 64u, 65u, 127u, 128u, 129u, 255u, 256u, 300u}) {
+        const unsigned stride = ((V + 127u) / 128u) * 128u;
+        constexpr unsigned T = 4;
+        std::vector<uint16_t> d(stride * T, 0x7FC0u);
+        auto fill_finite = [&](unsigned col, bool all_neg) {
+            for (unsigned i = 0; i < V; ++i) {
+                float v = all_neg ? (-1.0f - float(rng() % 500) * 0.25f) : (float(int(rng() % 2000) - 1000) * 0.05f);
+                d[col * stride + i] = f32_to_bf16(v);
+            }
+            for (unsigned i = V; i < stride; ++i) d[col * stride + i] = kArgmaxNonFinite[i % 6];
+        };
+        // col 0: finite normal; col 1: all-negative; col 2: extreme negative (0xFF7F) + tie; col 3: +/-0.0 tie
+        fill_finite(0, false);
+        fill_finite(1, true);
+        for (unsigned i = 0; i < V; ++i) d[2 * stride + i] = 0xFF7Fu;
+        if (V >= 3) {
+            d[2 * stride + 1] = f32_to_bf16(-100.0f);
+            d[2 * stride + V - 1] = f32_to_bf16(-100.0f);
+        }
+        for (unsigned i = 0; i < V; ++i) d[3 * stride + i] = f32_to_bf16(-5.0f);
+        if (V >= 2) {
+            d[3 * stride + V / 2] = 0x8000u;        // -0.0
+            d[3 * stride + V - 1] = 0x0000u;        // +0.0 (ties -0.0, lower index must win)
+        }
+        std::string e = run_check(V, stride, T, d, "finite+tail_poison");
+        if (!e.empty()) return e;
+        if (V == 128u || V == 255u) {
+            std::vector<uint16_t> dense(V * T);
+            for (unsigned t = 0; t < T; ++t)
+                for (unsigned i = 0; i < V; ++i) dense[t * V + i] = d[t * stride + i];
+            e = run_check(V, V, T, dense, "finite_dense");
+            if (!e.empty()) return e;
+        }
+        // Mixed multi-column: col 0 finite (winner > 0 if V > 1), col 1 single NaN, col 2 single +Inf, col 3 single -Inf
+        for (unsigned pos : {0u, V / 2, V - 1}) {
+            for (uint16_t nan_bits : {uint16_t(0x7FC0u), uint16_t(0xFFC0u), uint16_t(0x7F81u), uint16_t(0xFFFFu)}) {
+                for (unsigned c = 0; c < T; ++c) {
+                    fill_finite(c, false);
+                    if (V > 1) d[c * stride + (pos == V - 1 ? 1u : V - 1)] = f32_to_bf16(500.0f);
+                }
+                d[1 * stride + pos] = nan_bits;
+                d[2 * stride + pos] = 0x7F80u;
+                d[3 * stride + pos] = 0xFF80u;
+                e = run_check(V, stride, T, d, "partial_nonfinite");
+                if (!e.empty()) return e;
+            }
+        }
+        // All-NaN / all-Inf columns alongside finite column
+        fill_finite(0, false);
+        if (V > 1) d[V - 1] = f32_to_bf16(500.0f);
+        for (unsigned i = 0; i < V; ++i) d[1 * stride + i] = 0x7FC0u;
+        for (unsigned i = 0; i < V; ++i) d[2 * stride + i] = 0xFF80u;
+        for (unsigned i = 0; i < V; ++i) d[3 * stride + i] = 0x7F80u;
+        e = run_check(V, stride, T, d, "all_nonfinite");
+        if (!e.empty()) return e;
+    }
+    g_note = "finite/ties/negatives, partial NaN/+-Inf -> 0, tail-padded NaN/Inf ignored";
+    return "";
+}
+
+static std::string case_ik_argmax(Glue& g) {
+    constexpr unsigned V_PAD = 256, T = 4;
+    std::mt19937 rng(638);
+    auto run_check = [&](unsigned nv, const std::vector<uint16_t>& data, const char* label) -> std::string {
+        Buf x(DATA_BF16, {V_PAD, T}), idx(DATA_I32, {1, T});
+        memcpy(x.bf16(), data.data(), data.size() * sizeof(uint16_t));
+        std::string e = simulate(g, "ik_argmax", {&x}, {&idx}, {nv}, nullptr, false, T);
+        if (!e.empty()) return std::string(label) + ": " + e;
+        const unsigned eff = (nv > 0 && nv < V_PAD) ? nv : V_PAD;
+        const auto* got = reinterpret_cast<const int32_t*>(idx.bytes.data());
+        for (unsigned t = 0; t < T; ++t) {
+            const int32_t want = ref_argmax_bf16(&data[t * V_PAD], eff);
+            if (got[t] != want)
+                return std::string(label) + " (NV=" + std::to_string(nv) + ", col=" + std::to_string(t) + "): got " + std::to_string(got[t]) + ", want " + std::to_string(want);
+        }
+        return "";
+    };
+    for (unsigned nv : {0u, 1u, 63u, 64u, 65u, 127u, 128u, 129u, 130u, 255u, 256u}) {
+        const unsigned eff = (nv > 0 && nv < V_PAD) ? nv : V_PAD;
+        std::vector<uint16_t> d(V_PAD * T);
+        auto fill_finite_poison_tail = [&](unsigned col, bool all_neg) {
+            for (unsigned i = 0; i < eff; ++i) {
+                float v = all_neg ? (-2.0f - float(rng() % 500) * 0.25f) : (float(int(rng() % 2000) - 1000) * 0.05f);
+                d[col * V_PAD + i] = f32_to_bf16(v);
+            }
+            for (unsigned i = eff; i < V_PAD; ++i) d[col * V_PAD + i] = kArgmaxNonFinite[i % 6];
+        };
+        fill_finite_poison_tail(0, false);
+        if (eff > 1) d[0 * V_PAD + eff - 1] = f32_to_bf16(600.0f);
+        fill_finite_poison_tail(1, true);
+        for (unsigned i = 0; i < eff; ++i) d[2 * V_PAD + i] = 0xFF7Fu;
+        for (unsigned i = eff; i < V_PAD; ++i) d[2 * V_PAD + i] = 0x7F80u;
+        if (eff >= 130) {
+            d[2 * V_PAD + 3] = f32_to_bf16(-12.0f);
+            d[2 * V_PAD + 129] = f32_to_bf16(-12.0f);
+        }
+        for (unsigned i = 0; i < eff; ++i) d[3 * V_PAD + i] = f32_to_bf16(-1.0f);
+        for (unsigned i = eff; i < V_PAD; ++i) d[3 * V_PAD + i] = 0x7FC0u;
+        if (eff >= 2) { d[3 * V_PAD + 1] = 0x0000u; d[3 * V_PAD + eff - 1] = 0x8000u; }
+        std::string e = run_check(nv, d, "finite+tail_poison");
+        if (!e.empty()) return e;
+        for (unsigned pos : {0u, eff / 2, eff - 1}) {
+            for (uint16_t bad : kArgmaxNonFinite) {
+                for (unsigned c = 0; c < T; ++c) {
+                    fill_finite_poison_tail(c, false);
+                    if (eff > 1) d[c * V_PAD + (pos == eff - 1 ? 1u : eff - 1)] = f32_to_bf16(500.0f);
+                }
+                d[1 * V_PAD + pos] = bad;
+                d[2 * V_PAD + pos] = 0x7F80u;
+                d[3 * V_PAD + pos] = 0xFF80u;
+                e = run_check(nv, d, "partial_nonfinite");
+                if (!e.empty()) return e;
+            }
+        }
+        fill_finite_poison_tail(0, false);
+        if (eff > 1) d[eff - 1] = f32_to_bf16(500.0f);
+        for (unsigned c = 1; c < T; ++c)
+            for (unsigned i = 0; i < V_PAD; ++i) d[c * V_PAD + i] = kArgmaxNonFinite[(c + i) % 6];
+        e = run_check(nv, d, "all_nonfinite");
+        if (!e.empty()) return e;
+    }
+    g_note = "NV masking with tail NaN/+-Inf, finite/ties/negatives, partial NaN/+-Inf -> 0";
+    return "";
+}
+
+static std::string case_ik_margmax(Glue& g) {
+    constexpr unsigned V_PAD = 256, TR = 3;
+    std::mt19937 rng(639);
+    auto run_check = [&](unsigned col, unsigned nv, const std::vector<uint16_t>& base_d,
+                         const std::vector<uint16_t>& bias_d, const std::vector<uint16_t>& bf_d,
+                         const char* label) -> std::string {
+        Buf base(DATA_BF16, {V_PAD, TR}), bias(DATA_BF16, {V_PAD, 1}), bf(DATA_BF16, {V_PAD}), idx(DATA_I32, {1, 1});
+        memcpy(base.bf16(), base_d.data(), base_d.size() * sizeof(uint16_t));
+        memcpy(bias.bf16(), bias_d.data(), bias_d.size() * sizeof(uint16_t));
+        memcpy(bf.bf16(), bf_d.data(), bf_d.size() * sizeof(uint16_t));
+        std::string e = simulate(g, "ik_margmax", {&base, &bias, &bf}, {&idx}, {col, nv}, nullptr, false, 1);
+        if (!e.empty()) return std::string(label) + ": " + e;
+        const unsigned eff = (nv > 0 && nv < V_PAD) ? nv : V_PAD;
+        std::vector<uint16_t> z(eff);
+        for (unsigned i = 0; i < eff; ++i) {
+            const float sum = bf16_to_f32(base_d[col * V_PAD + i]) + bf16_to_f32(bias_d[i]) + bf16_to_f32(bf_d[i]);
+            z[i] = f32_to_bf16(sum);
+        }
+        const int32_t want = ref_argmax_bf16(z.data(), eff);
+        const int32_t got = *reinterpret_cast<const int32_t*>(idx.bytes.data());
+        if (got != want)
+            return std::string(label) + " (col=" + std::to_string(col) + ", NV=" + std::to_string(nv) + "): got " + std::to_string(got) + ", want " + std::to_string(want);
+        return "";
+    };
+    for (unsigned nv : {0u, 1u, 63u, 64u, 65u, 127u, 128u, 129u, 130u, 255u, 256u}) {
+        const unsigned eff = (nv > 0 && nv < V_PAD) ? nv : V_PAD;
+        const unsigned col = nv % TR;
+        auto make_finite = [&](bool all_neg) {
+            std::vector<uint16_t> base_d(V_PAD * TR, 0x7FC0u), bias_d(V_PAD, 0x7F80u), bf_d(V_PAD, 0xFF80u);
+            for (unsigned i = 0; i < eff; ++i) {
+                float a = all_neg ? (-2.0f - float(rng() % 200) * 0.1f) : (float(int(rng() % 1000) - 500) * 0.02f);
+                float b = all_neg ? (-1.0f - float(rng() % 100) * 0.1f) : (float(int(rng() % 400) - 200) * 0.02f);
+                float c = all_neg ? (-0.5f) : (float(int(rng() % 200) - 100) * 0.01f);
+                base_d[col * V_PAD + i] = f32_to_bf16(a);
+                bias_d[i] = f32_to_bf16(b);
+                bf_d[i] = f32_to_bf16(c);
+            }
+            for (unsigned i = eff; i < V_PAD; ++i) {
+                base_d[col * V_PAD + i] = kArgmaxNonFinite[i % 6];
+                bias_d[i] = kArgmaxNonFinite[(i + 2) % 6];
+                bf_d[i] = kArgmaxNonFinite[(i + 4) % 6];
+            }
+            return std::tuple<std::vector<uint16_t>, std::vector<uint16_t>, std::vector<uint16_t>>(
+                std::move(base_d), std::move(bias_d), std::move(bf_d));
+        };
+        {
+            auto [base_d, bias_d, bf_d] = make_finite(false);
+            if (eff > 1) base_d[col * V_PAD + eff - 1] = f32_to_bf16(100.0f);
+            std::string e = run_check(col, nv, base_d, bias_d, bf_d, "finite+tail_poison");
+            if (!e.empty()) return e;
+        }
+        {
+            auto [base_d, bias_d, bf_d] = make_finite(true);
+            for (unsigned i = 0; i < eff; ++i) { base_d[col * V_PAD + i] = f32_to_bf16(-20.0f); bias_d[i] = 0; bf_d[i] = 0; }
+            if (eff >= 3) {
+                base_d[col * V_PAD + 2] = f32_to_bf16(-3.0f);
+                base_d[col * V_PAD + eff - 1] = f32_to_bf16(-3.0f);
+            }
+            std::string e = run_check(col, nv, base_d, bias_d, bf_d, "all_neg_tie");
+            if (!e.empty()) return e;
+        }
+        for (unsigned pos : {0u, eff / 2, eff - 1}) {
+            for (uint16_t bad : kArgmaxNonFinite) {
+                for (unsigned which = 0; which < 3; ++which) {
+                    auto [base_d, bias_d, bf_d] = make_finite(false);
+                    if (eff > 1) base_d[col * V_PAD + (pos == eff - 1 ? 1u : eff - 1)] = f32_to_bf16(100.0f);
+                    if (which == 0) base_d[col * V_PAD + pos] = bad;
+                    else if (which == 1) bias_d[pos] = bad;
+                    else bf_d[pos] = bad;
+                    std::string e = run_check(col, nv, base_d, bias_d, bf_d, "partial_nonfinite");
+                    if (!e.empty()) return e;
+                }
+            }
+        }
+        {
+            auto [base_d, bias_d, bf_d] = make_finite(false);
+            if (eff > 1) base_d[col * V_PAD + 1] = f32_to_bf16(100.0f);
+            base_d[col * V_PAD + eff - 1] = 0x7F7Fu;
+            bias_d[eff - 1] = 0x7F7Fu;
+            bf_d[eff - 1] = 0x0000u;
+            std::string e = run_check(col, nv, base_d, bias_d, bf_d, "sum_overflow_inf");
+            if (!e.empty()) return e;
+        }
+        {
+            auto [base_d, bias_d, bf_d] = make_finite(false);
+            for (unsigned i = 0; i < eff; ++i) base_d[col * V_PAD + i] = 0x7FC0u;
+            std::string e = run_check(col, nv, base_d, bias_d, bf_d, "all_nan");
+            if (!e.empty()) return e;
+        }
+    }
+    g_note = "base+bias+bf finite/ties/overflow, NV tail NaN/+-Inf ignored, partial NaN/+-Inf -> 0";
+    return "";
+}
+
+static uint16_t ref_softcap_bf16(uint16_t x_bits, float cap) {
+    if ((x_bits & 0x7F80u) == 0x7F80u) return 0x7FC0u;
+    if (cap <= 0.0f) return x_bits;
+    const float xf = bf16_to_f32(x_bits);
+    const float d = bf16_to_f32(f32_to_bf16(xf / cap));
+    const float h = bf16_to_f32(f32_to_bf16(std::tanh(d)));
+    return f32_to_bf16(h * cap);
+}
+
+static std::string case_ik_softcap(Glue& g) {
+    constexpr unsigned V = 384, T = 2;
+    std::mt19937 rng(640);
+    std::uniform_real_distribution<float> dist(-200.f, 200.f);
+    for (float cap : {30.0f, 0.0f}) {
+        uint32_t cap_bits = 0; memcpy(&cap_bits, &cap, 4);
+        for (unsigned nv : {0u, 128u, 200u, 384u}) {
+            const unsigned eff = (nv > 0 && nv < V) ? nv : V;
+            Buf x(DATA_BF16, {V, T}), y(DATA_BF16, {V, T});
+            for (unsigned i = 0; i < V * T; ++i) x.bf16()[i] = f32_to_bf16(dist(rng));
+            // Row 0: single NaN/+-Inf probes in valid region + poisoned tail; Row 1: all-NaN
+            for (unsigned k = 0; k < 6 && k < eff; ++k) x.bf16()[k] = kArgmaxNonFinite[k];
+            if (eff > 10) x.bf16()[eff - 1] = 0x7F80u;
+            for (unsigned i = eff; i < V; ++i) x.bf16()[i] = kArgmaxNonFinite[i % 6];
+            for (unsigned i = 0; i < V; ++i) x.bf16()[V + i] = 0x7FC0u;
+            std::string e = simulate(g, "ik_softcap", {&x}, {&y}, {cap_bits, nv}, nullptr, false, V / 128, T);
+            if (!e.empty()) return "ik_softcap: " + e;
+            for (unsigned t = 0; t < T; ++t) for (unsigned c = 0; c < V; ++c) {
+                const uint16_t got = y.bf16()[t * V + c];
+                if (c >= eff) {
+                    if (got != 0xFF7Fu) return "ik_softcap tail col " + std::to_string(c) + " got " + std::to_string(got) + ", want 0xFF7F";
+                    continue;
+                }
+                const uint16_t in_b = x.bf16()[t * V + c];
+                if ((in_b & 0x7F80u) == 0x7F80u) {
+                    if (got != 0x7FC0u) return "ik_softcap non-finite col " + std::to_string(c) + " got " + std::to_string(got) + ", want 0x7FC0";
+                    continue;
+                }
+                const uint16_t want = ref_softcap_bf16(in_b, cap);
+                if (bf16_ulps(want, got) > (cap > 0.0f ? 1 : 0))
+                    return "ik_softcap finite mismatch at col " + std::to_string(c);
+            }
+        }
+    }
+    g_note = "cap=30 and cap=0: non-finite valid -> 0x7FC0, tail >= NV -> 0xFF7F, finite exact";
+    return "";
+}
+
+static std::string case_ik_mcap(Glue& g) {
+    constexpr unsigned V = 384, TR = 2;
+    std::mt19937 rng(641);
+    std::uniform_real_distribution<float> dist(-60.f, 60.f);
+    for (float cap : {30.0f, 0.0f}) {
+        uint32_t cap_bits = 0; memcpy(&cap_bits, &cap, 4);
+        for (unsigned nv : {0u, 128u, 200u, 384u}) {
+            const unsigned eff = (nv > 0 && nv < V) ? nv : V;
+            const unsigned col = nv % TR;
+            Buf base(DATA_BF16, {V, TR}), bias(DATA_BF16, {V, 1}), bf(DATA_BF16, {V}), y(DATA_BF16, {V, 1});
+            for (unsigned i = 0; i < V * TR; ++i) base.bf16()[i] = 0x7FC0u; // poison other col
+            for (unsigned i = 0; i < V; ++i) {
+                base.bf16()[col * V + i] = f32_to_bf16(dist(rng));
+                bias.bf16()[i] = f32_to_bf16(dist(rng) * 0.25f);
+                bf.bf16()[i] = f32_to_bf16(dist(rng) * 0.125f);
+            }
+            // Non-finite probes in base (0..5), bias (6), bf (7), finite sum overflow (8), tail >= NV poisoned
+            for (unsigned k = 0; k < 6 && k < eff; ++k) base.bf16()[col * V + k] = kArgmaxNonFinite[k];
+            if (eff > 8) {
+                bias.bf16()[6] = 0x7FC0u;
+                bf.bf16()[7] = 0xFF80u;
+                base.bf16()[col * V + 8] = 0x7F7Fu; bias.bf16()[8] = 0x7F7Fu; bf.bf16()[8] = 0;
+            }
+            for (unsigned i = eff; i < V; ++i) { base.bf16()[col * V + i] = 0x7FC0u; bias.bf16()[i] = 0x7F80u; bf.bf16()[i] = 0xFF80u; }
+            std::string e = simulate(g, "ik_mcap", {&base, &bias, &bf}, {&y}, {col, nv, cap_bits}, nullptr, false, V / 128);
+            if (!e.empty()) return "ik_mcap: " + e;
+            for (unsigned c = 0; c < V; ++c) {
+                const uint16_t got = y.bf16()[c];
+                if (c >= eff) {
+                    if (got != 0xFF7Fu) return "ik_mcap tail col " + std::to_string(c) + " got " + std::to_string(got) + ", want 0xFF7F";
+                    continue;
+                }
+                const float s = bf16_to_f32(base.bf16()[col * V + c]) + bf16_to_f32(bias.bf16()[c]) + bf16_to_f32(bf.bf16()[c]);
+                const uint16_t sb = f32_to_bf16(s);
+                if ((sb & 0x7F80u) == 0x7F80u) {
+                    if (got != 0x7FC0u) return "ik_mcap non-finite col " + std::to_string(c) + " got " + std::to_string(got) + ", want 0x7FC0";
+                    continue;
+                }
+                const uint16_t want = ref_softcap_bf16(sb, cap);
+                if (bf16_ulps(want, got) > (cap > 0.0f ? 1 : 0))
+                    return "ik_mcap finite mismatch at col " + std::to_string(c);
+            }
+        }
+    }
+    g_note = "cap=30 and cap=0: non-finite/overflow valid -> 0x7FC0, tail >= NV -> 0xFF7F, finite exact";
+    return "";
+}
+
 // The soft cap that bans tokens writes what the plain one writes, but for the banned ids of every row: the lowest finite value.
 static std::string case_ga_softcap_ban(Glue& g) {
     constexpr unsigned V = 66048, T = 2;   // past 2^16, where a 16-bit distance would wrap
@@ -3995,6 +4757,34 @@ static std::string case_ga_softcap_ban(Glue& g) {
             uint16_t want = plain.bf16()[i];
             for (unsigned r = 0; r < 4; ++r) if (id >= l[2 * r] && id < l[2 * r] + l[2 * r + 1]) want = 0xFF7F;
             if (y.bf16()[i] != want) return "from " + std::to_string(l[0]) + ": id " + std::to_string(id) + " holds " + std::to_string(y.bf16()[i]) + ", not " + std::to_string(want);
+        }
+    }
+    // Non-finite preservation: NaN and +/-Inf must output quiet NaN (0x7FC0) on both ga_softcap
+    // and ga_softcap_ban (including inside banned ranges), never finite +cap or 0xFF7F.
+    {
+        constexpr unsigned NV = 512;
+        Buf nx(DATA_BF16, {NV, 2}), ny(DATA_BF16, {NV, 2}), by(DATA_BF16, {NV, 2});
+        for (unsigned i = 0; i < NV; ++i) nx.bf16()[i] = f32_to_bf16(float(int(i) - 256) * 0.25f);
+        for (unsigned k = 0; k < 6; ++k) {
+            nx.bf16()[k] = kArgmaxNonFinite[k];         // unbanned slots
+            nx.bf16()[200 + k] = kArgmaxNonFinite[k];   // inside banned range [200, 264)
+        }
+        for (unsigned i = 0; i < NV; ++i) nx.bf16()[NV + i] = 0x7FC0u; // all-NaN row
+        e = simulate(g, "ga_softcap", {&nx}, {&ny}, {bits}, nullptr, false, NV / 256, 2);
+        if (!e.empty()) return "ga_softcap non-finite: " + e;
+        e = simulate(g, "ga_softcap_ban", {&nx}, {&by}, {bits, 200, 64, 0, 0, 0, 0, 0, 0}, nullptr, false, NV / 256, 2);
+        if (!e.empty()) return "ga_softcap_ban non-finite: " + e;
+        for (unsigned t = 0; t < 2; ++t) for (unsigned c = 0; c < NV; ++c) {
+            const uint16_t in_b = nx.bf16()[t * NV + c];
+            const bool is_nf = (in_b & 0x7F80u) == 0x7F80u;
+            const bool banned = c >= 200 && c < 264;
+            if (is_nf) {
+                if (ny.bf16()[t * NV + c] != 0x7FC0u) return "ga_softcap swallowed non-finite at col " + std::to_string(c);
+                if (by.bf16()[t * NV + c] != 0x7FC0u) return "ga_softcap_ban swallowed non-finite at col " + std::to_string(c);
+            } else {
+                const uint16_t want_ban = banned ? 0xFF7Fu : ny.bf16()[t * NV + c];
+                if (by.bf16()[t * NV + c] != want_ban) return "ga_softcap_ban finite mismatch at col " + std::to_string(c);
+            }
         }
     }
     return "";
@@ -4473,7 +5263,29 @@ static std::string case_mg_logit_softcap(Glue& g) {
         if (!be.empty()) return "blocks: " + be;
         if (memcmp(whole.bytes.data(), blocks.bytes.data(), whole.bytes.size())) return "blocks of columns are not the whole launch";
     }
-    g_note = "max ulps=" + std::to_string(worst) + ", padded slots masked, uncapped passthrough 0 ulps, blocks as the whole";
+    // Non-finite preservation: NaN / +/-Inf in valid columns < VOCAB must output quiet NaN (0x7FC0),
+    // while padded columns >= VOCAB remain finite -1000.0 (0xC47A) even if input is NaN/Inf.
+    {
+        Buf nx(DATA_BF16, {V, T}), ny(DATA_BF16, {V, T});
+        for (size_t i = 0; i < V; ++i) nx.bf16()[i] = f32_to_bf16(dist(rng));
+        for (size_t k = 0; k < 6; ++k) nx.bf16()[k] = kArgmaxNonFinite[k];
+        nx.bf16()[VOCAB - 1] = 0x7F80u;
+        for (size_t c = VOCAB; c < V; ++c) nx.bf16()[c] = kArgmaxNonFinite[c % 6];
+        for (size_t c = 0; c < V; ++c) nx.bf16()[V + c] = 0x7FC0u; // all-NaN row
+        std::string ne = simulate(g, "mg_logit_softcap", {&nx}, {&ny}, {mb, cb, static_cast<uint32_t>(VOCAB), 0}, nullptr, false, V / 256, T);
+        if (!ne.empty()) return "non-finite: " + ne;
+        for (size_t t = 0; t < T; ++t) for (size_t c = 0; c < V; ++c) {
+            const uint16_t got = ny.bf16()[t * V + c];
+            if (c >= VOCAB) {
+                if (got != pad_val) return "non-finite padded col " + std::to_string(c) + " not masked to -1000";
+                continue;
+            }
+            const uint16_t in_b = nx.bf16()[t * V + c];
+            if ((in_b & 0x7F80u) == 0x7F80u && got != 0x7FC0u)
+                return "mg_logit_softcap swallowed non-finite at col " + std::to_string(c);
+        }
+    }
+    g_note = "max ulps=" + std::to_string(worst) + ", padded slots masked, uncapped passthrough 0 ulps, blocks as the whole, non-finite -> 0x7FC0";
     return "";
 }
 
@@ -5144,6 +5956,10 @@ static const Case CASES[] = {
     {"vit_clip", case_vit_clip},
     {"ga_audio", case_ga_audio},
     {"direct_shortlist", case_direct_shortlist},
+    {"direct_gdn_sides_r2", [](Glue& g) { return case_direct_gdn_sides(g, 2); }},
+    {"direct_gdn_sides_r3", [](Glue& g) { return case_direct_gdn_sides(g, 3); }},
+    {"direct_gdn_lanes_r2", [](Glue& g) { return case_direct_gdn_lanes(g, 32); }},
+    {"direct_gdn_lanes_r3", [](Glue& g) { return case_direct_gdn_lanes(g, 48); }},
     {"direct_gdn_grid_r2_1", [](Glue& g) { return case_direct_gdn_grid(g, 2, {1}); }},
     {"direct_gdn_grid_r2_1_slot", [](Glue& g) { return case_direct_gdn_grid(g, 2, {1}, 1); }},
     {"direct_gdn_grid_r2_2", [](Glue& g) { return case_direct_gdn_grid(g, 2, {2}); }},
@@ -5189,6 +6005,11 @@ static const Case CASES[] = {
     {"direct_swiglu", case_direct_swiglu},
     {"direct_embed", case_direct_embed},
     {"rope_at", case_rope_at},
+    {"ga_argmax", case_ga_argmax},
+    {"ik_argmax", case_ik_argmax},
+    {"ik_margmax", case_ik_margmax},
+    {"ik_softcap", case_ik_softcap},
+    {"ik_mcap", case_ik_mcap},
     {"ga_softcap_ban", case_ga_softcap_ban},
     {"ga_ple", case_ga_ple},
     {"direct_wave", case_direct_wave_plan},
@@ -5210,6 +6031,7 @@ static const Case CASES[] = {
     {"attn_vpair", case_attn_vpair},
     {"attn_softmax8", case_attn_softmax8},
     {"draft_tree", case_draft_tree},
+    {"block_softmax", case_block_softmax},
     {"draft_fp8", case_draft_fp8},
     {"attn_vnat8", case_attn_vnat8},
     {"attn_softmax16_fp8", case_attn_softmax16_fp8},
@@ -5631,7 +6453,7 @@ static const Case CASES[] = {
       }},
      {"moe_route", [](Glue& g) -> std::string {
           const uint64_t E = 256, T = 4, K = 8;
-          Buf logits(DATA_BF16, {E, T}), sgl(DATA_BF16, {1, T});
+          Buf logits(DATA_F32, {E, T}), sgl(DATA_BF16, {1, T});
           uint32_t st = 0x12345678u;
           auto rnd = [&](float sc) { st = st * 1664525u + 1013904223u; return (float(int(st >> 16) - 32768) / 32768.0f) * sc; };
           for (uint64_t t = 0; t < T; ++t) {
@@ -5641,7 +6463,7 @@ static const Case CASES[] = {
                   if (t == 2 && (e == 3 || e == 131)) v = -0.0f;             // -0.0 vs +0.0
                   if (t == 2 && e == 64) v = 0.0f;
                   if (t == 3) v = -std::fabs(v) - 0.5f;                      // all negative
-                  logits.bf16()[t * E + e] = f32_to_bf16(v);
+                  logits.f32()[t * E + e] = v;
               }
               sgl.bf16()[t] = f32_to_bf16(rnd(2.0f));
           }
@@ -5652,18 +6474,7 @@ static const Case CASES[] = {
           const auto c0 = g_cycles;
           auto* idsp = reinterpret_cast<const int32_t*>(ids.bytes.data());
           for (uint64_t t = 0; t < T; ++t) {
-              std::vector<std::pair<float, int>> cand;
-              for (uint64_t e = 0; e < E; ++e) cand.push_back({bf16_to_f32(logits.bf16()[t * E + e]), int(e)});
-              std::stable_sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) {
-                  if (a.first != b.first) return a.first > b.first;
-                  return a.second < b.second;
-              });
-              float m0 = cand[0].first, S = 0.f;
-              std::vector<float> p(K);
-              for (uint64_t k = 0; k < K; ++k) { p[k] = std::exp(cand[k].first - m0); S += p[k]; }
-              std::vector<std::pair<int, float>> pairs;
-              for (uint64_t k = 0; k < K; ++k) pairs.push_back({cand[k].second, round_bf16(p[k] * (1.f / S))});
-              std::sort(pairs.begin(), pairs.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+              const auto pairs = plain_route(&logits.f32()[t * E], E, K);
               for (uint64_t k = 0; k < K; ++k) {
                   int got_id = idsp[t * K + k];
                   if (got_id != pairs[k].first) {
@@ -5726,6 +6537,7 @@ static const Case CASES[] = {
     {"moe_routed", case_moe_routed},
     {"qsa_gatherp", case_qsa_gatherp},
     {"qsa_near", case_qsa_near},
+    {"qsa_bad_key", case_qsa_bad_key},
     {"qsa_select", [](Glue& g) { return case_qsa_select(g, false); }},
     {"qsa_select_wide", [](Glue& g) { return case_qsa_select(g, true); }},
     {"k8v4_roundtrip", [](Glue& g) -> std::string {

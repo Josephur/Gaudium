@@ -5,6 +5,8 @@
 //! A kernel whose source loads and stores the same operand must be in [`LOOKED_AT`], with the reason why
 //! it never loads what it stored. The scan follows macros and helper functions, not addresses: two
 //! operands that a program places at one address, or a tensor built from another, need a reader.
+//! One such kernel is `gdn_prep_dec_gaudi2.c` with `GDN_SIDES`: it takes both sides of a layer's kept
+//! rows as one operand under several names, loads a row of one side and stores to the other alone.
 
 use std::{
     collections::{BTreeMap, BTreeSet},

@@ -362,9 +362,9 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
                 .expect("Direct DSpine transport");
             assert!(src.contains("runtime::run(") && src.contains("self.ready.tapped"));
             assert!(owner.contains("nic::Hooks::bind(") && owner.contains("nic::Hooks::close"));
-            // Only a paged cache can retain Radar summaries at the same addresses.
-            assert!(owner.contains("let retained = if self.layout.long()"));
-            assert!(owner.contains("t.begin(0, p.insight.clone(), retained)"));
+            // Only rows that never left a paged cache keep their Radar summaries.
+            assert!(owner.contains("self.cache.as_ref().filter(|_| self.layout.long()).map_or_else(InPlace::default, |c| c.in_place(rows))"));
+            assert_eq!(owner.matches("t.begin(0, p.insight.clone(), self.in_place(report.reused_tokens))").count(), 2);
             assert!(owner.contains("tap.previous(self.s, 0, pos as u64)?") && owner.contains("overlap_radar(previous_keys.take()"));
             assert!(owner.contains("delivery.finish()") && owner.contains("host.while_delivering("));
             assert!(nic.contains("DirectPlan::for_lanes("));

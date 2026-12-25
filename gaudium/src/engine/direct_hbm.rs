@@ -13,14 +13,22 @@
 /// and one 4 KiB page, and keeps 224 bytes of its own, so two pages more cover both.
 pub(crate) const SCAL_POOLS: u64 = (160 << 20) + 2 * 4096;
 
-/// The user HBM of the card host tests plan for (an HL-225's stated size).
-#[cfg(test)]
+/// The user HBM of the card that host tests and the mock engine plan for (an HL-225's stated size).
 pub(crate) const TEST_CARD_BYTES: u64 = 102_273_908_736;
 
 /// The most a session may plan on a card stating `card` user bytes.
 // TODO(rusty-bends-overhaul): limit(card) + SCAL_POOLS == card when card >= SCAL_POOLS, else 0.
 pub(crate) fn limit_of(card: u64) -> u64 {
     card.saturating_sub(SCAL_POOLS)
+}
+
+/// The size once read, or the one the mock engine plans for.
+#[cfg_attr(test, allow(dead_code))]
+static CARD: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+/// Plans for a card of `bytes` in this process, without asking the driver (the mock engine).
+pub(crate) fn assume(bytes: u64) {
+    let _ = CARD.set(bytes);
 }
 
 /// The most a session may plan on this host's card, or why it is not known. A size once read is
@@ -33,7 +41,6 @@ pub(crate) fn limit() -> Result<u64, String> {
     }
     #[cfg(not(test))]
     {
-        static CARD: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         card_bytes(&CARD, || crate::media::probe::probe_hw_media().map(|p| p.dram_size_bytes)).map(limit_of)
     }
 }

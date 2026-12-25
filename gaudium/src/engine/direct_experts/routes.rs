@@ -35,6 +35,15 @@ pub(crate) fn opened(mut s: DagSession) -> Result<DagSession> {
     Ok(s)
 }
 
+/// `policy` for an owner that runs many programs one behind the other: a program's run table starts
+/// at the slot the firmware's counter stands on. Otherwise an empty run sets that counter back before
+/// most programs, which is the only thing [`DagSession::run_sequence`] saves over single runs. So the
+/// owner keeps its checks between two programs.
+// TODO(rusty-bends-overhaul): every option but the start slot stays as it was opened.
+fn continued(policy: CompactSetupPolicy) -> CompactSetupPolicy {
+    CompactSetupPolicy { allow_nonzero_initial_cursor: true, ..policy }
+}
+
 fn setup(sdk: CompactSetupPolicy) -> CompactSetupPolicy {
     CompactSetupPolicy { end_trains_early: false, end_fused_trains_early: false, ..sdk }
 }
@@ -60,12 +69,15 @@ impl Images {
         Ok(Self { nic })
     }
 
-    /// Opens the card with the first of `sizes` it has room for.
+    /// Opens the card with the first of `sizes` it has room for. Whoever takes the session starts its
+    /// reports ([`super::reports::Counters::begin`]) and closes it by [`super::reports::close`].
     pub(crate) fn open(&self, sizes: &[DagCandidate], lease: &Lease, arcs: &VerifiedArcs) -> Result<DagSession> {
-        match &self.nic {
-            Some(root) => nic_profile::open_choosing(root, sizes, lease, arcs),
-            None => opened(DagSession::open_compact_mme_reports_choosing(sizes)?.0),
-        }
+        let mut s = match &self.nic {
+            Some(root) => nic_profile::open_choosing(root, sizes, lease, arcs)?,
+            None => opened(DagSession::open_compact_mme_reports_choosing(sizes)?.0)?,
+        };
+        s.set_compact_setup_policy(continued(s.compact_setup_policy()))?;
+        Ok(s)
     }
 }
 
@@ -242,6 +254,15 @@ mod tests {
             }
         }
         assert!(opens >= 5, "found only {opens}");
+    }
+
+    #[test]
+    fn a_table_goes_on_from_the_counter_and_no_other_option_changes() {
+        for sdk in [CompactSetupPolicy::NONE, CompactSetupPolicy::default(), setup(CompactSetupPolicy::default())] {
+            let ours = continued(sdk);
+            assert!(ours.allow_nonzero_initial_cursor);
+            assert_eq!(CompactSetupPolicy { allow_nonzero_initial_cursor: sdk.allow_nonzero_initial_cursor, ..ours }, sdk);
+        }
     }
 
     #[test]

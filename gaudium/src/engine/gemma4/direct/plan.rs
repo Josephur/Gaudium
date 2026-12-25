@@ -6,7 +6,7 @@
 //! memory plan the parent checks before it asks for the card, and at the session's arena for
 //! the programs. A context that does not fit is refused with its byte count.
 use crate::core::kv_cache::KV8_TABLE_LEN;
-use crate::engine::direct_lanes::LaneKeep;
+use crate::engine::{direct_lanes::LaneKeep, direct_row_list::LIST_BYTES};
 use crate::engine::gemma4::{G4Dims, G4NormMode, G4_CHUNK};
 use crate::engine::insight::direct::Blocks;
 use crate::model_spec::ModelSpec;
@@ -475,6 +475,8 @@ pub(crate) struct Layout {
     pub(crate) fin: Span,
     pub(crate) logits: Span,
     pub(crate) capped: Span,
+    /// The lists of the capped rows' best scores ([`Lister`](crate::engine::direct_row_list::Lister)).
+    pub(crate) lists: Span,
     /// [`Extra::suppress`].
     pub(crate) suppress: Vec<[u32; 2]>,
     /// Steering direction, dose cell and residual workspace when `--steer` is configured.
@@ -960,6 +962,7 @@ impl Layout {
                 })
             })
             .transpose()?;
+        let lists = vec(&mut a, s * LIST_BYTES, &mut io)?;
         bytes.io = io;
 
         let used = a.used();
@@ -981,6 +984,7 @@ impl Layout {
             fin,
             logits,
             capped,
+            lists,
             suppress: suppress.clone(),
             steer: steer_layout,
             watched: *watched,
@@ -1314,7 +1318,7 @@ fn round(
             dr.acts.push(acts(a, d, lanes, hid, flow, [input, out], q, &mut 0)?);
         }
     }
-    let step = Layout { rows, fin, logits: a.take(n * d.vocab * bf)?, capped: a.take(n * d.vocab * bf)?, step, draft, steer: round_steer, ..one.clone() };
+    let step = Layout { rows, fin, logits: a.take(n * d.vocab * bf)?, capped: a.take(n * d.vocab * bf)?, lists: a.take(n * LIST_BYTES)?, step, draft, steer: round_steer, ..one.clone() };
     let of = |dec: &Decoder, step: &[Acts], each: u32| -> Result<Vec<Vec<Acts>>, String> {
         let lane = |lane: u32| {
             let line = flow.cursor.subspan(u64::from(lane) * LINE, LINE).map_err(|e| format!("lane {lane} cursor: {e}"))?;
@@ -1451,7 +1455,7 @@ mod tests {
         let g = l.glob;
         v.extend([g.scores[0], g.scores[1], g.probs[0], g.probs[1], g.part, g.stats]);
         v.extend(g.values.iter().flatten());
-        v.extend([l.sel, l.fin, l.logits, l.capped]);
+        v.extend([l.sel, l.fin, l.logits, l.capped, l.lists]);
         v
     }
 
@@ -1468,11 +1472,12 @@ mod tests {
             let all: String = [&l.plain, l.drafted.as_ref().unwrap()].map(step).concat();
             (crate::synapse::recipe_cache::sha256_hex(all.as_bytes())[..16].to_string(), one.end, l.bytes)
         };
-        for (spec, fp8, kept) in [(e4b(), false, "17e2dbafa7e3b61d"), (b12(), true, "2d80086a69533048"), (b31(), false, "1a48ffd53db53c33")] {
+        let kept = [(e4b(), false), (b12(), true), (b31(), false)].map(|(spec, fp8)| {
             let [plain, seen] = [false, true].map(|watched| digest(&spec, fp8, watched));
-            assert_eq!(plain.0, kept);
             assert!(plain.0 != seen.0 && (plain.1, plain.2) == (seen.1, seen.2));
-        }
+            plain.0
+        });
+        assert_eq!(kept, ["d73e2f92e3ce9833", "a8e30a78fec0d1ed", "83ad6a1d37154c18"]);
     }
 
     #[test]

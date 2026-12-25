@@ -51,6 +51,10 @@ pub const BLOCK: usize = 32 << 10;
 const FLUSH: u64 = 256 << 20;
 /// Age after which an unfinished file belongs to no process that still saves.
 const ABANDONED: Duration = Duration::from_secs(24 * 3600);
+/// `O_NONBLOCK`: no effect on a regular file.
+const NONBLOCK: i32 = 0o4000;
+/// Largest note of speeds: twice what a load writes.
+const MAX_NOTE: u64 = 4 << 10;
 const MAGIC: &[u8; 8] = b"GDPROMPT";
 const FORMAT: u64 = 2;
 const EXTENSION: &str = "prompt";
@@ -250,6 +254,9 @@ pub struct Store {
     names: Mutex<Names>,
     #[cfg(test)]
     pub(crate) stall: std::sync::Arc<Mutex<Stall>>,
+    /// The same for what is not read from a file: the names and the note of speeds (block 0), and writes.
+    #[cfg(test)]
+    pub(crate) stall_rest: std::sync::Arc<Mutex<Stall>>,
 }
 
 /// What the files of a directory are named by, as this program knows it without asking the drive.
@@ -308,10 +315,28 @@ impl Stall {
     }
 }
 
+/// Longest wait for the first check of the directory: a drive at rest starts in less.
+const ANSWERS: Duration = Duration::from_secs(30);
+
+/// What `ask` returns, or `None` when it takes longer than `most`: its thread is left alone then.
+// TODO(rusty-bends-overhaul): the caller waits `most` at the longest.
+fn within<T: Send + 'static>(most: Duration, ask: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    // (nobody takes an answer that comes too late)
+    std::thread::Builder::new().name("prompt-dir".into()).spawn(move || drop(tx.send(ask()))).ok()?;
+    rx.recv_timeout(most).ok()
+}
+
 impl Store {
     /// Opens the directory, and makes it (for its user only) when it is not there. Checked before
-    /// the card is opened.
+    /// the card is opened, by a thread of its own: a drive that does not answer refuses the load.
     pub fn check_dir(cfg: &Config) -> Result<(), String> {
+        let own = cfg.clone();
+        within(ANSWERS, move || Self::open_dir(&own))
+            .unwrap_or_else(|| Err(format!("{FLAG_DIR} {}: the drive has not answered for {} s", cfg.dir.display(), ANSWERS.as_secs())))
+    }
+
+    fn open_dir(cfg: &Config) -> Result<(), String> {
         let dir = &cfg.dir;
         let fail = |e: std::io::Error| format!("{FLAG_DIR} {}: {e}", dir.display());
         if !dir.exists() {
@@ -341,7 +366,7 @@ impl Store {
     }
 
     pub fn new(cfg: &Config, key: Key) -> Self {
-        Self { dir: cfg.dir.clone(), save: cfg.save, limit: cfg.limit, reserve: RESERVE, build: build_id().into(), any_build: cfg.any_build, key, drafter: String::new(), names: Default::default(), #[cfg(test)] stall: Default::default() }
+        Self { dir: cfg.dir.clone(), save: cfg.save, limit: cfg.limit, reserve: RESERVE, build: build_id().into(), any_build: cfg.any_build, key, drafter: String::new(), names: Default::default(), #[cfg(test)] stall: Default::default(), #[cfg(test)] stall_rest: Default::default() }
     }
 
     fn speed_path(&self) -> PathBuf {
@@ -349,8 +374,16 @@ impl Store {
     }
 
     /// The note beside the files on how fast loads with this key read prompts (empty: none).
+    // TODO(rusty-bends-overhaul): at most [`MAX_NOTE`] bytes are read, of a file of this user.
     pub fn speeds(&self) -> String {
-        fs::read_to_string(self.speed_path()).unwrap_or_default()
+        #[cfg(test)]
+        Stall::at(&self.stall_rest, 0);
+        let mut text = String::new();
+        let read = own_file(&self.speed_path()).ok().filter(|(_, meta)| meta.len() <= MAX_NOTE);
+        match read.map(|(f, _)| f.take(MAX_NOTE).read_to_string(&mut text)) {
+            Some(Ok(_)) => text,
+            _ => String::new(),
+        }
     }
 
     /// Replaces that note. Without it, or with another, only the choice between a file and reading differs.
@@ -385,6 +418,8 @@ impl Store {
     // began behind it lacks it.
     pub fn list(&self) -> Vec<((u64, String), PathBuf)> {
         let lock = || self.names.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        Stall::at(&self.stall_rest, 0);
         loop {
             let written = lock().written;
             let files: Vec<_> = fs::read_dir(&self.dir).into_iter().flatten().flatten().filter_map(|f| Some((named(&f.path())?, f.path()))).collect();
@@ -444,12 +479,7 @@ impl Store {
     /// Opens a file and checks all of it but its blocks. Returns the build that wrote it too.
     fn open(&self, path: &Path, ids: &[i32]) -> Result<(File, Body, String), String> {
         let why = |e: std::io::Error| e.to_string();
-        let mut f = File::open(path).map_err(why)?;
-        let meta = f.metadata().map_err(why)?;
-        let own = fs::metadata("/proc/self").map_err(why)?.uid();
-        if !meta.is_file() || meta.uid() != own || meta.mode() & 0o022 != 0 {
-            return Err("it is not a file only this user can write".into());
-        }
+        let (mut f, meta) = own_file(path)?;
         let mut lead = [0; 24];
         f.read_exact(&mut lead).map_err(why)?;
         let word = |i: usize| u64::from_le_bytes(lead[i..i + 8].try_into().unwrap());
@@ -585,6 +615,8 @@ impl Store {
                 return Err(Fault::Card(format!("{} of {n} bytes came from the card", data.len())));
             }
             let sum = crc32c(0, &data);
+            #[cfg(test)]
+            Stall::at(&self.stall_rest, (total(body) - left) / BLOCK as u64);
             f.write_all(&data).and_then(|()| f.write_all(&sum.to_le_bytes())).map_err(&fault)?;
             left -= n as u64;
             dirty += n as u64;
@@ -763,6 +795,21 @@ fn switches_of(vars: impl Iterator<Item = (String, String)>, prefixes: &[&str]) 
     if set.is_empty() { "none".into() } else { set.join(" ") }
 }
 
+/// Opens a file of a store to read it. What lies under its name may be anything: a pipe nobody writes to
+/// would hold up an ordinary open for ever.
+// TODO(rusty-bends-overhaul): only a regular file that this user alone can write is returned, and none
+// is waited for.
+fn own_file(path: &Path) -> Result<(File, fs::Metadata), String> {
+    let why = |e: std::io::Error| e.to_string();
+    let f = OpenOptions::new().read(true).custom_flags(NONBLOCK).open(path).map_err(why)?;
+    let meta = f.metadata().map_err(why)?;
+    let own = fs::metadata("/proc/self").map_err(why)?.uid();
+    if !meta.is_file() || meta.uid() != own || meta.mode() & 0o022 != 0 {
+        return Err("it is not a file only this user can write".into());
+    }
+    Ok((f, meta))
+}
+
 fn private(path: &Path) -> std::io::Result<File> {
     OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
 }
@@ -860,13 +907,29 @@ fn crc32c_bytes(crc: u32, data: &[u8]) -> u32 {
     !data.iter().fold(!crc, |c, &b| (c >> 8) ^ table[((c ^ u32::from(b)) & 255) as usize])
 }
 
+/// What `f` returns, which a hanging drive must not hold up (a test that fails, not one that never ends).
+#[cfg(test)]
+pub(crate) fn at_once<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(f()));
+    rx.recv_timeout(Duration::from_secs(20)).expect("it waits for the drive")
+}
+
 /// A store of a test, in a directory of its own, whatever room its disk has.
 #[cfg(test)]
 pub(crate) fn of_test(dir: &Path, save: Option<SaveAt>) -> (Config, Store) {
     let cfg = Config { dir: dir.into(), save, limit: DEFAULT_LIMIT, any_build: false, ends: false };
     Store::check_dir(&cfg).unwrap();
-    let store = Store { reserve: 0, ..Store::new(&cfg, Key(vec![("target", "test".into())])) };
+    let store = Store::new(&cfg, Key(vec![("target", "test".into())])).in_any_room();
     (cfg, store)
+}
+
+#[cfg(test)]
+impl Store {
+    /// For a test, whose disk may be nearly full.
+    pub(crate) fn in_any_room(self) -> Self {
+        Self { reserve: 0, ..self }
+    }
 }
 
 #[cfg(test)]
@@ -907,6 +970,14 @@ mod tests {
         let mut card = Fake { state: vec![], at: 0 };
         s.find(prompt, 0, 4).ok_or(Fault::File("none".into()))?.read(body, &mut card)?;
         Ok(card.state)
+    }
+
+    #[test]
+    fn a_drive_that_hangs_at_the_first_check_does_not_hold_up_the_start() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let got = at_once(move || (within(Duration::from_millis(20), move || rx.recv().is_ok()), tx));
+        assert_eq!(got.0, None);
+        assert_eq!(within(Duration::from_secs(20), || 7), Some(7));
     }
 
     #[test]
@@ -977,6 +1048,23 @@ mod tests {
         let bare = plain.write(&prompt[..13], [4096, 0], &mut Fake { state: vec![1; 4096], at: 0 }).unwrap();
         let why = one.open(&bare, &prompt[..13]).unwrap_err();
         assert!(bare != one.path(&prompt[..13]) && why.contains("no drafter's state"), "{why}");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_pipe_under_the_name_of_a_file_or_note_holds_nobody_up() {
+        let d = dir("pipe");
+        let s = store(&d, "FP8");
+        s.keep_speeds("0 9 5\n");
+        assert_eq!(s.speeds(), "0 9 5\n");
+        fs::write(s.speed_path(), "0 9 5\n".repeat(1000)).unwrap();
+        assert_eq!(s.speeds(), "", "no load writes a note as long");
+        fs::remove_file(s.speed_path()).unwrap();
+        let prompt: Vec<i32> = (0..40).collect();
+        for path in [s.speed_path(), s.path(&prompt[..33])] {
+            assert!(std::process::Command::new("mkfifo").args(["-m", "600"]).arg(path).status().unwrap().success());
+        }
+        assert_eq!(at_once(move || (s.speeds(), s.find(&prompt, 0, 4).is_some())), (String::new(), false));
         fs::remove_dir_all(&d).unwrap();
     }
 

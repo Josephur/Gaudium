@@ -8,7 +8,7 @@
 //! An image takes one row of the prompt for each of its tiles: the encoder's rows stand there in place
 //! of the embedded placeholders ([`super::runtime::Engine::tile`]).
 use crate::engine::direct_image::{image_ids, image_runs, ImageLimits};
-use crate::engine::direct_vit::{room::Loan, rows::par_rows, AdapterWeights, DirectVit, Form, LayerWeights, Norm, Patches, Projection, Tower};
+use crate::engine::direct_vit::{room::Loan, rows::par_rows, AdapterWeights, DirectVit, Form, Hold, LayerWeights, Norm, Patches, Projection, Tower, Workspace};
 use crate::engine::inkling2::vision::{interp_taps, inv_freq, rope_positions, rope_row, vision_spec, IkvDims, StTower, TowerSource};
 use crate::engine::lane_media::{Fault, LaneEncoder, LaneImages, LaneInputs};
 use crate::engine::qwen3::prefix_cache::ImageId;
@@ -18,7 +18,7 @@ use crate::safetensors::SafetensorsStore;
 use crate::vision::host_vit::{gemm_bf16_linear, host_vision_threads, layer_norm_rows, LayerNormWeights, PackedLinear};
 use crate::vision::{PreparedImage, VisionSpec};
 use crate::verified::VisDevice;
-use g2cf_exec::{arena::Span, runtime::dag::{DagSession, ResidentBuffer}};
+use g2cf_exec::runtime::dag::DagSession;
 use std::{path::Path, sync::Arc};
 
 type Reply<T> = Result<T, String>;
@@ -34,9 +34,69 @@ pub(crate) struct Images {
     pub(crate) spec: VisionSpec,
     pub(crate) dims: IkvDims,
     pub(crate) tower: Tower,
+    /// What the encoder keeps in the prompt scratch beside its own ([`hold`]).
+    pub(crate) hold: Hold,
+}
+
+/// How the encoder of a load holds what it works on. `keeps`: whether a load that does so keeps a prompt
+/// position on every lane. The encoder lends its largest buffers only where nothing would be kept
+/// otherwise: every other load stays as it is, and its pictures cost no more.
+// TODO(rusty-bends-overhaul): a load that keeps a prompt with `Hold::Own` has it, and one with `Hold::Lent`
+// keeps a prompt that it would not keep otherwise.
+pub(super) fn hold(keeps: impl Fn(Hold) -> bool) -> Hold {
+    if !keeps(Hold::Own) && keeps(Hold::Lent) { Hold::Lent } else { Hold::Own }
 }
 
 impl Images {
+    /// Host memory of [`CardVision::load`]: [`Front`] stays in host memory, while the adapter
+    /// projections stay alive beside one layer at a time, its padded upload buffer, or the zero
+    /// and rotation tables written during [`DirectVit::load`].
+    // TODO(rusty-bends-overhaul): keeps covers Front and scratch covers every transient host
+    // buffer alive at one moment during CardVision::load.
+    pub(super) fn host_stage(&self) -> crate::hostmem::Stage {
+        let (d, t) = (&self.dims, &self.tower);
+        let keeps = Front::bytes(d);
+        let adapter = d.proj.saturating_mul(d.merged().saturating_add(d.out)).saturating_mul(2);
+        let layer_w = 4u64
+            .saturating_mul(d.hid.saturating_mul(d.hid).saturating_mul(2).saturating_add(d.hid.saturating_mul(4)))
+            .saturating_add(2u64.saturating_mul(d.inter.saturating_mul(d.hid).saturating_mul(2)))
+            .saturating_add(d.inter.saturating_add(d.hid).saturating_mul(4))
+            .saturating_add(4u64.saturating_mul(d.hid.saturating_mul(4)));
+        let inner = u64::from(t.mlp).next_multiple_of(256);
+        let wide = u64::from(t.heads).saturating_mul(128);
+        let layer_pad = u64::from(t.width)
+            .saturating_mul(inner.max(wide))
+            .saturating_mul(2)
+            .max(d.hid.saturating_mul(d.inter.max(d.hid)).saturating_mul(2));
+        let adapter_pad = t
+            .adapter
+            .windows(2)
+            .map(|w| u64::from(w[0]).saturating_mul(u64::from(w[1])).saturating_mul(2))
+            .max()
+            .unwrap_or(0);
+        let input_zero = if self.hold == Hold::Own {
+            u64::from(t.width).saturating_mul(u64::from(t.slots)).saturating_mul(4)
+        } else {
+            0
+        };
+        let merged_zero = t
+            .adapter
+            .first()
+            .map_or(0, |&k| u64::from(k).saturating_mul(u64::from(t.tokens())).saturating_mul(2));
+        let turn_table = u64::from(t.slots).saturating_mul(128 * 4);
+        let transient = layer_w
+            .saturating_add(layer_pad)
+            .max(adapter_pad)
+            .max(input_zero)
+            .max(merged_zero)
+            .max(turn_table);
+        crate::hostmem::Stage {
+            what: "loading the vision tower",
+            keeps,
+            scratch: adapter.saturating_add(transient),
+        }
+    }
+
     /// What a load of `cfg` takes of images (`None`: none).
     // TODO(rusty-bends-overhaul): a load that takes images has an encoder for the largest one it admits.
     pub(super) fn of(cfg: &EngineConfig) -> Reply<Option<Self>> {
@@ -53,7 +113,7 @@ impl Images {
         let config = read("config.json").map_err(|e| format!("load config.json: {e}"))?;
         let dims = IkvDims::from_config_json(&config)?;
         let spec = vision_spec(&config, read("processor_config.json").ok().as_deref())?;
-        Ok(Some(Self { tower: tower(&dims, cfg.vision_max_patches)?, spec, dims }))
+        Ok(Some(Self { tower: tower(&dims, cfg.vision_max_patches)?, spec, dims, hold: Hold::Own }))
     }
 }
 
@@ -110,6 +170,16 @@ struct Front {
 }
 
 impl Front {
+    /// Host memory [`Self::load`] keeps for the lifetime of the vision tower: the packed patch
+    /// projection, the f32 position table, the class embedding and the pre-layer norm.
+    // TODO(rusty-bends-overhaul): bytes covers every heap buffer held by Front.
+    fn bytes(d: &IkvDims) -> u64 {
+        PackedLinear::bytes_of(d.hid, d.row_len())
+            .saturating_add(d.grid.saturating_mul(d.grid).saturating_mul(d.hid).saturating_mul(4))
+            .saturating_add(d.hid.saturating_mul(4))
+            .saturating_add(LayerNormWeights::bytes_of(d.hid))
+    }
+
     fn load(src: &dyn TowerSource, d: &IkvDims) -> Reply<Self> {
         let at = |name: &str| format!("backbone.embeddings.{name}");
         let (hid, row) = (d.hid as usize, d.row_len() as usize);
@@ -185,7 +255,7 @@ pub(crate) struct CardVision {
 impl CardVision {
     /// Places the encoder in the session's data arena and uploads the checkpoint's weights. Its layers
     /// work in `work`, where the model leaves nothing between two of its programs, or in bytes of their own.
-    pub(crate) fn load(session: &mut DagSession, kernels_dir: &Path, store: &SafetensorsStore, dims: IkvDims, tower: Tower, work: Option<(ResidentBuffer, Span)>) -> Result<Self, Box<dyn std::error::Error>> {
+    pub(crate) fn load(session: &mut DagSession, kernels_dir: &Path, store: &SafetensorsStore, dims: IkvDims, tower: Tower, work: Option<Workspace>) -> Result<Self, Box<dyn std::error::Error>> {
         let src = StTower(store);
         let front = Front::load(&src, &dims)?;
         let adapter = [projection(&src, "proj_in", [dims.proj, dims.merged()], false)?, projection(&src, "proj_out", [dims.out, dims.proj], false)?];
@@ -256,7 +326,7 @@ pub(super) struct Pictures {
 impl Pictures {
     pub(super) fn new(cfg: &EngineConfig, lanes: usize, spec: VisionSpec) -> Self {
         let limits = ImageLimits::new("Inkling 2", cfg, Some(&spec));
-        Self { images: LaneImages { spec, limits, inputs: LaneInputs::new(lanes, LaneEncoder::Card) }, marks: vec![vec![]; lanes] }
+        Self { images: LaneImages::new(spec, limits, LaneInputs::new(lanes, LaneEncoder::Card)), marks: vec![vec![]; lanes] }
     }
 
     /// The request of lane `lane` with this `prompt` begins, with the images the lane was brought.
@@ -265,7 +335,7 @@ impl Pictures {
     pub(super) fn begin(&mut self, lane: usize, prompt: &[i32]) -> Reply<()> {
         let (pads, marks) = (self.images.spec.pads(), &mut self.marks[lane]);
         marks.clear();
-        self.images.inputs.begin(lane, |images| {
+        self.images.inputs.begin(lane, prompt, |images| {
             let runs = image_runs(prompt, |t| pads.contains(&t), images)?;
             *marks = image_ids(images, &runs);
             Ok(runs)
@@ -311,6 +381,60 @@ pub(crate) mod tests {
         }
         let why = tower(&dims(), 8192).unwrap_err();
         assert!(why.contains("up to 8188 patches (2047 tokens), not 8192"), "{why}");
+    }
+
+    /// The encoder lends its buffers where a load keeps a prompt by that alone. Four lanes of 262,144
+    /// positions with drafts and FP8 experts keep one without that, and do it on a card with less room;
+    /// loads that keep one anyway, or none either way, have the plan they had.
+    // TODO(rusty-bends-overhaul): see [`hold`].
+    #[test]
+    fn the_encoder_lends_its_buffers_only_where_a_prompt_is_kept_by_that() {
+        use crate::engine::{direct_hbm, direct_lanes::LaneKeep, direct_owner, inkling2::direct::{draft, plan}};
+        use g2cf_exec::runtime::dag::{MAX_COMPACT_SHARED_BYTES, MAX_COMPACT_WIDE_SHARED_BYTES};
+        let tower = inkling(4096);
+        let parts = |hold| DirectVit::hbm_parts(&tower, hold).unwrap();
+        let ([weights, own, work], [same, rest, lent]) = (parts(Hold::Own), parts(Hold::Lent));
+        assert_eq!(weights, same);
+        // (what moves is as large in the workspace, whole pages aside)
+        assert!(own - rest > 51 << 20 && (lent - work).abs_diff(own - rest) <= 4096, "{own} {rest} {work} {lent}");
+        // (a served load of several lanes has the wide command area too)
+        let wide = MAX_COMPACT_WIDE_SHARED_BYTES - MAX_COMPACT_SHARED_BYTES - direct_owner::wide_commands(4);
+        let limit = direct_hbm::limit().unwrap() - wide;
+        let within = |limit: u64, max_ctx: u64, lanes: usize, fp8: bool, slots: u64, vision: [u64; 3]| {
+            let d = draft::tests::drafting(fp8);
+            plan::fit_lanes(&d, max_ctx, limit, lanes, LaneKeep { slots, ..LaneKeep::default() }, plan::TapRows::default(), vision, plan::MIN_TILE)
+        };
+        let of = |max_ctx, lanes, fp8| hold(|hold| within(limit, max_ctx, lanes, fp8, 1, parts(hold)).is_ok());
+        assert_eq!(of(262_144, 4, true), Hold::Own);
+        // with tiles of 256 rows, the attention over the far end in halves, and of 1,024 in a load that keeps
+        // nothing
+        let of_slots = |slots| within(limit, 262_144, 4, true, slots, parts(Hold::Own)).unwrap();
+        for (what, p, rows, halves) in [("a kept prompt", of_slots(1), 256, true), ("none", of_slots(0), 1024, false)] {
+            eprintln!("4 x 262144 with pictures and {what}: {} of {limit} bytes, {}-row tiles, in halves {}", p.serving_bytes().unwrap(), p.tile, p.attend != u64::MAX);
+            assert_eq!((p.tile, p.attend != u64::MAX), (rows, halves), "{what}");
+        }
+        // a byte less than the narrowest tiles need beside an encoder with buffers of its own
+        let limit = {
+            let keep = LaneKeep { slots: 1, ..LaneKeep::default() };
+            let mut p = plan::build_lanes(&draft::tests::drafting(true), 262_144, plan::MIN_TILE, 4, keep).unwrap();
+            (p.vision, p.scratch) = ([weights, own], p.scratch.max(work));
+            p.serving_bytes().unwrap() - 1
+        };
+        let fit = |slots, vision| within(limit, 262_144, 4, true, slots, vision);
+        assert_eq!(hold(|hold| fit(1, parts(hold)).is_ok()), Hold::Lent);
+        let kept = fit(1, parts(Hold::Lent)).unwrap();
+        assert_eq!((kept.keep.slots, kept.lanes, kept.max_ctx), (1, 4, 262_144));
+        // the prompt scratch holds what moved there
+        assert!(kept.scratch >= lent && kept.serving_bytes().unwrap() <= limit);
+        eprintln!("4 x 262144 with pictures: {} of {limit} bytes, {}-row tiles", kept.serving_bytes().unwrap(), kept.tile);
+        for (max_ctx, lanes) in [(65_536, 4), (131_072, 8), (262_144, 2)] {
+            for fp8 in [true, false] {
+                assert_eq!(of(max_ctx, lanes, fp8), Hold::Own, "{lanes} x {max_ctx}, FP8 {fp8}");
+            }
+        }
+        // the rule itself
+        let rule = |own, lent| hold(|h| if h == Hold::Own { own } else { lent });
+        assert_eq!([rule(true, true), rule(true, false), rule(false, false), rule(false, true)], [Hold::Own, Hold::Own, Hold::Own, Hold::Lent]);
     }
 
     /// What the encoder cannot do is refused before a file is read.
@@ -444,10 +568,24 @@ pub(crate) mod tests {
         let images: Vec<_> = files.iter().map(|f| prepare_tiles(&crate::vision::decode::decode_image(&std::fs::read(f).unwrap(), &limits).unwrap(), &spec()).unwrap()).collect();
         let (width, mut worst) = (d.out as usize, 1f64);
         let tower = tower(&d, images.iter().map(|i| i.n_patches() as u64).max().unwrap().max(4096)).unwrap();
-        on_card(&model, std::slice::from_ref(&tower), |session, live| {
+        on_card(&model, &[tower.clone(), tower.clone()], |session, live| {
             let before = session.free_command_pages();
             let vit = CardVision::load(session, &kernels, &store, d, tower.clone(), None).unwrap();
             eprintln!("{} command pages", before - session.free_command_pages());
+            // the same encoder with all it can lend in a workspace full of what others left (here: NaNs)
+            let work = DirectVit::hbm_parts(&tower, Hold::Lent).unwrap()[2];
+            let room = session.alloc_hbm(work).unwrap();
+            let guest = CardVision::load(session, &kernels, &store, d, tower.clone(), Some(Workspace { buffer: room, span: room.span(), hold: Hold::Lent })).unwrap();
+            let left = vec![0xffu8; 8 << 20];
+            let mut lent = |session: &mut DagSession, images: &[&PreparedImage]| {
+                for at in (0..work).step_by(left.len()) {
+                    session.upload_range(room, at, &left[..left.len().min((work - at) as usize)]).unwrap();
+                }
+                let t0 = std::time::Instant::now();
+                let rows = guest.encode(session, Some(&crate::engine::direct_vit::room::Room::default().lend().unwrap()), images).unwrap();
+                eprintln!("{} images in a lent workspace in {:.1} ms", images.len(), t0.elapsed().as_secs_f64() * 1e3);
+                rows
+            };
             live.set_phase("prefill", "encoding images");
             let mut alone = vec![];
             for (file, img) in files.iter().zip(&images) {
@@ -461,6 +599,7 @@ pub(crate) mod tests {
                     rows
                 });
                 assert!(first == again, "two runs of one image differ");
+                assert!([(); 2].iter().all(|_| lent(session, &[img])[0] == first), "{}: other rows in a lent workspace", file.display());
                 let want: Vec<u16> = std::fs::read(file.with_extension("tower.f32")).unwrap().as_chunks::<4>().0.iter().map(|&b| f32_to_bf16_rne(f32::from_le_bytes(b))).collect();
                 let c = cosines(&first, &want, width);
                 eprintln!("{}: {} tokens, cosine mean {:.6} lowest {:.6}", file.display(), img.n_tokens(), c[0], c[1]);
@@ -470,10 +609,12 @@ pub(crate) mod tests {
             // several in one run, where they fit one, have the rows they have alone
             let small: Vec<_> = images.iter().zip(&alone).filter(|(i, _)| i.n_patches() < 1000).collect();
             let together = vit.encode(session, None, &small.iter().map(|s| s.0).collect::<Vec<_>>()).unwrap();
+            assert!(lent(session, &small.iter().map(|s| s.0).collect::<Vec<_>>()) == together, "other rows of several images in a lent workspace");
             let same: Vec<_> = small.iter().zip(&together).map(|(s, t)| cosines(t, s.1, width)[1]).collect();
             eprintln!("{} together: lowest cosines to each alone {same:?}", small.len());
             assert!(same.iter().all(|&c| c > 0.9999));
             vit.release(session);
+            guest.release(session);
         });
         assert!(worst > 0.998, "{worst}");
     }

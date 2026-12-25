@@ -13,6 +13,7 @@
 //! patch of a video are encoded as independent `(1, grid_h, grid_w)` tower inputs, which
 //! is exactly the HF packing because attention segments never cross a frame.
 
+use crate::hostmem::{HostMemory, Stage};
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::model_spec::ModelSpec;
 use crate::safetensors::SafetensorsStore;
@@ -565,7 +566,34 @@ pub struct GlimmerVision {
 }
 
 impl GlimmerVision {
+    /// The host memory [`Self::load`] takes: the packed weights stay, and beside them it needs the copy
+    /// of the matrix it packs.
+    // TODO(rusty-bends-overhaul): `keeps` is the sum over every matrix and norm the tower holds.
+    fn stage() -> Stage {
+        let n = |v: usize| v as u64;
+        let (h, inter, tower) = (n(V_HIDDEN), n(V_INTER), n(V_LAYERS));
+        let (linear, norm) = (|[out, input]: [u64; 2]| PackedLinear::bytes_of(out, input), LayerNormWeights::bytes_of(h));
+        let layer = [[h, h], [h, h], [h, h], [h, h], [inter, h], [h, inter]];
+        let single = [[h, n(PATCH_ROW)], [n(PROJ_HIDDEN), n(OUT_HIDDEN)], [n(PROJ_HIDDEN), n(PROJ_HIDDEN)], [n(TEXT_HIDDEN), n(PROJ_HIDDEN)]];
+        let positions = n(POS_SIDE * POS_SIDE) * h * 4;
+        Stage {
+            what: "the vision encoder on the host",
+            keeps: tower * (2 * norm + layer.into_iter().map(linear).sum::<u64>())
+                + single.into_iter().map(linear).sum::<u64>()
+                + positions
+                + 2 * norm,
+            scratch: layer.into_iter().chain(single).map(|[out, input]| out * (input + 1) * 2).max().unwrap_or(0),
+        }
+    }
+
+    /// Loads the tower, or refuses before any of it is read when the host has no room for it. An engine
+    /// calls this before it opens the card.
     pub fn load(model_dir: &Path) -> Result<Self, String> {
+        Self::load_on(&HostMemory::read(), model_dir)
+    }
+
+    fn load_on(mem: &HostMemory, model_dir: &Path) -> Result<Self, String> {
+        mem.admit_load(&[Self::stage()])?;
         let store = SafetensorsStore::open(model_dir).map_err(|e| e.to_string())?;
         let mut layers = Vec::with_capacity(V_LAYERS);
         for i in 0..V_LAYERS {
@@ -809,6 +837,19 @@ pub(super) mod card {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_host_without_room_for_the_tower_is_refused_before_anything_is_read() {
+        let stage = GlimmerVision::stage();
+        let blocks = (V_LAYERS * (4 * V_HIDDEN * V_HIDDEN + 2 * V_INTER * V_HIDDEN) * 2) as u64;
+        assert!(stage.keeps > blocks && stage.keeps < blocks + (256 << 20), "{stage:?}");
+        assert_eq!(stage.scratch, (PROJ_HIDDEN * (OUT_HIDDEN + 1) * 2).max(TEXT_HIDDEN * (PROJ_HIDDEN + 1) * 2) as u64);
+        let nowhere = Path::new("/no/such/checkpoint");
+        let e = GlimmerVision::load_on(&HostMemory::of_host(stage.keeps + stage.scratch - 1), nowhere).err().unwrap();
+        assert!(e.contains("the vision encoder on the host") && e.contains("of host memory"), "{e}");
+        let e = GlimmerVision::load_on(&HostMemory::of_host(stage.keeps + stage.scratch), nowhere).err().unwrap();
+        assert!(!e.contains("of host memory"), "{e}");
+    }
 
     #[test]
     fn axis_taps_match_half_pixel_bilinear() {

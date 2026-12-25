@@ -84,15 +84,32 @@ def measure(raw, log, text):
     answers = b2.answers(requests, text)
     records = [line[len(lanes.BATCH):] for line in lines if line.startswith(lanes.BATCH)]
     n = len(requests)
-    require(len(records) >= n + 5 and records[-1].startswith("DONE:"), "incomplete batch records")
-    stats = programs(records[:-(n+1)], cfg, ctx)
-    plans = stats["programs"]
-    rows = [b2.parse(lanes.ROW, line) for line in records[-(n+1):-1]]
+    live = any(line.startswith(b2.LIVE) for line in lines)
+    if live:
+        report = b2.live_timing(log, requests, answers, count, ctx, 0)
+        rows = report["lanes"]
+        wanted = [width for flag, width in WIDE.items() if cfg.pop(flag, False)]
+        require(len(wanted) <= 1 and (256 not in wanted or ctx <= 49152), "invalid wide prompt flags")
+        widths = re.findall(r"^\[gaudium\] Qwen4 Direct prompt widths (\[[0-9, ]*\]) loaded,", log, re.M)
+        require(len(widths) == 1, "expected one live prompt width list")
+        loaded = json.loads(widths[0])
+        require(len(set(loaded)) == len(loaded) and all(w in (32, 64, 128, 256) for w in loaded) and
+                (max(loaded, default=0) == wanted[0] if wanted else max(loaded, default=0) <= 64),
+                "unexpected live prompt widths")
+        stats = dict(hbm_gib=report["hbm_gib"], hbm_bytes=report["hbm_bytes"], loaded_widths=loaded)
+        plans = {}
+    else:
+        require(len(records) >= n + 5 and records[-1].startswith("DONE:"), "incomplete batch records")
+        stats = programs(records[:-(n+1)], cfg, ctx)
+        plans = stats["programs"]
+        rows = [b2.parse(lanes.ROW, line) for line in records[-(n+1):-1]]
     steps = Counter()
     repeats = {}
     for q, key, row in zip(requests, answers, rows, strict=True):
         require(row["lane"] == 0 and key == q["id"], "expected FIFO completion in lane zero")
         remaining = len(q["prompt_ids"])
+        if live:
+            require(remaining + q["max_new"] <= ctx - 128, "reply exceeds the serial context budget")
         cap = min(q["max_new"], ctx + 1 - remaining)
         a = answers[key]
         require(b2.stop(a, cap, "--no-eos" in cfg), f"{key}: unexpected stop")
@@ -111,7 +128,7 @@ def measure(raw, log, text):
             (n, prompt, generated, launches), "wrong batch totals or prompt schedule")
     wall = done["wall_ms"]
     elapsed = sum(r["ttft_ms"] + r["decode_ms"] for r in rows)
-    require(0 < wall and elapsed <= wall + .051 + n*.001 and
+    require(live or 0 < wall and elapsed <= wall + .051 + n*.001 and
             abs(launches * done["ms_per_step"] - wall) <= .0051 * launches + .051, "inconsistent clocks")
     # The batch summary prints one decimal. Six output tokens after a
     # million-token prefill can legitimately display as 0.0 tokens/s.
@@ -121,7 +138,7 @@ def measure(raw, log, text):
         b2.rate(generated, wall, done["gen_tps"], .051, .051)
     b2.rate(prompt + generated, wall, done["total_tps"], .051, .051)
     longest = max(r["prompt"] for r in rows)
-    stats.update(context=ctx, kernels=cfg.pop("--kernels"), steps=launches, prompt_steps=dict(steps),
+    stats.update(context=ctx, kernels=cfg.pop("--kernels"), steps=launches, prompt_steps=None if live else dict(steps),
                  scheduler_ms=wall, scheduler_output_tps=1000*generated/wall, all_requests=all_rows,
                  longest_input=longest, longest_requests=cohort([r for r in rows if r["prompt"] == longest]))
     other = [r for r in rows if r["prompt"] < longest]

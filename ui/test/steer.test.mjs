@@ -1,8 +1,9 @@
 // Unit tests of activation steering's state and numbers (no DOM): node --test ui/test/
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { weightBody, steerOffered, steerUnavailable, layersLabel, newSteer, applySteer, pressure, targetChance, zScore, afterDose, movedShare, cell, cellHeat, VIEWS,
+import { weightBody, steerOffered, steerUnavailable, activeSteerProps, resolveChatSteer, updateChatSteer, steerChipState, steerRequest, layersLabel, newSteer, applySteer, pressure, targetChance, zScore, afterDose, movedShare, cell, cellHeat, VIEWS,
   mapWindow, topMoved, stand, mapGrid, mapAt, verdict, tension, coreUsPerToken, clampDose, doseLabel, doseOf, controlBody, statusWord, steerSnapshot, steerView, STEER_KEEP, MAP_TOKENS, mapRowH, doseMark } from '../js/lib/steer.js';
+import { buildBody } from '../js/lib/api.js';
 import { insightOffered, insightWanted, anyInsight, applyInsight } from '../js/lib/insight.js';
 import { newSegment, applyChunk } from '../js/lib/stream.js';
 
@@ -420,4 +421,111 @@ test('live weight changes are model-wide and never turn on token readouts', () =
   assert.deepEqual(weightBody('small', null), { model: 'small', weights: { name: null } });
   for (const n of [NaN, Infinity, -1, 1.01]) assert.throws(() => weightBody('small', 'study', n));
   assert.throws(() => weightBody('', 'study', 1));
+});
+
+test('composer steering switch state follows /props and per-chat choice', () => {
+  // server without --steer at all: hidden (no dead button)
+  assert.deepEqual(steerChipState(null, false), { shown: false, canToggle: false, on: false, disabled: true, reason: '', info: null, control: null });
+  assert.deepEqual(steerChipState({ insight: { steer: { enabled: false } } }, true), { shown: false, canToggle: false, on: false, disabled: true, reason: '', info: null, control: null });
+
+  // model without a patch on a server that runs --steer for other models: shown disabled with the server's reason
+  const unavail = { model_alias: 'qwen3', insight: { steer: { enabled: false, unavailable: 'no patch file is named for this model' } } };
+  const sUnavail = steerChipState(unavail, true);
+  assert.equal(sUnavail.shown, true);
+  assert.equal(sUnavail.canToggle, false);
+  assert.equal(sUnavail.disabled, true);
+  assert.equal(sUnavail.on, false);
+  assert.equal(sUnavail.reason, 'no patch file is named for this model');
+
+  // model with --steer on a read-only engine (apply.wired == false): disabled with apply.why
+  const ro = props({ apply: { wired: false, why: 'This engine reads and reports only.' } });
+  const sRo = steerChipState(ro, true);
+  assert.equal(sRo.shown, true);
+  assert.equal(sRo.canToggle, false);
+  assert.equal(sRo.disabled, true);
+  assert.equal(sRo.on, false);
+  assert.equal(sRo.reason, 'This engine reads and reports only.');
+
+  // model with --steer wired: enabled, off by default, follows chat choice
+  const wired = { model_alias: 'gemma-12b', ...props({ apply: { wired: true, why: '' } }) };
+  const sOff = steerChipState(wired, false);
+  assert.equal(sOff.shown, true);
+  assert.equal(sOff.canToggle, true);
+  assert.equal(sOff.disabled, false);
+  assert.equal(sOff.on, false);
+  assert.equal(sOff.reason, '');
+  const sOn = steerChipState(wired, true);
+  assert.equal(sOn.shown, true);
+  assert.equal(sOn.canToggle, true);
+  assert.equal(sOn.disabled, false);
+  assert.equal(sOn.on, true);
+});
+
+test('request body sends gaudium_steer for wired models (on and off) and omits it for unsupported or switched models', () => {
+  const wiredAuto = { model_alias: 'gemma-12b', ...props({ apply: { wired: true, why: '' }, control: { enabled: true, mode: 'auto', alpha: 0.8 } }) };
+  const wiredManual = { model_alias: 'gemma-12b', ...props({ apply: { wired: true, why: '' }, control: { enabled: false, mode: 'manual', alpha: 1.25 } }) };
+  const wiredOutOfRange = { model_alias: 'gemma-12b', ...props({ apply: { wired: true, why: '' }, control: { enabled: false, mode: 'manual', alpha: 9.0 } }) };
+  const noPatch = { model_alias: 'qwen3-8b', insight: { steer: { enabled: false, unavailable: 'no patch file is named for this model' } } };
+  const readOnly = { model_alias: 'stock-qwen', ...props({ apply: { wired: false, why: 'reads only' } }) };
+  const noSteerServer = { model_alias: 'plain', insight: { steer: { enabled: false } } };
+
+  const msgs = [{ role: 'user', content: 'Hello' }];
+
+  // 1) Chat ON on wired model (auto & manual, alpha clamped to alpha_range)
+  const bOnAuto = buildBody(msgs, { thinking: 'on', steer: steerRequest(wiredAuto, true) });
+  assert.deepEqual(bOnAuto.gaudium_steer, { enabled: true, mode: 'auto', alpha: 0.8 });
+  const bOnManual = buildBody(msgs, { thinking: 'off', steer: steerRequest(wiredManual, true) });
+  assert.deepEqual(bOnManual.gaudium_steer, { enabled: true, mode: 'manual', alpha: 1.25 });
+  const bClamped = buildBody(msgs, { thinking: 'on', steer: steerRequest(wiredOutOfRange, true) });
+  assert.deepEqual(bClamped.gaudium_steer, { enabled: true, mode: 'manual', alpha: 1.5 });
+
+  // 2) Chat OFF on wired model: explicitly sends enabled:false even when server-wide control is ON
+  const bOff = buildBody(msgs, { thinking: 'on', steer: steerRequest(wiredAuto, false) });
+  assert.deepEqual(bOff.gaudium_steer, { enabled: false, mode: 'auto', alpha: 0.8 });
+
+  // 3) Unsupported model (no patch, read-only engine, or server without --steer): gaudium_steer omitted
+  for (const p of [noPatch, readOnly, noSteerServer, null]) {
+    for (const chatOn of [false, true]) {
+      const b = buildBody(msgs, { thinking: 'on', steer: steerRequest(p, chatOn) });
+      assert.equal('gaudium_steer' in b, false, `expected gaudium_steer omitted for ${JSON.stringify(p)} chatOn=${chatOn}`);
+    }
+  }
+
+  // 4) Switched model mid-chat: stale /props from previous steered model must never send gaudium_steer to new model
+  const stale = activeSteerProps(wiredAuto, { model: 'qwen3-8b' });
+  assert.equal(stale, null);
+  const bStale = buildBody(msgs, { thinking: 'on', steer: steerRequest(stale, true) });
+  assert.equal('gaudium_steer' in bStale, false);
+  // Once new model's /props match hello.model, still omitted because qwen3-8b has no patch
+  const freshNoPatch = activeSteerProps(noPatch, { model: 'qwen3-8b' });
+  const bSwitched = buildBody(msgs, { thinking: 'on', steer: steerRequest(freshNoPatch, true) });
+  assert.equal('gaudium_steer' in bSwitched, false);
+  // Switching back to the steered model restores the chat's Steering=ON request payload
+  const back = activeSteerProps(wiredAuto, { model: 'gemma-12b' });
+  const bBack = buildBody(msgs, { thinking: 'on', steer: steerRequest(back, true) });
+  assert.deepEqual(bBack.gaudium_steer, { enabled: true, mode: 'auto', alpha: 0.8 });
+
+  // 5) Per-chat mode and strength: start from server defaults (enabled:false), edit locally without changing other chats,
+  //    and clamp an older saved chat's dose to a narrower model's alpha_range rather than refusing it
+  const info = steerOffered(wiredAuto);
+  assert.deepEqual(resolveChatSteer(info, undefined), { enabled: false, mode: 'auto', alpha: 0.8 });
+  assert.deepEqual(resolveChatSteer(info, true), { enabled: true, mode: 'auto', alpha: 0.8 });
+  const chat1 = updateChatSteer(info, undefined, { enabled: true, mode: 'manual', alpha: 1.25 });
+  assert.deepEqual(chat1, { enabled: true, mode: 'manual', alpha: 1.25 });
+  const chat2 = resolveChatSteer(info, undefined);
+  assert.deepEqual(chat2, { enabled: false, mode: 'auto', alpha: 0.8 });
+  assert.deepEqual(buildBody(msgs, { thinking: 'on', steer: steerRequest(wiredAuto, chat1) }).gaudium_steer, { enabled: true, mode: 'manual', alpha: 1.25 });
+  assert.deepEqual(buildBody(msgs, { thinking: 'on', steer: steerRequest(wiredAuto, chat2) }).gaudium_steer, { enabled: false, mode: 'auto', alpha: 0.8 });
+  // Saved chat with alpha outside another model's range [-0.5, 1.5] is clamped cleanly
+  const wideSaved = { enabled: true, mode: 'manual', alpha: 3.5 };
+  assert.deepEqual(steerRequest(wiredAuto, wideSaved), { enabled: true, mode: 'manual', alpha: 1.5 });
+  assert.deepEqual(steerRequest(wiredAuto, { enabled: true, mode: 'manual', alpha: -4.0 }), { enabled: true, mode: 'manual', alpha: -0.5 });
+  assert.deepEqual(steerChipState(wiredAuto, wideSaved).control, { enabled: true, mode: 'manual', alpha: 1.5 });
+
+  // 6) Pictures, continue/fork, and compaction preserve per-chat gaudium_steer cleanly
+  const picMsgs = [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } }, { type: 'text', text: 'Describe' }] }];
+  const bPic = buildBody(picMsgs, { thinking: 'on', steer: steerRequest(wiredAuto, chat1) }, [], { continueFinal: true });
+  assert.deepEqual(bPic.gaudium_steer, { enabled: true, mode: 'manual', alpha: 1.25 });
+  assert.equal(bPic.continue_final_message, true);
+  assert.equal(bPic.add_generation_prompt, false);
 });

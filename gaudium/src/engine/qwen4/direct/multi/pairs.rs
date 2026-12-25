@@ -1,9 +1,10 @@
 //! Two narrow products of one input run together, one on each pair of matrix engines.
 //!
 //! A product of up to 256 columns keeps one engine pair busy. The hyper-connection injection
-//! follows the down projection that reads the same row, and the shared expert's gate follows the
-//! router: run beside them, 120 products of a one-row step cost no time of their own. The SDK
-//! takes such pairs only in programs of single-tile products, so wide products are cut first.
+//! follows the down projection that reads the same row: run beside it, 80 products of a one-row
+//! step cost no time of their own. The SDK takes such pairs only in programs of single-tile
+//! products, so wide products are cut first, and only of BF16 results: the shared expert's gate
+//! runs behind the router, whose scores are f32.
 use super::*;
 use g2cf_exec::tpc::Operand;
 
@@ -28,10 +29,19 @@ fn operands(w: &Work) -> Option<(Vec<Bytes>, Vec<Bytes>)> {
             let spans = |v: Vec<(&Tensor, _)>| v.iter().map(|(t, _)| (t.buffer.address(), t.buffer.bytes())).collect();
             Some((spans(read), spans(written)))
         }
-        Work::Matrix(Operation::Gemm(g)) => {
-            let [a, b, c] = g.matrix_spans();
+        Work::Matrix(_) => {
+            let [a, b, c] = matrices(w)?;
             Some((vec![a, b], vec![c]))
         }
+        _ => None,
+    }
+}
+
+/// The inputs and the output of a product, rounded or in f32.
+fn matrices(w: &Work) -> Option<[Bytes; 3]> {
+    match w {
+        Work::Matrix(Operation::Gemm(g)) => Some(g.matrix_spans()),
+        Work::Matrix(Operation::Fp32(g)) => Some(g.matrix_spans()),
         _ => None,
     }
 }
@@ -134,37 +144,32 @@ pub(super) fn within(pairs: &[ParallelGemm], at: std::ops::Range<usize>) -> Vec<
     pairs.iter().filter(|p| at.contains(&p.node)).map(|p| ParallelGemm { node: p.node - at.start, ..*p }).collect()
 }
 
-/// Whether `w` reads or writes what `g` writes, or writes what `g` reads.
-fn meets(w: &Work, g: &Gemm) -> bool {
-    let [a, b, c] = g.matrix_spans();
+/// Whether `w` reads or writes what the product over `[a, b, c]` writes, or writes what it reads.
+fn meets(w: &Work, [a, b, c]: [Bytes; 3]) -> bool {
     operands(w).is_none_or(|(read, written)| {
         read.iter().any(|&s| overlap(s, c)) || written.iter().any(|&s| [a, b, c].iter().any(|&x| overlap(s, x)))
     })
 }
 
 /// Moves the products the next kernel waits for before the others of their run, so that it starts
-/// while the engines are still busy with the rest: the route kernel reads the router's product
-/// alone, and the shared expert's two products then run beside it.
+/// while the engines are still busy with the rest: the route kernel reads the router's product and the
+/// shared expert's gate alone, and the shared expert's two products then run beside it.
 // TODO(rusty-bends-overhaul): a product crosses only products that neither read nor write what it
 // writes nor write what it reads, and no kernel, so every operation reads the bytes it did and the
 // route words before every publisher add up to the same offset.
 pub(super) fn needed_first(ops: &mut [Work], labels: &mut [String], pairs: &mut [ParallelGemm]) {
     let mut first = 0;
     for next in 0..ops.len() {
-        if matches!(ops[next], Work::Matrix(Operation::Gemm(_))) {
+        if matrices(&ops[next]).is_some() {
             continue;
         }
         for i in first..next {
             // the products of a place: its own and the one beside it
             let at = |i: usize| {
-                let own = match &ops[i] {
-                    Work::Matrix(Operation::Gemm(g)) => Some(*g),
-                    _ => None,
-                };
-                own.into_iter().chain(pairs.iter().filter(move |p| p.node == i).map(|p| p.second))
+                matrices(&ops[i]).into_iter().chain(pairs.iter().filter(move |p| p.node == i).map(|p| p.second.matrix_spans()))
             };
-            let waits = operands(&ops[next]).is_some() && at(i).any(|g| meets(&ops[next], &g));
-            let free = (first..i).flat_map(at).all(|x| at(i).all(|g| !meets(&Work::Matrix(Operation::Gemm(x)), &g)));
+            let waits = operands(&ops[next]).is_some() && at(i).any(|g| meets(&ops[next], g));
+            let free = (first..i).flat_map(at).all(|x| at(i).all(|g| apart(x, g)));
             if !waits || !free {
                 continue;
             }
@@ -187,7 +192,12 @@ pub(super) fn publishes_beside(ops: &[Work]) -> bool {
         return false;
     };
     let mut run = before.iter().rev().take_while(|w| matches!(w, Work::Matrix(_))).peekable();
-    run.peek().is_some() && run.all(|w| matches!(w, Work::Matrix(Operation::Gemm(g)) if !meets(last, g)))
+    run.peek().is_some() && run.all(|w| matches!(w, Work::Matrix(Operation::Gemm(g)) if !meets(last, g.matrix_spans())))
+}
+
+/// Whether neither of two products writes what the other reads or writes.
+fn apart(x: [Bytes; 3], g: [Bytes; 3]) -> bool {
+    !x.iter().any(|&s| overlap(s, g[2])) && !g.iter().any(|&s| overlap(s, x[2]))
 }
 
 /// Whether the kernels of `p` run beside products: a verify step, whose scratch is written once.
@@ -240,16 +250,16 @@ mod tests {
     }
 
     #[test]
-    fn a_one_row_step_pairs_three_products_a_layer_and_computes_the_same_ones() {
+    fn a_one_row_step_pairs_two_products_a_layer_and_computes_the_same_ones() {
         let spec = crate::engine::qwen4::tests::spec_35b();
         for odd in [false, true] {
             let (plain, none) = lowered(&spec, 1, odd, false);
             let (paired, pairs) = lowered(&spec, 1, odd, true);
-            assert_eq!((none, pairs), (0, 3 * LAYERS));
+            assert_eq!((none, pairs), (0, 2 * LAYERS));
             // every product once, over the same bytes
             assert_eq!(products(&plain), products(&paired));
             // one route word less for each product that shares the engines
-            assert_eq!(plain.stock, paired.stock + 3 * LAYERS as u32);
+            assert_eq!(plain.stock, paired.stock + 2 * LAYERS as u32);
             for p in &paired.pairs {
                 let Work::Matrix(Operation::Gemm(first)) = &paired.ops[p.node] else { panic!("not a product") };
                 assert_eq!(first.matrix_spans()[0], p.second.matrix_spans()[0]);
@@ -333,15 +343,28 @@ mod tests {
             let (plain, s) = (b.lower(routes).unwrap(), b.lower_paired(routes, Reach::whole(&p)).unwrap());
             assert!(!plain.beside && s.beside);
             assert_eq!(plain.published.len(), s.published.len());
+            // the attention's f32 products stay where they are, in the same order
+            let attention = |s: &Sequence| -> Vec<(String, usize)> {
+                let mut kernels = 0;
+                let mut out = vec![];
+                for (w, l) in s.ops.iter().zip(&s.labels) {
+                    kernels += usize::from(matches!(w, Work::Kernel(..)));
+                    if matches!(w, Work::Matrix(Operation::Fp32(_))) && !l.contains("rlogit") {
+                        out.push((l.clone(), kernels));
+                    }
+                }
+                out
+            };
+            assert!(!attention(&s).is_empty() && attention(&plain) == attention(&s));
             if t > 1 {
                 assert_eq!((plain.stock, &plain.published), (s.stock, &s.published));
             }
             for section in s.sections(&p).unwrap() {
                 let (after, at) = (section.controls(), |l: &str| section.labels.iter().position(|x| x == l).unwrap());
                 for l in 0..LAYERS {
-                    let [router, gate, up, route, down, plan] =
-                        ["rlogit_gemm", "gate_gemm", "up_gemm", "route", "mo_gemm", "mw_0_plan"].map(|n| at(&format!("L{l}_{n}")));
-                    assert!(router < gate && gate < up && up < route && down < plan);
+                    let [router, shared, gate, up, route, down, plan] =
+                        ["rlogit_gemm", "sgl_gemm", "gate_gemm", "up_gemm", "route", "mo_gemm", "mw_0_plan"].map(|n| at(&format!("L{l}_{n}")));
+                    assert!(router < shared && shared < gate && gate < up && up < route && down < plan);
                     // the publisher follows the kernel before the product, not the product
                     assert_eq!(after[plan], [down - 1]);
                 }

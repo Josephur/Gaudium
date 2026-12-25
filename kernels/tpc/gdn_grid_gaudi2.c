@@ -88,7 +88,7 @@ __local__ float64 LM[LAST];
 #define EACH(M) { M(0) if (R > 1) { M(1) } if (R > 2) { M(2) M(3) } }
 // One row's sums wait for themselves: more of their loop at once hides it. Four rows fill the units, and the registers.
 #ifdef TILE
-#define FOUR_ROWS "nounroll"               // a tile has no local memory to spare for more
+#define FOUR_ROWS "nounroll"               // a tile has no local memory to spare for more (state_sums and keep_k fit unrolled)
 #define OWN_ROWS "unroll 2"
 #else
 #define FOUR_ROWS "unroll 2"
@@ -108,10 +108,14 @@ __local__ float64 LM[LAST];
 // pass over a key head has loaded them.
 static inline void keep_k(tensor k, tensor KP, int kh, int par, int i0, int n, int t0, __local__ float64* cols, bool store) {
     PENDING(int5 kc = {0, 0, kh, par, 0};
-    for (int c = 0; c < 128; ++c) { kc[1] = c; cols[c] = v_f32_ld_tnsr_b(kc, KP); })
+    _Pragma("unroll 8") for (int c = 0; c < 128; ++c) { kc[1] = c; cols[c] = v_f32_ld_tnsr_b(kc, KP); })
+    // (sixteen columns at a time: a move waits for its own load and for nothing else)
+    uchar256 pat[16];
+    _Pragma("unroll") for (int e = 0; e < 16; ++e) pat[e] = PAT(e);
     for (int i = 0; i < n; ++i) {
         const int t = t0 + i;
         const bool64 mine = v_i32_cmp_eq_b((int64)V_LANE_ID_32, t);
+#pragma nounroll
         for (int hf = 0; hf < 2; ++hf) {
             int5 vc = {64 * hf, kh * GDN_REP, i0 + i, 0, 0};
             float64 x = v_f32_ld_tnsr_b(vc, k), xg;
@@ -119,11 +123,14 @@ static inline void keep_k(tensor k, tensor KP, int kh, int par, int i0, int n, i
             GROUPS {
                 __local__ float64* at = cols + 64 * hf + 16 * g;
                 G0_OF(xg, x)
-                _Pragma("unroll 4") for (int e = 0; e < 16; ++e) { const uchar256 pat = PAT(e); at[e] = v_f32_shuffle_vb(xg, pat, 0, at[e], mine); }
+                float64 to[16];
+                _Pragma("unroll") for (int e = 0; e < 16; ++e) to[e] = at[e];
+                _Pragma("unroll") for (int e = 0; e < 16; ++e) to[e] = v_f32_shuffle_vb(xg, pat[e], 0, to[e], mine);
+                _Pragma("unroll") for (int e = 0; e < 16; ++e) at[e] = to[e];
             }
         }
     }
-    PENDING(for (int c = 0; c < 128; ++c) { kc[1] = c; v_f32_st_tnsr(kc, KP, cols[c], 0, store); })
+    PENDING(_Pragma("unroll 8") for (int c = 0; c < 128; ++c) { kc[1] = c; v_f32_st_tnsr(kc, KP, cols[c], 0, store); })
 }
 
 // C and R of R rows against every column of `cols`. The lanes of rows not in the chunk yet hold leftovers nobody reads.
@@ -176,11 +183,14 @@ static inline void next_state(tensor S, tensor q, tensor k, tensor KP, tensor P,
             const int g = i >> 1, odd = i & 1, c0 = 64 * hf + 8 * i;
 #define SUM8(j) const uchar256 p##j = PAT(8 * odd + j); float128 r##j = {0};
             EIGHT(SUM8)
-#define ADD_D(j) { const float64 b = ELEM(x, p##j); r##j = MAC2(d, b, b, r##j); }
+            float64 b0 = 0.f, b1 = 0.f, b2 = 0.f, b3 = 0.f;
+#define TAKE_B(b, j) b = v_f32_shuffle_b(x, p##j, 0, b);
+#define ADD_D(b, j) r##j = MAC2(d, b, b, r##j);
+#define FOUR(M, i, j, k, l) M(b0, i) M(b1, j) M(b2, k) M(b3, l)
 #define ADD_ROW(d1, d2) { const float64 x_ = XV[u], x = DG(x_, 0); XV[u] = v_f32_mov_dual_group_all_b(x_, 0xFFFFFFFF, 1, 2, 3, 0, WRA, x_, odd); \
-                const float128 d = pair(d1, d2); EIGHT(ADD_D) }
+                const float128 d = pair(d1, d2); FOUR(TAKE_B, 0, 1, 2, 3) FOUR(ADD_D, 0, 1, 2, 3) FOUR(TAKE_B, 4, 5, 6, 7) FOUR(ADD_D, 4, 5, 6, 7) }
             PENDING(int5 d0c = {0, 0, h, par, 0}, d1c = {0, 1, h, par, 0};
-            _Pragma("unroll 2") for (int u = 0; u < t0; ++u) { ADD_ROW(v_f32_ld_tnsr_b(d0c, P), v_f32_ld_tnsr_b(d1c, P)) d0c[1] += 2; d1c[1] += 2; })
+            _Pragma("unroll 4") for (int u = 0; u < t0; ++u) { ADD_ROW(v_f32_ld_tnsr_b(d0c, P), v_f32_ld_tnsr_b(d1c, P)) d0c[1] += 2; d1c[1] += 2; })
             _Pragma(OWN_ROWS) for (int u = t0; u < CHUNK; ++u) ADD_ROW(own[2 * (u - t0)], own[2 * (u - t0) + 1])
             int5 from = {0, 0, h, par, 0}, to = {0, 0, h, into, 0};
 #define PUT8(j) from[1] = c0 + j; to[1] = from[1]; \
@@ -212,16 +222,18 @@ template <int R, int H> static inline void state_sums(tensor S, tensor q, tensor
         GROUPS {
             float64 kg[R], qg[R];
             _Pragma("unroll") for (int j = 0; j < R; ++j) { G0_OF(kg[j], KQ[2 * j]) G0_OF(qg[j], KQ[2 * j + 1]) }
-            _Pragma(FOUR_ROWS) for (int e = 0; e < 16; ++e) {
-                const uchar256 pat = PAT(e); const int c = 64 * hf + 16 * g + e;
-                float64 kb[R], qb[R];
-                _Pragma("unroll") for (int j = 0; j < R; ++j) { kb[j] = ELEM(kg[j], pat); qb[j] = ELEM(qg[j], pat); }
-                _Pragma("unroll") for (int h = 0; h < H; ++h) {
-                    const int5 s0c = {0, c, h0 + h, par, 0}, s1c = {64, c, h0 + h, par, 0};
-                    const float128 s = pair(v_f32_ld_tnsr_b(s0c, S), v_f32_ld_tnsr_b(s1c, S));
-                    _Pragma("unroll") for (int j = 0; j < R; ++j) { a[h][j] = MAC2(s, kb[j], kb[j], a[h][j]); b[h][j] = MAC2(s, qb[j], qb[j], b[h][j]); }
-                }
-            }
+#define STATE_COLUMN { \
+                const uchar256 pat = PAT(e); const int c = 64 * hf + 16 * g + e; \
+                float64 kb[R], qb[R]; \
+                _Pragma("unroll") for (int j = 0; j < R; ++j) { kb[j] = ELEM(kg[j], pat); qb[j] = ELEM(qg[j], pat); } \
+                _Pragma("unroll") for (int h = 0; h < H; ++h) { \
+                    const int5 s0c = {0, c, h0 + h, par, 0}, s1c = {64, c, h0 + h, par, 0}; \
+                    const float128 s = pair(v_f32_ld_tnsr_b(s0c, S), v_f32_ld_tnsr_b(s1c, S)); \
+                    _Pragma("unroll") for (int j = 0; j < R; ++j) { a[h][j] = MAC2(s, kb[j], kb[j], a[h][j]); b[h][j] = MAC2(s, qb[j], qb[j], b[h][j]); } \
+                } }
+            // (one row leaves room for four columns at once, which hides more of the waiting)
+            if (R == 1) { _Pragma("unroll 4") for (int e = 0; e < 16; ++e) STATE_COLUMN }
+            else { _Pragma("unroll 2") for (int e = 0; e < 16; ++e) STATE_COLUMN }
         }
     }
     _Pragma("unroll") for (int h = 0; h < H; ++h) _Pragma("unroll") for (int j = 0; j < R; ++j) {

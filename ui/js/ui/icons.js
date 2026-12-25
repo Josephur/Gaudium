@@ -32,6 +32,7 @@ const P = {
   pin: 'M12 17v4M8 3h8l-1 6 3 3v2H6v-2l3-3z',
   compact: 'M4 12h16M12 3v6M9 6l3 3 3-3M12 21v-6M9 18l3-3 3 3',
   undo: 'M9 14L4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3',
+  sliders: 'M4 8h16M4 16h16M9 5v6M15 13v6',
 };
 
 export function Icon({ name, title }) {

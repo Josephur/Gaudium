@@ -276,6 +276,7 @@ pub(super) fn build_embed_harness(
         batches: None,
         turn: super::turn_prefill::TurnPrefill::default(),
         fault_exit: Default::default(),
+        refused_prompts: Default::default(),
         media: Mutex::new(
             crate::media::MediaRuntime::for_tests(32),
         ),

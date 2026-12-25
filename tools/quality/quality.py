@@ -68,6 +68,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, "data")
+# The day every request names: a template that writes the date (Muse Glimmer's) then gives the same prompt on every day.
+DAY = "2026-12-24"
 
 NLL_RE = re.compile(r"teacher-forced NLL: ([\d.]+) \| PPL: ([\d.]+) \((\d+) tokens, top-1 agree: ([\d.]+)%\)")
 FORCED_RE = re.compile(r"teacher-forced (\d+) positions: (\d+) disagree with greedy K=0")
@@ -146,7 +148,7 @@ def text_start(gaudium, model_dir):
 
 def render_text(gaudium, model_dir, ask):
     """A conversation of one user message in the checkpoint's template, up to where the reply starts, thinking off."""
-    body = json.dumps({"messages": [{"role": "user", "content": ask}], "chat_template_kwargs": {"enable_thinking": False}})
+    body = json.dumps({"messages": [{"role": "user", "content": ask}], "chat_template_kwargs": {"enable_thinking": False, "current_date": DAY}})
     p = subprocess.run([gaudium, "--apply-template", model_dir, "-"], input=body, capture_output=True, text=True, timeout=120)
     if p.returncode != 0:
         raise SystemExit(f"quality: --apply-template exit {p.returncode}: {p.stderr[-400:]}")

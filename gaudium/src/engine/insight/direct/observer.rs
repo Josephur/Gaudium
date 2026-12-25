@@ -6,7 +6,7 @@ pub(crate) mod gather;
 pub(crate) mod lanes;
 pub(crate) use frame::Reports;
 use frame::{Sample, Step};
-use gather::{prepare_gather, reduce_cells, FlightGuard};
+use gather::{prepare_gather, reduce_cells, run_dags, FlightGuard};
 
 use super::{fw, options, wire, DagSession, DirectLink, ResidentBuffer, Span};
 use crate::observatory;
@@ -344,12 +344,10 @@ impl SingleGather {
             return Gathered::Missing("busy");
         };
         let bank = usize::from(odd && self.banks.len() > 1);
-        for program in &self.banks[bank] {
-            if let Err(why) = session.run_streamed(program) {
-                self.stopped.store(true, Ordering::Release);
-                eprintln!("[gaudium] Direct observatory gather stopped: {why}");
-                return Gathered::Missing("fault");
-            }
+        if let Err(why) = run_dags(session, &self.banks[bank]) {
+            self.stopped.store(true, Ordering::Release);
+            eprintln!("[gaudium] Direct observatory gather stopped: {why}");
+            return Gathered::Missing("fault");
         }
         let bytes = match session.download_range(self.staging, 0, self.total_bytes) {
             Ok(bytes) => bytes,

@@ -3,7 +3,7 @@
 use super::*;
 use crate::engine::insight::direct::{
     observer::{Model as Observed, Source},
-    Blocks, Delivery, Step as TapStep, TapSource, Taps as Shared, VerifiedArcs, View,
+    Blocks, Delivery, InPlace, Step as TapStep, TapSource, Taps as Shared, VerifiedArcs, View,
 };
 use crate::engine::insight::TapModel;
 use g2cf_exec::packets::PacketError;
@@ -249,14 +249,13 @@ impl Taps {
         s: &mut Session<'_, '_>,
         prompt: usize,
         p: &crate::engine::GenParams,
-        retained: usize,
+        retained: InPlace,
     ) -> Result<()> {
         if let Some(obs) = self.active.observer() {
             obs.begin(prompt);
             s.counters = Some(Default::default());
         }
-        // the rows below a resume position are the held prompt's, in place
-        self.active.begin(0, p.insight.clone(), retained as u64)?;
+        self.active.begin(0, p.insight.clone(), retained)?;
         Ok(())
     }
 

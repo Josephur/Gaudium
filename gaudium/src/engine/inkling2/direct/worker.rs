@@ -19,7 +19,7 @@ use super::draft::{policy, COUNTS};
 use super::image::{Images, Pictures};
 use super::plan;
 use super::reuse::{Prompts, State};
-use super::runtime::{describe, describe_tiled, Engine, Model, Options};
+use super::runtime::{check_host, describe, describe_tiled, Engine, Model, Options};
 use crate::engine::direct_batch_pick::{take_rows, Block, HostRows, Lane, StepRows, Stopped, Taken};
 use crate::engine::direct_batch_worker::{self, BatchLaneAdmit, BatchLaneServer, BatchLaneStepResult, Environment, Features, LaneServer, Reply, Stepped, WorkerProfile};
 use crate::engine::direct_experts::pieces;
@@ -28,14 +28,14 @@ use crate::engine::direct_lanes::{lanes_config, LaneKeep};
 use crate::engine::direct_prefix::{Kept, MAX_SLOTS};
 use crate::engine::direct_steer::{self, SteerPlan, SteerStart};
 use crate::engine::insight::direct::link::Ask;
-use crate::engine::lane_media::Fault;
+use crate::engine::lane_media::{Fault, LaneImages};
 use crate::engine::mem_report::MemReport;
-use crate::engine::qwen3::prefix_cache::{ImageId, PrefixStats};
+use crate::engine::qwen3::prefix_cache::{ImageId, PrefixStats, Reuse};
 use crate::engine::qwen3::spec::{readout::SpecInfo, SpecConfig, SpecMethod, WidthPolicy};
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::synapse::ffi::SynDataType;
 use crate::vision::{PreparedImage, VisionReport, VisionSpec};
-use crate::engine::{direct_close::Failed, direct_hbm, direct_owner, rope::RopeScaling, EngineConfig, GenEngine, GenReport};
+use crate::engine::{direct_close::{Failed, Left}, direct_hbm, direct_owner, rope::RopeScaling, EngineConfig, GenEngine, GenReport};
 use crate::live_profile::{part, Phase};
 use std::path::Path;
 use std::time::Instant;
@@ -116,9 +116,16 @@ fn options(cfg: &EngineConfig, h6: &Path, nic: bool, parent: Option<u32>) -> Rep
         nic,
         images: Images::of(cfg)?,
         verbose: std::env::var_os("GAUDIUM_DIRECT_STEP_PROF").is_some(),
+        dump: false,
         parent,
         steer,
     })
+}
+
+/// Whether a load of `cfg` runs its experts in FP8.
+pub(crate) fn admitted_fp8_experts(cfg: &EngineConfig) -> Reply<bool> {
+    options(cfg, Path::new(""), false, None)?;
+    Ok(super::runtime::fp8_experts(cfg.precision)?)
 }
 
 /// A load the card holds: the model with its plan, what it keeps of earlier prompts, and the bytes
@@ -138,12 +145,11 @@ pub(super) struct Admitted {
 /// [`lanes_config`] says how the lanes, the prompt tiles and the kept positions share the card.
 // TODO(rusty-bends-overhaul): the plan takes no more than the card's budget, and a worker told its
 // parent's kept counts makes the same one.
-fn lanes_of(cfg: &EngineConfig, options: Options) -> Reply<(Options, Model)> {
-    let sized = |c: &EngineConfig| -> Reply<(Options, Model)> {
-        // (a chunk of the caches grows with the context, and a shelf has whole ones)
+fn lanes_of(cfg: &EngineConfig, mut options: Options) -> Reply<(Options, Model)> {
+    let sized = |options: &Options, c: &EngineConfig| -> Reply<(Options, Model)> {
+        // (a shelf has whole chunks of the caches)
         let mut o = Options { max_ctx: c.max_ctx, ..options.clone() };
-        let chunk = super::runtime::chunk_of(&o)?;
-        o.keep = LaneKeep::of(c, chunk);
+        o.keep = LaneKeep::of(c, crate::engine::inkling2::IK_CHUNK);
         if c.direct_tall == Some(true) {
             let m = describe_tiled(&o, true)?;
             return Ok((o, m));
@@ -152,8 +158,14 @@ fn lanes_of(cfg: &EngineConfig, options: Options) -> Reply<(Options, Model)> {
         Ok((o, m))
     };
     let asked = cfg.prefix_slots.max(cfg.prompt_store.is_some().into()).min(MAX_SLOTS);
-    let c = lanes_config(cfg, options.hbm_budget, asked, true, |c| sized(c)?.1.plan.serving_bytes()).map_err(|e| format!("Inkling 2 Direct: {e}"))?;
-    sized(&c)
+    if let Some(images) = options.images.clone().filter(|_| asked > 0) {
+        let least = EngineConfig { prefix_slots: 1, direct_tall: None, park_told: None, ..cfg.clone() };
+        let with = |hold| Options { images: Some(Images { hold, ..images.clone() }), ..options.clone() };
+        // (a plan that fits its budget or none)
+        options = with(super::image::hold(|hold| sized(&with(hold), &least).is_ok()));
+    }
+    let c = lanes_config(cfg, options.hbm_budget, asked, true, |c| sized(&options, c)?.1.plan.serving_bytes()).map_err(|e| format!("Inkling 2 Direct: {e}"))?;
+    sized(&options, &c)
 }
 
 /// Plans the load of `cfg` without the card, or says what Direct does not serve of it.
@@ -233,6 +245,10 @@ impl StepRows for Readout<'_> {
 
     fn logits(&mut self, row: usize) -> Reply<Vec<u8>> {
         Ok(self.engine.logits_of(row)?.iter().flat_map(|v| v.to_le_bytes()).collect())
+    }
+
+    fn list(&mut self, row: usize) -> Reply<Option<Vec<u8>>> {
+        self.engine.list_of(row)
     }
 }
 
@@ -327,7 +343,7 @@ impl Server {
             session,
             &a.prompt,
             marks.clone(),
-            a.params.cache_prompt,
+            a.params.reuse(),
             &|| lease.verify().map_err(|e| e.to_string()),
         )?;
         // Under a Phase-1 Mode::Auto probe, `verdict_row` MUST execute fresh in a prompt tile.
@@ -338,7 +354,7 @@ impl Server {
                     session,
                     &a.prompt,
                     marks,
-                    false,
+                    Reuse::Not,
                     &|| lease.verify().map_err(|e| e.to_string()),
                 )?;
                 from.resume = 0;
@@ -354,9 +370,17 @@ impl Server {
         Ok(None)
     }
 
+    /// The lane holds no pictures behind its request.
+    fn pictures_ended(&mut self) {
+        if let Some(p) = &mut self.pictures {
+            p.ended(0);
+        }
+    }
+
     /// Ends the lane: its report, with what it took over from an earlier prompt.
     fn finish(&mut self, eos: bool, cancelled: bool) -> Reply<Option<GenReport>> {
         self.steer_retire();
+        self.pictures_ended();
         let Some(lane) = self.lane.take() else { return Ok(None) };
         self.engine.readers.end().map_err(taps_failed)?;
         self.engine.owner.retire(0);
@@ -390,10 +414,11 @@ impl Server {
         let st = self.lane.as_mut().ok_or("a prompt tile without a lane")?;
         let from = st.pos as u64;
         let len = st.prompt.len() as u64;
-        let rows = from as usize..(from + self.engine.model.plan.tile).min(len) as usize;
+        let end = self.prompts.tile_end(from, len);
+        let rows = from as usize..(from + self.engine.model.plan.tile).min(end) as usize;
         let shown = self.pictures.as_ref().map_or(Ok(vec![]), |p| p.images.inputs.lane(0).rows_in(rows, self.engine.model.spec.hidden as usize))?;
         let id = |row: u64| st.prompt[row as usize];
-        let (next, token) = self.engine.tile(from, len, len, false, &id, &shown).inspect_err(|_| self.prompts.failed())?;
+        let (next, token) = self.engine.tile(from, end, len, false, &id, &shown).inspect_err(|_| self.prompts.failed())?;
         st.pos = next as usize;
         if direct_steer::prompt_may_store(self.steer_dirty) {
             let (session, lease) = self.engine.card();
@@ -490,7 +515,7 @@ impl Server {
                             session,
                             &st.prompt,
                             marks,
-                            st.params.cache_prompt,
+                            st.params.reuse(),
                             &|| lease.verify().map_err(|e| e.to_string()),
                         )?;
                         let at = from.resume as usize;
@@ -644,11 +669,13 @@ impl LaneServer for Server {
         self.steer_retire();
         self.prompts.dropped();
         self.engine.owner.clear();
+        self.pictures_ended();
         self.lane = None;
     }
 
     fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, cancels: &[usize], mut host: HostRows<'_>) -> Stepped {
         self.check_steer_fault()?;
+        self.engine.before_step()?;
         let mut dones = Vec::new();
         if cancels.contains(&0) {
             if let Some(st) = &self.lane {
@@ -667,7 +694,10 @@ impl LaneServer for Server {
         let mut refused = Vec::new();
         for a in admits {
             let lane = a.lane;
-            refused.extend(self.admit(a)?.map(|why| (lane, why)));
+            if let Some(why) = self.admit(a)? {
+                self.pictures_ended();
+                refused.push((lane, why));
+            }
         }
         let step = self.advance(&mut host)?;
         dones.extend(step.dones);
@@ -687,13 +717,14 @@ impl BatchLaneServer for Server {
     fn open_with_parent(cfg: &EngineConfig, h6: &Path, _lanes: u32, parent: Option<u32>) -> Reply<Self> {
         let Admitted { options, model, kept, counts, report, total } = admit(cfg, h6, holds_readers(), parent)?;
         report.log_plan();
+        check_host(&model, options.images.as_ref(), options.images.as_ref().map(|i| LaneImages::stage(cfg, &i.spec)))?;
         let mut engine = Engine::open(&options, model, &kept)?;
         if !report.matches_plan(total) || report.totals() != engine.owner.ledger {
             return Err("Inkling 2 Direct memory plan changed during loading".into());
         }
         let prompts = match engine.prompts(cfg, &kept) {
             Ok(p) => p,
-            Err(e) => return Err(direct_owner::load_failed(e, engine.close())),
+            Err(e) => return Err(direct_owner::load_failed(e, engine.close(Left::Whole))),
         };
         engine.owner.live.set_phase("idle", "ready");
         let pictures = options.images.map(|i| Pictures::new(cfg, 1, i.spec));
@@ -712,8 +743,8 @@ impl BatchLaneServer for Server {
         })
     }
 
-    fn close(mut self) -> Reply<()> {
-        self.engine.close()
+    fn close(mut self, left: Left) -> Reply<()> {
+        self.engine.close(left)
     }
 }
 

@@ -258,7 +258,7 @@ pub(super) fn bind(
         Some(Source {
             model: Model::dense(
                 checkpoint,
-                if layout.fp8.is_some() { "FP8" } else { "BF16" },
+                layout.precision(),
                 N_LAYERS,
                 stride,
             ),
@@ -281,7 +281,7 @@ pub(super) fn bind(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::{layout::{Drafter, WeightMode}, MAX_CTX}, *};
 
     #[test]
     fn the_description_names_only_full_attention_layers_for_the_radar() {
@@ -303,6 +303,28 @@ mod tests {
         for fp8 in [false, true] {
             kept_planes(fp8);
         }
+        let base = 0x1001_6000_8000_0000;
+        let drafter = super::super::layout::Drafter::resolve(false, false, None);
+        let max_ctx = super::super::MAX_CTX;
+        let bf16 = ModelLayout::build_for_ctx(
+            base, 256 << 30, drafter, super::super::layout::WeightMode::Bf16, None, max_ctx,
+        )
+        .unwrap();
+        let fp8 = ModelLayout::build_for_ctx(
+            base, 256 << 30, drafter, super::super::layout::WeightMode::Fp8, None, max_ctx,
+        )
+        .unwrap();
+        let lbf16 = ModelLayout::build_for_ctx(
+            base,
+            256 << 30,
+            drafter,
+            super::super::layout::WeightMode::Lbf16,
+            Some(Retain { query: Some(39) }),
+            max_ctx,
+        )
+        .unwrap();
+        assert_eq!((bf16.precision(), fp8.precision(), lbf16.precision()), ("BF16", "FP8", "LBF16"));
+        assert!(lbf16.block.kept.is_some());
     }
 
     fn kept_planes(fp8: bool) {
@@ -335,6 +357,23 @@ mod tests {
             assert_ne!(kept.block.layer_io(l).1, rows);
         }
         assert_eq!(kept.block.final_residual(), block.output(N_LAYERS - 1).unwrap());
+        // a steered layer leaves its rows before steering in its plane too, and the next one reads the others
+        for sl in [0, 26, 48, N_LAYERS - 1] {
+            let drafter = Drafter::resolve(false, fp8, None);
+            let mode = if fp8 { WeightMode::Fp8 } else { WeightMode::Bf16 };
+            let l = ModelLayout::build_for_ctx_steer(base, 256 << 30, drafter, mode, Some(retain), MAX_CTX, Some(sl)).unwrap();
+            let (t1, block, st) = (l.scratch.kept.unwrap(), l.block.kept.unwrap(), l.steer.unwrap());
+            for i in 0..N_LAYERS {
+                assert_eq!((l.scratch.layer_io(i).2, l.block.layer_io(i).2), (t1.output(i).unwrap(), block.output(i).unwrap()));
+                assert!([st.t1_out, st.block_out].iter().all(|s| !s.overlaps(block.output(i).unwrap())));
+                if i > 0 {
+                    let steered = sl + 1 == i;
+                    assert_eq!(l.scratch.layer_io(i).0, if steered { st.t1_out } else { t1.output(i - 1).unwrap() });
+                    assert_eq!(l.block.layer_io(i).0, if steered { st.block_out } else { block.output(i - 1).unwrap() });
+                }
+            }
+            assert_eq!((st.t1_raw, st.block_raw), (t1.output(sl).unwrap(), block.output(sl).unwrap()));
+        }
         for (k, bytes) in [(t1, 2 * 2 * 16 * 128), (block, 2 * 2 * 256 * 128)] {
             let q = k.query(39).unwrap();
             assert_eq!(q.bytes(), bytes);

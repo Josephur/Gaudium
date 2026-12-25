@@ -1,5 +1,6 @@
 //! Standalone Direct batch input and output. The device owners keep their
 //! own admission and scheduling rules.
+pub(in crate::engine) mod batch;
 use crate::dfusion::BatchTeacher;
 use crate::engine::GenReport;
 use crate::json::{parse_json, quote_json};
@@ -27,6 +28,11 @@ pub(in crate::engine) fn prompt(
         encode(line)?
     } else {
         let v = parse_json(line).map_err(|e| format!("line {idx}: {e}"))?;
+        for (field, _) in v.as_object().ok_or_else(|| format!("line {idx}: expected a batch object"))? {
+            if !matches!(field.as_str(), "id" | "prompt_ids" | "prompt" | "max_new") {
+                return Err(format!("line {idx}: unsupported batch field {field}"));
+            }
+        }
         if let Some(value) = v.get("id") {
             id = value
                 .as_str()
@@ -72,7 +78,7 @@ pub(in crate::engine) fn prompt(
     Ok((id, ids, max_new))
 }
 
-/// The two Qwen commands keep their original token-only output format.
+/// Token-only output in completion order.
 pub(in crate::engine) fn write_jsonl_result(
     writer: &mut impl Write,
     id: &str,
@@ -143,7 +149,11 @@ impl<'a> Replies<'a> {
         &mut self,
         lane: usize,
         report: &GenReport,
-    ) -> Result<(), String> {
+    ) -> Result<String, String> {
+        // TODO(rusty-bends-overhaul): no cancelled lane can be recorded as a finished answer.
+        if report.stopped_by_cancel {
+            return Err("stop requested during Direct batch".into());
+        }
         let (id, tail) = self
             .pending
             .get_mut(lane)
@@ -162,7 +172,7 @@ impl<'a> Replies<'a> {
             )
             .map_err(|e| e.to_string())?;
         }
-        Ok(())
+        Ok(id)
     }
 }
 
@@ -187,6 +197,7 @@ mod tests {
             r#"{"prompt_ids":[1],"max_new":0}"#,
             r#"{"prompt":"a","prompt_ids":[2]}"#,
             r#"{"prompt_ids":[3.5]}"#,
+            r#"{"prompt_ids":[3],"temperature":0.5}"#,
             r#"{"prompt_ids":[4294967297]}"#,
         ] {
             assert!(prompt(bad, 0, 8, 256, 128, Some(&tok)).is_err());

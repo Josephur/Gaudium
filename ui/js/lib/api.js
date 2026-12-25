@@ -15,10 +15,14 @@ export const getProps = () => getJson('/props');
 export const getEngine = () => getJson('/gaudium/engine');
 // The model screen reads through `readEngine` alone. These answers come from files and the configuration: none of them loads,
 // stops or changes a model. What does goes through `changeEngine`, `loadModel` and `engineAction`, each behind a button.
-export const ENGINE_READS = ['setup', 'management', 'heads', 'context_limits'];
+export const ENGINE_READS = ['setup', 'management', 'heads', 'context_limits', 'load_options'];
 export async function readEngine(action, data = {}) {
   if (!ENGINE_READS.includes(action)) throw new Error(`${action} is not a read`);
   return postJson('/gaudium/engine', { ...data, action });
+}
+// What a server that stops is waiting for: the answer of /health, or null when it does not stop (or is gone)
+export async function stopping(fetcher = fetch) {
+  try { const now = await (await fetcher('/health')).json(); return now?.status === 'stopping' ? now : null; } catch { return null; }
 }
 export const changeEngine = (action, data = {}) => postJson('/gaudium/engine', { ...data, action });
 // this tab's name: the engine record gives it back with the load this tab asked for
@@ -59,9 +63,11 @@ export function buildBody(messages, s, tools, opts = {}) {
   const mt = num(s.max_tokens); if (mt != null && isFinite(mt) && mt > 0) b.max_tokens = mt;
   if (s.method && s.method !== 'default') b.gaudium_method = s.method;
   if (tools && tools.length) b.tools = tools;
+  if (s.day) b.gaudium_date = s.day;   // for a template that writes the date into the prompt (lib/tree.js chatDay)
   if (s.a2ui) b.gaudium_a2ui = gaudiumA2ui();   // this page draws A2UI surfaces: the server adds the model's instructions
   if (s.insight === true) b.gaudium_insight = true;   // the readouts of the NIC-core features ride on the reply's chunks (lib/insight.js)
   if (s.ghost === true) b.gaudium_ghost = true;   // the drafts of each speculative step ride on the reply's chunks (lib/ghost.js)
+  if (s.steer && typeof s.steer === 'object') b.gaudium_steer = s.steer;   // per-chat activation steering (lib/steer.js)
   if (s.xray && opts.logprobs !== false && opts.supportsLogprobs !== false) { b.logprobs = true; b.top_logprobs = 5; }
   if (opts.continueFinal) { b.continue_final_message = true; b.add_generation_prompt = false; }
   if (s.custom && s.custom.trim()) { try { Object.assign(b, JSON.parse(s.custom)); } catch { /* shown as invalid in settings */ } }

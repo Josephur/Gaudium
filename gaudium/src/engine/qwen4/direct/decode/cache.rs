@@ -78,7 +78,7 @@ impl Cache {
     // Cursor parity follows the absolute position and PLE replays the same
     // prompt IDs. A mismatched suffix must re-enter through a real input row.
     pub fn begin(&mut self, session: &mut DagSession, r: &Request, lease: &Lease) -> Result<Plan> {
-        self.0.begin(session, &r.prompt, &[], r.params.cache_prompt, &|| lease.verify())
+        self.0.begin(session, &r.prompt, &[], r.params.reuse(), &|| lease.verify())
     }
 
     pub fn capture(&mut self, session: &mut DagSession, plan: &Plan, rows: u64, lease: &Lease) -> Result<()> {

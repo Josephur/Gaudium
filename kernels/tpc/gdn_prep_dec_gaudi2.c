@@ -45,6 +45,12 @@ static inline float64 silu(float64 x) { return x * v_sigmoid_f32(x); }
 #define PREP_HEAD 1
 #endif
 
+// the place of a row's checkpoint
+#ifdef GDN_SIDES
+#define KEPT(T_) (other + (T_))
+#else
+#define KEPT(T_) (T_)
+#endif
 // one row: conv over the taps (A3_/B3_ = x[-3], A2_/B2_ = x[-2], A1_/B1_ = x[-1], XF_ = the row's own input), SiLU, l2-norm, outputs, and the
 // row's conv-state checkpoint (x[-2], x[-1], x[row])
 #define PREP_ROW(T_, A3_, B3_, A2_, B2_, A1_, B1_, XF_) do { \
@@ -62,7 +68,7 @@ static inline float64 silu(float64 x) { return x * v_sigmoid_f32(x); }
                 YV[2 * ((T_) & 15)] = ya; YV[2 * ((T_) & 15) + 1] = yb; \
             } \
             if (flags & 2) { \
-                int5 kc = {c0, 0, (T_), 0, 0}; \
+                int5 kc = {c0, 0, KEPT(T_), 0, 0}; \
                 kc[1] = 0; kc[0] = c0; v_f32_st_tnsr(kc, cs_ckpt, A2_); kc[0] = c0 + 64; v_f32_st_tnsr(kc, cs_ckpt, B2_); \
                 kc[1] = 1; kc[0] = c0; v_f32_st_tnsr(kc, cs_ckpt, A1_); kc[0] = c0 + 64; v_f32_st_tnsr(kc, cs_ckpt, B1_); \
                 kc[1] = 2; kc[0] = c0; v_f32_st_tnsr(kc, cs_ckpt, XF_.v1); kc[0] = c0 + 64; v_f32_st_tnsr(kc, cs_ckpt, XF_.v2); \
@@ -127,6 +133,11 @@ void main(tensor qkvz, tensor conv_w, tensor cs_in, tensor conv_b, tensor slot, 
 // -DGDN_JOINT (with SLOT): the operands of gdn_chunks_gaudi2.c, for a tile of n whole chunks, every row of it valid. kq {128, 128, HV, n} has the 64 k
 // rows of a chunk, then its q rows; kqh {128, 128, HK, n} the same per key head, kh {128, 64, HK, n} its k rows alone. v {128, 64, HV, n}.
 void main(tensor qkvz, tensor conv_w, tensor cs_in, tensor conv_b, tensor slot, tensor kq, tensor kqh, tensor kh, tensor v, tensor cs_out, int T, int flags)
+#elif defined(GDN_SIDES)
+// -DGDN_SIDES (with SLOT, GDN_GRID): one program for every step of a size. cs {QKV, 3, 2R} has two sides of R rows. word {1} = the row the step goes on
+// behind, 0..2R-1. The checkpoints of the T <= R rows go to the other side from its row 0. A step loads from one side and stores to the other, never what
+// it stored. The caller answers for word < 2R (it checks it before every launch). No bias.
+void main(tensor qkvz, tensor conv_w, tensor slot, tensor q, tensor k, tensor v, tensor cs, int T)
 #elif defined(SLOT)
 void main(tensor qkvz, tensor conv_w, tensor cs_in, tensor conv_b, tensor slot, tensor q, tensor k, tensor v, tensor cs_out, tensor cs_ckpt, int T, int flags)
 #else
@@ -137,6 +148,10 @@ void main(tensor qkvz, tensor conv_w, tensor cs_in, tensor conv_b, tensor q, ten
 #ifdef GDN_JOINT
     const tensor cs_ckpt = cs_out;                  // (PREP_ROWS writes no checkpoint)
 #endif
+#ifdef GDN_SIDES
+    const tensor cs_in = cs, cs_ckpt = cs, cs_out = cs, conv_b = conv_w;   // (no_out and no bias: the last two are never used)
+    const int flags = 2 | 16;
+#endif
 #if defined(SLOT) || defined(TREE)
     const int5 zc = {0, 0, 0, 0, 0};
     const int slot_in = s_i32_ld_g(gen_addr(zc, slot));
@@ -145,6 +160,9 @@ void main(tensor qkvz, tensor conv_w, tensor cs_in, tensor conv_b, tensor q, ten
 #else
     const int slot_in = 0;
     const int Te = T;
+#endif
+#ifdef GDN_SIDES
+    const int side = get_dim_size(cs, 2) >> 1, other = slot_in < side ? side : 0;
 #endif
     const int no_out = flags & 16;
     const int5 isz = get_index_space_size();

@@ -39,11 +39,16 @@ pub(super) struct Taken {
 impl Desk {
     /// Room for `p` with `scratch` bytes of working memory.
     pub(super) fn new(p: &RowsPlan, scratch: u64) -> Result<Self> {
+        Self::of(p, p.layout.bytes(), scratch)
+    }
+
+    /// The same with `model` bytes of weights and caches, those of all lanes of a load.
+    pub(super) fn of(p: &RowsPlan, model: u64, scratch: u64) -> Result<Self> {
         // the scheduler reads commands in its window 5, and code lies apart from the data
         let mut programs = Arena::hbm(0x1001_6000_5000_0000, 1 << 28)?;
         let mut data = Arena::hbm(0x1001_6000_6000_0000, 128 << 30)?;
         Ok(Self {
-            model: data.persistent(p.layout.bytes(), CACHE_LINE)?,
+            model: data.persistent(model, CACHE_LINE)?,
             scratch: data.persistent(scratch, CACHE_LINE)?,
             id_lines: data.persistent(line_bytes(p.rows), CACHE_LINE)?,
             commands: programs.persistent(128 << 20, 1 << 21)?,
@@ -105,8 +110,17 @@ impl Desk {
                     let pages = Dag::tiled_window_pages(&ready, &section.reuse, 128).map_err(|e| format!("windows of {}: {e}", section.labels[0]))?;
                     return Ok((pages, n, 0));
                 }
-                let ready = Dag::with_tiled_dependencies(all, &buffers)
-                    .map_err(|e| format!("dependencies of {} to {}: {e}", section.labels[0], section.labels[n - 1]))?;
+                let again = |n: usize| all[..n].iter().map(|node| Node { op: node.op.clone(), after: node.after.clone() }).collect::<Vec<_>>();
+                let ready = Dag::with_tiled_dependencies(again(n), &buffers).map_err(|e| {
+                    // (the first operation that the SDK does not take behind those before it)
+                    let (mut good, mut bad) = (0, n);
+                    while bad - good > 1 {
+                        let mid = (good + bad) / 2;
+                        if Dag::with_tiled_dependencies(again(mid), &buffers).is_ok() { good = mid } else { bad = mid }
+                    }
+                    let what = match &section.ops[bad - 1] { Work::Kernel(p, a, _) => format!("{} {a:x?}", p.file), w => format!("{:x?}", w.operands()) };
+                    format!("dependencies of {}: {e}: {what}", section.labels[bad - 1])
+                })?;
                 let dag = Dag::new_tiled_mixed_routed(&ready, &buffers, commands, &kernels, &pool, owner).map_err(|e| format!("graph: {e}"))?;
                 // (what the session answers: a program without routed products publishes once)
                 let records = dag.compact_records();

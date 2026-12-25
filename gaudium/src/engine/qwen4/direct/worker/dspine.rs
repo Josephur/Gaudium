@@ -6,7 +6,7 @@ use crate::dfusion::stream::{CANDIDATES, SCALES, SCORES};
 use crate::{
     core::kv_cache,
     engine::{
-        direct_owner,
+        direct_owner, listed_pick,
         mem_report::MemReport,
         rope::RopeScaling,
         qwen3::{
@@ -24,8 +24,8 @@ const MAX_WIDTH: usize = 16;
 const BLOCK: u8 = 17;
 const END: u8 = 18;
 const PREVIEW: u8 = 19;
-const DFUSION: u8 = 21;
-const GENERATE_DFUSION: u8 = 22;
+const DFUSION: u8 = 26;
+const GENERATE_DFUSION: u8 = 32;
 // A seed verifier asks the parent's learned head for its next chain.
 const SEED: u8 = 23;
 // The parent has no learned continuation. Echo only the verified anchor.
@@ -172,7 +172,7 @@ pub(crate) fn start_dspine(
         family: model.family,
         max_ctx: cfg.max_ctx,
         fp8: model.fp8_weights,
-        kv: kv_cache::word(model.kv_dtype, Some(crate::engine::qwen3::direct::fp8_values(&model))),
+        kv: crate::engine::kv_word(&model),
         widths,
         draft,
         source,
@@ -243,8 +243,7 @@ impl Client {
         w.path(&self.draft)?;
         w.send(self.max_ctx)?;
         let format = if self.fp8 { crate::engine::fp8_graph::WeightPrecision::Fp8 } else { crate::engine::fp8_graph::WeightPrecision::Bf16 };
-        direct_owner::send_weight_files(w, cfg, format)?;
-        w.tag(self.kv)?;
+        direct_owner::send_weight_files(w, cfg, format, self.kv)?;
         for word in cfg.rope_scaling.words() {
             w.send(word)?;
         }
@@ -336,9 +335,7 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<bool
         return Err(bad("invalid Direct context"));
     }
     direct_owner::recv_weight_files(w, cfg)?;
-    // TODO(rusty-bends-overhaul): the worker loads the K/V format the parent planned.
-    (cfg.kv_dtype, cfg.kv_fp8_values) = kv_cache::of_word(w.code()?.into()).ok_or_else(|| bad("invalid worker K/V format"))?;
-    // ... and the positions it planned
+    // TODO(rusty-bends-overhaul): the worker loads the positions the parent planned.
     cfg.rope_scaling = RopeScaling::of_words([w.recv()?, w.recv()?]).ok_or_else(|| bad("invalid worker positions"))?;
     cfg.prefix_slots = u64::from(w.flag()?);
     // TODO(rusty-bends-overhaul): the worker loads the prompt tiles the parent planned.
@@ -693,10 +690,10 @@ impl Remote {
             let stop_on_eos = w.flag()?;
             let vocab = w.vocab();
             let extra_eos_ids = w.recv_ids(vocab)?;
-            let cache_prompt = w.flag()?;
+            let reuse = w.code()?;
             let rows = w.flag()?;
             let shortlist = w.flag()?;
-            if shortlist && (!rows || kind != Kind::DFlash2) {
+            if shortlist && !rows {
                 return Err(bad("unsupported Direct shortlist request"));
             }
             self.rows.store(rows, Ordering::Release);
@@ -744,12 +741,12 @@ impl Remote {
             let images = recv_images(&mut w, engine.vision_spec(), prompt.len())?;
             let cancel = AtomicBool::new(w.flag()?);
             drop(w);
+            sampler.set_reuse(reuse)?;
             let params = GenParams {
                 max_new,
                 stop_on_eos,
                 extra_eos_ids,
                 insight,
-                cache_prompt,
                 non_speculative: pin == 0,
                 spec_k: kind.supports(pin).then_some(pin),
                 ..sampler
@@ -950,9 +947,11 @@ impl Client {
             .as_ref()
             .map_or_else(|| q4_needs_row(p), ds::Readout::needs_logits)
             && !sampled;
+        // Qwen4 proves tokens from its own list, the Qwen3 family from the shared one.
         let shortlist_ok = self.kind == Kind::DFlash2
             && rows
             && super::super::shortlist::proves(p, VOCAB as u64);
+        let lists_ok = self.kind == Kind::DSpine && rows && listed_pick::serves(p, w.vocab() as u64);
         w.stay_awake(rows);
         let base = p.insight.as_ref().map_or(0, InsightTap::base);
         let mut r = GenReport {
@@ -985,9 +984,9 @@ impl Client {
         w.send(p.max_new)?;
         w.tag(p.stop_on_eos as u8)?;
         w.ids(&p.extra_eos_ids)?;
-        w.tag(p.cache_prompt as u8)?;
+        w.tag(p.reuse().word())?;
         w.tag(rows as u8)?;
-        w.tag(shortlist_ok as u8)?;
+        w.tag((shortlist_ok || lists_ok) as u8)?;
         w.tag(sampled as u8)?;
         if sampled {
             for x in [p.temperature, p.top_p, p.min_p] {
@@ -1208,6 +1207,37 @@ impl Client {
                         CompactReply::Token(id) => picked.push_back((id, None)),
                         CompactReply::NeedRow(id) => pending_row = Some(id),
                         CompactReply::Rejected(reason) => rejected = Some(reason),
+                    }
+                }
+                LIST if lists_ok
+                    && rejected.is_none()
+                    && pending_row.is_none()
+                    && picked.len() < MAX_WIDTH =>
+                {
+                    let i = pos + picked.len();
+                    if i >= limit {
+                        return Err(bad("Direct host pick beyond budget"));
+                    }
+                    let greedy = w.id()?;
+                    let list = w.recv_list()?;
+                    let vocab = w.vocab();
+                    let reader = reader.as_mut().ok_or_else(|| bad("missing Direct reader"))?;
+                    match reader.pick_list((prompt.len() + i) as u32, vocab, &list) {
+                        Ok(Some(id)) => {
+                            r.shortlist_rows += 1;
+                            w.tag(TOKEN)?;
+                            w.send(id as u64)?;
+                            w.flush()?;
+                            picked.push_back((id, None));
+                        }
+                        Ok(None) => {
+                            pending_row = Some(greedy);
+                            w.respond(NEED_ROW)?;
+                        }
+                        Err(reason) => {
+                            rejected = Some(reason);
+                            w.respond(REJECTED)?;
+                        }
                     }
                 }
                 ROW if rows && rejected.is_none() && picked.len() < MAX_WIDTH => {
@@ -1905,8 +1935,6 @@ mod tests {
             let cfg = round(&dspine).unwrap();
             assert_eq!((kv_cache::kv_dtype_name(cfg.kv_dtype), cfg.kv_fp8_values), (name, asked));
         }
-        dspine.kv = 4;
-        assert!(round(&dspine).is_err());
         dspine.kv = 0;
         // so do the prompt tiles it settled on, as a settled choice
         for asked in [None, Some(false), Some(true)] {
@@ -2504,7 +2532,9 @@ mod tests {
     /// as the whole row when the parent asks for it); the drafts are the `K = 0` stream with a
     /// wrong token at every fourth position; a block stops at the first pick that differs from
     /// its draft, at the end token or at the budget.
-    fn toy_worker(mut w: Link, prompt: Vec<i32>, k0: Vec<i32>, max_new: usize) {
+    /// (The Qwen3 family sends the shared list instead, and decodes one row at a time here.)
+    fn toy_worker(mut w: Link, kind: Kind, prompt: Vec<i32>, k0: Vec<i32>, max_new: usize) {
+        let k = if kind == Kind::DSpine { 0 } else { 3 };
         use crate::engine::qwen4::direct::shortlist::{extract_shortlist_cpu, SHORTLIST_CH};
         assert_eq!(w.code().unwrap(), GENERATE);
         assert_eq!(w.recv_ids(MAX_CTX).unwrap(), prompt);
@@ -2518,14 +2548,17 @@ mod tests {
         assert!(!w.flag().unwrap()); // previews
         assert!(!w.flag().unwrap()); // insight
         assert_eq!(w.recv().unwrap(), 0); // base
-        assert_eq!(w.recv().unwrap(), 3); // the drafter keeps K = 3
+        assert_eq!(w.recv().unwrap(), k as u64); // the drafter keeps its K
         assert_eq!(w.recv().unwrap(), 0); // images
         assert!(!w.flag().unwrap()); // cancelled
         let mut pick = |w: &mut Link, history: &[i32]| -> i32 {
             let row = toy_row(history);
             let key = |i: usize| (crate::sampler::key_of_bits(row[i] as u32), std::cmp::Reverse(i));
             let greedy = (0..VOCAB).max_by_key(|&i| key(i)).unwrap() as i32;
-            w.shortlist(greedy, &extract_shortlist_cpu(&row, SHORTLIST_CH)).unwrap();
+            match kind {
+                Kind::DSpine => w.list(greedy, &crate::engine::direct_row_list::list_of(&row)).unwrap(),
+                Kind::DFlash2 => w.shortlist(greedy, &extract_shortlist_cpu(&row, SHORTLIST_CH)).unwrap(),
+            }
             match w.code().unwrap() {
                 TOKEN => w.id().unwrap(),
                 NEED_ROW => {
@@ -2547,20 +2580,20 @@ mod tests {
         let mut steps = 0;
         while done.len() < max_new && done.last() != Some(&TOY_END) {
             let at = done.len();
-            let drafts: Vec<i32> = (0..3)
+            let drafts: Vec<i32> = (0..k)
                 .map(|j| if (at + j) % 4 == 2 { b'x' as i32 } else { k0.get(at + j).copied().unwrap_or(0) })
                 .collect();
             let mut block = Vec::new();
-            for i in 0..4 {
+            for i in 0..=k {
                 let id = pick(&mut w, &history);
                 block.push(id);
                 history.push(id);
-                if id == TOY_END || done.len() + block.len() == max_new || i == 3 || drafts[i] != id {
+                if id == TOY_END || done.len() + block.len() == max_new || i == k || drafts[i] != id {
                     break;
                 }
             }
             w.tag(BLOCK).unwrap();
-            w.send(3).unwrap();
+            w.send(k as u64).unwrap();
             w.ids(&block).unwrap();
             w.respond(END).unwrap();
             assert!(!w.cancelled().unwrap());
@@ -2568,16 +2601,51 @@ mod tests {
             steps += 1;
         }
         let report = GenReport {
-            method: "dflash2 K=3 BF16 Direct-SCAL sampled".into(),
+            method: if k == 0 { "K=0 BF16 Direct-SCAL host readout" } else { "dflash2 K=3 BF16 Direct-SCAL sampled" }.into(),
             prompt_tokens: prompt.len(),
             generated_tokens: done.clone(),
             launches: steps,
-            drafted: 3 * steps,
+            drafted: k as u64 * steps,
             draft_accepted: done.len() as u64 - 1 - steps,
             stopped_by_eos: done.last() == Some(&TOY_END),
             ..Default::default()
         };
         send_report(&mut w, &report, None, None).unwrap();
+    }
+
+    /// A request of the Qwen3 family with a grammar and penalties takes its tokens from the card's lists where
+    /// they decide them, from whole rows elsewhere, and its reply is the one of whole rows alone.
+    #[test]
+    fn a_host_picked_qwen3_request_takes_the_tokens_of_whole_rows_from_lists() {
+        use crate::sampler_penalty::{Bias, Penalties, TokenMask};
+        let penalties = Penalties {
+            presence: 0.6,
+            bias: TokenMask::new(vec![(b'1' as u32, Bias::Ban), (b'7' as u32, Bias::Add(2.0))]),
+            ..Penalties::for_vocab(VOCAB as u64)
+        };
+        let prompt = vec![7, 9, 11];
+        for temperature in [0.0, 0.8] {
+            let p = GenParams { spec_k: Some(0), ..toy_request(temperature, penalties.clone()) };
+            let (mut whole, mut k0) = (ds::Readout::new(&p, prompt.len(), VOCAB as u64), Vec::<i32>::new());
+            while k0.len() < p.max_new as usize && k0.last() != Some(&TOY_END) {
+                let mut row = toy_row(&[&prompt[..], &k0].concat());
+                let at = (prompt.len() + k0.len()) as u32;
+                k0.push(whole.pick(&mut GenReport::default(), k0.len(), at, 0, &mut row).unwrap().token);
+            }
+            let (a, b) = UnixStream::pair().unwrap();
+            let worker = {
+                let (prompt, k0, n) = (prompt.clone(), k0.clone(), p.max_new as usize);
+                std::thread::spawn(move || toy_worker(Link::new(b).unwrap(), Kind::DSpine, prompt, k0, n))
+            };
+            let live = LiveReporter::in_memory("test", "0", "ds");
+            let mut client = seed_client();
+            (client.kind, client.seed) = (Kind::DSpine, false);
+            let mut state = State::Idle;
+            let r = client.generate(&mut state, &mut Link::new(a).unwrap(), &live, &prompt, &p, None, &mut |_| ()).unwrap();
+            worker.join().unwrap();
+            assert_eq!(r.generated_tokens, k0, "T={temperature}");
+            assert!(r.shortlist_rows > 0 && r.shortlist_rows + r.full_rows == k0.len() as u64, "T={temperature}: {} {}", r.shortlist_rows, r.full_rows);
+        }
     }
 
     /// [host picks] A DFlash2 request with a grammar and penalties keeps the drafter: the
@@ -2602,7 +2670,7 @@ mod tests {
             let (a, b) = UnixStream::pair().unwrap();
             let worker = {
                 let (prompt, k0, n) = (prompt.clone(), k0.clone(), p.max_new as usize);
-                std::thread::spawn(move || toy_worker(Link::new(b).unwrap(), prompt, k0, n))
+                std::thread::spawn(move || toy_worker(Link::new(b).unwrap(), Kind::DFlash2, prompt, k0, n))
             };
             let live = LiveReporter::in_memory("test", "0", "df");
             let mut client = seed_client();

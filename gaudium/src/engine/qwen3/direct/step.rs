@@ -22,7 +22,7 @@ use super::{
     abi::{self, Bound, Program, Slot, Texts},
     layout::{Views, PACK_BOUNDS, PACK_POS},
     product::{Dense, Format, Input},
-    Result,
+    sides, Result,
 };
 use super::{geometry::Geometry, CastShape, DRAFT_PREFIX};
 use crate::engine::{direct_fp8, direct_gdn, direct_pages::joint};
@@ -631,6 +631,9 @@ impl Lower<'_> {
             return if packed { self.packed_prep(n.guid, args) } else { self.front(n.name, args) };
         }
         self.split.view(n, &mut args, self.v.t)?;
+        if n.guid == "gaudium_gdn_prep" && self.v.whole.is_some() {
+            return self.either_side(n.name, params, args);
+        }
         // The target input norm consumes the pre-rounded coefficient (an offset weight) or the
         // weight itself. Drafter RMS norms consume their original, unbiased weights.
         if n.guid == "rms_norm_fwd_bf16" && (n.name == "L0_h_norm" || params.last() == Some(&256)) {
@@ -720,6 +723,32 @@ impl Lower<'_> {
             return Ok(());
         }
         self.kernel(n.guid, params, &args)
+    }
+    /// The convolution of a recurrent layer in a whole step: with both sides of the kept rows, and the
+    /// word that says which row of which side it goes on behind, in place of the side read and the
+    /// side written. The step is then the same program in either direction.
+    // TODO(rusty-bends-overhaul): the operand is exactly the side the step would read and the one it
+    // would write, and no other call of the program has a byte of it.
+    fn either_side(&mut self, name: &str, params: &[u32], args: Vec<Arg<'_>>) -> Result<()> {
+        let layer = super::layout::layer(name).ok_or("a convolution without a layer")?;
+        let (both, rows) = sides::span(self.v.layout, self.v.slab, layer)?;
+        let Ok([z, conv, from, _, _, q, k, v, last, each]) = <[Arg<'_>; 10]>::try_from(args) else {
+            return Err(format!("invalid operands of {name}").into());
+        };
+        // (without a bias; one row keeps its state behind the last row, a drafted step behind each)
+        let to = match (self.v.t, params) {
+            (1, [0]) => last,
+            (8 | 16, [18]) => each,
+            _ => return Err(format!("no whole step has the convolution {name} {params:?}").into()),
+        };
+        let side = both.bytes() / 2;
+        let at = |second: bool| both.address() + u64::from(second) * side;
+        if from.span.address() != at(self.v.odd) || to.span.address() != at(!self.v.odd) || from.span.bytes().max(to.span.bytes()) > side {
+            return Err(format!("{name} is not between the sides of its layer").into());
+        }
+        let word = Arg { elem: Operand::Input(Element::I32), dims: vec![1], span: self.v.part(sides::KEPT_ROW, 4)?, name: sides::KEPT_ROW };
+        let kept = Arg { elem: Operand::Output(Element::F32), dims: vec![conv.dims[0], 3, 2 * rows], span: both, name: "cs" };
+        self.kernel("gaudium_gdn_prep_sides", &[], &[z, conv, word, q, k, v, kept])
     }
     /// The front end of a target layer's attention over K/V rows that hold every head: the queries of
     /// the tile's products, in the numbers and the unit of the load's attention, and the keys and
@@ -948,6 +977,7 @@ impl Lower<'_> {
             y.dims.len(),
         ) {
             ("gemm", [256], [], Element::Bf16, 2, 2, 2) => Format::Bf16,
+            ("gemm", [256], [], Element::F32, 2, 2, 2) if w.name.ends_with("_W_router") => Format::Router,
             ("fp8_gemm_bf16", [256, 0], [_, _], Element::Bf16, 2, 2, 2) => Format::Quant,
             ("batch_gemm", [256], [], Element::F32, 3, 3, 3) => Format::Scores,
             ("batch_gemm", [0], [], Element::F32, 3, 3, 3) => Format::Values,
@@ -1550,7 +1580,7 @@ pub(super) fn lower(
         *counts.entry(x.id).or_insert(0usize) += 1;
     }
 
-    let target = v.own.is_none() && nodes.first().is_some_and(|n| n.guid != "gaudium_samp_bmax");
+    let target = v.own.is_none() && nodes.first().is_some_and(|n| !super::sampler::reads_out(n.guid));
     if target {
         l.split = z_split::Bindings::checked(&nodes, v.t, &counts, &v.layout.geom)?;
     }

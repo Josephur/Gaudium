@@ -17,9 +17,16 @@ use std::sync::Arc;
 
 static TERM_FLAG: AtomicBool = AtomicBool::new(false);
 static WANTED: AtomicBool = AtomicBool::new(false);
+static STOPS: AtomicUsize = AtomicUsize::new(0);
 
 extern "C" fn on_term_signal(_sig: i32) {
     TERM_FLAG.store(true, Ordering::Relaxed);
+    STOPS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The SIGINT / SIGTERM signals this process got.
+pub fn stops_asked() -> usize {
+    STOPS.load(Ordering::Relaxed)
 }
 
 const SIGINT: i32 = 2;
@@ -35,7 +42,7 @@ extern "C" {
 
 #[allow(unsafe_code)]
 fn set_handlers() {
-    // SAFETY: the handler only performs an async-signal-safe atomic store.
+    // SAFETY: the handler only performs async-signal-safe atomic operations.
     unsafe {
         signal(SIGINT, on_term_signal as extern "C" fn(i32) as usize);
         signal(SIGTERM, on_term_signal as extern "C" fn(i32) as usize);

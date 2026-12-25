@@ -102,7 +102,7 @@ export function frame(input) {
   const { schema, run, phase, backend, model, precision, sample } = input ?? {};
   const moe = routed(input ?? {});
   if (schema !== SCHEMA || typeof run !== 'string' || !/^[\w.-]{1,80}$/.test(run) ||
-      backend !== 'direct' || !['BF16', 'FP8', 'HYBRID-MOE-FP8'].includes(precision) ||
+      backend !== 'direct' || !['BF16', 'FP8', 'HYBRID-MOE-FP8', 'LBF16'].includes(precision) ||
       typeof model !== 'string' || !/^[^\p{Cc}]{1,120}$/u.test(model) ||
       ('kind' in input && !['routed', 'dense'].includes(input.kind)) ||
       !['prefill', 'ok', 'idle', 'invalid', 'late', 'busy', 'fault'].includes(sample)) {

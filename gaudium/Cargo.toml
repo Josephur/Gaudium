@@ -22,9 +22,9 @@ q4-direct-t64-trim = []
 
 [dependencies]
 # Pure Rust runtime dependencies only — NEVER add Bend 2 or rusty-bends-build here!
-g2cf-proto = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "e09f8d08b2dc5389d32086f1bdbba8f548746c1d" }
-g2cf-mme-desc = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "e09f8d08b2dc5389d32086f1bdbba8f548746c1d" }
-g2cf-exec = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "e09f8d08b2dc5389d32086f1bdbba8f548746c1d" }
+g2cf-proto = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "9846555b6e6e15b0673374f02e1f9a2dfbae5db1" }
+g2cf-mme-desc = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "9846555b6e6e15b0673374f02e1f9a2dfbae5db1" }
+g2cf-exec = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "9846555b6e6e15b0673374f02e1f9a2dfbae5db1" }
 
 [build-dependencies]
 rusty-bends-build = { path = "../rusty-bends-build", optional = true }

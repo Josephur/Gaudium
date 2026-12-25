@@ -407,6 +407,65 @@ impl direct_owner::OwnerLink for Link {
 mod tests {
     use super::*;
 
+    /// The files of each worker's protocol, and the tags in them that only ever answer another one.
+    const PROTOCOLS: [(&[&str], &[&str]); 4] = [
+        (&["direct_batch_worker.rs", "direct_batch_pick.rs", "direct_owner.rs"], &["GO", "STOP", "GO_DOSE"]),
+        (&["muse_glimmer/direct/worker.rs", "direct_owner.rs"], &[]),
+        (
+            &[
+                "qwen4/direct/worker.rs", "qwen4/direct/worker/delivery.rs", "qwen4/direct/worker/dspine.rs", "qwen4/direct/worker/embed.rs",
+                "qwen4/direct/worker/fusion.rs", "qwen4/direct/worker/link.rs", "qwen4/direct/worker/owner.rs",
+            ],
+            &[],
+        ),
+        (&["insight/direct/link.rs"], &[]),
+    ];
+
+    /// The one-byte numbers a source file names: `const NAME: u8 = n;`.
+    fn tags(source: &str) -> Vec<(String, u8)> {
+        let of = |line: &str| {
+            let (name, value) = line.split_once("const ")?.1.split_once(": u8 = ")?;
+            let value = value.split_once(';')?.0;
+            let value = value.strip_prefix("0x").map_or_else(|| value.parse(), |hex| u8::from_str_radix(hex, 16));
+            Some((name.to_string(), value.unwrap_or_else(|_| panic!("{line}: not a plain number"))))
+        };
+        // (a constant is an item of its own: a line that names one inside a text is none)
+        source.lines().filter(|l| ["const ", "pub"].iter().any(|w| l.trim_start().starts_with(w))).filter_map(of).collect()
+    }
+
+    /// The first two of `tags` with one number.
+    fn twice(tags: &[(String, u8)]) -> Option<(&str, &str)> {
+        tags.iter().enumerate().find_map(|(i, a)| tags[..i].iter().find(|b| b.1 == a.1).map(|b| (b.0.as_str(), a.0.as_str())))
+    }
+
+    // TODO(rusty-bends-overhaul): a tag of a worker's protocol says one thing.
+    #[test]
+    fn every_tag_of_a_workers_protocol_has_a_number_of_its_own() {
+        let engine = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/engine");
+        for (files, answers) in PROTOCOLS {
+            let all: Vec<_> = files.iter().flat_map(|f| tags(&std::fs::read_to_string(engine.join(f)).unwrap())).collect();
+            assert!(all.len() > 1, "{files:?}: {all:?}");
+            assert!(answers.iter().all(|a| all.iter().any(|t| t.0 == *a)), "{answers:?} in {files:?}");
+            let (back, sent): (Vec<_>, Vec<_>) = all.into_iter().partition(|t| answers.contains(&t.0.as_str()));
+            assert_eq!((twice(&sent), twice(&back)), (None, None), "{files:?}");
+        }
+        // a file that names tags of its own and sends them belongs to one of these
+        let (mut folders, mut unknown) = (vec![engine.clone()], Vec::new());
+        while let Some(folder) = folders.pop() {
+            for path in std::fs::read_dir(folder).unwrap().map(|e| e.unwrap().path()) {
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let (name, source) = (path.strip_prefix(&engine).unwrap().to_string_lossy().into_owned(), std::fs::read_to_string(&path).unwrap());
+                    if source.contains(".tag(") && !tags(&source).is_empty() && !PROTOCOLS.iter().any(|p| p.0.contains(&name.as_str())) {
+                        unknown.push(name);
+                    }
+                }
+            }
+        }
+        assert!(unknown.is_empty(), "name the protocol of {unknown:?} in PROTOCOLS");
+    }
+
     #[test]
     fn a_drafter_arrives_as_the_kind_and_in_the_format_that_was_sent() {
         let (a, b) = UnixStream::pair().unwrap();

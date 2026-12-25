@@ -19,7 +19,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::json::{parse_json, JsonValue};
@@ -532,11 +532,27 @@ pub struct Request {
     /// first run so partial asks keep the same `enabled`/`mode`/`alpha` across resumed runs
     /// (such as a thinking-budget cut) even if live control changes in between.
     pinned: Arc<Mutex<Option<Control>>>,
+    /// A run of the reply began steered, or with mode auto's probe.
+    steered: Arc<AtomicBool>,
 }
 
 impl Request {
     pub fn new(ask: Option<Ask>) -> Self {
         Self { ask, ..Self::default() }
+    }
+
+    /// The control of a prompt that runs without steering, whatever the server's is.
+    pub fn off() -> Self {
+        Self::new(Some(Ask { enabled: Some(false), ..Ask::default() }))
+    }
+
+    /// A run of the reply begins with a dose, or finds out whether it takes one.
+    pub fn set_steered(&self) {
+        self.steered.store(true, Ordering::Release);
+    }
+
+    pub fn steered(&self) -> bool {
+        self.steered.load(Ordering::Acquire)
     }
 
     /// Resolves this request's effective [`Control`] against `st`.

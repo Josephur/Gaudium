@@ -87,7 +87,8 @@ fn order(rows: &[u32], all: u32) -> Vec<(usize, u32)> {
 /// whole context and the powers of two, those of one row beside a drafter over every other one.
 /// Loads of the 8B and the 27B took 3 to 3.5 pages a layer and 0.8 to 0.85 for each page of keys of
 /// an attention layer, for each bank of the recurrent state. It only decides how many shorter views
-/// a load has.
+/// a load has. (Both banks run the same program now, `sides`: what the second one took is left for
+/// more of the steps, not for shorter views.)
 pub(in super::super) fn wanted(l: &Layout, rows: &[u32]) -> Result<usize> {
     let all = u32::try_from(l.kv_rows() / super::super::KV_CHUNK)?;
     let geom = &l.geom;
@@ -170,6 +171,71 @@ mod tests {
             }
         }
         assert_eq!(order(&[16, 8, 1], 64)[..8], [(0, 16), (1, 16), (0, 4), (1, 4), (0, 32), (1, 32), (2, 16), (0, 8)]);
+    }
+
+    /// A whole step is one program for both sides of the convolution rows, in every kind of load, and
+    /// nothing else in it touches them. Only a one-row step whose layer outputs change their place
+    /// (`split_k0`) stays two.
+    #[test]
+    fn both_sides_of_the_kept_rows_have_one_program() -> Result<()> {
+        use crate::engine::qwen3::direct::{graphs_at, plan_context, program_context, sides, tests, KV_CHUNK};
+        use g2cf_exec::arena::Arena;
+        const CTX: u64 = 65_536;
+        let of_27b = |fp8: bool, kv8: bool| -> Result<_> {
+            let (s, mut d) = tests::model(fp8);
+            plan_context(&mut d, CTX)?;
+            let gs = graphs_at(&s, &d, program_context(CTX));
+            let l = Layout::plan_ctx(&gs, true, CTX, kv8)?;
+            Ok((gs, l))
+        };
+        let check = |(gs, mut l): (Vec<(u32, GraphBuilder)>, Layout)| -> Result<()> {
+            let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
+            let word = l.fields[sides::KEPT_ROW].offset + slab.address();
+            assert!(word.is_multiple_of(4) && word >= slab.address() + l.state_end);
+            for split in [false, true] {
+                l.split_k0 = split;
+                for (t, g) in gs.iter().filter(|(t, _)| *t == 1 || *t <= 16 && l.geom.draft_layers > 0) {
+                    for n in [1, u32::try_from(l.kv_rows() / KV_CHUNK)?] {
+                        let mut lib = Library::unread();
+                        let mut step = |odd| {
+                            let slots = if l.geom.experts > 0 { None } else { Some(Arena::sram(48 << 20)?.backing().subspan(14 << 20, pages::score_sram(l.geom.heads()))?) };
+                            lower(g, Views { whole: Some(Reach::pages(n)?), slots, ..l.bind(slab, *t, odd)? }, &mut lib, "".as_ref(), false)
+                        };
+                        let both = [step(false)?, step(true)?];
+                        let own = |parts: &[Section]| parts.iter().filter(|p| p.name.starts_with("step ")).count();
+                        assert!(own(&both[0]) > 0 && both[0].len() == both[1].len());
+                        let same = both[0].iter().zip(&both[1]).filter(|(a, _)| a.name.starts_with("step ")).all(|(a, b)| a.identical(b));
+                        assert_eq!(same, !(split && *t == 1), "{t} rows over {n} pages, split {split}");
+                        for layer in l.geom.recurrent() {
+                            let (kept, _) = sides::span(&l, slab, layer)?;
+                            let mut uses = vec![];
+                            for c in both[0].iter().flat_map(|p| &p.calls) {
+                                if let Call::Kernel(slot, io) = c {
+                                    if io.iter().any(|x| x.buffer.overlaps(kept)) {
+                                        uses.push((lib.texts.programs[*slot].file, io[2].buffer.address(), io.last().map(|x| x.buffer)));
+                                    }
+                                }
+                            }
+                            let file = if l.geom.experts > 0 { "gdn_prepgs_k16r2_gaudi2.o" } else { "gdn_prepgs_gaudi2.o" };
+                            assert_eq!(uses, [(file, word, Some(kept))], "layer {layer}, {t} rows over {n} pages");
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+        std::thread::scope(|s| {
+            let check = &check;
+            let runs = [
+                s.spawn(move || of_27b(true, false).and_then(check).map_err(|e| e.to_string())),
+                s.spawn(move || of_27b(false, false).and_then(check).map_err(|e| e.to_string())),
+                s.spawn(move || of_27b(true, true).and_then(check).map_err(|e| e.to_string())),
+                s.spawn(move || tests::load_35b(true, CTX, true).and_then(check).map_err(|e| e.to_string())),
+                s.spawn(move || tests::load_35b(false, CTX, false).and_then(check).map_err(|e| e.to_string())),
+            ];
+            runs.into_iter().try_for_each(|r| r.join().map_err(|_| "a load panicked".to_owned())?)
+        })?;
+        Ok(())
     }
 
     #[test]

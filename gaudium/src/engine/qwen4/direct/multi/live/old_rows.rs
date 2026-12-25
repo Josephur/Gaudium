@@ -9,8 +9,8 @@
 //! otherwise.
 
 /// A value that is not finite before the last layer reaches the recurrent state, and with it every later row:
-/// no score of the last row is a number, and the greedy readout of such a row is token 0
-/// (`ga_argmax_gaudi2.c`). Its scores tell it from a real 0.
+/// any non-finite score in the last row makes its greedy readout return token 0 (`ga_argmax_gaudi2.c`).
+/// Its scores tell it from a real 0.
 ///
 /// One that first appears in the output of the layer before the last is in its own row and in the last
 /// layer's K/V only. The scores of the last row show it if that row is the one, or picks its block. If they do

@@ -76,8 +76,10 @@ fn count(gs: &[(u32, GraphBuilder)], l: &Layout, verifies: impl Fn(u32) -> bool,
             continue;
         }
         if t <= 16 {
-            let parts = lower(&sampler::graph(t, l.geom.vocab), l.bind(slab, t, false)?, lib, dir, false)?;
-            out.required += parts.iter().map(Section::pages).sum::<usize>();
+            for g in [sampler::graph(t, l.geom.vocab), sampler::lists(t, l.geom.vocab)] {
+                let parts = lower(&g, l.bind(slab, t, false)?, lib, dir, false)?;
+                out.required += parts.iter().map(Section::pages).sum::<usize>();
+            }
         }
         for view in [Attention::Full, Attention::Early, Attention::K1, Attention::K2, Attention::K3] {
             let group = match (view, t <= 16) {
@@ -365,6 +367,7 @@ mod tests {
         for (t, g) in &gs {
             if *t <= 16 {
                 parts.extend(lower(&sampler::graph(*t, l.geom.vocab), l.bind(slab, *t, false)?, &mut lib, dir, false)?);
+                parts.extend(lower(&sampler::lists(*t, l.geom.vocab), l.bind(slab, *t, false)?, &mut lib, dir, false)?);
             }
             for view in [Attention::Full, Attention::Early, Attention::K1, Attention::K2, Attention::K3] {
                 if *t == 512 && (view != Attention::Full || !l.long()) || *t > 16 && !matches!(view, Attention::Full | Attention::Early) {
@@ -502,6 +505,89 @@ mod tests {
                 let counted: usize = have.iter().map(Section::pages).sum();
                 eprintln!("{name}: {t} rows over {n} pages: {} programs, {nodes} nodes, {exact} command pages, {counted} counted, {:.1} s", have.len(), start.elapsed().as_secs_f64());
             }
+        }
+        Ok(())
+    }
+
+    /// The command pages of the whole steps of one lane, of either side of the convolution's rows, in the order a load
+    /// prepares them, and what programs that name a side take: nothing, since one serves both.
+    /// (A kernel that looks up tables is counted with another text here, and its launches then take more pages than on
+    /// the card: about 150 a step of the 27B, the same for both sides and every number of pages.)
+    #[test]
+    #[ignore = "requires the pinned Direct objects in GAUDIUM_KERNELS, no card"]
+    fn the_pages_a_second_side_takes() -> Result<()> {
+        use crate::verified::KvDtype;
+        let dir = std::env::var("GAUDIUM_KERNELS")?;
+        let of_27b = |kv8: bool, values: bool, drafts: bool| -> Result<(Vec<(u32, GraphBuilder)>, Layout)> {
+            let (mut s, mut d) = tests::model(true);
+            (s.kv_dtype, s.bf16_values) = (if kv8 { KvDtype::KvFp8 } else { KvDtype::KvBf16 }, values);
+            plan_context(&mut d, 262_144)?;
+            let gs = if drafts { graphs_at(&s, &d, program_context(262_144)) } else { crate::engine::qwen3::direct::seed_graphs(&s, program_context(262_144)) };
+            let l = if drafts { Layout::plan_ctx(&gs, true, 262_144, &s)? } else { Layout::plan_seed_ctx(&gs, true, 262_144, &s)? };
+            Ok((gs, l))
+        };
+        let count = |name: &str, gs: &[(u32, GraphBuilder)], l: &Layout, widths: &[u32]| -> Result<()> {
+            let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
+            let sram = Arena::sram(48 << 20)?.backing();
+            let table = Arena::hbm((slab.address() + slab.bytes()).next_multiple_of(256 << 20), 512 << 10)?.backing();
+            let routes = Arena::hbm(table.address() + table.bytes(), super::super::ROUTE_ARENA)?.backing();
+            let text = Arena::hbm(0x1001_60f8_0000_0000, 1024 * g2cf_exec::tpc::KERNEL_BYTES)?.backing();
+            let commands = Arena::hbm(0x1001_60fc_5000_0000, 64 << 20)?.backing();
+            let all = u32::try_from(l.kv_rows() / KV_CHUNK)?;
+            let steps: Vec<(u32, u32)> = widths.iter().flat_map(|&t| whole::sizes(all).into_iter().map(move |n| (t, n))).collect();
+            let one = |(t, n): (u32, u32)| -> Result<String> {
+                let g = &gs.iter().find(|(w, _)| *w == t).ok_or("no graph")?.1;
+                let mut lib = Library::new();
+                lib.route_into(experts::Routes::new(routes));
+                let mut sides = vec![];
+                for odd in [false, true] {
+                    let slots = if l.geom.experts > 0 { None } else { Some(sram.subspan(14 << 20, pages::score_sram(l.geom.heads()))?) };
+                    let mut parts = lower(g, Views { whole: Some(pages::Reach::pages(n)?), slots, ..l.bind(slab, t, odd)? }, &mut lib, Path::new(&dir), false)?;
+                    if t > 1 {
+                        parts.pop();
+                    }
+                    sides.push(parts);
+                }
+                let host = host::Host::new(&lib, &[slab, sram, routes], text, commands)?;
+                let taken = |p: &Section| -> Result<usize> {
+                    let nodes = host.check(p)?;
+                    if p.routed() > 0 { host.encoded(&nodes, table) } else { Ok(g2cf_exec::packets::dag::Dag::tiled_window_pages(&nodes, &p.reuse, 128)?) }
+                };
+                let [mut each, mut apart] = [[0; 2]; 2];
+                for side in 0..2 {
+                    for p in &sides[side] {
+                        let n = taken(p)?;
+                        each[side] += n;
+                        // (a program that names no side is there twice as well: a load prepares both lists)
+                        apart[side] += if sides[1 - side].iter().any(|q| q.identical(p)) { 0 } else { n };
+                    }
+                }
+                if apart != [0; 2] {
+                    return Err(format!("programs of {apart:?} pages name a side").into());
+                }
+                Ok(format!("SIDES {name}: {t} rows over {n} pages: {} and {} command pages, {} and {} in programs that name a side", each[0], each[1], apart[0], apart[1]))
+            };
+            const THREADS: usize = 5;
+            std::thread::scope(|s| {
+                let runs: Vec<_> = (0..THREADS).map(|i| {
+                    let (own, one) = (steps.iter().skip(i).step_by(THREADS), &one);
+                    s.spawn(move || own.map(|&x| one(x).map_err(|e| format!("{x:?}: {e}"))).collect::<std::result::Result<Vec<_>, _>>())
+                }).collect();
+                for r in runs {
+                    r.join().map_err(|_| "a count panicked".to_owned())??.iter().for_each(|line| eprintln!("{line}"));
+                }
+                Ok(())
+            })
+        };
+        for (name, kv8, values, drafts) in [("27B FP8, BF16 K/V, drafts", false, true, true), ("27B FP8, FP8 values, drafts", false, false, true), ("27B FP8, FP8 K/V, drafts", true, false, true), ("27B FP8, FP8 values", false, false, false)] {
+            let (gs, l) = of_27b(kv8, values, drafts)?;
+            eprintln!("ORDER {name}: {:?}", l.numbers());
+            count(name, &gs, &l, if drafts { &[16, 8, 1] } else { &[1] })?;
+        }
+        for (name, drafts) in [("35B FP8, drafts", true), ("35B FP8", false)] {
+            let (gs, l) = tests::load_35b(true, 262_144, drafts)?;
+            eprintln!("ORDER {name}: {:?}", l.numbers());
+            count(name, &gs, &l, if drafts { &[8, 1] } else { &[1] })?;
         }
         Ok(())
     }
@@ -670,7 +756,8 @@ mod tests {
         assert_eq!((l.geom.hidden, l.geom.inter, l.geom.layers, l.geom.attention.len()), (2048, 512, 40, 10));
         assert_eq!((l.geom.kv_heads, l.geom.queries, l.geom.head), (2, 8, 256));
         // no pairs of 512-row tiles
-        assert_eq!((l.paired(), l.half_attention()), (false, false));
+        assert_eq!((l.paired(), l.half_attention()), (false, fp8));
+        assert_eq!(l.numbers(), if fp8 { Numbers::Values8 } else { Numbers::Bf16 });
         assert_eq!(l.tall(), ctx > KV_CHUNK);
         let prefix = crate::engine::qwen3::direct::reuse::pages(&l, None)?[0];
         let gib = |n: u64| n as f64 / (1u64 << 30) as f64;

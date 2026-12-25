@@ -270,3 +270,6 @@ $func_end0:
 	regIDUsed: DB 0
 	irf32Mode: DB 1
 	unsetSmallVLM: DB 0
+
+.section .source
+	.incbin "lbf16_4e_asm_pf_gaudi2.s"

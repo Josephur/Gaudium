@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 // Digest of the ordered TPC text pins and little-endian worker counts.
 // A new program, worker grid or text requires rechecking the placements.
 const VISITS: [u8; 48] = super::super::abi::pin(
-    "fe4fd415ac518a5c4ed65423718535ec7c4bb7b2b0c22e44eac029c614a72c4a8bb73522b8b4053b8b3de6591e7187b4",
+    "0be8ea80a448b6c937c2cc268e8719b21c03729593b81e96c0e92e130e76b79fc7ba4df2ee6a5d3c6c8af17b94e751fa",
 );
 
 fn visits(g: &Graph<'_>) -> Result<Vec<(&'static str, u32)>> {
@@ -127,8 +127,11 @@ fn independent(g: &Gemm, p: &Program, tensors: &[Tensor]) -> bool {
 }
 
 fn can_cross(a: &Gemm, b: &Gemm) -> bool {
-    let left = a.matrix_spans();
-    let right = b.matrix_spans();
+    apart(a.matrix_spans(), b.matrix_spans())
+}
+
+/// Whether neither of two products writes what the other reads or writes.
+fn apart(left: [(u64, u64); 3], right: [(u64, u64); 3]) -> bool {
     !left.iter().any(|&s| overlap(s, right[2])) && !right.iter().any(|&s| overlap(s, left[2]))
 }
 
@@ -143,14 +146,13 @@ fn packed(g: &Gemm) -> bool {
             .all(|(addr, _)| addr.is_multiple_of(super::CACHE_LINE))
 }
 
-// TODO(rusty-bends-overhaul): an injection or gate may move to its
+// TODO(rusty-bends-overhaul): an injection may move to its
 // sibling only across disjoint writes. Both products consume precisely
 // the same A. The single resulting WD occupies one zero word before the
 // layer's publisher. No operation can move across the publication.
 pub(super) fn join(ops: &mut [Work], second: Gemm) -> Result<bool> {
     let (k, back) = match second.dimensions() {
         [1, 8192, 4] => (8192, 5),
-        [1, 2048, 1] => (2048, 1),
         _ => return Ok(false),
     };
     let start = ops
@@ -190,20 +192,21 @@ pub(super) fn companions(ops: &[Work]) -> Vec<ParallelGemm> {
         .collect()
 }
 
-// TODO(rusty-bends-overhaul): swap only siblings between the same two
-// TPC launches. Neither product in the router pair touches the other
-// projection's output and it can overlap the subsequent router.
+// TODO(rusty-bends-overhaul): move only siblings between the same two
+// TPC launches. Neither product of the router and the shared expert's gate
+// touches the other projection's output, and that one can overlap the
+// kernel that picks the experts.
 pub(super) fn order(ops: &mut [Work]) -> Vec<usize> {
-    for end in 3..ops.len() {
-        if let [Work::Tpc(..), Work::Dense(g), Work::Parallel(a, b), Work::Tpc(p, args, _)] =
-            &ops[end - 3..=end]
+    for end in 4..ops.len() {
+        if let [Work::Tpc(..), Work::Dense(g), Work::Fp32(router), Work::Dense(gate), Work::Tpc(p, args, _)] =
+            &ops[end - 4..=end]
         {
-            if b.dimensions() == [1, 2048, 1]
+            if gate.dimensions() == [1, 2048, 1]
                 && independent(g, p, args)
-                && can_cross(g, a)
-                && can_cross(g, b)
+                && apart(g.matrix_spans(), router.matrix_spans())
+                && can_cross(g, gate)
             {
-                ops.swap(end - 2, end - 1);
+                ops[end - 3..end].rotate_left(1);
             }
         }
     }
@@ -313,11 +316,18 @@ mod tests {
             assert!(!independent(producer, consumer, args));
             let mut changes = 0;
             for (i, (a, b)) in control.iter().zip(&full).enumerate() {
-                if let (Work::Dense(g), Work::Parallel(x, y)) = (a, b) {
-                    assert_eq!(original[i], original[i + 1]);
-                    assert!(matches!(control[i+1], Work::Parallel(s, t) if &s == x && &t == y));
-                    assert!(matches!(full[i+1], Work::Dense(after) if &after == g));
-                    assert!(can_cross(g, x) && can_cross(g, y));
+                // the shared expert's products move behind the router and the gate
+                if let (Work::Dense(g), Work::Fp32(router)) = (a, b) {
+                    assert_eq!(router.dimensions(), [1, 2048, 256]);
+                    assert!(original[i] == original[i + 1] && original[i] == original[i + 2]);
+                    assert!(matches!(control[i + 1], Work::Fp32(r) if &r == router));
+                    let (Work::Dense(gate), Work::Dense(moved)) = (&control[i + 2], &full[i + 1]) else {
+                        panic!("no gate behind the router");
+                    };
+                    assert_eq!((gate, gate.dimensions()), (moved, [1, 2048, 1]));
+                    assert!(matches!(full[i + 2], Work::Dense(after) if &after == g));
+                    assert!(apart(g.matrix_spans(), router.matrix_spans()) && can_cross(g, gate));
+                    assert!(matches!(&full[i + 3], Work::Tpc(p, args, _) if independent(g, p, args) && !independent(gate, p, args)));
                     changes += 1;
                 }
             }
@@ -348,14 +358,14 @@ mod tests {
             let mut full = graph.lower(0, GROUPS + 1, odd, route, true)?;
             let pairs = order(&mut full);
             let joined = companions(&full);
-            assert_eq!(full.len(), 1447);
-            assert_eq!(joined.len(), 120);
+            assert_eq!(full.len(), 1487);
+            assert_eq!(joined.len(), 80);
             for (layer, (a, b)) in observer_planes(route, &original)?
                 .iter()
                 .zip(observer_planes(route, &full)?)
                 .enumerate()
             {
-                assert_eq!(a.address(), b.address() + 12 * (layer as u64 + 1));
+                assert_eq!(a.address(), b.address() + 8 * (layer as u64 + 1));
             }
             let mut cursor = 0;
             let mut publications = 0;
@@ -371,7 +381,7 @@ mod tests {
                         products.push(*g);
                         cursor += g.tile_count();
                     }
-                    Work::Attention(g) => cursor += g.tile_count(),
+                    Work::Fp32(g) => cursor += g.tile_count(),
                     Work::Tpc(p, args, scalars) if p.file == super::super::point::PLAN => {
                         let address = route.address() + 4 * u64::from(cursor);
                         assert_eq!(scalars.len(), 1);
@@ -389,7 +399,7 @@ mod tests {
                 }
             }
             assert_eq!(publications, 40);
-            assert_eq!(cursor, 717 + 640);
+            assert_eq!(cursor, 757 + 640);
             let mut orig = original
                 .iter()
                 .filter_map(|w| match w {
@@ -404,14 +414,16 @@ mod tests {
             assert_eq!(pairs, order(&mut body));
             assert_eq!(joined, companions(&body));
             assert_eq!(pairs.len(), 122);
-            let Work::Dense(gate) = original[26] else {
-                panic!("missing gate")
-            };
+            // The gate stands alone: its neighbour has f32 results, which no pair takes.
+            let gate = original.iter().find_map(|w| match w {
+                Work::Dense(g) if g.dimensions() == [1, 2048, 1] => Some(*g),
+                _ => None,
+            });
+            let gate = gate.ok_or("missing gate")?;
             let Work::Dense(projection) = original[2] else {
                 panic!("missing projection")
             };
-            assert!(join(&mut [Work::Dense(projection)], gate).is_err());
-            assert!(join(&mut [], gate).is_err());
+            assert!(!join(&mut [Work::Dense(projection)], gate)?);
             // Same shape, different input row. Do not pair across a layer.
             let Work::Dense(other) = original[18] else {
                 panic!("missing second HC down")
@@ -419,6 +431,7 @@ mod tests {
             let Work::Dense(narrow) = original[7] else {
                 panic!("missing injection")
             };
+            assert!(join(&mut [], narrow).is_err());
             let mut bad = graph.lower_span(0, GROUPS + 1, odd, route)?;
             bad[2] = Work::Dense(other);
             assert!(join(&mut bad[2..7], narrow).is_err());

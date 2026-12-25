@@ -100,8 +100,10 @@ const FIELDS: &[Field] = &[
     applied("min_p"),
     applied("stop"),
     applied("chat_template_kwargs"),
+    applied("gaudium_date"),
     applied("reasoning_format"),
     applied("cache_prompt"),
+    applied("ignore_eos"),
     applied("coupled"),
     applied("draft_trunc"),
     applied("gaudium_method"),
@@ -638,6 +640,7 @@ pub fn translate(
         "min_p",
         "stop",
         "chat_template_kwargs",
+        "gaudium_date",
         "reasoning_format",
         "cache_prompt",
         "coupled",
@@ -651,7 +654,7 @@ pub fn translate(
             chat.push((k, v.clone()));
         }
     }
-    super::fusion::forward_controls(body, &mut chat);
+    super::forward_controls(body, &mut chat);
     // the chat path names its reply with the response id
     chat.push(("gaudium_response_id", s(id)));
     head.input = JsonValue::Array(items).dump();
@@ -937,12 +940,13 @@ fn user_content(c: &JsonValue, path: &str) -> R<JsonValue> {
             "input_text" | "output_text" | "text" => {
                 out.push(obj(vec![("type", s("text")), ("text", s(text_field(p, "text", &pp)?))]));
             }
+            // parts with file_id became image_url data URLs before (`files::resolve_responses`)
             "input_image" => match present(p, "image_url").and_then(JsonValue::as_str) {
                 Some(url) => out.push(obj(vec![("type", s("input_image")), ("image_url", s(url))])),
                 None if present(p, "file_id").is_some() => {
                     return refuse(
                         &format!("{pp}.file_id"),
-                        format!("{pp}: file ids are not supported (this server keeps no files); send image_url as a data: URL"),
+                        format!("{pp}: unresolved file_id (file_id sources need the Files API, --files-dir <dir>); send image_url as a data: URL"),
                     )
                 }
                 None => return refuse(&format!("{pp}.image_url"), format!("{pp}.image_url: a string is required")),
@@ -1993,13 +1997,18 @@ mod tests {
             "{}",
             e.message
         );
+        // unresolved input_image file_id points to the Files API instead of claiming no files exist
+        let e = tr(r#"{"input":[{"role":"user","content":[{"type":"input_image","file_id":"file_1"}]}]}"#).unwrap_err();
+        assert!(e.message.contains("--files-dir"), "{}", e.message);
+        assert!(!e.message.contains("keeps no files"), "{}", e.message);
     }
 
     #[test]
     fn values_that_change_nothing_pass_and_others_are_reported() {
         let t = tr(r#"{"input":"x","background":false,"top_logprobs":0,"truncation":"disabled",
-            "text":{"format":{"type":"text"}},"store":false,"user":"u1","service_tier":"auto","future":1}"#)
+            "text":{"format":{"type":"text"}},"store":false,"user":"u1","service_tier":"auto","future":1,"gaudium_date":"2026-12-24"}"#)
         .unwrap();
+        assert_eq!(t.chat.get("gaudium_date").and_then(JsonValue::as_str), Some("2026-12-24"));
         assert_eq!(t.ignored.len(), 3, "{:?}", t.ignored);
         assert!(t.ignored[0].starts_with("user (not applied"));
         assert!(t.ignored[1].starts_with("service_tier (not applied"));

@@ -109,7 +109,7 @@ function CtxPanel({ ring, used, draft, onCompact, onSettings, onClose }) {
   </div>`;
 }
 
-export function Composer({ settings, defaultMethodName, setSetting, busy, onSend, onStop, methods, efforts, vision, audio, video, limits, toolCount, notify, focusKey, draftKey, ring, countDraft, onCompact, openContextSettings, greedyOnlyList, methodPlan, docked, modelName, engineStatus }) {
+export function Composer({ settings, defaultMethodName, setSetting, busy, onSend, onStop, methods, efforts, vision, audio, video, limits, toolCount, notify, focusKey, draftKey, ring, countDraft, onCompact, openContextSettings, greedyOnlyList, methodPlan, docked, modelName, engineStatus, steer, onToggleSteer }) {
   const [text, setText] = useState(() => { try { return sessionStorage.getItem('gaudium-ui.draft.' + draftKey) || ''; } catch { return ''; } });
   const [atts, setAtts] = useState([]);
   const [drag, setDrag] = useState(false);
@@ -189,6 +189,11 @@ export function Composer({ settings, defaultMethodName, setSetting, busy, onSend
         <button class="icon-btn" title=${`Attach ${[vision && 'images', vision && video && 'videos or animations', audio && 'audio clips', 'text files or PDFs'].filter(Boolean).join(', ')}`} onClick=${() => file.current.click()}><${Icon} name="clip" /></button>
         ${audio ? html`<${Recorder} onClip=${(a) => setAtts((x) => [...x, a])} notify=${notify} />` : null}
         <button class=${cx('chip', thinkOn && 'on')} title="Thinking: the model reasons before it answers" aria-pressed=${thinkOn} onClick=${() => setSetting('thinking', thinkOn ? 'off' : 'on')}><${Icon} name="brain" />${thinkOn ? 'Thinking' : 'No thinking'}</button>
+        ${steer && steer.shown ? html`<button id="steer-toggle" type="button" class=${cx('chip steer-chip', steer.on && 'on')} role="switch" aria-checked=${steer.on}
+          disabled=${steer.disabled}
+          title=${steer.disabled ? `Steering unavailable: ${steer.reason}` : `Steering for this chat (${steer.on ? 'on' : 'off'}; ${steer.control.mode === 'manual' ? `manual α=${steer.control.alpha.toFixed(2)}` : 'auto'}). Mode and strength are in the Dimmer card.`}
+          aria-label=${steer.disabled ? `Steering (unavailable: ${steer.reason})` : `Steering for this chat: ${steer.on ? 'on' : 'off'}`}
+          onClick=${() => steer.canToggle && onToggleSteer && onToggleSteer()}><${Icon} name="sliders" />Steering<span class="steer-chip-state">${steer.on ? 'on' : 'off'}</span></button>` : null}
         ${thinkOn && efforts.length ? html`<label class="select-chip" title="Reasoning effort"><span class="sr">Reasoning effort</span>
           <select value=${settings.effort} onChange=${(e) => setSetting('effort', e.target.value)}>
             <option value="default">effort: default</option>${efforts.map((l) => html`<option value=${l}>effort: ${l}</option>`)}

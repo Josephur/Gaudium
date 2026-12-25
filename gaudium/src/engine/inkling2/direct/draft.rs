@@ -202,12 +202,16 @@ pub(super) mod tests {
     use crate::engine::direct_experts::pieces;
     use crate::engine::inkling2::{direct::lower::Work, mtp::tests::MTP_JSON, packer::IkExpertFmt, tests::mini, try_build_step_graph, IK_CHUNK};
 
-    /// The Mini with its drafter at `max_ctx` positions.
-    pub(in crate::engine::inkling2::direct) fn drafting(max_ctx: u64, fp8: bool) -> IkDims {
+    /// The Mini with its drafter.
+    pub(in crate::engine::inkling2::direct) fn drafting(fp8: bool) -> IkDims {
+        windowed(fp8, 1024)
+    }
+
+    /// The same with a drafter whose windowed layers see `window` positions.
+    pub(in crate::engine::inkling2::direct) fn windowed(fp8: bool, window: u64) -> IkDims {
         let fmts = (0..24).map(|l| if l % 6 == 5 { IkExpertFmt::W8 } else { IkExpertFmt::W4 }).collect();
-        let mut d = IkDims::from_spec(&mini(), plan::MAX_TILE).unwrap().with_routed(true, fmts).with_pieces().with_fp8_banks(fp8);
-        d.chunk = plan::chunk_rows(&d, max_ctx);
-        with(d, MtpConfig::from_config_json(MTP_JSON).unwrap()).unwrap()
+        let d = IkDims::from_spec(&mini(), plan::MAX_TILE).unwrap().with_routed(true, fmts).with_pieces().with_fp8_banks(fp8);
+        with(d, MtpConfig { window, ..MtpConfig::from_config_json(MTP_JSON).unwrap() }).unwrap()
     }
 
     /// One count is fixed; between several a step may also draft nothing, and does where a plain step
@@ -238,10 +242,10 @@ pub(super) mod tests {
     #[test]
     fn a_check_of_fewer_rows_fits_the_buffers_of_the_widest() {
         let max_ctx = 4 * IK_CHUNK;
-        let d = drafting(max_ctx, true);
+        let d = drafting(true);
         let p = plan::build(&d, max_ctx, plan::MAX_TILE).unwrap();
         for rows in pieces::WIDTHS.into_iter().filter(|&w| w <= 8) {
-            let l = plan::step_lower(&try_build_step_graph(&d, max_ctx, 4, rows, &[]).unwrap()).unwrap();
+            let l = plan::lane_lower(&d, &p, 4, rows).unwrap();
             for b in l.buffers.iter().filter(|b| b.persistent) {
                 assert!(p.buffers.get(&b.name).is_some_and(|&have| b.bytes <= have), "{rows} rows: {}", b.name);
             }
@@ -253,12 +257,12 @@ pub(super) mod tests {
     #[test]
     fn the_drafter_reads_and_writes_buffers_of_the_step() {
         let max_ctx = 4 * IK_CHUNK;
-        let d = drafting(max_ctx, false);
+        let d = drafting(false);
         assert_eq!(d.keep_srcs, [5, 23, 41]);
         let g = geom(&d, max_ctx, plan::MAX_TILE).unwrap().unwrap();
         let p = plan::build(&d, max_ctx, plan::MAX_TILE).unwrap();
         for t in [1, g.c.block] {
-            let step = plan::step_lower(&try_build_step_graph(&d, max_ctx, 4, t, &[]).unwrap()).unwrap();
+            let step = plan::lane_lower(&d, &p, 4, t).unwrap();
             let l = context(&g, t).unwrap();
             for b in l.buffers.iter().filter(|b| b.persistent) {
                 let n = step_name(&g, &d, &b.name);
@@ -298,7 +302,7 @@ pub(super) mod tests {
     /// In a block of several lanes each lane does the kernel launches of its own block, on its own rows.
     #[test]
     fn a_lane_of_a_joined_block_does_what_its_own_block_does() {
-        let d = drafting(4 * IK_CHUNK, false);
+        let d = drafting(false);
         let g = geom(&d, 4 * IK_CHUNK, plan::MAX_TILE).unwrap().unwrap();
         let own = block(&g, 4, 4, 1).unwrap();
         for lanes in [2, 4] {
@@ -338,7 +342,7 @@ pub(super) mod tests {
             assert_eq!((w[0].start, w.last().unwrap().end), (0, total));
             assert!(w.windows(2).all(|p| p[0].end == p[1].start) && w.iter().all(|r| r.end - r.start <= FOLD_ROWS));
         }
-        let g = geom(&drafting(IK_CHUNK, false), IK_CHUNK, plan::MAX_TILE).unwrap().unwrap();
+        let g = geom(&drafting(false), IK_CHUNK, plan::MAX_TILE).unwrap().unwrap();
         for rows in windows(g.vocab_pad) {
             let l = fold(&g, rows.end - rows.start).unwrap();
             assert!(matches!(l.ops[..], [super::super::lower::Op { work: Work::Matrix(_), .. }]));
@@ -355,12 +359,46 @@ pub(super) mod tests {
         assert_eq!(head_bias(&head, &b), want);
     }
 
+    /// A drafter's window may ask for a ring longer than a page of the global caches: every head of that
+    /// layer then keeps its own values and has a product of its own, and the global layer shares as before.
+    #[test]
+    fn a_ring_longer_than_a_page_has_a_product_a_head() {
+        for (window, slots) in [(1024, 2048), (3072, 4096), (4096, 8192)] {
+            let d = windowed(true, window);
+            let (max_ctx, nch) = (4 * IK_CHUNK, 4);
+            let g = geom(&d, max_ctx, plan::MAX_TILE).unwrap().unwrap();
+            assert_eq!((&g.c.local[..], g.ring), (&[true, false, true][..], slots));
+            for lanes in [1, 2] {
+                let l = block(&g, nch, 8, lanes).unwrap();
+                super::super::tests::check_lowered(&l);
+                let shared = l.ops.iter().filter(|o| matches!(o.work, Work::Values(_))).count();
+                assert_eq!(shared, lanes * if slots <= IK_CHUNK { 3 } else { 1 }, "a window of {window}");
+            }
+            // (the context's writer and the block's reader see one order of the rows)
+            let dims = |l: &Lowered, name: &str| {
+                let all = l.ops.iter().flat_map(|o| o.inputs.iter().chain(&o.outputs)).filter(|v| l.buffers[v.buffer].name == name);
+                all.map(|v| v.dims.clone()).collect::<std::collections::BTreeSet<_>>()
+            };
+            let (blk, ctx) = (block(&g, nch, 8, 1).unwrap(), context(&g, 1024).unwrap());
+            for (layer, wide) in [(0, slots <= IK_CHUNK), (1, true), (2, slots <= IK_CHUNK)] {
+                let name = format!("mts_L{layer}_v");
+                let (read, written) = (dims(&blk, &name), dims(&ctx, &name));
+                assert!(!read.is_empty() && read == written, "{name}: {read:?} {written:?}");
+                assert!(read.iter().all(|v| v[0] == if wide { 8 * 128 } else { 128 }), "{name}: {read:?}");
+            }
+            for lanes in [1, 4] {
+                let p = plan::build_lanes(&d, max_ctx, plan::MAX_TILE, lanes, Default::default()).unwrap();
+                assert!(p.serving_bytes().unwrap() > 0);
+            }
+        }
+    }
+
     /// The memory a drafter takes, by class, at the contexts a load may ask for.
     #[test]
     fn a_plan_counts_the_drafter() {
         for fp8 in [false, true] {
             for max_ctx in [4, 64, 256].map(|n| n * IK_CHUNK) {
-                let d = drafting(max_ctx, fp8);
+                let d = drafting(fp8);
                 let p = plan::build(&d, max_ctx, plan::MAX_TILE).unwrap();
                 let plain = IkDims { drafter: None, keep_srcs: vec![], ..d.clone() };
                 let q = plan::build(&plain, max_ctx, plan::MAX_TILE).unwrap();
@@ -377,7 +415,7 @@ pub(super) mod tests {
                     p.serving_bytes().unwrap() as f64 / 1e9, more(p.weights, q.weights), more(p.kv, q.kv), more(p.rings, q.rings), more(p.acts, q.acts), q.scratch as f64 / 1e9, p.scratch as f64 / 1e9);
             }
         }
-        let d = drafting(256 * IK_CHUNK, true);
+        let d = drafting(true);
         let p = plan::fit(&d, 256 * IK_CHUNK, 94 << 30).unwrap();
         eprintln!("1M fit with the drafter: tile {} serving {:.2} GB", p.tile, p.serving_bytes().unwrap() as f64 / 1e9);
     }

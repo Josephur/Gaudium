@@ -52,8 +52,9 @@ class Server:
         return self.post("/tokenize", {"content": text, "parse_special": True})["tokens"]
 
     def chat_ids(self, text):
-        messages = [{"role": "user", "content": text}]
-        return self.ids(self.post("/apply-template", {"messages": messages})["prompt"])
+        # a fixed day: a template that writes the date (Muse Glimmer's) then gives the same prompt on every day
+        body = {"messages": [{"role": "user", "content": text}], "chat_template_kwargs": {"current_date": "2026-12-24"}}
+        return self.ids(self.post("/apply-template", body)["prompt"])
 
     def reply(self, prompt, n, drafted=False, keep=False):
         """Tokens, what their places scored (nothing for a drafted reply), the method and the timings."""

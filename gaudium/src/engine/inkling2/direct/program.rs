@@ -22,6 +22,8 @@ use std::ops::Range;
 
 /// Nodes of one program (the tiled constructor's logical bound).
 pub(crate) const MAX_NODES: usize = 4096;
+/// Records of a program's run table, which the matrix engines' firmware holds.
+const MAX_RECORDS: u32 = g2cf_proto::mme_indirect::COMPACT_MAX_RUNS;
 /// Waits of one node (the DAG packet's bound).
 pub(crate) const MAX_WAITS: usize = 64;
 /// Products of one operation a consumer waits for directly.
@@ -46,9 +48,9 @@ pub(crate) enum Launch<'a> {
 pub(crate) type Bind<'a> = dyn FnMut(&Op, Launch<'_>) -> Result<Operation, String> + 'a;
 
 /// The products of a matrix operation.
-fn products(op: &Op, m: lower::Matrix, spans: &[Span]) -> Result<Vec<Operation>, String> {
-    let v = |o: &lower::Operand| bind::view(spans, o);
-    let ops = lower::products(m, v(&op.inputs[0])?, v(&op.inputs[1])?, v(&op.outputs[0])?).map_err(|e| format!("{}: {e}", op.node))?;
+fn products(op: &Op, spans: &[Span]) -> Result<Vec<Operation>, String> {
+    let views = op.inputs.iter().chain(&op.outputs).map(|o| bind::view(spans, o)).collect::<Result<Vec<_>, _>>()?;
+    let ops = lower::matrices(op, &views)?;
     if let Some(t) = ops.iter().map(lower::tiles).find(|&t| t > lower::MAX_TILES) {
         return Err(format!("{}: a product of {t} tiles, at most {}", op.node, lower::MAX_TILES));
     }
@@ -63,28 +65,59 @@ pub(crate) struct Size {
     pub plain: u32,
     /// Those of its routed ones.
     pub routed: u32,
+    /// Its routed products.
+    pub trains: u32,
 }
 
 impl Size {
     pub(crate) fn of(op: &Op, spans: &[Span]) -> Result<Self, String> {
         Ok(match &op.work {
             Work::Tpc(_) | Work::Steer { .. } => Self { nodes: 1, ..Self::default() },
-            Work::Matrix(m) => {
-                let ops = products(op, *m, spans)?;
-                Self { nodes: ops.len(), plain: ops.iter().map(lower::tiles).sum(), routed: 0 }
+            Work::Matrix(_) | Work::Values(_) => {
+                let ops = products(op, spans)?;
+                Self { nodes: ops.len(), plain: ops.iter().map(lower::tiles).sum(), ..Self::default() }
             }
-            Work::Experts(e) => Self { nodes: e.pass.steps(), plain: 0, routed: e.pass.descriptors() },
+            Work::Experts(e) => Self { nodes: e.pass.steps(), plain: 0, routed: e.pass.descriptors(), trains: e.pass.trains() },
         })
     }
 
     /// Completions the operation signals: every launch and every descriptor counts.
     fn completions(self, op: &Op) -> u32 {
         let launches = match op.work {
-            Work::Matrix(_) => 0,
+            Work::Matrix(_) | Work::Values(_) => 0,
             _ => self.nodes as u32,
         };
         launches + self.plain + self.routed
     }
+}
+
+/// The records of a program's run table: one for each routed product, and one for all plain products
+/// between two of them.
+// TODO(rusty-bends-overhaul): as many as the run table that the DAG constructor makes of the program.
+#[derive(Clone, Copy, Debug, Default)]
+struct Records {
+    taken: u32,
+    /// Whether the last one is of plain products, which more of them join.
+    plain: bool,
+}
+
+impl Records {
+    fn add(&mut self, s: Size) {
+        self.taken += s.trains + u32::from(s.plain > 0 && !self.plain);
+        self.plain = s.plain > 0 || self.plain && s.trains == 0;
+    }
+}
+
+/// The records of program `p`, none where it routes no experts.
+#[cfg(test)]
+pub(crate) fn records(l: &Lowered, spans: &[Span], p: &Program) -> Result<Option<u32>, String> {
+    let (mut all, mut routes) = (Records::default(), false);
+    for op in &l.ops[p.ops.clone()] {
+        let size = Size::of(op, spans)?;
+        all.add(size);
+        routes |= size.trains > 0;
+    }
+    Ok(routes.then_some(all.taken))
 }
 
 /// What the matrix engine reports of a run of a program.
@@ -133,16 +166,12 @@ impl Census {
 // application, and every operation named A{a}_ is counted once under a.
 #[cfg(test)]
 pub(crate) fn launches_per_application(l: &Lowered) -> Result<std::collections::BTreeMap<usize, usize>, String> {
-    let total: u64 = l.buffers.iter().map(|b| bind::up(b.bytes)).sum::<Result<u64, String>>()?;
-    let mut arena = g2cf_exec::arena::Arena::hbm(0x1001_6000_0000_0000, total.next_multiple_of(1 << 21).max(1 << 21)).map_err(|e| e.to_string())?;
-    let spans: Vec<Span> =
-        l.buffers.iter().map(|b| arena.persistent(bind::up(b.bytes)?, bind::ALIGN).map_err(|e| e.to_string())).collect::<Result<_, _>>()?;
     let mut out = std::collections::BTreeMap::new();
-    for op in &l.ops {
+    for (op, size) in l.ops.iter().zip(sizes(l)?) {
         let Some(a) = op.node.strip_prefix('A').and_then(|r| r.split('_').next()).and_then(|n| n.parse::<usize>().ok()) else {
             continue;
         };
-        *out.entry(a).or_insert(0) += Size::of(op, &spans)?.nodes;
+        *out.entry(a).or_insert(0) += size.nodes;
     }
     Ok(out)
 }
@@ -156,10 +185,18 @@ pub(crate) fn labels(l: &Lowered, spans: &[Span], p: &Program) -> Result<Vec<Str
     Ok(out)
 }
 
+fn bound(l: &Lowered, spans: &[Span]) -> Result<Vec<Size>, String> {
+    l.ops.iter().map(|op| Size::of(op, spans)).collect()
+}
+
+fn by_nodes(l: &Lowered, sizes: &[Size]) -> Result<Vec<Program>, String> {
+    cut(l, sizes, MAX_NODES, |_, size| size.nodes)
+}
+
 /// The programs of `l` bound at `spans`: as few as hold every operation in order with at most
 /// [`MAX_NODES`] nodes each.
 pub(crate) fn programs(l: &Lowered, spans: &[Span]) -> Result<Vec<Program>, String> {
-    cut(l, spans, MAX_NODES, |_, size| size.nodes)
+    by_nodes(l, &bound(l, spans)?)
 }
 
 /// Completions of one program of [`plain`]: a plain program is one completion window, whose group
@@ -169,7 +206,69 @@ const PLAIN_COMPLETIONS: usize = 96;
 /// The programs of `l` for a queue trace, which does not take the windowed schedule: at most
 /// [`PLAIN_COMPLETIONS`] completions each.
 pub(crate) fn plain(l: &Lowered, spans: &[Span]) -> Result<Vec<Program>, String> {
-    cut(l, spans, PLAIN_COMPLETIONS, |op, size| size.completions(op) as usize)
+    by_completions(l, &bound(l, spans)?)
+}
+
+fn by_completions(l: &Lowered, sizes: &[Size]) -> Result<Vec<Program>, String> {
+    cut(l, sizes, PLAIN_COMPLETIONS, |op, size| size.completions(op) as usize)
+}
+
+/// The first and the last program that touch a buffer, in each of two ways to cut the graph.
+pub(crate) type Life = [(usize, usize); 2];
+
+/// What every operation of `l` puts in a program, for which only the shapes count: each is bound to places of
+/// its own.
+fn sizes(l: &Lowered) -> Result<Vec<Size>, String> {
+    const BASE: u64 = 0x1001_6000_0000_0000;
+    let place = |bytes: u64| g2cf_exec::arena::Arena::hbm(BASE, bytes).map_err(|e| e.to_string());
+    let mut spans = vec![place(bind::ALIGN)?.backing(); l.buffers.len()];
+    l.ops
+        .iter()
+        .map(|op| {
+            let used: std::collections::BTreeSet<usize> = op.inputs.iter().chain(&op.outputs).map(|v| v.buffer).collect();
+            let bytes = |b: usize| bind::up(l.buffers[b].bytes.max(1));
+            let mut arena = place(used.iter().map(|&b| bytes(b)).sum::<Result<u64, _>>()?.max(bind::ALIGN))?;
+            for b in used {
+                spans[b] = arena.persistent(bytes(b)?, bind::ALIGN).map_err(|e| e.to_string())?;
+            }
+            Size::of(op, &spans)
+        })
+        .collect()
+}
+
+/// Refuses programs `ps` of `l` at `spans` in one of which two intermediates share a byte.
+// TODO(rusty-bends-overhaul): two intermediates share bytes only if the last program that touches the one
+// ends before the first that touches the other begins.
+pub(crate) fn own_bytes(l: &Lowered, spans: &[Span], ps: &[Program]) -> Result<(), String> {
+    for p in ps {
+        let used: std::collections::BTreeSet<_> = l.ops[p.ops.clone()]
+            .iter()
+            .flat_map(|op| op.inputs.iter().chain(&op.outputs))
+            .filter(|v| !l.buffers[v.buffer].persistent)
+            .map(|v| (spans[v.buffer].address(), v.buffer))
+            .collect();
+        let used: Vec<_> = used.into_iter().collect();
+        if let Some(w) = used.windows(2).find(|w| w[0].0 + l.buffers[w[0].1].bytes > w[1].0) {
+            return Err(format!("{} and {} share bytes in one program", l.buffers[w[0].1].name, l.buffers[w[1].1].name));
+        }
+    }
+    Ok(())
+}
+
+/// The programs that touch each intermediate of `l`, first and last, as [`programs`] and as [`plain`] cut it.
+/// The cuts depend on the shapes alone, so they are those of the bound graph.
+pub(crate) fn lives(l: &Lowered) -> Result<Vec<Option<Life>>, String> {
+    let sizes = sizes(l)?;
+    let mut out = vec![None; l.buffers.len()];
+    for (way, ps) in [by_nodes(l, &sizes)?, by_completions(l, &sizes)?].into_iter().enumerate() {
+        for (n, p) in ps.into_iter().enumerate() {
+            for v in l.ops[p.ops].iter().flat_map(|op| op.inputs.iter().chain(&op.outputs)).filter(|v| !l.buffers[v.buffer].persistent) {
+                let life = &mut out[v.buffer].get_or_insert([(usize::MAX, 0); 2])[way];
+                *life = (life.0.min(n), life.1.max(n));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Whether a program may begin at each operation of `l`: not among the operations that write the
@@ -185,20 +284,28 @@ fn whole(l: &Lowered) -> Vec<bool> {
                 may[first + 1..=parts.last().unwrap_or(first)].fill(false);
             }
         }
-        op.outputs.iter().for_each(|v| writers[v.buffer].push((i, v)));
+        for v in &op.outputs {
+            // (what is written again has the later writer alone)
+            // TODO(rusty-bends-overhaul): a read's writers are the last ones of its bytes.
+            writers[v.buffer].retain(|(_, o)| o.offset < v.offset || o.offset + o.bytes > v.offset + v.bytes);
+            writers[v.buffer].push((i, v));
+        }
     }
     may
 }
 
 /// The operations of `l` in order, in few programs of at most `limit` of `cost` each (an operation
-/// that alone has more is one), cut before an operation that writes bytes the program touched
-/// before, and where [`whole`] allows it.
-// TODO(rusty-bends-overhaul): the ranges partition 0..l.ops.len() in order, and no operation of a
-// program writes a byte an earlier operation of the program read or wrote.
-fn cut(l: &Lowered, spans: &[Span], limit: usize, cost: impl Fn(&Op, Size) -> usize) -> Result<Vec<Program>, String> {
-    let sizes = l.ops.iter().map(|op| Size::of(op, spans)).collect::<Result<Vec<_>, _>>()?;
-    if let Some((op, size)) = l.ops.iter().zip(&sizes).find(|(_, size)| size.nodes > MAX_NODES) {
+/// that alone has more is one) and at most [`MAX_RECORDS`] records, cut before an operation that writes
+/// bytes the program touched before, and where [`whole`] allows it.
+// TODO(rusty-bends-overhaul): the ranges partition 0..l.ops.len() in order, no operation of a
+// program writes a byte an earlier operation of the program read or wrote, and the run table of
+// every program holds its records.
+fn cut(l: &Lowered, sizes: &[Size], limit: usize, cost: impl Fn(&Op, Size) -> usize) -> Result<Vec<Program>, String> {
+    if let Some((op, size)) = l.ops.iter().zip(sizes).find(|(_, size)| size.nodes > MAX_NODES) {
         return Err(format!("{}: {} products exceed one program", op.node, size.nodes));
+    }
+    if let Some((op, size)) = l.ops.iter().zip(sizes).find(|(_, size)| size.trains > MAX_RECORDS) {
+        return Err(format!("{}: {} routed products exceed one program", op.node, size.trains));
     }
     let may = whole(l);
     let mut out: Vec<Program> = Vec::new();
@@ -206,11 +313,12 @@ fn cut(l: &Lowered, spans: &[Span], limit: usize, cost: impl Fn(&Op, Size) -> us
     let mut start = 0;
     while start < l.ops.len() {
         touched.iter_mut().for_each(Vec::clear);
-        let (mut end, mut spent) = (start, 0);
+        let (mut end, mut spent, mut records) = (start, 0, Records::default());
         while let Some(op) = l.ops.get(end) {
             spent += cost(op, sizes[end]);
+            records.add(sizes[end]);
             let rewrites = op.outputs.iter().any(|v| touched[v.buffer].iter().any(|o| o.meets(v)));
-            if end > start && (spent > limit || rewrites) {
+            if end > start && (spent > limit || records.taken > MAX_RECORDS || rewrites) {
                 end = (start + 1..=end).rev().find(|&at| may[at]).unwrap_or(end);
                 break;
             }
@@ -294,8 +402,8 @@ pub(crate) fn nodes(l: &Lowered, spans: &[Span], edges: &[Vec<usize>], p: &Progr
                 };
                 nodes.push(Node { op: bind(op, launch)?, after: waits });
             }
-            Work::Matrix(m) => {
-                for (j, o) in products(op, *m, spans)?.into_iter().enumerate() {
+            Work::Matrix(_) | Work::Values(_) => {
+                for (j, o) in products(op, spans)?.into_iter().enumerate() {
                     before += u64::from(lower::tiles(&o));
                     let after = if j < LANES { waits.clone() } else { vec![first + j - LANES] };
                     nodes.push(Node { op: o, after });
@@ -338,7 +446,7 @@ mod tests {
         }
     }
 
-    fn bound(l: &Lowered) -> Vec<Span> {
+    fn placed(l: &Lowered) -> Vec<Span> {
         let mut a = Arena::hbm(0x1001_6000_0000_0000, 1 << 30).unwrap();
         l.buffers.iter().map(|b| a.persistent(b.bytes, bind::ALIGN).unwrap()).collect()
     }
@@ -353,7 +461,7 @@ mod tests {
             ops: vec![product(0, 1, 2, rows as u32), product(2, 1, 3, rows as u32)],
             ..Default::default()
         };
-        let spans = bound(&l);
+        let spans = placed(&l);
         let edges = bind::edges(&l, &spans).unwrap();
         let ps = programs(&l, &spans).unwrap();
         assert_eq!(ps.len(), 1);
@@ -373,10 +481,42 @@ mod tests {
             ops: vec![product(0, 1, 2, 4), product(2, 1, 3, 4), product(3, 1, 0, 4), product(0, 1, 2, 4)],
             ..Default::default()
         };
-        let spans = bound(&l);
+        let spans = placed(&l);
         for ps in [programs(&l, &spans).unwrap(), plain(&l, &spans).unwrap()] {
             assert_eq!(ps.iter().map(|p| p.ops.clone()).collect::<Vec<_>>(), [0..2, 2..4]);
         }
+    }
+
+    /// An intermediate that is written again takes a new program, whatever parts it is written in, and no
+    /// intermediates of one program share bytes.
+    #[test]
+    fn an_intermediate_is_written_again_in_the_next_program() {
+        let buf = |n: &str, bytes, persistent| Buffer { name: n.into(), bytes, persistent };
+        let half = 2 * 64 * 4;
+        let part = |i: u64| {
+            let mut op = product(0, 1, 2, 4);
+            op.outputs[0].offset = i * half;
+            op
+        };
+        let l = Lowered {
+            buffers: vec![
+                buf("x", half, true), buf("w", 2 * 64 * 64, true), buf("y", 2 * half, false),
+                buf("z", 2 * half, false), buf("v", 2 * half, false), buf("out", 2 * half, true),
+            ],
+            ops: vec![part(0), part(1), product(2, 1, 3, 8), product(3, 1, 5, 8), part(0), part(1), product(2, 1, 4, 8), product(4, 1, 5, 8)],
+            ..Default::default()
+        };
+        let ps = programs(&l, &placed(&l)).unwrap();
+        assert_eq!(ps.iter().map(|p| p.ops.clone()).collect::<Vec<_>>(), [0..4, 4..8]);
+        assert_eq!(lives(&l).unwrap(), [None, None, Some([(0, 1); 2]), Some([(0, 0); 2]), Some([(1, 1); 2]), None]);
+        let (at, total) = bind::scratch(&l).unwrap();
+        assert_eq!((at[3], total), (at[4], 4 * half));
+        let mut spans = placed(&l);
+        own_bytes(&l, &spans, &ps).unwrap();
+        spans[4] = spans[3];
+        own_bytes(&l, &spans, &ps).unwrap();
+        spans[4] = spans[2];
+        assert!(own_bytes(&l, &spans, &ps).is_err());
     }
 
     /// The parts of an intermediate that is read as a whole are written in one program.
@@ -394,8 +534,7 @@ mod tests {
             ops: vec![product(0, 1, 4, 4), part(0), part(1), product(2, 1, 3, 8)],
             ..Default::default()
         };
-        let spans = bound(&l);
-        let ranges = |l: &Lowered| cut(l, &spans, 2, |_, size| size.nodes).unwrap().iter().map(|p| p.ops.clone()).collect::<Vec<_>>();
+        let ranges = |l: &Lowered| cut(l, &sizes(l).unwrap(), 2, |_, size| size.nodes).unwrap().iter().map(|p| p.ops.clone()).collect::<Vec<_>>();
         assert_eq!(ranges(&l), [0..1, 1..3, 3..4]);
         l.buffers[2].persistent = true;
         assert_eq!(ranges(&l), [0..2, 2..4]);

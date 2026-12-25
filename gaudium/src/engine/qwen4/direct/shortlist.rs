@@ -28,7 +28,8 @@ use super::{
 use crate::{
     core::budget::bounded_top_k,
     engine::{
-        direct_row_list::{sample_entries, supported},
+        direct_row_list::{key_of, sample_entries, supported, LANES},
+        listed_pick::{self, Gate, Part},
         qwen4::sample_settings,
         GenParams,
     },
@@ -703,110 +704,31 @@ pub enum Proof {
 }
 
 /// The pick [`crate::sampler_penalty::pick_masked_at`] makes from the whole row (the request's
-/// penalties, `logit_bias` and grammar mask, then its sampler), proven from the row's
-/// shortlist. An adjustment never decreases as the raw logit grows
-/// ([`crate::sampler_penalty::monotone`]), so a token outside the shortlist (raw logit at most
-/// `tail_max`) is at most its adjustment of `tail_max`: `tail_max` itself unless the penalties
-/// or the bias touch it, and nothing when the mask admits no token outside the shortlist. A
-/// greedy pick is proven when the best admitted entry is above that bound; a sampled one when
-/// at least `top_k` admitted entries are above it (every support threshold the search tests at
-/// or below the bound then counts at least `top_k` on both rows; with no bound both rows hold
-/// the same admitted entries) and the support's threshold is above it, as in
-/// [`sample_shortlist`]. `seq_pos` is the output's sequence index (the ledger's),
+/// penalties, `logit_bias` and grammar mask, then its sampler), proven from the row's shortlist
+/// ([`crate::engine::listed_pick`]). `seq_pos` is the output's sequence index (the ledger's),
 /// `noise_pos` the input row's (the draw's).
 // TODO(rusty-bends-overhaul): Token(t) only when the whole adjusted row's pick is t: no unlisted token reaches the bound, and every pick that fails on the whole row is NeedRow.
 #[allow(clippy::too_many_arguments)]
-pub fn pick_adjusted(
+pub(crate) fn pick_adjusted<'a>(
     params: &GenParams,
     vocab: usize,
     row: &ShortlistRow,
     counts: &crate::sampler_penalty::PenaltyState,
-    mask: Option<&crate::grammar::constraint::Mask>,
+    gate: impl Into<Gate<'a>>,
     seq_pos: u32,
     noise_pos: u32,
-) -> Proof {
-    use crate::sampler_penalty::{adjusted, touched, unorderable, BF16_NEG_INF};
+) -> Result<Proof, String> {
     if row.nonfinite {
-        return Proof::NonFinite;
+        return Ok(Proof::NonFinite);
     }
-    if !eligible_adjusted(params, vocab as u64)
-        || row.validate(vocab).is_err()
-        || !counts.matches(seq_pos)
-        || mask.is_some_and(|m| m.count() == 0)
-    {
-        return Proof::NeedRow;
+    if !eligible_adjusted(params, vocab as u64) || row.validate(vocab).is_err() {
+        return Ok(Proof::NeedRow);
     }
-    let p = &params.penalties;
     let n = row.valid_count as usize;
-    let ids = &row.ids[..n];
-    let admitted = |id: u32| mask.is_none_or(|m| m.has(id));
-    // the entries after the penalties and the mask
-    let mut bits = Vec::with_capacity(n);
-    for (&id, &raw) in ids.iter().zip(&row.bf16_bits[..n]) {
-        let b = if admitted(id as u32) { adjusted(p, counts, id as u32, raw) } else { BF16_NEG_INF };
-        if unorderable(b) {
-            return Proof::NeedRow;
-        }
-        bits.push(b);
-    }
-    // a bound on every other admitted token after the penalties
-    let listed = ids.iter().filter(|&&id| admitted(id as u32)).count() as u64;
-    let others = row.tail_max_key != NEG_KEY && mask.is_none_or(|m| m.count() > listed);
-    let (mut bound, mut bound_bits) = (f32::NEG_INFINITY, BF16_NEG_INF);
-    if others {
-        let tail = row.tail_max_bits;
-        (bound, bound_bits) = (bf16_to_f32(tail), tail);
-        for id in touched(p, counts) {
-            if id as usize >= vocab || ids.contains(&(id as i32)) || !admitted(id) {
-                continue;
-            }
-            let b = adjusted(p, counts, id, tail);
-            if unorderable(b) {
-                return Proof::NeedRow;
-            }
-            if bf16_to_f32(b) > bound {
-                (bound, bound_bits) = (bf16_to_f32(b), b);
-            }
-        }
-    }
-    let emit = crate::verified::pen_emit_vocab(vocab as u64, p.vocab);
-    let token = if params.temperature == 0.0 {
-        // the lowest id of the largest admitted entry, above every other token
-        let mut best: Option<(i32, f32)> = None;
-        for (&id, &b) in ids.iter().zip(&bits) {
-            if b == BF16_NEG_INF {
-                continue;
-            }
-            let v = bf16_to_f32(b);
-            if best.is_none_or(|(bid, bv)| v > bv || (v == bv && id < bid)) {
-                best = Some((id, v));
-            }
-        }
-        match best {
-            Some((id, v)) if v > bound => id,
-            _ => return Proof::NeedRow,
-        }
-    } else {
-        // (with no bound every other token is refused: both rows count the same entries)
-        let k = bounded_top_k(params.top_k, vocab as u64);
-        if others && (bits.iter().filter(|&&b| bf16_to_f32(b) > bound).count() as u64) < k {
-            return Proof::NeedRow;
-        }
-        let dev = sample_settings(vocab as u64, params);
-        if !dev_supported(&dev) {
-            return Proof::NeedRow;
-        }
-        match sample_entries(ids, &bits, bound, bound_bits, vocab, &dev, noise_pos) {
-            ShortlistOutcome::Exact(r) => r.token as i32,
-            ShortlistOutcome::NonFinite => return Proof::NonFinite,
-            ShortlistOutcome::Fallback(_) => return Proof::NeedRow,
-        }
-    };
-    let entry = ids.iter().position(|&id| id == token).map(|i| bits[i]);
-    if token < 0 || token as u64 >= emit || entry.is_none_or(|b| b == BF16_NEG_INF) {
-        return Proof::NeedRow;
-    }
-    Proof::Token(token)
+    // (one bound for all the lanes)
+    let left = if row.tail_max_key == NEG_KEY { i16::MIN } else { key_of(row.tail_max_bits) };
+    let part = Part { ids: &row.ids[..n], bits: &row.bf16_bits[..n], left: [left; LANES] };
+    Ok(listed_pick::pick(params, vocab, &part, counts, gate.into(), seq_pos, noise_pos)?.map_or(Proof::NeedRow, Proof::Token))
 }
 
 // Pinned TPC ABI and HBM layout

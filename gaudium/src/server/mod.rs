@@ -40,7 +40,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -81,6 +81,7 @@ mod embeddings;
 pub mod fault_exit;
 pub mod file_store;
 mod files;
+pub(crate) use files::rfc3339;
 mod http_head;
 mod insight;
 mod weight_control;
@@ -103,6 +104,7 @@ mod fusion;
 mod direct;
 mod context;
 mod setup;
+mod formats;
 mod registry;
 pub use direct::{run_alias_server, run_direct_server, run_dspine_server, run_routed_server, run_step_server, DirectAliases};
 mod media_lease;
@@ -114,6 +116,7 @@ use recipe_prepare::{
 mod readout;
 mod requests;
 mod routes;
+mod refused_prompts;
 mod response_store;
 pub mod telemetry;
 mod responses;
@@ -287,8 +290,8 @@ pub struct ServerConfig {
     /// Request batches (`--batch-dir`, `--batch-quota-gb`, `--batch-max-requests`,
     /// `--batch-max-mb`, `--batch-keep-days`; `batches.rs`).
     pub batches: batches::BatchOptions,
-    /// `--turn-prefill`: after a reply, prefill the opening of the conversation's next turn while
-    /// the card is idle (`turn_prefill.rs`).
+    /// `--turn-prefill`: after a reply and a pause, read the opening of the conversation's next turn
+    /// ahead while the card is idle (`turn_prefill.rs`).
     pub turn_prefill: bool,
     /// Hardware/CPU media decoder & split buffer pool configuration (`--vdec`, `--vdec-pool`,
     /// `--vdec-split`).
@@ -360,6 +363,10 @@ pub struct ModelRunOptions {
     pub images_by_default: bool,
     /// Why this model is served without the images the server's default would give it.
     pub images_left_out: Option<String>,
+    /// The options the model screen's choice of formats replaced (`None`: it runs those of the start).
+    pub(crate) started: Option<Box<formats::Started>>,
+    /// Why the formats kept in the registry were not applied at this start.
+    pub(crate) formats_lost: Option<String>,
     /// The reasoning-effort levels instead of the ones read from the model's chat template.
     pub effort_levels: Option<EffortLevels>,
     /// [kv8] The K/V cache dtype of this model (`None`: BF16).
@@ -403,6 +410,8 @@ impl Default for ModelRunOptions {
             vision_device: None,
             images_by_default: false,
             images_left_out: None,
+            started: None,
+            formats_lost: None,
             effort_levels: None,
             kv_dtype: None,
             kv_fp8_values: None,
@@ -703,9 +712,10 @@ struct AppState {
     files: Option<Arc<file_store::FileStore>>,
     /// The batch queue (`--batch-dir`); `None`: off.
     batches: Option<Arc<batches::BatchStore>>,
-    /// The pending and running turn prefill (`--turn-prefill`, `turn_prefill.rs`).
+    /// The next turns that are read ahead (`--turn-prefill`, `turn_prefill.rs`).
     turn: turn_prefill::TurnPrefill,
     fault_exit: fault_exit::FaultExit,
+    refused_prompts: refused_prompts::RefusedPrompts,
     /// Shared Gaudi 2 VDEC / CPU media decode runtime and verified split buffer/slot pool.
     media: Mutex<crate::media::MediaRuntime>,
     /// Per-model dynamic batching queue for `/v1/embeddings` requests.
@@ -913,10 +923,10 @@ impl AppState {
             }
         };
         let (kv_asked, values) = self.cfg.per_model.iter().find(|(id, _)| *id == m.id).map_or((None, None), |(_, o)| (o.kv_dtype, o.kv_fp8_values));
-        let fp8_values = values.unwrap_or(crate::core::kv_cache::fp8_values_unasked(m.spec.is_embedding || self.cfg.embeddings)) && self.is_direct(idx) && {
+        let fp8_values = self.is_direct(idx) && {
             let kv_dtype = kv_asked.unwrap_or(crate::verified::KvDtype::KvBf16);
-            let spec = ModelSpec { fp8_weights, kv_dtype, bf16_values: false, ..m.spec.clone() };
-            crate::engine::qwen3::direct::fp8_values(&spec)
+            let spec = ModelSpec { fp8_weights, kv_dtype, is_embedding: m.spec.is_embedding || self.cfg.embeddings, ..m.spec.clone() };
+            crate::engine::planned_fp8_values(spec, values)
         };
         RunFacts {
             from_engine: false,
@@ -965,7 +975,10 @@ impl AppState {
                         !(is_q4_dflash || is_q4_mtp || kind == "dfusion")
                     },
                     tree: None,
-                    matrix: None,
+                    matrix: formats::served(&m.id).and_then(|(c, _)| c.draft_fp8).map(|fp8| {
+                        use crate::synapse::ffi::SynDataType::{Bf16, Fp8_143};
+                        if fp8 { Fp8_143 } else { Bf16 }
+                    }),
                     checkpoint: dir.as_deref().and_then(dir_name),
                 }
             }),
@@ -1600,6 +1613,9 @@ impl AppState {
             }
         };
         out.push_str(&format!(",\"prefix_cache\":{prefix}"));
+        if self.cfg.turn_prefill {
+            out.push_str(&format!(",\"turn_prefill\":{}", self.turn.json()));
+        }
         // the host-RAM tier: what it holds for every model (null: off), and the resident
         // engine's measured rates while this model is on the card
         // (null too for a model whose engine keeps nothing in it)
@@ -1669,7 +1685,7 @@ impl AppState {
                         {let _=(h6,nic);return Err("--q3-direct requires Linux x86-64".into())}
                     }
                     direct::Comparison::Aliases(routes) => {
-                        if let Some(owner) = routes.get(id) {
+                        if let Some(owner) = routes.get(id).filter(|_| self.cfg.mock_engine.is_none()) {
                             // The existing card_op guard already retired the old
                             // owner and checked the grant before reaching here.
                             return owner.load(cfg, self.card.as_deref().map(|queue| queue.config()));
@@ -1847,7 +1863,7 @@ impl AppState {
             s.resident_idx = Some(target_idx);
             s.decode_recipes.clear();
             s.idle_due = false;
-            self.turn.job.lock().unwrap().take();
+            self.turn.clear();
             // TODO(rusty-bends-overhaul): change tap selection only after the previous engine drains.
             s.loaded_taps_off = disabled;
             crate::nic::options::select_disabled(disabled);
@@ -1975,7 +1991,9 @@ impl AppState {
         let prefix = eng.prefix_stats();
         let host_tier = eng.host_tier_facts();
         // what the readout says about this model comes from the engine that loaded it
-        let facts = RunFacts {
+        // (the stand-in of a Direct engine runs no format: it says the ones that were planned)
+        let planned = (self.cfg.mock_engine.is_some() && self.is_direct(target_idx)).then(|| self.run_facts(target_idx));
+        let facts = if let Some(planned) = planned { RunFacts { from_engine: true, hbm_bytes: Some(hbm), ..planned } } else { RunFacts {
             from_engine: true,
             fp8_weights: eng.spec().fp8_weights,
             fp8_moe_experts: eng.spec().fp8_moe_experts,
@@ -1984,13 +2002,13 @@ impl AppState {
             moe_routed: eng.spec().moe_routed,
             moe_slots: eng.spec().moe_slots,
             kv_dtype: eng.spec().kv_dtype,
-            fp8_values: self.is_direct(target_idx) && crate::engine::qwen3::direct::fp8_values(eng.spec()),
+            fp8_values: self.is_direct(target_idx) && crate::engine::fp8_values(eng.spec()),
             drafter: eng.spec_info().map(|i| {
                 DrafterFacts::from_engine(&i, drafter_dir.as_deref().and_then(dir_name))
             }),
             vision: eng.vision_spec().is_some(),
             hbm_bytes: Some(hbm),
-        };
+        } };
         let mut s = self.slot.lock().unwrap();
         if need_drop_prev {
             s.switches += 1;
@@ -2056,7 +2074,7 @@ impl AppState {
     fn record_teardown_failure(&self, why: &str) -> String {
         let full = format!("the card is closed after a fault; restart the server ({why})");
         {
-            let mut s = self.slot.lock().unwrap();
+            let mut s = self.held(&self.slot);
             s.teardown_failed = Some(full.clone());
             s.admin_parked = true;
             s.lifecycle = Lifecycle::Failed(full.clone());
@@ -2086,7 +2104,7 @@ impl AppState {
     fn finish_engine_drop(&self, eng: Box<dyn GenEngine>, context: &str) -> Result<(), String> {
         let td = eng.teardown_status();
         drop(eng);
-        let err_opt = td.and_then(|m| m.lock().unwrap().take());
+        let err_opt = td.and_then(|m| self.held(&m).take());
         if let Some(err) = err_opt {
             let why = if err.contains(context) { err } else { format!("{context}: {err}") };
             return Err(self.record_teardown_failure(&why));
@@ -2144,7 +2162,7 @@ impl AppState {
     /// A card operation claims priority and stops a running turn prefill at its next tile.
     fn cancel_turn_prefill(&self) -> turn_prefill::TurnBlock<'_> {
         self.interrupt_fusion();
-        let _s = self.slot.lock().unwrap();
+        let _s = self.held(&self.slot);
         turn_prefill::TurnBlock::claim(&self.turn, false)
     }
 
@@ -2189,7 +2207,7 @@ impl AppState {
     /// Cleanly drains and releases `/dev/accel/accel0`.
     fn park(&self, admin_parked: bool, reason: &str) -> Result<(), String> {
         // a load that runs now would be undone at once: it ends at its next boundary instead
-        let stop = self.turn.load_stop.lock().unwrap().claim();
+        let stop = self.held(&self.turn.load_stop).claim();
         self.park_when(admin_parked, Some(stop), &|| Some(reason.to_string()))
     }
 
@@ -2240,17 +2258,17 @@ impl AppState {
         why: &dyn Fn() -> Option<String>,
     ) -> Result<(), String> {
         let _claim = {
-            let _s = self.slot.lock().unwrap();
+            let _s = self.held(&self.slot);
             self.interrupt_fusion();
             turn_prefill::TurnBlock::claim(&self.turn, true)
         };
-        let _op = self.card_op.lock().unwrap();
+        let _op = self.held(&self.card_op);
         drop(stop);
         let Some(reason) = why() else {
             return Ok(());
         };
         let reason = reason.as_str();
-        let mut s = self.slot.lock().unwrap();
+        let mut s = self.held(&self.slot);
         if let Some(err) = s.teardown_failed.clone() {
             s.admin_parked = true;
             s.lifecycle = Lifecycle::Failed(err.clone());
@@ -2265,7 +2283,7 @@ impl AppState {
         s.admin_parked = admin_parked;
         s.decode_recipes.clear();
         s.idle_due = false;
-        self.turn.job.lock().unwrap().take();
+        self.turn.clear();
         let mut had_engine = false;
         if let Some(mut e) = s.engine.take() {
             had_engine = true;
@@ -2284,7 +2302,7 @@ impl AppState {
             s.host_tier = None;
             drop(s);
             self.finish_engine_drop(e, reason)?;
-            s = self.slot.lock().unwrap();
+            s = self.held(&self.slot);
         }
         s.lifecycle = Lifecycle::Parked;
         s.switching_for = None;
@@ -2443,9 +2461,14 @@ fn check_draft_format(cfg: &ServerConfig) -> Result<(), String> {
             _ => false,
         };
         if !ok {
-            return Err(format!(
-                "--draft-fp8 {id}: only a DSpine drafter, the Inkling 2 MTP head and the drafter of a Muse Glimmer Direct model have a choice of format"
-            ));
+            return Err(match (planned_drafter_of(cfg, id), family) {
+                (Some((_, "dspine", _)), Some(_)) => format!(
+                    "--draft-fp8 {id}: the DSpine drafter of a Direct model takes its format from the model, so it cannot be chosen. Leave the option out"
+                ),
+                _ => format!(
+                    "--draft-fp8 {id}: only the DSpine drafter of a graph model, the Inkling 2 MTP head and the drafter of a Muse Glimmer Direct model have a choice of format"
+                ),
+            });
         }
     }
     Ok(())
@@ -3414,7 +3437,11 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
 
 /// Answers each connection on a thread of its own until the server stops or leaves.
 fn accept_requests(state: &Arc<AppState>, listener: &TcpListener) {
-    while !crate::signals::term_requested() && !state.fault_exit.due() {
+    accept_while(state, listener, || !crate::signals::term_requested() && !state.fault_exit.due());
+}
+
+fn accept_while(state: &Arc<AppState>, listener: &TcpListener, on: impl Fn() -> bool) {
+    while on() {
         match listener.accept() {
             Ok((stream, _)) => {
                 let _ = stream.set_nonblocking(false);
@@ -3422,6 +3449,8 @@ fn accept_requests(state: &Arc<AppState>, listener: &TcpListener) {
                 thread::spawn(move || handle_connection(st, stream));
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                // Remove the observatory watch marker once nobody has polled for ~10 s.
+                crate::observatory::prune_idle_watch();
                 // Nothing to accept: wait for a connection, not for a sleep tick (a request is
                 // taken when it arrives). The timeout bounds how long a stop request waits.
                 crate::signals::wait_readable(
@@ -3438,6 +3467,13 @@ fn accept_requests(state: &Arc<AppState>, listener: &TcpListener) {
 }
 
 fn run_server_with(cfg: ServerConfig, comparison: Option<direct::Comparison>) -> Result<(), String> {
+    struct WatchCleanup;
+    impl Drop for WatchCleanup {
+        fn drop(&mut self) {
+            crate::observatory::cleanup_watch_file();
+        }
+    }
+    let _watch_cleanup = WatchCleanup;
     if cfg.models.is_empty() {
         return Err("at least one --model <dir> is required for --serve".into());
     }
@@ -3445,6 +3481,9 @@ fn run_server_with(cfg: ServerConfig, comparison: Option<direct::Comparison>) ->
     check_draft_format(&cfg)?;
     check_bucket_targets(&cfg)?;
     fault_exit::check(&cfg)?;
+    if let Some(dir) = &cfg.exit_on_card_fault {
+        crate::engine::direct_restarts::keep_in(dir, cfg.port);
+    }
     let cache = server_recipe_cache(&cfg);
     validate_recipe_preparation(
         cfg.recipe_preparation,
@@ -3495,7 +3534,7 @@ fn run_server_with(cfg: ServerConfig, comparison: Option<direct::Comparison>) ->
     for entry in &cfg.models {
         // a checkpoint directory or a GGUF file: its text resources from one place
         let text = ModelText::open(&entry.dir).map_err(|e| format!("model '{}': {e}", entry.id))?;
-        let spec = text
+        let mut spec = text
             .spec()
             .map_err(|e| format!("model description of '{}': {e}", entry.id))?;
         spec.validate()
@@ -3586,6 +3625,9 @@ fn run_server_with(cfg: ServerConfig, comparison: Option<direct::Comparison>) ->
             .map_err(|e| format!("vision input of '{}': {e}", entry.id))?;
         // the graph engine of Gemma 4 reads images only
         let direct = comparison.as_ref().is_some_and(|c| c.direct_alias(&entry.id));
+        if direct {
+            crate::engine::settle_values(&mut spec, || engine_config_of(&cfg, &entry.id, &entry.dir, max_ctx).0);
+        }
         if crate::nic::options::get().steer_for(Some(&entry.id)).is_some() {
             let apply = crate::steer::apply_status_for(spec.family, direct);
             if !apply.wired {
@@ -3807,8 +3849,9 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
         host_cache,
         files,
         batches,
-        turn: turn_prefill::TurnPrefill::default(),
+        turn: turn_prefill::TurnPrefill::pausing(turn_prefill::PAUSE),
         fault_exit: Default::default(),
+        refused_prompts: Default::default(),
         lanes: lanes::LaneHub::new(n_models),
         recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
         insight_ctx: Mutex::new(insight::Contexts::default()),
@@ -3853,6 +3896,13 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
 
     if state.batches.is_some() {
         batches::spawn_runner(Arc::clone(&state));
+    }
+
+    if cfg.turn_prefill {
+        for (i, m) in state.models.iter().enumerate().filter(|(_, m)| !m.is_embedding) {
+            eprintln!("{}", turn_prefill::told(m, state.is_direct(i)));
+        }
+        turn_prefill::spawn(Arc::clone(&state), crate::signals::term_requested).map_err(|e| format!("start the turn prefill: {e}"))?;
     }
 
     let recipe_worker = if cfg.recipe_preparation == RecipePreparation::Idle || state.dfusion.is_some() {
@@ -3980,8 +4030,72 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     );
 
     accept_requests(&state, &listener);
+    shut_down(&state, &listener, recipe_worker)
+}
 
-    let stopped = Instant::now();
+/// The end of a server that was asked to stop, or leaves. It says how it is until then, and ends by its
+/// limit whatever hangs.
+fn shut_down(state: &Arc<AppState>, listener: &TcpListener, recipe_worker: Option<thread::JoinHandle<()>>) -> Result<(), String> {
+    let stopped = state.fault_exit.stop();
+    let deadline = fault_exit::Deadline::new(state, stopped);
+    let ends = AtomicBool::new(false);
+    thread::scope(|s| {
+        s.spawn(|| accept_while(state, listener, || !ends.load(Ordering::Acquire)));
+        s.spawn(|| fault_exit::end_replies(state, stopped, &ends));
+        // (also behind a panic, which would else wait for that thread for good)
+        struct Ends<'a>(&'a AtomicBool);
+        impl Drop for Ends<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let _ends = Ends(&ends);
+        let released = close_all(state, recipe_worker);
+        // (before the server leaves the queue of the card: its worker may still hold it)
+        crate::engine::direct_left::outlive();
+        deadline.waited();
+        if let Some(cq) = &state.card {
+            // (a panic would end the server with a code of its own, maybe beside a worker)
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cq.shutdown()));
+        }
+        // (a reply that ended late still has a moment to be sent)
+        match state.fault_exit.answered(stopped.max(Instant::now() - Duration::from_secs(7))) {
+            0 => {}
+            n => crate::engine::direct_left::tell(format_args!("[server] {n} replies were still being sent and end here, cut off")),
+        }
+        if state.comparison.is_some() {
+            released?;
+        }
+        Ok(())
+    })
+}
+
+/// Closes the engine and whatever else the server runs. A panic in it, or a request that a panic ended,
+/// leaves no engine open: its worker would never be asked to close the card.
+fn close_all(state: &Arc<AppState>, recipe_worker: Option<thread::JoinHandle<()>>) -> Result<(), String> {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    let failed = |_| Err("the shutdown failed with a panic".to_string());
+    let released = catch_unwind(AssertUnwindSafe(|| close_in_order(state, recipe_worker))).unwrap_or_else(failed);
+    if released.is_err() {
+        let last = catch_unwind(AssertUnwindSafe(|| {
+            let _stop = state.held(&state.turn.load_stop).claim();
+            let _op = state.held(&state.card_op);
+            let mut s = state.held(&state.slot);
+            // (whoever counted one has ended: each has the card operation)
+            s.active_requests = 0;
+            let Some(engine) = s.engine.take() else { return Ok(()) };
+            s.lifecycle = Lifecycle::Stopping;
+            drop(s);
+            state.finish_engine_drop(engine, "server shutdown")
+        }));
+        if let Err(e) = last.unwrap_or_else(failed) {
+            crate::engine::direct_left::tell(format_args!("[server] the last engine did not close in order: {e}"));
+        }
+    }
+    released
+}
+
+fn close_in_order(state: &Arc<AppState>, recipe_worker: Option<thread::JoinHandle<()>>) -> Result<(), String> {
     state.fault_exit.begin();
     // Graceful shutdown on SIGINT / SIGTERM: close SSE streams and release card + cardlock!
     // A recipe worker may be running turn prefill. Signal its cancellation before joining
@@ -4006,17 +4120,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
             eprintln!("[server] DFusion shutdown checkpoint failed: {e}");
         }
     }
-    if let Some(cq) = &state.card {
-        cq.shutdown();
-    }
-    match state.fault_exit.answered(stopped) {
-        0 => {}
-        n => eprintln!("[server] {n} replies were still being sent and end here, cut off"),
-    }
-    if state.comparison.is_some() {
-        released?;
-    }
-    Ok(())
+    released
 }
 
 // ============================================================================
@@ -4181,10 +4285,11 @@ fn write_response_with_body(
          Access-Control-Allow-Origin: *\r\n\
          Access-Control-Allow-Methods: GET, HEAD, POST, DELETE, OPTIONS\r\n\
          Access-Control-Allow-Headers: Content-Type, Authorization, X-Api-Key\r\n\
-         {}\
+         {}{}\
          Connection: close\r\n\r\n",
         body.len(),
-        stream.hsts_line()
+        stream.hsts_line(),
+        stream.retry_line()
     );
     let _ = stream.write_all(head.as_bytes());
     if send_body && !body.is_empty() {
@@ -4214,6 +4319,7 @@ fn write_json(stream: &mut Conn, status: u16, json: &str) {
         409 => "Conflict",
         429 => "Too Many Requests",
         413 => "Payload Too Large",
+        422 => "Unprocessable Content",
         431 => "Request Header Fields Too Large",
         503 => "Service Unavailable",
         529 => "Overloaded",
@@ -4226,6 +4332,25 @@ fn write_json(stream: &mut Conn, status: u16, json: &str) {
         "application/json; charset=utf-8",
         json.as_bytes(),
     );
+}
+
+/// What `GET /health` says. A server that loads, or loads again behind a failed request, is well: only
+/// one whose card stays closed until it starts again is not. Answered without a key, so it says nothing
+/// of the fault itself. One that stops, since when, says what it waits for.
+// TODO(rusty-bends-overhaul): a server is unwell exactly while it stops or its card is closed for good.
+fn health(closed_for_good: bool, stopping: Option<(Instant, fault_exit::Waits)>) -> (u16, String) {
+    let unwell = |status, reason, message: &str, more: String| {
+        (503, format!(r#"{{"status":"{status}","reason":"{reason}"{more},"error":{{"message":"{message}","type":"server_error","code":503}}}}"#))
+    };
+    if let Some((since, waits)) = stopping {
+        let more = format!(r#","waited_s":{},"limit_s":{}"#, since.elapsed().as_secs(), crate::engine::direct_left::stop_limit().as_secs());
+        let (reason, words) = waits.told();
+        return unwell("stopping", reason, &format!("the server was asked to stop and {words}"), more);
+    }
+    if closed_for_good {
+        return unwell("error", "card_closed", "the card is closed after a fault; restart the server", String::new());
+    }
+    (200, r#"{"status":"ok"}"#.into())
 }
 
 fn write_error(stream: &mut Conn, status: u16, err_type: &str, msg: &str) {
@@ -4343,7 +4468,9 @@ fn handle_connection(state: Arc<AppState>, tcp: TcpStream) {
     }
     // The connection is closed: nothing of a response waits for what follows. After a chat
     // request the engine now gets its idle time (the host-RAM tier's save).
-    state.idle_work();
+    if state.fault_exit.stopping().is_none() {
+        state.idle_work();
+    }
 }
 
 /// The `Location` that sends a plain-HTTP request to HTTPS on the same host and port: `host` is
@@ -4483,6 +4610,11 @@ fn handle_request(state: Arc<AppState>, mut stream: Conn, loopback: bool) {
     // Which routes need the API key: the route table (`routes.rs`) and the verified gate
     // (`verified/route_auth.bend`). Closed by default: a route the table does not list needs it.
     let key_ok = check_auth(&state.cfg, &req);
+    if state.fault_exit.stopping().is_some() && !matches!(req.path.as_str(), "/health" | "/v1/health") {
+        api_of(&req).error(&mut stream, 503, "server_error", fault_exit::STOPS);
+        return;
+    }
+
     if !routes::admits(&req.method, &req.path, state.cfg.api_key.is_some(), key_ok) {
         write_error(
             &mut stream,
@@ -4502,7 +4634,11 @@ fn handle_request(state: Arc<AppState>, mut stream: Conn, loopback: bool) {
             write_json(&mut stream, 200, &state.proxy.status_json());
         }
         ("GET", "/health") | ("GET", "/v1/health") => {
-            write_json(&mut stream, 200, "{\"status\":\"ok\"}");
+            let stopping = state.fault_exit.stopping().map(|since| (since, state.waits()));
+            // (a server that stops waits for no lock here)
+            let closed = stopping.is_none() && state.slot.lock().unwrap_or_else(|p| p.into_inner()).teardown_failed.is_some();
+            let (status, json) = health(closed, stopping);
+            write_json(&mut stream, status, &json);
         }
         ("GET", "/props") => {
             let model_q = req.query.get("model").map(|s| s.as_str());
@@ -4973,7 +5109,7 @@ fn handle_engine_action(state: &Arc<AppState>, req: &HttpRequest, loopback: bool
         .unwrap_or("")
         .to_string();
     let model = val.get("model").and_then(|v| v.as_str());
-    if matches!(action.as_str(), "register" | "heads" | "select_head" | "set_context" | "context_limits" | "management") {
+    if matches!(action.as_str(), "register" | "heads" | "select_head" | "set_context" | "set_formats" | "context_limits" | "load_options" | "management") {
         return registry::handle(state, req, loopback, stream, &action, &val);
     }
     // The model screen's catalog follows the rule of `load` and the other engine actions (the
@@ -5658,9 +5794,11 @@ impl<'a> WaitTicket<'a> {
 impl Drop for WaitTicket<'_> {
     fn drop(&mut self) {
         if self.counted {
-            let mut s = self.state.slot.lock().unwrap();
-            self.leave(&mut s);
-            drop(s);
+            match self.state.slot.lock() {
+                Ok(mut s) => self.leave(&mut s),
+                // (a second panic in a request that ends by one would end the server beside its worker)
+                Err(p) => return self.leave(&mut p.into_inner()),
+            }
             self.state.publish_engine_event();
         }
     }
@@ -5884,6 +6022,10 @@ const THINK_RESUME_PER_CHOICE: bool = false;
 pub(super) struct CancelEntry {
     reply: AtomicBool,
     engine: Mutex<Option<Arc<choices::ChoiceGroup>>>,
+    /// The engine has it: it reads its prompt or writes.
+    runs: AtomicBool,
+    /// The stop of the server ended it ([`fault_exit::end_replies`]).
+    by_stop: AtomicBool,
 }
 
 impl CancelEntry {
@@ -5892,6 +6034,8 @@ impl CancelEntry {
         Arc::new(CancelEntry {
             reply: AtomicBool::new(false),
             engine: Mutex::new(Some(Arc::clone(group))),
+            runs: AtomicBool::new(false),
+            by_stop: AtomicBool::new(false),
         })
     }
 
@@ -5900,7 +6044,40 @@ impl CancelEntry {
         Arc::new(CancelEntry {
             reply: AtomicBool::new(false),
             engine: Mutex::new(None),
+            runs: AtomicBool::new(false),
+            by_stop: AtomicBool::new(false),
         })
+    }
+
+    /// The engine has the request from here on. `false`: the stop of the server ended it while it waited, and
+    /// it is refused, also where it just got the card.
+    // TODO(rusty-bends-overhaul): a request that the stop ended while it waited never becomes a reply.
+    fn begins(&self) -> bool {
+        // under the lock, as `end_by_stop`: one of the two comes first
+        let _e = self.engine.lock().unwrap_or_else(|e| e.into_inner());
+        self.runs.store(true, Ordering::SeqCst);
+        !self.ended_by_stop()
+    }
+
+    /// Ends the reply for a server that stops, as a cancel does: at its next step. One that still waits for
+    /// the card is refused instead, as a request that comes during the stop. One that runs is left alone
+    /// unless it is `late`. Whether it ran, if this ended it.
+    pub(super) fn end_by_stop(&self, late: bool) -> Option<bool> {
+        let e = self.engine.lock().unwrap_or_else(|e| e.into_inner());
+        let runs = self.runs.load(Ordering::SeqCst);
+        if self.ended_by_stop() || runs && !late {
+            return None;
+        }
+        self.by_stop.store(true, Ordering::SeqCst);
+        self.reply.store(true, Ordering::Relaxed);
+        if let Some(g) = e.as_ref() {
+            g.cancel_all();
+        }
+        Some(runs)
+    }
+
+    pub(super) fn ended_by_stop(&self) -> bool {
+        self.by_stop.load(Ordering::SeqCst)
     }
 
     /// Cancels the reply and every generation it runs. Idempotent.
@@ -6129,6 +6306,8 @@ fn no_audio(m: &RegisteredModel) -> String {
 
 /// The prompt of a model without a chat template of its own.
 fn render_builtin(m: &RegisteredModel, body: &JsonValue) -> Result<ChatPrompt, String> {
+    // (it writes no date, and what is no day is refused as for every other model)
+    chat::day_of(body)?;
     let text = build_model_chat_prompt(m, body, m.spec.family == ModelFamily::Qwen35Dense)?;
     let reasoning_open = match (
         text.rfind(&m.format.think_open),
@@ -6327,6 +6506,15 @@ enum DocShape {
     Chat,
     /// Responses `input_file` parts.
     Responses,
+}
+
+/// Messages and Responses pass even null through to the same type checks as chat.
+fn forward_controls(body: &JsonValue, chat: &mut Vec<(&str, JsonValue)>) {
+    for name in [fusion::ENABLE_FIELD, fusion::CATEGORY_FIELD, "ignore_eos"] {
+        if let Some(value) = body.get(name) {
+            chat.push((name, value.clone()));
+        }
+    }
 }
 
 fn handle_chat_completions(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Conn) {
@@ -7115,6 +7303,7 @@ fn run_prompt(
         .get("draft_trunc")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+    let seed_named = seed.is_some();
     let seed = seed.unwrap_or_else(|| {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -7205,6 +7394,34 @@ fn run_prompt(
             return;
         }
     };
+    // Resolve once, before admission. All choices, lanes and thinking continuations
+    // inherit the same worker settings. A grammar needs its end token to finish,
+    // and continuing a tool turn could generate a second call or a tool result.
+    // TODO(rusty-bends-overhaul): only an explicit true on unconstrained text disables model stops.
+    let stop_on_eos = match val.get("ignore_eos") {
+        None | Some(JsonValue::Null) | Some(JsonValue::Bool(false)) => true,
+        Some(JsonValue::Bool(true)) => {
+            if state.cfg.mock_engine.is_some() {
+                refuse(api, stream, begun.as_ref(), 400, "invalid_request_error",
+                    "ignore_eos cannot extend the mock engine's fixed reply");
+                return;
+            }
+            let tools = prompt.tools.as_ref().and_then(JsonValue::as_array);
+            if structured_req.is_some() || tools.is_some_and(|a| !a.is_empty()) {
+                refuse(api, stream, begun.as_ref(), 400, "invalid_request_error",
+                    "ignore_eos cannot be true with structured output or enabled tools");
+                return;
+            }
+            false
+        }
+        Some(_) => {
+            refuse(api, stream, begun.as_ref(), 400, "invalid_request_error", "ignore_eos must be a boolean");
+            return;
+        }
+    };
+    // A benchmark may contain several turns. Keep the active drafter but
+    // never teach it any part of this request, including a resumed answer.
+    let fusion_request = fusion_request.for_turn(stop_on_eos);
     let penalised = crate::verified::gram_host_pick(penalties.active(), structured_req.is_some());
     if !crate::verified::pen_path_allowed(
         penalised,
@@ -7626,8 +7843,18 @@ fn run_prompt(
     let peer = stream.try_clone().ok();
     let request_cancelled = || group.cancelled() || sink.as_ref().is_some_and(SseSink::failed);
     let nobody_waits = || request_cancelled() || peer.as_ref().is_some_and(Conn::peer_closed);
-    let mut early = Ok(());
-    if let (true, Some(sized)) = (device_media, &media) {
+    let work = state.refused_prompts.begin(req_num, idx, lane_mode);
+    let known = refused_prompts::Known {
+        model: idx,
+        ids: &prompt_ids,
+        media: &prompt.media,
+        audio: &audio,
+        steer: refused_prompts::steer(steer_ask),
+        body: val,
+    };
+    let not_again = || state.refused_prompts.knows(&known).map_or(Ok(()), |why| Err((422, why.to_string())));
+    let mut early = not_again();
+    if let (true, true, Some(sized)) = (early.is_ok(), device_media, &media) {
         match state.decode_beside(idx, &prompt, &prompt_ids, sized, &nobody_waits) {
             Ok(Some(pixels)) => {
                 media_host_ms += pixels.host_ms;
@@ -7655,9 +7882,25 @@ fn run_prompt(
         })
         .flatten();
 
-    // Cancelled while it waited (a cancel, a DELETE of its response, or the client gone): the
-    // request ends here, without the engine.
+    // Cancelled while it waited (a cancel, a DELETE of its response, the client gone, or the server
+    // stops): the request ends here, without the engine.
     let end_cancelled = |resp: &mut Option<responses::Builder>, stream: &mut Conn| {
+        if entry.ended_by_stop() {
+            state.publish_request(
+                req_num,
+                format!(
+                    "{{{},\"message\":{}}}",
+                    req_base("error", t_arrival.elapsed().as_secs_f64() * 1e3),
+                    jq(fault_exit::STOPS)
+                ),
+            );
+            if stream_mode {
+                stream_fail(resp, 503, fault_exit::STOPS);
+            } else {
+                api.error(stream, 503, "server_error", fault_exit::STOPS);
+            }
+            return;
+        }
         state.publish_request(
             req_num,
             format!(
@@ -7725,6 +7968,8 @@ fn run_prompt(
             if turn.is_none() {
                 return Err(busy("request lost its card turn".into()));
             }
+            // (while it waited, the same request may have been refused)
+            not_again()?;
             state.ensure_loaded_with(idx, false, &gave_up, &request_cancelled).map_err(busy)?;
             if device_media && !request_cancelled() {
                 let sized = media.as_ref().ok_or_else(|| busy("missing media sizes at admission".into()))?;
@@ -7737,7 +7982,7 @@ fn run_prompt(
         .unwrap_or(early)
     {
         // a request cancelled while the server waited for the card ends as cancelled
-        if state.card.is_some() && gave_up() {
+        if entry.ended_by_stop() || state.card.is_some() && gave_up() {
             drop(turn);
             rguard.cancel();
             debug_assert!(rguard.is_terminal());
@@ -7756,6 +8001,7 @@ fn run_prompt(
         if stream_mode {
             stream_fail(&mut resp_start, status, &e);
         } else {
+            stream.no_retry(status == 422);
             api.error(stream, status, if status == 503 { "unavailable_error" } else { "invalid_request_error" }, &e);
         }
         return;
@@ -7782,8 +8028,9 @@ fn run_prompt(
         seed,
         coupled,
         draft_trunc,
-        stop_on_eos: true,
-        extra_eos_ids: m.extra_eos_ids.clone(),
+        stop_on_eos,
+        // Some owners check these chat terminators independently of the model IDs.
+        extra_eos_ids: if stop_on_eos { m.extra_eos_ids.clone() } else { Vec::new() },
         // `cache_prompt: false` asks for a whole prefill (the reference a resumed one equals)
         cache_prompt: val
             .get("cache_prompt")
@@ -7811,6 +8058,7 @@ fn run_prompt(
         .then(crate::nic::insight::InsightTap::new);
     // Steering: every generation runs with the request's own control, and the runs of one
     // generation (a reply resumed after its thinking budget) share its prompt's verdict.
+    let turn_steer = turn_prefill::Steer::new(insight::steering_of(insight_off.as_deref(), &state.models[idx].id), steer_ask);
     let steer: Vec<crate::steer::Request> = (0..runs).map(|_| crate::steer::Request::new(steer_ask)).collect();
     let insight_tokens = insight::wants_tokens(insight_off.as_deref(), &state.models[idx].id);
     if insight_tap.is_some() {
@@ -7861,7 +8109,20 @@ fn run_prompt(
                 out: Box::new(|_| {}),
             })
             .collect();
-        let started = join_lanes(state, idx, jobs, Some(&group), &gave_up);
+        let started = join_lanes(state, idx, jobs, Some(&group), &gave_up).and_then(|mut feed| {
+            if entry.begins() {
+                return Ok(feed);
+            }
+            // it got its lane in the moment the stop ended it: its jobs, all cancelled, leave first
+            while !group.done() {
+                match feed.recv() {
+                    Some((_, LaneOut::Done(_))) => group.run_ended(),
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+            Err((String::new(), true))
+        });
         let (feed, err) = match started {
             Ok(feed) => (Some(feed), None),
             Err(e) => (None, Some(e)),
@@ -7905,6 +8166,13 @@ fn run_prompt(
     } else {
         // Acquire card op lock for exclusive Gaudi 2 execution.
         _op = Some(state.card_op.lock().unwrap());
+        if !entry.begins() {
+            release_cancel();
+            rguard.cancel();
+            debug_assert!(rguard.is_terminal());
+            end_cancelled(&mut resp_start, stream);
+            return;
+        }
         {
             let mut s = state.slot.lock().unwrap();
             s.active_requests += 1;
@@ -8175,6 +8443,8 @@ fn run_prompt(
     // thinking is prompted with them); whether the client cancelled before a cut.
     let think = RefCell::new(think_budget);
     let think_cut: Cell<Option<ThinkStep>> = Cell::new(None);
+    // the prompt of the answer behind a cut: the engine has seen that one last
+    let given: RefCell<Option<Vec<i32>>> = RefCell::new(None);
     let client_cancelled = Cell::new(false);
     let kept: RefCell<Vec<Vec<i32>>> = RefCell::new(vec![Vec::new(); runs]);
     // The repetition guard of each generation (`loop_guard.rs`; `None`: not watched). It reads
@@ -8527,6 +8797,7 @@ fn run_prompt(
                     };
                     think_cut.set(None);
                     outs[0].lock().unwrap().resume_thinking(!lane_mode);
+                    given.replace(Some(prompt2.clone()));
                     if lane_mode {
                         lane_launches.borrow_mut()[0].resume_after_cut(kept.borrow()[0].len() as u64);
                     }
@@ -8618,6 +8889,9 @@ fn run_prompt(
         (None, None) => (None, None, None),
     };
 
+    // (before the card can read ahead again)
+    let reused = reports.first().and_then(|r| r.as_ref().ok()).map_or(0, |r| r.reused_tokens);
+    let turn_ran = state.turn.ran(idx, m.lanes, &prompt_ids, reused, &turn_steer);
     if let Some(engine) = engine.take() {
         if engine.is_poisoned() {
             let why = reports
@@ -8671,7 +8945,17 @@ fn run_prompt(
     // How the request ends: a generation that failed fails the request (`ch_end`).
     let failed: Vec<&String> = reports.iter().filter_map(|r| r.as_ref().err()).collect();
     if !crate::verified::ch_end_ok(crate::verified::ch_end(failed.len() as u64)) {
-        let e = failed.first().map_or_else(String::new, |e| e.to_string());
+        use crate::engine::direct_close;
+        let e = direct_close::telling(&failed).cloned().unwrap_or_default();
+        if direct_close::tells_refused_route(&e) && !direct_close::tells_of_another(&e) {
+            let how = refused_prompts::How {
+                last: refused_prompts::own_rows(&prompt_ids, val, |ids| m.tokenizer.decode(ids, false)),
+                step: direct_close::refused_rows(&e),
+                replied: first_token_ms.is_some(),
+                fixed: is_greedy || seed_named,
+            };
+            state.refused_prompts.note(&work, &known, how);
+        }
         step_request_guard(&mut rguard, ReqEvent::EvReqFail, &req_id);
         debug_assert!(rguard.is_terminal());
         state.publish_request(
@@ -8696,6 +8980,7 @@ fn run_prompt(
                 s.end();
             }
         } else {
+            stream.no_retry(direct_close::costs_a_load(&e));
             api.error(stream, 500, "server_error", &e);
         }
         return;
@@ -9224,7 +9509,8 @@ fn run_prompt(
     if turn_offer {
         // a reply cut by its token limit still goes back in the next turn; a cancelled one may not
         let ended = !crate::verified::ge_is_cancelled(end);
-        turn_prefill::offer(state, idx, val, &gens[0].parser, ended, n_prompt, n_images > 0);
+        let last = given.into_inner().unwrap_or_else(|| prompt_ids.clone());
+        turn_prefill::offer(state, idx, val, &gens[0].parser, ended, last, has_media, params.cache_prompt, turn_steer, turn_ran);
     }
 }
 

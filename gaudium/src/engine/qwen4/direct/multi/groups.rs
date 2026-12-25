@@ -268,10 +268,10 @@ impl Drop for Spent {
 }
 
 /// Bytes one program clears.
-const PIECE: u64 = live::reset::BYTES;
+pub(super) const PIECE: u64 = live::reset::BYTES;
 
 /// How much of the place at `at` holds only zeros and what narrow steps wrote there since.
-struct Clean {
+pub(super) struct Clean {
     at: u64,
     /// Whole pieces from its start, of `of`.
     pieces: usize,
@@ -281,11 +281,20 @@ struct Clean {
 }
 
 impl Clean {
+    #[cfg(test)]
+    pub(super) fn new(at: u64, of: usize) -> Self {
+        Self { at, pieces: 0, of, loans: 0 }
+    }
+
+    pub(super) fn soil(&mut self) {
+        self.pieces = 0;
+    }
+
     /// The pieces to clear before a step whose values end at `end`, if it has groups at `at`.
     /// `loans`: how often the scratch was lent until now.
     // TODO(rusty-bends-overhaul): a step finds in the place of its values only zeros and what the
     // copies of narrow steps wrote there since. Every other step and every loan soils it.
-    fn before(&mut self, at: Option<u64>, end: u64, loans: u64) -> Result<std::ops::Range<usize>> {
+    pub(super) fn before(&mut self, at: Option<u64>, end: u64, loans: u64) -> Result<std::ops::Range<usize>> {
         if std::mem::replace(&mut self.loans, loans) != loans {
             self.pieces = 0;
         }
@@ -558,7 +567,7 @@ mod tests {
         let spec = crate::engine::qwen4::tests::spec_35b();
         let one = RowsPlan::build_replay_ctx(&spec, 64, CTX).unwrap().layout;
         let build = |lanes: u64, rows: Option<u64>| match rows {
-            Some(rows) => RowsPlan::build_shared_ctx(&spec, lanes, rows, CTX, &one).unwrap(),
+            Some(rows) => RowsPlan::build_shared_ctx(&spec, [lanes; 2], rows, CTX, &one).unwrap(),
             None => RowsPlan::build_batched_ctx(&spec, lanes, CTX).unwrap(),
         };
         std::thread::scope(|scope| {
@@ -645,6 +654,12 @@ mod tests {
             };
             assert!(ops(&plain, Reach::whole(&plain)) == ops(&grouped, reach), "T{rows}");
             assert!(ops(&plain, Reach::whole(&plain)) != ops(&grouped, Reach::whole(&grouped)), "T{rows}");
+            // (the same of a front with a shorter one before it)
+            for until in fronts(CTX).filter(|&until| until > 8 * KV_CHUNK) {
+                let front = |behind| Reach { until, in_place: false, behind };
+                assert!(ops(&plain, front(false)) == ops(&grouped, front(true)), "T{rows} to {until}");
+                assert!(ops(&plain, front(false)) != ops(&grouped, front(false)), "T{rows} to {until}");
+            }
         }
         for (ctx, some) in [(65_536, false), (131_072, false), (196_608, false), (1 << 20, true)] {
             let mut p = RowsPlan::build_replay_ctx(&crate::engine::qwen4::tests::spec_35b(), 8, ctx).unwrap();

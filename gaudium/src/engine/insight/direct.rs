@@ -848,6 +848,24 @@ fn completed_range(
     Ok(done..end)
 }
 
+/// The first rows of a request that lay in its lane's caches before it began. Rows that came back from
+/// anywhere else (host memory, a parking slot, the disk) are none of them, though they lie at the same
+/// addresses: the key summaries there are those of the rows they replaced.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct InPlace(u64);
+
+impl InPlace {
+    /// The request goes on from `rows` rows, and some of them `came` from elsewhere for it.
+    // TODO(rusty-bends-overhaul): a key summary outlives a request only with the rows it sums up.
+    pub(crate) fn of(rows: u64, came: bool) -> Self {
+        Self(if came { 0 } else { rows })
+    }
+
+    pub(crate) fn rows(self) -> u64 {
+        self.0
+    }
+}
+
 // TODO(rusty-bends-overhaul): a resumed lane can retain at most the
 // acknowledged whole chunks of the exact in-place prefix. In particular,
 // discard every chunk touching a suffix that may be overwritten.
@@ -920,16 +938,17 @@ impl DirectTaps {
             Ok(())
         }))
     }
-    /// Call even on an opt-out. The caller has restored exactly 'reused'
-    /// rows of this lane in place (zero for a fresh request). Keep their
+    /// Call even on an opt-out. The first `reused` rows of this lane are
+    /// still the ones of the request before (none for a fresh one). Keep their
     /// key summaries. A new job always owns fresh scores, query rows,
     /// probes, counters and delivery handles.
     pub(crate) fn begin_with_keys(
         &mut self,
         lane: usize,
         tap: Option<InsightTap>,
-        reused: u64,
+        reused: InPlace,
     ) -> Result<(), String> {
+        let reused = reused.rows();
         if self.failed {
             return Err("Direct NIC taps retired after failure".into());
         }

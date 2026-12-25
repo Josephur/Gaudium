@@ -128,6 +128,55 @@ fn a_messages_batch_runs_behind_interactive_work_and_returns_its_results() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// A stop of the server cuts a batch request, while it waits for the card or while it runs, or refuses it:
+/// it gets no result then, and the next start of the server runs it again.
+#[test]
+fn a_batch_request_that_a_stop_ends_runs_again() {
+    let dir = tmp_dir("stop");
+    let h = with_batches(harness(), &dir);
+    let body = r#"{"requests":[{"custom_id":"cut","params":{"max_tokens":64,"messages":[{"role":"user","content":"Hi cut"}]}}]}"#;
+    let (status, v) = messages_post(&h, "/v1/messages/batches", body);
+    assert_eq!(status, 200, "{}", v.dump());
+    let id = s(&v, &["id"]).to_string();
+    let store = h.state.batches.clone().unwrap();
+    let count = |what: &str| {
+        let (status, text) = messages_get(&h, &format!("/v1/messages/batches/{id}"));
+        assert_eq!(status, 200, "{text}");
+        at(&json::parse_json(&text).unwrap(), &["request_counts", what]).as_u64()
+    };
+    let ended = || h.state.cancels.lock().unwrap().values().any(|e| e.ended_by_stop());
+    // it waits: another one has the card
+    let turn = h.state.turns.acquire(0, || Some(0), TurnLimits::default);
+    std::thread::scope(|sc| {
+        let runner = sc.spawn(|| batches::step(&h.state, &store));
+        await_recipe_case("the batch request waits", || h.state.slot.lock().unwrap().waiting[0] > 0);
+        stops_replies(&h, 0, || runner.join().unwrap());
+    });
+    drop(turn);
+    assert_eq!((count("processing"), count("errored")), (Some(1), Some(0)));
+    assert!(h.prompts.lock().unwrap().is_empty(), "it never reached the engine");
+    // it runs
+    h.script("</think>\n\ncut in the middle of this");
+    h.hold_after(4);
+    std::thread::scope(|sc| {
+        let runner = sc.spawn(|| batches::step(&h.state, &store));
+        h.held_request();
+        stops_replies(&h, 16, || {
+            await_recipe_case("the stop ends it", ended);
+            h.release();
+            runner.join().unwrap()
+        });
+    });
+    assert_eq!((count("processing"), count("succeeded")), (Some(1), Some(0)));
+    // the next start
+    h.script("</think>\n\nthe whole answer");
+    assert_eq!(drain(&h), 1);
+    assert_eq!((count("processing"), count("succeeded")), (Some(0), Some(1)));
+    let (_, text) = messages_get(&h, &format!("/v1/messages/batches/{id}/results"));
+    assert!(text.contains("the whole answer") && !text.contains("cut in"), "{text}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// A batch request that waits for the card's turn longer than the runner's poll (a slow engine, a
 /// loaded host) is its job's own request, not interactive work: it runs once and keeps its
 /// answer. (Its wait ticket counted as an interactive request: the runner gave the job back and

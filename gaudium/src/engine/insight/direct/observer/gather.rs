@@ -198,6 +198,33 @@ pub(crate) fn release_dags(session: &mut DagSession, dags: impl IntoIterator<Ite
     }
 }
 
+/// Runs one or more prepared eDMA copy programs in a single streamed sequence so
+/// multi-program gathers pay only one host submit/drain round-trip.
+pub(crate) fn run_dags(session: &mut DagSession, dags: &[PreparedDag]) -> Result<(), String> {
+    run_dags_chained(session, dags, &[])
+}
+
+/// Chains two slices of prepared eDMA programs into a single streamed submission.
+pub(crate) fn run_dags_chained(
+    session: &mut DagSession,
+    first: &[PreparedDag],
+    second: &[PreparedDag],
+) -> Result<(), String> {
+    match first.len() + second.len() {
+        0 => Ok(()),
+        1 => {
+            let one = first.first().or_else(|| second.first()).unwrap();
+            session.run_streamed(one).map(drop).map_err(|e| e.to_string())
+        }
+        total => {
+            let mut refs = Vec::with_capacity(total);
+            refs.extend(first.iter());
+            refs.extend(second.iter());
+            session.run_sequence_streamed(&refs).map(drop).map_err(|e| e.to_string())
+        }
+    }
+}
+
 /// Prepares `one_way` eDMA gather programs copying each `(src_buf, src_span)` of `width` bytes
 /// (a multiple of `CACHE_LINE`) consecutively into `staging` starting at `dst_offset`.
 /// Groups moves by source buffer so activations split across SRAM and HBM gather cleanly.

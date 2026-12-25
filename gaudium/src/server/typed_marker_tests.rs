@@ -379,6 +379,43 @@ fn a_prefilled_opening_reads_a_typed_marker_as_the_next_turn_does() {
     }
 }
 
+/// A template that writes the day in front of the conversation: the opening read ahead has the day the chat's
+/// last request named, not the clock's, or a read over midnight would be thrown away with all of the chat.
+#[test]
+fn an_opening_read_ahead_keeps_the_day_of_the_chat() {
+    use super::super::turn_prefill::{next_turn_body, opening_ids, MARK};
+    let h = templated(
+        &GEMMA4,
+        "{%- set current_date = current_date | default(strftime_now('%Y-%m-%d')) -%}{{- 'Current date: ' ~ current_date ~ '. ' }}{%- for m in messages %}{{- '<|turn>' ~ m.role ~ ' ' ~ m.content ~ '<turn|>' }}{%- endfor %}",
+    );
+    let m = &h.state.models[0];
+    // the server's own field alone names the day, as the web page does it, or the template's variable too
+    for own in ["", r#""chat_template_kwargs":{"current_date":"2020-02-29"},"#] {
+        let of = |more: &str| json::parse_json(&format!(r#"{{"stream":true,"gaudium_date":"2020-02-29",{own}"messages":[{{"role":"user","content":"Hi"}}{more}]}}"#)).unwrap();
+        let reply = json::parse_json(r#"{"role":"assistant","content":"Hello"}"#).unwrap();
+        let body = next_turn_body(&of(""), reply, None).unwrap();
+        // (whatever names the day stays in the body, so that both are rendered by the same rule)
+        assert_eq!(body.get("gaudium_date").and_then(JsonValue::as_str), Some("2020-02-29"));
+        assert!(render_prompt(m, &body).unwrap().text.starts_with("Current date: 2020-02-29."));
+        let (ids, _) = opening_ids(false, m, &body).unwrap();
+        let next = render_prompt(m, &of(r#",{"role":"assistant","content":"Hello"},{"role":"user","content":"And now?"}"#)).unwrap();
+        assert!(!next.text.contains(MARK) && tokenize_prompt(m, &next, false).unwrap().0.starts_with(&ids));
+    }
+}
+
+/// The built-in template writes no date, and a request that names something else than a day is refused there too.
+#[test]
+fn a_model_without_a_template_takes_a_day_and_nothing_else() {
+    let mut h = QWEN38.harness();
+    Arc::get_mut(&mut h.state).unwrap().models[0].chat = None;
+    let of = |day: &str| {
+        let body = json::parse_json(&format!(r#"{{"gaudium_date":{day},"messages":[{{"role":"user","content":"Hi"}}]}}"#)).unwrap();
+        render_prompt(&h.state.models[0], &body).map(|p| p.text)
+    };
+    assert_eq!(of(r#""2026-12-24""#).unwrap(), of("null").unwrap());
+    assert_eq!(of(r#""2026-02-30""#).unwrap_err(), "gaudium_date must be a day such as \"2026-12-24\"");
+}
+
 /// A raw prompt has no attachments, so its markers are text too.
 #[test]
 fn a_completion_prompt_with_a_marker_runs() {

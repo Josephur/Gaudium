@@ -8,14 +8,14 @@ import { UserMessage, AssistantMessage, LiveDock } from './ui/message.js';
 import { useFollow } from './ui/follow.js';
 import { InsightPanel } from './ui/insight.js';
 import { insightOffered, insightWanted, anyInsight, radarSnapshot, mindSnapshot, mindView, chunkRange } from './lib/insight.js';
-import { weightBody, steerSnapshot, steerView, controlBody } from './lib/steer.js';
+import { weightBody, steerSnapshot, steerView, controlBody, activeSteerProps, steerOffered, updateChatSteer, steerChipState, steerRequest } from './lib/steer.js';
 import { SettingsDialog, CardDialog, ShortcutsDialog, ConfirmDialog, KeyDialog } from './ui/dialogs.js';
 import { onLibsReady } from './lib/markdown.js';
 import * as api from './lib/api.js';
 import * as db from './lib/db.js';
 import { McpClient, toOpenAiTools, mcpToolEnabled, BUILTIN, isNetworkError, connectFailureText } from './lib/mcp.js';
 import { newConversation, addChild, update, activePath, pathTo, siblings, switchSibling, removeSubtree, forkAssistant, titleFrom, toApiMessages, uid,
-  insertAbove, spliceOut, compactableCount, compactionMessages, displayCut, countMessages, isCompaction, nodeSummary, usableSummary, SUMMARY_PREFILL } from './lib/tree.js';
+  insertAbove, spliceOut, compactableCount, compactionMessages, displayCut, countMessages, isCompaction, nodeSummary, usableSummary, chatDay, SUMMARY_PREFILL } from './lib/tree.js';
 import { forkPrefixForToken } from './lib/xray.js';
 import { finalStats, methodInfo, setDfName, fmtInt, contextUsed, mergeWaterfall } from './lib/stats.js';
 import { hasStepProfile } from './lib/profile.js';
@@ -94,6 +94,14 @@ function newChat() {
   closeRailOnPhone();
 }
 function closeRailOnPhone() { if (window.innerWidth <= 900) set({ railOpen: false }); }
+function setChatSteer(convId, change) {
+  const x = getConv(convId); if (!x) return;
+  const info = steerOffered(activeSteerProps(S().props, S().hello));
+  const steer = info ? updateChatSteer(info, x.conv.steer, change) : x.conv.steer;
+  if (!steer) return;
+  const next = { ...x.conv, steer };
+  commit(next, x.messages, { save: convId === S().conv.id ? S().saved : true, now: false });
+}
 
 function toast(msg) { set({ toast: msg }); clearTimeout(toast.t); toast.t = setTimeout(() => set({ toast: null }), 3600); }
 
@@ -209,11 +217,15 @@ function methodPlan(s) {
 const a2uiOffered = () => !!(S().props && S().props.a2ui && S().props.a2ui.enabled);
 // X-ray mode only on a server started with --xray: otherwise no toggle, and no request asks for logprobs
 const xrayOffered = () => !!(S().props && S().props.xray === true);
-function sendSettings() {
+function sendSettings(convId = S().conv.id) {
   let s = effSettings(S().settings);
   if (s.a2ui && !a2uiOffered()) s = { ...s, a2ui: false };
   s = { ...s, ghost: ghostWanted(S().props, s) };   // ghost drafts: asked for only where the server offers them
   s = { ...s, insight: insightWanted(S().props, s) };   // the NIC-core readouts: asked for only where the server offers them
+  const c = getConv(convId), st = S().streaming;
+  s = { ...s, steer: steerRequest(activeSteerProps(S().props, S().hello), c && c.conv && c.conv.steer) };
+  // a reply under way keeps the day it began with, however long its tools take (forTurn settled it)
+  if (c) s = { ...s, day: st && st.convId === convId ? c.conv.day : chatDay(c.conv, c.messages) };
   if (s.xray && !xrayOffered()) s = { ...s, xray: false };
   return requestMethodSettings(s, methodPlan(s));
 }
@@ -357,7 +369,7 @@ async function run(convId, aid, { compactFirst = false } = {}) {
           lpAt: { reasoning: (fork.prefixReasoning || '').length, content: fork.prefixContent.length, held: [], bytes: [] },
         };
       }
-      const body = api.buildBody(apiMsgs, sendSettings(), tools.defs, {
+      const body = api.buildBody(apiMsgs, sendSettings(convId), tools.defs, {
         supportsLogprobs: supportsLp,
         continueFinal: !!fork,
       });
@@ -388,9 +400,9 @@ const outputSeg = (g) => !g.error && g.kind !== 'compaction' && !!(String(g.cont
 
 // The prompt size of `msgs` as the next request would send them: counted by the server (exact: same template, tools and
 // image spans), else estimated (an older server without /gaudium/count_tokens).
-async function countPrompt(msgs, defs, extra = null) {
+async function countPrompt(msgs, defs, extra = null, convId = S().conv.id) {
   if (canCount()) {
-    const b = api.buildBody(msgs, sendSettings(), defs); delete b.stream;
+    const b = api.buildBody(msgs, sendSettings(convId), defs); delete b.stream; delete b.gaudium_steer;
     if (extra) Object.assign(b, extra);
     try { const r = await api.countTokens(b); return { n: r.n_prompt_tokens, nCtx: r.n_ctx, exact: true }; } catch { /* estimate */ }
   }
@@ -418,7 +430,7 @@ async function ensureRoom(st, convId, aid, { force = false } = {}) {
     // a cheap estimate first; the exact count only when it comes near the threshold (the count uploads the images too)
     if (estimateMessages(msgs, tools.defs) + reserve < 0.6 * ((nCtx * percent) / 100)) return 'ok';
     st.phase = 'sending'; bump();
-    const c = await countPrompt(msgs, tools.defs);
+    const c = await countPrompt(msgs, tools.defs, null, convId);
     if (st.abort.signal.aborted) return 'aborted';
     if (!projection({ history: c.n, reserve, nCtx: c.nCtx || nCtx, percent }).over) return 'ok';
   }
@@ -447,24 +459,24 @@ async function summarize(st, convId, targetId, srcPath, { focus = '', compacted 
   const nCtx = nCtxNow(); const maxT = summaryMaxTokens(nCtx); const tools = collectTools();
   st.kind = 'compaction'; st.phase = 'sending'; bump();
   const cont = { continue_final_message: true, add_generation_prompt: false };
-  const msgs = await fitForSummary(compactionMessages(srcPath, { ...apiOpts(), focus }), tools.defs, nCtx ? nCtx - maxT : Infinity, cont, st.abort.signal);
+  const msgs = await fitForSummary(compactionMessages(srcPath, { ...apiOpts(), focus }), tools.defs, nCtx ? nCtx - maxT : Infinity, cont, st.abort.signal, convId);
   if (st.abort.signal.aborted) { markStopped(convId, targetId); return { aborted: true }; }
-  const body = api.buildBody(msgs, sendSettings(), tools.defs, { logprobs: false });
+  const body = api.buildBody(msgs, sendSettings(convId), tools.defs, { logprobs: false });
   Object.assign(body, cont, { max_tokens: maxT, gaudium_turn_prefill: false });   // its own turn is never reused: no background prefill
   return streamPass(st, convId, targetId, body, { kind: 'compaction', compacted, canCompact: false });
 }
 
 // The summarisation request must itself leave room for the summary: drop the reasoning first (the answers carry the facts),
 // then shorten the longest texts in their middle. Data is not touched: only this one request is shortened.
-async function fitForSummary(msgs, defs, budget, extra, signal) {
-  let m = msgs; let c = await countPrompt(m, defs, extra);
+async function fitForSummary(msgs, defs, budget, extra, signal, convId) {
+  let m = msgs; let c = await countPrompt(m, defs, extra, convId);
   if (c.n <= budget || signal.aborted) return m;
   m = m.map((x) => { if (!x.reasoning_content) return x; const { reasoning_content: _r, ...y } = x; return y; });
-  c = await countPrompt(m, defs, extra);
+  c = await countPrompt(m, defs, extra, convId);
   for (let i = 0; i < 12 && c.n > budget && !signal.aborted; i++) {
     const k = longestText(m, 2); if (k < 0) break;
     m = m.map((x, j) => (j === k ? elideMessage(x, Math.max(0.2, (0.9 * budget) / c.n)) : x));
-    c = await countPrompt(m, defs, extra);
+    c = await countPrompt(m, defs, extra, convId);
   }
   return m;
 }
@@ -477,7 +489,7 @@ function markStopped(convId, id) {
 // Manual: "Compact conversation" (the ring's panel), /compact [focus], Ctrl+Shift+L
 async function compactNow(focus = '') {
   if (S().streaming) { toast('A reply is streaming: wait for it or stop it, then compact.'); return; }
-  const { conv, messages } = ensureSaved();
+  const { conv, messages } = forTurn();
   const path = activePath(messages, conv.root);
   if (!compactableCount(path)) { toast(path.length ? 'Nothing new to compact since the last summary.' : 'Nothing to compact yet.'); return; }
   const c = newCompaction(path, { manual: true, ...(focus ? { focus } : {}) });
@@ -576,12 +588,13 @@ async function runTools(convId, aid, segIndex, map, signal) {
 }
 
 // ------------------------------------------------------------------------------------------------- user actions
-function ensureSaved() { const { conv, messages } = current(); cache.set(conv.id, { conv, messages }); return { conv, messages }; }
+// The open chat, for an action that adds a message: in the cache, its day settled before the new message counts as the last one.
+function forTurn() { const { conv, messages } = current(); const x = { conv: { ...conv, day: chatDay(conv, messages) }, messages }; cache.set(conv.id, x); return x; }
 function send(text, atts) {
   if (S().streaming) return;
   const cmd = /^\/compact(?:\s+([\s\S]*))?$/.exec(String(text || '').trim());   // /compact [what to keep in particular]
   if (cmd && !atts.length) { compactNow((cmd[1] || '').trim()); return; }
-  let { conv, messages } = ensureSaved();
+  let { conv, messages } = forTurn();
   const path = activePath(messages, conv.root);
   const parent = path.length ? path[path.length - 1].id : conv.root;
   const u = { id: uid('u'), role: 'user', content: text, attachments: atts, created: Date.now() };
@@ -606,12 +619,12 @@ const act = {
   nav: (id, d) => { const { conv, messages } = current(); commit(conv, switchSibling(messages, id, d), { now: false }); },
   regenerate: (aid) => {
     if (S().streaming) return;
-    const { conv, messages } = current(); const n = messages[aid]; if (!n) return;
+    const { conv, messages } = forTurn(); const n = messages[aid]; if (!n) return;
     const a = newAssistant(); commit(conv, addChild(messages, n.parent, a)); run(conv.id, a.id);
   },
   forkToken: (aid, segIndex, tokIdx, alt) => {
     if (S().streaming || !xrayOffered()) return;
-    const { conv, messages } = current();
+    const { conv, messages } = forTurn();
     const n = messages[aid];
     const seg = n && n.segments && n.segments[segIndex];
     if (!n || !seg || !Array.isArray(seg.tokens)) return;
@@ -623,13 +636,13 @@ const act = {
   },
   editUser: (id, text) => {
     if (S().streaming) return;
-    const { conv, messages } = current(); const n = messages[id]; if (!n) return;
+    const { conv, messages } = forTurn(); const n = messages[id]; if (!n) return;
     const u = { id: uid('u'), role: 'user', content: text, attachments: n.attachments || [], created: Date.now() };
     let m = addChild(messages, n.parent, u); const a = newAssistant(); m = addChild(m, u.id, a);
     commit(conv, m); run(conv.id, a.id);
   },
   editAssistant: (id, text) => {
-    const { conv, messages } = current(); const n = messages[id]; if (!n) return;
+    const { conv, messages } = forTurn(); const n = messages[id]; if (!n) return;
     const a = { id: uid('a'), role: 'assistant', created: Date.now(), request: n.request, segments: [{ content: text, reasoning: '', toolCalls: [], finish: 'stop', edited: true }] };
     commit(conv, addChild(messages, n.parent, a));
   },
@@ -638,7 +651,7 @@ const act = {
   // after a 400 exceed_context_size_error: drop the failed pass, compact (above this turn, or the tool loop so far), run again
   compactRetry: (aid) => {
     if (S().streaming) return;
-    const { conv, messages } = current(); const a = messages[aid]; if (!a) return;
+    const { conv, messages } = forTurn(); const a = messages[aid]; if (!a) return;
     const segs = a.segments || []; let k = segs.length;
     while (k > 0 && !outputSeg(segs[k - 1]) && segs[k - 1].kind !== 'compaction') k--;
     commit(conv, update(messages, aid, { segments: segs.slice(0, k) }));
@@ -690,7 +703,7 @@ const engineMoves = (e) => !!e && (!!(e.load && e.load.active) || !!e.switching_
 const setEngine = (e) => set({ engine: e, engineAt: Date.now() });
 // What the button of Engine & Model started: it goes on when that screen is closed, and the header shows it (lib/setupjob.js)
 const jobs = setupJobs({
-  api: { read: api.readEngine, change: api.changeEngine, load: api.loadModel, engine: api.getEngine, fusion: api.getDFusion, setFusion: (mode) => api.setDFusion('modes', mode) },
+  api: { read: api.readEngine, change: api.changeEngine, load: api.loadModel, engine: api.getEngine, stopping: api.stopping, fusion: api.getDFusion, setFusion: (mode) => api.setDFusion('modes', mode) },
   onEngine: setEngine,
   onChange: (job) => {
     set({ job });
@@ -712,7 +725,12 @@ function onEvent(ev) {
       if (prev && ev.state === 'ready' && !(prev.state === 'ready' && prev.model === ev.model)) loadProps();
       break;
     }
-    case 'engine': set({ engine: ev, engineAt: Date.now(), ...(ev.telemetry ? { telemetry: ev.telemetry } : {}) }); break;
+    case 'engine': {
+      const p = S().props;
+      set({ engine: ev, engineAt: Date.now(), ...(ev.telemetry ? { telemetry: ev.telemetry } : {}) });
+      if (ev.state === 'ready' && ev.model && p && p.model_alias && ev.model !== p.model_alias) loadProps();
+      break;
+    }
     case 'telemetry': set({ telemetry: ev }); break;
     case 'live':
       set({ live: ev });
@@ -874,6 +892,8 @@ export function App() {
   const cutId = cutAt > 0 ? path[cutAt].id : null;
   const expanded = cutId != null && s.expandCut === cutId;
   // the NIC-core readouts (lib/insight.js): the streaming reply's, else the last reply's of this chat
+  const steerProps = activeSteerProps(s.props, s.hello);
+  const steerChip = steerChipState(steerProps, s.conv.steer);
   const offered = insightOffered(s.props);
   const insightOn = anyInsight(offered) && s.settings.insight !== false;
   // a feature this model was loaded without is said so in the same place (only on a server that runs it for other models)
@@ -949,6 +969,7 @@ export function App() {
         onToggle=${() => { saveDockCollapsed(!s.dockCollapsed); set({ dockCollapsed: !s.dockCollapsed }); }} />` : null}
       <${Composer} settings=${effSet} defaultMethodName=${defaultMethod(effSet)} setSetting=${setSetting} busy=${busy} onSend=${send} onStop=${stop} methods=${methods} efforts=${efforts} vision=${vision} audio=${audio} video=${video} limits=${limits}
         greedyOnlyList=${ei.greedyOnly} methodPlan=${methodPlan(s.settings)} docked=${!!(st && s.settings.telemetry && !s.dockCollapsed)}
+        steer=${steerChip} onToggleSteer=${() => setChatSteer(s.conv.id, { enabled: !steerChip.on })}
         toolCount=${toolCount} notify=${toast} focusKey=${s.focusKey} draftKey=${s.conv.id} modelName=${desc.name} engineStatus=${engineStatus(s.engine, s.hello, desc.name, s.engine ? (s.engine.state_for_s || 0) + Math.max(0, (s.now - (s.engineAt || s.now)) / 1000) : 0)}
         ring=${ring} countDraft=${countDraft} onCompact=${() => compactNow()} openContextSettings=${() => set({ dialog: 'settings', settingsTab: 'context' })} />
       </div>
@@ -958,10 +979,10 @@ export function App() {
           onClick=${() => set({ insightOpen: !s.insightOpen })}>
           <${Icon} name=${s.insightOpen ? 'right' : 'left'} />${s.insightOpen ? 'Hide model insights' : 'Show model insights'}
         </button>
-        ${s.insightOpen ? html`<${InsightPanel} offered=${offered} radar=${radarNow} mind=${mindShown.mind} mindInfo=${mindShown.info} live=${!!(st && st.seg && st.seg.insight)} none=${st && st.seg && st.seg.insight && st.seg.insight.none} passage=${s.passage && s.passage.convId === s.conv.id ? s.passage : null}
+        ${s.insightOpen ? html`<${InsightPanel} offered=${offered} radar=${radarNow} mind=${mindShown.mind} mindInfo=${mindShown.info} live=${!!(st && st.seg && st.seg.insight)} running=${!!st} none=${st && st.seg && st.seg.insight && st.seg.insight.none} passage=${s.passage && s.passage.convId === s.conv.id ? s.passage : null}
           onPick=${pickChunk} probe=${s.mindProbe} onProbe=${(name) => set({ mindProbe: name })} themeKey=${s.themeKey}
           weights=${weights} weightKey=${s.props && s.props.model_alias} weightsBusy=${busy || !!s.weightsBusy} weightsError=${s.weightsError} onWeights=${setWeights} onRefresh=${loadProps}
-          steer=${steerShown.st} steerInfo=${steerShown.info} onSteer=${setSteer} steerBusy=${!!s.steerBusy} steerError=${s.steerError} steerMap=${s.steerMap} onSteerMap=${(v) => set({ steerMap: v })} />` : null}
+          steer=${steerShown.st} steerInfo=${steerShown.info} onSteer=${setSteer} chatSteer=${s.conv.steer} onChatSteer=${(change) => setChatSteer(s.conv.id, change)} steerBusy=${!!s.steerBusy} steerError=${s.steerError} steerMap=${s.steerMap} onSteerMap=${(v) => set({ steerMap: v })} />` : null}
       </div>` : null}
     </div>
     ${s.dialog === 'settings' ? html`<${SettingsDialog} tab0=${s.settingsTab} settings=${effSet} vision=${vision} video=${video} set=${setSetting} onClose=${() => set({ dialog: null, settingsTab: null })} props=${s.props} methods=${methods} efforts=${efforts}

@@ -624,6 +624,19 @@ fn parse_tool_choice(body: &JsonValue) -> Result<(ToolChoice, String), String> {
     }
 }
 
+/// The day a request names in `gaudium_date`: a template that writes the date into the prompt is told this
+/// one, not the clock's. A chat that keeps its day keeps its prompt: with another day in front, all of it
+/// would be read again.
+pub(super) fn day_of(body: &JsonValue) -> Result<Option<i64>, String> {
+    match body.get("gaudium_date") {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(day) => match day.as_str().and_then(jinja::day_start) {
+            Some(start) => Ok(Some(start)),
+            None => Err("gaudium_date must be a day such as \"2026-12-24\"".into()),
+        },
+    }
+}
+
 /// Renders a chat-completions request body with the model's template.
 pub fn render_chat(t: &ChatTemplate, body: &JsonValue) -> Result<ChatPrompt, String> {
     if body.as_object().is_none() {
@@ -632,6 +645,7 @@ pub fn render_chat(t: &ChatTemplate, body: &JsonValue) -> Result<ChatPrompt, Str
     let Some(raw_msgs) = body.get("messages") else {
         return Err("'messages' is required".into());
     };
+    let day = day_of(body)?;
     let continue_final = flag(body, "continue_final_message").unwrap_or(false);
     // a block template renders each text part as its own block (a continued final message is
     // cut after its text, which must then be one string)
@@ -753,7 +767,7 @@ pub fn render_chat(t: &ChatTemplate, body: &JsonValue) -> Result<ChatPrompt, Str
         ctx.retain(|(name, _)| name != k);
         ctx.push((k.clone(), Value::from_json(v)));
     }
-    let mut text = t.template.render(ctx).map_err(|e| match e {
+    let mut text = t.template.render_on(ctx, day).map_err(|e| match e {
         jinja::Error::Raised(m) => format!("chat template: {m}"),
         other => format!("chat template error: {other}"),
     })?;
@@ -970,6 +984,8 @@ pub fn render_qwen4_chat(format: &OutputFormat, body: &JsonValue) -> Result<Chat
     let Some(raw_msgs) = body.get("messages") else {
         return Err("'messages' is required".into());
     };
+    // (the protocol writes no date)
+    day_of(body)?;
     let continue_final = flag(body, "continue_final_message").unwrap_or(false);
     // each text part stays a part of its own, as the protocol encodes it
     let (msgs, media) = convert_messages(raw_msgs, true)?;
@@ -1702,6 +1718,38 @@ mod tests {
             .unwrap_err(),
             "chat template: No user query."
         );
+    }
+
+    #[test]
+    fn a_request_names_the_day_of_a_template_that_writes_one() {
+        // (as templates do: a variable of their own, else the clock)
+        let t = ChatTemplate::from_parts(
+            "{%- set day = day | default(strftime_now('%d %B %Y')) -%}Today is {{ day }}. {{ messages[0].content }}",
+            None,
+        )
+        .unwrap()
+        .0;
+        let said = |extra: &str| block_prompt(&t, extra).map(|p| p.text);
+        for day in ["2026-12-24", "2026-12-25"] {
+            let want = format!("Today is {} December 2026. w?", &day[8..]);
+            assert_eq!(said(&format!(",\"gaudium_date\":\"{day}\"")).unwrap(), want);
+        }
+        // a variable the request sets itself wins, and without the field it is the clock's day
+        assert_eq!(said(r#","gaudium_date":"2026-12-24","chat_template_kwargs":{"day":"Friday"}"#).unwrap(), "Today is Friday. w?");
+        for extra in ["", ",\"gaudium_date\":null"] {
+            let today = said(extra).unwrap();
+            assert!(today.starts_with("Today is ") && today.ends_with(". w?") && today.len() > 20, "{today}");
+        }
+        // a template without a date is given none, and what is no day is refused for every model
+        let plain = ChatTemplate::from_parts("{{ messages[0].content }}", None).unwrap().0;
+        assert_eq!(block_prompt(&plain, ",\"gaudium_date\":\"2026-12-24\"").unwrap().text, "w?");
+        for no in ["\"24.12.2026\"", "\"2026-02-30\"", "\"\"", "20261224", "true"] {
+            let extra = format!(",\"gaudium_date\":{no}");
+            let body = parse_json(&format!("{{\"messages\":[{{\"role\":\"user\",\"content\":\"w?\"}}]{extra}}}")).unwrap();
+            for err in [said(&extra).unwrap_err(), render_qwen4_chat(&t.format, &body).unwrap_err()] {
+                assert_eq!(err, "gaudium_date must be a day such as \"2026-12-24\"", "{no}");
+            }
+        }
     }
 
     #[test]

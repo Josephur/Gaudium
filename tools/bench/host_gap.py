@@ -36,7 +36,8 @@ SAMPLED = {"temperature": 0.8, "top_k": 40, "top_p": 0.95}
 def stream(base, model, prompt, mode, seed, limit, out, slot):
     body = {"model": model, "messages": [{"role": "user", "content": prompt}], "stream": True,
             "max_tokens": limit, "cache_prompt": False, "gaudium_return_tokens": True,
-            "chat_template_kwargs": {"enable_thinking": False}, "seed": seed}
+            # a fixed day: a template that writes the date (Muse Glimmer's) then gives the same prompt on every day
+            "chat_template_kwargs": {"enable_thinking": False, "current_date": "2026-12-24"}, "seed": seed}
     body.update({"temperature": 0} if mode == "greedy" else SAMPLED)
     req = urllib.request.Request(base + "/v1/chat/completions", json.dumps(body).encode(),
                                  {"Content-Type": "application/json"})

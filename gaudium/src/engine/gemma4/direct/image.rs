@@ -25,6 +25,7 @@ use crate::engine::gemma4::vision::run::{bf16_of, bf16_vals, layer_bound, layer_
 use crate::engine::gemma4::vision::{graphs::LN_EPS, merged_positions, tower_pairs, tower_positions, G4vDims, G4vKind};
 use crate::engine::qwen4::direct::device::Lease;
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
+use crate::hostmem::Stage;
 use crate::safetensors::SafetensorsStore;
 use crate::vision::host_vit::{gemm_bf16_linear, host_vision_threads, layer_norm_rows, LayerNormWeights, PackedLinear};
 use crate::vision::PreparedImage;
@@ -158,6 +159,12 @@ enum Share {
 }
 
 impl Encoder {
+    /// The host memory [`Self::load`] keeps: the position table, and before a tower the patch projection.
+    pub(super) fn stage(d: &G4vDims) -> Stage {
+        let patch = if d.kind == G4vKind::Tower { PackedLinear::bytes_of(d.hid, d.row_len()) } else { 0 };
+        Stage { what: "the host's share of the image input", keeps: 2 * d.npos * d.hid * 2 + patch, scratch: 0 }
+    }
+
     pub(super) fn load(store: &SafetensorsStore, d: G4vDims) -> Reply<Self> {
         let (share, positions) = match d.kind {
             G4vKind::Unified => {

@@ -103,13 +103,11 @@ fn comparison_servers_reject_incompatible_options_before_model_or_card_access() 
         (vec!["--q4-direct", "x", "--draft-model", "test=none"], "needs an H6 file"),
         (vec!["--q4-direct", "x", "--max-ctx", "1048576"], "needs an H6 file"),
         (vec!["--q4-direct", "x", "--q4-direct-g2r1", "reports", "--q4-direct-plan", "token"], "needs an H6 file"),
+        // (the mock engine is planned like the card and never opens it)
+        (vec!["--q4-direct", "x", "--mock-engine"], "needs an H6 file"),
         (
             vec!["--q4-direct", "x", "--model", "other=elsewhere"],
             "requires one Qwen4",
-        ),
-        (
-            vec!["--q4-direct", "x", "--mock-engine"],
-            "cannot use mock engines",
         ),
         (
             vec!["--q4-direct", "x", "--q4-direct-plan", "token"],

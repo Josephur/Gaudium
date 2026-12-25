@@ -18,6 +18,8 @@ use crate::engine::direct_batch_worker::{
 };
 use crate::engine::direct_audio::{clip_ids, AudioInput, Clip};
 use crate::engine::direct_image::{image_ids, ImageLimits};
+use crate::engine::direct_close::Left;
+use crate::engine::lane_media::LaneImages;
 use crate::engine::direct_owner::{self, Owner};
 use crate::engine::direct_prefix::{position_at, stop_row, Snapshots};
 use crate::engine::qwen4::direct::device::Lease;
@@ -276,7 +278,7 @@ impl Server {
         let may_store = crate::engine::direct_steer::prompt_may_store(r.steer_is_dirty());
         let ran: super::runtime::Result<()> = (|| {
             let from = lane.pos;
-            lane.pos = r.prompt_tiles(&lane.prompt, &lane.auxiliary.placed, lane.pos, true, lease)?;
+            lane.pos = r.prompt_tiles(&lane.prompt, &lane.auxiliary.placed, lane.pos, !lane.params.read_ahead, lease)?;
             if may_store {
                 let at = |row: usize| position_at(row, &lane.auxiliary.placed.blocks, INTERVAL as usize) as u64;
                 self.kept.drained(&mut r.session, &lane.auxiliary.plan, at(from), at(lane.pos), true, &|| lease.verify())?;
@@ -303,6 +305,7 @@ impl Server {
 /// The rows of a step as the card holds them.
 struct Readout<'a> {
     r: &'a mut Resident,
+    lease: &'a Lease,
     step: Option<&'a Drafted>,
 }
 
@@ -316,6 +319,11 @@ impl StepRows for Readout<'_> {
 
     fn logits(&mut self, row: usize) -> Reply<Vec<u8>> {
         self.r.logits(row as u32).map_err(|e| format!("logits: {e}"))
+    }
+
+    fn list(&mut self, row: usize) -> Reply<Option<Vec<u8>>> {
+        let rows = self.r.layout.rows as usize;
+        self.r.lister.row(&mut self.r.session, self.lease, 0, row, rows).map(Some).map_err(|e| format!("lists: {e}"))
     }
 }
 
@@ -493,7 +501,7 @@ impl LaneServer for Server {
             self.owner.admit(0, prompt.len());
             let (started, lease) = (Instant::now(), &self.owner.lease);
             let r = &mut self.resident;
-            let mut plan = self.kept.begin(&mut r.session, &a.prompt, &ids, params.cache_prompt, &|| lease.verify()).map_err(|e| {
+            let mut plan = self.kept.begin(&mut r.session, &a.prompt, &ids, params.reuse(), &|| lease.verify()).map_err(|e| {
                 self.kept.failed();
                 format!("start from a kept prompt: {e}")
             })?;
@@ -551,7 +559,7 @@ impl LaneServer for Server {
                                 &mut self.resident.session,
                                 &lane.auxiliary.ids,
                                 &lane.auxiliary.media,
-                                lane.params.cache_prompt,
+                                lane.params.reuse(),
                                 &|| lease.verify(),
                             )
                             .map_err(|e| {
@@ -598,7 +606,8 @@ impl LaneServer for Server {
         self.drafted.extend(&drafts);
         let first = lane.first_tok_at.is_none();
         let block = Block { at, drafts: &drafts, vocab: self.vocab, limit: self.ctx, eos: &self.eos };
-        let taken = take_rows(0, lane, block, &mut Readout { r: &mut *r, step: step.as_ref() }, &mut host).map_err(|e| e.at("Gemma 4 Direct"))?;
+        r.lister.stale();
+        let taken = take_rows(0, lane, block, &mut Readout { r: &mut *r, lease: &owner.lease, step: step.as_ref() }, &mut host).map_err(|e| e.at("Gemma 4 Direct"))?;
         if first && !taken.tokens.is_empty() {
             r.tap_prefilled(lane.prompt.len(), lane.auxiliary.plan.resume);
         }
@@ -643,6 +652,11 @@ impl LaneServer for Server {
 pub(super) fn open_resident(cfg: &EngineConfig, h6: &Path, parent: Option<u32>) -> Reply<(Admitted, Owner, Resident)> {
     let profile = direct_owner::staged_profile();
     let mut adm = admit(cfg, card_bytes(), profile.is_some())?;
+    // (all together: the load, its pictures and its clips take the room of the same host)
+    let lanes = adm.images.as_ref().filter(|_| cfg.lanes > 1);
+    let pictures = lanes.map(|(geo, _)| LaneImages::stage(cfg, &geo.spec));
+    let clips = adm.audio.as_ref().zip(lanes).map(|(a, (geo, _))| a.room(geo.spec.token_row()).stage());
+    adm.check_host(pictures.into_iter().chain(clips))?;
     let owner = Owner::open(&cfg.model_dir, cfg.lanes.max(1) as u32, &adm.report, parent)?;
     let plan = adm.taps.take();
     let tapping = profile.as_deref().map(|profile| Tapping { profile, plan });
@@ -702,7 +716,7 @@ impl BatchLaneServer for Server {
         Ok(Self { resident, owner, eos: adm.eos, ctx, vocab, lane: None, kept, vision, audio, widths, drafted: Vec::new(), steer_next: crate::engine::direct_steer::SteerStart::Fixed(0.0), steer_auto_probe: None })
     }
 
-    fn close(self) -> Reply<()> {
+    fn close(self, _: Left) -> Reply<()> {
         let Self { resident, owner, .. } = self;
         let closed = resident.close().map_err(|e| format!("close Gemma 4 Direct: {e}"));
         owner.live.set_phase("idle", "closed");

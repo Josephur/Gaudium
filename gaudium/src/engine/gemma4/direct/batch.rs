@@ -647,6 +647,7 @@ impl LaneEngine for Engine {
 
     /// (all lanes in one step, or one at a time in programs that write no other)
     fn verify(&mut self, asks: &[Ask<'_>], parked: &[u32]) -> Result<Vec<Verified>> {
+        self.resident.lister.stale();
         if self.way == Way::Round && asks.len() > 1 && self.fits_round(parked.iter().copied()) {
             return self.verify_all(asks, parked);
         }
@@ -681,6 +682,13 @@ impl LaneEngine for Engine {
             return self.resident.read(of, bytes);
         }
         self.resident.logits(u32::try_from(row)?)
+    }
+
+    fn verified_list(&mut self, lane: usize, row: usize) -> Result<Option<Vec<u8>>> {
+        let round = if self.round { Some(self.own()?.drafted.as_ref().ok_or("lanes without a drafted step")?.each as usize) } else { None };
+        let r = &mut self.resident;
+        let ([i, row], together) = round.map_or(([0, row], r.layout.rows as usize), |each| ([2, lane * each + row], each));
+        r.lister.row(&mut r.session, &self.owner.lease, i, row, together).map(Some)
     }
 
     // TODO(rusty-bends-overhaul): the state a lane's next drafts start from is the row that chose its
@@ -786,6 +794,18 @@ impl LaneEngine for Engine {
         Ok(raw.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect())
     }
 
+    fn row_lists(&mut self) -> Result<Option<Vec<u8>>> {
+        let (n, r) = (self.lanes(), &mut self.resident);
+        if let Some(lane) = self.alone {
+            r.lister.stale();
+            let list = r.lister.row(&mut r.session, &self.owner.lease, 0, 0, 1)?;
+            let mut of = vec![0; n * list.len()];
+            of[lane * list.len()..][..list.len()].copy_from_slice(&list);
+            return Ok(Some(of));
+        }
+        r.lister.all(&mut r.session, &self.owner.lease, 1).map(Some)
+    }
+
     fn logit_rows(&mut self) -> Result<Vec<u8>> {
         if let Some(lane) = self.alone {
             let row = self.resident.logits(0)?;
@@ -822,6 +842,9 @@ impl LaneEngine for Engine {
             let resident = &mut self.resident;
             st.retire_lane(lane, || resident.steer_set_lane(lane, 0.0).map(|_| ()));
         }
+        if let Some(m) = &mut self.media {
+            m.ended(lane);
+        }
     }
 
     fn lane_fault(&self) -> Result<()> {
@@ -856,6 +879,9 @@ impl LaneEngine for Engine {
         if let Some(st) = &mut self.steer {
             let resident = &mut self.resident;
             st.reset_all(|lane| resident.steer_set_lane(lane, 0.0).map(|_| ()));
+        }
+        if let Some(m) = &mut self.media {
+            (0..self.drafting.len()).for_each(|lane| m.ended(lane));
         }
     }
 }
@@ -1014,7 +1040,7 @@ impl BatchLaneServer for Server {
         Ok(Self { engine, lanes })
     }
 
-    fn close(self) -> Reply<()> {
+    fn close(self, _: crate::engine::direct_close::Left) -> Reply<()> {
         let Engine { mut resident, owner, stage, steer, .. } = self.engine;
         if let Some(st) = steer.filter(|st| st.verified_steps() > 0) {
             eprintln!(
@@ -1034,9 +1060,8 @@ impl BatchLaneServer for Server {
 
 #[cfg(test)]
 mod tests {
-    use super::super::kernels::KERNELS;
     use super::super::plan::{dims, Draft, Extra, Soft};
-    use super::super::runtime::{host_check, Emitter};
+    use super::super::runtime::{host_check, kernel_files, Emitter};
     use super::*;
     use crate::engine::gemma4::tests::{b12, b31, e2b, e4b};
     use crate::engine::direct_lanes::LaneKeep;
@@ -1349,19 +1374,10 @@ mod tests {
         assert_eq!(out.iter().filter(|&&b| b != 0).count(), 4);
     }
 
-    /// The lanes' programs bind and pass the dataflow check, with the kernel files of
-    /// `GAUDIUM_KERNELS` (skipped when they are not there).
+    /// The lanes' programs bind and pass the dataflow check.
     #[test]
     fn every_program_of_the_lanes_binds_and_passes_the_dataflow_check() {
-        let Some(dir) = std::env::var_os("GAUDIUM_KERNELS").map(std::path::PathBuf::from) else {
-            eprintln!("skipped: GAUDIUM_KERNELS names no kernel directory");
-            return;
-        };
-        let files: Vec<Vec<u8>> = KERNELS.iter().map(|k| std::fs::read(dir.join(k.file)).unwrap_or_default()).collect();
-        if files.iter().any(Vec::is_empty) {
-            eprintln!("skipped: {} lacks a kernel of the table", dir.display());
-            return;
-        }
+        let files = kernel_files();
         for (spec, lanes, fp8, kv8, soft) in [
             (e2b(), 2, false, true, Some(SMALL)),
             (e4b(), 4, true, true, Some(SMALL)),
@@ -1375,7 +1391,7 @@ mod tests {
             // (with FP8 matrices the size's own drafter beside them)
             let draft = fp8.then(|| Draft { d: super::super::draft::tests::assist(&d).decoder_dims(&d), k: 4 });
             let extra = Extra { draft, soft, ..Extra::default() };
-            let ops = |lanes| host_check(&d, 8192, &extra, lanes, &files, vec![], usize::MAX).unwrap_or_else(|e| panic!("{} layers, {lanes:?} (fp8 {fp8}, FP8 K/V {kv8}): {e}", d.n_layers));
+            let ops = |lanes| host_check(&d, 8192, &extra, lanes, files.as_ref(), vec![], usize::MAX).unwrap_or_else(|e| panic!("{} layers, {lanes:?} (fp8 {fp8}, FP8 K/V {kv8}): {e}", d.n_layers));
             let (one, many) = (ops(None), ops(Some((lanes, LaneKeep { slots: 1, ..LaneKeep::default() }))));
             eprintln!("{} layers: {one} operations, {many} with {lanes} lanes", d.n_layers);
             assert!(many > one);

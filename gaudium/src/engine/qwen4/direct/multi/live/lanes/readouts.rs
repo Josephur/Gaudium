@@ -133,12 +133,24 @@ struct Rows<'a> {
     at: Places<'a>,
     buf: Buffers,
     top_k: usize,
+    /// When steering is active, `(steered_layer, steer_buf, steer_in_span)` so NIC displays read
+    /// the unsteered residual at `steered_layer` instead of the projected `L{sl}_R_out`.
+    steer: Option<(usize, ResidentBuffer, Span)>,
 }
 
 impl Rows<'_> {
     fn view(&self, span: Answered<Span>) -> Answered<View> {
         let span = span?;
         Ok((self.buf.owner(span).map_err(|e| e.to_string())?.0, span))
+    }
+
+    fn steered_hidden(&self, unit: u64, rows: u64) -> Option<Answered<View>> {
+        let (layer, buf, input) = self.steer?;
+        if unit as usize != layer {
+            return None;
+        }
+        let bytes = rows.checked_mul(STEER_ROW_BYTES)?;
+        Some(input.subspan(0, bytes).map(|s| (buf, s)).map_err(|e| e.to_string()))
     }
 }
 
@@ -148,6 +160,9 @@ impl TapSource for Rows<'_> {
     }
 
     fn hidden(&self, unit: u64, _: usize, rows: u32, _: bool) -> Answered<View> {
+        if let Some(v) = self.steered_hidden(unit, u64::from(rows)) {
+            return v;
+        }
         self.view(Places::row_of(&self.at.own, rows, &(self.at.names.hidden_name)(unit)))
     }
 
@@ -172,6 +187,9 @@ impl TapSource for Rows<'_> {
     }
 
     fn hidden_of_all(&self, unit: u64, each: u32) -> Answered<View> {
+        if let Some(v) = self.steered_hidden(unit, self.at.caches.len() as u64 * u64::from(each)) {
+            return v;
+        }
         self.view(self.at.hidden_of_all(unit, each))
     }
 
@@ -197,7 +215,8 @@ pub(super) fn bind(plan: DirectPlan, s: &mut Session<'_, '_>, setup: &Setup, che
     let experts = setup.plans[0].experts.experts as usize;
     let top_k = setup.plans[0].experts.routes as usize;
     let watched = Watched::routed_with_peaks(checkpoint, setup.plans[0].weight_format(), LAYERS, experts, top_k, names.hidden_stride);
-    LaneTaps::bind(plan, &Rows { at, buf: s.buf, top_k }, watched, s.s, verified)
+    let steer = s.steer.as_ref().map(|st| (st.arena.layer, st.buf, st.arena.input));
+    LaneTaps::bind(plan, &Rows { at, buf: s.buf, top_k, steer }, watched, s.s, verified)
 }
 
 #[cfg(test)]
@@ -214,8 +233,8 @@ mod tests {
             let spec = spec(fp8);
             let rows = widest(lanes, drafter.is_some()).unwrap();
             let taps = DirectPlan::planned_lanes(tap_model(&spec), ctx, Watching { count: lanes, rows }, true, true, true).unwrap();
-            let (widths, plan, memory) = plans(&spec, lanes, ctx, false, 1, drafter, Some(&taps), None).unwrap();
-            let (_, _, without) = plans(&spec, lanes, ctx, false, 1, drafter, None, None).unwrap();
+            let (widths, plan, memory) = plans(&spec, lanes, ctx, false, 1, drafter, Some(&taps), None, false).unwrap();
+            let (_, _, without) = plans(&spec, lanes, ctx, false, 1, drafter, None, None, false).unwrap();
             let nic = |m: &Memory| m.report.part_bytes("NIC");
             assert_eq!((nic(&memory), nic(&without)), (taps.hbm_bytes(), 0), "the plan counts the readers, and none where there are none");
             let one = &widths[0].layout;

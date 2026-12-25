@@ -112,13 +112,13 @@ export function UnavailableCard({ feature, why, lead = 'Not available for this m
 }
 
 // The column beside the chat that holds the panels.
-export function InsightPanel({ weights, weightKey, weightsBusy, weightsError, onWeights, onRefresh, offered, radar, mind, mindInfo, live, none, passage, onPick, probe, onProbe, themeKey, steer, steerInfo, onSteer, steerBusy, steerError, steerMap, onSteerMap }) {
+export function InsightPanel({ weights, weightKey, weightsBusy, weightsError, onWeights, onRefresh, offered, radar, mind, mindInfo, live, running, none, passage, onPick, probe, onProbe, themeKey, steer, steerInfo, onSteer, chatSteer, onChatSteer, steerBusy, steerError, steerMap, onSteerMap }) {
   return html`<aside class=${cx('insight', live && 'is-live')} aria-label="Model insights">
     ${none ? html`<${UnavailableCard} feature="This reply" lead="Some steps gave no readout" why=${none} />` : null}
     ${offered.radar ? html`<${RadarPanel} radar=${radar} live=${live} passage=${passage} onPick=${onPick} themeKey=${themeKey} />` : null}
     ${offered.mind || mindInfo ? html`<${MindPanel} mind=${mind} info=${mindInfo || offered.mind} live=${live} picked=${probe} onProbe=${onProbe} />` : null}
     ${weights ? html`<${WeightCard} key=${weightKey} info=${weights} busy=${weightsBusy} error=${weightsError} onSet=${onWeights} onRefresh=${onRefresh} />` : null}
-    ${offered.steer || steerInfo ? html`<${SteerCards} offered=${offered.steer} info=${steerInfo || offered.steer} st=${steer} live=${live} onSet=${onSteer} busy=${steerBusy} error=${steerError} view=${steerMap} onView=${onSteerMap} themeKey=${themeKey} />` : null}
+    ${offered.steer || steerInfo ? html`<${SteerCards} offered=${offered.steer} info=${steerInfo || offered.steer} st=${steer} live=${live} running=${running} onSet=${onSteer} chatSteer=${chatSteer} onChatSteer=${onChatSteer} busy=${steerBusy} error=${steerError} view=${steerMap} onView=${onSteerMap} themeKey=${themeKey} />` : null}
     ${(offered.unavailable || []).map((u) => html`<${UnavailableCard} key=${u.feature} feature=${u.feature} why=${u.why} />`)}
   </aside>`;
 }

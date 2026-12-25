@@ -10,6 +10,8 @@ import urllib.request
 from pathlib import Path
 
 
+# The day every request names: a template that writes the date (Muse Glimmer's) then gives the same prompt on every day.
+DAY = "2026-12-24"
 CAPACITY = 1_048_576
 LENGTHS = (4096, 131072, 524288, CAPACITY)
 DEPTHS = (0, 25, 50, 75, 100)
@@ -60,6 +62,7 @@ def fixture(base, model, length, depth, thinking):
     request = {
         "model": model,
         "messages": [{"role": "user", "content": ""}],
+        "chat_template_kwargs": {"current_date": DAY},
         "reasoning_effort": "low" if thinking else "none",
         "temperature": 0,
         "max_tokens": budget,

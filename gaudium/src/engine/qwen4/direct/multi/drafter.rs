@@ -5,7 +5,7 @@ use super::super::draft::{self, DraftPlan, Geometry, Layout, Seat};
 use super::*;
 use crate::engine::{qwen3::spec::dflash2::DFlash2Cfg, ModelSpec};
 use g2cf_exec::tpc::{
-    Element::Bf16,
+    Element::{Bf16, I32},
     Operand::{Input, Output},
 };
 const NV: u64 = 98304;
@@ -76,6 +76,39 @@ fn taps_program(t: u64) -> Result<Program> {
         _ => return Err("unsupported tap width".into()),
     })
 }
+/// The taps of rows whose drafter reads them later ([`Mode::Kept`]).
+const KEEP: &str = "direct_q4_taps_keep_gaudi2.o";
+const KEEP_PIN: &str = "05624ca44406b89c48b64090a055dd2720334a28202aab9fab74ff61cc999ea0abf91075e2d17161b326d885ae71af4c";
+/// Rows of a lane that can wait for its drafter: as many as its widest pass reads.
+pub(super) const KEPT: u64 = 64;
+/// Bytes of the taps of those rows.
+pub(super) const KEPT_BYTES: u64 = 5 * 4096 * KEPT;
+/// Behind a step of one row of each of `t` lanes, or of one lane that writes alone.
+fn keep_program(t: u64) -> Result<Program> {
+    macro_rules! fixed {
+        ($t:literal) => {
+            abi::program!(KEEP, KEEP_PIN, abi::grid([16, 1], 1), [$t, 64],
+                Input(Bf16) => [8192, $t],
+                Input(Bf16) => [8192, $t],
+                Input(Bf16) => [8192, $t],
+                Input(Bf16) => [8192, $t],
+                Input(Bf16) => [8192, $t],
+                Input(I32) => [$t],
+                Output(Bf16) => [2048, 5 * 64 * $t],
+            )
+        };
+    }
+    Ok(match t {
+        1 => fixed!(1),
+        2 => fixed!(2),
+        4 => fixed!(4),
+        8 => fixed!(8),
+        16 => fixed!(16),
+        32 => fixed!(32),
+        64 => fixed!(64),
+        _ => return Err(format!("no step of {t} lanes keeps rows for their drafters").into()),
+    })
+}
 #[derive(Clone, Copy)]
 pub(super) struct Carve {
     pub weights: Span,
@@ -113,13 +146,22 @@ impl Slice<'_> {
 }
 struct Connected<'a> {
     b: draft::Bindings<'a>,
-    taps: Work,
+    /// (`None`: the taps are in place)
+    taps: Option<Work>,
 }
 fn exact(s: Span, n: u64) -> Result<Span> {
     if s.bytes() != n || !s.address().is_multiple_of(CACHE_LINE) {
         return Err(format!("expected {n} bytes on own line, got {s:?}").into());
     }
     Ok(s)
+}
+/// The tensor `name` of a step, which lies in one place on either side of its states.
+fn fixed(step: &RowsBindings<'_>, name: &str) -> Result<Span> {
+    let x = step.tensor(name, false)?;
+    if x != step.tensor(name, true)? {
+        return Err(format!("unexpected parity {name}").into());
+    }
+    Ok(x)
 }
 // TODO(rusty-bends-overhaul): two verifier parities expose the same read-only
 // rows. No part of the drafter's writable slab overlaps the target arenas.
@@ -128,18 +170,13 @@ fn connect<'a>(
     verify: &RowsBindings<'_>,
     wide: Option<Slice<'_>>,
     mem: Carve,
+    mode: Mode,
 ) -> Result<Connected<'a>> {
     let t = plan.geometry.rows;
     let mut handoff = BTreeMap::new();
-    let get = |name: &str| -> Result<Span> {
-        let x = verify.tensor(name, false)?;
-        if x != verify.tensor(name, true)? {
-            return Err(format!("unexpected parity {name}").into());
-        }
-        Ok(x)
-    };
+    let get = |name: &str| fixed(verify, name);
     let mut args = vec![];
-    for l in LAYERS_OF_INTEREST {
+    for l in LAYERS_OF_INTEREST.into_iter().filter(|_| mode != Mode::Kept) {
         let name = format!("L{l}_R_out");
         let src = match wide {
             None => get(&name)?,
@@ -159,7 +196,7 @@ fn connect<'a>(
         args.push(Tensor::dense(target, &[2048, t as u32])?);
         handoff.insert(format!("df_tap_{i}"), target);
     }
-    let taps = Work::kernel(taps_program(t)?, args)?;
+    let taps = if mode == Mode::Kept { None } else { Some(Work::kernel(taps_program(t)?, args)?) };
     for (name, &n) in plan.inputs.iter().chain(&plan.shared) {
         if handoff.contains_key(name) {
             continue;
@@ -183,6 +220,8 @@ fn connect<'a>(
 pub(super) enum Mode {
     Taps,
     Context,
+    /// The context of rows whose taps wait where [`Carve::taps`] is.
+    Kept,
     Full,
 }
 struct Step {
@@ -231,18 +270,19 @@ impl Step {
     // TODO(rusty-bends-overhaul): every visible level completes after every
     // predecessor. A shortened prefix must still publish all five K/V planes.
     fn lower(plan: &DraftPlan, lanes: Vec<Connected<'_>>, taps: Span, mode: Mode) -> Result<Self> {
-        let (copies, lanes): (Vec<Work>, Vec<draft::Bindings<'_>>) = lanes.into_iter().map(|c| (c.taps, c.b)).unzip();
-        let mut ops: Vec<_> = copies.into_iter().map(|w| (w, vec![])).collect();
+        let (copies, lanes): (Vec<Option<Work>>, Vec<draft::Bindings<'_>>) = lanes.into_iter().map(|c| (c.taps, c.b)).unzip();
+        let mut ops: Vec<_> = copies.into_iter().flatten().map(|w| (w, vec![])).collect();
         let mut before = 0..ops.len();
         let mut caches = 0;
         let mut nodes = 0;
         let mut seen = BTreeSet::new();
+        let context = matches!(mode, Mode::Context | Mode::Kept);
         if mode != Mode::Taps {
             draft::ops::section(plan)?;
             for layer in &plan.levels {
                 let start = ops.len();
                 for node in layer {
-                    if mode == Mode::Context && !node.starts_with("ctx_") {
+                    if context && !node.starts_with("ctx_") {
                         continue;
                     }
                     if !seen.insert(node.as_str()) {
@@ -281,7 +321,7 @@ impl Step {
                     before = start..ops.len();
                 }
             }
-            let count = if mode == Mode::Context {
+            let count = if context {
                 18
             } else {
                 plan.kernels.len() + plan.products.len()
@@ -311,6 +351,12 @@ impl Step {
 #[derive(Default)]
 pub(super) struct Images(BTreeMap<&'static str, Vec<u8>>);
 impl Images {
+    /// The kernel that keeps rows for drafters that read them later.
+    pub(super) fn keeper(&mut self, pins: &Path) -> Result<()> {
+        self.0.insert(KEEP, experts::object(pins, KEEP)?);
+        self.check(&keep_program(1)?)?;
+        Ok(())
+    }
     fn check(&self, p: &Program) -> Result<Authenticated<'_>> {
         let bytes = self
             .0
@@ -349,7 +395,7 @@ impl Images {
             taps: a.persistent(5 * tap_bytes(v.rows), CACHE_LINE)?,
             seat: Seat::ALONE,
         };
-        let step = Step::lower(p, vec![connect(p, &target, slice, mem)?], mem.taps, mode)?;
+        let step = Step::lower(p, vec![connect(p, &target, slice, mem, mode)?], mem.taps, mode)?;
         step.prove(self, pins)?;
         Ok(())
     }
@@ -368,7 +414,7 @@ pub(super) type Drafting<'a> = (&'a RowsBindings<'a>, Option<Slice<'a>>, Carve);
 const WAITS: usize = 64;
 fn step(p: &DraftPlan, lanes: &[Drafting<'_>], mode: Mode) -> Result<Step> {
     let taps = lanes.first().ok_or("a drafter of no lane")?.2.taps;
-    let lanes = lanes.iter().map(|&(verify, wide, mem)| connect(p, verify, wide, mem)).collect::<Result<_>>()?;
+    let lanes = lanes.iter().map(|&(verify, wide, mem)| connect(p, verify, wide, mem, mode)).collect::<Result<_>>()?;
     Step::lower(p, lanes, taps, mode)
 }
 /// Whether one program holds the drafters of `lanes`. Each of its operations waits for all of the
@@ -385,7 +431,28 @@ pub(super) fn prepare(
     lanes: &[Drafting<'_>],
     mode: Mode,
 ) -> Result<ProgramSet> {
-    let step = step(p, lanes, mode)?;
+    load(s, images, handles, step(p, lanes, mode)?)
+}
+/// What keeps the taps of `step`, which has one row of each of its lanes: the row of lane `i` at the place
+/// that word `i` of `at` names, among those of all lanes in `kept` ([`KEPT_BYTES`] each).
+fn keeper(step: &RowsBindings<'_>, at: Span, kept: Span) -> Result<Step> {
+    let t = step.plan.rows;
+    let mut args = vec![];
+    for l in LAYERS_OF_INTEREST {
+        let src = exact(fixed(step, &format!("L{l}_R_out"))?, 4 * tap_bytes(t))?;
+        if [at, kept].iter().any(|m| m.overlaps(src)) {
+            return Err("kept rows overlap the step's".into());
+        }
+        args.push(Tensor::dense(src, &[8192, t as u32])?);
+    }
+    args.push(Tensor::dense(at, &[t as u32])?);
+    args.push(Tensor::dense(exact(kept, t * KEPT_BYTES)?, &[2048, (5 * KEPT * t) as u32])?);
+    Ok(Step { ops: vec![(Work::kernel(keep_program(t)?, args)?, vec![])], stock: 0 })
+}
+pub(super) fn prepare_keeper(s: &mut DagSession, images: &Images, handles: &mut Handles, step: &RowsBindings<'_>, at: Span, kept: Span) -> Result<ProgramSet> {
+    load(s, images, handles, keeper(step, at, kept)?)
+}
+fn load(s: &mut DagSession, images: &Images, handles: &mut Handles, step: Step) -> Result<ProgramSet> {
     let stock = step.stock;
     for (op, _) in &step.ops {
         if let Work::Kernel(p, _, _) = op {
@@ -433,7 +500,7 @@ pub(super) fn buffers(
     wide: Option<Slice<'_>>,
     mem: Carve,
 ) -> Result<BTreeMap<String, Span>> {
-    let b = connect(p, v, wide, mem)?.b;
+    let b = connect(p, v, wide, mem, Mode::Full)?.b;
     let mut out = BTreeMap::new();
     for n in p
         .inputs
@@ -487,4 +554,67 @@ fn published_widths_bind_and_authenticate_taps_context_and_readout() -> Result<(
         images.audit(&plan, &target, None, Mode::Full, &dir)?;
     }
     Ok(())
+}
+/// Rows that waited go through the same operations as those of a prompt tile, but for the taps, which are in
+/// place: a lane's pass reads its own places and writes its own rings. What keeps the rows writes the places
+/// and nothing else.
+#[cfg(test)]
+#[test]
+fn a_drafter_reads_the_rows_kept_for_its_lane() -> Result<()> {
+    use crate::engine::qwen4::direct::planner::Parts;
+    let (spec, ctx) = (crate::engine::qwen4::tests::spec_35b(), crate::engine::qwen3::KV_CHUNK);
+    let mut cfg = crate::engine::qwen4::tests::drafter_cfg();
+    cfg.nvd = NV;
+    cfg.plan_context(ctx, 64, true);
+    let tile = RowsPlan::build_ctx_capped(&spec, KEPT, ctx, 64)?;
+    let (one, net) = (&tile.layout, DraftPlan::build(&spec, &cfg, Geometry { rows: KEPT, lmax: ctx })?);
+    let within = |all: Span, r: &std::ops::Range<u64>| all.address() <= r.start && r.end <= all.address() + all.bytes();
+    for lanes in [2u64, 16, 64] {
+        let shared = RowsPlan::build_shared_ctx(&spec, [lanes; 2], 1, ctx, one)?;
+        let alone = RowsPlan::build_ctx_capped(&spec, 1, ctx, 64)?;
+        // (addresses alone: 64 lanes need more than a card has)
+        let mut arena = Arena::hbm(0x1001_6000_0000_0000, 1 << 40)?;
+        let mut span = |bytes| arena.persistent(bytes, CACHE_LINE);
+        let all = span(one.bytes() + lanes * one.own_bytes())?;
+        let (model, own) = (all.subspan(0, one.bytes())?, all.subspan(one.bytes(), lanes * one.own_bytes())?);
+        let scratch = span(tile.scratch_bytes.max(shared.scratch_bytes).max(alone.scratch_bytes))?;
+        let [weights, whole, places, words] = [net.storage.weights, net.scratch_bytes(Layout::Whole), lanes * KEPT_BYTES, 4 * lanes].map(&mut span);
+        let (weights, whole, places, words) = (weights?, whole?, places?, words?);
+        let target = tile.bind(model, scratch)?;
+        for lane in 0..lanes {
+            let taps = places.subspan(lane * KEPT_BYTES, KEPT_BYTES)?;
+            let mem = Carve { weights, own: span(net.storage.own())?, whole, taps, seat: Seat::ALONE };
+            let [kept, read] = [Mode::Kept, Mode::Context].map(|mode| step(&net, &[(&target, None, mem)], mode));
+            let (kept, read) = (kept?, read?);
+            assert_eq!((kept.ops.len() + 1, kept.stock), (read.ops.len(), read.stock));
+            let mut seen = 0;
+            for (i, (work, after)) in kept.ops.iter().enumerate() {
+                assert!(after.iter().all(|&j| j < i));
+                let [reads, writes] = work.operands();
+                assert!(writes.iter().all(|w| within(mem.own, w) || within(whole, w)));
+                assert!(reads.iter().all(|r| !within(places, r) || within(taps, r)));
+                seen += reads.iter().filter(|r| within(taps, r)).count();
+            }
+            assert!(seen > 0);
+            // (behind its own step, which every lane has in the same scratch)
+            let word = words.subspan(0, 4)?;
+            let [_, writes] = keeper(&alone.bind_lane(model, own.subspan(lane * one.own_bytes(), one.own_bytes())?, scratch, None)?, word, taps)?.ops[0].0.operands();
+            assert!(matches!(&writes[..], [w] if within(taps, w)));
+        }
+        let bound = shared.bind_lanes(all, Parts::new(own, lanes, one.own_bytes())?, scratch)?;
+        let step = keeper(&bound, words, places)?;
+        let [reads, writes] = step.ops[0].0.operands();
+        assert!(matches!(&writes[..], [w] if within(places, w)) && reads.len() == 6);
+        assert!(keeper(&bound, bound.tensor("L19_R_out", false)?.subspan(0, 4 * lanes)?, places).is_err());
+    }
+    Ok(())
+}
+#[cfg(test)]
+#[test]
+#[ignore = "authenticates the release objects in GAUDIUM_KERNELS"]
+fn the_kernel_that_keeps_rows_is_the_pinned_one() -> Result<()> {
+    let dir = std::path::PathBuf::from(std::env::var("GAUDIUM_KERNELS")?);
+    let mut images = Images::default();
+    images.keeper(&dir)?;
+    [1, 2, 4, 8, 16, 32, 64].into_iter().try_for_each(|t| images.check(&keep_program(t)?).map(drop))
 }

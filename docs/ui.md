@@ -30,8 +30,15 @@ the card, then loading the new model, with the seconds), a load, a park, the car
 the new model's name replaces the old one as soon as its load starts. **Engine & Model** shows the engine state and its actions
 (load a model, release the card, hold the card while idle) and the model's description.
 
-Choose a model, quantization, backend and drafter. Changing one choice can update the others to
-keep a valid combination. No choice loads or changes anything; only the button does. The running model
+Choose a model and, for a Direct model, exactly what is loaded: the format of its weights, of the cache's keys and
+of its values, the drafter (or none) and the drafter's format. The server lists them; every format that Gaudium runs
+anywhere is always shown. A grey one says which of two things it is, and tells the reason when you tap it or open
+**Why are some greyed out?**: **Not built yet** is open work for this model, with its issue number, and **Not possible**
+does not apply to this model, has no file on this machine or does not fit the card. Choosing one part can change
+another (FP8 values need FP8 weights in some models); the screen says what changed with it. Below the choice stand
+what the format covers, the card memory the load needs and a note when no card run of this combination is on record.
+New formats restart the server and are kept until you choose others. They need the same access as **Add model**; without it, and
+for models of the old engine, the screen shows what is loaded and lets you pick among the entries the server has. No choice loads or changes anything; only the button does. The running model
 remains visible above your selection. Clicking outside,
 pressing Escape or closing with unapplied changes asks whether to keep editing or discard the changes.
 
@@ -41,7 +48,8 @@ request, another program, or the server's start. **Load … next** waits for tha
 When the selected settings are what runs, the button says **Running now**.
 
 If the server is away (a restart, a proxy's 502, 503 or 504, a lost connection), the page says that it is not
-reachable, keeps your choices, tries again by itself and goes on when it is back. **Stop waiting** ends that.
+reachable, keeps your choices, tries again by itself and goes on when it is back. **Stop waiting** ends that. A server that stops can take
+minutes, because its worker closes the card first: the page then says what it waits for, in the words of `GET /health`.
 
 **Context size** has a slider and a field that takes any size (`131072`, `128k`, `1m`) up to the
 model's own maximum. The size this entry is set to and the model's maximum stand below it as two numbers, also
@@ -114,12 +122,29 @@ At temperature 0 the sampled-only method is not offered. Picking a greedy-only m
 A saved choice the loaded model does not run is treated as `default` while that model is loaded and comes
 back when a model that runs it is loaded.
 
-### 3.2 Thinking and effort
+### 3.2 Thinking, effort, and steering
 
 **Thinking** turns the model's reasoning on or off (`chat_template_kwargs`); with it on, the effort picker
 lists the template's reasoning-effort levels (`/props` `chat_template_caps`). Earlier turns' reasoning is
 sent back by default (setting `sendReasoning`), so the template renders the history as the model wrote it
 and the engine can reuse the prompt's rows.
+
+**The date.** Every request of a chat names a day (`gaudium_date`, `server.md` 3), for a model whose
+template writes the date into the prompt: the browser's local day when the chat's first message was sent. The
+chat keeps that day over midnight and in another time zone, so its prompt still begins with what the engine
+kept. After 12 hours without a message the next one (also a regenerated or edited one, or a compaction) names
+the local day it is then, and the chat keeps that one. The chat is then read once from its start. An imported
+chat takes the present day with its next message.
+
+**Steering** appears beside Thinking whenever the server runs `--steer`, even when the insights column is
+hidden. For every model whose `/props` reports `insight.steer.enabled` and `apply.wired`, steering
+(`enabled`, `mode`, and strength `alpha`) is kept per chat — starting from the server's mode and strength
+with steering **off by default** — and sent with each request as `gaudium_steer`, requiring no admin key
+and never affecting other chats or API clients. Mode and strength stay in the Dimmer card and edit this
+chat's copy (with no `POST /gaudium/patch` calls from the chat page); changes made while a reply is
+running take effect from the next message. For a model without a patch or on a read-only engine, the
+switch is shown disabled with the server's reason and `gaudium_steer` is never sent (including after
+switching models mid-chat); on a server started without `--steer` the switch is not shown.
 
 ### 3.3 Attachments
 
@@ -184,9 +209,11 @@ setting `insight`: `context-radar.md`, `mind-reader.md`, `steering.md`) and draw
 (`gaudium_ghost`, setting `ghost`: `ghost-drafts.md`), the drafts of each speculative step in grey ahead of
 the reply.
 
-With a steering patch (`--steer`) the same column holds the Dimmer: the live control (on or off, Auto or
-Manual, the dose; each change is a `POST /gaudium/patch`), the reply's verdict, a layer-by-token map with
-three views and the tokens shaded by their reading. `steering.md` says how each number is made.
+With a steering patch (`--steer`) the same column holds the Dimmer: the on/off switch (synced with the
+composer's **Steering** switch), Auto or Manual mode, and the dose slider — all per chat when
+`apply.wired` is true (sent via `gaudium_steer`, no `POST /gaudium/patch`; changes during a reply take
+effect from the next message) — plus the reply's verdict, a layer-by-token map with three views and the
+tokens shaded by their reading. `steering.md` says how each number is made.
 
 ## 9. Interactive interfaces (A2UI)
 

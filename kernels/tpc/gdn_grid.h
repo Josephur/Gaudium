@@ -41,7 +41,8 @@ static inline float128 grid_products(float128 a, float64 b) {
 static inline float64 on_grid(float64 x) { const float64 c = GRID; return (x + c) - c; }
 // a shuffle that takes element e of each dual group into its every lane
 static inline uchar256 pat_of(int e) { const unsigned char b = (unsigned char)((e & 7) | ((e >> 3) << 5) | 0x80); const uchar256 r = b; return r; }
-#define ELEM(x, pat) ({ const float64 x_ = (x); v_f32_shuffle_b(x_, pat, 0, x_); })
+// (Without its last argument the shuffle would need its result in the register of x, and a copy of x for the next one.)
+#define ELEM(x, pat) ({ float64 any_; v_f32_shuffle_b((x), pat, 0, any_); })
 // lane l of x in every lane
 static inline float64 lane_of(float64 x, int l) {
     const uchar256 pat = pat_of(l & 15);

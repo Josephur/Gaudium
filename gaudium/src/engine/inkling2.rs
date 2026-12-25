@@ -51,6 +51,7 @@ use crate::core::inkling2::{
     final_states, hist_rows, msg_states, ring_slots, schedule, source_buffers_keep, wiring, IkApp,
     IkWire, IK_MAX_STATES,
 };
+use crate::engine::direct_pages::joint::{Attend, Heads, Numbers, PAGE};
 use crate::engine::qwen3::spec::{chain_accept, SpecConfig, SpecMethod};
 use crate::engine::{EngineConfig, GenParams, GenReport};
 use crate::json::{parse_json, JsonValue};
@@ -319,6 +320,9 @@ pub struct IkDims {
     /// Every graph runs the experts as one routed pass over expanded banks (the Direct backend),
     /// whatever its rows.
     pub pieced: bool,
+    /// The most rows times K/V chunks the global attention of a prompt tile computes at once; a tile with
+    /// more does it in two halves ([`IkDims::halved`]).
+    pub attend: u64,
     /// The expanded banks hold FP8 codes with a scale a column (`--precision hybrid-moe-fp8` of the
     /// Direct backend).
     pub fp8_banks: bool,
@@ -398,6 +402,7 @@ impl IkDims {
             routed: spec.moe_routed,
             layer_fmt: vec![packer::IkExpertFmt::W8; spec.n_layers as usize],
             pieced: false,
+            attend: u64::MAX,
             fp8_banks: false,
             fp8: false,
             kv_fp8: false,
@@ -441,6 +446,12 @@ impl IkDims {
         experts.map(|e| e.coded(self.fp8_banks)).ok_or_else(|| {
             format!("{} experts of {} x {} with {} routes a row have no Direct pass", self.ne, self.hid, self.ef, self.ek)
         })
+    }
+
+    /// Whether a prompt tile of `t` rows that reads `nch` chunks computes its global attention in halves.
+    // TODO(rusty-bends-overhaul): a tile in halves has an even number of rows.
+    pub(crate) fn halved(&self, t: u64, nch: u64) -> bool {
+        t > 1 && t % 2 == 0 && t.saturating_mul(nch) > self.attend
     }
 
     /// As the Direct backend runs the model: [`IkDims::pieced`].
@@ -796,6 +807,8 @@ struct IkIo<'a> {
     msg: Option<([TensorId; 4], TensorId, TensorId)>,
     /// The position of the first row of every lane; the rows are the lanes' in equal parts.
     cursors: &'a [TensorId],
+    /// The position of the first row of the second half, for the attention of one stream in halves.
+    second_half: Option<TensorId>,
     tau: TensorId,
     /// A routed application runs its experts in the dense form (`ik_dense_prefill`).
     dense_experts: bool,
@@ -897,13 +910,79 @@ fn append_ik_attention(
     nch: u64,
     lanes: usize,
 ) -> Result<TensorId, String> {
+    let seen = append_ik_scores(gb, d, l, [a, a], qx, Some([kx, vx]), cursor, tau, sliding, t, nch)?;
+    let core = ik_lane_part(gb, lanes, &format!("{a}core"), SynDataType::Bf16, &[ik_heads_width(d.nh), t]);
+    append_ik_combine(gb, d, a, seen, [qx, sink], core, if sliding { 1 } else { nch });
+    Ok(core)
+}
+
+/// [`append_ik_attention`] in two halves of the rows, the second of which starts at `cursors[1]`: the keys and
+/// values of all rows are stored before the first, and both use the same bytes for their scores and
+/// probabilities, which are then half as large. A row sees the keys up to its own position alone, so the
+/// halves have the values of the whole.
+// TODO(rusty-bends-overhaul): every row is in one half, at the position cursors[0] + its row, and no half
+// reads a score or probability of the other.
+#[allow(clippy::too_many_arguments)]
+fn append_ik_attention_halved(
+    gb: &mut GraphBuilder,
+    d: &IkDims,
+    l: &str,
+    a: &str,
+    [qx, sink, kx, vx]: [TensorId; 4],
+    cursors: [TensorId; 2],
+    tau: TensorId,
+    t: u64,
+    nch: u64,
+) -> Result<TensorId, String> {
+    let (bf, own, width) = (SynDataType::Bf16, t / 2, ik_heads_width(d.nh));
+    let qs = ik_lane_rows(gb, qx, bf, d.qw, own, 2, &format!("{a}qx"));
+    let sinks = match d.sink_off {
+        Some(_) => qs.clone(),
+        None => ik_lane_rows(gb, sink, bf, d.nh, own, 2, &format!("{a}sink")),
+    };
+    let names = [0, 1].map(|j| format!("{a}half{j}_"));
+    let mut seen = Vec::with_capacity(2);
+    for j in 0..2 {
+        let store = (j == 0).then_some([kx, vx]);
+        seen.push(append_ik_scores(gb, d, l, [a, &names[j]], qs[j], store, cursors[j], tau, false, own, nch)?);
+    }
+    // (behind both, for the program that reads the rows together has to write all of them)
+    let mut cores = Vec::with_capacity(2);
+    for j in 0..2 {
+        let core = gb.add_intermediate(format!("{}core", names[j]), bf, &[width, own]);
+        append_ik_combine(gb, d, &names[j], seen[j], [qs[j], sinks[j]], core, nch);
+        cores.push(core);
+    }
+    Ok(ik_lanes_joined(gb, &cores, bf, width, t, &format!("{a}core")))
+}
+
+/// The attention of `t` rows up to the sums over the values and the softmax's statistics. `store`: the
+/// projected keys and values of the tile, if they still have to go into the caches. What only one part of a
+/// tile needs is named by the second prefix, what the parts have in turn and the caches by the first.
+#[allow(clippy::too_many_arguments)]
+fn append_ik_scores(
+    gb: &mut GraphBuilder,
+    d: &IkDims,
+    l: &str,
+    [a, own]: [&str; 2],
+    qx: TensorId,
+    store: Option<[TensorId; 2]>,
+    cursor: TensorId,
+    tau: TensorId,
+    sliding: bool,
+    t: u64,
+    nch: u64,
+) -> Result<[TensorId; 2], String> {
     let (f32t, bf) = (SynDataType::Float, SynDataType::Bf16);
     // the projected rows by position, for the short convolutions
     let kvw = 128 * d.nkv;
-    let kraw = gb.get_or_add_persistent_tensor(format!("{a}kraw"), bf, &[kvw, d.hist]);
-    let vraw = gb.get_or_add_persistent_tensor(format!("{a}vraw"), bf, &[kvw, d.hist]);
-    gb.add_node("gaudium_ik_save", format!("{a}save_k"), &[kx, cursor], &[kraw], &u32_params(&[0]));
-    gb.add_node("gaudium_ik_save", format!("{a}save_v"), &[vx, cursor], &[vraw], &u32_params(&[0]));
+    let raw = store.map(|[kx, vx]| {
+        let kraw = gb.get_or_add_persistent_tensor(format!("{a}kraw"), bf, &[kvw, d.hist]);
+        let vraw = gb.get_or_add_persistent_tensor(format!("{a}vraw"), bf, &[kvw, d.hist]);
+        gb.add_node("gaudium_ik_save", format!("{a}save_k"), &[kx, cursor], &[kraw], &u32_params(&[0]));
+        gb.add_node("gaudium_ik_save", format!("{a}save_v"), &[vx, cursor], &[vraw], &u32_params(&[0]));
+        [kraw, vraw, kx, vx]
+    });
 
     // queries and relative states
     let kv_dt = if d.kv_fp8 { SynDataType::Fp8_143 } else { bf };
@@ -914,8 +993,8 @@ fn append_ik_attention(
     let qsc = gb.get_or_add_persistent_tensor(format!("{l}qsc"), f32t, &[128, d.nh]);
     let rsc = gb.get_or_add_persistent_tensor(format!("{l}rsc"), f32t, &[128, ng]);
     // (a Direct product takes the same queries for every chunk of keys)
-    let qb = gb.add_persistent_tensor(format!("{a}qb"), kv_dt, &[128, r, if d.pieced { d.nkv } else { b }]);
-    let rs = gb.add_persistent_tensor(format!("{a}rs"), bf, &[128, ng * t]);
+    let qb = gb.get_or_add_persistent_tensor(format!("{a}qb"), kv_dt, &[128, r, if d.pieced { d.nkv } else { b }]);
+    let rs = gb.get_or_add_persistent_tensor(format!("{a}rs"), bf, &[128, ng * t]);
     let mut qprep_params = vec![
         0,
         d.nkv as u32,
@@ -929,7 +1008,7 @@ fn append_ik_attention(
     }
     gb.add_node(
         "gaudium_ik_qprep",
-        format!("{a}qprep"),
+        format!("{own}qprep"),
         &[qx, qsc, rsc, tau, cursor],
         &[qb, rs],
         &u32_params(&qprep_params),
@@ -938,58 +1017,61 @@ fn append_ik_attention(
     // keys and values into the ring / cache
     let (kk, vk) = if sliding { ("kring", "vring") } else { ("kcache", "vcache") };
     let kc = gb.get_or_add_persistent_tensor(format!("{a}{kk}"), kv_dt, &[128, c, b]);
-    let vc = gb.get_or_add_persistent_tensor(format!("{a}{vk}"), kv_dt, &[128, c, b]);
-    let kcw = gb.get_or_add_persistent_tensor(format!("{l}kcw"), f32t, &[kvw, d.taps]);
-    let vcw = gb.get_or_add_persistent_tensor(format!("{l}vcw"), f32t, &[kvw, d.taps]);
-    let isd_kv = if sliding {
-        ((d.taps + 1) as f32).powf(-0.5)
-    } else {
-        ((2 * d.taps + 1) as f32).powf(-0.5)
-    };
-    let mut kvprep_params = vec![
-        0,
-        u32::from(sliding),
-        u32::from(!sliding),
-        kvw as u32,
-        f32_bits(isd_kv),
-        f32_bits(d.qk_clip),
-    ];
-    if d.kv_fp8 {
-        kvprep_params.push(f32_bits(d.kv_k_mul));
-        kvprep_params.push(f32_bits(d.kv_v_mul));
+    let vc_dims = if d.pieced { [kvw, c, nchx] } else { [128, c, b] };
+    let vc = gb.get_or_add_persistent_tensor(format!("{a}{vk}"), kv_dt, &vc_dims);
+    if let Some([kraw, vraw, kx, vx]) = raw {
+        let kcw = gb.get_or_add_persistent_tensor(format!("{l}kcw"), f32t, &[kvw, d.taps]);
+        let vcw = gb.get_or_add_persistent_tensor(format!("{l}vcw"), f32t, &[kvw, d.taps]);
+        let isd_kv = if sliding {
+            ((d.taps + 1) as f32).powf(-0.5)
+        } else {
+            ((2 * d.taps + 1) as f32).powf(-0.5)
+        };
+        let mut kvprep_params = vec![
+            0,
+            u32::from(sliding),
+            u32::from(!sliding),
+            kvw as u32,
+            f32_bits(isd_kv),
+            f32_bits(d.qk_clip),
+        ];
+        if d.kv_fp8 {
+            kvprep_params.push(f32_bits(d.kv_k_mul));
+            kvprep_params.push(f32_bits(d.kv_v_mul));
+        }
+        gb.add_node(
+            "gaudium_ik_kvprep",
+            format!("{a}kvprep"),
+            &[kraw, vraw, kx, vx, kcw, vcw, cursor],
+            &[kc, vc],
+            &u32_params(&kvprep_params),
+        );
+        // the node writes some rows of the ring or cache: kept from the compiler's persistent-output
+        // reuse, in BF16 as in FP8
+        gb.mark_kept(kc);
+        gb.mark_kept(vc);
     }
-    gb.add_node(
-        "gaudium_ik_kvprep",
-        format!("{a}kvprep"),
-        &[kraw, vraw, kx, vx, kcw, vcw, cursor],
-        &[kc, vc],
-        &u32_params(&kvprep_params),
-    );
-    // the node writes some rows of the ring or cache: kept from the compiler's persistent-output
-    // reuse, in BF16 as in FP8
-    gb.mark_kept(kc);
-    gb.mark_kept(vc);
 
     // relative-position bias of every head against the backward distance (reversed, padded)
-    let rs3 = ik_view(gb, rs, &format!("{a}rs3"), bf, &[128, ng * t, 1]);
+    let rs3 = ik_view(gb, rs, &format!("{own}rs3"), bf, &[128, ng * t, 1]);
     let bias = if d.pieced {
         // one product per four heads
         let proj = gb.get_or_add_persistent_tensor(format!("{l}PROJ"), bf, &[128, 4 * d.bw, 2]);
-        let bias = gb.add_persistent_tensor(format!("{a}bias3"), f32t, &[4 * d.bw, ng * t, 2]);
-        gb.op_batch_gemm(format!("{a}bias_gemm"), rs3, proj, bias, false, true);
+        let bias = gb.get_or_add_persistent_tensor(format!("{a}bias3"), f32t, &[4 * d.bw, ng * t, 2]);
+        gb.op_batch_gemm(format!("{own}bias_gemm"), rs3, proj, bias, false, true);
         bias
     } else {
         let proj = gb.get_or_add_persistent_tensor(format!("{l}PROJ"), bf, &[128, 8 * d.bw, 1]);
-        let bias3 = gb.add_persistent_tensor(format!("{a}bias3"), f32t, &[8 * d.bw, ng * t, 1]);
-        gb.op_batch_gemm(format!("{a}bias_gemm"), rs3, proj, bias3, false, true);
-        ik_view(gb, bias3, &format!("{a}bias"), f32t, &[8 * d.bw, ng * t])
+        let bias3 = gb.get_or_add_persistent_tensor(format!("{a}bias3"), f32t, &[8 * d.bw, ng * t, 1]);
+        gb.op_batch_gemm(format!("{own}bias_gemm"), rs3, proj, bias3, false, true);
+        ik_view(gb, bias3, &format!("{own}bias"), f32t, &[8 * d.bw, ng * t])
     };
 
     // scores, softmax numerator, values
-    let scores = gb.add_persistent_tensor(format!("{a}scores"), f32t, &[c, r, b]);
-    gb.op_batch_gemm(format!("{a}qk"), qb, kc, scores, false, true);
-    let pm = gb.add_persistent_tensor(format!("{a}P"), kv_dt, &[c, r, b]);
-    let stats = gb.add_persistent_tensor(format!("{a}stats"), f32t, &[64, 2, r, b]);
+    let scores = gb.get_or_add_persistent_tensor(format!("{a}scores"), f32t, &[c, r, b]);
+    gb.op_batch_gemm(format!("{own}qk"), qb, kc, scores, false, true);
+    let pm = gb.get_or_add_persistent_tensor(format!("{a}P"), kv_dt, &[c, r, b]);
+    let stats = gb.add_persistent_tensor(format!("{own}stats"), f32t, &[64, 2, r, b]);
     let score_scale = if d.kv_fp8 {
         let qmul = if sliding { d.kv_q_mul_s } else { d.kv_q_mul_g };
         128f32.powf(-0.5) / (qmul * d.kv_k_mul)
@@ -1011,14 +1093,23 @@ fn append_ik_attention(
     }
     gb.add_node(
         "gaudium_ik_softmax",
-        format!("{a}softmax"),
+        format!("{own}softmax"),
         &[scores, bias, cursor],
         &[pm, stats],
         &u32_params(&soft_params),
     );
-    let ao_part = gb.add_persistent_tensor(format!("{a}ao_part"), f32t, &[128, r, b]);
-    gb.op_batch_gemm(format!("{a}pv"), pm, vc, ao_part, false, false);
-    let core = ik_lane_part(gb, lanes, &format!("{a}core"), bf, &[ik_heads_width(d.nh), t]);
+    let ao_part = if d.pieced {
+        append_ik_values(gb, value_rows(d.nkv, d.gq), [&format!("{own}pv"), &format!("{own}ao_part")], [pm, vc], t, b)?
+    } else {
+        let ao_part = gb.add_persistent_tensor(format!("{own}ao_part"), f32t, &[128, r, b]);
+        gb.op_batch_gemm(format!("{own}pv"), pm, vc, ao_part, false, false);
+        ao_part
+    };
+    Ok([ao_part, stats])
+}
+
+/// The heads of the rows [`append_ik_scores`] left the sums and statistics of, over `nchx` pages.
+fn append_ik_combine(gb: &mut GraphBuilder, d: &IkDims, a: &str, [ao_part, stats]: [TensorId; 2], [qx, sink]: [TensorId; 2], core: TensorId, nchx: u64) {
     let mut comb_params = vec![nchx as u32, ik_gate_off(d.nh) as u32];
     comb_params.extend(d.sink_off.map(|o| o as u32));
     if d.kv_fp8 {
@@ -1031,7 +1122,23 @@ fn append_ik_attention(
         &[core],
         &u32_params(&comb_params),
     );
-    Ok(core)
+}
+
+/// The attention of `kv` K/V heads of `queries` query heads each over values as the Direct backend stores
+/// them: a row of a cache or ring holds all heads of a position, and the rows of a step share products.
+/// A program without experts is one completion window, which takes no looped products.
+pub(crate) fn value_rows(kv: u64, queries: u64) -> Attend {
+    Attend { heads: Heads { kv, queries, width: 128 }, numbers: Numbers::Bf16, single: true }
+}
+
+/// The products `names[0]` of the probabilities `p` of `t` tokens, of `b` heads and pages, with such values
+/// `v`, into `names[1]`: a row of a shared product is as wide as its heads, and holds something in its own
+/// head's place alone.
+fn append_ik_values(gb: &mut GraphBuilder, of: Attend, names: [&str; 2], [p, v]: [TensorId; 2], t: u64, b: u64) -> Result<TensorId, String> {
+    let rows = u32::try_from(t).map_err(|_| format!("{}: {t} rows", names[0]))?;
+    let y = gb.add_persistent_tensor(names[1], SynDataType::Float, &[128 * of.joint(rows), of.heads.queries * t, b]);
+    gb.add_node(IK_VALUES, names[0], &[p, v], &[y], &u32_params(&[rows]));
+    Ok(y)
 }
 
 /// Appends one layer application over `t` rows at positions `cursor + row`:
@@ -1145,7 +1252,11 @@ fn append_ik_app(
     let mut cores = Vec::with_capacity(lanes);
     for (j, &cursor) in io.cursors.iter().enumerate() {
         let a = &ik_lane_pfx(lanes, j, io.apfx);
-        cores.push(append_ik_attention(gb, d, l, a, [qx_s[j], sink_s[j], kx_s[j], vx_s[j]], cursor, io.tau, sliding, own, nch, lanes)?);
+        let rows = [qx_s[j], sink_s[j], kx_s[j], vx_s[j]];
+        cores.push(match io.second_half {
+            Some(second) if lanes == 1 && !sliding => append_ik_attention_halved(gb, d, l, a, rows, [cursor, second], io.tau, own, nch)?,
+            _ => append_ik_attention(gb, d, l, a, rows, cursor, io.tau, sliding, own, nch, lanes)?,
+        });
     }
     let core = ik_lanes_joined(gb, &cores, bf, ik_heads_width(d.nh), t, &format!("{a}core"));
     let attn = ik_attn_linear(gb, core, &format!("{l}W_o"), ik_heads_width(d.nh), hid, t, &format!("{a}attn"));
@@ -1419,6 +1530,8 @@ fn append_ik_pieced_experts(
 /// The routed pass's node and the banks it reads: every expert's gate-up and down matrix, BF16 or
 /// FP8 codes with their column scales (the bank's name and [`IK_BANK_SCALE`]).
 const IK_EXPERTS: &str = "gaudium_ik_experts";
+/// The value products of an application whose cache rows hold every head ([`IkDims::values`]).
+const IK_VALUES: &str = "gaudium_ik_values";
 const IK_BANK_GU: &str = "EW12";
 const IK_BANK_DN: &str = "EW3";
 const IK_BANK_SCALE: &str = "s";
@@ -1724,6 +1837,7 @@ fn try_build_step_graph_inner(
             states: four(&st, x_in),
             msg,
             cursors: &cursors,
+            second_half: None,
             tau,
             // a step (decode, verify) runs few rows: the routed kernels
             dense_experts: false,
@@ -1755,6 +1869,9 @@ pub fn build_embed_graph(d: &IkDims, t: u64, elf_hashes: &[(String, String)]) ->
     gb
 }
 
+/// The first position of the second half of a prompt tile whose attention runs in halves.
+pub(crate) const SECOND_HALF: &str = "cursor_half";
+
 /// Fallible generic single-application prefill recipe builder (`try_*`).
 pub fn try_build_app_graph(
     d: &IkDims,
@@ -1783,6 +1900,7 @@ pub fn try_build_app_graph(
     let bf = SynDataType::Bf16;
     let x_in = gb.add_persistent_tensor("x_in", bf, &[d.hid, t]);
     let cursor = gb.add_persistent_tensor("cursor", SynDataType::Int32, &[1]);
+    let second_half = (!kind.sliding && d.halved(t, nch)).then(|| gb.add_persistent_tensor(SECOND_HALF, SynDataType::Int32, &[1]));
     let tau = gb.get_or_add_persistent_tensor("tau", SynDataType::Float, &[lmax]);
     let mut states = [x_in; 4];
     for (i, s) in states.iter_mut().enumerate() {
@@ -1804,6 +1922,7 @@ pub fn try_build_app_graph(
         states,
         msg,
         cursors: &[cursor],
+        second_half,
         tau,
         dense_experts,
     };
@@ -1919,7 +2038,7 @@ fn is_hist_name(name: &str) -> bool {
 fn is_prefill_special(name: &str) -> bool {
     matches!(
         name,
-        "x_in" | "A_out" | "cursor" | "ids" | "x0" | "h_final" | "h_in" | "ph"
+        "x_in" | "A_out" | "cursor" | SECOND_HALF | "ids" | "x0" | "h_final" | "h_in" | "ph"
     ) || (name.len() == 2
         && (name.starts_with('S') || name.starts_with('P'))
         && name.as_bytes()[1].is_ascii_digit())
@@ -6591,6 +6710,7 @@ mod tests {
         assert!(is_weight_name("A7_ctl") && is_weight_name("tau") && is_weight_name("L3_rb"));
         assert!(is_kv_name("A5_kcache") && is_kv_name("A_vring") && !is_kv_name("A5_kraw"));
         assert!(is_hist_name("A5_kraw") && is_hist_name("A_mraw"));
+        assert!(is_prefill_special("cursor") && is_prefill_special(SECOND_HALF));
         assert!(is_prefill_special("S3") && is_prefill_special("P0") && is_prefill_special("ph"));
         assert!(!is_prefill_special("A_scores"));
     }

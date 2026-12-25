@@ -795,6 +795,23 @@ fn draft_tensor_shapes() -> Vec<(String, Vec<u64>)> {
     out
 }
 
+/// A drafter checkpoint in `dir` that is all headers: its tensors are a hole in the file.
+#[cfg(test)]
+pub(crate) fn draft_headers(dir: &Path) {
+    use std::io::Write;
+    let mut at = 0;
+    let rows: Vec<String> = draft_tensor_shapes().into_iter().map(|(key, shape)| {
+        let from = at;
+        at += 2 * shape.iter().product::<u64>();
+        format!(r#""{key}":{{"dtype":"BF16","shape":{shape:?},"data_offsets":[{from},{at}]}}"#)
+    }).collect();
+    let header = format!("{{{}}}", rows.join(","));
+    let mut file = std::fs::File::create(dir.join("model.safetensors")).unwrap();
+    file.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+    file.write_all(header.as_bytes()).unwrap();
+    file.set_len(8 + header.len() as u64 + at).unwrap();
+}
+
 /// Check an assistant checkpoint's tensor headers without a device, so a
 /// wrong directory is refused before the target weights are uploaded.
 pub(super) fn check_draft_checkpoint(draft_dir: &Path) -> std::result::Result<(), String> {
@@ -937,8 +954,7 @@ pub(super) struct BlockTarget<'a> {
 impl super::fusion::Target for BlockTarget<'_> {
     fn draft(&mut self, anchor: u32, pos: u32, sure: &[u32], side: bool) -> Result<Rows> {
         let host = self.host.ok_or("no device drafter is loaded")?;
-        // rows beside the chain are of use to a request whose picker keeps no state: it may read them
-        draft_block(self.resident, host, (anchor, pos), sure, side && self.pick.stateless(), self.pick.guesses())
+        draft_block(self.resident, host, (anchor, pos), sure, side && self.pick.hints(), self.pick.guesses())
     }
 
     fn verify(&mut self, block: &Rows, pos: u32) -> Result<Verdict> {
@@ -958,7 +974,11 @@ impl super::fusion::Target for BlockTarget<'_> {
         // rejected inputs and must never be sampled or learned from.
         let (resident, pick) = (&mut *self.resident, self.pick);
         let lists = resident.block_lists(pick)?;
-        let said = block.read(pick.stateless(), |_| pick.passed_over(), |row, place| resident.block_token(pick, lists.as_deref(), row, pos + place as u32));
+        // (a picker that keeps state is asked about the rows of the chain alone)
+        let said = block.read(pick.hints(), |_| pick.passed_over(), |row, place| match lists.as_deref() {
+            Some(lists) if row > block.chain && !pick.stateless() => pick.hint(crate::engine::direct_row_list::of_row(lists, row)?, pos + place as u32),
+            lists => resident.block_token(pick, lists, row, pos + place as u32),
+        });
         crate::engine::direct_trace::host_part("block picks read", t);
         said
     }

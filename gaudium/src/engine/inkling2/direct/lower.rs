@@ -8,6 +8,7 @@
 //! | `reshape` | none: the output is a view of the input's buffer |
 //! | `gemm`, BF16 result | the shared packed walk over the weight as the checkpoint has it ([`crate::engine::direct_dense`]); a weight of a size it does not take is uploaded once as `[K, N]` and read by one `Gemm::bf16` per row block |
 //! | `batch_gemm`, F32 result | `Fp32Gemm`s of up to 512 rows per batch member, B as `[N, K]` or `[K, N]` as the node reads it |
+//! | `gaudium_ik_values` | the products the heads of a page share ([`crate::engine::direct_pages::joint`]) |
 //! | `gaudium_ik_experts` | the shared routed pass ([`crate::engine::direct_experts::pieces`]) |
 //! | `gaudium_ik_*`, `gaudium_ga_rmsnorm`, `gather_fwd_bf16`, `add_fwd_bf16`, `concat` | the pinned TPC text the glue would pick ([`super::kernels::lower`]) |
 //!
@@ -17,6 +18,8 @@
 use super::kernels::{self, Call, View};
 use crate::engine::direct_experts::{pieces::{self, Pieced}, Step};
 use crate::engine::direct_dense;
+use crate::engine::direct_pages::{grid::part, joint::{Attend, PAGE}};
+use crate::engine::inkling2::value_rows;
 use crate::engine::direct_steer::{DOSE_CELL_BYTES, DOSE_ELEMS};
 use crate::synapse::ffi::SynDataType as Ty;
 use crate::synapse::graph::{GraphBuilder, NodeId, NodeIoView};
@@ -26,6 +29,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// The most rows one MME product takes (`Gemm::bf16`, `Fp32Gemm::new`).
 pub(crate) const MAX_ROWS: u64 = 2048;
+
+/// Channels of a K/V head.
+const WIDTH: u64 = 128;
 
 /// Rows of one tile of an FP32 product ([`direct_dense::f32_tiles`]).
 const TALL_ROWS: u32 = 512;
@@ -94,9 +100,52 @@ pub(crate) const STEER_OUT: &str = "steer_out";
 pub(crate) enum Work {
     Tpc(Call),
     Matrix(Matrix),
+    Values(Values),
     Experts(Experts),
     /// Shared `gaudium_steer` residual projection (`rows = rows_per_slot * slots`).
     Steer { rows: u32, slots: u32 },
+}
+
+/// The value products of one application: the probabilities of `t` tokens and the pages of its cache in,
+/// each page's part of the answer out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Values {
+    pub attend: Attend,
+    pub t: u32,
+    /// Positions of a page, and the pages.
+    pub keys: u32,
+    pub pages: u64,
+}
+
+impl Values {
+    // TODO(rusty-bends-overhaul): the node's tensors hold what the products of its pages read and write,
+    // and nothing else.
+    fn of(n: &NodeIoView<'_>, params: &[u32]) -> Result<Self, String> {
+        let bad = |what: &str| format!("{}: {what}", n.name);
+        let ([p, v], [y], &[t]) = (&n.inputs[..], &n.outputs[..], params) else { return Err(bad("signature of the values")) };
+        let (&[c, r, b], &[row, keys, pages]) = (p.dims, v.dims) else { return Err(bad("probabilities and values")) };
+        if [p.dtype, v.dtype, y.dtype] != [Ty::Bf16, Ty::Bf16, Ty::Float] {
+            return Err(bad("the formats of the values"));
+        }
+        let (rows, kv) = (u64::from(t), row / WIDTH);
+        if t == 0 || pages == 0 || kv == 0 || row % WIDTH != 0 || r == 0 || r % rows != 0 || keys != c || c > PAGE || b != kv * pages {
+            return Err(bad("the shapes of the values"));
+        }
+        let attend = value_rows(kv, r / rows);
+        if y.dims != [WIDTH * attend.joint(t), r, b] {
+            return Err(bad("the parts of the answer"));
+        }
+        Ok(Self { attend, t, keys: u32of(keys, "keys")?, pages })
+    }
+
+    /// The products over the probabilities, the values and the parts, page after page.
+    // TODO(rusty-bends-overhaul): every page's products read the rows of that page alone.
+    fn products(&self, [p, v, y]: [Span; 3]) -> Result<Vec<Operation>, String> {
+        let page = |s: Span, i: u64| part(s, self.pages, i);
+        let of = |i: u64| self.attend.sums(self.t, page(p, i)?, page(v, i)?, self.keys, page(y, i)?);
+        let pages = (0..self.pages).map(of).collect::<Result<Vec<_>, _>>();
+        Ok(pages.map_err(|e| e.to_string())?.into_iter().flatten().collect())
+    }
 }
 
 /// The routed experts of one application: rows, ids and weights of their routes and the two
@@ -389,6 +438,7 @@ pub(crate) fn lower_with(g: &GraphBuilder, transient: &dyn Fn(&str) -> bool) -> 
                 }
                 Work::Matrix(m)
             }
+            crate::engine::inkling2::IK_VALUES => Work::Values(Values::of(n, &words(attrs))?),
             crate::engine::inkling2::IK_EXPERTS => Work::Experts(Experts::of(n, &words(attrs))?),
             guid => {
                 let view = |v: &crate::synapse::graph::TensorView<'_>| View { dims: dims(v), dtype: v.dtype };
@@ -401,8 +451,11 @@ pub(crate) fn lower_with(g: &GraphBuilder, transient: &dyn Fn(&str) -> bool) -> 
             let (buffer, offset) = buffer(v.id, &mut out);
             Operand { buffer, offset, dims: dims(v), bytes: v.bytes, dtype: v.dtype }
         };
-        let inputs: Vec<Operand> = n.inputs.iter().map(&mut operand).collect();
+        let mut inputs: Vec<Operand> = n.inputs.iter().map(&mut operand).collect();
         let outputs: Vec<Operand> = n.outputs.iter().map(&mut operand).collect();
+        if let Work::Tpc(Call { kernel: kernels::K::Combine | kernels::K::Dcomb, .. }) = &work {
+            inputs[0].dims = kernels::parts(&inputs[0].dims);
+        }
         if let Work::Tpc(c) = &work {
             // The element kinds the text was pinned with, in order.
             use g2cf_exec::tpc::Operand::{Input, Output};
@@ -602,6 +655,16 @@ pub(crate) fn prompt_steer(hid: u64, rows: u64) -> Result<Lowered, String> {
 
 fn bf(s: Span, pitch: u32) -> Bf16Matrix {
     Bf16Matrix::new(s.address(), s.bytes(), pitch)
+}
+
+/// The matrix operations of `op` over `views`, its operands with the inputs first; none of other work.
+pub(crate) fn matrices(op: &Op, views: &[Span]) -> Result<Vec<Operation>, String> {
+    let ops = match (&op.work, views) {
+        (Work::Matrix(m), &[a, b, c]) => products(*m, a, b, c),
+        (Work::Values(v), &[p, values, y]) => v.products([p, values, y]),
+        _ => Err("no product of two operands".into()),
+    };
+    ops.map_err(|e| format!("{}: {e}", op.node))
 }
 
 /// The MME operations of a product over the device views `a`, `b`, `c` (each the whole tensor,

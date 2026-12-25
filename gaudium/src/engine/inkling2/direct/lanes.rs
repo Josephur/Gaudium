@@ -16,9 +16,11 @@ use super::draft::policy;
 use super::image::Pictures;
 use super::pace;
 use super::plan::{self, kept_name, Place, Plan, CARRY};
+use super::prompt::Programs;
 use super::reuse::State;
-use super::runtime::{Engine as Card, Turn};
+use super::runtime::{check_host, Engine as Card, Turn};
 use super::worker::{admit, holds_readers, Admitted, METHODS};
+use crate::engine::direct_close::Left;
 use crate::engine::direct_batch_pick::{HostRows, Lane};
 use crate::engine::direct_batch_worker::{self, BatchLaneAdmit, BatchLaneServer, LaneServer, Reply, Stepped};
 use crate::engine::direct_experts::pieces;
@@ -30,7 +32,7 @@ use crate::engine::direct_owner;
 use crate::engine::direct_steer::{self, LaneSteerState, SteerStart};
 use crate::engine::inkling2::IkDims;
 use crate::engine::insight::direct::lanes::{LaneEvent, StepPlanes};
-use crate::engine::lane_media::Fault;
+use crate::engine::lane_media::{Fault, LaneImages};
 use crate::engine::lane_reuse::{Kept, Shelves};
 use crate::engine::qwen3::prefix_cache::{ImageId, PrefixStats};
 use crate::engine::qwen3::spec::WidthPolicy;
@@ -56,6 +58,9 @@ struct Seat {
     last: u64,
     /// Its first row in that step.
     row: usize,
+    /// The programs its prompt's tiles prepared and released, and those of the steps it waited for.
+    read: Programs,
+    wrote: Programs,
 }
 
 impl Seat {
@@ -280,6 +285,44 @@ impl Engine {
         Ok(out)
     }
 
+    /// The next step of `asks`: one that all of them share, or the first one's own.
+    fn verify_some(&mut self, asks: &[Ask<'_>], parked: &[u32]) -> Result<Vec<Verified>> {
+        self.check_steer_fault()?;
+        let ask = asks.first().ok_or("a step of no lane")?;
+        if self.apart == 0 && asks.len() > 1 {
+            if let Some((turns, rows)) = self.shared(asks, parked) {
+                return self.step_shared(asks, &turns, rows);
+            }
+        }
+        self.apart = asks.len() - 1;
+        let dose = self.steer.as_ref().map(|st| st.active_dose(ask.lane));
+        if let Some(d) = dose {
+            self.upload_steer_doses(&[d])?;
+        }
+        let (n, pos) = (self.own_drafts(ask), ask.pos as u64);
+        let seat = &self.seats[ask.lane];
+        (self.card.lane, self.card.markov, self.card.follow) = (Some(Place::Lane(ask.lane)), seat.markov, seat.drafts.is_some());
+        let (drafts, greedy) = match n {
+            0 => (vec![], vec![self.card.step(ask.last, pos)?]),
+            n => self.card.draft_step(ask.last, pos, n)?,
+        };
+        self.planes = StepPlanes::Own { width: self.card.width, odd: false };
+        if let Some(d) = dose {
+            if let Some(st) = self.steer.as_mut().filter(|st| st.should_verify()) {
+                let verify_rows = if n == 0 {
+                    1u32
+                } else {
+                    pieces::WIDTHS.into_iter().find(|&w| w > n).unwrap_or(1) as u32
+                };
+                self.card.verify_steer_step(verify_rows, &[d])?;
+                st.bump_verified();
+            }
+        }
+        let seat = &mut self.seats[ask.lane];
+        (seat.markov, seat.last, seat.row) = (self.card.markov, n, 0);
+        Ok(vec![Verified { input: std::iter::once(ask.last).chain(drafts).collect(), greedy }])
+    }
+
     fn row(&mut self, row: usize) -> Result<Vec<u8>> {
         Ok(self.card.logits_of(row)?.iter().flat_map(|v| v.to_le_bytes()).collect())
     }
@@ -397,7 +440,9 @@ impl LaneEngine for Engine {
         let end = keep.filter(|&k| k > base).map_or(whole, |k| k.min(whole));
         let rows = base..(base + self.card.model.plan.tile as usize).min(end);
         let shown = self.pictures.as_ref().map_or(Ok(vec![]), |p| p.images.inputs.lane(lane).rows_in(rows, self.card.model.spec.hidden as usize))?;
+        let before = self.card.programs;
         let (next, token) = self.card.tile(base as u64, end as u64, whole as u64, stride == Stride::Half, &|row| prompt[row as usize] as i32, &shown)?;
+        self.seats[lane].read.add(self.card.programs.since(before));
         self.seats[lane].markov = self.card.markov;
         if let Some(token) = token {
             self.first = (lane, token);
@@ -477,44 +522,19 @@ impl LaneEngine for Engine {
 
     /// The step the lanes share, or the first one's own.
     fn verify(&mut self, asks: &[Ask<'_>], parked: &[u32]) -> Result<Vec<Verified>> {
-        self.check_steer_fault()?;
-        let ask = asks.first().ok_or("a step of no lane")?;
-        if self.apart == 0 && asks.len() > 1 {
-            if let Some((turns, rows)) = self.shared(asks, parked) {
-                return self.step_shared(asks, &turns, rows);
-            }
-        }
-        self.apart = asks.len() - 1;
-        let dose = self.steer.as_ref().map(|st| st.active_dose(ask.lane));
-        if let Some(d) = dose {
-            self.upload_steer_doses(&[d])?;
-        }
-        let (n, pos) = (self.own_drafts(ask), ask.pos as u64);
-        let seat = &self.seats[ask.lane];
-        (self.card.lane, self.card.markov, self.card.follow) = (Some(Place::Lane(ask.lane)), seat.markov, seat.drafts.is_some());
-        let (drafts, greedy) = match n {
-            0 => (vec![], vec![self.card.step(ask.last, pos)?]),
-            n => self.card.draft_step(ask.last, pos, n)?,
-        };
-        self.planes = StepPlanes::Own { width: self.card.width, odd: false };
-        if let Some(d) = dose {
-            if let Some(st) = self.steer.as_mut().filter(|st| st.should_verify()) {
-                let verify_rows = if n == 0 {
-                    1u32
-                } else {
-                    pieces::WIDTHS.into_iter().find(|&w| w > n).unwrap_or(1) as u32
-                };
-                self.card.verify_steer_step(verify_rows, &[d])?;
-                st.bump_verified();
-            }
-        }
-        let seat = &mut self.seats[ask.lane];
-        (seat.markov, seat.last, seat.row) = (self.card.markov, n, 0);
-        Ok(vec![Verified { input: std::iter::once(ask.last).chain(drafts).collect(), greedy }])
+        let before = self.card.programs;
+        let made = self.verify_some(asks, parked)?;
+        let programs = self.card.programs.since(before);
+        asks.iter().for_each(|a| self.seats[a.lane].wrote.add(programs));
+        Ok(made)
     }
 
     fn verified_row(&mut self, lane: usize, row: usize) -> Result<Vec<u8>> {
         self.row(self.seats[lane].row + row)
+    }
+
+    fn verified_list(&mut self, lane: usize, row: usize) -> Result<Option<Vec<u8>>> {
+        Ok(self.card.list_of(self.seats[lane].row + row)?)
     }
 
     fn verify_done(&mut self, lane: usize, picked: &[i32], _left: usize, _params: &GenParams) -> Result<()> {
@@ -545,7 +565,12 @@ impl LaneEngine for Engine {
 
     fn lane_retired(&mut self, lane: usize) {
         self.card.owner.retire(lane);
-        self.seats[lane].drafts = None;
+        let seat = &mut self.seats[lane];
+        seat.drafts = None;
+        let (read, wrote) = (std::mem::take(&mut seat.read), std::mem::take(&mut seat.wrote));
+        if [read, wrote].iter().any(|p| p.made + p.gone > 0) {
+            eprintln!("[ik2-direct] lane {lane}, {} prompt tokens: programs for its prompt {read}; for its reply {wrote}", seat.prompt);
+        }
         if let Some(p) = &mut self.pictures {
             p.ended(lane);
         }
@@ -614,6 +639,7 @@ impl Server {
     fn open(cfg: &EngineConfig, h6: &Path, parent: Option<u32>) -> Reply<Self> {
         let Admitted { options, model, counts, report, total, .. } = admit(cfg, h6, holds_readers(), parent)?;
         report.log_plan();
+        check_host(&model, options.images.as_ref(), options.images.as_ref().map(|i| LaneImages::stage(cfg, &i.spec)))?;
         let mut card = Card::open(&options, model, &Default::default())?;
         let pictures = options.images.map(|i| Pictures::new(cfg, options.lanes, i.spec));
         let made = (|| -> Result<_> {
@@ -626,7 +652,7 @@ impl Server {
         })();
         let (stage, kept) = match made {
             Ok(v) => v,
-            Err(e) => return Err(direct_owner::load_failed(format!("Inkling 2 Direct lanes: {e}"), card.close())),
+            Err(e) => return Err(direct_owner::load_failed(format!("Inkling 2 Direct lanes: {e}"), card.close(Left::Whole))),
         };
         let eos = card.model.eos.iter().filter_map(|&x| u32::try_from(x).ok()).collect();
         let n_lanes = card.model.plan.lanes;
@@ -635,7 +661,7 @@ impl Server {
         let mut engine = Engine { card, stage: Some(stage), kept, pictures, counts, eos, seats, apart: 0, first: (0, 0), steer, planes: StepPlanes::Own { width: 1, odd: false } };
         let (hosts, files) = match engine.saved(cfg) {
             Ok(both) => both,
-            Err(e) => return Err(direct_owner::load_failed(format!("Inkling 2 Direct lanes: {e}"), engine.close())),
+            Err(e) => return Err(direct_owner::load_failed(format!("Inkling 2 Direct lanes: {e}"), engine.close(Left::Whole))),
         };
         engine.card.owner.live.set_phase("idle", "ready");
         let lanes = LaneLoop::new(&engine).with_host(hosts).with_files(files);
@@ -648,17 +674,17 @@ impl BatchLaneServer for Server {
         Self::open(cfg, h6, parent)
     }
 
-    fn close(mut self) -> Reply<()> {
-        self.engine.close()
+    fn close(mut self, left: Left) -> Reply<()> {
+        self.engine.close(left)
     }
 }
 
 impl Engine {
-    fn close(&mut self) -> Reply<()> {
-        if let Some(s) = self.stage.take() {
+    fn close(&mut self, left: Left) -> Reply<()> {
+        if let Some(s) = self.stage.take().filter(|_| left == Left::Whole) {
             s.release(self.card.card().0);
         }
-        self.card.close()
+        self.card.close(left)
     }
 }
 
@@ -740,6 +766,7 @@ impl LaneServer for Server {
     }
 
     fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, cancels: &[usize], host: HostRows<'_>) -> Stepped {
+        self.engine.card.before_step()?;
         self.lanes.step(&mut self.engine, admits, cancels, host).map_err(Into::into)
     }
 }
@@ -756,7 +783,7 @@ mod tests {
     /// A plan of `lanes` lanes and where its buffers lie.
     fn laid(lanes: usize, keep: LaneKeep) -> (IkDims, Plan, BTreeMap<String, Span>, Span) {
         let max_ctx = 4 * IK_CHUNK;
-        let d = drafting(max_ctx, true);
+        let d = drafting(true);
         let p = plan::build_lanes(&d, max_ctx, MAX_TILE, lanes, keep).unwrap();
         let mut arena = Arena::hbm(0x1001_6000_8000_0000, 256 << 30).unwrap();
         let at = plan::placed(&d, &p.buffers).into_iter().map(|(n, b)| (n.to_string(), arena.persistent(super::super::bind::up(b).unwrap(), super::super::bind::ALIGN).unwrap())).collect();
@@ -863,7 +890,7 @@ mod tests {
     #[test]
     fn steered_shared_step_finds_its_buffers_in_the_plan() {
         let max_ctx = 4 * IK_CHUNK;
-        let d = drafting(max_ctx, true);
+        let d = drafting(true);
         for sl in [5usize, 30] {
             let p = plan::build_lanes_steered(&d, max_ctx, MAX_TILE, 4, LaneKeep::default(), Some(sl)).unwrap();
             for (n, t) in plan::shared_shapes(p.lanes, 8) {

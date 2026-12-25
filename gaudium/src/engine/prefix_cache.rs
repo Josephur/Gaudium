@@ -114,6 +114,8 @@ pub struct Plan {
     pub cap: u64,
     /// First position whose drafter context row is valid for this request.
     pub ring_flo: u64,
+    /// A prompt block ends at every multiple of so many rows at the latest (0: wherever it may).
+    pub stops: u64,
 }
 
 impl Plan {
@@ -139,6 +141,10 @@ pub struct PrefixStats {
     pub last_prompt_rows: u64,
     pub last_reused_rows: u64,
     pub last_lcp: u64,
+    /// Rows from one position a request can go on from to the next.
+    pub tile: u64,
+    /// Rows that were read ahead ([`Reuse::Ahead`]).
+    pub ahead_rows: u64,
     /// The host memory behind the kept positions of an engine that holds its own store (a Direct
     /// worker; `None`: it has none).
     pub host: Option<HostStats>,
@@ -173,6 +179,13 @@ impl HostStats {
         ])
     }
 
+    /// These counters with the last request's report of `of`.
+    pub fn with_last(self, of: Option<Self>) -> Self {
+        let Some(of) = of else { return self };
+        let (cache, facts) = self.get();
+        Self::new(&cache, &super::host_tier::TierFacts { last: of.get().1.last, ..facts })
+    }
+
     // TODO(rusty-bends-overhaul): the counters that come out are those that went in.
     pub fn get(&self) -> (crate::cache_ram::CacheStats, super::host_tier::TierFacts) {
         use super::host_tier::{Rates, Tier, TierFacts, TierReport};
@@ -191,7 +204,7 @@ impl HostStats {
 }
 
 impl PrefixStats {
-    pub const WORDS: usize = 14 + HostStats::WORDS;
+    pub const WORDS: usize = 16 + HostStats::WORDS;
 
     /// The counters in a fixed order, as a card owner sends them to the server.
     // TODO(rusty-bends-overhaul): `of_words(words())` is the same counters (a store that exists
@@ -205,21 +218,73 @@ impl PrefixStats {
         if let Some(f) = &self.files {
             w[10..14].copy_from_slice(&[1, f.saved, f.saved_bytes, f.skipped]);
         }
+        w[14..16].copy_from_slice(&[self.tile, self.ahead_rows]);
         if let Some(h) = &self.host {
-            w[14..].copy_from_slice(&h.0);
+            w[16..].copy_from_slice(&h.0);
         }
         w
     }
 
     pub fn of_words(w: [u64; Self::WORDS]) -> Self {
-        let [slots, slot_bytes, held_positions, held_rows, requests, hits, reused_rows, last_prompt_rows, last_reused_rows, last_lcp, saves, saved, saved_bytes, skipped, ref host @ ..] = w;
+        let [slots, slot_bytes, held_positions, held_rows, requests, hits, reused_rows, last_prompt_rows, last_reused_rows, last_lcp, saves, saved, saved_bytes, skipped, tile, ahead_rows, ref host @ ..] = w;
         let host = (host[0] > 0).then_some(HostStats(*host));
-        Self { slots, slot_bytes, held_positions, held_rows, requests, hits, reused_rows, last_prompt_rows, last_reused_rows, last_lcp, host, files: (saves > 0).then_some(FileStats { saved, saved_bytes, skipped }) }
+        Self { slots, slot_bytes, held_positions, held_rows, requests, hits, reused_rows, last_prompt_rows, last_reused_rows, last_lcp, tile, ahead_rows, host, files: (saves > 0).then_some(FileStats { saved, saved_bytes, skipped }) }
     }
 
     /// Where the last request's rows came from, when host memory is behind the kept positions.
     pub fn tier(&self) -> Option<super::host_tier::TierReport> {
         self.host.map(|h| h.get().1.last)
+    }
+}
+
+/// What a request may take over from an earlier one, and what becomes of the rows it reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reuse {
+    /// `cache_prompt: false`: it reads its whole prompt, and no later request goes on from it.
+    Not,
+    /// An ordinary request.
+    Keep,
+    /// The server reads the start of a chat's next turn ahead (`--turn-prefill`), which may never come.
+    /// The rows stay on the card for it, and nothing else is given up for them: they go to no host
+    /// memory, file or parking slot before a request brings them.
+    Ahead,
+    /// An ordinary request that goes on from no row that was only read ahead: those were read without
+    /// steering, for a chat that is steered now.
+    Asked,
+}
+
+impl Reuse {
+    pub fn wanted(self) -> bool {
+        self != Reuse::Not
+    }
+
+    /// Of a request: later ones go on from its rows, wherever they go.
+    pub fn keeps(self) -> bool {
+        matches!(self, Reuse::Keep | Reuse::Asked)
+    }
+
+    /// The same where `ok`, else [`Reuse::Not`].
+    pub fn only_if(self, ok: bool) -> Self {
+        if ok { self } else { Reuse::Not }
+    }
+
+    /// As a card owner gets it.
+    pub fn word(self) -> u8 {
+        self as u8
+    }
+
+    pub fn of_word(w: u8) -> Option<Self> {
+        [Reuse::Not, Reuse::Keep, Reuse::Ahead, Reuse::Asked].into_iter().find(|r| r.word() == w)
+    }
+}
+
+/// Most rows of a prompt block that is read ahead, where the family has blocks that short: a request that
+/// comes in the meantime waits for one of them at most.
+pub const AHEAD_BLOCK: u64 = 512;
+
+impl From<bool> for Reuse {
+    fn from(wanted: bool) -> Self {
+        if wanted { Reuse::Keep } else { Reuse::Not }
     }
 }
 
@@ -244,6 +309,10 @@ pub struct PrefixCache {
     held_images: Vec<ImageId>,
     /// The held prompt's first tokens that some request brought which allowed their reuse.
     open: u64,
+    /// Those of them a request brought: the rows behind them were only read ahead ([`Reuse::Ahead`]).
+    asked: u64,
+    /// The running request reads ahead.
+    ahead: bool,
     seq: u64,
     /// The engine can resume a prefill (model family, drafter, reset mode).
     supported: bool,
@@ -337,6 +406,8 @@ impl PrefixCache {
             held: Vec::new(),
             held_images: Vec::new(),
             open: 0,
+            asked: u64::MAX,
+            ahead: false,
             seq: 0,
             supported: supported && n > 0,
             ctx_rows,
@@ -345,6 +416,7 @@ impl PrefixCache {
             stats: PrefixStats {
                 slots: n,
                 slot_bytes,
+                tile,
                 ..PrefixStats::default()
             },
         }
@@ -435,6 +507,8 @@ impl PrefixCache {
         self.held.clear();
         self.held_images.clear();
         self.open = 0;
+        self.asked = u64::MAX;
+        self.ahead = false;
         self.ring_from = 0;
         self.cur_resume = 0;
     }
@@ -497,18 +571,18 @@ impl PrefixCache {
         Peek { cap, resume }
     }
 
-    /// Plans a request: where its prefill resumes, which slots it reads and writes. `wanted`:
-    /// the request allows reuse; `rows_zeroed`: the K/V rows were zeroed since the held prompt
+    /// Plans a request: where its prefill resumes, which slots it reads and writes. `reuse`: what
+    /// the request allows; `rows_zeroed`: the K/V rows were zeroed since the held prompt
     /// was prefilled. After this call the table describes the running request; `tiles_done`,
     /// `prefill_end` and `request_end` close it.
     pub fn plan(
         &mut self,
         prompt: &[i32],
         images: &[ImageId],
-        wanted: bool,
+        reuse: impl Into<Reuse>,
         rows_zeroed: bool,
     ) -> Plan {
-        self.plan_from(prompt, images, wanted, rows_zeroed, None)
+        self.plan_from(prompt, images, reuse, rows_zeroed, None)
     }
 
     /// [`Self::plan`] for a request whose rows were just restored from a prompt kept in host
@@ -522,12 +596,19 @@ impl PrefixCache {
         &mut self,
         prompt: &[i32],
         images: &[ImageId],
-        wanted: bool,
+        reuse: impl Into<Reuse>,
         rows_zeroed: bool,
         restored: Option<(u64, u64)>,
     ) -> Plan {
+        let reuse = reuse.into();
+        let (wanted, ahead) = (reuse.wanted(), reuse == Reuse::Ahead);
+        if reuse == Reuse::Asked {
+            self.drop_ahead();
+        }
+        self.ahead = ahead;
         self.seq += 1;
-        self.stats.requests += 1;
+        // (the counters are those of requests)
+        self.stats.requests += u64::from(!ahead);
         let p = prompt.len() as u64;
         let tile = self.tile;
         if pc_table_void(rows_zeroed, self.supported) {
@@ -546,6 +627,13 @@ impl PrefixCache {
             None => shared_rows(prompt, images, &self.held, &self.held_images),
         };
         self.open = if wanted { p } else { self.open.min(cap) };
+        // TODO(rusty-bends-overhaul): no row, state or token that was only read ahead is one
+        // [`Self::open`] gives, until a request brings its prompt.
+        match reuse {
+            Reuse::Keep | Reuse::Asked => self.asked = u64::MAX,
+            Reuse::Ahead => self.asked = self.asked.min(cap),
+            Reuse::Not => {}
+        }
         for s in &mut self.slots {
             s.state = pc_retain(s.state, cap, tile);
         }
@@ -633,7 +721,7 @@ impl PrefixCache {
         self.stats.last_prompt_rows = p;
         self.stats.last_reused_rows = reused;
         self.stats.last_lcp = lcp;
-        if reused > 0 {
+        if reused > 0 && !ahead {
             self.stats.hits += 1;
             self.stats.reused_rows += reused;
         }
@@ -644,7 +732,20 @@ impl PrefixCache {
             lcp,
             cap,
             ring_flo,
+            stops: if ahead { AHEAD_BLOCK } else { 0 },
         }
+    }
+
+    /// While a prompt is read ahead: the slot of the last position in front of a row some request brought.
+    /// The chat goes on from there if another one takes the card before its next turn. (With one slot it
+    /// gives way, or nothing could be read ahead.)
+    // TODO(rusty-bends-overhaul): reading ahead leaves the held prompt the last position it had, where
+    // there is more than one slot.
+    fn last_asked(&self) -> Option<usize> {
+        if !self.ahead || self.slots.len() < 2 {
+            return None;
+        }
+        self.held_slots().into_iter().filter(|s| pc_boundary(s.0, self.tile) < self.asked).max().map(|s| s.1)
     }
 
     /// Gives position `k` (in tiles), worth `rank`, the slot the verified order picks: an empty
@@ -658,7 +759,8 @@ impl PrefixCache {
         same_tile: bool,
     ) -> Option<usize> {
         let mut best: Option<(usize, u64, u64)> = None;
-        for (i, s) in self.slots.iter().enumerate() {
+        let needed = self.last_asked();
+        for (i, s) in self.slots.iter().enumerate().filter(|s| needed != Some(s.0)) {
             let class = pc_victim_class(s.state, resume_slot == Some(i), same_tile);
             let cost = pc_cost(s.rank, self.seq, s.seq);
             let better = match best {
@@ -817,6 +919,9 @@ impl PrefixCache {
         for s in &mut self.slots {
             s.state = pc_abort(s.state);
         }
+        if self.ahead {
+            self.stats.ahead_rows += (self.held.len() as u64).min(written_end).saturating_sub(self.cur_resume);
+        }
         // (nothing is tracked on an engine without a ring: `pc_ring_after`)
         self.ring_from =
             pc_ring_after(self.ring_from, self.cur_resume, written_end, self.ctx_rows);
@@ -846,14 +951,63 @@ impl PrefixCache {
     }
 
     /// The part of the held prompt that may be copied off the card, to host memory or a file, and its
-    /// kept positions ([`Self::held_slots`]): nothing that only requests with `cache_prompt: false` read.
+    /// kept positions ([`Self::held_slots`]): nothing that only requests with `cache_prompt: false` read,
+    /// or that was only read ahead.
     // TODO(rusty-bends-overhaul): each of its tokens is one of a request that allowed reuse, at the same
     // place behind the same tokens and images, and each position lies before the last of them.
     pub fn open(&self) -> (&[i32], &[ImageId], Vec<(u64, usize)>) {
-        let tokens = &self.held[..self.held.len().min(self.open as usize)];
-        let images = &self.held_images[..self.held_images.partition_point(|im| im.start < self.open)];
+        self.up_to(self.open.min(self.asked))
+    }
+
+    /// The part of the held prompt some request brought, as [`Self::open`] gives it: what was only read
+    /// ahead is not worth another prompt's place off the card.
+    // TODO(rusty-bends-overhaul): without a prompt read ahead it is the whole held prompt.
+    pub fn asked(&self) -> (&[i32], &[ImageId], Vec<(u64, usize)>) {
+        match self.asked {
+            u64::MAX => (&self.held, &self.held_images, self.held_slots()),
+            rows => self.up_to(rows),
+        }
+    }
+
+    fn up_to(&self, rows: u64) -> (&[i32], &[ImageId], Vec<(u64, usize)>) {
+        let tokens = &self.held[..self.held.len().min(usize::try_from(rows).unwrap_or(usize::MAX))];
+        let images = &self.held_images[..self.held_images.partition_point(|im| im.start < rows)];
         let slots = self.held_slots().into_iter().filter(|s| pc_boundary(s.0, self.tile) < tokens.len() as u64);
         (tokens, images, slots.collect())
+    }
+
+    /// Rows up to `rows` are ones a request brought, and those behind them were only read ahead: they came
+    /// from another lane that says so.
+    pub(crate) fn asked_up_to(&mut self, rows: u64) {
+        self.asked = rows;
+    }
+
+    /// Forgets the rows that were only read ahead, for a request that may not go on from them
+    /// ([`Reuse::Asked`]). Call it before anything is planned for that request.
+    // TODO(rusty-bends-overhaul): what is left is what [`Self::asked`] gave, and nothing of it was only
+    // read ahead.
+    pub(crate) fn drop_ahead(&mut self) {
+        let rows = std::mem::replace(&mut self.asked, u64::MAX);
+        if rows == u64::MAX {
+            return;
+        }
+        for s in &mut self.slots {
+            if !pc_readable(s.state) || pc_boundary(pc_slot_tiles(s.state), self.tile) >= rows {
+                s.state = PcSlot::PcEmpty;
+            }
+        }
+        self.held.truncate(usize::try_from(rows).unwrap_or(usize::MAX));
+        self.held_images.retain(|im| im.start < rows);
+    }
+
+    /// First row of the held prompt that was only read ahead (`u64::MAX`: none was).
+    pub(crate) fn asked_rows(&self) -> u64 {
+        self.asked
+    }
+
+    /// The request planned last reads ahead ([`Reuse::Ahead`]).
+    pub fn reads_ahead(&self) -> bool {
+        self.ahead
     }
 
     /// Kept positions as `(whole tiles, slot)`, ascending.
@@ -901,6 +1055,7 @@ impl PrefixCache {
     pub fn rows_brought(&mut self, tokens: &[i32], images: &[ImageId], (lo, hi): (u64, u64)) {
         let (_, cap) = shared_rows(tokens, images, &self.held, &self.held_images);
         self.open = self.open.min(cap);
+        self.asked = u64::MAX;
         for s in &mut self.slots {
             s.state = pc_retain(s.state, cap, self.tile);
         }
@@ -948,6 +1103,7 @@ impl PrefixCache {
         }
         let (_, cap) = shared_rows(tokens, images, &self.held, &self.held_images);
         self.open = self.open.min(cap);
+        self.asked = u64::MAX;
         for s in &mut self.slots {
             s.state = pc_retain(s.state, cap, self.tile);
         }
@@ -1106,13 +1262,100 @@ mod tests {
         };
         let last = TierReport { tier: Tier::Host, restore_ms: 15.5, restore_bytes: 16, restore_rows: 17, save_ms: 18.5, save_bytes: 19 };
         let f = TierFacts { rates: Rates { to_host: 20, to_device: 21, prefill_rows: 22 }, bytes_per_row: 23, bytes_per_state: 24, ring_bytes: 25, last };
-        let stats = PrefixStats { slots: 26, last_lcp: 27, host: Some(HostStats::new(&c, &f)), files: Some(FileStats { saved: 28, saved_bytes: 29, skipped: 30 }), ..Default::default() };
+        let stats = PrefixStats { slots: 26, last_lcp: 27, tile: 32, ahead_rows: 33, host: Some(HostStats::new(&c, &f)), files: Some(FileStats { saved: 28, saved_bytes: 29, skipped: 30 }), ..Default::default() };
         let back = PrefixStats::of_words(stats.words());
         assert_eq!(back, stats);
         assert_eq!(back.host.unwrap().get(), (c, f));
         assert_eq!(back.tier(), Some(last));
+        let read = HostStats::new(&c, &TierFacts { last: TierReport::default(), ..f });
+        assert!(read != HostStats::new(&c, &f) && read.with_last(back.host) == HostStats::new(&c, &f) && read.with_last(None) == read);
         let none = PrefixStats { slots: 26, ..Default::default() };
         assert_eq!(PrefixStats::of_words(none.words()), none);
+    }
+
+    /// A request that may not go on from rows read ahead ([`Reuse::Asked`]) finds the held prompt as the
+    /// last request left it.
+    #[test]
+    fn rows_read_ahead_can_be_forgotten() {
+        let chat = prompt(5_000, 1);
+        for (shared, slots) in [(4_990, 4), (4_990, 2), (4_608, 4), (3_000, 4)] {
+            let opening = [&chat[..shared], &prompt(3_000, 2)[..]].concat();
+            let next = [&opening[..], &prompt(200, 3)].concat();
+            let ran = || {
+                let mut c = cache(slots);
+                run(&mut c, &chat, &[], true);
+                let had = c.peek(&next, &[], true, false).resume;
+                c.drop_ahead();
+                assert_eq!(c.held().0, &chat[..], "nothing was read ahead");
+                c.plan(&opening, &[], Reuse::Ahead, false);
+                c.tiles_done(&opening, &[], opening.len() as u64 / T);
+                c.prefill_end(&opening, &[], opening.len() as u64);
+                c.request_end(true, opening.len() as u64);
+                (c, had)
+            };
+            let (mut c, had) = ran();
+            assert!(c.peek(&next, &[], true, false).resume > had);
+            let asked = { let a = c.asked(); (a.0.to_vec(), a.2) };
+            c.drop_ahead();
+            assert_eq!((c.held().0, c.held_slots(), c.asked_rows()), (&asked.0[..], asked.1, u64::MAX));
+            let plan = c.plan(&next, &[], Reuse::Asked, false);
+            assert!(plan.resume <= shared as u64 && plan.stops == 0, "{shared}: {}", plan.resume);
+            // (the plan drops them itself where nobody did)
+            assert_eq!(ran().0.plan(&next, &[], Reuse::Asked, false), plan);
+            // (with one slot more than the read needed the chat's last position is still there)
+            assert!(plan.resume == had || shared == 4_608, "{shared}: {} instead of {had}", plan.resume);
+        }
+    }
+
+    /// What is read ahead stays for the request it is meant for, and is nothing to copy off the card until
+    /// one brings it. The counters of requests leave it out.
+    #[test]
+    fn rows_read_ahead_are_no_requests_before_one_brings_them() {
+        let all = [Reuse::Not, Reuse::Keep, Reuse::Ahead, Reuse::Asked];
+        assert_eq!(all.map(|r| Reuse::of_word(r.word())), all.map(Some));
+        assert_eq!(all.map(|r| (r.wanted(), r.keeps())), [(false, false), (true, true), (true, false), (true, true)]);
+        assert_eq!(Reuse::of_word(4), None);
+        assert_eq!([true, false].map(|ok| Reuse::Ahead.only_if(ok)), [Reuse::Ahead, Reuse::Not]);
+        let chat = prompt(5_000, 1);
+        // (the template sends the end of the last prompt back in another form)
+        let opening = [&chat[..4_990], &prompt(3_000, 2)[..]].concat();
+        let next = [&opening[..], &prompt(200, 3)].concat();
+        for (read, slots) in [(7_990u64, 4), (6_144, 4), (5_120, 4), (4_700, 4), (7_990, 2), (6_144, 2)] {
+            let mut c = cache(slots);
+            // (whole tiles, but at the end)
+            let there = if read == 7_990 { read } else { read / T * T };
+            assert_eq!(run(&mut c, &chat, &[], true).stops, 0);
+            let (before, asked) = (c.stats(), [c.open(), c.asked()].map(|a| (a.0.to_vec(), a.2)));
+            assert_eq!(asked[0], asked[1]);
+            let plan = c.plan(&opening, &[], Reuse::Ahead, false);
+            assert_eq!((plan.resume, plan.stops, c.reads_ahead()), (9 * 512, AHEAD_BLOCK, true));
+            // (a request came when `read` rows were there)
+            c.tiles_done(&opening, &[], read / T);
+            if read == 7_990 {
+                c.prefill_end(&opening, &[], read);
+            }
+            c.request_end(true, read);
+            let now = c.stats();
+            assert_eq!((now.requests, now.hits, now.reused_rows, now.ahead_rows), (before.requests, before.hits, before.reused_rows, there - 9 * 512));
+            for (tokens, _, slots) in [c.open(), c.asked()] {
+                assert_eq!(tokens, &chat[..4_990.min(tokens.len())], "{read}");
+                assert!(tokens.len() >= 9 * 512 && slots.iter().all(|s| s.0 <= 9), "{read}: {slots:?}");
+                // (the chat's last position stays)
+                assert!(tokens.len() == 9 * 512 || slots.iter().any(|s| s.0 == 9), "{read}: {slots:?}");
+            }
+            // read again up to the end, from the last position in front of the last row there, then the request
+            let last = c.held_slots().iter().map(|k| k.0 * T).filter(|&k| k < there).max().or(Some(0));
+            let plan = c.plan(&opening, &[], Reuse::Ahead, false);
+            assert_eq!(Some(plan.resume), last, "{read}");
+            assert!(there < 7_990 || plan.resume == 15 * T);
+            c.tiles_done(&opening, &[], 7_990 / T);
+            c.prefill_end(&opening, &[], 7_990);
+            c.request_end(true, 7_990);
+            let plan = run(&mut c, &next, &[], true);
+            assert_eq!((plan.resume, plan.stops, c.reads_ahead()), (15 * 512, 0, false));
+            assert_eq!((c.open().0, c.asked().0), (&next[..], &next[..]));
+            assert_eq!(c.stats().requests, before.requests + 1);
+        }
     }
 
     /// A request that would write over positions still to be saved takes the free slots first, and of the

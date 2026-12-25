@@ -147,7 +147,7 @@ fn verifier_setup(options: super::super::Options, cfg: &EngineConfig, spec: &Mod
     let steer = validate_steer(cfg, spec, false)?;
     // The parent validates the very same graphs and reservations as the child.
     let setup =
-        Setup::build(spec, &cfg.kernels_dir, plan.root(), plan.max_ctx, taps, vision_site(cfg, spec)?.as_ref().map(|(_, site)| site), plan.slots, plan.parked, steer.as_ref()).map_err(|e| e.to_string())?;
+        Setup::build(spec, &cfg.kernels_dir, plan.root(), plan.max_ctx, taps, vision_site(cfg, spec)?.as_ref().map(|(_, site)| site), plan.slots, plan.parked, steer.as_ref(), None).map_err(|e| e.to_string())?;
     Ok((plan.root().map(Path::to_owned), setup))
 }
 
@@ -218,7 +218,7 @@ pub(super) fn run(
     requests: Receiver<Request>,
 ) -> Result<()> {
     let root = &load.model;
-    let setup = Setup::build(&spec, &load.kernels, cfg.root(), cfg.max_ctx, load.taps.as_ref(), load.vision.as_ref().map(|(_, site)| site), cfg.slots, cfg.parked, load.steer.as_ref())?;
+    let setup = Setup::build(&spec, &load.kernels, cfg.root(), cfg.max_ctx, load.taps.as_ref(), load.vision.as_ref().map(|(_, site)| site), cfg.slots, cfg.parked, load.steer.as_ref(), load.batch)?;
     let store = SafetensorsStore::open(root)?;
     let json = crate::json::parse_json(&std::fs::read_to_string(root.join("config.json"))?)?;
     let ple = HostPle::open(
@@ -238,6 +238,13 @@ pub(super) fn run(
         .read_to_end(&mut bytes)?;
     let coefficients = Coefficients::verify(H6_VERSION, &bytes)?;
     let remote = load.remote.as_deref();
+    setup.check_host(
+        &spec,
+        load.fp8.cache.as_deref(),
+        load.vision.as_ref().map(|(vs, site)| (vs, site)),
+        None,
+    )?;
+    let vision = early_vision(load.vision, &store)?;
     let (_exclusive, lease) = Lease::acquire_for(remote.and_then(|r| r.queue_member))?;
     if let Some(r) = remote {
         r.inherit_queue_membership();
@@ -259,7 +266,7 @@ pub(super) fn run(
     let mut taps = None;
     let outcome = (|| -> Result<()> {
         lease.verify()?;
-        load.options.reader.configure(&mut session, load.verbose)?;
+        let mut on = load.options.reader.configure(&mut session, &lease, load.verbose)?;
         configure_token(&mut session, load.verbose)?;
         setup.report.log_plan();
         if load.remote.is_none() {
@@ -267,13 +274,18 @@ pub(super) fn run(
         }
         setup.report.publish_live(&live);
         session.install_h6(&coefficients).map_err(|e| format!("Direct H6 install: {e}"))?;
-        let mut owner = setup.load(&mut session, &lease, &live, &ple, &store, &spec, &load.fp8, load.vision, &load.kernels, load.steer.as_ref())?;
+        let mut owner = setup.load(&mut session, &lease, &live, &ple, &store, &spec, &load.fp8, vision, &load.kernels, load.steer.as_ref())?;
         owner.verify()?;
         taps = load
             .taps
             .map(|plan| owner.bind_taps(plan, &verified, &load.kernels, &load.model))
             .transpose()?;
-        owner.add_prompt_widths(&setup)?;
+        let loaded = owner.add_prompt_widths(&setup)?;
+        if let Some(t) = load.batch.and_then(|b| b.rows()) {
+            if !loaded.contains(&t) {
+                return Err(format!("requested Qwen4 prompt tile of {t} rows did not fit the command arena").into());
+            }
+        }
         if let Some((store, weights)) = &load.store {
             owner.keep_on_disk(store, weights, &load.kernels, &load.model, cfg.root())?;
         }
@@ -286,6 +298,7 @@ pub(super) fn run(
         if let Err(e) = ple.start_direct_ram(load.ple_tier, load.ple_prefix_reserve) {
             eprintln!("[gaudium] PLE background RAM loader not started: {e}");
         }
+        let mut left = Left::Whole;
         while let Some(request) = crate::engine::direct_host::next_request(&requests, |stop| owner.idle(stop))? {
             let (k, budget) = admit_for(
                 &request.prompt,
@@ -294,6 +307,7 @@ pub(super) fn run(
                 remote.is_some(),
                 cfg.max_ctx,
             )?;
+            owner.before_request(&mut on)?;
             let ple_before = ple.direct_stats();
             let done = match &load.calib {
                 // (a calibration load reads its prompts and generates nothing)
@@ -318,7 +332,8 @@ pub(super) fn run(
             if let Some(stats) = owner.prefix_stats() {
                 *load.stats.lock().unwrap_or_else(|e| e.into_inner()) = Some(stats);
             }
-            let vision = owner.finish_vision()?;
+            // (the model closes behind a failed step, and a session that lost one may take no program)
+            let vision = if done.as_ref().is_err_and(|e| !ends_alone(&**e)) { None } else { owner.finish_vision()? };
             if let Some(t) = taps.as_mut() {
                 t.finish()?;
             }
@@ -343,21 +358,23 @@ pub(super) fn run(
                         let _ = request.reply.send(Ok(Event::Rejected(e.to_string())));
                         continue;
                     }
-                    let _ = request.reply.send(Err(e.to_string()));
-                    Failed::from(e).closed_as_usual()?;
+                    let failed = Failed::from(e);
+                    let _ = request.reply.send(Err(failed.to_string()));
+                    left = failed.closed_as_usual()?;
                     break;
                 }
             }
         }
-        owner.verify()
+        left.verified(|| owner.verify())
     })();
     ple.log_direct_stats("total");
     live.set_phase("closing", "releasing Direct-SCAL block verifier");
+    let looked = reports::last_look(&mut session);
     let outcome = match taps.map(Taps::close).transpose() {
         Ok(_) => outcome,
         Err(e) => Err(direct_close::keep_closed(&load.teardown, format!("Direct NIC close: {e}")).into()),
     };
-    if let Err(e) = session.close() {
+    if let Err(e) = reports::end(session, looked) {
         let message = match outcome {
             Ok(()) => format!("Direct-SCAL close: {e}"),
             Err(err) => format!("{err}, Direct-SCAL close: {e}"),
@@ -488,7 +505,7 @@ fn verifier_plans_every_target_format_on_the_release_objects() -> Result<()> {
         spec.fp8_moe_experts = experts;
         for (ctx, draft) in [4096, 8192, 262_144, 1_048_576].into_iter().flat_map(|c| [(c, Some(&*drafter)), (c, None)]) {
             let name = if draft.is_some() { "DFlash2" } else { "no drafter" };
-            let setup = Setup::build(&spec, &kernels, draft, ctx, None, None, 0, Parked::default(), None)
+            let setup = Setup::build(&spec, &kernels, draft, ctx, None, None, 0, Parked::default(), None, None)
                 .map_err(|e| format!("{label} {name} {ctx}: {e}"))?;
             let gib = setup.report.totals().map(|b| format!("{:.2}", b as f64 / (1u64 << 30) as f64));
             eprintln!("PLAN {label} {name} ctx={ctx} [weights, kv, state, scratch, other] GiB = {gib:?}");

@@ -1,10 +1,10 @@
 //! Validate the fixed greedy mode and all requests before acquiring the card.
-use super::{SpecCliArgs, SpecRequest, ValidatedCli, LANES, MAX_CTX, VOCAB};
+use super::{SpecCliArgs, SpecRequest, SpecConfig, SpecMethod, LANES, MAX_CTX, VOCAB};
 
 // TODO(rusty-bends-overhaul): Refuse every non-B2, non-4096, sampled, seeded or non-K3
 // draft invocation before touching files or opening the device.
-pub(super) fn validate_cli(args: SpecCliArgs) -> std::result::Result<ValidatedCli, String> {
-    let draft_model = match args.draft_model {
+pub(super) fn validate_cli(args: &SpecCliArgs) -> std::result::Result<SpecConfig, String> {
+    let draft_model = match &args.draft_model {
         Some(p) if !p.as_os_str().is_empty() => p,
         Some(_) => return Err("--q4-direct-batch --draft-model path must be non-empty".into()),
         None => return Err("--q4-direct-batch --draft-k requires --draft-model <dir>".into()),
@@ -23,56 +23,44 @@ pub(super) fn validate_cli(args: SpecCliArgs) -> std::result::Result<ValidatedCl
             );
         }
     }
-    if args.lanes != LANES as u32 {
+    let batch = &args.batch;
+    if batch.lanes != LANES as u32 {
         return Err(format!(
             "--q4-direct-batch speculative mode requires --lanes {LANES}, got {}",
-            args.lanes
+            batch.lanes
         ));
     }
-    if args.max_ctx != MAX_CTX {
+    if batch.max_ctx != MAX_CTX {
         return Err(format!(
             "--q4-direct-batch speculative mode requires --max-ctx {MAX_CTX}, got {}",
-            args.max_ctx
+            batch.max_ctx
         ));
     }
-    if !args.temperature.is_finite()
-        || args.temperature != 0.0
-        || args.top_k != 0
-        || !args.top_p.is_finite()
-        || args.top_p != 1.0
+    if !batch.params.temperature.is_finite()
+        || batch.params.temperature != 0.0
+        || batch.params.top_k != 0
+        || !batch.params.top_p.is_finite()
+        || batch.params.top_p != 1.0
     {
         return Err(format!(
             "--q4-direct-batch speculative mode is greedy-only (requires temperature=0, top_k=0, top_p=1; got temp={}, top_k={}, top_p={})",
-            args.temperature, args.top_k, args.top_p
+            batch.params.temperature, batch.params.top_k, batch.params.top_p
         ));
     }
-    if args.seed.is_some() {
+    if batch.seed_set {
         return Err("--seed is unsupported for paired greedy Qwen4 DFlash2".into());
     }
-    if args.max_new == 0 {
+    if batch.params.max_new == 0 {
         return Err("--q4-direct-batch speculative mode requires --max-new >= 1".into());
     }
-    let model_dir = args
-        .model_dir
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or("--q4-direct-batch requires --model <dir>")?;
-    let kernels_dir = args
-        .kernels_dir
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or("--q4-direct-batch requires --kernels <dir>")?;
-    let h6_path = args
-        .h6_path
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or("--q4-direct-batch requires --h6 <path>")?;
-    Ok(ValidatedCli {
-        model_dir,
-        kernels_dir,
-        h6_path,
-        draft_model,
-        prompts_path: args.prompts_path,
-        out_path: args.out_path,
-        max_new: args.max_new,
-        stop_on_eos: args.stop_on_eos,
+    for (path, flag) in [(&batch.model, "--model"), (&batch.kernels, "--kernels"), (&batch.h6, "--h6")] {
+        if path.as_ref().is_none_or(|p| p.as_os_str().is_empty()) {
+            return Err(format!("--q4-direct-batch requires {flag}"));
+        }
+    }
+    Ok(SpecConfig {
+        method: SpecMethod::DFlash2 { draft_model: draft_model.clone() },
+        draft_k: vec![3],
     })
 }
 

@@ -9,15 +9,17 @@ use super::super::vision::{
     card::{tower, CardVision},
     Front, GlimmerVision,
 };
-use super::layout::{Drafter, WeightMode};
+use super::layout::{Drafter, Formats, WeightMode};
 use crate::engine::direct_close::{end_owner, keep_closed, owner_ended, Teardown};
 use crate::engine::direct_feed::Launch;
+use crate::engine::direct_load::packing::load_threads;
 use super::runtime::EmbedRows;
 use super::{
     kernels_dir,
     prompt::{self, Prompt, Ran},
     fusion::{self, Call, Fail, Mode, Pace, Route, Source, Stops, BLOCK},
     runtime::{ResidentModel, Tapping},
+    sample::{Picker, Scores},
     spec::DraftHost,
     HIDDEN, INTER, MAX_CTX, N_LAYERS, VOCAB,
 };
@@ -35,7 +37,7 @@ use crate::{
         lm_head::LmHeadPrecision,
         qwen3::{
             park_tier::ParkPlan,
-            prefix_cache::{ImageId, PrefixStats},
+            prefix_cache::{ImageId, PrefixStats, Reuse},
             samp_rt::dev_params, spec::SpecMethod, ForkRecord,
         },
         qwen4::direct::device::Lease,
@@ -112,7 +114,7 @@ fn layout_report(
     mem_report.add(
         crate::verified::HbmCat::CatKv,
         "kv-target",
-        if layout.values8 { "kv caches (bf16 keys, fp8 values)" } else { "kv caches" },
+        if layout.values8 { "kv caches (bf16 keys, fp8 values)" } else { "kv caches (bf16)" },
         layout.kv_bytes,
     );
     mem_report.add(
@@ -205,20 +207,20 @@ pub(super) fn add_vision(report: &mut crate::engine::mem_report::MemReport, [wei
 #[cfg(test)]
 pub(crate) fn plan_report_for(
     draft: Drafter,
-    mode: WeightMode,
+    formats: impl Into<Formats>,
     taps: Option<&DirectPlan>,
     vit: Option<&Tower>,
     prefix_slots: u64,
     park: Option<&ParkPlan>,
     max_ctx: u32,
 ) -> Reply<(crate::engine::mem_report::MemReport, u64)> {
-    plan_report_for_steer(draft, mode, taps, vit, prefix_slots, park, max_ctx, None)
+    plan_report_for_steer(draft, formats, taps, vit, prefix_slots, park, max_ctx, None)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_report_for_steer(
     draft: Drafter,
-    mode: WeightMode,
+    formats: impl Into<Formats>,
     taps: Option<&DirectPlan>,
     vit: Option<&Tower>,
     prefix_slots: u64,
@@ -226,10 +228,11 @@ pub(crate) fn plan_report_for_steer(
     max_ctx: u32,
     steer_layer: Option<usize>,
 ) -> Reply<(crate::engine::mem_report::MemReport, u64)> {
+    let formats = formats.into();
     let retain = taps.map(super::taps::retain);
     let tap_bytes = super::taps::workspace_bytes(taps)?;
-    let req = super::layout::ModelLayout::required_hbm_bytes_for_ctx_steer(draft, mode, retain, max_ctx, steer_layer);
-    let layout = super::layout::ModelLayout::build_for_ctx_steer(PLAN_BASE, req, draft, mode, retain, max_ctx, steer_layer)
+    let req = super::layout::ModelLayout::required_hbm_bytes_for_ctx_steer(draft, formats, retain, max_ctx, steer_layer);
+    let layout = super::layout::ModelLayout::build_for_ctx_steer(PLAN_BASE, req, draft, formats, retain, max_ctx, steer_layer)
         .map_err(|e| e.to_string())?;
     let split = vit.map(DirectVit::hbm_split).transpose().map_err(|e| e.to_string())?;
     let vit_bytes = split.map_or(0, |s| s.iter().sum());
@@ -280,13 +283,13 @@ fn kept_beside(cfg: &EngineConfig, profile: bool, usable: impl FnOnce() -> Optio
         return Ok(cfg.clone());
     }
     let (mode, _) = mode_of(cfg)?;
-    let wmode = WeightMode::from_precision(cfg.precision).unwrap_or(WeightMode::Bf16);
-    let drafter = drafter_of(cfg, mode, wmode.is_fp8());
+    let formats = formats_of(cfg)?;
+    let drafter = drafter_of(cfg, mode, formats.fp8());
     let (taps, vit) = (tap_plan(cfg, profile)?, vision_tower(cfg)?);
     let steer_layer = steer_plan_of(cfg)?.map(|s| s.layer);
     let max_ctx = cfg.max_ctx.min(u64::from(MAX_CTX)) as u32;
     let prefix_slots = crate::engine::direct_prefix::fit_kept("Muse Glimmer Direct", prompt::slots(cfg), usable, |n| {
-        Ok(plan_report_for_steer(drafter, wmode, taps.as_ref(), vit.as_ref(), n, None, max_ctx, steer_layer)?.1)
+        Ok(plan_report_for_steer(drafter, formats, taps.as_ref(), vit.as_ref(), n, None, max_ctx, steer_layer)?.1)
     })?;
     Ok(EngineConfig { prefix_slots, ..cfg.clone() })
 }
@@ -320,16 +323,16 @@ pub(crate) fn park_for(cfg: &EngineConfig, profile: bool) -> Reply<Option<ParkPl
         return Ok(None);
     }
     let (mode, _) = mode_of(cfg)?;
-    let wmode = WeightMode::from_precision(cfg.precision).unwrap_or(WeightMode::Bf16);
-    let drafter = drafter_of(cfg, mode, wmode.is_fp8());
+    let formats = formats_of(cfg)?;
+    let drafter = drafter_of(cfg, mode, formats.fp8());
     let taps = tap_plan(cfg, profile)?;
     let vit = vision_tower(cfg)?;
     let steer_layer = steer_plan_of(cfg)?.map(|s| s.layer);
     let max_ctx = cfg.max_ctx.min(u64::from(MAX_CTX)) as u32;
-    let (_, base) = plan_report_for_steer(drafter, wmode, taps.as_ref(), vit.as_ref(), slots, None, max_ctx, steer_layer)?;
+    let (_, base) = plan_report_for_steer(drafter, formats, taps.as_ref(), vit.as_ref(), slots, None, max_ctx, steer_layer)?;
     let retain = taps.as_ref().map(super::taps::retain);
-    let req = super::layout::ModelLayout::required_hbm_bytes_for_ctx_steer(drafter, wmode, retain, max_ctx, steer_layer);
-    let layout = super::layout::ModelLayout::build_for_ctx_steer(PLAN_BASE, req, drafter, wmode, retain, max_ctx, steer_layer)
+    let req = super::layout::ModelLayout::required_hbm_bytes_for_ctx_steer(drafter, formats, retain, max_ctx, steer_layer);
+    let layout = super::layout::ModelLayout::build_for_ctx_steer(PLAN_BASE, req, drafter, formats, retain, max_ctx, steer_layer)
         .map_err(|e| e.to_string())?;
     let usable = match cfg.park_told {
         Some(_) => None,
@@ -411,7 +414,7 @@ enum Event {
     Tapped(usize),
     /// A full logits row of input position `pos` for the request's own
     /// picker, with the channel of its token.
-    Pick(Vec<u16>, u32, SyncSender<i32>),
+    Pick(Scores, u32, SyncSender<Option<i32>>),
     /// What the owner's reporter was told: prompt rows, the first token or a step.
     Launch(Launch),
     /// The block the next pass verifies, for a request that shows its drafts.
@@ -425,7 +428,7 @@ struct Request {
     prompt: Vec<u32>,
     max_new: usize,
     /// Start from what the last prompts left on the card, where this one begins the same.
-    reuse: bool,
+    reuse: Reuse,
     stop_on_eos: bool,
     extra_eos_ids: Vec<i32>,
     force_tokens: Option<Vec<i32>>,
@@ -657,10 +660,11 @@ pub(super) trait Host {
     /// A step's leading `rows` rows became final and their readouts are in
     /// the request's tap.
     fn tapped(&mut self, _rows: usize) {}
-    /// The token after the full logits row of input position `pos`, picked
-    /// with the request's penalties, bias, grammar and log probabilities.
+    /// The token after the logits row of input position `pos`, picked
+    /// with the request's penalties, bias, grammar and log probabilities, or
+    /// None where the row's list does not decide it.
     /// Only a host whose request [`super::sample::reads_rows`] is asked.
-    fn pick(&mut self, _row: Vec<u16>, _pos: u32) -> Reply<i32> {
+    fn pick(&mut self, _scores: Scores, _pos: u32) -> Reply<Option<i32>> {
         Err("this Muse Glimmer host picks no rows".into())
     }
     /// The request's progress, behind the tokens it counts.
@@ -670,6 +674,10 @@ pub(super) trait Host {
     /// The host picks the request's rows although its fields do not say so
     /// (the parent of a worker child holds them).
     fn picks_rows(&self) -> bool {
+        false
+    }
+    /// And that host takes the lists of their best scores first.
+    fn picks_lists(&self) -> bool {
         false
     }
     /// Reports a `Mode::Auto` prompt-boundary verdict back to the caller/parent.
@@ -732,22 +740,52 @@ pub(super) fn mode_of(cfg: &EngineConfig) -> Reply<(Mode, Option<PathBuf>)> {
     }
 }
 
+/// The formats a load of `cfg` runs. Its admission, its memory plan and what it shows take them from
+/// here, and its worker is told them.
+// TODO(rusty-bends-overhaul): a load gets the values `--kv-cache` names or none at all; lanes without
+// pages attend over BF16 values.
+pub(crate) fn formats_of(cfg: &EngineConfig) -> Reply<Formats> {
+    formats_with(cfg, cfg.lanes > 1)
+}
+
+/// [`formats_of`] a load whose lanes, also a single one, attend as [`super::batch`] has them.
+pub(super) fn batch_formats_of(cfg: &EngineConfig) -> Reply<Formats> {
+    formats_with(cfg, true)
+}
+
+fn formats_with(cfg: &EngineConfig, batch: bool) -> Reply<Formats> {
+    let unsettled = Formats::resolve(WeightMode::from_precision(cfg.precision).unwrap_or(WeightMode::Bf16), cfg.kv_fp8_values);
+    let lanes = if batch && unsettled.values8 { Some(super::batch::LaneLoad::shape(cfg, unsettled)?.attn()?) } else { None };
+    settled(unsettled, cfg.kv_fp8_values, lanes)
+}
+
+/// `lanes`: how the lanes of a batch owner attend (`None`: the owner of one lane, which has pages).
+fn settled(formats: Formats, asked: Option<bool>, lanes: Option<super::batch::LaneAttn>) -> Reply<Formats> {
+    let paged = !matches!(lanes, Some(super::batch::LaneAttn::Single));
+    let formats = Formats { values8: formats.values8 && paged, ..formats };
+    if asked == Some(true) && !formats.values8 {
+        return Err("--kv-cache bf16-fp8 of Direct Muse Glimmer needs --precision fp8, and with several lanes ones that attend in pages".into());
+    }
+    Ok(formats)
+}
+
 pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
-    crate::core::kv_cache::check_values(cfg.kv_fp8_values, "Direct Muse Glimmer")?;
+    if !matches!(cfg.kv_dtype, KvDtype::KvBf16) {
+        return Err("Direct Muse Glimmer keeps BF16 keys: --kv-cache takes bf16, or bf16-fp8 for FP8 values".into());
+    }
     if (2..=64).contains(&cfg.lanes) {
         super::batch::lane_context(cfg.lanes as u32, cfg.max_ctx)?;
     }
     if cfg.max_ctx > u64::from(MAX_CTX)
         || cfg.lanes == 0
         || cfg.lanes > 64
-        || !matches!(cfg.kv_dtype, KvDtype::KvBf16)
         || !matches!(cfg.lm_head, LmHeadPrecision::Bf16)
         || cfg.kv_calibrate || cfg.kv_scales.is_some()
         || cfg.weight_patch.is_some()
         || !cfg.live_patches.is_empty()
     {
         return Err(
-            "Direct Muse Glimmer supports BF16 K/V and lm_head, 1 to 64 lanes, max_ctx <= 1048576, without weight patches"
+            "Direct Muse Glimmer supports a BF16 lm_head, 1 to 64 lanes, max_ctx <= 1048576, without weight patches"
                 .into(),
         );
     }
@@ -793,7 +831,9 @@ pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
         return Err("Direct Muse Glimmer requires the Muse-Glimmer-1.5-30B BF16 checkpoint".into());
     }
     let mut model = model;
+    let formats = formats_of(cfg)?;
     model.fp8_weights = fp8;
+    model.bf16_values = fp8 && !formats.values8;
     model.lbf16_weights = wmode.is_lbf16();
     if let Some(dir) = &draft_dir {
         super::spec::check_draft_checkpoint(dir)?;
@@ -807,23 +847,40 @@ pub(super) enum Vision {
     Host(GlimmerVision),
 }
 
+/// The encoder of a load that takes images, as the card is opened: the one on the host is loaded, the
+/// one on the card is not.
+pub(super) enum Early {
+    Card(Tower),
+    Host(GlimmerVision),
+}
+
+impl Early {
+    /// `tower` for the card, or the encoder on the host, loaded here: a host without room for it leaves
+    /// the card to the other models.
+    pub(super) fn load(model_dir: &Path, tower: Option<&Tower>) -> Reply<Self> {
+        Ok(match tower {
+            Some(tower) => Early::Card(tower.clone()),
+            None => Early::Host(GlimmerVision::load(model_dir).map_err(|e| format!("Muse Glimmer vision load: {e}"))?),
+        })
+    }
+}
+
 impl Vision {
-    /// Loads the encoder of a load that takes images: `tower` on the card, or the one on the host.
+    /// The encoder, once the card is open.
     pub(super) fn load(
         session: &mut DagSession,
         kernels_dir: &Path,
         model_dir: &Path,
-        tower: Option<&Tower>,
+        early: Early,
         live: &crate::live_report::LiveReporter,
     ) -> Reply<Self> {
-        let loaded = if let Some(tower) = tower {
-            live.set_phase("loading", "loading Muse Glimmer vision tower");
-            CardVision::load(session, kernels_dir, model_dir, tower.clone()).map(Vision::Card).map_err(|e| e.to_string())
-        } else {
-            live.set_phase("loading", "loading Muse Glimmer vision tower (host)");
-            GlimmerVision::load(model_dir).map(Vision::Host)
-        };
-        loaded.map_err(|e| format!("Muse Glimmer vision load: {e}"))
+        match early {
+            Early::Host(host) => Ok(Vision::Host(host)),
+            Early::Card(tower) => {
+                live.set_phase("loading", "loading Muse Glimmer vision tower");
+                CardVision::load(session, kernels_dir, model_dir, tower).map(Vision::Card).map_err(|e| format!("Muse Glimmer vision load: {e}"))
+            }
+        }
     }
 
     fn encode(
@@ -1235,6 +1292,9 @@ fn owner_loop(
     init: SyncSender<([u64; 5], bool)>,
     rx: mpsc::Receiver<Request>,
 ) -> Reply<()> {
+    let vision = load.vision.then(|| Early::load(&load.model_dir, load.vit.as_ref())).transpose()?;
+    // (an encoder on the host is loaded by then and no longer in what the host has left)
+    crate::engine::direct_load::host::check(&super::runtime::host_steps(load.fp8.as_ref(), load.drafter, load_threads()), [])?;
     let (_exclusive, lease) = crate::engine::direct_owner::acquire(load.parent)?;
     let live = crate::live_report::LiveReporter::for_active_device(&load.model_dir);
     live.set_phase("loading", "opening Muse Glimmer Direct");
@@ -1243,16 +1303,9 @@ fn owner_loop(
     let tap_bytes = super::taps::workspace_bytes(plan.as_ref())?;
     let max_ctx_u32 = load.max_ctx.min(u64::from(MAX_CTX)) as u32;
     let steer_layer = load.steer.as_ref().map(|s| s.layer);
-    let wmode = if load.fp8.is_some() {
-        WeightMode::Fp8
-    } else if load.lbf16 {
-        WeightMode::Lbf16
-    } else {
-        WeightMode::Bf16
-    };
     let (planned, planned_total) = plan_report_for_steer(
         load.drafter,
-        wmode,
+        Formats::of(&load.spec),
         plan.as_ref(),
         load.vit.as_ref(),
         load.prefix,
@@ -1298,7 +1351,7 @@ fn owner_loop(
         &live,
     )
     .map_err(|e| format!("Muse Glimmer Direct load: {e}"))?;
-    let vision = load.vision.then(|| Vision::load(&mut resident.session, &load.kernels_dir, &load.model_dir, load.vit.as_ref(), &live));
+    let vision = vision.map(|early| Vision::load(&mut resident.session, &load.kernels_dir, &load.model_dir, early, &live));
     let vision = match vision.transpose() {
         Ok(vision) => vision,
         Err(e) => return Err(load_failed(e, resident.close())),
@@ -1562,14 +1615,19 @@ pub(crate) fn drafter_of(cfg: &EngineConfig, mode: Mode, fp8: bool) -> Drafter {
     Drafter::resolve(mode.has_drafter(), fp8, cfg.step.draft_fp8)
 }
 
-fn serving_bytes_mode(draft: Drafter, mode: WeightMode, max_ctx: u32) -> u64 {
-    super::layout::ModelLayout::required_hbm_bytes_for_ctx(draft, mode, None, max_ctx) + SESSION_BYTES
+/// Whether a load of `cfg`, whose weights are FP8 or not (`fp8`), runs its drafter in FP8.
+pub(crate) fn drafter_fp8(cfg: &EngineConfig, fp8: bool) -> bool {
+    mode_of(cfg).is_ok_and(|(mode, _)| drafter_of(cfg, mode, fp8).fp8())
+}
+
+fn serving_bytes_mode(draft: Drafter, formats: impl Into<Formats>, max_ctx: u32) -> u64 {
+    super::layout::ModelLayout::required_hbm_bytes_for_ctx(draft, formats, None, max_ctx) + SESSION_BYTES
 }
 
 /// HBM bytes a served Muse Glimmer Direct owner reserves (layout + session headroom)
 /// without a drafter or taps, with BF16 weights at full 1M context.
 pub fn serving_bytes() -> u64 {
-    serving_bytes_mode(Drafter::Absent, WeightMode::Bf16, MAX_CTX)
+    serving_bytes_mode(Drafter::Absent, Formats::BF16, MAX_CTX)
 }
 
 /// [`serving_bytes_for`] of several lanes, and what they have beside their context.
@@ -1587,20 +1645,15 @@ pub(crate) fn serving_lanes(cfg: &EngineConfig, profile: bool) -> Reply<(u64, cr
 pub fn serving_bytes_for(cfg: &EngineConfig, profile: bool) -> Reply<u64> {
     let cfg = &kept_config(cfg, profile)?;
     let (mode, _) = mode_of(cfg)?;
-    let wmode = WeightMode::from_precision(cfg.precision).ok_or(
-        "--precision hybrid-moe-fp8 is for mixture-of-experts models; Direct Muse Glimmer takes bf16, fp8 or lbf16",
-    )?;
     if cfg.lanes > 1 {
-        if wmode.is_lbf16() {
-            return Err("Direct Muse Glimmer --precision lbf16 supports 1 lane only".into());
-        }
         return super::batch::LaneLoad::of(cfg, profile)?.bytes();
     }
+    let formats = formats_of(cfg)?;
     let taps = tap_plan(cfg, profile)?;
     let steer_layer = steer_plan_of(cfg)?.map(|s| s.layer);
     Ok(plan_report_for_steer(
-        drafter_of(cfg, mode, wmode.is_fp8()),
-        wmode,
+        drafter_of(cfg, mode, formats.fp8()),
+        formats,
         taps.as_ref(),
         vision_tower(cfg)?.as_ref(),
         prompt::slots(cfg),
@@ -1695,6 +1748,8 @@ pub(super) fn load_owner(
         store: match &cfg.prompt_store {
             Some(store) => {
                 crate::prompt_store::Store::check_dir(store)?;
+                // LBF16 decompresses bit-exact BF16 weights and tiles N only (same K reduction and
+                // BF16 KV layout), so BF16 and LBF16 intentionally share prompt-store files.
                 Some((store.clone(), [direct_files::weights(cfg, spec.fp8_weights), format!("{drafter:?}")]))
             }
             None => None,
@@ -1833,12 +1888,12 @@ fn pump(
                 // the request, not the engine: the owner gets a stand-in token
                 // and stops at its next check.
                 let picked = if host_err.is_some() {
-                    0
+                    Some(0)
                 } else {
                     host.pick(row, pos).unwrap_or_else(|e| {
                         host_err.get_or_insert(format!("Muse Glimmer pick: {e}"));
                         stop.store(true, Ordering::Relaxed);
-                        0
+                        Some(0)
                     })
                 };
                 let _ = tx.send(picked);
@@ -1889,12 +1944,15 @@ impl Host for TapHost<'_> {
             .ok_or("a DFusion call reached a request without a tap")?;
         fusion::serve_tap(tap, call, generated)
     }
-    fn pick(&mut self, mut row: Vec<u16>, pos: u32) -> Reply<i32> {
+    fn pick(&mut self, scores: Scores, pos: u32) -> Reply<Option<i32>> {
         let (p, control) = self
             .picker
             .as_mut()
             .ok_or("a row reached a request without a picker")?;
-        control.pick_row(p, &mut row, pos + 1, pos)
+        match scores {
+            Scores::List(list) => control.pick_list(p, &list, VOCAB, pos + 1, pos),
+            Scores::Row(mut row) => control.pick_row(p, &mut row, pos + 1, pos).map(Some),
+        }
     }
 }
 
@@ -2009,17 +2067,18 @@ impl Engine {
         let stop = Arc::new(AtomicBool::new(host.cancelled()));
         // A worker child's request arrives without the fields its parent picks with.
         let rows = super::sample::reads_rows(p) || host.picks_rows();
+        let lists = host.picks_lists() || crate::engine::listed_pick::serves(p, VOCAB as u64);
         let (reply, events) = mpsc::sync_channel(1);
         let req = Request {
             images,
             prompt: prompt.iter().map(|&v| v as u32).collect(),
             max_new: budget.max_new() as usize,
-            reuse: p.cache_prompt,
+            reuse: p.reuse(),
             stop_on_eos: p.stop_on_eos,
             extra_eos_ids: p.extra_eos_ids.clone(),
             force_tokens: p.force_tokens.clone(),
             route,
-            pick: super::sample::Choice::new(p, rows.then(|| row_pick(&reply)))?,
+            pick: super::sample::Choice::new(p, rows.then(|| Picker { pick: row_pick(&reply), lists }))?,
             tap: p.insight.clone().filter(|_| self.tapped),
             shows: p.ghost.is_some(),
             steer_dose,
@@ -2406,6 +2465,100 @@ mod tests {
         assert_eq!(kept_beside(&single, false, || None).unwrap().prefix_slots, 0);
     }
 
+    // What `--kv-cache` asks for is what the load plans, what its worker is told and plans, and what the
+    // server shows. A choice this engine does not run is refused before a card is asked for.
+    #[test]
+    fn the_values_asked_for_are_planned_told_and_shown() {
+        use super::super::layout::ModelLayout;
+        use crate::core::kv_cache::{of_word, parse_kv_cache};
+        let dir = std::env::temp_dir().join(format!("gaudium-mg-values-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), crate::engine::muse_glimmer::tests::glimmer_15_config()).unwrap();
+        let mut sizes = Vec::new();
+        // (32 lanes of 4,096 positions attend in one shot, over BF16 values with any weights)
+        for ((lanes, ctx), fp8) in [(1, 65_536), (2, 65_536), (32, 4096)].into_iter().flat_map(|l| [(l, false), (l, true)]) {
+            let paged = lanes < 32;
+            for (word, want) in [(None, Some(fp8 && paged)), (Some("bf16"), Some(false)), (Some("bf16-fp8"), (fp8 && paged).then_some(true)), (Some("fp8"), None), (Some("k8v4"), None)] {
+                let what = format!("{lanes} x {ctx}, FP8 weights {fp8}, {word:?}");
+                let mut c = EngineConfig { model_dir: dir.clone(), max_ctx: ctx, prefix_slots: 0, ..cfg(lanes, None) };
+                c.precision = if fp8 { WeightPrecision::Fp8 } else { WeightPrecision::Bf16 };
+                if let Some(word) = word {
+                    (c.kv_dtype, c.kv_fp8_values) = parse_kv_cache(word).unwrap();
+                }
+                let Some(want) = want else {
+                    assert!(descriptor(&c).unwrap_err().contains("bf16-fp8"), "{what}");
+                    continue;
+                };
+                let of = |c: &EngineConfig| {
+                    let (spec, formats) = (descriptor(c).unwrap(), formats_of(c).unwrap());
+                    assert_eq!(formats, Formats::of(&spec), "{what}");
+                    let planned = if c.lanes > 1 {
+                        super::super::batch::LaneLoad::of(c, false).unwrap().plans_values8()
+                    } else {
+                        let bytes = ModelLayout::required_hbm_bytes_for_ctx(Drafter::Absent, formats, None, ctx as u32);
+                        ModelLayout::build_for_ctx(PLAN_BASE, bytes, Drafter::Absent, formats, None, ctx as u32).unwrap().values8
+                    };
+                    assert_eq!((planned, crate::engine::fp8_values(&spec)), (want, want), "{what}");
+                    (spec, serving_bytes_for(c, false).unwrap())
+                };
+                let (spec, bytes) = of(&c);
+                let mut registered = ModelSpec { bf16_values: want, ..spec.clone() };
+                crate::engine::settle_values(&mut registered, || c.clone());
+                assert_eq!(crate::engine::planned_fp8_values(registered, c.kv_fp8_values), want, "{what}");
+                assert_eq!(batch_formats_of(&c).unwrap(), Formats::of(&spec), "{what}");
+                let mut worker = c.clone();
+                (worker.kv_dtype, worker.kv_fp8_values) = of_word(crate::engine::kv_word(&spec).into()).unwrap();
+                assert_eq!((worker.kv_fp8_values, of(&worker).1), (Some(want), bytes), "{what}");
+                sizes.push((lanes, fp8, want, bytes));
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        // one lane of a batch owner without pages (GAUDIUM_MG_LANE_PAGES=0)
+        let one_shot = |asked| settled(Formats::resolve(WeightMode::Fp8, asked), asked, Some(super::super::batch::lane_context_with(1, 4096, false).unwrap()));
+        assert_eq!([one_shot(None), one_shot(Some(false))].map(|f| f.unwrap().values8), [false; 2]);
+        assert!(one_shot(Some(true)).unwrap_err().contains("bf16-fp8"));
+        // BF16 values take their room in the plan
+        let size = |lanes, values| sizes.iter().find(|s| (s.0, s.1, s.2) == (lanes, true, values)).unwrap().3;
+        for lanes in [1, 2] {
+            assert!(size(lanes, false) > size(lanes, true) + (200 << 20), "{lanes} lanes: {sizes:?}");
+        }
+    }
+
+    // LBF16 weights are BF16 ones in fewer bytes: they go with BF16 values, and no choice of the values makes
+    // them FP8 or plain ones on the way to the plan, the worker and what is shown.
+    #[test]
+    fn lbf16_weights_and_the_values_are_chosen_apart() {
+        use crate::core::kv_cache::{of_word, parse_kv_cache};
+        let dir = std::env::temp_dir().join(format!("gaudium-mg-lbf16-values-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), crate::engine::muse_glimmer::tests::glimmer_15_config()).unwrap();
+        let of = |precision, word: Option<&str>| {
+            let mut c = EngineConfig { model_dir: dir.clone(), max_ctx: 65_536, prefix_slots: 0, precision, ..cfg(1, None) };
+            if let Some(word) = word {
+                (c.kv_dtype, c.kv_fp8_values) = parse_kv_cache(word).unwrap();
+            }
+            c
+        };
+        let plain = serving_bytes_for(&of(WeightPrecision::Bf16, None), false).unwrap();
+        for word in [None, Some("bf16")] {
+            let mut c = of(WeightPrecision::Lbf16, word);
+            for side in ["parent", "worker"] {
+                let spec = descriptor(&c).unwrap();
+                assert_eq!(Formats::of(&spec), Formats { weights: WeightMode::Lbf16, values8: false }, "{side}, {word:?}");
+                assert_eq!((formats_of(&c).unwrap(), spec.lbf16_weights, spec.fp8_weights), (Formats::of(&spec), true, false), "{side}, {word:?}");
+                assert!(serving_bytes_for(&c, false).unwrap() + (10 << 30) < plain, "{side}, {word:?}");
+                let mut registered = ModelSpec { bf16_values: false, ..spec.clone() };
+                crate::engine::settle_values(&mut registered, || c.clone());
+                assert!(!crate::engine::planned_fp8_values(registered, c.kv_fp8_values));
+                (c.kv_dtype, c.kv_fp8_values) = of_word(crate::engine::kv_word(&spec).into()).unwrap();
+            }
+        }
+        for word in ["bf16-fp8", "fp8", "k8v4"] {
+            assert!(descriptor(&of(WeightPrecision::Lbf16, Some(word))).unwrap_err().contains("bf16-fp8"), "{word}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     // The drafter follows the target's format unless one was asked for, and
     // the plan is sized for the format that will be loaded.
     #[test]
@@ -2622,11 +2775,18 @@ mod tests {
             let mut row = vec![0u16; VOCAB];
             row[3] = 0x4080; // 4.0, banned
             row[7] = 0x4000; // 2.0
-            assert_eq!(pick(row.clone(), 8), Ok(7));
+            let of = |row: &[u16]| Scores::Row(row.to_vec());
+            // the list of the same row gives the same token, and one that does not decide leaves it to the row
+            let list = |row: &[u16]| Scores::List(crate::engine::direct_row_list::list_of(&[row, &vec![0xC47A; VOCAB.next_multiple_of(128) - VOCAB]].concat()));
+            assert_eq!(pick(list(&row), 8), Ok(Some(7)));
+            row[7] = 0;
+            assert_eq!(pick(list(&row), 9), Ok(None));
+            row[7] = 0x4000;
+            assert_eq!(pick(of(&row), 9), Ok(Some(7)));
             reply.send(Ok(Event::Token(7))).unwrap();
             assert!(!owner_stop.load(Ordering::Relaxed));
             row[5] = 0x7fc0; // NaN: the picker refuses the row
-            assert_eq!(pick(row, 9), Ok(0));
+            assert_eq!((pick(list(&row), 10), pick(of(&row), 10)), (Ok(None), Ok(Some(0))));
             assert!(owner_stop.load(Ordering::Relaxed));
             reply.send(Ok(Event::Token(0))).unwrap();
             reply.send(Ok(Event::Done(Box::default()))).unwrap();
@@ -2653,7 +2813,7 @@ mod tests {
         let tap = crate::logprobs::LogprobTap::new(1);
         let p = GenParams { force_tokens: Some(vec![7]), logprobs: Some(tap.clone()), ..Default::default() };
         let (reply, events) = mpsc::sync_channel::<Reply<Event>>(1);
-        let pick = crate::engine::muse_glimmer::direct::sample::Choice::new(&p, Some(row_pick(&reply))).unwrap();
+        let pick = crate::engine::muse_glimmer::direct::sample::Choice::new(&p, Some(Picker { pick: row_pick(&reply), lists: false })).unwrap();
         let force = p.force_tokens.clone();
         let owner = thread::spawn(move || {
             let mut row = vec![0u8; 2 * VOCAB];
