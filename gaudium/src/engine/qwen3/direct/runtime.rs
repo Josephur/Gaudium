@@ -18,6 +18,7 @@ use crate::engine::direct_batch_worker::Serve;
 use crate::engine::direct_row_list;
 use crate::engine::direct_close::{keep_closed, Failed, Left};
 use crate::engine::direct_experts::reports::{self, Counters};
+use crate::engine::direct_refusal::settled_or_noted;
 use crate::engine::direct_load::check_stop;
 use crate::engine::direct_host;
 use crate::engine::direct_lanes::Stride;
@@ -1478,19 +1479,38 @@ fn command_sets(p: commands::Profile, l: &Layout) -> Result<Vec<Choice>> {
     if step::whole::applies(l) { commands::filled(sets, l.geom.experts > 0) } else { Ok(sets) }
 }
 
+/// All that the prompts of a load could have in the room for commands that several lanes have (`wide`).
+fn without_lanes(profile: commands::Profile, groups: u64, wide: u64) -> Result<Choice> {
+    Ok(commands::Profile { wide, ..profile }.for_context(groups)?.last().copied().ok_or("no Direct command plans")?)
+}
+
 /// The command plan of a load that `plans` lanes share, and those of them whose programs it holds:
 /// the first ones that fit, so shorter views of the lanes' attention go before a load is refused.
-/// The programs the prompts can do without go before them.
+/// The programs the prompts can do without go before them. (Of the plans whose lanes verify their drafts in
+/// turns, whose shorter views are many for little, it is the first one that costs the prompts the fewest.)
 // TODO(rusty-bends-overhaul): the one plan offered holds every program the lanes prepare.
 fn lane_choice(profile: commands::Profile, groups: u64, plans: Vec<batch::Plan>) -> Result<(Choice, batch::Plan)> {
-    let mut last = "no plan of the lanes".into();
+    let full = without_lanes(profile, groups, plans.first().map_or(0, |p| p.wide))?;
+    let (mut last, mut best): (_, Option<(usize, Choice, batch::Plan)>) = ("no plan of the lanes".into(), None);
     for lanes in plans {
+        if best.is_some() && !lanes.takes_turns() {
+            break;
+        }
         match (commands::Profile { lanes: Some(lanes.commands), wide: lanes.wide, ..profile }).for_context(groups) {
-            Ok(choices) => return Ok((choices.last().copied().ok_or("no Direct command plans")?, lanes)),
+            Ok(choices) => {
+                let choice = choices.last().copied().ok_or("no Direct command plans")?;
+                let gone = choice.lost(full);
+                if !lanes.takes_turns() || gone == 0 {
+                    return Ok((choice, lanes));
+                }
+                if best.as_ref().is_none_or(|b| gone < b.0) {
+                    best = Some((gone, choice, lanes));
+                }
+            }
             Err(e) => last = e,
         }
     }
-    Err(format!("the programs of several lanes do not fit: {last}").into())
+    best.map(|(_, choice, lanes)| (choice, lanes)).ok_or_else(|| format!("the programs of several lanes do not fit: {last}").into())
 }
 
 /// What the owner takes for itself beside the command memory and the H6 coefficients: the setup
@@ -1638,8 +1658,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     let (choices, lanes) = if cfg.lanes > 1 {
         let tapped = batch::Tapped::of(taps.as_ref());
         let (choice, lanes) = lane_choice(profile, layout.paged_groups(), batch::Plan::of(cfg, &load.model, &layout, &gs, tapped)?)?;
-        let alone = profile.for_context(layout.paged_groups())?;
-        let gone = alone.last().map_or(vec![], |full| choice.left_out(*full));
+        let gone = choice.left_out(without_lanes(profile, layout.paged_groups(), lanes.wide)?);
         if !gone.is_empty() {
             eprintln!("[gaudium] Direct {source}: beside the lanes' programs the prompts do without these optional ones: {}", gone.join(", "));
         }
@@ -1729,6 +1748,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     let mut hooks = None;
     // (what reads the steps of several lanes)
     let mut readers = None;
+    let mut serving = false;
     let work = (|| -> Result<Left> {
         lease.verify()?;
         if s.has_compact_mme() != routed || fs::read_to_string("/proc/self/maps")?.contains("libSynapse.so") {
@@ -2340,6 +2360,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
                 let pictures = load.vision.as_ref().zip(inputs).map(|(spec, inputs)| super::image::Pictures::new("Qwen3", cfg, spec, inputs));
                 let mut server = batch::Server::new(&mut runner, lanes, &load, pictures, card, readers.as_mut(), ledger)?;
                 live.set_phase("idle", "ready");
+                serving = true;
                 let left = serve(&mut server)?;
                 drop(server);
                 return left.verified(|| runner.verify()).map(|()| left);
@@ -2348,6 +2369,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             _ => return Err("a load of several lanes needs a server of them".into()),
         };
         live.set_phase("idle", "ready");
+        serving = true;
         started
             .send(Prepared {
                 profile: live.profile_handle(),
@@ -2425,6 +2447,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
         left.verified(|| runner.verify()).map(|()| left)
     })();
     let looked = reports::last_look(&mut s);
+    let work = work.map_err(|e| if serving { e } else { settled_or_noted(e.to_string(), &mut s, &load.teardown).into() });
     // No command or readout may outlive any of its tensor bindings.
     live.set_phase("closing", format!("retiring Direct {source} hooks"));
     let retired = hooks.map(nic::Hooks::close).transpose().and(readers.map(|r| Ok(r.close()?)).transpose());
@@ -3453,6 +3476,11 @@ fn watched(cfg: &crate::engine::EngineConfig, model: &super::ModelSpec) -> Optio
     if cfg.lanes <= 1 { nic::watched(model) } else { None }
 }
 
+/// The one of `plans` that fits beside the load `one`, and the programs that load has then.
+pub(super) fn lanes_beside(model: &super::ModelSpec, one: &Layout, images: bool, tower: Option<&Tower>, taps: Option<&DirectPlan>, plans: Vec<batch::Plan>) -> Result<(Choice, batch::Plan)> {
+    lane_choice(command_profile(model, one, false, images, tower, None, taps.map_or(0, DirectPlan::command_pages))?, one.paged_groups(), plans)
+}
+
 /// The memory of the lanes `cfg` asks for beside the load `one`, which read images with `vs` or text
 /// alone, with the readers of `taps`.
 pub(super) fn lanes_plan(
@@ -3465,9 +3493,7 @@ pub(super) fn lanes_plan(
 ) -> Result<crate::engine::mem_report::MemReport> {
     let cfg = &crate::engine::EngineConfig { vision_max_patches: if vs.is_some() { cfg.vision_max_patches } else { 0 }, ..cfg.clone() };
     let tower = vision_tower(cfg, vs)?;
-    let obs_pages = taps.map_or(0, DirectPlan::command_pages);
-    let profile = command_profile(model, one, false, vs.is_some(), tower.as_ref(), None, obs_pages)?;
-    let (choice, lanes) = lane_choice(profile, one.paged_groups(), batch::Plan::of(cfg, model, one, gs, batch::Tapped::of(taps))?)?;
+    let (choice, lanes) = lanes_beside(model, one, vs.is_some(), tower.as_ref(), taps, batch::Plan::of(cfg, model, one, gs, batch::Tapped::of(taps))?)?;
     plan(one, taps.map_or(0, DirectPlan::hbm_bytes), tower.as_ref(), None, Some(&lanes), choice.plan)
 }
 

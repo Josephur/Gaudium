@@ -699,7 +699,7 @@ impl BatchLaneServer for Server {
         }
         let prompts = match engine.prompts(cfg, &kept) {
             Ok(p) => p,
-            Err(e) => return Err(direct_owner::load_failed(e, engine.close(Left::Whole))),
+            Err(e) => return Err(engine.ends(e)),
         };
         engine.owner.live.set_phase("idle", "ready");
         let pictures = options.images.map(|i| Pictures::new(cfg, 1, i.spec));

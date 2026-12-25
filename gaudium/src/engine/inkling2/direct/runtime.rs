@@ -938,7 +938,7 @@ impl Engine {
         let (reports, kernels, routes, hbm) = match loaded {
             Ok(v) => v,
             Err(e) => {
-                return Err(crate::engine::direct_owner::load_failed(e, reports::close(session)));
+                return Err(crate::engine::direct_owner::load_failed(crate::engine::direct_refusal::settled(e, &mut session), reports::close(session)));
             }
         };
         let mut e = Engine {
@@ -987,7 +987,7 @@ impl Engine {
         match e.load(o, t0, taps.map(|plan| (plan, &arcs))) {
             Ok(()) => Ok(e),
             Err(err) => {
-                Err(crate::engine::direct_owner::load_failed(err, e.close(Left::Whole)))
+                Err(e.ends(err))
             }
         }
     }
@@ -2249,6 +2249,15 @@ impl Engine {
     pub(super) fn before_step(&mut self) -> Result<()> {
         let session = self.session.as_mut().ok_or("the Direct session is closed")?;
         self.reports.before_step(session).map_err(s)
+    }
+
+    /// The error of a load that ends with `why` on this open card, which is closed.
+    pub(super) fn ends(&mut self, why: String) -> String {
+        let why = match self.session.as_mut() {
+            Some(session) => crate::engine::direct_refusal::settled(why, session),
+            None => why,
+        };
+        crate::engine::direct_owner::load_failed(why, self.close(Left::Whole))
     }
 
     /// Releases every program where the session still can, drains and closes it.

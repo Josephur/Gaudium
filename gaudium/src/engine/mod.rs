@@ -55,6 +55,8 @@ pub(crate) mod direct_restarts;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod direct_owner;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) mod direct_refusal;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_pages;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod direct_host;

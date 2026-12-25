@@ -2516,6 +2516,8 @@ mod tests {
         spilt: bool,
         /// The last program was a verify step.
         verifies: bool,
+        /// The lanes that have yet to take their step of this turn, of those with output when it began.
+        owed: Vec<usize>,
     }
 
     /// What the readers of the lanes' steps know ([`LaneEvent`]).
@@ -2627,6 +2629,7 @@ mod tests {
                 stuck: vec![false; lanes],
                 spilt: false,
                 verifies: false,
+                owed: vec![],
             }
         }
 
@@ -2962,6 +2965,7 @@ mod tests {
         }
         fn apart(&mut self, at: &[(usize, usize)]) -> bool {
             assert!(at.iter().all(|&(lane, pos)| lane < self.lanes && pos < self.max_ctx));
+            assert!(self.owed.is_empty(), "lanes {:?} without their step", self.owed);
             self.turn += 1;
             self.drafts > 0 && (self.mixed == 0 || !self.turn.is_multiple_of(self.mixed + 1))
         }
@@ -2973,6 +2977,11 @@ mod tests {
             self.unread = true;
             self.verifies = true;
             let group = &asks[..asks.len().min(self.together.max(1))];
+            // TODO(rusty-bends-overhaul): in a turn each lane with output steps once, and the last call of it
+            // asks for no lane behind that step.
+            let asked: Vec<usize> = asks.iter().map(|ask| ask.lane).collect();
+            assert!(self.owed.is_empty() || self.owed == asked, "{:?} are owed a step, {asked:?} ask", self.owed);
+            self.owed = asked[group.len()..].to_vec();
             // a step of all lanes writes as many rows of one that has nothing to verify
             for lane in (0..self.lanes).filter(|&lane| self.together == self.lanes && asks.iter().all(|ask| ask.lane != lane)) {
                 let from = (parked[lane] as usize).min(self.max_ctx - self.drafts - 1);

@@ -73,6 +73,7 @@ pub(super) const PREFIX_PART: &str = "kv-prefix";
 const PARK_PART: &str = "kv-park";
 const PLAN_BASE: u64 = 0x1001_6000_8000_0000;
 use crate::engine::direct_owner::{load_failed, STOCK_RESERVE as SESSION_BYTES};
+use crate::engine::direct_refusal;
 
 /// The drafter of `layout`, if it has one.
 pub(super) fn add_drafter(mem_report: &mut crate::engine::mem_report::MemReport, layout: &super::layout::ModelLayout) {
@@ -1354,14 +1355,14 @@ fn owner_loop(
     let vision = vision.map(|early| Vision::load(&mut resident.session, &load.kernels_dir, &load.model_dir, early, &live));
     let vision = match vision.transpose() {
         Ok(vision) => vision,
-        Err(e) => return Err(load_failed(e, resident.close())),
+        Err(e) => return Err(load_failed(direct_refusal::settled(e, &mut resident.session), resident.close())),
     };
     let draft_host = match (&load.draft_dir, load.mode.has_drafter()) {
         (Some(dir), true) => {
             live.set_phase("loading", "uploading DFlash2 drafter weights");
             match super::spec::upload_draft_weights(&mut resident.session, resident.hbm, &resident.layout, dir) {
                 Ok(host) => Some(host),
-                Err(e) => return Err(load_failed(format!("Muse Glimmer DFlash2 load: {e}"), resident.close())),
+                Err(e) => return Err(load_failed(direct_refusal::settled(format!("Muse Glimmer DFlash2 load: {e}"), &mut resident.session), resident.close())),
             }
         }
         (None, true) => {
@@ -1374,7 +1375,7 @@ fn owner_loop(
     let kept = match prompt::snapshots(&mut resident, load.prefix, load.park, &|| lease.before_program()) {
         Ok(kept) => kept,
         Err(e) => {
-            return Err(load_failed(format!("Muse Glimmer prefix cache: {e}"), resident.close()));
+            return Err(load_failed(direct_refusal::settled(format!("Muse Glimmer prefix cache: {e}"), &mut resident.session), resident.close()));
         }
     };
 
@@ -1391,11 +1392,11 @@ fn owner_loop(
     let mut kept = match disk.and_then(|disk| kept.with_disk(disk)) {
         Ok(kept) => kept,
         Err(e) => {
-            return Err(load_failed(format!("Muse Glimmer saved prompts: {e}"), resident.close()));
+            return Err(load_failed(direct_refusal::settled(format!("Muse Glimmer saved prompts: {e}"), &mut resident.session), resident.close()));
         }
     };
     if let Err(e) = resident.bind_taps(&load.model_dir, Some(&lease)) {
-        return Err(load_failed(format!("Muse Glimmer Direct taps: {e}"), resident.close()));
+        return Err(load_failed(direct_refusal::settled(format!("Muse Glimmer Direct taps: {e}"), &mut resident.session), resident.close()));
     }
 
     // Publish the same totals that the proxy admitted before opening.

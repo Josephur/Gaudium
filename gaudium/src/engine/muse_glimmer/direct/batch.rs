@@ -39,7 +39,9 @@ use crate::{
         direct_host::{self, Copies, HostSide, LaneRows},
         direct_pages::row_pipe::{self, RowMask, RowPageKernels, RowPageTexts, RowPipeline, RowUnit},
         direct_load::{check_stop, packing::load_threads, Card},
+        direct_owner::load_failed,
         direct_prefix::slot_bytes,
+        direct_refusal::{settled, Ended, Held},
         direct_row_list,
         direct_select::SelectTexts,
         direct_steer::{self, SteerKernel, SteerPlan, SteerRuntime, SteerSpans, SteerText, DOSE_CELL_BYTES},
@@ -1840,13 +1842,14 @@ impl BatchEngine {
         fp8: Option<&Fp8Files>,
     ) -> Result<Self> {
         let load = LaneLoad::text(lanes, max_ctx, formats, LaneKeep::default());
-        Self::open_with_parent(model_dir, kernels_dir, h6_path, &load, fp8, None, None, Tapping::none(), None, |_| Ok(()))
+        Self::open_with_parent(model_dir, kernels_dir, h6_path, &load, fp8, None, None, Tapping::none(), None, |_| Ok(()), &Ended::default())
     }
 
     /// The card with the lanes of `load`, which has room for its encoder ([`Self::open_images`]).
     /// `tapping`: the readers of its steps and the staged profile it opens through (the lease is this
     /// load's own). `draft_dir`: the checkpoint of the lanes' drafter. `rest` loads what else the load
-    /// needs; the steps a lane takes alone come behind it, in the command pages it leaves.
+    /// needs; the steps a lane takes alone come behind it, in the command pages it leaves. `ended`: how
+    /// the session of a load that failed on the way ended.
     #[allow(clippy::too_many_arguments)]
     fn open_with_parent(
         model_dir: &Path,
@@ -1859,6 +1862,7 @@ impl BatchEngine {
         tapping: Tapping<'_>,
         draft_dir: Option<&Path>,
         rest: impl FnOnce(&mut Self) -> Result<()>,
+        ended: &Ended,
     ) -> Result<Self> {
         let (&LaneLoad { lanes, max_ctx, kept, .. }, attn) = (load, load.attn()?);
         let spec: ModelSpec = crate::engine::model_spec(model_dir)?;
@@ -1922,10 +1926,11 @@ impl BatchEngine {
         let owner = crate::engine::direct_owner::Owner::open(model_dir, lanes, &report, parent)?;
         let cfg = crate::engine::direct_owner::stock_config(req_hbm + encoder.iter().flatten().sum::<u64>() + load.read_bytes())?;
         let arcs = VerifiedArcs::default();
-        let mut session = match profile {
+        let session = match profile {
             Some(root) => stock::open(root, cfg.hbm_bytes, &[stock::whole_arena()?], &owner.lease, &arcs)?,
             None => DagSession::open_stock_sram(cfg)?,
         };
+        let mut session = Held::new(session, ended);
         if std::thread::available_parallelism().map_or(false, |n| n.get() >= 3) {
             let _ = session.set_completion_spin_limit(std::time::Duration::from_millis(10));
         }
@@ -2193,7 +2198,7 @@ impl BatchEngine {
         let mut engine = Self {
             taps: None,
             pending_taps,
-            session,
+            session: session.hand_over(),
             owner,
             hbm,
             layout,
@@ -2206,18 +2211,24 @@ impl BatchEngine {
             pictures: None,
             drafts,
         };
-        rest(&mut engine)?;
-        if let (Some((_, wide, _, scale)), Some(d), Some((_, joint)), Some(one), Some(rk), Some(select)) =
-            (&drafter, &mut engine.drafts, &engine.layout.draft, single, &row_kernels, &select_kernels)
-        {
-            engine.owner.lease.before_program()?;
-            let steer = steer_kernel.as_ref().zip(engine.layout.steer.as_ref()).map(|(k, (layer, spans, _))| (k, *layer, spans));
-            let making = Making { bound: &bound, rows: rk, select, texts: &texts, one, wide: *wide, steer };
-            let free = engine.session.free_command_pages();
-            d.open_own(&mut engine.session, &making, joint, spec::DraftHead { scale: *scale, lm_kb }, shared)
-                .map_err(|e| format!("the lanes' own drafted steps: {e}{}", pool_note(&engine.session)))?;
-            let left = engine.session.free_command_pages();
-            eprintln!("[mg-batch] own drafted steps ready ({} command pages, {left} free)", free.saturating_sub(left));
+        let done = (|| -> Result<()> {
+            rest(&mut engine)?;
+            if let (Some((_, wide, _, scale)), Some(d), Some((_, joint)), Some(one), Some(rk), Some(select)) =
+                (&drafter, &mut engine.drafts, &engine.layout.draft, single, &row_kernels, &select_kernels)
+            {
+                engine.owner.lease.before_program()?;
+                let steer = steer_kernel.as_ref().zip(engine.layout.steer.as_ref()).map(|(k, (layer, spans, _))| (k, *layer, spans));
+                let making = Making { bound: &bound, rows: rk, select, texts: &texts, one, wide: *wide, steer };
+                let free = engine.session.free_command_pages();
+                d.open_own(&mut engine.session, &making, joint, spec::DraftHead { scale: *scale, lm_kb }, shared)
+                    .map_err(|e| format!("the lanes' own drafted steps: {e}{}", pool_note(&engine.session)))?;
+                let left = engine.session.free_command_pages();
+                eprintln!("[mg-batch] own drafted steps ready ({} command pages, {left} free)", free.saturating_sub(left));
+            }
+            Ok(())
+        })();
+        if let Err(e) = done {
+            return Err(engine.ends(e).into());
         }
         engine.owner.live.set_phase("idle", "ready");
         Ok(engine)
@@ -2369,6 +2380,12 @@ impl BatchEngine {
             LaneSampleSpec { lane, temperature, top_k, top_p, seed }
         }).collect();
         self.sample_batch_per_lane(&specs)
+    }
+
+    /// The error of a load that ends with `why` on this open card, which is closed.
+    fn ends(mut self, why: impl std::fmt::Display) -> String {
+        let why = settled(why.to_string(), &mut self.session);
+        load_failed(why, self.close())
     }
 
     pub fn close(mut self) -> Result<()> {
@@ -3063,17 +3080,24 @@ impl BatchLaneServer {
             }
             engine.bind_taps(&cfg.model_dir)
         };
-        let mut engine = BatchEngine::open_with_parent(&cfg.model_dir, &kernels_dir, h6, &load, fp8.as_ref(), parent, steer, tapping, draft_dir.as_deref(), rest).map_err(|e| e.to_string())?;
+        let ended = Ended::default();
+        let mut engine = BatchEngine::open_with_parent(&cfg.model_dir, &kernels_dir, h6, &load, fp8.as_ref(), parent, steer, tapping, draft_dir.as_deref(), rest, &ended).map_err(|e| ended.told(e.to_string()))?;
         let ledger = engine.hbm_ledger();
-        let hosts = engine.host_sides().map_err(|e| e.to_string())?;
+        let hosts = match engine.host_sides() {
+            Ok(hosts) => hosts,
+            Err(e) => return Err(engine.ends(e)),
+        };
         let contents = || engine.contents();
         let files = Files::open(cfg.prompt_store.as_ref(), hosts.as_deref(), contents, prompt::EVERY, |store, of| {
             let values8 = engine.layout.model.as_ref().is_some_and(|m| m.values8);
             let weights = direct_files::weights(&check_cfg, spec.fp8_weights);
             let store = prompt::store(store, of, &kernels_dir, &cfg.model_dir, &weights, values8)?;
             Ok(vec![store.with_drafter(of.drafter(draft_dir.as_deref(), &format!("{:?}", load.drafter))?)])
-        })
-        .map_err(|e| e.to_string())?;
+        });
+        let files = match files {
+            Ok(files) => files,
+            Err(e) => return Err(engine.ends(e)),
+        };
         let lanes = LaneLoop::new(&engine).with_host(hosts).with_files(files);
         Ok(Self { engine, lanes, ledger })
     }

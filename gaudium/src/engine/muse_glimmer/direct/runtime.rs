@@ -21,6 +21,7 @@ use crate::engine::direct_pages::{
     row_pipe::{self, RowMask, RowPageKernels, RowPageTexts, RowPipeline, RowUnit},
 };
 use crate::engine::direct_prefix::each;
+use crate::engine::direct_refusal::{Ended, Held};
 use crate::engine::direct_row_list;
 use crate::engine::direct_select::SelectTexts;
 use crate::engine::direct_steer::{self, SteerKernel, SteerPlan, SteerRuntime, SteerSpans, SteerText};
@@ -4307,6 +4308,7 @@ impl ResidentModel {
         spec: &ModelSpec,
         live: &crate::live_report::LiveReporter,
     ) -> Result<Self> {
+        let ended = Ended::default();
         Self::open_and_load_inner(
             model_dir,
             kernels_dir,
@@ -4325,7 +4327,9 @@ impl ResidentModel {
             Tapping::none(),
             0,
             live,
+            &ended,
         )
+        .map_err(|e| ended.told(e.to_string()).into())
     }
 
     /// `with_block`: prepare the 16-row block verifier (its scratch is part of
@@ -4353,6 +4357,7 @@ impl ResidentModel {
         beside: u64,
         live: &crate::live_report::LiveReporter,
     ) -> Result<Self> {
+        let ended = Ended::default();
         Self::open_and_load_inner(
             model_dir,
             kernels_dir,
@@ -4371,7 +4376,9 @@ impl ResidentModel {
             tapping,
             beside,
             live,
+            &ended,
         )
+        .map_err(|e| ended.told(e.to_string()).into())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4393,6 +4400,7 @@ impl ResidentModel {
         tapping: Tapping<'_>,
         beside: u64,
         live: &crate::live_report::LiveReporter,
+        ended: &Ended,
     ) -> Result<Self> {
         let with_draft = drafter.present();
         if with_draft && !with_block {
@@ -4460,13 +4468,14 @@ impl ResidentModel {
         let tap_bytes = super::taps::workspace_bytes(tapping.plan.as_ref())?;
         let config = crate::engine::direct_owner::stock_config(req_hbm + tap_bytes + beside)?;
         let arcs = VerifiedArcs::default();
-        let mut session = match (tapping.profile, tapping.lease) {
+        let session = match (tapping.profile, tapping.lease) {
             (Some(root), Some(lease)) => {
                 stock::open(root, config.hbm_bytes, &[stock::whole_arena()?], lease, &arcs)?
             }
             (Some(_), None) => return Err("a Direct NIC profile needs the owner's lease".into()),
             (None, _) => DagSession::open_stock_sram(config)?,
         };
+        let mut session = Held::new(session, ended);
         if std::thread::available_parallelism().map_or(false, |n| n.get() >= 3) {
             let _ = session.set_completion_spin_limit(std::time::Duration::from_millis(10));
         }
@@ -4475,7 +4484,7 @@ impl ResidentModel {
         if std::env::var_os("GAUDIUM_PAGES_BENCH").is_some() {
             // Scratch-only timing of attention building blocks: no weights are loaded.
             let run = crate::engine::direct_pages::bench::run(&mut session, kernels_dir);
-            session.close()?;
+            session.hand_over().close()?;
             run?;
             return Err("GAUDIUM_PAGES_BENCH finished: no model was loaded".into());
         }
@@ -4708,7 +4717,7 @@ impl ResidentModel {
         );
 
         let mut model = Self {
-            session,
+            session: session.hand_over(),
             hbm,
             layout,
             t1_plan,

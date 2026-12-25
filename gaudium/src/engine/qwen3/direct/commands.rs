@@ -254,6 +254,14 @@ impl Choice {
         self
     }
 
+    /// How many of the optional programs that matter to a prompt `full` holds and this plan does not: all but
+    /// the short ones of the later groups, which save a tile a page or two in many.
+    pub(super) fn lost(self, full: Self) -> usize {
+        let first = |c: Self| Self { forms: Forms { tails: c.forms.tails.min(FIRST_TAILS), ..c.forms }, ..c };
+        let tails = first(full).forms.tails.saturating_sub(first(self).forms.tails) as usize;
+        first(self).left_out(first(full)).len() + tails.saturating_sub(1)
+    }
+
     /// The optional prompt programs that `full` holds and this plan does not, for a load's log.
     pub(super) fn left_out(self, full: Self) -> Vec<String> {
         use Group::*;

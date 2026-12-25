@@ -2132,6 +2132,7 @@ pub(crate) fn serve(cfg: &EngineConfig, h6: &Path, parent: Option<u32>, serve: S
     setup.report.publish_live(&live);
     let verified = VerifiedArcs::default();
     let mut session = open_compact_session(firmware, setup.config, &lease, &verified)?;
+    let mut serving = false;
     let served = (|| -> Result<()> {
         session.install_h6(&coefficients)?;
         let model = setup.load(&mut session, &lease, &live, &ple, &store, &spec, &fp8, vision, &cfg.kernels_dir, steer.as_ref())?;
@@ -2144,6 +2145,7 @@ pub(crate) fn serve(cfg: &EngineConfig, h6: &Path, parent: Option<u32>, serve: S
             eprintln!("[gaudium] PLE background RAM loader not started: {e}");
         }
         let mut server = Server { lanes: LaneLoop::new(&engine).with_host(hosts).with_files(files), engine, ledger: setup.report.totals() };
+        serving = true;
         let served = serve(&mut server);
         // (their cores let go of the card's memory before it goes)
         let readers = server.engine.readers.take().map_or(Ok(()), LaneTaps::close);
@@ -2153,8 +2155,9 @@ pub(crate) fn serve(cfg: &EngineConfig, h6: &Path, parent: Option<u32>, serve: S
     })();
     ple.log_direct_stats("total");
     live.set_phase("closing", "releasing Direct-SCAL lanes");
+    let served = served.map_err(|e| if serving { e.to_string() } else { crate::engine::direct_refusal::settled(e.to_string(), &mut session) });
     let closed = session.close();
-    direct_owner::finish_command(served.map_err(|e| e.to_string()), closed)
+    direct_owner::finish_command(served, closed)
 }
 
 /// The plan for [`plan_report`] of a model directory.

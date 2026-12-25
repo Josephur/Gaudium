@@ -219,16 +219,18 @@ pub(super) fn load_failed(why: String, close: Result<(), impl std::fmt::Display>
 
 /// How a worker ends after its load failed with `why`, which its parent has been told. A load that
 /// was stopped and whose device closed without a complaint is an ordinary end, and so is one that
-/// was refused before the worker was granted the card. Any other failure ends the worker with an
-/// error, and the parent then keeps the card closed.
+/// was refused: before the worker opened the card, or behind the open for want of room
+/// ([`super::direct_refusal`]). Any other failure ends the worker with an error, and the parent then
+/// keeps the card closed.
 // TODO(rusty-bends-overhaul): a failed load counts as a clean end only if no close reported a
-// failure, and either the card was never granted or a stop was asked for and ended the load.
+// failure, and either the card was never opened, or a stop was asked for and ended the load, or the
+// load was refused and its session settled.
 pub(super) fn end_of_failed_load(why: String, teardown: &std::sync::Mutex<Option<String>>) -> Result<(), String> {
     let closed = match teardown.lock().unwrap_or_else(|p| p.into_inner()).take() {
         Some(e) => Err(e),
         None => g2cf_exec::runtime::signal_restore_status().map_err(String::from),
     };
-    let untouched = super::qwen4::direct::device::card_untouched();
+    let untouched = super::qwen4::direct::device::card_untouched() || super::direct_hbm::refused_before_open();
     failed_load(crate::signals::term_requested(), untouched, why, closed)
 }
 
@@ -247,7 +249,7 @@ fn failed_load(asked: bool, untouched: bool, why: String, closed: Result<(), Str
             .iter()
             .any(|text| why.ends_with(text));
     match closed {
-        Ok(()) if stopped || untouched => Ok(()),
+        Ok(()) if stopped || untouched || super::direct_refusal::is_refused(&why) => Ok(()),
         closed => Err(load_failed(why, closed)),
     }
 }
@@ -801,5 +803,29 @@ mod tests {
         assert_eq!(failed_load(false, true, why(), Ok(())), Ok(()));
         assert_eq!(failed_load(false, false, why(), Ok(())), Err(why()));
         assert!(failed_load(false, true, why(), Err("signals".into())).unwrap_err().ends_with("(close: signals)"));
+    }
+
+    /// A load without room behind the open ends cleanly, with or without a stop, unless its close
+    /// complained. The same text from a session that nobody asked does not.
+    #[test]
+    fn a_load_refused_for_want_of_room_ends_cleanly() {
+        use crate::engine::direct_refusal::{settled, Session};
+        struct Settles(bool);
+        impl Session for Settles {
+            fn settle(&mut self) -> Result<(), String> {
+                if self.0 { Ok(()) } else { Err("tainted".into()) }
+            }
+            fn close(self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let full = g2cf_exec::packets::PacketError::CommandSpace.to_string();
+        for asked in [false, true] {
+            let why = settled(full.as_str(), &mut Settles(true));
+            assert_eq!(failed_load(asked, false, why.clone(), Ok(())), Ok(()));
+            assert!(failed_load(asked, false, why, Err("SCAL".into())).is_err());
+            assert!(failed_load(asked, false, settled(full.as_str(), &mut Settles(false)), Ok(())).is_err());
+            assert!(failed_load(asked, false, full.clone(), Ok(())).is_err());
+        }
     }
 }
