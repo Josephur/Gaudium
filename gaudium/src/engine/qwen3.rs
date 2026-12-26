@@ -302,6 +302,9 @@ pub struct Qwen3Config {
     /// kept on the device so that a later request resumes there (`engine/prefix_cache.rs`).
     /// 0 = off. A load keeps as many as fit beside the rest of its plan.
     pub prefix_slots: u64,
+    /// [Direct Gemma 4] A second drafter beside the one of `spec`, which the engine hands over to where it
+    /// brings more (`--draft-beside`).
+    pub draft_beside: Option<PathBuf>,
     /// `prefix_slots` was asked for on the command line (a server's default prefix cache is
     /// not): an engine that keeps no prefix refuses or reports it (`option_support`).
     pub prefix_cache_asked: bool,
@@ -398,6 +401,7 @@ impl Qwen3Config {
             prefix_slots: 0,
             prefix_cache_asked: false,
             park_told: None,
+            draft_beside: None,
             direct_tall: None,
             park: crate::prefix_park::config_for(None),
             prompt_store: crate::prompt_store::config(),

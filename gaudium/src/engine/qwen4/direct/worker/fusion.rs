@@ -260,7 +260,7 @@ mod tests {
             // the format the parent planned, with the files its load reads
             cfg.precision = [WeightPrecision::Auto, WeightPrecision::Fp8, WeightPrecision::HybridMoeFp8, WeightPrecision::Bf16][k as usize % 4];
             if k == 5 {
-                cfg.precision = WeightPrecision::Fp8WoBf16;
+                cfg.precision = WeightPrecision::Fp8All;
             }
             if k % 4 != 3 && k != 0 {
                 cfg.fp8_act = Some("scales".into());

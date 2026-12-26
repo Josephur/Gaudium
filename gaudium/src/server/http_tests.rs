@@ -26,6 +26,10 @@ mod registry_tests;
 #[path = "launch_feed_tests.rs"]
 mod launch_feed_tests;
 
+/// Live weight patches of a Direct model, on this file's harness (#369).
+#[path = "weight_control_tests.rs"]
+mod weight_control_tests;
+
 /// Media markers typed as text, on this file's harnesses.
 #[path = "typed_marker_tests.rs"]
 mod typed_marker_tests;
@@ -2900,7 +2904,7 @@ fn direct_dfusion_routes_the_selected_alias_with_or_without_its_native_drafter()
 
 #[test]
 fn a_drafter_format_needs_a_drafter_that_has_the_choice() {
-    use ModelFamily::{MuseGlimmer, Qwen35Dense, Qwen4Moe};
+    use ModelFamily::{Gemma4, MuseGlimmer, Qwen3, Qwen35Dense, Qwen35Moe, Qwen4Moe};
     let mut cfg = harness().state.cfg.clone();
     cfg.parallel = 1;
     cfg.models = vec![ModelSpecEntry { id: "m".into(), dir: PathBuf::from("/models/M") }];
@@ -2908,6 +2912,10 @@ fn a_drafter_format_needs_a_drafter_that_has_the_choice() {
         (Some(MuseGlimmer), Some("M-DFlash2"), 1, true),
         (Some(MuseGlimmer), None, 1, false),
         (Some(Qwen4Moe), Some("M-DFlash2"), 1, false),
+        (Some(Gemma4), Some("M-assistant"), 1, true),
+        (None, Some("M-assistant"), 1, false),
+        (Some(Qwen3), Some("M-DFlash2"), 1, true),
+        (Some(Qwen35Moe), Some("M-DFlash2"), 1, true),
         (Some(Qwen35Dense), Some("M-DSpine"), 1, false),
         (None, Some("M-DSpine"), 1, true),
         (None, Some("M-DFlash2"), 1, false),
@@ -2933,6 +2941,26 @@ fn a_drafter_format_needs_a_drafter_that_has_the_choice() {
         }
         cfg.per_model[0].1.draft_fp8 = None;
         assert!(check_draft_format(&cfg).is_ok());
+    }
+}
+
+/// A second drafter beside the first is for Direct Gemma 4 on one lane, and refused elsewhere at the start.
+#[test]
+fn a_second_drafter_is_taken_only_where_a_load_hands_over() {
+    use ModelFamily::*;
+    let mut cfg = harness().state.cfg.clone();
+    for (family, first, lanes, ok) in [
+        (Some(Gemma4), Some("m-assistant"), 1, true),
+        (Some(Gemma4), Some("m-assistant"), 2, false),
+        (Some(Gemma4), None, 1, false),
+        (Some(MuseGlimmer), Some("m-DFlash2"), 1, false),
+        (None, Some("m-assistant"), 1, false),
+    ] {
+        let own = ModelRunOptions { direct_family: family, draft_model: first.map(PathBuf::from), draft_beside: Some("other".into()), parallel: Some(lanes), ..Default::default() };
+        cfg.per_model = vec![("m".into(), own)];
+        let checked = check_second_drafter(&cfg);
+        assert_eq!(checked.is_ok(), ok, "{family:?} {first:?} {lanes}");
+        assert!(checked.err().is_none_or(|why| why.contains("--draft-beside m")));
     }
 }
 
@@ -4064,7 +4092,7 @@ fn vision_tower_follows_the_checkpoint_the_drafter_and_the_options() {
         .unwrap();
     assert_eq!(serve_tight.host_budget_bytes, 1 << 20);
     let left = crate::vision::media::RequestMedia::prepare(
-        &[crate::vision::media::MediaRef::Image(image_url(32, 32, 0))],
+        &[crate::vision::media::MediaRef::Image(image_url(32, 32, 0).into())],
         &serve_tight,
         true,
     )
@@ -9697,13 +9725,17 @@ fn xray_hello_reports_logprobs_and_fork_continuation_streams_logprobs() {
     assert_eq!(at(&entries[0], &["top_logprobs"]).as_array().unwrap().len(), 3);
 }
 
-#[test]
-fn audio_clips_reach_the_engine_as_the_processors_runs() {
-    let serve = audio_in::AudioServe {
+/// Clips of up to 100 soft tokens.
+fn audio_serve() -> audio_in::AudioServe {
+    audio_in::AudioServe {
         budget: crate::engine::gemma4::audio::AudioBudget::new(100, 750).unwrap(),
         dims: audio_in::tests::e4b_dims(),
-    };
-    let h = media_harness(4096, 16384, Some(serve));
+    }
+}
+
+#[test]
+fn audio_clips_reach_the_engine_as_the_processors_runs() {
+    let h = media_harness(4096, 16384, Some(audio_serve()));
     let (_, props) = h.get("/props");
     let props = json::parse_json(&props).unwrap();
     assert_eq!(at(&props, &["modalities", "audio"]).as_bool(), Some(true));
@@ -9811,6 +9843,37 @@ fn turn_prefill_runs_the_next_turns_opening() {
     let tok = &h.state.models[0].tokenizer;
     let n_first = tok.encode(&prompts[0], true).len() as u64;
     assert!(reused > n_first, "reused {reused}: no more than the first prompt's {n_first}");
+}
+
+/// The next turn of a chat with an image and a clip in an earlier message: they go to the engine with the
+/// opening as they go with the request behind it, and to no request after it.
+#[test]
+fn a_turn_behind_an_image_and_a_clip_is_read_ahead_with_them() {
+    let mut h = media_harness(4096, 16384, Some(audio_serve()));
+    Arc::get_mut(&mut h.state).unwrap().cfg.turn_prefill = true;
+    for reply in ["A gradient and a hum.", "x", "Yes.", "x", "Hello."] {
+        h.script(reply);
+    }
+    let clip = audio_in::tests::b64(&audio_in::tests::wav(56_000, 16_000));
+    let first = format!(
+        r#"{{"role":"user","content":[{{"type":"image_url","image_url":{{"url":"{}"}}}},{{"type":"input_audio","input_audio":{{"data":"{clip}","format":"wav"}}}},{{"type":"text","text":"What is this <|image_pad|>?"}}]}}"#,
+        image_url(256, 256, 1)
+    );
+    let ask = |messages: &str| {
+        let (status, body) = h.post("/v1/chat/completions", &format!(r#"{{"messages":[{messages}],"temperature":0}}"#));
+        assert_eq!(status, 200, "{body}");
+        json::parse_json(&body).unwrap()
+    };
+    ask(&first);
+    let v = ask(&format!(r#"{first},{{"role":"assistant","content":"A gradient and a hum."}},{{"role":"user","content":"Sure?"}}"#));
+    let (prompts, images) = (h.prompts.lock().unwrap().clone(), h.images.lock().unwrap().clone());
+    assert_eq!(prompts.len(), 4, "two requests, and the turn behind each: {prompts:?}");
+    assert!(prompts[1].contains("A gradient and a hum.") && prompts[2].starts_with(prompts[1].as_str()), "{:?} vs {:?}", prompts[2], prompts[1]);
+    assert!(images[0].len() == 2 && images.iter().all(|seen| *seen == images[0]), "{images:?}");
+    let n_first = h.state.models[0].tokenizer.encode(&prompts[0], true).len() as u64;
+    assert!(at(&v, &["timings", "cache_n"]).as_u64().unwrap() > n_first);
+    ask(r#"{"role":"user","content":"Hi"}"#);
+    assert!(h.images.lock().unwrap()[4].is_empty());
 }
 
 /// The next turn is read ahead once no request has come for the pause, by the thread that waits for it; a

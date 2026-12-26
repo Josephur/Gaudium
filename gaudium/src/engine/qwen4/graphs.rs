@@ -1570,7 +1570,8 @@ fn append_q4_qsa_slots_cal(
         );
         let vcache = gb.add_persistent_tensor(
             format!("{ssp}vcache"),
-            SynDataType::Bf16,
+            // (`engine/qwen4/direct/values.rs`; no other engine has such a spec)
+            if spec.fp8_values { SynDataType::Fp8_143 } else { SynDataType::Bf16 },
             &[dh, KV_CHUNK, cache_b],
         );
         gb.mark_kept(kcache);

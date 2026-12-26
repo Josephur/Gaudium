@@ -844,7 +844,7 @@ const FP8_MATS: [&str; 7] = ["W_q", "W_k", "W_v", "W_o", "W_gate", "W_up", "W_do
 pub const FP8_SITES: [&str; 4] = ["xin", "core", "h2", "m"];
 
 /// `"W_q_f8"` -> `("W_q", false)`, `"W_q_f8s"` -> `("W_q", true)` (codes / per-channel scales).
-fn fp8_matrix_of(suffix: &str) -> Option<(&str, bool)> {
+pub(super) fn fp8_matrix_of(suffix: &str) -> Option<(&str, bool)> {
     let (w, scales) = match suffix.strip_suffix("_f8s") {
         Some(w) => (w, true),
         None => (suffix.strip_suffix("_f8")?, false),
@@ -916,6 +916,25 @@ fn d_gemm_p_as(
             super::super::add_linear_bf16_interm(gb, x, w_name, k, n, t, y_name)
         };
     }
+    append_fp8_linear(gb, pfx, x, w_name, k, n, t, y_name, site, y_persistent)
+}
+
+/// `y {n, t} = W {k, n}^T . x {k, t}` of a block drafter in FP8: the codes `<W>_f8` with a scale a
+/// column (`<W>_f8s`), and the cast of input site `site` (`ds_<site>_cs` and its inverse `_sa`), which
+/// every product that reads the site shares.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn append_fp8_linear(
+    gb: &mut GraphBuilder,
+    pfx: &str,
+    x: TensorId,
+    w_name: &str,
+    k: u64,
+    n: u64,
+    t: u64,
+    y_name: &str,
+    site: &str,
+    y_persistent: bool,
+) -> TensorId {
     use crate::synapse::ops::{as_param_bytes, ConvertToFp8Params, Fp8GemmV2Params};
     let xq_name = format!("{pfx}{site}_xq8");
     let xq = match gb.find_tensor(&xq_name) {
@@ -2159,8 +2178,13 @@ impl DSpine {
             None => table.is_file(),
         };
         if want {
-            let act = crate::fp8::load_act_scales(&table)
-                .map_err(|e| format!("dspine FP8 table {}: {e}", table.display()))?;
+            // (without a measured table the weights give the scales)
+            let act = if table.is_file() || opts.draft_fp8_act.is_some() {
+                crate::fp8::load_act_scales(&table)
+                    .map_err(|e| format!("dspine FP8 table {}: {e}", table.display()))?
+            } else {
+                self.scales_of_weights()?
+            };
             for l in 0..self.cfg.nl {
                 for what in FP8_SITES {
                     let site = fp8_site(l, what);
@@ -2783,6 +2807,31 @@ impl DSpine {
                 .map_err(|e| format!("bind dspine ctx ws: {e}"))?;
         }
         Ok(())
+    }
+
+    /// The input scales of the FP8 layers and the readout from the weights
+    /// ([`crate::engine::draft_scales`]).
+    // TODO(rusty-bends-overhaul): one scale for each site of `FP8_SITES` of every layer and one for
+    // the readout.
+    fn scales_of_weights(&self) -> Result<BTreeMap<String, crate::fp8::ActScale>, String> {
+        use crate::engine::draft_scales::{behind_norm, Layer};
+        let (hid, inter) = (self.cfg.hidden, self.cfg.intermediate);
+        let scale = |c: f32| crate::fp8::ActScale { k: c.log2() as i32, ..Default::default() };
+        let mut out = BTreeMap::new();
+        for l in 0..self.cfg.nl {
+            let need = |name: &str, shape: &[u64]| self.need(&format!("layers.{l}.{name}.weight"), shape);
+            let layer = Layer {
+                attention: (need("input_layernorm", &[hid])?, None),
+                values: Some(need("self_attn.v_proj", &[D_KVD, hid])?),
+                mlp: (need("post_attention_layernorm", &[hid])?, None),
+                gate: need("mlp.gate_proj", &[inter, hid])?,
+                up: need("mlp.up_proj", &[inter, hid])?,
+            };
+            let scales = layer.scales().map_err(|e| format!("DSpine layer {l}: {e}"))?;
+            out.extend(FP8_SITES.iter().zip(scales).map(|(site, c)| (fp8_site(l, site), scale(c))));
+        }
+        out.insert(fp8_site(self.cfg.nl, "xin"), scale(behind_norm(self.need("norm.weight", &[hid])?)?));
+        Ok(out)
     }
 
     /// The FP8 form of the drafter matrix `name` (`D<l>_W_x`): codes `[n * k]` in the BF16

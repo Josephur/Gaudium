@@ -627,35 +627,45 @@ impl LaneReuse {
 
 /// The prompts a server gave its lanes, by which it chooses one for the next.
 pub(super) struct LaneHomes {
-    /// Each lane's last prompt and when it got it.
-    lanes: Vec<(Vec<i32>, u64)>,
+    /// Each lane's last prompt, what it showed ([`shown`]) and when the lane got it.
+    lanes: Vec<(Vec<i32>, u64, u64)>,
     given: u64,
 }
 
 impl LaneHomes {
     pub(super) fn new(lanes: usize) -> Self {
-        Self { lanes: vec![(Vec::new(), 0); lanes], given: 0 }
+        Self { lanes: vec![(Vec::new(), 0, 0); lanes], given: 0 }
     }
 
     /// The lane of `free` that takes `prompt`: the one whose conversation it goes on with, else the
     /// one that loses least, else the one that got its last prompt longest ago ([`best_offer`]).
     // TODO(rusty-bends-overhaul): the lane is a free one, and there is one whenever any is free.
     pub(super) fn choose(&self, prompt: &[i32], free: impl Fn(usize) -> bool) -> Option<usize> {
-        best_offer(self.lanes.iter().enumerate().filter(|l| free(l.0)).map(|(l, (held, at))| {
+        best_offer(self.lanes.iter().enumerate().filter(|l| free(l.0)).map(|(l, (held, _, at))| {
             let (shared, _) = shared_rows(prompt, &[], held, &[]);
             (l, Offer { resume: shared, shared, loss: held.len() as u64 - shared }, *at)
         }))
     }
 
-    /// The lane whose last prompt was `prompt`.
-    pub(super) fn holding(&self, prompt: &[i32]) -> Option<usize> {
-        self.lanes.iter().position(|l| !prompt.is_empty() && l.0 == prompt)
+    /// The lane whose last prompt was `prompt` and showed `seen`.
+    pub(super) fn holding(&self, prompt: &[i32], seen: u64) -> Option<usize> {
+        self.lanes.iter().position(|l| !prompt.is_empty() && l.0 == prompt && l.1 == seen)
     }
 
-    pub(super) fn give(&mut self, lane: usize, prompt: &[i32]) {
+    pub(super) fn give(&mut self, lane: usize, prompt: &[i32], seen: u64) {
         self.given += 1;
-        self.lanes[lane] = (prompt.to_vec(), self.given);
+        self.lanes[lane] = (prompt.to_vec(), seen, self.given);
     }
+}
+
+/// What tells two prompts of the same tokens apart by what they show: the size of every image and clip,
+/// and one of 61 of its values (0: a text). It only finds a lane; what a prompt goes on from is told by
+/// the whole images.
+pub(super) fn shown<'a>(values: impl Iterator<Item = &'a [u16]>) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    let n = values.map(|v| (v.len(), v.iter().step_by(61).for_each(|x| x.hash(&mut h))).0.hash(&mut h)).count();
+    if n == 0 { 0 } else { h.finish() }
 }
 
 #[cfg(test)]
@@ -894,18 +904,23 @@ mod tests {
         let mut h = LaneHomes::new(3);
         let (a, b) = (ids(5000, 1), ids(4000, 2));
         assert_eq!(h.choose(&a, |_| true), Some(0));
-        h.give(0, &a);
+        h.give(0, &a, 0);
         assert_eq!(h.choose(&b, |_| true), Some(1), "an empty lane first");
-        h.give(1, &b);
+        h.give(1, &b, 0);
         let next = |p: &[i32]| [&p[..p.len() - 5], &ids(50, 7)].concat();
         assert_eq!((h.choose(&next(&a), |_| true), h.choose(&next(&b), |_| true)), (Some(0), Some(1)));
-        assert_eq!([&a, &b, &next(&a), &vec![]].map(|p| h.holding(p)), [Some(0), Some(1), None, None]);
+        assert_eq!([&a, &b, &next(&a), &vec![]].map(|p| h.holding(p, 0)), [Some(0), Some(1), None, None]);
+        // the same words with a picture, and with another one of its size
+        let [one, other] = [[1u16; 500], [2; 500]].map(|p| shown([&p[..]].into_iter()));
+        assert!(shown([].into_iter()) == 0 && one != 0 && one != other);
+        h.give(2, &a, one);
+        assert_eq!([0, one, other].map(|seen| h.holding(&a, seen)), [Some(0), Some(2), None]);
         // its lane is busy, or it shares only a short start
         assert_eq!(h.choose(&next(&a), |l| l != 0), Some(2));
-        h.give(2, &ids(10, 3));
+        h.give(2, &ids(10, 3), 0);
         // (10 rows are the least to lose, then the longer unused of two equal losses)
         assert_eq!(h.choose(&[&b[..1500], &ids(3000, 8)].concat(), |_| true), Some(2));
-        h.give(2, &ids(5000, 3));
+        h.give(2, &ids(5000, 3), 0);
         assert_eq!(h.choose(&ids(3000, 8), |l| l != 1), Some(0));
         assert_eq!(h.choose(&b, |_| false), None);
     }

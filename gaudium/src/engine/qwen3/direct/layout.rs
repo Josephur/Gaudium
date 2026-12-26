@@ -412,7 +412,8 @@ impl Declare {
                 let [.., v] = n.outputs.as_slice() else {
                     return Err("FP8 signature".into());
                 };
-                self.layout.fp8 = true;
+                // (a drafter's format is its own)
+                self.layout.fp8 |= layer(n.name).is_some() || n.name.starts_with("logits");
                 self.work(
                     t,
                     &format!("#raw.{}", v.name),

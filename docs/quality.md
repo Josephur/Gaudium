@@ -31,25 +31,21 @@ Muse-Glimmer-1.5-30B runs on its Direct-SCAL engine: pass
 `--mg-direct <H6>` to `--generate` commands. Its `fp8` variant quantises the attention and MLP
 projections to FP8-143 with one power-of-two scale per matrix (embeddings, `lm_head`, norms and K/V
 stay BF16) and needs the activation table `gaudium --fp8-calibrate --model <dir> --prompt-file <f>
---mg-direct <H6>` writes to `<model>-gaudium-pc/act_scales_lc.txt`.
+--mg-direct <H6>` writes to `<model>-gaudium-pc/act_scales_lc.txt`. When FP8 weights are asked for and
+that table does not exist, `--serve` and `--generate` on any Direct engine make it at their first start
+from built-in texts. This holds for published FP8 files too, which bring no scales of this kind: the table
+is measured from the file itself, so the BF16 model is not needed. A server that gets its card from a
+queue (`--card-queue`) does not measure; it prints the command to run once.
 
 Qwen4-35B-A3B runs on its Direct-SCAL block verifier: pass
 `--config tools/quality/variants.qwen4-direct.json` and a `--gaudium` wrapper that appends
 `--q4-direct-plan token --q4-direct-g2r1 reports --q4-direct <H6>` to `--generate` commands. Its
-`fp8` variant converts the dense projections and the routed experts and needs the activation table
-that `gaudium --fp8-calibrate ... --q4-direct <H6>` writes, `hybrid-moe-fp8` the experts only, without a
-table. `fp8-wo-bf16` is `fp8` with the output matrix of the attention in BF16. K/V, recurrent state,
-the prediction head and the drafter stay BF16. Each variant loads once and is scored on the framed
-texts below too.
-
-`fp8-wo-bf16` is a choice, not the default. It is closer to the 32-bit model than `fp8` and slower:
-the KL divergence is 13.4 % lower on 118 texts (95 % range 17.2 to 9.4 % lower). A step takes 1.5 %
-longer without drafts and 1.6 % with them at equal drafted width, a prompt is read 1.4 % slower at
-2,000 tokens and 2.4 % at 32,600, and the weights take 0.32 GiB more. Tables are not shown to be
-better (15 texts, 10 % farther away, range 3.7 % closer to 22.3 % farther), and perplexity shows no
-measurable difference. All of it was measured on one lane, with one load of each format. Several lanes and
-prompts above 32,600 tokens have not been run on a card in this format
-([measurements](measurements/qwen4-direct-token/precision.md#the-attention-output-in-bf16)).
+`fp8` variant converts the routed experts only, as `--precision fp8` does for this model, and `fp8-all`
+the dense projections too, which needs the activation table that
+`gaudium --fp8-calibrate ... --q4-direct <H6>` writes. K/V, recurrent state, the prediction head and the
+drafter stay BF16. Each variant loads once and is scored on the framed texts below too. Both lose
+nothing on 1,910 published tasks, and `fp8` stays closer to BF16
+([measurements](measurements/qwen4-direct-token/precision.md#fp8-on-1910-published-tasks)).
 
 Qwen3.8-27B on its Direct-SCAL engine: pass `--config tools/quality/variants.qwen3.8-direct.json`
 and a wrapper that appends `--spec dfusion --dfusion-file <new file> --q3-direct <H6>` to
@@ -80,6 +76,21 @@ wrapper that appends `--g4-direct <H6>` to `--generate` commands. Its `fp8` vari
 activation table `gaudium --fp8-calibrate ... --g4-direct <H6>` writes (`--fp8-act` names it). The
 config sets `"one_load"`: each variant loads once and runs all three parts in that process, at the
 context the needles need.
+
+FP8 on tasks (`tools/quality/bar.py`, 2,678 questions, temperature 0, thinking off, 16 lanes, no drafter),
+Gemma 4 E4B in BF16, converted to FP8 here, and as its publisher's FP8 file:
+
+| Right answers | BF16 | Converted to FP8 | Publisher's FP8 file |
+|---|---:|---:|---:|
+| GSM8K, HumanEval, MBPP (1,910) | 89.32 % | 89.01 % | 88.95 % |
+| Share of BF16's score (95 % range) | 100 % | 99.65 % (98.80–100.49) | 99.59 % (98.61–100.57) |
+| Generated math, JSON, tool calls (720) | 551 | 551 | 547 |
+| Passkeys (48) | 48 | 48 | 48 |
+
+Both shares lie above 99 %, but the range of each still reaches below it. Against the publisher's file the
+converted one keeps 100.06 % (99.05–101.07). The generated sets of the publisher's file ran with scales
+measured from the file itself (8 lanes); its other rows used the BF16 model's table, with which it got 360 of
+the 480 math and JSON answers, against 355.
 
 Its `"framed"` texts run in the same process. Each is teacher-forced as the model's reply to a request
 in its chat template, thinking off. They are scored on the pooled perplexity ratio (bar 1.03) and on

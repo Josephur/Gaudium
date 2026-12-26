@@ -9,19 +9,18 @@ use super::{
 };
 use crate::{
     engine::{
-        direct_files::{self, Contents, Disk},
         direct_host::SavedRows,
-        direct_prefix::{park_from, slot_bytes, Linear, Rows, Snapshots, MAX_SLOTS},
+        direct_prefix::{park_from, slot_bytes, Snapshots, MAX_SLOTS},
+        direct_state::{FileKey, PromptState},
         draft_rows::Rows as BlockRows,
         qwen3::{
             park_tier::{ParkPlan, ParkReport},
-            prefix_cache::{Plan, PrefixCache, Reuse},
+            prefix_cache::{Plan, Reuse},
         },
         EngineConfig,
     },
     live_report::LiveReporter,
 };
-use crate::prompt_store::{Config, Key, Store};
 use g2cf_exec::arena::Span;
 use std::{path::Path, sync::atomic::{AtomicBool, Ordering}};
 
@@ -40,34 +39,30 @@ pub(super) fn slots_bytes(layout: &ModelLayout, slots: u64) -> u64 {
     slots * slot_bytes(&layout.rings)
 }
 
-/// The full-attention K/V of `layout`: the rows a prompt pass only appends. Every cache is
-/// `kv_chunks` chunks of 16,384 rows (`LayerSpans::k_chunk`, `LayerSpans::v_chunk`).
-pub(super) fn rows(layout: &ModelLayout) -> Rows {
-    Rows {
-        caches: layout
-            .layers
-            .iter()
-            .enumerate()
-            .filter(|&(l, _)| is_full_layer(l))
-            .flat_map(|(_, s)| [s.k_cache, s.v_cache])
-            .collect(),
-        chunks: u64::from(layout.kv_chunks),
-        chunk_rows: u64::from(KV_CHUNK),
-        compact: None,
+/// What a prompt leaves in the caches of `layout`: the rows of its full-attention K/V, which a prompt pass
+/// only appends, and the rings of the sliding window, the target's and the drafter's. Every full-attention
+/// cache is `kv_chunks` chunks of 16,384 rows (`LayerSpans::k_chunk`, `LayerSpans::v_chunk`).
+pub(super) fn state(layout: &ModelLayout) -> PromptState {
+    let full = layout.layers.iter().enumerate().filter(|&(l, _)| is_full_layer(l));
+    let (target, drafter) = layout.rings.split_at(layout.rings.len().min(1));
+    PromptState {
+        what: "Muse Glimmer Direct",
+        rows: saved_rows(full.map(|(_, s)| (s.k_cache, s.v_cache)), layout.values8).into(),
+        chunk_rows: KV_CHUNK.into(),
+        state: target.to_vec(),
+        drafter: drafter.to_vec(),
+        every: TILE as u64,
+        group: PREFILL_ROWS.into(),
+        packed: None,
     }
 }
 
-/// The same rows by head: 16,384 keys of each of two heads of 128 channels, and pages of 4,096
-/// values of both heads side by side, FP8 ones paired within 256 rows (`mg_attn_prep` `-DV8`).
+/// The rows of caches `(K, V)`, one pair a full-attention layer, by head: 16,384 keys of each of two heads of
+/// 128 channels, and pages of 4,096 values of both heads side by side, BF16 ones or FP8 ones (`values8`), which
+/// are paired within 256 rows (`mg_attn_prep` `-DV8`).
 // TODO(rusty-bends-overhaul): a saved row range holds the values of exactly its tokens: `block` is
 // a multiple of the rows the prep kernel permutes, and `row_bytes` is the layout's.
-pub(super) fn host_rows(layout: &ModelLayout) -> [SavedRows; 2] {
-    let full = layout.layers.iter().enumerate().filter(|&(l, _)| is_full_layer(l));
-    saved_rows(full.map(|(_, s)| (s.k_cache, s.v_cache)), layout.values8)
-}
-
-/// The same of caches `(K, V)`, one pair a full-attention layer, with FP8 values (`values8`) or BF16 ones.
-pub(super) fn saved_rows(caches: impl Iterator<Item = (Span, Span)>, values8: bool) -> [SavedRows; 2] {
+fn saved_rows(caches: impl Iterator<Item = (Span, Span)>, values8: bool) -> [SavedRows; 2] {
     let (k, v) = caches.unzip();
     let (v_row, v_block) = if values8 { (256, 256) } else { (512, 128) };
     [
@@ -87,27 +82,8 @@ pub(super) fn park(
     base: u64,
     usable: Option<u64>,
 ) -> Result<Option<ParkPlan>> {
-    Ok(park_from("Muse Glimmer Direct", told, ask, &rows(layout), TILE as u64, slot_bytes(&layout.rings), slots, base, usable)?)
-}
-
-/// The table and the copies of the sliding-window caches. Full-attention K/V is appended only:
-/// its rows stay valid up to the held prompt's end. With `park`, whole prompts another
-/// conversation pushes off the card are kept beside it.
-pub(super) fn snapshots(
-    resident: &mut ResidentModel,
-    slots: u64,
-    park: Option<ParkPlan>,
-    guard: &dyn Fn() -> std::result::Result<(), String>,
-) -> Result<Snapshots> {
-    let rings = resident.layout.rings.clone();
-    let table = PrefixCache::new(TILE as u64, slots, slot_bytes(&rings), true, 0);
-    let mut kept = Snapshots::prepare(&mut resident.session, table, &Linear(&rings), guard)?;
-    if let Some(plan) = park {
-        let rows = rows(&resident.layout);
-        kept = kept.with_parking(&mut resident.session, rows, &Linear(&rings), plan, guard)?;
-    }
-    let host = host_rows(&resident.layout);
-    Ok(kept.with_host(&mut resident.session, &host, &[resident.hbm], guard)?.saving_behind(TILE as u64))
+    let state = state(layout);
+    Ok(park_from(state.what, told, ask, &state.caches()?, state.every, state.each(), slots, base, usable)?)
 }
 
 /// How the K/V rows of a load are stored, for the key of its prompts on disk.
@@ -116,38 +92,18 @@ fn kv_format(values8: bool) -> &'static str {
     if values8 { "BF16 keys, FP8 values (scaled by layer, rows paired in blocks of 256)" } else { "BF16 keys, BF16 values" }
 }
 
-/// Rows between the positions that a load of one lane and one of several can both go on from.
-pub(super) const EVERY: u64 = TILE as u64;
-
-/// What a file holds of a prompt, of one lane or of several: the caches in `rows`, and the sliding
-/// window's rings and the drafter's in `rings`.
-pub(super) fn contents(rows: Vec<SavedRows>, rings: &[Span]) -> Contents {
-    let (target, drafter) = rings.split_at(rings.len().min(1));
-    Contents { rows, group: PREFILL_ROWS.into(), state: target.to_vec(), drafter: drafter.to_vec() }
-}
-
-/// The store of a load's prompts, keyed by all that decides the bytes behind a prompt tile but the
-/// tokens. `weights`: the format of the target's. A pair of 512-row tiles writes what the two write
-/// one after the other, so loads of any lanes share their files.
-// TODO(rusty-bends-overhaul): two loads of one build with equal keys write the same bytes for the
-// same prompt.
-pub(super) fn store(cfg: &Config, of: &Contents, kernels: &Path, target: &Path, weights: &str, values8: bool) -> Result<Store> {
-    let mut key = direct_files::identity("Muse Glimmer Direct 2", kernels, &["GAUDIUM_DIRECT_"], target)?;
-    key.extend([
-        ("prompt tiles", "512 rows".into()),
-        ("weights", weights.into()),
-        ("K/V", kv_format(values8).into()),
-        ("layout", of.layout()),
-    ]);
-    Ok(Store::new(cfg, Key(key)))
-}
-
-/// Prompts of this load of one lane on disk (`--prompt-store`). `weights`: the formats of the
-/// target's and the drafter's.
-pub(super) fn disk(resident: &ResidentModel, cfg: &Config, kernels: &Path, target: &Path, draft: Option<&Path>, weights: &[String; 2]) -> Result<Disk> {
-    let of = contents(host_rows(&resident.layout).into(), &resident.layout.rings);
-    let store = store(cfg, &of, kernels, target, &weights[0], resident.layout.values8)?.with_drafter(of.drafter(draft, &weights[1])?);
-    Disk::new(cfg, vec![store], vec![resident.hbm], of)
+/// The key of the files of a load: all that decides the bytes behind a prompt tile but the tokens.
+/// `weights`: the formats of the target's and the drafter's. A pair of 512-row tiles writes what the two
+/// write one after the other, so loads of any lanes share their files.
+pub(super) fn key<'a>(kernels: &'a Path, target: &'a Path, draft: Option<&'a Path>, weights: &[String; 2], values8: bool) -> FileKey<'a> {
+    FileKey {
+        engine: "Muse Glimmer Direct 2",
+        switches: &["GAUDIUM_DIRECT_"],
+        kernels,
+        target,
+        facts: vec![("prompt tiles", "512 rows".into()), ("weights", weights[0].clone()), ("K/V", kv_format(values8).into())],
+        drafter: draft.map(|dir| (dir, weights[1].clone())),
+    }
 }
 
 pub(super) struct Prompt<'a> {
@@ -522,8 +478,9 @@ mod tests {
             let bytes = ModelLayout::required_hbm_bytes_for_ctx(Drafter::Absent, mode, None, 65_536);
             let l = ModelLayout::build_for_ctx(0x1001_6000_8000_0000, bytes, Drafter::Absent, mode, None, 65_536).unwrap();
             assert_eq!(l.values8, fp8);
-            let [k, v] = host_rows(&l);
-            for s in [&k, &v] {
+            let of = state(&l).rows;
+            let [k, v] = &of[..] else { panic!("{} forms of rows", of.len()) };
+            for s in [k, v] {
                 // the rows of the whole context fill each cache exactly
                 let rows = u64::from(l.kv_chunks) * u64::from(KV_CHUNK);
                 assert!(s.caches.len() == 13 && s.caches.iter().all(|c| c.bytes() == rows * s.heads * s.row_bytes));

@@ -15,7 +15,7 @@ use crate::{
     sampler::{DevSampleParams, NEG},
     sampler_penalty::{adjusted, monotone, never_raises, touched, unorderable, PenaltyState, BF16_NEG_INF},
 };
-use std::{cmp::Ordering, collections::HashSet};
+use std::{cmp::Reverse, collections::BinaryHeap};
 
 /// A part of a row: tokens with their scores (BF16, all finite), and the key ([`bits_of`]) of the largest score
 /// each lane leaves out, `i16::MIN` where it leaves out none. What lies behind the vocabulary may count as left out.
@@ -99,24 +99,17 @@ pub(super) fn pick(p: &GenParams, vocab: usize, part: &Part<'_>, counts: &Penalt
         open => open,
     };
     let pen = &p.penalties;
-    let mut near = Vec::with_capacity(part.ids.len());
-    for (&id, &raw) in part.ids.iter().zip(part.bits) {
-        let b = adjusted(pen, counts, id as u32, raw);
-        if unorderable(b) {
-            return Ok(None);
-        }
-        // (a banned token is never picked)
-        if b != BF16_NEG_INF {
-            near.push((key_of(b), id));
-        }
-    }
-    // the keys that tokens left out may reach because something raises them
-    let mut raised = Vec::new();
-    if !never_raises(pen) {
-        let listed: HashSet<i32> = part.ids.iter().copied().collect();
-        for id in touched(pen, counts).into_iter().filter(|&id| (id as usize) < vocab && !listed.contains(&(id as i32))) {
+    let lowers = never_raises(pen);
+    // the keys that tokens left out may reach because something raises them, and the ids something changes
+    let (mut raised, mut changed) = (Vec::new(), Ids::none(0));
+    if !lowers {
+        changed = Ids::none(vocab);
+        let mut listed = Ids::none(vocab);
+        part.ids.iter().for_each(|&id| listed.add(id as u32));
+        for id in touched(pen, counts).into_iter().filter(|&id| (id as usize) < vocab) {
+            changed.add(id);
             let left = part.left[id as usize % LANES];
-            if left != i16::MIN {
+            if left != i16::MIN && !listed.has(id) {
                 let b = adjusted(pen, counts, id, bits_of(left));
                 if unorderable(b) {
                     return Ok(None);
@@ -129,6 +122,27 @@ pub(super) fn pick(p: &GenParams, vocab: usize, part: &Part<'_>, counts: &Penalt
         let left = part.left.iter().enumerate().filter(|e| lanes >> e.0 & 1 == 1).map(|e| *e.1);
         left.chain(raised.iter().filter(|e| admitted(e.1)).map(|e| e.0)).fold(i16::MIN, i16::max)
     };
+    // The listed tokens whose adjusted keys are above `bound`. None: one has a score the sampler cannot order.
+    // Where nothing raises a score only those above it before are looked at: the others stay below it.
+    // TODO(rusty-bends-overhaul): no listed token above the bound after its adjustment is missing, and each has its adjusted key.
+    let above = |bound: i16| {
+        let mut near = Vec::with_capacity(LANES);
+        for (&id, &raw) in part.ids.iter().zip(part.bits) {
+            let b = match lowers {
+                true if key_of(raw) <= bound => continue,
+                false if !changed.has(id as u32) => raw,
+                _ => adjusted(pen, counts, id as u32, raw),
+            };
+            if unorderable(b) {
+                return None;
+            }
+            // (a banned token is never picked)
+            if b != BF16_NEG_INF && key_of(b) > bound {
+                near.push((key_of(b), id));
+            }
+        }
+        Some(near)
+    };
     let dev = (p.temperature != 0.0).then(|| dev_params(p, vocab as u64));
     let mut probe = if let Gate::Grammar(g) = &gate { Some(g.probe()?) } else { None };
     let mut asked = 0;
@@ -136,7 +150,9 @@ pub(super) fn pick(p: &GenParams, vocab: usize, part: &Part<'_>, counts: &Penalt
         asked += 1;
         if asked > ASKED && matches!(gate, Gate::Grammar(_)) { None } else { gate.admits(&mut probe, id) }
     };
-    let mut token = decide(&near, bound(u128::MAX, &|_| true), vocab, dev.as_ref(), pos, admits);
+    let all = bound(u128::MAX, &|_| true);
+    let Some(near) = above(all) else { return Ok(None) };
+    let mut token = decide(near, all, vocab, dev.as_ref(), pos, admits);
     if let (Gate::Grammar(g), Some(probe)) = (&mut gate, &probe) {
         g.probed(probe)?;
     }
@@ -151,30 +167,48 @@ pub(super) fn pick(p: &GenParams, vocab: usize, part: &Part<'_>, counts: &Penalt
             }
         };
         let lanes = mask.lanes_without(part.ids.iter().map(|&id| id as u32));
-        token = decide(&near, bound(lanes, &|id| mask.has(id)), vocab, dev.as_ref(), pos, |id| Some(mask.has(id)));
+        let admitted = bound(lanes, &|id| mask.has(id));
+        token = above(admitted).and_then(|near| decide(near, admitted, vocab, dev.as_ref(), pos, |id| Some(mask.has(id))));
     }
     // (a token of the padding behind the request's vocabulary is refused with the whole row's words)
     let emit = crate::verified::pen_emit_vocab(vocab as u64, pen.vocab);
     Ok(token.filter(|&t| t >= 0 && (t as u64) < emit))
 }
 
-/// The token of `near` (keys and tokens), where every admitted token that is not in it has at most the key `bound`.
-fn decide(near: &[(i16, i32)], bound: i16, vocab: usize, dev: Option<&DevSampleParams>, pos: u32, mut admits: impl FnMut(u32) -> Option<bool>) -> Option<i32> {
-    let mut above: Vec<(i16, i32)> = near.iter().copied().filter(|e| e.0 > bound).collect();
+/// A set of token ids below a number.
+struct Ids(Vec<u64>);
+
+impl Ids {
+    fn none(below: usize) -> Self {
+        Self(vec![0; below.div_ceil(64)])
+    }
+
+    fn add(&mut self, id: u32) {
+        self.0[id as usize / 64] |= 1 << (id % 64);
+    }
+
+    fn has(&self, id: u32) -> bool {
+        self.0.get(id as usize / 64).is_some_and(|w| w >> (id % 64) & 1 == 1)
+    }
+}
+
+/// The token of `near` (keys above `bound` and tokens), where every admitted token that is not in it has at most the
+/// key `bound`. The best ones are taken from a heap: most often the first or the first few decide.
+fn decide(near: Vec<(i16, i32)>, bound: i16, vocab: usize, dev: Option<&DevSampleParams>, pos: u32, mut admits: impl FnMut(u32) -> Option<bool>) -> Option<i32> {
     let Some(dev) = dev else {
-        // the first token of the largest score, whatever the sign of a zero
+        // the first token of the largest score, whatever the sign of a zero (the key of -0 is just below that of +0)
         // TODO(rusty-bends-overhaul): no token of a score the sampler takes for none ([`NEG`]) comes from a part.
-        above.sort_unstable_by(|a, b| score(b.0).partial_cmp(&score(a.0)).unwrap_or(Ordering::Equal).then(a.1.cmp(&b.1)));
-        for (_, id) in above.into_iter().take_while(|e| score(e.0) > score(bound).max(NEG)) {
+        let mut best: BinaryHeap<_> = near.into_iter().map(|(key, id)| (if key == -1 { 0 } else { key }, Reverse(id))).collect();
+        while let Some((key, Reverse(id))) = best.pop().filter(|e| score(e.0) > score(bound).max(NEG)) {
             if admits(id as u32)? {
                 return Some(id);
             }
         }
         return None;
     };
-    above.sort_unstable_by_key(|e| std::cmp::Reverse(e.0));
+    let mut best = BinaryHeap::from(near);
     let (mut taken, mut rest, mut window): (Vec<(i16, i32)>, i16, f32) = (Vec::new(), bound, f32::NEG_INFINITY);
-    for (key, id) in above {
+    while let Some((key, id)) = best.pop() {
         let full = dev.i[0] > 0 && taken.len() >= dev.i[0] as usize && taken.last().is_some_and(|l| key < l.0);
         if full || score(key) < window {
             // nothing from here on matters
@@ -341,6 +375,16 @@ mod tests {
         low[1] = 0xF200;
         let p = GenParams { temperature: 0.0, penalties: Penalties { presence: 1.0, ..Penalties::for_vocab(V as u64) }, ..GenParams::default() };
         assert_eq!(of_list(&p, V, &list_of(&low), &PenaltyState::begin(4), Gate::Open, 4, 3), Ok(None));
+        // zeros of both signs are one score, and its first token wins, also where a penalty made one of them
+        for (first, second, lowered) in [(0x8000, 0x0000, 0xBF80), (0x0000, 0x8000, 0xBF80), (0x8000, 0x0000, 0x3F80)] {
+            let mut zeros = vec![0xC000u16; V];
+            (zeros[200], zeros[700], zeros[90]) = (first, second, lowered);
+            let p = GenParams { temperature: 0.0, penalties: Penalties { presence: 1.0, ..Penalties::for_vocab(V as u64) }, ..GenParams::default() };
+            let mut counts = PenaltyState::begin(4);
+            counts.commit(&p.penalties, 90).unwrap();
+            let whole = pick_masked_at(&p.penalties, &counts, &mut zeros.clone(), &dev_params(&p, V as u64), 5, 4, None);
+            assert_eq!(of_list(&p, V, &list_of(&zeros), &counts, Gate::Open, 5, 4).unwrap(), whole.ok());
+        }
         // a row with a score that is no number is the caller's
         let mut bad = row.clone();
         bad[9] = 0x7FC0;

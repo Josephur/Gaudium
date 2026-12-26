@@ -70,6 +70,14 @@ pub(super) fn dflash2_27b(ctx: u64) -> Drafter {
     dflash2([5, 5120, 17408, 248070], "5, 19, 33, 47, 61", &model(false).0, ctx)
 }
 
+/// `d` with FP8 weights.
+fn in_fp8(d: Drafter) -> Drafter {
+    match d {
+        Drafter::DFlash2(d) => Drafter::DFlash2(spec::dflash2::DFlash2Cfg { fp8: true, ..d }),
+        d => d,
+    }
+}
+
 /// The programs and the layout of a load of the mixture, with its drafter or without one.
 pub(super) fn load_35b(fp8: bool, ctx: u64, drafts: bool) -> Result<(Vec<(u32, GraphBuilder)>, layout::Layout)> {
     let (s, program) = (model_35b(fp8), program_context(ctx));
@@ -801,8 +809,8 @@ fn every_staged_kernel_has_a_billed_window() -> Result<()> {
     let dir: &std::path::Path = dir.as_ref();
     let mut short = vec![];
     // (`wide`: with the 512-row tiles a long BF16 load may leave out)
-    for (fp8, long, images, kv8, wide, dflash2) in (0..64).map(|m| (m & 1 == 0, m & 2 == 0, m & 4 == 0, m & 8 != 0, m & 16 == 0, m & 32 != 0)) {
-        if (kv8 && !long) || (!wide && (fp8 || !long)) || dflash2 && !images {
+    for (fp8, long, images, kv8, wide, dflash2, own8) in (0..128).map(|m| (m & 1 == 0, m & 2 == 0, m & 4 == 0, m & 8 != 0, m & 16 == 0, m & 32 != 0, m & 64 != 0)) {
+        if (kv8 && !long) || (!wide && (fp8 || !long)) || dflash2 && !images || own8 && !dflash2 {
             continue;
         }
         let (s, mut d) = model(fp8);
@@ -810,7 +818,8 @@ fn every_staged_kernel_has_a_billed_window() -> Result<()> {
             plan_context(&mut d, LONG)?;
         }
         let ctx = context(&d);
-        let mut gs = if dflash2 { drafter_graphs(&s, &dflash2_27b(ctx), program_context(ctx)) } else { graphs(&s, &d) };
+        let block = if own8 { in_fp8(dflash2_27b(ctx)) } else { dflash2_27b(ctx) };
+        let mut gs = if dflash2 { drafter_graphs(&s, &block, program_context(ctx)) } else { graphs(&s, &d) };
         let drafter = if dflash2 { commands::DFLASH2_WINDOWS } else { 0 };
         gs.retain(|(t, _)| wide || *t != 512);
         let l = layout::Layout::plan_ctx(&gs, true, ctx, kv8)?;
@@ -887,12 +896,12 @@ fn every_staged_kernel_has_a_billed_window() -> Result<()> {
         }
         let windows = lib.window_kernels()?;
         let billed = choice.plan.footprint().kernel_windows;
-        eprintln!("fp8={fp8} kv8={kv8} long={long} images={images} wide={wide} dflash2={dflash2}: {} of {billed} windows", windows.len());
+        eprintln!("fp8={fp8} kv8={kv8} long={long} images={images} wide={wide} dflash2={dflash2} own8={own8}: {} of {billed} windows", windows.len());
         for w in &windows {
             eprintln!("  {}", w.join(" "));
         }
         if windows.len() > billed {
-            short.push(format!("fp8={fp8} kv8={kv8} long={long} images={images} dflash2={dflash2}: {billed} billed for {windows:#?}"));
+            short.push(format!("fp8={fp8} kv8={kv8} long={long} images={images} dflash2={dflash2} own8={own8}: {billed} billed for {windows:#?}"));
         }
     }
     assert!(short.is_empty(), "{}", short.join("\n"));

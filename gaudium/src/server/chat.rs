@@ -17,7 +17,7 @@ use crate::model_text::qwen4_chat::{
     Qwen4Effort, Qwen4Segment, THINK_CLOSE, THINK_OPEN, TOOL_CALL_OPEN,
 };
 use crate::model_text::ModelText;
-use crate::vision::media::{LeftOut, MediaKind, MediaPart, MediaRef};
+use crate::vision::media::{DataUrl, LeftOut, MediaKind, MediaPart, MediaRef};
 
 /// A model's chat template with what rendering and parsing its turns needs.
 #[derive(Debug)]
@@ -266,12 +266,12 @@ fn image_ref(p: &JsonValue) -> Result<MediaRef, String> {
                     .get("media_type")
                     .and_then(JsonValue::as_str)
                     .unwrap_or("application/octet-stream");
-                Ok(MediaRef::Image(format!("data:{mt};base64,{data}")))
+                Ok(MediaRef::Image(format!("data:{mt};base64,{data}").into()))
             }
             Some("url") => src
                 .get("url")
                 .and_then(JsonValue::as_str)
-                .map(|u| MediaRef::Image(u.to_string()))
+                .map(|u| MediaRef::Image(u.into()))
                 .ok_or_else(|| "an image source of type url needs a string 'url'".to_string()),
             _ => Err("an image source must be of type base64 or url".into()),
         };
@@ -279,7 +279,7 @@ fn image_ref(p: &JsonValue) -> Result<MediaRef, String> {
     ["image_url", "image", "url"]
         .iter()
         .find_map(|k| p.get(k).and_then(media_url))
-        .map(|u| MediaRef::Image(u.to_string()))
+        .map(|u| MediaRef::Image(u.into()))
         .ok_or_else(|| "an image content part needs image_url.url (a data: URL)".to_string())
 }
 
@@ -297,7 +297,7 @@ fn video_ref(p: &JsonValue) -> Result<MediaRef, String> {
     };
     let Some(list) = list else {
         return media_url(v)
-            .map(|u| MediaRef::Animation(u.to_string()))
+            .map(|u| MediaRef::Animation(u.into()))
             .ok_or_else(|| {
                 "a video needs a list of frames, {\"frames\": [...]}, or a data URL of an animation, MP4 or WebM file"
                     .to_string()
@@ -309,7 +309,7 @@ fn video_ref(p: &JsonValue) -> Result<MediaRef, String> {
     let frames = list
         .iter()
         .map(|f| {
-            media_url(f).map(str::to_string).ok_or_else(|| {
+            media_url(f).map(DataUrl::from).ok_or_else(|| {
                 "a frame must be a data: URL (a string, or an object with 'url')".to_string()
             })
         })
@@ -348,9 +348,9 @@ fn audio_ref(p: &JsonValue) -> Result<MediaRef, String> {
             }
         }
         return Ok(MediaRef::Audio(if data.starts_with("data:") {
-            data.to_string()
+            data.into()
         } else {
-            format!("data:audio/wav;base64,{data}")
+            format!("data:audio/wav;base64,{data}").into()
         }));
     }
     if let Some(src) = p.get("source").filter(|s| s.as_object().is_some()) {
@@ -362,12 +362,12 @@ fn audio_ref(p: &JsonValue) -> Result<MediaRef, String> {
             .and_then(JsonValue::as_str)
             .ok_or("an audio source of type base64 needs a string 'data'")?;
         let mt = src.get("media_type").and_then(JsonValue::as_str).unwrap_or("audio/wav");
-        return Ok(MediaRef::Audio(format!("data:{mt};base64,{data}")));
+        return Ok(MediaRef::Audio(format!("data:{mt};base64,{data}").into()));
     }
     ["audio_url", "audio"]
         .iter()
         .find_map(|k| p.get(k).and_then(media_url))
-        .map(|u| MediaRef::Audio(u.to_string()))
+        .map(|u| MediaRef::Audio(u.into()))
         .ok_or_else(|| {
             "an audio content part needs input_audio.data (a WAV file as base64) or audio_url.url (a data: URL)".to_string()
         })

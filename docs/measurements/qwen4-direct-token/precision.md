@@ -1,13 +1,78 @@
 # Qwen4 Direct precision and expert dispatch screens
 
 **FP8 weights lose nothing measurable on tasks.** BF16 passed 101 of 120
-coding, math, JSON and tool tasks, full FP8 105 and experts-only FP8 107.
+coding, math, JSON and tool tasks, full FP8 105 and experts-only FP8 107,
+and [1,910 published tasks](#fp8-on-1910-published-tasks) confirm it.
 All three found every passkey in prompts of up to 120,130 tokens. The plan
 shrinks from 75.41 GiB to 44.04 (full FP8) or 45.28 GiB (experts only) at
 131,072 positions. FP8 replies differ from BF16's, so BF16 stays the
 default. See [the larger sample](#fp8-on-a-larger-sample). The two screens
 of eight prompts further down came first and are too small to rank the
 formats.
+
+## FP8 on 1,910 published tasks
+
+This decides what `--precision fp8` means for this model: the routed experts
+in FP8 and everything else in BF16. `fp8-all` converts the dense projections
+too. HL-225, 2026-12-25, BF16 K/V, head and recurrent state. Tasks: 16 lanes,
+greedy, no thinking, no drafter, the same prompts for every format. The
+publisher's file is Qwen4-35B-A3B-FP8, which has its experts and its word
+table in FP8. The last column is the form that was dropped.
+
+| | BF16 | Publisher's FP8 file | `fp8` | `fp8-all` | `fp8-all`, attention output BF16 |
+|---|---:|---:|---:|---:|---:|
+| GSM8K, 1,319 | 1,263 | 1,276 | 1,272 | 1,280 | 1,268 |
+| HumanEval, 164 | 153 | 152 | 155 | 154 | 152 |
+| MBPP, 427 | 364 | 371 | 366 | 362 | 364 |
+| Published sets together | 93.19 % | 94.19 % | 93.87 % | 94.03 % | 93.40 % |
+| Share of BF16's score (95 % range) | 100 % | 101.07 (100.24–101.90) | 100.73 (100.01–101.45) | 100.90 (100.06–101.74) | 100.22 (99.42–101.03) |
+| Share of the publisher's score (95 % range) | | 100 % | 99.67 (98.94–100.39) | 99.83 (98.95–100.71) | 99.17 (98.34–99.99) |
+| Generated math, 288 | 238 | 238 | 239 | 240 | 239 |
+| Generated JSON, 240 | 193 | 193 | 196 | 195 | 192 |
+| Generated tool calls, 192 | 184 | 172 | 187 | 192 | 187 |
+| Passkeys, 48 | 48 | 48 | 48 | 48 | 48 |
+| Same next token as BF16, 9,934 positions | | 93.7 % | 93.9 % | 92.8 % | 93.3 % |
+| KL divergence from BF16 | | 0.0385 | 0.0346 | 0.0468 | 0.0411 |
+| Perplexity against BF16 | | 1.0156 | 1.0166 | 1.0221 | 1.0190 |
+
+One lane, 262,144 positions, the same card and one load of each format, best
+of five rounds. Rounds of one load differed by up to 16 %, so differences of
+a few percent are no ranking:
+
+| | BF16 | `fp8` | `fp8-all` | `fp8-all`, attention output BF16 |
+|---|---:|---:|---:|---:|
+| Step without drafts | 6.26 ms | 6.13 ms | 6.15 ms | 6.23 ms |
+| Reply with DFlash2 | 232.7 tok/s | 242.0 tok/s | 244.5 tok/s | 242.0 tok/s |
+| Step with drafts, tokens a step | 10.28 ms, 2.39 | 10.07 ms, 2.44 | 9.75 ms, 2.38 | 9.85 ms, 2.38 |
+| Prompt of 15,000 tokens | 6,258 tok/s | 6,071 tok/s | 6,940 tok/s | 6,740 tok/s |
+| Prompt of 63,000 tokens | 5,775 tok/s | 6,162 tok/s | 6,145 tok/s | 6,155 tok/s |
+| Card memory planned | 86.67 GiB | 56.54 GiB | 53.31 GiB | 53.64 GiB |
+Several users and long prompts, BF16 and `fp8` in one job on one card, DFlash2.
+Four users: four lanes, 262,144 positions in all, four rounds of twelve
+400-token replies. Long prompts: one lane, three fresh prompts of 130,971 to
+131,291 tokens, 200-token replies.
+
+| | BF16 | `fp8` | Change of the mean |
+|---|---:|---:|---:|
+| Four users together, mean of the rounds (range) | 315.0 tok/s (313.0–316.8) | 343.2 tok/s (340.7–347.6) | +9.0 % |
+| Reading about 131,000 tokens, mean (range) | 5,432 tok/s (5,397–5,457) | 5,699 tok/s (5,661–5,753) | +4.9 % |
+| Writing behind them (range) | 194.3–212.7 tok/s | 193.9–218.2 tok/s | within the spread |
+| Card memory planned, four lanes | 84.70 GiB | 54.58 GiB | −30.1 GiB |
+
+With 1,048,576 positions on one lane `fp8` plans 76.64 GiB. A prompt of 1,041,269 tokens was read in 362.2 s
+(2,875 tok/s), all three codes in it (near 3, 50 and 97 % of its length) were found, and the reply ran at 117.1 tok/s
+with DFlash2. That is one run, without a BF16 run beside it.
+
+The replies of the two formats differ, so part of a change with drafts can
+come from how many drafts were taken.
+
+What it does not show: the scores above BF16's mean no loss, not a better
+model (the standard error of a perplexity ratio is about 0.007, and the
+ranges of the tasks nearly reach 100 %). Against the publisher's file only totals were
+kept, so that comparison is not paired, and its range reaches down to 98.9 %.
+The generated sets repeat few templates (19 of the publisher's 20 missed tool
+calls are one of them), so the published sets decide. Replies with thinking
+were not scored.
 
 ## One-lane throughput
 
@@ -165,6 +230,10 @@ same top token at 92.7 % of the positions, a KL of 0.0504 and an NLL change of
 +0.0202 (0.0037). The old table clips nothing on these texts either.
 
 ### The attention output in BF16
+
+`fp8-wo-bf16` is no option any more: on [1,910 published tasks](#fp8-on-1910-published-tasks) it was no
+better than the other forms. An activation table can still keep these matrices in BF16.
+In this record `fp8` is what `--precision fp8-all` is now.
 
 `--precision fp8-wo-bf16` keeps `W_o` of every layer in BF16 without a
 hand-made table. HL-225, 2026-12-25, one lane, K/V in BF16. Speeds: 262,144

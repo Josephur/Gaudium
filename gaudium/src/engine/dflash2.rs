@@ -31,7 +31,7 @@ use std::borrow::Cow;
 use std::path::Path;
 
 use super::super::*;
-use super::dspine::{cat_slot_cols, packed_rows, split_slot_cols, CtxSlot, StepSlot};
+use super::dspine::{append_fp8_linear, cat_slot_cols, fp8_matrix_of, fp8_site, packed_rows, split_slot_cols, CtxSlot, StepSlot};
 use crate::json::{parse_json, JsonValue};
 use crate::verified::{ds_ctx_rows, ds_ring_pick};
 
@@ -112,6 +112,9 @@ pub struct DFlash2Cfg {
     /// Run option, not part of the checkpoint: rows of the block readout's draft vocabulary
     /// (`df_W_lmd`, a copy of those `lm_head` rows; 0 = the full `lm_head`).
     pub nvd: u64,
+    /// Run option, not part of the checkpoint: the layers' large matrices ([`fp8_matrix_of`]) run in
+    /// FP8, with input scales from the weights ([`crate::engine::draft_scales`]).
+    pub fp8: bool,
     /// Run option, not part of the checkpoint: rows of the context caches' rings (slot =
     /// position mod `ring`; 0 = linear caches with one row per context position). A ring makes
     /// the drafter's block attention cost what its window costs, whatever the engine's context.
@@ -289,6 +292,7 @@ impl DFlash2Cfg {
             n_kv_heads,
             is_causal,
             nvd: 0,
+            fp8: false,
             ring: 0,
             lookup: Default::default(),
         };
@@ -344,6 +348,23 @@ impl DFlash2Cfg {
     }
 }
 
+/// Input sites of a layer's FP8 products, in the order of [`crate::engine::draft_scales::Layer::scales`]:
+/// behind the attention's convolution (q / k / v), the attention output, behind the MLP's convolution
+/// (gate / up) and the gated product (down).
+const FP8_SITES: [&str; 4] = ["hc", "core", "h2c", "m"];
+
+/// `ds_D<l>_<site>_cs` or `_sa`: the layer, the site of [`FP8_SITES`] and whether it is the inverse.
+fn fp8_input_scale(name: &str) -> Option<(usize, usize, bool)> {
+    let (l, what) = drafter_layer_suffix(name.strip_prefix("ds_")?)?;
+    let (site, way) = what.rsplit_once('_')?;
+    let inverse = match way {
+        "cs" => false,
+        "sa" => true,
+        _ => return None,
+    };
+    Some((l, FP8_SITES.iter().position(|s| *s == site)?, inverse))
+}
+
 fn drafter_layer_suffix(name: &str) -> Option<(usize, &str)> {
     let rest = name.strip_prefix('D')?;
     let sep = rest.find('_')?;
@@ -374,8 +395,11 @@ pub fn is_drafter_weight(name: &str) -> bool {
     ) {
         return true;
     }
+    if fp8_input_scale(name).is_some() {
+        return true;
+    }
     drafter_layer_suffix(name).is_some_and(|(_, s)| {
-        matches!(
+        fp8_matrix_of(s).is_some() || matches!(
             s,
             "w_in"
                 | "w_post"
@@ -610,6 +634,16 @@ fn append_layer(
     let rows = dc.ctx_rows(lmax);
     let lp = format!("D{l}_");
 
+    // a product of one of the layer's large matrices, whose input is one of `FP8_SITES`
+    let linear = |gb: &mut GraphBuilder, x: TensorId, what: &str, [k, n]: [u64; 2], y: &str, site: &str| {
+        let (w, y) = (format!("{lp}W_{what}"), format!("{lp}{y}"));
+        if dc.fp8 {
+            append_fp8_linear(gb, "", x, &w, k, n, t, &y, &fp8_site(l, site), false)
+        } else {
+            add_linear_bf16_interm(gb, x, &w, k, n, t, &y)
+        }
+    };
+
     // ---- attention, between the two sides of its convolution ----
     let h = d_rmsnorm(gb, x, &format!("{lp}w_in"), &format!("{lp}h"), hid, t);
     let cf = conv_coef(gb, dc, h, &format!("{lp}W_ac"), &format!("{lp}acoef"), t);
@@ -625,15 +659,7 @@ fn append_layer(
     );
     // a projection of the block rows, and its columns per slot
     let proj = |gb: &mut GraphBuilder, what: &str, d: u64| {
-        let p = add_linear_bf16_interm(
-            gb,
-            hc,
-            &format!("{lp}W_{what}"),
-            hid,
-            d,
-            t,
-            &format!("{lp}{what}"),
-        );
+        let p = linear(gb, hc, what, [hid, d], what, "hc");
         split_slot_cols(
             gb,
             p,
@@ -751,15 +777,7 @@ fn append_layer(
         1,
         &format!("{lp}core_all"),
     );
-    let attn = add_linear_bf16_interm(
-        gb,
-        core,
-        &format!("{lp}W_o"),
-        qd,
-        hid,
-        t,
-        &format!("{lp}attn"),
-    );
+    let attn = linear(gb, core, "o", [qd, hid], "attn", "core");
     let attn2 = conv(
         gb,
         dc,
@@ -786,37 +804,13 @@ fn append_layer(
         &format!("{lp}h2c"),
         t,
     );
-    let gt = add_linear_bf16_interm(
-        gb,
-        h2c,
-        &format!("{lp}W_gate"),
-        hid,
-        inter,
-        t,
-        &format!("{lp}gate"),
-    );
-    let up = add_linear_bf16_interm(
-        gb,
-        h2c,
-        &format!("{lp}W_up"),
-        hid,
-        inter,
-        t,
-        &format!("{lp}up"),
-    );
+    let gt = linear(gb, h2c, "gate", [hid, inter], "gate", "h2c");
+    let up = linear(gb, h2c, "up", [hid, inter], "up", "h2c");
     let act = gb.add_intermediate(format!("{lp}act"), SynDataType::Bf16, &[inter, t]);
     gb.op_silu_bf16(format!("{lp}silu"), gt, act);
     let m = gb.add_intermediate(format!("{lp}m"), SynDataType::Bf16, &[inter, t]);
     gb.op_mult_bf16(format!("{lp}swiglu"), act, up, m);
-    let mo = add_linear_bf16_interm(
-        gb,
-        m,
-        &format!("{lp}W_down"),
-        inter,
-        hid,
-        t,
-        &format!("{lp}mlp"),
-    );
+    let mo = linear(gb, m, "down", [inter, hid], "mlp", "m");
     let mo2 = conv(
         gb,
         dc,
@@ -1233,6 +1227,19 @@ impl<'a> Weights<'a> {
             .map_err(|e| format!("drafter tensor '{name}': {e}"))
     }
 
+    /// The FP8 input scales of layer `l` at [`FP8_SITES`].
+    fn input_scales(&self, l: usize) -> Result<[f32; 4], String> {
+        let (lp, hid) = (format!("layers.{l}."), self.cfg.hidden);
+        let conv = |conv: &str| self.need(&format!("{lp}{conv}.base_kernel"), &[2, CONV_TAPS, hid]);
+        let [n1, n2, v, gate, up] = ["w_in", "w_post", "W_v", "W_gate", "W_up"].map(|w| self.pack(&format!("D{l}_{w}"), 0));
+        let (n1, n2, v, gate, up) = (n1?, n2?, v?, gate?, up?);
+        let (c1, c2) = (conv("attention_conv")?, conv("mlp_conv")?);
+        // (the side in front of the sublayer comes first)
+        let before = (CONV_TAPS * hid * 2) as usize;
+        let layer = crate::engine::draft_scales::Layer { attention: (&n1, Some(&c1[..before])), values: Some(&v), mlp: (&n2, Some(&c2[..before])), gate: &gate, up: &up };
+        layer.scales().map_err(|e| format!("DFlash2 layer {l}: {e}"))
+    }
+
     /// Device bytes of one drafter weight tensor.
     pub(crate) fn pack(&self, name: &str, lmax: u64) -> Result<Cow<'a, [u8]>, String> {
         let c = self.cfg;
@@ -1259,9 +1266,27 @@ impl<'a> Weights<'a> {
             }
             _ => {}
         }
+        if let Some((l, site, inverse)) = fp8_input_scale(name) {
+            let s = self.input_scales(l)?[site];
+            return Ok(Cow::Owned(if inverse { 1.0 / s } else { s }.to_le_bytes().into()));
+        }
         let Some((l, what)) = drafter_layer_suffix(name) else {
             return Err(format!("dflash2: no packing rule for '{name}'"));
         };
+        if let Some((of, scales)) = fp8_matrix_of(what) {
+            let w = self.pack(&format!("D{l}_{of}"), lmax)?;
+            let k = match of {
+                "W_o" => c.q_dim(),
+                "W_down" => inter,
+                _ => hid,
+            } as usize;
+            return Ok(Cow::Owned(if scales {
+                crate::fp8::row_scales_bf16(&w, k).iter().flat_map(|s| s.to_le_bytes()).collect()
+            } else {
+                let w: Vec<u16> = w.as_chunks::<2>().0.iter().map(|&b| u16::from_le_bytes(b)).collect();
+                crate::fp8::quantize_rows_bf16(&w, w.len() / k, k, 4).map_err(|e| format!("drafter matrix {name}: {e}"))?.0
+            }));
+        }
         let lp = format!("layers.{l}.");
         let lane = |n: &str| {
             self.need(n, &[D_DH])
@@ -1960,6 +1985,63 @@ pub(crate) mod tests {
         }
         // 9 global tensors + 17 per layer
         assert_eq!(names.len(), 9 + 17 * 5);
+    }
+
+    /// The FP8 form changes the seven large products of a layer, and what they need is made from the
+    /// BF16 checkpoint: codes and scales give the matrix back, a site's scale times its inverse is 1.
+    #[test]
+    fn fp8_layers_are_made_from_the_bf16_checkpoint() {
+        let spec = target_27b();
+        let bf16 = DFlash2Cfg::from_json(CFG_27B).unwrap();
+        let fp8 = DFlash2Cfg { fp8: true, ..bf16.clone() };
+        let [a, b] = [&bf16, &fp8].map(|dc| build_step_graph(&spec, dc, 4096, 1, 8, 8, &[]));
+        let count = |g: &GraphBuilder, guid: &str| g.node_io_views().iter().filter(|n| n.guid == guid && !n.name.starts_with('L')).count();
+        assert_eq!((count(&a, "fp8_gemm_bf16"), count(&a, "convert_to_fp8_bf16")), (0, 0));
+        assert_eq!((count(&b, "fp8_gemm_bf16"), count(&b, "convert_to_fp8_bf16")), (7 * 5, 4 * 5));
+        assert_eq!(count(&a, "gemm") - count(&b, "gemm"), 7 * 5);
+
+        struct Held(Vec<u8>);
+        impl crate::safetensors::LazyRows for Held {
+            fn rows_bf16(&self, _: u64, _: u64, _: &mut [u16]) {
+                unreachable!("the tensor is held in memory")
+            }
+            fn mapped_bytes(&self) -> Option<&[u8]> {
+                Some(&self.0)
+            }
+        }
+        // (small layers of the same form)
+        let dc = DFlash2Cfg { hidden: 256, intermediate: 512, n_heads: 4, n_kv_heads: 2, ..fp8 };
+        let (h, i, qd, kvd) = (dc.hidden, dc.intermediate, dc.q_dim(), dc.kv_dim());
+        let mut store = SafetensorsStore::empty();
+        for (name, shape) in [
+            ("input_layernorm.weight", vec![h]), ("post_attention_layernorm.weight", vec![h]),
+            ("attention_conv.base_kernel", vec![2, 2, h]), ("mlp_conv.base_kernel", vec![2, 2, h]),
+            ("self_attn.q_proj.weight", vec![qd, h]), ("self_attn.k_proj.weight", vec![kvd, h]), ("self_attn.v_proj.weight", vec![kvd, h]),
+            ("self_attn.o_proj.weight", vec![h, qd]), ("mlp.gate_proj.weight", vec![i, h]), ("mlp.up_proj.weight", vec![i, h]), ("mlp.down_proj.weight", vec![h, i]),
+        ] {
+            let n = shape.iter().product::<u64>();
+            // powers of two, which FP8 holds as they are
+            let data = (0..n).flat_map(|x| crate::fp8::f32_to_bf16_rne([1.0, -0.5, 0.25, -0.125, 0.5][(x * 7 % 5) as usize]).to_le_bytes()).collect();
+            store.add_lazy(format!("layers.0.{name}"), "BF16".into(), shape, std::sync::Arc::new(Held(data)));
+        }
+        let d = DFlash2::for_test_store(dc, store);
+        let f32s = |b: &[u8]| b.as_chunks::<4>().0.iter().map(|&x| f32::from_le_bytes(x)).collect::<Vec<_>>();
+        for site in FP8_SITES {
+            let [cs, sa] = ["cs", "sa"].map(|way| f32s(&d.pack(&format!("ds_D0_{site}_{way}"), 4096).unwrap()));
+            assert!(cs.len() == 1 && cs[0] * sa[0] == 1.0 && cs[0].log2().fract() == 0.0, "{site}: {cs:?} {sa:?}");
+        }
+        for (w, k) in [("W_q", h), ("W_k", h), ("W_v", h), ("W_o", qd), ("W_gate", h), ("W_up", h), ("W_down", i)] {
+            let [bf16, codes, scales] = ["", "_f8", "_f8s"].map(|form| d.pack(&format!("D0_{w}{form}"), 4096).unwrap());
+            let scales = f32s(&scales);
+            assert_eq!((codes.len() * 2, scales.len() as u64), (bf16.len(), codes.len() as u64 / k), "{w}");
+            for (at, (code, x)) in codes.iter().zip(bf16.as_chunks::<2>().0).enumerate() {
+                let x = crate::fp8::bf16_to_f32(u16::from_le_bytes(*x));
+                assert_eq!(crate::fp8::e4m3_to_f32(*code) * scales[at / k as usize], x, "{w} {at}");
+            }
+        }
+        for stranger in ["ds_D0_xin_cs", "ds_D0_hc", "D0_W_ac_f8", "ds_D9_hc_cs"] {
+            assert!(d.pack(stranger, 4096).is_err(), "{stranger}");
+        }
     }
 
     #[test]

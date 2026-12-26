@@ -687,16 +687,16 @@ impl LiveReporter {
             .as_ref()
             .map(|d| d.join(format!(".holder.{pid}.tmp")));
         let shm_path = if enable_shm && env::var("GAUDI_CARD_NO_HBM_REPORT").as_deref() != Ok("1") {
-            let accel_idx = env::var("GAUDI_CARD_ACCEL_INDEX")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "0".into());
+            let given = env::var("GAUDI_CARD_ACCEL_INDEX").ok().filter(|s| !s.is_empty());
+            let number = given.or_else(|| match crate::media::probe::card_number() {
+                Ok(n) => n.map(|n| n.to_string()),
+                Err(why) => {
+                    eprintln!("[gaudium] no record of the device memory in use: {why}");
+                    None
+                }
+            });
             let shm_dir = Path::new("/dev/shm");
-            if shm_dir.is_dir() {
-                Some(shm_dir.join(format!("mem_usage_accel{accel_idx}")))
-            } else {
-                None
-            }
+            number.filter(|_| shm_dir.is_dir()).map(|n| shm_dir.join(format!("mem_usage_accel{n}")))
         } else {
             None
         };

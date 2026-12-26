@@ -43,7 +43,7 @@ pub(super) fn send_weight_files(
         WeightPrecision::Fp8 => [true, false, false],
         WeightPrecision::HybridMoeFp8 => [false, true, false],
         WeightPrecision::Lbf16 => [true, true, false],
-        WeightPrecision::Fp8WoBf16 => [true, false, true],
+        WeightPrecision::Fp8All => [true, false, true],
     };
     for f in flags {
         w.put_flag(f)?;
@@ -70,7 +70,7 @@ pub(super) fn recv_weight_files(w: &mut impl OwnerLink, cfg: &mut EngineConfig) 
         [true, false, false] => WeightPrecision::Fp8,
         [false, true, false] => WeightPrecision::HybridMoeFp8,
         [true, true, false] => WeightPrecision::Lbf16,
-        [true, false, true] => WeightPrecision::Fp8WoBf16,
+        [true, false, true] => WeightPrecision::Fp8All,
         [_, _, true] => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid worker weight format")),
     };
     for slot in [&mut cfg.fp8_act, &mut cfg.fp8_cache, &mut cfg.cache_dir] {
@@ -264,6 +264,18 @@ pub(crate) const OPEN_QUEUED: u8 = 0xfe;
 pub(crate) fn stock_environment(cmd: &mut Command) -> Result<(), String> {
     let path = std::env::var_os("GAUDIUM_DIRECT_STOCK_CONFIG");
     apply_stock_config(cmd, path.as_deref().map(Path::new))
+}
+
+/// The setup of the card for one lane of a model of `spec` in a process of its own, beside a server that may
+/// name another for Qwen4, whose workers inherit it. What is returned must live until the process has ended.
+// TODO(rusty-bends-overhaul): the same choice as the workers of these families make.
+pub(crate) fn one_lane_environment(cmd: &mut Command, spec: &super::ModelSpec) -> Result<Option<super::qwen4::direct::nic_profile::Wide>, String> {
+    use crate::model_spec::ModelFamily::Qwen4Moe;
+    match (spec.family == Qwen4Moe, spec.is_moe()) {
+        (true, _) => Ok(None),
+        (_, true) => routed_environment(cmd, 1),
+        _ => stock_environment(cmd).map(|()| None),
+    }
 }
 
 /// The images of a worker whose owner routes experts beside aliases that run others: the profile

@@ -594,6 +594,16 @@ impl Slice {
     }
 }
 
+/// The units of a packet that a decoder reads: those of the lowest layer.
+fn base_layer(packet: &[u8]) -> impl Iterator<Item = &[u8]> {
+    units(packet).into_iter().filter(|u| u.len() > 1 && u[0] & 1 == 0 && u[1] >> 3 == 0)
+}
+
+/// The first byte of the picture that [`Sets::read`] finds in a packet.
+pub(super) fn picture_head(packet: &[u8]) -> Option<u8> {
+    base_layer(packet).filter(|u| u.len() > 2).map(|u| u[0]).find(|b| matches!(b >> 1 & 63, 0..=9 | 16..=21))
+}
+
 /// The parameter sets of a stream.
 pub(in crate::media) struct Sets {
     sps: Vec<Option<Sps>>,
@@ -622,7 +632,7 @@ impl Sets {
     pub fn read<'a>(&mut self, packet: &'a [u8]) -> Result<Option<(Slice, Vec<&'a [u8]>)>, String> {
         let mut slices: Vec<&[u8]> = Vec::new();
         let mut first: Option<Slice> = None;
-        for u in units(packet).into_iter().filter(|u| u.len() > 1 && u[0] & 1 == 0 && u[1] >> 3 == 0) {
+        for u in base_layer(packet) {
             match u[0] >> 1 & 63 {
                 // (The end of a sequence is a header and nothing else.)
                 36 | 37 => self.ended = true,

@@ -35,8 +35,8 @@ use crate::{
         direct_batch_pick::Lane,
         direct_image::{image_ids, image_runs, ImageLimits},
         direct_lanes::{pool_note, run_with_params, Ask, LaneEngine, LaneKeep, LaneLoop, LaneStage, Refused, StagePairs, Stride, Verified},
-        direct_files::{self, Contents, Files},
-        direct_host::{self, Copies, HostSide, LaneRows},
+        direct_files::{self, Files},
+        direct_host::{self, Copies, HostSide},
         direct_pages::row_pipe::{self, RowMask, RowPageKernels, RowPageTexts, RowPipeline, RowUnit},
         direct_load::{check_stop, packing::load_threads, Card},
         direct_owner::load_failed,
@@ -44,6 +44,7 @@ use crate::{
         direct_refusal::{settled, Ended, Held},
         direct_row_list,
         direct_select::SelectTexts,
+        direct_state::{FileKey, PromptState},
         direct_steer::{self, SteerKernel, SteerPlan, SteerRuntime, SteerSpans, SteerText, DOSE_CELL_BYTES},
         direct_trace::{self, run_one},
         direct_vit::{DirectVit, Tower},
@@ -935,24 +936,24 @@ impl BatchLayout {
         rings + self.shelves.iter().flatten().map(|(k, v)| k.bytes() + v.bytes()).sum::<u64>()
     }
 
-    /// Where each lane's kept prompts lie: its own full-attention caches, and the places of its
-    /// positions.
-    fn lane_rows(&self) -> Result<Vec<LaneRows>> {
-        let slots = self.slots();
-        let values8 = self.model.as_ref().is_some_and(|m| m.values8);
-        (0..self.lanes)
-            .map(|lane| {
-                let caches = (0..N_LAYERS).filter(|&l| is_full_layer(l)).map(|l| self.lane_cache(l, lane)).collect::<Result<Vec<_>>>()?;
-                let slots = self.kept.iter().skip(lane as usize * slots).take(slots).map(|&s| self.rings_in(s)).collect::<Result<_>>()?;
-                Ok(LaneRows { rows: super::prompt::saved_rows(caches.into_iter(), values8).into(), first: Vec::new(), slots })
-            })
-            .collect()
+    /// What the prompts leave, at the caches `of` names, one pair a full-attention layer (`None`: the layout
+    /// stages no prompt).
+    fn state_at(&self, of: impl Iterator<Item = Result<(Span, Span)>>, rings: bool) -> Result<Option<PromptState>> {
+        let Some(m) = &self.model else { return Ok(None) };
+        let (k, v): (Vec<Span>, Vec<Span>) = of.collect::<Result<Vec<_>>>()?.into_iter().unzip();
+        prompt::state(m).at(&[k, v].concat(), if rings { &m.rings } else { &[] }).map(Some)
     }
 
-    /// What a file holds of a lane's prompt.
-    fn contents(&self) -> Result<Contents> {
-        let LaneRows { rows, slots, .. } = self.lane_rows()?.swap_remove(0);
-        Ok(prompt::contents(rows, slots.first().ok_or("a lane keeps no position")?))
+    /// Each lane's state, its own full-attention caches among it, and the places of its kept positions.
+    fn lane_states(&self) -> Result<Vec<(PromptState, Vec<Span>)>> {
+        let slots = self.slots();
+        let mut out = Vec::new();
+        for lane in 0..self.lanes {
+            let caches = (0..N_LAYERS).filter(|&l| is_full_layer(l)).map(|l| self.lane_cache(l, lane));
+            let Some(state) = self.state_at(caches, true)? else { return Ok(Vec::new()) };
+            out.push((state, self.kept.iter().skip(lane as usize * slots).take(slots).copied().collect()));
+        }
+        Ok(out)
     }
 
     /// The staging's rings and their place, of each kept position.
@@ -1928,7 +1929,7 @@ impl BatchEngine {
         let arcs = VerifiedArcs::default();
         let session = match profile {
             Some(root) => stock::open(root, cfg.hbm_bytes, &[stock::whole_arena()?], &owner.lease, &arcs)?,
-            None => DagSession::open_stock_sram(cfg)?,
+            None => crate::engine::direct_hbm::on_its_card(DagSession::open_stock_sram(cfg)?)?,
         };
         let mut session = Held::new(session, ended);
         if std::thread::available_parallelism().map_or(false, |n| n.get() >= 3) {
@@ -2104,7 +2105,7 @@ impl BatchEngine {
                 let LaneAttn::Paged { chunks } = layout.attn else {
                     return Err("prompt programs on a single-shot layout".into());
                 };
-                let stage = LaneStage::prepare(&mut session, lanes as usize, layout.shelves.len(), KV_CHUNK as usize, |lane| {
+                let stage = LaneStage::prepare(&mut session, lanes as usize, (layout.shelves.len(), 1), KV_CHUNK as usize, |lane| {
                     if lane >= lanes as usize {
                         let chunks = (0..(kept.rows as u32).div_ceil(KV_CHUNK)).map(|c| layout.stage_pairs(lane as u32, Some(c))).collect::<Result<_>>()?;
                         return Ok(StagePairs { chunks, ..StagePairs::default() });
@@ -2527,23 +2528,15 @@ impl BatchEngine {
 
     fn shelves(&self) -> Shelves {
         let (Some(p), Some(first)) = (&self.prompts, self.layout.shelves.first()) else { return Shelves::default() };
-        let bytes: u64 = first.iter().map(|(k, v)| k.bytes() + v.bytes()).sum();
-        let chunk: u64 = self.layout.stage_pairs(self.layout.lanes, Some(0)).map_or(1, |p| p.iter().map(|(a, _)| a.bytes()).sum());
-        let rows = bytes / chunk * u64::from(KV_CHUNK);
-        Shelves { count: p.stage.places() - self.layout.lanes as usize, rows, row_bytes: bytes / rows }
+        let shelf = self.layout.state_at(first.iter().map(|&pair| Ok(pair)), false).ok().flatten();
+        shelf.map_or_else(Shelves::default, |s| s.shelves(p.stage.places() - self.layout.lanes as usize))
     }
 
-    /// What a file holds of a lane's prompt.
-    fn contents(&self) -> Result<Contents> {
-        self.layout.contents()
-    }
-
-    /// Host memory behind the lanes' kept prompts (`--cache-ram`; `None`: they keep none, or the
-    /// server gave none).
-    fn host_sides(&mut self) -> Result<Option<Vec<HostSide>>> {
-        let Some(kept) = self.prompts.as_ref().map(|p| p.kept).filter(|k| k.slots > 0) else { return Ok(None) };
+    /// Host memory behind the lanes' kept prompts (`--cache-ram`), and their files (`--prompt-store`).
+    fn saved(&mut self, store: Option<&crate::prompt_store::Config>, key: &FileKey) -> Result<(Option<Vec<HostSide>>, Option<Files>)> {
+        let lanes = if self.prompts.is_some() { self.layout.lane_states()? } else { Vec::new() };
         let lease = &self.owner.lease;
-        HostSide::open_lanes(&mut self.session, &self.layout.lane_rows()?, kept.tile, vec![self.hbm], &|| lease.before_program().map_err(|e| e.to_string()))
+        PromptState::open_lanes(&mut self.session, &lanes, &[self.hbm], store, key, &|| lease.before_program().map_err(|e| e.to_string()))
     }
 
     /// Lane `lane`'s prompt was cancelled: its rows go to its own caches (`true`: the staging still
@@ -3071,7 +3064,7 @@ impl BatchLaneServer {
         // (an encoder on the host is loaded by then and no longer in what the host has left)
         // TODO(rusty-bends-overhaul): whatever a load of several lanes takes of the host is weighed at once.
         crate::engine::direct_load::host::check(
-            &super::runtime::host_steps(fp8.as_ref(), load.drafter, load_threads()),
+            &super::runtime::host_steps(fp8.as_ref(), spec.fp8_quantized, load.drafter, load_threads()),
             vision.as_ref().map(|(vs, _)| LaneImages::stage(&check_cfg, vs)),
         )?;
         let rest = |engine: &mut BatchEngine| {
@@ -3083,19 +3076,11 @@ impl BatchLaneServer {
         let ended = Ended::default();
         let mut engine = BatchEngine::open_with_parent(&cfg.model_dir, &kernels_dir, h6, &load, fp8.as_ref(), parent, steer, tapping, draft_dir.as_deref(), rest, &ended).map_err(|e| ended.told(e.to_string()))?;
         let ledger = engine.hbm_ledger();
-        let hosts = match engine.host_sides() {
-            Ok(hosts) => hosts,
-            Err(e) => return Err(engine.ends(e)),
-        };
-        let contents = || engine.contents();
-        let files = Files::open(cfg.prompt_store.as_ref(), hosts.as_deref(), contents, prompt::EVERY, |store, of| {
-            let values8 = engine.layout.model.as_ref().is_some_and(|m| m.values8);
-            let weights = direct_files::weights(&check_cfg, spec.fp8_weights);
-            let store = prompt::store(store, of, &kernels_dir, &cfg.model_dir, &weights, values8)?;
-            Ok(vec![store.with_drafter(of.drafter(draft_dir.as_deref(), &format!("{:?}", load.drafter))?)])
-        });
-        let files = match files {
-            Ok(files) => files,
+        let formats = [direct_files::weights(&check_cfg, spec.fp8_weights), format!("{:?}", load.drafter)];
+        let values8 = engine.layout.model.as_ref().is_some_and(|m| m.values8);
+        let key = prompt::key(&kernels_dir, &cfg.model_dir, draft_dir.as_deref(), &formats, values8);
+        let (hosts, files) = match engine.saved(cfg.prompt_store.as_ref(), &key) {
+            Ok(both) => both,
             Err(e) => return Err(engine.ends(e)),
         };
         let lanes = LaneLoop::new(&engine).with_host(hosts).with_files(files);
@@ -3302,7 +3287,7 @@ pub fn run_cli(args: &[String]) -> Result<()> {
     let formats = super::engine::batch_formats_of(&cfg)?;
     let fp8 = load_fp8_files(&cfg, &spec)?;
     let teacher = BatchTeacher::open(df_args, &cfg, Some(tok.clone()))?;
-    crate::engine::direct_load::host::check(&super::runtime::host_steps(fp8.as_ref(), Drafter::Absent, load_threads()), [])?;
+    crate::engine::direct_load::host::check(&super::runtime::host_steps(fp8.as_ref(), spec.fp8_quantized, Drafter::Absent, load_threads()), [])?;
     let mut engine = BatchEngine::open_mode(model_dir, kernels_dir, h6_path, lanes, max_ctx, formats, fp8.as_ref())?;
     let run = (|| -> Result<()> {
         let foreground = teacher.as_ref().map(BatchTeacher::foreground);
@@ -4053,7 +4038,8 @@ mod tests {
                 assert_eq!(p[0].1.address(), bare.base + bare.total_bytes + i as u64 * rings.bytes());
             }
             // Host memory saves each lane's own rows and positions.
-            for (lane, own) in kept.lane_rows().unwrap().iter().enumerate() {
+            for (lane, (of, slots)) in kept.lane_states().unwrap().iter().enumerate() {
+                let own = &of.lane_rows(slots).unwrap();
                 let rows = own.layout(512).unwrap();
                 assert_eq!((rows.rows.tiles(), rows.slots.len()), (u64::from(ctx.next_multiple_of(KV_CHUNK)) / 512, 4));
                 for (slot, place) in rows.slots.iter().enumerate() {
@@ -4063,7 +4049,7 @@ mod tests {
                 let caches = (0..N_LAYERS).filter(|&l| is_full_layer(l)).map(|l| kept.lane_cache(l, lane as u32).unwrap()).flat_map(|(k, v)| [k, v]);
                 let all: u64 = (0..rows.rows.tiles()).flat_map(|t| rows.rows.tile_ranges(t).unwrap()).map(|r| r.1).sum();
                 assert_eq!(all, caches.map(|c| c.bytes()).sum::<u64>());
-                kept.contents().unwrap().check_lane(own, 512, prompt::EVERY).unwrap();
+                of.contents_of(of.lane_rows(slots).unwrap()).unwrap().check_lane(own, 512, of.every).unwrap();
             }
             // The lanes' own spans are where they are without them, and the report names the rest.
             assert_eq!(bare.kv_spans(), kept.kv_spans());
@@ -4077,7 +4063,7 @@ mod tests {
             let shelved = planned(with);
             assert_eq!((shelved.slots(), shelved.kept.len()), (4, 14));
             assert_eq!(shelved.kept[..12], kept.kept[..]);
-            assert_eq!(shelved.lane_rows().unwrap()[2].slots.len(), 4);
+            assert_eq!(shelved.lane_states().unwrap()[2].1.len(), 4);
             let mut own: Vec<Span> = shelved.kept.clone();
             for shelf in lanes..lanes + 2 {
                 for c in 0..2 {
@@ -4182,12 +4168,14 @@ mod tests {
             let pairs = kept.kept_pairs().unwrap();
             assert_eq!(pairs.len() as u64, 2 * n);
             assert!(pairs.iter().all(|p| p.len() == 2 && p.iter().map(|x| x.1.bytes()).sum::<u64>() == each));
-            assert!(kept.lane_rows().unwrap().iter().all(|r| r.layout(512).unwrap().slots.iter().all(|s| s.len() == 2)));
+            let lanes = kept.lane_states().unwrap();
+            assert!(lanes.iter().all(|(of, slots)| of.lane_rows(slots).unwrap().layout(512).unwrap().slots.iter().all(|s| s.len() == 2)));
             // and fills the file of one lane with this drafter: the target's ring, then the drafter's
-            let of = kept.contents().unwrap();
+            let (first, slots) = &lanes[0];
+            let of = first.contents_of(first.lane_rows(slots).unwrap()).unwrap();
             assert_eq!([&of.state, &of.drafter].map(|p| p.iter().map(|s| s.bytes()).sum::<u64>()), [m.rings[0].bytes(), m.rings[1].bytes()]);
-            for lane in kept.lane_rows().unwrap() {
-                of.check_lane(&lane, 512, prompt::EVERY).unwrap();
+            for (lane, slots) in &lanes {
+                of.check_lane(&lane.lane_rows(slots).unwrap(), 512, lane.every).unwrap();
             }
         }
         // more lanes than one product takes the rows of

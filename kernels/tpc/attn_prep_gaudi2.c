@@ -32,6 +32,8 @@
 //  (integration: one build for both tree users: DFlash2 passes F = 1 (fix {2}), the MTP tree up to 4 path moves (fix {8}).)
 //  -DROPE_AT build (Qwen4 on the Direct engine): in7 cursor int32 {2}. Row t sits at KV slot cursor[0] + coff + t and takes table
 //    row slot + cursor[1]: 0 for text, the shift of the text behind a picture, or the way to rows of a picture behind the table.
+//    + -DV8: out2 vcache fp8_143 {256, C, 4*nch}, one byte vector a row at the same VPERM row, channel c in byte c: V as it comes in, whose
+//    layer keeps a power of two in its value weights so that nothing passes the largest code (engine/qwen4/direct/values.rs).
 //  -DATT_DH=128 builds (plain Qwen3, GUID gaudium_attn128_prep / gaudium_attn128_prep_pack): a head is ONE 128-channel row (one bfloat128 load = {v1 even, v2 odd}
 //  channels), q_proj carries q only (no output gate), RoPE covers all 128 channels (NeoX pairs (i, i+64): lanes (j, j+32) of the same vector,
 //  dual groups 0<->2 and 1<->3, as gaudium_df_ctx's ROPE128), q is scaled by 1/sqrt(128) in f32 before the bf16 store. Tables: rope_c / rope_s
@@ -563,7 +565,12 @@ void main(tensor qg, tensor k, tensor v, tensor qn_w, tensor kn_w, tensor rope_c
                 int5 kc = {0, pin, chk * ATT_NKV + h, 0, 0};
                 v_bf16_st_tnsr(kc, kcache, v_convert_f32_to_bf16_all_b(a)); kc[0] = 128; v_bf16_st_tnsr(kc, kcache, v_convert_f32_to_bf16_all_b(b));
                 int5 vo = {0, VPERM(pin), chk * ATT_NKV + h, 0, 0};
+#ifdef V8
+                bfloat256 v12; v12.v1 = v1; v12.v2 = v2;
+                v_f8_st_tnsr(vo, vcache, v_convert_bf16_to_f8_all_b(v12, SW_LINEAR | SW_RHNE | SW_CLIP_FP));
+#else
                 v_bf16_st_tnsr(vo, vcache, v1); vo[0] = 128; v_bf16_st_tnsr(vo, vcache, v2);
+#endif
 #endif
             }
 #endif

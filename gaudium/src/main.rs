@@ -361,12 +361,16 @@ fn print_usage() {
          \x20                       checkpoint and precision. --generate reads that file and makes\n\
          \x20                       none (docs/mind-reader.md)\n\
          \x20 --allow-runtime-patch <file> | <model id>=<file>\n\
-         \x20                       Register a named live weight patch for --serve (repeatable,\n\
-         \x20                       Gemma 4 BF16 only). POST /gaudium/patch while idle and\n\
-         \x20                       resident to select, adjust or undo. See docs/steering.md.\n\
+         \x20                       Register a named live weight patch for --serve (repeatable;\n\
+         \x20                       Direct models and Gemma 4 BF16). POST /gaudium/patch while\n\
+         \x20                       idle and resident to select, adjust or undo. A Direct model is\n\
+         \x20                       loaded again for each change and loses its kept prompts.\n\
+         \x20                       See docs/steering.md.\n\
          \x20 --weight-patch <file> | <model id>=<file>\n\
          \x20                       Apply gaudium-patch-1 weights before packing or FP8 conversion.\n\
-         \x20                       Gemma 4 BF16 Safetensors only. One default file, optional\n\
+         \x20                       BF16 Safetensors tensors of Direct models and of Gemma 4. A\n\
+         \x20                       Direct load writes the edited tensors to the --cache-dir, or\n\
+         \x20                       the temporary folder, while it runs. One default file, optional\n\
          \x20                       per-model overrides with --serve. See docs/steering.md.\n\
          \x20 --steer <patch file> | <model id>=<patch file>\n\
          \x20                       Opt-in (default: off; needs --nic-firmware). Activation steering\n\
@@ -450,8 +454,8 @@ fn print_usage() {
          \x20                       Append one JSON line per trip or nudge to <file>\n\
          \x20 --prefix-park-gb <GiB|id=GiB>\n\
          \x20                       Prefix parking, opt-in (default: off). An engine with one lane,\n\
-         \x20                       and several lanes of Direct Qwen3.8, Muse Glimmer and\n\
-         \x20                       Gemma 4, keep up to <GiB> of device memory for prompts another\n\
+         \x20                       and several lanes of a Direct engine, keep up to <GiB> of\n\
+         \x20                       device memory for prompts another\n\
          \x20                       conversation pushed off a lane: before a request overwrites\n\
          \x20                       the rows of the prompt the card holds, they are copied into a\n\
          \x20                       parking slot on the card, with the recurrent state and the\n\
@@ -629,7 +633,7 @@ fn print_usage() {
          \x20                       context, down to 0 (logged with the numbers)\n\
          \x20 --parallel <N|id=N>   Requests a model runs at once (default: 1; at most 16 for\n\
          \x20                       generation, up to 64 for embedding models and on the Direct\n\
-         \x20                       engine, there 32 for Gemma 4; pass <id>=<N> for a\n\
+         \x20                       engine; pass <id>=<N> for a\n\
          \x20                       single model on mixed servers): each in a\n\
          \x20                       lane of its own (its own K/V rows, recurrent state and prefix\n\
          \x20                       reuse), the decoding lanes in each compatible group\n\
@@ -683,9 +687,13 @@ fn print_usage() {
          \x20                       no request has come for half a second, in the lane that holds\n\
          \x20                       the conversation, and a request that arrives stops it behind\n\
          \x20                       the prompt block at work (512 tokens at most on Direct\n\
-         \x20                       engines). It takes no memory and no other conversation's\n\
-         \x20                       rows, and the next request's output is that of a whole\n\
-         \x20                       prefill. Not read ahead: turns with images, videos or audio,\n\
+         \x20                       engines, 1,024 on Gemma 4 and Muse Glimmer). It takes no\n\
+         \x20                       memory and no other conversation's rows, and the next\n\
+         \x20                       request's output is that of a whole prefill, also in a\n\
+         \x20                       conversation with images, videos or audio, which are not\n\
+         \x20                       encoded again. It expects a reply back with its\n\
+         \x20                       reasoning unless the client sent the earlier ones\n\
+         \x20                       without. Not read ahead:\n\
          \x20                       requests with \"cache_prompt\": false, chats whose last\n\
          \x20                       request was steered. A change of the steering throws away\n\
          \x20                       what was read. The turn_prefill object of /props counts the tokens\n\
@@ -787,8 +795,10 @@ fn print_usage() {
          \x20                       token-identical to K=0 (repeatable, one per model). The kind\n\
          \x20                       follows the directory name: a block drafter when it contains\n\
          \x20                       dflash or is a DFlash2 drafter's GGUF file (7 drafts per\n\
-         \x20                       launch), a model's own drafter when it ends in -assistant\n\
-         \x20                       (4 drafts), otherwise DSpine. <id>=mtp\n\
+         \x20                       launch; Gemma 4: its whole block or half of it), a model's\n\
+         \x20                       own drafter when it ends in -assistant\n\
+         \x20                       (4 drafts; alone on one lane of Direct Gemma 4 it\n\
+         \x20                       makes 6 or 3), otherwise DSpine. <id>=mtp\n\
          \x20                       drafts with the model's own MTP head (no checkpoint; 4 drafts,\n\
          \x20                       3 in the routed mixture-of-experts form; an Inkling 2 model:\n\
          \x20                       its block drafter, 1 draft in its routed form, 7 dense, as\n\
@@ -854,15 +864,13 @@ fn print_usage() {
          \x20                       them; a request's reasoning_effort goes to the nearest one\n\
          \x20 --precision <id=p>    Weight precision of model <id>: auto (default), bf16, fp8 (a\n\
          \x20                       BF16 checkpoint is quantised at load per output channel; give\n\
-         \x20                       its activation-scale table with --fp8-act), hybrid-moe-fp8\n\
-         \x20                       (alias moe-fp8; Qwen4-MoE only: BF16 dense projections and\n\
-         \x20                       shared MLP with FP8 routed experts; refused on other families),\n\
-         \x20                       fp8-wo-bf16 (Direct Qwen4 only: fp8 with the attention output\n\
-         \x20                       matrix of every layer in BF16. On one lane closer to the\n\
-         \x20                       32-bit model than fp8, KL -13.4 % on 118 texts, but not on\n\
-         \x20                       tables; steps 1.5 % and prompts of 32,600 tokens 2.4 %\n\
-         \x20                       slower, 0.32 GiB more; limits in docs/quality.md)\n\
-         \x20                       or lbf16 (opt-in lossless BF16 compression, 1-lane Direct\n\
+         \x20                       its activation-scale table with --fp8-act). fp8 covers every\n\
+         \x20                       matrix of the layers; of Qwen4 it covers the routed experts\n\
+         \x20                       only, the rest stays BF16 and no table is needed (also\n\
+         \x20                       called hybrid-moe-fp8 or moe-fp8, which Inkling 2 takes\n\
+         \x20                       too), and fp8-all covers every matrix of its layers. The\n\
+         \x20                       embedding, the output layer and the norms stay BF16. Or\n\
+         \x20                       lbf16 (opt-in lossless BF16 compression, 1-lane Direct\n\
          \x20                       Muse Glimmer only: ~10.9 GiB less card memory, bit-exact\n\
          \x20                       tokens, 0.73-0.77x decode and 0.71-0.83x prefill speed of\n\
          \x20                       raw BF16; refused on other routes)\n\
@@ -950,9 +958,12 @@ fn print_usage() {
          \x20 --vdec <mode>         Who decodes media: cpu (default: the processor, which takes H.264 of\n\
          \x20                       the video files), auto (HEVC, VP9 and H.264 without CABAC on the\n\
          \x20                       card, other H.264 on the processor) or gaudi2 (as auto, and\n\
-         \x20                       baseline JPEGs on the card). A damaged video can make the card\n\
-         \x20                       reset. Direct models drive the decoder cores themselves, others\n\
-         \x20                       need libhvldec.so (GAUDIUM_VDEC_LIB)\n\
+         \x20                       baseline JPEGs on the card). Neither auto nor\n\
+         \x20                       gaudi2 is proven safe for damaged files: headers and references\n\
+         \x20                       are checked first, but not the data inside a picture, and a\n\
+         \x20                       damaged video can make the card reset. Use them only for files\n\
+         \x20                       from people you trust. Direct models drive the decoder cores\n\
+         \x20                       themselves, others need libhvldec.so (GAUDIUM_VDEC_LIB)\n\
          \x20 --vdec-cpu-hevc       Let the processor decode HEVC as well (off by default): in cpu mode\n\
          \x20                       all of it, otherwise what no card can take\n\
          \x20 --vdec-pool <SIZE>    Total split VDEC surface buffer pool across HBM and host RAM\n\
@@ -960,9 +971,16 @@ fn print_usage() {
          \x20 --vdec-split <h,r>    HBM vs host-RAM weight split for the VDEC pool (e.g. 0,1 for\n\
          \x20                       0% HBM / 100% HMMU host RAM, 0.5,0.5 for 50/50, 1,0 for 100%\n\
          \x20                       HBM within remaining margin; default: 0,1)\n\
+         \x20 --draft-beside <id=dir>\n\
+         \x20                       A second drafter for a Direct Gemma 4 model on one lane: a block\n\
+         \x20                       drafter beside the -assistant checkpoint of --draft-model, or the\n\
+         \x20                       other way round. Each step takes the one that brings more tokens a\n\
+         \x20                       millisecond on the text at hand\n\
          \x20 --draft-fp8 <id=0|1>  Model <id>'s drafter layers in FP8 (1) or BF16 (0): DSpine of a\n\
          \x20                       graph model, the Inkling 2 MTP head, Muse Glimmer Direct\n\
-         \x20                       (default: its target's format). The output is unchanged. A Direct\n\
+         \x20                       (default: its target's format), DFlash2 of a Direct Qwen3 model\n\
+         \x20                       and the assistant of a Direct Gemma 4 one (default BF16). The\n\
+         \x20                       output is unchanged. A Direct\n\
          \x20                       DSpine drafter takes its format from the model: the option is\n\
          \x20                       refused there. GAUDIUM_DRAFT_FP8 sets it for every model of the\n\
          \x20                       server but the Direct Qwen3 ones, which ignore the variable\n\
@@ -984,6 +1002,8 @@ fn print_usage() {
          \x20                       --embeddings the default stays bf16, and on Qwen3.6 with\n\
          \x20                       experts: it takes bf16-fp8 (long prompts and chats are\n\
          \x20                       faster, the steps of short chats slower), but no fp8\n\
+         \x20                       Qwen4 Direct takes bf16-fp8 on one lane or several with\n\
+         \x20                       every weight format (default bf16), but no fp8\n\
          \x20                       Muse Glimmer Direct keeps BF16 keys and takes bf16 or, with\n\
          \x20                       FP8 weights, bf16-fp8, its default there\n\
          \x20                       Gemma 4 Direct takes fp8 for its global layers, and no table\n\
@@ -1192,9 +1212,12 @@ fn print_usage() {
          \x20                       record, or the record names this owner and is not STUCK; it\n\
          \x20                       notes its phase only in such a record of its own (never creates\n\
          \x20                       one); without this variable no record is the engine's own\n\
-         \x20 GAUDIUM_CARD_CONTROL  With --card-queue: the card's control node asked whether a\n\
-         \x20                       compute context exists (default /dev/accel/accel_controlD0), or\n\
-         \x20                       scan:<file> to look for processes holding <file> (tests)\n\
+         \x20 GAUDIUM_CARD_CONTROL  The control node of this process's card (/dev/accel/accel_controlD<N>),\n\
+         \x20                       asked for its memory and, with --card-queue, whether a compute\n\
+         \x20                       context exists. Default: the machine's only card. With several\n\
+         \x20                       cards a load is refused until one is named here, or when the\n\
+         \x20                       driver opens another one. scan:<file> with --card-queue: look for\n\
+         \x20                       processes holding <file> (tests)\n\
          \x20 GAUDI_CARD_BEAT, GAUDI_CARD_YIELDS  Set by the server for the queue tool it runs\n\
          \x20                       (--card-queue): the renewals are heartbeats, and the holder\n\
          \x20                       gives the card back by itself when a job waits\n\
@@ -1207,7 +1230,8 @@ fn print_usage() {
          \x20                       even when the records are off or that directory does not exist)\n\
          \x20 GAUDI_CARD_NO_HBM_REPORT  1 = do not publish the device memory in use to\n\
          \x20                       /dev/shm/mem_usage_accel<N>\n\
-         \x20 GAUDI_CARD_ACCEL_INDEX  The <N> of that file (default: 0)\n\
+         \x20 GAUDI_CARD_ACCEL_INDEX  The <N> of that file (default: the number of the card in use).\n\
+         \x20                       It names the card as well where GAUDIUM_CARD_CONTROL does not\n\
          \n\
          Engine environment variables:\n\
          \x20 GAUDIUM_SPEC_DEFER    1: collect each dense Qwen speculative step before submitting the next\n\
@@ -1256,8 +1280,8 @@ fn print_usage() {
          \x20                       server makes it a private\n\
          \x20                       copy of a profile with the NIC image. One without that\n\
          \x20                       image needs a config-wide.json.\n\
-         \x20 GAUDIUM_LANE_STORES   0 = several lanes of Direct Qwen3.8, Qwen4, Muse Glimmer\n\
-         \x20                       and Gemma 4 keep their prompts in the lanes alone, not on the\n\
+         \x20 GAUDIUM_LANE_STORES   0 = several lanes of a Direct engine\n\
+         \x20                       keep their prompts in the lanes alone, not on the\n\
          \x20                       card beside them (--prefix-park-gb), in host memory\n\
          \x20                       (--cache-ram) or on disk (--prompt-store). Default: they do.\n\
          \x20 GAUDIUM_DIRECT_CACHE_RAM  Bytes of host memory a Direct worker may keep\n\
@@ -1587,11 +1611,12 @@ fn print_usage() {
          \x20                       plan. With another plan or a diagnostic option it is the\n\
          \x20                       original Compact image.\n\
          \x20 --q4-direct-model <id> With --serve, select a Direct alias (BF16, or\n\
-         \x20                       converted to fp8 or hybrid-moe-fp8). Repeatable.\n\
-         \x20                       BF16 is the default. FP8's perplexity is 1.9 % above\n\
-         \x20                       BF16's (experts only: 0.9 %). The model's own FP8\n\
-         \x20                       release runs its routed experts in FP8 by default, and\n\
-         \x20                       in BF16 with --precision id=bf16.\n\
+         \x20                       converted to fp8 or fp8-all). Repeatable. BF16 is the\n\
+         \x20                       default. fp8 converts the routed experts only, fp8-all\n\
+         \x20                       every matrix of the layers. Neither lost anything on\n\
+         \x20                       1,910 published tasks. The model's own FP8 release\n\
+         \x20                       runs its routed experts in FP8 by default, and in BF16\n\
+         \x20                       with --precision id=bf16.\n\
          \x20                       Use reports and token. Supply a staged --q4-direct-nic\n\
          \x20                       profile for NIC taps. --draft-model id=dir selects\n\
          \x20                       adaptive DFlash2. With --dfusion-file, one lane and no\n\
@@ -1663,7 +1688,7 @@ fn print_usage() {
          \x20                       by --fp8-calibrate --g4-direct), BF16 K/V or, with --kv-cache\n\
          \x20                       fp8, FP8 K/V in the global layers (the sliding windows stay\n\
          \x20                       BF16; it needs no table),\n\
-         \x20                       greedy or sampled. With --serve, --parallel 2 to 32 runs\n\
+         \x20                       greedy or sampled. With --serve, --parallel 2 to 64 runs\n\
          \x20                       requests beside each other, with their images, videos and\n\
          \x20                       audio clips, each with its share of --max-ctx and its own\n\
          \x20                       kept prompts. With a drafter the\n\
@@ -1724,8 +1749,8 @@ fn print_usage() {
          \x20                       Requires the pinned direct_rows_place_gaudi2.o kernel and a\n\
          \x20                       larger workspace.\n\
          \x20                       Short tails use the regular panels. Off by default.\n\
-         \x20                       Qwen4 weights: --precision bf16 (default), fp8 or\n\
-         \x20                       hybrid-moe-fp8, with --fp8-act <file> and --fp8-cache <dir>.\n\
+         \x20                       Qwen4 weights: --precision bf16 (default), fp8 (the experts)\n\
+         \x20                       or fp8-all, with --fp8-act <file> and --fp8-cache <dir>.\n\
          \x20                       For paired Qwen4 greedy DFlash2, add --draft-model <dir>\n\
          \x20                       --draft-k 3 --lanes 2 --max-ctx 4096 --temperature 0.\n\
          \x20                       Supply an even request count. Each pair finishes before\n\
@@ -2010,6 +2035,8 @@ fn print_usage() {
          \x20                       table exists. --mg-direct DFlash2: the target's format by default.\n\
          \x20                       --q3-direct DSpine: BF16 beside a BF16 model. Beside an FP8 one\n\
          \x20                       Qwen3.8-27B takes FP8 only, the other sizes take either.\n\
+         \x20                       --q3-direct DFlash2 and the --g4-direct assistant: BF16 by\n\
+         \x20                       default, FP8 beside either format.\n\
          \x20                       The verify stays as it is: the output is unchanged\n\
          \x20 --draft-head <m>      Inkling 2 MTP drafter vocabulary head precision under --draft-fp8:\n\
          \x20                       bf16 (16-bit W_head, default) or fp8 (8-bit mtw_W_head; or\n\
@@ -2156,20 +2183,21 @@ fn print_usage() {
          \x20                       4096)) instead of all of them (use --serve --build-cache to\n\
          \x20                       precompile --parallel lane recipes); routed-form steps take\n\
          \x20                       tens of seconds each\n\
-         \x20 --precision <p>       Weight precision: auto (default: FP8 for a block-FP8 checkpoint,\n\
+         \x20 --precision <p>       Weight precision: auto (default: FP8 for a checkpoint of FP8 codes,\n\
          \x20                       else BF16), bf16 (an FP8 checkpoint is dequantised at load), fp8\n\
          \x20                       (a BF16 checkpoint, Gemma 4 and Qwen4-MoE included, is quantised\n\
          \x20                       at load per output channel, and so is a GGUF model of any tensor\n\
-         \x20                       type, decoded first; needs the model's table from --fp8-calibrate.\n\
-         \x20                       FP8 is a precision of its own: its K=0 stream is not the BF16 one),\n\
-         \x20                       hybrid-moe-fp8 (alias moe-fp8; Qwen4-MoE only: BF16 dense\n\
-         \x20                       projections, hyper-connections, PLE and shared MLP with FP8 routed\n\
-         \x20                       experts; refused on other families and with --fp8-calibrate),\n\
-         \x20                       fp8-wo-bf16 (Direct Qwen4 only: fp8 with the attention output\n\
-         \x20                       matrix of every layer in BF16. On one lane closer to the\n\
-         \x20                       32-bit model than fp8, KL -13.4 % on 118 texts, but not on\n\
-         \x20                       tables; steps 1.5 % and prompts of 32,600 tokens 2.4 %\n\
-         \x20                       slower, 0.32 GiB more; limits in docs/quality.md), or\n\
+         \x20                       type, decoded first. Needs the model's activation scales: a\n\
+         \x20                       Direct engine whose model has none yet measures them at its\n\
+         \x20                       first start, one extra BF16 load that is made only once and\n\
+         \x20                       kept beside the model, or name a table with --fp8-act.\n\
+         \x20                       FP8 is a precision of its own: its K=0 stream is not the BF16 one).\n\
+         \x20                       fp8 covers every matrix of the layers; of Qwen4 it covers the\n\
+         \x20                       routed experts only, the rest stays BF16 and the table is\n\
+         \x20                       optional (also called hybrid-moe-fp8 or moe-fp8, which Inkling 2\n\
+         \x20                       takes too; not with --fp8-calibrate), and fp8-all covers every\n\
+         \x20                       matrix of its layers. The embedding, the output layer and the\n\
+         \x20                       norms stay BF16. Or\n\
          \x20                       lbf16 (opt-in lossless BF16 weight compression, 1-lane Direct\n\
          \x20                       Muse Glimmer only: ~10.9 GiB less card memory, bit-exact BF16\n\
          \x20                       tokens, 0.73-0.77x decode and 0.71-0.83x prefill speed of raw\n\
@@ -2203,8 +2231,8 @@ fn print_usage() {
          \x20                       A Direct Qwen3 or Qwen3.8 owner takes fp8 from 8192 positions,\n\
          \x20                       without a table, and keeps its 512-row prompt tiles. With\n\
          \x20                       FP8 weights its default is bf16-fp8: BF16 keys and FP8 values.\n\
-         \x20                       Qwen3.6 with experts takes bf16-fp8 where it is given, and\n\
-         \x20                       no fp8\n\
+         \x20                       Qwen3.6 with experts and Qwen4 Direct take bf16-fp8 where it\n\
+         \x20                       is given, and no fp8\n\
          \x20                       Gemma 4 Direct takes fp8 for its global layers, without a table;\n\
          \x20                       its sliding rings stay BF16\n\
          \x20                       Muse Glimmer Direct keeps BF16 keys and takes bf16 or, with\n\
@@ -2283,7 +2311,8 @@ fn print_usage() {
          \x20 --verbose             Print HBM, recipe compile, and timing diagnostics\n\
          \n\
          FP8 calibration options (prefill only, BF16 graphs; writes `<site> <k> <amax> <rms>` lines\n\
-         and a `# texts:` line that says how the prompts were framed):\n\
+         and a `# texts:` line that says how the prompts were framed; without any prompt it reads\n\
+         nine built-in texts: prose, code and short requests in five languages):\n\
          \x20 --model <dir>         Model directory (or GAUDIUM_MODEL)\n\
          \x20 --kernels <dir>       Built TPC-C kernels & glue dir (or GAUDIUM_KERNELS)\n\
          \x20 --prompt-ids-file <p> Calibration prompt as token IDs (repeatable)\n\
@@ -2324,7 +2353,7 @@ fn print_usage() {
          \x20 --max-ctx <N>         Context capacity, multiple of 4096 (default and least: what the\n\
          \x20                       longest prompt needs, with the engine's reserve)\n\
          \x20 --precision <p>       Weight precision of the measuring load, as the served one: auto\n\
-         \x20                       (default), bf16, fp8 or hybrid-moe-fp8 (Qwen4-MoE only)\n\
+         \x20                       (default), bf16, fp8 or fp8-all (every matrix of Qwen4)\n\
          \x20 --fp8-act <file>      FP8 activation-scale table of an fp8 load\n\
          \x20 --fp8-cache <dir>     Cache directory for the quantised FP8 matrices\n\
          \x20 --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)\n\
@@ -3471,7 +3500,7 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
             "--precision" => {
                 let s = next_val(&mut i, "--precision")?;
                 precision = WeightPrecision::parse(&s).ok_or_else(|| {
-                    format!("invalid --precision '{s}' (auto, bf16, fp8, hybrid-moe-fp8, fp8-wo-bf16, lbf16)")
+                    format!("invalid --precision '{s}' (auto, bf16, fp8, fp8-all, hybrid-moe-fp8, lbf16)")
                 })?;
             }
             "--ple-tier" => ple_tier = Some(next_val(&mut i, "--ple-tier")?.parse()?),
@@ -4274,6 +4303,16 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     ) {
         gaudium::engine::option_support::check_direct_load(&cfg, direct)?;
     }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some(h6) = [&g4_h6, &mg_h6, &q3_h6].into_iter().find_map(|h| h.as_deref()).or(direct_h6.as_deref()) {
+        gaudium::engine::first_scales::ensure(&cfg, h6, false)?;
+    }
+    // (a Direct engine reads edited weights from a folder of their own, which is there until the end)
+    let (cfg, _edited) = if ik2_h6.is_some() || g4_h6.is_some() || mg_h6.is_some() || q3_h6.is_some() || direct_h6.is_some() {
+        gaudium::weight_patch::view::direct(&cfg, &Default::default(), None)?
+    } else {
+        (cfg, None)
+    };
     let dfusion = df_options.map(|opts| {
         gaudium::dfusion::Runtime::open(opts, &cfg, direct_generation, tok.clone())
     }).transpose()?;
@@ -5002,10 +5041,9 @@ fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
         return Err("the --check table has no scales".into());
     }
 
-    let (prompts, framing) = calibration_prompts(&model_dir, &id_files, &text_files)?;
-    if prompts.is_empty() {
-        return Err("--fp8-calibrate needs at least one --prompt-ids-file or --prompt-file".into());
-    }
+    // (without texts of the caller: our own)
+    let own = if id_files.is_empty() && text_files.is_empty() { gaudium::engine::first_scales::texts() } else { vec![] };
+    let (prompts, framing) = calibration_prompts(&model_dir, &id_files, &text_files, own)?;
 
     let mut cfg = Qwen3Config::new(model_dir, kernels_dir);
     cfg.max_ctx = calibration_ctx(max_ctx, &prompts);
@@ -5136,7 +5174,7 @@ fn run_kv_calibrate(args: &[String]) -> Result<(), String> {
             "--precision" => {
                 let s = next_val(&mut i, "--precision")?;
                 precision = WeightPrecision::parse(&s).ok_or_else(|| {
-                    format!("invalid --precision '{s}' (auto, bf16, fp8, hybrid-moe-fp8, fp8-wo-bf16, lbf16)")
+                    format!("invalid --precision '{s}' (auto, bf16, fp8, fp8-all, hybrid-moe-fp8, lbf16)")
                 })?;
             }
             "--fp8-act" => fp8_act = Some(PathBuf::from(next_val(&mut i, "--fp8-act")?)),
@@ -5153,7 +5191,7 @@ fn run_kv_calibrate(args: &[String]) -> Result<(), String> {
     let kernels_dir = kernels_dir
         .ok_or_else(|| "missing --kernels <dir> (or GAUDIUM_KERNELS env var)".to_string())?;
     let out = out.unwrap_or_else(|| gaudium::core::kv_cache::default_table_path(&model_dir));
-    let (prompts, framing) = calibration_prompts(&model_dir, &id_files, &text_files)?;
+    let (prompts, framing) = calibration_prompts(&model_dir, &id_files, &text_files, vec![])?;
     if prompts.is_empty() {
         return Err("--kv-calibrate needs at least one --prompt-ids-file or --prompt-file".into());
     }
@@ -5241,6 +5279,7 @@ fn calibration_prompts(
     model_dir: &Path,
     id_files: &[String],
     text_files: &[String],
+    mut texts: Vec<(String, String)>,
 ) -> Result<(Vec<(String, Vec<i32>)>, String), String> {
     let mut prompts: Vec<(String, Vec<i32>)> = Vec::new();
     let mut framing = std::collections::BTreeSet::new();
@@ -5259,13 +5298,14 @@ fn calibration_prompts(
         prompts.push((path.clone(), ids));
         framing.insert("token ids");
     }
-    if !text_files.is_empty() {
+    for path in text_files {
+        texts.push((path.clone(), std::fs::read_to_string(path).map_err(|e| format!("read --prompt-file {path}: {e}"))?));
+    }
+    if !texts.is_empty() {
         let model = gaudium::model_text::ModelText::open(model_dir)?;
         let tok = model.tokenizer()?;
         let embeds = gaudium::engine::model_spec(model_dir)?.is_embedding;
-        for path in text_files {
-            let text = std::fs::read_to_string(path)
-                .map_err(|e| format!("read --prompt-file {path}: {e}"))?;
+        for (path, text) in texts {
             let rows = if embeds { model.embedding_ids(&tok, &text)? } else { vec![model.request_ids(&tok, &text)?] };
             for (ids, framed) in rows {
                 prompts.push((path.clone(), ids));
@@ -5806,6 +5846,11 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
                     opts.draft_model = Some(path);
                 }
             }
+            "--draft-beside" => {
+                let raw = next_val(&mut i, "--draft-beside")?;
+                let (opts, path) = model_opt(&mut per_model, &raw, "--draft-beside")?;
+                opts.draft_beside = Some(path);
+            }
             "--moe-form" => {
                 let raw = next_val(&mut i, "--moe-form")?;
                 let (opts, form) = model_opt(&mut per_model, &raw, "--moe-form")?;
@@ -5859,7 +5904,7 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
                 opts.precision =
                     Some(p.to_str().and_then(WeightPrecision::parse).ok_or_else(|| {
                         format!(
-                            "--precision expects <model id>=auto|bf16|fp8|hybrid-moe-fp8|fp8-wo-bf16|lbf16, got '{raw}'"
+                            "--precision expects <model id>=auto|bf16|fp8|fp8-all|hybrid-moe-fp8|lbf16, got '{raw}'"
                         )
                     })?);
             }
@@ -6728,7 +6773,6 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
         switch_hold_secs,
         exit_on_card_fault,
     };
-    gaudium::weight_patch::options().validate_server(&cfg.models, cfg.mock_engine.is_some(), build_cache)?;
     let (q3_nic, [mg_nic, g4_nic, ik2_nic]) = gaudium::observatory::stock_profiles(stock_nic, q3_nic, q3_h6.is_some(), [mg_h6.is_some(), g4_h6.is_some(), ik2_h6.is_some()])?;
     gaudium::observatory::validate_targets(&[
         (direct_h6.is_some(), direct_nic.is_some()),
@@ -6761,6 +6805,8 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
             _ => return Err("select one Direct backend per model".into()),
         }
     }
+    let direct_ids = [&q3_models, &direct_models, &mg_models, &g4_models, &ik2_models].map(|ids| ids.as_slice()).concat();
+    gaudium::weight_patch::options().validate_server(&cfg.models, &direct_ids, cfg.mock_engine.is_some(), build_cache)?;
     if mg_h6.is_some() && mg_models.is_empty() {
         return Err("select the Muse Glimmer alias with --mg-direct-model".into());
     }
@@ -7802,7 +7848,7 @@ mod tests {
         // Converted FP8 runs on the block verifier, with or without a drafter.
         let mut fp8 = verify.to_vec();
         fp8.extend(["--fp8-act", "--fp8-cache"]);
-        for p in [Fp8, WeightPrecision::HybridMoeFp8, WeightPrecision::Fp8WoBf16] {
+        for p in [Fp8, WeightPrecision::HybridMoeFp8, WeightPrecision::Fp8All] {
             assert!(check(&fp8, 0., p, 8192).is_ok());
             assert!(check(&[direct, "--fp8-act", "--fp8-cache"], 0., p, 1048576).is_ok());
             assert!(check(&[direct, "--profile-steps"], 0., p, 4096).unwrap_err().starts_with("--profile-steps"));

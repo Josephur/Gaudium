@@ -18,7 +18,8 @@
 use super::draft::{policy, COUNTS};
 use super::image::{Images, Pictures};
 use super::plan;
-use super::reuse::{Prompts, State};
+use super::reuse;
+use crate::engine::direct_state::Prompts;
 use super::runtime::{check_host, describe, describe_tiled, Engine, Model, Options};
 use crate::engine::direct_batch_pick::{take_rows, Block, HostRows, Lane, StepRows, Taken};
 use crate::engine::direct_batch_worker::{self, BatchLaneAdmit, BatchLaneServer, BatchLaneStepResult, Environment, Features, LaneServer, Reply, Stepped, WorkerProfile};
@@ -164,8 +165,28 @@ fn lanes_of(cfg: &EngineConfig, mut options: Options) -> Reply<(Options, Model)>
         // (a plan that fits its budget or none)
         options = with(super::image::hold(|hold| sized(&with(hold), &least).is_ok()));
     }
-    let c = lanes_config(cfg, options.hbm_budget, asked, true, |c| sized(&options, c)?.1.plan.serving_bytes()).map_err(|e| format!("Inkling 2 Direct: {e}"))?;
-    sized(&options, &c)
+    let c = keeping(cfg, options.hbm_budget, asked, |c| {
+        let plan = sized(&options, c)?.1.plan;
+        Ok((plan.tile, plan.serving_bytes()?))
+    });
+    sized(&options, &c.map_err(|e| format!("Inkling 2 Direct: {e}"))?)
+}
+
+/// [`lanes_config`] for a model whose prompt tiles are narrower the less room there is. `plan`: the rows of
+/// a load's tiles, and its bytes. The first kept position of a lane comes before wider tiles; further ones
+/// and shelves come behind them, as a tile reads most of the experts whatever its width.
+// TODO(rusty-bends-overhaul): the tiles of a load that keeps positions are as wide as those of one that
+// keeps a single position a lane.
+fn keeping(cfg: &EngineConfig, card: u64, asked: u64, plan: impl Fn(&EngineConfig) -> Reply<(u64, u64)>) -> Reply<EngineConfig> {
+    let one = EngineConfig { prefix_slots: 1, direct_tall: Some(false), park: None, park_told: None, prompt_store: None, ..cfg.clone() };
+    let wide = if asked > 0 { plan(&one).map_or(0, |(tile, _)| tile) } else { 0 };
+    lanes_config(cfg, card, asked, true, |c| {
+        let (tile, bytes) = plan(c)?;
+        if c.max_ctx == cfg.max_ctx && c.prefix_slots > 0 && tile < wide {
+            return Err(format!("prompts would be read {tile} rows at a time instead of {wide}"));
+        }
+        Ok(bytes)
+    })
 }
 
 /// Plans the load of `cfg` without the card, or says what Direct does not serve of it.
@@ -189,7 +210,7 @@ pub(super) fn admit(cfg: &EngineConfig, h6: &Path, nic: bool, parent: Option<u32
         }
     }
     let kept = if options.lanes > 1 { Kept::default() } else {
-        State::planned(&model.d, &model.plan)?.plan_kept(cfg, model.plan.serving_bytes()?, direct_hbm::limit().ok())?
+        reuse::planned(&model.d, &model.plan)?.plan_kept(cfg, model.plan.serving_bytes()?, direct_hbm::limit().ok())?
     };
     let (report, total) = model.plan.mem_report(&model.d, &kept)?;
     Ok(Admitted { options, model, kept, counts, report, total })
@@ -806,5 +827,48 @@ fn a_request_the_load_cannot_serve_is_refused_with_its_reason() {
     }
     for top_p in [1.5, -0.1, f32::NAN] {
         assert!(asks(vec![1], GenParams { temperature: 0.7, top_p, ..Default::default() }).is_err(), "{top_p}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Four lanes of 262,144 positions, in MiB as they were planned: a second kept position a lane fits
+    /// only beside the narrowest tiles, which read a prompt of 240,000 tokens in 413 s instead of 151.
+    #[test]
+    fn more_kept_positions_do_not_narrow_the_prompt_tiles() {
+        const REST: u64 = 82_340;
+        const KEPT: u64 = 4 * 1584;
+        const TILES: [(u64, u64); 4] = [(1024, 13_140), (256, 5_775), (64, 3_100), (8, 2_120)];
+        let mut cfg = EngineConfig::new("m".into(), "k".into());
+        (cfg.lanes, cfg.max_ctx) = (4, 262_144);
+        let of = |card: u64, c: &EngineConfig| -> Reply<(u64, u64)> {
+            let base = REST * c.max_ctx / 262_144 + KEPT * c.prefix_slots;
+            let may = if c.direct_tall == Some(true) { &TILES[..1] } else { &TILES[..] };
+            let found = may.iter().map(|&(tile, scratch)| (tile, base + scratch)).find(|x| x.1 <= card);
+            found.ok_or_else(|| crate::engine::direct_hbm::no_room(String::from("no room")))
+        };
+        let load = |card, asked| {
+            let c = keeping(&cfg, card, asked, |c| of(card, c)).unwrap();
+            (c.prefix_slots, of(card, &c).unwrap().0)
+        };
+        // (the card of that load)
+        assert_eq!(load(97_500, 8), (1, 256));
+        // the widest tiles come before a second position, and more room gives more positions
+        assert_eq!([load(102_000, 8), load(109_000, 8), load(200_000, 8)], [(1, 1024), (2, 1024), (8, 1024)]);
+        // a first position comes before wider tiles, and nothing is kept unasked
+        assert_eq!([load(91_000, 8), load(88_500, 8), load(97_500, 0)], [(1, 8), (0, 256), (0, 1024)]);
+        for card in (84_500..160_000).step_by(500) {
+            for asked in 1..=8 {
+                let (kept, tile) = load(card, asked);
+                let one = of(card, &EngineConfig { prefix_slots: 1, direct_tall: Some(false), ..cfg.clone() });
+                assert!(one.map_or(kept == 0, |(wide, _)| kept >= 1 && tile == wide), "{card} MiB, {asked} asked: {kept} kept, tiles of {tile}");
+                // a worker told its parent's count plans the same
+                assert_eq!(load(card, kept), (kept, tile), "{card} MiB, {asked} asked");
+            }
+        }
+        // a context that does not fit is refused as before
+        assert!(keeping(&cfg, 60_000, 8, |c| of(60_000, c)).is_err());
     }
 }

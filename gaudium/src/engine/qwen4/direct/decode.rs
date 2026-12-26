@@ -213,14 +213,17 @@ struct Load {
 // checkpoint, and neither FP8 weights nor an FP8 checkpoint reach the resident step. A format
 // setting this load would not use is refused, never dropped.
 pub(super) fn direct_precision(cfg: &EngineConfig, spec: &mut ModelSpec, diagnostic: Option<&str>) -> Result<super::weights::packed::Fp8Source> {
-    let cfg = &EngineConfig { precision: cfg.precision.of_checkpoint(spec), ..cfg.clone() };
+    let values = cfg.kv_fp8_values == Some(true);
+    // (the values have codes of their own, which no weight format decides: `super::values`)
+    let cfg = &EngineConfig { precision: cfg.precision.of_checkpoint(spec), kv_fp8_values: cfg.kv_fp8_values.filter(|_| !values), ..cfg.clone() };
     crate::engine::fp8_graph::require_bf16_or_converted(cfg, "Direct Qwen4")?;
     // Direct runs the routed experts only: the formats and the table's sites are those of that form.
     spec.moe_routed = true;
     let bf16 = cfg.precision == WeightPrecision::Bf16;
-    if let Some(name) = diagnostic.filter(|_| !bf16 || spec.fp8_quantized) {
-        return Err(format!("{name} runs the diagnostic engine that reads one row a step: BF16 weights of a BF16 checkpoint only. Leave it out for FP8").into());
+    if let Some(name) = diagnostic.filter(|_| !bf16 || values || spec.fp8_quantized) {
+        return Err(format!("{name} runs the diagnostic engine that reads one row a step: BF16 weights of a BF16 checkpoint and BF16 values only. Leave it out for FP8").into());
     }
+    spec.fp8_values = values;
     if bf16 {
         return Ok(Default::default());
     }
@@ -239,35 +242,30 @@ pub(super) fn stored_weights(cfg: &EngineConfig, spec: &ModelSpec) -> String {
     let dense = crate::engine::direct_files::weights(cfg, spec.fp8_weights);
     // (the experts scale their rows as they run: of the table only the layers it keeps count)
     let kept: Vec<_> = spec.bf16_sites.iter().map(String::as_str).collect();
-    match (spec.fp8_weights, spec.fp8_moe_experts) {
+    let weights = match (spec.fp8_weights, spec.fp8_moe_experts) {
         (false, true) if kept.is_empty() => format!("{dense} with FP8 experts"),
         (false, true) => format!("{dense} with FP8 experts except {}", kept.join(" ")),
         (true, _) if !kept.is_empty() => format!("{dense} except {}", kept.join(" ")),
         _ => dense,
-    }
+    };
+    if spec.fp8_values { format!("{weights}, FP8 values") } else { weights }
 }
 
 /// What a load says about the measured quality of its weights, against the BF16 checkpoint's.
 pub(super) fn quality_note(spec: &ModelSpec) -> Option<&'static str> {
-    use crate::engine::fp8_graph::WeightPrecision;
-    let wo_bf16 = WeightPrecision::resolved(spec) == WeightPrecision::Fp8WoBf16;
     if spec.fp8_quantized {
         return Some(match (spec.fp8_weights, spec.fp8_moe_experts) {
-            (true, _) if wo_bf16 => "FP8 weights from the FP8 release with the attention output matrix in BF16: not scored in this form. With that matrix in FP8 it is another next token than the BF16 checkpoint's at 7 % of the positions",
             (true, _) => "FP8 weights from the FP8 release: another next token than the BF16 checkpoint's at 7 % of the positions scored",
             (false, true) => "FP8 experts from the FP8 release: another next token than the BF16 checkpoint's at 6 % of the positions scored",
             (false, false) => "the FP8 release read as BF16: another next token than the BF16 checkpoint's at 6 % of the positions scored",
         });
     }
     match (spec.fp8_weights, spec.fp8_moe_experts) {
-        (true, _) if wo_bf16 => Some(
-            "FP8 weights with the attention output matrix in BF16: another next token than BF16's at 6.5 % of the positions scored. Against full FP8 it is closer to the 32-bit model (KL -13.4 % on 118 texts, not shown for tables), with steps 1.5 % and long prompts 2.4 % slower, measured on one lane. hybrid-moe-fp8 stays closer, BF16 is the default",
-        ),
         (true, _) => Some(
-            "FP8 weights: another next token than BF16's at 8 % of the positions scored, no loss on 120 tasks. hybrid-moe-fp8 stays closer, BF16 is the default",
+            "FP8 weights, all matrices (fp8-all): another next token than BF16's at 7 % of the positions scored, no loss on 1,910 tasks. fp8 converts the experts only and stays closer, BF16 is the default",
         ),
         (false, true) => Some(
-            "FP8 experts: another next token than BF16's at 6 % of the positions scored, no loss on 120 tasks. BF16 is the default",
+            "FP8 experts, everything else in BF16 (fp8): another next token than BF16's at 6 % of the positions scored, no loss on 1,910 tasks. BF16 is the default",
         ),
         (false, false) => None,
     }
@@ -1574,7 +1572,7 @@ pub(crate) fn fp8_request(dir: &Path) -> EngineConfig {
     }
     std::fs::write(&act, txt).unwrap();
     let mut cfg = EngineConfig::new(dir.into(), dir.into());
-    cfg.precision = WeightPrecision::Fp8;
+    cfg.precision = WeightPrecision::Fp8All;
     cfg.fp8_act = Some(act);
     cfg.spec = Some(SpecConfig {
         method: SpecMethod::DFlash2 { draft_model: dir.into() },
@@ -1583,7 +1581,7 @@ pub(crate) fn fp8_request(dir: &Path) -> EngineConfig {
     cfg
 }
 
-/// The model as a load with `--precision fp8` (`dense`) or `hybrid-moe-fp8` resolves it, for
+/// The model as a load with `--precision fp8-all` (`dense`) or `hybrid-moe-fp8` resolves it, for
 /// tests that plan and lower what such a load runs.
 #[cfg(test)]
 pub(super) fn resolved_fp8_spec(dense: bool) -> ModelSpec {
@@ -1635,7 +1633,7 @@ fn fp8_formats_resolve_before_the_card() {
     (cfg.fp8_act, cfg.fp8_cache) = (act.clone(), None);
     // FP8 runs on the block verifier, with or without a drafter. A diagnostic option, which
     // keeps the one-row engine, is refused by name.
-    cfg.precision = WeightPrecision::Fp8;
+    cfg.precision = WeightPrecision::Fp8All;
     for spec in [None, drafter] {
         cfg.spec = spec;
         let (src, dense, experts) = run(&cfg, &base).unwrap();
@@ -1643,7 +1641,7 @@ fn fp8_formats_resolve_before_the_card() {
     }
     let refusal = direct_precision(&cfg, &mut base.clone(), Some("--profile-steps")).err().unwrap().to_string();
     assert!(refusal.starts_with("--profile-steps"), "{refusal}");
-    assert!(note(&cfg).unwrap().starts_with("FP8 weights: another next token than BF16's at 8 %"));
+    assert!(note(&cfg).unwrap().starts_with("FP8 weights, all matrices"));
     cfg.precision = WeightPrecision::HybridMoeFp8;
     let (_, dense, experts) = run(&cfg, &base).unwrap();
     assert!(!dense && experts);
@@ -1656,7 +1654,8 @@ fn fp8_formats_resolve_before_the_card() {
         direct_precision(&cfg, &mut spec, None).unwrap();
         stored_weights(&cfg, &spec)
     };
-    let [bf16, fp8, hybrid] = [WeightPrecision::Bf16, WeightPrecision::Fp8, WeightPrecision::HybridMoeFp8].map(&mut stored);
+    let [bf16, fp8, hybrid] = [WeightPrecision::Bf16, WeightPrecision::Fp8All, WeightPrecision::HybridMoeFp8].map(&mut stored);
+    assert_eq!(stored(WeightPrecision::Fp8), hybrid, "`fp8` is the experts");
     assert_eq!((bf16.as_str(), hybrid.as_str()), ("BF16", "BF16 with FP8 experts"));
     // A table that keeps the experts of a layer in BF16 names another load too.
     let table = dir.join("act.txt");
@@ -1664,15 +1663,15 @@ fn fp8_formats_resolve_before_the_card() {
     std::fs::write(&table, whole.replace("L7_me 2 30.0", "L7_me bf16 30.0")).unwrap();
     assert_eq!(stored(WeightPrecision::HybridMoeFp8), "BF16 with FP8 experts except L7_me");
     std::fs::write(&table, whole.replace("L7_h 2 30.0", "L7_h 3 20.0")).unwrap();
-    let other = stored(WeightPrecision::Fp8);
+    let other = stored(WeightPrecision::Fp8All);
     assert!(fp8.starts_with("FP8, activation table ") && other.starts_with("FP8, ") && fp8 != other);
     cfg.precision = WeightPrecision::HybridMoeFp8;
-    assert!(note(&cfg).unwrap().starts_with("FP8 experts: another next token than BF16's at 6 %"));
+    assert!(note(&cfg).unwrap().starts_with("FP8 experts, everything else in BF16"));
     // The experts scale their rows as they run, so the table of a calibration on this engine has no
     // sites of theirs. Both formats take it.
     std::fs::write(&table, whole.lines().filter(|l| !l.contains("_me ")).map(|l| format!("{l}\n")).collect::<String>()).unwrap();
     cfg.fp8_act = act.clone();
-    for (precision, dense) in [(WeightPrecision::Fp8, true), (WeightPrecision::HybridMoeFp8, false)] {
+    for (precision, dense) in [(WeightPrecision::Fp8All, true), (WeightPrecision::HybridMoeFp8, false), (WeightPrecision::Fp8, false)] {
         cfg.precision = precision;
         let (src, runs_dense, experts) = run(&cfg, &base).unwrap();
         assert_eq!((src.act.len(), runs_dense, experts), (160, dense, true));
@@ -1683,7 +1682,8 @@ fn fp8_formats_resolve_before_the_card() {
     for (precision, dense, experts) in [
         (WeightPrecision::Auto, false, true),
         (WeightPrecision::HybridMoeFp8, false, true),
-        (WeightPrecision::Fp8, true, true),
+        (WeightPrecision::Fp8, false, true),
+        (WeightPrecision::Fp8All, true, true),
         (WeightPrecision::Bf16, false, false),
     ] {
         cfg.precision = precision;
@@ -1691,51 +1691,40 @@ fn fp8_formats_resolve_before_the_card() {
         let (src, runs_dense, runs_experts) = run(&cfg, &native).unwrap();
         assert_eq!((src.act.is_empty(), runs_dense, runs_experts), (!experts, dense, experts), "{precision:?}");
         let refusal = direct_precision(&cfg, &mut native.clone(), Some("--profile-steps")).err().unwrap().to_string();
-        assert!(refusal.contains("BF16 weights of a BF16 checkpoint only"), "{refusal}");
+        assert!(refusal.contains("BF16 weights of a BF16 checkpoint and BF16 values only"), "{refusal}");
         // (every form of the release differs from the BF16 checkpoint, and none quotes its numbers)
         let mut spec = native.clone();
         direct_precision(&cfg, &mut spec, None).unwrap();
         assert!(quality_note(&spec).unwrap().contains("the FP8 release"));
     }
-    // FP8 with the attention output in BF16: of the same table it keeps the output matrix of every
-    // layer, whatever else the table keeps, and is a load of its own.
-    let load = |precision, table: &str| {
+    // A table may keep more: the output matrix of the attention, of every layer. Such a load is one of
+    // its own, keeps the name of its format, and the plan counts the wider matrices.
+    let load = |table: &str| {
         std::fs::write(dir.join("act.txt"), table).unwrap();
         let mut cfg = cfg.clone();
-        (cfg.precision, cfg.fp8_act) = (precision, act.clone());
+        (cfg.precision, cfg.fp8_act) = (WeightPrecision::Fp8All, act.clone());
         let mut spec = base.clone();
         let src = direct_precision(&cfg, &mut spec, None).unwrap();
         let key = stored_weights(&cfg, &spec);
         (src.act.len(), key, spec)
     };
     let by_hand: String = whole.lines().map(|l| if l.contains("_core ") { l.replace(" 2 30.0", " bf16 30.0") } else { l.into() } + "\n").collect();
-    let (sites, full, dense) = load(WeightPrecision::Fp8, &whole);
-    let (_, named, kept) = load(WeightPrecision::Fp8WoBf16, &whole);
-    let (_, marked, same) = load(WeightPrecision::Fp8, &by_hand);
-    let (_, more, mixed) = load(WeightPrecision::Fp8WoBf16, &whole.replace("L7_me 2 30.0", "L7_me bf16 30.0"));
-    assert_eq!((sites, dense.bf16_sites.len(), kept.bf16_sites.len(), mixed.bf16_sites.len()), (200, 0, 40, 41));
-    assert!(kept.fp8_weights && kept.fp8_moe_experts && kept.bf16_sites == same.bf16_sites);
-    assert!(kept.bf16_sites.iter().all(|s| s.ends_with("_core")));
-    let keys: std::collections::BTreeSet<_> = [&full, &named, &marked, &more].into();
-    assert_eq!(keys.len(), 4);
-    assert_eq!(full, fp8);
-    let formats = [&dense, &kept, &same, &mixed].map(WeightPrecision::resolved);
-    assert_eq!(formats, [WeightPrecision::Fp8, WeightPrecision::Fp8WoBf16, WeightPrecision::Fp8WoBf16, WeightPrecision::Fp8WoBf16]);
-    assert!(["6.5 %", "-13.4 %", "1.5 %", "one lane"].iter().all(|x| quality_note(&kept).unwrap().contains(x)));
-    let release = |spec: &ModelSpec| quality_note(&ModelSpec { fp8_quantized: true, ..spec.clone() }).unwrap();
-    assert!(release(&kept).contains("not scored") && release(&dense).contains("at 7 %"));
-    // The memory plan counts the wider matrices, on one lane and on several.
+    let (sites, full, dense) = load(&whole);
+    let (_, marked, kept) = load(&by_hand);
+    assert_eq!((sites, dense.bf16_sites.len(), kept.bf16_sites.len()), (200, 0, 40));
+    assert!(kept.fp8_weights && kept.fp8_moe_experts && full == fp8 && marked != full);
+    assert_eq!([&dense, &kept].map(WeightPrecision::resolved), [WeightPrecision::Fp8All; 2]);
+    let release = quality_note(&ModelSpec { fp8_quantized: true, ..dense.clone() }).unwrap();
+    assert!(release.contains("at 7 %"));
     for lanes in [1, 4] {
         let plan = |spec: &ModelSpec| super::planner::RowsPlan::build_ctx_capped(spec, lanes, 8192, 8).unwrap();
-        let bytes = |spec: &ModelSpec| plan(spec).layout.bytes();
         // (what the captures of a running load call it)
-        assert_eq!([&dense, &kept, &same].map(|s| plan(s).weight_format()), ["FP8", "FP8-WO-BF16", "FP8-WO-BF16"]);
-        let gib = (bytes(&kept) - bytes(&dense)) as f64 / (1u64 << 30) as f64;
+        assert_eq!([&dense, &kept].map(|s| plan(s).weight_format()), ["FP8", "FP8-WO-BF16"]);
+        let gib = (plan(&kept).layout.bytes() - plan(&dense).layout.bytes()) as f64 / (1u64 << 30) as f64;
         assert!((0.28..0.36).contains(&gib), "{gib}");
-        assert_eq!(bytes(&kept), bytes(&same));
     }
     // An FP8 head fails.
-    (cfg.precision, cfg.fp8_act) = (WeightPrecision::Fp8, act.clone());
+    (cfg.precision, cfg.fp8_act) = (WeightPrecision::Fp8All, act.clone());
     cfg.lm_head = crate::engine::lm_head::LmHeadPrecision::Fp8;
     assert!(run(&cfg, &base).is_err());
     std::fs::remove_dir_all(&dir).unwrap();
@@ -1755,7 +1744,7 @@ fn fp8_weights_pack_from_the_converter_cache() -> Result<()> {
     cfg.fp8_act = std::env::var("GAUDIUM_FP8_ACT").ok().map(PathBuf::from);
     cfg.fp8_cache = std::env::var("GAUDIUM_FP8_CACHE").ok().map(PathBuf::from);
     let store = SafetensorsStore::open(&model)?;
-    for precision in [WeightPrecision::Fp8, WeightPrecision::HybridMoeFp8] {
+    for precision in [WeightPrecision::Fp8All, WeightPrecision::HybridMoeFp8] {
         cfg.precision = precision;
         let mut spec = crate::engine::model_spec(&model)?;
         spec.moe_routed = true;

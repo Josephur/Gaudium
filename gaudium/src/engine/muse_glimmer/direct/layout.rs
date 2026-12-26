@@ -34,9 +34,9 @@ impl WeightMode {
         use crate::engine::fp8_graph::WeightPrecision;
         match p {
             WeightPrecision::Auto | WeightPrecision::Bf16 => Some(Self::Bf16),
-            WeightPrecision::Fp8 => Some(Self::Fp8),
+            WeightPrecision::Fp8 | WeightPrecision::Fp8All => Some(Self::Fp8),
             WeightPrecision::Lbf16 => Some(Self::Lbf16),
-            WeightPrecision::HybridMoeFp8 | WeightPrecision::Fp8WoBf16 => None,
+            WeightPrecision::HybridMoeFp8 => None,
         }
     }
 }

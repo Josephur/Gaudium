@@ -65,20 +65,19 @@ impl CardLane {
 /// How the device is asked whether a compute context exists.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Control {
-    /// The control node's `HL_INFO_OPEN_STATS` (works from any namespace).
-    Node(PathBuf),
+    /// `HL_INFO_OPEN_STATS` on the control node of this process's card
+    /// ([`crate::media::probe::control_node`]; works from any namespace).
+    Card,
     /// Look for processes that hold this file open (tests and a fake device).
     Scan(PathBuf),
 }
 
 impl Control {
-    /// `GAUDIUM_CARD_CONTROL`: a control node path, or `scan:<file>`; default the first control
-    /// node of the card.
+    /// `GAUDIUM_CARD_CONTROL`: a control node path, or `scan:<file>`; default the machine's only card.
     pub fn from_env() -> Self {
         match std::env::var("GAUDIUM_CARD_CONTROL") {
             Ok(v) if v.starts_with("scan:") => Self::Scan(PathBuf::from(&v[5..])),
-            Ok(v) if !v.is_empty() => Self::Node(PathBuf::from(v)),
-            _ => Self::Node(PathBuf::from("/dev/accel/accel_controlD0")),
+            _ => Self::Card,
         }
     }
 }
@@ -279,7 +278,7 @@ fn scan_holders(file: &Path) -> Vec<u32> {
 
 pub fn device_state(c: &Control) -> Result<DevState, String> {
     match c {
-        Control::Node(p) => open_stats(p),
+        Control::Card => open_stats(&crate::media::probe::control_node()?.ok_or("no card's control node is on this machine")?),
         Control::Scan(f) => Ok(DevState {
             active: !scan_holders(f).is_empty(),
             in_release: false,

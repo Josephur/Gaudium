@@ -1,8 +1,8 @@
 # Prefix parking
 
 `--prefix-park-gb <GiB|id=GiB>` (off by default) lets an engine with one lane keep a few
-prompts on the card after another conversation has taken the lane. Several lanes of Direct
-Qwen3.8, Muse Glimmer and Gemma 4 do the same ([below](#several-lanes)).
+prompts on the card after another conversation has taken the lane. Several lanes of a
+Direct engine do the same ([below](#several-lanes)).
 
 ## What it does
 
@@ -167,10 +167,8 @@ one after another, because the caches differ in size. The state is a kept positi
 with the record of its lane, so parking takes at least that much a slot. The engine that reads one
 row a step, for diagnostic options only, parks nothing.
 
-Not parked:
-
-- `--prefix-cache 0`: nothing is kept, so nothing is parked (logged);
-- more than one lane.
+With `--prefix-cache 0` nothing is kept, so nothing is parked (logged). Several lanes park on
+[shelves](#several-lanes).
 
 ## Host memory behind the Direct engines
 
@@ -201,7 +199,7 @@ A position that would itself be the first to leave is only saved when no convers
 The lanes of a load share one store (`engine/lane_reuse.rs`): a prompt that one lane saved comes back
 into the caches of whichever lane its next turn runs in, unless a lane still holds as much of it. They
 save while no lane has work, or when a request takes a lane whose conversation is worth it; the other
-lanes write nothing during such a copy. Gemma 4, Glimmer and Qwen3.8, 3.6 and 3 have it.
+lanes write nothing during such a copy. Every Direct engine that serves several lanes has it.
 
 What to save, what to bring back and what to drop are the decisions of the shared host tier
 (`engine/host_tier.rs`). The store lies in the worker that owns the card: it lasts as long as the loaded
@@ -354,5 +352,24 @@ request goes on from a shelf exactly as it goes on from another lane that holds 
 
 `--prefix-park-gb` is again a ceiling: the load plans as many shelves as fit in it and beside the
 lanes, their context and their kept positions, and logs the count. Shelves whose copies find no
-command space are left out, with a log line. The lanes of Direct Qwen4 have none yet, and the
-log says so.
+command space are left out, with a log line. Every Direct engine that serves several lanes has them.
+
+## A new model family
+
+What a prompt leaves on the card is described once for a family (`engine/direct_state.rs`,
+`PromptState`), and the kept positions, parked prompts, host memory, files, lanes and shelves of this page
+and of [saved prompts](prompt-store.md) follow from the description:
+
+- the caches whose rows are only appended, by form: K/V of full or sparse attention, an indexer's key rows
+  and block entries. A form names the bytes of a row, the heads whose rows lie together, the rows of a chunk,
+  and the rows of a block whose order inside is the kernel's own;
+- the state that later rows overwrite: recurrences, the last rows of a convolution, sliding rings;
+- what a drafter adds to that state, by itself;
+- the rows between two positions a request may go on from, always the end of a prompt tile of a cold read.
+
+Gemma 4, Muse Glimmer and Inkling 2 are described this way. Qwen4 and Qwen3 use the same tables, copies,
+host memory and files, and set them up themselves: a kept position of Qwen4 also holds the record of its
+lane, and one of Qwen3.8 has one of two forms, by the bank its recurrence stands in. A test in that file
+describes a family with a recurrence, sparse attention, an indexer and a drafter, and compares every way
+back with a cold read. A model that is spread over several cards has one description a card, and the cards
+have to keep and drop the same positions together: that decision is not a part of this code yet.

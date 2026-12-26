@@ -34,12 +34,11 @@ pub fn trunk_prec_req(p: WeightPrecision) -> Result<IkPrecReq, String> {
     match p {
         WeightPrecision::Auto => Ok(IkPrecReq::IkPrecAuto),
         WeightPrecision::Bf16 => Ok(IkPrecReq::IkPrecBf16),
-        WeightPrecision::Fp8 => Ok(IkPrecReq::IkPrecFp8),
+        WeightPrecision::Fp8 | WeightPrecision::Fp8All => Ok(IkPrecReq::IkPrecFp8),
         WeightPrecision::HybridMoeFp8 => Err(
             "--precision hybrid-moe-fp8 is currently only wired for Qwen4-MoE (not Inkling2); use auto, bf16, or fp8"
                 .into(),
         ),
-        WeightPrecision::Fp8WoBf16 => Err("--precision fp8-wo-bf16 runs on Direct Qwen4 only (not Inkling2); use auto, bf16, or fp8".into()),
         WeightPrecision::Lbf16 => Err(
             "--precision lbf16 is currently only wired for Direct Muse Glimmer (not Inkling2); use auto, bf16, or fp8"
                 .into(),

@@ -65,7 +65,8 @@ use g2cf_exec::{
     tpc::{Authenticated, Cache, Coefficients, Tensor, H6_VERSION},
 };
 pub(super) use crate::engine::direct_load::{load_h6, zero_spans, ZERO_TILE};
-use crate::engine::direct_load::{check_stop, Card, Pool, Source};
+use crate::engine::direct_load::{check_stop, packing::in_memory, Card, Pool, Source};
+use std::borrow::Cow;
 use std::path::Path;
 
 /// Shared paging grid for Muse Glimmer full-attention layers (4,096 keys/page, 4 pages/chunk, 1M max).
@@ -166,6 +167,22 @@ pub(super) fn require_bf16<'a>(store: &'a SafetensorsStore, key: &str, expected_
     Ok(bytes)
 }
 
+/// The matrix `key` in BF16, from a checkpoint of either format.
+fn matrix<'a>(store: &'a SafetensorsStore, key: &str, shape: [u64; 2]) -> Result<Source<'a>> {
+    Ok(match fp8_pack::matrix_bf16(store, key, shape)? {
+        Cow::Borrowed(mapped) => Source::mapped(mapped),
+        Cow::Owned(made) => made.into(),
+    })
+}
+
+/// Refuses a checkpoint with matrices this engine does not read, before the card is asked for.
+// TODO(rusty-bends-overhaul): every matrix that `upload_layer` reads is one of these.
+pub(super) fn check_matrices(model_dir: &Path, prefix: &str) -> std::result::Result<(), String> {
+    let store = SafetensorsStore::open(model_dir).map_err(|e| format!("open safetensors: {e}"))?;
+    let layers = (0..N_LAYERS).flat_map(|l| DENSE.map(|(name, n, k)| (format!("{prefix}layers.{l}.{name}.weight"), [n.into(), k.into()])));
+    fp8_pack::check_matrices(&store, layers)
+}
+
 /// The matrices of one layer that a load converts to FP8, as `(name, rows, columns)`.
 const DENSE: [(&str, u32, u32); 8] = [
     ("self_attn.q_proj", Q_DIM, HIDDEN), ("self_attn.k_proj", KV_DIM, HIDDEN), ("self_attn.v_proj", KV_DIM, HIDDEN),
@@ -177,15 +194,19 @@ const DRAFT_HEAD: &str = "draft_lm_head";
 
 /// The steps of a load's weight upload, for the host memory they take ([`crate::hostmem::Stage`]). What is
 /// copied from the checkpoint or the cache as it is lies in mapped files. `fp8`: the files of a load with FP8
-/// weights; `threads`: [`load_threads`](crate::engine::direct_load::packing::load_threads).
+/// weights; `coded`: the checkpoint's matrices are FP8, so every one that is not in the cache is decoded;
+/// `threads`: [`load_threads`](crate::engine::direct_load::packing::load_threads).
 // TODO(rusty-bends-overhaul): every copy of a weight matrix that a load makes in memory is part of a step.
-pub(super) fn host_steps(fp8: Option<&Fp8Files>, drafter: Drafter, threads: usize) -> Vec<crate::hostmem::Stage> {
+pub(super) fn host_steps(fp8: Option<&Fp8Files>, coded: bool, drafter: Drafter, threads: usize) -> Vec<crate::hostmem::Stage> {
     let step = |what, scratch| crate::hostmem::Stage { what, keeps: 0, scratch };
-    let head = drafter.fp8().then(|| (DRAFT_HEAD.into(), VOCAB as u64, u64::from(HIDDEN)));
-    let layers = (0..N_LAYERS).flat_map(|l| DENSE.map(|(name, n, k)| (format!("L{l}_{name}").into(), n.into(), k.into())));
-    let all = head.into_iter().chain(layers.filter(|_| fp8.is_some()));
+    // (every checkpoint has its readout in BF16)
+    let head = drafter.fp8().then(|| (DRAFT_HEAD, VOCAB as u64, u64::from(HIDDEN)));
+    let layers = || (0..N_LAYERS).flat_map(|l| DENSE.map(|(name, n, k)| (format!("L{l}_{name}"), u64::from(n), u64::from(k))));
     let cache = fp8.and_then(|f| f.cache.as_deref());
-    let mut steps = vec![step("converting and sending weights", fp8_onescale::conversion(cache, all, threads))];
+    let converted = fp8_onescale::conversion(cache, layers().filter(|_| fp8.is_some()), coded);
+    let decoded = layers().filter(|_| fp8.is_none() && coded).map(|(_, n, k)| [2 * n * k, 0]);
+    let all = fp8_onescale::conversion(cache, head.into_iter(), false).chain(converted).chain(decoded);
+    let mut steps = vec![step("converting and sending weights", in_memory(all, threads))];
     if drafter.present() {
         // (its own matrices are smaller, and converted one at a time; the buffers of the step before are gone)
         steps.push(step("rearranging the drafter's fc.weight", u64::from(HIDDEN) * u64::from(super::DG_FC_IN) * 2));
@@ -260,14 +281,20 @@ pub(super) fn upload_layer<'env, S>(
         let mut stored = None;
         let mut dense = |suffix: &str, dst: Span, shape: [u64; 2], permute_v: bool| -> Result<i32> {
             check_stop()?;
-            let bytes = require_bf16(store, &format!("{lp}{suffix}"), &shape)?;
             let name = format!("L{l}_{}", suffix.trim_end_matches(".weight"));
             let (n, k) = (shape[0] as usize, shape[1] as usize);
+            let mut read = None;
             let (w8, kb) = fp8_onescale::load_matrix(files.cache.as_deref(), &name, n, k, || {
-                advise_sequential(bytes);
-                Ok(bytes.into())
+                let bytes = fp8_pack::matrix_bf16(store, &format!("{lp}{suffix}"), shape)?;
+                if let Cow::Borrowed(mapped) = bytes {
+                    advise_sequential(mapped);
+                    read = Some(mapped);
+                }
+                Ok(bytes)
             })?;
-            advise_dontneed(bytes);
+            if let Some(mapped) = read {
+                advise_dontneed(mapped);
+            }
             if permute_v && values8 {
                 let norm = require_bf16(store, &format!("{lp}input_layernorm.weight"), &[h])?;
                 let gain: Vec<f32> = norm.as_chunks::<2>().0.iter().map(|&b| 1.0 + bf16_bits_to_f32(u16::from_le_bytes(b))).collect();
@@ -312,10 +339,10 @@ pub(super) fn upload_layer<'env, S>(
         ("self_attn.k_proj.weight", kv_part(0, 2)?, [kv, h]),
     ] {
         let name = format!("{lp}{suffix}");
-        pool.copy(&name, dst, Source::mapped(require_bf16(store, &name, &shape)?))?;
+        pool.copy(&name, dst, matrix(store, &name, shape)?)?;
     }
     let name = format!("{lp}self_attn.v_proj.weight");
-    let v_proj = Source::mapped(require_bf16(store, &name, &[kv, h])?);
+    let v_proj = matrix(store, &name, [kv, h])?;
     if permute_v_lanes {
         upload_v_lanes(pool, &name, kv_part(1, 2)?, v_proj, HIDDEN as usize * 2)
     } else {
@@ -743,6 +770,7 @@ fn preflight_lbf16_weights(
     const _: () = assert!(LBF16_TILE_KV == 2 * KV_DIM && HIDDEN % 2 == 0);
     let p = &spec.text_prefix;
     let fingerprint = checkpoint_fingerprint(model_dir)?;
+    let no_cache = no_cache || crate::weight_patch::view::is_edited(model_dir);
     let cache_dir = (!no_cache).then(|| default_cache_dir(model_dir));
     let max_cold_job = lbf16_job_peak_bytes(LBF16_LAYER_MATS[0], true)
         .saturating_add(LBF16_COLD_HOST_RESERVE);
@@ -896,6 +924,7 @@ fn upload_lbf16_weights(
     }
     let p = &spec.text_prefix;
     let fingerprint = checkpoint_fingerprint(model_dir)?;
+    let no_cache = no_cache || crate::weight_patch::view::is_edited(model_dir);
     let cache_dir = (!no_cache).then(|| default_cache_dir(model_dir));
     let min_upload_job = if no_cache {
         lbf16_job_peak_bytes(LBF16_LAYER_MATS[0], true).saturating_add(LBF16_COLD_HOST_RESERVE)
@@ -4473,7 +4502,7 @@ impl ResidentModel {
                 stock::open(root, config.hbm_bytes, &[stock::whole_arena()?], lease, &arcs)?
             }
             (Some(_), None) => return Err("a Direct NIC profile needs the owner's lease".into()),
-            (None, _) => DagSession::open_stock_sram(config)?,
+            (None, _) => crate::engine::direct_hbm::on_its_card(DagSession::open_stock_sram(config)?)?,
         };
         let mut session = Held::new(session, ended);
         if std::thread::available_parallelism().map_or(false, |n| n.get() >= 3) {
@@ -5565,20 +5594,23 @@ mod exact_tests {
         let threads = 32;
         // (every load has the buffers it sends the target's weights through, also one that converts nothing)
         let send = sending(threads);
-        let of = |fp8: Option<&Fp8Files>, drafter| peak(&host_steps(fp8, drafter, threads)).0;
+        let of = |fp8: Option<&Fp8Files>, drafter| peak(&host_steps(fp8, false, drafter, threads)).0;
         let (head, fc) = (VOCAB as u64 * u64::from(HIDDEN), u64::from(HIDDEN) * u64::from(HIDDEN) * 10);
         assert_eq!((head * 2 / MIB, fc * 2 / MIB), (2565, 845)); // 1,282.5 and 422.5 MiB
         // BF16 weights go to the card from the mapped checkpoint
         assert_eq!([of(None, Drafter::Absent), of(None, Drafter::Bf16), of(None, Drafter::Fp8)], [send, send, head + send]);
         // the drafter's own step comes behind them, and is the larger one with few threads
         assert!(fc < send && fc > sending(1));
-        assert_eq!([Drafter::Absent, Drafter::Bf16].map(|d| peak(&host_steps(None, d, 1)).0), [sending(1), fc]);
+        assert_eq!([Drafter::Absent, Drafter::Bf16].map(|d| peak(&host_steps(None, false, d, 1)).0), [sending(1), fc]);
         let cold = files(Some(dir.clone()));
         // (two matrices at a time beside the pieces under way: there is one readout)
         let under_way = (threads as u64 + 4) * crate::engine::direct_load::UPLOAD_CHUNK as u64;
         let dense = DENSE.iter().map(|&(_, n, k)| u64::from(n) * u64::from(k)).max().unwrap();
         assert_eq!([of(Some(&cold), Drafter::Fp8), of(Some(&cold), Drafter::Absent)], [head + dense + under_way + send, 2 * dense + under_way + send]);
         assert_eq!(of(Some(&cold), Drafter::Fp8), of(Some(&files(None)), Drafter::Fp8));
+        // an FP8 checkpoint: each matrix is BF16 for a while, and stays that in a BF16 load
+        let coded = |fp8: Option<&Fp8Files>| peak(&host_steps(fp8, true, Drafter::Absent, threads)).0;
+        assert_eq!([coded(Some(&cold)), coded(None)], [4 * dense + under_way + send, 4 * dense + under_way + send]);
         // the matrices are those the layout has room for
         let l = ModelLayout::build_mode(0x1001_6000_8000_0000, 256 << 30, true, true).unwrap();
         let ls = &l.layers[0];
@@ -5594,13 +5626,13 @@ mod exact_tests {
             entry(&format!("L{l}_{name}"), n.into(), u64::from(n) * u64::from(k));
         }
         assert_eq!([of(Some(&cold), Drafter::Fp8), of(Some(&cold), Drafter::Absent)], [send, send]);
-        assert_eq!(peak(&host_steps(Some(&cold), Drafter::Fp8, 1)).0, fc);
+        assert_eq!(peak(&host_steps(Some(&cold), false, Drafter::Fp8, 1)).0, fc);
         // codes of another length, or without their scales, are converted again
         entry(DRAFT_HEAD, VOCAB as u64, head - 1);
         assert_eq!(of(Some(&cold), Drafter::Fp8), head + send);
         entry(DRAFT_HEAD, VOCAB as u64, head);
         std::fs::remove_file(dir.join(format!("{DRAFT_HEAD}_onescale.scale"))).unwrap();
-        let steps = host_steps(Some(&cold), Drafter::Fp8, threads);
+        let steps = host_steps(Some(&cold), false, Drafter::Fp8, threads);
         let need = head + send;
         assert_eq!(peak(&steps).0, need);
         std::fs::remove_dir_all(&dir).unwrap();

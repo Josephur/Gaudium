@@ -78,7 +78,7 @@ def math_tasks(rng):
         if kind == 0:
             q, x = f"{name} fills {a} crates with {b} {item} each, gives away {d} {item} and packs the rest into bags of {c}. How many {item} are left over after filling as many bags as possible?", (a * b - d) % c
         elif kind == 1:
-            q, x = f"A shop sells {item} at {b} euros each. {name} buys {a} of them, gets 25 percent off the total and then pays {c * 4} euros for delivery. The total before discount is a multiple of 4 cents. How many cents does {name} pay in all?", a * b * 75 + c * 400
+            q, x = f"A shop sells {item} at {b} euros each. {name} buys {a} of them, gets 25 percent off the total and then pays {c * 4} euros for delivery. The total before discount is a multiple of 4 cents. How many cents does {name} pay in all?", a * b * 75 + c * 400 + c * 400
         elif kind == 2:
             n, k = rng.randint(6, 10), rng.randint(2, 4)
             q, x = f"From {n} different books, {k + 1} are chosen. Two particular books may not both be chosen. How many selections are possible?", comb(n, k + 1) - comb(n - 2, k - 1)

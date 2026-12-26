@@ -33,6 +33,7 @@
 //  -DWIDE_ROWS builds: the two heads of a row lie together, batch 2 t + g, and in vg {2 * 256, G, T} the values of both heads side by side in
 //      one row of the slot, so that one matrix product of 16 x 512 takes a row's values where two of 8 x 256 did. (Loads that wait for no
 //      store, 32 on their way at a time, were slower on the card: over all cores the copy is near the speed of the HBM.)
+//  -DV8 builds: in2 vcache fp8_143, one byte vector a row. The copy holds the BF16 values of its codes, so everything behind it is the same.
 #ifdef GROUPS
 #include "qsa_sum.h"
 #endif
@@ -44,6 +45,12 @@
 #define OUT_BT(g, t) ((g) * T + (t))
 #define V_COL(g) 0
 #define V_BT(g, t) OUT_BT(g, t)
+#endif
+#ifdef V8
+// both halves of a row of the V cache: FP8 codes, channel c in byte c, each of which BF16 holds exactly
+#define VROW(a_, x_, y_) const bfloat256 x_##y_ = v_convert_f8_to_bf16_all_b(v_f8_ld_tnsr_b(a_, vcache), SW_LINEAR); const bfloat128 x_ = x_##y_.v1, y_ = x_##y_.v2
+#else
+#define VROW(a_, x_, y_) const bfloat128 x_ = v_bf16_ld_tnsr_b(a_, vcache); a_[0] = 128; const bfloat128 y_ = v_bf16_ld_tnsr_b(a_, vcache); a_[0] = 0
 #endif
 #define VPERM(j) (((j) & ~127) + ((((j) & 127) < 64) ? 2 * ((j) & 127) : 2 * (((j) & 127) - 64) + 1))
 
@@ -88,10 +95,10 @@ void main(tensor qb, tensor kcache, tensor vcache, tensor qbm, tensor cursor, te
             bfloat128 _k4 = v_bf16_ld_tnsr_b(_a, kcache); _a[0] = 128; bfloat128 _k5 = v_bf16_ld_tnsr_b(_a, kcache); _a[0] = 0; _a[1] = _pin + 3; \
             bfloat128 _k6 = v_bf16_ld_tnsr_b(_a, kcache); _a[0] = 128; bfloat128 _k7 = v_bf16_ld_tnsr_b(_a, kcache); \
             int5 _v = {0, VPERM(_pin), _bat, 0, 0}; \
-            bfloat128 _v0 = v_bf16_ld_tnsr_b(_v, vcache); _v[0] = 128; bfloat128 _v1 = v_bf16_ld_tnsr_b(_v, vcache); _v[0] = 0; _v[1] = VPERM(_pin + 1); \
-            bfloat128 _v2 = v_bf16_ld_tnsr_b(_v, vcache); _v[0] = 128; bfloat128 _v3 = v_bf16_ld_tnsr_b(_v, vcache); _v[0] = 0; _v[1] = VPERM(_pin + 2); \
-            bfloat128 _v4 = v_bf16_ld_tnsr_b(_v, vcache); _v[0] = 128; bfloat128 _v5 = v_bf16_ld_tnsr_b(_v, vcache); _v[0] = 0; _v[1] = VPERM(_pin + 3); \
-            bfloat128 _v6 = v_bf16_ld_tnsr_b(_v, vcache); _v[0] = 128; bfloat128 _v7 = v_bf16_ld_tnsr_b(_v, vcache); \
+            VROW(_v, _v0, _v1); _v[1] = VPERM(_pin + 1); \
+            VROW(_v, _v2, _v3); _v[1] = VPERM(_pin + 2); \
+            VROW(_v, _v4, _v5); _v[1] = VPERM(_pin + 3); \
+            VROW(_v, _v6, _v7); \
             int5 _o = {0, _d, _bt, 0, 0}; v_bf16_st_tnsr(_o, kg, _k0); _o[0] = 128; v_bf16_st_tnsr(_o, kg, _k1); _o[0] = 0; _o[1] += 1; \
             v_bf16_st_tnsr(_o, kg, _k2); _o[0] = 128; v_bf16_st_tnsr(_o, kg, _k3); _o[0] = 0; _o[1] += 1; \
             v_bf16_st_tnsr(_o, kg, _k4); _o[0] = 128; v_bf16_st_tnsr(_o, kg, _k5); _o[0] = 0; _o[1] += 1; \
@@ -165,7 +172,7 @@ void main(tensor qb, tensor kcache, tensor vcache, tensor qbm, tensor cursor, te
                                             bfloat128 x0 = v_bf16_ld_tnsr_b(a, kcache); a[0] = 128; bfloat128 x1 = v_bf16_ld_tnsr_b(a, kcache);
                                             v_bf16_st_tnsr(o, kg, x0); o[0] = 128; v_bf16_st_tnsr(o, kg, x1);
                                             int5 av = {0, VPERM(pin), bat, 0, 0}, ov = {V_COL(g), VPERM(j), V_BT(g, t), 0, 0};
-                                            bfloat128 y0 = v_bf16_ld_tnsr_b(av, vcache); av[0] = 128; bfloat128 y1 = v_bf16_ld_tnsr_b(av, vcache);
+                                            VROW(av, y0, y1);
                                             v_bf16_st_tnsr(ov, vg, y0); ov[0] = V_COL(g) + 128; v_bf16_st_tnsr(ov, vg, y1); }
                                     }
                                     }
@@ -240,7 +247,7 @@ void main(tensor qb, tensor kcache, tensor vcache, tensor qbm, tensor cursor, te
                             bfloat128 x0 = v_bf16_ld_tnsr_b(a, kcache); a[0] = 128; bfloat128 x1 = v_bf16_ld_tnsr_b(a, kcache);
                             v_bf16_st_tnsr(o, kg, x0); o[0] = 128; v_bf16_st_tnsr(o, kg, x1);
                             int5 av = {0, VPERM(pin), bat, 0, 0}, ov = {V_COL(g), VPERM(j), V_BT(g, t), 0, 0};
-                            bfloat128 y0 = v_bf16_ld_tnsr_b(av, vcache); av[0] = 128; bfloat128 y1 = v_bf16_ld_tnsr_b(av, vcache);
+                            VROW(av, y0, y1);
                             v_bf16_st_tnsr(ov, vg, y0); ov[0] = V_COL(g) + 128; v_bf16_st_tnsr(ov, vg, y1); }
                     } else ZSLOT(j);
                 }

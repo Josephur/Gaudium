@@ -82,7 +82,7 @@ sim-run: $(KDIR)/gdn_gate_gaudi2.o $(KDIR)/gdn_gate_rows_gaudi2.o $(KDIR)/gdn_po
          $(KDIR)/mg_rmsnorm_both_gaudi2.o $(KDIR)/df_conv_fp8_gaudi2.o $(KDIR)/dg_ungroup_fp8_gaudi2.o \
          $(KDIR)/mg_swiglu_bf16_gaudi2.o $(KDIR)/mg_swiglu_fp8_gaudi2.o $(KDIR)/mg_attn_gate_gaudi2.o $(KDIR)/mg_attn_gate_f32_gaudi2.o $(KDIR)/mg_attn_gate_f32_fp8_gaudi2.o $(KDIR)/mg_attn_out_gaudi2.o $(KDIR)/mg_attn_out_fp8_gaudi2.o $(KDIR)/mg_post_norm_add_gaudi2.o $(KDIR)/mg_rmsnorm_fp8_gaudi2.o $(KDIR)/mg_resnorm_gaudi2.o $(KDIR)/mg_resnorm_fp8_gaudi2.o $(SIM_SHAPE_OBJS) $(KDIR)/mg_logit_softcap_gaudi2.o \
          $(KDIR)/gdn_f32r_gaudi2.o $(KDIR)/direct_gdn_f32rc_gaudi2.o $(KDIR)/gdn_f32v_gaudi2.o $(KDIR)/gdn_f32b_gaudi2.o $(KDIR)/direct_gdn_f32bc_gaudi2.o $(GDN_GRID_OBJS) $(GDN_CHUNKS_OBJS) \
-         $(KDIR)/direct_silu_gaudi2.o $(KDIR)/direct_swiglu_gaudi2.o $(KDIR)/direct_embed_gaudi2.o $(KDIR)/ga_softcap_gaudi2.o $(KDIR)/ga_softcap_ban_gaudi2.o $(KDIR)/ga_ple_gaudi2.o $(KDIR)/direct_wave_plan_gaudi2.o $(KDIR)/direct_rows_count_gaudi2.o $(KDIR)/direct_rows_sum_gaudi2.o $(KDIR)/direct_rows_place_gaudi2.o $(KDIR)/direct_silup_gaudi2.o $(KDIR)/direct_embedp_gaudi2.o $(KDIR)/qsa_prep_gaudi2.o $(KDIR)/qsa_prepo_gaudi2.o $(KDIR)/attn_prep_g2q8_gaudi2.o $(KDIR)/attn_prepo_g2q8_gaudi2.o \
+         $(KDIR)/direct_silu_gaudi2.o $(KDIR)/direct_swiglu_gaudi2.o $(KDIR)/direct_embed_gaudi2.o $(KDIR)/ga_softcap_gaudi2.o $(KDIR)/ga_softcap_ban_gaudi2.o $(KDIR)/ga_ple_gaudi2.o $(KDIR)/direct_wave_plan_gaudi2.o $(KDIR)/direct_rows_count_gaudi2.o $(KDIR)/direct_rows_sum_gaudi2.o $(KDIR)/direct_rows_place_gaudi2.o $(KDIR)/direct_silup_gaudi2.o $(KDIR)/direct_embedp_gaudi2.o $(KDIR)/qsa_prep_gaudi2.o $(KDIR)/qsa_prepo_gaudi2.o $(KDIR)/attn_prep_g2q8_gaudi2.o $(KDIR)/attn_prepo_g2q8_gaudi2.o $(KDIR)/attn_prepov8_g2q8_gaudi2.o \
   $(KDIR)/ple_gather_gaudi2.o $(KDIR)/libgaudium_mme.so $(KDIR)/moe_wave_plan_gaudi2.o $(KDIR)/moe_wave_plan_fp8_gaudi2.o \
   $(KDIR)/gdn_relayout_gaudi2.o $(KDIR)/gdn_relayouts_gaudi2.o \
   $(KDIR)/gdn_gatec_gaudi2.o $(KDIR)/gdn_gatecv_gaudi2.o $(KDIR)/gdn_prepa_gaudi2.o $(KDIR)/gdn_prepb_gaudi2.o $(KDIR)/gdn_preps_gaudi2.o $(KDIR)/gdn_prep2s_gaudi2.o \
@@ -94,9 +94,9 @@ sim-run: $(KDIR)/gdn_gate_gaudi2.o $(KDIR)/gdn_gate_rows_gaudi2.o $(KDIR)/gdn_po
   $(KDIR)/moe_act_gaudi2.o $(KDIR)/moe_act_fp8_gaudi2.o $(KDIR)/hc_combine_gaudi2.o $(KDIR)/hc_combine_fp8_gaudi2.o $(KDIR)/hc_comb_norm_gaudi2.o $(KDIR)/hc_comb_norm_fp8_gaudi2.o \
   $(KDIR)/attn_post_f32_g2q8_gaudi2.o $(KDIR)/attn_post_f32_fp8_g2q8_gaudi2.o $(KDIR)/gdn_postd_k16r2s_gaudi2.o $(KDIR)/gdn_postd_fp8_k16r2_gaudi2.o $(KDIR)/gdn_postd_fp8_k16r2s_gaudi2.o \
   $(KDIR)/moe_idx_gu_gaudi2.o $(KDIR)/moe_idx_gu_fp8_gaudi2.o $(KDIR)/moe_route_gaudi2.o $(KDIR)/moe_routesg_gaudi2.o $(KDIR)/hc_norm_gaudi2.o \
-  $(KDIR)/moe_idx_dn_gaudi2.o $(KDIR)/moe_idx_dn_fp8_gaudi2.o $(KDIR)/moe_idx_sum_gaudi2.o $(KDIR)/hc_comb_normp_gaudi2.o $(KDIR)/hc_comb_normp_fp8_gaudi2.o $(KDIR)/hc_mix_gaudi2.o $(KDIR)/hc_mixref_gaudi2.o $(KDIR)/qsa_gather_gaudi2.o $(KDIR)/qsa_gatherp_gaudi2.o \
+  $(KDIR)/moe_idx_dn_gaudi2.o $(KDIR)/moe_idx_dn_fp8_gaudi2.o $(KDIR)/moe_idx_sum_gaudi2.o $(KDIR)/hc_comb_normp_gaudi2.o $(KDIR)/hc_comb_normp_fp8_gaudi2.o $(KDIR)/hc_mix_gaudi2.o $(KDIR)/hc_mixref_gaudi2.o $(KDIR)/qsa_gather_gaudi2.o $(KDIR)/qsa_gatherp_gaudi2.o $(KDIR)/qsa_gatherv8_gaudi2.o $(KDIR)/qsa_gatherpv8_gaudi2.o \
   $(KDIR)/qsa_sp_softmax_gaudi2.o $(KDIR)/qsa_sp_softmaxp_gaudi2.o $(KDIR)/qsa_sp_out_gaudi2.o $(KDIR)/qsa_sp_outp_gaudi2.o \
-  $(foreach k,qsa_score qsa_selectr qsa_selectrs qsa_near qsa_sp_softmaxn qsa_sp_softmaxg,$(KDIR)/$(k)_gaudi2.o) \
+  $(foreach k,qsa_score qsa_selectr qsa_selectrs qsa_near qsa_nearv8 qsa_flat_valuesv8 qsa_sp_softmaxn qsa_sp_softmaxg,$(KDIR)/$(k)_gaudi2.o) \
   $(KDIR)/moe_wave_comb_fp8_gaudi2.o $(KDIR)/moe_wave_combp_fp8_gaudi2.o \
   $(KDIR)/steer_gaudi2.o $(KDIR)/libgaudium_tpc.so $(KDIR)/libgaudium_st.so $(KDIR)/libgaudium_sr.so \
   $(foreach k,mix mixf norm mixn mixfn mgatef mgatefn save conva convas convm convms w4_comb kvprep kvpreps route_r route_rp w4_plan,$(KDIR)/ik_$(k)_gaudi2.o) \

@@ -83,7 +83,7 @@ models, drafters, media and active NIC services.
 | `GET /gaudium/requests` | yes | the recent requests, with `--debug-endpoints` only (404 otherwise) |
 | `GET /gaudium/ui` | yes | what the Web UI needs to know: `{"root","gaudium":"/","events":true,"files":0|1}` |
 | `GET /gaudium/a2ui` | yes | the interactive-interface (A2UI) capability (`--a2ui`) |
-| `POST /gaudium/patch` | yes | `{"enabled"?, "mode"?: "auto" \| "manual", "alpha"?, "model"?}` → `{"model", "steer"}`: the live control of activation steering (`--steer`, `steering.md`); a 400 with the reason on a model served without it |
+| `POST /gaudium/patch` | yes | `{"enabled"?, "mode"?: "auto" \| "manual", "alpha"?, "model"?}` → `{"model", "steer"}`: the live control of activation steering (`--steer`, `steering.md`); a 400 with the reason on a model served without it. `{"weights": {"name", "strength"?}, "model"?}` → `{"model", "weight_patch"}` selects a registered weight patch while the model is idle; a Direct model is loaded again for it (`steering.md`) |
 | `GET /gaudium/insight/passage?from&to[&job]` | yes | the text of a span of a NIC-core readout request's context, by its `job` (the last 8 are kept; `context-radar.md`) |
 | `POST /v1/files`; `GET /v1/files`; `GET`, `DELETE /v1/files/{id}`[`/content`] | yes | the Files API (`--files-dir`, `files-api.md`) |
 | `POST`, `GET /v1/messages/batches`; `GET`, `DELETE /v1/messages/batches/{id}`; `GET .../{id}/results`; `POST .../{id}/cancel` | yes | request batches, Messages-API shape (`--batch-dir`, `batches.md`) |
@@ -204,6 +204,7 @@ takes video also takes MP4 and WebM files. Who decodes them depends on
 | Video | `cpu` (default) | `auto`, `gaudi2` |
 |---|---|---|
 | H.264 with CABAC coding (most files) | processor | processor |
+| H.264 with a missing picture (damaged, or left out on purpose) | processor | processor |
 | H.264 with CAVLC coding | processor | card |
 | HEVC (Main, Main 10) | HTTP 400; with `--vdec-cpu-hevc` the processor | card |
 | VP9 (profiles 0 and 2) | HTTP 400 | card |
@@ -224,7 +225,9 @@ decoded.
 server that takes files from people you trust.** With the default settings
 no video goes to the card and no HEVC is decoded. Before a core gets a
 picture, the server checks its headers and that the pictures it refers to
-are there, but not the data behind them.
+are there, but not the data behind them: a file with wrong bits inside a
+picture still reaches the card. A few hundred damaged copies of each format
+ran there without a fault, which does not prove that every file does.
 
 A damaged video can make a decoder core report a memory error, and the
 driver then resets the card. This was measured with H.264 in CABAC

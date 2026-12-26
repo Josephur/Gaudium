@@ -60,6 +60,13 @@ pub(crate) fn request_widths(loaded: &[u64], p: &GenParams) -> Reply<Vec<u64>> {
     super::option_support::pinned_widths(loaded, p)
 }
 
+/// The draft widths of the drafter that `cfg.spec` names, for the worker's own plan: `drafting` also holds
+/// those of the drafter beside it, which the worker finds itself.
+// TODO(rusty-bends-overhaul): a worker plans the drafters, and so the buffers, that its parent planned.
+fn own_widths<'a>(cfg: &'a EngineConfig, drafting: &'a SpecInfo) -> &'a [u64] {
+    cfg.spec.as_ref().filter(|_| cfg.draft_beside.is_some()).map_or(&drafting.draft_k, |s| &s.draft_k)
+}
+
 /// The drafting of a load whose worker says which draft widths it `loaded` (`None`: all it was asked
 /// for). Without any it does not draft.
 // TODO(rusty-bends-overhaul): a load announces no draft width that no step of it verifies.
@@ -465,7 +472,7 @@ where
         let inside = spec.is_some_and(|s| matches!(s.method, super::qwen3::spec::SpecMethod::Mtp { .. }));
         // (a drafter that lies in the model's own folder goes by that folder)
         let dir = spec.and_then(super::qwen3::spec::SpecConfig::draft_model).or(inside.then_some(&*cfg.model_dir));
-        dir.map(|dir| (dir, d.draft_k.clone())).ok_or_else(|| format!("{} drafts with a drafter checkpoint", profile.long_name))
+        dir.map(|dir| (dir, own_widths(cfg, d).to_vec())).ok_or_else(|| format!("{} drafts with a drafter checkpoint", profile.long_name))
     });
     let checkpoint = checkpoint.transpose()?;
     if lanes > 64 {
@@ -563,6 +570,7 @@ where
         proxy.link.send_u64(if proxy.audio.is_some() { cfg.audio_max_tokens } else { 0 })?;
         ask.unwrap_or_default().write(&mut proxy.link.write)?;
         proxy.link.send_drafter(checkpoint.as_ref().map(|(dir, ks)| (cfg.spec.as_ref().map_or("", |s| s.method_name()), *dir, ks.as_slice())), cfg.step.draft_fp8, cfg.step.draft_fp8_act.as_deref())?;
+        proxy.link.send_path(cfg.draft_beside.as_deref().unwrap_or(Path::new("")))?;
         if profile.dense_conversion {
             direct_owner::send_weight_files(&mut proxy.link, cfg, super::fp8_graph::WeightPrecision::resolved(&proxy.spec), super::kv_word(&proxy.spec))?;
         }
@@ -788,7 +796,7 @@ impl GenEngine for Proxy {
     // TODO(rusty-bends-overhaul): only the lane that holds the chat reads ahead for it, so no other lane's
     // rows are written over.
     fn read_ahead(&mut self, last: &[i32], ids: &[i32], steer: Option<crate::steer::Request>, cancel: &AtomicBool) -> Reply<Option<GenReport>> {
-        let home = if self.lanes == 1 { Some(0) } else { self.homes.holding(last) };
+        let home = if self.lanes == 1 { Some(0) } else { self.homes.holding(last, seen(&self.images.next, &self.clips)) };
         if home.is_none() {
             return Ok(None);
         }
@@ -838,7 +846,7 @@ impl GenEngine for Proxy {
         let ahead = self.ahead;
         if ahead.is_none() {
             // (a request alone runs in the first lane)
-            self.homes.give(0, prompt);
+            self.homes.give(0, prompt, seen(&images, &clips));
         }
         let mut refused = false;
         let run = (|| -> io::Result<Reply<GenReport>> {
@@ -1146,7 +1154,7 @@ impl GenEngine for Proxy {
                             let free = |l: usize| active[l].is_none();
                             let home = if self.prefix.is_some() { self.homes.choose(&job.prompt, free) } else { (0..b).find(|&l| free(l)) };
                             let free_idx = home.ok_or("no lane is free")?;
-                            self.homes.give(free_idx, &job.prompt);
+                            self.homes.give(free_idx, &job.prompt, seen(&images, &clips));
                             (job.out)(LaneOut::Started {
                                 lane: free_idx,
                                 steps: true,
@@ -1541,6 +1549,11 @@ fn send_lanes(link: &mut Link, taps: &[Option<InsightTap>]) -> io::Result<()> {
     Ok(())
 }
 
+/// [`shown`](super::lane_reuse::shown) of a request's images and clips.
+fn seen(images: &[PreparedImage], clips: &[Clip]) -> u64 {
+    super::lane_reuse::shown(images.iter().map(|i| &i.pixels[..]).chain(clips.iter().map(|c| &c.values[..])))
+}
+
 /// A request as the worker reads it: the prompt, the sampler settings, whether it may start from
 /// a kept position, whether it wants readouts (behind how many reply tokens) and its drafts, and its
 /// images and clips.
@@ -1658,6 +1671,7 @@ fn serve_open_in(
         let audio_tokens = link.recv_u64()?;
         let ask = taps::Ask::read(&mut link.read)?;
         let drafter = link.recv_drafter()?;
+        let beside = Some(link.recv_text()?).filter(|dir| !dir.is_empty()).map(PathBuf::from);
         let mut cfg = EngineConfig::new(model_dir, kernels_dir);
         // This process runs the features its parent selected and no other.
         cfg.probes_file = ask.probes.clone();
@@ -1667,6 +1681,7 @@ fn serve_open_in(
         if let Some((spec, fp8, scales)) = drafter {
             (cfg.spec, cfg.step.draft_fp8, cfg.step.draft_fp8_act) = (Some(spec), fp8, scales);
         }
+        cfg.draft_beside = beside;
         cfg.max_ctx = max_ctx;
         cfg.rope_scaling = rope;
         cfg.lanes = lanes;
@@ -2069,6 +2084,13 @@ mod tests {
     #[test]
     fn a_load_announces_the_draft_widths_its_worker_loaded() {
         let asked = SpecInfo { method: "dflash2", draft_k: vec![1, 3, 7], samples: true, tree: None, drafter_matrix: None };
+        // the worker gets the widths of the first drafter alone where a second one stands beside it
+        let mut cfg = EngineConfig::new("m".into(), "k".into());
+        let method = crate::engine::qwen3::spec::SpecMethod::Assistant { draft_model: "a".into() };
+        cfg.spec = Some(crate::engine::qwen3::spec::SpecConfig { method, draft_k: vec![4] });
+        assert_eq!(own_widths(&cfg, &asked), [1, 3, 7]);
+        cfg.draft_beside = Some("b".into());
+        assert_eq!(own_widths(&cfg, &asked), [4]);
         for (loaded, says) in [(None, Some(vec![1, 3, 7])), (Some(vec![1, 7]), Some(vec![1, 7])), (Some(vec![]), None)] {
             let (a, b) = UnixStream::pair().unwrap();
             let (mut worker, mut parent) = (Link::new(a).unwrap(), Link::new(b).unwrap());
@@ -2507,15 +2529,15 @@ mod tests {
         assert_eq!(link.code().unwrap(), 0);
         let mut proxy = proxy_on(PROFILE, link, 3);
         let (a, b, c) = (vec![1; 900], vec![2; 800], vec![3; 700]);
-        proxy.homes.give(2, &a);
-        proxy.homes.give(1, &b);
+        proxy.homes.give(2, &a, 0);
+        proxy.homes.give(1, &b, 0);
         let go = AtomicBool::new(false);
         let next = |p: &[i32]| [p, &[3; 50]].concat();
         let one = GenParams { max_new: 1, ..Default::default() };
         let read = proxy.read_ahead(&a, &next(&a), None, &go).unwrap().unwrap();
         assert!(!read.stopped_by_cancel);
         // (the lane still counts as the chat's, by the prompt it had)
-        assert_eq!((proxy.homes.holding(&a), proxy.homes.holding(&next(&a))), (Some(2), None));
+        assert_eq!((proxy.homes.holding(&a, 0), proxy.homes.holding(&next(&a), 0)), (Some(2), None));
         assert!(proxy.read_ahead(&c, &next(&c), None, &go).unwrap().is_none());
         // a request alone runs in the first lane, and that lane is its chat's from then on
         proxy.generate_cancellable(&c, &one, None, &mut |_| {}).unwrap();
@@ -2602,7 +2624,7 @@ mod tests {
         let mut proxy = proxy_on(PROFILE, link, 3);
         proxy.steer = Some(st.clone());
         let a = vec![1; 900];
-        proxy.homes.give(2, &a);
+        proxy.homes.give(2, &a, 0);
         let go = AtomicBool::new(false);
         let off = Ask { enabled: Some(false), ..Ask::default() };
         let next = [&a[..], &[3; 50]].concat();
@@ -2684,7 +2706,7 @@ mod tests {
         assert_eq!(link.code().unwrap(), 0);
         let mut proxy = proxy_on(PROFILE, link, 2);
         // (lane 0 keeps another conversation, so this one takes lane 1)
-        proxy.homes.give(0, &[9; 600]);
+        proxy.homes.give(0, &[9; 600], 0);
         proxy.prefix = Some(PrefixStats::of_words(std::array::from_fn(|i| i as u64 + 1)));
         proxy.drafter = Some(SpecInfo { method: "dflash2", draft_k: vec![1, 3, 7], samples: true, tree: None, drafter_matrix: None });
         let events = Arc::new(Mutex::new(Vec::new()));

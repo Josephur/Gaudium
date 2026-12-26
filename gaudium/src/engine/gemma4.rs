@@ -348,9 +348,6 @@ impl G4Dims {
         if !spec.tie_word_embeddings {
             return Err("tie_word_embeddings=false: the readout reads the embedding table".into());
         }
-        if spec.fp8_quantized {
-            return Err("quantization_config present: this engine runs BF16 checkpoints".into());
-        }
         if !spec.hidden.is_multiple_of(128) || !spec.vocab.is_multiple_of(256) {
             return Err(format!(
                 "hidden_size {} must be a multiple of 128 and vocab_size {} of 256",
@@ -2434,6 +2431,9 @@ impl Gemma4Engine {
             Some(sc) => Some(spec::G4SpecCfg::open(sc)?),
             None => None,
         };
+        if let Some(own) = &mut spec_cfg {
+            own.for_graph()?;
+        }
 
         let (max_pos, gen_eos) = read_model_limits(cfg);
         let max_ctx = align_up(cfg.max_ctx.max(G4_CHUNK), G4_CHUNK);
@@ -5218,7 +5218,7 @@ pub(crate) mod tests {
         assert_eq!(g4_tiles_left(10, 0, 0), 0);
     }
 
-    fn spec_json(extra_tc: &str, layers: usize, global_every: usize) -> String {
+    pub(crate) fn spec_json(extra_tc: &str, layers: usize, global_every: usize) -> String {
         let types: Vec<&str> = (0..layers)
             .map(|l| {
                 if (l + 1) % global_every == 0 {

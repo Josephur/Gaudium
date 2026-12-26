@@ -105,7 +105,8 @@ fn eos(p: &GenParams, spec: &ModelSpec, id: i32) -> bool {
 /// at the latest and starts on a multiple of its own rows (128 for the wider ones: they begin with an
 /// even chunk of the recurrence, [`replay::chunk_step`]). Where the cursor is only 8-aligned, the
 /// next multiple of 64 counts as such a position too: narrow tiles lead back to it, whatever is
-/// kept. Rows of a picture are rows like any other ([`placed`]).
+/// kept. Rows of a picture are rows like any other ([`placed`]). A stop of a prompt that is read ahead
+/// may lie at the prompt's end or behind it, where it stops nothing.
 ///
 /// `edge` is the position up to which the tiles above 8 rows read the cache in place (0: none do). It
 /// is a stop like `keep`: such a tile lies on one side of it.
@@ -118,11 +119,11 @@ pub(super) fn prompt_block(prompt: &[i32], pos: usize, limit: usize, wide: &[usi
         return Err("bad Direct prompt offset".into());
     }
     let left = prompt.len() - pos;
-    if keep.is_some_and(|at| at <= pos || at >= prompt.len() || !at.is_multiple_of(8)) {
+    if keep.is_some_and(|at| at <= pos || !at.is_multiple_of(8)) {
         return Err("bad Direct kept position".into());
     }
     let stops = [pos.next_multiple_of(64), edge].into_iter().filter(|&at| at > pos && at < prompt.len());
-    if let Some(at) = keep.into_iter().chain(stops).min() {
+    if let Some(at) = keep.into_iter().filter(|&at| at < prompt.len()).chain(stops).min() {
         let starts = |t: usize| pos.is_multiple_of(t.min(128)) && (t <= 64 || settled);
         let t = wide.iter().copied().filter(|&t| pos + t <= at && starts(t)).max().unwrap_or(8);
         return Ok((prompt[pos..pos + t].to_vec(), t));
@@ -1163,7 +1164,7 @@ mod tests {
         assert!(readout.choose(6, &mut row()).unwrap_err().to_string().contains("card 6, host 7"));
     }
 
-    use crate::engine::{direct_files::save_row, direct_prefix::{block_captures, next_capture}, qwen3::prefix_cache::{ImageId, PrefixCache}};
+    use crate::engine::{direct_files::save_row, direct_prefix::{block_captures, next_capture}, qwen3::prefix_cache::{ImageId, PrefixCache, Reuse, AHEAD_BLOCK}};
 
     /// Prompt tiles read this many positions in place in [`read`].
     const EDGE: usize = 4096;
@@ -1171,13 +1172,13 @@ mod tests {
     /// One prompt pass on the host as `run_request` drives it, with the table's calls: `(the row
     /// it resumes at, its blocks as (first row, tile, prompt rows))`.
     fn read(table: &mut PrefixCache, prompt: &[i32], images: &[ImageId], wide: &[usize], limit: usize) -> (usize, Vec<(usize, usize, usize)>) {
-        read_saving(table, prompt, images, wide, limit, None)
+        read_saving(table, prompt, images, wide, limit, None, Reuse::Keep)
     }
 
     /// [`read`] of a prompt that `--prompt-store` saves at row `due`.
-    fn read_saving(table: &mut PrefixCache, prompt: &[i32], images: &[ImageId], wide: &[usize], limit: usize, due: Option<u64>) -> (usize, Vec<(usize, usize, usize)>) {
+    fn read_saving(table: &mut PrefixCache, prompt: &[i32], images: &[ImageId], wide: &[usize], limit: usize, due: Option<u64>, reuse: Reuse) -> (usize, Vec<(usize, usize, usize)>) {
         let tile = table.tile() as usize;
-        let plan = table.plan(prompt, images, true, false);
+        let plan = table.plan(prompt, images, reuse, false);
         let (mut pos, mut settled, mut blocks) = (plan.resume as usize, false, Vec::new());
         let mut kept = 0;
         // (a request that resumes at the row saves the state it starts from)
@@ -1237,6 +1238,29 @@ mod tests {
         }
     }
 
+    // The next turn's opening ends on any row, so its last stop lies behind it. A request that arrives
+    // waits for one block, and the turn itself goes on as behind a cold read.
+    #[test]
+    fn a_turn_is_read_ahead_in_short_blocks_to_any_last_row() {
+        for (limit, wide) in [(8192, &[32, 64][..]), (8192, &[]), (8192, &[32, 64, 128, 512]), (8192, &[32, 64, 512, 2048])] {
+            for (i, turn) in (1..1_400).step_by(7).chain([512, 1_024, 5_000, 8_100]).enumerate() {
+                let saved = 600 * (i % 3);
+                let next = [Reuse::Keep, Reuse::Ahead].map(|reuse| {
+                    let mut t = saved_table(wide, i % 2 == 0);
+                    if saved > 0 && saved < turn {
+                        read(&mut t, &vec![1; saved], &[], wide, limit);
+                    }
+                    let (from, blocks) = read_saving(&mut t, &vec![1; turn], &[], wide, limit, None, reuse);
+                    assert_eq!(blocks.iter().map(|b| b.2).sum::<usize>(), turn - from);
+                    let long = blocks.iter().find(|b| b.0 / AHEAD_BLOCK as usize != (b.0 + b.2 - 1) / AHEAD_BLOCK as usize);
+                    assert!(reuse == Reuse::Keep || long.is_none(), "{turn} rows from {from}, {wide:?}: {long:?}");
+                    read(&mut t, &vec![1; turn + 60], &[], wide, limit).0
+                });
+                assert_eq!(next[0], next[1], "{turn} rows, {wide:?}");
+            }
+        }
+    }
+
     // `--prompt-store` saves at the last position or at a row the user names, which need not be a
     // position the plan keeps: the pass ends a block there for every set of widths, cold or on
     // from a kept position, and a later load resumes there.
@@ -1256,11 +1280,11 @@ mod tests {
                         t.keep_at(n);
                     }
                     let prompt = vec![1; len];
-                    read_saving(&mut t, &prompt, &[], wide, 262_144, Some(row));
+                    read_saving(&mut t, &prompt, &[], wide, 262_144, Some(row), Reuse::Keep);
                     // the same conversation, longer: on from a kept position, saved at its own row
                     let longer = vec![1; len + 900];
                     let next = save_row(SaveAt::Last, longer.len() as u64, t.tile());
-                    assert!(read_saving(&mut t, &longer, &[], wide, 262_144, next).0 > 0);
+                    assert!(read_saving(&mut t, &longer, &[], wide, 262_144, next, Reuse::Keep).0 > 0);
                 }
             }
         }

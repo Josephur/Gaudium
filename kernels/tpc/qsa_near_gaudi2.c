@@ -21,6 +21,7 @@
 //  A scalar load that misses its cache costs about as much as copying two blocks (measured: rounds of loads that wait for each other made
 //  this copy half as slow again). So all lines of both tables a row below until can need are asked for together with the cursor.
 //  scalars: T, coff, nblk, NS, lc (log2 C), until.   Index space {T, NS}: every slice copies the same number of blocks.
+//  -DV8 build: in2 vcache fp8_143, one byte vector a row. The copy holds the BF16 values of its codes, so everything behind it is the same.
 // Where the softmax finds block r for group c. It holds the sixteen blocks its page of sixteen groups needs, each at q = r % 16: in
 // the low halves dual group d has blocks 4 d .. 4 d + 3, in the high halves those of dual group d ^ 2, eight lanes per group and four a block.
 // So block q lies in the group's own dual group or in the next one. The word is a shuffle pattern for 16-bit lanes: the high half of a
@@ -30,6 +31,12 @@
         const int _b = 0x80 | (_e << 5) | ((_q & 1) << 3) | (((_q >> 3) ^ (_s >> 1)) & 1); \
         (int)(((unsigned)_b << 24) | ((unsigned)_b << 16) | ((unsigned)_e << 13) | ((unsigned)_e << 5) | (unsigned)(1 + _e + 2 * _n)); })
 #define OUT_BT(g, t) (2 * (t) + (g))
+#ifdef V8
+// both halves of a row of the V cache: FP8 codes, channel c in byte c, each of which BF16 holds exactly
+#define VROW(a_, x_, y_) const bfloat256 x_##y_ = v_convert_f8_to_bf16_all_b(v_f8_ld_tnsr_b(a_, vcache), SW_LINEAR); const bfloat128 x_ = x_##y_.v1, y_ = x_##y_.v2
+#else
+#define VROW(a_, x_, y_) const bfloat128 x_ = v_bf16_ld_tnsr_b(a_, vcache); a_[0] = 128; const bfloat128 y_ = v_bf16_ld_tnsr_b(a_, vcache); a_[0] = 0
+#endif
 #define VPERM(j) (((j) & ~127) + ((((j) & 127) < 64) ? 2 * ((j) & 127) : 2 * (((j) & 127) - 64) + 1))
 #define AT(o_) {(((o_) & 63) >> 1) + 32 * ((o_) & 1), (o_) >> 6, t, 0, 0}
 #define LOADW(o_, x_) ({ int5 _a = AT(o_); s_u32_ld_g(gen_addr(_a, x_)); })
@@ -51,10 +58,10 @@
             const bfloat128 _k2 = L(_a, kcache); _a[0] = 128; const bfloat128 _k3 = L(_a, kcache); _a[0] = 0; _a[1] = _pin + 2; \
             const bfloat128 _k4 = L(_a, kcache); _a[0] = 128; const bfloat128 _k5 = L(_a, kcache); _a[0] = 0; _a[1] = _pin + 3; \
             const bfloat128 _k6 = L(_a, kcache); _a[0] = 128; const bfloat128 _k7 = L(_a, kcache); \
-            const bfloat128 _v0 = L(_v, vcache); _v[0] = 128; const bfloat128 _v1 = L(_v, vcache); _v[0] = 0; _v[1] += 2; \
-            const bfloat128 _v2 = L(_v, vcache); _v[0] = 128; const bfloat128 _v3 = L(_v, vcache); _v[0] = 0; _v[1] += 2; \
-            const bfloat128 _v4 = L(_v, vcache); _v[0] = 128; const bfloat128 _v5 = L(_v, vcache); _v[0] = 0; _v[1] += 2; \
-            const bfloat128 _v6 = L(_v, vcache); _v[0] = 128; const bfloat128 _v7 = L(_v, vcache); \
+            VROW(_v, _v0, _v1); _v[1] += 2; \
+            VROW(_v, _v2, _v3); _v[1] += 2; \
+            VROW(_v, _v4, _v5); _v[1] += 2; \
+            VROW(_v, _v6, _v7); \
             int5 _o = {0, 4 * (rk_), OUT_BT(_g, t), 0, 0}, _w = {256 * _g, VPERM(4 * (rv_)), t, 0, 0}; \
             S(_o, kg, _k0); _o[0] = 128; S(_o, kg, _k1); _o[0] = 0; _o[1] += 1; S(_o, kg, _k2); _o[0] = 128; S(_o, kg, _k3); _o[0] = 0; _o[1] += 1; \
             S(_o, kg, _k4); _o[0] = 128; S(_o, kg, _k5); _o[0] = 0; _o[1] += 1; S(_o, kg, _k6); _o[0] = 128; S(_o, kg, _k7); \
@@ -63,7 +70,7 @@
         else ONCE for (int _k = 0; _k < 4; ++_k) ONCE for (int _g = 0; _g < NKV; ++_g) { int5 _a = {0, _pin + _k, _ch * NKV + _g, 0, 0}, _o = {0, 4 * (rk_) + _k, OUT_BT(_g, t), 0, 0}; \
             bfloat128 _x0 = none, _x1 = none; if (_k < ntail) { _x0 = L(_a, kcache); _a[0] = 128; _x1 = L(_a, kcache); } \
             S(_o, kg, _x0); _o[0] = 128; S(_o, kg, _x1); \
-            if (_k < ntail) { _a[0] = 0; _a[1] = VPERM(_pin + _k); _x0 = L(_a, vcache); _a[0] = 128; _x1 = L(_a, vcache); \
+            if (_k < ntail) { _a[0] = 0; _a[1] = VPERM(_pin + _k); VROW(_a, _y0, _y1); _x0 = _y0; _x1 = _y1; \
                 int5 _w = {256 * _g, VPERM(4 * (rv_) + _k), t, 0, 0}; S(_w, vg, _x0); _w[0] += 128; S(_w, vg, _x1); } } } while (0)
 void main(tensor qb, tensor kcache, tensor vcache, tensor qbm, tensor ranks, tensor cursor, tensor q2, tensor kg, tensor vg, tensor map,
           int T, int coff, int nblk, int NS, int lc, int until)

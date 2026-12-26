@@ -95,7 +95,7 @@ pub(crate) fn open(
         })?
     };
     eprintln!("DSNIC verified {release:?} on stock MME");
-    Ok(session)
+    Ok(crate::engine::direct_hbm::on_its_card(session)?)
 }
 
 /// The readers of `plan` need the staged profile, which `flag` gives. A profile

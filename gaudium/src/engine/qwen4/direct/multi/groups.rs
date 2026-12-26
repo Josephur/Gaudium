@@ -15,11 +15,11 @@
 //! width of a matrix engine and read as many rows. Every head's half of the wide sums is the sum its
 //! own product gave, since a column adds its own numbers alone.
 use super::*;
-use super::super::planner::{BUDGET, RATIO};
+use super::super::{planner::{BUDGET, RATIO}, values};
 use g2cf_exec::{
     packets::PacketError,
     tpc::{
-        Element::{Bf16, F32, I32},
+        Element::{Bf16, Fp8_143, F32, I32},
         IndexSpace, KernelSpec,
         Operand::{self, Input, Output},
     },
@@ -123,7 +123,7 @@ const SELECT_OPS: &[Operand] = &[Input(F32), Input(I32), Input(I32), Output(I32)
 // TODO(rusty-bends-overhaul): the values have a group for every block a row can pick and its open one,
 // and a row at or behind that position has more blocks than it picks. A half of a group nobody picked
 // is not written: it holds what an earlier narrow step left there, finite BF16, times 0 ([`Values`]).
-fn copy_fits(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
+fn copy_fits<const CODES: bool>(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
     let ([_, cache, _, bits, _, _, _, keys, values, _], &[rows, 0, blocks, slices, shift, until]) = (a, s) else { return Err(PacketError::Job) };
     let ([width, chunk, planes, ..], [_, words, ..]) = (cache.size, bits.size);
     let whole = 1u32.checked_shl(shift) == Some(chunk)
@@ -138,11 +138,13 @@ fn copy_fits(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<(),
         return Err(PacketError::Job);
     }
     let (h, q, bits) = (HEADS as u32, QUERIES as u32, &[64, words, rows][..]);
-    abi::check_views(a, COPY_OPS, &[
+    abi::check_views(a, if CODES { COPY_CODES_OPS } else { COPY_OPS }, &[
         &[width, q * rows, h], &[width, chunk, planes], &[width, chunk, planes], bits, bits, &[1],
         &[width, q, h * rows], &[width, PACKED as u32, h * rows], &[h * width, SLOTS as u32, rows], &[64, MAP as u32, rows],
     ])
 }
+/// The same from a cache of FP8 codes ([`values`]).
+const COPY_CODES_OPS: &[Operand] = &[Input(Bf16), Input(Bf16), Input(Fp8_143), Input(I32), Input(I32), Input(I32), Output(Bf16), Output(Bf16), Output(Bf16), Output(I32)];
 const COPY_OPS: &[Operand] = &[Input(Bf16), Input(Bf16), Input(Bf16), Input(I32), Input(I32), Input(I32), Output(Bf16), Output(Bf16), Output(Bf16), Output(I32)];
 
 /// The softmax over the packed scores, with the same last word.
@@ -470,7 +472,11 @@ impl Bound<'_> {
                     let &[queries, k, v, bits, cursor, expanded, ..] = own else { return None };
                     Some(vec![queries, k, v, bits, counts, cursor, expanded, keys, values, map])
                 };
-                Some(instead(COPY, COPY_OPS, copy_fits, &args, &[until])?)
+                Some(if codes(n) {
+                    instead(values::NEAR, COPY_CODES_OPS, copy_fits::<true>, &args, &[until])?
+                } else {
+                    instead(COPY, COPY_OPS, copy_fits::<false>, &args, &[until])?
+                })
             }
             Some("_qk") => Some(products(own("q2")?, keys, scores, planes, [queries, width, packed], BLayout::Nk)?),
             Some("_qsa_soft") => {
@@ -555,6 +561,63 @@ mod tests {
         // one position for all, a prompt tile takes none, and none past the context
         assert!(plan(8, KV_CHUNK).group(KV_CHUNK).is_err());
         assert!(plan(8, 0).group(CTX + KV_CHUNK).is_err());
+    }
+
+    /// With FP8 values a step has the operations of a step with BF16 ones. The V caches take half the
+    /// bytes, every kernel that touches them is the one for codes, and nothing else reads them.
+    #[test]
+    fn fp8_values_change_the_kernels_of_the_cache_alone() {
+        const UNTIL: u64 = 8 * KV_CHUNK;
+        const CTX: u64 = 16 * KV_CHUNK;
+        let bf16 = crate::engine::qwen4::tests::spec_35b();
+        let fp8 = crate::model_spec::ModelSpec { fp8_values: true, ..bf16.clone() };
+        std::thread::scope(|scope| {
+            for (rows, lanes, in_place) in [(1, 0, 0), (8, 0, 0), (8, 0, 1), (64, 0, 1), (64, 0, 8), (512, 0, 0), (512, 0, 8), (4, 0, 9), (4, 2, 9), (16, 16, 9)] {
+                let specs = [&bf16, &fp8];
+                scope.spawn(move || {
+                    let [a, b] = specs.map(|spec| {
+                        let mut p = match (rows, lanes) {
+                            (512, _) => RowsPlan::build_wide_prompt_ctx(spec, rows, CTX),
+                            (_, 0) => RowsPlan::build_replay_ctx(spec, rows, CTX),
+                            (_, 16) => RowsPlan::build_batched_ctx(spec, lanes, CTX),
+                            _ => {
+                                let one = RowsPlan::build_replay_ctx(spec, 64, CTX).unwrap().layout;
+                                RowsPlan::build_shared_ctx(spec, [lanes; 2], rows, CTX, &one)
+                            }
+                        }.unwrap();
+                        if in_place == 9 {
+                            p.group(UNTIL).unwrap();
+                        }
+                        p
+                    });
+                    let lower = |p: &RowsPlan| {
+                        let ([model, scratch, id_lines, storage], _) = step_spans(p, ROUTE_ARENA, false).unwrap();
+                        let bound = p.bind(model, scratch).unwrap();
+                        // (a wide tile ends before the last of them reads: only its writer runs)
+                        let lane = |j: u64| if lanes == 0 { String::new() } else { format!("s{j}_") };
+                        let v: Vec<Span> = (0..lanes.max(1)).flat_map(|j| (3..40).step_by(4).map(move |l| format!("{}L{l}_vcache", lane(j))))
+                            .map(|name| bound.tensor(&name, false).unwrap()).collect();
+                        let reach = if (1..9).contains(&in_place) { Reach { until: in_place * KV_CHUNK, in_place: true, behind: false } } else { Reach::whole(p) };
+                        (Bound { p, b: bound, odd: false, id_lines, prefill_commit: false }.lower_reach(storage, reach).unwrap(), v)
+                    };
+                    let ((x, wide), (y, v)) = (lower(&a), lower(&b));
+                    let bytes = |v: &[Span]| v.iter().map(|s| s.bytes()).sum::<u64>();
+                    assert_eq!((bytes(&wide), bytes(&v)), (10 * lanes.max(1) * CTX * 1024, 10 * lanes.max(1) * CTX * 512));
+                    // (a first chunk that BF16 reads where it lies is copied)
+                    let added: Vec<_> = y.labels.iter().filter(|l| !x.labels.contains(l)).collect();
+                    assert!(added.iter().all(|l| in_place == 1 && l.ends_with("_values")), "T{rows}: {added:?}");
+                    assert_eq!(x.labels.len() + added.len(), y.labels.len());
+                    let mut touched = 0;
+                    for (op, label) in y.ops.iter().zip(&y.labels).filter(|(op, _)| !matches!(op, Work::Routed(..))) {
+                        let meets = op.operands().concat().iter().any(|s| v.iter().any(|v| s.start < v.address() + v.bytes() && v.address() < s.end));
+                        let ours = matches!(op, Work::Kernel(p, ..) if values::is_kernel(p.file));
+                        assert_eq!(meets, ours, "{label}");
+                        touched += usize::from(ours);
+                    }
+                    assert_eq!(touched as u64, 2 * 10 * lanes.max(1) - u64::from(rows == 512), "a writer and a reader a layer and lane");
+                });
+            }
+        });
     }
 
     /// Lanes that share a step each take groups by their own cursor: an attention for each lane and

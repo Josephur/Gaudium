@@ -38,7 +38,7 @@
 //! stream of the same seed.
 
 use super::*;
-use crate::engine::qwen3::spec::{SpecConfig, SpecStats, SPEC_MAX_ROWS};
+use crate::engine::qwen3::spec::{SpecConfig, SpecMethod, SpecStats, SPEC_MAX_ROWS};
 use crate::synapse::ops::GatherParams;
 use crate::tree::{choose_shape, make_shape, TreeCost, TreeShape, TreeStats};
 use std::path::{Path, PathBuf};
@@ -290,6 +290,7 @@ impl G4Assist {
             ple: 0,
             first_shared: 0,
             fp8: false,
+            bf16_sites: Default::default(),
             tap_keep: Vec::new(),
             steer: None,
             global: self.glob.clone(),
@@ -373,6 +374,26 @@ impl G4SpecCfg {
         Self::new(drafter, &sc.draft_k)
     }
 
+    /// The drafter in `dir` with the draft widths of its kind (`--draft-beside`).
+    pub fn beside(dir: &Path) -> Result<Self, String> {
+        let method = SpecMethod::Assistant { draft_model: dir.to_path_buf() };
+        let own = Self::open(&SpecConfig { method, draft_k: vec![4] })?;
+        match own.drafter {
+            G4Drafter::DFlash(_) => Self::new(own.drafter, &dflash::G4DFlash::widths(dir)),
+            G4Drafter::Assist(_) => Ok(own),
+        }
+    }
+
+    /// [`G4SpecCfg::info`] of a load with these drafters: the first one's name and every width.
+    pub fn info_of<'a>(all: impl IntoIterator<Item = &'a Self>) -> Option<crate::engine::qwen3::spec::readout::SpecInfo> {
+        all.into_iter().map(Self::info).reduce(|mut a, b| {
+            a.draft_k.extend(b.draft_k);
+            a.draft_k.sort_unstable_by(|a, b| b.cmp(a));
+            a.draft_k.dedup();
+            a
+        })
+    }
+
     pub fn new(drafter: G4Drafter, draft_k: &[u64]) -> Result<Self, String> {
         if draft_k.is_empty() {
             return Err("--draft-k needs at least one width".into());
@@ -390,18 +411,23 @@ impl G4SpecCfg {
             }
         }
         ks.sort_unstable_by(|a, b| b.cmp(a));
-        if matches!(drafter, G4Drafter::DFlash(_)) && ks.len() > 1 {
-            return Err(
-                "--draft-k: one width with a block drafter (its block is paid for whatever the verify width)"
-                    .into(),
-            );
-        }
         Ok(Self {
             drafter,
             ks,
             elf_hashes: Vec::new(),
             tile: G4_MAX_PREFILL_TILE,
         })
+    }
+
+    /// Refuses a drafter the graph path has no passes for, and leaves a block drafter one width there: its
+    /// block is paid for whatever the verify width, so it has one graph, the widest up to 7 drafts.
+    pub fn for_graph(&mut self) -> Result<(), String> {
+        if let G4Drafter::DFlash(c) = &self.drafter {
+            c.check_graph()?;
+            let width = self.ks.iter().copied().find(|&k| k <= 7).or(self.ks.last().copied());
+            self.ks = width.into_iter().collect();
+        }
+        Ok(())
     }
 
     pub fn kmax(&self) -> u64 {
@@ -1655,6 +1681,10 @@ pub(crate) fn pack_assist_weight(
 // Width policy
 // ============================================================================
 
+/// The draft counts of an assistant that drafts alone on one lane. Code, lists and arithmetic are worth more
+/// than four, prose fewer.
+pub const ASSISTANT_ALONE: [u64; 2] = [6, 3];
+
 /// Picks the number of drafts a step makes for the step after it, from the measured acceptance
 /// per draft position and the measured launch time of each width (`crate::tree`: expected tokens
 /// per millisecond; a width is launched [`G4Widths::MIN_TIMED`] times before its time is used).
@@ -1681,6 +1711,22 @@ impl G4Widths {
             stats: TreeStats::new(kmax, 1),
             cost: TreeCost::default(),
         }
+    }
+
+    /// For another text: what the widths cost stays, what was accepted does not.
+    pub fn again(&self) -> Self {
+        Self { cost: self.cost.clone(), ..self.anew() }
+    }
+
+    /// For another text at another place: only the widths stay.
+    pub fn anew(&self) -> Self {
+        Self::new(&self.shapes.iter().map(|s| s.spine() as u64).collect::<Vec<_>>())
+    }
+
+    /// The milliseconds of a step of `k` drafts, once they count.
+    pub fn time(&self, k: u64) -> Option<f64> {
+        let i = self.shapes.iter().position(|s| s.spine() as u64 == k)?;
+        self.cost.measured.get(&self.keys[i]).filter(|m| m.1 >= Self::MIN_TIMED).map(|m| m.0)
     }
 
     fn timed(&self, i: usize) -> usize {
@@ -2988,6 +3034,10 @@ mod tests {
             p.observe(2, 2, Some(32.0));
         }
         assert_eq!(p.choose(), 6);
+        // the next request knows the times, not the text
+        assert_eq!(p.again().choose(), 6);
+        p.observe(6, 0, None);
+        assert_eq!((p.again().timed(1), p.anew().timed(1)), (60, 0));
         // one width: no policy
         assert_eq!(G4Widths::new(&[4]).choose(), 4);
     }
@@ -3008,7 +3058,11 @@ mod tests {
         let c = dflash::G4DFlash::from_config_json(Path::new("d"), cfg).unwrap();
         c.check_target(&d, 8).unwrap();
         assert!(c.check_target(&d, 17).is_err());
-        assert!(G4SpecCfg::new(G4Drafter::DFlash(c.clone()), &[7, 3]).is_err());
+        for (asked, left) in [(vec![7, 15], 7), (vec![3, 7], 7), (vec![15], 15)] {
+            let mut own = G4SpecCfg::new(G4Drafter::DFlash(c.clone()), &asked).unwrap();
+            own.for_graph().unwrap();
+            assert_eq!(own.ks, [left], "the graph path has one width");
+        }
         let sc = G4SpecCfg::new(G4Drafter::DFlash(c), &[7]).unwrap();
         let n = names(&build_spec_step_graph(&d, &sc, 8192, 2, 8, 7));
         // context of the 8 verified rows from six tapped layer outputs

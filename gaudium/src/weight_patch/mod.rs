@@ -12,6 +12,8 @@ pub const FLAG: &str = "--weight-patch";
 pub const LIVE: &str = "--allow-runtime-patch";
 const MAX_FILE: u64 = 64 << 20;
 
+pub mod view;
+
 #[derive(Default)]
 pub struct Options {
     live: BTreeMap<Option<String>, Vec<Arc<Patch>>>,
@@ -21,7 +23,11 @@ pub struct Options {
 static OPTIONS: OnceLock<Options> = OnceLock::new();
 
 pub fn options() -> &'static Options {
-    OPTIONS.get_or_init(Options::default)
+    #[cfg(not(test))]
+    let first = Options::default;
+    #[cfg(test)]
+    let first = tests::served;
+    OPTIONS.get_or_init(first)
 }
 
 impl Options {
@@ -92,6 +98,7 @@ impl Options {
     pub fn validate_server(
         &self,
         models: &[crate::server::ModelSpecEntry],
+        direct: &[String],
         mock: bool,
         build_only: bool,
     ) -> Result<(), String> {
@@ -107,7 +114,11 @@ impl Options {
             }
         }
         for m in models {
-            if self.for_model(Some(&m.id)).is_some() || !self.live_for(&m.id).is_empty() {
+            if direct.contains(&m.id) {
+                for patch in self.for_model(Some(&m.id)).iter().chain(&self.live_for(&m.id)) {
+                    view::check(&m.dir, patch).map_err(|e| format!("{}: {e}", m.id))?;
+                }
+            } else if self.for_model(Some(&m.id)).is_some() || !self.live_for(&m.id).is_empty() {
                 validate_model(&m.dir, &crate::engine::model_spec(&m.dir)?)?;
             }
         }
@@ -121,7 +132,7 @@ pub(crate) fn validate_model(path: &Path, spec: &ModelSpec) -> Result<(), String
         || crate::gguf::looks_like_gguf(path)
     {
         return Err(format!(
-            "{FLAG} requires a Gemma 4 BF16 Safetensors checkpoint (got {:?})",
+            "{FLAG} requires a Direct model, or a Gemma 4 BF16 Safetensors checkpoint (got {:?})",
             spec.family
         ));
     }
@@ -132,11 +143,15 @@ pub(crate) fn validate_model(path: &Path, spec: &ModelSpec) -> Result<(), String
 pub struct Patch {
     pub name: String,
     edits: Vec<Edit>,
+    /// Of the file's text.
+    digest: [u8; 32],
 }
 
 #[derive(Debug)]
 pub(crate) struct Edit {
     tensor: String,
+    /// Which matrices of a stack (a tensor of three or more dimensions); all without it.
+    stack: Option<(usize, usize)>,
     rows: Option<(usize, usize)>,
     cols: Option<(usize, usize)>,
     strength: f64,
@@ -254,7 +269,9 @@ impl Patch {
             .enumerate()
             .map(|(i, e)| Edit::parse(e).map_err(|e| format!("weights[{i}]: {e}")))
             .collect::<Result<_, _>>()?;
-        Ok(Self { name, edits })
+        let mut h = crate::synapse::recipe_cache::Sha256::new();
+        h.update(json.as_bytes());
+        Ok(Self { name, edits, digest: h.finalize() })
     }
 
     pub(crate) fn resolve(
@@ -291,7 +308,7 @@ impl Patch {
 impl Edit {
     fn parse(o: &J) -> Result<Self, String> {
         let tensor = string(o, "tensor")?.to_owned();
-        let mut keys = vec!["tensor", "op", "rows", "cols", "strength"];
+        let mut keys = vec!["tensor", "op", "stack", "rows", "cols", "strength"];
         let op = match string(o, "op")? {
             "zero" => Op::Zero,
             "scale" => {
@@ -341,6 +358,7 @@ impl Edit {
         let strength = o.get("strength").map(scalar).transpose()?.unwrap_or(1.0);
         Ok(Self {
             tensor,
+            stack: span(o, "stack")?,
             rows: span(o, "rows")?,
             cols: span(o, "cols")?,
             strength,
@@ -348,18 +366,31 @@ impl Edit {
         })
     }
 
-    // TODO(rusty-bends-overhaul): every selected element and factor lies in its checked shape,
-    // outside bytes are unchanged and the rounded result is always finite.
-    pub(crate) fn apply(&self, bytes: &mut [u8], shape: &[u64], dose: f64) -> Result<(), String> {
+    /// Whether this edit is for matrix `at` of a stack (0 where there is no stack).
+    fn takes(&self, at: usize) -> bool {
+        self.stack.is_none_or(|(a, b)| (a..b).contains(&at))
+    }
+
+    /// Refuses a matrix of `shape` this edit does not fit, alone or in a stack of `stack` matrices.
+    // TODO(rusty-bends-overhaul): an edit that passes selects elements of the tensor only, and has a
+    // value for each of them.
+    fn check(&self, stack: Option<usize>, shape: &[u64]) -> Result<(), String> {
+        match (self.stack, stack) {
+            (Some(_), None) => return Err("'stack' is for tensors of three or more dimensions".into()),
+            (Some((_, b)), Some(n)) if b > n => return Err(format!("'stack' ends at {b}, the tensor holds {n} matrices")),
+            _ => (),
+        }
+        self.part(shape).map(drop)
+    }
+
+    /// The elements this edit selects of a matrix of `shape`, and the matrix's height and width.
+    fn part(&self, shape: &[u64]) -> Result<[usize; 6], String> {
         let (height, width) = match shape {
             [] => (1, 1),
             [n] => (*n, 1),
             [n, m] => (*n, *m),
             _ => return Err("expected scalar, vector or matrix".into()),
         };
-        if height.checked_mul(width).and_then(|n| n.checked_mul(2)) != Some(bytes.len() as u64) {
-            return Err("BF16 byte count mismatch".into());
-        }
         let (height, width) = (height as usize, width as usize);
         let (r, end) = self.rows.unwrap_or((0, height));
         let (c, right) = self.cols.unwrap_or((0, width));
@@ -367,21 +398,36 @@ impl Edit {
             return Err(format!("slice outside {shape:?}"));
         }
         let (n, m) = (end - r, right - c);
-        let s = self.strength * dose;
         match &self.op {
             Op::Project { direction, .. } if direction.len() != n => {
-                return Err(format!("direction must have {n} elements"))
+                Err(format!("direction must have {n} elements"))
             }
             Op::LowRank { rank, a, b }
                 if rank.checked_mul(n) != Some(a.len()) || rank.checked_mul(m) != Some(b.len()) =>
             {
-                return Err(format!("expected factors [{n},{rank}] and [{rank},{m}]"))
+                Err(format!("expected factors [{n},{rank}] and [{rank},{m}]"))
             }
             Op::Add(v) | Op::Replace(v) if v.len() != 1 && v.len() != n * m => {
-                return Err(format!("expected a scalar or {} elements", n * m))
+                Err(format!("expected a scalar or {} elements", n * m))
             }
-            _ => (),
+            _ => Ok([height, width, r, c, n, m]),
         }
+    }
+
+    // TODO(rusty-bends-overhaul): every selected element and factor lies in its checked shape,
+    // outside bytes are unchanged and the rounded result is always finite.
+    pub(crate) fn apply(&self, bytes: &mut [u8], shape: &[u64], dose: f64) -> Result<(), String> {
+        self.check(None, shape)?;
+        self.edit(bytes, shape, dose)
+    }
+
+    /// [`Self::apply`] for one matrix of a stack.
+    fn edit(&self, bytes: &mut [u8], shape: &[u64], dose: f64) -> Result<(), String> {
+        let [height, width, r, c, n, m] = self.part(shape)?;
+        if height.checked_mul(width).and_then(|n| n.checked_mul(2)) != Some(bytes.len()) {
+            return Err("BF16 byte count mismatch".into());
+        }
+        let s = self.strength * dose;
         if s == 0.0 {
             return Ok(());
         }
@@ -465,6 +511,25 @@ mod tests;
 pub enum LiveError {
     Rejected(String),
     Device(String),
+}
+
+/// The live patch of the resident model, and the ones Direct models are to be loaded with.
+#[derive(Debug, Default)]
+pub struct Active {
+    /// What the resident model runs with.
+    pub selection: Selection,
+    /// What a load of a Direct model runs with, by the model's index.
+    pub wanted: BTreeMap<usize, Selection>,
+    /// The folder the resident Direct model reads from.
+    pub view: Option<view::View>,
+    /// One made for the next load, before the resident model goes.
+    pub ready: Option<view::View>,
+}
+
+impl Active {
+    pub fn wanted(&self, model: usize) -> Selection {
+        self.wanted.get(&model).cloned().unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

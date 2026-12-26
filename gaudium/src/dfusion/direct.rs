@@ -176,11 +176,11 @@ mod tests {
                 .map(|kind| (kind.id(), options.width, options.seed_can_skip))
         };
         for cfg in [&mut one, &mut lanes] {
-            for precision in [Auto, Bf16, Fp8, HybridMoeFp8] {
+            for precision in [Auto, Bf16, Fp8, Fp8All, HybridMoeFp8] {
                 cfg.precision = precision;
                 cfg.fp8_act = act
                     .clone()
-                    .filter(|_| matches!(precision, Fp8 | HybridMoeFp8));
+                    .filter(|_| matches!(precision, Fp8 | Fp8All | HybridMoeFp8));
                 assert_eq!(
                     ask(cfg),
                     Ok(("seed", Some(7), true)),
@@ -191,12 +191,12 @@ mod tests {
             // (a BF16 load does not read a table, FP8 dense weights need one)
             for (precision, table, why) in [
                 (Bf16, act.clone(), "activation scales"),
-                (Fp8, None, "activation-scale table"),
+                (Fp8All, None, "activation-scale table"),
             ] {
                 (cfg.precision, cfg.fp8_act) = (precision, table);
                 assert!(ask(cfg).unwrap_err().contains(why), "{:?}", ask(cfg));
             }
-            (cfg.precision, cfg.fp8_act, cfg.lm_head) = (Fp8, act.clone(), LmHeadPrecision::Fp8);
+            (cfg.precision, cfg.fp8_act, cfg.lm_head) = (Fp8All, act.clone(), LmHeadPrecision::Fp8);
             assert!(ask(cfg).is_err());
         }
         std::fs::remove_dir_all(&dir).unwrap();

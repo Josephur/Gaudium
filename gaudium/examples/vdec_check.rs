@@ -3,10 +3,12 @@
 //!
 //! `vdec_check <lib|native> <file> <out.raw>` decodes one picture after the other.
 //! `vdec_check track <file.mp4> <out.rgb>` decodes every frame the way the server does, on all cores
-//! of a card that a child process has open. Needs the card; one opener at a time.
+//! of a card that a child process has open. Needs the card; one opener at a time. An error, or more than
+//! `VDEC_LIMIT` seconds (60), ends it in order: the cores finish, then the card is closed.
 //! `vdec_check damage <file> <rounds>` decodes copies with random damage, and checks after each that
 //! the whole file still decodes to the same frames.
-//! `vdec_check check <file>` reads the CABAC slices of an H.264 file as the check before a core does.
+//! `vdec_check check <file>` reads the CABAC slices of an H.264 file as the check before a core does, and
+//! says for an MP4 file whether the card or the processor would decode it.
 //! `vdec_check fuzz <file> <rounds> <dir>` does so with damaged copies, and writes those that pass to
 //! the folder. `vdec_check flips <file> <dir>` changes every bit once instead. None needs a card.
 //! `vdec_check soft <stream> <pictures.yuv>` decodes a file on the processor and compares every picture
@@ -17,7 +19,9 @@
 //! processes of their own (`VDEC_EVERY`). Needs no card.
 //! `vdec_check soft-damage <stream> <rounds>` decodes damaged copies there. Needs no card.
 //! `vdec_check both <file>` decodes a good file on the card and on the processor, and compares the
-//! pictures, 8 bits a sample, in the order they are shown.
+//! pictures, 8 bits a sample, in the order they are shown. Exit 1 when one differs.
+//! `vdec_check stages <model folder> <file>` times each step of the host's work on a picture or a video
+//! as a server for that model does it: reading, sizes, decoding, resizing, patches. Needs no card.
 //! `vdec_check features` prints the words that say what a core was built with.
 //! `VDEC_SEED` picks other damage; `VDEC_WARM=<file,file>` are good files that are decoded first.
 //! `VDEC_CORES` is the mask of cores (default 1, or all nine for `track`), `VDEC_EVERY=n` keeps one
@@ -29,7 +33,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Instant;
 
-use gaudium::media::native::{check_h264, decode_track, loan, NativeDecoder, NativeVdec};
+use gaudium::media::native::{check_h264, decode_track, loan, takes_h264, NativeDecoder, NativeVdec};
 use gaudium::media::soft::{process, Decoder, Shown};
 use gaudium::media::{
     demux_video, HvldecApi, HvldecDecoder, HvldecSessionOptions, MediaCodec, MediaDecoder, MediaFrame, MediaRuntime,
@@ -65,11 +69,22 @@ fn track(file: &str, out: &str) {
     let mut child = Command::new("/proc/self/exe").arg("hold").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("child");
     std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut String::new()).unwrap();
     loan::offer(child.id());
+    let limit = std::env::var("VDEC_LIMIT").map_or(60, |v| v.parse().expect("VDEC_LIMIT is a number"));
+    let started = Instant::now();
+    let stop = || (started.elapsed().as_secs() >= limit).then(|| "the time is up".to_string());
+    let mut failed = false;
     for round in 0..3 {
         let t = Instant::now();
         let b = loan::borrow(mask(0x1ff)).expect("cores");
         let open = t.elapsed();
-        let images = decode_track(b.device(), &track, &bytes, &kept, &Ok, &|| None).unwrap_or_else(|e| panic!("{e}"));
+        let images = match decode_track(b.device(), &track, &bytes, &kept, &Ok, &stop) {
+            Ok(images) => images,
+            Err(e) => {
+                eprintln!("round {round}: {e}");
+                failed = true;
+                break;
+            }
+        };
         let all = t.elapsed();
         eprintln!(
             "round {round}: {} of {} frames of {:?} {}x{} in {:.1} ms on {} cores (borrowing {:.1} ms)",
@@ -84,6 +99,9 @@ fn track(file: &str, out: &str) {
     loan::withdraw(child.id());
     drop(child.stdin.take());
     assert!(child.wait().unwrap().success());
+    if failed {
+        std::process::exit(1);
+    }
 }
 
 /// Decodes until the first error; returns the frames' hash and the error.
@@ -152,6 +170,12 @@ fn check(file: &str) {
     let r = check_h264(&packets);
     let (s, bytes) = (t.elapsed().as_secs_f64(), packets.iter().map(Vec::len).sum::<usize>());
     println!("{file}: {r:?}, {bytes} bytes in {:.1} ms, {:.0} Mbit/s", s * 1e3, bytes as f64 * 8e-6 / s);
+    let whole = std::fs::read(file).expect("input file");
+    if let Ok(track) = demux_video(&whole) {
+        let t = Instant::now();
+        let takes = takes_h264(&track, &whole);
+        println!("{file}: for the {} ({:.2} ms)", if takes { "card" } else { "processor" }, t.elapsed().as_secs_f64() * 1e3);
+    }
 }
 
 /// Luma, Cb and Cr one after the other, and the bytes of a sample.
@@ -261,6 +285,70 @@ fn soft_track(file: &str, out: &str) {
     images.iter().for_each(|i| f.write_all(&i.data).expect("write"));
 }
 
+/// Seconds of processor time of this process and of its children that have ended.
+fn processor_time() -> f64 {
+    let stat = std::fs::read_to_string("/proc/self/stat").expect("/proc/self/stat");
+    let after_name = stat.rsplit(')').next().unwrap();
+    after_name.split_whitespace().skip(11).take(4).map(|v| v.parse::<f64>().unwrap()).sum::<f64>() / 100.0
+}
+
+/// Runs a step `rounds` times. Prints and gives the median of its time, and the processor time of one run.
+fn step<T>(name: &str, rounds: usize, mut run: impl FnMut() -> T) -> T {
+    let (mut times, cpu, mut last) = (Vec::new(), processor_time(), None);
+    for _ in 0..rounds {
+        let t = Instant::now();
+        last = Some(run());
+        times.push(t.elapsed().as_secs_f64() * 1e3);
+    }
+    let cpu = (processor_time() - cpu) * 1e3 / rounds as f64;
+    times.sort_by(f64::total_cmp);
+    println!("  {name:<44} {:>9.1} ms, processor time {cpu:>7.0} ms", times[rounds / 2]);
+    last.unwrap()
+}
+
+fn stages(model: &str, file: &str) {
+    use gaudium::core::vision::MediaLimits;
+    use gaudium::vision::media::{inline_bytes, sample_frames, MediaItem, MediaRef, RequestMedia, VisionServe};
+    use gaudium::vision::preprocess::{prepare_image, prepare_video, resize_rgb};
+    let bytes = std::fs::read(file).expect("input file");
+    let video = gaudium::media::is_video_file(&bytes);
+    let url = format!("data:application/octet-stream;base64,{}", gaudium::base64::encode(&bytes));
+    let spec = gaudium::vision::VisionSpec::from_model_dir(std::path::Path::new(model)).expect("a model with vision");
+    let serve = VisionServe::new(spec, 4096, 65_536, MediaLimits::default()).expect("settings");
+    let vs = &serve.spec;
+    println!("{} with {}:", file.rsplit('/').next().unwrap(), model.rsplit('/').next().unwrap());
+    let refs = [if video { MediaRef::Animation(url.as_str().into()) } else { MediaRef::Image(url.as_str().into()) }];
+    step("base64", 3, || inline_bytes(&url, &serve.limits).expect("the file"));
+    let sized = step("sizes (base64 and headers with it)", 3, || RequestMedia::prepare(&refs, &serve, false).expect("sizes"));
+    if !video {
+        let img = step("decoding", 3, || gaudium::vision::decode::decode_image_with(&bytes, &gaudium::vision::decode::DecodeLimits { max_pixels: 64_000_000 }, vs.processor.alpha_rule()).expect("picture"));
+        let MediaItem::Image(p) = &sized.items[0] else { panic!("no picture") };
+        println!("  {}x{} -> {}x{}, {} patches, {} tokens", img.width, img.height, p.width, p.height, p.n_patches(), p.n_tokens());
+        step("resizing", 3, || resize_rgb(&img.data, img.width, img.height, p.width, p.height));
+        step("resizing and patches", 3, || prepare_image(&img, vs).expect("patches"));
+        step("everything", 3, || RequestMedia::prepare(&refs, &serve, true).expect("media"));
+        return;
+    }
+    let MediaItem::Video(v) = &sized.items[0] else { panic!("no video") };
+    let (w, h, groups) = (v.patches[0].width, v.patches[0].height, v.patches.len());
+    let tokens: usize = v.patches.iter().map(|p| p.n_tokens()).sum();
+    let track = step("reading the file's tables", 3, || demux_video(&bytes).expect("video track"));
+    let kept = sample_frames(track.samples.len(), track.fps.unwrap_or(30.0), &vs.video.expect("a model for videos")).expect("frames");
+    println!("  {:?} {}x{}, {} of {} frames -> {w}x{h}, {groups} tower inputs, {tokens} tokens", track.codec, track.width, track.height, kept.len(), track.samples.len());
+    let small = |i: gaudium::vision::RgbImage| Ok(resize_rgb(&i.data, i.width, i.height, w, h));
+    let soft = |some: &[usize]| MediaRuntime::decode_on_processor(true, &bytes, some, &Ok, &|| false).expect("frames");
+    step("decoding on the processor, with colours", 3, || MediaRuntime::decode_on_processor(true, &bytes, &kept, &|_| Ok(()), &|| false).expect("frames"));
+    let one = soft(&kept[..1]).remove(0);
+    let nv12 = vec![90u8; one.width * one.height * 3 / 2];
+    let colour = gaudium::media::Colour { matrix: gaudium::media::surface::YuvMatrix::Bt709, full: false };
+    step("  of it: the colours of one frame", 9, || gaudium::media::surface::nv12_to_rgb8(&nv12, one.width, one.height, one.width, colour).expect("colours"));
+    step("resizing one frame", 9, || small(one.clone()));
+    let resized = step("decoding and resizing as the server does", 3, || MediaRuntime::decode_on_processor(true, &bytes, &kept, &small, &|| false).expect("frames"));
+    let t = vs.temporal as usize;
+    let n = kept.len();
+    step("patches of all frames", 3, || prepare_video(&resized, w, h, (one.width, one.height), groups, |g, place| (g * t + place).min(n - 1), vs).expect("patches"));
+}
+
 /// Decodes damaged copies on the processor: each must end with pictures or a reason, never in a panic.
 fn soft_damage(file: &str, rounds: u64) {
     let (codec, packets) = packets(file);
@@ -345,6 +433,10 @@ fn both(file: &str) {
         ours.len(),
         theirs.len()
     );
+    drop(card);
+    if !same {
+        std::process::exit(1);
+    }
 }
 
 /// Every single changed bit of a small file.
@@ -468,6 +560,7 @@ fn main() {
         ["soft", file, pictures] => return soft(file, pictures),
         ["soft-write", file, out] => return soft_write(file, out),
         ["soft-track", file, out] => return soft_track(file, out),
+        ["stages", model, file] => return stages(model, file),
         ["soft-damage", file, rounds] => return soft_damage(file, rounds.parse().expect("a number")),
         ["flips", file, dir] => return flips(file, dir),
         ["fuzz", file, rounds, dir] => return fuzz(file, rounds.parse().expect("a number"), dir),

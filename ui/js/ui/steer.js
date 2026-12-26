@@ -203,7 +203,9 @@ export function WeightCard({ info, busy, error, onSet, onRefresh }) {
         <button class="btn" disabled=${locked || !info.name} onClick=${() => onSet(null)}>Undo</button>
         <button class="btn" disabled=${busy} onClick=${onRefresh}>Refresh</button>
       </div>
-      <div class="insight-note">Changes all requests until undo or unload. The model must be loaded and idle.</div>` : null}
+      <div class="insight-note">${busy && info.reload ? 'Loading the model with these weights…' : info.reload
+        ? 'Changes all requests until undo. The model is loaded again, which takes as long as any load, and forgets its kept prompts. It must be idle.'
+        : 'Changes all requests until undo or unload. The model must be loaded and idle.'}</div>` : null}
     ${error ? html`<div class="err" role="alert">${error}</div>` : null}
   </section>`;
 }

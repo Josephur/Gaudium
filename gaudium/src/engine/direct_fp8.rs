@@ -130,14 +130,18 @@ pub(crate) fn encode(values: impl Iterator<Item = f32>) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// What the name of a cast vector, and of a per-channel table, has in front of the name it is for.
+pub(crate) const CAST: &str = "#cast.";
+pub(crate) const TABLE: &str = "#table.";
+
 /// The Direct constant holding the cast vector of the scale tensor `cs`.
 pub(crate) fn cast_name(cs: &str) -> String {
-    format!("#cast.{cs}")
+    format!("{CAST}{cs}")
 }
 
 /// The Direct constant holding the per-channel table of FP8 weight `w`.
 pub(crate) fn table_name(w: &str) -> String {
-    format!("#table.{w}")
+    format!("{TABLE}{w}")
 }
 
 /// The scale tensor or weight a Direct constant derives from.

@@ -114,7 +114,7 @@ pub fn parse_kv_cache(s: &str) -> Option<(KvDtype, Option<bool>)> {
 /// Refuses `--kv-cache bf16-fp8` on an engine without that pair of formats.
 pub fn check_values(fp8_values: Option<bool>, engine: &str) -> Result<(), String> {
     match fp8_values {
-        Some(true) => Err(format!("--kv-cache bf16-fp8 is for Qwen3, Qwen3.6, Qwen3.8 and Muse Glimmer models on the Direct engine, not for {engine}")),
+        Some(true) => Err(format!("--kv-cache bf16-fp8 is for Qwen3, Qwen3.6, Qwen3.8, Qwen4 and Muse Glimmer models on the Direct engine, not for {engine}")),
         _ => Ok(()),
     }
 }

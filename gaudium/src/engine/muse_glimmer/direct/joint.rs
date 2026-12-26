@@ -549,7 +549,7 @@ impl Drafts {
     /// Lane `lane` takes a request that drafts with `widths`.
     pub(super) fn begins(&mut self, lane: usize, widths: &[u64]) {
         (self.lanes[lane], self.rows[lane]) = (Drafting::of(widths), None);
-        self.pace.begins(lane);
+        self.pace.begins(lane, widths);
     }
 
     /// Lane `lane` has no request.

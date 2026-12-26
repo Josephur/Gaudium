@@ -30,7 +30,8 @@ pub(crate) const SETUP: u64 = 4096 + 2 * ((512 << 10) + ROUTE_ARENA);
 /// stays off for every model until a measurement on that model shows a gain.
 // TODO(rusty-bends-overhaul): no program of an engine is prepared while a routed session still has
 // the SDK's own setup.
-pub(crate) fn opened(mut s: DagSession) -> Result<DagSession> {
+pub(crate) fn opened(s: DagSession) -> Result<DagSession> {
+    let mut s = crate::engine::direct_hbm::on_its_card(s)?;
     s.set_compact_setup_policy(setup(s.compact_setup_policy()))?;
     Ok(s)
 }

@@ -26,7 +26,7 @@ pub use hvldec::{
     HvldecSessionOptions,
 };
 pub use mp4::{demux_mp4_video, Mp4Error, Mp4ParameterSets, Mp4Sample, Mp4VideoTrack};
-pub use probe::{probe_hw_media, probe_hw_media_at, HwMediaProbe, ACCEL_CONTROL_PATH};
+pub use probe::{probe_hw_media, probe_hw_media_at, HwMediaProbe};
 pub use surface::{
     plan_vdec_in_hbm_ledger, record_vdec_in_hbm_ledger, Colour, record_vdec_in_mem_report,
     HostMappedBuffer, MediaDirection, MediaSurface, MediaSurfaceSpec, PixelFormat,
@@ -312,7 +312,7 @@ impl MediaRuntime {
         slot_capacity: u64,
     ) -> Result<Self, String> {
         let allow_hw = mode_allows_hw(cfg.mode);
-        let probe = if allow_hw { probe_hw_media() } else { None };
+        let probe = if allow_hw { probe_hw_media()? } else { None };
         let hw_api = if allow_hw && cfg.library {
             HvldecApi::load().map(Arc::new)
         } else {

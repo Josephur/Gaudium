@@ -15,7 +15,6 @@
 //! Activation scales come from the model's table (`L<l>_{h, core, h2, m}`,
 //! [`super::fp8_graph::ActCalibrator`]); [`layer_table`] writes the factors into the `[64] f32`
 //! table (slots [`sidx`]) that the FP8 producer kernels read.
-use super::direct_load::packing::in_memory;
 use super::fp8_pack::{amax_bf16, encode_bf16};
 use crate::fp8::{cache_map_fp8, cache_scales, cache_store_fp8, e4m3_to_f32, weight_scale_quotient, FP8_MAX};
 use crate::checkpoint_id::{describe, hash_checkpoint};
@@ -277,11 +276,16 @@ pub(crate) fn cached(cache: Option<&Path>, name: &str, n: u64, k: u64) -> bool {
     cache.is_some_and(|dir| matches!(cache_scales(dir, &format!("{name}_onescale"), n as usize, k as usize), Ok(Some(_))))
 }
 
-/// The host memory a load takes while it converts the matrices `all`, `(name, n, k)`, that `cache` does not
-/// hold and sends them with `threads` threads ([`in_memory`]). One from the cache is a mapped file.
+/// The matrices of `all`, `(name, n, k)`, that a load converts, for [`in_memory`]: those `cache` does not
+/// hold. One from the cache is a mapped file. `coded`: the checkpoint holds them in FP8 of its own scales,
+/// and each is BF16 while it is converted ([`fp8_pack::matrix_bf16`]).
 // TODO(rusty-bends-overhaul): never below the codes that are alive at one moment.
-pub(crate) fn conversion<'a>(cache: Option<&Path>, all: impl Iterator<Item = (Cow<'a, str>, u64, u64)>, threads: usize) -> u64 {
-    in_memory(all.filter(|(name, n, k)| !cached(cache, name, *n, *k)).map(|(_, n, k)| [n * k, 0]), threads)
+pub(crate) fn conversion<'c, N, I>(cache: Option<&'c Path>, all: I, coded: bool) -> impl Iterator<Item = [u64; 2]> + use<'c, N, I>
+where
+    N: AsRef<str>,
+    I: Iterator<Item = (N, u64, u64)>,
+{
+    all.filter(move |(name, n, k)| !cached(cache, name.as_ref(), *n, *k)).map(move |(_, n, k)| [n * k, if coded { 2 * n * k } else { 0 }])
 }
 
 /// `kb` when every dequantising scale is the same normal `2^-kb`.
@@ -377,6 +381,33 @@ pub(crate) fn value_exponent(codes: &[u8], gain: &[f32], ka: i32) -> Result<i32,
     Ok(pow2_exponent(top as f32))
 }
 
+/// [`value_exponent`] of the values of BF16 `weights`, `[n, k]`, whose input is the mean over streams of
+/// a normed vector times the gains of its stream, `gains` with `k` factors each. It holds for the weights
+/// and the input as they are and rounded to FP8: each is then at most a sixteenth larger.
+// TODO(rusty-bends-overhaul): for every input of RMS <= 1 a stream, |V| * 2^vs <= FP8_MAX (no saturation).
+pub(crate) fn bound_exponent(weights: &[f32], gains: &[&[f32]]) -> Result<i32, String> {
+    let k = gains.first().map_or(0, |g| g.len());
+    if k == 0 || weights.is_empty() || !weights.len().is_multiple_of(k) || gains.iter().any(|g| g.len() != k) {
+        return Err(format!("{} value weights are not rows of {k}", weights.len()));
+    }
+    let grow = 1.0625f64 * 1.0625 * 1.02;
+    let mut top = 0f64;
+    for row in weights.chunks_exact(k) {
+        let length = |g: &[f32]| row.iter().zip(g).map(|(w, g)| (f64::from(*w) * f64::from(*g)).powi(2)).sum::<f64>().sqrt();
+        let mean = gains.iter().map(|g| length(g)).sum::<f64>() / gains.len() as f64;
+        // (`max` drops a NaN)
+        if !mean.is_finite() {
+            return Err("a value weight or its norm is not finite".into());
+        }
+        top = top.max(mean);
+    }
+    let top = top * (k as f64).sqrt() * grow;
+    if !top.is_finite() {
+        return Err("a value weight or its norm is not finite".into());
+    }
+    Ok(pow2_exponent(top as f32))
+}
+
 /// Has the layer of `table` ([`layer_table`]) store its values as FP8 `V * 2^vs`. The attention
 /// output is then twice the stored value (the FP8 softmax reports half the sum of its weights), so
 /// the cast of the `o_proj` input takes both factors out.
@@ -418,6 +449,26 @@ mod tests {
         }
         assert!(value_exponent(&codes[1..], &gain, 0).is_err());
         assert!(value_exponent(&codes, &vec![f32::NAN; k], 0).is_err());
+    }
+
+    #[test]
+    fn no_streams_a_norm_can_give_pass_the_bound_of_their_values() {
+        let (n, k) = (6usize, 256usize);
+        let w: Vec<f32> = (0..n * k).map(|i| ((i * 7919) as f32 * 0.013).sin() * 0.02 * (1 + i / k) as f32).collect();
+        let gains: Vec<Vec<f32>> = (0..4).map(|s| (0..k).map(|i| if (i + s) % 91 == 0 { -5.0 } else { 0.3 + ((i * s) % 5) as f32 * 0.2 }).collect()).collect();
+        let gains: Vec<&[f32]> = gains.iter().map(Vec::as_slice).collect();
+        let vs = bound_exponent(&w, &gains).unwrap();
+        // every stream parallel to the row under its gains, all gates open: the largest value there is
+        let top = w.chunks_exact(k).map(|row| {
+            gains.iter().map(|g| {
+                let dir: Vec<f32> = row.iter().zip(*g).map(|(w, g)| w * g).collect();
+                let rms = (dir.iter().map(|x| x * x).sum::<f32>() / k as f32).sqrt();
+                dir.iter().map(|d| d * d / rms).sum::<f32>()
+            }).sum::<f32>() / 4.0
+        }).fold(0f32, f32::max);
+        assert!(top * 1.0625 * 1.0625 * 2f32.powi(vs) <= FP8_MAX && top * 2f32.powi(vs) > FP8_MAX / 4.0, "{top} {vs}");
+        assert!(bound_exponent(&w[1..], &gains).is_err());
+        assert!(bound_exponent(&w, &[&vec![f32::NAN; k]]).is_err() && bound_exponent(&w, &[]).is_err());
     }
 
     #[test]

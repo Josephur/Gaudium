@@ -233,8 +233,8 @@ mod tests {
             let spec = spec(fp8);
             let rows = widest(lanes, drafter.is_some()).unwrap();
             let taps = DirectPlan::planned_lanes(tap_model(&spec), ctx, Watching { count: lanes, rows }, true, true, true).unwrap();
-            let (widths, plan, memory) = plans(&spec, lanes, ctx, false, 1, drafter, Some(&taps), None, false).unwrap();
-            let (_, _, without) = plans(&spec, lanes, ctx, false, 1, drafter, None, None, false).unwrap();
+            let (widths, plan, memory) = super::super::tests::plans(&spec, lanes, ctx, false, 1, drafter, Some(&taps), None, false).unwrap();
+            let (_, _, without) = super::super::tests::plans(&spec, lanes, ctx, false, 1, drafter, None, None, false).unwrap();
             let nic = |m: &Memory| m.report.part_bytes("NIC");
             assert_eq!((nic(&memory), nic(&without)), (taps.hbm_bytes(), 0), "the plan counts the readers, and none where there are none");
             let one = &widths[0].layout;

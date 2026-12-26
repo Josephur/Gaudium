@@ -109,13 +109,19 @@ Keep activation and weight edits in separate files. The two flags can be used to
 }
 ```
 
-Gemma 4 accepts the text decoder's actual BF16 Safetensors names, with or without its
-checkpoint prefix. This includes the tied `embed_tokens.weight` (both input and output),
-`norm.weight`, per-layer projections and the norms and scalars the decoder loads.
-Layer numbers are zero-based and `{first..last}` includes both ends. Every selected weight
-must exist in the plan. For example, some layers share keys and have no key matrix of
-their own. Generated constants, vision, audio, drafters, other families, GGUF, prequantised
-checkpoints, calibration and recipe-only runs are outside this mode.
+A Direct model of any family takes the names of its own checkpoint, with or without the
+checkpoint's prefix, in every format it is served in. A tensor must be stored as BF16: the
+matrices of a prequantised FP8 checkpoint are refused, its BF16 tensors are not. GGUF files
+are refused. On the graph engine only Gemma 4 BF16 checkpoints can be edited, and there
+only tensors of the text decoder's plan.
+
+Names include `embed_tokens.weight` (both input and output where the checkpoint ties
+them), `norm.weight` and everything under `layers.N.`. Layer numbers are zero-based and
+`{first..last}` includes both ends. Every name must exist in the checkpoint, or the server
+does not start. A tensor of three or more dimensions is a stack of matrices, for example
+the experts of a layer. An operation applies to each of them, or to those in the half-open
+interval `"stack":[first,end]`. Drafters, calibration and recipe-only runs are outside
+this mode.
 
 `rows` and `cols` are optional zero-based half-open intervals in checkpoint order.
 A vector has one column. In the table, the slice W has n rows and m columns and
@@ -144,6 +150,22 @@ bypasses both reads and writes of their disk cache. Reuse of FP8 activation cali
 does not guarantee accuracy after editing. Check quality on the intended workload.
 Weight values do not change graph structure, device allocations or recipe keys.
 
+### What a Direct load does
+
+A Direct load reads a folder of its own, `gaudium-edited-<process>-<n>`, in `--cache-dir`
+or, without one, in the temporary folder (`TMPDIR`). It holds links to the checkpoint's files
+and one new file with the edited tensors, so choose a fast drive with room for them. Before anything is written, the size of those tensors
+is compared with the free disk space, and 1 GiB has to stay free. Editing one matrix writes one
+matrix. Editing the experts of every layer writes most of the checkpoint again.
+
+The folder goes when the engine closes, when the load fails and when another selection
+replaces it. One that a crash left behind goes when the next server or edited load with the
+same `--cache-dir` starts. A folder in use by another process stays.
+
+Converted FP8 and compressed weights of an edited load are not kept on disk, so it converts
+them at every load and takes longer. Saved prompts of an edited checkpoint are kept apart
+from those of the original. Automatic mind-reader calibration measures the unedited model.
+
 ## Live weight patches
 
 Register trusted files before `--serve`. For example, the following model can switch
@@ -154,9 +176,29 @@ gaudium --allow-runtime-patch small=first.json --allow-runtime-patch small=secon
 ```
 
 An unqualified set of files is the default. A named model's own set replaces the default.
-Duplicate names within a set fail startup. Live edits require BF16 Gemma 4 inference.
-They need no firmware. The model loads with its base weights, including any
-`--weight-patch` edits. The server validates all live files against the plan and keeps
+Duplicate names within a set fail startup. The model loads with its base weights, including
+any `--weight-patch` edits. No firmware is needed. Direct models of every family and
+format take live patches, and so do BF16 Gemma 4 models on the graph engine. The two do it
+differently.
+
+**A live switch of a Direct model is a reload.** The server writes the new
+[folder](#what-a-direct-load-does), closes the engine and loads the model with it. That
+takes as long as any load of the model, and **the prompts kept for the conversations are dropped**: the next
+turn of each one is read from its beginning. The answer to the admin call comes when the model is
+ready. Edits in place on the card are not built. Each family keeps its weights in a layout of
+its own and derives others from them (head norms, copies in SRAM, expert banks, FP8 scales), and the
+kept prompts were computed with the old weights.
+
+* While a request runs, the switch is refused with HTTP 409. No reply is cut off.
+* A patch the checkpoint does not take, or one without disk space, is refused with HTTP 400
+  before the resident engine is touched.
+* When the load with the new weights fails, the model is loaded with its former ones again
+  and the call returns HTTP 500 with the reason.
+* The selection stays with the model until it is changed or the server ends, also when the model
+  is parked or replaced by another one in between.
+* Undo loads the original checkpoint. Replies are those of a server that never had an edit.
+
+**The graph engine** exchanges the weights in place. It validates all live files against the plan and keeps
 one host snapshot per affected tensor, up to 2 GiB of original BF16 data per load.
 Allow additional space for the replacement images and packing scratch.
 
@@ -176,17 +218,17 @@ starts from the base. Switch by sending a different registered name. To undo, se
 `{"model":"small","weights":{"name":null}}` or set the active strength to zero.
 The endpoint accepts no paths or tensor data. The response and `/props` include
 `weight_patch` with `loaded` (the startup patch name or null), `available` (registered
-names), `resident`, `name` (the active live patch or null) and `strength`. Unloading
-the model discards the live change.
+names), `reload` (whether a change loads the model again), `resident`, `name` (the active live patch or null) and `strength`. On the graph
+engine, unloading the model discards the live change.
 
 A busy or nonresident model returns HTTP 409. Send a request to load it and retry
-when idle. Invalid selections return 400. The server holds exclusive access to the
+when idle. Invalid selections return 400. On the graph engine the server holds exclusive access to the
 resident engine, builds the entire replacement in host memory and drains all streams
 before uploading. It reads each image back in full and compares the bytes, including
 on undo. A device error discards the engine before it can serve another request.
 No edited weights are written to disk and the patch allocates no new HBM.
 
-### Live measurements
+### Live measurements on the graph engine
 
 On the same card and workload as the [load test](#load-time-measurements), two
 registered patches raised the loaded server's host RSS from 827 to 1,030 MiB.

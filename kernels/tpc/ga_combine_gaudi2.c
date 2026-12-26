@@ -1,6 +1,6 @@
 // gaudium_ga_combine: merge the per-chunk partial outputs of a Gemma 4 attention core. The arithmetic of
-// gaudium_attn_combine for heads of any width the family has; built per head width (-DGA_NV2 = f32 vectors per head row: 4 = 256
-// channels, 8 = 512), because the accumulators live in registers.
+// gaudium_attn_combine for heads of any width the family has; built per head width (-DGA_NV2 = f32 vectors per head row: 2 = 128
+// channels, 4 = 256, 8 = 512), because the accumulators live in registers.
 //  in0 ao_part f32 {64 GA_NV2, R, B}  unnormalised partial outputs, B = G nch, CHUNK-MAJOR b = ch G + g
 //  in1 stats   f32 {64, 2, R, B}      per (row, chunk) max m and sum s, 64 equal lanes each
 //  out0 ao     f32 {64 GA_NV2, R, G}: ao[:, r, g] = sum_ch w_ch ao_part[:, r, ch G + g] / sum_ch w_ch s_ch,  w_ch = exp(m_ch - max_ch m_ch)
@@ -79,9 +79,12 @@ void main(tensor ao_part, tensor stats, tensor ao, int nch)
                 S = S + w * s;
                 int5 ac = {0, row, FIRST_HALF(b), 0, 0};
                 o0 = o0 + w * v_f32_ld_tnsr_b(ac, ao_part); ac[0] = 64;
-                o1 = o1 + w * v_f32_ld_tnsr_b(ac, ao_part); ac[0] = 128;
+                o1 = o1 + w * v_f32_ld_tnsr_b(ac, ao_part);
+#if GA_NV2 >= 4
+                ac[0] = 128;
                 o2 = o2 + w * v_f32_ld_tnsr_b(ac, ao_part); ac[0] = 192;
                 o3 = o3 + w * v_f32_ld_tnsr_b(ac, ao_part);
+#endif
 #if GA_NV2 == 8
                 SECOND_HALF ac[0] = LO; o4 = o4 + w * v_f32_ld_tnsr_b(ac, ao_part); ac[0] = LO + 64;
                 o5 = o5 + w * v_f32_ld_tnsr_b(ac, ao_part); ac[0] = LO + 128;
@@ -97,7 +100,10 @@ void main(tensor ao_part, tensor stats, tensor ao, int nch)
             OUT4(2, o4, o5, o6, o7)
 #endif
 #elif defined(CORE)
-            OUT2(0, o0, o1) OUT2(1, o2, o3)
+            OUT2(0, o0, o1)
+#if GA_NV2 >= 4
+            OUT2(1, o2, o3)
+#endif
 #if GA_NV2 == 8
             OUT2(2, o4, o5) OUT2(3, o6, o7)
 #endif

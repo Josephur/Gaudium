@@ -507,7 +507,7 @@ impl<'a> StSource<'a> {
     pub fn new(store: &'a SafetensorsStore) -> Self {
         Self {
             store,
-            prefix: "model.llm.",
+            prefix: crate::model_spec::INKLING2_PREFIX,
             amax_bf16: false,
         }
     }

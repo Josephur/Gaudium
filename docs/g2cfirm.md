@@ -9,7 +9,7 @@ Keep the installed images in place.
 | --- | --- | --- |
 | Ordinary `--serve` and `--generate` | Wave MME or MME passthrough, with the existing scheduler and optional Gaudium NIC firmware | Normal model loading, drafting, concurrent requests and server features |
 | `--generate --q3-direct` and `--serve --q3-direct` | Direct-SCAL with the stock compute profile and optional Gaudium NIC firmware | Qwen3.8-27B, BF16 or FP8 (and Qwen3-8B, BF16 or FP8, and Qwen3.6-35B-A3B, BF16 or FP8 with BF16 K/V, or FP8 values with `--kv-cache bf16-fp8`, text and images on 1, 2, 3 (BF16 weights only), 4 or 8 lanes at K=0, or on 1, 2, 4 or 8 with DFlash2), K=0, DSpine, DFlash2 or a DFusion seed, a context that is a multiple of 4096 up to 262144 and on-card or host vision on one lane. `--serve` also runs several lanes (`--parallel`), up to 64 at K=0 and up to 8 with DSpine or DFlash2, on Qwen3.8-27B and Qwen3.6-35B-A3B with images and videos (the latter drafts with DFlash2 alone, on 2, 4 or 8 lanes) |
-| `--generate --q4-direct` and `--serve --q4-direct` | Direct-SCAL with Compact MME or G2R1. Block verification uses Reports and the token plan. | Qwen4-35B-A3B in BF16, or converted with `--precision fp8`, `fp8-wo-bf16` or `hybrid-moe-fp8`, or its FP8 release, with DFlash2, a DFusion seed or no drafter (K=0), up to 1048576 positions on one lane. `--serve` also runs 2 to 64 lanes in the same formats (`--parallel`), with DFlash2 or without a drafter. One lane and several take text, images and videos (on-card or host vision). Captures and other plans read one row a step in BF16 at 4096 text positions. |
+| `--generate --q4-direct` and `--serve --q4-direct` | Direct-SCAL with Compact MME or G2R1. Block verification uses Reports and the token plan. | Qwen4-35B-A3B in BF16, or converted with `--precision fp8` (the experts) or `fp8-all`, or its FP8 release, with DFlash2, a DFusion seed or no drafter (K=0), up to 1048576 positions on one lane. `--serve` also runs 2 to 64 lanes in the same formats (`--parallel`), with DFlash2 or without a drafter. One lane and several take text, images and videos (on-card or host vision). Captures and other plans read one row a step in BF16 at 4096 text positions. |
 | `--generate --mg-direct` and `--serve --mg-direct` | Direct-SCAL with the stock compute profile | BF16 (or `--precision fp8` dense-weight) Muse-Glimmer-1.5-30B, K=0, matching assistant or DFusion seed, up to 1048576 positions and on-card or host vision on one lane. `--serve` also runs 2 to 64 lanes (`--parallel`) of text, images and videos at K=0, and up to 16 with the assistant |
 | `--q4-v5-experts` and `--q4-v5-readout` | V5 owner with a separate scheduler, MME, TPC and eDMA image set | Numerical qualification of the eight-expert group and full output head from private captures |
 
@@ -535,31 +535,29 @@ matching BF16 DFlash2 checkpoint. To offer both paths, give the second
 model its own ID and repeat the per-ID options and `--q4-direct-model`.
 Only the ID with the draft checkpoint uses DFlash2.
 
-This ID also takes `--precision q4-direct=fp8`, `fp8-wo-bf16` or
-`hybrid-moe-fp8` with `--fp8-cache q4-direct=<dir>` for the converted
-codes. Full FP8 also needs `--fp8-act q4-direct=<table>`, the activation
-scales that `gaudium --fp8-calibrate ... --q4-direct <H6>` measures. A table
-of the graph engine serves too. Full FP8 converts the dense projections and
-the routed experts, `fp8-wo-bf16` the same without the output matrix of the
-attention, the hybrid form the experts only. K/V, recurrent state,
-the prediction head and the drafter stay BF16. All three run on one lane or
-several, and the table can [keep single matrices in BF16](quality.md).
+This ID also takes `--precision q4-direct=fp8` or `fp8-all`, with
+`--fp8-cache q4-direct=<dir>` for the converted codes. For Qwen4 `fp8` converts
+the routed experts only and needs no table (`hybrid-moe-fp8` is another name
+for it). `fp8-all` converts the dense projections too and needs
+`--fp8-act q4-direct=<table>`, the activation scales that
+`gaudium --fp8-calibrate ... --q4-direct <H6>` measures. A table of the graph
+engine serves too. K/V, recurrent state, the prediction head and the drafter
+stay BF16. Both run on one lane or several, and the table can
+[keep single matrices in BF16](quality.md).
 
 `MODEL` may also be the FP8 release of the model, Qwen4-35B-A3B-FP8. It has
 the routed experts and the n-gram table in FP8 and everything else in BF16.
 Its experts run in FP8 by default, without `--precision` or a table.
-`--precision q4-direct=bf16` turns them into BF16 while loading, `fp8` also
-converts the dense projections and needs the activation table. The
+`--precision q4-direct=bf16` turns them into BF16 while loading, `fp8-all`
+also converts the dense projections and needs the activation table. The
 [release compared with BF16](measurements/qwen4-direct-token/precision.md#the-fp8-release-of-the-model)
 passes the same quality bars.
 
-BF16 is the default. Neither FP8 form lost anything measurable on 120 tasks
-with one right answer or in finding passkeys, but replies differ from
-BF16's. The hybrid form stays closer to them: it picks another next token at
-5.9 % of the positions, full FP8 at 7.6 %. Full FP8 is the faster one: it
-reads prompts 10 to 17 % faster than BF16, the hybrid form 2 to 8 %, and it
-needs 1.24 GiB less than the hybrid form. See the
-[measurements](measurements/qwen4-direct-token/precision.md#fp8-on-a-larger-sample).
+BF16 is the default. Neither FP8 form loses anything measurable on 1,910
+published tasks, but replies differ from BF16's. `fp8` stays closer to them: it
+picks another next token at 6.1 % of the positions, `fp8-all` at 7.2 %. It takes
+30.1 GiB less card memory than BF16, `fp8-all` 33.4 GiB less. See the
+[measurements](measurements/qwen4-direct-token/precision.md#fp8-on-1910-published-tasks).
 
 It also takes images and larger
 contexts in multiples of 4096. `--model-vision q4-direct=4096` encodes

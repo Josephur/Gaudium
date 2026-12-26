@@ -22,7 +22,7 @@ use super::image::Placed;
 use super::kernels::{Bind, Kernels, Sight};
 use super::media::Media;
 use super::plan::{Acts, LaneLayout, Layout, Round, Seat, CHUNK, LINE, STEP_ROWS, TILE};
-use super::draft::Steps;
+use super::draft::{Maker, Steps, Widths};
 use super::program::{chunks_of, coarse, Emit, Prog};
 use super::reuse::{self, rows, INTERVAL};
 use super::runtime::{set, Prepare, Resident, Result};
@@ -34,6 +34,7 @@ use crate::engine::direct_host::{self, Copies, HostSide};
 use crate::engine::direct_lane_drafts::{line, round_reply, round_words, Drafting};
 use crate::engine::direct_lanes::{Ask, LaneEngine, LaneLoop, LanePace, LaneStage, Refused, StagePairs, Stride, Verified, Way};
 use crate::engine::direct_owner::{self, Owner};
+use crate::engine::direct_state::PromptState;
 use crate::engine::direct_spare::{ByWidth, LeftOut};
 use crate::engine::insight::direct::lanes::{LaneEvent, StepPlanes};
 use crate::engine::lane_reuse::{Kept, Shelves};
@@ -50,7 +51,7 @@ use std::time::{Duration, Instant};
 pub(super) fn prepare_stage(session: &mut DagSession, layout: &Layout, l: &LaneLayout, within: [Span; 2]) -> Result<LaneStage> {
     let kept: Vec<Vec<(Span, Span)>> = l.kept.iter().map(|&k| vec![(layout.rings, k)]).collect();
     let before = session.free_command_pages();
-    let stage = LaneStage::prepare(session, l.seats.len(), l.shelves.len(), CHUNK as usize, |place| match l.seats.get(place) {
+    let stage = LaneStage::prepare(session, l.seats.len(), (l.shelves.len(), 1), CHUNK as usize, |place| match l.seats.get(place) {
         Some(seat) => stage_pairs(layout, seat, within),
         None => shelf_pairs(layout, &l.shelves[place - l.seats.len()], within),
     }, &kept)?;
@@ -60,9 +61,10 @@ pub(super) fn prepare_stage(session: &mut DagSession, layout: &Layout, l: &LaneL
 
 /// The programs of a step the lanes share.
 pub(super) struct Shared<P> {
-    /// By pass, what runs for all lanes, in order: one more than the global layers, which run between
-    /// them. A step of the target is one pass, the drafter makes one a draft.
-    body: Vec<Vec<P>>,
+    /// By pass, what runs for all lanes, in order: one part more than the global layers, which run between
+    /// them, each of one or several programs. A step of the target is one pass, the drafter makes one a
+    /// draft.
+    body: Vec<Vec<Vec<P>>>,
     /// By global layer, then by lane, the attention over the lane's own cache, by chunk count.
     seats: Vec<Vec<ByWidth<P>>>,
 }
@@ -142,13 +144,13 @@ impl<P> LanePrograms<P> {
 
     /// The draft counts that some lane has programs for, of those `asked` for.
     fn drafts(&self, asked: &[u64]) -> Vec<u64> {
-        asked.iter().copied().filter(|k| self.alone.iter().any(|s| s.drafts().contains(k))).collect()
+        asked.iter().copied().filter(|k| self.alone.iter().any(|s| s.drafts(Maker::Own).contains(k))).collect()
     }
 }
 
 impl<P> Shared<P> {
     fn all(self) -> impl Iterator<Item = P> {
-        self.body.into_iter().flatten().chain(self.seats.into_iter().flatten().flat_map(ByWidth::into_values))
+        self.body.into_iter().flatten().flatten().chain(self.seats.into_iter().flatten().flat_map(ByWidth::into_values))
     }
 
     /// Whether a lane has programs up to position `pos`.
@@ -163,7 +165,7 @@ impl<P> Shared<P> {
     fn step(&self, at: &[Option<u32>]) -> Result<Vec<&P>> {
         let mut seq = Vec::with_capacity(self.body.len() * (self.seats.len() * (at.len() + 1) + 1));
         for (i, body) in self.body.iter().flat_map(|pass| pass.iter().enumerate()) {
-            seq.push(body);
+            seq.extend(body);
             for (seat, pos) in self.seats.get(i).into_iter().flatten().zip(at) {
                 if let Some(pos) = pos {
                     seq.push(seat.serving(chunks_of(*pos)).ok_or("a lane past the widest programs")?.1);
@@ -188,6 +190,9 @@ struct Pass<'a> {
     out: Span,
 }
 
+/// The most operations of a program.
+const MAX_OPERATIONS: usize = 4096;
+
 type Edge<'f> = &'f dyn Fn(u32, &mut Prog, Bind<'_, '_>) -> Result<()>;
 
 impl Pass<'_> {
@@ -207,25 +212,41 @@ impl Pass<'_> {
         self.all.post(p, b, layer, &self.step[layer], next, self.rows())
     }
 
-    /// Body program `i`: from global layer `i - 1` on (the first layer's input before the first) to the
-    /// queries of global layer `i`, or to the last layer's output.
+    /// The layers of each program of the bodies, by the global layer behind it. A body has several where
+    /// its layers take more operations than a program holds.
+    // TODO(rusty-bends-overhaul): the programs of a body hold its layers once, in order, and none of them
+    // more than MAX_OPERATIONS operations.
+    fn parts(&self, globals: &[usize]) -> Vec<Vec<std::ops::Range<usize>>> {
+        let (lanes, nkv) = (self.seats.len(), self.all.m.d.heads(false).0 as usize);
+        // per lane the front end, the scores and values of each head, the weights and their merge; the rest
+        // of a layer's operations hold all rows, in a few blocks. The ends of a pass have some per row.
+        let (layer, ends) = (lanes * (2 * nkv + 3) + 32, 6 * self.rows() as usize + 64);
+        let most = (MAX_OPERATIONS.saturating_sub(ends) / layer).max(1);
+        (0..=globals.len()).map(|i| {
+            let first = i.checked_sub(1).map_or(0, |g| globals[g] + 1);
+            let end = globals.get(i).copied().unwrap_or(self.step.len());
+            if first == end {
+                return vec![first..end];
+            }
+            (first..end).step_by(most).map(|at| at..(at + most).min(end)).collect()
+        }).collect()
+    }
+
+    /// Program `part` of body `i`, which holds what lies between global layers `i - 1` and `i`: the rest of
+    /// the first (the first layer's input before the first), the sliding layers `layers`, and the queries of
+    /// the second, or the last layer's output.
     // TODO(rusty-bends-overhaul): the bodies and the global layers between them run every layer once, in
     // order.
-    fn body(&self, globals: &[usize], i: usize, p: &mut Prog, b: Bind<'_, '_>) -> Result<()> {
-        let first = match i.checked_sub(1).map(|g| globals[g]) {
-            Some(g) => {
-                self.rest(p, b, g)?;
-                g + 1
-            }
-            None => 0,
-        };
-        let next = globals.get(i).copied();
-        for layer in first..next.unwrap_or(self.step.len()) {
+    fn body(&self, globals: &[usize], i: usize, layers: std::ops::Range<usize>, [first, last]: [bool; 2], p: &mut Prog, b: Bind<'_, '_>) -> Result<()> {
+        if let Some(g) = i.checked_sub(1).filter(|_| first) {
+            self.rest(p, b, globals[g])?;
+        }
+        for layer in layers {
             self.queries(p, b, layer)?;
             self.seats.iter().zip(self.acts).try_for_each(|(e, a)| e.ring(p, b, layer, &a[layer], self.each))?;
             self.rest(p, b, layer)?;
         }
-        next.map_or(Ok(()), |g| self.queries(p, b, g))
+        globals.get(i).filter(|_| last).map_or(Ok(()), |&g| self.queries(p, b, g))
     }
 
     /// Makes `passes` passes with `ends` before and behind their layers; `spare` ones whole or not at
@@ -234,18 +255,25 @@ impl Pass<'_> {
     fn make<M: Prepare>(&self, what: &str, passes: u32, ends: [Edge<'_>; 2], m: &mut M, spare: bool) -> Result<Option<Shared<M::P>>> {
         let d = &self.all.m.d;
         let globals: Vec<usize> = (0..d.n_layers).filter(|&x| d.is_global(x)).collect();
-        let (lanes, rows, parts) = (self.seats.len(), self.each, globals.len() + 1);
-        let bodies = set(m, spare, passes as usize * parts, |i| format!("{what} {} of {lanes} lanes, {rows} rows each, part {}", i / parts, i % parts), |i, p, b| {
-            let (pass, i) = ((i / parts) as u32, i % parts);
-            if i == 0 {
+        let (lanes, rows, parts) = (self.seats.len(), self.each, self.parts(&globals));
+        // (which body, which of its programs)
+        let of: Vec<(usize, usize)> = parts.iter().enumerate().flat_map(|(i, v)| (0..v.len()).map(move |j| (i, j))).collect();
+        let bodies = set(m, spare, passes as usize * of.len(), |n| {
+            let (i, j) = of[n % of.len()];
+            let more = if parts[i].len() > 1 { format!(", layers {:?}", parts[i][j]) } else { String::new() };
+            format!("{what} {} of {lanes} lanes, {rows} rows each, part {i}{more}", n / of.len())
+        }, |n, p, b| {
+            let (pass, (i, j)) = ((n / of.len()) as u32, of[n % of.len()]);
+            let edge = [j == 0, j + 1 == parts[i].len()];
+            if i == 0 && edge[0] {
                 ends[0](pass, p, b)?;
             }
-            self.body(&globals, i, p, b)?;
-            if i + 1 == parts { ends[1](pass, p, b) } else { Ok(()) }
+            self.body(&globals, i, parts[i][j].clone(), edge, p, b)?;
+            if i + 1 == parts.len() && edge[1] { ends[1](pass, p, b) } else { Ok(()) }
         })?;
         let Some(bodies) = bodies else { return Ok(None) };
-        let mut body: Vec<Vec<M::P>> = (0..passes).map(|_| vec![]).collect();
-        bodies.into_iter().enumerate().for_each(|(i, x)| body[i / parts].push(x));
+        let mut body: Vec<Vec<Vec<M::P>>> = (0..passes).map(|_| parts.iter().map(|_| vec![]).collect()).collect();
+        bodies.into_iter().enumerate().for_each(|(n, x)| body[n / of.len()][of[n % of.len()].0].push(x));
         let mut made = Shared { body, seats: globals.iter().map(|_| self.seats.iter().map(|_| ByWidth::default()).collect()).collect() };
         for (&g, of) in globals.iter().zip(0..) {
             for (lane, (e, a)) in self.seats.iter().zip(self.acts).enumerate() {
@@ -270,7 +298,7 @@ impl Pass<'_> {
 pub(super) fn programs<M: Prepare>(
     k: &Kernels<'_>,
     l: &LaneLayout,
-    ks: Option<&[u32]>,
+    ks: Option<&Widths>,
     steer: Option<&crate::engine::direct_steer::SteerKernel<'_>>,
     m: &mut M,
 ) -> Result<LanePrograms<M::P>> {
@@ -312,28 +340,15 @@ fn drafts<M: Prepare>(k: &Kernels<'_>, l: &LaneLayout, r: &Round, m: &mut M) -> 
 
 /// What moves between the staging `one` and a lane: the rings whole, the global caches by chunks.
 /// `within`: the allocations of the two.
-// TODO(rusty-bends-overhaul): the pairs hold every cache of the layout once, and chunk `c` holds the
-// rows `c * CHUNK..(c + 1) * CHUNK` of each global one.
 fn stage_pairs(one: &Layout, seat: &Seat, within: [Span; 2]) -> Result<StagePairs> {
-    let state = vec![vec![(one.rings, seat.rings)]];
-    let of = rows(one);
-    let own = rows(&seat.own);
-    let chunk = |c: u64| -> Result<Vec<(Span, Span)>> {
-        of.caches.iter().zip(&own.caches).map(|(a, b)| {
-            let each = a.bytes() / of.chunks;
-            Ok((a.subspan(c * each, each)?, b.subspan(c * each, each)?))
-        }).collect()
-    };
-    Ok(StagePairs { save: state.clone(), load: state, chunks: (0..of.chunks).map(chunk).collect::<Result<_>>()?, spared: vec![], within: Some(within) })
+    let state = reuse::state_of(one)?;
+    state.stage_pairs(&state.at(&rows(&seat.own).caches, &[seat.rings])?, None, within)
 }
 
 /// The same for a shelf, whose rings are a kept position's: chunks of the caches alone.
 fn shelf_pairs(one: &Layout, shelf: &[Span], within: [Span; 2]) -> Result<StagePairs> {
-    let of = rows(one);
-    let each = |c: &Span| c.bytes() / of.chunks;
-    let chunks = shelf.first().zip(of.caches.first()).map_or(0, |(s, c)| s.bytes() / each(c));
-    let chunk = |c: u64| -> Result<Vec<(Span, Span)>> { of.caches.iter().zip(shelf).map(|(a, b)| Ok((a.subspan(c * each(a), each(a))?, b.subspan(c * each(a), each(a))?))).collect() };
-    Ok(StagePairs { chunks: (0..chunks).map(chunk).collect::<Result<_>>()?, within: Some(within), ..StagePairs::default() })
+    let state = reuse::state_of(one)?;
+    state.stage_pairs(&state.at(shelf, &[])?, None, within)
 }
 
 /// The lanes of an open load.
@@ -402,7 +417,7 @@ impl Engine {
             let (pos, own) = (u32::try_from(ask.pos)?, &self.drafting[ask.lane]);
             (at[ask.lane], ends[ask.lane]) = (pos, Some(pos + rows as u32 - 1));
             (states[ask.lane], tokens[ask.lane]) = (own.state, u32::try_from(ask.last)?);
-            ks[ask.lane] = own.shared(ask.left).and_then(|k| self.resident.draft_room(Some(ask.lane), pos, k)).unwrap_or(0);
+            ks[ask.lane] = own.shared(ask.left).and_then(|k| self.resident.draft_room(Some(ask.lane), pos, Maker::Own, k)).unwrap_or(0);
         }
         self.resident.put_bytes(to, &round_words(&at, &states, &tokens, rows))?;
         self.owner.lease.before_program()?;
@@ -471,20 +486,10 @@ impl Engine {
     /// Host memory behind the lanes' kept prompts (`--cache-ram`), and their files (`--prompt-store`).
     fn saved(&mut self, cfg: &EngineConfig, fp8: bool) -> Result<(Option<Vec<HostSide>>, Option<Files>)> {
         let slots = self.kept.slots as usize;
-        let hosts = if slots == 0 { None } else {
-            let own = self.own()?;
-            let lanes = (0..own.seats.len()).map(|lane| reuse::lane_rows(own, lane, slots)).collect::<Result<Vec<_>>>()?;
-            let (lease, r) = (&self.owner.lease, &mut self.resident);
-            let hbm = r.lanes.as_ref().ok_or("a load without lanes")?.0;
-            HostSide::open_lanes(&mut r.session, &lanes, INTERVAL, vec![hbm], &|| lease.before_program().map_err(|e| e.to_string()))?
-        };
-        let contents = || {
-            let own = reuse::lane_rows(self.own()?, 0, slots)?;
-            let (Some(rows), Some(rings)) = (own.rows.into_iter().next(), own.slots.first().and_then(|s| s.first())) else { return Err("a lane keeps no position".into()) };
-            Ok(reuse::contents(rows, *rings))
-        };
-        let files = Files::open(cfg.prompt_store.as_ref(), hosts.as_deref(), contents, INTERVAL, |store, of| Ok(vec![reuse::store_of(store, of, cfg, fp8)?]))?;
-        Ok((hosts, files))
+        let lanes = reuse::lanes(self.own()?, slots)?;
+        let (lease, r) = (&self.owner.lease, &mut self.resident);
+        let hbm = r.lanes.as_ref().ok_or("a load without lanes")?.0;
+        PromptState::open_lanes(&mut r.session, &lanes, &[hbm], cfg.prompt_store.as_ref(), &reuse::key(cfg, fp8, &r.layout), &|| lease.before_program().map_err(|e| e.to_string()))
     }
 
     /// Where the states of `lane`'s own steps begin among those of all lanes.
@@ -551,7 +556,7 @@ impl LaneEngine for Engine {
             }
         };
         self.drafting[lane] = Drafting::of(&widths);
-        self.pace.begins(lane);
+        self.pace.begins(lane, &widths);
         request.params.max_new = request.params.max_new.min((ctx - prompt.len()) as u64);
         if let Some(st) = &mut self.steer {
             match st.take_next_start(lane) {
@@ -655,7 +660,7 @@ impl LaneEngine for Engine {
         let &Ask { lane, last, pos, left, .. } = asks.first().ok_or("a verify step without a lane")?;
         let (at, token) = (u32::try_from(pos)?, u32::try_from(last)?);
         let own = &self.drafting[lane];
-        let k = own.own(left).and_then(|k| self.resident.draft_room(Some(lane), at, k));
+        let k = own.own(left).and_then(|k| self.resident.draft_room(Some(lane), at, Maker::Own, k));
         let Some(k) = k else {
             let (mut writes, mut ids) = (vec![None; self.lanes()], vec![0; self.lanes()]);
             (writes[lane], ids[lane]) = (Some(at), token);
@@ -663,7 +668,7 @@ impl LaneEngine for Engine {
             return Ok(vec![Verified { input: vec![last], greedy: vec![self.resident.token()? as i32] }]);
         };
         let from = Instant::now();
-        let out = self.resident.speculate(Some(lane), at, token, own.state, k, &self.owner.lease)?;
+        let out = self.resident.speculate(Some(lane), at, token, own.state, Maker::Own, k, &self.owner.lease)?;
         if let Some(st) = self.steer.as_mut().filter(|st| st.should_verify()) {
             self.resident.verify_steer_alone(k + 1, st.active_dose(lane))?;
             st.bump_verified();
@@ -723,11 +728,9 @@ impl LaneEngine for Engine {
 
     fn shelves(&self) -> Shelves {
         let (Ok(l), Some(stage)) = (self.own(), &self.stage) else { return Shelves::default() };
-        let Some(first) = l.shelves.first() else { return Shelves::default() };
-        let (of, bytes) = (rows(&self.resident.layout), first.iter().map(|s| s.bytes()).sum::<u64>());
-        let chunk: u64 = of.caches.iter().map(|c| c.bytes() / of.chunks).sum();
-        let held = bytes / chunk * of.chunk_rows;
-        Shelves { count: stage.places() - l.seats.len(), rows: held, row_bytes: bytes / held }
+        let one = &self.resident.layout;
+        let shelf = l.shelves.first().and_then(|first| reuse::state_of(one).ok()?.at(first, &[]).ok());
+        shelf.map_or_else(Shelves::default, |s| s.shelves(stage.places() - l.seats.len()))
     }
 
     fn park(&mut self, lane: usize, shelf: usize, rows: usize, state: Option<[usize; 2]>) -> Result<()> {
@@ -1006,7 +1009,7 @@ impl BatchLaneServer for Server {
         let lanes = resident.lanes.as_ref().map_or(0, |l| l.1.seats.len());
         let drafting = (0..lanes).map(|_| Drafting::default()).collect();
         let programs = resident.progs.as_ref().and_then(|p| p.lanes.as_ref());
-        let widths = draft.zip(programs).map_or_else(Vec::new, |((own, _), p)| p.drafts(&own.ks));
+        let widths = draft.first().zip(programs).map_or_else(Vec::new, |((own, _), p)| p.drafts(&own.ks));
         let media = images.map(|(geo, _)| Media::new(cfg, lanes, geo.spec, audio, resident.layout.d.image_blocks));
         let steer = resident.steer_digest().map(|_| crate::engine::direct_steer::LaneSteerState::new(lanes));
         let mut engine = Engine {
@@ -1129,7 +1132,7 @@ mod tests {
         let at = one.end.next_multiple_of(4096);
         assert!(LaneLayout::build(&one, 2, kept, at, bytes).is_ok());
         assert!(LaneLayout::build(&one, 2, kept, at, bytes - 4096).is_err());
-        assert!(LaneLayout::plan(&one, 0, kept).is_err() && LaneLayout::plan(&one, 33, kept).is_err());
+        assert!(LaneLayout::plan(&one, 0, kept).is_err() && LaneLayout::plan(&one, 65, kept).is_err());
         let images = Layout::plan(&d, 4096, &Extra { soft: Some(UNIFIED), ..Extra::default() }).unwrap();
         assert!(images.total() > one.total() && images.tile[0].flow.ext.is_some());
         let beside = LaneLayout::plan(&images, 2, kept).unwrap();
@@ -1273,11 +1276,11 @@ mod tests {
                     assert_eq!(kv.k.address(), s.own.kv[of].unwrap().k.address());
                 }
             }
-            let mut programs = programs(&Kernels::dry(), &l, Some(&[4, 2]), None, &mut Names { room: true }).unwrap();
-            assert!(programs.lane(0).unwrap().room(8192, 0, 4).is_none(), "no such step was made");
+            let mut programs = programs(&Kernels::dry(), &l, Some(&[vec![4, 2], vec![]]), None, &mut Names { room: true }).unwrap();
+            assert!(programs.lane(0).unwrap().room(8192, 0, Maker::Own, 4).is_none(), "no such step was made");
             programs.add_alone(&Kernels::dry(), &l, [2, 1], None, &mut Names { room: true }, &mut LeftOut::default()).unwrap();
             let steps = programs.lane(2).unwrap();
-            let room = |pos, k| steps.room(8192, pos, k);
+            let room = |pos, k| steps.room(8192, pos, Maker::Own, k);
             assert_eq!([room(0, 4), room(0, 3), room(0, 1), room(4095, 4), room(8187, 4), room(8188, 4), room(8190, 4)], [Some(4), Some(2), None, Some(4), Some(4), Some(2), None]);
         }
     }
@@ -1343,7 +1346,7 @@ mod tests {
         let one = Layout::plan(&d, 16_384, &Extra { draft, ..Extra::default() }).unwrap();
         let l = LaneLayout::build(&one, 2, LaneKeep::default(), one.end.next_multiple_of(4096), u64::MAX).unwrap();
         let k = Kernels::dry();
-        let mut programs = programs(&k, &l, Some(&[4]), None, &mut Names { room: true }).unwrap();
+        let mut programs = programs(&k, &l, Some(&[vec![4], vec![]]), None, &mut Names { room: true }).unwrap();
         let mut left = LeftOut::default();
         programs.add_drafted(&k, &l, None, &mut Names { room: false }, &mut left).unwrap();
         assert!(programs.drafted.is_none() && programs.drafts.is_none() && !left.is_empty());
@@ -1378,24 +1381,36 @@ mod tests {
     #[test]
     fn every_program_of_the_lanes_binds_and_passes_the_dataflow_check() {
         let files = kernel_files();
-        for (spec, lanes, fp8, kv8, soft) in [
+        // (side by side: the programs of 64 lanes alone take a minute)
+        let cases = [
             (e2b(), 2, false, true, Some(SMALL)),
             (e4b(), 4, true, true, Some(SMALL)),
             (e4b(), 3, false, false, None),
             (b12(), 4, true, true, Some(UNIFIED)),
             (b12(), 16, false, false, None),
             (b12(), 16, true, true, None),
+            (e4b(), 33, false, true, None),
+            (e4b(), 64, true, true, None),
+            (e2b(), 64, false, false, None),
+            (b12(), 64, true, true, None),
+            (b31(), 64, false, false, None),
             (b31(), 2, true, true, Some(TOWERED)),
-        ] {
-            let d = G4Dims { fp8, kv8, ..dims(&spec).unwrap() };
-            // (with FP8 matrices the size's own drafter beside them)
-            let draft = fp8.then(|| Draft { d: super::super::draft::tests::assist(&d).decoder_dims(&d), k: 4 });
-            let extra = Extra { draft, soft, ..Extra::default() };
-            let ops = |lanes| host_check(&d, 8192, &extra, lanes, files.as_ref(), vec![], usize::MAX).unwrap_or_else(|e| panic!("{} layers, {lanes:?} (fp8 {fp8}, FP8 K/V {kv8}): {e}", d.n_layers));
-            let (one, many) = (ops(None), ops(Some((lanes, LaneKeep { slots: 1, ..LaneKeep::default() }))));
-            eprintln!("{} layers: {one} operations, {many} with {lanes} lanes", d.n_layers);
-            assert!(many > one);
-        }
+        ];
+        let files = files.as_ref();
+        std::thread::scope(|s| {
+            for (spec, lanes, fp8, kv8, soft) in cases {
+                s.spawn(move || {
+                    let d = G4Dims { fp8, kv8, ..dims(&spec).unwrap() };
+                    // (with FP8 matrices the size's own drafter beside them)
+                    let draft = fp8.then(|| Draft { d: G4Dims { fp8: lanes != 4, ..super::super::draft::tests::assist(&d).decoder_dims(&d) }, k: 4 });
+                    let extra = Extra { draft, soft, ..Extra::default() };
+                    let ops = |lanes| host_check(&d, 8192, &extra, lanes, files, vec![], usize::MAX).unwrap_or_else(|e| panic!("{} layers, {lanes:?} (fp8 {fp8}, FP8 K/V {kv8}): {e}", d.n_layers));
+                    let (one, many) = (ops(None), ops(Some((lanes, LaneKeep { slots: 1, ..LaneKeep::default() }))));
+                    eprintln!("{} layers: {one} operations, {many} with {lanes} lanes", d.n_layers);
+                    assert!(many > one);
+                });
+            }
+        });
     }
 
     #[test]

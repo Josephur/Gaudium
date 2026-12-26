@@ -77,6 +77,21 @@ and too long requests, simultaneous requests, prompt reuse, the readouts on the 
 Each check proves an effect: a field that is dropped silently fails. Where a model has a drafter, the reply
 must equal the same request with `gaudium_method: "0"`.
 
+`--videos <folder>` adds a check with whole files: short H.264, HEVC and VP9 clips and a JPEG. Make the folder
+once, on any machine with `ffmpeg` (libx264, libx265, libvpx-vp9); no card is needed:
+
+```bash
+(cd gaudium && cargo build --release --locked --example vdec_check)
+tools/api_check/make_video_clips.py gaudium/target/release/examples/vdec_check <folder>
+```
+
+Beside each H.264 and HEVC clip lie its pictures, decoded by the engine's own decoder on the processor. The
+reply to the clip must have the same log probabilities as the reply to these pictures, number for number, so the
+check finds a single wrong value of the decoder, whether the processor or the card decoded the file. The clips are
+intact and hold no H.264 with CABAC coding. With the default settings only H.264 is taken and the other
+formats are listed as refused. To check the card's decoder, start the server with `--vdec gaudi2` and add
+`--all-videos`: then every file has to work.
+
 Use `--only ignore_eos` to check that a greedy reply continues through its original
 end token to 96 tokens. The check compares token IDs and usage for streamed and
 ordinary replies, checks that false and null match the default, and rejects

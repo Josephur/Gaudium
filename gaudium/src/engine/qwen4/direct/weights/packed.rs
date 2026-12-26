@@ -2,6 +2,7 @@
 //! injection has its own matrix. Both projection outputs then have the
 //! exact row pitch their consumers read, without overlapping N strips.
 use super::super::planner::{copied, RowsBindings, RowsPlan};
+use super::super::values;
 use super::*;
 use crate::engine::direct_fp8::{self, Derived};
 use std::collections::BTreeSet;
@@ -165,6 +166,8 @@ pub(in super::super) fn each_weight(
         }
     }
     let (cos, sin) = packer.build_rope_tables(plan.max_ctx as usize);
+    let exponents = values::exponents(store, spec)?;
+    let codes: BTreeSet<String> = matrices.iter().filter(|(_, m)| m.code == 1).map(|(name, _)| name.clone()).collect();
     let mut names: Vec<_> = sizes.keys().copied().collect();
     names.sort_unstable_by_key(|name| split_layer(name).map(|(l, _)| l));
     let mut visited = BTreeSet::new();
@@ -208,6 +211,7 @@ pub(in super::super) fn each_weight(
                     None => packer.pack_weight(copied(name).unwrap_or(name))?.into(),
                 },
             };
+            let data = values::rescale(name, data, &exponents, |matrix| codes.contains(matrix))?;
             let bytes = data.bytes().len() as u64;
             if bytes != sizes[name] {
                 return Err(format!("incorrect {name} length {bytes} vs {}", sizes[name]).into());

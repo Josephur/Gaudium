@@ -1634,7 +1634,9 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             layout.program(),
         );
     }
-    eprintln!("[gaudium] Direct {source}: {} weights, K/V: {}", if layout.fp8 { "FP8" } else { "BF16" }, layout.numbers().name());
+    let word = |fp8| if fp8 { "FP8" } else { "BF16" };
+    let drafter = load.proposals.drafter().map_or(String::new(), |d| format!(", drafter: {}", word(d.fp8())));
+    eprintln!("[gaudium] Direct {source}: {} weights, K/V: {}{drafter}", word(layout.fp8), layout.numbers().name());
     if !layout.seed && layout.long() {
         eprintln!(
             "[gaudium] Direct {source}: the drafter reads the last {} positions, the model all {}",
@@ -1742,7 +1744,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             images.open(&sizes, &lease, &arcs)?
         }
         (None, Some(path)) => nic::open(path, config.hbm_bytes, &offers, &lease, &arcs)?,
-        (None, None) => DagSession::open_stock_sram_planned(config.hbm_bytes, &offers)?,
+        (None, None) => crate::engine::direct_hbm::on_its_card(DagSession::open_stock_sram_planned(config.hbm_bytes, &offers)?)?,
     };
     live.set_phase("loading", format!("preparing Direct {source} programs"));
     let mut hooks = None;

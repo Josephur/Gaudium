@@ -24,7 +24,8 @@
 //! Checkpoint format (official block-FP8): an `F8_E4M3` matrix `[rows, cols]` (OCP e4m3fn: the
 //! exponent field 15 is finite, up to 448) with a BF16 `<name>_scale_inv` of
 //! `[ceil(rows / 128), ceil(cols / 128)]`; `W[i, j] = f32(code[i, j]) * f32(scale[i / 128, j / 128])`,
-//! exact in f32.
+//! exact in f32. Other publishers name the scales `<name>_scale`, and store one a block or one a row
+//! (`[rows, 1]`); [`Src::of`] reads every form for every family.
 //!
 //! Per-output-channel requantisation (the FP8 graphs): for device row `n` (an output channel, in
 //! the packer's row layout) `s_n = 2^ceil(log2(max_k |W[n, k]| / 240))` and
@@ -53,6 +54,10 @@ use crate::safetensors::SafetensorsStore;
 
 /// Checkpoint block-scale granularity along both axes.
 const BLOCK: usize = 128;
+
+/// What the name of an FP8 matrix's scales adds to its own. Both kinds of file mean the same by them:
+/// a weight is its code times its scale.
+const SCALE_SUFFIXES: [&str; 2] = ["_scale_inv", "_scale"];
 
 /// Round-to-nearest-even `f32 -> fp8_143` code, bit-identical to [`crate::fp8::f32_to_e4m3`].
 /// Without a branch: this runs once per weight, and [`encode`] does many at a time.
@@ -118,21 +123,126 @@ fn decode_lut() -> [f32; 256] {
     t
 }
 
-/// One checkpoint matrix `[rows, cols]`: BF16 values, or FP8 codes with their BF16 / F32 block
-/// scales, or a tensor produced on read (a GGUF tensor: decoded row by row, in `f32`).
+/// The scales of an FP8 matrix, BF16 or F32: one for each block of [`BLOCK`] x [`BLOCK`] weights, or
+/// one for each row.
+#[derive(Clone, Copy)]
+struct Scales<'a> {
+    data: &'a [u8],
+    f32: bool,
+    /// The rows and the columns that share a scale.
+    of: [usize; 2],
+    /// Scales in a row of `data`.
+    cols: usize,
+}
+
+impl Scales<'_> {
+    fn at(&self, i: usize) -> f32 {
+        match self.f32 {
+            true => f32::from_le_bytes(self.data.as_chunks::<4>().0[i]),
+            false => bf16_to_f32(u16::from_le_bytes(self.data.as_chunks::<2>().0[i])),
+        }
+    }
+}
+
+/// One checkpoint matrix `[rows, cols]`: BF16 values, or FP8 codes with their scales, or a tensor
+/// produced on read (a GGUF tensor: decoded row by row, in `f32`).
 #[derive(Clone, Copy)]
 struct Src<'a> {
     data: &'a [u8],
-    scale: Option<&'a [u8]>,
-    scale_f32: bool,
+    scale: Option<Scales<'a>>,
     lazy: Option<&'a dyn crate::safetensors::LazyRows>,
     cols: usize,
-    scale_cols: usize,
 }
 
-impl Src<'_> {
+/// Part `e` of `bytes`, of `per` bytes each.
+// TODO(rusty-bends-overhaul): a part lies inside `bytes`, or it is refused.
+fn part<'a>(bytes: &'a [u8], e: u64, per: u64, what: &str) -> Result<&'a [u8], String> {
+    let range = e
+        .checked_mul(per)
+        .and_then(|lo| Some(usize::try_from(lo).ok()?..usize::try_from(lo.checked_add(per)?).ok()?))
+        .ok_or_else(|| format!("part {e} of {what} overflows the address space"))?;
+    let have = bytes.len();
+    bytes.get(range.clone()).ok_or_else(|| format!("{what} holds {have} bytes, part {e} needs {range:?}"))
+}
+
+impl<'a> Src<'a> {
+    /// The matrix `[rows, cols]` that `full` is, or (`expert`: `(e, NE)`) its part `e` of `NE`.
+    fn of(store: &'a SafetensorsStore, full: &str, expert: Option<(u64, u64)>, rows: u64, cols: u64) -> Result<Self, String> {
+        let t = store.get(full).map_err(|e| format!("missing safetensors weight '{full}': {e}"))?;
+        // the shape of a tensor whose matrices are `[a, b]`
+        let whole = |a: u64, b: u64| expert.map(|(_, ne)| ne).into_iter().chain([a, b]).collect::<Vec<_>>();
+        if t.shape != whole(rows, cols) {
+            return Err(format!("weight '{full}' has shape {:?}, expected {:?}", t.shape, whole(rows, cols)));
+        }
+        let e = match expert {
+            Some((e, ne)) if e >= ne => return Err(format!("expert {e} of '{full}' is out of range ({ne} experts)")),
+            Some((e, _)) => e,
+            None => 0,
+        };
+        // a tensor produced on read (GGUF) is decoded row by row; a BF16 one kept in place in its
+        // file is read like a mapped one
+        let lazy = t.lazy.as_deref();
+        let in_place = lazy.and_then(|l| l.mapped_bytes());
+        if let (Some(l), None) = (lazy, in_place) {
+            if expert.is_some() {
+                return Err(format!("weight '{full}' is decoded on read: fused 3-D expert tensors must be stored in place"));
+            }
+            if !matches!(t.dtype.as_str(), "BF16" | "F32") {
+                return Err(format!("weight '{full}' has dtype {}, expected BF16 or F32", t.dtype));
+            }
+            return Ok(Self { data: &[], scale: None, lazy: Some(l), cols: cols as usize });
+        }
+        let mapped = |name: &str| -> Result<&'a [u8], String> {
+            let bytes = store.tensor_bytes(name).map_err(|e| format!("read '{name}': {e}"))?;
+            bytes.ok_or_else(|| format!("weight '{name}' is lazy/unmapped"))
+        };
+        let data = in_place.map_or_else(|| mapped(full), Ok)?;
+        let size = |a: u64, b: u64, element: u64| {
+            a.checked_mul(b).and_then(|n| n.checked_mul(element)).ok_or_else(|| format!("weight '{full}' is too large"))
+        };
+        match t.dtype.as_str() {
+            "BF16" => Ok(Self { data: part(data, e, size(rows, cols, 2)?, full)?, scale: None, lazy: None, cols: cols as usize }),
+            "F8_E4M3" => {
+                let (sname, st) = SCALE_SUFFIXES
+                    .into_iter()
+                    .find_map(|end| {
+                        let name = format!("{full}{end}");
+                        store.find(&name).map(|t| (name, t))
+                    })
+                    .ok_or_else(|| format!("FP8 weight '{full}' has no '{full}{}' and no '{full}{}'", SCALE_SUFFIXES[0], SCALE_SUFFIXES[1]))?;
+                let of_block = BLOCK as u64;
+                let blocks = [rows.div_ceil(of_block), cols.div_ceil(of_block)];
+                let bad = || {
+                    let forms = (whole(blocks[0], blocks[1]), whole(rows, 1));
+                    format!("'{sname}' is {} {:?}, expected BF16 or F32 {:?} or {:?}", st.dtype, st.shape, forms.0, forms.1)
+                };
+                let f32 = match st.dtype.as_str() {
+                    "BF16" => false,
+                    "F32" => true,
+                    _ => return Err(bad()),
+                };
+                let (n, of) = if st.shape == whole(blocks[0], blocks[1]) {
+                    (blocks, [BLOCK, BLOCK])
+                } else if st.shape == whole(rows, 1) {
+                    ([rows, 1], [1, cols as usize])
+                } else {
+                    return Err(bad());
+                };
+                let per = size(n[0], n[1], if f32 { 4 } else { 2 })?;
+                let scale = Scales { data: part(mapped(&sname)?, e, per, &sname)?, f32, of, cols: n[1] as usize };
+                Ok(Self { data: part(data, e, size(rows, cols, 1)?, full)?, scale: Some(scale), lazy: None, cols: cols as usize })
+            }
+            other => Err(format!("weight '{full}' has dtype {other}, expected BF16 or F8_E4M3")),
+        }
+    }
+
     fn is_fp8(&self) -> bool {
         self.scale.is_some()
+    }
+
+    /// FP8 with a scale for each block, the one form the card expands by itself.
+    fn in_blocks(&self) -> bool {
+        self.scale.is_some_and(|s| s.of == [BLOCK, BLOCK])
     }
 
     /// Row `r` as exact f32 values. Returns `false` when the row holds a NaN code.
@@ -155,20 +265,10 @@ impl Src<'_> {
             }
             Some(sc) => {
                 let q = &self.data[r * self.cols..(r + 1) * self.cols];
-                let elem_bytes = if self.scale_f32 { 4 } else { 2 };
-                let srow = &sc[(r / BLOCK) * self.scale_cols * elem_bytes..];
+                let first = r / sc.of[0] * sc.cols;
                 let mut nan = false;
-                for (kb, (qb, ob)) in q.chunks(BLOCK).zip(out.chunks_mut(BLOCK)).enumerate() {
-                    let s = if self.scale_f32 {
-                        f32::from_le_bytes([
-                            srow[4 * kb],
-                            srow[4 * kb + 1],
-                            srow[4 * kb + 2],
-                            srow[4 * kb + 3],
-                        ])
-                    } else {
-                        bf16_to_f32(u16::from_le_bytes([srow[2 * kb], srow[2 * kb + 1]]))
-                    };
+                for (b, (qb, ob)) in q.chunks(sc.of[1]).zip(out.chunks_mut(sc.of[1])).enumerate() {
+                    let s = sc.at(first + b);
                     for (o, &c) in ob.iter_mut().zip(qb) {
                         nan |= (c & 0x7F) == 0x7F;
                         *o = lut[c as usize] * s;
@@ -253,6 +353,100 @@ pub struct PackStats {
     pub fp8_codes: u64,
     pub dequantised_matrices: usize,
     pub pack_seconds: f64,
+}
+
+/// Runs `f(row, row bytes, scratch) -> per-row value` over the rows of a matrix on the
+/// worker threads; `false` from any row aborts with an error naming NaN codes.
+fn par_rows<F>(
+    threads: usize,
+    plan: &MatPlan<'_>,
+    row_bytes: usize,
+    dst: &mut [u8],
+    per_row: &mut [f32],
+    f: F,
+) -> bool
+where
+    F: Fn(usize, &mut [u8], &mut [f32]) -> (f32, bool) + Sync,
+{
+    let n = plan.n;
+    let threads = threads.clamp(1, n.max(1));
+    let rows_per = n.div_ceil(threads);
+    let mut all_ok = true;
+    thread::scope(|s| {
+        let mut handles = Vec::new();
+        for (ti, (dchunk, pchunk)) in dst
+            .chunks_mut(rows_per * row_bytes)
+            .zip(per_row.chunks_mut(rows_per))
+            .enumerate()
+        {
+            let f = &f;
+            let k = plan.k;
+            handles.push(s.spawn(move || {
+                let mut scratch = vec![0.0f32; k];
+                let mut ok = true;
+                for (i, (drow, p)) in dchunk
+                    .chunks_mut(row_bytes)
+                    .zip(pchunk.iter_mut())
+                    .enumerate()
+                {
+                    let (v, row_ok) = f(ti * rows_per + i, drow, &mut scratch);
+                    *p = v;
+                    ok &= row_ok;
+                }
+                ok
+            }));
+        }
+        for h in handles {
+            all_ok &= h.join().unwrap_or(false);
+        }
+    });
+    all_ok
+}
+
+/// A planned matrix as bf16 (an FP8 source dequantised, round to nearest even).
+fn dequantise(threads: usize, lut: &[f32; 256], name: &str, plan: &MatPlan<'_>) -> Result<Vec<u8>, String> {
+    let (n, k) = (plan.n, plan.k);
+    let mut out = vec![0u8; n * k * 2];
+    let mut unused = vec![0.0f32; n];
+    let ok = par_rows(threads, plan, k * 2, &mut out, &mut unused, |row, dst, scratch| {
+        let ok = plan.row_f32(row, lut, scratch);
+        for (d, &v) in dst.as_chunks_mut::<2>().0.iter_mut().zip(scratch.iter()) {
+            *d = f32_to_bf16_rne(v).to_le_bytes();
+        }
+        (0.0, ok)
+    });
+    if !ok {
+        return Err(format!("NaN FP8 codes in the checkpoint rows of {name}"));
+    }
+    Ok(out)
+}
+
+/// The threads that make weights from a checkpoint.
+fn pack_threads() -> usize {
+    thread::available_parallelism().map_or(8, |n| n.get()).clamp(1, 32)
+}
+
+/// The weights `[rows, cols]` of the checkpoint's matrix `full` in BF16, for a loader that takes whole
+/// matrices: the file's own bytes, or the values of its FP8 codes, rounded to nearest even.
+// TODO(rusty-bends-overhaul): borrowed bytes are a slice of the mapped file, `2 * rows * cols` of them.
+pub(crate) fn matrix_bf16<'a>(store: &'a SafetensorsStore, full: &str, [rows, cols]: [u64; 2]) -> Result<Cow<'a, [u8]>, String> {
+    let src = Src::of(store, full, None, rows, cols)?;
+    if !src.is_fp8() && src.lazy.is_none() {
+        return Ok(Cow::Borrowed(src.data));
+    }
+    let map = (0..rows as u32).map(|r| (0, r)).collect();
+    let plan = MatPlan { n: rows as usize, k: cols as usize, layout: Layout::Rows { srcs: vec![src], map } };
+    crate::safetensors::advise_sequential(src.data);
+    let made = dequantise(pack_threads(), &decode_lut(), full, &plan);
+    crate::safetensors::advise_dontneed(src.data);
+    made.map(Cow::Owned)
+}
+
+/// Whether a checkpoint whose configuration names a quantisation is one a loader of [`matrix_bf16`]
+/// reads: `matrices` (`(name, rows, columns)`) are BF16 or FP8 with usable scales. Reads no weight.
+// TODO(rusty-bends-overhaul): every matrix the load asks for later is of the forms admitted here.
+pub(crate) fn check_matrices(store: &SafetensorsStore, matrices: impl IntoIterator<Item = (String, [u64; 2])>) -> Result<(), String> {
+    matrices.into_iter().try_for_each(|(full, [rows, cols])| Src::of(store, &full, None, rows, cols).map(drop))
 }
 
 /// Packer extension for FP8 checkpoints / FP8 device weights / MoE wide MLPs (module docs).
@@ -494,209 +688,13 @@ impl<'a> ExtPacker<'a> {
     }
 
     fn src(&self, full: &str, rows: u64, cols: u64) -> Result<Src<'a>, String> {
-        let t = self
-            .store
-            .get(full)
-            .map_err(|e| format!("missing safetensors weight '{full}': {e}"))?;
-        if t.shape != [rows, cols] {
-            return Err(format!(
-                "weight '{full}' has shape {:?}, expected [{rows}, {cols}]",
-                t.shape
-            ));
-        }
-        // a tensor produced on read (GGUF) is decoded row by row; a BF16 one kept in place in
-        // its file is read like a mapped one
-        let lazy = t.lazy.as_deref();
-        let in_place = lazy.and_then(|l| l.mapped_bytes());
-        if let (Some(l), None) = (lazy, in_place) {
-            if !matches!(t.dtype.as_str(), "BF16" | "F32") {
-                return Err(format!("weight '{full}' has dtype {}, expected BF16 or F32", t.dtype));
-            }
-            return Ok(Src {
-                data: &[],
-                scale: None,
-                scale_f32: false,
-                lazy: Some(l),
-                cols: cols as usize,
-                scale_cols: 0,
-            });
-        }
-        let data = match in_place {
-            Some(b) => b,
-            None => self
-                .store
-                .tensor_bytes(full)
-                .map_err(|e| format!("read '{full}': {e}"))?
-                .ok_or_else(|| format!("weight '{full}' is lazy/unmapped"))?,
-        };
-        match t.dtype.as_str() {
-            "BF16" => Ok(Src {
-                data,
-                scale: None,
-                scale_f32: false,
-                lazy: None,
-                cols: cols as usize,
-                scale_cols: 0,
-            }),
-            "F8_E4M3" => {
-                let sname = format!("{full}_scale_inv");
-                let st = self
-                    .store
-                    .get(&sname)
-                    .map_err(|e| format!("block-FP8 weight '{full}' has no '{sname}': {e}"))?;
-                let want = [rows.div_ceil(BLOCK as u64), cols.div_ceil(BLOCK as u64)];
-                let scale_f32 = match st.dtype.as_str() {
-                    "BF16" => false,
-                    "F32" => true,
-                    other => {
-                        return Err(format!(
-                            "'{sname}' is {other} {:?}, expected BF16 or F32 {want:?}",
-                            st.shape
-                        ));
-                    }
-                };
-                if st.shape != want {
-                    return Err(format!(
-                        "'{sname}' is {} {:?}, expected BF16 or F32 {want:?}",
-                        st.dtype, st.shape
-                    ));
-                }
-                let scale = self
-                    .store
-                    .tensor_bytes(&sname)
-                    .map_err(|e| format!("read '{sname}': {e}"))?
-                    .ok_or_else(|| format!("'{sname}' is lazy/unmapped"))?;
-                // TODO(rusty-bends-overhaul): prove scale byte extent matches want[0] * want[1] * elem_bytes without overflow
-                let elem_bytes: u64 = if scale_f32 { 4 } else { 2 };
-                let need_bytes = want[0]
-                    .checked_mul(want[1])
-                    .and_then(|n| n.checked_mul(elem_bytes))
-                    .ok_or_else(|| format!("'{sname}' byte size overflows u64"))?;
-                if (scale.len() as u64) != need_bytes {
-                    return Err(format!(
-                        "'{sname}' holds {} bytes, expected {need_bytes} for {} {want:?}",
-                        scale.len(),
-                        st.dtype
-                    ));
-                }
-                Ok(Src {
-                    data,
-                    scale: Some(scale),
-                    scale_f32,
-                    lazy: None,
-                    cols: cols as usize,
-                    scale_cols: want[1] as usize,
-                })
-            }
-            other => Err(format!(
-                "weight '{full}' has dtype {other}, expected BF16 or F8_E4M3"
-            )),
-        }
+        Src::of(self.store, full, None, rows, cols)
     }
 
     /// Expert `e`'s matrix `[rows, cols]` of the fused 3-D checkpoint tensor `full`
     /// `[NE, rows, cols]` (module docs), as a source of its own.
     fn src_expert(&self, full: &str, e: u64, rows: u64, cols: u64) -> Result<Src<'a>, String> {
-        let ne = self.spec.n_experts;
-        let t = self
-            .store
-            .get(full)
-            .map_err(|e| format!("missing safetensors weight '{full}': {e}"))?;
-        if t.shape != [ne, rows, cols] {
-            return Err(format!(
-                "weight '{full}' has shape {:?}, expected [{ne}, {rows}, {cols}]",
-                t.shape
-            ));
-        }
-        if e >= ne {
-            return Err(format!("expert {e} of '{full}' is out of range ({ne} experts)"));
-        }
-        let lazy = t.lazy.as_deref();
-        let data = match lazy {
-            Some(l) => l.mapped_bytes().ok_or_else(|| {
-                format!("weight '{full}' is decoded on read: fused 3-D expert tensors must be stored in place")
-            })?,
-            None => self
-                .store
-                .tensor_bytes(full)
-                .map_err(|e| format!("read '{full}': {e}"))?
-                .ok_or_else(|| format!("weight '{full}' is lazy/unmapped"))?,
-        };
-        // one expert's bytes: the tensor is row-major `[NE, rows, cols]`
-        let slice = |bytes: &'a [u8], per: u64, what: &str| -> Result<&'a [u8], String> {
-            let lo = e
-                .checked_mul(per)
-                .and_then(|v| usize::try_from(v).ok())
-                .ok_or_else(|| format!("expert {e} of {what} overflows the address space"))?;
-            let hi = lo
-                .checked_add(usize::try_from(per).map_err(|_| format!("{what} is too large"))?)
-                .ok_or_else(|| format!("expert {e} of {what} overflows the address space"))?;
-            bytes.get(lo..hi).ok_or_else(|| {
-                format!("{what} holds {} bytes, expert {e} needs {lo}..{hi}", bytes.len())
-            })
-        };
-        let elems = rows
-            .checked_mul(cols)
-            .ok_or_else(|| format!("weight '{full}' is too large"))?;
-        match t.dtype.as_str() {
-            "BF16" => Ok(Src {
-                data: slice(data, elems.saturating_mul(2), full)?,
-                scale: None,
-                scale_f32: false,
-                lazy: None,
-                cols: cols as usize,
-                scale_cols: 0,
-            }),
-            "F8_E4M3" => {
-                let sname = format!("{full}_scale_inv");
-                let st = self
-                    .store
-                    .get(&sname)
-                    .map_err(|e| format!("block-FP8 weight '{full}' has no '{sname}': {e}"))?;
-                let (rb, cb) = (rows.div_ceil(BLOCK as u64), cols.div_ceil(BLOCK as u64));
-                let scale_f32 = match st.dtype.as_str() {
-                    "BF16" => false,
-                    "F32" => true,
-                    other => {
-                        return Err(format!(
-                            "'{sname}' is {other} {:?}, expected BF16 or F32 {:?}",
-                            st.shape,
-                            [ne, rb, cb]
-                        ));
-                    }
-                };
-                if st.shape != [ne, rb, cb] {
-                    return Err(format!(
-                        "'{sname}' is {} {:?}, expected BF16 or F32 {:?}",
-                        st.dtype,
-                        st.shape,
-                        [ne, rb, cb]
-                    ));
-                }
-                let scale = self
-                    .store
-                    .tensor_bytes(&sname)
-                    .map_err(|e| format!("read '{sname}': {e}"))?
-                    .ok_or_else(|| format!("'{sname}' is lazy/unmapped"))?;
-                // TODO(rusty-bends-overhaul): prove per-expert scale slice rb * cb * elem_bytes fits within scale tensor
-                let elem_bytes: u64 = if scale_f32 { 4 } else { 2 };
-                let per_scale = rb
-                    .checked_mul(cb)
-                    .and_then(|n| n.checked_mul(elem_bytes))
-                    .ok_or_else(|| format!("'{sname}' per-expert scale bytes overflow u64"))?;
-                Ok(Src {
-                    data: slice(data, elems, full)?,
-                    scale: Some(slice(scale, per_scale, &sname)?),
-                    scale_f32,
-                    lazy: None,
-                    cols: cols as usize,
-                    scale_cols: cb as usize,
-                })
-            }
-            other => Err(format!(
-                "weight '{full}' has dtype {other}, expected BF16 or F8_E4M3"
-            )),
-        }
+        Src::of(self.store, full, Some((e, self.spec.n_experts)), rows, cols)
     }
 
     /// Whether layer prefix `lp`'s routed experts are stored as the fused 3-D tensors.
@@ -929,54 +927,6 @@ impl<'a> ExtPacker<'a> {
         }
     }
 
-    /// Runs `f(row, row bytes, scratch) -> per-row value` over the rows of a matrix on the
-    /// worker threads; `false` from any row aborts with an error naming NaN codes.
-    fn par_rows<F>(
-        &self,
-        plan: &MatPlan<'_>,
-        row_bytes: usize,
-        dst: &mut [u8],
-        per_row: &mut [f32],
-        f: F,
-    ) -> bool
-    where
-        F: Fn(usize, &mut [u8], &mut [f32]) -> (f32, bool) + Sync,
-    {
-        let n = plan.n;
-        let threads = self.threads.clamp(1, n.max(1));
-        let rows_per = n.div_ceil(threads);
-        let mut all_ok = true;
-        thread::scope(|s| {
-            let mut handles = Vec::new();
-            for (ti, (dchunk, pchunk)) in dst
-                .chunks_mut(rows_per * row_bytes)
-                .zip(per_row.chunks_mut(rows_per))
-                .enumerate()
-            {
-                let f = &f;
-                let k = plan.k;
-                handles.push(s.spawn(move || {
-                    let mut scratch = vec![0.0f32; k];
-                    let mut ok = true;
-                    for (i, (drow, p)) in dchunk
-                        .chunks_mut(row_bytes)
-                        .zip(pchunk.iter_mut())
-                        .enumerate()
-                    {
-                        let (v, row_ok) = f(ti * rows_per + i, drow, &mut scratch);
-                        *p = v;
-                        ok &= row_ok;
-                    }
-                    ok
-                }));
-            }
-            for h in handles {
-                all_ok &= h.join().unwrap_or(false);
-            }
-        });
-        all_ok
-    }
-
     /// Per-output-channel requantisation of a planned matrix: `(codes [n * k], scales [n])`.
     fn quantise(
         &self,
@@ -989,7 +939,7 @@ impl<'a> ExtPacker<'a> {
         let mut scale = vec![1.0f32; n];
         let lut = &self.lut;
         let first_bad = AtomicUsize::new(usize::MAX);
-        let ok = self.par_rows(plan, k, &mut w8, &mut scale, |row, dst, scratch| {
+        let ok = par_rows(self.threads, plan, k, &mut w8, &mut scale, |row, dst, scratch| {
             // (the largest magnitude of a row with an infinite or NaN weight is that weight)
             let read = plan.row_f32(row, lut, scratch);
             let top = amax(scratch);
@@ -1023,25 +973,6 @@ impl<'a> ExtPacker<'a> {
         })
     }
 
-    /// A planned matrix as bf16 (a block-FP8 source dequantised, round to nearest even).
-    fn dequantise(&self, name: &str, plan: &MatPlan<'_>) -> Result<Vec<u8>, String> {
-        let (n, k) = (plan.n, plan.k);
-        let mut out = vec![0u8; n * k * 2];
-        let mut unused = vec![0.0f32; n];
-        let lut = &self.lut;
-        let ok = self.par_rows(plan, k * 2, &mut out, &mut unused, |row, dst, scratch| {
-            let ok = plan.row_f32(row, lut, scratch);
-            for (d, &v) in dst.as_chunks_mut::<2>().0.iter_mut().zip(scratch.iter()) {
-                *d = f32_to_bf16_rne(v).to_le_bytes();
-            }
-            (0.0, ok)
-        });
-        if !ok {
-            return Err(format!("NaN FP8 codes in the checkpoint rows of {name}"));
-        }
-        Ok(out)
-    }
-
     /// The experts of layer `l`'s packed stacked matrix `key` (`EW12` / `EW3`) as the checkpoint
     /// holds them, in the stacked order: one source matrix after the other, each with its codes
     /// and its scales. Refuses a source that is not block-scaled FP8 or holds a NaN code.
@@ -1069,7 +1000,7 @@ impl<'a> ExtPacker<'a> {
             let mut v = Vec::with_capacity(m.n_experts as usize);
             for e in 0..m.n_experts {
                 let s = self.src_expert(&full, e, rows, cols)?;
-                if !s.is_fp8() {
+                if !s.in_blocks() {
                     return Err(format!(
                         "'{full}' is not block-scaled FP8: the packed expert tier keeps the checkpoint's FP8 codes (--moe-cache-tier slots serves this checkpoint)"
                     ));
@@ -1083,7 +1014,7 @@ impl<'a> ExtPacker<'a> {
             for pj in kinds {
                 let full = format!("{lp}mlp.experts.{e}.{pj}.weight");
                 let s = self.src(&full, rows, cols)?;
-                if !s.is_fp8() {
+                if !s.in_blocks() {
                     return Err(format!(
                         "'{full}' is not block-scaled FP8: the packed expert tier keeps the checkpoint's FP8 codes (--moe-cache-tier slots serves this checkpoint)"
                     ));
@@ -1470,8 +1401,10 @@ impl<'a> ExtPacker<'a> {
                 return Some(self.packed_sources(layer, key).and_then(|v| {
                     let mut out = Vec::new();
                     for s in &v {
-                        let sc = s.scale.unwrap_or(&[]);
-                        if s.scale_f32 {
+                        let Some(Scales { data: sc, f32, .. }) = s.scale else {
+                            return Err(format!("{name}: a source without scales"));
+                        };
+                        if f32 {
                             let (chunks, rem) = sc.as_chunks::<4>();
                             if !rem.is_empty() {
                                 return Err(format!(
@@ -1506,7 +1439,7 @@ impl<'a> ExtPacker<'a> {
             } else {
                 let r = self
                     .plan(layer, suffix, chunked_attn)
-                    .and_then(|plan| self.dequantise(name, &plan))
+                    .and_then(|plan| dequantise(self.threads, &self.lut, name, &plan))
                     .map(Cow::Owned);
                 self.stats.borrow_mut().dequantised_matrices += 1;
                 r
@@ -1530,7 +1463,7 @@ impl<'a> ExtPacker<'a> {
                 w8
             })
         } else if plan.any_fp8() || wide_mlp {
-            let r = self.dequantise(name, &plan).map(Cow::Owned);
+            let r = dequantise(self.threads, &self.lut, name, &plan).map(Cow::Owned);
             self.stats.borrow_mut().dequantised_matrices += 1;
             r
         } else {
@@ -1568,7 +1501,11 @@ fn configured_act_with(cfg: &Qwen3Config, env: &dyn Fn(&str) -> Option<PathBuf>)
 }
 
 /// The optional directory of cached quantised matrices: the configured one or `GAUDIUM_FP8_CACHE`.
+/// A load of edited weights keeps none.
 pub fn cache_dir_of(cfg: &Qwen3Config) -> Option<PathBuf> {
+    if crate::weight_patch::view::is_edited(&cfg.model_dir) {
+        return None;
+    }
     cfg.fp8_cache
         .clone()
         .or_else(|| env_path("GAUDIUM_FP8_CACHE"))
@@ -1610,10 +1547,6 @@ pub(crate) fn resolve_precision(
         .ok_or_else(|| match cfg.precision {
             crate::engine::fp8_graph::WeightPrecision::Lbf16 => format!(
                 "--precision lbf16 is currently only wired for Direct Muse Glimmer (not {:?}); use auto, bf16, or fp8",
-                spec.family
-            ),
-            crate::engine::fp8_graph::WeightPrecision::Fp8WoBf16 => format!(
-                "--precision fp8-wo-bf16 runs on Direct Qwen4 only (not {:?}); use auto, bf16, or fp8",
                 spec.family
             ),
             _ => format!(
@@ -2608,7 +2541,6 @@ mod tests {
         let mut cfg = Qwen3Config::new(PathBuf::new(), PathBuf::new());
         for (precision, word) in [
             (crate::engine::fp8_graph::WeightPrecision::HybridMoeFp8, "hybrid-moe-fp8"),
-            (crate::engine::fp8_graph::WeightPrecision::Fp8WoBf16, "fp8-wo-bf16"),
         ] {
             cfg.precision = precision;
             for family in [
@@ -2628,6 +2560,57 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The forms publishers write an FP8 matrix in: its scales by either name, one a block or one a row.
+    #[test]
+    fn every_form_of_a_published_fp8_matrix_reads_as_its_values() {
+        let (rows, cols) = (200usize, 300usize);
+        let code = |i: usize| if (i * 37) as u8 & 0x7F == 0x7F { 0 } else { (i * 37) as u8 };
+        let codes: Vec<u8> = (0..rows * cols).map(code).collect();
+        let scales = |n: usize| (0..n).map(|i| f32_to_bf16_rne(0.003 + 0.0007 * i as f32));
+        let bf16 = |n| scales(n).flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+        let wide = scales(6).flat_map(|s| bf16_to_f32(s).to_le_bytes()).collect::<Vec<u8>>();
+        let mut nan = codes.clone();
+        nan[cols + 5] = 0xFF;
+        let shape = || vec![rows as u64, cols as u64];
+        let entry = |name: &str, dtype, shape, data| (name.to_string(), dtype, shape, data);
+        let (_dir, store) = write_store("forms", &[
+            entry("block.weight", "F8_E4M3", shape(), codes.clone()),
+            entry("block.weight_scale", "BF16", vec![2, 3], bf16(6)),
+            entry("inv.weight", "F8_E4M3", shape(), codes.clone()),
+            entry("inv.weight_scale_inv", "F32", vec![2, 3], wide),
+            entry("row.weight", "F8_E4M3", shape(), codes.clone()),
+            entry("row.weight_scale", "BF16", vec![rows as u64, 1], bf16(rows)),
+            entry("plain.weight", "BF16", shape(), vec![7; 2 * rows * cols]),
+            entry("alone.weight", "F8_E4M3", shape(), codes.clone()),
+            entry("odd.weight", "F8_E4M3", shape(), codes.clone()),
+            entry("odd.weight_scale", "BF16", vec![1], bf16(1)),
+            entry("nan.weight", "F8_E4M3", shape(), nan),
+            entry("nan.weight_scale", "BF16", vec![2, 3], bf16(6)),
+            entry("int.weight", "I8", shape(), codes.clone()),
+        ]);
+        let (lut, scale) = (decode_lut(), scales(rows).map(bf16_to_f32).collect::<Vec<_>>());
+        let size = [rows as u64, cols as u64];
+        for (name, of) in [("block", [128, 128]), ("inv", [128, 128]), ("row", [1, cols])] {
+            let full = format!("{name}.weight");
+            check_matrices(&store, [(full.clone(), size)]).unwrap();
+            let made = matrix_bf16(&store, &full, size).unwrap();
+            assert!(matches!(made, Cow::Owned(_)));
+            for (i, &v) in made.as_chunks::<2>().0.iter().enumerate() {
+                let (r, c) = (i / cols, i % cols);
+                let s = scale[r / of[0] * cols.div_ceil(of[1]) + c / of[1]];
+                assert_eq!(u16::from_le_bytes(v), f32_to_bf16_rne(lut[code(i) as usize] * s), "{name} [{r}, {c}]");
+            }
+        }
+        // a matrix in BF16 is the file's own bytes
+        assert!(matches!(matrix_bf16(&store, "plain.weight", size).unwrap(), Cow::Borrowed(b) if b == &vec![7; 2 * rows * cols][..]));
+        for (name, why) in [("alone", "has no"), ("odd", "expected BF16 or F32"), ("int", "dtype I8"), ("gone", "missing")] {
+            let e = check_matrices(&store, [(format!("{name}.weight"), size)]).unwrap_err();
+            assert!(e.contains(why), "{name}: {e}");
+        }
+        assert!(check_matrices(&store, [("block.weight".into(), [300, 200])]).is_err());
+        assert!(matrix_bf16(&store, "nan.weight", size).unwrap_err().contains("NaN"));
     }
 
     #[test]
@@ -2696,7 +2679,7 @@ mod tests {
 
         // 2-D dense Src::row_f32 exact f32 accuracy across all 4 (rb, cb) blocks
         let src_o = p.src(&format!("{lp}self_attn.o_proj.weight"), 256, 256).unwrap();
-        assert!(src_o.scale_f32);
+        assert!(src_o.scale.unwrap().f32);
         let mut row_buf = vec![0.0f32; hid];
         for (r, rb) in [(5usize, 0usize), (133, 1)] {
             assert!(src_o.row_f32(r, &lut, &mut row_buf));
@@ -2718,7 +2701,7 @@ mod tests {
             let src_gu = p
                 .src_expert(&format!("{lp}mlp.experts.gate_up_proj"), e as u64, 256, 256)
                 .unwrap();
-            assert!(src_gu.scale_f32);
+            assert!(src_gu.scale.unwrap().f32);
             assert!(src_gu.row_f32(130, &lut, &mut row_buf));
             let code = gu_q[(e * 256 + 130) * hid + 140];
             let want = e4m3_to_f32(code) * gu_sc[e * 4 + 1 * 2 + 1];

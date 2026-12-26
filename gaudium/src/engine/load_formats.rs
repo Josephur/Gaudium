@@ -52,23 +52,21 @@ pub enum Weights {
     Bf16,
     Fp8,
     Fp8Experts,
-    /// FP8 with the attention output matrix in BF16.
-    Fp8WoBf16,
     Lbf16,
     LowBit,
 }
 
 impl Weights {
-    pub const ALL: [Self; 6] = [Self::Bf16, Self::Fp8, Self::Fp8WoBf16, Self::Fp8Experts, Self::Lbf16, Self::LowBit];
+    pub const ALL: [Self; 5] = [Self::Bf16, Self::Fp8, Self::Fp8Experts, Self::Lbf16, Self::LowBit];
 
-    /// The format a load of `precision` runs; `None`: the checkpoint decides.
+    /// The format a load of `precision`, in its family's name ([`WeightPrecision::form`]), runs; `None`:
+    /// the checkpoint decides.
     pub fn of(precision: WeightPrecision) -> Option<Self> {
         match precision {
             WeightPrecision::Auto => None,
             WeightPrecision::Bf16 => Some(Self::Bf16),
-            WeightPrecision::Fp8 => Some(Self::Fp8),
+            WeightPrecision::Fp8 | WeightPrecision::Fp8All => Some(Self::Fp8),
             WeightPrecision::HybridMoeFp8 => Some(Self::Fp8Experts),
-            WeightPrecision::Fp8WoBf16 => Some(Self::Fp8WoBf16),
             WeightPrecision::Lbf16 => Some(Self::Lbf16),
         }
     }
@@ -77,16 +75,19 @@ impl Weights {
     pub fn precision(self) -> Option<WeightPrecision> {
         match self {
             Self::Bf16 => Some(WeightPrecision::Bf16),
-            Self::Fp8 => Some(WeightPrecision::Fp8),
+            Self::Fp8 => Some(WeightPrecision::Fp8All),
             Self::Fp8Experts => Some(WeightPrecision::HybridMoeFp8),
-            Self::Fp8WoBf16 => Some(WeightPrecision::Fp8WoBf16),
             Self::Lbf16 => Some(WeightPrecision::Lbf16),
             Self::LowBit => None,
         }
     }
 
+    /// The name on the page. (`--precision fp8` is the family's own FP8 form; here it is every matrix.)
     pub fn word(self) -> &'static str {
-        self.precision().map_or("low-bit", WeightPrecision::flag_name)
+        match self {
+            Self::Fp8 => "fp8",
+            _ => self.precision().map_or("low-bit", WeightPrecision::flag_name),
+        }
     }
 
     pub fn label(self) -> &'static str {
@@ -94,7 +95,6 @@ impl Weights {
             Self::Bf16 => "BF16",
             Self::Fp8 => "FP8",
             Self::Fp8Experts => "FP8 experts",
-            Self::Fp8WoBf16 => "FP8, attention output BF16",
             Self::Lbf16 => "LBF16",
             Self::LowBit => "Low-bit file",
         }
@@ -108,8 +108,7 @@ impl Weights {
             Self::Bf16 => "every matrix in BF16",
             Self::Fp8 if shape.experts => "the matrices of the layers and the experts in FP8; embedding, output layer and norms stay BF16",
             Self::Fp8 => "the matrices of the layers in FP8; embedding, output layer and norms stay BF16",
-            Self::Fp8Experts => "only the experts in FP8, everything else in BF16",
-            Self::Fp8WoBf16 => "as FP8, but the output matrix of the attention stays BF16",
+            Self::Fp8Experts => "only the experts in FP8, everything else in BF16: the usual FP8 of this model",
             Self::Lbf16 => "BF16 packed without loss, about a quarter smaller",
             Self::LowBit => "2 to 8 bits, as a GGUF or AutoRound file has them",
         }
@@ -214,8 +213,6 @@ pub fn weights(shape: &Shape, format: Weights) -> Support {
         (Weights::Bf16, _) => Built,
         (Weights::Fp8, Inkling2) => NotYet(INKLING, "Only the experts can be FP8 so far, not the other matrices."),
         (Weights::Fp8, Qwen3 | Qwen35Dense | Qwen35Moe | Qwen4Moe | MuseGlimmer | Gemma4) => Built,
-        (Weights::Fp8WoBf16, Qwen4Moe) => Built,
-        (Weights::Fp8WoBf16, _) => NotYet(ALL_FORMATS, "Keeping the attention output in BF16 is a choice of Qwen4 only so far."),
         (Weights::Fp8Experts, _) if !shape.experts => Never("This model has no experts."),
         (Weights::Fp8Experts, Qwen4Moe | Inkling2) => Built,
         (Weights::Fp8Experts, _) => NotYet(ALL_FORMATS, "Here the experts are FP8 only together with the other matrices."),
@@ -231,12 +228,11 @@ pub fn cache(shape: &Shape, format: Cache, weights: Weights) -> Support {
     use ModelFamily::*;
     match (format, shape.family) {
         (_, Qwen3Moe | Gemma4Assistant) => no_direct(),
-        (Cache::Bf16, _) => Built,
+        (Cache::Bf16, _) | (Cache::Bf16Fp8, Qwen4Moe) => Built,
         (Cache::Fp8Int4, _) => NotYet(ALL_FORMATS, "INT4 values beside FP8 keys run on the old engine only."),
         (Cache::Bf16Fp8, Qwen3 | Qwen35Dense | Qwen35Moe | MuseGlimmer) if weights == Weights::Fp8 => Built,
         (Cache::Bf16Fp8, Qwen3 | Qwen35Dense | Qwen35Moe | MuseGlimmer) => NotYet(ALL_FORMATS, "FP8 values beside BF16 keys need FP8 weights so far."),
         (Cache::Bf16Fp8, Gemma4) => NotYet(GEMMA, "Here the values are FP8 only together with the keys."),
-        (Cache::Bf16Fp8, Qwen4Moe) => NotYet(561, "This model keeps its values in BF16 so far."),
         (Cache::Bf16Fp8, Inkling2) => NotYet(INKLING, "This model keeps its values in BF16 so far."),
         (Cache::Fp8, Qwen3 | Qwen35Dense) if shape.embeds => NotYet(ALL_FORMATS, "Embeddings keep BF16 keys so far."),
         (Cache::Fp8, Qwen3 | Qwen35Dense | Gemma4) => Built,
@@ -261,7 +257,8 @@ pub fn drafter(shape: &Shape, kind: Kind, own: bool) -> Support {
     match (kind, shape.family) {
         (Kind::DFlash2, Qwen35Moe) if shape.lanes > ROUTED_LANES => NotYet(ALL_FORMATS, "This model drafts on 1 to 8 slots only so far."),
         (Kind::DFlash2, Qwen3 | Qwen35Dense | Qwen35Moe | Qwen4Moe | MuseGlimmer) => Built,
-        (Kind::DFlash2, Gemma4) => NotYet(GEMMA, "Gemma 4 drafts with the drafter made for its size only so far."),
+        (Kind::DFlash2, Gemma4) if shape.lanes <= 1 => Built,
+        (Kind::DFlash2, Gemma4) => NotYet(GEMMA, "On several slots Gemma 4 drafts with the drafter made for its size only so far."),
         (Kind::DSpine, Qwen3 | Qwen35Dense) => Built,
         (Kind::Mtp, Gemma4 | Inkling2) => Built,
         (Kind::Mtp, Qwen35Dense | Qwen35Moe | Qwen4Moe) if own => NotYet(ALL_FORMATS, "The file has an MTP head; it runs on the old engine only."),
@@ -279,10 +276,9 @@ pub fn draft_format(shape: &Shape, kind: Kind, fp8: bool) -> Option<Support> {
     use ModelFamily::*;
     match (kind, shape.family) {
         (Kind::DSpine, Qwen3 | Qwen35Dense) => None,
-        (_, MuseGlimmer) => Some(Built),
+        (_, MuseGlimmer) | (Kind::DFlash2, Qwen3 | Qwen35Dense | Qwen35Moe) | (Kind::Mtp, Gemma4) => Some(Built),
         _ if !fp8 => Some(Built),
         (_, Inkling2) => Some(NotYet(INKLING, "This model's drafter runs in BF16 so far.")),
-        (_, Gemma4) => Some(NotYet(GEMMA, "This model's drafter runs in BF16 so far.")),
         _ => Some(NotYet(ALL_FORMATS, "This model's drafter runs in BF16 so far.")),
     }
 }
@@ -320,7 +316,10 @@ pub fn loaded(cfg: &EngineConfig) -> Result<Loaded, String> {
             spec = muse_glimmer::direct::descriptor(cfg)?;
             draft_fp8 = drafter.map(|_| muse_glimmer::direct::drafter_fp8(cfg, spec.fp8_weights));
         }
-        ModelFamily::Gemma4 => spec = gemma4::direct::admitted_spec(cfg)?,
+        ModelFamily::Gemma4 => {
+            spec = gemma4::direct::admitted_spec(cfg)?;
+            draft_fp8 = drafter.map(|_| cfg.step.draft_fp8 == Some(true));
+        }
         ModelFamily::Inkling2 => spec.fp8_moe_experts = inkling2::direct::worker::admitted_fp8_experts(cfg)?,
         _ => {
             let own;
@@ -337,7 +336,7 @@ pub fn loaded(cfg: &EngineConfig) -> Result<Loaded, String> {
 /// there; this says that somebody saw it answer on a card. The page notes the difference and greys nothing
 /// out for it. A line is added with the run that proves it.
 #[rustfmt::skip]
-const RECORDED: [(ModelFamily, bool, Weights, Cache, Option<Kind>, Option<bool>, u8); 22] = {
+const RECORDED: [(ModelFamily, bool, Weights, Cache, Option<Kind>, Option<bool>, u8); 30] = {
     use {Cache as C, Kind::*, ModelFamily::*, Weights as W};
     const FP8: Option<bool> = Some(true);
     const BF16: Option<bool> = Some(false);
@@ -364,9 +363,18 @@ const RECORDED: [(ModelFamily, bool, Weights, Cache, Option<Kind>, Option<bool>,
         (Qwen4Moe, true, W::Bf16, C::Bf16, Some(DFlash2), BF16, 3),
         (Qwen4Moe, true, W::Bf16, C::Bf16, None, None, 3),
         (Gemma4, false, W::Bf16, C::Bf16, Some(Mtp), BF16, 1),
-        (Gemma4, false, W::Bf16, C::Bf16, None, None, 1),
-        (Gemma4, false, W::Fp8, C::Bf16, None, None, 1),
+        (Gemma4, false, W::Bf16, C::Bf16, None, None, 3),
+        (Gemma4, false, W::Fp8, C::Bf16, None, None, 3),
         (Inkling2, true, W::Bf16, C::Bf16, Some(Mtp), BF16, 1),
+        // the task bar of Qwen4 and the FP8 drafters, #447 and #561
+        (Qwen4Moe, true, W::Fp8Experts, C::Bf16, None, None, 2),
+        (Qwen4Moe, true, W::Fp8, C::Bf16, None, None, 2),
+        (Qwen4Moe, true, W::Fp8, C::Bf16, Some(DFlash2), BF16, 1),
+        (Qwen35Dense, false, W::Bf16, C::Bf16, Some(DFlash2), BF16, 1),
+        (Qwen35Dense, false, W::Bf16, C::Bf16, Some(DFlash2), FP8, 1),
+        (Gemma4, false, W::Bf16, C::Bf16, Some(Mtp), FP8, 1),
+        (MuseGlimmer, false, W::Fp8, C::Bf16Fp8, None, None, 2),
+        (Qwen35Dense, false, W::Fp8, C::Bf16, None, None, 1),
     ]
 };
 
@@ -401,7 +409,8 @@ mod tests {
         use crate::core::kv_cache::parse_kv_cache;
         for w in Weights::ALL {
             assert_eq!(w.precision().and_then(Weights::of).unwrap_or(Weights::LowBit), w);
-            assert_eq!(w.precision(), WeightPrecision::parse(w.word()));
+            let same = |p: WeightPrecision| p.form(ModelFamily::MuseGlimmer);
+            assert_eq!(w.precision().map(same), WeightPrecision::parse(w.word()).map(same));
         }
         assert_eq!(Weights::of(WeightPrecision::Auto), None);
         for c in Cache::ALL {
