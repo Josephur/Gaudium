@@ -627,7 +627,7 @@ impl Resident<'_, '_> {
                 if steer_tainted {
                     kept.spoiled();
                 } else {
-                    kept.stopped(s, prompt, &ids, &lane, !probe_prefix_only)?;
+                    kept.stopped(s, prompt, &ids, &mut lane, !probe_prefix_only)?;
                 }
                 report.stopped_by_cancel = true;
                 return Ok(report);
@@ -638,7 +638,7 @@ impl Resident<'_, '_> {
                     if steer_tainted {
                         kept.spoiled();
                     } else {
-                        kept.stopped(s, prompt, &ids, &lane, !probe_prefix_only)?;
+                        kept.stopped(s, prompt, &ids, &mut lane, !probe_prefix_only)?;
                     }
                     report.stopped_by_cancel = true;
                     return Ok(report);
@@ -657,7 +657,7 @@ impl Resident<'_, '_> {
                     if steer_tainted {
                         kept.spoiled();
                     } else {
-                        kept.stopped(s, prompt, &ids, &lane, consistent)?;
+                        kept.stopped(s, prompt, &ids, &mut lane, consistent)?;
                     }
                     report.stopped_by_cancel = true;
                     return Ok(report);
@@ -694,7 +694,7 @@ impl Resident<'_, '_> {
                             if steer_tainted {
                                 kept.spoiled();
                             } else {
-                                kept.stopped(s, prompt, &ids, &lane, consistent)?;
+                                kept.stopped(s, prompt, &ids, &mut lane, consistent)?;
                             }
                             report.stopped_by_cancel = true;
                             return Ok(report);
@@ -715,7 +715,7 @@ impl Resident<'_, '_> {
                             if steer_tainted {
                                 kept.spoiled();
                             } else {
-                                kept.stopped(s, prompt, &ids, &lane, consistent)?;
+                                kept.stopped(s, prompt, &ids, &mut lane, consistent)?;
                             }
                             report.stopped_by_cancel = true;
                             return Ok(report);
@@ -745,7 +745,7 @@ impl Resident<'_, '_> {
                                 continue 'prompt_pass;
                             }
                         } else if verdict.armed && verdict.dose != 0.0 {
-                            kept.stopped(s, prompt, &ids, &lane, false)?;
+                            kept.stopped(s, prompt, &ids, &mut lane, false)?;
                             active_dose = verdict.dose;
                             continue 'prompt_pass;
                         }
@@ -785,9 +785,9 @@ impl Resident<'_, '_> {
                             }
                             lane.advance(&input, n)?;
                             s.settle(&mut lane, input.len())?;
-                            kept.drained(s, &plan, from, &lane, true)?;
+                            kept.drained(s, &plan, from, &mut lane, true)?;
                         }
-                        kept.stopped(s, prompt, &ids, &lane, whole)?;
+                        kept.stopped(s, prompt, &ids, &mut lane, whole)?;
                     }
                     report.stopped_by_cancel = true;
                     return Ok(report);
@@ -821,7 +821,7 @@ impl Resident<'_, '_> {
                 if !last {
                     s.settle(&mut lane, input.len())?;
                 }
-                kept.drained(s, &plan, from, &lane, eligible)?;
+                kept.drained(s, &plan, from, &mut lane, eligible)?;
                 consistent = eligible;
                 if last {
                     if steer_tainted {
@@ -1179,13 +1179,14 @@ mod tests {
     fn read_saving(table: &mut PrefixCache, prompt: &[i32], images: &[ImageId], wide: &[usize], limit: usize, due: Option<u64>, reuse: Reuse) -> (usize, Vec<(usize, usize, usize)>) {
         let tile = table.tile() as usize;
         let plan = table.plan(prompt, images, reuse, false);
-        let (mut pos, mut settled, mut blocks) = (plan.resume as usize, false, Vec::new());
+        // (a position is kept of a settled lane)
+        let (mut pos, mut settled, mut blocks) = (plan.resume as usize, true, Vec::new());
         let mut kept = 0;
         // (a request that resumes at the row saves the state it starts from)
         let mut saved = due.is_none_or(|row| row <= plan.resume);
         while pos < prompt.len() {
             let keep = next_capture(&plan, tile as u64, pos as u64).map(|at| at as usize);
-            let (input, n) = prompt_block(prompt, pos, limit, wide, settled || pos == 0, keep, EDGE).unwrap();
+            let (input, n) = prompt_block(prompt, pos, limit, wide, settled, keep, EDGE).unwrap();
             assert_eq!(input[..n], prompt[pos..pos + n]);
             assert!(pos + input.len() <= limit);
             let (from, end) = (pos, pos + n);
@@ -1198,7 +1199,7 @@ mod tests {
                 assert_eq!(n, input.len(), "a padded block's state is not the prompt's");
             }
             blocks.push((from, input.len(), n));
-            (pos, settled) = (end, input.len() > 8);
+            (pos, settled) = (end, input.len() > 8 || slot.is_some());
         }
         assert_eq!(kept, plan.captures.len());
         assert!(saved, "the prompt of {} rows went past row {due:?} without saving it", prompt.len());
@@ -1209,12 +1210,7 @@ mod tests {
     }
 
     fn table(wide: &[usize]) -> PrefixCache {
-        saved_table(wide, false)
-    }
-
-    /// The table of a load with (`saved`) or without host memory for its prompts.
-    fn saved_table(wide: &[usize], saved: bool) -> PrefixCache {
-        kept::table(&wide.iter().map(|&w| w as u64).collect::<Vec<_>>(), saved, 8, 1)
+        kept::table(&wide.iter().map(|&w| w as u64).collect::<Vec<_>>(), 8, 1)
     }
 
     // The state at a row does not depend on the widths that led there (measured on the card: 8-,
@@ -1227,7 +1223,7 @@ mod tests {
             (8192, &[64, 256]), (8192, &[32, 64, 256]), (8192, &[64, 128]), (8192, &[32, 64, 512]), (8192, &[32, 64, 512, 2048])] {
             for short in (1..700).step_by(3).chain((limit - 300..limit).step_by(37)) {
                 for (i, long) in [short + 1, short + 9, short + 64, short + 257, limit].into_iter().enumerate().filter(|&(_, l)| l <= limit) {
-                    let mut t = saved_table(wide, (short + i) % 2 == 0);
+                    let mut t = table(wide);
                     read(&mut t, &vec![1; short], &[], wide, limit);
                     let grid = t.tile() as usize;
                     let (resume, _) = read(&mut t, &vec![1; long], &[], wide, limit);
@@ -1246,7 +1242,7 @@ mod tests {
             for (i, turn) in (1..1_400).step_by(7).chain([512, 1_024, 5_000, 8_100]).enumerate() {
                 let saved = 600 * (i % 3);
                 let next = [Reuse::Keep, Reuse::Ahead].map(|reuse| {
-                    let mut t = saved_table(wide, i % 2 == 0);
+                    let mut t = table(wide);
                     if saved > 0 && saved < turn {
                         read(&mut t, &vec![1; saved], &[], wide, limit);
                     }
@@ -1269,7 +1265,7 @@ mod tests {
         use crate::prompt_store::SaveAt;
         for wide in [&[][..], &[32], &[64], &[32, 64], &[32, 64, 128], &[32, 64, 256], &[32, 64, 512], &[32, 64, 512, 2048]] {
             for len in (700..1_400).step_by(13).chain([9_974, 29_538]) {
-                for at in [SaveAt::Last, SaveAt::Row(100), SaveAt::Row(500), SaveAt::Row(20_100)] {
+                for at in [SaveAt::Last, SaveAt::Row(200), SaveAt::Row(500), SaveAt::Row(20_100)] {
                     let mut t = table(wide);
                     let Some(row) = save_row(at, len as u64, t.tile()) else {
                         assert_eq!(at, SaveAt::Row(20_100));
@@ -1296,8 +1292,8 @@ mod tests {
     fn a_follow_up_resumes_behind_an_image_wherever_it_ends() {
         let wide = [32, 64, 256];
         let limit = 262_144;
-        for (saved, (len, at, rows)) in [false, true].into_iter().flat_map(|s| [(9_974, 20, 1_000), (9_974, 4_700, 1_000), (9_974, 8_700, 1_000), (3_000, 1_900, 1_000), (1_100, 4, 1_000)].map(|c| (s, c))) {
-            let grid = saved_table(&wide, saved).tile() as usize;
+        for (len, at, rows) in [(9_974, 20, 1_000), (9_974, 4_700, 1_000), (9_974, 8_700, 1_000), (3_000, 1_900, 1_000), (1_100, 4, 1_000)] {
+            let grid = table(&wide).tile() as usize;
             for off in 0..64 {
                 let start = at + off;
                 let end = start + rows;
@@ -1305,7 +1301,7 @@ mod tests {
                 let image = [ImageId { start: start as u64, len: rows as u64, rows: 1, cols: rows as u64, pixels: [7, 7] }];
                 let mut prompt: Vec<i32> = (0..len as i32).collect();
                 prompt[start..end].fill(-1);
-                let mut t = saved_table(&wide, saved);
+                let mut t = table(&wide);
                 let (_, blocks) = read(&mut t, &prompt, &image, &wide, limit);
                 let last = (len - 9) / grid * grid;
                 let mut next = prompt.clone();
@@ -1319,14 +1315,14 @@ mod tests {
 
                 // another question on the same image, new from the first token behind it (the one
                 // that closes the image): on from less than a block before the image's end
-                let mut t = saved_table(&wide, saved);
+                let mut t = table(&wide);
                 read(&mut t, &prompt, &image, &wide, limit);
                 let mut other = prompt[..end + 1].to_vec();
                 other.resize(end + 200, -5);
                 assert_eq!(read(&mut t, &other, &image, &wide, limit).0, end / grid * grid);
                 // another picture in the same place: on from before it
                 let other = [ImageId { pixels: [8, 8], ..image[0] }];
-                let mut t = saved_table(&wide, saved);
+                let mut t = table(&wide);
                 read(&mut t, &prompt, &image, &wide, limit);
                 assert!(read(&mut t, &prompt, &other, &wide, limit).0 <= start);
             }

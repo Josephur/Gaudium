@@ -67,12 +67,17 @@ const ROUND_TILES: u64 = 64;
 /// A prompt read once is saved on the next request's time when what that waits for takes at most the
 /// `1 / QUICK_SAVE`th part of reading it again.
 const QUICK_SAVE: u128 = 6;
+
+/// A request waits for the save of older positions, whose slots it would write to, for the
+/// `1 / QUICK_STATES`th part of its reading at most. The others stay on the card until it is idle, and the
+/// request keeps fewer positions of its own.
+const QUICK_STATES: u128 = 100;
 /// Prompts that left the card unsaved and are remembered, for the case that they come back.
 const LOST: usize = 32;
 /// A copy below this does not update a measured rate (its fixed costs would dominate).
 const RATE_MIN_BYTES: u64 = 32 * 1024 * 1024;
-/// Bytes a copy must move to count as much as all the copies before it.
-const RATE_WEIGHT: u128 = 1 << 30;
+/// The bytes of earlier copies a measured rate stands for at most: a copy of as many counts as much as they do.
+const RATE_WEIGHT: u64 = 1 << 30;
 /// Rows a step of other lanes writes at most to one that waits, from the row behind its held ones on.
 const PARKED_ROWS: u64 = 64;
 /// Bytes the rates are first measured with, when the engine is loaded.
@@ -172,13 +177,30 @@ fn over(done: u64, piece: u64, most: u64) -> bool {
     done > 0 && done.saturating_add(piece) > most
 }
 
-/// `true`: copying `bytes` out takes at most `1 / QUICK_SAVE` of the time reading `rows` again
-/// would. `false` while a rate is not known.
-// TODO(rusty-bends-overhaul): exact in 128 bits, true only with both rates known, and never true
-// for a longer copy when it is false for a shorter one.
-fn quick_save(bytes: u64, rows: u64, rates: &Rates) -> bool {
+/// The rate `old`, which stands for so many bytes, and the one `new` was copied at, as one.
+// TODO(rusty-bends-overhaul): it lies between the two, and stands for RATE_WEIGHT bytes at most.
+fn rate_with(old: (u64, u64), new: (u64, u64)) -> (u64, u64) {
+    // (so that no product or sum overflows, whatever the clock says)
+    let (old, new) = ((old.0, old.1.min(RATE_WEIGHT)), (new.0, new.1.min(1 << 40)));
+    let n = u128::from(old.1) + u128::from(new.1);
+    if old.0 == 0 || n == 0 {
+        return (new.0, new.1.min(RATE_WEIGHT));
+    }
+    let sum = u128::from(old.0) * u128::from(old.1) + u128::from(new.0) * u128::from(new.1);
+    ((sum / n) as u64, n.min(u128::from(RATE_WEIGHT)) as u64)
+}
+
+/// `true`: copying `bytes` out takes at most `1 / part` of the time reading `rows` again takes, with both
+/// rates known.
+// TODO(rusty-bends-overhaul): never `true` for more bytes or fewer rows where it is `false`.
+fn copies_within(part: u128, bytes: u64, rows: u64, rates: &Rates) -> bool {
     let (save, read) = (u128::from(bytes) * u128::from(rates.prefill_rows), u128::from(rows) * u128::from(rates.to_host));
-    rates.to_host > 0 && rates.prefill_rows > 0 && save.saturating_mul(QUICK_SAVE) <= read
+    rates.to_host > 0 && rates.prefill_rows > 0 && save.saturating_mul(part) <= read
+}
+
+/// [`copies_within`] for a prompt read once.
+fn quick_save(bytes: u64, rows: u64, rates: &Rates) -> bool {
+    copies_within(QUICK_SAVE, bytes, rows, rates)
 }
 
 /// The first half of a prompt that left the card without being saved: its ids and their digest. (Not all
@@ -709,6 +731,8 @@ pub struct HostTier {
     /// The device may hold kept positions host memory lacks.
     unsaved: bool,
     rates: Rates,
+    /// The bytes behind the two copy rates, to host and to the device, [`RATE_WEIGHT`] at most.
+    rated: [u64; 2],
     /// A test's rates, which no clock changes.
     #[cfg(test)]
     fixed: bool,
@@ -763,6 +787,7 @@ impl HostTier {
             park_offer: 0,
             unsaved: false,
             rates: Rates::default(),
+            rated: [0; 2],
             #[cfg(test)]
             fixed: false,
             last: TierReport::default(),
@@ -862,8 +887,9 @@ impl HostTier {
         self.seen.insert(id, writes.get(&id).copied().unwrap_or(0));
     }
 
+    /// Rates known from elsewhere: they count like the first copies of a load.
     pub fn set_rates(&mut self, rates: Rates) {
-        self.rates = rates;
+        (self.rates, self.rated) = (rates, [CALIBRATE_BYTES; 2]);
     }
 
     /// Keeps these rates whatever copies and prompts take.
@@ -911,11 +937,11 @@ impl HostTier {
 
     /// A copy moves the rate it was measured at towards its own, the more the more it moved: a
     /// short one, which a request cut or whose threads had just started, says little.
-    // TODO(rusty-bends-overhaul): the rate stays between the old one and the copy's.
-    fn note_rate(slot: &mut u64, st: &XferStats) {
-        if st.bytes >= RATE_MIN_BYTES && st.rate() > 0 {
-            let (old, new, n) = (u128::from(*slot), u128::from(st.rate()), u128::from(st.bytes));
-            *slot = if old == 0 { st.rate() } else { ((old * RATE_WEIGHT + new * n) / (RATE_WEIGHT + n)) as u64 };
+    fn note_rate(&mut self, to_host: bool, st: &XferStats) {
+        if self.measures() && st.bytes >= RATE_MIN_BYTES && st.rate() > 0 {
+            let slot = if to_host { &mut self.rates.to_host } else { &mut self.rates.to_device };
+            let behind = &mut self.rated[usize::from(!to_host)];
+            (*slot, *behind) = rate_with((*slot, *behind), (st.rate(), st.bytes));
         }
     }
 
@@ -943,6 +969,7 @@ impl HostTier {
         let (up, _) = copier.to_device(&pieces)?;
         self.rates.to_host = down.rate();
         self.rates.to_device = up.rate();
+        self.rated = [down.bytes, up.bytes];
         Ok(())
     }
 
@@ -1164,9 +1191,7 @@ impl HostTier {
         self.replaced(found.entry, from, to, was);
         self.ring_owner = None;
         self.note_read(found.entry);
-        if self.measures() {
-            Self::note_rate(&mut self.rates.to_device, &st);
-        }
+        self.note_rate(false, &st);
         let has = [from.min(if was.1 > 0 { was.0 } else { from }), to.max(was.1)].map(|t| pc_boundary(t, self.rows.tile()));
         table.rows_brought(&view.tokens, &view.images, has.into());
         self.parks_at(table.held().0.len() as u64);
@@ -1381,9 +1406,7 @@ impl HostTier {
                     self.ring_owner = None;
                 }
                 self.note_read(found.entry);
-                if self.measures() {
-                    Self::note_rate(&mut self.rates.to_device, &st);
-                }
+                self.note_rate(false, &st);
                 let mut ms = t0.elapsed().as_secs_f64() * 1e3;
                 // (with the slices that went ahead)
                 if back_of == found.entry {
@@ -1656,9 +1679,7 @@ impl HostTier {
             store.sum_rows(entry, have, (0..done_tiles as usize).map(|i| block_sum(&sums, i * per_tile, per_tile)));
             rep.bytes += st.bytes;
             rep.sum_ms += st.sum_s * 1e3;
-            if self.measures() {
-                Self::note_rate(&mut self.rates.to_host, &st);
-            }
+            self.note_rate(true, &st);
             if hc_rows_added(have, now) {
                 let (lo, hi) = self.clean.get(&entry).copied().unwrap_or((have, have));
                 self.clean.insert(
@@ -3329,6 +3350,113 @@ mod tests {
         assert!(!quick_save(u64::MAX, 1, &rates(1, u64::MAX)));
     }
 
+    /// The first copies of a load are small and may be far off: what decides follows the real ones, also those
+    /// behind a request, and stays between the rates it was measured at.
+    #[test]
+    fn the_rate_follows_the_real_copies() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(rate_with((0, 0), (700, 5)), (700, 5));
+        // the first copies count as what they moved, and all earlier ones as RATE_WEIGHT bytes at most
+        assert_eq!(rate_with((3000, CALIBRATE_BYTES), (1000, 7 * CALIBRATE_BYTES)), (1250, RATE_WEIGHT));
+        assert_eq!(rate_with((3000, RATE_WEIGHT), (1000, RATE_WEIGHT)), (2000, RATE_WEIGHT));
+        assert_eq!(rate_with((3000, u64::MAX), (u64::MAX, u64::MAX)).1, RATE_WEIGHT);
+        let mut r = rig(64 << 20, 4);
+        let st = |bytes, wall_s| XferStats { bytes, wall_s, ..Default::default() };
+        r.tier.set_rates(Rates { to_host: 3000 * MIB, to_device: 5000 * MIB, prefill_rows: 1 });
+        r.tier.note_rate(true, &st(RATE_MIN_BYTES - 1, 10.0));
+        assert_eq!(r.tier.rates().to_host, 3000 * MIB, "a short copy says little");
+        r.tier.note_rate(true, &st(896 * MIB, 0.896));
+        assert_eq!((r.tier.rates().to_host, r.tier.rates().to_device), (1250 * MIB, 5000 * MIB));
+        // a prompt saved behind a request, in slices: its copies count as one
+        let a = prompt(8 * 512 + 100, 1);
+        let mut r = once_read(&a, 8);
+        r.tier.begin_request(&mut r.table, &mut r.dev, &prompt(300, 2), &[], true, false).unwrap();
+        while r.tier.has_behind() {
+            let before = r.dev.down;
+            r.tier.save_behind(&mut r.dev, Goal::Rest(1), &mut || false).unwrap();
+            assert!(r.dev.down > before || !r.tier.has_behind());
+            let moved = r.tier.behind.as_ref().map(|b| b.moved.bytes);
+            assert!(moved.is_none_or(|n| n == r.dev.down), "every slice counts");
+        }
+    }
+
+    /// A load whose first copies were far faster than the real ones saves one prompt behind a request, and no
+    /// more: 1,588 MiB that took 2.3 s, as measured on a busy host, against 3.13 GiB/s at the start. Where the
+    /// real copies are as fast, the next prompt is saved too.
+    #[test]
+    fn a_start_rate_that_was_too_high_costs_one_prompt() {
+        const MIB: u64 = 1 << 20;
+        for (took, saved) in [(2.306, false), (0.4, true)] {
+            let mut r = rig(64 << 20, 4);
+            r.tier = r.tier.saving_behind();
+            let read = |salt| prompt(8 * 512 + 100, salt);
+            r.request(&read(1), true);
+            r.tier.set_rates(Rates { to_host: 3205 * MIB, to_device: 100 << 30, prefill_rows: 1 });
+            // (reading takes so long that a copy at 3,100 MiB/s is just quick enough)
+            let wait = r.tier.waits_for(&r.table, read(2).len() as u64);
+            let prefill = 8 * 512 * 3100 * MIB / (6 * wait);
+            r.tier.rates.prefill_rows = prefill;
+            r.request(&read(2), true);
+            let behind = r.tier.behind.as_mut().expect("the first prompt is saved behind the second");
+            behind.moved = XferStats { bytes: 1588 * MIB, wall_s: took, ..Default::default() };
+            r.tier.save_behind(&mut r.dev, Goal::Rest(u64::MAX), &mut || false).unwrap();
+            let rate = r.tier.rates().to_host / MIB;
+            assert!(if saved { rate > 3100 } else { rate < 1000 }, "{rate} MiB/s");
+            r.tier.rates.prefill_rows = prefill;
+            r.request(&read(3), true);
+            assert_eq!(r.tier.has_behind(), saved, "{took} s");
+        }
+    }
+
+    /// A card whose every copy to the host is stopped after so many pieces.
+    struct Few<'a>(&'a mut FakeDev, usize);
+
+    impl Copier for Few<'_> {
+        fn to_host(&mut self, pieces: &[Piece], _: &mut dyn FnMut() -> bool) -> Result<(usize, XferStats, Sums), String> {
+            self.0.to_host(&pieces[..pieces.len().min(self.1)], &mut || false)
+        }
+        fn to_device(&mut self, pieces: &[Piece]) -> Result<(XferStats, Sums), String> {
+            self.0.to_device(pieces)
+        }
+    }
+
+    /// All tiles a request waits for go in one copy. One that is stopped after any number of buffers goes on
+    /// where it was, also inside a tile, and copies nothing twice; one that fails leaves whole tiles or nothing.
+    #[test]
+    fn many_tiles_in_one_copy_arrive_whole_wherever_it_is_stopped() {
+        let a = prompt(8 * 512 + 100, 1);
+        let next = [&a[..], &prompt(300, 5)].concat();
+        let (rows, state) = Rig::cold(&next, 8 * 512, 4);
+        let mut inside = 0;
+        for most in [1, 2, 3, 5, 9, 30] {
+            let mut r = once_read(&a, 8);
+            r.tier.begin_request(&mut r.table, &mut r.dev, &prompt(300, 2), &[], true, false).unwrap();
+            let all = r.tier.behind_rest();
+            let must = r.tier.behind.as_ref().unwrap().left.len() as u64;
+            let mut calls = 0;
+            while r.tier.has_behind() {
+                let mut asked = 0;
+                // (one copy a call)
+                r.tier.save_behind(&mut Few(&mut r.dev, most), Goal::Rest(u64::MAX), &mut || { asked += 1; asked > 1 }).unwrap();
+                inside += u32::from(r.dev.down < 8 * r.tier.rows.tile_bytes() && r.dev.down % r.tier.rows.tile_bytes() != 0);
+                calls += 1;
+                assert!(calls < 200, "it comes to an end");
+            }
+            assert_eq!(r.dev.down, all + (must - 1) * r.tier.state_bytes, "nothing twice");
+            let mut lane = rig_on(Arc::clone(&r.cache), 4, false, [7, 7]);
+            assert_eq!(lane.request(&next, true).0, 8 * 512);
+            assert!(lane.dev.rows_of(0, 8 * 512) == rows && lane.resume_state(8 * 512) == state, "{most}");
+        }
+        assert!(inside > 0, "some copy ended inside a tile");
+        // (a copy that fails: the prompt is given up, and no block of it stays charged)
+        let mut r = once_read(&a, 8);
+        r.tier.begin_request(&mut r.table, &mut r.dev, &prompt(300, 2), &[], true, false).unwrap();
+        r.dev.fail_next = true;
+        assert!(r.tier.save_behind(&mut r.dev, Goal::Tiles(8), &mut || false).is_err());
+        assert!(!r.tier.has_behind());
+        assert_eq!((r.cache.stats().entries, r.cache.stats().held_bytes), (0, 0));
+    }
+
     /// A prompt read once whose whole copy takes a third of its reading time, on a card that saves behind the
     /// next request.
     fn once_read(a: &[i32], tiles: u64) -> Rig {
@@ -3711,8 +3839,15 @@ mod tests {
         // only the last position is there to write to: it stays
         r.tier.spare_one(&slots[3..]);
         assert!(r.tier.behind_needs(slots[3]));
+        // (the one with the fewest rows behind the position before it, the first of them, and not the last)
+        assert_eq!(left.iter().map(|s| s.0).collect::<Vec<_>>(), [2, 6, 8, 9]);
         r.tier.spare_one(&slots);
         assert_eq!(slots.iter().filter(|&&s| !r.tier.behind_needs(s)).collect::<Vec<_>>(), [&slots[0]]);
+        r.tier.behind.as_mut().unwrap().left[0].0 = 3;
+        r.tier.spare_one(&slots);
+        assert!(r.tier.behind_needs(slots[0]) && !r.tier.behind_needs(slots[2]), "3 tiles, 3 and 2");
+        r.tier.behind.as_mut().unwrap().left[0].0 = 2;
+        r.tier.spare_one(&slots);
         // (a request that ends without writing there leaves it to be copied)
         r.tier.end_request(true, 0, 700, 700, 0.1);
         assert!(r.tier.behind_needs(slots[0]));
@@ -3724,6 +3859,76 @@ mod tests {
         r.tier.save_behind(&mut r.dev, Goal::Rest(u64::MAX), &mut || false).unwrap();
         assert!(!r.tier.has_behind());
         assert_eq!((r.cache.stats().held_states, r.cache.stats().dropped_states), (3, 1));
+    }
+
+    /// A request as an engine runs it that saves behind its first token, too short to wait for an older
+    /// position. Returns the row it went on from and the bytes it waited for.
+    fn request_behind(r: &mut Rig, p: &[i32]) -> (u64, u64) {
+        let (down, rows) = (r.dev.down, p.len() as u64);
+        let restored = r.tier.begin_request(&mut r.table, &mut r.dev, p, &[], true, false).unwrap();
+        r.tier.save_behind(&mut r.dev, Goal::Tiles((rows + 40).div_ceil(T)), &mut || false).unwrap();
+        let mut plan = r.table.plan_from(p, &[], true, false, restored);
+        if r.tier.has_behind() {
+            r.tier.spare_one(&r.table.may_write(&plan));
+            r.table.spare_slots(&mut plan, |slot| r.tier.behind_needs(slot), 0);
+        }
+        r.dev.write_rows(p, plan.resume, rows);
+        for &(k, slot) in &plan.captures {
+            r.tier.before_slot(&mut r.dev, slot).unwrap();
+            r.dev.write_state(p, k, slot);
+        }
+        let waited = r.dev.down - down;
+        r.table.tiles_done(p, &[], rows / T);
+        r.table.prefill_end(p, &[], rows);
+        r.table.request_end(true, rows + 40);
+        r.tier.end_request(true, plan.resume, rows + 40, rows - plan.resume, 0.5);
+        (plan.resume, waited)
+    }
+
+    /// A chat of four turns, then another one: that one waits for the rows it writes over and for no older
+    /// position. Once the card was idle, the chat goes on from any of its turns, edited two or three turns
+    /// back. If the next chat comes at once, only what its last turns need is there, and an edited one reads
+    /// more again; what it goes on from is right in every case.
+    #[test]
+    fn older_positions_wait_until_the_card_is_idle() {
+        let all = prompt(8 * 512 + 100, 1);
+        let turn = |n: usize| &all[..2 * n * 512 + 100];
+        // positions of 124 MiB at 2.6 GiB/s, before a request that is read at 9,000 rows a second: none for a
+        // prompt of 32K, some for one of 122K
+        let rates = Rates { to_host: 2662 << 20, to_device: 1, prefill_rows: 9000 };
+        let states = |rows| (1..=8).filter(|n| copies_within(QUICK_STATES, n * (124 << 20), rows, &rates)).count();
+        assert_eq!((states(8_000), states(32_000), states(122_000)), (0, 0, 2));
+        for idle in [true, false] {
+            let mut r = rig(1 << 30, 8);
+            r.tier = r.tier.saving_behind();
+            // (all rows are copied in a tenth of the time they are read in)
+            let to_host = 10 * r.tier.copy_bytes(8 * T) / (8 * T);
+            r.tier.fix_rates(Rates { to_host, to_device: 100 << 30, prefill_rows: 1 });
+            for n in 1..=4 {
+                request_behind(&mut r, turn(n));
+            }
+            let (_, waited) = request_behind(&mut r, &prompt(8 * 512 + 100, 2));
+            assert_eq!(waited, 8 * r.tier.rows.tile_bytes(), "the rows, and no position");
+            if idle {
+                assert!(r.idle().complete);
+                // (the other chat needed one of eight slots for its own last position)
+                assert_eq!(r.cache.stats().dropped_states, 1, "the others are postponed, and not dropped");
+            }
+            request_behind(&mut r, &prompt(8 * 512 + 100, 3));
+            assert!(r.idle().complete);
+            for back in [1, 2, 3] {
+                // (the text of a turn that is edited differs from the end of the turn before it on)
+                let edited = [turn(4 - back), &prompt(700, 40 + back as i32)].concat();
+                let mut lane = rig_on(Arc::clone(&r.cache), 8, false, [7, 7]);
+                let (resume, _) = lane.request(&edited, true);
+                println!("idle {idle}, edited {back} turn(s) back: goes on from row {resume} of {}", edited.len());
+                assert!(if idle { resume == turn(4 - back).len() as u64 / T * T } else { resume <= turn(4 - back).len() as u64 });
+                if resume > 0 {
+                    let (rows, state) = Rig::cold(&edited, resume, 8);
+                    assert!(lane.dev.rows_of(0, resume) == rows && lane.resume_state(resume) == state);
+                }
+            }
+        }
     }
 
     /// A prompt behind that is the start of one host memory holds already: only its positions are to come.

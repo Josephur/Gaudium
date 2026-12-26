@@ -53,7 +53,8 @@ fn a_wide_tile_starts_on_an_even_chunk_and_holds_whole_ones() {
 
 #[test]
 fn a_step_of_the_recurrence_is_one_launch_over_all_its_rows() {
-    for plan in &plans() {
+    // (that of one row is in the launch of its layer)
+    for plan in plans().iter().filter(|p| p.rows > 1) {
         let (p, args) = &cases(plan)["gaudium_gdn_grid"];
         assert_eq!(p.file, if plan.rows > 16 { GDN_TILE_FILE } else { GDN_STEP_FILE });
         let rows = plan.rows as u32;

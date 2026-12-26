@@ -90,10 +90,10 @@ fn geometry_follows_the_publisher_and_worker_limits() {
         // at most a box a core, and most cores have one
         let boxes = |s: IndexSpace| s.grid.iter().zip(s.box_size).map(|(g, b)| g.div_ceil(b)).product::<u32>();
         assert!(boxes(rows.slot_space()) <= CORES && boxes(rows.row_space()) <= CORES);
-        assert!((16..=CORES).contains(&boxes(rows.hidden_space())), "{t} rows: {:?}", rows.hidden_space());
+        assert!((if t == 1 { 8 } else { 16 }..=CORES).contains(&boxes(rows.hidden_space())), "{t} rows: {:?}", rows.hidden_space());
     }
     // the numbers of rows that had programs before the others keep theirs
-    for (t, slots, hidden) in [(1, 1, 1), (2, 1, 2), (4, 2, 4), (8, 4, 8)] {
+    for (t, slots, hidden) in [(1, 1, 2), (2, 1, 2), (4, 2, 4), (8, 4, 8)] {
         let rows = Rows::new(t).unwrap();
         assert_eq!((rows.slot_space(), rows.hidden_space()), (grid([8 * t, 1], slots), split([16, t], [hidden, 1])));
     }
@@ -262,8 +262,14 @@ fn sdk_admits_grouped_trains_and_their_single_publication() -> Result<()> {
         let mut written = Vec::new();
         for layer in &site.layers {
             let steps = lower(rows, layer, site.storage, cursor)?;
-            let [Step::Publish(_, plan, offset), Step::Tpc(gather, _), Step::Compact(w12), Step::Tpc(swiglu, _), Step::Compact(w3), Step::Tpc(reduce, _)] =
-                steps.as_slice()
+            let (publisher, rest) = steps.split_first().unwrap();
+            let Step::Publish(publisher, plan, offset) = publisher else { panic!("no publisher") };
+            // (the publisher of one row gathers it)
+            let (gather, rest) = if t == 1 { (None, rest) } else { (rest.first(), &rest[1..]) };
+            assert_eq!(gather.is_none(), publisher.file == ONE_ROW);
+            assert!(gather.is_none_or(|g| matches!(g, Step::Tpc(p, _) if p.file == GATHER)));
+            let [Step::Compact(w12), Step::Tpc(swiglu, _), Step::Compact(w3), Step::Tpc(reduce, _)] =
+                rest
             else {
                 panic!("unexpected layer order");
             };
@@ -283,11 +289,7 @@ fn sdk_admits_grouped_trains_and_their_single_publication() -> Result<()> {
             );
             assert!(w12.a() == layer.xg && w12.c() == layer.gu);
             assert!(w3.a() == layer.act && w3.c() == layer.yb);
-            // The same objects and pins as the one-row path.
-            assert_eq!(
-                [gather.file, swiglu.file, reduce.file],
-                [GATHER, SWIGLU, COMBINE]
-            );
+            assert_eq!([swiglu.file, reduce.file], ["moe_wave_swiglup_gaudi2.o", COMBINE_COLUMNS]);
             written.extend([
                 layer.pos,
                 layer.count,
@@ -655,7 +657,7 @@ fn fp8_layers_bind_codes_scales_and_route_words() -> Result<()> {
             scale: take(4 * all)?,
             s12: take(4 * 1024 * 256)?,
             s3: take(4 * 2048 * 256)?,
-            words: take(WORDS_BYTES)?,
+            words: (t > 1).then(|| take(WORDS_BYTES).unwrap()),
         };
         let base = site.layers[0];
         let layer = Layer {
@@ -669,18 +671,38 @@ fn fp8_layers_bind_codes_scales_and_route_words() -> Result<()> {
         };
         let mirror = (t > 4).then(|| take(MIRROR_BYTES).unwrap());
         let steps = lower_with_mirror(rows, &layer, site.storage, 4 * 19, mirror)?;
-        let tail = &steps[if t > 4 { 2 } else { 1 }..];
-        let [Step::Publish(_, own, 0), Step::Tpc(g, _), Step::Compact(_), Step::Words(sw, args, word0), Step::Compact(_), Step::Tpc(c, _)] =
-            tail
-        else {
+        let (Step::Publish(p, plan, _), rest) = steps.split_first().unwrap() else { panic!("no publisher") };
+        assert!(publishes_for(p.file, rows));
+        // five to eight rows have the second publisher, two and more a gather
+        let rest = if t > 4 { assert!(matches!(rest[0], Step::Publish(..))); &rest[1..] } else { rest };
+        let rest = if t > 1 { assert!(matches!(rest[0], Step::Tpc(g, _) if g.file == GATHER_FP8)); &rest[1..] } else { rest };
+        let [Step::Compact(first), Step::Words(sw, args, 0), Step::Compact(_), Step::Tpc(c, _)] = rest else {
             panic!("FP8 step order at T{t}");
         };
-        assert_eq!((g.file, sw.file, c.file), (GATHER_FP8, SWIGLU_FP8, COMB_FP8));
-        (sw.spec.validate)(args, &[*word0], &sw.space)?;
-        // The SwiGLU reads exactly the words the private publisher writes.
-        assert_eq!((*word0, args[4].buffer), (0, own[2].buffer));
-        assert_eq!(args[4].size[0], rows.slice().words);
-        assert!(!own[2].buffer.overlaps(site.storage));
+        assert_eq!((sw.file, c.file), (SWIGLU_ROWS_FP8, "moe_wave_combp_fp8_gaudi2.o"));
+        (sw.spec.validate)(args, &[0], &sw.space)?;
+        // Every program names the elements of a tensor alike: the card's contract check refuses a read of another kind.
+        let mut kinds: Vec<(Span, g2cf_exec::tpc::Element)> = vec![];
+        for (p, args) in steps.iter().filter_map(|s| match s {
+            Step::Publish(p, args, _) | Step::Words(p, args, _) | Step::Tpc(p, args) => Some((p, args)),
+            Step::Compact(_) => None,
+        }) {
+            assert_eq!(p.spec.operands.len(), args.len(), "{}", p.file);
+            for (operand, arg) in p.spec.operands.iter().zip(args) {
+                let (In(kind) | Out(kind)) = *operand;
+                assert!(kinds.iter().all(|&(span, k)| k == kind || !span.overlaps(arg.buffer)), "T{t} {}: {kind:?}", p.file);
+                kinds.push((arg.buffer, kind));
+            }
+        }
+        // The SwiGLU reads the list of the words that the publisher writes, and the experts of one row from its routes.
+        let experts = if t == 1 { plan[0].buffer } else { plan[4].buffer };
+        assert_eq!((args[4].buffer, args[4].size[0]), (experts, if t == 1 { TOP } else { rows.slice().words }));
+        assert!(!experts.overlaps(site.storage) && (first.a() == layer.xg));
+        // no list for one row, one for all others, and not over another tensor
+        for words in [if t > 1 { None } else { Some(layer.pos) }, Some(layer.gu.subspan(0, WORDS_BYTES)?), Some(f.scale)] {
+            let bad = Layer { fp8: Some(Fp8 { words, ..f }), ..layer };
+            assert!(lower_with_mirror(rows, &bad, site.storage, 4 * 19, mirror).is_err(), "T{t}");
+        }
         // A BF16-sized activation no longer fits the FP8 contract.
         let wide = Layer { act: base.act, ..layer };
         assert!(lower_with_mirror(rows, &wide, site.storage, 4 * 19, mirror).is_err());

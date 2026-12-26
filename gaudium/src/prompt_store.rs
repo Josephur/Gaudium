@@ -804,7 +804,7 @@ pub fn kernels_id(dir: &Path) -> Result<String, String> {
 
 /// Variables of a Direct engine that change no byte of a saved state: what only measures, and the
 /// host memory a server gives its worker, which differs from one start to the next.
-const UNRELATED: [&str; 3] = ["GAUDIUM_DIRECT_STEP_PROF", "GAUDIUM_DIRECT_SOB_AUDIT", crate::engine::direct_host::BUDGET];
+const UNRELATED: [&str; 4] = ["GAUDIUM_DIRECT_STEP_PROF", crate::engine::direct_trace::ENGINES, "GAUDIUM_DIRECT_SOB_AUDIT", crate::engine::direct_host::BUDGET];
 
 /// The switches of a Direct engine that are set: the environment variables that start with one of
 /// `prefixes`, which may change the rounding of a prompt pass (not paths and what only measures).
@@ -1203,7 +1203,10 @@ mod tests {
             let f = OpenOptions::new().write(true).open(p).unwrap();
             f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
         };
-        let paths: Vec<PathBuf> = (1..=3).map(|t| save(&s, t).unwrap()).collect();
+        // (the oldest is from a load with another key, as an earlier version leaves them)
+        let earlier = store(&d, "FP4");
+        let paths: Vec<PathBuf> = (1..=3).map(|t| save(if t == 2 { &earlier } else { &s }, t).unwrap()).collect();
+        assert!(s.find(&prompt(2), 0, 4).is_none() && earlier.find(&prompt(2), 0, 4).is_some());
         for (p, secs) in paths.iter().zip([30, 10, 20]) {
             at(p, secs);
         }

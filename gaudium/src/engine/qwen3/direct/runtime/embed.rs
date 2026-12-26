@@ -72,6 +72,23 @@ impl Pool {
     }
 }
 
+/// Rows between two pooled ones that are read along with them: a read costs about as much by
+/// itself as this many rows of 8 KiB.
+const READ_ALONG: usize = 4;
+
+/// The reads that bring the rows `wanted`, which lie in order: near ones share a read.
+// TODO(rusty-bends-overhaul): every wanted range lies within one read, and the reads are in order.
+fn reads(wanted: &[Range<usize>]) -> Vec<Range<usize>> {
+    let mut out: Vec<Range<usize>> = vec![];
+    for r in wanted {
+        match out.last_mut() {
+            Some(last) if r.start <= last.end + READ_ALONG => last.end = last.end.max(r.end),
+            _ => out.push(r.clone()),
+        }
+    }
+    out
+}
+
 /// The narrowest tile that holds `rows` rows of packed texts.
 fn pack_width(rows: usize) -> u32 {
     [64, 128, 256].into_iter().find(|&w| rows <= w as usize).unwrap_or(PACK_ROWS)
@@ -165,15 +182,17 @@ impl Runner<'_> {
             let clock = host_part("tile", clock);
             batches += 1;
             let mut pools: Vec<Pool> = spans.iter().map(|&(a, b)| Pool::new(kind, b - a, hidden)).collect();
-            // one read from the first pooled row of the tile to the last
-            let from = spans[0].0 + pools[0].rows.start;
-            let to = spans.iter().zip(&pools).map(|(s, p)| s.0 + p.rows.end).max().unwrap_or(from);
-            let rows = self.rows("h_final", from..to)?;
+            let wanted: Vec<Range<usize>> = spans.iter().zip(&pools).map(|(s, p)| s.0 + p.rows.start..s.0 + p.rows.end).collect();
+            // Every program behind these rows has had its full counter check.
+            self.s.audit_sobs()?;
+            let reads = reads(&wanted).into_iter().map(|r| Ok((r.start, self.read_rows("h_final", r)?))).collect::<Result<Vec<_>>>()?;
             let clock = host_part("rows", clock);
             let one = hidden * 2;
-            for ((&(at, _), mut pool), &i) in spans.iter().zip(pools.drain(..)).zip(&bin) {
-                let r = at + pool.rows.start - from..at + pool.rows.end - from;
-                pool.add(&rows[r.start * one..r.end * one]);
+            for ((own, mut pool), &i) in wanted.iter().zip(pools.drain(..)).zip(&bin) {
+                let Some((from, rows)) = reads.iter().rev().find(|(from, _)| *from <= own.start) else {
+                    return Err("a pooled row nobody read".into());
+                };
+                pool.add(rows.get((own.start - from) * one..(own.end - from) * one).ok_or("a pooled row nobody read")?);
                 // (packed texts write no cache of a layer: nothing of them reaches another request)
                 if !pool.finite() {
                     return Ok(Err(NOT_FINITE.into()));
@@ -303,10 +322,15 @@ impl Runner<'_> {
 
     /// Rows `rows` of a tile's normed last layer.
     fn rows(&mut self, field: &str, rows: Range<usize>) -> Result<Vec<u8>> {
-        let one = self.layout.hidden_row();
-        let at = self.checked(field, rows.end as u64 * one)? + rows.start as u64 * one;
         // Every program behind this result has had its full counter check.
         self.s.audit_sobs()?;
+        self.read_rows(field, rows)
+    }
+
+    /// [`Self::rows`] behind the caller's audit.
+    fn read_rows(&mut self, field: &str, rows: Range<usize>) -> Result<Vec<u8>> {
+        let one = self.layout.hidden_row();
+        let at = self.checked(field, rows.end as u64 * one)? + rows.start as u64 * one;
         self.s.download_range(self.slab, at, rows.len() as u64 * one)
     }
 
@@ -368,6 +392,20 @@ mod tests {
             }
         }
         assert_eq!([1, 64, 65, 256, 257, 512].map(pack_width), [64, 64, 128, 256, 512, 512]);
+    }
+
+    #[test]
+    fn near_rows_share_a_read_and_every_wanted_row_is_in_one() {
+        let last = |lens: &[usize]| lens.iter().scan(0, |at, n| { *at += n; Some(*at - 1..*at) }).collect::<Vec<_>>();
+        assert_eq!(reads(&last(&[55, 55, 55])), [54..55, 109..110, 164..165]);
+        assert_eq!(reads(&last(&[2; 256])), [1..512]);
+        assert_eq!(reads(&[0..10, 10..30]), [0..30]);
+        assert!(reads(&[]).is_empty());
+        for lens in [vec![1, 1, 7, 2, 90, 5, 6, 4], vec![512], (1..=31).collect()] {
+            let (wanted, got) = (last(&lens), reads(&last(&lens)));
+            assert!(got.windows(2).all(|w| w[0].end < w[1].start));
+            assert!(wanted.iter().all(|w| got.iter().filter(|r| r.start <= w.start && w.end <= r.end).count() == 1));
+        }
     }
 
     #[test]

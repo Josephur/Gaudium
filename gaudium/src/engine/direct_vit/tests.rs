@@ -113,7 +113,7 @@ fn qualified_towers_keep_their_programs() {
 }
 
 /// Two towers of different shape: windows and exact GELU, and neither.
-fn towers() -> [Tower; 2] {
+pub(super) fn towers() -> [Tower; 2] {
     let a = Tower {
         form: Form::PreNorm,
         width: 1536,
@@ -506,4 +506,26 @@ fn rows_in_front_of_the_patches_take_slots() {
     assert!([&plain, &led].iter().all(|t| t.rows_of(&[8, 0]).is_err()));
     // a class row in front of 1024 patches needs the next larger programs
     assert!(runs(&led.rows_of(&[1024]).unwrap(), &[1024], 4096).is_err());
+}
+
+/// The rows of the next run are made while one is at work, and every run gets its own.
+#[test]
+fn every_run_gets_the_rows_made_for_it() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for n in 0..5usize {
+        let runs: Vec<usize> = (0..n).collect();
+        let (made, mut seen) = (AtomicUsize::new(0), vec![]);
+        let make = |&i: &usize| {
+            made.fetch_add(1, Ordering::Relaxed);
+            i * 10
+        };
+        assert!(ahead(&runs, make, |&i, rows| { seen.push((i, rows)); Ok(true) }).unwrap());
+        assert_eq!((made.load(Ordering::Relaxed), seen), (n, (0..n).map(|i| (i, i * 10)).collect()));
+    }
+    // the second one ends it: its successor alone was made for nothing
+    let (made, mut ran) = (AtomicUsize::new(0), 0);
+    let count = |_: &usize| made.fetch_add(1, Ordering::Relaxed);
+    assert!(!ahead(&[0, 1, 2, 3, 4], count, |&i, _| { ran += 1; Ok(i < 1) }).unwrap());
+    assert_eq!((ran, made.load(Ordering::Relaxed)), (2, 3));
+    assert!(ahead(&[0, 1], |_| (), |_, _| Err("the card failed".into())).is_err());
 }

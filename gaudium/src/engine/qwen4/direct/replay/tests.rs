@@ -9,7 +9,7 @@ use crate::{
     },
     synapse::{
         ffi::SynDataType,
-        graph::{NodeIoView, TensorId},
+        graph::{GraphBuilder, NodeIoView, TensorId},
         ops::u32_params,
     },
 };
@@ -54,6 +54,24 @@ fn sequence(guid: &str) -> bool {
     ]
     .iter()
     .any(|p| guid.starts_with(p))
+}
+
+/// The nodes of a graph, a recurrent layer in one launch as the launches it stands for. What it keeps in registers, its k
+/// and its decay, stands where its output and its gates lie.
+pub(in crate::engine::qwen4::direct) fn stages_apart(graph: &GraphBuilder) -> Vec<NodeIoView<'_>> {
+    let mut nodes = vec![];
+    for n in graph.node_io_views() {
+        if !matches!(n.guid, GDN_ONE | GDN_ONE_FP8) {
+            nodes.push(n);
+            continue;
+        }
+        let (i, o) = (|at: usize| n.inputs[at].clone(), |at: usize| n.outputs[at].clone());
+        let name = |end: &str| -> &'static str { Box::leak(format!("{}{end}", n.name).into_boxed_str()) };
+        nodes.push(NodeIoView { guid: "gaudium_gdn_prep", name: name("_prep"), inputs: vec![i(0), i(1), i(2), i(1), i(3)], outputs: vec![o(4), o(4), o(4), o(0), o(0)] });
+        nodes.push(NodeIoView { guid: "gaudium_gdn_gate", name: name("_gate"), inputs: vec![i(4), i(5), i(6)], outputs: vec![i(4), i(4)] });
+        nodes.push(NodeIoView { guid: "gaudium_gdn_grid", name: n.name, inputs: vec![o(4), o(4), o(4), i(4), i(4), i(9)], outputs: vec![o(1), o(2), o(3), o(4)] });
+    }
+    nodes
 }
 
 fn span(b: &RowsBindings<'_>, node: &NodeIoView<'_>, output: bool, i: usize, parity: bool) -> Span {
@@ -106,6 +124,7 @@ fn cases(plan: &RowsPlan) -> BTreeMap<String, (Program, Vec<Tensor>)> {
                 &p.scalars[1..]
             }
             "gaudium_gdn_gate"
+            | GDN_ONE
             | "gaudium_ple_gate"
             | "gaudium_attn_post_f32"
             | "gaudium_accept_t" => &[],
@@ -148,8 +167,9 @@ fn cases(plan: &RowsPlan) -> BTreeMap<String, (Program, Vec<Tensor>)> {
         });
         cases.entry(node.guid.to_owned()).or_insert((p, args));
     }
-    // 30 recurrent layers, one embedding layer, 10 attention layers, one accept.
-    assert_eq!((count, cases.len()), (30 * 4 + 2 + 10 * 8 + 1, 15));
+    // 30 recurrent layers (of one row: a launch each), one embedding layer, 10 attention layers, one accept.
+    let each = if plan.rows == 1 { 1 } else { 4 };
+    assert_eq!((count, cases.len()), (30 * each + 2 + 10 * 8 + 1, 11 + each));
     cases
 }
 
@@ -346,8 +366,12 @@ fn replay_contracts_match_the_graph_at_every_width_and_parity() {
             [rows, 0, 512, ns, 12]
         );
         assert_eq!(cases["gaudium_attn_prep"].0.scalars, [rows, 0, 1, 4096]);
-        assert_eq!(cases["gaudium_gdn_prep"].0.scalars, [rows, 18]);
-        assert_eq!(cases["gaudium_gdn_grid"].0.scalars, [rows]);
+        if rows > 1 {
+            assert_eq!(cases["gaudium_gdn_prep"].0.scalars, [rows, 18]);
+            assert_eq!(cases["gaudium_gdn_grid"].0.scalars, [rows]);
+        } else {
+            assert!(cases[GDN_ONE].0.scalars.is_empty());
+        }
         assert_eq!(cases["gaudium_ple_conv"].0.scalars, [rows, 1]);
         assert!(cases["gaudium_accept_t"].0.scalars.is_empty());
         for (guid, (p, args)) in cases {
@@ -356,7 +380,7 @@ fn replay_contracts_match_the_graph_at_every_width_and_parity() {
             // Independently check the index geometry returned by the glue.
             let (grid, boxes) = match guid.as_str() {
                 "gaudium_gdn_prep" | "gaudium_ple_conv" => ([64, 1], 16),
-                "gaudium_gdn_grid" => ([16, 1], 16),
+                "gaudium_gdn_grid" | GDN_ONE => ([16, 1], 16),
                 "gaudium_gdn_post" => ([32, 1], 16),
                 "gaudium_ple_gate" => ([4, rows], (4 * rows).min(16)),
                 "gaudium_attn_prep" => ([18, 1], 18),
@@ -402,15 +426,14 @@ fn every_width_reads_the_state_the_previous_step_wrote() {
         for writer in &plans {
             let wb = bind(writer);
             let rows = writer.rows;
-            let written: BTreeMap<_, _> = writer
-                .graph
-                .node_io_views()
+            let written: BTreeMap<_, _> = stages_apart(&writer.graph)
                 .into_iter()
                 .map(|n| (n.name, n))
                 .collect();
             let mut pairs = 0;
-            for r in &reader.graph.node_io_views() {
-                if !sequence(r.guid) {
+            for r in &stages_apart(&reader.graph) {
+                // (the output norm of one row is in the launch of its layer, and keeps nothing)
+                if !sequence(r.guid) || r.guid == "gaudium_gdn_post" {
                     continue;
                 }
                 let w = &written[r.name];
@@ -451,7 +474,7 @@ fn every_width_reads_the_state_the_previous_step_wrote() {
             }
         }
         // A plain row leaves each state where the first replay step reads row 0.
-        for node in reader.graph.node_io_views() {
+        for node in stages_apart(&reader.graph) {
             let i = match node.guid {
                 "gaudium_gdn_prep" => 2,
                 "gaudium_ple_conv" => 3,
@@ -504,10 +527,11 @@ fn read(m: &Memory, at: Span, row: u64) -> u64 {
 /// chunk, then the rows of the chunk before the cursor, then the step's.
 pub(in crate::engine::qwen4::direct) fn recurrence(m: &mut Memory, input: &[Span], output: &[Span], h: &mut [u64]) {
     const CHUNK: u64 = GDN_CHUNK as u64;
-    let [_, keys, _, gates, _, cursor, word] = input else { panic!("operands") };
+    let [_, keys, _, gates, _, cursor, word @ ..] = input else { panic!("operands") };
     let [gs, gk, gd, _] = output else { panic!("operands") };
     let cursor = read(m, *cursor, 0);
-    let real = match decode_rp_control(read(m, *word, 0) as i32, h.len()) {
+    // (one row is always a real one)
+    let real = match word.first().map_or(0, |word| decode_rp_control(read(m, *word, 0) as i32, h.len())) {
         0 => h.len() as u64,
         valid => valid as u64,
     };
@@ -548,8 +572,7 @@ enum Stage {
 }
 
 fn stages(plan: &RowsPlan) -> Vec<(Stage, NodeIoView<'_>)> {
-    plan.graph
-        .node_io_views()
+    stages_apart(&plan.graph)
         .into_iter()
         .filter_map(|n| {
             let stage = match n.guid {
@@ -1062,7 +1085,7 @@ fn ring_four_replay_contracts_guard_two_slot_widths_and_ring_extents() {
                 // A ring-64 contract must refuse ring-4 buffers on ring-indexed kernels.
                 if matches!(
                     node.guid,
-                    "gaudium_gdn_prep" | "gaudium_ple_conv"
+                    "gaudium_gdn_prep" | GDN_ONE | "gaudium_ple_conv"
                 ) {
                     let ring64 = super::contract(node.guid, slot_rows).unwrap();
                     assert!((ring64.spec.validate)(&args, ring64.scalars, &ring64.space).is_err());
@@ -1070,7 +1093,7 @@ fn ring_four_replay_contracts_guard_two_slot_widths_and_ring_extents() {
             }
             checked += 1;
         }
-        // Two slots * (30 GDN * 3 + 1 PLE conv + 10 QSA * 8 + 1 accept) = 344 slot nodes.
-        assert_eq!(checked, 2 * (30 * 3 + 1 + 10 * 8 + 1));
+        // Two slots * (30 GDN * 3, of one row 30, + 1 PLE conv + 10 QSA * 8 + 1 accept) slot nodes.
+        assert_eq!(checked, 2 * (30 * if slot_rows == 1 { 1 } else { 3 } + 1 + 10 * 8 + 1));
     }
 }

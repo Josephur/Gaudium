@@ -1029,7 +1029,7 @@ impl Runner<'_> {
                     stats[usize::from(draft)].prepare += start.elapsed();
                 }
                 if let Some(m) = &mut marked {
-                    return m.run(self.s, &cmd.name, &cmd.program);
+                    return m.run_ops(self.s, &cmd.name, &cmd.names, &cmd.program).map(drop);
                 }
                 let r = self.s.run(&cmd.program)?;
                 tally(&mut self.reports, &r, draft);
@@ -1683,7 +1683,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     config.hbm_bytes += park.as_ref().map_or(0, ParkPlan::bytes);
     config.hbm_bytes += lanes.as_ref().map_or(0, batch::Plan::total);
     let routed = layout.geom.experts > 0;
-    let config = if routed { config.validate_compact_wide()? } else { config.validate()? };
+    let mut config = if routed { config.validate_compact_wide()? } else { config.validate()? };
     let quant = fp8_pack::cache_dir_of(cfg);
     let host_caches = super::stream::HostCaches {
         quant: quant.as_deref(),
@@ -1735,6 +1735,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     let live = crate::live_report::LiveReporter::for_active_device(&cfg.model_dir);
     live.set_phase("loading", format!("opening Direct {source}"));
     let wide = lanes.as_ref().map_or(0, |l| l.wide);
+    config.hbm_bytes += crate::engine::direct_trace::notes_room();
     crate::engine::direct_hbm::check_free(config.hbm_bytes.saturating_add(config.shared_bytes).saturating_add(wide))?;
     let arcs = VerifiedArcs::default();
     let mut s = match (&images, &load.nic) {
@@ -1897,7 +1898,8 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
                 tall_stages = Some(step::tall::plan_for(first, second, layout.seed)?);
             }
             if layout.packs() {
-                let views = super::layout::Views { attention: Attention::Early, packed: true, ..layout.bind(slab.span(), w, false)? };
+                let local = local.filter(|_| matches!(w, 256 | 512)).map(|l| l.rows(w)).transpose()?;
+                let views = super::layout::Views { attention: Attention::Early, packed: true, local, ..layout.bind(slab.span(), w, false)? };
                 programs.push(((w, false, Attention::Early), Use::Packed, step::lower(&g, views, &mut lib, &cfg.kernels_dir, load.vision.is_some())?));
                 if w == 512 && !layout.tall() {
                     continue;

@@ -162,7 +162,8 @@ fn check(spec: &ModelSpec, ctx: u64, t: u64) -> Result<()> {
         let sections = s.sections(&p)?;
         let [x] = sections.as_slice() else { return Err(format!("{what}: more than one program").into()) };
         let a = audit(x.ops, &x.pairs, x.labels, &x.controls());
-        assert!(a.beside > 500, "{what}: {} calls beside another", a.beside);
+        // (a recurrent layer of one row is one kernel instead of four)
+        assert!(a.beside > if t == 1 { 400 } else { 500 }, "{what}: {} calls beside another", a.beside);
         assert_eq!((a.races, a.lines), (vec![], vec![]), "{what}");
         // The step finds in its scratch what the host has just put there, nothing else.
         let input = b.tensor("L1_ple_emb", odd)?;

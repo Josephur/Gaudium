@@ -595,7 +595,7 @@ mod tests {
     /// A load that embeds the texts of an 8B has prompt programs alone, in every width at every
     /// context, and they fit the command arena with every optional set.
     fn embedding(ctx: u64, fp8: bool, lib: &mut Library, dir: &Path) -> Result<()> {
-        use crate::engine::qwen3::direct::{engine::Proposals, layout::{Layout, PACK_BOUNDS, PACK_POS}, runtime};
+        use crate::engine::qwen3::direct::{engine::Proposals, layout::{Layout, Local, PACK_BOUNDS, PACK_POS}, runtime};
         let s = crate::model_spec::ModelSpec { fp8_weights: fp8, ..tests::model_8b().0 };
         let (gs, l) = Proposals::Embed { deep: 0 }.layout(&s, ctx, false, true)?;
         assert_eq!(gs.iter().map(|g| g.0).collect::<Vec<_>>(), [64, 128, 256, 512]);
@@ -606,8 +606,13 @@ mod tests {
             assert!(!l.fields.contains_key(absent), "{absent}");
         }
         let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
+        let mut sram = Arena::sram(g2cf_exec::arena::SRAM_BYTES)?;
+        let area = sram.persistent(Local::bytes(fp8, l.half_attention()), 128)?;
+        let bank = Local::new(area, fp8, l.half_attention(), &l.geom)?;
         for (t, g) in &gs {
-            let v = Views { attention: Attention::Early, packed: true, ..l.bind(slab, *t, false)? };
+            // (as a load runs them: the wide tiles of a long layout keep the inputs of their products in SRAM)
+            let local = (l.long() && *t >= 256).then(|| bank.rows(*t)).transpose()?;
+            let v = Views { attention: Attention::Early, packed: true, local, ..l.bind(slab, *t, false)? };
             let parts = lower(g, v, lib, dir, false).map_err(|e| format!("T{t}: {e}"))?;
             let [pos, bounds, cursor] = [PACK_POS, PACK_BOUNDS, "cursor"].map(|n| v.resolve(n).map(|s| s.address()));
             let (pos, bounds, cursor) = (pos?, bounds?, cursor?);
@@ -619,10 +624,11 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(reads, [l.geom.layers, l.geom.layers, 0], "T{t}");
+            // (the bounds: once for every two of the eight K/V heads)
+            assert_eq!(reads, [l.geom.layers, 4 * l.geom.layers, 0], "T{t}");
             // the SDK takes the program: no page is written twice in one
-            host::exact(lib, &parts, &[slab]).map_err(|e| format!("T{t} of packed texts: {e}"))?;
-            for bad in [Views { attention: Attention::Full, ..v }, Views { pair: true, ..v }] {
+            host::exact(lib, &parts, &[slab, area]).map_err(|e| format!("T{t} of packed texts: {e}"))?;
+            for bad in [Views { attention: Attention::Full, local: None, ..v }, Views { pair: true, ..v }] {
                 assert!(lower(g, bad, lib, dir, false).is_err());
             }
         }

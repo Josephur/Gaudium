@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 // Digest of the ordered TPC text pins and little-endian worker counts.
 // A new program, worker grid or text requires rechecking the placements.
 const VISITS: [u8; 48] = super::super::abi::pin(
-    "0be8ea80a448b6c937c2cc268e8719b21c03729593b81e96c0e92e130e76b79fc7ba4df2ee6a5d3c6c8af17b94e751fa",
+    "1b7759b84790e6a7fa0384ce600e53da967ebcd722380a3ced25ca1fddaa9d564ea619175887d1e5f60eb78aa862e948",
 );
 
 fn visits(g: &Graph<'_>) -> Result<Vec<(&'static str, u32)>> {
@@ -288,13 +288,13 @@ mod tests {
         let graph = Graph::new(&plan, &gb, data)?;
         let route = Arena::hbm(0x1001_6018_0000_0000, 2 * ROUTE_SPACE)?.backing();
         let calls = visits(&graph)?;
-        assert_eq!(calls.len(), 690);
+        assert_eq!(calls.len(), 600);
         for odd in [false, true] {
             let mut full = graph.lower(0, GROUPS + 1, odd, route, true)?;
             let planes = observer_planes(route, &full)?;
             let original = dependencies(&full);
             let pairs = order(&mut full);
-            assert_eq!(pairs.len(), 122);
+            assert_eq!(pairs.len(), 92);
             assert!(pairs.windows(2).all(|w| w[0] + 1 < w[1]));
             assert_eq!(dependencies(&full), original);
             assert_eq!(observer_planes(route, &full)?, planes);
@@ -358,7 +358,7 @@ mod tests {
             let mut full = graph.lower(0, GROUPS + 1, odd, route, true)?;
             let pairs = order(&mut full);
             let joined = companions(&full);
-            assert_eq!(full.len(), 1487);
+            assert_eq!(full.len(), 1397);
             assert_eq!(joined.len(), 80);
             for (layer, (a, b)) in observer_planes(route, &original)?
                 .iter()
@@ -413,7 +413,7 @@ mod tests {
             let mut body = graph.lower(0, GROUPS, odd, route, true)?;
             assert_eq!(pairs, order(&mut body));
             assert_eq!(joined, companions(&body));
-            assert_eq!(pairs.len(), 122);
+            assert_eq!(pairs.len(), 92);
             // The gate stands alone: its neighbour has f32 results, which no pair takes.
             let gate = original.iter().find_map(|w| match w {
                 Work::Dense(g) if g.dimensions() == [1, 2048, 1] => Some(*g),

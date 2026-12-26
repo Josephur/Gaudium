@@ -509,8 +509,8 @@ mod tests {
     }
 
     impl Port for &mut Memory {
-        fn read(&mut self, dev: u64, bytes: u64, out: &mut Vec<u8>) -> std::result::Result<(), String> {
-            out.extend_from_slice(&self.0[(dev - BASE) as usize..][..bytes as usize]);
+        fn read(&mut self, dev: u64, bytes: u64, each: &mut dyn FnMut(&[u8])) -> std::result::Result<(), String> {
+            each(&self.0[(dev - BASE) as usize..][..bytes as usize]);
             Ok(())
         }
         fn write(&mut self, dev: u64, data: &[u8]) -> std::result::Result<(), String> {

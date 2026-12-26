@@ -144,6 +144,13 @@ pub(super) fn schedule_gates(
         check(0, "qkvz_gemm", mm, count)?;
         let slices = (width as usize).div_ceil(64);
         check(1, "ba_gemm", "gemm", slices)?;
+        if width == 1 {
+            // (one launch takes the rest of the layer, behind both projections)
+            check(2, "gdn", direct_gdn::graph::GDN_ONE, 1)?;
+            layers += 1;
+            sections[*p].order.runs.push((first.start, Cow::Owned(std::iter::once(count).chain(0..count).collect())));
+            continue;
+        }
         check(2, "gdn_prep", "gaudium_gdn_prep", 1)?;
         check(3, "gdn_gate", "gaudium_gdn_gate", 1)?;
         let wide = u64::from(width) >= direct_gdn::WIDE;

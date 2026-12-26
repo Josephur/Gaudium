@@ -957,7 +957,7 @@ impl TwoSlotPanel {
         let entries = window::entries(&layout, &auth)?;
         let mut set = Active::new();
         let mut slots = BTreeMap::new();
-        for (&name, k) in &auth {
+        for (&name, k) in auth.iter() {
             lease.before_program()?;
             let (handle, entry) = if let Some((index, entry)) = entries.get(name) {
                 let handle = if let Some(&h) = slots.get(index) {

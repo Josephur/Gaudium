@@ -123,7 +123,7 @@ impl QwenVision {
     /// Merged patches of tap `tap` behind the norm of its merger.
     fn normed(&self, tap: usize, rows: &[u16]) -> Vec<u16> {
         let norm = &self.norms[tap];
-        let x: Vec<f32> = rows.iter().map(|&v| bf16_to_f32(v)).collect();
+        let x = rows::wide(rows, norm.w.len());
         let mut y = vec![0f32; x.len()];
         layer_norm_rows(&x, &mut y, norm, x.len() / norm.w.len(), norm.w.len(), host_vision_threads(), &|| false);
         y.into_iter().map(f32_to_bf16_rne).collect()
@@ -145,7 +145,7 @@ impl QwenVision {
             &sizes,
             |i| self.patches(images[i], stop),
             // the patches of one token are neighbours already
-            |_, set, rows| if set == 0 { rows.to_vec() } else { self.normed(set - 1, rows) },
+            |_, set, rows| if set == 0 { rows } else { self.normed(set - 1, &rows) },
             stop,
         )?;
         let Some(parts) = parts else { return Ok(None) };
@@ -297,6 +297,7 @@ mod tests {
     use super::*;
     use crate::engine::direct_graph::rows_of;
     use crate::engine::direct_vit::card_tests::{cosines, on_card, path};
+    use crate::engine::direct_vit::Ready;
     use crate::vision::{preprocess::prepare_image, RgbImage};
     use std::{path::PathBuf, time::Instant};
 
@@ -384,7 +385,7 @@ mod tests {
                 let c = cosines(&got, want, width);
                 let rows = |a: &[u16], b: &[u16], w: usize| a.chunks(w).zip(b.chunks(w)).filter(|(a, b)| a != b).count();
                 // the rows behind the layers, in runs made here: a request shares one only where that saves time
-                let mut layers = |run: &[Patches]| card.vit.encode(session, run).unwrap().remove(0).pop().unwrap();
+                let mut layers = |run: &[Patches]| card.vit.encode(session, &run.iter().map(|p| Ready::new(&card.vit.tower, p).unwrap()).collect::<Vec<_>>()).unwrap().remove(0).pop().unwrap();
                 let own = || card.patches(img, &|| false);
                 // the first `k` patches of the largest picture
                 let cut = |k: usize| {
@@ -488,7 +489,7 @@ mod tests {
                 let (heads, slots, block) = { let t = &card.vit.size(n).unwrap().tower; (t.heads as usize, t.slots as usize, t.score_rows() as usize) };
                 let layers = card.vit.tower.layers();
                 for depth in [1, layers / 3, 2 * layers / 3, layers] {
-                    card.vit.enter(session, &[card.patches(img, &|| false)]).unwrap();
+                    card.vit.enter(session, &[Ready::new(&card.vit.tower, &card.patches(img, &|| false)).unwrap()]).unwrap();
                     card.vit.layers(session, n, 0..depth).unwrap();
                     let units = heads * slots.div_ceil(block);
                     // per row: the sum of its weights, how far they are off in all, what fell on zeros, how many keys it spreads over
@@ -563,7 +564,7 @@ mod tests {
                 let n = img.n_patches();
                 for round in 0..2 {
                     let t0 = Instant::now();
-                    let rows = card.patches(&img, &|| false);
+                    let rows = Ready::new(&card.vit.tower, &card.patches(&img, &|| false)).unwrap();
                     let front = ms(t0);
                     let t0 = Instant::now();
                     let counts = card.vit.enter(session, &[rows]).unwrap();
@@ -572,10 +573,10 @@ mod tests {
                     card.vit.layers(session, n, 0..card.vit.tower.layers()).unwrap();
                     let layers = ms(t0);
                     let t0 = Instant::now();
-                    let merged = card.vit.leave(session, &counts, false).unwrap().remove(0);
+                    let merged = card.vit.leave(session, &counts, false).unwrap();
                     let leave = ms(t0);
                     let t0 = Instant::now();
-                    card.vit.adapt(session, 0, &merged).unwrap();
+                    card.vit.adapt(session, 0, &merged, &[img.n_tokens()]).unwrap();
                     eprintln!("TIME {n} patches, round {round}: host front {front:.1}, upload {enter:.1}, layers {layers:.1}, rows back {leave:.1}, merger {:.1} ms", ms(t0));
                 }
                 // one layer with a wait of the host at every window

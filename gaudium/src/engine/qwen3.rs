@@ -2245,6 +2245,12 @@ pub(crate) fn append_gdn_core(
 ) -> TensorId {
     let hv = spec.gdn_v_heads;
     let dl = spec.gdn_v_dim;
+    if spec.chunk_slots > 0 && t == 1 {
+        let cursor = gb.get_or_add_persistent_tensor("cursor", SynDataType::Int32, &[1]);
+        let core = gb.add_persistent_tensor(format!("{spfx}core"), SynDataType::Bf16, &[hv * dl, t]);
+        direct_gdn::graph::one(gb, spec, [qkvz, ba, slot, cursor], None, spec.chunk_slots, wpfx, spfx, None, core);
+        return core;
+    }
     let o = append_gdn_recurrence(gb, spec, qkvz, ba, slot, wpfx, spfx, t);
     let zero_flag = u32_params(&[0u32]);
     let norm_w =

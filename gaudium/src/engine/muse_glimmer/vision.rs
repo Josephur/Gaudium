@@ -13,6 +13,7 @@
 //! patch of a video are encoded as independent `(1, grid_h, grid_w)` tower inputs, which
 //! is exactly the HF packing because attention segments never cross a frame.
 
+use crate::engine::direct_vit::rows::{par_rows, wide};
 use crate::hostmem::{HostMemory, Stage};
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::model_spec::ModelSpec;
@@ -353,7 +354,7 @@ fn axis_taps(index: usize, size: usize, side: usize) -> ([usize; 2], [f32; 2]) {
 fn position_embeds(table: &[f32], grid_h: usize, grid_w: usize) -> Vec<f32> {
     let n = grid_h * grid_w;
     let mut out = vec![0f32; n * V_HIDDEN];
-    for idx in 0..n {
+    par_rows(&mut out, V_HIDDEN, |idx, dst| {
         let (r, c) = (idx / grid_h, idx % grid_h);
         let (ht, hw) = axis_taps(r, grid_w, POS_SIDE);
         let (wt, ww) = axis_taps(c, grid_h, POS_SIDE);
@@ -364,13 +365,12 @@ fn position_embeds(table: &[f32], grid_h: usize, grid_w: usize) -> Vec<f32> {
                     continue;
                 }
                 let src = &table[(ht[a] * POS_SIDE + wt[b]) * V_HIDDEN..][..V_HIDDEN];
-                let dst = &mut out[idx * V_HIDDEN..][..V_HIDDEN];
                 for k in 0..V_HIDDEN {
                     dst[k] += wgt * src[k];
                 }
             }
         }
-    }
+    });
     out
 }
 
@@ -505,7 +505,7 @@ impl Front {
     /// The rows entering the first layer, in window order.
     fn rows(&self, img: &PreparedImage, order: &[usize], run: Run) -> Vec<f32> {
         let n = img.n_patches();
-        let rows: Vec<f32> = img.pixels.iter().map(|&b| bf16_to_f32(b)).collect();
+        let rows = wide(&img.pixels, PATCH_ROW);
         let mut x = gemm(&rows, &self.patch, n, run);
         for (x, p) in x.iter_mut().zip(position_embeds(&self.pos_table, img.grid_h, img.grid_w)) {
             *x += p;

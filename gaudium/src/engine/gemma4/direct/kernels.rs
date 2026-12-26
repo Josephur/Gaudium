@@ -184,7 +184,7 @@ pub(crate) static KERNELS: [TableKernel; 45] = [
     },
     TableKernel {
         file: "ga_softmax_ring_gaudi2.o",
-        pin: pin("8a2f7277b46ebcfadcf02bb8f3d55364cbb2b3a18eab349071397dafe1ad932f4b43812a2d1df342e4ba4478711b92e0"),
+        pin: pin("942c27690a02ec9000cd66672b087911f9dcbd9a54fa45ee70c032b1a3d8ae2cb6c1a9f930973e5f3075d3f49967b8be"),
         operands: &[Input(F32), Input(I32), Output(Bf16), Output(F32)],
         scalars: 4,
         validate: soft_ring,
@@ -255,7 +255,7 @@ pub(crate) static KERNELS: [TableKernel; 45] = [
     },
     TableKernel {
         file: "ga_softmax_ringx_gaudi2.o",
-        pin: pin("b17d213646c171569e1929077fbf8da2feaa4088c93cfc4d13bd05c1a453198d1c3105c21e5b01dba7db7c84d1ef2e3a"),
+        pin: pin("359535bca2e3349adbb7328f0da8b7c7312385a28f7a57dd5f2f60b84c333b7b5ececbfbdf6297cd389a192e90c0b294"),
         operands: &[Input(F32), Input(I32), Input(I32), Output(Bf16), Output(F32)],
         scalars: 4,
         validate: soft_ringx,
@@ -815,7 +815,8 @@ fn qprep(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), Pa
 }
 
 // TODO(rusty-bends-overhaul): ga_softmax_ring writes every slot of P {RING, R, G} and every
-// row's statistics; RING is a power of two, a multiple of 256, at most 4096.
+// row's statistics; RING is a power of two, a multiple of 256, at most 4096. Every slot a row sees lies in
+// the pieces its box reads, in ascending order, and every other slot adds 0 to the row's sums.
 fn soft_ring(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
     ok(t.len() == 4 && ring_softmax(t, s, sp))
 }

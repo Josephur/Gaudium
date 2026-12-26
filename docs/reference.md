@@ -1002,7 +1002,10 @@ Serve options:
                         A second drafter for a Direct Gemma 4 model on one lane: a block
                         drafter beside the -assistant checkpoint of --draft-model, or the
                         other way round. Each step takes the one that brings more tokens a
-                        millisecond on the text at hand
+                        millisecond on the text at hand. It is ahead where a text is
+                        partly easy to guess. Against always having the better of the
+                        two, 14 other texts took 3% more time on average, at worst 11%
+                        (12B in FP8)
   --draft-fp8 <id=0|1>  Model <id>'s drafter layers in FP8 (1) or BF16 (0): DSpine of a
                         graph model, the Inkling 2 MTP head, Muse Glimmer Direct
                         (default: its target's format), DFlash2 of a Direct Qwen3 model
@@ -1356,6 +1359,14 @@ Engine environment variables:
                         Set at all (0,0), an --ik2-direct model also prints each
                         program it prepares and, at its end, its steps by shape
                         with their mean time.
+  GAUDIUM_DIRECT_ENGINE_TRACE  <file> = of the steps GAUDIUM_DIRECT_STEP_PROF marks
+                        on a Direct model, every other one runs unchanged while the
+                        card notes when each vector core starts and stops, and the
+                        others give the times of their queues. Every process writes
+                        <file>.<process id>, a line of JSON a program. Marked steps
+                        take longer, their tokens are the same, and the load does not
+                        count its memory traffic. The matrix engines give no signals:
+                        their work shows as time between kernels.
   GAUDIUM_PAGES_BENCH  Parts mme,tpc,unit,shapes,rows,dense,trace,overlap,numbers = before a Muse Glimmer Direct
                         load, time the building blocks of paged prompt attention on
                         scratch memory, print them and stop without loading a model.

@@ -15,6 +15,7 @@
 
 use std::borrow::Cow;
 
+use crate::engine::direct_vit::rows::par_rows;
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::safetensors::SafetensorsStore;
 use crate::vision::mrope::f32s_to_bytes;
@@ -258,8 +259,10 @@ pub fn pos_embed(vs: &VisionSpec, table: &[u16], grid_h: usize, grid_w: usize) -
     debug_assert_eq!(table.len(), side * side * hid);
     let hg = linspace_f32(grid_h, side);
     let wg = linspace_f32(grid_w, side);
-    let mut out = Vec::with_capacity(grid_h * grid_w * hid);
-    for (y, x) in merge_order(grid_h, grid_w, vs.merge as usize) {
+    let order = merge_order(grid_h, grid_w, vs.merge as usize);
+    let mut out = vec![0u16; order.len() * hid];
+    par_rows(&mut out, hid, |i, to| {
+        let (y, x) = order[i];
         let (hf, wf) = (hg[y] as usize, wg[x] as usize);
         let (hc, wc) = ((hf + 1).min(side - 1), (wf + 1).min(side - 1));
         let (fh, fw) = (hg[y] - hf as f32, wg[x] - wf as f32);
@@ -281,14 +284,14 @@ pub fn pos_embed(vs: &VisionSpec, table: &[u16], grid_h: usize, grid_w: usize) -
             &table[idx[2] * hid..(idx[2] + 1) * hid],
             &table[idx[3] * hid..(idx[3] + 1) * hid],
         ];
-        for c in 0..hid {
+        for (c, to) in to.iter_mut().enumerate() {
             let mut s = 0.0f32;
             for (r, &w) in rows.iter().zip(&wt) {
                 s += bf16_to_f32(r[c]) * w;
             }
-            out.push(f32_to_bf16_rne(s));
+            *to = f32_to_bf16_rne(s);
         }
-    }
+    });
     out
 }
 

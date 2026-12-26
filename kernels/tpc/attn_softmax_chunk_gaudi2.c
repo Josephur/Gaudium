@@ -162,6 +162,24 @@ __local__ float64 XV[64];   // VLM staging of one row-chunk's scores (C <= 4096;
 #define PIPE_ON 1
 __local__ float64 XP[128];
 #endif
+#ifdef PACKED
+// PACKED: a row reads the keys from its first bound up to its second (one chunk). Rows and keys of a tile come in blocks of C: row t
+// has the scores of the C keys of its own block (T <= C: one block). The rows of a box run four at a time over the pieces of 128 keys
+// that any of them reads: their loads, reductions and exp chains overlap, so no row waits alone for its scores or for its two
+// reductions. A key a row does not read gives NEG to its maximum and 0 to its sum, so the row's P and stats do not depend on its
+// neighbours, and a row without keys gets m = NEG, s = 0. The bounds of up to BND rows are read once for every slot of the box.
+#define BND 32
+#define FOUR 1024   // the most keys of four rows that run together: their scores share XV
+__local__ int LO[BND];
+__local__ int HI[BND];
+#define PACK_OK(jj, k) v_i32_cmp_geq_vb(lane + (jj), lo##k, 0, none, v_i32_cmp_less_b(lane + (jj), hi##k, 0, none, 1, 0), 0)
+#define ROWS_AT(jj, k) {(jj), row + (k), b, 0, 0}
+#define ROWS_OK(jj, k) PACK_OK(jj, k)
+#define ROWS_XV(k, v) XV[(k) * (FOUR / 64) + q + (v)]
+#define ROWS_EXP_OF(x) DEXP(x)
+#include "softmax_rows.h"
+#define PACK_STATS(k) { int5 _s = {0, 0, row + (k), b, 0}; STATS_ST(_s, m##k, s##k); }
+#endif
 #if defined(QSA) && defined(KV8) && defined(FASTEXP)
 void main(tensor scores, tensor cursor, tensor qsel, tensor kv8, tensor P, tensor stats, int T, int nch, int C, int coff, int mode, int pbase, int fmt, int qfull)
 #elif defined(QSA) && defined(KV8)
@@ -218,6 +236,76 @@ void main(tensor scores, tensor cursor, tensor P, tensor stats, int T, int nch, 
     int5 k16 = {16, 0, 0, 0, 0}; const float sqk8 = s_f32_ld_g(gen_addr(k16, kv8));
 #endif
 
+#ifdef PACKED
+    const bool64 none = v_i32_cmp_less_b(lane, 0);
+    const float64 low = -87.0f, zero = 0.f;
+    const bfloat128 none16 = 0;
+    for (int row0 = idx[0]; row0 < idx[0] + isz[0]; row0 += BND) {
+        const int n = s_i32_min(idx[0] + isz[0] - row0, BND);
+        for (int i = 0; i < n; ++i) {
+            const int t = (row0 + i) % T;
+            const int off = coff - pbase - t / C * C;   // the first key of the row's block is column 0
+            int5 bc = {0, t, 0, 0, 0};
+            const int lo = s_i32_ld_g(gen_addr(bc, bounds)) + off;
+            bc[0] = 1;
+            const int hi = s_i32_ld_g(gen_addr(bc, bounds)) + off;
+            LO[i] = s_i32_max(lo, 0);
+            HI[i] = s_i32_max(s_i32_min(hi, C), LO[i]);
+        }
+        for (int b = idx[1]; b < idx[1] + isz[1]; ++b) {
+            for (int i = 0; i < n;) {
+                if (n >= 4) {
+                    const int f = s_i32_min(i, n - 4);   // the last four may do rows of the four before them again
+                    const int row = row0 + f;
+                    const int lo0 = LO[f], hi0 = HI[f], lo1 = LO[f + 1], hi1 = HI[f + 1];
+                    const int lo2 = LO[f + 2], hi2 = HI[f + 2], lo3 = LO[f + 3], hi3 = HI[f + 3];
+                    const int from = s_i32_min(s_i32_min(lo0, lo1), s_i32_min(lo2, lo3)) & ~127;
+                    const int to = (s_i32_max(s_i32_max(hi0, hi1), s_i32_max(hi2, hi3)) + 127) & ~127;
+                    if (to - from <= FOUR) {
+                        float64 m0 = NEG, m1 = NEG, m2 = NEG, m3 = NEG, s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+                        for (int j = from; j < to; j += 128) {
+                            const int q = (j - from) >> 6;
+                            ROWS_MAX(0, 0) ROWS_MAX(0, 1) ROWS_MAX(1, 0) ROWS_MAX(1, 1) ROWS_MAX(2, 0) ROWS_MAX(2, 1) ROWS_MAX(3, 0) ROWS_MAX(3, 1)
+                        }
+                        m0 = REDUCE_MAX64(m0, P8, P4, P2, P1); m1 = REDUCE_MAX64(m1, P8, P4, P2, P1);
+                        m2 = REDUCE_MAX64(m2, P8, P4, P2, P1); m3 = REDUCE_MAX64(m3, P8, P4, P2, P1);
+                        for (int j = from; j < to; j += 128) {
+                            const int q = (j - from) >> 6;
+                            const float64 a0 = ROWS_EXP(0, 0), b0 = ROWS_EXP(0, 1), a1 = ROWS_EXP(1, 0), b1 = ROWS_EXP(1, 1);
+                            const float64 a2 = ROWS_EXP(2, 0), b2 = ROWS_EXP(2, 1), a3 = ROWS_EXP(3, 0), b3 = ROWS_EXP(3, 1);
+                            s0 = s0 + (a0 + b0); s1 = s1 + (a1 + b1); s2 = s2 + (a2 + b2); s3 = s3 + (a3 + b3);
+                            ROWS_PUT(0, a0, b0) ROWS_PUT(1, a1, b1) ROWS_PUT(2, a2, b2) ROWS_PUT(3, a3, b3)
+                        }
+                        s0 = REDUCE64(s0, P8, P4, P2, P1); s1 = REDUCE64(s1, P8, P4, P2, P1);
+                        s2 = REDUCE64(s2, P8, P4, P2, P1); s3 = REDUCE64(s3, P8, P4, P2, P1);
+                        PACK_STATS(0) PACK_STATS(1) PACK_STATS(2) PACK_STATS(3)
+                        for (int j = 0; j < from; j += 128) { ROWS_ZERO(0) ROWS_ZERO(1) ROWS_ZERO(2) ROWS_ZERO(3) }
+                        for (int j = to; j < C; j += 128) { ROWS_ZERO(0) ROWS_ZERO(1) ROWS_ZERO(2) ROWS_ZERO(3) }
+                        i = f + 4;
+                        continue;
+                    }
+                }
+                // a row alone may read all C keys
+                const int row = row0 + i, lo0 = LO[i], hi0 = HI[i];
+                float64 m0 = NEG, s0 = 0.f;
+                const int from = lo0 & ~127, to = (hi0 + 127) & ~127;
+                for (int j = from; j < to; j += 128) { const int q = j >> 6; ROWS_MAX(0, 0) ROWS_MAX(0, 1) }
+                m0 = REDUCE_MAX64(m0, P8, P4, P2, P1);
+                for (int j = from; j < to; j += 128) {
+                    const int q = j >> 6;
+                    const float64 a0 = ROWS_EXP(0, 0), b0 = ROWS_EXP(0, 1);
+                    s0 = s0 + (a0 + b0);
+                    ROWS_PUT(0, a0, b0)
+                }
+                s0 = REDUCE64(s0, P8, P4, P2, P1);
+                PACK_STATS(0)
+                for (int j = 0; j < from; j += 128) ROWS_ZERO(0)
+                for (int j = to; j < C; j += 128) ROWS_ZERO(0)
+                ++i;
+            }
+        }
+    }
+#else
 #ifdef FASTEXP
     for (int b = idx[1]; b < idx[1] + isz[1]; ++b) {
         const int base = pbase + (b / G) * C;
@@ -298,62 +386,6 @@ void main(tensor scores, tensor cursor, tensor P, tensor stats, int T, int nch, 
         {
 #endif
             const int t = row % T;
-#ifdef PACKED
-            int5 sc = {0, 0, row, b, 0};
-            int5 c = {0, row, b, 0, 0};
-            int5 lbc = {0, t, 0, 0, 0};
-            int blo = s_i32_ld_g(gen_addr(lbc, bounds)) + coff - base;
-            lbc[0] = 1;
-            int bhi = s_i32_ld_g(gen_addr(lbc, bounds)) + coff - base;
-            if (blo < 0) blo = 0;
-            if (bhi > C) bhi = C;
-            if (blo >= bhi) {
-                float128 zz; zz.v1 = 0.f; zz.v2 = 0.f;
-                for (int j = 0; j < C; j += 128) { int5 oc = {j, row, b, 0, 0}; v_bf16_st_tnsr(oc, P, v_convert_f32_to_bf16_all_b(zz)); }
-                float64 mneg = NEG, zero = 0.f;
-                v_f32_st_tnsr(sc, stats, mneg); sc[1] = 1; v_f32_st_tnsr(sc, stats, zero);
-                continue;
-            }
-#define PACK_MASK(x, jj, fill) ({ int64 _col = lane + (jj); v_f32_sel_less_i32_b(_col, blo, (fill), v_f32_sel_less_i32_b(_col, bhi, (x), (fill))); })
-            const int j0 = blo & ~255;
-            const int jlim = (bhi + 255) & ~255;
-            float64 m0 = NEG, m1 = NEG, m2 = NEG, m3 = NEG;
-            for (int j = j0; j < jlim; j += 256) {
-                c[0] = j;       float64 x0 = v_f32_ld_tnsr_b(c, scores);
-                c[0] = j + 64;  float64 x1 = v_f32_ld_tnsr_b(c, scores);
-                c[0] = j + 128; float64 x2 = v_f32_ld_tnsr_b(c, scores);
-                c[0] = j + 192; float64 x3 = v_f32_ld_tnsr_b(c, scores);
-                XV[j >> 6] = x0; XV[(j >> 6) + 1] = x1; XV[(j >> 6) + 2] = x2; XV[(j >> 6) + 3] = x3;
-                m0 = v_f32_max_b(m0, PACK_MASK(x0, j, NEG));
-                m1 = v_f32_max_b(m1, PACK_MASK(x1, j + 64, NEG));
-                m2 = v_f32_max_b(m2, PACK_MASK(x2, j + 128, NEG));
-                m3 = v_f32_max_b(m3, PACK_MASK(x3, j + 192, NEG));
-            }
-            float64 m = REDUCE_MAX64(v_f32_max_b(v_f32_max_b(m0, m1), v_f32_max_b(m2, m3)), P8, P4, P2, P1);
-            float64 s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
-            for (int j = j0; j < jlim; j += 256) {
-                float64 x0 = XV[j >> 6], x1 = XV[(j >> 6) + 1], x2 = XV[(j >> 6) + 2], x3 = XV[(j >> 6) + 3];
-                float64 e0 = PACK_MASK(DEXP(PACK_MASK(x0 - m, j,       -87.0f)), j,       0.f);
-                float64 e1 = PACK_MASK(DEXP(PACK_MASK(x1 - m, j + 64,  -87.0f)), j + 64,  0.f);
-                float64 e2 = PACK_MASK(DEXP(PACK_MASK(x2 - m, j + 128, -87.0f)), j + 128, 0.f);
-                float64 e3 = PACK_MASK(DEXP(PACK_MASK(x3 - m, j + 192, -87.0f)), j + 192, 0.f);
-                s0 = s0 + e0; s1 = s1 + e1; s2 = s2 + e2; s3 = s3 + e3;
-                float128 pa; pa.v1 = e0; pa.v2 = e1;
-                float128 pb; pb.v1 = e2; pb.v2 = e3;
-                int5 oc = {j, row, b, 0, 0};
-                v_bf16_st_tnsr(oc, P, v_convert_f32_to_bf16_all_b(pa));
-                oc[0] = j + 128;
-                v_bf16_st_tnsr(oc, P, v_convert_f32_to_bf16_all_b(pb));
-            }
-            {
-                float128 zz; zz.v1 = 0.f; zz.v2 = 0.f;
-                for (int j = 0; j < j0; j += 128) { int5 oc = {j, row, b, 0, 0}; v_bf16_st_tnsr(oc, P, v_convert_f32_to_bf16_all_b(zz)); }
-                for (int j = jlim; j < C; j += 128) { int5 oc = {j, row, b, 0, 0}; v_bf16_st_tnsr(oc, P, v_convert_f32_to_bf16_all_b(zz)); }
-            }
-            float64 s = REDUCE64((s0 + s1) + (s2 + s3), P8, P4, P2, P1);
-            STATS_ST(sc, m, s);
-            continue;
-#else
 #ifdef QSA
             const int qon = (mode != 0) || (qfull == 0) || (cur + t + 1 > qfull);   // dense rows (mode 0, nvis <= qfull) run the plain code
 #endif
@@ -632,7 +664,7 @@ void main(tensor scores, tensor cursor, tensor P, tensor stats, int T, int nch, 
 #endif
             float64 s = REDUCE64((s0 + s1) + (s2 + s3), P8, P4, P2, P1);
             STATS_ST(sc, m, s);
-#endif
         }
     }
+#endif
 }

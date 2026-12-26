@@ -325,7 +325,22 @@ impl Work {
 
 struct Image(Program, Vec<u8>);
 pub(super) struct Library(BTreeMap<&'static str, Image>);
-type Auth<'a> = BTreeMap<&'static str, Authenticated<'a>>;
+/// The kernels of a library by their files, and which text each is.
+struct Auth<'a> {
+    kernels: BTreeMap<&'static str, Authenticated<'a>>,
+    texts: BTreeMap<&'static str, [u8; 48]>,
+}
+impl<'a> std::ops::Deref for Auth<'a> {
+    type Target = BTreeMap<&'static str, Authenticated<'a>>;
+    fn deref(&self) -> &Self::Target {
+        &self.kernels
+    }
+}
+impl std::ops::DerefMut for Auth<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.kernels
+    }
+}
 type Active<'a> = BTreeMap<&'static str, (StagedKernel, &'a Authenticated<'a>)>;
 impl Library {
     /// The kernels of a step, each launched on one grid.
@@ -390,7 +405,8 @@ impl Library {
             }
             out.insert(name, k);
         }
-        Ok(out)
+        let texts = self.0.iter().map(|(&name, image)| (name, image.0.spec.text_sha384)).collect();
+        Ok(Auth { kernels: out, texts })
     }
 }
 
@@ -2095,11 +2111,12 @@ mod tests {
                         match w {
                             Work::Kernel(p, args, scalars) => {
                                 use g2cf_exec::tpc::{Element::U32, Operand::Output};
-                                for (a, o) in args.iter().zip(p.spec.operands) {
-                                    // A publisher writes only from its word coordinate on.
+                                let words = p.spec.operands.iter().position(|o| matches!(o, Output(U32)));
+                                for (n, (a, o)) in args.iter().zip(p.spec.operands).enumerate() {
+                                    // A publisher writes only from its word coordinate on (a list of the words behind it whole).
                                     let sliced = rows::publishes(p.file) || p.file == group::COPY;
                                     let skip = match (o, scalars.as_slice()) {
-                                        (Output(U32), [v]) if sliced => 4 * u64::from(*v),
+                                        (Output(U32), [v]) if sliced && Some(n) == words => 4 * u64::from(*v),
                                         _ => 0,
                                     };
                                     let v = a.buffer.subspan(skip, a.buffer.bytes() - skip)?;
@@ -2224,21 +2241,26 @@ mod tests {
                     }
                     .lower(routes)
                     .map_err(|e| format!("T{t} dense={dense}: {e}"))?;
+                    let few = |f| rows::FEW_BUILDS.iter().find(|b| b.0 == f && t <= 8).map(|b| b.1);
+                    let object = |f| few(f).unwrap_or(super::super::wide_prompt::wide_file(f, t));
                     let files = |f: &'static str| {
                         seq.ops
                             .iter()
-                            .filter(|w| matches!(w, Work::Kernel(p, ..) if p.file == super::super::wide_prompt::wide_file(f, t)))
+                            .filter(|w| matches!(w, Work::Kernel(p, ..) if p.file == object(f)))
                             .count()
                     };
                     assert_eq!(files(crate::engine::direct_fp8::CHSCALE_FILE), if dense { 100 - left_out } else { 0 });
                     assert_eq!(files("#native_cast_2048"), if dense { 80 - left_out } else { 0 });
-                    for f in [rows::GATHER_FP8, rows::COMB_FP8] {
+                    // (the publisher of one row gathers it)
+                    let gather = if t == 1 { rows::ONE_ROW_FP8 } else { rows::GATHER_FP8 };
+                    assert_eq!(files(rows::GATHER_FP8) + files(rows::ONE_ROW_FP8), layers);
+                    for f in [gather, rows::COMB_FP8] {
                         assert_eq!(files(f), layers, "{f}");
                     }
                     let batches = if t > 8 { route_batches(t) as usize } else { 1 };
                     assert_eq!(files(rows::SWIGLU_FP8), layers * batches);
                     let fp8_kernels = [
-                        "gdn_postd_fp8_k16r2s_gaudi2.o",
+                        if t == 1 { "gdn_one_fp8_k16r2s_gaudi2.o" } else { "gdn_postd_fp8_k16r2s_gaudi2.o" },
                         "attn_post_f32_fp8_g2q8_gaudi2.o",
                         "moe_act_fp8_gaudi2.o",
                         "hc_comb_norm_fp8_gaudi2.o",
@@ -2383,7 +2405,7 @@ mod tests {
     fn same_but_for_the_route_place<S: PartialEq + std::fmt::Debug>(label: &str, a: (&Program, &[Tensor], S), b: (&Program, &[Tensor], S)) {
         let place = match a.0.file {
             group::COPY => Some(1),
-            f if f.starts_with("direct_rows_plan") => Some(2),
+            f if rows::publishes(f) => Some(2),
             _ => None,
         };
         let kept = |t: &[Tensor]| t.iter().enumerate().filter(|(i, _)| Some(*i) != place).map(|(_, t)| format!("{t:?}")).collect::<Vec<_>>();
@@ -3014,7 +3036,7 @@ mod tests {
                         .count()
                 };
                 // One recurrence, whether its tile settles the lane or not.
-                let file = if t > 16 { replay::GDN_TILE_FILE } else { replay::GDN_STEP_FILE };
+                let file = match t { 1 => "gdn_one_k16r2s_gaudi2.o", 2..=16 => replay::GDN_STEP_FILE, _ => replay::GDN_TILE_FILE };
                 for seq in [&classic, &fast] {
                     assert_eq!(count_file(seq, file), 30);
                 }
@@ -3808,7 +3830,6 @@ mod tests {
                     total_windows,
                     total_windows * 16,
                 );
-                // (33 kernels: seven share two windows, 26 stand alone)
                 assert!(
                     total_windows <= 28,
                     "T256 ctx={ctx} odd={odd} unexpected kernel windows={total_windows}"
@@ -4106,7 +4127,7 @@ mod tests {
                                     assert_eq!(boxes, 16);
                                 }
                                 "ple_conv_gaudi2.o" => ple_convs += 1,
-                                replay::GDN_STEP_FILE => recurrences += 1,
+                                "gdn_one_k16r2s_gaudi2.o" => recurrences += 1,
                                 "qsa_score_gaudi2.o" => {
                                     qsa_scores += 1;
                                     assert_eq!(u64::from(k.space.grid[0]) * 4096, ctx);
@@ -4266,19 +4287,14 @@ mod tests {
                 .unwrap();
                 let plan = window::pack(&seq.ops, &auth).unwrap();
                 let map = window::entries(&plan, &auth).unwrap();
-                assert!(!plan.is_empty());
-                assert!(map.len() > plan.len() + 8);
+                assert!(plan.len() > 0 && map.len() > plan.len() + 8);
                 for op in &seq.ops {
                     if let Work::Kernel(k, _, _) = op {
                         assert!(auth.contains_key(k.file), "unauthenticated {}", k.file);
                     }
                 }
-                let members: Vec<_> = plan
-                    .iter()
-                    .map(|pl| pl.members.clone())
-                    .collect();
-                if let Some(last) = prev.replace(members.clone()) {
-                    assert_eq!(last, members);
+                if let Some(last) = prev.replace(plan.shared().clone()) {
+                    assert_eq!(&last, plan.shared());
                 }
                 eprintln!(
                     "batched T16 ctx={ctx} odd={odd} ops={} stock={} routed_trains={} sections={} packed={}/{} windows={}",
@@ -4520,7 +4536,6 @@ mod tests {
                 assert_eq!(args1[3].buffer, p.bind(model, scratch).unwrap().tensor(&format!("L{layer}_R_out"), false).unwrap());
                 let Work::Kernel(k2, _, _) = &even.ops[pos + 2] else { panic!("expected hc_norm kernel") };
                 assert_eq!(k2.file, "hc_norm_gaudi2.o");
-                assert!(window::standalone(steer_file));
             }
         }
 

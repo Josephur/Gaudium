@@ -9,6 +9,7 @@
 //! ([`encode_rp_control`]). It alternates the state parity once per step and keeps the four
 //! attention caches live. Tensor descriptors cannot check data.
 use super::{abi::program, experts::ONE, Program};
+use crate::engine::direct_gdn::graph::{GDN_ONE, GDN_ONE_FP8, GDN_ONE_SIGMOID};
 pub(super) use crate::engine::direct_abi::{boxes, row_box, row_boxes, split, CORES};
 use g2cf_exec::{
     arena::CACHE_LINE,
@@ -27,26 +28,53 @@ pub(crate) const PREFILL_COMMIT_ENV: &str = "GAUDIUM_Q4_DIRECT_PREFILL_COMMIT";
 /// The recurrence in steps of up to 16 rows, which may cross into the next chunk.
 pub(super) const GDN_STEP_FILE: &str = "gdn_grid_k16r2_gaudi2.o";
 const GDN_STEP_PIN: &str = "a13fa9aac542d18a5e6e0989cf6054104176b252a00fe7661927fd097e35124c43d81d4e2ca2d4dd8c8f6a45612a9aa3";
-/// The recurrence of a lane in a step of one row a lane, which takes no row back: its state has one
-/// slot, and the row that ends a chunk writes the next state over the last.
+
+// A recurrent layer of one row from its projections to its gated output, on a conv state of `$ring` rows and a chunk
+// state in `$slots` slots (`direct_gdn::graph::one`).
+macro_rules! one_row {
+    ($build:literal, $ring:expr, $slots:expr, $out:expr $(, $scale:expr)?) => {
+        program!(
+            GDN_ONE_SIGMOID[$build].0,
+            GDN_ONE_SIGMOID[$build].1,
+            boxes([16, 1], [1, 1]), [],
+            Input(Bf16) => [12288, 1],
+            Input(F32) => [8192, 4],
+            Input(F32) => [8192, 3, $ring],
+            Input(I32) => [1],
+            Input(Bf16) => [128, 1],
+            Input(F32) => [64],
+            Input(F32) => [64],
+            Input(Bf16) => [12288, 1],
+            Input(F32) => [128],
+            Input(I32) => [1],
+            $($scale => [1],)?
+            Output(F32) => [8192, 3],
+            Output(F32) => [128, 128, 32, $slots],
+            Output(F32) => [64, 256, 16, $slots],
+            Output(F32) => [64, 192, 32, $slots],
+            $out => [4096, 1],
+        )
+    };
+}
+
+/// The same of a lane in a step of one row a lane, which takes no row back: its state has one slot, and
+/// the row that ends a chunk writes the next state over the last.
 // TODO(rusty-bends-overhaul): one row a launch, and all three parts of the state have one slot.
-pub(super) fn lane_grid() -> Program {
-    program!(
-        GDN_STEP_FILE,
-        GDN_STEP_PIN,
-        boxes([16, 1], [1, 1]), [1],
-        Input(F32) => [128, 32, 1],
-        Input(F32) => [128, 32, 1],
-        Input(F32) => [128, 32, 1],
-        Input(F32) => [64, 1],
-        Input(F32) => [64, 1],
-        Input(I32) => [1],
-        Input(I32) => [1],
-        Output(F32) => [128, 128, 32, 1],
-        Output(F32) => [64, 256, 16, 1],
-        Output(F32) => [64, 192, 32, 1],
-        Output(F32) => [128, 32, 1],
-    )
+pub(super) fn lane_one(guid: &str) -> Option<Program> {
+    match guid {
+        GDN_ONE => Some(one_row!(0, 1, 1, Output(Bf16))),
+        GDN_ONE_FP8 => Some(one_row!(1, 1, 1, Output(Fp8_143), Input(F32))),
+        _ => None,
+    }
+}
+
+/// The same of a step without drafts of the only lane.
+pub(super) fn plain_one(guid: &str) -> Option<Program> {
+    match guid {
+        GDN_ONE => Some(one_row!(0, 1, 2, Output(Bf16))),
+        GDN_ONE_FP8 => Some(one_row!(1, 1, 2, Output(Fp8_143), Input(F32))),
+        _ => None,
+    }
 }
 
 /// The recurrence in prompt tiles inside a chunk.
@@ -230,6 +258,8 @@ macro_rules! width {
                     Output(F32) => [64, 192, 32, 2],
                     Output(F32) => [128, 32, $rows],
                 ),
+                GDN_ONE if $rows == 1 => one_row!(0, $ring, 2, Output(Bf16)),
+                GDN_ONE_FP8 if $rows == 1 => one_row!(1, $ring, 2, Output(Fp8_143), Input(F32)),
                 // TODO(rusty-bends-overhaul): the inverse RMS scratch has 32 entries.
                 // Only the prompt build splits a full head into two such panels.
                 "gaudium_gdn_post" if $rows >= 64 => program!(

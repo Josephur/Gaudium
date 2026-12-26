@@ -8,7 +8,7 @@
 //! An image takes one row of the prompt for each of its tiles: the encoder's rows stand there in place
 //! of the embedded placeholders ([`super::runtime::Engine::tile`]).
 use crate::engine::direct_image::{image_ids, image_runs, ImageLimits};
-use crate::engine::direct_vit::{room::Loan, rows::par_rows, AdapterWeights, DirectVit, Form, Hold, LayerWeights, Norm, Patches, Projection, Tower, Workspace};
+use crate::engine::direct_vit::{room::Loan, rows::{par_rows, wide}, AdapterWeights, DirectVit, Form, Hold, LayerWeights, Norm, Patches, Projection, Tower, Workspace};
 use crate::engine::inkling2::vision::{interp_taps, inv_freq, rope_positions, rope_row, vision_spec, IkvDims, StTower, TowerSource};
 use crate::engine::lane_media::{Fault, LaneEncoder, LaneImages, LaneInputs};
 use crate::engine::qwen3::prefix_cache::ImageId;
@@ -196,7 +196,7 @@ impl Front {
     /// The rows that enter the first layer: the class row, then the patches in the order of their tokens.
     fn rows(&self, d: &IkvDims, img: &PreparedImage) -> Vec<f32> {
         let (hid, n, threads) = (d.hid as usize, img.n_patches(), host_vision_threads());
-        let pixels: Vec<f32> = img.pixels.iter().map(|&b| bf16_to_f32(b)).collect();
+        let pixels = wide(&img.pixels, d.row_len() as usize);
         let mut x = vec![0f32; (n + 1) * hid];
         x[..hid].copy_from_slice(&self.class);
         gemm_bf16_linear(&pixels, &self.patch, &mut x[hid..], n, false, threads, &|| false);

@@ -12,7 +12,7 @@ fn released_graph_has_exact_coverage_and_refuses_partial_execution() {
     let p = real();
     assert_eq!(p, &DecodePlan::build(&spec_35b()).unwrap());
     assert_eq!(p.views, 1520);
-    assert_eq!(p.levels.iter().map(Vec::len).sum::<usize>(), 1896);
+    assert_eq!(p.levels.iter().map(Vec::len).sum::<usize>(), 1806);
     assert_eq!(p.shapes.len(), 18);
     assert_eq!(p.shapes.values().sum::<usize>(), 1255);
     assert_eq!(p.tiles.len(), 1427);
@@ -23,7 +23,7 @@ fn released_graph_has_exact_coverage_and_refuses_partial_execution() {
     );
     assert!(p.unsupported.is_empty());
     assert_eq!(p.attention.len(), 30);
-    assert_eq!(p.other_ops.values().sum::<usize>(), 691);
+    assert_eq!(p.other_ops.values().sum::<usize>(), 601);
     let down = p.tiles.iter().find(|t| t.node == "L2_mw_w3_0").unwrap();
     assert_eq!((down.k, down.n, down.routed_slot), (512, 2048, Some(0)));
     assert_eq!(down.weight, "L2_EW3");
@@ -283,7 +283,7 @@ fn paired_and_wide_packing_preserve_bf16_bits_and_column_order() {
 #[test]
 fn simultaneously_live_physical_writes_never_overlap_across_the_trunk() {
     let spec = spec_35b();
-    let g = graphs::build_q4_decode_step_graph_mode(&spec, KV_CHUNK, 1, true, true, &[]);
+    let g = graphs::build_q4_direct_decode_step_graph(&spec, KV_CHUNK, 1);
     let p = real();
     // The external PLE input starts live before the first compute step.
     let mut writes = vec![("L1_ple_emb", &p.activations["L1_ple_emb"])];
@@ -369,7 +369,7 @@ fn one_slab_covers_model_storage_and_exchanges_every_pair() {
     let p = real();
     let hbm = model_hbm();
     let bytes = p.storage.bytes();
-    assert_eq!(bytes, 70_434_537_088);
+    assert_eq!(bytes, 70_431_587_840);
     assert_eq!(
         (
             p.storage.weights,
@@ -377,7 +377,7 @@ fn one_slab_covers_model_storage_and_exchanges_every_pair() {
             p.storage.recurrent,
             p.storage.step_io
         ),
-        (70_044_695_680, 96_993_280, 292_847_744, 384)
+        (70_044_695_680, 96_993_280, 289_898_496, 384)
     );
     assert!(p.bind_storage(hbm.subspan(0, bytes - 1).unwrap()).is_err());
     assert!(p.bind_storage(hbm.subspan(1, bytes).unwrap()).is_err());

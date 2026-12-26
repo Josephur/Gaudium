@@ -16,6 +16,7 @@ use super::{
     ROPE_THETA, ROWS, SLIDING_WINDOW, SOFTCAP, SWA_RING,
     TAP_LAYERS, VOCAB, VOCAB_PAD,
 };
+use crate::engine::direct_windows::Stager;
 use crate::engine::direct_pages::{
     grid::PageGrid,
     row_pipe::{self, RowMask, RowPageKernels, RowPageTexts, RowPipeline, RowUnit},
@@ -4532,8 +4533,9 @@ impl ResidentModel {
         // Zero K/V caches once via SRAM eDMA so unwritten trailing slots never hold NaN/Inf.
         zero_kv_cache(&mut session, sram, &layout)?;
 
-        texts.pack_windows(&[])?;
-        let bound = texts.stage_packed(&mut session)?;
+        let windows = texts.windows()?;
+        let mut stager = Stager::new(&windows);
+        let bound = texts.stage(|text, k| stager.stage(&mut session, text, k))?;
         let row_kernels = row_texts.stage(&mut session)?.with_fp8_values(layout.values8);
         let select_kernels = match select_texts.as_ref() {
             Some(st) => Some(st.stage(&mut session)?),
@@ -4644,7 +4646,7 @@ impl ResidentModel {
                     fp_t1.command_pages,
                     session.free_command_pages(),
                     fp_t1.kernel_windows,
-                    texts.packed_window_count()
+                    windows.len()
                 );
                 let block_plan = if with_block {
                     Some(prepare_decode_plan(

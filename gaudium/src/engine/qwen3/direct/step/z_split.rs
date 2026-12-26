@@ -59,8 +59,11 @@ impl Bindings {
                 || output.dims != [u64::from(TOTAL), u64::from(t)]
                 || output.bytes != 2 * u64::from(TOTAL) * u64::from(t)
                 || uses.get(&output.id) != Some(&2)
-                || !take(2, "gdn_prep", "gaudium_gdn_prep", 0)
-                || !take(if u64::from(t) >= direct_gdn::WIDE { 6 } else { 5 }, "gdn_post", "gaudium_gdn_post", 1)
+                || !(if t == 1 {
+                    take(2, "gdn", direct_gdn::graph::GDN_ONE, 0) && take(2, "gdn", direct_gdn::graph::GDN_ONE, 7)
+                } else {
+                    take(2, "gdn_prep", "gaudium_gdn_prep", 0) && take(if u64::from(t) >= direct_gdn::WIDE { 6 } else { 5 }, "gdn_post", "gaudium_gdn_post", 1)
+                })
                 || !plan.ids.insert(output.id)
             {
                 return Err(format!("unexpected QKVZ partition at {}", projection.name).into());
@@ -83,6 +86,7 @@ impl Bindings {
             let z = match (n.guid, i) {
                 ("gaudium_gdn_prep", 0) => false,
                 ("gaudium_gdn_post", 1) => true,
+                (direct_gdn::graph::GDN_ONE, 0 | 7) => i == 7,
                 _ => return Err("unexpected QKVZ read".into()),
             };
             let arg = args.get_mut(i).ok_or("missing QKVZ argument")?;
@@ -143,7 +147,7 @@ pub(super) fn project_at(d: Dense, [a, b, c]: [Span; 3], local: bool) -> Result<
     }
     let input = if local { Input::Sram } else { Input::Hbm };
     // Validate the whole original extent and aliases first.
-    let original = d.for_location([a, b, c], super::super::commands::Attention::Full, input)?;
+    let original = d.for_location([a, b, c], super::super::product::ALL, input)?;
     let [Operation::Gemm(g)] = original.as_slice() else {
         return Err("invalid projection tiles".into());
     };
@@ -155,7 +159,7 @@ pub(super) fn project_at(d: Dense, [a, b, c]: [Span; 3], local: bool) -> Result<
         let s = Dense { n: width, ..d };
         let mut ops = s.for_location(
             [a, split_span(b, d.k, z)?, split_span(c, d.m, z)?],
-            super::super::commands::Attention::Full,
+            super::super::product::ALL,
             input,
         )?;
         let [Operation::Gemm(p)] = ops.as_slice() else {
@@ -210,6 +214,36 @@ fn check_local<'a>(start: usize, calls: usize, get: impl Fn(usize) -> &'a [usize
     Ok(())
 }
 
+/// The recurrent layers of a one-row step in `section`: each launch behind the products of the two parts of its projection
+/// and the one of its gates, with exactly their results, which lie side by side.
+#[cfg(test)]
+fn audit_row(section: &Section, lib: &Library) -> usize {
+    let products: Vec<_> = section.calls.iter().enumerate().filter_map(|(i, c)| if let Call::Project(Operation::Gemm(g)) = c { Some((i, g.dimensions(), g.matrix_spans())) } else { None }).collect();
+    let mut count = 0;
+    for (at, call) in section.calls.iter().enumerate() {
+        let Call::Kernel(slot, args) = call else { continue };
+        let file = lib.texts.programs[*slot].file;
+        if !file.starts_with("gdn_one") {
+            continue;
+        }
+        // (with both sides of the convolution rows in one operand there is one less in front)
+        let own = usize::from(!file.starts_with("gdn_ones"));
+        let of = |arg: &Tensor| (arg.buffer.address(), arg.buffer.bytes());
+        if of(&args[0]) == of(&args[6 + own]) {
+            continue; // (one product has made the whole projection)
+        }
+        let [q, z, ba] = [(&args[0], QKV), (&args[6 + own], Z), (&args[3 + own], 128)].map(|(arg, n)| {
+            let (i, dims, [a, b, _]) = products.iter().rfind(|(i, _, [_, _, c])| *i < at && *c == of(arg)).expect("no product in front");
+            assert_eq!((*dims, arg.size[0]), ([1, HIDDEN, n], n));
+            (*i, *a, *b, of(arg))
+        });
+        assert!(q.1 == z.1 && q.1 == ba.1 && q.2 .0 + q.2 .1 == z.2 .0 && q.3 .0 + q.3 .1 == z.3 .0, "the two parts of a projection");
+        count += 1;
+    }
+    count
+}
+
+
 #[cfg(test)]
 pub(super) fn audit(
     section: &Section,
@@ -218,6 +252,9 @@ pub(super) fn audit(
     local: bool,
 ) -> Result<usize> {
     use Operand::{Input, Output};
+    if t == 1 {
+        return Ok(audit_row(section, lib));
+    }
     let order = section.order.inverse(section.len())?;
     let mut count = 0;
     for (start, pat) in &section.order.runs {

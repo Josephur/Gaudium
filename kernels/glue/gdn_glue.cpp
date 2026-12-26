@@ -665,7 +665,7 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         if (S.geometry.dims != 3 || Bnd.geometry.dims != 2) return GLUE_INCOMPATIBLE_INPUT_SIZE;
         uint64_t C = S.geometry.maxSizes[0], R = S.geometry.maxSizes[1], B = S.geometry.maxSizes[2];
         uint32_t T = node_u32(p, 0), nch = node_u32(p, 1);
-        if (T == 0 || R % T || nch == 0 || B % nch || C % 256 || C > 4096) return GLUE_INCOMPATIBLE_INPUT_SIZE;   // -DSTAGE holds C <= 4096 floats in VLM
+        if (T == 0 || R % T || nch != 1 || C % 128 || C > 4096) return GLUE_INCOMPATIBLE_INPUT_SIZE;   // one chunk of C <= 4096 floats in VLM
         if (Bnd.geometry.maxSizes[0] != 2 || Bnd.geometry.maxSizes[1] < T) return GLUE_INCOMPATIBLE_INPUT_SIZE;
         if (st.geometry.dims != 4 || st.geometry.maxSizes[0] != 64 || st.geometry.maxSizes[1] != 2 || st.geometry.maxSizes[2] != R || st.geometry.maxSizes[3] != B) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
         out->indexSpaceRank = 2; out->indexSpaceGeometry[0] = R; out->indexSpaceGeometry[1] = B;

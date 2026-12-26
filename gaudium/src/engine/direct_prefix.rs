@@ -102,6 +102,46 @@ impl LiveState for Compact<'_> {
     }
 }
 
+/// Live state of which some spans lie in `within`, one large buffer, and go by [`transfers`] as those of
+/// [`Compact`] do; the others go span by span, as those of [`Linear`].
+pub(super) struct Partly<'a> {
+    pub live: &'a [Span],
+    pub within: Span,
+}
+
+impl Partly<'_> {
+    /// `(live, kept)` of the spans inside `within`, and of the others.
+    // TODO(rusty-bends-overhaul): every span is in one of the two, with its place in the order of all.
+    fn split(&self, place: Span) -> Result<[Vec<(Span, Span)>; 2]> {
+        let (from, to) = (self.within.address(), self.within.address() + self.within.bytes());
+        let (inside, others) = moves(self.live, place)?.into_iter().partition(|(a, _)| a.address() >= from && a.address() + a.bytes() <= to);
+        Ok([inside, others])
+    }
+}
+
+impl LiveState for Partly<'_> {
+    fn spans(&self) -> &[Span] {
+        self.live
+    }
+
+    fn copies(&self, session: &mut DagSession, place: Span) -> Result<[Vec<PreparedDag>; 2]> {
+        let [inside, others] = self.split(place)?;
+        let t = transfers(&inside, [self.within, place])?;
+        let others: Vec<[Span; 2]> = others.into_iter().map(|(a, b)| [a, b]).collect();
+        both_ways(session, |s, save| {
+            let mut out = programs(s, &t, save)?;
+            match copy(s, &others, save) {
+                Ok(more) => out.extend(more),
+                Err(e) => {
+                    release(s, out)?;
+                    return Err(e);
+                }
+            }
+            Ok(out)
+        })
+    }
+}
+
 /// What `make` prepares in `space` of each of `items`, in order.
 // TODO(rusty-bends-overhaul): a failure first gives back all that was prepared before it.
 pub(super) fn each<S, I, T>(
@@ -1708,8 +1748,26 @@ mod tests {
         assert!(pieces(&[live[0], pool.subspan(0, b).unwrap()], pool, 3).is_err());
     }
 
-    // The block verifiers' live state is five spans (the target's, the token lines and three of the
-    // drafter's), a single lane's one or two: the runtime's packet builder takes the programs of
+    /// A state of evenly spaced rows in one large buffer beside spans of others: every span has its own
+    /// place, and the rows take a transfer a kind.
+    #[test]
+    fn a_state_partly_in_one_buffer_moves_as_few_transfers() {
+        let mut arena = Arena::hbm(0x1001_6000_0000_0000, 1 << 24).unwrap();
+        let line = CACHE_LINE;
+        let model = arena.persistent(1000 * line, line).unwrap();
+        let [ids, record] = [3, 1].map(|n| arena.persistent(n * line, line).unwrap());
+        let row = |i: u64| model.subspan((100 + 10 * i) * line, 2 * line).unwrap();
+        let live: Vec<Span> = (0..30).map(row).chain([model.subspan(900 * line, line).unwrap(), ids, record]).collect();
+        let place = arena.persistent(slot_bytes(&live), line).unwrap();
+        let state = Partly { live: &live, within: model };
+        let [inside, others] = state.split(place).unwrap();
+        assert_eq!((inside.len(), others.len()), (31, 2));
+        assert_eq!([&inside[..], &others].concat(), moves(&live, place).unwrap());
+        let t = transfers(&inside, [model, place]).unwrap();
+        assert_eq!(t.iter().map(|t| (t.rows, t.width)).collect::<Vec<_>>(), [(30, 2 * line), (1, line)]);
+    }
+
+    // The block verifiers' live state is many spans, a single lane's one or two: the runtime's packet builder takes the programs of
     // each, and refuses one program of more copies than PIPELINED_COPIES.
     #[test]
     fn a_live_state_of_any_number_of_spans_lowers_to_pipelined_programs() {

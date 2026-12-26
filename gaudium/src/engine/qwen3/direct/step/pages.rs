@@ -722,6 +722,7 @@ impl Job {
                     pass: None,
                     page: None,
                     name: String::new(),
+                    names: vec![],
                 })
             }
         }

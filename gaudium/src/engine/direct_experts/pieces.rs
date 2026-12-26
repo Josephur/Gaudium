@@ -414,7 +414,7 @@ pub(crate) fn published(file: &str) -> Option<U32Slice> {
 const PLAN: Pinned = Pinned {
     file: PLAN_FILE,
     spec: KernelSpec {
-        text_sha384: pin("1578317fbca3c27807bb457ba5ce5e67c86a518c67600997544a36360f95063eb9367893b33f6fcb09cee96f512f78f2"),
+        text_sha384: pin("ec975fe2541e62fc9178b3d1187f62f08521e3010cba2b5a551fb59d8ebdb2286552df20e996efef2163479ad597eaa4"),
         operands: &[Input(I32), Output(I32), Output(U32), Output(I32)],
         scalar_words: 1,
         validate: validate_plan,
@@ -439,7 +439,7 @@ const LISTED: &[Operand] = &[Input(I32), Output(I32), Output(U32), Output(I32), 
 const PLAN_TWO: Pinned = Pinned {
     file: PLAN_TWO_FILE,
     spec: KernelSpec {
-        text_sha384: pin("52b8a63e9e9b3d614c34f2d40c84388ac8adf6391d593e274cfa5ce55bc578ff5bffda08e5bc7ba7c2723e4b24b7967c"),
+        text_sha384: pin("5ce9ee9e4a0fd29d2f13dd30dcb3d311ad320db112b0559b0679b544cce4911d96db7282e77778fc1a13e7b6a5216c18"),
         operands: LISTED,
         scalar_words: 1,
         validate: |a, s, g| validate_listed(a, s, g, 2, SLICE_TWO.words),
@@ -452,7 +452,7 @@ const PLAN_TWO: Pinned = Pinned {
 const PLAN_FOUR: Pinned = Pinned {
     file: PLAN_FOUR_FILE,
     spec: KernelSpec {
-        text_sha384: pin("ed875876aa3c32f23c3eaad8ed53a35379f7285db35d99cb4561c088d3bfbd3c64d6be5a5c08acd84ba25c3abf0e6fdd"),
+        text_sha384: pin("1dbdb9bbb445431f6d2e881dcfb6c6e37279ce739bc7899d3e20c32f51b4ebc1ddc9865255de7ff2be2df113bfea9630"),
         operands: LISTED,
         scalar_words: 1,
         validate: |a, s, g| validate_listed(a, s, g, 4, SLICE_FOUR.words),

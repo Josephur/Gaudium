@@ -74,6 +74,7 @@ fn command(profile: Option<&Path>) -> Command {
         // Step breakdown of the Direct engines (off by default).
         crate::engine::direct_load::packing::ENV,
         "GAUDIUM_DIRECT_STEP_PROF",
+        crate::engine::direct_trace::ENGINES,
         // The matrix engines' counters are read by the host itself (0).
         crate::engine::direct_experts::reports::ENV,
         // Opt-out of the Qwen3 Direct 512-row prompt row split.

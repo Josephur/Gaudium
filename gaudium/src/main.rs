@@ -975,7 +975,10 @@ fn print_usage() {
          \x20                       A second drafter for a Direct Gemma 4 model on one lane: a block\n\
          \x20                       drafter beside the -assistant checkpoint of --draft-model, or the\n\
          \x20                       other way round. Each step takes the one that brings more tokens a\n\
-         \x20                       millisecond on the text at hand\n\
+         \x20                       millisecond on the text at hand. It is ahead where a text is\n\
+         \x20                       partly easy to guess. Against always having the better of the\n\
+         \x20                       two, 14 other texts took 3% more time on average, at worst 11%\n\
+         \x20                       (12B in FP8)\n\
          \x20 --draft-fp8 <id=0|1>  Model <id>'s drafter layers in FP8 (1) or BF16 (0): DSpine of a\n\
          \x20                       graph model, the Inkling 2 MTP head, Muse Glimmer Direct\n\
          \x20                       (default: its target's format), DFlash2 of a Direct Qwen3 model\n\
@@ -1329,6 +1332,14 @@ fn print_usage() {
          \x20                       Set at all (0,0), an --ik2-direct model also prints each\n\
          \x20                       program it prepares and, at its end, its steps by shape\n\
          \x20                       with their mean time.\n\
+         \x20 GAUDIUM_DIRECT_ENGINE_TRACE  <file> = of the steps GAUDIUM_DIRECT_STEP_PROF marks\n\
+         \x20                       on a Direct model, every other one runs unchanged while the\n\
+         \x20                       card notes when each vector core starts and stops, and the\n\
+         \x20                       others give the times of their queues. Every process writes\n\
+         \x20                       <file>.<process id>, a line of JSON a program. Marked steps\n\
+         \x20                       take longer, their tokens are the same, and the load does not\n\
+         \x20                       count its memory traffic. The matrix engines give no signals:\n\
+         \x20                       their work shows as time between kernels.\n\
          \x20 GAUDIUM_PAGES_BENCH  Parts mme,tpc,unit,shapes,rows,dense,trace,overlap,numbers = before a Muse Glimmer Direct\n\
          \x20                       load, time the building blocks of paged prompt attention on\n\
          \x20                       scratch memory, print them and stop without loading a model.\n\

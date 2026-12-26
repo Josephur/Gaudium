@@ -7,8 +7,11 @@
 use g2cf_exec::{
     arena::Span,
     packets::dag::{Node, Operation},
-    runtime::dag::{DagBinder, DagSession, PreparedDag, RunReport, SequenceProfile},
-    trace::{Engine, Interval},
+    runtime::{
+        coresight::CoreSightConfig,
+        dag::{DagBinder, DagSession, PreparedDag, ResidentBuffer, RunReport, SequenceProfile},
+    },
+    trace::{activity::coresight::live::SourceSpec, Engine, Interval},
 };
 use crate::engine::{direct_close::{located, Failed}, insight::direct::observer::Reports};
 use crate::live_profile::{self, Phase};
@@ -239,7 +242,7 @@ pub(crate) fn step_prof() -> bool {
 /// Counts one step, and returns its breakdown to fill when `GAUDIUM_DIRECT_STEP_PROF` asks for it.
 pub(crate) fn mark_step() -> Option<Marked> {
     let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    reports(call).then(|| Marked { call, since: std::time::Instant::now(), total: Split::default(), kinds: BTreeMap::new(), ops: BTreeMap::new() })
+    reports(call).then(|| Marked::new(call))
 }
 
 /// A program's name without its layer or tile numbers.
@@ -255,19 +258,143 @@ fn kind_of(name: &str) -> String {
     kind
 }
 
+/// `GAUDIUM_DIRECT_ENGINE_TRACE=<file>`: of the steps `GAUDIUM_DIRECT_STEP_PROF` marks, every other
+/// one runs its programs as they are while the card notes when its vector cores start and stop. The
+/// times go to `<file>.<process id>`, a line of JSON a program, and so do the queue times of the
+/// steps between. (A file a process: the workers of several cards write at the same time.)
+///
+/// The first line names the process and its card. In the others, `call` is the step as this process
+/// counts it, `host` the wall clock around the program in nanoseconds (the same clock in every process
+/// of the machine; it includes what the trace itself costs), `run` the microseconds from its submission
+/// to its end, `span` and all other times ticks of 20 ns from its start on the card, and `ops` the names
+/// of its operations in node order, where the engine gives them:
+/// - `engines`: `units` has the spells of work of each vector core, 1 to 24.
+/// - `queues`: `steps` has engine class, start, end and operations of each dispatch.
+pub(crate) const ENGINES: &str = "GAUDIUM_DIRECT_ENGINE_TRACE";
+
+/// The units whose work is noted, numbered from 1: the vector cores of a kernel, quarter by quarter.
+/// (The matrix engines have such signals too, but give none for the products of our programs.)
+fn noted() -> Result<Vec<SourceSpec>, Error> {
+    let cores = (0..4).flat_map(|quarter| (0..6).map(move |core| (quarter, core)));
+    cores.zip(1..).map(|((quarter, core), id)| Ok(SourceSpec::tpc(quarter, core, id)?)).collect()
+}
+
+/// The spells of work of each unit in `events`, in ticks from `origin`.
+fn spells(events: impl Iterator<Item = (u8, bool, u64)>, origin: u64) -> BTreeMap<u8, Vec<[u64; 2]>> {
+    let (mut out, mut open) = (BTreeMap::<u8, Vec<[u64; 2]>>::new(), BTreeMap::new());
+    for (unit, start, tick) in events {
+        let tick = tick.wrapping_sub(origin);
+        if start {
+            open.entry(unit).or_insert(tick);
+        } else if let Some(since) = open.remove(&unit) {
+            out.entry(unit).or_default().push([since, tick]);
+        }
+    }
+    out
+}
+
+/// Room for the card's notes of one program.
+const NOTES: u64 = 4 << 20;
+
+/// The card memory a load adds to its plan for the engine trace: none unless it is asked for. (A session of
+/// `direct_owner::stock_config` has room beside its plan.) A new load starts with new notes.
+// TODO(rusty-bends-overhaul): the room of the notes belongs to the session that runs the program.
+pub(crate) fn notes_room() -> u64 {
+    ROOM.set(None);
+    if traced() { NOTES + 4096 } else { 0 }
+}
+
+/// Whether the engine trace is asked for.
+pub(crate) fn traced() -> bool {
+    std::env::var_os(ENGINES).is_some()
+}
+
+thread_local! {
+    static ROOM: Cell<Option<ResidentBuffer>> = const { Cell::new(None) };
+}
+
+/// The file of this process.
+fn trace_file(named: &std::ffi::OsStr, process: u32) -> std::path::PathBuf {
+    let mut name = named.to_os_string();
+    name.push(format!(".{process}"));
+    name.into()
+}
+
+/// Adds a line to the file, behind one that names the process and its card. (Lists of numbers and plain names
+/// print as JSON.)
+fn note(line: String) -> Result<(), Error> {
+    use std::io::Write;
+    static FILE: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+    let mut open = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    if open.is_none() {
+        let (path, process) = (std::env::var_os(ENGINES).ok_or("no file for the engine trace")?, std::process::id());
+        let path = trace_file(&path, process);
+        let mut file = std::fs::File::create(&path).map_err(|e| format!("the engine trace {}: {e}", path.display()))?;
+        writeln!(file, "{{\"kind\":\"process\",\"process\":{process},\"card\":{:?}}}", crate::card_meter::this_card().unwrap_or_default())?;
+        *open = Some(file);
+    }
+    Ok(writeln!(open.as_mut().ok_or("no engine trace")?, "{line}")?)
+}
+
+/// The wall clock in nanoseconds.
+fn clock() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_nanos())
+}
+
+/// What the lines of both kinds begin with.
+fn heading(call: u64, name: &str, kind: &str, since: u128, report: &RunReport, span: u64) -> String {
+    format!("{{\"call\":{call},\"program\":{name:?},\"kind\":{kind:?},\"host\":[{since},{}],\"run\":{:.1},\"span\":{span}", clock(), report.submit_to_drain.as_secs_f64() * 1e6)
+}
+
+/// Runs `dag` as it is, and notes when its engines worked.
+fn watched(s: &mut DagSession, call: u64, name: &str, ops: &[String], dag: &PreparedDag) -> Result<(Split, RunReport), Error> {
+    let room = match ROOM.get() {
+        Some(room) => room,
+        None => s.alloc_hbm_aligned(NOTES, 4096)?,
+    };
+    ROOM.set(Some(room));
+    let config = CoreSightConfig { sources: noted()?, ..CoreSightConfig::compute_mme_tpc_edma()? };
+    let since = clock();
+    let run = s.run_sequence_coresight(&[dag], room, &config)?;
+    let report = run.profile.runs.first().map(|r| r.report).ok_or("a watched run without its report")?;
+    let origin = run.report.coverage.origin;
+    let units = spells(run.report.events.iter().map(|e| (e.trace_id, e.is_open, e.common_tick)), origin);
+    let units: Vec<_> = units.iter().map(|(unit, spells)| format!("\"{unit}\":{spells:?}")).collect();
+    note(format!("{},\"ops\":{ops:?},\"units\":{{{}}}}}", heading(call, name, "engines", since, &report, run.report.coverage.span_ticks), units.join(",")))?;
+    Ok((Split::of(run.report.coverage.span_ticks, &run.report.coverage.ticks), report))
+}
+
 impl Marked {
+    fn new(call: u64) -> Self {
+        Self { call, since: std::time::Instant::now(), total: Split::default(), kinds: BTreeMap::new(), ops: BTreeMap::new() }
+    }
+
+    /// Whether this step is one of those whose engines are watched.
+    fn watches(&self) -> bool {
+        self.call % 2 == 1 && traced()
+    }
+
     /// Runs `dag`, which leaves the same results as an ordinary run, and adds its times.
     pub(crate) fn run(&mut self, s: &mut DagSession, name: &str, dag: &PreparedDag) -> Result<(), Error> {
-        let (split, _) = capture(s, dag).map_err(|e| located(format!("marked {name}"), e))?;
-        self.add(name, &split);
-        Ok(())
+        self.run_ops(s, name, &[], dag).map(drop)
     }
 
     /// [`Self::run`] of a program whose operations are `ops`: [`Self::finish`] prints their times too.
     /// The report is the caller's to check, as that of an ordinary run.
     pub(crate) fn run_ops(&mut self, s: &mut DagSession, name: &str, ops: &[String], dag: &PreparedDag) -> Result<RunReport, Error> {
+        if self.watches() {
+            let (split, report) = watched(s, self.call, name, ops, dag).map_err(|e| located(format!("watched {name}"), e))?;
+            self.add(name, &split);
+            return Ok(report);
+        }
+        let since = clock();
         let (split, steps, report) = captured(s, dag).map_err(|e| located(format!("marked {name}"), e))?;
         self.add(name, &split);
+        if traced() {
+            let label = |i: &usize| ops.get(*i).cloned().unwrap_or_default();
+            let steps: Vec<_> = steps.iter().map(|s| format!("[{:?},{},{},{:?}]", s.engine, s.start, s.end, s.nodes.iter().map(label).collect::<Vec<_>>())).collect();
+            note(format!("{},\"steps\":[{}]}}", heading(self.call, name, "queues", since, &report, split.span), steps.join(",")))?;
+        }
         for (kind, t) in op_times(&steps, ops) {
             let sum = self.ops.entry(kind).or_default();
             (sum.count, sum.window, sum.moved) = (sum.count + t.count, sum.window + t.window, sum.moved + t.moved);
@@ -448,6 +575,13 @@ fn run_timed(s: &mut DagSession, seq: &[&PreparedDag], streamed: bool, what: &st
             (true, _) => s.run_sequence_streamed(seq)?.runs.into_iter().map(|r| r.report).collect(),
             _ => s.run_sequence(seq)?,
         });
+    }
+    if traced() {
+        // (one after another: a family that runs its steps here has no names for its operations)
+        let mut marked = Marked::new(call);
+        let reports = seq.iter().enumerate().map(|(i, dag)| marked.run_ops(s, &format!("{what} {i}"), &[], dag)).collect();
+        marked.finish(what);
+        return reports;
     }
     let t = std::time::Instant::now();
     let profile = s.run_sequence_traced(seq).map_err(|e| located(format!("marked {what}"), e))?;
@@ -806,9 +940,23 @@ mod tests {
     }
 
     #[test]
+    fn a_spell_of_a_core_is_from_its_start_to_its_next_stop() {
+        let events = [(1, true, 110), (2, false, 111), (2, true, 112), (1, false, 130), (1, true, 140), (2, false, 150), (1, true, 145), (1, false, 160), (2, true, 170)];
+        let spells = spells(events.into_iter(), 100);
+        assert_eq!(spells, BTreeMap::from([(1, vec![[10, 30], [40, 60]]), (2, vec![[12, 50]])]));
+    }
+
+    #[test]
+    fn every_process_has_a_trace_of_its_own() {
+        let of = |process| trace_file("/x/step.trace".as_ref(), process);
+        assert_eq!(of(41), std::path::Path::new("/x/step.trace.41"));
+        assert_ne!(of(41), of(42));
+    }
+
+    #[test]
     fn a_marked_step_sums_its_programs_by_kind() {
         let one = Split { programs: 1, span: 10, mme: 4, tpc: 5, both: 1, idle: 2 };
-        let mut m = Marked { call: 0, since: std::time::Instant::now(), total: Split::default(), kinds: BTreeMap::new(), ops: BTreeMap::new() };
+        let mut m = Marked::new(0);
         for name in ["layer3.moe", "layer27.moe", "gather"] {
             m.add(name, &one);
         }

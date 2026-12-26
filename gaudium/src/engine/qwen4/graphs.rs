@@ -1091,6 +1091,26 @@ fn append_q4_gdn_slots_cal_mode(
         2,
     );
 
+    // Every slot's rows of the two projections.
+    let rows_of = |gb: &mut GraphBuilder| -> (Vec<TensorId>, Vec<TensorId>) {
+        let widths: Vec<u64> = slots.iter().map(|s| s.t).collect();
+        if slots.len() == 1 {
+            (vec![qkvz], vec![ba])
+        } else {
+            (
+                split_slot_cols(gb, qkvz, SynDataType::Bf16, qkvz_dim, &widths, &format!("{spfx}qkvz"), |j| {
+                    format!("{}{spfx}qkvz", slots[j].pfx)
+                }),
+                split_slot_cols(gb, ba, SynDataType::Bf16, ba_dim, &widths, &format!("{spfx}ba"), |j| {
+                    format!("{}{spfx}ba", slots[j].pfx)
+                }),
+            )
+        }
+    };
+    // (one row a slot on a chunk state: each slot's layer is one launch, up to its rows of the output)
+    let one_row = chunk_state && !direct_prompt && !keep_cal
+        && slots.iter().all(|sl| sl.t == 1 && matches!(q4_slot_state_form(replay, write_ckpt, sl), (true, _) | (_, false)));
+
     let core_in = if !direct_prompt
         && !chunk_state
         && slots.len() == 1
@@ -1181,20 +1201,21 @@ fn append_q4_gdn_slots_cal_mode(
             &u32_params(&[postb_param]),
         );
         core
+    } else if one_row {
+        let (qkvzs, bas) = rows_of(gb);
+        let (name, form) = if use_gdn_post_fp8 { ("core_xq", SynDataType::Fp8_143) } else { ("core", SynDataType::Bf16) };
+        let scale = use_gdn_post_fp8.then(|| gb.get_or_add_persistent_tensor(format!("{wpfx}core_cs"), SynDataType::Float, &[1]));
+        let mut cores = Vec::with_capacity(slots.len());
+        for (j, sl) in slots.iter().enumerate() {
+            let (replay, _) = q4_slot_state_form(replay, write_ckpt, sl);
+            let ssp = format!("{}{spfx}", sl.pfx);
+            let core = gb.add_intermediate(format!("{ssp}{name}"), form, &[hv * dl, 1]);
+            direct_gdn::graph::one(gb, spec, [qkvzs[j], bas[j], sl.slot, sl.cursor], replay.then_some(sl.ns), chunk_slots, wpfx, &ssp, scale, core);
+            cores.push(core);
+        }
+        if let [core] = cores[..] { core } else { cat_slot_cols(gb, &cores, form, &[hv * dl, t], 1, &format!("{spfx}{name}")) }
     } else {
-        let widths: Vec<u64> = slots.iter().map(|s| s.t).collect();
-        let (qkvzs, bas) = if slots.len() == 1 {
-            (vec![qkvz], vec![ba])
-        } else {
-            (
-                split_slot_cols(gb, qkvz, SynDataType::Bf16, qkvz_dim, &widths, &format!("{spfx}qkvz"), |j| {
-                    format!("{}{spfx}qkvz", slots[j].pfx)
-                }),
-                split_slot_cols(gb, ba, SynDataType::Bf16, ba_dim, &widths, &format!("{spfx}ba"), |j| {
-                    format!("{}{spfx}ba", slots[j].pfx)
-                }),
-            )
-        };
+        let (qkvzs, bas) = rows_of(gb);
 
         // 1. Every slot's conv prep and gate (replay writes persistent `rpk_out` / `rpg_out`)
         let mut preps = Vec::with_capacity(slots.len());

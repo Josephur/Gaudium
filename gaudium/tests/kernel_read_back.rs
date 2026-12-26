@@ -26,7 +26,9 @@ const LOOKED_AT: &[(&str, &str)] = &[
     ("ds_tail", "one build stores, another loads"),
     ("gdn_chunks", "one build stores, another loads"),
     ("gdn_grid", "keeps what it stores in local memory; only the wide build, a comparator of the card test, loads its state back"),
+    ("gdn_one", "loads each part of a state before it stores there, once each; another point may store the keys it loads, but of those only this row's lane changes, and it takes that lane from its own k; with GDN_SIDES it loads the row of one side of the conv state and stores to the other"),
     ("ik_conv", "takes the rows of its pass from their source, older ones from the ring"),
+    ("moe_mme_gc", "one build stores, another loads"),
     ("moe_wave", "one build stores, another loads"),
     ("qsa_prep", "takes the keys of its pass from their source, older ones from the cache"),
     ("samp", "one build stores, another loads"),
@@ -154,7 +156,8 @@ fn both(s: &str) -> Names {
     let operands: Names = calls(s)
         .filter(|(name, _)| *name == "main")
         .flat_map(|(_, at)| arguments(s, at).0)
-        .filter_map(|p| Some(p.strip_prefix("tensor ")?.trim().to_string()))
+        // (a macro of a build may stand in front)
+        .filter_map(|p| Some(p.rsplit_once("tensor ")?.1.trim().to_string()))
         .collect();
     let [loads, stores] = uses(s, &helpers);
     loads.into_iter().filter(|x| stores.contains(x) && operands.contains(x)).collect()

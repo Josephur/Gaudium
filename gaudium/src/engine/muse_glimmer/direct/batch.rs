@@ -5,6 +5,7 @@
 //! of `engine::direct_pages::row_pipe` (the single-lane form, see [`lane_context`]).
 //! Greedy + temperature/top-k/top-p sampling and continuous batching (interleaved per-lane
 //! prompt + decode rows) for high-throughput DSpine trajectory generation.
+use crate::engine::direct_windows::Stager;
 use super::super::vision::card::CardVision;
 use super::{
     abi::{space, Program, Sig, Texts},
@@ -1989,8 +1990,9 @@ impl BatchEngine {
             }
         };
 
-        texts.pack_windows(&[])?;
-        let bound = texts.stage_packed(&mut session)?;
+        let windows = texts.windows()?;
+        let mut stager = Stager::new(&windows);
+        let bound = texts.stage(|text, k| stager.stage(&mut session, text, k))?;
         let row_kernels = match &row_texts {
             Some(t) => Some(t.stage(&mut session)?.with_fp8_values(load.formats.values8)),
             None => None,

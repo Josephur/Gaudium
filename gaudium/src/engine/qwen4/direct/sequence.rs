@@ -7,6 +7,7 @@ use super::{
     experts::ONE,
     Program,
 };
+use crate::engine::direct_gdn::graph::{GDN_ONE, GDN_ONE_FP8};
 use g2cf_exec::tpc::{
     Element::{Bf16, Fp8_143, F32, I32},
     Operand::{Input, Output},
@@ -15,42 +16,7 @@ use g2cf_exec::tpc::{
 pub(super) fn contract(guid: &str) -> Option<Program> {
     // GC scalar order and grids come from gdn_glue.cpp and st_glue.cpp (f32v).
     Some(match guid {
-        // Four interleaved 128-channel blocks per box, K16R2 slotted decode.
-        "gaudium_gdn_prep" => program!(
-            "gdn_prepg_k16r2_gaudi2.o",
-            "a8cfdcaafcb5eeaa7152eb3389a6419b36934aec77b0f5e001ac3496c3453b2b8145777b4ed482e1ceebcdbb469bbcf5",
-            grid([64, 1], 4), [1, 0],
-            Input(Bf16) => [12288, 1],
-            Input(F32) => [8192, 4],
-            Input(F32) => [8192, 3, 1],
-            Input(F32) => [8192],
-            Input(I32) => [1],
-            Output(F32) => [128, 32, 1],
-            Output(F32) => [128, 32, 1],
-            Output(F32) => [128, 32, 1],
-            Output(F32) => [8192, 3],
-            Output(F32) => [8192, 3, 1],
-        ),
-        "gaudium_gdn_gate" => program!(
-            "gdn_gate_gaudi2.o",
-            "6f544cadf9be6c74a00dc1f56e7a7f19dcf5aa6d22d6f870acbb21b85f6a60dd0b7733c17b90a00ec2816d4e3c758c03",
-            ONE, [1],
-            Input(Bf16) => [128, 1],
-            Input(F32) => [64],
-            Input(F32) => [64],
-            Output(F32) => [64, 1],
-            Output(F32) => [64, 1],
-        ),
-        "gaudium_gdn_grid" => return super::replay::contract(guid, 1),
-        "gaudium_gdn_post" => program!(
-            "gdn_postd_k16r2s_gaudi2.o",
-            "69f218cdde89803062c96b190494495d834f1bf3d51359956d730e72117da8acb4891d32fcf505c6788812d4fc166bcb",
-            grid([32, 1], 2), [1, 1 << 10], // sigmoid gate
-            Input(F32) => [128, 32, 1],
-            Input(Bf16) => [12288, 1],
-            Input(F32) => [128],
-            Output(Bf16) => [4096, 1],
-        ),
+        GDN_ONE | GDN_ONE_FP8 => return super::replay::plain_one(guid),
         "gaudium_ple_gate" => program!(
             "ple_gate_gaudi2.o",
             "eff13bcb965110e7ebd0db86b5760dff9e6f047466e8baac1a5a26f2f952043011c1bf4cef5854624a1d68520b0130f6",
@@ -314,7 +280,7 @@ fn validate_attention<const R: u32>(
 /// Bind the pinned single-row kernels to all 4K KV chunks in a lane.
 pub(super) fn contract_ctx(guid: &str, lmax: u64) -> Option<Program> {
     let p = match guid {
-        "gaudium_gdn_grid" => super::replay::lane_grid(),
+        GDN_ONE | GDN_ONE_FP8 => super::replay::lane_one(guid)?,
         // (with the way to its rotary rows, as every step on the layout of a load)
         "gaudium_attn_prep" | "gaudium_qsa_prep" => super::replay::contract(guid, 1)?,
         _ => contract(guid)?,

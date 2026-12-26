@@ -1,6 +1,8 @@
 //! The host's work on rows beside the encoder, on several threads.
 use super::load;
+use crate::fp8::bf16_to_f32;
 use crate::vision::host_vit::host_vision_threads;
+use std::ops::Range;
 
 /// Threads for a pass over rows; more gain nothing on loops this short.
 const THREADS: usize = 16;
@@ -23,6 +25,13 @@ pub(crate) fn par_rows<T: Send>(out: &mut [T], per: usize, job: impl Fn(usize, &
     });
 }
 
+/// BF16 rows of `per` values as F32.
+pub(crate) fn wide(v: &[u16], per: usize) -> Vec<f32> {
+    let mut out = vec![0f32; v.len()];
+    par_rows(&mut out, per, |i, to| to.iter_mut().zip(&v[i * per..]).for_each(|(to, &v)| *to = bf16_to_f32(v)));
+    out
+}
+
 /// Rows of `width` values as the card reads them ([`load::lanes`]).
 pub(super) fn to_lanes(rows: &[f32], width: usize) -> Vec<u8> {
     let mut out = vec![0u8; rows.len() * 4];
@@ -38,6 +47,45 @@ pub(super) fn from_lanes(raw: &[u16], width: usize) -> Vec<u16> {
         load::channels(&row).zip(to).for_each(|(v, to)| *to = v);
     });
     out
+}
+
+/// The bytes of the values of `parts`, one part after another.
+pub(super) fn bytes(parts: &[Vec<u16>]) -> Vec<u8> {
+    let mut out = vec![0u8; 2 * parts.iter().map(Vec::len).sum::<usize>()];
+    let mut to = out.as_chunks_mut::<2>().0.iter_mut();
+    for part in parts {
+        to.by_ref().zip(part).for_each(|(to, v)| *to = v.to_le_bytes());
+    }
+    out
+}
+
+/// The values of a buffer that lie in some ranges of it, taken as the buffer arrives in pieces.
+pub(super) struct Picked<'p, T> {
+    parts: &'p [Range<usize>],
+    out: Vec<Vec<T>>,
+    at: usize,
+}
+
+impl<'p, T> Picked<'p, T> {
+    pub(super) fn new(parts: &'p [Range<usize>]) -> Self {
+        Self { parts, out: parts.iter().map(|p| Vec::with_capacity(p.len())).collect(), at: 0 }
+    }
+
+    /// The next piece, whole values of `N` bytes.
+    // TODO(rusty-bends-overhaul): part i holds the values of its range that arrived, in order.
+    pub(super) fn take<const N: usize>(&mut self, piece: &[u8], of: impl Fn([u8; N]) -> T) {
+        let values = piece.as_chunks::<N>().0;
+        for (part, out) in self.parts.iter().zip(&mut self.out) {
+            let [from, to] = [part.start, part.end].map(|v| v.saturating_sub(self.at).min(values.len()));
+            out.extend(values[from..to.max(from)].iter().map(|&v| of(v)));
+        }
+        self.at += values.len();
+    }
+
+    /// The parts, if all of them arrived whole.
+    pub(super) fn finish(self) -> Option<Vec<Vec<T>>> {
+        self.out.iter().zip(self.parts).all(|(out, part)| out.len() == part.len()).then_some(self.out)
+    }
 }
 
 #[cfg(test)]
@@ -64,5 +112,21 @@ mod tests {
         let raw: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|&b| u16::from_le_bytes(b)).collect();
         let want: Vec<u16> = rows.iter().map(|&v| crate::fp8::f32_to_bf16_rne(v)).collect();
         assert_eq!(from_lanes(&raw, 256), want);
+    }
+
+    #[test]
+    fn parts_of_a_buffer_come_whole_from_any_pieces() {
+        let all: Vec<u16> = (0..1000).collect();
+        let raw = bytes(&[all[..7].to_vec(), vec![], all[7..].to_vec()]);
+        assert_eq!(raw, all.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+        let parts = [0..3, 3..3, 5..700, 990..1000];
+        for piece in [2, 6, 64, 1398, 2000, 4000] {
+            let mut picked = Picked::new(&parts);
+            raw.chunks(piece).for_each(|piece| picked.take(piece, u16::from_le_bytes));
+            assert_eq!(picked.finish().unwrap(), parts.clone().map(|p| all[p].to_vec()), "pieces of {piece}");
+        }
+        let mut short = Picked::new(&parts);
+        short.take(&raw[..1998], u16::from_le_bytes);
+        assert!(short.finish().is_none());
     }
 }

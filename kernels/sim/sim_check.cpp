@@ -643,6 +643,76 @@ static std::string case_direct_gdn_grid(Glue& g, unsigned rep, std::vector<unsig
     return "";
 }
 
+// A layer of one row in one launch (gdn_one) against the four launches it stands for: every byte of the conv state, of the state, of the chunk's rows and of
+// the output. The rows go over the end of a chunk. `slots`: as above. `apart`: the output's gate in a tensor of its own.
+static std::string case_direct_gdn_one(Glue& g, unsigned rep, bool fp8, unsigned slots, bool apart, bool silu = false) {
+    constexpr uint64_t N = 128, HK = 16;
+    const uint64_t HV = HK * rep, W = N * (2 * HK + HV);
+    const std::string shape = rep == 2 ? "_k16r2" : "", sig = rep != 2 ? "" : silu ? "_k16r2" : "_k16r2s", out = fp8 ? "_fp8" : "";
+    std::mt19937 rng(9100 + rep + 7 * slots + fp8);
+    auto draw = [&](Buf& b, float mid, float span) {
+        for (size_t i = 0; i < b.count(); ++i) { const float x = mid + span * float(int(rng() % 2000001) - 1000000) * 1e-6f; if (b.dt == DATA_BF16) b.bf16()[i] = f32_to_bf16(x); else b.f32()[i] = x; }
+    };
+    auto put = [](Buf& dst, uint32_t value) { memcpy(dst.bytes.data(), &value, sizeof(value)); };
+    Buf conv_w(DATA_F32, {W, 4}), conv_b(DATA_F32, {W}), cs(DATA_F32, {W, 3, 2}), a_log(DATA_F32, {64}), dt(DATA_F32, {64}), norm_w(DATA_F32, {N}), scale(DATA_F32, {1});
+    Buf S(DATA_F32, {N, N, HV, slots}), KP(DATA_F32, {64, 256, HK, slots}), P(DATA_F32, {64, 192, HV, slots}), slot(DATA_I32, {1}), cur = slot, word = slot;
+    draw(conv_w, 0.f, 0.6f); draw(cs, 0.f, 2.f); draw(a_log, 0.5f, 1.5f); draw(dt, -3.f, 2.f); draw(norm_w, 1.f, 0.4f); draw(S, 0.f, 0.2f); draw(KP, 0.f, 0.15f); draw(P, 0.f, 0.5f); draw(scale, 60.f, 5.f);
+    // (KP holds the same k twice: by columns, then by rows)
+    for (size_t h = 0; h < HK * slots; ++h) for (unsigned c = 0; c < 128; ++c) for (unsigned u = 0; u < 64; ++u)
+        KP.f32()[(h * 256 + 128 + 2 * u + c / 64) * 64 + c % 64] = KP.f32()[(h * 256 + c) * 64 + u];
+    size_t parts[4] = {}, one[2] = {}, sides[2] = {};
+    for (unsigned at = 704 - 5; at < 704 + 4; ++at) {
+        const std::string where = " at position " + std::to_string(at);
+        Buf qkvz(DATA_BF16, {W + N * HV, 1}), z(DATA_BF16, {N * HV, 1}), ba(DATA_BF16, {N, 1});
+        draw(qkvz, 0.f, 3.f); draw(ba, 0.f, 4.f);
+        memcpy(z.bytes.data(), qkvz.bytes.data() + 2 * W, z.bytes.size());
+        put(cur, at); put(word, 0); put(slot, at & 1);
+        Buf q(DATA_F32, {N, HV, 1}), k = q, v = q, o = q, eg(DATA_F32, {64, 1}), beta = eg, last(DATA_F32, {W, 3}), rows(DATA_F32, {W, 3, 1}), core(fp8 ? DATA_F8_143 : DATA_BF16, {N * HV, 1});
+        Buf S1 = S, KP1 = KP, P1 = P, last1 = last, core1 = core;
+        const Buf S0 = S, KP0 = KP, P0 = P, core0 = core;
+        std::string e = simulate(g, ("gdn_prepg" + shape).c_str(), {&qkvz, &conv_w, &cs, &conv_b, &slot}, {&q, &k, &v, &last, &rows}, {1, 0}, nullptr, false, unsigned(W / N));
+        parts[0] = std::max(parts[0], size_t(g_cycles));
+        if (e.empty()) e = simulate(g, "gdn_gate", {&ba, &a_log, &dt}, {&eg, &beta}, {1}, nullptr, false, 1);
+        parts[1] = std::max(parts[1], size_t(g_cycles));
+        if (e.empty()) e = simulate(g, ("gdn_grid" + shape).c_str(), {&q, &k, &v, &eg, &beta, &cur, &word}, {&S, &KP, &P, &o}, {1}, nullptr, false, HK);
+        const bool ends = at % 64 == 63;
+        if (!ends) parts[2] = std::max(parts[2], size_t(g_cycles));
+        if (e.empty()) e = fp8 ? simulate(g, ("gdn_postd_fp8" + sig).c_str(), {&o, &qkvz, &norm_w, &scale}, {&core}, {1, 0}, nullptr, false, unsigned(HV / 2))
+                               : simulate(g, ("gdn_postd" + sig).c_str(), {&o, &qkvz, &norm_w}, {&core}, {1, 0}, nullptr, false, unsigned(HV));
+        parts[3] = std::max(parts[3], size_t(g_cycles));
+        if (!e.empty()) return e + where;
+        std::vector<Buf*> in = {&qkvz, &conv_w, &cs, &slot, &ba, &a_log, &dt, apart ? &z : &qkvz, &norm_w, &cur};
+        if (fp8) in.push_back(&scale);
+        e = simulate(g, ("gdn_one" + out + sig).c_str(), in, {&last1, &S1, &KP1, &P1, &core1}, {}, nullptr, false, unsigned(HV / 2));
+        if (!e.empty()) return "gdn_one: " + e + where;
+        one[ends] = std::max(one[ends], size_t(g_cycles));
+        if (last.bytes != last1.bytes) return "another conv state" + where;
+        if (KP.bytes != KP1.bytes) return "other keys" + where;
+        if (P.bytes != P1.bytes) return "other rows" + where;
+        if (S.bytes != S1.bytes) return "another state" + where;
+        if (core.bytes != core1.bytes) return "another output" + where;
+        if (rep == 2 && !silu) continue;
+        // the build with both sides of the conv state in one operand (a sigmoid gate has none): every row of either side, and the same bytes
+        constexpr unsigned R = 3;
+        const unsigned word6 = (at - 699) % (2 * R), other = word6 < R ? R : 0;
+        const size_t row = size_t(W) * 3;
+        Buf both(DATA_F32, {W, 3, 2 * R}), S2 = S0, KP2 = KP0, P2 = P0, core2 = core0, w6 = slot;
+        draw(both, 0.f, 2.f);
+        memcpy(both.f32() + word6 * row, cs.f32() + (at & 1) * row, 4 * row);
+        put(w6, word6);
+        Buf want = both;
+        memcpy(want.f32() + other * row, last.f32(), 4 * row);
+        in[2] = &w6; in.erase(in.begin() + 3);
+        e = simulate(g, ("gdn_ones" + out + sig).c_str(), in, {&both, &S2, &KP2, &P2, &core2}, {}, nullptr, false, unsigned(HV / 2));
+        if (!e.empty()) return "gdn_ones: " + e + where;
+        sides[ends] = std::max(sides[ends], size_t(g_cycles));
+        if (both.bytes != want.bytes || KP.bytes != KP2.bytes || P.bytes != P2.bytes || S.bytes != S2.bytes || core.bytes != core2.bytes) return "another result with both sides" + where;
+    }
+    g_note = "cycles of all points: prep " + std::to_string(parts[0]) + ", gate " + std::to_string(parts[1]) + ", recurrence " + std::to_string(parts[2]) + ", norm " + std::to_string(parts[3]) +
+             "; in one " + std::to_string(one[0]) + ", at the end of a chunk " + std::to_string(one[1]) + "; with both sides " + std::to_string(sides[0]) + ", " + std::to_string(sides[1]);
+    return "";
+}
+
 // The same recurrence with its products by the matrix engines, which form exactly the reference's chains (gdn_chunks_gaudi2.c). The
 // products are written out here and the kernels between them run on the simulator, in the order a prompt tile launches them.
 static std::string case_direct_gdn_chunks(Glue& g, unsigned rep) {
@@ -5036,6 +5106,179 @@ static std::string case_direct_rows_lanes(Glue& g) {
     return "";
 }
 
+// The planners of steps of one to eight rows, in every build, against a plain model of the slots: a row joins the open slot of its
+// expert or opens the next one. The builds with a list give the words once more; words outside a launch stay as they are.
+static std::string case_direct_rows_small(Glue& g) {
+    auto ints = [](Buf& b) { return reinterpret_cast<int32_t*>(b.bytes.data()); };
+    std::mt19937 rng(47);
+    struct Build { const char* name; uint32_t first, last, copies; bool list, from; };
+    for (const Build& b : {Build{"direct_rows_plan", 1, 4, 2, false, false}, Build{"direct_rows_plan_from", 1, 4, 2, false, true}, Build{"direct_rows_plan_listed", 1, 4, 2, true, false},
+                           Build{"direct_rows_plan_listed_from", 1, 4, 2, true, true}, Build{"direct_rows_plan8", 8, 8, 1, false, false}, Build{"direct_rows_plan8_listed", 8, 8, 1, true, false},
+                           Build{"direct_rows_plan8_listed_from", 5, 8, 1, true, true}}) {
+        for (uint32_t T = b.first; T <= b.last; ++T) {
+            const uint32_t S = 8 * T, N = S * b.copies;
+            // apart, alike, as many experts as there are, a bad ID, one expert for every route
+            for (int form = 0; form < 5; ++form) {
+                const uint32_t offset = rng() % 32;
+                Buf ids(DATA_I32, {8, T}), from(DATA_I32, {32, T}), pos(DATA_I32, {8, T}), words(DATA_I32, {offset + N + 3}), counts(DATA_I32, {S}), list(DATA_I32, {N});
+                for (uint32_t t = 0; t < T; ++t) {
+                    const uint32_t first = form == 2 ? 8 * t : rng();
+                    for (uint32_t k = 0; k < 8; ++k) ints(ids)[8 * t + k] = form == 1 ? 3 * k : form == 4 ? 255 : (first + k * (form == 2 ? 1 : 31)) % 256;
+                    ints(from)[32 * t + 1] = t % 3 == 2 ? 1 : t % 5 == 4 ? 1000 : 0;
+                }
+                if (form == 3) ints(ids)[rng() % 8] = T % 2 ? 256 : -1;
+                for (Buf* x : {&pos, &words, &counts, &list}) std::fill(x->bytes.begin(), x->bytes.end(), 0xa5);
+                std::vector<Buf*> outs{&pos, &words, &counts};
+                if (b.list) outs.push_back(&list);
+                if (b.from) outs.push_back(&from);
+                std::string e = simulate(g, b.name, {&ids}, outs, {offset}, nullptr, false, 1);
+                if (!e.empty()) return e;
+                if (form == 0) g_note += (g_note.empty() ? "" : ", ") + std::string(b.name).substr(12) + " " + std::to_string(T) + ": " + std::to_string(g_cycles);
+                const std::string where = std::string(" of ") + b.name + " at " + std::to_string(T) + " rows, form " + std::to_string(form);
+                std::vector<int32_t> at(S, -1), count(S, 0), word(offset + N + 3, int32_t(0xa5a5a5a5)), one(S, 0), open(256, -1);
+                uint32_t used = 0;
+                if (form == 3) one[0] = 0x1ffff;
+                else for (uint32_t t = 0; t < T; ++t) {
+                    const int32_t f = b.from ? ints(from)[32 * t + 1] - 1 : -1;
+                    const uint32_t row = f >= 0 && f < int32_t(T) ? f : t;
+                    for (uint32_t k = 0; k < 8; ++k) {
+                        const int32_t x = ints(ids)[8 * row + k];
+                        if (open[x] < 0 || count[open[x]] == int32_t(T)) open[x] = used++;
+                        const int32_t s = open[x];
+                        at[8 * t + k] = s * T + count[s];
+                        one[s] = x | ++count[s] << 16;
+                    }
+                }
+                for (uint32_t i = 0; i < N; ++i) word[offset + i] = one[i % S];
+                if (memcmp(at.data(), ints(pos), 4 * S)) return "wrong position" + where;
+                if (memcmp(count.data(), ints(counts), 4 * S)) return "wrong count" + where;
+                if (memcmp(word.data(), ints(words), 4 * word.size())) return "wrong word" + where;
+                if (b.list && memcmp(word.data() + offset, ints(list), 4 * N)) return "wrong list" + where;
+            }
+        }
+    }
+    return "";
+}
+
+// A step of one row: the planner and the gather in one program against the two programs, byte for byte.
+static std::string case_direct_rows_one(Glue& g) {
+    auto ints = [](Buf& b) { return reinterpret_cast<int32_t*>(b.bytes.data()); };
+    std::mt19937 rng(53);
+    std::normal_distribution<float> dist(0.0f, 9.0f);
+    for (const bool fp8 : {false, true}) for (const uint32_t H : {2048u, 2560u}) for (int form = 0; form < 3; ++form) {   // a row, a row of zeros, a bad ID
+        const uint32_t offset = rng() % 32;
+        Buf ids(DATA_I32, {8, 1}), x(DATA_BF16, {H, 1});
+        for (uint32_t k = 0; k < 8; ++k) ints(ids)[k] = 31 * k + rng() % 31;
+        if (form == 2) ints(ids)[3] = -5;
+        for (uint32_t i = 0; i < H; ++i) x.bf16()[i] = form == 1 ? 0 : f32_to_bf16(dist(rng));
+        Buf pos(DATA_I32, {8, 1}), words(DATA_I32, {offset + 16}), counts(DATA_I32, {8}), xg(fp8 ? DATA_F8_143 : DATA_BF16, {H, 8}), xs(DATA_F32, {1, 8});
+        for (Buf* b : {&pos, &words, &counts, &xg, &xs}) std::fill(b->bytes.begin(), b->bytes.end(), 0xa5);
+        Buf pos1 = pos, words1 = words, counts1 = counts, xg1 = xg, xs1 = xs;
+        std::string e = simulate(g, "direct_rows_plan", {&ids}, {&pos, &words, &counts}, {offset}, nullptr, false, 1);
+        unsigned cycles = g_cycles;
+        if (e.empty()) e = fp8 ? simulate(g, "moe_wave_gather_fp8", {&x, &pos}, {&xg, &xs}, {8}, nullptr, false, 1) : simulate(g, "moe_mgather", {&x, &pos}, {&xg}, {8}, nullptr, false, 1);
+        if (!e.empty()) return e;
+        cycles += g_cycles;
+        // (the programs name their operands in the order of main; the launch below lists x behind the outputs of the plan)
+        if (fp8) e = simulate(g, "direct_rows_one_fp8", {&ids}, {&pos1, &words1, &counts1, &x, &xg1, &xs1}, {offset}, nullptr, false, 1);
+        else e = simulate(g, "direct_rows_one", {&ids}, {&pos1, &words1, &counts1, &x, &xg1}, {offset}, nullptr, false, 1);
+        if (!e.empty()) return e;
+        if (form == 0) g_note += (g_note.empty() ? "" : ", ") + std::string(fp8 ? "fp8 " : "bf16 ") + std::to_string(H) + ": " + std::to_string(g_cycles) + " for " + std::to_string(cycles);
+        const std::string where = std::string(fp8 ? " (fp8)" : " (bf16)") + ", form " + std::to_string(form);
+        if (pos.bytes != pos1.bytes) return "other positions" + where;
+        if (words.bytes != words1.bytes) return "other words" + where;
+        if (counts.bytes != counts1.bytes) return "other counts" + where;
+        if (xg.bytes != xg1.bytes || xs.bytes != xs1.bytes) return "other rows" + where;
+    }
+    return "";
+}
+
+// The programs behind the expert products of FP8 banks in steps of one to eight rows, the builds with all words of a row asked for
+// together against the ordinary ones: the same bytes. The cycles are those of one core: a slot of T rows, and its part of the combine.
+static std::string case_direct_rows_fp8(Glue& g) {
+    auto ints = [](Buf& b) { return reinterpret_cast<int32_t*>(b.bytes.data()); };
+    std::mt19937 rng(61);
+    std::normal_distribution<float> dist(0.0f, 9.0f);
+    const uint32_t H = 2048, EF = 512, NE = 256;
+    for (const uint32_t T : {1u, 2u, 3u, 4u, 8u}) {
+        Buf gu(DATA_BF16, {2 * EF, T, 1}), s12(DATA_F32, {2 * EF, NE}), xs(DATA_F32, {1, T, 1}), cnt(DATA_I32, {1}), exp(DATA_I32, {1}), act(DATA_F8_143, {EF, T, 1}), as(DATA_F32, {1, T, 1});
+        for (size_t i = 0; i < gu.count(); ++i) gu.bf16()[i] = f32_to_bf16(dist(rng));
+        for (size_t i = 0; i < s12.count(); ++i) s12.f32()[i] = std::exp2f(float(rng() % 9) - 6.0f);
+        for (size_t i = 0; i < T; ++i) xs.f32()[i] = 0.01f * float(1 + rng() % 9);
+        ints(cnt)[0] = T; ints(exp)[0] = int32_t(rng() % NE | T << 16);
+        for (Buf* b : {&act, &as}) std::fill(b->bytes.begin(), b->bytes.end(), 0xa5);
+        Buf act1 = act, as1 = as;
+        std::string e = simulate(g, "direct_swiglu_fp8", {&gu, &s12, &xs, &cnt, &exp}, {&act, &as}, {0}, nullptr, false, 1);
+        const unsigned before = g_cycles;
+        if (e.empty()) e = simulate(g, "direct_swiglup_fp8", {&gu, &s12, &xs, &cnt, &exp}, {&act1, &as1}, {0}, nullptr, false, 1);
+        if (!e.empty()) return e;
+        const unsigned wide = g_cycles;
+        if (act.bytes != act1.bytes || as.bytes != as1.bytes) return "another activation at " + std::to_string(T) + " rows";
+        for (Buf* b : {&act1, &as1}) std::fill(b->bytes.begin(), b->bytes.end(), 0xa5);
+        e = simulate(g, "direct_swiglu_rows_fp8", {&gu, &s12, &xs, &cnt, &exp}, {&act1, &as1}, {0}, nullptr, false, 1);
+        const unsigned few = g_cycles;
+        if (!e.empty()) return e;
+        if (act.bytes != act1.bytes || as.bytes != as1.bytes) return "another activation, a row at a time, at " + std::to_string(T) + " rows";
+        Buf out(DATA_BF16, {EF, T, 1});
+        std::fill(out.bytes.begin(), out.bytes.end(), 0xa5);
+        Buf out1 = out;
+        e = simulate(g, "moe_wave_swiglu", {&gu, &cnt}, {&out}, {}, nullptr, false, 1);
+        const unsigned plain = g_cycles;
+        if (e.empty()) e = simulate(g, "moe_wave_swiglup", {&gu, &cnt}, {&out1}, {}, nullptr, false, 1);
+        if (!e.empty()) return e;
+        if (out.bytes != out1.bytes) return "another BF16 activation at " + std::to_string(T) + " rows";
+        g_note += (T == 1 ? "activation " : ", ") + std::to_string(T) + ": " + std::to_string(before) + " -> " + std::to_string(wide) + " or " + std::to_string(few) + ", bf16 " + std::to_string(plain) + " -> " + std::to_string(g_cycles);
+    }
+    for (const uint32_t T : {1u, 2u, 4u, 8u}) for (const uint32_t wide : {1u, 2u, 4u, 8u}) for (const bool zero : {false, true}) {
+        const uint32_t P = 8 * T * T;
+        if (wide > T && !(T == 1 && wide == 2)) continue;
+        Buf yb(DATA_BF16, {H, P}), s3(DATA_F32, {H, NE}), scale(DATA_F32, {1, P}), pos(DATA_I32, {8, T}), rid(DATA_I32, {8, T}), rw(DATA_F32, {8, T}), mo(DATA_BF16, {H, T}), a(DATA_BF16, {H, T});
+        for (size_t i = 0; i < yb.count(); ++i) yb.bf16()[i] = f32_to_bf16(dist(rng));
+        for (size_t i = 0; i < s3.count(); ++i) s3.f32()[i] = std::exp2f(float(rng() % 9) - 6.0f);
+        for (size_t i = 0; i < scale.count(); ++i) scale.f32()[i] = 0.01f + 0.001f * float(rng() % 100);
+        for (size_t i = 0; i < mo.count(); ++i) mo.bf16()[i] = f32_to_bf16(dist(rng));
+        for (size_t i = 0; i < pos.count(); ++i) { ints(pos)[i] = rng() % P; ints(rid)[i] = rng() % NE; rw.f32()[i] = zero && i % 8 == 6 ? 0.0f : 0.001f * float(1 + rng() % 999); }
+        std::fill(a.bytes.begin(), a.bytes.end(), 0xa5);
+        Buf b = a;
+        std::string e = simulate(g, "moe_wave_comb_fp8", {&yb, &s3, &scale, &pos, &rid, &rw, &mo}, {&a}, {8}, nullptr, false, wide, 1);
+        const unsigned before = g_cycles;
+        if (e.empty()) e = simulate(g, "moe_wave_combp_fp8", {&yb, &s3, &scale, &pos, &rid, &rw, &mo}, {&b}, {8}, nullptr, false, wide, 1);
+        if (!e.empty()) return e;
+        if (a.bytes != b.bytes) return "other sums at " + std::to_string(T) + " rows";
+        g_note += (T == 1 && wide == 1 && !zero ? "; combine " : ", ") + std::to_string(T) + "x" + std::to_string(wide) + (zero ? " with a zero" : "") + ": " + std::to_string(before) + " -> " + std::to_string(g_cycles);
+    }
+    return "";
+}
+
+// The combine whose cores share the channels of a row, core by core, against the one with a core a row.
+static std::string case_direct_mcomb_columns(Glue& g) {
+    auto ints = [](Buf& b) { return reinterpret_cast<int32_t*>(b.bytes.data()); };
+    std::mt19937 rng(59);
+    std::normal_distribution<float> dist(0.0f, 9.0f);
+    for (const uint32_t H : {2048u, 2560u}) for (const uint32_t T : {1u, 3u, 8u}) {
+        const uint32_t R = 8 * T * T;
+        Buf yb(DATA_BF16, {H, R}), pos(DATA_I32, {8, T}), w(DATA_F32, {8, T}), add(DATA_BF16, {H, T}), a(DATA_BF16, {H, T});
+        for (size_t i = 0; i < size_t(H) * R; ++i) yb.bf16()[i] = f32_to_bf16(dist(rng));
+        for (size_t i = 0; i < size_t(H) * T; ++i) add.bf16()[i] = f32_to_bf16(dist(rng));
+        std::vector<uint32_t> places(R);
+        for (uint32_t i = 0; i < R; ++i) places[i] = i;
+        std::shuffle(places.begin(), places.end(), rng);
+        for (uint32_t i = 0; i < 8 * T; ++i) {
+            ints(pos)[i] = places[i];
+            reinterpret_cast<float*>(w.bytes.data())[i] = i % 11 == 3 ? 0.0f : std::fabs(dist(rng)) / 40;
+        }
+        std::fill(a.bytes.begin(), a.bytes.end(), 0xa5);
+        Buf b = a;
+        std::string e = simulate(g, "moe_mcomb", {&yb, &pos, &w, &add}, {&a}, {8}, nullptr, false, T);
+        const unsigned cycles = g_cycles;
+        if (e.empty()) e = simulate(g, "direct_mcomb_columns", {&yb, &pos, &w, &add}, {&b}, {8}, nullptr, false, H / 128, T);
+        if (!e.empty()) return e;
+        g_note += (g_note.empty() ? "" : ", ") + std::to_string(H) + "x" + std::to_string(T) + ": " + std::to_string(g_cycles) + " for " + std::to_string(cycles) + " on one core";
+        if (a.bytes != b.bytes) return "other sums at " + std::to_string(T) + " rows of " + std::to_string(H);
+    }
+    return "";
+}
+
 // The activation of routed slots: every live row of every slot, whichever core's share it falls in, against the formula in double
 // precision; rows behind a slot's count stay as they are.
 static std::string case_direct_ik_act(Glue& g) {
@@ -6004,6 +6247,144 @@ static std::string case_vit_softmax(Glue& g) {
     return "";
 }
 
+// A sliding layer's softmax over its ring (ga_softmax_ring, and ga_softmax_ringx with the positions a row sees behind its own), bit for
+// bit against the same operations on the host: exp by its polynomial, the sums in the order of the slots, whatever pieces of the ring the
+// kernel leaves out and however many rows it takes at a time. Slots a row does not see hold NaN.
+static std::string ga_softmax_ring_once(Glue& g, uint64_t ring, uint32_t W, uint64_t T, uint64_t GQ, uint64_t G, int32_t cursor, int32_t coff, uint32_t mode,
+                                        const std::vector<int32_t>& after = {}) {
+    const uint64_t R = GQ * T;
+    Buf scores(DATA_F32, {ring, R, G}), cur(DATA_I32, {1}), ext(DATA_I32, {T}), P(DATA_BF16, {ring, R, G}), stats(DATA_F32, {64, 2, R, G});
+    *reinterpret_cast<int32_t*>(cur.bytes.data()) = cursor;
+    if (!after.empty()) std::memcpy(ext.bytes.data(), after.data(), T * 4);
+    std::mt19937 rng(uint32_t(ring + 31 * W + 7 * T + uint64_t(cursor)));
+    std::normal_distribution<float> rnd(0.0f, 4.0f);
+    const auto seen = [&](uint64_t r, uint64_t slot) {
+        const int64_t t = int64_t(r % T), more = after.empty() ? 0 : after[size_t(t)], p = mode ? cursor + coff - 1 : cursor + coff + t + more;
+        return ((p - int64_t(slot)) & int64_t(ring - 1)) < std::min<int64_t>(p + 1, W + more);
+    };
+    for (uint64_t r = 0; r < R * G; ++r)
+        for (uint64_t j = 0; j < ring; ++j) scores.f32()[r * ring + j] = seen(r % R, j) ? rnd(rng) : std::numeric_limits<float>::quiet_NaN();
+    std::memset(P.bytes.data(), 0x55, P.bytes.size());
+    const std::vector<uint32_t> args = {uint32_t(T), uint32_t(coff), W, mode};
+    const std::string e = after.empty() ? simulate(g, "ga_softmax_ring", {&scores, &cur}, {&P, &stats}, args, nullptr, false, unsigned(R * G))
+                                        : simulate(g, "ga_softmax_ringx", {&scores, &cur, &ext}, {&P, &stats}, args, nullptr, false, unsigned(R * G));
+    if (!e.empty()) return e;
+    const auto bits = [](float x) { uint32_t b; std::memcpy(&b, &x, 4); return b; };
+    const auto exp_of = [&](float d) {
+        d = std::max(d, -87.0f);
+        const float z = std::nearbyint(d * 1.44269504088896341f);
+        const float r = std::fma(z, 2.12194440e-4f, std::fma(z, -0.693359375f, d));
+        float p = std::fma(r, 0.0013836704893037677f, 0.008374780416488647f);
+        for (float c : {0.04166822507977486f, 0.1666642129421234f, 0.49999991059303284f, 1.0f, 1.0f}) p = std::fma(p, r, c);
+        const uint32_t b = bits(p) + (uint32_t(int32_t(z)) << 23);
+        float out;
+        std::memcpy(&out, &b, 4);
+        return out;
+    };
+    for (uint64_t r = 0; r < R * G; ++r) {
+        const float *x = scores.f32() + r * ring, *st = stats.f32() + r * 128;
+        const uint16_t* got = P.bf16() + r * ring;
+        float m = -1e30f;
+        for (uint64_t j = 0; j < ring; ++j) if (seen(r % R, j)) m = std::max(m, x[j]);
+        std::array<std::array<float, 64>, 4> sum = {};
+        const std::string where = " in row " + std::to_string(r) + ", ring " + std::to_string(ring) + ", " + std::to_string(T) + " rows at " + std::to_string(cursor);
+        for (uint64_t j = 0; j < ring; ++j) {
+            const float w = seen(r % R, j) ? exp_of(x[j] - m) : 0.0f;
+            sum[j / 64 % 4][j % 64] += w;
+            if (got[j / 128 * 128 + j % 64 * 2 + j / 64 % 2] != f32_to_bf16(w)) return "another weight at slot " + std::to_string(j) + where;
+        }
+        std::array<float, 64> a, b;
+        for (int l = 0; l < 64; ++l) a[l] = (sum[0][l] + sum[1][l]) + (sum[2][l] + sum[3][l]);
+        for (int by : {16, 32}) { for (int l = 0; l < 64; ++l) b[l] = a[l] + a[(l + by) % 64]; a = b; }
+        for (int by : {8, 4, 2, 1}) { for (int l = 0; l < 64; ++l) b[l] = a[l] + a[l ^ by]; a = b; }
+        for (int l = 0; l < 64; ++l) if (bits(st[l]) != bits(m) || bits(st[64 + l]) != bits(a[l])) return "other statistics" + where;
+    }
+    return std::string();
+}
+
+static std::string case_ga_softmax_ring(Glue& g) {
+    // an empty cache, a window that fills, a full one, one that wraps round the end of the ring, the same with rows on both sides of
+    // the end, and far behind it; tiles, short tiles and steps, whose boxes leave one, two or three rows over
+    const struct { uint64_t ring; uint32_t W; uint64_t T, GQ, G; int32_t cursor, coff; uint32_t mode; } all[] = {
+        {2048, 1024, 512, 1, 1, 0, 0, 0},    {2048, 1024, 512, 1, 1, 512, 0, 0},  {2048, 1024, 512, 1, 1, 1024, 0, 0},
+        {2048, 1024, 512, 1, 1, 1536, 0, 0}, {2048, 1024, 512, 1, 1, 1800, 0, 0}, {2048, 1024, 512, 1, 1, 11008, 0, 0},
+        {2048, 1024, 64, 2, 1, 2016, 0, 0},  {2048, 1024, 64, 2, 1, 2560, -64, 0}, {2048, 1024, 1, 1, 1, 0, 0, 0},
+        {2048, 1024, 1, 2, 1, 3000, 0, 0},   {2048, 1024, 1, 3, 1, 700, 0, 0},    {2048, 1024, 5, 1, 1, 2045, 0, 0},
+        {2048, 1024, 6, 1, 1, 4094, 0, 0},   {2048, 1024, 7, 1, 1, 1021, 0, 0},   {2048, 1024, 8, 1, 1, 70000, 0, 0},
+        {2048, 1024, 3, 3, 3, 2047, 0, 0},   {2048, 1024, 6, 1, 1, 0, 0, 1},      {2048, 1024, 6, 1, 1, 2100, 0, 1},
+        {1024, 512, 256, 2, 1, 900, 0, 0},   {1024, 512, 512, 1, 1, 5000, 0, 0},  {4096, 1024, 9, 1, 2, 4090, 0, 0},
+        {256, 256, 5, 1, 1, 300, 0, 0},      {512, 512, 7, 1, 1, 100, 0, 0},
+    };
+    for (const auto& c : all) {
+        const std::string e = ga_softmax_ring_once(g, c.ring, c.W, c.T, c.GQ, c.G, c.cursor, c.coff, c.mode);
+        if (!e.empty()) return e;
+        printf("ga_softmax_ring, %zu rows at %d, ring %zu: %.0f cycles a row\n", size_t(c.T * c.GQ * c.G), c.cursor, size_t(c.ring), double(g_cycles) / double(c.T * c.GQ * c.G));
+    }
+    for (int32_t cursor : {0, 700, 1990, 9000})
+        for (uint64_t T : {uint64_t(6), uint64_t(259)}) {
+            std::vector<int32_t> after(T, 0);
+            for (uint64_t t = T / 4; t < T; ++t) after[t] = int32_t(T - 1 - t);   // the rest of an image that ends with the rows
+            const std::string e = ga_softmax_ring_once(g, 2048, 1024, T, 1, 1, cursor, 0, 0, after);
+            if (!e.empty()) return "ringx: " + e;
+        }
+    return std::string();
+}
+
+// The packed softmax: row t of a tile attends to the keys from bounds[t].first up to bounds[t].second and has the scores of the C
+// keys of its own block of C rows. Every other score is NaN. A row must have the same bits whether or not its neighbours run with it.
+static std::string softmax_pack(Glue& g, uint64_t C, const std::vector<std::pair<int32_t, int32_t>>& rows) {
+    const uint64_t T = rows.size(), GQ = 2, B = 2, R = GQ * T;
+    Buf scores(DATA_F32, {C, R, B}), bounds(DATA_I32, {2, T});
+    std::mt19937 rng(808);
+    std::uniform_real_distribution<float> rnd(-6.0f, 6.0f);
+    for (size_t i = 0; i < scores.count(); ++i) scores.f32()[i] = std::numeric_limits<float>::quiet_NaN();
+    const auto keys = [&](uint64_t t) { const int32_t from = int32_t(t / C * C); return std::pair<int64_t, int64_t>(rows[t].first - from, rows[t].second - from); };
+    for (uint64_t r = 0; r < R * B; ++r)
+        for (int64_t j = keys(r % T).first; j < keys(r % T).second; ++j) scores.f32()[r * C + j] = rnd(rng);
+    int32_t* bp = reinterpret_cast<int32_t*>(bounds.bytes.data());
+    std::vector<uint16_t> p_apart;
+    std::vector<float> s_apart;
+    size_t cycles = 0;
+    for (int together = 0; together < 2; ++together) {
+        // first with every third row empty, so that no four rows run together
+        const auto empty = [&](uint64_t t) { return rows[t].first >= rows[t].second || (!together && t % 3 == 2); };
+        Buf P(DATA_BF16, {C, R, B}), stats(DATA_F32, {64, 2, R, B});
+        for (uint64_t t = 0; t < T; ++t) { bp[2 * t] = rows[t].first; bp[2 * t + 1] = empty(t) ? rows[t].first : rows[t].second; }
+        std::string err = simulate(g, "gaudium_attn_softmax_pack", {&scores, &bounds}, {&P, &stats}, {uint32_t(T), 1u, 0u, 0u}, "GAUDIUM_ASOFTPACK_ELF");
+        if (!err.empty()) return "attn_softmax_pack: " + err;
+        cycles = g_cycles;
+        for (uint64_t r = 0; r < R * B; ++r) {
+            const uint64_t t = r % T;
+            const auto [lo, hi] = keys(t);
+            const float *x = scores.f32() + r * C, *st = stats.f32() + r * 128;
+            const uint16_t* got = P.bf16() + r * C;
+            for (int l = 1; l < 64; ++l) if (st[l] != st[0] || std::fabs(st[64 + l] - st[64]) > 1e-6f * st[64]) return "lanes of the stats differ";
+            if (empty(t)) {
+                if (st[0] > -1e29f || st[64] != 0.0f) return "empty row bad stats";
+                for (uint64_t j = 0; j < C; ++j) if (got[j] != 0) return "empty row non-zero P";
+                continue;
+            }
+            float m = -1e30f;
+            double s = 0.0;
+            for (int64_t j = lo; j < hi; ++j) m = std::max(m, x[j]);
+            for (int64_t j = lo; j < hi; ++j) s += std::exp(double(x[j] - m));
+            if (std::fabs(st[0] - m) > 1e-5f) return "m mismatch";
+            if (std::fabs(st[64] - float(s)) > 1e-3f * float(s) + 1e-5f) return "s mismatch";
+            for (int64_t j = 0; j < int64_t(C); ++j) {
+                const uint16_t p = got[j / 128 * 128 + j % 64 * 2 + j / 64 % 2];
+                if (std::isnan(bf16_to_f32(p))) return "NaN in P";
+                if (bf16_ulps(p, f32_to_bf16(j >= lo && j < hi ? std::exp(x[j] - m) : 0.f)) > 4) return "P mismatch";
+            }
+            if (together && t % 3 != 2 && (std::memcmp(got, &p_apart[r * C], C * 2) || std::memcmp(st, &s_apart[r * 128], 512)))
+                return "a row changes with its neighbours";
+        }
+        p_apart.assign(P.bf16(), P.bf16() + P.count());
+        s_apart.assign(stats.f32(), stats.f32() + stats.count());
+    }
+    g_cycles = cycles;
+    return std::string();
+}
+
 static const Case CASES[] = {
     {"vit_softmax", case_vit_softmax},
     {"vit_join", case_vit_join},
@@ -6016,6 +6397,12 @@ static const Case CASES[] = {
     {"direct_gdn_sides_r3", [](Glue& g) { return case_direct_gdn_sides(g, 3); }},
     {"direct_gdn_lanes_r2", [](Glue& g) { return case_direct_gdn_lanes(g, 32); }},
     {"direct_gdn_lanes_r3", [](Glue& g) { return case_direct_gdn_lanes(g, 48); }},
+    {"direct_gdn_one_r2", [](Glue& g) { return case_direct_gdn_one(g, 2, false, 2, false); }},
+    {"direct_gdn_one_r2_fp8", [](Glue& g) { return case_direct_gdn_one(g, 2, true, 1, false); }},
+    {"direct_gdn_one_r2_silu", [](Glue& g) { return case_direct_gdn_one(g, 2, false, 1, false, true); }},
+    {"direct_gdn_one_r2_silu_fp8", [](Glue& g) { return case_direct_gdn_one(g, 2, true, 2, false, true); }},
+    {"direct_gdn_one_r3", [](Glue& g) { return case_direct_gdn_one(g, 3, false, 2, true); }},
+    {"direct_gdn_one_r3_fp8", [](Glue& g) { return case_direct_gdn_one(g, 3, true, 2, false); }},
     {"direct_gdn_grid_r2_1", [](Glue& g) { return case_direct_gdn_grid(g, 2, {1}); }},
     {"direct_gdn_grid_r2_1_slot", [](Glue& g) { return case_direct_gdn_grid(g, 2, {1}, 1); }},
     {"direct_gdn_grid_r2_2", [](Glue& g) { return case_direct_gdn_grid(g, 2, {2}); }},
@@ -6051,6 +6438,10 @@ static const Case CASES[] = {
     {"direct_gdn_block_replay", case_direct_gdn_block_replay},
     {"direct_rows_share", case_direct_rows_share},
     {"direct_rows_lanes", case_direct_rows_lanes},
+    {"direct_rows_small", case_direct_rows_small},
+    {"direct_rows_one", case_direct_rows_one},
+    {"direct_rows_fp8", case_direct_rows_fp8},
+    {"direct_mcomb_columns", case_direct_mcomb_columns},
     {"direct_ik_act", case_direct_ik_act},
     {"direct_row_cat", case_direct_row_cat},
     {"direct_ids8", case_direct_ids8},
@@ -6900,58 +7291,28 @@ static const Case CASES[] = {
          }
          return std::string();
      }},
+    {"ga_softmax_ring", case_ga_softmax_ring},
     {"attn_softmax_pack", [](Glue& g) -> std::string {
-         // Packed softmax across 3 variable-length causal sequences + empty padded row + masked NaN poison columns.
-         const uint64_t T = 8, GQ = 4, NKV = 2, nch = 1, C = 512, R = GQ * T, B = NKV * nch;
-         Buf scores(DATA_F32, {C, R, B}), bounds(DATA_I32, {2, T});
-         Buf P(DATA_BF16, {C, R, B}), stats(DATA_F32, {64, 2, R, B});
-         std::mt19937 rng(808);
-         auto rnd = [&](float s) { return std::uniform_real_distribution<float>(-s, s)(rng); };
-         for (size_t i = 0; i < scores.count(); ++i) scores.f32()[i] = std::numeric_limits<float>::quiet_NaN();
-         const int32_t bnds[8][2] = {{0, 1}, {0, 2}, {0, 3}, {3, 4}, {3, 5}, {300, 305}, {300, 512}, {0, 0}};
-         int32_t* bp = reinterpret_cast<int32_t*>(bounds.bytes.data());
-         for (uint64_t t = 0; t < T; ++t) { bp[2 * t] = bnds[t][0]; bp[2 * t + 1] = bnds[t][1]; }
-         for (uint64_t b = 0; b < B; ++b) {
-             for (uint64_t r = 0; r < R; ++r) {
-                 uint64_t t = r % T;
-                 for (int32_t j = bnds[t][0]; j < bnds[t][1]; ++j) scores.f32()[(b * R + r) * C + j] = rnd(6.0f);
-             }
+         using Bounds = std::vector<std::pair<int32_t, int32_t>>;
+         // short and long texts, one across a column block, an empty row; then tiles full of texts whose rows run in fours
+         std::string err = softmax_pack(g, 512, {{0, 1}, {0, 2}, {0, 3}, {3, 4}, {3, 5}, {300, 305}, {300, 512}, {0, 0}});
+         const auto tile = [](std::initializer_list<int32_t> lengths) {
+             Bounds b;
+             for (int32_t n : lengths) { const int32_t from = int32_t(b.size()); for (int32_t i = 1; i <= n; ++i) b.push_back({from, from + i}); }
+             return b;
+         };
+         const struct { uint64_t C; Bounds b; } tiles[] = {
+             {512, tile({55, 55, 55, 55, 55, 55, 55, 55, 55, 17})},   // 512 rows, all keys
+             {256, tile({55, 55, 55, 55, 36, 200, 56})},              // the same rows with the keys of their own half
+             {128, tile({55, 9})},
+             {1536, tile({1400})},                                    // more keys than four rows share
+         };
+         for (const auto& t : tiles) {
+             if (!err.empty()) return err;
+             err = softmax_pack(g, t.C, t.b);
+             if (err.empty()) printf("attn_softmax_pack, %zu rows of %zu keys: %.0f cycles a row\n", t.b.size(), size_t(t.C), double(g_cycles) / double(4 * t.b.size()));
          }
-         std::string err = simulate(g, "gaudium_attn_softmax_pack",
-                                    {&scores, &bounds}, {&P, &stats},
-                                    {uint32_t(T), uint32_t(nch), 0u, 0u}, "GAUDIUM_ASOFTPACK_ELF");
-         if (!err.empty()) return "attn_softmax_pack: " + err;
-         for (uint64_t b = 0; b < B; ++b) {
-             for (uint64_t r = 0; r < R; ++r) {
-                 uint64_t t = r % T;
-                 int32_t lo = bnds[t][0], hi = bnds[t][1];
-                 float m_got = stats.f32()[((b * R + r) * 2 + 0) * 64];
-                 float s_got = stats.f32()[((b * R + r) * 2 + 1) * 64];
-                 if (lo >= hi) {
-                     if (m_got > -1e29f || s_got != 0.0f) return "empty row bad stats";
-                     for (uint64_t j = 0; j < C; ++j) if (P.bf16()[(b * R + r) * C + j] != 0) return "empty row non-zero P";
-                     continue;
-                 }
-                 float m_want = -1e30f;
-                 for (int32_t j = lo; j < hi; ++j) m_want = std::max(m_want, scores.f32()[(b * R + r) * C + j]);
-                 if (std::fabs(m_got - m_want) > 1e-5f) return "m mismatch";
-                 double s_want = 0.0;
-                 for (int32_t j = lo; j < hi; ++j) s_want += std::exp(double(scores.f32()[(b * R + r) * C + j] - m_want));
-                 if (std::fabs(s_got - float(s_want)) > 1e-3f * float(s_want) + 1e-5f) return "s mismatch";
-                 for (uint64_t j = 0; j < C; j += 128) {
-                     for (uint64_t c = 0; c < 64; ++c) {
-                         uint64_t col_even = j + c, col_odd = j + 64 + c;
-                         float want_e = (int32_t(col_even) >= lo && int32_t(col_even) < hi) ? std::exp(scores.f32()[(b * R + r) * C + col_even] - m_want) : 0.f;
-                         float want_o = (int32_t(col_odd)  >= lo && int32_t(col_odd)  < hi) ? std::exp(scores.f32()[(b * R + r) * C + col_odd]  - m_want) : 0.f;
-                         uint16_t got_e = P.bf16()[(b * R + r) * C + j + 2 * c];
-                         uint16_t got_o = P.bf16()[(b * R + r) * C + j + 2 * c + 1];
-                         if (std::isnan(bf16_to_f32(got_e)) || std::isnan(bf16_to_f32(got_o))) return "NaN in P";
-                         if (bf16_ulps(got_e, f32_to_bf16(want_e)) > 4 || bf16_ulps(got_o, f32_to_bf16(want_o)) > 4) return "P mismatch";
-                     }
-                 }
-             }
-         }
-         return std::string();
+         return err;
      }},
     // the check itself: the kernel compared with a reference that has a known error must fail, or the comparison is blind
     // to that error (the other weight form; the plain form with one rounding dropped; the unrounded sum normalised)
