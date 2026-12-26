@@ -264,6 +264,7 @@ impl Stage {
             pass: None,
             page: None,
             name: format!("{}+{}", a.name, b.name),
+            names: vec![],
         })
     }
 }

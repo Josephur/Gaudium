@@ -615,7 +615,10 @@ impl LiveReporter {
             live = Self::in_memory("gaudium-rust", env!("CARGO_PKG_VERSION"), "engine");
         }
         live.preparing(model);
-        live.count_with(Meter::of_this_card());
+        // (the card's counters and its engine trace exclude each other)
+        if !crate::engine::direct_trace::traced() {
+            live.count_with(Meter::of_this_card());
+        }
         live
     }
 

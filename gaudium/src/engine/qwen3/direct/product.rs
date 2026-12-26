@@ -1,6 +1,9 @@
 //! Dense projections and QK/PV products. The checkpoint stays in [N,K].
 //! Use the full packed readout and let the scheduler partition its tiles.
 use super::{commands::Attention, Error, Result};
+
+/// Every key of a page.
+pub(super) const ALL: u32 = Attention::Full.width();
 use g2cf_exec::{
     arena::{Span, CACHE_LINE},
     packets::dag::Operation,
@@ -138,19 +141,19 @@ impl Dense {
     // TODO(rusty-bends-overhaul): batch slices partition all views and all
     // products emit one complete reduction per output, including the tail.
     pub(super) fn products(self, buffers: [Span; 3]) -> Result<Vec<Operation>> {
-        self.for_prefix(buffers, Attention::Full)
+        self.for_prefix(buffers, ALL)
     }
     pub(super) fn for_prefix(
         self,
         buffers: [Span; 3],
-        attention: Attention,
+        keys: u32,
     ) -> Result<Vec<Operation>> {
-        self.for_location(buffers, attention, Input::Hbm)
+        self.for_location(buffers, keys, Input::Hbm)
     }
     pub(super) fn for_location(
         self,
         buffers: [Span; 3],
-        attention: Attention,
+        keys: u32,
         input: Input,
     ) -> Result<Vec<Operation>> {
         // TODO(rusty-bends-overhaul): a product off the SRAM bank walks panels, whose weight is read
@@ -177,13 +180,13 @@ impl Dense {
         }
         // TODO(rusty-bends-overhaul): preserve the full K/V batch stride. Only
         // intermediate scores and probabilities are packed by active width.
-        if attention != Attention::Full
+        if keys != ALL
             && matches!(self.kind, Format::Scores | Format::Values)
         {
             let mut op = self;
             match (op.kind, op.k, op.n) {
-                (Format::Scores, _, 4096) => op.n = attention.width(),
-                (Format::Values, 4096, _) => op.k = attention.width(),
+                (Format::Scores, _, ALL) => op.n = keys,
+                (Format::Values, ALL, _) => op.k = keys,
                 _ => return Err(format!("unexpected attention shape {self:?}").into()),
             }
             op.batches = 1;
@@ -383,7 +386,7 @@ mod tests {
             };
             let spans = reserve(d);
             for (input, expected) in [(Input::Hbm, tiles), (Input::PagedHbm, n.div_ceil(8192))] {
-                let ops = d.for_location(spans, Attention::Full, input)?;
+                let ops = d.for_location(spans, ALL, input)?;
                 let [Operation::Gemm(g)] = ops.as_slice() else {
                     panic!("expected one complete reduction")
                 };
@@ -462,7 +465,7 @@ mod tests {
                         batches: 4,
                     };
                     let data = reserve(d);
-                    let ops = d.for_prefix(data, view)?;
+                    let ops = d.for_prefix(data, view.width())?;
                     assert_eq!(ops.len(), 4);
                     let (k, n, layout, pitch) = if kind == Format::Scores {
                         (256, view.width(), BLayout::Nk, 256)
@@ -536,7 +539,7 @@ mod tests {
                     }
                     let d = Dense { kind, m, k, n, batches: 1 };
                     let v = reserve(d);
-                    let ops = d.for_location(v, Attention::Full, Input::PagedHbm).map_err(|e| format!("{d:?}: {e}"))?;
+                    let ops = d.for_location(v, ALL, Input::PagedHbm).map_err(|e| format!("{d:?}: {e}"))?;
                     let step = if shared_walk(k, n) {
                         m
                     } else if kind == Format::Bf16 && !keeps_rows(k, n) && m >= 128 {

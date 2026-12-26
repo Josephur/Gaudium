@@ -27,13 +27,7 @@
 //  in0 o f32 {128, 48, T}   in1 qkvz bf16 {16384, T}   in2 norm_w f32 {128}   out0 core bf16 {6144, T}   scalar: T, flags
 //  flags bit5: o is the chunked X {128, 2C, 48, NCH} of the MME prefill path (C = flags >> 16): row t at {., t % C, h, t / C}
 //  one index-space point = one head (48); loops over T.
-#define WRA MkWrA(0b11, 0b11, 0b11, 0b11)
-#define MOVDG_ALL(a, s0, s1, s2, s3, inc) v_f32_mov_dual_group_all_b((a), 0xFFFFFFFF, s0, s1, s2, s3, WRA, (inc))
-#define REDUCE64(a, P8, P4, P2, P1) ({ float64 _a = (a); float64 _r; \
-    _r = MOVDG_ALL(_a, 1, 2, 3, 0, _a); _a = _a + _r; _r = MOVDG_ALL(_a, 2, 3, 0, 1, _a); _a = _a + _r; \
-    _a = _a + v_f32_shuffle_b(_a, P8, 0, _a); _a = _a + v_f32_shuffle_b(_a, P4, 0, _a); \
-    _a = _a + v_f32_shuffle_b(_a, P2, 0, _a); _a = _a + v_f32_shuffle_b(_a, P1, 0, _a); _a; })
-static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsigned char)s; return ((src & 7) | ((src >> 3) << 5)) | 0x80; }
+#include "gdn_ops.h"
 
 #ifdef DECODE
 __local__ float64 RV[32];   // a kernel that uses special functions has 16 KB of vector memory for static data and spills together

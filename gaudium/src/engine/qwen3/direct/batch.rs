@@ -17,6 +17,7 @@ use super::catalog::{
     GDN_GATE_PIN, GDN_POSTD_PIN,
 };
 use super::{image::Pictures, layout::Layout, runtime::{self, Runner}, step::{contract, experts::{place, Routes, Taken, Taking, Waiting, Words}, Call, Compiled, Library, Ready, Section}};
+use crate::engine::direct_gdn::graph::{GDN_ONE, GDN_ONE_FP8};
 use crate::engine::{
     direct_batch_pick::{HostRows, Lane},
     direct_batch_worker::{request_widths, BatchLaneAdmit, LaneServer, Reply, Stepped},
@@ -104,7 +105,10 @@ const STEER: usize = 19;
 /// The router's choice and the gated product of the shared expert, of a model that routes experts.
 const ROUTE: usize = 20;
 const SHARED: usize = 21;
-const SLOTS: usize = 22;
+/// The recurrent layer of a lane's one row in one launch, with a BF16 and with an FP8 output.
+const GDN_ROW: usize = 22;
+const GDN_ROW8: usize = 23;
+const SLOTS: usize = 24;
 /// The most calls the SDK takes in one program.
 const MAX_CALLS: usize = 4096;
 /// Command pages a load of several lanes keeps free beside the steps that take what is left ([`Lanes::fill`]).
@@ -516,7 +520,7 @@ fn layer_parts(layout: &Q3BatchLayout, kernels: &mut dyn Kernels, l: usize, pari
     // The output projection, its norm, the feed-forward block and its norm.
     let back = |work: &mut Vec<Call>, passes: &mut Vec<Waiting>, section: usize| -> Result<()> {
         let next = layout.layers.get(l + 1);
-        if let Some(site) = q.core.filter(|_| slots[if ly.is_full { POST8 } else { GDN_POST8 }] == usize::MAX) {
+        if let Some(site) = q.core.filter(|_| slots[if ly.is_full { POST8 } else if each == 1 { GDN_ROW8 } else { GDN_POST8 }] == usize::MAX) {
             work.push(cast(d.core(), own.o_in_buf, site, own.o_in8)?);
         }
         dense(work, [d.core(), d.hidden], [own.o_in_buf, own.o_in8], ly.w_o, q.o, own.raw[3], own.delta_buf[0])?;
@@ -636,13 +640,35 @@ fn layer_parts(layout: &Q3BatchLayout, kernels: &mut dyn Kernels, l: usize, pari
     let n = at_once(layout.lanes, each);
     let of_lanes = |s: Span, lane: u32, bytes: u32| s.subspan(u64::from(lane) * u64::from(each * bytes), u64::from(n) * u64::from(each * bytes));
     let groups = || (0..layout.lanes).step_by(n as usize);
+    // (of a load that drafts a bank has the convolution's rows behind every row of a step, of which
+    // the lane's word names the last one it kept)
+    let conv = |lane: usize| -> Result<[Span; 3]> {
+        Ok(match layout.kept_rows_of(lane) {
+            Some(slot) => [slot, own.gdn_cs_ckpt[lane], ly.cs_bank[to][lane].subspan(0, u64::from(each) * r.conv())?],
+            None => [layout.zero_slot, ly.cs_bank[to][lane], own.gdn_cs_ckpt[lane]],
+        })
+    };
+    if each == 1 {
+        for lane in 0..layout.lanes as usize {
+            let (qkvz, [slot, last, after]) = (row(own.qkvz_buf, lane, r.qkvz)?, conv(lane)?);
+            // (what a step without drafts leaves behind its row is what one that drafts leaves behind its first)
+            let kept = if layout.kept_rows_of(lane).is_some() { after } else { last };
+            let mut args = vec![qkvz, ly.conv_w, ly.cs_bank[from][lane], slot, row(own.ba_buf, lane, BA_DIM)?, ly.a_log, ly.dt_bias, qkvz, ly.norm_w, layout.cursors[lane]];
+            let state = [kept, ly.chunks[0][lane], ly.chunks[1][lane], ly.chunks[2][lane]];
+            work.push(match q.core.filter(|_| slots[GDN_ROW8] != usize::MAX) {
+                Some(site) => {
+                    args.push(site.scale);
+                    kernel(GDN_ROW8, &[&args[..], &state, &[row8(own.o_in8, lane, d.core())?]].concat())?
+                }
+                None => kernel(GDN_ROW, &[&args[..], &state, &[row(own.o_in_buf, lane, d.core())?]].concat())?,
+            });
+        }
+        let mut passes = vec![];
+        back(&mut work, &mut passes, 0)?;
+        return Ok((vec![Section::new(format!("lanes T{each} L{l} {parity}"), work, vec![], vec![])], passes));
+    }
     for lane in 0..layout.lanes as usize {
-        // (of a load that drafts a bank has the convolution's rows behind every row of a step, of which
-        // the lane's word names the last one it kept)
-        let (slot, last, after) = match layout.kept_rows_of(lane) {
-            Some(slot) => (slot, own.gdn_cs_ckpt[lane], ly.cs_bank[to][lane].subspan(0, u64::from(each) * r.conv())?),
-            None => (layout.zero_slot, ly.cs_bank[to][lane], own.gdn_cs_ckpt[lane]),
-        };
+        let [slot, last, after] = conv(lane)?;
         work.push(kernel(6, &[
             row(own.qkvz_buf, lane, r.qkvz)?, ly.conv_w, ly.cs_bank[from][lane], ly.conv_b, slot,
             own.gdn_q[lane], own.gdn_k[lane], own.gdn_v[lane], last, after,
@@ -695,11 +721,31 @@ fn load_kernels(texts: &mut Texts, d: &Dims, lanes: u32, form: (u32, bool), stee
         )?;
         slots[STEER] = texts.load(p, dir)?;
     }
+    if form.0 == 1 && d.full.contains(&false) {
+        slots[GDN_ROW] = texts.load(row_program(d, form.1, false)?, dir)?;
+        if d.fp8 {
+            slots[GDN_ROW8] = texts.load(row_program(d, form.1, true)?, dir)?;
+        }
+    }
     if d.experts {
         let [route, shared] = experts::programs(d, rows)?;
         (slots[ROUTE], slots[SHARED]) = (texts.load(route, dir)?, texts.load(shared, dir)?);
     }
     Ok(slots)
+}
+
+/// The recurrent layer of one row between its projections and its output, which is `fp8` or BF16. `drafts`: the
+/// load drafts, so the convolution's rows are a bank of them.
+fn row_program(d: &Dims, drafts: bool, fp8: bool) -> Result<Program> {
+    let (g, ring, state) = (d.recurrence, if drafts { EACH } else { 1 }, [[GDN_DL, 128], [64, 256], [64, 192]]);
+    let [s, k, p] = [(state[0], g.heads), (state[1], GDN_HK), (state[2], g.heads)].map(|([a, b], heads)| [a, b, heads, 2]);
+    let mut ops: Vec<(Operand, &[u32])> = vec![];
+    let (qkvz, conv_w, bank, kept, out) = ([g.qkvz, 1], [g.qkv, 4], [g.qkv, 3, ring], [g.qkv, 3], [g.out, 1]);
+    ops.extend([(Input(Bf16), &qkvz[..]), (Input(F32), &conv_w), (Input(F32), &bank), (Input(I32), &[1]), (Input(Bf16), &[BA_DIM, 1])]);
+    ops.extend([(Input(F32), &[GDN_HVP][..]), (Input(F32), &[GDN_HVP]), (Input(Bf16), &qkvz), (Input(F32), &[GDN_DL]), (Input(I32), &[1])]);
+    ops.extend(fp8.then_some((Input(F32), &[1][..])));
+    ops.extend([(Output(F32), &kept[..]), (Output(F32), &s), (Output(F32), &k), (Output(F32), &p), (Output(if fp8 { Fp8_143 } else { Bf16 }), &out)]);
+    contract(if fp8 { GDN_ONE_FP8 } else { GDN_ONE }, &[], &ops)
 }
 
 /// The kernels an FP8 load has beside those of [`q3_batch_programs`], in the order of their slots:
@@ -727,7 +773,7 @@ fn fp8_programs(d: &Dims, lanes: u32, each: u32) -> Result<Vec<Option<Program>>>
         (Input(F32), &[d.head, d.queries * each, d.kv_heads]), (Input(Bf16), &[d.qg(), each]), (Input(F32), &[1]), (Output(Fp8_143), &[d.core(), each]),
     ])).transpose()?);
     let (g, joint) = (d.recurrence, at_once(lanes, each) * each);
-    out.push(d.full.contains(&false).then(|| contract("gaudium_gdn_post_fp8", &[0], &[
+    out.push((each > 1 && d.full.contains(&false)).then(|| contract("gaudium_gdn_post_fp8", &[0], &[
         (Input(F32), &[GDN_DL, g.heads, joint]), (Input(Bf16), &[g.qkvz, joint]), (Input(F32), &[GDN_DL]), (Input(F32), &[1]), (Output(Fp8_143), &[g.out, joint]),
     ])).transpose()?);
     Ok(out)
@@ -746,6 +792,7 @@ fn q3_batch_programs(d: &Dims, lanes: u32, (each, drafts): (u32, bool)) -> Resul
     let (flags, ring) = if drafts { (18, EACH) } else { (0, 1) };
     // (the rows of a launch of the gate and of the output norm)
     let joint = at_once(lanes, each) * each;
+    let unit = lanes;
     let lanes = lanes * each;
     let flat_inter = d.inter * lanes;
     let tiles_inter = flat_inter / 128;
@@ -789,7 +836,8 @@ fn q3_batch_programs(d: &Dims, lanes: u32, (each, drafts): (u32, bool)) -> Resul
 
     let (post, post_pin, post_steps) = if d.head == 256 { ("attn_post_f32_gaudi2.o", ATTN_POST_F32_PIN, 24) } else { ("attn128_post_g8q4_gaudi2.o", ATTN128_POST_PIN, 32) };
     let (add_norm, add_norm_pin) = if d.plus1 { ("add_norm_gaudi2.o", ADD_NORM_PIN) } else { ("add_normp_gaudi2.o", ADD_NORMP_PIN) };
-    let recurrent = d.full.contains(&false);
+    // (a step of one row a lane takes a recurrent layer in one launch, [`row_program`])
+    let recurrent = lanes > unit && d.full.contains(&false);
 
     Ok(vec![
         // 0: embed
@@ -2814,7 +2862,7 @@ impl LaneDrafts {
             method,
             widths: vec![u64::from(EACH) - 1],
             lanes: (0..lanes).map(|_| OwnDrafts::default()).collect(),
-            pace: [LanePace::new(lanes), LanePace::new(lanes)],
+            pace: LanePace::pair(lanes),
             lone: false,
             way: Way::Step,
             round: false,
@@ -3360,6 +3408,7 @@ impl LaneEngine for Engine<'_, '_> {
         let round = fits && drafts && (lone || self.lanes.layout.rounds());
         let own = drafts && at.len() > 1 && at.iter().all(|&(lane, pos)| self.lanes.turn(lane, pos, d.lanes[lane].of.drafts()).is_some());
         d.lone = lone;
+        LanePace::share(&mut d.pace);
         d.way = d.pace[usize::from(lone)].way(at.iter().map(|x| x.0), own, round);
         d.way != Way::Step
     }
@@ -4621,7 +4670,9 @@ mod tests {
         assert_eq!((d.kv(), d.core(), d.qg(), d.head, d.queries), (1024, 6144, 12_288, 256, 6));
         assert!(d.plus1 && d.gated && d.eps == 1e-6f32.to_bits() );
         assert!((0..64).all(|l| d.full[l] == ((l + 1) % 4 == 0)));
-        assert!(q3_batch_programs(&d, 16, (1, false)).unwrap().iter().all(Option::is_some));
+        // (a step of one row a lane has the four launches of a recurrent layer in one, `row_program`)
+        let none = |each| q3_batch_programs(&d, 16 * each, (each, each > 1)).unwrap().iter().enumerate().filter(|(_, p)| p.is_none()).map(|(i, _)| i).collect::<Vec<_>>();
+        assert_eq!((none(1), none(8)), (vec![6, 7, 8, 9], vec![]));
         let embeds = ModelSpec { is_embedding: true, ..model_8b().0 };
         assert!(Dims::of(&embeds).unwrap_err().contains("no lanes"));
         assert_eq!(d.recurrence, Recurrence { qkvz: 16_384, qkv: 10_240, out: 6144, heads: 48 });
@@ -4746,10 +4797,11 @@ mod tests {
         }
     }
 
-    /// The gate and the output norm of a recurrence take the rows of every lane once, those of up to
-    /// `JOINT_ROWS` rows in one launch, each kind before the next. No launch reads what it writes.
+    /// The gate and the output norm of a drafted step take up to `JOINT_ROWS` rows of all lanes in one launch. In a
+    /// step of one row a lane, a launch takes the whole recurrent layer of a lane, and those of all lanes write each
+    /// row of the output once. No launch reads what it writes.
     #[test]
-    fn lanes_share_the_launches_of_their_gates_and_norms() {
+    fn a_lanes_one_row_takes_its_recurrent_layer_in_one_launch() {
         assert_eq!([(1, 1), (4, 1), (32, 1), (33, 1), (1, 8), (4, 8), (5, 8), (8, 8)].map(|(lanes, each)| at_once(lanes, each)), [1, 4, 32, 1, 1, 4, 1, 1]);
         for (eight, lanes) in [false, true].into_iter().flat_map(|e| [1, 2, 3, 4, 8, 32, 33].map(|n| (e, n))) {
             let spec = model(eight).0;
@@ -4763,25 +4815,16 @@ mod tests {
                 let parts = layer_calls(&layout, &mut Reads(&mut texts, Path::new("")), l, parity, &slots, 1).unwrap();
                 let calls = || parts.iter().flat_map(|p| p.parts().0);
                 assert!(calls().all(|c| { let [reads, writes] = ends(&texts, c); !reads.iter().any(|r| writes.iter().any(|w| meet(*r, *w))) }));
-                let kind = |c: &Call| match c {
-                    Call::Kernel(slot, _) => ["gdn_prep", "gdn_gate", "gdn_grid", "gdn_post"].iter().position(|k| texts.programs[*slot].file.starts_with(k)),
-                    _ => None,
-                };
-                let order: Vec<usize> = calls().filter_map(kind).collect();
-                let shared = lanes.div_ceil(at_once(lanes, 1)) as usize;
-                assert_eq!([0, 1, 2, 3].map(|k| order.iter().filter(|o| **o == k).count()), [lanes as usize, shared, lanes as usize, shared]);
-                assert!(order.windows(2).all(|w| w[0] <= w[1]), "{order:?}");
-                for (k, all) in [(1, vec![layout.gdn_eg, layout.gdn_beta]), (3, vec![if eight { layout.o_in8 } else { layout.o_in_buf }])] {
-                    let mut wrote: Vec<_> = calls().filter(|c| kind(c) == Some(k)).flat_map(|c| ends(&texts, c)[1].clone()).collect();
-                    wrote.sort_unstable();
-                    for span in all {
-                        let mut at = span.address();
-                        for (from, bytes) in wrote.iter().filter(|w| meet(**w, (span.address(), span.bytes()))) {
-                            assert_eq!(*from, at, "a gap or a second write");
-                            at += bytes;
-                        }
-                        assert_eq!(at, span.address() + span.bytes());
-                    }
+                let of: Vec<_> = calls().filter(|c| matches!(c, Call::Kernel(slot, _) if texts.programs[*slot].file.starts_with("gdn_"))).collect();
+                assert_eq!(of.len(), lanes as usize);
+                let mut wrote: Vec<_> = of.iter().flat_map(|c| ends(&texts, c)[1].clone()).collect();
+                wrote.sort_unstable();
+                assert!(wrote.windows(2).all(|w| !meet(w[0], w[1])), "a state or a row written twice");
+                let out = if eight { layout.o_in8 } else { layout.o_in_buf };
+                let rows: u64 = wrote.iter().filter(|w| meet(**w, (out.address(), out.bytes()))).map(|w| w.1).sum();
+                assert_eq!(rows, out.bytes());
+                for bank in &layout.layers[l].cs_bank[(parity ^ 1) as usize & 1] {
+                    assert!(wrote.contains(&(bank.address(), bank.bytes())), "a lane's convolution keeps its rows");
                 }
             }
         }
@@ -4803,9 +4846,8 @@ mod tests {
             let slots = load_kernels(&mut texts, d, lanes, (1, false), false, Path::new("")).unwrap();
             for (l, &pages) in [0, 3].iter().flat_map(|l| counts.iter().map(move |c| (*l, c))) {
                 let parts = layer_calls(&layout, &mut Reads(&mut texts, Path::new("")), l, 0, &slots, pages).unwrap();
-                // (the prep and the recurrence of every lane, the gate and the output norm of as many as share one)
-                let joint = 2 * lanes.div_ceil(at_once(lanes, 1)) as usize;
-                let own = if d.full[l] { (layout.attend.reply_steps(1, pages.into()) + 2) * lanes as usize } else { 2 * lanes as usize + joint };
+                // (one launch a lane for a recurrent layer)
+                let own = if d.full[l] { (layout.attend.reply_steps(1, pages.into()) + 2) * lanes as usize } else { lanes as usize };
                 let all: usize = parts.iter().map(Section::len).sum();
                 assert!(all >= own && all - own < 24, "{all} calls of {lanes} lanes over {pages} pages");
                 for part in &parts {
@@ -4867,8 +4909,9 @@ mod tests {
     /// context and whose caches lie as its layout has them.
     fn beside_one_lane(s: &String) -> String {
         match s.split_once(" [[") {
-            _ if s.starts_with("direct_rows_plan") => "the slot words".into(),
+            _ if s.starts_with("direct_rows_") => "the slot words".into(),
             _ if s.starts_with("gdn_prepg") => "the convolution".into(),
+            _ if s.starts_with("gdn_one") => "the recurrent layer".into(),
             Some((launch, _)) if s.starts_with("attn_rows") => launch.into(),
             _ => s.clone(),
         }
@@ -4902,7 +4945,7 @@ mod tests {
             let got: Vec<String> = got.iter().map(beside_one_lane).collect();
             let other = want.iter().zip(&got).enumerate().find(|(_, (a, b))| a != b);
             assert!(other.is_none(), "fp8={fp8}: {other:?}");
-            assert!(got.len() > 40 * 20);
+            assert!(got.len() > 40 * 18);
         }
     }
 

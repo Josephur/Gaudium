@@ -8,11 +8,14 @@ use g2cf_exec::{
     packets::{dag::Operation, PacketError},
     runtime::dag::{DagBinder, DagSession, StagedKernel},
     tpc::{
-        Authenticated, Cache, Element, IndexSpace, KernelSpec, KernelWindow, Launch, Operand,
-        Tensor, U32Slice, WindowPacking,
+        Authenticated, Cache, Element, IndexSpace, KernelSpec, Launch, Operand, Tensor, U32Slice,
     },
 };
-use std::{collections::BTreeMap, path::Path};
+use super::direct_windows::{Order, Text, Windows};
+use std::{
+    collections::{btree_map::Entry, BTreeMap},
+    path::Path,
+};
 use Operand::{Input, Output};
 
 type Error = Box<dyn std::error::Error>;
@@ -423,28 +426,12 @@ pub(crate) fn worker_count(space: IndexSpace) -> Result<u32> {
     Ok(workers)
 }
 
-/// Shared packed TPC instruction windows built by [`KernelWindow::pack`].
-/// Owns the combined window texts so [`Bound`] can borrow authenticated entries
-/// with the same lifetime as [`Texts`].
-#[derive(Default)]
-pub(crate) struct PackedWindows {
-    by_digest: BTreeMap<[u8; 48], usize>,
-    windows: Vec<KernelWindow>,
-}
-
-impl PackedWindows {
-    pub(crate) fn window_count(&self) -> usize {
-        self.windows.len()
-    }
-}
-
 pub(crate) struct Texts {
     pub(crate) programs: Vec<Program>,
     pub(crate) files: BTreeMap<&'static str, Vec<u8>>,
     slots: BTreeMap<(&'static str, usize), Slot>,
     /// Launches whose scalars change from call to call, by [`Texts::load_pinned`].
     pub(crate) pinned: Vec<(Pinned, Option<U32Slice>)>,
-    packed: PackedWindows,
     /// Take the programs without reading their objects: a lowering to compare or to count, never
     /// to stage.
     pub(crate) unread: bool,
@@ -455,6 +442,8 @@ pub(crate) struct Bound<'k> {
     handles: Vec<StagedKernel>,
     pub(crate) programs: &'k [Program],
     pinned: Vec<(Authenticated<'k>, StagedKernel, IndexSpace)>,
+    /// The objects of `pinned`, to name its launches in a trace.
+    pub(crate) pinned_files: Vec<&'static str>,
 }
 
 impl Texts {
@@ -464,7 +453,6 @@ impl Texts {
             files: BTreeMap::new(),
             slots: BTreeMap::new(),
             pinned: vec![],
-            packed: PackedWindows::default(),
             unread: false,
         }
     }
@@ -533,127 +521,28 @@ impl Texts {
         Ok(self.pinned.len() - 1)
     }
 
-    /// Pack distinct authenticated kernel texts into shared 32/64 KiB TPC
-    /// instruction windows (`WindowPacking::Mixed32`) following the visit
-    /// sequences in `visits`. Call [`Self::stage_packed`] afterwards to stage
-    /// each shared window and each remaining standalone text once.
-    // TODO(rusty-bends-overhaul): every packed entry preserves its authenticated
-    // text digest, small_vlm mode and H6 lookup requirement.
-    pub(crate) fn pack_windows(&mut self, visits: &[&[(Slot, u32)]]) -> Result<usize> {
-        let mut unique_digests: Vec<[u8; 48]> = Vec::new();
-        let mut digest_to_idx: BTreeMap<[u8; 48], usize> = BTreeMap::new();
-        let mut unique_prog: Vec<Program> = Vec::new();
-        for &p in &self.programs {
-            if let std::collections::btree_map::Entry::Vacant(e) =
-                digest_to_idx.entry(p.spec.text_sha384)
-            {
-                let idx = unique_digests.len();
-                e.insert(idx);
-                unique_digests.push(p.spec.text_sha384);
-                unique_prog.push(p);
-            }
-        }
-        let mut packed = PackedWindows::default();
-        if unique_prog.len() >= 2 {
-            let unique_auth: Vec<Authenticated<'_>> = unique_prog
-                .iter()
-                .map(|p| p.authenticate(&self.files[p.file]))
-                .collect::<Result<Vec<_>>>()?;
-            let refs: Vec<&Authenticated<'_>> = unique_auth.iter().collect();
-            let mut mapped: Vec<Vec<(usize, u32)>> = Vec::new();
-            for &seq in visits {
-                let mut cur = Vec::with_capacity(seq.len());
-                for &(slot, workers) in seq {
-                    let p = self.programs.get(slot).ok_or("packed visit slot out of range")?;
-                    if !(1..=24).contains(&workers) {
-                        return Err("packed visit worker count outside 1..=24".into());
-                    }
-                    cur.push((digest_to_idx[&p.spec.text_sha384], workers));
-                }
-                if !cur.is_empty() {
-                    mapped.push(cur);
-                }
-            }
-            if mapped.is_empty() {
-                let mut fallback = Vec::with_capacity(self.programs.len());
-                for p in &self.programs {
-                    fallback.push((digest_to_idx[&p.spec.text_sha384], worker_count(p.sig.space)?));
-                }
-                if !fallback.is_empty() {
-                    mapped.push(fallback);
-                }
-            }
-            if !mapped.is_empty() {
-                let list_refs: Vec<&[(usize, u32)]> = mapped.iter().map(Vec::as_slice).collect();
-                let groups = KernelWindow::pack(&refs, &list_refs, WindowPacking::Mixed32)?;
-                for (members, w) in groups {
-                    let w_idx = packed.windows.len();
-                    for &m in &members {
-                        let _ = w.offset_of(refs[m])?;
-                        if packed.by_digest.insert(unique_digests[m], w_idx).is_some() {
-                            return Err("duplicate kernel in packed window".into());
-                        }
-                    }
-                    packed.windows.push(w);
-                }
-            }
-        }
-        self.packed = packed;
-        Ok(self.packed.window_count())
+    /// The instruction windows of these kernels, as if one program launched all of them in the order of the
+    /// table.
+    pub(crate) fn windows(&self) -> Result<Windows> {
+        let mut order = Order::default();
+        order.program(self.programs.iter().map(|p| (p.spec.text_sha384, p.sig.space)))?;
+        Windows::pack(&self.kernels()?, &order)
     }
 
-    /// Stage all kernels previously packed by [`Self::pack_windows`] into
-    /// `session`, sharing one staged handle per packed window and deduplicating
-    /// repeated ELF binaries across slots.
-    pub(crate) fn stage_packed(&self, session: &mut DagSession) -> Result<Bound<'_>> {
-        if !self.pinned.is_empty() {
-            return Err("pinned launches are staged by text".into());
-        }
-        let mut window_handles: BTreeMap<usize, StagedKernel> = BTreeMap::new();
-        let mut single_handles: BTreeMap<[u8; 48], StagedKernel> = BTreeMap::new();
-        let mut code = Vec::with_capacity(self.programs.len());
-        let mut handles = Vec::with_capacity(self.programs.len());
-        for &p in &self.programs {
-            let k = p.authenticate(&self.files[p.file])?;
-            if let Some(&w_idx) = self.packed.by_digest.get(&p.spec.text_sha384) {
-                let entry = self.packed.windows[w_idx].entry(&k)?;
-                if entry.small_vlm() != k.small_vlm() {
-                    return Err("packed TPC window changed VLM mode".into());
-                }
-                let h = match window_handles.get(&w_idx) {
-                    Some(&h) => h,
-                    None => {
-                        let h = session.stage_kernel(&entry)?;
-                        window_handles.insert(w_idx, h);
-                        h
-                    }
-                };
-                code.push(entry);
-                handles.push(h);
-            } else {
-                let h = match single_handles.get(&p.spec.text_sha384) {
-                    Some(&h) => h,
-                    None => {
-                        let h = session.stage_kernel(&k)?;
-                        single_handles.insert(p.spec.text_sha384, h);
-                        h
-                    }
-                };
-                code.push(k);
-                handles.push(h);
+    /// Every text of the table, each once: what [`Windows::pack`] places.
+    pub(crate) fn kernels(&self) -> Result<BTreeMap<Text, Authenticated<'_>>> {
+        let mut out = BTreeMap::new();
+        for p in &self.programs {
+            if let Entry::Vacant(e) = out.entry(p.spec.text_sha384) {
+                e.insert(p.authenticate(&self.files[p.file])?);
             }
         }
-        Ok(Bound {
-            code,
-            handles,
-            programs: &self.programs,
-            pinned: vec![],
-        })
-    }
-
-    /// Number of packed multi-kernel instruction windows staged on the last [`Self::stage_packed`].
-    pub(crate) fn packed_window_count(&self) -> usize {
-        self.packed.window_count()
+        for &(p, words) in &self.pinned {
+            if let Entry::Vacant(e) = out.entry(p.spec.text_sha384) {
+                e.insert(p.authenticate(&self.files[p.file], words)?);
+            }
+        }
+        Ok(out)
     }
 
     pub(crate) fn stage<'a>(
@@ -681,6 +570,7 @@ impl Texts {
             handles,
             programs: &self.programs,
             pinned,
+            pinned_files: self.pinned.iter().map(|(p, _)| p.file).collect(),
         })
     }
 }

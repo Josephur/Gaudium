@@ -174,7 +174,7 @@ impl Pass {
         out.extend([(Part::Places, 4 * self.routes * self.rows), (Part::Counts, 4 * slots * lists)]);
         if fp8 {
             out.extend([(Part::InputScales, 4 * pooled), (Part::ActivationScales, 4 * pooled)]);
-            if small {
+            if small && self.rows > 1 {
                 out.push((Part::Words, rows::WORDS_BYTES));
             }
         }
@@ -208,10 +208,9 @@ impl Pass {
             if self.line_bytes() > 0 {
                 out.push("0_duplicate".into());
             }
-            if fp8 {
-                out.push("0_words".into());
-            }
-            out.extend(["gather", "W12", "swiglu", "W3", "combine"].map(|s| format!("0_{s}")));
+            // (the publisher of one row gathers it too)
+            let gather = if self.rows > 1 { Some("gather") } else { None };
+            out.extend(gather.into_iter().chain(["W12", "swiglu", "W3", "combine"]).map(|s| format!("0_{s}")));
         }
         out
     }
@@ -274,7 +273,7 @@ pub(crate) enum Part {
     ActivationScales,
     /// The result of every slot row.
     Output,
-    /// With FP8 banks and up to eight rows, the activation's own copy of the slot words.
+    /// With FP8 banks and two to eight rows, the activation's own copy of the slot words.
     Words,
 }
 
@@ -409,7 +408,7 @@ const WIDE_SWIGLU_FP8: &str = "direct_swiglup_fp8_gaudi2.o";
 
 /// Whether the scalar of a program is the coordinate of a slot word.
 fn addresses_words(file: &str) -> bool {
-    rows::publishes(file) || pieces::published(file).is_some() || matches!(file, rows::SWIGLU_FP8 | WIDE_SWIGLU_FP8)
+    rows::publishes(file) || pieces::published(file).is_some() || matches!(file, rows::SWIGLU_FP8 | rows::SWIGLU_ROWS_FP8 | WIDE_SWIGLU_FP8)
 }
 
 /// The slot words that a publishing program writes in a step whose rows, or the first eight of
@@ -647,7 +646,7 @@ mod tests {
                     Ok(from) => {
                         assert!(t <= 64 && from.len() == steps.len(), "T{t} fp8={fp8}");
                         let reads = |s: &Step| matches!(s, Step::Kernel(k, args, _) if (rows::publishes(k.file) || matches!(k.file, group::GROUP_FROM | group::GROUP56_FROM)) && args.last().unwrap().buffer == layer.rows_from.unwrap());
-                        assert_eq!(from.iter().filter(|s| reads(s)).count(), match t { 5..=8 => 2, _ => 1 } + usize::from(fp8 && t <= 8));
+                        assert_eq!(from.iter().filter(|s| reads(s)).count(), match t { 1 => 0, 5..=8 => 2, _ => 1 });
                     }
                     Err(e) => assert!(t > 64, "T{t} fp8={fp8}: {e}"),
                 }

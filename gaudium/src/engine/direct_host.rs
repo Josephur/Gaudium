@@ -134,8 +134,8 @@ impl LaneRows {
 
 /// Reads and writes of device memory while the card is idle.
 pub(super) trait Port {
-    /// Appends the `bytes` bytes at `dev` to `out`.
-    fn read(&mut self, dev: u64, bytes: u64, out: &mut Vec<u8>) -> std::result::Result<(), String>;
+    /// Gives `each` the `bytes` bytes at `dev`, in parts of any size one after another.
+    fn read(&mut self, dev: u64, bytes: u64, each: &mut dyn FnMut(&[u8])) -> std::result::Result<(), String>;
     fn write(&mut self, dev: u64, data: &[u8]) -> std::result::Result<(), String>;
 }
 
@@ -195,12 +195,12 @@ impl SessionPort<'_> {
 }
 
 impl Port for SessionPort<'_> {
-    fn read(&mut self, mut dev: u64, mut bytes: u64, out: &mut Vec<u8>) -> std::result::Result<(), String> {
+    fn read(&mut self, mut dev: u64, mut bytes: u64, each: &mut dyn FnMut(&[u8])) -> std::result::Result<(), String> {
         while bytes > 0 {
             (self.guard)()?;
             let (area, at, n) = self.at(dev, bytes)?;
             let take = |piece: &[u8]| {
-                out.extend_from_slice(piece);
+                each(piece);
                 Ok(())
             };
             self.session.consume_range(area, at, n, take).map_err(|e| e.to_string())?;
@@ -221,8 +221,12 @@ impl Port for SessionPort<'_> {
     }
 }
 
-/// Bytes one transfer moves at most: the session's staging buffer.
+/// Bytes one transfer to the card moves at most: the session's staging buffer.
 const TRANSFER: u64 = 8 << 20;
+/// Bytes of what comes from the card that one mover gets at once. All buffers in use together stay in the
+/// processor's caches, and few pages are touched for the first time: with 8 MiB a copy of 320 MiB took half
+/// as long again.
+const BUFFER: u64 = 2 << 20;
 /// Bytes whose pieces are sorted and joined together. A waiting request is noticed between two
 /// of these windows, and what a finished one copied is kept.
 const WINDOW: u64 = 64 << 20;
@@ -275,6 +279,22 @@ fn runs(pieces: &[Piece], most: u64) -> Vec<Run> {
             run.parts.push(Part { piece, off, host: unsafe { p.host.add(off as usize) }, len: n as usize });
             run.bytes += n;
             off += n;
+        }
+    }
+    out
+}
+
+/// `runs` that touch as one read of the card each: where it begins, its bytes, and its runs.
+// TODO(rusty-bends-overhaul): every run is in one read, and the runs of a read fill it in their order.
+fn reads(runs: Vec<Run>) -> Vec<(u64, u64, Vec<Run>)> {
+    let mut out: Vec<(u64, u64, Vec<Run>)> = Vec::new();
+    for run in runs {
+        match out.last_mut().filter(|r| r.0 + r.1 == run.dev) {
+            Some(r) => {
+                r.1 += run.bytes;
+                r.2.push(run);
+            }
+            None => out.push((run.dev, run.bytes, vec![run])),
         }
     }
     out
@@ -373,19 +393,26 @@ impl Parts {
 
 /// Buffers of the transfers that are done, for the next ones: a new one is touched page by page for
 /// the first time.
-#[derive(Default)]
-struct Buffers(Mutex<Vec<Vec<u8>>>);
+struct Buffers {
+    free: Mutex<Vec<Vec<u8>>>,
+    bytes: u64,
+}
 
 impl Buffers {
+    /// Buffers of `bytes` each.
+    fn of(bytes: u64) -> Self {
+        Self { free: Mutex::default(), bytes }
+    }
+
     /// An empty buffer.
     // TODO(rusty-bends-overhaul): a buffer is in one place at a time, and holds nothing when taken.
     fn take(&self) -> Vec<u8> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_else(|| Vec::with_capacity(TRANSFER as usize))
+        self.free.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_else(|| Vec::with_capacity(self.bytes as usize))
     }
 
     fn give(&self, mut buffer: Vec<u8>) {
         buffer.clear();
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(buffer);
+        self.free.lock().unwrap_or_else(|e| e.into_inner()).push(buffer);
     }
 }
 
@@ -397,7 +424,7 @@ impl<P: Port> Copier for PortCopier<P> {
     fn to_host(&mut self, pieces: &[Piece], stop: &mut dyn FnMut() -> bool) -> std::result::Result<(usize, XferStats, Sums), String> {
         let (t0, mut st, mut done) = (Instant::now(), XferStats::default(), 0);
         let summing = Summing::new(pieces.len());
-        let (sums, buffers) = (&summing, &Buffers::default());
+        let (sums, buffers) = (&summing, &Buffers::of(BUFFER));
         std::thread::scope(|scope| {
             let movers: Vec<_> = (0..MOVERS)
                 .map(|_| {
@@ -411,16 +438,32 @@ impl<P: Port> Copier for PortCopier<P> {
                     tx
                 })
                 .collect();
+            let mut next = movers.iter().cycle();
             while done < pieces.len() && !stop() {
                 let end = window(pieces, done);
-                for run in runs(&pieces[done..end], TRANSFER) {
-                    let mut data = buffers.take();
-                    self.0.read(run.dev, run.bytes, &mut data)?;
-                    if data.len() as u64 != run.bytes {
+                for (dev, bytes, fills) in reads(runs(&pieces[done..end], BUFFER)) {
+                    let mut fills = fills.into_iter();
+                    let (mut fill, mut data, mut sent) = (fills.next(), buffers.take(), Ok(()));
+                    self.0.read(dev, bytes, &mut |mut part| {
+                        while let Some(run) = fill.as_ref().filter(|_| !part.is_empty()) {
+                            let (now, rest) = part.split_at(part.len().min(run.bytes as usize - data.len()));
+                            data.extend_from_slice(now);
+                            part = rest;
+                            if data.len() as u64 == run.bytes {
+                                let (full, parts) = (std::mem::take(&mut data), std::mem::replace(&mut fill, fills.next()));
+                                let to = next.next().expect("there are movers");
+                                sent = std::mem::replace(&mut sent, Ok(())).and(to.send((full, Parts(parts.map_or(Vec::new(), |r| r.parts)), done)));
+                                if fill.is_some() {
+                                    data = buffers.take();
+                                }
+                            }
+                        }
+                    })?;
+                    sent.map_err(|_| "a copy thread ended")?;
+                    if fill.is_some() {
                         return Err("a device read came back short".to_string());
                     }
-                    movers[st.commands as usize % MOVERS].send((data, Parts(run.parts), done)).map_err(|_| "a copy thread ended")?;
-                    st.bytes += run.bytes;
+                    st.bytes += bytes;
                     st.commands += 1;
                 }
                 done = end;
@@ -436,7 +479,7 @@ impl<P: Port> Copier for PortCopier<P> {
     fn to_device(&mut self, pieces: &[Piece]) -> std::result::Result<(XferStats, Sums), String> {
         let (t0, mut st) = (Instant::now(), XferStats::default());
         let summing = Summing::new(pieces.len());
-        let (sums, buffers) = (&summing, &Buffers::default());
+        let (sums, buffers) = (&summing, &Buffers::of(TRANSFER));
         std::thread::scope(|scope| {
             let mut places = Vec::new();
             let mut shares: Vec<Vec<Parts>> = (0..MOVERS).map(|_| Vec::new()).collect();
@@ -821,10 +864,11 @@ mod tests {
     }
 
     impl Port for &mut Memory {
-        fn read(&mut self, dev: u64, bytes: u64, out: &mut Vec<u8>) -> std::result::Result<(), String> {
+        fn read(&mut self, dev: u64, bytes: u64, each: &mut dyn FnMut(&[u8])) -> std::result::Result<(), String> {
             (self.largest, self.moves) = (self.largest.max(bytes), self.moves + 1);
             let at = (dev - self.base) as usize;
-            out.extend_from_slice(&self.bytes[at..at + bytes as usize]);
+            // (parts that end nowhere near the end of a buffer)
+            self.bytes[at..at + bytes as usize].chunks(700_001).for_each(each);
             Ok(())
         }
         fn write(&mut self, dev: u64, data: &[u8]) -> std::result::Result<(), String> {
@@ -893,7 +937,7 @@ mod tests {
         let (done, st, saved_sums) = PortCopier(&mut card).to_host(&pieces, &mut || false).unwrap();
         assert_eq!((done, st.bytes), (pieces.len(), host.len() as u64));
         // a full chunk of every head is one move with its neighbours
-        assert!(card.moves <= 10 && card.largest <= TRANSFER, "{} moves", card.moves);
+        assert!(card.moves <= 10 && card.largest <= WINDOW, "{} moves", card.moves);
         let saved = std::mem::replace(&mut card.bytes, fill(2));
         // the checksums are the same in another order of the pieces, with other neighbours to join
         let back: Vec<Piece> = pieces.iter().rev().copied().collect();
@@ -921,7 +965,8 @@ mod tests {
         let pieces = [piece(0, 20 << 20), piece(20 << 20, 28 << 20)];
         assert_eq!(PortCopier(&mut card).to_host(&pieces, &mut || true).unwrap().0, 0);
         assert_eq!(PortCopier(&mut card).to_host(&pieces, &mut || false).unwrap().0, 2);
-        assert_eq!((card.moves, card.largest), (6, TRANSFER));
+        // (one read of the card, however many buffers it fills)
+        assert_eq!((card.moves, card.largest), (1, 48 << 20));
         assert!(host.iter().all(|&b| b == 7));
         let big = |len: u64| Piece { dev: 0, host: std::ptr::null_mut(), len: len as usize };
         assert_eq!(window(&[big(WINDOW), big(1), big(1)], 0), 1);

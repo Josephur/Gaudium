@@ -212,12 +212,20 @@ mod tests {
                             for c in both[0].iter().flat_map(|p| &p.calls) {
                                 if let Call::Kernel(slot, io) = c {
                                     if io.iter().any(|x| x.buffer.overlaps(kept)) {
-                                        uses.push((lib.texts.programs[*slot].file, io[2].buffer.address(), io.last().map(|x| x.buffer)));
+                                        // (a drafted step has them last, one row in front of its state and its output)
+                                        uses.push((lib.texts.programs[*slot].file, io[2].buffer.address(), io[io.len() - if *t == 1 { 5 } else { 1 }].buffer));
                                     }
                                 }
                             }
-                            let file = if l.geom.experts > 0 { "gdn_prepgs_k16r2_gaudi2.o" } else { "gdn_prepgs_gaudi2.o" };
-                            assert_eq!(uses, [(file, word, Some(kept))], "layer {layer}, {t} rows over {n} pages");
+                            let file = match (*t == 1, l.geom.experts > 0, gs[0].1.fp8_weights()) {
+                                (true, true, false) => "gdn_ones_k16r2_gaudi2.o",
+                                (true, true, true) => "gdn_ones_fp8_k16r2_gaudi2.o",
+                                (true, false, false) => "gdn_ones_gaudi2.o",
+                                (true, false, true) => "gdn_ones_fp8_gaudi2.o",
+                                (false, true, _) => "gdn_prepgs_k16r2_gaudi2.o",
+                                (false, false, _) => "gdn_prepgs_gaudi2.o",
+                            };
+                            assert_eq!(uses, [(file, word, kept)], "layer {layer}, {t} rows over {n} pages");
                         }
                     }
                 }

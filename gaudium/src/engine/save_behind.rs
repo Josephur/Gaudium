@@ -14,6 +14,10 @@ const SHARE: f64 = 20.0;
 /// The bytes of one slice of it: about 3 ms. (No piece of a tile or a state is larger, [`in_pieces`].)
 const SLICE: u64 = 8 << 20;
 
+/// The bytes of whole tiles one copy moves at most. Their rows lie together on the card, and one copy keeps all
+/// its threads busy: a copy for every tile took four times as long.
+const BATCH: u64 = 256 << 20;
+
 /// A tile or a state on its way.
 struct Part {
     at: u64,
@@ -41,7 +45,8 @@ pub(super) struct Behind {
     parts: [Option<Part>; 2],
     pub(super) bytes: u64,
     ms: f64,
-    sum_ms: f64,
+    /// Its copies as one: they tell the rate of the next ones.
+    pub(super) moved: crate::synapse::xfer::XferStats,
 }
 
 /// What a copy is for.
@@ -64,6 +69,12 @@ pub(crate) enum Goal {
 #[derive(Default)]
 pub(crate) struct Share {
     credit_ms: f64,
+}
+
+/// One more copy among those of `all`.
+fn note(all: &mut crate::synapse::xfer::XferStats, st: &crate::synapse::xfer::XferStats) {
+    (all.bytes, all.commands) = (all.bytes + st.bytes, all.commands + st.commands);
+    (all.wall_s, all.sum_s) = (all.wall_s + st.wall_s, all.sum_s + st.sum_s);
 }
 
 impl Behind {
@@ -142,7 +153,7 @@ impl HostTier {
                 parts: [None, None],
                 bytes: 0,
                 ms: 0.0,
-                sum_ms: 0.0,
+                moved: Default::default(),
             });
             self.end_behind(&mut store, false);
         } else if self.verbose {
@@ -165,12 +176,13 @@ impl HostTier {
         }
         let cache = Arc::clone(&self.cache);
         let mut store = cache.inner.lock().unwrap_or_else(|e| e.into_inner());
-        self.copy_behind(&mut store, copier, goal, stop)?;
+        let ran = self.copy_behind(&mut store, copier, goal, stop);
+        // (also when a copy failed: the prompt is given up then)
         if self.behind.is_none() {
             store.settle();
             cache.publish(&store);
         }
-        Ok(())
+        ran
     }
 
     /// The same with the store at hand.
@@ -188,7 +200,16 @@ impl HostTier {
             };
             let mut never = || false;
             let stop: &mut dyn FnMut() -> bool = if forced { &mut never } else { &mut *stop };
-            match self.copy_part(store, copier, what, room, stop) {
+            // (whole tiles in one copy, where more than one may be copied)
+            let (tile_bytes, upto) = (self.rows.tile_bytes().max(1), self.behind.as_ref().map_or(0, |b| b.upto));
+            let last = match goal {
+                Goal::Tiles(n) | Goal::From(n, _) => n.min(upto),
+                _ => upto,
+            };
+            let tiles = last.saturating_sub(what.1).min(room.0.min(BATCH) / tile_bytes);
+            let begun = self.behind.as_ref().is_some_and(|b| b.parts[0].is_some());
+            let copied_now = if !what.0 && tiles > 1 && !begun { self.copy_tiles(store, copier, tiles, stop) } else { self.copy_part(store, copier, what, room, stop) };
+            match copied_now {
                 Ok(Some(bytes)) => copied += bytes,
                 Ok(None) => break Ok(()),
                 Err(e) => break Err(e),
@@ -204,6 +225,55 @@ impl HostTier {
         }
         self.end_behind(store, ran.is_err());
         ran
+    }
+
+    /// Copies the next `tiles` tiles in one go, or as many as `stop` and the room in host memory allow (`None`:
+    /// `stop` came first). Each goes to its entry; one that came in part goes on in the next call.
+    // TODO(rusty-bends-overhaul): tiles go to the entry in order, each once and whole, and every other block
+    // is given back.
+    fn copy_tiles(&mut self, store: &mut HostCache, copier: &mut dyn Copier, tiles: u64, stop: &mut dyn FnMut() -> bool) -> Result<Option<u64>, String> {
+        let Some((entry, from)) = self.behind.as_ref().map(|b| (b.entry, b.tiles)) else { return Ok(None) };
+        if store.filling(entry) != Some(from) {
+            self.give_up(store, "it left host memory meanwhile");
+            return Ok(Some(0));
+        }
+        let mut blocks: Vec<Block> = (0..tiles).map_while(|_| store.take_for(entry, self.rows.tile_bytes(), false)).collect();
+        if blocks.is_empty() {
+            self.give_up(store, "host memory has no room for the rest");
+            return Ok(Some(0));
+        }
+        let mut pieces = Vec::new();
+        let listed = blocks.iter_mut().zip(from..).try_for_each(|(b, t)| self.rows.tile_pieces(t, b.as_mut_slice().as_mut_ptr(), &mut pieces));
+        let (done, st, sums) = match listed.and_then(|()| copier.to_host(&pieces, stop)) {
+            Ok(copied) => copied,
+            Err(e) => {
+                blocks.into_iter().for_each(|b| store.give_back(b));
+                return Err(e);
+            }
+        };
+        let each = self.rows.pieces_per_tile();
+        for (i, (block, at)) in blocks.into_iter().zip(from..).enumerate() {
+            let first = i * each;
+            let Some(b) = self.behind.as_mut() else {
+                store.give_back(block);
+                continue;
+            };
+            if done >= first + each {
+                if store.put_filled(entry, at, false, block, block_sum(&sums, first, each)) {
+                    b.tiles += 1;
+                } else {
+                    self.give_up(store, "it left host memory meanwhile");
+                }
+            } else if done > first {
+                b.parts[0] = Some(Part { at, block, done: done - first, sums: sums[first..done].to_vec() });
+            } else {
+                store.give_back(block);
+            }
+        }
+        if let Some(b) = &mut self.behind {
+            note(&mut b.moved, &st);
+        }
+        Ok((done > 0).then_some(st.bytes))
     }
 
     /// Copies up to `room` bytes of one tile or state, a piece at least if this is the `first` of a slice
@@ -257,7 +327,7 @@ impl HostTier {
         let (done, st, sums) = copier.to_host(&pieces[part.done..part.done + n], stop)?;
         part.sums.extend(sums.into_iter().take(done));
         part.done += done;
-        b.sum_ms += st.sum_s * 1e3;
+        note(&mut b.moved, &st);
         if part.done == pieces.len() {
             let Some(Part { block, sums, .. }) = place.take() else { return Ok(Some(st.bytes)) };
             if !store.put_filled(b.entry, at, state, block, block_sum(&sums, 0, pieces.len())) {
@@ -279,6 +349,7 @@ impl HostTier {
             return self.give_up(store, "a copy from the card failed");
         }
         let Some(b) = self.behind.take_if(|b| b.tiles >= b.upto && b.left.is_empty()) else { return };
+        self.note_rate(true, &b.moved);
         b.parts.into_iter().flatten().for_each(|p| store.give_back(p.block));
         store.filled(b.entry, b.cap, b.upto);
         if b.bytes == 0 {
@@ -288,13 +359,14 @@ impl HostTier {
         (s.saves, s.save_bytes, s.save_s) = (s.saves + 1, s.save_bytes + b.bytes, s.save_s + b.ms / 1e3);
         if self.verbose {
             eprintln!(
-                "[cache-ram] saved into entry {} behind a request: {} rows, {} kept position(s); {:.1} MiB copied in {:.1} ms in all ({:.0} ms of thread time for checksums); the cache holds {:.2} of {:.2} GiB",
+                "[cache-ram] saved into entry {} behind a request: {} rows, {} kept position(s); {:.1} MiB copied in {:.1} ms in all ({} reads of the card, {:.0} ms of thread time for checksums); the cache holds {:.2} of {:.2} GiB",
                 b.entry,
                 pc_boundary(store.tiles_of(b.entry), self.rows.tile()),
                 store.states_of(b.entry).len(),
                 b.bytes as f64 / (1u64 << 20) as f64,
                 b.ms,
-                b.sum_ms,
+                b.moved.commands,
+                b.moved.sum_s * 1e3,
                 store.held_bytes() as f64 / (1u64 << 30) as f64,
                 store.budget_bytes() as f64 / (1u64 << 30) as f64,
             );
@@ -304,6 +376,7 @@ impl HostTier {
     /// The rest of the prompt behind will not come: what host memory holds of it whole stays.
     pub(super) fn give_up(&mut self, store: &mut HostCache, why: &str) {
         let Some(b) = self.behind.take() else { return };
+        self.note_rate(true, &b.moved);
         b.parts.into_iter().flatten().for_each(|p| store.give_back(p.block));
         store.filled(b.entry, b.cap, b.upto);
         if self.verbose {
@@ -360,11 +433,16 @@ impl HostTier {
     }
 
     /// When a prompt behind still needs every slot of `mine`, those the running request may write to, that
-    /// request may have the one of its first position that the conversation can do without.
+    /// request may have the one of a position the conversation can do without: the one closest behind another,
+    /// so that a chat edited there reads the fewest rows again.
+    // TODO(rusty-bends-overhaul): no position the conversation needs is ever the spare one, and the rows
+    // between it and the position before it are the fewest of all that may be.
     pub(crate) fn spare_one(&mut self, mine: &[usize]) {
         if let Some(b) = &mut self.behind {
             let all = mine.iter().all(|m| b.left.iter().any(|s| s.1 == *m));
-            b.spare = b.left.iter().find(|s| all && mine.contains(&s.1) && !b.must.contains(&s.0)).map(|s| s.1);
+            let before = std::iter::once(0).chain(b.left.iter().map(|s| s.0));
+            let may = b.left.iter().zip(before).filter(|(s, _)| all && mine.contains(&s.1) && !b.must.contains(&s.0));
+            b.spare = may.min_by_key(|(s, before)| s.0 - before).map(|(s, _)| s.1);
         }
     }
 
@@ -400,9 +478,9 @@ impl HostTier {
         self.behind.as_ref().is_some_and(|b| b.spare != Some(slot) && b.left.iter().any(|s| s.1 == slot))
     }
 
-    /// How many states are saved in a small part of the time that reading `rows` rows takes.
+    /// How many older states a request that reads `rows` rows may wait for.
     pub(crate) fn quick_states(&self, rows: u64) -> u64 {
-        let quick = |n: &u64| quick_save((n + 1).saturating_mul(self.state_bytes), rows, &self.rates);
+        let quick = |n: &u64| copies_within(QUICK_STATES, (n + 1).saturating_mul(self.state_bytes), rows, &self.rates);
         (0..self.slots.len() as u64).take_while(quick).count() as u64
     }
 

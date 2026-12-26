@@ -148,10 +148,10 @@ fn encode_resume_for(probing_auto: bool, resume: usize) -> usize {
 }
 
 /// The soft tokens of a request's images or clips, which take `runs` of its prompt (`None`: the
-/// caches hold all its rows, it ends at or before row `resume`), and how many of them `encode`
-/// did not run for.
+/// caches hold all its rows, it ends at or before row `resume`), and how many of them `encode`,
+/// which gets the others at once, did not run for.
 // TODO(rusty-bends-overhaul): input i has rows unless its run ends at or before `resume`.
-fn soft_rows<T: PartialEq>(kept: &mut Kept<T>, inputs: Vec<T>, runs: &[(usize, usize)], resume: usize, mut encode: impl FnMut(&T) -> Reply<Vec<u16>>) -> Reply<(Vec<Option<Arc<Vec<u16>>>>, usize)> {
+fn soft_rows<T: PartialEq>(kept: &mut Kept<T>, inputs: Vec<T>, runs: &[(usize, usize)], resume: usize, encode: impl FnOnce(&[&T]) -> Reply<Vec<Vec<u16>>>) -> Reply<(Vec<Option<Arc<Vec<u16>>>>, usize)> {
     // (the runs are in prompt order, so the inputs to encode are the last ones)
     let held = runs.iter().take_while(|&&(first, n)| first + n <= resume).count();
     let rest: Vec<T> = inputs.into_iter().skip(held).collect();
@@ -159,7 +159,7 @@ fn soft_rows<T: PartialEq>(kept: &mut Kept<T>, inputs: Vec<T>, runs: &[(usize, u
     if rest.is_empty() {
         return Ok((rows, held));
     }
-    let (soft, reused) = kept.rows(rest, |missing| missing.iter().map(|x| encode(x)).collect::<Reply<Vec<_>>>())?;
+    let (soft, reused) = kept.rows(rest, |missing| encode(missing))?;
     rows.extend(soft.iter().map(|(_, rows)| Some(rows.clone())));
     Ok((rows, held + reused))
 }
@@ -283,7 +283,7 @@ impl Server {
             let mut report = VisionReport { images: images.len(), ..Default::default() };
             report.patches = images.iter().map(|i| i.n_patches() as u64).sum();
             report.image_tokens = images.iter().map(|i| i.n_tokens() as u64).sum();
-            (of_images, report.reused_images) = soft_rows(&mut v.encoded, images, &blocks, resume, |im| r.encode_image(im, lease).map_err(|e| format!("encode an image: {e}")))?;
+            (of_images, report.reused_images) = soft_rows(&mut v.encoded, images, &blocks, resume, |ims| r.encode_images(ims, lease).map_err(|e| format!("encode an image: {e}")))?;
             report.encode_ms = started.elapsed().as_secs_f64() * 1e3;
             v.report = Some(report);
         }
@@ -294,7 +294,7 @@ impl Server {
                 let (started, n, tokens) = (Instant::now(), clips.len(), clips.iter().map(|c| c.tokens).sum::<usize>());
                 let eps = x.input.dims.eps;
                 let reused;
-                (of_clips, reused) = soft_rows(&mut x.encoded, clips, &spans(runs, MediaKind::Audio), resume, |c| r.encode_clip(eps, c, lease).map_err(|e| format!("encode an audio clip: {e}")))?;
+                (of_clips, reused) = soft_rows(&mut x.encoded, clips, &spans(runs, MediaKind::Audio), resume, |clips| clips.iter().map(|c| r.encode_clip(eps, c, lease).map_err(|e| format!("encode an audio clip: {e}"))).collect())?;
                 x.last = of_clips.iter().cloned().collect::<Option<_>>().unwrap_or_default();
                 eprintln!("[g4-direct] audio: {n} clips of {tokens} soft tokens, {reused} reused, {:.1} ms", started.elapsed().as_secs_f64() * 1e3);
             }
@@ -808,9 +808,9 @@ mod tests {
         let clip = |v: u16| Clip { tokens: 3, values: vec![v; 4] };
         let (mut kept, mut ran) = (Kept::default(), Vec::new());
         let mut turn = |clips: Vec<Clip>, resume: usize| {
-            let r = soft_rows(&mut kept, clips, &[(4, 3), (8, 3)], resume, |c| {
-                ran.push(c.values[0]);
-                Ok(vec![c.values[0]])
+            let r = soft_rows(&mut kept, clips, &[(4, 3), (8, 3)], resume, |clips| {
+                ran.extend(clips.iter().map(|c| c.values[0]));
+                Ok(clips.iter().map(|c| vec![c.values[0]]).collect())
             });
             let (rows, reused) = r.unwrap();
             (rows.iter().map(|r| r.as_ref().map(|r| r[0])).collect::<Vec<_>>(), reused, std::mem::take(&mut ran))
@@ -827,7 +827,7 @@ mod tests {
         let clip = |v: u16| Clip { tokens: 3, values: vec![v; 4] };
         let mut kept = Kept::default();
         // Prime the encoder cache on turn 1 (unsteered prompt with clip before row 1024).
-        let (rows1, _) = soft_rows(&mut kept, vec![clip(7)], &[(4, 3)], 0, |c| Ok(vec![c.values[0]])).unwrap();
+        let (rows1, _) = soft_rows(&mut kept, vec![clip(7)], &[(4, 3)], 0, |c| Ok(vec![vec![c[0].values[0]]])).unwrap();
         assert_eq!(rows1.len(), 1);
         assert!(rows1[0].is_some());
         // Non-auto resume past the clip omits its rows (None).

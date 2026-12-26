@@ -15,8 +15,8 @@
 //! - The writing lanes may also take steps of their own in turn, with drafts if the load has a drafter,
 //!   or draft together and verify in one step they share, which has the rows of a lane's drafts instead
 //!   of one. The way that takes the least time a token is taken ([`LanePace`]). All write the same tokens.
-//! - The images, videos and audio clips of a lane's request are encoded one at a time, in front of the
-//!   tile that reads them ([`Media`]).
+//! - The images, videos and audio clips of a lane's request are encoded in front of the tile that reads
+//!   them, as many images at a time as share a run of the encoder ([`Media`]).
 use super::engine::Admitted;
 use super::image::Placed;
 use super::kernels::{Bind, Kernels, Sight};

@@ -1,6 +1,6 @@
 //! The images and audio clips of the requests of a Gemma 4 load's lanes ([`super::batch`]).
 //!
-//! Both are encoded on the card, one between two turns of the lanes ([`crate::engine::lane_media`]). A
+//! Both are encoded on the card, one run of it between two turns of the lanes ([`crate::engine::lane_media`]). A
 //! video is images in a row, and a request may mix all three: they take their rows in the order its
 //! prompt names them.
 use super::image::Placed;
@@ -17,7 +17,7 @@ use crate::engine::qwen3::prefix_cache::ImageId;
 use crate::engine::qwen4::direct::device::Lease;
 use crate::engine::EngineConfig;
 use crate::vision::VisionSpec;
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 pub(super) struct Media {
     pub(super) images: LaneImages,
@@ -79,7 +79,7 @@ impl Media {
         Ok(())
     }
 
-    /// Encodes the next image or clip that the tiles from row `from` of lane `lane`'s prompt on read,
+    /// Encodes the next images or the next clip that the tiles from row `from` of lane `lane`'s prompt on read,
     /// and says whether there was one ([`LaneInputs::prepare`]).
     pub(super) fn prepare(&mut self, lane: usize, from: usize, r: &mut Resident, lease: &Lease) -> std::result::Result<bool, Fault> {
         let fault = |e: Box<dyn std::error::Error>| match e.downcast::<Refused>() {
@@ -89,25 +89,25 @@ impl Media {
         let eps = self.audio.as_ref().map_or(0.0, |a| a.0.dims.eps);
         let at = tiles_at(from, r.layout.ctx as usize);
         self.encode(lane, at, |next| match next {
-            Next::Image(im) => r.encode_image(im, lease).map_err(fault),
-            Next::Clip(c) => r.encode_clip(eps, c, lease).map_err(fault),
+            Next::Images(images) => r.encode_first(images, lease).map_err(fault),
+            Next::Clip(c) => r.encode_clip(eps, c, lease).map(|rows| vec![rows]).map_err(fault),
         })
     }
 
     // TODO(rusty-bends-overhaul): behind a `false`, every image and clip with a row in `at` has its soft
     // tokens in place, each at the run it takes.
-    fn encode(&mut self, lane: usize, at: Range<usize>, mut run: impl FnMut(Next<'_>) -> std::result::Result<Vec<u16>, Fault>) -> std::result::Result<bool, Fault> {
+    fn encode(&mut self, lane: usize, at: Range<usize>, mut run: impl FnMut(Next<'_>) -> std::result::Result<Vec<Vec<u16>>, Fault>) -> std::result::Result<bool, Fault> {
         let Self { images, audio, lanes, .. } = self;
         let own = &mut lanes[lane];
         if own.runs.is_empty() {
             return Ok(false);
         }
-        if images.inputs.prepare(lane, at.clone(), |x| Ok(vec![run(Next::Image(&x[0]))?]))? {
+        if images.inputs.prepare(lane, at.clone(), |x| run(Next::Images(x)))? {
             return Ok(true);
         }
         let mut heard = Vec::new();
         if let Some((_, clips)) = audio {
-            if clips.prepare(lane, at, |x| Ok(vec![run(Next::Clip(&x[0]))?]))? {
+            if clips.prepare(lane, at, |x| run(Next::Clip(&x[0])))? {
                 return Ok(true);
             }
             heard = soft(clips.lane(lane));
@@ -145,7 +145,8 @@ impl Media {
 
 /// What the encoders of a load run for.
 enum Next<'a> {
-    Image(&'a crate::vision::PreparedImage),
+    /// The first of these, as many as share a run.
+    Images(&'a [Arc<crate::vision::PreparedImage>]),
     Clip(&'a Clip),
 }
 
@@ -175,17 +176,17 @@ mod tests {
         (Media::new(&cfg(&spec, 2520, 1120), 2, spec, Some(input(16)), both_ways), pad)
     }
 
-    /// Encodes all that rows `at` of the lane's prompt need. The rows of an input are its first value, and
-    /// so is what comes back for each that was encoded.
+    /// Encodes all that rows `at` of the lane's prompt need, one image a run. The rows of an input are its
+    /// first value, and so is what comes back for each that was encoded.
     fn encoded(m: &mut Media, lane: usize, at: Range<usize>) -> Vec<u16> {
         let mut ran = Vec::new();
         let mut run = |next: Next<'_>| {
             let value = match next {
-                Next::Image(im) => im.pixels[0],
+                Next::Images(images) => images[0].pixels[0],
                 Next::Clip(c) => c.values[0],
             };
             ran.push(value);
-            Ok(vec![value])
+            Ok(vec![vec![value]])
         };
         while m.encode(lane, at.clone(), &mut run).unwrap() {}
         ran

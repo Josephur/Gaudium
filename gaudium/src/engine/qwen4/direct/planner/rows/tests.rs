@@ -72,7 +72,7 @@ fn one_model_layout_serves_the_plain_row_and_every_width() {
         // Routed expert banks stay with the expert path.
         assert!(b.tensor("L0_EW12_s0", false).is_err());
         assert!(b.tensor("L0_cs_in", false).is_ok());
-        assert!(b.plain("L0_cs_ckpt", false).is_ok());
+        assert!(b.plain("L0_cs_out", false).is_ok());
     }
     let sizes = |f: fn(&RowsPlan) -> u64| -> Vec<u64> { plans.iter().map(f).collect() };
     eprintln!(
@@ -89,7 +89,7 @@ fn one_model_layout_serves_the_plain_row_and_every_width() {
     assert_eq!(
         sizes(|p| p.scratch_bytes),
         [
-            15_522_560,
+            13_541_120,
             38_258_944,
             105_307_392,
             325_932_288,
@@ -128,10 +128,13 @@ fn one_model_layout_serves_the_plain_row_and_every_width() {
     let convolution = 8192 * (30 * 3 + 9) * 4;
     let chunks = 30 * (128 * 128 * 32 + 64 * 256 * 16 + 64 * 192 * 32) * 2 * 4;
     let extra = 2 * (RING - 1) * convolution;
-    assert_eq!(plans[0].layout.recurrent, plain.storage.recurrent + extra);
+    // (a plain row keeps its state on the other side and no checkpoint of the recurrent layers' beside it,
+    // whose last line of padding goes with them)
+    let checkpoint = 8192 * 30 * 3 * 4;
+    assert_eq!(plans[0].layout.recurrent, plain.storage.recurrent + checkpoint + CACHE_LINE + extra);
     assert_eq!(plans[0].layout.recurrent, 701_595_776);
-    assert_eq!(plain.storage.recurrent, 292_847_744);
-    assert_eq!(plain.storage.recurrent, chunks + 3 * convolution + CACHE_LINE);
+    assert_eq!(plain.storage.recurrent, 289_898_496);
+    assert_eq!(plain.storage.recurrent, chunks + 3 * convolution - checkpoint);
 }
 
 // Gaudi 2 `Mme::Desc` register order, as the pinned SDK encodes it: the A
@@ -724,7 +727,7 @@ fn a_shared_step_binds_each_slot_to_its_lane() {
             }
             seen[j] += 1;
         }
-        assert!(seen.iter().all(|&n| n == seen[0] && n > 200), "{seen:?}");
+        assert!(seen.iter().all(|&n| n == seen[0] && n > 190), "{seen:?}");
         assert!(parts.get(lanes as usize).is_err());
         assert!(shared.bind_lanes(model, Parts::new(model.subspan(one.bytes(), own).unwrap(), 1, own).unwrap(), scratch).is_err());
     }

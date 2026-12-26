@@ -64,10 +64,10 @@ fn cases() -> BTreeMap<String, (Program, Vec<Tensor>)> {
         assert_eq!(p.spec.scalar_words, p.scalars.len());
         // The glue augments graph parameters with sizes and derived constants.
         let params = match node.guid {
-            "gaudium_gdn_prep" | "gaudium_gdn_post" | "gaudium_ple_conv" => {
+            "gaudium_ple_conv" => {
                 &p.scalars[1..]
             }
-            "gaudium_gdn_gate" | "gaudium_gdn_grid" | "gaudium_ple_gate" | "gaudium_attn_post_f32" => &[],
+            GDN_ONE | "gaudium_ple_gate" | "gaudium_attn_post_f32" => &[],
             "gaudium_attn_prep" => &p.scalars[1..2],
             "gaudium_qsa_gather" => &p.scalars[1..3],
             _ => p.scalars,
@@ -94,7 +94,7 @@ fn cases() -> BTreeMap<String, (Program, Vec<Tensor>)> {
         });
         cases.entry(node.guid.to_owned()).or_insert((p, args));
     }
-    assert_eq!((count, cases.len()), (202, 14));
+    assert_eq!((count, cases.len()), (112, 11));
     cases
 }
 
@@ -114,7 +114,8 @@ fn wave_decode_contracts_reject_altered_views_scalars_partitions_and_code() {
             .authenticate(Kernel::binary(&[0; 32]).unwrap())
             .is_err());
         assert!(check(&args[1..], p.scalars, &p.space).is_err());
-        assert!(check(&args, &[], &p.space).is_err());
+        assert!(p.scalars.is_empty() || check(&args, &[], &p.space).is_err());
+        assert!(check(&args, &[p.scalars, &[0]].concat(), &p.space).is_err());
         for i in 0..p.scalars.len() {
             let mut changed = p.scalars.to_vec();
             changed[i] ^= 1;
@@ -147,9 +148,8 @@ fn wave_decode_contracts_reject_altered_views_scalars_partitions_and_code() {
         }
         // Independently check the index geometry returned by the glue.
         let [x, y] = match guid.as_str() {
-            "gaudium_gdn_prep" | "gaudium_ple_conv" => [64, 1],
-            "gaudium_gdn_grid" => [16, 1],
-            "gaudium_gdn_post" => [32, 1],
+            "gaudium_ple_conv" => [64, 1],
+            GDN_ONE => [16, 1],
             "gaudium_ple_gate" => [4, 1],
             "gaudium_attn_prep" => [18, 1],
             "gaudium_qsa_gather" => [1, 24],
@@ -191,8 +191,7 @@ fn release_objects_authenticate_and_require_the_expected_vlm_mode() {
         let program = experts::checked(&data, p.file, p.spec).unwrap();
         let h6 = !matches!(
             guid.as_str(),
-            "gaudium_gdn_grid"
-                | "gaudium_qsa_score"
+            "gaudium_qsa_score"
                 | "gaudium_qsa_select"
                 | "gaudium_qsa_gather"
                 | "gaudium_qsa_sp_softmax"

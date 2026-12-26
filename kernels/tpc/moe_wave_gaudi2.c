@@ -585,17 +585,33 @@ __local__ bfloat128 XV[32];
 // for all `k = 0..K-1`. Rows with `amax <= W4_AMIN` (`2^-100`, ~7.89e-31f in `moe_w4_common.h`)
 // are zeroed with unit scale `1.0f` to avoid reciprocal overflow.
 // Index space {T}: one point per token row.
+// -DDIRECT_ONE_ROW (Direct, a step of one row, K = 8): plans the row's slots too (direct_rows_slots.h), route k in slot k:
+// in0 rid i32 {8, 1} -> out0 pos i32 {8, 1}, out1 the route words u32 {offset + 16}, out2 the rows a slot i32 {8}; in1 x -> out3 xg8,
+// out4 x_scale. Index space {1}. Scalar: the offset.
+#ifdef DIRECT_ONE_ROW
+#include "direct_rows_slots.h"
+void main(tensor rid, tensor pos, tensor compact_words, tensor scnt, tensor x, tensor xg8, tensor x_scale, unsigned offset)
+{
+    if (offset >= 32u || !plan_one_row(rid, pos, compact_words, scnt, offset)) return;
+    const int K = 8;
+#else
 void main(tensor x, tensor pos, tensor xg8, tensor x_scale, int K)
 {
     const int5 off = get_index_space_offset(), sz = get_index_space_size();
+#endif
     const int H  = get_dim_size(x, 0);
     const int NB = H >> 8; // number of 256-element FP8 store chunks
     const int NV = H >> 7; // number of 128-element BF16 load chunks (<= 32)
     const uchar256 P8 = xor_pat16(8), P4 = xor_pat16(4), P2 = xor_pat16(2), P1 = xor_pat16(1);
 
+#ifdef DIRECT_ONE_ROW
+    for (int t = 0; t < 1; ++t) {
+        for (int k = 0; k < K; ++k) PK[k] = k;
+#else
     for (int t = off[0]; t < off[0] + sz[0]; ++t) {
         for (int k = 0; k < K; ++k) PK[k] = s_i32_ld_g(gen_addr(((int5){k, t, 0, 0, 0}), pos));
         if (PK[0] < 0) continue;
+#endif
 
         float64 vmax = 0.0f;
         for (int v = 0; v < NV; ++v) {
@@ -692,6 +708,7 @@ static inline void swiglu_rows(tensor gu, tensor x_scale, tensor act8, tensor a_
 // Rows with `amax <= W4_AMIN` (`2^-100`, ~7.89e-31f in `moe_w4_common.h`) are zeroed with unit
 // scale `1.0f` to avoid reciprocal overflow.
 // Index space {B}: one point per wave slot.
+// -DWIDE_ROWS -DFEW_ROWS (Direct, with SLOT_WORDS): for slots of one or two rows, a row at a time, a third of the code.
 // -DSLOT_WORDS (Direct): `slot_exp` is the aligned view of the published compact route words
 // (`rows << 16 | expert`, slot `b` at word `word0 + b`); the expert is the low half.
 #ifdef SLOT_WORDS
@@ -716,9 +733,13 @@ void main(tensor gu, tensor s12, tensor x_scale, tensor slot_cnt, tensor slot_ex
 
     for (int b = off[0]; b < off[0] + sz[0]; ++b) {
         int cnt = s_i32_ld_g(gen_addr(((int5){b, 0, 0, 0, 0}), slot_cnt));
+#ifdef FEW_ROWS   // (both words asked for together)
+        int e = s_i32_ld_g(gen_addr(((int5){word0 + b, 0, 0, 0, 0}), slot_exp)) & 0xffff;
+#endif
         if (cnt <= 0) continue;
         if (cnt > C) cnt = C;
-#ifdef SLOT_WORDS
+#if defined(FEW_ROWS)
+#elif defined(SLOT_WORDS)
         int e = s_i32_ld_g(gen_addr(((int5){word0 + b, 0, 0, 0, 0}), slot_exp)) & 0xffff;
 #else
         int e = s_i32_ld_g(gen_addr(((int5){b, 0, 0, 0, 0}), slot_exp));
@@ -734,8 +755,12 @@ void main(tensor gu, tensor s12, tensor x_scale, tensor slot_cnt, tensor slot_ex
 
 #ifdef WIDE_ROWS
         int c = 0;
+#ifdef FEW_ROWS
+        for (; c < cnt; ++c) swiglu_rows<1>(gu, x_scale, act8, a_scale, c, b, P8, P4, P2, P1);
+#else
         for (; c + 2 <= cnt; c += 2) swiglu_rows<2>(gu, x_scale, act8, a_scale, c, b, P8, P4, P2, P1);
         if (c < cnt) swiglu_rows<1>(gu, x_scale, act8, a_scale, c, b, P8, P4, P2, P1);
+#endif
 #else
         for (int c = 0; c < cnt; ++c) {
             const float xs = s_f32_ld_g(gen_addr(((int5){0, c, b, 0, 0}), x_scale));

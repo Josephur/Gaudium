@@ -6,7 +6,7 @@ use g2cf_exec::{
     packets::PacketError,
     tpc::{IndexSpace, KernelSpec, Operand, Tensor, ValidateArgs},
 };
-use crate::engine::{direct_abi::{Sig, HALVES, ONE}, qwen3::direct::Result};
+use crate::engine::{direct_abi::{Sig, HALVES, ONE}, direct_gdn::graph::{GDN_ONE, GDN_ONE_FP8, GDN_ONE_SIDES, GDN_ONE_SIDES_FP8, GDN_ONE_SILU, GDN_ONE_SILU_SIDES}, qwen3::direct::Result};
 use std::{collections::BTreeMap, sync::RwLock};
 
 pub(in super::super) const ADD_NORMP_PIN: [u8; 48] = pin("a976bc2f96fcb6fedb03efb6c4efcd1b14974fc30bc57122f7a11926ef9a8819ca26525936d7663250fae7075bb83499");
@@ -74,7 +74,7 @@ const MOE_ACT_PIN: [u8; 48] = pin("d5196a5458272b725ea8f970d58120f7abc07db47bb7d
 
 // a tile of several texts: every row's own position, and the rows it attends to (-DPACKED)
 const ATTN128_PREP_PACK_PIN: [u8; 48] = pin("454fa89b00c4e86185115c6abef588dcfdcc34ee8fdaf1c653b603e11002ac1f5dc867391fda1148e67cb299f2ea4290");
-const ATTN_SOFTMAX_PACK_PIN: [u8; 48] = pin("ad2fe9a979a43d86a616c3510700c095552719a022844d7ae71bf932052dfec123100c0de787023f92e57fc4915e9794");
+const ATTN_SOFTMAX_PACK_PIN: [u8; 48] = pin("c16c0393cc2c603b186becf6f55a41f6c941ad2c72337c189861a79eda7fa21cad49e7da03ce6b6b45246907428468e2");
 
 // The front end of attention over K/V rows that hold every head, by the channels of a head and the
 // numbers of the cache: BF16, BF16 keys with FP8 values, or FP8.
@@ -341,7 +341,7 @@ fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<Shape> {
         }
         // the first `keys` rows of one page, of which row `r` reads those from its first bound up to its second
         ("gaudium_attn_softmax_pack", [t, 1, 0, 0, 1, 0], [&[keys, rows, slots], &[2, b], out, stats])
-            if keys > 0 && keys <= 4096 && keys.is_multiple_of(256) && b == *t && rows.is_multiple_of(*t)
+            if whole(keys) && keys <= 4096 && b == *t && rows.is_multiple_of(*t)
                 && **out == [keys, rows, slots] && **stats == [64, 2, rows, slots] =>
         {
             shape("attn_softmax_pack_gaudi2.o", ATTN_SOFTMAX_PACK_PIN, ops![F, I, OB, OF], &[*t, 1, keys, 0, 0], grid(rows, slots))
@@ -413,6 +413,35 @@ fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<Shape> {
         {
             let (file, text) = gdn_builds(hv)?[if t > 16 { 3 } else { 2 }];
             shape(file, text, ops![F, F, F, F, F, I, I, OF, OF, OF, OF], &[t], line(16))
+        }
+        // the whole layer of one row, whose gate lies behind the rest of its projection
+        // TODO(rusty-bends-overhaul): the launch loads no element that it stores, but for the keys, of which it
+        // takes this row's lane from its own.
+        // In a whole step it reads the row a word names on one side of its convolution rows and writes to the other.
+        // TODO(rusty-bends-overhaul): the operand holds two sides. The engine checks the word before every launch (`sides`).
+        (GDN_ONE | GDN_ONE_FP8 | GDN_ONE_SIDES | GDN_ONE_SIDES_FP8, [], [&[z, 1], &[c, 4], ..]) if c > 4096 && c.is_multiple_of(128) => {
+            let (fp8, sides) = (usize::from(matches!(guid, GDN_ONE_FP8 | GDN_ONE_SIDES_FP8)), matches!(guid, GDN_ONE_SIDES | GDN_ONE_SIDES_FP8));
+            let hv = c / 128 - 32;
+            let at = 3 - usize::from(sides);
+            let (ring, gate) = (*dims.get(if sides { 9 + fp8 } else { 2 })?.get(2)?, *dims.get(at + 4)?.first()?);
+            let mut want = vec![vec![z, 1], vec![c, 4]];
+            want.extend((!sides).then(|| vec![c, 3, ring]));
+            want.extend([vec![1], vec![128, 1], vec![64], vec![64], vec![gate, 1], vec![128], vec![1]]);
+            want.extend((fp8 == 1).then(|| vec![1]));
+            want.push(if sides { vec![c, 3, ring] } else { vec![c, 3] });
+            want.extend([vec![128, 128, hv, 2], vec![64, 256, 16, 2], vec![64, 192, hv, 2], vec![128 * hv, 1]]);
+            let whole = c + 128 * hv;
+            if !want.iter().eq(dims) || ![c, whole].contains(&z) || ![128 * hv, whole].contains(&gate) || sides && !ring.is_multiple_of(2) {
+                return None;
+            }
+            let (file, text) = if sides { GDN_ONE_SILU_SIDES } else { GDN_ONE_SILU }[match hv { 32 => 0, 48 => 1, _ => return None }][fp8];
+            let ops = match (sides, fp8) {
+                (false, 0) => ops![B, F, F, I, B, F, F, B, F, I, OF, OF, OF, OF, OB],
+                (false, _) => ops![B, F, F, I, B, F, F, B, F, I, F, OF, OF, OF, OF, O8],
+                (true, 0) => ops![B, F, I, B, F, F, B, F, I, OF, OF, OF, OF, OB],
+                (true, _) => ops![B, F, I, B, F, F, B, F, I, F, OF, OF, OF, OF, O8],
+            };
+            shape(file, pin(text), ops, &[], line(hv / 2))
         }
         // the gates of a few rows, of one lane or of several, on one core
         ("gaudium_gdn_gate", [], [&[128, t], &[64], &[64], &[64, a], &[64, b]]) if [a, b] == [t; 2] && (1..=32).contains(&t) => {

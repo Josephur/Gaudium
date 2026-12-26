@@ -1048,14 +1048,34 @@ KERNEL_OBJS += $(KDIR)/direct_rows_group_trim_gaudi2.o
 KERNEL_ASMS += $(KDIR)/direct_rows_group_trim_gaudi2.asm
 # The same grouping, a row with the routes of another one (direct_rows_from.h).
 define ROWS_FROM_RULE
-$$(KDIR)/$(1)_from_gaudi2.o: $$(TPC_SRC)/$(1)_gaudi2.c $$(TPC_SRC)/direct_rows_from.h | $$(KDIR)
+$$(KDIR)/$(1)_from_gaudi2.o: $$(TPC_SRC)/$(1)_gaudi2.c $$(TPC_SRC)/direct_rows_from.h $$(TPC_SRC)/direct_rows_slots.h | $$(KDIR)
 	cd $$(TPC_SRC) && $$(TPC_CC) -march=gaudi2 -O2 -DDIRECT_ROWS_FROM -x c++ -c $(1)_gaudi2.c -o $$@
 KERNEL_OBJS += $$(KDIR)/$(1)_from_gaudi2.o
 KERNEL_ASMS += $$(KDIR)/$(1)_from_gaudi2.asm
 endef
 $(foreach k,direct_rows_plan direct_rows_plan8 direct_rows_group,$(eval $(call ROWS_FROM_RULE,$(k))))
+# Builds of the planners and of what follows them for steps of up to eight rows: <object>,<source>,<flags>.
+define ROWS_BUILD_RULE
+$$(KDIR)/$(1)_gaudi2.o: $$(TPC_SRC)/$(2) $$(TPC_SRC)/direct_rows_slots.h $$(TPC_SRC)/direct_rows_from.h $$(TPC_SRC)/moe_w4_common.h | $$(KDIR)
+	cd $$(TPC_SRC) && $$(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off $(3) -x c++ -c $(2) -o $$@
+KERNEL_OBJS += $$(KDIR)/$(1)_gaudi2.o
+KERNEL_ASMS += $$(KDIR)/$(1)_gaudi2.asm
+endef
+# (the words of the slots listed once more, for the programs that read the experts of FP8 slots)
+$(eval $(call ROWS_BUILD_RULE,direct_rows_plan_listed,direct_rows_plan_gaudi2.c,-DLISTED=0))
+$(eval $(call ROWS_BUILD_RULE,direct_rows_plan_listed_from,direct_rows_plan_gaudi2.c,-DLISTED=0 -DDIRECT_ROWS_FROM))
+$(eval $(call ROWS_BUILD_RULE,direct_rows_plan8_listed,direct_rows_plan8_gaudi2.c,-DLISTED=0))
+$(eval $(call ROWS_BUILD_RULE,direct_rows_plan8_listed_from,direct_rows_plan8_gaudi2.c,-DLISTED=0 -DDIRECT_ROWS_FROM -DROWS_FROM_5))
+$(patsubst %,$(KDIR)/direct_rows_plan%_gaudi2.o,8 _two _four _pieces) $(KDIR)/direct_rows_plan_gaudi2.o: $(TPC_SRC)/direct_rows_slots.h
+# (a step of one row: its slots and what they read in one program)
+$(eval $(call ROWS_BUILD_RULE,direct_rows_one,moe_mme_gc_gaudi2.c,-DGATHER -DDIRECT_ONE_ROW))
+$(eval $(call ROWS_BUILD_RULE,direct_rows_one_fp8,moe_wave_gaudi2.c,-DWAVE_GATHER_FP8 -DDIRECT_ONE_ROW))
+# (the activation of FP8 slots of few rows)
+$(eval $(call ROWS_BUILD_RULE,direct_swiglu_rows_fp8,moe_wave_gaudi2.c,-DWAVE_SWIGLU_FP8 -DSLOT_WORDS -DWIDE_ROWS -DFEW_ROWS))
+# (the combine, the channels of a row shared by the cores)
+$(eval $(call ROWS_BUILD_RULE,direct_mcomb_columns,moe_mme_gc_gaudi2.c,-DCOLUMNS))
 # The same for the numbers of rows between those of the objects above.
-$(KDIR)/direct_rows_plan7_from_gaudi2.o: $(TPC_SRC)/direct_rows_plan8_gaudi2.c $(TPC_SRC)/direct_rows_from.h | $(KDIR)
+$(KDIR)/direct_rows_plan7_from_gaudi2.o: $(TPC_SRC)/direct_rows_plan8_gaudi2.c $(TPC_SRC)/direct_rows_from.h $(TPC_SRC)/direct_rows_slots.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDIRECT_ROWS_FROM -DROWS_BELOW_8 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/direct_rows_group56_from_gaudi2.o: $(TPC_SRC)/direct_rows_group_gaudi2.c $(TPC_SRC)/direct_rows_from.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDIRECT_ROWS_FROM -DROWS_BY_8 -x c++ -c $(notdir $<) -o $@
@@ -1270,6 +1290,22 @@ $(eval $(call GDN_OPERANDS_RULE,g_k16r2,-DGDN_GRID -DGDN_REP=2))
 $(eval $(call GDN_OPERANDS_RULE,gs,-DGDN_GRID -DGDN_SIDES))
 $(eval $(call GDN_OPERANDS_RULE,gs_k16r2,-DGDN_GRID -DGDN_SIDES -DGDN_REP=2))
 $(eval $(call GDN_OPERANDS_RULE,j_k16r2,-DGDN_JOINT -DGDN_REP=2))
+# gdn_one: prep, gate, recurrence and output norm of a step of one row in one launch, for 48 value heads and for 32 with a SiLU or a sigmoid gate (gdn_ones: with both sides of the conv state).
+define GDN_ONE_RULE
+$(KDIR)/gdn_one$(1)_gaudi2.o: $(TPC_SRC)/gdn_one_gaudi2.c $(TPC_SRC)/gdn_ops.h $(TPC_SRC)/gdn_grid.h $(TPC_SRC)/gdn_shape.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 $(2) -x c++ -c gdn_one_gaudi2.c -o $$@
+GDN_CHUNKS_OBJS += $(KDIR)/gdn_one$(1)_gaudi2.o
+endef
+$(eval $(call GDN_ONE_RULE,,))
+$(eval $(call GDN_ONE_RULE,_fp8,-DFP8_OUT))
+$(eval $(call GDN_ONE_RULE,_k16r2,-DGDN_REP=2))
+$(eval $(call GDN_ONE_RULE,_fp8_k16r2,-DGDN_REP=2 -DFP8_OUT))
+$(eval $(call GDN_ONE_RULE,s,-DGDN_SIDES))
+$(eval $(call GDN_ONE_RULE,s_fp8,-DGDN_SIDES -DFP8_OUT))
+$(eval $(call GDN_ONE_RULE,s_k16r2,-DGDN_SIDES -DGDN_REP=2))
+$(eval $(call GDN_ONE_RULE,s_fp8_k16r2,-DGDN_SIDES -DGDN_REP=2 -DFP8_OUT))
+$(eval $(call GDN_ONE_RULE,_k16r2s,-DGDN_REP=2 -DGATE_SIGMOID))
+$(eval $(call GDN_ONE_RULE,_fp8_k16r2s,-DGDN_REP=2 -DGATE_SIGMOID -DFP8_OUT))
 # The same operands of a prompt tile in two steps: the convolution, whose rows the cores share evenly, then the norm of q and k.
 $(KDIR)/gdn_unitj_gaudi2.o: $(TPC_SRC)/gdn_prepb_gaudi2.c $(TPC_SRC)/gdn_grid.h $(TPC_SRC)/gdn_shape.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DPREPB_JOINT -DPREPB_FLAT -x c++ -c $(notdir $<) -o $@
@@ -1287,3 +1323,5 @@ KERNEL_OBJS += $(KDIR)/lbf16_4e_asm_pf_gaudi2.o $(KDIR)/lbf16_tile_join_gaudi2.o
 
 # The exponential these kernels share (last in this file, so that every object is in the list).
 $(filter $(foreach k,attn_combine attn128_combine attn_softmax_chunk attn_softmax_fresh attn_softmax_pack moe_route ds_softmax ds_softr df_softmax df_softr,$(KDIR)/$(k)%),$(KERNEL_OBJS) $(KDIR)/attn_softmax_chunkxs_gaudi2.o): $(TPC_SRC)/exp_decay.h
+$(patsubst %,$(KDIR)/%_gaudi2.o,attn_softmax_pack ga_softmax_ring ga_softmax_ringx): $(TPC_SRC)/softmax_rows.h
+$(filter $(KDIR)/gdn_%,$(KERNEL_OBJS)): $(TPC_SRC)/gdn_ops.h

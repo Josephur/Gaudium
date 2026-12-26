@@ -13,6 +13,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::engine::direct_vit::rows::par_rows;
 use crate::engine::qwen3::prefix_cache::pixel_digest;
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::hostmem::{AnonMap, HostMemory, Stage, HUGE_PAGE};
@@ -401,9 +402,7 @@ impl HostFront {
             let m = STRIP_PATCHES.min(n - p0);
             let pix_f32 = &mut strip[..m * patch_row];
             let pix_src = &img.pixels[p0 * patch_row..(p0 + m) * patch_row];
-            for (dst, &src) in pix_f32.iter_mut().zip(pix_src) {
-                *dst = bf16_to_f32(src);
-            }
+            par_rows(pix_f32, patch_row, |i, to| to.iter_mut().zip(&pix_src[i * patch_row..]).for_each(|(to, &v)| *to = bf16_to_f32(v)));
             gemm_bf16_linear(
                 pix_f32,
                 &self.patch,

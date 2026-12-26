@@ -14,15 +14,15 @@
 //! them, and `ext` tells the softmax how far past its own position each row sees. Tiles run in
 //! pairs as for text. A clip's rows, and an image's of the smaller sizes, attend backwards only, like
 //! text: a tile may end inside them.
-use super::plan::{Embedder, Soft, TILE};
+use super::plan::{Embedder, Mat, Soft, TILE};
 use super::reuse::INTERVAL;
 use super::runtime::{Resident, Result};
 use crate::engine::direct_audio::Clip;
 use crate::engine::direct_lanes::Refused;
-use crate::engine::direct_vit::rows::par_rows;
+use crate::engine::direct_vit::rows::{par_rows, wide};
 use crate::engine::direct_vit::{Bounds, DirectVit, Form, LayerWeights, Norm, Patches, Projection, SandwichWeights, Tower};
 use crate::engine::gemma4::vision::run::{bf16_of, bf16_vals, layer_bound, layer_tensor, G4vGeo};
-use crate::engine::gemma4::vision::{graphs::LN_EPS, merged_positions, tower_pairs, tower_positions, G4vDims, G4vKind};
+use crate::engine::gemma4::vision::{graphs::LN_EPS, merged_positions, tower_pairs, tower_positions, tower_table_holds, G4vDims, G4vKind};
 use crate::engine::qwen4::direct::device::Lease;
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::hostmem::Stage;
@@ -186,53 +186,80 @@ impl Encoder {
         Ok(Self { positions: bf16s(store, &positions, 2 * d.npos * d.hid)?, share, d })
     }
 
-    /// The soft tokens of `im`: bf16 rows as wide as the decoder's padded hidden rows.
-    pub(super) fn encode(&self, r: &mut Resident, e: &Embedder, im: &PreparedImage, lease: &Lease) -> Result<Vec<u16>> {
-        let (rows, hid) = (im.n_tokens(), self.d.hid as usize);
-        // a tower reads patches, the unified sizes the merged patch of a soft token
-        let inputs = if self.d.kind == G4vKind::Tower { im.n_patches() } else { rows };
-        if rows == 0 || rows > e.size.budget as usize || im.pixels.len() != inputs * self.d.row_len() as usize {
-            return Err(Refused(format!("an image of {rows} soft tokens and {} values for an embedder of {}", im.pixels.len(), e.size.budget)).into());
+    /// How many of the first of `images` share what the card does for one: a run of the tower, or the
+    /// products of the unified sizes. `rows`: the soft tokens a product takes.
+    pub(super) fn first(&self, vit: Option<&DirectVit>, rows: usize, images: &[Arc<PreparedImage>]) -> Result<usize> {
+        if let Some(vit) = vit {
+            return Ok(vit.first_run(images)?.len());
+        }
+        Ok(within(images.iter().map(|im| im.n_tokens()), rows))
+    }
+
+    /// The soft tokens of every one of `images`: bf16 rows as wide as the decoder's padded hidden rows.
+    /// Images share the tower's runs and the products' rows.
+    // TODO(rusty-bends-overhaul): image i's rows are the products of its own inputs alone, whichever
+    // images share its runs.
+    pub(super) fn encode(&self, r: &mut Resident, e: &Embedder, images: &[&PreparedImage], lease: &Lease) -> Result<Vec<Vec<u16>>> {
+        let (hid, row) = (self.d.hid as usize, self.d.row_len() as usize);
+        for im in images {
+            let rows = im.n_tokens();
+            // a tower reads patches, the unified sizes the merged patch of a soft token
+            let inputs = if self.d.kind == G4vKind::Tower { im.n_patches() } else { rows };
+            if rows == 0 || rows > e.size.budget as usize || im.pixels.len() != inputs * row {
+                return Err(Refused(format!("an image of {rows} soft tokens and {} values for an embedder of {}", im.pixels.len(), e.size.budget)).into());
+            }
         }
         let input = match &self.share {
             Share::Unified { norms, bias } => {
-                let sum = r.soft_dense(&layer_norm(&norms[0], &im.pixels), lease)?;
-                let dense: Vec<u16> = sum[..rows * hid].iter().zip(bias.iter().cycle()).map(|(s, b)| f32_to_bf16_rne(s + b)).collect();
+                let normed: Vec<u16> = images.iter().flat_map(|im| layer_norm(&norms[0], &im.pixels)).collect();
+                let mut dense = Vec::with_capacity(normed.len() / row * hid);
+                for part in normed.chunks(e.size.rows() as usize * row) {
+                    let sum = r.soft_dense(part, lease)?;
+                    dense.extend(sum[..part.len() / row * hid].iter().zip(bias.iter().cycle()).map(|(s, b)| f32_to_bf16_rne(s + b)));
+                }
                 let pool = self.d.pool as usize;
-                let at = merged_positions(&self.positions, self.d.npos as usize, hid, im.grid_h / pool, im.grid_w / pool)?;
+                let mut at = Vec::with_capacity(dense.len());
+                for im in images {
+                    at.extend(merged_positions(&self.positions, self.d.npos as usize, hid, im.grid_h / pool, im.grid_w / pool)?);
+                }
                 let placed: Vec<u16> = layer_norm(&norms[1], &dense).iter().zip(&at).map(|(&x, &p)| f32_to_bf16_rne(bf16_to_f32(x) + bf16_to_f32(p))).collect();
                 layer_norm(&norms[2], &placed)
             }
             Share::Tower { .. } => {
-                lease.before_program()?;
                 let Resident { session, vit, .. } = &mut *r;
-                self.tower_rows(session, vit.as_ref().ok_or("this load has no vision tower")?, im)?
+                self.tower_rows(session, vit.as_ref().ok_or("this load has no vision tower")?, images, &|| Ok(lease.before_program()?))?.concat()
             }
         };
-        let mut out = r.soft_project(&rms_norm(&input, hid, self.d.eps, e.proj.k as usize), lease)?;
-        out.truncate(rows * e.proj.n as usize);
-        finite(out)
+        let normed = rms_norm(&input, hid, self.d.eps, e.proj.k as usize);
+        let out = finite(in_parts(&normed, e.proj, e.size.rows(), |x| r.soft_project(x, lease))?)?;
+        let mut rest = &out[..];
+        Ok(images.iter().map(|im| rest.split_off(..im.n_tokens() * e.proj.n as usize).map(<[u16]>::to_vec)).collect::<Option<_>>().ok_or("fewer soft tokens than the images have")?)
     }
 
-    /// The pooled rows of `im` behind the tower's layers.
-    fn tower_rows(&self, session: &mut DagSession, vit: &DirectVit, im: &PreparedImage) -> Result<Vec<u16>> {
+    /// The pooled rows of every image behind the tower's layers. `before` is asked in front of every run.
+    fn tower_rows(&self, session: &mut DagSession, vit: &DirectVit, images: &[&PreparedImage], before: &dyn Fn() -> Result<()>) -> Result<Vec<Vec<u16>>> {
         let Share::Tower { patch, standard } = &self.share else { return Err("this checkpoint has no vision tower".into()) };
-        let mut patches = Some(self.patches(patch, im)?);
-        let front = |_| patches.take().unwrap_or_else(|| unreachable!("one image a run"));
+        for im in images {
+            tower_table_holds(self.d.npos as usize, im.grid_h, im.grid_w)?;
+        }
+        let sizes: Vec<usize> = images.iter().map(|im| im.n_patches()).collect();
         let pool = |_, rows: &[u16]| pooled(rows, self.d.hid as usize, self.d.ppt() as usize, standard.as_ref());
-        let done = vit.run_merged(session, &[im.n_patches()], front, pool, &|| false)?;
-        Ok(done.and_then(|mut v| v.pop()).ok_or("the vision tower returned no rows")?)
+        let refused = std::cell::RefCell::new(None);
+        let stop = || match before() {
+            Ok(()) => false,
+            Err(e) => refused.replace(Some(e)).is_none(),
+        };
+        let done = vit.run_merged(session, &sizes, |i| self.patches(patch, images[i]).unwrap_or_else(|e| unreachable!("a checked grid: {e}")), pool, &stop)?;
+        match refused.take() {
+            Some(e) => Err(e),
+            None => Ok(done.ok_or("the vision tower returned no rows")?),
+        }
     }
 
     /// The rows that enter the tower's first layer, in pooling order, and their rotations.
     fn patches(&self, patch: &PackedLinear, im: &PreparedImage) -> Reply<Patches> {
         let (n, d) = (im.n_patches(), &self.d);
         let at = tower_positions(&self.positions, d.npos as usize, d.hid as usize, im.grid_h, im.grid_w, d.pool as usize)?;
-        let wide = |v: &[u16], per: usize| {
-            let mut out = vec![0f32; v.len()];
-            par_rows(&mut out, per, |i, to| to.iter_mut().zip(&v[i * per..]).for_each(|(to, &v)| *to = bf16_to_f32(v)));
-            out
-        };
         let pixels = wide(&im.pixels, d.row_len() as usize);
         let mut rows = wide(&at, d.hid as usize);
         gemm_bf16_linear(&pixels, patch, &mut rows, n, true, host_vision_threads().min(16), &|| false);
@@ -270,20 +297,33 @@ fn pooled(rows: &[u16], hid: usize, ppt: usize, standard: Option<&[Vec<f32>; 2]>
 }
 
 /// The soft tokens of `clip`, as [`Encoder::encode`] gives an image's; `eps` is the norm's.
-// TODO(rusty-bends-overhaul): row i of the result is the product of frame i alone, whichever run
-// of the program it falls in.
 pub(super) fn encode_clip(r: &mut Resident, e: &Embedder, eps: f32, clip: &Clip, lease: &Lease) -> Result<Vec<u16>> {
     let w = e.audio.ok_or("this load's clips go through an audio encoder")?;
-    let (width, k, n) = (w.src[1] as usize, w.k as usize, w.n as usize);
+    let (width, k) = (w.src[1] as usize, w.k as usize);
     if clip.tokens == 0 || clip.values.len() != clip.tokens * width {
         return Err(Refused(format!("a clip of {} soft tokens and {} values for frames of {width}", clip.tokens, clip.values.len())).into());
     }
-    let mut out = Vec::with_capacity(clip.tokens * n);
-    for part in clip.values.chunks(e.size.rows() as usize * width) {
-        let rows = r.clip_project(&rms_norm(part, width, eps, k), lease)?;
-        out.extend_from_slice(rows.get(..part.len() / width * n).ok_or("a clip's product is shorter than the clip")?);
+    let normed = rms_norm(&clip.values, width, eps, k);
+    finite(in_parts(&normed, w, e.size.rows(), |x| r.clip_project(x, lease))?)
+}
+
+/// The product of the rows `x` with the matrix `w`, by a program for `rows` of them.
+// TODO(rusty-bends-overhaul): row i of the result is the product of row i of `x`, whichever run of the
+// program it falls in, and no row is left out.
+fn in_parts(x: &[u16], w: Mat, rows: u32, mut product: impl FnMut(&[u16]) -> Result<Vec<u16>>) -> Result<Vec<u16>> {
+    let (k, n) = (w.k as usize, w.n as usize);
+    let mut out = Vec::with_capacity(x.len() / k * n);
+    for part in x.chunks(rows as usize * k) {
+        out.extend_from_slice(product(part)?.get(..part.len() / k * n).ok_or("a product shorter than its rows")?);
     }
-    finite(out)
+    Ok(out)
+}
+
+/// How many of the first inputs of `sizes` rows a program for `rows` takes at once, one at least.
+// TODO(rusty-bends-overhaul): never 0 while there is an input, and more than one only if they fit.
+fn within(sizes: impl Iterator<Item = usize>, rows: usize) -> usize {
+    let mut sum = 0usize;
+    sizes.enumerate().take_while(|&(i, n)| { sum = sum.saturating_add(n); i == 0 || sum <= rows }).count()
 }
 
 /// (An input without finite rows is its own request's fault: the card is well.)
@@ -490,6 +530,27 @@ mod tests {
     }
 
     #[test]
+    fn rows_of_several_images_share_a_program_and_stay_in_order() {
+        assert_eq!([&[66usize, 66, 66][..], &[600, 1], &[256, 256, 1], &[]].map(|n| within(n.iter().copied(), 512)), [3, 1, 2, 0]);
+        let span = g2cf_exec::arena::Arena::hbm(0x1001_6000_8000_0000, 4096).unwrap().backing();
+        let of = |n| Mat { span, n, k: 2, src: [n, 2], fp8: false };
+        for rows in [1usize, 3, 4, 5, 8, 9] {
+            let x: Vec<u16> = (0..2 * rows as u16).collect();
+            let mut runs = vec![];
+            // (a program answers for every row it holds)
+            let got = in_parts(&x, of(3), 4, |x| {
+                runs.push(x.len() / 2);
+                let mut out: Vec<u16> = x.chunks(2).flat_map(|r| [r[0], r[1], r[0] + r[1]]).collect();
+                out.resize(4 * 3, 9999);
+                Ok(out)
+            });
+            assert_eq!(got.unwrap(), x.chunks(2).flat_map(|r| [r[0], r[1], r[0] + r[1]]).collect::<Vec<_>>());
+            assert_eq!(runs.len(), rows.div_ceil(4));
+        }
+        assert!(in_parts(&[1; 8], of(3), 4, |_| Ok(vec![0; 3])).is_err());
+    }
+
+    #[test]
     fn a_weightless_norm_leaves_unit_mean_square_and_zero_padding() {
         let x: Vec<u16> = [3.0f32, 4.0, 0.0, 0.0].iter().map(|&v| f32_to_bf16_rne(v)).collect();
         let y: Vec<f32> = rms_norm(&x, 4, 0.0, 6).into_iter().map(bf16_to_f32).collect();
@@ -554,7 +615,7 @@ mod tests {
         let mut images: Vec<_> = std::fs::read_dir(&refs).unwrap().map(|f| f.unwrap().path()).filter(|f| f.extension().is_some_and(|e| e == "ppm")).collect();
         images.sort();
         assert!(!images.is_empty(), "no reference image");
-        let mut worst = 1f64;
+        let (mut worst, mut alone) = (1f64, vec![]);
         on_card(&model, std::slice::from_ref(&tower), |session, live| {
             let before = session.free_command_pages();
             let vit = DirectVit::open(session, &kernels, tower.clone()).unwrap();
@@ -565,7 +626,7 @@ mod tests {
                 let im = prepare_image(&RgbImage::load_ppm(file).unwrap(), &geo.spec).unwrap();
                 let mut runs = (0..2).map(|_| {
                     let t0 = std::time::Instant::now();
-                    let rows = encoder.tower_rows(session, &vit, &im).unwrap();
+                    let rows = encoder.tower_rows(session, &vit, &[&im], &|| Ok(())).unwrap().remove(0);
                     let (all, Share::Tower { patch, .. }) = (t0.elapsed(), &encoder.share) else { panic!("no tower") };
                     let t0 = std::time::Instant::now();
                     encoder.patches(patch, &im).unwrap();
@@ -583,6 +644,16 @@ mod tests {
                 eprintln!("{}: {} soft tokens, cosine mean {:.6} lowest {:.6}", file.display(), im.n_tokens(), c[0], c[1]);
                 std::fs::write(file.with_extension("got.bf16"), got.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
                 worst = worst.min(c[0]);
+                alone.push((im, first));
+            }
+            // small ones that share runs, in both orders, have the rows they have alone
+            for _ in 0..2 {
+                alone.reverse();
+                let of: Vec<&PreparedImage> = alone.iter().flat_map(|(im, _)| [im; 3]).collect();
+                let t0 = std::time::Instant::now();
+                let rows = encoder.tower_rows(session, &vit, &of, &|| Ok(())).unwrap();
+                eprintln!("{} images together in {:.1} ms", of.len(), t0.elapsed().as_secs_f64() * 1e3);
+                assert!(rows.iter().zip(alone.iter().flat_map(|(_, rows)| [rows; 3])).all(|(got, want)| got == want), "an image's rows depend on what shares its run");
             }
             vit.release(session);
         });

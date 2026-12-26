@@ -122,27 +122,27 @@ fn both_parities_cover_every_decode_operation_and_route() -> Result<()> {
             }
             assert_eq!(
                 (after.len(), wds),
-                [(755, 708), (745, 705), (67, 64)][group]
+                [(710, 708), (700, 705), (67, 64)][group]
             );
             assert_eq!(start.is_some(), group != GROUPS);
             if let Some(start) = start {
                 assert!(start + 4 * u64::from(wds) <= route.address() + ROUTE_SPACE);
             }
         }
-        assert_eq!(ops, [667, 90, 690, 80, 40]);
+        assert_eq!(ops, [667, 90, 600, 80, 40]);
     }
     Ok(())
 }
 
 #[test]
-fn all_26_pinned_programs_are_present() -> Result<()> {
+fn all_23_pinned_programs_are_present() -> Result<()> {
     let (plan, _) = DecodePlan::resident(&spec_35b())?;
     let mut names = std::collections::BTreeSet::new();
     for name in plan.other_ops.keys().filter(|n| n.as_str() != "concat") {
         let p = contract(name).ok_or_else(|| format!("missing {name}"))?;
         assert!(names.insert(p.file));
     }
-    assert_eq!(names.len(), 26);
+    assert_eq!(names.len(), 23);
     Ok(())
 }
 
@@ -184,10 +184,10 @@ fn token_program_joins_both_bodies_and_the_head_in_order() -> Result<()> {
         assert!(planes.iter().all(|p| p.bytes() == 64 && route.contains(*p)));
         assert!(planes.windows(2).all(|p| !p[0].overlaps(p[1])));
         assert!(observer_planes(route, &whole[..10]).is_err());
-        assert_eq!(whole.len(), 1567);
+        assert_eq!(whole.len(), 1477);
         assert_eq!(whole.iter().map(kind).collect::<Vec<_>>(), parts);
         let body = graph.lower_span(0, GROUPS, odd, route)?;
-        assert_eq!(body.len(), 1500);
+        assert_eq!(body.len(), 1410);
         // The route cursor continues through the second body.
         let mut wds = 0;
         for w in &whole {

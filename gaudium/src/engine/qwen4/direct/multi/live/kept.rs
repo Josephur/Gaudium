@@ -9,11 +9,12 @@
 //!   what an earlier request wrote there instead of zeros; the readers mask them as they mask
 //!   the rows a rejected draft leaves behind the cursor (causal attention, and the indexer's
 //!   complete blocks below the cursor only).
-//! - **Everything else a request reset clears is kept**: the chunk state of the recurrence, both
-//!   copies of the convolution states, the checkpoints and the step inputs before the gathers, the
-//!   token lines, and the drafter's context rings, block state, activations and residual taps. A
-//!   resume restores all of it and clears nothing; on the host the cursor, the state copy in use
-//!   and the PLE context come back with it.
+//! - **Of the recurrence a position keeps what the next step reads**: the lane is settled first
+//!   ([`settle::ahead`]: even, at slot 0), and that step reads the first row of the convolution states of
+//!   side 0 and the state in front of its chunk ([`Layout::committed_state`]). The rings and checkpoints
+//!   behind them are written before they are read, so they stay out: they are nine tenths of the state.
+//!   The step inputs before the gathers, the token lines and all that the drafter keeps go with it. A
+//!   resume clears nothing; on the host the cursor and the PLE context come back.
 //! - **The state at a position does not depend on the blocks that led there.** The recurrence groups
 //!   its sums by the position in the prompt alone, so blocks of any size leave the same bits, and a
 //!   request may go on from a position that its cold read would cross inside a wide block. The prompt
@@ -30,7 +31,7 @@ use super::*;
 use crate::engine::{
     direct_host::{self, SavedRows},
     direct_files::{self, Contents, Disk},
-    direct_prefix::{self, Linear, Rows, Snapshots},
+    direct_prefix::{self, Partly, Rows, Snapshots},
     insight::direct::InPlace,
     qwen4::{direct::planner::{Layout, RING}, KV_CHUNK},
     qwen3::{park_tier::{ParkPlan, ParkReport}, prefix_cache::{ImageId, Plan, PrefixCache, PrefixStats, Reuse}},
@@ -38,12 +39,11 @@ use crate::engine::{
 
 /// Bytes of one kept position of a load whose target state is laid out as `layout`, with
 /// `draft` bytes of drafter state (0: a DFusion seed).
-// TODO(rusty-bends-overhaul): a kept position holds every byte a request reset clears except
-// the append-only K/V and indexer rows, and nothing else.
+// TODO(rusty-bends-overhaul): a kept position holds every byte that a step behind a settled lane reads
+// before it is written, except the append-only K/V and indexer rows.
 pub(super) fn slot_bytes(layout: &Layout, ids: u64, draft: u64) -> Result<u64> {
-    let state = target_state(layout)?;
+    let state = target_state(layout)?.iter().try_fold(0u64, |sum, s| sum.checked_add(s.1)).ok_or("Direct prefix state overflow")?;
     state
-        .1
         .checked_add(ids)
         .and_then(|n| n.checked_add(draft))
         .and_then(|n| n.checked_add(RECORD as u64))
@@ -51,21 +51,28 @@ pub(super) fn slot_bytes(layout: &Layout, ids: u64, draft: u64) -> Result<u64> {
         .ok_or_else(|| "invalid Direct block verifier prefix slot".into())
 }
 
-/// `(offset, bytes)` of the target's state past its append-only rows: the recurrent pairs, the
-/// replay checkpoints and the step inputs before the gathers.
-fn target_state(layout: &Layout) -> Result<(u64, u64)> {
+/// `(offset, bytes)` of what a settled lane's next step reads of the target's state past its append-only
+/// rows, on a multiple of [`SAVED_GRID`]: the recurrence, whose next chunk is an even one, and the step
+/// inputs before the gathers.
+fn target_state(layout: &Layout) -> Result<Vec<(u64, u64)>> {
     let start = layout.weights.checked_add(layout.kv).ok_or("Direct prefix state overflow")?;
-    if layout.weights == 0 || layout.kv == 0 || start >= layout.gather_offset || !start.is_multiple_of(CACHE_LINE) {
+    let inputs = start.checked_add(layout.recurrent).ok_or("Direct prefix state overflow")?;
+    if layout.weights == 0 || layout.kv == 0 || layout.recurrent == 0 || inputs >= layout.gather_offset || !start.is_multiple_of(CACHE_LINE) {
         return Err("invalid Direct block verifier state boundary".into());
     }
-    Ok((start, layout.gather_offset - start))
+    let mut out: Vec<(u64, u64)> = layout.committed_state(false, 0).into_iter().map(|(at, bytes)| (at[0], bytes)).collect();
+    if out.is_empty() || out.iter().any(|&(at, bytes)| at < start || at + bytes > inputs) {
+        return Err("a recurrent state outside its part of the layout".into());
+    }
+    out.push((inputs, layout.gather_offset - inputs));
+    Ok(out)
 }
 
 /// The live state a kept position copies, in copy order: the target's, the token lines, the
 /// drafter's (`draft`) and the lane's `record`.
 pub(super) fn live(model: Span, ids: Span, layout: &Layout, draft: &[Span], record: Span) -> Result<Vec<Span>> {
-    let (offset, bytes) = target_state(layout)?;
-    let mut spans = vec![model.subspan(offset, bytes)?, ids];
+    let mut spans = target_state(layout)?.into_iter().map(|(at, n)| Ok(model.subspan(at, n)?)).collect::<Result<Vec<_>>>()?;
+    spans.push(ids);
     spans.extend_from_slice(draft);
     spans.push(record);
     Ok(spans)
@@ -234,10 +241,11 @@ pub(super) fn grid(widths: impl Iterator<Item = u64>, saved: bool) -> u64 {
     if saved { SAVED_GRID } else { widths.max().unwrap_or(8).min(RING) }
 }
 
-/// The table of a load with these prompt widths: positions on the [`grid`], those well behind the
-/// prompt's end on whole blocks of the widest width.
-pub(super) fn table(widths: &[u64], saved: bool, slots: u64, slot_bytes: u64) -> PrefixCache {
-    let tile = grid(widths.iter().copied(), saved);
+/// The table of a load with these prompt widths: positions on [`SAVED_GRID`], where the next chunk of the
+/// recurrence is an even one ([`target_state`]), those well behind the prompt's end on whole blocks of the
+/// widest width.
+pub(super) fn table(widths: &[u64], slots: u64, slot_bytes: u64) -> PrefixCache {
+    let tile = SAVED_GRID;
     let wide = widths.iter().max().map_or(1, |w| (w / tile).max(1));
     PrefixCache::new(tile, slots, slot_bytes, true, 0).keep_behind_images().wide_blocks(wide)
 }
@@ -278,12 +286,13 @@ impl Kept {
             return Err("a kept position without its lane".into());
         }
         let bytes = direct_prefix::slot_bytes(live);
-        let table = table(widths, direct_host::asked(), slots, bytes);
+        let table = table(widths, slots, bytes);
         let table_rows = table.tile();
         let lease = s.lease;
         let free = s.s.free_command_pages();
         let plan = parked.plan(&rows, table.tile(), bytes, slots)?;
-        let mut snaps = Snapshots::prepare(s.s, table, &Linear(live), &|| lease.before_program())?;
+        let state = Partly { live, within: s.buf.model.span() };
+        let mut snaps = Snapshots::prepare(s.s, table, &state, &|| lease.before_program())?;
         eprintln!(
             "[gaudium] Qwen4 Direct prefix cache: {} kept position(s) of {:.2} GiB, {} command pages ({} free)",
             snaps.stats().map_or(0, |t| t.slots),
@@ -293,7 +302,7 @@ impl Kept {
         );
         // (last: a kept position goes before a parking slot where the command space is short)
         if let Some(plan) = plan {
-            snaps = snaps.with_parking(s.s, rows, &Linear(live), plan, &|| lease.before_program())?;
+            snaps = snaps.with_parking(s.s, rows, &state, plan, &|| lease.before_program())?;
         }
         let reach = widths.iter().copied().max().unwrap_or(0).max(table_rows);
         let snaps = snaps.with_host(s.s, saved, areas, &|| lease.verify())?.saving_behind(reach);
@@ -312,9 +321,13 @@ impl Kept {
         self.snaps.before_step(s.s, row as u64, &|| lease.verify())
     }
 
-    /// The live state's record says `lane` from now on.
-    fn stamp(&self, s: &mut Session<'_, '_>, lane: &Lane) -> Result<()> {
+    /// The live state is that of `lane`, settled, and its record says so.
+    // TODO(rusty-bends-overhaul): no position is saved of a lane that is not even at slot 0.
+    fn stamp(&self, s: &mut Session<'_, '_>, lane: &mut Lane) -> Result<()> {
         s.lease.verify()?;
+        if !lane.settled() {
+            settle::ahead(s.s, s.buf.model, &s.pairs[0].plan.layout, lane)?;
+        }
         let at = self.lane.ok_or("a kept position without its lane")?;
         Ok(s.s.upload_range(at, 0, &record(lane))?)
     }
@@ -387,7 +400,7 @@ impl Kept {
 
     /// A prompt block drained the rows from `from` to the lane's cursor: keep the state there if
     /// the plan asks for it and the block is `eligible` (`request::keeps_position`).
-    pub(super) fn drained(&mut self, s: &mut Session<'_, '_>, plan: &Plan, from: usize, lane: &Lane, eligible: bool) -> Result<()> {
+    pub(super) fn drained(&mut self, s: &mut Session<'_, '_>, plan: &Plan, from: usize, lane: &mut Lane, eligible: bool) -> Result<()> {
         let lease = s.lease;
         let keeps = eligible && direct_prefix::block_captures(plan, self.tile() as u64, from as u64, lane.pos as u64, true).0.is_some();
         if keeps {
@@ -399,7 +412,7 @@ impl Kept {
     /// The prompt pass was cancelled with the rows up to the lane's cursor drained; `consistent`:
     /// the device state is the one a cold read reaches there (the last block was eligible, or
     /// the pass has run no block).
-    pub(super) fn stopped(&mut self, s: &mut Session<'_, '_>, prompt: &[i32], images: &[ImageId], lane: &Lane, consistent: bool) -> Result<()> {
+    pub(super) fn stopped(&mut self, s: &mut Session<'_, '_>, prompt: &[i32], images: &[ImageId], lane: &mut Lane, consistent: bool) -> Result<()> {
         let lease = s.lease;
         if consistent && self.enabled() {
             self.stamp(s, lane)?;
@@ -447,7 +460,7 @@ mod tests {
             // with host memory: whole blocks of the V permutation, which every width fits too
             let saved = grid(widths.iter().copied(), true);
             assert!(saved == 128 && widths.iter().all(|&w| saved.is_multiple_of(w) || w.is_multiple_of(saved)));
-            assert_eq!(table(widths, true, 3, 77).tile(), 128);
+            assert_eq!(table(widths, 3, 77).tile(), 128);
             assert!(widths.iter().all(|&w: &u64| tile.is_multiple_of(w) || w.is_multiple_of(tile)));
             let mut t = PrefixCache::new(tile, 3, 77, true, 0);
             let s = t.stats();
@@ -493,10 +506,8 @@ mod tests {
         }
     }
 
-    // A position on the grid may end an 8-row block, which does not settle its lane. On a grid of 64 rows it is on side 0 of the state pairs all the same (a tile that
-    // settles ends on a multiple of 32, an even number of blocks before); on a load with 8-row
-    // blocks alone it is on either side. The record brings all of it back, so the next step reads
-    // the same side and slot as without the detour, and the file holds both sides.
+    // A step may end an 8-row block, which does not settle its lane, on either side of the state pairs. The
+    // record brings its side and slot back. (A position is saved of a settled lane only: [`Kept::stamp`].)
     #[test]
     fn a_lane_behind_an_unsettled_block_goes_through_its_record_whole() {
         let json = crate::json::parse_json(r#"{"ple_layer_ids":[1],"vocab_size":1000,"eos_token_id":7}"#).unwrap();
@@ -535,11 +546,6 @@ mod tests {
             }
         }
         assert!(sides[0] > 0 && sides[1] > 0, "{sides:?}");
-        let l = RowsPlan::build_replay_ctx(&spec_35b(), 64, 8192).unwrap().layout;
-        let (at, bytes) = target_state(&l).unwrap();
-        for (side, n) in l.sides().unwrap() {
-            assert!(n > 0 && side >= at && side + n <= at + bytes);
-        }
     }
 
     // The rows of a file are K, V and the indexer's rows of every attention layer, and a file of
@@ -609,11 +615,11 @@ mod tests {
         assert_ne!(key(0), key(16_384));
     }
 
-    // A kept position holds the target's state past its rows (both copies of the recurrent
-    // state, the replay checkpoints and the step inputs before the gathers), the token lines and
-    // the drafter's state; the weights, the K/V and indexer rows and the gathers stay out.
+    // A kept position holds what the next step of a settled lane reads of the recurrent state, the step
+    // inputs before the gathers, the token lines and the drafter's state; the weights, the K/V and indexer
+    // rows, the rings and checkpoints behind the state and the gathers stay out.
     #[test]
-    fn a_kept_position_holds_the_state_past_the_rows_and_nothing_else() {
+    fn a_kept_position_holds_what_the_next_step_reads_past_the_rows() {
         let spec = spec_35b();
         // (context, widest prompt block): 4,096 positions run 64-row blocks, longer ones 8
         for (ctx, widest) in [(4096, RING), (262_144, 8)] {
@@ -621,23 +627,39 @@ mod tests {
             let l = &plan.layout;
             let ids = line_bytes(RING);
             let draft = [13_107_968, 19_961_856, 1_310_720];
-            let state = 701_595_776 + 497_792 + RECORD as u64;
             assert_eq!(l.recurrent, 701_595_776);
+            let recurrence: u64 = l.committed_state(false, 0).iter().map(|s| s.1).sum();
+            assert!(recurrence > 0 && recurrence * 9 < l.recurrent, "{recurrence}");
+            let state = recurrence + 497_792 + RECORD as u64;
             let bytes = slot_bytes(l, ids, draft.iter().sum()).unwrap();
             assert_eq!(bytes, state + ids + draft.iter().sum::<u64>());
-            let mut arena = Arena::hbm(0x1001_6000_0000_0000, l.bytes() + (64 << 20)).unwrap();
+            let mut arena = Arena::hbm(0x1001_6000_0000_0000, l.bytes() + plan.scratch_bytes + (64 << 20)).unwrap();
             let model = arena.persistent(l.bytes(), CACHE_LINE).unwrap();
             let lines = arena.persistent(ids, CACHE_LINE).unwrap();
             let lane = arena.persistent(RECORD as u64, CACHE_LINE).unwrap();
             let drafter = draft.map(|n| arena.persistent(n, CACHE_LINE).unwrap());
             let spans = live(model, lines, l, &drafter, lane).unwrap();
             assert_eq!(direct_prefix::slot_bytes(&spans), bytes);
-            let target = spans[0];
-            assert_eq!(target.address(), model.address() + l.weights + l.kv);
-            assert_eq!(target.address() + target.bytes(), model.address() + l.gather_offset);
-            let rows = model.subspan(l.weights, l.kv).unwrap();
-            assert!(!target.overlaps(rows) && !target.overlaps(model.subspan(0, l.weights).unwrap()));
-            assert_eq!(&spans[1..], &[[lines].as_slice(), &drafter, &[lane]].concat()[..]);
+            let (target, others) = spans.split_at(spans.len() - 5);
+            assert_eq!(others, &[[lines].as_slice(), &drafter, &[lane]].concat()[..]);
+            let past = model.subspan(l.weights + l.kv, l.gather_offset - l.weights - l.kv).unwrap();
+            let inside = |s: &Span| s.address() >= past.address() && s.address() + s.bytes() <= past.address() + past.bytes();
+            assert!(target.iter().all(inside));
+            assert!(target.iter().enumerate().all(|(i, a)| target[..i].iter().all(|b| !a.overlaps(*b))));
+            // what a step of either kind reads at slot 0 of side 0, layer by layer
+            let scratch = arena.persistent(plan.scratch_bytes, CACHE_LINE).unwrap();
+            let step = plan.bind(model, scratch).unwrap();
+            let mut read = 0;
+            for layer in 0..40 {
+                for (name, parts) in [("cs_in", RING), ("ps_in", RING), ("gs", 2)] {
+                    let Ok(all) = step.tensor(&format!("L{layer}_{name}"), false) else { continue };
+                    let first = all.subspan(0, all.bytes() / parts).unwrap();
+                    assert!(target.contains(&first), "L{layer}_{name}");
+                    read += 1;
+                }
+            }
+            // (the last one is the step inputs)
+            assert_eq!(read + 1, target.len());
         }
         // At 1,048,576 positions, where the rest of the plan nearly fills the card, the
         // count gives way to the context with the sizes the plan gives a position.
@@ -657,6 +679,9 @@ mod tests {
         assert!(slot_bytes(&l, 128, 0).is_err());
         let mut l = plan.layout.clone();
         l.kv = 0;
+        assert!(slot_bytes(&l, 128, 0).is_err());
+        let mut l = plan.layout.clone();
+        l.recurrent = 0;
         assert!(slot_bytes(&l, 128, 0).is_err());
         assert!(slot_bytes(&plan.layout, 0, 0).is_err());
     }

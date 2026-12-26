@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::qwen4::direct::replay::tests::stages_apart;
 use crate::engine::qwen4::{
     direct::planner::{RowsPlan, TWO_SLOT_RING},
     tests::spec_35b,
@@ -426,15 +427,12 @@ fn parity_flip_cross_width_and_k0_handoff_endpoints_match_exactly() {
     for reader in both {
         for writer in both {
             let w_rows = writer.step().slot_rows();
-            let written: BTreeMap<_, _> = writer
-                .plan()
-                .graph
-                .node_io_views()
+            let written: BTreeMap<_, _> = stages_apart(&writer.plan().graph)
                 .into_iter()
                 .map(|n| (n.name, n))
                 .collect();
             let mut checked_pairs = 0usize;
-            for r in reader.plan().graph.node_io_views() {
+            for r in stages_apart(&reader.plan().graph) {
                 let Some((slot, _)) = crate::core::lanes::slot_bound(r.name) else {
                     continue;
                 };
@@ -549,8 +547,7 @@ enum Stage {
 }
 
 fn slot_stages<'a>(plan: &'a RowsPlan, slot: usize) -> Vec<(Stage, NodeIoView<'a>)> {
-    plan.graph
-        .node_io_views()
+    stages_apart(&plan.graph)
         .into_iter()
         .filter_map(|n| {
             let (s, _) = crate::core::lanes::slot_bound(n.name)?;

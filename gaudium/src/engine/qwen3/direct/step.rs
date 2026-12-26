@@ -25,7 +25,7 @@ use super::{
     sides, Result,
 };
 use super::{geometry::Geometry, CastShape, DRAFT_PREFIX};
-use crate::engine::{direct_fp8, direct_gdn, direct_pages::joint};
+use crate::engine::{direct_fp8, direct_gdn::{self, graph::{GDN_ONE, GDN_ONE_FP8, GDN_ONE_SIDES, GDN_ONE_SIDES_FP8}}, direct_pages::joint};
 use crate::synapse::{
     ffi::SynDataType as Ty,
     graph::{GraphBuilder, NodeId, NodeIoView, TensorId, TensorView},
@@ -48,12 +48,13 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
-use windows::{Bank, Destination, Member};
+use crate::engine::direct_windows::{Order, Stager, Windows};
+use windows::cast_text;
 
 pub(super) struct Library {
     pub(super) texts: Texts,
-    visits: Vec<Vec<(Member, u32)>>,
-    bank: Bank,
+    order: Order,
+    windows: Windows,
     casts: BTreeMap<u32, (Plan, Vec<u8>)>,
     routes: experts::Routes,
 }
@@ -65,8 +66,8 @@ impl Library {
     pub(super) fn new() -> Self {
         Self {
             texts: Texts::new(),
-            visits: vec![],
-            bank: Bank::default(),
+            order: Order::default(),
+            windows: Windows::default(),
             casts: BTreeMap::new(),
             routes: experts::Routes::default(),
         }
@@ -88,9 +89,9 @@ impl Library {
         &mut self,
         lower: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
-        let n = self.visits.len();
+        let n = self.order.programs();
         let result = lower(self);
-        self.visits.truncate(n);
+        self.order.keep(n);
         result
     }
     pub(super) fn cast(&mut self, lanes: u32) -> Result<()> {
@@ -100,25 +101,12 @@ impl Library {
         Ok(())
     }
     pub(super) fn stage(&mut self, s: &mut DagSession) -> Result<Ready<'_>> {
-        self.bank = self.pack_windows()?;
-        let mut staged = BTreeMap::new();
-        let mut register = |slot: Destination, k: &Authenticated<'_>| -> Result<StagedKernel> {
-            if let Some(&h) = staged.get(&slot) {
-                return Ok(h);
-            }
-            let h = s.stage_kernel(k)?;
-            staged.insert(slot, h);
-            Ok(h)
-        };
-        let texts = self.texts.stage(|text, k| {
-            let (slot, k) = self.bank.resolve(Member::Elf(text), k)?;
-            Ok((register(slot, &k)?, k))
-        })?;
+        self.windows = self.pack_windows()?;
+        let mut stager = Stager::new(&self.windows);
+        let texts = self.texts.stage(|text, k| stager.stage(s, text, k))?;
         let mut casts = BTreeMap::new();
         for (&lanes, (p, code)) in &self.casts {
-            let original = p.authenticate(Kernel::binary(code)?)?;
-            let (slot, k) = self.bank.resolve(Member::Cast(lanes), original)?;
-            let h = register(slot, &k)?;
+            let (h, k) = stager.stage(s, cast_text(code), p.authenticate(Kernel::binary(code)?)?)?;
             casts.insert(lanes, (k, h));
         }
         Ok(Ready { texts, casts })
@@ -172,6 +160,23 @@ impl Call {
         match self {
             Self::Routed(_, n) | Self::Waiting(n) => *n,
             _ => 0,
+        }
+    }
+    fn label(&self, texts: &Bound<'_>) -> String {
+        match self {
+            Self::Project(op) => {
+                let kind = match op {
+                    Operation::DenseF32(_) => "dense",
+                    Operation::Gemm(_) => "gemm",
+                    Operation::Fp32(_) => "fp32",
+                    _ => "other",
+                };
+                format!("{kind} of {} tiles", self.tiles())
+            }
+            Self::Cast(lanes, ..) => format!("cast{lanes}"),
+            Self::Kernel(slot, _) => texts.programs[*slot].file.trim_end_matches(".o").trim_end_matches("_gaudi2").into(),
+            Self::Expert(slot, ..) => texts.pinned_files[*slot].trim_end_matches(".o").trim_end_matches("_gaudi2").into(),
+            Self::Routed(_, n) | Self::Waiting(n) => format!("routed{n}"),
         }
     }
     /// Descriptors with their own addresses.
@@ -411,7 +416,7 @@ impl Lower<'_> {
         let ops = half
             .for_location(
                 [a.subspan(h * rows_in, rows_in)?, b, raw.subspan(h * rows_out, rows_out)?],
-                self.v.attention,
+                self.v.keys(),
                 input,
             )
             .map_err(|e| format!("{half:?} half {h}: {e}"))?;
@@ -569,12 +574,34 @@ impl Lower<'_> {
     // TODO(rusty-bends-overhaul): the page is private to the tile while it runs: it writes every
     // key the tile's scores read, so no key of an earlier text is ever read.
     fn packed_prep(&mut self, guid: &str, mut args: Vec<Arg<'_>>) -> Result<()> {
-        let keys = self.v.attention.width();
+        let keys = self.v.keys();
         if guid != "gaudium_attn128_prep" || self.v.layout.kv8() || self.v.t > keys || args.len() != 11 || args[7].name != "cursor" {
             return Err(format!("no packed form of {guid} for {} rows", self.v.t).into());
         }
         args[7] = self.pack_input(PACK_POS, 1)?;
         self.kernel("gaudium_attn128_prep_pack", &[keys], &args)
+    }
+    /// The probabilities of a tile of packed texts, by one launch for every two K/V heads: those of
+    /// the first heads run while the matrix engines still score the last ones.
+    // TODO(rusty-bends-overhaul): the launches cover every K/V head once, each with its own part of
+    // the scores, the probabilities and the statistics.
+    fn packed_softmax(&mut self, params: &[u32], args: &[Arg<'_>]) -> Result<()> {
+        let heads = args[0].dims[2];
+        let launches = if heads.is_multiple_of(2) { heads / 2 } else { 1 };
+        for i in 0..launches {
+            let mut own = vec![];
+            for a in args {
+                let mut part = Arg { elem: a.elem, dims: a.dims.clone(), span: a.span, name: a.name };
+                if a.name != PACK_BOUNDS {
+                    *part.dims.last_mut().ok_or("an operand without heads")? /= launches;
+                    let bytes = a.span.bytes() / u64::from(launches);
+                    part.span = a.span.subspan(u64::from(i) * bytes, bytes)?;
+                }
+                own.push(part);
+            }
+            self.kernel("gaudium_attn_softmax_pack", params, &own)?;
+        }
+        Ok(())
     }
     fn ordinary(&mut self, n: &NodeIoView<'_>, params: &[u32]) -> Result<()> {
         let mut args = vec![];
@@ -631,8 +658,8 @@ impl Lower<'_> {
             return if packed { self.packed_prep(n.guid, args) } else { self.front(n.name, args) };
         }
         self.split.view(n, &mut args, self.v.t)?;
-        if n.guid == "gaudium_gdn_prep" && self.v.whole.is_some() {
-            return self.either_side(n.name, params, args);
+        if matches!(n.guid, "gaudium_gdn_prep" | GDN_ONE | GDN_ONE_FP8) && self.v.whole.is_some() {
+            return self.either_side(n, params, args);
         }
         // The target input norm consumes the pre-rounded coefficient (an offset weight) or the
         // weight itself. Drafter RMS norms consume their original, unbiased weights.
@@ -661,7 +688,7 @@ impl Lower<'_> {
         if self.v.attention != super::commands::Attention::Full
             && n.guid == "gaudium_attn_softmax_chunk"
         {
-            let width = self.v.attention.width();
+            let width = self.v.keys();
             for i in [0, 2] {
                 let a = &mut args[i];
                 if a.dims[0] != 4096 || u64::from(a.dims[2]) != self.v.layout.geom.kv_heads {
@@ -675,7 +702,7 @@ impl Lower<'_> {
             if packed {
                 // the rows each row attends to, in place of the cursor all of them count from
                 args[1] = self.pack_input(PACK_BOUNDS, 2)?;
-                return self.kernel("gaudium_attn_softmax_pack", params, &args);
+                return self.packed_softmax(params, &args);
             }
         }
         // Activation steering hook (strict SSA: zero extra ops when steer_layer is None):
@@ -729,26 +756,36 @@ impl Lower<'_> {
     /// side written. The step is then the same program in either direction.
     // TODO(rusty-bends-overhaul): the operand is exactly the side the step would read and the one it
     // would write, and no other call of the program has a byte of it.
-    fn either_side(&mut self, name: &str, params: &[u32], args: Vec<Arg<'_>>) -> Result<()> {
+    fn either_side(&mut self, n: &NodeIoView<'_>, params: &[u32], mut args: Vec<Arg<'_>>) -> Result<()> {
+        let name = n.name;
         let layer = super::layout::layer(name).ok_or("a convolution without a layer")?;
         let (both, rows) = sides::span(self.v.layout, self.v.slab, layer)?;
-        let Ok([z, conv, from, _, _, q, k, v, last, each]) = <[Arg<'_>; 10]>::try_from(args) else {
-            return Err(format!("invalid operands of {name}").into());
-        };
-        // (without a bias; one row keeps its state behind the last row, a drafted step behind each)
-        let to = match (self.v.t, params) {
-            (1, [0]) => last,
-            (8 | 16, [18]) => each,
+        // (without a bias; one row keeps its state behind the last row, in the launch of its whole layer, a drafted step
+        // behind each)
+        let to = match (n.guid, self.v.t, params, args.len()) {
+            (GDN_ONE | GDN_ONE_FP8, 1, [], len @ (15 | 16)) => len - 5,
+            ("gaudium_gdn_prep", 8 | 16, [18], 10) => 9,
             _ => return Err(format!("no whole step has the convolution {name} {params:?}").into()),
         };
+        let (from, to) = (&args[2], &args[to]);
         let side = both.bytes() / 2;
         let at = |second: bool| both.address() + u64::from(second) * side;
         if from.span.address() != at(self.v.odd) || to.span.address() != at(!self.v.odd) || from.span.bytes().max(to.span.bytes()) > side {
             return Err(format!("{name} is not between the sides of its layer").into());
         }
         let word = Arg { elem: Operand::Input(Element::I32), dims: vec![1], span: self.v.part(sides::KEPT_ROW, 4)?, name: sides::KEPT_ROW };
-        let kept = Arg { elem: Operand::Output(Element::F32), dims: vec![conv.dims[0], 3, 2 * rows], span: both, name: "cs" };
-        self.kernel("gaudium_gdn_prep_sides", &[], &[z, conv, word, q, k, v, kept])
+        let kept = Arg { elem: Operand::Output(Element::F32), dims: vec![args[1].dims[0], 3, 2 * rows], span: both, name: "cs" };
+        let guid = match n.guid { GDN_ONE => GDN_ONE_SIDES, GDN_ONE_FP8 => GDN_ONE_SIDES_FP8, _ => "gaudium_gdn_prep_sides" };
+        if self.v.t == 1 {
+            let at = args.len() - 5;
+            args[at] = kept;
+            args.splice(2..4, [word]);
+            return self.kernel(guid, &[], &args);
+        }
+        let Ok([z, conv, _, _, _, q, k, v, _, _]) = <[Arg<'_>; 10]>::try_from(args) else {
+            return Err(format!("invalid operands of {name}").into());
+        };
+        self.kernel(guid, &[], &[z, conv, word, q, k, v, kept])
     }
     /// The front end of a target layer's attention over K/V rows that hold every head: the queries of
     /// the tile's products, in the numbers and the unit of the load's attention, and the keys and
@@ -844,7 +881,7 @@ impl Lower<'_> {
             let all = first..self.calls.len();
             return Ok([all.clone(), all.clone(), all.clone(), all]);
         }
-        let keys = self.v.attention.width();
+        let keys = self.v.keys();
         let [m, heads] = [m, kv].map(|n| n as u32);
         let all = kv * u64::from(m);
         let q = self.v.tensor(q)?.subspan(0, all * width * a.numbers.query().bytes())?;
@@ -1123,8 +1160,8 @@ impl Lower<'_> {
                 Input::Hbm
             };
             // (a drafter's attention reads its own caches whole)
-            let view = if super::layout::layer(n.name).is_some() { self.v.attention } else { super::commands::Attention::Full };
-            d.for_location([a, b, raw], view, input)
+            let keys = if super::layout::layer(n.name).is_some() { self.v.keys() } else { super::product::ALL };
+            d.for_location([a, b, raw], keys, input)
                 .map_err(|e| format!("{d:?}: {e}"))?
         };
         self.calls.extend(ops.into_iter().map(Call::Project));
@@ -1236,6 +1273,8 @@ pub(super) struct Compiled {
     pub pass: Option<crate::engine::direct_experts::Pass>,
     pub page: Option<usize>,
     pub name: String,
+    /// The names of its operations, when steps are to be timed.
+    pub names: Vec<String>,
 }
 impl Compiled {
     /// Whether a run completed every descriptor of the program, the routed ones by their words.
@@ -1406,6 +1445,14 @@ impl Section {
             .map_err(|e| format!("edges: {e}"))?;
         self.order.apply(b, inferred, &self.reuse)
     }
+    // What each call is, in the order of the program (but for the calls a list schedule moves).
+    fn labels(&self, texts: &Bound<'_>) -> Result<Vec<String>> {
+        let mut out = vec![String::new(); self.len()];
+        for (call, to) in self.calls.iter().zip(self.order.inverse(self.len())?) {
+            out[to] = call.label(texts);
+        }
+        Ok(out)
+    }
     // List estimates following the calls through the gate order.
     fn gated_times(&self) -> Result<Vec<u32>> {
         let dest = self.order.inverse(self.len())?;
@@ -1438,18 +1485,18 @@ impl Section {
     }
     pub(super) fn build(&self, s: &mut DagSession, lib: &Ready<'_>) -> Result<Compiled> {
         let prog = self.prepare(s, lib).map_err(|e| self.failed(e))?;
-        self.compiled(s, prog)
+        self.compiled(s, prog, lib)
     }
     /// The program, or `None` without command pages or a run table for it, which leaves the
     /// session as it was.
     pub(super) fn spare(&self, s: &mut DagSession, lib: &Ready<'_>) -> Result<Option<Compiled>> {
         match self.prepare(s, lib) {
-            Ok(prog) => self.compiled(s, prog).map(Some),
+            Ok(prog) => self.compiled(s, prog, lib).map(Some),
             Err(e) if e.downcast_ref() == Some(&PacketError::CommandSpace) || tables::full(&*e) => Ok(None),
             Err(e) => Err(self.failed(e)),
         }
     }
-    fn compiled(&self, s: &mut DagSession, prog: PreparedDag) -> Result<Compiled> {
+    fn compiled(&self, s: &mut DagSession, prog: PreparedDag, lib: &Ready<'_>) -> Result<Compiled> {
         let routes = s.has_compact_mme();
         s.verify_program(&prog)?;
         let windows = prog.window_increments();
@@ -1464,6 +1511,7 @@ impl Section {
             pass: self.pass,
             page: self.page(),
             name: self.name.clone(),
+            names: if crate::engine::direct_trace::step_prof() { self.labels(&lib.texts)? } else { vec![] },
         })
     }
 }
@@ -1475,13 +1523,13 @@ pub(super) fn lower(
     visual: bool,
 ) -> Result<Vec<Section>> {
     let nodes = g.node_io_views();
-    if v.packed && (v.t < 64 || v.pair || v.local.is_some() || v.attention != super::commands::Attention::Early || !v.layout.packs()) {
+    if v.packed && (v.t < 64 || v.pair || v.attention != super::commands::Attention::Early || !v.layout.packs()) {
         return Err("invalid program of packed texts".into());
     }
     if let Some(bank) = v.local {
         if (v.pair && v.t != 512)
             || !matches!(v.t,256|512)
-            || v.attention != super::commands::Attention::Full
+            || v.attention != super::commands::Attention::Full && !v.packed
             || !v.layout.long()
         {
             return Err("invalid SRAM program".into());
@@ -1676,14 +1724,15 @@ pub(super) fn lower(
         let start = l.calls.len();
         // TODO(rusty-bends-overhaul): the only read of the BF16 output
         // is the immediately following cast, using this layer's scalar.
-        if n.guid == "gaudium_gdn_post"
+        let one = n.guid == GDN_ONE;
+        if (one || n.guid == "gaudium_gdn_post")
             && matches!(v.t, 1 | 8 | 16)
             && nodes
                 .get(j + 1)
                 .is_some_and(|c| c.guid == "convert_to_fp8_bf16")
         {
             let cast = &nodes[j + 1];
-            let ([input, scale], [intermediate], [out]) = (
+            let ([input, scale], [state @ .., intermediate], [out]) = (
                 cast.inputs.as_slice(),
                 n.outputs.as_slice(),
                 cast.outputs.as_slice(),
@@ -1696,14 +1745,15 @@ pub(super) fn lower(
                 || element(g, input)? != Element::Bf16
                 || element(g, out)? != Element::Fp8_143
                 || g.node_attributes(NodeId(j + 1)) != [0; 4]
-                || params.as_slice() != [0]
+                || params.as_slice() != if one { &[][..] } else { &[0] }
+                || state.len() != if one { 4 } else { 0 }
             {
                 return Err(format!("unexpected gdn-post output {}", n.name).into());
             }
             let mut fused = n.clone();
-            fused.guid = "gaudium_gdn_post_fp8";
+            fused.guid = if one { GDN_ONE_FP8 } else { "gaudium_gdn_post_fp8" };
             fused.inputs.push(scale.clone());
-            fused.outputs = cast.outputs.clone();
+            fused.outputs = state.iter().chain(&cast.outputs).cloned().collect();
             l.ordinary(&fused, &params)?;
             if l.calls.len() != start + 1 {
                 return Err("gdn-post lowering".into());

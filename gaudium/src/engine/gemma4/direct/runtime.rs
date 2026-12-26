@@ -1518,13 +1518,21 @@ impl Resident {
         Ok(())
     }
 
-    /// The soft tokens of one image.
-    pub(super) fn encode_image(&mut self, im: &crate::vision::PreparedImage, lease: &Lease) -> Result<Vec<u16>> {
+    /// The soft tokens of every one of `images`.
+    pub(super) fn encode_images(&mut self, images: &[&crate::vision::PreparedImage], lease: &Lease) -> Result<Vec<Vec<u16>>> {
         let soft = self.layout.soft.ok_or("this load takes no images")?;
         let encoder = self.encoder.take().ok_or("this load takes no images")?;
-        let out = encoder.encode(self, &soft, im, lease);
+        let out = encoder.encode(self, &soft, images, lease);
         self.encoder = Some(encoder);
         out
+    }
+
+    /// The soft tokens of the first of `images`, as many as share their time on the card.
+    pub(super) fn encode_first(&mut self, images: &[std::sync::Arc<crate::vision::PreparedImage>], lease: &Lease) -> Result<Vec<Vec<u16>>> {
+        let soft = self.layout.soft.ok_or("this load takes no images")?;
+        let encoder = self.encoder.as_ref().ok_or("this load takes no images")?;
+        let first = encoder.first(self.vit.as_ref(), soft.size.rows() as usize, images)?;
+        self.encode_images(&images[..first].iter().map(|im| &**im).collect::<Vec<_>>(), lease)
     }
 
     /// The soft tokens of one clip; `eps` is its norm's.

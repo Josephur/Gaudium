@@ -1379,8 +1379,8 @@ mod tests {
         use crate::engine::direct_host::{Port, PortCopier};
         use crate::engine::qwen3::host_tier::Copier;
         impl Port for &mut Memory {
-            fn read(&mut self, dev: u64, bytes: u64, out: &mut Vec<u8>) -> std::result::Result<(), String> {
-                out.extend_from_slice(&self.0[(dev - BASE) as usize..][..bytes as usize]);
+            fn read(&mut self, dev: u64, bytes: u64, each: &mut dyn FnMut(&[u8])) -> std::result::Result<(), String> {
+                each(&self.0[(dev - BASE) as usize..][..bytes as usize]);
                 Ok(())
             }
             fn write(&mut self, _: u64, _: &[u8]) -> std::result::Result<(), String> {

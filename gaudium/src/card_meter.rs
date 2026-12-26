@@ -87,6 +87,14 @@ pub(crate) fn handles(pid: &str) -> std::io::Result<Vec<(RawFd, String)>> {
     Ok(fds.filter_map(|fd| Some((fd, target(pid, fd)?))).filter(|(_, t)| is_card(t)).collect())
 }
 
+/// The PCI address of the one card this process has open.
+pub(crate) fn this_card() -> Option<String> {
+    let found = handles("self").ok()?;
+    let [(_, name)] = found.as_slice() else { return None };
+    let device = std::fs::canonicalize(format!("/sys/class/accel/{}/device", name.rsplit('/').next()?)).ok()?;
+    Some(device.file_name()?.to_str()?.into())
+}
+
 /// What starts and reads counting units.
 pub(crate) trait Units {
     fn start(&self, unit: u32, events: &[u64]) -> Result<(), String>;

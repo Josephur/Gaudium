@@ -121,14 +121,7 @@ impl Settle {
         if !lane.odd || lane.slot >= lane.prev || lane.prev as u64 > RING {
             return Err("only an even tile of up to 64 rows settles behind a part of its rows".into());
         }
-        for c in layout.commits(lane.slot as u64)? {
-            for row in (0..c.rows).map(|r| r * c.pitch) {
-                let bytes = s.download_range(model, c.from + row, c.bytes)?;
-                s.upload_range(model, c.to + row, &bytes)?;
-            }
-        }
-        (lane.odd, lane.slot) = (false, 0);
-        Ok(())
+        ahead(s, model, layout, lane)
     }
 
     /// Turns an odd lane even, its slots as they are.
@@ -141,6 +134,35 @@ impl Settle {
         }
         Ok(())
     }
+}
+
+/// `(from, to, bytes)` of the convolution states of a lane at slot `slot` of side `odd`, up to 64 rows into
+/// its step, and where an even step at slot 0 reads them.
+// TODO(rusty-bends-overhaul): every convolution state once, from the side the lane reads, and no place that
+// is written is read later.
+fn ahead_of(layout: &Layout, odd: bool, slot: usize) -> Result<Vec<(u64, u64, u64)>> {
+    let mut out = Vec::new();
+    for c in layout.commits(slot as u64)? {
+        // (a row of side 0 lies as far behind the first one there)
+        let from = if odd { c.from } else { c.to + slot as u64 * c.bytes };
+        out.extend((0..c.rows).map(|r| r * c.pitch).map(|row| (from + row, c.to + row, c.bytes)));
+    }
+    Ok(out)
+}
+
+/// Settles a lane behind narrow blocks or a part of a tile: even, at slot 0. It has no program of its own;
+/// a few rows go through the host.
+// TODO(rusty-bends-overhaul): afterwards side 0 holds the state at the lane's cursor, as behind a full tile.
+pub(super) fn ahead(s: &mut DagSession, model: ResidentBuffer, layout: &Layout, lane: &mut Lane) -> Result<()> {
+    if lane.slot >= lane.prev || lane.prev as u64 > RING {
+        return Err("only a lane behind a step of up to 64 rows settles by itself".into());
+    }
+    for (from, to, bytes) in ahead_of(layout, lane.odd, lane.slot)? {
+        let row = s.download_range(model, from, bytes)?;
+        s.upload_range(model, to, &row)?;
+    }
+    (lane.odd, lane.slot) = (false, 0);
+    Ok(())
 }
 
 pub(in super::super) fn run(s: &mut DagSession, programs: &[PreparedDag]) -> Result<()> {
@@ -157,6 +179,27 @@ pub(in super::super) fn run(s: &mut DagSession, programs: &[PreparedDag]) -> Res
 mod tests {
     use super::*;
     use crate::engine::qwen4::{direct::planner::RING, tests::spec_35b};
+
+    /// A lane behind narrow blocks may be on either side and at any slot: its rows come from the side it
+    /// reads, go where an even step at slot 0 reads them, and are those a program would copy.
+    #[test]
+    fn a_lane_settles_from_either_side_and_slot() {
+        let layout = RowsPlan::build_replay_ctx(&spec_35b(), 64, 8192).unwrap().layout;
+        let [even, odd] = layout.sides().unwrap();
+        let state = layout.committed_state(false, 0);
+        for slot in [0, 7, 31, 63] {
+            let from_odd = ahead_of(&layout, true, slot).unwrap();
+            let from_even = ahead_of(&layout, false, slot).unwrap();
+            assert!(!from_odd.is_empty() && from_odd.len() == from_even.len());
+            for (&(a, to, n), &(b, to_too, n_too)) in from_odd.iter().zip(&from_even) {
+                assert_eq!((to, n, a - odd.0), (to_too, n_too, b - even.0));
+                assert_eq!(b, to + slot as u64 * n, "slot {slot} of the ring on side 0");
+                // the place is one of those a kept position copies
+                assert!(state.iter().any(|&(at, bytes)| (at[0], bytes) == (to, n)));
+            }
+        }
+        assert!(ahead_of(&layout, true, 64).is_err());
+    }
 
     /// The copies behind a tile, checked byte range by byte range against the tensors the step
     /// writes and the ones the next even step at slot 0 reads.

@@ -732,6 +732,8 @@ pub(super) struct LanePace {
     begun: Vec<Begun>,
     /// Milliseconds such steps may still lose where drafts are not known to pay (below zero: owed).
     purse: f64,
+    /// What the pace of lanes that run alone still gets of the time passed here, where there is one ([`Self::pair`]).
+    given: Option<f64>,
     /// The same as `each` over the last steps of all lanes and requests, and how many were timed. A request
     /// starts from it: its first drafts alone say little.
     usual: [(f64, u32); 2],
@@ -766,6 +768,13 @@ impl LanePace {
     /// What those steps may lose, in milliseconds: at once, and for each one that passes. (Of short replies
     /// they are a large part.)
     const PURSE: (f64, f64) = (85.0, 0.0225);
+    /// What they may owe beyond that, in milliseconds: the first `LOOK` steps of a request that runs alone, and its
+    /// later ones. The difference is kept for requests to come, so that each may show its first drafts, whatever
+    /// the ones before it lost.
+    const OWED: [f64; 2] = [60.0, 15.0];
+    const LOOK: u32 = 2;
+    /// The part of the second number of `PURSE` that shared steps leave to lanes alone ([`Self::pair`]).
+    const ALONE: f64 = 0.0075;
     /// How many steps of a request count as much as the hope that its drafts are all right, while half of the
     /// purse is there and below that. (With one, short replies whose drafts gain little use the purse up, and
     /// nothing is left for a good one behind them; with less, a good one whose first draft is refused is lost.)
@@ -774,7 +783,21 @@ impl LanePace {
     const USUAL: u32 = 32;
 
     pub(super) fn new(lanes: usize) -> Self {
-        Self { step: None, round: None, first: false, each: vec![[None; 2]; lanes], begun: vec![Begun::default(); lanes], purse: Self::PURSE.0, usual: [(0.0, 0), (1.0, 0)], spent: [0.0; 3], looked: [false; 3], waits: [(1.0, 0.0); 3], trial: (0, Way::Step, 0), tried: None }
+        Self { step: None, round: None, first: false, each: vec![[None; 2]; lanes], begun: vec![Begun::default(); lanes], purse: Self::PURSE.0, given: None, usual: [(0.0, 0), (1.0, 0)], spent: [0.0; 3], looked: [false; 3], waits: [(1.0, 0.0); 3], trial: (0, Way::Step, 0), tried: None }
+    }
+
+    /// Two of them, for an engine that times the steps of a lane alone apart: of shared steps, and of those.
+    /// Chats that start one after the other each run alone at first, for so short a time that it alone would never
+    /// pay for the drafts they look at in it.
+    pub(super) fn pair(lanes: usize) -> [Self; 2] {
+        [Self { given: Some(0.0), ..Self::new(lanes) }, Self::new(lanes)]
+    }
+
+    /// The time passed in shared steps counts for lanes alone too.
+    // TODO(rusty-bends-overhaul): what both get for a millisecond is no more than the second number of `PURSE`.
+    pub(super) fn share([shared, alone]: &mut [Self; 2]) {
+        let given = shared.given.as_mut().map_or(0.0, std::mem::take);
+        alone.purse = (alone.purse + given).min(Self::PURSE.0);
     }
 
     /// Lane `lane` takes another request, which drafts with one of `widths` (none: it does not).
@@ -860,7 +883,13 @@ impl LanePace {
         // (one that has begun and still looks good goes on, on credit: half of it would be lost for nothing)
         // TODO(rusty-bends-overhaul): a request takes FIRST steps at most for what its drafts might bring alone,
         // and all of them lose no more than the purse has held and that much credit.
-        let credit = if lanes.iter().any(|&lane| self.young(lane) && self.begun[lane].steps > 0) { Self::PURSE.0 } else { 0.0 };
+        // (a lane alone: its first drafts from what is kept for them, and less credit for the later ones)
+        let begun = lanes.iter().any(|&lane| self.young(lane) && self.begun[lane].steps > 0);
+        let credit = match lanes[..] {
+            [lane] if self.young(lane) => Self::OWED[usize::from(self.begun[lane].steps >= Self::LOOK)],
+            _ if begun => Self::PURSE.0,
+            _ => 0.0,
+        };
         let hoped = young.then(|| fastest(&times(&|lane| self.hoped(lane))));
         if let Some(way) = hoped.filter(|&w| w != Way::Step && (w == best || lost(w) <= self.purse + credit)) {
             // (they put off the next trial, but do not begin its wait anew: behind short requests none would ever come)
@@ -932,7 +961,11 @@ impl LanePace {
 
     fn passed(&mut self, ms: f64) {
         self.spent.iter_mut().for_each(|spent| *spent += ms);
-        self.purse = (self.purse + ms * Self::PURSE.1).min(Self::PURSE.0);
+        let given = self.given.as_mut().map_or(0.0, |given| {
+            *given += ms * Self::ALONE;
+            Self::ALONE
+        });
+        self.purse = (self.purse + ms * (Self::PURSE.1 - given)).min(Self::PURSE.0);
     }
 
     fn toward(mean: f64, x: f64) -> f64 {
@@ -3164,16 +3197,18 @@ mod tests {
     }
 
     impl Port for &mut MockCard {
-        fn read(&mut self, dev: u64, bytes: u64, out: &mut Vec<u8>) -> std::result::Result<(), String> {
+        fn read(&mut self, dev: u64, bytes: u64, each: &mut dyn FnMut(&[u8])) -> std::result::Result<(), String> {
             if let Some(left) = &mut self.copies_left {
                 *left = left.checked_sub(1).ok_or("the copy failed")?;
             }
             self.copied_out += bytes;
+            let mut out: Vec<u8> = Vec::new();
             while (out.len() as u64) < bytes {
                 let left = (bytes as usize - out.len()) / 4;
                 let (words, at) = self.words(dev + out.len() as u64);
                 out.extend(words[at..].iter().take(left).flat_map(|w| w.to_le_bytes()));
             }
+            each(&out);
             Ok(())
         }
 
@@ -4185,6 +4220,83 @@ mod tests {
                 }
                 assert!(share < if pays && refused == 4 { 0.6 } else { 1.05 }, "{lanes} lanes, {refused} refused: {share}");
             }
+        }
+    }
+
+    /// `chats` on an engine that times the steps of a lane alone apart (the milliseconds of each way as measured with
+    /// four users and with one): what they take, what they would take without drafts, and the ways of the last one.
+    fn chats_apart(pace: &mut [LanePace; 2], chats: &[(&[usize], usize)], tokens: usize) -> (f64, f64, Vec<Way>) {
+        const SHARED: [f64; 2] = [9.6, 11.0];
+        const ALONE: [f64; 2] = [5.94, 11.05];
+        let (mut at, mut steps, mut ms, mut plain, mut seen) = (vec![0; chats.len()], vec![0; chats.len()], 0.0, 0.0, vec![]);
+        for clock in 0.. {
+            chats.iter().enumerate().filter(|(_, c)| c.1 == clock).for_each(|(lane, _)| pace.iter_mut().for_each(|p| p.begins(lane, &[7])));
+            let live: Vec<usize> = (0..chats.len()).filter(|&lane| chats[lane].1 <= clock && at[lane] < tokens).collect();
+            if live.is_empty() && chats.iter().all(|c| c.1 <= clock) {
+                break;
+            }
+            if live.is_empty() {
+                continue;
+            }
+            let alone = live.len() == 1;
+            LanePace::share(pace);
+            let (of, step) = (usize::from(alone), if alone { ALONE[0] } else { SHARED[0] });
+            let way = pace[of].way(live.iter().copied(), !alone, alone);
+            if live.contains(&(chats.len() - 1)) {
+                seen.push(way);
+            }
+            for &lane in &live {
+                let got = if way == Way::Step { 1 } else { chats[lane].0[steps[lane] % chats[lane].0.len()] };
+                (at[lane], steps[lane], plain) = (at[lane] + got, steps[lane] + usize::from(way != Way::Step), plain + step * got as f64 / live.len() as f64);
+                if way != Way::Step {
+                    pace[of].took(lane, (way == Way::Own).then_some(SHARED[1]), got);
+                    pace[1 - of].took(lane, None, got);
+                }
+            }
+            match way {
+                Way::Step => (ms += step, pace[of].shared(step)).1,
+                Way::Own => ms += SHARED[1] * live.len() as f64,
+                Way::Round => (ms += ALONE[1], pace[of].round(ALONE[1])).1,
+            }
+        }
+        (ms, plain, seen)
+    }
+
+    /// Rounds of four chats that start a few steps after each other, as those of several users do, leave a lone user
+    /// behind them the first drafts: the first of each round runs alone for a moment and looks at its own there.
+    #[test]
+    fn a_lone_text_drafts_behind_rounds_of_chats_that_start_apart() {
+        let drafts = poor(1 << 16);
+        for (tokens, most) in [(96, 17.0), (32, 30.0)] {
+            for apart in [0, 1, 2, 3, 5] {
+                let (mut steps, mut longest, mut took, mut plain) = (0, 0, 0.0, 0.0);
+                for seed in 0..60 {
+                    let mut pace = LanePace::pair(4);
+                    for i in 0..14 {
+                        let at = (seed * 7919 + i * 509) % 60_000;
+                        let of: Vec<(&[usize], usize)> = (0..4).map(|lane| (&drafts[at + lane * 61..][..401], lane * apart)).collect();
+                        let (a, b, _) = chats_apart(&mut pace, &of, if i < 2 { 400 } else { tokens });
+                        (took, plain) = (took + a, plain + b);
+                    }
+                    let n = chats_apart(&mut pace, &[(GOOD, 0)], 96).2.len();
+                    (steps, longest) = (steps + n, n.max(longest));
+                }
+                let (mean, lost) = (steps as f64 / 60.0, took / plain - 1.0);
+                eprintln!("4 chats of {tokens} tokens {apart} steps apart: a good text behind 12 rounds takes {mean:.1} steps, {longest} at most; they and two long rounds {:+.2} %", lost * 100.0);
+                assert!(mean <= most && lost < 0.05, "{tokens} tokens, {apart} apart: {mean} steps, {lost}");
+            }
+        }
+        // (and for long)
+        for (tokens, apart) in [(96, 0), (96, 2), (96, 5), (32, 2), (32, 5), (400, 3)] {
+            let (mut pace, mut took, mut plain) = (LanePace::pair(4), 0.0, 0.0);
+            for i in 0..400 {
+                let of: Vec<(&[usize], usize)> = (0..4).map(|lane| (&drafts[i * 509 % 60_000 + lane * 61..][..401], lane * apart)).collect();
+                let (a, b, _) = chats_apart(&mut pace, &of, tokens);
+                (took, plain) = if i > 3 { (took + a, plain + b) } else { (0.0, 0.0) };
+            }
+            let lost = took / plain - 1.0;
+            eprintln!("4 chats of {tokens} tokens {apart} steps apart, for long: {:+.2} %", lost * 100.0);
+            assert!(lost < 0.04, "{tokens} tokens, {apart} apart: {lost}");
         }
     }
 

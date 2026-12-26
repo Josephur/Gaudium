@@ -1082,6 +1082,11 @@ pub(super) fn pair512() -> bool {
     })
 }
 impl Views<'_> {
+    /// The keys of a page the scores of the tile are taken against. Packed texts have theirs in the tile.
+    // TODO(rusty-bends-overhaul): a packed tile's rows are among them, and they are whole pieces of 128 keys.
+    pub(super) fn keys(&self) -> u32 {
+        if self.packed { self.t.clamp(128, PACK_ROWS) } else { self.attention.width() }
+    }
     // TODO(rusty-bends-overhaul): a lane's drafter reads and writes the tokens, positions, kept rows
     // and target rows of that lane alone.
     pub(super) fn resolve(self, name: &str) -> Result<Span> {

@@ -2118,7 +2118,7 @@ impl Memory {
         .try_fold(0u64, u64::checked_add)
         .ok_or("Direct HBM overflow")?;
         let hbm_bytes = used
-            .checked_add(4096)
+            .checked_add(4096 + crate::engine::direct_trace::notes_room())
             .and_then(|b| b.checked_next_multiple_of(4096))
             .ok_or("Direct alignment overflow")?;
         let config = DagConfig {
@@ -2558,7 +2558,7 @@ impl Resident<'_, '_> {
             drafter: spans,
         };
         let drafter = of.drafter(draft, "as the target's")?;
-        let key = kept::store_key("Qwen4 Direct 4", [kernels, target], draft, weights, plan.layout.own_weights(), self.saved_tiles(), &of)?;
+        let key = kept::store_key("Qwen4 Direct 5", [kernels, target], draft, weights, plan.layout.own_weights(), self.saved_tiles(), &of)?;
         let areas = [&[s.buf.model, s.buf.ids, lane][..], &areas].concat();
         self.kept.set_disk(Disk::new(cfg, vec![Store::new(cfg, Key(key)).with_drafter(drafter)], areas, of)?)
     }

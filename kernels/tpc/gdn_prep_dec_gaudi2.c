@@ -20,20 +20,7 @@
 #else
 #define UNIT(y, r) ((y) * (r))
 #endif
-#define WRA MkWrA(0b11, 0b11, 0b11, 0b11)
-#define MOVDG_ALL(a, s0, s1, s2, s3, inc) v_f32_mov_dual_group_all_b((a), 0xFFFFFFFF, s0, s1, s2, s3, WRA, (inc))
-
-// sum of all 64 lanes, result broadcast to every lane. PAT8/4/2/1: xor-butterfly shuffles inside each 16-lane dual group.
-#define REDUCE64(a, P8, P4, P2, P1) ({ float64 _a = (a); float64 _r; \
-    _r = MOVDG_ALL(_a, 1, 2, 3, 0, _a); _a = _a + _r; _r = MOVDG_ALL(_a, 2, 3, 0, 1, _a); _a = _a + _r; \
-    _a = _a + v_f32_shuffle_b(_a, P8, 0, _a); _a = _a + v_f32_shuffle_b(_a, P4, 0, _a); \
-    _a = _a + v_f32_shuffle_b(_a, P2, 0, _a); _a = _a + v_f32_shuffle_b(_a, P1, 0, _a); _a; })
-
-static inline uchar256 xor_pat(uchar256 l16, int s) {   // dest lane i <- source lane i ^ s within its dual group
-    uchar256 src = l16 ^ (unsigned char)s;
-    return ((src & 7) | ((src >> 3) << 5)) | 0x80;
-}
-static inline float64 silu(float64 x) { return x * v_sigmoid_f32(x); }
+#include "gdn_ops.h"
 
 // Direct prompt products consume [chunk, head, 64, 128] in row-major order.
 // Every other consumer retains the existing [time, head, 128] layout.

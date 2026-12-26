@@ -487,7 +487,7 @@ mod tests {
     /// The shared pass of one row binds views that the one-token path's own contracts admit.
     #[test]
     fn a_one_row_pass_satisfies_the_one_token_contracts() {
-        use crate::engine::direct_experts::{lower, Buffers, Layer, Pass, SlotShape, Step};
+        use crate::engine::direct_experts::{lower, rows, Buffers, Layer, Pass, SlotShape, Step};
         use super::super::{combine, point};
         let pass = Pass { rows: 1, routes: 8, experts: 256, slots: SlotShape::SMALL };
         let mut arena = Arena::hbm(0x1001_6000_0000_0000, 4 << 30).unwrap();
@@ -511,18 +511,19 @@ mod tests {
         let mut seen = 0;
         for step in lower(pass, &layer, storage, 4 * 19).unwrap() {
             let Step::Kernel(p, args, scalars) = step else { continue };
-            let (spec, space) = match seen {
-                0 => (plan.spec, plan.space),
-                1 => (gather.spec, gather.space),
-                2 => (SWIGLU, ALL),
-                _ => (combine::KERNEL, ONE),
-            };
-            (spec.validate)(&args, &scalars, &space).unwrap();
-            // (the publisher of the rows has an object of its own)
-            assert_eq!(p.spec.text_sha384 == spec.text_sha384, seen > 0, "{}", p.file);
+            match seen {
+                // (the publisher of one row, which gathers it too)
+                0 => {
+                    (plan.spec.validate)(&args[..4], &scalars, &plan.space).unwrap();
+                    (gather.spec.validate)(&[args[4], args[1], args[5]], gather.scalars, &gather.space).unwrap();
+                    assert_eq!((p.file, args.len()), (rows::ONE_ROW, 6));
+                }
+                1 => (SWIGLU.validate)(&args, &scalars, &ALL).unwrap(),
+                _ => (combine::KERNEL.validate)(&args, &scalars, &ONE).unwrap(),
+            }
             seen += 1;
         }
-        assert_eq!(seen, 4);
+        assert_eq!(seen, 3);
     }
     #[test]
     fn stale_values_and_every_guard_are_rejected() {

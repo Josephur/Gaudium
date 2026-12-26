@@ -12,6 +12,28 @@ use crate::{
 /// How many rows of a padded prompt step are the prompt's, in bits 24 to 30 of a word, 0: all.
 pub(crate) const VALID_ROWS: &str = "gdn_rows";
 
+/// The node of [`one`], and the same with an FP8 output.
+pub(crate) const GDN_ONE: &str = "gaudium_gdn_one";
+pub(crate) const GDN_ONE_FP8: &str = "gaudium_gdn_one_fp8";
+/// The same in a whole step, with both sides of the convolution rows in one operand.
+pub(crate) const GDN_ONE_SIDES: &str = "gaudium_gdn_one_sides";
+pub(crate) const GDN_ONE_SIDES_FP8: &str = "gaudium_gdn_one_sides_fp8";
+/// Its kernels and their hashes, with a BF16 and with an FP8 output: for 32 value heads and a sigmoid gate, for as many
+/// and a SiLU gate, and for 48 and a SiLU gate. A step of their space is two value heads.
+pub(crate) const GDN_ONE_SIGMOID: [(&str, &str); 2] = [
+    ("gdn_one_k16r2s_gaudi2.o", "79fa4877531ed3d25185f09d181f2455b53113455d9c952621d94a8a7b20df97769096208a72a1d34fc6cb5eafa31155"),
+    ("gdn_one_fp8_k16r2s_gaudi2.o", "d45e48bee3fd0c72409bc06cd9832a65ee7a1627cd5bd3b63cf8a55caa59c3d6ad3e61a7f0e946f1c9512467b7d99210"),
+];
+pub(crate) const GDN_ONE_SILU: [[(&str, &str); 2]; 2] = [
+    [("gdn_one_k16r2_gaudi2.o", "9dbeb94a68573d73e4f81f1fdacbead96e7662527137b59cc5ed835cd35767792bb3d464ec1c895516452f7bebc242f8"), ("gdn_one_fp8_k16r2_gaudi2.o", "493f58588e375685f4b26aad29aeadf9bac649ed8a15dde01611d752c119942f88d8c2a523c16f9bec2f94649bf3bb5e")],
+    [("gdn_one_gaudi2.o", "dff9d4fcd7442ededdae0a324b6eedc4e032d3af7239a314443dbe8602cff02f6cbae1e34e9faf5ecf94a9e64e3f5ab5"), ("gdn_one_fp8_gaudi2.o", "4b27e7bd365d6d769a9700973355ec8a3f34e46c1865bfff43b3a3eb023375cf092f3280b4542649d4ea4b6d1bc2fa15")],
+];
+/// Those of [`GDN_ONE_SIDES`], as [`GDN_ONE_SILU`].
+pub(crate) const GDN_ONE_SILU_SIDES: [[(&str, &str); 2]; 2] = [
+    [("gdn_ones_k16r2_gaudi2.o", "d91b179e2d68ec4f2c6d7f02da239bd89e013b4418850c1f9c6d774e9d70d3cdf82914178e07412d4664b0cce00432f7"), ("gdn_ones_fp8_k16r2_gaudi2.o", "cba2e63cd152863778fafb76bd234a665b72a677a6ea03a9083c21dc5fb0f5b69ff175d4abc2a56a65941e8e0a01da78")],
+    [("gdn_ones_gaudi2.o", "2a97fd3f6f4f73913defe3527d189ee8359e3e7d4a7d07f411ed77e5a951632a91300befb561f14438e5a943b2a5c231"), ("gdn_ones_fp8_gaudi2.o", "38d9638962a7430c3ccfcd15ec5a5c9bf0be93a5b1ea3c3e3cf7be89146b09243e20ada02e96255152581c0e579ee39f")],
+];
+
 /// What a wide tile's conv prep leaves for the products, the rows of a chunk and head side by side:
 /// k then q for each value head and for each key head, k alone, v.
 // TODO(rusty-bends-overhaul): four operands of whole chunks, in the order of the prep's outputs.
@@ -115,4 +137,25 @@ pub(crate) fn layer(gb: &mut GraphBuilder, s: &ModelSpec, [qkvz, ba, slot]: [Ten
     let at = ["cursor", VALID_ROWS].map(|name| gb.get_or_add_persistent_tensor(name, Int32, &[1]));
     step(gb, s, pfx, s.chunk_slots, [q, k, v, eg, beta], at, o);
     o
+}
+
+/// A recurrent layer of a step of one row on a chunk state in `slots` slots, from its two projections to its gated
+/// output `core`: the four calls [`layer`] and the output norm take, in one launch. `ring`: rows of the conv state's
+/// ring, for a step that writes a checkpoint. `scale`: that of an FP8 output.
+// TODO(rusty-bends-overhaul): one row, no convolution bias, and the state written is not the one read.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn one(gb: &mut GraphBuilder, s: &ModelSpec, [qkvz, ba, slot, cursor]: [TensorId; 4], ring: Option<u64>, slots: u64, wpfx: &str, pfx: &str, scale: Option<TensorId>, core: TensorId) {
+    let (qkv, hvp) = (s.gdn_qkv_dim(), s.gdn_hvp());
+    let mut weight = |name: &str, dims: &[u64]| gb.get_or_add_persistent_tensor(format!("{wpfx}{name}"), Float, dims);
+    let [conv_w, a_log, dt_bias, norm_w] = [weight("conv_w", &[qkv, 4]), weight("A_log", &[hvp]), weight("dt_bias", &[hvp]), weight("norm_w", &[s.gdn_v_dim])];
+    let cs_in = gb.add_persistent_tensor(format!("{pfx}cs_in"), Float, &[qkv, 3, ring.unwrap_or(1)]);
+    let kept = match ring {
+        Some(_) => gb.add_persistent_tensor(format!("{pfx}cs_ckpt"), Float, &[qkv, 3, 1]),
+        None => gb.add_persistent_tensor(format!("{pfx}cs_out"), Float, &[qkv, 3]),
+    };
+    let gs = gb.add_persistent_tensor(format!("{pfx}gs"), Float, &[s.gdn_v_dim, s.gdn_k_dim, s.gdn_v_heads, slots]);
+    let [gk, gd] = pending(gb, s, pfx, slots);
+    let mut inputs = vec![qkvz, conv_w, cs_in, slot, ba, a_log, dt_bias, qkvz, norm_w, cursor];
+    inputs.extend(scale);
+    gb.add_node(if scale.is_some() { GDN_ONE_FP8 } else { GDN_ONE }, format!("{pfx}gdn"), &inputs, &[kept, gs, gk, gd, core], &[]);
 }

@@ -1483,7 +1483,7 @@ fn direct_model_memory_matches_the_resident_allocation() {
     let report = memory_plan(&plan, config, cache::Layout::default(), 0, 0).unwrap();
     assert_eq!(
         report.totals(),
-        [70_069_846_656, 96_993_280, 292_847_744, 384, 54_311_808]
+        [70_068_855_936, 96_993_280, 289_898_496, 384, 54_311_424]
     );
     config.hbm_bytes = plan.storage.bytes() - 1;
     assert!(memory_plan(&plan, config, cache::Layout::default(), 0, 0).is_err());

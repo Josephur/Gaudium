@@ -2,6 +2,11 @@
 // (gaudium_moe_mcomb). pos i32 {K, T}: pos[k, t] = the row (b C + c) of the expert batch that holds assignment (k, t) (planned on the
 // host); pos[0, t] < 0 marks a row with nothing to do (beyond the valid rows of the super-tile).
 //
+// -DCOLUMNS (combine): index space {H / 128, T}, so that the cores share the channels of a row, and the words of a row asked for
+//          together. The same operations a value, bit-identical.
+// -DGATHER -DDIRECT_ONE_ROW (Direct, a step of one row): plans the row's slots too (direct_rows_slots.h) and gives every one the row:
+//          in0 rid i32 {K, 1} -> out0 pos i32 {K, 1}, out1 the route words u32 {offset + 2 K}, out2 the rows a slot i32 {K};
+//          in1 x bf16 {H, 1} -> out3 xg bf16 {H, K}. Index space {1}. Scalar: the offset.
 // GATHER:  in0 x bf16 {H, T}, in1 pos -> out0 xg bf16 {H, R}: xg[:, pos[k, t]] = x[:, t] for every k
 // COMBINE: in0 yb bf16 {H, R}, in1 pos, in2 w f32 {K, T}, in3 add bf16 {H, T} -> out0 out bf16 {H, T}:
 //          out[:, t] = bf16_rne(add + sum over k ascending of p_k), p_k = (w[k, t] == 0) ? 0 : w[k, t] * f32(yb[:, pos[k, t]]),
@@ -14,7 +19,19 @@
 #include "moe_w4_common.h"
 #define LDI2(tn, c0, c1) s_i32_ld_g(gen_addr(((int5){(c0), (c1), 0, 0, 0}), tn))
 __local__ int PK[16];
-#ifdef GATHER
+#if defined(GATHER) && defined(DIRECT_ONE_ROW)
+#include "direct_rows_slots.h"
+void main(tensor rid, tensor pos, tensor compact_words, tensor scnt, tensor x, tensor xg, unsigned offset)
+{
+    if (offset >= 32u || !plan_one_row(rid, pos, compact_words, scnt, offset)) return;
+    const int NC = get_dim_size(x, 0) / 128;
+    for (int c = 0; c < NC; ++c) {
+        const bfloat128 v = v_bf16_ld_tnsr_b(((int5){128 * c, 0, 0, 0, 0}), x);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) v_bf16_st_tnsr(((int5){128 * c, k, 0, 0, 0}), xg, v);
+    }
+}
+#elif defined(GATHER)
 void main(tensor x, tensor pos, tensor xg, int K)
 {
     const int5 off = get_index_space_offset(), sz = get_index_space_size();
@@ -44,7 +61,13 @@ void main(tensor yb, tensor pos, tensor w, tensor add, tensor out, int K)
 #endif
 {
     const int5 off = get_index_space_offset(), sz = get_index_space_size();
-    const int NC = get_dim_size(out, 0) / 128;
+#ifdef COLUMNS
+    const int C0 = off[0], NC = off[0] + sz[0];
+#define AXIS_T 1
+#else
+    const int C0 = 0, NC = get_dim_size(out, 0) / 128;
+#define AXIS_T 0
+#endif
 #ifdef PIECES
     const int NP = get_dim_size(yb, 0) / 128;
 #endif
@@ -53,8 +76,17 @@ void main(tensor yb, tensor pos, tensor w, tensor add, tensor out, int K)
     // cannot escape into downstream residuals and DFlash2 context KV caches.
     const bfloat128 zb = 0;
 #endif
-    for (int t = off[0]; t < off[0] + sz[0]; ++t) {
+    for (int t = off[AXIS_T]; t < off[AXIS_T] + sz[AXIS_T]; ++t) {
+#ifdef COLUMNS
+        int at[8];
+        if (K != 8) return;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) at[k] = LDI2(pos, k, t);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) PK[k] = at[k];
+#else
         for (int k = 0; k < K; ++k) PK[k] = LDI2(pos, k, t);
+#endif
 #ifdef PAD_ZERO
         if (PK[0] < 0) {
             for (int c = 0; c < NC; ++c) v_bf16_st_tnsr(((int5){128 * c, t, 0, 0, 0}), out, zb);
@@ -88,7 +120,7 @@ void main(tensor yb, tensor pos, tensor w, tensor add, tensor out, int K)
         }
 #else
         const float64 wr = MOVDG_F(v_f32_ld_tnsr_b(((int5){0, t, 0, 0, 0}), w), 0, 0, 0, 0);   // lanes 0..K-1 of dual group 0, in all four
-        for (int c = 0; c < NC; ++c) {
+        for (int c = C0; c < NC; ++c) {
 #ifdef PIECES
             float64 ae = 0.0f, ao = 0.0f;
 #else

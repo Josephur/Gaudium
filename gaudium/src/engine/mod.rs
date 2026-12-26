@@ -35,6 +35,8 @@ mod lane_reuse;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod direct_abi;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) mod direct_windows;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod direct_batch_worker;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_calibrate;
@@ -70,7 +72,7 @@ mod direct_prefix;
 mod direct_state;
 pub(crate) use direct_prefix::{note, quietly};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod direct_vit;
+pub(crate) mod direct_vit;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_row_list;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -88,7 +90,7 @@ mod direct_spare;
 pub(crate) mod direct_beside;
 pub(crate) mod direct_hbm;
 pub(crate) mod direct_plans;
-mod direct_trace;
+pub(crate) mod direct_trace;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod direct_fp8;
 pub mod embed;

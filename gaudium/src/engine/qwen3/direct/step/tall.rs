@@ -241,6 +241,7 @@ impl Stage {
                             pass: None,
                             page: None,
                             name,
+                            names: vec![],
                         })])
                     }
                     Err(e) => {

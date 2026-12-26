@@ -84,14 +84,24 @@ pub(crate) fn time<'p>(session: &mut DagSession, name: &str, streamed: bool, run
 #[ignore = "needs the card"]
 fn card_times_of_the_parts_of_a_layer() {
     let (model, dir) = (path("GAUDIUM_VIT_MODEL"), path("GAUDIUM_KERNELS"));
-    for t in [1024, 4096, 8192].map(super::tests::with_slots) {
+    // (a layer reads the keys of its patches' images alone, so small images leave it less to do)
+    let runs = [(1024, 760usize), (4096, 4096), (4096, 760)].map(|(slots, image)| super::tests::towers().map(|t| (Tower { slots, ..t }, image)));
+    for (t, image) in runs.into_iter().flatten() {
+        eprintln!("{:?}, {} layers, images of {image} patches", t.form, t.layers());
         on_card(&model, std::slice::from_ref(&t), |session, live| {
             live.set_phase("prefill", "timing the vision encoder");
             let vit = DirectVit::open(session, &dir, t.clone()).unwrap();
             let l = vit.layout();
             let mut all = Ranges::new(t.slots);
-            all.push(t.slots.min(2304) as usize);
-            vit.put(session, l.ranges, &all.bytes(t.slots).unwrap()).unwrap();
+            for place in places(&vec![image; t.slots as usize / image.next_multiple_of(IMAGE_STEP)]) {
+                all.skip_to(place.start);
+                all.push(place.len());
+            }
+            let all = all.bytes(t.slots).unwrap();
+            // (the copy in front of a layer writes its ranges from one of the other two)
+            for to in [l.ranges, l.whole, l.windows] {
+                vit.put(session, to, &all).unwrap();
+            }
             let texts = TableTexts::load(kernels::table(&t), &dir).unwrap();
             let k = texts.stage(session).unwrap();
             let n = t.slots;

@@ -611,15 +611,19 @@ pub fn prepare_resized(px: &[u8], rw: usize, rh: usize, src: (usize, usize), vs:
     }
 }
 
+/// Refuses a grid of patches past the rows of the tower's position table.
+pub fn tower_table_holds(npos: usize, gh: usize, gw: usize) -> Result<(), String> {
+    if g4v_table_holds(gh as u64, gw as u64, npos as u64) {
+        return Ok(());
+    }
+    Err(format!("an image of {gh} x {gw} patches: the position table has {npos} rows per axis"))
+}
+
 /// Position rows of the tower's patches in pooling order: `bf16(column row + row row)` of the
 /// table `[2][npos][hid]` (axis 0 the columns, axis 1 the rows), summed in f32 and rounded once
 /// (the reference adds the two BF16 rows in BF16).
 pub fn tower_positions(table: &[u16], npos: usize, hid: usize, gh: usize, gw: usize, pool: usize) -> Result<Vec<u16>, String> {
-    if !g4v_table_holds(gh as u64, gw as u64, npos as u64) {
-        return Err(format!(
-            "an image of {gh} x {gw} patches: the position table has {npos} rows per axis"
-        ));
-    }
+    tower_table_holds(npos, gh, gw)?;
     let bf = crate::fp8::bf16_to_f32;
     let mut out = Vec::with_capacity(gh * gw * hid);
     for (y, x) in pooling_order(gh, gw, pool) {
