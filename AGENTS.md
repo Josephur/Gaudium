@@ -19,7 +19,13 @@ Use other stacks only for measurement. Never copy code, kernels, scheduling, fir
 
 ## 1a. Performance work
 
-Before optimizing, capture or cite the target step breakdown. Include ms/step, MME/TPC active union, zero-engine time, host launch gap, active HBM bytes and achieved GB/s. Address the largest measured costs first. Before optimizing one model, list the speed techniques the other families already use (attention, prefill overlap, chaining, drafting, caching) and mark which this model lacks. Reuse and share those first (§3b), add new techniques only for gaps no family covers, and put the list in the PR. Avoid a PR targeting less than 5% end-to-end improvement unless explicitly requested or needed for a larger change.
+**Profile the exact target before assigning or implementing an optimization or starting a rapid sweep.** The orchestrator and implementer must both check the baseline. If it is missing, stale or too incomplete to rank costs, assign profiling and instrumentation first. Record the following in the task handoff and PR.
+
+1. Cite a reproducible full-model card run. Identify the checkpoint and size, build, backend, card count and layout, actual precision and execution paths, lanes, prompt length, cache state and drafting settings. A sibling model, a different card layout, a microbenchmark or an estimate can suggest a hypothesis but cannot supply the baseline. Refresh it when the workload or path changes.
+2. Separate uncached prefill, ordinary decode, drafting and verification as applicable. Reconcile wall time with ms/step or cycle, MME/TPC active union, zero-engine time, host launch gaps, transfers, active HBM bytes and achieved GB/s. Account for overlap. Record missing counters, estimates and unexplained time explicitly. Report tokens per cycle and end-to-end rates under §5.
+3. Rank costs by time on the critical path. Name the bottleneck, recoverable milliseconds, expected end-to-end effect and a test that would disprove the idea. Start with the largest measured opportunity. Compare incremental changes with designs that eliminate work, traffic or synchronization. Check which code actually ran. Repeat promising results in reversed order against an unchanged control and validate held-out whole-model outputs under §5 before promotion.
+
+Before optimizing one model, list the speed techniques the other families already use (attention, prefill overlap, chaining, drafting, caching) and mark which this model lacks. Reuse and share those first (§3b), add new techniques only for gaps no family covers, and put the list in the PR. Avoid a PR targeting less than 5% end-to-end improvement unless explicitly requested or needed for a larger change.
 
 Investigate routed MoE traffic, wide speculation, concurrent serving, prefill and launch or SRAM bottlenecks where the data warrants it. SynapseAI, stock firmware and historical shape or precision caps can be replaced when justified. Preserve authentication and bounds checks. Keep optimizations only after a measured speed, fidelity, concurrency or memory win. Remove losing experiments and record the result. Use §5 for the scorecard.
 
@@ -134,4 +140,4 @@ After card tests leave the live server running in the configuration specified by
 
 ## 9. PR handoff
 
-Include §4 results, applicable §3c coverage, reasons for specializations, §5 measurements and gaps, new or changed verification invariants and any required G2CFirm image or ABI version. After maintainer approval, squash merge with an explicit subject and body without machine-generated trailers. Then remove the worktree and delete the branch.
+For performance changes, reviewers must check the §1a profile against the actual target and return unmatched claims for measurement. Include §4 results, applicable §3c coverage, reasons for specializations, §5 measurements and gaps, new or changed verification invariants and any required G2CFirm image or ABI version. After maintainer approval, squash merge with an explicit subject and body without machine-generated trailers. Then remove the worktree and delete the branch.
