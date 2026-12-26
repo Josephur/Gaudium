@@ -21,6 +21,7 @@ pub(crate) mod plan;
 pub(crate) mod program;
 mod audio;
 mod batch;
+mod block;
 mod image;
 mod media;
 mod reuse;

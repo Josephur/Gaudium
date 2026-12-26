@@ -370,10 +370,10 @@ fn a_prefilled_opening_reads_a_typed_marker_as_the_next_turn_does() {
         let m = &h.state.models[0];
         let first = r#"{"role":"user","content":"What are <|image|> and <|image_pad|>?"},{"role":"assistant","content":"Both, <|image|> and <|image_pad|>, are markers."}"#;
         let body = |last: &str| json::parse_json(&format!(r#"{{"messages":[{first},{{"role":"user","content":"{last}"}}]}}"#)).unwrap();
-        let (ids, media) = super::super::turn_prefill::opening_ids(false, m, &body(super::super::turn_prefill::MARK)).unwrap();
+        let ids = super::super::turn_prefill::opening_ids(false, m, &body(super::super::turn_prefill::MARK), &mut Default::default()).unwrap();
         let p = render_prompt(m, &body("And now?")).unwrap();
         let (next, ..) = tokenize_prompt(m, &p, false).unwrap();
-        assert!(!media && next.starts_with(&ids), "{}", m.id);
+        assert!(next.starts_with(&ids), "{}", m.id);
         let pad = m.vision.as_ref().unwrap().spec.image_token_id;
         assert!(!ids.contains(&pad));
     }
@@ -397,7 +397,7 @@ fn an_opening_read_ahead_keeps_the_day_of_the_chat() {
         // (whatever names the day stays in the body, so that both are rendered by the same rule)
         assert_eq!(body.get("gaudium_date").and_then(JsonValue::as_str), Some("2020-02-29"));
         assert!(render_prompt(m, &body).unwrap().text.starts_with("Current date: 2020-02-29."));
-        let (ids, _) = opening_ids(false, m, &body).unwrap();
+        let ids = opening_ids(false, m, &body, &mut Default::default()).unwrap();
         let next = render_prompt(m, &of(r#",{"role":"assistant","content":"Hello"},{"role":"user","content":"And now?"}"#)).unwrap();
         assert!(!next.text.contains(MARK) && tokenize_prompt(m, &next, false).unwrap().0.starts_with(&ids));
     }

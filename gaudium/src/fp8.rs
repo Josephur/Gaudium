@@ -210,6 +210,13 @@ pub fn quantize_rows_bf16(
     Ok((w8, scale, stats))
 }
 
+/// The scales [`quantize_rows_bf16`] gives a BF16 `[n, k]` matrix of these bytes, without its codes.
+// TODO(rusty-bends-overhaul): row_scales_bf16(w, k) is the second part of quantize_rows_bf16(w, n, k).
+pub fn row_scales_bf16(weights: &[u8], k: usize) -> Vec<f32> {
+    let amax = |row: &[u8]| bf16_to_f32(row.as_chunks::<2>().0.iter().fold(0, |m, &b| m.max(u16::from_le_bytes(b) & 0x7FFF)));
+    weights.chunks_exact(2 * k).map(|row| weight_scale_quotient(amax(row)).map_or(1.0, pow2_ceil)).collect()
+}
+
 /// Static per-site activation scale entry (`<site> <k> <amax> <rms>`, `cs = 2^k`).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ActScale {

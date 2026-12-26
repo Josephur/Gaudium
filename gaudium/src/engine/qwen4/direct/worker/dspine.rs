@@ -253,7 +253,9 @@ impl Client {
         fusion::send_vision(w, cfg)?;
         w.ids(&self.widths.iter().map(|&x| x as i32).collect::<Vec<_>>())?;
         w.tag(self.seed as u8)?;
+        // TODO(rusty-bends-overhaul): the worker loads a DFlash2 drafter in the format the parent planned.
         w.tag(matches!(self.source, Source::Block { method: "dflash2", .. }) as u8)?;
+        w.tag(matches!(self.source, Source::Block { method: "dflash2", fp8: true }) as u8)?;
         w.send(self.park.0)?;
         w.send(self.park.1)?;
         embed::open(w, self.embeds, cfg)?;
@@ -343,7 +345,12 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<bool
     let images = w.flag()?;
     fusion::recv_vision(w, cfg)?;
     let ks = w.recv_ids(2)?;
-    let (seed, dflash2) = (w.flag()?, w.flag()?);
+    let (seed, dflash2, draft_fp8) = (w.flag()?, w.flag()?, w.flag()?);
+    if draft_fp8 && !dflash2 {
+        return Err(bad("a drafter format without its drafter"));
+    }
+    // (a DSpine drafter's follows its files, which the worker reads as the parent did)
+    cfg.step.draft_fp8 = dflash2.then_some(draft_fp8);
     // TODO(rusty-bends-overhaul): an owner opened without a width has no drafter and no head.
     let plain = ks.is_empty() && !seed && draft_model.as_os_str().is_empty();
     if !plain && !matches!(ks.as_slice(), [7] | [15] | [15, 7]) || dflash2 && (seed || ks != [7]) {
@@ -1909,7 +1916,13 @@ mod tests {
         let mut dflash2 = seed_client();
         (dflash2.seed, dflash2.draft, dflash2.widths) = (false, "draft".into(), vec![7]);
         dflash2.source = Source::Block { method: "dflash2", fp8: false };
-        let spec = round(&dflash2).unwrap().spec.unwrap();
+        let opened = round(&dflash2).unwrap();
+        assert_eq!(opened.step.draft_fp8, Some(false));
+        let spec = opened.spec.unwrap();
+        // the format the parent planned reaches the worker
+        dflash2.source = Source::Block { method: "dflash2", fp8: true };
+        assert_eq!(round(&dflash2).unwrap().step.draft_fp8, Some(true));
+        dflash2.source = Source::Block { method: "dflash2", fp8: false };
         assert!(matches!(&spec.method, SpecMethod::DFlash2 { draft_model } if draft_model == Path::new("draft")));
         assert_eq!(spec.draft_k, [7]);
         let info = dflash2.spec_info().unwrap();

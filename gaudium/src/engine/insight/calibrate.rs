@@ -231,7 +231,8 @@ pub fn fingerprint(cfg: &EngineConfig) -> Result<String, String> {
 fn act_table(cfg: &EngineConfig, h: &mut Sha256) -> Result<(), String> {
     use crate::engine::fp8_graph::WeightPrecision;
     let table = crate::engine::fp8_pack::act_path_of(cfg);
-    match (cfg.precision, std::fs::read(&table)) {
+    let precision = crate::engine::model_spec(&cfg.model_dir).map_or(cfg.precision, |s| cfg.precision.form(s.family));
+    match (precision, std::fs::read(&table)) {
         (WeightPrecision::Bf16 | WeightPrecision::Lbf16, _) => {}
         (_, Ok(bytes)) => h.update(&bytes),
         (WeightPrecision::Auto | WeightPrecision::HybridMoeFp8, Err(_)) => {}
@@ -707,6 +708,8 @@ fn calibrate(cfg: &EngineConfig, chat: &Chat<'_>, open: Load<'_>, cache: &Path, 
     // TODO(rusty-bends-overhaul): rows are captured on one lane, however many the model serves.
     let mut capture_cfg = EngineConfig { lanes: 1, ..cfg.clone() };
     capture_cfg.probes_file = Some(file.clone());
+    // (probes belong to the checkpoint, so they are not made from edited weights)
+    (capture_cfg.weight_patch, capture_cfg.live_patches) = (None, Vec::new());
     eprintln!(
         "[gaudium] mind reader: no probes for this checkpoint and precision at {}; calibrating at this load (at most {} prompts, {} s)",
         cache.display(),

@@ -197,9 +197,7 @@ fn add(cfg: &mut ServerConfig, base: &Path, v: &JsonValue) -> Result<String, Str
     }
     if cfg.mock_engine.is_none() {
         let (engine, _) = engine_config_of(cfg, id, &dir, served_max_ctx(cfg, id, &dir));
-        let cap = crate::media::probe::probe_hw_media()
-            .map(|p| p.dram_size_bytes)
-            .filter(|&n| n > 0);
+        let cap = super::context::capacity(cfg)?;
         if let Some(crate::engine::LaunchCheck::Refused(reason)) =
             crate::engine::launch_check(&engine, cap)?
         {
@@ -516,7 +514,7 @@ pub(super) fn handle(
         }
         let id = field(v, "id");
         let described = || match choice {
-            _ if action == "load_options" => formats::describe(served, id, v, context::capacity(served), &roots),
+            _ if action == "load_options" => formats::describe(served, id, v, context::capacity(served)?, &roots),
             Some(choice) => context::describe(state, &formats::with(served, id, &formats::asked(served, id, choice, &roots)?)?, id),
             None => context::describe(state, served, id),
         };

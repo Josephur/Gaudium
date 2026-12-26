@@ -149,7 +149,7 @@ fn the_server_path_fits_any_image_or_leaves_a_note() {
     let ppm = |w: usize, h: usize| {
         let mut f = format!("P6\n{w} {h}\n255\n").into_bytes();
         f.resize(f.len() + w * h * 3, 7);
-        MediaRef::Image(format!("data:image/x-portable-pixmap;base64,{}", base64_encode(&f)))
+        MediaRef::Image(format!("data:image/x-portable-pixmap;base64,{}", base64_encode(&f)).into())
     };
     for cfg in [TOWER_31B, UNIFIED_12B] {
         for tower in [70 * 9u64, 280 * 9, 4095] {

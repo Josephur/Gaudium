@@ -9,6 +9,7 @@
 //! whole padded rows for that: `ga_rmsnorm_pad`).
 use crate::engine::direct_abi::{pin, TableKernel, TableKernels};
 use crate::core::kv_cache::KV8_TABLE_LEN;
+use crate::engine::direct_dflash2 as df;
 use crate::engine::direct_pages::row_pipe::softmax_f8_contract;
 use crate::engine::fp8_onescale::sidx;
 use g2cf_exec::{
@@ -80,6 +81,23 @@ pub(crate) enum K {
     Halves,
     Core8Half,
     Core8Halfx8,
+    /// The front end of a block drafter's layer, whose values have no norm, the keys and values of its
+    /// context rows, and the end of its attention for heads of 128 channels (the K::Core4 of wider ones).
+    PrepV,
+    ContextKv,
+    Core2,
+    /// `silu(g) u`, the sum of two buffers and the f32 values of one: the rest of its layers.
+    SwiGlu,
+    Add,
+    Widen,
+    /// The two-tap convolution over the blocks of a DFlash2 drafter, the choice of its drafts, and the
+    /// tokens that a step verifies ([`direct_dflash2`]).
+    ConvB,
+    TopK1,
+    TopK2,
+    Score,
+    Walk,
+    Next,
 }
 
 /// What the merge of a layer's chunks finds: statistics in natural units, or those of
@@ -112,7 +130,7 @@ pub(crate) const GATED_GELU: TableKernel = TableKernel {
     validate: gelu,
 };
 
-pub(crate) static KERNELS: [TableKernel; 33] = [
+pub(crate) static KERNELS: [TableKernel; 45] = [
     TableKernel {
         file: "ga_rmsnorm_pad_gaudi2.o",
         pin: pin("a3499d86549c1ecbaf9136e69ec95641af0abba5af6f2644252d9128a894c1bd403f025125127c14b9204f8d54b15091"),
@@ -386,6 +404,72 @@ pub(crate) static KERNELS: [TableKernel; 33] = [
         scalars: 5,
         validate: core8_8_half,
     },
+    TableKernel {
+        file: "ga_prepv_gaudi2.o",
+        pin: pin("d666de4f3159ec95d460ea96de36915843119cbdad115cd59ad8fac5b8aaa3e8464f06152cbc6d291fe6d5652b3a3fb3"),
+        operands: &[
+            Input(Bf16),
+            Input(Bf16),
+            Input(Bf16),
+            Input(F32),
+            Input(F32),
+            Input(F32),
+            Input(F32),
+            Input(I32),
+            Output(Bf16),
+            Output(Bf16),
+            Output(Bf16),
+        ],
+        scalars: 9,
+        validate: prepv,
+    },
+    TableKernel {
+        file: "ga_kv_gaudi2.o",
+        pin: pin("2bbcef9f47f5d272f61ef78712b77e1ea41cd2b74a7e310e55d0a5927ccf19418bf1ea13ef6ecf51f908f92dcfb09069"),
+        operands: &[Input(Bf16), Input(Bf16), Input(F32), Input(F32), Input(F32), Input(I32), Output(Bf16), Output(Bf16)],
+        scalars: 7,
+        validate: context_kv,
+    },
+    TableKernel {
+        file: "ga_core2_gaudi2.o",
+        pin: pin("e5fb5111c433107d696244263e35179c23ed250f03a56bc53a4056e75ef57ccdc828e2a7917334b82631cba7e622e58d"),
+        operands: &[Input(F32), Input(F32), Output(Bf16)],
+        scalars: 4,
+        validate: core2,
+    },
+    TableKernel {
+        file: "mg_swiglu_bf16_gaudi2.o",
+        pin: pin("b072848b7036e99d1ab5a327e4f10538f1c24cf842bb67e829cd5ed10cf02a64698988223c8be3b9245d1913f8d441d6"),
+        operands: &[Input(Bf16), Input(Bf16), Output(Bf16)],
+        scalars: 1,
+        validate: swiglu,
+    },
+    TableKernel {
+        file: "direct_df_add_gaudi2.o",
+        pin: pin("16d49ab0209ccb98965f7732fd15980c4c6d3b50bc68238f47372f47f5327671f83681b64b889e0bd1d24d9a91d90d3d"),
+        operands: &[Input(Bf16), Input(Bf16), Output(Bf16)],
+        scalars: 0,
+        validate: add,
+    },
+    TableKernel { file: df::CAST.0, pin: df::CAST.1, operands: &[Input(Bf16), Output(F32)], scalars: 0, validate: widen },
+    TableKernel { file: df::CONVB.0, pin: df::CONVB.1, operands: &[Input(Bf16), Input(F32), Input(F32), Output(Bf16)], scalars: 4, validate: convb },
+    TableKernel { file: df::TOPK1.0, pin: df::TOPK1.1, operands: &[Input(Bf16), Output(F32), Output(I32)], scalars: 2, validate: topk1 },
+    TableKernel { file: df::TOPK2.0, pin: df::TOPK2.1, operands: &[Input(F32), Input(I32), Output(I32), Output(F32)], scalars: 1, validate: topk2 },
+    TableKernel {
+        file: df::SCORE.0,
+        pin: df::SCORE.1,
+        operands: &[Input(I32), Input(F32), Input(Bf16), Input(Bf16), Input(Bf16), Input(I32), Output(F32)],
+        scalars: 0,
+        validate: score,
+    },
+    TableKernel { file: df::WALK.0, pin: df::WALK.1, operands: &[Input(F32), Input(I32), Output(I32), Output(I32), Output(I32)], scalars: 0, validate: walk },
+    TableKernel {
+        file: df::NEXT.0,
+        pin: df::NEXT.1,
+        operands: &[Input(I32), Input(I32), Input(I32), Input(I32), Input(I32), Output(I32)],
+        scalars: 1,
+        validate: next,
+    },
 ];
 
 // ---------------------------------------------------------------------------------------------
@@ -604,15 +688,15 @@ fn norm(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), Pac
 }
 
 /// The front end's geometry from its views: `(dh, nh, nkv, t, rv)`.
-fn front(q: &Tensor, k: &Tensor, qn: &Tensor, rc: &Tensor) -> Option<(u32, u32, u32, u32, u32)> {
+fn front(q: &Tensor, k: &Tensor, qn: &Tensor, rc: &Tensor, raw: bool) -> Option<(u32, u32, u32, u32, u32)> {
     let dh = qn.size[0];
     let (qw, tq) = (q.size[0], q.size[1]);
-    if !heads(dh) || !qw.is_multiple_of(dh) || !k.size[0].is_multiple_of(dh) || k.size[1] != tq {
+    if !(heads(dh) || raw && dh == 128) || !qw.is_multiple_of(dh) || !k.size[0].is_multiple_of(dh) || k.size[1] != tq {
         return None;
     }
     let (nh, nkv) = (qw / dh, k.size[0] / dh);
     let rv = rc.size[0] / 128;
-    (nkv > 0 && nh.is_multiple_of(nkv) && rc.size[0].is_multiple_of(128) && rv >= 1 && rv <= dh / 256)
+    (nkv > 0 && nh.is_multiple_of(nkv) && rc.size[0].is_multiple_of(128) && rv >= 1 && rv <= (dh / 256).max(1))
         .then_some((dh, nh, nkv, tq, rv))
 }
 
@@ -621,13 +705,13 @@ fn front(q: &Tensor, k: &Tensor, qn: &Tensor, rc: &Tensor) -> Option<(u32, u32, 
 // position into the caches: slot pos & (C - 1) of a ring (C a power of two), or row pos % C of
 // batch (pos / C) nkv + g of a chunk-major cache; the host keeps cursor + coff + T within the
 // cache's chunks.
-fn prep_common(t: &[Tensor], s: &[u32], sp: &IndexSpace, v: Option<&Tensor>) -> bool {
+fn prep_common(t: &[Tensor], s: &[u32], sp: &IndexSpace, v: Option<&Tensor>, raw: bool) -> bool {
     let n = t.len();
     let (q, k, qn, kn, rc, rs, cur) = match v {
         Some(_) => (&t[0], &t[1], &t[3], &t[4], &t[5], &t[6], &t[7]),
         None => (&t[0], &t[1], &t[2], &t[3], &t[4], &t[5], &t[6]),
     };
-    let Some((dh, nh, nkv, tq, rv)) = front(q, k, qn, rc) else { return false };
+    let Some((dh, nh, nkv, tq, rv)) = front(q, k, qn, rc, raw) else { return false };
     let (qb, kc, vc) = (&t[n - 3], &t[n - 2], &t[n - 1]);
     let gq = nh / nkv;
     let [_, cap, nb, ..] = kc.size;
@@ -657,11 +741,41 @@ fn prep_common(t: &[Tensor], s: &[u32], sp: &IndexSpace, v: Option<&Tensor>) -> 
 }
 
 fn prep(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
-    ok(t.len() == 11 && prep_common(t, s, sp, t.get(2)))
+    ok(t.len() == 11 && prep_common(t, s, sp, t.get(2), false))
 }
 
 fn prepk(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
-    ok(t.len() == 10 && prep_common(t, s, sp, None))
+    ok(t.len() == 10 && prep_common(t, s, sp, None, false))
+}
+
+/// The front end of a block drafter's layer: [`prep`] into a ring, also for heads of 128 channels.
+fn prepv(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
+    ok(t.len() == 11 && s.last() == Some(&1) && prep_common(t, s, sp, t.get(2), true))
+}
+
+// TODO(rusty-bends-overhaul): ga_kv writes slot (cursor + coff + t) & (C - 1) of the rings {dh, C, nkv} for the
+// rows t < T <= C of k and v {nkv dh, T}, and no other byte.
+fn context_kv(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
+    let ([k, v, kn, rc, rs, cur, kc, vc], &[st, coff, s_c, s_nkv, s_nv, s_rv, ring]) = (t, s) else { return Err(PacketError::Job) };
+    let ([dh, ..], [width, n, ..], [_, cap, nkv, ..], [lanes, l, ..]) = (kn.size, k.size, kc.size, rc.size);
+    ok((heads(dh) || dh == 128)
+        && nkv > 0
+        && dh.checked_mul(nkv) == Some(width)
+        && [k, v].iter().all(|x| shaped(x, &[width, n], true))
+        && shaped(kn, &[dh], false)
+        && [rc, rs].iter().all(|x| shaped(x, &[128 * s_rv, l], false))
+        && lanes == 128 * s_rv
+        && (1..=(dh / 256).max(1)).contains(&s_rv)
+        && shaped(cur, &[1], false)
+        && [kc, vc].iter().all(|x| shaped(x, &[dh, cap, nkv], false))
+        && cap.is_power_of_two()
+        && cap.is_multiple_of(128)
+        && n <= cap
+        && ring == 1
+        && coff as i32 <= 0
+        && [st, s_c, s_nkv, s_nv] == [n, cap, nkv, dh / 128]
+        && apart(t, 6)
+        && grid(sp, [nkv, 1]))
 }
 
 // TODO(rusty-bends-overhaul): ga_qprep writes qb {dh, gq T, nkv nch} whole from q {nh dh, T}.
@@ -774,6 +888,66 @@ fn core(t: &[Tensor], s: &[u32], sp: &IndexSpace, dh: u32) -> std::result::Resul
         && shaped(&t[2], &[dh * gq * g, *st], false)
         && apart(t, 2)
         && grid(sp, [r, *g]))
+}
+
+fn core2(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
+    core(t, s, sp, 128)
+}
+
+// TODO(rusty-bends-overhaul): mg_swiglu maps every 256-element block of g, u {F, T} once into a row as wide.
+fn swiglu(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
+    ok(s == [0])?;
+    gelu(t, &[], sp)
+}
+
+/// Flat views of `n` elements, a point every 128.
+fn flat(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
+    let n = t.first().ok_or(PacketError::Job)?.size[0];
+    ok(s.is_empty() && n > 0 && n.is_multiple_of(128) && t.iter().all(|x| shaped(x, &[n], false)) && apart(t, t.len() - 1) && grid(sp, [n / 128, 1]))
+}
+
+fn add(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
+    ok(t.len() == 3)?;
+    flat(t, s, sp)
+}
+
+fn widen(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
+    ok(t.len() == 2)?;
+    flat(t, s, sp)
+}
+
+/// A launch of the drafter's kernel `guid` over views of `ranks` axes, as [`df::launch`] derives it from
+/// their sizes; operand `pitched` may have rows further apart than they are long.
+fn drafter(guid: &str, params: &[u32], ranks: &[usize], pitched: Option<usize>, t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
+    ok(t.len() == ranks.len())?;
+    let dims: Vec<&[u32]> = t.iter().zip(ranks).map(|(x, &n)| &x.size[..n]).collect();
+    let want = df::launch(guid, params, &dims).ok_or(PacketError::Job)?;
+    let first = want.ops.iter().take_while(|o| matches!(o, Input(_))).count();
+    ok(want.scalars == s && grid(sp, [want.points, 1]) && apart(t, first) && t.iter().zip(&dims).enumerate().all(|(i, (x, d))| shaped(x, d, pitched == Some(i))))
+}
+
+fn convb(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
+    drafter("gaudium_df_convb", s.get(1..).ok_or(PacketError::Job)?, &[2; 4], Some(1), t, s, sp)
+}
+
+fn topk1(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
+    drafter("gaudium_df_topk1", &[], &[2, 3, 3], None, t, s, sp)
+}
+
+fn topk2(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
+    drafter("gaudium_df_topk2", &[], &[3, 3, 2, 2], None, t, s, sp)
+}
+
+fn score(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
+    drafter("gaudium_df_score", &[], &[2, 2, 2, 2, 2, 1, 3], None, t, s, sp)
+}
+
+fn walk(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
+    drafter("gaudium_df_walk", &[], &[3, 2, 1, 1, 1], None, t, s, sp)
+}
+
+fn next(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
+    drafter("gaudium_df_next", s, &[2, 1, 1, 1, 1, 1], None, t, s, sp)
 }
 
 fn core4(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
@@ -983,6 +1157,8 @@ pub(crate) struct Front {
     pub(crate) positions: u32,
     /// The K/V scale table of a layer whose cache holds FP8.
     pub(crate) kv8: Option<Span>,
+    /// The values as they are, without a norm: a block drafter's layer.
+    pub(crate) raw: bool,
 }
 
 /// Adds a layer's K/V scale table to a launch's inputs, if its cache holds FP8. Returns the format of
@@ -1093,6 +1269,8 @@ impl<'k> Kernels<'k> {
         t.extend([dense(f.qb, el, &[f.dh, gq * n, f.nkv])?, dense(f.kc, el, &[f.dh, f.cap, f.batches])?, dense(f.vc, el, &[f.dh, f.cap, f.batches])?]);
         let s = [n, coff as u32, 1, f.cap, f.nkv, gq, f.dh / 128, f.rv, u32::from(f.ring)];
         let k = match (f.v.is_some(), f.kv8.is_some()) {
+            (true, false) if f.raw => K::PrepV,
+            _ if f.raw => return Err("a drafter's front end without values of its own, or over FP8 K/V".into()),
             (true, false) => K::Prep,
             (false, false) => K::PrepK,
             (true, true) => K::PrepKv8,
@@ -1160,8 +1338,9 @@ impl<'k> Kernels<'k> {
             (512, Merge::Plain) => [K::Core8, K::Core8x8],
             (512, Merge::Octaves) => [K::Core8Oct, K::Core8Octx8],
             (512, Merge::Halves) => [K::Core8Half, K::Core8Halfx8],
-            (_, Merge::Plain) => [K::Core4, K::Core4x8],
-            _ => return Err(format!("no merge of FP8 K/V for heads of {dh} channels").into()),
+            (128, Merge::Plain) if cast.is_none() => [K::Core2; 2],
+            (256, Merge::Plain) => [K::Core4, K::Core4x8],
+            _ => return Err(format!("no such merge for heads of {dh} channels").into()),
         };
         self.cast(b, k, &t, &[], (core, &[dh * gq * g, n]), &[nch, n, gq, g], cast, [r, g])
     }
@@ -1243,7 +1422,76 @@ impl<'k> Kernels<'k> {
         let t = [dense(table, Bf16, &[c, v])?, dense(ids, I32, &[n])?, dense(out, Bf16, &[c, n])?];
         self.go(b, K::Embed, &t, &[], [n, 1])
     }
+
+    /// The keys and values of `n` context rows of a block drafter's layer at positions `cursor + row` of
+    /// its rings `{dh, ring, nkv}`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn context_kv(&self, b: Bind<'_, '_>, [k, v]: [Tensor; 2], kn: Span, rope: (Span, Span), positions: u32, cursor: Span, rings: [Span; 2], [dh, ring, nkv, rv]: [u32; 4]) -> Result<Operation> {
+        let table = |s| dense(s, F32, &[128 * rv, positions]);
+        let to = |s| dense(s, Bf16, &[dh, ring, nkv]);
+        let t = [k, v, dense(kn, F32, &[dh])?, table(rope.0)?, table(rope.1)?, dense(cursor, I32, &[1])?, to(rings[0])?, to(rings[1])?];
+        self.go(b, K::ContextKv, &t, &[k.size[1], 0, ring, nkv, dh / 128, rv, 1], [nkv, 1])
+    }
+
+    /// `m = silu(g) u` over `n` rows of `f` channels.
+    pub(crate) fn swiglu(&self, b: Bind<'_, '_>, [g, u, m]: [Span; 3], f: u32, n: u32) -> Result<Operation> {
+        let rows = |s| dense(s, Bf16, &[f, n]);
+        self.go(b, K::SwiGlu, &[rows(g)?, rows(u)?, rows(m)?], &[0], [f / 256, n])
+    }
+
+    /// `sum = x + y` over `n` bf16 elements.
+    pub(crate) fn add(&self, b: Bind<'_, '_>, [x, y, sum]: [Span; 3], n: u32) -> Result<Operation> {
+        self.go(b, K::Add, &[dense(x, Bf16, &[n])?, dense(y, Bf16, &[n])?, dense(sum, Bf16, &[n])?], &[], [n / 128, 1])
+    }
+
+    /// `y = x`, `n` bf16 elements as f32.
+    pub(crate) fn widen(&self, b: Bind<'_, '_>, x: Span, y: Span, n: u32) -> Result<Operation> {
+        self.go(b, K::Widen, &[dense(x, Bf16, &[n])?, dense(y, F32, &[n])?], &[], [n / 128, 1])
+    }
+
+    /// One side of a DFlash2 convolution of `h` channels over `n` rows, blocks of `block` rows of their own:
+    /// `coef` holds the `h / 4` coefficients of each row, `pitch` apart.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn conv(&self, b: Bind<'_, '_>, [x, coef, base, y]: [Span; 4], side: u32, [h, n, block, pitch]: [u32; 4]) -> Result<Operation> {
+        let t = [dense(x, Bf16, &[h, n])?, rows(coef, F32, h / 4, n, pitch)?, dense(base, F32, &[h, 2])?, dense(y, Bf16, &[h, n])?];
+        self.go(b, K::ConvB, &t, &[n, side * (h / 8), h / 16, block], [h / 128, 1])
+    }
+
+    /// The best 16 of each of [`PARTS`] parts of `n` rows of `v` logits, then of each row: `parts` holds
+    /// the values and ids between the two launches, `best` the ids and scores `{16, n}` behind them.
+    pub(crate) fn topk(&self, b: Bind<'_, '_>, logits: Span, parts: [Span; 2], best: [Span; 2], v: u32, n: u32) -> Result<[Operation; 2]> {
+        let between = [dense(parts[0], F32, &[64, PARTS, n])?, dense(parts[1], I32, &[64, PARTS, n])?];
+        let first = self.go(b, K::TopK1, &[dense(logits, Bf16, &[v, n])?, between[0], between[1]], &[PARTS, v / 128], [PARTS * n, 1])?;
+        let t = [between[0], between[1], dense(best[0], I32, &[16, n])?, dense(best[1], F32, &[16, n])?];
+        Ok([first, self.go(b, K::TopK2, &t, &[PARTS], [n, 1])?])
+    }
+
+    /// How well each candidate of the `n` rows of a block follows each of the row before.
+    /// `[ids, scores, projection, before, after, tokens]`: the candidates of [`Kernels::topk`], the
+    /// projected rows, the selector's two tables of `v` tokens and the block's tokens.
+    pub(crate) fn score(&self, b: Bind<'_, '_>, [ids, own, proj, before, after, tokens]: [Span; 6], out: Span, v: u32, n: u32) -> Result<Operation> {
+        let table = |s| dense(s, Bf16, &[256, v]);
+        let t = [dense(ids, I32, &[16, n])?, dense(own, F32, &[16, n])?, dense(proj, Bf16, &[256, n])?, table(before)?, table(after)?, dense(tokens, I32, &[n])?, dense(out, F32, &[16, 16, n - 1])?];
+        self.go(b, K::Score, &t, &[], [n - 1, 1])
+    }
+
+    /// The best chain through those scores, and by row the second and third choice behind it.
+    pub(crate) fn walk(&self, b: Bind<'_, '_>, scores: Span, ids: Span, chain: [Span; 3], n: u32) -> Result<Operation> {
+        let one = |s| dense(s, I32, &[n - 1]);
+        let t = [dense(scores, F32, &[16, 16, n - 1])?, dense(ids, I32, &[16, n])?, one(chain[0])?, one(chain[1])?, one(chain[2])?];
+        self.go(b, K::Walk, &t, &[], [1, 1])
+    }
+
+    /// The tokens of a step that verifies `k` drafts: `token`, then the first of `drafts`. `zero`: a word
+    /// that holds 0.
+    pub(crate) fn next(&self, b: Bind<'_, '_>, token: Span, zero: Span, drafts: Span, out: Span, k: u32) -> Result<Operation> {
+        let d = dense(drafts, I32, &[k])?;
+        self.go(b, K::Next, &[dense(token, I32, &[1, 1])?, dense(zero, I32, &[1])?, d, d, d, dense(out, I32, &[k + 1])?], &[k], [1, 1])
+    }
 }
+
+/// The parts of the vocabulary that [`Kernels::topk`] works in.
+pub(crate) const PARTS: u32 = crate::engine::direct_select::DEFAULT_CHUNKS;
 
 #[cfg(test)]
 mod tests {
@@ -1286,6 +1534,10 @@ mod tests {
         assert_eq!(KERNELS[K::SoftCapBan as usize].file, "ga_softcap_ban_gaudi2.o");
         assert_eq!(KERNELS[K::Norm8 as usize].file, "ga_rmsnorm_fp8_gaudi2.o");
         assert_eq!(KERNELS[K::ResNormS8 as usize].file, "ga_resnorms_fp8_gaudi2.o");
+        assert_eq!(KERNELS[K::Core8Halfx8 as usize].file, "ga_core8_fp8_half_gaudi2.o");
+        assert_eq!(KERNELS[K::Core2 as usize].file, "ga_core2_gaudi2.o");
+        assert_eq!(KERNELS[K::ConvB as usize].file, "df_convb_gaudi2.o");
+        assert_eq!(KERNELS[K::Next as usize].file, "df_next_gaudi2.o");
     }
 
     #[test]

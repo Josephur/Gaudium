@@ -4,13 +4,10 @@
  "one_load": true,
  "variants": [
   {"name": "bf16", "args": ["--precision", "bf16", "--spec", "dflash2", "--draft-model", "{models}/Qwen4-35B-A3B-Dflash2"]},
-  {"name": "fp8", "args": ["--precision", "fp8", "--spec", "dflash2", "--draft-model", "{models}/Qwen4-35B-A3B-Dflash2",
+  {"name": "fp8-all", "args": ["--precision", "fp8-all", "--spec", "dflash2", "--draft-model", "{models}/Qwen4-35B-A3B-Dflash2",
                            "--fp8-act", "{models}/Qwen4-35B-A3B-gaudium-pc/act_scales_lc.txt",
                            "--fp8-cache", "{models}/Qwen4-35B-A3B-gaudium-pc"]},
-  {"name": "fp8-wo-bf16", "args": ["--precision", "fp8-wo-bf16", "--spec", "dflash2", "--draft-model", "{models}/Qwen4-35B-A3B-Dflash2",
-                                   "--fp8-act", "{models}/Qwen4-35B-A3B-gaudium-pc/act_scales_lc.txt",
-                                   "--fp8-cache", "{models}/Qwen4-35B-A3B-gaudium-pc"]},
-  {"name": "hybrid-moe-fp8", "args": ["--precision", "hybrid-moe-fp8", "--spec", "dflash2", "--draft-model", "{models}/Qwen4-35B-A3B-Dflash2",
+  {"name": "fp8", "args": ["--precision", "fp8", "--spec", "dflash2", "--draft-model", "{models}/Qwen4-35B-A3B-Dflash2",
                                       "--fp8-act", "{models}/Qwen4-35B-A3B-gaudium-pc/act_scales_lc.txt",
                                       "--fp8-cache", "{models}/Qwen4-35B-A3B-gaudium-pc"]}
  ],

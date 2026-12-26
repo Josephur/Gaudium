@@ -23,8 +23,10 @@
 //! a request brings them (`prefix_cache::Reuse::Ahead`). What was read, used and thrown away is counted
 //! ([`Counts`]).
 //!
-//! Not read ahead: requests with images, videos or audio, or `cache_prompt: false`, and chats that are
-//! steered: whose last request did not run without steering from start to end ([`Steer`]). The opening is
+//! The images, videos and clips of a conversation go to the engine again as its last request had them
+//! ([`Media`]). It encodes only those among the rows it reads, and those stand in front of the reply.
+//!
+//! Not read ahead: requests with `cache_prompt: false`, and chats that are steered: whose last request did not run without steering from start to end ([`Steer`]). The opening is
 //! read without steering, so a next request that is steered goes on from none of it
 //! (`prefix_cache::Reuse::Asked`). Nor do the graph engines with several lanes read ahead: only Direct ones
 //! find the lane of a conversation again ([`finds_the_lane`]). [`left_out`] says so when the server starts.
@@ -34,12 +36,13 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use super::outparse::OutputParser;
-use super::{prepare_prompt, refused_prompts, AppState, Lifecycle, RegisteredModel};
+use super::{audio_in::RequestClips, ids_with_media, prepare_prompt, refused_prompts, AppState, Lifecycle, RegisteredModel};
 use crate::engine::qwen3::prefix_cache::PrefixStats;
 use crate::json::{self, JsonValue};
 use crate::signals::LoadStop;
 use crate::steer::{Ask, Steering};
 use crate::verified::{pc_anchor_tiles, tp_fits, tp_starts};
+use crate::vision::media::{MediaPart, RequestMedia};
 
 /// The text the next message is rendered as while the opening is cut: private-use characters,
 /// which no template rewrites and no client sends.
@@ -68,7 +71,8 @@ impl Steer {
     pub fn new(of: Option<Arc<Steering>>, ask: Option<Ask>) -> Self {
         // (the version first: a change in between then counts as one behind the request's start)
         let version = of.as_ref().map_or(0, |st| st.version());
-        let on = of.as_ref().is_some_and(|st| ask.and_then(|a| a.enabled).unwrap_or_else(|| st.control().enabled));
+        // (without a file read yet the server's control is as it starts: off)
+        let on = ask.and_then(|a| a.enabled).unwrap_or_else(|| of.as_ref().is_some_and(|st| st.control().enabled));
         Self { of, ask, on, version }
     }
 
@@ -81,6 +85,25 @@ impl Steer {
     /// Whether a next request that names what this one did would be steered now.
     fn on_next(&self) -> bool {
         self.ask.is_none() && self.of.as_ref().is_some_and(|st| st.control().enabled)
+    }
+}
+
+/// The images, videos and clips of a conversation, prepared as its last request had them (the default: none).
+#[derive(Default)]
+pub(super) struct Media {
+    seen: Option<RequestMedia>,
+    clips: RequestClips,
+    /// What the opening names, by which a refused prompt is known again.
+    parts: Vec<MediaPart>,
+}
+
+impl Media {
+    pub fn new(seen: Option<RequestMedia>, clips: RequestClips) -> Self {
+        Self { seen, clips, parts: Vec::new() }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.seen.is_none() && self.clips.is_empty()
     }
 }
 
@@ -97,11 +120,13 @@ pub(super) struct Ahead {
     pub read: (u64, u64),
     /// Its last request's steering.
     pub steer: Steer,
+    /// What its opening shows beside the text; let go once nothing of it is to be read any more.
+    media: Media,
 }
 
 impl Ahead {
     pub fn new(idx: usize, last: Vec<i32>, ids: Vec<i32>, steer: Steer) -> Self {
-        Self { idx, last, ids, pending: true, read: (0, 0), steer }
+        Self { idx, last, ids, pending: true, read: (0, 0), steer, media: Media::default() }
     }
 
     /// Whether `prompt` is of the same conversation: it holds more of the opening than the last prompt
@@ -198,11 +223,12 @@ impl TurnPrefill {
 
     /// A request of model `idx` has run, with this prompt from row `reused` on: nothing is read for its
     /// conversation any more, nor for any other whose rows it wrote over (with one lane: all). Called
-    /// before the card can be idle again. A request that began with steering on used none of it.
+    /// before the card can be idle again. `steered`: a request that began with steering on really was steered
+    /// (with a dose of 0 none is), and used none of it.
     /// What [`Self::put`] is to know the request by.
     // TODO(rusty-bends-overhaul): with one lane no opening is read behind another conversation's request.
-    pub fn ran(&self, idx: usize, lanes: usize, prompt: &[i32], reused: u64, steer: &Steer) -> u64 {
-        let reused = if steer.on { 0 } else { reused };
+    pub fn ran(&self, idx: usize, lanes: usize, prompt: &[i32], reused: u64, steer: &Steer, steered: bool) -> u64 {
+        let reused = if steer.on && steered { 0 } else { reused };
         let mut chats = self.chats.lock().unwrap();
         if let Some(i) = chats.iter().rposition(|c| c.idx == idx && c.goes_on(prompt)) {
             self.counts.settle(chats.remove(i).read, reused);
@@ -247,26 +273,19 @@ impl TurnPrefill {
 }
 
 /// Why nothing is read ahead for a model at all, or for which of its requests: a line for the log when
-/// the server starts. The model's chats find their lane again, it is served with steering, and takes images
-/// or audio.
-fn left_out(id: &str, finds: bool, steered: bool, vision: bool, audio: bool) -> String {
+/// the server starts. The model's chats find their lane again, and it is served with steering.
+fn left_out(id: &str, finds: bool, steered: bool) -> String {
     if !finds {
         return format!("[turn-prefill] {id}: nothing is read ahead, because it is served in several lanes and not by a Direct engine");
     }
-    let media = match (vision, audio) {
-        (false, false) => "",
-        (true, false) => " Turns with images or videos are not.",
-        (false, true) => " Turns with audio are not.",
-        (true, true) => " Turns with images, videos or audio are not.",
-    };
     let steering = if steered { " Chats that are steered are not." } else { "" };
-    format!("[turn-prefill] {id}: the next turn is read ahead after a pause of {} ms.{media}{steering}", PAUSE.as_millis())
+    format!("[turn-prefill] {id}: the next turn is read ahead after a pause of {} ms.{steering}", PAUSE.as_millis())
 }
 
 /// [`left_out`] of a served model.
 pub(super) fn told(m: &RegisteredModel, direct: bool) -> String {
     let steered = crate::nic::options::get().steer_for(Some(&m.id)).is_some();
-    left_out(&m.id, finds_the_lane(m.lanes, direct), steered, m.vision.is_some(), m.audio.is_some())
+    left_out(&m.id, finds_the_lane(m.lanes, direct), steered)
 }
 
 /// The thread that reads ahead once the pause is over. It ends when `stopping` says so.
@@ -321,16 +340,25 @@ impl Drop for TurnBlock<'_> {
     }
 }
 
+/// The names a message's reasoning comes under.
+const REASONING: [&str; 2] = ["reasoning_content", "reasoning"];
+
 /// The chat body of the next turn's opening: the request's body with `reply` (the assistant
 /// message the server returned) appended, then the placeholder message: the result of the first
-/// call when the reply called tools, else a user message. `None` when the body has no message
-/// list or asks to continue its final message.
-pub(super) fn next_turn_body(val: &JsonValue, reply: JsonValue, first_call: Option<&str>) -> Option<JsonValue> {
+/// call when the reply called tools, else a user message. A client that sent earlier replies without their
+/// reasoning will send this one so too. `None` when the body has no message list or asks to continue its
+/// final message.
+pub(super) fn next_turn_body(val: &JsonValue, mut reply: JsonValue, first_call: Option<&str>) -> Option<JsonValue> {
     let fields = val.as_object()?;
     if val.get("continue_final_message").and_then(JsonValue::as_bool) == Some(true) {
         return None;
     }
     let mut messages = val.get("messages")?.as_array()?.to_vec();
+    let replies = || messages.iter().filter(|m| m.get("role").and_then(JsonValue::as_str) == Some("assistant"));
+    let reasons = |m: &JsonValue| REASONING.iter().any(|k| m.get(k).and_then(JsonValue::as_str).is_some_and(|r| !r.is_empty()));
+    if let (true, JsonValue::Object(parts)) = (replies().next().is_some() && !replies().any(reasons), &mut reply) {
+        parts.retain(|(k, _)| !REASONING.contains(&k.as_str()));
+    }
     messages.push(reply);
     let tail = match first_call {
         Some(id) => vec![
@@ -353,12 +381,16 @@ pub(super) fn next_turn_body(val: &JsonValue, reply: JsonValue, first_call: Opti
     Some(JsonValue::Object(out))
 }
 
-/// The tokens of the next turn's opening (`body` rendered as a request is, cut where the
-/// placeholder starts) and whether the rendering carries images or videos. `None` when the
-/// template does not show the placeholder.
-pub(super) fn opening_ids(a2ui: bool, m: &RegisteredModel, body: &JsonValue) -> Option<(Vec<i32>, bool)> {
-    let prompt = prepare_prompt(a2ui, m, body).ok()?;
-    Some((prompt.encode_until(&m.tokenizer, MARK)?, !prompt.media.is_empty()))
+/// The tokens of the next turn's opening: `body` rendered as a request is, cut where the placeholder
+/// starts, with the `media` of the conversation written in. `None` when the template does not show the
+/// placeholder, or `media` is not what the conversation has.
+pub(super) fn opening_ids(a2ui: bool, m: &RegisteredModel, body: &JsonValue, media: &mut Media) -> Option<Vec<i32>> {
+    let mut prompt = prepare_prompt(a2ui, m, body).ok()?.cut_at(MARK)?;
+    media.parts = std::mem::take(&mut prompt.media);
+    if media.is_empty() != media.parts.is_empty() {
+        return None;
+    }
+    ids_with_media(m, &prompt, media.seen.as_ref(), &media.clips).ok()
 }
 
 /// Whether an engine reads the next turn of a conversation in the lane that holds it: there is one, or the
@@ -368,11 +400,11 @@ fn finds_the_lane(lanes: usize, direct: bool) -> bool {
 }
 
 /// Whether a reply's next turn may be read ahead, before anything is rendered. `ended`: the reply ended
-/// whole (not cancelled or failed); `media`: its request carried images, videos or audio; `keeps`: its
-/// request lets later ones go on from it; `steer`: its steering.
+/// whole (not cancelled or failed); `keeps`: its request lets later ones go on from it; `steer`: its
+/// steering.
 // TODO(rusty-bends-overhaul): never without the flag.
-fn may_offer(flag: bool, media: bool, ended: bool, keeps: bool, steer: &Steer) -> bool {
-    flag && ended && keeps && !media && steer.off()
+fn may_offer(flag: bool, ended: bool, keeps: bool, steer: &Steer) -> bool {
+    flag && ended && keeps && steer.off()
 }
 
 /// The rows of an opening of `n` tokens a later prompt can go on from, in tiles of `tile` (0: the engine
@@ -387,8 +419,8 @@ fn worth(n: usize, tile: u64) -> (u64, usize) {
     (rows, (rows as usize + TAIL).min(n))
 }
 
-/// After a reply: leaves the next turn's opening pending. `last`: the prompt the engine got last; `ran`:
-/// what [`TurnPrefill::ran`] gave for its request;
+/// After a reply: leaves the next turn's opening pending. `last`: the prompt the engine got last; `media`:
+/// what its request showed; `ran`: what [`TurnPrefill::ran`] gave for its request;
 /// the rest as in [`may_offer`].
 #[allow(clippy::too_many_arguments)]
 pub(super) fn offer(
@@ -398,24 +430,24 @@ pub(super) fn offer(
     parser: &OutputParser,
     ended: bool,
     last: Vec<i32>,
-    media: bool,
+    mut media: Media,
     keeps: bool,
     steer: Steer,
     ran: u64,
 ) {
     let m = &state.models[idx];
     // decided before anything is rendered (with the feature off, nothing is)
-    if !finds_the_lane(m.lanes, state.is_direct(idx)) || !may_offer(state.cfg.turn_prefill, media, ended, keeps, &steer) {
+    if !finds_the_lane(m.lanes, state.is_direct(idx)) || !may_offer(state.cfg.turn_prefill, ended, keeps, &steer) {
         return;
     }
     let Ok(reply) = json::parse_json(&super::assistant_message_json(parser)) else {
         return;
     };
     let first_call = parser.tool_calls().first().map(|c| c.id.as_str());
-    let opening = next_turn_body(val, reply, first_call).and_then(|b| opening_ids(state.cfg.a2ui, m, &b));
-    let Some((ids, false)) = opening else { return };
+    let opening = next_turn_body(val, reply, first_call).and_then(|b| opening_ids(state.cfg.a2ui, m, &b, &mut media));
+    let Some(ids) = opening else { return };
     if tp_fits(ids.len() as u64, shares(&last, &ids) as u64, m.max_ctx) {
-        state.turn.put(Ahead::new(idx, last, ids, steer), m.lanes, ran);
+        state.turn.put(Ahead { media, ..Ahead::new(idx, last, ids, steer) }, m.lanes, ran);
     }
 }
 
@@ -450,9 +482,12 @@ pub(super) fn run(state: &AppState) {
     let mut gen_err: Option<String> = None;
     let stats = engine.prefix_stats().unwrap_or_default();
     let (rows, tokens) = worth(chat.ids.len(), stats.tile);
-    let ids = &chat.ids[..tokens];
+    // (a prompt that ends inside an image would be refused)
+    // TODO(rusty-bends-overhaul): an opening with media is handed over with every row of each.
+    let ids = if chat.media.is_empty() { &chat.ids[..tokens] } else { &chat.ids[..] };
+    let heard: Vec<_> = chat.media.clips.heard().cloned().collect();
     // (the next turn would begin with these rows)
-    let known = refused_prompts::Known { model: chat.idx, ids, media: &[], audio: &[], steer: refused_prompts::steer(chat.steer.ask), body: &JsonValue::Null };
+    let known = refused_prompts::Known { model: chat.idx, ids, media: &chat.media.parts, audio: &heard, steer: refused_prompts::steer(chat.steer.ask), body: &JsonValue::Null };
     // only an engine with prefix reuse keeps what the prefill writes, and only behind whole tiles
     let gains = stats.slots > 0 && rows > worth(shares(&chat.last, &chat.ids), stats.tile).0.max(chat.read.1);
     // (a chat that would be steered now has no use for it)
@@ -461,12 +496,22 @@ pub(super) fn run(state: &AppState) {
         let steering = super::insight::steering_of(state.insight_off(chat.idx).as_deref(), id);
         let off = steering.map(|_| crate::steer::Request::off());
         let t0 = Instant::now();
-        match engine.read_ahead(&chat.last, ids, off, &turn.cancel) {
+        let shown = chat.media.seen.clone().map_or_else(Vec::new, RequestMedia::into_tower_inputs);
+        let given = if shown.is_empty() { Ok(()) } else { engine.set_request_images(shown) }
+            .and_then(|()| if heard.is_empty() { Ok(()) } else { engine.set_request_audio(heard.clone()) });
+        let ran = given.and_then(|()| engine.read_ahead(&chat.last, ids, off, &turn.cancel));
+        engine.release_vision_embeddings();
+        if !chat.media.is_empty() {
+            // (what no lane took is not the next request's)
+            // TODO(rusty-bends-overhaul): behind a read ahead the engine holds no media for a request.
+            let _ = (engine.set_request_images(Vec::new()), engine.set_request_audio(Vec::new()));
+        }
+        match ran {
             Ok(Some(rep)) => {
                 let now = engine.prefix_stats().unwrap_or_default();
                 // (an engine that does not count its rows has read all of them, or says nothing)
                 let read = match now.ahead_rows.saturating_sub(stats.ahead_rows) {
-                    0 if stats.tile == 0 && !rep.stopped_by_cancel => tokens as u64 - rep.reused_tokens,
+                    0 if stats.tile == 0 && !rep.stopped_by_cancel => ids.len() as u64 - rep.reused_tokens,
                     n => n,
                 };
                 let upto = (rep.reused_tokens + read).min(rows);
@@ -510,6 +555,9 @@ pub(super) fn run(state: &AppState) {
         return;
     }
     let failed = gen_err.is_some();
+    if !chat.pending {
+        chat.media = Media::default();
+    }
     let mut s = state.slot.lock().unwrap();
     // (the last request stays the last one)
     s.prefix = engine.prefix_stats().map(|now| match before {
@@ -531,6 +579,27 @@ mod tests {
 
     fn body(s: &str) -> JsonValue {
         json::parse_json(s).unwrap()
+    }
+
+    /// Templates that write earlier reasoning into a prompt do so where the client sends it back. What it did
+    /// with the earlier replies tells; before there is one, it is taken to send it.
+    #[test]
+    fn a_reply_is_expected_back_with_its_reasoning_where_earlier_ones_were() {
+        let reply = || body(r#"{"role":"assistant","content":"Hello","reasoning_content":"Hm."}"#);
+        for (earlier, comes) in [
+            ("", true),
+            (r#"{"role":"assistant","content":"A"},"#, false),
+            (r#"{"role":"assistant","content":"A","reasoning_content":""},"#, false),
+            (r#"{"role":"assistant","content":"A","reasoning_content":"R"},"#, true),
+            (r#"{"role":"assistant","content":"A","reasoning":"R"},"#, true),
+            (r#"{"role":"assistant","content":"A"},{"role":"user","content":"B"},{"role":"assistant","content":"C","reasoning_content":"R"},"#, true),
+        ] {
+            let val = body(&format!(r#"{{"messages":[{{"role":"user","content":"Hi","reasoning_content":"no reply"}},{earlier}{{"role":"user","content":"Go on"}}]}}"#));
+            let next = next_turn_body(&val, reply(), None).unwrap();
+            let msgs = next.get("messages").unwrap().as_array().unwrap();
+            let last = &msgs[msgs.len() - 2];
+            assert_eq!((last.get("content").unwrap().as_str(), last.get("reasoning_content").is_some()), (Some("Hello"), comes), "{earlier}");
+        }
     }
 
     #[test]
@@ -566,10 +635,10 @@ mod tests {
     }
 
     #[test]
-    fn only_a_whole_text_reply_that_may_be_reused_is_gone_on_from() {
-        for i in 0..16 {
-            let [flag, media, ended, keeps] = [1, 2, 4, 8].map(|b| i & b != 0);
-            assert_eq!(may_offer(flag, media, ended, keeps, &Steer::default()), i == 1 + 4 + 8);
+    fn only_a_whole_reply_that_may_be_reused_is_gone_on_from() {
+        for i in 0..8 {
+            let [flag, ended, keeps] = [1, 2, 4].map(|b| i & b != 0);
+            assert_eq!(may_offer(flag, ended, keeps, &Steer::default()), i == 7);
         }
     }
 
@@ -600,18 +669,31 @@ mod tests {
                 set(!on);
                 set(on);
             }
-            assert_eq!((steer.off(), may_offer(true, false, true, true, &steer)), (off, off), "{on} {changes} {ask:?}");
+            assert_eq!((steer.off(), may_offer(true, true, true, &steer)), (off, off), "{on} {changes} {ask:?}");
             assert_eq!(steer.on_next(), on && ask.is_none());
         }
+        // a model whose file no load has read yet: a request that names steering counts as steered
+        assert!([None, names(false)].into_iter().all(|ask| Steer::new(None, ask).off()));
+        assert!(!Steer::new(None, names(true)).off());
         let (last, opening) = (ids(1_000, 1), [ids(1_000, 1), ids(700, 3)].concat());
         let next = [&opening[..], &ids(90, 4)].concat();
-        for (on, ask, counts) in [(false, None, [1_024, 0]), (true, None, [0, 1_024]), (false, names(true), [0, 1_024]), (true, names(false), [1_024, 0])] {
+        // (`steered`: what the engine made of it; a dose of 0 in mode manual steers nothing, and a run that
+        // was steered later, behind a change of the control, began on those rows)
+        for (on, ask, steered, counts) in [
+            (false, None, false, [1_024, 0]),
+            (false, None, true, [1_024, 0]),
+            (true, None, true, [0, 1_024]),
+            (true, None, false, [1_024, 0]),
+            (false, names(true), true, [0, 1_024]),
+            (false, names(true), false, [1_024, 0]),
+            (true, names(false), false, [1_024, 0]),
+        ] {
             let turn = TurnPrefill::default();
             set(false);
             turn.put(Ahead { pending: false, read: (512, 1_536), ..Ahead::new(0, last.clone(), opening.clone(), of(None)) }, 1, turn.ran.load(Ordering::Relaxed));
             set(on);
             // (rows an earlier request with the same dose left are none of those)
-            turn.ran(0, 1, &next, 1_536, &of(ask));
+            turn.ran(0, 1, &next, 1_536, &of(ask), steered);
             assert_eq!((super::tests::of(&turn.counts), turn.chats.lock().unwrap().len()), (counts, 0), "{on} {ask:?}");
         }
     }
@@ -640,15 +722,15 @@ mod tests {
         // two lanes: a turn of one chat leaves the other's
         turn.put(read(&a, &oa, (512, 1536)), 2, turn.ran.load(Ordering::Relaxed));
         turn.put(read(&b, &ob, (512, 1536)), 2, turn.ran.load(Ordering::Relaxed));
-        turn.ran(0, 2, &next(&oa, 5), 1024, &Steer::default());
+        turn.ran(0, 2, &next(&oa, 5), 1024, &Steer::default(), false);
         assert_eq!((of(&turn.counts), turn.chats.lock().unwrap().len()), ([512, 512], 1));
         assert!(turn.json().contains("\"used_tokens\":512,\"unused_tokens\":512,\"waiting_tokens\":1024"), "{}", turn.json());
         // a chat nobody read ahead for, and another model's
-        turn.ran(0, 2, &ids(400, 6), 0, &Steer::default());
-        turn.ran(1, 1, &next(&ob, 5), 1536, &Steer::default());
+        turn.ran(0, 2, &ids(400, 6), 0, &Steer::default(), false);
+        turn.ran(1, 1, &next(&ob, 5), 1536, &Steer::default(), false);
         assert_eq!(of(&turn.counts), [512, 512]);
         // the last message sent again: nothing of the reply is used
-        turn.ran(0, 2, &b, 512, &Steer::default());
+        turn.ran(0, 2, &b, 512, &Steer::default(), false);
         assert_eq!((of(&turn.counts), turn.chats.lock().unwrap().len()), ([512, 1536], 0));
         // no more of them than lanes, the oldest goes; the same chat's next one replaces it
         for (last, opening) in [(&a, &oa), (&b, &ob), (&b, &ob), (&oa, &ob)] {
@@ -656,7 +738,7 @@ mod tests {
         }
         assert_eq!((of(&turn.counts), turn.chats.lock().unwrap().len()), ([512, 1538], 2));
         // with one lane every request writes over what was read, and a release of the card loses all
-        turn.ran(0, 1, &ids(400, 6), 0, &Steer::default());
+        turn.ran(0, 1, &ids(400, 6), 0, &Steer::default(), false);
         assert_eq!((of(&turn.counts), turn.chats.lock().unwrap().len()), ([512, 1540], 0));
         turn.put(Ahead::new(0, a.clone(), oa.clone(), Steer::default()), 1, turn.ran.load(Ordering::Relaxed));
         assert!(turn.pending());
@@ -686,7 +768,7 @@ mod tests {
                         continue;
                     }
                     let prompt = [&chats[c][..], &ids(100, 5)].concat();
-                    let seen = turn.ran(0, lanes, &prompt, chats[c].len() as u64 / 512 * 512, &Steer::default());
+                    let seen = turn.ran(0, lanes, &prompt, chats[c].len() as u64 / 512 * 512, &Steer::default(), false);
                     held = Some(c);
                     untaken.push((c, prompt, seen));
                 }
@@ -717,12 +799,10 @@ mod tests {
 
     #[test]
     fn the_server_says_at_the_start_what_it_does_not_read_ahead() {
-        let all = left_out("m", true, true, true, true);
-        assert!(all.contains("m: the next turn is read ahead") && all.ends_with("are not. Chats that are steered are not."), "{all}");
-        assert!(left_out("m", false, true, true, true).ends_with("nothing is read ahead, because it is served in several lanes and not by a Direct engine"));
+        let steered = left_out("m", true, true);
+        assert!(steered.contains("m: the next turn is read ahead") && steered.ends_with("500 ms. Chats that are steered are not."), "{steered}");
+        assert!(left_out("m", true, false).ends_with("500 ms."));
+        assert!(left_out("m", false, true).ends_with("nothing is read ahead, because it is served in several lanes and not by a Direct engine"));
         assert_eq!([(1, false), (1, true), (2, true), (2, false), (0, false)].map(|(lanes, direct)| finds_the_lane(lanes, direct)), [true, true, true, false, false]);
-        for (vision, audio, says) in [(false, false, "500 ms."), (true, false, "with images or videos are not."), (false, true, "with audio are not."), (true, true, "with images, videos or audio are not.")] {
-            assert!(left_out("m", true, false, vision, audio).ends_with(says));
-        }
     }
 }

@@ -295,17 +295,19 @@ impl ChatPrompt {
         }
     }
 
-    /// The ids in front of the first `mark` of the data, as the whole prompt has them.
-    pub(super) fn encode_until(&self, tok: &Tokenizer, mark: &str) -> Option<Vec<i32>> {
-        let Some(segs) = &self.segments else {
-            let text = self.to_expand();
-            return text.find(mark).map(|at| self.encode(tok, &text[..at]));
-        };
-        let k = segs.iter().position(|s| s.text.contains(mark))?;
-        let mut segs = segs[..=k].to_vec();
-        let at = segs[k].text.find(mark)?;
-        segs[k].text.truncate(at);
-        Some(crate::model_text::encode_qwen4_segments(tok, &segs))
+    /// The prompt in front of the first `mark` of the data: its ids are those the whole prompt has there.
+    pub(super) fn cut_at(mut self, mark: &str) -> Option<Self> {
+        if let Some(segs) = &mut self.segments {
+            let k = segs.iter().position(|s| s.text.contains(mark))?;
+            segs.truncate(k + 1);
+            let at = segs[k].text.find(mark)?;
+            segs[k].text.truncate(at);
+        } else {
+            let text = self.typed.as_mut().map_or(&mut self.text, |t| &mut t.text);
+            let at = text.find(mark)?;
+            text.truncate(at);
+        }
+        Some(self)
     }
 }
 

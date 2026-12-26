@@ -20,6 +20,7 @@ import base64
 import concurrent.futures
 import http.client
 import json
+import os
 import re
 import signal
 import struct
@@ -70,7 +71,11 @@ def number_png(text, scale=8):
             for y in range((y0 + 4) * scale, (y1 + 4) * scale):
                 a, b = (12 * i + 5 + x0) * scale, (12 * i + 5 + x1) * scale
                 rows[y][3 * a:3 * b] = b"\x10\x10\x60" * (b - a)
-    raw = b"".join(b"\0" + bytes(r) for r in rows)
+    return png(b"".join(rows), w, h)
+
+
+def png(rgb, w, h):
+    raw = b"".join(b"\0" + rgb[3 * w * y:3 * w * (y + 1)] for y in range(h))
 
     def chunk(kind, data):
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
@@ -78,8 +83,8 @@ def number_png(text, scale=8):
             + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
 
 
-def data_url(png):
-    return "data:image/png;base64," + base64.b64encode(png).decode()
+def data_url(data, kind="image/png"):
+    return f"data:{kind};base64," + base64.b64encode(data).decode()
 
 
 def image(text, scale=16):
@@ -652,6 +657,44 @@ def video(c):
     need(all(n in r.text for n in ("24", "58", "35")), f"read {r.text[:400]!r} ({r.finish})")
 
 
+@check("video and JPEG files")
+def video_files(c):
+    """A file gives what its pictures give when they are sent one by one: every log probability is the same number, whether
+    the processor or the card decodes it. The files are those of make_video_clips.py."""
+    p = modality(c, "vision")
+    if (p.get("modalities") or {}).get("video") is False:
+        raise Missing("/props offers no video")
+    if not c.videos:
+        raise Missing("left out: no --videos folder given")
+    read = lambda path: open(os.path.join(c.videos, path), "rb").read()
+    names = sorted(n for n in os.listdir(c.videos) if n.endswith((".mp4", ".webm")))
+    need(names, f"no clip in {c.videos}")
+    done, refused = [], []
+    for name in names:
+        def ask(v):
+            r = c.chat(user({"type": "video", "video": v}, "The video shows three different numbers, one after the other. List them in order."),
+                       max_tokens=120, logprobs=True, top_logprobs=20, cache_prompt=False)
+            return r, [[(t["token"], t["logprob"]) for t in [row, *row["top_logprobs"]]] for row in r.logprobs]
+        try:
+            r, got = ask(data_url(read(name), "video/" + name.rsplit(".", 1)[1]))
+        except Refused as e:        # a format this server has switched off, or has no decoder for
+            refused.append(f"{name}: {e}")
+            continue
+        need(all(n in r.text for n in ("24", "58", "35")), f"{name}: read {r.text[:200]!r} ({r.finish})")
+        folder = name.rsplit(".", 1)[0]
+        if os.path.isdir(os.path.join(c.videos, folder)):
+            pictures = sorted(os.listdir(os.path.join(c.videos, folder)))
+            _, same = ask({"frames": [data_url(read(os.path.join(folder, f))) for f in pictures], "fps": 4})
+            need(got and got == same, f"{name}: other values than its pictures give from token "
+                 f"{next((i for i, (a, b) in enumerate(zip(got, same)) if a != b), min(len(got), len(same)))} of {len(got)} on")
+        done.append(name)
+    r = c.chat(user({"type": "image_url", "image_url": {"url": data_url(read("4826.jpg"), "image/jpeg")}}, "Which number does the picture show?"))
+    need("4826" in r.text, f"4826.jpg: read {r.text[:60]!r}")
+    print("    files: " + "; ".join([*done, "4826.jpg", *(f"refused {x[:120]}" for x in refused)]), flush=True)
+    need("h264.mp4" in done, f"no H.264 file was taken: {refused}")
+    need(not c.all_videos or not refused, f"refused: {refused}")
+
+
 @check("images beside text")
 def image_mixed(c):
     """Requests with and without pictures at once. One cancelled while its pictures are read leaves the others alone."""
@@ -1039,6 +1082,8 @@ def main():
     p.add_argument("--only", help="comma-separated parts of check names")
     p.add_argument("--audio", help="a WAV clip of speech")
     p.add_argument("--audio-word", default="country", help="a word its transcript must hold")
+    p.add_argument("--videos", help="the folder that make_video_clips.py wrote")
+    p.add_argument("--all-videos", action="store_true", help="the server has to take every one of them (--vdec gaudi2)")
     p.add_argument("--out", help="write the result as JSON")
     p.add_argument("--log", default="request-features-server.log", help="the started server's output")
     argv, command = sys.argv[1:], []
@@ -1048,6 +1093,7 @@ def main():
     a = p.parse_args(argv)
     c = Client(a.url, a.model, a.timeout, a.api_key)
     c.audio = (a.audio, a.audio_word) if a.audio else None
+    c.videos, c.all_videos = a.videos, a.all_videos
     # stopped from outside: still stop the server and wait for it, so that it leaves the card clean
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     server = subprocess.Popen(command, stdout=open(a.log, "wb"), stderr=subprocess.STDOUT) if command else None

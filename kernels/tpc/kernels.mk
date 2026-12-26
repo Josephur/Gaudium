@@ -591,6 +591,8 @@ $(foreach sh,$(ATT_SHAPES),$(foreach k,$(ATT_VARIANT_KERNELS),$(eval $(call SHAP
 
 # Qwen4 on the Direct engine shifts the table rows of its positions by the second word of the cursor.
 $(eval $(call SHAPE_VARIANT_RULE,attn_prepo,attn_prep_gaudi2.c,-DROPE_AT,g2q8,-DATT_NKV=2 -DATT_GQ=8))
+# The same with FP8 values in the cache (--kv-cache bf16-fp8); their readers are the -DV8 builds of the QSA copies below.
+$(eval $(call SHAPE_VARIANT_RULE,attn_prepov8,attn_prep_gaudi2.c,-DROPE_AT+-DV8,g2q8,-DATT_NKV=2 -DATT_GQ=8))
 
 # ---- 128-channel attention heads (plain Qwen3: Qwen3-8B; GUIDs gaudium_attn128_*): attn_shape.h with ATT_DH=128 (one 128-lane row per
 # head, full RoPE, no output gate). ATT128_SHAPES <tag>:<NKV>:<GQ> builds prep / tree prep / post per head-count shape (env.sh exports
@@ -652,13 +654,13 @@ QSA_KERNELS := qsa_prep:qsa_prep_gaudi2.c: qsa_prepo:qsa_prep_gaudi2.c:-DROPE_AT
   attn_softmax_chunkq:attn_softmax_chunk_gaudi2.c:-DQSA attn_softmax_chunkxq:attn_softmax_chunk_gaudi2.c:-DFASTEXP+-DSTAGE+-DQSA \
   attn_softmax_chunkx4q:attn_softmax_chunk_gaudi2.c:-DFASTEXP+-DSTAGE+-DUSE_EXP4+-DQSA \
   attn_softmax_chunk8q:attn_softmax_chunk_gaudi2.c:-DKV8+-DQSA attn_softmax_chunkx8q:attn_softmax_chunk_gaudi2.c:-DKV8+-DFASTEXP+-DQSA \
-  qsa_selectb:qsa_select_gaudi2.c:-fno-reroll-loops+-DBITMAP qsa_gather:qsa_gather_gaudi2.c: qsa_gatherp:qsa_gather_gaudi2.c:-DWIDE_ROWS qsa_sp_softmax:qsa_sp_softmax_gaudi2.c: \
+  qsa_selectb:qsa_select_gaudi2.c:-fno-reroll-loops+-DBITMAP qsa_gather:qsa_gather_gaudi2.c: qsa_gatherp:qsa_gather_gaudi2.c:-DWIDE_ROWS qsa_gatherv8:qsa_gather_gaudi2.c:-DV8 qsa_gatherpv8:qsa_gather_gaudi2.c:-DWIDE_ROWS+-DV8 qsa_sp_softmax:qsa_sp_softmax_gaudi2.c: \
   qsa_sp_softmaxp:qsa_sp_softmax_gaudi2.c:-DWIDE_ROWS \
   qsa_gatherg:qsa_gather_gaudi2.c:-DGROUPS+-DWIDE_ROWS qsa_sp_softmaxg:qsa_sp_softmax_gaudi2.c:-DGROUPS+-DWIDE_ROWS \
-  qsa_selectr:qsa_select_gaudi2.c:-fno-reroll-loops+-DBITMAP+-DRANKS qsa_selectrs:qsa_select_gaudi2.c:-fno-reroll-loops+-DBITMAP+-DRANKS+-DSHORT qsa_near:qsa_near_gaudi2.c: \
+  qsa_selectr:qsa_select_gaudi2.c:-fno-reroll-loops+-DBITMAP+-DRANKS qsa_selectrs:qsa_select_gaudi2.c:-fno-reroll-loops+-DBITMAP+-DRANKS+-DSHORT qsa_near:qsa_near_gaudi2.c: qsa_nearv8:qsa_near_gaudi2.c:-DV8 \
   qsa_sp_softmaxn:qsa_sp_softmax_gaudi2.c:-DNEAR+-DWIDE_ROWS \
   qsa_sp_outp:qsa_sp_out_gaudi2.c:-DWIDE_ROWS \
-  qsa_flat_softmax:qsa_flat_softmax_gaudi2.c: qsa_flat_softmaxp:qsa_flat_softmax_gaudi2.c:-DPACKED qsa_pack:qsa_pack_gaudi2.c: qsa_flat_values:qsa_flat_values_gaudi2.c: \
+  qsa_flat_softmax:qsa_flat_softmax_gaudi2.c: qsa_flat_softmaxp:qsa_flat_softmax_gaudi2.c:-DPACKED qsa_pack:qsa_pack_gaudi2.c: qsa_flat_values:qsa_flat_values_gaudi2.c: qsa_flat_valuesv8:qsa_flat_values_gaudi2.c:-DV8 \
   qsa_sp_out:qsa_sp_out_gaudi2.c: qsa_sp_outd:qsa_sp_out_gaudi2.c:-DDENSE0
 define QSA_RULE
 $$(KDIR)/$(1)_gaudi2.o: $$(TPC_SRC)/$(2) | $$(KDIR)
@@ -668,7 +670,7 @@ KERNEL_ASMS += $$(KDIR)/$(1)_gaudi2.asm
 endef
 $(foreach k,$(QSA_KERNELS),$(eval $(call QSA_RULE,$(word 1,$(subst :, ,$(k))),$(word 2,$(subst :, ,$(k))),$(word 3,$(subst :, ,$(k))))))
 # ---- Gemma 4: attention kernels that take the head counts and widths as scalars (one ELF for every
-# size of the family), the combine per head width (4 / 8 f32 vectors: 256 / 512 channels), the GELU MLP product, the logit soft cap ----
+# size of the family), the combine per head width (2 / 4 / 8 f32 vectors: 128 / 256 / 512 channels), the GELU MLP product, the logit soft cap ----
 GA_KERNELS := ga_prep:ga_prep_gaudi2.c: ga_prepk:ga_prep_gaudi2.c:-DKEQV ga_softmax_ring:ga_softmax_ring_gaudi2.c: \
   ga_combine4:ga_combine_gaudi2.c:-DGA_NV2=4 ga_combine8:ga_combine_gaudi2.c:-DGA_NV2=8 ga_post:ga_post_gaudi2.c: \
   ga_gelu:ga_gelu_gaudi2.c: ga_softcap:ga_softcap_gaudi2.c: ga_qprep:ga_qprep_gaudi2.c: \
@@ -678,7 +680,7 @@ GA_KERNELS := ga_prep:ga_prep_gaudi2.c: ga_prepk:ga_prep_gaudi2.c:-DKEQV ga_soft
   ga_halves:ga_halves_gaudi2.c: ga_core8_half:ga_combine_gaudi2.c:-DGA_NV2=8+-DCORE+-DOCTAVES+-DHALVES ga_core8_fp8_half:ga_combine_gaudi2.c:-DGA_NV2=8+-DCORE+-DFP8+-DOCTAVES+-DHALVES \
   ga_prepv:ga_prep_gaudi2.c:-DVRAW ga_kv:ga_kv_gaudi2.c: ga_softmax_ringx:ga_softmax_ring_gaudi2.c:-DEXT ga_copy:ga_copy_gaudi2.c: ga_clamp:ga_clamp_gaudi2.c: \
   ga_relattn:ga_relattn_gaudi2.c: ga_act:ga_act_gaudi2.c: ga_dwconv:ga_dwconv_gaudi2.c: ga_lnrelu:ga_lnrelu_gaudi2.c: ga_argmax:ga_argmax_gaudi2.c: ga_lnorm:ga_lnorm_gaudi2.c: ga_rmsnorm:ga_rmsnorm_gaudi2.c: \
-  ga_rmsnorm_pad:ga_rmsnorm_gaudi2.c:-DPADDED ga_core4:ga_combine_gaudi2.c:-DGA_NV2=4+-DCORE ga_core8:ga_combine_gaudi2.c:-DGA_NV2=8+-DCORE \
+  ga_rmsnorm_pad:ga_rmsnorm_gaudi2.c:-DPADDED ga_core2:ga_combine_gaudi2.c:-DGA_NV2=2+-DCORE ga_core4:ga_combine_gaudi2.c:-DGA_NV2=4+-DCORE ga_core8:ga_combine_gaudi2.c:-DGA_NV2=8+-DCORE \
   ga_ple:ga_ple_gaudi2.c: ga_resnorm:ga_resnorm_gaudi2.c: ga_resnorms:ga_resnorm_gaudi2.c:-DSCALE \
   ga_rmsnorm_fp8:ga_rmsnorm_gaudi2.c:-DPADDED+-DFP8 ga_core4_fp8:ga_combine_gaudi2.c:-DGA_NV2=4+-DCORE+-DFP8 ga_core8_fp8:ga_combine_gaudi2.c:-DGA_NV2=8+-DCORE+-DFP8 \
   ga_gelu_fp8:ga_gelu_gaudi2.c:-DFP8 ga_resnorm_fp8:ga_resnorm_gaudi2.c:-DFP8 ga_resnorms_fp8:ga_resnorm_gaudi2.c:-DSCALE+-DFP8 \

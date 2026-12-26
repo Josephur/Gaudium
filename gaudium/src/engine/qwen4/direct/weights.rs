@@ -35,8 +35,8 @@ pub(super) fn upload(
 /// the row steps. Fail before any weight is staged.
 // TODO(rusty-bends-overhaul): no FP8 weight request reaches a BF16 Direct program.
 pub(super) fn fp8_unsupported(spec: &ModelSpec) -> Result<()> {
-    if spec.has_fp8_moe() || spec.fp8_quantized || spec.lm_head != crate::engine::lm_head::LmHeadPrecision::Bf16 {
-        return Err("the resident Direct Qwen4 step runs BF16 weights only; FP8 runs on the block verifier".into());
+    if spec.has_fp8_moe() || spec.fp8_values || spec.fp8_quantized || spec.lm_head != crate::engine::lm_head::LmHeadPrecision::Bf16 {
+        return Err("the resident Direct Qwen4 step runs BF16 weights and values only; FP8 runs on the block verifier".into());
     }
     Ok(())
 }

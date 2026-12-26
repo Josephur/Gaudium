@@ -218,6 +218,8 @@ pub(super) fn with(cfg: &ServerConfig, id: &str, choice: &Choice) -> Result<Serv
             Drafter::File(path) => (Some(path.clone()), false),
         };
         o.draft_fp8 = None;
+        // (the second drafter was asked for beside the first one)
+        o.draft_beside = None;
     }
     let kind = planned_drafter_of(&cfg, id).and_then(|(_, word, _)| Kind::ALL.into_iter().find(|k| k.word() == word));
     // (a drafter with one format has no option for it)
@@ -554,15 +556,15 @@ impl Screen<'_> {
         refused.unwrap_or_else(|| State::NotPossible("Nothing here can be combined with it.".into()))
     }
 
-    /// The formats a load with these weights has unasked.
-    fn unasked(&self, weights: Weights) -> Option<Choice> {
+    /// The formats a load with these weights and this drafter has unasked.
+    fn unasked(&self, weights: Weights, drafter: &Drafter) -> Option<Choice> {
         let mut cfg = started(self.base, self.id);
         let act = with(&cfg, self.id, &Choice { weights, ..self.choice.clone() }).ok()?;
         let files = own(&act, self.id).map(|o| (o.fp8_act.clone(), o.fp8_cache.clone()))?;
         let o = options_of(&mut cfg, self.id);
         (o.precision, o.kv_dtype, o.kv_fp8_values, o.draft_fp8) = (weights.precision(), None, None, None);
         (o.fp8_act, o.fp8_cache) = files;
-        (o.draft_model, o.own_mtp) = match &self.choice.drafter {
+        (o.draft_model, o.own_mtp) = match drafter {
             Drafter::None => (None, false),
             Drafter::Own => (None, true),
             Drafter::File(p) => (Some(p.clone()), false),
@@ -575,12 +577,12 @@ impl Screen<'_> {
     /// other, a drafter's format on the drafter.
     fn weights_to(&self, w: Weights) -> Vec<Choice> {
         let now = &self.choice;
-        let usual = |c: &Choice| self.unasked(c.weights).is_some_and(|u| u.cache == c.cache && u.draft_fp8 == c.draft_fp8);
+        let usual = |c: &Choice| self.unasked(c.weights, &c.drafter).is_some_and(|u| u.cache == c.cache && u.draft_fp8 == c.draft_fp8);
         let same = Choice { weights: w, ..now.clone() };
         let mut all = Vec::new();
         // (formats nobody chose follow the weights, as they do at a start)
         if usual(now) {
-            all.extend(self.unasked(w));
+            all.extend(self.unasked(w, &now.drafter));
         }
         for cache in std::iter::once(now.cache).chain(Cache::ALL) {
             for draft_fp8 in [now.draft_fp8, now.draft_fp8.map(|_| false), now.draft_fp8.map(|_| true)] {
@@ -608,8 +610,9 @@ impl Screen<'_> {
         if *d == Drafter::None {
             return vec![with(None)];
         }
-        let target = matches!(self.choice.weights, Weights::Fp8 | Weights::Fp8WoBf16);
-        let mut all = vec![with(Some(self.choice.draft_fp8.unwrap_or(target))), with(Some(target)), with(Some(!target))];
+        // (an FP8 drafter is off where the family leaves it off at a start)
+        let usual = self.unasked(self.choice.weights, d).and_then(|c| c.draft_fp8).unwrap_or(false);
+        let mut all = vec![with(Some(self.choice.draft_fp8.unwrap_or(usual))), with(Some(usual)), with(Some(!usual))];
         all.dedup();
         // (a drafter with one format has it unasked)
         all.sort_by_key(|c| self.unbuilt(c).is_some());
@@ -777,7 +780,7 @@ pub(super) fn asked(cfg: &ServerConfig, id: &str, v: &JsonValue, roots: &[PathBu
 /// The registry's line for `choice` ([`asked`]) of model `id`, after the checks of a start: at `cfg`, which has the
 /// context it is loaded with. `None`: the start's own formats, which need no line. With it the configuration.
 pub(super) fn record(cfg: &ServerConfig, id: &str, choice: &Choice) -> Result<(Option<String>, ServerConfig), String> {
-    admit(cfg, id, choice, context::capacity(cfg)).map_err(|e| plain(e.text()))?;
+    admit(cfg, id, choice, context::capacity(cfg)?).map_err(|e| plain(e.text()))?;
     let next = with(cfg, id, choice)?;
     let line = changed(&next, id).then(|| format!(r#"{{"formats":{},"id":{}}}"#, json_of(choice), jq(id)));
     Ok((line, next))

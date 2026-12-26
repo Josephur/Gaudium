@@ -478,7 +478,7 @@ impl Runtime {
         // descriptor has already required a matching draft precision.
         let resolved = match cfg.precision.of_checkpoint(&model) {
             // (the graph engine runs the rest of an FP8 release of Qwen4 in FP8 too)
-            WeightPrecision::HybridMoeFp8 if !direct && cfg.precision == WeightPrecision::Auto => WeightPrecision::Fp8,
+            WeightPrecision::HybridMoeFp8 if !direct && cfg.precision == WeightPrecision::Auto => WeightPrecision::Fp8All,
             format => format,
         };
         // The final field identifies an independent draft readout, if any.
@@ -494,6 +494,8 @@ impl Runtime {
         } else {
             "None".into()
         };
+        // (the name that seeds of all-weights FP8 have carried from the start)
+        let resolved = if resolved == WeightPrecision::Fp8All { WeightPrecision::Fp8 } else { resolved };
         let precision = format!(
             "{resolved:?}/{:?}/{:?}/{readout}",
             cfg.lm_head, cfg.kv_dtype

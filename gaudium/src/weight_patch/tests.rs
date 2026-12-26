@@ -119,7 +119,7 @@ fn defaults_model_overrides_and_unsupported_modes() {
         &local,
         &opts.for_model(Some("other")).unwrap()
     ));
-    assert!(opts.validate_server(&[], false, false).is_err());
+    assert!(opts.validate_server(&[], &[], false, false).is_err());
     assert!(opts.install(Some("--generate")).is_err());
 }
 
@@ -166,4 +166,14 @@ fn live_files_are_opt_in_and_per_model_and_undo_is_explicit() {
     ] {
         assert!(select(malformed).is_err(), "{malformed}");
     }
+}
+
+/// The live patches of the server tests: only the model `edited` has any.
+pub(super) fn served() -> Options {
+    let patch = |name: &str, tensor: &str| {
+        let text = format!(r#"{{"format":"gaudium-patch-1","name":"{name}","weights":[{{"tensor":"{tensor}","op":"scale","value":2}}]}}"#);
+        Arc::new(Patch::parse(&text).unwrap())
+    };
+    let all = vec![patch("double", "norm.weight"), patch("other", "layers.0.input_layernorm.weight"), patch("absent", "layers.0.nothing.weight")];
+    Options { live: [(Some("edited".into()), all)].into(), files: Default::default() }
 }

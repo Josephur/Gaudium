@@ -174,7 +174,7 @@ impl Sps {
             }
         }
         let max_refs = b.ue_max(16, "reference frames")? as usize;
-        b.flag()?; // gaps in frame_num are filled whether they are announced or not
+        b.flag()?; // whether frame numbers may be left out: the processor fills those in any case, a core gets none
         let width_mbs = 1 + b.ue_max(255, "width")?;
         let height_mbs = 1 + b.ue_max(255, "height")?;
         if !b.flag()? {
@@ -342,10 +342,10 @@ fn chooses_cabac(unit: &[u8]) -> Result<bool, String> {
     b.flag()
 }
 
-/// Whether a file's video is one that a core takes: no CABAC in any parameter set, and no picture
-/// that is too small.
+/// Whether a file's video is one that a core takes: no CABAC in any parameter set, no picture that is
+/// too small, and none that is missing or names one that is.
 // TODO(rusty-bends-overhaul): false for every track of which `refuse_cabac` refuses a packet.
-pub(in crate::media) fn for_card(track: &Mp4VideoTrack, file: &[u8]) -> bool {
+pub fn for_card(track: &Mp4VideoTrack, file: &[u8]) -> bool {
     let fits = |u: &[u8]| match u.first().map(|b| b & 31) {
         Some(7) => Sps::read(&mut Bits::new(&u[1..], HEADER)).is_ok_and(|(_, s)| s.shape().check("H.264", SMALL, None).is_ok()),
         Some(8) => chooses_cabac(u) == Ok(false),
@@ -353,6 +353,29 @@ pub(in crate::media) fn for_card(track: &Mp4VideoTrack, file: &[u8]) -> bool {
     };
     track.params.sps.iter().chain(&track.params.pps).all(|u| fits(u))
         && (0..track.samples.len()).all(|i| track.units(i, file).is_ok_and(|mut units| units.all(|u| u.is_ok_and(fits))))
+        && follows(track, file).is_ok()
+}
+
+/// Reads the slice headers of a whole file, and refuses it for what [`check`] would refuse later, when
+/// the processor can no longer take the file instead.
+// TODO(rusty-bends-overhaul): a core gets no file of which a slice names a picture that is missing.
+fn follows(track: &Mp4VideoTrack, file: &[u8]) -> Result<(), String> {
+    let (mut sets, mut dpb) = (Sets::new(), Dpb::new());
+    let mut started = false;
+    sets.take(track.params.sps.iter().chain(&track.params.pps).map(Vec::as_slice))?;
+    for i in 0..track.samples.len() {
+        let units = track.units(i, file).and_then(Iterator::collect::<Result<Vec<_>, _>>).map_err(|e| e.to_string())?;
+        let Some((h, slices)) = sets.take(units.into_iter().filter(|u| !u.is_empty()))? else { continue };
+        started |= h.idr;
+        if !started {
+            return Err("the stream does not start with a key frame".into());
+        }
+        let sps = sets.of(&h)?;
+        let poc = dpb.start(sps, &h)?;
+        check_slices(&slices, &sets, &dpb, &h, poc[0].min(poc[1]), CHECK_LIMIT)?;
+        dpb.finish(sps, &h, poc, ());
+    }
+    Ok(())
 }
 
 /// Refuses a packet with a picture parameter set for CABAC, whoever would decode it. Damaged CABAC
@@ -592,12 +615,10 @@ pub(in crate::media) fn rules(s: &Sps, p: &Pps, until: Instant) -> Rules {
 /// also read to their end: see [`h264_reader`].
 // TODO(rusty-bends-overhaul): a core never gets a slice that names a missing reference, or a CABAC
 // slice that this did not read to its end.
-fn check<F: Clone>(sent: &[u8], Sets { sps, pps }: &Sets, dpb: &Dpb<F>, first: &Slice, order: i32, limit: Duration) -> Result<(), String> {
-    let p = pps[first.pps].as_ref().ok_or("missing PPS")?;
-    let s = sps[p.sps].as_ref().ok_or("missing SPS")?;
-    let rules = rules(s, p, Instant::now() + limit);
-    let all = rules.width_mbs * rules.height_mbs;
-    if p.cabac && sent.len() > MB_BYTES * all + 4096 {
+fn check<F: Clone>(sent: &[u8], sets: &Sets, dpb: &Dpb<F>, first: &Slice, order: i32, limit: Duration) -> Result<(), String> {
+    let p = sets.pps[first.pps].as_ref().ok_or("missing PPS")?;
+    let s = sets.sps[p.sps].as_ref().ok_or("missing SPS")?;
+    if p.cabac && sent.len() > MB_BYTES * (s.width_mbs * s.height_mbs) as usize + 4096 {
         return Err("damaged H.264: more data than a picture can have".into());
     }
     let units = units(sent);
@@ -605,6 +626,16 @@ fn check<F: Clone>(sent: &[u8], Sets { sps, pps }: &Sets, dpb: &Dpb<F>, first: &
     if units.iter().map(|u| 4 + u.len()).sum::<usize>() != sent.len() {
         return Err("damaged H.264: bytes outside of a slice".into());
     }
+    check_slices(&units, sets, dpb, first, order, limit)
+}
+
+/// [`check`] for the slices of a picture as units.
+fn check_slices<F: Clone>(units: &[&[u8]], Sets { sps, pps }: &Sets, dpb: &Dpb<F>, first: &Slice, order: i32, limit: Duration) -> Result<(), String> {
+    let p = pps[first.pps].as_ref().ok_or("missing PPS")?;
+    let s = sps[p.sps].as_ref().ok_or("missing SPS")?;
+    let rules = rules(s, p, Instant::now() + limit);
+    let all = rules.width_mbs * rules.height_mbs;
+    dpb.check_marking(s, first, order)?;
     let mut next = 0;
     for u in units {
         let h = Slice::read(u, sps, pps)?;
@@ -632,6 +663,8 @@ fn check<F: Clone>(sent: &[u8], Sets { sps, pps }: &Sets, dpb: &Dpb<F>, first: &
     }
     Ok(())
 }
+
+const MISSING: &str = "a picture that is needed for a later one is missing";
 
 /// A picture kept for reference. `F` is the frame memory; tests use a number.
 #[derive(Clone, Debug)]
@@ -769,6 +802,20 @@ impl<F: Clone> Dpb<F> {
         }
     }
 
+    /// What comes before a picture for a core: a key frame drops all others, and no frame number may be
+    /// missing or come twice (clause 7.4.3), not even where the stream says that it leaves some out:
+    /// the pictures that [`Self::fill_gap`] makes up are no references. Returns its order.
+    fn start(&mut self, s: &Sps, h: &Slice) -> Result<[i32; 2], String> {
+        if h.idr {
+            *self = Self::new();
+        }
+        let next = (self.prev_ref_frame_num + 1) % (1 << s.frame_num_len);
+        if if h.idr { h.frame_num != 0 || !h.reference } else { h.frame_num != next } {
+            return Err("damaged H.264: a picture is missing or comes twice".into());
+        }
+        Ok(self.order(s, h))
+    }
+
     /// Initial order of the references for P slices, and for list 0 and 1 of B slices
     /// (clause 8.2.4.2), as slot numbers.
     pub fn lists(&self, frame_num: u32, poc: i32, max: i32) -> [Vec<usize>; 3] {
@@ -791,6 +838,20 @@ impl<F: Clone> Dpb<F> {
         [p, l0, l1]
     }
 
+    /// The picture that a change of a list names (clause 8.2.4.3), as its slot. `likely` is the number
+    /// that the next change counts from.
+    fn changed(&self, h: &Slice, max: i32, likely: &mut i32, (way, v): (u32, u32)) -> Option<usize> {
+        let found = if way == 2 {
+            self.live().find(|(_, r)| r.long == Some(v))
+        } else {
+            let (step, now) = (v as i32 + 1, h.frame_num as i32);
+            *likely = (*likely + if way == 0 { max - step } else { step }) % max;
+            let number = if *likely > now { *likely - max } else { *likely };
+            self.live().find(|(_, r)| r.long.is_none() && Self::pic_num(r, h.frame_num, max) == number)
+        };
+        found.map(|(slot, _)| slot)
+    }
+
     /// The references of a slice (clause 8.2.4) as slots of the buffer, one for each number it can name.
     pub fn named(&self, s: &Sps, h: &Slice, order: i32) -> [Vec<Option<usize>>; 2] {
         let max = 1i32 << s.frame_num_len;
@@ -800,22 +861,13 @@ impl<F: Clone> Dpb<F> {
             1 => [b0, b1],
             _ => return [Vec::new(), Vec::new()],
         };
-        let now = h.frame_num as i32;
         let mut out = first.map(|l| l.into_iter().map(Some).collect::<Vec<_>>());
         for (l, list) in out.iter_mut().enumerate() {
             let count = if l == 1 && h.start.kind == 0 { 0 } else { h.start.refs[l] as usize };
             list.resize(count, None);
-            let mut likely = now;
+            let mut likely = h.frame_num as i32;
             for (i, &(way, v)) in h.changes[l].iter().enumerate() {
-                let found = if way == 2 {
-                    self.live().find(|(_, r)| r.long == Some(v))
-                } else {
-                    let step = v as i32 + 1;
-                    likely = (likely + if way == 0 { max - step } else { step }) % max;
-                    let number = if likely > now { likely - max } else { likely };
-                    self.live().find(|(_, r)| r.long.is_none() && Self::pic_num(r, h.frame_num, max) == number)
-                };
-                let found = found.map(|(slot, _)| slot);
+                let found = self.changed(h, max, &mut likely, (way, v));
                 // It goes to place `i`; the others move back, and its old place closes.
                 list.insert(i, found);
                 if let Some(again) = (i + 1..list.len()).find(|&k| found.is_some() && list[k] == found) {
@@ -827,18 +879,87 @@ impl<F: Clone> Dpb<F> {
         out
     }
 
-    /// Refuses a slice whose list is empty or names a picture that is not there. (A list may be longer
-    /// than there are pictures: its end then names none.)
-    // TODO(rusty-bends-overhaul): a list that passes starts with a picture and has no gap.
+    /// Refuses a slice of which a list is empty or has a place without a picture, or which changes a list
+    /// with one that is not there.
+    // TODO(rusty-bends-overhaul): every number that a slice may use names a picture that was sent.
     fn check_references(&self, s: &Sps, h: &Slice, order: i32) -> Result<(), String> {
         let used = [h.start.kind < 2, h.start.kind == 1];
-        for (list, _) in self.named(s, h, order).iter().zip(used).filter(|(_, used)| *used) {
-            let there = list.iter().take_while(|r| r.is_some()).count();
-            if there == 0 || list[there..].iter().any(Option::is_some) {
-                return Err("a picture that is needed for a later one is missing".into());
+        for (l, (list, _)) in self.named(s, h, order).iter().zip(used).enumerate().filter(|(_, (_, used))| *used) {
+            let mut likely = h.frame_num as i32;
+            let changes = h.changes[l].iter().all(|&c| self.changed(h, 1 << s.frame_num_len, &mut likely, c).is_some());
+            if !changes || list.is_empty() || list.iter().any(Option::is_none) {
+                return Err(MISSING.into());
             }
         }
         Ok(())
+    }
+
+    /// Refuses a picture that marks one that is not there, keeps more than the stream may, or has the
+    /// place of another one in the order of showing.
+    // TODO(rusty-bends-overhaul): after a picture that passes at most `max_refs` pictures are held.
+    fn check_marking(&self, s: &Sps, h: &Slice, order: i32) -> Result<(), String> {
+        if h.idr {
+            return Ok(());
+        }
+        if self.live().any(|(_, r)| r.poc[0].min(r.poc[1]) == order) {
+            return Err("damaged H.264: two pictures with the same place".into());
+        }
+        if let Some(ops) = h.marking.adaptive.as_ref().filter(|_| h.reference) {
+            let mut after = Dpb { slots: self.slots.clone(), ..Dpb::new() };
+            let (_, _, found) = after.mark(ops, h, 1 << s.frame_num_len);
+            if !found || after.live().count() >= s.max_refs.max(1) {
+                return Err("damaged H.264: the marking of references does not fit".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs the marking commands of a picture (clause 8.2.5.4). Returns its number if it becomes a
+    /// long-term reference, whether it resets the order, and whether every picture named was there.
+    fn mark(&mut self, ops: &[(u32, u32, u32)], h: &Slice, max: i32) -> (Option<u32>, bool, bool) {
+        let (mut long, mut reset, mut found) = (None, false, true);
+        for &(op, x, y) in ops {
+            let short = |r: &Ref<F>| {
+                r.long.is_none() && Self::pic_num(r, h.frame_num, max) == h.frame_num as i32 - (x as i32).wrapping_add(1)
+            };
+            let drop_long = |d: &mut Self, n: u32| {
+                d.slots.iter_mut().filter(|r| r.as_ref().is_some_and(|r| r.long == Some(n))).for_each(|r| *r = None);
+            };
+            match op {
+                1 => {
+                    found &= self.live().any(|(_, r)| short(r));
+                    self.slots.iter_mut().filter(|r| r.as_ref().is_some_and(short)).for_each(|r| *r = None);
+                }
+                2 => {
+                    found &= self.live().any(|(_, r)| r.long == Some(x));
+                    drop_long(self, x);
+                }
+                3 => {
+                    let at = self.live().find(|(_, r)| short(r)).map(|(i, _)| i);
+                    found &= at.is_some();
+                    if let Some(i) = at {
+                        drop_long(self, y);
+                        if let Some(r) = &mut self.slots[i] {
+                            r.long = Some(y);
+                        }
+                    }
+                }
+                // x is one more than the highest index that may stay.
+                4 => {
+                    let over = |r: &Ref<F>| r.long.is_some_and(|l| l >= x);
+                    self.slots.iter_mut().filter(|r| r.as_ref().is_some_and(over)).for_each(|r| *r = None);
+                }
+                5 => {
+                    self.slots = std::array::from_fn(|_| None);
+                    (long, reset) = (None, true);
+                }
+                _ => {
+                    drop_long(self, x);
+                    long = Some(x);
+                }
+            }
+        }
+        (long, reset, found)
     }
 
     /// Marks references after a picture (clause 8.2.5) and keeps the picture if it is one. Returns
@@ -850,40 +971,7 @@ impl<F: Clone> Dpb<F> {
             self.slots = std::array::from_fn(|_| None);
             long = h.marking.long_idr.then_some(0);
         } else if let Some(ops) = h.marking.adaptive.as_ref().filter(|_| h.reference) {
-            for &(op, x, y) in ops {
-                let short = |r: &Ref<F>| {
-                    r.long.is_none() && Self::pic_num(r, h.frame_num, max) == h.frame_num as i32 - (x as i32).wrapping_add(1)
-                };
-                let drop_long = |d: &mut Self, n: u32| {
-                    d.slots.iter_mut().filter(|r| r.as_ref().is_some_and(|r| r.long == Some(n))).for_each(|r| *r = None);
-                };
-                match op {
-                    1 => self.slots.iter_mut().filter(|r| r.as_ref().is_some_and(short)).for_each(|r| *r = None),
-                    2 => drop_long(self, x),
-                    3 => {
-                        let found = self.live().find(|(_, r)| short(r)).map(|(i, _)| i);
-                        if let Some(i) = found {
-                            drop_long(self, y);
-                            if let Some(r) = &mut self.slots[i] {
-                                r.long = Some(y);
-                            }
-                        }
-                    }
-                    // x is one more than the highest index that may stay.
-                    4 => {
-                        let over = |r: &Ref<F>| r.long.is_some_and(|l| l >= x);
-                        self.slots.iter_mut().filter(|r| r.as_ref().is_some_and(over)).for_each(|r| *r = None);
-                    }
-                    5 => {
-                        self.slots = std::array::from_fn(|_| None);
-                        (long, reset) = (None, true);
-                    }
-                    _ => {
-                        drop_long(self, x);
-                        long = Some(x);
-                    }
-                }
-            }
+            (long, reset, _) = self.mark(ops, h, max);
         } else if h.reference {
             self.slide(s.max_refs, h.frame_num, max);
         }
@@ -921,12 +1009,8 @@ pub(in crate::media) fn check_within(packets: &[Vec<u8>], limit: Duration) -> Re
     let mut n = 0;
     for p in packets {
         let Some((h, slices)) = s.read(p)? else { continue };
-        let sps = s.pps[h.pps].as_ref().and_then(|p| s.sps[p.sps].as_ref()).ok_or("missing SPS")?;
-        if h.idr {
-            dpb = Dpb::new();
-        }
-        dpb.fill_gap(sps, &h);
-        let poc = dpb.order(sps, &h);
+        let sps = s.of(&h)?;
+        let poc = dpb.start(sps, &h).map_err(|e| format!("picture {n}: {e}"))?;
         let sent: Vec<u8> = slices.iter().flat_map(|u| [&[0, 0, 0, 1][..], u].concat()).collect();
         check(&sent, &s, &dpb, &h, poc[0].min(poc[1]), limit).map_err(|e| format!("picture {n}: {e}"))?;
         dpb.finish(sps, &h, poc, ());
@@ -948,9 +1032,19 @@ impl Sets {
 
     /// Reads the parameter sets of one access unit, and returns its first slice header and slices.
     pub fn read<'a>(&mut self, packet: &'a [u8]) -> Result<Option<(Slice, Vec<&'a [u8]>)>, String> {
+        self.take(units(packet).into_iter())
+    }
+
+    /// The sequence parameter set of a slice.
+    fn of(&self, h: &Slice) -> Result<&Sps, String> {
+        Ok(self.pps[h.pps].as_ref().and_then(|p| self.sps[p.sps].as_ref()).ok_or("missing SPS")?)
+    }
+
+    /// [`Self::read`] for units, of which none is empty.
+    fn take<'a>(&mut self, units: impl Iterator<Item = &'a [u8]>) -> Result<Option<(Slice, Vec<&'a [u8]>)>, String> {
         let mut slices: Vec<&[u8]> = Vec::new();
         let mut first: Option<Slice> = None;
-        for u in units(packet) {
+        for u in units {
             match u[0] & 31 {
                 7 => {
                     let (id, s) = Sps::read(&mut Bits::new(&u[1..], usize::MAX))?;
@@ -1009,8 +1103,7 @@ impl Stream {
             host.check_size(&sps.shape(), "H.264", SMALL)?;
             self.frames = Some(Frames::new(sps.shape()));
         }
-        self.dpb.fill_gap(&sps, &h);
-        let poc = self.dpb.order(&sps, &h);
+        let poc = self.dpb.start(&sps, &h)?;
         let out = self.frames.as_mut().unwrap().take(host.mem())?;
         if !h.reference && !host.wanted {
             self.dpb.finish(&sps, &h, poc, out);
@@ -1250,8 +1343,9 @@ mod tests {
             ..slice(2, 4)
         };
         let check = |d: &Dpb<u32>, h: &Slice| d.check_references(&s, h, 4);
-        // A list may have more places than there are pictures.
-        for (kind, n) in [(0, 1), (0, 2), (0, 3), (1, 2), (2, 1)] {
+        // A block could name every place of a list, so there is none without a picture.
+        assert!(check(&d, &with(0, 3, &[])).is_err());
+        for (kind, n) in [(0, 1), (0, 2), (1, 2), (2, 1)] {
             assert_eq!(check(&d, &with(kind, n, &[])), Ok(()), "{kind} {n}");
         }
         // The one before, and the first one in front of it.
@@ -1265,6 +1359,108 @@ mod tests {
         assert!(check(&Dpb::new(), &with(0, 1, &[])).is_err());
         assert!(check(&Dpb::new(), &with(1, 1, &[])).is_err());
         assert_eq!(check(&Dpb::new(), &with(2, 1, &[])), Ok(()));
+    }
+
+    #[test]
+    fn a_picture_that_does_not_fit_the_ones_before_goes_nowhere() {
+        let s = sps();
+        // Frame numbers: the next one and no other, and a key frame starts at 0.
+        let after = |h: &Slice| started(&s, 3).start(&s, h);
+        assert_eq!(after(&slice(3, 6)), Ok([6; 2]));
+        for n in [0, 1, 2, 4, 15] {
+            assert!(after(&slice(n, 6)).is_err(), "{n}");
+        }
+        assert_eq!(after(&Slice { idr: true, ..slice(0, 0) }), Ok([0; 2]));
+        assert!(after(&Slice { idr: true, ..slice(1, 0) }).is_err());
+        assert!(after(&Slice { idr: true, reference: false, ..slice(0, 0) }).is_err());
+
+        // The second change of a list with one place names nobody, which the list does not show.
+        let d = started(&s, 3);
+        let with = |changes: &[(u32, u32)]| Slice {
+            start: Start { kind: 0, refs: [1, 0], ..slice(3, 6).start },
+            changes: [changes.to_vec(), Vec::new()],
+            ..slice(3, 6)
+        };
+        assert_eq!(d.check_references(&s, &with(&[(0, 0), (0, 1)]), 6), Ok(()));
+        assert_eq!(d.named(&s, &with(&[(0, 0), (0, 6)]), 6)[0].len(), 1);
+        assert!(d.check_references(&s, &with(&[(0, 0), (0, 6)]), 6).is_err());
+
+        // Marking: only pictures that are there, and no more kept than the stream may.
+        let marking = |ops: &[(u32, u32, u32)], order| {
+            d.check_marking(&s, &Slice { marking: Marking { long_idr: false, adaptive: Some(ops.to_vec()) }, ..slice(3, 6) }, order)
+        };
+        assert_eq!(marking(&[(1, 0, 0)], 6), Ok(()));
+        assert_eq!(marking(&[(1, 0, 0), (1, 1, 0)], 6), Ok(()));
+        for bad in [&[(1, 0, 0), (1, 0, 0)][..], &[(1, 3, 0)], &[(2, 0, 0)], &[(3, 5, 0)], &[(3, 0, 0)], &[]] {
+            assert!(marking(bad, 6).is_err(), "{bad:?}");
+        }
+        assert_eq!(marking(&[(5, 0, 0)], 6), Ok(()));
+        assert!(marking(&[(1, 0, 0)], 4).unwrap_err().contains("same place"));
+    }
+
+    /// 64x48, 8 pictures in CAVLC: P and B with up to 4 references, changed lists and marking, two
+    /// slices each.
+    const CAVLC_INTER: &str = "\
+        000000016764000aacd9447b011000000300100000030100f12259600000000168c938212c8b000001658884017a2111500604712f0e\
+        0003dfe004bd271e57da07482643229fc8fa097a5c7abecc41873ad23be9331647bd73d0ae8de9e5964e3ce29530e9d9ed7f3628767b\
+        42023312070140c00ce69c263c6ecf992f671f9e05f920dc20f774057ad6e14a64414572135b7a71d4a115011fdd87f0595c322bfa3e\
+        bff0031eb9eafb3de79a8f49f767e6c74ecf6cc5cca949c8d593951d1bdeea8f36548df40010986d2e6ee7908de5c1cb37ce27dcfce2\
+        7a3a3c74f0b3e8f378e3ff9c40eb37ce28ab88a81350ac3c400017cc315adfbbfd029ba539e57fa0d899042eb7f2bf837a49363a7bac\
+        e75a477d2292a61fedbe48dde294afeda2924d8f53cdb73a3d03ca3cdb87a79f6f41d41401501834f60d37014a9a1482b9c41710a51b\
+        530c275429fffdf86d7a9b5cd47390b6d986e1199bdeffe7e11c455dda85fe056c8d4043cb9e57dba0ed8df7ff20c7aefafb356be77e\
+        7575a5cf9edad683aa78d2cb79b3def3a3cf2d65c79f9b1d3b3db1e6c53a37d01883841150f82c4ac4762829ae3fc72fff7e285c450d\
+        156e8ea3462d19f950f60e54e75b4e9ef78a0accf1a2a8003e10fb0585f3fc4041a2042de1816681c301cd059718157165c282ae5e1f\
+        fe0acff1e1f2818062f3f366ee795bb98b51e246000203a9830000405220ffe6bbc2c440b1461ffe815fb7ff12710000900be7d644c5\
+        73c3cc57380000016512221005ee3ff0e1a836034168bdc5e07984c80e1c0a108c08303cf2555879e5800213c948c81a92631162a032\
+        c040462ffff41bcdf0555d82c0f2184128519c8d4b25dcc203faa6c081116590223dcec03ffe3a280e6cd60c44cb381c000401700008\
+        100581d0e90e582391d86796300946563ed4b20362ff00fe1acdf028b46bb08303c83080043040ba7bb16bae773ee3fa48dcc444c52c\
+        802395738000000001419a236c13f9e1009ce5088910008035b4c328069ef3d8c80053a22a7ec148880000014112688db04e58000000\
+        01419e417819ef5147222000000141127905e0672c00000001019e626a0ee26000000101127989a83b9600000001419a6635082d1329\
+        802b898000000141126998d420b44ca600ae5800000001419e846e51128ee26000000141127a11b9444a339600000001019ea56a0ee2\
+        6000000101127a95a83b9600000001419aa735082d9329803b97ce58ec77bc77bfc332bbbc00d51df51df700000141126a9cd420b64c\
+        a600ee58";
+
+    /// Whether a core takes the file that has these units for each picture.
+    fn taken(pictures: &[Vec<Vec<u8>>]) -> bool {
+        let (mut track, _) = crate::media::soft::small_video([90, 60], &crate::media::soft::CAVLC);
+        let (mut file, sample) = (Vec::new(), track.samples[0].clone());
+        (track.params.sps, track.params.pps, track.samples) = Default::default();
+        for units in pictures {
+            let offset = file.len();
+            units.iter().for_each(|u| file.extend([&(u.len() as u32).to_be_bytes()[..], u].concat()));
+            track.samples.push(crate::media::mp4::Mp4Sample { offset, size: file.len() - offset, ..sample.clone() });
+        }
+        for_card(&track, &file)
+    }
+
+    #[test]
+    fn a_cavlc_file_with_a_lost_reference_is_for_the_processor() {
+        let bytes: Vec<u8> = (0..CAVLC_INTER.len() / 2).map(|i| u8::from_str_radix(&CAVLC_INTER[2 * i..2 * i + 2], 16).unwrap()).collect();
+        let mut good: Vec<Vec<Vec<u8>>> = vec![Vec::new()];
+        for u in units(&bytes) {
+            let first = matches!(u[0] & 31, 1 | 5) && u[1] & 0x80 != 0;
+            if first && good.last().unwrap().iter().any(|u| matches!(u[0] & 31, 1 | 5)) {
+                good.push(Vec::new());
+            }
+            good.last_mut().unwrap().push(u.to_vec());
+        }
+        assert_eq!(good.len(), 8);
+        assert!(taken(&good));
+        for k in 0..7 {
+            let mut p = good.clone();
+            let reference = p.remove(k).iter().any(|u| matches!(u[0] & 31, 1 | 5) && u[0] & 0x60 != 0);
+            // (without one that is no reference, the stream is a legal one)
+            assert_eq!(!taken(&p), reference, "picture {k}");
+            let mut twice = good.clone();
+            twice.insert(k + 1, good[k].clone());
+            assert_eq!(!taken(&twice), reference && k > 0, "picture {k} twice");
+        }
+        // Two pictures in the wrong order, and a file that starts later.
+        let mut p = good.clone();
+        p.swap(1, 2);
+        assert!(!taken(&p));
+        let sets = good[0].iter().filter(|u| matches!(u[0] & 31, 7 | 8)).cloned().collect::<Vec<_>>();
+        assert!(!taken(&[&[sets][..], &good[1..]].concat()));
     }
 
     #[test]

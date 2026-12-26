@@ -6,7 +6,9 @@
 //                        V = norm(v)            (NO weight)             -> V cache row perm(.)
 //                        -DKEQV build: no v input; V = norm(k) of the SAME k rows (attention_k_eq_v: global layers of the 31B)
 //                        -DVRAW build: V = v, no norm (the layers of a block drafter that reads Gemma-shaped heads: its q scale is
-//                        folded into w_q by the loader)
+//                        folded into w_q by the loader). It also takes heads of one vector (NV = 1: 128 channels), whose rotation pairs lie
+//                        in that vector: channel i < 64 and channel i + 64 are 16 lanes apart, so x' = x cos + swap(x) s, where the table
+//                        rope_s holds s = -sin on the lanes of the first half and sin on those of the second.
 //   norm(x) = x rsqrt(mean(x^2) + 1e-6) over the head's 128 NV channels, in f32; one rounding to bf16 at the store.
 //  in0 q bf16 {128 NV NH, T}   in1 k bf16 {128 NV NKV, T}   [in2 v bf16 {128 NV NKV, T}]
 //  qn_w f32 {128 NV}   kn_w f32 {128 NV}   rope_c f32 {128 RV, Lpos}   rope_s f32 {128 RV, Lpos}   cursor int32 {1}
@@ -147,6 +149,28 @@ void main(tensor q, tensor k, tensor v, tensor qn_w, tensor kn_w, tensor rope_c,
 #endif
 #endif
             }
+#ifdef VRAW
+            if (NV == 1) {
+                int5 rc = {0, pos, 0, 0, 0};
+                const float64 C1 = v_f32_ld_tnsr_b(rc, rope_c), S1 = v_f32_ld_tnsr_b(rc, rope_s);
+                rc[0] = 64;
+                const float64 C2 = v_f32_ld_tnsr_b(rc, rope_c), S2 = v_f32_ld_tnsr_b(rc, rope_s);
+                const float64 a1 = XB[0] * r * WB[0], a2 = XB[1] * r * WB[1];
+                float128 oa;
+                oa.v1 = a1 * C1 + MOVDG_ALL(a1, 1, 0, 3, 2, a1) * S1;
+                oa.v2 = a2 * C2 + MOVDG_ALL(a2, 1, 0, 3, 2, a2) * S2;
+                const bfloat128 A = v_convert_f32_to_bf16_all_b(oa);
+                if (is_q) {
+                    for (int ch = 0; ch < nch; ++ch) {
+                        int5 oc = {0, (h % GQ) * T + t, ch * NKV + (h / GQ), 0, 0};
+                        v_bf16_st_tnsr(oc, qb, A);
+                    }
+                } else {
+                    int5 kc = {0, pin, batch, 0, 0};
+                    v_bf16_st_tnsr(kc, kcache, A);
+                }
+            }
+#endif
             for (int b = 0; b < HV; ++b) {   // vector pair (b, b + HV): weight, rotation, store
                 float64 a1 = XB[2 * b] * r * WB[2 * b], a2 = XB[2 * b + 1] * r * WB[2 * b + 1];
                 float64 b1 = XB[2 * (b + HV)] * r * WB[2 * (b + HV)], b2 = XB[2 * (b + HV) + 1] * r * WB[2 * (b + HV) + 1];

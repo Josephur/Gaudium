@@ -106,7 +106,9 @@ impl OutputFormat {
             f.style = CallStyle::Json;
         }
         let Some(rt) = tokenizer_config.and_then(|c| c.get("response_template")) else {
-            return (f, None);
+            // (files made before Gemma 4 had a `response_template`: the chat template shows the form)
+            let known = chat_template.contains("'<|tool_call>call:'") && chat_template.contains("<tool_call|>");
+            return (if known { Self::gemma4() } else { f }, None);
         };
         let no = |why: &str| (Self::default(), Some(format!("response_template: {why}")));
         let Some(fields) = rt.get("fields").filter(|x| x.as_object().is_some()) else {
@@ -154,6 +156,19 @@ impl OutputFormat {
             };
         }
         (f, None)
+    }
+
+    /// What the `response_template` of Gemma 4 says.
+    fn gemma4() -> Self {
+        Self {
+            think_open: "<|channel>thought\n".into(),
+            think_close: "<channel|>".into(),
+            tool_open: "<|tool_call>call:".into(),
+            tool_close: "<tool_call|>".into(),
+            style: CallStyle::Call,
+            str_open: "<|\"|>".into(),
+            str_close: "<|\"|>".into(),
+        }
     }
 
     /// The opening of a forced call (`tool_choice` required: `name` empty; or a named function):
@@ -428,6 +443,8 @@ pub struct OutputParser {
     stop_buf: String,
     matched_stop: String,
     stopped: bool,
+    /// The request reads on past the model's end of turn (`ignore_eos`).
+    past_end: bool,
     split: bool,
     tools_on: bool,
     tools: Option<JsonValue>,
@@ -490,6 +507,7 @@ impl OutputParser {
             stop_buf: String::new(),
             matched_stop: String::new(),
             stopped: false,
+            past_end: false,
             split: split_reasoning,
             tools_on: tools.is_some(),
             tools,
@@ -526,6 +544,11 @@ impl OutputParser {
             mb_call: String::new(),
             mg_state: muse_glimmer::MgState::Header,
         }
+    }
+
+    /// `ignore_eos`: an end of turn in the text does not end the reply. Stop strings do.
+    pub fn read_past_end(&mut self) {
+        self.past_end = true;
     }
 
     /// `parallel_tool_calls` false: stop after the first finished call.
@@ -1796,6 +1819,15 @@ mod tests {
             6,
         );
         assert_eq!(s.calls.len(), 1);
+    }
+
+    #[test]
+    fn gemma4_files_without_a_response_template_have_the_same_form() {
+        let template = "{{- '<|tool_call>call:' + function['name'] + '{' -}}{{- '}<tool_call|>' -}}";
+        for config in [None, Some(parse_json(r#"{"response_schema": {"type": "object"}}"#).unwrap())] {
+            assert_eq!(OutputFormat::detect(config.as_ref(), template), (gemma(), None));
+        }
+        assert_eq!(OutputFormat::detect(None, "a <|tool_call> of another kind").0, OutputFormat::default());
     }
 
     #[test]

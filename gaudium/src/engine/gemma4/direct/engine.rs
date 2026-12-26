@@ -2,8 +2,9 @@
 //! before the card is asked for. The worker ([`super::worker`]) opens what this admits.
 use super::audio::AudioTower;
 use super::codes::CALIBRATE;
+use super::draft::Drafter;
 use super::image::{sizes, tower};
-use super::plan::{check_context, dims, padded_hidden, prompt_layers, session_bytes, Draft, Extra, LaneBytes, LaneLayout, Layout, Soft, CHUNK};
+use super::plan::{check_context, dims, padded_hidden, prompt_layers, session_bytes, Extra, LaneBytes, LaneLayout, Layout, Soft, CHUNK};
 use super::reuse::{plan_kept, Kept};
 use super::runtime::{host_steps, plan_for, report, EncoderBytes};
 use super::taps;
@@ -44,8 +45,8 @@ pub(crate) struct Admitted {
     pub(crate) audio: Option<AudioInput>,
     /// The audio encoder of the sizes that have one.
     pub(crate) hearing: Option<AudioTower>,
-    /// The drafter, and its sizes in the layout.
-    pub(crate) draft: Option<(G4SpecCfg, Draft)>,
+    /// The drafters, and their sizes in the layout: the size's own one, a block drafter, or both.
+    pub(crate) draft: Vec<(G4SpecCfg, Drafter)>,
     /// The activation scales and the cache of a load with FP8 matrices.
     pub(crate) fp8: Option<Fp8Files>,
     /// The runs of token ids the checkpoint's generation defaults suppress.
@@ -58,7 +59,7 @@ pub(crate) struct Admitted {
 }
 
 // TODO(rusty-bends-overhaul): an admitted load is one or several lanes of BF16 or FP8 K/V and readout and BF16 or FP8 matrices, no
-// block drafter, K/V calibration, steering or patches, at a context the model and the card hold.
+// block drafter behind several, K/V calibration, steering or patches, at a context the model and the card hold.
 /// Refuses what this backend does not run yet, with the reason, before the card is asked for.
 /// `profile`: whether the load is given a staged NIC profile.
 pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Reply<Admitted> {
@@ -66,8 +67,9 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
     if !matches!(spec.family, ModelFamily::Gemma4) {
         return Err("Gemma 4 Direct needs a Gemma 4 text checkpoint".into());
     }
-    // As on the graph path, a scale table asks for FP8 where the precision is left open.
-    let fp8 = cfg.precision.dense_fp8(cfg.fp8_act.is_some());
+    // As on the graph path, a scale table asks for FP8 where the precision is left open. So does an
+    // FP8 checkpoint.
+    let fp8 = cfg.precision.dense_fp8(cfg.fp8_act.is_some() || spec.fp8_quantized);
     spec.fp8_weights = fp8.ok_or_else(|| match cfg.precision {
         crate::engine::fp8_graph::WeightPrecision::Lbf16 => {
             "--precision lbf16 is currently only wired for Direct Muse Glimmer; Gemma 4 Direct takes bf16 or fp8"
@@ -90,6 +92,10 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
     let mut d = dims(&spec)?;
     super::codes::keep_whole_merges(&mut d);
     check_shape(&d)?;
+    if spec.fp8_quantized {
+        let store = crate::safetensors::SafetensorsStore::open(&cfg.model_dir).map_err(|e| format!("open checkpoint: {e}"))?;
+        crate::engine::gemma4_packer::Gemma4Packer::new(&store, &spec, &d).check_matrices()?;
+    }
     if !matches!(cfg.lm_head, crate::engine::lm_head::LmHeadPrecision::Bf16) {
         return Err("Gemma 4 Direct keeps the readout in BF16".into());
     }
@@ -113,17 +119,27 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
     let limit = Some(max_pos).filter(|&n| n > 0).or_else(|| crate::engine::model_max_positions(&cfg.model_dir));
     let limit = limit.ok_or("Gemma 4 Direct needs the checkpoint's max_position_embeddings")?;
     let ctx = check_context(cfg.max_ctx, limit)?;
-    let draft = match &cfg.spec {
-        Some(sc) => {
-            let own = G4SpecCfg::open(sc)?;
-            let sizes = super::draft::admit(&own, &d)?;
-            Some((own, sizes))
+    let beside = cfg.draft_beside.as_ref().map(|dir| G4SpecCfg::beside(dir));
+    let mut draft = Vec::new();
+    for own in cfg.spec.as_ref().map(G4SpecCfg::open).into_iter().chain(beside) {
+        let own = own?;
+        let sizes = super::draft::admit(&own, &d, cfg.step.draft_fp8 == Some(true))?;
+        if cfg.lanes > 1 && matches!(sizes, Drafter::Block(_)) {
+            return Err("Gemma 4 Direct runs a block drafter (DFlash, DFlash2) on one lane; several lanes draft with the size's own -assistant checkpoint".into());
         }
-        None => None,
-    };
+        // (the option is the first drafter's, as the page and the load log name it)
+        // TODO(rusty-bends-overhaul): no load reports a drafter in FP8 whose weights are BF16.
+        if draft.is_empty() && cfg.step.draft_fp8 == Some(true) && matches!(sizes, Drafter::Block(_)) {
+            return Err("Gemma 4 Direct runs a block drafter (DFlash, DFlash2) in BF16; --draft-fp8 is for the size's own -assistant checkpoint".into());
+        }
+        draft.push((own, sizes));
+    }
+    if draft.is_empty() && cfg.draft_beside.is_some() || matches!(&draft[..], [a, b] if a.1.maker() == b.1.maker()) {
+        return Err("--draft-beside names a second drafter: a block drafter beside the size's own -assistant checkpoint, or the other way round".into());
+    }
     let suppress = super::plan::runs(&crate::model_text::ModelText::open(&cfg.model_dir)?.suppressed_ids()?, d.vocab)?;
     // the most rows a lane steps at once
-    let rows = draft.as_ref().map_or(0, |x| x.1.k) + super::plan::STEP_ROWS;
+    let rows = draft.iter().map(|x| x.1.k()).max().unwrap_or(0) + super::plan::STEP_ROWS;
     let lanes_n = u32::try_from(cfg.lanes.max(1)).map_err(|_| "too many lanes")?;
     let max_rows = super::plan::TILE.max(lanes_n.saturating_mul(rows));
     let steer = crate::engine::direct_steer::SteerPlan::validate(
@@ -138,7 +154,8 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
     )?;
     let taps = taps::plan(&d, ctx, cfg.lanes.max(1), rows, cfg.probes_file.as_deref(), profile)?;
     let watched = taps.as_ref().is_some_and(DirectPlan::observes_lanes);
-    let extra = Extra { soft: images.as_ref().map(|i| i.1), draft: draft.as_ref().map(|x| x.1.clone()), suppress: suppress.clone(), steer: steer.clone(), watched };
+    let (own, block) = Drafter::parts(draft.iter().map(|x| x.1.clone()));
+    let extra = Extra { soft: images.as_ref().map(|i| i.1), draft: own, block, suppress: suppress.clone(), steer: steer.clone(), watched };
     let tap_bytes = taps::workspace_bytes(taps.as_ref())?;
     let lanes = lanes_of(cfg, &d, limit, &extra, tap_bytes, encoder_bytes, card)?;
     let (layout, _, base) = plan_for(&d, ctx, &extra, card)?;
@@ -201,7 +218,7 @@ impl Admitted {
     fn host_steps(&self) -> Vec<Stage> {
         let [[seen, _], [heard, _]] = self.encoder_bytes;
         let layers = [self.images.as_ref().map_or(0, |(geo, _)| geo.d.layers), self.hearing.as_ref().map_or(0, AudioTower::layers)];
-        host_steps(&self.layout, self.fp8.as_ref(), self.images.as_ref().map(|(geo, _)| &geo.d), [(seen, layers[0]), (heard, layers[1])], load_threads())
+        host_steps(&self.layout, self.fp8.as_ref(), self.spec.fp8_quantized, self.images.as_ref().map(|(geo, _)| &geo.d), [(seen, layers[0]), (heard, layers[1])], load_threads())
     }
 
     /// The HBM a load takes from its session behind the layout.
@@ -254,7 +271,7 @@ pub fn serving_bytes(cfg: &EngineConfig, profile: bool) -> Reply<u64> {
 mod tests {
     use super::super::draft::tests::assist;
     use super::super::image;
-    use super::super::plan::Layout;
+    use super::super::plan::{Draft, Layout};
     use super::*;
     use crate::engine::gemma4::tests::b31;
     use crate::engine::gemma4::vision::G4vKind;

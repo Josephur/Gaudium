@@ -18,8 +18,8 @@
 //! after the producers it reads and the readers and writer of bytes it overwrites (the matrix
 //! engine's dependency inference adds no edges for a rewrite).
 use super::kernels::{rows, Bind, Cast, Front, Kernels, Merge, Query, Sight};
-use super::plan::{global_el, prompt_layers, score_el, Acts, Decoder, Dense, Drafter, Embedder, Layout, CHUNK, MAX_ROWS, STEP_ROWS, TILE};
-use crate::engine::direct_dense::{bf16_nk, f32_rows, fp8_f32_rows, fp8_nk, fp8_scores};
+use super::plan::{global_el, prompt_layers, score_el, Acts, Decoder, Dense, Drafter, Embedder, LayerKv, Layout, Ring, CHUNK, MAX_ROWS, STEP_ROWS, TILE};
+use crate::engine::direct_dense::{bf16_nk, f32_rows, fp8_f32_rows, fp8_nk, fp8_scores, product_blocks};
 use crate::engine::fp8_onescale::sidx;
 use crate::engine::direct_list::merge_pair_by;
 use crate::engine::direct_spare::ByWidth;
@@ -36,7 +36,7 @@ use g2cf_mme_desc::BLayout;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// The leading `bytes` of `s`.
-fn lead(s: Span, bytes: u64) -> Result<Span> {
+pub(super) fn lead(s: Span, bytes: u64) -> Result<Span> {
     Ok(s.subspan(0, bytes)?)
 }
 
@@ -88,6 +88,13 @@ impl Prog {
     /// Names the operations from here on in a refused program's error.
     pub(crate) fn mark(&mut self, what: impl Into<String>) {
         self.marks.push((self.ops.len(), what.into()));
+    }
+
+    /// Where a program that could not be written stopped.
+    #[cfg(test)]
+    pub(crate) fn place(&self) -> String {
+        let (from, what) = self.marks.last().map_or((0, "start"), |(at, what)| (*at, what));
+        format!("operation {} of {what}", self.ops.len() - from)
     }
 
     pub(crate) fn push(&mut self, op: Operation, reads: &[Span], writes: &[Span]) {
@@ -192,6 +199,9 @@ impl Prog {
     }
 }
 
+/// Rows of an operation whose inputs come from launches of a row each.
+const BLOCK: u32 = 32;
+
 /// Where a pass's operations read and write.
 pub(crate) struct Emit<'a> {
     pub(crate) k: &'a Kernels<'a>,
@@ -274,13 +284,18 @@ impl<'a> Emit<'a> {
         lead(s, u64::from(n) * u64::from(self.hp()) * if cast.is_some() { 1 } else { 2 })
     }
 
-    /// `c = a W^T` over `n` rows: `a [n][w.k]` in the matrix's format, `c [n][w.n]` bf16.
-    fn project(&self, p: &mut Prog, _b: Bind<'_, '_>, a: Span, w: super::plan::Mat, c: Span, n: u32) -> Result<()> {
+    /// `c = a W^T` over `n` rows: `a [n][w.k]` in the matrix's format, `c [n][w.n]` bf16. One product
+    /// where the matrix engine takes all rows, else one for each of [`product_blocks`].
+    pub(super) fn project(&self, p: &mut Prog, _b: Bind<'_, '_>, a: Span, w: super::plan::Mat, c: Span, n: u32) -> Result<()> {
         let a = lead(a, u64::from(n) * u64::from(w.k) * w.el())?;
         let c = lead(c, u64::from(n) * u64::from(w.n) * 2)?;
         let nk = if w.fp8 { fp8_nk } else { bf16_nk };
-        let g = nk(n, w.k, w.n, [a, w.span, c]).map_err(|e| format!("projection {n}x{}x{}: {e}", w.k, w.n))?;
-        p.push(Operation::Gemm(g), &[a, w.span], &[c]);
+        let part = |s: Span, first: u32, rows: u32| s.subspan(s.bytes() / u64::from(n) * u64::from(first), s.bytes() / u64::from(n) * u64::from(rows));
+        for (first, rows) in product_blocks(n) {
+            let (a, c) = (part(a, first, rows)?, part(c, first, rows)?);
+            let g = nk(rows, w.k, w.n, [a, w.span, c]).map_err(|e| format!("projection {rows}x{}x{}: {e}", w.k, w.n))?;
+            p.push(Operation::Gemm(g), &[a, w.span], &[c]);
+        }
         Ok(())
     }
 
@@ -409,6 +424,7 @@ impl<'a> Emit<'a> {
             rv,
             positions: l.ctx,
             kv8: w.kv8,
+            raw: false,
         };
         let mut reads = vec![qrows, krows, w.qn, kn, rope.0, rope.1, cur];
         reads.extend(vrows);
@@ -422,13 +438,21 @@ impl<'a> Emit<'a> {
     pub(crate) fn ring(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, n: u32) -> Result<()> {
         p.mark(format!("layer {layer} ring"));
         let d = &self.m.d;
-        let kv = self.m.seen[layer];
         let (nkv, dh) = d.heads(false);
         let (nkv, dh) = (nkv as u32, dh as u32);
         let gq = d.nh as u32 / nkv;
-        let (r, ring) = (gq * n, d.ring as u32);
+        // A step's row is text: only a prompt tile holds image rows.
+        let ext = a.flow.ext.filter(|_| n == TILE);
+        let [pt, st] = self.over_ring(p, b, a.ring, self.m.seen[layer], a.flow.cursor, ext, [nkv, dh, gq, n], [d.ring as u32, d.window as u32])?;
+        self.combine(p, b, layer, a, [pt, st], [dh, gq, n, nkv, 1])
+    }
+
+    /// The attention of `n` rows over the ring `kv`: every kv head's partial output and statistics.
+    /// `ext`: by row, how many positions after its own it sees.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn over_ring(&self, p: &mut Prog, b: Bind<'_, '_>, rg: Ring, kv: LayerKv, cursor: Span, ext: Option<Span>, [nkv, dh, gq, n]: [u32; 4], [ring, window]: [u32; 2]) -> Result<[Span; 2]> {
+        let r = gq * n;
         let (rq, rk, rs) = (u64::from(r) * u64::from(dh), u64::from(ring) * u64::from(dh), u64::from(r) * u64::from(ring));
-        let rg = a.ring;
         for g in 0..u64::from(nkv) {
             let (q, k, s) = (part(rg.qb, g * rq * 2, rq * 2)?, part(kv.k, g * rk * 2, rk * 2)?, part(rg.scores, g * rs * 4, rs * 4)?);
             p.extend(f32_rows(r, dh, ring, BLayout::Nk, [q, k, s])?, &[q, k], &[s]);
@@ -436,10 +460,9 @@ impl<'a> Emit<'a> {
         let all = |s: Span, el: u64| lead(s, rs * u64::from(nkv) * el);
         let (sc, pr) = (all(rg.scores, 4)?, all(rg.probs, 2)?);
         let st = lead(rg.stats, u64::from(r) * u64::from(nkv) * 512)?;
-        let cur = lead(a.flow.cursor, 4)?;
-        // A step's row is text: only a prompt tile holds image rows.
-        let ext = a.flow.ext.filter(|_| n == TILE).map(|e| lead(e, u64::from(n) * 4)).transpose()?;
-        let op = self.k.soft_ring(b, [sc, cur, pr, st], ext, ring, r, nkv, n, d.window as u32, self.sight)?;
+        let cur = lead(cursor, 4)?;
+        let ext = ext.map(|e| lead(e, u64::from(n) * 4)).transpose()?;
+        let op = self.k.soft_ring(b, [sc, cur, pr, st], ext, ring, r, nkv, n, window, self.sight)?;
         let mut reads = vec![sc, cur];
         reads.extend(ext);
         p.push(op, &reads, &[pr, st]);
@@ -447,8 +470,7 @@ impl<'a> Emit<'a> {
             let (pg, v, o) = (part(rg.probs, g * rs * 2, rs * 2)?, part(kv.v, g * rk * 2, rk * 2)?, part(rg.part, g * rq * 4, rq * 4)?);
             p.extend(f32_rows(r, ring, dh, BLayout::Kn, [pg, v, o])?, &[pg, v], &[o]);
         }
-        let pt = lead(rg.part, rq * u64::from(nkv) * 4)?;
-        self.combine(p, b, layer, a, [pt, st], [dh, gq, n, nkv, 1])
+        Ok([lead(rg.part, rq * u64::from(nkv) * 4)?, st])
     }
 
     /// `nch` chunks of a global layer's attention from chunk `first`: scores, weights, and each
@@ -764,14 +786,14 @@ impl<'a> Emit<'a> {
             let mut reads = vec![steered_out, w_next];
             reads.extend(cast.map(|c| c.table));
             p.push(op, &reads, &[y]);
-            return Ok(());
+            return self.tapped(p, b, layer, a, steered_out, n);
         }
         let (y, out) = (self.normed(next, n, cast)?, self.hidden(a.x[1], n)?);
         let op = self.k.resnorm(b, [x, wx, res, w_next], Some(w.ls), [out, y], shape, cast)?;
         let mut reads = vec![x, wx, res, w.ls, w_next];
         reads.extend(cast.map(|c| c.table));
         p.push(op, &reads, &[out, y]);
-        Ok(())
+        self.tapped(p, b, layer, a, out, n)
     }
 
     /// The dense product of the image embedder, `sum = x dense^T` in f32.
@@ -861,7 +883,6 @@ impl<'a> Emit<'a> {
         }
         // (a launch may wait for 64 others: the rows of many lanes are more gathers than that)
         // TODO(rusty-bends-overhaul): the blocks hold every row once.
-        const BLOCK: u32 = 32;
         for first in (0..n).step_by(BLOCK as usize) {
             let rows = BLOCK.min(n - first);
             let block = |s: Span| part(s, u64::from(first) * row, u64::from(rows) * row);
@@ -922,7 +943,14 @@ impl<'a> Emit<'a> {
             self.draft_token(p, b, dr, 0, [lane, lanes])?;
         }
         let first = &dr.acts[0];
-        self.project(p, b, dr.inputs(i)?, dr.pre, first.x[0], lanes)?;
+        // (each lane's row comes from two launches, and an operation waits for 64 others at most)
+        // TODO(rusty-bends-overhaul): the blocks hold every lane once.
+        let (inputs, to) = (dr.inputs(i)?, self.drafter(dr).hidden(first.x[0], lanes)?);
+        for lane in (0..lanes).step_by(BLOCK as usize) {
+            let rows = BLOCK.min(lanes - lane);
+            let block = |s: Span| part(s, s.bytes() / u64::from(lanes) * u64::from(lane), s.bytes() / u64::from(lanes) * u64::from(rows));
+            self.project(p, b, block(inputs)?, dr.pre, block(to)?, rows)?;
+        }
         self.drafter(dr).first_norm(p, b, 0, first, lanes)
     }
 

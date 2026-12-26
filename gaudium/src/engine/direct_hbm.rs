@@ -7,6 +7,9 @@
 //! so every process decides the same; the open reads the driver's free count and refuses, with
 //! numbers, when something else still holds device memory.
 
+use crate::media::probe;
+use std::path::{Path, PathBuf};
+
 /// HBM SCAL's fixed pools take before `global_hbm` gets the rest: `hbm_shared` (128 MiB) and
 /// `hbm_binary` (32 MiB) in the Gaudi 2 configuration; the release override adds no HBM pool.
 /// Measured on an HL-225 (evidence A): `global_hbm` totals the driver's free bytes less 160 MiB
@@ -22,18 +25,23 @@ pub(crate) fn limit_of(card: u64) -> u64 {
     card.saturating_sub(SCAL_POOLS)
 }
 
-/// The size once read, or the one the mock engine plans for.
+/// The size the mock engine plans for.
 #[cfg_attr(test, allow(dead_code))]
-static CARD: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+static ASSUMED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+/// The sizes once read, by the control node of the card.
+#[cfg_attr(test, allow(dead_code))]
+static CARDS: Sizes = Sizes::new(Vec::new());
+type Sizes = std::sync::Mutex<Vec<(PathBuf, u64)>>;
 
 /// Plans for a card of `bytes` in this process, without asking the driver (the mock engine).
 pub(crate) fn assume(bytes: u64) {
-    let _ = CARD.set(bytes);
+    let _ = ASSUMED.set(bytes);
 }
 
-/// The most a session may plan on this host's card, or why it is not known. A size once read is
-/// kept; a failed read (the device resetting, its node missing for a moment) is not, so the next
-/// load reads again.
+/// The most a session may plan on this process's card ([`probe::control_node`]), or why it is not
+/// known. A size once read is kept; a failed read (the device resetting, its node missing for a
+/// moment) is not, so the next load reads again.
 pub(crate) fn limit() -> Result<u64, String> {
     #[cfg(test)]
     {
@@ -41,22 +49,37 @@ pub(crate) fn limit() -> Result<u64, String> {
     }
     #[cfg(not(test))]
     {
-        card_bytes(&CARD, || crate::media::probe::probe_hw_media().map(|p| p.dram_size_bytes)).map(limit_of)
+        if let Some(&bytes) = ASSUMED.get() {
+            return Ok(limit_of(bytes));
+        }
+        let node = probe::control_node().map_err(|why| format!("{UNKNOWN}: {why}"))?.ok_or_else(|| format!("{UNKNOWN}: no card is on this machine, or it is resetting"))?;
+        card_bytes(&CARDS, &node, || probe::probe_hw_media_at(&node).map(|p| p.dram_size_bytes)).map(limit_of)
     }
 }
 
-// TODO(rusty-bends-overhaul): only a nonzero size is ever kept, and a kept size is never read again.
-fn card_bytes(kept: &std::sync::OnceLock<u64>, read: impl FnOnce() -> Option<u64>) -> Result<u64, String> {
-    if let Some(&bytes) = kept.get() {
-        return Ok(bytes);
+const UNKNOWN: &str = "the card's HBM size is unknown";
+
+// TODO(rusty-bends-overhaul): only a nonzero size is ever kept, a kept size is never read again, and
+// one card never gets the size of another.
+fn card_bytes(kept: &Sizes, node: &Path, read: impl FnOnce() -> Option<u64>) -> Result<u64, String> {
+    let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, bytes)) = kept.iter().find(|(n, _)| n == node) {
+        return Ok(*bytes);
     }
-    let bytes = read().filter(|&b| b > 0).ok_or_else(|| {
-        format!(
-            "the card's HBM size is unknown: the driver did not answer on {} (no card, or it is resetting)",
-            crate::media::probe::ACCEL_CONTROL_PATH
-        )
-    })?;
-    Ok(*kept.get_or_init(|| bytes))
+    let bytes = read()
+        .filter(|&b| b > 0)
+        .ok_or_else(|| format!("{UNKNOWN}: the driver did not answer on {} (no card, or it is resetting)", node.display()))?;
+    kept.push((node.to_path_buf(), bytes));
+    Ok(bytes)
+}
+
+/// `session`, just opened, if it is on the card whose memory [`check_free`] asked for. The driver's
+/// library opens the first card that is free, which on a machine with several need not be the one
+/// `GAUDIUM_CARD_CONTROL` names. Every Direct session of an engine passes here before its first use.
+// TODO(rusty-bends-overhaul): no engine runs on a card that is not the named one.
+pub(crate) fn on_its_card<S>(session: S) -> Result<S, String> {
+    probe::control_node().map_err(|why| format!("the driver opened another card than the one this load was checked for: {why}"))?;
+    Ok(session)
 }
 
 /// `limit` as GiB, for refusals.
@@ -126,6 +149,7 @@ pub(crate) fn refused_before_open() -> bool {
 }
 
 fn room_for(planned: u64) -> Result<(), String> {
+    let node = probe::control_node()?;
     if let Ok(limit) = limit() {
         if planned > limit {
             return Err(format!(
@@ -138,7 +162,7 @@ fn room_for(planned: u64) -> Result<(), String> {
     let (looks, free) = wait_free(
         planned,
         (WAIT.as_millis() / LOOK.as_millis()) as u32,
-        || crate::media::probe::dram_usage().map(|u| u.free_bytes),
+        || node.as_deref().and_then(probe::dram_usage_at).map(|u| u.free_bytes),
         crate::signals::term_requested,
         || std::thread::sleep(LOOK),
     )
@@ -208,13 +232,16 @@ mod tests {
 
     #[test]
     fn a_failed_size_read_is_reported_and_read_again() {
-        let kept = std::sync::OnceLock::new();
+        let kept = Sizes::new(Vec::new());
+        let [a, b] = ["/dev/accel/accel_controlD0", "/dev/accel/accel_controlD5"].map(Path::new);
         for failed in [None, Some(0)] {
-            assert!(card_bytes(&kept, || failed).unwrap_err().contains("size is unknown"));
-            assert!(kept.get().is_none());
+            let why = card_bytes(&kept, b, || failed).unwrap_err();
+            assert!(why.contains("size is unknown") && why.contains("accel_controlD5"), "{why}");
+            assert!(kept.lock().unwrap().is_empty());
         }
-        assert_eq!(card_bytes(&kept, || Some(TEST_CARD_BYTES)), Ok(TEST_CARD_BYTES));
-        assert_eq!(card_bytes(&kept, || panic!("a kept size is not read again")), Ok(TEST_CARD_BYTES));
+        assert_eq!(card_bytes(&kept, a, || Some(TEST_CARD_BYTES)), Ok(TEST_CARD_BYTES));
+        assert_eq!(card_bytes(&kept, a, || panic!("a kept size is not read again")), Ok(TEST_CARD_BYTES));
+        assert_eq!(card_bytes(&kept, b, || Some(1 << 30)), Ok(1 << 30), "each card has its own size");
     }
 
     #[test]

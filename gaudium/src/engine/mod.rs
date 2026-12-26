@@ -25,6 +25,8 @@ mod direct_batch_pick;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_lane_drafts;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod direct_handover;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod direct_lanes;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod lane_media;
@@ -38,6 +40,7 @@ pub(crate) mod direct_batch_worker;
 mod direct_calibrate;
 /// The kernels of a block drafter at the shapes of its own graph.
 mod direct_dflash2;
+pub(crate) mod draft_scales;
 mod direct_experts;
 mod direct_gdn;
 mod graph_shared;
@@ -63,6 +66,8 @@ pub(crate) mod direct_host;
 mod direct_files;
 mod restore_or_read;
 mod direct_prefix;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod direct_state;
 pub(crate) use direct_prefix::{note, quietly};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_vit;
@@ -88,6 +93,7 @@ mod direct_trace;
 pub(crate) mod direct_fp8;
 pub mod embed;
 mod file_awake;
+pub mod first_scales;
 pub mod fp8_graph;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod fp8_onescale;
@@ -1113,6 +1119,7 @@ pub fn direct_masks_suppressed(family: ModelFamily) -> bool {
 pub(crate) fn fp8_values(m: &ModelSpec) -> bool {
     match m.family {
         ModelFamily::MuseGlimmer => m.fp8_weights && !m.bf16_values,
+        ModelFamily::Qwen4Moe => m.fp8_values,
         _ => qwen3::direct::fp8_values(m),
     }
 }
@@ -1132,6 +1139,7 @@ pub(crate) fn settle_values(m: &mut ModelSpec, cfg: impl FnOnce() -> EngineConfi
 pub(crate) fn planned_fp8_values(m: ModelSpec, asked: Option<bool>) -> bool {
     match m.family {
         ModelFamily::MuseGlimmer => fp8_values(&m),
+        ModelFamily::Qwen4Moe => asked == Some(true),
         _ => qwen3::direct::with_values(m, asked).is_ok_and(|m| fp8_values(&m)),
     }
 }

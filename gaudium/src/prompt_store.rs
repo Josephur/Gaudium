@@ -48,7 +48,13 @@ pub const BLOCK: usize = 8 << 20;
 #[cfg(test)]
 pub const BLOCK: usize = 32 << 10;
 /// Bytes written before they are flushed and dropped from the page cache.
+#[cfg(not(test))]
 const FLUSH: u64 = 256 << 20;
+#[cfg(test)]
+const FLUSH: u64 = 2 * BLOCK as u64;
+/// How long a drive takes a file before its pace says anything, and the longest a server lets one file
+/// take at that pace: a slower drive would be busy with it for as long as chats go on.
+const PACE: [Duration; 2] = [Duration::from_secs(10), Duration::from_secs(120)];
 /// Age after which an unfinished file belongs to no process that still saves.
 const ABANDONED: Duration = Duration::from_secs(24 * 3600);
 /// `O_NONBLOCK`: no effect on a regular file.
@@ -233,6 +239,15 @@ fn file_fault(what: &str, path: &Path) -> impl Fn(std::io::Error) -> Fault {
     move |e| Fault::File(format!("{text}: {e}"))
 }
 
+/// Why a file of `all` bytes is not written further, when `took` was needed for its first `done`.
+// TODO(rusty-bends-overhaul): no file is given up before `after`, nor one that would be whole within `most`.
+fn too_slow([after, most]: [Duration; 2], done: u64, all: u64, took: Duration) -> Option<String> {
+    let whole = took.as_secs_f64() * all as f64 / done.max(1) as f64;
+    (took >= after && done < all && whole > most.as_secs_f64()).then(|| {
+        format!("the drive takes {:.0} MB/s now, and the file of {:.2} GiB would need {whole:.0} s", done as f64 / took.as_secs_f64() / 1e6, gib(all))
+    })
+}
+
 /// One file is written at a time: two writers would take the same room, and share the drive.
 static WRITING: Mutex<()> = Mutex::new(());
 
@@ -244,6 +259,8 @@ pub struct Store {
     limit: u64,
     /// Bytes of the disk to leave free ([`RESERVE`]).
     reserve: u64,
+    /// [`PACE`] (`None`: a file may take as long as it takes).
+    pace: Option<[Duration; 2]>,
     /// This program ([`build_id`]).
     build: String,
     any_build: bool,
@@ -366,7 +383,7 @@ impl Store {
     }
 
     pub fn new(cfg: &Config, key: Key) -> Self {
-        Self { dir: cfg.dir.clone(), save: cfg.save, limit: cfg.limit, reserve: RESERVE, build: build_id().into(), any_build: cfg.any_build, key, drafter: String::new(), names: Default::default(), #[cfg(test)] stall: Default::default(), #[cfg(test)] stall_rest: Default::default() }
+        Self { dir: cfg.dir.clone(), save: cfg.save, limit: cfg.limit, reserve: RESERVE, pace: (!cfg.ends).then_some(PACE), build: build_id().into(), any_build: cfg.any_build, key, drafter: String::new(), names: Default::default(), #[cfg(test)] stall: Default::default(), #[cfg(test)] stall_rest: Default::default() }
     }
 
     fn speed_path(&self) -> PathBuf {
@@ -607,7 +624,7 @@ impl Store {
         for part in [&lead[..], &head, &sum.to_le_bytes()] {
             f.write_all(part).map_err(&fault)?;
         }
-        let (mut left, mut dirty) = (total(body), 0);
+        let (mut left, mut dirty, mut took) = (total(body), 0, Duration::ZERO);
         while left > 0 {
             let n = left.min(BLOCK as u64) as usize;
             let data = card.read(n).map_err(Fault::Card)?;
@@ -615,15 +632,24 @@ impl Store {
                 return Err(Fault::Card(format!("{} of {n} bytes came from the card", data.len())));
             }
             let sum = crc32c(0, &data);
+            // (the drive's own time: the card may send its parts slowly)
+            let began = Instant::now();
             #[cfg(test)]
             Stall::at(&self.stall_rest, (total(body) - left) / BLOCK as u64);
             f.write_all(&data).and_then(|()| f.write_all(&sum.to_le_bytes())).map_err(&fault)?;
             left -= n as u64;
             dirty += n as u64;
-            if dirty >= FLUSH || left == 0 {
+            let flush = dirty >= FLUSH || left == 0;
+            if flush {
                 f.sync_all().map_err(&fault)?;
                 advise(&f, 0, 0, FileAdvice::DontNeed);
                 dirty = 0;
+            }
+            took += began.elapsed();
+            if flush {
+                if let Some(why) = self.pace.and_then(|p| too_slow(p, total(body) - left, total(body), took)) {
+                    return Err(Fault::Slow(why));
+                }
                 // (another program may have taken the room there was)
                 let free = free_bytes(&self.dir).map_err(Fault::File)?;
                 if free < self.reserve {
@@ -849,7 +875,7 @@ fn digest(data: &[u8]) -> String {
 }
 
 /// Bytes this user may still write in the filesystem of `dir`.
-fn free_bytes(dir: &Path) -> Result<u64, String> {
+pub(crate) fn free_bytes(dir: &Path) -> Result<u64, String> {
     // `struct statvfs` of 64-bit Linux
     #[repr(C)]
     #[derive(Default)]
@@ -970,6 +996,37 @@ mod tests {
         let mut card = Fake { state: vec![], at: 0 };
         s.find(prompt, 0, 4).ok_or(Fault::File("none".into()))?.read(body, &mut card)?;
         Ok(card.state)
+    }
+
+    /// A server gives a file up that the drive would take too long for, and leaves nothing of it. A program
+    /// that ends behind its reply writes it however long that takes.
+    #[test]
+    fn a_file_the_drive_takes_too_slowly_is_given_up() {
+        let (secs, gib) = (Duration::from_secs, 1u64 << 30);
+        assert!(too_slow(PACE, gib / 8, 8 * gib, secs(9)).is_none());
+        let why = too_slow(PACE, gib / 4, 8 * gib, secs(11)).unwrap();
+        assert_eq!(why, "the drive takes 24 MB/s now, and the file of 8.00 GiB would need 352 s");
+        assert!(too_slow(PACE, gib / 4, 2 * gib, secs(11)).is_none());
+        assert!(too_slow(PACE, 8 * gib, 8 * gib, secs(400)).is_none());
+
+        let d = dir("pace");
+        let ids: Vec<i32> = (0..9).collect();
+        let body = [16 * BLOCK as u64, 0];
+        let card = || Fake { state: vec![7; body[0] as usize], at: 0 };
+        let of = |ends: bool| {
+            let s = store(&d, "k");
+            *s.stall_rest.lock().unwrap() = Stall { from: 0, each: Duration::from_millis(4) };
+            Store { pace: (!ends).then_some([Duration::from_millis(12), Duration::from_millis(30)]), ..s }
+        };
+        let mut from = card();
+        let end = of(false).write(&ids, body, &mut from);
+        assert!(matches!(end, Err(Fault::Slow(_))), "{end:?}");
+        assert!(from.at < body[0] as usize && fs::read_dir(&d).unwrap().count() == 0, "{} bytes", from.at);
+        of(true).write(&ids, body, &mut card()).unwrap();
+        assert_eq!(restore(&store(&d, "k"), &ids, body).unwrap(), card().state);
+        let ends = |ends| Store::new(&Config { dir: d.clone(), save: Some(SaveAt::Last), limit: DEFAULT_LIMIT, any_build: false, ends }, key("k")).pace;
+        assert_eq!([ends(false), ends(true)], [Some(PACE), None]);
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

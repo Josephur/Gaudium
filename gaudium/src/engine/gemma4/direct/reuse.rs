@@ -1,5 +1,5 @@
-//! Prompt reuse of Gemma 4 Direct on the shared Direct prefix code (`engine/direct_prefix.rs`):
-//! this file describes the family's state and sizes the positions a load keeps.
+//! Prompt reuse of Gemma 4 Direct on the code every Direct family shares:
+//! this file describes the family's state (`engine/direct_state.rs`).
 //!
 //! - The global layers' K/V rows are only appended: they stay where the prefill wrote them.
 //! - The sliding layers' rings are overwritten by later rows: a kept position holds a copy of all
@@ -9,17 +9,15 @@
 //! - A prompt another conversation pushes off the card goes to a parking slot
 //!   (`--prefix-park-gb`), by whole chunks of the global caches.
 //! - With `--prompt-store` a file holds the rings behind a kept position and the chunks of the
-//!   global caches below it ([`disk`]).
-use super::plan::{Decoder, LaneBytes, LaneLayout, Layout, CHUNK, TILE};
-use super::runtime::Resident;
-use crate::engine::direct_host::{LaneRows, SavedRows};
-use crate::engine::direct_files::{self, Contents, Disk};
+//!   global caches below it.
+use super::plan::{Decoder, LaneBytes, LaneLayout, Layout, Seat, CHUNK, TILE};
+use crate::engine::direct_files;
+use crate::engine::direct_host::SavedRows;
 use crate::engine::direct_lanes::LaneKeep;
-use crate::engine::direct_prefix::{self, Linear, Rows, Snapshots};
-use crate::engine::qwen3::{park_tier::ParkPlan, prefix_cache::PrefixCache};
+use crate::engine::direct_prefix::{self, Rows};
+use crate::engine::direct_state::{FileKey, PromptState};
+use crate::engine::qwen3::park_tier::ParkPlan;
 use crate::engine::EngineConfig;
-use crate::prompt_store::{Config, Key, Store, FLAG_DIR};
-
 use g2cf_exec::arena::Span;
 
 const WHAT: &str = "Gemma 4 Direct";
@@ -64,73 +62,61 @@ pub(super) fn rows(l: &Decoder) -> Rows {
     Rows { caches, chunks: u64::from(l.chunks()), chunk_rows: u64::from(CHUNK), compact: None }
 }
 
-/// `rows` as the prompts saved in host memory see them. The bytes of a row follow the cache's format,
-/// and 256 rows are whole blocks of either format's row order.
-// TODO(rusty-bends-overhaul): a chunk is its heads' rows and nothing else, in either format.
-fn host_rows(l: &Decoder, rows: &Rows) -> Result<SavedRows, Box<dyn std::error::Error>> {
-    let (heads, chunk) = (l.d.heads(true).0, rows.chunk_bytes()?.0);
-    Ok(SavedRows { caches: rows.caches.clone(), chunk_rows: u64::from(CHUNK), heads, row_bytes: chunk / (heads * u64::from(CHUNK)), block: 256 })
+/// What a prompt leaves in the caches of `l`, whose sliding layers' are `rings`, but for the last `drafter`
+/// bytes of them: those are the rings of a block drafter, which every pass of the target writes too
+/// (`block.rs`). (The size's own drafter reads the target's caches and leaves nothing in them.) The bytes of
+/// a row follow the cache's format, and 256 rows are whole blocks of either format's row order.
+// TODO(rusty-bends-overhaul): a chunk is its heads' rows and nothing else, in either format; the target's
+// rings and the drafter's are the whole of `rings`, each byte in one of them.
+fn state(l: &Decoder, rings: Span, drafter: u64) -> Result<PromptState, String> {
+    let (heads, rows) = (l.d.heads(true).0, rows(l));
+    let chunk = rows.chunk_bytes().map_err(|e| e.to_string())?.0;
+    let form = SavedRows { caches: rows.caches, chunk_rows: CHUNK.into(), heads, row_bytes: chunk / (heads * u64::from(CHUNK)), block: 256 };
+    let own = rings.bytes().checked_sub(drafter).ok_or("Gemma 4 Direct: a drafter's rings past those of the load")?;
+    let part = |at, bytes| rings.subspan(at, bytes).map_err(|e| format!("Gemma 4 Direct rings: {e}"));
+    let drafter = if drafter > 0 { vec![part(own, drafter)?] } else { vec![] };
+    Ok(PromptState { what: WHAT, rows: vec![form], chunk_rows: CHUNK.into(), state: vec![part(0, own)?], drafter, every: INTERVAL, group: TILE.into(), packed: None })
+}
+
+/// The state of the load laid out as `l`: that of its one lane, or of the buffers its lanes' prompts are read on.
+pub(super) fn state_of(l: &Layout) -> Result<PromptState, String> {
+    state(l, l.rings, l.block.as_ref().map_or(0, |b| b.of.rings()))
 }
 
 /// What a load of `cfg` keeps, beside `base` bytes of the rest of its plan on a card of `card`
-/// bytes (`None`: what is asked): [`direct_prefix::plan_kept`].
+/// bytes (`None`: what is asked): [`PromptState::plan_kept`].
 pub(super) fn plan_kept(cfg: &EngineConfig, l: &Layout, base: u64, card: Option<u64>) -> Result<Kept, String> {
-    let direct_prefix::Kept { slots, slots_bytes, park } = direct_prefix::plan_kept(WHAT, cfg, &rows(l), INTERVAL, l.rings.bytes(), base, card)?;
+    let direct_prefix::Kept { slots, slots_bytes, park } = state_of(l)?.plan_kept(cfg, base, card)?;
     Ok(Kept { slots, slots_bytes, park, lanes: None })
 }
 
-/// The table of kept positions and the copies behind it, prepared at load.
-pub(super) fn snapshots(r: &mut Resident, kept: &Kept, guard: &dyn Fn() -> Result<(), String>) -> super::runtime::Result<Snapshots> {
-    let (rings, rows) = (r.layout.rings, rows(&r.layout));
-    let live = Linear(&[rings]);
-    let table = PrefixCache::new(INTERVAL, kept.slots, rings.bytes(), true, 0);
-    let host = host_rows(&r.layout, &rows)?;
-    let mut s = Snapshots::prepare(&mut r.session, table, &live, guard)?;
-    if let Some(plan) = kept.park {
-        s = s.with_parking(&mut r.session, rows, &live, plan, guard)?;
-    }
-    Ok(s.with_host(&mut r.session, &[host], &[r.hbm], guard)?.saving_behind(INTERVAL))
-}
-
-/// Where lane `lane` of `lanes` keeps its prompts, of `slots` positions each.
+/// The states of the lanes, each with the places of its `slots` kept positions.
 // TODO(rusty-bends-overhaul): the rows and the places are the lane's own, and no step of another lane
 // writes them.
-pub(super) fn lane_rows(lanes: &LaneLayout, lane: usize, slots: usize) -> super::runtime::Result<LaneRows> {
-    let l = &lanes.seats.get(lane).ok_or("a lane outside the load")?.own.dec;
-    let kept = lanes.kept.get(lane * slots..(lane + 1) * slots).ok_or("a lane without its kept positions")?;
-    Ok(LaneRows { rows: vec![host_rows(l, &rows(l))?], first: vec![], slots: kept.iter().map(|&s| vec![s]).collect() })
+pub(super) fn lanes(of: &LaneLayout, slots: usize) -> super::runtime::Result<Vec<(PromptState, Vec<Span>)>> {
+    let lane = |(i, seat): (usize, &Seat)| {
+        let kept = of.kept.get(i * slots..(i + 1) * slots).ok_or("a lane without its kept positions")?;
+        Ok((state(&seat.own.dec, seat.rings, 0)?, kept.to_vec()))
+    };
+    of.seats.iter().enumerate().map(lane).collect()
 }
 
-/// What a file holds of a prompt: its rows in the global caches and the rings behind them.
-pub(super) fn contents(rows: SavedRows, rings: Span) -> Contents {
-    Contents { rows: vec![rows], group: TILE.into(), state: vec![rings], drafter: Vec::new() }
-}
-
-/// Prompts of this load on disk, keyed by all that decides the bytes behind a prompt tile but the
-/// tokens. (A drafter reads the target's caches and leaves nothing in them: loads with and without
-/// one share their files.) `None`: `cfg` asks for none, or the load keeps no position to save.
-// TODO(rusty-bends-overhaul): two loads of one build with equal keys write the same bytes for the
-// same prompt.
-pub(super) fn disk(r: &Resident, cfg: &EngineConfig, fp8: bool, kept: &Kept) -> super::runtime::Result<Option<Disk>> {
-    let Some(store) = &cfg.prompt_store else { return Ok(None) };
-    if kept.slots == 0 {
-        eprintln!("[gaudium] saved prompts: off ({FLAG_DIR} needs a kept prompt position, and this load keeps none)");
-        return Ok(None);
+/// The key of the files of a load: all that decides the bytes behind a prompt tile but the tokens.
+// TODO(rusty-bends-overhaul): rows made by one block drafter are never read by another, nor by a load whose
+// drafter finds none.
+pub(super) fn key<'a>(cfg: &'a EngineConfig, fp8: bool, l: &'a Layout) -> FileKey<'a> {
+    FileKey {
+        engine: "Gemma 4 Direct 2",
+        switches: &["GAUDIUM_DIRECT_"],
+        kernels: &cfg.kernels_dir,
+        target: &cfg.model_dir,
+        facts: vec![
+            ("prompt tiles", format!("pairs of {TILE} rows")),
+            ("weights", direct_files::weights(cfg, fp8)),
+            ("K/V", format!("{:?}", cfg.kv_dtype)),
+        ],
+        drafter: l.block.as_ref().map(|b| (b.of.spec.dir.as_path(), "BF16".into())),
     }
-    let of = contents(host_rows(&r.layout, &rows(&r.layout))?, r.layout.rings);
-    Disk::new(store, vec![store_of(store, &of, cfg, fp8)?], vec![r.hbm], of).map(Some)
-}
-
-/// The files of a load with one lane or several, which write the same bytes for a prompt.
-pub(super) fn store_of(store: &Config, of: &Contents, cfg: &EngineConfig, fp8: bool) -> super::runtime::Result<Store> {
-    let mut key = direct_files::identity("Gemma 4 Direct 2", &cfg.kernels_dir, &["GAUDIUM_DIRECT_"], &cfg.model_dir)?;
-    key.extend([
-        ("prompt tiles", format!("pairs of {TILE} rows")),
-        ("weights", direct_files::weights(cfg, fp8)),
-        ("K/V", format!("{:?}", cfg.kv_dtype)),
-        ("layout", of.layout()),
-    ]);
-    Ok(Store::new(store, Key(key)))
 }
 
 #[cfg(test)]
@@ -177,7 +163,9 @@ mod tests {
                 let d = crate::engine::gemma4::G4Dims { kv8, ..dims(&spec).unwrap() };
                 let l = Layout::plan(&d, 12_288, &Extra::default()).unwrap();
                 let (nkv, dh) = d.heads(true);
-                let h = host_rows(&l, &rows(&l)).unwrap();
+                let of = state_of(&l).unwrap();
+                of.check().unwrap();
+                let h = &of.rows[0];
                 assert_eq!((h.heads, h.row_bytes, h.chunk_rows, h.block), (nkv, dh * el, 4096, 256));
                 assert!(h.caches.iter().all(|c| c.bytes() == 3 * 4096 * nkv * dh * el));
                 h.layout(u64::from(super::super::plan::TILE)).unwrap();
@@ -193,20 +181,71 @@ mod tests {
             let d = dims(&spec).unwrap();
             let one = Layout::plan(&d, 12_288, &Extra::default()).unwrap();
             let lanes = LaneLayout::plan(&one, 3, LaneKeep { slots: 2, shelves: 1, rows: 8192 }).unwrap();
-            let alone = contents(host_rows(&one, &rows(&one)).unwrap(), one.rings);
+            let alone = state_of(&one).unwrap().contents();
+            let all = super::lanes(&lanes, 2).unwrap();
+            assert_eq!(all.len(), 3);
             let mut seen = std::collections::BTreeSet::new();
-            for lane in 0..3 {
-                let own = lane_rows(&lanes, lane, 2).unwrap();
+            for (lane, (of, slots)) in all.iter().enumerate() {
+                let own = of.lane_rows(slots).unwrap();
                 own.layout(INTERVAL).unwrap();
                 assert_eq!((own.slots.len(), own.first.len()), (2, 0));
                 assert!(own.slots.iter().flatten().all(|s| s.bytes() == one.rings.bytes()));
                 assert!(own.slots.iter().flatten().chain(&own.rows[0].caches).all(|s| seen.insert(s.address())), "lane {lane}");
-                let of = contents(own.rows[0].clone(), own.slots[0][0]);
+                let of = of.contents_of(of.lane_rows(slots).unwrap()).unwrap();
                 of.check_lane(&own, INTERVAL, INTERVAL).unwrap();
                 assert_eq!(of.layout(), alone.layout());
             }
-            assert!(lane_rows(&lanes, 3, 2).is_err());
+            assert!(super::lanes(&lanes, 3).is_err());
         }
+    }
+
+    /// A block drafter's rows are a part of the saved state of their own and it is in the key, alone or beside
+    /// the size's own drafter, whatever either drafts a step. The target's part is the one of a load without it.
+    #[test]
+    fn a_block_drafter_adds_its_rings_to_a_prompt_and_its_checkpoint_to_the_key() {
+        use super::super::{block::BlockDraft, draft::tests::assist, plan::Draft};
+        use crate::engine::gemma4::spec::dflash::{tests::{CFG_12B, CFG_31B}, G4DFlash};
+        let root = std::env::temp_dir().join(format!("gaudium-g4-block-{}", std::process::id()));
+        let dirs = ["one", "two"].map(|n| root.join(n));
+        for dir in &dirs {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("model.safetensors"), dir.to_str().unwrap()).unwrap();
+            std::fs::write(dir.join("config.json"), "{}").unwrap();
+        }
+        for (spec, config) in [(b12(), CFG_12B), (b31(), CFG_31B)] {
+            let d = dims(&spec).unwrap();
+            let c = cfg(3);
+            let plan = |dir: Option<&std::path::Path>, k, own_k| {
+                let block = dir.map(|dir| BlockDraft::new(&G4DFlash::from_config_json(dir, config).unwrap(), k, &d).unwrap());
+                let draft = (own_k > 0).then(|| Draft { d: assist(&d).decoder_dims(&d), k: own_k });
+                Layout::plan(&d, 12_288, &Extra { draft, block, ..Default::default() }).unwrap()
+            };
+            let bare = plan(None, 0, 0);
+            let without = state_of(&bare).unwrap();
+            let mut names = vec![];
+            for (dir, k, own_k) in [(&dirs[0], 7, 0), (&dirs[0], 7, 4), (&dirs[0], 4, 6), (&dirs[0], 4, 3), (&dirs[1], 7, 0)] {
+                let l = plan(Some(dir), k, own_k);
+                let of = state_of(&l).unwrap();
+                of.check().unwrap();
+                let bytes = |v: &[Span]| v.iter().map(|s| s.bytes()).sum::<u64>();
+                let rings: Vec<Span> = l.block.as_ref().unwrap().kv.iter().flat_map(|kv| [kv.k, kv.v]).collect();
+                assert_eq!((bytes(&of.drafter), bytes(&of.state)), (bytes(&rings), bare.rings.bytes()));
+                assert!(rings.iter().all(|r| of.drafter[0].overlaps(*r) && !of.state[0].overlaps(*r)));
+                // a kept position copies the whole allocation
+                assert_eq!(of.each(), l.rings.bytes());
+                assert_eq!(plan_kept(&c, &l, GIB, None).unwrap().slots_bytes, 3 * l.rings.bytes());
+                // the target's part of a file is that of a load without a drafter
+                assert_eq!(of.contents().layout(), without.contents().layout());
+                let key = key(&c, false, &l);
+                let (path, format) = key.drafter.as_ref().unwrap();
+                names.push(of.contents().drafter(Some(path), format).unwrap());
+            }
+            assert!(!names[0].is_empty() && names[1..4].iter().all(|n| *n == names[0]) && names[4] != names[0], "{names:?}");
+            // the size's own drafter adds nothing and is in no key
+            let own = plan(None, 0, 6);
+            assert!(state_of(&own).unwrap().drafter.is_empty() && key(&c, false, &own).drafter.is_none());
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

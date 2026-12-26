@@ -424,6 +424,8 @@ struct End {
     marks: Marks,
     odd: bool,
     full: bool,
+    /// It was only read ahead: no request has asked for it yet.
+    ahead: bool,
 }
 
 /// Where a request's prompt pass starts.
@@ -449,6 +451,8 @@ pub(super) struct Start {
 
 /// One request's use of the table.
 struct Run {
+    /// It is read ahead ([`Kind::Ahead`]).
+    ahead: bool,
     prompt: Vec<i32>,
     plan: Plan,
     /// Rows drained, and whole tiles kept on the way.
@@ -565,7 +569,7 @@ impl Book {
             return Ok(Start { rows: 0, odd: false, common: 0, from: From::Cold });
         }
         if kind == Kind::Asked {
-            self.end_asked(table.asked_rows());
+            self.end_asked();
         }
         let ids: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
         let end = self.end_rows(table, prompt, spine, marks);
@@ -600,7 +604,10 @@ impl Book {
         if self.long && self.end.as_ref().is_some_and(|e| start.rows < e.ids.len()) {
             self.end = None;
         }
-        self.run = Some(Run { prompt: ids, plan, rows: start.rows as u64, captured: Vec::new(), passed: Vec::new(), marks: marks.clone() });
+        if let (From::End(_), true, Some(e)) = (start.from, kind.keeps(), self.end.as_mut()) {
+            e.ahead = false;
+        }
+        self.run = Some(Run { ahead: kind == Kind::Ahead, prompt: ids, plan, rows: start.rows as u64, captured: Vec::new(), passed: Vec::new(), marks: marks.clone() });
         Ok(start)
     }
 
@@ -651,16 +658,17 @@ impl Book {
         self.end = None;
     }
 
-    /// Only the first `rows` rows were brought by a request: an end behind them was read ahead, and goes.
+    /// An end that was only read ahead goes. (The end says so itself: at 4,096 positions it outlives the
+    /// table, which then speaks of another prompt.)
     // TODO(rusty-bends-overhaul): no request that may not go on from rows read ahead starts at such an end.
-    fn end_asked(&mut self, rows: u64) {
-        self.end.take_if(|e| e.ids.len() as u64 > rows);
+    fn end_asked(&mut self) {
+        self.end.take_if(|e| e.ahead);
     }
 
     /// The whole prompt ran into bank `odd`, and its end is copied out.
     pub(super) fn end_saved(&mut self, prompt: &[u32], odd: bool) {
         if let Some(run) = &self.run {
-            self.end = Some(End { ids: prompt.to_vec(), marks: run.marks.clone(), odd, full: self.held_full });
+            self.end = Some(End { ids: prompt.to_vec(), marks: run.marks.clone(), odd, full: self.held_full, ahead: run.ahead });
         }
     }
 
@@ -895,7 +903,7 @@ impl Reuse {
         let may_park = self.book.may_park();
         let images = &marks.ids;
         if kind == Kind::Asked {
-            self.book.end_asked(self.kept.table_mut().asked_rows());
+            self.book.end_asked();
         }
         let restored = self.kept.unpark(s, &ids, images, kind, may_park, &guard(lease)).and_then(|parked| {
             if kind == Kind::Not {
@@ -1255,7 +1263,7 @@ mod tests {
             table.prefill_end(&p, &[], p.len() as u64);
             table.request_end(true, p.len() as u64);
         }
-        b.end = Some(End { ids, marks: native(), odd, full });
+        b.end = Some(End { ids, marks: native(), odd, full, ahead: false });
         (b, table)
     }
 
@@ -1937,6 +1945,37 @@ mod tests {
             assert_eq!(rows(Kind::Keep), opening.len(), "long {long}");
             assert!(rows(Kind::Asked) <= p.len(), "long {long}: {} rows", rows(Kind::Asked));
         }
+    }
+
+    // At 4,096 positions an end outlives the table. Chat A is read ahead to its end, a request of chat B is
+    // cancelled before its own: a steered request of A finds no end, an ordinary one does, and an end some
+    // request brought stays for both.
+    #[test]
+    fn an_end_read_ahead_goes_for_a_steered_request_behind_another_chats_cancelled_one() {
+        let tile = kept_rows(false);
+        let a: Vec<u32> = (0..2 * tile as u32 + 100).map(|t| t % 900 + 1).collect();
+        let b: Vec<u32> = (0..2 * tile as u32 + 60).map(|t| t % 800 + 7).collect();
+        let rows = |first: Kind, then: &[Kind]| {
+            let mut book = Book::new(false, false, false);
+            let mut table = PrefixCache::new(tile as u64, slots(false), 1, true, 0);
+            book.begin(&mut table, &a, first, true, false, &native()).unwrap();
+            book.part_done(&mut table, a.len(), false, false);
+            book.end_saved(&a, true);
+            book.close(&mut table, true);
+            // (cancelled behind its first tile: it saves no end)
+            book.begin(&mut table, &b, Kind::Keep, true, false, &native()).unwrap();
+            book.part_done(&mut table, tile / 2, false, false);
+            book.close(&mut table, true);
+            let mut got = vec![];
+            for &kind in then {
+                got.push(book.begin(&mut table, &a, kind, true, false, &native()).unwrap().rows);
+                book.close(&mut table, true);
+            }
+            got
+        };
+        assert_eq!(rows(Kind::Ahead, &[Kind::Asked]), [0]);
+        assert_eq!(rows(Kind::Ahead, &[Kind::Keep, Kind::Asked]), [a.len(); 2], "an ordinary request brought it");
+        assert_eq!(rows(Kind::Keep, &[Kind::Asked]), [a.len()]);
     }
 
     // A next turn takes over the rows of a prompt with images up to the first image that differs,

@@ -7,6 +7,8 @@
 //  out0 kcache bf16 {128 NV, C, NKV nch}   out1 vcache bf16 {128 NV, C, NKV nch}: gaudium_ga_prep's layouts (ring == 1: one chunk of
 //  C slots, position pos -> slot pos & (C - 1); ring == 0: chunk-major, pos -> {pos % C, (pos / C) NKV + g}), its channel order and its
 //  V row permutation.  Row t is position cursor[0] + coff + t.
+//  Heads of one vector (NV = 1, RV = 1: 128 channels) hold a rotation's two channels 16 lanes apart, with the signed table
+//  rope_s of gaudium_ga_prep -DVRAW.
 //  scalars: T, coff, C, NKV, NV, RV, ring.   index space: NKV points (the kv heads)
 #define WRA MkWrA(0b11, 0b11, 0b11, 0b11)
 #define MOVDG_ALL(a, s0, s1, s2, s3, inc) v_f32_mov_dual_group_all_b((a), 0xFFFFFFFF, s0, s1, s2, s3, WRA, (inc))
@@ -52,6 +54,18 @@ void main(tensor k, tensor v, tensor kn_w, tensor rope_c, tensor rope_s, tensor 
                 int5 vo = {128 * b, vrow, batch, 0, 0}; v_bf16_st_tnsr(vo, vcache, v_bf16_ld_tnsr_b(xc, v));
             }
             const float64 r = v_rsqrt_f32(REDUCE64(acc, P8, P4, P2, P1) * inv_n + eps);
+            if (NV == 1) {
+                int5 rc = {0, pos, 0, 0, 0};
+                const float64 C1 = v_f32_ld_tnsr_b(rc, rope_c), S1 = v_f32_ld_tnsr_b(rc, rope_s);
+                rc[0] = 64;
+                const float64 C2 = v_f32_ld_tnsr_b(rc, rope_c), S2 = v_f32_ld_tnsr_b(rc, rope_s);
+                const float64 a1 = XB[0] * r * WB[0], a2 = XB[1] * r * WB[1];
+                float128 oa;
+                oa.v1 = a1 * C1 + MOVDG_ALL(a1, 1, 0, 3, 2, a1) * S1;
+                oa.v2 = a2 * C2 + MOVDG_ALL(a2, 1, 0, 3, 2, a2) * S2;
+                int5 kc = {0, pin, batch, 0, 0};
+                v_bf16_st_tnsr(kc, kcache, v_convert_f32_to_bf16_all_b(oa));
+            }
             for (int b = 0; b < HV; ++b) {   // vector pair (b, b + HV): weight, rotation, store
                 float64 a1 = XB[2 * b] * r * WB[2 * b], a2 = XB[2 * b + 1] * r * WB[2 * b + 1];
                 float64 b1 = XB[2 * (b + HV)] * r * WB[2 * (b + HV)], b2 = XB[2 * (b + HV) + 1] * r * WB[2 * (b + HV) + 1];

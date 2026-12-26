@@ -85,6 +85,7 @@ pub(super) fn standalone(name: &str) -> bool {
         || groups::is_kernel(name)
         || sum::is_kernel(name)
         || idle::FILES.contains(&name)
+        || super::super::values::is_kernel(name)
         || name == replay::SCORE_PLANES
         || name == crate::engine::direct_steer::STEER_KERNEL.file
 }

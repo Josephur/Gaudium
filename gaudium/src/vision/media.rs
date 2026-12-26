@@ -105,22 +105,74 @@ impl MediaPart {
     }
 }
 
-/// The source of a media part. The strings are `data:` URLs.
+/// A file as a request carries it, a `data:` URL. Its copies share the text and the file read from
+/// it, so a request of many megabytes is held and read once.
+#[derive(Clone)]
+pub struct DataUrl(std::sync::Arc<Inline>);
+
+struct Inline {
+    url: String,
+    /// The file, from the first time it is read.
+    file: std::sync::OnceLock<Vec<u8>>,
+}
+
+impl From<String> for DataUrl {
+    fn from(url: String) -> Self {
+        Self(std::sync::Arc::new(Inline { url, file: std::sync::OnceLock::new() }))
+    }
+}
+
+impl From<&str> for DataUrl {
+    fn from(url: &str) -> Self {
+        url.to_string().into()
+    }
+}
+
+impl PartialEq for DataUrl {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.url == other.0.url
+    }
+}
+
+/// The text alone: whether the file has been read says nothing about the request.
+impl std::fmt::Debug for DataUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.0.url, f)
+    }
+}
+
+impl DataUrl {
+    /// The file, under the limits of [`inline_bytes`].
+    // TODO(rusty-bends-overhaul): no file over the limit is handed out, whether read now or before.
+    pub(crate) fn read(&self, limits: &MediaLimits) -> Result<&[u8], Refusal> {
+        let file = match self.0.file.get() {
+            Some(file) => file,
+            None => {
+                let file = read_inline(&self.0.url, limits)?;
+                self.0.file.get_or_init(|| file)
+            }
+        };
+        check_file(file.len(), limits)?;
+        Ok(file)
+    }
+}
+
+/// The source of a media part.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MediaRef {
-    Image(String),
+    Image(DataUrl),
     /// A video as one animated image file.
-    Animation(String),
+    Animation(DataUrl),
     /// A video as its frames (image files), with their rate (frames per second of video time)
     /// or the time of each frame in seconds.
     Frames {
-        frames: Vec<String>,
+        frames: Vec<DataUrl>,
         fps: Option<f64>,
         times: Option<Vec<f64>>,
     },
     /// An audio clip: a WAV file as a data URL (models with audio input; the server decodes it,
     /// `server/audio_in.rs`, never the image path).
-    Audio(String),
+    Audio(DataUrl),
 }
 
 /// What a served model's vision tower was planned for, and the request limits.
@@ -317,7 +369,7 @@ pub fn inline_bytes(url: &str, limits: &MediaLimits) -> Result<Vec<u8>, String> 
     read_inline(url, limits).map_err(Refusal::reason)
 }
 
-pub(crate) fn read_inline(url: &str, limits: &MediaLimits) -> Result<Vec<u8>, Refusal> {
+fn read_inline(url: &str, limits: &MediaLimits) -> Result<Vec<u8>, Refusal> {
     let Some(rest) = url.strip_prefix("data:") else {
         if !limits.source_allowed(true) {
             return Err(
@@ -658,12 +710,13 @@ pub(crate) fn needs_card_decode(
     };
     refs.iter().any(|item| match &item.source {
         Ok(MediaRef::Animation(url)) => {
-            inline_bytes(url, &serve.limits)
-                .is_ok_and(|bytes| crate::media::is_video_file(&bytes) && runtime.lock().unwrap().card_needed(&bytes, direct))
+            url.read(&serve.limits)
+                .is_ok_and(|bytes| crate::media::is_video_file(bytes) && runtime.lock().unwrap().card_needed(bytes, direct))
         }
-        Ok(MediaRef::Image(url)) if allow_jpeg => inline_bytes(url, &serve.limits)
+        Ok(MediaRef::Image(url)) if allow_jpeg => url
+            .read(&serve.limits)
             .ok()
-            .and_then(|bytes| inspect_jpeg_for_vdec(&bytes))
+            .and_then(inspect_jpeg_for_vdec)
             .is_some_and(|(codec, w, h)| {
                 is_hw_route(runtime.lock().unwrap().route_vdec(codec, w, h))
             }),
@@ -673,10 +726,10 @@ pub(crate) fn needs_card_decode(
 
 /// Where a video's frames come from, after the request's references are resolved.
 enum VideoSource<'a> {
-    Animation(Vec<u8>),
-    Mp4(Vec<u8>),
+    Animation(&'a [u8]),
+    Mp4(&'a [u8]),
     Frames {
-        frames: &'a [String],
+        frames: &'a [DataUrl],
         fps: Option<f64>,
         times: Option<&'a [f64]>,
     },
@@ -790,10 +843,10 @@ fn prepare_one_video(
     let kept_times: Vec<f64> = kept.iter().map(|&k| times[k]).collect();
 
     // 3. one size for all frames, under the model's budget, the tower and the rows left
-    let frame_bytes = |k: usize| -> Result<Vec<u8>, Refusal> {
+    let frame_bytes = |k: usize| -> Result<&[u8], Refusal> {
         match src {
             VideoSource::Frames { frames, .. } => {
-                read_inline(&frames[k], &serve.limits).map_err(|e| match e {
+                frames[k].read(&serve.limits).map_err(|e| match e {
                     Refusal::TooLarge(e) => Refusal::TooLarge(format!("frame {}: {e}", k + 1)),
                     Refusal::Invalid(e) => Refusal::Invalid(format!("frame {}: {e}", k + 1)),
                 })
@@ -814,7 +867,7 @@ fn prepare_one_video(
             (w as usize, h as usize)
         }
         VideoSource::Frames { .. } => {
-            let p = decode::probe(&frame_bytes(kept[0])?)
+            let p = decode::probe(frame_bytes(kept[0])?)
                 .map_err(|e| format!("frame {}: {e}", kept[0] + 1))?;
             (p.width, p.height)
         }
@@ -936,7 +989,7 @@ struct Part<'a> {
 }
 
 enum Body<'a> {
-    Image { bytes: Vec<u8>, sized: PreparedImage, spec: VisionSpec },
+    Image { bytes: &'a [u8], sized: PreparedImage, spec: VisionSpec },
     Video { src: VideoSource<'a>, sized: PreparedVideo },
     LeftOut(LeftOut),
 }
@@ -965,15 +1018,15 @@ fn size_part<'a>(
     };
     let src = match r.media()? {
         MediaRef::Image(url) => {
-            let bytes = read_inline(url, &serve.limits)?;
-            let (sized, spec) = size_one_image(&bytes, serve, mem)?;
+            let bytes = url.read(&serve.limits)?;
+            let (sized, spec) = size_one_image(bytes, serve, mem)?;
             alone(sized.n_tokens() as u64)?;
             return Ok(Body::Image { bytes, sized, spec });
         }
         MediaRef::Audio(_) => return Err("an audio clip reached the image path".into()),
         MediaRef::Animation(url) => {
-            let bytes = read_inline(url, &serve.limits)?;
-            if crate::media::is_video_file(&bytes) {
+            let bytes = url.read(&serve.limits)?;
+            if crate::media::is_video_file(bytes) {
                 VideoSource::Mp4(bytes)
             } else {
                 VideoSource::Animation(bytes)
@@ -1123,7 +1176,7 @@ impl RequestMedia {
                 Body::LeftOut(l) => (MediaItem::LeftOut(l), 0),
                 Body::Image { bytes, sized, spec } => {
                     let img = if with_pixels {
-                        decode_one_image(&bytes, serve, (&sized, &spec), decoder)
+                        decode_one_image(bytes, serve, (&sized, &spec), decoder)
                     } else {
                         Ok(sized)
                     };
@@ -1436,7 +1489,7 @@ mod tests {
                         continue; // the reference processor refuses the shape
                     }
                     let url = ppm_url(w, h, &vec![7u8; w * h * 3]);
-                    let refs = [MediaRef::Image(url)];
+                    let refs = [MediaRef::Image(url.into())];
                     let sized = RequestMedia::prepare(&refs, &sv, false).unwrap();
                     let c = sized.counts();
                     assert!(c.images == 1 && c.patches <= tower, "{what} {w}x{h} in {tower}: {c:?}");
@@ -1449,7 +1502,7 @@ mod tests {
         }
         // the reported case: a 1288 x 728 screenshot, 4784 patches at its own size
         let sv = VisionServe::new(glimmer(), 4096, 16_384, MediaLimits::default()).unwrap();
-        let shot = [MediaRef::Image(ppm_url(1288, 728, &vec![9u8; 1288 * 728 * 3]))];
+        let shot = [MediaRef::Image(ppm_url(1288, 728, &vec![9u8; 1288 * 728 * 3]).into())];
         let m = RequestMedia::prepare(&shot, &sv, false).unwrap();
         assert!((3600..=4096).contains(&m.counts().patches), "{:?}", m.counts());
         // a tower that holds it keeps the image at its own size
@@ -1460,7 +1513,7 @@ mod tests {
     /// Files over the limits and conversations with too many images still give a prompt.
     #[test]
     fn what_cannot_be_shown_is_replaced_by_a_note() {
-        let img = |w, h, k| MediaRef::Image(ppm_url(w, h, &synthetic_frame(w, h, k)));
+        let img = |w, h, k| MediaRef::Image(ppm_url(w, h, &synthetic_frame(w, h, k)).into());
         // 64 tokens each, 150 per request: the two newest stay, whatever the pass
         let refs = [img(256, 256, 0), img(256, 256, 1), img(256, 256, 2)];
         let sv = serve(4096, 150);
@@ -1533,6 +1586,24 @@ mod tests {
             .common_patch_counts()
             .iter()
             .all(|&c| c <= 256));
+    }
+
+    /// A file is read once for all copies of its part, and its size is checked every time.
+    #[test]
+    fn a_file_of_a_request_is_read_once() {
+        let l = MediaLimits::default();
+        let url = DataUrl::from("data:image/png;base64,aGVsbG8=");
+        let copy = url.clone();
+        let first = url.read(&l).unwrap();
+        assert_eq!(first, b"hello");
+        assert!(std::ptr::eq(first, copy.read(&l).unwrap()));
+        let small = MediaLimits { max_bytes: 4, ..l };
+        assert!(matches!(copy.read(&small), Err(Refusal::TooLarge(_))));
+        // what was read is no part of what the request is known by
+        let unread = DataUrl::from("data:image/png;base64,aGVsbG8=");
+        assert_eq!((format!("{url:?}"), &url), (format!("{unread:?}"), &unread));
+        let bad = DataUrl::from("data:image/png;base64,@@@@");
+        assert!(bad.read(&l).is_err() && bad.read(&l).is_err());
     }
 
     #[test]
@@ -1638,10 +1709,10 @@ mod tests {
     #[test]
     fn an_unreadable_part_is_refused_once_and_left_out_later() {
         let sv = serve(4096, 4096);
-        let good = MediaPart::from(MediaRef::Image(ppm_url(256, 256, &synthetic_frame(256, 256, 0))));
+        let good = MediaPart::from(MediaRef::Image(ppm_url(256, 256, &synthetic_frame(256, 256, 0)).into()));
         // a JPEG of 256x256 pixels that ends behind its frame header fails in the pixel pass only
         let cut = [0xff, 0xd8, 0xff, 0xc0, 0, 17, 8, 1, 0, 1, 0, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0, 0xff, 0xd9];
-        let cut = MediaRef::Image(format!("data:image/jpeg;base64,{}", base64(&cut)));
+        let cut = MediaRef::Image(format!("data:image/jpeg;base64,{}", base64(&cut)).into());
         assert!(RequestMedia::prepare(&[cut.clone()], &sv, false).is_ok());
         let missing = MediaPart { kind: MediaKind::Video, source: Err("no frames".into()), current: true };
         let bad = [
@@ -1669,7 +1740,7 @@ mod tests {
         let sv = serve(4096, 300);
         let a = ppm_url(256, 256, &synthetic_frame(256, 256, 0));
         let b = ppm_url(448, 320, &synthetic_frame(448, 320, 1));
-        let refs = [MediaRef::Image(a.clone()), MediaRef::Image(b.clone())];
+        let refs = [MediaRef::Image(a.clone().into()), MediaRef::Image(b.clone().into())];
         let m = RequestMedia::prepare(&refs, &sv, true).unwrap();
         let c = m.counts();
         assert_eq!(
@@ -1692,13 +1763,13 @@ mod tests {
         assert_eq!(RequestMedia::prepare(&refs, &tight, false).unwrap().counts().tokens, 140);
         // a tower smaller than the image resizes the image down instead of refusing it
         let small = serve(256, 300);
-        let m2 = RequestMedia::prepare(&[MediaRef::Image(b)], &small, false).unwrap();
+        let m2 = RequestMedia::prepare(&[MediaRef::Image(b.into())], &small, false).unwrap();
         assert!(m2.counts().patches <= 256);
         // a tower below the model's smallest image is a configuration error
         assert!(VisionServe::new(qwen38_vision_spec(), 128, 0, MediaLimits::default()).is_err());
         // errors name the item
         let bad = [
-            MediaRef::Image(a),
+            MediaRef::Image(a.into()),
             MediaRef::Image("https://x/y.png".into()),
         ];
         assert!(RequestMedia::prepare(&bad, &sv, false)
@@ -1709,7 +1780,7 @@ mod tests {
     fn frames_ref(w: usize, h: usize, n: usize, fps: Option<f64>) -> MediaRef {
         MediaRef::Frames {
             frames: (0..n)
-                .map(|k| ppm_url(w, h, &synthetic_frame(w, h, k)))
+                .map(|k| ppm_url(w, h, &synthetic_frame(w, h, k)).into())
                 .collect(),
             fps,
             times: None,
@@ -2155,7 +2226,7 @@ mod tests {
         };
         for &((name, bytes), grid, hash, labels) in REFERENCE_ANIMATIONS {
             let url = format!("data:image/gif;base64,{}", base64(bytes));
-            let m = RequestMedia::prepare(&[MediaRef::Animation(url)], &sv, true)
+            let m = RequestMedia::prepare(&[MediaRef::Animation(url.into())], &sv, true)
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
             let MediaItem::Video(v) = &m.items[0] else {
                 panic!("video expected")
@@ -2265,7 +2336,7 @@ mod tests {
                 );
                 checked += 1;
                 match RequestMedia::prepare(
-                    &[MediaRef::Animation(url)],
+                    &[MediaRef::Animation(url.into())],
                     &serve(65_536, 1 << 20),
                     true,
                 ) {
@@ -2348,7 +2419,7 @@ mod tests {
         let sv = serve(4096, 4096);
         let timed = |times: Vec<f64>| MediaRef::Frames {
             frames: (0..3)
-                .map(|k| ppm_url(64, 64, &synthetic_frame(64, 64, k)))
+                .map(|k| ppm_url(64, 64, &synthetic_frame(64, 64, k)).into())
                 .collect(),
             fps: None,
             times: Some(times),
@@ -2369,8 +2440,8 @@ mod tests {
         // frames of different sizes are refused
         let mixed = MediaRef::Frames {
             frames: vec![
-                ppm_url(64, 64, &synthetic_frame(64, 64, 0)),
-                ppm_url(96, 64, &synthetic_frame(96, 64, 1)),
+                ppm_url(64, 64, &synthetic_frame(64, 64, 0)).into(),
+                ppm_url(96, 64, &synthetic_frame(96, 64, 1)).into(),
             ],
             fps: Some(2.0),
             times: None,
@@ -2421,7 +2492,7 @@ mod tests {
     fn prompt_text_and_ids_are_expanded_in_order() {
         let sv = serve(4096, 4096);
         let vs = &sv.spec;
-        let img = MediaRef::Image(ppm_url(256, 256, &synthetic_frame(256, 256, 0)));
+        let img = MediaRef::Image(ppm_url(256, 256, &synthetic_frame(256, 256, 0)).into());
         let vid = frames_ref(96, 64, 7, Some(2.0));
         let m = RequestMedia::prepare(&[img.clone(), vid.clone()], &sv, false).unwrap();
         let text = format!("A{IMAGE_BLOCK}B{VIDEO_BLOCK}C");

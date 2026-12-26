@@ -197,7 +197,7 @@ pub(super) fn weights(dir: &Path, g: &MtpGeom, names: &[&str], head: &[u8], put:
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::super::{pace::Pace, plan, reuse::State};
+    use super::super::{pace::Pace, plan, reuse};
     use super::*;
     use crate::engine::direct_experts::pieces;
     use crate::engine::inkling2::{direct::lower::Work, mtp::tests::MTP_JSON, packer::IkExpertFmt, tests::mini, try_build_step_graph, IK_CHUNK};
@@ -406,7 +406,7 @@ pub(super) mod tests {
                 assert_eq!(p.kv - q.kv, 2 * 8 * 128 * 2 * max_ctx);
                 // Two windowed ones on rings of 2,048 rows.
                 assert_eq!(p.rings - q.rings, 2 * 2 * 8 * 128 * 2 * 2048);
-                let s = State::planned(&d, &p).unwrap();
+                let s = reuse::planned(&d, &p).unwrap();
                 assert_eq!(s.each(), p.rings);
                 let (r, total) = p.mem_report(&d, &Default::default()).unwrap();
                 assert!(r.matches_plan(total) && total == p.serving_bytes().unwrap());

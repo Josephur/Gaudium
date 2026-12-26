@@ -754,8 +754,19 @@ pub(super) fn batch_formats_of(cfg: &EngineConfig) -> Reply<Formats> {
     formats_with(cfg, true)
 }
 
+/// The weights a load of `cfg` runs: those asked for, else FP8 for an FP8 checkpoint, whose scales are
+/// measured in BF16. `None`: ones this engine does not have.
+// TODO(rusty-bends-overhaul): a format that was asked for is not replaced.
+fn weight_mode(cfg: &EngineConfig) -> Option<WeightMode> {
+    let own = || crate::engine::model_spec(&cfg.model_dir).is_ok_and(|s| s.fp8_quantized) && !cfg.fp8_calibrate;
+    match cfg.precision {
+        WeightPrecision::Auto if own() => Some(WeightMode::Fp8),
+        asked => WeightMode::from_precision(asked),
+    }
+}
+
 fn formats_with(cfg: &EngineConfig, batch: bool) -> Reply<Formats> {
-    let unsettled = Formats::resolve(WeightMode::from_precision(cfg.precision).unwrap_or(WeightMode::Bf16), cfg.kv_fp8_values);
+    let unsettled = Formats::resolve(weight_mode(cfg).unwrap_or(WeightMode::Bf16), cfg.kv_fp8_values);
     let lanes = if batch && unsettled.values8 { Some(super::batch::LaneLoad::shape(cfg, unsettled)?.attn()?) } else { None };
     settled(unsettled, cfg.kv_fp8_values, lanes)
 }
@@ -793,8 +804,7 @@ pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
     steer_plan_of(cfg)?;
     // TODO(rusty-bends-overhaul): FP8 dense weights run on 1 lane or batched lanes; LBF16 runs on
     // 1 lane only, never with FP8 calibration or FP8 activation scales.
-    // (the family check below refuses an FP8 checkpoint, so `auto` is BF16)
-    let wmode = WeightMode::from_precision(cfg.precision).ok_or(
+    let wmode = weight_mode(cfg).ok_or(
         "--precision hybrid-moe-fp8 is for mixture-of-experts models; Direct Muse Glimmer takes bf16, fp8 or lbf16",
     )?;
     if wmode.is_lbf16() {
@@ -812,7 +822,7 @@ pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
     Calibration::of(cfg, fp8)?;
     let (_, draft_dir) = mode_of(cfg)?;
     let model = crate::engine::model_spec(&cfg.model_dir)?;
-    if model.family != ModelFamily::MuseGlimmer || model.fp8_quantized
+    if model.family != ModelFamily::MuseGlimmer
         || (
             model.hidden,
             model.n_layers,
@@ -829,7 +839,13 @@ pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
             128,
         )
     {
-        return Err("Direct Muse Glimmer requires the Muse-Glimmer-1.5-30B BF16 checkpoint".into());
+        return Err("Direct Muse Glimmer requires a Muse-Glimmer-1.5-30B checkpoint".into());
+    }
+    if model.fp8_quantized {
+        if wmode.is_lbf16() {
+            return Err("--precision lbf16 packs a BF16 checkpoint; this one holds FP8 weights (use fp8 or bf16)".into());
+        }
+        super::runtime::check_matrices(&cfg.model_dir, &model.text_prefix)?;
     }
     let mut model = model;
     let formats = formats_of(cfg)?;
@@ -1295,7 +1311,8 @@ fn owner_loop(
 ) -> Reply<()> {
     let vision = load.vision.then(|| Early::load(&load.model_dir, load.vit.as_ref())).transpose()?;
     // (an encoder on the host is loaded by then and no longer in what the host has left)
-    crate::engine::direct_load::host::check(&super::runtime::host_steps(load.fp8.as_ref(), load.drafter, load_threads()), [])?;
+    let coded = crate::engine::model_spec(&load.model_dir)?.fp8_quantized;
+    crate::engine::direct_load::host::check(&super::runtime::host_steps(load.fp8.as_ref(), coded, load.drafter, load_threads()), [])?;
     let (_exclusive, lease) = crate::engine::direct_owner::acquire(load.parent)?;
     let live = crate::live_report::LiveReporter::for_active_device(&load.model_dir);
     live.set_phase("loading", "opening Muse Glimmer Direct");
@@ -1372,27 +1389,18 @@ fn owner_loop(
         _ => None,
     };
 
-    let kept = match prompt::snapshots(&mut resident, load.prefix, load.park, &|| lease.before_program()) {
-        Ok(kept) => kept,
-        Err(e) => {
-            return Err(load_failed(direct_refusal::settled(format!("Muse Glimmer prefix cache: {e}"), &mut resident.session), resident.close()));
-        }
-    };
-
-    let disk = match &load.store {
-        Some(_) if kept.stats().is_none() => {
-            eprintln!("[gaudium] saved prompts: off ({} needs a kept prompt position, and this load keeps none)", crate::prompt_store::FLAG_DIR);
-            Ok(None)
-        }
+    let (state, areas) = (prompt::state(&resident.layout), [resident.hbm]);
+    let made = match &load.store {
         Some((store, weights)) => {
-            prompt::disk(&resident, store, &load.kernels_dir, &load.model_dir, load.draft_dir.as_deref(), weights).map(Some)
+            let key = prompt::key(&load.kernels_dir, &load.model_dir, load.draft_dir.as_deref(), weights, resident.layout.values8);
+            state.disk(Some(store), &key, &areas, load.prefix)
         }
         None => Ok(None),
     };
-    let mut kept = match disk.and_then(|disk| kept.with_disk(disk)) {
+    let mut kept = match made.and_then(|disk| state.open(&mut resident.session, &areas, load.prefix, load.park, disk, &|| lease.before_program())) {
         Ok(kept) => kept,
         Err(e) => {
-            return Err(load_failed(direct_refusal::settled(format!("Muse Glimmer saved prompts: {e}"), &mut resident.session), resident.close()));
+            return Err(load_failed(direct_refusal::settled(format!("Muse Glimmer prompt reuse: {e}"), &mut resident.session), resident.close()));
         }
     };
     if let Err(e) = resident.bind_taps(&load.model_dir, Some(&lease)) {
@@ -2208,7 +2216,8 @@ mod tests {
         let ctx = 131_072;
         let bytes = ModelLayout::required_hbm_bytes_for_ctx(Drafter::Absent, WeightMode::Bf16, None, ctx);
         let l = ModelLayout::build_for_ctx(PLAN_BASE, bytes, Drafter::Absent, WeightMode::Bf16, None, ctx).unwrap();
-        let rows = prompt::rows(&l);
+        let rows = prompt::state(&l).caches().unwrap();
+        prompt::state(&l).check().unwrap();
         // 13 full-attention layers, K and V each: 2 heads of 128 BF16 values a row.
         assert_eq!(rows.caches.len(), 26);
         assert_eq!(rows.chunks * rows.chunk_rows, u64::from(l.max_kv_tokens()));
@@ -2227,7 +2236,7 @@ mod tests {
         // A saved prompt has the same rows and state whatever the context.
         let short = ModelLayout::required_hbm_bytes_for_ctx(Drafter::Absent, WeightMode::Bf16, None, 32_768);
         let short = ModelLayout::build_for_ctx(PLAN_BASE, short, Drafter::Absent, WeightMode::Bf16, None, 32_768).unwrap();
-        let layout = |l: &ModelLayout| prompt::contents(prompt::host_rows(l).into(), &l.rings).layout();
+        let layout = |l: &ModelLayout| prompt::state(l).contents().layout();
         assert_eq!(layout(&l), layout(&short));
         // A card too small for the asked arena beside the rest of the plan gets fewer slots.
         let fewer = prompt::park(&l, 4, None, Some(&ask), 1 << 30, Some((1 << 30) + slot + slot / 2));
@@ -2533,6 +2542,57 @@ mod tests {
         for lanes in [1, 2] {
             assert!(size(lanes, false) > size(lanes, true) + (200 << 20), "{lanes} lanes: {sizes:?}");
         }
+    }
+
+    // A published FP8 file loads in FP8 when nothing else is asked for, also in BF16, and never without the
+    // scales of its matrices.
+    #[test]
+    fn an_fp8_checkpoint_runs_fp8_or_bf16_and_needs_its_scales() {
+        let dir = std::env::temp_dir().join(format!("gaudium-mg-fp8-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = crate::engine::muse_glimmer::tests::glimmer_15_config();
+        let quantized = r#"{ "quantization_config": {"quant_method": "compressed-tensors", "format": "float-quantized"},"#;
+        let config = format!("{quantized}{}", config.trim_start().strip_prefix('{').unwrap());
+        std::fs::write(dir.join("config.json"), config).unwrap();
+        // a file of the right header, whose weights are a hole
+        let write = |scales: bool| {
+            use std::io::Write;
+            let (mut header, mut at) = (String::new(), 0u64);
+            let mut add = |name: String, dtype: &str, [n, k]: [u64; 2], bytes: u64| {
+                let comma = if header.is_empty() { "" } else { "," };
+                header.push_str(&format!(r#"{comma}"{name}":{{"dtype":"{dtype}","shape":[{n},{k}],"data_offsets":[{at},{}]}}"#, at + bytes));
+                at += bytes;
+            };
+            let (h, q, kv, inter) = (6656u64, 32 * 128, 2 * 128, 19_968);
+            for l in 0..52 {
+                for (name, n, k) in [("self_attn.q_proj", q, h), ("self_attn.k_proj", kv, h), ("self_attn.v_proj", kv, h), ("self_attn.gate_proj", q, h), ("self_attn.o_proj", h, q), ("mlp.gate_proj", inter, h), ("mlp.up_proj", inter, h), ("mlp.down_proj", h, inter)] {
+                    let name = format!("model.language_model.layers.{l}.{name}.weight");
+                    let blocks = [n.div_ceil(128), k.div_ceil(128)];
+                    if scales || l < 51 {
+                        add(format!("{name}_scale"), "BF16", blocks, 2 * blocks[0] * blocks[1]);
+                    }
+                    add(name, "F8_E4M3", [n, k], n * k);
+                }
+            }
+            let header = format!("{{{header}}}");
+            let mut f = std::fs::File::create(dir.join("model.safetensors")).unwrap();
+            f.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+            f.write_all(header.as_bytes()).unwrap();
+            f.set_len(8 + header.len() as u64 + at).unwrap();
+        };
+        let of = |precision| EngineConfig { model_dir: dir.clone(), max_ctx: 65_536, prefix_slots: 0, precision, ..cfg(1, None) };
+        write(true);
+        for (asked, fp8) in [(WeightPrecision::Auto, true), (WeightPrecision::Fp8, true), (WeightPrecision::Bf16, false)] {
+            let c = of(asked);
+            assert_eq!(descriptor(&c).unwrap().fp8_weights, fp8, "{asked:?}");
+            assert_eq!(formats_of(&c).unwrap(), Formats::of(&descriptor(&c).unwrap()), "{asked:?}");
+        }
+        // its scales are measured in BF16
+        assert!(!descriptor(&EngineConfig { fp8_calibrate: true, ..of(WeightPrecision::Auto) }).unwrap().fp8_weights);
+        assert!(descriptor(&of(WeightPrecision::Lbf16)).unwrap_err().contains("lbf16"));
+        write(false);
+        assert!(descriptor(&of(WeightPrecision::Auto)).unwrap_err().contains("has no"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     // LBF16 weights are BF16 ones in fewer bytes: they go with BF16 values, and no choice of the values makes

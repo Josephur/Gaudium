@@ -380,7 +380,8 @@ fn validate_q4_batch(cfg: &Qwen3Config) -> Result<(), String> {
     if !drafter {
         return Err("the Qwen4 Direct batch drafts with DFlash2 only".into());
     }
-    validate_batch_common(&Qwen3Config { spec: None, vision_max_patches: 0, ..cfg.clone() }, true, true)?;
+    // (their loads take FP8 values with every format of the weights)
+    validate_batch_common(&Qwen3Config { spec: None, vision_max_patches: 0, kv_fp8_values: None, ..cfg.clone() }, true, true)?;
     if matches!(cfg.rope_scaling, crate::engine::rope::RopeScaling::Yarn(_)) {
         return Err("the Qwen4 Direct batch has no YaRN for every request".into());
     }
@@ -406,7 +407,8 @@ fn validate_q3_batch(cfg: &Qwen3Config) -> Result<(), String> {
 fn validate_options(cfg: &Qwen3Config) -> Result<(), String> {
     use crate::verified::IkMoeForm;
     use crate::engine::qwen3::spec::SpecMethod;
-    crate::engine::fp8_graph::require_bf16_or_converted(cfg, "Direct Qwen4")?;
+    // (the load takes FP8 values with every format of the weights)
+    crate::engine::fp8_graph::require_bf16_or_converted(&Qwen3Config { kv_fp8_values: None, ..cfg.clone() }, "Direct Qwen4")?;
     if !(KV_CHUNK..=1_048_576).contains(&cfg.max_ctx)
         || !cfg.max_ctx.is_multiple_of(KV_CHUNK)
         || cfg.lanes != 1
@@ -620,7 +622,10 @@ fn configure_dspine(cfg: &mut Qwen3Config) {
 
 /// The block drafter of a Direct Qwen3 load, of one lane or several.
 fn configure_block(cfg: &mut Qwen3Config) {
-    cfg.step.draft_fp8 = None;
+    // (the format of a DSpine drafter follows its files, that of DFlash2 the alias)
+    if !cfg.spec.as_ref().is_some_and(|s| matches!(s.method, crate::engine::qwen3::spec::SpecMethod::DFlash2 { .. })) {
+        cfg.step.draft_fp8 = None;
+    }
     // DFlash2 verifies its own block here. Lookup rows the server set for its other models would
     // need a wider step (`own_lookup` refuses the model's own).
     if let Some(crate::engine::qwen3::spec::SpecConfig { method: crate::engine::qwen3::spec::SpecMethod::DFlash2 { .. }, draft_k }) = &mut cfg.spec {
@@ -1251,6 +1256,10 @@ pub fn run_routed_server(
     if cfg.mock_engine.is_some() {
         crate::engine::direct_hbm::assume(crate::engine::direct_hbm::TEST_CARD_BYTES);
     }
+    {
+        use crate::weight_patch::view;
+        view::clear_left(&view::place(cfg.cache_dir.as_deref()));
+    }
     super::super::registry::restore(&mut cfg)?;
     select_families(
         cfg.models.iter().map(|m| m.id.as_str()),
@@ -1284,11 +1293,21 @@ pub fn run_routed_server(
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
         log_prefill_commit(owners[1].as_ref().map_or(&[], |a| a.ids))?;
+        // (before the first plan, which reads the tables; the mock engine has no card to measure on)
+        for family in owners.iter().flatten().filter(|_| cfg.mock_engine.is_none()) {
+            for id in family.ids {
+                let dir = cfg.models.iter().find(|m| m.id == *id).ok_or("missing Direct alias")?.dir.clone();
+                let own = engine_config_of(&cfg, id, &dir, served_max_ctx(&cfg, id, &dir)).0;
+                crate::engine::first_scales::ensure(&own, &family.h6, cfg.card_queue.is_some()).map_err(|e| format!("Direct alias {id}: {e}"))?;
+            }
+        }
         super::super::formats::note_served(&cfg);
         // (the mock engine plans as a card would and runs nothing, so it asks for no firmware)
         let (mock, capacity) = (cfg.mock_engine.is_some(), super::super::context::capacity(&cfg));
         let lanes_ready: &dyn Fn() -> Result<(), String> = &crate::engine::qwen4::direct::worker::preflight_lanes;
-        let routes = planned_routes(&mut cfg, owners, [reader, schedule], (!mock).then_some(lanes_ready), capacity)?;
+        let routes = planned_routes(&mut cfg, owners, [reader, schedule], (!mock).then_some(lanes_ready), capacity.clone().ok().flatten())?;
+        // (a wrong option is told first: it needs no card)
+        capacity?;
         // Only a model on the graph runtime can use the vendor's decoder library.
         cfg.vdec.library &= cfg.models.iter().any(|m| !routes.contains_key(&m.id));
         super::super::run_server_with(cfg, Some(super::Comparison::Aliases(routes)))
@@ -1567,7 +1586,7 @@ mod tests {
             draft_k: vec![],
         });
         validate_options(&c).unwrap();
-        for precision in [WeightPrecision::Fp8, WeightPrecision::HybridMoeFp8, WeightPrecision::Fp8WoBf16] {
+        for precision in [WeightPrecision::Fp8, WeightPrecision::HybridMoeFp8, WeightPrecision::Fp8All] {
             let mut fp8 = c.clone();
             fp8.precision = precision;
             fp8.fp8_act = Some("scales".into());

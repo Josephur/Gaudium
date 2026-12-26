@@ -31,7 +31,8 @@ use crate::engine::lane_media::Fault;
 use super::pace::Pace;
 use super::image::{CardVision, Images};
 use super::prompt::{self, Programs, Slot};
-use super::reuse::{Prompts, State};
+use super::reuse;
+use crate::engine::direct_state::{PromptState, Prompts};
 use crate::engine::insight::direct::{lanes::{LaneEvent, LaneTaps, StepPlanes}, DirectPlan, OneLane, VerifiedArcs};
 use crate::engine::inkling2::{
     build_embed_graph, build_final_graph, build_head_graph, ik_tile_last_row, inkling2_routed_ok,
@@ -103,8 +104,7 @@ pub(super) fn fp8_experts(precision: WeightPrecision) -> Result<bool> {
     match precision {
         WeightPrecision::Auto | WeightPrecision::Bf16 => Ok(false),
         WeightPrecision::HybridMoeFp8 => Ok(true),
-        WeightPrecision::Fp8 => Err("Inkling 2 Direct has no FP8 dense weights yet (#425): --precision hybrid-moe-fp8 runs the experts, which are most of the model, in FP8".into()),
-        WeightPrecision::Fp8WoBf16 => Err("Inkling 2 Direct does not support --precision fp8-wo-bf16".into()),
+        WeightPrecision::Fp8 | WeightPrecision::Fp8All => Err("Inkling 2 Direct has no FP8 dense weights yet (#425): --precision hybrid-moe-fp8 runs the experts, which are most of the model, in FP8".into()),
         WeightPrecision::Lbf16 => Err("Inkling 2 Direct does not support --precision lbf16".into()),
     }
 }
@@ -994,14 +994,16 @@ impl Engine {
 
     /// Prompt reuse of the load, in the room [`Self::open`] left for `kept`.
     pub(super) fn prompts(&mut self, cfg: &crate::engine::EngineConfig, kept: &Kept) -> Result<Prompts> {
-        let state = State::of(&self.model.d, &self.model.plan, &self.bufs, None)?;
+        let (state, key, areas) = (self.state(None)?, reuse::key(&self.model.d, &self.model.plan, cfg), [self.hbm]);
         let (session, lease) = (self.session.as_mut().expect("an open engine has a session"), &self.owner.lease);
-        Prompts::open(&state, session, self.hbm, cfg, &self.model.plan, kept, &|| lease.before_program().map_err(s))
+        let disk = state.disk(cfg.prompt_store.as_ref(), &key, &areas, kept.slots).map_err(|e| format!("Inkling 2 Direct saved prompts: {e}"))?;
+        let kept = state.open(session, &areas, kept.slots, kept.park, disk, &|| lease.before_program().map_err(s));
+        Ok(Prompts::new(&state, kept.map_err(|e| format!("Inkling 2 Direct prompt reuse: {e}"))?))
     }
 
     /// What place `place` holds of a prompt (`None`: the buffers the prompts are read on).
-    pub(super) fn state(&self, place: Option<Place>) -> Result<State> {
-        State::of(&self.model.d, &self.model.plan, &self.bufs, place)
+    pub(super) fn state(&self, place: Option<Place>) -> Result<PromptState> {
+        reuse::state(&self.model.d, &self.model.plan, &self.bufs, place, self.hbm.span())
     }
 
     /// Every persistent buffer of the plan by name.

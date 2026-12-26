@@ -5,7 +5,6 @@
 use super::{program_context, whole_pages, ModelSpec, KV_CHUNK, LOOK_BACK};
 use crate::engine::qwen3::spec::{self, dflash2::DFlash2Cfg, dspine::DSpineCfg};
 use crate::synapse::graph::{GraphBuilder, TensorId};
-use std::path::Path;
 
 type Reply<T> = std::result::Result<T, String>;
 
@@ -13,7 +12,7 @@ type Reply<T> = std::result::Result<T, String>;
 pub(crate) enum Drafter {
     /// A block of 16 rows, verified whole or over its first 8.
     DSpine(DSpineCfg),
-    /// A block of 8 rows with convolutions and a candidate selector, always in BF16.
+    /// A block of 8 rows with convolutions and a candidate selector.
     DFlash2(DFlash2Cfg),
 }
 
@@ -29,10 +28,6 @@ fn pass_rows(long: bool) -> u64 {
 }
 
 impl Drafter {
-    /// The checkpoint at `dir` as the DFlash2 drafter of `model`.
-    pub fn dflash2(dir: &Path) -> Reply<Self> {
-        Ok(Self::DFlash2(DFlash2Cfg::of_drafter(dir)?))
-    }
     pub fn name(&self) -> &'static str {
         match self {
             Self::DSpine(_) => "DSpine",
@@ -85,7 +80,10 @@ impl Drafter {
     }
     /// Whether its weights are FP8.
     pub fn fp8(&self) -> bool {
-        matches!(self, Self::DSpine(d) if d.fp8)
+        match self {
+            Self::DSpine(d) => d.fp8,
+            Self::DFlash2(d) => d.fp8,
+        }
     }
     pub fn check_target(&self, model: &ModelSpec) -> Reply<()> {
         match self {

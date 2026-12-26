@@ -323,6 +323,8 @@ pub struct ModelRunOptions {
     pub ple_tier: Option<crate::engine::qwen4_ple_tier::PleTier>,
     /// Drafter checkpoint: enables speculative decoding for this model.
     pub draft_model: Option<PathBuf>,
+    /// A second drafter beside it (`--draft-beside <id=dir>`, Direct Gemma 4 on one lane).
+    pub draft_beside: Option<PathBuf>,
     /// Drafter weights as FP8 or BF16 (`--draft-fp8 <id=0|1>`; `None`: the engine's default).
     pub draft_fp8: Option<bool>,
     /// Lookup rows after this model's draft block instead of the server's
@@ -393,6 +395,7 @@ impl Default for ModelRunOptions {
             direct_family: None,
             ple_tier: None,
             draft_model: None,
+            draft_beside: None,
             draft_fp8: None,
             draft_lookup: None,
             precision: None,
@@ -558,7 +561,7 @@ impl Lifecycle {
 }
 
 struct EngineSlot {
-    weight_selection: crate::weight_patch::Selection,
+    weight_selection: crate::weight_patch::Active,
     engine: Option<Box<dyn GenEngine>>,
     resident_idx: Option<usize>,
     lifecycle: Lifecycle,
@@ -898,7 +901,7 @@ impl AppState {
             let direct = self.is_direct(idx);
             match configured.unwrap_or(P::Auto) {
                 P::Auto if direct => P::Auto.of_checkpoint(&m.spec),
-                P::Auto if m.spec.fp8_quantized => P::Fp8,
+                P::Auto if m.spec.fp8_quantized => P::Fp8All,
                 format => format,
             }
         };
@@ -932,7 +935,6 @@ impl AppState {
             from_engine: false,
             fp8_weights,
             fp8_moe_experts,
-            wo_bf16: resolved_precision == crate::engine::fp8_graph::WeightPrecision::Fp8WoBf16,
             lbf16_weights,
             lm_head,
             moe_routed: planned_moe_routed(
@@ -1000,8 +1002,8 @@ impl AppState {
             facts.moe_routed,
             facts.kv_name(),
             format!(
-                "{:?} {:?} {} {} {}",
-                facts.moe_slots, facts.lm_head, facts.fp8_moe_experts, facts.lbf16_weights, facts.wo_bf16
+                "{:?} {:?} {} {}",
+                facts.moe_slots, facts.lm_head, facts.fp8_moe_experts, facts.lbf16_weights
             ),
         );
         if let Some(v) = self.dtypes.lock().unwrap().get(&key) {
@@ -1675,6 +1677,13 @@ impl AppState {
             return Err(why.into());
         }
         let open = |cfg: &Qwen3Config| {
+            let unedited;
+            let cfg = if self.is_direct(target_idx) {
+                unedited = self.edited(target_idx, cfg)?;
+                &unedited
+            } else {
+                cfg
+            };
             if let Some(selected) = &self.comparison {
                 let id = &self.models[target_idx].id;
                 match selected {
@@ -1730,6 +1739,25 @@ impl AppState {
         self.ensure_loaded_using(target_idx, force_unpark, wait_cancelled, prepare_cancelled, |cfg| {
             crate::engine::insight::calibrate::load(Some(&m.id), cfg, chat, &open)
         })
+    }
+
+    /// `cfg` for a load of the Direct model `idx`: from the checkpoint, or from a folder with the edits
+    /// of `--weight-patch` and of the live patch in use. The slot keeps that folder and what it is.
+    // TODO(rusty-bends-overhaul): the selection the slot names is the one the loaded weights have.
+    fn edited(&self, idx: usize, cfg: &Qwen3Config) -> Result<Qwen3Config, String> {
+        // (a load that measures the unedited model has no patches)
+        let (live, ready) = match cfg.live_patches.is_empty() {
+            true => Default::default(),
+            false => {
+                let weights = &mut self.slot.lock().unwrap().weight_selection;
+                (weights.wanted(idx), weights.ready.take())
+            }
+        };
+        let (cfg, view) = crate::weight_patch::view::direct(cfg, &live, ready)?;
+        let mut s = self.slot.lock().unwrap();
+        s.weight_selection.selection = live;
+        s.weight_selection.view = view;
+        Ok(cfg)
     }
 
     fn ensure_loaded_using(
@@ -1817,7 +1845,8 @@ impl AppState {
                 return Err("engine is parked (card released); click Start or POST /gaudium/engine {\"action\":\"start\"} to resume".into());
             }
             let disabled = s.disabled_taps.get(&target_idx).copied().unwrap_or_default();
-            if disabled == s.loaded_taps_off && matches!(s.lifecycle, Lifecycle::Ready(cur) if cur == target_idx)
+            let weights = !self.is_direct(target_idx) || s.weight_selection.selection == s.weight_selection.wanted(target_idx);
+            if weights && disabled == s.loaded_taps_off && matches!(s.lifecycle, Lifecycle::Ready(cur) if cur == target_idx)
                 && s.engine.is_some()
             {
                 s.last_activity = Instant::now();
@@ -1912,6 +1941,8 @@ impl AppState {
         let m = &self.models[target_idx];
         let t0 = Instant::now();
         let (mut qcfg, drafter_dir) = engine_config_of(&self.cfg, &m.id, &m.dir, m.max_ctx);
+        qcfg.live_patches = crate::weight_patch::options().live_for(&m.id);
+        qcfg.weight_patch = crate::weight_patch::options().for_model(Some(&m.id));
         qcfg.q4_step_prefill = matches!(self.comparison, Some(direct::Comparison::WaveSteps));
         qcfg.host_cache = self.host_cache.clone();
         qcfg.cache_ram_asked = self.cfg.cache_ram_bytes.is_some();
@@ -1998,7 +2029,6 @@ impl AppState {
             from_engine: true,
             fp8_weights: eng.spec().fp8_weights,
             fp8_moe_experts: eng.spec().fp8_moe_experts,
-            wo_bf16: crate::engine::fp8_graph::WeightPrecision::resolved(eng.spec()) == crate::engine::fp8_graph::WeightPrecision::Fp8WoBf16,
             lbf16_weights: eng.spec().lbf16_weights,
             lm_head: eng.spec().lm_head,
             moe_routed: eng.spec().moe_routed,
@@ -2018,7 +2048,10 @@ impl AppState {
         }
         s.last_warmup_s = Some(dt);
         s.insight_off[target_idx] = Some(crate::nic::options::load_notes());
-        s.weight_selection = Default::default();
+        if !self.is_direct(target_idx) {
+            s.weight_selection.selection = Default::default();
+            s.weight_selection.view = None;
+        }
         s.engine = Some(eng);
         s.decode_recipes = jobs;
         s.resident_idx = Some(target_idx);
@@ -2054,6 +2087,7 @@ impl AppState {
         }
         let mut s = self.slot.lock().unwrap();
         s.engine = None;
+        s.weight_selection.view = None;
         s.facts = None;
         s.lifecycle = Lifecycle::Failed(e.clone());
         s.switching_for = None;
@@ -2078,6 +2112,7 @@ impl AppState {
         {
             let mut s = self.held(&self.slot);
             s.teardown_failed = Some(full.clone());
+            s.weight_selection.view = None;
             s.admin_parked = true;
             s.lifecycle = Lifecycle::Failed(full.clone());
             s.switching_for = None;
@@ -2106,6 +2141,7 @@ impl AppState {
     fn finish_engine_drop(&self, eng: Box<dyn GenEngine>, context: &str) -> Result<(), String> {
         let td = eng.teardown_status();
         drop(eng);
+        self.held(&self.slot).weight_selection.view = None;
         let err_opt = td.and_then(|m| self.held(&m).take());
         if let Some(err) = err_opt {
             let why = if err.contains(context) { err } else { format!("{context}: {err}") };
@@ -2376,7 +2412,7 @@ fn host_cache_of(cfg: &ServerConfig) -> Result<Option<Arc<crate::cache_ram::Shar
 /// Starts the Gaudium HTTP/SSE + Web UI server (blocks until terminated).
 /// The drafter the configuration gives the served model `id`: `(checkpoint, kind, draft widths)`.
 /// The drafter kind is read off the checkpoint directory name: a block drafter (`dflash2`,
-/// one width), a model's own per-token drafter (`mtp`, a `-assistant` checkpoint) or a
+/// one width; for Gemma 4 the block and half of it), a model's own per-token drafter (`mtp`, a `-assistant` checkpoint: 4 drafts, alone on one Direct Gemma 4 lane 6 or 3) or a
 /// DSpine drafter (`dspine`, an adaptive pair of widths). `--draft-k` sets the DSpine widths.
 ///
 /// A model configured to draft with its own MTP head has no checkpoint (`None`): 4 drafts
@@ -2423,9 +2459,12 @@ fn planned_drafter_of(
         .unwrap_or_default();
     // (a DFlash2 drafter's GGUF file is known by its architecture, whatever its name)
     let (kind, draft_k) = if name.contains("dflash") || crate::gguf::dflash2::is_dflash_gguf(dir) {
-        ("dflash2", vec![7])
+        let gemma = family == Some(ModelFamily::Gemma4);
+        ("dflash2", if gemma { crate::engine::gemma4::spec::dflash::G4DFlash::widths(dir) } else { vec![7] })
     } else if name.ends_with("-assistant") {
-        ("mtp", vec![4])
+        // (lanes that share a step have one width, and so has an assistant beside a block drafter)
+        let alone = family == Some(ModelFamily::Gemma4) && opts.parallel.unwrap_or(cfg.parallel) <= 1 && opts.draft_beside.is_none();
+        ("mtp", if alone { crate::engine::gemma4::spec::ASSISTANT_ALONE.to_vec() } else { vec![4] })
     } else if !cfg.draft_k.is_empty() {
         ("dspine", cfg.draft_k.clone())
     } else {
@@ -2448,6 +2487,17 @@ fn check_draft_k_target(cfg: &ServerConfig) -> Result<(), String> {
     Err("--draft-k under --serve requires DSpine or a DFusion seed. Omit it for MTP, DFlash2 or an assistant checkpoint.".into())
 }
 
+/// `--draft-beside` reaches only a load that hands over between two drafters.
+// TODO(rusty-bends-overhaul): a configured second drafter is one the load of its model reads.
+fn check_second_drafter(cfg: &ServerConfig) -> Result<(), String> {
+    for (id, own) in cfg.per_model.iter().filter(|(_, o)| o.draft_beside.is_some()) {
+        if own.direct_family != Some(ModelFamily::Gemma4) || own.draft_model.is_none() || own.parallel.unwrap_or(cfg.parallel) > 1 {
+            return Err(format!("--draft-beside {id}: only a Direct Gemma 4 model on one lane, with its first drafter in --draft-model, takes a second one"));
+        }
+    }
+    Ok(())
+}
+
 /// `--draft-fp8` reaches only a drafter whose layers load in either format.
 // TODO(rusty-bends-overhaul): an accepted drafter format is the format the load reads.
 fn check_draft_format(cfg: &ServerConfig) -> Result<(), String> {
@@ -2455,7 +2505,11 @@ fn check_draft_format(cfg: &ServerConfig) -> Result<(), String> {
         let dir = cfg.models.iter().find(|m| &m.id == id).map(|m| m.dir.as_path());
         let family = own.direct_family;
         let ok = match planned_drafter_of(cfg, id) {
-            Some((Some(_), "dflash2", _)) => family == Some(ModelFamily::MuseGlimmer),
+            Some((Some(_), "dflash2", _)) => family.is_some_and(|f| {
+                use ModelFamily::{MuseGlimmer, Qwen3, Qwen35Dense, Qwen35Moe};
+                matches!(f, MuseGlimmer | Qwen3 | Qwen35Dense | Qwen35Moe)
+            }),
+            Some((Some(_), "mtp", _)) => family == Some(ModelFamily::Gemma4),
             Some((Some(_), "dspine", _)) => family.is_none(),
             Some((None, "mtp", _)) => dir
                 .and_then(|d| ModelText::open(d).and_then(|t| t.spec()).ok())
@@ -2468,7 +2522,7 @@ fn check_draft_format(cfg: &ServerConfig) -> Result<(), String> {
                     "--draft-fp8 {id}: the DSpine drafter of a Direct model takes its format from the model, so it cannot be chosen. Leave the option out"
                 ),
                 _ => format!(
-                    "--draft-fp8 {id}: only the DSpine drafter of a graph model, the Inkling 2 MTP head and the drafter of a Muse Glimmer Direct model have a choice of format"
+                    "--draft-fp8 {id}: only the DSpine drafter of a graph model, the Inkling 2 MTP head, the DFlash2 drafter of a Direct Muse Glimmer or Qwen3 model and the assistant of a Direct Gemma 4 model have a choice of format"
                 ),
             });
         }
@@ -3051,8 +3105,6 @@ fn engine_config_of(
     qcfg.max_ctx = max_ctx;
     qcfg.mixed_bucket_server = serves_several_models(cfg);
     qcfg.probes_file = crate::nic::options::get().probes_for(Some(id));
-    qcfg.live_patches = crate::weight_patch::options().live_for(id);
-    qcfg.weight_patch = crate::weight_patch::options().for_model(Some(id));
     qcfg.steer_file = crate::nic::options::get().steer_for(Some(id));
     qcfg.park = crate::prefix_park::config_for(Some(id));
     qcfg.cache_dir = cfg.cache_dir.clone();
@@ -3198,6 +3250,7 @@ fn engine_config_of(
             draft_k = widths_with_lookup(draft_k, rows);
         }
         qcfg.spec = Some(SpecConfig { method, draft_k });
+        qcfg.draft_beside = cfg.per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.draft_beside.clone());
         dir
     });
     (qcfg, drafter_dir)
@@ -3316,6 +3369,7 @@ pub fn build_cache(cfg: &ServerConfig, only: &[String]) -> Result<(), String> {
     }
     check_draft_k_target(cfg)?;
     check_draft_format(cfg)?;
+    check_second_drafter(cfg)?;
     check_bucket_targets(cfg)?;
     let cache = server_recipe_cache(cfg);
     if !cache.is_enabled() && crate::synapse::placement::dir().is_none() {
@@ -3481,6 +3535,7 @@ fn run_server_with(cfg: ServerConfig, comparison: Option<direct::Comparison>) ->
     }
     check_draft_k_target(&cfg)?;
     check_draft_format(&cfg)?;
+    check_second_drafter(&cfg)?;
     check_bucket_targets(&cfg)?;
     fault_exit::check(&cfg)?;
     if let Some(dir) = &cfg.exit_on_card_fault {
@@ -3735,9 +3790,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     // A context no load can run is refused here, not on the first request for the model.
     let mut refused = Refusals::new();
     if cfg.mock_engine.is_none() {
-        let card_hbm = crate::media::probe::probe_hw_media()
-            .map(|p| p.dram_size_bytes)
-            .filter(|&b| b > 0);
+        let card_hbm = context::capacity(&cfg)?;
         let resident = match &comparison {
             Some(direct::Comparison::Direct(owner)) => Some(owner.resident_bytes),
             Some(direct::Comparison::DSpine {resident_bytes,..}) => Some(*resident_bytes),
@@ -6371,72 +6424,56 @@ fn tokenize_prompt_with_media(
     with_pixels: bool,
     media_rt: Option<DecodePass<'_>>,
 ) -> Result<(Vec<i32>, Option<RequestMedia>, audio_in::RequestClips), String> {
-    // audio clips: decoded here (their features are small), their runs written into the text
-    let audio_refs: Vec<&crate::vision::media::MediaPart> = prompt.media.iter().filter(|r| r.is_audio()).collect();
-    let visual: Vec<crate::vision::media::MediaPart> = prompt.media.iter().filter(|r| !r.is_audio()).cloned().collect();
-    if let Some(segs) = &prompt.segments {
-        return tokenize_segments(m, segs, &audio_refs, &visual, with_pixels, media_rt);
-    }
-    let (clips, text) = if audio_refs.is_empty() {
-        (audio_in::RequestClips::default(), std::borrow::Cow::Borrowed(prompt.to_expand()))
-    } else {
-        let Some(serve) = &m.audio else {
-            return Err(no_audio(m));
-        };
-        let limits = m.vision.as_ref().map_or_else(MediaLimits::default, |v| v.limits);
-        let clips = audio_in::prepare_clips(&audio_refs, serve, &limits)?;
-        let text = audio_in::expand_text(prompt.to_expand(), &clips)?;
-        (clips, std::borrow::Cow::Owned(text))
-    };
-    if visual.is_empty() {
-        return Ok((prompt.encode(&m.tokenizer, &text), None, clips));
-    }
-    let Some(serve) = &m.vision else {
-        return Err(no_vision(m));
-    };
-    let media = RequestMedia::prepare_pass(&visual, serve, with_pixels, media_rt)?;
-    let text = media.expand_text(&text)?;
-    let ids = media.expand_ids(&prompt.encode(&m.tokenizer, &text), &serve.spec)?;
-    Ok((ids, Some(media), clips))
-}
-
-/// [`tokenize_prompt`] of a segment-protocol prompt: the media placeholders are expanded in the
-/// scaffolding segments only (a placeholder string a user typed is data and stays text), and each
-/// segment is encoded with its own special-token flag, so message data never becomes a control
-/// token.
-fn tokenize_segments(
-    m: &RegisteredModel,
-    segs: &[crate::model_text::qwen4_chat::Qwen4Segment],
-    audio_refs: &[&crate::vision::media::MediaPart],
-    visual: &[crate::vision::media::MediaPart],
-    with_pixels: bool,
-    media_rt: Option<DecodePass<'_>>,
-) -> Result<(Vec<i32>, Option<RequestMedia>, audio_in::RequestClips), String> {
-    let mut segs = segs.to_vec();
-    let clips = if audio_refs.is_empty() {
+    let limits = m.vision.as_ref().map_or_else(MediaLimits::default, |v| v.limits);
+    let (audio, visual): (Vec<_>, Vec<_>) = prompt.media.iter().partition(|r| r.is_audio());
+    // audio clips: decoded here (their features are small)
+    let clips = if audio.is_empty() {
         audio_in::RequestClips::default()
     } else {
-        let Some(serve) = &m.audio else {
-            return Err(no_audio(m));
-        };
-        let limits = m.vision.as_ref().map_or_else(MediaLimits::default, |v| v.limits);
-        let clips = audio_in::prepare_clips(audio_refs, serve, &limits)?;
-        expand_control_segments(&mut segs, |t| audio_in::expand_text(t, &clips))?;
-        clips
+        audio_in::prepare_clips(&audio, m.audio.as_ref().ok_or_else(|| no_audio(m))?, &limits)?
     };
-    let encode = |segs: &[crate::model_text::qwen4_chat::Qwen4Segment]| {
-        crate::model_text::encode_qwen4_segments(&m.tokenizer, segs)
+    let media = if visual.is_empty() {
+        None
+    } else {
+        let visual: Vec<_> = visual.into_iter().cloned().collect();
+        Some(RequestMedia::prepare_pass(&visual, m.vision.as_ref().ok_or_else(|| no_vision(m))?, with_pixels, media_rt)?)
     };
-    if visual.is_empty() {
-        return Ok((encode(&segs), None, clips));
+    Ok((ids_with_media(m, prompt, media.as_ref(), &clips)?, media, clips))
+}
+
+/// The token ids of a rendered prompt with its prepared media written in. In a segment-protocol prompt
+/// the placeholders are expanded in the scaffolding segments only (a placeholder string a user typed is
+/// data and stays text), and each segment is encoded with its own special-token flag, so message data
+/// never becomes a control token.
+fn ids_with_media(
+    m: &RegisteredModel,
+    prompt: &ChatPrompt,
+    media: Option<&RequestMedia>,
+    clips: &audio_in::RequestClips,
+) -> Result<Vec<i32>, String> {
+    let write = |text: &str| -> Result<String, String> {
+        // the clips' runs first, then the pictures
+        let text = if clips.is_empty() { text.to_string() } else { audio_in::expand_text(text, clips)? };
+        match media {
+            Some(md) => md.expand_text(&text),
+            None => Ok(text),
+        }
+    };
+    let plain = clips.is_empty() && media.is_none();
+    let ids = match &prompt.segments {
+        Some(segs) if plain => crate::model_text::encode_qwen4_segments(&m.tokenizer, segs),
+        Some(segs) => {
+            let mut segs = segs.clone();
+            expand_control_segments(&mut segs, write)?;
+            crate::model_text::encode_qwen4_segments(&m.tokenizer, &segs)
+        }
+        None if plain => prompt.encode(&m.tokenizer, prompt.to_expand()),
+        None => prompt.encode(&m.tokenizer, &write(prompt.to_expand())?),
+    };
+    match (media, &m.vision) {
+        (Some(md), Some(serve)) => md.expand_ids(&ids, &serve.spec),
+        _ => Ok(ids),
     }
-    let Some(serve) = &m.vision else {
-        return Err(no_vision(m));
-    };
-    let media = RequestMedia::prepare_pass(visual, serve, with_pixels, media_rt)?;
-    expand_control_segments(&mut segs, |t| media.expand_text(t))?;
-    let ids = media.expand_ids(&encode(&segs), &serve.spec)?;
-    Ok((ids, Some(media), clips))
 }
 
 /// Applies a placeholder expansion to the scaffolding segments as one text (the expansion counts
@@ -7143,7 +7180,7 @@ fn run_chat(
             ids: prompt_ids,
             media,
             device_media,
-            audio: audio.into_heard(),
+            audio,
             req_max,
             ignored,
         },
@@ -7229,7 +7266,7 @@ fn handle_completions(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Con
             ids,
             media: None,
             device_media: false,
-            audio: Vec::new(),
+            audio: audio_in::RequestClips::default(),
             req_max: creq.max_tokens,
             ignored: creq.ignored,
         },
@@ -7252,7 +7289,7 @@ struct PreparedPrompt {
     /// Sizes only until the model owns the card and lends the decoder its device.
     device_media: bool,
     /// The prompt's audio clips (their frontend features), in prompt order.
-    audio: Vec<crate::audio::ClipFeatures>,
+    audio: audio_in::RequestClips,
     /// The generation limit the request names (`None`: none).
     req_max: Option<u64>,
     /// Request fields accepted but not applied.
@@ -7277,7 +7314,7 @@ fn run_prompt(
         ids: prompt_ids,
         mut media,
         mut device_media,
-        audio,
+        audio: clips,
         req_max,
         mut ignored,
     } = p;
@@ -7285,6 +7322,7 @@ fn run_prompt(
     let m = &state.models[idx];
     // a later round of a reply with server-side tools writes on the stream its first round began
     let begun = rounds.as_deref().and_then(|r| r.sink.clone());
+    let audio: Vec<_> = clips.heard().cloned().collect();
     let has_media = media.is_some() || device_media || !audio.is_empty();
     let sampling_fields::Sampling { temperature, top_k, top_p, min_p, seed } = match sampling_fields::parse(val, &m.gen_defaults) {
         Ok(fields) => fields,
@@ -8104,6 +8142,7 @@ fn run_prompt(
     // lanes of the model's lane session (its generations queued together). Every generation, and
     // a reply resumed after its thinking budget, gives the engine the same images.
     // (every part left out: a text request)
+    let turn_media = if state.cfg.turn_prefill { turn_prefill::Media::new(media.clone(), clips) } else { Default::default() };
     let tower = media.map(|md| md.into_tower_inputs()).filter(|t| !t.is_empty());
     let audio_clips = (!audio.is_empty()).then(|| audio.clone());
     let lane_training = dfusion.filter(|_| lane_mode && !spec_off)
@@ -8277,8 +8316,15 @@ fn run_prompt(
             if prompt.single_call {
                 parser.set_max_calls(1);
             }
+            if !stop_on_eos {
+                parser.read_past_end();
+            }
             let think_span = (think_budget.is_some() && !split_reasoning).then(|| {
-                OutputParser::new(prompt.reasoning_open, true, None, Vec::new(), m.format.clone())
+                let mut span = OutputParser::new(prompt.reasoning_open, true, None, Vec::new(), m.format.clone());
+                if !stop_on_eos {
+                    span.read_past_end();
+                }
+                span
             });
             Gen {
                 decoder: StreamDecoder::new(&m.tokenizer),
@@ -8904,7 +8950,7 @@ fn run_prompt(
 
     // (before the card can read ahead again)
     let reused = reports.first().and_then(|r| r.as_ref().ok()).map_or(0, |r| r.reused_tokens);
-    let turn_ran = state.turn.ran(idx, m.lanes, &prompt_ids, reused, &turn_steer);
+    let turn_ran = state.turn.ran(idx, m.lanes, &prompt_ids, reused, &turn_steer, steer[0].steered());
     if let Some(engine) = engine.take() {
         if engine.is_poisoned() {
             let why = reports
@@ -9530,7 +9576,7 @@ fn run_prompt(
         // a reply cut by its token limit still goes back in the next turn; a cancelled one may not
         let ended = !crate::verified::ge_is_cancelled(end);
         let last = given.into_inner().unwrap_or_else(|| prompt_ids.clone());
-        turn_prefill::offer(state, idx, val, &gens[0].parser, ended, last, has_media, params.cache_prompt, turn_steer, turn_ran);
+        turn_prefill::offer(state, idx, val, &gens[0].parser, ended, last, turn_media, params.cache_prompt, turn_steer, turn_ran);
     }
 }
 

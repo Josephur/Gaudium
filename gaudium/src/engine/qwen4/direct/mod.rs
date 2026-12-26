@@ -21,6 +21,7 @@ mod resident;
 mod sequence;
 pub(crate) mod shortlist;
 mod v5;
+mod values;
 mod weights;
 mod wide_prompt;
 pub mod batch_worker;

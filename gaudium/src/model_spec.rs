@@ -102,6 +102,9 @@ pub struct Gemma4Spec {
     pub audio_token_id: i32,
 }
 
+/// What the names of an Inkling 2 checkpoint's text tensors start with.
+pub const INKLING2_PREFIX: &str = "model.llm.";
+
 /// Geometry of an Inkling 2 decoder beyond the common fields (`text_config` of its `config.json`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Inkling2Spec {
@@ -334,6 +337,9 @@ pub struct ModelSpec {
     /// The load keeps BF16 values (`--kv-cache bf16`) where Direct Qwen3 and Muse Glimmer may keep
     /// FP8 ones with FP8 weights.
     pub bf16_values: bool,
+    /// The load keeps FP8 values beside BF16 keys (`--kv-cache bf16-fp8`) on Direct Qwen4, which keeps
+    /// BF16 ones where nobody asks.
+    pub fp8_values: bool,
     pub gemma4: Option<Gemma4Spec>,
     pub inkling2: Option<Inkling2Spec>,
     pub qwen4: Option<Qwen4Spec>,
@@ -622,7 +628,9 @@ impl ModelSpec {
             "tie_word_embeddings",
             bool_field(tc, "tie_word_embeddings", false),
         );
-        let text_prefix = if root.get("text_config").is_some() {
+        let text_prefix = if family == ModelFamily::Inkling2 {
+            INKLING2_PREFIX.to_owned()
+        } else if root.get("text_config").is_some() {
             "model.language_model.".to_owned()
         } else {
             "model.".to_owned()
@@ -1047,6 +1055,7 @@ impl ModelSpec {
             autoround_plan: None,
             kv_dtype: crate::verified::KvDtype::KvBf16,
             bf16_values: false,
+            fp8_values: false,
             gemma4,
             inkling2,
             qwen4,

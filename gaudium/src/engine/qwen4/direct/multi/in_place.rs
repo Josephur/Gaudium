@@ -11,12 +11,12 @@
 //! same bits, only later. The narrow steps copy whole groups of eight positions for the rows that a
 //! prompt step reads in place ([`super::groups`]) and give those bits too.
 use super::*;
-use super::super::planner::{BUDGET, RATIO};
+use super::super::{planner::{BUDGET, RATIO}, values};
 use crate::engine::qwen4::KV_CHUNK;
 use g2cf_exec::{
     packets::PacketError,
     tpc::{
-        Element::{Bf16, F32, I32},
+        Element::{Bf16, Fp8_143, F32, I32},
         IndexSpace, KernelSpec, Operand,
         Operand::{Input, Output},
     },
@@ -187,16 +187,18 @@ fn plan_space(t: u32) -> IndexSpace {
 /// The first values of the cache with each head in one piece. Word: the shift of a position to its
 /// chunk.
 // TODO(rusty-bends-overhaul): the copy holds whole chunks that the cache has.
-fn values_fit(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
+fn values_fit<const CODES: bool>(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
     let ([cache, flat], &[shift]) = (a, s) else { return Err(PacketError::Job) };
     let ([width, chunk, planes], [_, all, heads]) = (dims::<3>(cache), dims::<3>(flat));
     let whole = 1u32.checked_shl(shift) == Some(chunk) && heads > 0 && planes.is_multiple_of(heads) && all > 0 && all.is_multiple_of(chunk);
     if !whole || width != 256 || all / chunk > planes / heads || *g != values_space(all, heads) {
         return Err(PacketError::Job);
     }
-    abi::check_views(a, VALUES_OPS, &[&[width, chunk, planes], &[width, all, heads]])
+    abi::check_views(a, if CODES { CODES_OPS } else { VALUES_OPS }, &[&[width, chunk, planes], &[width, all, heads]])
 }
 const VALUES_OPS: &[Operand] = &[Input(Bf16), Output(Bf16)];
+/// The same from a cache of FP8 codes ([`super::super::values`]).
+const CODES_OPS: &[Operand] = &[Input(Fp8_143), Output(Bf16)];
 
 /// 32 positions a point, the points of both heads spread over the cores.
 fn values_space(positions: u32, heads: u32) -> IndexSpace {
@@ -375,7 +377,8 @@ impl Bound<'_> {
             || chunks > heads.chunks(space.bytes())
             || chunks * KV_CHUNK > self.p.max_ctx
             || queries.bytes() != heads.rows * heads.kv * heads.width * 2
-            || [keys.bytes(), values.bytes()].iter().any(|&b| b != self.p.max_ctx / KV_CHUNK * bank)
+            || keys.bytes() != self.p.max_ctx / KV_CHUNK * bank
+            || ![keys.bytes(), keys.bytes() / 2].contains(&values.bytes())
             || [queries, keys, values, mask, out.buffer].iter().chain(&picks).any(|s| s.overlaps(space))
         {
             return Err(format!("{chunks} chunks of {layer} do not fit the step").into());
@@ -454,8 +457,7 @@ impl Attention {
     fn sums(&self, u: u64) -> Result<Vec<Work>> {
         let [_, probs, values, out, ..] = self.parts()?;
         let head = values.bytes() / self.heads.kv;
-        // (the first chunk of the cache has each head in one piece)
-        let values = if self.chunks == 1 { self.values } else { values }.subspan(self.head(u) * head, head)?;
+        let values = if self.copies() { values } else { self.values }.subspan(self.head(u) * head, head)?;
         self.product(self.chunks * KV_CHUNK, self.heads.width, BLayout::Kn, [self.of_tile(probs, u)?, values, self.of_tile(out, u)?])
     }
 
@@ -492,14 +494,30 @@ impl Attention {
         launch(p, vec![picks, self.cursor, self.plan()?], vec![self.dense])
     }
 
+    /// Whether the cache holds FP8 codes, one byte a channel.
+    fn codes(&self) -> bool {
+        self.values.bytes() < self.keys.bytes()
+    }
+
+    /// Whether the values are read from a copy: the first chunk of a BF16 cache has each head in one
+    /// piece and is read where it lies.
+    fn copies(&self) -> bool {
+        self.chunks > 1 || self.codes()
+    }
+
     fn values(&self) -> Result<Work> {
         let [width, heads, positions] = [self.heads.width, self.heads.kv, self.chunks * KV_CHUNK].map(|n| n as u32);
-        let planes = u32::try_from(self.values.bytes() / (KV_CHUNK * self.heads.width * 2))?;
+        let planes = u32::try_from(self.keys.bytes() / (KV_CHUNK * self.heads.width * 2))?;
         let args = vec![
             Tensor::dense(self.values, &[width, KV_CHUNK as u32, planes])?,
             Tensor::dense(self.parts()?[2], &[width, positions, heads])?,
         ];
-        let p = program(VALUES, VALUES_TEXT, VALUES_OPS, 1, values_fit, values_space(positions, heads));
+        let space = values_space(positions, heads);
+        let p = if self.codes() {
+            program(values::FLAT.0, values::FLAT.1, CODES_OPS, 1, values_fit::<true>, space)
+        } else {
+            program(VALUES, VALUES_TEXT, VALUES_OPS, 1, values_fit::<false>, space)
+        };
         launch(p, args, vec![KV_CHUNK.ilog2()])
     }
 
@@ -533,7 +551,7 @@ impl Attention {
         if self.heads.packs(self.chunks) {
             label(&mut out, layer, "pack", vec![self.pack()?]);
         }
-        if self.chunks > 1 {
+        if self.copies() {
             label(&mut out, layer, "values", vec![self.values()?]);
         }
         let tiles = self.heads.products();

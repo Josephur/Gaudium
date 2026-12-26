@@ -5,6 +5,7 @@
 //! The layout is built twice from the same code: without a device (at [`PLAN_BASE`]) for the
 //! memory plan the parent checks before it asks for the card, and at the session's arena for
 //! the programs. A context that does not fit is refused with its byte count.
+use super::block::{self, Block, BlockDraft};
 use crate::core::kv_cache::KV8_TABLE_LEN;
 use crate::engine::{direct_lanes::LaneKeep, direct_row_list::LIST_BYTES};
 use crate::engine::gemma4::{G4Dims, G4NormMode, G4_CHUNK};
@@ -21,7 +22,7 @@ pub(crate) const LINE: u64 = 128;
 /// A user-HBM address for building the layout without a device.
 pub(crate) const PLAN_BASE: u64 = 0x1001_6000_8000_0000;
 /// Lanes of one row of softmax statistics (`{64, 2}` f32: max and sum).
-const STATS_ROW: u64 = 64 * 2 * 4;
+pub(super) const STATS_ROW: u64 = 64 * 2 * 4;
 
 /// A width as the matrix engine carries it: the packed walks (`Gemm::bf16_long_nk`,
 /// `Gemm::bf16_panel_nk`) take K and N in multiples of 128. A width between two is carried with
@@ -118,6 +119,8 @@ pub(crate) struct LayerKv {
 pub(crate) const STEP_ROWS: u32 = 1;
 /// The most rows a step verifies: their choices share one cache line.
 pub(crate) const MAX_ROWS: u32 = 32;
+/// The most lanes a load serves: those of the worker's control mask.
+pub(crate) const MAX_LANES: u32 = 64;
 
 /// What a load runs beside plain text steps.
 #[derive(Clone, Debug, Default)]
@@ -125,6 +128,8 @@ pub(crate) struct Extra {
     /// The image embedder's sizes, on a load that takes images.
     pub(crate) soft: Option<Soft>,
     pub(crate) draft: Option<Draft>,
+    /// A published block drafter, alone or beside `draft`.
+    pub(crate) block: Option<BlockDraft>,
     /// The tokens no readout may pick: first id and count of each run ([`runs`]).
     pub(crate) suppress: Vec<[u32; 2]>,
     /// Activation steering (`--steer`, `engine/direct_steer.rs`).
@@ -470,6 +475,8 @@ pub(crate) struct Layout {
     /// The image embedder of a load that takes images.
     pub(crate) soft: Option<Embedder>,
     pub(crate) draft: Option<Drafter>,
+    /// The block drafter of a load that has one.
+    pub(crate) block: Option<Block>,
     /// The readout: the final norm of a step's rows (`[rows][hp]`, a tile's selected row in the
     /// first), logits and capped logits `[rows][vocab]`.
     pub(crate) fin: Span,
@@ -544,13 +551,13 @@ pub(crate) fn score_el(d: &G4Dims) -> u64 {
     if d.kv8 { 2 } else { 4 }
 }
 
-struct Bump {
+pub(super) struct Bump {
     arena: Arena,
     base: u64,
 }
 
 impl Bump {
-    fn take(&mut self, bytes: u64) -> Result<Span, String> {
+    pub(super) fn take(&mut self, bytes: u64) -> Result<Span, String> {
         self.arena
             .persistent(bytes.max(1).next_multiple_of(LINE), LINE)
             // (the span it plans in is larger than the card)
@@ -582,15 +589,16 @@ fn keys_of(kv: &[Option<LayerKv>], l: Option<usize>) -> Result<LayerKv, String> 
     Ok(l.and_then(|l| kv.get(l).copied().flatten()).ok_or("Gemma 4 Direct: a layer without keys to read")?)
 }
 
-// TODO(rusty-bends-overhaul): the rings of the layers that own one tile their span, once each.
-fn caches(a: &mut Bump, d: &G4Dims, ctx: u32) -> Result<Caches, String> {
+/// `more`: bytes at the end of the rings' allocation for the rings of a block drafter.
+// TODO(rusty-bends-overhaul): the rings of the layers that own one, and `more`, tile their span, once each.
+fn caches(a: &mut Bump, d: &G4Dims, ctx: u32, more: u64) -> Result<Caches, String> {
     let bytes = |l: usize| {
         let glob = d.is_global(l);
         let (nkv, dh) = d.heads(glob);
         nkv * if glob { u64::from(ctx) * global_el(d) } else { d.ring * 2 } * dh
     };
     let own = |glob: bool| (0..d.n_layers).filter(move |&l| !d.is_shared(l) && d.is_global(l) == glob);
-    let rings = a.take(own(false).map(|l| 2 * bytes(l)).sum())?;
+    let rings = a.take(own(false).map(|l| 2 * bytes(l)).sum::<u64>() + more)?;
     let mut kv = vec![None; d.n_layers];
     for (i, l) in own(false).enumerate() {
         let (each, i) = (bytes(l), i as u64);
@@ -660,9 +668,10 @@ impl Layout {
 
     /// Lays out every buffer from `base`. `room` bounds the arena (a device allocation).
     pub(crate) fn build(d: &G4Dims, ctx: u32, extra: &Extra, base: u64, room: u64) -> Result<Self, String> {
-        let Extra { soft, draft, suppress, steer, watched } = extra;
+        let Extra { soft, draft, block, suppress, steer, watched } = extra;
         let soft = *soft;
-        let rows = draft.as_ref().map_or(0, |x| x.k) + STEP_ROWS;
+        let drafts = [draft.as_ref().map(|x| x.k), block.as_ref().map(|x| x.k)];
+        let rows = drafts.into_iter().flatten().max().unwrap_or(0) + STEP_ROWS;
         if rows > MAX_ROWS {
             return Err(format!("Gemma 4 Direct verifies up to {} drafts a step, not {}", MAX_ROWS - 1, rows - 1));
         }
@@ -784,6 +793,15 @@ impl Layout {
                 Ok((x, table, pre, post, w_final, decoder(&mut a, &x.d, w)?))
             })
             .transpose()?;
+        let block = block
+            .as_ref()
+            .map(|x| {
+                if hp != hid {
+                    return Err(format!("Gemma 4 Direct drafts at a hidden width in multiples of 128, not {hid}"));
+                }
+                Ok((x, block::Weights::build(&mut a, x, d, ctx, &mut dw)?))
+            })
+            .transpose()?;
         bytes.draft = dw;
         bytes.weights = w;
 
@@ -805,7 +823,7 @@ impl Layout {
         };
 
         let chunks = lpos / u64::from(CHUNK);
-        let Caches { rings, kv, seen, global } = caches(&mut a, d, ctx)?;
+        let Caches { rings, kv, seen, global } = caches(&mut a, d, ctx, block.as_ref().map_or(0, |x| x.0.rings()))?;
         bytes.kv_ring = rings.bytes();
         bytes.kv_global = global;
         let keys = |l: Option<usize>| keys_of(&kv, l);
@@ -963,6 +981,12 @@ impl Layout {
             })
             .transpose()?;
         let lists = vec(&mut a, s * LIST_BYTES, &mut io)?;
+        let block = block
+            .map(|(x, w)| {
+                let kv = x.kv(rings, rings.bytes() - x.rings())?;
+                Block::build(&mut a, x, w, rope_s, kv, &mut bytes.acts, &mut io)
+            })
+            .transpose()?;
         bytes.io = io;
 
         let used = a.used();
@@ -981,6 +1005,7 @@ impl Layout {
             sel,
             soft,
             draft,
+            block,
             fin,
             logits,
             capped,
@@ -1099,15 +1124,19 @@ impl LaneLayout {
     // TODO(rusty-bends-overhaul): no byte of a lane's caches, attention rows, cursor or kept rings is
     // another lane's or a shelf's, and a shelf has whole chunks of every global cache.
     pub(crate) fn build(one: &Layout, lanes: u32, kept: LaneKeep, base: u64, room: u64) -> Result<Self, String> {
-        if lanes == 0 || lanes > MAX_ROWS {
-            return Err(format!("Gemma 4 Direct runs up to {MAX_ROWS} lanes, not {lanes}"));
+        // TODO(rusty-bends-overhaul): an admitted load has 1 to MAX_LANES lanes.
+        if lanes == 0 || lanes > MAX_LANES {
+            return Err(format!("Gemma 4 Direct runs up to {MAX_LANES} lanes, not {lanes}"));
+        }
+        if one.block.is_some() {
+            return Err("Gemma 4 Direct runs a block drafter on one lane".into());
         }
         let (d, n, bf) = (&one.d, u64::from(lanes), 2u64);
         let hp = u64::from(one.hp);
         let arena = Arena::hbm(base, room.min(256 << 30)).map_err(|e| format!("Gemma 4 Direct lanes: {e}"))?;
         let mut a = Bump { arena, base };
         let mut bytes = LaneBytes::default();
-        let own = (0..lanes).map(|_| caches(&mut a, d, one.ctx)).collect::<Result<Vec<_>, _>>()?;
+        let own = (0..lanes).map(|_| caches(&mut a, d, one.ctx, 0)).collect::<Result<Vec<_>, _>>()?;
         bytes.kv_ring = own.iter().map(|c| c.rings.bytes()).sum();
         bytes.kv_global = own.iter().map(|c| c.global).sum();
         let of = super::reuse::rows(one);
@@ -1456,6 +1485,7 @@ mod tests {
         v.extend([g.scores[0], g.scores[1], g.probs[0], g.probs[1], g.part, g.stats]);
         v.extend(g.values.iter().flatten());
         v.extend([l.sel, l.fin, l.logits, l.capped, l.lists]);
+        v.extend(l.block.iter().flat_map(Block::spans));
         v
     }
 

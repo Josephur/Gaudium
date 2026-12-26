@@ -88,6 +88,7 @@ fn site() -> &'static Site {
             "conv_group_size": 16, "selector_rank": 256, "selector_top_k": 16}}"#);
         crate::engine::muse_glimmer::direct::draft_headers(&assistant);
         let glimmer_flash = Drafter::File(assistant);
+        let gemma_flash = Drafter::File(put("gemma-dflash2", crate::engine::gemma4::spec::dflash::tests::CFG_31B));
         let gemma_draft = Drafter::File(put("gemma-assistant", GEMMA_ASSISTANT));
         let families = [
             ("q3", ModelFamily::Qwen3, vec![(Kind::DFlash2, q3_flash), (Kind::DSpine, q3_spine), (Kind::Mtp, Drafter::Own)]),
@@ -95,7 +96,7 @@ fn site() -> &'static Site {
             ("q36", ModelFamily::Qwen35Moe, vec![(Kind::DFlash2, q36_flash), (Kind::DSpine, spine.clone()), (Kind::Mtp, Drafter::Own)]),
             ("q4", ModelFamily::Qwen4Moe, vec![(Kind::DFlash2, q4_flash), (Kind::DSpine, spine.clone()), (Kind::Mtp, Drafter::Own)]),
             ("glimmer", ModelFamily::MuseGlimmer, vec![(Kind::DFlash2, glimmer_flash), (Kind::DSpine, spine.clone()), (Kind::Mtp, Drafter::Own)]),
-            ("gemma", ModelFamily::Gemma4, vec![(Kind::DFlash2, q38_flash.clone()), (Kind::DSpine, spine.clone()), (Kind::Mtp, gemma_draft)]),
+            ("gemma", ModelFamily::Gemma4, vec![(Kind::DFlash2, gemma_flash), (Kind::DSpine, spine.clone()), (Kind::Mtp, gemma_draft)]),
             ("inkling", ModelFamily::Inkling2, vec![(Kind::DFlash2, q38_flash), (Kind::DSpine, spine), (Kind::Mtp, Drafter::Own)]),
         ];
         for name in ["q3-dspine", "q3-dflash2", "q38-dspine", "q38-dflash2", "q36-dflash2", "q4-dflash2"] {

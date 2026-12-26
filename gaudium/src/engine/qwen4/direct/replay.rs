@@ -145,13 +145,13 @@ pub(super) fn decode_rp_control(raw: i32, step_rows: usize) -> usize {
 }
 
 /// The boxes of the K/V copy. A power of two would leave a third of the cores idle in a wide tile.
-const fn gather_space(rows: u32) -> IndexSpace {
+pub(super) const fn gather_space(rows: u32) -> IndexSpace {
     let n = slices(rows);
     if rows > 64 { split([rows, n], [row_box(rows), n]) } else { boxes([rows, n], [(rows * n).div_ceil(24).next_power_of_two(), 1]) }
 }
 
 // Rank slices of the gather: 48 index points per pass, at most 24 per row.
-const fn slices(rows: u32) -> u32 {
+pub(super) const fn slices(rows: u32) -> u32 {
     if rows < 2 {
         24
     } else {

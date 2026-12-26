@@ -252,7 +252,7 @@ pub(in crate::media) fn decode_track<T: Clone + Send>(
     };
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let workers = processes(memory(largest(track)), HostMemory::read().available(), threads)?;
-    track::decode_parts(workers, track, file, kept, take, stop, &open)
+    track::decode_parts_or_in_order(workers, track, file, kept, take, stop, &open)
 }
 
 /// The decoder process: does not return.

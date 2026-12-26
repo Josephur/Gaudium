@@ -11,7 +11,7 @@ use std::path::Path;
 use crate::audio::{ClipFeatures, AUDIO_TOKEN};
 use crate::engine::gemma4::audio::{audio_model, clip_from_wav, AudioBudget, G4aDims};
 use crate::core::vision::MediaLimits;
-use crate::vision::media::{read_inline, LeftOut, MediaPart, MediaRef, Refusal};
+use crate::vision::media::{LeftOut, MediaPart, MediaRef, Refusal};
 
 /// What a served model takes of audio.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -57,6 +57,10 @@ impl RequestClips {
         })
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub fn into_heard(self) -> Vec<ClipFeatures> {
         self.0.into_iter().filter_map(|c| if let Clip::Heard(f) = c { Some(f) } else { None }).collect()
     }
@@ -90,7 +94,7 @@ pub fn prepare_clips(refs: &[&MediaPart], serve: &AudioServe, limits: &MediaLimi
             continue;
         }
         let read = || match part.media()? {
-            MediaRef::Audio(url) => clip_from_wav(&serve.dims, budget, &read_inline(url, limits)?),
+            MediaRef::Audio(url) => clip_from_wav(&serve.dims, budget, url.read(limits)?),
             _ => Err(Refusal::Invalid("an image or a video reached the audio path".into())),
         };
         clips[k] = Some(match read() {
@@ -161,7 +165,7 @@ pub(crate) mod tests {
 
     /// A clip of the last user message.
     fn sent(url: String) -> MediaPart {
-        MediaRef::Audio(url).into()
+        MediaRef::Audio(url.into()).into()
     }
 
     /// A clip the conversation repeats.

@@ -241,6 +241,8 @@ impl OutputParser {
                     // `<|message|>`
                     let header = std::mem::take(&mut self.mb_name);
                     match parse_recipient(&header) {
+                        // (another speaker's words, where the reply goes on past its end)
+                        None if self.past_end => self.mg_state = MgState::Content,
                         None => {
                             self.mg_state = MgState::Stopped;
                             self.stopped = true;
@@ -266,7 +268,7 @@ impl OutputParser {
                         }
                     }
                 }
-                2 => {
+                2 | 3 if idx == 2 || self.past_end => {
                     // `<|eom|>`
                     if self.mg_state == MgState::Tool {
                         self.mg_flush_tool(d, true);
@@ -372,6 +374,27 @@ mod tests {
         parser.begin_answer();
         parser.feed(" Paris.<|eot|>");
         assert_eq!((parser.content(), parser.stopped()), (" Paris.", true));
+    }
+
+    #[test]
+    fn a_reply_that_ignores_its_end_reads_on_behind_it() {
+        let text = " to=self<|message|>Hm.<|eom|><|start|>assistant to=user<|message|>OK<|eot|><|start|>user<|message|>More?<|eot|><|start|>assistant to=user<|message|> Yes";
+        for (past, content, stopped) in [(false, "OK", true), (true, "OKMore? Yes", false)] {
+            for size in [1, 5, text.len()] {
+                let mut p = OutputParser::new(false, true, None, vec![], muse_glimmer_format());
+                if past {
+                    p.read_past_end();
+                }
+                text.as_bytes().chunks(size).for_each(|c| drop(p.feed(std::str::from_utf8(c).unwrap())));
+                p.finish();
+                assert_eq!((p.reasoning(), p.content(), p.stopped()), ("Hm.", content, stopped), "{size}");
+            }
+        }
+        // a stop string still ends it
+        let mut p = OutputParser::new(false, true, None, vec!["More".into()], muse_glimmer_format());
+        p.read_past_end();
+        p.feed(text);
+        assert_eq!((p.content(), p.stopped()), ("OK", true));
     }
 
     #[test]

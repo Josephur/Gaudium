@@ -6,6 +6,8 @@
 //! next step's drafts start from. A pass of the drafter reads the target's caches below the cursor
 //! and writes none; a refused draft's rows are overwritten by the next step before a row attends
 //! them. So every token is the target's choice, whatever was drafted.
+use super::block::BlockDraft;
+use super::codes;
 use super::plan::{Draft, Layout, STEP_ROWS};
 use super::program::{chunks_of, groups, Emit};
 use super::runtime::{kv8_table, put, put_mat, spread, set, submit, Prepare, Resident, Result};
@@ -21,19 +23,71 @@ use crate::safetensors::SafetensorsStore;
 use g2cf_exec::arena::Span;
 use g2cf_exec::runtime::dag::PreparedDag;
 
+/// A load's drafter: the size's own one, a token a pass, or a published one that drafts a block at once.
+#[derive(Clone, Debug)]
+pub(super) enum Drafter {
+    Own(Draft),
+    Block(BlockDraft),
+}
+
+/// Which of a load's drafters a step takes: the size's own one or the block drafter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Maker {
+    Own,
+    Block,
+}
+
+impl Maker {
+    pub(super) const ALL: [Self; 2] = [Self::Own, Self::Block];
+}
+
+/// The draft counts of a load, widest first, by drafter ([`Maker`]); none of a drafter it does not have.
+pub(super) type Widths = [Vec<u32>; 2];
+
+impl Drafter {
+    /// The drafts of a step.
+    pub(super) fn k(&self) -> u32 {
+        match self {
+            Self::Own(x) => x.k,
+            Self::Block(x) => x.k,
+        }
+    }
+
+    pub(super) fn maker(&self) -> Maker {
+        match self {
+            Self::Own(_) => Maker::Own,
+            Self::Block(_) => Maker::Block,
+        }
+    }
+
+    /// The two fields of a layout's `Extra` for the drafters of a load.
+    pub(super) fn parts(all: impl IntoIterator<Item = Self>) -> (Option<Draft>, Option<BlockDraft>) {
+        let mut parts = (None, None);
+        for x in all {
+            match x {
+                Self::Own(x) => parts.0 = Some(x),
+                Self::Block(x) => parts.1 = Some(x),
+            }
+        }
+        parts
+    }
+}
+
 /// The drafter a load runs, checked against the target. One with ordered embeddings is read out over
-/// its whole table, like the others: its clusters only narrow the search for the same token.
+/// its whole table, like the others: its clusters only narrow the search for the same token. `fp8`: its
+/// layers' matrices run in FP8; its own table and projections stay in BF16.
 // TODO(rusty-bends-overhaul): an admitted drafter reads caches of the target's own head shapes, and
 // has one global layer at most, whose partials no other layer of its pass writes.
-pub(super) fn admit(cfg: &G4SpecCfg, d: &G4Dims) -> std::result::Result<Draft, String> {
-    let G4Drafter::Assist(a) = &cfg.drafter else {
-        return Err("Gemma 4 Direct drafts with the size's -assistant checkpoint; block drafters come in a later step".into());
+pub(super) fn admit(cfg: &G4SpecCfg, d: &G4Dims, fp8: bool) -> std::result::Result<Drafter, String> {
+    let a = match &cfg.drafter {
+        G4Drafter::Assist(a) => a,
+        G4Drafter::DFlash(x) => return BlockDraft::new(x, cfg.kmax(), d).map(Drafter::Block),
     };
     if a.glob.iter().filter(|&&g| g).count() > 1 {
         return Err("Gemma 4 Direct runs a drafter with one global layer at most".into());
     }
     cfg.check_target(d)?;
-    Ok(Draft { d: a.decoder_dims(d), k: u32::try_from(cfg.kmax()).map_err(|_| "a draft width beyond 32 bits")? })
+    Ok(Drafter::Own(Draft { d: G4Dims { fp8, ..a.decoder_dims(d) }, k: u32::try_from(cfg.kmax()).map_err(|_| "a draft width beyond 32 bits")? }))
 }
 
 /// What a drafting load runs beside the plain programs.
@@ -42,20 +96,29 @@ pub(super) struct DraftPrograms<P> {
     /// the token and its drafts.
     pub(super) ks: Vec<u32>,
     pub(super) verify: Vec<ByWidth<Vec<P>>>,
-    /// By chunk count, the drafter's program of every pass.
+    /// By chunk count, the drafter's program of every pass. A block drafter has one program, which reads none
+    /// of the target's chunks and stands at the widest count.
     pub(super) draft: ByWidth<Vec<P>>,
+    /// The positions from a step's own on that a draft pass writes in rings of the drafter's.
+    pub(super) reach: u32,
 }
 
 /// The rows a step of a load that drafts `ks` tokens may run: a plain step's, and a draft count's
-/// with the token before it.
-pub(super) fn step_rows(ks: &[u32]) -> Vec<u32> {
-    std::iter::once(STEP_ROWS).chain(ks.iter().map(|k| k + STEP_ROWS)).collect()
+/// with the token before it, each once.
+pub(super) fn step_rows(ks: &Widths) -> Vec<u32> {
+    let mut rows = vec![STEP_ROWS];
+    for n in ks.iter().flatten().map(|k| k + STEP_ROWS) {
+        if !rows.contains(&n) {
+            rows.push(n);
+        }
+    }
+    rows
 }
 
 impl<P> DraftPrograms<P> {
     /// None yet, for a load that drafts `ks` tokens a step.
     pub(super) fn new(ks: &[u32]) -> Self {
-        Self { ks: ks.to_vec(), verify: ks.iter().map(|_| ByWidth::default()).collect(), draft: ByWidth::default() }
+        Self { ks: ks.to_vec(), verify: ks.iter().map(|_| ByWidth::default()).collect(), draft: ByWidth::default(), reach: 0 }
     }
 
     pub(super) fn all(self) -> impl Iterator<Item = P> {
@@ -68,12 +131,23 @@ pub(super) struct Steps<P> {
     /// By chunk count, a plain step's programs in order (the last one ends with the readout).
     pub(super) plain: ByWidth<Vec<P>>,
     pub(super) draft: Option<DraftPrograms<P>>,
+    /// The same with the block drafter.
+    pub(super) block: Option<DraftPrograms<P>>,
 }
 
 impl<P> Steps<P> {
-    /// None yet. `ks`: the draft counts of a load with a drafter.
-    pub(super) fn new(ks: Option<&[u32]>) -> Self {
-        Self { plain: ByWidth::default(), draft: ks.map(DraftPrograms::new) }
+    /// None yet. `ks`: the draft counts of a load with drafters.
+    pub(super) fn new(ks: Option<&Widths>) -> Self {
+        let [draft, block] = [0, 1].map(|i| ks.map(|ks| &ks[i]).filter(|ks| !ks.is_empty()).map(|ks| DraftPrograms::new(ks)));
+        Self { plain: ByWidth::default(), draft, block }
+    }
+
+    /// The steps that `maker` drafts for.
+    pub(super) fn with(&self, maker: Maker) -> Option<&DraftPrograms<P>> {
+        match maker {
+            Maker::Own => self.draft.as_ref(),
+            Maker::Block => self.block.as_ref(),
+        }
     }
 
     /// Makes every kind of step over `nch` chunks; what a `spare` one had no room for goes to `left`,
@@ -87,49 +161,66 @@ impl<P> Steps<P> {
         if let Some(dr) = &mut self.draft {
             keep(&mut dr.draft, draft_programs(e, nch, m, spare)?, format!("draft passes{of} over chunks"));
             for (&k, have) in dr.ks.iter().zip(&mut dr.verify) {
-                keep(have, step_programs(e, nch, k + STEP_ROWS, m, spare)?, format!("steps of {k} drafts{of} over chunks"));
+                keep(have, step_programs(e, nch, Some((Maker::Own, k)), m, spare)?, format!("steps of {k} drafts{of} over chunks"));
             }
         }
-        keep(&mut self.plain, step_programs(e, nch, STEP_ROWS, m, spare)?, format!("plain steps{of} over chunks"));
+        if let Some(dr) = &mut self.block {
+            if dr.draft.widths().is_empty() {
+                let made = set(m, false, 1, |_| "draft block".into(), |_, p, b| e.block(p, b))?;
+                dr.reach = e.l.block.as_ref().map_or(0, |bl| bl.of.spec.block as u32);
+                dr.draft.insert(e.l.chunks(), made.ok_or("a load without its draft pass")?);
+            }
+            for (&k, have) in dr.ks.iter().zip(&mut dr.verify) {
+                keep(have, step_programs(e, nch, Some((Maker::Block, k)), m, spare)?, format!("steps of {k} block drafts{of} over chunks"));
+            }
+        }
+        keep(&mut self.plain, step_programs(e, nch, None, m, spare)?, format!("plain steps{of} over chunks"));
         Ok(())
     }
 
-    /// The largest draft count that a step at `pos` of `ctx` positions has room and programs for, `k`
-    /// at most.
-    // TODO(rusty-bends-overhaul): a step of the returned count writes positions below the context.
-    pub(super) fn room(&self, ctx: u32, pos: u32, k: u32) -> Option<u32> {
-        let dr = self.draft.as_ref()?;
-        dr.draft.serving(chunks_of(pos))?;
+    /// The largest count of `maker`'s drafts that a step at `pos` of `ctx` positions has room and programs
+    /// for, `k` at most.
+    // TODO(rusty-bends-overhaul): a step of the returned count and its draft passes write positions below the context.
+    pub(super) fn room(&self, ctx: u32, pos: u32, maker: Maker, k: u32) -> Option<u32> {
+        let dr = self.with(maker)?;
+        dr.draft.serving(chunks_of(pos)).filter(|_| pos + dr.reach <= ctx)?;
         let fits = |&(&x, v): &(&u32, &ByWidth<Vec<P>>)| x <= k && pos + x < ctx && v.serving(chunks_of(pos + x)).is_some();
         dr.ks.iter().zip(&dr.verify).filter(fits).map(|(&x, _)| x).max()
     }
 
-    /// The draft counts that have programs, in the order they were asked for.
+    /// The counts of `maker`'s drafts that have programs, in the order they were asked for.
     // TODO(rusty-bends-overhaul): exactly the counts that `room` returns for some position.
-    pub(super) fn drafts(&self) -> Vec<u64> {
-        let Some(dr) = self.draft.as_ref().filter(|dr| !dr.draft.widths().is_empty()) else { return Vec::new() };
+    pub(super) fn drafts(&self, maker: Maker) -> Vec<u64> {
+        let Some(dr) = self.with(maker).filter(|dr| !dr.draft.widths().is_empty()) else { return Vec::new() };
         dr.ks.iter().zip(&dr.verify).filter(|x| !x.1.widths().is_empty()).map(|x| u64::from(*x.0)).collect()
     }
 
     pub(super) fn all(self) -> impl Iterator<Item = P> {
-        self.plain.into_values().flatten().chain(self.draft.into_iter().flat_map(DraftPrograms::all))
+        self.plain.into_values().flatten().chain(self.draft.into_iter().chain(self.block).flat_map(DraftPrograms::all))
     }
 }
 
-/// The target's programs of a step of `n` rows over `nch` chunks. A step of one row embeds the
-/// token in the first flow's ids and leaves its choice there; a longer one takes the drafter's
-/// tokens. A `spare` step is made whole or, without room for it, not at all.
-pub(super) fn step_programs<M: Prepare>(e: &Emit<'_>, nch: u32, n: u32, m: &mut M, spare: bool) -> Result<Option<Vec<M::P>>> {
+/// The target's programs of a step over `nch` chunks: of one row, which embeds the token in the first
+/// flow's ids and leaves its choice there, or of the token and the drafts of a drafter, which it takes
+/// from that drafter's tokens. A `spare` step is made whole or, without room for it, not at all.
+pub(super) fn step_programs<M: Prepare>(e: &Emit<'_>, nch: u32, drafts: Option<(Maker, u32)>, m: &mut M, spare: bool) -> Result<Option<Vec<M::P>>> {
     let l = e.l;
     let d = &l.d;
-    let drafted = if n > STEP_ROWS { Some(l.draft.as_ref().ok_or("a longer step without a drafter")?) } else { None };
+    let n = drafts.map_or(0, |x| x.1) + STEP_ROWS;
+    let of = |maker| drafts.is_some_and(|x| x.0 == maker);
+    let (drafted, block) = (l.draft.as_ref().filter(|_| of(Maker::Own)), l.block.as_ref().filter(|_| of(Maker::Block)));
+    if drafts.is_some() && drafted.is_none() && block.is_none() {
+        return Err("a longer step without its drafter".into());
+    }
     let layers = groups(d);
-    set(m, spare, layers.len(), |i| format!("{n}-row step layers {:?} over {nch} chunks", layers[i]), |i, p, b| {
+    let kind = if block.is_some() { "block " } else { "" };
+    set(m, spare, layers.len(), |i| format!("{n}-row {kind}step layers {:?} over {nch} chunks", layers[i]), |i, p, b| {
         let g = &layers[i];
         if g.start == 0 {
-            match drafted {
-                Some(dr) => e.embed_drafted(p, b, dr, n)?,
-                None => e.embed(p, b, 0, &l.step[0], n)?,
+            match (drafted, block) {
+                (Some(dr), _) => e.embed_drafted(p, b, dr, n)?,
+                (_, Some(bl)) => e.embed(p, b, 0, &bl.step(&l.step[0]), n)?,
+                _ => e.embed(p, b, 0, &l.step[0], n)?,
             }
         }
         for w in g.clone() {
@@ -144,7 +235,11 @@ pub(super) fn step_programs<M: Prepare>(e: &Emit<'_>, nch: u32, n: u32, m: &mut 
             e.post(p, b, w, a, l.step.get(w + 1).map_or(l.fin, |x| x.h), n)?;
         }
         if g.end == d.n_layers {
-            let ids = drafted.map_or(Ok(l.tile[0].flow.ids), |dr| dr.picks(n))?;
+            let ids = match (drafted, block) {
+                (Some(dr), _) => dr.picks(n)?,
+                (_, Some(bl)) => bl.picks(n)?,
+                _ => l.tile[0].flow.ids,
+            };
             e.readout(p, b, n, ids)?;
         }
         Ok(())
@@ -177,7 +272,13 @@ pub(super) fn load<'env>(pool: &Pool<'_, 'env>, l: &Layout, a: &'env G4Assist, s
             let kn = kn.ok_or("a drafter on FP8 K/V without the norm of its keys")?;
             put(pool, &name("kv8"), table, kv8_table(&w(&name("qn_w"))?, kn)?)?;
         }
-        for (m, x) in [(lw.q, "W_qg"), (lw.o, "W_o"), (lw.gate, "W_gate"), (lw.up, "W_up"), (lw.down, "W_down")] {
+        let mats = [(lw.q, "W_qg"), (lw.o, "W_o"), (lw.gate, "W_gate"), (lw.up, "W_up"), (lw.down, "W_down")];
+        if let Some(table) = lw.scales {
+            let layer = codes::draft_layer(i, &mats, &|x| pack_assist_weight(store, a, x), &mut |name, m, codes| put_mat(pool, name, m, codes))?;
+            put(pool, &name("scales"), table, layer)?;
+            continue;
+        }
+        for (m, x) in mats {
             put_mat(pool, &name(x), m, w(&name(x))?)?;
         }
     }
@@ -198,16 +299,17 @@ impl Resident {
         lane.map_or(Some(&pr.steps), |i| pr.lanes.as_ref()?.lane(i))
     }
 
-    /// The largest draft count that a step at `pos` has room for, `k` at most.
-    pub(super) fn draft_room(&self, lane: Option<usize>, pos: u32, k: u32) -> Option<u32> {
-        self.steps_of(lane)?.room(self.layout.ctx, pos, k)
+    /// The largest count of `maker`'s drafts that a step at `pos` has room for, `k` at most.
+    pub(super) fn draft_room(&self, lane: Option<usize>, pos: u32, maker: Maker, k: u32) -> Option<u32> {
+        self.steps_of(lane)?.room(self.layout.ctx, pos, maker, k)
     }
 
-    /// Drafts `k` tokens after `token`, which stands at `pos` of the load's caches or of `lane`'s,
+    /// Drafts `k` tokens with `maker` after `token`, which stands at `pos` of the load's caches or of `lane`'s,
     /// and runs the target over all of them. `state`: the row whose choice `token` is, among those
     /// the drafter goes on from.
-    pub(super) fn speculate(&mut self, lane: Option<usize>, pos: u32, token: u32, state: u32, k: u32, lease: &Lease) -> Result<Drafted> {
-        if self.draft_room(lane, pos, k) != Some(k) {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn speculate(&mut self, lane: Option<usize>, pos: u32, token: u32, state: u32, maker: Maker, k: u32, lease: &Lease) -> Result<Drafted> {
+        if self.draft_room(lane, pos, maker, k) != Some(k) {
             return Err(format!("{k} drafts behind position {pos} of a {}-position load", self.layout.ctx).into());
         }
         let n = k + STEP_ROWS;
@@ -215,13 +317,24 @@ impl Resident {
             Some(i) => &self.lanes.as_ref().and_then(|l| l.1.seats.get(i)).ok_or("a load without this lane")?.own,
             None => &self.layout,
         };
-        let dr = own.draft.as_ref().ok_or("a load without a drafter")?;
-        let (first, sel, tokens, picks, cursor) = (dr.token(0)?, dr.sel, dr.tok, dr.picks(n)?, own.step[0].flow.cursor);
-        if state >= dr.state_rows {
-            return Err(format!("state {state} of {}", dr.state_rows).into());
-        }
-        self.put_words(first, &[token])?;
-        self.put_words(sel, &[state])?;
+        let cursor = own.step[0].flow.cursor;
+        // (a word of `line` bytes is a token, the drafts behind the first)
+        let (tokens, picks, line) = if maker == Maker::Block {
+            let bl = own.block.as_ref().ok_or("a load without a block drafter")?;
+            let (input, words) = (bl.input, bl.words(token));
+            let at = (bl.tok, bl.picks(n)?, 4);
+            self.put_words(input, &words)?;
+            at
+        } else {
+            let dr = own.draft.as_ref().ok_or("a load without a drafter")?;
+            let (first, sel, tokens, picks) = (dr.token(0)?, dr.sel, dr.tok, dr.picks(n)?);
+            if state >= dr.state_rows {
+                return Err(format!("state {state} of {}", dr.state_rows).into());
+            }
+            self.put_words(first, &[token])?;
+            self.put_words(sel, &[state])?;
+            (tokens, picks, (tokens.bytes() / u64::from(self.layout.rows)) as usize)
+        };
         self.put_words(cursor, &[pos])?;
         lease.before_program()?;
         let Self { session, progs, taps, .. } = &mut *self;
@@ -230,17 +343,18 @@ impl Resident {
         }
         let pr = progs.as_ref().ok_or("Gemma 4 Direct programs were released")?;
         let steps = lane.map_or(Some(&pr.steps), |i| pr.lanes.as_ref()?.lane(i));
-        let dp = steps.and_then(|s| s.draft.as_ref()).ok_or("a load without a drafter")?;
+        let dp = steps.and_then(|s| s.with(maker)).ok_or("a load without a drafter")?;
         let missing = "a drafting step past the widest programs";
         let at = dp.ks.iter().position(|&x| x == k).ok_or("a draft count without programs")?;
-        let mut seq: Vec<&PreparedDag> = dp.draft.serving(chunks_of(pos)).ok_or(missing)?.1[..k as usize].iter().collect();
+        // (a pass of a block drafter makes them all)
+        let mut seq: Vec<&PreparedDag> = dp.draft.serving(chunks_of(pos)).ok_or(missing)?.1.iter().take(k as usize).collect();
+        let drafts = seq.len() as u32;
         seq.extend(dp.verify[at].serving(chunks_of(pos + k)).ok_or(missing)?.1);
-        submit(session, taps, &seq, k, "Gemma 4 drafting step")?;
+        submit(session, taps, &seq, drafts, "Gemma 4 drafting step")?;
         // (one transfer, whatever lies between the two)
         let from = (picks.address() - tokens.address()) as usize;
         let raw = self.read(tokens, from as u64 + picks.bytes())?;
         let word = |at: usize| word_at(&raw, at);
-        let line = (tokens.bytes() / u64::from(self.layout.rows)) as usize;
         Ok(Drafted {
             drafts: (1..=k as usize).map(|i| word(i * line)).collect::<std::result::Result<_, _>>()?,
             picks: (0..n as usize).map(|i| word(from + i * 4)).collect::<std::result::Result<_, _>>()?,
@@ -281,12 +395,13 @@ pub(super) mod tests {
     fn load(ks: &[u64]) -> std::result::Result<(G4Dims, Draft), String> {
         let d = dims(&b12()).unwrap();
         let cfg = G4SpecCfg::new(G4Drafter::Assist(assist12()), ks)?;
-        admit(&cfg, &d).map(|x| (d, x))
+        admit(&cfg, &d, false).map(|x| (d, Drafter::parts([x]).0.unwrap()))
     }
 
     #[test]
     fn a_drafting_step_runs_the_token_and_every_draft() {
-        assert_eq!(step_rows(&[4, 2]), [1, 5, 3]);
+        assert_eq!(step_rows(&[vec![4, 2], vec![]]), [1, 5, 3]);
+        assert_eq!(step_rows(&[vec![4], vec![15, 7, 4]]), [1, 5, 16, 8]);
         let (d, draft) = load(&[4, 2]).unwrap();
         assert_eq!(draft.k, 4);
         let plain = Layout::plan(&d, 8192, &Extra::default()).unwrap();
@@ -303,16 +418,25 @@ pub(super) mod tests {
 
     #[test]
     fn a_load_announces_the_draft_counts_it_has_programs_for() {
-        let mut steps = Steps::<u8>::new(Some(&[4, 2]));
+        let mut steps = Steps::<u8>::new(Some(&[vec![4, 2], vec![]]));
+        assert!(steps.block.is_none());
         let dr = steps.draft.as_mut().unwrap();
         dr.verify[1].insert(2, vec![0]);
         // no draft pass, so nothing is drafted
-        assert_eq!((steps.drafts(), steps.room(8192, 5, 4)), (vec![], None));
+        assert_eq!((steps.drafts(Maker::Own), steps.room(8192, 5, Maker::Own, 4)), (vec![], None));
         steps.draft.as_mut().unwrap().draft.insert(2, vec![0]);
-        assert_eq!((steps.drafts(), steps.room(8192, 5, 4)), (vec![2], Some(2)));
+        assert_eq!((steps.drafts(Maker::Own), steps.room(8192, 5, Maker::Own, 4)), (vec![2], Some(2)));
         steps.draft.as_mut().unwrap().verify[0].insert(1, vec![0]);
-        assert_eq!((steps.drafts(), steps.room(8192, 5, 4)), (vec![4, 2], Some(4)));
-        assert!(Steps::<u8>::new(None).drafts().is_empty());
+        assert_eq!((steps.drafts(Maker::Own), steps.room(8192, 5, Maker::Own, 4)), (vec![4, 2], Some(4)));
+        assert!(Steps::<u8>::new(None).drafts(Maker::Own).is_empty() && steps.drafts(Maker::Block).is_empty());
+        // a block stands below the context whole
+        let mut steps = Steps::<u8>::new(Some(&[vec![], vec![7]]));
+        let dr = steps.block.as_mut().unwrap();
+        dr.reach = 8;
+        dr.draft.insert(2, vec![0]);
+        dr.verify[0].insert(2, vec![0]);
+        assert_eq!([4088, 4089].map(|pos| steps.room(4096, pos, Maker::Block, 7)), [Some(7), None]);
+        assert!(steps.draft.is_none() && steps.room(4096, 5, Maker::Own, 7).is_none());
     }
 
     #[test]
@@ -337,6 +461,6 @@ pub(super) mod tests {
         let mut two = assist12();
         two.glob = vec![false, true, false, true];
         let cfg = G4SpecCfg::new(G4Drafter::Assist(two), &[4]).unwrap();
-        assert!(admit(&cfg, &d).unwrap_err().contains("one global layer"));
+        assert!(admit(&cfg, &d, false).unwrap_err().contains("one global layer"));
     }
 }

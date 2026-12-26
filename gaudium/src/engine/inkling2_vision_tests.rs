@@ -480,7 +480,7 @@ fn server_media_path_expands_one_placeholder_per_tile() {
     use crate::vision::media::{MediaRef, RequestMedia, VisionServe};
     let serve = VisionServe::new(spec(), 4096, 16_384, MediaLimits::default()).unwrap();
     let png = std::fs::read(fixture_dir().join("img_448x448.png")).unwrap();
-    let refs = vec![MediaRef::Image(data_url(&png))];
+    let refs = vec![MediaRef::Image(data_url(&png).into())];
     for with_pixels in [false, true] {
         let media = RequestMedia::prepare(&refs, &serve, with_pixels).unwrap();
         let c = media.counts();

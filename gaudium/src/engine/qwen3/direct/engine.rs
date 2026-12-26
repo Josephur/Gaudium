@@ -6,7 +6,7 @@ use super::{
     spec::{readout::SpecInfo, SpecConfig, SpecMethod},
     Drafter, ModelSpec,
 };
-use crate::engine::qwen3::spec::dspine::DSpineCfg;
+use crate::engine::qwen3::spec::{dflash2::DFlash2Cfg, dspine::DSpineCfg};
 use crate::{
     core::kv_cache::fp8_values_unasked,
     engine::direct_calibrate::Calibration,
@@ -468,7 +468,8 @@ pub(crate) fn qualify(mut model: ModelSpec, cfg: &EngineConfig, what: &str) -> R
             return Err("an embedding model generates nothing, so it takes no drafter".into());
         }
     }
-    if cfg.step.draft_fp8.is_some_and(|v| v != fp8) && (!fp8 || super::commands::measured(&model)) {
+    let own = cfg.spec.as_ref().is_some_and(|s| matches!(s.method, SpecMethod::DFlash2 { .. }));
+    if !own && cfg.step.draft_fp8.is_some_and(|v| v != fp8) && (!fp8 || super::commands::measured(&model)) {
         return Err(format!("Direct {what} needs the drafter in the precision of the target"));
     }
     if !super::commands::measured(&model) {
@@ -565,15 +566,17 @@ pub(crate) fn descriptor(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>, ModelSpe
         }
     };
     let (model, mut block) = if matches!(setup.method, SpecMethod::DFlash2 { .. }) {
-        if cfg.step.draft_fp8 == Some(true) {
-            return Err("a Direct DFlash2 drafter runs BF16 weights only".into());
-        }
         if cfg.step.draft_lookup.unwrap_or(0) != 0 {
             return Err("Direct Qwen3 does not support prompt-lookup rows beside a DFlash2 drafter yet".into());
         }
         let model = target(cfg, "DFlash2")?;
-        bf16(&model, "DFlash2");
-        (model, Drafter::dflash2(draft)?)
+        let mut dc = DFlash2Cfg::of_drafter(draft)?;
+        // (FP8 where it is asked for, beside every format of the model: the target alone makes tokens)
+        dc.fp8 = cfg.step.draft_fp8 == Some(true);
+        if !dc.fp8 {
+            bf16(&model, "DFlash2");
+        }
+        (model, Drafter::DFlash2(dc))
     } else {
         let model = target(cfg, "DSpine")?;
         let fp8 = model.fp8_weights && drafter_fp8(cfg, draft, &model);
@@ -597,7 +600,7 @@ pub(crate) fn descriptor(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>, ModelSpe
 /// The model a load of `cfg` runs, with its formats, and whether its drafter runs FP8 weights.
 pub(crate) fn admitted_formats(cfg: &EngineConfig) -> Reply<(ModelSpec, bool)> {
     match proposals(cfg)? {
-        (Proposals::Drafter { block: Drafter::DSpine(dc), .. }, _, model) => Ok((model, dc.fp8)),
+        (Proposals::Drafter { block, .. }, _, model) => Ok((model, block.fp8())),
         (_, _, model) => Ok((model, false)),
     }
 }

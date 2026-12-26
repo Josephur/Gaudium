@@ -3,6 +3,12 @@
 //  in0 vcache bf16 {256, C, NKV * nch}: chunk-major (position pos of head g at {pos % C, (pos / C) * NKV + g})
 //  out0 flat bf16 {256, L, NKV}, L a multiple of C: the same rows, in the cache's order inside a 128-row page
 //  scalars: lc (log2 C).   Index space {L / 32, NKV}: 32 rows a point.
+//  -DV8 build: in0 vcache fp8_143, one byte vector a row, channel c in byte c. flat holds the BF16 values of its codes.
+#ifdef V8
+#define LD(x_, y_) const bfloat256 x_##y_ = v_convert_f8_to_bf16_all_b(v_f8_ld_tnsr_b(a, vcache), SW_LINEAR); const bfloat128 x_ = x_##y_.v1, y_ = x_##y_.v2; a = a + next;
+#else
+#define LD(x_, y_) bfloat128 x_ = v_bf16_ld_tnsr_b(a, vcache), y_ = v_bf16_ld_tnsr_b(b, vcache); a = a + next; b = b + next;
+#endif
 void main(tensor vcache, tensor flat, int lc)
 {
     const int5 idx = get_index_space_offset();
@@ -16,10 +22,10 @@ void main(tensor vcache, tensor flat, int lc)
             b[0] = 128; d[0] = 128;
             const int5 next = {0, 1, 0, 0, 0};
             for (int k = 0; k < 32; k += 4) {
-                bfloat128 x0 = v_bf16_ld_tnsr_b(a, vcache), y0 = v_bf16_ld_tnsr_b(b, vcache); a = a + next; b = b + next;
-                bfloat128 x1 = v_bf16_ld_tnsr_b(a, vcache), y1 = v_bf16_ld_tnsr_b(b, vcache); a = a + next; b = b + next;
-                bfloat128 x2 = v_bf16_ld_tnsr_b(a, vcache), y2 = v_bf16_ld_tnsr_b(b, vcache); a = a + next; b = b + next;
-                bfloat128 x3 = v_bf16_ld_tnsr_b(a, vcache), y3 = v_bf16_ld_tnsr_b(b, vcache); a = a + next; b = b + next;
+                LD(x0, y0)
+                LD(x1, y1)
+                LD(x2, y2)
+                LD(x3, y3)
                 v_bf16_st_tnsr(o, flat, x0); v_bf16_st_tnsr(d, flat, y0); o = o + next; d = d + next;
                 v_bf16_st_tnsr(o, flat, x1); v_bf16_st_tnsr(d, flat, y1); o = o + next; d = d + next;
                 v_bf16_st_tnsr(o, flat, x2); v_bf16_st_tnsr(d, flat, y2); o = o + next; d = d + next;

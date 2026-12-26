@@ -2519,7 +2519,8 @@ pub(in crate::engine::qwen4) fn resolve_q4_formats(
     use crate::verified::{
         q4_decide_fp8, q4_is_fp8_refuse, q4_is_fp8_run, Q4Fp8Decision, Q4PrecReq,
     };
-    if cfg.precision == WeightPrecision::HybridMoeFp8 {
+    let precision = cfg.precision.form(spec.family);
+    if precision == WeightPrecision::HybridMoeFp8 {
         // TODO(rusty-bends-overhaul): extend Q4PrecReq / q4_decide_fp8 with HybridMoeFp8
         if cfg.fp8_calibrate {
             return Err(
@@ -2566,14 +2567,14 @@ pub(in crate::engine::qwen4) fn resolve_q4_formats(
         }
         return Ok(act);
     }
-    let req = match cfg.precision {
+    let req = match precision {
         WeightPrecision::Auto => Q4PrecReq::Q4PrecAuto,
         WeightPrecision::Bf16 => Q4PrecReq::Q4PrecBf16,
-        WeightPrecision::Fp8 | WeightPrecision::Fp8WoBf16 => Q4PrecReq::Q4PrecFp8,
-        WeightPrecision::HybridMoeFp8 => unreachable!("handled above"),
+        WeightPrecision::Fp8All => Q4PrecReq::Q4PrecFp8,
+        WeightPrecision::Fp8 | WeightPrecision::HybridMoeFp8 => unreachable!("handled above"),
         WeightPrecision::Lbf16 => {
             return Err(
-                "--precision lbf16 is currently only wired for Direct Muse Glimmer (not Qwen4-MoE); use auto, bf16, fp8, or hybrid-moe-fp8"
+                "--precision lbf16 is currently only wired for Direct Muse Glimmer (not Qwen4-MoE); use auto, bf16, fp8 or fp8-all"
                     .into(),
             );
         }
@@ -2627,13 +2628,9 @@ pub(in crate::engine::qwen4) fn resolve_q4_formats(
         }
         return Ok(BTreeMap::new());
     }
-    let (act, mut kept) = table_res
+    let (act, kept) = table_res
         .expect("q4_fp8_never_without_table guarantees table_res is Some(Ok)")
         .expect("q4_fp8_never_without_table guarantees table_res is Ok");
-    // TODO(rusty-bends-overhaul): beside what the table keeps, exactly the output matrix of every layer.
-    if cfg.precision == WeightPrecision::Fp8WoBf16 {
-        kept.extend(crate::engine::fp8_graph::output_sites(spec));
-    }
     spec.bf16_sites = kept;
     if cfg.verbose {
         eprintln!(
@@ -2894,9 +2891,6 @@ impl Qwen4Engine {
             return Err("Qwen4 prefill comparisons require Linux x86-64".into());
         }
         let (mut spec, cfg_text) = load_spec(cfg)?;
-        if cfg.precision == WeightPrecision::Fp8WoBf16 {
-            return Err("--precision fp8-wo-bf16 runs on Direct Qwen4 only (--q4-direct); use auto, bf16, fp8 or hybrid-moe-fp8 here".into());
-        }
         let fp8_act_table = resolve_q4_precision(cfg, &mut spec)?;
         // TODO(rusty-bends-overhaul): only an engine whose graphs keep the same sites in BF16 loads such a table.
         if let Some(site) = spec.bf16_sites.first() {
@@ -8321,7 +8315,7 @@ mod tests {
 
         // Explicit FP8 with complete table -> FP8
         let mut spec = spec_35b();
-        cfg.precision = WeightPrecision::Fp8;
+        cfg.precision = WeightPrecision::Fp8All;
         cfg.fp8_calibrate = false;
         let act = resolve_q4_precision(&cfg, &mut spec).unwrap();
         assert!(spec.fp8_weights);
@@ -8329,7 +8323,7 @@ mod tests {
 
         // Explicit FP8 + calibrate -> refused
         let mut spec = spec_35b();
-        cfg.precision = WeightPrecision::Fp8;
+        cfg.precision = WeightPrecision::Fp8All;
         cfg.fp8_calibrate = true;
         assert!(resolve_q4_precision(&cfg, &mut spec).is_err());
 
@@ -8343,7 +8337,7 @@ mod tests {
         // Explicit FP8 without L0_me -> refused
         std::fs::write(&path, txt.replace("L0_me 2 30.0 1.0\n", "")).unwrap();
         let mut spec = spec_35b();
-        cfg.precision = WeightPrecision::Fp8;
+        cfg.precision = WeightPrecision::Fp8All;
         cfg.fp8_calibrate = false;
         let err = resolve_q4_precision(&cfg, &mut spec).unwrap_err();
         assert!(err.contains("L0_me"), "{err}");

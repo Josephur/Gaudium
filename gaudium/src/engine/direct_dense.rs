@@ -52,6 +52,14 @@ pub(crate) fn row_blocks(m: u32) -> impl Iterator<Item = (u32, u32)> {
     })
 }
 
+/// `m` rows as the blocks `(first, rows)` of one weight product each: a single one where a packed walk
+/// takes all rows, else those of [`row_blocks`].
+// TODO(rusty-bends-overhaul): the blocks partition 0..m in order, and each is at most 256 rows or a panel.
+pub(crate) fn product_blocks(m: u32) -> impl Iterator<Item = (u32, u32)> {
+    let whole = m <= 256 || panel(m);
+    (whole && m > 0).then_some((0, m)).into_iter().chain(row_blocks(if whole { 0 } else { m }))
+}
+
 /// Whether `m` rows take the panel walk.
 pub(crate) const fn panel(m: u32) -> bool {
     m >= 256 && m <= PANEL_ROWS && m.is_multiple_of(256)
@@ -232,6 +240,22 @@ mod tests {
 
     /// The scores of every width of a step, a lane and a prompt tile: one f32 result per row and expert,
     /// each row once, by tiles of up to 512 rows.
+    #[test]
+    fn product_blocks_cover_the_rows_once_and_each_fits_a_walk() {
+        for m in 0..=2100 {
+            let mut next = 0;
+            for (first, rows) in product_blocks(m) {
+                assert_eq!(first, next, "{m}");
+                assert!(rows > 0 && (rows <= 256 || panel(rows)), "{m}: {rows}");
+                next += rows;
+            }
+            assert_eq!(next, m);
+        }
+        assert_eq!(product_blocks(320).collect::<Vec<_>>(), [(0, 256), (256, 64)]);
+        assert_eq!(product_blocks(512).collect::<Vec<_>>(), [(0, 512)]);
+        assert_eq!(product_blocks(33).collect::<Vec<_>>(), [(0, 33)]);
+    }
+
     #[test]
     fn the_routers_scores_cover_every_row_once() {
         for m in [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048] {

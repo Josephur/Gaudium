@@ -1,15 +1,87 @@
-//! Non-exclusive Gaudi 2 media capability probe via `/dev/accel/accel_controlD0`.
+//! Non-exclusive questions to the driver about this process's Gaudi 2 card, and which card that is.
 //!
-//! Queries `DRM_IOCTL_HL_INFO(HL_INFO_HW_IP_INFO)` on the non-exclusive control device node so
-//! we never acquire or disturb an active compute context on `/dev/accel/accel0`.
+//! Queries `DRM_IOCTL_HL_INFO` on the card's non-exclusive control device node, so we never acquire
+//! or disturb an active compute context. A machine may have several cards: [`control_node`] says
+//! which one is meant, and it never guesses.
 
 use std::ffi::{c_char, c_int, c_ulong, c_void};
 use std::mem::{offset_of, size_of};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-/// Non-exclusive HabanaLabs control device path.
-pub const ACCEL_CONTROL_PATH: &str = "/dev/accel/accel_controlD0";
+/// Where the driver puts the nodes of its cards.
+const NODES: &str = "/dev/accel";
+/// Names the card of this process by its control node, on a machine with several.
+pub const CARD_CONTROL_ENV: &str = "GAUDIUM_CARD_CONTROL";
+/// The driver's number of that card: it names the card too, where no control node is named.
+pub const ACCEL_INDEX_ENV: &str = "GAUDI_CARD_ACCEL_INDEX";
+
+/// The control node of the card this process has open; before it opens one, the node that
+/// `GAUDIUM_CARD_CONTROL` names or whose number `GAUDI_CARD_ACCEL_INDEX` is, or the only one of this
+/// machine. `Ok(None)`: no card is here.
+/// An error says why it is not known which of several cards is meant.
+pub fn control_node() -> Result<Option<PathBuf>, String> {
+    let open = crate::card_meter::handles("self").map_err(|e| format!("cannot tell which card this process has open: {e}"))?;
+    let named = name_of(std::env::var(CARD_CONTROL_ENV).ok(), std::env::var(ACCEL_INDEX_ENV).ok());
+    node_of(open.into_iter().map(|(_, card)| card).collect(), named.as_deref(), Path::new(NODES))
+}
+
+/// The control node of the card that descriptor `fd` of this process has open, for a process with several.
+pub fn control_node_of_fd(fd: std::os::fd::RawFd) -> Result<PathBuf, String> {
+    let target = crate::card_meter::target("self", fd).ok_or_else(|| format!("descriptor {fd} is not open"))?;
+    control_beside(&target).ok_or_else(|| format!("descriptor {fd} is {target}, not a card"))
+}
+
+/// The driver's number of the card of [`control_node`].
+pub fn card_number() -> Result<Option<u32>, String> {
+    Ok(control_node()?.and_then(|n| number_of(&n)))
+}
+
+/// The control node that the environment names: `node`, else that of the card with this `number`.
+fn name_of(node: Option<String>, number: Option<String>) -> Option<String> {
+    let node = node.filter(|n| !n.is_empty() && !n.starts_with("scan:"));
+    node.or_else(|| Some(format!("{NODES}/accel_controlD{}", number?.trim().parse::<u32>().ok()?)))
+}
+
+/// `/dev/accel/accel5` -> `/dev/accel/accel_controlD5`.
+fn control_beside(card: &str) -> Option<PathBuf> {
+    let digits = card.trim_start_matches(|c: char| !c.is_ascii_digit());
+    crate::card_meter::is_card(card).then(|| PathBuf::from(format!("{}_controlD{digits}", &card[..card.len() - digits.len()])))
+}
+
+fn number_of(control: &Path) -> Option<u32> {
+    control.file_name()?.to_str()?.rsplit_once("_controlD")?.1.parse().ok()
+}
+
+// TODO(rusty-bends-overhaul): a node is returned only if it is the open card's, or none is open and it is
+// the named one, or none is named and it is the only one; an open card that is not the named one is an error.
+fn node_of(mut open: Vec<String>, named: Option<&str>, nodes: &Path) -> Result<Option<PathBuf>, String> {
+    let named = named.map(PathBuf::from);
+    open.sort();
+    open.dedup();
+    match &open[..] {
+        [] => {}
+        [card] => {
+            let node = control_beside(card).ok_or_else(|| format!("{card} is not a card"))?;
+            let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            return match named {
+                Some(n) if real(&n) != real(&node) => Err(format!("this process has {card} open, but {} was named as its card", n.display())),
+                _ => Ok(Some(node)),
+            };
+        }
+        cards => return Err(format!("this process has {} cards open ({}), so a question must name its card", cards.len(), cards.join(", "))),
+    }
+    if named.is_some() {
+        return Ok(named);
+    }
+    let mut here: Vec<PathBuf> = std::fs::read_dir(nodes).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| number_of(p).is_some()).collect();
+    here.sort();
+    if here.len() > 1 {
+        let list = here.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ");
+        return Err(format!("this machine has {} cards ({list}): name the control node of the one to use in {CARD_CONTROL_ENV}", here.len()));
+    }
+    Ok(here.pop())
+}
 
 /// `_IOWR('d', 0x40, struct hl_info_args)` where `sizeof(struct hl_info_args) == 24`.
 const DRM_IOCTL_HL_INFO: c_ulong = 0xc018_6440;
@@ -120,11 +192,17 @@ impl HwMediaProbe {
     }
 }
 
-/// Non-exclusively queries `/dev/accel/accel_controlD0` for VDEC/rotator hardware masks.
+/// Non-exclusively queries this process's card ([`control_node`]) for its size and its VDEC/rotator masks.
 ///
-/// Returns `None` cleanly on hosts without an HPU device or driver.
-pub fn probe_hw_media() -> Option<HwMediaProbe> {
-    probe_hw_media_at(Path::new(ACCEL_CONTROL_PATH))
+/// Returns `Ok(None)` cleanly on hosts without an HPU device or driver, an error where it is not known
+/// which of several cards is meant.
+pub fn probe_hw_media() -> Result<Option<HwMediaProbe>, String> {
+    Ok(control_node()?.and_then(|n| probe_hw_media_at(&n)))
+}
+
+/// The HBM the driver states for this process's card, as [`probe_hw_media`].
+pub(crate) fn card_hbm() -> Result<Option<u64>, String> {
+    Ok(probe_hw_media()?.map(|p| p.dram_size_bytes).filter(|&n| n > 0))
 }
 
 /// One `DRM_IOCTL_HL_INFO` query of `op` on a control node, filling `out`. `None` when the node
@@ -157,11 +235,6 @@ pub struct DramUsage {
     /// HBM no process has allocated: the stated size less the driver's reserve and every
     /// allocation on the device.
     pub free_bytes: u64,
-}
-
-/// Reads [`DramUsage`] from `/dev/accel/accel_controlD0`; `None` without a device or driver.
-pub fn dram_usage() -> Option<DramUsage> {
-    dram_usage_at(Path::new(ACCEL_CONTROL_PATH))
 }
 
 /// Reads [`DramUsage`] from an accel control device path.
@@ -205,6 +278,103 @@ mod tests {
         assert!(probe_hw_media_at(Path::new("/nonexistent/accel_controlD999")).is_none());
     }
 
+    /// A made-up folder of the driver's nodes, with cards of these numbers.
+    fn nodes(name: &str, cards: &[u32]) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("gaudium-nodes-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for n in cards {
+            for node in [format!("accel{n}"), format!("accel_controlD{n}")] {
+                std::fs::write(d.join(node), "").unwrap();
+            }
+        }
+        d
+    }
+
+    #[test]
+    fn the_only_card_needs_no_name_and_several_do() {
+        let (none, one, other, three) = (nodes("none", &[]), nodes("one", &[0]), nodes("other", &[6]), nodes("three", &[0, 2, 11]));
+        assert_eq!(node_of(vec![], None, &none), Ok(None));
+        assert_eq!(node_of(vec![], None, &none.join("missing")), Ok(None));
+        assert_eq!(node_of(vec![], None, &one), Ok(Some(one.join("accel_controlD0"))));
+        assert_eq!(node_of(vec![], None, &other), Ok(Some(other.join("accel_controlD6"))));
+        let why = node_of(vec![], None, &three).unwrap_err();
+        assert!(why.contains("3 cards") && why.contains("accel_controlD11") && why.contains(CARD_CONTROL_ENV), "{why}");
+        let named = three.join("accel_controlD2");
+        assert_eq!(node_of(vec![], named.to_str(), &three), Ok(Some(named)));
+        for d in [none, one, other, three] {
+            std::fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_control_node_or_a_number_names_the_card() {
+        let name = |node: Option<&str>, number: Option<&str>| name_of(node.map(String::from), number.map(String::from));
+        for (number, n) in [("0", 0), ("6", 6), (" 4\n", 4)] {
+            assert_eq!(name(None, Some(number)), Some(format!("/dev/accel/accel_controlD{n}")));
+            assert_eq!(name(Some("scan:/tmp/x"), Some(number)), name(Some(""), Some(number)));
+            assert_eq!(name(Some("/dev/accel/accel_controlD3"), Some(number)).as_deref(), Some("/dev/accel/accel_controlD3"));
+        }
+        for number in [None, Some(""), Some("../accel1"), Some("-1")] {
+            assert_eq!(name(None, number), None, "{number:?} names no card, least of all card 0");
+        }
+    }
+
+    #[test]
+    fn the_open_card_is_asked_and_no_other() {
+        let three = nodes("open", &[0, 2, 11]);
+        let card = |n: u32| three.join(format!("accel{n}")).to_str().unwrap().to_string();
+        // (the names the driver gives, as /proc shows them)
+        let open = |n: u32| format!("/dev/accel/accel{n}");
+        let control = |n: u32| PathBuf::from(format!("/dev/accel/accel_controlD{n}"));
+        assert_eq!(node_of(vec![open(11)], None, &three), Ok(Some(control(11))));
+        assert_eq!(node_of(vec![open(2), open(2)], control(2).to_str(), &three), Ok(Some(control(2))), "one card through two descriptors");
+        let why = node_of(vec![open(0)], control(2).to_str(), &three).unwrap_err();
+        assert!(why.contains("accel0 open") && why.contains("accel_controlD2"), "{why}");
+        for named in [None, control(0).to_str()] {
+            assert!(node_of(vec![open(0), open(2)], named, &three).unwrap_err().contains("2 cards open"));
+        }
+        assert!(node_of(vec![card(2)], None, &three).is_err(), "a file elsewhere is no card");
+        assert_eq!((control_beside("/dev/hl3"), control_beside("/dev/accel/accel_controlD3")), (Some("/dev/hl_controlD3".into()), None));
+        assert_eq!((number_of(&control(11)), number_of(Path::new("/dev/accel/accel11"))), (Some(11), None));
+        std::fs::remove_dir_all(three).unwrap();
+    }
+
+    #[test]
+    fn a_descriptor_that_is_no_card_has_no_control_node() {
+        use std::os::fd::AsRawFd;
+        let f = std::fs::File::open("/dev/null").unwrap();
+        assert!(control_node_of_fd(f.as_raw_fd()).unwrap_err().contains("not a card"));
+        assert!(control_node_of_fd(-1).is_err());
+    }
+
+    /// Opens the cards that `GAUDIUM_TEST_CARDS` names (`/dev/accel/accel2,...`) one after the other in this
+    /// process. Needs those cards alone, so it runs only when asked for by name, inside a card job.
+    #[test]
+    #[ignore = "opens the cards named in GAUDIUM_TEST_CARDS"]
+    fn every_open_card_answers_for_itself() {
+        use std::os::fd::AsRawFd;
+        let names = std::env::var("GAUDIUM_TEST_CARDS").expect("GAUDIUM_TEST_CARDS");
+        let module = |node: &Path| {
+            // SAFETY: as in `probe_hw_media_at`.
+            let mut info: HlInfoHwIpInfo = unsafe { std::mem::zeroed() };
+            info_at(node, HL_INFO_HW_IP_INFO, &mut info).map(|()| info._module_id)
+        };
+        let mut open = Vec::new();
+        for name in names.split(',') {
+            let f = std::fs::OpenOptions::new().read(true).write(true).open(name).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let node = control_node_of_fd(f.as_raw_fd()).unwrap();
+            println!("{name}: {} module {:?} free {:?}, one card meant: {:?}", node.display(), module(&node), dram_usage_at(&node), control_node());
+            assert_eq!(control_beside(name), Some(node.clone()));
+            assert_eq!(control_node().is_ok(), open.is_empty(), "with several cards open none may be guessed");
+            open.push((f, module(&node).expect("the card's own node answers")));
+        }
+        let mut modules: Vec<u32> = open.iter().map(|o| o.1).collect();
+        modules.sort_unstable();
+        modules.dedup();
+        assert_eq!(modules.len(), open.len(), "each answer came from another card");
+    }
+
     #[test]
     fn mask_helpers_decode_active_engines_without_hardcoding_ten() {
         let probe = HwMediaProbe {
@@ -232,7 +402,8 @@ mod tests {
     #[test]
     fn dram_usage_reads_the_control_node_if_device_present() {
         assert!(dram_usage_at(Path::new("/nonexistent/accel_controlD999")).is_none());
-        if let (Some(u), Some(p)) = (dram_usage(), probe_hw_media()) {
+        let node = control_node().ok().flatten();
+        if let Some((u, p)) = node.and_then(|n| Some((dram_usage_at(&n)?, probe_hw_media_at(&n)?))) {
             println!("control node dram usage: free={} of {}", u.free_bytes, p.dram_size_bytes);
             assert!(u.free_bytes <= p.dram_size_bytes);
         }
@@ -240,7 +411,7 @@ mod tests {
 
     #[test]
     fn control_node_probe_succeeds_if_device_present() {
-        if let Some(p) = probe_hw_media() {
+        if let Ok(Some(p)) = probe_hw_media() {
             println!(
                 "control node probe: card={} devid=0x{:x} rev={} dec_mask=0x{:x} ({}) rot_mask=0x{:x} ({}) dram={}",
                 p.card_name,

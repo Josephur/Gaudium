@@ -8,9 +8,9 @@
 //! A load with a drafter makes several tokens a step ([`super::draft`]). Every row's token is
 //! picked the way a plain step picks it, so a request reads the same tokens with and without it.
 use super::engine::{admit, card_bytes, Admitted};
-use super::draft::Drafted;
+use super::draft::{Drafted, Maker};
 use super::image::Placed;
-use super::reuse::{disk, snapshots, INTERVAL};
+use super::reuse::{self, INTERVAL};
 use super::runtime::{report, Beside, Resident, Tapping};
 use crate::engine::direct_batch_pick::{take_rows, Block, HostRows, Lane, StepRows, Taken};
 use crate::engine::direct_batch_worker::{
@@ -26,7 +26,8 @@ use crate::engine::direct_prefix::{position_at, stop_row, Snapshots};
 use crate::engine::qwen4::direct::device::Lease;
 use crate::engine::qwen3::prefix_cache::{ImageId, Plan, PrefixStats};
 use crate::engine::gemma4::audio::{paired_runs, MediaKind, MediaRun};
-use crate::engine::gemma4::spec::G4Widths;
+use crate::engine::gemma4::spec::G4SpecCfg;
+use crate::engine::direct_handover::Handover;
 use crate::engine::insight::direct::link::Ask;
 use crate::engine::qwen3::spec::SpecStats;
 use crate::engine::{EngineConfig, GenEngine, GenParams, GenReport};
@@ -46,8 +47,8 @@ const PROFILE: WorkerProfile = WorkerProfile {
     dense_conversion: true,
 };
 
-/// A request's method in its report, plain and drafted.
-pub(super) const METHODS: [&str; 2] = ["k0", "assistant"];
+/// A request's method in its report: plain, and drafted with the size's own drafter, a block drafter or both.
+pub(super) const METHODS: [&str; 4] = ["k0", "assistant", "dflash2", "assistant+dflash2"];
 
 /// Starts a Gemma 4 Direct worker for `cfg`, on the staged NIC profile `nic` if one is given;
 /// `grant` is the routed server's card queue.
@@ -69,7 +70,7 @@ pub(crate) fn start_with_grant(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>
         cfg.vision_max_tokens = geo.max_tokens;
         geo.spec
     });
-    let features = Features { staged: nic, taps: ask, vision, audio, drafter: draft.map(|(own, _)| own.info()), lanes_taps: true, lanes_draft: true, lanes_media: true };
+    let features = Features { staged: nic, taps: ask, vision, audio, drafter: G4SpecCfg::info_of(draft.iter().map(|x| &x.0)), lanes_taps: true, lanes_draft: true, lanes_media: true };
     direct_batch_worker::start_featured(PROFILE, &cfg, h6, features, grant, |_, _| Ok((spec, report, total)))
 }
 
@@ -103,8 +104,10 @@ struct Server {
     kept: Snapshots,
     vision: Option<Vision>,
     audio: Option<Audio>,
-    /// The draft counts the load has programs for (empty: it does not draft).
-    widths: Vec<u64>,
+    /// The draft counts the load has programs for by drafter (empty: it does not draft), and the last
+    /// request that drafted, with the positions it ended at.
+    widths: Vec<(Maker, Vec<u64>)>,
+    drafting: Option<(Drafting, usize)>,
     /// The drafts of the last step.
     drafted: Vec<i32>,
     /// Initial steering start (fixed dose or `Mode::Auto` probe) sent ahead of the next request.
@@ -183,11 +186,20 @@ struct Reuse {
     drafting: Drafting,
 }
 
+/// Positions within which two requests' steps cost about the same.
+const NEAR: usize = 8192;
+
 /// A request's side of drafting.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Drafting {
-    /// How many tokens the next step drafts (`None`: the request drafts none).
-    policy: Option<G4Widths>,
+    /// Which of the drafters it may take makes the next drafts, and how many (`None`: the request drafts
+    /// none).
+    policy: Option<Handover>,
+    makers: Vec<Maker>,
+    /// The widths it may take of each.
+    own: Vec<Vec<u64>>,
+    /// The drafter of the last step, among those.
+    last: usize,
     stats: SpecStats,
     /// The row of the last step that chose the last token: the next drafts start from its state.
     state: u32,
@@ -208,8 +220,9 @@ fn decode(r: &mut Resident, lane: &mut Lane<u32, Reuse>, lease: &Lease) -> Reply
     let left = lane.params.max_new.saturating_sub(made as u64);
     let own = &mut lane.auxiliary.drafting;
     // A forced token and the last one of a reply are no draft's to guess.
-    let k = own.policy.as_ref().filter(|_| !forced && left > 1).and_then(|p| r.draft_room(None, pos, p.choose() as u32));
-    let Some(k) = k else {
+    let ask = own.policy.as_ref().filter(|_| !forced && left > 1).map(Handover::choose);
+    let made = ask.and_then(|(i, k)| Some((i, own.makers[i], r.draft_room(None, pos, own.makers[i], k as u32)?)));
+    let Some((i, maker, k)) = made else {
         if !own.on_card {
             r.set_token(last).map_err(|e| format!("write token: {e}"))?;
         }
@@ -217,19 +230,36 @@ fn decode(r: &mut Resident, lane: &mut Lane<u32, Reuse>, lease: &Lease) -> Reply
         return Ok(None);
     };
     let started = Instant::now();
-    let out = r.speculate(None, pos, last, own.state, k, lease).map_err(failed)?;
+    let out = r.speculate(None, pos, last, own.state, maker, k, lease).map_err(failed)?;
+    own.last = i;
     own.took_ms = started.elapsed().as_secs_f64() * 1e3;
     Ok(Some(out))
 }
 
 impl Server {
+    /// The draft counts of every drafter, widest first, each once.
+    fn all_widths(&self) -> Vec<u64> {
+        let mut all: Vec<u64> = self.widths.iter().flat_map(|x| x.1.iter().copied()).collect();
+        all.sort_unstable_by(|a, b| b.cmp(a));
+        all.dedup();
+        all
+    }
+
     /// Ends the request: its report, with what it took over from an earlier prompt.
     fn finish(&mut self, lane: Lane<u32, Reuse>, eos: bool, cancelled: bool) -> Reply<GenReport> {
         self.resident.tap_end().map_err(|e| format!("Direct taps: {e}"))?;
         self.owner.retire(0);
         let (resume, common) = (lane.auxiliary.plan.resume, lane.auxiliary.plan.lcp);
         let drafting = &lane.auxiliary.drafting;
-        let method = METHODS[usize::from(drafting.policy.is_some())];
+        let method = match &drafting.makers[..] {
+            [] => METHODS[0],
+            [Maker::Own] => METHODS[1],
+            [Maker::Block] => METHODS[2],
+            _ => METHODS[3],
+        };
+        if drafting.policy.is_some() {
+            self.drafting = Some((drafting.clone(), lane.pos));
+        }
         let ((drafted, accepted), per_pos) = (drafting.stats.drafts(), drafting.stats.accept_per_pos());
         let mut r = lane.finish(method, eos, cancelled);
         (r.drafted, r.draft_accepted, r.accept_per_pos) = (drafted, accepted, per_pos);
@@ -362,7 +392,7 @@ impl LaneServer for Server {
     }
 
     fn draft_widths(&self) -> Option<Vec<u64>> {
-        Some(self.widths.clone())
+        Some(self.all_widths())
     }
 
     fn prefix_stats(&self) -> Option<PrefixStats> {
@@ -470,7 +500,7 @@ impl LaneServer for Server {
                 let prompt = check_request(&a.prompt, &a.params, self.ctx, self.vocab)?;
                 let runs = paired_runs(&a.prompt, &pads.0, pads.1, &sizes.0, &sizes.1)?;
                 let ids = in_order(&runs, image_ids(&images, &spans(&runs, MediaKind::Image)), clip_ids(&clips, &spans(&runs, MediaKind::Audio)))?;
-                Ok::<_, String>((prompt, runs, ids, request_widths(&self.widths, &a.params)?))
+                Ok::<_, String>((prompt, runs, ids, request_widths(&self.all_widths(), &a.params)?))
             };
             let (prompt, runs, mut ids, widths) = match read() {
                 Ok(read) => read,
@@ -498,8 +528,13 @@ impl LaneServer for Server {
             // The family's draw (`gemma4::draw_params`), on every backend.
             (params.coupled, params.draft_trunc) = (true, true);
             let kmax = widths.iter().max().map_or(0, |&k| k as usize);
-            let policy = (kmax > 0).then(|| G4Widths::new(&widths));
-            let drafting = Drafting { policy, stats: SpecStats::of_width(kmax), ..Default::default() };
+            let (makers, own): (Vec<_>, Vec<_>) = self.widths.iter().map(|(m, ks)| (*m, ks.iter().copied().filter(|k| widths.contains(k)).collect::<Vec<_>>())).filter(|x| !x.1.is_empty()).unzip();
+            // (a request that drafts as the last one did begins with what that one learned)
+            let last = self.drafting.as_ref().filter(|(d, _)| d.makers == makers && d.own == own);
+            let behind = last.and_then(|(d, pos)| Some(d.policy.as_ref()?.next(pos.abs_diff(prompt.len()) < NEAR)));
+            let drafters: Vec<_> = makers.iter().zip(&own).map(|(m, ks)| (ks.as_slice(), *m == Maker::Block)).collect();
+            let policy = behind.or_else(|| (!drafters.is_empty()).then(|| Handover::new(&drafters)));
+            let drafting = Drafting { policy, makers, own, stats: SpecStats::of_width(kmax), ..Default::default() };
             self.owner.admit(0, prompt.len());
             let (started, lease) = (Instant::now(), &self.owner.lease);
             let r = &mut self.resident;
@@ -624,7 +659,7 @@ impl LaneServer for Server {
             let (k, accepted) = (drafts.len(), tokens.len() - 1);
             own.stats.verified_launch(k, accepted);
             if let Some(policy) = &mut own.policy {
-                policy.observe(k as u64, accepted, Some(own.took_ms));
+                policy.observe(own.last, k as u64, accepted, own.took_ms);
             }
             let rows = tokens.len() as u32;
             r.committed(at as u32, k as u32 + 1, rows).map_err(|e| format!("Direct taps: {e}"))?;
@@ -656,7 +691,7 @@ pub(super) fn open_resident(cfg: &EngineConfig, h6: &Path, parent: Option<u32>) 
     let plan = adm.taps.take();
     let tapping = profile.as_deref().map(|profile| Tapping { profile, plan });
     let images = adm.images.as_ref().map(|(geo, z)| (geo.d, *z));
-    let draft = adm.draft.as_ref().map(|(own, sizes)| (own, sizes.clone()));
+    let draft = adm.draft.iter().map(|(own, sizes)| (own, sizes.clone())).collect();
     let beside = Beside { bytes: adm.beside_bytes(), tapping, images, tower: adm.tower.clone(), hearing: adm.hearing.clone(), draft, fp8: adm.fp8.as_ref(), suppress: adm.suppress.clone(), steer: adm.steer.take(), lanes: adm.kept.lanes.map(|l| (l.0, l.1)) };
     let opened = Resident::open(&adm.spec, &adm.d, &cfg.model_dir, &cfg.kernels_dir, h6, adm.ctx, beside, &owner.live, &owner.lease);
     let resident = opened.map_err(|e| {
@@ -681,18 +716,15 @@ pub(super) fn open_resident(cfg: &EngineConfig, h6: &Path, parent: Option<u32>) 
 impl BatchLaneServer for Server {
     fn open_with_parent(cfg: &EngineConfig, h6: &Path, _lanes: u32, parent: Option<u32>) -> Reply<Self> {
         let (adm, owner, mut resident) = open_resident(cfg, h6, parent)?;
-        let kept = match snapshots(&mut resident, &adm.kept, &|| owner.lease.before_program()) {
+        let areas = [resident.hbm];
+        let made = reuse::state_of(&resident.layout).map_err(Into::into).and_then(|state| {
+            let disk = state.disk(cfg.prompt_store.as_ref(), &reuse::key(cfg, adm.spec.fp8_weights, &resident.layout), &areas, adm.kept.slots)?;
+            state.open(&mut resident.session, &areas, adm.kept.slots, adm.kept.park, disk, &|| owner.lease.before_program())
+        });
+        let kept = match made {
             Ok(kept) => kept,
             Err(e) => {
                 let why = direct_owner::load_failed(settled(format!("Gemma 4 Direct prompt reuse: {e}"), &mut resident.session), resident.close());
-                owner.live.set_phase("idle", "Gemma 4 Direct load failed");
-                return Err(why);
-            }
-        };
-        let kept = match disk(&resident, cfg, adm.spec.fp8_weights, &adm.kept).and_then(|disk| kept.with_disk(disk)) {
-            Ok(kept) => kept,
-            Err(e) => {
-                let why = direct_owner::load_failed(settled(format!("Gemma 4 Direct saved prompts: {e}"), &mut resident.session), resident.close());
                 owner.live.set_phase("idle", "Gemma 4 Direct load failed");
                 return Err(why);
             }
@@ -706,9 +738,9 @@ impl BatchLaneServer for Server {
             next: Vec::new(),
             report: None,
         });
-        let widths = resident.progs.as_ref().map_or_else(Vec::new, |p| p.steps.drafts());
+        let widths = resident.progs.as_ref().map_or_else(Vec::new, |p| Maker::ALL.map(|m| (m, p.steps.drafts(m))).into_iter().filter(|x| !x.1.is_empty()).collect());
         let audio = adm.audio.map(|input| Audio { input, encoded: Kept::default(), next: Vec::new(), last: Vec::new() });
-        Ok(Self { resident, owner, eos: adm.eos, ctx, vocab, lane: None, kept, vision, audio, widths, drafted: Vec::new(), steer_next: crate::engine::direct_steer::SteerStart::Fixed(0.0), steer_auto_probe: None })
+        Ok(Self { resident, owner, eos: adm.eos, ctx, vocab, lane: None, kept, vision, audio, widths, drafting: None, drafted: Vec::new(), steer_next: crate::engine::direct_steer::SteerStart::Fixed(0.0), steer_auto_probe: None })
     }
 
     fn close(self, _: Left) -> Reply<()> {

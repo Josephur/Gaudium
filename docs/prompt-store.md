@@ -53,7 +53,8 @@ of lanes from two on, or into one lane, but not from one of these to the other.
 
 The load keeps a prompt position on the card for it (`--prefix-cache`); a context that leaves no
 room for one runs without saved prompts, and the log says so. Any other engine refuses the options when it is served alone; beside other
-models it is served without them, and `/props` lists them as off. The file format is shared code, so other Direct engines can use it.
+models it is served without them, and `/props` lists them as off. The file format is shared code,
+and a new model family gets its files from the description of its state ([a new model family](prefix-park.md#a-new-model-family)).
 
 ## When a prompt is saved
 
@@ -89,6 +90,12 @@ measures how fast it reads prompts, and how fast the drive gives the file at tha
   on without them until they come. A load that ends waits up to 30 seconds for a file it is still writing.
   A program that ends behind its reply (`--prompt`) gives a prompt up once the drive has taken nothing of it for
   30 seconds, says so in the log, and closes the card.
+
+- No reply and no step waits for a file that is written: a thread of its own writes it, from copies in host
+  memory. With one lane and no such copy the card gives its rows only while no request waits. A server gives a
+  file up when the drive, after 10 seconds of writing, is so slow that the whole file would need more than
+  2 minutes; the log says how fast it is, and that prompt is not tried again. `--prompt` writes its file
+  however long that takes.
 
 - The directory is checked before the card is opened. A drive that does not answer for 30 seconds then refuses the
   load, with a message that names the directory.

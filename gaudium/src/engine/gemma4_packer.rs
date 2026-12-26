@@ -128,8 +128,14 @@ impl<'a> Gemma4Packer<'a> {
         self.patched.is_some_and(|p| p.contains_key(name))
     }
 
-    fn raw(&self, source: &Source, strict: bool) -> Result<&'a [u8], String> {
+    /// The bytes of a weight in BF16 and in the checkpoint's order. `strict`: the file's own ones, for
+    /// a weight that is changed before it is used.
+    // TODO(rusty-bends-overhaul): bytes made from FP8 codes are never handed to a patch.
+    fn raw(&self, source: &Source, strict: bool) -> Result<Cow<'a, [u8]>, String> {
         let (full, t) = self.tensor_ref(&source.suffix)?;
+        if let (false, "F8_E4M3", &[rows, cols]) = (strict, t.dtype.as_str(), &source.shape[..]) {
+            return crate::engine::fp8_pack::matrix_bf16(self.store, &full, [rows, cols]);
+        }
         let count = source.shape.iter().try_fold(2u64, |n, x| n.checked_mul(*x));
         if t.dtype != "BF16"
             || count != Some(t.nbytes as u64)
@@ -147,7 +153,18 @@ impl<'a> Gemma4Packer<'a> {
         if raw.len() != t.nbytes {
             return Err(format!("weight '{full}' has truncated data"));
         }
-        Ok(raw)
+        Ok(Cow::Borrowed(raw))
+    }
+
+    /// Refuses an FP8 checkpoint with a matrix this packer cannot read. Reads no weight.
+    // TODO(rusty-bends-overhaul): every matrix of a layer that a load packs is one of these.
+    pub(crate) fn check_matrices(&self) -> Result<(), String> {
+        const MATRICES: [&str; 9] = ["W_qg", "W_k", "W_v", "W_o", "W_gate", "W_up", "W_down", "W_pg", "W_pp"];
+        let layers = (0..self.dims.n_layers).flat_map(|l| MATRICES.map(|m| format!("L{l}_{m}")));
+        // (a layer without one of them has no source for it)
+        let sources = layers.chain(["W_plm".into()]).filter_map(|name| self.source(&name).ok());
+        let all = sources.filter_map(|s| Some((format!("{}{}", self.spec.text_prefix, s.suffix), <[u64; 2]>::try_from(s.shape).ok()?)));
+        crate::engine::fp8_pack::check_matrices(self.store, all)
     }
 
     // TODO(rusty-bends-overhaul): each expanded selector resolves to exactly one planned
@@ -226,7 +243,7 @@ impl<'a> Gemma4Packer<'a> {
             return Ok(Cow::Owned(bf16_scalar(x)));
         }
         let source = self.source(name)?;
-        source.pack(Cow::Borrowed(self.raw(&source, false)?))
+        source.pack(self.raw(&source, false)?)
     }
 
     /// Asks the kernel to read the checkpoint bytes of `name` now, for a later [`pack_weight`]
@@ -234,7 +251,8 @@ impl<'a> Gemma4Packer<'a> {
     ///
     /// [`pack_weight`]: Self::pack_weight
     pub fn read_ahead(&self, name: &str) {
-        if let Ok(raw) = self.source(name).and_then(|s| self.raw(&s, false)) {
+        let mapped = |s: Source| self.raw_bytes(&format!("{}{}", self.spec.text_prefix, s.suffix));
+        if let Ok(raw) = self.source(name).and_then(mapped) {
             crate::safetensors::advise_willneed(raw);
         }
     }
@@ -457,6 +475,43 @@ mod tests {
         assert_eq!(original, codes(&again));
         assert_eq!(again.stats().from_cache, 1);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A published FP8 file gives the matrices of a BF16 file of the same values, in the order of the
+    /// lanes, and is no source of a patch, whose edits are of the file's own numbers.
+    #[test]
+    fn an_fp8_checkpoint_packs_as_its_values() {
+        use crate::engine::gemma4::{tests::e2b, G4NormMode};
+        let spec = e2b();
+        let dims = G4Dims::from_spec(&spec, 64, G4NormMode::Row).unwrap();
+        let [rows, cols] = [dims.nh * dims.s_dh, dims.hid];
+        let n = rows * cols;
+        let base = std::env::temp_dir().join(format!("g4-fp8-file-{}", std::process::id()));
+        let tensor = format!("{}layers.0.self_attn.q_proj.weight", spec.text_prefix);
+        let write = |kind: &str, header: String, data: Vec<u8>| {
+            let dir = base.join(kind);
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = [&(header.len() as u64).to_le_bytes()[..], header.as_bytes(), &data].concat();
+            std::fs::write(dir.join("model.safetensors"), file).unwrap();
+            SafetensorsStore::open(&dir).unwrap()
+        };
+        // (codes of 1.0 to 1.875 and a scale of 0.5 a row, so that BF16 holds every value)
+        let code = |i: u64| 0x38 | (i / 3 % 8) as u8;
+        let codes = (0..n).map(code).chain((0..rows).flat_map(|_| 0x3F00u16.to_le_bytes())).collect();
+        let fp8 = write("fp8", format!(
+            r#"{{"{tensor}":{{"dtype":"F8_E4M3","shape":[{rows},{cols}],"data_offsets":[0,{n}]}},"{tensor}_scale":{{"dtype":"BF16","shape":[{rows},1],"data_offsets":[{n},{}]}}}}"#,
+            n + 2 * rows
+        ), codes);
+        let values = (0..n).flat_map(|i| crate::fp8::f32_to_bf16_rne(crate::fp8::e4m3_to_f32(code(i)) * 0.5).to_le_bytes()).collect();
+        let bf16 = write("bf16", format!(r#"{{"{tensor}":{{"dtype":"BF16","shape":[{rows},{cols}],"data_offsets":[0,{}]}}}}"#, 2 * n), values);
+        let packer = |store| Gemma4Packer::new(store, &spec, &dims);
+        assert_eq!(packer(&fp8).pack_weight("L0_W_qg").unwrap(), packer(&bf16).pack_weight("L0_W_qg").unwrap());
+        packer(&fp8).read_ahead("L0_W_qg");
+        let source = packer(&fp8).source("L0_W_qg").unwrap();
+        assert!(packer(&fp8).raw(&source, true).unwrap_err().contains("F8_E4M3"));
+        // the other matrices of the layer are missing
+        assert!(packer(&fp8).check_matrices().unwrap_err().contains("missing"));
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

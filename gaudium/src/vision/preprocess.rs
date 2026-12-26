@@ -314,49 +314,192 @@ fn clip8(v: i32) -> u8 {
 /// Antialiased bicubic resize of RGB8 (`a = -0.5`, the kernel support widened by the downscale
 /// factor). A dimension whose size does not change is not resampled.
 pub fn resize_rgb(src: &[u8], w: usize, h: usize, ow: usize, oh: usize) -> Vec<u8> {
-    debug_assert_eq!(src.len(), w * h * 3);
-    let mut cur = src.to_vec();
-    let mut cw = w;
-    if ow != w {
-        let ax = make_weights(w, ow);
-        let init = 1i32 << (ax.precision - 1);
-        let mut nx = vec![0u8; h * ow * 3];
-        for y in 0..h {
-            let row = &cur[y * cw * 3..(y + 1) * cw * 3];
-            for x in 0..ow {
-                let k = &ax.w[x * ax.ksize..x * ax.ksize + ax.n[x]];
-                let base = ax.lo[x] * 3;
-                for c in 0..3 {
-                    let mut s = init;
-                    for (j, &kj) in k.iter().enumerate() {
-                        s += i32::from(row[base + j * 3 + c]) * i32::from(kj);
-                    }
-                    nx[(y * ow + x) * 3 + c] = clip8(s >> ax.precision);
-                }
-            }
-        }
-        cur = nx;
-        cw = ow;
+    let across = (ow != w).then(|| resize_across(src, w, h, &make_weights(w, ow)));
+    if oh == h {
+        return across.unwrap_or_else(|| src.to_vec());
     }
-    if oh != h {
-        let ax = make_weights(h, oh);
-        let init = 1i32 << (ax.precision - 1);
-        let mut ny = vec![0u8; oh * cw * 3];
-        for y in 0..oh {
-            let k = &ax.w[y * ax.ksize..y * ax.ksize + ax.n[y]];
-            for x in 0..cw {
-                for c in 0..3 {
-                    let mut s = init;
-                    for (j, &kj) in k.iter().enumerate() {
-                        s += i32::from(cur[((ax.lo[y] + j) * cw + x) * 3 + c]) * i32::from(kj);
-                    }
-                    ny[(y * cw + x) * 3 + c] = clip8(s >> ax.precision);
-                }
-            }
-        }
-        cur = ny;
+    resize_down(across.as_deref().unwrap_or(src), 3 * ow, h, &make_weights(h, oh))
+}
+
+/// Whether the processor takes the passes written for AVX2. They compute the same sums of whole
+/// numbers as the plain ones, several at a time.
+#[cfg(target_arch = "x86_64")]
+fn fast() -> bool {
+    std::arch::is_x86_feature_detected!("avx2")
+}
+
+/// Resamples every row of `h` rows of `w` pixels.
+fn resize_across(src: &[u8], w: usize, h: usize, ax: &AxisWeights) -> Vec<u8> {
+    assert_eq!(src.len(), w * h * 3);
+    let mut out = vec![0u8; h * ax.lo.len() * 3];
+    if out.is_empty() {
+        return out;
     }
-    cur
+    #[cfg(target_arch = "x86_64")]
+    if fast() {
+        let quads = Quads::of(ax, w);
+        // (the last rows are read from a copy with room behind it)
+        let mut end = vec![0u8; w * 3 + Quads::BEHIND];
+        for (y, out) in out.chunks_exact_mut(ax.lo.len() * 3).enumerate() {
+            let row = src.get(y * w * 3..(y + 1) * w * 3 + Quads::BEHIND).unwrap_or_else(|| {
+                end[..w * 3].copy_from_slice(&src[y * w * 3..(y + 1) * w * 3]);
+                &end
+            });
+            // SAFETY: the processor has AVX2.
+            unsafe { quads.row(row, out) };
+        }
+        return out;
+    }
+    for (row, out) in src.chunks_exact(w * 3).zip(out.chunks_exact_mut(ax.lo.len() * 3)) {
+        row_across(row, ax, out);
+    }
+    out
+}
+
+fn row_across(row: &[u8], ax: &AxisWeights, out: &mut [u8]) {
+    for (x, px) in out.chunks_exact_mut(3).enumerate() {
+        let k = &ax.w[x * ax.ksize..][..ax.n[x]];
+        for (c, v) in px.iter_mut().enumerate() {
+            let from = row[ax.lo[x] * 3 + c..].iter().step_by(3);
+            let sum: i32 = from.zip(k).map(|(&p, &k)| i32::from(p) * i32::from(k)).sum();
+            *v = clip8((sum + (1 << (ax.precision - 1))) >> ax.precision);
+        }
+    }
+}
+
+/// Resamples every column of `h` rows of `len` bytes.
+fn resize_down(src: &[u8], len: usize, h: usize, ax: &AxisWeights) -> Vec<u8> {
+    assert_eq!(src.len(), len * h);
+    let mut out = vec![0u8; ax.lo.len() * len];
+    if len == 0 {
+        return out;
+    }
+    for (y, out) in out.chunks_exact_mut(len).enumerate() {
+        let k = &ax.w[y * ax.ksize..][..ax.n[y]];
+        let rows = &src[ax.lo[y] * len..][..k.len() * len];
+        #[cfg(target_arch = "x86_64")]
+        if fast() {
+            // SAFETY: the processor has AVX2.
+            unsafe { column_avx2(rows, k, ax.precision, out) };
+            continue;
+        }
+        column(rows, k, ax.precision, 0, out);
+    }
+    out
+}
+
+/// `out` is the bytes from `from` on of the weighted sum of `k.len()` rows.
+fn column(rows: &[u8], k: &[i16], precision: u32, from: usize, out: &mut [u8]) {
+    let len = rows.len() / k.len().max(1);
+    for (i, v) in out.iter_mut().enumerate() {
+        let sum: i32 = k.iter().enumerate().map(|(j, &k)| i32::from(rows[j * len + from + i]) * i32::from(k)).sum();
+        *v = clip8((sum + (1 << (precision - 1))) >> precision);
+    }
+}
+
+/// [`column`] for a whole row, 16 bytes and two rows at a time.
+// TODO(rusty-bends-overhaul): every load and store lies inside `rows` and `out`, and the sums are those of `column`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn column_avx2(rows: &[u8], k: &[i16], precision: u32, out: &mut [u8]) {
+    use std::arch::x86_64::*;
+    let len = out.len();
+    assert_eq!(rows.len(), k.len() * len);
+    let whole = len / 16 * 16;
+    let shift = _mm_cvtsi32_si128(precision as i32);
+    for at in (0..whole).step_by(16) {
+        let mut sums = [_mm256_set1_epi32(1 << (precision - 1)); 2];
+        for (j, k) in k.chunks(2).enumerate() {
+            let [k0, k1] = [k[0], k.get(1).copied().unwrap_or(0)].map(|k| i32::from(k as u16));
+            // SAFETY: at + 16 <= len, and the rows 2 j and 2 j + 1 (where it is used) are in `rows`.
+            let (a, b) = unsafe {
+                let a = rows.as_ptr().add(2 * j * len + at);
+                let b = if k.len() == 2 { a.add(len) } else { a };
+                (_mm_loadu_si128(a.cast()), _mm_loadu_si128(b.cast()))
+            };
+            let k = _mm256_set1_epi32(k1 << 16 | k0);
+            let low = _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(a, b));
+            let high = _mm256_cvtepu8_epi16(_mm_unpackhi_epi8(a, b));
+            sums[0] = _mm256_add_epi32(sums[0], _mm256_madd_epi16(low, k));
+            sums[1] = _mm256_add_epi32(sums[1], _mm256_madd_epi16(high, k));
+        }
+        let [low, high] = sums.map(|s| _mm256_sra_epi32(s, shift));
+        let words = _mm256_permute4x64_epi64::<0xd8>(_mm256_packs_epi32(low, high));
+        let bytes = _mm_packus_epi16(_mm256_castsi256_si128(words), _mm256_extracti128_si256::<1>(words));
+        // SAFETY: at + 16 <= len.
+        unsafe { _mm_storeu_si128(out.as_mut_ptr().add(at).cast(), bytes) };
+    }
+    column(rows, k, precision, whole, &mut out[whole..]);
+}
+
+/// The weights of a row in whole groups of four pixels; the ones added are zero.
+#[cfg(target_arch = "x86_64")]
+struct Quads {
+    /// First byte of each window.
+    lo: Vec<usize>,
+    w: Vec<[i16; 4]>,
+    /// Groups of each window.
+    each: usize,
+    precision: u32,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Quads {
+    /// Bytes behind a row that `row` may read: a group reads 16 bytes from a pixel of the row on.
+    const BEHIND: usize = 16;
+
+    fn of(ax: &AxisWeights, width: usize) -> Self {
+        // TODO(rusty-bends-overhaul): every group begins at a pixel of the row, or is dropped here as empty.
+        let each = ax.n.iter().max().map_or(0, |n| n.div_ceil(4));
+        let mut w = vec![[0i16; 4]; ax.lo.len() * each];
+        let mut lo = Vec::with_capacity(ax.lo.len());
+        for x in 0..ax.lo.len() {
+            // a window near the end of the row begins earlier, so that its groups stay on the row
+            let first = ax.lo[x].min(width.saturating_sub(4 * each));
+            for (j, &k) in ax.w[x * ax.ksize..][..ax.n[x]].iter().enumerate() {
+                let at = ax.lo[x] - first + j;
+                w[x * each + at / 4][at % 4] = k;
+            }
+            lo.push(3 * first);
+        }
+        Self { lo, w, each, precision: ax.precision }
+    }
+
+    /// `row_across` for a row with [`Self::BEHIND`] bytes behind it.
+    // TODO(rusty-bends-overhaul): every load lies inside `row`, and the sums are those of `row_across`.
+    #[target_feature(enable = "avx2")]
+    unsafe fn row(&self, row: &[u8], out: &mut [u8]) {
+        use std::arch::x86_64::*;
+        const Z: i8 = -1;
+        let pairs = _mm256_setr_epi8(
+            0, Z, 3, Z, 1, Z, 4, Z, 2, Z, 5, Z, Z, Z, Z, Z, //
+            6, Z, 9, Z, 7, Z, 10, Z, 8, Z, 11, Z, Z, Z, Z, Z,
+        );
+        let spread = _mm256_setr_epi8(
+            0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, //
+            4, 5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7,
+        );
+        let shift = _mm_cvtsi32_si128(self.precision as i32);
+        let half = _mm_set1_epi32(1 << (self.precision - 1));
+        for ((px, &lo), k) in out.chunks_exact_mut(3).zip(&self.lo).zip(self.w.chunks_exact(self.each)) {
+            let from = &row[lo..];
+            assert!(from.len() >= 12 * self.each + 4);
+            let mut sum = _mm256_setzero_si256();
+            for (j, k) in k.iter().enumerate() {
+                // SAFETY: 12 j + 16 <= 12 each + 4 <= the bytes of `from`; a group of weights is 8 bytes.
+                let (four, k) = unsafe {
+                    (_mm_loadu_si128(from.as_ptr().add(12 * j).cast()), _mm_loadl_epi64(k.as_ptr().cast()))
+                };
+                let four = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(four), pairs);
+                let k = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(k), spread);
+                sum = _mm256_add_epi32(sum, _mm256_madd_epi16(four, k));
+            }
+            let sum = _mm_add_epi32(_mm256_castsi256_si128(sum), _mm256_extracti128_si256::<1>(sum));
+            let sum = _mm_sra_epi32(_mm_add_epi32(sum, half), shift);
+            let bytes = _mm_packus_epi16(_mm_packs_epi32(sum, sum), sum);
+            px.copy_from_slice(&_mm_cvtsi128_si32(bytes).to_le_bytes()[..3]);
+        }
+    }
 }
 
 /// One image ready for the vision tower.
@@ -812,6 +955,42 @@ mod tests {
         );
         // both temporal frames of a channel hold the same pixels
         assert_eq!(rows[0..256], rows[256..512]);
+    }
+
+    /// The passes for AVX2 and the plain ones give the same bytes, at every size, at both ends of
+    /// a row and with the largest swings a picture can hold.
+    #[test]
+    fn wide_resize_passes_give_the_bytes_of_the_plain_ones() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let sizes = [1, 2, 3, 4, 5, 7, 8, 13, 16, 17, 31, 48, 65, 97, 160];
+        for round in 0..400 {
+            let [w, h, ow, oh] = [(); 4].map(|()| sizes[next() as usize % sizes.len()]);
+            let src: Vec<u8> = (0..w * h * 3)
+                .map(|_| match round % 3 {
+                    0 => next() as u8,
+                    1 => (next() & 1) as u8 * 255,
+                    _ => 255,
+                })
+                .collect();
+            let (ax, down) = (make_weights(w, ow), make_weights(h, oh));
+            let mut across = vec![0u8; ow * h * 3];
+            for (row, out) in src.chunks_exact(3 * w).zip(across.chunks_exact_mut(3 * ow)) {
+                row_across(row, &ax, out);
+            }
+            assert!(resize_across(&src, w, h, &ax) == across, "{w}x{h} to {ow} pixels a row");
+            let mut both = vec![0u8; ow * oh * 3];
+            for (y, out) in both.chunks_exact_mut(3 * ow).enumerate() {
+                let k = &down.w[y * down.ksize..][..down.n[y]];
+                column(&across[down.lo[y] * 3 * ow..][..k.len() * 3 * ow], k, down.precision, 0, out);
+            }
+            assert!(resize_down(&across, 3 * ow, h, &down) == both, "{ow}x{h} to {oh} rows");
+        }
     }
 
     #[test]
