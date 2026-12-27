@@ -826,11 +826,7 @@ fn glimmer_output_selection_survives_planning_aliases_and_restart() {
                 let c = Choice { weights, cache, drafter, draft_fp8, head_fp8: true };
                 for name in [id, "formats-glimmer-4"] {
                     let planned = formats::admit(&site.cfg, name, &c, None);
-                    if name != id && weights == Weights::Lbf16 {
-                        assert!(planned.is_err());
-                    } else {
-                        assert_eq!(planned.unwrap().choice, c);
-                    }
+                    assert_eq!(planned.unwrap().choice, c);
                 }
             }
         }
@@ -843,8 +839,14 @@ fn glimmer_output_selection_survives_planning_aliases_and_restart() {
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn glimmer_lbf16_cache_choices_round_trip_with_both_drafters() {
+    for id in ["formats-glimmer-1", "formats-glimmer-4"] {
+        glimmer_packed_choices(id);
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn glimmer_packed_choices(id: &str) {
     let site = site();
-    let id = "formats-glimmer-1";
     let flash = Drafter::File(site.dir.join("glimmer-dflash2"));
     let selected = Choice { head_fp8: false, weights: Weights::Lbf16, cache: Cache::Fp8, drafter: flash.clone(), draft_fp8: Some(false) };
     let s = screen(&site.cfg, id, &format!(r#"{{"formats":{}}}"#, formats::json_of(&selected)));

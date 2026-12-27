@@ -8,7 +8,7 @@ use super::{
     batch::dyn_prog,
     catalog::Slots,
     layout::{Kept, ModelLayout, Retain, DECODE_QUAD_SLOTS, PF_PAGES, PF_SWA_FUSED},
-    runtime::{INPLACE_CHUNKS, build_block_embed_nodes, prepare_decode_chunk_dag, prepare_decode_end, prepare_decode_group, prepare_decode_plan, DecodePlan, StepViews, MG_GRID},
+    runtime::{INPLACE_CHUNKS, build_block_embed_nodes, prepare_decode_chunk_dag, prepare_decode_end, decode_parts, prepare_decode_part, prepare_decode_plan_with, Lbf16Ctx, PackedStep, DecodePlan, StepViews, MG_GRID},
     spec::{asked, chosen, prepare_block, prepare_context, tables, Context, DraftHead, DraftViews},
     fusion::WIDTH, sample,
     Result, DG_FC_IN, DG_KP, HIDDEN, N_LAYERS, ROWS, VOCAB, VOCAB_PAD,
@@ -242,10 +242,25 @@ impl JointLayout {
         for l in std::iter::once(&mut self.all).chain(&mut self.lanes) {
             (l.pages.decode_scores, l.pages.decode_probs) = (pages.decode_scores, pages.decode_probs);
         }
-        self.own.iter_mut().for_each(|l| l.pages = *pages);
+        // TODO(rusty-bends-overhaul): bind the relocated banks, never the HBM placeholders
+        // cloned before SRAM placement. A wide step and a prompt never run together.
+        self.all.lbf16 = one.lbf16;
+        for own in &mut self.own {
+            own.pages = *pages;
+            own.lbf16 = one.lbf16;
+        }
         for (i, l) in self.lanes.iter_mut().enumerate() {
             let turn = i % LANES_PER_CHUNK;
             (l.pages.decode_ao_part[0], l.pages.decode_stats[0]) = (pages.decode_ao_part[turn], pages.decode_stats[turn]);
+            if one.lbf16.is_some() {
+                // Packed programs drain after each window layer. Only slot zero is live.
+                // TODO(rusty-bends-overhaul): disjoint lane slices of the idle 512-row prompt
+                // sums leave both SRAM decompression banks and the score slots untouched.
+                let slice = |whole: Span, one: Span| whole.subspan(i as u64 * one.bytes(), one.bytes());
+                l.pages.decode_swa_part[0] = slice(pages.pf_swa_part[0], pages.decode_swa_part[0])?;
+                l.pages.decode_swa_stats[0] = slice(pages.pf_swa_stats[0], pages.decode_swa_stats[0])?;
+                continue;
+            }
             for s in l.pages.decode_swa_part.iter_mut().chain(&mut l.pages.decode_swa_stats) {
                 *s = take(s.bytes())?;
             }
@@ -296,6 +311,7 @@ impl JointLayout {
 
 /// What the programs are prepared with.
 pub(super) struct Making<'a, 'k> {
+    pub(super) packed: Option<&'a Lbf16Ctx<'k>>,
     pub(super) bound: &'a super::abi::Bound<'k>,
     pub(super) rows: &'a RowPageKernels<'k>,
     pub(super) select: &'a SelectKernels<'k>,
@@ -308,7 +324,7 @@ pub(super) struct Making<'a, 'k> {
 /// The programs of the drafted steps of several lanes.
 pub(super) struct JointPlan {
     embed: PreparedDag,
-    groups: Vec<PreparedDag>,
+    groups: Vec<Vec<PreparedDag>>,
     /// Of the full-attention layer of each group: by chunk, and for the first one by pages, of the lanes
     /// that share a program.
     first: Vec<[Vec<PreparedDag>; PF_PAGES]>,
@@ -329,11 +345,15 @@ impl JointPlan {
         let (slots, bound, rk, texts) = ([m.one, m.wide.slots], m.bound, m.rows, m.texts);
         let views = StepViews::joint(slots, &l.all, &l.lanes, l.outs);
         let reuse = views.reuse();
+        let banks = l.all.decode_banks(m.packed.is_some())?;
+        let packed = m.packed.zip(banks.as_ref()).map(|(ctx, (banks, outs))| PackedStep::new(ctx, banks, *outs));
         let embed = session.prepare(|b| build_block_embed_nodes(b, bound, rk, m.wide.slots, texts, &l.all, &l.lanes))?;
         let (mut groups, mut first, mut chunks) = (Vec::new(), Vec::new(), Vec::new());
         for g in 0..N_LAYERS / 4 {
             check_stop()?;
-            groups.push(prepare_decode_group(session, bound, rk, &views, texts, m.steer, &reuse, g)?);
+            groups.push(direct_prefix::each(session, decode_parts(g, packed.is_some()), |session, part| {
+                prepare_decode_part(session, bound, rk, &views, texts, m.steer, &reuse, part, packed)
+            }, |session, dag| Ok(session.release(dag)?))?);
             let layer = 4 * g + PF_SWA_FUSED;
             let mut of = |chunk: usize, pages: usize| -> Result<Vec<PreparedDag>> {
                 l.lanes.chunks(LANES_PER_CHUNK).map(|some| {
@@ -344,7 +364,7 @@ impl JointPlan {
             first.push(pages.try_into().map_err(|_| "a chunk of other pages")?);
             chunks.push((1..l.all.kv_chunks as usize).map(|c| of(c, PF_PAGES)).collect::<Result<_>>()?);
         }
-        let end = prepare_decode_end(session, bound, m.wide.slots, &views, texts, m.steer, &reuse)?;
+        let end = prepare_decode_end(session, bound, m.wide.slots, &views, texts, m.steer, &reuse, packed)?;
         let own = |cursor: fn(&ModelLayout) -> Span| l.lanes.iter().map(|x| (cursor(x), x)).collect();
         let context = prepare_context(session, bound, texts, &l.all, &Context {
             what: "drafted lanes context",
@@ -370,7 +390,7 @@ impl JointPlan {
     pub(super) fn step(&self, end: u32, drafts: bool) -> Vec<&PreparedDag> {
         let mut seq = vec![&self.embed];
         for (g, group) in self.groups.iter().enumerate() {
-            seq.push(group);
+            seq.extend(group);
             seq.extend(&self.first[g][MG_GRID.group_pages(end, 0).max(1) - 1]);
             let more = self.chunks[g].iter().enumerate().take_while(|&(i, _)| MG_GRID.group_pages(end, i + 1) > 0);
             seq.extend(more.flat_map(|(_, programs)| programs));
@@ -384,7 +404,7 @@ impl JointPlan {
     fn all(self) -> impl Iterator<Item = PreparedDag> {
         let Self { embed, groups, first, chunks, end, context, step_context, draft, own } = self;
         let (first, chunks) = (first.into_iter().flatten().flatten(), chunks.into_iter().flatten().flatten());
-        let shared = [embed, end, context, step_context].into_iter().chain(draft).chain(groups).chain(first).chain(chunks);
+        let shared = [embed, end, context, step_context].into_iter().chain(draft).chain(groups.into_iter().flatten()).chain(first).chain(chunks);
         own.into_iter().flat_map(OwnPlan::programs).chain(shared)
     }
 }
@@ -440,7 +460,7 @@ impl OwnPlan {
     /// A program that fails gives back all that was prepared before it.
     fn prepare(session: &mut DagSession, m: &Making<'_, '_>, own: &ModelLayout, head: DraftHead) -> Result<Self> {
         let (slots, bound, texts) = (m.one, m.bound, m.texts);
-        let step = prepare_decode_plan(session, bound, m.rows, slots, texts, own, None, true)?;
+        let step = prepare_decode_plan_with(session, bound, m.rows, slots, texts, own, None, true, m.packed)?;
         let made = direct_prefix::each(session, [true, false], |session, context| {
             if !context {
                 return prepare_block(session, bound, m.select, texts, &DraftViews::one(slots, own), head)?.pop().ok_or("no program that drafts".into());

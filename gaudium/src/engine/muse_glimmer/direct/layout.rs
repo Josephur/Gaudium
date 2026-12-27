@@ -10,7 +10,7 @@ use crate::engine::direct_pages::row_pipe::{BLOCK_TABLE, SOFTMAX_F8_PERIOD};
 use crate::engine::direct_row_list::LIST_BYTES;
 use crate::engine::direct_select::{SelectGeometry, SelectScratch, SelectWeights, DEFAULT_CHUNKS};
 use crate::engine::insight::direct::Blocks;
-use crate::engine::lbf16::stream::Lbf16MatrixSpans;
+use crate::engine::lbf16::stream::{Lbf16MatrixSpans, Lbf16SramPlan};
 use g2cf_exec::arena::{Arena, Span, CACHE_LINE};
 
 /// Target dense-weight format of a Muse Glimmer Direct load.
@@ -935,6 +935,16 @@ impl Allocator {
 }
 
 impl ModelLayout {
+    // TODO(rusty-bends-overhaul): a lane step has at most 64 rows, a joint verifier
+    // at most 256. Both may borrow the prompt's disjoint 512-row tile outputs.
+    pub(super) fn decode_banks(&self, packed: bool) -> Result<Option<(Lbf16SramPlan, [Span; 4])>> {
+        match (packed, self.lbf16) {
+            (true, Some(lb)) => Ok(Some((Lbf16SramPlan::from_banks(lb.sram_banks)?, lb.pf_tile_out))),
+            (false, None) => Ok(None),
+            _ => Err("LBF16 lane programs require matching layout and weights".into()),
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn required_hbm_bytes() -> u64 {
         Self::required_hbm_bytes_draft(false)

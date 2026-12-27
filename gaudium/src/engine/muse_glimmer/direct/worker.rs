@@ -1787,6 +1787,57 @@ mod tests {
     }
 
     #[test]
+    fn packed_batch_frame_preserves_the_parent_plan() {
+        use crate::engine::{fp8_graph::WeightPrecision, lm_head::LmHeadPrecision, muse_glimmer::direct::batch::LaneLoad};
+        let (mut w, mut r) = pair();
+        let dir = std::env::temp_dir().join(format!("glimmer-packed-frame-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), crate::engine::muse_glimmer::tests::glimmer_15_config()).unwrap();
+        for (lanes, ctx) in [(1, 131072), (2, 4096), (16, 32768)] {
+            for kv in ["bf16", "bf16-fp8", "fp8", "k8v4"] {
+                for head in [LmHeadPrecision::Bf16, LmHeadPrecision::Fp8] {
+                    for fp8 in [None, Some(false), Some(true)] {
+                        let mut cfg = EngineConfig::new(dir.clone(), "kernels".into());
+                        cfg.max_ctx = ctx;
+                        cfg.lanes = lanes;
+                        cfg.precision = WeightPrecision::Lbf16;
+                        cfg.lm_head = head;
+                        cfg.no_cache = true;
+                        (cfg.kv_dtype, cfg.kv_fp8_values) = crate::core::kv_cache::parse_kv_cache(kv).unwrap();
+                        let spec = super::super::descriptor(&cfg).unwrap();
+                        let draft = fp8.map(|_| ("dflash2", Path::new("assistant"), &[15u64][..]));
+                        w.send_u64(ctx).unwrap();
+                        w.send_u64(lanes).unwrap();
+                        w.send_drafter(draft, fp8, None).unwrap();
+                        direct_owner::send_weight_files(&mut w, &cfg, WeightPrecision::resolved(&spec), crate::engine::kv_word(&spec)).unwrap();
+                        w.flush().unwrap();
+                        let mut got = EngineConfig::new(dir.clone(), "kernels".into());
+                        got.max_ctx = r.recv_u64().unwrap();
+                        got.lanes = r.recv_u64().unwrap();
+                        if let Some((sc, target, scales)) = r.recv_drafter().unwrap() {
+                            assert_eq!(sc.method_name(), "dflash2");
+                            assert!(scales.is_none());
+                            got.spec = Some(sc);
+                            got.step.draft_fp8 = target;
+                        }
+                        direct_owner::recv_weight_files(&mut r, &mut got).unwrap();
+                        assert_eq!((got.lanes, got.max_ctx, got.precision, got.lm_head, got.step.draft_fp8, got.no_cache),
+                            (lanes, ctx, WeightPrecision::Lbf16, head, fp8, true));
+                        assert_eq!((got.kv_dtype, got.kv_fp8_values), (cfg.kv_dtype, cfg.kv_fp8_values));
+                        cfg.step.draft_fp8 = fp8;
+                        cfg.spec = fp8.map(|_| crate::engine::qwen3::spec::SpecConfig {
+                            method: crate::engine::qwen3::spec::SpecMethod::DFlash2 { draft_model: "assistant".into() }, draft_k: vec![15],
+                        });
+                        let bytes = |c| LaneLoad::of(c, false).unwrap().bytes().unwrap();
+                        assert_eq!(bytes(&got), bytes(&cfg));
+                    }
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn the_worker_loads_the_precision_the_parent_planned() {
         use crate::{core::kv_cache::word, engine::fp8_graph::WeightPrecision, verified::KvDtype};
         let (mut w, mut r) = pair();

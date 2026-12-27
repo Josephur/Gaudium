@@ -219,8 +219,7 @@ pub fn weights(shape: &Shape, format: Weights) -> Support {
         (Weights::Fp8Experts, _) if !shape.experts => Never("This model has no experts."),
         (Weights::Fp8Experts, Qwen4Moe | Inkling2 | NemoChonk) => Built,
         (Weights::Fp8Experts, _) => NotYet(ALL_FORMATS, "Here the experts are FP8 only together with the other matrices."),
-        (Weights::Lbf16, MuseGlimmer) if shape.lanes <= 1 => Built,
-        (Weights::Lbf16, MuseGlimmer) => NotYet(ALL_FORMATS, "Lossless packed weights run on one slot only so far."),
+        (Weights::Lbf16, MuseGlimmer) => Built,
         (Weights::Lbf16, _) => NotYet(ALL_FORMATS, "Lossless packed weights run on Muse Glimmer only so far."),
     }
 }

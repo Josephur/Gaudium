@@ -70,7 +70,7 @@ use g2cf_exec::{
     arena::{Span, CACHE_LINE},
     packets::dag::{Node, Operation},
     runtime::dag::{DagBinder, DagSession, PreparedDag, ResidentBuffer, StagedKernel},
-    tpc::{Authenticated, Cache, Coefficients, Tensor, H6_VERSION},
+    tpc::{Authenticated, Cache, Coefficients, IndexSpace, Tensor, H6_VERSION},
 };
 pub(super) use crate::engine::direct_load::{load_h6, zero_spans, ZERO_TILE};
 use crate::engine::direct_load::{check_stop, packing::in_memory, Card, Pool, Source, WeightFiles};
@@ -521,6 +521,236 @@ pub(super) struct Lbf16Ctx<'a> {
     layers: Vec<Lbf16LayerWeights>,
 }
 
+/// Only a fully checked checkpoint can be uploaded by either owner.
+pub(super) struct Lbf16Source<'s> {
+    dec: Vec<u8>,
+    join: Vec<u8>,
+    store: &'s SafetensorsStore,
+    no_cache: bool,
+}
+
+impl<'s> Lbf16Source<'s> {
+    // TODO(rusty-bends-overhaul): authenticate both kernels and bound every slab before card acquisition.
+    pub(super) fn open(kernels: &Path, store: &'s SafetensorsStore, dir: &Path, spec: &ModelSpec, no_cache: bool) -> Result<Self> {
+        if direct_trace::skip()?.is_some() {
+            return Err("GAUDIUM_DIRECT_SKIP timing run is not supported with --precision lbf16".into());
+        }
+        let dec = load_lbf16_4e_elf(kernels)?;
+        let join = load_lbf16_tile_join_elf(kernels)?;
+        preflight_lbf16_weights(store, dir, spec, no_cache)?;
+        Ok(Self { dec, join, store, no_cache })
+    }
+
+    pub(super) fn upload(&self, card: Card<'_>, layout: &ModelLayout, dir: &Path, spec: &ModelSpec, readout: Option<Readout>)
+        -> Result<(Lbf16Ctx<'_>, Option<i32>)>
+    {
+        let auth_dec = authenticate_lbf16_4e(&self.dec)?;
+        let staged_dec = card.session.stage_kernel(&auth_dec)?;
+        let auth_join = authenticate_lbf16_tile_join(&self.join)?;
+        let staged_join = card.session.stage_kernel(&auth_join)?;
+        let live = card.live;
+        live.set_phase("loading", "uploading Muse Glimmer LBF16 weights");
+        let (layers, kb) = upload_lbf16_weights(card, layout, self.store, dir, spec, self.no_cache, readout)?;
+        live.set_phase("loading", "preparing Direct-SCAL LBF16 programs");
+        Ok((Lbf16Ctx { auth_dec, staged_dec, auth_join, staged_join, layers }, kb))
+    }
+}
+
+/// One program uses the two banks in nondecreasing tile sizes. The next program starts fresh.
+#[derive(Clone, Copy)]
+pub(super) struct PackedStep<'a> {
+    ctx: &'a Lbf16Ctx<'a>,
+    banks: &'a Lbf16SramPlan,
+    outs: [Span; 4],
+}
+
+impl<'a> PackedStep<'a> {
+    pub(super) fn new(ctx: &'a Lbf16Ctx<'a>, banks: &'a Lbf16SramPlan, outs: [Span; 4]) -> Self {
+        Self { ctx, banks, outs }
+    }
+
+    pub(super) fn bind<'b>(self, b: &'b DagBinder<'b>, layer: usize)
+        -> PackedLayer<'b, impl Fn(&[Tensor], u32, IndexSpace) -> Result<Operation> + 'b>
+    where 'a: 'b {
+        let ctx = self.ctx;
+        PackedLayer {
+            weights: &ctx.layers[layer],
+            banks: self.banks,
+            outs: self.outs,
+            dec: Lbf16Binder::card(b, ctx.staged_dec, &ctx.auth_dec),
+            join: move |tensors: &[Tensor], width, sp| Ok(Operation::Tpc(
+                b.tpc_launch(ctx.staged_join, &ctx.auth_join, tensors, &[width], sp, Cache::Prefetch)?)),
+        }
+    }
+}
+
+pub(super) struct PackedLayer<'a, F> {
+    weights: &'a Lbf16LayerWeights,
+    banks: &'a Lbf16SramPlan,
+    outs: [Span; 4],
+    dec: Lbf16Binder<'a, 'a>,
+    join: F,
+}
+
+impl<F: Fn(&[Tensor], u32, IndexSpace) -> Result<Operation>> PackedLayer<'_, F> {
+    // TODO(rusty-bends-overhaul): KV fits one tile, Q and gate have independent joins over all m rows.
+    pub(super) fn pre(&self, nodes: &mut Vec<Node>, m: u32,
+        a: Span, [q, kv, gate]: [Span; 3], after: &[usize]) -> Result<Vec<usize>>
+    {
+        let w = self.weights;
+        self.emit(nodes, &mut Lbf16BankTracker::new(), after, &[
+            Lbf16Spec { m, a, matrix: &w.q_proj, dst: q, tile_out: Some(self.outs[0]), after_a: after },
+            Lbf16Spec { m, a, matrix: &w.kv_proj, dst: kv, tile_out: None, after_a: after },
+            Lbf16Spec { m, a, matrix: &w.gate_proj, dst: gate, tile_out: Some(self.outs[1]), after_a: after },
+        ])
+    }
+
+    // TODO(rusty-bends-overhaul): each join precedes its consumers; both MLP inputs live until SwiGLU.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn post(&self, nodes: &mut Vec<Node>, m: u32,
+        [ao, o, norm, gate, up, act, down]: [Span; 7], after: &[usize],
+        norms: impl IntoIterator<Item = Operation>, swiglu: Operation) -> Result<Vec<usize>>
+    {
+        let w = self.weights;
+        let mut tracker = Lbf16BankTracker::new();
+        let mut deps = self.emit(nodes, &mut tracker, after, &[
+            Lbf16Spec { m, a: ao, matrix: &w.o_proj, dst: o, tile_out: Some(self.outs[0]), after_a: after },
+        ])?;
+        for op in norms {
+            nodes.push(Node { op, after: deps });
+            deps = vec![nodes.len() - 1];
+        }
+        let after = self.emit(nodes, &mut tracker, &deps, &[
+            Lbf16Spec { m, a: norm, matrix: &w.mlp_gate, dst: gate, tile_out: Some(self.outs[1]), after_a: &deps },
+            Lbf16Spec { m, a: norm, matrix: &w.mlp_up, dst: up, tile_out: Some(self.outs[2]), after_a: &deps },
+        ])?;
+        nodes.push(Node { op: swiglu, after });
+        let deps = [nodes.len() - 1];
+        self.emit(nodes, &mut tracker, &deps, &[
+            Lbf16Spec { m, a: act, matrix: &w.mlp_down, dst: down, tile_out: Some(self.outs[3]), after_a: &deps },
+        ])
+    }
+
+    /// Emit one concurrent group of LBF16-4E streamed NK projections into `nodes`, preserving
+    /// contiguous `Cache::Resident` TPC execution and reassembling multi-tile `M > 1` outputs
+    /// via `lbf16_tile_join_gaudi2.o`.
+    ///
+    /// Returns barrier node IDs (all emitted `tile_join` nodes if any, else the last <=2
+    /// `lbf16_4e` TPC nodes dominating both ping-pong bank chains) so the next non-`lbf16_4e`
+    /// TPC node cannot interleave with `Cache::Resident` launches.
+    // TODO(rusty-bends-overhaul): every prior TPC in prev_tpc precedes tpc_0 (Prefetch), tpc_0
+    // precedes every subsequent lbf16_4e TPC (Resident), and the returned barrier dominates all
+    // lbf16_4e TPC nodes of this group.
+    #[allow(clippy::too_many_arguments)]
+    fn emit<const K: usize>(
+        &self,
+        nodes: &mut Vec<Node>,
+        tracker: &mut Lbf16BankTracker,
+        prev_tpc: &[usize],
+        specs: &[Lbf16Spec<'_>; K],
+    ) -> Result<Vec<usize>> {
+        let mut per_tile_storage: [Vec<Span>; K] = std::array::from_fn(|_| Vec::new());
+        let mut joins: Vec<(Span, Span, u32, u32, u32)> = Vec::new();
+        for (idx, spec) in specs.iter().enumerate() {
+            let tiles = spec.matrix.tiles();
+            let n_total = spec.matrix.rows();
+            if spec.matrix.layout() != TileLayout::Nk {
+                return Err("Muse Glimmer LBF16 projections require TileLayout::Nk".into());
+            }
+            if spec.m > 1 && tiles.len() > 1 {
+                let main_w = tiles[0].tile_rows();
+                if main_w == 0 || !main_w.is_multiple_of(128) || !n_total.is_multiple_of(128) {
+                    return Err(format!("LBF16 tile_join invalid tile geometry: n={n_total}, main_w={main_w}").into());
+                }
+                for (k, t) in tiles.iter().enumerate() {
+                    let want_off = (k as u32) * main_w;
+                    let want_w = if k + 1 < tiles.len() { main_w } else { n_total - want_off };
+                    if t.tile_offset() != want_off || t.tile_rows() != want_w || !t.tile_rows().is_multiple_of(128) {
+                        return Err(format!(
+                            "LBF16 tile {k} layout [off={}, w={}] mismatches tile_join [off={want_off}, w={want_w}]",
+                            t.tile_offset(), t.tile_rows()
+                        )
+                        .into());
+                    }
+                }
+                let total_bytes = u64::from(spec.m) * u64::from(n_total) * 2;
+                let scratch = spec
+                    .tile_out
+                    .ok_or("LBF16 multi-tile M > 1 projection missing PerTile staging buffer")?;
+                let src_all = scratch.subspan(0, total_bytes)?;
+                let mut spans = Vec::with_capacity(tiles.len());
+                for t in tiles {
+                    let off = u64::from(t.tile_offset()) * u64::from(spec.m) * 2;
+                    let len = u64::from(t.tile_rows()) * u64::from(spec.m) * 2;
+                    spans.push(src_all.subspan(off, len)?);
+                }
+                per_tile_storage[idx] = spans;
+                joins.push((src_all, spec.dst, spec.m, n_total, main_w));
+            }
+        }
+
+        let projs: [Lbf16Projection<'_>; K] = std::array::from_fn(|i| {
+            let spec = &specs[i];
+            let output = if per_tile_storage[i].is_empty() {
+                Lbf16Output::Contiguous(spec.dst)
+            } else {
+                Lbf16Output::PerTile(&per_tile_storage[i])
+            };
+            Lbf16Projection {
+                m: spec.m,
+                a: spec.a,
+                matrix: spec.matrix,
+                output,
+                after_a: spec.after_a,
+            }
+        });
+
+        let results = append_streamed_group(nodes, &self.dec, self.banks, tracker, &projs)?;
+
+        let mut all_tpcs: Vec<usize> = results
+            .iter()
+            .flat_map(|r| r.tpc_nodes.iter().copied())
+            .collect();
+        all_tpcs.sort_unstable();
+        if let Some(&t0) = all_tpcs.first() {
+            for &pt in prev_tpc {
+                if !nodes[t0].after.contains(&pt) {
+                    nodes[t0].after.push(pt);
+                }
+            }
+        }
+        if all_tpcs.len() >= 2 {
+            let (t0, t1) = (all_tpcs[0], all_tpcs[1]);
+            if !nodes[t1].after.contains(&t0) {
+                nodes[t1].after.push(t0);
+            }
+        }
+        let tpc_tails = &all_tpcs[all_tpcs.len().saturating_sub(2)..];
+
+        if joins.is_empty() {
+            return Ok(tpc_tails.to_vec());
+        }
+
+        let mut join_ids = Vec::with_capacity(joins.len());
+        for (src_all, dst, m, n_total, main_w) in joins {
+            let total_vecs = (m * n_total) / 128;
+            let tensors = [
+                Tensor::dense(src_all, &[128, total_vecs])?,
+                Tensor::dense(dst, &[n_total, m])?,
+            ];
+            let sp = lbf16_tile_join_index_space(m, n_total)?;
+            let op = (self.join)(&tensors, main_w, sp)?;
+            let id = nodes.len();
+            nodes.push(Node {
+                op,
+                after: tpc_tails.to_vec(),
+            });
+            join_ids.push(id);
+        }
+        Ok(join_ids)
+    }
+}
+
 /// One projection inside a concurrent LBF16 streamed group (`[q, kv, gate]`, `[o]`,
 /// `[mlp_gate, mlp_up]`, or `[mlp_down]`).
 struct Lbf16Spec<'a> {
@@ -533,135 +763,6 @@ struct Lbf16Spec<'a> {
     /// `matrix.tiles().len() > 1`; ignored for `m == 1` or single-tile matrices.
     tile_out: Option<Span>,
     after_a: &'a [usize],
-}
-
-/// Emit one concurrent group of LBF16-4E streamed NK projections into `nodes`, preserving
-/// contiguous `Cache::Resident` TPC execution and reassembling multi-tile `M > 1` outputs
-/// via `lbf16_tile_join_gaudi2.o`.
-///
-/// Returns barrier node IDs (all emitted `tile_join` nodes if any, else the last <=2
-/// `lbf16_4e` TPC nodes dominating both ping-pong bank chains) so the next non-`lbf16_4e`
-/// TPC node cannot interleave with `Cache::Resident` launches.
-// TODO(rusty-bends-overhaul): every prior TPC in prev_tpc precedes tpc_0 (Prefetch), tpc_0
-// precedes every subsequent lbf16_4e TPC (Resident), and the returned barrier dominates all
-// lbf16_4e TPC nodes of this group.
-#[allow(clippy::too_many_arguments)]
-fn emit_lbf16_group<const K: usize>(
-    nodes: &mut Vec<Node>,
-    b: &DagBinder<'_>,
-    ctx: &Lbf16Ctx<'_>,
-    banks: &Lbf16SramPlan,
-    tracker: &mut Lbf16BankTracker,
-    prev_tpc: &[usize],
-    specs: &[Lbf16Spec<'_>; K],
-) -> Result<Vec<usize>> {
-    let mut per_tile_storage: [Vec<Span>; K] = std::array::from_fn(|_| Vec::new());
-    let mut joins: Vec<(Span, Span, u32, u32, u32)> = Vec::new();
-    for (idx, spec) in specs.iter().enumerate() {
-        let tiles = spec.matrix.tiles();
-        let n_total = spec.matrix.rows();
-        if spec.matrix.layout() != TileLayout::Nk {
-            return Err("Muse Glimmer LBF16 projections require TileLayout::Nk".into());
-        }
-        if spec.m > 1 && tiles.len() > 1 {
-            let main_w = tiles[0].tile_rows();
-            if main_w == 0 || !main_w.is_multiple_of(128) || !n_total.is_multiple_of(128) {
-                return Err(format!("LBF16 tile_join invalid tile geometry: n={n_total}, main_w={main_w}").into());
-            }
-            for (k, t) in tiles.iter().enumerate() {
-                let want_off = (k as u32) * main_w;
-                let want_w = if k + 1 < tiles.len() { main_w } else { n_total - want_off };
-                if t.tile_offset() != want_off || t.tile_rows() != want_w || !t.tile_rows().is_multiple_of(128) {
-                    return Err(format!(
-                        "LBF16 tile {k} layout [off={}, w={}] mismatches tile_join [off={want_off}, w={want_w}]",
-                        t.tile_offset(), t.tile_rows()
-                    )
-                    .into());
-                }
-            }
-            let total_bytes = u64::from(spec.m) * u64::from(n_total) * 2;
-            let scratch = spec
-                .tile_out
-                .ok_or("LBF16 multi-tile M > 1 projection missing PerTile staging buffer")?;
-            let src_all = scratch.subspan(0, total_bytes)?;
-            let mut spans = Vec::with_capacity(tiles.len());
-            for t in tiles {
-                let off = u64::from(t.tile_offset()) * u64::from(spec.m) * 2;
-                let len = u64::from(t.tile_rows()) * u64::from(spec.m) * 2;
-                spans.push(src_all.subspan(off, len)?);
-            }
-            per_tile_storage[idx] = spans;
-            joins.push((src_all, spec.dst, spec.m, n_total, main_w));
-        }
-    }
-
-    let projs: [Lbf16Projection<'_>; K] = std::array::from_fn(|i| {
-        let spec = &specs[i];
-        let output = if per_tile_storage[i].is_empty() {
-            Lbf16Output::Contiguous(spec.dst)
-        } else {
-            Lbf16Output::PerTile(&per_tile_storage[i])
-        };
-        Lbf16Projection {
-            m: spec.m,
-            a: spec.a,
-            matrix: spec.matrix,
-            output,
-            after_a: spec.after_a,
-        }
-    });
-
-    let binder = Lbf16Binder::card(b, ctx.staged_dec, &ctx.auth_dec);
-    let results = append_streamed_group(nodes, &binder, banks, tracker, &projs)?;
-
-    let mut all_tpcs: Vec<usize> = results
-        .iter()
-        .flat_map(|r| r.tpc_nodes.iter().copied())
-        .collect();
-    all_tpcs.sort_unstable();
-    if let Some(&t0) = all_tpcs.first() {
-        for &pt in prev_tpc {
-            if !nodes[t0].after.contains(&pt) {
-                nodes[t0].after.push(pt);
-            }
-        }
-    }
-    if all_tpcs.len() >= 2 {
-        let (t0, t1) = (all_tpcs[0], all_tpcs[1]);
-        if !nodes[t1].after.contains(&t0) {
-            nodes[t1].after.push(t0);
-        }
-    }
-    let tpc_tails = &all_tpcs[all_tpcs.len().saturating_sub(2)..];
-
-    if joins.is_empty() {
-        return Ok(tpc_tails.to_vec());
-    }
-
-    let mut join_ids = Vec::with_capacity(joins.len());
-    for (src_all, dst, m, n_total, main_w) in joins {
-        let total_vecs = (m * n_total) / 128;
-        let tensors = [
-            Tensor::dense(src_all, &[128, total_vecs])?,
-            Tensor::dense(dst, &[n_total, m])?,
-        ];
-        let sp = lbf16_tile_join_index_space(m, n_total)?;
-        let op = Operation::Tpc(b.tpc_launch(
-            ctx.staged_join,
-            &ctx.auth_join,
-            &tensors,
-            &[main_w],
-            sp,
-            Cache::Prefetch,
-        )?);
-        let id = nodes.len();
-        nodes.push(Node {
-            op,
-            after: tpc_tails.to_vec(),
-        });
-        join_ids.push(id);
-    }
-    Ok(join_ids)
 }
 
 #[derive(Clone, Copy)]
@@ -1971,7 +2072,7 @@ fn append_decode_pre_nodes(
     texts: &Texts,
     layer: usize,
     normed: bool,
-    lbf16: Option<(&Lbf16Ctx<'_>, &Lbf16SramPlan, [Span; 4])>,
+    lbf16: Option<PackedStep<'_>>,
 ) -> Result<()> {
     let (v, layout) = (&views.all.0, views.all.1);
     let ls = &layout.layers[layer];
@@ -1986,51 +2087,8 @@ fn append_decode_pre_nodes(
     } else {
         None
     };
-    let prep_after = if let Some((ctx, banks, tile_outs)) = lbf16 {
-        let lw = &ctx.layers[layer];
-        let mut tracker = Lbf16BankTracker::new();
-        let after_nrm_buf;
-        let after_nrm: &[usize] = match norm_id {
-            Some(id) => {
-                after_nrm_buf = [id];
-                &after_nrm_buf
-            }
-            None => &[],
-        };
-        emit_lbf16_group(
-            nodes,
-            b,
-            ctx,
-            banks,
-            &mut tracker,
-            after_nrm,
-            &[
-                Lbf16Spec {
-                    m: v.t,
-                    a: v.nrm_a,
-                    matrix: &lw.q_proj,
-                    dst: v.q_buf,
-                    tile_out: Some(tile_outs[0]),
-                    after_a: after_nrm,
-                },
-                Lbf16Spec {
-                    m: v.t,
-                    a: v.nrm_a,
-                    matrix: &lw.kv_proj,
-                    dst: v.kv_buf,
-                    tile_out: None,
-                    after_a: after_nrm,
-                },
-                Lbf16Spec {
-                    m: v.t,
-                    a: v.nrm_a,
-                    matrix: &lw.gate_proj,
-                    dst: v.gate_buf,
-                    tile_out: Some(tile_outs[1]),
-                    after_a: after_nrm,
-                },
-            ],
-        )?
+    let prep_after = if let Some(step) = lbf16 {
+        step.bind(b, layer).pre(nodes, v.t, v.nrm_a, [v.q_buf, v.kv_buf, v.gate_buf], norm_id.as_slice())?
     } else {
         for op in Dense::proj(fp8, v.t, HIDDEN, Q_DIM).products([nrm_in, ls.q_proj, v.q_buf])? {
             nodes.push(Node { op, after: vec![] });
@@ -2140,7 +2198,7 @@ fn append_decode_post_nodes(
     layer: usize,
     window: Option<usize>,
     next: Option<usize>,
-    lbf16: Option<(&Lbf16Ctx<'_>, &Lbf16SramPlan, [Span; 4])>,
+    lbf16: Option<PackedStep<'_>>,
 ) -> Result<()> {
     let (v, layout) = (&views.all.0, views.all.1);
     let ls = &layout.layers[layer];
@@ -2155,76 +2213,16 @@ fn append_decode_post_nodes(
         nodes.push(Node { op: ends_of(v).attn_out(layer, sums, v.gate_buf, ls.scale, out)?, after: vec![] });
     }
     let ends = ends_of(v);
-    if let Some((ctx, banks, tile_outs)) = lbf16 {
-        let lw = &ctx.layers[layer];
-        let mut tracker = Lbf16BankTracker::new();
-        let after_gate: Vec<usize> = (gate_start..nodes.len()).collect();
-        let o_barrier = emit_lbf16_group(
-            nodes,
-            b,
-            ctx,
-            banks,
-            &mut tracker,
-            &after_gate,
-            &[Lbf16Spec {
-                m: v.t,
-                a: ao_dst,
-                matrix: &lw.o_proj,
-                dst: v.o_buf,
-                tile_out: Some(tile_outs[0]),
-                after_a: &after_gate,
-            }],
-        )?;
-        let nrm2_id = nodes.len();
-        let op_res1 = ends.resnorm(false, [v.o_buf, ls.post_attn_norm, inp, ls.pre_ff_norm], ls.scale, [mid, v.nrm_b])?;
-        nodes.push(Node { op: op_res1, after: o_barrier });
-        let after_nrm2 = [nrm2_id];
-        let gu_barrier = emit_lbf16_group(
-            nodes,
-            b,
-            ctx,
-            banks,
-            &mut tracker,
-            &after_nrm2,
-            &[
-                Lbf16Spec {
-                    m: v.t,
-                    a: v.nrm_b,
-                    matrix: &lw.mlp_gate,
-                    dst: v.mlp_gate,
-                    tile_out: Some(tile_outs[1]),
-                    after_a: &after_nrm2,
-                },
-                Lbf16Spec {
-                    m: v.t,
-                    a: v.nrm_b,
-                    matrix: &lw.mlp_up,
-                    dst: v.mlp_up,
-                    tile_out: Some(tile_outs[2]),
-                    after_a: &after_nrm2,
-                },
-            ],
-        )?;
-        let op_swi = scaled_op(b, bound, texts, v.s_swiglu, None, &[v.mlp_gate, v.mlp_up], ls.scale, &[v.mlp_act])?;
-        let swi_id = nodes.len();
-        nodes.push(Node { op: op_swi, after: gu_barrier });
-        let after_swi = [swi_id];
-        let down_barrier = emit_lbf16_group(
-            nodes,
-            b,
-            ctx,
-            banks,
-            &mut tracker,
-            &after_swi,
-            &[Lbf16Spec {
-                m: v.t,
-                a: v.mlp_act,
-                matrix: &lw.mlp_down,
-                dst: v.mlp_down,
-                tile_out: Some(tile_outs[3]),
-                after_a: &after_swi,
-            }],
-        )?;
+    if let Some(step) = lbf16 {
+        let res = ends.resnorm(false, [v.o_buf, ls.post_attn_norm, inp, ls.pre_ff_norm], ls.scale, [mid, v.nrm_b])?;
+        let swi = scaled_op(b, bound, texts, v.s_swiglu, None, &[v.mlp_gate, v.mlp_up], ls.scale, &[v.mlp_act])?;
+        // One barrier for all lane gates keeps the unpacker's dependency list bounded.
+        for id in gate_start + 1..nodes.len() {
+            nodes[id].after.push(id - 1);
+        }
+        let after = [nodes.len() - 1];
+        let down_barrier = step.bind(b, layer).post(nodes, v.t,
+            [ao_dst, v.o_buf, v.nrm_b, v.mlp_gate, v.mlp_up, v.mlp_act, v.mlp_down], &after, [res], swi)?;
         let op_end = if let Some(n) = next.filter(|_| ends_with_next_norm(steer, layer)) {
             let above = &layout.layers[n];
             ends.resnorm(true, [v.mlp_down, ls.post_ff_norm, mid, above.in_norm], above.scale, [out, v.nrm_a])?
@@ -2548,10 +2546,72 @@ fn prepare_decode_quad_dag(
     }).map_err(|e| preparation_context(e, |e| format!("{what} prep: {e}")))?)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DecodePart {
+    Group(usize),
+    Post(usize),
+    Pre(usize),
+}
+
+// TODO(rusty-bends-overhaul): a packed program ends before smaller tiles reuse a bank.
+// The full layer's post follows its chunks in the next group or the final readout.
+pub(super) fn decode_parts(g: usize, packed: bool) -> Vec<DecodePart> {
+    use DecodePart::*;
+    if !packed {
+        return vec![Group(g)];
+    }
+    let full = 4 * g + PF_SWA_FUSED;
+    let before = (g > 0).then(|| Post(4 * g - 1));
+    before.into_iter().chain((4 * g..full).flat_map(|l| [Pre(l), Post(l)])).chain([Pre(full)]).collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_decode_part(
+    session: &mut DagSession,
+    bound: &Bound<'_>,
+    rk: &RowPageKernels<'_>,
+    views: &StepViews<'_>,
+    texts: &Texts,
+    steer: Option<(&SteerKernel, usize, &SteerSpans)>,
+    reuse: &[Span],
+    part: DecodePart,
+    lbf16_arg: Option<PackedStep<'_>>,
+) -> Result<PreparedDag> {
+    let skip = direct_trace::skip()?;
+    Ok(match part {
+        DecodePart::Group(g) => {
+            check_stop()?;
+            prepare_decode_group(session, bound, rk, views, texts, steer, reuse, g)?
+        }
+        DecodePart::Post(l) => {
+            check_stop()?;
+            let is_full = is_full_layer(l);
+            let what = format!("decode_lbf16_{}_post(t={},l={l})", if is_full { "full" } else { "swa" }, views.all.0.t);
+            session.prepare_tiled_windows_reusing(reuse, |b| {
+                let mut nodes = Vec::with_capacity(112);
+                append_decode_post_nodes(&mut nodes, b, bound, views, texts, steer, l, (!is_full).then_some(0), Some(l + 1), lbf16_arg)?;
+                Ok(direct_trace::thin(direct_trace::edges(b, nodes, reuse, &[], &what)?, skip))
+            }).map_err(|e| preparation_context(e, |e| format!("{what} prep: {e}")))?
+        }
+        DecodePart::Pre(l) => {
+            let is_full = is_full_layer(l);
+            let what = format!("decode_lbf16_{}_pre(t={},l={l})", if is_full { "full" } else { "swa" }, views.all.0.t);
+            session.prepare_tiled_windows_reusing(reuse, |b| {
+                let mut nodes = Vec::with_capacity(48);
+                append_decode_pre_nodes(&mut nodes, b, bound, views, texts, l, l > 0 && ends_with_next_norm(steer, l - 1), lbf16_arg)?;
+                if !is_full {
+                    append_decode_swa_nodes(&mut nodes, b, rk, views, l, 0)?;
+                }
+                Ok(direct_trace::thin(direct_trace::edges(b, nodes, reuse, &[], &what)?, skip))
+            }).map_err(|e| preparation_context(e, |e| format!("{what} prep: {e}")))?
+        }
+    })
+}
+
 /// Group `g` of four layers: the end of the full-attention layer below it, its window layers, and its full-attention layer up to the
 /// queries.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn prepare_decode_group(
+fn prepare_decode_group(
     session: &mut DagSession,
     bound: &Bound<'_>,
     rk: &RowPageKernels<'_>,
@@ -2607,12 +2667,13 @@ pub(super) fn prepare_decode_end(
     texts: &Texts,
     steer: Option<(&SteerKernel, usize, &SteerSpans)>,
     reuse: &[Span],
+    packed: Option<PackedStep<'_>>,
 ) -> Result<PreparedDag> {
     let (v, layout) = (&views.all.0, views.all.1);
     let what = format!("decode_tail_readout(t={})", v.t);
     Ok(session.prepare_tiled_windows_reusing(reuse, |b| {
         let mut nodes = Vec::with_capacity(32);
-        append_decode_post_nodes(&mut nodes, b, bound, views, texts, steer, N_LAYERS - 1, None, None, None)?;
+        append_decode_post_nodes(&mut nodes, b, bound, views, texts, steer, N_LAYERS - 1, None, None, packed)?;
         let first = nodes.len();
         append_part(&mut nodes, build_block_readout_nodes(b, bound, wide, texts, layout, v.t)?);
         nodes[first].after.push(first - 1);
@@ -2635,7 +2696,7 @@ pub(super) fn prepare_decode_plan(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prepare_decode_plan_with(
+pub(super) fn prepare_decode_plan_with(
     session: &mut DagSession,
     bound: &Bound<'_>,
     rk: &RowPageKernels<'_>,
@@ -2657,17 +2718,13 @@ fn prepare_decode_plan_with(
         (None, None) => None,
         _ => return Err("LBF16 decode plan requires matching LBF16 layout and weights".into()),
     };
-    let lbf16_arg = lbf16_plan.as_ref().map(|(ctx, banks, outs)| (*ctx, banks, *outs));
+    let lbf16_arg = lbf16_plan.as_ref().map(|(ctx, banks, outs)| PackedStep::new(ctx, banks, *outs));
 
     // (one list, in the order they are prepared, so that a program that fails gives back all before it)
     #[derive(Clone, Copy)]
     enum Part {
         Embed,
-        Group(usize),
-        /// Of LBF16 weights, whose groups are programs of half a layer: what follows a layer's attention, and
-        /// the layer up to there.
-        Post(usize),
-        Pre(usize),
+        Layer(DecodePart),
         Tail,
         Readout,
         First(usize, usize),
@@ -2676,13 +2733,7 @@ fn prepare_decode_plan_with(
         Staged(usize),
     }
     let full = |g: usize| 4 * g + PF_SWA_FUSED;
-    let group = |g: usize| -> Vec<Part> {
-        if lbf16_arg.is_none() {
-            return vec![Part::Group(g)];
-        }
-        let before = (g > 0).then(|| Part::Post(4 * g - 1));
-        before.into_iter().chain((4 * g..full(g)).flat_map(|l| [Part::Pre(l), Part::Post(l)])).chain([Part::Pre(full(g))]).collect()
-    };
+    let group = |g| decode_parts(g, lbf16_arg.is_some()).into_iter().map(Part::Layer);
     let n_quads = inplace / DECODE_QUAD_CHUNKS;
     let singles: Vec<usize> = (1..inplace).filter(|&c| alone(c, n_quads)).collect();
     let staged = layout.kv_chunks as usize > INPLACE_CHUNKS;
@@ -2707,39 +2758,14 @@ fn prepare_decode_plan_with(
                 build_embed_nodes(b, bound, rk, slots, texts, layout)
             }
         })?,
-        Part::Group(g) => {
-            check_stop()?;
-            prepare_decode_group(session, bound, rk, &views, texts, steer, &reuse, g)?
-        }
-        Part::Post(l) => {
-            check_stop()?;
-            let is_full = is_full_layer(l);
-            let what = format!("decode_lbf16_{}_post(t={},l={l})", if is_full { "full" } else { "swa" }, v.t);
-            session.prepare_tiled_windows_reusing(&reuse, |b| {
-                let mut nodes = Vec::with_capacity(112);
-                append_decode_post_nodes(&mut nodes, b, bound, &views, texts, steer, l, (!is_full).then_some(0), Some(l + 1), lbf16_arg)?;
-                Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what)?, skip))
-            }).map_err(|e| preparation_context(e, |e| format!("{what} prep: {e}")))?
-        }
-        Part::Pre(l) => {
-            let is_full = is_full_layer(l);
-            let what = format!("decode_lbf16_{}_pre(t={},l={l})", if is_full { "full" } else { "swa" }, v.t);
-            session.prepare_tiled_windows_reusing(&reuse, |b| {
-                let mut nodes = Vec::with_capacity(48);
-                append_decode_pre_nodes(&mut nodes, b, bound, &views, texts, l, l > 0 && ends_with_next_norm(steer, l - 1), lbf16_arg)?;
-                if !is_full {
-                    append_decode_swa_nodes(&mut nodes, b, rk, &views, l, 0)?;
-                }
-                Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what)?, skip))
-            }).map_err(|e| preparation_context(e, |e| format!("{what} prep: {e}")))?
-        }
+        Part::Layer(part) => prepare_decode_part(session, bound, rk, &views, texts, steer, &reuse, part, lbf16_arg)?,
         Part::Tail => session.prepare_tiled_windows_reusing(&reuse, |b| {
             let mut nodes = Vec::with_capacity(if lbf16_arg.is_some() { 112 } else { 24 });
             append_decode_post_nodes(&mut nodes, b, bound, &views, texts, steer, last_l, None, None, lbf16_arg)?;
             let what = format!("decode_tail(t={})", v.t);
             Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what)?, skip))
         })?,
-        Part::Readout if block && lbf16_arg.is_none() => prepare_decode_end(session, bound, slots, &views, texts, steer, &reuse)?,
+        Part::Readout if block && lbf16_arg.is_none() => prepare_decode_end(session, bound, slots, &views, texts, steer, &reuse, None)?,
         Part::Readout => session.prepare_tiled_windows_reusing(&reuse, |b| {
             let mut nodes = Vec::with_capacity(if lbf16_arg.is_some() { 120 } else { 32 });
             append_decode_post_nodes(&mut nodes, b, bound, &views, texts, steer, last_l, None, None, lbf16_arg)?;
@@ -3511,7 +3537,6 @@ fn append_pf_pre_nodes_lbf16(
 ) -> Result<()> {
     let ls = &layout.layers[layer];
     let pf = &layout.prefill;
-    let lw = &ctx.layers[layer];
     let (inp, _, _) = pf.layer_io(layer);
     let after_nrm_buf;
     let after_nrm: &[usize] = if !normed {
@@ -3523,41 +3548,8 @@ fn append_pf_pre_nodes_lbf16(
     } else {
         &[]
     };
-    let mut tracker = Lbf16BankTracker::new();
-    let barrier = emit_lbf16_group(
-        nodes,
-        b,
-        ctx,
-        banks,
-        &mut tracker,
-        after_nrm,
-        &[
-            Lbf16Spec {
-                m: PREFILL_ROWS,
-                a: pf.nrm_a,
-                matrix: &lw.q_proj,
-                dst: pf.q_buf,
-                tile_out: Some(tile_outs[0]),
-                after_a: after_nrm,
-            },
-            Lbf16Spec {
-                m: PREFILL_ROWS,
-                a: pf.nrm_a,
-                matrix: &lw.kv_proj,
-                dst: pf.kv_buf,
-                tile_out: None,
-                after_a: after_nrm,
-            },
-            Lbf16Spec {
-                m: PREFILL_ROWS,
-                a: pf.nrm_a,
-                matrix: &lw.gate_proj,
-                dst: pf.gate_buf,
-                tile_out: Some(tile_outs[1]),
-                after_a: after_nrm,
-            },
-        ],
-    )?;
+    let barrier = PackedStep::new(ctx, banks, tile_outs).bind(b, layer).pre(nodes, PREFILL_ROWS,
+        pf.nrm_a, [pf.q_buf, pf.kv_buf, pf.gate_buf], after_nrm)?;
     let full = is_full_layer(layer);
     let prep_slot = if full { slots.pf_attn_prep_vp_nope } else { slots.pf_attn_prep_vp_rope };
     let args = if full {
@@ -3609,76 +3601,12 @@ fn append_pf_post_nodes_lbf16(
 ) -> Result<()> {
     let ls = &layout.layers[layer];
     let pf = &layout.prefill;
-    let lw = &ctx.layers[layer];
     let (inp, mid, out) = pf.layer_io(layer);
     let ends = EndKernels { b, bound, texts, bf16: slots.ends, fp8: None, rows: Rows::Tile };
-    let mut tracker = Lbf16BankTracker::new();
-    let o_barrier = emit_lbf16_group(
-        nodes,
-        b,
-        ctx,
-        banks,
-        &mut tracker,
-        after_ao,
-        &[Lbf16Spec {
-            m: PREFILL_ROWS,
-            a: ao_in,
-            matrix: &lw.o_proj,
-            dst: pf.o_buf,
-            tile_out: Some(tile_outs[0]),
-            after_a: after_ao,
-        }],
-    )?;
-    let nrm2_id = nodes.len();
-    let op_res1 = ends.resnorm(false, [pf.o_buf, ls.post_attn_norm, inp, ls.pre_ff_norm], ls.scale, [mid, pf.nrm_b])?;
-    nodes.push(Node { op: op_res1, after: o_barrier });
-    let after_nrm2 = [nrm2_id];
-    let gu_barrier = emit_lbf16_group(
-        nodes,
-        b,
-        ctx,
-        banks,
-        &mut tracker,
-        &after_nrm2,
-        &[
-            Lbf16Spec {
-                m: PREFILL_ROWS,
-                a: pf.nrm_b,
-                matrix: &lw.mlp_gate,
-                dst: pf.mlp_gate,
-                tile_out: Some(tile_outs[1]),
-                after_a: &after_nrm2,
-            },
-            Lbf16Spec {
-                m: PREFILL_ROWS,
-                a: pf.nrm_b,
-                matrix: &lw.mlp_up,
-                dst: pf.mlp_up,
-                tile_out: Some(tile_outs[2]),
-                after_a: &after_nrm2,
-            },
-        ],
-    )?;
-    let op_swi = scaled_op(b, bound, texts, slots.pf_swiglu_whole, None, &[pf.mlp_gate, pf.mlp_up], ls.scale, &[pf.mlp_act])?;
-    let swi_id = nodes.len();
-    nodes.push(Node { op: op_swi, after: gu_barrier });
-    let after_swi = [swi_id];
-    let down_barrier = emit_lbf16_group(
-        nodes,
-        b,
-        ctx,
-        banks,
-        &mut tracker,
-        &after_swi,
-        &[Lbf16Spec {
-            m: PREFILL_ROWS,
-            a: pf.mlp_act,
-            matrix: &lw.mlp_down,
-            dst: pf.mlp_down,
-            tile_out: Some(tile_outs[3]),
-            after_a: &after_swi,
-        }],
-    )?;
+    let res = ends.resnorm(false, [pf.o_buf, ls.post_attn_norm, inp, ls.pre_ff_norm], ls.scale, [mid, pf.nrm_b])?;
+    let swi = scaled_op(b, bound, texts, slots.pf_swiglu_whole, None, &[pf.mlp_gate, pf.mlp_up], ls.scale, &[pf.mlp_act])?;
+    let down_barrier = PackedStep::new(ctx, banks, tile_outs).bind(b, layer).post(nodes, PREFILL_ROWS,
+        [ao_in, pf.o_buf, pf.nrm_b, pf.mlp_gate, pf.mlp_up, pf.mlp_act, pf.mlp_down], after_ao, [res], swi)?;
     let op_end = if let Some(n) = next.filter(|_| ends_with_next_norm(steer, layer)) {
         let above = &layout.layers[n];
         ends.resnorm(true, [pf.mlp_down, ls.post_ff_norm, mid, above.in_norm], above.scale, [out, pf.nrm_a])?
@@ -4089,19 +4017,24 @@ fn prepare_prefill_pair_dags(
 /// - decode attention (all decode DAGs, disjoint from prefill): 22.25 MiB [0..22.25M) scores/probs/partials/stats.
 /// Every class runs alone, so a batched layout's decode slots may alias the pool's start as well.
 pub(super) fn place_sram(session: &mut DagSession, layout: &mut ModelLayout) -> Result<ResidentBuffer> {
-    let (sz_nrm, sz_act, sz_ao) = match &layout.fp8 {
+    let bytes = sram_bytes(layout);
+    let sram = session.alloc_sram_aligned(bytes, 128)?;
+    bind_sram(layout, sram.span())?;
+    Ok(sram)
+}
+
+fn prefill_sizes(layout: &ModelLayout) -> (u64, u64, u64) {
+    match &layout.fp8 {
         Some(f) => (f.prefill.nrm_a.bytes(), f.prefill.act.bytes(), f.prefill.ao.bytes()),
-        None => (
-            layout.prefill.nrm_a.bytes(),
-            layout.prefill.mlp_act.bytes(),
-            layout.prefill.ao_flat.bytes(),
-        ),
-    };
+        None => (layout.prefill.nrm_a.bytes(), layout.prefill.mlp_act.bytes(), layout.prefill.ao_flat.bytes()),
+    }
+}
+
+pub(super) fn sram_bytes(layout: &ModelLayout) -> u64 {
+    let (sz_nrm, sz_act, sz_ao) = prefill_sizes(layout);
     let window = if layout.fp8.is_some() { PfSlots::total(SWA_RING, layout.cache.values8()) } else { 0 };
     let dense_sram = sz_nrm * 2 + sz_act + sz_ao * 3 + window;
     let ds = PagesScratch::DECODE_SLOT_BYTES;
-    let dp = layout.pages.decode_ao_part[0].bytes();
-    let dst = layout.pages.decode_stats[0].bytes();
     let swp = layout.pages.decode_swa_part[0].bytes();
     let sws = layout.pages.decode_swa_stats[0].bytes();
     // LBF16 decode needs 2 x 19.5 MiB ping-pong banks [0..39M) disjoint from decode SWA
@@ -4111,11 +4044,20 @@ pub(super) fn place_sram(session: &mut DagSession, layout: &mut ModelLayout) -> 
     } else {
         0
     };
-    let total_sram = (44 * (1u64 << 20) + 512 * (1u64 << 10)).max(dense_sram).max(lbf16_sram);
-    let sram = session.alloc_sram_aligned(total_sram, 128)?;
+    (44 * (1u64 << 20) + 512 * (1u64 << 10)).max(dense_sram).max(lbf16_sram)
+}
+
+// TODO(rusty-bends-overhaul): the exact same placement is checked on host and bound on card.
+pub(super) fn bind_sram(layout: &mut ModelLayout, sram: Span) -> Result<()> {
+    let (sz_nrm, sz_act, sz_ao) = prefill_sizes(layout);
+    let ds = PagesScratch::DECODE_SLOT_BYTES;
+    let dp = layout.pages.decode_ao_part[0].bytes();
+    let dst = layout.pages.decode_stats[0].bytes();
+    let swp = layout.pages.decode_swa_part[0].bytes();
+    let sws = layout.pages.decode_swa_stats[0].bytes();
     let mut off = 0u64;
     let mut take = |len: u64| -> Result<Span> {
-        let sp = sram.span().subspan(off, len)?;
+        let sp = sram.subspan(off, len)?;
         off += len;
         Ok(sp)
     };
@@ -4139,7 +4081,7 @@ pub(super) fn place_sram(session: &mut DagSession, layout: &mut ModelLayout) -> 
     let mut pf_off = 0u64;
     layout.pages.pf_slots = PfSlots::new(PF_PAGE, layout.cache.values8(), |len| {
         pf_off += len;
-        Ok(sram.span().subspan(pf_off - len, len)?)
+        Ok(sram.subspan(pf_off - len, len)?)
     })?;
 
     if let Some(lb) = layout.lbf16.as_mut() {
@@ -4152,7 +4094,7 @@ pub(super) fn place_sram(session: &mut DagSession, layout: &mut ModelLayout) -> 
         // decode_ao_part/stats [0..12 MiB) are disjoint from decode_scores/probs [39..47 MiB).
         let mut lb_off = 0u64;
         let mut take_lb = |len: u64| -> Result<Span> {
-            let sp = sram.span().subspan(lb_off, len)?;
+            let sp = sram.subspan(lb_off, len)?;
             lb_off += len;
             Ok(sp)
         };
@@ -4163,7 +4105,7 @@ pub(super) fn place_sram(session: &mut DagSession, layout: &mut ModelLayout) -> 
         layout.pages.decode_swa_stats[0] = take_lb(sws)?;
         let mut full_off = 0u64;
         let mut take_full = |len: u64| -> Result<Span> {
-            let sp = sram.span().subspan(full_off, len)?;
+            let sp = sram.subspan(full_off, len)?;
             full_off += len;
             Ok(sp)
         };
@@ -4173,7 +4115,7 @@ pub(super) fn place_sram(session: &mut DagSession, layout: &mut ModelLayout) -> 
         // Alias [0..22.25 MiB) for decode attention (scores, probs, 4-chunk partials/stats, 3-layer SWA partials/stats).
         let mut dec_off = 0u64;
         let mut take_dec = |len: u64| -> Result<Span> {
-            let sp = sram.span().subspan(dec_off, len)?;
+            let sp = sram.subspan(dec_off, len)?;
             dec_off += len;
             Ok(sp)
         };
@@ -4184,7 +4126,7 @@ pub(super) fn place_sram(session: &mut DagSession, layout: &mut ModelLayout) -> 
         layout.pages.decode_swa_part = [take_dec(swp)?, take_dec(swp)?, take_dec(swp)?];
         layout.pages.decode_swa_stats = [take_dec(sws)?, take_dec(sws)?, take_dec(sws)?];
     }
-    Ok(sram)
+    Ok(())
 }
 
 /// Zero all K/V cache spans once at startup using an 8 MiB zero tile in SRAM via stock eDMA
@@ -4562,18 +4504,12 @@ impl ResidentModel {
         // reserve BEFORE opening the card so missing kernels or over-budget checkpoints fail
         // closed without acquiring the device or writing stale cache files.
         let timing_only = direct_trace::skip()?.is_some();
-        if lbf16 && timing_only {
-            return Err("GAUDIUM_DIRECT_SKIP timing run is not supported with --precision lbf16".into());
-        }
-        let lbf16_elfs = if lbf16 {
-            Some((load_lbf16_4e_elf(kernels_dir)?, load_lbf16_tile_join_elf(kernels_dir)?))
+        let packed = if lbf16 {
+            live.set_phase("loading", "checking Muse Glimmer LBF16 weights");
+            Some(Lbf16Source::open(kernels_dir, &files.model, model_dir, spec, no_cache)?)
         } else {
             None
         };
-        if lbf16 {
-            live.set_phase("loading", "checking Muse Glimmer LBF16 weights");
-            preflight_lbf16_weights(&files.model, model_dir, spec, no_cache)?;
-        }
 
         // TODO(rusty-bends-overhaul): the arena is the tapped layout plus the
         // readers' workspace, and the layout is allocated first, in one piece.
@@ -4647,32 +4583,11 @@ impl ResidentModel {
         let pending_taps = tapping.plan.map(|plan| (plan, arcs, with_block));
 
         let (t1_plan, readout_dag, block_plan, calib_dags, prefill_dags, prefill_pair_dags, draft_lm_kb) =
-            if let Some((dec_elf, join_elf)) = lbf16_elfs.as_ref() {
-                let auth_dec = authenticate_lbf16_4e(dec_elf)?;
-                let staged_dec = session.stage_kernel(&auth_dec)?;
-                let auth_join = authenticate_lbf16_tile_join(join_elf)?;
-                let staged_join = session.stage_kernel(&auth_join)?;
-
-                eprintln!("[mg-direct] encoding and uploading LBF16-4E weights...");
-                live.set_phase("loading", "uploading Muse Glimmer LBF16 weights");
-                let (lbf16_layers, draft_lm_kb) = upload_lbf16_weights(
+            if let Some(source) = packed.as_ref() {
+                let (lbf16_ctx, draft_lm_kb) = source.upload(
                     Card { session: &mut session, buffers: &[hbm], lease: tapping.lease, live },
-                    &layout,
-                    &files.model,
-                    model_dir,
-                    spec,
-                    no_cache,
-                    readout,
+                    &layout, model_dir, spec, readout,
                 )?;
-                let lbf16_ctx = Lbf16Ctx {
-                    auth_dec,
-                    staged_dec,
-                    auth_join,
-                    staged_join,
-                    layers: lbf16_layers,
-                };
-
-                live.set_phase("loading", "preparing Direct-SCAL LBF16 programs");
                 let logits = [layout.scratch.logits_out];
                 let readout_dag = session.prepare_tiled_windows_reusing(&logits, |b| {
                     Ok(direct_trace::edges(b, build_readout_nodes(b, &bound, slots, &texts, &layout)?, &logits, &[], "readout")?)
@@ -5707,6 +5622,96 @@ mod exact_tests {
             // every chunk holds at most PF_PAGES pages
             assert!(pages.iter().all(|&p| p * PF_PAGE as usize <= KV_CHUNK as usize));
         }
+    }
+
+    #[test]
+    fn packed_layer_programs_bind_for_paged_joint_and_prompt_rows() -> Result<()> {
+        use super::super::{catalog, joint, layout::WeightMode};
+        use crate::engine::{
+            direct_abi::{host_kernel, Program},
+            lbf16::{codec::{Lbf16Encoded, Lbf16Tile}, kernel::{LBF16_4E_SPEC, LBF16_TILE_JOIN_SPEC}},
+        };
+        use g2cf_exec::{arena::Arena, packets::dag::Dag, tpc::KERNEL_BYTES};
+        let mut model = ModelLayout::build_for_ctx(0x1001_6000_8000_0000, 96 << 30, Drafter::Fp8,
+            WeightMode::Lbf16, None, KV_CHUNK)?;
+        let sram = Arena::sram(g2cf_exec::arena::SRAM_BYTES)?.backing().subspan(0, sram_bytes(&model))?;
+        bind_sram(&mut model, sram)?;
+        let mut memory = Arena::hbm(model.base, 96 << 30)?;
+        memory.persistent(95 << 30, CACHE_LINE)?;
+        let code = [(); 4].map(|_| memory.persistent(KERNEL_BYTES, KERNEL_BYTES).unwrap());
+        let owned = [memory.backing(), sram];
+        let ls = &model.layers[0];
+        // Full geometry, canonical zero-escape payload, no device allocation or checkpoint.
+        let matrix = |index: usize, storage: Span| -> Result<Lbf16UploadedMatrix> {
+            let (_, rows, cols, tile_extent) = lbf16_mat_meta(0, LBF16_LAYER_MATS[index]);
+            let tiles = (0..rows).step_by(tile_extent as usize).map(|tile_offset| {
+                let tile_rows = tile_extent.min(rows - tile_offset);
+                let count = (tile_rows * cols) as usize;
+                let encoded = Lbf16Encoded {
+                    rows: (count / 512) as u32, e4: vec![0; count / 2], low: vec![0; count],
+                    lut: [0; 256], esc_meta: [0; 25], esc_data: vec![0, 0], n_esc: 0, n_esc_raw: 0,
+                };
+                Lbf16Tile { tile_offset, tile_rows, tile_cols: cols, encoded }
+            }).collect();
+            let tiled = Lbf16Tiled { rows, cols, tile_extent, layout: TileLayout::Nk, tiles };
+            let (spans, _) = Lbf16MatrixSpans::subspan_from(storage, 0, &tiled)?;
+            Ok(spans.validate_for_offline_test(&tiled)?)
+        };
+        let weights = Lbf16LayerWeights {
+            mlp_gate: matrix(0, ls.mlp_gate)?, mlp_up: matrix(1, ls.mlp_up)?, mlp_down: matrix(2, ls.mlp_down)?,
+            q_proj: matrix(3, ls.q_proj)?, gate_proj: matrix(4, ls.gate_proj)?, o_proj: matrix(5, ls.o_proj)?,
+            kv_proj: matrix(6, ls.kv_proj)?,
+        };
+        let dir = std::env::var_os("GAUDIUM_KERNELS").map(std::path::PathBuf::from);
+        let dec = dir.as_deref().map(load_lbf16_4e_elf).transpose()?;
+        let join = dir.as_deref().map(load_lbf16_tile_join_elf).transpose()?;
+        let dec = host_kernel(LBF16_4E_SPEC, None, dec.as_deref().map(authenticate_lbf16_4e).transpose()?)?;
+        let join = host_kernel(LBF16_TILE_JOIN_SPEC, None, join.as_deref().map(authenticate_lbf16_tile_join).transpose()?)?;
+        let lb = model.lbf16.unwrap();
+        let paged = (1..=16).chain([32, 64]).map(|n| (n, false));
+        let joint = (1..=16).map(|n| (n * ROWS, true));
+        for (m, verify) in paged.chain(joint).chain([(PREFILL_ROWS, false)]) {
+            let banks = Lbf16SramPlan::from_banks(if m == PREFILL_ROWS { lb.pf_hbm_banks } else { lb.sram_banks })?;
+            let layer = PackedLayer {
+                weights: &weights, banks: &banks, outs: lb.pf_tile_out,
+                dec: Lbf16Binder::offline(&owned, code[0], &dec),
+                join: |args: &[Tensor], width, space| Ok(Operation::Tpc(join.launch(
+                    &owned, code[1], args, &[width], space, Cache::Prefetch)?)),
+            };
+            let ([a, q, kv, g], post) = if m == PREFILL_ROWS {
+                let p = &model.prefill;
+                ([p.nrm_a, p.q_buf, p.kv_buf, p.gate_buf],
+                 [p.ao_flat, p.o_buf, p.nrm_b, p.mlp_gate, p.mlp_up, p.mlp_act, p.mlp_down])
+            } else {
+                super::super::batch::BatchLayout::packed_rows(model.base, if verify { m / ROWS } else { m }, verify)?
+            };
+            // Encode at the stock depth. Counts apply to these addresses and projection nodes only.
+            let pages = |nodes| -> Result<usize> {
+                let reuse = banks.reuse_spans();
+                let nodes = Dag::with_tiled_reuse(nodes, &owned, &reuse)?;
+                Ok(Dag::tiled_window_pages(&nodes, &reuse, 128)?)
+            };
+            let mut nodes = vec![];
+            layer.pre(&mut nodes, m, a, [q, kv, g], &[])?;
+            let pre_pages = pages(nodes)?;
+            let op = |i: usize, prog: Program, args: &[Span]| -> Result<Operation> {
+                let k = host_kernel(prog.spec, None, None)?;
+                Ok(Operation::Tpc(k.launch(&owned, code[i], &prog.args(args)?, prog.sig.scalars, prog.sig.space, Cache::Prefetch)?))
+            };
+            let [_, o, norm, gate, up, act, _] = post;
+            let norm_op = op(2, joint::over(catalog::rmsnorm_rows(), m), &[o, ls.pre_ff_norm, norm])?;
+            let swi = op(3, joint::over(catalog::swiglu_rows(), m), &[gate, up, act])?;
+            let mut nodes = vec![];
+            layer.post(&mut nodes, m, post, &[], [norm_op], swi)?;
+            let post_pages = pages(nodes)?;
+            assert!(pre_pages > 0 && post_pages > 0);
+            eprintln!("LBF16 projection pages rows={m} joint={verify} pre={pre_pages} post={post_pages}");
+        }
+        let actual = (0..N_LAYERS / 4).flat_map(|g| decode_parts(g, true))
+            .chain([DecodePart::Post(N_LAYERS - 1)]).collect::<Vec<_>>();
+        let want = (0..N_LAYERS).flat_map(|l| [DecodePart::Pre(l), DecodePart::Post(l)]).collect::<Vec<_>>();
+        assert_eq!(actual, want);
+        Ok(())
     }
 
     #[test]

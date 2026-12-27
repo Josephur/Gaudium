@@ -488,10 +488,10 @@ pub(super) fn print_tail() {
          \x20                       Rows selected by --profile-steps use the traced submission.\n\
          \x20 --mg-direct <H6>      Direct-SCAL for Muse-Glimmer-1.5-30B on Linux x86-64.\n\
          \x20                       BF16 or FP8 dense weights (--precision fp8) on 1 to 64 lanes,\n\
-         \x20                       or lossless compressed BF16 (--precision lbf16, 1 lane only:\n\
-         \x20                       ~10.9 GiB less card memory, bit-exact BF16 tokens, 0.73-0.77x\n\
-         \x20                       decode and 0.71-0.83x prefill speed of raw BF16, cached under\n\
-         \x20                       <model>-gaudium-pc/lbf16).\n\
+         \x20                       or lossless compressed BF16 (--precision lbf16) on the same\n\
+         \x20                       lanes: ~10.9 GiB less card memory, bit-exact BF16 tokens, on\n\
+         \x20                       one lane 0.73-0.77x decode and 0.71-0.83x prefill speed of raw\n\
+         \x20                       BF16, cached under <model>-gaudium-pc/lbf16).\n\
          \x20                       One lane holds up to 1048576 tokens of text or images, two or\n\
          \x20                       more lanes a multiple of 512 tokens each. Up to\n\
          \x20                       16 lanes, and any lane above 8192 tokens, read keys in 16384-key\n\
@@ -598,6 +598,10 @@ pub(super) fn print_tail() {
          \x20                       Use --out-jsonl <file> to save results. For FP8 supply\n\
          \x20                       --precision fp8 and --fp8-act <file> from one-lane calibration.\n\
          \x20                       Use --kv-cache bf16, bf16-fp8 or fp8 for its caches.\n\
+         \x20                       --precision lbf16 packs the BF16 weights without loss, and\n\
+         \x20                       --lm-head fp8 reads the output layer in FP8. With up to 16\n\
+         \x20                       lanes, --draft-model <dir> adds the DFlash2 drafter, in\n\
+         \x20                       BF16 or, with --draft-fp8 1, in FP8.\n\
          \x20                       --max-ctx is per lane, as for --mg-direct with --parallel.\n\
          \x20 --ik2-direct <H6>     Direct-SCAL for Inkling 2 on Linux x86-64 (--generate first).\n\
          \x20                       One lane, BF16 weights or, with --precision\n\
@@ -1359,10 +1363,11 @@ pub(super) fn print_tail() {
          \x20                       takes too; not with --fp8-calibrate), and fp8-all covers every\n\
          \x20                       matrix of its layers. The embedding, the output layer and the\n\
          \x20                       norms stay BF16. Or\n\
-         \x20                       lbf16 (opt-in lossless BF16 weight compression, 1-lane Direct\n\
-         \x20                       Muse Glimmer only: ~10.9 GiB less card memory, bit-exact BF16\n\
-         \x20                       tokens, 0.73-0.77x decode and 0.71-0.83x prefill speed of raw\n\
-         \x20                       BF16, cached under <model>-gaudium-pc/lbf16; refused elsewhere).\n\
+         \x20                       lbf16 (opt-in lossless BF16 weight compression, Direct Muse\n\
+         \x20                       Glimmer only: ~10.9 GiB less card memory, bit-exact BF16\n\
+         \x20                       tokens, on one lane 0.73-0.77x decode and 0.71-0.83x prefill\n\
+         \x20                       speed of raw BF16, cached under <model>-gaudium-pc/lbf16;\n\
+         \x20                       refused elsewhere).\n\
          \x20 --ple-tier <SPEC>       Qwen4 PLE storage: auto, hbm, ram, nvme or a comma-separated\n\
          \x20                       split such as hbm:20%,ram:50%,nvme or ram:16g,nvme. On Direct\n\
          \x20                       Qwen4, auto/ram/nvme load in the background after ready with\n\

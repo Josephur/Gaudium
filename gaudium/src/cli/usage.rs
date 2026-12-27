@@ -962,10 +962,10 @@ pub(super) fn print_operator_reference() {
          \x20                       shared experts and the recurrent mixers' two wide products;\n\
          \x20                       its attention stays BF16 (see --nemochonk-direct). The\n\
          \x20                       embedding, the output layer and the norms stay BF16. Or\n\
-         \x20                       lbf16 (opt-in lossless BF16 compression, 1-lane Direct\n\
-         \x20                       Muse Glimmer only: ~10.9 GiB less card memory, bit-exact\n\
-         \x20                       tokens, 0.73-0.77x decode and 0.71-0.83x prefill speed of\n\
-         \x20                       raw BF16; refused on other routes)\n\
+         \x20                       lbf16 (opt-in lossless BF16 compression, Direct Muse\n\
+         \x20                       Glimmer only: ~10.9 GiB less card memory, bit-exact\n\
+         \x20                       tokens, on one lane 0.73-0.77x decode and 0.71-0.83x\n\
+         \x20                       prefill speed of raw BF16; refused on other routes)\n\
          \x20 --lm-head <id=p>      Readout-matrix (lm_head) precision of model <id>: bf16 (default),\n\
          \x20                       fp8 (opt-in, for an untied model of the Qwen3 family with FP8\n\
          \x20                       weights and for Muse Glimmer with any weights: half the\n\

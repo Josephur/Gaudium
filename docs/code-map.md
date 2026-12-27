@@ -663,7 +663,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 ### `gaudium/src/engine/muse_glimmer/direct/`
 
 - `abi.rs`: Static ABI signatures and SHA-384 authentication for Muse Glimmer Direct-SCAL TPC kernels
-- `batch.rs`: Generalized continuous-batching Direct-SCAL engine for Muse Glimmer 1.5 30B (BF16 or FP8 dense weights)
+- `batch.rs`: Generalized continuous-batching Direct-SCAL engine for Muse Glimmer 1.5 30B (BF16, LBF16 or FP8 dense weights)
 - `catalog.rs`: SHA-384-pinned TPC-C kernel catalog for Muse Glimmer 1.5 30B Direct-SCAL
 - `engine.rs`: `GenEngine` implementation for Muse Glimmer 1.5 30B Direct-SCAL (BF16 or FP8 dense weights, 1 lane, up to 1,048,576 ctx, greedy or sampled)
 - `fusion.rs`: DFusion on the 16-row Direct block verifier of Muse Glimmer 1.5

@@ -285,13 +285,16 @@ pub(super) fn with(cfg: &ServerConfig, id: &str, choice: &Choice) -> Result<Serv
     if from.as_ref().is_none_or(|f| f.weights != choice.weights) {
         o.precision = Some(choice.weights.precision().ok_or("Low-bit files are models of their own.")?);
     }
+    // TODO(rusty-bends-overhaul): a packed target never borrows activation scales;
+    // only its independently selected FP8 head or drafter may need the cache.
     let fp8 = choice.weights.precision().is_some_and(|p| p.converts());
-    if (fp8 || choice.draft_fp8 == Some(true)) && o.fp8_act.is_none() && o.fp8_cache.is_none() {
+    let fp8_reader = choice.head_fp8 || choice.draft_fp8 == Some(true);
+    if (fp8 || fp8_reader) && o.fp8_act.is_none() && o.fp8_cache.is_none() {
         (o.fp8_act, o.fp8_cache) = lender.unwrap_or_default();
     }
     if !fp8 {
         o.fp8_act = None;
-        o.fp8_cache = o.fp8_cache.take().filter(|_| choice.draft_fp8 == Some(true));
+        o.fp8_cache = o.fp8_cache.take().filter(|_| fp8_reader);
     }
     if from.as_ref().is_none_or(|f| (f.weights, f.cache) != (choice.weights, choice.cache)) {
         let (dtype, values) = crate::core::kv_cache::parse_kv_cache(choice.cache.word()).ok_or("Unknown cache format")?;

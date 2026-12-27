@@ -267,9 +267,6 @@ fn kept_beside(cfg: &EngineConfig, profile: bool, usable: impl FnOnce() -> Optio
         return Ok(cfg.clone());
     }
     if cfg.lanes > 1 {
-        if cfg.precision == WeightPrecision::Lbf16 {
-            return Err("Direct Muse Glimmer --precision lbf16 supports 1 lane only".into());
-        }
         return lanes_beside(cfg, profile, usable().unwrap_or(u64::MAX));
     }
     // a prompt on disk is a kept position, so the load keeps one where it has room for it
@@ -807,15 +804,11 @@ pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
         );
     }
     steer_plan_of(cfg)?;
-    // TODO(rusty-bends-overhaul): FP8 dense weights run on 1 lane or batched lanes; LBF16 runs on
-    // 1 lane only, never with FP8 calibration or FP8 activation scales.
+    // TODO(rusty-bends-overhaul): every lane shares the packed BF16 matrices, without FP8 activation scales.
     let wmode = weight_mode(cfg).ok_or(
         "--precision hybrid-moe-fp8 is for mixture-of-experts models; Direct Muse Glimmer takes bf16, fp8 or lbf16",
     )?;
     if wmode.is_lbf16() {
-        if cfg.lanes != 1 {
-            return Err("Direct Muse Glimmer --precision lbf16 supports 1 lane only".into());
-        }
         if cfg.fp8_calibrate {
             return Err("Direct Muse Glimmer --fp8-calibrate measures BF16 weights, not --precision lbf16".into());
         }
@@ -2879,7 +2872,7 @@ mod tests {
         assert_eq!([false, true].map(|fp8| Drafter::resolve(false, fp8)), [Drafter::Absent; 2]);
         let mut c = cfg(1, spec(SpecMethod::DFlash2 { draft_model: PathBuf::from("assistant") }, &[15]));
         c.max_ctx = 131_072;
-        for precision in [WeightPrecision::Bf16, WeightPrecision::Fp8] {
+        for precision in [WeightPrecision::Bf16, WeightPrecision::Fp8, WeightPrecision::Lbf16] {
             c.precision = precision;
             let bytes = |asked| {
                 let mut c = c.clone();
@@ -2914,12 +2907,12 @@ mod tests {
         c.precision = WeightPrecision::Fp8;
         c.fp8_calibrate = true;
         assert!(descriptor(&c).unwrap_err().contains("calibration"));
-        // LBF16 refuses batched lanes, FP8 calibration, and FP8 activation scales before opening a card.
+        // LBF16 refuses FP8 calibration, and FP8 activation scales before opening a card.
         let mut c = cfg(2, None);
         c.max_ctx = 4096;
         c.precision = WeightPrecision::Lbf16;
-        assert!(descriptor(&c).unwrap_err().contains("1 lane"));
-        assert!(serving_bytes_for(&c, false).unwrap_err().contains("1 lane"));
+        let packed = serving_bytes_for(&c, false).unwrap();
+        assert!(packed + (10 << 30) < bf16_batch && fp8_batch < packed);
         let mut c = cfg(1, None);
         c.precision = WeightPrecision::Lbf16;
         c.fp8_calibrate = true;

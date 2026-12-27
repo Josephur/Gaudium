@@ -1187,14 +1187,15 @@ Serve options:
                         shared experts and the recurrent mixers' two wide products;
                         its attention stays BF16 (see --nemochonk-direct). The
                         embedding, the output layer and the norms stay BF16. Or
-                        lbf16 (opt-in lossless BF16 compression, 1-lane Direct
-                        Muse Glimmer only: ~10.9 GiB less card memory, bit-exact
-                        tokens, 0.73-0.77x decode and 0.71-0.83x prefill speed of
-                        raw BF16; refused on other routes)
+                        lbf16 (opt-in lossless BF16 compression, Direct Muse
+                        Glimmer only: ~10.9 GiB less card memory, bit-exact
+                        tokens, on one lane 0.73-0.77x decode and 0.71-0.83x
+                        prefill speed of raw BF16; refused on other routes)
   --lm-head <id=p>      Readout-matrix (lm_head) precision of model <id>: bf16 (default),
                         fp8 (opt-in, for an untied model of the Qwen3 family with FP8
-                        weights: half the matrix's bytes; its K=0 stream is its own
-                        and the reference of its drafter; see --lm-head under generate)
+                        weights and for Muse Glimmer with any weights: half the
+                        matrix's bytes; its K=0 stream is its own and the reference
+                        of its drafter; see --lm-head under generate)
   --draft-k <N[,N..]>   DSpine drafts verified per launch (default: 7,15 adaptive)
                         Requires a served DSpine model. MTP, DFlash2 and assistant
                         models keep their engine defaults on mixed servers.
@@ -2003,10 +2004,10 @@ Generate options:
                         Rows selected by --profile-steps use the traced submission.
   --mg-direct <H6>      Direct-SCAL for Muse-Glimmer-1.5-30B on Linux x86-64.
                         BF16 or FP8 dense weights (--precision fp8) on 1 to 64 lanes,
-                        or lossless compressed BF16 (--precision lbf16, 1 lane only:
-                        ~10.9 GiB less card memory, bit-exact BF16 tokens, 0.73-0.77x
-                        decode and 0.71-0.83x prefill speed of raw BF16, cached under
-                        <model>-gaudium-pc/lbf16).
+                        or lossless compressed BF16 (--precision lbf16) on the same
+                        lanes: ~10.9 GiB less card memory, bit-exact BF16 tokens, on
+                        one lane 0.73-0.77x decode and 0.71-0.83x prefill speed of raw
+                        BF16, cached under <model>-gaudium-pc/lbf16).
                         One lane holds up to 1048576 tokens of text or images, two or
                         more lanes a multiple of 512 tokens each. Up to
                         16 lanes, and any lane above 8192 tokens, read keys in 16384-key
@@ -2113,6 +2114,10 @@ Generate options:
                         Use --out-jsonl <file> to save results. For FP8 supply
                         --precision fp8 and --fp8-act <file> from one-lane calibration.
                         Use --kv-cache bf16, bf16-fp8 or fp8 for its caches.
+                        --precision lbf16 packs the BF16 weights without loss, and
+                        --lm-head fp8 reads the output layer in FP8. With up to 16
+                        lanes, --draft-model <dir> adds the DFlash2 drafter, in
+                        BF16 or, with --draft-fp8 1, in FP8.
                         --max-ctx is per lane, as for --mg-direct with --parallel.
   --ik2-direct <H6>     Direct-SCAL for Inkling 2 on Linux x86-64 (--generate first).
                         One lane, BF16 weights or, with --precision
@@ -2874,10 +2879,11 @@ Generate options:
                         takes too; not with --fp8-calibrate), and fp8-all covers every
                         matrix of its layers. The embedding, the output layer and the
                         norms stay BF16. Or
-                        lbf16 (opt-in lossless BF16 weight compression, 1-lane Direct
-                        Muse Glimmer only: ~10.9 GiB less card memory, bit-exact BF16
-                        tokens, 0.73-0.77x decode and 0.71-0.83x prefill speed of raw
-                        BF16, cached under <model>-gaudium-pc/lbf16; refused elsewhere).
+                        lbf16 (opt-in lossless BF16 weight compression, Direct Muse
+                        Glimmer only: ~10.9 GiB less card memory, bit-exact BF16
+                        tokens, on one lane 0.73-0.77x decode and 0.71-0.83x prefill
+                        speed of raw BF16, cached under <model>-gaudium-pc/lbf16;
+                        refused elsewhere).
   --ple-tier <SPEC>       Qwen4 PLE storage: auto, hbm, ram, nvme or a comma-separated
                         split such as hbm:20%,ram:50%,nvme or ram:16g,nvme. On Direct
                         Qwen4, auto/ram/nvme load in the background after ready with
@@ -2886,7 +2892,8 @@ Generate options:
                         fp8_143 codes with one power-of-two scale per vocabulary row, read
                         by an FP8 GEMM: half the matrix's HBM and bytes read per step).
                         For Qwen3, Qwen3.6 and Qwen3.8 with FP8 weights and untied
-                        embeddings, on one or several lanes. Any other load is refused
+                        embeddings, and for Muse Glimmer with BF16, FP8 or LBF16 weights,
+                        on one or several lanes. Any other load is refused
                         with the reason. The cast scale of the final-norm rows is derived
                         from the norm's weight (no calibration). A precision of its own:
                         its K=0 stream is not the BF16 head's, and it is the reference of
