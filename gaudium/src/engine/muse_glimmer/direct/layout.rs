@@ -90,57 +90,58 @@ pub(super) struct LayerSpans<S = Span> {
     pub(super) mlp_gate: Span,
     pub(super) mlp_up: Span,
     pub(super) mlp_down: Span,
-    /// `[64] f32` static FP8 scale table (`fp8_onescale::sidx`); unused with BF16 weights.
+    /// `[64] f32` static FP8 scale table (`fp8_onescale::sidx`); used for FP8 projections or FP8 values.
     pub(super) scale: S,
-    /// SWA layers: `k_cache` = `[128, SWA_RING, 2]` BF16, `v_cache` = `[256, SWA_RING]` paired-KV.
-    /// Full layers: `k_cache` = `[128, 16384, 2, kv_chunks]` BF16, `v_cache` = `[256, 4096, kv_chunks * 4]` paired-KV.
-    /// The values are BF16, or FP8 with [`ModelLayout::values8`].
+    pub(super) cache: Numbers,
+    /// SWA layers: `k_cache` = `[128, SWA_RING, 2]`, `v_cache` = `[256, SWA_RING]` paired-KV.
+    /// Full layers: `k_cache` = `[128, 16384, 2, kv_chunks]`, `v_cache` = `[256, 4096, kv_chunks * 4]` paired-KV.
+    /// Key and value widths follow the target cache format.
     pub(super) k_cache: Span,
     pub(super) v_cache: Span,
 }
 
 /// How the keys of a full layer lie in every run of positions, and the queries of a step: each head has
 /// a block of its own ([`LayerSpans::k_page`]).
-pub(super) const ATTENTION_BLOCKS: [Blocks; 2] = {
-    let row = HEAD_DIM as u64 * 2;
+// TODO(rusty-bends-overhaul): the reader sees the same head stride for Q and K as the prep.
+pub(super) fn attention_blocks(cache: Numbers) -> [Blocks; 2] {
+    let row = HEAD_DIM as u64 * cache.key().bytes();
     [Blocks { count: N_KV_HEADS as u64, row }, Blocks { count: Q_DIM as u64 / HEAD_DIM as u64, row }]
-};
+}
 
 impl LayerSpans {
-    /// Bytes of the V of as many tokens as have `k` bytes of K (BF16 values take as many, FP8 values half).
-    // TODO(rusty-bends-overhaul): K and V hold the same number of elements, so the ratio is exact.
-    fn v_bytes(&self, k: u64) -> u64 {
-        k * self.v_cache.bytes() / self.k_cache.bytes()
+    // TODO(rusty-bends-overhaul): each head has one row per token in the selected storage width.
+    fn k_bytes(&self, rows: u32) -> u64 {
+        u64::from(rows) * u64::from(HEAD_DIM) * self.cache.key().bytes()
     }
 
-    /// Contiguous `[128, 16384, 2]` BF16 subspan for global K chunk `c` (`0..kv_chunks`).
+    /// Contiguous `[128, 16384, 2]` subspan for global K chunk `c` (`0..kv_chunks`).
     pub(super) fn k_chunk(&self, c: usize) -> Result<Span> {
-        let chunk_bytes = bf16_bytes(u64::from(N_KV_HEADS) * u64::from(KV_CHUNK) * u64::from(HEAD_DIM));
+        let chunk_bytes = self.k_bytes(KV_CHUNK) * u64::from(N_KV_HEADS);
         Ok(self.k_cache.subspan(c as u64 * chunk_bytes, chunk_bytes)?)
     }
 
-    /// Contiguous `[128, 4096]` BF16 subspan for global K page `(c, head, page)`.
+    /// Contiguous `[128, 4096]` subspan for global K page `(c, head, page)`.
     pub(super) fn k_page(&self, c: usize, head: usize, page: usize) -> Result<Span> {
-        let head_bytes = bf16_bytes(u64::from(KV_CHUNK) * u64::from(HEAD_DIM));
-        let page_bytes = bf16_bytes(u64::from(PF_PAGE) * u64::from(HEAD_DIM));
+        let head_bytes = self.k_bytes(KV_CHUNK);
+        let page_bytes = self.k_bytes(PF_PAGE);
         Ok(self.k_chunk(c)?.subspan(head as u64 * head_bytes + page as u64 * page_bytes, page_bytes)?)
     }
 
-    /// Contiguous `[128, SWA_RING]` BF16 subspan for SWA K head `head` (`0..2`).
+    /// Contiguous `[128, SWA_RING]` subspan for SWA K head `head` (`0..2`).
     pub(super) fn k_swa_head(&self, head: usize) -> Result<Span> {
-        let head_bytes = bf16_bytes(u64::from(SWA_RING) * u64::from(HEAD_DIM));
+        let head_bytes = self.k_bytes(SWA_RING);
         Ok(self.k_cache.subspan(head as u64 * head_bytes, head_bytes)?)
     }
 
     /// Contiguous `[256, 4096, 4]` subspan for global paired-KV V chunk `c` (`0..kv_chunks`).
     pub(super) fn v_chunk(&self, c: usize) -> Result<Span> {
-        let chunk_bytes = self.v_bytes(bf16_bytes(u64::from(N_KV_HEADS) * u64::from(KV_CHUNK) * u64::from(HEAD_DIM)));
+        let chunk_bytes = u64::from(KV_DIM * KV_CHUNK) * self.cache.value().bytes();
         Ok(self.v_cache.subspan(c as u64 * chunk_bytes, chunk_bytes)?)
     }
 
     /// Contiguous `[256, 4096]` subspan for global paired-KV V page `(c, page)`.
     pub(super) fn v_page(&self, c: usize, page: usize) -> Result<Span> {
-        let page_bytes = self.v_bytes(bf16_bytes(u64::from(PF_PAGE) * u64::from(2 * HEAD_DIM)));
+        let page_bytes = u64::from(KV_DIM * PF_PAGE) * self.cache.value().bytes();
         Ok(self.v_chunk(c)?.subspan(page as u64 * page_bytes, page_bytes)?)
     }
 }
@@ -157,7 +158,7 @@ pub(super) struct ScratchSpans {
     pub(super) q_buf: Span,       // [4096] BF16
     pub(super) kv_buf: Span,      // [512] BF16
     pub(super) gate_buf: Span,    // [4096] BF16
-    pub(super) q_grouped: Span,   // [128, 16, 2] BF16 (zero padding)
+    pub(super) q_grouped: Span,   // [128, 16, 2] in the key format (zero padding)
     pub(super) ao_flat: Span,     // [4096] BF16
     pub(super) o_buf: Span,       // [6656] BF16
     pub(super) mlp_gate: Span,    // [19968] BF16
@@ -186,7 +187,7 @@ pub(super) struct BlockScratch {
     pub(super) q_buf: Span,       // [Q_DIM, ROWS] BF16
     pub(super) kv_buf: Span,      // [512, ROWS] BF16
     pub(super) gate_buf: Span,    // [Q_DIM, ROWS] BF16
-    pub(super) q_grouped: Span,   // [128, 256, 2] BF16 (zero padding)
+    pub(super) q_grouped: Span,   // [128, 256, 2] in the key format (zero padding)
     pub(super) ao_flat: Span,     // [Q_DIM, ROWS] BF16
     pub(super) o_buf: Span,       // [HIDDEN, ROWS] BF16
     pub(super) mlp_gate: Span,    // [INTER, ROWS] BF16
@@ -361,8 +362,9 @@ impl PrefillScratch {
             _ => self.residual(2 * (N_LAYERS - 1) + 2),
         }
     }
+    // TODO(rusty-bends-overhaul): the prefill queries split evenly into PF_SUBS disjoint blocks.
     pub(super) fn q_sub(&self, s: usize) -> Result<Span> {
-        let bytes = bf16_bytes(u64::from(N_KV_HEADS) * u64::from(PF_M_ATTN) * u64::from(HEAD_DIM));
+        let bytes = self.q_grouped.bytes() / PF_SUBS as u64;
         Ok(self.q_grouped.subspan(s as u64 * bytes, bytes)?)
     }
 }
@@ -505,10 +507,11 @@ impl PagesScratch {
         Ok(self.stage_cursor.subspan(0, 4)?)
     }
 
-    /// Staged K page `[128, 4096]` BF16 for `(head, page)`.
+    /// Staged K page `[128, 4096]` for `(head, page)`.
+    // TODO(rusty-bends-overhaul): the staged chunk holds PF_PAGES equal pages per head in the key width.
     pub(super) fn stage_k_page(&self, head: usize, page: usize) -> Result<Span> {
-        let head_bytes = bf16_bytes(u64::from(KV_CHUNK) * u64::from(HEAD_DIM));
-        let page_bytes = bf16_bytes(u64::from(PF_PAGE) * u64::from(HEAD_DIM));
+        let head_bytes = self.stage_k.bytes() / u64::from(N_KV_HEADS);
+        let page_bytes = head_bytes / PF_PAGES as u64;
         Ok(self.stage_k.subspan(head as u64 * head_bytes + page as u64 * page_bytes, page_bytes)?)
     }
 
@@ -805,8 +808,8 @@ pub(super) struct ModelLayout {
     pub(super) total_bytes: u64,
     pub(super) weight_bytes: u64,
     pub(super) kv_bytes: u64,
-    /// The values are stored as FP8, times a power of two per layer (`fp8_onescale::store_values`), in the row order of the FP8 attention weights they meet.
-    pub(super) values8: bool,
+    /// FP8 values use a power of two per layer and the row order of the FP8 attention weights.
+    pub(super) cache: Numbers,
     /// The blocks that hold every sliding-window cache: the target's, and the drafter's.
     pub(super) rings: Vec<Span>,
     pub(super) scratch_bytes: u64,
@@ -842,22 +845,23 @@ pub(super) struct ModelLayout {
     pub(super) steer_scratch_bytes: u64,
 }
 
-/// The formats of the target's dense weights and of what its attention works on. The keys are BF16.
+pub(crate) use crate::engine::direct_pages::joint::Numbers;
+
+/// The target's dense projections and the independently selected attention cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Formats {
     /// The dense projections.
     pub(crate) weights: WeightMode,
-    /// The probabilities and the V caches are FP8.
-    pub(crate) values8: bool,
+    pub(crate) cache: Numbers,
 }
 
 impl Formats {
-    pub(crate) const BF16: Self = Self { weights: WeightMode::Bf16, values8: false };
+    pub(crate) const BF16: Self = Self { weights: WeightMode::Bf16, cache: Numbers::Bf16 };
 
     /// `asked`: the values `--kv-cache` names (`core::kv_cache::parse_kv_cache`); BF16 ones without a name.
     // TODO(rusty-bends-overhaul): FP8 values are never in a load that did not name them.
     pub(super) fn resolve(weights: WeightMode, asked: Option<bool>) -> Self {
-        Self { weights, values8: asked == Some(true) }
+        Self { weights, cache: if asked == Some(true) { Numbers::Values8 } else { Numbers::Bf16 } }
     }
 
     /// The formats of the load that `spec` describes ([`super::descriptor`]).
@@ -868,7 +872,14 @@ impl Formats {
             (_, true) => WeightMode::Lbf16,
             _ => WeightMode::Bf16,
         };
-        Self { weights, values8: crate::engine::fp8_values(spec) }
+        let cache = if spec.kv_dtype == crate::verified::KvDtype::KvFp8 {
+            Numbers::Fp8
+        } else if crate::engine::fp8_values(spec) {
+            Numbers::Values8
+        } else {
+            Numbers::Bf16
+        };
+        Self { weights, cache }
     }
 
     pub(crate) fn fp8(self) -> bool {
@@ -1070,7 +1081,10 @@ impl ModelLayout {
         max_ctx: u32,
         steer_layer: Option<usize>,
     ) -> Result<Self> {
-        let Formats { weights: mode, values8 } = formats.into();
+        let Formats { weights: mode, cache } = formats.into();
+        let values8 = cache.values8();
+        // TODO(rusty-bends-overhaul): the prep and score product agree on Q and K element width.
+        let qk = |elements: u64| elements * cache.key().bytes();
         let (fp8, lbf16) = (mode.is_fp8(), mode.is_lbf16());
         let mut a = Allocator {
             ar: Arena::hbm(base, capacity)?,
@@ -1129,7 +1143,8 @@ impl ModelLayout {
                 a.alloc(mlp_gu_bytes)?,
                 a.alloc(mlp_gu_bytes)?,
                 a.alloc(mlp_down_bytes)?,
-                if fp8 { Some(a.alloc(256)?) } else { None },
+                // TODO(rusty-bends-overhaul): every layer using FP8 projections or values owns one 64-word table.
+                if fp8 || values8 { Some(a.alloc(256)?) } else { None },
             ));
         }
         let weight_bytes = a.used - w_start;
@@ -1138,15 +1153,15 @@ impl ModelLayout {
         // The rings are one block: it is what later rows overwrite, so what prompt reuse copies.
         let ring = u64::from(SWA_RING);
         let kv_start = a.used;
-        let ring_bytes = bf16_bytes(nkv * ring * dh);
+        let ring_bytes = qk(nkv * ring * dh);
         let sliding = (0..N_LAYERS).filter(|&l| !is_full_layer(l)).count() as u64;
         // TODO(rusty-bends-overhaul): FP8 values take one byte an element, BF16 values two; every
         // V span of the layout (rings, chunks, staging) has the format `values8` names.
-        let v_of = |k: u64| if values8 { k / 2 } else { k };
+        let v_of = |k: u64| k / cache.key().bytes() * cache.value().bytes();
         let mut rings = vec![a.alloc(sliding * (ring_bytes + v_of(ring_bytes)))?];
         let mut ring_at = 0;
         let mut layers = Vec::with_capacity(N_LAYERS);
-        // BF16 weights carry no scale table; the span then aliases the layer's input norm (never read).
+        // BF16 projections and BF16 values together carry no scale table; the span then aliases the layer's input norm (never read).
         for (l, (
             in_norm,
             post_attn_norm,
@@ -1162,7 +1177,7 @@ impl ModelLayout {
             scale,
         )) in layer_w.into_iter().enumerate()
         {
-            let mut cache = |bytes: u64| -> Result<Span> {
+            let mut take_cache = |bytes: u64| -> Result<Span> {
                 if is_full_layer(l) {
                     return a.alloc(bytes);
                 }
@@ -1170,8 +1185,8 @@ impl ModelLayout {
                 ring_at += bytes;
                 Ok(part)
             };
-            let k_bytes = if is_full_layer(l) { bf16_bytes(nkv * full_kv_len * dh) } else { ring_bytes };
-            let (k_cache, v_cache) = (cache(k_bytes)?, cache(v_of(k_bytes))?);
+            let k_bytes = if is_full_layer(l) { qk(nkv * full_kv_len * dh) } else { ring_bytes };
+            let (k_cache, v_cache) = (take_cache(k_bytes)?, take_cache(v_of(k_bytes))?);
             layers.push(LayerSpans {
                 in_norm,
                 post_attn_norm,
@@ -1185,6 +1200,7 @@ impl ModelLayout {
                 mlp_up,
                 mlp_down,
                 scale: scale.unwrap_or(in_norm),
+                cache,
                 k_cache,
                 v_cache,
             });
@@ -1203,7 +1219,7 @@ impl ModelLayout {
         let q_buf = a.alloc(bf16_bytes(q))?;
         let kv_buf = a.alloc(bf16_bytes(2 * kv))?;
         let gate_buf = a.alloc(bf16_bytes(q))?;
-        let q_grouped = a.alloc(bf16_bytes(nkv * u64::from(T1_Q_ROWS) * dh))?;
+        let q_grouped = a.alloc(qk(nkv * u64::from(T1_Q_ROWS) * dh))?;
         let ao_flat = a.alloc(bf16_bytes(q))?;
         let o_buf = a.alloc(bf16_bytes(h))?;
         let mlp_gate = a.alloc(bf16_bytes(inter))?;
@@ -1229,7 +1245,7 @@ impl ModelLayout {
         let b_q_buf = a.alloc(bf16_bytes(q * r))?;
         let b_kv_buf = a.alloc(bf16_bytes(2 * kv * r))?;
         let b_gate_buf = a.alloc(bf16_bytes(q * r))?;
-        let b_q_grouped = a.alloc(bf16_bytes(nkv * u64::from(BLOCK_Q_ROWS) * dh))?;
+        let b_q_grouped = a.alloc(qk(nkv * u64::from(BLOCK_Q_ROWS) * dh))?;
         let b_ao_flat = a.alloc(bf16_bytes(q * r))?;
         let b_o_buf = a.alloc(bf16_bytes(h * r))?;
         let b_mlp_gate = a.alloc(bf16_bytes(inter * r))?;
@@ -1267,7 +1283,7 @@ impl ModelLayout {
         let pf_q_buf = a.alloc(bf16_bytes(q * pr))?;
         let pf_kv_buf = a.alloc(bf16_bytes(2 * kv * pr))?;
         let pf_gate_buf = a.alloc(bf16_bytes(q * pr))?;
-        let pf_q_grouped = a.alloc(bf16_bytes(nkv * pm * dh * PF_SUBS as u64))?;
+        let pf_q_grouped = a.alloc(qk(nkv * pm * dh * PF_SUBS as u64))?;
         let pf_ao_flat = a.alloc(bf16_bytes(q * pr))?;
         let pf_ao_flat_swa = [pf_ao_flat, a.alloc(bf16_bytes(q * pr))?, a.alloc(bf16_bytes(q * pr))?];
         let pages = {
@@ -1280,8 +1296,8 @@ impl ModelLayout {
             PagesScratch {
                 group_cursors: a.alloc(u64::from(MAX_CHUNKS) * CACHE_LINE)?,
                 stage_cursor: a.alloc(CACHE_LINE)?,
-                stage_k: a.alloc(bf16_bytes(nkv * u64::from(KV_CHUNK) * dh))?,
-                stage_v: a.alloc(v_of(bf16_bytes(nkv * u64::from(KV_CHUNK) * dh)))?,
+                stage_k: a.alloc(qk(nkv * u64::from(KV_CHUNK) * dh))?,
+                stage_v: a.alloc(v_of(qk(nkv * u64::from(KV_CHUNK) * dh)))?,
                 decode_scores: [
                     a.alloc(PagesScratch::DECODE_SLOT_BYTES)?,
                     a.alloc(PagesScratch::DECODE_SLOT_BYTES)?,
@@ -1355,7 +1371,7 @@ impl ModelLayout {
             q_buf: a.alloc(bf16_bytes(q * pr))?,
             kv_buf: a.alloc(bf16_bytes(2 * kv * pr))?,
             gate_buf: a.alloc(bf16_bytes(q * pr))?,
-            q_grouped: a.alloc(bf16_bytes(nkv * pm * dh * PF_SUBS as u64))?,
+            q_grouped: a.alloc(qk(nkv * pm * dh * PF_SUBS as u64))?,
             ao_flat_swa: [pfb_ao_flat; 3],
             ao_flat: pfb_ao_flat,
             o_buf: a.alloc(bf16_bytes(h * pr))?,
@@ -1613,13 +1629,13 @@ impl ModelLayout {
         let (kept_t1, kept_block) = match retain {
             None => (None, None),
             Some(retain) => {
-                let block = Kept::take(retain, [bf16_bytes(h * r), bf16_bytes(nkv * m256 * dh)], |bytes| a.alloc(bytes))?;
+                let block = Kept::take(retain, [bf16_bytes(h * r), qk(nkv * m256 * dh)], |bytes| a.alloc(bytes))?;
                 let mut first = block;
                 for plane in first.outputs.iter_mut().flatten() {
                     *plane = plane.subspan(0, bf16_bytes(h))?;
                 }
                 if let Some((_, q)) = &mut first.query {
-                    *q = a.alloc(bf16_bytes(nkv * 16 * dh))?;
+                    *q = a.alloc(qk(nkv * 16 * dh))?;
                 }
                 (Some(first), Some(block))
             }
@@ -1674,7 +1690,7 @@ impl ModelLayout {
             total_bytes,
             weight_bytes,
             kv_bytes,
-            values8,
+            cache,
             rings,
             scratch_bytes,
             kv_chunks,
@@ -1800,10 +1816,33 @@ mod tests {
     #[test]
     fn the_values_are_fp8_only_when_named() {
         for weights in [WeightMode::Bf16, WeightMode::Fp8, WeightMode::Lbf16] {
-            let of = |asked| Formats::resolve(weights, asked).values8;
-            assert_eq!([None, Some(false)].map(of), [false; 2], "{weights:?}");
+            let of = |asked| Formats::resolve(weights, asked).cache.values8();
+            assert_eq!([None, Some(false), Some(true)].map(of), [false, false, true], "{weights:?}");
         }
-        assert!(Formats::resolve(WeightMode::Fp8, Some(true)).values8);
+    }
+
+    #[test]
+    fn cache_widths_cover_the_rings_and_whole_chunks_with_or_without_a_drafter() {
+        let ctx = KV_CHUNK + 1;
+        let elements = (39 * u64::from(SWA_RING) + 13 * 2 * u64::from(KV_CHUNK)) * u64::from(KV_DIM);
+        for weights in [WeightMode::Lbf16, WeightMode::Bf16, WeightMode::Fp8] {
+            for drafter in [Drafter::Absent, Drafter::Bf16, Drafter::Fp8] {
+                for (cache, k, v) in [(Numbers::Bf16, 2, 2), (Numbers::Values8, 2, 1), (Numbers::Fp8, 1, 1)] {
+                    let formats = Formats { weights, cache };
+                    let bytes = ModelLayout::required_hbm_bytes_for_ctx(drafter, formats, None, ctx);
+                    let l = ModelLayout::build_for_ctx(0x1001_6000_8000_0000, bytes, drafter, formats, None, ctx).unwrap();
+                    assert_eq!(l.kv_bytes, elements * (k + v));
+                    assert_eq!(l.rings[0].bytes(), 39 * u64::from(SWA_RING * KV_DIM) * (k + v));
+                    assert_eq!(l.layers[3].k_chunk(1).unwrap().bytes(), l.pages.stage_k.bytes());
+                    assert_eq!(l.layers[3].v_chunk(1).unwrap().bytes(), l.pages.stage_v.bytes());
+                    assert!(l.layers[3].k_chunk(2).is_err());
+                    assert_eq!(l.layers[3].k_page(1, 1, 3).unwrap().bytes(), u64::from(PF_PAGE * HEAD_DIM) * k);
+                    assert_eq!(l.prefill.q_sub(PF_SUBS - 1).unwrap().bytes(), u64::from(PF_M_ATTN * KV_DIM) * k);
+                    assert_eq!(l.layers[0].scale.bytes() == 256, weights.is_fp8() || v == 1);
+                    assert_eq!((l.draft.present, l.draft.fp8), (drafter.present(), drafter.fp8()));
+                }
+            }
+        }
     }
 
     #[test]
@@ -1854,7 +1893,7 @@ mod tests {
         assert_eq!(l.max_kv_tokens(), 262_144);
         assert_eq!(l.context_tokens(), 262_144);
         assert!(
-            l.values8 && l.kv_bytes > 5 * (1u64 << 29) - (1 << 26) && l.kv_bytes < 2_800_000_000,
+            l.cache.values8() && l.kv_bytes > 5 * (1u64 << 29) - (1 << 26) && l.kv_bytes < 2_800_000_000,
             "got {} bytes",
             l.kv_bytes
         );
@@ -1879,7 +1918,7 @@ mod tests {
         );
         let l = ModelLayout::build_for_ctx(base, req, Drafter::Absent, WeightMode::Lbf16, None, MAX_CTX).unwrap();
         assert!(l.fp8.is_none());
-        assert!(!l.values8);
+        assert!(!l.cache.values8());
         assert_eq!(l.kv_bytes, bf.kv_bytes);
         let lb = l.lbf16.expect("lbf16 buffers");
         assert!(!lb.pf_hbm_banks[0].overlaps(lb.pf_hbm_banks[1]));

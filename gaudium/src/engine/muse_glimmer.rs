@@ -98,9 +98,11 @@ pub fn hbm_plan_report(
 ) -> Result<(MemReport, u64), String> {
     let mg = require_spec(spec)?;
     let elem_w = if spec.fp8_weights { 1u64 } else { 2u64 };
-    let kv_elem = match spec.kv_dtype {
-        KvDtype::KvBf16 => 2u64,
-        KvDtype::KvFp8 | KvDtype::KvK8v4 => 1u64,
+    // TODO(rusty-bends-overhaul): full layers and rings charge K and V at their respective stored widths.
+    let (k_elem, v_elem) = match spec.kv_dtype {
+        KvDtype::KvBf16 => (2, if spec.fp8_values { 1 } else { 2 }),
+        KvDtype::KvFp8 => (1, 1),
+        KvDtype::KvK8v4 => return Err("Muse Glimmer does not store INT4 values".into()),
     };
     let h = spec.hidden;
     let inter = spec.intermediate;
@@ -194,14 +196,11 @@ pub fn hbm_plan_report(
         );
 
         if spec.is_full_attention_layer(l) {
-            let kv_bytes = align256(ctx * kv_dim * kv_elem);
-            report.add(HbmCat::CatKv, "kv-target", &format!("L{l}_kcache"), kv_bytes);
-            report.add(HbmCat::CatKv, "kv-target", &format!("L{l}_vcache"), kv_bytes);
+            report.add(HbmCat::CatKv, "kv-target", &format!("L{l}_kcache"), align256(ctx * kv_dim * k_elem));
+            report.add(HbmCat::CatKv, "kv-target", &format!("L{l}_vcache"), align256(ctx * kv_dim * v_elem));
         } else {
-            // Sliding-window ring buffer stays BF16 (small fixed footprint: ~2.5 MiB/layer).
-            let ring_bytes = align256(ring_rows * kv_dim * 2);
-            report.add(HbmCat::CatKv, "rings", &format!("L{l}_kring"), ring_bytes);
-            report.add(HbmCat::CatKv, "rings", &format!("L{l}_vring"), ring_bytes);
+            report.add(HbmCat::CatKv, "rings", &format!("L{l}_kring"), align256(ring_rows * kv_dim * k_elem));
+            report.add(HbmCat::CatKv, "rings", &format!("L{l}_vring"), align256(ring_rows * kv_dim * v_elem));
         }
     }
 
@@ -336,7 +335,7 @@ pub(crate) mod tests {
 
     #[test]
     fn parses_validates_and_plans_1m_context_in_96gb_hbm() {
-        let spec = glimmer_15_spec();
+        let mut spec = glimmer_15_spec();
         assert_eq!(spec.family, ModelFamily::MuseGlimmer);
         assert_eq!(spec.text_prefix, "model.language_model.");
         assert_eq!(spec.qg_dim(), 32 * 128);
@@ -359,5 +358,16 @@ pub(crate) mod tests {
         assert!(report.matches_plan(total));
         assert!(total < 80 * (1u64 << 30), "1M BF16 plan should fit under 80 GiB, got {total}");
         assert_eq!(report.part_bytes("kv-target"), 13 * 2 * 1_048_576 * 256 * 2);
+        for (dtype, mixed, width) in [(KvDtype::KvBf16, true, 3), (KvDtype::KvFp8, false, 2)] {
+            spec.kv_dtype = dtype;
+            spec.fp8_values = mixed;
+            let (smaller, bytes) = hbm_plan_report(&spec, 1_048_576, 512).unwrap();
+            assert!(smaller.matches_plan(bytes) && bytes < total);
+            for part in ["kv-target", "rings"] {
+                assert_eq!(smaller.part_bytes(part) * 4, report.part_bytes(part) * width);
+            }
+        }
+        spec.kv_dtype = KvDtype::KvK8v4;
+        assert!(hbm_plan_report(&spec, 1_048_576, 512).is_err());
     }
 }

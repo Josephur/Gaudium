@@ -33,6 +33,7 @@ pub(super) struct Choice {
 /// The options of a model that a choice replaces, as the server was started with them.
 #[derive(Debug, Clone)]
 pub(crate) struct Started {
+    direct_family: Option<ModelFamily>,
     precision: Option<crate::engine::fp8_graph::WeightPrecision>,
     kv: (Option<crate::verified::KvDtype>, Option<bool>, Option<PathBuf>),
     drafter: (Option<PathBuf>, bool, Option<bool>, Option<PathBuf>),
@@ -42,6 +43,7 @@ pub(crate) struct Started {
 impl Started {
     fn of(o: &ModelRunOptions) -> Self {
         Self {
+            direct_family: o.direct_family,
             precision: o.precision,
             kv: (o.kv_dtype, o.kv_fp8_values, o.kv_scales.clone()),
             drafter: (o.draft_model.clone(), o.own_mtp, o.draft_fp8, o.draft_beside.clone()),
@@ -50,6 +52,7 @@ impl Started {
     }
 
     fn restore(self, o: &mut ModelRunOptions) {
+        o.direct_family = self.direct_family;
         o.precision = self.precision;
         (o.kv_dtype, o.kv_fp8_values, o.kv_scales) = self.kv;
         (o.draft_model, o.own_mtp, o.draft_fp8, o.draft_beside) = self.drafter;

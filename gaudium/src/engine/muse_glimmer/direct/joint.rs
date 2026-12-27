@@ -11,7 +11,7 @@ use super::{
     runtime::{INPLACE_CHUNKS, build_block_embed_nodes, prepare_decode_chunk_dag, prepare_decode_end, prepare_decode_group, prepare_decode_plan, DecodePlan, StepViews, MG_GRID},
     spec::{asked, chosen, prepare_block, prepare_context, tables, Context, DraftHead, DraftViews},
     fusion::WIDTH, sample,
-    Result, DG_FC_IN, DG_KP, HEAD_DIM, HIDDEN, N_KV_HEADS, N_LAYERS, ROWS, VOCAB, VOCAB_PAD,
+    Result, DG_FC_IN, DG_KP, HIDDEN, N_LAYERS, ROWS, VOCAB, VOCAB_PAD,
 };
 use crate::engine::{
     direct_batch_worker::request_widths,
@@ -190,7 +190,8 @@ impl JointLayout {
         let each = table.next_multiple_of(CACHE_LINE);
         let tables = take(count * each)?;
         if let Some(retain) = retain {
-            let bytes = [HIDDEN, N_KV_HEADS * 16 * HEAD_DIM].map(|row| count * u64::from(ROWS * row) * 2);
+            // TODO(rusty-bends-overhaul): every kept query block has its own lane's exact query width.
+            let bytes = [count * u64::from(ROWS * HIDDEN) * 2, all.block.q_grouped.bytes()];
             all.block.keep(Some(Kept::take(retain, bytes, &mut take)?));
         }
         for (i, lane) in lanes.iter_mut().enumerate() {

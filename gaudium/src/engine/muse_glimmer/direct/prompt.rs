@@ -1,7 +1,7 @@
 //! The prompt pass of a one-lane request: 512-row tiles, two at a time where no image row is in
 //! the way, from the position an earlier prompt's kept state allows.
 use super::{
-    layout::ModelLayout,
+    layout::{ModelLayout, Numbers},
     runtime::{EmbedRows, ResidentModel},
     sample::Choice,
     spec::{context_update, pf_context_update, pf_context_update_b},
@@ -41,7 +41,7 @@ pub(super) fn state(layout: &ModelLayout) -> PromptState {
     let (target, drafter) = layout.rings.split_at(layout.rings.len().min(1));
     PromptState {
         what: "Muse Glimmer Direct",
-        rows: saved_rows(full.map(|(_, s)| (s.k_cache, s.v_cache)), layout.values8).into(),
+        rows: saved_rows(full.map(|(_, s)| (s.k_cache, s.v_cache)), layout.cache).into(),
         chunk_rows: KV_CHUNK.into(),
         state: target.to_vec(),
         drafter: drafter.to_vec(),
@@ -56,11 +56,11 @@ pub(super) fn state(layout: &ModelLayout) -> PromptState {
 /// are paired within 256 rows (`mg_attn_prep` `-DV8`).
 // TODO(rusty-bends-overhaul): a saved row range holds the values of exactly its tokens: `block` is
 // a multiple of the rows the prep kernel permutes, and `row_bytes` is the layout's.
-fn saved_rows(caches: impl Iterator<Item = (Span, Span)>, values8: bool) -> [SavedRows; 2] {
+fn saved_rows(caches: impl Iterator<Item = (Span, Span)>, cache: Numbers) -> [SavedRows; 2] {
     let (k, v) = caches.unzip();
-    let (v_row, v_block) = if values8 { (256, 256) } else { (512, 128) };
+    let (v_row, v_block) = if cache.values8() { (256, 256) } else { (512, 128) };
     [
-        SavedRows { caches: k, chunk_rows: u64::from(KV_CHUNK), heads: 2, row_bytes: 256, block: 128 },
+        SavedRows { caches: k, chunk_rows: u64::from(KV_CHUNK), heads: 2, row_bytes: 128 * cache.key().bytes(), block: 128 },
         SavedRows { caches: v, chunk_rows: 4096, heads: 1, row_bytes: v_row, block: v_block },
     ]
 }
@@ -82,20 +82,24 @@ pub(super) fn park(
 
 /// How the K/V rows of a load are stored, for the key of its prompts on disk.
 // TODO(rusty-bends-overhaul): loads that store K or V in different formats have different keys.
-fn kv_format(values8: bool) -> &'static str {
-    if values8 { "BF16 keys, FP8 values (scaled by layer, rows paired in blocks of 256)" } else { "BF16 keys, BF16 values" }
+fn kv_format(cache: Numbers) -> &'static str {
+    match cache {
+        Numbers::Bf16 => "BF16 keys, BF16 values",
+        Numbers::Values8 => "BF16 keys, FP8 values (scaled by layer, rows paired in blocks of 256)",
+        Numbers::Fp8 => "FP8 keys (x16), FP8 values (scaled by layer, rows paired in blocks of 256)",
+    }
 }
 
 /// The key of the files of a load: all that decides the bytes behind a prompt tile but the tokens.
 /// `weights`: the formats of the target's and the drafter's. A pair of 512-row tiles writes what the two
 /// write one after the other, so loads of any lanes share their files.
-pub(super) fn key<'a>(kernels: &'a Path, target: &'a Path, draft: Option<&'a Path>, weights: &[String; 2], values8: bool) -> FileKey<'a> {
+pub(super) fn key<'a>(kernels: &'a Path, target: &'a Path, draft: Option<&'a Path>, weights: &[String; 2], cache: Numbers) -> FileKey<'a> {
     FileKey {
         engine: "Muse Glimmer Direct 2",
         switches: &["GAUDIUM_DIRECT_"],
         kernels,
         target,
-        facts: vec![("prompt tiles", "512 rows".into()), ("weights", weights[0].clone()), ("K/V", kv_format(values8).into())],
+        facts: vec![("prompt tiles", "512 rows".into()), ("weights", weights[0].clone()), ("K/V", kv_format(cache).into())],
         drafter: draft.map(|dir| (dir, weights[1].clone())),
     }
 }
@@ -444,7 +448,7 @@ pub(super) fn pass(
 
 #[cfg(test)]
 mod tests {
-    use super::super::layout::{Drafter, WeightMode};
+    use super::super::layout::{Drafter, Formats, Numbers};
     use super::*;
 
     #[test]
@@ -562,11 +566,11 @@ mod tests {
     fn saved_values_follow_the_format_of_the_load() {
         // (the row token k of a 256-row block is stored in, as the prep kernel's -DV8 build writes it)
         let row = |k: u64| (k & !255) | ((k & 127) << 1) | ((k >> 7) & 1);
-        for fp8 in [false, true] {
-            let mode = if fp8 { WeightMode::Fp8 } else { WeightMode::Bf16 };
+        for cache in [Numbers::Bf16, Numbers::Values8, Numbers::Fp8] {
+            let mode = Formats { cache, ..Formats::BF16 };
             let bytes = ModelLayout::required_hbm_bytes_for_ctx(Drafter::Absent, mode, None, 65_536);
             let l = ModelLayout::build_for_ctx(0x1001_6000_8000_0000, bytes, Drafter::Absent, mode, None, 65_536).unwrap();
-            assert_eq!(l.values8, fp8);
+            assert_eq!(l.cache, cache);
             let of = state(&l).rows;
             let [k, v] = &of[..] else { panic!("{} forms of rows", of.len()) };
             for s in [k, v] {
@@ -575,7 +579,7 @@ mod tests {
                 assert!(s.caches.len() == 13 && s.caches.iter().all(|c| c.bytes() == rows * s.heads * s.row_bytes));
                 s.layout(TILE as u64).unwrap();
             }
-            if fp8 {
+            if cache.values8() {
                 assert!((0..4096).all(|k| row(k) / v.block == k / v.block), "a value leaves its block");
                 assert!((0..4096).any(|k| row(k) / 128 != k / 128), "blocks of 128 rows would do");
             }
@@ -584,7 +588,8 @@ mod tests {
 
     #[test]
     fn prompts_on_disk_name_the_format_of_their_values() {
-        let [bf16, fp8] = [false, true].map(super::kv_format);
+        let [bf16, fp8, both] = [Numbers::Bf16, Numbers::Values8, Numbers::Fp8].map(super::kv_format);
+        assert!(both != bf16 && both != fp8);
         assert_ne!(bf16, fp8);
         assert!(bf16.contains("BF16 values") && fp8.contains("FP8 values"));
     }

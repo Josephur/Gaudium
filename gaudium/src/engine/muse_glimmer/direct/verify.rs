@@ -146,7 +146,7 @@ fn run_step3_unit_checks(
     let h6_bytes = load_h6(h6_path)?;
     let coeffs = Coefficients::verify(H6_VERSION, &h6_bytes)?;
     let mut texts = Texts::new();
-    let slots = Slots::load_all(&mut texts, kernels_dir, false)?;
+    let slots = Slots::load_all(&mut texts, kernels_dir, super::layout::Formats::BF16)?;
     let store = SafetensorsStore::open(model_dir)?;
 
     // (this check opens the card by hand, without a `Lease`)

@@ -6,6 +6,7 @@
 //! `k_cache` and paired `v_cache` directly in place, keeping score and probability ping-pong
 //! slots in device SRAM, and overlapping MME (`Q K^T`, `P V`) with TPC (`softmax16`).
 use super::grid::part;
+use super::joint::Numbers;
 use super::kernels::{box_edge, space, CORES};
 use super::program::matrix_bytes;
 use super::Error;
@@ -404,17 +405,17 @@ impl RowPageTexts {
     }
 
     pub(crate) fn stage(&self, session: &mut DagSession) -> Result<RowPageKernels<'_>, Error> {
-        Ok(RowPageKernels { table: self.0.stage(session)?, fp8: false })
+        Ok(RowPageKernels { table: self.0.stage(session)?, cache: Numbers::Bf16 })
     }
     /// The kernels an earlier [`Self::stage`] put on the card ([`RowPageKernels::handles`]).
     pub(crate) fn staged(&self, handles: Vec<StagedKernel>) -> Result<RowPageKernels<'_>, Error> {
-        Ok(RowPageKernels { table: self.0.staged(handles)?, fp8: false })
+        Ok(RowPageKernels { table: self.0.staged(handles)?, cache: Numbers::Bf16 })
     }
 }
 
 pub(crate) struct RowPageKernels<'k> {
     table: TableKernels<'k>,
-    fp8: bool,
+    cache: Numbers,
 }
 
 impl RowPageKernels<'_> {
@@ -428,8 +429,8 @@ impl RowPageKernels<'_> {
     /// stored values: the output itself where `V / 2` is stored.
     // TODO(rusty-bends-overhaul): one load never mixes the two weight forms, so the stats a merge
     // reads always come from the softmax whose references it expects.
-    pub(crate) fn with_fp8_values(mut self, on: bool) -> Self {
-        self.fp8 = on;
+    pub(crate) fn with_cache(mut self, cache: Numbers) -> Self {
+        self.cache = cache;
         self
     }
 
@@ -451,6 +452,20 @@ fn bf(s: Span, stride: u32) -> Bf16Matrix {
 
 fn fp8(s: Span, stride: u32) -> Fp8Matrix {
     Fp8Matrix::new(s.address(), s.bytes(), stride, 7)
+}
+
+// TODO(rusty-bends-overhaul): Q and K have the same element width and the scores are always BF16.
+fn scores(cache: Numbers, rows: u32, dim: u32, keys: u32, q: Span, k: Span, sc: Span) -> Result<Gemm, Error> {
+    let width = cache.key().bytes();
+    let q = q.subspan(0, matrix_bytes(rows, dim, width))?;
+    let k = k.subspan(0, matrix_bytes(keys, dim, width))?;
+    let product = if cache == Numbers::Fp8 {
+        // Prep scales Q and K reciprocally, so both use the native E4M3 bias.
+        Gemm::fp8_143(rows, dim, keys, BLayout::Nk, fp8(q, dim), fp8(k, dim), bf(sc, keys))
+    } else {
+        Gemm::bf16_nk(rows, dim, keys, bf(q, dim), bf(k, dim), bf(sc, keys))
+    };
+    Ok(product.map_err(|e| format!("row QKt {rows}x{dim}x{keys}: {e}"))?)
 }
 
 /// Device-side group cursor table launch (`attn_cursors_gaudi2.o`): fills `groups` 128-byte lines
@@ -515,7 +530,7 @@ pub(crate) fn combine_vp_acc(
     let bx = combine_box(rows, groups);
     Ok(Operation::Tpc(k.launch(
         b,
-        if k.fp8 { RowKernel::CombineVpOct } else { RowKernel::CombineVpAcc },
+        if k.cache.values8() { RowKernel::CombineVpOct } else { RowKernel::CombineVpAcc },
         &[
             (ao_part, &[256, rows, groups * nch]),
             (stats, &[64, 2, rows, groups * nch]),
@@ -636,7 +651,7 @@ pub(crate) enum RowMask {
 }
 
 /// Operands of one queries-as-rows unit (`Q [rows, 128]`, `K [keys, 128]`, `V [keys, 256]`). The values
-/// are BF16 in token order, or FP8 in the order [`RowPageKernels::with_fp8_values`] names.
+/// are BF16 in token order, or FP8 in the order [`RowPageKernels::with_cache`] names.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RowUnit {
     pub(crate) queries: Span,
@@ -700,7 +715,7 @@ impl<'a, 'k, const N: usize> RowPipeline<'a, 'k, N> {
             last_pv: [None; N],
             next: 0,
             held: Default::default(),
-            fp8: kernels.fp8,
+            fp8: kernels.cache.values8(),
         })
     }
 
@@ -747,22 +762,12 @@ impl<'a, 'k, const N: usize> RowPipeline<'a, 'k, N> {
         let sc = self.score_slots[slot].subspan(0, sc_bytes)?;
         let el: u64 = if self.fp8 { 1 } else { 2 };
         let pr = self.prob_slots[slot].subspan(0, matrix_bytes(self.rows, u.key_rows, el))?;
-        let q = u.queries.subspan(0, matrix_bytes(self.rows, self.dim, 2))?;
-        let k = u.keys.subspan(0, matrix_bytes(u.key_rows, self.dim, 2))?;
         let v = u.values_pair.subspan(0, matrix_bytes(u.key_rows, 256, el))?;
         let part_out = u.partial.subspan(0, matrix_bytes(self.rows, 256, 4))?;
         let stats_out = u.stats.subspan(0, 64 * 2 * u64::from(self.rows) * 4)?;
 
         // 1) S = Q K^T -> score_slots[slot]
-        let qk = Gemm::bf16_nk(
-            self.rows,
-            self.dim,
-            u.key_rows,
-            bf(q, self.dim),
-            bf(k, self.dim),
-            bf(sc, u.key_rows),
-        )
-        .map_err(|e| format!("row QKt {}x{}x{}: {e}", self.rows, self.dim, u.key_rows))?;
+        let qk = scores(self.kernels.cache, self.rows, self.dim, u.key_rows, u.queries, u.keys, sc)?;
         let qk = match self.rows {
             1024..=8192 => qk.with_row_block(512).unwrap_or(qk),
             256 | 512 => qk.with_row_block(256).unwrap_or(qk),
@@ -863,6 +868,22 @@ pub(crate) fn slice(span: Span, count: u64, index: u64) -> Result<Span, Error> {
 mod tests {
     use super::*;
     use g2cf_exec::arena::Arena;
+
+    #[test]
+    fn fp8_query_key_products_fit_the_ring_and_page_views() {
+        let slab = Arena::hbm(0x1001_6000_0000_0000, 1 << 28).unwrap().backing();
+        for rows in [16, 256, 1024] {
+            for keys in [2560, 4096] {
+                let q = slab.subspan(0, matrix_bytes(rows, 128, 1)).unwrap();
+                let k = slab.subspan(1 << 20, matrix_bytes(keys, 128, 1)).unwrap();
+                let sc = slab.subspan(2 << 20, matrix_bytes(rows, keys, 2)).unwrap();
+                scores(Numbers::Fp8, rows, 128, keys, q, k, sc).unwrap();
+                let short = k.subspan(0, k.bytes() - 128).unwrap();
+                assert!(scores(Numbers::Fp8, rows, 128, keys, q, short, sc).is_err());
+                assert!(scores(Numbers::Values8, rows, 128, keys, q, k, sc).is_err());
+            }
+        }
+    }
 
     #[test]
     fn boxes_cover_rows_in_even_strips_for_row_pair_kernels() {

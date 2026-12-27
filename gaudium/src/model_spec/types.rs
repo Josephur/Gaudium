@@ -384,13 +384,12 @@ pub struct ModelSpec {
     /// checkpoint property): FP8 caches go with the `-DKV8` attention kernels and a scale table
     /// (`core/kv_cache.rs`, `engine/kv8.rs`).
     pub kv_dtype: crate::verified::KvDtype,
-    /// The load keeps BF16 values (`--kv-cache bf16`) where Direct Qwen3 and Muse Glimmer may keep
-    /// FP8 ones with FP8 weights.
+    /// The load keeps BF16 values (`--kv-cache bf16`) where Direct Qwen3 may keep FP8 ones with FP8 weights.
     pub bf16_values: bool,
     /// Element type of sparse-attention indexer keys (`--indexer-cache`; `None`: model has no selectable indexer cache).
     pub indexer_kv_dtype: Option<crate::verified::KvDtype>,
-    /// The load keeps FP8 values beside BF16 keys (`--kv-cache bf16-fp8`) on Direct Qwen4, which keeps
-    /// BF16 ones where nobody asks.
+    /// The load keeps FP8 values beside BF16 keys (`--kv-cache bf16-fp8`) on Direct Qwen4 and Muse Glimmer.
+    /// FP8 keys are named by `kv_dtype`.
     pub fp8_values: bool,
     pub gemma4: Option<Gemma4Spec>,
     pub inkling2: Option<Inkling2Spec>,

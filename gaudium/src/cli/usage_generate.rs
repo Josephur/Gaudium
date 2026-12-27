@@ -596,7 +596,7 @@ pub(super) fn print_tail() {
          \x20                       --repeat-prompts <n> sets the request count (default: --lanes).\n\
          \x20                       Use --out-jsonl <file> to save results. For FP8 supply\n\
          \x20                       --precision fp8 and --fp8-act <file> from one-lane calibration.\n\
-         \x20                       Its values are then FP8 too; --kv-cache bf16 keeps them in BF16.\n\
+         \x20                       Use --kv-cache bf16, bf16-fp8 or fp8 for its caches.\n\
          \x20                       --max-ctx is per lane, as for --mg-direct with --parallel.\n\
          \x20 --ik2-direct <H6>     Direct-SCAL for Inkling 2 on Linux x86-64 (--generate first).\n\
          \x20                       One lane, BF16 weights or, with --precision\n\
@@ -1392,8 +1392,8 @@ pub(super) fn print_tail() {
          \x20                       is given, and no fp8\n\
          \x20                       Gemma 4 Direct takes fp8 for its global layers, without a table;\n\
          \x20                       its sliding rings stay BF16\n\
-         \x20                       Muse Glimmer Direct keeps BF16 keys and takes bf16 or, with\n\
-         \x20                       FP8 weights, bf16-fp8\n\
+         \x20                       Muse Glimmer Direct takes bf16, bf16-fp8 or fp8 beside every\n\
+         \x20                       format of the weights\n\
          \x20 --indexer-cache <d>   Sparse-attention indexer key cache (NemoChonk Direct): fp8\n\
          \x20                       (default, group-128) or bf16\n\
          \x20 --kv-scales <file>    K/V calibration setting for --kv-cache fp8: 'auto' for\n\

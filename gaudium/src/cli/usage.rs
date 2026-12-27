@@ -1095,8 +1095,8 @@ pub(super) fn print_operator_reference() {
          \x20                       slower), but no fp8\n\
          \x20                       Qwen4 Direct takes bf16-fp8 on one lane or several with\n\
          \x20                       every weight format (default bf16), but no fp8\n\
-         \x20                       Muse Glimmer Direct keeps BF16 keys and takes bf16 or, with\n\
-         \x20                       FP8 weights, bf16-fp8\n\
+         \x20                       Muse Glimmer Direct takes bf16, bf16-fp8 or fp8 beside every\n\
+         \x20                       format of the weights\n\
          \x20                       Gemma 4 Direct takes fp8 for its global layers, and no table\n\
          \x20 --indexer-cache <id=d>\n\
          \x20                       Sparse-attention indexer key cache of model <id> (NemoChonk Direct):\n\

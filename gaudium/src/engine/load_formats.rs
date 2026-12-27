@@ -226,22 +226,22 @@ pub fn weights(shape: &Shape, format: Weights) -> Support {
 }
 
 /// `weights`: those of the same load.
-// TODO(rusty-bends-overhaul): as above.
+// TODO(rusty-bends-overhaul): Muse Glimmer admits the three implemented K/V pairs independently of weights.
 pub fn cache(shape: &Shape, format: Cache, weights: Weights) -> Support {
     use ModelFamily::*;
     match (format, shape.family) {
         (_, Qwen3Moe | Gemma4Assistant) => no_direct(),
-        (Cache::Bf16, _) | (Cache::Bf16Fp8, Qwen4Moe) => Built,
+        (Cache::Bf16, _) | (Cache::Bf16Fp8, Qwen4Moe | MuseGlimmer) => Built,
         (Cache::Fp8Int4, _) => NotYet(ALL_FORMATS, "INT4 values beside FP8 keys are not supported yet."),
-        (Cache::Bf16Fp8, Qwen3 | Qwen35Dense | Qwen35Moe | MuseGlimmer) if weights == Weights::Fp8 => Built,
-        (Cache::Bf16Fp8, Qwen3 | Qwen35Dense | Qwen35Moe | MuseGlimmer) => NotYet(ALL_FORMATS, "FP8 values beside BF16 keys need FP8 weights so far."),
+        (Cache::Bf16Fp8, Qwen3 | Qwen35Dense | Qwen35Moe) if weights == Weights::Fp8 => Built,
+        (Cache::Bf16Fp8, Qwen3 | Qwen35Dense | Qwen35Moe) => NotYet(ALL_FORMATS, "FP8 values beside BF16 keys need FP8 weights so far."),
         (Cache::Bf16Fp8, Gemma4) => NotYet(GEMMA, "Here the values are FP8 only together with the keys."),
         (Cache::Bf16Fp8, NemoChonk) => NotYet(ALL_FORMATS, "Here the values are FP8 only together with the keys."),
         (Cache::Bf16Fp8, Inkling2) => NotYet(INKLING, "This model keeps its values in BF16 so far."),
         (Cache::Fp8, Qwen3 | Qwen35Dense) if shape.embeds => NotYet(ALL_FORMATS, "Embeddings keep BF16 keys so far."),
-        (Cache::Fp8, Qwen3 | Qwen35Dense | Gemma4 | NemoChonk) => Built,
+        (Cache::Fp8, Qwen3 | Qwen35Dense | Gemma4 | NemoChonk | MuseGlimmer) => Built,
         (Cache::Fp8, Inkling2) => NotYet(INKLING, "This model keeps its keys in BF16 so far."),
-        (Cache::Fp8, Qwen35Moe | Qwen4Moe | MuseGlimmer) => NotYet(ALL_FORMATS, "This model keeps its keys in BF16 so far."),
+        (Cache::Fp8, Qwen35Moe | Qwen4Moe) => NotYet(ALL_FORMATS, "This model keeps its keys in BF16 so far."),
     }
 }
 

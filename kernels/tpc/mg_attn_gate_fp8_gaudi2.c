@@ -31,8 +31,12 @@
     const bfloat128 g##i_ = v_bf16_mul_b(v_bf16_ld_tnsr_b(c##i_, gate), gs_v);
 #define GATE_ACT(i_) const float128 s##i_ = mg_gate(g##i_); \
     const bfloat128 o##i_ = v_bf16_mul_b(v_convert_f32_to_bf16_all_b(v_f32_mul_x2_b(GATE_A(i_), s##i_.v1, s##i_.v2)), cs_v);
+#ifdef SCALED_BF16
+#define GATE_ST(i_, j_) v_bf16_st_tnsr(c##i_, out, o##i_); v_bf16_st_tnsr(c##j_, out, o##j_);
+#else
 #define GATE_ST(i_, j_) { bfloat256 q; q.v1 = o##i_; q.v2 = o##j_; \
     v_f8_st_tnsr(c##i_, out, convert_bfloat256_to_minifloat256(q, SW_LINEAR | SW_RHNE | SW_CLIP_FP)); }
+#endif
 
 #ifdef AO_BATCH
 void main(tensor ao, tensor gate, tensor sc, tensor out, int gidx, int cidx)

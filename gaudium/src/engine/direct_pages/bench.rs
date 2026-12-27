@@ -243,7 +243,7 @@ fn numbers(session: &mut DagSession, dir: &std::path::Path) -> Result<(), Error>
             let v: Vec<f32> = (0..keys * 2 * D).map(|_| f32::from_bits(u32::from(half(0.6 * normal())) << 16)).collect();
             let bytes = |x: &[f32]| x.iter().flat_map(|&x| half(x).to_le_bytes()).collect::<Vec<u8>>();
             for eight in [false, true] {
-                let kernels = texts.stage(session)?.with_fp8_values(eight);
+                let kernels = texts.stage(session)?.with_cache(if eight { super::joint::Numbers::Values8 } else { super::joint::Numbers::Bf16 });
                 let mut h = Pool { span: base, used: 0 };
                 let (qs, ks) = (h.take((2 * rows * D * 2) as u64)?, h.take((2 * keys * D * 2) as u64)?);
                 let el = if eight { 1 } else { 2 };

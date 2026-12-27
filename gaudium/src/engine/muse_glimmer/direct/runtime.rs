@@ -272,7 +272,7 @@ pub(super) fn upload_layer<'env, S>(
     ls: &super::layout::LayerSpans<S>,
     fp8: Option<(&Fp8Files, Span)>,
     permute_v_lanes: bool,
-    values8: bool,
+    value_scale: Option<Span>,
 ) -> Result<()> {
     let h = u64::from(HIDDEN);
     let q = u64::from(Q_DIM);
@@ -307,7 +307,7 @@ pub(super) fn upload_layer<'env, S>(
             if let Some(mapped) = read {
                 advise_dontneed(mapped);
             }
-            if permute_v && values8 {
+            if permute_v && value_scale.is_some() {
                 let norm = require_bf16(store, &format!("{lp}input_layernorm.weight"), &[h])?;
                 let gain: Vec<f32> = norm.as_chunks::<2>().0.iter().map(|&b| 1.0 + bf16_bits_to_f32(u16::from_le_bytes(b))).collect();
                 stored = Some(fp8_onescale::value_exponent(w8.as_bytes(), &gain, ka[0]).map_err(|e| format!("{name}: {e}"))?);
@@ -355,11 +355,48 @@ pub(super) fn upload_layer<'env, S>(
     }
     let name = format!("{lp}self_attn.v_proj.weight");
     let v_proj = matrix(store, &name, [kv, h])?;
+    if let Some(scale) = value_scale {
+        upload_value_table(pool, store, l, lp, scale, v_proj.bytes())?;
+    }
     if permute_v_lanes {
         upload_v_lanes(pool, &name, kv_part(1, 2)?, v_proj, HIDDEN as usize * 2)
     } else {
         pool.copy(&name, kv_part(1, 2)?, v_proj)
     }
+}
+
+/// The BF16 and losslessly packed projections have the same bound. Work one row at a time
+/// so the upload never needs a second copy of the matrix, including on a warm packed load.
+// TODO(rusty-bends-overhaul): all V rows fit at V_STORE and the BF16 gate divides by twice that scale.
+fn value_table(l: usize, norm: &[u8], weights: &[u8]) -> Result<Vec<u8>> {
+    use fp8_onescale::sidx;
+    let row = HIDDEN as usize * 2;
+    if norm.len() != row || weights.len() != KV_DIM as usize * row {
+        return Err("wrong shape for Muse Glimmer value scale".into());
+    }
+    let decode = |b| bf16_bits_to_f32(u16::from_le_bytes(b));
+    let gain: Vec<_> = norm.as_chunks::<2>().0.iter().map(|&b| 1.0 + decode(b)).collect();
+    let mut vs = i32::MAX;
+    let mut row_f32 = vec![0.0; HIDDEN as usize];
+    for w in weights.chunks_exact(row) {
+        for (dst, &bits) in row_f32.iter_mut().zip(w.as_chunks::<2>().0) {
+            *dst = decode(bits);
+        }
+        vs = vs.min(fp8_onescale::bound_exponent(&row_f32, &[&gain])?);
+    }
+    let mut table = [0.0; 64];
+    table[sidx::ATTN_GATE as usize] = 1.0;
+    table[sidx::AO as usize] = 1.0;
+    fp8_onescale::store_values(l, &mut table, vs)?;
+    Ok(table.iter().flat_map(|v| v.to_le_bytes()).collect())
+}
+
+fn upload_value_table<'env>(
+    pool: &Pool<'_, 'env>, store: &'env SafetensorsStore, l: usize, lp: &str, scale: Span, v: &[u8],
+) -> Result<()> {
+    let norm = require_bf16(store, &format!("{lp}input_layernorm.weight"), &[HIDDEN.into()])?;
+    pool.copy(&format!("L{l} scales"), scale, value_table(l, norm, v)?)?;
+    Ok(())
 }
 
 pub(super) fn upload_all_weights(
@@ -396,7 +433,9 @@ pub(super) fn upload_all_weights(
                 draft_lm_kb = Some(kb);
             }
             for (l, ls) in layout.layers.iter().enumerate().take(N_LAYERS) {
-                upload_layer(pool, store, l, &format!("{p}layers.{l}."), ls, fp8.map(|files| (files, ls.scale)), true, layout.values8)?;
+                let lp = format!("{p}layers.{l}.");
+                let value_scale = layout.cache.values8().then_some(ls.scale);
+                upload_layer(pool, store, l, &lp, ls, fp8.map(|files| (files, ls.scale)), true, value_scale)?;
             }
             Ok(draft_lm_kb)
         })
@@ -1170,6 +1209,14 @@ fn upload_lbf16_weights(
                         }
                     }
 
+                    if layout.cache.values8() {
+                        let v = require_bf16(store, &format!("{lp}self_attn.v_proj.weight"), &[KV_DIM.into(), HIDDEN.into()]);
+                        if let Err(e) = v.and_then(|v| upload_value_table(pool, store, l, &lp, ls.scale, v)) {
+                            err = Some(e);
+                            cancel_all();
+                            break;
+                        }
+                    }
                     let mut uploaded: [Option<Lbf16UploadedMatrix>; 7] =
                         std::array::from_fn(|_| None);
                     for slot in 0..LBF16_LAYER_MATS.len() {
@@ -1554,6 +1601,11 @@ impl<'a> StepViews<'a> {
         Self { all: (whole, all), lanes: lanes.iter().map(|l| (DecodeView::new(true, one, l), l)).collect(), outs: Some(outs) }
     }
 
+    // TODO(rusty-bends-overhaul): even in a joint step q_rows counts the rows of one lane's head.
+    fn query_head_bytes(&self) -> u64 {
+        u64::from(self.all.0.q_rows * HEAD_DIM) * self.all.1.cache.query().bytes()
+    }
+
     /// Where the attention's output goes at `window`'s place in a program: of all rows, and of each lane.
     // TODO(rusty-bends-overhaul): the lanes' parts are disjoint and fill the whole.
     fn attention_out(&self, window: Option<usize>) -> Result<(Span, Vec<Span>)> {
@@ -1858,7 +1910,7 @@ pub(super) fn attn_prep_vp_nope_args(
         (layout.rope_cos, &rope_dims),
         (layout.rope_sin, &rope_dims),
     ];
-    if layout.values8 {
+    if layout.cache.values8() {
         args.push((scale, &table));
     }
     args.extend([(q_grouped, q_dims), (k_cache, &k_dims[..]), (v_cache, &v_dims)]);
@@ -1975,7 +2027,7 @@ fn append_decode_pre_nodes(
             )?
         } else {
             texts.programs[prep_slot].args(&attn_prep_vp_rope_views(
-                layout.values8,
+                layout.cache.values8(),
                 [v.q_buf, v.kv_buf, v.cursor, layout.rope_cos, layout.rope_sin],
                 ls.scale,
                 v.table,
@@ -1986,7 +2038,7 @@ fn append_decode_pre_nodes(
 
         // For Context Radar, copy the kept layer's dense [128, 16*T, 2] query planes before the next layer overwrites q_grouped.
         if let Some(kq) = v.kept.and_then(|k| k.query(layer)).filter(|_| full) {
-            let active = u64::from(HEAD_DIM) * u64::from(v.q_rows) * 2;
+            let active = v.q_grouped.bytes() / u64::from(N_KV_HEADS);
             for head in 0..u64::from(N_KV_HEADS) {
                 let src = v.q_grouped.subspan(head * active, active)?;
                 let dst = kq.subspan(head * active, active)?;
@@ -2010,7 +2062,7 @@ fn append_decode_swa_nodes(
     idx_in_group: usize,
 ) -> Result<()> {
     let (v, pg) = (&views.all.0, &views.all.1.pages);
-    let q_head_bytes = u64::from(v.q_rows) * u64::from(HEAD_DIM) * 2;
+    let q_head_bytes = views.query_head_bytes();
     let mut pipe = RowPipeline::new(rk, v.q_rows, HEAD_DIM, pg.decode_scores, pg.decode_probs)?;
     for (v, layout) in &views.lanes {
         let (ls, pg) = (&layout.layers[layer], &layout.pages);
@@ -2212,7 +2264,7 @@ fn decode_chunk_nodes(
     first: bool,
 ) -> Result<Vec<Node>> {
     let (v, pg) = (&views.all.0, &views.all.1.pages);
-    let q_head_bytes = u64::from(v.q_rows) * u64::from(HEAD_DIM) * 2;
+    let q_head_bytes = views.query_head_bytes();
     let mut pipe = RowPipeline::new(rk, v.q_rows, HEAD_DIM, pg.decode_scores, pg.decode_probs)?;
     let mut nodes = Vec::with_capacity(views.lanes.len() * (pages * N_KV_HEADS as usize * 3 + 1));
     for page in 0..pages {
@@ -2398,7 +2450,7 @@ fn prepare_decode_quad_dag(
         ao_acc,
         st_acc,
     ];
-    let q_head_bytes = u64::from(v.q_rows) * u64::from(HEAD_DIM) * 2;
+    let q_head_bytes = v.q_grouped.bytes() / u64::from(N_KV_HEADS);
     let what = format!("decode_quad(t={},l={},c0={})", v.t, layer, c0);
     Ok(session.prepare_tiled_windows_reusing(&reuse, |b| {
         let mut pipe = RowPipeline::new(rk, v.q_rows, HEAD_DIM, pg.decode_scores, pg.decode_probs)?;
@@ -2935,8 +2987,8 @@ fn f8_in(f8: F8, pick: impl Fn(&Fp8Acts) -> Span, bf16: Span) -> Span {
     f8.map_or(bf16, |(_, a)| pick(&a))
 }
 
-/// A TPC launch: the BF16 program, or (FP8 weights) its twin that also reads the layer's scale table, behind the
-/// other inputs, and writes the FP8 A operand of the next projection.
+/// Insert the scale table when the selected projection or attention output program takes one.
+// TODO(rusty-bends-overhaul): the scale input precedes the outputs, including for BF16 gates over FP8 values.
 #[allow(clippy::too_many_arguments)]
 fn scaled_op(
     b: &DagBinder<'_>,
@@ -2950,7 +3002,8 @@ fn scaled_op(
 ) -> Result<Operation> {
     let slot = fp8.unwrap_or(bf16);
     let scale = [scale];
-    let spans = [ins, if fp8.is_some() { &scale } else { &[] }, outs].concat();
+    let scaled = texts.programs[slot].sig.ops.len() == ins.len() + outs.len() + 1;
+    let spans = [ins, if scaled { &scale } else { &[] }, outs].concat();
     let args = texts.programs[slot].args(&spans)?;
     Ok(Operation::Tpc(bound.launch(b, slot, &args)?))
 }
@@ -3051,7 +3104,7 @@ fn append_pf_attn_prep_tv(
         )?
     } else {
         texts.programs[prep_slot].args(&attn_prep_vp_rope_views(
-            layout.values8,
+            layout.cache.values8(),
             [pf.q_buf, pf.kv_buf, pf.cursors[0], layout.rope_cos, layout.rope_sin],
             ls.scale,
             None,
@@ -3062,10 +3115,12 @@ fn append_pf_attn_prep_tv(
     Ok(())
 }
 
-/// Query rows of sub-block `s` for KV head `head`: `[PF_M_ATTN x HEAD_DIM]` bf16.
+/// Query rows of sub-block `s` for KV head `head` in the key format.
+// TODO(rusty-bends-overhaul): one sub-block splits evenly into disjoint query planes by KV head.
 fn pf_unit_queries(pf: &PrefillScratch, s: usize, head: usize) -> Result<Span> {
-    let bytes = u64::from(PF_M_ATTN) * u64::from(HEAD_DIM) * 2;
-    Ok(pf.q_sub(s)?.subspan(head as u64 * bytes, bytes)?)
+    let block = pf.q_sub(s)?;
+    let bytes = block.bytes() / u64::from(N_KV_HEADS);
+    Ok(block.subspan(head as u64 * bytes, bytes)?)
 }
 
 /// The kernels that end the halves of a layer, at the rows of one kind of program.
@@ -3127,7 +3182,7 @@ fn append_pf_swa_nodes_tv(
     tv: &PfTileView,
     layer: usize,
 ) -> Result<()> {
-    if layout.values8 {
+    if layout.cache.values8() {
         append_pf_swa_units::<PF_SLOTS8>(nodes, est, b, rk, layout, tv, layer)?;
     } else {
         append_pf_swa_units::<PF_SLOTS>(nodes, est, b, rk, layout, tv, layer)?;
@@ -3313,7 +3368,7 @@ fn pf_page_nodes(
     pages: usize,
     first: bool,
 ) -> Result<Vec<Node>> {
-    if layout.values8 {
+    if layout.cache.values8() {
         pf_page_nodes_on::<PF_SLOTS8>(b, rk, layout, src, pages, first)
     } else {
         pf_page_nodes_on::<PF_SLOTS>(b, rk, layout, src, pages, first)
@@ -3485,7 +3540,7 @@ fn append_pf_pre_nodes_lbf16(
         )?
     } else {
         texts.programs[prep_slot].args(&attn_prep_vp_rope_views(
-            layout.values8,
+            layout.cache.values8(),
             [pf.q_buf, pf.kv_buf, pf.cursors[0], layout.rope_cos, layout.rope_sin],
             ls.scale,
             None,
@@ -3888,7 +3943,7 @@ fn prepare_prefill_pair_dags(
     let dense = 2 * nrm + act;
     let outputs = sram_span.bytes().checked_sub(2 * ao).ok_or("SRAM pool below a pair's outputs")?;
     let mut used = dense;
-    let window = PfSlots::new(SWA_RING, layout.values8, |bytes| {
+    let window = PfSlots::new(SWA_RING, layout.cache.values8(), |bytes| {
         used += bytes;
         Ok(sram_span.subspan(used - bytes, bytes)?)
     })?;
@@ -4006,7 +4061,7 @@ pub(super) fn place_sram(session: &mut DagSession, layout: &mut ModelLayout) -> 
             layout.prefill.ao_flat.bytes(),
         ),
     };
-    let window = if layout.fp8.is_some() { PfSlots::total(SWA_RING, layout.values8) } else { 0 };
+    let window = if layout.fp8.is_some() { PfSlots::total(SWA_RING, layout.cache.values8()) } else { 0 };
     let dense_sram = sz_nrm * 2 + sz_act + sz_ao * 3 + window;
     let ds = PagesScratch::DECODE_SLOT_BYTES;
     let dp = layout.pages.decode_ao_part[0].bytes();
@@ -4034,7 +4089,7 @@ pub(super) fn place_sram(session: &mut DagSession, layout: &mut ModelLayout) -> 
         f.prefill.act = take(sz_act)?;
         f.pf_ao_swa = [take(sz_ao)?, take(sz_ao)?, take(sz_ao)?];
         f.prefill.ao = f.pf_ao_swa[0];
-        layout.pages.pf_swa_slots = PfSlots::new(SWA_RING, layout.values8, &mut take)?;
+        layout.pages.pf_swa_slots = PfSlots::new(SWA_RING, layout.cache.values8(), &mut take)?;
     } else {
         layout.prefill.nrm_a = take(sz_nrm)?;
         layout.prefill.nrm_b = take(sz_nrm)?;
@@ -4046,7 +4101,7 @@ pub(super) fn place_sram(session: &mut DagSession, layout: &mut ModelLayout) -> 
     }
     // Alias [0..32 MiB) for disjoint prefill full-attention page DAGs (BF16, FP8 & LBF16).
     let mut pf_off = 0u64;
-    layout.pages.pf_slots = PfSlots::new(PF_PAGE, layout.values8, |len| {
+    layout.pages.pf_slots = PfSlots::new(PF_PAGE, layout.cache.values8(), |len| {
         pf_off += len;
         Ok(sram.span().subspan(pf_off - len, len)?)
     })?;
@@ -4445,7 +4500,7 @@ impl ResidentModel {
         let coeffs = Coefficients::verify(H6_VERSION, &h6_bytes)?;
 
         let mut texts = Texts::new();
-        let mut slots = Slots::load_all(&mut texts, kernels_dir, formats.values8)?;
+        let mut slots = Slots::load_all(&mut texts, kernels_dir, formats)?;
         let row_texts = Arc::new(RowPageTexts::load(kernels_dir)?);
         let select_texts = if with_draft {
             Some(SelectTexts::load(kernels_dir)?)
@@ -4524,7 +4579,7 @@ impl ResidentModel {
         let windows = texts.windows()?;
         let mut stager = Stager::new(&windows);
         let bound = texts.stage(|text, k| stager.stage(&mut session, text, k))?;
-        let row_kernels = row_texts.stage(&mut session)?.with_fp8_values(layout.values8);
+        let row_kernels = row_texts.stage(&mut session)?.with_cache(layout.cache);
         let select_kernels = match select_texts.as_ref() {
             Some(st) => Some(st.stage(&mut session)?),
             None => None,
@@ -4833,7 +4888,7 @@ impl ResidentModel {
         if chunks <= INPLACE_CHUNKS {
             return Ok(());
         }
-        let rk = texts.staged(handles)?.with_fp8_values(self.layout.values8);
+        let rk = texts.staged(handles)?.with_cache(self.layout.cache);
         let (session, layout) = (&mut self.session, &self.layout);
         let mut plans: Vec<_> = self.block_plan.iter_mut().map(|p| (true, p)).chain([(false, &mut self.t1_plan)]).collect();
         let (from, spare) = (session.free_command_pages(), direct_trace::mark_pages());
@@ -5607,6 +5662,47 @@ mod exact_tests {
             // every chunk holds at most PF_PAGES pages
             assert!(pages.iter().all(|&p| p * PF_PAGE as usize <= KV_CHUNK as usize));
         }
+    }
+
+    #[test]
+    fn the_prompt_and_drafted_block_bind_their_own_cache_widths() {
+        use super::super::{catalog, layout::{WeightMode, Numbers}};
+        for cache in [Numbers::Bf16, Numbers::Values8, Numbers::Fp8] {
+            let formats = Formats { weights: WeightMode::Lbf16, cache };
+            let m = ModelLayout::build_for_ctx(0x1001_6000_8000_0000, 96 << 30, Drafter::Fp8, formats, None, KV_CHUNK + 1).unwrap();
+            let (p, b) = (&m.prefill, &m.block);
+            let (ring, full) = (&m.layers[0], &m.layers[3]);
+            let prompt = [HEAD_DIM, PF_M_ATTN, N_KV_HEADS, PF_SUBS as u32];
+            let block = [HEAD_DIM, BLOCK_Q_ROWS, N_KV_HEADS];
+            for (rope, nope, t, dims, q, kv, cursor, table, queries) in [
+                (catalog::pf_attn_prep_vp_rope(cache), catalog::pf_attn_prep_vp_nope(cache),
+                 PREFILL_ROWS, &prompt[..], p.q_buf, p.kv_buf, p.cursors[0], None, p.q_grouped),
+                (catalog::attn_prep_vp_rope_rows(cache), catalog::attn_prep_vp_nope_rows(cache),
+                 ROWS, &block[..], b.q_buf, b.kv_buf, b.cursor, Some(b.rows), b.q_grouped),
+            ] {
+                let inputs = [q, kv, cursor, m.rope_cos, m.rope_sin];
+                let outputs = [queries, ring.k_cache, ring.v_cache];
+                rope.args(&attn_prep_vp_rope_views(cache.values8(), inputs, ring.scale, table, outputs)).unwrap();
+                attn_prep_vp_nope_args(nope, t, dims, &m, q, kv, cursor, full.scale, queries, full.k_cache, full.v_cache).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn bf16_value_scales_bound_every_channel_and_cancel_at_the_gate() {
+        use fp8_onescale::sidx;
+        let norm = vec![0; 2 * HIDDEN as usize];
+        let mut weights = vec![0; 2 * (KV_DIM * HIDDEN) as usize];
+        let last = weights.len() - 2;
+        weights[last..].copy_from_slice(&f32_to_bf16_bits(4.0).to_le_bytes());
+        let table = value_table(0, &norm, &weights).unwrap();
+        let scale = |slot: u32| f32::from_le_bytes(table.as_chunks::<4>().0[slot as usize]);
+        assert_eq!(scale(sidx::ATTN_GATE), 1.0);
+        assert_eq!(scale(sidx::V_STORE), 0.5);
+        assert_eq!(scale(sidx::AO) * scale(sidx::V_STORE) * 2.0, 1.0);
+        assert!(value_table(0, &norm, &weights[2..]).is_err());
+        weights[..2].copy_from_slice(&f32_to_bf16_bits(f32::NAN).to_le_bytes());
+        assert!(value_table(0, &norm, &weights).is_err());
     }
 
     #[test]

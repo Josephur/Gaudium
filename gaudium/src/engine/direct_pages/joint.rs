@@ -68,6 +68,9 @@ pub(crate) enum Numbers {
 }
 
 impl Numbers {
+    pub(crate) const fn values8(self) -> bool {
+        !matches!(self, Self::Bf16)
+    }
     /// What a load's reports call the caches.
     pub(crate) const fn name(self) -> &'static str {
         match self {

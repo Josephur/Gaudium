@@ -53,17 +53,21 @@ static inline float64 rcp_pos(const float64 x, const int64 kb)
 #endif
 #ifdef BF16
 #define ST(c_, i_, j_) { int5 _c = c_; v_bf16_st_tnsr(_c, out, o##i_); _c[0] += 128; v_bf16_st_tnsr(_c, out, o##j_); }
+#endif
+#if defined(BF16) && !defined(SCALED_BF16)
 void main(tensor part, tensor stats, GATE_ tensor out, int voff)
 #else
+#ifndef BF16
 #define ST(c_, i_, j_) { bfloat256 q; q.v1 = o##i_; q.v2 = o##j_; \
     v_f8_st_tnsr(c_, out, convert_bfloat256_to_minifloat256(q, SW_LINEAR | SW_RHNE | SW_CLIP_FP)); }
+#endif
 void main(tensor part, tensor stats, GATE_ tensor sc, tensor out, int voff GIDX_, int cidx)
 #endif
 {
     const int5 idx = get_index_space_offset();
     const int5 isz = get_index_space_size();
     float gs = 1.0f, cs = 1.0f;
-#ifndef BF16
+#if !defined(BF16) || defined(SCALED_BF16)
     const int5 cc_ = {cidx, 0, 0, 0, 0};
     cs = s_f32_ld_g(gen_addr(cc_, sc));
 #if ATT_GATED

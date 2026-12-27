@@ -19,7 +19,7 @@ use super::{
     engine::{add_taps, add_vision, image_spec, vision_tower, Early, Vision},
     is_full_layer, kernels_dir,
     joint::{self, tap_views, Drafts, JointLayout, JointPlan, Making, Wide, MAX_JOINT_LANES},
-    layout::{Drafter, Formats, Kept as Planes, ModelLayout, Retain, PF_PAGE, PF_PAGES},
+    layout::{Drafter, Formats, Kept as Planes, ModelLayout, Numbers, Retain, PF_PAGE, PF_PAGES},
     product::Dense,
     runtime::{
         attn_prep_vp_nope_args, attn_prep_vp_rope_views, load_fp8_files, load_h6, place_sram,
@@ -186,7 +186,7 @@ impl LaneLoad {
     /// What reads the lanes' steps, with the probes `cfg` names.
     pub(super) fn taps(&self, cfg: &EngineConfig, profile: bool) -> std::result::Result<Option<DirectPlan>, String> {
         let each = if self.drafter.present() { ROWS } else { 1 };
-        taps::plan_lanes(self.max_ctx.into(), self.lanes.into(), each.into(), self.key_rows()?, cfg.probes_file.as_deref(), profile)
+        taps::plan_lanes(cfg.kv_dtype, self.max_ctx.into(), self.lanes.into(), each.into(), self.key_rows()?, cfg.probes_file.as_deref(), profile)
     }
 
     fn read_by(self, taps: Option<&DirectPlan>) -> std::result::Result<Self, String> {
@@ -210,12 +210,12 @@ impl LaneLoad {
 
     /// How the lanes attend. Images come in with the prompt tiles, which paged lanes alone have, and so do
     /// the prompt's rows for a drafter.
-    // TODO(rusty-bends-overhaul): lanes that take images or draft read their prompts in tiles.
+    // TODO(rusty-bends-overhaul): images, drafting and FP8 caches require the paged programs.
     pub(crate) fn attn(&self) -> std::result::Result<LaneAttn, String> {
         if self.drafter.present() && self.lanes > MAX_JOINT_LANES {
             return Err(format!("at most {MAX_JOINT_LANES} Muse Glimmer lanes draft together, got {}: serve fewer lanes, or no drafter", self.lanes));
         }
-        lane_context_with(self.lanes, self.max_ctx.into(), self.images.is_some() || self.drafter.present() || short_lanes_paged(self.lanes))
+        lane_context_with(self.lanes, self.max_ctx.into(), self.formats.cache.values8() || self.images.is_some() || self.drafter.present() || short_lanes_paged(self.lanes))
     }
 
     fn layout(&self, base: u64, capacity: u64) -> Result<BatchLayout> {
@@ -231,7 +231,7 @@ impl LaneLoad {
     /// Whether the planned lanes hold FP8 values.
     #[cfg(test)]
     pub(super) fn plans_values8(&self) -> bool {
-        self.planned().unwrap().model.is_some_and(|m| m.values8)
+        self.planned().unwrap().model.is_some_and(|m| m.cache.values8())
     }
 
     /// The layout at an address no card has given it yet.
@@ -818,10 +818,10 @@ impl BatchLayout {
     /// ones every layer shares. (Called before [`Self::keeping`].)
     // TODO(rusty-bends-overhaul): every other span of the layout stays where it is without them.
     fn tapped(mut self, retain: Retain) -> Result<Self> {
-        let (b, dh) = (u64::from(self.lanes), u64::from(HEAD_DIM));
+        let b = u64::from(self.lanes);
         let mut arena = Arena::hbm(self.base + self.total_bytes, 64 << 30)?;
         let mut end = self.base + self.total_bytes;
-        let bytes = [b * u64::from(HIDDEN) * 2, b * u64::from(N_KV_HEADS) * u64::from(ROWS_Q) * dh * 2];
+        let bytes = [b * u64::from(HIDDEN) * 2, self.q_grouped.bytes()];
         self.planes = Some(Planes::take(retain, bytes, |bytes| {
             let span = arena.persistent(bytes, CACHE_LINE)?;
             end = end.max(span.address() + span.bytes());
@@ -978,7 +978,8 @@ impl BatchLayout {
         formats: impl Into<Formats>,
         steer_layer: Option<usize>,
     ) -> Result<Self> {
-        Self::build_attn(base, capacity, lanes, max_ctx, formats, lane_context(lanes, u64::from(max_ctx))?, steer_layer, Drafter::Absent)
+        let load = LaneLoad::text(lanes, max_ctx, formats, LaneKeep::default());
+        Self::build_attn(base, capacity, lanes, max_ctx, load.formats, load.attn()?, steer_layer, Drafter::Absent)
     }
 
     /// [`Self::build_mode`] with the attention `lane_context` chose given.
@@ -1012,6 +1013,8 @@ impl BatchLayout {
                 al.take(m.total_bytes)?;
                 Some(m)
             }
+            // TODO(rusty-bends-overhaul): a single-shot program has only BF16 cache operands.
+            LaneAttn::Single if formats.cache.values8() => return Err("FP8 caches require paged attention".into()),
             LaneAttn::Single => None,
         };
         let b = u64::from(lanes);
@@ -1084,7 +1087,7 @@ impl BatchLayout {
         let mut layers = Vec::with_capacity(N_LAYERS);
         for (l, w) in lw.into_iter().enumerate() {
             // TODO(rusty-bends-overhaul): a paged lane's K [128, 16384, 2, chunks] and paired V
-            // [256, 4096, 4 chunks] have the bytes of b * 2 * full_keys * 128 elements each: BF16 K, and V
+            // [256, 4096, 4 chunks] have the bytes of b * 2 * full_keys * 128 elements each, both
             // in the format of the one-lane layout, whose programs write and copy it.
             let (k_cache, v_cache) = match (&model, lane_rings) {
                 (Some(m), Some(block)) if !is_full_layer(l) => {
@@ -1093,7 +1096,7 @@ impl BatchLayout {
                 }
                 _ => {
                     let kv_len = if is_full_layer(l) { full_keys } else { ring };
-                    let k_bytes = nkv * kv_len * dh * 2;
+                    let k_bytes = model.as_ref().map_or(nkv * kv_len * dh * 2, |m| m.layers[l].k_cache.bytes());
                     let v_bytes = model.as_ref().map_or(k_bytes, |m| m.layers[l].v_cache.bytes());
                     (al.take(b * k_bytes)?, al.take(b * v_bytes)?)
                 }
@@ -1111,6 +1114,7 @@ impl BatchLayout {
                 mlp_up: w.9,
                 mlp_down: w.10,
                 scale: w.11,
+                cache: model.as_ref().map_or(Numbers::Bf16, |m| m.cache),
                 k_cache,
                 v_cache,
             });
@@ -1127,7 +1131,8 @@ impl BatchLayout {
         let q_buf = al.take(b * q * 2)?;
         let kv_buf = al.take(b * 2 * kv * 2)?;
         let gate_buf = al.take(b * q * 2)?;
-        let q_grouped = al.take(b * nkv * 16 * dh * 2)?;
+        // TODO(rusty-bends-overhaul): each lane writes exactly its grouped Q column in the key width.
+        let q_grouped = al.take(b * nkv * 16 * dh * model.as_ref().map_or(2, |m| m.cache.query().bytes()))?;
         let scores_swa = al.take(b * nkv * 16 * ring * 4)?;
         let probs_swa = al.take(b * nkv * 16 * ring * 2)?;
         let full = match attn {
@@ -1314,8 +1319,10 @@ impl BatchLayout {
 
     /// `[128, 4096]` K page `page` of chunk `chunk`, KV head `head`, in a paged lane cache.
     fn k_page(&self, layer: usize, lane: u32, chunk: u32, head: u32, page: u32) -> Result<Span> {
-        let page_bytes = u64::from(PF_PAGE) * u64::from(HEAD_DIM) * 2;
-        let head_bytes = u64::from(KV_CHUNK) * u64::from(HEAD_DIM) * 2;
+        // TODO(rusty-bends-overhaul): staged and permanent pages have identical head and page strides.
+        let m = self.model.as_ref().ok_or("K pages of a single-shot layout")?;
+        let page_bytes = m.pages.stage_k_page(0, 0)?.bytes();
+        let head_bytes = page_bytes * PF_PAGES as u64;
         let at = (u64::from(chunk) * u64::from(N_KV_HEADS) + u64::from(head)) * head_bytes
             + u64::from(page) * page_bytes;
         Ok(self.lane_cache(layer, lane)?.0.subspan(at, page_bytes)?)
@@ -1335,7 +1342,7 @@ impl BatchLayout {
     // caches, disjoint from every other lane's.
     fn prep_views(&self, l: usize, lane: u32) -> Result<[Span; 6]> {
         let pg = self.paged().ok_or("paged program on a single-shot layout")?;
-        let q_lane = u64::from(HEAD_DIM) * u64::from(ROWS_Q) * u64::from(N_KV_HEADS) * 2;
+        let q_lane = self.q_grouped.bytes() / u64::from(self.lanes);
         let (k, v) = self.lane_cache(l, lane)?;
         Ok([
             Self::column(self.q_buf, lane, Q_DIM, 2)?,
@@ -1347,6 +1354,11 @@ impl BatchLayout {
         ])
     }
 
+    // TODO(rusty-bends-overhaul): each lane has one contiguous query group per KV head.
+    fn query_head_bytes(&self) -> u64 {
+        self.q_grouped.bytes() / u64::from(self.lanes * N_KV_HEADS)
+    }
+
     /// Views of lane `lane`'s one-row gate in layer `l` of a paged layout: its F32 attention
     /// output, its gate column (the layer scale for FP8) and its o_proj input column.
     fn gate_views(&self, l: usize, lane: u32) -> Result<Vec<Span>> {
@@ -1354,15 +1366,26 @@ impl BatchLayout {
         let gate_col = Self::column(self.gate_buf, lane, Q_DIM, 2)?;
         Ok(match (self.fp8, self.layers[l].scale) {
             (Some(f), Some(sc)) => vec![pg.lane_out(lane)?, gate_col, sc, Self::column(f.ao_flat, lane, Q_DIM, 1)?],
-            (None, None) => vec![pg.lane_out(lane)?, gate_col, Self::column(self.ao_flat, lane, Q_DIM, 2)?],
+            (None, None) => {
+                let m = self.model.as_ref().ok_or("paged gate without scale layout")?;
+                // TODO(rusty-bends-overhaul): only FP8 values need a scale input before the BF16 gate output.
+                let out = Self::column(self.ao_flat, lane, Q_DIM, 2)?;
+                if m.cache.values8() {
+                    vec![pg.lane_out(lane)?, gate_col, m.layers[l].scale, out]
+                } else {
+                    vec![pg.lane_out(lane)?, gate_col, out]
+                }
+            }
             _ => return Err("batch precision and scale layout disagree".into()),
         })
     }
 
     /// `[128, SWA_RING]` K of KV head `head` in lane `lane`'s ring of sliding-window layer `layer`.
     fn k_ring_head(&self, layer: usize, lane: u32, head: u32) -> Result<Span> {
-        let head_bytes = u64::from(SWA_RING) * u64::from(HEAD_DIM) * 2;
-        Ok(self.lane_cache(layer, lane)?.0.subspan(u64::from(head) * head_bytes, head_bytes)?)
+        // TODO(rusty-bends-overhaul): a lane ring contains one equal contiguous block per KV head.
+        let ring = self.lane_cache(layer, lane)?.0;
+        let head_bytes = ring.bytes() / u64::from(N_KV_HEADS);
+        Ok(ring.subspan(u64::from(head) * head_bytes, head_bytes)?)
     }
 
     /// The K and V cache of full-attention layer `l` in `place`: a lane, or a shelf behind them.
@@ -1658,7 +1681,7 @@ impl Build<'_, '_> {
                 Operation::Tpc(self.bound.launch(b, slot, &args)?)
             } else {
                 self.tpc(b, single.attn_prep_vp_rope_t1, &attn_prep_vp_rope_views(
-                    model.values8, [q_col, kv_col, line, layout.rope_cos, layout.rope_sin], model.layers[l].scale, None, [q_out, k, v],
+                    model.cache.values8(), [q_col, kv_col, line, layout.rope_cos, layout.rope_sin], model.layers[l].scale, None, [q_out, k, v],
                 ))?
             };
             push(nodes, op, vec![n_q, n_kv]);
@@ -1707,7 +1730,7 @@ impl Build<'_, '_> {
         }
         let (l0, n) = groups[gi];
         marks.push((nodes.len(), format!("layer {l} ring units of lanes {l0}..{}", l0 + n)));
-        let q_head = u64::from(HEAD_DIM) * u64::from(ROWS_Q) * 2;
+        let q_head = layout.query_head_bytes();
         let mut pipe = RowPipeline::new(rk, ROWS_Q, HEAD_DIM, slots.scores, slots.probs)?;
         for lane in l0..l0 + n {
             let (_, v) = layout.lane_cache(l, lane)?;
@@ -1756,7 +1779,7 @@ impl Build<'_, '_> {
     ) -> Result<Vec<Node>> {
         let layout = self.layout;
         let pg = layout.paged().ok_or("paged program on a single-shot layout")?;
-        let q_head = u64::from(HEAD_DIM) * u64::from(ROWS_Q) * 2;
+        let q_head = layout.query_head_bytes();
         let mut pipe = RowPipeline::new(rk, ROWS_Q, HEAD_DIM, slots.scores, slots.probs)?;
         let mut nodes = Vec::with_capacity(3 * (LANE_UNITS * u64::from(n)) as usize + 1);
         for page in 0..PF_PAGES as u32 {
@@ -1897,7 +1920,7 @@ impl BatchEngine {
         // A paged layout runs the one-lane programs for its per-lane attention and its prompts.
         let (single, row_texts) = match attn {
             LaneAttn::Paged { .. } => {
-                let mut single = Slots::load_all(&mut texts, kernels_dir, load.formats.values8)?;
+                let mut single = Slots::load_all(&mut texts, kernels_dir, load.formats)?;
                 if fp8_mode || load.drafter.fp8() {
                     single.fp8 = Some(Fp8Slots::load_all(&mut texts, kernels_dir)?);
                 }
@@ -2000,7 +2023,7 @@ impl BatchEngine {
         let mut stager = Stager::new(&windows);
         let bound = texts.stage(|text, k| stager.stage(&mut session, text, k))?;
         let row_kernels = match &row_texts {
-            Some(t) => Some(t.stage(&mut session)?.with_fp8_values(load.formats.values8)),
+            Some(t) => Some(t.stage(&mut session)?.with_cache(load.formats.cache)),
             None => None,
         };
         let steer_kernel = match &steer_text {
@@ -2160,7 +2183,7 @@ impl BatchEngine {
                             (None, None) => None,
                             _ => return Err("batch precision and scale layout disagree".into()),
                         };
-                        upload_layer(pool, store, l, &format!("{p}layers.{l}."), ls, scales, false, false)?;
+                        upload_layer(pool, store, l, &format!("{p}layers.{l}."), ls, scales, false, None)?;
                     }
                     Ok(())
                 })
@@ -2588,11 +2611,13 @@ fn report_of(layout: &BatchLayout, fp8: bool, encoder: Option<[u64; 2]>, readers
         },
         layout.weight_bytes,
     );
-    let values8 = layout.model.as_ref().is_some_and(|m| m.values8);
+    let values8 = layout.model.as_ref().is_some_and(|m| m.cache.values8());
     let (kv_what, scratch_what) = match layout.attn {
         LaneAttn::Single => ("batched kv caches (bf16)", "batched activations"),
         LaneAttn::Paged { .. } => (
-            if values8 {
+            if layout.model.as_ref().is_some_and(|m| m.cache == Numbers::Fp8) {
+                "batched kv caches (fp8 keys, fp8 values; full layers paged in 16,384-key chunks per lane)"
+            } else if values8 {
                 "batched kv caches (bf16 keys, fp8 values; full layers paged in 16,384-key chunks per lane)"
             } else {
                 "batched kv caches (bf16; full layers paged in 16,384-key chunks per lane)"
@@ -3056,8 +3081,7 @@ impl BatchLaneServer {
         let mut engine = BatchEngine::open_with_parent(&cfg.model_dir, &files, &kernels_dir, h6, &load, fp8.as_ref(), parent, steer, tapping, draft_dir.as_deref(), rest, &ended).map_err(|e| ended.told(e.to_string()))?;
         let ledger = engine.hbm_ledger();
         let formats = [direct_files::weights(&check_cfg, spec.fp8_weights), format!("{:?}", load.drafter)];
-        let values8 = engine.layout.model.as_ref().is_some_and(|m| m.values8);
-        let key = prompt::key(&kernels_dir, &cfg.model_dir, draft_dir.as_deref(), &formats, values8);
+        let key = prompt::key(&kernels_dir, &cfg.model_dir, draft_dir.as_deref(), &formats, load.formats.cache);
         let (hosts, files) = match engine.saved(cfg.prompt_store.as_ref(), &key) {
             Ok(both) => both,
             Err(e) => return Err(engine.ends(e)),
@@ -3214,7 +3238,7 @@ pub fn run_cli(args: &[String]) -> Result<()> {
             "--out-jsonl" => b.out = Some(value()?.into()),
             "--prompt-ids-file" => prompt_ids_file = Some(value()?.into()),
             "--repeat-prompts" => repeat_prompts = value()?.parse().map_err(|e| format!("bad repeat-prompts: {e}"))?,
-            "--kv-cache" => kv = Some(crate::core::kv_cache::parse_kv_cache(&value()?).ok_or("--kv-cache takes bf16 or bf16-fp8")?),
+            "--kv-cache" => kv = Some(crate::core::kv_cache::parse_kv_cache(&value()?).ok_or("--kv-cache takes bf16, bf16-fp8 or fp8")?),
             other if b.h6.is_none() && !other.starts_with('-') => b.h6 = Some(other.into()),
             _ => return Err(b.unknown(flag)),
         }
@@ -3488,9 +3512,11 @@ mod tests {
                 req_bf16 as f64 / (1u64 << 30) as f64
             );
 
-            let req_fp8 = BatchLayout::required_hbm_bytes_mode(lanes, ctx, true).unwrap();
-            let (report_fp8, total_fp8) = plan_report_batch_mode(lanes, ctx, true, LaneKeep::default()).unwrap();
-            assert_eq!(total_fp8, serving_bytes_batch_mode(lanes, ctx, true, LaneKeep::default()).unwrap());
+            // Compare weight bytes with identical attention and cache layouts.
+            let formats = Formats { cache: Numbers::Bf16, ..Formats::from(true) };
+            let req_fp8 = BatchLayout::required_hbm_bytes_mode(lanes, ctx, formats).unwrap();
+            let (report_fp8, total_fp8) = plan_report_batch_mode(lanes, ctx, formats, LaneKeep::default()).unwrap();
+            assert_eq!(total_fp8, serving_bytes_batch_mode(lanes, ctx, formats, LaneKeep::default()).unwrap());
             assert!(report_fp8.matches_plan(total_fp8));
             assert_eq!(total_fp8, req_fp8 + crate::engine::shared::session_size::STOCK_RESERVE);
             assert!(report_fp8.totals()[3] > 0);
@@ -3560,8 +3586,9 @@ mod tests {
     fn batch_fp8_graph_shapes_and_abi_validate_cleanly() {
         for lanes in [1u32, 2, 4, 8, 12, 16, 24, 32, 64] {
             for max_ctx in [512u32, 4096, 8192] {
-                let req = BatchLayout::required_hbm_bytes_mode(lanes, max_ctx, true).unwrap();
-                let layout = BatchLayout::build_attn(0x1001_6000_8000_0000, req, lanes, max_ctx, true, LaneAttn::Single, None, Drafter::Absent).unwrap();
+                let formats = Formats { cache: Numbers::Bf16, ..Formats::from(true) };
+                let req = BatchLayout::required_hbm_bytes_mode(lanes, max_ctx, formats).unwrap();
+                let layout = BatchLayout::build_attn(0x1001_6000_8000_0000, req, lanes, max_ctx, formats, LaneAttn::Single, None, Drafter::Absent).unwrap();
                 let f8 = layout.fp8.expect("FP8 scratch must be allocated");
                 let progs = batch_programs(lanes, max_ctx);
                 let fp8_progs = batch_fp8_programs(lanes);
@@ -3619,10 +3646,15 @@ mod tests {
     fn the_batch_command_takes_the_values_of_its_lanes() {
         let run = |word: &str| run_cli(&["--kv-cache".to_string(), word.into()]).unwrap_err().to_string();
         assert!(run("bf16").contains("requires --model") && run("bf16-fp8").contains("requires --model"));
-        assert!(run("bf32").contains("--kv-cache takes bf16 or bf16-fp8"));
+        assert!(run("bf32").contains("--kv-cache takes bf16, bf16-fp8 or fp8"));
+        for cache in [Numbers::Values8, Numbers::Fp8] {
+            let formats = Formats { cache, ..Formats::BF16 };
+            let build = BatchLayout::build_attn(0x1001_6000_8000_0000, 128 << 30, 32, 4096, formats, LaneAttn::Single, None, Drafter::Absent);
+            assert!(build.is_err());
+        }
         // the plan of the lanes names what they hold
         let named = |lanes, ctx, values8| {
-            let load = LaneLoad::text(lanes, ctx, Formats { weights: super::super::layout::WeightMode::Fp8, values8 }, LaneKeep::default());
+            let load = LaneLoad::text(lanes, ctx, Formats::resolve(super::super::layout::WeightMode::Fp8, Some(values8)), LaneKeep::default());
             let kv = load.report().unwrap().0.log_lines().into_iter().find(|line| line.contains("kv-batch")).unwrap();
             (kv.contains("fp8 values"), kv.contains("bf16"))
         };
@@ -3815,11 +3847,16 @@ mod tests {
             assert!(s.address() >= outer.address() && s.address() + s.bytes() <= outer.address() + outer.bytes());
         };
         for (lanes, ctx) in [(4u32, 32_768u32), (2, 131_072), (5, 16_896), (20, 16_384)] {
-            for fp8 in [false, true] {
-                let req = BatchLayout::required_hbm_bytes_mode(lanes, ctx, fp8).unwrap();
-                let layout = BatchLayout::build_mode(0x1001_6000_8000_0000, req, lanes, ctx, fp8).unwrap();
+            for (fp8, cache) in [Numbers::Bf16, Numbers::Values8, Numbers::Fp8].into_iter().flat_map(|c| [(false, c), (true, c)]) {
+                let formats = Formats { cache, ..Formats::from(fp8) };
+                let req = BatchLayout::required_hbm_bytes_mode(lanes, ctx, formats).unwrap();
+                let layout = BatchLayout::build_mode(0x1001_6000_8000_0000, req, lanes, ctx, formats).unwrap();
                 let m = layout.model.as_ref().unwrap();
                 let pg = layout.paged().unwrap();
+                assert_eq!(layout.kv_bytes, u64::from(lanes) * m.kv_bytes);
+                let last = layout.k_page(3, lanes - 1, pg.chunks - 1, 1, 3).unwrap();
+                assert_eq!(last.bytes(), m.pages.stage_k_page(1, 3).unwrap().bytes());
+                assert_eq!(last.address() + last.bytes(), layout.layers[3].k_cache.address() + layout.layers[3].k_cache.bytes());
                 for l in [0usize, 3, 50, 51] {
                     let mut seen: Vec<Span> = Vec::new();
                     for lane in 0..lanes {
@@ -3827,12 +3864,12 @@ mod tests {
                         let [q, kv, line, q_out, k, v] = views;
                         if is_full_layer(l) {
                             attn_prep_vp_nope_args(
-                                attn_prep_vp_nope_t1(fp8), 1, &[HEAD_DIM, ROWS_Q, N_KV_HEADS], m, q, kv, line, m.layers[l].scale, q_out, k, v,
+                                attn_prep_vp_nope_t1(m.cache), 1, &[HEAD_DIM, ROWS_Q, N_KV_HEADS], m, q, kv, line, m.layers[l].scale, q_out, k, v,
                             )
                             .unwrap_or_else(|e| panic!("nope prep {lanes}x{ctx} lane {lane}: {e}"));
                         } else {
-                            checked_args(attn_prep_vp_rope_t1(fp8), &attn_prep_vp_rope_views(
-                                m.values8, [q, kv, line, layout.rope_cos, layout.rope_sin], m.layers[l].scale, None, [q_out, k, v],
+                            checked_args(attn_prep_vp_rope_t1(m.cache), &attn_prep_vp_rope_views(
+                                m.cache.values8(), [q, kv, line, layout.rope_cos, layout.rope_sin], m.layers[l].scale, None, [q_out, k, v],
                             ))
                                 .unwrap_or_else(|e| panic!("rope prep {lanes}x{ctx} lane {lane}: {e}"));
                             // A ring's two K heads split the lane's ring K.
@@ -3841,7 +3878,11 @@ mod tests {
                             inside(k, h1);
                             assert!(!h0.overlaps(h1) && h0.bytes() + h1.bytes() == k.bytes());
                         }
-                        let gate = if fp8 { attn_gate_f32_fp8_t1() } else { attn_gate_f32_t1() };
+                        let gate = match (fp8, cache.values8()) {
+                            (true, _) => attn_gate_f32_fp8_t1(),
+                            (false, true) => super::super::catalog::attn_gate_f32_v8(),
+                            _ => attn_gate_f32_t1(),
+                        };
                         checked_args(gate, &layout.gate_views(l, lane).unwrap())
                             .unwrap_or_else(|e| panic!("gate {lanes}x{ctx} fp8={fp8} lane {lane}: {e}"));
                         // Every lane's written views are its own.
@@ -4234,7 +4275,8 @@ mod tests {
         use crate::engine::muse_glimmer::vision::card::tower;
         let one = LaneKeep { slots: 1, ..LaneKeep::default() };
         for (lanes, ctx, fp8, patches) in [(4u32, 65_536u32, false, 8192u64), (2, 131_072, true, 1024), (16, 4096, false, 256), (24, 4096, true, 256)] {
-            let text = LaneLoad::text(lanes, ctx, fp8, one);
+            let formats = Formats { cache: Numbers::Bf16, ..Formats::from(fp8) };
+            let text = LaneLoad::text(lanes, ctx, formats, one);
             let load = |images| LaneLoad { images: Some(images), ..text.clone() };
             let (card, host) = (load(Some(tower(patches).unwrap())), load(None));
             assert!(matches!(card.attn().unwrap(), LaneAttn::Paged { .. }), "{lanes} x {ctx}");
@@ -4296,8 +4338,12 @@ mod tests {
             assert_eq!(lane_context(lanes, u64::from(ctx)).unwrap(), attn);
             for fp8 in [false, true] {
                 let keep = LaneKeep { slots: if matches!(attn, LaneAttn::Paged { .. }) { 2 } else { 0 }, ..LaneKeep::default() };
-                let (plain, plain_total) = plan_report_batch_steer(lanes, ctx, fp8, keep, None).unwrap();
-                let load_steer = LaneLoad { steer_layer: Some(26), ..LaneLoad::text(lanes, ctx, fp8, keep) };
+                let mut formats = Formats::from(fp8);
+                if attn == LaneAttn::Single {
+                    formats.cache = Numbers::Bf16;
+                }
+                let (plain, plain_total) = plan_report_batch_steer(lanes, ctx, formats, keep, None).unwrap();
+                let load_steer = LaneLoad { steer_layer: Some(26), ..LaneLoad::text(lanes, ctx, formats, keep) };
                 let (steered, steered_total) = load_steer.report().unwrap();
                 assert!(plain.matches_plan(plain_total));
                 assert!(steered.matches_plan(steered_total));
@@ -4321,7 +4367,7 @@ mod tests {
                 assert_eq!(layout.final_residual(), layout.res[(2 * (N_LAYERS - 1) + 2) % 3]);
 
                 // Trigger on last layer routes final_residual from steer_out.
-                let last = LaneLoad { steer_layer: Some(N_LAYERS - 1), ..LaneLoad::text(lanes, ctx, fp8, keep) }.planned().unwrap();
+                let last = LaneLoad { steer_layer: Some(N_LAYERS - 1), ..LaneLoad::text(lanes, ctx, formats, keep) }.planned().unwrap();
                 assert_eq!(last.final_residual(), last.steer.unwrap().2);
             }
         }

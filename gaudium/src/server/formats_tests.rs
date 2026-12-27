@@ -171,7 +171,8 @@ fn the_table_of_formats_is_what_a_server_start_takes() {
                 asked.push((m, None, Choice { weights, cache, drafter: Drafter::None, draft_fp8: None }));
                 // (a drafter meets each format of the weights and of the cache once, not every pair)
                 let pairs = [(Weights::Bf16, Cache::Bf16), (Weights::Fp8, Cache::Bf16), (Weights::Fp8, Cache::Bf16Fp8), (Weights::Fp8Experts, Cache::Bf16)];
-                for (kind, drafter) in m.drafters.iter().filter(|_| pairs.contains(&(weights, cache))) {
+                let flash = m.family == ModelFamily::MuseGlimmer && matches!(weights, Weights::Bf16 | Weights::Lbf16 | Weights::Fp8);
+                for (kind, drafter) in m.drafters.iter().filter(|(kind, _)| pairs.contains(&(weights, cache)) || (flash && *kind == Kind::DFlash2)) {
                     for fp8 in [false, true] {
                         asked.push((m, Some(*kind), Choice { weights, cache, drafter: drafter.clone(), draft_fp8: Some(fp8) }));
                     }
@@ -647,8 +648,7 @@ fn every_format_is_on_every_screen_with_a_choice_or_a_reason() {
     assert_eq!(seen.len(), 1, "{seen:?}");
 }
 
-/// The owner's case: Muse Glimmer with FP8 weights. Its keys are BF16 and FP8 is told as open work, its
-/// values are chosen, its drafter goes or stays and has a format of its own.
+/// Muse Glimmer's cache and drafter can be chosen independently of the target weights.
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn glimmer_offers_values_drafter_and_the_drafters_format() {
@@ -662,10 +662,10 @@ fn glimmer_offers_values_drafter_and_the_drafters_format() {
     let s = ask(at(option(&s, "values", "fp8"), &["formats"]));
     assert_eq!(["weights", "keys", "values", "drafter"].map(|k| text(&s, &["formats", k])), ["fp8", "bf16", "fp8", "none"]);
     let state = |s: &JsonValue, part: &str, value: &str| text(option(s, part, value), &["state"]).to_string();
-    assert_eq!(["bf16", "fp8"].map(|v| state(&s, "keys", v)), ["ok", "later"]);
+    assert_eq!(["bf16", "fp8"].map(|v| state(&s, "keys", v)), ["ok", "ok"]);
     assert_eq!(["bf16", "fp8", "int4"].map(|v| state(&s, "values", v)), ["ok", "ok", "later"]);
     assert_eq!(["bf16", "fp8"].map(|v| state(&s, "draft", v)), ["never", "never"], "no drafter yet");
-    assert_eq!(at(option(&s, "keys", "fp8"), &["issue"]).as_u64(), Some(447));
+    assert_eq!(at(option(&s, "values", "int4"), &["issue"]).as_u64(), Some(447));
     let flash = options(&s, "drafter").into_iter().find(|o| text(o, &["label"]) == "DFlash2").unwrap();
     // (no name on this server drafts with it: it is found beside the checkpoint)
     assert!(text(flash, &["value"]).ends_with("glimmer-dflash2") && text(flash, &["state"]) == "ok");
@@ -795,6 +795,40 @@ fn load_options_uses_redirected_alias_capacity_and_fails_closed_on_missing_card(
     });
 }
 
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn glimmer_lbf16_cache_choices_round_trip_with_both_drafters() {
+    let site = site();
+    let id = "formats-glimmer-1";
+    let flash = Drafter::File(site.dir.join("glimmer-dflash2"));
+    let selected = Choice { weights: Weights::Lbf16, cache: Cache::Fp8, drafter: flash.clone(), draft_fp8: Some(false) };
+    let s = screen(&site.cfg, id, &format!(r#"{{"formats":{}}}"#, formats::json_of(&selected)));
+    assert_eq!(formats::parse(at(&s, &["formats"])).unwrap(), selected);
+    assert!(text(&s, &["untested"]).contains("No card run"));
+    let state = |part, value| text(option(&s, part, value), &["state"]);
+    assert_eq!(["bf16", "fp8"].map(|v| state("keys", v)), ["ok", "ok"]);
+    assert_eq!(["bf16", "fp8", "int4"].map(|v| state("values", v)), ["ok", "ok", "later"]);
+    assert_eq!(at(option(&s, "values", "int4"), &["issue"]).as_u64(), Some(447));
+    assert_eq!(["bf16", "fp8"].map(|v| state("draft", v)), ["ok", "ok"]);
+    for draft_fp8 in [None, Some(false), Some(true)] {
+        let sizes = [Cache::Bf16, Cache::Bf16Fp8, Cache::Fp8].map(|cache| {
+            let drafter = draft_fp8.map_or(Drafter::None, |_| flash.clone());
+            let choice = Choice { weights: Weights::Lbf16, cache, drafter, draft_fp8 };
+            let asked = json::parse_json(&formats::json_of(&choice)).unwrap();
+            assert_eq!(formats::asked(&site.cfg, id, &asked, &[]).unwrap(), choice);
+            let (_, next) = formats::record(&site.cfg, id, &choice).unwrap();
+            assert_eq!(formats::current(&next, id).unwrap().0, choice);
+            assert_eq!(formats::current(&next, "formats-glimmer-scales").unwrap().0.cache, Cache::Bf16);
+            let plan = formats::admit(&site.cfg, id, &choice, None).unwrap();
+            if choice == selected {
+                assert_eq!(at(&s, &["plan", "bytes"]).as_u64(), Some(plan.bytes));
+            }
+            plan.bytes
+        });
+        assert!(sizes[0] > sizes[1] && sizes[1] > sizes[2], "{draft_fp8:?}: {sizes:?}");
+    }
+}
+
 /// A choice is written as one line, applied at the next start to the options of the start and gone when the
 /// start's own formats are chosen again. One that no longer loads is told and never swapped for another.
 #[test]
@@ -826,7 +860,7 @@ fn a_choice_reaches_the_next_start_whole_or_not_at_all() {
     }
     // what a family does not run, or a drafter this server did not find, is refused with the reason
     let refused = |c: Choice| formats::record(&site.cfg, id, &c).map(|_| ()).unwrap_err();
-    assert!(!refused(Choice { cache: Cache::Fp8, ..choice.clone() }).is_empty());
+    assert!(!refused(Choice { cache: Cache::Fp8Int4, ..choice.clone() }).is_empty());
     let asked = |c: &Choice| formats::asked(&site.cfg, id, &json::parse_json(&formats::json_of(c)).unwrap(), &[]);
     assert_eq!(asked(&choice).unwrap(), choice);
     assert!(asked(&Choice { drafter: Drafter::File("/elsewhere".into()), ..choice.clone() }).unwrap_err().contains("drafters shown"));

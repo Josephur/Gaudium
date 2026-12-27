@@ -5,7 +5,7 @@
 use super::{
     batch::BatchLayout,
     is_full_layer,
-    layout::{Formats, ModelLayout, Retain, ATTENTION_BLOCKS},
+    layout::{attention_blocks, Formats, ModelLayout, Numbers, Retain},
     HEAD_DIM, HIDDEN, KV_CHUNK, N_KV_HEADS, N_LAYERS, Q_DIM, ROWS,
 };
 use crate::{
@@ -64,11 +64,12 @@ pub(super) fn model() -> TapModel {
 /// The taps a one-lane load runs at `max_ctx` with the model's `probes`.
 /// `profile`: whether a staged NIC profile was given to it.
 pub(super) fn plan(
+    kv_dtype: KvDtype,
     max_ctx: u64,
     probes: Option<&Path>,
     profile: bool,
 ) -> Result<Option<DirectPlan>, String> {
-    let plan = DirectPlan::select(model(), max_ctx, Lanes::ONE, probes, true)?;
+    let plan = DirectPlan::select(TapModel { kv_dtype, ..model() }, max_ctx, Lanes::ONE, probes, true)?;
     shared::direct::stock::require_profile(plan.as_ref(), profile, "--direct-nic")?;
     Ok(plan)
 }
@@ -76,6 +77,7 @@ pub(super) fn plan(
 /// The taps `lanes` lanes of `max_ctx` positions run, whose largest step has `each` rows of each. `key_rows`:
 /// the rows of a run of keys in a lane's caches.
 pub(super) fn plan_lanes(
+    kv_dtype: KvDtype,
     max_ctx: u64,
     lanes: u64,
     each: u64,
@@ -83,7 +85,7 @@ pub(super) fn plan_lanes(
     probes: Option<&Path>,
     profile: bool,
 ) -> Result<Option<DirectPlan>, String> {
-    let model = TapModel { kv_chunk: key_rows, ..model() };
+    let model = TapModel { kv_dtype, kv_chunk: key_rows, ..model() };
     let plan = DirectPlan::for_lanes(model, max_ctx, Lanes { count: lanes, rows: lanes * each }, probes)?;
     shared::direct::stock::require_profile(plan.as_ref(), profile, "--direct-nic")?;
     Ok(plan)
@@ -131,6 +133,7 @@ pub(super) fn query_span(layout: &ModelLayout, unit: u64, width: u32) -> Result<
         .ok_or_else(|| format!("no kept query block of layer {unit} for a {width}-row step"))
 }
 
+// TODO(rusty-bends-overhaul): readers expose only whole chunks of K at the resolved width.
 pub(super) fn keys_span(layout: &ModelLayout, unit: u64, max_ctx: u64) -> Result<Span, String> {
     let layer = layout
         .layers
@@ -139,7 +142,7 @@ pub(super) fn keys_span(layout: &ModelLayout, unit: u64, max_ctx: u64) -> Result
         .ok_or("only a full-attention layer keeps the context's keys")?;
     let bytes = max_ctx
         .checked_next_multiple_of(u64::from(KV_CHUNK))
-        .and_then(|rows| rows.checked_mul(u64::from(N_KV_HEADS) * u64::from(HEAD_DIM) * 2))
+        .and_then(|rows| rows.checked_mul(u64::from(N_KV_HEADS) * u64::from(HEAD_DIM) * layout.cache.key().bytes()))
         .ok_or("key cache size overflow")?;
     layer.k_cache.subspan(0, bytes).map_err(|e| e.to_string())
 }
@@ -177,7 +180,7 @@ impl TapSource for Rows<'_> {
     }
 
     fn attention_blocks(&self, _: u64) -> Result<[Blocks; 2], String> {
-        Ok(ATTENTION_BLOCKS)
+        Ok(attention_blocks(self.layout.cache))
     }
 }
 
@@ -209,7 +212,7 @@ impl TapSource for LaneRows<'_> {
     }
 
     fn attention_blocks(&self, _: u64) -> Result<[Blocks; 2], String> {
-        Ok(ATTENTION_BLOCKS)
+        Ok(attention_blocks(self.layout.staging().map_or(Numbers::Bf16, |m| m.cache)))
     }
 
     fn staged_keys(&self, unit: u64) -> Result<Option<View>, String> {
@@ -307,7 +310,7 @@ mod tests {
         assert_eq!((m.hidden, m.hidden_stride), (6656, 13312));
         assert!(m.attention_units.contains(&m.default_radar_unit.unwrap()));
         assert_eq!(shared::calibration_unit(m.units), 48);
-        DirectPlan::planned(m, 8192, true, false, false).unwrap().reads(ATTENTION_BLOCKS).unwrap();
+        DirectPlan::planned(m, 8192, true, false, false).unwrap().reads(attention_blocks(Numbers::Bf16)).unwrap();
     }
 
     // The kept planes come after every other span, each layer has its own, a
@@ -431,13 +434,15 @@ mod tests {
     #[test]
     fn the_planes_match_the_shared_plan_at_every_context() {
         let base = 0x1001_6000_8000_0000;
-        for max_ctx in [4096u64, 32_768, 262_144, 1_048_576] {
-            let plan = DirectPlan::planned(model(), max_ctx, true, true, true).unwrap();
+        for (max_ctx, cache) in [4096u64, 32_768, 262_144, 1_048_576].into_iter().flat_map(|n| [(n, Numbers::Bf16), (n, Numbers::Fp8)]) {
+            let kv_dtype = if cache == Numbers::Fp8 { KvDtype::KvFp8 } else { KvDtype::KvBf16 };
+            let plan = DirectPlan::planned(TapModel { kv_dtype, ..model() }, max_ctx, true, true, true).unwrap();
+            plan.reads(attention_blocks(cache)).unwrap();
             let (radar, probe) = (plan.radar_unit().unwrap(), plan.probe_unit().unwrap());
             assert_eq!((radar, probe), (39, 48));
             assert_eq!(retain(&plan), Retain::all(Some(39)));
-            let layout =
-                ModelLayout::build_with(base, 256 << 30, false, false, Some(retain(&plan))).unwrap();
+            let formats = super::super::layout::Formats { cache, weights: WeightMode::Lbf16 };
+            let layout = ModelLayout::build_for_ctx(base, 256 << 30, Drafter::Absent, formats, Some(retain(&plan)), max_ctx as u32).unwrap();
             let (query_row, hidden_row) = plan.row_bytes();
             for width in [1, ROWS] {
                 let (q, h) = (
@@ -451,7 +456,7 @@ mod tests {
             }
             assert!(hidden_span(&layout, probe, 2).is_err());
             let keys = keys_span(&layout, radar, max_ctx).unwrap();
-            let chunk = u64::from(KV_CHUNK) * 2 * 128 * 2;
+            let chunk = u64::from(KV_CHUNK) * 2 * 128 * cache.key().bytes();
             assert_eq!(keys.bytes(), max_ctx.div_ceil(16384) * chunk);
             assert_eq!(keys.address(), layout.layers[39].k_cache.address());
             assert!(layout.layers[39].k_cache.contains(keys));

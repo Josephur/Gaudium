@@ -631,13 +631,16 @@ fn resolve_images(own: &mut super::super::ModelRunOptions, images: Option<crate:
 
 /// Whether `lanes` lanes of `ctx` tokens read their prompts in tiles, which images come in with. Many
 /// short ones of Muse Glimmer read them row by row.
-fn reads_tiles(family: crate::model_spec::ModelFamily, lanes: u64, ctx: u64) -> bool {
+// TODO(rusty-bends-overhaul): a paged FP8 cache can take tiled prompts even on short lanes.
+fn reads_tiles(family: crate::model_spec::ModelFamily, lanes: u64, ctx: u64, own: &super::super::ModelRunOptions) -> bool {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if family == crate::model_spec::ModelFamily::MuseGlimmer {
         use crate::engine::muse_glimmer::direct::batch::{lane_context, LaneAttn};
-        return !matches!(u32::try_from(lanes).map(|n| lane_context(n, ctx)), Ok(Ok(LaneAttn::Single)));
+        return own.kv_dtype == Some(crate::verified::KvDtype::KvFp8)
+            || own.kv_fp8_values == Some(true)
+            || !matches!(u32::try_from(lanes).map(|n| lane_context(n, ctx)), Ok(Ok(LaneAttn::Single)));
     }
-    let _ = (family, lanes, ctx);
+    let _ = (family, lanes, ctx, own);
     true
 }
 
@@ -1377,7 +1380,7 @@ pub(in crate::server) fn prepare(cfg: &mut ServerConfig, owners: PerFamily<Optio
                 ));
             }
             if parallel > 1 {
-                let tiles = reads_tiles(family, parallel, ctx);
+                let tiles = reads_tiles(family, parallel, ctx, own);
                 resolve_lanes(own, family, selected, images, tiles).map_err(|e| format!("Direct alias {id} {e}"))?;
             }
             if parallel == 1 {
@@ -2716,8 +2719,14 @@ mod tests {
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         for (lanes, ctx, tiles) in [(4, 32_768, true), (16, 4096, true), (17, 4096, false), (64, 8192, false), (20, 12_288, true)] {
-            assert_eq!(reads_tiles(MuseGlimmer, lanes, ctx), tiles, "{lanes} x {ctx}");
-            assert!(reads_tiles(Qwen35Dense, lanes, ctx));
+            let mut own = ModelRunOptions::default();
+            assert_eq!(reads_tiles(MuseGlimmer, lanes, ctx, &own), tiles, "{lanes} x {ctx}");
+            assert!(reads_tiles(Qwen35Dense, lanes, ctx, &own));
+            for word in ["bf16-fp8", "fp8"] {
+                let (dtype, values) = crate::core::kv_cache::parse_kv_cache(word).unwrap();
+                (own.kv_dtype, own.kv_fp8_values) = (Some(dtype), values);
+                assert!(reads_tiles(MuseGlimmer, lanes, ctx, &own));
+            }
         }
         // a drafter: those of these families alone, and without a seed beside it
         for (family, seeded, runs) in [

@@ -1,4 +1,5 @@
 //! SHA-384-pinned TPC-C kernel catalog for Muse Glimmer 1.5 30B Direct-SCAL.
+use super::layout::{Formats, Numbers};
 use crate::engine::{direct_pages::row_pipe::BLOCK_TABLE, direct_row_list, fp8_onescale::sidx};
 use super::abi::{pin, signature, space, Program, Slot, Texts};
 use super::layout::{BLOCK_Q_ROWS, PF_UNITS, T1_Q_ROWS};
@@ -23,6 +24,10 @@ const MG_ATTN_PREP_PIN: [u8; 48] = pin("750f659e1e290325aa4061ea50858f6f4f694e55
 /// (full) or `[256, SWA_RING]` (SWA) with zero `vp` interleaving.
 pub(super) const MG_ATTN_PREP_VP_PIN: [u8; 48] = pin("d5264e1185acfd893ffdd4b693e909080c85923eb769fe1ea60c539eb215730919270fc0b436532edcbad2c254d64012");
 /// The paired-KV prep with FP8 values in the row order of the FP8 weights (`-DVPAIR -DV8`).
+const MG_ATTN_PREP_KV8_PIN: [u8; 48] = pin("f349175b5fdb0f5a46cee3e903a33c9fb534e76067e83f0b590a993d8948cb42b19852115bc795128f94792fc5478c57");
+const MG_ATTN_PREP_KV8_TREE_PIN: [u8; 48] = pin("4bf4b7b468289a296f1e50093a45bbb181be1ba6e8f43b471021829afe3532c477dc62e7f5ca1a51b16d0e83e684a7c8");
+const MG_ATTN_GATE_F32_V8_PIN: [u8; 48] = pin("353e29d6e66ac918086b42b615b0890f9a8ed465d1f48395b8dacb105384e2e1f37f58ebfcf7e88534c655d33be0e50c");
+const MG_ATTN_OUT_V8_PIN: [u8; 48] = pin("bd21bc03a35d1639290cd6a285d2d0474c7648c2e44da96ac81deed93434c9ea21483193eded7d8c8fe192d4ffdbfd75");
 const MG_ATTN_PREP_V8_PIN: [u8; 48] = pin("7cd39af6b3ab98432f57041ebef3158f712e7f0793eeea5283bdf4f484e0e203553f0afeb2116b74e996512bcfc10784");
 /// ... and the two for the rows of a drafted block (`-DTREE`).
 const MG_ATTN_PREP_VP_TREE_PIN: [u8; 48] = pin("343463a3ef33b2d073ecd3c293107e0625d20cc4f2b8e7359dfd44e177acd56012c648e99704ba879ddf82476f197922");
@@ -251,6 +256,18 @@ pub(super) fn attn_gate_t1() -> Program {
     )
 }
 
+pub(super) fn attn_gate_f32_v8() -> Program {
+    signature!(
+        "mg_attn_gate_f32_v8_gaudi2.o", MG_ATTN_GATE_F32_V8_PIN,
+        space([16, 1, 1, 1, 1], [1, 1, 1, 1, 1]),
+        [1, sidx::ATTN_GATE, sidx::AO],
+        Input(F32) => [HEAD_DIM, 16, N_KV_HEADS],
+        Input(Bf16) => [Q_DIM, 1],
+        Input(F32) => [64],
+        Output(Bf16) => [Q_DIM, 1],
+    )
+}
+
 pub(super) fn attn_gate_f32_t1() -> Program {
     signature!(
         "mg_attn_gate_f32_gaudi2.o",
@@ -312,7 +329,9 @@ fn validate_attn_prep_vp_nope(
     let vp = args[vn].size[2];
     let k_dims = [HEAD_DIM, KV_CHUNK, N_KV_HEADS, kc];
     let v_dims = [2 * HEAD_DIM, 4096, vp];
-    let k_bytes = u64::from(HEAD_DIM) * u64::from(KV_CHUNK) * u64::from(N_KV_HEADS) * u64::from(kc) * 2;
+    // TODO(rusty-bends-overhaul): accept only whole chunks of the kernel's exact K width.
+    let Output(key) = sig.ops[kn] else { return Err(PacketError::Job) };
+    let k_bytes = u64::from(HEAD_DIM) * u64::from(KV_CHUNK) * u64::from(N_KV_HEADS) * u64::from(kc) * key.bytes();
     let v_el = match sig.ops[vn] {
         Input(k) | Output(k) => k,
     };
@@ -341,14 +360,19 @@ fn validate_attn_prep_vp_nope(
     Ok(())
 }
 
-/// A paired-KV prep program over `$rows` rows, with the V cache in BF16 or (`$v8`) as FP8 in the row
-/// order of the FP8 attention weights, times the factor `V_STORE` of the layer's scale table (one more input).
+/// The prep normalizes each head before rotation. FP8 keys use 16 times the normalized vector.
+// TODO(rusty-bends-overhaul): the factor of 16 on FP8 K cancels the reciprocal on Q, preserving score units.
+const fn score_units(key: g2cf_exec::tpc::Element) -> u32 {
+    if matches!(key, Fp8_143) { (PF_SCORE_UNITS / 16.0).to_bits() } else { PF_SCORE_UNITS_BITS }
+}
+
+/// Q and K share an element type. FP8 values also read V_STORE from the layer table.
 macro_rules! prep_vp {
-    (@one [$($op:expr => $dim:expr),*] [$($slot:expr)?], $file:expr, $pin:expr, $el:expr, $rows:expr, $box:expr, $q:expr, $k:expr, $v:expr, [$rope:expr, $ring:expr], $check:path) => {{
+    (@one [$($op:expr => $dim:expr),*] [$($slot:expr)?], $file:expr, $pin:expr, $key:expr, $el:expr, $rows:expr, $box:expr, $q:expr, $k:expr, $v:expr, [$rope:expr, $ring:expr], $check:path) => {{
         const SIG: crate::engine::direct_abi::Sig = crate::engine::direct_abi::Sig {
             ops: &[
                 Input(Bf16), Input(Bf16), Input(I32), Input(Bf16), Input(Bf16), $($op,)*
-                Output(Bf16), Output(Bf16), Output($el),
+                Output($key), Output($key), Output($el),
             ],
             dims: &[
                 &[Q_DIM, $rows],
@@ -361,7 +385,7 @@ macro_rules! prep_vp {
                 &$k,
                 &$v,
             ],
-            scalars: &[$rows, RMS_EPS_BITS, PF_SCORE_UNITS_BITS, $rope, $ring $(, $slot)?],
+            scalars: &[$rows, RMS_EPS_BITS, score_units($key), $rope, $ring $(, $slot)?],
             space: space([$rows, 1, 1, 1, 1], [$box, 1, 1, 1, 1]),
         };
         Program {
@@ -375,21 +399,24 @@ macro_rules! prep_vp {
             sig: &SIG,
         }
     }};
-    ($v8:expr, $rows:expr, $box:expr, $q:expr, $k:expr, $v:expr, [$rope:expr, $ring:expr], $check:path $(,)?) => {
-        match $v8 {
-            true => prep_vp!(
-                @one [Input(F32) => [64]] [sidx::V_STORE], "mg_attn_prep_v8_gaudi2.o", MG_ATTN_PREP_V8_PIN, Fp8_143, $rows, $box, $q, $k, $v, [$rope, $ring], $check
+    ($cache:expr, $rows:expr, $box:expr, $q:expr, $k:expr, $v:expr, [$rope:expr, $ring:expr], $check:path $(,)?) => {
+        match $cache {
+            Numbers::Fp8 => prep_vp!(
+                @one [Input(F32) => [64]] [sidx::V_STORE], "mg_attn_prep_kv8_gaudi2.o", MG_ATTN_PREP_KV8_PIN, Fp8_143, Fp8_143, $rows, $box, $q, $k, $v, [$rope, $ring], $check
             ),
-            false => prep_vp!(
-                @one [] [], "mg_attn_prep_vp_gaudi2.o", MG_ATTN_PREP_VP_PIN, Bf16, $rows, $box, $q, $k, $v, [$rope, $ring], $check
+            Numbers::Values8 => prep_vp!(
+                @one [Input(F32) => [64]] [sidx::V_STORE], "mg_attn_prep_v8_gaudi2.o", MG_ATTN_PREP_V8_PIN, Bf16, Fp8_143, $rows, $box, $q, $k, $v, [$rope, $ring], $check
+            ),
+            Numbers::Bf16 => prep_vp!(
+                @one [] [], "mg_attn_prep_vp_gaudi2.o", MG_ATTN_PREP_VP_PIN, Bf16, Bf16, $rows, $box, $q, $k, $v, [$rope, $ring], $check
             ),
         }
     };
 }
 
-pub(super) fn attn_prep_vp_rope_t1(v8: bool) -> Program {
+pub(super) fn attn_prep_vp_rope_t1(cache: Numbers) -> Program {
     prep_vp!(
-        v8,
+        cache,
         1,
         1,
         [HEAD_DIM, 16, N_KV_HEADS],
@@ -400,9 +427,9 @@ pub(super) fn attn_prep_vp_rope_t1(v8: bool) -> Program {
     )
 }
 
-pub(super) fn attn_prep_vp_nope_t1(v8: bool) -> Program {
+pub(super) fn attn_prep_vp_nope_t1(cache: Numbers) -> Program {
     prep_vp!(
-        v8,
+        cache,
         1,
         1,
         [HEAD_DIM, 16, N_KV_HEADS],
@@ -414,26 +441,31 @@ pub(super) fn attn_prep_vp_nope_t1(v8: bool) -> Program {
 }
 
 /// The sliding-window layers of a block: a row turns by the place the block's table (`draft_rows::Rows::table`) gives it.
-pub(super) fn attn_prep_vp_rope_rows(v8: bool) -> Program {
+pub(super) fn attn_prep_vp_rope_rows(cache: Numbers) -> Program {
     const Q: [u32; 3] = [HEAD_DIM, 16 * ROWS, N_KV_HEADS];
     const K: [u32; 3] = [HEAD_DIM, SWA_RING, N_KV_HEADS];
     const V: [u32; 2] = [2 * HEAD_DIM, SWA_RING];
-    if v8 {
+    if cache == Numbers::Fp8 {
+        prep_vp!(
+            @one [Input(F32) => [64], Input(I32) => [BLOCK_TABLE]] [sidx::V_STORE], "mg_attn_prep_kv8_tree_gaudi2.o", MG_ATTN_PREP_KV8_TREE_PIN,
+            Fp8_143, Fp8_143, ROWS, 1, Q, K, V, [1, SWA_RING], crate::engine::direct_abi::Sig::validate
+        )
+    } else if cache == Numbers::Values8 {
         prep_vp!(
             @one [Input(F32) => [64], Input(I32) => [BLOCK_TABLE]] [sidx::V_STORE], "mg_attn_prep_v8_tree_gaudi2.o", MG_ATTN_PREP_V8_TREE_PIN,
-            Fp8_143, ROWS, 1, Q, K, V, [1, SWA_RING], crate::engine::direct_abi::Sig::validate
+            Bf16, Fp8_143, ROWS, 1, Q, K, V, [1, SWA_RING], crate::engine::direct_abi::Sig::validate
         )
     } else {
         prep_vp!(
             @one [Input(I32) => [BLOCK_TABLE]] [], "mg_attn_prep_vp_tree_gaudi2.o", MG_ATTN_PREP_VP_TREE_PIN,
-            Bf16, ROWS, 1, Q, K, V, [1, SWA_RING], crate::engine::direct_abi::Sig::validate
+            Bf16, Bf16, ROWS, 1, Q, K, V, [1, SWA_RING], crate::engine::direct_abi::Sig::validate
         )
     }
 }
 
-pub(super) fn attn_prep_vp_nope_rows(v8: bool) -> Program {
+pub(super) fn attn_prep_vp_nope_rows(cache: Numbers) -> Program {
     prep_vp!(
-        v8,
+        cache,
         ROWS,
         1,
         [HEAD_DIM, 16 * ROWS, N_KV_HEADS],
@@ -444,9 +476,9 @@ pub(super) fn attn_prep_vp_nope_rows(v8: bool) -> Program {
     )
 }
 
-pub(super) fn pf_attn_prep_vp_rope(v8: bool) -> Program {
+pub(super) fn pf_attn_prep_vp_rope(cache: Numbers) -> Program {
     prep_vp!(
-        v8,
+        cache,
         PREFILL_ROWS,
         22,
         [HEAD_DIM, PF_SWA_M_ATTN, N_KV_HEADS, PF_SWA_SUBS as u32],
@@ -457,9 +489,9 @@ pub(super) fn pf_attn_prep_vp_rope(v8: bool) -> Program {
     )
 }
 
-pub(super) fn pf_attn_prep_vp_nope(v8: bool) -> Program {
+pub(super) fn pf_attn_prep_vp_nope(cache: Numbers) -> Program {
     prep_vp!(
-        v8,
+        cache,
         PREFILL_ROWS,
         22,
         [HEAD_DIM, PF_M_ATTN, N_KV_HEADS, PF_SUBS as u32],
@@ -749,26 +781,25 @@ pub(super) fn copy_rows() -> Program {
     )
 }
 
-pub(super) fn copy_q_t1() -> Program {
-    signature!(
-        "mg_copy_gaudi2.o",
-        MG_COPY_PIN,
-        space([16, 1, 1, 1, 1], [1, 1, 1, 1, 1]),
-        [],
-        Input(Bf16) => [HEAD_DIM, 16],
-        Output(Bf16) => [HEAD_DIM, 16],
-    )
-}
-
-pub(super) fn copy_q_rows() -> Program {
-    signature!(
-        "mg_copy_gaudi2.o",
-        MG_COPY_PIN,
-        space([16 * ROWS, 1, 1, 1, 1], [11, 1, 1, 1, 1]),
-        [],
-        Input(Bf16) => [HEAD_DIM, 16 * ROWS],
-        Output(Bf16) => [HEAD_DIM, 16 * ROWS],
-    )
+/// Copy whole 256-byte vectors as opaque BF16 words. An FP8 vector spans two head rows.
+// TODO(rusty-bends-overhaul): the copy covers exactly 16*T*128 query elements in either width.
+fn copy_queries(cache: Numbers, block: bool) -> Program {
+    macro_rules! copy {
+        ($n:expr, $box:expr) => {
+            signature!(
+                "mg_copy_gaudi2.o", MG_COPY_PIN,
+                space([$n, 1, 1, 1, 1], [$box, 1, 1, 1, 1]), [],
+                Input(Bf16) => [HEAD_DIM, $n],
+                Output(Bf16) => [HEAD_DIM, $n],
+            )
+        };
+    }
+    match (cache == Numbers::Fp8, block) {
+        (true, false) => copy!(8, 1),
+        (true, true) => copy!(8 * ROWS, 6),
+        (false, false) => copy!(16, 1),
+        (false, true) => copy!(16 * ROWS, 11),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1117,6 +1148,12 @@ macro_rules! attn_out_prog {
     };
     ($t:expr, $m:expr, $units:expr, $box:expr, $width:expr) => {
         attn_out_prog!("mg_attn_out_gaudi2.o", MG_ATTN_OUT_PIN, Bf16, $t, $m, $units, $box, $width, [], [])
+    };
+    (v8 $t:expr, $m:expr, $units:expr, $box:expr, $width:expr) => {
+        attn_out_prog!(
+            "mg_attn_out_v8_gaudi2.o", MG_ATTN_OUT_V8_PIN, Bf16, $t, $m, $units, $box, $width,
+            [Input(F32) => [64]], [sidx::ATTN_GATE, sidx::AO]
+        )
     };
     (fp8 $t:expr, $m:expr, $units:expr, $box:expr, $width:expr) => {
         attn_out_prog!(
@@ -1495,8 +1532,11 @@ pub(super) struct Slots {
 }
 
 impl Slots {
-    /// `v8`: the paired V caches are FP8 ([`super::layout::ModelLayout::values8`]).
-    pub(super) fn load_all(texts: &mut Texts, dir: &Path, v8: bool) -> Result<Self> {
+    // TODO(rusty-bends-overhaul): prep, gate and output programs match cache and projection widths independently.
+    pub(super) fn load_all(texts: &mut Texts, dir: &Path, formats: impl Into<Formats>) -> Result<Self> {
+        let formats = formats.into();
+        let cache = formats.cache;
+        let scaled = cache.values8() && !formats.fp8();
         let mut head_cap = [[0; super::HEAD_BLOCKS]; 2];
         for (slot, program) in head_cap.iter_mut().flatten().zip(head_caps().into_iter().flatten()) {
             *slot = texts.load(program, dir)?;
@@ -1508,12 +1548,12 @@ impl Slots {
             post_norm_add: texts.load(post_norm_add_t1(), dir)?,
             attn_prep_rope: texts.load(attn_prep_rope_t1(), dir)?,
             attn_prep_nope: texts.load(attn_prep_nope_t1(), dir)?,
-            attn_prep_vp_rope_t1: texts.load(attn_prep_vp_rope_t1(v8), dir)?,
-            attn_prep_vp_nope_t1: texts.load(attn_prep_vp_nope_t1(v8), dir)?,
-            attn_prep_vp_rope_rows: texts.load(attn_prep_vp_rope_rows(v8), dir)?,
-            attn_prep_vp_nope_rows: texts.load(attn_prep_vp_nope_rows(v8), dir)?,
-            pf_attn_prep_vp_rope: texts.load(pf_attn_prep_vp_rope(v8), dir)?,
-            pf_attn_prep_vp_nope: texts.load(pf_attn_prep_vp_nope(v8), dir)?,
+            attn_prep_vp_rope_t1: texts.load(attn_prep_vp_rope_t1(cache), dir)?,
+            attn_prep_vp_nope_t1: texts.load(attn_prep_vp_nope_t1(cache), dir)?,
+            attn_prep_vp_rope_rows: texts.load(attn_prep_vp_rope_rows(cache), dir)?,
+            attn_prep_vp_nope_rows: texts.load(attn_prep_vp_nope_rows(cache), dir)?,
+            pf_attn_prep_vp_rope: texts.load(pf_attn_prep_vp_rope(cache), dir)?,
+            pf_attn_prep_vp_nope: texts.load(pf_attn_prep_vp_nope(cache), dir)?,
             attn_prep_rope_pages: texts.load(attn_prep_rope_pages_t1(), dir)?,
             attn_prep_nope_pages: texts.load(attn_prep_nope_pages_t1(), dir)?,
             softmax_sliding: texts.load(softmax_sliding_t1(), dir)?,
@@ -1522,7 +1562,7 @@ impl Slots {
             online_accum_first: texts.load(online_accum_first_t1(), dir)?,
             online_accum_merge: texts.load(online_accum_merge_t1(), dir)?,
             attn_gate: texts.load(attn_gate_t1(), dir)?,
-            attn_gate_f32: texts.load(attn_gate_f32_t1(), dir)?,
+            attn_gate_f32: texts.load(if scaled { attn_gate_f32_v8() } else { attn_gate_f32_t1() }, dir)?,
             attn_gate_f32_pages: texts.load(attn_gate_f32_pages_t1(), dir)?,
             swiglu: texts.load(swiglu_t1(), dir)?,
             head_cap,
@@ -1538,8 +1578,8 @@ impl Slots {
             attn_gate_rows: texts.load(attn_gate_rows(), dir)?,
             swiglu_rows: texts.load(swiglu_rows(), dir)?,
             copy_rows: texts.load(copy_rows(), dir)?,
-            copy_q_t1: texts.load(copy_q_t1(), dir)?,
-            copy_q_rows: texts.load(copy_q_rows(), dir)?,
+            copy_q_t1: texts.load(copy_queries(cache, false), dir)?,
+            copy_q_rows: texts.load(copy_queries(cache, true), dir)?,
             dg_embed: texts.load(dg_embed_rows(), dir)?,
             rmsnorm_plain_rows: texts.load(rmsnorm_plain_rows(), dir)?,
             dg_attn_prep: texts.load(dg_attn_prep_rows(), dir)?,
@@ -1559,7 +1599,7 @@ impl Slots {
             pf_attn_prep_rope: texts.load(pf_attn_prep_rope(), dir)?,
             pf_attn_prep_nope: texts.load(pf_attn_prep_nope(), dir)?,
             ends: Ends {
-                attn_out: attn_out_progs!(texts, dir),
+                attn_out: if scaled { attn_out_progs!(texts, dir, v8) } else { attn_out_progs!(texts, dir) },
                 resnorm: [
                     [texts.load(resnorm_prog!(PREFILL_ROWS, 22), dir)?; 2],
                     [texts.load(resnorm_prog!(ROWS, 1), dir)?; 2],
@@ -1590,8 +1630,9 @@ mod tests {
     #[ignore = "needs GAUDIUM_KERNELS with built TPC objects"]
     fn every_kernel_of_a_load_has_its_pinned_text() {
         let dir = std::path::PathBuf::from(std::env::var_os("GAUDIUM_KERNELS").expect("set GAUDIUM_KERNELS"));
-        for values8 in [false, true] {
-            Slots::load_all(&mut Texts::new(), &dir, values8).unwrap();
+        use super::{Formats, Numbers};
+        for cache in [Numbers::Bf16, Numbers::Values8, Numbers::Fp8] {
+            Slots::load_all(&mut Texts::new(), &dir, Formats { cache, ..Formats::BF16 }).unwrap();
         }
         Fp8Slots::load_all(&mut Texts::new(), &dir).unwrap();
     }

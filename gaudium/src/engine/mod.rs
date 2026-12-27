@@ -831,8 +831,7 @@ pub fn direct_masks_suppressed(family: ModelFamily) -> bool {
 // TODO(rusty-bends-overhaul): true exactly when the load's layout has FP8 values beside BF16 keys.
 pub(crate) fn fp8_values(m: &ModelSpec) -> bool {
     match m.family {
-        ModelFamily::MuseGlimmer => m.fp8_weights && !m.bf16_values,
-        ModelFamily::Qwen4Moe => m.fp8_values,
+        ModelFamily::MuseGlimmer | ModelFamily::Qwen4Moe => m.fp8_values,
         _ => qwen3::direct::fp8_values(m),
     }
 }
@@ -841,7 +840,7 @@ pub(crate) fn fp8_values(m: &ModelSpec) -> bool {
 /// `m`: the registered model with the formats of its load. Reads no file.
 // TODO(rusty-bends-overhaul): FP8 values are shown for no load that did not name them.
 pub(crate) fn planned_fp8_values(m: ModelSpec, asked: Option<bool>) -> bool {
-    asked == Some(true) && (m.family == ModelFamily::Qwen4Moe || fp8_values(&ModelSpec { bf16_values: false, ..m }))
+    asked == Some(true) && (matches!(m.family, ModelFamily::Qwen4Moe | ModelFamily::MuseGlimmer) || fp8_values(&ModelSpec { bf16_values: false, ..m }))
 }
 
 /// The K/V format of the load that `m` describes, as its worker is told it.

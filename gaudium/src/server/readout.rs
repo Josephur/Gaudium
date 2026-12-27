@@ -72,7 +72,7 @@ pub(super) struct RunFacts {
     pub moe_slots: MoeSlots,
     /// [kv8] The K/V cache setting of the load (`--kv-cache`): the trunk's caches follow it.
     pub kv_dtype: crate::verified::KvDtype,
-    /// The keys are BF16 and the values FP8 (Direct Qwen3 and Muse Glimmer with FP8 weights).
+    /// The keys are BF16 and the values FP8. Full FP8 uses `kv_dtype`.
     pub fp8_values: bool,
     /// Sparse-attention indexer key cache format (`--indexer-cache`; `None`: not applicable).
     pub indexer_kv_dtype: Option<crate::verified::KvDtype>,
@@ -118,7 +118,9 @@ pub(super) fn run_spec(spec: &ModelSpec, facts: &RunFacts) -> ModelSpec {
     s.lm_head = facts.lm_head;
     s.moe_routed = facts.moe_routed;
     s.moe_slots = facts.moe_slots;
+    // TODO(rusty-bends-overhaul): the readout keeps both the key dtype and the mixed-value flag of this load.
     s.kv_dtype = facts.kv_dtype;
+    s.fp8_values = facts.fp8_values;
     s
 }
 
@@ -1193,8 +1195,11 @@ mod tests {
             vh.get("precision").and_then(|p| p.get("weights")).and_then(|x| x.as_str()),
             Some("BF16 dense + FP8 routed MoE, FP8 readout (--lm-head fp8)")
         );
+    }
 
-        // Lossless compressed BF16 (--precision lbf16) reports distinct word and readout.
+    #[test]
+    fn muse_glimmer_lbf16_reports_the_cache_independently_of_the_matrices() {
+        let spec = ModelSpec::from_config_json(&crate::engine::muse_glimmer::tests::glimmer_15_config()).unwrap();
         let lbf16 = RunFacts {
             from_engine: true,
             fp8_weights: false,
@@ -1211,12 +1216,19 @@ mod tests {
             vision: false,
             hbm_bytes: None,
         };
-        assert_eq!(precision_word(&lbf16), "lbf16");
-        let vlbf = json::parse_json(&model_desc_json("mg", "mg", &spec, 4096, &lbf16, None)).unwrap();
-        assert_eq!(
-            vlbf.get("precision").and_then(|p| p.get("weights")).and_then(|x| x.as_str()),
-            Some("LBF16")
-        );
+        for (word, label) in [("bf16", "BF16"), ("bf16-fp8", "BF16 keys, FP8 values"), ("fp8", "FP8")] {
+            let (kv_dtype, values) = crate::core::kv_cache::parse_kv_cache(word).unwrap();
+            for from_engine in [false, true] {
+                let facts = RunFacts { from_engine, kv_dtype, fp8_values: values == Some(true), ..lbf16.clone() };
+                assert_eq!((precision_word(&facts), facts.kv_name()), ("lbf16", word));
+                let run = run_spec(&spec, &facts);
+                assert_eq!((run.kv_dtype, crate::engine::fp8_values(&run)), (kv_dtype, values == Some(true)));
+                let v = json::parse_json(&model_desc_json("mg", "mg", &spec, 4096, &facts, None)).unwrap();
+                let precision = v.get("precision").unwrap();
+                assert_eq!(precision.get("weights").and_then(|x| x.as_str()), Some("LBF16"));
+                assert_eq!(precision.get("kv").and_then(|x| x.as_str()), Some(label));
+            }
+        }
     }
 
     #[test]

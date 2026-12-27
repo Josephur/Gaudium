@@ -3763,6 +3763,47 @@ static std::string case_attn_cols_tail(Glue& g) {
 //    online-folds multi-chunk groups + final attn128_combinex(nch=1) matches direct combine and stays bit-identical
 //    when trailing empty chunks (m=-1e30, s=0, ao=0) are appended.
 // 4. mg_attn_prep_vp (-DVPAIR) writes sequential paired V [256, 4096, pages] matching mg_attn_prep Q/K/V values.
+static uint8_t f32_to_f8(float x);
+
+// Check the exact E4M3 bytes of each head, including untouched rows across ring and chunk boundaries.
+static std::string case_mg_kv8(Glue& g) {
+    std::mt19937 rng(447);
+    std::normal_distribution<float> normal;
+    constexpr size_t T = 16;
+    Buf q(DATA_BF16, {4096, T}), kv(DATA_BF16, {512, T}), rc(DATA_BF16, {128, 512}), rs = rc;
+    Buf vs(DATA_F32, {64}), cursor(DATA_I32, {1}), rows(DATA_I32, {32});
+    for (Buf* b : {&q, &kv}) for (size_t i = 0; i < b->count(); ++i) b->bf16()[i] = f32_to_bf16(normal(rng));
+    for (size_t i = 0; i < rc.count(); ++i) {
+        float phase = float(i / 128) * 0.1f;
+        rc.bf16()[i] = f32_to_bf16(std::cos(phase));
+        rs.bf16()[i] = f32_to_bf16(std::sin(phase));
+    }
+    for (size_t t = 0; t < T; ++t) reinterpret_cast<int32_t*>(rows.bytes.data())[t] = t / 2;
+    vs.f32()[6] = 2.f;
+    const float unit = 3.87f * 0.08838835f * 512.f * std::log2(std::exp(1.f)) / 16.f;
+    uint32_t bits;
+    memcpy(&bits, &unit, 4);
+    for (int mode : {0, 1, 2}) {
+        const bool ring = mode != 0, tree = mode == 2;
+        reinterpret_cast<int32_t*>(cursor.bytes.data())[0] = ring ? 250 : 16378;
+        Buf qr(DATA_BF16, {128, 16*T, 2}), kr(DATA_BF16, {128, ring ? 256u : 16384u, 2, ring ? 1u : 2u});
+        Buf vr(DATA_F8_143, {256, ring ? 256u : 4096u, ring ? 1u : 8u});
+        Buf qo(DATA_F8_143, qr.sizes), ko(DATA_F8_143, kr.sizes), vo = vr;
+        std::vector<Buf*> in{&q, &kv, &cursor, &rc, &rs, &vs};
+        if (tree) in.push_back(&rows);
+        std::vector<uint32_t> args{T, 0x3727c5ac, bits, uint32_t(ring), ring ? 256u : 0u, 6};
+        auto err = simulate(g, tree ? "mg_attn_prep_v8_tree" : "mg_attn_prep_v8", in, {&qr, &kr, &vr}, args, nullptr, false, T);
+        if (err.empty()) err = simulate(g, tree ? "mg_attn_prep_kv8_tree" : "mg_attn_prep_kv8", in, {&qo, &ko, &vo}, args, nullptr, false, T);
+        if (!err.empty()) return err;
+        for (size_t i = 0; i < qr.count(); ++i)
+            if (qo.bytes[i] != f32_to_f8(bf16_to_f32(qr.bf16()[i]))) return "FP8 query mismatch at " + std::to_string(i);
+        for (size_t i = 0; i < kr.count(); ++i)
+            if (ko.bytes[i] != f32_to_f8(16.f * bf16_to_f32(kr.bf16()[i]))) return "FP8 key mismatch at " + std::to_string(i);
+        if (vo.bytes != vr.bytes) return "FP8 value mismatch";
+    }
+    return "";
+}
+
 static std::string case_attn_vpair(Glue& g) {
     std::mt19937 rng(709);
     std::uniform_real_distribution<float> sc_dist(-1200.f, 1200.f);
@@ -5959,6 +6000,8 @@ static std::string case_attn_out(Glue& g) {
     const char *vp = "attn128_combine_vp", *c128 = "attn128_combinex", *c256 = "attn_combinex";
     for (const Shape& c : {Shape{"mg_attn_out_fp8", vp, true, true, 128, 2, 16, 0, 128, 8, 128, 128, -32.f}, {"mg_attn_out_fp8", c128, true, true, 128, 2, 16, 0, 32, 8, 0, 21, 8.f},
                            {"mg_attn_out_fp8", vp, true, true, 128, 2, 16, 0, 1, 1, 128, 1, -4.f}, {"mg_attn_out_fp8", vp, true, true, 128, 2, 16, 0, 16, 1, 128, 5, -4.f},
+                           {"mg_attn_out_v8", vp, false, true, 128, 2, 16, 0, 16, 1, 128, 16, 0.25f},
+                           {"mg_attn_out_v8", c128, false, true, 128, 2, 16, 0, 1, 1, 0, 1, 8.f},
                            {"mg_attn_out", vp, false, true, 128, 2, 16, 0, 128, 8, 128, 64, 1.f}, {"mg_attn_out", c128, false, true, 128, 2, 16, 0, 32, 8, 0, 21, 1.f},
                            {"mg_attn_out", c128, false, true, 128, 2, 16, 0, 1, 1, 0, 1, 1.f}, {"mg_attn_out", c128, false, true, 128, 2, 16, 0, 16, 1, 0, 5, 1.f},
                            {"attn_out_g4q6", c256, false, true, 256, 4, 6, 6144, 32, 1, 0, 32, 1.f}, {"attn_out_g2q8_fp8", c256, true, true, 256, 2, 8, 4096, 32, 2, 0, 27, 16.f},
@@ -5987,6 +6030,12 @@ static std::string case_attn_out(Glue& g) {
             memcpy(gt.bytes.data(), &gate.bytes[gt.bytes.size() * s], gt.bytes.size());
             e = c.fp8 ? simulate(g, "mg_attn_gate_f32_fp8", {&a, &gt, &sc}, {&o}, {sub, 3, 7}, nullptr, false, 16, sub)
                       : simulate(g, "mg_attn_gate_f32", {&a, &gt}, {&o}, {sub}, nullptr, false, 32, sub);
+            if (!c.fp8 && c.cs != 1.f && e.empty()) {
+                Buf scaled = o;
+                e = simulate(g, "mg_attn_gate_f32_v8", {&a, &gt, &sc}, {&scaled}, {sub, 3, 7}, nullptr, false, 16, sub);
+                for (size_t i = 0; i < o.count(); ++i) o.bf16()[i] = f32_to_bf16(bf16_to_f32(o.bf16()[i]) * c.cs);
+                if (o.bytes != scaled.bytes) return "BF16 gate did not undo the value scale";
+            }
             memcpy(&want.bytes[o.bytes.size() * s], o.bytes.data(), o.bytes.size());
             gates += c.rows == 128 ? g_cycles : 0;
         }
@@ -6002,7 +6051,7 @@ static std::string case_attn_out(Glue& g) {
         std::vector<Buf*> in{&part, &stats};
         std::vector<uint32_t> scalars{c.voff};
         if (c.gated) in.push_back(&gate);
-        if (c.fp8) { in.push_back(&sc); if (c.gated) scalars.push_back(3); scalars.push_back(7); }
+        if (c.fp8 || c.cs != 1.f) { in.push_back(&sc); if (c.gated) scalars.push_back(3); scalars.push_back(7); }
         if (e.empty()) e = simulate(g, c.kernel, in, {&got}, scalars, nullptr, false, width / 512, c.rows);
         const std::string where = std::string(c.kernel) + " of " + std::to_string(c.tokens) + " tokens";
         if (!e.empty()) return where + ": " + e;
@@ -8816,6 +8865,7 @@ static const Case CASES[] = {
     {"mg_logit_softcap", case_mg_logit_softcap},
     {"attn_cols_exp", case_attn_cols_exp},
     {"attn_cols_tail", case_attn_cols_tail},
+    {"mg_kv8", case_mg_kv8},
     {"attn_vpair", case_attn_vpair},
     {"attn_softmax8", case_attn_softmax8},
     {"draft_tree", case_draft_tree},

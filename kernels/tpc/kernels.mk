@@ -666,7 +666,8 @@ $(patsubst %,$(KDIR)/ga_%_gaudi2.o,subsample subsample_taps biasnorm): $(TPC_SRC
 # Glimmer's rotation of the block's queries and keys.
 TREE_KERNELS := attn_softmax8_tree:attn_softmax8_gaudi2.c:-DTREE attn_softmax8_ring_tree:attn_softmax8_gaudi2.c:-DRING+-DTREE \
   attn_softmax16_tree:attn_softmax16_ring_gaudi2.c:-DTREE+-DPAGE attn_softmax16_ring_tree:attn_softmax16_ring_gaudi2.c:-DTREE \
-  mg_attn_prep_vp_tree:mg_attn_prep_gaudi2.c:-DVPAIR+-DTREE mg_attn_prep_v8_tree:mg_attn_prep_gaudi2.c:-DVPAIR+-DV8+-DTREE
+  mg_attn_prep_vp_tree:mg_attn_prep_gaudi2.c:-DVPAIR+-DTREE mg_attn_prep_v8_tree:mg_attn_prep_gaudi2.c:-DVPAIR+-DV8+-DTREE \
+  mg_attn_prep_kv8_tree:mg_attn_prep_gaudi2.c:-DVPAIR+-DV8+-DK8+-DTREE mg_attn_prep_kv8:mg_attn_prep_gaudi2.c:-DVPAIR+-DV8+-DK8
 $(foreach k,$(TREE_KERNELS),$(eval $(call QSA_RULE,$(word 1,$(subst :, ,$(k))),$(word 2,$(subst :, ,$(k))),$(word 3,$(subst :, ,$(k))))))
 $(patsubst %,$(KDIR)/attn_softmax16_%_gaudi2.o,tree ring_tree): $(TPC_SRC)/attn_softmax16_coeffs.h
 # W4L / W8 routed experts (feature/flash-next-moe): no FMA contraction
@@ -1184,6 +1185,10 @@ $(KDIR)/mg_attn_gate_batch_fp8_gaudi2.o: $(TPC_SRC)/mg_attn_gate_fp8_gaudi2.c $(
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DAO_BATCH -x c++ -c $(notdir $<) -o $@
 $(KDIR)/mg_swiglu_fp8_gaudi2.o: $(TPC_SRC)/mg_swiglu_gaudi2.c $(TPC_SRC)/sigmoid_lut.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/mg_attn_out_v8_gaudi2.o: $(TPC_SRC)/attn_out_gaudi2.c $(TPC_SRC)/attn_shape.h $(TPC_SRC)/sigmoid_lut.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 $(MG_HEADS) -DBF16 -DSCALED_BF16 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/mg_attn_gate_f32_v8_gaudi2.o: $(TPC_SRC)/mg_attn_gate_fp8_gaudi2.c $(TPC_SRC)/sigmoid_lut.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DAO_F32 -DSCALED_BF16 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/mg_attn_out_fp8_gaudi2.o: $(TPC_SRC)/attn_out_gaudi2.c $(TPC_SRC)/attn_shape.h $(TPC_SRC)/sigmoid_lut.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 $(MG_HEADS) -x c++ -c $(notdir $<) -o $@
 $(KDIR)/mg_resnorm_fp8_gaudi2.o: $(TPC_SRC)/resnorm_gaudi2.c $(TPC_SRC)/mg_norm.h | $(KDIR)
@@ -1196,7 +1201,7 @@ $(KDIR)/dg_ungroup_fp8_gaudi2.o: $(TPC_SRC)/dg_ungroup_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DFP8 -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/mg_embed_gaudi2.o $(KDIR)/mg_rmsnorm_gaudi2.o $(KDIR)/mg_rmsnorm_both_gaudi2.o $(KDIR)/mg_post_norm_add_gaudi2.o \
   $(KDIR)/mg_attn_prep_gaudi2.o $(KDIR)/mg_attn_prep_vp_gaudi2.o $(KDIR)/mg_attn_prep_v8_gaudi2.o $(KDIR)/mg_softmax_gaudi2.o $(KDIR)/mg_online_softmax_gaudi2.o $(KDIR)/mg_online_accum_gaudi2.o $(KDIR)/mg_attn_gate_gaudi2.o $(KDIR)/mg_attn_gate_f32_gaudi2.o \
-  $(KDIR)/mg_attn_out_gaudi2.o $(KDIR)/mg_attn_out_fp8_gaudi2.o $(KDIR)/mg_resnorm_gaudi2.o $(KDIR)/mg_resnorm_fp8_gaudi2.o \
+  $(KDIR)/mg_attn_out_gaudi2.o $(KDIR)/mg_attn_out_v8_gaudi2.o $(KDIR)/mg_attn_gate_f32_v8_gaudi2.o $(KDIR)/mg_attn_out_fp8_gaudi2.o $(KDIR)/mg_resnorm_gaudi2.o $(KDIR)/mg_resnorm_fp8_gaudi2.o \
   $(KDIR)/mg_swiglu_bf16_gaudi2.o $(KDIR)/mg_logit_softcap_gaudi2.o $(KDIR)/mg_pv_reduce_gaudi2.o \
   $(KDIR)/mg_repack_a_gaudi2.o $(KDIR)/mg_copy_gaudi2.o $(KDIR)/dg_embed_gaudi2.o \
   $(KDIR)/dg_attn_prep_gaudi2.o $(KDIR)/dg_ctx_prep_gaudi2.o $(KDIR)/dg_ungroup_gaudi2.o $(KDIR)/dg_ungroup_fp8_gaudi2.o $(KDIR)/df_conv_fp8_gaudi2.o \

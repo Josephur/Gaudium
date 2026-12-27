@@ -12,6 +12,8 @@
 // -DVPAIR -DV8: v_cache fp8 of the same shape, V vs with vs = sc[sidx], token k of a 256-row block in row 2 (k & 127) + (k >> 7): the
 //   order of the FP8 weights of attn_softmax8. The page and ring value products read it as it is stored. One more input, in5 sc f32 {64}
 //   (the layer's scale slots; the outputs follow), and one more scalar, sidx. vs is the layer's power of two that no V passes 240 with.
+// -DK8 with V8: normalized keys times 16 and queries times 1/16 of the score scale.
+// Both are bounded by 16 sqrt(128) before rounding. Store just one 128-channel head per write.
 // -DTREE: the rows of a drafted block, which need not stand one behind the other. One more input behind the others, rows i32 {32}: row t is
 //   rotated for the place cursor + rows[t] (rows[16 + t] belongs to attn_softmax8). Its key and value go to slot cursor + t as ever.
 // index space {T}. scalars: T, eps_bits, qk_scale_bits, use_rope, ring (0=chunked 1M global, >0=SWA ring size).
@@ -138,7 +140,13 @@ void main(
             const float64 s##a_ = v_f32_shuffle_b(xz##a_, PLO, 0, xz##a_), s##c_ = v_f32_shuffle_b(xz##a_, PHI, 0, xz##a_); \
             const float64 s##b_ = v_f32_shuffle_b(yw##a_, PLO, 0, yw##a_), s##d_ = v_f32_shuffle_b(yw##a_, PHI, 0, yw##a_);
 #define QLD(i_) const bfloat128 x##i_ = v_bf16_ld_tnsr_b(((int5){u * 512 + 128 * i_, t, 0, 0, 0}), q);
+#ifdef K8
+#define ST8(at_, dst_, x_) { bfloat256 pair; pair.v1 = x_; pair.v2 = pair.v1; \
+    v_f8_st_tnsr_partial(at_, dst_, convert_bfloat256_to_minifloat256(pair, SW_LINEAR | SW_RHNE | SW_CLIP_FP), 127, 0); }
+#define QST(i_) ST8(((int5){0, ((4 * u + i_) & 15) * subT + lt, u >> 2, sub, 0}), q_out, n##i_)
+#else
 #define QST(i_) v_bf16_st_tnsr(((int5){0, ((4 * u + i_) & 15) * subT + lt, u >> 2, sub, 0}), q_out, n##i_);
+#endif
 #define EACH8(m_) m_(0) m_(1) m_(2) m_(3) m_(4) m_(5) m_(6) m_(7)
 #define NORMS(i_) NORM(i_, s##i_)
 #define ROTS(i_) n##i_ = ROT(n##i_);
@@ -157,8 +165,13 @@ void main(
             HEADS4(rk, 0, 1, 2, 3)
             NORM(0, s0) NORM(1, s1)
             if (use_rope) { n0 = ROT(n0); n1 = ROT(n1); }
+#ifdef K8
+            ST8(((int5){0, k_slot, 0, k_ch, 0}), k_cache, v_bf16_mul_b(n0, (bfloat128)16.0f))
+            ST8(((int5){0, k_slot, 1, k_ch, 0}), k_cache, v_bf16_mul_b(n1, (bfloat128)16.0f))
+#else
             v_bf16_st_tnsr(((int5){0, k_slot, 0, k_ch, 0}), k_cache, n0);
             v_bf16_st_tnsr(((int5){0, k_slot, 1, k_ch, 0}), k_cache, n1);
+#endif
         }
         const bfloat128 v0 = v_bf16_ld_tnsr_b(((int5){256, t, 0, 0, 0}), kv), v1 = v_bf16_ld_tnsr_b(((int5){384, t, 0, 0, 0}), kv);
 #ifdef V8

@@ -105,7 +105,11 @@ fn layout_report(
     mem_report.add(
         crate::verified::HbmCat::CatKv,
         "kv-target",
-        if layout.values8 { "kv caches (bf16 keys, fp8 values)" } else { "kv caches (bf16)" },
+        match layout.cache {
+            super::layout::Numbers::Bf16 => "kv caches (bf16)",
+            super::layout::Numbers::Values8 => "kv caches (bf16 keys, fp8 values)",
+            super::layout::Numbers::Fp8 => "kv caches (fp8)",
+        },
         layout.kv_bytes,
     );
     mem_report.add(
@@ -352,6 +356,7 @@ pub(crate) fn vision_tower(cfg: &EngineConfig) -> Reply<Option<Tower>> {
 /// the HBM and by the one that opens the card.
 pub(crate) fn tap_plan(cfg: &EngineConfig, profile: bool) -> Reply<Option<DirectPlan>> {
     super::taps::plan(
+        cfg.kv_dtype,
         cfg.max_ctx.min(u64::from(MAX_CTX)),
         cfg.probes_file.as_deref(),
         profile,
@@ -771,26 +776,20 @@ fn weight_mode(cfg: &EngineConfig) -> Option<WeightMode> {
     }
 }
 
+// TODO(rusty-bends-overhaul): explicit FP8 caches use pages. Only unasked short lanes can default to single-shot BF16.
 fn formats_with(cfg: &EngineConfig, batch: bool) -> Reply<Formats> {
-    let unsettled = Formats::resolve(weight_mode(cfg).unwrap_or(WeightMode::Bf16), cfg.kv_fp8_values);
-    let lanes = if batch && unsettled.values8 { Some(super::batch::LaneLoad::shape(cfg, unsettled)?.attn()?) } else { None };
-    settled(unsettled, lanes)
-}
-
-/// `lanes`: how the lanes of a batch owner attend (`None`: the owner of one lane, which has pages).
-// TODO(rusty-bends-overhaul): the formats come back as they were named, or not at all.
-fn settled(formats: Formats, lanes: Option<super::batch::LaneAttn>) -> Reply<Formats> {
-    let paged = !matches!(lanes, Some(super::batch::LaneAttn::Single));
-    if formats.values8 && !(formats.fp8() && paged) {
-        return Err("--kv-cache bf16-fp8 of Direct Muse Glimmer needs --precision fp8, and with several lanes ones that attend in pages. Add --precision fp8, serve fewer or longer lanes, or take --kv-cache bf16".into());
-    }
+    // (the caches of lanes too short for pages are in pages too, once a format is named that needs them)
+    let _ = batch;
+    let weights = weight_mode(cfg).unwrap_or(WeightMode::Bf16);
+    let formats = match (cfg.kv_dtype, cfg.kv_fp8_values) {
+        (KvDtype::KvBf16, asked) => Formats::resolve(weights, asked),
+        (KvDtype::KvFp8, None) => Formats { weights, cache: super::layout::Numbers::Fp8 },
+        _ => return Err("Direct Muse Glimmer --kv-cache takes bf16, bf16-fp8 or fp8".into()),
+    };
     Ok(formats)
 }
 
 pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
-    if !matches!(cfg.kv_dtype, KvDtype::KvBf16) {
-        return Err("Direct Muse Glimmer keeps BF16 keys: --kv-cache takes bf16, or bf16-fp8 for FP8 values".into());
-    }
     if (2..=64).contains(&cfg.lanes) {
         super::batch::lane_context(cfg.lanes as u32, cfg.max_ctx)?;
     }
@@ -867,7 +866,10 @@ pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
     let mut model = model;
     let formats = formats_of(cfg)?;
     model.fp8_weights = fp8;
-    model.bf16_values = fp8 && !formats.values8;
+    // TODO(rusty-bends-overhaul): the worker word encodes FP8 keys separately from mixed values.
+    model.kv_dtype = cfg.kv_dtype;
+    model.fp8_values = formats.cache == super::layout::Numbers::Values8;
+    model.bf16_values = fp8 && !formats.cache.values8();
     model.lbf16_weights = wmode.is_lbf16();
     if let Some(dir) = &draft_dir {
         super::spec::check_draft_checkpoint(dir)?;
@@ -1385,7 +1387,7 @@ fn owner_loop(
     let (_exclusive, lease) = crate::engine::direct_owner::acquire(load.parent)?;
     let live = crate::live_report::LiveReporter::for_active_device(&load.model_dir);
     live.set_phase("loading", "opening Muse Glimmer Direct");
-    let plan = super::taps::plan(load.max_ctx, load.probes.as_deref(), load.nic.is_some())?;
+    let plan = super::taps::plan(load.spec.kv_dtype, load.max_ctx, load.probes.as_deref(), load.nic.is_some())?;
     let tapped_load = plan.is_some();
     let tap_bytes = super::taps::workspace_bytes(plan.as_ref())?;
     let max_ctx_u32 = load.max_ctx.min(u64::from(MAX_CTX)) as u32;
@@ -1463,7 +1465,7 @@ fn owner_loop(
     let (state, areas) = (prompt::state(&resident.layout), [resident.hbm]);
     let made = match &load.store {
         Some((store, weights)) => {
-            let key = prompt::key(&load.kernels_dir, &load.model_dir, load.draft_dir.as_deref(), weights, resident.layout.values8);
+            let key = prompt::key(&load.kernels_dir, &load.model_dir, load.draft_dir.as_deref(), weights, resident.layout.cache);
             state.disk(Some(store), &key, &areas, load.prefix)
         }
         None => Ok(None),
@@ -2736,8 +2738,7 @@ mod tests {
         let mut sizes = Vec::new();
         // (32 lanes of 4,096 positions attend in one shot, over BF16 values with any weights)
         for ((lanes, ctx), fp8) in [(1, 65_536), (2, 65_536), (32, 4096)].into_iter().flat_map(|l| [(l, false), (l, true)]) {
-            let paged = lanes < 32;
-            for (word, want) in [(None, Some(false)), (Some("bf16"), Some(false)), (Some("bf16-fp8"), (fp8 && paged).then_some(true)), (Some("fp8"), None), (Some("k8v4"), None)] {
+            for (word, want) in [(None, Some(false)), (Some("bf16"), Some(false)), (Some("bf16-fp8"), Some(true)), (Some("fp8"), Some(true)), (Some("k8v4"), None)] {
                 let what = format!("{lanes} x {ctx}, FP8 weights {fp8}, {word:?}");
                 let mut c = EngineConfig { model_dir: dir.clone(), max_ctx: ctx, prefix_slots: 0, ..cfg(lanes, None) };
                 c.precision = if fp8 { WeightPrecision::Fp8 } else { WeightPrecision::Bf16 };
@@ -2755,26 +2756,23 @@ mod tests {
                         super::super::batch::LaneLoad::of(c, false).unwrap().plans_values8()
                     } else {
                         let bytes = ModelLayout::required_hbm_bytes_for_ctx(Drafter::Absent, formats, None, ctx as u32);
-                        ModelLayout::build_for_ctx(PLAN_BASE, bytes, Drafter::Absent, formats, None, ctx as u32).unwrap().values8
+                        ModelLayout::build_for_ctx(PLAN_BASE, bytes, Drafter::Absent, formats, None, ctx as u32).unwrap().cache.values8()
                     };
-                    assert_eq!((planned, crate::engine::fp8_values(&spec)), (want, want), "{what}");
+                    assert_eq!(planned, want, "{what}");
+                    assert_eq!(spec.kv_dtype, c.kv_dtype);
+                    assert_eq!(crate::engine::fp8_values(&spec), want && word != Some("fp8"), "{what}");
                     (spec, serving_bytes_for(c, false).unwrap())
                 };
                 let (spec, bytes) = of(&c);
-                let registered = ModelSpec { bf16_values: want, ..spec.clone() };
-                assert_eq!(crate::engine::planned_fp8_values(registered, c.kv_fp8_values), want, "{what}");
+                assert_eq!(crate::engine::planned_fp8_values(spec.clone(), c.kv_fp8_values), want && word != Some("fp8"), "{what}");
                 assert_eq!(batch_formats_of(&c).unwrap(), Formats::of(&spec), "{what}");
                 let mut worker = c.clone();
                 (worker.kv_dtype, worker.kv_fp8_values) = of_word(crate::engine::kv_word(&spec).into()).unwrap();
-                assert_eq!((worker.kv_fp8_values, of(&worker).1), (Some(want), bytes), "{what}");
+                assert_eq!((worker.kv_dtype, worker.kv_fp8_values, of(&worker).1), (c.kv_dtype, (word != Some("fp8")).then_some(want), bytes), "{what}");
                 sizes.push((lanes, fp8, want, bytes));
             }
         }
         std::fs::remove_dir_all(&dir).unwrap();
-        // one lane of a batch owner without pages (GAUDIUM_MG_LANE_PAGES=0)
-        let one_shot = |asked| settled(Formats::resolve(WeightMode::Fp8, asked), Some(super::super::batch::lane_context_with(1, 4096, false).unwrap()));
-        assert_eq!([one_shot(None), one_shot(Some(false))].map(|f| f.unwrap().values8), [false; 2]);
-        assert!(one_shot(Some(true)).unwrap_err().contains("bf16-fp8"));
         // BF16 values take their room in the plan
         let size = |lanes, values| sizes.iter().find(|s| (s.0, s.1, s.2) == (lanes, true, values)).unwrap().3;
         for lanes in [1, 2] {
@@ -2833,7 +2831,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    // LBF16 weights are BF16 ones in fewer bytes: they go with BF16 values, and no choice of the values makes
+    // LBF16 weights are BF16 ones in fewer bytes: no choice of the values makes
     // them FP8 or plain ones on the way to the plan, the worker and what is shown.
     #[test]
     fn lbf16_weights_and_the_values_are_chosen_apart() {
@@ -2849,21 +2847,19 @@ mod tests {
             c
         };
         let plain = serving_bytes_for(&of(WeightPrecision::Bf16, None), false).unwrap();
-        for word in [None, Some("bf16")] {
+        for word in [None, Some("bf16"), Some("bf16-fp8"), Some("fp8")] {
             let mut c = of(WeightPrecision::Lbf16, word);
             for side in ["parent", "worker"] {
                 let spec = descriptor(&c).unwrap();
-                assert_eq!(Formats::of(&spec), Formats { weights: WeightMode::Lbf16, values8: false }, "{side}, {word:?}");
+                assert_eq!(Formats::of(&spec).weights, WeightMode::Lbf16, "{side}, {word:?}");
                 assert_eq!((formats_of(&c).unwrap(), spec.lbf16_weights, spec.fp8_weights), (Formats::of(&spec), true, false), "{side}, {word:?}");
                 assert!(serving_bytes_for(&c, false).unwrap() + (10 << 30) < plain, "{side}, {word:?}");
-                let registered = ModelSpec { bf16_values: false, ..spec.clone() };
-                assert!(!crate::engine::planned_fp8_values(registered, c.kv_fp8_values));
+                assert_eq!(crate::engine::planned_fp8_values(spec.clone(), c.kv_fp8_values), word == Some("bf16-fp8"));
+                assert_eq!(spec.kv_dtype == KvDtype::KvFp8, word == Some("fp8"));
                 (c.kv_dtype, c.kv_fp8_values) = of_word(crate::engine::kv_word(&spec).into()).unwrap();
             }
         }
-        for word in ["bf16-fp8", "fp8", "k8v4"] {
-            assert!(descriptor(&of(WeightPrecision::Lbf16, Some(word))).unwrap_err().contains("bf16-fp8"), "{word}");
-        }
+        assert!(descriptor(&of(WeightPrecision::Lbf16, Some("k8v4"))).unwrap_err().contains("bf16-fp8"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

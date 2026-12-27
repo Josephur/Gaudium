@@ -478,11 +478,11 @@ mod tests {
     /// context BF16 holds there. (The numbers a replay at the model's maximum is planned from.)
     #[test]
     fn the_longest_context_by_format_beside_a_marked_position() {
-        use super::super::{layout::WeightMode, KV_CHUNK, MAX_CTX};
+        use super::super::{layout::{Numbers, WeightMode}, KV_CHUNK, MAX_CTX};
         const USABLE: u64 = 95 << 30;
-        let fp8 = Formats { weights: WeightMode::Fp8, values8: true };
+        let fp8 = Formats { weights: WeightMode::Fp8, cache: Numbers::Values8 };
         let fits = |f, ctx| planned(f, ctx).is_ok_and(|(total, weights, mark)| budget(total, weights, mark, USABLE).is_ok());
-        for (name, f) in [("BF16", Formats::BF16), ("FP8 weights, BF16 values", Formats { values8: false, ..fp8 }), ("FP8 weights and values", fp8)] {
+        for (name, f) in [("BF16", Formats::BF16), ("FP8 weights, BF16 values", Formats { cache: Numbers::Bf16, ..fp8 }), ("FP8 weights and values", fp8)] {
             let (total, weights, mark) = planned(f, MAX_CTX).unwrap();
             // the marked position is one kept position of serving: the rings, at every context
             assert_eq!(mark, planned(f, KV_CHUNK).unwrap().2);
