@@ -84,6 +84,12 @@ Some combinations in the engine-wide list below require another backend.
 
 Notes:
 
+- **Holo4.** The BF16 releases of [Holo4-27B](https://huggingface.co/Hcompany/Holo4-27B)
+  and [Holo4-35B-A3B](https://huggingface.co/Hcompany/Holo4-35B-A3B) use the dense and MoE
+  Qwen3 paths above, respectively. Both have 262,144 native positions. Start without a drafter.
+  Both omit the MTP weights. Use `--chat` for the checkpoint's prompt. A client supplies screenshots
+  and tool definitions and handles the returned actions. Host tests cover both models. Card checks
+  are pending.
 - **Context.** Up to 256K positions on the Qwen3-family models that support it. A Qwen4 MoE
   model serves any context up to its native 1,048,576 tokens that the card's memory holds, with
   or without a drafter (`--model-ctx <id>=<N>`): the block selection ranks up to 2,490,368

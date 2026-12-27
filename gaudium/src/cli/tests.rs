@@ -9,6 +9,17 @@ use super::options::{
 };
 
 #[test]
+fn hybrid_chat_uses_the_checkpoint_prompt_when_available() {
+    use gaudium::model_spec::ModelFamily::*;
+    for family in [Qwen35Dense, Qwen35Moe] {
+        assert!(!super::options::use_builtin_chat_form(family, true));
+        assert!(super::options::use_builtin_chat_form(family, false));
+    }
+    assert!(super::options::use_builtin_chat_form(Qwen3, true));
+    assert!(!super::options::use_builtin_chat_form(Qwen4Moe, true));
+}
+
+#[test]
 fn prompt_dump_keeps_duplicate_inputs_and_labels_the_followup() {
     let mut out = Vec::new();
     let prompts = [vec![1], vec![2, 3], vec![1]];

@@ -13,7 +13,7 @@ use gaudium::tokenizer::{
 };
 
 use super::options::{
-    check_direct_options, check_forced, check_note, direct_cli_engine, has_builtin_chat_form,
+    check_direct_options, check_forced, check_note, direct_cli_engine, use_builtin_chat_form,
     logprob_line, parse_sampling, parse_switch, print_insight, prompt_params, sampling_label,
     tapped_params, teacher_nll_from_logprobs, teacher_prefix, write_prompt_ids, CliRequest,
     Forced, MAX_PREFIX_SLOTS,
@@ -918,7 +918,8 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
         return Err("Qwen4 Direct-SCAL and prefill comparisons require Qwen4-35B-A3B".into());
     }
     // `--chat`: the family's built-in chat form, or the model's own template (`mt_cli_chat`)
-    let builtin_chat = text.spec().map_or(true, |s| has_builtin_chat_form(s.family));
+    let template = text.chat_template_source();
+    let builtin_chat = text.spec().map_or(true, |s| use_builtin_chat_form(s.family, template.is_some()));
     let one_turn = if gaudium::verified::mt_cli_wants_template(chat, builtin_chat) {
         gaudium::server::OneTurnTemplate::load(&text)?
     } else {
@@ -929,9 +930,7 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
         builtin_chat,
         one_turn.is_some(),
     );
-    let gemma_closes = text
-        .chat_template_source()
-        .is_some_and(|t| gemma4_template_closes_thought(&t));
+    let gemma_closes = template.is_some_and(|t| gemma4_template_closes_thought(&t));
     // a Qwen4 or Mistral v15 Tekken checkpoint encodes chats with its segment protocol, as the server does
     let qwen4_protocol = text.uses_qwen4_protocol();
     let tekken_meta = text.tekken_meta().transpose()?;

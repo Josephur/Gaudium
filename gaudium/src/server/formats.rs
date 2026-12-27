@@ -395,8 +395,11 @@ fn config_of(dir: &Path) -> Option<JsonValue> {
     json::parse_json(&std::fs::read_to_string(dir.join("config.json")).ok()?).ok()
 }
 
-/// Whether the checkpoint at `dir` says it brings an MTP head.
-fn has_mtp_head(dir: &Path) -> bool {
+/// A Qwen3.5-family export can drop the head without changing the layer count.
+pub(super) fn has_mtp_head(dir: &Path, family: ModelFamily) -> bool {
+    if matches!(family, ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe) {
+        return crate::engine::qwen3::spec::mtp::check_checkpoint(dir).is_ok();
+    }
     if let Some(v) = config_of(dir) {
         let layers = |v: &JsonValue| {
             ["num_mtp_layers", "mtp_num_hidden_layers", "num_nextn_predict_layers"]
@@ -731,7 +734,7 @@ pub(super) fn describe(base: &ServerConfig, id: &str, v: &JsonValue, capacity: O
     let screen = Screen {
         base, id, shape, own_mtp: match &spec.nemochonk {
             Some(nc) => nc.mtp.is_some(),
-            None => shape.family == ModelFamily::Inkling2 || has_mtp_head(&dir_of(base, id)?),
+            None => shape.family == ModelFamily::Inkling2 || has_mtp_head(&dir_of(base, id)?, shape.family),
         },
         choice: asked.unwrap_or_else(|| set.choice.clone()),
         ctx: v.get("context").and_then(JsonValue::as_u64), capacity, drafters, names: names(base, id), asked: Default::default(),

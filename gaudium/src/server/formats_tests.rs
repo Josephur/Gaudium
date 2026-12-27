@@ -59,14 +59,14 @@ fn site() -> &'static Site {
             dir.join(name)
         };
         let h6 = dir.join("h6");
-        put("q38", crate::vision::test_util::QWEN38_27B_CONFIG);
+        // Exercise both Holo4 exports through the same alias, lane and drafter matrix.
+        put("q38", &holo4_tests::config(false));
         put("q3", r#"{"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3", "attention_bias": false, "hidden_size": 4096,
             "intermediate_size": 12288, "num_hidden_layers": 36, "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128,
             "vocab_size": 151936, "max_position_embeddings": 40960, "rms_norm_eps": 1e-6, "rope_scaling": null, "rope_theta": 1000000,
             "sliding_window": null, "tie_word_embeddings": false, "eos_token_id": 151645, "bos_token_id": 151643}"#);
         fs::write(&h6, b"h6").unwrap();
-        let routed = crate::engine::moe::tests::QWEN36_MOE_CONFIG.replacen(r#""quantization_config": {"quant_method": "fp8", "fmt": "e4m3", "weight_block_size": [128, 128]},"#, "", 1);
-        put("q36", &routed);
+        put("q36", &holo4_tests::config(true));
         crate::engine::qwen4::direct::fp8_request(&dir.join("q4"));
         put("glimmer", &crate::engine::muse_glimmer::tests::glimmer_15_config());
         put("gemma", &crate::engine::gemma4::tests::b31_config().replacen(r#""vocab_size""#, r#""max_position_embeddings": 262144, "vocab_size""#, 1));
@@ -416,5 +416,32 @@ fn the_scales_of_a_name_that_runs_bf16_now_are_still_found() {
     for id in ["formats-q38-1", "formats-q38-4"] {
         let next = formats::with(&cfg, id, &Choice { weights: Weights::Fp8, ..plain.clone() }).unwrap();
         assert_eq!(formats::judged(&next, id).unwrap().0.weights, Weights::Fp8, "{id}");
+    }
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn holo4_aliases_plan_native_context_and_separate_formats() {
+    use crate::engine::{fp8_pack, qwen3};
+    let site = site();
+    for name in ["q38", "q36"] {
+        let dir = site.dir.join(name);
+        let mut sizes = Vec::new();
+        for (alias, weights) in [("1", Weights::Bf16), ("scales", Weights::Fp8)] {
+            let id = format!("formats-{name}-{alias}");
+            let (mut cfg, _) = engine_config_of(&site.cfg, &id, &dir, 262144);
+            cfg.vision_max_patches = 4096;
+            cfg.vision_max_tokens = 1024;
+            cfg.prefix_slots = 1;
+            let mut spec = crate::engine::model_spec(&dir).unwrap();
+            fp8_pack::resolve_precision(&cfg, &mut spec).unwrap();
+            assert_eq!(spec.fp8_weights, weights == Weights::Fp8);
+            let loaded = table::loaded(&cfg).unwrap();
+            assert_eq!((loaded.weights, loaded.drafter), (weights, None));
+            let bytes = qwen3::direct::serving_bytes(&cfg, false).unwrap();
+            eprintln!("{id} at {} positions with vision: {bytes} bytes", cfg.max_ctx);
+            sizes.push(bytes);
+        }
+        assert!(sizes[0] > sizes[1] && sizes[1] > 1 << 30);
     }
 }

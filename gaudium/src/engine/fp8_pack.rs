@@ -291,6 +291,27 @@ enum Layout<'a> {
     Blocks { srcs: Vec<Src<'a>> },
 }
 
+/// Use the very same block boundaries and scale tensor as the matrix packer. In particular,
+/// a partial final block does not shrink all preceding blocks.
+// TODO(rusty-bends-overhaul): every value in a KV bound uses the scale of its checkpoint block.
+pub(crate) fn fp8_value_bounds(
+    store: &SafetensorsStore,
+    name: &str,
+    input_norm: &[f32],
+    heads: u64,
+    width: u64,
+) -> Result<Vec<f32>, String> {
+    let rows = heads.checked_mul(width).ok_or("V projection row count overflow")?;
+    let src = Src::of(store, name, None, rows, input_norm.len() as u64)?;
+    let scales = src.scale.ok_or_else(|| format!("expected FP8 scales for '{name}'"))?;
+    let [br, bc] = scales.of;
+    let count = scales.data.len() / if scales.f32 { 4 } else { 2 };
+    let values: Vec<_> = (0..count).map(|i| scales.at(i)).collect();
+    crate::engine::qwen3::kv8::analytical_v_bounds_block_fp8(
+        input_norm, src.data, &values, heads, width, br, bc,
+    )
+}
+
 struct MatPlan<'a> {
     n: usize,
     k: usize,
@@ -2595,6 +2616,12 @@ mod tests {
         for (name, of) in [("block", [128, 128]), ("inv", [128, 128]), ("row", [1, cols])] {
             let full = format!("{name}.weight");
             check_matrices(&store, [(full.clone(), size)]).unwrap();
+            let norm = vec![1.0; cols];
+            let expected = crate::engine::qwen3::kv8::analytical_v_bounds_block_fp8(
+                &norm, &codes, &scale[..rows.div_ceil(of[0]) * cols.div_ceil(of[1])],
+                2, 100, of[0], of[1],
+            ).unwrap();
+            assert_eq!(fp8_value_bounds(&store, &full, &norm, 2, 100).unwrap(), expected);
             let made = matrix_bf16(&store, &full, size).unwrap();
             assert!(matches!(made, Cow::Owned(_)));
             for (i, &v) in made.as_chunks::<2>().0.iter().enumerate() {

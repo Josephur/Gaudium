@@ -1458,6 +1458,11 @@ pub fn launch_check(
         return Ok(None);
     }
     match model_spec(&cfg.model_dir)?.family {
+        ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe
+            if cfg.spec.as_ref().is_some_and(|sc| matches!(sc.method, qwen3::spec::SpecMethod::Mtp { .. })) =>
+        {
+            Ok(qwen3::spec::mtp::check_checkpoint(&cfg.model_dir).err().map(LaunchCheck::Refused))
+        }
         ModelFamily::Qwen4Moe => qwen4::Qwen4Engine::launch_check(cfg, card_hbm_bytes).map(Some),
         _ => Ok(None),
     }

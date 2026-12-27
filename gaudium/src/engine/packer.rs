@@ -310,45 +310,8 @@ impl<'a> WeightPacker<'a> {
                                     dh,
                                 )?
                             } else if v_t.dtype == "F8_E4M3" {
-                                if v_t.shape != [kvd, hid] {
-                                    return Err(format!(
-                                        "weight '{v_full}' has shape {:?}, expected [{kvd}, {hid}]",
-                                        v_t.shape
-                                    ));
-                                }
-                                let (sc_full, sc_t) = self.tensor_ref(&format!(
-                                    "{lpfx}self_attn.v_proj.weight_scale_inv"
-                                ))?;
-                                let sc_raw = self.raw_bytes(&sc_full)?;
-                                let scales: Vec<f32> = match sc_t.dtype.as_str() {
-                                    "F32" => sc_raw
-                                        .chunks_exact(4)
-                                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                                        .collect(),
-                                    "BF16" => sc_raw
-                                        .chunks_exact(2)
-                                        .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
-                                        .collect(),
-                                    other => {
-                                        return Err(format!(
-                                            "scale '{sc_full}' has dtype {other}, expected F32 or BF16"
-                                        ));
-                                    }
-                                };
-                                let v_raw = self.raw_bytes(&v_full)?;
-                                let (sb_r, sb_c) = match sc_t.shape.as_slice() {
-                                    [r, c] if *r > 0 && *c > 0 => (*r as usize, *c as usize),
-                                    [1] => (1, 1),
-                                    other => {
-                                        return Err(format!(
-                                            "scale '{sc_full}' has unexpected shape {other:?}"
-                                        ));
-                                    }
-                                };
-                                let br = (kvd as usize).div_ceil(sb_r);
-                                let bc = (hid as usize).div_ceil(sb_c);
-                                crate::engine::qwen3::kv8::analytical_v_bounds_block_fp8(
-                                    &w_in, &v_raw, &scales, nkv, dh, br, bc,
+                                crate::engine::fp8_pack::fp8_value_bounds(
+                                    self.store, &v_full, &w_in, nkv, dh,
                                 )?
                             } else {
                                 return Err(format!(
