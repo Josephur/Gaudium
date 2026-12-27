@@ -23,6 +23,8 @@ Before optimizing, capture or cite the target step breakdown. Include ms/step, M
 
 Investigate routed MoE traffic, wide speculation, concurrent serving, prefill and launch or SRAM bottlenecks where the data warrants it. SynapseAI, stock firmware and historical shape or precision caps can be replaced when justified. Preserve authentication and bounds checks. Keep optimizations only after a measured speed, fidelity, concurrency or memory win. Remove losing experiments and record the result. Use §5 for the scorecard.
 
+Before changing a shared path, check the migration tracker with the Direct coordinator. Record the shared component, family-specific exceptions, affected consumers, owner, branch, dependencies, baselines and qualification gaps. Resolve overlapping work before editing. Keep site details in the private tracker.
+
 ## 2. Hardware evidence
 
 For Gaudi 2 hardware questions, consult **both Gaudi Grimoire MCP and web search** before concluding. Cite sources and label evidence A (card measurement), B (vendor source, headers or docs), C (binary analysis) or D (inference). Verify geometry, registers, numeric behavior, memory limits, DMA, synchronization and ARC details against evidence. Only card measurements establish performance gains.
@@ -41,7 +43,11 @@ You may relax a historical cap in the snapshot or replace its caller with a Rust
 
 ## 3b. Share implementations across models
 
-Start with the closest existing family. Trace its loader, precision resolution, execution, scheduling, sampling and telemetry. Describe geometry, layer kinds and buffers once. Derive limits from that description and measured constraints. Avoid model-name lists and fixed shape lists.
+Start with the closest existing family. Trace its loader, precision resolution, execution, scheduling, sampling and telemetry. Build toward one shared Direct runtime on `GenEngine`, `LaneEngine` and the shared Direct modules. Compose a model description from geometry, ordered layer kinds, state, buffers, tensor mappings and model-specific math. Derive limits from that description and measured constraints. Avoid model-name lists and fixed shape lists.
+
+At load time, resolve that description and the served alias settings below into an optimized execution plan. Share loading, memory planning, scheduling, prefill and decode orchestration, caching, batching, sampling, speculation, workers and telemetry wherever behavior matches. Adding a family using existing operations should normally require only its description, weight mapping, small adapters and tests. Explain any additional runtime code in review.
+
+Migrate in small, reversible PRs with real consumers and tests for plan equivalence. Preserve distinct layouts, fused kernels, measured fast paths and supported backends. Introduce no extra per-token dispatch, allocations, copies, synchronization or transfers.
 
 Extend shared components. When two families need the same behavior, extract it and migrate both. Keep architectural differences such as attention, recurrence, routing and tensor layout in small adapters. Require matched card measurements for a performance specialization. Do not copy workers, protocols, packers, lane loops or calibration scripts. Review renamed copies as well as exact matches.
 
@@ -51,7 +57,7 @@ Resolve each served alias from its checkpoint, backend, lanes, context, drafter 
 
 ## 3c. When model support is complete
 
-Unless the maintainer explicitly narrows scope, include every applicable existing feature. One model may serve as a prototype. After a win, extend the shared implementation to the other applicable families and backends. A follow-up PR tracks unfinished work. **A clear refusal proves error handling only. Missing implementations remain incomplete.**
+Unless the maintainer explicitly narrows scope, include every applicable existing feature. One model may serve as a prototype. After a win, extend the shared implementation to the other applicable families and backends. Implement and test each identified gain before moving on, or record the evidence for rejecting it. For blocked work, record the blocker, owner and next check in the tracker and link a follow-up PR. Review the coverage matrix for every affected consumer before declaring a migration complete. **A clear refusal proves error handling only. Missing implementations remain incomplete.**
 
 For each family and backend, record implementation status and test evidence separately. Use **implemented**, **missing** or **inapplicable** with a reason. For implemented cells show **untested**, **host-tested** or **card-qualified** and the exact configurations exercised. Skips and mock output cannot qualify a card path.
 
@@ -106,6 +112,8 @@ Expect 1, 1, 4 and 1 passing tests respectively. A filter matching zero tests gi
 - For a new numerical path, assess fidelity with perplexity ratio, KL and ΔNLL (`tools/quality/quality.py`), coding, math, JSON schema, tool calls, multi-depth retrieval and `--vision-suite` when applicable. BF16 bit identity is unnecessary across different arithmetic. Require zero NaNs, ECC errors, MMU faults and RAZWI faults.
 - Screen at short contexts first. Stop and drain a clear loser. To qualify a winner, use fresh requests at 8,192, 32,768, 131,072 and 262,144 tokens. Test retrieval near the start, middle and end. If the model limit or reply reserve intervenes, use the closest supported length and report actual input, reserve and limiting factor. Keep cached replays and progress samples separate from uncached prefill.
 - Match inputs and settings before and after. Report model revision, backend, dense/expert/head/KV/recurrent/drafter formats, concurrency and context. Include TTFT, prefill tok/s, decode and wall-clock tok/s, ms/step or cycle, mean accepted tokens/step, HBM GB/s and percentage of 2,450 GB/s, memory plan and footprint. Identify missing counters, partial results and full failure output. Host checks alone establish no hardware result.
+
+For execution changes, require matched before/after card results for each affected family, backend and relevant configuration before promotion. Compare single-request latency, prefill and decode rates, concurrent throughput, memory, fidelity and feature parity separately. Include card counts and repeat noisy measurements. Never average away a regression on another model. Hold or revert regressions, retain justified specializations and keep the proven path available until the replacement qualifies. Mark every untested configuration explicitly.
 
 ## 6. Card safety
 
