@@ -165,6 +165,7 @@ pub(super) struct ScratchSpans {
     pub(super) mlp_up: Span,      // [19968] BF16
     pub(super) mlp_act: Span,     // [19968] BF16
     pub(super) mlp_down: Span,    // [6656] BF16
+    pub(super) head_input: Option<Span>,
     pub(super) logits_raw: Span,  // [202240] BF16
     pub(super) logits_out: Span,  // [202240] BF16
     pub(super) list: Span,        // the best scores of `logits_out` ([`LIST_BYTES`])
@@ -194,6 +195,7 @@ pub(super) struct BlockScratch {
     pub(super) mlp_up: Span,
     pub(super) mlp_act: Span,
     pub(super) mlp_down: Span,    // [HIDDEN, ROWS] BF16
+    pub(super) head_input: Option<Span>,
     pub(super) logits_raw: Span,  // [VOCAB_PAD, ROWS] BF16
     pub(super) logits_out: Span,
     pub(super) taps_cat: Span,
@@ -695,13 +697,13 @@ impl Drafter {
 #[allow(dead_code)]
 pub(super) struct DraftLayout {
     pub(super) present: bool,
-    /// Drafter layers (`o_proj`, MLP) and drafter-only `lm_head` use single-scale FP8-143.
+    /// Drafter layers (`o_proj`, MLP) and drafter `lm_head` use single-scale FP8-143.
     pub(super) fp8: bool,
     pub(super) fc: Span,
     pub(super) hidden_norm: Span,
     pub(super) final_norm: Span,
-    /// Drafter-only FP8 copy of `lm_head` (`[VOCAB_PAD, HIDDEN]` FP8 when `present && fp8`).
-    pub(super) lm_head_fp8: Span,
+    /// Shared with the target when the two output formats agree.
+    pub(super) lm_head: Span,
     pub(super) layers: Vec<DraftLayerSpans>,
     pub(super) ids: Span,
     pub(super) cursor: Span,
@@ -852,16 +854,17 @@ pub(crate) use crate::engine::direct_pages::joint::Numbers;
 pub(crate) struct Formats {
     /// The dense projections.
     pub(crate) weights: WeightMode,
+    pub(crate) head_fp8: bool,
     pub(crate) cache: Numbers,
 }
 
 impl Formats {
-    pub(crate) const BF16: Self = Self { weights: WeightMode::Bf16, cache: Numbers::Bf16 };
+    pub(crate) const BF16: Self = Self { head_fp8: false, weights: WeightMode::Bf16, cache: Numbers::Bf16 };
 
     /// `asked`: the values `--kv-cache` names (`core::kv_cache::parse_kv_cache`); BF16 ones without a name.
     // TODO(rusty-bends-overhaul): FP8 values are never in a load that did not name them.
     pub(super) fn resolve(weights: WeightMode, asked: Option<bool>) -> Self {
-        Self { weights, cache: if asked == Some(true) { Numbers::Values8 } else { Numbers::Bf16 } }
+        Self { head_fp8: false, weights, cache: if asked == Some(true) { Numbers::Values8 } else { Numbers::Bf16 } }
     }
 
     /// The formats of the load that `spec` describes ([`super::descriptor`]).
@@ -879,7 +882,7 @@ impl Formats {
         } else {
             Numbers::Bf16
         };
-        Self { weights, cache }
+        Self { weights, cache, head_fp8: spec.lm_head.is_fp8() }
     }
 
     pub(crate) fn fp8(self) -> bool {
@@ -960,6 +963,7 @@ impl ModelLayout {
             &mut b.q_grouped, &mut b.ao_flat, &mut b.o_buf, &mut b.mlp_gate, &mut b.mlp_up, &mut b.mlp_act, &mut b.mlp_down,
             &mut b.logits_raw, &mut b.logits_out, &mut b.taps_cat, &mut b.lists,
         ];
+        out.extend(b.head_input.as_mut());
         if let Some((_, raw, steered)) = &mut b.steer {
             out.extend([raw, steered]);
         }
@@ -1081,7 +1085,7 @@ impl ModelLayout {
         max_ctx: u32,
         steer_layer: Option<usize>,
     ) -> Result<Self> {
-        let Formats { weights: mode, cache } = formats.into();
+        let Formats { weights: mode, cache, head_fp8 } = formats.into();
         let values8 = cache.values8();
         // TODO(rusty-bends-overhaul): the prep and score product agree on Q and K element width.
         let qk = |elements: u64| elements * cache.key().bytes();
@@ -1109,7 +1113,8 @@ impl ModelLayout {
         // 1. Weights + RoPE tables
         let w_start = a.used;
         let embed_tokens = a.alloc(bf16_bytes(vpad * h))?;
-        let lm_head = a.alloc(bf16_bytes(vpad * h))?;
+        // TODO(rusty-bends-overhaul): the padded head has one byte per FP8 code or two per BF16 weight.
+        let lm_head = a.alloc(vpad * h * if head_fp8 { 1 } else { 2 })?;
         let final_norm = a.alloc(bf16_bytes(h))?;
         let rope_cos = a.alloc(bf16_bytes(ctx * dh))?;
         let rope_sin = a.alloc(bf16_bytes(ctx * dh))?;
@@ -1226,6 +1231,7 @@ impl ModelLayout {
         let mlp_up = a.alloc(bf16_bytes(inter))?;
         let mlp_act = a.alloc(bf16_bytes(inter))?;
         let mlp_down = a.alloc(bf16_bytes(h))?;
+        let head_input = head_fp8.then(|| a.alloc(h)).transpose()?;
         let logits_raw = a.alloc(bf16_bytes(vpad))?;
         let logits_out = a.alloc(bf16_bytes(vpad))?;
         let list = a.alloc(LIST_BYTES)?;
@@ -1252,6 +1258,7 @@ impl ModelLayout {
         let b_mlp_up = a.alloc(bf16_bytes(inter * r))?;
         let b_mlp_act = a.alloc(bf16_bytes(inter * r))?;
         let b_mlp_down = a.alloc(bf16_bytes(h * r))?;
+        let b_head_input = head_fp8.then(|| a.alloc(r * h)).transpose()?;
         let b_logits_raw = a.alloc(bf16_bytes(vpad * r))?;
         let b_logits_out = a.alloc(bf16_bytes(vpad * r))?;
         let b_taps_cat = a.alloc(bf16_bytes(u64::from(DG_FC_IN) * r))?;
@@ -1432,7 +1439,8 @@ impl ModelLayout {
             let d_fc = a.alloc(bf16_bytes(h * u64::from(DG_FC_IN)))?;
             let d_hidden_norm = a.alloc(bf16_bytes(h))?;
             let d_final_norm = a.alloc(bf16_bytes(h))?;
-            let d_lm_head_fp8 = if d_fp8 { a.alloc(vpad * h)? } else { tok_id };
+            // TODO(rusty-bends-overhaul): allocate a second vocabulary matrix exactly for unlike formats.
+            let d_lm_head = if d_fp8 == head_fp8 { lm_head } else { a.alloc(d_wb(vpad * h))? };
             let d_ring = bf16_bytes(dg * ring * dh);
             rings.push(a.alloc(2 * DG_LAYERS as u64 * d_ring)?);
             let mut d_rings = parts(rings[1], d_ring);
@@ -1468,7 +1476,7 @@ impl ModelLayout {
                 fc: d_fc,
                 hidden_norm: d_hidden_norm,
                 final_norm: d_final_norm,
-                lm_head_fp8: d_lm_head_fp8,
+                lm_head: d_lm_head,
                 layers: d_layers,
                 ids: a.alloc(4 * r)?,
                 cursor: a.alloc(4)?,
@@ -1549,7 +1557,7 @@ impl ModelLayout {
                 fc: zero,
                 hidden_norm: zero,
                 final_norm: zero,
-                lm_head_fp8: zero,
+                lm_head: zero,
                 layers: Vec::new(),
                 ids: zero,
                 cursor: zero,
@@ -1719,6 +1727,7 @@ impl ModelLayout {
                 mlp_up,
                 mlp_act,
                 mlp_down,
+                head_input,
                 logits_raw,
                 logits_out,
                 list,
@@ -1744,6 +1753,7 @@ impl ModelLayout {
                 mlp_up: b_mlp_up,
                 mlp_act: b_mlp_act,
                 mlp_down: b_mlp_down,
+                head_input: b_head_input,
                 logits_raw: b_logits_raw,
                 logits_out: b_logits_out,
                 taps_cat: b_taps_cat,
@@ -1828,9 +1838,24 @@ mod tests {
         for weights in [WeightMode::Lbf16, WeightMode::Bf16, WeightMode::Fp8] {
             for drafter in [Drafter::Absent, Drafter::Bf16, Drafter::Fp8] {
                 for (cache, k, v) in [(Numbers::Bf16, 2, 2), (Numbers::Values8, 2, 1), (Numbers::Fp8, 1, 1)] {
-                    let formats = Formats { weights, cache };
+                    let formats = Formats { weights, cache, head_fp8: false };
                     let bytes = ModelLayout::required_hbm_bytes_for_ctx(drafter, formats, None, ctx);
                     let l = ModelLayout::build_for_ctx(0x1001_6000_8000_0000, bytes, drafter, formats, None, ctx).unwrap();
+                    let eight = Formats { head_fp8: true, ..formats };
+                    let bytes8 = ModelLayout::required_hbm_bytes_for_ctx(drafter, eight, None, ctx);
+                    let e = ModelLayout::build_for_ctx(0x1001_6000_8000_0000, bytes8, drafter, eight, None, ctx).unwrap();
+                    let matrix = u64::from(VOCAB_PAD) * u64::from(HIDDEN);
+                    assert_eq!((e.lm_head.bytes(), l.lm_head.bytes()), (matrix, 2 * matrix));
+                    assert_eq!(l.weight_bytes - e.weight_bytes, matrix);
+                    assert_eq!(e.scratch.head_input.unwrap().bytes(), HIDDEN.into());
+                    assert_eq!(e.block.head_input.unwrap().bytes(), (HIDDEN * ROWS).into());
+                    assert_eq!(e.kv_bytes, l.kv_bytes);
+                    if drafter.present() {
+                        assert_eq!(e.draft.lm_head == e.lm_head, drafter.fp8());
+                        assert_eq!(l.draft.lm_head == l.lm_head, !drafter.fp8());
+                        assert_eq!(e.draft.lm_head.bytes(), matrix * if drafter.fp8() { 1 } else { 2 });
+                        assert_eq!(e.draft_bytes + matrix * u64::from(drafter.fp8()), l.draft_bytes + 2 * matrix * u64::from(!drafter.fp8()));
+                    }
                     assert_eq!(l.kv_bytes, elements * (k + v));
                     assert_eq!(l.rings[0].bytes(), 39 * u64::from(SWA_RING * KV_DIM) * (k + v));
                     assert_eq!(l.layers[3].k_chunk(1).unwrap().bytes(), l.pages.stage_k.bytes());

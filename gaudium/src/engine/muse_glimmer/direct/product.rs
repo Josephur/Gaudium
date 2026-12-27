@@ -20,8 +20,8 @@ pub(super) enum Format {
     Fp8Nk,
     /// DFlash2 drafter dense projection (same MME form, drafter shapes).
     DraftNk,
-    /// DFlash2 drafter FP8-143 projection (drafter layers and drafter-only FP8 `lm_head`;
-    /// the target's BF16 `lm_head` is never touched).
+    /// DFlash2 drafter FP8-143 projection (drafter layers and drafter FP8 `lm_head`;
+    /// its activation scale is independent of the target).
     DraftFp8Nk,
     /// Attention `Q @ K^T` -> F32 scores (`BLayout::Nk`).
     Scores,
@@ -172,7 +172,7 @@ impl Dense {
             }
             Format::Fp8Nk => {
                 // TODO(rusty-bends-overhaul): FP8 projections cover exactly the target's
-                // dense matrices (never the BF16 readout) at 1..=64 or PREFILL_ROWS rows, and blocks of
+                // dense matrices and padded or blocked readout at 1..=64 or PREFILL_ROWS rows, and blocks of
                 // PF_MLP_BLOCK columns of the MLP's.
                 if self.batches != 1 || !self.takes_rows(64) {
                     return Err(format!("unsupported Muse Glimmer Fp8Nk shape {self:?}").into());
@@ -180,6 +180,7 @@ impl Dense {
                 let ok = matches!(
                     (self.k, self.n),
                     (HIDDEN, Q_DIM) | (HIDDEN, 512) | (Q_DIM, HIDDEN) | (HIDDEN, INTER | PF_MLP_BLOCK) | (INTER, HIDDEN)
+                        | (HIDDEN, VOCAB_PAD | HEAD_BLOCK | HEAD_LAST)
                 );
                 if !ok {
                     return Err(format!("unqualified Muse Glimmer FP8 matrix shape {self:?}").into());
@@ -206,7 +207,7 @@ impl Dense {
             }
             Format::DraftFp8Nk => {
                 // TODO(rusty-bends-overhaul): drafter FP8 projections cover only the 16-row draft
-                // pass (`o_proj`, MLP, and the drafter-only FP8 `lm_head`), never the target readout.
+                // pass (`o_proj`, MLP, and the drafter FP8 `lm_head`), never the target readout.
                 if self.batches != 1 || !self.takes_rows(16) || self.m == PREFILL_ROWS {
                     return Err(format!("unsupported DFlash2 FP8 draft shape {self:?}").into());
                 }
@@ -490,8 +491,9 @@ mod tests {
                 assert!(g.tile_count() <= 64);
             }
         }
-        // The readout stays BF16, and FP8 accepts only the target's dense shapes.
-        assert!(Dense::fp8_nk(1, HIDDEN, VOCAB_PAD).bytes().is_err());
+        for n in [VOCAB_PAD, HEAD_BLOCK, HEAD_LAST] {
+            assert!(Dense::fp8_nk(1, HIDDEN, n).bytes().is_ok());
+        }
         assert!(Dense::fp8_nk(1, 5120, 17408).bytes().is_err());
         assert!(Dense::fp8_nk(0, HIDDEN, Q_DIM).bytes().is_err());
         assert!([65, 272].iter().all(|&m| Dense::fp8_nk(m, HIDDEN, Q_DIM).bytes().is_err()));

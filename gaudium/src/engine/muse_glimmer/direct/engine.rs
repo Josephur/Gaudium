@@ -93,13 +93,8 @@ fn layout_report(
     mem_report.add(
         crate::verified::HbmCat::CatWeights,
         "target-weights",
-        if layout.fp8.is_some() {
-            "fp8 dense projections, bf16 embeddings / lm_head / norms"
-        } else if layout.lbf16.is_some() {
-            "lbf16 lossless compressed dense projections, bf16 embeddings / lm_head / norms"
-        } else {
-            "bf16 weights"
-        },
+        &format!("{} dense projections, {} lm_head, BF16 embeddings / norms",
+            layout.precision(), if layout.scratch.head_input.is_some() { "FP8" } else { "BF16" }),
         layout.weight_bytes,
     );
     mem_report.add(
@@ -390,8 +385,8 @@ struct Load {
     probes: Option<PathBuf>,
     nic: Option<PathBuf>,
     capture: Option<crate::engine::insight::direct::decode_capture::Plan>,
-    /// FP8 dense weights: the activation-scale table they are cast with and their cache.
-    fp8: Option<crate::engine::fp8_onescale::Fp8Files>,
+    /// The checkpoint cache for either FP8 reader and any trunk activation scales.
+    files: Option<crate::engine::fp8_onescale::Fp8Files>,
     /// Lossless compressed BF16 dense weights (`--precision lbf16`), with optional disk cache skip.
     lbf16: bool,
     no_cache: bool,
@@ -781,10 +776,15 @@ fn formats_with(cfg: &EngineConfig, batch: bool) -> Reply<Formats> {
     // (the caches of lanes too short for pages are in pages too, once a format is named that needs them)
     let _ = batch;
     let weights = weight_mode(cfg).unwrap_or(WeightMode::Bf16);
-    let formats = match (cfg.kv_dtype, cfg.kv_fp8_values) {
+    let mut formats = match (cfg.kv_dtype, cfg.kv_fp8_values) {
         (KvDtype::KvBf16, asked) => Formats::resolve(weights, asked),
-        (KvDtype::KvFp8, None) => Formats { weights, cache: super::layout::Numbers::Fp8 },
+        (KvDtype::KvFp8, None) => Formats { weights, cache: super::layout::Numbers::Fp8, ..Formats::BF16 },
         _ => return Err("Direct Muse Glimmer --kv-cache takes bf16, bf16-fp8 or fp8".into()),
+    };
+    formats.head_fp8 = match cfg.lm_head {
+        LmHeadPrecision::Bf16 => false,
+        LmHeadPrecision::Fp8 => true,
+        LmHeadPrecision::Fp8Amax => return Err("Direct Muse Glimmer --lm-head takes bf16 or fp8".into()),
     };
     Ok(formats)
 }
@@ -796,13 +796,13 @@ pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
     if cfg.max_ctx > u64::from(MAX_CTX)
         || cfg.lanes == 0
         || cfg.lanes > 64
-        || !matches!(cfg.lm_head, LmHeadPrecision::Bf16)
+        || !matches!(cfg.lm_head, LmHeadPrecision::Bf16 | LmHeadPrecision::Fp8)
         || cfg.kv_calibrate || cfg.kv_scales.is_some()
         || cfg.weight_patch.is_some()
         || !cfg.live_patches.is_empty()
     {
         return Err(
-            "Direct Muse Glimmer supports a BF16 lm_head, 1 to 64 lanes, max_ctx <= 1048576, without weight patches"
+            "Direct Muse Glimmer supports --lm-head bf16 or fp8, 1 to 64 lanes, max_ctx <= 1048576, without weight patches"
                 .into(),
         );
     }
@@ -819,8 +819,8 @@ pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
         if cfg.fp8_calibrate {
             return Err("Direct Muse Glimmer --fp8-calibrate measures BF16 weights, not --precision lbf16".into());
         }
-        if cfg.fp8_act.is_some() || (cfg.fp8_cache.is_some() && cfg.step.draft_fp8 != Some(true)) {
-            return Err("Direct Muse Glimmer --precision lbf16 does not use --fp8-act (or --fp8-cache without --draft-fp8)".into());
+        if cfg.fp8_act.is_some() || (cfg.fp8_cache.is_some() && cfg.step.draft_fp8 != Some(true) && !cfg.lm_head.is_fp8()) {
+            return Err("Direct Muse Glimmer --precision lbf16 does not use --fp8-act (or --fp8-cache without --draft-fp8 or --lm-head fp8)".into());
         }
     }
     let fp8 = wmode.is_fp8();
@@ -865,6 +865,11 @@ pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
     }
     let mut model = model;
     let formats = formats_of(cfg)?;
+    // TODO(rusty-bends-overhaul): only a separate output matrix can change width independently.
+    if formats.head_fp8 && (model.tie_word_embeddings || model.is_embedding || cfg.fp8_calibrate) {
+        return Err("Direct Muse Glimmer --lm-head fp8 needs an untied generation head outside calibration".into());
+    }
+    model.lm_head = cfg.lm_head;
     model.fp8_weights = fp8;
     // TODO(rusty-bends-overhaul): the worker word encodes FP8 keys separately from mixed values.
     model.kv_dtype = cfg.kv_dtype;
@@ -1378,12 +1383,14 @@ fn owner_loop(
     let vision = load.vision.then(|| Early::load(&load.model_dir, load.vit.as_ref())).transpose()?;
     // (an encoder on the host is loaded by then and no longer in what the host has left)
     let coded = crate::engine::model_spec(&load.model_dir)?.fp8_quantized;
-    crate::engine::direct_load::host::check(&super::runtime::host_steps(load.fp8.as_ref(), coded, load.drafter, load_threads()), [])?;
+    crate::engine::direct_load::host::check(&super::runtime::host_steps(load.files.as_ref(), coded, load.drafter, Formats::of(&load.spec), load_threads()), [])?;
     // TODO(rusty-bends-overhaul): every header and configuration this load reads is parsed ahead of the grant.
     let drafter = load.draft_dir.as_deref().filter(|_| load.mode.has_drafter());
     let files = WeightFiles::open(&load.model_dir, drafter)?;
     let draft_scale = drafter.map(super::spec::read_draft_logit_scale).transpose();
     let draft_scale = draft_scale.map_err(|e| format!("Muse Glimmer DFlash2 load: {e}"))?;
+    let readout = super::runtime::Readout::prepare(&load.model_dir, &load.spec, load.drafter, load.files.as_ref())
+        .map_err(|e| e.to_string())?;
     let (_exclusive, lease) = crate::engine::direct_owner::acquire(load.parent)?;
     let live = crate::live_report::LiveReporter::for_active_device(&load.model_dir);
     live.set_phase("loading", "opening Muse Glimmer Direct");
@@ -1427,7 +1434,8 @@ fn owner_loop(
         load.drafter,
         load.calib.is_some(),
         draft_scale,
-        load.fp8.as_ref(),
+        load.files.as_ref().filter(|_| load.spec.fp8_weights),
+        readout,
         load.steer.as_ref(),
         load.lbf16,
         load.no_cache,
@@ -1641,7 +1649,7 @@ fn owner_loop(
                         kept.unscored();
                     }
                 }
-                if load.fp8.is_some() {
+                if load.spec.fp8_weights {
                     report.method = report.method.replace("BF16", "FP8-dense");
                 } else if load.lbf16 {
                     report.method = report.method.replace("BF16", "LBF16");
@@ -1873,7 +1881,7 @@ pub(super) fn load_owner(
     let kernels_dir = kernels_dir(&cfg.kernels_dir);
     let teardown = cfg.teardown_err.clone().unwrap_or_default();
     // A missing or foreign activation table fails here, before the card is opened.
-    let fp8 = super::runtime::load_fp8_files(cfg, &spec)?;
+    let files = super::runtime::load_fp8_files(cfg, &spec)?;
     let calib = Calibration::of(cfg, spec.fp8_weights)?;
     let steer = steer_plan_of(cfg)?;
     let group = group_of(cfg, tapped || capture.is_some())?;
@@ -1917,7 +1925,7 @@ pub(super) fn load_owner(
         probes: cfg.probes_file.clone(),
         nic: nic.map(Path::to_path_buf),
         capture,
-        fp8,
+        files,
         lbf16: spec.lbf16_weights,
         no_cache: cfg.no_cache,
         calib: calib.clone(),
@@ -2887,6 +2895,10 @@ mod tests {
     #[test]
     fn fp8_weights_are_refused_where_they_are_not_wired() {
         let mut c = cfg(1, None);
+        c.lm_head = LmHeadPrecision::Fp8Amax;
+        assert!(descriptor(&c).unwrap_err().contains("--lm-head"));
+        assert!(serving_bytes_for(&c, false).unwrap_err().contains("--lm-head"));
+        c.lm_head = LmHeadPrecision::Bf16;
         c.precision = WeightPrecision::HybridMoeFp8;
         assert!(descriptor(&c).is_err());
         let mut c = cfg(2, None);

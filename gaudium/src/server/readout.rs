@@ -399,6 +399,9 @@ fn precision_json(spec: &ModelSpec, facts: &RunFacts, dt: Option<&StepDtypes>) -
         weights.push_str(" (FP8 checkpoint dequantised at load)");
     }
     let mut out = format!("{{\"weights\":{}", jq(&weights));
+    if !spec.is_embedding {
+        out.push_str(&format!(",\"lm_head\":{}", jq(facts.lm_head.name())));
+    }
     // StepDtypes samples the key tensor (none: no full attention). A family whose graphs are not described
     // here runs what its load settled on.
     let own = if crate::verified::kv_is_fp8(facts.kv_dtype) { SynDataType::Fp8_143 } else { SynDataType::Bf16 };

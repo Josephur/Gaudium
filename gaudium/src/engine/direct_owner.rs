@@ -45,6 +45,8 @@ pub(super) fn send_weight_files(
     }
     let (act, cache) = if format.converts() {
         (super::fp8_pack::configured_act(cfg), super::fp8_pack::cache_dir_of(cfg))
+    } else if cfg.lm_head.is_fp8() || cfg.step.draft_fp8 == Some(true) {
+        (cfg.fp8_act.clone(), super::fp8_pack::cache_dir_of(cfg))
     } else {
         (cfg.fp8_act.clone(), cfg.fp8_cache.clone())
     };

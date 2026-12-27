@@ -50,7 +50,7 @@ pub enum LmHeadPrecision {
     /// The checkpoint's BF16 matrix (or the tied embedding table).
     #[default]
     Bf16,
-    /// `fp8_143` codes, one power-of-two scale per vocabulary row.
+    /// `fp8_143` codes with a power-of-two scale per vocabulary row (per matrix on Muse Glimmer Direct).
     Fp8,
     /// `fp8_143` codes, each row scaled by its own `amax / 240`.
     Fp8Amax,
@@ -235,7 +235,6 @@ fn gain(w: f32, norm_plus1: bool) -> f32 {
 /// (one element holding all of the row's energy), so the norm's output is bounded by
 /// `sqrt(H) * max_i |g_i|`. The scale is the largest `2^k` that keeps this bound on the FP8
 /// grid; the entry's `amax` is the bound.
-#[cfg(test)]
 pub fn cast_scale(w_final: &[f32], norm_plus1: bool) -> Result<ActScale, String> {
     cast_scale_for_hidden(w_final, w_final.len(), norm_plus1)
 }

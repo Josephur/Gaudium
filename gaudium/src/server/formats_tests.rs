@@ -437,7 +437,7 @@ fn no_context_is_told_for_formats_that_a_load_refuses() {
     let site = site();
     let model = |name: &str| site.models.iter().find(|m| m.id == format!("formats-{name}-1")).unwrap();
     let of = |name: &str, kind| model(name).drafters.iter().find(|(k, _)| *k == kind).unwrap().1.clone();
-    let bf16 = |drafter, fp8| Choice { weights: Weights::Bf16, cache: Cache::Bf16, drafter, draft_fp8: fp8 };
+    let bf16 = |drafter, fp8| Choice { head_fp8: false, weights: Weights::Bf16, cache: Cache::Bf16, drafter, draft_fp8: fp8 };
     for (name, kind) in [("q3", Kind::DSpine), ("q38", Kind::DSpine), ("gemma", Kind::DFlash2), ("q4", Kind::DFlash2)] {
         let (id, choice) = (&model(name).id, bf16(of(name, kind), Some(true)));
         let why = formats::refuse_unbuilt(&site.cfg, id, &choice).unwrap_err();
@@ -797,11 +797,56 @@ fn load_options_uses_redirected_alias_capacity_and_fails_closed_on_missing_card(
 
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn glimmer_output_selection_survives_planning_aliases_and_restart() {
+    let site = site();
+    let id = "formats-glimmer-1";
+    let flash = Drafter::File(site.dir.join("glimmer-dflash2"));
+    let s = screen(&site.cfg, id, "{}");
+    let fp8 = option(&s, "head", "fp8");
+    assert_eq!(text(fp8, &["state"]), "ok");
+    let selected = formats::parse(at(fp8, &["formats"])).unwrap();
+    assert!(selected.head_fp8);
+    let (line, next) = formats::record(&site.cfg, id, &selected).unwrap();
+    let stored = json::parse_json(&line.unwrap()).unwrap();
+    let restored = formats::apply(&site.cfg, id, at(&stored, &["formats"])).unwrap();
+    for cfg in [&next, &restored] {
+        assert_eq!(formats::current(cfg, id).unwrap().0, selected);
+        assert!(!formats::current(cfg, "formats-glimmer-scales").unwrap().0.head_fp8);
+        let view = screen(cfg, id, "{}");
+        assert_eq!(text(&view, &["formats", "head"]), "fp8");
+        assert!(text(&view, &["untested"]).contains("No card run"));
+        let off = formats::parse(at(option(&view, "head", "bf16"), &["formats"])).unwrap();
+        assert!(!off.head_fp8);
+        assert!(formats::record(cfg, id, &off).unwrap().0.is_none());
+    }
+    for weights in [Weights::Bf16, Weights::Fp8, Weights::Lbf16] {
+        for cache in [Cache::Bf16, Cache::Bf16Fp8, Cache::Fp8] {
+            for draft_fp8 in [None, Some(false), Some(true)] {
+                let drafter = draft_fp8.map_or(Drafter::None, |_| flash.clone());
+                let c = Choice { weights, cache, drafter, draft_fp8, head_fp8: true };
+                for name in [id, "formats-glimmer-4"] {
+                    let planned = formats::admit(&site.cfg, name, &c, None);
+                    if name != id && weights == Weights::Lbf16 {
+                        assert!(planned.is_err());
+                    } else {
+                        assert_eq!(planned.unwrap().choice, c);
+                    }
+                }
+            }
+        }
+    }
+    let bad = formats::json_of(&selected).replace(r#""head":"fp8""#, r#""head":"fp8-amax""#);
+    assert!(formats::parse(&json::parse_json(&bad).unwrap()).is_err());
+    assert!(formats::admit(&site.cfg, "formats-gemma-1", &selected, None).is_err());
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn glimmer_lbf16_cache_choices_round_trip_with_both_drafters() {
     let site = site();
     let id = "formats-glimmer-1";
     let flash = Drafter::File(site.dir.join("glimmer-dflash2"));
-    let selected = Choice { weights: Weights::Lbf16, cache: Cache::Fp8, drafter: flash.clone(), draft_fp8: Some(false) };
+    let selected = Choice { head_fp8: false, weights: Weights::Lbf16, cache: Cache::Fp8, drafter: flash.clone(), draft_fp8: Some(false) };
     let s = screen(&site.cfg, id, &format!(r#"{{"formats":{}}}"#, formats::json_of(&selected)));
     assert_eq!(formats::parse(at(&s, &["formats"])).unwrap(), selected);
     assert!(text(&s, &["untested"]).contains("No card run"));
@@ -813,7 +858,7 @@ fn glimmer_lbf16_cache_choices_round_trip_with_both_drafters() {
     for draft_fp8 in [None, Some(false), Some(true)] {
         let sizes = [Cache::Bf16, Cache::Bf16Fp8, Cache::Fp8].map(|cache| {
             let drafter = draft_fp8.map_or(Drafter::None, |_| flash.clone());
-            let choice = Choice { weights: Weights::Lbf16, cache, drafter, draft_fp8 };
+            let choice = Choice { head_fp8: false, weights: Weights::Lbf16, cache, drafter, draft_fp8 };
             let asked = json::parse_json(&formats::json_of(&choice)).unwrap();
             assert_eq!(formats::asked(&site.cfg, id, &asked, &[]).unwrap(), choice);
             let (_, next) = formats::record(&site.cfg, id, &choice).unwrap();

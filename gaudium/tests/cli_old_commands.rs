@@ -581,11 +581,11 @@ fn format_support_reasons_never_mention_old_engine() {
                 };
                 for w in Weights::ALL {
                     check("weights", load_formats::weights(&shape, w));
+                    check("fp8_head", load_formats::fp8_head(&shape, w));
                     for c in [Cache::Bf16, Cache::Bf16Fp8, Cache::Fp8, Cache::Fp8Int4] {
                         check("cache", load_formats::cache(&shape, c, w));
                     }
                 }
-                check("fp8_head", load_formats::fp8_head(&shape));
                 for k in [Kind::DFlash2, Kind::DSpine, Kind::Mtp] {
                     check("drafter", load_formats::drafter(&shape, k, true));
                     for (fp8, w) in [false, true].into_iter().flat_map(|fp8| Weights::ALL.map(|w| (fp8, w))) {
@@ -602,7 +602,7 @@ fn format_support_reasons_never_mention_old_engine() {
     assert!(matches!(load_formats::weights(&q3, Weights::LowBit), Support::NotYet(_, m) if m.contains("not supported yet")));
     assert!(matches!(load_formats::cache(&q3, Cache::Fp8Int4, Weights::Bf16), Support::NotYet(447, m) if m.contains("not supported yet")));
     let q4 = Shape { family: ModelFamily::Qwen4Moe, experts: true, lanes: 1, embeds: false };
-    assert!(matches!(load_formats::fp8_head(&q4), Support::NotYet(_, m) if m.contains("does not run in FP8 yet")));
+    assert!(matches!(load_formats::fp8_head(&q4, Weights::Fp8), Support::NotYet(_, m) if m.contains("does not run in FP8 yet")));
     let q38 = Shape { family: ModelFamily::Qwen35Dense, experts: false, lanes: 1, embeds: false };
     assert!(matches!(load_formats::drafter(&q38, Kind::Mtp, true), Support::NotYet(_, m) if m.contains("not supported yet")));
     let q3m = Shape { family: ModelFamily::Qwen3Moe, experts: true, lanes: 1, embeds: false };

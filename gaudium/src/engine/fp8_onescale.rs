@@ -69,9 +69,14 @@ impl Fp8Files {
                 path.display()
             );
         }
+        Ok(Some((Self { act, ..Self::matrix_cache(cfg) }, kept)))
+    }
+
+    /// Matrix conversions without a calibrated trunk, e.g. a separately selected readout.
+    pub(crate) fn matrix_cache(cfg: &EngineConfig) -> Self {
         let cache = fp8_pack::cache_dir_of(cfg).and_then(|dir| cache_of(&dir, &cfg.model_dir));
         let about = cache.as_ref().map_or(String::new(), |_| about(&cfg.model_dir));
-        Ok(Some((Self { act, cache, about }, kept)))
+        Self { act: Default::default(), cache, about }
     }
 
     /// Before a load stores its first matrix: makes the checkpoint's folder, and writes into a new one which

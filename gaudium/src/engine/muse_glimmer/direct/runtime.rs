@@ -142,6 +142,56 @@ fn upload_padded_vocab<'env>(pool: &Pool<'_, 'env>, name: &str, dst: Span, src: 
     pool.zeros(name, dst.subspan(expected_src as u64, (expected_dst - expected_src) as u64)?)
 }
 
+/// The final norm is plain (no +1). The soft cap consumes the unscaled dot product.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct HeadScale {
+    cast: f32,
+    mult: f32,
+}
+
+impl HeadScale {
+    // TODO(rusty-bends-overhaul): the exact power-of-two casts cancel once, before the nonlinear cap.
+    fn new(gain: &[f32], kb: i32) -> Result<Self> {
+        let ka = crate::engine::lm_head::cast_scale(gain, false)?.k;
+        let cast = 2f32.powi(ka);
+        let mult = OUT_MULT * 2f32.powi(-(ka + kb));
+        if !cast.is_normal() || !mult.is_normal() {
+            return Err("invalid Muse Glimmer FP8 output scale".into());
+        }
+        Ok(Self { cast, mult })
+    }
+}
+
+/// One conversion of the checkpoint's untied head, shared by all FP8 readers.
+pub(super) struct Readout {
+    codes: fp8_onescale::Codes,
+    kb: i32,
+    pub(super) scale: Option<HeadScale>,
+}
+
+impl Readout {
+    // TODO(rusty-bends-overhaul): before card open, validate the source even on a checkpoint cache hit.
+    pub(super) fn prepare(dir: &Path, spec: &ModelSpec, draft: Drafter, files: Option<&Fp8Files>) -> Result<Option<Self>> {
+        if !spec.lm_head.is_fp8() && !draft.fp8() {
+            return Ok(None);
+        }
+        let store = SafetensorsStore::open(dir)?;
+        let lm = require_bf16(&store, "lm_head.weight", &[VOCAB as u64, HIDDEN.into()])?;
+        let cache = files.and_then(|f| f.cache.as_deref());
+        files.inspect(|f| f.label());
+        check_stop()?;
+        let (codes, kb) = fp8_onescale::load_matrix(cache, FP8_HEAD, VOCAB, HIDDEN as usize, || Ok(lm.into()))?;
+        let scale = if spec.lm_head.is_fp8() {
+            let norm = require_bf16(&store, &format!("{}norm.weight", spec.text_prefix), &[HIDDEN.into()])?;
+            let gains: Vec<_> = norm.as_chunks::<2>().0.iter().map(|&b| bf16_bits_to_f32(u16::from_le_bytes(b))).collect();
+            Some(HeadScale::new(&gains, kb)?)
+        } else {
+            None
+        };
+        Ok(Some(Self { codes, kb, scale }))
+    }
+}
+
 /// What every layout stores beside its layers: the vocabulary matrices, the final norm and the
 /// RoPE tables, whose rows the threads compute.
 // TODO(rusty-bends-overhaul): a RoPE table holds one row per position its span has room for.
@@ -150,10 +200,29 @@ pub(super) fn upload_shared<'env>(
     store: &'env SafetensorsStore,
     prefix: &str,
     [embed_tokens, lm_head, final_norm, rope_cos, rope_sin]: [Span; 5],
-) -> Result<()> {
+    draft: Option<&super::layout::DraftLayout>,
+    readout: Option<Readout>,
+) -> Result<Option<i32>> {
     let (h, v) = (u64::from(HIDDEN), VOCAB as u64);
     upload_padded_vocab(pool, "embed_tokens", embed_tokens, require_bf16(store, &format!("{prefix}embed_tokens.weight"), &[v, h])?)?;
-    upload_padded_vocab(pool, "lm_head", lm_head, require_bf16(store, "lm_head.weight", &[v, h])?)?;
+    // TODO(rusty-bends-overhaul): each distinct head is written once, including its zero padding.
+    let draft = draft.filter(|d| d.present);
+    let target8 = readout.as_ref().is_some_and(|r| r.scale.is_some());
+    let bf16 = if target8 { draft.filter(|d| !d.fp8).map(|d| d.lm_head) } else { Some(lm_head) };
+    if let Some(dst) = bf16 {
+        upload_padded_vocab(pool, "lm_head", dst, require_bf16(store, "lm_head.weight", &[v, h])?)?;
+    }
+    let mut draft_kb = None;
+    if let Some(Readout { codes, kb, .. }) = readout {
+        let dst = if target8 { lm_head } else { draft.ok_or("missing FP8 draft head")?.lm_head };
+        let raw = v * h;
+        if dst.bytes() != u64::from(VOCAB_PAD) * h {
+            return Err("wrong FP8 vocabulary span".into());
+        }
+        pool.copy(FP8_HEAD, dst.subspan(0, raw)?, codes)?;
+        pool.zeros(FP8_HEAD, dst.subspan(raw, dst.bytes() - raw)?)?;
+        draft_kb = draft.filter(|d| d.fp8).map(|_| kb);
+    }
     pool.copy("norm", final_norm, require_bf16(store, &format!("{prefix}norm.weight"), &[h])?)?;
     for (name, dst, sine) in [("rope_cos", rope_cos, false), ("rope_sin", rope_sin, true)] {
         pool.pack(name, dst, ROPE_ROW, move |at, out| {
@@ -161,7 +230,7 @@ pub(super) fn upload_shared<'env>(
             Ok(())
         })?;
     }
-    Ok(())
+    Ok(draft_kb)
 }
 
 pub(super) fn require_bf16<'a>(store: &'a SafetensorsStore, key: &str, expected_shape: &[u64]) -> Result<&'a [u8]> {
@@ -201,22 +270,22 @@ const DENSE: [(&str, u32, u32); 8] = [
     ("self_attn.gate_proj", Q_DIM, HIDDEN), ("self_attn.o_proj", HIDDEN, Q_DIM), ("mlp.gate_proj", INTER, HIDDEN),
     ("mlp.up_proj", INTER, HIDDEN), ("mlp.down_proj", HIDDEN, INTER),
 ];
-/// The cache entry of the target's readout in FP8, which the drafter reads.
-const DRAFT_HEAD: &str = "draft_lm_head";
+/// Keep the original cache entry. Both readers use the same checkpoint matrix and quantizer.
+const FP8_HEAD: &str = "draft_lm_head";
 
 /// The steps of a load's weight upload, for the host memory they take ([`crate::hostmem::Stage`]). What is
-/// copied from the checkpoint or the cache as it is lies in mapped files. `fp8`: the files of a load with FP8
-/// weights; `coded`: the checkpoint's matrices are FP8, so every one that is not in the cache is decoded;
+/// copied from the checkpoint or the cache as it is lies in mapped files. `files` covers both readers.
+/// `coded`: the checkpoint's matrices are FP8, so every one that is not in the cache is decoded;
 /// `threads`: [`load_threads`](crate::engine::direct_load::packing::load_threads).
 // TODO(rusty-bends-overhaul): every copy of a weight matrix that a load makes in memory is part of a step.
-pub(super) fn host_steps(fp8: Option<&Fp8Files>, coded: bool, drafter: Drafter, threads: usize) -> Vec<crate::hostmem::Stage> {
+pub(super) fn host_steps(files: Option<&Fp8Files>, coded: bool, drafter: Drafter, formats: Formats, threads: usize) -> Vec<crate::hostmem::Stage> {
     let step = |what, scratch| crate::hostmem::Stage { what, keeps: 0, scratch };
     // (every checkpoint has its readout in BF16)
-    let head = drafter.fp8().then(|| (DRAFT_HEAD, VOCAB as u64, u64::from(HIDDEN)));
+    let head = (formats.head_fp8 || drafter.fp8()).then(|| (FP8_HEAD, VOCAB as u64, u64::from(HIDDEN)));
     let layers = || (0..N_LAYERS).flat_map(|l| DENSE.map(|(name, n, k)| (format!("L{l}_{name}"), u64::from(n), u64::from(k))));
-    let cache = fp8.and_then(|f| f.cache.as_deref());
-    let converted = fp8_onescale::conversion(cache, layers().filter(|_| fp8.is_some()), coded);
-    let decoded = layers().filter(|_| fp8.is_none() && coded).map(|(_, n, k)| [2 * n * k, 0]);
+    let cache = files.and_then(|f| f.cache.as_deref());
+    let converted = fp8_onescale::conversion(cache, layers().filter(|_| formats.fp8()), coded);
+    let decoded = layers().filter(|_| !formats.fp8() && coded).map(|(_, n, k)| [2 * n * k, 0]);
     let all = fp8_onescale::conversion(cache, head.into_iter(), false).chain(converted).chain(decoded);
     let mut steps = vec![step("converting and sending weights", in_memory(all, threads))];
     if drafter.present() {
@@ -230,6 +299,10 @@ pub(super) fn load_fp8_files(
     cfg: &crate::engine::EngineConfig,
     spec: &ModelSpec,
 ) -> std::result::Result<Option<Fp8Files>, String> {
+    // TODO(rusty-bends-overhaul): only the trunk needs an activation table. Either FP8 reader can use the cache.
+    if !spec.fp8_weights && (spec.lm_head.is_fp8() || super::engine::drafter_fp8(cfg)) {
+        return Ok(Some(Fp8Files::matrix_cache(cfg)));
+    }
     Fp8Files::of(cfg, spec, "Direct Muse Glimmer: `gaudium --fp8-calibrate --model <dir> --prompt-file <f> --mg-direct <h6>`")
 }
 
@@ -405,6 +478,7 @@ pub(super) fn upload_all_weights(
     store: &SafetensorsStore,
     spec: &ModelSpec,
     fp8: Option<&Fp8Files>,
+    readout: Option<Readout>,
 ) -> Result<Option<i32>> {
     if fp8.is_some() != layout.fp8.is_some() {
         return Err("FP8 weight upload needs the FP8 layout and its activation table".into());
@@ -413,25 +487,9 @@ pub(super) fn upload_all_weights(
     let p = &spec.text_prefix;
     card.load(|link| {
         link.pool(|pool| {
-            upload_shared(pool, store, p, [layout.embed_tokens, layout.lm_head, layout.final_norm, layout.rope_cos, layout.rope_sin])?;
-            let mut draft_lm_kb = None;
-            if layout.draft.present && layout.draft.fp8 {
-                check_stop()?;
-                let lm = require_bf16(store, "lm_head.weight", &[VOCAB as u64, u64::from(HIDDEN)])?;
-                let (w8, kb) = fp8_onescale::load_matrix(
-                    fp8.and_then(|f| f.cache.as_deref()),
-                    DRAFT_HEAD,
-                    VOCAB,
-                    HIDDEN as usize,
-                    || Ok(lm.into()),
-                )?;
-                let (name, dst, raw) = (DRAFT_HEAD, layout.draft.lm_head_fp8, w8.as_bytes().len() as u64);
-                pool.copy(name, dst.subspan(0, raw)?, w8)?;
-                if dst.bytes() > raw {
-                    pool.zeros(name, dst.subspan(raw, dst.bytes() - raw)?)?;
-                }
-                draft_lm_kb = Some(kb);
-            }
+            let draft_lm_kb = upload_shared(pool, store, p,
+                [layout.embed_tokens, layout.lm_head, layout.final_norm, layout.rope_cos, layout.rope_sin],
+                Some(&layout.draft), readout)?;
             for (l, ls) in layout.layers.iter().enumerate().take(N_LAYERS) {
                 let lp = format!("{p}layers.{l}.");
                 let value_scale = layout.cache.values8().then_some(ls.scale);
@@ -969,6 +1027,7 @@ fn upload_lbf16_weights(
     model_dir: &Path,
     spec: &ModelSpec,
     no_cache: bool,
+    readout: Option<Readout>,
 ) -> Result<(Vec<Lbf16LayerWeights>, Option<i32>)> {
     if layout.lbf16.is_none() {
         return Err("LBF16 weight upload needs the LBF16 layout".into());
@@ -998,41 +1057,9 @@ fn upload_lbf16_weights(
 
     let (layers, draft_lm_kb) = card.load(|link| {
         link.pool(|pool| {
-            upload_shared(
-                pool,
-                store,
-                p,
-                [
-                    layout.embed_tokens,
-                    layout.lm_head,
-                    layout.final_norm,
-                    layout.rope_cos,
-                    layout.rope_sin,
-                ],
-            )?;
-            let mut draft_lm_kb = None;
-            if layout.draft.present && layout.draft.fp8 {
-                check_stop()?;
-                let lm = require_bf16(store, "lm_head.weight", &[VOCAB as u64, u64::from(HIDDEN)])?;
-                let (w8, kb) = fp8_onescale::load_matrix(
-                    None,
-                    "draft_lm_head",
-                    VOCAB,
-                    HIDDEN as usize,
-                    || Ok(lm.into()),
-                )?;
-                let (name, dst, raw) = (
-                    "draft_lm_head",
-                    layout.draft.lm_head_fp8,
-                    w8.as_bytes().len() as u64,
-                );
-                pool.copy(name, dst.subspan(0, raw)?, w8)?;
-                if dst.bytes() > raw {
-                    pool.zeros(name, dst.subspan(raw, dst.bytes() - raw)?)?;
-                }
-                draft_lm_kb = Some(kb);
-            }
-
+            let draft_lm_kb = upload_shared(pool, store, p,
+                [layout.embed_tokens, layout.lm_head, layout.final_norm, layout.rope_cos, layout.rope_sin],
+                Some(&layout.draft), readout)?;
             let h = u64::from(HIDDEN);
             let mut layer_handles = Vec::with_capacity(N_LAYERS);
 
@@ -1763,6 +1790,25 @@ pub(super) fn build_embed_nodes(
     ])
 }
 
+/// The cast and the multiplier must describe the same checkpoint and the same projection.
+// TODO(rusty-bends-overhaul): an FP8 input has exactly one byte per hidden value and its own output span.
+pub(super) fn head_norm(
+    launch: impl Fn(Slot, &[Span], &[u32]) -> Result<Operation>,
+    slot: Slot,
+    [res, norm, hidden]: [Span; 3],
+    input: Option<Span>,
+    scale: Option<HeadScale>,
+) -> Result<(Node, Span, f32)> {
+    let eps = super::RMS_EPS.to_bits();
+    let (op, src, mult) = match (scale, input) {
+        (Some(s), Some(dst)) if dst.bytes() * 2 == hidden.bytes() =>
+            (launch(slot, &[res, norm, hidden, dst], &[eps, 0, s.cast.to_bits()])?, dst, s.mult),
+        (None, None) => (launch(slot, &[res, norm, hidden], &[eps, 0])?, hidden, OUT_MULT),
+        _ => return Err("output layer scale and activation layout disagree".into()),
+    };
+    Ok((Node { op, after: vec![] }, src, mult))
+}
+
 pub(super) fn build_readout_nodes(
     b: &DagBinder<'_>,
     bound: &Bound<'_>,
@@ -1771,17 +1817,12 @@ pub(super) fn build_readout_nodes(
     layout: &ModelLayout,
 ) -> Result<Vec<Node>> {
     let sc = &layout.scratch;
-    let n_fn = Node {
-        op: Operation::Tpc(bound.launch(
-            b,
-            slots.rmsnorm_final,
-            &texts.programs[slots.rmsnorm_final].args(&[sc.final_residual(), layout.final_norm, sc.nrm_a])?,
-        )?),
-        after: vec![],
-    };
-    let mut nodes = vec![n_fn];
-    let spans = [sc.nrm_a, layout.lm_head, sc.logits_raw, sc.logits_out];
-    append_head_nodes(&mut nodes, bound.binder(b), &slots.head_cap[0], |n| Dense::bf16_nk(1, HIDDEN, n), spans, [OUT_MULT, SOFTCAP])?;
+    let slot = slots.head_norm8.map_or(slots.rmsnorm_final, |s| s[0]);
+    let (norm, input, mult) = head_norm(bound.binder(b), slot, [sc.final_residual(), layout.final_norm, sc.nrm_a], sc.head_input, slots.head_scale)?;
+    let mut nodes = vec![norm];
+    let spans = [input, layout.lm_head, sc.logits_raw, sc.logits_out];
+    let dense = |n| Dense::proj(sc.head_input.is_some(), 1, HIDDEN, n);
+    append_head_nodes(&mut nodes, bound.binder(b), &slots.head_cap[0], dense, spans, [mult, SOFTCAP])?;
     let list = texts.programs[slots.row_list[0]].args(&[sc.logits_out, sc.list])?;
     nodes.push(Node { op: Operation::Tpc(bound.launch(b, slots.row_list[0], &list)?), after: vec![] });
     Ok(nodes)
@@ -1863,17 +1904,12 @@ pub(super) fn build_block_readout_nodes(
     rows: u32,
 ) -> Result<Vec<Node>> {
     let sc = &layout.block;
-    let n_fn = Node {
-        op: Operation::Tpc(bound.launch(
-            b,
-            slots.rmsnorm_plain_rows,
-            &texts.programs[slots.rmsnorm_plain_rows].args(&[sc.final_residual(), layout.final_norm, sc.nrm_a])?,
-        )?),
-        after: vec![],
-    };
-    let mut nodes = vec![n_fn];
-    let spans = [sc.nrm_a, layout.lm_head, sc.logits_raw, sc.logits_out];
-    append_head_nodes(&mut nodes, bound.binder(b), &slots.head_cap[1], |n| Dense::bf16_nk(rows, HIDDEN, n), spans, [OUT_MULT, SOFTCAP])?;
+    let slot = slots.head_norm8.map_or(slots.rmsnorm_plain_rows, |s| s[1]);
+    let (norm, input, mult) = head_norm(bound.binder(b), slot, [sc.final_residual(), layout.final_norm, sc.nrm_a], sc.head_input, slots.head_scale)?;
+    let mut nodes = vec![norm];
+    let spans = [input, layout.lm_head, sc.logits_raw, sc.logits_out];
+    let dense = |n| Dense::proj(sc.head_input.is_some(), rows, HIDDEN, n);
+    append_head_nodes(&mut nodes, bound.binder(b), &slots.head_cap[1], dense, spans, [mult, SOFTCAP])?;
     let lists = texts.programs[slots.row_list[1]].args(&[sc.logits_out, sc.lists])?;
     nodes.push(Node { op: Operation::Tpc(bound.launch(b, slots.row_list[1], &lists)?), after: vec![] });
     Ok(nodes)
@@ -4393,6 +4429,7 @@ impl ResidentModel {
             super::spec::DraftLogitScale::default(),
             None,
             None,
+            None,
             false,
             false,
             Tapping::none(),
@@ -4424,6 +4461,7 @@ impl ResidentModel {
         for_calibrate: bool,
         draft_scale: super::spec::DraftLogitScale,
         fp8_files: Option<&Fp8Files>,
+        readout: Option<Readout>,
         steer: Option<&SteerPlan>,
         lbf16: bool,
         no_cache: bool,
@@ -4445,6 +4483,7 @@ impl ResidentModel {
             false,
             draft_scale,
             fp8_files,
+            readout,
             steer,
             lbf16,
             no_cache,
@@ -4472,6 +4511,7 @@ impl ResidentModel {
         retain_for_verify: bool,
         draft_scale: super::spec::DraftLogitScale,
         fp8_files: Option<&Fp8Files>,
+        readout: Option<Readout>,
         steer: Option<&SteerPlan>,
         lbf16: bool,
         no_cache: bool,
@@ -4501,6 +4541,10 @@ impl ResidentModel {
 
         let mut texts = Texts::new();
         let mut slots = Slots::load_all(&mut texts, kernels_dir, formats)?;
+        slots.head_scale = readout.as_ref().and_then(|r| r.scale);
+        if slots.head_scale.is_some() != formats.head_fp8 {
+            return Err("missing or unexpected FP8 target head".into());
+        }
         let row_texts = Arc::new(RowPageTexts::load(kernels_dir)?);
         let select_texts = if with_draft {
             Some(SelectTexts::load(kernels_dir)?)
@@ -4618,6 +4662,7 @@ impl ResidentModel {
                     model_dir,
                     spec,
                     no_cache,
+                    readout,
                 )?;
                 let lbf16_ctx = Lbf16Ctx {
                     auth_dec,
@@ -4744,7 +4789,7 @@ impl ResidentModel {
 
                 let t_up = std::time::Instant::now();
                 let draft_lm_kb = if !timing_only {
-                    upload_all_weights(Card { session: &mut session, buffers: &[hbm], lease: tapping.lease, live }, &layout, &files.model, spec, fp8_files)?
+                    upload_all_weights(Card { session: &mut session, buffers: &[hbm], lease: tapping.lease, live }, &layout, &files.model, spec, fp8_files, readout)?
                 } else if drafter.fp8() {
                     Some(6)
                 } else {
@@ -5668,7 +5713,7 @@ mod exact_tests {
     fn the_prompt_and_drafted_block_bind_their_own_cache_widths() {
         use super::super::{catalog, layout::{WeightMode, Numbers}};
         for cache in [Numbers::Bf16, Numbers::Values8, Numbers::Fp8] {
-            let formats = Formats { weights: WeightMode::Lbf16, cache };
+            let formats = Formats { weights: WeightMode::Lbf16, cache, head_fp8: false };
             let m = ModelLayout::build_for_ctx(0x1001_6000_8000_0000, 96 << 30, Drafter::Fp8, formats, None, KV_CHUNK + 1).unwrap();
             let (p, b) = (&m.prefill, &m.block);
             let (ring, full) = (&m.layers[0], &m.layers[3]);
@@ -5767,17 +5812,46 @@ mod exact_tests {
     /// The caps of a readout write the same rows one after the other: the SDK takes the program of one row and that of a block, and
     /// refuses it without the order of the caps or without the leave to write the rows again.
     #[test]
+    fn output_cast_cancels_both_scales_before_the_soft_cap() {
+        for kb in [-8, 0, 6, 10] {
+            let gain = vec![4.0; HIDDEN as usize];
+            let s = HeadScale::new(&gain, kb).unwrap();
+            assert_eq!(s.cast, 0.5);
+            assert_eq!(s.mult * s.cast * 2f32.powi(kb), OUT_MULT);
+        }
+        assert!(HeadScale::new(&[f32::NAN], 0).is_err());
+        assert!(HeadScale::new(&[0.], 0).is_err());
+    }
+
+    #[test]
     fn the_caps_of_a_readout_write_its_rows_in_turn() {
+        for fp8 in [false, true] {
+            check_readout(fp8);
+        }
+    }
+
+    fn check_readout(fp8: bool) {
         use super::super::catalog::{head_caps, row_lists};
         use g2cf_exec::{arena::Arena, kernel::Kernel, packets::dag::Dag, tpc::{Cache, KernelSpec, KERNEL_BYTES}};
         let text = [0u8; 32];
         for ((rows, caps), list) in [1, ROWS].into_iter().zip(head_caps()).zip(row_lists()) {
             let mut hbm = Arena::hbm(0x1001_6000_8000_0000, 4 << 30).unwrap();
             let mut plane = |columns: u32, rows: u32| hbm.persistent(u64::from(columns) * u64::from(rows) * 2, 4096).unwrap();
-            let spans = [plane(HIDDEN, rows), plane(HIDDEN, VOCAB_PAD), plane(VOCAB_PAD, rows), plane(VOCAB_PAD, rows)];
+            let width = if fp8 { HIDDEN / 2 } else { HIDDEN };
+            let spans = [plane(width, rows), plane(width, VOCAB_PAD), plane(VOCAB_PAD, rows), plane(VOCAB_PAD, rows)];
             let lists = plane((direct_row_list::LIST_BYTES / 2) as u32, rows);
             let code = hbm.persistent(KERNEL_BYTES, KERNEL_BYTES).unwrap();
-            let owned = [&spans[..], &[lists, code]].concat();
+            let mut owned = [&spans[..], &[lists, code]].concat();
+            let residual = hbm.persistent(u64::from(rows * HIDDEN * 2), 4096).unwrap();
+            let norm = hbm.persistent(u64::from(HIDDEN * 2), 4096).unwrap();
+            owned.extend([residual, norm]);
+            let hidden = if fp8 {
+                let dst = hbm.persistent(residual.bytes(), 4096).unwrap();
+                owned.push(dst);
+                dst
+            } else {
+                spans[0]
+            };
             // no kernel's text matters for what its launch reads and writes
             let bind = |p: super::super::abi::Program, views: &[Span], scalars: &[u32]| -> Result<Operation> {
                 let kernel = KernelSpec { text_sha384: g2cf_proto::crypto::sha384(&text), ..p.spec }.authenticate(Kernel::binary(&text)?)?;
@@ -5785,12 +5859,22 @@ mod exact_tests {
                 Ok(Operation::Tpc(kernel.launch(&owned, code, &args, scalars, p.sig.space, Cache::Prefetch)?))
             };
             let slots = std::array::from_fn(|j| j);
-            let mut nodes = vec![];
-            let dense = |n| Dense::bf16_nk(rows, HIDDEN, n);
-            append_head_nodes(&mut nodes, |slot, views, scalars| bind(caps[slot], views, scalars), &slots, dense, spans, [OUT_MULT, SOFTCAP]).unwrap();
+            use super::super::{catalog, joint};
+            let program = match (fp8, rows) {
+                (true, ROWS) => catalog::dg_rmsnorm_both_rows(),
+                (true, _) => joint::over(catalog::dg_rmsnorm_both_rows(), rows),
+                (false, ROWS) => catalog::rmsnorm_plain_rows(),
+                (false, _) => catalog::rmsnorm_final_t1(),
+            };
+            let scale = fp8.then(|| HeadScale::new(&vec![4.0; HIDDEN as usize], 6).unwrap());
+            let (first, input, mult) = head_norm(|_, v, s| bind(program, v, s), 0, [residual, norm, hidden], fp8.then_some(spans[0]), scale).unwrap();
+            assert_eq!((input, mult), (spans[0], if fp8 { OUT_MULT / 32.0 } else { OUT_MULT }));
+            let mut nodes = vec![first];
+            let dense = |n| Dense::proj(fp8, rows, HIDDEN, n);
+            append_head_nodes(&mut nodes, |slot, views, scalars| bind(caps[slot], views, scalars), &slots, dense, spans, [mult, SOFTCAP]).unwrap();
             nodes.push(Node { op: bind(list, &[spans[3], lists], list.sig.scalars).unwrap(), after: vec![] });
             let is_cap = |n: &Node| matches!(&n.op, Operation::Tpc(_));
-            let caps: Vec<usize> = (0..nodes.len()).filter(|&i| is_cap(&nodes[i])).take(HEAD_BLOCKS).collect();
+            let caps: Vec<usize> = (1..nodes.len()).filter(|&i| is_cap(&nodes[i])).take(HEAD_BLOCKS).collect();
             assert_eq!(caps.len(), HEAD_BLOCKS);
             let bare = nodes.iter().map(|n| Node { op: n.op.clone(), after: vec![] }).collect();
             assert!(Dag::with_tiled_reuse(bare, &owned, &spans[3..]).is_err(), "caps in no order");
@@ -5862,14 +5946,17 @@ mod exact_tests {
         let threads = 32;
         // (every load has the buffers it sends the target's weights through, also one that converts nothing)
         let send = sending(threads);
-        let of = |fp8: Option<&Fp8Files>, drafter| peak(&host_steps(fp8, false, drafter, threads)).0;
+        let of = |fp8: Option<&Fp8Files>, drafter| peak(&host_steps(fp8, false, drafter, Formats::from(fp8.is_some()), threads)).0;
         let (head, fc) = (VOCAB as u64 * u64::from(HIDDEN), u64::from(HIDDEN) * u64::from(HIDDEN) * 10);
+        for draft in [Drafter::Absent, Drafter::Bf16, Drafter::Fp8] {
+            assert_eq!(peak(&host_steps(None, false, draft, Formats { head_fp8: true, ..Formats::BF16 }, threads)).0, head + send);
+        }
         assert_eq!((head * 2 / MIB, fc * 2 / MIB), (2565, 845)); // 1,282.5 and 422.5 MiB
         // BF16 weights go to the card from the mapped checkpoint
         assert_eq!([of(None, Drafter::Absent), of(None, Drafter::Bf16), of(None, Drafter::Fp8)], [send, send, head + send]);
         // the drafter's own step comes behind them, and is the larger one with few threads
         assert!(fc < send && fc > sending(1));
-        assert_eq!([Drafter::Absent, Drafter::Bf16].map(|d| peak(&host_steps(None, false, d, 1)).0), [sending(1), fc]);
+        assert_eq!([Drafter::Absent, Drafter::Bf16].map(|d| peak(&host_steps(None, false, d, Formats::BF16, 1)).0), [sending(1), fc]);
         let cold = files(Some(dir.clone()));
         // (two matrices at a time beside the pieces under way: there is one readout)
         let under_way = (threads as u64 + 4) * crate::engine::direct_load::UPLOAD_CHUNK as u64;
@@ -5877,7 +5964,7 @@ mod exact_tests {
         assert_eq!([of(Some(&cold), Drafter::Fp8), of(Some(&cold), Drafter::Absent)], [head + dense + under_way + send, 2 * dense + under_way + send]);
         assert_eq!(of(Some(&cold), Drafter::Fp8), of(Some(&files(None)), Drafter::Fp8));
         // an FP8 checkpoint: each matrix is BF16 for a while, and stays that in a BF16 load
-        let coded = |fp8: Option<&Fp8Files>| peak(&host_steps(fp8, true, Drafter::Absent, threads)).0;
+        let coded = |fp8: Option<&Fp8Files>| peak(&host_steps(fp8, true, Drafter::Absent, Formats::from(fp8.is_some()), threads)).0;
         assert_eq!([coded(Some(&cold)), coded(None)], [4 * dense + under_way + send, 4 * dense + under_way + send]);
         // the matrices are those the layout has room for
         let l = ModelLayout::build_mode(0x1001_6000_8000_0000, 256 << 30, true, true).unwrap();
@@ -5889,18 +5976,20 @@ mod exact_tests {
             std::fs::File::create(dir.join(format!("{name}_onescale.w8"))).unwrap().set_len(bytes).unwrap();
             std::fs::write(dir.join(format!("{name}_onescale.scale")), 1f32.to_le_bytes().repeat(n as usize)).unwrap();
         };
-        entry(DRAFT_HEAD, VOCAB as u64, head);
+        entry(FP8_HEAD, VOCAB as u64, head);
+        let head_only = Formats { head_fp8: true, ..Formats::BF16 };
+        assert_eq!(peak(&host_steps(Some(&cold), false, Drafter::Absent, head_only, threads)).0, send);
         for (l, (name, n, k)) in (0..N_LAYERS).flat_map(|l| DENSE.map(|d| (l, d))) {
             entry(&format!("L{l}_{name}"), n.into(), u64::from(n) * u64::from(k));
         }
         assert_eq!([of(Some(&cold), Drafter::Fp8), of(Some(&cold), Drafter::Absent)], [send, send]);
-        assert_eq!(peak(&host_steps(Some(&cold), false, Drafter::Fp8, 1)).0, fc);
+        assert_eq!(peak(&host_steps(Some(&cold), false, Drafter::Fp8, Formats::from(true), 1)).0, fc);
         // codes of another length, or without their scales, are converted again
-        entry(DRAFT_HEAD, VOCAB as u64, head - 1);
+        entry(FP8_HEAD, VOCAB as u64, head - 1);
         assert_eq!(of(Some(&cold), Drafter::Fp8), head + send);
-        entry(DRAFT_HEAD, VOCAB as u64, head);
-        std::fs::remove_file(dir.join(format!("{DRAFT_HEAD}_onescale.scale"))).unwrap();
-        let steps = host_steps(Some(&cold), false, Drafter::Fp8, threads);
+        entry(FP8_HEAD, VOCAB as u64, head);
+        std::fs::remove_file(dir.join(format!("{FP8_HEAD}_onescale.scale"))).unwrap();
+        let steps = host_steps(Some(&cold), false, Drafter::Fp8, Formats::from(true), threads);
         let need = head + send;
         assert_eq!(peak(&steps).0, need);
         std::fs::remove_dir_all(&dir).unwrap();

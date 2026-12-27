@@ -1371,7 +1371,8 @@ pub(super) fn print_tail() {
          \x20                       fp8_143 codes with one power-of-two scale per vocabulary row, read\n\
          \x20                       by an FP8 GEMM: half the matrix's HBM and bytes read per step).\n\
          \x20                       For Qwen3, Qwen3.6 and Qwen3.8 with FP8 weights and untied\n\
-         \x20                       embeddings, on one or several lanes. Any other load is refused\n\
+         \x20                       embeddings, and for Muse Glimmer with BF16, FP8 or LBF16 weights,\n\
+         \x20                       on one or several lanes. Any other load is refused\n\
          \x20                       with the reason. The cast scale of the final-norm rows is derived\n\
          \x20                       from the norm's weight (no calibration). A precision of its own:\n\
          \x20                       its K=0 stream is not the BF16 head's, and it is the reference of\n\

@@ -24,7 +24,7 @@ use super::{
     runtime::{
         attn_prep_vp_nope_args, attn_prep_vp_rope_views, load_fp8_files, load_h6, place_sram,
         prepare_prefill_dags_with, run_prefill_tile, upload_all_weights, upload_layer,
-        upload_shared, zero_spans, PrefillDags, Tapping, ZERO_TILE,
+        upload_shared, zero_spans, head_norm, Readout, PrefillDags, Tapping, ZERO_TILE,
     },
     prompt, spec, taps, Result, ATTN_SCALE, HEAD_DIM, HIDDEN, INTER, KV_CHUNK, KV_DIM, MAX_CHUNKS, MAX_CTX, N_KV_HEADS,
     N_LAYERS, OUT_MULT, POST_NORM_EPS, PREFILL_ROWS, QK_SCALE, Q_DIM, RMS_EPS, ROWS, SLIDING_WINDOW,
@@ -741,6 +741,7 @@ pub(super) struct BatchLayout {
     mlp_up: Span,
     mlp_act: Span,
     mlp_down: Span,
+    head_input: Option<Span>,
     logits_raw: Span,
     logits_out: Span,
     /// The list of the best scores of each lane's row.
@@ -1052,7 +1053,7 @@ impl BatchLayout {
             }
             None => (
                 al.take(vpad * h * 2)?,
-                al.take(vpad * h * 2)?,
+                al.take(vpad * h * if formats.head_fp8 { 1 } else { 2 })?,
                 al.take(h * 2)?,
                 al.take(ctx * dh * 2)?,
                 al.take(ctx * dh * 2)?,
@@ -1157,6 +1158,8 @@ impl BatchLayout {
         let mlp_up = al.take(b * inter * 2)?;
         let mlp_act = al.take(b * inter * 2)?;
         let mlp_down = al.take(b * h * 2)?;
+        // TODO(rusty-bends-overhaul): one FP8 activation per hidden column per lane, BF16 logits in both modes.
+        let head_input = formats.head_fp8.then(|| al.take(b * h)).transpose()?;
         let logits_raw = al.take(b * vpad * 2)?;
         let logits_out = al.take(b * vpad * 2)?;
         let lists = al.take(b * direct_row_list::LIST_BYTES)?;
@@ -1254,6 +1257,7 @@ impl BatchLayout {
             mlp_up,
             mlp_act,
             mlp_down,
+            head_input,
             logits_raw,
             logits_out,
             lists,
@@ -1858,7 +1862,7 @@ impl BatchEngine {
         lanes: u32,
         max_ctx: u32,
     ) -> Result<Self> {
-        Self::open_mode(model_dir, kernels_dir, h6_path, lanes, max_ctx, Formats::BF16, None)
+        Self::open_mode(model_dir, kernels_dir, h6_path, lanes, max_ctx, Formats::BF16, None, None)
     }
 
     pub(super) fn open_mode(
@@ -1869,9 +1873,10 @@ impl BatchEngine {
         max_ctx: u32,
         formats: Formats,
         fp8: Option<&Fp8Files>,
+        readout: Option<Readout>,
     ) -> Result<Self> {
         let load = LaneLoad::text(lanes, max_ctx, formats, LaneKeep::default());
-        Self::open_with_parent(model_dir, &WeightFiles::open(model_dir, [])?, kernels_dir, h6_path, &load, fp8, None, None, Tapping::none(), None, |_| Ok(()), &Ended::default())
+        Self::open_with_parent(model_dir, &WeightFiles::open(model_dir, [])?, kernels_dir, h6_path, &load, fp8, readout, None, None, Tapping::none(), None, |_| Ok(()), &Ended::default())
     }
 
     /// The card with the lanes of `load`, which has room for its encoder ([`Self::open_images`]).
@@ -1887,6 +1892,7 @@ impl BatchEngine {
         h6_path: &Path,
         load: &LaneLoad,
         fp8: Option<&Fp8Files>,
+        readout: Option<Readout>,
         parent: Option<u32>,
         steer: Option<SteerPlan>,
         tapping: Tapping<'_>,
@@ -1902,7 +1908,14 @@ impl BatchEngine {
         let fp8_mode = fp8.is_some();
 
         let mut texts = Texts::new();
-        let progs = batch_programs(lanes, max_ctx);
+        let scale = readout.as_ref().and_then(|r| r.scale);
+        if load.formats.head_fp8 != scale.is_some() {
+            return Err("missing or unexpected FP8 target head".into());
+        }
+        let mut progs = batch_programs(lanes, max_ctx);
+        if scale.is_some() {
+            progs[2] = joint::over(super::catalog::dg_rmsnorm_both_rows(), lanes);
+        }
         let mut slots = [0usize; 12];
         for (i, p) in progs.into_iter().enumerate() {
             slots[i] = texts.load(p, kernels_dir)?;
@@ -1921,6 +1934,7 @@ impl BatchEngine {
         let (single, row_texts) = match attn {
             LaneAttn::Paged { .. } => {
                 let mut single = Slots::load_all(&mut texts, kernels_dir, load.formats)?;
+                single.head_scale = scale;
                 if fp8_mode || load.drafter.fp8() {
                     single.fp8 = Some(Fp8Slots::load_all(&mut texts, kernels_dir)?);
                 }
@@ -2093,24 +2107,15 @@ impl BatchEngine {
         }
 
         let readout_dag = session.prepare_tiled_windows_reusing(&[], |b| {
-            let n_fn = Node {
-                op: Operation::Tpc(bound.launch(
-                    b,
-                    slots[2],
-                    &checked_args(texts.programs[slots[2]], &[layout.final_residual(), layout.final_norm, layout.nrm_a])?,
-                )?),
-                after: vec![],
-            };
+            let (n_fn, input, mult) = head_norm(bound.binder(b), slots[2],
+                [layout.final_residual(), layout.final_norm, layout.nrm_a], layout.head_input, scale)?;
             let n_lm = Node {
-                op: dense_nk_op(false, lanes, HIDDEN, VOCAB_PAD, layout.nrm_a, layout.lm_head, layout.logits_raw)?,
+                op: dense_nk_op(scale.is_some(), lanes, HIDDEN, VOCAB_PAD, input, layout.lm_head, layout.logits_raw)?,
                 after: vec![0],
             };
             let n_cap = Node {
-                op: Operation::Tpc(bound.launch(
-                    b,
-                    slots[10],
-                    &checked_args(texts.programs[slots[10]], &[layout.logits_raw, layout.logits_out])?,
-                )?),
+                op: bound.binder(b)(slots[10], &[layout.logits_raw, layout.logits_out],
+                    &[mult.to_bits(), SOFTCAP_BITS, VOCAB as u32, 0])?,
                 after: vec![1],
             };
             let n_list = Node {
@@ -2170,13 +2175,13 @@ impl BatchEngine {
         let card = Card { session: &mut session, buffers: &[hbm], lease: Some(&owner.lease), live: &owner.live };
         let mut lm_kb = None;
         if let Some(model) = &layout.model {
-            lm_kb = upload_all_weights(card, model, store, &spec, fp8)?;
+            lm_kb = upload_all_weights(card, model, store, &spec, fp8, readout)?;
         } else {
             fp8.inspect(|files| files.label());
             let p = &spec.text_prefix;
             card.load(|link| {
                 link.pool(|pool| {
-                    upload_shared(pool, store, p, [layout.embed_tokens, layout.lm_head, layout.final_norm, layout.rope_cos, layout.rope_sin])?;
+                    upload_shared(pool, store, p, [layout.embed_tokens, layout.lm_head, layout.final_norm, layout.rope_cos, layout.rope_sin], None, readout)?;
                     for (l, ls) in layout.layers.iter().enumerate().take(N_LAYERS) {
                         let scales = match (fp8, ls.scale) {
                             (Some(files), Some(scale)) => Some((files, scale)),
@@ -2603,12 +2608,8 @@ fn report_of(layout: &BatchLayout, fp8: bool, encoder: Option<[u64; 2]>, readers
     mem_report.add(
         crate::verified::HbmCat::CatWeights,
         "target-weights",
-        match (fp8, layout.model.is_some()) {
-            (true, false) => "fp8 dense projections, bf16 embeddings / lm_head / norms",
-            (false, false) => "bf16 weights",
-            (true, true) => "fp8 dense projections, bf16 embeddings / lm_head / norms, RoPE tables",
-            (false, true) => "bf16 weights, RoPE tables",
-        },
+        &format!("{} dense projections, {} lm_head, BF16 embeddings / norms / RoPE tables",
+            if fp8 { "FP8" } else { "BF16" }, if layout.head_input.is_some() { "FP8" } else { "BF16" }),
         layout.weight_bytes,
     );
     let values8 = layout.model.as_ref().is_some_and(|m| m.cache.values8());
@@ -3052,7 +3053,7 @@ impl BatchLaneServer {
         if spec.lbf16_weights {
             return Err(LBF16_BATCH_REFUSAL.into());
         }
-        let fp8 = load_fp8_files(&check_cfg, &spec)?;
+        let files = load_fp8_files(&check_cfg, &spec)?;
         let steer = super::engine::steer_plan_of(&check_cfg)?;
         let kernels_dir = kernels_dir(&cfg.kernels_dir);
         let profile = crate::engine::direct_owner::staged_profile();
@@ -3067,9 +3068,11 @@ impl BatchLaneServer {
         // (an encoder on the host is loaded by then and no longer in what the host has left)
         // TODO(rusty-bends-overhaul): whatever a load of several lanes takes of the host is weighed at once.
         crate::engine::direct_load::host::check(
-            &super::runtime::host_steps(fp8.as_ref(), spec.fp8_quantized, load.drafter, load_threads()),
+            &super::runtime::host_steps(files.as_ref(), spec.fp8_quantized, load.drafter, load.formats, load_threads()),
             vision.as_ref().map(|(vs, _)| LaneImages::stage(&check_cfg, vs)),
         )?;
+        let fp8 = files.as_ref().filter(|_| spec.fp8_weights);
+        let readout = Readout::prepare(&cfg.model_dir, &spec, load.drafter, files.as_ref()).map_err(|e| e.to_string())?;
         let files = WeightFiles::open(&cfg.model_dir, draft_dir.as_deref())?;
         let rest = |engine: &mut BatchEngine| {
             if let Some(vision) = vision {
@@ -3078,7 +3081,7 @@ impl BatchLaneServer {
             engine.bind_taps(&cfg.model_dir)
         };
         let ended = Ended::default();
-        let mut engine = BatchEngine::open_with_parent(&cfg.model_dir, &files, &kernels_dir, h6, &load, fp8.as_ref(), parent, steer, tapping, draft_dir.as_deref(), rest, &ended).map_err(|e| ended.told(e.to_string()))?;
+        let mut engine = BatchEngine::open_with_parent(&cfg.model_dir, &files, &kernels_dir, h6, &load, fp8, readout, parent, steer, tapping, draft_dir.as_deref(), rest, &ended).map_err(|e| ended.told(e.to_string()))?;
         let ledger = engine.hbm_ledger();
         let formats = [direct_files::weights(&check_cfg, spec.fp8_weights), format!("{:?}", load.drafter)];
         let key = prompt::key(&kernels_dir, &cfg.model_dir, draft_dir.as_deref(), &formats, load.formats.cache);
@@ -3229,6 +3232,7 @@ pub fn run_cli(args: &[String]) -> Result<()> {
     let mut prompt_ids_file: Option<PathBuf> = None;
     let mut repeat_prompts = 0usize;
     let mut kv = None;
+    let mut head = crate::engine::lm_head::LmHeadPrecision::Bf16;
     let mut batch = Batch::new("mg", 32, 256);
     batch.kernels = Some(kernels_dir("".as_ref()));
     let mut batch = batch.parse(args, |b, flag, value| {
@@ -3238,6 +3242,9 @@ pub fn run_cli(args: &[String]) -> Result<()> {
             "--out-jsonl" => b.out = Some(value()?.into()),
             "--prompt-ids-file" => prompt_ids_file = Some(value()?.into()),
             "--repeat-prompts" => repeat_prompts = value()?.parse().map_err(|e| format!("bad repeat-prompts: {e}"))?,
+            "--lm-head" => head = crate::engine::lm_head::LmHeadPrecision::parse(&value()?)
+                .filter(|p| !matches!(p, crate::engine::lm_head::LmHeadPrecision::Fp8Amax))
+                .ok_or("--lm-head takes bf16 or fp8")?,
             "--kv-cache" => kv = Some(crate::core::kv_cache::parse_kv_cache(&value()?).ok_or("--kv-cache takes bf16, bf16-fp8 or fp8")?),
             other if b.h6.is_none() && !other.starts_with('-') => b.h6 = Some(other.into()),
             _ => return Err(b.unknown(flag)),
@@ -3248,6 +3255,7 @@ pub fn run_cli(args: &[String]) -> Result<()> {
     let df_args = batch.dfusion.take().unwrap_or_default();
     let (mut cfg, h6_path) = batch.config()?;
     crate::engine::direct_hbm::check_in_process_placement(&cfg)?;
+    cfg.lm_head = head;
     if let Some((dtype, values)) = kv {
         (cfg.kv_dtype, cfg.kv_fp8_values) = (dtype, values);
     }
@@ -3289,10 +3297,12 @@ pub fn run_cli(args: &[String]) -> Result<()> {
         return Err(LBF16_BATCH_REFUSAL.into());
     }
     let formats = super::engine::batch_formats_of(&cfg)?;
-    let fp8 = load_fp8_files(&cfg, &spec)?;
+    let files = load_fp8_files(&cfg, &spec)?;
     let teacher = BatchTeacher::open(df_args, &cfg, Some(tok.clone()))?;
-    crate::engine::direct_load::host::check(&super::runtime::host_steps(fp8.as_ref(), spec.fp8_quantized, Drafter::Absent, load_threads()), [])?;
-    let mut engine = BatchEngine::open_mode(model_dir, kernels_dir, h6_path, lanes, max_ctx, formats, fp8.as_ref())?;
+    crate::engine::direct_load::host::check(&super::runtime::host_steps(files.as_ref(), spec.fp8_quantized, Drafter::Absent, formats, load_threads()), [])?;
+    let fp8 = files.as_ref().filter(|_| spec.fp8_weights);
+    let readout = Readout::prepare(model_dir, &spec, Drafter::Absent, files.as_ref())?;
+    let mut engine = BatchEngine::open_mode(model_dir, kernels_dir, h6_path, lanes, max_ctx, formats, fp8, readout)?;
     let run = (|| -> Result<()> {
         let foreground = teacher.as_ref().map(BatchTeacher::foreground);
         let mut writer = match &batch.out {
@@ -3579,6 +3589,30 @@ mod tests {
                 bf(pr, kv_len), bf(v, HEAD_DIM), bf(ao, HEAD_DIM),
             ).unwrap();
             assert!(g_pv.tile_count() <= 64);
+        }
+    }
+
+    #[test]
+    fn fp8_output_fits_single_paged_and_joint_lane_programs() {
+        for lanes in [1, 2, 16, 32, 64] {
+            for cache in [Numbers::Bf16, Numbers::Values8, Numbers::Fp8] {
+                for fp8 in [false, true] {
+                    let formats = Formats { cache, head_fp8: true, ..Formats::from(fp8) };
+                    let load = LaneLoad::text(lanes, 4096, formats, LaneKeep::default());
+                    let l = load.planned().unwrap();
+                    let a = l.head_input.unwrap();
+                    assert_eq!(a.bytes(), u64::from(lanes * HIDDEN));
+                    let p = joint::over(super::super::catalog::dg_rmsnorm_both_rows(), lanes);
+                    checked_args(p, &[l.final_residual(), l.final_norm, l.nrm_a, a]).unwrap();
+                    dense_nk_op(true, lanes, HIDDEN, VOCAB_PAD, a, l.lm_head, l.logits_raw).unwrap();
+                    if lanes <= MAX_JOINT_LANES {
+                        let d = LaneLoad { drafter: Drafter::Fp8, ..load }.planned().unwrap();
+                        let j = &d.draft.as_ref().unwrap().1;
+                        assert_eq!(j.all.block.head_input.unwrap().bytes(), u64::from(lanes * ROWS * HIDDEN));
+                        assert_eq!(j.all.lm_head, j.all.draft.lm_head);
+                    }
+                }
+            }
         }
     }
 

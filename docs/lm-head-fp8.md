@@ -1,7 +1,7 @@
 # Opt-in FP8 readout matrix (`--lm-head`)
 
-> **What runs it now.** Direct Qwen3-8B, Qwen3.6-35B-A3B and Qwen3.8-27B with FP8 weights, on one lane or several, with
-> or without a drafter: `--lm-head fp8`. The other Direct families refuse it before the card is opened, and
+> **What runs it now.** Direct Qwen3-8B, Qwen3.6-35B-A3B and Qwen3.8-27B with FP8 weights, and Muse Glimmer 30B with
+> BF16, FP8 or LBF16 weights, on one lane or several, with or without a drafter: `--lm-head fp8`. The other Direct families refuse it before the card is opened, and
 > `fp8-amax` is refused by all of them: the two kinds of scales measured the same speed and nearly the same quality.
 > The tables under [Card measurements](#card-measurements) come from the graph engines, which are removed.
 
@@ -13,7 +13,21 @@ engine's FP8 GEMM: half the matrix's HBM and half its bytes per step.
 BF16 remains the default. The default recipes retain their previous fingerprints. The
 [card measurements](#card-measurements) compare the two readouts on the same FP8 trunk.
 
-## What a load runs
+## Muse Glimmer Direct
+
+`--lm-head fp8` works beside BF16, FP8 or LBF16 weights and every `--kv-cache` format. The
+page's model screen offers the same choice. `fp8-amax` and a calibration run with an FP8
+output layer are refused.
+
+One power-of-two scale covers the whole matrix. `--fp8-cache` keeps the codes and the scale
+under the checkpoint's identity. The final norm supplies the bound of the activations, so no
+calibration is needed. The soft cap removes both scales before its nonlinearity. Logits stay
+BF16.
+
+A DFlash2 drafter reads the same matrix when its format matches the output layer's. With
+different formats the card holds both matrices, and the memory plan counts both.
+
+## Graph readouts
 
 | `--lm-head` | Device matrix | Row scales | Readout |
 |---|---|---|---|
@@ -57,7 +71,7 @@ BF16 remains the default. The default recipes retain their previous fingerprints
   Weight error is not token quality: the quality suite on the card decides
   ([Card runs](#card-runs)).
 
-## Which loads may ask for it
+## Which graph loads may ask for it
 
 The decision is the verified `lm_head_plan` (`gaudium/verified/lm_head.bend`); a request that
 cannot run is refused at load with the reason, never run with the BF16 matrix in silence.

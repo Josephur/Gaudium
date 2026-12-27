@@ -968,8 +968,9 @@ pub(super) fn print_operator_reference() {
          \x20                       raw BF16; refused on other routes)\n\
          \x20 --lm-head <id=p>      Readout-matrix (lm_head) precision of model <id>: bf16 (default),\n\
          \x20                       fp8 (opt-in, for an untied model of the Qwen3 family with FP8\n\
-         \x20                       weights: half the matrix's bytes; its K=0 stream is its own\n\
-         \x20                       and the reference of its drafter; see --lm-head under generate)\n\
+         \x20                       weights and for Muse Glimmer with any weights: half the\n\
+         \x20                       matrix's bytes; its K=0 stream is its own and the reference\n\
+         \x20                       of its drafter; see --lm-head under generate)\n\
          \x20 --draft-k <N[,N..]>   DSpine drafts verified per launch (default: 7,15 adaptive)\n\
          \x20                       Requires a served DSpine model. MTP, DFlash2 and assistant\n\
          \x20                       models keep their engine defaults on mixed servers.\n\

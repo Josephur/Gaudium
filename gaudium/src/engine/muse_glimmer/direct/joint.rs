@@ -51,7 +51,7 @@ const TOKENS: u64 = ROWS as u64 * 4;
 /// Program `p` of a drafted block's rows, over `rows` of them. A core takes as many as it must.
 // TODO(rusty-bends-overhaul): the program differs from the block's in the number of rows alone, and takes
 // each once in at most 24 boxes.
-fn over(p: Program, rows: u32) -> Program {
+pub(super) fn over(p: Program, rows: u32) -> Program {
     let scaled = |n: u32| if n == ROWS { rows } else { n };
     let entries = p.sig.ops.iter().zip(p.sig.dims).map(|(&op, dims)| {
         let mut dims = dims.to_vec();
@@ -104,6 +104,9 @@ impl Wide {
         }
         for slot in slots.head_cap[1].iter_mut().chain(slots.ends.block_resnorm()) {
             *slot = of(*slot, rows)?;
+        }
+        if let Some(norm) = &mut slots.head_norm8 {
+            norm[1] = of(norm[1], rows)?;
         }
         if let Some(f) = &mut slots.fp8 {
             for slot in [&mut f.norm_in_rows, &mut f.swiglu_rows, &mut f.dg_rmsnorm_both].into_iter().chain(f.ends.block_resnorm()) {

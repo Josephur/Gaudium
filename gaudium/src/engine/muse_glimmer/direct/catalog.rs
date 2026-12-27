@@ -1389,7 +1389,7 @@ pub(super) struct Fp8Slots {
     pub(super) ends: Ends,
     /// Of each block of the MLP's columns.
     pub(super) pf_swiglu: [Slot; PF_MLP_BLOCKS],
-    /// FP8 producers for the DFlash2 drafter (`o_proj`, MLP, and drafter-only `lm_head`).
+    /// FP8 producers for the DFlash2 drafter (`o_proj`, MLP, and drafter `lm_head`).
     pub(super) dg_rmsnorm_both: Slot,
     pub(super) dg_conv_in: Slot,
     pub(super) dg_ungroup: Slot,
@@ -1442,6 +1442,8 @@ pub(super) struct Slots {
     pub(super) embed: Slot,
     pub(super) rmsnorm_layer: Slot,
     pub(super) rmsnorm_final: Slot,
+    pub(super) head_scale: Option<super::runtime::HeadScale>,
+    pub(super) head_norm8: Option<[Slot; 2]>,
     pub(super) post_norm_add: Slot,
     pub(super) attn_prep_rope: Slot,
     pub(super) attn_prep_nope: Slot,
@@ -1545,6 +1547,13 @@ impl Slots {
             embed: texts.load(embed_t1(), dir)?,
             rmsnorm_layer: texts.load(rmsnorm_layer_t1(), dir)?,
             rmsnorm_final: texts.load(rmsnorm_final_t1(), dir)?,
+            head_scale: None,
+            head_norm8: if formats.head_fp8 {
+                let norm = dg_rmsnorm_both_rows();
+                Some([texts.load(super::joint::over(norm, 1), dir)?, texts.load(norm, dir)?])
+            } else {
+                None
+            },
             post_norm_add: texts.load(post_norm_add_t1(), dir)?,
             attn_prep_rope: texts.load(attn_prep_rope_t1(), dir)?,
             attn_prep_nope: texts.load(attn_prep_nope_t1(), dir)?,

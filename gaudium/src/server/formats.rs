@@ -669,7 +669,7 @@ fn own_mtp(cfg: &ServerConfig, id: &str, spec: &ModelSpec) -> Result<bool, Strin
 fn unbuilt(shape: &Shape, own_mtp: bool, kind: Option<Kind>, c: &Choice) -> Option<Support> {
     let drafter = kind.map(|k| table::drafter(shape, k, own_mtp));
     let draft = kind.zip(c.draft_fp8).and_then(|(k, fp8)| table::draft_format(shape, k, fp8, c.weights));
-    let head = c.head_fp8.then(|| table::fp8_head(shape));
+    let head = c.head_fp8.then(|| table::fp8_head(shape, c.weights));
     [Some(table::weights(shape, c.weights)), Some(table::cache(shape, c.cache, c.weights)), drafter, draft, head]
         .into_iter().flatten().find(|s| *s != Support::Built)
 }
@@ -750,9 +750,9 @@ impl Screen<'_> {
         refused.unwrap_or_else(|| State::NotPossible("Nothing here can be combined with it.".into()))
     }
 
-    /// Whether the output layer stays FP8 beside weights in `w`: it goes with FP8 layers only.
+    /// Whether the output layer stays FP8 beside weights in `w`: some families run it beside FP8 layers only.
     fn head_beside(&self, w: Weights) -> bool {
-        self.choice.head_fp8 && w == Weights::Fp8
+        self.choice.head_fp8 && table::fp8_head(&self.shape, w) == Support::Built
     }
 
     /// The formats a load with these weights and this drafter has unasked.
@@ -1053,8 +1053,9 @@ pub(super) fn matching(cfg: &ServerConfig, id: &str, now: Option<&Choice>, needs
         _ => vec![now.draft_fp8.or(Some(false)), Some(false), Some(true)],
     };
     formats.dedup();
+    let head_beside = now.head_fp8 && shape_of(cfg, id).is_ok_and(|(_, shape)| table::fp8_head(&shape, weights) == Support::Built);
     caches.iter().flat_map(|&cache| formats.iter().map(move |&draft_fp8| (cache, draft_fp8)))
-        .map(|(cache, draft_fp8)| Choice { head_fp8: now.head_fp8 && weights == Weights::Fp8, weights, cache, drafter: drafter.clone(), draft_fp8 })
+        .map(|(cache, draft_fp8)| Choice { head_fp8: head_beside, weights, cache, drafter: drafter.clone(), draft_fp8 })
         .find_map(|c| {
             let entry = entry_of(&names, &c).unwrap_or_else(|| id.into());
             crate::engine::quietly(|| admit(cfg, &entry, &c, None)).ok().map(|_| (entry, c))

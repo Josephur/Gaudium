@@ -441,7 +441,7 @@ mod tests {
             let (radar, probe) = (plan.radar_unit().unwrap(), plan.probe_unit().unwrap());
             assert_eq!((radar, probe), (39, 48));
             assert_eq!(retain(&plan), Retain::all(Some(39)));
-            let formats = super::super::layout::Formats { cache, weights: WeightMode::Lbf16 };
+            let formats = super::super::layout::Formats { cache, weights: WeightMode::Lbf16, head_fp8: false };
             let layout = ModelLayout::build_for_ctx(base, 256 << 30, Drafter::Absent, formats, Some(retain(&plan)), max_ctx as u32).unwrap();
             let (query_row, hidden_row) = plan.row_bytes();
             for width in [1, ROWS] {

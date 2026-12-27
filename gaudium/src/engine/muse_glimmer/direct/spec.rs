@@ -172,7 +172,7 @@ impl<'a, 'b, 'k> Emit<'a, 'b, 'k> {
 /// `ka + kb <= 10` so BF16 MME outputs never overflow.
 // TODO(rusty-bends-overhaul): every drafter FP8 output factor `2^(ka + kb)` is cancelled
 // bit-exactly by power-of-two scaling in `dl.scale`, `conv_base_out`+out-half `conv_proj`,
-// or the head's caps (`append_head_nodes`), leaving the target BF16 `lm_head` untouched.
+// or the head's caps (`append_head_nodes`), leaving the target readout untouched.
 const DRAFT_KA_AO: i32 = 1;
 const DRAFT_KA_MLP: i32 = 1;
 const DRAFT_KA_ACT: i32 = 0;
@@ -296,10 +296,10 @@ fn end_nodes(e: &mut Emit<'_, '_, '_>, select: &SelectKernels<'_>, v: &DraftView
         let cs = 2f32.powi(DRAFT_KA_LM).to_bits();
         let views = [final_stream, d.final_norm, d.final_hidden, d.final_hidden_fp8];
         e.scaled(f8.dg_rmsnorm_both, &views, &[super::RMS_EPS.to_bits(), 0, cs])?;
-        (true, d.final_hidden_fp8, d.lm_head_fp8, head.scale.mult * 2f32.powi(-(DRAFT_KA_LM + kb_lm)))
+        (true, d.final_hidden_fp8, d.lm_head, head.scale.mult * 2f32.powi(-(DRAFT_KA_LM + kb_lm)))
     } else {
         e.tpc(wide.rmsnorm_plain_rows, &[final_stream, d.final_norm, d.final_hidden])?;
-        (false, d.final_hidden, v.all.lm_head, head.scale.mult)
+        (false, d.final_hidden, d.lm_head, head.scale.mult)
     };
     let dense = |n| if fp8 { Dense::draft_fp8_nk(rows, HIDDEN, n) } else { Dense::draft_nk(rows, HIDDEN, n) };
     // (the order of the readout's caps is stated from its own first operation on)

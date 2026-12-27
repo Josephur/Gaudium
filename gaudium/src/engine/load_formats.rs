@@ -245,13 +245,15 @@ pub fn cache(shape: &Shape, format: Cache, weights: Weights) -> Support {
     }
 }
 
-/// The output layer in FP8 (`--lm-head fp8`).
+/// The output layer in FP8 (`--lm-head fp8`) beside `weights` of the same load.
 // TODO(rusty-bends-overhaul): as above.
-pub fn fp8_head(shape: &Shape) -> Support {
+pub fn fp8_head(shape: &Shape, weights: Weights) -> Support {
     use ModelFamily::*;
     match shape.family {
         _ if shape.embeds => Never("An embedding model has no output layer for predicting tokens."),
-        Qwen3 | Qwen35Dense | Qwen35Moe => Built,
+        MuseGlimmer => Built,
+        Qwen3 | Qwen35Dense | Qwen35Moe if weights == Weights::Fp8 => Built,
+        Qwen3 | Qwen35Dense | Qwen35Moe => NotYet(ALL_FORMATS, "Here the output layer runs in FP8 beside FP8 weights only so far."),
         _ => NotYet(ALL_FORMATS, "The output layer of this model does not run in FP8 yet."),
     }
 }
@@ -590,7 +592,7 @@ mod tests {
                 all.extend(Cache::ALL.iter().flat_map(|&c| Weights::ALL.map(|w| cache(&shape, c, w))));
                 all.extend(Kind::ALL.iter().flat_map(|&k| [drafter(&shape, k, false), drafter(&shape, k, true)]));
                 all.extend(Kind::ALL.iter().flat_map(|&k| [false, true].into_iter().flat_map(move |fp8| Weights::ALL.map(|w| draft_format(&shape, k, fp8, w)))).flatten());
-                all.push(fp8_head(&shape));
+                all.extend(Weights::ALL.map(|w| fp8_head(&shape, w)));
                 for answer in all {
                     if let NotYet(_, why) | Never(why) = answer {
                         assert!(why.ends_with('.') && why.len() < 90 && !why.contains("--"), "{why}");
