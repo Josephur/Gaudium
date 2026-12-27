@@ -23,6 +23,14 @@ Before optimizing, capture or cite the target step breakdown. Include ms/step, M
 
 Investigate routed MoE traffic, wide speculation, concurrent serving, prefill and launch or SRAM bottlenecks where the data warrants it. SynapseAI, stock firmware and historical shape or precision caps can be replaced when justified. Preserve authentication and bounds checks. Keep optimizations only after a measured speed, fidelity, concurrency or memory win. Remove losing experiments and record the result. Use §5 for the scorecard.
 
+### Finish promising optimizations before rotating
+
+The agent who finds a promising gain owns it through integration and validation. The orchestrator must keep the work open until it reaches a documented decision. A simulator win, isolated patch or passing host test is an intermediate result. If responsibility changes, name the next owner and confirm they accepted the remaining work before rotating.
+
+- Wire the candidate into the real execution path. Test selection, correctness and fallback on unsupported shapes and formats. Run §4 and verify the intended code actually runs on the card.
+- Compare against the baseline under matched conditions per §5. Report end-to-end results separately from kernel timings. For a confirmed gain, finish the shared implementation and submit it for review with evidence under §9. For a loss or failed correctness check, fix and retest or remove the candidate and record why it was rejected.
+- If blocked, record the exact blocker, reproducible artifacts, remaining tests, owner and next action. Resume when unblocked. Report the work as incomplete until resolved, unless the maintainer explicitly closes it.
+
 ## 2. Hardware evidence
 
 For Gaudi 2 hardware questions, consult **both Gaudi Grimoire MCP and web search** before concluding. Cite sources and label evidence A (card measurement), B (vendor source, headers or docs), C (binary analysis) or D (inference). Verify geometry, registers, numeric behavior, memory limits, DMA, synchronization and ARC details against evidence. Only card measurements establish performance gains.
