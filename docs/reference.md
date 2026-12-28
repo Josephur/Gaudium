@@ -2041,7 +2041,7 @@ Generate options:
                         independent SRAM weight fills ahead of their products.
                         Use bf16-burst with joined pure BF16 or all three LBF16
                         groups to issue ready matrix siblings together while
-                        preserving SRAM fill order,
+                        preserving SRAM fill order, also in the MTP programs,
                         GAUDIUM_NEMO_DAG_SCHED=default|large-gemm-first|chain-time|chained-priority
                                                |polish-burst|chain-polish-burst|feed-polish-burst|polish-short-cover
                                                |polish-v2-gentle|chain-polish-v2|feed-polish-v2
@@ -2052,7 +2052,9 @@ Generate options:
                         tiles up to 1024 rows, or polish-burst if chaining is
                         off or cannot fit. Set GAUDIUM_NEMO_DAG_SCHED=default
                         to disable both automatic choices.
-                        Other modes need V2 and the decode cache.
+                        Other modes need V2 and the decode cache. Joined pure BF16
+                        on one card with neither order set uses bf16-burst for
+                        writing and MTP.
                         large-gemm-first prioritizes large writing-step products after the
                         selected stage order. polish-burst replaces the writing and cached MTP
                         orders with a schedule that groups ready work with shared inputs.
@@ -2101,9 +2103,10 @@ Generate options:
                         GAUDIUM_NEMO_BF16_JOIN=0|1 to put the BF16 experts of writing
                         steps of up to eight rows into one stage program, with
                         the same BF16 arithmetic. Automatic on compatible pure BF16
-                        loads with reports firmware, one lane on one card, no drafter,
-                        cached decode, no order override and tiles up to 1024 rows.
-                        Set 0 for separate programs. V2 or a drafter excludes join=1.
+                        loads with reports firmware, one lane on one card, with or
+                        without a drafter, cached decode, no order override and tiles
+                        up to 1024 rows. Set 0 for separate programs. V2 excludes
+                        join=1, and with a drafter it needs one card and one lane.
                         GAUDIUM_NEMO_V2_OVERLAP=0|1 to run part of the activation of the
                         V2 experts of prompt pieces of more than 64 rows next to their
                         products, in fewer programs (default 0; same tokens; needs V2
@@ -2123,8 +2126,10 @@ Generate options:
                         raw banks in turn, QKV/indexer overlap, one pass over 64K keys for
                         prompt pieces; the score rounding stays the same), default 0,
                         GAUDIUM_NEMO_PREFILL_MASK_TAIL=0|1 to run a partial prompt in one
-                        padded wide tile with masked state and cache writes (default 0,
-                        overrides PREFILL_BUCKETS, uses reading steps for up to 16 rows),
+                        padded wide tile with masked state and cache writes (default on
+                        for one card, one lane and 1,024-row tiles with V2 FP8 experts
+                        outside the exact tile path, otherwise off. When enabled it
+                        overrides PREFILL_BUCKETS and reads up to 16 rows as steps),
                         GAUDIUM_NEMO_PREFILL_BUCKETS=0|1 to split non-1,024 prompt tails into
                         canonical cached tile widths (512..=1) and prewarm them under
                         GAUDIUM_NEMO_PREWARM=1, default 0,

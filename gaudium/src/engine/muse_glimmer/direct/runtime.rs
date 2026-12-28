@@ -4523,7 +4523,7 @@ impl ResidentModel {
         let arcs = VerifiedArcs::default();
         let session = match (tapping.profile, tapping.lease) {
             (Some(root), Some(lease)) => {
-                stock::open(root, config.hbm_bytes, &[stock::whole_arena()?], lease, &arcs)?
+                stock::open(root, config.hbm_bytes, &[stock::whole_arena(false)?], lease, &arcs)?
             }
             (Some(_), None) => return Err("a Direct NIC profile needs the owner's lease".into()),
             (None, _) => crate::engine::direct_hbm::on_its_card(DagSession::open_stock_sram(config)?)?,

@@ -734,7 +734,7 @@ pub(super) fn print_tail() {
          \x20                       independent SRAM weight fills ahead of their products.\n\
          \x20                       Use bf16-burst with joined pure BF16 or all three LBF16\n\
          \x20                       groups to issue ready matrix siblings together while\n\
-         \x20                       preserving SRAM fill order,\n\
+         \x20                       preserving SRAM fill order, also in the MTP programs,\n\
          \x20                       GAUDIUM_NEMO_DAG_SCHED=default|large-gemm-first|chain-time|chained-priority\n\
          \x20                                              |polish-burst|chain-polish-burst|feed-polish-burst|polish-short-cover\n\
          \x20                                              |polish-v2-gentle|chain-polish-v2|feed-polish-v2\n\
@@ -745,7 +745,9 @@ pub(super) fn print_tail() {
          \x20                       tiles up to 1024 rows, or polish-burst if chaining is\n\
          \x20                       off or cannot fit. Set GAUDIUM_NEMO_DAG_SCHED=default\n\
          \x20                       to disable both automatic choices.\n\
-         \x20                       Other modes need V2 and the decode cache.\n\
+         \x20                       Other modes need V2 and the decode cache. Joined pure BF16\n\
+         \x20                       on one card with neither order set uses bf16-burst for\n\
+         \x20                       writing and MTP.\n\
          \x20                       large-gemm-first prioritizes large writing-step products after the\n\
          \x20                       selected stage order. polish-burst replaces the writing and cached MTP\n\
          \x20                       orders with a schedule that groups ready work with shared inputs.\n\
@@ -794,9 +796,10 @@ pub(super) fn print_tail() {
          \x20                       GAUDIUM_NEMO_BF16_JOIN=0|1 to put the BF16 experts of writing\n\
          \x20                       steps of up to eight rows into one stage program, with\n\
          \x20                       the same BF16 arithmetic. Automatic on compatible pure BF16\n\
-         \x20                       loads with reports firmware, one lane on one card, no drafter,\n\
-         \x20                       cached decode, no order override and tiles up to 1024 rows.\n\
-         \x20                       Set 0 for separate programs. V2 or a drafter excludes join=1.\n\
+         \x20                       loads with reports firmware, one lane on one card, with or\n\
+         \x20                       without a drafter, cached decode, no order override and tiles\n\
+         \x20                       up to 1024 rows. Set 0 for separate programs. V2 excludes\n\
+         \x20                       join=1, and with a drafter it needs one card and one lane.\n\
          \x20                       GAUDIUM_NEMO_V2_OVERLAP=0|1 to run part of the activation of the\n\
          \x20                       V2 experts of prompt pieces of more than 64 rows next to their\n\
          \x20                       products, in fewer programs (default 0; same tokens; needs V2\n\
@@ -816,8 +819,10 @@ pub(super) fn print_tail() {
          \x20                       raw banks in turn, QKV/indexer overlap, one pass over 64K keys for\n\
          \x20                       prompt pieces; the score rounding stays the same), default 0,\n\
          \x20                       GAUDIUM_NEMO_PREFILL_MASK_TAIL=0|1 to run a partial prompt in one\n\
-         \x20                       padded wide tile with masked state and cache writes (default 0,\n\
-         \x20                       overrides PREFILL_BUCKETS, uses reading steps for up to 16 rows),\n\
+         \x20                       padded wide tile with masked state and cache writes (default on\n\
+         \x20                       for one card, one lane and 1,024-row tiles with V2 FP8 experts\n\
+         \x20                       outside the exact tile path, otherwise off. When enabled it\n\
+         \x20                       overrides PREFILL_BUCKETS and reads up to 16 rows as steps),\n\
          \x20                       GAUDIUM_NEMO_PREFILL_BUCKETS=0|1 to split non-1,024 prompt tails into\n\
          \x20                       canonical cached tile widths (512..=1) and prewarm them under\n\
          \x20                       GAUDIUM_NEMO_PREWARM=1, default 0,\n\

@@ -85,7 +85,8 @@ impl DirectStageBackend {
             validate_dsa_contig_kv_config(want_dsa_contig_kv, arena.lane_state.mtp_kv_format)?;
         }
         let raw_join = std::env::var_os(BF16_JOIN_ENV);
-        let mut bf16_join = formats.bf16_join(raw_join.as_ref().map(|v| v.to_string_lossy()).as_deref(), false, arena.mtp.is_some())?;
+        let drafting = arena.mtp.is_some().then_some((arena.world_size, arena.lanes));
+        let mut bf16_join = formats.bf16_join(raw_join.as_ref().map(|v| v.to_string_lossy()).as_deref(), false, drafting)?;
         schedule.validate(want_v2_moe, prefill_chain)?;
         if schedule.chains() {
             crate::engine::nemochonk::cards::placement::check_chain_scratch(&spec, &arena)?;
@@ -96,7 +97,7 @@ impl DirectStageBackend {
             .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         let stage_order = StageOrder::resolve(stage_order.as_ref().map(|v| v.to_string_lossy()).as_deref(), bf16_join, &formats)?;
         check_v2_overlap(want_v2_moe)?;
-        let mut prefill_options = PrefillOptions::from_env()?;
+        let mut prefill_options = PrefillOptions::for_load(arena.world_size, arena.lanes, arena.border_rows, &formats)?;
         let prefill_buckets = prefill_buckets_from_env()? || prefill_options.mask_tail;
         let h6 = Coefficients::verify(H6_VERSION, h6_bytes)
             .map_err(|e| format!("verify H6 ({} B): {e}", h6_bytes.len()))?;
@@ -136,7 +137,7 @@ impl DirectStageBackend {
         }
         formats.require_v2(arena.rank, expert_blocks, use_compact_reports)?;
         let auto_join = raw_join.is_none() && arena.world_size == 1
-            && formats.bf16_join(None, automatic, arena.mtp.is_some())?;
+            && formats.bf16_join(None, automatic, drafting)?;
         if bf16_join || auto_join {
             if !use_compact_reports {
                 return Err(format!("{BF16_JOIN_ENV}=1: stage {} has no routed experts to replace on this firmware", arena.rank));
@@ -151,6 +152,8 @@ impl DirectStageBackend {
                 Err(reason) => return Err(reason),
             }
         }
+        // The burst order of joined BF16 was measured on one card only.
+        let stage_order = stage_order.or_automatic(bf16_join, automatic && arena.world_size == 1, &formats);
         if auto_join || default_order != Schedule::Default {
             eprintln!("[stage {}] automatic schedule={default_order:?} prefill-chain={prefill_chain} bf16-join={bf16_join}", arena.rank);
         }

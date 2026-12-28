@@ -476,14 +476,14 @@ fn joined_experts_make_a_flash_step_four_programs_in_every_format_of_a_load() {
     let resolve = |vars| StageFormats::resolve(&spec, vars).unwrap();
     let dense = Some("fp8");
     let all_fp8 = FormatVars { fp8: Some("1"), dense, ..FormatVars::default() };
-    assert!(resolve(all_fp8).bf16_join(Some("1"), false, false).is_err());
+    assert!(resolve(all_fp8).bf16_join(Some("1"), false, None).is_err());
     for (vars, fp8_caches) in [
         (FormatVars::default(), false),
         (FormatVars { dense, ..FormatVars::default() }, true),
         (FormatVars { moe_v2: Some("0"), ..all_fp8 }, true),
     ] {
         let formats = resolve(vars);
-        assert_eq!(formats.bf16_join(Some("1"), false, false), Ok(true), "{vars:?}");
+        assert_eq!(formats.bf16_join(Some("1"), false, None), Ok(true), "{vars:?}");
         check_flash_steps(8, FlashCheck::Joined { fp8_caches }, &formats);
     }
 }
@@ -1614,6 +1614,7 @@ fn fused_fp8_wres_wiring_eliminates_unfused_boundaries_on_nano_and_flash() {
                 launcher.reset();
                 let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
                 let pkey = PrefillProgramKey {
+                    full_only: false,
                     lane: 0,
                     sub_rows: 1024,
                     border_row_offset: 0,
@@ -2537,6 +2538,7 @@ fn bf16_burst_requires_joined_exact_storage_before_open() {
         assert_eq!(order.of_program(ExpertClass::Reading, true), StageOrder::Listed);
         assert_eq!(order.of_program(ExpertClass::Writing, false), StageOrder::Listed);
         assert_eq!(StageOrder::resolve(None, true, &valid), Ok(StageOrder::Listed));
+        assert_eq!(order.for_mtp(), order);
     }
     for invalid in [
         StageFormats { v2_experts: true, ..pure },
@@ -2548,5 +2550,12 @@ fn bf16_burst_requires_joined_exact_storage_before_open() {
         StageFormats { lbf16_trunk: false, ..packed },
     ] {
         assert!(resolve(true, invalid).is_err());
+        assert_eq!(StageOrder::Listed.or_automatic(true, true, &invalid), StageOrder::Listed);
     }
+    // Without a setting: joined pure BF16 only, and never over an order that was asked for.
+    assert_eq!(StageOrder::Listed.or_automatic(true, true, &pure), StageOrder::Bf16Burst);
+    assert_eq!(StageOrder::Listed.or_automatic(true, true, &packed), StageOrder::Listed);
+    assert_eq!(StageOrder::Listed.or_automatic(false, true, &pure), StageOrder::Listed);
+    assert_eq!(StageOrder::Listed.or_automatic(true, false, &pure), StageOrder::Listed);
+    assert_eq!(StageOrder::PolishBurst.or_automatic(true, true, &pure), StageOrder::PolishBurst);
 }

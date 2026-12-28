@@ -240,7 +240,7 @@ pub(crate) const DEFS: [TableKernel; 41] = [
     ),
     def(
         "mxfp4_deq_sel_gaudi2.o",
-        pin("52952e6d97d3b42faf5ba52d76b6bfbbd02852399aecf3069a2bdef58776becb6b5894252de0e761c48bb28fa071a633"),
+        pin("37208e0128eeac60f4bd03133922a0db1dae7c5ae4d718542c049ede9743526f7d913df70f5312b182826e55b6cc9d7e"),
         &[Input(U8), Input(U8), Input(U8), Input(I32), Output(Bf16)],
         1,
         validate_deq::<4, 0>,
@@ -275,7 +275,7 @@ pub(crate) const DEFS: [TableKernel; 41] = [
     ),
     def(
         "nc_relu2_gaudi2.o",
-        pin("f2b9c42d9f0cf1d9c41a08c751a9e6d23987c258616c245dc378c6c701bc6f99db1132c26156dd240855e83f96302e0d"),
+        pin("ef9e29ba42f53ff85857e9f25710e120978e102e92584436d7bb42d1e9c6887e95b2562b99bc9585ffff81e39d646753"),
         &[Input(Bf16), Output(Bf16)],
         1,
         validate_nc_relu2,

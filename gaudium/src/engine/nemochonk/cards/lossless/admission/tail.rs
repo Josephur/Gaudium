@@ -46,6 +46,7 @@ pub(super) fn check_transitions(
                 let bytes = if wide {
                     slots.fill(0); // EDMA moves the active slot before each aligned wide segment.
                     let key = PrefillProgramKey {
+                        full_only: false,
                         lane: 0,
                         sub_rows: rows,
                         border_row_offset: offset,

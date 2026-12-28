@@ -183,7 +183,7 @@ pub(in crate::engine::nemochonk::cards) fn compile_cached_prefill_program(
     options: PrefillOptions,
     order: StageOrder,
     donor: Option<&PrefillDonor>,
-) -> Result<CachedPrefillProgram, String> {
+) -> Result<Option<CachedPrefillProgram>, String> {
     // (a load with FP8 products keeps the programs, orders and chains of its own prompt tiles)
     if !arena.formats.checked_tiles(arena.border_rows)
         || (!arena.formats.lbf16_trunk && !waves::eligible(key.sub_rows) && order == StageOrder::Listed)
@@ -271,7 +271,7 @@ pub(in crate::engine::nemochonk::cards) fn compile_cached_prefill_program(
             }
         }
     }
-    Ok(CachedPrefillProgram::alone(probe, key, dags))
+    Ok(Some(CachedPrefillProgram::alone(probe, key, dags)))
 }
 
 impl Packed {

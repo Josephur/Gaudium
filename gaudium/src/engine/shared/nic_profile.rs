@@ -211,6 +211,11 @@ pub(crate) fn check_worker_reports(root: &Path) -> Result<()> {
     Profile::from_dir(root)?.check_reports(root)
 }
 
+/// Whether the profile at `root` is a [`Wide`] copy.
+pub(crate) fn is_wide(root: &Path) -> Result<bool> {
+    Ok(Profile::from_dir(root)?.plan.wide_shared())
+}
+
 const WIDE_PREFIX: &str = "gaudium-wide-";
 const WIDE_LOCK: &str = ".lock";
 const WIDE_PROFILE_SUBDIR: &str = "profile";

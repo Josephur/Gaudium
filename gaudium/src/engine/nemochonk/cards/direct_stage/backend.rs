@@ -587,7 +587,7 @@ impl CardStageBackend for DirectStageBackend {
             .ok_or_else(|| "DirectStageBackend already closed".to_string())?;
         let _ = make_all_caches_room(
             live,
-            MIN_FREE_CMD_PAGES_FOR_COMPILE,
+            ReclaimMode::Incremental(MIN_FREE_CMD_PAGES_FOR_COMPILE),
             self.arena.rank,
             "vision",
             self.profile_enabled,

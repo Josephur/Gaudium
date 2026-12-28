@@ -6,7 +6,7 @@ use super::qwen4::direct::device::{Exclusive, Lease};
 use super::{fp8_graph::WeightPrecision, mem_report::MemReport, EngineConfig, LaneView};
 use crate::{live_report::LiveReporter, signals::LoadStop};
 use g2cf_exec::{
-    runtime::dag::{DagConfig, MAX_COMPACT_SHARED_BYTES, MAX_COMPACT_WIDE_SHARED_BYTES, MAX_STOCK_SHARED_BYTES},
+    runtime::dag::{DagConfig, MAX_COMPACT_SHARED_BYTES, MAX_COMPACT_WIDE_SHARED_BYTES, MAX_STOCK_SHARED_BYTES, MAX_STOCK_WIDE_SHARED_BYTES},
     tpc::H6_BYTES,
 };
 use std::path::{Path, PathBuf};
@@ -120,9 +120,66 @@ fn stock_dag(bytes: u64) -> Result<DagConfig, String> {
 // TODO(rusty-bends-overhaul): a configuration is returned only after check_free passed for
 // everything stock_total charges.
 pub(super) fn stock_config(bytes: u64) -> Result<DagConfig, String> {
-    let config = stock_dag(bytes)?;
-    super::direct_hbm::check_free(stock_total(bytes)?)?;
+    stock_config_with(bytes, 0)
+}
+
+/// As [`stock_config`], for a session with `more` bytes for commands beyond the common ones, which it
+/// has only on a wide profile.
+pub(super) fn stock_config_with(bytes: u64, more: u64) -> Result<DagConfig, String> {
+    let config = DagConfig { shared_bytes: MAX_STOCK_SHARED_BYTES + more, ..stock_dag(bytes)? };
+    let config = if more > 0 { config.validate_wide() } else { config.validate() }.map_err(|e| e.to_string())?;
+    super::direct_hbm::check_free(stock_total(bytes)?.checked_add(more).ok_or("Direct HBM reservation overflow")?)?;
     Ok(config)
+}
+
+// A session has the same room for commands beyond the common 128 MiB whichever matrix image it opens.
+const _: () = assert!(MAX_STOCK_WIDE_SHARED_BYTES - MAX_STOCK_SHARED_BYTES == CommandArea::WIDE);
+
+/// Whether a card of `card` bytes holds a finished plan of `total` bytes with [`CommandArea::WIDE`] beside it.
+/// A card of unknown size counts as too small.
+pub(crate) fn holds_more_commands(total: u64, card: Option<u64>) -> bool {
+    card.zip(total.checked_add(CommandArea::WIDE)).is_some_and(|(card, need)| need <= card)
+}
+
+/// The bytes for commands beyond the common ones that a load of one lane whose finished plan is `total`
+/// bytes takes: [`CommandArea::WIDE`] where its programs need them (`short`) and the card holds that plan
+/// with them, so nothing else of the load gives way, and none otherwise.
+// TODO(rusty-bends-overhaul): a load that fits without the larger area is never refused, nor made
+// smaller, for it.
+pub(crate) fn more_commands(short: bool, total: u64, card: Option<u64>) -> u64 {
+    let plan = || match CommandArea::chosen() {
+        Some(more) if more > 0 && !holds_more_commands(total, card) => Err(format!("its plan of {total} bytes leaves no room for {more} more")),
+        _ => Ok(()),
+    };
+    CommandArea::choose(short, plan).map_or(0, |(area, ())| area.wide())
+}
+
+/// Says beside the memory plan of `what` that it keeps the common room for commands, though a longer list of
+/// programs could use more: only a worker on a staged profile can have it.
+pub(crate) fn note_common_commands(what: &str) {
+    super::direct_prefix::note(format!(
+        "[gaudium] {what}: {} MiB for commands. {} MiB more need a staged NIC profile (--direct-nic), and without them long steps may read more keys than they have",
+        MAX_STOCK_SHARED_BYTES >> 20, CommandArea::WIDE >> 20
+    ));
+}
+
+/// Starts a worker on a copy of the profile at `root` that has [`CommandArea::WIDE`] more for commands. `routed`: its owner
+/// routes experts and runs the Reports matrix image. The copy must live until the worker has ended.
+#[must_use = "the copy goes when this is dropped"]
+pub(crate) fn widen(cmd: &mut Command, root: &Path, routed: bool) -> Result<super::shared::nic_profile::Wide, String> {
+    let made = if routed { super::shared::nic_profile::Wide::of(root) } else { super::insight::direct::stock::widened(root) };
+    let copy = made.map_err(|e| format!("a copy of {} with more room for commands: {e}", root.display()))?;
+    profile_environment(cmd, copy.root());
+    Ok(copy)
+}
+
+/// The bytes for commands beyond the common ones on the profile this worker was started on: what its
+/// parent planned, read from the patch the session opens on.
+// TODO(rusty-bends-overhaul): the parent that started this worker planned the same bytes.
+pub(crate) fn own_more_commands(routed: bool) -> Result<u64, String> {
+    let Some(root) = staged_profile().filter(|p| super::shared::nic_profile::holds_nic(p)) else { return Ok(0) };
+    let wide = if routed { super::shared::nic_profile::is_wide(&root) } else { super::insight::direct::stock::is_wide(&root) };
+    Ok(if wide.map_err(|e| format!("{}: {e}", root.display()))? { CommandArea::WIDE } else { 0 })
 }
 
 /// As [`stock_config`], for a session that routes experts; `bytes` includes
@@ -292,6 +349,14 @@ pub(super) fn stock_report(mut report: MemReport, bytes: u64) -> Result<(MemRepo
         STOCK_RESERVE + padding,
     );
     Ok((report, total))
+}
+
+/// `report` of `total` bytes with `more` for commands ([`CommandArea::WIDE`]).
+pub(super) fn with_more_commands((mut report, total): (MemReport, u64), more: u64) -> (MemReport, u64) {
+    if more > 0 {
+        report.add(crate::verified::HbmCat::CatOther, "session", "more room for commands", more);
+    }
+    (report, total + more)
 }
 
 // TODO(rusty-bends-overhaul): socket loss, cancellation and setup errors

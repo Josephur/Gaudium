@@ -1,5 +1,6 @@
 //! Simulated target and drafter with independent greedy and sampled oracles.
 use super::*;
+use crate::engine::qwen4::KV_CHUNK;
 
 #[test]
 fn generated_matches_only_extend_a_shorter_adaptive_horizon() -> Result<()> {
@@ -14,7 +15,7 @@ fn generated_matches_only_extend_a_shorter_adaptive_horizon() -> Result<()> {
     let draft = vec![50, 1, 2, 3, 4, 5, 6, 7];
     for width in [2, 4, 8] {
         let competing = Proposal::Competing(draft.clone(), hit.clone());
-        let (block, origin) = prepare_step(7, true, 10, 8, &[40, 41, 50], competing, || Ok(width))?;
+        let (block, origin) = prepare_step(7, true, 10, 4096, 8, &[40, 41, 50], competing, || Ok(width))?;
         if width == 2 {
             assert_eq!(block, hit.tokens);
             assert_eq!(origin, StepOrigin::Lookup(hit.meta));
@@ -24,11 +25,12 @@ fn generated_matches_only_extend_a_shorter_adaptive_horizon() -> Result<()> {
         }
     }
     let competing = Proposal::Competing(draft, hit);
-    assert!(prepare_step(7, false, 10, 8, &[40, 41, 50], competing, || unreachable!()).is_err());
+    assert!(prepare_step(7, false, 10, 4096, 8, &[40, 41, 50], competing, || unreachable!()).is_err());
     let last = prepare_step(
         0,
         true,
         10,
+        4096,
         8,
         &[40, 41, 50],
         Proposal::Empty,
@@ -53,6 +55,7 @@ fn prepare_step_enforces_lookup_invariants_and_never_reads_stale_blk_scores() ->
         7,
         true,
         10,
+        4096,
         10,
         &[50],
         Proposal::Lookup(hit.clone()),
@@ -66,6 +69,7 @@ fn prepare_step_enforces_lookup_invariants_and_never_reads_stale_blk_scores() ->
         7,
         false,
         10,
+        4096,
         10,
         &[50],
         Proposal::Lookup(hit.clone()),
@@ -78,6 +82,7 @@ fn prepare_step_enforces_lookup_invariants_and_never_reads_stale_blk_scores() ->
         7,
         true,
         10,
+        4096,
         10,
         &[99],
         Proposal::Lookup(hit.clone()),
@@ -88,6 +93,7 @@ fn prepare_step_enforces_lookup_invariants_and_never_reads_stale_blk_scores() ->
         7,
         true,
         11,
+        4096,
         10,
         &[50],
         Proposal::Lookup(hit.clone()),
@@ -102,6 +108,7 @@ fn prepare_step_enforces_lookup_invariants_and_never_reads_stale_blk_scores() ->
         7,
         true,
         10,
+        4096,
         10,
         &[50],
         Proposal::Lookup(bad_tok),
@@ -114,6 +121,7 @@ fn prepare_step_enforces_lookup_invariants_and_never_reads_stale_blk_scores() ->
         1,
         true,
         10,
+        4096,
         10,
         &[50],
         Proposal::Lookup(hit.clone()),
@@ -122,16 +130,17 @@ fn prepare_step_enforces_lookup_invariants_and_never_reads_stale_blk_scores() ->
     .is_err());
 
     // Empty proposal when max > 1 must fail closed.
-    assert!(prepare_step(7, true, 10, 10, &[50], Proposal::Empty, || Ok(4)).is_err());
+    assert!(prepare_step(7, true, 10, 4096, 10, &[50], Proposal::Empty, || Ok(4)).is_err());
 
     // At max == 1 (K=0 or near-4096 ceiling), always fall back to Plain T=1.
     let (plain_k0, origin_k0) =
-        prepare_step(0, false, 10, 10, &[50], Proposal::Empty, || unreachable!())?;
+        prepare_step(0, false, 10, 4096, 10, &[50], Proposal::Empty, || unreachable!())?;
     assert_eq!((plain_k0, origin_k0), (vec![50], StepOrigin::Plain));
     let (plain_4089, origin_4089) = prepare_step(
         7,
         true,
         4089,
+        4096,
         4089,
         &[50],
         Proposal::Empty,
@@ -354,7 +363,7 @@ fn simulate_generate(
             }
         }
         if k > 0
-            && (!last || (budget.remaining() > 1 && !is_eos(anchor) && width(k, committed) > 1))
+            && (!last || (budget.remaining() > 1 && !is_eos(anchor) && width_for_ctx(k, committed, lane.limit) > 1))
         {
             if !last {
                 let _ = run_drafter(
@@ -443,6 +452,7 @@ fn simulate_generate(
                     k,
                     adaptive,
                     lane.pos,
+                    lane.limit,
                     prompt.len(),
                     &generated,
                     std::mem::replace(&mut pending_proposal, Proposal::Empty),
@@ -505,7 +515,7 @@ fn simulate_generate(
         }
         if overlap_deliver && !last {
             let next_pos = lane.pos + n;
-            let proposal = if width(k, next_pos) > 1 {
+            let proposal = if width_for_ctx(k, next_pos, lane.limit) > 1 {
                 let anchor = *generated.last().unwrap();
                 if let Some(hit) = lookup
                     .as_mut()
@@ -547,6 +557,7 @@ fn simulate_generate(
                 k,
                 adaptive,
                 lane.pos,
+                lane.limit,
                 prompt.len(),
                 &generated,
                 proposal,
@@ -576,7 +587,7 @@ fn simulate_generate(
                 break;
             }
             let next_pos = lane.pos + n;
-            pending_proposal = if width(k, next_pos) > 1 {
+            pending_proposal = if width_for_ctx(k, next_pos, lane.limit) > 1 {
                 let anchor = *generated.last().unwrap();
                 if let Some(hit) = lookup
                     .as_mut()
@@ -1020,5 +1031,56 @@ fn adversarial_boundaries_ragged_padding_4096_eos_prefill_hit_and_cancel() -> Re
     )?;
     assert!(canc_ov.stopped_by_cancel);
     assert_eq!(canc_ov.generated, reply_c[..canc_ov.generated.len()]);
+    Ok(())
+}
+
+#[test]
+fn lookup_uses_the_loaded_lane_through_its_last_complete_block() -> Result<()> {
+    for limit in [4096, 8192, 32768, 131072, 262144, 1_048_576] {
+        let prompt: Vec<i32> = (0..limit - 8).map(|i| (i % 31) as i32).collect();
+        let mut index = SuffixLookup::from_prompt(false, limit, 5, &prompt, &[], &[])?;
+        for pos in limit - 8..limit {
+            let anchor = (pos % 31) as i32;
+            index.push_committed(&[anchor])?;
+            for k in [1, 3, 7] {
+                let hit = index.propose_block(anchor, pos, k, false, 8, |_| false)?;
+                let width = if pos + k < limit { k + 1 } else { 1 };
+                assert_eq!(hit.as_ref().map_or(1, |h| h.tokens.len()), width);
+                let proposal = hit.map_or(Proposal::Empty, Proposal::Lookup);
+                let (block, _) = prepare_step(k, false, pos, limit, pos, &[anchor], proposal, || unreachable!())?;
+                assert_eq!(block.len(), width);
+                for (i, &token) in block.iter().enumerate() {
+                    assert_eq!(token, ((pos + i) % 31) as i32);
+                }
+            }
+        }
+        assert!(prepare_step(0, false, limit, limit, limit, &[1], Proposal::Empty, || unreachable!()).is_err());
+        assert!(prepare_step(7, true, usize::MAX, limit, 0, &[1], Proposal::Empty, || unreachable!()).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn auxiliary_code_and_pictures_preserve_the_live_cursor() -> Result<()> {
+    use crate::engine::shared::prefix_cache::ImageId;
+
+    let corpus: Vec<_> = (1..=20).collect();
+    let prompt = &corpus[..8];
+    let mut lookup = SuffixLookup::from_prompt(true, 16, 5, prompt, &[], &corpus)?;
+    let hit = lookup.propose_block(8, 7, 7, true, 8, |_| false)?.unwrap();
+    // A cold sampled match of eight tokens takes T4. T8 needs nine.
+    assert_eq!(hit.tokens, &corpus[7..11]);
+    let mut strict = SuffixLookup::from_prompt(true, 16, 9, prompt, &[], &corpus)?;
+    assert!(strict.propose_block(8, 7, 7, true, 8, |_| false)?.is_none());
+    let mut short = SuffixLookup::from_prompt(false, 16, 5, prompt, &[], &corpus[..11])?;
+    assert!(short.propose_block(8, 7, 7, true, 8, |_| false)?.is_none());
+    let image = ImageId { start: 10, len: 2, rows: 1, cols: 2, pixels: [7, 7] };
+    let text = [corpus.as_slice(), prompt].concat();
+    let mut masked = SuffixLookup::from_prompt(false, 64, 5, &text, &[image], &[])?;
+    assert!(masked.propose_block(8, 27, 7, true, 8, |_| false)?.is_none());
+    let mut beside = SuffixLookup::from_prompt(false, 64, 5, &text, &[ImageId { start: 16, ..image }], &[])?;
+    assert_eq!(beside.propose_block(8, 27, 7, true, 8, |_| false)?.unwrap().tokens, &corpus[7..15]);
+    assert!(SuffixLookup::from_prompt(false, 64, 5, prompt, &[image], &[]).is_err());
+    assert!(SuffixLookup::from_prompt(false, 7, 5, prompt, &[], &[]).is_err());
     Ok(())
 }

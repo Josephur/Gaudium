@@ -15,6 +15,7 @@
 // Index space (3D, balanced across all 24 TPC cores even for narrow N like w2 with 3 tiles):
 //   all pieces (q_sel < 0):        {tiles, U, K/32}, writes out {N/P, K, U, P}
 //   single piece q (q_sel = q):    {tiles / P, U, K/32}, writes piece q into out {N/P, K, U, 1}
+//   -DINDEXED pair (out is 2*N/P wide): slots 0 and 1 side by side in out {2*N/P, K, 1, 1}
 // Scalars:
 //   default:   e_base, P_packed  (unpacks experts e_base .. e_base + U)
 //   -DINDEXED: P_packed          (unpacks expert who[u] into slot u)
@@ -118,13 +119,13 @@
     for (int ti = off[0]; ti < ti_end; ++ti) { \
         const int tt = tt_base + ti; \
         const int piece = q_sel >= 0 ? 0 : (tt / tp); \
-        const int n0 = 256 * (tt % tp); \
+        const int n0 = 256 * (tt % tp + (paired ? u * tp : 0)); \
         int5 sc0 = {0, off[2], tt, e, 0}; \
         int5 sc1 = {128, off[2], tt, e, 0}; \
         int5 cc0 = {0, 16 * off[2], tt, ce, 0}; \
         int5 cc1 = {128, 16 * off[2], tt, ce, 0}; \
-        int5 oc0 = {n0, 32 * off[2], u, piece, 0}; \
-        int5 oc1 = {n0 + 128, 32 * off[2], u, piece, 0}; \
+        int5 oc0 = {n0, 32 * off[2], paired ? 0 : u, piece, 0}; \
+        int5 oc1 = {n0 + 128, 32 * off[2], paired ? 0 : u, piece, 0}; \
         for (int b = off[2]; b < b_end; ++b) { \
             const ushort128 sh1 = (v_u16_ld_tnsr_b(sc0, scales, MXFP4_SCALE_LD_SW) & (unsigned short)0x00FF) << 7; \
             const ushort128 sh2 = (v_u16_ld_tnsr_b(sc1, scales, MXFP4_SCALE_LD_SW) & (unsigned short)0x00FF) << 7; \
@@ -151,13 +152,13 @@
     for (int ti = off[0]; ti < ti_end; ++ti) { \
         const int tt = tt_base + ti; \
         const int piece = q_sel >= 0 ? 0 : (tt / tp); \
-        const int n0 = 256 * (tt % tp); \
+        const int n0 = 256 * (tt % tp + (paired ? u * tp : 0)); \
         int5 sc0 = {0, off[2], tt, e, 0}; \
         int5 sc1 = {128, off[2], tt, e, 0}; \
         int5 cc0 = {0, 16 * off[2], tt, ce, 0}; \
         int5 cc1 = {128, 16 * off[2], tt, ce, 0}; \
-        int5 oc0 = {n0, 32 * off[2], u, piece, 0}; \
-        int5 oc1 = {n0 + 128, 32 * off[2], u, piece, 0}; \
+        int5 oc0 = {n0, 32 * off[2], paired ? 0 : u, piece, 0}; \
+        int5 oc1 = {n0 + 128, 32 * off[2], paired ? 0 : u, piece, 0}; \
         for (int b = off[2]; b < b_end; ++b) { \
             const ushort128 su1 = v_u16_ld_tnsr_b(sc0, scales, MXFP4_SCALE_LD_SW) & (unsigned short)0x00FF; \
             const ushort128 su2 = v_u16_ld_tnsr_b(sc1, scales, MXFP4_SCALE_LD_SW) & (unsigned short)0x00FF; \
@@ -194,6 +195,13 @@ void main(tensor codes_lo, tensor codes_hi, tensor scales, tensor out, int e_bas
     if (P <= 0 || tiles % P != 0) return;
     if (q_sel >= P) return;
     const int tp = tiles / P;
+    // A joined pair shares K rows. Its two slots occupy consecutive
+    // column ranges in each row instead of separate matrix planes.
+#ifdef INDEXED
+    const int paired = get_dim_size(out, 0) == 512 * tp;
+#else
+    const int paired = 0;
+#endif
     const int tt_base = q_sel >= 0 ? q_sel * tp : 0;
     const int ti_end = off[0] + sz[0];
     const int u_end = off[1] + sz[1];

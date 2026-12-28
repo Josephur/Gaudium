@@ -300,6 +300,7 @@ fn flash_4hpu_batched_mtp_draft_binds_m2_m3_m4_across_heads_and_kv_formats() {
 
             let wired = Dag::with_tiled_reuse(grp.nodes.clone(), &allowed, &grp.reuse)
                 .unwrap_or_else(|e| panic!("{label} M={m}: with_tiled_reuse failed: {e:?}"));
+            super::tests::check_bf16_burst(&wired, &allowed, &grp.reuse);
             let pages = Dag::tiled_window_pages(&wired, &grp.reuse, STOCK_COMPLETION_DEPTH)
                 .unwrap_or_else(|e| panic!("{label} M={m}: tiled_window_pages failed: {e:?}"));
             assert!(

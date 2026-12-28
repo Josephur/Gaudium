@@ -73,12 +73,33 @@ impl PinnedLauncher for HostPinnedLauncher<'_> {
 }
 
 #[test]
-fn prefill_options_are_off_unless_asked_for() {
+fn masked_prefill_defaults_only_to_one_lane_of_one_card_with_v2_experts() {
+    let v2 = StageFormats { v2_experts: true, ..StageFormats::BF16 };
+    let checked = StageFormats { lbf16_trunk: true, ..v2 };
+    for (cards, lanes, rows, formats, want) in [
+        (1, 1, 1024, v2, true),
+        (1, 2, 1024, v2, false),
+        (4, 1, 1024, v2, false),
+        (4, 1, 2048, v2, false),
+        (1, 1, 2048, v2, false),
+        (1, 1, 1024, StageFormats::BF16, false),
+        (1, 1, 1024, checked, false),
+    ] {
+        let auto = PrefillOptions::automatic_mask(cards, lanes, rows, &formats);
+        for (raw, expected) in [(None, want), (Some("1"), true), (Some("0"), false)] {
+            let get = |name: &str| if name.ends_with("_MASK_TAIL") { raw.map(str::to_owned) } else { None };
+            assert_eq!(PrefillOptions::parse(get, auto).unwrap().mask_tail, expected);
+        }
+    }
+}
+
+#[test]
+fn prefill_options_validate_explicit_mask_and_other_settings() {
     let set = |var: &'static str, to: &'static str| {
-        PrefillOptions::parse(move |name| (name.ends_with(var)).then(|| to.to_owned()))
+        PrefillOptions::parse(move |name| (name.ends_with(var)).then(|| to.to_owned()), false)
     };
     let (split, waves, dags, heads) = ("_SCAN_SPLIT", "_DSA_ORDER", "_DAG_ORDER", "_HEAD_PINGPONG");
-    let off = PrefillOptions {
+    let defaults = PrefillOptions {
         split_scan: false,
         mask_tail: false,
         wave_order: WaveOrder::Listed,
@@ -87,20 +108,20 @@ fn prefill_options_are_off_unless_asked_for() {
         tiles: TileOptions::default(),
     };
     for (to, mask_tail) in [("0", false), ("1", true)] {
-        assert_eq!(set("_MASK_TAIL", to), Ok(PrefillOptions { mask_tail, ..off }));
+        assert_eq!(set("_MASK_TAIL", to), Ok(PrefillOptions { mask_tail, ..defaults }));
     }
     assert!(set("_MASK_TAIL", "2").is_err());
-    assert_eq!(off, PrefillOptions::default());
-    assert_eq!(PrefillOptions::parse(|_| None), Ok(off));
+    assert_eq!(set("_MASK_TAIL", "0"), Ok(PrefillOptions::default()));
+    assert_eq!(PrefillOptions::parse(|_| None, false), Ok(defaults));
     for (var, to) in [(split, "0"), (waves, "listed"), (dags, "listed"), (heads, "0")] {
-        assert_eq!(set(var, to), Ok(off));
+        assert_eq!(set(var, to), Ok(defaults));
     }
-    assert_eq!(set(split, "1"), Ok(PrefillOptions { split_scan: true, ..off }));
-    let timed = PrefillOptions { wave_order: WaveOrder::Time, ..off };
+    assert_eq!(set(split, "1"), Ok(PrefillOptions { split_scan: true, ..defaults }));
+    let timed = PrefillOptions { wave_order: WaveOrder::Time, ..defaults };
     assert_eq!(set(waves, "time"), Ok(timed));
-    let all = PrefillOptions { dag_order: PrefillDagOrder::Time, ..off };
+    let all = PrefillOptions { dag_order: PrefillDagOrder::Time, ..defaults };
     assert_eq!(set(dags, "time"), Ok(all));
-    assert_eq!(set(heads, "1"), Ok(PrefillOptions { head_pingpong: true, ..off }));
+    assert_eq!(set(heads, "1"), Ok(PrefillOptions { head_pingpong: true, ..defaults }));
     for bad in ["", "true", "2", "TIME", "auto", " time", "time "] {
         for var in [split, waves, dags, heads] {
             assert!(set(var, bad).unwrap_err().contains(var), "{var} {bad:?}");
@@ -112,7 +133,7 @@ fn prefill_options_are_off_unless_asked_for() {
     // The order of the attention waves alone leaves every other program as it was.
     assert_eq!(timed.order_of(&PrefillDagKind::AttentionWave), WaveOrder::Time);
     assert_eq!(timed.order_of(&PrefillDagKind::Compute), WaveOrder::Listed);
-    assert_eq!(off.order_of(&PrefillDagKind::AttentionWave), WaveOrder::Listed);
+    assert_eq!(defaults.order_of(&PrefillDagKind::AttentionWave), WaveOrder::Listed);
 }
 
 #[test]
@@ -223,6 +244,8 @@ enum Check {
     /// Two recurrent slots and long steps: [`pages`] counts the command pages of every order. The cut
     /// is the one of an 8K load.
     Census,
+    /// Bind every prompt program at the first streamed index panel and at score format edges.
+    MaskedScan,
     /// The same stage for tiles of so many rows: [`pieces`] compares the ways to run one.
     Tiles(u32),
 }
@@ -251,6 +274,8 @@ fn check_stage(name: &str, spec: NemoChonkSpec, n_cards: usize, ctx_cap: u64, ra
     let formats = StageFormats::resolve(
         &spec,
         FormatVars {
+            fp8: (check == Check::MaskedScan).then_some("1"),
+            draft_head: (check == Check::MaskedScan).then_some("groups"),
             full_fp8: full_fp8.then_some("1"),
             moe_v2: chain.then_some("1"),
             ..Default::default()
@@ -288,7 +313,7 @@ fn check_stage(name: &str, spec: NemoChonkSpec, n_cards: usize, ctx_cap: u64, ra
 
     let mut stage = plan.stages[rank].clone();
     // Virtual address space for the 1M page census, even where the longer KV state would not fit a card.
-    let state_opts = if census && check != Check::Shares {
+    let state_opts = if census && !matches!(check, Check::Shares | Check::MaskedScan) {
         stage.usable_hbm_bytes = 256 << 30;
         spec.default_state_opts(1_048_576, 1)
     } else {
@@ -354,6 +379,15 @@ fn check_stage(name: &str, spec: NemoChonkSpec, n_cards: usize, ctx_cap: u64, ra
             pinned_code: n3_code,
             trace: verify::Trace::default(),
         };
+        if check == Check::MaskedScan {
+            check_masked_scans(ctx_cap as u32, &[backing, sram_sp], |key, options| {
+                plan_cached_stage_prefill(
+                    &host, &spec, &arena, backing, Some(sram_sp), &bound_lane, gdp_geom, dsa_geom,
+                    &dense_cfgs, &moe_cfgs, &gdp_idx_map, &sp_idx_map, key, true, options, |_| Ok(()),
+                ).unwrap()
+            });
+            return;
+        }
         if let Check::Tiles(rows) = check {
             pieces::compare(
                 &spec, &arena, backing, sram_arena.backing(), &mut host, &bound_lane, gdp_geom, dsa_geom, &dense_cfgs,
@@ -379,6 +413,7 @@ fn check_stage(name: &str, spec: NemoChonkSpec, n_cards: usize, ctx_cap: u64, ra
         check_dense_on_chip(cells, sram_sp, |on_chip| {
             arena.moe_sram = on_chip;
             let key = PrefillProgramKey {
+                full_only: false,
                 lane: 0,
                 sub_rows: 1024,
                 border_row_offset: 0,
@@ -419,6 +454,7 @@ fn check_stage(name: &str, spec: NemoChonkSpec, n_cards: usize, ctx_cap: u64, ra
             }
             let options = PrefillOptions { split_scan, ..Default::default() };
             let key = PrefillProgramKey {
+                full_only: false,
                 lane: 0,
                 sub_rows,
                 border_row_offset: 0,
@@ -840,6 +876,7 @@ fn flash_4hpu_cached_prefill_binds_fp8_kv_and_fp8_indexer_across_8k_128k_1m() {
         for &sub_rows in &[64u32, 1024] {
             for &ctx_bucket in &[8_192u32, 131_072, 1_048_576] {
                 let key = PrefillProgramKey {
+                    full_only: false,
                     lane: 0,
                     sub_rows,
                     border_row_offset: 0,
@@ -1046,6 +1083,7 @@ fn canonical_prefill_tail_buckets_bind_and_verify_page_budget_nano_and_flash() {
             for sub_rows in CANONICAL_WIDE_PREFILL_BUCKETS.into_iter().filter(|&w| w <= 1024) {
                 for &ctx_bucket in wide_ctx_list {
                     let key = PrefillProgramKey {
+                        full_only: false,
                         lane: 0,
                         sub_rows,
                         border_row_offset: 0,
@@ -1279,6 +1317,7 @@ fn canonical_prefill_tail_buckets_bind_and_verify_page_budget_nano_and_flash() {
                             .copied()
                             .unwrap_or(max_wide_pages);
                         let key = PrefillProgramKey {
+                            full_only: false,
                             lane: 0,
                             sub_rows: w,
                             border_row_offset: 0,
@@ -1516,6 +1555,7 @@ fn large_tile_prefill_2048_and_4096_binds_nano_and_flash_with_bounded_pages_and_
                 for &ctx_bucket in ctx_list {
                     let is_last = rank + 1 == world_size;
                     let key = PrefillProgramKey {
+                        full_only: false,
                         lane: 0,
                         sub_rows: tile_rows,
                         border_row_offset: 0,
@@ -1954,6 +1994,7 @@ fn gdp_head_pingpong_liveness_parity_pages_and_fail_closed() {
 
                 for &ctx_bucket in &buckets {
                     let key = PrefillProgramKey {
+                        full_only: false,
                         lane: 0,
                         sub_rows: tile_rows,
                         border_row_offset: 0,
@@ -2156,6 +2197,7 @@ fn prefill_cache_binds_dsa_dense_short_and_fp8_mme_on_nano_and_flash() {
 
                 for &sub_rows in &[64u32, 1024] {
                     let key = PrefillProgramKey {
+                        full_only: false,
                         lane: 0,
                         sub_rows,
                         border_row_offset: 0,
@@ -2496,6 +2538,7 @@ fn prefill_cache_dsa_contig_kv_transitions_and_command_page_census() {
                     .collect();
                 for ctx_bucket in buckets {
                     let key = PrefillProgramKey {
+                        full_only: false,
                         lane: 0,
                         sub_rows: tile_rows,
                         border_row_offset: 0,
@@ -2698,6 +2741,7 @@ fn prefill_cache_dsa_contig_kv_transitions_and_command_page_census() {
 
                 for &ctx_bucket in &[4_096u32, 8_192, 32_768] {
                     let key = PrefillProgramKey {
+                        full_only: false,
                         lane: 0,
                         sub_rows: 1024,
                         border_row_offset: 0,
@@ -2761,6 +2805,61 @@ fn prefill_cache_dsa_contig_kv_transitions_and_command_page_census() {
                         assert_eq!(c_on.pinned, c_off.pinned);
                     }
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn masked_prefill_long_scan_addresses() {
+    check_stage("Nano", nano_spec_for_tests(), 1, 262_144, 0, false, true, Check::MaskedScan);
+}
+
+fn check_masked_scans(cap: u32, buffers: &[Span], mut plan: impl FnMut(PrefillProgramKey, PrefillOptions) -> PlannedStagePrefill) {
+    use crate::engine::nemochonk::runtime::scheduler::plan_prompt_tile;
+    use crate::engine::nemochonk::cards::decode_cache::ctx_bucket_for;
+    let options = PrefillOptions { mask_tail: true, dag_order: PrefillDagOrder::ChainPolish, ..Default::default() };
+    for ctx_bucket in [65_536, 131_072, 262_144] {
+        let key = PrefillProgramKey {
+            full_only: false,
+            lane: 0,
+            sub_rows: 1024,
+            border_row_offset: 0,
+            ctx_bucket,
+            state_parity: 0,
+            conv_slot_in: 0,
+            want_all_hidden: true,
+            want_last_row_head: true,
+            expert_class: ExpertClass::Reading,
+        };
+        let mut program = plan(key, options);
+        // The first tile beyond 32K already enters the 64K class. At the other end of
+        // the class, the final tile can be partially filled, including the 65,525 case.
+        for (start, valid) in [(ctx_bucket / 2, 1024), (ctx_bucket - 1024, 1013),
+                               (ctx_bucket - 1024, 1023), (ctx_bucket - 1024, 1024)] {
+            let fits = can_use_cached_prefill(false, false, false, false, start.into(), 1024, valid, &[0], cap);
+            assert_eq!(fits, Some((ctx_bucket, 0)));
+            program.ctrl.validate_and_pack(
+                start.into(), valid, cap.into(), ctx_bucket, 262_144, true, &vec![1; valid as usize],
+            ).unwrap();
+        }
+        // One row over an edge is a reading step, never a padded program of the preceding class.
+        let at = ctx_bucket as usize;
+        assert_eq!(plan_prompt_tile(at, at + 1, 1024, false, true, true), (1, false));
+        assert_eq!(can_use_cached_prefill(false, false, false, false, at as u64, 1, 1, &[0], cap), None);
+        let next = at as u64 + 1;
+        assert_eq!(ctx_bucket_for(next, cap * 2), Ok(ctx_bucket * 2));
+        assert!(program.ctrl.validate_and_pack(at as u64, 1, next, ctx_bucket, 262_144, true, &[1]).is_err());
+        assert!(!program.dags.iter().any(|dag| dag.first_sram_panel));
+        options.dag_order.group(&mut program.dags).unwrap();
+        let n = program.dags.len();
+        assert!(n > 10);
+        for (i, dag) in program.dags.into_iter().enumerate() {
+            if matches!(dag.kind, PrefillDagKind::Compute | PrefillDagKind::AttentionWave) {
+                let what = format!("ctx={ctx_bucket} dag[{i}/{n}]");
+                let wired = Dag::with_tiled_reuse(dag.nodes, buffers, &dag.reuse).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                let issued = options.order_of(&dag.kind).issue(wired, &mut vec![]).unwrap();
+                Dag::tiled_window_pages(&issued, &dag.reuse, 128).unwrap_or_else(|e| panic!("{what}: {e:?}"));
             }
         }
     }

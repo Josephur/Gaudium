@@ -780,7 +780,30 @@ pub(super) fn taps_of(cfg: &EngineConfig, nic: bool) -> Reply<Option<crate::engi
 }
 
 pub fn serving_bytes(cfg: &EngineConfig, nic: bool) -> Reply<u64> {
-    largest_plan(&kept_config(cfg, nic)?, nic)
+    largest_plan(&with_commands(kept_config(cfg, nic)?, nic)?, nic)
+}
+
+/// `cfg` of [`kept_config`], with more room for commands for a load of one lane whose steps need it
+/// ([`runtime::short_of_commands`]), whose worker has a profile to widen, and beside whose finished
+/// plan the card has the memory. Without that profile the load says that it keeps the common room.
+pub(crate) fn with_commands(cfg: EngineConfig, nic: bool) -> Reply<EngineConfig> {
+    use crate::engine::direct_owner::{holds_more_commands, more_commands, note_common_commands, routed_nic_root};
+    static SHORT: Plans<bool> = Plans::new(64);
+    let (source, widths, model) = proposals(&cfg)?;
+    let widens = if model.is_moe() { routed_nic_root().is_some() } else { nic };
+    if cfg.lanes > 1 || cfg.more_commands.is_some() || cfg.max_ctx <= KV_CHUNK || matches!(source, Proposals::Embed { .. }) {
+        return Ok(cfg);
+    }
+    let (total, card) = (largest_plan(&cfg, nic)?, super::reuse::usable());
+    let more = if !holds_more_commands(total, card) { 0 } else {
+        let key = format!("{nic} {widths:?} {model:?} {}", made_of(&cfg, &[]));
+        let short = SHORT.get(key, || runtime::short_of_commands(&cfg, &model, &source, nic).map_err(|e| e.to_string()))?;
+        if short && !widens {
+            note_common_commands(&format!("Direct {}", source.name()));
+        }
+        more_commands(short && widens, total, card)
+    };
+    Ok(EngineConfig { more_commands: Some(more), ..cfg })
 }
 
 /// [`serving_bytes`] of several lanes, and what they have beside their context.
@@ -937,8 +960,11 @@ pub(crate) fn load_with_transport(
     if cfg.lanes != 1 {
         return Err("this Direct Qwen3 owner runs one lane".into());
     }
-    let cfg = &kept_config(cfg, nic.is_some())?;
-    let (source, widths, model) = proposals(cfg)?;
+    let mut cfg = kept_config(cfg, nic.is_some())?;
+    let (source, widths, model) = proposals(&cfg)?;
+    // (a worker has what the profile it was started on gives it, which its parent planned)
+    cfg.more_commands = Some(crate::engine::direct_owner::own_more_commands(model.is_moe())?);
+    let cfg = &cfg;
     let seed = source.seed().is_some();
     let proposed = match &source {
         Proposals::Drafter { block, .. } => (block.method(), Some(if block.fp8() { SynDataType::Fp8_143 } else { SynDataType::Bf16 })),

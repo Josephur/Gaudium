@@ -14,7 +14,7 @@ use super::plan_gdp::emit_gdp_mixer;
 use super::split::{emit_gdp_hoisted, emit_gdp_loop, emit_sparse_hoisted, emit_sparse_loop, Staging, Tile};
 use super::tile_options::MixerSplit;
 use crate::engine::direct_abi::Pinned;
-use crate::engine::nemochonk::cards::decode_cache::{ExpertClass, MixerFormats, MixerInput, PinnedLauncher};
+use crate::engine::nemochonk::cards::decode_cache::{MixerFormats, MixerInput, PinnedLauncher};
 use crate::engine::nemochonk::cards::direct_stage::{ScratchBump, PREFILL_MIXER_CHUNK_ROWS};
 use crate::engine::nemochonk::cards::fp8_ffn_fused::emit_fp8_descale_relu2_fp8;
 use crate::engine::nemochonk::cards::residual_write::ResidualShape;
@@ -106,11 +106,13 @@ pub(crate) fn plan_cached_stage_prefill(
 
     let mut fixed_sc = ScratchBump::new(scratch_base);
     // (a wider tile runs its mixers in chunks and always has all its rows)
-    let mask = options.mask_tail
-        && key.expert_class == ExpertClass::Reading
-        && sub_rows.is_power_of_two()
-        && sub_rows <= PREFILL_MIXER_CHUNK_ROWS;
-    let ctrl = PrefillCtrlLayout::allocate(&mut fixed_sc, sub_rows, mask.then_some(arena.lane_state.slots))?;
+    let mask = key.mask_slab(options);
+    // Reserve the same slab in both programs so all wide experts see identical addresses.
+    // TODO(rusty-bends-overhaul): without a mask validate_and_pack rejects every short input.
+    let mut ctrl = PrefillCtrlLayout::allocate(&mut fixed_sc, sub_rows, mask.then_some(arena.lane_state.slots))?;
+    if key.full_only {
+        ctrl.mask = None;
+    }
     let st_a = fixed_sc.take(d * s, sub_rows, 2)?;
     let st_b = fixed_sc.take(d * s, sub_rows, 2)?;
     let st_c = fixed_sc.take(d * s, sub_rows, 2)?;

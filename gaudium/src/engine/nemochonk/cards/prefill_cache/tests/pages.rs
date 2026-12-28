@@ -243,6 +243,7 @@ pub(super) fn verify_stage(
     ] {
         let ctx_bucket = ctx_bucket_for(tokens, 1_048_576).unwrap();
         let key = PrefillProgramKey {
+            full_only: false,
             lane: 0,
             sub_rows: 1024,
             border_row_offset: 0,

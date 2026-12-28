@@ -125,6 +125,9 @@ const BF16_TILE: (usize, usize) = (816 + 1124, 6);
 // one-page programs of three pages each.
 const DIAGONAL_PAGES: usize = 32;
 
+/// Command pages in the place of one code window: both lie in the same memory.
+const WINDOW_PAGES: usize = (g2cf_exec::tpc::KERNEL_BYTES / 4096) as usize;
+
 /// Attention layers of the target.
 const LAYERS: usize = 16;
 /// Pages the bill of paged attention keeps over its count: the same programs took one page more
@@ -208,10 +211,11 @@ pub(super) struct Choice {
 
 /// `sets`, and the last of them in all the command memory an owner has, for a load whose whole steps
 /// (`step::whole`) take what its other programs leave.
+/// `wide`: the bytes its owner has beyond the common ones ([`Profile::wide`]).
 // TODO(rusty-bends-overhaul): the last set is never larger than its owner's command memory, and has
 // the programs of the largest one before it.
-pub(super) fn filled(mut sets: Vec<Choice>, routed: bool) -> Result<Vec<Choice>> {
-    let most = if routed { MAX_COMPACT_SHARED_BYTES } else { MAX_STOCK_SHARED_BYTES };
+pub(super) fn filled(mut sets: Vec<Choice>, routed: bool, wide: u64) -> Result<Vec<Choice>> {
+    let most = wide + if routed { MAX_COMPACT_SHARED_BYTES } else { MAX_STOCK_SHARED_BYTES };
     let last = *sets.last().ok_or("no command set to fill")?;
     let left = usize::try_from(most.saturating_sub(last.plan.shared_bytes()) / 4096)?;
     let mut plan = last.plan;
@@ -237,7 +241,12 @@ impl Choice {
     /// one over the first 1,024 to 3,072 positions of it alone (measured on the 8B and the 27B), so
     /// those views stay out, and so do as many of the other short views as leave the steps their room.
     // TODO(rusty-bends-overhaul): takes optional programs out only, and its plan stays the same.
-    pub(super) fn beside_steps(mut self, p: Profile, groups: u64, wanted: usize) -> Self {
+    pub(super) fn beside_steps(self, p: Profile, groups: u64, wanted: usize) -> Self {
+        self.room_beside(p, groups, wanted).0
+    }
+
+    /// [`Choice::beside_steps`], and about the command pages it leaves the steps.
+    fn room_beside(mut self, p: Profile, groups: u64, wanted: usize) -> (Self, usize) {
         use Group::*;
         // (the whole steps take the place of the programs `alone`, which the set holds room for)
         let own = 3 * p.counted.map_or(paged_own(groups), |(bill, _)| bill.paged[1]);
@@ -251,7 +260,16 @@ impl Choice {
                 free += pages[g as usize];
             }
         }
-        self
+        (self, free)
+    }
+
+    /// About the command pages this set leaves the whole steps of a load of `p`, which would take
+    /// `wanted`: what its plan holds beside the code windows, less its own programs. Beside routed
+    /// experts it gives up no program for them.
+    pub(super) fn left_for_steps(self, p: Profile, groups: u64, wanted: usize) -> usize {
+        let routed = p.counted.is_some_and(|(bill, _)| bill.routed);
+        let free = self.room_beside(p, groups, if routed { 0 } else { wanted }).1;
+        free.saturating_sub(self.plan.footprint().kernel_windows * WINDOW_PAGES)
     }
 
     /// How many of the optional programs that matter to a prompt `full` holds and this plan does not: all but
@@ -765,7 +783,7 @@ mod tests {
             let sets = p.for_context(16)?;
             for routed in [false, true] {
                 let most = if routed { MAX_COMPACT_SHARED_BYTES } else { MAX_STOCK_SHARED_BYTES };
-                let all = filled(sets.clone(), routed)?;
+                let all = filled(sets.clone(), routed, 0)?;
                 let [a, b] = [sets.last().unwrap(), all.last().unwrap()];
                 assert_eq!((a.coverage.mask(), a.forms), (b.coverage.mask(), b.forms));
                 if a.plan.shared_bytes() < most {
@@ -775,7 +793,7 @@ mod tests {
                 assert!(all.windows(2).all(|w| w[0].plan.shared_bytes() < w[1].plan.shared_bytes()));
             }
         }
-        assert!(filled(vec![], false).is_err());
+        assert!(filled(vec![], false, 0).is_err());
         Ok(())
     }
 
@@ -786,7 +804,7 @@ mod tests {
         use Group::*;
         for p in long_profiles() {
             for groups in [4, 8, 16] {
-                let full = *filled(p.for_context(groups)?, false)?.last().unwrap();
+                let full = *filled(p.for_context(groups)?, false, 0)?.last().unwrap();
                 assert!(full.billed <= full.plan.footprint().command_pages);
                 let mut before = full.beside_steps(p, groups, 0);
                 assert!([Decode1K, Decode2K, Decode3K].iter().all(|g| !before.coverage.has(*g)));

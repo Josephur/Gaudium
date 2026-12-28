@@ -31,13 +31,16 @@ def result(text):
 
 class TestPrefill(unittest.TestCase):
     def test_context_limits_and_fixture(self):
-        self.assertEqual(sizes(261984), [8192, 32768, 131072, 261984])
-        self.assertEqual(sizes(32768), [8192, 32768])
+        self.assertEqual(sizes(261984), [8181, 8192, 32768, 131072, 261984])
+        self.assertEqual(sizes(32768), [8181, 8192, 32768])
+        self.assertEqual(sizes(8192), [8181, 8192])
+        self.assertEqual(sizes(8181), [8181])
         self.assertEqual(sizes(3968), [3968])
-        prompt = fixture(8192, lambda _: 8192)
-        self.assertEqual(prompt, fixture(8192, lambda _: 8192))
-        for key in KEYS.values():
-            self.assertEqual(prompt.count(key), 1)
+        for n in (8181, 8192):
+            prompt = fixture(n, lambda _: n)
+            self.assertEqual(prompt, fixture(n, lambda _: n))
+            for key in KEYS.values():
+                self.assertEqual(prompt.count(key), 1)
 
     def test_stop_reading_a_sustained_regression(self):
         def losing():

@@ -659,7 +659,8 @@ pub(crate) fn plan_with_readers(
     formats: &StageFormats,
 ) -> Result<NemoChonkLaunchPlan, String> {
     let raw_join = std::env::var_os(crate::engine::nemochonk::cards::stage_loader::BF16_JOIN_ENV);
-    formats.bf16_join(raw_join.as_ref().map(|v| v.to_string_lossy()).as_deref(), false, drafter != DrafterKind::None)?;
+    let drafting = if drafter == DrafterKind::None { None } else { Some((parse_pci_list(pci_list)?.len(), lanes)) };
+    formats.bf16_join(raw_join.as_ref().map(|v| v.to_string_lossy()).as_deref(), false, drafting)?;
     if !SUPPORTED_PREFILL_SLOT_H.contains(&prefill_slot_h) {
         return Err(format!(
             "{PREFILL_SLOT_H_ENV}={prefill_slot_h} is unsupported; expected 32 or 64"
@@ -1098,7 +1099,6 @@ pub(crate) fn open_live_for_alias(
     model_label: &str,
 ) -> Result<Box<dyn GenEngine>, String> {
     let prefill_buckets = prefill_buckets_from_env()?;
-    let mask_tail = super::scheduler::mask_tail_from_env()?;
     let pci_list = resolve_cards_list(cfg.cards.as_deref())?;
     let cards = parse_pci_list(&pci_list)?;
     // Before any card opens: the cards read the same variable and refuse the same values.
@@ -1197,6 +1197,7 @@ pub(crate) fn open_live_for_alias(
             readers,
             formats,
         ))?;
+    let prefill = PrefillOptions::for_load(cards.len(), lanes, tile_rows, &formats)?;
     let (report, total) = crate::engine::nemochonk::report_with_readers(&precheck.placement, readers.map_or(0, |w| w.bytes));
     let _ = report.matches_plan(total);
     report.log_plan();
@@ -1289,7 +1290,7 @@ pub(crate) fn open_live_for_alias(
         cluster.world_size(),
     )
     .with_adaptive_tile(tile_policy.is_auto())
-    .with_tiles(PrefillOptions::from_env()?.tiles);
+    .with_tiles(prefill.tiles);
     if use_builtin_mtp {
         sched = sched.with_builtin_mtp(super::drafter::DEFAULT_MTP_DEPTH, lookup_max);
     }
@@ -1322,7 +1323,7 @@ pub(crate) fn open_live_for_alias(
             "NemoChonk: {LANE_SPREAD_ENV}=1, drafts run past a step that waits for the card before, drafted steps of different users enter one last-card cycle apart"
         );
     }
-    sched.mask_tail = mask_tail;
+    sched.mask_tail = prefill.mask_tail;
 
     let mut engine = NemoChonkEngine::new(
         model_spec,

@@ -190,6 +190,7 @@ pub(crate) static KERNELS: [TableKernel; 45] = [
         validate: soft_ring,
     },
     TableKernel {
+        // kernel mode: attn_softmax_chunk_gaudi2.c: nvalid = (mode == 0 ? cur + t + 1 : cur) - base
         file: "attn_softmax_chunkx_gaudi2.o",
         pin: pin("b6ba598921e917a7cff9da93f7aa86927833eada1935a775d27f1080256d5099236345119537f7517f2bedf77d450bfb"),
         operands: &[Input(F32), Input(I32), Output(Bf16), Output(F32)],
@@ -1091,14 +1092,12 @@ fn ple(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), Pack
 #[derive(Clone, Copy)]
 pub(crate) enum Bind<'a, 'b> {
     Card(&'a DagBinder<'b>),
-    // Built only by the host check of the tests (`runtime::host_check`).
-    #[cfg_attr(not(test), allow(dead_code))]
+    // (the count of a load's command pages, and the host check of the tests)
     Host(&'a [Span]),
 }
 
 enum Table<'k> {
     Card(TableKernels<'k>),
-    #[cfg_attr(not(test), allow(dead_code))]
     Host { code: Vec<Authenticated<'k>>, owned: Vec<Span>, text: Span },
     /// No kernel files: each launch is checked against its contract and written down.
     #[cfg(test)]
@@ -1177,7 +1176,6 @@ impl<'k> Kernels<'k> {
     }
 
     /// Bind the real launch contracts to the planned buffers and a separate kernel window.
-    #[cfg(test)]
     pub(crate) fn host(files: Option<&'k crate::engine::direct_abi::TableTexts>, data: &[Span], text: Span) -> Result<Self> {
         let code = crate::engine::direct_abi::host_table(&KERNELS, files)?;
         let mut owned = data.to_vec();

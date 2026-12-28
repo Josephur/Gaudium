@@ -548,17 +548,22 @@ impl StageFormats {
             && Self::check_v2_geometry(spec).is_ok()
     }
 
-    /// The joined four-row verifier can disagree with the single-row target.
-    // TODO(rusty-bends-overhaul): no load able to speculate may use joined BF16 verification.
-    pub(crate) fn bf16_join(self, requested: Option<&str>, automatic: bool, drafts: bool) -> Result<bool, String> {
-        match requested {
-            Some("1") if drafts => Err(format!(
-                "{BF16_JOIN_ENV}=1 is incompatible with a drafter because joined BF16 verification can change tokens. Disable the drafter or set {BF16_JOIN_ENV}=0"
+    /// Whether the exact experts of the writing steps go into the stage program. `drafting`: the cards
+    /// and lanes of a load with a drafter. Its verified rows were compared on one card with one lane only.
+    // TODO(rusty-bends-overhaul): the joined experts of one to eight rows give the scores of the separate ones bit for bit.
+    pub(crate) fn bf16_join(self, requested: Option<&str>, automatic: bool, drafting: Option<(usize, usize)>) -> Result<bool, String> {
+        let compared = matches!(drafting, None | Some((1, 1)));
+        match (requested, drafting) {
+            (Some("1"), Some((cards, lanes))) if !compared => return Err(format!(
+                "{BF16_JOIN_ENV}=1 with a drafter needs one card and one lane, not {cards} and {lanes}. Disable the drafter or set {BF16_JOIN_ENV}=0"
             )),
+            _ => {}
+        }
+        match requested {
             Some("1") if self.v2_experts => Err(format!("{BF16_JOIN_ENV}=1 requires file experts ({MOE_V2_ENV}=0)")),
             Some("1") => Ok(true),
             Some("0") => Ok(false),
-            None => Ok(automatic && !drafts && self.exact_weights() && !self.lbf16_trunk),
+            None => Ok(automatic && compared && self.exact_weights() && !self.lbf16_trunk),
             Some(other) => Err(format!("{BF16_JOIN_ENV} is 0 or 1, not {other:?}")),
         }
     }
@@ -779,14 +784,30 @@ mod tests {
     }
 
     #[test]
-    fn joined_bf16_is_only_automatic_without_a_drafter() {
+    fn joined_bf16_is_automatic_for_exact_experts_only() {
         let exact = StageFormats::BF16;
-        assert!(exact.bf16_join(None, true, false).unwrap());
-        assert!(!exact.bf16_join(None, false, false).unwrap());
-        assert!(!exact.bf16_join(None, true, true).unwrap());
-        assert!(!exact.bf16_join(Some("0"), true, false).unwrap());
-        assert!(exact.bf16_join(Some("1"), false, true).unwrap_err().contains("drafter"));
-        assert!(!StageFormats { v2_experts: true, ..exact }.bf16_join(None, true, false).unwrap());
+        for drafting in [None, Some((1, 1))] {
+            assert!(exact.bf16_join(None, true, drafting).unwrap());
+            assert!(!exact.bf16_join(None, false, drafting).unwrap());
+            assert!(!exact.bf16_join(Some("0"), true, drafting).unwrap());
+            assert!(exact.bf16_join(Some("1"), false, drafting).unwrap());
+            assert!(!StageFormats { v2_experts: true, ..exact }.bf16_join(None, true, drafting).unwrap());
+        }
+    }
+
+    #[test]
+    fn joined_bf16_with_a_drafter_stays_on_one_card_and_one_lane() {
+        let (exact, nano) = (StageFormats::BF16, nano_spec_for_tests());
+        assert!(StageFormats::native_layout(&nano, 1, 1));
+        for (cards, lanes) in [(1, 2), (1, 4), (2, 1), (4, 1), (4, 2)] {
+            // What a load decides without a setting, with a drafter or without: separate programs.
+            let automatic = StageFormats::native_layout(&nano, cards, lanes as u64);
+            assert!(!automatic && !exact.bf16_join(None, automatic, None).unwrap());
+            assert!(!exact.bf16_join(None, true, Some((cards, lanes))).unwrap());
+            assert!(!exact.bf16_join(Some("0"), true, Some((cards, lanes))).unwrap());
+            let refused = exact.bf16_join(Some("1"), false, Some((cards, lanes))).unwrap_err();
+            assert!(refused.contains("one card and one lane") && refused.contains("=0"), "{refused}");
+        }
     }
 
     #[test]

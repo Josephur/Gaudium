@@ -14,7 +14,7 @@ use crate::{
 };
 
 mod lookup;
-use crate::engine::{direct_close::reading, multi_card::{relay::Read, Together}, qwen4::KV_CHUNK};
+use crate::engine::{direct_close::reading, multi_card::{relay::Read, Together}};
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Proposal {
     Empty,
@@ -27,20 +27,21 @@ enum Proposal {
 use lookup::{StepOrigin, SuffixLookup};
 
 // TODO(rusty-bends-overhaul): every scheduled verify block begins at the
-// last committed anchor, fits inside KV_CHUNK, honors pinned k, and never
+// last committed anchor, fits the loaded lane, honors pinned k, and never
 // invokes confidence::choose on a context-only lookup proposal.
 fn prepare_step(
     k: usize,
     adaptive: bool,
     pos: usize,
+    limit: usize,
     prompt_len: usize,
     generated: &[i32],
     proposal: Proposal,
     choose_width: impl FnOnce() -> Result<usize>,
 ) -> Result<(Vec<i32>, StepOrigin)> {
-    let max = width(k, pos);
+    let max = width_for_ctx(k, pos, limit);
     let anchor = *generated.last().ok_or("no verified anchor")?;
-    if pos + 1 != prompt_len + generated.len() {
+    if pos >= limit || prompt_len.checked_add(generated.len()) != Some(pos + 1) {
         return Err("invalid DFlash2 anchor or cursor".into());
     }
     if max == 1 {
@@ -51,7 +52,7 @@ fn prepare_step(
         if t > max
             || !matches!(t, 2 | 4 | 8)
             || (!adaptive && t != max)
-            || pos + t > KV_CHUNK as usize
+            || t > limit - pos
             || hit.tokens.first() != Some(&anchor)
             || hit
                 .tokens
@@ -75,7 +76,7 @@ fn prepare_step(
     if t == 1 {
         return Ok((vec![anchor], StepOrigin::Plain));
     }
-    if tokens.first() != Some(&anchor) || tokens.len() < t {
+    if tokens.first() != Some(&anchor) || tokens.len() < t || tokens[..t].iter().any(|&id| !(0..VOCAB as i32).contains(&id)) {
         return Err("invalid DFlash2 anchor or cursor".into());
     }
     // A self-match may repeat a delimiter but change the value after it.
@@ -85,10 +86,6 @@ fn prepare_step(
     }
     tokens.truncate(t);
     Ok((tokens, StepOrigin::Drafter))
-}
-
-fn width(k: usize, pos: usize) -> usize {
-    width_for_ctx(k, pos, KV_CHUNK as usize)
 }
 
 fn eos(p: &GenParams, spec: &ModelSpec, id: i32) -> bool {
@@ -428,11 +425,10 @@ impl Resident<'_, '_> {
         let fusion = params.dfusion.as_ref();
         let k = if flash.is_none() && !fusion.is_some_and(|tap| tap.active) { 0 } else { k };
         let wide: Vec<usize> = s.pairs.iter().map(|p| p.plan.rows as usize).filter(|&t| t > 8).chain(s.block.as_ref().map(|b| b.rows)).collect();
-        // Keep the release DFusion and vision proposal protocols independent
-        // of the 4K text suffix index. Both use the same target verifier.
-        let use_lookup = cfg!(feature = "q4-direct-lookup") && k > 0 && flash.is_some()
-            && fusion.is_none() && images.is_empty() && wide.contains(&64)
-            && s.pairs[0].plan.max_ctx == KV_CHUNK;
+        // Only a Flash device stages the context-only programs. DFusion owns its proposals.
+        let lookup_min = (k > 0 && flash.is_some() && fusion.is_none())
+            .then(crate::engine::shared::spec::lookup::prompt_lookup_min).flatten();
+        let use_lookup = lookup_min.is_some();
         let format = s.pairs[0].plan.weight_format();
         let mut report = GenReport {
             prompt_tokens: prompt.len(),
@@ -583,7 +579,7 @@ impl Resident<'_, '_> {
         };
         let near = s.near;
         let mut lane;
-        let mut lookup;
+        let mut lookup = None;
         let mut pending_proposal;
         'prompt_pass: loop {
             if let Some(st) = s.steer.as_mut() {
@@ -661,11 +657,6 @@ impl Resident<'_, '_> {
                 }
             }
             lane.pictures.clone_from(&pictures);
-            lookup = use_lookup.then(|| SuffixLookup::new(host));
-            if let Some(index) = &mut lookup {
-                index.push_corpus(&params.lookup_extra_tokens);
-                index.push_committed(&prompt[..resume])?;
-            }
             // the device state is one a later request can go on from
             let mut consistent = !steer_tainted && !probe_prefix_only;
             pending_proposal = Proposal::Empty;
@@ -728,9 +719,6 @@ impl Resident<'_, '_> {
                         }
                         Read::Here(rows) => {
                             let end = from + rows;
-                            if let Some(index) = &mut lookup {
-                                index.push_committed(&prompt[from..end])?;
-                            }
                             s.live.prefill_progress(end as u64);
                             consistent = keeps_position(end, kept.tile(), false, primed);
                             kept.drained(s, &plan, from, &mut lane, consistent)?;
@@ -847,7 +835,6 @@ impl Resident<'_, '_> {
                     report.stopped_by_cancel = true;
                     return Ok(report);
                 }
-                if let Some(index) = &mut lookup { index.push_committed(&input[..n])?; }
                 let anchor = if last && !budget.is_exhausted() {
                     let block_shortlists = s.extract_shortlists(reader.remote, input.len())?;
                     let sl = block_shortlists.as_deref().map(|v| &v[n - 1]);
@@ -857,7 +844,15 @@ impl Resident<'_, '_> {
                 };
                 r.replace(n - 1, anchor);
                 if last && !budget.is_exhausted() {
-                    if let Some(index) = &mut lookup { index.push_committed(&[anchor])?; }
+                    // Index the actual prompt once, including a restored prefix, after its final
+                    // real row commits. Never index padded tiles or an abandoned steering pass.
+                    if let Some(minimum) = lookup_min {
+                        let mut index = SuffixLookup::from_prompt(
+                            host, lane.limit, minimum, prompt, &image_ids, &params.lookup_extra_tokens,
+                        )?;
+                        index.push_committed(&[anchor])?;
+                        lookup = Some(index);
+                    }
                 }
                 if let Some(draft) = flash.filter(|_| k > 0
                     && (!last
@@ -927,14 +922,14 @@ impl Resident<'_, '_> {
                        remaining: u64|
          -> Result<(Vec<i32>, StepOrigin)> {
             if use_lookup {
-                return prepare_step(if single && remaining == 1 { 0 } else { k }, adaptive, lane.pos,
+                return prepare_step(if single && remaining == 1 { 0 } else { k }, adaptive, lane.pos, lane.limit,
                     prompt.len(), &report.generated_tokens, proposal,
                     || flash.ok_or("missing DFlash2 device")?.choose(s, lane.prev, remaining.try_into()?));
             }
             let mut inputs = match proposal {
                 Proposal::Empty => Vec::new(),
                 Proposal::Drafter(v) => v,
-                _ => return Err("unexpected lookup outside 4K text replay".into()),
+                _ => return Err("unexpected lookup without a Flash suffix index".into()),
             };
             let next = &mut inputs;
             let max = width_for_ctx(k, lane.pos, lane.limit);

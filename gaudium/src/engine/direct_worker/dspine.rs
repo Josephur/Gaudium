@@ -155,7 +155,7 @@ pub(crate) fn start_dspine(
     let taps = super::Ask::selected(plan.as_ref(), cfg.probes_file.as_deref())
         .map_err(|e| e.to_string())?;
     // (the prompt tiles and kept positions are decided here, once: the worker plans them as told)
-    let cfg = &ds::kept_config(cfg, profile.is_some())?;
+    let cfg = &ds::with_commands(ds::kept_config(cfg, profile.is_some())?, profile.is_some())?;
     let plans = ds::serving_plans(cfg, profile.is_some(), Some(images))?;
     let park = ds::park_told(cfg, profile.is_some())?;
     let steer = crate::engine::direct_steer::resolve_patch(cfg.steer_file.as_ref(), &model)?

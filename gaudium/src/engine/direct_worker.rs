@@ -7,6 +7,8 @@
 //! One worker hosts the Direct engines of two model families (`qwen3::direct` and
 //! `qwen4::direct`), so it lives above both: neither family names the other.
 mod delivery;
+#[cfg(test)]
+mod environment_tests;
 mod dspine;
 mod embed;
 mod fusion;
@@ -50,8 +52,27 @@ fn command(profile: Option<&Path>) -> Command {
     settings(Command::new("/proc/self/exe"), profile)
 }
 
+// Private captures and timing experiments must be requested in the process running them.
+// In particular, skipping an engine can deliberately produce meaningless output.
+const LOCAL_DIAGNOSTICS: &[&str] = &[
+    "GAUDIUM_DIRECT_SKIP",
+    "GAUDIUM_DIRECT_OP_PROF",
+    "GAUDIUM_DIRECT_PROMPT_ROWS",
+    "GAUDIUM_Q4_CAPTURE_W12",
+    "GAUDIUM_Q4_CAPTURE_HOT",
+];
+
 /// `command` with the settings of a worker and no others.
-fn settings(mut command: Command, profile: Option<&Path>) -> Command {
+fn settings(command: Command, profile: Option<&Path>) -> Command {
+    for &key in LOCAL_DIAGNOSTICS {
+        if std::env::var_os(key).is_some() {
+            eprintln!("[direct] {key} is set in the parent only. The isolated Qwen worker ignores it.");
+        }
+    }
+    settings_from(command, profile, |key| std::env::var_os(key))
+}
+
+fn settings_from(mut command: Command, profile: Option<&Path>, get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Command {
     // Only explicit child settings and loader/runtime prerequisites cross.
     command.env_clear();
     for key in [
@@ -69,6 +90,8 @@ fn settings(mut command: Command, profile: Option<&Path>) -> Command {
         "GAUDI_CARDLOCK_DIR",
         "GAUDI_LIVE",
         "GAUDI_LIVE_DIR",
+        "GAUDIUM_LIVE_ROOT",
+        "GAUDI_CARD_NO_HBM_REPORT",
         "GAUDI_LIVE_TAG",
         // The card's number in the name of the memory record: without it a worker writes to card 0's record.
         crate::media::probe::ACCEL_INDEX_ENV,
@@ -109,14 +132,16 @@ fn settings(mut command: Command, profile: Option<&Path>) -> Command {
         // Each 512-row attention group job starts with scores the previous job computed (default on).
         "GAUDIUM_DIRECT_QK_AHEAD",
         "GAUDIUM_DIRECT_BF16_TAILS",
-        // Pass the same opt-in to the Direct verifier that built the parent plan.
+        // The worker proposes drafts and rebuilds the parent's prompt plan.
+        "GAUDIUM_DIRECT_PROMPT_LOOKUP",
+        "GAUDIUM_Q4_DIRECT_PROMPT_BLOCK",
         crate::engine::qwen4::direct::PREFILL_COMMIT_ENV,
         // Unused host prompt-cache budget passed to Direct workers.
         crate::engine::qwen4::ple_storage::DIRECT_CACHE_RAM_ENV,
         crate::engine::direct_steer::VERIFY_ENV,
         crate::synapse::upload::DIRECT_ENV,
     ] {
-        if let Some(value) = std::env::var_os(key) {
+        if let Some(value) = get(key) {
             command.env(key, value);
         }
     }
@@ -128,7 +153,7 @@ fn settings(mut command: Command, profile: Option<&Path>) -> Command {
         // --generate. The opener verifies the SCAL patch and firmware before
         // device acquisition. A Qwen3 stock deployment takes no private images.
         for key in ["SCAL_CFG_OVERRIDE_PATH", "HABANA_SCAL_BIN_PATH"] {
-            if let Some(path) = std::env::var_os(key) {
+            if let Some(path) = get(key) {
                 command.env(key, path);
             }
         }
@@ -267,11 +292,19 @@ fn spawn(
     // coefficient file. This supports the launcher's anonymous H6 memfd
     // without copying it to disk. All diagnostics go to the service stderr.
     let mut cmd = settings(crate::engine::multi_card::seat::program(cfg)?, profile);
+    // (a load planned with more room for commands opens through a copy of its profile that has it)
+    let wide = if cfg.more_commands.unwrap_or(0) > 0 {
+        let routed = spec.is_moe();
+        let root = if routed { crate::engine::direct_owner::routed_nic_root() } else { profile.map(Path::to_owned) };
+        Some(crate::engine::direct_owner::widen(&mut cmd, &root.ok_or("more room for commands without a staged profile")?, routed)?)
+    } else { None };
+    let copy = wide.as_ref().map(|w| w.root().to_owned());
+    let profile = profile.map(|p| copy.as_deref().unwrap_or(p));
     let together = cfg.card_at.is_some() && !ds.seed && !ds.tapped && !ds.embeds && ds.steer.is_none();
     if together {
         crate::engine::multi_card::seat::meet(&mut cmd, cfg);
     }
-    if q3 && profile.is_none() {
+    if q3 && profile.is_none() && wide.is_none() {
         if spec.is_moe() {
             // (one lane: no copy of the profile to keep)
             let _ = crate::engine::direct_owner::routed_environment(&mut cmd, 1)?;
@@ -306,6 +339,7 @@ fn spawn(
         state: State::Busy,
         repeats: Repeats::of_server(),
         together,
+        _wide: wide,
     };
     let init = (|| -> io::Result<Result<(), String>> {
         {
@@ -397,6 +431,8 @@ struct Worker {
     repeats: Repeats,
     /// It meets the workers of the alias's other cards to read prompts.
     together: bool,
+    /// The copy of the profile it was started on, which goes when the worker has ended.
+    _wide: Option<super::shared::nic_profile::Wide>,
 }
 
 impl Drop for Worker {

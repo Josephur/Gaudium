@@ -1521,7 +1521,7 @@ fn command_profile(
     images: bool,
     tower: Option<&Tower>,
     park: Option<&ParkPlan>,
-    observatory: usize,
+    [observatory, more]: [u64; 2],
 ) -> Result<commands::Profile> {
     let park = match park {
         Some(p) if prefix => super::reuse::pages(l, Some(p))?[1],
@@ -1536,13 +1536,23 @@ fn command_profile(
     let drafter = if l.geom.draft_layers > 0 && l.geom.draft_rows < 16 { commands::DFLASH2_WINDOWS } else { 0 };
     // (the kernel of the radar's rows has a window of its own)
     let drafter = drafter + usize::from(l.watch.is_some());
-    Ok(commands::Profile { counted, drafter, fp8: model.fp8_weights, kv8: l.kv8(), tall: l.tall(), prefix, images, encoder: tower.filter(|_| images).map(Tower::extent), park, lanes: None, wide: 0, steer: l.steer_layer.is_some(), observatory })
+    Ok(commands::Profile { counted, drafter, fp8: model.fp8_weights, kv8: l.kv8(), tall: l.tall(), prefix, images, encoder: tower.filter(|_| images).map(Tower::extent), park, lanes: None, wide: more, steer: l.steer_layer.is_some(), observatory: usize::try_from(observatory)? })
 }
 
-/// The command sets of a load of one lane.
+/// The command sets of a load of one lane, in the common command memory and what `p.wide` adds.
 fn command_sets(p: commands::Profile, l: &Layout) -> Result<Vec<Choice>> {
     let sets = p.for_context(l.paged_groups())?;
-    if step::whole::applies(l) { commands::filled(sets, l.geom.experts > 0) } else { Ok(sets) }
+    if step::whole::applies(l) { commands::filled(sets, l.geom.experts > 0, p.wide) } else { Ok(sets) }
+}
+
+/// The bytes for commands beyond the common ones that a load of one lane was planned with.
+fn more(cfg: &crate::engine::EngineConfig) -> u64 {
+    if cfg.lanes > 1 { 0 } else { cfg.more_commands.unwrap_or(0) }
+}
+
+/// The rows of the steps that a load runs in whole programs, where it does (`step::whole`).
+fn step_rows(source: &super::engine::Proposals) -> Vec<u32> {
+    [16, 8, 1].into_iter().filter(|&t| t == 1 || source.verifies(t)).collect()
 }
 
 /// All that the prompts of a load could have in the room for commands that several lanes have (`wide`).
@@ -1604,8 +1614,8 @@ pub(super) fn memory(
         hbm_bytes: room,
         shared_bytes: plan.shared_bytes(),
     };
-    // (a plan has more commands than the common room only where the owner has more: `lane_choice`)
-    let cfg = if l.geom.experts > 0 { cfg.validate_compact_wide()? } else { cfg.validate()? };
+    // (a plan has more commands than the common room only where the owner has more: `lane_choice`, `more`)
+    let cfg = if l.geom.experts > 0 { cfg.validate_compact_wide()? } else { cfg.validate_wide()? };
     let state = l
         .state_end
         .checked_sub(l.weight_bytes)
@@ -1717,11 +1727,11 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     }
     let taps = taps_of(cfg, &load.model, load.nic.is_some())?;
     let extra = taps.as_ref().map_or(0, DirectPlan::hbm_bytes);
-    let obs_pages = taps.as_ref().map_or(0, DirectPlan::command_pages);
+    let obs_pages = taps.as_ref().map_or(0, DirectPlan::command_pages) as u64;
     let tower = vision_tower(cfg, load.vision.as_ref())?;
     // a worker parks what its parent planned and admitted (`park_told`)
     let park = park_plan(cfg, &load.model, &load.proposals, load.nic.is_some())?;
-    let profile = command_profile(&load.model, &layout, keeps(cfg), load.vision.is_some(), tower.as_ref(), park.as_ref(), obs_pages)?;
+    let profile = command_profile(&load.model, &layout, keeps(cfg), load.vision.is_some(), tower.as_ref(), park.as_ref(), [obs_pages, more(cfg)])?;
     if matches!(purpose, Work::Lanes { .. }) != (cfg.lanes > 1) {
         return Err("a load of several lanes needs a server of them".into());
     }
@@ -1737,7 +1747,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
         (command_sets(profile, &layout)?, None)
     };
     if park.is_some() {
-        let bare = command_profile(&load.model, &layout, keeps(cfg), load.vision.is_some(), tower.as_ref(), None, obs_pages)?
+        let bare = command_profile(&load.model, &layout, keeps(cfg), load.vision.is_some(), tower.as_ref(), None, [obs_pages, more(cfg)])?
             .for_context(layout.paged_groups())?;
         let [a, b] = [&bare, &choices].map(|c| c.last().map_or(0, |c| c.coverage.mask()));
         if a != b {
@@ -1751,7 +1761,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     config.hbm_bytes += park.as_ref().map_or(0, ParkPlan::bytes);
     config.hbm_bytes += lanes.as_ref().map_or(0, batch::Plan::total);
     let routed = layout.geom.experts > 0;
-    let mut config = if routed { config.validate_compact_wide()? } else { config.validate()? };
+    let mut config = if routed { config.validate_compact_wide()? } else { config.validate_wide()? };
     let quant = fp8_pack::cache_dir_of(cfg);
     let host_caches = super::stream::HostCaches {
         quant: quant.as_deref(),
@@ -1851,7 +1861,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             .copied()
             .ok_or("unrecognized Direct command capacity")?;
         // The rows of the steps that run in whole programs.
-        let rows: Vec<u32> = [16, 8, 1].into_iter().filter(|&t| t == 1 || load.proposals.verifies(t)).collect();
+        let rows = step_rows(&load.proposals);
         let whole = lanes.is_none() && !routed && !matches!(load.proposals, super::engine::Proposals::Embed { .. }) && step::whole::applies(&layout);
         let choice = if whole { choice.beside_steps(profile, layout.paged_groups(), step::whole::wanted(&layout, &rows)?) } else { choice };
         let coverage = choice.coverage;
@@ -3671,7 +3681,7 @@ fn watched(cfg: &crate::engine::EngineConfig, model: &super::ModelSpec) -> Optio
 
 /// The one of `plans` that fits beside the load `one`, and the programs that load has then.
 pub(super) fn lanes_beside(model: &super::ModelSpec, one: &Layout, images: bool, tower: Option<&Tower>, taps: Option<&DirectPlan>, plans: Vec<batch::Plan>) -> Result<(Choice, batch::Plan)> {
-    lane_choice(command_profile(model, one, false, images, tower, None, taps.map_or(0, DirectPlan::command_pages))?, one.paged_groups(), plans)
+    lane_choice(command_profile(model, one, false, images, tower, None, [taps.map_or(0, DirectPlan::command_pages) as u64, 0])?, one.paged_groups(), plans)
 }
 
 /// The memory of the lanes `cfg` asks for beside the load `one`, which read images with `vs` or text
@@ -3690,6 +3700,30 @@ pub(super) fn lanes_plan(
     plan(one, taps.map_or(0, DirectPlan::hbm_bytes), tower.as_ref(), None, Some(&lanes), choice.plan)
 }
 
+/// Whether the common command memory leaves whole steps of a settled load of one lane out: what
+/// they are counted for (`step::whole::every_step`) is more than its largest set leaves them.
+// TODO(rusty-bends-overhaul): only the number of steps a load has depends on this count, never
+// whether it fits or what a step computes.
+pub(super) fn short_of_commands(cfg: &crate::engine::EngineConfig, model: &super::ModelSpec, source: &super::engine::Proposals, profile: bool) -> Result<bool> {
+    let cfg = &crate::engine::EngineConfig { more_commands: None, ..cfg.clone() };
+    let steer_layer = crate::engine::direct_steer::resolve_patch(cfg.steer_file.as_ref(), model)?.map(|p| p.layer);
+    let (gs, layout) = source.layout_observed_steered(model, cfg.max_ctx, keeps(cfg), tall(cfg), observed(cfg), watched(cfg, model), steer_layer)?;
+    if !step::whole::applies(&layout) {
+        return Ok(false);
+    }
+    let vs = (cfg.vision_max_patches > 0).then(|| crate::vision::VisionSpec::from_model_dir(&cfg.model_dir)).transpose()?;
+    let tower = vision_tower(cfg, vs.as_ref())?;
+    let obs_pages = taps_of(cfg, model, profile)?.as_ref().map_or(0, DirectPlan::command_pages) as u64;
+    let park = park_plan(cfg, model, source, profile)?;
+    let p = command_profile(model, &layout, keeps(cfg), vs.is_some(), tower.as_ref(), park.as_ref(), [obs_pages, 0])?;
+    let rows = step_rows(source);
+    let graphs: Vec<_> = gs.iter().filter(|g| rows.contains(&g.0)).map(|(t, g)| (*t, g)).collect();
+    let [want, wanted] = [step::whole::every_step(&graphs, &layout)?, step::whole::wanted(&layout, &rows)?];
+    let left = command_sets(p, &layout)?.last().ok_or("no Direct command plans")?.left_for_steps(p, layout.paged_groups(), wanted);
+    crate::engine::direct_prefix::note(format!("[gaudium] Direct {}: the whole steps of {} positions would take about {want} command pages, and the common memory leaves them {left}", source.name(), cfg.max_ctx));
+    Ok(want > left)
+}
+
 pub(super) fn plans(
     cfg: &crate::engine::EngineConfig,
     model: &super::ModelSpec,
@@ -3704,7 +3738,7 @@ pub(super) fn plans(
     let (gs, layout) = source.layout_observed_steered(model, cfg.max_ctx, keeps(cfg), tall(cfg), observed(cfg), watched(cfg, model), steer_layer)?;
     let taps = taps_of(cfg, model, profile)?;
     let extra = taps.as_ref().map_or(0, |p| p.hbm_bytes());
-    let obs_pages = taps.as_ref().map_or(0, DirectPlan::command_pages);
+    let obs_pages = taps.as_ref().map_or(0, DirectPlan::command_pages) as u64;
     // Before alias selection reserve the maximum across both modes.
     // At worker binding admit only the configured embedding layout.
     let vs = (cfg.vision_max_patches > 0 && images != Some(false))
@@ -3720,7 +3754,7 @@ pub(super) fn plans(
             if images.is_some_and(|value| value != visual) {
                 continue;
             }
-            let p = command_profile(model, &layout, keeps(cfg), visual, tower.as_ref(), park, obs_pages)?;
+            let p = command_profile(model, &layout, keeps(cfg), visual, tower.as_ref(), park, [obs_pages, more(cfg)])?;
             choices.extend(command_sets(p, &layout)?.into_iter().map(|c| (visual, c)));
         }
         choices

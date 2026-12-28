@@ -4,11 +4,71 @@ use super::*;
 use super::prefill_room::{prepared_lengths, Keep};
 use super::super::lossless::programs::compile_cached_prefill_program;
 
-/// Command pages that stay free, beyond the compile watermark, after the prompt programs of a lane
+/// Extra command pages generally kept beyond the compile watermark after the prompt programs of a lane
 /// behind the first are built at load: what the automatic tile width leaves for all other programs.
 /// The decode, draft and packed programs of the first requests come later and must not displace
 /// the experts.
 const OTHER_LANE_RESERVE_PAGES: usize = AUTO_CACHE_RESERVE_PAGES as usize;
+
+// TODO(rusty-bends-overhaul): leave the compile watermark and the decode reserve
+// untouched. Additional lanes also need space for packed and per-lane programs.
+fn room_for_full_only(free: usize, lanes: usize) -> bool {
+    free >= MIN_FREE_CMD_PAGES_FOR_COMPILE + if lanes == 1 { 4096 } else { OTHER_LANE_RESERVE_PAGES }
+}
+
+// TODO(rusty-bends-overhaul): select the unmasked program only for a full physical
+// tile and only on a cache hit. Never build the optional variant during a request.
+pub(super) fn select_prompt(
+    key: PrefillProgramKey,
+    valid: u32,
+    resident: impl FnOnce(&PrefillProgramKey) -> bool,
+) -> PrefillProgramKey {
+    let exact = PrefillProgramKey { full_only: true, ..key };
+    if valid == key.sub_rows && resident(&exact) { exact } else { key }
+}
+
+#[test]
+fn masked_prefill_uses_an_optional_program_only_for_resident_full_tiles() {
+    let key = PrefillProgramKey {
+        full_only: false,
+        lane: 0,
+        sub_rows: 1024,
+        border_row_offset: 0,
+        ctx_bucket: 8192,
+        state_parity: 0,
+        conv_slot_in: 0,
+        want_all_hidden: true,
+        want_last_row_head: true,
+        expert_class: ExpertClass::Reading,
+    };
+    for short in [17, 1009, 1013, 1023] {
+        assert_eq!(select_prompt(key, short, |_| unreachable!()), key);
+    }
+    assert_eq!(select_prompt(key, 1024, |_| false), key);
+    assert!(select_prompt(key, 1024, |k| k.full_only).full_only);
+    for (users, extra) in [(1, 4096), (2, OTHER_LANE_RESERVE_PAGES)] {
+        let reserve = MIN_FREE_CMD_PAGES_FOR_COMPILE + extra;
+        assert!(room_for_full_only(reserve, users));
+        assert!(!room_for_full_only(reserve - 1, users));
+    }
+}
+
+// Both lanes' steady decode programs are already resident. For the shared masked width,
+// count the compile watermark inside the reserve instead of holding those pages twice.
+// TODO(rusty-bends-overhaul): leave at least the compile watermark plus 1,024 pages for new keys.
+fn masked_pair_fits(free: usize) -> bool {
+    free >= OTHER_LANE_RESERVE_PAGES.max(MIN_FREE_CMD_PAGES_FOR_COMPILE + 1_024)
+}
+
+#[test]
+fn masked_prefill_two_lanes_keep_room_for_decode() {
+    let after_experts = 21_511 - 3_991 - 4_536;
+    assert!(masked_pair_fits(after_experts - 3_991));
+    assert!(!room_for_full_only(after_experts - 3_991, 2));
+    let after_second_lane = 18_200 - 2 * 3_991 - 4_536 - 2 * 128;
+    assert!(masked_pair_fits(after_second_lane));
+    assert!(!masked_pair_fits(MIN_FREE_CMD_PAGES_FOR_COMPILE + 1_023));
+}
 
 /// Whether the prompt programs of `lane` for one context length are built at load, with `free`
 /// command pages left. `floor` is what a build of the first lane asks for, `cost` what that build
@@ -166,7 +226,7 @@ impl DirectStageBackend {
     /// Pre-compiles one wide prefill width `sub_rows` across `buckets` into `prefill_cache` for every
     /// lane, warming `wide_moe_cache` once for `sub_rows` (shared across all lanes and context buckets).
     /// Each context length goes to all lanes before the next one, and a lane after the first builds
-    /// only while [`OTHER_LANE_RESERVE_PAGES`] more stay free: its programs wait for a second user.
+    /// while the reserve for decode stays free (see [`masked_pair_fits`] for two warm lanes).
     /// A `beside` width comes after the full one: it leaves room for the decode programs, which are
     /// prepared last then, and its experts only stay when those of both widths fit.
     /// Returns `(compiled_entries, wide_moe_warmed, hit_budget_limit)`.
@@ -175,6 +235,16 @@ impl DirectStageBackend {
         sub_rows: u32,
         buckets: &[u32],
         beside: bool,
+    ) -> Result<(usize, bool, bool), String> {
+        self.prewarm_prompt_width(sub_rows, buckets, beside, false)
+    }
+
+    fn prewarm_prompt_width(
+        &mut self,
+        sub_rows: u32,
+        buckets: &[u32],
+        beside: bool,
+        full_only: bool,
     ) -> Result<(usize, bool, bool), String> {
         let base = self.arena_base()?;
         let sram_arena = self.sram_arena().ok();
@@ -187,6 +257,9 @@ impl DirectStageBackend {
         let mut budget_stopped = false;
 
         let lanes = self.lane_states.len();
+        let masked_pair = lanes == 2 && self.prefill_options.mask_tail && !full_only
+            && sub_rows == PREFILL_MIXER_CHUNK_ROWS && !self.prefill_pool_pin
+            && !self.checked_tiles() && !beside && self.decode_cache.stats().entries > 0;
         let users = buckets.iter().flat_map(|&b| (0..lanes).map(move |lane| (b, lane)));
         // What the first lane took for each context length, and the lanes that went without one.
         let mut costs: BTreeMap<u32, usize> = BTreeMap::new();
@@ -198,6 +271,7 @@ impl DirectStageBackend {
             }
             let bound_lane = self.bound_lane(lane)?;
             let key = PrefillProgramKey {
+                full_only,
                 lane,
                 sub_rows,
                 border_row_offset: 0,
@@ -208,6 +282,10 @@ impl DirectStageBackend {
                 want_last_row_head: want_last_row_head && !self.arena.formats.lbf16_head,
                 expert_class: ExpertClass::Reading,
             };
+            // A second program is only useful beside a resident masked one.
+            if full_only && !self.prefill_cache.contains(&PrefillProgramKey { full_only: false, ..key }) {
+                continue;
+            }
             if !self.prefill_cache.contains(&key) {
                 let min_free = if self.prefill_pool_pin {
                     self.stage_prefill_pool_budget(sub_rows, ctx_bucket)?.target_free(None)
@@ -226,7 +304,17 @@ impl DirectStageBackend {
                         .as_mut()
                         .ok_or_else(|| "DirectStageBackend already closed".to_string())?;
                     let free_before = live.session.free_command_pages();
-                    if !prewarm_fits(lane, free_before, min_free, costs.get(&ctx_bucket).copied()) {
+                    let cost = costs.get(&ctx_bucket).copied();
+                    let fits = if masked_pair {
+                        match (lane, cost) {
+                            (0, _) => masked_pair_fits(free_before),
+                            (_, Some(pages)) => masked_pair_fits(free_before.saturating_sub(pages)),
+                            (_, None) => false,
+                        }
+                    } else {
+                        prewarm_fits(lane, free_before, min_free, cost)
+                    };
+                    if !fits || (full_only && !room_for_full_only(free_before, lanes)) {
                         if let Some(donor) = donor {
                             donor.release_if_unique(&mut live.session);
                         }
@@ -261,13 +349,25 @@ impl DirectStageBackend {
                     if let Some(donor) = donor {
                         donor.release_if_unique(&mut live.session);
                     }
+                    let Some(built) = built.transpose() else { continue };
                     let took = free_before.saturating_sub(live.session.free_command_pages());
+                    // Optional programs never reclaim space or displace a mandatory width.
+                    let remaining = live.session.free_command_pages();
+                    if built.is_ok() && ((full_only && !room_for_full_only(remaining, lanes))
+                        || (masked_pair && !masked_pair_fits(remaining)))
+                    {
+                        if let Ok(p) = built {
+                            p.release(&mut live.session);
+                        }
+                        budget_stopped = true;
+                        break 'outer;
+                    }
                     if lane == 0 && built.is_ok() {
                         costs.insert(ctx_bucket, took);
                     }
                     if self.profile_enabled {
                         write_stage_stderr_line(&format!(
-                            "[PROFILE prewarm_prefill stage {}] lane={lane} T={sub_rows} ctx_bucket={ctx_bucket} built={} cmd_pages={took} free_pages={}\n",
+                            "[PROFILE prewarm_prefill stage {}] lane={lane} T={sub_rows} ctx_bucket={ctx_bucket} built={} cmd_pages={took} free_pages={} full_only={full_only}\n",
                             self.arena.rank,
                             built.is_ok(),
                             live.session.free_command_pages(),
@@ -284,7 +384,7 @@ impl DirectStageBackend {
                         },
                     }
                 };
-                let wide_specs: Vec<_> = if !wide_moe_warmed && (!beside || self.narrow_fits_beside(sub_rows)?) {
+                let wide_specs: Vec<_> = if !full_only && !wide_moe_warmed && (!beside || self.narrow_fits_beside(sub_rows)?) {
                     compiled
                         .steps
                         .iter()
@@ -497,6 +597,13 @@ impl DirectStageBackend {
                     }
                 }
             }
+        }
+        // Try the cheaper path for aligned tiles last. It shares the masked program's
+        // experts. A small pool, a missing entry or a later eviction leaves masking in use.
+        if self.prefill_options.mask_tail && sub_rows == PREFILL_MIXER_CHUNK_ROWS
+            && !two_widths && !self.prefill_pool_pin && !self.checked_tiles()
+        {
+            compiled_count += self.prewarm_prompt_width(sub_rows, &buckets, false, true)?.0;
         }
         if self.profile_enabled && compiled_count > 0 {
             write_stage_stderr_line(&format!(
@@ -935,6 +1042,7 @@ impl DirectStageBackend {
     ) -> Result<PrefillProgramKey, String> {
         let slots = self.bound_lane(lane)?.gdp.first().map_or(2, |g| g.slots);
         Ok(PrefillProgramKey {
+            full_only: false,
             lane,
             sub_rows,
             border_row_offset,
@@ -948,7 +1056,8 @@ impl DirectStageBackend {
     }
 
     /// Compiles the prefill program of `key` unless it is there already.
-    pub(super) fn ensure_prefill_program(&mut self, key: PrefillProgramKey) -> Result<(), String> {
+    /// Returns false when the masked build declined before dispatch.
+    pub(super) fn ensure_prefill_program(&mut self, key: PrefillProgramKey) -> Result<bool, String> {
         let bound_lane = self.bound_lane(key.lane)?;
         let base = self.arena_base()?;
         let sram_arena = self.sram_arena().ok();
@@ -1031,6 +1140,7 @@ impl DirectStageBackend {
                 compiled?
             };
             self.step_profile.prepare_us += t0.elapsed().as_secs_f64() * 1e6;
+            let Some(compiled) = compiled else { return Ok(false) };
             let mut guard = self.shared.lock().map_err(|_| "SharedCardSession poisoned")?;
             let live = guard
                 .as_mut()
@@ -1067,7 +1177,7 @@ impl DirectStageBackend {
                 ));
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Executes one chunk-aligned wide prefill segment (`sub_rows >= 32`, multiple of 16,
@@ -1090,7 +1200,7 @@ impl DirectStageBackend {
         expert_class: ExpertClass,
         out: &mut LaneRowsOutput,
         between: &mut dyn TileBreak<Self>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let mut pinned_prefill: Option<PrefillProgramKey> = None;
         let res = self.exec_cached_prefill_segment_inner(
             lane,
@@ -1133,14 +1243,17 @@ impl DirectStageBackend {
         out: &mut LaneRowsOutput,
         between: &mut dyn TileBreak<Self>,
         pinned_prefill: &mut Option<PrefillProgramKey>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let key = self.prefill_key(
             lane, cur_pos, sub_rows, border_row_offset, (ctx_bucket, conv_slot_in),
             (want_all_hidden, want_last_row_head), expert_class,
         )?;
+        let key = select_prompt(key, valid_rows, |k| self.prefill_cache.contains(k));
         let is_first_stage = self.arena.rank == 0;
         let is_last_stage = self.arena.rank + 1 == self.arena.world_size;
-        self.ensure_prefill_program(key)?;
+        if !self.ensure_prefill_program(key)? {
+            return Ok(false);
+        }
         let _ = self.prefill_cache.pin(key);
         *pinned_prefill = Some(key);
 
@@ -1247,7 +1360,9 @@ impl DirectStageBackend {
                 // Everything the tile holds now lies in its scratch and its lane. A step may have
                 // pushed the program out of the cache; the same key gives the same addresses.
                 self.let_steps_in(between)?;
-                self.ensure_prefill_program(key)?;
+                if !self.ensure_prefill_program(key)? {
+                    return Err("cannot replace a prompt program during execution".into());
+                }
             }
         }
 
@@ -1324,7 +1439,7 @@ impl DirectStageBackend {
                 out.last_hidden_bf16.extend(h1);
             }
         }
-        Ok(())
+        Ok(true)
     }
 }
 

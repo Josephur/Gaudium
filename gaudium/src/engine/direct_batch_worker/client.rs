@@ -50,6 +50,9 @@ pub(super) struct Images {
 pub(crate) struct Features<'a> {
     /// The staged NIC profile the worker opens through.
     pub staged: Option<&'a Path>,
+    /// The bytes for commands beyond the common ones that its load was planned with
+    /// (`direct_owner::CommandArea::WIDE`): the worker then opens through a copy of that profile.
+    pub more_commands: u64,
     /// The step taps it runs.
     pub taps: Option<taps::Ask>,
     /// The image input it takes.
@@ -109,7 +112,7 @@ pub(crate) fn start_featured<F>(
 where
     F: FnOnce(&EngineConfig, u64) -> Reply<(ModelSpec, MemReport, u64)>,
 {
-    let Features { staged, taps: ask, vision, audio, drafter, lanes_taps, lanes_draft, lanes_media } = features;
+    let Features { staged, more_commands, taps: ask, vision, audio, drafter, lanes_taps, lanes_draft, lanes_media } = features;
     if !profile.dense_conversion {
         super::super::fp8_graph::require_bf16(cfg, profile.long_name)?;
     }
@@ -146,13 +149,16 @@ where
     let (parent, socket) = UnixStream::pair().map_err(|e| e.to_string())?;
     let link = Link::new(parent).map_err(|e| e.to_string())?;
     let mut cmd = super::super::multi_card::seat::program(cfg)?;
-    let copy = match profile.environment {
+    let mut copy = match profile.environment {
         Environment::Inherited => None,
         Environment::Stock => direct_owner::stock_environment(&mut cmd).map(|()| None)?,
         Environment::Routed => direct_owner::routed_environment(&mut cmd, lanes as usize)?,
     };
-    if let Some(root) = staged {
-        direct_owner::profile_environment(&mut cmd, root);
+    match staged {
+        Some(root) if more_commands > 0 => copy = Some(direct_owner::widen(&mut cmd, root, false)?),
+        Some(root) => direct_owner::profile_environment(&mut cmd, root),
+        None if more_commands > 0 => return Err("more room for commands without a staged profile".into()),
+        None => {}
     }
     let open = direct_owner::configure(&mut cmd, grant)?;
     let cfg_cow = super::super::qwen4_ple::tell_worker_ple(

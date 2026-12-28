@@ -118,6 +118,7 @@ impl DirectStageBackend {
         };
         let outputs = (want_hidden, want_head && segments.len() == 1);
         let key = self.prefill_key(lane, cur_pos, sub_rows, 0, fits, outputs, class)?;
+        let key = super::prefill::select_prompt(key, valid_rows, |k| self.prefill_cache.contains(k));
         // Under GAUDIUM_NEMO_PREFILL_POOL_PIN=1, throttle prepare_ahead whenever preparing the
         // next prefill bucket cannot fit by dropping only stale/unpinned prefill_cache entries
         // (never evicting wide_moe_cache or decode_cache speculatively).
@@ -155,7 +156,9 @@ impl DirectStageBackend {
         } else {
             None
         };
-        self.ensure_prefill_program(key)?;
+        if !self.ensure_prefill_program(key)? {
+            return Ok(());
+        }
 
         let experts: Vec<_> = self
             .prefill_cache

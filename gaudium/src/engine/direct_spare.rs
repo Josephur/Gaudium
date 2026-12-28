@@ -51,7 +51,6 @@ impl LeftOut {
         self.0.entry(kind).or_default().push(which);
     }
 
-    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -70,15 +69,23 @@ impl std::fmt::Display for LeftOut {
     }
 }
 
-/// The order to prepare programs of widths up to `most` in, by what each saves: the widest first,
-/// which alone serves every need, then the powers of two, where contexts and the limits of clients
-/// end, then the rest. A width saves the difference to the next one there is, for each need it
-/// newly serves, and a need counts by its share of replies if every doubling has as many.
-// TODO(rusty-bends-overhaul): the order starts with `most` and has every width up to it once.
-pub(crate) fn saving_order(most: u32) -> Vec<u32> {
-    let mut out: Vec<u32> = (most > 0).then_some(most).into_iter().collect();
+/// The widths up to `most` that have programs of their own, ascending: every one up to 8, then four to
+/// each doubling, and `most`. A need runs at most a quarter more than it asks for.
+// TODO(rusty-bends-overhaul): the widths ascend strictly from 1 to `most`.
+pub(crate) fn sizes(most: u32) -> Vec<u32> {
+    (1..=most).filter(|&n| n == most || n.is_multiple_of((n.next_power_of_two() / 8).max(1))).collect()
+}
+
+/// The order to prepare programs of the widths `sizes`, ascending, by what each saves: the widest
+/// first, which alone serves every need, then the powers of two, where contexts and the limits of
+/// clients end, then the rest. A width saves the difference to the next one there is, for each need
+/// it newly serves, and a need counts by its share of replies if every doubling has as many. Only
+/// widths a load may have are ranked: one it never has would lower what those beside it seem to save.
+// TODO(rusty-bends-overhaul): the order starts with the widest and has every width of `sizes` once.
+pub(crate) fn saving_order(sizes: &[u32]) -> Vec<u32> {
+    let mut out: Vec<u32> = sizes.last().copied().into_iter().collect();
     for doubling in [true, false] {
-        let mut rest: Vec<u32> = (1..most).filter(|w| w.is_power_of_two() || !doubling).filter(|w| !out.contains(w)).collect();
+        let mut rest: Vec<u32> = sizes.iter().copied().filter(|w| w.is_power_of_two() || !doubling).filter(|w| !out.contains(w)).collect();
         while let Some(i) = (0..rest.len()).max_by(|&a, &b| saves(&out, rest[a]).total_cmp(&saves(&out, rest[b]))) {
             out.push(rest.remove(i));
         }
@@ -177,13 +184,13 @@ mod tests {
 
     #[test]
     fn the_widest_program_comes_first_and_every_width_once() {
-        assert!(saving_order(0).is_empty());
-        for most in 1..=64 {
-            let order = saving_order(most);
+        assert!(saving_order(&[]).is_empty() && sizes(0).is_empty());
+        for (most, widths) in (1..=64).flat_map(|n| [(n, (1..=n).collect()), (n, sizes(n))]) {
+            let order = saving_order(&widths);
             assert_eq!(order[0], most);
             let mut all = order.clone();
             all.sort_unstable();
-            assert_eq!(all, (1..=most).collect::<Vec<_>>());
+            assert_eq!(all, widths);
             // whatever is left out behind the first, no need is without a program
             for n in 1..=order.len() {
                 let mut have = ByWidth::default();
@@ -191,7 +198,24 @@ mod tests {
                 assert!((1..=most).all(|need| have.serving(need).is_some_and(|x| x.0 >= need)));
             }
         }
-        assert_eq!(saving_order(16)[..8], [16, 4, 8, 2, 1, 12, 6, 10]);
+        assert_eq!(saving_order(&(1..=16).collect::<Vec<_>>())[..8], [16, 4, 8, 2, 1, 12, 6, 10]);
+    }
+
+    #[test]
+    fn a_need_runs_at_most_a_quarter_more_than_it_asks_for() {
+        for most in 1..=256 {
+            let own = sizes(most);
+            assert_eq!((own[0], own.last().copied()), (1, Some(most)));
+            assert!(own.windows(2).all(|w| w[0] < w[1] && 4 * w[1] <= 5 * (w[0] + 1).max(8)), "{most}: {own:?}");
+        }
+        assert_eq!(sizes(64), [1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64]);
+    }
+
+    // Behind the powers of two come the widths in the widest gaps. Ranked among widths no load has,
+    // those in the gaps of the long contexts came last, and a load without room for all had none there.
+    #[test]
+    fn the_widest_gaps_are_filled_first() {
+        assert_eq!(saving_order(&sizes(64)), [64, 16, 4, 32, 8, 2, 1, 48, 24, 40, 12, 56, 20, 6, 28, 10, 3, 14, 5, 7]);
     }
 
     // Kinds that do as much work take turns, and one that does little comes in where it saves most.
@@ -203,7 +227,7 @@ mod tests {
         for kind in 0..3 {
             assert_eq!(got.iter().filter(|x| x.0 == kind).map(|x| x.1).collect::<Vec<_>>(), powers);
         }
-        assert_eq!(merged(&[(1.0, saving_order(16))]).into_iter().map(|x| x.1).collect::<Vec<_>>(), saving_order(16));
+        assert_eq!(merged(&[(1.0, saving_order(&sizes(16)))]).into_iter().map(|x| x.1).collect::<Vec<_>>(), saving_order(&sizes(16)));
         assert!(merged(&[]).is_empty() && merged(&[(1.0, vec![])]).is_empty());
     }
 
@@ -214,7 +238,7 @@ mod tests {
     fn every_need_has_a_program_whatever_the_room() -> Result<(), String> {
         const ALONE: u32 = 120;
         for most in [1, 2, 3, 4, 8, 13, 16] {
-            let order = saving_order(most);
+            let order = saving_order(&(1..=most).collect::<Vec<_>>());
             for room in (ALONE..3000).step_by(7) {
                 for order in [&order[..], &order[1..]] {
                     let mut pool = (room, false);

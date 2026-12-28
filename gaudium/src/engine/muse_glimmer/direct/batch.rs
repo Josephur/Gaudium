@@ -1906,7 +1906,7 @@ impl BatchEngine {
         let cfg = crate::engine::direct_owner::stock_config(req_hbm + encoder.iter().flatten().sum::<u64>() + load.read_bytes())?;
         let arcs = VerifiedArcs::default();
         let session = match profile {
-            Some(root) => stock::open(root, cfg.hbm_bytes, &[stock::whole_arena()?], &owner.lease, &arcs)?,
+            Some(root) => stock::open(root, cfg.hbm_bytes, &[stock::whole_arena(false)?], &owner.lease, &arcs)?,
             None => crate::engine::direct_hbm::on_its_card(DagSession::open_stock_sram(cfg)?)?,
         };
         let mut session = Held::new(session, ended);

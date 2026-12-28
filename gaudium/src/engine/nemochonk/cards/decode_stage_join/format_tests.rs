@@ -129,6 +129,7 @@ fn tiles_with(
             for wide in [false, true] {
                 for &sub_rows in widths {
                     let key = PrefillProgramKey {
+                        full_only: false,
                         lane: 0,
                         sub_rows,
                         border_row_offset: 0,
@@ -308,6 +309,7 @@ fn a_prompt_tile_leaves_the_v2_experts_their_scratch_in_every_format() {
                 for &sub_rows in &widths {
                     let what = format!("{cards} cards, case {case}, stage {}, {sub_rows} of {tile_rows} rows", stage.rank);
                     let key = PrefillProgramKey {
+                        full_only: false,
                         lane: 0,
                         sub_rows,
                         border_row_offset: 0,

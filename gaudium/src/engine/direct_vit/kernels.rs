@@ -161,6 +161,7 @@ static PRE_RMS_SWIGLU: [TableKernel; 6] = [
         validate: gated_gelu,
     },
     TableKernel {
+        // kernel mode: vit_adapter_act_gaudi2.c: if (mode == 0) { RUN_ACT(IDENT) } else if (mode == 1) { RUN_ACT(GELU_TANH) }
         file: "vit_adapter_act_gaudi2.o",
         pin: pin("e86b51777329da22d4f9a09b294898967f529ee95a4e1d5a70748821772f1a9539c97f067f32030cf07c15958fb2b998"),
         operands: &[Input(F32), Input(F32), Output(Bf16)],

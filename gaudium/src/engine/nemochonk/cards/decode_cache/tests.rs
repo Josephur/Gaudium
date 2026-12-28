@@ -44,6 +44,16 @@ use g2cf_exec::{
 const STOCK_COMPLETION_DEPTH: u32 = 128;
 const STOCK_SHARED_PAGES: usize = (MAX_STOCK_SHARED_BYTES / 4096) as usize;
 
+/// A prime or draft program in the order of joined pure BF16: no node or wait is lost, and it fits.
+pub(super) fn check_bf16_burst(wired: &[g2cf_exec::packets::dag::Node], buffers: &[Span], reuse: &[Span]) {
+    let issued = super::super::decode_stage_join::StageOrder::Bf16Burst.for_mtp().issue(wired.to_vec()).unwrap();
+    assert_eq!(wired.len(), issued.len());
+    let again = Dag::with_tiled_reuse(issued.clone(), buffers, reuse).unwrap();
+    assert!(again.iter().zip(&issued).all(|(a, b)| a.after == b.after));
+    let pages = Dag::tiled_window_pages(&issued, reuse, STOCK_COMPLETION_DEPTH).unwrap();
+    assert!((1..STOCK_SHARED_PAGES).contains(&pages));
+}
+
 struct HostPinnedLauncher<'a> {
     n2: HostLauncher<'a>,
     backing: Span,
@@ -596,6 +606,7 @@ fn mtp_cached_prime_and_draft3_pass_stock_dataflow_for_nano_and_flash() {
                 &grp0.reuse,
             )
             .unwrap_or_else(|e| panic!("{label} MTP KV-only Prime({rows}) with_tiled_reuse: {e:?}"));
+            check_bf16_burst(&wired, &[backing], &grp0.reuse);
             let pages = Dag::tiled_window_pages(&wired, &grp0.reuse, STOCK_COMPLETION_DEPTH)
                 .unwrap_or_else(|e| panic!("{label} MTP KV-only Prime({rows}) pages: {e:?}"));
             assert!(pages > 0 && pages < STOCK_SHARED_PAGES / 8);
@@ -975,6 +986,7 @@ fn joined_decode_and_mtp_programs_pass_wide_moe_mixed_pipeline_for_nano_and_flas
                         .unwrap_or_else(|e| {
                             panic!("{label} single-DAG {mode_tag} searched={searched} with_tiled_reuse: {e:?}")
                         });
+                        check_bf16_burst(&wired, &[backing, sram_backing], &grp.reuse);
                         let pages = Dag::tiled_window_pages(&wired, &grp.reuse, STOCK_COMPLETION_DEPTH)
                             .unwrap_or_else(|e| {
                                 panic!("{label} single-DAG {mode_tag} searched={searched} pages: {e:?}")
@@ -1127,6 +1139,7 @@ fn mtp_prime_from_hbm_and_prime_batch_dags_pass_stock_window_checks_for_nano_and
         // 1. Plan canonical T=1,024 cached prefill and verify `all_hidden` and `block_work`
         //    are strictly disjoint so zero-copy `PrimeFromHbm(1024)` works directly in HBM!
         let prefill_key = PrefillProgramKey {
+            full_only: false,
             lane: 0,
             sub_rows: 1_024,
             border_row_offset: 0,
@@ -1235,6 +1248,7 @@ fn mtp_prime_from_hbm_and_prime_batch_dags_pass_stock_window_checks_for_nano_and
         );
         let wired = Dag::with_tiled_reuse(grp.nodes.clone(), &[backing], &grp.reuse)
             .unwrap_or_else(|e| panic!("{label} PrimeFromHbm(1024) with_tiled_reuse: {e:?}"));
+        check_bf16_burst(&wired, &[backing], &grp.reuse);
         let pages = Dag::tiled_window_pages(&wired, &grp.reuse, STOCK_COMPLETION_DEPTH)
             .unwrap_or_else(|e| panic!("{label} PrimeFromHbm(1024) pages: {e:?}"));
         assert!(

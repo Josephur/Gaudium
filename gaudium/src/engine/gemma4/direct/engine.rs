@@ -11,6 +11,8 @@ use super::taps;
 use crate::engine::direct_audio::AudioInput;
 use crate::engine::direct_lanes::{lanes_config, LaneKeep};
 use crate::engine::direct_load::{packing::load_threads, WeightFiles};
+use crate::engine::direct_owner::{holds_more_commands, more_commands, note_common_commands, with_more_commands};
+use crate::engine::direct_plans::Plans;
 use crate::engine::direct_prefix::MAX_SLOTS;
 use crate::engine::direct_vit::{DirectVit, Tower};
 use crate::engine::fp8_onescale::Fp8Files;
@@ -54,6 +56,8 @@ pub(crate) struct Admitted {
     /// Validated activation steering plan when `--steer` is configured.
     pub(crate) steer: Option<crate::engine::direct_steer::SteerPlan>,
     pub(crate) layout: Layout,
+    /// What the load has for commands beyond the common ones (`direct_owner::CommandArea::WIDE`, or 0).
+    pub(crate) more: u64,
     pub(crate) report: MemReport,
     pub(crate) total: u64,
 }
@@ -177,14 +181,43 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
         None => plan_kept(cfg, &layout, base + tap_bytes + encoder_bytes.as_flattened().iter().sum::<u64>(), card)?,
     };
     let (report, total) = report(&layout, &kept, tap_bytes, encoder_bytes)?;
+    let more = match cfg.more_commands {
+        Some(told) => told,
+        None if cfg.lanes > 1 || !holds_more_commands(total, card) => 0,
+        None => {
+            let mut ks = super::draft::Widths::default();
+            for (own, x) in &draft {
+                ks[x.maker() as usize] = own.ks.iter().map(|&k| k as u32).collect();
+            }
+            let short = short(&d, ctx, &extra, &ks, [tower.is_some(), hearing.is_some()])?;
+            if short && !profile {
+                note_common_commands("Gemma 4 Direct");
+            }
+            more_commands(short && profile, total, card)
+        }
+    };
+    let (report, total) = with_more_commands((report, total), more);
     let mut eos = spec.eos_token_ids.clone();
     for id in gen_eos {
         if !eos.contains(&id) {
             eos.push(id);
         }
     }
-    Ok(Admitted { spec, d, ctx, eos, kept, taps, tap_bytes, images, tower, encoder_bytes, audio, hearing, draft, fp8, suppress, steer, layout, report, total })
+    Ok(Admitted { spec, d, ctx, eos, kept, taps, tap_bytes, images, tower, encoder_bytes, audio, hearing, draft, fp8, suppress, steer, layout, more, report, total })
 }
+
+/// `runtime::short_of_commands`, counted once for the same load. `encoders`: whether it has a vision
+/// tower and an audio encoder on the card.
+fn short(d: &G4Dims, ctx: u32, extra: &Extra, ks: &super::draft::Widths, encoders: [bool; 2]) -> Reply<bool> {
+    static COUNTED: Plans<bool> = Plans::new(64);
+    // (the programs of a steered load have a launch more in each of a few layers)
+    let extra = Extra { steer: None, ..extra.clone() };
+    let pages = encoders.into_iter().filter(|on| *on).count() * ENCODER_PAGES;
+    COUNTED.get(format!("{d:?} {ctx} {extra:?} {ks:?} {pages}"), || super::runtime::short_of_commands(d, ctx, &extra, ks, pages).map_err(|e| format!("count the command pages of a load: {e}")))
+}
+
+/// More than the command pages of an encoder: the towers of the sizes take 232 and 238.
+const ENCODER_PAGES: usize = 256;
 
 /// What a load of several lanes holds beside its one-lane layout, the readers of its `taps` and its
 /// `encoders` (`None`: it has one lane): their caches, and as many kept prompt positions a lane as fit

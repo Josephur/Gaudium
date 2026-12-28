@@ -155,6 +155,7 @@ fn serving_command_pages_at_sixteen_slots() {
             });
             assert!(packed[1] * 4 <= trunk_page_shares(16).1, "{label} {packed:?}");
             let key = PrefillProgramKey {
+                full_only: false,
                 lane: 0,
                 sub_rows: 1024,
                 border_row_offset: 0,

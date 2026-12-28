@@ -120,7 +120,7 @@ mod tests {
             "Checkpoint::open(", "HostPle::open(", "setup.files(",
         ];
         const GRANT: [&str; 3] = ["direct_owner::acquire(", "Owner::open(", "Lease::acquire"];
-        const KNOWN: [(&str, &str); 56] = [
+        const KNOWN: [(&str, &str); 57] = [
             ("gemma4/direct/calibrate.rs", "calibrate"), ("gemma4/direct/check.rs", "check"), ("gemma4/direct/engine.rs", "admit"),
             ("gemma4/direct/engine.rs", "files"),
             ("inkling2/direct/cli.rs", "run"), ("inkling2/direct/draft.rs", "file"), ("inkling2/direct/runtime.rs", "describe_tiled"),
@@ -134,7 +134,8 @@ mod tests {
             ("muse_glimmer/direct/spec.rs", "parse_draft_logit_scale_json"),
             ("qwen3/direct/batch.rs", "run_cli"), ("qwen3/direct/batch_worker.rs", "start_with_grant"), ("qwen3/direct/engine.rs", "load_with_transport"),
             ("qwen3/direct/engine.rs", "qualify"), ("qwen3/direct/engine.rs", "target"), ("qwen3/direct/engine.rs", "vision"),
-            ("qwen3/direct/runtime.rs", "plans"), ("qwen3/direct/runtime.rs", "run"), ("qwen3/direct/stream.rs", "open"),
+            ("qwen3/direct/runtime.rs", "plans"), ("qwen3/direct/runtime.rs", "run"), ("qwen3/direct/runtime.rs", "short_of_commands"),
+            ("qwen3/direct/stream.rs", "open"),
             ("qwen4/direct/batch_worker.rs", "start_with_grant"), ("qwen4/direct/decode.rs", "load_with_transport"), ("qwen4/direct/decode.rs", "run"),
             ("qwen4/direct/decode.rs", "vision_site"), ("qwen4/direct/decode/speculative.rs", "run"), ("qwen4/direct/draft/store.rs", "open"),
             ("qwen4/direct/group.rs", "tables"), ("qwen4/direct/multi/batch.rs", "add_terminator"), ("qwen4/direct/multi/batch.rs", "open_ple"),
