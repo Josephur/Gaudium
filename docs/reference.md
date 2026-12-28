@@ -2126,8 +2126,10 @@ Generate options:
                         raw banks in turn, QKV/indexer overlap, one pass over 64K keys for
                         prompt pieces; the score rounding stays the same), default 0,
                         GAUDIUM_NEMO_PREFILL_MASK_TAIL=0|1 to run a partial prompt in one
-                        padded wide tile with masked state and cache writes (default 1,
-                        overrides PREFILL_BUCKETS, uses reading steps for up to 16 rows),
+                        padded wide tile with masked state and cache writes (default on
+                        for one card, one lane and 1,024-row tiles with V2 FP8 experts
+                        outside the exact tile path, otherwise off. When enabled it
+                        overrides PREFILL_BUCKETS and reads up to 16 rows as steps),
                         GAUDIUM_NEMO_PREFILL_BUCKETS=0|1 to split non-1,024 prompt tails into
                         canonical cached tile widths (512..=1) and prewarm them under
                         GAUDIUM_NEMO_PREWARM=1, default 0,

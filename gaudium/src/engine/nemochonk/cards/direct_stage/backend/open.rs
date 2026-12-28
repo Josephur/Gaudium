@@ -97,7 +97,7 @@ impl DirectStageBackend {
             .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         let stage_order = StageOrder::resolve(stage_order.as_ref().map(|v| v.to_string_lossy()).as_deref(), bf16_join, &formats)?;
         check_v2_overlap(want_v2_moe)?;
-        let mut prefill_options = PrefillOptions::from_env()?;
+        let mut prefill_options = PrefillOptions::for_load(arena.world_size, arena.lanes, arena.border_rows, &formats)?;
         let prefill_buckets = prefill_buckets_from_env()? || prefill_options.mask_tail;
         let h6 = Coefficients::verify(H6_VERSION, h6_bytes)
             .map_err(|e| format!("verify H6 ({} B): {e}", h6_bytes.len()))?;

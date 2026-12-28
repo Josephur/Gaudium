@@ -111,7 +111,6 @@ pub fn run_ref_check(args: &[String]) -> Result<(), String> {
     }
 
     let prefill_buckets = prefill_buckets_from_env()?;
-    let mask_tail = mask_tail_from_env()?;
     let model_dir = model_dir.ok_or("pass --model <dir>")?;
     let kernels_dir = kernels_dir.ok_or("pass --kernels <dir>")?;
     let h6_path = h6_path.ok_or("pass --h6 <path>")?;
@@ -147,6 +146,7 @@ pub fn run_ref_check(args: &[String]) -> Result<(), String> {
 
     let spec = NemoChonkSpec::from_dir(&model_dir).map_err(|e| e.to_string())?;
     let formats = StageFormats::from_env(&spec)?;
+    let mask_tail = PrefillOptions::for_load(n, lanes, border_rows, &formats)?.mask_tail;
     let spec = spec.with_scan(&formats, true)?;
     let mut state_opts = spec.default_state_opts(max_ctx, lanes as u64);
     state_opts.kv_format = if bf16_kv {

@@ -1099,7 +1099,6 @@ pub(crate) fn open_live_for_alias(
     model_label: &str,
 ) -> Result<Box<dyn GenEngine>, String> {
     let prefill_buckets = prefill_buckets_from_env()?;
-    let mask_tail = super::scheduler::mask_tail_from_env()?;
     let pci_list = resolve_cards_list(cfg.cards.as_deref())?;
     let cards = parse_pci_list(&pci_list)?;
     // Before any card opens: the cards read the same variable and refuse the same values.
@@ -1198,6 +1197,7 @@ pub(crate) fn open_live_for_alias(
             readers,
             formats,
         ))?;
+    let prefill = PrefillOptions::for_load(cards.len(), lanes, tile_rows, &formats)?;
     let (report, total) = crate::engine::nemochonk::report_with_readers(&precheck.placement, readers.map_or(0, |w| w.bytes));
     let _ = report.matches_plan(total);
     report.log_plan();
@@ -1290,7 +1290,7 @@ pub(crate) fn open_live_for_alias(
         cluster.world_size(),
     )
     .with_adaptive_tile(tile_policy.is_auto())
-    .with_tiles(PrefillOptions::from_env()?.tiles);
+    .with_tiles(prefill.tiles);
     if use_builtin_mtp {
         sched = sched.with_builtin_mtp(super::drafter::DEFAULT_MTP_DEPTH, lookup_max);
     }
@@ -1323,7 +1323,7 @@ pub(crate) fn open_live_for_alias(
             "NemoChonk: {LANE_SPREAD_ENV}=1, drafts run past a step that waits for the card before, drafted steps of different users enter one last-card cycle apart"
         );
     }
-    sched.mask_tail = mask_tail;
+    sched.mask_tail = prefill.mask_tail;
 
     let mut engine = NemoChonkEngine::new(
         model_spec,

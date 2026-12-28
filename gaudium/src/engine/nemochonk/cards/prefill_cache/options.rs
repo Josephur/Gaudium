@@ -1,6 +1,7 @@
 //! What a prompt program may do differently. Every setting keeps each bit of the result.
 use crate::engine::nemochonk::runtime::scheduler::{parse_mask_tail, MASK_TAIL_ENV};
 
+use super::super::stage_loader::StageFormats;
 use super::layout::PrefillDagKind;
 use super::order::{PrefillDagOrder, DAG_ORDER_ENV};
 use super::tile_options::TileOptions;
@@ -31,11 +32,26 @@ pub(crate) struct PrefillOptions {
 }
 
 impl PrefillOptions {
+    /// Before the load is resolved, validate the switch without assuming a particular route.
     pub(crate) fn from_env() -> Result<Self, String> {
-        Self::parse(|name| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned()))
+        Self::from_env_with_default(false)
     }
 
-    pub(super) fn parse(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+    // TODO(rusty-bends-overhaul): only a single lane on one card with the measured V2 expert
+    // width defaults to masking. The scheduler and each worker use the same resolved formats.
+    pub(super) fn automatic_mask(cards: usize, lanes: usize, rows: u32, formats: &StageFormats) -> bool {
+        cards == 1 && lanes == 1 && rows == 1024 && formats.v2_experts && !formats.checked_tiles(rows)
+    }
+
+    pub(crate) fn for_load(cards: usize, lanes: usize, rows: u32, formats: &StageFormats) -> Result<Self, String> {
+        Self::from_env_with_default(Self::automatic_mask(cards, lanes, rows, formats))
+    }
+
+    fn from_env_with_default(automatic: bool) -> Result<Self, String> {
+        Self::parse(|name| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned()), automatic)
+    }
+
+    pub(super) fn parse(get: impl Fn(&str) -> Option<String>, automatic: bool) -> Result<Self, String> {
         let on = |name: &str| match get(name).as_deref() {
             None | Some("0") => Ok(false),
             Some("1") => Ok(true),
@@ -50,7 +66,7 @@ impl PrefillOptions {
         };
         let dag_order = PrefillDagOrder::parse(get(DAG_ORDER_ENV).as_deref())?
             .with_schedule(Schedule::parse(get(SCHED_ENV).as_deref().map(OsStr::new))?);
-        let mask_tail = parse_mask_tail(get(MASK_TAIL_ENV).as_deref())?;
+        let mask_tail = parse_mask_tail(get(MASK_TAIL_ENV).as_deref(), automatic)?;
         Ok(Self { split_scan, mask_tail, wave_order, dag_order, head_pingpong, tiles: TileOptions::parse(&get)? })
     }
 

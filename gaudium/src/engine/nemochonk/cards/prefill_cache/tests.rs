@@ -73,14 +73,35 @@ impl PinnedLauncher for HostPinnedLauncher<'_> {
 }
 
 #[test]
-fn prefill_options_mask_tails_unless_disabled() {
+fn masked_prefill_defaults_only_to_one_lane_of_one_card_with_v2_experts() {
+    let v2 = StageFormats { v2_experts: true, ..StageFormats::BF16 };
+    let checked = StageFormats { lbf16_trunk: true, ..v2 };
+    for (cards, lanes, rows, formats, want) in [
+        (1, 1, 1024, v2, true),
+        (1, 2, 1024, v2, false),
+        (4, 1, 1024, v2, false),
+        (4, 1, 2048, v2, false),
+        (1, 1, 2048, v2, false),
+        (1, 1, 1024, StageFormats::BF16, false),
+        (1, 1, 1024, checked, false),
+    ] {
+        let auto = PrefillOptions::automatic_mask(cards, lanes, rows, &formats);
+        for (raw, expected) in [(None, want), (Some("1"), true), (Some("0"), false)] {
+            let get = |name: &str| if name.ends_with("_MASK_TAIL") { raw.map(str::to_owned) } else { None };
+            assert_eq!(PrefillOptions::parse(get, auto).unwrap().mask_tail, expected);
+        }
+    }
+}
+
+#[test]
+fn prefill_options_validate_explicit_mask_and_other_settings() {
     let set = |var: &'static str, to: &'static str| {
-        PrefillOptions::parse(move |name| (name.ends_with(var)).then(|| to.to_owned()))
+        PrefillOptions::parse(move |name| (name.ends_with(var)).then(|| to.to_owned()), false)
     };
     let (split, waves, dags, heads) = ("_SCAN_SPLIT", "_DSA_ORDER", "_DAG_ORDER", "_HEAD_PINGPONG");
     let defaults = PrefillOptions {
         split_scan: false,
-        mask_tail: true,
+        mask_tail: false,
         wave_order: WaveOrder::Listed,
         dag_order: PrefillDagOrder::Listed,
         head_pingpong: false,
@@ -91,7 +112,7 @@ fn prefill_options_mask_tails_unless_disabled() {
     }
     assert!(set("_MASK_TAIL", "2").is_err());
     assert_eq!(set("_MASK_TAIL", "0"), Ok(PrefillOptions::default()));
-    assert_eq!(PrefillOptions::parse(|_| None), Ok(defaults));
+    assert_eq!(PrefillOptions::parse(|_| None, false), Ok(defaults));
     for (var, to) in [(split, "0"), (waves, "listed"), (dags, "listed"), (heads, "0")] {
         assert_eq!(set(var, to), Ok(defaults));
     }
