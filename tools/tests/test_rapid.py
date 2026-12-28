@@ -759,10 +759,10 @@ class RapidTest(unittest.TestCase):
         self.assertNotIn("Note took-turns",shown)
         self.assertNotIn("    By context depth",shown)
         # A load that fills its command memory: every candidate was built with the control's spare programs, and it is said.
-        path.write_text(raw.replace("RAPID\tcomplete","RAPID\tnote\tspare-programs\t-10\nRAPID\tcomplete"))
+        path.write_text(raw.replace("RAPID\tcomplete","RAPID\tnote\tspare-programs\t-1039\nRAPID\tcomplete"))
         shown = run("report",path)
         self.assertIn("Every candidate was built with the control's spare programs",shown)
-        self.assertIn("(-10 for the last such candidate)",shown)
+        self.assertIn("(1,039 fewer for the last such candidate)",shown)
         self.assertNotIn("Note spare-programs",shown)
         # One wrong token is named with its position and with how far the scores are. The session then fails as a screen.
         wrong = self.replay_log(bundle,[*arms[:3],("late","wrong-tokens",whole,8191),arms[4]])

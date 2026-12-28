@@ -1027,8 +1027,11 @@ def display(result):
         table = {"ram":"The lookup table was in RAM.", None:"This runner timed the lookup table from storage. Speeds are not comparable with serving."}
         print("Qwen4 runs the serving block verifier without a drafter. " + table.get(notes.get("qwen4-table"), f"Lookup table: {notes.get('qwen4-table')}."))
     if "spare-programs" in notes:
+        pages = notes["spare-programs"]
+        if pages.lstrip("+-").isdigit():
+            pages = f"{abs(int(pages)):,} {'fewer' if int(pages) < 0 else 'more'}"
         print(f"Spare programs: this load fills its command memory with spare programs, and the programs of a candidate took "
-              f"another number of command pages than the control's ({notes['spare-programs']} for the last such candidate). "
+              f"another number of command pages than the control's ({pages} for the last such candidate). "
               "Every candidate was built with the control's spare programs, so the same programs are compared. "
               "A served build of that order can make a few other spare programs.")
     for key, value in sorted(notes.items()):

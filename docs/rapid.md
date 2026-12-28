@@ -258,7 +258,22 @@ Book the time the plan needs with `--minutes`, never the maximum as a margin. `r
 
 **How far a replay has run on a card.** Beyond these lengths a replay is untested for that model. The formats are those the engine resolves for the load.
 
-@EVIDENCE@
+| Model | Formats | Rated context | Longest replay that ran | Mode | What was compared |
+|---|---|---|---|---|---|
+| NemoChonk Nano, one card | FP8 experts (V2), BF16 dense weights and K/V | 1,048,576 | 1,048,576 | quick | one prefill and one decode candidate, exact in the windows. Six prefill candidates at 262,144 |
+| NemoChonk Flash, four cards | as the engine resolves them | 1,048,576 | none | | no replay has run |
+| Gemma 4 E2B | BF16 | 131,072 | 131,072 | whole fill | two prefill and two decode candidates, exact |
+| Gemma 4 E4B | BF16 | 131,072 | 131,072 | whole fill | two prefill and two decode candidates, exact |
+| Gemma 4 12B | BF16 | 262,144 | 262,144 | whole fill | one prefill candidate, exact. The decode candidate was the control's own program |
+| Gemma 4 31B | BF16 | 262,144 | 262,144 | whole fill | one prefill candidate, exact, built with the control's spare programs. The decode candidate was the control's own program |
+| Muse Glimmer 1.5 30B | BF16 | 1,048,576 | 262,144 | whole fill | one prefill and one decode candidate, exact |
+| Inkling 2 Mini | BF16 | 1,048,576 | 262,144 | whole fill | one prefill candidate, exact. The decode candidate was the control's own program |
+| Qwen3-8B | BF16 | 40,960 | 40,960 | quick, and whole fill | two prefill and two decode candidates, exact |
+| Qwen3.8-27B | BF16 | 262,144 | 262,144 | quick | two prefill and two decode candidates, exact |
+| Qwen3.6, Holo4 | | 262,144 | none | | no BF16 checkpoint of Qwen3.6 was at hand, and Holo4 is not in the runner's model table |
+| Qwen4-35B-A3B | BF16 | 1,048,576 | 262,144 | quick | two prefill and two decode candidates, exact. At 1,048,576 the engine refuses the load (issue 748) |
+
+All on one card except Flash, one lane, K=0. "Exact" means the control's token and score digest at every checked position. A candidate here is a change of operation order. The plan a `run` prints names a replay that is longer than the one in this table, before a card is taken (`REPLAYED` in `tools/rapid_lib/plans.py`). Whoever runs a longer one updates both.
 
 ## What stays fixed
 
