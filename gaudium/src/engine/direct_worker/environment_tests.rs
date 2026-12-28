@@ -34,7 +34,7 @@ fn left_out(key: &str) -> Option<&'static str> {
         "GAUDIUM_SYNAPSE_LIB" | "GAUDIUM_RECIPE_CACHE" | "GAUDIUM_GC_SET" | "GAUDIUM_GC_ONLY" | "GAUDIUM_GC_TRACE" => "Synapse runtime and graph compiler",
         "GAUDIUM_MODEL" | "GAUDIUM_KERNELS" => "test inputs, the parent sends explicit model and kernel paths",
         "GAUDIUM_H6" => "image launcher input, the Qwen worker gets a verified coefficient descriptor",
-        "GAUDIUM_IMAGE_F32_ATTENTION" => "Qwen Image runs in its own process",
+        "GAUDIUM_IMAGE_F32_ATTENTION" | "GAUDIUM_IMAGE_REPLAY" => "the image worker runs in the parent process",
         "GAUDIUM_SHARED_TABLES" => "worker table handles assigned by the parent",
         k if k.ends_with("_ELF") => "graph compiler overrides, Direct authenticates pinned objects",
         "GAUDIUM_NEMO_ASYNC_BORDERS" | "GAUDIUM_NEMO_NO_DECODE_CACHE" | "GAUDIUM_NEMO_PREPARE_AHEAD"
