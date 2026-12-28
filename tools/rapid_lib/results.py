@@ -717,6 +717,12 @@ def client_digest():
     return digest.hexdigest()
 
 
+# NemoChonk on one card: the engine serves such a load from its wide command area. The runner does not.
+WIDE_AREA = ("THE CONTROL IS NOT THE PROGRAM THE ENGINE SERVES BY ITSELF. For one lane on one card with these formats and this context the "
+             "engine reads prompts in wider tiles from its wide command area. Rapid ran the common command area with tiles of 1,024 rows: "
+             "the engine with GAUDIUM_NEMO_WIDE_COMMANDS=0. A lead here is a lead over that program only.")
+
+
 def attach_receipt(result, folder):
     """Reconcile the saved queue result and the worker log when both are present."""
     if not (folder/"meta.json").is_file():
@@ -1022,7 +1028,9 @@ def display(result):
         print(f"Prompt {result['input']['tokens']} tokens. Context limit {result['input']['context']} tokens.")
     if result.get("formats"):
         print("Formats of this load, as the engine resolved them: " + ", ".join(f"{k} {v}" for k, v in result["formats"].items()
-                                                                               if v not in ("0", "")) + ".")
+                                                                               if v not in ("0", "") and k != "served") + ".")
+        if result["formats"].get("served") == "wide-tiles":
+            print(WIDE_AREA)
     if result.get("resolved"):
         print("Engine settings: " + ", ".join(f"{k}={v}" for k, v in result["resolved"].items()))
     m = result["memory"]

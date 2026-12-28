@@ -733,8 +733,14 @@ class RapidTest(unittest.TestCase):
                       "the control repeated the first 2 block(s)","Control by context depth   0-8,192: 5,118 tok/s, 8.00 ms/token   8,192-12,288:",
                       "What this result can and cannot show: tools/rapid scope"):
             self.assertIn(words,shown)
-        for words in ("SCREEN LEADER","an older runner","Quick mode"):
+        for words in ("SCREEN LEADER","an older runner","Quick mode","THE CONTROL IS NOT THE PROGRAM THE ENGINE SERVES"):
             self.assertNotIn(words,shown)
+        # A load the engine itself would serve from its wide command area: the report says whose program the control is.
+        path.write_text(raw.replace("\tkv=bf16\n","\tkv=bf16\tserved=wide-tiles\n"))
+        shown = run("report",path)
+        self.assertIn("THE CONTROL IS NOT THE PROGRAM THE ENGINE SERVES BY ITSELF.",shown)
+        self.assertIn("GAUDIUM_NEMO_WIDE_COMMANDS=0",shown)
+        self.assertIn("Formats of this load, as the engine resolved them: weights bf16, kv bf16.",shown)
         # One wrong token is named with its position and with how far the scores are. The session then fails as a screen.
         wrong = self.replay_log(bundle,[*arms[:3],("late","wrong-tokens",whole,8191),arms[4]])
         result = results.parse(wrong,expected=bundle)
