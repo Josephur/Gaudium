@@ -134,7 +134,13 @@ pub(super) fn check_second_drafter(cfg: &ServerConfig) -> Result<(), String> {
 /// `--draft-fp8` reaches only a drafter whose layers load in either format.
 // TODO(rusty-bends-overhaul): an accepted drafter format is the format the load reads.
 pub(super) fn check_draft_format(cfg: &ServerConfig) -> Result<(), String> {
-    for (id, own) in cfg.per_model.iter().filter(|(_, o)| o.draft_fp8.is_some()) {
+    cfg.per_model.iter().try_for_each(|(id, _)| check_draft_format_of(cfg, id))
+}
+
+/// [`check_draft_format`] of model `only`: where a single model is planned, the families of the others are
+/// not settled yet.
+pub(super) fn check_draft_format_of(cfg: &ServerConfig, only: &str) -> Result<(), String> {
+    for (id, own) in cfg.per_model.iter().filter(|(id, o)| id == only && o.draft_fp8.is_some()) {
         let dir = cfg.models.iter().find(|m| &m.id == id).map(|m| m.dir.as_path());
         let family = own.direct_family;
         let ok = match planned_drafter_of(cfg, id) {

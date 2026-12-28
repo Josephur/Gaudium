@@ -824,8 +824,16 @@ pub(super) fn matching(cfg: &ServerConfig, id: &str, now: Option<&Choice>, needs
         Drafter::None => Some(String::new()),
         Drafter::Own => None,
     };
+    // (a served name that runs these formats already is the nearest there is)
+    let names = names(cfg, id);
+    let runs = |c: &Choice| plain(c.weights).word() == needs.weights && c.cache.keys() == needs.keys && folder(&c.drafter).as_deref() == Some(&needs.drafter);
+    if let Some((entry, Some(own), _)) = names.iter().find(|(_, own, _)| own.as_ref().is_some_and(runs)) {
+        return Some((entry.clone(), own.clone()));
+    }
     let weights = std::iter::once(now.weights).chain(Weights::ALL).find(|w| plain(*w).word() == needs.weights)?;
-    let cache = std::iter::once(now.cache).chain(Cache::ALL).find(|c| c.keys() == needs.keys)?;
+    // (the values follow the weights in some families, and no file is tied to them)
+    let mut caches: Vec<_> = std::iter::once(now.cache).chain(Cache::ALL).filter(|c| c.keys() == needs.keys).collect();
+    caches.dedup();
     let drafter = std::iter::once(now.drafter.clone()).chain(drafters(cfg, id, &folders(cfg, id, roots)))
         .find(|d| folder(d).as_deref() == Some(&needs.drafter))?;
     let mut formats = match drafter {
@@ -833,9 +841,10 @@ pub(super) fn matching(cfg: &ServerConfig, id: &str, now: Option<&Choice>, needs
         _ => vec![now.draft_fp8.or(Some(false)), Some(false), Some(true)],
     };
     formats.dedup();
-    formats.into_iter().map(|draft_fp8| Choice { weights, cache, drafter: drafter.clone(), draft_fp8 })
+    caches.iter().flat_map(|&cache| formats.iter().map(move |&draft_fp8| (cache, draft_fp8)))
+        .map(|(cache, draft_fp8)| Choice { weights, cache, drafter: drafter.clone(), draft_fp8 })
         .find_map(|c| {
-            let entry = entry_of(&names(cfg, id), &c).unwrap_or_else(|| id.into());
+            let entry = entry_of(&names, &c).unwrap_or_else(|| id.into());
             crate::engine::quietly(|| admit(cfg, &entry, &c, None)).ok().map(|_| (entry, c))
         })
 }

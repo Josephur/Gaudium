@@ -839,7 +839,7 @@ pub(in crate::server) fn settings(cfg: &mut ServerConfig, id: &str) -> Option<Re
     let one = owner_of(SELECTION.get()?, id)?;
     Some((|| {
         prepare(cfg, one.each_ref().map(Option::as_ref))?;
-        super::super::check_draft_format(cfg)?;
+        super::super::check_draft_format_of(cfg, id)?;
         let dir = cfg.models.iter().find(|m| m.id == id).ok_or("Unknown model")?.dir.clone();
         Ok(engine_config_of(cfg, id, &dir, served_max_ctx(cfg, id, &dir)).0)
     })())
@@ -866,7 +866,7 @@ pub(in crate::server) fn plan(cfg: &mut ServerConfig, id: &str, capacity: Option
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     Some(crate::nic::options::planned_apart(|| {
         prepare(cfg, one.each_ref().map(Option::as_ref)).map_err(Refusal::Other)?;
-        super::super::check_draft_format(cfg).map_err(Refusal::Other)?;
+        super::super::check_draft_format_of(cfg, id).map_err(Refusal::Other)?;
         let q4 = one[1].is_some();
         let (reader, schedule) = (sel.reader.as_deref(), sel.schedule.as_deref());
         let routes = planned_routes(cfg, one, [reader.filter(|_| q4), schedule.filter(|_| q4)], None, capacity).map_err(Refusal::Other)?;

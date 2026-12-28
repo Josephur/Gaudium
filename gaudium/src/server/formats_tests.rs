@@ -497,6 +497,24 @@ fn a_dfusion_file_of_other_formats_is_left_out_and_names_its_own() {
     assert_eq!(rows[0].get("fits").and_then(JsonValue::as_bool), Some(true));
     assert!(matches!(rows[0].get("formats"), Some(JsonValue::Null)));
 
+    // also from FP8 weights with the FP8 values that go with them and with no others
+    let whole = Choice { cache: Cache::Bf16Fp8, draft_fp8: Some(true), ..now.clone() };
+    let rows = saved(&formats::with(&cfg, id, &whole).unwrap(), None);
+    let back = formats::parse(rows[0].get("formats").unwrap()).unwrap();
+    assert_eq!((back.weights, back.cache.keys(), &back.drafter), (Weights::Bf16, "bf16", &bf16.drafter));
+    // and another served name that runs them is offered instead
+    let mut two = cfg.clone();
+    let (entry, own) = (two.models.iter().find(|m| m.id == id).unwrap().dir.clone(), two.per_model.iter().find(|(k, _)| k == id).unwrap().1.clone());
+    two.models.iter_mut().find(|m| m.id == "formats-glimmer-scales").unwrap().dir = entry;
+    two.per_model.iter_mut().find(|(k, _)| k == "formats-glimmer-scales").unwrap().1 = own;
+    let two = formats::with(&two, id, &whole).unwrap();
+    // (the drafter format chosen for one model leaves the screens of the others as they were)
+    for other in ["formats-glimmer-scales", "formats-glimmer-4", "formats-q38-1"] {
+        assert_eq!(formats::current(&two, other), formats::current(&cfg, other).filter(|_| other != "formats-glimmer-scales").or(Some((bf16.clone(), Some(Kind::DFlash2)))), "{other}");
+    }
+    let rows = saved(&two, None);
+    assert_eq!(rows[0].get("entry").and_then(JsonValue::as_str), Some("formats-glimmer-scales"));
+
     // a file made in formats of the screen does not keep the start's own from coming back; without a screen
     // the command line that names both is refused where the file is opened
     fs::remove_file(&file).unwrap();
