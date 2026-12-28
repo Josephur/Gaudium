@@ -69,8 +69,8 @@ jobs:
           "$RUNNER_TEMP/gaudium-chat/bin/python" -m unittest discover -s cli/tests
           "$RUNNER_TEMP/gaudium-chat/bin/gaudium-chat" --help
 
-  # The whole of `cargo test --locked`, in two parts at the same time, apart from the packaging: together they need
-  # longer than a job of 45 minutes, and a run cut off there also skipped every step after the tests.
+  # The whole of `cargo test --locked`, in three parts at the same time, apart from the packaging: on a runner
+  # with four cores they need far longer than 45 minutes, and a run cut off there also skipped every step after the tests.
   tests:
     name: Rust tests (${{ matrix.part.name }})
     runs-on: ubuntu-24.04
@@ -79,8 +79,10 @@ jobs:
       fail-fast: false
       matrix:
         part:
-          - name: library and programs
-            args: --lib --bins --examples
+          - name: library, NemoChonk
+            args: --lib --bins --examples engine::nemochonk
+          - name: library, everything else
+            args: --lib --bins --examples -- --skip engine::nemochonk
           - name: integration and documentation
             args: --test '*'
             then: --doc
