@@ -317,6 +317,30 @@ pub(crate) fn prepared(mark: usize, address: Option<u64>) {
     });
 }
 
+// A load that makes spare programs while command pages are left makes, under a candidate, the spare
+// programs of the control's build ([`OTHER_PROGRAMS`]): an order can change the pages a program takes.
+// Whether the bound build follows a control's of this round.
+pub(crate) fn follows() -> bool {
+    ACTIVE.with_borrow(|a| a.as_ref().is_some_and(|b| !b.selected.is_empty()))
+}
+// The number of the program an eager binder emitted last.
+pub(crate) fn emitted() -> usize {
+    ACTIVE.with_borrow(|a| a.as_ref().map_or(0, |b| b.next_slot))
+}
+// A program the control's build emitted and found no room for keeps its number in a build that
+// follows it and does not emit it.
+// TODO(rusty-bends-overhaul): a build that follows the control's numbers each program as the control's did.
+pub(crate) fn pass() {
+    ACTIVE.with_borrow_mut(|a| {
+        if let Some(b) = a {
+            b.next_slot += 1;
+        }
+    });
+}
+pub(crate) fn note(key: &str, value: &str) {
+    event(&format!("note\t{key}\t{value}"));
+}
+
 pub(crate) fn submitted(seq: &[&g2cf_exec::runtime::dag::PreparedDag]) {
     ACTIVE.with_borrow_mut(|a| {
         let Some(b) = a else { return };
@@ -996,7 +1020,9 @@ impl Round<'_> {
                 .check(n, t, &w.picks, &group::mark_bits(&w))?;
             self.selected = binding.used.clone();
         } else if part == Part::Candidate && !same {
-            return Err("submitted Rapid programs changed since the control's replay".into());
+            // Nothing of it is compared, and the control's repeat behind it puts the control's rows back.
+            println!("{}", self.rejected(id, "refused", OTHER_PROGRAMS));
+            return Ok(("refused".into(), 0, None));
         } else if !binding.used.is_subset(&self.selected) {
             return Err("the control's repeat submitted a program its replay did not".into());
         }
@@ -1090,6 +1116,8 @@ impl Round<'_> {
         Ok(found)
     }
 }
+// TODO(rusty-bends-overhaul): a candidate is compared only when it submitted the programs the control submitted.
+const OTHER_PROGRAMS: &str = "with this candidate the load ran other programs than with the control, so nothing of it is compared";
 impl Round<'_> {
     // TODO(rusty-bends-overhaul): a refused arm advances sequence once and contributes no timings or bindings.
     fn rejected(&mut self, id: &str, status: &str, why: &str) -> String {
@@ -1220,7 +1248,11 @@ impl Round<'_> {
         if self.control.is_none() {
             self.selected = binding.used;
         } else if self.selected != binding.used {
-            return Err("submitted Rapid programs changed since the first control".into());
+            if control {
+                return Err("submitted Rapid programs changed since the first control".into());
+            }
+            println!("{}", self.rejected(id, "refused", OTHER_PROGRAMS));
+            return Ok(());
         }
         let orders = binding.orders.len();
         let b = evidence;
@@ -1859,6 +1891,10 @@ mod tests {
             ACTIVE.with_borrow_mut(|a| a.as_mut().unwrap().issued.push(graph(&key)));
             // A candidate that damages the load: every later program answers wrongly.
             self.broken |= self.mode == 5;
+            // A candidate under which the load runs a program the control did not.
+            if self.mode == 6 {
+                ACTIVE.with_borrow_mut(|a| a.as_mut().unwrap().used.insert(1));
+            }
             if self.mode == 9 {
                 return Err("no such program".into());
             }
@@ -1959,9 +1995,10 @@ mod tests {
     #[test]
     fn a_replay_compares_every_checked_position_with_the_controls_record() {
         {
-            let lines: Vec<_> = [("exact", 3), ("wrong", 1), ("scores", 2), ("none", 9)]
-                .map(|(id, mode)| replay_line(id, mode))
-                .into();
+            let lines: Vec<_> =
+                [("exact", 3), ("wrong", 1), ("scores", 2), ("none", 9), ("other", 6)]
+                    .map(|(id, mode)| replay_line(id, mode))
+                    .into();
             let c = replay_config(&lines.iter().map(String::as_str).collect::<Vec<_>>());
             let (_, ts, _) = c.batch(1).unwrap();
             let base = ts[0].control();
@@ -2004,7 +2041,9 @@ mod tests {
                 assert_eq!(toy.pos, 8192);
             }
             let status: Vec<_> = results.iter().map(|x| x.0.as_str()).collect();
-            assert_eq!(status, ["ok", "wrong-tokens", "same-tokens", "refused"]);
+            // One that ran other programs than the control is refused alone, and the round goes on.
+            assert_eq!(status, ["ok", "wrong-tokens", "same-tokens", "refused", "refused"]);
+            assert_eq!(results[4], ("refused".into(), 0, None));
             assert_eq!(results[1], ("wrong-tokens".into(), 1, Some(WRONG)));
             // A second control replay is the same program with the same answer.
             let again = replay_line("again", 0);

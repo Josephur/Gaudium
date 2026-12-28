@@ -1,7 +1,7 @@
 //! Rebind the plain single-lane programs on a drained, resident Gemma load.
 use super::super::engine::{admit, Admitted};
 use super::super::reuse;
-use super::{Beside, Emit, Kernels, OnCard, Resident, ResidentBuffer, TableTexts, Widths, KERNELS};
+use super::{Beside, Emit, Emitter, Kernels, OnCard, Prepare, Resident, ResidentBuffer, TableTexts, Widths, KERNELS};
 use crate::engine::{
     direct_owner::Owner,
     direct_state::{
@@ -89,6 +89,8 @@ pub(crate) fn run(c: &Config) -> Result<(), String> {
                 tokens: &c.tokens,
                 dir: &c.kernels,
                 free: None,
+                spares: Vec::new(),
+                built: None,
                 stream: Vec::new(),
                 held: None,
                 stale: false,
@@ -114,6 +116,10 @@ struct Adapter<'k> {
     tokens: &'k [i32],
     dir: &'k std::path::Path,
     free: Option<usize>,
+    /// What the control's build of this round did with each spare program it came to.
+    spares: Vec<(String, Spare)>,
+    /// The command pages the control's build left free.
+    built: Option<usize>,
     /// The rows read since the request began: a prompt tile takes its tokens by their position.
     stream: Vec<u32>,
     /// The token the next step embeds, as far as the host knows it, and whether it is the card's
@@ -125,6 +131,74 @@ struct Adapter<'k> {
     state: PromptState,
     /// The marked positions, each with the rows read in front of it.
     mark: Mark<Vec<u32>>,
+}
+
+/// What a build did with a spare program it came to.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Spare {
+    Made,
+    /// Emitted under its number, and without room.
+    Short,
+    /// Not emitted: the load keeps its last command pages free.
+    Kept,
+}
+
+/// A load makes spare programs while command pages are left, and the order of a candidate can change
+/// the pages a program takes. A build that follows the control's makes the spare programs of the
+/// control's and no other, so that the same programs run under both.
+struct Pinned<'s, M> {
+    on: M,
+    spares: &'s mut Vec<(String, Spare)>,
+    /// How many of them a build that follows the control's has come to.
+    follow: Option<usize>,
+}
+
+impl<M: Prepare> Prepare for Pinned<'_, M> {
+    type P = M::P;
+
+    fn make(&mut self, what: &str, f: &mut Emitter<'_>) -> super::Result<M::P> {
+        self.on.make(what, f)
+    }
+
+    // TODO(rusty-bends-overhaul): a build that follows the control's makes each spare program of the control's under the control's number, and no other.
+    fn spare(&mut self, what: &str, f: &mut Emitter<'_>) -> super::Result<Option<M::P>> {
+        let Some(at) = self.follow.as_mut() else {
+            let before = rapid_family::emitted();
+            let made = self.on.spare(what, f)?;
+            let how = match &made {
+                Some(_) => Spare::Made,
+                None if rapid_family::emitted() != before => Spare::Short,
+                None => Spare::Kept,
+            };
+            self.spares.push((what.into(), how));
+            return Ok(made);
+        };
+        let how = match self.spares.get(*at) {
+            Some((name, how)) if name == what => *how,
+            _ => return Err(format!("{what} is not spare program {at} of the control's build").into()),
+        };
+        *at += 1;
+        match how {
+            Spare::Made => Ok(Some(self.on.make(what, f).map_err(|e| format!("no room for a spare program of the control's build: {e}"))?)),
+            Spare::Short => {
+                rapid_family::pass();
+                Ok(None)
+            }
+            Spare::Kept => Ok(None),
+        }
+    }
+
+    fn release(&mut self, v: Vec<M::P>) -> super::Result<()> {
+        self.on.release(v)
+    }
+
+    fn copies(&mut self) -> super::Result<()> {
+        self.on.copies()
+    }
+
+    fn stage(&mut self, what: &str) {
+        self.on.stage(what)
+    }
 }
 
 /// The token of a replayed row as the card takes it.
@@ -171,19 +245,43 @@ impl Adapter<'_> {
     fn rebuild(&mut self) -> super::Result<()> {
         let r = &mut self.r;
         let emit = Emit::new(&self.kernels, &r.layout);
-        let mut binder = OnCard {
-            session: &mut r.session,
-            emit: &emit,
-            made: 0,
-            copies: &mut |_| Ok(()),
+        // The control's first build of a round says which spare programs the round has.
+        let follow = rapid_family::follows();
+        if !follow {
+            self.spares.clear();
+        }
+        let mut binder = Pinned {
+            on: OnCard {
+                session: &mut r.session,
+                emit: &emit,
+                made: 0,
+                copies: &mut |_| Ok(()),
+            },
+            spares: &mut self.spares,
+            follow: follow.then_some(0),
         };
-        r.progs = Some(super::build_programs(
+        let progs = super::build_programs(
             &emit,
             &Widths::default(),
             None,
             &|what| self.owner.live.set_phase("loading", what),
             &mut binder,
-        )?);
+        )?;
+        let came = binder.follow;
+        r.progs = Some(progs);
+        if came.is_some_and(|n| n != self.spares.len()) {
+            return Err(format!("this build came to {} of the {} spare programs of the control's", came.unwrap_or(0), self.spares.len()).into());
+        }
+        let free = r.session.free_command_pages();
+        match self.built.filter(|_| follow) {
+            None => self.built = Some(free),
+            Some(control) if control != free => {
+                let more = control as i64 - free as i64;
+                eprintln!("[gaudium] Rapid: these programs take {more:+} command pages against the control's; the spare programs are the control's");
+                rapid_family::note("spare-programs", &format!("{more:+}"));
+            }
+            Some(_) => {}
+        }
         Ok(())
     }
 
@@ -447,6 +545,91 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A build into `free` command pages that keeps `keep` of them free of spare programs. A program
+    /// takes `unit` pages for each `+` of its name and one more, and is the number it was emitted under.
+    struct Pages {
+        free: usize,
+        unit: usize,
+        keep: usize,
+        made: Vec<(String, usize)>,
+    }
+
+    impl Pages {
+        fn new(unit: usize) -> Self {
+            Pages { free: 100, unit, keep: 20, made: Vec::new() }
+        }
+        fn emit(&mut self, what: &str) -> Option<usize> {
+            rapid_family::pass();
+            let cost = self.unit * (1 + what.matches('+').count());
+            self.free = self.free.checked_sub(cost)?;
+            self.made.push((what.into(), rapid_family::emitted()));
+            Some(cost)
+        }
+    }
+
+    impl Prepare for Pages {
+        type P = usize;
+        fn make(&mut self, what: &str, _: &mut Emitter<'_>) -> super::super::Result<usize> {
+            Ok(self.emit(what).ok_or("no command pages")?)
+        }
+        fn spare(&mut self, what: &str, _: &mut Emitter<'_>) -> super::super::Result<Option<usize>> {
+            Ok(if self.free <= self.keep { None } else { self.emit(what) })
+        }
+        fn release(&mut self, v: Vec<usize>) -> super::super::Result<()> {
+            self.free += v.iter().sum::<usize>();
+            Ok(())
+        }
+    }
+
+    /// Two programs a load needs and the spare ones named, as [`super::super::build_programs`] asks for them.
+    fn build<M: Prepare>(m: &mut M, spare: &[&str]) -> super::super::Result<()> {
+        for what in ["a", "b"] {
+            m.make(what, &mut |_, _| Ok(()))?;
+        }
+        for what in spare {
+            m.spare(what, &mut |_, _| Ok(()))?;
+        }
+        Ok(())
+    }
+
+    /// A load that fills its command pages makes other spare programs when the programs of a candidate
+    /// take other pages. A build that follows the control's makes the control's, each under its number.
+    #[test]
+    fn a_build_that_follows_the_controls_makes_the_controls_spare_programs() {
+        const SPARE: [&str; 8] = ["s1", "s2", "s3", "s4", "s5", "wide++++", "s6", "s7"];
+        let run = |unit: usize, spares: &mut Vec<(String, Spare)>, follow: bool, names: &[&str]| {
+            rapid_family::candidate(1024, 0, Default::default(), || {
+                let mut m = Pinned { on: Pages::new(unit), spares, follow: follow.then_some(0) };
+                let done = build(&mut m, names).map_err(|e| e.to_string());
+                (done, m.on.made, m.on.free, m.follow)
+            })
+            .0
+        };
+        let mut spares = Vec::new();
+        let (done, control, free, _) = run(10, &mut spares, false, &SPARE);
+        assert!(done.is_ok() && free == 20);
+        // the wide one was emitted and found no room, and the last was not tried
+        let how: Vec<Spare> = spares.iter().map(|s| s.1).collect();
+        assert_eq!(how, [[Spare::Made; 5].as_slice(), &[Spare::Short, Spare::Made, Spare::Kept]].concat());
+        assert_eq!(control.last().unwrap(), &("s6".to_string(), 9));
+        // by itself a build of shorter programs has room for one more spare program
+        let own = run(9, &mut Vec::new(), false, &SPARE).1;
+        assert_eq!(own.len(), control.len() + 1);
+        // following the control's it makes the same programs under the same numbers, with pages left
+        for unit in [9, 10, 12] {
+            let (done, made, free, came) = run(unit, &mut spares, true, &SPARE);
+            assert!(done.is_ok() && made == control && came == Some(SPARE.len()), "{unit}: {done:?} {made:?}");
+            assert_eq!(free, 100 - 8 * unit);
+        }
+        // programs too long for the pages of the load: refused, with nothing run under other programs
+        let (done, ..) = run(14, &mut spares, true, &SPARE);
+        assert!(done.unwrap_err().contains("no room for a spare program of the control's build"));
+        // another list of spare programs than the control's is no build of this load
+        let (done, ..) = run(10, &mut spares, true, &["s1", "s3"]);
+        assert!(done.unwrap_err().contains("s3 is not spare program 1 of the control's build"));
+        assert_eq!(spares.len(), SPARE.len());
     }
 
     #[test]
