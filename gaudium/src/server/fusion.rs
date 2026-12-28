@@ -3,7 +3,7 @@ use super::{
     direct::Comparison, engine_config_of, write_error, write_json, AppState, Conn, HttpRequest,
     Lifecycle, RegisteredModel, ServerConfig,
 };
-use crate::{dfusion::{Options, Origin, Runtime, Saved}, json};
+use crate::{dfusion::{Fit, Options, Origin, Runtime, Saved}, json};
 use std::sync::atomic::Ordering;
 
 pub(super) const ENABLE_FIELD: &str = "gaudium_dfusion";
@@ -29,44 +29,63 @@ pub(super) fn off<'a>(cfg: &'a ServerConfig, id: &str) -> Option<&'a str> {
 // TODO(rusty-bends-overhaul): on a managed server no kept file ends a start, whatever it holds and whatever
 // formats, drafter or cards its model has now; and a file is attached only to a load it fits.
 pub(super) fn settle(cfg: &mut ServerConfig, managed: bool) -> Result<(), String> {
-    let Some(o) = cfg.dfusion.as_ref().filter(|o| cfg.mock_engine.is_none() && o.off.is_none()) else { return Ok(()) };
-    let Some(id) = cfg.models.iter().map(|m| m.id.clone()).find(|id| names(cfg, o, id)) else { return Ok(()) };
-    if !managed && o.origin != Origin::New {
+    if !managed && cfg.dfusion.as_ref().is_none_or(|o| o.origin != Origin::New) {
         return Ok(());
     }
-    let engine = match super::direct::settings_as_run(cfg, &id) {
-        None => return Ok(()),
-        Some(Ok(engine)) => Ok(engine),
+    if let Some((id, why)) = leave_out_misfit(cfg)? {
+        eprintln!("[server] DFusion is off for '{id}': {why}");
+    }
+    Ok(())
+}
+
+/// [`settle`] on a server with a registry, for a load that is only judged. Returns what it left out and why.
+pub(super) fn leave_out_misfit(cfg: &mut ServerConfig) -> Result<Option<(String, String)>, String> {
+    let Some(o) = cfg.dfusion.as_ref().filter(|o| cfg.mock_engine.is_none() && o.off.is_none()) else { return Ok(None) };
+    let Some(id) = cfg.models.iter().map(|m| m.id.clone()).find(|id| names(cfg, o, id)) else { return Ok(None) };
+    let load = match super::direct::load_as_run(cfg, &id) {
+        None => return Ok(None),
+        Some(Ok(load)) => Ok(load),
         Some(Err(why)) => {
             let mut without = cfg.clone();
             leave_out(&mut without, &why);
             // (settings that no load can have are refused with their own reason further on)
-            if !matches!(super::direct::settings_as_run(&without, &id), Some(Ok(_))) {
-                return Ok(());
+            if !matches!(super::direct::load_as_run(&without, &id), Some(Ok(_))) {
+                return Ok(None);
             }
             Err(why)
         }
     };
-    let cards = super::cards_of(cfg, &id).unwrap_or(1);
-    let fits = engine.and_then(|engine| {
+    let fits = load.and_then(|(engine, cards)| {
         let file = Saved::read(&o.file, o)?;
-        if cards > 1 {
-            return Err(ONE_CARD.into());
-        }
-        let fit = match Runtime::fit(o.clone(), &engine, true) {
+        let fit = match fit(o.clone(), &engine, cards) {
             // (a load that has to measure its scales first is asked again after that)
-            Err(_) if crate::engine::first_scales::needed(&engine) => return Ok(()),
+            Err(_) if cards == 1 && crate::engine::first_scales::needed(&engine) => return Ok(()),
             fit => fit?,
         };
         file.map_or(Ok(()), |file| fit.check(&file))
     });
-    let Err(why) = fits else { return Ok(()) };
+    let Err(why) = fits else { return Ok(None) };
     if o.origin == Origin::New {
         return Err(why);
     }
-    eprintln!("[server] DFusion is off for '{id}': {why}");
     leave_out(cfg, &why);
-    Ok(())
+    Ok(Some((id, why)))
+}
+
+/// What a Direct load on `cards` cards asks of a file, or why it takes none.
+pub(super) fn fit(options: Options, engine: &crate::engine::EngineConfig, cards: usize) -> Result<Fit, String> {
+    if cards > 1 {
+        return Err(ONE_CARD.into());
+    }
+    Runtime::fit(options, engine, true)
+}
+
+/// The options of a running server as the next start has them: its file is a kept one by then, also where it
+/// was chosen for this start.
+pub(super) fn keep(cfg: &mut ServerConfig) {
+    if let Some(o) = cfg.dfusion.as_mut().filter(|o| o.origin == Origin::New) {
+        o.origin = Origin::Kept;
+    }
 }
 
 fn leave_out(cfg: &mut ServerConfig, why: &str) {

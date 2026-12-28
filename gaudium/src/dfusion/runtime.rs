@@ -456,15 +456,20 @@ impl Saved {
     }
 }
 
+const NO_TEACHER: &str = "DFusion batch teachers need a resumable seed checkpoint. Use a single verifier lane for an inference-only export";
+
 /// The load that files are held against ([`Runtime::fit`]).
 pub(crate) struct Fit {
+    /// Several lanes train alone, so they take no file that cannot be trained.
+    teacher_only: bool,
     binding: Binding,
     options: Options,
 }
 
 impl Fit {
     pub(crate) fn check(&self, file: &Saved) -> Result<(), String> {
-        file.state.check(&self.binding, &self.options)
+        file.state.check(&self.binding, &self.options)?;
+        if self.teacher_only && file.state.readonly { Err(NO_TEACHER.into()) } else { Ok(()) }
     }
 
     pub(crate) fn needs(&self) -> Option<&Needs> {
@@ -476,6 +481,16 @@ impl Fit {
     pub(crate) fn save_new(&self, path: &std::path::Path) {
         let options = Options { file: path.into(), ..self.options.clone() };
         Store::open(&options, self.binding.clone()).unwrap();
+    }
+
+    /// Writes an export for inference alone that fits.
+    #[cfg(test)]
+    pub(crate) fn save_export(&self, path: &std::path::Path) {
+        let whole = path.with_extension("whole");
+        let (store, mut state) = Store::open(&Options { file: whole.clone(), ..self.options.clone() }, self.binding.clone()).unwrap();
+        state.active = Some(state.learner.clone());
+        store.unwrap().save(&state).unwrap();
+        super::checkpoint::export(&whole, path).unwrap();
     }
 
     /// `name` with what the file needs behind it, so that a folder of files tells them apart.
@@ -513,7 +528,7 @@ impl Runtime {
     /// What a load of `cfg` asks of a file, or why that load cannot take one.
     pub(crate) fn fit(mut options: Options, cfg: &EngineConfig, direct: bool) -> Result<Fit, String> {
         let kind = admit(&mut options, cfg, direct)?;
-        Ok(Fit { binding: Self::identity(cfg, direct, kind)?.0, options })
+        Ok(Fit { teacher_only: cfg.lanes > 1, binding: Self::identity(cfg, direct, kind)?.0, options })
     }
 
     fn identity(cfg: &EngineConfig, direct: bool, kind: Backend) -> Result<(Binding, ModelFamily), String> {
@@ -598,7 +613,7 @@ impl Runtime {
         };
         let (store, mut s) = Store::open(&o, binding)?;
         if teacher_only && s.readonly {
-            return Err("DFusion batch teachers need a resumable seed checkpoint. Use a single verifier lane for an inference-only export".into());
+            return Err(NO_TEACHER.into());
         }
         if !o.explicit_goals && !s.goals.is_empty() {
             o.goals = s.goals.clone()

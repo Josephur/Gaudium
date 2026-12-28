@@ -845,17 +845,37 @@ pub(in crate::server) fn settings(cfg: &mut ServerConfig, id: &str) -> Option<Re
     })())
 }
 
-/// [`settings`] with the weight format named that the checkpoint settles.
-pub(in crate::server) fn settings_as_run(cfg: &ServerConfig, id: &str) -> Option<Result<Qwen3Config, String>> {
-    let mut engine = settings(&mut cfg.clone(), id)?;
-    if let (Ok(engine), Some(ModelFamily::Qwen4Moe)) = (&mut engine, family_of(id)) {
-        own_format(engine);
-    }
-    Some(engine)
+/// [`settings`] with the weight format named that the checkpoint settles, and the number of cards.
+pub(in crate::server) fn load_as_run(cfg: &ServerConfig, id: &str) -> Option<Result<(Qwen3Config, usize), String>> {
+    let mut cfg = cfg.clone();
+    Some(settings(&mut cfg, id)?.and_then(|mut engine| {
+        if family_of(id) == Some(ModelFamily::Qwen4Moe) {
+            own_format(&mut engine);
+        }
+        // (known once the settings name the family)
+        Ok((engine, super::super::cards_of(&cfg, id)?))
+    }))
 }
 
-/// [`admit`] with what the checks found.
+/// [`admit`] with what the checks found. A DFusion file that is only kept is in the way of no load: where one
+/// is refused with it, the load is planned as a start would run it, without the file.
+// TODO(rusty-bends-overhaul): a load that passes without a kept file is not refused because of that file.
 pub(in crate::server) fn plan(cfg: &mut ServerConfig, id: &str, capacity: Option<u64>) -> Option<Result<Plan, Refusal>> {
+    let mut without = super::super::fusion::selected(cfg, id).then(|| cfg.clone());
+    let refused = match plan_as_set(cfg, id, capacity)? {
+        Ok(plan) => return Some(Ok(plan)),
+        Err(refused) => refused,
+    };
+    match without.as_mut().map(super::super::fusion::leave_out_misfit) {
+        Some(Ok(Some(_))) => {
+            *cfg = without?;
+            plan_as_set(cfg, id, capacity)
+        }
+        _ => Some(Err(refused)),
+    }
+}
+
+fn plan_as_set(cfg: &mut ServerConfig, id: &str, capacity: Option<u64>) -> Option<Result<Plan, Refusal>> {
     let sel = SELECTION.get()?;
     let one = owner_of(sel, id)?;
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]

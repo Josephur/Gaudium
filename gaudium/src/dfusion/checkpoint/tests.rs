@@ -37,6 +37,23 @@ fn a_file_keeps_the_words_of_what_it_needs_and_only_its_digest_decides() {
     assert_eq!(b.beside(None), "BF16 weights, BF16 cache keys, no drafter");
 }
 #[test]
+fn a_file_whose_drafter_was_moved_gets_the_new_name() {
+    let dir = std::env::temp_dir().join(format!("gaudium-dfusion-moved-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let mut a = Arguments::default();
+    a.set("--dfusion-file", dir.join("a.dfusion").to_string_lossy().into()).unwrap();
+    let o = a.finish().unwrap().unwrap();
+    let named = |drafter: &str| Binding {
+        needs: Some(Needs { weights: "bf16".into(), keys: "bf16".into(), drafter: drafter.into() }), ..binding()
+    };
+    for drafter in ["assistant", "moved"] {
+        drop(Store::open(&o, named(drafter)).unwrap());
+        assert_eq!(read_file(&o.file, o.ram / 2).unwrap().unwrap().binding, named(drafter));
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+#[test]
 fn saved_lock_stops_a_different_shape_and_freeze_stops_all_updates() {
     let mut s = State::new(binding(), 8).unwrap();
     s.pending = Some(s.learner.clone());

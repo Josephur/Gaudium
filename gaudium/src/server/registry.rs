@@ -255,7 +255,10 @@ fn rename(base: &Path, from: &str, to: &str) -> std::io::Result<()> {
 pub(super) fn restore(cfg: &mut ServerConfig) -> Result<(), String> {
     let Some(base) = root() else { return Ok(()) };
     TRIAL.store(restore_from(cfg, &base)?, Ordering::Release);
-    let _ = BASE.set(cfg.clone());
+    // (changes are judged against this for as long as the server runs)
+    let mut base = cfg.clone();
+    fusion::keep(&mut base);
+    let _ = BASE.set(base);
     RESTORED.store(true, Ordering::Release);
     Ok(())
 }
@@ -482,7 +485,8 @@ pub(super) fn heads_of(
         let mut set = choice.map_or_else(|| Ok(cfg.clone()), |c| formats::with(&cfg, id, c))?;
         // (a seed is planned for the model that the file is attached to)
         set.dfusion = Some(Options { model: Some(id.into()), ..options.clone() });
-        Runtime::fit(options.clone(), &direct::settings_as_run(&set, id).ok_or("Unknown model")??, true)
+        let (engine, cards) = direct::load_as_run(&set, id).ok_or("Unknown model")??;
+        fusion::fit(options.clone(), &engine, cards)
     };
     let fit = fit_of(id, asked);
     let mut paths = fs::read_dir(&dir)
@@ -691,7 +695,7 @@ pub(super) fn handle(
                 kept.extend(line);
             }
             // (what the next start does with a file kept from other formats is checked and said now)
-            fusion::settle(&mut next, true)?;
+            fusion::leave_out_misfit(&mut next)?;
             notice = context::check(&next, id)?;
             if let Some(why) = fusion::off(&next, id) {
                 notice = Some(notice.take().into_iter().chain([format!("DFusion stays off. {why}.")]).collect::<Vec<_>>().join(" "));

@@ -443,7 +443,7 @@ fn a_dfusion_file_of_other_formats_is_left_out_and_names_its_own() {
     args.set("--dfusion-file", file.to_str().unwrap().into()).unwrap();
     let options = args.finish().unwrap().unwrap();
     cfg.dfusion = Some(crate::dfusion::Options { model: Some(id.into()), ..options.clone() });
-    let fit = |cfg: &ServerConfig| Runtime::fit(options.clone(), &direct::settings_as_run(cfg, id).unwrap().unwrap(), true).unwrap();
+    let fit = |cfg: &ServerConfig| Runtime::fit(options.clone(), &direct::load_as_run(cfg, id).unwrap().unwrap().0, true).unwrap();
 
     let bf16 = Choice { weights: Weights::Bf16, cache: Cache::Bf16, drafter: Drafter::File(drafter), draft_fp8: Some(false) };
     let set = |weights| formats::with(&cfg, id, &Choice { weights, ..bf16.clone() }).unwrap();
@@ -521,6 +521,37 @@ fn a_dfusion_file_of_other_formats_is_left_out_and_names_its_own() {
     fit(&fp8).save_new(&file);
     assert!(settled(&cfg, Origin::Start).unwrap().1.unwrap().contains("made for FP8 weights"));
     assert_eq!(settled_on(&cfg, Origin::Start, false), ON);
+    // once the server runs, the file chosen for its start is a kept one, and other formats can be chosen
+    let mut running = cfg.clone();
+    running.dfusion.as_mut().unwrap().origin = Origin::New;
+    assert!(settled(&running, Origin::New).is_err());
+    fusion::keep(&mut running);
+    assert_eq!(running.dfusion.as_ref().unwrap().origin, Origin::Kept);
+
+    // several cards take no file, whatever is in it
+    let engine = direct::load_as_run(&fp8, id).unwrap().unwrap();
+    assert_eq!(engine.1, 1);
+    assert!(fusion::fit(options.clone(), &engine.0, 1).is_ok());
+    assert!(fusion::fit(options.clone(), &engine.0, 2).err().unwrap().contains("one card"));
+
+    // several lanes: a draft that trains alone is kept while no drafter is chosen, and is in the way of none
+    let mut lanes = cfg.clone();
+    let own = &mut lanes.per_model.iter_mut().find(|(k, _)| k == id).unwrap().1;
+    (own.parallel, own.max_ctx, own.draft_model, own.draft_fp8) = (Some(4), Some(32768), None, None);
+    fs::remove_file(&file).unwrap();
+    fit(&lanes).save_new(&file);
+    assert_eq!(settled(&lanes, Origin::Kept), ON);
+    let drafted = formats::with(&lanes, id, &bf16).unwrap();
+    assert_eq!(formats::current(&drafted, id), Some((bf16.clone(), Some(Kind::DFlash2))));
+    assert!(settled(&drafted, Origin::Kept).unwrap().1.unwrap().contains("no DFusion seed beside it"));
+    // an export for inference alone runs on one lane; on several it is left out as well
+    fs::remove_file(&file).unwrap();
+    fit(&lanes).save_export(&file);
+    assert!(settled(&lanes, Origin::Kept).unwrap().1.unwrap().contains("resumable seed"));
+    let mut one = lanes.clone();
+    one.per_model.iter_mut().find(|(k, _)| k == id).unwrap().1.parallel = Some(1);
+    assert_eq!(settled(&one, Origin::Kept), ON);
+
     // a damaged file is left out too
     fs::write(&file, "damaged").unwrap();
     assert!(!settled(&cfg, Origin::Kept).unwrap().0);

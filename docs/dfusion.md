@@ -311,9 +311,10 @@ other formats. When the draft and the selected formats do not go together, it sa
 selected and what the draft was made for, and offers to load the matching settings or to
 keep the settings with DFusion off.
 
-On such a server a kept draft never stops a start. One that does not fit the formats, the
-drafter or the cards its model has now, or that cannot be read, is left out, and the
-screen gives the reason. Without a registry the command line names the file and the
+On such a server a kept draft that does not fit its model any more does not stop a start.
+One that does not go with the formats, the drafter, the lanes or the cards its model has
+now, or that cannot be read, is left out, and the screen gives the reason. A file that
+another program holds open for writing still ends the start. Without a registry the command line names the file and the
 formats, and a server refuses them when they do not go together, as `gaudium generate`
 does.
 
