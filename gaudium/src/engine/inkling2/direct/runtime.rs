@@ -25,7 +25,7 @@ use crate::engine::direct_load::{
 };
 use crate::engine::direct_steer::{self, AutoVerdict, SteerKernel, SteerPlan, SteerText, DOSE_CELL_BYTES};
 use crate::engine::direct_row_list::{self, LIST_BYTES};
-use crate::engine::direct_schedule::{StepLoad, StepOrder};
+use crate::engine::direct_schedule::{StepFormat, StepLoad, StepOrder};
 use crate::engine::direct_trace;
 use crate::engine::direct_vit::{room::Room, DirectVit, Hold, Workspace};
 use crate::engine::lane_media::Fault;
@@ -187,7 +187,11 @@ pub(super) fn describe_tiled(o: &Options, widest: bool) -> Result<Model> {
     d.attend = plan.attend;
     let drafter = draft::geom(&d, o.max_ctx, plan.tile)?;
     let (step_order, step_default) = StepOrder::of_load(StepLoad {
-        bf16: !(d.fp8_banks || d.fp8 || d.kv_fp8),
+        format: match (d.fp8 || d.kv_fp8, d.fp8_banks) {
+            (false, false) => StepFormat::Bf16,
+            (false, true) => StepFormat::Fp8Experts,
+            _ => StepFormat::Other,
+        },
         plain: taps.is_none() && o.steer.is_none() && !o.dump,
         // (this engine opens one card)
         cards: 1,
@@ -2428,12 +2432,16 @@ mod tests {
         std::fs::write(load.model_dir.join("model.safetensors"), file(&model, 4)).unwrap();
         std::fs::write(load.model_dir.join(MTP_FILE), file(&drafter, 4)).unwrap();
         let order = |o: Options| describe(&o).unwrap().step_order;
+        let (bf16, fp8) = (WeightPrecision::Bf16, WeightPrecision::HybridMoeFp8);
         for draft in [false, true] {
-            for (max_ctx, want) in [(2 * IK_CHUNK, StepOrder::Critical), (528_384, StepOrder::Critical), (528_384 + IK_CHUNK, StepOrder::Listed)] {
-                assert_eq!(order(Options { draft, max_ctx, ..load.clone() }), want, "{max_ctx} {draft}");
+            for (precision, lanes, most) in [(bf16, 1, 528_384), (bf16, 2, 135_168), (bf16, 4, 69_632), (fp8, 1, 262_144)] {
+                for (max_ctx, want) in [(2 * IK_CHUNK, StepOrder::Critical), (most, StepOrder::Critical), (most + IK_CHUNK, StepOrder::Listed)] {
+                    assert_eq!(order(Options { draft, precision, lanes, max_ctx, ..load.clone() }), want, "{precision:?} {lanes} {max_ctx} {draft}");
+                }
             }
-            assert_eq!(order(Options { draft, precision: WeightPrecision::HybridMoeFp8, ..load.clone() }), StepOrder::Listed);
-            assert_eq!(order(Options { draft, lanes: 2, ..load.clone() }), StepOrder::Listed);
+            for (precision, lanes) in [(bf16, 3), (bf16, 8), (fp8, 2), (fp8, 4)] {
+                assert_eq!(order(Options { draft, precision, lanes, max_ctx: 2 * IK_CHUNK, ..load.clone() }), StepOrder::Listed, "{precision:?} {lanes} {draft}");
+            }
         }
         assert_eq!(order(Options { precision: WeightPrecision::Auto, ..load.clone() }), StepOrder::Critical);
         assert_eq!(order(Options { dump: true, ..load.clone() }), StepOrder::Listed);

@@ -109,21 +109,27 @@ pub(crate) enum StepOrder {
     Critical,
 }
 
+/// The formats of a load's weights and K/V caches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StepFormat {
+    /// All of them BF16.
+    Bf16,
+    /// FP8 experts, everything else BF16.
+    Fp8Experts,
+    Other,
+}
+
 /// What a load is, as far as it decides the order of its decode steps.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct StepLoad {
-    /// Every weight and the K/V caches are BF16.
-    pub bf16: bool,
+    pub format: StepFormat,
     /// The steps hold the model and nothing else: no readers of a display, no steering, no dump.
     pub plain: bool,
     pub cards: usize,
     pub lanes: usize,
-    /// Positions of the loaded context.
+    /// Positions of the loaded context of each lane.
     pub positions: u64,
 }
-
-/// The longest loaded context [`StepOrder::Critical`] was measured at.
-const MEASURED_POSITIONS: u64 = 528_384;
 
 impl StepOrder {
     /// The order the setting names, or else the default of `load`, and that default.
@@ -138,11 +144,19 @@ impl StepOrder {
     }
 
     /// Critical where card measurements showed it faster, listed everywhere else.
-    // TODO(rusty-bends-overhaul): Critical iff the load is BF16, plain, on one card with one lane and at most
-    // MEASURED_POSITIONS long.
+    // TODO(rusty-bends-overhaul): Critical iff the load is plain, on one card and has a line in this table, and
+    // no lane is longer than that line says.
     fn default_of(load: StepLoad) -> Self {
-        let StepLoad { bf16, plain, cards, lanes, positions } = load;
-        if bf16 && plain && cards == 1 && lanes == 1 && positions <= MEASURED_POSITIONS { Self::Critical } else { Self::Listed }
+        let StepLoad { format, plain, cards, lanes, positions } = load;
+        // The longest context of a lane that was measured.
+        let measured = match (format, lanes) {
+            (StepFormat::Bf16, 1) => 528_384,
+            (StepFormat::Bf16, 2) => 135_168,
+            (StepFormat::Bf16, 4) => 69_632,
+            (StepFormat::Fp8Experts, 1) => 262_144,
+            _ => return Self::Listed,
+        };
+        if plain && cards == 1 && positions <= measured { Self::Critical } else { Self::Listed }
     }
 
     /// `None`: the default of the load.
@@ -416,20 +430,24 @@ mod tests {
         }
     }
 
+    /// Every combination of what decides, beside the loads that were measured.
     #[test]
     fn a_step_is_critical_by_default_only_as_it_was_measured() {
-        let measured = StepLoad { bf16: true, plain: true, cards: 1, lanes: 1, positions: 528_384 };
-        for positions in [4_096, 262_144, 528_384] {
-            assert_eq!(StepOrder::default_of(StepLoad { positions, ..measured }), StepOrder::Critical, "{positions}");
-        }
-        for other in [
-            StepLoad { bf16: false, ..measured },
-            StepLoad { plain: false, ..measured },
-            StepLoad { cards: 2, ..measured },
-            StepLoad { lanes: 2, ..measured },
-            StepLoad { positions: 528_384 + 4_096, ..measured },
-        ] {
-            assert_eq!(StepOrder::default_of(other), StepOrder::Listed, "{other:?}");
+        use StepFormat::*;
+        let measured = [(Bf16, 1, 528_384), (Bf16, 2, 135_168), (Bf16, 4, 69_632), (Fp8Experts, 1, 262_144)];
+        for format in [Bf16, Fp8Experts, Other] {
+            for plain in [true, false] {
+                for lanes in [1, 2, 3, 4, 5, 8] {
+                    let most = measured.iter().find(|m| (m.0, m.1) == (format, lanes)).map_or(0, |m| m.2);
+                    for cards in [1, 2] {
+                        for positions in [4_096, 69_632, 73_728, 135_168, 139_264, 262_144, 266_240, 528_384, 532_480] {
+                            let load = StepLoad { format, plain, cards, lanes, positions };
+                            let want = if plain && cards == 1 && positions <= most { StepOrder::Critical } else { StepOrder::Listed };
+                            assert_eq!(StepOrder::default_of(load), want, "{load:?}");
+                        }
+                    }
+                }
+            }
         }
     }
 
