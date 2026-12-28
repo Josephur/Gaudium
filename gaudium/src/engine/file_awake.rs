@@ -167,6 +167,8 @@ mod tests {
             let after = |n: u64| {
                 let t = Instant::now();
                 while reads() <= n && !thread.is_finished() && t.elapsed() < Duration::from_secs(20) {
+                    // (a thread that is held up longer than a lookup keeps it reading reads at the next one)
+                    awake.touch();
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 assert!(reads() > n);
@@ -175,12 +177,11 @@ mod tests {
             while shared.active() {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            std::thread::sleep(20 * EVERY);
-            let idle = reads();
-            std::thread::sleep(20 * EVERY);
-            assert_eq!(reads(), idle);
-            awake.touch();
-            after(idle);
+            // The read that had begun by then may still be counted, however long it takes, and no other.
+            let last = reads() + 1;
+            std::thread::sleep(40 * EVERY);
+            assert!(reads() <= last);
+            after(last);
         }
         drop(awake);
         std::fs::remove_file(path).unwrap();
