@@ -6,6 +6,13 @@ Gaudium is a clean-room Rust inference engine for Intel Gaudi 2 (HL-225). The si
 
 **Work on a branch.** Use `git worktree add .worktrees/<name> -b <type>/<name> origin/main` for each independent change. Only edit the main checkout directly when the maintainer explicitly asks for a local edit. All changes to `main` go through PRs.
 
+**Track all work in GitHub issues and PRs, nowhere else.** This covers faults, features, ideas, performance gains and parked research. Private notes, long-lived branches and combined integration branches are not trackers.
+
+- Search the open issues first. Open one for every fault in the same turn you find it, and one for every feature or idea worth keeping. Give the measured numbers with model, format, cards and context, the expected gain, and the commit if code exists.
+- One issue, one branch, one PR. The PR names its issue (`Fixes #N`). Open it as a draft early and merge a measured gain as soon as it passes §4 and §5.
+- Close a losing experiment with its result in the issue or PR, so nobody repeats it.
+- Do not leave a gain only on a branch, in a report or behind a switch that is off. Merge it or open an issue that names it.
+
 - For model or feature work, follow §3b–3c. A working demo does not complete model support.
 - For performance work, start with §1a. For hardware questions, follow §2.
 - Before opening a card, follow §6 and the local queue rules. After testing, follow §8.
@@ -27,7 +34,7 @@ Use other stacks only for measurement. Never copy code, kernels, scheduling, fir
 
 Before optimizing one model, list the speed techniques the other families already use (attention, prefill overlap, chaining, drafting, caching) and mark which this model lacks. Reuse and share those first (§3b), add new techniques only for gaps no family covers, and put the list in the PR. Avoid a PR targeting less than 5% end-to-end improvement unless explicitly requested or needed for a larger change.
 
-Investigate routed MoE traffic, wide speculation, concurrent serving, prefill and launch or SRAM bottlenecks where the data warrants it. SynapseAI, stock firmware and historical shape or precision caps can be replaced when justified. Preserve authentication and bounds checks. Keep optimizations only after a measured speed, fidelity, concurrency or memory win. Remove losing experiments and record the result. Use §5 for the scorecard.
+Investigate routed MoE traffic, wide speculation, concurrent serving, prefill and launch or SRAM bottlenecks where the data warrants it. SynapseAI, stock firmware and historical shape or precision caps can be replaced when justified. Preserve authentication and bounds checks. Keep optimizations only after a measured speed, fidelity, concurrency or memory win. Remove losing experiments and record the result in the issue or PR. Use §5 for the scorecard.
 
 ### Rapid for prefill and decode
 
@@ -78,7 +85,7 @@ Resolve each served alias from its checkpoint, backend, lanes, context, drafter 
 
 ## 3c. When model support is complete
 
-Unless the maintainer explicitly narrows scope, include every applicable existing feature. One model may serve as a prototype. After a win, extend the shared implementation to the other applicable families and backends. Implement and test each identified gain before moving on, or record the evidence for rejecting it. For blocked work, record the blocker, owner and next check in the tracker and link a follow-up PR. Review the coverage matrix for every affected consumer before declaring a migration complete. **A clear refusal proves error handling only. Missing implementations remain incomplete.**
+Unless the maintainer explicitly narrows scope, include every applicable existing feature. One model may serve as a prototype. After a win, extend the shared implementation to the other applicable families and backends. Implement and test each identified gain before moving on, or record the evidence for rejecting it. For blocked work, record the blocker, owner and next check in its issue and link the follow-up PR. Review the coverage matrix for every affected consumer before declaring a migration complete. **A clear refusal proves error handling only. Missing implementations remain incomplete.**
 
 For each family and backend, record implementation status and test evidence separately. Use **implemented**, **missing** or **inapplicable** with a reason. For implemented cells show **untested**, **host-tested** or **card-qualified** and the exact configurations exercised. Skips and mock output cannot qualify a card path.
 
@@ -163,4 +170,4 @@ After card tests leave the live server running in the configuration specified by
 
 ## 9. PR handoff
 
-For performance changes, reviewers must check the §1a profile against the actual target and return unmatched claims for measurement. Include §4 results, applicable §3c coverage, reasons for specializations, §5 measurements and gaps, new or changed verification invariants and any required G2CFirm image or ABI version. After maintainer approval, squash merge with an explicit subject and body without machine-generated trailers. Then remove the worktree and delete the branch.
+For performance changes, reviewers must check the §1a profile against the actual target and return unmatched claims for measurement. Include §4 results, applicable §3c coverage, reasons for specializations, §5 measurements and gaps, new or changed verification invariants and any required G2CFirm image or ABI version. After maintainer approval, squash merge with an explicit subject and body without machine-generated trailers. Then open issues for what is left, remove the worktree and delete the branch.
