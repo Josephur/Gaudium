@@ -284,6 +284,9 @@ pub(super) fn print_tail() {
          \x20                       attention layer of paired 512-row prompt tiles as programs\n\
          \x20                       of their own. Default on: the sections around the layer's\n\
          \x20                       pages carry them (token-identical).\n\
+         \x20 GAUDIUM_DIRECT_BF16_TAILS  0 = keep four pages in the last attention group of\n\
+         \x20                       Qwen3 Direct 512-row prompt tiles over BF16 keys and values.\n\
+         \x20                       By default spare command pages let the tile skip unseen pages.\n\
          \x20 GAUDIUM_DIRECT_QK_AHEAD  0 = start every 4-page attention program of a 512-row\n\
          \x20                       prompt tile with its own first score product. Default on:\n\
          \x20                       the previous program of the tile computes it while its last\n\

@@ -2095,16 +2095,18 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             steps = Some(step::whole::Steps::plan(&graphs, &layout, slab.span(), sram, &mut lib, &cfg.kernels_dir, tables, late)?);
         }
         lease.before_program()?;
+        let mut short = step::pages::ShortGroups::default();
         let mut long_plan = layout
             .long()
             .then(|| {
-                step::pages::Plan::new(
+                step::pages::Plan::lower(
                     &layout,
                     slab.span(),
                     &mut lib,
                     &cfg.kernels_dir,
                     score_sram,
                     choice.forms,
+                    step::pages::ShortGroups::enabled().then_some(&mut short),
                 )
             })
             .transpose()?;
@@ -2378,6 +2380,13 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
         // (the whole steps take what the plan's programs leave)
         actual.command_pages -= whole_pages;
         choice.verify(actual)?;
+        if let Some(pages) = &mut pages {
+            let before = s.free_command_pages();
+            let groups = short.prepare(pages, &mut s, &kernels, &lease, mark_pages)?;
+            if cfg.verbose && groups > 0 {
+                eprintln!("[gaudium] Direct {source} short BF16 attention in {groups} groups, {} spare command pages used", before - s.free_command_pages());
+            }
+        }
         if cfg.verbose {
             eprintln!("[gaudium] Direct command plan {:03x}, arena={} bytes, command_pages={} code_windows={} allocation={} bytes, prefix_pages={prefix_pages}", coverage.mask(),
                 s.shared_bytes(),actual.command_pages,actual.kernel_windows,choice.plan.allocation_bytes());

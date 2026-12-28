@@ -1589,6 +1589,9 @@ Qwen prefill environment variables:
                         attention layer of paired 512-row prompt tiles as programs
                         of their own. Default on: the sections around the layer's
                         pages carry them (token-identical).
+  GAUDIUM_DIRECT_BF16_TAILS  0 = keep four pages in the last attention group of
+                        Qwen3 Direct 512-row prompt tiles over BF16 keys and values.
+                        By default spare command pages let the tile skip unseen pages.
   GAUDIUM_DIRECT_QK_AHEAD  0 = start every 4-page attention program of a 512-row
                         prompt tile with its own first score product. Default on:
                         the previous program of the tile computes it while its last

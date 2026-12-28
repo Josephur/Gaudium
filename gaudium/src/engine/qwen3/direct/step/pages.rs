@@ -355,7 +355,7 @@ pub(super) fn own_slots(v: &Views<'_>, layer: usize, reach: Reach) -> Result<Opt
     Slots::cut(area.subspan(area.bytes() - own, own)?, a.unit_bytes(v.t, PAGE as u32), n * a.products(v.t)).map(Some)
 }
 
-// Prompt widths over FP8 values whose last group runs only the pages it reaches. A page
+// Prompt widths whose last group can run only the pages it reaches. A page
 // past every row of the tile stores m = -1e30, s = 0 and P = 0 in all of its
 // rows, so its folded weight is an exact zero: skipping it leaves the
 // maximum, every sum and every value of the reduction bit-identical.
@@ -742,6 +742,72 @@ pub(in super::super) struct Bank<T> {
 }
 pub(in super::super) struct Plan(Bank<Job>);
 
+/// Optional BF16 programs, in group order. The normal bill and the kernel placement
+/// stay those of the full groups. Only command space left after decode is available.
+#[derive(Default)]
+pub(in super::super) struct ShortGroups(Vec<Vec<(Key, Section)>>);
+
+impl ShortGroups {
+    pub(in super::super) fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        opt_out(&ON, "GAUDIUM_DIRECT_BF16_TAILS")
+    }
+
+    fn add(&mut self, group: u64, key: Key, job: Job) -> Result<()> {
+        let Job::Compute(section) = job else { return Err("a short attention group needs a compute program".into()) };
+        self.0.get_mut(usize::try_from(group)?).ok_or("short group past attention cache")?.push((key, section));
+        Ok(())
+    }
+
+    /// Publish the folds and every layer's resident programs together. If a group
+    /// does not fit, that group and later ones keep using the original four pages.
+    // TODO(rusty-bends-overhaul): a partial group releases its command pages and never enters the bank.
+    fn fill<S, T>(
+        self,
+        bank: &mut Bank<T>,
+        state: &mut S,
+        mut prepare: impl FnMut(&mut S, Section) -> Result<Option<T>>,
+        mut release: impl FnMut(&mut S, T) -> Result<()>,
+    ) -> Result<usize> {
+        let mut count = 0;
+        for group in self.0 {
+            let mut staged = Vec::with_capacity(group.len());
+            for (key, section) in group {
+                let attempt = prepare(state, section);
+                let Ok(Some(program)) = attempt else {
+                    for (_, p) in staged.into_iter().rev() {
+                        release(state, p)?;
+                    }
+                    return attempt.map(|_| count);
+                };
+                staged.push((key, program));
+            }
+            bank.jobs.extend(staged);
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    pub(in super::super) fn prepare(
+        self, bank: &mut Bank<Compiled>, s: &mut DagSession, lib: &Ready<'_>, lease: &Lease, reserve: usize,
+    ) -> Result<usize> {
+        self.fill(bank, s, |s, section| {
+            lease.before_program()?;
+            if s.free_command_pages() <= reserve {
+                return Ok(None);
+            }
+            let made = section.spare(s, lib)?;
+            if s.free_command_pages() < reserve {
+                if let Some(c) = made {
+                    s.release(c.program)?;
+                }
+                return Ok(None);
+            }
+            Ok(made)
+        }, |s, c| Ok(s.release(c.program)?))
+    }
+}
+
 impl Plan {
     /// The command pages of its programs: one of each copy, and of a program its share of the pages
     /// its calls would take one by one. The windowed programs of the 27B, 67 to 76 such pages
@@ -817,6 +883,12 @@ impl Plan {
             .collect()
     }
     pub(in super::super) fn new(l: &Layout, slab: Span, lib: &mut Library, dir: &Path, sram: Option<Span>, forms: Forms) -> Result<Self> {
+        Self::lower(l, slab, lib, dir, sram, forms, None)
+    }
+
+    pub(in super::super) fn lower(
+        l: &Layout, slab: Span, lib: &mut Library, dir: &Path, sram: Option<Span>, forms: Forms, mut spare: Option<&mut ShortGroups>,
+    ) -> Result<Self> {
         let field = l
             .fields
             .get("#attention")
@@ -849,6 +921,11 @@ impl Plan {
             // Every job of a 512-row tile, its folds included, agrees on
             // the layout of the statistics.
             let partial = shrinks(t) && a.numbers != Numbers::Bf16;
+            // TODO(rusty-bends-overhaul): only the plain BF16 pipeline gains optional forms. No lookahead or compact statistics.
+            let mut short = spare.as_deref_mut().filter(|_| shrinks(t) && a.numbers == Numbers::Bf16);
+            if let Some(extra) = &mut short {
+                extra.0.resize_with(usize::try_from(groups)?, Vec::new);
+            }
             x.compact = partial && compact(a, groups);
             if !resident {
                 jobs.insert(Key::Group(t), x.group(t, N, lib, dir)?);
@@ -872,6 +949,9 @@ impl Plan {
             for chunks in 1..=groups * N {
                 if chunks % N == 0 || chunks / N < tails {
                     jobs.insert(Key::Reduce(t, chunks), x.reduce(t, chunks, lib, dir)?);
+                } else if let Some(extra) = &mut short {
+                    let fold = lib.alternative(|lib| x.reduce(t, chunks, lib, dir))?;
+                    extra.add(chunks / N, Key::Reduce(t, chunks), fold)?;
                 }
             }
             // A paired tile's diagonal page goes to the fold's last slot,
@@ -936,6 +1016,12 @@ impl Plan {
                             ahead: ahead && g > 0,
                             ..x
                         };
+                        if let Some(extra) = &mut short {
+                            for pages in 1..N {
+                                let job = lib.alternative(|lib| group.group(t, pages, lib, dir))?;
+                                extra.add(g, Key::Resident(layer, t, g, pages), job)?;
+                            }
+                        }
                         for pages in if g < tails { 1..=N } else { N..=N } {
                             jobs.insert(Key::Resident(layer, t, g, pages), group.group(t, pages, lib, dir)?);
                         }
@@ -1061,6 +1147,9 @@ impl Bank<Compiled> {
         self.grid.write_group_cursors(pos, groups, LINE as usize, &mut data);
         s.upload_range(slab, self.offset, &data)
     }
+}
+
+impl<T> Bank<T> {
     /// The attention programs of one layer. With `glue`, a paired 512-row
     /// tile's own sections carry its query and fold, so only the resident
     /// page programs run here.
@@ -1071,7 +1160,7 @@ impl Bank<Compiled> {
         t: u32,
         late: bool,
         glue: bool,
-        mut run: impl FnMut(&Compiled) -> Result<()>,
+        mut run: impl FnMut(&T) -> Result<()>,
     ) -> Result<()> {
         if (late || glue) && t != 512 {
             return Err("late attention needs a 512-row tile".into());
@@ -1139,6 +1228,9 @@ impl Bank<Compiled> {
             Key::Answer(layer, own)
         })
     }
+}
+
+impl Bank<Compiled> {
     pub(in super::super) fn verify(&self, s: &mut DagSession, lease: &Lease) -> Result<()> {
         for c in self.jobs.values() {
             lease.before_program()?;
@@ -1165,6 +1257,99 @@ mod tests {
     fn reach(pos: u32, t: u32) -> Result<u64> {
         super::reach(GRID, pos, t)
     }
+    fn short_plan(l: &Layout) -> Result<(Bank<Job>, ShortGroups, Library)> {
+        let slab = g2cf_exec::arena::Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
+        let mut lib = Library::unread();
+        let mut short = ShortGroups::default();
+        let plan = Plan::lower(l, slab, &mut lib, "".as_ref(), None, Forms::NONE, Some(&mut short))?;
+        Ok((plan.0, short, lib))
+    }
+
+    // The same resident sections and chronological fold as the full group after
+    // removing the pages no query can see. Exercise all three head geometries.
+    #[test]
+    fn bf16_short_groups_keep_the_visible_products_and_fold_order() -> Result<()> {
+        use crate::engine::qwen3::direct::{program_context, seed_graphs, tests as models};
+        let ctx = 2 * GROUP_ROWS;
+        for model in [models::model_8b().0, models::model(false).0, models::model_35b(false)] {
+            let gs = seed_graphs(&model, program_context(ctx));
+            let l = Layout::plan_seed_ctx(&gs, true, ctx, false)?;
+            let (mut bank, short, lib) = short_plan(&l)?;
+            let filled = short.fill(&mut bank, &mut (), |_, s| Ok(Some(Job::Compute(s))), |_, _| unreachable!())?;
+            assert_eq!(filled, 2);
+            let layer = l.geom.attention[0];
+            for n in 1..=2 * N {
+                let g = (n - 1) / N;
+                let pages = n - g * N;
+                let mut seen = Vec::new();
+                bank.visit(layer, (n * KV_CHUNK - 512) as u32, 512, false, false, |job| {
+                    if let Job::Compute(s) = job {
+                        seen.push(s.name.clone());
+                    }
+                    Ok(())
+                })?;
+                let mut expected = vec!["paged T512 P4".to_string(); g as usize];
+                expected.extend([format!("paged T512 P{pages}"), format!("reduce T512 C{n}")]);
+                assert_eq!(seen, expected);
+                let Job::Compute(fold) = &bank.jobs[&Key::Reduce(512, n)] else { unreachable!() };
+                let [Call::Kernel(slot, io)] = fold.calls.as_slice() else { unreachable!() };
+                assert_eq!(lib.texts.programs[*slot].sig.scalars, &[n as u32]);
+                let Job::Compute(full) = &bank.jobs[&Key::Reduce(512, 2 * N)] else { unreachable!() };
+                let [Call::Kernel(_, all)] = full.calls.as_slice() else { unreachable!() };
+                assert_eq!(io[2], all[2]);
+                for (a, b) in io[..2].iter().zip(all) {
+                    assert_eq!(a.buffer.address(), b.buffer.address());
+                    assert_eq!(a.buffer.bytes() * 2 * N, b.buffer.bytes() * n);
+                }
+                for &layer in &l.geom.attention {
+                    let section = |k| match &bank.jobs[&Key::Resident(layer, 512, g, k)] {
+                        Job::Compute(s) => s,
+                        _ => unreachable!(),
+                    };
+                    let mut prefix = section(N).moved(Ok)?;
+                    // QK and softmax for each page, then the PV products in the same order.
+                    let products = (prefix.calls.len() / N as usize - 1) / 2;
+                    let values = (products + 1) * N as usize;
+                    prefix.calls.truncate(values + products * pages as usize);
+                    prefix.calls.drain((products + 1) * pages as usize..values);
+                    prefix.name = section(pages).name.clone();
+                    assert!(section(pages).identical(&prefix));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bf16_short_groups_roll_back_incomplete_sets_and_keep_the_full_fallback() -> Result<()> {
+        use crate::engine::qwen3::direct::{program_context, seed_graphs, tests as models};
+        let ctx = 2 * GROUP_ROWS;
+        let gs = seed_graphs(&models::model_8b().0, program_context(ctx));
+        let l = Layout::plan_seed_ctx(&gs, true, ctx, false)?;
+        let per_group = (l.geom.attention.len() + 1) * (N as usize - 1);
+        for capacity in [0, per_group - 1, per_group, 2 * per_group - 1] {
+            let (mut bank, short, _) = short_plan(&l)?;
+            let initial = bank.jobs.len();
+            let mut free = capacity;
+            let groups = short.fill(&mut bank, &mut free, |free, s| {
+                Ok(free.checked_sub(1).map(|n| { *free = n; Job::Compute(s) }))
+            }, |free, _| { *free += 1; Ok(()) })?;
+            assert_eq!((groups, free), (capacity / per_group, capacity % per_group));
+            assert_eq!(bank.jobs.len(), initial + groups * per_group);
+            for g in 0..2 {
+                let mut seen = Vec::new();
+                bank.visit(0, (g * GROUP_ROWS) as u32, 512, false, false, |job| {
+                    if let Job::Compute(s) = job { seen.push(s.name.clone()); }
+                    Ok(())
+                })?;
+                let tail = if g < groups as u64 { 1 } else { N };
+                assert_eq!(seen[g as usize], format!("paged T512 P{tail}"));
+                assert_eq!(seen.last().unwrap(), &format!("reduce T512 C{}", g * N + tail));
+            }
+        }
+        Ok(())
+    }
+
     // The compact statistics hold a fold weight per page in VLM: no layout of more pages than
     // they hold uses them, whatever its numbers.
     #[test]
