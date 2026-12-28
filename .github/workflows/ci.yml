@@ -191,7 +191,9 @@ jobs:
 
       # the suite itself runs on the card, by hand (docs/quality.md); here only its tests against a fake engine
       - name: Quality suite tests (no card)
-        run: python3 -m unittest discover -s tools/quality -p 'test_*.py' -v
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends python3-numpy
+          python3 -m unittest discover -s tools/quality -p 'test_*.py' -v
 
       - name: Release binary
         working-directory: gaudium
