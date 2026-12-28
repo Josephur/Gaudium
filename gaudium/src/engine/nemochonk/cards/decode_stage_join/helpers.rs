@@ -5,9 +5,8 @@ use crate::engine::nemochonk::cards::stage_loader::{
     FfnWeightsPlan, MixerWeightsPlan, StageBlockPlan,
 };
 use crate::engine::nemochonk::experts::dense::{
-    emit_wres_write, DenseFfnConfig, DenseFfnScratchLayout,
+    DenseFfnConfig, DenseFfnScratchLayout,
 };
-use crate::engine::nemochonk::experts::direct_kernels::{space_2d, K};
 use crate::engine::nemochonk::experts::moe::{MoeBlockConfig, MoeScratchLayout};
 use crate::engine::nemochonk::experts::weights::{DensePrecision, MoeWeightSpans, V2Fp8WeightSpans};
 use crate::engine::nemochonk::experts::wide::V2ScratchLayout;
@@ -249,7 +248,6 @@ pub(super) fn estimate_block_cost(
         }
         MixerWeightsPlan::SparseMqa(sp) => {
             let h_q = u64::from(dsa_geom.q_heads);
-            let topk = u64::from(dsa_geom.topk);
             let (idx_nodes, idx_bytes) = if sp.indexer.is_some() {
                 estimate_scan_cost(dsa_geom, ctx_bucket, sub_rows)
             } else {

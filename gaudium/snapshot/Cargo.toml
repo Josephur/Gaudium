@@ -8,11 +8,11 @@ description = "The verified decisions: the committed snapshot, or what Bend emit
 [features]
 default = []
 rusty-bends = ["dep:rusty-bends-build"]
-rattle = ["dep:gaudium-rattle", "gaudium-both/rattle"]
+rattle = ["dep:gaudium-rattle", "dep:gaudium-both", "gaudium-both/rattle"]
 rattle-trial = ["rattle", "gaudium-both/rattle-trial"]
 
 [dependencies]
-gaudium-both = { path = "../both" }
+gaudium-both = { path = "../both", optional = true }
 gaudium-rattle = { path = "../rattle", optional = true }
 
 [build-dependencies]

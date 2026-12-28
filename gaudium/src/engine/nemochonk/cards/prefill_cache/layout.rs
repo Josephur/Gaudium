@@ -237,6 +237,7 @@ impl SplitCopySpec {
 /// `PREFILL_MIXER_CHUNK_ROWS` rows with the same programs: for each piece `ci` the copies
 /// `per_chunk_in_copies[ci]`, the body, then `per_chunk_out_copies[ci]`.
 pub(crate) struct PlannedSplitLoop {
+    #[cfg(test)]
     pub chunks: u32,
     pub per_chunk_in_copies: Vec<Vec<SplitCopySpec>>,
     pub body: Vec<PlannedPrefillDag>,
@@ -378,7 +379,6 @@ pub(crate) enum FixedStepTemplate {
     Fixed(usize),
     ScanSite(usize),
     SplitLoop {
-        chunks: u32,
         edma_in: Vec<usize>,
         body: Vec<SplitBodyTemplate>,
         edma_out: Vec<usize>,
@@ -427,7 +427,6 @@ pub(crate) fn release_fixed_if_unique(fixed: Arc<CachedPrefillFixed>, session: &
 
 /// Compiled `GAUDIUM_NEMO_PREFILL_SPLIT_MIXER=1` step ready for zero-host-sync sequence expansion.
 pub(crate) struct CachedSplitLoop {
-    pub chunks: u32,
     pub per_chunk_edma_in: Vec<PrefillDagRef>,
     pub body: Vec<PrefillDagRef>,
     pub per_chunk_edma_out: Vec<PrefillDagRef>,

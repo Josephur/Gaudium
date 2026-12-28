@@ -260,12 +260,6 @@ pub(crate) fn choose(nodes: &[Node], time: &[u32]) -> Result<Option<Vec<usize>>>
     Ok(best.1)
 }
 
-/// The modelled time of `nodes` issued in `order`, dispatch barriers included.
-#[cfg(test)]
-pub(crate) fn estimate(nodes: &[Node], time: &[u32], order: &[usize]) -> Result<u64> {
-    Ok(Plan::new(nodes, time)?.simulate(order))
-}
-
 /// `nodes` and their estimates in the issue order `order`, every wait renumbered.
 // TODO(rusty-bends-overhaul): Ok means order is a permutation that keeps every wait backwards,
 // and node k of the result is node order[k] waiting for the same operations.

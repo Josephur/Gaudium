@@ -40,7 +40,7 @@ pub(super) fn serves(p: &GenParams, vocab: u64) -> bool {
 }
 
 /// What a request's format admits at a position.
-pub(super) enum Gate<'a> {
+pub(crate) enum Gate<'a> {
     /// Everything.
     Open,
     Mask(&'a Mask),
@@ -199,7 +199,7 @@ fn decide(near: Vec<(i16, i32)>, bound: i16, vocab: usize, dev: Option<&DevSampl
         // the first token of the largest score, whatever the sign of a zero (the key of -0 is just below that of +0)
         // TODO(rusty-bends-overhaul): no token of a score the sampler takes for none ([`NEG`]) comes from a part.
         let mut best: BinaryHeap<_> = near.into_iter().map(|(key, id)| (if key == -1 { 0 } else { key }, Reverse(id))).collect();
-        while let Some((key, Reverse(id))) = best.pop().filter(|e| score(e.0) > score(bound).max(NEG)) {
+        while let Some((_, Reverse(id))) = best.pop().filter(|e| score(e.0) > score(bound).max(NEG)) {
             if admits(id as u32)? {
                 return Some(id);
             }

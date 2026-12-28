@@ -476,7 +476,6 @@ struct GdpRollbackSnap {
 /// are append-only by position and need no copy to rewind back to `pos`.
 #[derive(Clone, Debug)]
 struct LaneGdpCheckpoint {
-    pos: u64,
     conv_slot: Vec<u32>,
     gdp_state: Vec<Vec<u8>>,
     gdp_conv: Vec<Vec<u8>>,

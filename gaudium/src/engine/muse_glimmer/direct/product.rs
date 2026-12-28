@@ -347,6 +347,7 @@ impl Dense {
     }
 }
 
+#[cfg(test)]
 pub(super) fn fc_products(
     taps_cat: Span,
     fc_slabs: Span,

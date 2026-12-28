@@ -447,7 +447,6 @@ impl Builder<'_> {
         let copies_out = l.per_chunk_out_copies.iter().map(|c| self.place_copies(c)).collect::<Result<Vec<_>, _>>()?;
         let fixed = |ids: &[usize]| ids.iter().map(|&i| PrefillDagRef::Fixed(i)).collect();
         let cached = CachedSplitLoop {
-            chunks: l.chunks,
             per_chunk_edma_in: fixed(&copies_in),
             body: body.iter().map(Placed::dag).collect(),
             per_chunk_edma_out: fixed(&copies_out),
@@ -457,7 +456,6 @@ impl Builder<'_> {
             Placed::Ctx(_, site) => site.map(SplitBodyTemplate::ScanSite),
         });
         let template = FixedStepTemplate::SplitLoop {
-            chunks: l.chunks,
             edma_in: copies_in,
             body: body.collect(),
             edma_out: copies_out,
@@ -495,7 +493,7 @@ fn spliced(fixed: &CachedPrefillFixed, scans: &[std::ops::Range<usize>]) -> Vec<
             FixedStepTemplate::Fixed(i) => steps.push(CachedPrefillStep::Prepared(PrefillDagRef::Fixed(*i))),
             FixedStepTemplate::ScanSite(i) => steps.extend(scan(*i).map(CachedPrefillStep::Prepared)),
             FixedStepTemplate::WideMoe(wide) => steps.push(CachedPrefillStep::WideMoe(*wide)),
-            FixedStepTemplate::SplitLoop { chunks, edma_in, body, edma_out } => {
+            FixedStepTemplate::SplitLoop { edma_in, body, edma_out } => {
                 let mut dags = Vec::with_capacity(body.len() + 4);
                 for b in body {
                     match b {
@@ -504,7 +502,6 @@ fn spliced(fixed: &CachedPrefillFixed, scans: &[std::ops::Range<usize>]) -> Vec<
                     }
                 }
                 steps.push(CachedPrefillStep::SplitLoop(CachedSplitLoop {
-                    chunks: *chunks,
                     per_chunk_edma_in: refs(edma_in),
                     body: dags,
                     per_chunk_edma_out: refs(edma_out),

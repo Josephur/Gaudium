@@ -99,7 +99,7 @@ fn split_loop(tile: &Tile, into: &[Staged], out: &[Staged], cursor: bool, body: 
         before.push(loads);
         after.push(stores);
     }
-    let l = PlannedSplitLoop { chunks: tile.pieces, per_chunk_in_copies: before, body, per_chunk_out_copies: after };
+    let l = PlannedSplitLoop { #[cfg(test)] chunks: tile.pieces, per_chunk_in_copies: before, body, per_chunk_out_copies: after };
     Ok(PlannedPrefillDag::of(PrefillDagKind::SplitLoop(l), Vec::new(), Vec::new()))
 }
 
@@ -201,7 +201,7 @@ pub(super) fn emit_sparse_loop(
     let mut body = Vec::new();
     emit_sparse_mqa_mixer_chunk(
         launcher, sp, &sw, tile.sram, state.cache, shared, tile.key.ctx_bucket.min(state.cache.max_len), geom,
-        tile.options, tile.ctrl, tile.d, tile.s, geom.q_heads, geom.idx_heads, PIECE_ROWS, 0, tile.norm_eps,
+        tile.options, tile.ctrl, tile.d, tile.s, geom.q_heads, PIECE_ROWS, 0, tile.norm_eps,
         tile.max_forget, u64::from(tile.d) * 2, tile.stream_row_bytes(),
         sw.mixer_read_logit.ok_or("trunk Sparse MQA missing mixer_read_logit")?,
         sw.mixer_write_logit.ok_or("trunk Sparse MQA missing mixer_write_logit")?,

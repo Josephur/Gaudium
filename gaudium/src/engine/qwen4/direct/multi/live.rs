@@ -5,7 +5,6 @@ mod image;
 mod kept;
 mod old_rows;
 mod placed;
-pub(super) use placed::cursor;
 pub(in crate::engine::qwen4::direct) mod lanes;
 mod order;
 pub(in crate::engine::qwen4::direct) use kept::Parked;

@@ -11,7 +11,7 @@ use crate::engine::nemochonk::cards::wres_fused::{emit_wres_read2_norm, emit_wre
 use crate::engine::nemochonk::experts::dense::{DenseFfnConfig, PrecomputedDenseInput};
 use crate::engine::nemochonk::experts::moe::MoeBlockConfig;
 use crate::engine::nemochonk::experts::weights::{
-    DensePrecision, MoeWeightSpans, V2Fp8WeightSpans,
+    MoeWeightSpans, V2Fp8WeightSpans,
 };
 use g2cf_exec::{arena::Span, packets::dag::Node};
 use std::collections::BTreeMap;

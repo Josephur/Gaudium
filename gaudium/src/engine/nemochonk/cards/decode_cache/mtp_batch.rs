@@ -1792,7 +1792,7 @@ pub(in crate::engine::nemochonk::cards) fn compile_cached_mtp_batch_program(
     let mut to_stage: Vec<(&'static str, KernelSpec<'static>)> = Vec::new();
     let mut staged_seen: BTreeSet<&'static str> = BTreeSet::new();
 
-    let (batch_ctrl, unit_reuses, total_nodes) = {
+    let (batch_ctrl, unit_reuses) = {
         let probe = ProbeLauncher::new()?;
         let planned = plan_cached_mtp_batch_program(
             &probe,
@@ -1814,12 +1814,10 @@ pub(in crate::engine::nemochonk::cards) fn compile_cached_mtp_batch_program(
                 Ok(())
             },
         )?;
-        let mut total = 0usize;
         let mut reuses: Vec<(usize, Vec<Span>)> = Vec::with_capacity(planned.units.len());
         for (ui, u) in planned.units.into_iter().enumerate() {
             match u {
                 MtpDecodeUnit::Plain(grp) => {
-                    total += grp.nodes.len();
                     reuses.push((ui, grp.reuse));
                 }
                 MtpDecodeUnit::WideMtp { .. } => {
@@ -1829,7 +1827,7 @@ pub(in crate::engine::nemochonk::cards) fn compile_cached_mtp_batch_program(
                 }
             }
         }
-        (planned.ctrl, reuses, total)
+        (planned.ctrl, reuses)
     };
 
     admission.check(unit_reuses.len() == 1)?;
@@ -1887,7 +1885,6 @@ pub(in crate::engine::nemochonk::cards) fn compile_cached_mtp_batch_program(
     Ok(CachedMtpProgram {
         ctrl: MtpProgramCtrl::Batch(batch_ctrl),
         dags,
-        total_nodes,
     })
 }
 

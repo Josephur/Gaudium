@@ -818,7 +818,9 @@ mod tests {
             let had = [0, 1].map(|c| r.expected(2, &openings[c], &[], true));
             for c in [0, 1] {
                 let from = r.begin(c, &openings[c], &[], Reuse::Ahead).unwrap().rows;
-                (from..openings[c].len()).step_by(512).for_each(|at| drop(r.read(c, at, (at + 512).min(openings[c].len()), true)));
+                for at in (from..openings[c].len()).step_by(512) {
+                    r.read(c, at, (at + 512).min(openings[c].len()), true);
+                }
                 r.end(c, openings[c].len(), false, false);
             }
             let next = [&openings[0][..], &ids(300, 8)].concat();
@@ -844,7 +846,9 @@ mod tests {
             // lane 0 reads the next turn ahead, or not, and lane 1 gets it
             if ahead {
                 let from = r.begin(0, &opening, &[], Reuse::Ahead).unwrap().rows;
-                (from..opening.len()).step_by(512).for_each(|at| drop(r.read(0, at, (at + 512).min(opening.len()), true)));
+                for at in (from..opening.len()).step_by(512) {
+                    r.read(0, at, (at + 512).min(opening.len()), true);
+                }
                 r.end(0, opening.len(), false, false);
             }
             read(&mut r, 1, &second, &[]);
@@ -875,7 +879,9 @@ mod tests {
             if ahead {
                 let opening = [&turns[2][..], &ids(1500, 6)].concat();
                 let from = r.begin(1, &opening, &[], Reuse::Ahead).unwrap().rows;
-                (from..opening.len()).step_by(512).for_each(|at| drop(r.read(1, at, (at + 512).min(opening.len()), true)));
+                for at in (from..opening.len()).step_by(512) {
+                    r.read(1, at, (at + 512).min(opening.len()), true);
+                }
                 r.end(1, opening.len(), false, false);
             }
             let (third, fourth) = (ids(5000, 3), ids(5000, 4));

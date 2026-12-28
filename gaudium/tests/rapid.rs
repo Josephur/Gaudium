@@ -2,6 +2,8 @@
 #[path = "../src/engine/direct_schedule/priority.rs"]
 mod priority;
 
+// (`issue` is for the runners)
+#[allow(unused_imports)]
 #[path = "../src/engine/rapid/plan.rs"]
 mod plan;
 

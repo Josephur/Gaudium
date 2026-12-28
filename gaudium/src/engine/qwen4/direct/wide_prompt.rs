@@ -18,7 +18,9 @@ use super::{
     replay::{boxes, row_box, split},
     Program,
 };
-use crate::engine::{direct_abi::Build, direct_experts};
+use crate::engine::direct_abi::Build;
+#[cfg(test)]
+use crate::engine::direct_experts;
 use g2cf_exec::{
     arena::Span,
     packets::PacketError,
@@ -104,6 +106,7 @@ fn wide_build(p: Program, rows: u64) -> Program {
     if is_wide_rows(rows) { p.rebuilt(WIDE_BUILDS) } else { p }
 }
 
+#[cfg(test)]
 fn builds() -> impl Iterator<Item = &'static Build> {
     WIDE_BUILDS.iter().chain(direct_experts::WIDE_BUILDS)
 }
@@ -118,6 +121,7 @@ pub(super) fn wide_file(file: &'static str, rows: u64) -> &'static str {
 const PREP_FILE: &str = "gdn_prepj_k16r2_gaudi2.o";
 
 /// Whether `file` is a build that only wide prompt tiles launch.
+#[cfg(test)]
 pub(super) fn is_wide_build(file: &str) -> bool {
     file == PREP_FILE || builds().any(|b| b.1 == file)
 }

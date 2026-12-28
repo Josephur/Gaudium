@@ -25,7 +25,7 @@ impl Waiting {
     pub(in super::super) fn behind(calls: &mut Vec<Call>, section: usize, pass: Pass, layer: Layer) -> Self {
         let start = calls.len();
         // (each place counts the descriptors its call will have)
-        calls.extend(pass.labels(layer.scales.is_some()).iter().map(|l| Call::Waiting(descriptors(pass, l))));
+        calls.extend(pass.labels().iter().map(|l| Call::Waiting(descriptors(pass, l))));
         Self { section, start, pass, layer }
     }
 
@@ -221,7 +221,7 @@ pub(in super::super) fn place(waiting: Vec<Waiting>, parts: &mut [Section], to: 
         // what follows it. The SDK infers every other dependency from the tensors.
         // (of a pass of more than eight rows the lists overlap)
         let last = end.min(part.calls.len() - 1);
-        let labels = pass.labels(layer.scales.is_some());
+        let labels = pass.labels();
         match direct_experts::waits(&labels.iter().map(String::as_str).collect::<Vec<_>>()) {
             Some(after) => {
                 part.edges.extend([start, last].into_iter().filter(|&i| i > 0 && (i == start || i == end)).map(|i| (i - 1, i)));

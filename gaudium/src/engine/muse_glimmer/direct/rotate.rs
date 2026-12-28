@@ -3,7 +3,7 @@
 use super::{
     layout::ModelLayout,
     prompt::{state, TILE},
-    runtime::{pair_group, ResidentModel, Stream, PAIR_STAGES},
+    runtime::{pair_group, ResidentModel, Stream},
     spec::{pf_context_update, pf_context_update_b},
     Result, N_LAYERS, PREFILL_ROWS,
 };
@@ -120,7 +120,7 @@ mod tests {
             let bytes = ModelLayout::required_hbm_bytes_for_ctx(drafter, mode, None, 65_536);
             let l = ModelLayout::build_for_ctx(0x1001_6000_8000_0000, bytes, drafter, mode, None, 65_536).unwrap();
             let (leaves, uses) = (leaves(&l).unwrap(), uses(&l));
-            assert_eq!((uses.len(), leaves.drafter.len()), (PAIR_STAGES, usize::from(drafter.present())));
+            assert_eq!((uses.len(), leaves.drafter.len()), (super::super::runtime::PAIR_STAGES, usize::from(drafter.present())));
             let moves = Moves::new(&leaves, &[uses]).unwrap();
             let of = |goes| moves.moves.iter().filter(move |m| m.goes == goes);
             assert_eq!((of(Goes::Next).count(), of(Goes::All).count()), (39, 13));

@@ -105,12 +105,6 @@ impl<'k> Host<'k> {
         Ok(Dag::new_tiled_mixed_routed(nodes, &self.data, self.commands, &self.staged()?, &pool, owner)?.command_pages())
     }
 
-    /// The completions an owner that routes experts spends on a program without any, which it
-    /// submits as a whole.
-    pub(super) fn completions(&self, nodes: &[Node]) -> Result<u32> {
-        let pool = SyncPool::new(0x1000_007f_fc10_0000, 512, 8, 640, 24)?;
-        Ok(Dag::new_tiled_mixed_pipeline(nodes, &self.data, self.commands, &self.staged()?, &pool)?.increments())
-    }
 }
 
 impl Infer for Host<'_> {

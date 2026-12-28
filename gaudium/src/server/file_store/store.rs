@@ -290,7 +290,7 @@ impl FileStore {
     // TODO(rusty-bends-overhaul): uploads in progress never exceed max, and each admission is given back exactly once.
     pub fn begin_upload(&self, max: u64) -> Option<UploadGuard<'_>> {
         self.uploads
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < max).then_some(n + 1))
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < max).then_some(n + 1))
             .ok()
             .map(|_| UploadGuard(self))
     }

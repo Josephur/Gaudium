@@ -283,6 +283,7 @@ pub(super) struct Plan<'p> {
 
 impl<'p> Plan<'p> {
     /// A block of `parts` tiles `tile`.
+    #[cfg(test)]
     pub(super) fn new(tile: &'p RowsPlan, parts: usize) -> Result<Self> {
         Self::with_readout(tile, parts, false)
     }
@@ -571,7 +572,7 @@ impl<'p> Plan<'p> {
                     Piece::Experts(layer) => {
                         let first = at.next().ok_or("experts without words")?;
                         let steps = self.pass(&b, scratch, layer, routes, base + 4 * first).map_err(|e| format!("layer {layer} of a block: {e}"))?;
-                        labels.extend(self.experts.labels(self.tile.layout.fp8_experts(layer)).iter().map(|s| format!("L{layer}_mw_{s}")));
+                        labels.extend(self.experts.labels().iter().map(|s| format!("L{layer}_mw_{s}")));
                         ops.extend(steps.into_iter().map(Work::from));
                     }
                 }
@@ -650,7 +651,7 @@ mod tests {
             (seed >> 33) % n
         };
         for _ in 0..200 {
-            let mut item = |next: &mut dyn FnMut(u64) -> u64| {
+            let item = |next: &mut dyn FnMut(u64) -> u64| {
                 let first = next(20) as usize;
                 (1 + next(4000), (first, first + next(6) as usize))
             };
@@ -1026,7 +1027,7 @@ mod tests {
                                     at += n;
                                 }
                                 Piece::Experts(l) => {
-                                    at += block.experts.labels(p.layout.fp8_experts(l)).len();
+                                    at += block.experts.labels().len();
                                     for part in 0..parts {
                                         let own = |f: &str| block.tensor(scratch, part, &format!("L{l}_{f}")).unwrap();
                                         let inputs = ["rid", "rw", "h2", "mo"].map(own);
@@ -1108,7 +1109,7 @@ mod tests {
         assert!(shapes.iter().all(|s| same.contains(s)), "{shapes:?}");
         // the products of the two tiles
         let products = |p: &RowsPlan| {
-            let mut desk = offline::Desk::new(p, p.scratch_bytes).unwrap();
+            let desk = offline::Desk::new(p, p.scratch_bytes).unwrap();
             let b = p.bind(desk.model, desk.scratch).unwrap();
             let seq = Bound { p, b, odd: false, id_lines: desk.id_lines, prefill_commit: false }.lower_reach(desk.routes, Reach::whole(p)).unwrap();
             seq.ops.iter().filter(|op| matches!(op, Work::Matrix(_))).count()

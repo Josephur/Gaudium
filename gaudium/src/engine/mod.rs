@@ -1115,8 +1115,8 @@ pub fn lane_verify(opts: &step_opts::StepOpts, lanes: u64) -> step_opts::GdnVeri
 /// Qwen3.5 / Qwen3.8, Qwen4-MoE, Gemma 4 and Inkling 2 engines both single-stream and with lanes,
 /// via the host-picked `K = 0` path (a lane's batched `K = 0` step keeps its rows), plus Muse
 /// Glimmer one-lane (its request's own picker, drafter kept) and batched. The server gates
-/// requests with `verified::pen_path_allowed` on this.
-pub fn applies_penalties(family: ModelFamily, lanes: usize) -> bool {
+/// requests with `verified::pen_path_allowed` on this. (No family needs the lanes for its answer today.)
+pub fn applies_penalties(family: ModelFamily, _lanes: usize) -> bool {
     match family {
         ModelFamily::Qwen3
         | ModelFamily::Qwen3Moe

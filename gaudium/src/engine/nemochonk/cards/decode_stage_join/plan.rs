@@ -12,14 +12,12 @@ use crate::engine::nemochonk::cards::decode_cache::{
     StageDecodeUnit,
 };
 use crate::engine::nemochonk::cards::direct_stage::ScratchBump;
-use crate::engine::nemochonk::cards::fp8_ffn_fused::emit_dense_ffn_fused_fp8_raw;
 use crate::engine::nemochonk::cards::residual_write::{emit_dense_part, ResidualShape, ResidualWrite};
 use crate::engine::nemochonk::cards::stage_loader::{FfnWeightsPlan, StageArenaPlan};
 use crate::engine::nemochonk::experts::activation;
 use crate::engine::nemochonk::experts::dense::{
     emit_embed_and_wres_init, DenseFfnConfig, DenseFfnScratchLayout,
 };
-use crate::engine::nemochonk::experts::direct_kernels::{space_2d, K};
 use crate::engine::nemochonk::experts::moe::{
     emit_shortcut_moe, MoeBlockConfig, MoeScratchLayout,
 };
@@ -34,7 +32,7 @@ use crate::engine::nemochonk::spec::NemoChonkSpec;
 use crate::engine::nemochonk::state::BoundLaneState;
 use g2cf_exec::{
     arena::Span,
-    packets::dag::{Node, Operation},
+    packets::dag::Node,
 };
 use std::collections::{BTreeMap, BTreeSet};
 

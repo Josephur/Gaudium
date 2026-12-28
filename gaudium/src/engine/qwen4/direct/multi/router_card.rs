@@ -227,7 +227,7 @@ fn card_router_scores_and_picks_are_the_same_in_every_block() {
             put(session, g[0], &draw.bf16(HIDDEN * BANK));
             put(session, g[1], &draw.bf16(HIDDEN));
         }
-        let mut program = |session: &mut DagSession, rounded: Option<bool>, gate: bool| -> PreparedDag {
+        let program = |session: &mut DagSession, rounded: Option<bool>, gate: bool| -> PreparedDag {
             let (mut nodes, mut pairs) = (vec![], vec![]);
             for [w, s, b, f, o] in &gates {
                 let line = rows_of(x, 0, 1, 4096);

@@ -923,9 +923,6 @@ impl Owner {
         self.lanes.clear(&self.live);
     }
 
-    pub fn ended(&mut self, status: &str) {
-        self.lanes.ended(&self.live, status);
-    }
 }
 
 #[cfg(test)]

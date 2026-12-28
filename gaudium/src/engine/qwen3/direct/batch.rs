@@ -14,7 +14,6 @@ use super::catalog::{
     made::{ADD_NORMP_PIN, ATTN128_POST_PIN},
     ADD_NORM_PIN, ATTN_POST_F32_PIN,
     DIRECT_DF_EMBED_PIN, DIRECT_DF_MUL_PIN, DIRECT_SILU_PIN, GA_ARGMAX_PIN, GA_RMSNORM_PIN,
-    GDN_GATE_PIN, GDN_POSTD_PIN,
 };
 use super::{image::Pictures, layout::Layout, runtime::{self, Runner}, step::{contract, experts::{place, Routes, Taken, Taking, Waiting, Words}, Call, Compiled, Library, Ready, Section}};
 use crate::engine::direct_gdn::graph::{GDN_ONE, GDN_ONE_FP8};
@@ -32,7 +31,7 @@ use crate::engine::{
     direct_load,
     direct_owner::LaneViews,
     direct_pages::joint::{self, Attend, Slots as Places, Step},
-    direct_trace::{run_drafter, run_marked, run_one, run_reported},
+    direct_trace::{run_drafter, run_one, run_reported},
     direct_vit::qwen_vl::QwenVision,
     insight::{direct::{lanes::{LaneEvent, LaneTaps, StepPlanes}, observer::Model, Blocks, DirectPlan, TapSource, VerifiedArcs, View}, TapModel},
     lane_reuse::{Kept, Shelves},
@@ -57,7 +56,7 @@ pub(super) fn rows_of(cfg: &EngineConfig) -> u64 {
 
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE},
-    packets::dag::{Node, Operation},
+    packets::dag::Operation,
     runtime::dag::{DagSession, PreparedDag, ResidentBuffer},
     runtime::dag::CommandFootprint,
     tpc::{Element::*, Operand::{self, Input, Output}, Tensor},
@@ -3918,7 +3917,7 @@ mod tests {
     use crate::engine::{
         insight::direct::Lanes as Of,
         lane_media::{LaneEncoder, LaneInputs},
-        qwen3::{direct::{drafter::Drafter, engine::{lanes_config, Proposals}, runtime, tests::{dflash2_27b, dflash2_35b, model, model_35b, model_8b}}, tap_model},
+        qwen3::{direct::{drafter::Drafter, engine::{lanes_config, Proposals}, runtime, tests::{dflash2_27b, dflash2_35b, model, model_35b, model_8b}}},
     };
     use g2cf_exec::packets::dag::Dag;
     use g2cf_exec::runtime::dag::{MAX_COMPACT_SHARED_BYTES, MAX_COMPACT_WIDE_SHARED_BYTES};
@@ -4753,7 +4752,7 @@ mod tests {
                 let at = |from: u64, bytes| big.subspan(from << 30, bytes).unwrap();
                 let op = readout(d, m, [at(0, rows), at(1, weight), at(6, logits)]).unwrap();
                 assert!(if m <= 16 { tiles(&op) < 10 } else { tiles(&op) == most }, "{m} lanes: {} tiles", tiles(&op));
-                let pages = Dag::tiled_window_pages(&[Node { op, after: vec![] }], &[], 128);
+                let pages = Dag::tiled_window_pages(&[g2cf_exec::packets::dag::Node { op, after: vec![] }], &[], 128);
                 assert!(pages.as_ref().is_ok_and(|n| *n <= 24), "{m} lanes: {pages:?}");
             }
         }

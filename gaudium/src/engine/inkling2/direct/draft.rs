@@ -204,7 +204,7 @@ pub(super) mod tests {
     use super::super::{pace::Pace, plan, reuse};
     use super::*;
     use crate::engine::direct_experts::pieces;
-    use crate::engine::inkling2::{direct::lower::Work, mtp::tests::MTP_JSON, packer::IkExpertFmt, tests::mini, try_build_step_graph, IK_CHUNK};
+    use crate::engine::inkling2::{direct::lower::Work, mtp::tests::MTP_JSON, packer::IkExpertFmt, tests::mini, IK_CHUNK};
 
     /// The Mini with its drafter.
     pub(in crate::engine::inkling2::direct) fn drafting(fp8: bool) -> IkDims {

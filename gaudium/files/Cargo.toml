@@ -7,9 +7,9 @@ description = "JSON, base64 and the safetensors header"
 
 [features]
 default = []
-rattle = ["dep:gaudium-rattle", "gaudium-both/rattle"]
+rattle = ["dep:gaudium-rattle", "dep:gaudium-both", "gaudium-both/rattle"]
 rattle-trial = ["rattle", "gaudium-both/rattle-trial"]
 
 [dependencies]
-gaudium-both = { path = "../both" }
+gaudium-both = { path = "../both", optional = true }
 gaudium-rattle = { path = "../rattle", optional = true }

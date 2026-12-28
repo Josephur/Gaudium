@@ -515,7 +515,6 @@ mod tests {
         st.checkpoints.insert(
             32,
             LaneGdpCheckpoint {
-                pos: 32,
                 conv_slot: vec![1],
                 gdp_state: vec![vec![1; 128]],
                 gdp_conv: vec![vec![2; 128]],

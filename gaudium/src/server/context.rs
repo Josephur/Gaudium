@@ -208,7 +208,9 @@ pub(super) fn describe(state: &AppState, base: &ServerConfig, id: &str) -> Resul
         let (cfg, _) = with(base, &m.id, n)?;
         check_on(&cfg, &m.id, hbm)
     });
-    let l = limits(cap, |n| tried(n).map(|c| drop(planned.fetch_and(c.planned, Ordering::Relaxed))));
+    let l = limits(cap, |n| tried(n).map(|c| {
+        planned.fetch_and(c.planned, Ordering::Relaxed);
+    }));
     // where the largest size leaves no room for images, the largest one that does
     let text = |n| tried(n).and_then(|c| c.images_left_out.map_or(Ok(()), Err));
     let images = (l.fits > 0 && text(l.fits).is_err()).then(|| limits(l.fits, text));

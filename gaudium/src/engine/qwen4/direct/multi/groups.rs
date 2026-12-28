@@ -54,6 +54,7 @@ const HEADS: u64 = 2;
 const MAP: u64 = 10;
 
 /// Whether `file` is a kernel only this path launches.
+#[cfg(test)]
 pub(super) fn is_kernel(file: &str) -> bool {
     [SELECT, SELECT_SHORT, COPY, SOFTMAX, OUT].iter().any(|k| k.0 == file)
 }
@@ -288,6 +289,7 @@ impl Clean {
         Self { at, pieces: 0, of, loans: 0 }
     }
 
+    #[cfg(test)]
     pub(super) fn soil(&mut self) {
         self.pieces = 0;
     }

@@ -24,7 +24,7 @@ use std::{
     process::{Child, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc,
     },
     time::{Duration, Instant},
 };
@@ -252,8 +252,7 @@ pub(crate) fn open_serve_close<S: BatchLaneServer>(o: Opening<'_>, serve: Serve<
     let mut srv = S::open_with_parent(o.cfg, o.h6, o.lanes, o.parent)?;
     let served = serve(&mut srv);
     let closed = srv.close(*served.as_ref().unwrap_or(&Left::Whole));
-    served?;
-    closed.map_err(|e| format!("Direct batch close: {e}"))
+    served.and(closed.map_err(|e| format!("Direct batch close: {e}")))
 }
 
 use super::direct_batch_pick::{Control, HostRows, LANE_DRAFTS, LIST, ROW};

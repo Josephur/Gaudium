@@ -30,6 +30,7 @@ use std::{
 };
 
 const LAYERS: usize = 40;
+#[cfg(test)]
 pub(super) const ROUTES: u64 = 128 << 10;
 /// The SDK's arena for the route tables of every width a session loads (`COMPACT_ROUTE_BYTES`).
 pub(super) const ROUTE_ARENA: u64 = 1 << 20;
@@ -1050,7 +1051,7 @@ impl Bound<'_> {
                             return Err("incomplete route".into());
                         }
                         published.push(cursor);
-                        labels.extend(self.p.experts.labels(fp8).iter().map(|s| format!("L{l}_mw_{s}")));
+                        labels.extend(self.p.experts.labels().iter().map(|s| format!("L{l}_mw_{s}")));
                         ops.extend(set);
                         cursor = cursor
                             .checked_add(batches * width.words())

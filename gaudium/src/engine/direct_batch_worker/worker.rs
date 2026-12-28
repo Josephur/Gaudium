@@ -2,12 +2,8 @@
 
 use super::*;
 
-pub(crate) fn serve_worker<S: BatchLaneServer>(profile: WorkerProfile) -> Reply<()> {
-    serve_worker_in(profile, open_serve_close::<S>)
-}
-
-/// [`serve_worker`] for a family whose server lives inside `run`: it opens the card, hands its server
-/// to the closure it is given and closes the card.
+/// Serves a family whose server lives inside `run`: it opens the card, hands its server to the closure
+/// it is given and closes the card.
 pub(crate) fn serve_worker_in(profile: WorkerProfile, run: impl FnOnce(Opening<'_>, Serve<'_>) -> Reply<()>) -> Reply<()> {
     let fd = unsafe { OwnedFd::from_raw_fd(0) };
     let socket = UnixStream::from(fd);

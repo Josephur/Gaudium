@@ -1179,6 +1179,7 @@ impl RowsPlan {
 
     // TODO(rusty-bends-overhaul): Size every ring, KV and rotary table for
     // all widths and make the largest FP32 indexer result one checked span.
+    #[cfg(test)]
     pub(in crate::engine::qwen4::direct) fn build_replay_ctx(
         spec: &ModelSpec,
         rows: u64,
@@ -1195,6 +1196,7 @@ impl RowsPlan {
     // TODO(rusty-bends-overhaul): wide prompt shares the exact persistent model
     // layout of T=1 decode, binds committed states to slot 0 of each state pair,
     // and allocates disjoint scratch for all coexisting prompt views.
+    #[cfg(test)]
     pub(in crate::engine::qwen4::direct) fn build_wide_prompt_ctx(
         spec: &ModelSpec,
         rows: u64,
@@ -1205,6 +1207,7 @@ impl RowsPlan {
 
     /// [`Self::build_wide_prompt_ctx`] in as little workspace as its programs need: the same
     /// operations on the same values, each attention core in one more program.
+    #[cfg(test)]
     pub(in crate::engine::qwen4::direct) fn build_wide_prompt_packed(spec: &ModelSpec, rows: u64, max_ctx: u64) -> Result<Self> {
         Self::wide_prompt(None, spec, rows, max_ctx, true)
     }
@@ -2381,61 +2384,6 @@ impl RowsPlan {
             .try_into()
             .map_err(|_| "unexpected two-slot tap span count".to_string())?;
         Ok((tap_spans, even_producers))
-    }
-
-    #[cfg(test)]
-    pub(in super::super) fn test_overlap_activation(
-        &mut self,
-        writer_tensor: &str,
-        tap_tensor: &str,
-        rel_offset: u64,
-    ) -> Result<()> {
-        if self.slot_spec.is_none() {
-            return Err("test_overlap_activation is B2-only".into());
-        }
-        let tap = *self
-            .activations
-            .get(tap_tensor)
-            .ok_or_else(|| format!("missing tap activation {tap_tensor}"))?;
-        let new_offset = tap
-            .offset
-            .checked_add(rel_offset)
-            .ok_or("test overlap offset overflow")?;
-        let dst = self
-            .activations
-            .get_mut(writer_tensor)
-            .ok_or_else(|| format!("missing activation {writer_tensor}"))?;
-        let end = new_offset
-            .checked_add(dst.bytes)
-            .ok_or("test overlap end overflow")?;
-        if end > self.scratch_bytes {
-            return Err("test overlap exceeds scratch_bytes".into());
-        }
-        dst.offset = new_offset;
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(in super::super) fn test_insert_read_only_activation_alias(
-        &mut self,
-        alias_name: &str,
-        target_tensor: &str,
-    ) -> Result<()> {
-        if self.slot_spec.is_none() {
-            return Err("test_insert_read_only_activation_alias is B2-only".into());
-        }
-        let target = *self
-            .activations
-            .get(target_tensor)
-            .ok_or_else(|| format!("missing activation {target_tensor}"))?;
-        if self
-            .activations
-            .insert(alias_name.to_owned(), target)
-            .is_some()
-        {
-            return Err(format!("duplicate activation {alias_name}"));
-        }
-        Ok(())
     }
 
     /// Multi-slot replay geometry, if this plan was built by [`Self::build_two_slot_replay`].

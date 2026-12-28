@@ -45,6 +45,7 @@ const PLAN_REACH: u64 = 8192;
 /// Row tiles whose scores are computed before the softmax of the first of them.
 const AHEAD: u64 = 2;
 /// K/V rows the gather copies for a query row: the budget and the row's own open blocks.
+#[cfg(test)]
 const GATHERED: u64 = BUDGET as u64 + 128;
 /// What the two ways to read the cache cost the card, in femtoseconds: a byte of keys and values
 /// copied by the gather, with the products and the softmax behind it, and a score of a query row
@@ -52,13 +53,10 @@ const GATHERED: u64 = BUDGET as u64 + 128;
 /// model or a load, and were measured once on 512-row steps next to the break-even (5.27 ms a layer
 /// for the gather, 0.63 ms a chunk in place). A load that measured them itself could answer the same
 /// prompt with other last bits after a restart.
+#[cfg(test)]
 const GATHER_COST: u64 = 2_310;
+#[cfg(test)]
 const SCORE_COST: u64 = 18_900;
-
-/// Whether `file` is a kernel only this path launches.
-pub(super) fn is_kernel(file: &str) -> bool {
-    matches!(file, SOFTMAX | PACKED | PACK | VALUES | FOLD)
-}
 
 /// The query rows, K/V heads and head width of a step's attention.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,6 +99,7 @@ impl Heads {
     /// same at every depth.
     // TODO(rusty-bends-overhaul): the result depends on the geometry only, so every load of one
     // configuration switches at the same position.
+    #[cfg(test)]
     const fn worth(self, t: u64) -> u64 {
         let copied = t * self.kv * 2 * GATHERED * self.width * 2;
         copied * GATHER_COST / (self.rows * self.kv * KV_CHUNK * SCORE_COST)
@@ -579,7 +578,6 @@ fn label(out: &mut Vec<Labelled>, layer: &str, name: &str, works: Vec<Work>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use g2cf_mme_desc::{Fp32Gemm, Fp32Matrix};
 
     const CTX: u64 = 262_144;
 

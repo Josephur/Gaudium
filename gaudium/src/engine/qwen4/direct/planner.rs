@@ -7,6 +7,7 @@ pub(super) use attention::{indexer_fits, INDEX_COLUMNS};
 pub(super) use attention::INDEX_ROWS;
 mod rows;
 mod storage;
+#[cfg(test)]
 pub(super) use rows::DRAINED_SECTIONS;
 pub(super) use rows::{by_halves, copied, expert_field, Commit, Placed};
 use super::super::{graphs, is_q4_weight_or_table, ModelFamily, ModelSpec, KV_CHUNK};

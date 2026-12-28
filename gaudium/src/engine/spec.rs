@@ -83,7 +83,8 @@ mod policy;
 mod tests;
 #[path = "spec/verification.rs"]
 mod verification;
-pub use self::{acceptance::*, metrics::*, policy::*, verification::*};
+pub(in crate::engine::qwen3) use self::acceptance::*;
+pub use self::{metrics::*, policy::*, verification::*};
 
 pub(crate) use crate::engine::shared::spec::chain::{host_chain_emit, host_fix};
 pub use crate::engine::shared::spec::{

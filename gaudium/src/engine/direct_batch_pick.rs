@@ -149,6 +149,7 @@ impl HostRows<'_> {
 
     // TODO(rusty-bends-overhaul): send only this active lane's vocabulary.
     // A rejected pick retires that lane before another input is submitted.
+    #[cfg(test)]
     pub fn pick_strided(
         &mut self,
         lane: usize,

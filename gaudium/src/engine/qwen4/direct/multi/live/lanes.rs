@@ -2375,7 +2375,9 @@ mod tests {
             let saved = plan.saved(one, model, lane, spec.n_kv_heads).unwrap();
             let mut caches: Vec<Span> = saved.rows.iter().flat_map(|r| r.caches.clone()).collect();
             let mut chunks: Vec<Span> = plan.pairs(one, model, lane).unwrap().chunks[0].iter().map(|p| p.1).collect();
-            [&mut caches, &mut chunks].map(|all| all.sort_by_key(|s| s.address()));
+            for all in [&mut caches, &mut chunks] {
+            all.sort_by_key(|s| s.address());
+        }
             assert_eq!(caches.iter().map(|s| s.address()).collect::<Vec<_>>(), chunks.iter().map(|s| s.address()).collect::<Vec<_>>());
             assert_eq!(caches.iter().map(|s| s.bytes()).sum::<u64>(), one.kv);
             assert_eq!(saved.slots.len() as u64, plan.keep.slots);

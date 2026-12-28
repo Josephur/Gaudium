@@ -216,20 +216,7 @@ impl WideMoeSchedule {
     }
 
     /// Builds the V2 FP8-143 SRAM-B (or HBM double-buffer) living-row schedule for `rows` tokens
-    /// (`T = 1..=4,096`) at default `H <= 32`. Requires zero `Routes` words and runs on
-    /// `open_compact_mme_reports` (`dca3b856`), `open_compact_mme_sram_b` (`26d0a54a`), or `open_stock_sram`.
-    pub(crate) fn new_v2(
-        cfg: &MoeBlockConfig,
-        scratch: Span,
-        rows: u32,
-        opts: WideMoeOptions,
-        v2: V2Fp8WeightSpans,
-        exec_class: MoeExecClass,
-    ) -> Result<Self, String> {
-        Self::new_v2_with_slot_h(cfg, scratch, rows, opts, v2, exec_class, DEFAULT_PREFILL_SLOT_H)
-    }
-
-    /// Like [`Self::new_v2`], with explicit `max_slot_rows` in `{32, 64}` (`64` allowed only for
+    /// (`T = 1..=4,096`), with explicit `max_slot_rows` in `{32, 64}` (`64` allowed only for
     /// `Reading`; `Writing` always clamps to `32`).
     pub(crate) fn new_v2_with_slot_h(
         cfg: &MoeBlockConfig,

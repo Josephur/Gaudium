@@ -66,6 +66,7 @@ use crate::engine::direct_load::in_order;
 use crate::engine::shared::drafts::dflash2;
 use crate::engine::shared::drafts::dflash2::{DFlash2, DFlash2Cfg};
 use crate::engine::shared::drafts::draft_vocab as mtp;
+#[cfg(test)]
 use crate::engine::shared::drafts::dspine;
 use crate::engine::qwen4::KV_CHUNK;
 use crate::engine::step_opts::StepOpts;
@@ -81,6 +82,7 @@ use std::path::Path;
 mod tests;
 
 /// The context bound of a drafter that keeps every position.
+#[cfg(test)]
 const UNBOUNDED: [i32; 2] = [-1, -1];
 
 /// Run options of a drafter. Its checkpoint carries none of them.
@@ -154,15 +156,6 @@ impl Checkpoint {
         Self::with(DFlash2::open(dir, spec)?, spec, options)
     }
 
-    #[cfg(test)]
-    pub(in crate::engine::qwen4::direct) fn with_test(
-        drafter: DFlash2,
-        spec: &ModelSpec,
-        options: Options,
-    ) -> Result<Self> {
-        Self::with(drafter, spec, options)
-    }
-
     fn with(mut drafter: DFlash2, spec: &ModelSpec, options: Options) -> Result<Self> {
         let step = StepOpts {
             draft_vocab: options.draft_vocab,
@@ -217,6 +210,7 @@ impl Checkpoint {
     /// The bytes of `df_nofix` for a request whose first context row is at
     /// position `first`. Linear caches have no bound, so they take 0 only.
     // TODO(rusty-bends-overhaul): A block never attends a ring row below the request's first context position.
+    #[cfg(test)]
     pub fn bound(&self, first: u64) -> Result<[u8; 8]> {
         let words = match (self.drafter.cfg.ring, first) {
             (_, 0) => UNBOUNDED,
@@ -238,6 +232,7 @@ impl Checkpoint {
     }
 
     /// Device bytes of the weight `name` of `plan`'s slab. `readout` as in [`Checkpoint::stream`].
+    #[cfg(test)]
     pub fn weight<'a>(&'a self, plan: &DraftPlan, spec: &ModelSpec, name: &str, readout: Option<&[u8]>) -> Result<Cow<'a, [u8]>> {
         self.sources(self.drafter.store()?).weight(plan, spec, name, readout)
     }

@@ -578,7 +578,7 @@ pub(crate) mod tests {
             let room = session.alloc_hbm(work).unwrap();
             let guest = CardVision::load(session, &kernels, &store, d, tower.clone(), Some(Workspace { buffer: room, span: room.span(), hold: Hold::Lent })).unwrap();
             let left = vec![0xffu8; 8 << 20];
-            let mut lent = |session: &mut DagSession, images: &[&PreparedImage]| {
+            let lent = |session: &mut DagSession, images: &[&PreparedImage]| {
                 for at in (0..work).step_by(left.len()) {
                     session.upload_range(room, at, &left[..left.len().min((work - at) as usize)]).unwrap();
                 }

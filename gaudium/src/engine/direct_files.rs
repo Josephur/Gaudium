@@ -434,6 +434,7 @@ fn pass_on(from: &mut impl Windows, parts: usize, to: &SyncSender<Vec<u8>>, most
 /// A kept prompt on its way to disk.
 struct Held {
     form: usize,
+    #[cfg(test)]
     tiles: u64,
     rows: u64,
     /// The slot of its state.
@@ -454,7 +455,7 @@ fn held(table: &PrefixCache, stores: &[Store], group: u64) -> Option<Held> {
     let tiles = save_tiles(stores[form].save_at()?, &states, tokens.len() as u64, tile, group.max(tile))?;
     let slot = slots.iter().find(|s| s.0 == tiles)?.1;
     let rows = tiles * tile;
-    Some(Held { form, tiles, rows, slot, ids: tokens.get(..rows as usize + 1)?.to_vec() })
+    Some(Held { form, #[cfg(test)] tiles, rows, slot, ids: tokens.get(..rows as usize + 1)?.to_vec() })
 }
 
 /// Where the spans `parts` of a live state `live` lie in a copy of it, one span after another, as
@@ -532,7 +533,10 @@ impl Saver {
             let store = &drive.stores[form];
             let written = match store.room(&ids, body) {
                 Ok(true) => store.write(&ids, body, &mut Piped { parts: rx, buf: Vec::new(), at: 0 }),
-                Ok(false) => return drop(settle()),
+                Ok(false) => {
+                    settle();
+                    return;
+                }
                 Err(why) => Err(Fault::File(why)),
             };
             match written {
@@ -1374,19 +1378,20 @@ mod tests {
         }
     }
 
+    impl crate::engine::direct_host::Port for &mut Memory {
+        fn read(&mut self, dev: u64, bytes: u64, each: &mut dyn FnMut(&[u8])) -> std::result::Result<(), String> {
+            each(&self.0[(dev - BASE) as usize..][..bytes as usize]);
+            Ok(())
+        }
+        fn write(&mut self, _: u64, _: &[u8]) -> std::result::Result<(), String> {
+            Err("not written here".into())
+        }
+    }
+
     #[test]
     fn a_block_has_the_checksum_its_copy_from_the_card_gave_it() {
-        use crate::engine::direct_host::{Port, PortCopier};
+        use crate::engine::direct_host::PortCopier;
         use crate::engine::qwen3::host_tier::Copier;
-        impl Port for &mut Memory {
-            fn read(&mut self, dev: u64, bytes: u64, each: &mut dyn FnMut(&[u8])) -> std::result::Result<(), String> {
-                each(&self.0[(dev - BASE) as usize..][..bytes as usize]);
-                Ok(())
-            }
-            fn write(&mut self, _: u64, _: &[u8]) -> std::result::Result<(), String> {
-                Err("not written here".into())
-            }
-        }
         let (of, first) = contents(4);
         let lane = LaneRows { rows: of.rows.clone(), first, slots: vec![of.state.clone()] }.layout(2048).unwrap();
         let mut memory = Memory(noise(128 << 20, 8));

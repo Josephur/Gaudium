@@ -24,10 +24,6 @@ const POINT: u32 = 128;
 /// The cores one launch has; each takes one box.
 const CORES: u32 = 24;
 
-pub(super) fn is_kernel(name: &str) -> bool {
-    [FILE, HALVES].contains(&name)
-}
-
 // TODO(rusty-bends-overhaul): the boxes cover every point once, one box at most for each core.
 fn boxes(points: u32) -> IndexSpace {
     IndexSpace { base: [0; 5], grid: [points, 1, 1, 1, 1], box_size: [points.div_ceil(CORES), 1, 1, 1, 1], first_tpc: 0 }

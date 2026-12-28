@@ -178,6 +178,7 @@ impl Link {
             _ => Err(bad("invalid worker flag")),
         }
     }
+    #[cfg(test)]
     pub(in crate::engine) fn cancelled(&mut self) -> io::Result<bool> {
         match self.code()? {
             CONTINUE => Ok(false),

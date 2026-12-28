@@ -63,7 +63,7 @@ const CORES: u32 = 24;
 
 // The objects this drafter's launches pin, all of them in the module the engines share.
 use crate::engine::direct_dflash2::{
-    self as shared, ATTN_PREP_G2Q8 as ATTN_PREP, CONV, CONVB, CTX, CTX_RING, IDS, NEXT, POST_G2Q8 as POST, SCORE, SOFTMAX, SOFTMAX_RING,
+    self as shared, ATTN_PREP_G2Q8 as ATTN_PREP, CONV, CTX, CTX_RING, IDS, NEXT, POST_G2Q8 as POST, SCORE, SOFTMAX, SOFTMAX_RING,
     TOPK1, TOPK2, WALK,
 };
 

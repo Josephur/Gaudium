@@ -4,7 +4,6 @@
 use super::*;
 use crate::dfusion::stream::{CANDIDATES, SCALES, SCORES};
 use crate::{
-    core::kv_cache,
     engine::{direct_owner, listed_pick, mem_report::MemReport, rope::RopeScaling, qwen3::{self, direct as ds}},
     synapse::ffi::SynDataType,
     vision::{PreparedImage, VisionReport, VisionSpec},
@@ -1951,7 +1950,7 @@ mod tests {
         for (word, name, asked) in [(1, "fp8", None), (0, "bf16", None), (2, "bf16", Some(false)), (3, "bf16", Some(true))] {
             dspine.kv = word;
             let cfg = round(&dspine).unwrap();
-            assert_eq!((kv_cache::kv_dtype_name(cfg.kv_dtype), cfg.kv_fp8_values), (name, asked));
+            assert_eq!((crate::core::kv_cache::kv_dtype_name(cfg.kv_dtype), cfg.kv_fp8_values), (name, asked));
         }
         dspine.kv = 0;
         // so do the prompt tiles it settled on, as a settled choice
@@ -2572,7 +2571,7 @@ mod tests {
         assert!(!w.flag().unwrap()); // read by this card alone
         assert_eq!(w.recv().unwrap(), 0); // images
         assert!(!w.flag().unwrap()); // cancelled
-        let mut pick = |w: &mut Link, history: &[i32]| -> i32 {
+        let pick = |w: &mut Link, history: &[i32]| -> i32 {
             let row = toy_row(history);
             let key = |i: usize| (crate::sampler::key_of_bits(row[i] as u32), std::cmp::Reverse(i));
             let greedy = (0..VOCAB).max_by_key(|&i| key(i)).unwrap() as i32;
