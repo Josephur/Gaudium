@@ -385,7 +385,7 @@ fn target(cfg: &EngineConfig, what: &str) -> Reply<ModelSpec> {
     // the plan, the programs and the weights keep the same blocks in BF16.
     if model.fp8_weights {
         let path = crate::engine::fp8_pack::act_path_of(cfg);
-        model.bf16_sites = crate::engine::fp8_pack::load_act_table_kept(&path, &super::emitted(&model))
+        model.bf16_sites = crate::engine::fp8_pack::q3_scales(&path, &cfg.model_dir, &super::emitted(&model))
             .map_err(|e| format!("{e} (on the Direct engine: `gaudium --fp8-calibrate --model <dir> --prompt-file <f> --q3-direct <h6>`)"))?
             .1;
         if model.is_moe() && !model.bf16_sites.is_empty() {

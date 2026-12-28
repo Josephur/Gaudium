@@ -294,7 +294,13 @@ pub fn load_act_scales(path: &Path) -> io::Result<BTreeMap<String, ActScale>> {
 
 /// The scales of a calibration table and the sites it keeps in BF16.
 pub fn load_act_sites(path: &Path) -> io::Result<(BTreeMap<String, ActScale>, BTreeSet<String>)> {
+    read_act_sites(path, |_| Ok(()))
+}
+
+/// Validate provenance and parse the same snapshot, even if the table is being replaced.
+pub fn read_act_sites(path: &Path, check: impl FnOnce(&str) -> io::Result<()>) -> io::Result<(BTreeMap<String, ActScale>, BTreeSet<String>)> {
     let text = fs::read_to_string(path)?;
+    check(&text)?;
     note_unmarked_table(path, &text);
     let (mut map, mut kept) = (BTreeMap::new(), BTreeSet::new());
     for line in text.lines() {
@@ -320,7 +326,14 @@ pub fn load_act_sites(path: &Path) -> io::Result<(BTreeMap<String, ActScale>, BT
 /// Writes a table; `framing` says how the texts it was measured on were framed, `kept` which sites
 /// stay in BF16.
 pub fn store_act_scales(path: &Path, scales: &BTreeMap<String, ActScale>, kept: &BTreeSet<String>, framing: &str) -> io::Result<()> {
-    let mut out = texts_line(framing) + "\n";
+    store_act_scales_with_header(path, scales, kept, framing, "")
+}
+
+/// Like [`store_act_scales`], with a caller's newline-terminated provenance comment.
+pub fn store_act_scales_with_header(
+    path: &Path, scales: &BTreeMap<String, ActScale>, kept: &BTreeSet<String>, framing: &str, header: &str,
+) -> io::Result<()> {
+    let mut out = texts_line(framing) + "\n" + header;
     for (site, a) in scales {
         let k = if kept.contains(site) { KEPT.into() } else { a.k.to_string() };
         out.push_str(&format!("{site} {k} {} {}\n", a.amax, a.rms));

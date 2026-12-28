@@ -464,3 +464,40 @@ fn holo4_aliases_plan_native_context_and_separate_formats() {
         assert!(sizes[0] > sizes[1] && sizes[1] > 1 << 30);
     }
 }
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn holo4_calibration_follows_the_checkpoint_across_lane_counts() {
+    use crate::engine::{fp8_graph::WeightPrecision, fp8_pack};
+    let site = site();
+    for name in ["q38", "q36"] {
+        let dir = site.dir.join(format!("{name}-tagged"));
+        fs::create_dir(&dir).unwrap();
+        fs::copy(site.dir.join(name).join("config.json"), dir.join("config.json")).unwrap();
+        let shard = dir.join("model.safetensors");
+        fs::write(&shard, b"\x02\0\0\0\0\0\0\0{}a").unwrap();
+        let path = dir.join("act.txt");
+        let (scales, kept) = crate::fp8::load_act_sites(&site.dir.join(format!("{name}.scales"))).unwrap();
+        let source = fp8_pack::Q3Source::of(&dir).unwrap();
+        source.store(&dir, &path, &scales, &kept, "token ids").unwrap();
+        let (mut cfg, _) = engine_config_of(&site.cfg, &format!("formats-{name}-scales"), &dir, 8192);
+        cfg.fp8_act = Some(path.clone());
+        for lanes in [1, 4] {
+            cfg.lanes = lanes;
+            assert_eq!(table::loaded(&cfg).unwrap().weights, Weights::Fp8);
+        }
+        let graph = || fp8_pack::resolve_precision(&cfg, &mut crate::engine::model_spec(&dir).unwrap());
+        assert_eq!(graph().unwrap(), scales);
+
+        // Same model geometry, different weights. Neither admission path may silently switch to BF16.
+        fs::write(&shard, b"\x02\0\0\0\0\0\0\0{}b").unwrap();
+        assert!(graph().unwrap_err().contains("different checkpoint"));
+        assert!(source.store(&dir, &path, &scales, &kept, "token ids").is_err());
+        for lanes in [1, 4] {
+            cfg.lanes = lanes;
+            assert!(table::loaded(&cfg).unwrap_err().contains("different checkpoint"));
+        }
+        cfg.precision = WeightPrecision::Bf16;
+        assert_eq!(table::loaded(&cfg).unwrap().weights, Weights::Bf16);
+    }
+}

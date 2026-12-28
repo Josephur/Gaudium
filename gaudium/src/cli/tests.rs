@@ -31,6 +31,24 @@ fn prompt_dump_keeps_duplicate_inputs_and_labels_the_followup() {
 }
 
 #[test]
+fn q3_calibration_check_refuses_a_foreign_table_before_prompts() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("gaudium-check-q3-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("config.json"), "{}").unwrap();
+    fs::write(dir.join("model.safetensors"), b"test").unwrap();
+    let path = dir.join("act.txt");
+    fs::write(&path, format!("# qwen3-direct-source {}\nL0_h 2 30 1\n", "0".repeat(64))).unwrap();
+    let args = [
+        "--model", dir.to_str().unwrap(), "--kernels", "kernels", "--q3-direct", "h6",
+        "--check", path.to_str().unwrap(), "--prompt-file", dir.join("missing").to_str().unwrap(),
+    ].map(str::to_string);
+    let error = super::run_fp8_calibrate(&args).unwrap_err();
+    fs::remove_dir_all(dir).unwrap();
+    assert!(error.contains("read --check") && error.contains("different checkpoint"), "{error}");
+}
+
+#[test]
 fn a_calibration_makes_room_for_its_longest_prompt() {
     let prompts = |lens: &[usize]| lens.iter().map(|&n| (String::new(), vec![0; n])).collect::<Vec<_>>();
     for (asked, lens, want) in [(0, vec![1], 4096), (4096, vec![5, 3967, 9], 4096), (4096, vec![4154, 9], 8192), (32_768, vec![4154], 32_768), (5000, vec![1], 8192)] {

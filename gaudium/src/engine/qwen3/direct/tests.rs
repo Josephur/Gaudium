@@ -2005,3 +2005,41 @@ fn the_prompt_programs_leave_every_calibration_site() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn q3_calibration_rechecks_source_and_planned_blocks_before_upload() {
+    use crate::engine::{fp8_pack::Q3Source, test_dir::TestDir};
+    use std::fs;
+    let dir = TestDir::new("q3_calibration");
+    let other = TestDir::new("q3_other");
+    for (root, weights) in [(&dir, b"first"), (&other, b"other")] {
+        fs::write(root.join("config.json"), "{}").unwrap();
+        fs::write(root.join("model.safetensors"), weights).unwrap();
+    }
+    let path = dir.join("act.txt");
+    let mut cfg = EngineConfig::new(dir.to_path_buf(), "kernels".into());
+    cfg.fp8_act = Some(path.clone());
+    let mut spec = model(true).0;
+    let text: String = (0..spec.n_layers).flat_map(|l| {
+        ["h", "core", "h2", "m"].map(move |s| format!("L{l}_{s} 2 30 1\n"))
+    }).collect();
+    fs::write(&path, &text).unwrap();
+    let scales = stream::upload_scales(&cfg, &spec).unwrap();
+    let source = Q3Source::of(&dir).unwrap();
+    source.store(&dir, &path, &scales, &Default::default(), "token ids").unwrap();
+    assert_eq!(stream::upload_scales(&cfg, &spec).unwrap(), scales);
+    let tagged = fs::read_to_string(&path).unwrap();
+    for header in ["# qwen3-direct-source", "# qwen3-direct-source bad"] {
+        fs::write(&path, format!("{header}\n{text}")).unwrap();
+        assert!(stream::upload_scales(&cfg, &spec).is_err());
+    }
+    fs::write(&path, tagged.repeat(2)).unwrap();
+    assert!(stream::upload_scales(&cfg, &spec).is_err());
+    Q3Source::of(&other).unwrap().store(&other, &path, &scales, &Default::default(), "token ids").unwrap();
+    assert!(stream::upload_scales(&cfg, &spec).unwrap_err().contains("different checkpoint"));
+    let kept = ["L0_m".to_string()].into();
+    source.store(&dir, &path, &scales, &kept, "token ids").unwrap();
+    assert!(stream::upload_scales(&cfg, &spec).unwrap_err().contains("BF16 sites"));
+    spec.bf16_sites.insert("L0_h2".into());
+    assert!(stream::upload_scales(&cfg, &spec).is_ok());
+}
