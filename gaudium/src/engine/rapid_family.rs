@@ -2,6 +2,8 @@
 #[allow(dead_code)]
 #[path = "rapid/group.rs"]
 mod group;
+#[path = "rapid/overlay.rs"]
+mod overlay;
 #[path = "rapid/plan.rs"]
 mod plan;
 use super::direct_schedule::{self, priority};
@@ -394,7 +396,9 @@ struct Recipe {
 struct Programs {
     next: Option<Recipe>,
     recipes: BTreeMap<u64, Recipe>,
-    replacements: BTreeMap<u64, PreparedDag>,
+    replacements: overlay::Overlay<PreparedDag>,
+    // In a replay: the candidate's order of each program it changes, for one that left the card.
+    orders: BTreeMap<u64, Vec<Node>>,
     measuring: bool,
 }
 thread_local! {static PROGRAMS: RefCell<Option<Programs>> = const { RefCell::new(None) };}
@@ -463,11 +467,80 @@ fn valid_completion(windows: &[u32], increments: u32, routed: bool, expected: bo
         && windows.iter().copied().try_fold(0u32, u32::checked_add) == Some(increments)
 }
 
+// A candidate's program on the card beside the load's own: prepared from the candidate's order, its
+// image read back and its completion windows checked. With `paging`, programs of the candidate that
+// were used longest ago leave the card while this one finds no room ([`overlay::Overlay`]).
+// TODO(rusty-bends-overhaul): no candidate's program runs before its image and its windows were checked.
+fn place(
+    s: &mut DagSession,
+    held: &mut overlay::Overlay<PreparedDag>,
+    key: u64,
+    recipe: &Recipe,
+    nodes: &[Node],
+    paging: bool,
+) -> CardResult<()> {
+    let dag = held.place(
+        key,
+        paging,
+        s,
+        |s| -> CardResult<PreparedDag> {
+            Ok(match &recipe.mode {
+                Mode::Tiled => s.prepare_tiled_mixed_pipeline(|_| Ok(nodes.to_vec()))?,
+                Mode::Reusing(reuse) => {
+                    s.prepare_tiled_windows_reusing(reuse, |_| Ok(nodes.to_vec()))?
+                }
+                Mode::Parallel(pairs) => {
+                    s.prepare_parallel_gemms(|_| Ok((nodes.to_vec(), pairs.clone())))?
+                }
+            })
+        },
+        |e| short(e.as_ref()),
+        leave,
+    );
+    // Only with nothing of the candidate left on the card: this one program finds no room.
+    let dag = dag.map_err(|e| match paging && short(e.as_ref()) {
+        true => format!(
+            "{e}: one program of the candidate ({} operations) finds no run of command pages beside the load's own programs, with no other of the candidate's on the card",
+            nodes.len()
+        )
+        .into(),
+        false => e,
+    })?;
+    s.verify_program(dag)?;
+    let routed = recipe
+        .nodes
+        .iter()
+        .any(|n| matches!(n.op, Operation::CompactMme(_)));
+    if !valid_completion(
+        &dag.window_increments(),
+        dag.increments(),
+        dag.uses_compact_mme(),
+        routed,
+    ) {
+        return Err("invalid Rapid replacement routing or completion windows".into());
+    }
+    Ok(())
+}
+// Whether a program failed only for want of command pages or of room for its run table.
+fn short(e: &dyn std::error::Error) -> bool {
+    super::direct_prefix::short_of_pages(&e.to_string())
+}
+// A candidate's program leaves the card: its image is still the one that ran.
+fn leave(s: &mut DagSession, dag: PreparedDag) -> CardResult<()> {
+    s.verify_program(&dag)?;
+    Ok(s.release(dag)?)
+}
+
+// A timed round has every program of a candidate on the card before its clock starts, and refuses
+// a candidate that does not fit beside the load. A token replay is not timed and meets the
+// programs of every tile width: there each is prepared and checked once here, and those that do
+// not fit together take turns on the card ([`submit`]).
 // TODO(rusty-bends-overhaul): cover only native submissions, preserve the owner's native programs, and account for every replacement on error.
 pub(crate) fn bind_selected(
     s: &mut DagSession,
     before: impl Fn() -> CardResult<()>,
 ) -> CardResult<()> {
+    let paging = replaying();
     PROGRAMS.with_borrow_mut(|p| {
         let p = p.as_mut().ok_or("missing serving programs")?;
         let selected = ACTIVE.with_borrow(|v| v.as_ref().unwrap().selected.clone());
@@ -486,27 +559,9 @@ pub(crate) fn bind_selected(
             if !changed {
                 continue;
             }
-            let dag = match &recipe.mode {
-                Mode::Tiled => s.prepare_tiled_mixed_pipeline(|_| Ok(nodes))?,
-                Mode::Reusing(reuse) => s.prepare_tiled_windows_reusing(reuse, |_| Ok(nodes))?,
-                Mode::Parallel(pairs) => {
-                    s.prepare_parallel_gemms(|_| Ok((nodes, pairs.clone())))?
-                }
-            };
-            p.replacements.insert(key, dag);
-            let dag = &p.replacements[&key];
-            s.verify_program(dag)?;
-            let routed = recipe
-                .nodes
-                .iter()
-                .any(|n| matches!(n.op, Operation::CompactMme(_)));
-            if !valid_completion(
-                &dag.window_increments(),
-                dag.increments(),
-                dag.uses_compact_mme(),
-                routed,
-            ) {
-                return Err("invalid Rapid replacement routing or completion windows".into());
+            place(s, &mut p.replacements, key, recipe, &nodes, paging)?;
+            if paging {
+                p.orders.insert(key, nodes);
             }
         }
         Ok(())
@@ -516,9 +571,13 @@ pub(crate) fn retire_selected(s: &mut DagSession, free: &mut Option<usize>) -> C
     s.audit_sobs()?;
     PROGRAMS.with_borrow_mut(|p| -> CardResult<()> {
         let p = p.as_mut().ok_or("missing serving programs")?;
-        for (_, dag) in std::mem::take(&mut p.replacements) {
-            s.verify_program(&dag)?;
-            s.release(dag)?;
+        p.orders.clear();
+        let returned = p.replacements.returned();
+        if returned > 0 {
+            eprintln!("[gaudium] Rapid replay: {returned} times a program of the candidate came back to the card, for want of command pages beside the load's own");
+        }
+        for dag in std::mem::take(&mut p.replacements).drain() {
+            leave(s, dag)?;
         }
         Ok(())
     })?;
@@ -532,8 +591,8 @@ pub(crate) fn measured<T>(f: impl FnOnce() -> T) -> T {
     result
 }
 pub(crate) fn submit(s: &mut DagSession, dag: &PreparedDag) -> CardResult<RunReport> {
-    PROGRAMS.with_borrow(|p| {
-        let Some(p) = p.as_ref().filter(|p| p.measuring) else {
+    PROGRAMS.with_borrow_mut(|p| {
+        let Some(p) = p.as_mut().filter(|p| p.measuring) else {
             return s.run(dag);
         };
         let key = dag.command_span().address();
@@ -546,8 +605,13 @@ pub(crate) fn submit(s: &mut DagSession, dag: &PreparedDag) -> CardResult<RunRep
             if first {
                 ordered(recipe)?;
             }
+            // In a replay the candidate's program may have left the card for another of its own.
+            if p.replacements.left(key) {
+                let nodes = p.orders.get(&key).ok_or("a Rapid program left the card without its order")?;
+                place(s, &mut p.replacements, key, recipe, nodes, true)?;
+            }
         }
-        s.run(p.replacements.get(&key).unwrap_or(dag))
+        s.run(p.replacements.held(key).unwrap_or(dag))
     })
 }
 
