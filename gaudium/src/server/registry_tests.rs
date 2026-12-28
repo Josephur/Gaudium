@@ -149,9 +149,10 @@ fn a_choice_loads_at_the_start_that_tries_its_change_and_a_persons_model_at_the_
     // where loads wait for a request, only a change asks for one
     assert_eq!(asks(first(None, Some("last")), true), None);
     assert_eq!(asks(first(Some("last"), None), true), Some((1, Why::Chosen(pick("last")))));
+    let available = crate::server::setup::available(state, 1);
     let s = state.slot.lock().unwrap();
     assert_eq!(s.resident_idx, Some(1));
-    assert_eq!(s.disabled_taps[&1] & !crate::server::setup::available(state, 1), 0);
+    assert_eq!(s.disabled_taps[&1] & !available, 0);
 }
 
 #[test]
