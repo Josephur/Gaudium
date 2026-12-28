@@ -62,6 +62,11 @@ WINDOW = 2
 LADDER = (8192, 32768, 65536, 131072, 249856, 524288)
 # Models whose runner can continue from a position the control kept. With the others every candidate fills the whole context.
 WINDOWS = ("nano", "flash", "qwen3", "qwen3.6", "qwen3.8", "qwen4")
+# The longest replay of each checkpoint that ran to its end on a card, and a longer one that was tried and did not.
+# Evidence, not a limit: the plan says when a replay goes beyond it. The guide lists the sessions. Update both together.
+REPLAYED = {"nano": 262144, "gemma4": 131072, "gemma4-e4b": 131072, "gemma4-12b": 262144, "muse": 262144,
+            "inkling2": 8192, "qwen3": 40960, "qwen3.8": 262144, "qwen4": 262144}
+STOPPED = {"qwen4": (1 << 20, "the engine refused the load on the card for want of command pages (issue 748)")}
 # Prefill replays are long and steady. Decode replays are short and noisy, and cost little to repeat.
 SAMPLES = {"prefill": 3, "decode": 7}
 # Recorded single-card screens: these separated from the control most often, per phase.
@@ -575,3 +580,16 @@ def prepare(args, folder):
             (dest / pin).write_bytes(blob)
     (folder / "session").write_text(f"rapid2 {len(rounds)} {args.samples or SAMPLES['prefill']} {args.wait} {args.reserve_mib} {args.context} {args.kv} {args.cards}\n")
     return archive
+
+
+def replay_reach(model, rows):
+    """What to know about a replay longer than any that ran on a card for this model, or None."""
+    done = REPLAYED.get(model, 0)
+    if rows <= done:
+        return None
+    text = (f"NOT RUN ON A CARD AT THIS LENGTH. The longest replay of {model} that ran to its end filled {done:,} positions."
+            if done else f"NO REPLAY OF {model} HAS RUN ON A CARD.")
+    tried = STOPPED.get(model)
+    if tried and rows >= tried[0]:
+        text += f" At {tried[0]:,} positions {tried[1]}."
+    return text + " Take the first session at this length as a test of the tool, and file what fails as an issue."

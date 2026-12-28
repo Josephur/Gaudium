@@ -611,6 +611,15 @@ class RapidTest(unittest.TestCase):
                                     ("muse","decode","fills 1,048,576 positions in 256 blocks of 4,096: reads 1,040,384 tokens wide, generates 32"),
                                     ("inkling2","prefill","reads 1,040,384"),("flash","prefill","fills 1,048,576")):
             self.assertIn(words,run("plan",phase,"--model",model,"--replay","max","--count",1))
+        # A replay longer than any that ran on a card for the model says so before a card is taken, with what was tried.
+        self.assertNotIn("ON A CARD",text)
+        self.assertIn("  NO REPLAY OF flash HAS RUN ON A CARD. Take the first session",run("plan","prefill","--model","flash","--replay",8192))
+        far = run("plan","both","--model","qwen4","--replay","max","--count",1)
+        self.assertEqual(far.count("NOT RUN ON A CARD AT THIS LENGTH. The longest replay of qwen4 that ran to its end filled 262,144 positions. "
+                                   "At 1,048,576 positions the engine refused the load on the card for want of command pages (issue 748)."),1)
+        self.assertIsNone(plans.replay_reach("qwen4",262144))
+        self.assertTrue(all(0 < rows <= plans.RATED[model] and rows % plans.BLOCK == 0 for model, rows in plans.REPLAYED.items()))
+        self.assertTrue(all(plans.REPLAYED.get(model,0) < rows <= plans.RATED[model] for model, (rows, _) in plans.STOPPED.items()))
         # A given length takes the smallest context of the model that holds it.
         self.assertIn("8192 context",run("plan","prefill","--model","gemma4","--replay",8192))
         self.assertIn("8192 context",run("plan","prefill","--model","muse","--replay",4096))
@@ -749,6 +758,12 @@ class RapidTest(unittest.TestCase):
         self.assertNotIn("% saved",shown)
         self.assertNotIn("Note took-turns",shown)
         self.assertNotIn("    By context depth",shown)
+        # A load that fills its command memory: every candidate was built with the control's spare programs, and it is said.
+        path.write_text(raw.replace("RAPID\tcomplete","RAPID\tnote\tspare-programs\t-10\nRAPID\tcomplete"))
+        shown = run("report",path)
+        self.assertIn("Every candidate was built with the control's spare programs",shown)
+        self.assertIn("(-10 for the last such candidate)",shown)
+        self.assertNotIn("Note spare-programs",shown)
         # One wrong token is named with its position and with how far the scores are. The session then fails as a screen.
         wrong = self.replay_log(bundle,[*arms[:3],("late","wrong-tokens",whole,8191),arms[4]])
         result = results.parse(wrong,expected=bundle)

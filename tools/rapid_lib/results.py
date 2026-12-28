@@ -1026,8 +1026,13 @@ def display(result):
     if result.get("settings",{}).get("model") == "qwen4":
         table = {"ram":"The lookup table was in RAM.", None:"This runner timed the lookup table from storage. Speeds are not comparable with serving."}
         print("Qwen4 runs the serving block verifier without a drafter. " + table.get(notes.get("qwen4-table"), f"Lookup table: {notes.get('qwen4-table')}."))
+    if "spare-programs" in notes:
+        print(f"Spare programs: this load fills its command memory with spare programs, and the programs of a candidate took "
+              f"another number of command pages than the control's ({notes['spare-programs']} for the last such candidate). "
+              "Every candidate was built with the control's spare programs, so the same programs are compared. "
+              "A served build of that order can make a few other spare programs.")
     for key, value in sorted(notes.items()):
-        if key not in ("qwen4-table", "timer", "control", "took-turns"):
+        if key not in ("qwen4-table", "timer", "control", "took-turns", "spare-programs"):
             print(f"Note {key}: {value}")
     if any("replay" in b for b in result["rounds"]):
         print(f"Text {result['input']['tokens']:,} tokens, of which a replay reads the positions it fills. "

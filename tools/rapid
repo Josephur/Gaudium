@@ -278,13 +278,18 @@ def main():
         print(f"{args.model.upper()} on {args.cards} card(s), {weights}{args.kv.upper()} KV, {args.context} context, extra HBM per card {reserve}.", flush=True)
         if args.model == "qwen4":
             print("Qwen4 runs the serving block verifier without a drafter. Defaults to 32 prompt tokens.")
-        limits = {}
+        limits, told = {}, False
         for path in sorted(folder.glob("round-*/plan")):
             lines = path.read_text().splitlines()
             _, phase, prefix, rows, *rest = lines[0].split("\t")
             label = "Next batch" if args.cmd == "next" else path.parent.name
             if phase.startswith("replay-"):
                 print(f"{label}  {len(lines)} {phase.removeprefix('replay-')} candidates  " + results.replay_scope(int(rows), rest[-1]), flush=True)
+                # Said before a card is taken, once.
+                reach = None if told else plans.replay_reach(args.model, int(rows))
+                if reach:
+                    print("  " + reach, flush=True)
+                    told = True
             else:
                 samples = path.with_name("samples").read_text().strip()
                 print(f"{label}  {len(lines)} {phase} candidates  rows {rows}  prefix {prefix}  samples {samples}",flush=True)
