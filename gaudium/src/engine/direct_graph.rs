@@ -58,28 +58,36 @@ impl Graph {
     pub(crate) fn push(&mut self, op: Operation, reads: &[Span], writes: &[Span]) {
         let id = self.nodes.len();
         let mut after: Vec<usize> = Vec::new();
+        let mut covered = Vec::new();
+        let mut open = Vec::new();
         for &(node, span, wrote) in self.seen.iter().rev() {
             let hit = writes.iter().any(|w| w.overlaps(span))
                 || wrote && reads.iter().any(|r| r.overlaps(span));
-            if hit && !after.contains(&node) && !after.iter().any(|&a| self.reaches(a, node)) {
-                after.push(node);
+            if !hit || after.last() == Some(&node) {
+                continue;
             }
+            // Visits run newest first. Mark each selected predecessor and its
+            // ancestors once, even when paths repeatedly split and rejoin.
+            // A single predecessor needs no traversal or scratch.
+            if let Some(&last) = after.last() {
+                if covered.is_empty() {
+                    covered.resize(id, false);
+                }
+                open.push(last);
+                while let Some(at) = open.pop() {
+                    if !std::mem::replace(&mut covered[at], true) {
+                        open.extend_from_slice(&self.nodes[at].after);
+                    }
+                }
+                if covered[node] {
+                    continue;
+                }
+            }
+            after.push(node);
         }
         self.nodes.push(Node { op, after });
         self.seen.extend(reads.iter().map(|&s| (id, s, false)));
         self.seen.extend(writes.iter().map(|&s| (id, s, true)));
-    }
-
-    /// Whether `to` is an ancestor of `from`.
-    fn reaches(&self, from: usize, to: usize) -> bool {
-        let mut open = vec![from];
-        while let Some(at) = open.pop() {
-            if at == to {
-                return true;
-            }
-            open.extend(self.nodes[at].after.iter().copied().filter(|&p| p >= to));
-        }
-        false
     }
 }
 
@@ -208,6 +216,28 @@ pub(crate) mod tests {
             _ => format!("launch {:?}", n.after),
         });
         format!("{what} [0]\n{}\n{}\n", products.collect::<Vec<_>>().join("\n"), all.all.borrow().join("\n"))
+    }
+
+    #[test]
+    fn repeated_forks_keep_only_the_nearest_conflicts_on_each_path() {
+        let mut mem = Arena::hbm(0x1001_6000_8000_0000, 4096).unwrap();
+        let [left, right, other] = [(); 3].map(|_| mem.persistent(128, 128).unwrap());
+        let op = || Operation::Edma(EdmaTransfer::linear(left, right, 128, Element::Bf16).unwrap());
+        let mut graph = Graph::default();
+        graph.push(op(), &[], &[other]);
+        graph.push(op(), &[], &[left, right]);
+        for _ in 0..64 {
+            let parent = graph.nodes.len() - 1;
+            graph.push(op(), &[left], &[]);
+            graph.push(op(), &[right], &[]);
+            graph.push(op(), &[], &[left, right]);
+            assert_eq!(graph.nodes[parent + 3].after, [parent + 2, parent + 1]);
+        }
+        // The old walk searched every path back through the forks to
+        // rule out an edge to the unrelated first node.
+        let last = graph.nodes.len() - 1;
+        graph.push(op(), &[left, right, other], &[]);
+        assert_eq!(graph.nodes.last().unwrap().after, [last, 0]);
     }
 
     fn line_beside(line: Span) -> Span {
