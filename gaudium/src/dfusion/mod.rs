@@ -13,6 +13,9 @@ pub(crate) mod stream;
 pub(crate) use runtime::BatchTeacher;
 pub(crate) use runtime::Foreground;
 pub use runtime::{admit, check_seed, Runtime};
+pub(crate) use runtime::{Fit, Saved};
+pub(crate) use checkpoint::Needs;
+pub(crate) use config::Origin;
 pub use stream::Tap;
 
 pub use checkpoint::{export, inspect};

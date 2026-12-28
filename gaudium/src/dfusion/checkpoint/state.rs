@@ -1,6 +1,6 @@
 use super::{
     wire::{Reader, Writer},
-    Binding, Stats, EMPTY, LIMITED, MAGIC, SETTLED,
+    Binding, Needs, Stats, EMPTY, LIMITED, MAGIC, MAGIC_NEEDS, SETTLED,
 };
 use crate::dfusion::{
     config::{self, Lock, Options, Source, MAX_FILE, MAX_GOALS},
@@ -219,8 +219,14 @@ impl State {
         }
     }
     pub fn check(&self, b: &Binding, o: &Options) -> Result<(), String> {
-        if self.binding != *b {
-            return Err("DFusion checkpoint belongs to a different model, tokenizer, backend, precision or drafter".into());
+        if !self.binding.fits(b) {
+            return Err(match (&self.binding.needs, &b.needs) {
+                (Some(own), Some(load)) if own != load => format!(
+                    "This DFusion draft was made for {}, and the model is set to {}",
+                    own.beside(Some(load)), load.beside(Some(own))
+                ),
+                _ => "DFusion checkpoint belongs to a different model, tokenizer, backend, precision or drafter".into(),
+            });
         }
         if o.explicit_rank && !self.readonly && o.rank != self.initial_rank {
             return Err(format!(
@@ -240,11 +246,15 @@ impl State {
     }
     pub(super) fn encode(&self, export: bool) -> Result<Vec<u8>, String> {
         let mut w = Writer(Vec::new());
-        w.0.extend(MAGIC);
+        let needs = self.binding.needs.as_ref().filter(|n| n.writable());
+        w.0.extend(if needs.is_some() { MAGIC_NEEDS } else { MAGIC });
         w.u8(export as u8);
         w.u8(self.binding.kind as u8);
         w.u32(self.binding.vocab);
         w.0.extend(self.binding.digest);
+        if let Some(needs) = needs {
+            needs.write(&mut w);
+        }
         if export {
             self.active
                 .as_ref()
@@ -344,7 +354,9 @@ impl State {
             return Err("DFusion checksum mismatch".into());
         }
         let mut r = Reader(body);
-        if r.take(MAGIC.len())? != MAGIC {
+        let magic = r.take(MAGIC.len())?;
+        let has_needs = magic == MAGIC_NEEDS;
+        if !has_needs && magic != MAGIC {
             return Err("unknown DFusion version".into());
         }
         let readonly = r.flag()?;
@@ -357,6 +369,7 @@ impl State {
             kind,
             vocab,
             digest: r.array()?,
+            needs: if has_needs { Some(Needs::read(&mut r)?) } else { None },
         };
         let start = r.0;
         let learner = Model::read(&mut r, kind, vocab, !readonly)?;

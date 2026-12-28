@@ -298,6 +298,30 @@ thresholds or width invalidates the old validation and staged candidate. Source
 permissions, modes and run budgets come from the current launch. An interrupted
 validation can be repeated from the last saved learning state.
 
+### A file belongs to the formats it was made with
+
+A checkpoint is tied to the target, its tokenizer, the drafter and the formats of the
+weights and of the cached keys. LBF16 holds the same numbers as BF16, so the two share
+their files. The file keeps these requirements in words, and `--dfusion-inspect` prints
+them as `needs`.
+
+On a server with a model registry, a draft made on the model screen has them in its name:
+"coding" becomes `coding.bf16.dflash2.dfusion`. The screen also lists the drafts made for
+other formats. When the draft and the selected formats do not go together, it says what is
+selected and what the draft was made for, and offers to load the matching settings or to
+keep the settings with DFusion off.
+
+On such a server a kept draft that does not fit its model any more does not stop a start.
+One that does not go with the formats, the drafter, the lanes or the cards its model has
+now, or that cannot be read, is left out, and the screen gives the reason. A file that
+another program holds open for writing still ends the start. Without a registry the command line names the file and the
+formats, and a server refuses them when they do not go together, as `gaudium generate`
+does.
+
+Files of earlier versions are read, and rewritten with their requirements when they are
+opened. Earlier versions cannot read the new files. A file made with LBF16 weights before
+this change fits no load any more: make a new one.
+
 ## Decide when to learn
 
 Pass any combination of `passive,idle,autonomous` to `--dfusion-modes`. A new run with

@@ -3,19 +3,98 @@ use super::{
     direct::Comparison, engine_config_of, write_error, write_json, AppState, Conn, HttpRequest,
     Lifecycle, RegisteredModel, ServerConfig,
 };
-use crate::{dfusion::Runtime, json};
+use crate::{dfusion::{Fit, Options, Origin, Runtime, Saved}, json};
 use std::sync::atomic::Ordering;
 
 pub(super) const ENABLE_FIELD: &str = "gaudium_dfusion";
 pub(super) const CATEGORY_FIELD: &str = "gaudium_dfusion_category";
 
 pub(super) fn selected(cfg: &ServerConfig, id: &str) -> bool {
-    cfg.dfusion.as_ref().is_some_and(|o| {
-        o.model
-            .as_deref()
-            .map_or(cfg.models.len() == 1, |k| k == id)
-    })
+    cfg.dfusion.as_ref().is_some_and(|o| o.off.is_none() && names(cfg, o, id))
 }
+
+/// Whether the file of `o` is meant for model `id`, attached or not.
+fn names(cfg: &ServerConfig, o: &Options, id: &str) -> bool {
+    o.model.as_deref().map_or(cfg.models.len() == 1, |k| k == id)
+}
+
+/// Why model `id` runs without the file named for it.
+pub(super) fn off<'a>(cfg: &'a ServerConfig, id: &str) -> Option<&'a str> {
+    cfg.dfusion.as_ref().filter(|o| names(cfg, o, id))?.off.as_deref()
+}
+
+/// Leaves out a file that does not fit the load its model is set to, and notes why. Only on a server whose
+/// model screen can change the formats (`managed`): elsewhere the command line names both, and [`open`]
+/// refuses what does not go together. A file chosen for this very start is taken or ends the trial.
+// TODO(rusty-bends-overhaul): on a managed server no kept file ends a start, whatever it holds and whatever
+// formats, drafter or cards its model has now; and a file is attached only to a load it fits.
+pub(super) fn settle(cfg: &mut ServerConfig, managed: bool) -> Result<(), String> {
+    if !managed && cfg.dfusion.as_ref().is_none_or(|o| o.origin != Origin::New) {
+        return Ok(());
+    }
+    if let Some((id, why)) = leave_out_misfit(cfg)? {
+        eprintln!("[server] DFusion is off for '{id}': {why}");
+    }
+    Ok(())
+}
+
+/// [`settle`] on a server with a registry, for a load that is only judged. Returns what it left out and why.
+pub(super) fn leave_out_misfit(cfg: &mut ServerConfig) -> Result<Option<(String, String)>, String> {
+    let Some(o) = cfg.dfusion.as_ref().filter(|o| cfg.mock_engine.is_none() && o.off.is_none()) else { return Ok(None) };
+    let Some(id) = cfg.models.iter().map(|m| m.id.clone()).find(|id| names(cfg, o, id)) else { return Ok(None) };
+    let load = match super::direct::load_as_run(cfg, &id) {
+        None => return Ok(None),
+        Some(Ok(load)) => Ok(load),
+        Some(Err(why)) => {
+            let mut without = cfg.clone();
+            leave_out(&mut without, &why);
+            // (settings that no load can have are refused with their own reason further on)
+            if !matches!(super::direct::load_as_run(&without, &id), Some(Ok(_))) {
+                return Ok(None);
+            }
+            Err(why)
+        }
+    };
+    let fits = load.and_then(|(engine, cards)| {
+        let file = Saved::read(&o.file, o)?;
+        let fit = match fit(o.clone(), &engine, cards) {
+            // (a load that has to measure its scales first is asked again after that)
+            Err(_) if cards == 1 && crate::engine::first_scales::needed(&engine) => return Ok(()),
+            fit => fit?,
+        };
+        file.map_or(Ok(()), |file| fit.check(&file))
+    });
+    let Err(why) = fits else { return Ok(None) };
+    if o.origin == Origin::New {
+        return Err(why);
+    }
+    leave_out(cfg, &why);
+    Ok(Some((id, why)))
+}
+
+/// What a Direct load on `cards` cards asks of a file, or why it takes none.
+pub(super) fn fit(options: Options, engine: &crate::engine::EngineConfig, cards: usize) -> Result<Fit, String> {
+    if cards > 1 {
+        return Err(ONE_CARD.into());
+    }
+    Runtime::fit(options, engine, true)
+}
+
+/// The options of a running server as the next start has them: its file is a kept one by then, also where it
+/// was chosen for this start.
+pub(super) fn keep(cfg: &mut ServerConfig) {
+    if let Some(o) = cfg.dfusion.as_mut().filter(|o| o.origin == Origin::New) {
+        o.origin = Origin::Kept;
+    }
+}
+
+fn leave_out(cfg: &mut ServerConfig, why: &str) {
+    if let Some(o) = &mut cfg.dfusion {
+        o.off = Some(why.trim_end_matches('.').into());
+    }
+}
+
+const ONE_CARD: &str = "DFusion trains on one card, not on several (--cards)";
 
 // Background generation cannot wake a parked model. Report the applicable
 // no-waiter deadline, without weakening the shared card's yield rules.
@@ -32,7 +111,7 @@ pub(super) fn open(
     comparison: Option<&Comparison>,
     refused: &super::Refusals,
 ) -> Result<Option<(usize, Runtime)>, String> {
-    let Some(options) = cfg.dfusion.clone() else {
+    let Some(options) = cfg.dfusion.clone().filter(|o| o.off.is_none()) else {
         return Ok(None);
     };
     let mut matches = models
@@ -60,7 +139,7 @@ pub(super) fn open(
         return Err("DFusion cannot use this Direct profile".into());
     }
     if m.cards > 1 {
-        return Err("DFusion trains on one card, not on several (--cards)".into());
+        return Err(ONE_CARD.into());
     }
     if m.lanes > 1 {
         if !direct || target.spec.is_some() || target.lanes != m.lanes as u64 {

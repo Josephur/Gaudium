@@ -16,6 +16,10 @@ export function stopLine(now) {
 // How long it has waited: apart from the sentence, which would else be read out again with every second.
 export const stopTime = (now) => now?.waited_s >= 0 && now.limit_s ? `${now.waited_s} s so far, at most ${now.limit_s} s` : '';
 
+// Is the file `name` the draft of the plan? The server puts the formats into the name of a new one: "coding.dfusion" becomes
+// "coding.bf16.dflash2.dfusion".
+export const isDraft = (name, plan) => name === plan.head || !!plan.create && name.startsWith(plan.head.replace(/dfusion$/, '')) && name.endsWith('.dfusion');
+
 export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause = pauseFor }) {
   let job = null, stop = false;
   const tell = (change) => { job = { ...job, ...change }; onChange(job); };
@@ -39,7 +43,7 @@ export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause
     if (!row) return 'The server refused this model and kept its earlier configuration.';
     if (plan.context && row.context !== plan.context) return 'The server could not start with this context. It kept its earlier configuration.';
     if (plan.formats && !sameFormats(row.formats, plan.formats)) return `The server could not start with these formats. It kept its earlier configuration.${row.formatsLost ? ' ' + row.formatsLost : ''}`;
-    if (plan.head && !(await hold(() => api.read('heads', { id: plan.target }))).heads.some((h) => h.name === plan.head && h.current)) {
+    if (plan.head && !(await hold(() => api.read('heads', { id: plan.target }))).heads.some((h) => h.current && isDraft(h.name, plan))) {
       return 'The server could not use this DFusion draft. It kept its earlier configuration.';
     }
     return '';
@@ -113,8 +117,10 @@ export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause
       resized = false;
       if (plan.mode) {
         const status = await hold(() => api.fusion());
-        if (status.model !== plan.target) throw new Error('The DFusion model changed. Open this screen again to check the selection.');
-        await hold(() => api.setFusion(plan.mode));
+        // (a draft of other formats is left out by the server itself)
+        const off = plan.mode === 'disabled' && status.enabled === false;
+        if (!off && status.model !== plan.target) throw new Error('The DFusion model changed. Open this screen again to check the selection.');
+        if (!off) await hold(() => api.setFusion(plan.mode));
       }
       tell({ ended: 'ok', step: '', waiting: '' });
     } catch (e) {

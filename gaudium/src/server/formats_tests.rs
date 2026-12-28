@@ -405,6 +405,160 @@ fn an_accepted_line_that_no_longer_loads_does_not_end_a_trial() {
     }
 }
 
+/// A DFusion file kept from other formats never keeps the model from loading in those chosen now, and it
+/// says which ones it was made for.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn a_dfusion_file_of_other_formats_is_left_out_and_names_its_own() {
+    use crate::dfusion::{Arguments, Origin, Runtime};
+    use crate::server::fusion;
+    let site = site();
+    let id = "formats-glimmer-1";
+    let base = std::env::temp_dir().join(format!("gaudium-formats-dfusion-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    // the target and its drafter with the files that name them: the site has descriptions alone
+    let copy = |from: &str| {
+        let to = base.join(from);
+        fs::create_dir_all(&to).unwrap();
+        for file in fs::read_dir(site.dir.join(from)).unwrap().flatten() {
+            fs::copy(file.path(), to.join(file.file_name())).unwrap();
+        }
+        to
+    };
+    let (target, drafter) = (copy("glimmer"), copy("glimmer-dflash2"));
+    fs::write(target.join("tokenizer.json"), "{}").unwrap();
+    if !target.join("model.safetensors").exists() {
+        fs::write(target.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
+    }
+    let layers = crate::engine::model_spec(&target).unwrap().n_layers;
+    let config = fs::read_to_string(drafter.join("config.json")).unwrap();
+    fs::write(drafter.join("config.json"), config.replacen('{', &format!(r#"{{"num_target_layers": {layers},"#), 1)).unwrap();
+
+    let mut cfg = site.cfg.clone();
+    cfg.models.iter_mut().find(|m| m.id == id).unwrap().dir = target;
+    let own = &mut cfg.per_model.iter_mut().find(|(k, _)| k == id).unwrap().1;
+    own.draft_model = Some(drafter.clone());
+    let file = base.join("kept.dfusion");
+    let mut args = Arguments::default();
+    args.set("--dfusion-file", file.to_str().unwrap().into()).unwrap();
+    let options = args.finish().unwrap().unwrap();
+    cfg.dfusion = Some(crate::dfusion::Options { model: Some(id.into()), ..options.clone() });
+    let fit = |cfg: &ServerConfig| Runtime::fit(options.clone(), &direct::load_as_run(cfg, id).unwrap().unwrap().0, true).unwrap();
+
+    let bf16 = Choice { weights: Weights::Bf16, cache: Cache::Bf16, drafter: Drafter::File(drafter), draft_fp8: Some(false) };
+    let set = |weights| formats::with(&cfg, id, &Choice { weights, ..bf16.clone() }).unwrap();
+    let (stored, fp8) = (set(Weights::Lbf16), set(Weights::Fp8));
+    assert!(formats::changed(&stored, id) && formats::changed(&fp8, id) && !formats::changed(&cfg, id));
+    assert_eq!(fit(&cfg).file_name("coding"), "coding.bf16.dflash2.dfusion");
+    assert_eq!(fit(&stored).file_name("coding"), "coding.bf16.dflash2.dfusion", "the same numbers");
+    assert_eq!(fit(&fp8).file_name("coding"), "coding.fp8.dflash2.dfusion");
+
+    let settled_on = |cfg: &ServerConfig, origin, managed| {
+        let mut cfg = cfg.clone();
+        cfg.dfusion.as_mut().unwrap().origin = origin;
+        fusion::settle(&mut cfg, managed).map(|()| (fusion::selected(&cfg, id), fusion::off(&cfg, id).map(str::to_string)))
+    };
+    let settled = |cfg: &ServerConfig, origin| settled_on(cfg, origin, true);
+    const ON: Result<(bool, Option<String>), String> = Ok((true, None));
+    let saved = |cfg: &ServerConfig, asked: Option<&Choice>| {
+        let text = crate::server::registry::heads_of(cfg, id, asked, &[], true, None).map(|h| h.json()).unwrap();
+        json::parse_json(&text).unwrap().get("heads").unwrap().as_array().unwrap().to_vec()
+    };
+    // without a file every load may start one
+    assert_eq!(settled(&fp8, Origin::Start), ON);
+    fit(&cfg).save_new(&file);
+    for same in [&cfg, &stored] {
+        for origin in [Origin::Start, Origin::Kept, Origin::New] {
+            assert_eq!(settled(same, origin), ON);
+        }
+    }
+    let why = "This DFusion draft was made for BF16 weights, and the model is set to FP8 weights";
+    for origin in [Origin::Start, Origin::Kept] {
+        assert_eq!(settled(&fp8, origin), Ok((false, Some(why.into()))), "{origin:?}");
+    }
+    assert_eq!(settled(&fp8, Origin::New), Err(why.into()), "one chosen for this start is loaded as chosen or not at all");
+    // widths meant for a seed that is left out end no start
+    let mut widths = fp8.clone();
+    (widths.draft_k, widths.dfusion.as_mut().unwrap().model) = (vec![15], Some(id.into()));
+    assert!(check_draft_k_target(&widths).is_err());
+    fusion::settle(&mut widths, true).unwrap();
+    assert_eq!(check_draft_k_target(&widths), Ok(()));
+
+    // the screen lists it with the formats to load instead, and it fits them
+    let now = Choice { weights: Weights::Fp8, ..bf16.clone() };
+    let rows = saved(&cfg, Some(&now));
+    assert_eq!(rows.len(), 1);
+    let said = |key: &str| rows[0].get(key).and_then(JsonValue::as_str).unwrap_or("");
+    assert_eq!((said("name"), said("needs"), said("have"), said("entry"), said("why")), ("kept.dfusion", "BF16 weights", "FP8 weights", id, why));
+    assert_eq!(rows[0].get("fits").and_then(JsonValue::as_bool), Some(false));
+    let back = formats::parse(rows[0].get("formats").unwrap()).unwrap();
+    assert_eq!(back, bf16);
+    let rows = saved(&cfg, Some(&back));
+    assert_eq!(rows[0].get("fits").and_then(JsonValue::as_bool), Some(true));
+    assert!(matches!(rows[0].get("formats"), Some(JsonValue::Null)));
+
+    // also from FP8 weights with the FP8 values that go with them and with no others
+    let whole = Choice { cache: Cache::Bf16Fp8, draft_fp8: Some(true), ..now.clone() };
+    let rows = saved(&formats::with(&cfg, id, &whole).unwrap(), None);
+    let back = formats::parse(rows[0].get("formats").unwrap()).unwrap();
+    assert_eq!((back.weights, back.cache.keys(), &back.drafter), (Weights::Bf16, "bf16", &bf16.drafter));
+    // and another served name that runs them is offered instead
+    let mut two = cfg.clone();
+    let (entry, own) = (two.models.iter().find(|m| m.id == id).unwrap().dir.clone(), two.per_model.iter().find(|(k, _)| k == id).unwrap().1.clone());
+    two.models.iter_mut().find(|m| m.id == "formats-glimmer-scales").unwrap().dir = entry;
+    two.per_model.iter_mut().find(|(k, _)| k == "formats-glimmer-scales").unwrap().1 = own;
+    let two = formats::with(&two, id, &whole).unwrap();
+    // (the drafter format chosen for one model leaves the screens of the others as they were)
+    for other in ["formats-glimmer-scales", "formats-glimmer-4", "formats-q38-1"] {
+        assert_eq!(formats::current(&two, other), formats::current(&cfg, other).filter(|_| other != "formats-glimmer-scales").or(Some((bf16.clone(), Some(Kind::DFlash2)))), "{other}");
+    }
+    let rows = saved(&two, None);
+    assert_eq!(rows[0].get("entry").and_then(JsonValue::as_str), Some("formats-glimmer-scales"));
+
+    // a file made in formats of the screen does not keep the start's own from coming back; without a screen
+    // the command line that names both is refused where the file is opened
+    fs::remove_file(&file).unwrap();
+    fit(&fp8).save_new(&file);
+    assert!(settled(&cfg, Origin::Start).unwrap().1.unwrap().contains("made for FP8 weights"));
+    assert_eq!(settled_on(&cfg, Origin::Start, false), ON);
+    // once the server runs, the file chosen for its start is a kept one, and other formats can be chosen
+    let mut running = cfg.clone();
+    running.dfusion.as_mut().unwrap().origin = Origin::New;
+    assert!(settled(&running, Origin::New).is_err());
+    fusion::keep(&mut running);
+    assert_eq!(running.dfusion.as_ref().unwrap().origin, Origin::Kept);
+
+    // several cards take no file, whatever is in it
+    let engine = direct::load_as_run(&fp8, id).unwrap().unwrap();
+    assert_eq!(engine.1, 1);
+    assert!(fusion::fit(options.clone(), &engine.0, 1).is_ok());
+    assert!(fusion::fit(options.clone(), &engine.0, 2).err().unwrap().contains("one card"));
+
+    // several lanes: a draft that trains alone is kept while no drafter is chosen, and is in the way of none
+    let mut lanes = cfg.clone();
+    let own = &mut lanes.per_model.iter_mut().find(|(k, _)| k == id).unwrap().1;
+    (own.parallel, own.max_ctx, own.draft_model, own.draft_fp8) = (Some(4), Some(32768), None, None);
+    fs::remove_file(&file).unwrap();
+    fit(&lanes).save_new(&file);
+    assert_eq!(settled(&lanes, Origin::Kept), ON);
+    let drafted = formats::with(&lanes, id, &bf16).unwrap();
+    assert_eq!(formats::current(&drafted, id), Some((bf16.clone(), Some(Kind::DFlash2))));
+    assert!(settled(&drafted, Origin::Kept).unwrap().1.unwrap().contains("no DFusion seed beside it"));
+    // an export for inference alone runs on one lane; on several it is left out as well
+    fs::remove_file(&file).unwrap();
+    fit(&lanes).save_export(&file);
+    assert!(settled(&lanes, Origin::Kept).unwrap().1.unwrap().contains("resumable seed"));
+    let mut one = lanes.clone();
+    one.per_model.iter_mut().find(|(k, _)| k == id).unwrap().1.parallel = Some(1);
+    assert_eq!(settled(&one, Origin::Kept), ON);
+
+    // a damaged file is left out too
+    fs::write(&file, "damaged").unwrap();
+    assert!(!settled(&cfg, Origin::Kept).unwrap().0);
+    assert!(saved(&cfg, None).is_empty());
+    fs::remove_dir_all(&base).unwrap();
+}
+
 /// A registry line from a server with configurable output layers must never
 /// silently become a BF16 readout on a server with fewer choices.
 #[test]

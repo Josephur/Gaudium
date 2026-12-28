@@ -2,7 +2,7 @@ import { html } from './h.js';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { UNREACHABLE, getDFusion, readEngine } from '../lib/api.js';
 import { persist } from '../lib/net.js';
-import { choose, contextFacts, contextStops, features, losesImages, nearestStop, parseContext, profiles, slotContext, tokens } from '../lib/setup.js';
+import { draftClash, choose, contextFacts, contextStops, features, losesImages, nearestStop, parseContext, profiles, slotContext, tokens } from '../lib/setup.js';
 import { pickOption, sameFormats } from '../lib/formats.js';
 import { DFusionPanel } from './dfusion.js';
 import { Formats } from './formats.js';
@@ -148,15 +148,23 @@ export function ModelSetup({ engine, guard, jobs, job, info: loading, online, no
   useEffect(() => {
     let alive = true;
     if (pending) return;
-    setInfo(null); setList(null);
+    setInfo(null);
     if (row.fusion) read(getDFusion).then(r => { if (alive && r.model === row.id) setInfo(r); }).catch(() => {});
-    if (supported && access) read(() => readEngine('heads', { id:row.id }))
-      .then(r => { if (alive) setList(r); }).catch(e => { if (alive) setList({error:e.message}); });
     return () => { alive = false; };
   }, [row.id, row.fusion, supported, access, revision, !!pending]);
   // The choice of formats: what the model runs in, until another one is picked.
   const wanted = formats[row.id];
   const changeFormats = !!wanted && !!row.formats && !sameFormats(wanted, row.formats);
+  // The saved drafts, held against these formats. (The last list stays while the next one is on its way.)
+  const headsKey = [row.id, changeFormats ? JSON.stringify(wanted) : ''].join(' ');
+  useEffect(() => {
+    let alive = true;
+    if (pending) return;
+    setList(old => old?.id === row.id ? { ...old, checking:true } : null);
+    const keep = value => { if (alive) setList({ ...value, id:row.id }); };
+    if (supported && access) read(() => readEngine('heads', { id:row.id, ...(changeFormats && { formats:wanted }) })).then(keep).catch(e => keep({ error:e.message }));
+    return () => { alive = false; };
+  }, [headsKey, supported, access, revision, !!pending]);
   // One read per model, choice and server start: the limits follow what would be loaded.
   const limitKey = [catalog?.instance, row.id, changeFormats ? JSON.stringify(wanted) : ''].join(' ');
   const wantLimits = access && !!row.context && !busy;
@@ -207,12 +215,21 @@ export function ModelSetup({ engine, guard, jobs, job, info: loading, online, no
   const changeHead = enabled && !!head && head !== current?.name;
   const selected = list?.heads?.find(h => h.name === head);
   const mode = !enabled ? 'disabled' : draft.mode ?? (changeHead || !modeEnabled(info) ? 'paused' : info.state.modes);
+  // The draft and the formats do not go together: nothing loads until one of the two gives way.
+  const clash = enabled && !create ? draftClash(selected) : null;
+  const matchFormats = () => {
+    const to = selected.entry || row.id;
+    setFormats({ ...formats, [to]:selected.formats });
+    stage({ ...plan, [to]: { ...draft, enabled:true, head, mode } });
+    setFormatNote(''); setError(''); jobs.clear();
+    if (to !== row.id) { if (size != null) setSizes({ ...sizes, [to]:size }); select(to); }
+  };
   const changeMode = changeHead || !!(row.fusion && info?.model === row.id && mode !== info.state.modes);
   const learn = !['paused','disabled'].includes(mode);
   const label = row.name;
   const needHead = enabled && !head && !row.fusion;
   const toggle = checked => update({ enabled:checked, mode:checked ? 'paused' : 'disabled',
-    head: checked ? (head || list?.heads?.[0]?.name || '') : current?.name || '' });
+    head: checked ? (head || (list?.heads?.find(h => h.fits !== false) || list?.heads?.[0])?.name || '') : current?.name || '' });
   const dirty = !!adding || !!edit || !!(id && row.id !== engine.resident) || disabled !== (row.disabled || 0) || changeHead || !!changeMode || needHead || changeContext || badContext || changeFormats;
   // The screen can always be closed. What the button started goes on without it, so there is nothing to discard then.
   guard.current = { dirty: dirty && !pending };
@@ -326,12 +343,13 @@ export function ModelSetup({ engine, guard, jobs, job, info: loading, online, no
       <label class="setup-fusion">Use DFusion<input type="checkbox" class="setup-switch" role="switch"
         disabled=${!access || !supported || !list?.heads || !!pending || (row.fusion && !info)}
         checked=${enabled} onChange=${e => toggle(e.target.checked)} /></label>
+      ${row.fusionOff && !enabled && html`<small role="alert">DFusion is off: ${row.fusionOff}.</small>`}
       ${list?.error && html`<small role="alert">${list.error}</small>`}
       <div class="setup-pick">
         <label>Saved drafts for ${label}<select value=${head} disabled=${!enabled || !list?.heads?.length || !!pending}
           onChange=${e => update({head:e.target.value,mode:'paused'})}>
           ${!head && html`<option value="" disabled>${list?.heads?.length ? 'Choose a saved draft' : 'No saved drafts'}</option>`}
-          ${list?.heads?.map(h => html`<option value=${h.name}>${draftLabel(h)}${h.current ? ' · Current' : ''}</option>`)}
+          ${list?.heads?.map(h => html`<option value=${h.name}>${draftLabel(h)}${h.current ? ' · Current' : ''}${h.fits === false && h.needs ? ' · for ' + h.needs : ''}</option>`)}
           ${create && html`<option value="+">New draft</option>`}
         </select></label>
         <button class="btn" disabled=${!list?.heads || !!busy} onClick=${() => update({enabled:true,head:'+',mode:'passive'})}>+ Create new</button>
@@ -353,10 +371,13 @@ export function ModelSetup({ engine, guard, jobs, job, info: loading, online, no
     ${(changeContext || changeFormats) && html`<small>${changeFormats ? changeContext ? 'New formats and a new context size restart' : 'New formats restart' : 'A new context size restarts'} the server, then the model loads. It waits until nobody is getting a reply; other chats wait while it loads.</small>`}
     ${changeContext && !changeFormats && row.formatsLost && html`<small>The formats chosen earlier are dropped with this change. To keep them, choose them again.</small>`}
     ${changeHead && html`<small>Switching drafts saves the previous one and restarts the server. Only one DFusion draft can be active at a time.</small>`}
+    ${clash && html`<div class="setup-clash" role="alert"><p>${clash}</p>
+      ${selected.formats && html`<button class="btn primary" disabled=${!!pending || list?.checking} onClick=${matchFormats}>Load matching settings</button>`}
+      <button class="btn" disabled=${!!pending} onClick=${() => toggle(false)}>Keep my settings, DFusion off</button></div>`}
     <div class="setup-load">${(error || job?.error || pending || waiting) && html`<div class="setup-say">${notices}</div>`}<div aria-live="polite" title=${row.id}><strong>${running ? label + ' is running with these settings' : row.resident ? label : 'Switch to ' + label}</strong>
       <small>${enabled ? (create ? draft.name || 'New draft' : displayDraft(head) || 'DFusion') + ' · Learning ' + (learn ? 'on' : 'off') :
         (byFormats && answer?.label || row.formatsLabel || row.quant + ', ' + (row.draft === 'None' ? 'no drafter' : row.draft)) + ' · ' + (row.context ? tokens(changeContext ? context.value : row.context) + ' tokens · ' : '') + 'DFusion off'}</small></div>
-      <button class="btn primary" disabled=${!!edit || !!pending || running || same || !engine.available || needHead || badContext || (changeFormats && (!answer || !!answer.error || !!answer.plan?.refused)) || (changeHead && !list?.heads) || (create && !draft.name?.trim())}
+      <button class="btn primary" disabled=${!!edit || !!pending || running || same || !engine.available || needHead || badContext || !!clash || (enabled && !!list?.checking) || (changeFormats && (!answer || !!answer.error || !!answer.plan?.refused)) || (changeHead && !list?.heads) || (create && !draft.name?.trim())}
         onClick=${() => load()}>${pending ? waiting ? 'Waiting…' : 'Loading…' : running ? 'Running now' : changeHead || changeContext || changeFormats ? 'Restart and load' : row.resident ? 'Apply changes' : same ? 'Loading…' : 'Load ' + label + (moving ? ' next' : ' →')}</button></div>
   </section>`;
 }

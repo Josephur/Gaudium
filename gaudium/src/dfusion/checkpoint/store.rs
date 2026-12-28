@@ -123,8 +123,14 @@ impl Store {
             lock: file,
         };
         let state = match read_file(path, limit)? {
-            Some(s) => {
+            Some(mut s) => {
                 s.check(&binding, o)?;
+                // (a file of the first versions gets the words at once, and one whose drafter was moved gets
+                // the new name: other formats are told from them)
+                if !s.readonly && binding.needs.is_some() && s.binding.needs != binding.needs {
+                    s.binding.needs = binding.needs;
+                    persist(path, &s.encode(false)?, false)?;
+                }
                 if s.readonly {
                     return Err("DFusion file changed while opening".into());
                 }
@@ -160,7 +166,7 @@ pub fn inspect(path: &Path) -> Result<String, String> {
             r#""steps":{},"learned":{},"misses":{},"lessons":{},"active":{},"#,
             r#""pending":{},"rollback":{},"promotions":{},"auto_rollbacks":{},"#,
             r#""phase":"{}","active_rank":{},"pending_rank":{},"trials":{},"#,
-            r#""head_bytes":{},"trainable_parameters":{},"goals":[{}]}}"#
+            r#""head_bytes":{},"trainable_parameters":{},"goals":[{}],"needs":{}}}"#
         ),
         s.binding.kind.id(),
         s.readonly,
@@ -181,6 +187,7 @@ pub fn inspect(path: &Path) -> Result<String, String> {
         s.trials,
         s.learner.size(),
         s.learner.adapter.parameters(),
-        s.goals_json()
+        s.goals_json(),
+        s.binding.needs.as_ref().map_or("null".into(), |n| crate::json::quote_json(&n.beside(None)))
     ))
 }

@@ -41,6 +41,11 @@ fn route(family: ModelFamily) -> &'static str {
     }
 }
 
+/// Whether [`ensure`] has a table to make for this load first.
+pub fn needed(cfg: &EngineConfig) -> bool {
+    super::model_spec(&cfg.model_dir).is_ok_and(|spec| missing(cfg, &spec).is_some())
+}
+
 /// Makes the table a Direct load of `cfg` is missing, on the card, in a process of its own that has released
 /// the card when this returns. Nothing in this process may have the card open. `shared`: the card is handed
 /// out by a queue this process has no turn of, so nothing is measured and the error says how to do it.

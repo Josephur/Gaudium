@@ -839,14 +839,44 @@ pub(in crate::server) fn settings(cfg: &mut ServerConfig, id: &str) -> Option<Re
     let one = owner_of(SELECTION.get()?, id)?;
     Some((|| {
         prepare(cfg, one.each_ref().map(Option::as_ref))?;
-        super::super::check_draft_format(cfg)?;
+        super::super::check_draft_format_of(cfg, id)?;
         let dir = cfg.models.iter().find(|m| m.id == id).ok_or("Unknown model")?.dir.clone();
         Ok(engine_config_of(cfg, id, &dir, served_max_ctx(cfg, id, &dir)).0)
     })())
 }
 
-/// [`admit`] with what the checks found.
+/// [`settings`] with the weight format named that the checkpoint settles, and the number of cards.
+pub(in crate::server) fn load_as_run(cfg: &ServerConfig, id: &str) -> Option<Result<(Qwen3Config, usize), String>> {
+    let mut cfg = cfg.clone();
+    Some(settings(&mut cfg, id)?.and_then(|mut engine| {
+        if family_of(id) == Some(ModelFamily::Qwen4Moe) {
+            own_format(&mut engine);
+        }
+        // (known once the settings name the family)
+        Ok((engine, super::super::cards_of(&cfg, id)?))
+    }))
+}
+
+/// [`admit`] with what the checks found. A kept DFusion file that does not fit is in the way of no load: where one
+/// is refused with it, the load is planned as a start would run it, without the file.
+// TODO(rusty-bends-overhaul): a load that passes without a kept file is not refused because of that file, unless
+// the file fits it: then a start plans it with the file too.
 pub(in crate::server) fn plan(cfg: &mut ServerConfig, id: &str, capacity: Option<u64>) -> Option<Result<Plan, Refusal>> {
+    let mut without = super::super::fusion::selected(cfg, id).then(|| cfg.clone());
+    let refused = match plan_as_set(cfg, id, capacity)? {
+        Ok(plan) => return Some(Ok(plan)),
+        Err(refused) => refused,
+    };
+    match without.as_mut().map(super::super::fusion::leave_out_misfit) {
+        Some(Ok(Some(_))) => {
+            *cfg = without?;
+            plan_as_set(cfg, id, capacity)
+        }
+        _ => Some(Err(refused)),
+    }
+}
+
+fn plan_as_set(cfg: &mut ServerConfig, id: &str, capacity: Option<u64>) -> Option<Result<Plan, Refusal>> {
     let sel = SELECTION.get()?;
     let one = owner_of(sel, id)?;
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -857,7 +887,7 @@ pub(in crate::server) fn plan(cfg: &mut ServerConfig, id: &str, capacity: Option
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     Some(crate::nic::options::planned_apart(|| {
         prepare(cfg, one.each_ref().map(Option::as_ref)).map_err(Refusal::Other)?;
-        super::super::check_draft_format(cfg).map_err(Refusal::Other)?;
+        super::super::check_draft_format_of(cfg, id).map_err(Refusal::Other)?;
         let q4 = one[1].is_some();
         let (reader, schedule) = (sel.reader.as_deref(), sel.schedule.as_deref());
         let routes = planned_routes(cfg, one, [reader.filter(|_| q4), schedule.filter(|_| q4)], None, capacity).map_err(Refusal::Other)?;
@@ -1572,6 +1602,8 @@ pub fn run_routed_server(
         cfg.models.iter().map(|m| m.id.as_str()),
         owners.each_ref().map(|a| a.as_ref().map_or(&[][..], |a| a.ids)),
     )?;
+    let managed = super::super::registry::managed();
+    super::super::fusion::settle(&mut cfg, managed)?;
     prepare(&mut cfg, owners.each_ref().map(Option::as_ref))?;
     if cfg
         .card_queue
@@ -1627,6 +1659,7 @@ pub fn run_routed_server(
                 crate::engine::first_scales::ensure(&own, &family.h6, cfg.card_queue.is_some()).map_err(|e| format!("Direct alias {id}: {e}"))?;
             }
         }
+        super::super::fusion::settle(&mut cfg, managed)?;
         super::super::formats::note_served(&cfg);
         // (the mock engine plans as a card would and runs nothing, so it asks for no firmware)
         let (mock, capacity) = (cfg.mock_engine.is_some(), super::super::context::capacity(&cfg));
