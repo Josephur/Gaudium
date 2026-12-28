@@ -94,7 +94,8 @@ export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause
     const { target } = plan;
     tell({ step: `Loading ${plan.label}…` });
     for (;;) {
-      const own = changed && (await hold(() => api.engine())).load;
+      const now = changed && await hold(() => api.engine()), own = now && now.load;
+      if (now) onEngine(now);
       changed = false;
       if (!own || own.by !== 'screen' || own.model !== target) {
         const { status } = await hold(() => api.load(target, plan.disabled), true);

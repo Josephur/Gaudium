@@ -367,7 +367,7 @@ export function ModelSetup({ engine, guard, jobs, job, info: loading, online, no
           'No trained draft yet. The base drafter will run until a draft passes validation.'}</small>
       </div>
       ${row.fusion && !changeHead && !changeMode && html`<details class="engine-details"><summary>Live statistics and advanced controls · changes apply immediately</summary>
-        <${DFusionPanel} key=${revision} resident=${engine.resident} onUpdate=${setInfo} /></details>`}
+        <${DFusionPanel} key=${revision} restarting=${back} resident=${engine.resident} onUpdate=${setInfo} /></details>`}
     </div>`}
     ${(changeContext || changeFormats) && html`<small>${changeFormats ? changeContext ? 'New formats and a new context size restart' : 'New formats restart' : 'A new context size restarts'} the server, then the model loads. It waits until nobody is getting a reply; other chats wait while it loads.</small>`}
     ${changeContext && !changeFormats && row.formatsLost && html`<small>The formats chosen earlier are dropped with this change. To keep them, choose them again.</small>`}

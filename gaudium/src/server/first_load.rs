@@ -1,7 +1,7 @@
 //! The model that a start loads by itself. A change on the model screen restarts the server, and the model it was
 //! made for loads then, whatever became of the page. Every other start loads the model that a person loaded last
 //! with the button of the page, or the first `--model`. What a program loads is never remembered.
-use super::{jq, load_origin::{client_tag, By}, registry, setup, AppState};
+use super::{jq, load_origin::{client_tag, By}, registry, setup, AppState, Lifecycle};
 use crate::json::{self, JsonValue};
 use std::{collections::HashMap, fs, path::Path, sync::{atomic::Ordering, Mutex}};
 
@@ -110,32 +110,55 @@ impl AppState {
             take(idx, &p, By::Start, None);
             return Some((idx, Why::Last));
         }
-        Some((self.ask_start_model(), Why::Start))
+        let idx = self.start_model();
+        self.slot.lock().unwrap().loads.ask(idx, By::Start, None);
+        Some((idx, Why::Start))
     }
 
     /// The first model that can be served (`launch_checks` leaves one).
-    fn ask_start_model(&self) -> usize {
-        let idx = (0..self.models.len()).find(|&i| self.refusal(i).is_none()).unwrap_or(0);
-        self.slot.lock().unwrap().loads.ask(idx, By::Start, None);
-        idx
+    fn start_model(&self) -> usize {
+        (0..self.models.len()).find(|&i| self.refusal(i).is_none()).unwrap_or(0)
+    }
+
+    /// The model to load after the remembered one, `failed`, did not load, noted as asked for. `None` when that load
+    /// was ended for something else (a park, another pick, a stop of the server) or when something else wants the card.
+    // TODO(rusty-bends-overhaul): the start takes the card a second time only after a load that failed by itself,
+    // and only while nobody parked it, picked a model or waits for one.
+    pub(super) fn ask_after_failure(&self, failed: usize) -> Option<usize> {
+        let start = self.start_model();
+        let mut s = self.slot.lock().unwrap();
+        let failed_by_itself = matches!(s.lifecycle, Lifecycle::Failed(_))
+            && s.resident_idx == Some(failed)
+            && s.teardown_failed.is_none()
+            && !self.turn.load_stop.lock().unwrap().asked()
+            && !crate::signals::term_requested();
+        let wanted = s.admin_parked
+            || s.switching_for.is_some()
+            || s.loads.is_asked()
+            || s.waiting.iter().any(|&n| n > 0)
+            || self.turn.blockers.load(Ordering::SeqCst) > 0
+            || self.turn.switches.load(Ordering::SeqCst) > 0;
+        (start != failed && failed_by_itself && !wanted).then(|| {
+            s.loads.ask(start, By::Start, None);
+            start
+        })
     }
 
     /// Runs the load of [`ask_first_load`](Self::ask_first_load). A remembered model that does not load any more
     /// makes room for the first `--model`.
     pub(super) fn load_first(&self, idx: usize, why: Why) {
-        let load = |idx| {
-            let loaded = self.ensure_loaded(idx, true);
+        let load = |idx, unpark| {
+            let loaded = self.ensure_loaded(idx, unpark);
             self.slot.lock().unwrap().loads.answered(idx, &loaded);
             loaded.inspect_err(|e| eprintln!("[server] initial model load failed: {e}")).is_ok()
         };
-        let loaded = load(idx);
+        let loaded = load(idx, true);
         match why {
             Why::Chosen(p) if loaded => remember(&p),
-            // (not when the load ended because another model was picked, or the server stops)
-            Why::Last if !loaded && self.turn.switches.load(Ordering::SeqCst) == 0 && !crate::signals::term_requested() => {
-                let start = self.ask_start_model();
-                if start != idx {
-                    load(start);
+            // (a park that comes now stays)
+            Why::Last if !loaded => {
+                if let Some(start) = self.ask_after_failure(idx) {
+                    load(start, false);
                 }
             }
             _ => {}

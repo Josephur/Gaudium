@@ -680,7 +680,8 @@ separate, opt-in engine feature: it ends a request with an error, and can nudge 
 - With a model registry, every other start loads the model that a person loaded last with the button of the page, with
   its features. Until there is one, or when it is not served or does not load any more, that is the first `--model`.
   Only a load that succeeded counts, and only one that a browser sent from the server's own page: requests, chats and
-  programs that use this interface change nothing. The registry keeps it in the file `last`. With `--lazy` a start loads
+  programs that use this interface change nothing. A browser marks its requests only over HTTPS or on `localhost`, so a
+  page opened over plain HTTP remembers nothing. The registry keeps it in the file `last`. With `--lazy` a start loads
   nothing by itself.
 
 ### 8.1 Sharing the card with other jobs (`--card-queue`)

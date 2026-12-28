@@ -2,6 +2,7 @@
 use super::embed_http_tests::{build_embed_harness, make_temp_model};
 use super::*;
 use crate::server::first_load::{by_person, read, First, Pick, Why};
+use crate::server::load_origin::By;
 use crate::server::registry::{forwarded, publish, restore_from};
 use std::fs;
 
@@ -153,6 +154,52 @@ fn a_choice_loads_at_the_start_that_tries_its_change_and_a_persons_model_at_the_
     let s = state.slot.lock().unwrap();
     assert_eq!(s.resident_idx, Some(1));
     assert_eq!(s.disabled_taps[&1] & !available, 0);
+}
+
+#[test]
+fn the_first_model_follows_a_remembered_one_that_failed_by_itself_and_nothing_else() {
+    let e = build_embed_harness(&[("first", false, None), ("last", false, None)], 4096, 64, 1, Vec::new(), None);
+    let state = &e.h.state;
+    let never = || false;
+    let fail = || state.ensure_loaded_using(1, true, &never, &never, |_| Err("broken".into())).unwrap_err();
+    let next = || {
+        let next = state.ask_after_failure(1);
+        state.slot.lock().unwrap().loads.answered(0, &Ok(()));
+        next
+    };
+    assert_eq!(fail(), "broken");
+    assert_eq!(state.ask_after_failure(0), None, "not the model that failed");
+    assert_eq!(next(), Some(0));
+    // somebody else wants the card
+    state.slot.lock().unwrap().loads.ask(0, By::Screen, Some("tab-7"));
+    assert_eq!(state.ask_after_failure(1), None, "a pick that waits for the card");
+    state.slot.lock().unwrap().loads.answered(0, &Ok(()));
+    state.slot.lock().unwrap().waiting[0] = 1;
+    assert_eq!(next(), None, "a chat waits");
+    state.slot.lock().unwrap().waiting[0] = 0;
+    let block = state.cancel_turn_prefill();
+    assert_eq!(next(), None, "a card operation waits");
+    drop(block);
+    assert_eq!(next(), Some(0));
+    // a park ends the load: the card stays released, before and after the park has it
+    let (running, runs) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let load = scope.spawn(move || {
+            let ended = state.ensure_loaded_using(1, true, &never, &never, |cfg| {
+                running.send(()).unwrap();
+                while !cfg.load_stop.asked() {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err("stopped".into())
+            });
+            (ended.unwrap_err(), state.ask_after_failure(1))
+        });
+        runs.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        state.park(true, "parked by the test").unwrap();
+        assert_eq!(load.join().unwrap(), ("stopped".into(), None));
+    });
+    assert_eq!(state.ask_after_failure(1), None);
+    assert!(matches!(state.slot.lock().unwrap().lifecycle, Lifecycle::Parked));
 }
 
 #[test]

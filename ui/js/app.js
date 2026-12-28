@@ -704,7 +704,7 @@ const setEngine = (e) => set({ engine: e, engineAt: Date.now() });
 // What the button of Engine & Model started: it goes on when that screen is closed, and the header shows it (lib/setupjob.js)
 const jobs = setupJobs({
   api: { read: api.readEngine, change: api.changeEngine, load: api.loadModel, engine: api.getEngine, stopping: api.stopping, fusion: api.getDFusion, setFusion: (mode) => api.setDFusion('modes', mode) },
-  onEngine: setEngine,
+  onEngine: (e) => { if (S().downSince) set({ downSince: 0 }); setEngine(e); },   // (it answered: back before the event stream is)
   onChange: (job) => {
     set({ job });
     if (!job || S().dialog === 'card') return;
