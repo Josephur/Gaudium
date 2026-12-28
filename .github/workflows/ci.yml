@@ -21,8 +21,10 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request replaces its running check. On main every commit keeps a check of its own: in a
+# shared group GitHub lets only one run wait, and each merge would cancel the one before it.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
