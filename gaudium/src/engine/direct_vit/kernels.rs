@@ -33,9 +33,9 @@ pub(super) const RESIDUAL: usize = 3;
 pub(super) const GELU: usize = 4;
 pub(super) const ADAPTER_ACT: usize = 5;
 /// Most keys of a row whose exponentials `vit_softmax` holds in its local memory.
-const MAX_KEYS: u32 = 8192;
+pub(crate) const MAX_KEYS: u32 = 8192;
 /// Most keys of a row `vit_softmax_wide` handles (streams past 8,192 keys).
-const MAX_KEYS_WIDE: u32 = 16384;
+pub(crate) const MAX_KEYS_WIDE: u32 = 16384;
 
 /// Values of a layer's table of bounds, pairs of a low and a high one ([`Tower::clips`]).
 pub(super) const BOUNDS: u32 = 64;
@@ -58,7 +58,7 @@ const HEADS_KERNEL: TableKernel = TableKernel {
     validate: heads,
 };
 
-const SOFTMAX_KERNEL: TableKernel = TableKernel {
+pub(crate) const SOFTMAX_KERNEL: TableKernel = TableKernel {
     file: "vit_softmax_gaudi2.o",
     pin: pin("f7e3fba133c8195facffeb01523a51a0b4637786722579ed4bfa50f24651f6fce5f42088f01f953da10ac46cbce4636e"),
     operands: &[Input(F32), Input(I32), Output(Bf16)],
@@ -134,15 +134,17 @@ static CLIPPED: [TableKernel; 5] = [
     },
 ];
 
+pub(crate) const WIDE_SOFTMAX_KERNEL: TableKernel = TableKernel {
+    file: "vit_softmax_wide_gaudi2.o",
+    pin: pin("ef5227370a3f257faa876706a4ec57b78d864c71e71f206089698836cb4dc56f84b964228cb736ed35a34552a8f56a1a"),
+    operands: &[Input(F32), Input(I32), Output(Bf16)],
+    scalars: 0,
+    validate: softmax_wide,
+};
+
 static PRE_RMS_SWIGLU: [TableKernel; 6] = [
     HEADS_KERNEL,
-    TableKernel {
-        file: "vit_softmax_wide_gaudi2.o",
-        pin: pin("ef5227370a3f257faa876706a4ec57b78d864c71e71f206089698836cb4dc56f84b964228cb736ed35a34552a8f56a1a"),
-        operands: &[Input(F32), Input(I32), Output(Bf16)],
-        scalars: 0,
-        validate: softmax_wide,
-    },
+    WIDE_SOFTMAX_KERNEL,
     JOIN_KERNEL,
     TableKernel {
         file: "vit_rms_residual_gaudi2.o",

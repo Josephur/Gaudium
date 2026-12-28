@@ -1,5 +1,7 @@
 //! One Direct-SCAL context per engine. The worker owns every SCAL handle
 //! from open through drain and close, including when a caller disconnects.
+#[cfg(feature = "rapid-family")]
+pub(crate) use step::rapid;
 mod cache;
 mod profile;
 mod speculative;
@@ -475,7 +477,10 @@ pub(in crate::engine) fn load_with_transport(
         .name("q4-direct".to_owned())
         .spawn(move || {
             match draft {
-                Some(df) => speculative::run(config, load, df, tx, rx),
+                Some(df) => speculative::run(config, load, df, tx, rx,
+                    #[cfg(feature = "rapid-family")]
+                    None,
+                ),
                 None => run(config, load, tx, rx),
             }
             .map_err(|e| e.to_string())
@@ -1267,6 +1272,7 @@ fn direct_launches_wait_for_token_delivery_and_observe_cancellation() {
     let live = crate::live_report::LiveReporter::in_memory("gaudium", "test", "engine");
     let profile = live.profile_handle();
     let (commands, rx) = mpsc::sync_channel::<Request>(0);
+    let (queued, full) = mpsc::channel();
     let worker = thread::spawn(move || {
         let r = rx.recv().unwrap();
         assert!(r.delivered.is_some());
@@ -1287,10 +1293,18 @@ fn direct_launches_wait_for_token_delivery_and_observe_cancellation() {
         r.reply.send(Ok(Event::Complete(Box::new(report)))).unwrap();
         let next = rx.recv().unwrap();
         assert!(next.delivered.is_none());
+        assert_eq!(next.images.len(), 1);
         next.token(30)?;
-        next.reply
-            .send(Ok(Event::Complete(Box::default())))
-            .unwrap();
+        let vision = VisionReport { images: 1, patches: 4, image_tokens: 1, ..Default::default() };
+        next.reply.send(Ok(Event::Vision(vision))).unwrap();
+        // The token callback is still waiting. Vision occupies the only slot.
+        let report = GenReport { generated_tokens: vec![30], ..Default::default() };
+        let end = Ok(Event::Complete(Box::new(report)));
+        let Err(mpsc::TrySendError::Full(end)) = next.reply.try_send(end) else {
+            panic!("expected the vision report to fill the reply queue")
+        };
+        queued.send(()).unwrap();
+        next.reply.send(end).unwrap();
         Ok(())
     });
     let mut engine = Engine {
@@ -1298,8 +1312,8 @@ fn direct_launches_wait_for_token_delivery_and_observe_cancellation() {
         tapped: false,
         verify: None,
         draft: None,
-        vision: None,
-        image_limits: (0,0),
+        vision: Some(crate::vision::test_util::qwen38_vision_spec()),
+        image_limits: (4, 1),
         pending: vec![],
         last_vision: None,
         max_ctx: KV_CHUNK,
@@ -1332,9 +1346,17 @@ fn direct_launches_wait_for_token_delivery_and_observe_cancellation() {
     assert!(report.stopped_by_cancel);
     assert_eq!(handle.request_summary().unwrap().launches, 1);
     handle.set_launch_sink(None);
-    engine
-        .generate_cancellable(&[1], &params, None, &mut |id| seen.lock().unwrap().push(id))
+    let mut image = PreparedImage::sized((32, 32), 32, 32, engine.vision_spec().unwrap());
+    image.pixels = vec![0; image.n_patches() * image.row_len];
+    engine.set_request_images(vec![image]).unwrap();
+    let report = engine
+        .generate_cancellable(&[1], &params, None, &mut |id| {
+            seen.lock().unwrap().push(id);
+            full.recv_timeout(Duration::from_secs(5)).unwrap();
+        })
         .unwrap();
+    assert_eq!(report.generated_tokens, [30]);
+    assert_eq!(engine.last_vision_report().unwrap().images, 1);
     assert_eq!(*seen.lock().unwrap(), [1, 10, 2, 20, 30]);
 }
 

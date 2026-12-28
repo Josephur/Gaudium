@@ -26,6 +26,14 @@ use serve::run_serve;
 
 pub(crate) fn run() {
     let mut args: Vec<String> = env::args().collect();
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if args.get(1).is_some_and(|a| a == "--generate-image") {
+        if let Err(e) = gaudium::engine::qwen_image::cli::run(&args[2..]) {
+            eprintln!("FAIL: {e}");
+            process::exit(1);
+        }
+        return;
+    }
     if workers::try_dispatch(&args) {
         return;
     }

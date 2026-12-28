@@ -17,6 +17,7 @@
 //! as two rows each, what BF16 holds of the values and what it leaves, and its f32 results are added
 //! up by the kernel behind it. Attention weights and values alone are one rounded part, since a
 //! head's result is their weighted mean.
+pub(crate) mod head;
 mod kernels;
 mod load;
 mod plan;
@@ -209,6 +210,11 @@ pub(crate) struct DirectVit {
 }
 
 impl DirectVit {
+    /// Authenticate an optional image tower before acquiring a device.
+    pub(crate) fn preflight(tower: &Tower, kernels: &Path) -> Result<()> {
+        TableTexts::load(kernels::table(tower), kernels).map(drop)
+    }
+
     /// The HBM this encoder takes from the session's data arena.
     pub(crate) fn hbm_bytes(tower: &Tower) -> Result<u64> {
         Ok(Layout::bytes(tower)?.1)
@@ -861,12 +867,20 @@ fn gelu(
     Ok(())
 }
 
+fn tower_tiles(t: &Tower, l: &Layout) -> head::Tiles {
+    head::Tiles {
+        queries: t.slots, keys: t.slots, dot: PAIR_LANES, block: t.score_rows(),
+        whole: t.whole_heads(), softmax: SOFTMAX, ranges: l.ranges,
+        scores: l.scores, weights: l.weights, unit: 0,
+    }
+}
+
 /// The live layer's attention over every slot.
 fn attention(b: &Bind<'_, '_>, g: &mut Graph, t: &Tower, l: &Layout) -> Result<()> {
-    let mut unit = 0;
+    let mut tiles = tower_tiles(t, l);
     for h in 0..t.heads {
         let of = |s: Span, lanes: u32, el: u64| rows_of(s, lanes, el, h * t.slots, t.slots);
-        attend(b, g, t, l, [of(l.heads[0], PAIR_LANES, 2)?, of(l.heads[1], PAIR_LANES, 2)?, of(l.heads[2], LANES, 2)?, of(l.mixed, LANES, 4)?], &mut unit)?;
+        tiles.attend(b, g, [of(l.heads[0], PAIR_LANES, 2)?, of(l.heads[1], PAIR_LANES, 2)?, of(l.heads[2], LANES, 2)?, of(l.mixed, LANES, 4)?])?;
     }
     Ok(())
 }
@@ -894,57 +908,6 @@ fn project_rows(b: &Bind<'_, '_>, g: &mut Graph, t: &Tower, l: &Layout) -> Resul
         let op = b.launch(HEADS, &views, &clip.scalars(&scalars), rows_space(n))?;
         g.push(op, &reads, &[r.heads[j]]);
     }
-    Ok(())
-}
-
-/// The attention of one head: its queries, keys, values and result over every slot. `unit` counts
-/// the score blocks, which take the score slots in turn.
-fn attend(
-    b: &Bind<'_, '_>,
-    g: &mut Graph,
-    t: &Tower,
-    l: &Layout,
-    [q, keys, values, out]: [Span; 4],
-    unit: &mut usize,
-) -> Result<()> {
-    let n = t.slots;
-    let block = t.score_rows();
-    for at in (0..n).step_by(block as usize) {
-        let rows = block.min(n - at);
-        let slot = *unit % SCORE_SLOTS;
-        *unit += 1;
-        let scores = rows_of(l.scores[slot], n, 4, 0, rows)?;
-        let weights = rows_of(l.weights[slot], n, 2, 0, rows)?;
-        let (q, out) = (rows_of(q, PAIR_LANES, 2, at, rows)?, rows_of(out, LANES, 4, at, rows)?);
-        let range = rows_of(l.ranges, 2, 4, at, rows)?;
-        score(g, t, rows, q, keys, scores)?;
-        let op = b.launch(SOFTMAX, &[(scores, &[n, rows]), (range, &[2, rows]), (weights, &[n, rows])], &[], rows_space(rows))?;
-        g.push(op, &[scores, range], &[weights]);
-        weigh(g, t, rows, weights, values, out)?;
-    }
-    Ok(())
-}
-
-/// `scores [rows, n] = q [rows, PAIR_LANES] x keys` in f32: one loop, or panels where a head has more
-/// keys than a loop takes.
-fn score(g: &mut Graph, t: &Tower, rows: u32, q: Span, keys: Span, scores: Span) -> Result<()> {
-    if !t.whole_heads() {
-        return project(g, [rows, PAIR_LANES, t.slots], q, keys, scores);
-    }
-    for op in direct_dense::f32_rows(rows, PAIR_LANES, t.slots, BLayout::Nk, [q, keys, scores])? {
-        g.push(op, &[q, keys], &[scores]);
-    }
-    Ok(())
-}
-
-/// `out [rows, LANES] = weights [rows, n] x values [n, LANES]` over the `n` slots, in f32: one loop,
-/// or 512 rows a tile where a head has more keys than a loop takes. A tile sums over every key.
-fn weigh(g: &mut Graph, t: &Tower, rows: u32, weights: Span, values: Span, out: Span) -> Result<()> {
-    let n = t.slots;
-    let to = Fp32Matrix::new(out.address(), out.bytes(), LANES);
-    let op = Fp32Gemm::new(rows, n, LANES, BLayout::Kn, bf(weights, n), bf(values, LANES), to)?;
-    let op = if t.whole_heads() { op.with_split_loop(false) } else { op.with_split_rows() };
-    g.push(Operation::Fp32(op.ok_or("no product for the vision tower's heads")?), &[weights, values], &[out]);
     Ok(())
 }
 

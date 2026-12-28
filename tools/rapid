@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""Experiment with multiple Direct programs on one resident model."""
+import argparse
+import json
+import os
+import re
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+from rapid_lib import adapter, kernels, orders, plans, results
+
+
+def parser():
+    p = argparse.ArgumentParser(
+        description="Rapid checks many Direct programs on one model load.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Start here
+  rapid plan prefill --model flash --count 6          Check six ideas offline
+  rapid run prefill --model flash --count 6 --wait 120
+  rapid next ID decode --count 6                     Can be sent early
+  rapid finish ID                                   Release after this batch
+  rapid report ID                                   Check the measurements
+
+A run that lost its terminal keeps going. Use attach ID to follow it again,
+collect ID to fetch and check what the server has, cancel ID to stop it.
+Set --minutes 12..25 and --wait on run. For next use only --count or
+--variants, plus optional --rows, --prefix and --samples. Other settings stay fixed.
+Use run only with queue permission. Omit --wait to release automatically.
+Use --variants FILE in place of --count to try your own ideas. See docs/rapid.md.""")
+    cmds = p.add_subparsers(required=True, dest="cmd")
+    for name, help_text in (
+        ("plan", "make and check a sweep without a card"),
+        ("run", "queue all candidates on one model load"),
+        ("next", "submit another batch to your session, waiting for the current one to finish"),
+        ("init", "write editable JSON variants to stdout"),
+    ):
+        a = cmds.add_parser(name, help=help_text)
+        if name in ("run", "next"):
+            a.epilog = ("Set --minutes 12..25, --wait, --repeat, model, cards, prompt, "
+                        "context, KV and scratch on run. next takes one phase and only --count or "
+                        "--variants, plus optional --rows, --prefix and --samples.")
+        if name == "next":
+            a.add_argument("session", help="exact session id printed by run --wait")
+        a.add_argument("phase", choices=("prefill", "decode") if name in ("init","next") else ("prefill", "decode", "both"))
+        a.add_argument("--count", type=int, help="number of built-in candidates (default 20, maximum 64)")
+        a.add_argument("--rows", type=int, help="measured rows, prefill 32..1024 by 32, then 2048..8192 by 1024, or decode 1..16 (defaults 1024 and 1)")
+        if name != "next":
+            a.add_argument("--baseline", metavar="JSON", help='override what the engine resolves for the control, as text or a file, for example '
+                           '\'{"prefill":{"chain":true}}\'. Without it, or with none, the control is the engine\'s own program. nano and flash only')
+        if name == "init":
+            a.add_argument("--model", choices=plans.MODELS, default="nano")
+            a.add_argument("--cards", type=int, choices=range(1,9), default=1, help="include pipeline examples for multi-tile prefill")
+            a.formatter_class=argparse.RawDescriptionHelpFormatter
+            a.epilog="""Save the list, edit it, then pass it to run or next with --variants FILE.
+Every entry needs a unique id. The control is automatic.
+
+All models allow priority and captured orders. Only nano and flash allow time,
+kernel replacements and the prefill controls below. Priority keys are matrix, depth, fanout,
+bytes, position and locality. Higher scores go first among ready operations.
+Prefill also allows chain, tile (rows) and pipeline (tiles in flight).
+For example, with four cards and 4096 rows, try {"id":"pair","pipeline":2}.
+Use order, kernel or changes to generate lists for code experiments."""
+            continue
+        a.add_argument("--variants", action="append", metavar="JSON", help="edited list for one phase. Repeat to combine files")
+        if name == "next":
+            a.set_defaults(prefill=None, decode=None)
+        else:
+            a.add_argument("--prefill", action="append", metavar="JSON", help="prefill list for both phases. Repeat to combine files")
+            a.add_argument("--decode", action="append", metavar="JSON", help="decode list for both phases. Repeat to combine files")
+        a.add_argument("--prefix", type=int, help="real tokens before replay, multiples of 32 through 8192, limited by prompt and context (default 0 prefill or 1024 decode)")
+        a.add_argument("--samples", type=int, help="warm samples per arm, 2..20 (default 3 for prefill and 7 for decode)")
+        if name != "plan":
+            a.add_argument("--allow-unbound", action="store_true", help="queue kernel replacements even when the latest matching control never bound their target")
+        if name == "next":
+            a.set_defaults(wait=0, repeat=1)
+            continue
+        a.add_argument("--model", type=str.lower, choices=plans.MODELS, help="Additional families support priority and orders only, single-card BF16. Checkpoint defaults to nano for 1..3 cards and flash for 4..8")
+        a.add_argument("--cards", type=int, choices=range(1,9),
+                       help="workers in the same grant and placement, 1..8 (default 1, or 4 with --model flash). The queue may impose a lower limit")
+        a.add_argument("--kv", choices=("bf16","fp8"), default="bf16", help="fixed KV format (default bf16)")
+        a.add_argument("--context", type=int, help="context (default 4096 on gemma4, inkling2 and qwen4, otherwise 8192)")
+        a.add_argument("--reserve-mib", default="auto", help="extra HBM scratch. auto reserves up to 128 MiB when it fits, 0 disables")
+        a.add_argument("--repeat", type=int, default=1, help="1..8 rounds alternating order, keeping weights loaded")
+        a.add_argument("--wait", type=int, default=0, help="idle seconds to accept another round, 0..120 (default 0)")
+        if name == "plan":
+            a.add_argument("--out", help="save the checked bundle in this new directory")
+        if name == "run":
+            a.add_argument("--new-session", action="store_true", help="always load the model again. Without it a site adapter may add this batch to your queued or running session with the same settings")
+            a.add_argument("--engine", help="immutable engine revision selected before queuing")
+            a.add_argument("--out", help="new directory for --prepare-only evidence instead of the site session store")
+            a.add_argument("--prepare-only", action="store_true", help="do the queue host preflight, then stop before requesting a grant")
+            a.add_argument("--prompt", choices=("a","b","ab"), default="a", help="real prompt, b is the holdout. Use ab to join both for a longer run")
+            a.add_argument("--minutes", type=int, choices=range(12,26), metavar="12..25", default=12, help="maximum queued session length (default 12)")
+    for name, help_text in (
+        ("doctor", "check the engine hooks without compiling or opening a card"),
+        ("build", "compile the private runner once, outside the source tree"),
+        ("kernels", "list eligible kernel object names and original text pins"),
+        ("kernel", "build just the selected kernel for a list of edited sources"),
+        ("changes", "build a commit's changed kernels individually and together"),
+    ):
+        a = cmds.add_parser(name, help=help_text)
+        a.add_argument("--engine", help="committed revision (site pin if installed, otherwise HEAD)")
+        if name in ("build","kernels"):
+            a.add_argument("--cache", help="runner cache directory")
+        if name == "kernel":
+            a.add_argument("target", help="original filename, for example gdp_gate_gaudi2.o")
+            a.add_argument("sources", nargs="+", help="one or more alternative .c implementations")
+            a.add_argument("--sweep", help="compile one source for each selector, for example UNROLL=1,2,4")
+            a.add_argument("--out", required=True, help="new output directory for objects, source and manifest")
+        if name == "changes":
+            a.add_argument("--active", metavar="TSV", help="only rebuild targets used in this kernels-NNN.tsv control capture")
+            a.add_argument("commit", help="commit with TPC source edits and updated pins")
+            a.add_argument("--out", required=True, help="new output directory for reproducible edits")
+    a = cmds.add_parser("order", help="run trusted local Python planners on captured graphs and save their checked orders")
+    a.add_argument("graphs", help="graphs-NNN.tsv from a previous round")
+    a.add_argument("planners", nargs="+", help="trusted local .py scripts defining order(nodes) or planners")
+    a.add_argument("--out", required=True, help="new directory for checked orders and variants.json")
+    a = cmds.add_parser("status", help="show completed rounds from your open session")
+    a.add_argument("session", help="session ID printed by run")
+    a.add_argument("--until-ready",action="store_true", help="wait for the next input window or a closed session without extending its lease")
+    a = cmds.add_parser("report", help="check and rank a completed session by ID or path")
+    a.add_argument("log", help="session ID, directory or runner.log. An adjacent bundle is checked automatically")
+    a.add_argument("--plan", help="check the order and workload against the sent plan directory")
+    a.add_argument("--json", action="store_true", help="machine-readable timings and evidence. moved counts planner changes after the native schedule")
+    a = cmds.add_parser("finish", help="release your waiting session after the current batch")
+    a.add_argument("session", help="exact id from run --wait")
+    a = cmds.add_parser("attach", help="follow a queued or running session again after losing its terminal")
+    a.add_argument("session", help="session ID printed by run")
+    a = cmds.add_parser("collect", help="fetch and check what the server has for a session whose run command died")
+    a.add_argument("session", help="session ID printed by run")
+    a = cmds.add_parser("cancel", help="withdraw a queued session, or stop a running one after its current arm")
+    a.add_argument("session", help="session ID printed by run")
+    return p
+
+
+def local_tools():
+    git = adapter.git(adapter.ROOT, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    return Path(git.decode().strip()).parent / ".agents/tools"
+
+
+def site(args, folder):
+    tool = local_tools() / "rapid-site"
+    if not tool.is_file():
+        raise ValueError("no local queue adapter installed. Use plan offline and ask the queue owner to install the hook in docs/rapid.md")
+    cmd = [str(tool), str(adapter.ROOT), str(folder), json.dumps(vars(args))]
+    if folder is None:
+        read = subprocess.run(cmd, stdout=subprocess.PIPE, text=True)
+        if read.returncode:
+            raise SystemExit(read.returncode)
+        return json.loads(read.stdout)
+    return subprocess.run(cmd).returncode
+
+
+def main():
+    args = parser().parse_args()
+    if args.cmd == "order":
+        orders.build(args)
+        return 0
+    if args.cmd == "report":
+        log = Path(args.log)
+        if not log.exists() and re.fullmatch(r"rapid-[0-9]{12}-[0-9a-f]{6}",args.log):
+            log = Path(site(argparse.Namespace(cmd="locate", session=args.log),None)["folder"])
+        if log.is_dir():
+            if (log / "meta.json").exists() and not (log / "out/runner.log").exists():
+                hint = (f"Run collect {log.name} to fetch what the server has" if (log / "queue.log").exists()
+                        else "A preflight has no measurements")
+                raise ValueError(f"no card log in {log}. {hint}")
+            log = log / "out/runner.log" if (log / "out").is_dir() else log / "runner.log"
+        plan = Path(args.plan) if args.plan else log.parent.parent / "bundle"
+        # A session that stopped early still shows the rounds that ended with an exact control.
+        result = results.parse(log.read_text(), expected=plan if args.plan or plan.is_dir() else None, partial=True)
+        if log.parent.name == "out":
+            results.attach_receipt(result,log.parent.parent)
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            results.display(result)
+        return 0 if result["ok"] else 1
+    if args.cmd in ("doctor","build","kernels","kernel","changes"):
+        # A pinned copy of the client may live below the checkout root.
+        tree = Path(adapter.git(adapter.ROOT, "rev-parse", "--show-toplevel").decode().strip())
+        defaults = site(argparse.Namespace(cmd="defaults"), None) if (local_tools()/"rapid-site").is_file() else {}
+        rev = adapter.revision(tree, args.engine or defaults.get("engine","HEAD"))
+        adapter.edits(tree, rev)
+        if args.cmd == "doctor":
+            print(f"Compatible NemoChonk Direct V2 engine {rev}. The build uses the committed files only.")
+            print("Separate queued grant and matched model and kernel checks are still required.")
+            return 0
+        if args.cmd in ("kernel","changes"):
+            helper = local_tools() / "rapid-compile"
+            build = kernels.build if args.cmd == "kernel" else kernels.changes
+            build(args, tree, rev, helper if helper.is_file() else None)
+            return 0
+        default_cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "gaudium/rapid"
+        exe = adapter.build(tree, rev, args.cache or defaults.get("cache") or default_cache)
+        if args.cmd == "kernels":
+            print(subprocess.check_output([str(exe), "kernels"]).decode(),end="")
+        else:
+            print(exe)
+        return 0
+    if args.cmd == "init":
+        rows = args.rows if args.rows is not None else (1024 if args.phase == "prefill" else 1)
+        if args.model in plans.DIRECT:
+            if args.cards != 1 or (args.phase == "decode" and rows != 1) or rows > plans.DIRECT[args.model][1]:
+                raise ValueError("use one card, a single decode row and prefill within the model context")
+        control = plans.baseline_option(args.baseline).get(args.phase)
+        items = plans.defaults(args.phase, rows, args.count if args.count is not None else 20,args.cards,args.model,control)
+        plans.compile_batch(items, args.phase, rows, 0, Path.cwd(), 8192,args.cards,control,args.model in plans.DIRECT)
+        print(json.dumps(items, indent=2))
+        line = plans.control_line(control, args.phase, rows, 0, args.cards)
+        if line:
+            print(f"The control runs {plans.describe_control(line)}. A candidate inherits what it does not set.", file=sys.stderr)
+        return 0
+    if args.cmd in ("status","finish","attach","collect","cancel"):
+        return site(args, "-")
+    if args.cmd == "next":
+        loaded = site(argparse.Namespace(cmd="settings", session=args.session), None)
+        for key in ("cards","reserve_mib","context","kv","model"):
+            setattr(args, key, loaded[key])
+        # One control for the whole session, so its rounds compare.
+        args.baseline = loaded.get("baseline") or {}
+        args.resolved = loaded.get("resolved")
+        if args.samples is None:
+            args.samples = loaded.get("samples")
+    else:
+        args.cards = args.cards or (4 if args.model == "flash" else 1)
+        args.model = args.model or ("flash" if args.cards >= 4 else "nano")
+    if args.context is None:
+        args.context = plans.DIRECT.get(args.model,(8192,))[0]
+    if args.cmd != "next":
+        args.baseline = plans.baseline_option(args.baseline)
+    if args.cmd=="run" and args.out and not args.prepare_only:
+        raise ValueError("--out is for off-card preparation. Use --prepare-only or remove --out")
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(args.out) if args.cmd=="plan" and args.out else Path(tmp) / "bundle"
+        sources = plans.prepare(args,folder)
+        if args.cmd != "plan":
+            (folder.parent / "review.json").write_text(json.dumps(sources))
+        reserve = "auto (up to 128 MiB, or what chaining needs where the engine does not plan for it)" if args.reserve_mib == "auto" else f"{args.reserve_mib} MiB"
+        print(f"{args.model.upper()} on {args.cards} card(s), {args.kv.upper()} KV, {args.context} context, extra HBM per card {reserve}.", flush=True)
+        if args.model == "qwen4":
+            print("Qwen4 runs the serving block verifier without a drafter. Defaults to 32 prompt tokens.")
+        for path in sorted(folder.glob("round-*/plan")):
+            lines = path.read_text().splitlines()
+            _, phase, prefix, rows, *_ = lines[0].split("\t")
+            label = "Next batch" if args.cmd == "next" else path.parent.name
+            samples = path.with_name("samples").read_text().strip()
+            print(f"{label}  {len(lines)} {phase} candidates  rows {rows}  prefix {prefix}  samples {samples}",flush=True)
+            control = path.with_name("baseline")
+            if control.is_file():
+                print(f"  Control as served: {plans.describe_control(control.read_text().strip())} (baseline given). Candidates inherit what they do not set.",flush=True)
+            elif args.model not in plans.DIRECT:
+                print("  Control: the engine's own program. Candidates inherit what they do not set.",flush=True)
+            if args.cmd == "plan":
+                if args.model in plans.DIRECT:
+                    print("  Native schedule replay. Compare final logits and elapsed forward time.")
+                elif phase=="prefill" and not control.is_file():
+                    width=min(1024,int(rows))
+                    print(f"  It uses {width}-row tiles with up to {min(args.cards,int(rows)//width)} in flight.")
+                print("  " + ", ".join(line.split("\t")[0] for line in lines))
+        if args.cmd == "plan":
+            print("Offline only. No card requested. Use run --prepare-only to check HBM and see the actual prompt length.")
+            return 0
+        return site(args,folder)
+
+
+if __name__ == "__main__":
+    try:
+        code = main()
+        sys.stdout.flush()
+        sys.exit(code)
+    except BrokenPipeError:
+        sys.stdout = None
+        sys.exit(0 if sys.argv[1] in ("plan", "init", "doctor", "kernels", "report") else 1)
+    except (ValueError, OSError, subprocess.CalledProcessError, IndexError, KeyError) as err:
+        print(f"Rapid stopped. {err}",file=sys.stderr)
+        sys.exit(2)

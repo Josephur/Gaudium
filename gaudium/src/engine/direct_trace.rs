@@ -374,6 +374,12 @@ impl Marked {
         self.call % 2 == 1 && traced()
     }
 
+    /// One drained submission with the ordinary completion checks, timed by queue markers.
+    pub(crate) fn run_checked(&mut self, s: &mut DagSession, name: &str, dag: &PreparedDag) -> Result<(), Error> {
+        let report = self.run_ops(s, name, &[], dag)?;
+        Ok(Whole::of(dag).check(0, &report)?)
+    }
+
     /// Runs `dag`, which leaves the same results as an ordinary run, and adds its times.
     pub(crate) fn run(&mut self, s: &mut DagSession, name: &str, dag: &PreparedDag) -> Result<(), Error> {
         self.run_ops(s, name, &[], dag).map(drop)
@@ -818,6 +824,9 @@ pub(crate) fn edges(b: &DagBinder<'_>, nodes: Vec<Node>, reuse: &[Span], marks: 
 pub(crate) fn edges_by(infer: impl Fn(Vec<Node>) -> Result<Vec<Node>, String>, nodes: Vec<Node>, marks: &[(usize, String)], what: &str) -> Result<Vec<Node>, Error> {
     let kept = nodes.clone();
     let error = match infer(nodes) {
+        #[cfg(feature = "rapid-family")]
+        Ok(nodes) => return Ok(super::rapid_family::trace_edges(nodes, what)?),
+        #[cfg(not(feature = "rapid-family"))]
         Ok(nodes) => return Ok(nodes),
         Err(e) => e,
     };

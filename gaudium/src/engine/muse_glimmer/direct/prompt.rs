@@ -355,7 +355,7 @@ fn select(
 
 // TODO(rusty-bends-overhaul): the rows `from..` are run once each, in order, and `drained` sees
 // every whole TILE; the drafter's context K/V follows each of the target's rows.
-fn pass(
+pub(super) fn pass(
     resident: &mut ResidentModel,
     p: &Prompt,
     from: usize,

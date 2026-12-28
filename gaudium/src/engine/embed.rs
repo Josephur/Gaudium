@@ -153,6 +153,16 @@ fn pack_scratch_layout(gb: &GraphBuilder) -> (BTreeMap<String, u64>, u64) {
 
 /// Validates that `spec` is runnable by [`Qwen3EmbedEngine`] (`Qwen3` family, `DH=128`, dense `g8q4`).
 pub fn validate_embed_spec(spec: &ModelSpec) -> Result<(), String> {
+    validate_encoder_geometry(spec)?;
+    if spec.fp8_weights {
+        return Err("embedding engine supports BF16 / GGUF-dequantized weights only".into());
+    }
+    Ok(())
+}
+
+/// The embedding and image paths use the same Qwen3-VL text geometry.
+/// Each backend resolves its own checkpoint precision.
+pub(super) fn validate_encoder_geometry(spec: &ModelSpec) -> Result<(), String> {
     if spec.family != ModelFamily::Qwen3 {
         return Err(format!(
             "embedding engine supports Qwen3 / Qwen3-VL dense models only, got {:?}",
@@ -167,9 +177,6 @@ pub fn validate_embed_spec(spec: &ModelSpec) -> Result<(), String> {
             "embedding engine currently requires g8q4 geometry (head_dim=128, n_heads=32, n_kv_heads=8), got head_dim={}, n_heads={}, n_kv_heads={}",
             spec.head_dim, spec.n_heads, spec.n_kv_heads
         ));
-    }
-    if spec.fp8_weights {
-        return Err("embedding engine supports BF16 / GGUF-dequantized weights only".into());
     }
     Ok(())
 }

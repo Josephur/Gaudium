@@ -64,6 +64,8 @@ pub mod spec;
 // The family on Direct-SCAL: layout, programs and runtime without Synapse graphs.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod direct;
+#[cfg(feature = "rapid-family")]
+pub(crate) use direct::runtime::rapid;
 // Image input: the image path (a tower or the unified embedder), its preprocessing, and the
 // hand-over of the soft tokens to the prefill.
 #[path = "gemma4_vision.rs"]

@@ -188,6 +188,13 @@ impl AppState {
                 break op;
             }
         };
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(images) = &self.images {
+            if images.unload().map_err(|e| self.record_teardown_failure(&e))? && self.card.is_none() {
+                card_queue::wait_device_free(&CardControl::from_env(), Duration::from_secs(15))
+                    .map_err(|e| self.record_teardown_failure(&e))?;
+            }
+        }
         let need_drop_prev;
         let load_stop;
         {
@@ -651,6 +658,8 @@ impl AppState {
     pub(super) fn give_back_unused_turn(&self) {
         let _op = self.card_op.lock().unwrap();
         let empty = self.slot.lock().unwrap().engine.is_none();
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let empty = empty && !self.images.as_ref().is_some_and(|i| i.resident());
         if let Some(cq) = self.card.as_ref().filter(|cq| empty && cq.state() == CsState::CsHeld) {
             cq.released_engine("the model switch did not load");
         }
@@ -674,7 +683,11 @@ impl AppState {
         let Some(reason) = why() else {
             return Ok(());
         };
-        let reason = reason.as_str();
+        self.park_locked(admin_parked, &reason, false)
+    }
+
+    // TODO(rusty-bends-overhaul): under card_op, a switch keeps the ticket only after the previous opener drained.
+    pub(super) fn park_locked(&self, admin_parked: bool, reason: &str, switching_to_image: bool) -> Result<(), String> {
         let mut s = self.held(&self.slot);
         if let Some(err) = s.teardown_failed.clone() {
             s.admin_parked = true;
@@ -692,6 +705,12 @@ impl AppState {
         s.idle_due = false;
         self.turn.clear();
         let mut had_engine = false;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(images) = self.images.as_ref().filter(|i| !switching_to_image && (i.resident() || i.closed())) {
+            drop(s);
+            had_engine = images.unload().map_err(|e| self.record_teardown_failure(&e))?;
+            s = self.held(&self.slot);
+        }
         if let Some(mut e) = s.engine.take() {
             had_engine = true;
             s.lifecycle = Lifecycle::Stopping;
@@ -728,7 +747,7 @@ impl AppState {
                 cq.set_parked(true);
             }
             // the lock goes back only once the device check passes (verified `cs_unlocks`)
-            if had_engine {
+            if had_engine && !switching_to_image {
                 cq.released_engine(reason);
             }
         }

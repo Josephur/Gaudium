@@ -1188,4 +1188,194 @@ mod cases {
     }
 
 
+
+    #[test]
+    fn media_lane_replies_survive_an_unread_backlog() {
+        let h = media_harness(4096, 16384, Some(audio_serve()));
+        let vs = crate::vision::test_util::qwen38_vision_spec();
+        let mut image = crate::vision::PreparedImage::sized((32, 32), 32, 32, &vs);
+        image.pixels = vec![0; image.n_patches() * image.row_len];
+        let clip = crate::audio::features(&[0.0; 1600]);
+        let expected = [
+            vec![(image.grid_h, image.grid_w, image.pixels.len())],
+            vec![(1, clip.tokens, clip.mel.len())],
+        ];
+        let replies = ["a".repeat(256), "b".repeat(256)];
+        for reply in &replies {
+            h.script(reply);
+        }
+        let job = |id, images, audio| LaneJob {
+            id,
+            prompt: vec![1, 2, 3],
+            params: GenParams { max_new: 256, ..Default::default() },
+            images,
+            audio,
+            cancel: Arc::new(AtomicBool::new(false)),
+            out: Box::new(|_| unreachable!()),
+        };
+        let jobs = vec![job(1, Some(vec![image]), None), job(2, None, Some(vec![clip]))];
+        let mut feed = join_lanes(&h.state, 0, jobs, None, &|| false).unwrap();
+        // After admission, leave both generations unread until their senders have finished.
+        await_recipe_case("lane session blocked on the reader", || h.state.lanes.sessions() == 0);
+        for (i, text) in replies.iter().enumerate() {
+            assert!(matches!(feed.recv(), Some((r, LaneOut::Started { .. })) if r == i));
+            let ids = h.state.models[0].tokenizer.encode(text, true);
+            assert_eq!(ids.len(), 256);
+            for &id in &ids {
+                assert!(matches!(feed.recv(), Some((r, LaneOut::Token(t))) if r == i && t == id));
+            }
+            let Some((r, LaneOut::Done(done))) = feed.recv() else { panic!("missing reply") };
+            assert_eq!(r, i);
+            assert_eq!(done.report.unwrap().generated_tokens, ids);
+            assert_eq!(done.vision.map(|v| v.images), (i == 0).then_some(1));
+        }
+        assert!(feed.recv().is_none());
+        assert_eq!(*h.images.lock().unwrap(), expected);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn qwen_image_switch_waits_for_the_last_chat_and_clears_resident_state() {
+        let h = harness();
+        let s = &h.state;
+        let _op = s.card_op.lock().unwrap();
+        s.slot.lock().unwrap().active_requests = 1;
+        assert!(s.park_locked(false, "switch", true).is_err());
+        assert!(s.slot.lock().unwrap().engine.is_some());
+        s.slot.lock().unwrap().active_requests = 0;
+        s.park_locked(false, "switch", true).unwrap();
+        let slot = s.slot.lock().unwrap();
+        assert!(slot.engine.is_none() && slot.prefix.is_none());
+        assert_eq!(slot.lifecycle, Lifecycle::Parked);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn qwen_image_rejects_decoder_and_multi_card_settings_before_loading() {
+        let mut cfg = harness().state.cfg.clone();
+        let id = String::from("image");
+        cfg.models = vec![ModelSpecEntry { id: id.clone(), dir: "missing".into() }];
+        for opts in [
+            ModelRunOptions { cards: Some("auto".into()), ..Default::default() },
+            ModelRunOptions { nemochonk_transport: Some(Default::default()), ..Default::default() },
+            ModelRunOptions { indexer_kv_dtype: Some(crate::verified::KvDtype::KvFp8), ..Default::default() },
+        ] {
+            cfg.per_model = vec![(id.clone(), opts)];
+            let error = images::Service::new(cfg.clone(), false).err().unwrap();
+            assert!(error.contains("supports only image precision and parallelism"), "{error}");
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn qwen_image_paired_http_admission_cancel_and_reuse() {
+        use crate::engine::fp8_graph::WeightPrecision::{Bf16, Fp8};
+        use crate::engine::qwen_image::host::{Event::*, Probe};
+        const PATH: &str = "/v1/images/generations";
+        let mut h = harness();
+        let mut cfg = h.state.cfg.clone();
+        cfg.kernels_dir = "flow".into();
+        cfg.parallel = 1;
+        cfg.models.clear();
+        cfg.per_model.clear();
+        for (id, precision) in [("base", Bf16), ("turbo", Fp8)] {
+            cfg.models.push(ModelSpecEntry {
+                id: id.into(),
+                dir: id.into(),
+            });
+            let mut opts = ModelRunOptions::default();
+            opts.parallel = Some(2);
+            opts.precision = Some(precision);
+            cfg.per_model.push((id.into(), opts));
+        }
+        let probe = Probe::default();
+        Arc::get_mut(&mut h.state).unwrap().images =
+            Some(images::Service::scripted(cfg, probe.clone()));
+        let images = h.state.images.as_ref().unwrap();
+        let read = |mut client: TcpStream, seed: u64, total: usize| {
+            let mut raw = vec![];
+            client.read_to_end(&mut raw).unwrap();
+            let (status, _, body) = split_response(&raw);
+            assert_eq!(status, 200, "{body}");
+            let steps = body
+                .lines()
+                .filter(|line| line.contains("image.progress"))
+                .collect::<Vec<_>>();
+            assert_eq!(steps.len(), total, "{body}");
+            for (i, line) in steps.iter().enumerate() {
+                assert!(line.contains(&format!(r#""step":{},"steps":{total}"#, i + 1)));
+            }
+            let payload = crate::base64::encode(&seed.to_le_bytes());
+            assert!(
+                body.contains(&format!(r#""b64_json":"{payload}""#)),
+                "{body}"
+            );
+            assert_eq!(body.matches("[DONE]").count(), 1);
+        };
+        for (id, precision, steps) in [("base", "bf16", [3, 5]), ("turbo", "fp8", [8, 8])] {
+            let (status, meta) = h.get(&format!("/v1/models/{id}"));
+            assert_eq!(status, 200);
+            for field in [
+                r#""pair_qkv":true"#,
+                r#""pair_mlp":true"#,
+                r#""parallel":2"#,
+            ] {
+                assert!(meta.contains(field), "{meta}");
+            }
+            assert!(meta.contains(&format!(r#""precision":"{precision}""#)));
+            let body = |i: usize, seed: u64, count: usize| {
+                let size = ["208x160", "336x208"][i];
+                let prompt = ["red", "a long blue ribbon"][i];
+                format!(
+                    r#"{{"model":"{id}","prompt":"{prompt}","seed":{seed},"size":"{size}","steps":{count},"stream":true}}"#
+                )
+            };
+            for interrupt in [true, false] {
+                probe.interrupt.store(interrupt, Ordering::Release);
+                let seed = if interrupt { 40 } else { 70 };
+                // Hold the real turn gate until both handlers join, independently
+                // of thread start time or the short collection window.
+                h.state.turns.set_gate(true);
+                let left = send_raw(&h.state, PATH, &body(0, seed, steps[0]));
+                await_recipe_case("first image ticket", || images.waiting(id) == 1);
+                let right = send_raw(&h.state, PATH, &body(1, seed + 1, steps[1]));
+                await_recipe_case("second image ticket", || images.waiting(id) == 2);
+                assert_eq!(h.post(PATH, &body(0, 99, 1)).0, 400);
+                assert_eq!(h.post(PATH, &body(0, 99, steps[0])).0, 503);
+                h.state.turns.set_gate(false);
+                let pair = |step| Pair(step, [130, 273], true, true);
+                if interrupt {
+                    await_recipe_case("second paired projection", || {
+                        probe.events.lock().unwrap().contains(&pair(1))
+                    });
+                    let slots = h.get("/slots").1;
+                    assert_eq!(slots.matches(r#""step":1,"#).count(), 2, "{slots}");
+                    drop(left);
+                } else {
+                    read(left, seed, steps[0]);
+                }
+                read(right, seed + 1, steps[1]);
+                await_recipe_case("release image slots", || images.slots() == "[]");
+                let trace = std::mem::take(&mut *probe.events.lock().unwrap());
+                let mut expected = vec![];
+                if interrupt {
+                    expected.push(Open(id.into()));
+                }
+                for step in 0..steps[1] {
+                    let both = step < if interrupt { 2 } else { steps[0] };
+                    if both {
+                        expected.push(pair(step));
+                    }
+                    let shared = both && !(interrupt && step == 1);
+                    if shared {
+                        expected.push(Lane(0, 0, step, true));
+                    }
+                    expected.push(Lane(1, usize::from(both), step, shared));
+                }
+                assert_eq!(trace, expected);
+                assert!(images.resident() && !images.closed());
+            }
+        }
+        assert!(images.unload().unwrap());
+    }
 }

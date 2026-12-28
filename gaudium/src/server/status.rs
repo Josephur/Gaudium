@@ -50,6 +50,8 @@ impl AppState {
                     idle_s,
                     ..IdleFacts::default()
                 };
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                let lifecycle_state = if self.images.as_ref().is_some_and(|i| i.resident()) { CsState::CsHeld } else { lifecycle_state };
                 idle_releases(lifecycle_state, &facts, &limits)
                     .then(|| "idle auto-release (will reload on next chat)".to_string())
             }
@@ -131,6 +133,12 @@ impl AppState {
             .as_ref()
             .and_then(|c| c.options_off(id))
             .map(<[_]>::to_vec)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn is_image_request(&self, body: &JsonValue) -> bool {
+        self.images.as_ref().is_some_and(|images| body.get("model").and_then(JsonValue::as_str)
+            .is_some_and(|id| images.ids().any(|i| i.eq_ignore_ascii_case(id))))
     }
 
     /// The model a chat request names: the resident one when it names none, the first one when
@@ -614,6 +622,10 @@ impl AppState {
         if let Some(live) = last_live {
             out.push_str(&format!(",\"live\":{live}"));
         }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(images) = &self.images {
+            out.push_str(&format!(",\"image_slots\":{}", images.slots()));
+        }
         out.push_str(&format!(",\"seq\":{}}}", self.hub.last_seq()));
         out
     }
@@ -621,6 +633,11 @@ impl AppState {
     /// The slots of the resident model: one per lane (`--parallel`), each with its state and its
     /// request, and what the model runs as.
     pub(super) fn slots_json(&self) -> String {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(images) = &self.images {
+            let slots = images.slots();
+            if slots != "[]" || images.resident() { return slots; }
+        }
         let (active, idx) = {
             let s = self.slot.lock().unwrap();
             (s.active_requests, s.resident_idx.unwrap_or(0))
@@ -1011,6 +1028,11 @@ impl AppState {
             (None, None) => "null".to_string(),
         };
         out.push_str(&format!(",\"cache_ram\":{cache_ram}"));
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(images) = self.images.as_ref().filter(|_| include_router) {
+            let data: Vec<_> = images.ids().filter_map(|id| images.entry(id)).collect();
+            out.push_str(&format!(",\"data\":[{}]", data.join(",")));
+        }
         if include_router && self.models.len() > 1 {
             out.push_str(",\"role\":\"router\",\"max_instances\":1,\"models_autoload\":true");
         }

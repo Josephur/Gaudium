@@ -1,0 +1,135 @@
+//! Scripted device boundary for the HTTP tests. No runtime or weight files.
+use super::*;
+use std::sync::Mutex;
+
+pub(crate) fn model(root: &Path, precision: WeightPrecision) -> Result<Model> {
+    use crate::vision::test_util::{qwen38_vision_spec, QWEN38_27B_CONFIG};
+    let mut text =
+        crate::model_spec::ModelSpec::from_config_json(QWEN38_27B_CONFIG).map_err(err)?;
+    text.stated_ctx = Some(262144);
+    let schedule = if root.ends_with("turbo") {
+        config::Schedule::Saved(vec![1., 0.97, 0.95, 0.92, 0.89, 0.84, 0.70, 0.41])
+    } else {
+        config::Schedule::Dynamic {
+            base: 0.5,
+            slope: 0.00005,
+            terminal: 0.02,
+        }
+    };
+    Ok(Model {
+        lanes: 1,
+        pair_qkv: false,
+        pair_mlp: false,
+        root: root.into(),
+        config: Config {
+            text,
+            vision: qwen38_vision_spec(),
+            layers: 32,
+            mean: vec![0.; Z],
+            std: vec![1.; Z],
+            schedule,
+        },
+        weights: Weights::empty(precision),
+        tokenizer: crate::tokenizer::test_tokenizer(&[
+            ("<|im_start|>", true),
+            ("<|im_end|>", true),
+        ]),
+    })
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Event {
+    Open(String),
+    Pair(usize, [usize; 2], bool, bool),
+    Lane(usize, usize, usize, bool),
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Probe {
+    pub events: Arc<Mutex<Vec<Event>>>,
+    pub interrupt: Arc<AtomicBool>,
+}
+
+impl Probe {
+    pub fn batch(&self, model: &Model, jobs: Vec<ImageJob>) -> Result<()> {
+        let mut device = Script {
+            model,
+            probe: self,
+            sigmas: vec![],
+        };
+        model.dispatch_batch(
+            &crate::live_report::LiveReporter::disabled(),
+            &mut device,
+            jobs,
+        )
+    }
+}
+
+struct Script<'a> {
+    model: &'a Model,
+    probe: &'a Probe,
+    sigmas: Vec<f32>,
+}
+
+impl BatchOps for Script<'_> {
+    fn start_lane(&mut self, _: usize, _: &ImageJob) -> Result<()> {
+        Ok(())
+    }
+
+    fn batch_time(&mut self, sigmas: &[f32]) -> Result<()> {
+        self.sigmas = sigmas.to_vec();
+        Ok(())
+    }
+
+    fn pair_step(
+        &mut self,
+        step: usize,
+        pair: [(usize, usize); 2],
+        jobs: &[Option<ImageJob>],
+    ) -> Result<[Option<Observation>; 2]> {
+        let members = pair.map(|(i, _)| jobs[i].as_ref().unwrap());
+        let n = members.map(|j| j.request.tokens());
+        let past = members.map(|j| j.prepared.prompt.ids.len());
+        let (bases, mlp) = self.model.paired_layer(n, past);
+        self.probe
+            .events
+            .lock()
+            .unwrap()
+            .push(Event::Pair(step, n, bases.is_some(), mlp));
+        if step == 1 && self.probe.interrupt.swap(false, Ordering::AcqRel) {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let cancelled = pair_cancel(members[0], members[1]);
+            while !cancelled() {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "missing HTTP cancellation"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            return Err("image request cancelled".into());
+        }
+        Ok([None, None])
+    }
+
+    fn denoise_lane(
+        &mut self,
+        i: usize,
+        row: usize,
+        step: usize,
+        job: &ImageJob,
+        paired: Step,
+    ) -> Result<Option<Observation>> {
+        assert_eq!(self.sigmas[row], job.prepared.sigmas[step]);
+        self.probe.events.lock().unwrap().push(Event::Lane(
+            i,
+            row,
+            step,
+            matches!(paired, Step::Paired(_)),
+        ));
+        Ok(None)
+    }
+
+    fn finish_lane(&mut self, _: usize, job: &ImageJob) -> Result<Vec<u8>> {
+        Ok(job.request.seed.to_le_bytes().to_vec())
+    }
+}

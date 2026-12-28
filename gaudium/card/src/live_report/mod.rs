@@ -152,11 +152,11 @@ mod writer;
 #[cfg(test)]
 mod tests;
 
-pub use lock::card_lock_refusal;
+pub use lock::{card_lock_refusal, lock_refusal_in};
 pub use request::ProfileHandle;
 
 #[cfg(test)]
-use lock::{card_lock_dir_in, card_lock_refusal_in, live_dir_from_env, live_dir_in, lock_refusal_in};
+use lock::{card_lock_dir_in, card_lock_refusal_in, live_dir_from_env, live_dir_in};
 #[cfg(test)]
 use state::PREFILL_KEY_BIT;
 #[cfg(test)]

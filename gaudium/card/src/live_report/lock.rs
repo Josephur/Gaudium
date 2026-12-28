@@ -170,7 +170,7 @@ pub(super) fn card_lock_refusal_in(get: &dyn Fn(&str) -> Option<OsString>) -> Op
     lock_refusal_in(&dir, owner_in(get).as_deref())
 }
 
-pub(super) fn lock_refusal_in(dir: &Path, owner: Option<&str>) -> Option<String> {
+pub fn lock_refusal_in(dir: &Path, owner: Option<&str>) -> Option<String> {
     let rec = read_holder(&dir.join("holder"));
     let (exists, mine, stuck) = holder_facts(&rec, owner);
     if crate::verified::live_lock_may_open(exists, mine, stuck) {

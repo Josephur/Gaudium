@@ -348,6 +348,8 @@ pub mod spec;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod direct;
+#[cfg(all(feature = "rapid-family", target_os = "linux", target_arch = "x86_64"))]
+pub(crate) use direct::rapid;
 // [moe hook] routed-form prefill: the routed-experts recipe of a tile
 #[path = "moe_rt.rs"]
 mod moe_rt;

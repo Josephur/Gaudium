@@ -5,7 +5,7 @@
 //!   (`AGENTS.md §6.3`), pre-open admission & fail-closed refusal (`AGENTS.md §3b`), and
 //!   3-port striped `g2cf_proto::network::wqe` encoding.
 //! - [`live`] (Linux x86_64): opt-in single-process live [`ScaleUpRdmaOps`] backend wired to
-//!   `G2CFirm-SDK@52f10b88`'s `ExchangeSession` (`send_recv` / `send_recv_matrix` up to 16 MiB,
+//!   `G2CFirm-SDK@07f01384`'s `ExchangeSession` (`send_recv` / `send_recv_matrix` up to 16 MiB,
 //!   `ExchangeWaiter::ComputeEdma(0)`, and `ExchangeRunReport` telemetry).
 //! - `mock` (`#[cfg(test)]`): deterministic 4-card HLS2 direct-HBM WQE/CQE fabric simulator.
 

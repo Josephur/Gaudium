@@ -211,6 +211,15 @@ pub(in crate::server) fn handle_model_load(state: &AppState, req: &HttpRequest, 
     let body_str = String::from_utf8_lossy(&req.body);
     let val = json::parse_json(&body_str).unwrap_or(JsonValue::Null);
     let model = val.get("model").and_then(|v| v.as_str());
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let (Some(images), Some(id)) = (&state.images, model) {
+        if load && images.contains(id) {
+            return images.preload(Some(state), id, stream);
+        }
+        if load && state.model_named(id).is_none() {
+            return write_error(stream, 400, "invalid_request_error", "unknown model");
+        }
+    }
     let idx = state.find_model(model);
     if load {
         match state.switch_to(idx) {

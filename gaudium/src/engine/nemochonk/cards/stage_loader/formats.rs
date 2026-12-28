@@ -538,7 +538,12 @@ impl StageFormats {
     /// The measured layouts use native routed experts. The same geometry check as the
     /// drafter keeps other dimensions on their original path.
     pub(crate) fn native_layout(spec: &NemoChonkSpec, cards: usize, lanes: u64) -> bool {
-        cards == 1 && lanes == 1
+        cards == 1 && Self::schedule_layout(spec, cards, lanes)
+    }
+
+    // TODO(rusty-bends-overhaul): schedule eligibility must never select a different precision.
+    pub(crate) fn schedule_layout(spec: &NemoChonkSpec, cards: usize, lanes: u64) -> bool {
+        matches!(cards, 1 | 4) && lanes == 1
             && spec.blocks.iter().any(|b| matches!(b.ffn, Some(FfnSpec::ShortcutMoe(_))))
             && Self::check_v2_geometry(spec).is_ok()
     }

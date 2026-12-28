@@ -164,7 +164,10 @@ fn joint(b: &DagBinder<'_>, parts: [&Section; 2], lib: &Ready<'_>) -> Result<Vec
     if nodes.len() != edges.len() || nodes.iter().zip(&edges).any(|(n, e)| n.after != *e) {
         return Err("paired 512-row tiles share a view".into());
     }
-    list::schedule(b, nodes, &time)
+    let nodes = list::schedule(b, nodes, &time)?;
+    #[cfg(feature = "rapid-family")]
+    let nodes = crate::engine::rapid_family::record(nodes, || crate::engine::rapid_family::Mode::Reusing(vec![]));
+    Ok(nodes)
 }
 
 /// `GAUDIUM_DIRECT_PAIR512_ORDER=list` list schedules the calls of both
@@ -215,7 +218,10 @@ fn joint_queues(b: &DagBinder<'_>, parts: [&Section; 2], lib: &Ready<'_>) -> Res
     };
     let streams = [build(parts[0])?, build(parts[1])?];
     let score_fn: Option<&dyn Fn(&Operation, u32) -> u32> = scored_merge().then_some(&scored);
-    list::merge_pair(b, streams, &[], score_fn)
+    let nodes = list::merge_pair(b, streams, &[], score_fn)?;
+    #[cfg(feature = "rapid-family")]
+    let nodes = crate::engine::rapid_family::record(nodes, || crate::engine::rapid_family::Mode::Reusing(vec![]));
+    Ok(nodes)
 }
 
 impl Stage {
@@ -251,6 +257,8 @@ impl Stage {
                 };
                 match prepared {
                     Ok(p) => {
+                        #[cfg(feature = "rapid-family")]
+                        crate::engine::rapid_family::remember(&p);
                         s.verify_program(&p)?;
                         Ok(vec![Step::Run(Compiled {
                             program: p,

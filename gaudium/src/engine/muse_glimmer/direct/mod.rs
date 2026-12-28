@@ -13,6 +13,8 @@ mod layout;
 mod product;
 mod prompt;
 mod rotate;
+#[cfg(feature = "rapid-family")]
+pub(crate) mod rapid;
 mod runtime;
 mod sample;
 mod spec;

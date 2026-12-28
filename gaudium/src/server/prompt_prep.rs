@@ -741,6 +741,10 @@ pub(super) fn run_chat(
 ) {
     let t_arrival = Instant::now();
     let begun = rounds.as_deref().and_then(|r| r.sink.clone());
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if state.is_image_request(val) {
+        return refuse(api, stream, begun.as_ref(), 400, "invalid_request_error", "use the image endpoint for this model");
+    }
     let idx = state.find_model(val.get("model").and_then(|v| v.as_str()));
     let m = &state.models[idx];
     if m.is_embedding {

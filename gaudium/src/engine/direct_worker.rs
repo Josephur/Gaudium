@@ -108,6 +108,7 @@ fn settings(mut command: Command, profile: Option<&Path>) -> Command {
         "GAUDIUM_DIRECT_DIAGONAL",
         // Each 512-row attention group job starts with scores the previous job computed (default on).
         "GAUDIUM_DIRECT_QK_AHEAD",
+        "GAUDIUM_DIRECT_BF16_TAILS",
         // Pass the same opt-in to the Direct verifier that built the parent plan.
         crate::engine::qwen4::direct::PREFILL_COMMIT_ENV,
         // Unused host prompt-cache budget passed to Direct workers.

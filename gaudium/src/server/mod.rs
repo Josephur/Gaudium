@@ -78,6 +78,8 @@ mod completion;
 mod conn;
 mod ctx_budget;
 mod embeddings;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod images;
 pub mod fault_exit;
 pub mod file_store;
 mod files;
@@ -181,37 +183,60 @@ use state::sampler_defaults_from_generation_config;
 #[cfg(test)]
 use turn_queue::{next_turn, next_turn_with_hold, TurnWaiter};
 
-/// `loopback`: the client connected over this machine's loopback interface.
-fn handle_request(state: Arc<AppState>, mut stream: Conn, loopback: bool) {
+fn observation_page(state: Option<&AppState>, req: &HttpRequest, stream: &mut Conn) {
+    let param = |key: &str| req.query.get(key).map(String::as_str);
+    match crate::observatory::snapshot(
+        param("since"), param("limit"), param("stream"),
+        param("view"), param("layer"), param("run"),
+    ) {
+        Ok(mut json) => {
+            if let Some(prefix) = state.and_then(|s| s.prefix_status(None)) {
+                json.pop();
+                json.push_str(&format!(",\"prefix_cache\":{prefix}}}"));
+            }
+            write_json(stream, 200, &json);
+        }
+        Err(msg) => write_error(stream, 400, "invalid_request_error", msg),
+    }
+}
+
+/// Read the bounded request and apply the listener policy before route authorization.
+fn incoming(cfg: &ServerConfig, tls: bool, stream: &mut Conn, loopback: bool) -> Option<HttpRequest> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let req = match read_http_request(&mut stream, state.cfg.http_head) {
+    let req = match read_http_request(stream, cfg.http_head) {
         Ok(Some(r)) => r,
-        Ok(None) => return,
+        Ok(None) => return None,
         Err(e) => {
-            write_error(&mut stream, e.status, "invalid_request_error", &e.msg);
-            drain_refused(&mut stream);
-            return;
+            write_error(stream, e.status, "invalid_request_error", &e.msg);
+            drain_refused(stream);
+            return None;
         }
     };
     let _ = stream.set_read_timeout(None);
-    // (an event stream has no end of its own)
-    let endless = req.method == "GET" && matches!(req.path.as_str(), "/gaudium/events" | "/models/sse" | "/cors-proxy");
-    let _answering = (!endless).then(|| state.fault_exit.answering());
-
     if !crate::core::listener::request_served(
         stream.protocol(),
-        state.tls.is_some(),
-        state.cfg.tls_http,
+        tls,
+        cfg.tls_http,
         loopback,
     ) {
-        write_https_redirect(&mut stream, &req);
-        return;
+        write_https_redirect(stream, &req);
+        return None;
     }
 
     if req.method == "OPTIONS" {
-        write_response(&mut stream, 204, "No Content", "text/plain", &[]);
-        return;
+        write_response(stream, 204, "No Content", "text/plain", &[]);
+        return None;
     }
+
+    Some(req)
+}
+
+/// `loopback`: the client connected over this machine's loopback interface.
+fn handle_request(state: Arc<AppState>, mut stream: Conn, loopback: bool) {
+    let Some(req) = incoming(&state.cfg, state.tls.is_some(), &mut stream, loopback) else { return };
+    // (an event stream has no end of its own)
+    let endless = req.method == "GET" && matches!(req.path.as_str(), "/gaudium/events" | "/models/sse" | "/cors-proxy");
+    let _answering = (!endless).then(|| state.fault_exit.answering());
 
     // Which routes need the API key: the route table (`routes.rs`) and the verified gate
     // (`verified/route_auth.bend`). Closed by default: a route the table does not list needs it.
@@ -248,6 +273,10 @@ fn handle_request(state: Arc<AppState>, mut stream: Conn, loopback: bool) {
         }
         ("GET", "/props") => {
             let model_q = req.query.get("model").map(|s| s.as_str());
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if let Some(entry) = model_q.and_then(|id| state.images.as_ref()?.entry(id)) {
+                return write_json(&mut stream, 200, &entry);
+            }
             let idx = state.find_model(model_q);
             let json = state.props_json(idx, model_q.is_none());
             write_json(&mut stream, 200, &json);
@@ -258,6 +287,10 @@ fn handle_request(state: Arc<AppState>, mut stream: Conn, loopback: bool) {
         },
         ("GET", p) if p.starts_with("/v1/models/") => {
             let id = &p["/v1/models/".len()..];
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if let Some(entry) = state.images.as_ref().and_then(|images| images.entry(id)) {
+                return write_json(&mut stream, 200, &entry);
+            }
             match state.model_named(id) {
                 Some(idx) => write_json(&mut stream, 200, &state.model_entry_json(idx)),
                 None => api_of(&req).error(
@@ -294,22 +327,7 @@ fn handle_request(state: Arc<AppState>, mut stream: Conn, loopback: bool) {
         ("GET", "/gaudium/dfusion") => fusion::handle(&state, &req, loopback, &mut stream),
         ("POST", "/gaudium/dfusion") => fusion::handle(&state, &req, loopback, &mut stream),
         ("POST", "/gaudium/patch") => handle_patch_control(&state, &req, &mut stream),
-        ("GET", "/gaudium/observatory") => {
-            let param = |key: &str| req.query.get(key).map(String::as_str);
-            match crate::observatory::snapshot(
-                param("since"), param("limit"), param("stream"),
-                param("view"), param("layer"), param("run"),
-            ) {
-                Ok(mut json) => {
-                    if let Some(prefix) = state.prefix_status(None) {
-                        json.pop();
-                        json.push_str(&format!(",\"prefix_cache\":{prefix}}}"));
-                    }
-                    write_json(&mut stream, 200, &json);
-                }
-                Err(msg) => write_error(&mut stream, 400, "invalid_request_error", msg),
-            }
-        }
+        ("GET", "/gaudium/observatory") => observation_page(Some(&state), &req, &mut stream),
         ("GET", "/gaudium/waterfall") => {
             let since = req.query.get("since").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
             let w = crate::synapse::waterfall::snapshot(since);
@@ -341,6 +359,13 @@ fn handle_request(state: Arc<AppState>, mut stream: Conn, loopback: bool) {
         ("POST", "/v1/chat/completions/control") => handle_chat_control(&state, &req, &mut stream),
         ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") => {
             handle_chat_completions(&state, &req, &mut stream);
+        }
+        ("POST", "/v1/images/generations") | ("POST", "/v1/images/edits") => {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if let Some(images) = &state.images {
+                return images.render(Some(&state), &req, &mut stream);
+            }
+            write_error(&mut stream, 404, "not_found_error", "this server has no image generator");
         }
         ("POST", "/v1/embeddings") | ("POST", "/embeddings") => {
             embeddings::handle_embeddings(&state, &req, &mut stream);

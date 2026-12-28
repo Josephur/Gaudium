@@ -1499,7 +1499,13 @@ impl Section {
     fn ordered(&self, b: &impl Bind) -> Result<Vec<Node>> {
         let nodes = self.gated(b)?;
         let nodes = if self.list { list::schedule(b, nodes, &self.gated_times()?)? } else { nodes };
-        Ok(crate::engine::direct_trace::thin(nodes, crate::engine::direct_trace::skip()?))
+        let nodes = crate::engine::direct_trace::thin(nodes, crate::engine::direct_trace::skip()?);
+        #[cfg(feature = "rapid-family")]
+        let nodes = crate::engine::rapid_family::record(nodes, || {
+            use crate::engine::rapid_family::Mode;
+            if self.routed() > 0 { Mode::Tiled } else { Mode::Reusing(self.reuse.clone()) }
+        });
+        Ok(nodes)
     }
     fn prepare(&self, s: &mut DagSession, lib: &Ready<'_>) -> Result<PreparedDag> {
         // TODO(rusty-bends-overhaul): a program that routes experts rewrites no scratch, and none of
@@ -1531,6 +1537,8 @@ impl Section {
         }
     }
     fn compiled(&self, s: &mut DagSession, prog: PreparedDag, lib: &Ready<'_>) -> Result<Compiled> {
+        #[cfg(feature = "rapid-family")]
+        crate::engine::rapid_family::remember(&prog);
         let routes = s.has_compact_mme();
         s.verify_program(&prog)?;
         let windows = prog.window_increments();

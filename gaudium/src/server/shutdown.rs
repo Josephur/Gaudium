@@ -83,12 +83,16 @@ pub(super) fn accept_requests(state: &Arc<AppState>, listener: &TcpListener) {
 }
 
 pub(super) fn accept_while(state: &Arc<AppState>, listener: &TcpListener, on: impl Fn() -> bool) {
+    accept_connections(state, listener, on, handle_connection)
+}
+
+pub(super) fn accept_connections<S: Send + Sync + 'static>(state: &Arc<S>, listener: &TcpListener, on: impl Fn() -> bool, handle: fn(Arc<S>, TcpStream)) {
     while on() {
         match listener.accept() {
             Ok((stream, _)) => {
                 let _ = stream.set_nonblocking(false);
                 let st = Arc::clone(state);
-                thread::spawn(move || handle_connection(st, stream));
+                thread::spawn(move || handle(st, stream));
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 // Remove the observatory watch marker once nobody has polled for ~10 s.
@@ -119,6 +123,8 @@ pub(super) fn run_server_with(cfg: ServerConfig, comparison: Option<direct::Comp
     if cfg.models.is_empty() {
         return Err("at least one --model <dir> is required for --serve".into());
     }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let (cfg, images) = images::split(cfg)?;
     check_draft_k_target(&cfg)?;
     check_draft_format(&cfg)?;
     check_second_drafter(&cfg)?;
@@ -484,6 +490,8 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     let dfusion = fusion::open(&cfg, &models, comparison.as_ref(), &refused)?;
     registry::commit()?;
     let state = Arc::new(AppState {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        images,
         dfusion,
         comparison,
         cfg: cfg.clone(),

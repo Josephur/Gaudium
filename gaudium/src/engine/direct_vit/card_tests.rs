@@ -131,7 +131,7 @@ fn card_times_of_the_parts_of_a_layer() {
                 ("weights x values", Box::new(|_, g| {
                     blocks(&mut |slot, rows, at, h| {
                         let (w, v, o) = (rows_of(l.weights[slot], n, 2, 0, rows)?, rows_of(l.heads[2], LANES, 2, h * n, n)?, rows_of(l.mixed, LANES, 4, h * n + at, rows)?);
-                        weigh(g, &t, rows, w, v, o)?;
+                        tower_tiles(&t, l).weigh(g, rows, w, v, o)?;
                         Ok(())
                     })
                 })),

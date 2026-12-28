@@ -837,6 +837,53 @@ fn crc32(mut crc: u32, data: &[u8]) -> u32 {
     crc
 }
 
+/// A file made of the given chunks, each with a correct CRC.
+fn file_of(chunks: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
+    let mut out = SIGNATURE.to_vec();
+    for (kind, data) in chunks {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&(!crc32(crc32(!0, kind), data)).to_be_bytes());
+    }
+    out
+}
+
+/// `raw` as a zlib stream of stored blocks.
+fn zlib_stored(raw: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x78, 0x01];
+    let mut blocks = raw.chunks(65535).peekable();
+    if blocks.peek().is_none() {
+        out.extend_from_slice(&[1, 0, 0, 0xff, 0xff]);
+    }
+    while let Some(block) = blocks.next() {
+        out.push(u8::from(blocks.peek().is_none()));
+        out.extend_from_slice(&(block.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(!(block.len() as u16)).to_le_bytes());
+        out.extend_from_slice(block);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in raw {
+        a = (a + u32::from(byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    out.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    out
+}
+
+/// A file with the given header fields and filtered image data.
+pub fn png_of(width: u32, height: u32, depth: u8, color: u8, interlace: u8, raw: &[u8]) -> Vec<u8> {
+    let mut header = Vec::new();
+    header.extend_from_slice(&width.to_be_bytes());
+    header.extend_from_slice(&height.to_be_bytes());
+    header.extend_from_slice(&[depth, color, 0, 0, interlace]);
+    file_of(&[
+        (*b"IHDR", header),
+        (*b"IDAT", zlib_stored(raw)),
+        (*b"IEND", Vec::new()),
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -937,58 +984,11 @@ mod tests {
         out
     }
 
-    /// A file made of the given chunks, each with a correct CRC.
-    fn file_of(chunks: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
-        let mut out = SIGNATURE.to_vec();
-        for (kind, data) in chunks {
-            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-            out.extend_from_slice(kind);
-            out.extend_from_slice(data);
-            out.extend_from_slice(&(!crc32(crc32(!0, kind), data)).to_be_bytes());
-        }
-        out
-    }
-
     /// A fixture with its chunk list edited and every CRC made right again.
     fn edited(name: &str, edit: impl FnOnce(&mut Vec<([u8; 4], Vec<u8>)>)) -> Vec<u8> {
         let mut chunks = chunks_of(fixture(name));
         edit(&mut chunks);
         file_of(&chunks)
-    }
-
-    /// `raw` as a zlib stream of stored blocks.
-    fn zlib_stored(raw: &[u8]) -> Vec<u8> {
-        let mut out = vec![0x78, 0x01];
-        let mut blocks = raw.chunks(65535).peekable();
-        if blocks.peek().is_none() {
-            out.extend_from_slice(&[1, 0, 0, 0xff, 0xff]);
-        }
-        while let Some(block) = blocks.next() {
-            out.push(u8::from(blocks.peek().is_none()));
-            out.extend_from_slice(&(block.len() as u16).to_le_bytes());
-            out.extend_from_slice(&(!(block.len() as u16)).to_le_bytes());
-            out.extend_from_slice(block);
-        }
-        let (mut a, mut b) = (1u32, 0u32);
-        for &byte in raw {
-            a = (a + u32::from(byte)) % 65521;
-            b = (b + a) % 65521;
-        }
-        out.extend_from_slice(&((b << 16) | a).to_be_bytes());
-        out
-    }
-
-    /// A file with the given header fields and filtered image data.
-    fn png_of(width: u32, height: u32, depth: u8, color: u8, interlace: u8, raw: &[u8]) -> Vec<u8> {
-        let mut header = Vec::new();
-        header.extend_from_slice(&width.to_be_bytes());
-        header.extend_from_slice(&height.to_be_bytes());
-        header.extend_from_slice(&[depth, color, 0, 0, interlace]);
-        file_of(&[
-            (*b"IHDR", header),
-            (*b"IDAT", zlib_stored(raw)),
-            (*b"IEND", Vec::new()),
-        ])
     }
 
     #[test]

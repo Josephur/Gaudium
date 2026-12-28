@@ -48,6 +48,8 @@ fn part(s: Span, at: u64, bytes: u64) -> Result<Span> {
 /// The operations of one program in issue order, with the edges each needs.
 #[derive(Default)]
 pub(crate) struct Prog {
+    #[cfg(feature = "rapid-family")]
+    pub(super) rapid_step: bool,
     ops: Vec<Operation>,
     /// The bytes each operation reads and writes.
     bytes: Vec<Access>,
@@ -179,7 +181,7 @@ impl Prog {
             Bind::Card(b) => b.with_tiled_reuse(n, reuse).map_err(|e| e.to_string()),
             Bind::Host(data) => Dag::with_tiled_reuse(n, data, reuse).map_err(|e| e.to_string()),
         };
-        let Self { ops, bytes, marks, mut time, second, control } = self;
+        let Self { ops, bytes, marks, mut time, second, control, .. } = self;
         let after = predecessors(&bytes, &control).map_err(|e| format!("{what}: {e}"))?;
         let mut nodes: Vec<Node> = ops.into_iter().zip(after).map(|(op, after)| Node { op, after }).collect();
         let Some(at) = second else {

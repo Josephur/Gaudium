@@ -1,4 +1,4 @@
-//! Live opt-in Gaudi 2 scale-up RoCEv2 (`ExchangeSession`) backend on `G2CFirm-SDK@52f10b88`.
+//! Live opt-in Gaudi 2 scale-up RoCEv2 (`ExchangeSession`) backend on `G2CFirm-SDK@07f01384`.
 //!
 //! Wires Gaudium's [`ScaleUpRdmaOps`] / [`ScaleUpRoceTransport`] directly onto
 //! `g2cf_exec::runtime::collective::ExchangeSession` (`PRs #181-#184`: `send_recv` /
@@ -7,7 +7,7 @@
 //! steady-state `-67%` BAR0 audit trim) while preserving every fail-closed pre-open and
 //! teardown invariant (`AGENTS.md §3b`, `§6.3`, `§6.6`).
 //!
-//! # Single-process vs multi-process ownership boundary (`G2CFirm-SDK@52f10b88`)
+//! # Single-process vs multi-process ownership boundary (`G2CFirm-SDK@07f01384`)
 //!
 //! `g2cf_exec::runtime::collective::ExchangeSession` requires **one OS process and one owner
 //! thread** holding all participating `N` (`2..=8`) `DagSession` handles simultaneously
@@ -59,7 +59,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Pinned immutable `G2CFirm-SDK` revision linked by this live backend.
-pub const LIVE_SDK_REV: &str = "52f10b8844c71f9adf9b94407d96aac0e4b5371b";
+pub const LIVE_SDK_REV: &str = "07f01384ec98721469a69234958bf10853327bb0";
 /// Maximum per-peer payload bytes supported in a single `ExchangeStepSpec` (`16 MiB`).
 /// Covers Flash-422B decode borders (`10-40 KiB`) and single-stream `T=1,024` prefill (`10.0 MiB`).
 pub const MAX_LIVE_EXCHANGE_BYTES: u64 = MAX_EXCHANGE_BYTES as u64;
@@ -258,7 +258,7 @@ pub struct BorderTransfer {
 }
 
 /// Validates a [`CardSpan`] against Gaudium's proved HBM bounds (`CardSpan::checked_hbm` ->
-/// `gaudium_base::rattle_bounds::checked_hbm`), `G2CFirm-SDK@52f10b8`'s `16 MiB`
+/// `gaudium_base::rattle_bounds::checked_hbm`), `G2CFirm-SDK@07f0138`'s `16 MiB`
 /// [`MAX_LIVE_EXCHANGE_BYTES`] cap, 16-byte NIC WTD alignment (`safe_hbm_pool`), and containment
 /// inside `owner_mem.hbm` (excluding the 1 MiB prefix and dummy spans).
 // TODO(rusty-bends-overhaul): every wire span lies strictly inside the card's 32-bit-leased
@@ -523,7 +523,7 @@ pub fn build_pure_exchange_graphs<'a>(
     Ok(graphs)
 }
 
-/// Aggregated telemetry from [`ExchangeRunReport`]s returned by `G2CFirm-SDK@52f10b88`.
+/// Aggregated telemetry from [`ExchangeRunReport`]s returned by `G2CFirm-SDK@07f01384`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LiveExchangeTelemetry {
     pub runs: u64,

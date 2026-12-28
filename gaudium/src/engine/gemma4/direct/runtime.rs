@@ -328,14 +328,24 @@ fn prepare(s: &mut DagSession, e: &Emit<'_>, what: &str, f: impl FnOnce(&mut Pro
 /// [`prepare`], and the name of each operation into `labels` when given.
 fn prepare_named(s: &mut DagSession, e: &Emit<'_>, what: &str, f: impl FnOnce(&mut Prog, Bind<'_, '_>) -> Result<()>, labels: Option<&mut Vec<String>>) -> Result<PreparedDag> {
     let reuse = e.reuse();
-    s.prepare_tiled_windows_reusing(&reuse, |b| {
+    #[cfg(feature = "rapid-family")]
+    let mark = crate::engine::rapid_family::checkpoint();
+    let result = s.prepare_tiled_windows_reusing(&reuse, |b| {
         let mut p = Prog::default();
         f(&mut p, Bind::Card(b))?;
         if let Some(l) = labels {
             *l = p.labels();
         }
-        p.finish(Bind::Card(b), &reuse, what)
-    })
+        #[cfg(feature = "rapid-family")]
+        let step = p.rapid_step;
+        let nodes = p.finish(Bind::Card(b), &reuse, what)?;
+        #[cfg(feature = "rapid-family")]
+        let nodes = crate::engine::rapid_family::eager(nodes, step)?;
+        Ok(nodes)
+    });
+    #[cfg(feature = "rapid-family")]
+    crate::engine::rapid_family::prepared(mark, result.as_ref().ok().map(|d| d.command_span().address()));
+    result
 }
 
 /// Emits one program.
@@ -812,6 +822,12 @@ fn state_start(l: &Layout) -> Result<u64> {
     l.kv.iter().flatten().map(|kv| kv.k.address().min(kv.v.address())).min().ok_or_else(|| "a layout without caches".into())
 }
 
+// TODO(rusty-bends-overhaul): clearing a request starts after weights and RoPE and ends within this layout.
+fn state_span(layout: &Layout, hbm: Span) -> Result<Span> {
+    let from = state_start(layout)?;
+    Ok(hbm.subspan(from - layout.base, layout.end - from)?)
+}
+
 /// A resident Gemma 4 load.
 pub(crate) struct Resident {
     pub(super) session: DagSession,
@@ -902,6 +918,16 @@ impl Resident {
         let h6_bytes = load_h6(h6)?;
         let coeffs = Coefficients::verify(H6_VERSION, &h6_bytes)?;
         let texts = TableTexts::load(&KERNELS, kernels_dir)?;
+        Self::open_with_texts(spec, d, model_dir, files, kernels_dir, coeffs, ctx, beside, live, lease, &texts,
+            #[cfg(feature = "rapid-family")]
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_with_texts<'k>(spec: &ModelSpec, d: &G4Dims, model_dir: &Path, files: &WeightFiles, kernels_dir: &Path, coeffs: Coefficients<'_>, ctx: u32, beside: Beside<'_>, live: &LiveReporter, lease: &Lease, texts: &'k TableTexts,
+        #[cfg(feature = "rapid-family")] retain: Option<&mut Option<(Kernels<'k>, ResidentBuffer)>>,
+    ) -> Result<Self> {
         let store = &files.model;
         let Beside { bytes: beside, tapping, images, tower, hearing, draft, fp8, suppress, steer, lanes } = beside;
         let steer_text = steer
@@ -1040,8 +1066,7 @@ impl Resident {
             }
             live.set_phase("loading", "clearing Gemma 4 Direct caches");
             let sram = session.alloc_sram_aligned(ZERO_TILE, 128)?;
-            let from = state_start(&layout)?;
-            let state = hbm.span().subspan(from - layout.base, layout.end - from)?;
+            let state = state_span(&layout, hbm.span())?;
             lease.before_program()?;
             zero_spans(&mut session, sram, std::iter::once(state).chain(lanes.as_ref().map(|l| l.0.span())))?;
             let steer_rt = match (steer, layout.steer) {
@@ -1059,6 +1084,10 @@ impl Resident {
                 state.bytes(),
                 t0.elapsed().as_secs_f64()
             );
+            #[cfg(feature = "rapid-family")]
+            if let Some(out) = retain {
+                *out = Some((kernels, sram));
+            }
             Ok((hbm, layout, lanes, stage, (progs, lister), pages, taps, steer_rt, vit, hearing))
         })();
         match opened {
@@ -1430,6 +1459,8 @@ impl Resident {
         if let Some((slot, _)) = readout {
             seq.extend(pr.finish(slot, short, last as u32)?);
         }
+        #[cfg(feature = "rapid-family")]
+        if crate::engine::rapid_family::rows() > 1 { crate::engine::rapid_family::submitted(&seq); }
         crate::engine::direct_trace::run_marked(session, &seq, true, "Gemma 4 prompt")?;
         self.last_prompt_tiles = (tile_ranges, n);
         Ok(done)
@@ -1604,6 +1635,8 @@ impl Resident {
         let Self { session, progs, taps, .. } = &mut *self;
         let pr = progs.as_ref().ok_or("Gemma 4 Direct programs were released")?;
         let seq: Vec<&PreparedDag> = pr.steps.plain.serving(chunks_of(pos)).ok_or("a step past the widest programs")?.1.iter().collect();
+        #[cfg(feature = "rapid-family")]
+        crate::engine::rapid_family::submitted(&seq);
         submit(session, taps, &seq, 0, "Gemma 4 step")?;
         self.committed(pos, STEP_ROWS, STEP_ROWS)
     }
@@ -1735,7 +1768,17 @@ impl Prepare for OnHost<'_, '_> {
         if let Err(e) = f(&mut p, Bind::Host(self.data)) {
             return Err(format!("{what}, {}: {e}", p.place()).into());
         }
-        Ok(p.finish(Bind::Host(self.data), &self.emit.reuse(), what)?.len())
+        #[cfg(feature = "rapid-family")]
+        let step = p.rapid_step;
+        let nodes = p.finish(Bind::Host(self.data), &self.emit.reuse(), what)?;
+        #[cfg(feature = "rapid-family")]
+        let nodes = {
+            let serving = nodes.as_ptr();
+            let nodes = crate::engine::rapid_family::eager(nodes, step)?;
+            assert_eq!(serving, nodes.as_ptr(), "control changed {what}");
+            nodes
+        };
+        Ok(nodes.len())
     }
 
     fn spare(&mut self, what: &str, f: &mut Emitter<'_>) -> Result<Option<usize>> {
@@ -2058,6 +2101,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rapid_reset_preserves_weights_and_rope_and_clears_the_entire_cache() {
+        let d = plan::dims(&e2b()).unwrap();
+        for ctx in [4096, 8192] {
+            let l = Layout::plan(&d, ctx, &Extra::default()).unwrap();
+            let backing = g2cf_exec::arena::Arena::hbm(l.base, l.total()).unwrap().backing();
+            let state = state_span(&l, backing).unwrap();
+            assert!(state.address() >= l.rope_s.1.address() + l.rope_s.1.bytes());
+            assert_eq!(state.address() + state.bytes(), l.end);
+            for kv in l.kv.iter().flatten() {
+                for span in [kv.k, kv.v] {
+                    assert!(span.address() >= state.address() && span.address() + span.bytes() <= l.end);
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "rapid-family")]
+    #[test]
+    fn rapid_control_binds_the_serving_prompt_and_step() {
+        let d = plan::dims(&e2b()).unwrap();
+        let build = || host_check(&d, 4096, &Extra::default(), None, None, vec![], usize::MAX).unwrap();
+        let native = build();
+        assert!(native > 0);
+        for (rows, prefix) in [(512, 0), (1, 512)] {
+            assert_eq!(crate::engine::rapid_family::control(rows, prefix, build), native);
+        }
+    }
+
     /// Every program binds and passes the dataflow check.
     #[test]
     fn every_program_of_a_load_binds_and_passes_the_dataflow_check() {
@@ -2264,3 +2336,6 @@ mod tests {
         assert!(spread(&[1, 2, 3], 3).is_err());
     }
 }
+
+#[cfg(feature = "rapid-family")]
+pub(crate) mod rapid;

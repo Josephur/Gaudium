@@ -32,6 +32,8 @@ pub(crate) enum Bind<'a, 'b> {
     /// Checks every launch against its contract and writes it down, without a card.
     #[cfg(test)]
     Host(&'a tests::Launches),
+    #[cfg(test)]
+    Checked(&'a tests::Check<'a>),
 }
 
 impl Bind<'_, '_> {
@@ -40,6 +42,8 @@ impl Bind<'_, '_> {
             Self::Card(b, k) => Ok(Operation::Tpc(k.launch(b, kernel, views, scalars, space)?)),
             #[cfg(test)]
             Self::Host(all) => all.launch(kernel, views, scalars, space),
+            #[cfg(test)]
+            Self::Checked(bind) => bind(kernel, views, scalars, space),
         }
     }
 }
@@ -58,28 +62,36 @@ impl Graph {
     pub(crate) fn push(&mut self, op: Operation, reads: &[Span], writes: &[Span]) {
         let id = self.nodes.len();
         let mut after: Vec<usize> = Vec::new();
+        let mut covered = Vec::new();
+        let mut open = Vec::new();
         for &(node, span, wrote) in self.seen.iter().rev() {
             let hit = writes.iter().any(|w| w.overlaps(span))
                 || wrote && reads.iter().any(|r| r.overlaps(span));
-            if hit && !after.contains(&node) && !after.iter().any(|&a| self.reaches(a, node)) {
-                after.push(node);
+            if !hit || after.last() == Some(&node) {
+                continue;
             }
+            // Visits run newest first. Mark each selected predecessor and its
+            // ancestors once, even when paths repeatedly split and rejoin.
+            // A single predecessor needs no traversal or scratch.
+            if let Some(&last) = after.last() {
+                if covered.is_empty() {
+                    covered.resize(id, false);
+                }
+                open.push(last);
+                while let Some(at) = open.pop() {
+                    if !std::mem::replace(&mut covered[at], true) {
+                        open.extend_from_slice(&self.nodes[at].after);
+                    }
+                }
+                if covered[node] {
+                    continue;
+                }
+            }
+            after.push(node);
         }
         self.nodes.push(Node { op, after });
         self.seen.extend(reads.iter().map(|&s| (id, s, false)));
         self.seen.extend(writes.iter().map(|&s| (id, s, true)));
-    }
-
-    /// Whether `to` is an ancestor of `from`.
-    fn reaches(&self, from: usize, to: usize) -> bool {
-        let mut open = vec![from];
-        while let Some(at) = open.pop() {
-            if at == to {
-                return true;
-            }
-            open.extend(self.nodes[at].after.iter().copied().filter(|&p| p >= to));
-        }
-        false
     }
 }
 
@@ -177,6 +189,31 @@ pub(crate) mod tests {
     use g2cf_exec::arena::Arena;
     use std::cell::RefCell;
 
+    pub(super) type Check<'a> = dyn Fn(usize, &[(Span, &[u32])], &[u32], IndexSpace) -> Result<Operation> + 'a;
+
+    /// Run the real tiled dependency and signalling checks, including the TPC reads
+    /// and writes which a transcript's placeholder copies cannot represent.
+    pub(crate) fn check_tiled(
+        table: &'static [TableKernel], buffers: &[Span], reuse: &[Span],
+        build: impl FnOnce(&Bind<'_, '_>, &mut Graph) -> Result<()>,
+    ) -> Result<()> {
+        use crate::engine::direct_abi::host_table;
+        use g2cf_exec::{packets::dag::Dag, tpc::{Cache, KERNEL_BYTES}};
+        let code = host_table(table, None)?;
+        let window = Arena::hbm(0x1001_6010_0000_0000, KERNEL_BYTES)?.backing();
+        let mut owned = buffers.to_vec();
+        owned.push(window);
+        let launch = |i: usize, views: &[(Span, &[u32])], scalars: &[u32], space: IndexSpace| {
+            let args = views.iter().map(|&(s, d)| Tensor::dense(s, d)).collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(Operation::Tpc(code[i].launch(&owned, window, &args, scalars, space, Cache::Prefetch)?))
+        };
+        let mut graph = Graph::default();
+        build(&Bind::Checked(&launch), &mut graph)?;
+        let nodes = Dag::with_tiled_reuse(graph.nodes, &owned, reuse)?;
+        assert!(Dag::tiled_window_pages(&nodes, reuse, 128)? > 0);
+        Ok(())
+    }
+
     /// The kernel launches of programs built without a card.
     pub(crate) struct Launches {
         pub(crate) table: &'static [TableKernel],
@@ -210,7 +247,36 @@ pub(crate) mod tests {
         format!("{what} [0]\n{}\n{}\n", products.collect::<Vec<_>>().join("\n"), all.all.borrow().join("\n"))
     }
 
+    #[test]
+    fn repeated_forks_keep_only_the_nearest_conflicts_on_each_path() {
+        let mut mem = Arena::hbm(0x1001_6000_8000_0000, 4096).unwrap();
+        let [left, right, other] = [(); 3].map(|_| mem.persistent(128, 128).unwrap());
+        let op = || Operation::Edma(EdmaTransfer::linear(left, right, 128, Element::Bf16).unwrap());
+        let mut graph = Graph::default();
+        graph.push(op(), &[], &[other]);
+        graph.push(op(), &[], &[left, right]);
+        for _ in 0..64 {
+            let parent = graph.nodes.len() - 1;
+            graph.push(op(), &[left], &[]);
+            graph.push(op(), &[right], &[]);
+            graph.push(op(), &[], &[left, right]);
+            assert_eq!(graph.nodes[parent + 3].after, [parent + 2, parent + 1]);
+        }
+        // The old walk searched every path back through the forks to
+        // rule out an edge to the unrelated first node.
+        let last = graph.nodes.len() - 1;
+        graph.push(op(), &[left, right, other], &[]);
+        assert_eq!(graph.nodes.last().unwrap().after, [last, 0]);
+    }
+
     fn line_beside(line: Span) -> Span {
+        // The host stand-in for a score kernel may read SRAM. Flip the
+        // bottom line bit inside the same aligned pair, as HBM VAs do
+        // not describe this address space.
+        let sram = Arena::sram(g2cf_exec::arena::SRAM_BYTES).unwrap().backing();
+        if sram.contains(line) {
+            return sram.subspan((line.address() - sram.address()) ^ 128, 128).unwrap();
+        }
         Arena::hbm(line.address() ^ (1 << 38), 4096).unwrap().backing().subspan(0, 128).unwrap()
     }
 }

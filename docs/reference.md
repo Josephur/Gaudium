@@ -18,6 +18,29 @@ To add a flag or a variable: write its line in `print_usage` (`gaudium/src/main.
 `GAUDIUM_UPDATE_REFERENCE=1 cargo test --test reference_docs` to refresh the copy below, and
 commit both.
 
+## Rapid experiment commands
+
+See [Rapid](rapid.md) for examples, safety checks and results. Use `tools/rapid COMMAND --help` for details. `plan` is offline. Only `run` without `--prepare-only` requests a grant.
+
+| Command | Arguments and options |
+|---|---|
+| `plan`, `run` | Choose `prefill`, `decode` or `both`. Set `--model nano\|flash`, `--cards 1..8`, `--kv bf16\|fp8`, `--context 1024..262144` by 1,024, `--samples 2..20`, `--repeat 1..8`, `--wait 0..120` seconds and `--reserve-mib auto\|N`. Defaults are Nano on one card or Flash on four, BF16 KV, 8,192 context, three samples per arm in prefill and seven in decode, one pass, no idle wait and automatic scratch. |
+| Additional Direct models | `plan`, `init` and `run` accept `--model muse\|gemma4\|gemma4-e4b\|gemma4-12b\|gemma4-31b\|inkling2\|qwen3\|qwen3.6\|qwen3.8\|qwen4`. Use single-card BF16, priority or graph orders, zero extra reserve, prefill from zero or one decode row after a positive prefix. See [model limits](rapid.md#pick-the-model-first) for context and default rows. |
+| Candidate lists | `--count 1..64` defaults to 20 per phase. Instead supply `--variants FILE` for one phase or `--prefill FILE --decode FILE` for `both`. Repeat file options to combine lists. Only single phases accept `--prefix 0..8192` by 32 and `--rows N`. Prefill uses 32..1,024 by 32, then 2,048..8,192 by 1,024. Decode accepts 1..16. |
+| Control | `plan`, `init` and `run` accept `--baseline JSON\|FILE\|none` on Nano and Flash: an explicit override of the control, per phase, for example `{"prefill":{"chain":false}}`. Prefill takes `tile`, `pipeline`, `chain` and `time`, decode takes `time`. Without the option, or with `none`, the control is the program the engine resolves by itself, and the report prints its settings. Candidates inherit what they do not set. |
+| `plan` | `--out DIR` saves the checked bundle in a new directory. |
+| `init` | `prefill` or `decode` with optional `--model`, `--count`, `--rows` and `--cards`. Writes editable JSON to stdout. |
+| `run` | `--engine COMMIT`, `--prompt a\|b\|ab`, `--minutes 12..25` and `--prepare-only`. Use `--out DIR` only with preparation. `--allow-unbound` queues kernel replacements whose target the latest matching control never bound. A site adapter may add the run to the owner's queued or running session with the same settings. `--new-session` always loads the model again. |
+| `status`, `finish` | Pass the session ID. `status --until-ready` waits for another input window or shutdown. `finish` closes after submitted work. |
+| `attach`, `collect`, `cancel` | Pass the session ID. `attach` follows a session again after its terminal is gone. `collect` fetches and checks what the queue host has for a session nothing follows any more. `cancel` leaves the queue, or stops a running session after its current measurement. These need a site adapter that detaches sessions. |
+| `next` | `ID prefill\|decode` with `--count` or `--variants`, optional `--rows`, `--prefix`, `--samples` and `--allow-unbound`. Uses the session's model, prompt, placement, formats, context, scratch and control. Can be sent at any time after the session joined the queue and runs when the rounds before it are done. A batch that arrives after the runner stopped reading rounds is refused and named as not run. |
+| `doctor`, `build`, `kernels` | `--engine COMMIT` selects the committed engine. Defaults to the site pin or HEAD. `build` and `kernels` also accept `--cache DIR`. |
+| `kernel`, `changes` | Both accept `--engine COMMIT` and require `--out DIR`. `kernel TARGET.o SOURCE.c ...` accepts `--sweep NAME=1,2,4` for a single file. `changes COMMIT` accepts `--active kernels-NNN.tsv` to select actual control binds. |
+| `order` | `GRAPHS PLANNER.py ... --out DIR` runs trusted local scheduling scripts and saves checked orders. |
+| `report` | `ID\|DIRECTORY\|LOG [--plan DIR] [--json]` verifies the log and adjacent evidence when present. A session that stopped early shows the rounds that ended with an exact control and exits 1. |
+
+The separate `rapid-family` binary uses `--rapid-direct-worker` internally to identify the child process to the queue monitor. Start sessions with `tools/rapid run`.
+
 ## Continuing past end tokens
 
 Set `"ignore_eos": true` in a Chat Completions, Completions, native
@@ -159,6 +182,30 @@ Usage:
                                             Print the prompt a chat request renders to with
                                             the model's own chat template (host only; a GGUF
                                             model: its tokenizer.chat_template)
+  gaudium --generate-image --model <pipeline> --prompt <text> --output <new.png>
+                        Experimental Qwen-Image 2.1 / Turbo on stock Direct-SCAL.
+                        --precision auto|bf16|fp8, --size WIDTHxHEIGHT (1024x1024),
+                        --steps N (base 40, Turbo 8), --seed N (0), --rgba for alpha.
+                        FP8 saves memory. In a 512x512 Turbo test it was slower
+                        than BF16 and less faithful to the reference image.
+                        Repeat --image <file> to edit PNG, JPEG or WebP references.
+                        CLI and HTTP edits scale each input to the output area,
+                        keeping its aspect ratio on a 32-pixel grid. The reference
+                        area stays within 65,536 to 1,048,576 pixels per input.
+                        --kernels <dir> runs flow on card. Omit for host reference.
+                        Single-lane BF16 uses matrix attention on compatible grids.
+                        GAUDIUM_IMAGE_F32_ATTENTION=1 keeps F32 attention instead.
+                        --image-latents <new.f32> saves final HWC (64 channels),
+                        little-endian, before VAE scaling. Single renders only.
+                        --rapid-image flow|vae|both screens a candidate against the
+                        control on one load with fresh conditioning. Requires --kernels.
+                        Edits require --kernels <dir> and GAUDIUM_H6 (coefficients).
+                        --serve --model <id>=<pipeline> --precision <id>=bf16|fp8
+                        serves image aliases with --parallel 1 to 16 (kernels above 1).
+                        GAUDIUM_IMAGE_PAIR_QKV=1 batches query, key and value
+                        projections across two image lanes (default off).
+                        GAUDIUM_IMAGE_PAIR_MLP=1 pairs compatible transformer
+                        MLPs on multiple lanes (default off). See docs/qwen-image.md.
   gaudium --generate [options]              Run live Gaudi 2 LLM generation
   gaudium --build-cache [generate options]  Compile every recipe of that configuration into
                                             the recipe cache and print its exact HBM plan,
@@ -1544,6 +1591,9 @@ Qwen prefill environment variables:
                         attention layer of paired 512-row prompt tiles as programs
                         of their own. Default on: the sections around the layer's
                         pages carry them (token-identical).
+  GAUDIUM_DIRECT_BF16_TAILS  0 = keep four pages in the last attention group of
+                        Qwen3 Direct 512-row prompt tiles over BF16 keys and values.
+                        By default spare command pages let the tile skip unseen pages.
   GAUDIUM_DIRECT_QK_AHEAD  0 = start every 4-page attention program of a 512-row
                         prompt tile with its own first score product. Default on:
                         the previous program of the tile computes it while its last
@@ -1997,9 +2047,11 @@ Generate options:
                                                |polish-v2-gentle|chain-polish-v2|feed-polish-v2
                                                |chain-ticket-local|feed-ticket-local|chain-v2-burst|chain-siblings
                         Explicit default preserves the settings above. With neither
-                        order set, cached hybrid V2 writing with BF16 KV on these
-                        single-card loads uses chain-polish-burst for tiles up to
-                        1024 rows, or polish-burst if chaining is off or cannot fit.
+                        order set, cached hybrid V2 writing with BF16 KV on one
+                        or four cards and one lane uses chain-polish-burst for
+                        tiles up to 1024 rows, or polish-burst if chaining is
+                        off or cannot fit. Set GAUDIUM_NEMO_DAG_SCHED=default
+                        to disable both automatic choices.
                         Other modes need V2 and the decode cache.
                         large-gemm-first prioritizes large writing-step products after the
                         selected stage order. polish-burst replaces the writing and cached MTP
@@ -2920,12 +2972,11 @@ or reads it to rewrite a file.
 | `GAUDIUM_MG_STAGE_PREFIX` | `engine::muse_glimmer::vision::tests::encoder_stages_match_hf` (`--ignored`) | Path prefix of stage-by-stage `.npy` reference dumps for the Muse Glimmer vision tower check. |
 | `GAUDIUM_MG_TEST_IMAGE` | `engine::muse_glimmer::vision::tests::{encoder_matches_hf_reference,encoder_stages_match_hf}` (`--ignored`) | Input test image path fed to the Muse Glimmer vision encoder reference tests. |
 | `GAUDIUM_MG_VISION_REF` | `engine::muse_glimmer::vision::tests::encoder_matches_hf_reference` (`--ignored`) | Path to the `.f32` reference output tensor from Hugging Face for the Muse Glimmer vision encoder. |
-| `GAUDIUM_VIT_MODEL` | the `card_encoder_matches_the_host` tests of `engine::direct_vit::qwen_vl` and `engine::muse_glimmer::vision`, `card_tower_matches_a_reference` of `engine::gemma4::direct::image::tests` and `engine::inkling2::direct::image::tests`, `engine::direct_vit::card_tests::card_times_of_the_parts_of_a_layer` (`--ignored`) | A checkpoint directory with a Qwen-VL or the Muse Glimmer vision tower, whose encoder on the card must match the one on the host, or of the Gemma 4 31B or Inkling 2, whose soft tokens must match the reference rows of `GAUDIUM_VIT_REFS`. Needs the card, the kernels directory and `GAUDIUM_H6`. |
+| `GAUDIUM_VIT_MODEL` | the `card_encoder_matches_the_host` tests of `engine::direct_vit::qwen_vl` and `engine::muse_glimmer::vision`, `card_tower_matches_a_reference` of `engine::gemma4::direct::image::tests` and `engine::inkling2::direct::image::tests`, `engine::direct_vit::card_tests::card_times_of_the_parts_of_a_layer` (`--ignored`) | A checkpoint directory with a Qwen-VL or the Muse Glimmer vision tower, whose encoder on the card must match the one on the host, or of the Gemma 4 31B or Inkling 2, whose soft tokens must match the reference rows of `GAUDIUM_VIT_REFS`. Needs the card, the kernels directory and the H6 coefficient file. |
 | `GAUDIUM_VIT_OUT` | `engine::direct_vit::qwen_vl::tests::card_encoder_matches_the_reference` (`--ignored`) | A directory that gets the card's rows of every picture, as `f32`; optional |
 | `GAUDIUM_VIT_PATCHES` | `engine::direct_vit::qwen_vl::tests::card_times_of_a_picture` (`--ignored`) | The largest picture, in patches, the timed encoder has programs for; 8,192 without it |
 | `GAUDIUM_VIT_REFS` | `card_tower_matches_a_reference` of `engine::gemma4::direct::image::tests` and `engine::inkling2::direct::image::tests` (`--ignored`) | Gemma 4: the output directory of `tests/data/vision/gemma4/make_gemma4_refs.py` for that checkpoint. The test leaves its own soft tokens beside them (`<stem>.got.bf16`, for `cmp_soft.py`). Inkling 2: a directory of pictures `<stem>.png`, each with `<stem>.tower.f32`, the rows a 32-bit run of the original vision tower makes of it. |
 | `GAUDIUM_VIT_IMAGE` | the `card_encoder_matches_the_host` tests of `engine::direct_vit::qwen_vl` and `engine::muse_glimmer::vision` (`--ignored`) | The PPM image those checks shrink to two sizes and encode. |
-| `GAUDIUM_H6` | the `card_encoder_matches_the_host` tests of `engine::direct_vit::qwen_vl` and `engine::muse_glimmer::vision`, `card_tower_matches_a_reference` of `engine::gemma4::direct::image::tests` and `engine::inkling2::direct::image::tests`, `engine::nemochonk::vision::tests::card_vision_matches_32bit_reference`, `engine::direct_vit::card_tests::card_times_of_the_parts_of_a_layer`, `engine::nemochonk::{recurrent,sparse}::card_tests` (`--ignored`) | The H6 coefficient file those checks install in their session. |
 | `GAUDIUM_NEMOCHONK_DIR` | `engine::nemochonk::spec::tests::checkpoint_dir_from_env_validates_every_tensor_and_byte` (`--ignored`) | A NemoChonk checkpoint directory (`params.json` and `consolidated.safetensors.index.json`) verified against the tensor and byte catalog of `spec.rs`. |
 | `GAUDIUM_NEMO_REF` | `engine::nemochonk::sparse::card_tests::card_dsa_real_nano_block3_against_n1_ref` (`--ignored`, needs the card) | Directory containing per-block 32-bit reference `.npy` dumps for a prompt (`prefill_block_*`, `decode_00_block_*`) compared against real on-card Sparse MQA execution. |
 | `GAUDIUM_PCI` | `engine::nemochonk::cards::prefill_cache::tests` (`--ignored`, needs the card) | Target card PCI address (`domain:bus:device.function`) for ignored cached-prefill single-card tests. |

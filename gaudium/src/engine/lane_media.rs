@@ -1277,6 +1277,31 @@ mod tests {
     }
 
     #[test]
+    fn completed_media_orders_survive_until_their_lanes_read_them() {
+        let inputs: Vec<_> = (0..16u16).map(Arc::new).collect();
+        let (mut encoder, go, _log) = slow(inputs.len());
+        for (lane, input) in inputs.iter().enumerate() {
+            assert!(matches!(encoder.rows(lane, input), Ok(Encoded::Later)));
+        }
+        for _ in &inputs {
+            go.send(()).unwrap();
+        }
+        // The encoder works in submission order. Wait for the last result before taking any.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while encoder.waits(inputs.len() - 1, deadline.saturating_duration_since(Instant::now())) {
+            assert!(Instant::now() < deadline, "encoder stalled behind unread results");
+        }
+        for (lane, input) in inputs.iter().enumerate().rev() {
+            match encoder.rows(lane, input) {
+                Ok(Encoded::Came(rows, _)) if lane % 2 == 0 => assert_eq!(rows, [vec![**input; 2]]),
+                Err(e) if lane % 2 == 1 => assert_eq!(e, format!("{lane} is broken")),
+                _ => panic!("wrong result for lane {lane}"),
+            }
+        }
+        assert!(encoder.desk.orders().open.is_empty());
+    }
+
+    #[test]
     fn a_lane_gets_the_rows_it_asked_for_and_the_others_go_on() {
         let (mut t, go, log) = slow(3);
         let long = Duration::from_secs(20);

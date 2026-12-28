@@ -561,6 +561,8 @@ impl EventHub {
 }
 
 pub(super) struct AppState {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(super) images: Option<images::Service>,
     pub(super) dfusion: Option<(usize, crate::dfusion::Runtime)>,
     pub(super) comparison: Option<direct::Comparison>,
     pub(super) cfg: ServerConfig,

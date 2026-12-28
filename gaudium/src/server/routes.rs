@@ -163,6 +163,8 @@ pub const ROUTES: &[Route] = &[
         path: RoutePath::Prefix("/v1/batches/"),
         kind: Inference,
     },
+    route("POST", "/v1/images/generations", Inference),
+    route("POST", "/v1/images/edits", Inference),
     route("POST", "/v1/embeddings", Inference),
     route("POST", "/embeddings", Inference),
 ];
@@ -403,6 +405,8 @@ mod tests {
     #[test]
     fn inference_and_admin_routes_keep_their_kinds() {
         for (m, p) in [
+            ("POST", "/v1/images/generations"),
+            ("POST", "/v1/images/edits"),
             ("POST", "/v1/chat/completions"),
             ("POST", "/chat/completions"),
             ("POST", "/v1/messages"),

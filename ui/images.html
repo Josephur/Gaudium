@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Images · Gaudium</title>
+<link rel="icon" href="/ui/img/mark.svg">
+<link rel="stylesheet" href="/ui/css/app.css">
+<link rel="stylesheet" href="/ui/css/images.css">
+<script type="module" src="/ui/js/images.js"></script>
+</head>
+<body>
+<header>
+  <img src="/ui/img/mark.svg" width="28" height="28" alt="">
+  <strong>Gaudium</strong><span>Images</span>
+  <form id="auth"><input type="password" id="key" autocomplete="off" aria-label="API key" placeholder="API key"><button>Connect</button></form>
+</header>
+<main>
+  <form id="composer">
+    <label>Model<select id="model" required></select></label>
+    <label>Prompt<textarea required id="prompt" rows="7" placeholder="Describe the image or the changes you want."></textarea></label>
+    <label id="references" hidden>Reference images<input type="file" id="files" accept="image/png,image/jpeg,image/webp" multiple></label>
+    <div class="pair">
+      <label>Width<input id="width" type="number" min="16" max="4096" step="16" value="1024" required></label>
+      <label>Height<input id="height" type="number" min="16" max="4096" step="16" value="1024" required></label>
+    </div>
+    <div class="pair">
+      <label>Seed<input id="seed" type="number" min="0" max="9007199254740991" value="0" required></label>
+      <label>Steps<input id="steps" type="number" min="2" max="200" required></label>
+    </div>
+    <label class="check"><input type="checkbox" id="alpha"> Preserve transparency</label>
+    <div class="actions"><button id="make" disabled>Generate</button><button type="button" id="stop" hidden>Cancel</button></div>
+  </form>
+  <section aria-label="Image preview">
+    <div class="canvas">
+      <img id="result" hidden alt="Generated image">
+      <div id="empty"><svg width="64" height="64" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="2"><rect x="7" y="7" width="50" height="50" rx="6"/><circle cx="22" cy="22" r="5"/><path d="M7 46l12-11 9 7 13-16 16 17"/></svg><p>Your image will appear here</p></div>
+    </div>
+    <footer><output id="status" role="status">Connecting…</output><a id="download" download="gaudium.png" hidden>Save PNG</a></footer>
+    <progress hidden id="progress"></progress>
+  </section>
+</main>
+</body>
+</html>
