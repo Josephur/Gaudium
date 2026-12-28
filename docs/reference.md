@@ -1614,6 +1614,10 @@ Qwen prefill environment variables:
                         (default), 0 = single tiles. Same tokens either way. It
                         is off with GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=0. A load without
                         room for it reads single tiles and says so.
+  GAUDIUM_Q4_DIRECT_BLOCK_READOUT  Finish a one-lane FP8-all text block
+                        of four 512-row tiles with BF16 KV and converted
+                        weights using one final row (default 1, 0 disables).
+                        Keep narrow tiles for cache stops, images and steering.
 
 Gemma 4 environment variables:
   GAUDIUM_G4_NORM       Layer RMS-norm node: row | tile | vendor (default: row; FP8 and

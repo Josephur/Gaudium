@@ -1681,7 +1681,12 @@ impl Setup {
                 let srows = steer_max(plans, None);
                 Ok(memory(plans, slots.min(1), arena, room, srows)?.planned())
             })?;
-        let mut block = if prefill_commit { block::Objects::plan(&plans, pins, steer_layer)? } else { None };
+        let mut block = if prefill_commit {
+            let readout = batch.is_none() && steer_layer.is_none() && block::readout_enabled(spec, std::env::var(block::READOUT))?;
+            block::Objects::plan(&plans, pins, steer_layer, readout)?
+        } else {
+            None
+        };
         // TODO(rusty-bends-overhaul): a load that fits without a prompt block fits: the block is
         // left out when its workspace does not.
         let taken = |b: &block::Objects| {
@@ -2380,6 +2385,9 @@ impl<'a, 'b> Resident<'a, 'b> {
                 order::Part::InPlace => {}
                 order::Part::Short => self.add_short_forms(setup)?,
             }
+        }
+        if lanes.is_none() && self.session.block.is_some() && setup.block.as_ref().is_some_and(|b| b.readout) {
+            self.session.add_readout(setup)?;
         }
         Ok(loaded)
     }

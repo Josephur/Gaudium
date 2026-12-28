@@ -112,6 +112,24 @@ fn eos(p: &GenParams, spec: &ModelSpec, id: i32) -> bool {
 // No tile ends past `keep`, and a tile before `keep` holds prompt rows only. Whatever `keep` is
 // and wherever on the grid the pass resumes, the same rows go to tiles above 8 rows.
 pub(super) fn prompt_block(prompt: &[i32], pos: usize, limit: usize, wide: &[usize], settled: bool, keep: Option<usize>, edge: usize) -> Result<(Vec<i32>, usize)> {
+    prompt_tile(prompt, pos, limit, wide, settled, keep, edge, None)
+}
+
+// TODO(rusty-bends-overhaul): padding never advances the draft cursor. Only a restored
+// slice has a new starting position and contains exactly its width of real rows.
+fn draft_rows(committed: usize, width: usize, restored: bool) -> usize {
+    if restored { width } else { committed }
+}
+
+// TODO(rusty-bends-overhaul): never cross a requested cache, read-ahead or saved position.
+fn uncached_end(reuse: crate::engine::shared::prefix_cache::Reuse, block: Option<usize>, left: usize) -> bool {
+    reuse == crate::engine::shared::prefix_cache::Reuse::Not && block == Some(left)
+}
+
+// TODO(rusty-bends-overhaul): only the loaded block with a separate final readout can end
+// the prompt above 64 rows. All earlier stops (kept states, alignment and edge) still apply.
+#[allow(clippy::too_many_arguments)]
+fn prompt_tile(prompt: &[i32], pos: usize, limit: usize, wide: &[usize], settled: bool, keep: Option<usize>, edge: usize, final_block: Option<usize>) -> Result<(Vec<i32>, usize)> {
     if pos >= prompt.len() || prompt.len() > limit || !pos.is_multiple_of(8) || !wide.iter().all(|&w| matches!(w, 32 | 64) || wide_prompt::is_wide_rows(w as u64) || super::super::block::is_rows(w as u64)) {
         return Err("bad Direct prompt offset".into());
     }
@@ -125,7 +143,7 @@ pub(super) fn prompt_block(prompt: &[i32], pos: usize, limit: usize, wide: &[usi
         let t = wide.iter().copied().filter(|&t| pos + t <= at && starts(t)).max().unwrap_or(8);
         return Ok((prompt[pos..pos + t].to_vec(), t));
     }
-    if let Some(&t) = wide.iter().filter(|&&t| t > 64 && t < left && settled && pos.is_multiple_of(128)).max() {
+    if let Some(&t) = wide.iter().filter(|&&t| t > 64 && (t < left || (t == left && final_block == Some(t))) && settled && pos.is_multiple_of(128)).max() {
         return Ok((prompt[pos..pos + t].to_vec(), t));
     }
     let want = replay::prompt_width(left);
@@ -429,6 +447,9 @@ impl Resident<'_, '_> {
         let lookup_min = (k > 0 && flash.is_some() && fusion.is_none())
             .then(crate::engine::shared::spec::lookup::prompt_lookup_min).flatten();
         let use_lookup = lookup_min.is_some();
+        let final_block = s.block.as_ref().filter(|b| {
+            b.has_readout() && images.is_empty() && together.is_none() && fusion.is_none()
+        }).map(|b| b.rows);
         let format = s.pairs[0].plan.weight_format();
         let mut report = GenReport {
             prompt_tokens: prompt.len(),
@@ -686,11 +707,15 @@ impl Resident<'_, '_> {
                 }
                 let (from, limit) = (lane.pos, lane.limit);
                 let block = |from: usize, settled: bool| {
-                    let keep = if primed && !steer_tainted { kept.next(&plan, from) } else { None };
+                    // Even cache_prompt=false plans may nominate positions. The final block
+                    // can pass those slots only when no later request may reuse the rows.
+                    // Snapshots::drained drops every skipped slot, including on a draft hit.
+                    let cold_end = uncached_end(begin_wanted, final_block, prompt.len() - from);
+                    let keep = if primed && !steer_tainted && !cold_end { kept.next(&plan, from) } else { None };
                     // (a load without the programs that read in place gives those rows to the narrow steps,
                     // which add the same numbers in the same order)
                     let wide = if from < edge && !near { &[][..] } else { &wide };
-                    prompt_block(prompt, from, limit, wide, settled, keep, edge)
+                    prompt_tile(prompt, from, limit, wide, settled, keep, edge, final_block)
                 };
                 if let Some(who) = together.take() {
                     // the whole blocks from here on, which every card counts alike: whatever it keeps
@@ -746,6 +771,13 @@ impl Resident<'_, '_> {
                 } else {
                     s.step_with(&mut lane, &input, Some(n), next).map_err(|e| reading(from + n, e))?
                 };
+                let readout = last && final_block == Some(input.len());
+                let draft_tail = flash.filter(|_| readout && k > 0)
+                    .map(|draft| draft.before_readout(s, &lane, &r)).transpose()
+                    .map_err(|e| reading(from + n, e))?;
+                if readout {
+                    s.finish_block(&lane, &mut r).map_err(|e| reading(from + n, e))?;
+                }
                 let committed = lane.pos + n;
                 s.live.prefill_progress(committed as u64);
                 // Evaluate Mode::Auto prompt verdict BEFORE PREFILL_PROGRESS ACK and BEFORE any
@@ -836,9 +868,10 @@ impl Resident<'_, '_> {
                     return Ok(report);
                 }
                 let anchor = if last && !budget.is_exhausted() {
-                    let block_shortlists = s.extract_shortlists(reader.remote, input.len())?;
-                    let sl = block_shortlists.as_deref().map(|v| &v[n - 1]);
-                    s.pick(&mut reader, r.tokens[n - 1], input.len(), lane.odd, n - 1, sl)?
+                    let (width, row) = if readout { (1, 0) } else { (input.len(), n - 1) };
+                    let block_shortlists = s.extract_shortlists(reader.remote, width)?;
+                    let sl = block_shortlists.as_deref().map(|v| &v[row]);
+                    s.pick(&mut reader, r.tokens[n - 1], width, lane.odd, row, sl)?
                 } else {
                     r.tokens[n - 1]
                 };
@@ -864,12 +897,20 @@ impl Resident<'_, '_> {
                     if !last {
                         draft.propose(s, &lane, &r, n, true, true)?;
                     } else {
-                        pending_proposal = propose_next(s, &lane, &r, n, true, anchor, committed, budget.remaining() - 1, &mut lookup)?;
+                        let tail = draft_tail.map(|rows| rows.restore(s, &lane, &mut r)).transpose()?;
+                        let rows = draft_rows(n, r.tokens.len(), tail.is_some());
+                        pending_proposal = propose_next(s, tail.as_ref().unwrap_or(&lane), &r, rows, true,
+                            anchor, committed, budget.remaining() - 1, &mut lookup)?;
                     }
                 }
                 lane.advance(&input, n)?;
-                if !last {
+                if !last || readout {
                     s.settle(&mut lane, input.len())?;
+                    // The target has settled in slot zero. Adaptive drafting reads the
+                    // scores of its own last slice, never those of a whole prompt block.
+                    if readout && k > 0 {
+                        lane.prev = r.tokens.len();
+                    }
                 }
                 kept.drained(s, &plan, from, &mut lane, eligible)?;
                 consistent = eligible;
@@ -1335,6 +1376,65 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn drafting_stops_at_the_real_last_row_with_or_without_block_readout() -> Result<()> {
+        let prompt: Vec<_> = (0..8181).map(|i| i % 47).collect();
+        let hit = 8181 % 47;
+        let image = [ImageId { start: 9, len: 127, rows: 1, cols: 127, pixels: [3, 4] }];
+        let wide = [64, 512, 2048];
+        for (readout, images) in [(None, &image[..]), (None, &[][..]), (Some(2048), &[][..])] {
+            let mut cache = table(&wide);
+            read(&mut cache, &prompt, images, &wide, 8192);
+            let (resume, _) = read(&mut cache, &prompt, images, &wide, 8192);
+            assert!(resume > 0);
+            for start in [0, resume] {
+                let mut pos = start;
+                while pos < prompt.len() {
+                    let (tile, n) = prompt_tile(&prompt, pos, 8192, &wide, true, None, 0, readout)?;
+                    if pos + n == prompt.len() {
+                        assert!(n < tile.len());
+                        let rows = draft_rows(n, tile.len(), false);
+                        assert_eq!(pos + rows, prompt.len());
+                        for anchor in [hit, 99] {
+                            let mut tokens = vec![100; tile.len()];
+                            tokens[n - 1] = anchor;
+                            let mut lookup = SuffixLookup::from_prompt(false, 8192, 5, &prompt, images, &[])?;
+                            lookup.push_committed(&[anchor])?;
+                            let next = lookup.propose_block(tokens[rows - 1], pos + rows, 7, true, 10, |_| false)?;
+                            assert_eq!(next.is_some(), anchor == hit);
+                        }
+                    }
+                    pos += n;
+                }
+            }
+        }
+        assert_eq!(draft_rows(2048, 64, true), 64);
+        Ok(())
+    }
+
+    #[test]
+    fn final_block_requires_a_complete_settled_tile_and_its_readout() {
+        let wide = [64, 128, 512, 2048];
+        assert!(uncached_end(Reuse::Not, Some(2048), 2048));
+        assert!(!uncached_end(Reuse::Not, None, 2048));
+        assert!(!uncached_end(Reuse::Not, Some(2048), 2049));
+        for reuse in [Reuse::Keep, Reuse::Asked, Reuse::Ahead, Reuse::Afresh] {
+            assert!(!uncached_end(reuse, Some(2048), 2048));
+        }
+        let prompt = vec![7; 8193];
+        let next = |end, settled, keep, edge, block| {
+            prompt_tile(&prompt[..end], 6144, 8193, &wide, settled, keep, edge, block).unwrap().1
+        };
+        assert_eq!(next(8192, true, None, 0, Some(2048)), 2048);
+        assert_eq!(next(8192, true, Some(8192), 8192, Some(2048)), 2048);
+        assert_eq!(next(8192, true, None, 0, None), 512);
+        assert_eq!(next(8191, true, None, 0, Some(2048)), 512);
+        assert_eq!(next(8193, true, None, 0, None), 2048);
+        assert_eq!(next(8192, false, None, 0, Some(2048)), 64);
+        assert_eq!(next(8192, true, Some(6656), 0, Some(2048)), 512);
+        assert_eq!(next(8192, true, None, 7168, Some(2048)), 512);
     }
 
     // A picture goes in the tiles of a text of that length. The next turn goes on near the end of the

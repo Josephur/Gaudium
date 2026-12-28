@@ -80,6 +80,8 @@ enum Launch {
 const JOINED: [&str; 5] = ["h2", "rid", "rw", "mo", "mlp_sr"];
 /// The embedding rows the host uploads, those of all parts one after another.
 pub(super) const EMBEDDING: &str = "L1_ple_emb";
+/// Live inputs of the final attention layer, produced together by the preceding combine.
+pub(super) const LAST_INPUTS: [&str; 2] = ["L38_R_out", "L39_ahc_xn"];
 pub(super) const CURSOR: &str = "cursor";
 /// Both words of the cursor, as the programs with rotary rows read it ([`RowsBindings::cursor`]).
 pub(super) const CURSOR_LINE: &str = "cursor~";
@@ -282,6 +284,10 @@ pub(super) struct Plan<'p> {
 impl<'p> Plan<'p> {
     /// A block of `parts` tiles `tile`.
     pub(super) fn new(tile: &'p RowsPlan, parts: usize) -> Result<Self> {
+        Self::with_readout(tile, parts, false)
+    }
+
+    pub(super) fn with_readout(tile: &'p RowsPlan, parts: usize, readout: bool) -> Result<Self> {
         if parts < 2 || !tile.prompt_only || tile.placed.is_empty() {
             return Err("a prompt block takes several full wide tiles".into());
         }
@@ -312,6 +318,12 @@ impl<'p> Plan<'p> {
                         }
                     }
                 }
+            }
+        }
+        // The final row can finish on the one-row program after all cache writes.
+        if readout {
+            for name in LAST_INPUTS {
+                widen(uses.entry((name, parts - 1)).or_default(), end);
             }
         }
         for part in 0..parts {
