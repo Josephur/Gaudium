@@ -857,9 +857,10 @@ pub(in crate::server) fn load_as_run(cfg: &ServerConfig, id: &str) -> Option<Res
     }))
 }
 
-/// [`admit`] with what the checks found. A DFusion file that is only kept is in the way of no load: where one
+/// [`admit`] with what the checks found. A kept DFusion file that does not fit is in the way of no load: where one
 /// is refused with it, the load is planned as a start would run it, without the file.
-// TODO(rusty-bends-overhaul): a load that passes without a kept file is not refused because of that file.
+// TODO(rusty-bends-overhaul): a load that passes without a kept file is not refused because of that file, unless
+// the file fits it: then a start plans it with the file too.
 pub(in crate::server) fn plan(cfg: &mut ServerConfig, id: &str, capacity: Option<u64>) -> Option<Result<Plan, Refusal>> {
     let mut without = super::super::fusion::selected(cfg, id).then(|| cfg.clone());
     let refused = match plan_as_set(cfg, id, capacity)? {
