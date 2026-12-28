@@ -194,6 +194,66 @@ fn exported_targets_with_an_inherited_layer_count_need_no_mtp_shards() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// The index can arrive before the weights, or outlive a replaced shard. The
+/// format screen, per-alias admission and actual file reader must agree.
+#[test]
+fn indexed_mtp_requires_the_head_shards_for_both_exports() {
+    let dir = std::env::temp_dir().join(format!("gaudium-holo4-mtp-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let mut cfg = harness().state.cfg.clone();
+    cfg.models.clear();
+    cfg.per_model.clear();
+    for (id, own_mtp) in [("target", false), ("draft", true)] {
+        cfg.models.push(ModelSpecEntry { id: id.into(), dir: dir.clone() });
+        cfg.per_model.push((id.into(), ModelRunOptions { own_mtp, ..Default::default() }));
+    }
+
+    // Synthetic headers only. The packer checks shapes and numerical types later.
+    let names = std::cell::RefCell::new(Vec::new());
+    qwen3::spec::mtp::check_head(|name| {
+        names.borrow_mut().push(name.to_owned());
+        true
+    }).unwrap();
+    let names = names.into_inner();
+    let index = names.iter().map(|name| format!(r#""{name}":"head.safetensors""#)).collect::<Vec<_>>().join(",");
+    let write_head = |keys: &[String]| {
+        let rows = keys.iter().enumerate().map(|(i, name)| {
+            format!(r#""{name}":{{"dtype":"BF16","shape":[1],"data_offsets":[{},{}]}}"#, 2 * i, 2 * i + 2)
+        }).collect::<Vec<_>>().join(",");
+        let header = format!("{{{rows}}}");
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(header.as_bytes());
+        bytes.resize(bytes.len() + 2 * keys.len(), 0);
+        fs::write(dir.join("head.safetensors"), bytes).unwrap();
+    };
+    for moe in [false, true] {
+        fs::write(dir.join("config.json"), config(moe)).unwrap();
+        let family = engine::model_spec(&dir).unwrap().family;
+        let (draft, _) = engine_config_of(&cfg, "draft", &dir, 8192);
+        assert!(draft.spec.is_some());
+        let check = |present: bool| {
+            assert_eq!(qwen3::open_weights(&dir, draft.spec.as_ref(), false).is_ok(), present);
+            assert_eq!(formats::has_mtp_head(&dir, family), present, "{family:?}");
+            let refused = launch_checks(&cfg, None, None).unwrap();
+            assert_eq!(refused.contains_key("draft"), !present, "{family:?}: {refused:?}");
+            assert!(!refused.contains_key("target"));
+        };
+        let shard = dir.join("head.safetensors");
+        let _ = fs::remove_file(&shard);
+        let map = dir.join("model.safetensors.index.json");
+        let _ = fs::remove_file(&map);
+        check(false);
+        fs::write(&map, format!(r#"{{"weight_map":{{{index}}}}}"#)).unwrap();
+        check(false);
+        write_head(&names[1..]);
+        check(false);
+        assert!(qwen3::open_weights(&dir, None, false).is_ok());
+        write_head(&names);
+        check(true);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn sampling_prefix_usage_and_cancellation_follow_the_shared_http_contract() {
     for moe in [false, true] {

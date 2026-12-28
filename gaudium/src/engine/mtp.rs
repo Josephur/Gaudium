@@ -75,22 +75,22 @@ pub(crate) fn check_head(has: impl Fn(&str) -> bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Admission and the format screen can consult the index without mapping any shards.
-/// A single-file checkpoint has its index in the file header.
+/// An index can rule out a head without opening shards. For a positive answer,
+/// verify the actual headers with the same reader as the load, without copying weights.
+// TODO(rusty-bends-overhaul): an index alone cannot establish that the MTP tensors are present.
 pub(crate) fn check_checkpoint(dir: &std::path::Path) -> Result<(), String> {
     let index = dir.join("model.safetensors.index.json");
     match std::fs::read(&index) {
         Ok(bytes) => {
             let root = crate::json::parse_json_bytes(&bytes).map_err(|e| e.to_string())?;
             let map = root.get("weight_map").ok_or("missing safetensors weight_map")?;
-            check_head(|name| map.get(name).and_then(|v| v.as_str()).is_some())
+            check_head(|name| map.get(name).and_then(|v| v.as_str()).is_some())?;
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let store = SafetensorsStore::open(dir).map_err(|e| e.to_string())?;
-            check_head(|name| store.find(name).is_some())
-        }
-        Err(e) => Err(format!("{}: {e}", index.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", index.display())),
     }
+    let store = SafetensorsStore::open(dir).map_err(|e| format!("--spec mtp: {e}"))?;
+    check_head(|name| store.find(name).is_some())
 }
 
 /// Kernel ELFs the MTP passes need beyond the trunk's and the verify's.

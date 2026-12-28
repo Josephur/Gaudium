@@ -405,6 +405,25 @@ fn an_accepted_line_that_no_longer_loads_does_not_end_a_trial() {
     }
 }
 
+/// A registry line from a server with configurable output layers must never
+/// silently become a BF16 readout on a server with fewer choices.
+#[test]
+fn explicit_registry_heads_are_preserved_or_refused() {
+    let base = r#"{"weights":"fp8","keys":"bf16","values":"bf16","drafter":"none"}"#;
+    let parse = |s: &str| formats::parse(&json::parse_json(s).unwrap());
+    assert!(parse(base).is_ok());
+    for head in ["bf16", "fp8", "fp8-amax"] {
+        let line = base.replace('}', &format!(r#","head":"{head}"}}"#));
+        match parse(&line) {
+            Ok(choice) => {
+                let saved = json::parse_json(&formats::json_of(&choice)).unwrap();
+                assert_eq!(saved.get("head").and_then(JsonValue::as_str).unwrap_or("bf16"), head);
+            }
+            Err(why) => assert!(head != "bf16" && why.contains("output layer"), "{why}"),
+        }
+    }
+}
+
 /// A name whose own formats were changed still lends the scales it was started with.
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

@@ -345,6 +345,10 @@ pub(super) fn json_of(c: &Choice) -> String {
 
 /// Reads [`json_of`].
 pub(super) fn parse(v: &JsonValue) -> Result<Choice, String> {
+    // TODO(rusty-bends-overhaul): a registry entry cannot change its explicit output layer on restore.
+    if v.get("head").is_some_and(|head| head.as_str() != Some("bf16")) {
+        return Err("Only a BF16 output layer can be selected through the model registry.".into());
+    }
     let field = |k: &str| v.get(k).and_then(JsonValue::as_str).unwrap_or("");
     let weights = Weights::ALL.into_iter().find(|w| w.word() == field("weights")).ok_or("Unknown format of the weights.")?;
     let cache = Cache::ALL.into_iter().find(|c| (c.keys(), c.values()) == (field("keys"), field("values"))).ok_or("No engine has this pair of cache formats.")?;
