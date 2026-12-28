@@ -65,13 +65,14 @@ function goAway(on) { s.away = on; if (on) { for (const r of s.streams) r.destro
 
 // A restart as the server does it: it says that it stops, for a while or until it was asked `s.long` times; then the port is closed; then
 // the next one is there.
-async function restart(change) {
+async function restart(change, id, client) {
   s.asked = 0; s.stops = { at: Date.now(), asks: s.long }; s.long = 0;
   for (let i = 0; s.stops.asks ? s.asked < s.stops.asks : i < 12; i++) await sleep(100);
   const { port } = server.address();
   s.stops = null; s.streams.clear(); server.closeAllConnections(); await new Promise((ok) => { server.close(ok); server.closeAllConnections(); });
   await sleep(1200);
-  change(); s.instance++; s.state = 'parked'; await new Promise((ok) => server.listen(port, '127.0.0.1', ok));
+  change(); s.instance++; s.state = 'parked'; s.load = null; begin(id, 'screen', client, loadMs);   // (it loads the model of the change by itself)
+  await new Promise((ok) => server.listen(port, '127.0.0.1', ok));
 }
 
 const server = createServer(async (req, res) => {
@@ -110,7 +111,7 @@ const server = createServer(async (req, res) => {
   if (body.action === 'load_options') return json(describe(profiles.find((x) => x.id === body.id), body.formats));
   if (body.action === 'set_formats') { // the server restarts with the choice
     json({ restarting: true, notice: null });
-    restart(() => { if (s.refuse) s.refuse = false; else profiles.find((x) => x.id === body.id).formats = body.formats; });   // (`refuse`: once it cannot start with it)
+    restart(() => { if (s.refuse) s.refuse = false; else profiles.find((x) => x.id === body.id).formats = body.formats; }, body.id, body.client || '');   // (`refuse`: once it cannot start with it)
     return;
   }
   if (body.action === 'context_limits') { const p = profiles.find((x) => x.id === body.id); return json({ id: p.id, step: 4096, model: p.contextMax, stops: [65536, 262144, p.contextMax], fits: 262144, planned: true, reason: 'more needs 120 GiB of 95 GiB' }); }
@@ -238,7 +239,7 @@ try {
       s.posts = [];
       await page.until(`${BUTTON}.textContent === 'Restart and load' && !${BUTTON}.disabled`, 'the button'); await page.eval(`${BUTTON}.click()`);
       await page.until(`${BUTTON}.textContent === 'Running now'`, 'the load after the restart');
-      ok(JSON.stringify(s.posts.filter(([, a]) => !READS.includes(a)).map(([, a, m]) => [a, m])) === '[["set_formats",""],["load","Glimmer-30B-FP8"]]', JSON.stringify(s.posts));
+      ok(JSON.stringify(s.posts.filter(([, a]) => !READS.includes(a)).map(([, a, m]) => [a, m])) === '[["set_formats",""]]', JSON.stringify(s.posts));
       ok(profiles[2].formats.values === 'fp8', 'the choice arrived');
       await page.until(settled, 'the formats after the restart'); await sleep(200); await page.until(settled, 'the formats after the restart');
       await page.eval(`${FORMAT('values', 'BF16')}.click()`);
@@ -258,7 +259,7 @@ try {
       await page.until(`${BUTTON}.textContent === 'Running now'`, 'the load after the long stop', 60000);
       ok(await page.eval('window.slept') > 240000, 'minutes: ' + await page.eval('window.slept'));
       ok(!(await page.eval(T)).includes('was asked to stop'), 'the wait is over on the screen too');
-      ok(s.posts.filter(([, a]) => a === 'load').length === 1, JSON.stringify(s.posts)); ok(profiles[2].formats.values === 'bf16', 'the choice arrived');
+      ok(!s.posts.some(([, a]) => a === 'load'), JSON.stringify(s.posts)); ok(profiles[2].formats.values === 'bf16', 'the choice arrived');
     });
     else await check(`${where}: without the right to change it, the screen says what is loaded and why it is fixed`, async () => {
       const said = await page.eval(T);

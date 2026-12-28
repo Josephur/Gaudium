@@ -213,6 +213,10 @@ test('after a change the server loads the model by itself, and the page follows 
   // the page says that the server restarts, not that it is lost; a restart that does not end is told as away
   assert.ok(away.length && away.every(Boolean)); const job = { waiting:'server', restart:1000, ended:'' };
   assert.deepEqual([restarting(job, 61000), restarting(job, 200000), restarting({ ...job, restart:0 }, 1000), restarting(null)], [true, false, false, false]);
+  // the record of a load that was over before says nothing: then the page asks
+  const o = server({ load:{ model:'B', by:'screen', active:false, error:'' } });
+  await o.jobs.start({ ...planB, context:16384, before:8192 });
+  assert.equal(o.jobs.get().ended, 'ok', o.jobs.get().error); assert.deepEqual(o.posts.map(p => p[0]), ['set_context', 'load']);
   // one that fails is reported with the engine's reason, and the old size comes back
   const f = server({ refuse:(m, ctx) => ctx > 8192 ? 'too large' : '' }), ask = f.api.change;
   f.api.change = async (action, data) => { const r = await ask(action, data); f.load = { model:data.id, by:'screen', active:true, error:'' }; f.left = 2; return r; };

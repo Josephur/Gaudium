@@ -97,7 +97,9 @@ export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause
       const now = changed && await hold(() => api.engine()), own = now && now.load;
       if (now) onEngine(now);
       changed = false;
-      if (!own || own.by !== 'screen' || own.model !== target) {
+      // (a record of a load that is over says nothing about the one that is wanted)
+      const follow = own && own.by === 'screen' && own.model === target && (own.active || own.error || now.state === 'ready' && now.resident === target);
+      if (!follow) {
         const { status } = await hold(() => api.load(target, plan.disabled), true);
         if (status) onEngine(status);
       }
