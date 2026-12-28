@@ -110,6 +110,8 @@ Host tests require OpenSSL 3 (`libssl.so.3`, `libcrypto.so.3` and the `openssl` 
 tools/hygiene.sh
 ```
 
+The compiler must print no warning. CI checks every target with `RUSTFLAGS=-Dwarnings`, by default and with the optional features. Delete code that nothing uses, and mark a helper only tests use `#[cfg(test)]`.
+
 The Rust suite includes the engine duplication check. It detects large exact cross-file copies. Smaller or renamed copies still need review.
 
 ### Host tests with built kernels or a checkpoint
