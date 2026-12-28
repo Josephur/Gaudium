@@ -817,6 +817,9 @@ def control_note(result, batch):
     if batch.get("switches_off"):
         return "Control: without chain or time order, as the plan of an older client means it."
     if result.get("resolved"):
+        # (a NemoChonk load the engine would serve from its wide command area runs here in the common one)
+        if result.get("formats", {}).get("served") == "wide-tiles":
+            return "Control: the engine's program in the common command area, not the one it serves by itself (see above)."
         return "Control: the engine's own program."
     return None
 
@@ -964,7 +967,7 @@ def display_replay(result, b):
             print(f"    Custom order matched {order['matched']}/{order['total']} graph shapes. Moved {row['moved']:,} operations.")
         if row.get("kernels"):
             print("    Replacements bound  " + "  ".join(f"{k} × {v['binds']}" for k, v in row["kernels"].items()))
-        if row["status"] == "ok" and len(got["depths"]) > 1 and not plan["window"]:
+        if row["status"] == "ok" and len(got["depths"]) > 1 and not plan["window"] and not turns:
             print("    By context depth   " + by_depth(got["depths"], plan, row["paired"]["depths"]))
 
 

@@ -748,6 +748,7 @@ class RapidTest(unittest.TestCase):
         self.assertIn("late                       exact at 9 positions",shown)
         self.assertNotIn("% saved",shown)
         self.assertNotIn("Note took-turns",shown)
+        self.assertNotIn("    By context depth",shown)
         # One wrong token is named with its position and with how far the scores are. The session then fails as a screen.
         wrong = self.replay_log(bundle,[*arms[:3],("late","wrong-tokens",whole,8191),arms[4]])
         result = results.parse(wrong,expected=bundle)
