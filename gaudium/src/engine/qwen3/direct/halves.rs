@@ -71,6 +71,12 @@ impl Halves {
         self.second = second;
     }
 
+    /// Whether the state of the next even chunk lies in the second half.
+    #[cfg(feature = "rapid-family")]
+    pub(super) fn second(&self) -> bool {
+        self.second
+    }
+
     /// Moves the state to the `second` half, or to the first.
     pub(super) fn settle(&mut self, s: &mut DagSession, lease: &Lease, second: bool) -> Result<()> {
         if self.second != second {

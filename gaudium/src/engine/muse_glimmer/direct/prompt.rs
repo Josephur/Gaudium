@@ -327,7 +327,7 @@ fn resolve_tile_tail<C>(
 /// The probe observes the source selected here before any final pick. A one-row
 /// step does its own readout, so it never asks for a separate pick.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Pass {
+pub(super) enum Pass {
     Pair,
     Tile,
     Block,
@@ -336,7 +336,7 @@ enum Pass {
 
 // TODO(rusty-bends-overhaul): the pair starts on its grid, contains no embedding override,
 // and the final pick is in the last buffer, before any padding.
-fn select(
+pub(super) fn select(
     plan: PromptPlan, pos: usize, len: usize, most: usize, pairs: bool, blocks: bool, embeds: &EmbedRows,
 ) -> (Pass, usize, Option<usize>) {
     let together = |_, b: crate::engine::direct_prompt::Tile| {

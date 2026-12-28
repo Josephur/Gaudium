@@ -55,7 +55,65 @@ pub(crate) trait Resident {
     fn forward(&mut self, ids: &[i32], pos: usize, decode: bool) -> Result<(), String>;
     fn scores(&mut self) -> Result<Vec<f32>, String>;
     fn end_sample(&self, _status: &str) {}
+
+    // Token replay: the context is filled in blocks of 4,096 positions from position zero. Most
+    // of a block is read with one `extend`, always from a multiple of 4,096. The decode step
+    // then generates the last tokens of the block, each from the token before it
+    // (`forward(&[token], pos, true)`). The engine's own choice after the last row read and after
+    // every generated token is compared with the control's.
+
+    // Read `ids` as the next rows of the request, cut as serving cuts a prompt that ends behind
+    // them: whole tiles first, the readout behind the last row. `pos` is the position of the
+    // first of them. The state of the request is kept, so the next call continues at
+    // `pos + ids.len()`.
+    // TODO(rusty-bends-overhaul): a replay never reads a row at or past the context of the load.
+    fn extend(&mut self, ids: &[i32], pos: usize) -> Result<(), String> {
+        if pos == 0 && ids.len() <= plan::MAX_ROWS {
+            self.forward(ids, 0, false)
+        } else {
+            Err("this model cannot continue a prompt in a replay yet".into())
+        }
+    }
+    // The engine's greedy token after the last row read by `extend` or `forward`.
+    fn pick(&mut self) -> Result<i32, String> {
+        Ok(greedy(&self.scores()?))
+    }
+    // Keep the state of the request at its current position under `slot`, one of
+    // `plan::MAX_MARKS`. The control does so while it fills the context, at the start of each
+    // window. `rewind(slot)` continues from there: the request stands at the kept position with
+    // the kept state, and the next call is `extend` at that position. The rows in front of it
+    // stay as they are on the card, so a rewind never clears or rebuilds rows, and it may go to
+    // a deeper position than the last row read. What is kept outlives `retire` and `rebind`, so
+    // another program can continue from it, and `reset` drops it. `false`: this engine cannot.
+    fn mark(&mut self, _slot: usize) -> Result<bool, String> {
+        Ok(false)
+    }
+    fn rewind(&mut self, _slot: usize) -> Result<(), String> {
+        Err(group::NO_MARK.into())
+    }
 }
+
+/// The greedy token of one row of scores: the first position of the largest score.
+// TODO(rusty-bends-overhaul): the result indexes the row, or is -1 for a row without a comparable score.
+pub(crate) fn greedy(scores: &[f32]) -> i32 {
+    let mut best = (-1i32, f32::NEG_INFINITY);
+    for (i, &v) in scores.iter().enumerate() {
+        if v > best.1 || (best.0 < 0 && !v.is_nan()) {
+            best = (i as i32, v);
+        }
+    }
+    best.0
+}
+
+#[test]
+fn the_greedy_token_is_the_first_largest_score() {
+    assert_eq!(greedy(&[0.5, 2.0, 2.0, -1.0]), 1);
+    assert_eq!(greedy(&[f32::NEG_INFINITY, f32::NEG_INFINITY]), 0);
+    assert_eq!(greedy(&[f32::NAN, -3.0, f32::NAN]), 1);
+    assert_eq!(greedy(&[f32::NAN]), -1);
+    assert_eq!(greedy(&[]), -1);
+}
+
 impl Config {
     pub(crate) fn engine_config(&self) -> Result<super::EngineConfig, String> {
         let mut cfg = super::EngineConfig::new(self.model.clone(), self.kernels.clone());
@@ -83,6 +141,8 @@ fn hash(data: &[u8]) -> String {
 #[derive(Default)]
 struct Binding {
     rows: usize,
+    // A token replay: prompt programs at every position and the decode step run in one request.
+    replay: bool,
     muse: bool,
     prefix: usize,
     weights: plan::Weights,
@@ -164,6 +224,41 @@ pub(crate) fn candidate<T>(
 
 pub(crate) fn rows() -> usize {
     ACTIVE.with_borrow(|v| v.as_ref().map_or(0, |b| b.rows))
+}
+// Whether the bound programs serve a token replay. `rows()` is then the tile of the wide read when
+// the candidates change the prompt programs, and 1 when they change the decode step.
+pub(crate) fn replaying() -> bool {
+    ACTIVE.with_borrow(|v| v.as_ref().is_some_and(|b| b.replay))
+}
+
+// What the adapters of a token replay share.
+
+// Whether a call runs the programs the bound candidates change. A timed round runs one kind. In a
+// token replay one request reads its rows wide and makes reply steps, and the binding names the
+// kind the candidates change: prompt programs for more than one row, the step for one.
+// TODO(rusty-bends-overhaul): in a replay a candidate's order reaches the programs of one kind only.
+pub(crate) fn measures(replaying: bool, rows: usize, decode: bool) -> bool {
+    !replaying || (rows == 1) == decode
+}
+// Runs `f` with the candidate's programs in place of the control's, or with the load's own.
+pub(crate) fn bound<T>(candidate: bool, f: impl FnOnce() -> T) -> T {
+    if candidate {
+        measured(f)
+    } else {
+        f()
+    }
+}
+// The slot of a mark, where it is one a replay has.
+// TODO(rusty-bends-overhaul): no mark is kept or looked for outside the slots of a replay.
+pub(crate) fn mark_slot(slot: usize) -> Result<usize, String> {
+    if slot < plan::MAX_MARKS {
+        Ok(slot)
+    } else {
+        Err(format!(
+            "Rapid replay has {} marks, not a slot {slot}",
+            plan::MAX_MARKS
+        ))
+    }
 }
 // TODO(rusty-bends-overhaul): unsubmitted shapes contribute no matches, moves or signature bytes.
 pub(crate) fn issue_if(
@@ -570,10 +665,11 @@ impl Config {
                 || t.pipeline.is_some_and(|v| v != 1)
                 || t.tile != t.rows.min(1024)
                 || !t.kernels.is_empty()
-                || (t.phase == Phase::Decode && (t.rows != 1 || t.prefix == 0))
-                || (t.phase == Phase::Prefill && t.prefix != 0)
+                || (t.replay.is_none()
+                    && ((t.phase == Phase::Decode && (t.rows != 1 || t.prefix == 0))
+                        || (t.phase == Phase::Prefill && t.prefix != 0)))
             {
-                return Err("use priority or captured orders, prefill from zero or a single decode row after a prefix".into());
+                return Err("use priority or captured orders, prefill from zero, a single decode row after a prefix, or a replay".into());
             }
             self.session.orders(n, t)?;
         }
@@ -641,6 +737,288 @@ struct Round<'a> {
     pages: Option<usize>,
     seen: BTreeMap<String, String>,
     selected: BTreeSet<usize>,
+    // The control's replay of the whole stream, and the programs of its short repeats.
+    record: Option<group::Walk>,
+    anchor: Option<String>,
+    // With windows: what the control's own pass through them submitted and met.
+    twin: Option<Twin>,
+}
+
+/// What the control shows in the windows when it replays them as a candidate does. The whole
+/// fill cannot tell: it submits the programs of every depth, in another order.
+struct Twin {
+    used: BTreeSet<usize>,
+    graphs: BTreeSet<String>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    Record,
+    /// With windows: the control replays them once the way a candidate does, deepest first.
+    Twin,
+    Candidate,
+    Anchor,
+}
+
+/// The loaded model as a replay sees it.
+struct Lane<'a, A> {
+    c: &'a Config,
+    a: &'a mut A,
+    label: String,
+}
+
+impl<A: Resident> group::Stream for Lane<'_, A> {
+    fn turn(&mut self, block: usize, pos: usize, total: usize) -> Result<(), String> {
+        let s = &self.c.session;
+        // The queue may want the card for a short job between two parts of a long replay.
+        if group::queue_turn(block) {
+            s.gate("end")?;
+            s.available()?;
+            s.gate("begin")?;
+        } else {
+            s.available()?;
+        }
+        self.c
+            .live
+            .set_phase("prefill", format!("Rapid replay {pos}/{total}"));
+        Ok(())
+    }
+    fn start(&mut self) -> Result<(), String> {
+        self.a.reset(&[])
+    }
+    fn read(&mut self, ids: &[i32], pos: usize) -> Result<(), String> {
+        self.a.extend(ids, pos)
+    }
+    fn step(&mut self, token: i32, pos: usize) -> Result<(), String> {
+        self.a.forward(&[token], pos, true)
+    }
+    // A choice after every row would cost a readout per row. The scores after the last row
+    // already depend on every row of the block, and they are compared bit for bit.
+    fn pick(&mut self) -> Result<i32, String> {
+        self.a.pick()
+    }
+    fn scores(&mut self) -> Result<Vec<f32>, String> {
+        self.a.scores()
+    }
+    fn settled(&mut self) -> Result<(), String> {
+        self.a.check_sample()
+    }
+    fn mark(&mut self, slot: usize, _pos: usize) -> Result<(), String> {
+        if self.a.mark(slot)? {
+            Ok(())
+        } else {
+            Err(group::NO_MARK.into())
+        }
+    }
+    fn rewind(&mut self, slot: usize, _pos: usize) -> Result<(), String> {
+        self.a.rewind(slot)
+    }
+    fn reached(&mut self, done: usize, all: usize) {
+        event(&format!("progress\t{}\t{done}\t{all}", self.label));
+    }
+}
+
+impl Round<'_> {
+    // One replay of the stream: by the control as the record, by a candidate, or by the control
+    // again over the first tiles after a candidate.
+    fn replay(
+        &mut self,
+        c: &Config,
+        a: &mut impl Resident,
+        t: &Trial,
+        part: Part,
+    ) -> Result<(String, usize, Option<usize>), String> {
+        let n = self.n;
+        let id = &t.id;
+        let replay = t.replay.ok_or("not a replay")?;
+        let blocks = t.rows / plan::BLOCK_ROWS;
+        // With windows the control keeps the request at the start of each while it fills the
+        // context. A candidate replays them deepest first, so each still finds the control's
+        // rows in front of it. The control then repeats them from the first, which also puts
+        // its own rows back.
+        let windows = if replay.window == 0 {
+            Vec::new()
+        } else {
+            replay.windows(blocks)
+        };
+        let spans = match part {
+            Part::Record => vec![(0, blocks)],
+            Part::Candidate | Part::Twin => replay.windows(blocks).into_iter().rev().collect(),
+            Part::Anchor => replay.repeats(blocks),
+        };
+        // The control's fill shows its state wherever a later repeat of it ends.
+        let ends: Vec<usize> = match part {
+            Part::Record => replay.repeats(blocks).iter().map(|s| s.1).collect(),
+            _ => Vec::new(),
+        };
+        let route = group::Route {
+            spans: &spans,
+            windows: &windows,
+            keep: part == Part::Record && !windows.is_empty(),
+            ends: &ends,
+        };
+        let control = part != Part::Candidate;
+        c.live.set_phase("prefill", format!("Rapid replay {id}"));
+        let orders = c.session.orders(n, t)?;
+        let start = Instant::now();
+        a.retire()?;
+        ACTIVE.set(Some(Binding {
+            rows: if t.phase == Phase::Decode {
+                1
+            } else {
+                plan::MAX_ROWS
+            },
+            replay: true,
+            muse: c.family == "muse",
+            selected: self.selected.clone(),
+            weights: t.weights,
+            orders,
+            ..Default::default()
+        }));
+        let bound = rows();
+        if let Err(e) = a.rebind(0, bound) {
+            ACTIVE.take();
+            if control {
+                return Err(e);
+            }
+            println!("{}", self.rejected(id, "refused", &e));
+            return Ok(("refused".into(), 0, None));
+        }
+        let warm = start.elapsed().as_micros();
+        let positions = spans.iter().map(|s| (s.1 - s.0) * plan::BLOCK_ROWS).sum::<usize>();
+        c.live.begin_request(positions as u64, "Rapid", id);
+        let mut lane = Lane {
+            c,
+            a: &mut *a,
+            label: format!("{n}\t{id}"),
+        };
+        let done = group::walk(&mut lane, &c.tokens, replay, route, self.record.as_ref());
+        let outcome = if done.is_ok() { "done" } else { "error" };
+        c.live.end_request_with(outcome);
+        a.end_sample(outcome);
+        let w = match done {
+            Ok(w) => w,
+            Err(e) => {
+                // No later call may run under this replay's programs.
+                ACTIVE.take();
+                return Err(e);
+            }
+        };
+        let evidence = ACTIVE.with_borrow_mut(|a| a.as_mut().unwrap().evidence());
+        let binding = ACTIVE.take().unwrap();
+        let sig = hash(&evidence.encoded);
+        let mut status = "ok".to_string();
+        let (mut wrong, mut first) = (0, None);
+        if !w.finite {
+            if control {
+                return Err("missing or nonfinite control logits".into());
+            }
+            status = "nonfinite".into();
+        } else if let Some(record) = &self.record {
+            let (verdict, count, at) = group::against(record, &w, replay)?;
+            (status, wrong, first) = (verdict.into(), count, at);
+        }
+        // A replay of the windows submits the programs of the windows only, so there the
+        // control's own pass through them is the measure.
+        let wanted = self.twin.as_ref().map_or(&self.selected, |t| &t.used);
+        let same = *wanted == binding.used;
+        if part == Part::Record {
+            self.references
+                .check(n, t, &w.picks, &group::mark_bits(&w))?;
+            self.selected = binding.used.clone();
+        } else if part == Part::Candidate && !same {
+            return Err("submitted Rapid programs changed since the control's replay".into());
+        } else if !binding.used.is_subset(&self.selected) {
+            return Err("the control's repeat submitted a program its replay did not".into());
+        }
+        if evidence.graphs == 0 {
+            return Err("no reorderable program was bound".into());
+        }
+        // An order for a graph the windows never meet cannot be used in a replay of the windows.
+        let aimed = binding
+            .orders
+            .keys()
+            .filter(|graph| self.twin.as_ref().map_or(true, |t| t.graphs.contains(*graph)))
+            .count();
+        if control {
+            if let Some(free) = a.control_pages() {
+                check_pages(&mut self.pages, free)?;
+            }
+            if part == Part::Twin {
+                if status != "ok" || self.twin.is_some() {
+                    return Err("control changed after replay".into());
+                }
+                // A candidate with these programs is the control.
+                self.seen.insert(sig.clone(), id.clone());
+                self.twin = Some(Twin {
+                    used: binding.used.clone(),
+                    graphs: evidence.catalog.keys().cloned().collect(),
+                });
+            } else {
+                let known = if part == Part::Record {
+                    &mut self.control
+                } else {
+                    &mut self.anchor
+                };
+                if status != "ok" || known.as_ref().is_some_and(|old| *old != sig) {
+                    return Err("control changed after replay".into());
+                }
+                *known = Some(sig.clone());
+            }
+        } else if status == "ok" {
+            if aimed != evidence.hits.len() || (t.orders.is_some() && aimed == 0) {
+                status = "unused-graph".into();
+            } else if let Some(old) = self.seen.get(&sig) {
+                status = format!("duplicate-{old}");
+            } else {
+                self.seen.insert(sig.clone(), id.clone());
+            }
+        }
+        if part == Part::Record {
+            self.seen.insert(sig.clone(), id.clone());
+            let data: String = evidence
+                .catalog
+                .iter()
+                .map(|(k, (count, shape))| format!("{k}\t{count}\t{shape}\n"))
+                .collect();
+            fs::write(c.session.root.join(format!("graphs-{n:03}.tsv")), data)
+                .map_err(|e| e.to_string())?;
+            fs::write(
+                c.session.root.join(format!("replay-{n:03}.record")),
+                group::record_bytes(&w, replay),
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        self.seq += 1;
+        let (g, nodes, m) = (evidence.graphs, evidence.nodes, evidence.moved);
+        println!(
+            "RAPID\tworker\t{n}\t{id}\t0\t{}\t{}\t{sig}\t{g}\t{nodes}\t{m}\t0\t-",
+            std::process::id(),
+            self.seq
+        );
+        if let Some(pin) = &t.orders {
+            // An order for no graph of the windows is shown against all it names.
+            let total = if aimed == 0 { binding.orders.len() } else { aimed };
+            println!(
+                "RAPID\torder\t{n}\t{id}\t{}\t{total}\t{pin}",
+                evidence.hits.len()
+            )
+        }
+        let found = (wrong, first);
+        for line in group::walk_lines((n, id), replay, &w, self.record.as_ref(), found, hash) {
+            println!("RAPID\t{line}");
+        }
+        println!(
+            "RAPID\tarm\t{n}\t{id}\t{status}\t{warm}\t{g}\t{nodes}\t{m}\t0\t{}\t{}",
+            (w.wide_ns + w.step_ns).max(1),
+            hash(sig.as_bytes())
+        );
+        let found = (status, wrong, first.map(|(block, k)| replay.predicted(block, k)));
+        if part == Part::Record {
+            self.record = Some(w);
+        }
+        Ok(found)
+    }
 }
 impl Round<'_> {
     // TODO(rusty-bends-overhaul): a refused arm advances sequence once and contributes no timings or bindings.
@@ -905,13 +1283,6 @@ impl<A: Resident> group::Rounds for Loaded<'_, A> {
         let a = &mut *self.a;
         let base = ts[0].control();
         let round = Instant::now();
-        println!(
-            "RAPID\tround\t{n}\t{:?}\t{}\t{}\t{}\t{pin}\t{samples}",
-            base.phase,
-            base.prefix,
-            base.rows,
-            ts.len()
-        );
         let mut r = Round {
             references: &mut self.references,
             samples: *samples,
@@ -922,7 +1293,62 @@ impl<A: Resident> group::Rounds for Loaded<'_, A> {
             pages: None,
             seen: BTreeMap::new(),
             selected: BTreeSet::new(),
+            record: None,
+            anchor: None,
+            twin: None,
         };
+        if let Some(replay) = base.replay {
+            // One replay per arm. The control's is the record every candidate is compared with.
+            let blocks = base.rows / plan::BLOCK_ROWS;
+            println!(
+                "RAPID\tround\t{n}\tReplay{:?}\t0\t{}\t{}\t{pin}\t1",
+                base.phase,
+                base.rows,
+                ts.len()
+            );
+            let (own, again) = (replay.windows(blocks), replay.repeats(blocks));
+            event(&format!(
+                "walk\t{n}\t{blocks}\t{}\t{}\t{}\t{}\t{}",
+                plan::BLOCK_ROWS,
+                replay.generate,
+                replay.window,
+                group::stretches(&own),
+                group::stretches(&again)
+            ));
+            let arm = Instant::now();
+            s.attempt(|| r.replay(c, a, &base, Part::Record).map(drop))?;
+            let walk_us = arm.elapsed().as_micros();
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|e| e.to_string())?
+                .as_secs();
+            let left = group::seconds_left(s.end, now);
+            let each = own.iter().chain(&again).map(|s| s.1 - s.0).sum();
+            let cold = replay.window != 0;
+            if let Err((need, left)) = plan::replay_fits(walk_us, blocks, each, cold, ts.len(), left) {
+                event(&format!("skipped\t{n}\t{need}\t{left}"));
+                return Ok(false);
+            }
+            if cold {
+                s.attempt(|| r.replay(c, a, &base, Part::Twin).map(drop))?;
+            }
+            for t in ts {
+                s.attempt(|| {
+                    r.replay(c, a, t, Part::Candidate)?;
+                    r.replay(c, a, &base, Part::Anchor).map(drop)
+                })?
+            }
+            self.seq = r.seq;
+            event(&format!("complete\t{n}\t{}", round.elapsed().as_micros()));
+            return Ok(true);
+        }
+        println!(
+            "RAPID\tround\t{n}\t{:?}\t{}\t{}\t{}\t{pin}\t{samples}",
+            base.phase,
+            base.prefix,
+            base.rows,
+            ts.len()
+        );
         let arm = Instant::now();
         s.attempt(|| r.arm(c, a, &base, true))?;
         let arm_us = arm.elapsed().as_micros();
@@ -1011,7 +1437,7 @@ pub fn command() -> Result<(), String> {
     if !(1..=MAX_ROUNDS).contains(&s.rounds)
         || !(2..=20).contains(&s.samples)
         || s.wait > 120
-        || !(1024..=8192).contains(&context)
+        || !(1024..=plan::MAX_CONTEXT as u32).contains(&context)
         || context % 1024 != 0
     {
         return Err("invalid Direct session limits".into());
@@ -1019,7 +1445,8 @@ pub fn command() -> Result<(), String> {
     let model = PathBuf::from(model);
     let tokenizer =
         crate::tokenizer::Tokenizer::from_model_dir(&model).map_err(|e| e.to_string())?;
-    let tokens = tokenizer.encode(&read(Path::new(prompt), 2 << 20)?, false);
+    // A replay reads a stream as long as the context: allow the text of a million tokens.
+    let tokens = tokenizer.encode(&read(Path::new(prompt), 16 << 20)?, false);
     if tokens.is_empty() || tokens.iter().any(|x| *x < 0) {
         return Err("invalid token input".into());
     }
@@ -1081,6 +1508,8 @@ pub fn command() -> Result<(), String> {
     let total = budget(b)?;
     c.budget = b;
     println!("RAPID\tgroup\t1\t{}", b.blocks);
+    // (the plan line admits BF16 only, and `config` loads the weights in BF16)
+    println!("RAPID\tformats\tweights=bf16\tkv=bf16");
     println!(
         "RAPID\tbudget\t0\t{}\t{total}\t0\t{}\t{}\t0\t0\t{}\t{}",
         b.usable,
@@ -1299,6 +1728,336 @@ mod tests {
         fs::remove_dir_all(c.session.root).unwrap();
     }
 
+    // A model whose answer after a row depends on every token read so far. The first priority
+    // weight of the bound candidate selects a fault.
+    struct Toy {
+        state: u64,
+        pos: usize,
+        last: Vec<i32>,
+        mode: i32,
+        broken: bool,
+        walks: usize,
+        kept: Vec<Option<(u64, usize)>>,
+    }
+    const WRONG: usize = 8191;
+    // A generated position that no window of a twelve-block replay covers.
+    const UNSEEN: usize = 5 * 4096 + 4095;
+    impl Toy {
+        fn new() -> Self {
+            Toy {
+                state: 0,
+                pos: 0,
+                last: vec![],
+                mode: 0,
+                broken: false,
+                walks: 0,
+                kept: vec![],
+            }
+        }
+        fn eat(&mut self, id: i32) -> i32 {
+            self.state = self
+                .state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(id as u64 + 1);
+            self.pos += 1;
+            let pick = ((self.state >> 33) % 50) as i32;
+            // One wrong token: the one generated for position WRONG, or with mode 4 for UNSEEN.
+            pick + i32::from((self.mode == 1 || self.broken) && self.pos == WRONG)
+                + i32::from(self.mode == 4 && self.pos == UNSEEN)
+        }
+    }
+    impl Resident for Toy {
+        fn retire(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn rebind(&mut self, prefix: usize, rows: usize) -> Result<(), String> {
+            assert!(replaying() && prefix == 0 && rows == plan::MAX_ROWS);
+            self.mode = ACTIVE.with_borrow(|a| a.as_ref().unwrap().weights.0[0]);
+            let key = format!("toy-{}", self.mode);
+            ACTIVE.with_borrow_mut(|a| a.as_mut().unwrap().issued.push(graph(&key)));
+            // A candidate that damages the load: every later program answers wrongly.
+            self.broken |= self.mode == 5;
+            if self.mode == 9 {
+                return Err("no such program".into());
+            }
+            Ok(())
+        }
+        fn reset(&mut self, prefix: &[i32]) -> Result<(), String> {
+            assert!(prefix.is_empty());
+            (self.state, self.pos, self.walks) = (0, 0, self.walks + 1);
+            self.kept.clear();
+            Ok(())
+        }
+        fn forward(&mut self, ids: &[i32], pos: usize, decode: bool) -> Result<(), String> {
+            assert!(decode && ids.len() == 1 && pos == self.pos);
+            self.last = vec![self.eat(ids[0])];
+            Ok(())
+        }
+        fn extend(&mut self, ids: &[i32], pos: usize) -> Result<(), String> {
+            // Every block starts on the grid and reads all rows that are not generated.
+            assert!(pos == self.pos && pos % plan::BLOCK_ROWS == 0 && ids.len() == 4094);
+            self.last = ids.iter().map(|&id| self.eat(id)).collect();
+            Ok(())
+        }
+        fn mark(&mut self, slot: usize) -> Result<bool, String> {
+            assert!(slot < plan::MAX_MARKS && self.pos % plan::BLOCK_ROWS == 0);
+            self.kept.resize(self.kept.len().max(slot + 1), None);
+            self.kept[slot] = Some((self.state, self.pos));
+            Ok(true)
+        }
+        fn rewind(&mut self, slot: usize) -> Result<(), String> {
+            (self.state, self.pos) = self.kept[slot].ok_or("nothing kept")?;
+            Ok(())
+        }
+        fn pick(&mut self) -> Result<i32, String> {
+            Ok(*self.last.last().unwrap())
+        }
+        fn scores(&mut self) -> Result<Vec<f32>, String> {
+            // Mode 2 changes a score late in the stream and leaves every token as it was.
+            let late = self.mode == 2 && self.pos > 6000;
+            Ok(vec![(self.state >> 40) as f32, f32::from(u8::from(late))])
+        }
+    }
+
+    fn replay_config(lines: &[&str]) -> Config {
+        let mut s = session();
+        s.wait = 0;
+        fs::create_dir(s.dir(1)).unwrap();
+        fs::write(s.dir(1).join("plan"), lines.join("\n")).unwrap();
+        Config {
+            session: s,
+            closing: Default::default(),
+            start: Instant::now(),
+            parent: 1,
+            model: Default::default(),
+            kernels: Default::default(),
+            h6: Default::default(),
+            context: 12 * 4096,
+            pci: String::new(),
+            family: "test".into(),
+            live: crate::live_report::LiveReporter::disabled(),
+            usable: 0,
+            tokens: (0..12 * 4096).map(|i| i * 7 % 50).collect(),
+            budget: Budget::default(),
+        }
+    }
+
+    fn replay_line(id: &str, mode: i32) -> String {
+        format!("{id}\treplay-prefill\t0\t12288\t1024\t0\t0\t0\t{mode},0,0,0,0,0\t-\t-\t-\t2:0")
+    }
+
+    // Twelve blocks with windows: the first three, two around 32,768 and the last two.
+    fn window_line(id: &str, mode: i32) -> String {
+        replay_line(id, mode)
+            .replace("12288", "49152")
+            .replace("2:0", "2:2")
+    }
+
+    #[test]
+    fn a_replay_measures_the_kind_of_program_its_candidates_change() {
+        // a timed round measures what it runs, whatever the binding says
+        for rows in [0, 1, 512, 1024, 4096] {
+            assert!(measures(false, rows, true) && measures(false, rows, false));
+        }
+        // a replay of prompt candidates reads wide with their programs and steps with the load's own
+        assert!(measures(true, plan::MAX_ROWS, false) && !measures(true, plan::MAX_ROWS, true));
+        assert!(measures(true, 1, true) && !measures(true, 1, false));
+        assert!(bound(false, || 7) == 7);
+    }
+
+    #[test]
+    fn a_mark_has_one_of_the_slots_of_a_replay() {
+        for slot in 0..plan::MAX_MARKS {
+            assert_eq!(mark_slot(slot).unwrap(), slot);
+        }
+        assert!(mark_slot(plan::MAX_MARKS).is_err() && mark_slot(usize::MAX).is_err());
+    }
+
+    #[test]
+    fn a_replay_compares_every_checked_position_with_the_controls_record() {
+        {
+            let lines: Vec<_> = [("exact", 3), ("wrong", 1), ("scores", 2), ("none", 9)]
+                .map(|(id, mode)| replay_line(id, mode))
+                .into();
+            let c = replay_config(&lines.iter().map(String::as_str).collect::<Vec<_>>());
+            let (_, ts, _) = c.batch(1).unwrap();
+            let base = ts[0].control();
+            let mut references = References::default();
+            let mut r = Round {
+                references: &mut references,
+                samples: 1,
+                n: 1,
+                seq: 0,
+                reference: None,
+                control: None,
+                pages: None,
+                selected: Default::default(),
+                seen: Default::default(),
+                record: None,
+                anchor: None,
+                twin: None,
+            };
+            let mut toy = Toy::new();
+            let ok = |v: (&str, usize, Option<usize>)| Ok((v.0.to_string(), v.1, v.2));
+            let found = r.replay(&c, &mut toy, &base, Part::Record);
+            assert_eq!(found, ok(("ok", 0, None)));
+            // Three blocks, the last two tokens of each generated: 12,288 positions, each filled once.
+            assert_eq!(toy.pos, 12288);
+            let record = r.record.as_ref().unwrap();
+            // One choice after the rows read in a block and one after each generated token.
+            assert_eq!(record.picks.len(), 9);
+            assert_eq!(record.marks.len(), 9);
+            assert_eq!((record.steps, record.depths.len()), (6, 2));
+            assert_eq!((record.depths[0].1, record.depths[1].1), (2, 3));
+            let kept = fs::read(c.session.root.join("replay-001.record")).unwrap();
+            assert_eq!(kept.len(), 28 + 9 * (20 + 8 * group::NEAR));
+            assert!(c.session.root.join("graphs-001.tsv").is_file());
+            let mut results = vec![];
+            for t in &ts {
+                results.push(r.replay(&c, &mut toy, t, Part::Candidate).unwrap());
+                // The control answers the first blocks as before, whatever the candidate did.
+                let anchor = r.replay(&c, &mut toy, &base, Part::Anchor);
+                assert_eq!(anchor, ok(("ok", 0, None)));
+                assert_eq!(toy.pos, 8192);
+            }
+            let status: Vec<_> = results.iter().map(|x| x.0.as_str()).collect();
+            assert_eq!(status, ["ok", "wrong-tokens", "same-tokens", "refused"]);
+            assert_eq!(results[1], ("wrong-tokens".into(), 1, Some(WRONG)));
+            // A second control replay is the same program with the same answer.
+            let again = replay_line("again", 0);
+            let again = &plan::batch(&again).unwrap()[0];
+            let found = r.replay(&c, &mut toy, again, Part::Candidate).unwrap();
+            assert_eq!(found.0, "duplicate-control");
+            // A candidate that damaged the load is caught by the control that follows it.
+            let harm = replay_line("harm", 5);
+            let harm = &plan::batch(&harm).unwrap()[0];
+            assert_eq!(
+                r.replay(&c, &mut toy, harm, Part::Candidate).unwrap().0,
+                "wrong-tokens"
+            );
+            let after = r.replay(&c, &mut toy, &base, Part::Anchor);
+            assert_eq!(after.unwrap_err(), "control changed after replay");
+            assert!(ACTIVE.take().is_none());
+            fs::remove_dir_all(c.session.root).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_replay_round_runs_the_record_then_every_candidate_and_its_control() {
+        let lines = [replay_line("exact", 3), replay_line("wrong", 1)];
+        let c = replay_config(&lines.iter().map(String::as_str).collect::<Vec<_>>());
+        let mut toy = Toy::new();
+        assert_eq!(rounds(&c, &mut toy), Ok("done"));
+        // The record, then two candidates, each followed by the control's short repeat.
+        assert_eq!(toy.walks, 5);
+        assert!(ACTIVE.take().is_none());
+        // The lease must hold every candidate and its control before the first one starts.
+        let mut late = replay_config(&lines.iter().map(String::as_str).collect::<Vec<_>>());
+        late.session.end = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 60;
+        toy.walks = 0;
+        assert_eq!(rounds(&late, &mut toy), Ok("lease"));
+        assert_eq!(toy.walks, 1);
+        for c in [c, late] {
+            fs::remove_dir_all(c.session.root).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_replay_with_windows_fills_the_context_once_and_checks_the_candidates_in_the_windows() {
+        let lines = [
+            window_line("exact", 3),
+            window_line("wrong", 1),
+            window_line("unseen", 4),
+        ];
+        let c = replay_config(&lines.iter().map(String::as_str).collect::<Vec<_>>());
+        let (_, ts, _) = c.batch(1).unwrap();
+        let base = ts[0].control();
+        let mut references = References::default();
+        let mut r = Round {
+            references: &mut references,
+            samples: 1,
+            n: 1,
+            seq: 0,
+            reference: None,
+            control: None,
+            pages: None,
+            selected: Default::default(),
+            seen: Default::default(),
+            record: None,
+            anchor: None,
+            twin: None,
+        };
+        let mut toy = Toy::new();
+        let found = r.replay(&c, &mut toy, &base, Part::Record).unwrap();
+        assert_eq!((found.0.as_str(), toy.pos, toy.walks), ("ok", 49152, 1));
+        // The control kept the request at the start of every window.
+        let starts: Vec<_> = toy.kept.iter().map(|k| k.unwrap().1 / 4096).collect();
+        assert_eq!(starts, [0, 7, 10]);
+        // Before the candidates the control replays the windows once in their order. A candidate
+        // with the programs of that pass is the control. The whole fill cannot show it: it
+        // submits its programs in another order.
+        let twin = r.replay(&c, &mut toy, &base, Part::Twin).unwrap();
+        assert_eq!((twin.0.as_str(), toy.pos, toy.walks), ("ok", 3 * 4096, 1));
+        let same = Trial {
+            id: "same".into(),
+            ..base.clone()
+        };
+        let found = r.replay(&c, &mut toy, &same, Part::Candidate).unwrap();
+        assert_eq!(found, ("duplicate-control".into(), 0, None));
+        let anchor = r.replay(&c, &mut toy, &base, Part::Anchor).unwrap();
+        assert_eq!((anchor.0.as_str(), toy.pos), ("ok", 49152));
+        let mut status = vec![];
+        for t in &ts {
+            let got = r.replay(&c, &mut toy, t, Part::Candidate).unwrap();
+            // A candidate ends in the first window, the control's repeat in the last.
+            assert_eq!(toy.pos, 3 * 4096);
+            status.push((got.0, got.2));
+            let anchor = r.replay(&c, &mut toy, &base, Part::Anchor).unwrap();
+            assert_eq!((anchor.0.as_str(), toy.pos), ("ok", 49152));
+        }
+        // No candidate filled the context again. A wrong token inside a window is found. One
+        // that no window covers is not: only a replay of the whole context shows it.
+        assert_eq!(toy.walks, 1);
+        assert_eq!(
+            status,
+            [
+                ("ok".to_string(), None),
+                ("wrong-tokens".to_string(), Some(WRONG)),
+                ("ok".to_string(), None)
+            ]
+        );
+        assert!(ACTIVE.take().is_none());
+        fs::remove_dir_all(c.session.root).unwrap();
+        let whole = window_line("unseen", 4).replace("2:2", "2:0");
+        let c = replay_config(&[whole.as_str()]);
+        let (_, ts, _) = c.batch(1).unwrap();
+        let mut references = References::default();
+        let mut r = Round {
+            references: &mut references,
+            samples: 1,
+            n: 1,
+            seq: 0,
+            reference: None,
+            control: None,
+            pages: None,
+            selected: Default::default(),
+            seen: Default::default(),
+            record: None,
+            anchor: None,
+            twin: None,
+        };
+        let mut toy = Toy::new();
+        r.replay(&c, &mut toy, &ts[0].control(), Part::Record).unwrap();
+        let got = r.replay(&c, &mut toy, &ts[0], Part::Candidate).unwrap();
+        assert_eq!(got, ("wrong-tokens".into(), 1, Some(UNSEEN)));
+        assert!(ACTIVE.take().is_none());
+        fs::remove_dir_all(c.session.root).unwrap();
+    }
+
     #[test]
     fn samples_are_local_to_the_round() {
         let s = session();
@@ -1336,6 +2095,9 @@ mod tests {
             pages: None,
             selected: Default::default(),
             seen: Default::default(),
+            record: None,
+            anchor: None,
+            twin: None,
         };
         for (seq, status) in [(8, "refused"), (9, "nonfinite")] {
             let row = r.rejected("arm", status, &"bad\té\r\n".repeat(100));

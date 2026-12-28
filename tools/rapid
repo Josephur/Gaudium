@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 sys.dont_write_bytecode = True
-from rapid_lib import adapter, kernels, orders, plans, results
+from rapid_lib import adapter, kernels, orders, plans, results, scope
 
 
 def parser():
@@ -18,6 +18,7 @@ def parser():
         description="Rapid checks many Direct programs on one model load.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Start here
+  rapid scope                                        What Rapid can show and what it cannot
   rapid plan prefill --model flash --count 6          Check six ideas offline
   rapid run prefill --model flash --count 6 --wait 120
   rapid next ID decode --count 6                     Can be sent early
@@ -26,7 +27,7 @@ def parser():
 
 A run that lost its terminal keeps going. Use attach ID to follow it again,
 collect ID to fetch and check what the server has, cancel ID to stop it.
-Set --minutes 12..25 and --wait on run. For next use only --count or
+Set --minutes 12..25 (up to 90 with --replay) and --wait on run. For next use only --count or
 --variants, plus optional --rows, --prefix and --samples. Other settings stay fixed.
 Use run only with queue permission. Omit --wait to release automatically.
 Use --variants FILE in place of --count to try your own ideas. See docs/rapid.md.""")
@@ -39,18 +40,20 @@ Use --variants FILE in place of --count to try your own ideas. See docs/rapid.md
     ):
         a = cmds.add_parser(name, help=help_text)
         if name in ("run", "next"):
-            a.epilog = ("Set --minutes 12..25, --wait, --repeat, model, cards, prompt, "
+            a.epilog = ("Set --minutes 12..25 (up to 90 with --replay), --wait, --repeat, model, cards, prompt, "
                         "context, KV and scratch on run. next takes one phase and only --count or "
                         "--variants, plus optional --rows, --prefix and --samples.")
         if name == "next":
             a.add_argument("session", help="exact session id printed by run --wait")
         a.add_argument("phase", choices=("prefill", "decode") if name in ("init","next") else ("prefill", "decode", "both"))
-        a.add_argument("--count", type=int, help="number of built-in candidates (default 20, maximum 64)")
+        a.add_argument("--count", type=int, help="number of built-in candidates (default 20. In a replay 6 in quick mode and 2 with --full. Maximum 64)")
         a.add_argument("--rows", type=int, help="measured rows, prefill 32..1024 by 32, then 2048..8192 by 1024, or decode 1..16 (defaults 1024 and 1)")
         if name != "next":
             a.add_argument("--baseline", metavar="JSON", help='override what the engine resolves for the control, as text or a file, for example '
                            '\'{"prefill":{"chain":true}}\'. Without it, or with none, the control is the engine\'s own program. nano and flash only')
         if name == "init":
+            a.add_argument("--replay", nargs="?", const=True, metavar="TOKENS|max", help="print the built-in list of a replay instead: "
+                           "orders only, no switch candidates. The same list suits a timed screen, so one file can go through both")
             a.add_argument("--model", choices=plans.MODELS, default="nano")
             a.add_argument("--cards", type=int, choices=range(1,9), default=1, help="include pipeline examples for multi-tile prefill")
             a.formatter_class=argparse.RawDescriptionHelpFormatter
@@ -70,8 +73,20 @@ Use order, kernel or changes to generate lists for code experiments."""
         else:
             a.add_argument("--prefill", action="append", metavar="JSON", help="prefill list for both phases. Repeat to combine files")
             a.add_argument("--decode", action="append", metavar="JSON", help="decode list for both phases. Repeat to combine files")
-        a.add_argument("--prefix", type=int, help="real tokens before replay, multiples of 32 through 8192, limited by prompt and context (default 0 prefill or 1024 decode)")
+        a.add_argument("--prefix", type=int, help="real tokens before the measured rows, multiples of 32 through 8192, limited by prompt and context (default 0 prefill or 1024 decode)")
         a.add_argument("--samples", type=int, help="warm samples per arm, 2..20 (default 3 for prefill and 7 for decode)")
+        a.add_argument("--replay", metavar="TOKENS|max", help="check the candidates over a long context in place of one timed tile: fill this many "
+                       "positions, a multiple of 4096, or with max the whole rated context. A block of 4096 is read wide from a long real "
+                       "text, and its last tokens are generated. Each candidate must give the control's token and scores at every "
+                       "checked position. A screen, not a generation result. See rapid scope")
+        a.add_argument("--generate", type=int, metavar="N", help="tokens the decode step generates one at a time at the end of every block of a "
+                       "replay, 0..512 (default 32, and decode candidates need at least 1). Only these count as generated")
+        a.add_argument("--full", action="store_true", help="every candidate of a replay fills the whole context. Without it, on the models "
+                       "with quick mode, the control fills it once and each candidate replays windows at both ends and around 8K, 32K, 64K, 128K, "
+                       "250K and 512K (quick mode). The other models always fill it whole")
+        if name == "run":
+            a.epilog = (a.epilog or "") + (" Who may start a card session is the site's rule. An identity without that right is stopped before the queue with "
+                        "a message: check the plan with --prepare-only and hand the exact command to the session owner.")
         if name != "plan":
             a.add_argument("--allow-unbound", action="store_true", help="queue kernel replacements even when the latest matching control never bound their target")
         if name == "next":
@@ -81,7 +96,8 @@ Use order, kernel or changes to generate lists for code experiments."""
         a.add_argument("--cards", type=int, choices=range(1,9),
                        help="workers in the same grant and placement, 1..8 (default 1, or 4 with --model flash). The queue may impose a lower limit")
         a.add_argument("--kv", choices=("bf16","fp8"), default="bf16", help="fixed KV format (default bf16)")
-        a.add_argument("--context", type=int, help="context (default 4096 on gemma4, inkling2 and qwen4, otherwise 8192)")
+        a.add_argument("--context", type=int, help="context (default 4096 on gemma4, inkling2 and qwen4, otherwise 8192. A replay takes the "
+                       "smallest context that holds it, and --replay max the model's rated maximum)")
         a.add_argument("--reserve-mib", default="auto", help="extra HBM scratch. auto reserves up to 128 MiB when it fits, 0 disables")
         a.add_argument("--repeat", type=int, default=1, help="1..8 rounds alternating order, keeping weights loaded")
         a.add_argument("--wait", type=int, default=0, help="idle seconds to accept another round, 0..120 (default 0)")
@@ -92,8 +108,10 @@ Use order, kernel or changes to generate lists for code experiments."""
             a.add_argument("--engine", help="immutable engine revision selected before queuing")
             a.add_argument("--out", help="new directory for --prepare-only evidence instead of the site session store")
             a.add_argument("--prepare-only", action="store_true", help="do the queue host preflight, then stop before requesting a grant")
-            a.add_argument("--prompt", choices=("a","b","ab"), default="a", help="real prompt, b is the holdout. Use ab to join both for a longer run")
-            a.add_argument("--minutes", type=int, choices=range(12,26), metavar="12..25", default=12, help="maximum queued session length (default 12)")
+            a.add_argument("--prompt", choices=("a","b","ab","stream"), help="real prompt, b is the holdout. Use ab to join both for a longer run. "
+                           "stream is a long real text, as much of it as the context holds (default a, or stream with --replay)")
+            a.add_argument("--minutes", type=int, metavar="12..25", default=12, help="maximum queued session length (default 12). "
+                           "A replay may take up to 90. Book what run --prepare-only prints, never the maximum as a margin")
     for name, help_text in (
         ("doctor", "check the engine hooks without compiling or opening a card"),
         ("build", "compile the private runner once, outside the source tree"),
@@ -114,6 +132,7 @@ Use order, kernel or changes to generate lists for code experiments."""
             a.add_argument("--active", metavar="TSV", help="only rebuild targets used in this kernels-NNN.tsv control capture")
             a.add_argument("commit", help="commit with TPC source edits and updated pins")
             a.add_argument("--out", required=True, help="new output directory for reproducible edits")
+    cmds.add_parser("scope", help="what Rapid is good at, what works only with limits, and what it cannot show")
     a = cmds.add_parser("order", help="run trusted local Python planners on captured graphs and save their checked orders")
     a.add_argument("graphs", help="graphs-NNN.tsv from a previous round")
     a.add_argument("planners", nargs="+", help="trusted local .py scripts defining order(nodes) or planners")
@@ -156,6 +175,9 @@ def site(args, folder):
 
 def main():
     args = parser().parse_args()
+    if args.cmd == "scope":
+        print(scope.text(), end="")
+        return 0
     if args.cmd == "order":
         orders.build(args)
         return 0
@@ -207,7 +229,9 @@ def main():
             if args.cards != 1 or (args.phase == "decode" and rows != 1) or rows > plans.DIRECT[args.model][1]:
                 raise ValueError("use one card, a single decode row and prefill within the model context")
         control = plans.baseline_option(args.baseline).get(args.phase)
-        items = plans.defaults(args.phase, rows, args.count if args.count is not None else 20,args.cards,args.model,control)
+        usual = 6 if args.replay else 20
+        items = plans.defaults(args.phase, rows, args.count if args.count is not None else usual, args.cards, args.model, control,
+                               not args.replay)
         plans.compile_batch(items, args.phase, rows, 0, Path.cwd(), 8192,args.cards,control,args.model in plans.DIRECT)
         print(json.dumps(items, indent=2))
         line = plans.control_line(control, args.phase, rows, 0, args.cards)
@@ -223,13 +247,21 @@ def main():
         # One control for the whole session, so its rounds compare.
         args.baseline = loaded.get("baseline") or {}
         args.resolved = loaded.get("resolved")
-        if args.samples is None:
+        if args.samples is None and args.replay is None:
             args.samples = loaded.get("samples")
     else:
         args.cards = args.cards or (4 if args.model == "flash" else 1)
         args.model = args.model or ("flash" if args.cards >= 4 else "nano")
+    if args.cmd == "run":
+        most = 90 if args.replay is not None else 25
+        if not 12 <= args.minutes <= most:
+            raise ValueError(f"--minutes takes 12..{most} here" + (". Only a replay may take up to 90" if most == 25 else ""))
+    if args.cmd == "run" and args.prompt is None:
+        args.prompt = "stream" if args.replay is not None else "a"
+    phases = ("prefill", "decode") if args.phase == "both" else (args.phase,)
     if args.context is None:
-        args.context = plans.DIRECT.get(args.model,(8192,))[0]
+        args.context = (plans.replay_context(args, args.model) if args.replay is not None
+                        else plans.DIRECT.get(args.model,(8192,))[0])
     if args.cmd != "next":
         args.baseline = plans.baseline_option(args.baseline)
     if args.cmd=="run" and args.out and not args.prepare_only:
@@ -240,29 +272,55 @@ def main():
         if args.cmd != "plan":
             (folder.parent / "review.json").write_text(json.dumps(sources))
         reserve = "auto (up to 128 MiB, or what chaining needs where the engine does not plan for it)" if args.reserve_mib == "auto" else f"{args.reserve_mib} MiB"
-        print(f"{args.model.upper()} on {args.cards} card(s), {args.kv.upper()} KV, {args.context} context, extra HBM per card {reserve}.", flush=True)
+        # The single-card runners load BF16 weights. On NemoChonk the engine resolves the weight formats for the load.
+        weights = ("BF16 weights, " if args.model in plans.DIRECT
+                   else "weight formats as the engine resolves them (run --prepare-only prints them), ")
+        print(f"{args.model.upper()} on {args.cards} card(s), {weights}{args.kv.upper()} KV, {args.context} context, extra HBM per card {reserve}.", flush=True)
         if args.model == "qwen4":
             print("Qwen4 runs the serving block verifier without a drafter. Defaults to 32 prompt tokens.")
+        limits = {}
         for path in sorted(folder.glob("round-*/plan")):
             lines = path.read_text().splitlines()
-            _, phase, prefix, rows, *_ = lines[0].split("\t")
+            _, phase, prefix, rows, *rest = lines[0].split("\t")
             label = "Next batch" if args.cmd == "next" else path.parent.name
-            samples = path.with_name("samples").read_text().strip()
-            print(f"{label}  {len(lines)} {phase} candidates  rows {rows}  prefix {prefix}  samples {samples}",flush=True)
+            if phase.startswith("replay-"):
+                print(f"{label}  {len(lines)} {phase.removeprefix('replay-')} candidates  " + results.replay_scope(int(rows), rest[-1]), flush=True)
+            else:
+                samples = path.with_name("samples").read_text().strip()
+                print(f"{label}  {len(lines)} {phase} candidates  rows {rows}  prefix {prefix}  samples {samples}",flush=True)
             control = path.with_name("baseline")
             if control.is_file():
                 print(f"  Control as served: {plans.describe_control(control.read_text().strip())} (baseline given). Candidates inherit what they do not set.",flush=True)
             elif args.model not in plans.DIRECT:
                 print("  Control: the engine's own program. Candidates inherit what they do not set.",flush=True)
             if args.cmd == "plan":
-                if args.model in plans.DIRECT:
+                if phase.startswith("replay-"):
+                    # Said once for the whole plan, below its rounds.
+                    limits[results.REPLAY_LIMITS] = True
+                    if not rest[-1].endswith(":0"):
+                        limits[results.WINDOW_LIMITS] = True
+                    elif args.model not in plans.WINDOWS and not args.full:
+                        limits[f"{args.model} has no quick mode yet: every candidate fills the whole context."] = True
+                elif args.model in plans.DIRECT:
                     print("  Native schedule replay. Compare final logits and elapsed forward time.")
                 elif phase=="prefill" and not control.is_file():
                     width=min(1024,int(rows))
                     print(f"  It uses {width}-row tiles with up to {min(args.cards,int(rows)//width)} in flight.")
-                print("  " + ", ".join(line.split("\t")[0] for line in lines))
+                names = [line.split("\t")[0] for line in lines]
+                print("  " + ", ".join(names))
+                given = args.variants or (args.prefill if phase.endswith("prefill") else args.decode)
+                if phase.startswith("replay-") and not given:
+                    limits["The built-in list of a replay holds orders only, so it differs from the built-in list of a timed screen. "
+                           "To take the same candidates through both, save a list (init PHASE --replay prints this one) and pass "
+                           "it to both runs."] = True
+                elif not given and {"chain", "plain", "time", "listed"} & set(names):
+                    limits["plain and chain, and time and listed, are on and off pairs. One of each pair is the control's own "
+                           "program on this load: the report names it a duplicate and it is not timed."] = True
         if args.cmd == "plan":
+            for note in limits:
+                print(note)
             print("Offline only. No card requested. Use run --prepare-only to check HBM and see the actual prompt length.")
+            print("What a result of this plan can and cannot show: tools/rapid scope")
             return 0
         return site(args,folder)
 
@@ -274,7 +332,7 @@ if __name__ == "__main__":
         sys.exit(code)
     except BrokenPipeError:
         sys.stdout = None
-        sys.exit(0 if sys.argv[1] in ("plan", "init", "doctor", "kernels", "report") else 1)
+        sys.exit(0 if sys.argv[1] in ("plan", "init", "doctor", "kernels", "report", "scope") else 1)
     except (ValueError, OSError, subprocess.CalledProcessError, IndexError, KeyError) as err:
         print(f"Rapid stopped. {err}",file=sys.stderr)
         sys.exit(2)

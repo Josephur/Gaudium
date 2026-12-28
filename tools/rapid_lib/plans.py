@@ -38,15 +38,30 @@ DIRECTIONS = (
 )
 
 
-# Default context, maximum context, alignment for native Direct runners.
-DIRECT = {"muse": (8192,8192,1024), "gemma4": (4096,8192,4096),
-          "inkling2": (4096,8192,4096), "qwen3": (8192,8192,1024), "qwen4": (4096,8192,1024)}
+# Default context and alignment for native Direct runners.
+DIRECT = {"muse": (8192,1024), "gemma4": (4096,4096),
+          "inkling2": (4096,4096), "qwen3": (8192,1024), "qwen4": (4096,1024)}
 # Keep checkpoint identity in captures even when two models use one adapter.
 ADAPTER = {name:name for name in DIRECT}
 ADAPTER.update({"gemma4-e4b":"gemma4", "gemma4-12b":"gemma4", "gemma4-31b":"gemma4",
                 "qwen3.6":"qwen3", "qwen3.8":"qwen3"})
-DIRECT = {name:DIRECT[family] for name,family in ADAPTER.items()}
+# The longest context each checkpoint is rated for. The engine's check of the actual load still decides.
+RATED = {"nano": 1 << 20, "flash": 1 << 20, "muse": 1 << 20, "inkling2": 1 << 20, "qwen4": 1 << 20,
+         "qwen3": 40960, "qwen3.6": 262144, "qwen3.8": 262144,
+         "gemma4": 131072, "gemma4-e4b": 131072, "gemma4-12b": 262144, "gemma4-31b": 262144}
+# Default context, maximum context, alignment.
+DIRECT = {name:(DIRECT[family][0], RATED[name], DIRECT[family][1]) for name,family in ADAPTER.items()}
 MODELS = ("nano", "flash", *DIRECT)
+# A replay fills the context in blocks of this many positions: several tiles of a long prompt.
+BLOCK = 4096
+# Tokens a replay generates at the end of every block, unless --generate says otherwise. Only they run the decode step.
+# The rest of the block is read as one stretch of a prompt, which the engine cuts into its own tiles.
+GENERATE = 32
+# Blocks of one window, and the context depths the windows lie around. The runners use the same rule.
+WINDOW = 2
+LADDER = (8192, 32768, 65536, 131072, 249856, 524288)
+# Models whose runner can continue from a position the control kept. With the others every candidate fills the whole context.
+WINDOWS = ("nano", "flash", "qwen3", "qwen3.6", "qwen3.8", "qwen4")
 # Prefill replays are long and steady. Decode replays are short and noisy, and cost little to repeat.
 SAMPLES = {"prefill": 3, "decode": 7}
 # Recorded single-card screens: these separated from the control most often, per phase.
@@ -120,20 +135,22 @@ def control_line(control, phase, rows, prefix, cards):
     return "\t".join(map(str, parts))
 
 
-def defaults(phase, rows, count, cards=1, model=None, control=None):
+def defaults(phase, rows, count, cards=1, model=None, control=None, switches=True):
     control = (control or {}) if model not in DIRECT else {}
     base = effective({}, control, phase, rows, cards)
+    # A replay takes no switch candidates, and the single-card runners know none.
+    switches = switches and model not in DIRECT
 
     def raw():
         # Of each on and off pair one may be the control's own program. The runner names it a duplicate
         # and does not time it. The other one measures what the engine's choice is worth.
-        if phase == "prefill" and model not in DIRECT:
+        if phase == "prefill" and switches:
             yield {"id": "plain", "chain": False}
             yield {"id": "chain", "chain": True}
-        if model not in DIRECT:
+        if switches:
             yield {"id": "time", "time": True}
             yield {"id": "listed", "time": False}
-        if phase == "prefill" and model not in DIRECT:
+        if phase == "prefill" and switches:
             for depth in range(1,min(cards,rows//1024)):
                 yield {"id":f"pipeline-{depth}", "pipeline":depth}
             width = min(rows,1024)
@@ -187,11 +204,77 @@ def unique(pairs):
     return result
 
 
-def validate_work(phase, rows, prefix, context):
-    bounded("context", context, 1024, 262144)
+def replay_rows(text, context):
+    """Positions --replay fills. `max` is the whole context."""
+    if text == "max":
+        return context // BLOCK * BLOCK
+    if not re.fullmatch("[0-9]{1,7}", str(text)):
+        raise ValueError("--replay takes a number of tokens, in multiples of 4096, or max")
+    return int(text)
+
+
+def replay_work(args, phase, model):
+    """Tokens to generate in each block for one phase of a replay, and the blocks of a window (0: no windows)."""
+    generate = GENERATE if args.generate is None else args.generate
+    bounded("generate", generate, 1 if phase == "decode" else 0, 512)
+    return generate, 0 if getattr(args, "full", False) or model not in WINDOWS else WINDOW
+
+
+def ladder(blocks):
+    """Block counts at which a replay of `blocks` blocks closes a speed segment."""
+    return [d // BLOCK for d in LADDER if d // BLOCK < blocks] + [blocks]
+
+
+def windows(blocks, window):
+    """The stretches of blocks a candidate replays: all of them, or the first blocks, the blocks
+    around every depth of the ladder and the last blocks."""
+    if not window:
+        return [(0, blocks)]
+    spans = [(0, min(window, blocks))]
+    for end in ladder(blocks):
+        first = max(blocks - window, 0) if end == blocks else end - min(window // 2, end)
+        span = (first, min(first + window, blocks))
+        if span[0] <= spans[-1][1]:
+            spans[-1] = (spans[-1][0], max(spans[-1][1], span[1]))
+        else:
+            spans.append(span)
+    return spans
+
+
+def repeats(blocks, window):
+    """The stretches the control repeats after a candidate."""
+    return windows(blocks, window) if window else [(0, min(2, blocks))]
+
+
+def stretches(spans):
+    return ",".join(f"{a}-{b}" for a, b in spans)
+
+
+def replay_context(args, model):
+    """The smallest context of the model that holds a replay, or its rated maximum for `max`."""
+    rated, step = RATED.get(model, 1 << 20), DIRECT.get(model, (0, 0, 1024))[2]
+    if args.replay == "max":
+        return rated
+    need = replay_rows(args.replay, rated)
+    context = max(-(-need // step) * step, DIRECT.get(model, (8192,))[0])
+    if context > rated:
+        raise ValueError(f"this replay fills {need} positions, {model} is rated for {rated}. Use --replay max or fewer tokens")
+    return context
+
+
+def validate_work(phase, rows, prefix, context, generate=None):
+    bounded("context", context, 1024, 1 << 20)
     bounded("prefix", prefix, 0, 8192)
     if context % 1024 or prefix % 32:
         raise ValueError("context must be a multiple of 1024 and prefix a multiple of 32")
+    if generate is not None:
+        if phase not in ("prefill", "decode"):
+            raise ValueError("choose prefill or decode")
+        if bounded("replay", rows, BLOCK, 1 << 20) % BLOCK or prefix:
+            raise ValueError("a replay fills whole blocks of 4096 positions from position zero. Use a multiple of 4096")
+        if rows > context:
+            raise ValueError(f"this replay fills {rows} positions, context is {context}. Increase --context, or use --replay max")
+        return
     if phase == "prefill":
         if bounded("prefill rows", rows, 32, 8192) % 32 or (rows > 1024 and rows % 1024):
             raise ValueError("use 32-row steps through 1024, then whole 1024-row tiles through 8192")
@@ -274,11 +357,13 @@ def replacements(item):
     return []
 
 
-def record(item, phase, rows, prefix, base, objects, cards, control=None, direct=False):
+def record(item, phase, rows, prefix, base, objects, cards, control=None, direct=False, generate=None):
     exact(item, ("id", "tile", "pipeline", "chain", "time", "priority", "kernel", "kernels", "orders"))
     name = item.get("id", "")
     if not isinstance(name, str) or not NAME.fullmatch(name) or name == "control":
         raise ValueError("each variant needs a short, unique id. 'control' is reserved")
+    if generate is not None and set(item).intersection(("tile", "pipeline", "chain", "time")):
+        raise ValueError(f"{name}: a replay takes priority, orders and kernel candidates. Remove tile, pipeline, chain and time")
     if phase == "decode" and set(item).intersection(("chain","tile","pipeline")):
         raise ValueError(f"{name} uses prefill options on decode. Remove chain, tile and pipeline")
     try:
@@ -316,20 +401,24 @@ def record(item, phase, rows, prefix, base, objects, cards, control=None, direct
     elif not (any(weights) or (tile, depth, flags) != (same[0], same[1], same[3]) or "orders" in item):
         raise ValueError(f"{name} makes no change. Rapid inserts the control itself")
     parts = [name, phase, prefix, rows, tile, *columns(flags, direct), ",".join(map(str, weights)), target, pin, order_pin]
-    if depth != limit:
+    if generate is not None:
+        # A replay line: its last column is the number of tokens generated in each block and the blocks of a window.
+        parts[1] = "replay-" + phase
+        parts.append("%d:%d" % generate)
+    elif depth != limit:
         parts.append(depth)
     return "\t".join(map(str, parts))
 
 
-def compile_batch(items, phase, rows, prefix, base, context, cards=1, control=None, direct=False):
-    validate_work(phase, rows, prefix, context)
+def compile_batch(items, phase, rows, prefix, base, context, cards=1, control=None, direct=False, generate=None):
+    validate_work(phase, rows, prefix, context, generate)
     if not isinstance(items, list) or not 1 <= len(items) <= LIMIT:
         raise ValueError(f"expected a JSON list of 1..{LIMIT} variants")
     records, names, seen, objects = [], set(), {}, {}
     for index,item in enumerate(items,1):
         label = item.get("id") if isinstance(item,dict) else None
         try:
-            line = record(item, phase, rows, prefix, base, objects, cards, control, direct)
+            line = record(item, phase, rows, prefix, base, objects, cards, control, direct, generate)
         except (ValueError,OSError) as exc:
             raise ValueError(f"{phase} variant {index} ({label or 'missing id'}): {exc}") from exc
         name, body = line.split("\t", 1)
@@ -391,6 +480,12 @@ def prepare(args, folder):
     served = baseline_option(getattr(args, "baseline", None))
     if served and model in DIRECT:
         raise ValueError(f"{model} takes its control from the engine. Remove --baseline")
+    replay = getattr(args, "replay", None)
+    if replay is None and (getattr(args, "generate", None) is not None or getattr(args, "full", False)):
+        raise ValueError("--generate and --full belong to a replay. Add --replay TOKENS or --replay max")
+    if replay is not None and (args.rows is not None or args.prefix is not None or args.samples is not None or served):
+        raise ValueError("a replay reads the stream from position zero, once per candidate, against the engine's own program. "
+                         "Remove --rows, --prefix, --samples and --baseline")
     rounds, archive, distinct = [], [], set()
     phases = ("prefill", "decode") if args.phase == "both" else (args.phase,)
     for phase in phases:
@@ -398,6 +493,11 @@ def prepare(args, folder):
         length = 32 if model == "qwen4" else 1024
         rows = args.rows if args.rows is not None else (length if prefill else 1)
         prefix = args.prefix if args.prefix is not None else (0 if prefill else length)
+        generate = None
+        if replay is not None:
+            generate = replay_work(args, phase, model)
+            rows, prefix = replay_rows(replay, args.context), 0
+            validate_work(phase, rows, prefix, args.context, generate)
         base = Path.cwd()
         files = getattr(args,phase) or args.variants
         if files:
@@ -421,14 +521,19 @@ def prepare(args, folder):
                                 entry[key]=str((path.parent/entry[key]).resolve())
                 items.extend(part)
         else:
-            items = defaults(phase, rows, 20 if args.count is None else args.count, args.cards, model, served.get(phase))
+            # A candidate that fills the whole context costs as much as the control: two by default.
+            # In windows a candidate costs seconds.
+            usual = 20 if generate is None else 6 if generate[1] else 2
+            items = defaults(phase, rows, usual if args.count is None else args.count, args.cards, model, served.get(phase),
+                             generate is None)
         if model in DIRECT:
-            if (prefill and prefix) or (not prefill and (rows != 1 or not prefix)):
+            if generate is None and ((prefill and prefix) or (not prefill and (rows != 1 or not prefix))):
                 raise ValueError("use prefill from zero or a single decode row after a positive prefix")
             for item in items:
                 exact(item, ("id","priority","orders"))
-        records, objects = compile_batch(items, phase, rows, prefix, base, args.context, args.cards, served.get(phase), model in DIRECT)
+        records, objects = compile_batch(items, phase, rows, prefix, base, args.context, args.cards, served.get(phase), model in DIRECT, generate)
         control = control_line(served.get(phase), phase, rows, prefix, args.cards)
+        kind = phase if generate is None else "replay-" + phase
         count_images(distinct,records)
         settings = None
         for item in items:
@@ -436,7 +541,7 @@ def prepare(args, folder):
                 o = item["orders"]
                 identity,_ = captures.unpack(base / o["graphs"])
                 if identity or args.cmd!="plan":
-                    captures.check(identity,"graphs",dict(phase=phase,rows=rows,prefix=prefix,context=args.context,
+                    captures.check(identity,"graphs",dict(phase=kind,rows=rows,prefix=prefix,context=args.context,
                                                           kv=args.kv,cards=args.cards,model=args.model))
                     captures.check_control(identity, control)
                     if model not in DIRECT:
@@ -447,7 +552,9 @@ def prepare(args, folder):
                 archive.append({"id": item["id"], "target": k["target"], "pin": k["pin"],
                                 "source": (base / k["source"]).read_text(), "build": k["build"]})
         for repeat in range(args.repeat):
-            rounds.append((list(reversed(records)) if repeat % 2 else records, objects, args.samples or SAMPLES[phase], control, settings))
+            # A replay runs once per arm and has no sample count.
+            samples = None if generate is not None else args.samples or SAMPLES[phase]
+            rounds.append((list(reversed(records)) if repeat % 2 else records, objects, samples, control, settings))
     if folder.exists():
         raise ValueError(f"{folder} already exists. Choose a new --out to keep the earlier run")
     folder.mkdir(parents=True, exist_ok=False)
@@ -462,7 +569,8 @@ def prepare(args, folder):
             # The runner refuses these orders on an engine that resolved other settings.
             (dest / "capture").write_text(settings + "\n")
         # Each round names its own sample count. A runner without that feature uses the session's.
-        (dest / "samples").write_text(f"{samples}\n")
+        if samples:
+            (dest / "samples").write_text(f"{samples}\n")
         for pin, blob in objects.items():
             (dest / pin).write_bytes(blob)
     (folder / "session").write_text(f"rapid2 {len(rounds)} {args.samples or SAMPLES['prefill']} {args.wait} {args.reserve_mib} {args.context} {args.kv} {args.cards}\n")

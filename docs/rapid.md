@@ -2,6 +2,53 @@
 
 Rapid loads a model once and runs competing prefill and decode programs on the same real tokens. It swaps the program **between replays** on every card in the grant. Weights stay in place. Each replay starts at the same prompt position with equivalent starting state, restored or rebuilt by the adapter.
 
+## What Rapid can and cannot do
+
+`tools/rapid scope` prints this section. Read it before you plan an experiment and before you report a result.
+
+<!-- rapid scope: begin -->
+Rapid answers one question. Of several versions of **one prefill or decode program**, on **one loaded model**, which give the control's output, and which run faster? Everything else is outside it.
+
+Work that Rapid cannot express is measured directly under AGENTS.md §5. That work is not second-class. Nobody needs a Rapid result to propose it, to test it or to merge it.
+
+**Good at. Use it first for these.**
+
+- Trying many versions of a prefill or decode program on one model load. On every model: the order of operations, by priority weights or by your own scheduler on captured graphs. On NemoChonk also chaining, issue order, tile width, tiles in flight and replaced TPC kernels.
+- Rejecting a wrong program in seconds. A timed screen compares every score of the tile or step bit for bit with the control's, on the same real tokens.
+- Finding candidates that compile to the same program, so that each is counted once.
+- Checking that a changed program still gives the control's tokens and scores deep in a long context (`--replay`), on one load. By default it compares the token and every score at 33 places in each block of 4,096 positions.
+- A first figure for new arithmetic over a long text (`--replay` with a replaced kernel): the share of equal tokens, a lower bound of the KL divergence from the control, and a perplexity ratio from one place a block.
+
+**Works, with limits. Read the limit before you use the number.**
+
+- **Speed of a stage.** One prompt tile or one decode step at one context depth, 2 to 20 samples, on one load. It ranks candidates against the control of that load and shows leads above about 3 %. It is not a serving speed.
+- **Speed in a replay.** One run per arm, so indicative only, and only for a whole fill: the control's, and a candidate's with `--full`. It shows where a program slows down with depth. Quick mode prints no candidate speed. Every block ends in a ragged tile and a readout. That is the program mix of a long conversation, not of one long prompt.
+- **What a replay compares.** Tokens and scores at the checked places. It compares no K/V row, and on the single-card models no state between blocks. A wrong row that no checked place reads passes.
+- **Context length of a replay.** Any multiple of 4,096 up to the model's rated context is accepted. The guide lists the longest replay that has run on a card for each model. Beyond that length a replay is untested.
+- **Quick mode of a replay** (models nano, flash, qwen3, qwen3.6, qwen3.8, qwen4). The control fills the context once. A candidate is checked only in windows at both ends and around 8K, 32K, 64K, 128K, 250K and 512K, from the rows the control wrote. A fault outside the windows, or one that needs the candidate's own rows over the whole context, is missed. `--full` checks every block and costs one fill per candidate.
+- **Gemma 4, Inkling 2, Muse, Qwen3 and Qwen4.** One card, BF16 weights and K/V, one lane, K=0, changes of order only. No kernel replacement, no tile, chain or pipeline choice, no baseline. Those of them without quick mode fill the whole context with every candidate of a replay.
+- **Several cards.** NemoChonk only, 1 to 8 workers. One-card Nano and four-card Flash have card evidence.
+- **Formats.** Rapid runs the formats the engine resolves for the load and cannot change them. The single-card models load BF16 weights and K/V. One-card Nano runs its experts in FP8 beside BF16 dense weights and K/V. The off-card check (`run --prepare-only`) and every report print them. Name them with every number.
+- **Time.** A session lasts 12 to 25 minutes, a replay up to 90. Book what the plan needs, never the maximum as a margin: the off-card check prints the need where the site has past sessions. A timed round that does not fit is not started and says so. In a replay the control's fill always runs first. Candidates that do not fit behind it are not started, and the report keeps the fill. A fill that outlasts the lease itself ends the session without a result.
+
+**Not good at. It runs, but the answer is weak. Use the named tool.**
+
+- **Is new arithmetic good enough?** The replay figures come from one text and one greedy path. `tools/quality/quality.py` and the task suites decide.
+- **Small gains.** Below about 3 % a stage timing is noise. Use a matched end-to-end run with repeats.
+- **The gain of a whole request.** A stage saving shows smaller end to end, by the share of the request that the stage takes.
+- **Where the time goes.** Rapid compares programs. It does not find the bottleneck. Profile first (AGENTS.md §1a).
+
+**Cannot do. Do not use Rapid for these, and do not read its output as evidence for them.**
+
+- **Generation from scratch.** A reply longer than the tokens generated per block (32 by default, 512 at most), sampling, penalties, constrained output and stop rules. A replay reads its text, and every generated token is fed the control's token. `REPLAY EXACT` is not a generation result.
+- **Drafting and speculation.** DFlash2, DSpine, MTP, prompt lookup, accepted tokens per step, any K above 0.
+- **Serving.** HTTP, streaming, time to first token, concurrent requests, more than one lane, batching, prefix reuse, the prompt store, media.
+- **Anything fixed at load.** Weight formats and their conversion, the K/V format, the memory and context plan, the checkpoint, the card count and placement, the engine build. One session has one load. Compare two loads with direct runs.
+- **Changes outside the prefill and decode programs.** Engine code in Rust, the loader, the sampler, tokenization, model math that needs new tensors or new weights, firmware, transfers between cards.
+- **A new kernel interface.** A replaced kernel keeps the original operands, shapes, scalars and launch contract.
+- **Proof for release.** A context, a reply or a speed counts only after the ladder runs of AGENTS.md §5: 8,192, 32,768, 65,536, 131,072 and 250,000 tokens and the model's maximum, generated from scratch, without drafts and with them.
+<!-- rapid scope: end -->
+
 ## Pick the model first
 
 Use the same model on `plan`, `init` and `run`. Use the session ID alone to select the model on `next`. Start small.
@@ -15,10 +62,12 @@ tools/rapid run both --model gemma4 --count 2 --wait 120
 
 | Model | Available experiments | Context in tokens |
 |---|---|---|
-| `nano`, `flash` | NemoChonk Direct V2, schedules, tiles, pipeline, TPC replacement and scratch | 1,024–262,144 |
-| `gemma4`, `inkling2` | Single-card schedules, native single lane | 4,096 (default) or 8,192 |
-| `muse`, `qwen3` | Single-card schedules, native single lane | 1,024–8,192, default 8,192 |
-| `qwen4` | Single-card schedules, the block verifier that serves without a drafter | 1,024–8,192, default 4,096 |
+| `nano`, `flash` | NemoChonk Direct V2, schedules, tiles, pipeline, TPC replacement and scratch | 1,024–1,048,576 |
+| `gemma4`, `inkling2` | Single-card schedules, native single lane | Multiples of 4,096, default 4,096 |
+| `muse`, `qwen3` | Single-card schedules, native single lane | Multiples of 1,024, default 8,192 |
+| `qwen4` | Single-card schedules, the block verifier that serves without a drafter | Multiples of 1,024, default 4,096 |
+
+The single-card models accept a context up to the checkpoint's rating: 1,048,576 for `muse`, `inkling2` and `qwen4`, 262,144 for `qwen3.6`, `qwen3.8`, `gemma4-12b` and `gemma4-31b`, 131,072 for `gemma4` and `gemma4-e4b`, 40,960 for `qwen3`. The load decides whether a context fits the card. A timed screen reads at most 8,192 tokens. A longer context is for [a replay](#check-a-long-context-quickly).
 
 Select the checkpoint explicitly. `gemma4` selects E2B. `gemma4-e4b`, `gemma4-12b` and `gemma4-31b` use the same adapter. `qwen3` selects 8B. `qwen3.6` selects 35B-A3B and `qwen3.8` selects 27B. `qwen4` selects 35B-A3B, `muse` selects Glimmer 1.5 30B and `inkling2` selects Mini. Captures stay tied to the original selector.
 
@@ -44,7 +93,9 @@ tools/rapid doctor
 tools/rapid run both --model flash --prepare-only
 ```
 
-`plan` checks the list offline. `doctor` checks the selected engine's hooks. `--prepare-only` checks the actual model, kernels, token count and per-card memory on a configured site. None requests a card or measures speed.
+`plan` checks the list offline. `doctor` checks the selected engine's hooks. `--prepare-only` checks the actual model, kernels, token count and per-card memory on a configured site. It prints the formats the engine resolves for the load. Where the site has run this kind of round before, it also prints the card time the plan needs and the `--minutes` that covers it. None requests a card or measures speed.
+
+**Formats.** `--kv` sets the K/V format. The engine chooses the weight formats for the load, and Rapid cannot change them. One-card Nano runs its experts in FP8 beside BF16 dense weights. The single-card models load BF16 weights. The report repeats the resolved formats in its `Engine settings` line. Name them with every number.
 
 **Only an authorized queue owner** runs the next command. It queues one group, screens 20 prefill candidates and 20 decode candidates, then releases all four cards automatically.
 
@@ -151,6 +202,62 @@ The catalog combines matching graph shapes across workers. It does not record ra
 
 Copy [the example](../tools/rapid_lib/example_order.py) to edit. A trusted local Python script defines `order(nodes)` or a `planners` dictionary of named functions. Each node has `engine`, `bytes` and `after`. Return original indices with every parent before its children, or `None` to keep a graph unchanged. The runner receives checked permutations and validates them again against the bound graphs. Explicit orders use the control's program, so the capture and the session need the same baseline and the same engine settings. Do not combine them with priority, tile, pipeline, chain or time settings.
 
+## Check a long context quickly
+
+A timed screen covers one tile. `--replay` runs candidates over a long real text on one load, up to the model's rated context. It answers one question: does a changed program still give the control's tokens and scores at every depth?
+
+A replay takes candidates that change the order of operations, and replaced kernels on NemoChonk. The switches of a timed screen (`chain`, `time`, tile width, tiles in flight) are not part of it, so the built-in list of a replay differs from that of a screen. To take the same candidates through both, save the list a replay uses (`tools/rapid init prefill --replay > list.json`, or `decode`) and pass that file to both runs with `--variants`, or with `--prefill` and `--decode` on `both`. The plan says so whenever it uses a built-in list.
+
+```sh
+tools/rapid plan prefill --model nano --replay 262144
+tools/rapid run decode --model muse --replay max --prepare-only
+# Only the authorized queue owner runs this line.
+tools/rapid run prefill --model nano --replay 262144
+```
+
+**What runs.** The context is filled from position zero in blocks of 4,096 positions. Most of a block is read wide from a long real text, as one stretch of a prompt that ends there. The engine cuts it into its own tiles, whole tiles first and the ragged rest last, so the programs of a long prompt run. The decode step then **generates** the last tokens of the block one step at a time, each from the one before it. Generated tokens stay in the context and the next block continues the text behind them. The control fills the whole context first. Its choices and score digests are the record.
+
+| Phase | The candidates change | Runs natively | Generated per block |
+|---|---|---|---|
+| `prefill` | The prompt programs that read the blocks | The step that generates | 32, or `--generate 0..512` |
+| `decode` | The step that generates | The prompt programs | 32, or `--generate 1..512` |
+
+`--replay TOKENS` is the number of positions to fill, a multiple of 4,096. `--replay max` fills the rated context. The context defaults to the smallest one that holds the replay. A replay has no `--rows`, `--prefix`, `--samples` or `--baseline`. Candidates are built-in names, `priority` lists, replaced kernels on NemoChonk, or orders from a capture of a replay with the same length and context. A capture of a timed screen names other graphs and is refused. In quick mode an order is used only on the graphs that occur in the windows. Orders for graphs of other depths are not exercised and not counted. `--full` runs all of them.
+
+**Quick mode and `--full`.** A candidate that fills the whole context costs as much as the control. On the models with quick mode (`nano`, `flash`, `qwen3`, `qwen3.6`, `qwen3.8` and `qwen4`) the control therefore keeps its state at the start of a few windows while it fills the context. Each candidate then replays only those windows, deepest first, so every window still finds the control's rows in front of it. The windows are the first blocks, two blocks around each of 8,192, 32,768, 65,536, 131,072, 249,856 and 524,288 positions, and the last two blocks. After each candidate the control repeats the windows from the first, which also writes its own rows back. Quick mode takes six candidates by default.
+
+Before the first candidate the control replays the windows once in a candidate's order. The whole fill runs the programs of every depth, so only this pass shows what the control's own program looks like in the windows. A candidate that compiles to it reads `same program as the control` and is not counted.
+
+Quick mode checks a candidate only in the windows, from the rows the control wrote. A fault that shows only outside the windows, or only after a candidate's own rows have built up over the whole context, is not found. `--full` makes every candidate fill the whole context, and the control then repeats the first two blocks. It takes two candidates by default. The other models have no quick mode yet and always run this way. The plan and the report say which mode ran and how many blocks a candidate covered.
+
+A candidate receives the control's recorded token at every generated position. That token equals its own while it is exact, so one wrong choice gives one finding with its position and the replay goes on to count the rest.
+
+**What is compared.** In every block Rapid keeps the engine's choice and a digest of every score after the rows read wide and after every generated token: 33 positions a block by default. NemoChonk reads the text in the tiles the engine chooses for the load, one tile at a time on every card, and compares the committed state on every worker where a window ends. A replay compares no K/V row, unlike a timed screen, and the single-card models compare no state between blocks: a wrong row that no checked position reads passes. On Gemma 4 a `prefill` candidate also orders the step programs, as in the timed screen, because the readout behind a prompt runs the tail of the step.
+
+**Reading is not generating.** A replay reads most positions wide. Only the tokens the decode step generated count as generated, and the plan and the report print that share. A replay does not exercise sampling, drafts, stop rules or long unbroken generation. Never report it as a generation result, a context qualification or a speed. It rejects a wrong program in minutes. A program that passes still has to generate from scratch under [the repository checks](../AGENTS.md#5-correctness-and-measurement).
+
+| Result | Action |
+|---|---|
+| `REPLAY EXACT` | Every checked position gave the control's token and score digest. Generate from scratch with the contender next, without drafts and with them, at the ladder lengths. After quick mode, a contender also needs `--full` or those runs before the blocks between the windows count as checked. |
+| `REPLAY DIVERGED` | A row reads `DIVERGED at position N` with the control's token, the candidate's token and the closeness figures. The candidate only reorders work, so this is a fault. Reject or debug it. Exit 1. |
+| `REPLAY SAME TOKENS` | The tokens agree and the scores are not bit-equal. The candidate only reorders work, so this is a fault. Exit 1. |
+| `REPLAY NOT EXACT` | A candidate with a replaced kernel is not bit-equal: its scores differ, and some of its tokens may differ too. That is new arithmetic: neither a fault nor a pass. Its row shows the closeness figures. Run the quality suite before any claim. Exit 0. |
+| `control changed after replay` | The control no longer gave its own record after a candidate. The session stops. Discard that candidate's row and start a new session. |
+
+**Closeness figures.** A row that is not exact shows how far it is from the control on this text. The share of checked positions with the control's token. The number of positions whose scores differ. The KL divergence from the control, as a mean over the checked positions and at the worst one. It is computed over the control's 32 likeliest tokens with all others as one, so it is a lower bound. The perplexity ratio on the text's own next token, which exists at one place a block. With generated tokens that place follows the tokens the engine chose itself. Only `--generate 0` puts it behind pure text. These figures come from one text and one greedy path. They sort candidates and catch a broken one. `tools/quality/quality.py` and the task suites decide whether new arithmetic is good enough.
+
+**The record.** The control's fill is saved next to the captures as `replay-NNN.record`: per checked position the token, the score digest, the likeliest 32 tokens with their scores and the loss of the text's next token. It names what a later replay of the same text can be held against.
+
+The report prints the read speed and the time per generated token of the control's fill, and with `--full` of every candidate, for each stretch up to 8,192, 32,768, 65,536, 131,072, 249,856 and 524,288 positions and the end. Each is one sample. Use them to see where a program slows down with depth. In quick mode the report prints no candidate speed: a candidate replays the windows deepest first, and the first window of every arm includes its cold start, so its timing is no comparison. It is kept in `result.json`. Rank candidates with a timed screen.
+
+**Time.** The control's fill costs one prefill of that length. A candidate costs the same again with `--full`. In quick mode it costs its windows twice, once for itself and once for the control's repeat. The runner measures the control's fill and starts the candidates only when they fit the lease. When they do not fit, the round reads `NOT STARTED`, no candidate runs and the report still shows the control's fill by depth. A fill that outlasts the lease itself ends the session without a result.
+
+Book the time the plan needs with `--minutes`, never the maximum as a margin. `run --prepare-only` prints that need wherever the site has run this kind of round before, and the `--minutes` that covers it. A run that books far more is refused. Only a replay may take more than 25 minutes, up to 90.
+
+**How far a replay has run on a card.** Beyond these lengths a replay is untested for that model. The formats are those the engine resolves for the load.
+
+@EVIDENCE@
+
 ## What stays fixed
 
 The multi-card adapter covers **NemoChonk Nano and Flash, Direct V2, one lane, K=0**. It runs token embedding, all blocks and the output head. The coordinator supports 1–8 workers. Every worker must acknowledge a switch before the next replay. One-card Nano and four-card Flash have hardware evidence. Eight-card Flash has passed host preflight only. A site may set a lower limit.
@@ -218,13 +325,14 @@ A bundle of an older client names every switch in its plan lines. It keeps its m
 | `UNVERIFIED SESSION` | The runner finished, but the queue, live or health record did not pass. Check the queue log before using any number. |
 | `NOT RUN round-NNN` | That batch arrived after the runner stopped reading, or the lease could not hold it. Send it to a new session. |
 | `NOT STARTED round N` | The runner judged from the round's own control that it would not end inside the lease. No candidate of it ran. Send it again with fewer candidates or samples, or more `--minutes`. Exit 1. |
+| `REPLAY …` | See [the replay results](#check-a-long-context-quickly). |
 | Bad control, missing evidence, failed health checks or interruption | Stop. Check the queue log, worker records and release before trying again. |
 
 A raw log alone cannot establish queue health. Keep the review file and report distinct exact programs, rejections and repeats. Confirm any winner with a matched end-to-end benchmark and [the repository checks](../AGENTS.md#5-correctness-and-measurement). Time saved in a stage does not establish a serving speedup.
 
 ## Site and host checks
 
-The site supplies a compatible pinned engine, model files, real prompts and an ignored `.agents/tools/rapid-site` adapter in the common checkout. The adapter verifies the grant, workers, telemetry, health and release. It checks card health on every way out of a session, including a stop by the queue. It may run each session detached from the starting terminal and then answers `attach`, `collect` and `cancel`. An optional `.agents/tools/rapid-compile` provides the SDK compiler. Otherwise the kernel tools use local `tpc-clang`. See [all commands and options](reference.md#rapid-experiment-commands).
+The site supplies a compatible pinned engine, model files, real prompts and an ignored `.agents/tools/rapid-site` adapter in the common checkout. The adapter verifies the grant, workers, telemetry, health and release. It checks card health on every way out of a session, including a stop by the queue. It may run each session detached from the starting terminal and then answers `attach`, `collect` and `cancel`. After the off-card check it prints the formats the runner resolved (the `formats` line of the check) and, from the times of past sessions, the card time the plan needs. It refuses a run that books far more than that. An optional `.agents/tools/rapid-compile` provides the SDK compiler. Otherwise the kernel tools use local `tpc-clang`. See [all commands and options](reference.md#rapid-experiment-commands).
 
 ```sh
 python3 -B tools/tests/test_rapid.py

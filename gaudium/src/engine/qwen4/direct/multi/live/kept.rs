@@ -55,7 +55,7 @@ pub(super) fn slot_bytes(layout: &Layout, ids: u64, draft: u64) -> Result<u64> {
 /// `(offset, bytes)` of what a settled lane's next step reads of the target's state past its append-only
 /// rows, on a multiple of [`SAVED_GRID`]: the recurrence, whose next chunk is an even one, and the step
 /// inputs before the gathers.
-fn target_state(layout: &Layout) -> Result<Vec<(u64, u64)>> {
+pub(super) fn target_state(layout: &Layout) -> Result<Vec<(u64, u64)>> {
     let start = layout.weights.checked_add(layout.kv).ok_or("Direct prefix state overflow")?;
     let inputs = start.checked_add(layout.recurrent).ok_or("Direct prefix state overflow")?;
     if layout.weights == 0 || layout.kv == 0 || layout.recurrent == 0 || inputs >= layout.gather_offset || !start.is_multiple_of(CACHE_LINE) {

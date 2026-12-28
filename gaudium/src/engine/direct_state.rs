@@ -36,6 +36,10 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 /// Asked before every use of the card.
 type Guard<'a> = &'a dyn Fn() -> std::result::Result<(), String>;
 
+/// A position a Rapid token replay returns to, on the copies of a kept position.
+#[cfg(feature = "rapid-family")]
+pub(super) mod replay;
+
 /// What one prompt tile leaves for the next: everything a request can go on from.
 #[derive(Clone)]
 pub(super) struct PromptState {
@@ -196,6 +200,17 @@ impl PromptState {
     pub(super) fn copied(&self, place: Span) -> Result<Vec<Span>> {
         let moves = direct_prefix::moves(&self.live(), place)?;
         self.parts().map(|part| moves.iter().find(|m| m.0 == *part).map(|m| m.1).ok_or_else(|| "a part of the state without its copy".into())).collect()
+    }
+
+    /// The `[save, restore]` programs of one kept position at `place` ([`Self::each`] bytes), as
+    /// [`Self::open`] prepares them for each of its slots. The caller runs and releases them.
+    #[cfg(feature = "rapid-family")]
+    pub(super) fn copies(&self, session: &mut DagSession, place: Span) -> Result<[Vec<g2cf_exec::runtime::dag::PreparedDag>; 2]> {
+        let spans = self.live();
+        match self.packed {
+            Some(within) => Compact { live: &spans, within }.copies(session, place),
+            None => Linear(&spans).copies(session, place),
+        }
     }
 
     /// What a load of `cfg` keeps beside `base` bytes of the rest of its plan on a card of `card` bytes

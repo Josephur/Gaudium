@@ -140,14 +140,14 @@ impl Session {
             || !(1..=group::MAX_ROUNDS).contains(&rounds)
             || !(2..=20).contains(&samples)
             || wait > 120
-            || !(1024..=262144).contains(&context)
+            || !(1024..=plan::MAX_CONTEXT as u64).contains(&context)
             || !context.is_multiple_of(1024)
         {
             return Err("invalid session bounds".into());
         }
         let tokenizer =
             crate::tokenizer::Tokenizer::from_model_dir(model).map_err(|e| e.to_string())?;
-        let tokens = tokenizer.encode(&text(prompt, 2 << 20)?, false);
+        let tokens = tokenizer.encode(&text(prompt, 16 << 20)?, false);
         if tokens.is_empty()
             || tokens
                 .iter()
@@ -206,7 +206,8 @@ impl Session {
                 self.pool.check(&dir, k)?;
             }
         }
-        if base.is_none() && control.inherit.is_some() {
+        // A token replay reads the stream in the tiles the engine chooses for it.
+        if base.is_none() && control.inherit.is_some() && control.replay.is_none() {
             let end = control.prefix + control.rows;
             let engine = self.tiles.rows_per_tile(end, control.prefix) as usize;
             group::check_width(&control, engine).map_err(own)?;
@@ -440,6 +441,23 @@ pub(super) fn stage_arena(
     Ok((a, sizes))
 }
 
+/// The weight formats of a load, in the words of the settings line. The off-card check prints
+/// them, so nobody has to open a card to learn what the engine chose.
+// TODO(rusty-bends-overhaul): the off-card check and the loaded stage name the weight formats from this one list.
+fn format_words(f: &StageFormats, vocab: u64) -> Vec<(&'static str, String)> {
+    let on = |x: bool| u8::from(x).to_string();
+    let mut all = vec![("fp8", on(f.fp8_mode)), ("full-fp8", on(f.full_fp8))];
+    for (name, format) in f.parts(vocab) {
+        let key = match name {
+            "dense+shared" => "dense",
+            "experts" | "recurrent" | "attention" | "latent" | "target-head" => name,
+            _ => continue,
+        };
+        all.push((key, format));
+    }
+    all
+}
+
 // TODO(rusty-bends-overhaul): every rank agrees on the same complete block partition and meets its own budget before the first open.
 fn preflight(
     spec: &NemoChonkSpec,
@@ -475,6 +493,11 @@ fn preflight(
         .collect();
     group::coverage(run.cards, spec.blocks.len(), &ranges)?;
     println!("RAPID\tgroup\t{}\t{}", run.cards, spec.blocks.len());
+    let words: Vec<_> = format_words(formats, spec.vocab_size)
+        .iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect();
+    println!("RAPID\tformats\t{}\tkv={}", words.join("\t"), run.kv.label());
     let mut expected = Vec::new();
     let mut chain = Ok(());
     for stage in &placement.stages {

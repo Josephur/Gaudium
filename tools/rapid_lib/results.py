@@ -2,6 +2,7 @@
 from functools import lru_cache
 import hashlib
 import json
+import math
 import re
 from pathlib import Path
 from statistics import median
@@ -15,6 +16,36 @@ ALPHA = 0.07
 
 
 SETTING = re.compile(r"([a-z0-9-]+)=([!-~]+)")
+PHASES = {"Prefill": "prefill", "Decode": "decode", "ReplayPrefill": "replay-prefill", "ReplayDecode": "replay-decode"}
+# What a replay shows and what it does not. Printed with every replay plan and report.
+REPLAY_LIMITS = ("A replay is a screen on one load. Reading a text is not generating it: only the tokens the decode step "
+                 "generated count as generated, and each was fed the control's token. Sampling, drafts, stop rules and long "
+                 "unbroken generation are not exercised. Qualify a contender by generating from scratch (AGENTS.md §5) "
+                 "before you report a result.")
+# What quick mode leaves out. Printed wherever a candidate replayed only the windows.
+WINDOW_LIMITS = ("Quick mode checks a candidate only in the windows, from the rows the control wrote. A fault that shows only "
+                 "outside the windows, or only after a candidate's own rows have built up over the whole context, is not found. "
+                 "--full replays the whole context with every candidate.")
+# Verdicts that leave a session without a usable screen.
+REJECTED = ("FAILED", "PARTIAL", "DUPLICATES", "REPLAY DIVERGED", "REPLAY SAME TOKENS")
+
+
+def replay_scope(rows, work):
+    """Plain words for the size of a replay: what it reads, what it generates and what a candidate covers."""
+    from . import plans
+    generate, window = (int(x) for x in work.split(":"))
+    blocks = rows // plans.BLOCK
+    made = blocks * generate
+    text = (f"REPLAY  fills {rows:,} positions in {blocks:,} blocks of 4,096: reads {rows - made:,} tokens wide, generates "
+            f"{generate} at the end of every block: {made:,} generated one step at a time, {100 * made / rows:.2f}%.")
+    if not window:
+        return text + " Every candidate fills all of it."
+    spans = plans.windows(blocks, window)
+    own = sum(b - a for a, b in spans)
+    if own == blocks:
+        return text + " Quick mode: at this length the windows cover every block."
+    return text + (f" Quick mode: the control fills all of it once, each candidate replays {own} of the {blocks:,} blocks "
+                   f"in {len(spans)} windows ({100 * own / blocks:.0f}%) and generates {own * generate:,} tokens there.")
 
 
 def engine_settings(items):
@@ -186,6 +217,138 @@ def evaluate(batch):
         batch["verdict"] = "TIE"
 
 
+def merged(spans):
+    """Stretches of blocks in the order given, with neighbours joined."""
+    out = []
+    for a, b in spans:
+        if out and out[-1][1] == a:
+            out[-1] = (out[-1][0], b)
+        else:
+            out.append((a, b))
+    return out
+
+
+def replay_exact(status):
+    """Whether a status says every checked row equalled the control's."""
+    return (status in ("ok", "unused-graph", "unused-kernel", "no-program") or status.startswith("duplicate-")
+            or "-rank-" in status)
+
+
+def replay_arm(fields, near, plan, data, depths, part):
+    """Check what one arm of a replay says it read, generated and compared.
+
+    `part` is record for the control's fill, twin for the control's own pass through the windows,
+    candidate, or anchor for the control's repeat."""
+    _, _, name, blocks, positions, checked, wrong, at, want, got, agree, places, wide_ns, steps, step, read, digest = fields
+    blocks, positions, checked, wrong, agree, places, wide_ns, steps, step, read = map(
+        int, (blocks, positions, checked, wrong, agree, places, wide_ns, steps, step, read))
+    differ, apart, furthest, loss, base = near
+    spans = {"record": [(0, plan["blocks"])], "twin": plan["spans"][::-1], "candidate": plan["spans"][::-1],
+             "anchor": plan["repeats"]}[part]
+    wide = plan["block"] - plan["generate"]
+    miss = None if at == "-" else dict(position=int(at), control=int(want), got=int(got))
+    status = data["status"]
+    if (name != data["id"] or not DIGEST.fullmatch(digest)
+            or merged((d["first"], d["end"]) for d in depths) != merged(spans)
+            or blocks != sum(b - a for a, b in spans)
+            or positions != blocks * plan["block"] or checked != blocks * (1 + plan["generate"])
+            or steps != blocks * plan["generate"] or not 0 <= wrong <= checked or not 0 <= agree <= places <= blocks
+            or min(wide_ns, step, read) < 0 or wide_ns == 0 or (steps == 0) != (step == 0)
+            or (wrong == 0) != (miss is None) or (miss and not 0 < miss["position"] <= plan["blocks"] * plan["block"])
+            or (wrong != 0) != (status == "wrong-tokens")
+            or data["ns"] != [max(1, wide_ns + step)]
+            or [sum(d[k] for d in depths) for k in ("wide_ns", "steps", "step_ns")] != [wide_ns, steps, step]
+            or any(d["wide_ns"] == 0 or d["steps"] != (d["end"] - d["first"]) * plan["generate"] for d in depths)
+            or not all(map(math.isfinite, (apart, furthest, loss, base))) or min(apart, furthest, loss, base) < 0
+            or not 0 <= differ <= checked or furthest > apart + 1e-6 or (differ == 0 and apart != 0)
+            or (replay_exact(status) and differ) or (status in ("same-tokens", "wrong-tokens") and not differ)
+            or (part != "candidate" and (differ or wrong))
+            or (places == 0 and (loss or base))):
+        raise ValueError("inconsistent replay evidence")
+    return dict(blocks=blocks, positions=positions, read=blocks * wide, generated=steps, checked=checked,
+                wrong=wrong, first=miss, agree=agree, places=places,
+                wide_ns=wide_ns, step_ns=step, read_ns=read, digest=digest, depths=depths,
+                differ=differ, apart=apart, furthest=furthest, loss=loss, control_loss=base)
+
+
+def replay_speed(evidence):
+    """Tokens read per second and milliseconds per generated token. One replay, so indicative."""
+    return (evidence["read"] / evidence["wide_ns"] * 1e9,
+            evidence["step_ns"] / evidence["generated"] / 1e6 if evidence["generated"] else None)
+
+
+def evaluate_replay(batch):
+    """A replay round: the control's replay is the record, every candidate is compared with it,
+    and after each candidate the control repeats the windows, or the first blocks of a whole replay."""
+    arms, plan = batch["arms"], batch["replay"]
+    # With windows the control replays them once before the candidates, in a candidate's order. The whole
+    # fill issues its programs in another order, so only this pass shows what the control's program looks
+    # like in the windows.
+    twins = arms[1:2] if batch.get("twin") else []
+    rest = arms[1 + len(twins):]
+    if len(rest) != 2 * batch["count"]:
+        raise ValueError("missing replay or trailing control")
+    record, anchors = arms[0], rest[1::2]
+    if (any(x["id"] != "control" or x["status"] != "ok" or "replay" not in x for x in (record, *twins, *anchors))
+            or len({x["signature"] for x in anchors}) > 1
+            or len({x["replay"]["digest"] for x in (*twins, *anchors)}) > 1):
+        raise ValueError("inconsistent control. Discard this run")
+    if twins:
+        batch["twin_replay"] = twins[0]["replay"]
+    seen, rows, ids = {x["signature"] for x in (record, *twins)}, [], set()
+    for trial, anchor in zip(rest[0::2], anchors):
+        if trial["id"] == "control" or trial["id"] in ids:
+            raise ValueError("invalid candidate id or order")
+        ids.add(trial["id"])
+        row = dict(trial)
+        if trial["status"] == "ok":
+            if trial["signature"] in seen:
+                raise ValueError("a duplicate program was counted as distinct")
+            seen.add(trial["signature"])
+        evidence = trial.get("replay")
+        if evidence:
+            # A candidate that fills the whole context is held against the control's fill. One that
+            # replays the windows covers the blocks of the control's repeat behind it.
+            pair = (anchor if plan["window"] else record)["replay"]
+            if trial["status"] != "nonfinite" and (evidence["digest"] == pair["digest"]) != replay_exact(trial["status"]):
+                raise ValueError("a replay's verdict does not match its record")
+            row["paired"] = pair
+            # A replaced kernel may compute differently. Anything else only reorders work and must be exact.
+            row["new_arithmetic"] = bool(trial.get("kernels"))
+        rows.append(row)
+    order = {"ok": 0, "same-tokens": 1, "wrong-tokens": 2}
+    rows.sort(key=lambda x: order.get(x["status"], 3))
+    good = [x for x in rows if x["status"] == "ok"]
+    bad = [x for x in rows if x["status"] != "ok" and not x["status"].startswith("duplicate-")]
+    changed = [x for x in bad if x["status"] in ("same-tokens", "wrong-tokens") and x.get("new_arithmetic")]
+    faults = [x for x in bad if x not in changed]
+    evidence = record["replay"]
+    covered = sum(b - a for a, b in plan["spans"])
+    batch.update(ranking=rows, distinct=len(good), rejected=len(bad), duplicates=len(rows) - len(good) - len(bad),
+                 unstable=0, control_ns=record["ns"][0], winner=None, shortlist=[], compute_leads=[],
+                 not_exact=[x["id"] for x in changed],
+                 # Never to be read as a generation run.
+                 scope="replay", read=evidence["read"], generated=evidence["generated"], checked=evidence["checked"],
+                 candidate_blocks=covered, candidate_checked=covered * (1 + plan["generate"]),
+                 qualifies_generation=False)
+    states = {x["status"] for x in faults}
+    if states & {"wrong-tokens", "nonfinite"}:
+        batch["verdict"] = "REPLAY DIVERGED"
+    elif "same-tokens" in states:
+        batch["verdict"] = "REPLAY SAME TOKENS"
+    elif states - set(SKIPPED) or (faults and not good and not changed):
+        batch["verdict"] = "FAILED"
+    elif not good and not bad:
+        batch["verdict"] = "DUPLICATES"
+    elif faults:
+        batch["verdict"] = "PARTIAL"
+    elif changed:
+        # New arithmetic that is not bit-equal: a measured outcome, neither a fault nor a pass.
+        batch["verdict"] = "REPLAY NOT EXACT"
+    else:
+        batch["verdict"] = "REPLAY EXACT"
+
+
 def memory(raw):
     names = ["usable", "base", "extra", "spare", "weights", "state", "scratch", "overhead", "arena"]
     m = dict(zip(names, map(int, raw), strict=True))
@@ -256,6 +419,9 @@ def parse(log, *, expected=None, interim=False, partial=False):
     order = None
     reason = None
     readout = None
+    replayed = None
+    near = None
+    depths = []
     for line in log.splitlines():
         if not line.startswith("RAPID\t"):
             continue
@@ -276,6 +442,9 @@ def parse(log, *, expected=None, interim=False, partial=False):
             if not 1 <= int(count) <= 8 or int(blocks) < int(count):
                 raise ValueError("expected one to eight ranks with complete block coverage")
             result.update(cards=int(count), blocks=int(blocks), budgets=[], stages=[])
+        elif kind == "formats" and "input" in result and "formats" not in result and not result["rounds"] and len(f) > 1:
+            # What the load resolved, printed by the off-card check and again by the card run.
+            result["formats"] = dict(x.split("=", 1) for x in f[1:])
         elif kind == "budget" and "cards" in result and not result["stages"]:
             if int(f[1]) != len(result["budgets"]) or len(result["budgets"]) >= result["cards"]:
                 raise ValueError("duplicate or out-of-order memory plan")
@@ -305,7 +474,7 @@ def parse(log, *, expected=None, interim=False, partial=False):
             if current is not None:
                 result["stopped_in_round"] = current["index"]
                 current = None
-                pending, workers, order, reason, readout = {}, [], None, None, None
+                pending, workers, order, reason, readout, replayed, near, depths = {}, [], None, None, None, None, None, []
         elif kind == "drained" and "closing" in result and not closed and len(f) == 1:
             result["drained"] = True
         elif "closing" in result and kind != "closed":
@@ -314,13 +483,15 @@ def parse(log, *, expected=None, interim=False, partial=False):
             _, number, phase, prefix, rows, count, *pin = f
             # Newer runners append the sample count used for this round.
             per_round = int(pin.pop()) if len(pin) == 2 else result["input"]["samples"]
-            if (len(pin)!=int("cards" in result)) or (pin and not DIGEST.fullmatch(pin[0])) or not 2 <= per_round <= 20:
+            # A replay runs once per arm.
+            wanted = (1, 1) if phase.startswith("Replay") else (2, 20)
+            if (len(pin)!=int("cards" in result)) or (pin and not DIGEST.fullmatch(pin[0])) or not wanted[0] <= per_round <= wanted[1]:
                 raise ValueError("invalid round manifest pin or sample count")
-            if (int(number) != len(result["rounds"]) + 1 or phase not in ("Prefill", "Decode")
+            if (int(number) != len(result["rounds"]) + 1 or phase not in PHASES
                     or not 1 <= int(count) <= 64 or int(rows) <= 0 or int(prefix) < 0
                     or int(prefix) + int(rows) > min(result["input"]["tokens"], result["input"]["context"])):
                 raise ValueError("unexpected round or workload")
-            current = dict(index=int(number), phase=phase.lower(), prefix=int(prefix), rows=int(rows),
+            current = dict(index=int(number), phase=PHASES[phase], prefix=int(prefix), rows=int(rows),
                            count=int(count), arms=[], plan=pin[0] if pin else None, samples=per_round)
             if "resolved" in result:
                 # Goes into the identity of this round's captures.
@@ -329,6 +500,40 @@ def parse(log, *, expected=None, interim=False, partial=False):
               and not current["arms"] and "warmup" not in current and "baseline" not in current and DIGEST.fullmatch(f[2])):
             # The round measures against a program named by its plan, not the engine's own.
             current["baseline"] = f[2]
+        elif (kind == "walk" and current and len(f) > 1 and int(f[1]) == current["index"] and not current["arms"]
+              and current["phase"].startswith("replay-") and "replay" not in current):
+            # What every arm of this replay reads and generates, and which blocks a candidate covers.
+            from . import plans
+            if len(f) == 6:
+                raise ValueError("this replay ran on an older runner, in tiles of 1,024. Run it again with the current one")
+            if len(f) != 8:
+                raise ValueError("invalid replay plan")
+            blocks, block, generate, window = map(int, f[2:6])
+            if (block != plans.BLOCK or blocks < 1 or blocks * block != current["rows"] or current["prefix"]
+                    or not 0 <= generate <= 512 or window not in (0, plans.WINDOW)
+                    or blocks * block > min(result["input"]["tokens"], result["input"]["context"])):
+                raise ValueError("invalid replay plan")
+            spans, again = plans.windows(blocks, window), plans.repeats(blocks, window)
+            if [f[6], f[7]] != [plans.stretches(spans), plans.stretches(again)]:
+                raise ValueError("the runner and this client disagree on the windows of a replay")
+            current["replay"] = dict(blocks=blocks, block=block, generate=generate, window=window, spans=spans, repeats=again)
+        elif kind == "progress" and current and len(f) == 5 and int(f[1]) == current["index"] and "replay" in current:
+            # Where a running replay is. The arm's own lines follow when it has ended.
+            continue
+        elif (kind == "depth" and current and len(f) == 8 and int(f[1]) == current["index"] and "replay" in current
+              and replayed is None):
+            # Speed of one arm over one stretch of blocks: between two context depths, or one window.
+            values = list(map(int, f[3:]))
+            if min(values) < 0 or values[0] >= values[1] or (depths and depths[0]["id"] != f[2]):
+                raise ValueError("invalid replay speed evidence")
+            depths.append(dict(zip(("first", "end", "wide_ns", "steps", "step_ns"), values), id=f[2]))
+        elif (kind == "replay" and current and len(f) == 17 and int(f[1]) == current["index"] and "replay" in current
+              and replayed is None):
+            replayed = f
+        elif (kind == "near" and current and len(f) == 8 and int(f[1]) == current["index"] and replayed is not None
+              and near is None and f[2] == replayed[2]):
+            # How far the rows that are not bit-equal are from the control's.
+            near = (int(f[3]), *map(float, f[4:]))
         elif (kind == "readout" and current and len(f) == 4 and int(f[1]) == current["index"] and readout is None):
             # Time spent fetching every score for the exactness check, outside the timed step.
             times = [] if f[3] in ("", "-") else list(map(int, f[3].split(",")))
@@ -339,8 +544,12 @@ def parse(log, *, expected=None, interim=False, partial=False):
               and len(current["arms"]) <= 1 and "skipped" not in result):
             # The runner judged from the round's own control that it would not end inside the lease.
             result["skipped"] = dict(round=current["index"], need_s=int(f[2]), left_s=int(f[3]))
+            if current["arms"] and "replay" in current["arms"][0]:
+                # The control's fill is a measurement of its own, by depth.
+                result["skipped"].update(control=current["arms"][0]["replay"], replay=current["replay"],
+                                         candidates=current["count"])
             current = None
-            pending, workers, order, reason, readout = {}, [], None, None, None
+            pending, workers, order, reason, readout, replayed, near, depths = {}, [], None, None, None, None, None, []
         elif kind == "warmup" and current and int(f[1]) == current["index"]:
             _, _, elapsed, signature, *warm = f
             if current["arms"] or "warmup" in current or workers or int(elapsed)<=0 or not DIGEST.fullmatch(signature):
@@ -376,6 +585,23 @@ def parse(log, *, expected=None, interim=False, partial=False):
                 if readout[0] != data["id"] or len(readout[1]) != len(data["ns"]):
                     raise ValueError("readout times do not match their arm")
                 data["readout_ns"], readout = readout[1], None
+            if "replay" in current:
+                if ((replayed is None) != (data["status"] == "refused") or (replayed is None) != (near is None)
+                        or (depths and depths[0]["id"] != data["id"])):
+                    raise ValueError("replay evidence does not match its arm")
+                if replayed:
+                    steps = [{k: v for k, v in d.items() if k != "id"} for d in depths]
+                    done = len(current["arms"])
+                    # With windows the control replays them once before the first candidate. Older runners did not.
+                    if done == 1 and current["replay"]["window"] and data["id"] == current["arms"][0]["id"]:
+                        part, current["twin"] = "twin", True
+                    else:
+                        done -= 1 if current.get("twin") else 0
+                        part = "record" if done == 0 else "candidate" if done % 2 else "anchor"
+                    data["replay"] = replay_arm(replayed, near, current["replay"], data, steps, part)
+                replayed, near, depths = None, None, []
+            elif replayed or near or depths:
+                raise ValueError("replay evidence outside a replay")
             if any(k["id"] != data["id"] for k in pending.values()) or sum(k["binds"] for k in pending.values()) != data["binds"]:
                 raise ValueError("missing or mismatched kernel evidence")
             if order and (order["id"] != data["id"] or (data["status"] == "ok" and order["matched"] != order["total"])):
@@ -384,12 +610,17 @@ def parse(log, *, expected=None, interim=False, partial=False):
             data["kernels"], pending = pending, {}
             current["arms"].append(data)
         elif kind == "complete" and current and int(f[1]) == current["index"]:
-            if pending or order or workers or reason or readout:
+            if pending or order or workers or reason or readout or replayed or near or depths:
                 raise ValueError("unmatched kernel evidence")
             if len(f) > 2:
                 # Wall time of the whole round, for judging what fits a lease.
                 current["elapsed_us"] = int(f[2])
-            evaluate(current)
+            if current["phase"].startswith("replay-"):
+                if "replay" not in current:
+                    raise ValueError("a replay round without its plan")
+                evaluate_replay(current)
+            else:
+                evaluate(current)
             result["rounds"].append(current)
             current = None
         elif kind == "waiting" and current is None and "pid" in result:
@@ -403,10 +634,10 @@ def parse(log, *, expected=None, interim=False, partial=False):
         result["ok"] = False
         return result
     skipped = result.get("skipped")
-    if skipped and closed and not result["rounds"]:
+    if skipped and closed and not result["rounds"] and not skipped.get("control"):
         raise ValueError(f"round {skipped['round']} did not fit the lease: it needed about {skipped['need_s']} s and "
                          f"{skipped['left_s']} s were left. Nothing was measured. Run it again with more --minutes, fewer candidates or fewer samples")
-    complete = closed and result["rounds"] and (len(result["rounds"]) >= result["input"]["initial_rounds"] or skipped)
+    complete = closed and (result["rounds"] or skipped) and (len(result["rounds"]) >= result["input"]["initial_rounds"] or skipped)
     if not complete:
         if not partial or not result["rounds"]:
             raise ValueError("incomplete session. Need input, one model load, all controls, all rounds and a clean close")
@@ -416,8 +647,9 @@ def parse(log, *, expected=None, interim=False, partial=False):
             result["stopped_in_round"] = current["index"]
     if expected is not None:
         verify(result, expected)
-    result["ok"] = (not result.get("partial") and not result.get("not_run")
-                    and all(b["verdict"] not in ("FAILED","PARTIAL","DUPLICATES") for b in result["rounds"]))
+    # A session whose only replay left nothing but the control's fill has no result.
+    result["ok"] = (not result.get("partial") and not result.get("not_run") and bool(result["rounds"])
+                    and all(b["verdict"] not in REJECTED for b in result["rounds"]))
     return result
 
 
@@ -460,7 +692,10 @@ def verify(result, expected):
             # needs the plain chained program as its second yardstick.
             plain = [str(min(batch["rows"], 1024)), "1", "0", "0", "0,0,0,0,0,0", "-", "-", "-"]
             batch["chained"] = next((r[0] for r in records if r[4:] == plain), "")
-        for record, observed in zip(records, batch["arms"][1::2], strict=True):
+        if "replay" in batch and any(len(r) != 13 or r[12] != "%(generate)d:%(window)d" % batch["replay"] for r in records):
+            raise ValueError("the replay that ran is not the one this plan names")
+        # (a replay with windows has the control's own pass through them in front of its first candidate)
+        for record, observed in zip(records, batch["arms"][2 if batch.get("twin") else 1::2], strict=True):
             want = dict(zip(record[9].split(","), record[10].split(","), strict=True)) if record[10] != "-" else {}
             if (record[11] if len(record)>11 else "-") != (observed["orders"] or {}).get("pin","-"):
                 raise ValueError("wrong scheduler was executed")
@@ -527,6 +762,9 @@ def attach_receipt(result, folder):
     result["queue_verified"]=True
     if "client_sha256" in meta:
         result["client_changed"] = meta["client_sha256"] != client_digest()
+        result["client_then"] = meta["client_sha256"]
+        result["rescored"] = [(now["index"], then.get("verdict"), now.get("verdict"))
+                              for then, now in zip(saved["rounds"], result["rounds"]) if then.get("verdict") != now.get("verdict")]
 
 
 def change(pct):
@@ -535,6 +773,8 @@ def change(pct):
 
 def next_step(result):
     """One closing line that matches what the screen found."""
+    if any("replay" in b for b in result["rounds"]):
+        return "Replay complete. " + replay_summary(result)
     verdicts = [b["verdict"] for b in result["rounds"]]
     prompt = result.get("settings",{}).get("prompt")
     retry = {"a":"with --prompt b","b":"with --prompt a"}.get(prompt,"on a different prompt")
@@ -575,6 +815,157 @@ def control_note(result, batch):
     return None
 
 
+def replay_summary(result):
+    """What the replays of a session leave an agent with, and what they do not."""
+    replays = [b for b in result["rounds"] if "replay" in b]
+
+    def named(pick):
+        found = []
+        for b in replays:
+            ids = [r["id"] for r in b["ranking"] if pick(r)]
+            if ids:
+                found.append(f"{b['phase'].removeprefix('replay-')} round {b['index']}: {', '.join(ids)}")
+        return "; ".join(found)
+
+    quick = any(b["replay"]["window"] and b["candidate_blocks"] < b["replay"]["blocks"] for b in replays)
+    text = f"Exact against the control{' in the windows' if quick else ''}: {named(lambda r: r['status'] == 'ok') or 'none'}."
+    changed = named(lambda r: r["status"] in ("same-tokens", "wrong-tokens") and r.get("new_arithmetic"))
+    if changed:
+        text += f" Not exact, new arithmetic: {changed}. Their figures are a first screen. The quality suite decides (AGENTS.md §5)."
+    timed = " The timed rounds above stand as they are." if len(replays) < len(result["rounds"]) else ""
+    return (f"{text} This is not a generation result and it names no winner: a timed screen ranks candidates. For a contender "
+            f"of a timed screen the next step is to generate from scratch with it, without drafts and with them, at the "
+            f"ladder lengths (AGENTS.md §5). Without a contender, keep the control.{timed}")
+
+
+def closeness(got):
+    """How far a replay that is not exact is from the control's, in plain figures."""
+    checked = got["checked"]
+    text = (f"Same token at {100 * (checked - got['wrong']) / checked:.2f}% of {checked:,} checked positions. Scores differ at "
+            f"{got['differ']:,} of them. KL from the control at least {got['apart'] / checked:.3g} nats a position on average, "
+            f"{got['furthest']:.3g} at the worst (over the control's 32 likeliest tokens).")
+    if got["places"]:
+        ratio = math.exp((got["loss"] - got["control_loss"]) / got["places"])
+        text += f" Perplexity ratio on the text's own next token {ratio:.4f}, at {got['places']:,} places only."
+    return text
+
+
+def stretch(segment, plan):
+    """The positions of one stretch of blocks."""
+    return f"{segment['first'] * plan['block']:,}-{segment['end'] * plan['block']:,}"
+
+
+def by_depth(depths, plan, paired=None):
+    """Read speed and decode time of every stretch of a replay, shallowest first."""
+    base = {(d["first"], d["end"]): d for d in (paired or ())}
+    parts = []
+    for d in sorted(depths, key=lambda d: d["first"]):
+        text = f"{stretch(d, plan)}: {segment_speed(d, plan)}"
+        if (d["first"], d["end"]) in base:
+            text += f" (control {segment_speed(base[d['first'], d['end']], plan)})"
+        parts.append(text)
+    return "   ".join(parts)
+
+
+def display_replay(result, b):
+    """One replay round: what was read, what was generated, and where a candidate left the control."""
+    plan, control = b["replay"], b["arms"][0]
+    own = control["replay"]
+    kind = b["phase"].removeprefix("replay-")
+    quick = bool(plan["window"]) and b["candidate_blocks"] < plan["blocks"]
+    ran = b["distinct"] + len(b.get("not_exact", []))
+    print(f"Round {b['index']}  replay, {kind} candidates  {b['verdict']}  {b['count']} submitted, {ran} distinct program(s) replayed")
+    print(f"  The control filled {own['positions']:,} positions in {plan['blocks']:,} blocks of 4,096. Read {own['read']:,} tokens wide. "
+          f"Generated {own['generated']:,} one step at a time ({plan['generate']} at the end of every block): "
+          f"{100 * own['generated'] / own['positions']:.2f}%.")
+    print(f"  The engine's choice and a digest of every score were kept at {own['checked']:,} positions: after the rows read "
+          "in each block and after every generated token.")
+    if quick:
+        spans = ", ".join(stretch(dict(first=a, end=z), plan) for a, z in plan["spans"])
+        print(f"  Each candidate replayed {b['candidate_blocks']} of the {plan['blocks']:,} blocks ({spans}), deepest first, "
+              f"generated {b['candidate_blocks'] * plan['generate']:,} tokens there, each fed the control's token, "
+              f"and was compared at {b['candidate_checked']:,} positions. {WINDOW_LIMITS}")
+    elif plan["window"]:
+        print("  Quick mode, and at this length the windows cover every block: each candidate replayed all of them.")
+    else:
+        print(f"  Each candidate filled the whole context, generated {own['generated']:,} tokens, each fed the control's token, "
+              f"and was compared at {own['checked']:,} positions.")
+    print(f"  {REPLAY_LIMITS}")
+    against = control_note(result, b)
+    read, step = replay_speed(own)
+    said = ""
+    if own["places"]:
+        after = (f"after {plan['generate']} tokens of its own in each block, so a low count is normal" if plan["generate"]
+                 else "behind pure text")
+        said = (f" Where the text goes on behind a block its choice was the text's token at {own['agree']:,} of "
+                f"{own['places']:,} places ({after}; no quality figure).")
+    print(f"  {against or 'Control: the engine.'} It read {read:,.0f} tokens/s"
+          + (f" and generated at {step:.3f} ms per token." if step is not None else ".") + said)
+    took = f" The round took {b['elapsed_us']/1e6:.0f} s." if b.get("elapsed_us") else ""
+    again = "the windows" if plan["window"] else f"the first {plan['repeats'][0][1]} block(s)"
+    if b.get("twin_replay"):
+        print("  Before the candidates the control replayed the windows once in a candidate's order, with the same answer. "
+              "A candidate with the programs of this pass is the control and is not counted.")
+    print(f"  After each candidate the control repeated {again} with the same answer.{took}")
+    if b["verdict"] == "DUPLICATES":
+        print("  Every candidate compiled to the control's program or to one already replayed. Try different ideas.")
+    if b["verdict"] == "REPLAY NOT EXACT":
+        print("  NOT EXACT is neither a fault nor a pass. A replaced kernel computes differently, and the figures on its row "
+              "say how far it is from the control on this text. Run the quality suite before any claim (AGENTS.md §5).")
+    if len(own["depths"]) > 1:
+        print("  Control by context depth   " + by_depth(own["depths"], plan))
+    if plan["window"] and any(r["status"] == "ok" for r in b["ranking"]):
+        print("  Quick mode prints no candidate speed. A candidate replays the windows deepest first and the first window of "
+              "every arm includes its cold start, so its timing is no comparison (it is kept in result.json). "
+              "Rank candidates with a timed screen.")
+    for row in b["ranking"]:
+        got = row.get("replay")
+        if row["status"] == "ok":
+            fast, slow = replay_speed(got)
+            if plan["window"]:
+                # A candidate runs the windows deepest first and the control's repeat shallowest first, and the
+                # first window of an arm pays for its cold start. The two are no pair for a speed.
+                stats = f"exact at {b['candidate_checked']:,} positions"
+            else:
+                base, pace = replay_speed(row["paired"])
+                stats = f"exact  read {fast:,.0f} tokens/s ({change(100 * (fast - base) / fast)})"
+                if slow is not None:
+                    stats += f"  {slow:.3f} ms per generated token ({change(100 * (pace - slow) / pace)})"
+                stats += "  against the control's fill, one replay each, speeds are indicative"
+        elif row["status"] in ("wrong-tokens", "same-tokens") and row.get("new_arithmetic"):
+            stats = "NOT EXACT, new arithmetic.  " + closeness(got)
+        elif row["status"] == "wrong-tokens":
+            miss = got["first"]
+            stats = (f"DIVERGED at position {miss['position']:,}: the control chose token {miss['control']}, it chose {miss['got']}. "
+                     f"This candidate only reorders work, so this is a fault.  " + closeness(got))
+        elif row["status"] == "same-tokens":
+            stats = ("same tokens, scores not bit-equal. This candidate only reorders work, so this is a fault.  " + closeness(got))
+        elif row["status"].startswith("duplicate-"):
+            twin = row["status"].removeprefix("duplicate-")
+            stats = f"same program as {'the control' if twin == 'control' else twin}. Its replay proves nothing new"
+        else:
+            stats = row["status"]
+        if row.get("reason"):
+            stats += "  " + row["reason"]
+        print(f"  {row['id']:<26} {stats}")
+        if row.get("orders"):
+            order = row["orders"]
+            print(f"    Custom order matched {order['matched']}/{order['total']} graph shapes. Moved {row['moved']:,} operations.")
+        if row.get("kernels"):
+            print("    Replacements bound  " + "  ".join(f"{k} × {v['binds']}" for k, v in row["kernels"].items()))
+        if row["status"] == "ok" and len(got["depths"]) > 1 and not plan["window"]:
+            print("    By context depth   " + by_depth(got["depths"], plan, row["paired"]["depths"]))
+
+
+def segment_speed(segment, plan):
+    """Read speed and decode time of one stretch of a replay."""
+    blocks = segment["end"] - segment["first"]
+    text = f"{blocks * (plan['block'] - plan['generate']) / segment['wide_ns'] * 1e9:,.0f} tok/s"
+    if segment["steps"]:
+        text += f", {segment['step_ns'] / segment['steps'] / 1e6:.2f} ms/token"
+    return text
+
+
 def display(result):
     notes = result.get("notes", {})
     if result.get("scope"):
@@ -587,7 +978,8 @@ def display(result):
         elif notes.get("control"):
             print(f"THE CONTROL IS NOT THE SERVED PROGRAM: {notes['control']}. A lead here is not a lead over serving.")
     else:
-        timed = [a for b in result.get("rounds", ()) for a in b["arms"] if a.get("ns")]
+        # A replay has no separate readout line: its timer never covers one.
+        timed = [a for b in result.get("rounds", ()) if "replay" not in b for a in b["arms"] if a.get("ns")]
         if timed and not any("readout_ns" in a for a in timed):
             print("The timer of this session includes the read of every score (an older runner). Do not compare its timings with newer sessions.")
     if result.get("interim"):
@@ -613,14 +1005,24 @@ def display(result):
         elif not result.get("profile"):
             print("Runner log only. Check the queue and device health records before using these timings.")
     if result.get("client_changed"):
-        print("Rapid changed since this run. This report applies the current scoring rules to the original measurements.")
+        moved = "; ".join(f"round {i} was {then or 'not scored'}, is {now}" for i, then, now in result.get("rescored", []))
+        print(f"Rapid changed since this run (client {result.get('client_then', '')[:12]} then, {client_digest()[:12]} now). "
+              "This report applies the current scoring rules to the original measurements. "
+              + (f"Verdicts that changed: {moved}." if moved else "Every verdict is the same as when it ran."))
     if result.get("settings",{}).get("model") == "qwen4":
         table = {"ram":"The lookup table was in RAM.", None:"This runner timed the lookup table from storage. Speeds are not comparable with serving."}
         print("Qwen4 runs the serving block verifier without a drafter. " + table.get(notes.get("qwen4-table"), f"Lookup table: {notes.get('qwen4-table')}."))
     for key, value in sorted(notes.items()):
         if key not in ("qwen4-table", "timer", "control"):
             print(f"Note {key}: {value}")
-    print(f"Prompt {result['input']['tokens']} tokens. Context limit {result['input']['context']} tokens.")
+    if any("replay" in b for b in result["rounds"]):
+        print(f"Text {result['input']['tokens']:,} tokens, of which a replay reads the positions it fills. "
+              f"Context limit of this load {result['input']['context']:,} tokens.")
+    else:
+        print(f"Prompt {result['input']['tokens']} tokens. Context limit {result['input']['context']} tokens.")
+    if result.get("formats"):
+        print("Formats of this load, as the engine resolved them: " + ", ".join(f"{k} {v}" for k, v in result["formats"].items()
+                                                                               if v not in ("0", "")) + ".")
     if result.get("resolved"):
         print("Engine settings: " + ", ".join(f"{k}={v}" for k, v in result["resolved"].items()))
     m = result["memory"]
@@ -634,6 +1036,9 @@ def display(result):
         print("Rank sums add time on each card. Work can overlap, so compare elapsed time for speed.")
     seen = {}
     for b in result["rounds"]:
+        if "replay" in b:
+            display_replay(result, b)
+            continue
         names = ", ".join(b.get("shortlist",[])) or b["winner"] or ""
         print(f"Round {b['index']}  {b['phase']} {b['rows']} rows after {b['prefix']} tokens  "
               f"{b['verdict']} {names}")
@@ -680,7 +1085,8 @@ def display(result):
                 print(f"  Control worker compute {inside/1e6:.3f} ms. {outside/1e6:.3f} ms ({100*outside/b['control_ns']:.0f}%) "
                       "of the elapsed time is outside the worker. A saving in compute shows smaller in elapsed time.")
         for row in b["ranking"]:
-            verdict = "" if row.get("verdict") == "slower" else "  " + row.get("verdict", "")
+            # A tie is a difference the samples do not establish, whatever its sign.
+            verdict = {"slower": "", "tie": "  tie (not significant)"}.get(row.get("verdict"), "  " + row.get("verdict", ""))
             if row["id"] in b.get("compute_leads", ()):
                 verdict += "  compute lead"
             stats = (f"{row['median_ns']/1e6:9.3f} ms  paired control {row['control_ns']/1e6:.3f} ms  {change(row['saving_pct'])}{verdict}"
@@ -726,16 +1132,29 @@ def display(result):
     if skipped:
         print(f"NOT STARTED  round {skipped['round']}: from its own control it needed about {skipped['need_s']} s and "
               f"{skipped['left_s']} s were left in the lease. No candidate of it ran. The session closed cleanly.")
+        if skipped.get("control"):
+            own, plan = skipped["control"], skipped["replay"]
+            read, step = replay_speed(own)
+            print(f"  The control's fill of {own['positions']:,} positions stands: {(own['wide_ns'] + own['step_ns']) / 1e9:.0f} s, "
+                  f"{read:,.0f} tokens/s read" + (f", {step:.3f} ms per generated token." if step is not None else "."))
+            if len(own["depths"]) > 1:
+                print("  Control by context depth   " + by_depth(own["depths"], plan))
+            print("  Send it again with more --minutes or fewer candidates"
+                  + ("." if plan["window"] else ", or without --full where the model has quick mode."))
     if result.get("not_run"):
         why = "The lease could not hold them." if skipped else "Submitted after the runner stopped reading."
         print("NOT RUN  " + ", ".join(result["not_run"]) + f". {why} Send them to a new session.")
     if result.get("interim"):
         return
-    rejected=[f"round {b['index']} ({b['verdict']})" for b in result["rounds"]
-              if b["verdict"] in ("FAILED","PARTIAL","DUPLICATES")]
+    rejected=[f"round {b['index']} ({b['verdict']})" for b in result["rounds"] if b["verdict"] in REJECTED]
     if result.get("partial"):
         print("Partial session. Exit 1.")
+    elif not result["rounds"]:
+        print("No candidate ran, so there is no result. Exit 1. The control's fill above is what this session measured.")
     elif rejected:
         print("Incomplete screen in " + ", ".join(rejected) + ". Exit 1. Keep valid comparisons for diagnosis only.")
+        if any("replay" in b for b in result["rounds"]):
+            print(replay_summary(result))
     else:
         print(next_step(result))
+    print("What this result can and cannot show: tools/rapid scope")
