@@ -2004,7 +2004,7 @@ fn validate_live_transport_launch_never_silently_downgrades_roce() {
     assert!(e_uverbs.contains("uverbs"), "{e_uverbs}");
     let e_rawdb = validate_live_transport_launch(4, TransportKind::NicRawDb, true, &mods, 8).unwrap_err();
     assert!(
-        e_rawdb.contains("52f10b88")
+        e_rawdb.contains("07f01384")
             && e_rawdb.contains("single-process ExchangeSession")
             && e_rawdb.contains("never silently downgrading"),
         "{e_rawdb}"

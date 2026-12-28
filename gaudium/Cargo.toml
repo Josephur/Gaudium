@@ -39,9 +39,9 @@ gaudium-video = { path = "video" }
 gaudium-card = { path = "card" }
 gaudium-rattle = { path = "rattle", optional = true }
 # Pure Rust runtime dependencies only — NEVER add Bend 2 or rusty-bends-build here!
-g2cf-proto = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "52f10b8844c71f9adf9b94407d96aac0e4b5371b" }
-g2cf-mme-desc = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "52f10b8844c71f9adf9b94407d96aac0e4b5371b" }
-g2cf-exec = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "52f10b8844c71f9adf9b94407d96aac0e4b5371b" }
+g2cf-proto = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "07f01384ec98721469a69234958bf10853327bb0" }
+g2cf-mme-desc = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "07f01384ec98721469a69234958bf10853327bb0" }
+g2cf-exec = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "07f01384ec98721469a69234958bf10853327bb0" }
 
 [build-dependencies]
 rusty-bends-build = { path = "../rusty-bends-build", optional = true }

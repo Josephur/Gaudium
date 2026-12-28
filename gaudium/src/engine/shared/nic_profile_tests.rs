@@ -23,6 +23,43 @@ fn a_dropped_copy_takes_its_links_and_not_what_they_name() -> Result<()> {
 }
 
 #[test]
+fn a_plain_copy_holds_the_images_and_the_wide_patch_its_worker_is_started_on() -> Result<()> {
+    use crate::engine::direct_owner::{wide_commands_of, wide_environment, CommandArea};
+    let nanos = std::time::UNIX_EPOCH.elapsed()?.as_nanos();
+    let dir = std::env::temp_dir().join(format!("gaudium-plain-test-{}-{nanos:x}", std::process::id()));
+    let (stock, images) = (dir.join("stock"), dir.join("profile/images"));
+    std::fs::create_dir_all(&stock)?;
+    std::fs::create_dir_all(&images)?;
+    std::fs::write(stock.join("a.bin"), "stock")?;
+    std::fs::write(images.join("mme.bin"), "own")?;
+    std::os::unix::fs::symlink(stock.join("a.bin"), images.join("a.bin"))?;
+    std::os::unix::fs::symlink("mme.bin", images.join("b.bin"))?;
+    let patch = g2cf_exec::runtime::dag_override(MmeImage::Reports, true);
+    assert_ne!(patch, g2cf_exec::runtime::dag_override(MmeImage::Reports, false));
+    let copy = Wide::plain(&images, patch)?;
+    let root = copy.root().to_path_buf();
+    assert_eq!(std::fs::read(root.join(WIDE_PATCH))?, patch);
+    assert!(!root.join("images/mme.bin").symlink_metadata()?.file_type().is_symlink());
+    for (name, holds) in [("mme.bin", "own"), ("a.bin", "stock"), ("b.bin", "own")] {
+        assert_eq!(std::fs::read_to_string(root.join("images").join(name))?, holds, "{name}");
+    }
+    assert_eq!(std::fs::read_link(root.join("images/a.bin"))?, stock.join("a.bin"));
+    // The worker started on the copy finds the 96 MiB more by the two names it is given.
+    let mut cmd = std::process::Command::new("worker");
+    wide_environment(&mut cmd, &root);
+    let named = |name: &str| cmd.get_envs().find(|(k, _)| *k == name).and_then(|(_, v)| v).map(PathBuf::from);
+    let (config, bin) = (named("SCAL_CFG_OVERRIDE_PATH"), named("HABANA_SCAL_BIN_PATH"));
+    assert_eq!(wide_commands_of(config.as_deref(), bin.as_deref()), CommandArea::WIDE);
+    drop(copy);
+    assert!(root.symlink_metadata().is_err());
+    assert_eq!(std::fs::read_to_string(stock.join("a.bin"))?, "stock");
+    assert_eq!(std::fs::read_to_string(images.join("mme.bin"))?, "own");
+    // A profile without the Reports image of this release gets no copy.
+    assert!(Wide::of_reports(&dir.join("profile")).is_err());
+    Ok(std::fs::remove_dir_all(&dir)?)
+}
+
+#[test]
 fn parse_wide_pid_accepts_only_canonical_positive_pid_with_suffix() {
     use std::ffi::OsStr;
     assert_eq!(parse_wide_pid(OsStr::new("gaudium-wide-1-0-1")), Some(1));

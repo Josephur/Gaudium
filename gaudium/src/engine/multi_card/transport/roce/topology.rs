@@ -328,7 +328,7 @@ pub fn validate_scale_up_roce_admission(
 
 /// Fail-closed pre-open refusal for isolated multi-process card workers (`--nemochonk-card-worker`).
 ///
-/// `G2CFirm-SDK@52f10b88` (`ExchangeSession::open_for_scale` / `join`, wired in [`super::live`])
+/// `G2CFirm-SDK@07f01384` (`ExchangeSession::open_for_scale` / `join`, wired in [`super::live`])
 /// requires a **single OS process and single owner thread** holding all `N` `DagSession` handles
 /// simultaneously (in-process `UverbsContext` + QPN exchange + lockstep BAR0 NIC DCCM/SM2 polling),
 /// whereas `spawn_live_cluster` spawns one isolated OS worker process per card.
@@ -357,7 +357,7 @@ pub fn live_scale_up_roce_refusal(
         return pre;
     }
     format!(
-        "refusing multi-process live {requested_kind:?}: linked G2CFirm-SDK (52f10b88) requires single-process ExchangeSession ownership of all N cards (use roce::live::LiveScaleUpHub in a single-process opener or --nemochonk-transport host for multi-process card workers; never silently downgrading)"
+        "refusing multi-process live {requested_kind:?}: linked G2CFirm-SDK (07f01384) requires single-process ExchangeSession ownership of all N cards (use roce::live::LiveScaleUpHub in a single-process opener or --nemochonk-transport host for multi-process card workers; never silently downgrading)"
     )
 }
 

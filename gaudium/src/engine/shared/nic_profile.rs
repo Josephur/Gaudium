@@ -1,5 +1,6 @@
 //! Stock-scheduler Direct-SCAL with Gaudium's scale-up image. Discovery
 //! is read-only. Explicit taps own their mailboxes after discovery finishes.
+use crate::engine::direct_owner::WIDE_PATCH;
 use crate::engine::shared::lease::Lease;
 use crate::{
     engine::insight::direct::{
@@ -428,15 +429,62 @@ impl Wide {
     /// again before it opens the card.
     pub(crate) fn of(root: &Path) -> Result<Self> {
         check_reports(root)?;
-        let profile = Profile::of_images(root, true)?;
+        Self::staged(&Profile::of_images(root, true)?.plan)
+    }
+
+    /// A copy with the wide command area that holds what `plan` stages: its images and its patch.
+    pub(crate) fn staged(plan: &Plan) -> Result<Self> {
+        let copy = Self::fresh()?;
+        plan.stage(&copy.profile, Path::new(STOCK_DIR))?;
+        Ok(copy)
+    }
+
+    /// A copy, with the wide command area, of the profile at `root` for a process that opens the
+    /// plain session of the Reports MME image (so without a reader, and no NIC image is used). Its
+    /// images are those of `root`, its patch ([`WIDE_PATCH`]) is the one the SDK itself compares,
+    /// byte for byte, before the card opens. Start the process on it with
+    /// [`crate::engine::direct_owner::wide_environment`].
+    // TODO(rusty-bends-overhaul): the copy holds the Reports image of this program's release and
+    // the SDK's own wide patch for it, or it is not made.
+    pub(crate) fn of_reports(root: &Path) -> Result<Self> {
+        let from = root.join("images");
+        let mme = from.join(mme_file()?.filename());
+        let image = identify(&mme, &read(&mme, mme_file()?.size())?)?;
+        if image != MmeImage::Reports {
+            return Err(format!("{} is not the Reports MME image", mme.display()).into());
+        }
+        Self::plain(&from, g2cf_exec::runtime::dag_override(image, true))
+    }
+
+    /// A copy that holds the images in `from` and `patch` as its [`WIDE_PATCH`].
+    fn plain(from: &Path, patch: &[u8]) -> Result<Self> {
+        let copy = Self::fresh()?;
+        let to = copy.profile.join("images");
+        std::fs::create_dir(&copy.profile)?;
+        std::fs::create_dir(&to)?;
+        // (links stay links to the installed images; the files of the profile itself are copied)
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            let (path, name) = (entry.path(), entry.file_name());
+            if entry.file_type()?.is_symlink() {
+                let target = std::fs::read_link(&path)?;
+                std::os::unix::fs::symlink(if target.is_absolute() { target } else { from.join(target) }, to.join(name))?;
+            } else {
+                std::fs::copy(&path, to.join(name))?;
+            }
+        }
+        std::fs::write(copy.profile.join(WIDE_PATCH), patch)?;
+        Ok(copy)
+    }
+
+    /// A new, empty and locked copy in the directory for temporary files.
+    fn fresh() -> Result<Self> {
         let dir = std::fs::canonicalize(std::env::temp_dir())?;
         sweep_stale_wide_dirs(&dir, pid_is_alive);
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let to = dir.join(format!("{WIDE_PREFIX}{}-{n}-{:x}", std::process::id(), std::time::UNIX_EPOCH.elapsed()?.as_nanos()));
-        let copy = Self::create_locked(to)?;
-        profile.plan.stage(&copy.profile, Path::new(STOCK_DIR))?;
-        Ok(copy)
+        Ok(Self::create_locked(to)?)
     }
 
     pub(crate) fn root(&self) -> &Path {

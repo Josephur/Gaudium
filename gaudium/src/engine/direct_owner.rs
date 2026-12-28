@@ -135,20 +135,142 @@ pub(super) fn routed_config(bytes: u64, wide: u64) -> Result<DagConfig, String> 
 }
 
 /// The SCAL patch of a routed profile with room for 224 MiB of commands instead of 128 MiB.
-const WIDE: &str = "config-wide.json";
+pub(crate) const WIDE_PATCH: &str = "config-wide.json";
 
 /// The bytes of commands a session of `lanes` lanes that routes experts has beyond the common ones: a
 /// step's programs name the buffers of its lanes, so several lanes need room for many. None for one
 /// lane, or where `GAUDIUM_DIRECT_ROUTED_PROFILE` names no profile, or one with neither the NIC image
-/// ([`routed_environment`] makes its wide copy) nor [`WIDE`].
+/// ([`routed_environment`] makes its wide copy) nor [`WIDE_PATCH`].
 // TODO(rusty-bends-overhaul): the parent that starts a worker and the worker see the same profile, so
 // both count the same bytes.
 pub(crate) fn wide_commands(lanes: usize) -> u64 {
-    if widens(lanes, std::env::var_os(ROUTED_PROFILE).as_deref().map(Path::new)) { MAX_COMPACT_WIDE_SHARED_BYTES - MAX_COMPACT_SHARED_BYTES } else { 0 }
+    if widens(lanes, std::env::var_os(ROUTED_PROFILE).as_deref().map(Path::new)) { CommandArea::WIDE } else { 0 }
+}
+
+/// The bytes of commands beyond the common ones on the profile a process itself was started on, named by
+/// its `SCAL_CFG_OVERRIDE_PATH` and `HABANA_SCAL_BIN_PATH`: all of them where the patch is a [`WIDE_PATCH`] beside
+/// its images, none otherwise. For a stage that opens its card on the server's own profile, not on a
+/// worker's. The SDK compares the patch with its own before the card opens.
+// TODO(rusty-bends-overhaul): no bytes without both names, for another patch or for the images of another profile.
+pub(crate) fn wide_commands_of(config: Option<&Path>, images: Option<&Path>) -> u64 {
+    match (config, images) {
+        (Some(config), Some(images)) if own_wide(config, images) => CommandArea::WIDE,
+        _ => 0,
+    }
+}
+
+thread_local! {
+    static CHOSEN: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The command area a parent chose for the load its thread is starting. While this lives, the
+/// thread plans with it instead of what its own environment says ([`CommandArea::chosen`]), and
+/// the workers it starts are started on it ([`wide_environment`] on a copy that has it). It is
+/// the one source of both.
+///
+/// The rule every family can use is [`CommandArea::choose`]: a load takes the 96 MiB more for
+/// commands on each card where they can be had and its plan with them fits, and is planned as
+/// before otherwise, so no context or user that fits without them is lost.
+// TODO(rusty-bends-overhaul): a load is planned with the wide area only if a plan with it was
+// made; the choice of one load never reaches another thread or outlives its guard.
+#[must_use = "the choice ends when this is dropped"]
+pub(crate) struct CommandArea {
+    before: Option<u64>,
+    wide: u64,
+}
+
+impl CommandArea {
+    /// The bytes of commands the wide area has beyond the common one, on each card.
+    pub(crate) const WIDE: u64 = MAX_COMPACT_WIDE_SHARED_BYTES - MAX_COMPACT_SHARED_BYTES;
+
+    fn enter(wide: u64) -> Self {
+        Self { before: CHOSEN.replace(Some(wide)), wide }
+    }
+
+    /// The bytes beyond the common ones of the load this thread is starting, once chosen.
+    pub(crate) fn chosen() -> Option<u64> {
+        CHOSEN.get()
+    }
+
+    /// The bytes beyond the common ones this choice gives the load.
+    pub(crate) const fn wide(&self) -> u64 {
+        self.wide
+    }
+
+    /// Plans a load with the wide command area if it is `available` and `plan` succeeds with it,
+    /// else in the common one. `plan` reads the choice through [`Self::chosen`] and charges the
+    /// bytes to each card ([`routed_config`] does at the open).
+    pub(crate) fn choose<T>(available: bool, plan: impl Fn() -> Result<T, String>) -> Result<(Self, T), String> {
+        if available {
+            let area = Self::enter(Self::WIDE);
+            match plan() {
+                Ok(made) => return Ok((area, made)),
+                Err(why) => eprintln!(
+                    "[gaudium] common command area: the load has no plan with {} MiB more for commands on each card ({why})",
+                    Self::WIDE >> 20
+                ),
+            }
+        }
+        let area = Self::enter(0);
+        let made = plan()?;
+        Ok((area, made))
+    }
+}
+
+impl Drop for CommandArea {
+    fn drop(&mut self) {
+        CHOSEN.set(self.before);
+    }
+}
+
+#[test]
+fn a_load_takes_the_wide_command_area_only_where_its_plan_with_it_fits() {
+    let fits = |limit: u64| move || match CommandArea::chosen() {
+        Some(wide) if wide <= limit => Ok(wide),
+        other => Err(format!("{other:?}")),
+    };
+    assert_eq!(CommandArea::chosen(), None);
+    {
+        let (area, planned) = CommandArea::choose(true, fits(CommandArea::WIDE)).unwrap();
+        assert_eq!((area.wide(), planned, CommandArea::chosen()), (96 << 20, 96 << 20, Some(96 << 20)));
+        // (a second load on the same thread, as the check before a start makes one)
+        let (inner, planned) = CommandArea::choose(false, fits(CommandArea::WIDE)).unwrap();
+        assert_eq!((inner.wide(), planned, CommandArea::chosen()), (0, 0, Some(0)));
+        drop(inner);
+        assert_eq!(CommandArea::chosen(), Some(96 << 20));
+    }
+    assert_eq!(CommandArea::chosen(), None);
+    // The plan with more does not fit: the load is planned as before, and that is the choice.
+    let (area, planned) = CommandArea::choose(true, fits(0)).unwrap();
+    assert_eq!((area.wide(), planned, CommandArea::chosen()), (0, 0, Some(0)));
+    drop(area);
+    // Neither fits: the error of the common plan, and no choice is left behind.
+    assert!(CommandArea::choose(true, || Err::<(), _>("no".to_owned())).is_err());
+    assert_eq!(CommandArea::chosen(), None);
+    // Another thread never sees it.
+    let _area = CommandArea::choose(true, fits(CommandArea::WIDE)).unwrap();
+    assert_eq!(std::thread::spawn(CommandArea::chosen).join().unwrap(), None);
+}
+
+fn own_wide(config: &Path, images: &Path) -> bool {
+    config.parent().is_some_and(|root| root.is_absolute() && config == root.join(WIDE_PATCH) && images == root.join("images"))
+}
+
+#[test]
+fn a_process_has_the_larger_command_area_only_on_the_wide_patch_of_its_own_images() {
+    assert!(own_wide(Path::new("/p/config-wide.json"), Path::new("/p/images")));
+    for (c, i) in [("/p/config.json", "/p/images"), ("/p/config-wide.json", "/q/images"), ("config-wide.json", "images"), ("/p/mme-sram-wide.json", "/p/images")] {
+        assert!(!own_wide(Path::new(c), Path::new(i)), "{c} {i}");
+    }
+    let of = |c: Option<&str>, i: Option<&str>| wide_commands_of(c.map(Path::new), i.map(Path::new));
+    assert_eq!(of(Some("/p/config-wide.json"), Some("/p/images")), 96 << 20);
+    for (c, i) in [(None, None), (Some("/p/config-wide.json"), None), (None, Some("/p/images")), (Some("/p/config.json"), Some("/p/images"))] {
+        assert_eq!(of(c, i), 0, "{c:?} {i:?}");
+    }
 }
 
 fn widens(lanes: usize, root: Option<&Path>) -> bool {
-    lanes > 1 && root.is_some_and(|p| super::qwen4::direct::nic_profile::holds_nic(p) || p.join(WIDE).is_file())
+    lanes > 1 && root.is_some_and(|p| super::qwen4::direct::nic_profile::holds_nic(p) || p.join(WIDE_PATCH).is_file())
 }
 
 pub(super) fn stock_total(bytes: u64) -> Result<u64, String> {
@@ -293,7 +415,7 @@ pub(crate) fn routed_environment(cmd: &mut Command, lanes: usize) -> Result<Opti
         profile_environment(cmd, copy.root());
         return Ok(Some(copy));
     }
-    cmd.env("SCAL_CFG_OVERRIDE_PATH", root.join(WIDE));
+    cmd.env("SCAL_CFG_OVERRIDE_PATH", root.join(WIDE_PATCH));
     Ok(None)
 }
 
@@ -317,8 +439,8 @@ fn routed_images(buckets: bool, root: Option<&Path>) -> Result<(), String> {
     }
     routed_profile(&mut Command::new("worker"), root)?;
     let Some(root) = root else { return Ok(()) };
-    if root.join(WIDE).exists() && super::qwen4::direct::nic_profile::holds_nic(root) {
-        return Err(format!("{ROUTED_PROFILE}={}: a directory with the NIC image takes no {WIDE}, and needs none", root.display()));
+    if root.join(WIDE_PATCH).exists() && super::qwen4::direct::nic_profile::holds_nic(root) {
+        return Err(format!("{ROUTED_PROFILE}={}: a directory with the NIC image takes no {WIDE_PATCH}, and needs none", root.display()));
     }
     super::qwen4::direct::nic_profile::check_routed(root).map_err(|e| format!("{ROUTED_PROFILE}={}: {e}", root.display()))
 }
@@ -342,6 +464,15 @@ pub(crate) fn profile_environment(cmd: &mut Command, profile: &Path) {
         .env("HABANA_SHIM_DISABLE", "1")
         .env("SCAL_CFG_OVERRIDE_PATH", profile.join("config.json"))
         .env("HABANA_SCAL_BIN_PATH", profile.join("images"));
+}
+
+/// Points a worker at a copy of a profile that holds the wide patch ([`WIDE_PATCH`]) beside its
+/// images, as [`super::qwen4::direct::nic_profile::Wide::of_reports`] makes one. The worker finds
+/// its 96 MiB more by these two names ([`wide_commands_of`]), and the SDK compares the patch with
+/// its own before the card opens.
+pub(crate) fn wide_environment(cmd: &mut Command, copy: &Path) {
+    profile_environment(cmd, copy);
+    cmd.env("SCAL_CFG_OVERRIDE_PATH", copy.join(WIDE_PATCH));
 }
 
 /// The staged profile this worker was started on ([`profile_environment`]), if any.
@@ -657,10 +788,10 @@ mod tests {
         assert!(widens(4, Some(&root)) && !widens(1, Some(&root)) && !widens(4, None));
         std::fs::remove_file(&nic).unwrap();
         assert!(!widens(4, Some(&root)));
-        std::fs::write(root.join(WIDE), "{}").unwrap();
+        std::fs::write(root.join(WIDE_PATCH), "{}").unwrap();
         assert!(widens(4, Some(&root)) && !widens(1, Some(&root)));
         std::fs::write(&nic, "other").unwrap();
-        assert!(routed_images(false, Some(&root)).unwrap_err().contains(&format!("takes no {WIDE}")));
+        assert!(routed_images(false, Some(&root)).unwrap_err().contains(&format!("takes no {WIDE_PATCH}")));
         routed_profile(&mut cmd, Some(&root)).unwrap();
         let vars: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
         assert_eq!(vars[OsStr::new("HABANA_SCAL_BIN_PATH")], Some(root.join("images").as_os_str()));

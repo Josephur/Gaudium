@@ -737,14 +737,14 @@ fn scale_up_roce_admission_and_firmware_auth_fail_closed() {
     assert_eq!(rep.hop_ports[1], ([0, 1, 3], [0, 1, 3]));
     assert_eq!(rep.hop_ports[2], ([16, 17, 18], [16, 17, 18]));
 
-    // 7. Multi-process live refusal on SDK 52f10b88 surfaces root prerequisite first and never downgrades.
+    // 7. Multi-process live refusal on SDK 07f01384 surfaces root prerequisite first and never downgrades.
     let r_off = live_scale_up_roce_refusal(TransportKind::NicRawDb, false, &mods, 8);
     assert!(r_off.contains("off by default"), "{r_off}");
     let r_uverbs = live_scale_up_roce_refusal(TransportKind::NicRawDb, true, &mods, 0);
     assert!(r_uverbs.contains("uverbs"), "{r_uverbs}");
     let r_sdk = live_scale_up_roce_refusal(TransportKind::NicRawDb, true, &mods, 8);
     assert!(
-        r_sdk.contains("52f10b88")
+        r_sdk.contains("07f01384")
             && r_sdk.contains("single-process ExchangeSession")
             && r_sdk.contains("never silently downgrading"),
         "{r_sdk}"
