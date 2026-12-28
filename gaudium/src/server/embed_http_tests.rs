@@ -853,7 +853,7 @@ fn the_model_screens_reads_never_touch_the_engine_and_a_load_names_who_asked() {
             act(r#"{"action":"management"}"#);
             h.get(&format!("/props?model={id}"));
             super::context::describe(&h.state, &h.state.cfg, id).unwrap();
-            let _ = super::registry::heads(&h.state, id);
+            let _ = super::registry::heads(&h.state, id, None, &[]);
         }
         parsed(&catalog)
     };

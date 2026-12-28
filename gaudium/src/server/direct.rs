@@ -8,7 +8,7 @@ mod aliases;
 #[cfg(test)]
 pub(super) use aliases::Route;
 pub(super) use aliases::ONE_QUEUE;
-pub(super) use aliases::{admit, family_of, lanes_widths, plan, settings, Refusal};
+pub(super) use aliases::{admit, family_of, lanes_widths, plan, settings, settings_as_run, Refusal};
 #[cfg(test)]
 pub(super) use aliases::select_for_tests;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]

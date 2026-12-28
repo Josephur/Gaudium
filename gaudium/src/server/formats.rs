@@ -513,6 +513,14 @@ fn names(base: &ServerConfig, id: &str) -> Vec<(String, Option<Choice>, Option<W
     each(&all, |id| (id.to_string(), runs(base, id), runs(&started(base, id), id).map(|c| c.weights)))
 }
 
+/// [`Screen::entry_of`] among `names`.
+fn entry_of(names: &[(String, Option<Choice>, Option<Weights>)], c: &Choice) -> Option<String> {
+    let find = |want: &dyn Fn(&(String, Option<Choice>, Option<Weights>)) -> bool| names.iter().find(|n| want(n)).map(|n| n.0.clone());
+    find(&|(_, runs, _)| runs.as_ref() == Some(c))
+        .or_else(|| find(&|(_, _, own)| *own == Some(c.weights)))
+        .or_else(|| find(&|(_, _, own)| *own == Some(Weights::Bf16)))
+}
+
 impl Screen<'_> {
     fn kind_of(&self, d: &Drafter) -> Option<Kind> {
         let mut cfg = started(self.base, self.id);
@@ -539,11 +547,7 @@ impl Screen<'_> {
     /// The served model a choice belongs to: one that runs it already, else the one whose own weights are
     /// these, so that a name with a format in it keeps meaning that format where the server has such names.
     fn entry_of(&self, c: &Choice) -> String {
-        let find = |want: &dyn Fn(&(String, Option<Choice>, Option<Weights>)) -> bool| self.names.iter().find(|n| want(n)).map(|n| n.0.clone());
-        find(&|(_, runs, _)| runs.as_ref() == Some(c))
-            .or_else(|| find(&|(_, _, own)| *own == Some(c.weights)))
-            .or_else(|| find(&|(_, _, own)| *own == Some(Weights::Bf16)))
-            .unwrap_or_else(|| self.id.into())
+        entry_of(&self.names, c).unwrap_or_else(|| self.id.into())
     }
 
     /// The load of `c` at the context asked for (`least`: at the smallest one).
@@ -806,6 +810,34 @@ fn option_json(o: &Opt, part: Part, screen: &Screen) -> String {
 /// that folder itself.
 fn offered(choice: Choice, drafters: &[Drafter]) -> Result<Choice, String> {
     if drafters.contains(&choice.drafter) { Ok(choice) } else { Err("This drafter is not one of this model's. Choose one of the drafters shown.".into()) }
+}
+
+/// The formats nearest to `now` (without: those model `id` is set to) that a DFusion file with `needs` was
+/// made for, when a start would take them, and the served model they belong to. The caller holds the file against them: names alone prove nothing.
+// TODO(rusty-bends-overhaul): only a part that a file is tied to changes, and the result is admitted.
+pub(super) fn matching(cfg: &ServerConfig, id: &str, now: Option<&Choice>, needs: &crate::dfusion::Needs, roots: &[PathBuf]) -> Option<(String, Choice)> {
+    let now = now.cloned().or_else(|| current(cfg, id).map(|(c, _)| c))?;
+    // (the two hold the same numbers)
+    let plain = |w: Weights| if w == Weights::Lbf16 { Weights::Bf16 } else { w };
+    let folder = |d: &Drafter| match d {
+        Drafter::File(p) => dir_name(p),
+        Drafter::None => Some(String::new()),
+        Drafter::Own => None,
+    };
+    let weights = std::iter::once(now.weights).chain(Weights::ALL).find(|w| plain(*w).word() == needs.weights)?;
+    let cache = std::iter::once(now.cache).chain(Cache::ALL).find(|c| c.keys() == needs.keys)?;
+    let drafter = std::iter::once(now.drafter.clone()).chain(drafters(cfg, id, &folders(cfg, id, roots)))
+        .find(|d| folder(d).as_deref() == Some(&needs.drafter))?;
+    let mut formats = match drafter {
+        Drafter::None => vec![None],
+        _ => vec![now.draft_fp8.or(Some(false)), Some(false), Some(true)],
+    };
+    formats.dedup();
+    formats.into_iter().map(|draft_fp8| Choice { weights, cache, drafter: drafter.clone(), draft_fp8 })
+        .find_map(|c| {
+            let entry = entry_of(&names(cfg, id), &c).unwrap_or_else(|| id.into());
+            crate::engine::quietly(|| admit(cfg, &entry, &c, None)).ok().map(|_| (entry, c))
+        })
 }
 
 /// The choice in a request for model `id`. Every use of a client's choice starts here.

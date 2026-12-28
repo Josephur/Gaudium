@@ -3,18 +3,45 @@ use super::{
     direct::Comparison, engine_config_of, write_error, write_json, AppState, Conn, HttpRequest,
     Lifecycle, RegisteredModel, ServerConfig,
 };
-use crate::{dfusion::Runtime, json};
+use crate::{dfusion::{Options, Origin, Runtime, Saved}, json};
 use std::sync::atomic::Ordering;
 
 pub(super) const ENABLE_FIELD: &str = "gaudium_dfusion";
 pub(super) const CATEGORY_FIELD: &str = "gaudium_dfusion_category";
 
 pub(super) fn selected(cfg: &ServerConfig, id: &str) -> bool {
-    cfg.dfusion.as_ref().is_some_and(|o| {
-        o.model
-            .as_deref()
-            .map_or(cfg.models.len() == 1, |k| k == id)
-    })
+    cfg.dfusion.as_ref().is_some_and(|o| o.off.is_none() && names(cfg, o, id))
+}
+
+/// Whether the file of `o` is meant for model `id`, attached or not.
+fn names(cfg: &ServerConfig, o: &Options, id: &str) -> bool {
+    o.model.as_deref().map_or(cfg.models.len() == 1, |k| k == id)
+}
+
+/// Why model `id` runs without the file named for it.
+pub(super) fn off<'a>(cfg: &'a ServerConfig, id: &str) -> Option<&'a str> {
+    cfg.dfusion.as_ref().filter(|o| names(cfg, o, id))?.off.as_deref()
+}
+
+/// Leaves out a kept file that does not fit the load its model is set to, and notes why. A file and formats
+/// that the command line names together must fit, and so must a file chosen for this very start.
+// TODO(rusty-bends-overhaul): formats chosen on the model screen never end a start because of a file kept
+// from other formats, and a file is attached only to a load it fits.
+pub(super) fn settle(cfg: &mut ServerConfig) -> Result<(), String> {
+    let Some(o) = cfg.dfusion.as_ref().filter(|_| cfg.mock_engine.is_none()) else { return Ok(()) };
+    let Some(id) = cfg.models.iter().map(|m| m.id.clone()).find(|id| names(cfg, o, id)) else { return Ok(()) };
+    // (settings that no load can have are refused with their own reason further on)
+    let Some(Ok(engine)) = super::direct::settings_as_run(cfg, &id) else { return Ok(()) };
+    let fits = Runtime::fit(o.clone(), &engine, true).and_then(|fit| Saved::read(&o.file, o).map_or(Ok(()), |file| fit.check(&file)));
+    let Err(why) = fits else { return Ok(()) };
+    if o.origin == Origin::New || o.origin == Origin::Start && !super::formats::changed(cfg, &id) {
+        return Err(why);
+    }
+    eprintln!("[server] DFusion is off for '{id}': {why}");
+    if let Some(o) = &mut cfg.dfusion {
+        o.off = Some(why);
+    }
+    Ok(())
 }
 
 // Background generation cannot wake a parked model. Report the applicable
@@ -32,7 +59,7 @@ pub(super) fn open(
     comparison: Option<&Comparison>,
     refused: &super::Refusals,
 ) -> Result<Option<(usize, Runtime)>, String> {
-    let Some(options) = cfg.dfusion.clone() else {
+    let Some(options) = cfg.dfusion.clone().filter(|o| o.off.is_none()) else {
         return Ok(None);
     };
     let mut matches = models

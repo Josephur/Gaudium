@@ -169,10 +169,24 @@ impl Lock {
     }
 }
 
+/// Who named the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Origin {
+    /// The command line.
+    Start,
+    /// The model registry of a server, in a line an earlier start took.
+    Kept,
+    /// The change of the model registry that this start tries.
+    New,
+}
+
 #[derive(Debug, Clone)]
 pub struct Options {
     pub file: PathBuf,
     pub model: Option<String>,
+    pub(crate) origin: Origin,
+    /// Why no file is attached although one is named.
+    pub(crate) off: Option<String>,
     pub modes: Modes,
     pub(crate) goals: BTreeMap<String, f64>,
     pub(crate) source: Source,
@@ -302,6 +316,8 @@ impl Arguments {
         let mut o = Options {
             file: PathBuf::new(),
             model: None,
+            origin: Origin::Start,
+            off: None,
             modes: Modes {
                 idle: true,
                 ..Default::default()

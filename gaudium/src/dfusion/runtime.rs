@@ -2,7 +2,7 @@
 //! consumes verified examples and checkpoints snapshots off the decode path.
 //! Background target calls are short, cancellable jobs on that same owner.
 use super::{
-    checkpoint::{Binding, State, Store, EMPTY, LIMITED, SETTLED},
+    checkpoint::{Binding, Needs, State, Store, EMPTY, LIMITED, SETTLED},
     config::{Discovery, Lock, Modes, Options, Promotion, MAX_GOALS},
     curriculum::{Curriculum, Prompt, Segments, LANGS, UNCLASSIFIED},
     evaluation::{PromptFormat, Trial},
@@ -428,6 +428,65 @@ fn set_lock(s: &mut State, lock: Lock) -> Result<(), String> {
     Ok(())
 }
 
+/// A saved file, as far as a list of files tells it.
+pub(crate) struct Saved {
+    state: State,
+}
+
+impl Saved {
+    /// `None`: not a file of this version, or none that can be read.
+    pub(crate) fn read(path: &std::path::Path, options: &Options) -> Option<Self> {
+        let state = super::checkpoint::read_file(path, options.ram / 2).ok()??;
+        Some(Self { state })
+    }
+
+    pub(crate) fn needs(&self) -> Option<&Needs> {
+        self.state.binding.needs.as_ref()
+    }
+
+    pub(crate) fn steps(&self) -> u64 {
+        self.state.steps
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.state.active.is_some()
+    }
+
+    pub(crate) fn readonly(&self) -> bool {
+        self.state.readonly
+    }
+}
+
+/// The load that files are held against ([`Runtime::fit`]).
+pub(crate) struct Fit {
+    binding: Binding,
+    options: Options,
+}
+
+impl Fit {
+    pub(crate) fn check(&self, file: &Saved) -> Result<(), String> {
+        file.state.check(&self.binding, &self.options)
+    }
+
+    pub(crate) fn needs(&self) -> Option<&Needs> {
+        self.binding.needs.as_ref()
+    }
+
+    /// Writes an untrained file that fits.
+    #[cfg(test)]
+    pub(crate) fn save_new(&self, path: &std::path::Path) {
+        let options = Options { file: path.into(), ..self.options.clone() };
+        Store::open(&options, self.binding.clone()).unwrap();
+    }
+
+    /// `name` with what the file needs behind it, so that a folder of files tells them apart.
+    pub(crate) fn file_name(&self, name: &str) -> String {
+        let needs = self.binding.needs.as_ref();
+        let keys = needs.filter(|n| n.keys != "bf16").map_or(String::new(), |n| format!(".{}-keys", n.keys));
+        format!("{name}.{}{keys}.{}.dfusion", needs.map_or("own", |n| &n.weights), self.binding.kind.id())
+    }
+}
+
 impl Runtime {
     pub fn open(
         mut o: Options,
@@ -452,16 +511,10 @@ impl Runtime {
         Self::create_with_format(o, binding, tok, format, teacher_only, cfg.max_ctx)
     }
 
-    pub(crate) fn compatible_files(
-        mut options: Options, cfg: &EngineConfig, direct: bool, paths: &[std::path::PathBuf],
-    ) -> Result<Vec<(usize, u64, bool, bool)>, String> {
+    /// What a load of `cfg` asks of a file, or why that load cannot take one.
+    pub(crate) fn fit(mut options: Options, cfg: &EngineConfig, direct: bool) -> Result<Fit, String> {
         let kind = admit(&mut options, cfg, direct)?;
-        let (binding, _) = Self::identity(cfg, direct, kind)?;
-        Ok(paths.iter().enumerate().filter_map(|(i, path)| {
-            let s = super::checkpoint::read_file(path, options.ram / 2).ok()??;
-            s.check(&binding, &options).ok()?;
-            Some((i, s.steps, s.active.is_some(), s.readonly))
-        }).collect())
+        Ok(Fit { binding: Self::identity(cfg, direct, kind)?.0, options })
     }
 
     fn identity(cfg: &EngineConfig, direct: bool, kind: Backend) -> Result<(Binding, ModelFamily), String> {
@@ -494,13 +547,28 @@ impl Runtime {
         } else {
             "None".into()
         };
-        // (the name that seeds of all-weights FP8 have carried from the start)
-        let resolved = if resolved == WeightPrecision::Fp8All { WeightPrecision::Fp8 } else { resolved };
+        let needs = Needs {
+            weights: crate::engine::load_formats::Weights::of(match resolved {
+                WeightPrecision::Lbf16 => WeightPrecision::Bf16,
+                format => format,
+            }).map_or("the checkpoint's own", |w| w.word()).into(),
+            keys: crate::engine::load_formats::Cache::of(cfg.kv_dtype, false).keys().into(),
+            drafter: draft.and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        };
+        // TODO(rusty-bends-overhaul): two formats share a name here only when they compute the same bits.
+        let resolved = match resolved {
+            // (the name that seeds of all-weights FP8 have carried from the start)
+            WeightPrecision::Fp8All => WeightPrecision::Fp8,
+            // (the same weights, stored without loss)
+            WeightPrecision::Lbf16 => WeightPrecision::Bf16,
+            format => format,
+        };
         let precision = format!(
             "{resolved:?}/{:?}/{:?}/{readout}",
             cfg.lm_head, cfg.kv_dtype
         );
-        let binding = Binding::new(&cfg.model_dir, draft, kind, vocab, &precision)?;
+        let mut binding = Binding::new(&cfg.model_dir, draft, kind, vocab, &precision)?;
+        binding.needs = Some(needs);
         Ok((binding, model.family))
     }
 
@@ -1645,6 +1713,7 @@ mod tests {
                     kind: Backend::Seed,
                     vocab: 256,
                     digest: [3; 32],
+                    needs: None,
                 },
                 Arc::new(test_tokenizer(&[])),
                 PromptFormat::Default,
@@ -2001,6 +2070,7 @@ mod tests {
                     kind: Backend::DSpine,
                     vocab: 256,
                     digest: [7; 32],
+                    needs: None,
                 },
                 Arc::new(test_tokenizer(&[])),
                 PromptFormat::Default,
@@ -2066,6 +2136,7 @@ mod tests {
                 kind: Backend::DSpine,
                 vocab: 256,
                 digest: [7; 32],
+                needs: None,
             },
             Arc::new(test_tokenizer(&[])),
             PromptFormat::Default,
@@ -2439,7 +2510,8 @@ mod tests {
             Binding {
                 kind: Backend::Seed,
                 vocab: 256,
-                digest: [3; 32]
+                digest: [3; 32],
+                needs: None,
             },
             Arc::new(test_tokenizer(&[]))
         )

@@ -405,6 +405,88 @@ fn an_accepted_line_that_no_longer_loads_does_not_end_a_trial() {
     }
 }
 
+/// A DFusion file kept from other formats never keeps the model from loading in those chosen now, and it
+/// says which ones it was made for.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn a_dfusion_file_of_other_formats_is_left_out_and_names_its_own() {
+    use crate::dfusion::{Arguments, Origin, Runtime, Saved};
+    use crate::server::fusion;
+    let site = site();
+    let id = "formats-glimmer-1";
+    let base = std::env::temp_dir().join(format!("gaudium-formats-dfusion-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    // the target and its drafter with the files that name them: the site has descriptions alone
+    let copy = |from: &str| {
+        let to = base.join(from);
+        fs::create_dir_all(&to).unwrap();
+        for file in fs::read_dir(site.dir.join(from)).unwrap().flatten() {
+            fs::copy(file.path(), to.join(file.file_name())).unwrap();
+        }
+        to
+    };
+    let (target, drafter) = (copy("glimmer"), copy("glimmer-dflash2"));
+    fs::write(target.join("tokenizer.json"), "{}").unwrap();
+    if !target.join("model.safetensors").exists() {
+        fs::write(target.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
+    }
+    let layers = crate::engine::model_spec(&target).unwrap().n_layers;
+    let config = fs::read_to_string(drafter.join("config.json")).unwrap();
+    fs::write(drafter.join("config.json"), config.replacen('{', &format!(r#"{{"num_target_layers": {layers},"#), 1)).unwrap();
+
+    let mut cfg = site.cfg.clone();
+    cfg.models.iter_mut().find(|m| m.id == id).unwrap().dir = target;
+    let own = &mut cfg.per_model.iter_mut().find(|(k, _)| k == id).unwrap().1;
+    own.draft_model = Some(drafter.clone());
+    let file = base.join("kept.dfusion");
+    let mut args = Arguments::default();
+    args.set("--dfusion-file", file.to_str().unwrap().into()).unwrap();
+    let options = args.finish().unwrap().unwrap();
+    cfg.dfusion = Some(crate::dfusion::Options { model: Some(id.into()), ..options.clone() });
+    let fit = |cfg: &ServerConfig| Runtime::fit(options.clone(), &direct::settings_as_run(cfg, id).unwrap().unwrap(), true).unwrap();
+
+    let bf16 = Choice { weights: Weights::Bf16, cache: Cache::Bf16, drafter: Drafter::File(drafter), draft_fp8: Some(false) };
+    let set = |weights| formats::with(&cfg, id, &Choice { weights, ..bf16.clone() }).unwrap();
+    let (stored, fp8) = (set(Weights::Lbf16), set(Weights::Fp8));
+    assert!(formats::changed(&stored, id) && formats::changed(&fp8, id) && !formats::changed(&cfg, id));
+    assert_eq!(fit(&cfg).file_name("coding"), "coding.bf16.dflash2.dfusion");
+    assert_eq!(fit(&stored).file_name("coding"), "coding.bf16.dflash2.dfusion", "the same numbers");
+    assert_eq!(fit(&fp8).file_name("coding"), "coding.fp8.dflash2.dfusion");
+
+    let settled = |cfg: &ServerConfig, origin| {
+        let mut cfg = cfg.clone();
+        cfg.dfusion.as_mut().unwrap().origin = origin;
+        fusion::settle(&mut cfg).map(|()| (fusion::selected(&cfg, id), fusion::off(&cfg, id).map(str::to_string)))
+    };
+    // without a file every load may start one
+    assert_eq!(settled(&fp8, Origin::Start), Ok((true, None)));
+    fit(&cfg).save_new(&file);
+    for same in [&cfg, &stored] {
+        for origin in [Origin::Start, Origin::Kept, Origin::New] {
+            assert_eq!(settled(same, origin), Ok((true, None)));
+        }
+    }
+    let why = "This DFusion draft was made for BF16 weights, and the model is set to FP8 weights";
+    for origin in [Origin::Start, Origin::Kept] {
+        assert_eq!(settled(&fp8, origin), Ok((false, Some(why.into()))), "{origin:?}");
+    }
+    assert_eq!(settled(&fp8, Origin::New), Err(why.into()), "one chosen for this start is loaded as chosen or not at all");
+
+    // the formats to load instead are found from the file, and it fits them
+    let saved = Saved::read(&file, &options).unwrap();
+    let now = Choice { weights: Weights::Fp8, ..bf16.clone() };
+    let (entry, back) = formats::matching(&cfg, id, Some(&now), saved.needs().unwrap(), &[]).unwrap();
+    assert_eq!((entry.as_str(), &back), (id, &bf16));
+    assert_eq!(fit(&formats::with(&cfg, id, &back).unwrap()).check(&saved), Ok(()));
+
+    // a command line that names a file and formats that do not go together is refused as before
+    fs::remove_file(&file).unwrap();
+    fit(&fp8).save_new(&file);
+    assert!(settled(&cfg, Origin::Start).unwrap_err().contains("made for FP8 weights"));
+    assert_eq!(settled(&cfg, Origin::Kept).map(|(on, _)| on), Ok(false));
+    fs::remove_dir_all(&base).unwrap();
+}
+
 /// A registry line from a server with configurable output layers must never
 /// silently become a BF16 readout on a server with fewer choices.
 #[test]

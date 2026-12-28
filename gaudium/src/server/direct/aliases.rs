@@ -845,6 +845,15 @@ pub(in crate::server) fn settings(cfg: &mut ServerConfig, id: &str) -> Option<Re
     })())
 }
 
+/// [`settings`] with the weight format named that the checkpoint settles.
+pub(in crate::server) fn settings_as_run(cfg: &ServerConfig, id: &str) -> Option<Result<Qwen3Config, String>> {
+    let mut engine = settings(&mut cfg.clone(), id)?;
+    if let (Ok(engine), Some(ModelFamily::Qwen4Moe)) = (&mut engine, family_of(id)) {
+        own_format(engine);
+    }
+    Some(engine)
+}
+
 /// [`admit`] with what the checks found.
 pub(in crate::server) fn plan(cfg: &mut ServerConfig, id: &str, capacity: Option<u64>) -> Option<Result<Plan, Refusal>> {
     let sel = SELECTION.get()?;
@@ -1572,6 +1581,7 @@ pub fn run_routed_server(
         cfg.models.iter().map(|m| m.id.as_str()),
         owners.each_ref().map(|a| a.as_ref().map_or(&[][..], |a| a.ids)),
     )?;
+    super::super::fusion::settle(&mut cfg)?;
     prepare(&mut cfg, owners.each_ref().map(Option::as_ref))?;
     if cfg
         .card_queue

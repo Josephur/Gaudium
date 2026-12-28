@@ -1,3 +1,4 @@
+use super::wire::{Reader, Writer};
 use crate::dfusion::{curriculum::LabelCheck, model::Backend};
 use crate::synapse::recipe_cache::Sha256;
 use std::{
@@ -6,13 +7,80 @@ use std::{
     path::Path,
 };
 
+/// What a load must have for a file to fit it, in words a person can act on. The digest of the
+/// [`Binding`] decides; this says why it refused, and what to load instead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Needs {
+    /// The format of the target's weights, by its name on the page. LBF16 counts as BF16.
+    pub weights: String,
+    /// The format of the cached keys.
+    pub keys: String,
+    /// The folder name of the drafter's checkpoint; empty without one.
+    pub drafter: String,
+}
+
+impl Needs {
+    const LONGEST: usize = 128;
+    /// The most [`write`](Self::write) appends.
+    pub const MAX_BYTES: usize = 3 * (8 + Self::LONGEST);
+
+    fn fields(&self) -> [&String; 3] {
+        [&self.weights, &self.keys, &self.drafter]
+    }
+
+    // TODO(rusty-bends-overhaul): what is written is at most MAX_BYTES and is read back unchanged.
+    pub(super) fn writable(&self) -> bool {
+        self.fields().iter().all(|s| s.len() <= Self::LONGEST)
+    }
+
+    pub(super) fn write(&self, w: &mut Writer) {
+        self.fields().iter().for_each(|s| w.bytes(s.as_bytes()));
+    }
+
+    pub(super) fn read(r: &mut Reader) -> Result<Self, String> {
+        let mut next = || {
+            let text = std::str::from_utf8(r.bytes()?).map_err(|_| "invalid DFusion requirement")?;
+            if text.len() > Self::LONGEST || text.chars().any(char::is_control) {
+                return Err("invalid DFusion requirement".to_string());
+            }
+            Ok(text.to_string())
+        };
+        Ok(Self { weights: next()?, keys: next()?, drafter: next()? })
+    }
+
+    /// The parts in which `self` differs from `other`, in words; every part without another.
+    pub(crate) fn beside(&self, other: Option<&Self>) -> String {
+        let differs = |f: fn(&Self) -> &String| other.is_none_or(|o| f(o) != f(self));
+        let mut all = Vec::new();
+        if differs(|n| &n.weights) {
+            use crate::engine::load_formats::Weights;
+            let label = Weights::ALL.into_iter().find(|w| w.word() == self.weights).map(Weights::label);
+            all.push(format!("{} weights", label.unwrap_or(&self.weights)));
+        }
+        if differs(|n| &n.keys) {
+            all.push(format!("{} cache keys", self.keys.to_uppercase()));
+        }
+        if differs(|n| &n.drafter) {
+            all.push(if self.drafter.is_empty() { "no drafter".into() } else { format!("the drafter {}", self.drafter) });
+        }
+        all.join(", ")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Binding {
     pub kind: Backend,
     pub vocab: u32,
     pub digest: [u8; 32],
+    /// `None` in a file of the first versions.
+    pub needs: Option<Needs>,
 }
 impl Binding {
+    // TODO(rusty-bends-overhaul): the digest alone decides which load a file fits, never its words.
+    pub(crate) fn fits(&self, load: &Self) -> bool {
+        (self.kind, self.vocab, self.digest) == (load.kind, load.vocab, load.digest)
+    }
+
     pub(crate) fn new(
         model: &Path,
         draft: Option<&Path>,
@@ -34,6 +102,7 @@ impl Binding {
             kind,
             vocab,
             digest: h.finalize(),
+            needs: None,
         })
     }
 }

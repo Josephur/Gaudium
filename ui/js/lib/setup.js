@@ -110,3 +110,7 @@ export function contextLine(nCtx, budget) {
   if (!budget || !(budget.slots > 1)) return `${f(nCtx)} tokens`;
   return `${f(nCtx)} tokens per slot · ${budget.slots} slots sharing ${f(budget.total)}`;
 }
+
+// What the screen asks when a saved draft was made for other formats than those selected.
+export const draftClash = h => h?.fits === false && h.formats ?
+  `You have ${h.have} selected, but this DFusion draft was made for ${h.needs}. Load the matching settings for this draft?` : null;

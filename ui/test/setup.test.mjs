@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { choose, contextLine, contextStops, features, losesImages, nearestStop, parseContext, profiles, slotContext, contextFacts, loadInfo } from '../js/lib/setup.js';
-import { setupJobs, stopLine, stopTime } from '../js/lib/setupjob.js';
+import { choose, draftClash, contextLine, contextStops, features, losesImages, nearestStop, parseContext, profiles, slotContext, contextFacts, loadInfo } from '../js/lib/setup.js';
+import { isDraft, setupJobs, stopLine, stopTime } from '../js/lib/setupjob.js';
 import { HttpError, STOPPING, UNREACHABLE, isUnreachable, persist, requestJson } from '../js/lib/net.js';
 import { ENGINE_READS, readEngine, stopping } from '../js/lib/api.js';
 
@@ -145,6 +145,27 @@ function server(over = {}) {
   return s;
 }
 const planB = { target:'B', label:'B', disabled:0, instance:1, edits:{} };
+test('a draft of other formats is said in words, and nothing loads until one of the two gives way', () => {
+  const draft = { name:'coding.bf16.dflash2.dfusion', fits:false, needs:'BF16 weights', have:'FP8 weights', entry:'A', formats:{ weights:'bf16' } };
+  assert.equal(draftClash(draft), 'You have FP8 weights selected, but this DFusion draft was made for BF16 weights. Load the matching settings for this draft?');
+  // (a server of an earlier version says nothing about it)
+  for (const fits of [{ ...draft, fits:true }, { name:'old.dfusion' }, undefined]) assert.equal(draftClash(fits), null);
+  const screen = readFileSync(new URL('../js/ui/setup.js', import.meta.url), 'utf8');
+  assert.match(screen, /disabled=\$\{[^\n]*\|\| !!clash \|\|/);
+});
+test('DFusion off is reached also when the server left the draft out itself', async () => {
+  let s = server(); s.api.fusion = async () => ({ enabled:false });
+  await s.jobs.start({ ...planB, mode:'disabled' });
+  assert.equal(s.jobs.get().ended, 'ok', s.jobs.get().error); assert.deepEqual(s.posts.map(p => p[0]), ['load']);
+  s = server(); s.api.fusion = async () => ({ enabled:false });
+  await s.jobs.start({ ...planB, mode:'paused' });
+  assert.match(s.jobs.get().error, /DFusion model changed/);
+});
+test('a new draft is found under the name the server gave it', () => {
+  const plan = { head:'coding.dfusion', create:true };
+  assert.ok(isDraft('coding.fp8.dflash2.dfusion', plan) && isDraft('coding.dfusion', plan));
+  assert.ok(!isDraft('coding-2.fp8.dflash2.dfusion', plan) && !isDraft('coding.fp8.dflash2.dfusion', { head:'coding.dfusion' }));
+});
 test('a load runs to its end without the screen, through a server that goes away and comes back', async () => {
   let s = server();
   await s.jobs.start({ ...planB });

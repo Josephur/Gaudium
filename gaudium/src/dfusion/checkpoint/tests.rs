@@ -11,7 +11,30 @@ pub(crate) fn binding() -> Binding {
         kind: Backend::DSpine,
         vocab: 200,
         digest: [31; 32],
+        needs: None,
     }
+}
+#[test]
+fn a_file_keeps_the_words_of_what_it_needs_and_only_its_digest_decides() {
+    let needs = |weights: &str, drafter: &str| Needs { weights: weights.into(), keys: "bf16".into(), drafter: drafter.into() };
+    let named = Binding { needs: Some(needs("fp8", "assistant")), ..binding() };
+    let old = State::new(binding(), 8).unwrap().encode(false).unwrap();
+    let new = State::new(named.clone(), 8).unwrap().encode(false).unwrap();
+    assert_eq!((&old[..8], &new[..8]), (&MAGIC[..], &MAGIC_NEEDS[..]));
+    // a file of the first versions is still read
+    assert_eq!(State::decode(&old).unwrap().binding, binding());
+    let read = State::decode(&new).unwrap().binding;
+    assert_eq!(read, named);
+    assert!(read.fits(&binding()) && !read.fits(&Binding { digest: [32; 32], ..named.clone() }));
+    assert!(new.len() - old.len() <= Needs::MAX_BYTES);
+    // a name too long to keep leaves the words out
+    let long = Binding { needs: Some(needs("fp8", &"x".repeat(200))), ..binding() };
+    assert_eq!(State::decode(&State::new(long, 8).unwrap().encode(false).unwrap()).unwrap().binding, binding());
+
+    let (a, b) = (needs("fp8", "assistant"), needs("bf16", ""));
+    assert_eq!(a.beside(Some(&b)), "FP8 weights, the drafter assistant");
+    assert_eq!(b.beside(Some(&a)), "BF16 weights, no drafter");
+    assert_eq!(b.beside(None), "BF16 weights, BF16 cache keys, no drafter");
 }
 #[test]
 fn saved_lock_stops_a_different_shape_and_freeze_stops_all_updates() {
@@ -129,7 +152,8 @@ fn full_state_and_inference_only_are_distinct() {
     assert_eq!(State::decode(&bytes).unwrap().encode(false).unwrap(), bytes);
     let small = s.encode(true).unwrap();
     assert!(small.len() < bytes.len());
-    assert_eq!(small.len(), s.learner.size());
+    // (the size that is admitted has room for the words of what the file needs; this one has none)
+    assert_eq!(small.len() + Needs::MAX_BYTES, s.learner.size());
     let loaded = State::decode(&small).unwrap();
     assert!(loaded.readonly && loaded.metrics.is_empty() && loaded.steps == 0);
     assert_eq!(

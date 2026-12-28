@@ -1,6 +1,7 @@
 //! Optional private registry. Publish a replacement only after normal startup
 //! admission succeeds. A failed trial is never retried by the supervisor.
 use super::*;
+use crate::dfusion::{Fit, Needs, Options, Origin, Runtime, Saved};
 use crate::json::JsonValue;
 use std::{
     fs,
@@ -12,6 +13,8 @@ static TRIAL: AtomicBool = AtomicBool::new(false);
 /// This server read the registry at start, so an edit takes effect after its restart.
 static RESTORED: AtomicBool = AtomicBool::new(false);
 static EDIT: Mutex<()> = Mutex::new(());
+/// How a line begins that names a DFusion file.
+const HEAD: &str = "{\"head\":";
 /// The configuration as the registry left it, before the Direct owners adjusted it. A change is
 /// checked on it because the next start begins there too.
 static BASE: std::sync::OnceLock<ServerConfig> = std::sync::OnceLock::new();
@@ -271,7 +274,12 @@ pub(super) fn restore_from(cfg: &mut ServerConfig, base: &Path) -> Result<bool, 
         // a refused entry may have changed the configuration before it was refused
         let mut next = cfg.clone();
         match apply(&mut next, base, line) {
-            Ok(()) => *cfg = next,
+            Ok(()) => {
+                if let Some(o) = next.dfusion.as_mut().filter(|_| line.starts_with(HEAD)) {
+                    o.origin = if old(line) { Origin::Kept } else { Origin::New };
+                }
+                *cfg = next;
+            }
             Err(e) if old(line) => {
                 eprintln!("[server] WARNING: skipped a model registry entry: {e} ({line})");
             }
@@ -379,6 +387,7 @@ fn apply(cfg: &mut ServerConfig, base: &Path, line: &str) -> Result<(), String> 
     o.model = Some(id);
     o.file = o.file.with_file_name(name);
     o.modes = crate::dfusion::Modes::parse("paused")?;
+    o.off = None;
     Ok(())
 }
 
@@ -390,56 +399,106 @@ pub(super) fn commit() -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn heads(state: &AppState, id: &str) -> Result<(PathBuf, Vec<(String, String)>), String> {
+/// The saved DFusion files of a model, held against the formats it is set to.
+pub(super) struct Heads {
+    dir: PathBuf,
+    rows: Vec<Head>,
+    /// What a new file is made for; the reason where these formats take none.
+    fit: Result<Fit, String>,
+}
+
+struct Head {
+    name: String,
+    file: Saved,
+    current: bool,
+    /// Why it does not fit the formats asked about.
+    misfit: Option<String>,
+    /// The served model and its formats that it does fit, where they are not those asked about.
+    other: Option<(String, formats::Choice)>,
+}
+
+impl Heads {
+    pub(super) fn json(&self) -> String {
+        let set = self.fit.as_ref().ok().and_then(Fit::needs);
+        let rows = self.rows.iter().map(|h| {
+            let needs = h.file.needs();
+            let words = |of: Option<&Needs>, beside| jq(&of.map_or(String::new(), |n| n.beside(beside)));
+            format!(
+                r#"{{"name":{},"current":{},"steps":{},"active":{},"readonly":{},"fits":{},"needs":{},"have":{},"entry":{},"formats":{}}}"#,
+                jq(&h.name), h.current, h.file.steps(), h.file.active(), h.file.readonly(), h.misfit.is_none(),
+                words(needs, set), words(set, needs), h.other.as_ref().map_or("null".into(), |(entry, _)| jq(entry)),
+                h.other.as_ref().map_or("null".into(), |(_, c)| formats::json_of(c))
+            )
+        });
+        format!(r#"{{"heads":[{}]}}"#, rows.collect::<Vec<_>>().join(","))
+    }
+}
+
+/// The saved files of model `id`, for the formats `asked` or those it is set to. A file of other formats is
+/// listed with the formats it needs, when this server can load them. One of another model is left out.
+// TODO(rusty-bends-overhaul): a listed file fits either the formats asked about or the ones listed with it.
+pub(super) fn heads(state: &AppState, id: &str, asked: Option<&formats::Choice>, roots: &[PathBuf]) -> Result<Heads, String> {
     let idx = state.model_named(id).ok_or("Unknown model")?;
     let m = &state.models[idx];
-    let mut cfg = state.cfg.clone();
-    let options = cfg
-        .dfusion
-        .as_mut()
-        .ok_or("No DFusion storage configured")?;
-    options.model = Some(id.to_string());
+    let id = m.id.as_str();
+    let by_formats = direct::family_of(id).is_some();
+    let mut cfg = if by_formats { served(state).clone() } else { state.cfg.clone() };
+    let options = cfg.dfusion.as_mut().ok_or("No DFusion storage configured")?;
+    (options.model, options.off) = (Some(id.to_string()), None);
     let options = options.clone();
-    let dir = options
-        .file
-        .parent()
-        .ok_or("No checkpoint folder")?
-        .to_owned();
-    let (mut target, _) = engine_config_of(&cfg, id, &m.dir, m.max_ctx);
-    if let Some(direct::Comparison::Aliases(routes)) = &state.comparison {
-        if let Some(r) = routes.get(id) {
-            r.configure(&mut target);
+    let dir = options.file.parent().ok_or("No checkpoint folder")?.to_owned();
+    let fit_of = |id: &str, choice: Option<&formats::Choice>| -> Result<Fit, String> {
+        if by_formats {
+            let mut set = choice.map_or_else(|| Ok(cfg.clone()), |c| formats::with(&cfg, id, c))?;
+            // (a seed is planned for the model that the file is attached to)
+            set.dfusion = Some(Options { model: Some(id.into()), ..options.clone() });
+            let engine = direct::settings_as_run(&set, id).ok_or("Unknown model")??;
+            return Runtime::fit(options.clone(), &engine, true);
         }
-    }
-    let mut files = fs::read_dir(&dir)
+        let (mut target, _) = engine_config_of(&cfg, id, &m.dir, m.max_ctx);
+        if let Some(direct::Comparison::Aliases(routes)) = &state.comparison {
+            if let Some(r) = routes.get(id) {
+                r.configure(&mut target);
+            }
+        }
+        Runtime::fit(options.clone(), &target, state.is_direct(idx))
+    };
+    let fit = fit_of(id, asked);
+    let mut paths = fs::read_dir(&dir)
         .map_err(|e| e.to_string())?
         .flatten()
         .map(|e| e.path())
-        .filter(|p| {
-            matches!(
-                p.extension().and_then(|s| s.to_str()),
-                Some("dfusion" | "dfusion-head")
-            )
-        })
+        .filter(|p| matches!(p.extension().and_then(|s| s.to_str()), Some("dfusion" | "dfusion-head")))
         .collect::<Vec<_>>();
-    files.sort();
+    paths.sort();
+    // (many files need the same formats)
+    let mut others = Vec::<(Needs, Option<((String, formats::Choice), Fit)>)>::new();
     let mut rows = Vec::new();
-    for (i, steps, active, readonly) in crate::dfusion::Runtime::compatible_files(
-        options.clone(),
-        &target,
-        state.is_direct(idx),
-        &files,
-    )? {
-        let Some(name) = files[i].file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if label(name).is_err() {
-            continue;
+    for path in paths {
+        let Some(name) = path.file_name().and_then(|s| s.to_str()).filter(|n| label(n).is_ok()) else { continue };
+        let Some(file) = Saved::read(&path, &options) else { continue };
+        let misfit = fit.as_ref().map_or_else(|e| Some(e.clone()), |f| f.check(&file).err());
+        let mut other = None;
+        if misfit.is_some() {
+            let Some(needs) = file.needs().filter(|_| by_formats) else { continue };
+            let i = others.iter().position(|(n, _)| n == needs).unwrap_or_else(|| {
+                let choice = formats::matching(&cfg, id, asked, needs, roots);
+                others.push((needs.clone(), choice.and_then(|c| fit_of(&c.0, Some(&c.1)).ok().map(|f| (c, f)))));
+                others.len() - 1
+            });
+            let Some((choice, fit)) = &others[i].1 else { continue };
+            if fit.check(&file).is_err() {
+                continue;
+            }
+            other = Some(choice.clone());
         }
-        let current = files[i] == options.file && fusion::selected(&state.cfg, id);
-        rows.push((name.into(),format!(r#"{{"name":{},"current":{current},"steps":{steps},"active":{active},"readonly":{readonly}}}"#,jq(name))));
+        let current = path == options.file && fusion::selected(&state.cfg, id);
+        rows.push(Head { name: name.into(), file, current, misfit, other });
     }
-    Ok((dir, rows))
+    match &fit {
+        Err(e) if rows.is_empty() => Err(e.clone()),
+        _ => Ok(Heads { dir, rows, fit }),
+    }
 }
 
 pub(super) fn handle(
@@ -527,12 +586,9 @@ pub(super) fn handle(
     let _edit = EDIT.lock().unwrap_or_else(|e| e.into_inner());
     let result = (|| -> Result<Option<String>, String> {
         let id = label(field(v, "id"))?;
+        let asked = |id: &str| choice.map(|c| formats::asked(served, id, c, &roots)).transpose();
         if action == "heads" {
-            let (_, rows) = heads(state, id)?;
-            return Ok(Some(format!(
-                r#"{{"heads":[{}]}}"#,
-                rows.into_iter().map(|r| r.1).collect::<Vec<_>>().join(",")
-            )));
+            return Ok(Some(heads(state, id, asked(id)?.as_ref(), &roots)?.json()));
         }
         // TODO(rusty-bends-overhaul): refuse edits during active work, then
         // use the normal shutdown path to drain every owner before reopening.
@@ -565,23 +621,27 @@ pub(super) fn handle(
         } else if matches!(action, "set_context" | "set_formats") {
             String::new()
         } else {
-            let (dir, rows) = heads(state, id)?;
-            let name = label(field(v, "head"))?;
+            let saved = heads(state, id, asked(id)?.as_ref(), &roots)?;
+            let mut name = label(field(v, "head"))?.to_string();
             if v.get("create").and_then(JsonValue::as_bool) == Some(true) {
-                if !name.ends_with(".dfusion")
-                    || dir.join(name).try_exists().map_err(|e| e.to_string())?
-                {
-                    return Err("Use a new checkpoint name ending in .dfusion.".into());
+                // (the name says what the file needs, so files of several formats lie side by side)
+                let stem = name.strip_suffix(".dfusion").ok_or("Use a new checkpoint name ending in .dfusion.")?;
+                name = saved.fit?.file_name(stem);
+                if saved.dir.join(label(&name)?).try_exists().map_err(|e| e.to_string())? {
+                    return Err(format!("There is already a draft named {name}. Use a new name."));
                 }
-            } else if !rows.iter().any(|r| r.0 == name) {
-                return Err("Choose a compatible checkpoint.".into());
+            } else {
+                let head = saved.rows.into_iter().find(|h| h.name == name).ok_or("Choose a compatible checkpoint.")?;
+                if let Some(why) = head.misfit {
+                    return Err(format!("{why}. Choose its formats together with it."));
+                }
             }
             lines = lines
                 .lines()
-                .filter(|l| !l.starts_with("{\"head\":"))
+                .filter(|l| !l.starts_with(HEAD))
                 .map(|l| format!("{l}\n"))
                 .collect();
-            format!(r#"{{"head":{},"id":{}}}"#, jq(name), jq(id))
+            format!(r#"{{"head":{},"id":{}}}"#, jq(&name), jq(id))
         };
         if !record.is_empty() {
             lines = format!("{lines}{record}\n");
@@ -610,6 +670,11 @@ pub(super) fn handle(
                 kept.extend(line);
             }
             notice = context::check(&next, id)?;
+            // (what the next start does with a file kept from other formats is said now)
+            fusion::settle(&mut next)?;
+            if let Some(why) = fusion::off(&next, id) {
+                notice = Some(notice.take().into_iter().chain([format!("DFusion stays off. {why}.")]).collect::<Vec<_>>().join(" "));
+            }
             // TODO(rusty-bends-overhaul): an edit replaces only this model's lines of the kinds it brings, and
             // formats that no longer load: the new context was not checked with them.
             let replaced = |l: &str| load_entry(l).is_some_and(|(own, load)| own == *id && match load {

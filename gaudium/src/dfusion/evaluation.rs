@@ -642,6 +642,7 @@ mod tests {
                 kind: Backend::DSpine,
                 vocab: 256,
                 digest: [1; 32],
+                needs: None,
             },
             8,
         )
