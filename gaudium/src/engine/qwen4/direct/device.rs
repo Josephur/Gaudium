@@ -98,6 +98,68 @@ fn drained(info: i32, observed: u64, target: u64) -> bool {
     info == scal::SCAL_SUCCESS && observed >= target
 }
 
+// The SDK retries inside its session opener. Raw replay owns the fd itself.
+const OPEN_ATTEMPTS: u32 = 6;
+const OPEN_PAUSE: Duration = Duration::from_secs(2);
+const ENOMEM: i32 = 12;
+
+fn set_errno(code: i32) {
+    unsafe extern "C" {
+        fn __errno_location() -> *mut i32;
+    }
+    // SAFETY: Linux libc owns this thread's writable errno slot.
+    unsafe { *__errno_location() = code };
+}
+
+// The thunk may leave errno unchanged. Save it before restoring signal handlers.
+fn open_result(open: impl FnOnce() -> i32) -> (i32, i32) {
+    set_errno(0);
+    let fd = open();
+    let code = std::io::Error::last_os_error().raw_os_error().unwrap_or_default();
+    (fd, code)
+}
+
+// TODO(rusty-bends-overhaul): each attempt requires a live grant, and only -1 with fresh ENOMEM allows another.
+fn open_with_retry(
+    mut verify: impl FnMut() -> Result<()>,
+    mut open: impl FnMut() -> (i32, i32),
+    mut pause: impl FnMut(Duration) -> Result<()>,
+) -> Result<i32> {
+    let mut attempt = 0;
+    loop {
+        verify()?;
+        attempt += 1;
+        eprintln!("[gaudium] Direct SCAL hlthunk_open attempt {attempt} of {OPEN_ATTEMPTS}");
+        let (fd, code) = open();
+        if fd >= 0 {
+            return Ok(fd);
+        }
+        let mut why = format!("hlthunk_open failed ({fd})");
+        if code > 0 {
+            why.push_str(&format!(
+                ", last OS error = {}",
+                std::io::Error::from_raw_os_error(code)
+            ));
+        }
+        why.push_str(&format!(", attempts = {attempt}"));
+        if fd != -1 || code != ENOMEM {
+            return Err(why);
+        }
+        if attempt == OPEN_ATTEMPTS {
+            return Err(format!("{why}. The host may have no free contiguous 2 MiB block for the driver's command buffer pool"));
+        }
+        eprintln!("[gaudium] {why}, retrying in {} s", OPEN_PAUSE.as_secs());
+        pause(OPEN_PAUSE)?;
+    }
+}
+
+fn check_stop() -> Result<()> {
+    if crate::signals::term_requested() {
+        return Err(STOPPED_BEFORE_OPEN.into());
+    }
+    Ok(())
+}
+
 struct Context {
     api: Api,
     fd: i32,
@@ -118,14 +180,28 @@ impl Context {
         // and libSynapse exclusion checks, and until all handles have been destroyed.
         let api = Api::load()?;
         g2cf_exec::runtime::preflight().map_err(error)?;
-        lease.verify()?;
-        // SAFETY: granted isolated process, first Gaudi 2, no foreign context.
-        let fd = unsafe { (api.hlthunk_open)(scal::HLTHUNK_DEVICE_GAUDI2, ptr::null()) };
-        // These raw calls bypass the SDK's session callbacks.
-        crate::signals::reassert();
-        if fd < 0 {
-            return Err(format!("Direct SCAL open returned {fd}"));
-        }
+        let fd = open_with_retry(
+            || {
+                check_stop()?;
+                lease.verify()
+            },
+            || {
+                // SAFETY: granted isolated process, first Gaudi 2, no foreign context.
+                let result = open_result(|| unsafe {
+                    (api.hlthunk_open)(scal::HLTHUNK_DEVICE_GAUDI2, ptr::null())
+                });
+                crate::signals::reassert();
+                result
+            },
+            |delay| {
+                let start = Instant::now();
+                while let Some(left) = delay.checked_sub(start.elapsed()) {
+                    check_stop()?;
+                    std::thread::sleep(left.min(Duration::from_millis(50)));
+                }
+                Ok(())
+            },
+        )?;
         let mut owner = Self {
             api,
             fd,
@@ -659,6 +735,74 @@ impl Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scripted_open(outcomes: &[(i32, i32)]) -> Result<i32> {
+        let mut checks = 0;
+        let mut calls = outcomes.iter().copied();
+        let mut waits = Vec::new();
+        let result = open_with_retry(
+            || {
+                checks += 1;
+                Ok(())
+            },
+            || calls.next().expect("unexpected attempt"),
+            |delay| {
+                waits.push(delay);
+                Ok(())
+            },
+        );
+        assert_eq!(calls.len(), 0);
+        assert_eq!(checks, outcomes.len());
+        assert_eq!(waits, vec![Duration::from_secs(2); checks - 1]);
+        result
+    }
+
+    #[test]
+    fn open_accepts_the_first_fd_or_retries_two_memory_failures() {
+        assert_eq!(scripted_open(&[(4, 0)]), Ok(4));
+        assert_eq!(scripted_open(&[(-1, ENOMEM), (-1, ENOMEM), (0, 0)]), Ok(0));
+    }
+
+    #[test]
+    fn open_exhausts_only_five_pauses_and_explains_host_memory() {
+        let why = scripted_open(&[(-1, ENOMEM); 6]).unwrap_err();
+        assert!(why.contains("hlthunk_open failed (-1)") && why.contains("os error 12"));
+        assert!(why.contains("attempts = 6") && why.contains("host") && why.contains("2 MiB"));
+    }
+
+    #[test]
+    fn open_does_not_retry_other_errors_or_stale_errno() {
+        set_errno(ENOMEM);
+        let stale = open_result(|| -1);
+        assert_eq!(stale, (-1, 0));
+        let busy = open_result(|| {
+            set_errno(16);
+            -1
+        });
+        assert_eq!(busy, (-1, 16));
+        for failure in [busy, (-12, ENOMEM), stale] {
+            let why = scripted_open(&[failure]).unwrap_err();
+            assert!(why.contains("attempts = 1") && !why.contains("2 MiB"));
+        }
+        let why = scripted_open(&[(-1, ENOMEM), busy]).unwrap_err();
+        assert!(why.contains("attempts = 2") && why.contains("os error 16"));
+    }
+
+    #[test]
+    fn open_stops_before_another_attempt_on_grant_loss_or_interruption() {
+        for stop in [true, false] {
+            let mut checks = [Ok(()), Err("grant lost".to_string())].into_iter();
+            let mut calls = [(-1, ENOMEM)].into_iter();
+            let pause = if stop { Err(STOPPED_BEFORE_OPEN.into()) } else { Ok(()) };
+            let why = open_with_retry(
+                || checks.next().unwrap(),
+                || calls.next().unwrap(),
+                |_| pause.clone(),
+            ).unwrap_err();
+            assert_eq!(calls.len(), 0);
+            assert_eq!(why, if stop { STOPPED_BEFORE_OPEN } else { "grant lost" });
+        }
+    }
 
     #[test]
     fn wait_counts_barriers_and_rejects_wrap_or_partial_groups() {
