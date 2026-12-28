@@ -795,8 +795,10 @@ mod tests {
         let (exact, nano) = (StageFormats::BF16, nano_spec_for_tests());
         assert!(StageFormats::native_layout(&nano, 1, 1));
         for (cards, lanes) in [(1, 2), (1, 4), (2, 1), (4, 1), (4, 2)] {
-            // What a load decides without a setting, with a drafter or without: separate programs.
-            let automatic = StageFormats::native_layout(&nano, cards, lanes as u64);
+            // Four cards can use the hybrid layout. Automatic BF16 joining also requires one card at open.
+            let native = StageFormats::native_layout(&nano, cards, lanes as u64);
+            assert_eq!(native, (cards, lanes) == (4, 1));
+            let automatic = cards == 1 && native;
             assert!(!automatic && !exact.bf16_join(None, automatic, None).unwrap());
             assert!(!exact.bf16_join(None, true, Some((cards, lanes))).unwrap());
             assert!(!exact.bf16_join(Some("0"), true, Some((cards, lanes))).unwrap());
